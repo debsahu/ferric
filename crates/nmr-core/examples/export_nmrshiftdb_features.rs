@@ -494,6 +494,7 @@ fn run_build_hose(
         }
         matched_records += 1;
 
+        let known_solvent = rec.solvent_idx < 6;
         let c13_map: HashMap<usize, &AtomHoseEntry> = rec
             .c13_hose_hashes
             .iter()
@@ -506,19 +507,23 @@ fn run_build_hose(
                         .entry(entry.base_hashes[level])
                         .or_default()
                         .add(shift);
-                    full_solv_c13
-                        .entry(entry.solvent_hashes[level])
-                        .or_default()
-                        .add(shift);
+                    if known_solvent {
+                        full_solv_c13
+                            .entry(entry.solvent_hashes[level])
+                            .or_default()
+                            .add(shift);
+                    }
                     if level >= 4 {
                         pruned_c13
                             .entry(entry.base_hashes[level])
                             .or_default()
                             .add(shift);
-                        pruned_solv_c13
-                            .entry(entry.solvent_hashes[level])
-                            .or_default()
-                            .add(shift);
+                        if known_solvent {
+                            pruned_solv_c13
+                                .entry(entry.solvent_hashes[level])
+                                .or_default()
+                                .add(shift);
+                        }
                     }
                 }
             }
@@ -536,19 +541,23 @@ fn run_build_hose(
                         .entry(entry.base_hashes[level])
                         .or_default()
                         .add(shift);
-                    full_solv_h1
-                        .entry(entry.solvent_hashes[level])
-                        .or_default()
-                        .add(shift);
+                    if known_solvent {
+                        full_solv_h1
+                            .entry(entry.solvent_hashes[level])
+                            .or_default()
+                            .add(shift);
+                    }
                     if level >= 4 {
                         pruned_h1
                             .entry(entry.base_hashes[level])
                             .or_default()
                             .add(shift);
-                        pruned_solv_h1
-                            .entry(entry.solvent_hashes[level])
-                            .or_default()
-                            .add(shift);
+                        if known_solvent {
+                            pruned_solv_h1
+                                .entry(entry.solvent_hashes[level])
+                                .or_default()
+                                .add(shift);
+                        }
                     }
                 }
             }
@@ -884,82 +893,11 @@ fn parse_indexed_property(raw: &str) -> (Option<String>, BTreeMap<usize, String>
     (None, map)
 }
 
-fn is_valid_nmr_solvent(raw: &str) -> Option<(usize, &'static str)> {
-    let s = raw
-        .trim()
-        .to_ascii_lowercase()
-        .replace('₃', "3")
-        .replace('₂', "2")
-        .replace('₆', "6");
-    if s.is_empty()
-        || s == "unreported"
-        || s == "unknown"
-        || s == "none"
-        || s == "n/a"
-        || s == "not reported"
-        || s == "-"
-        || s == "?"
-    {
-        return None;
-    }
-    let idx = solvent_to_index(Some(raw));
-    if idx < 6 {
-        return Some((idx, solvent_name_from_index(idx)));
-    }
-    // Accept only recognized real NMR solvents for class `Other` (6).
-    let recognized_other = [
-        "cd3cn",
-        "acetonitrile",
-        "cd2cl2",
-        "dichloromethane",
-        "methylenchloride",
-        "methylene chloride",
-        "c5d5n",
-        "pyridin",
-        "thf",
-        "tetrahydrofuran",
-        "toluene",
-        "c7d8",
-        "tfa",
-        "trifluoroacetic",
-        "dmf",
-        "dimethylformamide",
-        "neat",
-        "ccl4",
-        "carbon tetrachloride",
-        "dioxane",
-        "ethanol",
-        "cs2",
-        "hmpa",
-        "nitrobenzene",
-        "cyclohexane",
-        "acetic acid",
-        "cd3cooh",
-        "cd3cood",
-        "ether",
-        "et2o",
-        "hexane",
-        "d2so4",
-        "naod",
-        "dcl",
-        "hfip",
-        "trifluoroethanol",
-        "cdcl2",
-        "cdcl3",
-        "dmso",
-        "cd3od",
-        "d2o",
-        "acetone",
-        "c6d6",
-        "freon",
-        "chcl3",
-        "h2o",
-    ];
-    if recognized_other.iter().any(|kw| s.contains(kw)) {
-        Some((6, "Other"))
-    } else {
-        None
-    }
+/// Classify any non-calculated spectrum's solvent string into `0..=6`.
+/// `"Unreported"`, `"Unknown"`, or omitted `<Solvent>` cleanly map to `6` (`"Other"`).
+fn classify_nmr_solvent(raw: Option<&str>) -> (usize, &'static str) {
+    let idx = solvent_to_index(raw);
+    (idx, solvent_name_from_index(idx))
 }
 
 fn process_single_sdf_record(
@@ -1111,10 +1049,7 @@ fn process_single_sdf_record(
             } else {
                 None
             });
-        let Some((solv_idx, _)) = solv_str.and_then(is_valid_nmr_solvent) else {
-            stats.spectra_rejected_invalid_solvent += 1;
-            continue;
-        };
+        let (solv_idx, _) = classify_nmr_solvent(solv_str);
 
         let c13_list = c13_spectra.get(&spec_idx);
         let h1_list = h1_spectra.get(&spec_idx);
