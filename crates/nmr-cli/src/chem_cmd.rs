@@ -702,19 +702,24 @@ fn load_gnn_weights(path: &Path) -> Result<NmrGnnEnsemble, String> {
             NmrGnnError::UntrainedWeights
         ));
     }
-    if bundle.c13.members.is_empty() {
-        return Err(format!(
-            "refusing {}: {}",
-            path.display(),
-            NmrGnnError::EmptyEnsemble("13C")
-        ));
-    }
-    if bundle.h1.members.is_empty() {
-        return Err(format!(
-            "refusing {}: {}",
-            path.display(),
-            NmrGnnError::EmptyEnsemble("1H")
-        ));
+    if let Some(ref v2) = bundle.v2 {
+        v2.validate(true)
+            .map_err(|e| format!("refusing {}: {e}", path.display()))?;
+    } else {
+        if bundle.c13.members.is_empty() {
+            return Err(format!(
+                "refusing {}: {}",
+                path.display(),
+                NmrGnnError::EmptyEnsemble("13C")
+            ));
+        }
+        if bundle.h1.members.is_empty() {
+            return Err(format!(
+                "refusing {}: {}",
+                path.display(),
+                NmrGnnError::EmptyEnsemble("1H")
+            ));
+        }
     }
     Ok(bundle)
 }

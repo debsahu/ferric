@@ -235,9 +235,28 @@ fn test_chem_fail_closed_invalid_flags_and_corrupt_weights() {
         .unwrap();
     assert!(!res_bad_hose.status.success());
 
+    // Valid --gnn-weights (FERRIC_NMRGNN_V2 shared-trunk bundle) must succeed
+    let shipped_gnn = repo_root().join("crates/nmr-core/data/nmr_gnn_v2.bin");
+    let res_valid_v2 = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "--smiles",
+            "CCO",
+            "--predictor",
+            "gnn",
+            "--gnn-weights",
+            shipped_gnn.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res_valid_v2.status.success(),
+        "valid V2 --gnn-weights failed: {}",
+        String::from_utf8_lossy(&res_valid_v2.stderr)
+    );
+
     // Corrupt / SHA-256 tampered --gnn-weights
-    let shipped_gnn = repo_root().join("crates/nmr-core/data/nmr_gnn_v1.bin");
-    let mut tampered = fs::read(&shipped_gnn).expect("read shipped nmr_gnn_v1.bin");
+    let mut tampered = fs::read(&shipped_gnn).expect("read shipped nmr_gnn_v2.bin");
     let last = tampered.len() - 1;
     tampered[last] ^= 0x55;
     let tampered_path = dir.join("tampered_gnn.bin");
