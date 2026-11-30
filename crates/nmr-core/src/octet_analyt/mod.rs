@@ -11,6 +11,7 @@
 pub mod iupac_naming;
 pub mod jcamp_spec1d;
 pub mod mass_props;
+pub mod nmr_gnn;
 pub mod nmr_predict;
 pub mod stoichiometry;
 
