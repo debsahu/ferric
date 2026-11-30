@@ -61,6 +61,23 @@ pub fn write_mol_v2000(mol: &Molecule) -> Result<String, ChemError> {
         ));
     }
 
+    let needs_stereo_layout = mol.needs_2d_coords()
+        && (mol.atoms.iter().any(|a| a.parity.is_some())
+            || mol.bonds.iter().any(|b| {
+                matches!(
+                    b.double_geometry,
+                    DoubleBondGeometry::Cis { .. } | DoubleBondGeometry::Trans { .. }
+                )
+            }));
+    let mol_cow: std::borrow::Cow<'_, Molecule> = if needs_stereo_layout {
+        let mut copy = mol.clone();
+        super::layout::clean_2d(&mut copy);
+        std::borrow::Cow::Owned(copy)
+    } else {
+        std::borrow::Cow::Borrowed(mol)
+    };
+    let mol = mol_cow.as_ref();
+
     let is_3d = mol.has_3d_coords();
     let dim_code = if is_3d { "3D" } else { "2D" };
     let mut out = String::new();
@@ -198,6 +215,23 @@ pub fn write_mol_v2000(mol: &Molecule) -> Result<String, ChemError> {
 /// Write a `Molecule` in MDL Extended Molfile V3000 format (supports arbitrary atom counts,
 /// `CFG=` stereobonds, `CHG=`, `MASS=`, `RAD=`, `ENDPTS=` multi-center organometallic bonds, and `SUP` Sgroups).
 pub fn write_mol_v3000(mol: &Molecule) -> String {
+    let needs_stereo_layout = mol.needs_2d_coords()
+        && (mol.atoms.iter().any(|a| a.parity.is_some())
+            || mol.bonds.iter().any(|b| {
+                matches!(
+                    b.double_geometry,
+                    DoubleBondGeometry::Cis { .. } | DoubleBondGeometry::Trans { .. }
+                )
+            }));
+    let mol_cow: std::borrow::Cow<'_, Molecule> = if needs_stereo_layout {
+        let mut copy = mol.clone();
+        super::layout::clean_2d(&mut copy);
+        std::borrow::Cow::Owned(copy)
+    } else {
+        std::borrow::Cow::Borrowed(mol)
+    };
+    let mol = mol_cow.as_ref();
+
     let is_3d = mol.has_3d_coords();
     let dim_code = if is_3d { "3D" } else { "2D" };
     let mut out = String::new();

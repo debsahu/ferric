@@ -538,199 +538,135 @@ impl AnalytMol {
         rings
     }
 
-    /// Hückel `4n + 2` aromaticity perception across small rings and fused ring systems (`rings.ts`).
-    pub fn aromatic_atoms(&self) -> Vec<bool> {
+    fn covalent_ring_edges(&self) -> Vec<(usize, usize, usize)> {
         let n = self.atoms.len();
-        let mut arom = vec![false; n];
-        for b in &self.bonds {
-            if b.aromatic && b.a < n && b.b < n {
-                arom[b.a] = true;
-                arom[b.b] = true;
-            }
-        }
-        let rings = self.sssr_rings();
-        if rings.is_empty() {
-            return arom;
-        }
-        let adj = self.adjacency();
-
-        // Check individual SSSR rings and fused pairs for Hückel 4n+2 pi electrons.
-        let pi_electrons = |i: usize, ring_set: &HashSet<usize>| -> Option<usize> {
-            let a = &self.atoms[i];
-            let el = a.element.as_str();
-            if !matches!(el, "C" | "N" | "O" | "S" | "Se" | "B" | "P" | "As") {
-                return None;
-            }
-            let h = self.total_h_count(i);
-            let mut in_ring_double = 0usize;
-            let mut exo_double_hetero = false;
-            let mut total_heavy_deg = 0usize;
-            for &(nb, bi) in &adj[i] {
-                let b = &self.bonds[bi];
-                if b.order == 0 {
-                    continue;
-                }
-                if self.atoms[nb].element == "H" && self.atoms[nb].isotope.unwrap_or(1) == 1 {
-                    continue;
-                }
-                total_heavy_deg += 1;
-                if ring_set.contains(&nb) {
-                    if b.order == 2 || b.aromatic {
-                        in_ring_double += 1;
-                    }
-                } else if b.order == 2 {
-                    let nb_el = self.atoms[nb].element.as_str();
-                    if matches!(nb_el, "O" | "S" | "N") {
-                        exo_double_hetero = true;
-                    } else {
-                        return None;
-                    }
-                } else if b.order >= 3 {
-                    return None;
-                }
-            }
-            let total_deg = total_heavy_deg + h as usize;
-            match (el, a.formal_charge) {
-                ("C", 0) => {
-                    if in_ring_double >= 1 && total_deg == 3 {
-                        Some(1)
-                    } else if exo_double_hetero && total_deg == 3 {
-                        Some(0)
-                    } else {
-                        None
-                    }
-                }
-                ("C", -1) => {
-                    if in_ring_double == 0 && total_deg <= 3 {
-                        Some(2)
-                    } else {
-                        None
-                    }
-                }
-                ("C", 1) => {
-                    if in_ring_double == 0 && total_deg == 3 {
-                        Some(0)
-                    } else {
-                        None
-                    }
-                }
-                ("N" | "P" | "As", 0) => {
-                    if in_ring_double >= 1 && total_deg == 2 {
-                        Some(1)
-                    } else if in_ring_double == 0 && total_deg == 3 {
-                        Some(2)
-                    } else {
-                        None
-                    }
-                }
-                ("N", 1) => {
-                    if in_ring_double >= 1 && total_deg == 3 {
-                        Some(1)
-                    } else {
-                        None
-                    }
-                }
-                ("N", -1) => {
-                    if in_ring_double == 0 && total_deg == 2 {
-                        Some(2)
-                    } else {
-                        None
-                    }
-                }
-                ("O" | "S" | "Se", 0) => {
-                    if in_ring_double == 0 && total_deg == 2 {
-                        Some(2)
-                    } else {
-                        None
-                    }
-                }
-                ("O" | "S", 1) => {
-                    if in_ring_double >= 1 && total_deg == 2 {
-                        Some(1)
-                    } else {
-                        None
-                    }
-                }
-                ("B", 0) => {
-                    if in_ring_double == 0 && total_deg == 3 {
-                        Some(0)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        };
-
-        for r in &rings {
-            if r.len() > 10 {
+        let mut edges = Vec::new();
+        for (bi, b) in self.bonds.iter().enumerate() {
+            if b.order == 0 || b.a >= n || b.b >= n || b.a == b.b {
                 continue;
             }
-            let set: HashSet<usize> = r.iter().copied().collect();
-            let mut sum = 0usize;
-            let mut ok = true;
-            for &v in r {
-                if let Some(p) = pi_electrons(v, &set) {
-                    sum += p;
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok && sum >= 2 && (sum - 2).is_multiple_of(4) {
-                for &v in r {
-                    arom[v] = true;
-                }
-            }
+            edges.push((b.a, b.b, bi));
         }
+        edges
+    }
 
-        // Propagate bond.aromatic knowledge if fused 10-pi or 14-pi perimeter holds.
-        if rings.len() >= 2 {
-            for i in 0..rings.len() {
-                for j in (i + 1)..rings.len() {
-                    let s1: HashSet<usize> = rings[i].iter().copied().collect();
-                    let s2: HashSet<usize> = rings[j].iter().copied().collect();
-                    let shared: Vec<usize> = s1.intersection(&s2).copied().collect();
-                    if shared.len() == 2 {
-                        let union_set: HashSet<usize> = s1.union(&s2).copied().collect();
-                        if union_set.len() <= 14 {
-                            let mut sum = 0usize;
-                            let mut ok = true;
-                            for &v in &union_set {
-                                if let Some(p) = pi_electrons(v, &union_set) {
-                                    sum += p;
-                                } else {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if ok && sum >= 2 && (sum - 2).is_multiple_of(4) {
-                                for &v in &union_set {
-                                    arom[v] = true;
-                                }
-                            }
+    /// Canonical, strictly atom-order, bond-order, and Kekule-form invariant Huckel 4n+2
+    /// aromaticity perception returning `(aromatic_atoms, aromatic_bonds)`.
+    pub fn perceive_aromaticity_flags(&self) -> (Vec<bool>, Vec<bool>) {
+        use std::collections::BTreeSet;
+        let n = self.atoms.len();
+        let cov_edges = self.covalent_ring_edges();
+        let adj = self.adjacency();
+        crate::octet_mol::stereo::perceive_huckel_graph_aromaticity(
+            n,
+            &cov_edges,
+            self.bonds.len(),
+            |i, block_bonds: &BTreeSet<usize>| {
+                let a = &self.atoms[i];
+                let el = a.element.as_str();
+                if !matches!(el, "C" | "N" | "O" | "S" | "Se" | "Te" | "B" | "P" | "As") {
+                    return None;
+                }
+                let mut endo_block_double = 0usize;
+                let mut endo_block_arom = 0usize;
+                let mut exo_double_hetero = false;
+                let mut total_heavy_deg = 0usize;
+                for &(nb, bi) in &adj[i] {
+                    let b = &self.bonds[bi];
+                    if b.order == 0 {
+                        continue;
+                    }
+                    if self.atoms[nb].element == "H" && self.atoms[nb].isotope.unwrap_or(1) == 1 {
+                        continue;
+                    }
+                    total_heavy_deg += 1;
+                    if block_bonds.contains(&bi) {
+                        if b.order >= 3 {
+                            return None;
+                        } else if b.order == 2 {
+                            endo_block_double += 1;
+                        } else if b.aromatic {
+                            endo_block_arom += 1;
+                        }
+                    } else if b.order >= 3 {
+                        return None;
+                    } else if b.order == 2 {
+                        let nb_el = self.atoms[nb].element.as_str();
+                        if matches!(nb_el, "O" | "S" | "Se" | "N") {
+                            exo_double_hetero = true;
+                        } else {
+                            return None;
                         }
                     }
                 }
-            }
-        }
-        arom
+                let h = self.total_h_count(i);
+                let total_deg = total_heavy_deg + h as usize;
+                if total_deg >= 4 || endo_block_double > 1 {
+                    return None;
+                }
+                let block_unkekulized = block_bonds.iter().any(|&bi| self.bonds[bi].aromatic)
+                    && !block_bonds.iter().any(|&bi| self.bonds[bi].order == 2);
+                let has_unkek_arom = block_unkekulized && endo_block_arom > 0;
+
+                match (el, a.formal_charge) {
+                    ("C", 0) => {
+                        if exo_double_hetero {
+                            (endo_block_double == 0 && total_deg == 3).then_some(0)
+                        } else if (endo_block_double == 1 || has_unkek_arom) && total_deg == 3 {
+                            Some(1)
+                        } else {
+                            None
+                        }
+                    }
+                    ("C", -1) => (endo_block_double == 0 && !exo_double_hetero && total_deg <= 3)
+                        .then_some(2),
+                    ("C", 1) => (endo_block_double == 0 && !exo_double_hetero && total_deg <= 3)
+                        .then_some(0),
+                    ("N" | "P" | "As", 0) => {
+                        if exo_double_hetero {
+                            None
+                        } else if endo_block_double == 1 && total_deg == 2 {
+                            Some(1)
+                        } else if endo_block_double == 0 && total_deg == 3 {
+                            Some(2)
+                        } else if has_unkek_arom && endo_block_double == 0 && total_deg == 2 {
+                            Some(1)
+                        } else {
+                            None
+                        }
+                    }
+                    ("N", 1) => ((endo_block_double == 1 || has_unkek_arom)
+                        && !exo_double_hetero
+                        && total_deg == 3)
+                        .then_some(1),
+                    ("N", -1) => (endo_block_double == 0 && !exo_double_hetero && total_deg == 2)
+                        .then_some(2),
+                    ("O" | "S" | "Se" | "Te", 0) => {
+                        (endo_block_double == 0 && !exo_double_hetero && total_deg == 2)
+                            .then_some(2)
+                    }
+                    ("O" | "S", 1) => ((endo_block_double == 1 || has_unkek_arom)
+                        && !exo_double_hetero
+                        && total_deg == 2)
+                        .then_some(1),
+                    ("B", 0) => (endo_block_double == 0 && !exo_double_hetero && total_deg == 3)
+                        .then_some(0),
+                    _ => None,
+                }
+            },
+        )
     }
 
-    /// Update `bond.aromatic` flags from `aromatic_atoms()` across ring bonds.
+    /// Huckel `4n + 2` aromaticity perception across isolated and fused ring systems.
+    pub fn aromatic_atoms(&self) -> Vec<bool> {
+        self.perceive_aromaticity_flags().0
+    }
+
+    /// Update `bond.aromatic` flags from canonical Huckel aromaticity perception.
     pub fn perceive_aromaticity(&mut self) {
-        let arom = self.aromatic_atoms();
-        let rings = self.sssr_rings();
-        for r in &rings {
-            if r.iter().all(|&v| arom[v]) {
-                for k in 0..r.len() {
-                    let u = r[k];
-                    let v = r[(k + 1) % r.len()];
-                    if let Some(bi) = self.bond_between(u, v) {
-                        self.bonds[bi].aromatic = true;
-                    }
-                }
-            }
+        let (_, arom_bonds) = self.perceive_aromaticity_flags();
+        for (bi, is_a) in arom_bonds.into_iter().enumerate() {
+            self.bonds[bi].aromatic = is_a;
         }
     }
 
@@ -1081,8 +1017,114 @@ impl AnalytMol {
         // Normalize hypervalent nitro `-N(=O)=O` if present and Kekulize aromatic rings.
         mol.kekulize(&arom_atoms)?;
         mol.perceive_aromaticity();
+        mol.mark_unspecified_double_bonds_either();
         mol.generate_2d_coords_if_missing();
         Ok(mol)
+    }
+
+    /// Mark stereogenic double bonds lacking complete SMILES `/` or `\` geometry as `BondStereoTag::Either`
+    /// so unspecified alkene stereochemistry remains unspecified after coordinate layout or permutation.
+    fn mark_unspecified_double_bonds_either(&mut self) {
+        let n = self.atoms.len();
+        if n < 4 || self.bonds.is_empty() {
+            return;
+        }
+        let adj = self.adjacency();
+        let cov_edges = self.covalent_ring_edges();
+        let (arom_atoms, arom_bonds) = self.perceive_aromaticity_flags();
+        let mancude_z = compute_analyt_mancude_z(self, &arom_atoms, &arom_bonds);
+        let h_sig = implicit_h_cip_signature();
+
+        for bi in 0..self.bonds.len() {
+            let b = &self.bonds[bi];
+            if b.order != 2 || b.aromatic || b.stereo != BondStereoTag::None {
+                continue;
+            }
+            if crate::octet_mol::stereo::edge_in_cycle_up_to(n, &cov_edges, bi, 7) {
+                continue;
+            }
+            let u = b.a;
+            let v = b.b;
+            if !matches!(self.atoms[u].element.as_str(), "C" | "N" | "Si" | "Ge")
+                || !matches!(self.atoms[v].element.as_str(), "C" | "N" | "Si" | "Ge")
+            {
+                continue;
+            }
+            let u_subs: Vec<(usize, usize)> =
+                adj[u].iter().copied().filter(|&(x, _)| x != v).collect();
+            let v_subs: Vec<(usize, usize)> =
+                adj[v].iter().copied().filter(|&(x, _)| x != u).collect();
+            if u_subs.is_empty() || u_subs.len() > 2 || v_subs.is_empty() || v_subs.len() > 2 {
+                continue;
+            }
+            let distinct_end = |center: usize,
+                                subs: &[(usize, usize)]|
+             -> Option<(usize, Option<(usize, usize)>)> {
+                if subs.len() == 1 {
+                    if self.implicit_h_count(center) == 1 {
+                        let s0 = cip_branch_signature(
+                            self,
+                            &adj,
+                            &arom_bonds,
+                            &mancude_z,
+                            center,
+                            subs[0].0,
+                            6,
+                        );
+                        if s0 == h_sig {
+                            return None;
+                        }
+                        Some((subs[0].1, None))
+                    } else {
+                        None
+                    }
+                } else {
+                    let s0 = cip_branch_signature(
+                        self,
+                        &adj,
+                        &arom_bonds,
+                        &mancude_z,
+                        center,
+                        subs[0].0,
+                        6,
+                    );
+                    let s1 = cip_branch_signature(
+                        self,
+                        &adj,
+                        &arom_bonds,
+                        &mancude_z,
+                        center,
+                        subs[1].0,
+                        6,
+                    );
+                    if s0 == s1 {
+                        None
+                    } else if s0 > s1 {
+                        Some((subs[0].1, Some(subs[1])))
+                    } else {
+                        Some((subs[1].1, Some(subs[0])))
+                    }
+                }
+            };
+            let Some((bond_u, other_u)) = distinct_end(u, &u_subs) else {
+                continue;
+            };
+            let Some((bond_v, other_v)) = distinct_end(v, &v_subs) else {
+                continue;
+            };
+            let has_dir = |b_idx: usize, alt: Option<(usize, usize)>| -> bool {
+                let is_dir = |idx: usize| {
+                    matches!(
+                        self.bonds[idx].stereo,
+                        BondStereoTag::Slash | BondStereoTag::Backslash
+                    )
+                };
+                is_dir(b_idx) || alt.is_some_and(|(_, abi)| is_dir(abi))
+            };
+            if !(has_dir(bond_u, other_u) && has_dir(bond_v, other_v)) {
+                self.bonds[bi].stereo = BondStereoTag::Either;
+            }
+        }
     }
 
     /// Generate clean deterministic 2D coordinates when all atoms are at `(0, 0)`.
@@ -1428,6 +1470,9 @@ impl AnalytMol {
             return out;
         }
         let adj = self.adjacency();
+        let (arom_atoms, arom_bonds) = self.perceive_aromaticity_flags();
+        let mancude_z = compute_analyt_mancude_z(self, &arom_atoms, &arom_bonds);
+        let h_sig = implicit_h_cip_signature();
 
         // 1. Tetrahedral (R)/(S) perception
         for i in 0..n {
@@ -1478,9 +1523,9 @@ impl AnalytMol {
                 .iter()
                 .map(|&s| {
                     if s == SMILES_BRACKET_H_SENTINEL {
-                        vec![1, 1]
+                        h_sig.clone()
                     } else {
-                        cip_branch_signature(self, &adj, i, s, 7)
+                        cip_branch_signature(self, &adj, &arom_bonds, &mancude_z, i, s, 7)
                     }
                 })
                 .collect();
@@ -1595,9 +1640,9 @@ impl AnalytMol {
         }
 
         // 2. Double-bond (E)/(Z) perception
-        let rings = self.sssr_rings();
+        let cov_edges = self.covalent_ring_edges();
         for (bi, b) in self.bonds.iter().enumerate() {
-            if b.order != 2 || b.aromatic {
+            if b.order != 2 || b.aromatic || arom_bonds[bi] {
                 continue;
             }
             match b.stereo {
@@ -1613,10 +1658,7 @@ impl AnalytMol {
                 _ => {}
             }
             // Skip small rings (< 8 members) where E/Z is typically omitted by IUPAC unless explicit
-            if rings
-                .iter()
-                .any(|r| r.len() < 8 && r.contains(&b.a) && r.contains(&b.b))
-            {
+            if crate::octet_mol::stereo::edge_in_cycle_up_to(n, &cov_edges, bi, 7) {
                 continue;
             }
             let u = b.a;
@@ -1636,8 +1678,16 @@ impl AnalytMol {
              -> Option<(usize, usize, Option<(usize, usize)>)> {
                 if subs.len() == 1 {
                     if self.implicit_h_count(center) == 1 {
-                        let s0 = cip_branch_signature(self, &adj, center, subs[0].0, 6);
-                        if s0 == vec![1, 1] {
+                        let s0 = cip_branch_signature(
+                            self,
+                            &adj,
+                            &arom_bonds,
+                            &mancude_z,
+                            center,
+                            subs[0].0,
+                            6,
+                        );
+                        if s0 == h_sig {
                             return None;
                         }
                         Some((subs[0].0, subs[0].1, None))
@@ -1645,8 +1695,24 @@ impl AnalytMol {
                         None
                     }
                 } else {
-                    let s0 = cip_branch_signature(self, &adj, center, subs[0].0, 6);
-                    let s1 = cip_branch_signature(self, &adj, center, subs[1].0, 6);
+                    let s0 = cip_branch_signature(
+                        self,
+                        &adj,
+                        &arom_bonds,
+                        &mancude_z,
+                        center,
+                        subs[0].0,
+                        6,
+                    );
+                    let s1 = cip_branch_signature(
+                        self,
+                        &adj,
+                        &arom_bonds,
+                        &mancude_z,
+                        center,
+                        subs[1].0,
+                        6,
+                    );
                     if s0 == s1 {
                         return None;
                     }
@@ -1714,24 +1780,70 @@ impl AnalytMol {
     }
 }
 
+fn implicit_h_cip_signature() -> Vec<u32> {
+    vec![(100u32 << 12) | 3, 0xFFFF_FFFE]
+}
+
+fn default_mass_for_z(z: u8) -> u16 {
+    crate::octet_mol::DEFAULT_MASS_NUMBERS
+        .get(z as usize)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn compute_analyt_mancude_z(
+    mol: &AnalytMol,
+    arom_atoms: &[bool],
+    arom_bonds: &[bool],
+) -> Vec<Option<u32>> {
+    let n = mol.atoms.len();
+    let mut mancude = vec![None; n];
+    for (i, slot) in mancude.iter_mut().enumerate() {
+        if !arom_atoms.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let mut sum_z = 0u32;
+        let mut cnt = 0u32;
+        for (bi, b) in mol.bonds.iter().enumerate() {
+            if !arom_bonds.get(bi).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(nb) = b.other(i) {
+                if arom_atoms.get(nb).copied().unwrap_or(false) {
+                    sum_z += (atomic_number(&mol.atoms[nb].element) as u32) * 100;
+                    cnt += 1;
+                }
+            }
+        }
+        *slot = (sum_z + cnt / 2).checked_div(cnt);
+    }
+    mancude
+}
+
 /// Hierarchical CIP branch priority signature `(Z_root, mass_root, sphere_1_sorted..., sphere_2_sorted...)`.
 fn cip_branch_signature(
     mol: &AnalytMol,
     adj: &[Vec<(usize, usize)>],
+    arom_bonds: &[bool],
+    mancude_z: &[Option<u32>],
     from: usize,
     start: usize,
     max_depth: usize,
 ) -> Vec<u32> {
     let atom_code = |idx: usize| -> u32 {
         let a = &mol.atoms[idx];
-        let z = atomic_number(&a.element) as u32;
-        let iso = a.isotope.unwrap_or(0) as u32;
-        (z << 10) | iso
+        let z = atomic_number(&a.element);
+        let z_scaled = (z as u32) * 100;
+        let mass_field = match a.isotope {
+            Some(iso) => (iso as u32).min(1023) * 2,
+            None => (default_mass_for_z(z) as u32).min(1023) * 2 + 1,
+        };
+        (z_scaled << 12) | mass_field
     };
     let ghost_code = |idx: usize| -> u32 {
         let a = &mol.atoms[idx];
-        let z = atomic_number(&a.element) as u32;
-        z << 10 // duplicate atom for multiple bond (mass 0 tie-break below real isotope if needed)
+        let z_scaled = (atomic_number(&a.element) as u32) * 100;
+        z_scaled << 12 // duplicate atom for multiple bond (mass 0 tie-break below real isotope)
     };
 
     let mut sig = vec![atom_code(start)];
@@ -1753,10 +1865,14 @@ fn cip_branch_signature(
             // Implicit hydrogens on `cur`
             let h_imp = mol.implicit_h_count(*cur);
             for _ in 0..h_imp {
-                sphere_codes.push(1u32 << 10);
+                sphere_codes.push((100u32 << 12) | 3);
             }
             for &(nb, bi) in &adj[*cur] {
-                let bo = mol.bonds[bi].order.max(1);
+                let bo = if arom_bonds.get(bi).copied().unwrap_or(false) {
+                    1
+                } else {
+                    mol.bonds[bi].order.max(1)
+                };
                 if nb == *prev {
                     // Add (bo - 1) ghost copies pointing back along the incoming multiple bond
                     for _ in 1..bo {
@@ -1783,6 +1899,10 @@ fn cip_branch_signature(
                         next_frontier.push((*cur, nb, true, path.clone()));
                     }
                 }
+            }
+            if let Some(mz) = mancude_z.get(*cur).copied().flatten() {
+                sphere_codes.push(mz << 12);
+                next_frontier.push((*cur, *cur, true, path.clone()));
             }
         }
         sphere_codes.sort_unstable_by(|a, b| b.cmp(a));

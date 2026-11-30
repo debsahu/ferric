@@ -66,7 +66,8 @@ pub const SOLVENT_NAMES: [&str; SOLVENT_DIM] = [
 ];
 
 fn normalize_solvent_str(raw: &str) -> String {
-    raw.trim()
+    let base = raw
+        .trim()
         .to_ascii_lowercase()
         .replace('₀', "0")
         .replace('₁', "1")
@@ -80,6 +81,30 @@ fn normalize_solvent_str(raw: &str) -> String {
         .replace('₉', "9")
         .replace('\u{2013}', "-")
         .replace("cd3od/d4", "cd3od")
+        .replace("v/v", " ")
+        .replace("w/w", " ")
+        .replace("w/v", " ")
+        .replace("v/w", " ");
+
+    // Replace "w/" ("with") when preceded by start or non-alphanumeric (e.g. "cdcl3 w/ 0.03% tms").
+    let bytes = base.as_bytes();
+    let mut cleaned = String::with_capacity(base.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len()
+            && bytes[i] == b'w'
+            && bytes[i + 1] == b'/'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            cleaned.push_str("with ");
+            i += 2;
+        } else {
+            let ch = base[i..].chars().next().unwrap();
+            cleaned.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    cleaned
 }
 
 fn has_word_token(s: &str, token: &str) -> bool {
@@ -127,6 +152,11 @@ fn has_non_canonical_solvent_keyword(s: &str) -> bool {
         || s.contains("dimethylformamide")
         || s.contains("ccl4")
         || s.contains("tetrachloroethane")
+        || s.contains("hexafluoroacetone")
+        || s.contains("acetylacetone")
+        || s.contains("fluoroacetone")
+        || s.contains("chloroacetone")
+        || s.contains("bromoacetone")
 }
 
 fn canonical_class_mask(s: &str) -> u8 {
@@ -165,6 +195,7 @@ fn canonical_class_mask(s: &str) -> u8 {
         || s.contains("2h2o")
         || s.contains("deuterium oxide")
         || s.contains("deuteriumoxide")
+        || s.contains("deuterated water")
         || s.contains("heavy water")
         || s.contains("water-d2")
         || has_word_token(s, "water")
@@ -209,6 +240,15 @@ fn split_mixture_components(s: &str) -> Vec<&str> {
     parts.into_iter().filter(|p| !p.is_empty()).collect()
 }
 
+fn is_reference_additive_part(part: &str) -> bool {
+    (has_word_token(part, "tms")
+        || has_word_token(part, "tetramethylsilane")
+        || has_word_token(part, "dss")
+        || has_word_token(part, "tsp"))
+        && canonical_class_mask(part) == 0
+        && !has_non_canonical_solvent_keyword(part)
+}
+
 /// Map a solvent string to one of the 7 canonical solvent class indices.
 ///
 /// Indices:
@@ -223,8 +263,13 @@ pub fn solvent_to_index(solvent: Option<&str>) -> usize {
     }
 
     // Explicit mixture delimiters (`+`, `/`, `&`, `;`, or non-ratio `:`):
-    // map to Other (6), except pure aqueous H2O/D2O mixtures (which map to D2O = 3).
-    let parts = split_mixture_components(&s);
+    // map to Other (6), except pure aqueous H2O/D2O mixtures (which map to D2O = 3)
+    // and single solvents paired with an internal NMR reference additive (e.g. TMS/DSS/TSP).
+    let raw_parts = split_mixture_components(&s);
+    let parts: Vec<&str> = raw_parts
+        .into_iter()
+        .filter(|p| !is_reference_additive_part(p))
+        .collect();
     if parts.len() >= 2 {
         let mut all_aqueous = true;
         let mut saw_d2o = false;
@@ -237,7 +282,13 @@ pub fn solvent_to_index(solvent: Option<&str>) -> usize {
                 all_aqueous = false;
                 break;
             }
-            if part.contains("d2o") || part.contains("2h2o") || part.contains("deuterium") {
+            if part.contains("d2o")
+                || part.contains("2h2o")
+                || part.contains("deuterium")
+                || part.contains("heavy water")
+                || part.contains("deuterated water")
+                || part.contains("water-d2")
+            {
                 saw_d2o = true;
             }
         }
@@ -398,8 +449,6 @@ struct InvariantRingInfo {
     atom_ring_fused: Vec<bool>,
     /// Minimum cycle length (3..=25) through each heavy bond.
     bond_min_ring: Vec<Option<usize>>,
-    /// Order-independent canonical vertex sets of shortest cycles of size <= 10 (for aromaticity).
-    arom_cycles: Vec<Vec<usize>>,
 }
 
 struct DagPathCtx<'a> {
@@ -485,7 +534,6 @@ fn compute_invariant_rings_and_bonds(
     let mut atom_ring_mask = vec![0u16; n];
     let mut bond_min_ring = vec![None; bonds.len()];
     let mut small_cycles: HashSet<Vec<usize>> = HashSet::new();
-    let mut arom_cycles_set: HashSet<Vec<usize>> = HashSet::new();
     let mut force_ring_fusion = vec![false; n];
 
     for (bi, bond) in bonds.iter().enumerate() {
@@ -513,7 +561,7 @@ fn compute_invariant_rings_and_bonds(
             }
         }
 
-        if cyc_len <= 10 {
+        if cyc_len <= 7 {
             if paths_u[v] <= 32 {
                 let mut found = Vec::new();
                 let mut path = Vec::with_capacity(cyc_len);
@@ -529,12 +577,9 @@ fn compute_invariant_rings_and_bonds(
                 };
                 enumerate_shortest_dag_paths(&ctx, u, 0, &mut path, &mut found);
                 for cyc in found {
-                    if cyc_len <= 7 {
-                        small_cycles.insert(cyc.clone());
-                    }
-                    arom_cycles_set.insert(cyc);
+                    small_cycles.insert(cyc);
                 }
-            } else if cyc_len <= 7 {
+            } else {
                 // Bounded fallback for dense synthetic graphs with >32 tied shortest cycles:
                 // still strictly permutation-invariant.
                 for x in 0..n {
@@ -597,14 +642,10 @@ fn compute_invariant_rings_and_bonds(
         })
         .collect();
 
-    let mut arom_cycles: Vec<Vec<usize>> = arom_cycles_set.into_iter().collect();
-    arom_cycles.sort();
-
     InvariantRingInfo {
         atom_ring_sizes,
         atom_ring_fused,
         bond_min_ring,
-        arom_cycles,
     }
 }
 
@@ -613,181 +654,124 @@ fn perceive_invariant_aromaticity(
     atoms: &[HeavyAtomInfo],
     bonds: &[HeavyBondInfo],
     adj: &[Vec<(usize, usize)>],
-    arom_cycles: &[Vec<usize>],
     eta: &[Option<usize>],
-) -> Vec<bool> {
-    let mut arom = vec![false; n];
-    for b in bonds {
-        if b.aromatic && b.a < n && b.b < n {
-            arom[b.a] = true;
-            arom[b.b] = true;
+) -> (Vec<bool>, Vec<bool>) {
+    use std::collections::BTreeSet;
+    let mut cov_edges = Vec::new();
+    for (bi, b) in bonds.iter().enumerate() {
+        if b.order == 0 || b.a >= n || b.b >= n || b.a == b.b {
+            continue;
         }
+        cov_edges.push((b.a, b.b, bi));
     }
-    if !arom_cycles.is_empty() {
-        let pi_electrons = |i: usize, ring_set: &HashSet<usize>| -> Option<usize> {
-            let a = &atoms[i];
-            let el = a.el.as_str();
-            if !matches!(el, "C" | "N" | "O" | "S" | "Se" | "B" | "P" | "As") {
-                return None;
-            }
-            let h = a.total_h;
-            let mut in_ring_double = 0usize;
-            let mut exo_double_hetero = false;
-            let mut total_heavy_deg = 0usize;
-            for &(nb, bi) in &adj[i] {
-                let b = &bonds[bi];
-                if b.order == 0 {
-                    continue;
-                }
-                total_heavy_deg += 1;
-                if ring_set.contains(&nb) {
-                    if b.order == 2 || b.aromatic {
-                        in_ring_double += 1;
-                    }
-                } else if b.order == 2 {
-                    let nb_el = atoms[nb].el.as_str();
-                    if matches!(nb_el, "O" | "S" | "N") {
-                        exo_double_hetero = true;
-                    } else {
-                        return None;
-                    }
-                } else if b.order >= 3 {
+
+    let (mut arom, mut arom_bonds) =
+        crate::octet_mol::stereo::perceive_huckel_graph_aromaticity(
+            n,
+            &cov_edges,
+            bonds.len(),
+            |i, block_bonds: &BTreeSet<usize>| {
+                let a = &atoms[i];
+                let el = a.el.as_str();
+                if !matches!(el, "C" | "N" | "O" | "S" | "Se" | "Te" | "B" | "P" | "As") {
                     return None;
                 }
-            }
-            let total_deg = total_heavy_deg + h as usize;
-            match (el, a.charge) {
-                ("C", 0) => {
-                    if in_ring_double >= 1 && total_deg == 3 {
-                        Some(1)
-                    } else if exo_double_hetero && total_deg == 3 {
-                        Some(0)
-                    } else {
-                        None
+                let mut endo_block_double = 0usize;
+                let mut endo_block_arom = 0usize;
+                let mut exo_double_hetero = false;
+                let mut total_heavy_deg = 0usize;
+                for &(nb, bi) in &adj[i] {
+                    let b = &bonds[bi];
+                    if b.order == 0 {
+                        continue;
                     }
-                }
-                ("C", -1) => {
-                    if in_ring_double == 0 && total_deg <= 3 {
-                        Some(2)
-                    } else {
-                        None
-                    }
-                }
-                ("C", 1) => {
-                    if in_ring_double == 0 && total_deg == 3 {
-                        Some(0)
-                    } else {
-                        None
-                    }
-                }
-                ("N" | "P" | "As", 0) => {
-                    if in_ring_double >= 1 && total_deg == 2 {
-                        Some(1)
-                    } else if in_ring_double == 0 && total_deg == 3 {
-                        Some(2)
-                    } else {
-                        None
-                    }
-                }
-                ("N", 1) => {
-                    if in_ring_double >= 1 && total_deg == 3 {
-                        Some(1)
-                    } else {
-                        None
-                    }
-                }
-                ("N", -1) => {
-                    if in_ring_double == 0 && total_deg == 2 {
-                        Some(2)
-                    } else {
-                        None
-                    }
-                }
-                ("O" | "S" | "Se", 0) => {
-                    if in_ring_double == 0 && total_deg == 2 {
-                        Some(2)
-                    } else {
-                        None
-                    }
-                }
-                ("O" | "S", 1) => {
-                    if in_ring_double >= 1 && total_deg == 2 {
-                        Some(1)
-                    } else {
-                        None
-                    }
-                }
-                ("B", 0) => {
-                    if in_ring_double == 0 && total_deg == 3 {
-                        Some(0)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        };
-
-        let cycle_sets: Vec<HashSet<usize>> = arom_cycles
-            .iter()
-            .map(|r| r.iter().copied().collect())
-            .collect();
-
-        for set in &cycle_sets {
-            let mut sum = 0usize;
-            let mut ok = true;
-            for &v in set {
-                if let Some(p) = pi_electrons(v, set) {
-                    sum += p;
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok && sum >= 2 && (sum - 2).is_multiple_of(4) {
-                for &v in set {
-                    arom[v] = true;
-                }
-            }
-        }
-
-        if cycle_sets.len() >= 2 && cycle_sets.len() <= 256 {
-            for i in 0..cycle_sets.len() {
-                for j in (i + 1)..cycle_sets.len() {
-                    let s1 = &cycle_sets[i];
-                    let s2 = &cycle_sets[j];
-                    let shared_count = s1.intersection(s2).count();
-                    if shared_count == 2 {
-                        let union_set: HashSet<usize> = s1.union(s2).copied().collect();
-                        if union_set.len() <= 14 {
-                            let mut sum = 0usize;
-                            let mut ok = true;
-                            for &v in &union_set {
-                                if let Some(p) = pi_electrons(v, &union_set) {
-                                    sum += p;
-                                } else {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if ok && sum >= 2 && (sum - 2).is_multiple_of(4) {
-                                for &v in &union_set {
-                                    arom[v] = true;
-                                }
-                            }
+                    total_heavy_deg += 1;
+                    if block_bonds.contains(&bi) {
+                        if b.order >= 3 {
+                            return None;
+                        } else if b.order == 2 {
+                            endo_block_double += 1;
+                        } else if b.aromatic {
+                            endo_block_arom += 1;
+                        }
+                    } else if b.order >= 3 {
+                        return None;
+                    } else if b.order == 2 {
+                        let nb_el = atoms[nb].el.as_str();
+                        if matches!(nb_el, "O" | "S" | "Se" | "N") {
+                            exo_double_hetero = true;
+                        } else {
+                            return None;
                         }
                     }
                 }
-            }
-        }
-    }
+                let total_deg = total_heavy_deg + a.total_h as usize;
+                if total_deg >= 4 || endo_block_double > 1 {
+                    return None;
+                }
+                let block_unkekulized = block_bonds.iter().any(|&bi| bonds[bi].aromatic)
+                    && !block_bonds.iter().any(|&bi| bonds[bi].order == 2);
+                let has_unkek_arom = block_unkekulized && endo_block_arom > 0;
+
+                match (el, a.charge) {
+                    ("C", 0) => {
+                        if exo_double_hetero {
+                            (endo_block_double == 0 && total_deg == 3).then_some(0)
+                        } else if (endo_block_double == 1 || has_unkek_arom) && total_deg == 3 {
+                            Some(1)
+                        } else {
+                            None
+                        }
+                    }
+                    ("C", -1) => (endo_block_double == 0 && !exo_double_hetero && total_deg <= 3)
+                        .then_some(2),
+                    ("C", 1) => (endo_block_double == 0 && !exo_double_hetero && total_deg <= 3)
+                        .then_some(0),
+                    ("N" | "P" | "As", 0) => {
+                        if exo_double_hetero {
+                            None
+                        } else if endo_block_double == 1 && total_deg == 2 {
+                            Some(1)
+                        } else if endo_block_double == 0 && total_deg == 3 {
+                            Some(2)
+                        } else if has_unkek_arom && endo_block_double == 0 && total_deg == 2 {
+                            Some(1)
+                        } else {
+                            None
+                        }
+                    }
+                    ("N", 1) => ((endo_block_double == 1 || has_unkek_arom)
+                        && !exo_double_hetero
+                        && total_deg == 3)
+                        .then_some(1),
+                    ("N", -1) => (endo_block_double == 0 && !exo_double_hetero && total_deg == 2)
+                        .then_some(2),
+                    ("O" | "S" | "Se" | "Te", 0) => {
+                        (endo_block_double == 0 && !exo_double_hetero && total_deg == 2)
+                            .then_some(2)
+                    }
+                    ("O" | "S", 1) => ((endo_block_double == 1 || has_unkek_arom)
+                        && !exo_double_hetero
+                        && total_deg == 2)
+                        .then_some(1),
+                    ("B", 0) => (endo_block_double == 0 && !exo_double_hetero && total_deg == 3)
+                        .then_some(0),
+                    _ => None,
+                }
+            },
+        );
 
     for i in 0..n {
         if eta[i].is_some() {
             arom[i] = false;
         }
     }
-    arom
+    for (bi, b) in bonds.iter().enumerate() {
+        if eta[b.a].is_some() || eta[b.b].is_some() {
+            arom_bonds[bi] = false;
+        }
+    }
+    (arom, arom_bonds)
 }
 
 fn legacy_heavy_sssr_rings(
@@ -1053,23 +1037,24 @@ pub fn try_extract_nmr_graph_features(
     }
 
     let ring_info = compute_invariant_rings_and_bonds(n, &bonds, &adj);
-    let aromatic =
-        perceive_invariant_aromaticity(n, &atoms, &bonds, &adj, &ring_info.arom_cycles, &eta);
+    let (aromatic, aromatic_bonds) = perceive_invariant_aromaticity(n, &atoms, &bonds, &adj, &eta);
     let atom_ring_sizes = &ring_info.atom_ring_sizes;
     let atom_ring_fused = &ring_info.atom_ring_fused;
     let bond_min_ring = &ring_info.bond_min_ring;
 
     // Pi-system and conjugation perception across heavy bonds.
+    // All aromatic bonds are treated uniformly regardless of arbitrary Kekule 1 vs 2 assignment.
     let mut has_double_or_triple = vec![false; n];
     let mut has_triple = vec![false; n];
     let mut num_double = vec![0usize; n];
     let mut pi_count = vec![0usize; n];
-    for b in &bonds {
-        if b.order >= 2 || b.aromatic || (aromatic[b.a] && aromatic[b.b]) {
+    for (bi, b) in bonds.iter().enumerate() {
+        let is_arom_bond = aromatic_bonds[bi];
+        if b.order >= 2 || is_arom_bond {
             pi_count[b.a] += 1;
             pi_count[b.b] += 1;
         }
-        if b.order >= 2 {
+        if b.order >= 2 && !is_arom_bond {
             has_double_or_triple[b.a] = true;
             has_double_or_triple[b.b] = true;
         }
@@ -1077,7 +1062,7 @@ pub fn try_extract_nmr_graph_features(
             has_triple[b.a] = true;
             has_triple[b.b] = true;
         }
-        if b.order == 2 && !b.aromatic {
+        if b.order == 2 && !is_arom_bond {
             num_double[b.a] += 1;
             num_double[b.b] += 1;
         }
@@ -1097,8 +1082,7 @@ pub fn try_extract_nmr_graph_features(
     let mut bond_conjugated = vec![false; bonds.len()];
     let mut atom_conjugated = vec![false; n];
     for (bi, b) in bonds.iter().enumerate() {
-        let is_arom_bond =
-            b.aromatic || (aromatic[b.a] && aromatic[b.b] && bond_min_ring[bi].is_some());
+        let is_arom_bond = aromatic_bonds[bi];
         let is_conj = if b.order == 0 {
             false
         } else if is_arom_bond {
@@ -1132,7 +1116,7 @@ pub fn try_extract_nmr_graph_features(
     for i in 0..n {
         if atoms[i].el == "C" && !aromatic[i] {
             let has_c_eq_o = adj[i].iter().any(|&(nb, bi)| {
-                !bonds[bi].aromatic && bonds[bi].order == 2 && atoms[nb].el == "O"
+                !aromatic_bonds[bi] && bonds[bi].order == 2 && atoms[nb].el == "O"
             });
             if has_c_eq_o {
                 is_carbonyl_c[i] = true;
@@ -1259,7 +1243,7 @@ pub fn try_extract_nmr_graph_features(
         let mut feat = [0.0f32; EDGE_FEAT_DIM];
 
         // [0..4] bond order (1, 2, 3, arom)
-        if b.aromatic || (aromatic[b.a] && aromatic[b.b] && bond_min_ring[bi].is_some()) {
+        if aromatic_bonds[bi] {
             feat[3] = 1.0;
         } else {
             match b.order {
@@ -1289,12 +1273,16 @@ pub fn try_extract_nmr_graph_features(
         }
 
         // [11..14] stereo (none, E/trans, Z/cis)
-        let ez = match b.stereo {
-            BondStereoTag::Trans => Some('E'),
-            BondStereoTag::Cis => Some('Z'),
-            BondStereoTag::Either => None,
-            _ if bond_min_ring[bi].is_some_and(|l| l < 8) => None,
-            _ => stereo.bond_ez.get(&b.orig_bond_idx).copied(),
+        let ez = if aromatic_bonds[bi] {
+            None
+        } else {
+            match b.stereo {
+                BondStereoTag::Trans => Some('E'),
+                BondStereoTag::Cis => Some('Z'),
+                BondStereoTag::Either => None,
+                _ if bond_min_ring[bi].is_some_and(|l| l < 8) => None,
+                _ => stereo.bond_ez.get(&b.orig_bond_idx).copied(),
+            }
         };
         match ez {
             Some('E') => feat[12] = 1.0,
@@ -1757,11 +1745,13 @@ pub struct QuantLinear {
     pub bias: Vec<f32>,
 }
 
-/// Maximum finite parameter bounds for P2-5 deserialization and inference safety.
+/// Maximum finite parameter bounds for P2-5 / P2-12 deserialization and inference safety.
 const MAX_WEIGHT_SCALE: f32 = 1e4;
 const MAX_BIAS_ABS: f32 = 1e6;
+const MAX_HEAD_BIAS_ABS: f32 = 1e3;
 const MAX_NORM_PARAM_ABS: f32 = 1e4;
 const MAX_EPS_ABS: f32 = 1e4;
+const MIN_SIGMA_SCALE: f32 = 1e-3;
 const MAX_SIGMA_SCALE: f32 = 1000.0;
 
 fn check_finite_bounded(val: f32, max_abs: f32, label: &str) -> Result<f32, NmrGnnError> {
@@ -1777,6 +1767,15 @@ fn check_positive_bounded(val: f32, max_val: f32, label: &str) -> Result<f32, Nm
     if !val.is_finite() || val <= 0.0 || val > max_val {
         return Err(NmrGnnError::InvalidFormat(format!(
             "{label} ({val}) must be finite in (0, {max_val}]"
+        )));
+    }
+    Ok(val)
+}
+
+fn check_sigma_scale(val: f32, label: &str) -> Result<f32, NmrGnnError> {
+    if !val.is_finite() || !(MIN_SIGMA_SCALE..=MAX_SIGMA_SCALE).contains(&val) {
+        return Err(NmrGnnError::InvalidFormat(format!(
+            "{label} ({val}) must be finite in [{MIN_SIGMA_SCALE}, {MAX_SIGMA_SCALE}]"
         )));
     }
     Ok(val)
@@ -2706,6 +2705,9 @@ impl NmrGnnV2Member {
         self.head_fc1.validate(d, jk_dim)?;
         self.head_norm.validate(d)?;
         self.head_fc2.validate(2, d)?;
+        for &b in &self.head_fc2.bias {
+            check_finite_bounded(b, MAX_HEAD_BIAS_ABS, "NmrGnnV2Member head_fc2 bias")?;
+        }
         if self.shared_dual_head {
             let (Some(fc1), Some(norm), Some(fc2)) =
                 (&self.head_h1_fc1, &self.head_h1_norm, &self.head_h1_fc2)
@@ -2717,6 +2719,9 @@ impl NmrGnnV2Member {
             fc1.validate(d, jk_dim)?;
             norm.validate(d)?;
             fc2.validate(2, d)?;
+            for &b in &fc2.bias {
+                check_finite_bounded(b, MAX_HEAD_BIAS_ABS, "NmrGnnV2Member head_h1_fc2 bias")?;
+            }
         } else if self.head_h1_fc1.is_some()
             || self.head_h1_norm.is_some()
             || self.head_h1_fc2.is_some()
@@ -2736,6 +2741,9 @@ impl NmrGnnV2Member {
             fc1.validate(xh_d, d + 19 + SOLVENT_DIM)?;
             norm.validate(xh_d)?;
             fc2.validate(2, xh_d)?;
+            for &b in &fc2.bias {
+                check_finite_bounded(b, MAX_HEAD_BIAS_ABS, "NmrGnnV2Member xh_fc2 bias")?;
+            }
         } else if self.xh_fc1.is_some() || self.xh_norm.is_some() || self.xh_fc2.is_some() {
             return Err(NmrGnnError::InvalidFormat(
                 "has_xh_head=false has unexpected xh parameters".to_string(),
@@ -2848,6 +2856,7 @@ impl NmrGnnV2Member {
         let mut ee_all = vec![0.0f32; m_edges * de];
         let mut gate_all = vec![0.0f32; m_edges * d];
         let mut me_all = vec![0.0f32; m_edges * d];
+        let mut agg_sum_f64 = vec![0.0f64; n * d];
         let mut agg_sum = vec![0.0f32; n * d];
         let mut comb_all = vec![0.0f32; n * d];
         let mut z1_all = vec![0.0f32; n * d];
@@ -2856,7 +2865,7 @@ impl NmrGnnV2Member {
         let jk_tap_idx = if self.layers.len() >= 2 { 1 } else { 0 };
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            agg_sum.fill(0.0);
+            agg_sum_f64.fill(0.0);
             if m_edges > 0 {
                 layer.edge_u.forward_batch(&h, n, &mut eu);
                 layer.edge_v.forward_batch(&h, n, &mut ev);
@@ -2882,7 +2891,7 @@ impl NmrGnnV2Member {
                     let h_src = &h[src * d..(src + 1) * d];
                     let gate_row = &gate_all[e_idx * d..(e_idx + 1) * d];
                     let me_row = &me_all[e_idx * d..(e_idx + 1) * d];
-                    let agg_dst = &mut agg_sum[dst * d..(dst + 1) * d];
+                    let agg_dst = &mut agg_sum_f64[dst * d..(dst + 1) * d];
                     let mut ac = agg_dst.chunks_exact_mut(4);
                     let mut gc = gate_row.chunks_exact(4);
                     let mut hc = h_src.chunks_exact(4);
@@ -2897,14 +2906,18 @@ impl NmrGnnV2Member {
                         let x1 = hs[1] + me[1];
                         let x2 = hs[2] + me[2];
                         let x3 = hs[3] + me[3];
-                        ad[0] +=
-                            x0 / ((1.0f32 + fast_exp_f32(-g[0])) * (1.0f32 + fast_exp_f32(-x0)));
-                        ad[1] +=
-                            x1 / ((1.0f32 + fast_exp_f32(-g[1])) * (1.0f32 + fast_exp_f32(-x1)));
-                        ad[2] +=
-                            x2 / ((1.0f32 + fast_exp_f32(-g[2])) * (1.0f32 + fast_exp_f32(-x2)));
-                        ad[3] +=
-                            x3 / ((1.0f32 + fast_exp_f32(-g[3])) * (1.0f32 + fast_exp_f32(-x3)));
+                        ad[0] += (x0
+                            / ((1.0f32 + fast_exp_f32(-g[0])) * (1.0f32 + fast_exp_f32(-x0))))
+                            as f64;
+                        ad[1] += (x1
+                            / ((1.0f32 + fast_exp_f32(-g[1])) * (1.0f32 + fast_exp_f32(-x1))))
+                            as f64;
+                        ad[2] += (x2
+                            / ((1.0f32 + fast_exp_f32(-g[2])) * (1.0f32 + fast_exp_f32(-x2))))
+                            as f64;
+                        ad[3] += (x3
+                            / ((1.0f32 + fast_exp_f32(-g[3])) * (1.0f32 + fast_exp_f32(-x3))))
+                            as f64;
                     }
                     for (((ad, &g), &hs), &me) in ac
                         .into_remainder()
@@ -2914,9 +2927,13 @@ impl NmrGnnV2Member {
                         .zip(mc.remainder())
                     {
                         let x = hs + me;
-                        *ad += x / ((1.0f32 + fast_exp_f32(-g)) * (1.0f32 + fast_exp_f32(-x)));
+                        *ad += (x / ((1.0f32 + fast_exp_f32(-g)) * (1.0f32 + fast_exp_f32(-x))))
+                            as f64;
                     }
                 }
+            }
+            for k in 0..n * d {
+                agg_sum[k] = agg_sum_f64[k] as f32;
             }
 
             let self_w = 1.0f32 + layer.eps;
@@ -3080,16 +3097,8 @@ impl NmrGnnV2Ensemble {
                 self.num_layers
             )));
         }
-        check_positive_bounded(
-            self.sigma_scale,
-            MAX_SIGMA_SCALE,
-            "NmrGnnV2Ensemble sigma_scale",
-        )?;
-        check_positive_bounded(
-            self.sigma_scale_h1,
-            MAX_SIGMA_SCALE,
-            "NmrGnnV2Ensemble sigma_scale_h1",
-        )?;
+        check_sigma_scale(self.sigma_scale, "NmrGnnV2Ensemble sigma_scale")?;
+        check_sigma_scale(self.sigma_scale_h1, "NmrGnnV2Ensemble sigma_scale_h1")?;
         for m in &self.members {
             if m.hidden_dim != self.hidden_dim
                 || m.edge_dim != self.edge_dim
@@ -3237,6 +3246,9 @@ impl GineMember {
         self.head_fc1.validate(d, 2 * d + SOLVENT_DIM)?;
         self.head_norm.validate(d)?;
         self.head_fc2.validate(2, d)?;
+        for &b in &self.head_fc2.bias {
+            check_finite_bounded(b, MAX_HEAD_BIAS_ABS, "GineMember head_fc2 bias")?;
+        }
         Ok(())
     }
 
@@ -3430,11 +3442,7 @@ impl GineEnsemble {
                 self.num_layers
             )));
         }
-        check_positive_bounded(
-            self.sigma_scale,
-            MAX_SIGMA_SCALE,
-            "GineEnsemble sigma_scale",
-        )?;
+        check_sigma_scale(self.sigma_scale, "GineEnsemble sigma_scale")?;
         for m in &self.members {
             if m.hidden_dim != self.hidden_dim || m.layers.len() != self.num_layers {
                 return Err(NmrGnnError::DimensionMismatch(
@@ -3649,10 +3657,9 @@ impl NmrGnnBundle {
             } else {
                 ens.sigma_scale
             };
-            check_positive_bounded(raw_scale, MAX_SIGMA_SCALE, "NmrGnnV2Ensemble sigma_scale")?;
-            check_positive_bounded(
+            check_sigma_scale(raw_scale, "NmrGnnV2Ensemble sigma_scale")?;
+            check_sigma_scale(
                 self.metadata.sigma_scale_h1_xh,
-                MAX_SIGMA_SCALE,
                 "GnnBundleMetadata sigma_scale_h1_xh",
             )?;
             let mut outputs = Vec::with_capacity(ens.members.len());
@@ -3669,7 +3676,7 @@ impl NmrGnnBundle {
             if ens.members.is_empty() {
                 return Err(NmrGnnError::EmptyEnsemble(nuc_name));
             }
-            check_positive_bounded(ens.sigma_scale, MAX_SIGMA_SCALE, "GineEnsemble sigma_scale")?;
+            check_sigma_scale(ens.sigma_scale, "GineEnsemble sigma_scale")?;
             let mut outputs = Vec::with_capacity(ens.members.len());
             for member in &ens.members {
                 outputs.push(member.forward(features)?);
@@ -3835,9 +3842,8 @@ impl NmrGnnBundle {
         let meta_bytes = cursor.read_bytes(meta_len)?;
         let metadata: GnnBundleMetadata = serde_json::from_slice(meta_bytes)
             .map_err(|e| NmrGnnError::InvalidFormat(format!("invalid metadata JSON: {e}")))?;
-        check_positive_bounded(
+        check_sigma_scale(
             metadata.sigma_scale_h1_xh,
-            MAX_SIGMA_SCALE,
             "GnnBundleMetadata sigma_scale_h1_xh",
         )?;
 
@@ -4128,7 +4134,7 @@ fn read_ensemble(cursor: &mut ByteCursor<'_>) -> Result<GineEnsemble, NmrGnnErro
     let hidden_dim = cursor.read_u16()? as usize;
     let num_layers = cursor.read_u16()? as usize;
     let sigma_scale = cursor.read_f32()?;
-    check_positive_bounded(sigma_scale, MAX_SIGMA_SCALE, "GineEnsemble sigma_scale")?;
+    check_sigma_scale(sigma_scale, "GineEnsemble sigma_scale")?;
 
     if n_members > MAX_ENSEMBLE_MEMBERS {
         return Err(NmrGnnError::InvalidFormat(format!(
@@ -4260,12 +4266,8 @@ fn read_v2_ensemble(cursor: &mut ByteCursor<'_>) -> Result<NmrGnnV2Ensemble, Nmr
     let has_xh_head = (ens_flags & V2_ENSEMBLE_FLAG_HAS_XH_HEAD) != 0;
     let sigma_scale = cursor.read_f32()?;
     let sigma_scale_h1 = cursor.read_f32()?;
-    check_positive_bounded(sigma_scale, MAX_SIGMA_SCALE, "NmrGnnV2Ensemble sigma_scale")?;
-    check_positive_bounded(
-        sigma_scale_h1,
-        MAX_SIGMA_SCALE,
-        "NmrGnnV2Ensemble sigma_scale_h1",
-    )?;
+    check_sigma_scale(sigma_scale, "NmrGnnV2Ensemble sigma_scale")?;
+    check_sigma_scale(sigma_scale_h1, "NmrGnnV2Ensemble sigma_scale_h1")?;
 
     if n_members > MAX_ENSEMBLE_MEMBERS {
         return Err(NmrGnnError::InvalidFormat(format!(

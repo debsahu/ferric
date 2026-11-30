@@ -12,8 +12,8 @@ use super::graph::{
 };
 use super::layout::clean_2d;
 use super::stereo::{
-    kekulize, perceive_aromaticity, perceive_cip, perceive_sssr, CipAtomDescriptor,
-    CipBondDescriptor,
+    is_double_bond_stereogenic, kekulize, perceive_aromaticity, perceive_cip, perceive_sssr,
+    CipAtomDescriptor, CipBondDescriptor,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -385,6 +385,19 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
 
     // Kekulize any aromatic bonds (`c1ccccc1`, `c1cc[nH]c1`, etc.) so bond orders & valences are exact!
     kekulize(&mut mol)?;
+
+    // Mark stereogenic double bonds lacking complete SMILES `/` or `\` stereo as `Either`
+    // so unspecified geometry (e.g. `CC=CC` vs `C(C)=CC`) never receives order-dependent E/Z.
+    let arom = perceive_aromaticity(&mol);
+    for bi in 0..mol.bonds.len() {
+        if mol.bonds[bi].kind == BondKind::Double
+            && mol.bonds[bi].double_geometry == DoubleBondGeometry::Auto
+            && !arom.aromatic_bonds[bi]
+            && is_double_bond_stereogenic(&mol, bi)
+        {
+            mol.bonds[bi].double_geometry = DoubleBondGeometry::Either;
+        }
+    }
 
     Ok(mol)
 }

@@ -1567,8 +1567,8 @@ fn extract_inchikey14(rec: &SdfRecord) -> String {
     for key in ["INChI key", "InChIKey", "INCHIKEY", "InChI key"] {
         if let Some(val) = rec.properties.get(key) {
             let trimmed = val.trim();
-            if trimmed.len() >= 14 {
-                let prefix = trimmed[..14].to_ascii_uppercase();
+            if let Some(prefix_raw) = trimmed.get(..14) {
+                let prefix = prefix_raw.to_ascii_uppercase();
                 if prefix.bytes().all(|b| b.is_ascii_uppercase()) {
                     return prefix;
                 }

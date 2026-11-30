@@ -10,7 +10,9 @@ use nmr_core::octet_analyt::nmr_gnn::{
 };
 use nmr_core::octet_analyt::{AnalytAtom, AnalytBond, AnalytMol, BondStereoTag};
 use nmr_core::octet_mol::{
-    clean_2d, parse_inchi, parse_smiles, read_mol, write_inchi, write_mol_v2000, Molecule,
+    clean_2d, parse_inchi, parse_smiles, perceive_aromaticity, perceive_cip, read_mol,
+    write_canonical_smiles, write_inchi, write_mol_v2000, write_mol_v3000, CipBondDescriptor,
+    DoubleBondGeometry, Molecule,
 };
 use nmr_core::octet_render::RenderScene;
 use nmr_core::torsion_db::sha256_hex;
@@ -1580,4 +1582,635 @@ fn test_v2_sigma_scale_h1_xh_scales_only_xh_atoms() {
     bad.metadata.sigma_scale_h1_xh = 0.0;
     let bad_bytes = bad.to_bytes().expect("serialize bad");
     assert!(NmrGnnBundle::from_bytes(&bad_bytes).is_err());
+}
+
+fn shuffle_v2000_mol_text(mol_txt: &str, seed: u64) -> (String, Vec<usize>) {
+    let lines: Vec<&str> = mol_txt.lines().collect();
+    assert!(lines.len() >= 4);
+    let counts = lines[3];
+    let n_atoms: usize = counts[0..3].trim().parse().unwrap();
+    let n_bonds: usize = counts[3..6].trim().parse().unwrap();
+
+    let mut s = seed ^ 0x517c_c1b7_2722_0a95;
+    let mut next_rand = || -> u64 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+
+    let mut atom_perm: Vec<usize> = (0..n_atoms).collect();
+    for i in (1..n_atoms).rev() {
+        let j = (next_rand() as usize) % (i + 1);
+        atom_perm.swap(i, j);
+    }
+    let mut old_to_new = vec![0usize; n_atoms];
+    for (new_i, &old_i) in atom_perm.iter().enumerate() {
+        old_to_new[old_i] = new_i;
+    }
+
+    let mut bond_perm: Vec<usize> = (0..n_bonds).collect();
+    for i in (1..n_bonds).rev() {
+        let j = (next_rand() as usize) % (i + 1);
+        bond_perm.swap(i, j);
+    }
+
+    let mut out = String::new();
+    for l in &lines[0..4] {
+        out.push_str(l);
+        out.push('\n');
+    }
+    for &old_i in &atom_perm {
+        out.push_str(lines[4 + old_i]);
+        out.push('\n');
+    }
+    for &old_bi in &bond_perm {
+        let bline = lines[4 + n_atoms + old_bi];
+        let a1: usize = bline[0..3].trim().parse().unwrap();
+        let a2: usize = bline[3..6].trim().parse().unwrap();
+        let na1 = old_to_new[a1 - 1] + 1;
+        let na2 = old_to_new[a2 - 1] + 1;
+        let (wa, wb) = if (next_rand() & 1) == 1 {
+            (na2, na1)
+        } else {
+            (na1, na2)
+        };
+        out.push_str(&format!("{:>3}{:>3}{}\n", wa, wb, &bline[6..]));
+    }
+    for &l in &lines[4 + n_atoms + n_bonds..] {
+        if let Some(prefix) = ["M  CHG", "M  ISO", "M  RAD"]
+            .into_iter()
+            .find(|p| l.starts_with(p))
+        {
+            let toks: Vec<&str> = l[prefix.len()..].split_whitespace().collect();
+            if let Some(cnt_str) = toks.first() {
+                if let Ok(cnt) = cnt_str.parse::<usize>() {
+                    let mut rebuilt = format!("{prefix}{cnt:>3}");
+                    for k in 0..cnt {
+                        let old_num: usize = toks[1 + 2 * k].parse().unwrap();
+                        let val: i32 = toks[1 + 2 * k + 1].parse().unwrap();
+                        let new_num = old_to_new[old_num - 1] + 1;
+                        rebuilt.push_str(&format!(" {new_num:>3} {val:>3}"));
+                    }
+                    out.push_str(&rebuilt);
+                    out.push('\n');
+                    continue;
+                }
+            }
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    (out, old_to_new)
+}
+
+#[test]
+fn test_r2_p1_1_parser_to_gnn_v2_24_molfile_shuffles_and_kekule_invariance() {
+    let shipped =
+        NmrGnnBundle::from_bytes(include_bytes!("../data/nmr_gnn_v2.bin")).expect("shipped V2");
+
+    // All 6 R2-P1-1 verdict molecules + ellipticine + 5 non-dev polycycles,
+    // each with aromatic SMILES and Kekule SMILES.
+    let cases = [
+        (
+            "9-aminoacridine",
+            "Nc1c2ccccc2nc2ccccc12",
+            "NC1=C2C=CC=CC2=NC2=CC=CC=C12",
+            14usize,
+        ),
+        (
+            "9-nitroanthracene",
+            "[O-][N+](=O)c1c2ccccc2cc2ccccc12",
+            "[O-][N+](=O)C1=C2C=CC=CC2=CC2=CC=CC=C12",
+            14,
+        ),
+        (
+            "9-bromoanthracene",
+            "Brc1c2ccccc2cc2ccccc12",
+            "BrC1=C2C=CC=CC2=CC2=CC=CC=C12",
+            14,
+        ),
+        (
+            "9-methylacridine",
+            "Cc1c2ccccc2nc2ccccc12",
+            "CC1=C2C=CC=CC2=NC2=CC=CC=C12",
+            14,
+        ),
+        (
+            "anthracene-9-carboxylic_acid",
+            "O=C(O)c1c2ccccc2cc2ccccc12",
+            "O=C(O)C1=C2C=CC=CC2=CC2=CC=CC=C12",
+            14,
+        ),
+        (
+            "1,10-phenanthroline",
+            "c1cnc2c(c1)ccc1cccnc12",
+            "C1=CC=C2C(=N1)C1=NC=CC=C1C=C2",
+            14,
+        ),
+        (
+            "ellipticine",
+            "Cc1c2ccncc2c(C)c2c1[nH]c1ccccc12",
+            "C=12C3=CC=CC=C3NC2=C(C)C=4C(C=1C)=CN=CC=4",
+            17,
+        ),
+        (
+            "carbazole",
+            "c1ccc2c(c1)[nH]c1ccccc21",
+            "C1=CC=C2C(=C1)NC1=CC=CC=C21",
+            13,
+        ),
+        (
+            "acridone",
+            "O=c1c2ccccc2[nH]c2ccccc12",
+            "O=C1C2=CC=CC=C2NC2=CC=CC=C12",
+            14,
+        ),
+        (
+            "phenazine",
+            "c1ccc2nc3ccccc3nc2c1",
+            "C1=CC=C2N=C3C=CC=CC3=NC2=C1",
+            14,
+        ),
+        (
+            "pyrene",
+            "c1cc2ccc3cccc4ccc(c1)c2c34",
+            "C1=CC2=CC=C3C=CC=C4C=CC(=C1)C2=C34",
+            16,
+        ),
+        (
+            "chrysene",
+            "c1ccc2c(c1)ccc1c2ccc2ccccc12",
+            "C1=CC=C2C(=C1)C=CC1=C2C=CC2=CC=CC=C12",
+            18,
+        ),
+    ];
+
+    type SortedShiftSummary = (Vec<(f64, f64)>, Vec<(f64, f64)>);
+
+    let sorted_c13_h1 = |amol: &AnalytMol| -> SortedShiftSummary {
+        let mut c13: Vec<(f64, f64)> = shipped
+            .predict_c13(amol, Some("DMSO-d6"))
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.mu_ppm, p.sd_ppm))
+            .collect();
+        let mut h1: Vec<(f64, f64)> = shipped
+            .predict_h1(amol, Some("DMSO-d6"))
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.mu_ppm, p.sd_ppm))
+            .collect();
+        c13.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        h1.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        (c13, h1)
+    };
+
+    for (name, smi_arom, smi_kek, expected_arom_atoms) in cases {
+        let mut omol_arom = parse_smiles(smi_arom).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut omol_kek = parse_smiles(smi_kek).unwrap_or_else(|e| panic!("{name} kek: {e}"));
+        clean_2d(&mut omol_arom);
+        clean_2d(&mut omol_kek);
+
+        let arom_a = perceive_aromaticity(&omol_arom);
+        let arom_k = perceive_aromaticity(&omol_kek);
+        assert_eq!(
+            arom_a.aromatic_atoms.iter().filter(|&&b| b).count(),
+            expected_arom_atoms,
+            "{name} aromatic SMILES aromatic atom count"
+        );
+        assert_eq!(
+            arom_k.aromatic_atoms.iter().filter(|&&b| b).count(),
+            expected_arom_atoms,
+            "{name} Kekule SMILES aromatic atom count"
+        );
+
+        let amol_cli_arom = AnalytMol::from(&omol_arom);
+        let amol_cli_kek = AnalytMol::from(&omol_kek);
+        let amol_1d_arom = AnalytMol::from_smiles(smi_arom).unwrap();
+        let amol_1d_kek = AnalytMol::from_smiles(smi_kek).unwrap();
+
+        assert_eq!(
+            amol_1d_arom.aromatic_atoms().iter().filter(|&&b| b).count(),
+            expected_arom_atoms,
+            "{name} AnalytMol::from_smiles aromatic count"
+        );
+        assert_eq!(
+            amol_1d_kek.aromatic_atoms().iter().filter(|&&b| b).count(),
+            expected_arom_atoms,
+            "{name} AnalytMol::from_smiles Kekule aromatic count"
+        );
+
+        let base_mol_txt = write_mol_v2000(&omol_kek).unwrap();
+        let base_from_mol = AnalytMol::from(&read_mol(&base_mol_txt).unwrap());
+        let base_feat = try_extract_nmr_graph_features_v2(&base_from_mol, Some("DMSO-d6")).unwrap();
+        let base_c13 = shipped
+            .predict_c13(&base_from_mol, Some("DMSO-d6"))
+            .unwrap();
+        let base_h1 = shipped.predict_h1(&base_from_mol, Some("DMSO-d6")).unwrap();
+        let base_sorted = sorted_c13_h1(&base_from_mol);
+
+        // Compare CLI SMILES (arom & kek) and 1D Suite SMILES (arom & kek) against Molfile baseline.
+        for (label, variant) in [
+            ("cli_arom", &amol_cli_arom),
+            ("cli_kek", &amol_cli_kek),
+            ("1d_arom", &amol_1d_arom),
+            ("1d_kek", &amol_1d_kek),
+        ] {
+            let var_sorted = sorted_c13_h1(variant);
+            assert_eq!(
+                base_sorted.0.len(),
+                var_sorted.0.len(),
+                "{name} {label} 13C len"
+            );
+            assert_eq!(
+                base_sorted.1.len(),
+                var_sorted.1.len(),
+                "{name} {label} 1H len"
+            );
+            for (k, ((bmu, bsd), (vmu, vsd))) in
+                base_sorted.0.iter().zip(var_sorted.0.iter()).enumerate()
+            {
+                assert!(
+                    (bmu - vmu).abs() < 1e-12 && (bsd - vsd).abs() < 1e-12,
+                    "{name} {label} 13C[{k}] diverged: ({bmu}, {bsd}) vs ({vmu}, {vsd})"
+                );
+            }
+            for (k, ((bmu, bsd), (vmu, vsd))) in
+                base_sorted.1.iter().zip(var_sorted.1.iter()).enumerate()
+            {
+                assert!(
+                    (bmu - vmu).abs() < 1e-12 && (bsd - vsd).abs() < 1e-12,
+                    "{name} {label} 1H[{k}] diverged: ({bmu}, {bsd}) vs ({vmu}, {vsd})"
+                );
+            }
+        }
+
+        // 24 shuffled Molfile atom+bond orderings BEFORE parsing.
+        let edge_map = |f: &nmr_core::octet_analyt::nmr_gnn::NmrGraphFeatures,
+                        inv_map: Option<&[usize]>| {
+            let mut map = std::collections::BTreeMap::new();
+            for (ei, &[u, v]) in f.edge_index.iter().enumerate() {
+                let mu = inv_map.map_or(u, |m| m[u]);
+                let mv = inv_map.map_or(v, |m| m[v]);
+                let attr = f.edge_attr[ei * EDGE_FEAT_DIM_V2..(ei + 1) * EDGE_FEAT_DIM_V2].to_vec();
+                map.insert((mu, mv), attr);
+            }
+            map
+        };
+        let base_edges = edge_map(&base_feat, None);
+
+        for seed in 0..24u64 {
+            let (shuf_txt, old_to_new) = shuffle_v2000_mol_text(&base_mol_txt, seed + 1);
+            let parsed = read_mol(&shuf_txt).unwrap();
+            let shuf_amol = AnalytMol::from(&parsed);
+            let shuf_feat = try_extract_nmr_graph_features_v2(&shuf_amol, Some("DMSO-d6")).unwrap();
+
+            assert_eq!(base_feat.num_atoms, shuf_feat.num_atoms);
+            assert_eq!(base_feat.num_edges, shuf_feat.num_edges);
+
+            let mut shuf_heavy_to_base = vec![0usize; base_feat.num_atoms];
+            for old_h in 0..base_feat.num_atoms {
+                let new_mol_idx = old_to_new[base_feat.from_mol[old_h]];
+                let new_h = shuf_feat.to_heavy[new_mol_idx].unwrap();
+                shuf_heavy_to_base[new_h] = old_h;
+
+                let b_row =
+                    &base_feat.x_node[old_h * NODE_FEAT_DIM_V2..(old_h + 1) * NODE_FEAT_DIM_V2];
+                let s_row =
+                    &shuf_feat.x_node[new_h * NODE_FEAT_DIM_V2..(new_h + 1) * NODE_FEAT_DIM_V2];
+                assert_eq!(
+                    b_row, s_row,
+                    "{name} Molfile shuffle seed={seed} node {old_h} V2 feature mismatch"
+                );
+            }
+            assert_eq!(
+                base_edges,
+                edge_map(&shuf_feat, Some(&shuf_heavy_to_base)),
+                "{name} Molfile shuffle seed={seed} V2 edge feature mismatch"
+            );
+
+            let shuf_c13 = shipped.predict_c13(&shuf_amol, Some("DMSO-d6")).unwrap();
+            for pb in &base_c13 {
+                let target_idx = old_to_new[pb.mol_atom_idx];
+                let pp = shuf_c13
+                    .iter()
+                    .find(|x| x.mol_atom_idx == target_idx)
+                    .unwrap();
+                assert!(
+                    (pb.mu_ppm - pp.mu_ppm).abs() < 1e-12 && (pb.sd_ppm - pp.sd_ppm).abs() < 1e-12,
+                    "{name} seed={seed} 13C diverged: ({}, {}) vs ({}, {})",
+                    pb.mu_ppm,
+                    pb.sd_ppm,
+                    pp.mu_ppm,
+                    pp.sd_ppm
+                );
+            }
+            let shuf_h1 = shipped.predict_h1(&shuf_amol, Some("DMSO-d6")).unwrap();
+            for pb in &base_h1 {
+                let target_idx = old_to_new[pb.mol_atom_idx];
+                let pp = shuf_h1
+                    .iter()
+                    .find(|x| x.mol_atom_idx == target_idx)
+                    .unwrap();
+                assert!(
+                    (pb.mu_ppm - pp.mu_ppm).abs() < 1e-12 && (pb.sd_ppm - pp.sd_ppm).abs() < 1e-12,
+                    "{name} seed={seed} 1H diverged: ({}, {}) vs ({}, {})",
+                    pb.mu_ppm,
+                    pb.sd_ppm,
+                    pp.mu_ppm,
+                    pp.sd_ppm
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_p2_11_cyclooctene_molfile_and_unspecified_double_bonds() {
+    // 1. (E)-cyclooctene preserves E through clean_2d, V2000/V3000 Molfile export & re-import, and canonical SMILES.
+    let e_cyc = parse_smiles("C1/C=C/CCCCC1").expect("(E)-cyclooctene");
+    assert_eq!(
+        perceive_cip(&e_cyc)
+            .bonds
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![CipBondDescriptor::E]
+    );
+
+    let mut e_cyc_2d = e_cyc.clone();
+    clean_2d(&mut e_cyc_2d);
+    assert_eq!(
+        perceive_cip(&e_cyc_2d)
+            .bonds
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![CipBondDescriptor::E]
+    );
+
+    let v2k_from_2d = write_mol_v2000(&e_cyc_2d).unwrap();
+    let rt_v2k_2d = read_mol(&v2k_from_2d).unwrap();
+    assert_eq!(
+        perceive_cip(&rt_v2k_2d)
+            .bonds
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![CipBondDescriptor::E],
+        "(E)-cyclooctene must preserve E through clean_2d -> V2000 -> read_mol"
+    );
+
+    let v2k_direct = write_mol_v2000(&e_cyc).unwrap();
+    let rt_v2k_direct = read_mol(&v2k_direct).unwrap();
+    assert_eq!(
+        perceive_cip(&rt_v2k_direct)
+            .bonds
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![CipBondDescriptor::E],
+        "(E)-cyclooctene must preserve E through direct V2000 -> read_mol"
+    );
+
+    let v3k = write_mol_v3000(&e_cyc_2d);
+    let rt_v3k = read_mol(&v3k).unwrap();
+    assert_eq!(
+        perceive_cip(&rt_v3k)
+            .bonds
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![CipBondDescriptor::E],
+        "(E)-cyclooctene must preserve E through V3000 -> read_mol"
+    );
+
+    let can_smi = write_canonical_smiles(&e_cyc_2d);
+    let rt_smi = parse_smiles(&can_smi).unwrap();
+    assert_eq!(
+        perceive_cip(&rt_smi)
+            .bonds
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![CipBondDescriptor::E]
+    );
+
+    let f_e_cyc = extract_nmr_graph_features(&AnalytMol::from(&rt_v2k_2d), Some("CDCl3"));
+    assert!(
+        (0..f_e_cyc.num_edges).any(|e| f_e_cyc.edge_attr[e * EDGE_FEAT_DIM + 12] > 0.5),
+        "(E)-cyclooctene after Molfile roundtrip must mark GNN E feature [12]"
+    );
+    assert!(
+        !(0..f_e_cyc.num_edges).any(|e| f_e_cyc.edge_attr[e * EDGE_FEAT_DIM + 13] > 0.5),
+        "(E)-cyclooctene after Molfile roundtrip must not mark Z feature [13]"
+    );
+
+    // (Z)-cyclooctene stays Z through Molfile export & re-import.
+    let mut z_cyc = parse_smiles("C1/C=C\\CCCCC1").expect("(Z)-cyclooctene");
+    clean_2d(&mut z_cyc);
+    let rt_z = read_mol(&write_mol_v2000(&z_cyc).unwrap()).unwrap();
+    assert_eq!(
+        perceive_cip(&rt_z)
+            .bonds
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![CipBondDescriptor::Z]
+    );
+
+    // 2. Unspecified double bonds stay unspecified across CLI SMILES path and 1D Suite AnalytMol::from_smiles.
+    let shipped =
+        NmrGnnBundle::from_bytes(include_bytes!("../data/nmr_gnn_v2.bin")).expect("shipped V2");
+    for (smi_a, smi_b) in [
+        ("CC=CC", "C(C)=CC"),
+        ("CC=C(C)Cl", "ClC(C)=CC"),
+        ("C1=CCCCCCC1", "C1CCC=CCCC1"),
+    ] {
+        let mut ma = parse_smiles(smi_a).unwrap();
+        let mut mb = parse_smiles(smi_b).unwrap();
+        assert!(ma
+            .bonds
+            .iter()
+            .any(|b| b.double_geometry == DoubleBondGeometry::Either));
+        assert!(mb
+            .bonds
+            .iter()
+            .any(|b| b.double_geometry == DoubleBondGeometry::Either));
+        clean_2d(&mut ma);
+        clean_2d(&mut mb);
+        assert!(
+            perceive_cip(&ma).bonds.is_empty(),
+            "{smi_a} must stay unspecified"
+        );
+        assert!(
+            perceive_cip(&mb).bonds.is_empty(),
+            "{smi_b} must stay unspecified"
+        );
+
+        let cli_a = AnalytMol::from(&ma);
+        let cli_b = AnalytMol::from(&mb);
+        let suite_a = AnalytMol::from_smiles(smi_a).unwrap();
+        let suite_b = AnalytMol::from_smiles(smi_b).unwrap();
+        for amol in [&cli_a, &cli_b, &suite_a, &suite_b] {
+            assert!(amol.perceive_cip_stereo().bond_ez.is_empty());
+            assert!(amol.bonds.iter().any(|b| b.stereo == BondStereoTag::Either));
+            let f = extract_nmr_graph_features(amol, Some("CDCl3"));
+            assert!(!(0..f.num_edges).any(|e| f.edge_attr[e * EDGE_FEAT_DIM + 12] > 0.5));
+            assert!(!(0..f.num_edges).any(|e| f.edge_attr[e * EDGE_FEAT_DIM + 13] > 0.5));
+        }
+
+        // Permuting AnalytMol (clearing smiles_neighbor_order) must still keep unspecified double bond unspecified!
+        let (perm_suite_a, _) = permute_analyt_mol(&suite_a, 123);
+        assert!(perm_suite_a.perceive_cip_stereo().bond_ez.is_empty());
+
+        let mut p_cli: Vec<f64> = shipped
+            .predict_c13(&cli_a, Some("CDCl3"))
+            .unwrap()
+            .into_iter()
+            .map(|p| p.mu_ppm)
+            .collect();
+        let mut p_suite: Vec<f64> = shipped
+            .predict_c13(&suite_b, Some("CDCl3"))
+            .unwrap()
+            .into_iter()
+            .map(|p| p.mu_ppm)
+            .collect();
+        p_cli.sort_by(|x, y| x.total_cmp(y));
+        p_suite.sort_by(|x, y| x.total_cmp(y));
+        assert_eq!(p_cli.len(), p_suite.len());
+        for (x, y) in p_cli.iter().zip(p_suite.iter()) {
+            assert!((x - y).abs() < 1e-12);
+        }
+    }
+
+    // Non-stereogenic double bonds (e.g. carbonyls, terminal alkenes, cyclohexene) must NOT get Either.
+    for non_stereo in ["CC(=O)O", "C=CC", "C1=CCCCC1"] {
+        let mol = parse_smiles(non_stereo).unwrap();
+        assert!(
+            mol.bonds
+                .iter()
+                .all(|b| b.double_geometry != DoubleBondGeometry::Either),
+            "{non_stereo} must not mark non-stereogenic double bond as Either"
+        );
+    }
+}
+
+#[test]
+fn test_p2_8_solvent_parsing_edge_cases() {
+    assert_eq!(solvent_to_index(Some("hexafluoroacetone")), 6);
+    assert_eq!(
+        solvent_to_index(Some("Hexafluoroacetone sesquideuterate")),
+        6
+    );
+    assert_eq!(solvent_to_index(Some("acetylacetone")), 6);
+    assert_eq!(solvent_to_index(Some("Acetylacetone-d2")), 6);
+
+    assert_eq!(solvent_to_index(Some("CDCl3 w/ 0.03% v/v TMS")), 0);
+    assert_eq!(solvent_to_index(Some("CDCl3 (0.03% v/v TMS)")), 0);
+    assert_eq!(solvent_to_index(Some("CDCl3 / 0.03% v/v TMS")), 0);
+    assert_eq!(solvent_to_index(Some("CDCl3 w/ 0.05% w/v TMS")), 0);
+    assert_eq!(solvent_to_index(Some("DMSO-d6 w/ 0.05% w/w TMS")), 1);
+    assert_eq!(solvent_to_index(Some("D2O w/ 0.1% v/v DSS")), 3);
+
+    assert_eq!(solvent_to_index(Some("heavy water")), 3);
+    assert_eq!(solvent_to_index(Some("deuterated water")), 3);
+    assert_eq!(solvent_to_index(Some("2H2O")), 3);
+    assert_eq!(solvent_to_index(Some("90% H2O/10% D2O")), 3);
+    assert_eq!(solvent_to_index(Some("90% H2O / 10% 2H2O")), 3);
+
+    assert_eq!(solvent_to_index(Some("CD4O")), 2);
+    assert_eq!(solvent_to_index(Some("CD3OH")), 2);
+}
+
+#[test]
+fn test_p2_12_fail_closed_head_bias_and_sigma_scale_bounds() {
+    // Shipped nmr_gnn_v2.bin must remain valid.
+    let shipped = NmrGnnBundle::from_bytes(include_bytes!("../data/nmr_gnn_v2.bin"))
+        .expect("shipped nmr_gnn_v2.bin must pass P2-12 validation");
+    shipped.v2.as_ref().unwrap().validate(true).unwrap();
+
+    // 1. Custom V1 bundle with head_fc2 bias = 1e5 must fail validate() and from_bytes().
+    let mut bad_v1_bias = build_dummy_bundle(true);
+    bad_v1_bias.c13.members[0].head_fc2.bias[0] = 1e5;
+    assert!(bad_v1_bias.c13.validate(true).is_err());
+    let bad_v1_bytes = resign_bundle_bytes(bad_v1_bias.to_bytes().unwrap());
+    assert!(matches!(
+        NmrGnnBundle::from_bytes(&bad_v1_bytes),
+        Err(NmrGnnError::InvalidFormat(_))
+    ));
+
+    // 2. Custom V2 bundle with head_fc2, head_h1_fc2, or xh_fc2 bias = 1e5 must fail validate() and from_bytes().
+    let mut bad_v2_c13_bias = build_dummy_v2_bundle(true, true);
+    bad_v2_c13_bias.v2.as_mut().unwrap().c13.members[0]
+        .head_fc2
+        .bias[0] = 1e5;
+    assert!(bad_v2_c13_bias.v2.as_ref().unwrap().validate(true).is_err());
+    assert!(bad_v2_c13_bias.to_bytes().is_err());
+
+    // Also verify from_bytes() rejects a custom-crafted binary bundle whose head_fc2 bias is 1e5.
+    let mut sentinel_v2 = build_dummy_v2_bundle(true, true);
+    let sentinel_bias = 777.125f32;
+    sentinel_v2.v2.as_mut().unwrap().c13.members[0]
+        .head_fc2
+        .bias[0] = sentinel_bias;
+    let mut patched_bias_bytes = sentinel_v2.to_bytes().unwrap();
+    let needle = sentinel_bias.to_le_bytes();
+    let pos = patched_bias_bytes
+        .windows(4)
+        .rposition(|w| w == needle)
+        .expect("locate sentinel bias in payload");
+    patched_bias_bytes[pos..pos + 4].copy_from_slice(&1e5f32.to_le_bytes());
+    let patched_bias_bytes = resign_bundle_bytes(patched_bias_bytes);
+    assert!(matches!(
+        NmrGnnBundle::from_bytes(&patched_bias_bytes),
+        Err(NmrGnnError::InvalidFormat(_))
+    ));
+
+    let mut bad_v2_h1_bias = build_dummy_v2_bundle(true, true);
+    bad_v2_h1_bias.v2.as_mut().unwrap().c13.members[0]
+        .head_h1_fc2
+        .as_mut()
+        .unwrap()
+        .bias[0] = -1e5;
+    assert!(bad_v2_h1_bias.v2.as_ref().unwrap().validate(true).is_err());
+
+    let mut bad_v2_xh_bias = build_dummy_v2_bundle(true, true);
+    bad_v2_xh_bias.v2.as_mut().unwrap().c13.members[0]
+        .xh_fc2
+        .as_mut()
+        .unwrap()
+        .bias[0] = 1e5;
+    assert!(bad_v2_xh_bias.v2.as_ref().unwrap().validate(true).is_err());
+
+    // 3. Too-small (< 1e-3) or too-large (> 1e3) sigma_scale / sigma_scale_h1 / sigma_scale_h1_xh must fail.
+    for bad_scale in [1e-4f32, 1001.0f32] {
+        let mut b_sig = build_dummy_v2_bundle(true, true);
+        b_sig.v2.as_mut().unwrap().c13.sigma_scale = bad_scale;
+        assert!(b_sig.v2.as_ref().unwrap().validate(true).is_err());
+        assert!(b_sig.to_bytes().is_err());
+
+        let mut b_sig_patch = build_dummy_v2_bundle(true, true);
+        let s_marker = 13.375f32;
+        b_sig_patch.v2.as_mut().unwrap().c13.sigma_scale = s_marker;
+        let mut raw_sig = b_sig_patch.to_bytes().unwrap();
+        let spos = raw_sig
+            .windows(4)
+            .position(|w| w == s_marker.to_le_bytes())
+            .expect("locate sigma_scale in payload");
+        raw_sig[spos..spos + 4].copy_from_slice(&bad_scale.to_le_bytes());
+        let raw_sig = resign_bundle_bytes(raw_sig);
+        assert!(NmrGnnBundle::from_bytes(&raw_sig).is_err());
+
+        let mut b_sig_h1 = build_dummy_v2_bundle(true, true);
+        b_sig_h1.v2.as_mut().unwrap().c13.sigma_scale_h1 = bad_scale;
+        assert!(b_sig_h1.v2.as_ref().unwrap().validate(true).is_err());
+        assert!(b_sig_h1.to_bytes().is_err());
+
+        let mut b_sig_xh = build_dummy_v2_bundle(true, true);
+        b_sig_xh.metadata.sigma_scale_h1_xh = bad_scale;
+        let raw_xh = resign_bundle_bytes(b_sig_xh.to_bytes().unwrap());
+        assert!(NmrGnnBundle::from_bytes(&raw_xh).is_err());
+    }
 }

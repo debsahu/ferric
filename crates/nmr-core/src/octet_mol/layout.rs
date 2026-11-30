@@ -360,7 +360,7 @@ fn place_ring_system(
     let k0 = r0.len();
     let radius0 = bl / (2.0 * (PI / (k0 as f64)).sin());
 
-    if let Some((anc_u, anc_pos, dir)) = anchor {
+    let (ring_cx, ring_cy) = if let Some((anc_u, anc_pos, dir)) = anchor {
         let pos_in_r = r0.iter().position(|&u| u == anc_u).unwrap_or(0);
         // Center of regular polygon lies at `anc_pos + radius0 * dir`
         let cx = anc_pos[0] + radius0 * dir[0];
@@ -374,6 +374,7 @@ fn place_ring_system(
             mol.atoms[u].y = cy + radius0 * ang.sin();
             placed[u] = true;
         }
+        (cx, cy)
     } else {
         // Place first ring centered at origin, oriented cleanly (vertical sides for 6-ring: first vertex at 90° top)
         let start_ang = if k0 == 6 || k0 == 5 {
@@ -387,6 +388,18 @@ fn place_ring_system(
             mol.atoms[u].y = radius0 * ang.sin();
             placed[u] = true;
         }
+        (0.0, 0.0)
+    };
+    if k0 >= 8 {
+        adjust_macrocycle_trans_double_bonds(
+            mol,
+            r0,
+            ring_cx,
+            ring_cy,
+            sys,
+            anchor.map(|(au, _, _)| au),
+            bl,
+        );
     }
     ring_done[first_idx] = true;
 
@@ -539,6 +552,98 @@ fn place_ring_system(
         }
 
         ring_done[ri] = true;
+    }
+}
+
+/// Adjust any trans double bond in a ring of size >= 8 (such as (E)-cyclooctene) so its two
+/// ring neighbors lie on opposite sides of the double bond in 2D coordinates, preserving (E)
+/// stereochemistry through Molfile export and re-import.
+fn adjust_macrocycle_trans_double_bonds(
+    mol: &mut Molecule,
+    ring: &[usize],
+    cx: f64,
+    cy: f64,
+    sys: &[Vec<usize>],
+    anchor_atom: Option<usize>,
+    bl: f64,
+) {
+    let k = ring.len();
+    if k < 8 {
+        return;
+    }
+    for step in 0..k {
+        let u = ring[step];
+        let v = ring[(step + 1) % k];
+        let prev = ring[(step + k - 1) % k];
+        let next = ring[(step + 2) % k];
+        if anchor_atom.is_some_and(|au| u == au || v == au) {
+            continue;
+        }
+        let u_shared = sys.iter().filter(|r| r.contains(&u)).count() > 1;
+        let v_shared = sys.iter().filter(|r| r.contains(&v)).count() > 1;
+        if u_shared || v_shared {
+            continue;
+        }
+        let Some(bi) = mol.find_bond(u, v) else {
+            continue;
+        };
+        if mol.bonds[bi].kind != BondKind::Double {
+            continue;
+        }
+        let (base_same, ref_a, ref_b) = match mol.bonds[bi].double_geometry {
+            DoubleBondGeometry::Cis { ref_a, ref_b } => (true, ref_a, ref_b),
+            DoubleBondGeometry::Trans { ref_a, ref_b } => (false, ref_a, ref_b),
+            _ => continue,
+        };
+        let subs_u: Vec<usize> = mol
+            .covalent_neighbors(u)
+            .into_iter()
+            .map(|(nb, _)| nb)
+            .filter(|&nb| nb != v)
+            .collect();
+        let subs_v: Vec<usize> = mol
+            .covalent_neighbors(v)
+            .into_iter()
+            .map(|(nb, _)| nb)
+            .filter(|&nb| nb != u)
+            .collect();
+        let (ra, rb) = if subs_u.contains(&ref_a) && subs_v.contains(&ref_b) {
+            (ref_a, ref_b)
+        } else if subs_u.contains(&ref_b) && subs_v.contains(&ref_a) {
+            (ref_b, ref_a)
+        } else {
+            continue;
+        };
+        let want_ring_same = base_same ^ (ra != prev) ^ (rb != next);
+        if want_ring_same {
+            continue;
+        }
+
+        let px = mol.atoms[prev].x;
+        let py = mol.atoms[prev].y;
+        let nx_pt = mol.atoms[next].x;
+        let ny_pt = mol.atoms[next].y;
+        let dx = nx_pt - px;
+        let dy = ny_pt - py;
+        let chord = dx.hypot(dy);
+        if chord < 1e-4 {
+            continue;
+        }
+        let tx = dx / chord;
+        let ty = dy / chord;
+        let mx = 0.5 * (px + nx_pt);
+        let my = 0.5 * (py + ny_pt);
+        let n1 = [-ty, tx];
+        let away = [mx - cx, my - cy];
+        let n_out = if n1[0] * away[0] + n1[1] * away[1] >= 0.0 {
+            n1
+        } else {
+            [-n1[0], -n1[1]]
+        };
+        mol.atoms[u].x = mx - 0.25 * bl * tx + 0.45 * bl * n_out[0];
+        mol.atoms[u].y = my - 0.25 * bl * ty + 0.45 * bl * n_out[1];
+        mol.atoms[v].x = mx + 0.25 * bl * tx - 0.45 * bl * n_out[0];
+        mol.atoms[v].y = my + 0.25 * bl * ty - 0.45 * bl * n_out[1];
     }
 }
 
