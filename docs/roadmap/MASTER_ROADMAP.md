@@ -490,3 +490,42 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 - **Clean-Room Literature Citations**: Same clean-room citations as `T23.2`.
 - **User/CLI/GUI Contract**: Document `idp-joint` node fusion, TROSY `1/2 1J_HN` calibration, `CAS` semantics, `--regime idp-joint` CLI flags, and GUI workflow in Spec 14 and the online manual.
 - **Quantitative Done Gate**: `python3 scripts/build_docs_manual.py --check` and `python3 scripts/check_docs_cli_flags.py --check` pass (`0` errors, `0`-byte diff on `docs/specs/03-assignment.md`).
+
+---
+
+## Phase 24 — Small-Molecule ¹H/¹³C Pure-Rust GNN + HOSE Chemical-Shift Ensemble (`v0.19.0`)
+
+### T24.1 — Fixed Empirical Additivity Fallback & Calibrated Uncertainty (`v0.19.0`)
+- **Task ID**: `T24.1`
+- **Owned Files/Modules**: `crates/nmr-core/src/octet_analyt/nmr_predict.rs`, `crates/nmr-core/tests/octet_analyt_tests.rs` *(leaves `nmr_gnn.rs`, `docs/specs/03-assignment.md`, and `.github/workflows/docs.yml` untouched)*
+- **Clean-Room Literature Citations**: Pretsch, Bühlmann & Badertscher (*Structure Determination of Organic Compounds*, 4th ed., Springer 2009); Grant & Paul (*JACS* 1964); Pascual, Meier & Simon (*Helv. Chim. Acta* 1966).
+- **User/CLI/GUI Contract**: Add `ShiftSource` (`Ensemble`, `Hose`, `Gnn`, `Additivity`) on `NmrSignal`, apply poly-heteroatom/geminal damping (`α-D-glucose`, `CHCl3`), ring-size-aware cyclic $\beta/\gamma$ counting (`THF`, cyclohexanone), fused aromatic & multi-heteroatom ring rules (naphthalene, indole, quinoline, caffeine), aryl-O/amide-N/xanthine `¹H` terms (anisole, DMF), and honest class-calibrated fallback `sd_ppm` (`sphere_level = 0`, `ShiftSource::Additivity`).
+- **Quantitative Done Gate**: `20`-molecule textbook regression suite passes (`α-D-glucose` `13C` max error `<= 5.0 ppm`); held-out fallback `13C` MAE `<= 3.80 ppm`; `octet_analyt_tests` & `+1.100.0 clippy` pass.
+
+### T24.2 — Pure-Rust GINE/MPNN Engine, `FERRIC_NMRGNN_V1` Codec & Feature Exporter (`v0.19.0`)
+- **Task ID**: `T24.2`
+- **Owned Files/Modules**: `crates/nmr-core/src/octet_analyt/nmr_gnn.rs`, `crates/nmr-core/src/octet_analyt/mod.rs`, `crates/nmr-core/examples/export_nmrshiftdb_features.rs`, `crates/nmr-core/tests/nmr_gnn_tests.rs` *(zero new `Cargo.toml` dependencies)*
+- **Clean-Room Literature Citations**: Jonas & Kuhn (*J. Cheminform.* 2019 — heteroscedastic GNN chemical-shift uncertainty); Hu et al. (*ICLR* 2020 — GINE edge-conditioned message passing); Bremser (*Anal. Chim. Acta* 1978 — HOSE codes).
+- **User/CLI/GUI Contract**: Pure-`std` + `serde` (`wasm32`-compatible) `44`-dim node / `14`-dim edge / `7`-dim solvent featurizer, `6`-layer residual GINE + Jumping-Knowledge heteroscedastic `(μ, σ)` ensemble, `int8` symmetric per-row quantized SHA-256 `FERRIC_NMRGNN_V1` binary codec with fail-closed `UntrainedWeights` guard, and bit-exact NMRShiftDB2 experimental SDF feature/`ONMR v2` HOSE exporter.
+- **Quantitative Done Gate**: Codec round-trip, SHA-256 tamper rejection, `UntrainedWeights` guard, atom-permutation invariance, and `wasm32-unknown-unknown` build checks pass with zero warnings.
+
+### T24.3 — Leakage-Free NMRShiftDB2 Training Pipeline & Option-1 Artifacts (`v0.19.0`)
+- **Task ID**: `T24.3`
+- **Owned Files/Modules**: `scripts/build_nmr_shift_models.py`, `crates/nmr-core/data/nmr_gnn_v1.bin`, `crates/nmr-core/data/nmr_hose_v2.onmr` *(raw SDF stays in scratch, never committed)*
+- **Clean-Room Literature Citations**: Kuhn & Schlörer (*Magn. Reson. Chem.* — `nmrshiftdb2` Open Content Data); Jonas & Kuhn (*J. Cheminform.* 2019); Hu et al. (*ICLR* 2020).
+- **User/CLI/GUI Contract**: Reproducible `uv`/PyTorch-MPS training script consuming bit-exact Rust-exported features, filtering strictly experimental `nmrshiftdb2` records (`0` DFT/ACD calculated spectra), enforcing strict `80/10/10` InChIKey-14 & scaffold-disjoint splits (`0` overlap), training `13C` (`D=96`) & `1H` (`D=80`) GINE ensembles + pruned train-only `ONMR v2` HOSE table (`spheres 4..=6, count >= 2`), and verifying `< 1e-3 ppm` PyTorch-vs-Rust forward parity.
+- **Quantitative Done Gate**: Combined embedded artifacts `<= 5.0 MB`; PyTorch-vs-Rust `int8` forward parity `< 1e-3 ppm`; strictly held-out per-atom accuracy meets `13C MAE <= 1.45 / RMSE <= 2.80 ppm` and `1H MAE <= 0.18 / RMSE <= 0.30 ppm`.
+
+### T24.4 — Bayesian Inverse-Variance `GNN + HOSE + Additivity` Ensemble, CLI, GUI & `octet_assign` Wiring (`v0.19.0`)
+- **Task ID**: `T24.4`
+- **Owned Files/Modules**: `crates/nmr-core/src/octet_analyt/nmr_predict.rs`, `crates/nmr-core/src/octet_assign.rs`, `crates/nmr-cli/src/main.rs`, `crates/nmr-gui/src/{main,octet_canvas}.rs`
+- **Clean-Room Literature Citations**: Same clean-room citations as `T24.1`–`T24.3`.
+- **User/CLI/GUI Contract**: Precision-weighted inverse-variance `GNN + HOSE` fusion with disagreement variance inflation and fallback to `Additivity` for unsupported/exotic atoms; embedded Option-1 weights & pruned HOSE table loaded by default; `ferric chem --predictor ensemble|gnn|hose|additivity --details --hose-table --gnn-weights` plus `ferric chem build-hose` / `eval`; Octet GUI solvent propagation + source/`±σ` display; and calibrated `sd_ppm` passed into `octet_assign` Hungarian matching.
+- **Quantitative Done Gate**: Held-out CLI/GUI end-to-end ensemble evaluation, `octet_assign` tests, `wasm32-unknown-unknown` GUI check, and all 6 `AGENTS.md` protein benchmark gates pass with zero regressions.
+
+### T24.5 — Small-Molecule Prediction Specification, Provenance & Manual Docs (`v0.19.0`)
+- **Task ID**: `T24.5`
+- **Owned Files/Modules**: `docs/specs/22-small-molecule-nmr-prediction.md`, `docs/manual/{05-nmr1d-multiplets-and-dosy,06-mcp-and-cli-reference,07-clean-room-provenance}.md`, `THIRD_PARTY.md` *(leaves `docs/specs/03-assignment.md` & `.github/workflows/docs.yml` untouched)*
+- **Clean-Room Literature Citations**: Full clean-room citations + `nmrshiftdb2` Open Content Data attribution.
+- **User/CLI/GUI Contract**: Specify the 3-engine ensemble math, quantization codec, NMRShiftDB2 Open Content Data provenance, CLI/GUI flags, and verified 5-way held-out ablation table (`v0.18.0` vs fixed additivity vs HOSE vs GNN vs GNN+HOSE).
+- **Quantitative Done Gate**: `python3 scripts/build_docs_manual.py --check`, `python3 scripts/check_docs_cli_flags.py --check`, and `python3 scripts/verify_p17_preregistration.py --check` exit `0` with `0`-byte diff on `docs/specs/03-assignment.md`.
