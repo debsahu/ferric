@@ -40,7 +40,7 @@ Each integral region supports three baseline modes (`None`, `Explicit { bias, sl
 `nmr-core::multiplet` decomposes picked or Voigt-deconvolved multiplet clusters into scalar coupling constants $J_1 \ge J_2 \ge \dots$ (`Hz`, computed field-independently via $|\Delta\delta| \times \nu_0$) using recursive sub-multiplet stripping (Hoye, Hanson & Vyvyan *J. Org. Chem.* 1994; Hoye & Zhao *J. Org. Chem.* 2002):
 
 1. **16 Canonical Multiplet Classes**: Classifies `s`, `br s`, `d`, `t`, `q`, `quint`, `sext`, `sept`, `dd`, `ddd`, `dt`, `td`, `dq`, `qd`, `tt`, and `m` (complex/higher-order fallback).
-2. **Second-Order Roofing ("Leaning") Correction**: When coupled nuclei share nearby chemical shifts ($\Delta\nu / J \sim 2.5\text{–}8.0$), inner lines intensify by $1 + \sin 2\theta$ while outer lines weaken by $1 - \sin 2\theta$ ($\tan 2\theta = J / \Delta\nu$; Pople, Schneider & Bernstein 1959). `analyze_multiplet_peaks` optimizes roofing angle $\theta$, Rayleigh linewidth coalescence, and multi-Lorentzian cross-talk simultaneously—recovering $|J|$ within **`< 0.20 Hz`** even on strongly roofed `AB`, `ABX`, `A2X`, and `A3X` spin systems ($\Delta\nu / J = 2.5..3.2$).
+2. **Second-Order Roofing ("Leaning") Correction**: When coupled nuclei share nearby chemical shifts ($\Delta\nu / J \sim 2.5\text{–}8.0$), inner lines intensify by $1 + \sin 2\theta$ while outer lines weaken by $1 - \sin 2\theta$ ($\tan 2\theta = J / \Delta\nu$; Pople, Schneider & Bernstein 1959). `analyze_multiplet_peaks` optimizes roofing angle $\theta$, Rayleigh linewidth coalescence, and multi-Lorentzian cross-talk simultaneously, recovering $|J|$ within **`< 0.20 Hz`** even on strongly roofed `AB`, `ABX`, `A2X`, and `A3X` spin systems ($\Delta\nu / J = 2.5..3.2$).
 3. **Closed-Form `AB` Quartet Solver & Exact $2^N$ Quantum Hamiltonian Validator**: Includes `solve_ab_quartet` ($\Delta\nu_{AB} = \sqrt{(\nu_1 - \nu_4)(\nu_2 - \nu_3)}$, $|J_{AB}| = |\nu_1 - \nu_2|$) and an exact $2^N \times 2^N$ secular spin-$1/2$ density-matrix / Hamiltonian eigensolver (`simulate_exact_spin_half_multiplet` for `1..=8` spins) to verify second-order line positions and intensities.
 
 ---
@@ -49,7 +49,7 @@ Each integral region supports three baseline modes (`None`, `Explicit { bias, sl
 
 ### Lossless `ACS`, `JOC`, `RSC` & `Nature` Formatter & Parser
 
-`format_journal_nmr_report` and `parse_journal_nmr_report` generate—and losslessly round-trip parse—ready-to-publish experimental paragraphs across **4 journal house styles** (`ACS`, `JOC`, `RSC`, `Nature`) and **3 text encodings** (`Unicode`, `Ascii`, `Latex`), including decoupled `{1H}` headers and negative `19F`/`31P` shifts:
+`format_journal_nmr_report` and `parse_journal_nmr_report` generate (and losslessly round-trip parse) ready-to-publish experimental paragraphs across **4 journal house styles** (`ACS`, `JOC`, `RSC`, `Nature`) and **3 text encodings** (`Unicode`, `Ascii`, `Latex`), including decoupled `{1H}` headers and negative `19F`/`31P` shifts:
 
 ```text
 ¹H NMR (600 MHz, CDCl₃) δ 7.98 (dd, J = 7.9, 1.7 Hz, 1H), 7.56 (ddd, J = 8.1, 7.4, 1.7 Hz, 1H), 7.31 (td, J = 7.6, 1.2 Hz, 1H), 7.12 (dd, J = 8.1, 1.2 Hz, 1H), 2.35 (s, 3H).
@@ -57,25 +57,30 @@ Each integral region supports three baseline modes (`None`, `Explicit { bias, sl
 
 ### Bidirectional `Octet` 2D Structure ↔ Multiplet Assignment
 
-Multiplet regions link directly to 0-based `Octet` atom indices, 1-based `MOL`/`SDF` V2000 atom numbers, and `SMILES` `[atom:map]` tags (`MultipletAssignmentTable`, `auto_assign_1h_multiplets`):
+Multiplet regions link directly to 0-based `Octet` atom indices, 1-based `MOL`/`SDF` V2000 atom numbers, and `SMILES` `[atom:map]` tags (`MultipletAssignmentTable`, `auto_assign_1h_multiplets`, `octet_assign`):
 - Hovering a multiplet in `ferric-gui` illuminates matching symmetry-equivalent atoms with color-coded `RenderScene` halos on the 2D `Octet` chemical drawing (and vice versa).
+- Both the `Octet` Chemical Studio (`octet_prediction_solvent_combo`) and the 1D Stack (`stack1d_predict_solvent_combo`) expose explicit solvent selectors (`CDCl3`, `DMSO-d6`, `CD3OD`, `D2O`, `Acetone-d6`, `C6D6`, `Unreported`); changing the solvent clears stale assignments, refreshes live predictions, and propagates into `JCAMP-DX` export.
+- `octet_assign` passes calibrated per-signal `sd_ppm` into a heteroscedastic Student-$t$ ($\nu = 5$) matching cost with `2 * ln(sigma / sigma_floor)` normalization so uncertain peaks never undercut tightly predicted resonances.
 - Round-trips cleanly via `SDF` `<NMR_ASSIGNMENT>` property tags and structured `TSV`.
 
-### Small-Molecule ${}^{1}\text{H}$/${}^{13}\text{C}$ Shift Prediction (`GNN + HOSE + Additivity` Ensemble)
+### Small-Molecule ${}^{1}\text{H}$/${}^{13}\text{C}$ Shift Prediction (`FERRIC_NMRGNN_V2 + HOSE + Additivity`)
 
 For `Octet-Draw` 1D spectrum synthesis and atom-assignment (`nmr-core::octet_analyt::nmr_predict`, `nmr_gnn`, `docs/specs/22-small-molecule-nmr-prediction.md`), FERRIC combines three clean-room shift engines (`NmrPredictorMode::Ensemble`, selectable via `ferric chem --predictor ensemble|gnn|hose|additivity`) and records exact provenance on every `NmrSignal` via `ShiftSource`:
 
-1. **Quantized Residual `GINE` Deep Ensemble (`FERRIC_NMRGNN_V1`, `nmr_gnn_v1.bin`, `1,164,076 B`)**: `L = 6` residual GINE message-passing layers with `44`-dim heavy-atom node features, `14`-dim directed edge features, `7`-dim canonical solvent one-hot conditioning (`CDCl3`, `DMSO-d6`, `CD3OD`, `D2O`, `Acetone-d6`, `C6D6`, `Other`), and Jumping Knowledge `[h_6 || h_2 || solvent_onehot]` dual heads (`D = 96, K = 4` for ${}^{13}\text{C}$; `D = 80, K = 4` for ${}^{1}\text{H}$) quantized to symmetric per-row `int8` with `SHA-256` payload verification (`5.34e-5 ppm` max PyTorch-vs-Rust forward parity diff).
-2. **Embedded Pruned `ONMR v2` HOSE Table (`nmr_hose_v2.onmr`, `1,952,344 B`) vs Local Full Tables**: Embedded default covers high-specificity spheres `4..=6` with `count >= 2` (`126,731` ${}^{13}\text{C}$, `41,632` ${}^{1}\text{H}$, `19,840` solvent ${}^{13}\text{C}$, `7,029` solvent ${}^{1}\text{H}$ entries; combined embedded footprint `3,116,420 B` = `2.972 MiB`), canonicalizing input solvents (`"CDCl₃"`, `"DMSO"`, etc.) before lookup. Users with a local experimental SDF can build an optional full `spheres 0..=6` `ONMR v2` table via `ferric chem --build-hose` and supply it with `--hose-table`.
-3. **Empirical-Bayes Fusion & Disagreement-Inflated `±σ`**: Qualifying HOSE hits (`sphere_level >= 4`, `count >= 2`) are shrunk toward sphere priors (`nu0 = 2.0`, posterior-predictive factor `1 + 1/n`, `sigma_floor = 0.50 ppm` ${}^{13}\text{C}$ / `0.06 ppm` ${}^{1}\text{H}$) and fused with the GNN by inverse variance, adding mixture disagreement variance `+ w_g * w_h * (mu_gnn - mu_hose)^2` so reported `±σ` (`sd_ppm`) widens automatically when the two engines disagree (`ShiftSource::Ensemble`). Metal-containing or out-of-domain components cleanly bypass the GNN to `HOSE` (`ShiftSource::Hose`) or fixed substituent additivity (`ShiftSource::Additivity`).
+1. **Quantized Edge-Gated `FERRIC_NMRGNN_V2` Ensemble (`nmr_gnn_v2.bin`, `2,663,514 B`, SHA-256 `f4d19fb9...`)**: `e3c_shared_dual` runs `K = 4` members with `L = 7` residual edge-gated layers (`hidden_dim D = 136`, `edge_dim E = 48`), order-invariant `92`-dim node features (CIP `(E)/(Z)` geometry, all-shortest-cycles ring flags, 11 `X-H`/`C-H` sub-classes, BFS intramolecular H-bond chelate motifs, and topological distances), `18`-dim directed edge features, `7`-dim canonical solvent one-hot conditioning (`CDCl3`, `DMSO-d6`, `CD3OD`, `D2O`, `Acetone-d6`, `C6D6`, `Other`), multi-scale Jumping Knowledge `[h_0 || h_2 || h_7 || solvent]`, shared dual heads, and a dedicated `X-H` residual head, trained with Huber + Student-$t(\nu = 5)$ QAT (`9.16e-5 ppm` max Rust-vs-Python parity diff; `4.79 ms/mol` CPU).
+2. **Embedded Pruned `ONMR v2` HOSE Table (`nmr_hose_v2.onmr`, `1,952,004 B`, SHA-256 `a653d89f...`) vs Local Full Tables**: Embedded default covers train-only high-specificity spheres `4..=6` with `count >= 2` (`126,728` ${}^{13}\text{C}$, `41,632` ${}^{1}\text{H}$, `19,813` solvent ${}^{13}\text{C}$, `7,025` solvent ${}^{1}\text{H}$ entries; combined embedded footprint `4,615,518 B` = `4.40 MiB` / `4.62 MB`, `< 5 MB`), canonicalizing input solvents before lookup. Users with a local experimental SDF can build an optional full `spheres 0..=6` `ONMR v2` table via `ferric chem --build-hose` and supply it with `--hose-table`.
+3. **OOF-Tuned Empirical-Bayes Fusion & Additivity Fallback**: Fusion hyperparameters were tuned via 3-fold `R2_DEV` OOF CV (strictly excluding all `7,870` Round-1 test `InChIKey-14`s) and frozen prior to Step C (`min_level = 4`, `min_count = 2`, `nu0 = 2.0`, `sigma_floor = 0.70 ppm` ${}^{13}\text{C}$ / `0.05 ppm` ${}^{1}\text{H}$, `prefer_solv_ge3` ${}^{13}\text{C}$, `prefer_solv_ge2` ${}^{1}\text{H}$, `solv_matched_only` X-H gate, and disagreement variance inflation `+ w_g * w_h * (mu_gnn - mu_hose)^2`). Metal-containing or out-of-domain components bypass the GNN cleanly to `HOSE` (`ShiftSource::Hose`) or empirical additivity (`ShiftSource::Additivity`, marked `[fallback: additivity]` in CLI output).
 
-| Held-Out Split (`NMRShiftDB2` Exp. Only) | ${}^{13}\text{C}$ MAE / RMSE (ppm) | ${}^{13}\text{C}$ `1σ`/`2σ` | ${}^{1}\text{H}$ C–H MAE / RMSE (ppm) | ${}^{1}\text{H}$ C–H `1σ`/`2σ` | Labile `X–H` (`OH/NH/SH`) MAE / RMSE |
+| Benchmark Cohort (Experimental `NMRShiftDB2`) | ${}^{13}\text{C}$ MAE / RMSE (ppm) | `All-1H` MAE / RMSE (ppm) | ${}^{1}\text{H}$ C-H MAE / RMSE | Labile `X-H` MAE / RMSE | ${}^{13}\text{C}$ `1σ`/`2σ`/`3σ` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`InChIKey-14` 80/10/10** (`0` overlap) | `1.1787 / 2.2443` | `65.3% / 87.7%` | `0.1629 / 0.2901` | `64.8% / 86.7%` | `0.9280 / 1.5021` |
-| **Murcko `scaffold_key` 80/10/10** (`0` scaffold overlap) | `1.5142 / 2.6160` | `65.1% / 88.4%` | `0.2114 / 0.3793` | `64.9% / 88.2%` | `1.1009 / 1.7925` |
+| **`InChIKey-14` full (`4,427` recs, previously viewed)** | `1.0783 / 2.1418` (**PASS** `<= 1.45/2.80`) | `0.1842 / 0.4178` (**MISS** `<= 0.18/0.30`) | `0.1464 / 0.2687` | `0.8597 / 1.4164` | `63.6% / 86.1% / 93.6%` |
+| **Murcko `Scaffold` (`4,393` recs, previously viewed, separate V2)** | `1.3935 / 2.4484` | `0.2306 / 0.5106` | `0.1930 / 0.3570` | `1.1079 / 1.8374` | `63.1% / 86.8% / 94.5%` |
+| **`ZERO_LEAKAGE_SHARED_TEST` (`1,528` `ik14` unseen by FERRIC & NMRNet)** | `1.2833 / 2.3055` | `0.2051 / 0.4307` | `0.1747 / 0.3035` | `0.9337 / 1.5552` | `62.0% / 85.0% / --` |
 
-> [!NOTE] 2D Graph & Labile-Proton Scope Caveats
-> Because `NmrGraphFeatures` encodes 2D bonding topology and CIP `(E)/(Z)` bond geometry without 3D coordinates or conformer sampling, diastereotopic $\text{CH}_2$ protons share one heavy-atom node and receive a single averaged ${}^{1}\text{H}$ shift. Furthermore, labile `OH`/`NH`/`SH` protons are sensitive to concentration, pH, trace water, and hydrogen bonding (omitted as deuterium-exchanged in `D2O` / `CD3OD`, and carrying higher scatter `~0.93–1.10 ppm` MAE in aprotic solvents).
+> [!NOTE] 2D Graph, Pre-Registered Gates & Uncertainty Caveats
+> - **Gate Status**: On `InChIKey-14`, ${}^{13}\text{C}$ (`1.0783 / 2.1418 ppm`) passes `<= 1.45 / 2.80 ppm`, while `All-1H` (`0.1842 / 0.4178 ppm`) misses `<= 0.18 / 0.30 ppm` (`T24.3` reopened) due to labile `X-H` scatter (`0.8597 / 1.4164 ppm`; `1H C-H` is `0.1464 / 0.2687`), and empirical `Additivity` ${}^{13}\text{C}$ (`3.8064 ppm`, 95% CI `[3.7321, 3.8872]`) misses `<= 3.80 ppm` by `+0.0064 ppm` (`T24.1` reopened; `3.7697 ppm` on `R2_DEV`).
+> - **2D Graph & Labile-Proton Scope**: `NmrGraphFeatures` encodes 2D topology and CIP `(E)/(Z)` geometry without 3D conformers, so diastereotopic $\text{CH}_2$ protons share one node. Labile `OH`/`NH`/`SH` shifts are sensitive to concentration, pH, and trace water (omitted as exchanged in `D2O` / `CD3OD`).
+> - **Uncertainty Scale**: Reported `±σ` (`sd_ppm`) is a Student-$t(\nu = 5)$ scale parameter whose empirical `2σ` coverage (`~85%–87%`) is narrower than a Gaussian `95%` interval (`~3.50x–3.90x` conformal scale for `95%`).
 
 ---
 
@@ -179,6 +184,7 @@ ferric dosy ilt --in ./data/mixture_decay.tsv --exp-dir ./data/mixture_dosy/10 \
 ferric dosy mw --d 7.8e-10 --solvent CDCl3 --temp-k 298.15
 
 # 5. Predict small-molecule 1H/13C shifts with GNN+HOSE+Additivity ensemble & optional local ONMR v2 table
-ferric chem --smiles "CN1C=NC2=C1C(=O)N(C(=O)N2C)C" --solvent CDCl3 --mhz 600 --predictor ensemble --details
+ferric chem --smiles "CN1C=NC2=C1C(=O)N(C(=O)N2C)C" --solvent CDCl3 --mhz 600 --predictor ensemble --details --per-atom-out ./out/caffeine_shifts.tsv
 ferric chem --build-hose --in ./nmrshiftdb2withsignals.sd --out ./out/local_full.onmr
+ferric chem --eval --in ./heldout_exp.sd --predictor ensemble
 ```
