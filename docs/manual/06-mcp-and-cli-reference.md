@@ -35,7 +35,7 @@ Every `ferric` subcommand (the deprecated `v0.14.x` `nmrassign` compatibility al
 | **Interchange & Reports** | `export-fig` | Deterministic publication-ready SVG figure showcase generator across all 8 workbench modalities |
 | **Interchange & Reports** | `nef-import` / `nef-export` | Lossless conversion between `NEF v1.1` (`.nef`), `NMR-STAR v3.2` (`.str`), and 7-column Peak `TSV` |
 | **Dynamics & Exchange** | `relax` / `modelfree` / `cest` / `cpmg` / `exchange-state` / `csp` | Batched GPU $R_1$/$R_2$/hetNOE, Lipari–Szabo `M1`–`M5` $S^2$, Bloch–McConnell `CEST`, Baldwin `CPMG`, Bayesian `BIC` excited-state classifier, and tight-binding `CSP` $K_d$ |
-| **1D, DOSY & Chemometrics** | `nmr1d` / `dosy` / `metabolomics` / `chem` | Analytical 1D (`process`/`multiplet`/`qnmr`), pseudo-2D `DOSY` (`fit`/`ilt`/`mw`), untargeted 1D `metabolomics` (`bin`/`pca`/`oplsda`/`stocsy`), and `Octet` 2D chemical studio |
+| **1D, DOSY & Chemometrics** | `nmr1d` / `dosy` / `metabolomics` / `chem` | Analytical 1D (`process`/`multiplet`/`qnmr`), pseudo-2D `DOSY` (`fit`/`ilt`/`mw`), untargeted 1D `metabolomics` (`bin`/`pca`/`oplsda`/`stocsy`), and `Octet` 2D structure + `GNN`/`HOSE` shift prediction |
 | **Services & AI** | `serve` / `mcp` / `mcp-config` | Self-hosted loopback REST job dashboard (`serve`) and sandboxed JSON-RPC 2.0 `MCP` server & client config generator |
 | **Benchmarks & Data** | `fetch-bmrb` / `priors` / `simulate` / `score` / `benchmark` / `benchmark-suite` / `real-benchmark` / `e2e-benchmark` | Rate-limited CC0 BMRB archive downloader, prior builder, volumetric physics simulator, permutation-invariant scorer, and CI benchmark suites |
 
@@ -226,8 +226,12 @@ ferric metabolomics stocsy --in cohort_buckets.csv --driver-ppm 1.33 --min-r2 0.
 # Print version & embedded Git SHA
 ferric --version
 
-# 2D chemical rendering, IUPAC <-> Structure, and 1D JCAMP-DX synthesis
+# 2D chemical rendering, IUPAC <-> Structure, 1D JCAMP-DX synthesis & GNN+HOSE+Additivity shift prediction
 ferric chem --smiles "CN1C=NC2=C1C(=O)N(C(=O)N2C)C" --solvent CDCl3 --mhz 600 --out caffeine.svg
+ferric chem --smiles "CN1C=NC2=C1C(=O)N(C(=O)N2C)C" --solvent CDCl3 --mhz 600 --predictor ensemble --details
+ferric chem --smiles "CC(=O)Oc1ccccc1C(=O)O" --solvent DMSO-d6 --predictor gnn|hose|additivity [--hose-table ./local_full.onmr] [--gnn-weights ./custom_gnn.bin] --details
+ferric chem --build-hose --in ./nmrshiftdb2withsignals.sd --out ./out/local_full.onmr
+ferric chem --eval --in ./heldout_exp.sd --predictor ensemble
 
 # Deterministic publication-ready SVG figure showcase across all 8 workbench modalities
 ferric export-fig --out-dir docs/assets [--panel all|hsqc|strips|pdb-s2|nmr1d-stack|dosy|metabolomics|exchange|octet]

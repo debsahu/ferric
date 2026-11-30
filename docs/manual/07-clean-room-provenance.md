@@ -39,6 +39,7 @@ To prevent data leakage, circular self-validation, or inflated accuracy claims, 
 
 - **BMRB (`https://bmrb.io/`), UniProt & CATH**: Empirical amino-acid backbone and sidechain priors (`data/priors/PROVENANCE.md`), torsion corpus shifts/coordinates (`data/torsion_db/PROVENANCE.md`, `SHA-256` verified via `scripts/build_torsion_corpus.py --verify`; UniProt accession mappings and CATH fold annotations attributed under `CC-BY-4.0`, with `4` `bmrb_priors` overlap entries caught by `HomologFirewall`), and public benchmark manifests (`data/benchmark/PROVENANCE.md`) derive from `CC0 1.0 Universal` BMRB/wwPDB depositions and `CC-BY-4.0` metadata, with every accession ID and SHA-256 digest recorded.
 - **wwPDB, ModelArchive & AlphaFold Database (`https://www.wwpdb.org/`, `https://alphafold.ebi.ac.uk/`)**: Reference macromolecular coordinates (`data/pdb_refs/`) and standard 20-amino-acid covalent topologies derive from `CC0 1.0` wwPDB entries (`.licenses/pdb_database_LICENSE.txt`); opt-in CLI downloads via `ferric af-validate --fetch-uniprot` record `CC-BY-4.0` attribution and `FIPS 180-4` `SHA-256` digests in `PROVENANCE.md`.
+- **NMRShiftDB2 Open Content Data (`Spec 22`, `nmrshiftdb2withsignals.sd`)** (<https://nmrshiftdb.nmr.uni-koeln.de/>; Steinbeck et al. *J. Chem. Inf. Comput. Sci.* **2003**; Kuhn & Schlörer *Magn. Reson. Chem.* **2015**): Experimental ${}^{1}\text{H}$ and ${}^{13}\text{C}$ small-molecule chemical shifts used to train `crates/nmr-core/data/nmr_gnn_v1.bin` and construct the train-only `ONMR v2` HOSE table (`crates/nmr-core/data/nmr_hose_v2.onmr`) per `docs/specs/22-small-molecule-nmr-prediction.md`. Zero source code was copied or inspected from any `AGPL` or commercial NMR prediction package, and all `8,302` calculated (`DFT`/`ACD`) spectra (`Program`, `NMRProgram`, `NMRMethod`, `NMRBasisSet`, `GeomMethod`, `GeomBasisSet`) were strictly rejected so `0` calculated spectra entered training, validation, testing, or HOSE tables.
 - **Unpublished Experimental Data (`data/private/`)**: Unpublished laboratory datasets remain strictly inside git-ignored `data/private/` and never enter public commits or fixtures.
 
 ---
@@ -260,3 +261,21 @@ FERRIC is distributed under the **MIT License** (`LICENSE`). All `327` transitiv
 - **Abramson, J., Adler, J., Dunger, J. et al.** (2024). Accurate structure prediction of biomolecular interactions with AlphaFold 3. *Nature* **630**, 493–500.
 - **Wayment-Steele, H. K., Ojoawo, A., Otten, R. et al.** (2024). Predicting multiple conformations via sequence clustering and AlphaFold2. *Nature* **625**, 832–839.
 - **Wohlwend, J., Corso, G., Passaro, S. et al.** (2024). Boltz-1: democratizing biomolecular interaction modeling. *bioRxiv* DOI: `10.1101/2024.11.19.624167`; and **Passaro, S., Corso, G., Wohlwend, J. et al.** (2025). Boltz-2: towards accurate and efficient binding affinity prediction. *bioRxiv* DOI: `10.1101/2025.06.14.659707`.
+
+### 10. Small-Molecule ${}^{1}\text{H}$/${}^{13}\text{C}$ GINE + HOSE Chemical Shift Ensemble (`Spec 22`)
+
+- **Grant, D. M. & Paul, E. G.** (1964). Carbon-13 magnetic resonance. II. Chemical shift data for the alkanes. *J. Am. Chem. Soc.* **86**, 2984–2990.
+- **Morgan, H. L.** (1965). The generation of a unique machine description for chemical structures—a technique developed at Chemical Abstracts Service. *J. Chem. Doc.* **5**, 107–113.
+- **Pascual, C., Meier, J. & Simon, W.** (1966). Regel zur Abschätzung der chemischen Verschiebung von Protonen an Doppelbindungen. *Helv. Chim. Acta* **49**, 164–168.
+- **Bremser, W.** (1978). HOSE — a novel substructure code. *Anal. Chim. Acta* **103**(4), 355–365.
+- **Nix, D. A. & Weigend, A. S.** (1994). Estimating the mean and variance of the target probability distribution. *Proc. IEEE ICNN* **1**, 55–60.
+- **Bemis, G. W. & Murcko, M. A.** (1996). The properties of known drugs. 1. Molecular frameworks. *J. Med. Chem.* **39**, 2887–2893.
+- **Steinbeck, C., Krause, S. & Kuhn, S.** (2003). NMRShiftDB — constructing a free chemical information system with open-source components. *J. Chem. Inf. Comput. Sci.* **43**, 1733–1739.
+- **Pretsch, E., Bühlmann, P. & Badertscher, M.** (2009). *Structure Determination of Organic Compounds: Tables of Spectral Data*, 4th ed. Springer.
+- **Kuhn, S. & Schlörer, N. E.** (2015). Facilitating quality control for spectra assignments of small organic molecules: nmrshiftdb2 — a free in-house NMR database with integrated LIMS for academic service laboratories. *Magn. Reson. Chem.* **53**(8), 582–589.
+- **Ba, J. L., Kiros, J. R. & Hinton, G. E.** (2016). Layer normalization. *arXiv* `1607.06450`.
+- **Lakshminarayanan, B., Pritzel, A. & Blundell, C.** (2017). Simple and scalable predictive uncertainty estimation using deep ensembles. *Adv. Neural Inf. Process. Syst.* **30**, 6402–6413.
+- **Ramachandran, P., Zoph, B. & Le, Q. V.** (2017). Searching for activation functions. *arXiv* `1710.05941`.
+- **Jonas, E. & Kuhn, S.** (2019). Rapid prediction of NMR spectral properties with quantified uncertainty. *J. Cheminform.* **11**, 50.
+- **Xu, K., Hu, W., Leskovec, J. & Jegelka, S.** (2019). How powerful are graph neural networks? *ICLR* 2019.
+- **Hu, W., Liu, B., Gomes, J., Zitnik, M., Liang, P., Pande, V. & Leskovec, J.** (2020). Strategies for pre-training graph neural networks. *ICLR* 2020.
