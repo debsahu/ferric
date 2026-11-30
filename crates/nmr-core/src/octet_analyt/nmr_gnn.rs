@@ -19,10 +19,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
-/// Input node feature width per heavy atom.
+/// Input node feature width per heavy atom (V1).
 pub const NODE_FEAT_DIM: usize = 44;
-/// Input edge feature width per directed heavy-atom bond.
+/// Input edge feature width per directed heavy-atom bond (V1).
 pub const EDGE_FEAT_DIM: usize = 14;
+/// Input node feature width per heavy atom (V2: V1 + X-H classes, chelates, topology).
+pub const NODE_FEAT_DIM_V2: usize = 92;
+/// Input edge feature width per directed heavy-atom bond (V2: V1 + amide/ester/exo/arom-arom).
+pub const EDGE_FEAT_DIM_V2: usize = 18;
 /// Solvent conditioning one-hot width.
 pub const SOLVENT_DIM: usize = 7;
 
@@ -32,6 +36,7 @@ pub const MAX_BONDS: usize = 2048;
 pub const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_LAYERS: usize = 16;
 pub const MAX_HIDDEN_DIM: usize = 512;
+pub const MAX_EDGE_DIM: usize = 256;
 pub const MAX_ENSEMBLE_MEMBERS: usize = 16;
 pub const MAX_METADATA_BYTES: usize = 1024 * 1024;
 
@@ -40,11 +45,14 @@ pub const LAYER_NORM_EPS: f32 = 1e-5;
 /// Minimum positive standard deviation floor (ppm) for softplus readout.
 pub const SIGMA_FLOOR: f32 = 1e-3;
 
-/// Compact quantized model bundle magic header and format version.
+/// Compact quantized model bundle magic header and format versions.
 pub const FERRIC_NMRGNN_MAGIC: &[u8; 8] = b"FNMRGN01";
 pub const FERRIC_NMRGNN_VERSION: u32 = 1;
+pub const FERRIC_NMRGNN_VERSION_V2: u32 = 2;
 const HEADER_BYTES: usize = 52;
 const FLAG_WEIGHTS_TRAINED: u32 = 1;
+const V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD: u8 = 1 << 0;
+const V2_ENSEMBLE_FLAG_HAS_XH_HEAD: u8 = 1 << 1;
 
 /// Canonical solvent class names indexed `0..SOLVENT_DIM`.
 pub const SOLVENT_NAMES: [&str; SOLVENT_DIM] = [
@@ -1332,6 +1340,409 @@ pub fn extract_nmr_graph_features(mol: &AnalytMol, solvent: Option<&str>) -> Nmr
         .expect("AnalytMol exceeds MAX_ATOMS/MAX_BONDS safety limit")
 }
 
+/// Augment V1 [`NmrGraphFeatures`] (`NODE_FEAT_DIM=44`, `EDGE_FEAT_DIM=14`) into strictly
+/// atom/bond-order-invariant V2 features (`NODE_FEAT_DIM_V2=92`, `EDGE_FEAT_DIM_V2=18`),
+/// including 11 `X-H`/`C-H` sub-classes, exact BFS intramolecular H-bond chelate motifs,
+/// shortest topological distances to aromatic/carbonyl/heteroatom centers, and functional descriptors.
+pub fn augment_v1_to_v2_features(v1: &NmrGraphFeatures) -> Result<NmrGraphFeatures, NmrGnnError> {
+    let n = v1.num_atoms;
+    let m_edges = v1.num_edges;
+    if v1.x_node.len() != n * NODE_FEAT_DIM || v1.edge_attr.len() != m_edges * EDGE_FEAT_DIM {
+        return Err(NmrGnnError::DimensionMismatch(
+            "augment_v1_to_v2_features requires V1 feature dimensions (44, 14)".to_string(),
+        ));
+    }
+
+    let mut x2 = vec![0.0f32; n * NODE_FEAT_DIM_V2];
+    for i in 0..n {
+        x2[i * NODE_FEAT_DIM_V2..i * NODE_FEAT_DIM_V2 + NODE_FEAT_DIM]
+            .copy_from_slice(&v1.x_node[i * NODE_FEAT_DIM..(i + 1) * NODE_FEAT_DIM]);
+    }
+
+    let mut ea2 = vec![0.0f32; m_edges * EDGE_FEAT_DIM_V2];
+    for e_idx in 0..m_edges {
+        ea2[e_idx * EDGE_FEAT_DIM_V2..e_idx * EDGE_FEAT_DIM_V2 + EDGE_FEAT_DIM]
+            .copy_from_slice(&v1.edge_attr[e_idx * EDGE_FEAT_DIM..(e_idx + 1) * EDGE_FEAT_DIM]);
+    }
+
+    let mut adj: Vec<Vec<(usize, u8)>> = vec![Vec::new(); n];
+    for (e_idx, &[u, v]) in v1.edge_index.iter().enumerate() {
+        if u >= n || v >= n {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "Edge index [{u}, {v}] out of bounds for {n} atoms"
+            )));
+        }
+        let ea_row = &v1.edge_attr[e_idx * EDGE_FEAT_DIM..(e_idx + 1) * EDGE_FEAT_DIM];
+        let bo = if ea_row[3] > 0.5 {
+            4u8
+        } else if ea_row[2] > 0.5 {
+            3u8
+        } else if ea_row[1] > 0.5 {
+            2u8
+        } else {
+            1u8
+        };
+        adj[u].push((v, bo));
+    }
+
+    let mut el_idx = vec![11usize; n];
+    let mut has_h = vec![false; n];
+    let mut neg_q = vec![false; n];
+    let mut is_sp = vec![false; n];
+    let mut is_sp2 = vec![false; n];
+    let mut is_arom = vec![false; n];
+    let mut in_ring = vec![false; n];
+    let mut in_ring5 = vec![false; n];
+    let mut in_ring6 = vec![false; n];
+    let mut is_fused = vec![false; n];
+    let mut is_carbonyl_c = vec![false; n];
+
+    for i in 0..n {
+        let row = &v1.x_node[i * NODE_FEAT_DIM..(i + 1) * NODE_FEAT_DIM];
+        let mut best_el = 0usize;
+        let mut best_v = row[0];
+        for (k, &val) in row[..12].iter().enumerate().skip(1) {
+            if val > best_v {
+                best_v = val;
+                best_el = k;
+            }
+        }
+        el_idx[i] = best_el;
+        has_h[i] = row[12] < 0.5;
+        neg_q[i] = row[22] > 0.5;
+        is_sp[i] = row[25] > 0.5;
+        is_sp2[i] = row[26] > 0.5;
+        is_arom[i] = row[29] > 0.5;
+        in_ring[i] = row[30] > 0.5;
+        in_ring5[i] = row[33] > 0.5;
+        in_ring6[i] = row[34] > 0.5;
+        is_fused[i] = row[36] > 0.5;
+        is_carbonyl_c[i] = row[38] > 0.5;
+    }
+
+    let mut has_triple = vec![false; n];
+    let mut c_eq_s_c = vec![false; n];
+    let mut is_so_or_so2 = vec![false; n];
+    let mut is_po = vec![false; n];
+    let mut is_nitro_n = vec![false; n];
+
+    for i in 0..n {
+        let mut cnt_o_pi = 0usize;
+        for &(nb, bo) in &adj[i] {
+            let nb_el = el_idx[nb];
+            if bo == 2 {
+                if nb_el == 2 {
+                    cnt_o_pi += 1;
+                }
+                if el_idx[i] == 0 && nb_el == 5 {
+                    c_eq_s_c[i] = true;
+                }
+            } else if bo == 3 {
+                has_triple[i] = true;
+            } else if bo == 1 && nb_el == 2 && neg_q[nb] {
+                cnt_o_pi += 1;
+            }
+        }
+        if el_idx[i] == 5 && cnt_o_pi >= 1 {
+            is_so_or_so2[i] = true;
+        }
+        if el_idx[i] == 4 && cnt_o_pi >= 1 {
+            is_po[i] = true;
+        }
+        if el_idx[i] == 1 && cnt_o_pi >= 2 {
+            is_nitro_n[i] = true;
+        }
+    }
+
+    // [44..55] Mutually-exclusive 11 X-H / C-H sub-classes for proton-bearing heavy atoms.
+    for i in 0..n {
+        if !has_h[i] {
+            continue;
+        }
+        let out = &mut x2[i * NODE_FEAT_DIM_V2..(i + 1) * NODE_FEAT_DIM_V2];
+        match el_idx[i] {
+            0 => out[54] = 1.0,
+            2 => {
+                if adj[i].iter().any(|&(nb, _)| is_carbonyl_c[nb]) {
+                    out[44] = 1.0;
+                } else if adj[i].iter().any(|&(nb, _)| is_arom[nb]) {
+                    out[45] = 1.0;
+                } else if adj[i].iter().any(|&(nb, _)| {
+                    el_idx[nb] == 0 && !is_arom[nb] && is_sp2[nb] && !is_carbonyl_c[nb]
+                }) {
+                    out[46] = 1.0;
+                } else {
+                    out[47] = 1.0;
+                }
+            }
+            1 => {
+                if is_arom[i] {
+                    out[49] = 1.0;
+                } else if adj[i]
+                    .iter()
+                    .any(|&(nb, _)| is_carbonyl_c[nb] || c_eq_s_c[nb])
+                {
+                    out[48] = 1.0;
+                } else if adj[i].iter().any(|&(nb, _)| is_so_or_so2[nb] || is_po[nb]) {
+                    out[50] = 1.0;
+                } else if adj[i].iter().any(|&(nb, _)| is_arom[nb]) {
+                    out[51] = 1.0;
+                } else {
+                    out[52] = 1.0;
+                }
+            }
+            _ => out[53] = 1.0,
+        }
+    }
+
+    // All-pairs shortest topological path distances (unweighted BFS).
+    let mut spd = vec![255u8; n * n];
+    let mut queue = VecDeque::with_capacity(n);
+    for src in 0..n {
+        let dist = &mut spd[src * n..(src + 1) * n];
+        dist[src] = 0;
+        queue.clear();
+        queue.push_back(src);
+        while let Some(u) = queue.pop_front() {
+            let du = dist[u];
+            if du == 254 {
+                continue;
+            }
+            for &(v, _) in &adj[u] {
+                if dist[v] == 255 {
+                    dist[v] = du + 1;
+                    queue.push_back(v);
+                }
+            }
+        }
+    }
+
+    // [55..63] Intramolecular H-bond chelate motifs (4/5/6-atom paths: 2, 3, 4 heavy bonds).
+    let mut is_o_acceptor = vec![false; n];
+    let mut is_n_acceptor = vec![false; n];
+    for i in 0..n {
+        if el_idx[i] == 2 {
+            is_o_acceptor[i] = (neg_q[i] && !has_h[i])
+                || adj[i]
+                    .iter()
+                    .any(|&(nb, bo)| bo == 2 && matches!(el_idx[nb], 0 | 1 | 4 | 5));
+        } else if el_idx[i] == 1 && !has_h[i] {
+            is_n_acceptor[i] = (is_arom[i] && adj[i].len() <= 2)
+                || adj[i].iter().any(|&(nb, bo)| bo == 2 && el_idx[nb] == 0);
+        }
+    }
+
+    let mut conj_dist = vec![255u8; n];
+    for d_idx in 0..n {
+        if !(has_h[d_idx] && matches!(el_idx[d_idx], 1 | 2)) {
+            continue;
+        }
+        conj_dist.fill(255);
+        conj_dist[d_idx] = 0;
+        queue.clear();
+        queue.push_back(d_idx);
+        let spd_row = &spd[d_idx * n..(d_idx + 1) * n];
+        while let Some(u) = queue.pop_front() {
+            let du = conj_dist[u];
+            if du >= 4 {
+                continue;
+            }
+            for &(v, _) in &adj[u] {
+                if spd_row[v] == du + 1 {
+                    let u_ok = u == d_idx || is_sp2[u] || is_arom[u];
+                    if u_ok && conj_dist[v] > du + 1 {
+                        conj_dist[v] = du + 1;
+                        if du + 1 < 4 && (is_sp2[v] || is_arom[v]) {
+                            queue.push_back(v);
+                        }
+                    }
+                }
+            }
+        }
+
+        for a_idx in 0..n {
+            if !(is_o_acceptor[a_idx] || is_n_acceptor[a_idx]) {
+                continue;
+            }
+            let d = spd_row[a_idx];
+            if matches!(d, 2..=4) {
+                let d_out = &mut x2[d_idx * NODE_FEAT_DIM_V2..(d_idx + 1) * NODE_FEAT_DIM_V2];
+                match d {
+                    2 => d_out[55] = 1.0,
+                    3 => {
+                        d_out[56] = 1.0;
+                        if conj_dist[a_idx] == 3 {
+                            d_out[58] = 1.0;
+                        }
+                    }
+                    4 => {
+                        d_out[57] = 1.0;
+                        if conj_dist[a_idx] == 4 {
+                            d_out[59] = 1.0;
+                        }
+                    }
+                    _ => {}
+                }
+                if is_o_acceptor[a_idx] {
+                    d_out[60] = 1.0;
+                }
+                if is_n_acceptor[a_idx] {
+                    d_out[61] = 1.0;
+                }
+                x2[a_idx * NODE_FEAT_DIM_V2 + 62] = 1.0;
+            }
+        }
+    }
+
+    // [63..80] Shortest distances to aromatic, carbonyl, heteroatom + aromatic counts within 2/3 hops.
+    for i in 0..n {
+        let d_row = &spd[i * n..(i + 1) * n];
+        let mut da = 255u8;
+        let mut dc = 255u8;
+        let mut dh = 255u8;
+        let mut c2 = 0usize;
+        let mut c3 = 0usize;
+        for j in 0..n {
+            let d = d_row[j];
+            if is_arom[j] {
+                da = da.min(d);
+                if (1..=2).contains(&d) {
+                    c2 += 1;
+                }
+                if (1..=3).contains(&d) {
+                    c3 += 1;
+                }
+            }
+            if is_carbonyl_c[j] {
+                dc = dc.min(d);
+            }
+            if matches!(el_idx[j], 1 | 2 | 3 | 5 | 6 | 7 | 8) {
+                dh = dh.min(d);
+            }
+        }
+        let out = &mut x2[i * NODE_FEAT_DIM_V2..(i + 1) * NODE_FEAT_DIM_V2];
+        out[63 + (da as usize).min(4)] = 1.0;
+        out[68 + (dc as usize).min(4)] = 1.0;
+        out[73 + (dh as usize).min(4)] = 1.0;
+        out[78] = (c2.min(6) as f32) / 6.0;
+        out[79] = (c3.min(10) as f32) / 10.0;
+    }
+
+    // [80..92] Neighbor counts, EWG/heteroaromatic/bridgehead/ring-size/sp-alpha descriptors.
+    for i in 0..n {
+        let mut c_nb = 0usize;
+        let mut n_nb = 0usize;
+        let mut o_nb = 0usize;
+        let mut s_nb = 0usize;
+        let mut hal_nb = 0usize;
+        let mut pi_on_nb = 0usize;
+        let mut ewg_adj = false;
+        let mut alpha_sp = false;
+        for &(nb, bo) in &adj[i] {
+            let nel = el_idx[nb];
+            match nel {
+                0 => c_nb += 1,
+                1 => n_nb += 1,
+                2 => o_nb += 1,
+                5 => s_nb += 1,
+                3 | 6 | 7 | 8 => hal_nb += 1,
+                _ => {}
+            }
+            if matches!(nel, 1 | 2) && bo >= 2 {
+                pi_on_nb += 1;
+            }
+            if is_nitro_n[nb] || is_so_or_so2[nb] || (nel == 0 && has_triple[nb]) {
+                ewg_adj = true;
+            }
+            if is_sp[nb] {
+                alpha_sp = true;
+            }
+        }
+        let hetero_arom_2hop = is_arom[i]
+            && (0..n).any(|j| is_arom[j] && matches!(el_idx[j], 1 | 2 | 5) && spd[i * n + j] <= 2);
+
+        let out = &mut x2[i * NODE_FEAT_DIM_V2..(i + 1) * NODE_FEAT_DIM_V2];
+        out[80] = (c_nb.min(4) as f32) / 4.0;
+        out[81] = (n_nb.min(4) as f32) / 4.0;
+        out[82] = (o_nb.min(4) as f32) / 4.0;
+        out[83] = (s_nb.min(4) as f32) / 4.0;
+        out[84] = (hal_nb.min(4) as f32) / 4.0;
+        out[85] = (pi_on_nb.min(3) as f32) / 3.0;
+        if ewg_adj {
+            out[86] = 1.0;
+        }
+        if hetero_arom_2hop {
+            out[87] = 1.0;
+        }
+        if in_ring[i] && (adj[i].len() >= 3 || is_fused[i]) {
+            out[88] = 1.0;
+        }
+        if is_arom[i] && in_ring5[i] {
+            out[89] = 1.0;
+        }
+        if is_arom[i] && in_ring6[i] {
+            out[90] = 1.0;
+        }
+        if alpha_sp {
+            out[91] = 1.0;
+        }
+    }
+
+    // [14..18] V2 extra edge features.
+    for (e_idx, &[u, v]) in v1.edge_index.iter().enumerate() {
+        let ea1 = &v1.edge_attr[e_idx * EDGE_FEAT_DIM..(e_idx + 1) * EDGE_FEAT_DIM];
+        let is_single = ea1[0] > 0.5;
+        let is_double = ea1[1] > 0.5;
+        let is_arom_e = ea1[3] > 0.5;
+        let out = &mut ea2[e_idx * EDGE_FEAT_DIM_V2..(e_idx + 1) * EDGE_FEAT_DIM_V2];
+        if is_single {
+            if (is_carbonyl_c[u] && el_idx[v] == 1) || (is_carbonyl_c[v] && el_idx[u] == 1) {
+                out[14] = 1.0;
+            }
+            if (is_carbonyl_c[u] && el_idx[v] == 2 && adj[v].len() >= 2)
+                || (is_carbonyl_c[v] && el_idx[u] == 2 && adj[u].len() >= 2)
+            {
+                out[15] = 1.0;
+            }
+        }
+        if is_double && !is_arom_e && (in_ring[u] != in_ring[v]) {
+            out[16] = 1.0;
+        }
+        if is_arom[u] && is_arom[v] {
+            out[17] = 1.0;
+        }
+    }
+
+    Ok(NmrGraphFeatures {
+        num_atoms: n,
+        num_edges: m_edges,
+        x_node: x2,
+        edge_index: v1.edge_index.clone(),
+        edge_attr: ea2,
+        solvent_idx: v1.solvent_idx,
+        solvent_onehot: v1.solvent_onehot,
+        from_mol: v1.from_mol.clone(),
+        to_heavy: v1.to_heavy.clone(),
+        heavy_elements: v1.heavy_elements.clone(),
+        heavy_total_h: v1.heavy_total_h.clone(),
+    })
+}
+
+/// Extract V2 heavy-atom graph and solvent features from an [`AnalytMol`] (fallible DoS-checked).
+pub fn try_extract_nmr_graph_features_v2(
+    mol: &AnalytMol,
+    solvent: Option<&str>,
+) -> Result<NmrGraphFeatures, NmrGnnError> {
+    let v1 = try_extract_nmr_graph_features(mol, solvent)?;
+    augment_v1_to_v2_features(&v1)
+}
+
+/// Deterministic V2 heavy-atom graph and solvent feature extractor for `mol`.
+pub fn extract_nmr_graph_features_v2(mol: &AnalytMol, solvent: Option<&str>) -> NmrGraphFeatures {
+    try_extract_nmr_graph_features_v2(mol, solvent)
+        .expect("AnalytMol exceeds MAX_ATOMS/MAX_BONDS safety limit")
+}
+
 // ============================================================================
 // Quantized Linear Layers, LayerNorm, GINE Layers & Ensembles
 // ============================================================================
@@ -1487,15 +1898,519 @@ impl QuantLinear {
 
     /// Compute `out = W x + bias` where `input.len() == self.in_dim` and `out.len() == self.out_dim`.
     pub fn forward_into(&self, input: &[f32], out: &mut [f32]) {
-        debug_assert_eq!(input.len(), self.in_dim);
-        debug_assert_eq!(out.len(), self.out_dim);
-        for r in 0..self.out_dim {
-            let row = &self.weights_i8[r * self.in_dim..(r + 1) * self.in_dim];
-            let mut acc = 0.0f32;
-            for c in 0..self.in_dim {
-                acc += (row[c] as f32) * input[c];
+        assert_eq!(input.len(), self.in_dim);
+        assert_eq!(out.len(), self.out_dim);
+        let in_dim = self.in_dim;
+        for (r, out_val) in out.iter_mut().enumerate() {
+            let row = &self.weights_i8[r * in_dim..(r + 1) * in_dim];
+            let mut acc0 = 0.0f32;
+            let mut acc1 = 0.0f32;
+            let mut acc2 = 0.0f32;
+            let mut acc3 = 0.0f32;
+            let mut r_chunks = row.chunks_exact(4);
+            let mut i_chunks = input.chunks_exact(4);
+            for (rc, ic) in r_chunks.by_ref().zip(i_chunks.by_ref()) {
+                acc0 += (rc[0] as f32) * ic[0];
+                acc1 += (rc[1] as f32) * ic[1];
+                acc2 += (rc[2] as f32) * ic[2];
+                acc3 += (rc[3] as f32) * ic[3];
             }
-            out[r] = acc * self.scales[r] + self.bias[r];
+            let mut tail = 0.0f32;
+            for (&rw, &iv) in r_chunks.remainder().iter().zip(i_chunks.remainder()) {
+                tail += (rw as f32) * iv;
+            }
+            *out_val = ((acc0 + acc2) + (acc1 + acc3) + tail) * self.scales[r] + self.bias[r];
+        }
+    }
+
+    /// Batched `out[b, r] = W x[b, :] + bias[r]` over `batch` contiguous row vectors.
+    /// When `in_dim <= 512` and `batch >= 4`, dequantizes 4 output rows once into L1
+    /// and accumulates across 4-column SIMD tiles to minimize `i8 -> f32` conversions.
+    pub fn forward_batch(&self, inputs: &[f32], batch: usize, outputs: &mut [f32]) {
+        let in_dim = self.in_dim;
+        let out_dim = self.out_dim;
+        assert_eq!(inputs.len(), batch * in_dim);
+        assert_eq!(outputs.len(), batch * out_dim);
+        if batch == 0 || in_dim == 0 || out_dim == 0 {
+            return;
+        }
+        if batch == 1 {
+            self.forward_into(inputs, outputs);
+            return;
+        }
+        if in_dim <= 512 && batch >= 4 {
+            let mut w0_buf = [0.0f32; 512];
+            let mut w1_buf = [0.0f32; 512];
+            let mut w2_buf = [0.0f32; 512];
+            let mut w3_buf = [0.0f32; 512];
+            let w0 = &mut w0_buf[..in_dim];
+            let w1 = &mut w1_buf[..in_dim];
+            let w2 = &mut w2_buf[..in_dim];
+            let w3 = &mut w3_buf[..in_dim];
+
+            let mut r = 0usize;
+            while r + 4 <= out_dim {
+                let row0 = &self.weights_i8[r * in_dim..(r + 1) * in_dim];
+                let row1 = &self.weights_i8[(r + 1) * in_dim..(r + 2) * in_dim];
+                let row2 = &self.weights_i8[(r + 2) * in_dim..(r + 3) * in_dim];
+                let row3 = &self.weights_i8[(r + 3) * in_dim..(r + 4) * in_dim];
+                let s0 = self.scales[r];
+                let s1 = self.scales[r + 1];
+                let s2 = self.scales[r + 2];
+                let s3 = self.scales[r + 3];
+                for c in 0..in_dim {
+                    w0[c] = (row0[c] as f32) * s0;
+                    w1[c] = (row1[c] as f32) * s1;
+                    w2[c] = (row2[c] as f32) * s2;
+                    w3[c] = (row3[c] as f32) * s3;
+                }
+                let b0 = self.bias[r];
+                let b1 = self.bias[r + 1];
+                let b2 = self.bias[r + 2];
+                let b3 = self.bias[r + 3];
+
+                let mut b = 0usize;
+                while b + 4 <= batch {
+                    let (in0, rest) = inputs[b * in_dim..(b + 4) * in_dim].split_at(in_dim);
+                    let (in1, rest) = rest.split_at(in_dim);
+                    let (in2, in3) = rest.split_at(in_dim);
+                    let mut acc = [[[0.0f32; 4]; 4]; 4];
+                    let mut wc0 = w0.chunks_exact(4);
+                    let mut wc1 = w1.chunks_exact(4);
+                    let mut wc2 = w2.chunks_exact(4);
+                    let mut wc3 = w3.chunks_exact(4);
+                    let mut c0 = in0.chunks_exact(4);
+                    let mut c1 = in1.chunks_exact(4);
+                    let mut c2 = in2.chunks_exact(4);
+                    let mut c3 = in3.chunks_exact(4);
+                    for (((((((wr0, wr1), wr2), wr3), x0), x1), x2), x3) in wc0
+                        .by_ref()
+                        .zip(wc1.by_ref())
+                        .zip(wc2.by_ref())
+                        .zip(wc3.by_ref())
+                        .zip(c0.by_ref())
+                        .zip(c1.by_ref())
+                        .zip(c2.by_ref())
+                        .zip(c3.by_ref())
+                    {
+                        let ws = [wr0, wr1, wr2, wr3];
+                        let xs = [x0, x1, x2, x3];
+                        for rr in 0..4 {
+                            for cc in 0..4 {
+                                acc[rr][cc][0] += ws[rr][0] * xs[cc][0];
+                                acc[rr][cc][1] += ws[rr][1] * xs[cc][1];
+                                acc[rr][cc][2] += ws[rr][2] * xs[cc][2];
+                                acc[rr][cc][3] += ws[rr][3] * xs[cc][3];
+                            }
+                        }
+                    }
+                    let mut tails = [[0.0f32; 4]; 4];
+                    for (((((((&wr0, &wr1), &wr2), &wr3), &x0), &x1), &x2), &x3) in wc0
+                        .remainder()
+                        .iter()
+                        .zip(wc1.remainder())
+                        .zip(wc2.remainder())
+                        .zip(wc3.remainder())
+                        .zip(c0.remainder())
+                        .zip(c1.remainder())
+                        .zip(c2.remainder())
+                        .zip(c3.remainder())
+                    {
+                        let wf = [wr0, wr1, wr2, wr3];
+                        let xf = [x0, x1, x2, x3];
+                        for rr in 0..4 {
+                            for cc in 0..4 {
+                                tails[rr][cc] += wf[rr] * xf[cc];
+                            }
+                        }
+                    }
+                    let biases = [b0, b1, b2, b3];
+                    for cc in 0..4 {
+                        let out_col =
+                            &mut outputs[(b + cc) * out_dim + r..(b + cc) * out_dim + r + 4];
+                        for rr in 0..4 {
+                            out_col[rr] = acc[rr][cc][0]
+                                + acc[rr][cc][1]
+                                + acc[rr][cc][2]
+                                + acc[rr][cc][3]
+                                + tails[rr][cc]
+                                + biases[rr];
+                        }
+                    }
+                    b += 4;
+                }
+                while b < batch {
+                    let in_row = &inputs[b * in_dim..(b + 1) * in_dim];
+                    let mut acc = [[0.0f32; 4]; 4];
+                    let mut wc0 = w0.chunks_exact(4);
+                    let mut wc1 = w1.chunks_exact(4);
+                    let mut wc2 = w2.chunks_exact(4);
+                    let mut wc3 = w3.chunks_exact(4);
+                    let mut ic = in_row.chunks_exact(4);
+                    for ((((wr0, wr1), wr2), wr3), x) in wc0
+                        .by_ref()
+                        .zip(wc1.by_ref())
+                        .zip(wc2.by_ref())
+                        .zip(wc3.by_ref())
+                        .zip(ic.by_ref())
+                    {
+                        let ws = [wr0, wr1, wr2, wr3];
+                        for rr in 0..4 {
+                            acc[rr][0] += ws[rr][0] * x[0];
+                            acc[rr][1] += ws[rr][1] * x[1];
+                            acc[rr][2] += ws[rr][2] * x[2];
+                            acc[rr][3] += ws[rr][3] * x[3];
+                        }
+                    }
+                    let mut tails = [0.0f32; 4];
+                    for ((((&wr0, &wr1), &wr2), &wr3), &x) in wc0
+                        .remainder()
+                        .iter()
+                        .zip(wc1.remainder())
+                        .zip(wc2.remainder())
+                        .zip(wc3.remainder())
+                        .zip(ic.remainder())
+                    {
+                        tails[0] += wr0 * x;
+                        tails[1] += wr1 * x;
+                        tails[2] += wr2 * x;
+                        tails[3] += wr3 * x;
+                    }
+                    let biases = [b0, b1, b2, b3];
+                    let out_col = &mut outputs[b * out_dim + r..b * out_dim + r + 4];
+                    for rr in 0..4 {
+                        out_col[rr] = acc[rr][0]
+                            + acc[rr][1]
+                            + acc[rr][2]
+                            + acc[rr][3]
+                            + tails[rr]
+                            + biases[rr];
+                    }
+                    b += 1;
+                }
+                r += 4;
+            }
+            while r < out_dim {
+                let row = &self.weights_i8[r * in_dim..(r + 1) * in_dim];
+                let sc = self.scales[r];
+                let bi = self.bias[r];
+                for c in 0..in_dim {
+                    w0[c] = (row[c] as f32) * sc;
+                }
+                for b in 0..batch {
+                    let in_row = &inputs[b * in_dim..(b + 1) * in_dim];
+                    let mut acc = [0.0f32; 4];
+                    let mut wc = w0.chunks_exact(4);
+                    let mut ic = in_row.chunks_exact(4);
+                    for (wr, x) in wc.by_ref().zip(ic.by_ref()) {
+                        acc[0] += wr[0] * x[0];
+                        acc[1] += wr[1] * x[1];
+                        acc[2] += wr[2] * x[2];
+                        acc[3] += wr[3] * x[3];
+                    }
+                    let mut t = acc[0] + acc[1] + acc[2] + acc[3];
+                    for (&wr, &x) in wc.remainder().iter().zip(ic.remainder()) {
+                        t += wr * x;
+                    }
+                    outputs[b * out_dim + r] = t + bi;
+                }
+                r += 1;
+            }
+            return;
+        }
+        let mut b = 0usize;
+        while b + 4 <= batch {
+            let (in0, rest) = inputs[b * in_dim..(b + 4) * in_dim].split_at(in_dim);
+            let (in1, rest) = rest.split_at(in_dim);
+            let (in2, in3) = rest.split_at(in_dim);
+            let (out0, out_rest) = outputs[b * out_dim..(b + 4) * out_dim].split_at_mut(out_dim);
+            let (out1, out_rest) = out_rest.split_at_mut(out_dim);
+            let (out2, out3) = out_rest.split_at_mut(out_dim);
+
+            let mut r = 0usize;
+            while r + 4 <= out_dim {
+                let row0 = &self.weights_i8[r * in_dim..(r + 1) * in_dim];
+                let row1 = &self.weights_i8[(r + 1) * in_dim..(r + 2) * in_dim];
+                let row2 = &self.weights_i8[(r + 2) * in_dim..(r + 3) * in_dim];
+                let row3 = &self.weights_i8[(r + 3) * in_dim..(r + 4) * in_dim];
+                let mut acc = [[[0.0f32; 4]; 4]; 4]; // [row 0..4][col 0..4][lane 0..4]
+                let mut rc0 = row0.chunks_exact(4);
+                let mut rc1 = row1.chunks_exact(4);
+                let mut rc2 = row2.chunks_exact(4);
+                let mut rc3 = row3.chunks_exact(4);
+                let mut c0 = in0.chunks_exact(4);
+                let mut c1 = in1.chunks_exact(4);
+                let mut c2 = in2.chunks_exact(4);
+                let mut c3 = in3.chunks_exact(4);
+                for (((((((wr0, wr1), wr2), wr3), x0), x1), x2), x3) in rc0
+                    .by_ref()
+                    .zip(rc1.by_ref())
+                    .zip(rc2.by_ref())
+                    .zip(rc3.by_ref())
+                    .zip(c0.by_ref())
+                    .zip(c1.by_ref())
+                    .zip(c2.by_ref())
+                    .zip(c3.by_ref())
+                {
+                    let xs = [x0, x1, x2, x3];
+                    let ws = [wr0, wr1, wr2, wr3];
+                    for rr in 0..4 {
+                        let w0 = ws[rr][0] as f32;
+                        let w1 = ws[rr][1] as f32;
+                        let w2 = ws[rr][2] as f32;
+                        let w3 = ws[rr][3] as f32;
+                        for cc in 0..4 {
+                            acc[rr][cc][0] += w0 * xs[cc][0];
+                            acc[rr][cc][1] += w1 * xs[cc][1];
+                            acc[rr][cc][2] += w2 * xs[cc][2];
+                            acc[rr][cc][3] += w3 * xs[cc][3];
+                        }
+                    }
+                }
+                let mut tails = [[0.0f32; 4]; 4];
+                for (((((((wr0, wr1), wr2), wr3), x0), x1), x2), x3) in rc0
+                    .remainder()
+                    .iter()
+                    .zip(rc1.remainder())
+                    .zip(rc2.remainder())
+                    .zip(rc3.remainder())
+                    .zip(c0.remainder())
+                    .zip(c1.remainder())
+                    .zip(c2.remainder())
+                    .zip(c3.remainder())
+                {
+                    let wf = [*wr0 as f32, *wr1 as f32, *wr2 as f32, *wr3 as f32];
+                    let xf = [*x0, *x1, *x2, *x3];
+                    for rr in 0..4 {
+                        for cc in 0..4 {
+                            tails[rr][cc] += wf[rr] * xf[cc];
+                        }
+                    }
+                }
+                for rr in 0..4 {
+                    let sc = self.scales[r + rr];
+                    let bi = self.bias[r + rr];
+                    out0[r + rr] = (acc[rr][0][0]
+                        + acc[rr][0][1]
+                        + acc[rr][0][2]
+                        + acc[rr][0][3]
+                        + tails[rr][0])
+                        * sc
+                        + bi;
+                    out1[r + rr] = (acc[rr][1][0]
+                        + acc[rr][1][1]
+                        + acc[rr][1][2]
+                        + acc[rr][1][3]
+                        + tails[rr][1])
+                        * sc
+                        + bi;
+                    out2[r + rr] = (acc[rr][2][0]
+                        + acc[rr][2][1]
+                        + acc[rr][2][2]
+                        + acc[rr][2][3]
+                        + tails[rr][2])
+                        * sc
+                        + bi;
+                    out3[r + rr] = (acc[rr][3][0]
+                        + acc[rr][3][1]
+                        + acc[rr][3][2]
+                        + acc[rr][3][3]
+                        + tails[rr][3])
+                        * sc
+                        + bi;
+                }
+                r += 4;
+            }
+            while r < out_dim {
+                let row = &self.weights_i8[r * in_dim..(r + 1) * in_dim];
+                let mut s0 = [0.0f32; 4];
+                let mut s1 = [0.0f32; 4];
+                let mut s2 = [0.0f32; 4];
+                let mut s3 = [0.0f32; 4];
+                let mut rc = row.chunks_exact(4);
+                let mut c0 = in0.chunks_exact(4);
+                let mut c1 = in1.chunks_exact(4);
+                let mut c2 = in2.chunks_exact(4);
+                let mut c3 = in3.chunks_exact(4);
+                for ((((wr, x0), x1), x2), x3) in rc
+                    .by_ref()
+                    .zip(c0.by_ref())
+                    .zip(c1.by_ref())
+                    .zip(c2.by_ref())
+                    .zip(c3.by_ref())
+                {
+                    let w0 = wr[0] as f32;
+                    let w1 = wr[1] as f32;
+                    let w2 = wr[2] as f32;
+                    let w3 = wr[3] as f32;
+                    s0[0] += w0 * x0[0];
+                    s0[1] += w1 * x0[1];
+                    s0[2] += w2 * x0[2];
+                    s0[3] += w3 * x0[3];
+                    s1[0] += w0 * x1[0];
+                    s1[1] += w1 * x1[1];
+                    s1[2] += w2 * x1[2];
+                    s1[3] += w3 * x1[3];
+                    s2[0] += w0 * x2[0];
+                    s2[1] += w1 * x2[1];
+                    s2[2] += w2 * x2[2];
+                    s2[3] += w3 * x2[3];
+                    s3[0] += w0 * x3[0];
+                    s3[1] += w1 * x3[1];
+                    s3[2] += w2 * x3[2];
+                    s3[3] += w3 * x3[3];
+                }
+                let mut t0 = s0[0] + s0[1] + s0[2] + s0[3];
+                let mut t1 = s1[0] + s1[1] + s1[2] + s1[3];
+                let mut t2 = s2[0] + s2[1] + s2[2] + s2[3];
+                let mut t3 = s3[0] + s3[1] + s3[2] + s3[3];
+                for ((((wr, x0), x1), x2), x3) in rc
+                    .remainder()
+                    .iter()
+                    .zip(c0.remainder())
+                    .zip(c1.remainder())
+                    .zip(c2.remainder())
+                    .zip(c3.remainder())
+                {
+                    let w = *wr as f32;
+                    t0 += w * x0;
+                    t1 += w * x1;
+                    t2 += w * x2;
+                    t3 += w * x3;
+                }
+                let sc = self.scales[r];
+                let bi = self.bias[r];
+                out0[r] = t0 * sc + bi;
+                out1[r] = t1 * sc + bi;
+                out2[r] = t2 * sc + bi;
+                out3[r] = t3 * sc + bi;
+                r += 1;
+            }
+            b += 4;
+        }
+        while b + 2 <= batch {
+            let (in0, in1) = inputs[b * in_dim..(b + 2) * in_dim].split_at(in_dim);
+            let (out0, out1) = outputs[b * out_dim..(b + 2) * out_dim].split_at_mut(out_dim);
+            let mut r = 0usize;
+            while r + 4 <= out_dim {
+                let row0 = &self.weights_i8[r * in_dim..(r + 1) * in_dim];
+                let row1 = &self.weights_i8[(r + 1) * in_dim..(r + 2) * in_dim];
+                let row2 = &self.weights_i8[(r + 2) * in_dim..(r + 3) * in_dim];
+                let row3 = &self.weights_i8[(r + 3) * in_dim..(r + 4) * in_dim];
+                let mut acc = [[[0.0f32; 4]; 2]; 4];
+                let mut rc0 = row0.chunks_exact(4);
+                let mut rc1 = row1.chunks_exact(4);
+                let mut rc2 = row2.chunks_exact(4);
+                let mut rc3 = row3.chunks_exact(4);
+                let mut c0 = in0.chunks_exact(4);
+                let mut c1 = in1.chunks_exact(4);
+                for (((((wr0, wr1), wr2), wr3), x0), x1) in rc0
+                    .by_ref()
+                    .zip(rc1.by_ref())
+                    .zip(rc2.by_ref())
+                    .zip(rc3.by_ref())
+                    .zip(c0.by_ref())
+                    .zip(c1.by_ref())
+                {
+                    let ws = [wr0, wr1, wr2, wr3];
+                    for rr in 0..4 {
+                        let w0 = ws[rr][0] as f32;
+                        let w1 = ws[rr][1] as f32;
+                        let w2 = ws[rr][2] as f32;
+                        let w3 = ws[rr][3] as f32;
+                        acc[rr][0][0] += w0 * x0[0];
+                        acc[rr][0][1] += w1 * x0[1];
+                        acc[rr][0][2] += w2 * x0[2];
+                        acc[rr][0][3] += w3 * x0[3];
+                        acc[rr][1][0] += w0 * x1[0];
+                        acc[rr][1][1] += w1 * x1[1];
+                        acc[rr][1][2] += w2 * x1[2];
+                        acc[rr][1][3] += w3 * x1[3];
+                    }
+                }
+                let mut tails = [[0.0f32; 2]; 4];
+                for (((((wr0, wr1), wr2), wr3), x0), x1) in rc0
+                    .remainder()
+                    .iter()
+                    .zip(rc1.remainder())
+                    .zip(rc2.remainder())
+                    .zip(rc3.remainder())
+                    .zip(c0.remainder())
+                    .zip(c1.remainder())
+                {
+                    let wf = [*wr0 as f32, *wr1 as f32, *wr2 as f32, *wr3 as f32];
+                    for rr in 0..4 {
+                        tails[rr][0] += wf[rr] * x0;
+                        tails[rr][1] += wf[rr] * x1;
+                    }
+                }
+                for rr in 0..4 {
+                    let sc = self.scales[r + rr];
+                    let bi = self.bias[r + rr];
+                    out0[r + rr] = (acc[rr][0][0]
+                        + acc[rr][0][1]
+                        + acc[rr][0][2]
+                        + acc[rr][0][3]
+                        + tails[rr][0])
+                        * sc
+                        + bi;
+                    out1[r + rr] = (acc[rr][1][0]
+                        + acc[rr][1][1]
+                        + acc[rr][1][2]
+                        + acc[rr][1][3]
+                        + tails[rr][1])
+                        * sc
+                        + bi;
+                }
+                r += 4;
+            }
+            while r < out_dim {
+                let row = &self.weights_i8[r * in_dim..(r + 1) * in_dim];
+                let mut s0 = [0.0f32; 4];
+                let mut s1 = [0.0f32; 4];
+                let mut rc = row.chunks_exact(4);
+                let mut c0 = in0.chunks_exact(4);
+                let mut c1 = in1.chunks_exact(4);
+                for ((wr, x0), x1) in rc.by_ref().zip(c0.by_ref()).zip(c1.by_ref()) {
+                    let w0 = wr[0] as f32;
+                    let w1 = wr[1] as f32;
+                    let w2 = wr[2] as f32;
+                    let w3 = wr[3] as f32;
+                    s0[0] += w0 * x0[0];
+                    s0[1] += w1 * x0[1];
+                    s0[2] += w2 * x0[2];
+                    s0[3] += w3 * x0[3];
+                    s1[0] += w0 * x1[0];
+                    s1[1] += w1 * x1[1];
+                    s1[2] += w2 * x1[2];
+                    s1[3] += w3 * x1[3];
+                }
+                let mut t0 = s0[0] + s0[1] + s0[2] + s0[3];
+                let mut t1 = s1[0] + s1[1] + s1[2] + s1[3];
+                for ((wr, x0), x1) in rc
+                    .remainder()
+                    .iter()
+                    .zip(c0.remainder())
+                    .zip(c1.remainder())
+                {
+                    let w = *wr as f32;
+                    t0 += w * x0;
+                    t1 += w * x1;
+                }
+                let sc = self.scales[r];
+                let bi = self.bias[r];
+                out0[r] = t0 * sc + bi;
+                out1[r] = t1 * sc + bi;
+                r += 1;
+            }
+            b += 2;
+        }
+        while b < batch {
+            self.forward_into(
+                &inputs[b * in_dim..(b + 1) * in_dim],
+                &mut outputs[b * out_dim..(b + 1) * out_dim],
+            );
+            b += 1;
         }
     }
 }
@@ -1541,18 +2456,61 @@ impl LayerNormParams {
     pub fn forward_inplace(&self, x: &mut [f32]) {
         debug_assert_eq!(x.len(), self.dim);
         let n = self.dim as f32;
-        let mean = x.iter().copied().sum::<f32>() / n;
-        let var = x.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n;
-        let inv_std = 1.0f32 / (var + LAYER_NORM_EPS).sqrt();
-        for i in 0..self.dim {
-            x[i] = (x[i] - mean) * inv_std * self.gamma[i] + self.beta[i];
+        let mut s = [0.0f32; 4];
+        let mut xc = x.chunks_exact(4);
+        for c in xc.by_ref() {
+            s[0] += c[0];
+            s[1] += c[1];
+            s[2] += c[2];
+            s[3] += c[3];
+        }
+        let mut sum = s[0] + s[1] + s[2] + s[3];
+        for &v in xc.remainder() {
+            sum += v;
+        }
+        let mean = sum / n;
+
+        let mut v4 = [0.0f32; 4];
+        let mut vc = x.chunks_exact(4);
+        for c in vc.by_ref() {
+            let d0 = c[0] - mean;
+            let d1 = c[1] - mean;
+            let d2 = c[2] - mean;
+            let d3 = c[3] - mean;
+            v4[0] += d0 * d0;
+            v4[1] += d1 * d1;
+            v4[2] += d2 * d2;
+            v4[3] += d3 * d3;
+        }
+        let mut vsum = v4[0] + v4[1] + v4[2] + v4[3];
+        for &v in vc.remainder() {
+            let d = v - mean;
+            vsum += d * d;
+        }
+        let inv_std = 1.0f32 / (vsum / n + LAYER_NORM_EPS).sqrt();
+        for ((xv, &g), &b) in x.iter_mut().zip(self.gamma.iter()).zip(self.beta.iter()) {
+            *xv = (*xv - mean) * inv_std * g + b;
         }
     }
 }
 
-#[inline]
+#[inline(always)]
+fn fast_exp_f32(x: f32) -> f32 {
+    let xc = x.clamp(-87.0, 87.0);
+    let kf = (xc * std::f32::consts::LOG2_E).round();
+    let k = kf as i32;
+    let r = (xc - kf * 0.693_145_75_f32) - kf * 1.428_606_8e-6_f32;
+    let p = 1.0f32
+        + r * (1.0f32
+            + r * (0.5f32
+                + r * (0.166_666_67_f32 + r * (0.041_666_668_f32 + r * 0.008_333_334_f32))));
+    let scale = f32::from_bits(((k + 127) as u32) << 23);
+    p * scale
+}
+
+#[inline(always)]
 fn silu(x: f32) -> f32 {
-    x / (1.0f32 + (-x).exp())
+    x / (1.0f32 + fast_exp_f32(-x))
 }
 
 #[inline]
@@ -1565,6 +2523,629 @@ fn softplus_sigma(raw: f32) -> f32 {
         (1.0f32 + raw.exp()).ln()
     };
     sp + SIGMA_FLOOR
+}
+
+// fast_exp-backed sigmoid defined above.
+
+/// Residual Edge-Gated & Edge-Updated message-passing layer (V2) with sum + degree-scaled mean.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EdgeGatedLayerV2 {
+    pub eps: f32,
+    pub edge_u: QuantLinear,
+    pub edge_v: QuantLinear,
+    pub edge_e: QuantLinear,
+    pub edge_norm: LayerNormParams,
+    pub gate_e: QuantLinear,
+    pub msg_e: QuantLinear,
+    pub alpha_mean: Vec<f32>,
+    pub mlp1: QuantLinear,
+    pub norm1: LayerNormParams,
+    pub mlp2: QuantLinear,
+    pub norm2: LayerNormParams,
+}
+
+impl EdgeGatedLayerV2 {
+    pub fn zeros(hidden_dim: usize, edge_dim: usize) -> Self {
+        Self {
+            eps: 0.0,
+            edge_u: QuantLinear::zeros(edge_dim, hidden_dim),
+            edge_v: QuantLinear::zeros(edge_dim, hidden_dim),
+            edge_e: QuantLinear::zeros(edge_dim, edge_dim),
+            edge_norm: LayerNormParams::identity(edge_dim),
+            gate_e: QuantLinear::zeros(hidden_dim, edge_dim),
+            msg_e: QuantLinear::zeros(hidden_dim, edge_dim),
+            alpha_mean: vec![0.0f32; hidden_dim],
+            mlp1: QuantLinear::zeros(hidden_dim, hidden_dim),
+            norm1: LayerNormParams::identity(hidden_dim),
+            mlp2: QuantLinear::zeros(hidden_dim, hidden_dim),
+            norm2: LayerNormParams::identity(hidden_dim),
+        }
+    }
+
+    pub fn validate(&self, hidden_dim: usize, edge_dim: usize) -> Result<(), NmrGnnError> {
+        check_finite_bounded(self.eps, MAX_EPS_ABS, "EdgeGatedLayerV2 eps")?;
+        self.edge_u.validate(edge_dim, hidden_dim)?;
+        self.edge_v.validate(edge_dim, hidden_dim)?;
+        self.edge_e.validate(edge_dim, edge_dim)?;
+        self.edge_norm.validate(edge_dim)?;
+        self.gate_e.validate(hidden_dim, edge_dim)?;
+        self.msg_e.validate(hidden_dim, edge_dim)?;
+        if self.alpha_mean.len() != hidden_dim {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "alpha_mean len {} != hidden_dim {hidden_dim}",
+                self.alpha_mean.len()
+            )));
+        }
+        for &a in &self.alpha_mean {
+            check_finite_bounded(a, MAX_EPS_ABS, "EdgeGatedLayerV2 alpha_mean")?;
+        }
+        self.mlp1.validate(hidden_dim, hidden_dim)?;
+        self.norm1.validate(hidden_dim)?;
+        self.mlp2.validate(hidden_dim, hidden_dim)?;
+        self.norm2.validate(hidden_dim)?;
+        Ok(())
+    }
+}
+
+/// V2 Edge-Gated message-passing network with multi-scale JK `[h_0 || h_2 || h_L || solvent]`
+/// and optional shared dual-head (`13C + 1H`) plus dedicated `X-H` residual head.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NmrGnnV2Member {
+    pub hidden_dim: usize,
+    pub edge_dim: usize,
+    pub node_feat_dim: usize,
+    pub edge_feat_dim: usize,
+    pub shared_dual_head: bool,
+    pub has_xh_head: bool,
+    pub node_enc: QuantLinear,
+    pub node_norm: LayerNormParams,
+    pub edge_init: QuantLinear,
+    pub edge_init_norm: LayerNormParams,
+    pub layers: Vec<EdgeGatedLayerV2>,
+    pub head_fc1: QuantLinear,
+    pub head_norm: LayerNormParams,
+    pub head_fc2: QuantLinear,
+    pub head_h1_fc1: Option<QuantLinear>,
+    pub head_h1_norm: Option<LayerNormParams>,
+    pub head_h1_fc2: Option<QuantLinear>,
+    pub xh_fc1: Option<QuantLinear>,
+    pub xh_norm: Option<LayerNormParams>,
+    pub xh_fc2: Option<QuantLinear>,
+}
+
+impl NmrGnnV2Member {
+    pub fn zeros(
+        hidden_dim: usize,
+        edge_dim: usize,
+        num_layers: usize,
+        shared_dual_head: bool,
+        has_xh_head: bool,
+    ) -> Result<Self, NmrGnnError> {
+        if hidden_dim == 0 || hidden_dim > MAX_HIDDEN_DIM {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "hidden_dim {hidden_dim} out of 1..={MAX_HIDDEN_DIM}"
+            )));
+        }
+        if edge_dim == 0 || edge_dim > MAX_EDGE_DIM {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "edge_dim {edge_dim} out of 1..={MAX_EDGE_DIM}"
+            )));
+        }
+        if num_layers == 0 || num_layers > MAX_LAYERS {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "num_layers {num_layers} out of 1..={MAX_LAYERS}"
+            )));
+        }
+        let jk_dim = 3 * hidden_dim + SOLVENT_DIM;
+        let xh_dim = hidden_dim / 2;
+        if has_xh_head && xh_dim == 0 {
+            return Err(NmrGnnError::DimensionMismatch(
+                "hidden_dim must be >= 2 when has_xh_head=true".to_string(),
+            ));
+        }
+        Ok(Self {
+            hidden_dim,
+            edge_dim,
+            node_feat_dim: NODE_FEAT_DIM_V2,
+            edge_feat_dim: EDGE_FEAT_DIM_V2,
+            shared_dual_head,
+            has_xh_head,
+            node_enc: QuantLinear::zeros(hidden_dim, NODE_FEAT_DIM_V2 + SOLVENT_DIM),
+            node_norm: LayerNormParams::identity(hidden_dim),
+            edge_init: QuantLinear::zeros(edge_dim, EDGE_FEAT_DIM_V2),
+            edge_init_norm: LayerNormParams::identity(edge_dim),
+            layers: (0..num_layers)
+                .map(|_| EdgeGatedLayerV2::zeros(hidden_dim, edge_dim))
+                .collect(),
+            head_fc1: QuantLinear::zeros(hidden_dim, jk_dim),
+            head_norm: LayerNormParams::identity(hidden_dim),
+            head_fc2: QuantLinear::zeros(2, hidden_dim),
+            head_h1_fc1: shared_dual_head.then(|| QuantLinear::zeros(hidden_dim, jk_dim)),
+            head_h1_norm: shared_dual_head.then(|| LayerNormParams::identity(hidden_dim)),
+            head_h1_fc2: shared_dual_head.then(|| QuantLinear::zeros(2, hidden_dim)),
+            xh_fc1: has_xh_head.then(|| QuantLinear::zeros(xh_dim, hidden_dim + 19 + SOLVENT_DIM)),
+            xh_norm: has_xh_head.then(|| LayerNormParams::identity(xh_dim)),
+            xh_fc2: has_xh_head.then(|| QuantLinear::zeros(2, xh_dim)),
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), NmrGnnError> {
+        let d = self.hidden_dim;
+        let de = self.edge_dim;
+        if d == 0 || d > MAX_HIDDEN_DIM {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "hidden_dim {d} out of 1..={MAX_HIDDEN_DIM}"
+            )));
+        }
+        if de == 0 || de > MAX_EDGE_DIM {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "edge_dim {de} out of 1..={MAX_EDGE_DIM}"
+            )));
+        }
+        if self.layers.is_empty() || self.layers.len() > MAX_LAYERS {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "num_layers {} out of 1..={MAX_LAYERS}",
+                self.layers.len()
+            )));
+        }
+        if self.node_feat_dim != NODE_FEAT_DIM_V2 || self.edge_feat_dim != EDGE_FEAT_DIM_V2 {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "V2 member expects ({NODE_FEAT_DIM_V2}, {EDGE_FEAT_DIM_V2}), got ({}, {})",
+                self.node_feat_dim, self.edge_feat_dim
+            )));
+        }
+        self.node_enc
+            .validate(d, self.node_feat_dim + SOLVENT_DIM)?;
+        self.node_norm.validate(d)?;
+        self.edge_init.validate(de, self.edge_feat_dim)?;
+        self.edge_init_norm.validate(de)?;
+        for layer in &self.layers {
+            layer.validate(d, de)?;
+        }
+        let jk_dim = 3 * d + SOLVENT_DIM;
+        self.head_fc1.validate(d, jk_dim)?;
+        self.head_norm.validate(d)?;
+        self.head_fc2.validate(2, d)?;
+        if self.shared_dual_head {
+            let (Some(fc1), Some(norm), Some(fc2)) =
+                (&self.head_h1_fc1, &self.head_h1_norm, &self.head_h1_fc2)
+            else {
+                return Err(NmrGnnError::InvalidFormat(
+                    "shared_dual_head=true missing head_h1 parameters".to_string(),
+                ));
+            };
+            fc1.validate(d, jk_dim)?;
+            norm.validate(d)?;
+            fc2.validate(2, d)?;
+        } else if self.head_h1_fc1.is_some()
+            || self.head_h1_norm.is_some()
+            || self.head_h1_fc2.is_some()
+        {
+            return Err(NmrGnnError::InvalidFormat(
+                "shared_dual_head=false has unexpected head_h1 parameters".to_string(),
+            ));
+        }
+        if self.has_xh_head {
+            let xh_d = d / 2;
+            let (Some(fc1), Some(norm), Some(fc2)) = (&self.xh_fc1, &self.xh_norm, &self.xh_fc2)
+            else {
+                return Err(NmrGnnError::InvalidFormat(
+                    "has_xh_head=true missing xh parameters".to_string(),
+                ));
+            };
+            fc1.validate(xh_d, d + 19 + SOLVENT_DIM)?;
+            norm.validate(xh_d)?;
+            fc2.validate(2, xh_d)?;
+        } else if self.xh_fc1.is_some() || self.xh_norm.is_some() || self.xh_fc2.is_some() {
+            return Err(NmrGnnError::InvalidFormat(
+                "has_xh_head=false has unexpected xh parameters".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn forward(
+        &self,
+        features: &NmrGraphFeatures,
+        use_h1_head: bool,
+    ) -> Result<Vec<(f64, f64)>, NmrGnnError> {
+        self.validate()?;
+        let n = features.num_atoms;
+        let m_edges = features.num_edges;
+        let d = self.hidden_dim;
+        let de = self.edge_dim;
+        let nf = self.node_feat_dim;
+        let ef = self.edge_feat_dim;
+        if n > MAX_ATOMS {
+            return Err(NmrGnnError::TooManyAtoms {
+                count: n,
+                max: MAX_ATOMS,
+            });
+        }
+        if m_edges > MAX_BONDS * 2 {
+            return Err(NmrGnnError::TooManyBonds {
+                count: m_edges,
+                max: MAX_BONDS * 2,
+            });
+        }
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if features.x_node.len() != n * nf {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "x_node len {} != {} * {nf}",
+                features.x_node.len(),
+                n
+            )));
+        }
+        if features.edge_index.len() != m_edges {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "edge_index len {} != num_edges {}",
+                features.edge_index.len(),
+                m_edges
+            )));
+        }
+        if features.edge_attr.len() != m_edges * ef {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "edge_attr len {} != {} * {ef}",
+                features.edge_attr.len(),
+                m_edges
+            )));
+        }
+        if features.x_node.iter().any(|v| !v.is_finite())
+            || features.edge_attr.iter().any(|v| !v.is_finite())
+            || features.solvent_onehot.iter().any(|v| !v.is_finite())
+        {
+            return Err(NmrGnnError::InvalidFormat(
+                "non-finite input feature in NmrGraphFeatures".to_string(),
+            ));
+        }
+
+        let mut node_in_all = vec![0.0f32; n * (nf + SOLVENT_DIM)];
+        for i in 0..n {
+            let dst_row = &mut node_in_all[i * (nf + SOLVENT_DIM)..(i + 1) * (nf + SOLVENT_DIM)];
+            dst_row[..nf].copy_from_slice(&features.x_node[i * nf..(i + 1) * nf]);
+            dst_row[nf..].copy_from_slice(&features.solvent_onehot);
+        }
+        let mut h = vec![0.0f32; n * d];
+        self.node_enc.forward_batch(&node_in_all, n, &mut h);
+        for i in 0..n {
+            let h_row = &mut h[i * d..(i + 1) * d];
+            self.node_norm.forward_inplace(h_row);
+            for v in h_row.iter_mut() {
+                *v = silu(*v);
+            }
+        }
+        let h_0 = h.clone();
+        let mut h_2 = h.clone();
+
+        let mut e_state = vec![0.0f32; m_edges * de];
+        let mut deg = vec![0.0f32; n];
+        for e_idx in 0..m_edges {
+            let [src, dst] = features.edge_index[e_idx];
+            if src >= n || dst >= n {
+                return Err(NmrGnnError::DimensionMismatch(format!(
+                    "Edge index [{src}, {dst}] out of bounds for {n} atoms"
+                )));
+            }
+            deg[dst] += 1.0;
+        }
+        if m_edges > 0 {
+            self.edge_init
+                .forward_batch(&features.edge_attr, m_edges, &mut e_state);
+            for e_idx in 0..m_edges {
+                let e_row = &mut e_state[e_idx * de..(e_idx + 1) * de];
+                self.edge_init_norm.forward_inplace(e_row);
+                for v in e_row.iter_mut() {
+                    *v = silu(*v);
+                }
+            }
+        }
+        let inv_deg: Vec<f32> = deg.into_iter().map(|dg| 1.0f32 / dg.max(1.0f32)).collect();
+
+        let mut eu = vec![0.0f32; n * de];
+        let mut ev = vec![0.0f32; n * de];
+        let mut ee_all = vec![0.0f32; m_edges * de];
+        let mut gate_all = vec![0.0f32; m_edges * d];
+        let mut me_all = vec![0.0f32; m_edges * d];
+        let mut agg_sum = vec![0.0f32; n * d];
+        let mut comb_all = vec![0.0f32; n * d];
+        let mut z1_all = vec![0.0f32; n * d];
+        let mut z2_all = vec![0.0f32; n * d];
+
+        let jk_tap_idx = if self.layers.len() >= 2 { 1 } else { 0 };
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            agg_sum.fill(0.0);
+            if m_edges > 0 {
+                layer.edge_u.forward_batch(&h, n, &mut eu);
+                layer.edge_v.forward_batch(&h, n, &mut ev);
+                layer.edge_e.forward_batch(&e_state, m_edges, &mut ee_all);
+                for e_idx in 0..m_edges {
+                    let [src, dst] = features.edge_index[e_idx];
+                    let e_row = &mut e_state[e_idx * de..(e_idx + 1) * de];
+                    let ee_row = &mut ee_all[e_idx * de..(e_idx + 1) * de];
+                    let eu_src = &eu[src * de..(src + 1) * de];
+                    let ev_dst = &ev[dst * de..(dst + 1) * de];
+                    for k in 0..de {
+                        ee_row[k] += eu_src[k] + ev_dst[k];
+                    }
+                    layer.edge_norm.forward_inplace(ee_row);
+                    for k in 0..de {
+                        e_row[k] += silu(ee_row[k]);
+                    }
+                }
+                layer.gate_e.forward_batch(&e_state, m_edges, &mut gate_all);
+                layer.msg_e.forward_batch(&e_state, m_edges, &mut me_all);
+                for e_idx in 0..m_edges {
+                    let [src, dst] = features.edge_index[e_idx];
+                    let h_src = &h[src * d..(src + 1) * d];
+                    let gate_row = &gate_all[e_idx * d..(e_idx + 1) * d];
+                    let me_row = &me_all[e_idx * d..(e_idx + 1) * d];
+                    let agg_dst = &mut agg_sum[dst * d..(dst + 1) * d];
+                    let mut ac = agg_dst.chunks_exact_mut(4);
+                    let mut gc = gate_row.chunks_exact(4);
+                    let mut hc = h_src.chunks_exact(4);
+                    let mut mc = me_row.chunks_exact(4);
+                    for (((ad, g), hs), me) in ac
+                        .by_ref()
+                        .zip(gc.by_ref())
+                        .zip(hc.by_ref())
+                        .zip(mc.by_ref())
+                    {
+                        let x0 = hs[0] + me[0];
+                        let x1 = hs[1] + me[1];
+                        let x2 = hs[2] + me[2];
+                        let x3 = hs[3] + me[3];
+                        ad[0] +=
+                            x0 / ((1.0f32 + fast_exp_f32(-g[0])) * (1.0f32 + fast_exp_f32(-x0)));
+                        ad[1] +=
+                            x1 / ((1.0f32 + fast_exp_f32(-g[1])) * (1.0f32 + fast_exp_f32(-x1)));
+                        ad[2] +=
+                            x2 / ((1.0f32 + fast_exp_f32(-g[2])) * (1.0f32 + fast_exp_f32(-x2)));
+                        ad[3] +=
+                            x3 / ((1.0f32 + fast_exp_f32(-g[3])) * (1.0f32 + fast_exp_f32(-x3)));
+                    }
+                    for (((ad, &g), &hs), &me) in ac
+                        .into_remainder()
+                        .iter_mut()
+                        .zip(gc.remainder())
+                        .zip(hc.remainder())
+                        .zip(mc.remainder())
+                    {
+                        let x = hs + me;
+                        *ad += x / ((1.0f32 + fast_exp_f32(-g)) * (1.0f32 + fast_exp_f32(-x)));
+                    }
+                }
+            }
+
+            let self_w = 1.0f32 + layer.eps;
+            for i in 0..n {
+                let h_row = &h[i * d..(i + 1) * d];
+                let agg_row = &agg_sum[i * d..(i + 1) * d];
+                let comb_row = &mut comb_all[i * d..(i + 1) * d];
+                let idg = inv_deg[i];
+                for c in 0..d {
+                    comb_row[c] =
+                        self_w * h_row[c] + agg_row[c] + layer.alpha_mean[c] * (agg_row[c] * idg);
+                }
+            }
+            layer.mlp1.forward_batch(&comb_all, n, &mut z1_all);
+            for i in 0..n {
+                let z1_row = &mut z1_all[i * d..(i + 1) * d];
+                layer.norm1.forward_inplace(z1_row);
+                for v in z1_row.iter_mut() {
+                    *v = silu(*v);
+                }
+            }
+            layer.mlp2.forward_batch(&z1_all, n, &mut z2_all);
+            for i in 0..n {
+                let z2_row = &mut z2_all[i * d..(i + 1) * d];
+                layer.norm2.forward_inplace(z2_row);
+                let h_row = &mut h[i * d..(i + 1) * d];
+                for c in 0..d {
+                    h_row[c] += z2_row[c];
+                }
+            }
+            if layer_idx == jk_tap_idx {
+                h_2.copy_from_slice(&h);
+            }
+        }
+
+        let (fc1, hnorm, fc2) = if use_h1_head && self.shared_dual_head {
+            (
+                self.head_h1_fc1.as_ref().unwrap(),
+                self.head_h1_norm.as_ref().unwrap(),
+                self.head_h1_fc2.as_ref().unwrap(),
+            )
+        } else {
+            (&self.head_fc1, &self.head_norm, &self.head_fc2)
+        };
+
+        let jk_w = 3 * d + SOLVENT_DIM;
+        let mut jk_all = vec![0.0f32; n * jk_w];
+        for i in 0..n {
+            let jk_row = &mut jk_all[i * jk_w..(i + 1) * jk_w];
+            jk_row[..d].copy_from_slice(&h_0[i * d..(i + 1) * d]);
+            jk_row[d..2 * d].copy_from_slice(&h_2[i * d..(i + 1) * d]);
+            jk_row[2 * d..3 * d].copy_from_slice(&h[i * d..(i + 1) * d]);
+            jk_row[3 * d..jk_w].copy_from_slice(&features.solvent_onehot);
+        }
+        let mut head_h_all = vec![0.0f32; n * d];
+        let mut head_out_all = vec![0.0f32; n * 2];
+        fc1.forward_batch(&jk_all, n, &mut head_h_all);
+        for i in 0..n {
+            let hh = &mut head_h_all[i * d..(i + 1) * d];
+            hnorm.forward_inplace(hh);
+            for v in hh.iter_mut() {
+                *v = silu(*v);
+            }
+        }
+        fc2.forward_batch(&head_h_all, n, &mut head_out_all);
+
+        let apply_xh = self.has_xh_head && (!self.shared_dual_head || use_h1_head);
+        let mut xh_in = if apply_xh {
+            vec![0.0f32; d + 19 + SOLVENT_DIM]
+        } else {
+            Vec::new()
+        };
+        let mut xh_h = if apply_xh {
+            vec![0.0f32; d / 2]
+        } else {
+            Vec::new()
+        };
+        let mut xh_delta = [0.0f32; 2];
+
+        let mut preds = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut mu_raw = head_out_all[i * 2];
+            let mut sig_raw = head_out_all[i * 2 + 1];
+
+            if apply_xh && features.x_node[i * nf] < 0.5 {
+                xh_in[..d].copy_from_slice(&head_h_all[i * d..(i + 1) * d]);
+                xh_in[d..d + 19].copy_from_slice(&features.x_node[i * nf + 44..i * nf + 63]);
+                xh_in[d + 19..].copy_from_slice(&features.solvent_onehot);
+                self.xh_fc1
+                    .as_ref()
+                    .unwrap()
+                    .forward_into(&xh_in, &mut xh_h);
+                self.xh_norm.as_ref().unwrap().forward_inplace(&mut xh_h);
+                for v in xh_h.iter_mut() {
+                    *v = silu(*v);
+                }
+                self.xh_fc2
+                    .as_ref()
+                    .unwrap()
+                    .forward_into(&xh_h, &mut xh_delta);
+                mu_raw += xh_delta[0];
+                sig_raw += xh_delta[1];
+            }
+
+            let mu = mu_raw as f64;
+            let sigma = softplus_sigma(sig_raw) as f64;
+            if !mu.is_finite() || !sigma.is_finite() {
+                return Err(NmrGnnError::InvalidFormat(
+                    "non-finite V2 GNN output (mu/sigma)".to_string(),
+                ));
+            }
+            preds.push((mu, sigma));
+        }
+        Ok(preds)
+    }
+}
+
+/// Deep Ensemble of V2 Edge-Gated members.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NmrGnnV2Ensemble {
+    pub hidden_dim: usize,
+    pub edge_dim: usize,
+    pub num_layers: usize,
+    pub node_feat_dim: usize,
+    pub edge_feat_dim: usize,
+    pub shared_dual_head: bool,
+    pub has_xh_head: bool,
+    pub sigma_scale: f32,
+    pub sigma_scale_h1: f32,
+    pub members: Vec<NmrGnnV2Member>,
+}
+
+impl NmrGnnV2Ensemble {
+    pub fn validate(&self, require_nonempty: bool) -> Result<(), NmrGnnError> {
+        if self.members.len() > MAX_ENSEMBLE_MEMBERS {
+            return Err(NmrGnnError::InvalidFormat(format!(
+                "n_members {} > MAX_ENSEMBLE_MEMBERS ({MAX_ENSEMBLE_MEMBERS})",
+                self.members.len()
+            )));
+        }
+        if require_nonempty && self.members.is_empty() {
+            return Err(NmrGnnError::InvalidFormat(
+                "trained V2 ensemble has zero members".to_string(),
+            ));
+        }
+        if self.hidden_dim == 0 || self.hidden_dim > MAX_HIDDEN_DIM {
+            return Err(NmrGnnError::InvalidFormat(format!(
+                "hidden_dim {} out of 1..={MAX_HIDDEN_DIM}",
+                self.hidden_dim
+            )));
+        }
+        if self.edge_dim == 0 || self.edge_dim > MAX_EDGE_DIM {
+            return Err(NmrGnnError::InvalidFormat(format!(
+                "edge_dim {} out of 1..={MAX_EDGE_DIM}",
+                self.edge_dim
+            )));
+        }
+        if self.num_layers == 0 || self.num_layers > MAX_LAYERS {
+            return Err(NmrGnnError::InvalidFormat(format!(
+                "num_layers {} out of 1..={MAX_LAYERS}",
+                self.num_layers
+            )));
+        }
+        check_positive_bounded(
+            self.sigma_scale,
+            MAX_SIGMA_SCALE,
+            "NmrGnnV2Ensemble sigma_scale",
+        )?;
+        check_positive_bounded(
+            self.sigma_scale_h1,
+            MAX_SIGMA_SCALE,
+            "NmrGnnV2Ensemble sigma_scale_h1",
+        )?;
+        for m in &self.members {
+            if m.hidden_dim != self.hidden_dim
+                || m.edge_dim != self.edge_dim
+                || m.layers.len() != self.num_layers
+                || m.node_feat_dim != self.node_feat_dim
+                || m.edge_feat_dim != self.edge_feat_dim
+                || m.shared_dual_head != self.shared_dual_head
+                || m.has_xh_head != self.has_xh_head
+            {
+                return Err(NmrGnnError::DimensionMismatch(
+                    "V2 member dims do not match ensemble header".to_string(),
+                ));
+            }
+            m.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Payload for `FERRIC_NMRGNN_V2` bundles (either shared dual-head trunk or separate trunks).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NmrGnnV2Bundle {
+    pub shared_dual_head: bool,
+    pub c13: NmrGnnV2Ensemble,
+    pub h1: Option<NmrGnnV2Ensemble>,
+}
+
+impl NmrGnnV2Bundle {
+    pub fn validate(&self, require_nonempty: bool) -> Result<(), NmrGnnError> {
+        if self.c13.shared_dual_head != self.shared_dual_head {
+            return Err(NmrGnnError::InvalidFormat(
+                "V2 bundle shared_dual_head flag mismatch".to_string(),
+            ));
+        }
+        self.c13.validate(require_nonempty)?;
+        if self.shared_dual_head {
+            if self.h1.is_some() {
+                return Err(NmrGnnError::InvalidFormat(
+                    "shared V2 bundle must not contain separate h1 ensemble".to_string(),
+                ));
+            }
+        } else {
+            let Some(h1) = &self.h1 else {
+                return Err(NmrGnnError::InvalidFormat(
+                    "separate V2 bundle missing h1 ensemble".to_string(),
+                ));
+            };
+            if h1.shared_dual_head {
+                return Err(NmrGnnError::InvalidFormat(
+                    "separate V2 h1 ensemble marked shared_dual_head".to_string(),
+                ));
+            }
+            h1.validate(require_nonempty)?;
+        }
+        Ok(())
+    }
 }
 
 /// Single residual GINE message-passing layer (Hu et al. *ICLR* **2020**).
@@ -1907,7 +3488,7 @@ pub struct AtomShiftPrediction {
     pub member_sigmas: Vec<f64>,
 }
 
-/// Combined quantized `13C` + `1H` GINE ensemble bundle (`FERRIC_NMRGNN_V1`).
+/// Combined quantized `13C` + `1H` GNN ensemble bundle (`FERRIC_NMRGNN_V1` or `FERRIC_NMRGNN_V2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NmrGnnBundle {
     pub version: u32,
@@ -1915,10 +3496,12 @@ pub struct NmrGnnBundle {
     pub metadata: GnnBundleMetadata,
     pub c13: GineEnsemble,
     pub h1: GineEnsemble,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2: Option<NmrGnnV2Bundle>,
 }
 
 impl NmrGnnBundle {
-    /// Construct an untrained bundle (fail-closed during normal inference).
+    /// Construct an untrained V1 bundle (fail-closed during normal inference).
     pub fn new_untrained(c13: GineEnsemble, h1: GineEnsemble, metadata: GnnBundleMetadata) -> Self {
         Self {
             version: FERRIC_NMRGNN_VERSION,
@@ -1926,10 +3509,11 @@ impl NmrGnnBundle {
             metadata,
             c13,
             h1,
+            v2: None,
         }
     }
 
-    /// Construct a trained bundle ready for `FERRIC_NMRGNN_V1` serialization and inference.
+    /// Construct a trained V1 bundle ready for `FERRIC_NMRGNN_V1` serialization and inference.
     pub fn new_trained(c13: GineEnsemble, h1: GineEnsemble, metadata: GnnBundleMetadata) -> Self {
         Self {
             version: FERRIC_NMRGNN_VERSION,
@@ -1937,6 +3521,31 @@ impl NmrGnnBundle {
             metadata,
             c13,
             h1,
+            v2: None,
+        }
+    }
+
+    /// Construct an untrained V2 bundle (fail-closed during normal inference).
+    pub fn new_v2_untrained(v2: NmrGnnV2Bundle, metadata: GnnBundleMetadata) -> Self {
+        Self {
+            version: FERRIC_NMRGNN_VERSION_V2,
+            weights_trained: false,
+            metadata,
+            c13: GineEnsemble::empty(1, 1),
+            h1: GineEnsemble::empty(1, 1),
+            v2: Some(v2),
+        }
+    }
+
+    /// Construct a trained V2 bundle ready for `FERRIC_NMRGNN_V2` serialization and inference.
+    pub fn new_v2_trained(v2: NmrGnnV2Bundle, metadata: GnnBundleMetadata) -> Self {
+        Self {
+            version: FERRIC_NMRGNN_VERSION_V2,
+            weights_trained: true,
+            metadata,
+            c13: GineEnsemble::empty(1, 1),
+            h1: GineEnsemble::empty(1, 1),
+            v2: Some(v2),
         }
     }
 
@@ -1967,7 +3576,11 @@ impl NmrGnnBundle {
         solvent: Option<&str>,
         allow_untrained: bool,
     ) -> Result<Vec<AtomShiftPrediction>, NmrGnnError> {
-        let features = try_extract_nmr_graph_features(mol, solvent)?;
+        let features = if self.version == FERRIC_NMRGNN_VERSION_V2 {
+            try_extract_nmr_graph_features_v2(mol, solvent)?
+        } else {
+            try_extract_nmr_graph_features(mol, solvent)?
+        };
         let all = self.forward_all_heavy_atoms(&features, true, allow_untrained)?;
         Ok(all.into_iter().filter(|p| p.element == "C").collect())
     }
@@ -1979,7 +3592,11 @@ impl NmrGnnBundle {
         solvent: Option<&str>,
         allow_untrained: bool,
     ) -> Result<Vec<AtomShiftPrediction>, NmrGnnError> {
-        let features = try_extract_nmr_graph_features(mol, solvent)?;
+        let features = if self.version == FERRIC_NMRGNN_VERSION_V2 {
+            try_extract_nmr_graph_features_v2(mol, solvent)?
+        } else {
+            try_extract_nmr_graph_features(mol, solvent)?
+        };
         let all = self.forward_all_heavy_atoms(&features, false, allow_untrained)?;
         Ok(all.into_iter().filter(|p| p.total_h > 0).collect())
     }
@@ -1994,15 +3611,6 @@ impl NmrGnnBundle {
         if !self.weights_trained && !allow_untrained {
             return Err(NmrGnnError::UntrainedWeights);
         }
-        let (ens, nuc_name) = if is_c13 {
-            (&self.c13, "13C")
-        } else {
-            (&self.h1, "1H")
-        };
-        if ens.members.is_empty() {
-            return Err(NmrGnnError::EmptyEnsemble(nuc_name));
-        }
-
         let n = features.num_atoms;
         if features.from_mol.len() != n
             || features.heavy_elements.len() != n
@@ -2013,16 +3621,50 @@ impl NmrGnnBundle {
             ));
         }
 
-        check_positive_bounded(ens.sigma_scale, MAX_SIGMA_SCALE, "GineEnsemble sigma_scale")?;
-        let sigma_scale = ens.sigma_scale as f64;
+        let (k_members, sigma_scale, member_outputs) = if self.version == FERRIC_NMRGNN_VERSION_V2 {
+            let v2 = self.v2.as_ref().ok_or_else(|| {
+                NmrGnnError::InvalidFormat("V2 bundle missing v2 payload".to_string())
+            })?;
+            let (ens, use_h1_head, nuc_name) = if v2.shared_dual_head {
+                (&v2.c13, !is_c13, if is_c13 { "13C" } else { "1H" })
+            } else if is_c13 {
+                (&v2.c13, false, "13C")
+            } else {
+                let h1_ens = v2.h1.as_ref().ok_or(NmrGnnError::EmptyEnsemble("1H"))?;
+                (h1_ens, false, "1H")
+            };
+            if ens.members.is_empty() {
+                return Err(NmrGnnError::EmptyEnsemble(nuc_name));
+            }
+            let raw_scale = if use_h1_head && v2.shared_dual_head {
+                ens.sigma_scale_h1
+            } else {
+                ens.sigma_scale
+            };
+            check_positive_bounded(raw_scale, MAX_SIGMA_SCALE, "NmrGnnV2Ensemble sigma_scale")?;
+            let mut outputs = Vec::with_capacity(ens.members.len());
+            for member in &ens.members {
+                outputs.push(member.forward(features, use_h1_head)?);
+            }
+            (ens.members.len(), raw_scale as f64, outputs)
+        } else {
+            let (ens, nuc_name) = if is_c13 {
+                (&self.c13, "13C")
+            } else {
+                (&self.h1, "1H")
+            };
+            if ens.members.is_empty() {
+                return Err(NmrGnnError::EmptyEnsemble(nuc_name));
+            }
+            check_positive_bounded(ens.sigma_scale, MAX_SIGMA_SCALE, "GineEnsemble sigma_scale")?;
+            let mut outputs = Vec::with_capacity(ens.members.len());
+            for member in &ens.members {
+                outputs.push(member.forward(features)?);
+            }
+            (ens.members.len(), ens.sigma_scale as f64, outputs)
+        };
 
-        let k_members = ens.members.len();
-        let mut member_outputs = Vec::with_capacity(k_members);
-        for member in &ens.members {
-            member_outputs.push(member.forward(features)?);
-        }
         let mut out = Vec::with_capacity(n);
-
         for i in 0..n {
             let mut mus = Vec::with_capacity(k_members);
             let mut sigmas = Vec::with_capacity(k_members);
@@ -2061,7 +3703,7 @@ impl NmrGnnBundle {
         Ok(out)
     }
 
-    /// Serialize bundle to the compact `FERRIC_NMRGNN_V1` binary format with SHA-256 digest.
+    /// Serialize bundle to the compact `FERRIC_NMRGNN_V1` or `FERRIC_NMRGNN_V2` binary format with SHA-256 digest.
     pub fn to_bytes(&self) -> Result<Vec<u8>, NmrGnnError> {
         let mut payload = Vec::new();
         let meta_json = serde_json::to_vec(&self.metadata)
@@ -2075,8 +3717,20 @@ impl NmrGnnBundle {
         payload.extend_from_slice(&(meta_json.len() as u32).to_le_bytes());
         payload.extend_from_slice(&meta_json);
 
-        write_ensemble(&self.c13, &mut payload)?;
-        write_ensemble(&self.h1, &mut payload)?;
+        let version = self.version;
+        if version == FERRIC_NMRGNN_VERSION_V2 {
+            let v2 = self.v2.as_ref().ok_or_else(|| {
+                NmrGnnError::InvalidFormat("V2 bundle missing v2 payload".to_string())
+            })?;
+            write_v2_bundle(v2, &mut payload)?;
+        } else if version == FERRIC_NMRGNN_VERSION {
+            write_ensemble(&self.c13, &mut payload)?;
+            write_ensemble(&self.h1, &mut payload)?;
+        } else {
+            return Err(NmrGnnError::InvalidFormat(format!(
+                "unsupported version {version}"
+            )));
+        }
 
         let total_len = HEADER_BYTES + payload.len();
         if total_len > MAX_BUNDLE_BYTES {
@@ -2091,7 +3745,7 @@ impl NmrGnnBundle {
 
         let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(FERRIC_NMRGNN_MAGIC);
-        out.extend_from_slice(&FERRIC_NMRGNN_VERSION.to_le_bytes());
+        out.extend_from_slice(&version.to_le_bytes());
         let flags = if self.weights_trained {
             FLAG_WEIGHTS_TRAINED
         } else {
@@ -2104,7 +3758,7 @@ impl NmrGnnBundle {
         Ok(out)
     }
 
-    /// Parse and SHA-256 verify a `FERRIC_NMRGNN_V1` binary buffer.
+    /// Parse and SHA-256 verify a `FERRIC_NMRGNN_V1` or `FERRIC_NMRGNN_V2` binary buffer.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, NmrGnnError> {
         if bytes.len() > MAX_BUNDLE_BYTES {
             return Err(NmrGnnError::BundleTooLarge {
@@ -2114,16 +3768,16 @@ impl NmrGnnBundle {
         }
         if bytes.len() < HEADER_BYTES {
             return Err(NmrGnnError::InvalidFormat(
-                "truncated FERRIC_NMRGNN_V1 header".to_string(),
+                "truncated FERRIC_NMRGNN header".to_string(),
             ));
         }
         if &bytes[0..8] != FERRIC_NMRGNN_MAGIC {
             return Err(NmrGnnError::InvalidFormat(
-                "invalid FERRIC_NMRGNN_V1 magic bytes".to_string(),
+                "invalid FERRIC_NMRGNN magic bytes".to_string(),
             ));
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if version != FERRIC_NMRGNN_VERSION {
+        if version != FERRIC_NMRGNN_VERSION && version != FERRIC_NMRGNN_VERSION_V2 {
             return Err(NmrGnnError::InvalidFormat(format!(
                 "unsupported version {version}"
             )));
@@ -2159,25 +3813,43 @@ impl NmrGnnBundle {
         let metadata: GnnBundleMetadata = serde_json::from_slice(meta_bytes)
             .map_err(|e| NmrGnnError::InvalidFormat(format!("invalid metadata JSON: {e}")))?;
 
-        let c13 = read_ensemble(&mut cursor)?;
-        let h1 = read_ensemble(&mut cursor)?;
-        if cursor.remaining() != 0 {
-            return Err(NmrGnnError::InvalidFormat(format!(
-                "{} trailing bytes inside payload",
-                cursor.remaining()
-            )));
+        if version == FERRIC_NMRGNN_VERSION_V2 {
+            let v2 = read_v2_bundle(&mut cursor)?;
+            if cursor.remaining() != 0 {
+                return Err(NmrGnnError::InvalidFormat(format!(
+                    "{} trailing bytes inside payload",
+                    cursor.remaining()
+                )));
+            }
+            v2.validate(weights_trained)?;
+            Ok(Self {
+                version,
+                weights_trained,
+                metadata,
+                c13: GineEnsemble::empty(1, 1),
+                h1: GineEnsemble::empty(1, 1),
+                v2: Some(v2),
+            })
+        } else {
+            let c13 = read_ensemble(&mut cursor)?;
+            let h1 = read_ensemble(&mut cursor)?;
+            if cursor.remaining() != 0 {
+                return Err(NmrGnnError::InvalidFormat(format!(
+                    "{} trailing bytes inside payload",
+                    cursor.remaining()
+                )));
+            }
+            c13.validate(weights_trained)?;
+            h1.validate(weights_trained)?;
+            Ok(Self {
+                version,
+                weights_trained,
+                metadata,
+                c13,
+                h1,
+                v2: None,
+            })
         }
-
-        c13.validate(weights_trained)?;
-        h1.validate(weights_trained)?;
-
-        Ok(Self {
-            version,
-            weights_trained,
-            metadata,
-            c13,
-            h1,
-        })
     }
 }
 
@@ -2245,6 +3917,11 @@ impl<'a> ByteCursor<'a> {
         let slice = &self.buf[self.pos..self.pos + len];
         self.pos += len;
         Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, NmrGnnError> {
+        let b = self.read_bytes(1)?;
+        Ok(b[0])
     }
 
     fn read_u16(&mut self) -> Result<u16, NmrGnnError> {
@@ -2483,5 +4160,253 @@ fn read_ensemble(cursor: &mut ByteCursor<'_>) -> Result<GineEnsemble, NmrGnnErro
         num_layers,
         sigma_scale,
         members,
+    })
+}
+
+fn write_v2_ensemble(ens: &NmrGnnV2Ensemble, out: &mut Vec<u8>) -> Result<(), NmrGnnError> {
+    ens.validate(false)?;
+    out.extend_from_slice(&(ens.members.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(ens.hidden_dim as u16).to_le_bytes());
+    out.extend_from_slice(&(ens.edge_dim as u16).to_le_bytes());
+    out.extend_from_slice(&(ens.num_layers as u16).to_le_bytes());
+    out.extend_from_slice(&(ens.node_feat_dim as u16).to_le_bytes());
+    out.extend_from_slice(&(ens.edge_feat_dim as u16).to_le_bytes());
+    let mut ens_flags = 0u8;
+    if ens.shared_dual_head {
+        ens_flags |= V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD;
+    }
+    if ens.has_xh_head {
+        ens_flags |= V2_ENSEMBLE_FLAG_HAS_XH_HEAD;
+    }
+    out.push(ens_flags);
+    out.extend_from_slice(&ens.sigma_scale.to_le_bytes());
+    out.extend_from_slice(&ens.sigma_scale_h1.to_le_bytes());
+
+    for m in &ens.members {
+        write_quant_linear(&m.node_enc, out)?;
+        write_layer_norm(&m.node_norm, out)?;
+        write_quant_linear(&m.edge_init, out)?;
+        write_layer_norm(&m.edge_init_norm, out)?;
+        for l in &m.layers {
+            out.extend_from_slice(&l.eps.to_le_bytes());
+            write_quant_linear(&l.edge_u, out)?;
+            write_quant_linear(&l.edge_v, out)?;
+            write_quant_linear(&l.edge_e, out)?;
+            write_layer_norm(&l.edge_norm, out)?;
+            write_quant_linear(&l.gate_e, out)?;
+            write_quant_linear(&l.msg_e, out)?;
+            for &a in &l.alpha_mean {
+                out.extend_from_slice(&a.to_le_bytes());
+            }
+            write_quant_linear(&l.mlp1, out)?;
+            write_layer_norm(&l.norm1, out)?;
+            write_quant_linear(&l.mlp2, out)?;
+            write_layer_norm(&l.norm2, out)?;
+        }
+        write_quant_linear(&m.head_fc1, out)?;
+        write_layer_norm(&m.head_norm, out)?;
+        write_quant_linear(&m.head_fc2, out)?;
+        if ens.shared_dual_head {
+            write_quant_linear(m.head_h1_fc1.as_ref().unwrap(), out)?;
+            write_layer_norm(m.head_h1_norm.as_ref().unwrap(), out)?;
+            write_quant_linear(m.head_h1_fc2.as_ref().unwrap(), out)?;
+        }
+        if ens.has_xh_head {
+            write_quant_linear(m.xh_fc1.as_ref().unwrap(), out)?;
+            write_layer_norm(m.xh_norm.as_ref().unwrap(), out)?;
+            write_quant_linear(m.xh_fc2.as_ref().unwrap(), out)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_v2_ensemble(cursor: &mut ByteCursor<'_>) -> Result<NmrGnnV2Ensemble, NmrGnnError> {
+    let n_members = cursor.read_u16()? as usize;
+    let hidden_dim = cursor.read_u16()? as usize;
+    let edge_dim = cursor.read_u16()? as usize;
+    let num_layers = cursor.read_u16()? as usize;
+    let node_feat_dim = cursor.read_u16()? as usize;
+    let edge_feat_dim = cursor.read_u16()? as usize;
+    let ens_flags = cursor.read_u8()?;
+    let shared_dual_head = (ens_flags & V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD) != 0;
+    let has_xh_head = (ens_flags & V2_ENSEMBLE_FLAG_HAS_XH_HEAD) != 0;
+    let sigma_scale = cursor.read_f32()?;
+    let sigma_scale_h1 = cursor.read_f32()?;
+    check_positive_bounded(sigma_scale, MAX_SIGMA_SCALE, "NmrGnnV2Ensemble sigma_scale")?;
+    check_positive_bounded(
+        sigma_scale_h1,
+        MAX_SIGMA_SCALE,
+        "NmrGnnV2Ensemble sigma_scale_h1",
+    )?;
+
+    if n_members > MAX_ENSEMBLE_MEMBERS {
+        return Err(NmrGnnError::InvalidFormat(format!(
+            "n_members {n_members} > MAX_ENSEMBLE_MEMBERS ({MAX_ENSEMBLE_MEMBERS})"
+        )));
+    }
+    if hidden_dim == 0 || hidden_dim > MAX_HIDDEN_DIM {
+        return Err(NmrGnnError::InvalidFormat(format!(
+            "hidden_dim {hidden_dim} out of 1..={MAX_HIDDEN_DIM}"
+        )));
+    }
+    if edge_dim == 0 || edge_dim > MAX_EDGE_DIM {
+        return Err(NmrGnnError::InvalidFormat(format!(
+            "edge_dim {edge_dim} out of 1..={MAX_EDGE_DIM}"
+        )));
+    }
+    if num_layers == 0 || num_layers > MAX_LAYERS {
+        return Err(NmrGnnError::InvalidFormat(format!(
+            "num_layers {num_layers} out of 1..={MAX_LAYERS}"
+        )));
+    }
+    if node_feat_dim != NODE_FEAT_DIM_V2 || edge_feat_dim != EDGE_FEAT_DIM_V2 {
+        return Err(NmrGnnError::DimensionMismatch(format!(
+            "V2 feature dims ({node_feat_dim}, {edge_feat_dim}) != ({NODE_FEAT_DIM_V2}, {EDGE_FEAT_DIM_V2})"
+        )));
+    }
+
+    let jk_dim = 3 * hidden_dim + SOLVENT_DIM;
+    let xh_dim = hidden_dim / 2;
+    if has_xh_head && xh_dim == 0 {
+        return Err(NmrGnnError::InvalidFormat(
+            "hidden_dim must be >= 2 when has_xh_head=true".to_string(),
+        ));
+    }
+
+    let mut members = Vec::with_capacity(n_members);
+    for _ in 0..n_members {
+        let node_enc = read_quant_linear(cursor, hidden_dim, node_feat_dim + SOLVENT_DIM)?;
+        let node_norm = read_layer_norm(cursor, hidden_dim)?;
+        let edge_init = read_quant_linear(cursor, edge_dim, edge_feat_dim)?;
+        let edge_init_norm = read_layer_norm(cursor, edge_dim)?;
+        let mut layers = Vec::with_capacity(num_layers);
+        for _ in 0..num_layers {
+            let eps = cursor.read_f32()?;
+            check_finite_bounded(eps, MAX_EPS_ABS, "EdgeGatedLayerV2 eps")?;
+            let edge_u = read_quant_linear(cursor, edge_dim, hidden_dim)?;
+            let edge_v = read_quant_linear(cursor, edge_dim, hidden_dim)?;
+            let edge_e = read_quant_linear(cursor, edge_dim, edge_dim)?;
+            let edge_norm = read_layer_norm(cursor, edge_dim)?;
+            let gate_e = read_quant_linear(cursor, hidden_dim, edge_dim)?;
+            let msg_e = read_quant_linear(cursor, hidden_dim, edge_dim)?;
+            let mut alpha_mean = Vec::with_capacity(hidden_dim);
+            for _ in 0..hidden_dim {
+                let a = cursor.read_f32()?;
+                check_finite_bounded(a, MAX_EPS_ABS, "EdgeGatedLayerV2 alpha_mean")?;
+                alpha_mean.push(a);
+            }
+            let mlp1 = read_quant_linear(cursor, hidden_dim, hidden_dim)?;
+            let norm1 = read_layer_norm(cursor, hidden_dim)?;
+            let mlp2 = read_quant_linear(cursor, hidden_dim, hidden_dim)?;
+            let norm2 = read_layer_norm(cursor, hidden_dim)?;
+            layers.push(EdgeGatedLayerV2 {
+                eps,
+                edge_u,
+                edge_v,
+                edge_e,
+                edge_norm,
+                gate_e,
+                msg_e,
+                alpha_mean,
+                mlp1,
+                norm1,
+                mlp2,
+                norm2,
+            });
+        }
+        let head_fc1 = read_quant_linear(cursor, hidden_dim, jk_dim)?;
+        let head_norm = read_layer_norm(cursor, hidden_dim)?;
+        let head_fc2 = read_quant_linear(cursor, 2, hidden_dim)?;
+        let (head_h1_fc1, head_h1_norm, head_h1_fc2) = if shared_dual_head {
+            (
+                Some(read_quant_linear(cursor, hidden_dim, jk_dim)?),
+                Some(read_layer_norm(cursor, hidden_dim)?),
+                Some(read_quant_linear(cursor, 2, hidden_dim)?),
+            )
+        } else {
+            (None, None, None)
+        };
+        let (xh_fc1, xh_norm, xh_fc2) = if has_xh_head {
+            (
+                Some(read_quant_linear(
+                    cursor,
+                    xh_dim,
+                    hidden_dim + 19 + SOLVENT_DIM,
+                )?),
+                Some(read_layer_norm(cursor, xh_dim)?),
+                Some(read_quant_linear(cursor, 2, xh_dim)?),
+            )
+        } else {
+            (None, None, None)
+        };
+        members.push(NmrGnnV2Member {
+            hidden_dim,
+            edge_dim,
+            node_feat_dim,
+            edge_feat_dim,
+            shared_dual_head,
+            has_xh_head,
+            node_enc,
+            node_norm,
+            edge_init,
+            edge_init_norm,
+            layers,
+            head_fc1,
+            head_norm,
+            head_fc2,
+            head_h1_fc1,
+            head_h1_norm,
+            head_h1_fc2,
+            xh_fc1,
+            xh_norm,
+            xh_fc2,
+        });
+    }
+
+    Ok(NmrGnnV2Ensemble {
+        hidden_dim,
+        edge_dim,
+        num_layers,
+        node_feat_dim,
+        edge_feat_dim,
+        shared_dual_head,
+        has_xh_head,
+        sigma_scale,
+        sigma_scale_h1,
+        members,
+    })
+}
+
+fn write_v2_bundle(v2: &NmrGnnV2Bundle, out: &mut Vec<u8>) -> Result<(), NmrGnnError> {
+    v2.validate(false)?;
+    out.push(u8::from(v2.shared_dual_head));
+    write_v2_ensemble(&v2.c13, out)?;
+    if !v2.shared_dual_head {
+        write_v2_ensemble(v2.h1.as_ref().unwrap(), out)?;
+    }
+    Ok(())
+}
+
+fn read_v2_bundle(cursor: &mut ByteCursor<'_>) -> Result<NmrGnnV2Bundle, NmrGnnError> {
+    let shared_byte = cursor.read_u8()?;
+    let shared_dual_head = match shared_byte {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(NmrGnnError::InvalidFormat(format!(
+                "invalid V2 shared_dual_head flag byte {other}"
+            )));
+        }
+    };
+    let c13 = read_v2_ensemble(cursor)?;
+    let h1 = if shared_dual_head {
+        None
+    } else {
+        Some(read_v2_ensemble(cursor)?)
+    };
+    Ok(NmrGnnV2Bundle {
+        shared_dual_head,
+        c13,
+        h1,
     })
 }

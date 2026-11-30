@@ -9,8 +9,9 @@
 //! - Jonas, E.; Kuhn, S. *J. Cheminform.* **2019**, 11, 50 & Hu, W. et al. *ICLR* **2020** (GINE).
 
 use nmr_core::octet_analyt::nmr_gnn::{
-    count_p1_6_ring_feature_diffs, solvent_name_from_index, solvent_to_index,
-    try_extract_nmr_graph_features, NmrGnnBundle, NmrGraphFeatures, EDGE_FEAT_DIM, NODE_FEAT_DIM,
+    augment_v1_to_v2_features, count_p1_6_ring_feature_diffs, solvent_name_from_index,
+    solvent_to_index, try_extract_nmr_graph_features, NmrGnnBundle, NmrGraphFeatures,
+    EDGE_FEAT_DIM, EDGE_FEAT_DIM_V2, FERRIC_NMRGNN_VERSION_V2, NODE_FEAT_DIM, NODE_FEAT_DIM_V2,
     SOLVENT_DIM, SOLVENT_NAMES,
 };
 use nmr_core::octet_analyt::nmr_predict::{
@@ -223,6 +224,7 @@ fn run() -> Result<(), String> {
     let mut target_agg = TargetAgg::Mean;
     let mut dump_raw_spectra: Option<PathBuf> = None;
     let mut compare_ring_fix = false;
+    let mut feature_version: u32 = 1;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -301,6 +303,17 @@ fn run() -> Result<(), String> {
             "--compare-ring-fix" => {
                 compare_ring_fix = true;
             }
+            "--feature-version" => {
+                i += 1;
+                feature_version = args
+                    .get(i)
+                    .ok_or("--feature-version requires 1 or 2")?
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --feature-version")?;
+                if feature_version != 1 && feature_version != 2 {
+                    return Err("--feature-version must be 1 or 2".to_string());
+                }
+            }
             other => return Err(format!("Unknown argument: {other}")),
         }
         i += 1;
@@ -335,6 +348,7 @@ fn run() -> Result<(), String> {
         target_agg,
         dump_raw_spectra.as_deref(),
         compare_ring_fix,
+        feature_version,
     )
 }
 
@@ -349,6 +363,7 @@ fn run_export_sdf(
     target_agg: TargetAgg,
     dump_raw_spectra: Option<&Path>,
     compare_ring_fix: bool,
+    feature_version: u32,
 ) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
 
@@ -461,12 +476,18 @@ fn run_export_sdf(
             out_rec.node_offset = st.total_nodes;
             out_rec.edge_offset = st.total_edges;
 
-            for &v in &rec.features.x_node {
+            let feat_out = if feature_version == 2 {
+                augment_v1_to_v2_features(&rec.features).map_err(|e| e.to_string())?
+            } else {
+                rec.features
+            };
+
+            for &v in &feat_out.x_node {
                 x_node_w
                     .write_all(&v.to_le_bytes())
                     .map_err(|e| format!("write x_node.bin failed: {e}"))?;
             }
-            for &[s, d] in &rec.features.edge_index {
+            for &[s, d] in &feat_out.edge_index {
                 edge_index_w
                     .write_all(&(s as i32).to_le_bytes())
                     .map_err(|e| format!("write edge_index.bin failed: {e}"))?;
@@ -474,7 +495,7 @@ fn run_export_sdf(
                     .write_all(&(d as i32).to_le_bytes())
                     .map_err(|e| format!("write edge_index.bin failed: {e}"))?;
             }
-            for &v in &rec.features.edge_attr {
+            for &v in &feat_out.edge_attr {
                 edge_attr_w
                     .write_all(&v.to_le_bytes())
                     .map_err(|e| format!("write edge_attr.bin failed: {e}"))?;
@@ -504,9 +525,14 @@ fn run_export_sdf(
         rw.flush().map_err(|e| e.to_string())?;
     }
 
+    let (out_nf, out_ef) = if feature_version == 2 {
+        (NODE_FEAT_DIM_V2, EDGE_FEAT_DIM_V2)
+    } else {
+        (NODE_FEAT_DIM, EDGE_FEAT_DIM)
+    };
     let meta = ExportMeta {
-        node_feat_dim: NODE_FEAT_DIM,
-        edge_feat_dim: EDGE_FEAT_DIM,
+        node_feat_dim: out_nf,
+        edge_feat_dim: out_ef,
         solvent_dim: SOLVENT_DIM,
         solvent_names: SOLVENT_NAMES.iter().map(|s| (*s).to_string()).collect(),
         x_node_dtype: "float32".to_string(),
@@ -867,6 +893,13 @@ fn run_predict_bundle(
         None => None,
     };
 
+    let meta_val: ExportMeta = serde_json::from_str(
+        &fs::read_to_string(features_dir.join("meta.json")).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let nf = meta_val.node_feat_dim;
+    let ef = meta_val.edge_feat_dim;
+
     let x_bytes = fs::read(features_dir.join("x_node.bin")).map_err(|e| e.to_string())?;
     let ei_bytes = fs::read(features_dir.join("edge_index.bin")).map_err(|e| e.to_string())?;
     let ea_bytes = fs::read(features_dir.join("edge_attr.bin")).map_err(|e| e.to_string())?;
@@ -889,9 +922,9 @@ fn run_predict_bundle(
 
         let n = rec.n_heavy;
         let e = rec.n_edges;
-        let x_start = rec.node_offset * NODE_FEAT_DIM * 4;
-        let x_end = x_start + n * NODE_FEAT_DIM * 4;
-        let mut x_node = Vec::with_capacity(n * NODE_FEAT_DIM);
+        let x_start = rec.node_offset * nf * 4;
+        let x_end = x_start + n * nf * 4;
+        let mut x_node = Vec::with_capacity(n * nf);
         for chunk in x_bytes[x_start..x_end].chunks_exact(4) {
             x_node.push(f32::from_le_bytes(chunk.try_into().unwrap()));
         }
@@ -905,16 +938,16 @@ fn run_predict_bundle(
             edge_index.push([s, d]);
         }
 
-        let ea_start = rec.edge_offset * EDGE_FEAT_DIM * 4;
-        let ea_end = ea_start + e * EDGE_FEAT_DIM * 4;
-        let mut edge_attr = Vec::with_capacity(e * EDGE_FEAT_DIM);
+        let ea_start = rec.edge_offset * ef * 4;
+        let ea_end = ea_start + e * ef * 4;
+        let mut edge_attr = Vec::with_capacity(e * ef);
         for chunk in ea_bytes[ea_start..ea_end].chunks_exact(4) {
             edge_attr.push(f32::from_le_bytes(chunk.try_into().unwrap()));
         }
 
         let mut solvent_onehot = [0.0f32; SOLVENT_DIM];
         solvent_onehot[rec.solvent_idx.min(SOLVENT_DIM - 1)] = 1.0;
-        let features = NmrGraphFeatures {
+        let raw_features = NmrGraphFeatures {
             num_atoms: n,
             num_edges: e,
             x_node,
@@ -926,6 +959,11 @@ fn run_predict_bundle(
             to_heavy: (0..n).map(Some).collect(),
             heavy_elements: vec!["C".to_string(); n],
             heavy_total_h: vec![1; n],
+        };
+        let features = if bundle.version == FERRIC_NMRGNN_VERSION_V2 && nf == NODE_FEAT_DIM {
+            augment_v1_to_v2_features(&raw_features).map_err(|err| err.to_string())?
+        } else {
+            raw_features
         };
 
         let c13_all = bundle

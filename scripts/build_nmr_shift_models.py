@@ -56,13 +56,18 @@ import torch.nn.functional as F
 
 NODE_FEAT_DIM = 44
 EDGE_FEAT_DIM = 14
+NODE_FEAT_DIM_V2 = 92
+EDGE_FEAT_DIM_V2 = 18
 SOLVENT_DIM = 7
 SIGMA_FLOOR = 1e-3
 LAYER_NORM_EPS = 1e-5
 
 FERRIC_NMRGNN_MAGIC = b"FNMRGN01"
 FERRIC_NMRGNN_VERSION = 1
+FERRIC_NMRGNN_VERSION_V2 = 2
 FLAG_WEIGHTS_TRAINED = 1
+V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD = 1
+V2_ENSEMBLE_FLAG_HAS_XH_HEAD = 2
 
 SOLVENT_NAMES = [
     "CDCl3",
@@ -308,6 +313,427 @@ class GineMemberModel(nn.Module):
         return mu, sigma
 
 
+class EdgeGatedLayerV2Model(nn.Module):
+    """Residual edge-gated & edge-updated MP layer with sum + degree-scaled mean (FERRIC_NMRGNN_V2)."""
+
+    def __init__(self, hidden_dim: int, edge_dim: int) -> None:
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.edge_dim = edge_dim
+        self.eps = nn.Parameter(torch.zeros(()))
+        self.edge_u = nn.Linear(hidden_dim, edge_dim)
+        self.edge_v = nn.Linear(hidden_dim, edge_dim)
+        self.edge_e = nn.Linear(edge_dim, edge_dim)
+        self.edge_norm = nn.LayerNorm(edge_dim, eps=LAYER_NORM_EPS)
+        self.gate_e = nn.Linear(edge_dim, hidden_dim)
+        self.msg_e = nn.Linear(edge_dim, hidden_dim)
+        self.alpha_mean = nn.Parameter(torch.zeros(hidden_dim))
+        self.mlp1 = nn.Linear(hidden_dim, hidden_dim)
+        self.norm1 = nn.LayerNorm(hidden_dim, eps=LAYER_NORM_EPS)
+        self.mlp2 = nn.Linear(hidden_dim, hidden_dim)
+        self.norm2 = nn.LayerNorm(hidden_dim, eps=LAYER_NORM_EPS)
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        e: torch.Tensor,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        inv_deg: torch.Tensor,
+        qat: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if e.shape[0] > 0:
+            eu = apply_linear(self.edge_u, h, qat)
+            ev = apply_linear(self.edge_v, h, qat)
+            ee = apply_linear(self.edge_e, e, qat)
+            e_upd = self.edge_norm(eu[src] + ev[dst] + ee)
+            e_next = e + F.silu(e_upd)
+            gate = torch.sigmoid(apply_linear(self.gate_e, e_next, qat))
+            me = apply_linear(self.msg_e, e_next, qat)
+            msg = gate * F.silu(h[src] + me)
+            agg_sum = torch.zeros_like(h)
+            agg_sum.index_add_(0, dst, msg)
+        else:
+            e_next = e
+            agg_sum = torch.zeros_like(h)
+        agg_mean = agg_sum * inv_deg
+        comb = (1.0 + self.eps) * h + agg_sum + self.alpha_mean * agg_mean
+        z1 = F.silu(self.norm1(apply_linear(self.mlp1, comb, qat)))
+        z2 = self.norm2(apply_linear(self.mlp2, z1, qat))
+        return h + z2, e_next
+
+
+class NmrGnnV2MemberModel(nn.Module):
+    """FERRIC_NMRGNN_V2 edge-gated GNN with multi-scale JK, dual/separate head, and optional X-H residual."""
+
+    def __init__(
+        self,
+        node_feat_dim: int = NODE_FEAT_DIM_V2,
+        edge_feat_dim: int = EDGE_FEAT_DIM_V2,
+        hidden_dim: int = 136,
+        edge_dim: int = 48,
+        num_layers: int = 7,
+        shared_dual_head: bool = True,
+        has_xh_head: bool = True,
+        init_mu_bias: float = 0.0,
+        init_mu_w_std: Optional[float] = None,
+        init_sig_bias: float = 0.0,
+        init_mu_bias_h1: float = 4.5,
+    ) -> None:
+        super().__init__()
+        self.node_feat_dim = node_feat_dim
+        self.edge_feat_dim = edge_feat_dim
+        self.hidden_dim = hidden_dim
+        self.edge_dim = edge_dim
+        self.num_layers = num_layers
+        self.shared_dual_head = shared_dual_head
+        self.has_xh_head = has_xh_head
+
+        self.node_enc = nn.Linear(node_feat_dim + SOLVENT_DIM, hidden_dim)
+        self.node_norm = nn.LayerNorm(hidden_dim, eps=LAYER_NORM_EPS)
+        self.edge_init = nn.Linear(edge_feat_dim, edge_dim)
+        self.edge_init_norm = nn.LayerNorm(edge_dim, eps=LAYER_NORM_EPS)
+        self.layers = nn.ModuleList([EdgeGatedLayerV2Model(hidden_dim, edge_dim) for _ in range(num_layers)])
+
+        jk_dim = 3 * hidden_dim + SOLVENT_DIM
+        self.head_fc1 = nn.Linear(jk_dim, hidden_dim)
+        self.head_norm = nn.LayerNorm(hidden_dim, eps=LAYER_NORM_EPS)
+        self.head_fc2 = nn.Linear(hidden_dim, 2)
+
+        if shared_dual_head:
+            self.head_h1_fc1: Optional[nn.Linear] = nn.Linear(jk_dim, hidden_dim)
+            self.head_h1_norm: Optional[nn.LayerNorm] = nn.LayerNorm(hidden_dim, eps=LAYER_NORM_EPS)
+            self.head_h1_fc2: Optional[nn.Linear] = nn.Linear(hidden_dim, 2)
+        else:
+            self.head_h1_fc1 = None
+            self.head_h1_norm = None
+            self.head_h1_fc2 = None
+
+        if has_xh_head:
+            self.xh_fc1: Optional[nn.Linear] = nn.Linear(hidden_dim + 19 + SOLVENT_DIM, hidden_dim // 2)
+            self.xh_norm: Optional[nn.LayerNorm] = nn.LayerNorm(hidden_dim // 2, eps=LAYER_NORM_EPS)
+            self.xh_fc2: Optional[nn.Linear] = nn.Linear(hidden_dim // 2, 2)
+            with torch.no_grad():
+                self.xh_fc2.weight.normal_(0.0, 0.02)
+                self.xh_fc2.bias.zero_()
+        else:
+            self.xh_fc1 = None
+            self.xh_norm = None
+            self.xh_fc2 = None
+
+        with torch.no_grad():
+            if init_mu_w_std is not None:
+                self.head_fc2.weight[0].normal_(0.0, init_mu_w_std)
+            self.head_fc2.bias[0] = float(init_mu_bias)
+            self.head_fc2.bias[1] = float(init_sig_bias)
+            if self.head_h1_fc2 is not None:
+                self.head_h1_fc2.weight[0].normal_(0.0, 0.5 / math.sqrt(hidden_dim))
+                self.head_h1_fc2.bias[0] = float(init_mu_bias_h1)
+                self.head_h1_fc2.bias[1] = -2.0
+
+    def encode_trunk(
+        self,
+        x_node: torch.Tensor,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        edge_attr: torch.Tensor,
+        node_solvent: torch.Tensor,
+        inv_deg: torch.Tensor,
+        qat: bool = False,
+    ) -> torch.Tensor:
+        x_in = torch.cat([x_node, node_solvent], dim=-1)
+        h = F.silu(self.node_norm(apply_linear(self.node_enc, x_in, qat)))
+        h_0 = h
+        h_2 = h
+        jk_tap = 1 if self.num_layers >= 2 else 0
+        e = F.silu(self.edge_init_norm(apply_linear(self.edge_init, edge_attr, qat)))
+        for l_idx, layer in enumerate(self.layers):
+            h, e = layer(h, e, src, dst, inv_deg, qat=qat)
+            if l_idx == jk_tap:
+                h_2 = h
+        return torch.cat([h_0, h_2, h, node_solvent], dim=-1)
+
+    def forward_head(
+        self,
+        jk: torch.Tensor,
+        x_node: torch.Tensor,
+        node_solvent: torch.Tensor,
+        head_type: str = "primary",
+        qat: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if head_type == "h1" and self.head_h1_fc1 is not None:
+            fc1, norm, fc2 = self.head_h1_fc1, self.head_h1_norm, self.head_h1_fc2
+        else:
+            fc1, norm, fc2 = self.head_fc1, self.head_norm, self.head_fc2
+        head_h = F.silu(norm(apply_linear(fc1, jk, qat)))  # type: ignore[arg-type]
+        out = apply_linear(fc2, head_h, qat)  # type: ignore[arg-type]
+        mu = out[:, 0]
+        raw_sig = out[:, 1]
+        if self.xh_fc1 is not None and (not self.shared_dual_head or head_type == "h1"):
+            is_xh = (x_node[:, 0] < 0.5).to(out.dtype)
+            xh_feats = torch.cat([head_h, x_node[:, 44:63], node_solvent], dim=-1)
+            xh_h = F.silu(self.xh_norm(apply_linear(self.xh_fc1, xh_feats, qat)))  # type: ignore[arg-type]
+            xh_delta = apply_linear(self.xh_fc2, xh_h, qat)  # type: ignore[arg-type]
+            mu = mu + is_xh * xh_delta[:, 0]
+            raw_sig = raw_sig + is_xh * xh_delta[:, 1]
+        sigma = F.softplus(raw_sig) + SIGMA_FLOOR
+        return mu, sigma
+
+    def forward(
+        self,
+        x_node: torch.Tensor,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        edge_attr: torch.Tensor,
+        node_solvent: torch.Tensor,
+        inv_deg: torch.Tensor,
+        head_type: str = "primary",
+        qat: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        jk = self.encode_trunk(x_node, src, dst, edge_attr, node_solvent, inv_deg, qat=qat)
+        return self.forward_head(jk, x_node, node_solvent, head_type=head_type, qat=qat)
+
+
+def extract_v2_mol_features(
+    x1: np.ndarray,
+    ei: np.ndarray,
+    ea1: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Augment V1 `[n, 44]` / `[e, 14]` features to permutation-invariant V2 `[n, 92]` / `[e, 18]`."""
+    n = x1.shape[0]
+    m_edges = ei.shape[0]
+    x2 = np.zeros((n, NODE_FEAT_DIM_V2), dtype=np.float32)
+    x2[:, :NODE_FEAT_DIM] = x1[:, :NODE_FEAT_DIM]
+    ea2 = np.zeros((m_edges, EDGE_FEAT_DIM_V2), dtype=np.float32)
+    if m_edges > 0:
+        ea2[:, :EDGE_FEAT_DIM] = ea1[:, :EDGE_FEAT_DIM]
+
+    adj: List[List[Tuple[int, int, int]]] = [[] for _ in range(n)]
+    for e_idx in range(m_edges):
+        u = int(ei[e_idx, 0])
+        v = int(ei[e_idx, 1])
+        if ea1[e_idx, 3] > 0.5:
+            bo = 4
+        elif ea1[e_idx, 2] > 0.5:
+            bo = 3
+        elif ea1[e_idx, 1] > 0.5:
+            bo = 2
+        else:
+            bo = 1
+        adj[u].append((v, bo, e_idx))
+
+    el_idx = np.argmax(x1[:, :12], axis=1)
+    has_h = x1[:, 12] < 0.5
+    neg_q = x1[:, 22] > 0.5
+    is_sp = x1[:, 25] > 0.5
+    is_sp2 = x1[:, 26] > 0.5
+    is_arom = x1[:, 29] > 0.5
+    in_ring = x1[:, 30] > 0.5
+    in_ring5 = x1[:, 33] > 0.5
+    in_ring6 = x1[:, 34] > 0.5
+    is_fused = x1[:, 36] > 0.5
+    is_carbonyl_c = x1[:, 38] > 0.5
+
+    has_double_to_o = np.zeros(n, dtype=bool)
+    has_triple = np.zeros(n, dtype=bool)
+    c_eq_s_c = np.zeros(n, dtype=bool)
+    is_so_or_so2 = np.zeros(n, dtype=bool)
+    is_po = np.zeros(n, dtype=bool)
+    is_nitro_n = np.zeros(n, dtype=bool)
+    for i in range(n):
+        cnt_o_pi = 0
+        for nb, bo, _ in adj[i]:
+            nb_el = int(el_idx[nb])
+            if bo == 2:
+                if nb_el == 2:
+                    has_double_to_o[i] = True
+                    cnt_o_pi += 1
+                if el_idx[i] == 0 and nb_el == 5:
+                    c_eq_s_c[i] = True
+            elif bo == 3:
+                has_triple[i] = True
+            elif bo == 1 and nb_el == 2 and neg_q[nb]:
+                cnt_o_pi += 1
+        if el_idx[i] == 5 and cnt_o_pi >= 1:
+            is_so_or_so2[i] = True
+        if el_idx[i] == 4 and cnt_o_pi >= 1:
+            is_po[i] = True
+        if el_idx[i] == 1 and cnt_o_pi >= 2:
+            is_nitro_n[i] = True
+
+    for i in range(n):
+        if not has_h[i]:
+            continue
+        el = int(el_idx[i])
+        nbs = [nb for nb, _, _ in adj[i]]
+        if el == 0:
+            x2[i, 54] = 1.0
+        elif el == 2:
+            if any(is_carbonyl_c[nb] for nb in nbs):
+                x2[i, 44] = 1.0
+            elif any(is_arom[nb] for nb in nbs):
+                x2[i, 45] = 1.0
+            elif any((int(el_idx[nb]) == 0 and not is_arom[nb] and is_sp2[nb] and not is_carbonyl_c[nb]) for nb in nbs):
+                x2[i, 46] = 1.0
+            else:
+                x2[i, 47] = 1.0
+        elif el == 1:
+            if is_arom[i]:
+                x2[i, 49] = 1.0
+            elif any((is_carbonyl_c[nb] or c_eq_s_c[nb]) for nb in nbs):
+                x2[i, 48] = 1.0
+            elif any((is_so_or_so2[nb] or is_po[nb]) for nb in nbs):
+                x2[i, 50] = 1.0
+            elif any(is_arom[nb] for nb in nbs):
+                x2[i, 51] = 1.0
+            else:
+                x2[i, 52] = 1.0
+        else:
+            x2[i, 53] = 1.0
+
+    spd = np.full((n, n), 255, dtype=np.uint8)
+    for src in range(n):
+        dist = spd[src]
+        dist[src] = 0
+        q = collections.deque([src])
+        while q:
+            u = q.popleft()
+            du = int(dist[u])
+            for v, _, _ in adj[u]:
+                if dist[v] == 255:
+                    dist[v] = du + 1
+                    q.append(v)
+
+    is_donor = np.array([has_h[i] and int(el_idx[i]) in (1, 2) for i in range(n)], dtype=bool)
+    is_o_acc = np.zeros(n, dtype=bool)
+    is_n_acc = np.zeros(n, dtype=bool)
+    for i in range(n):
+        el = int(el_idx[i])
+        if el == 2:
+            if (neg_q[i] and not has_h[i]) or any((bo == 2 and int(el_idx[nb]) in (0, 1, 4, 5)) for nb, bo, _ in adj[i]):
+                is_o_acc[i] = True
+        elif el == 1 and not has_h[i]:
+            if (is_arom[i] and len(adj[i]) <= 2) or any((bo == 2 and int(el_idx[nb]) == 0) for nb, bo, _ in adj[i]):
+                is_n_acc[i] = True
+    is_acc = is_o_acc | is_n_acc
+
+    for d_idx in range(n):
+        if not is_donor[d_idx]:
+            continue
+        conj_dist = [255] * n
+        conj_dist[d_idx] = 0
+        q = collections.deque([d_idx])
+        while q:
+            u = q.popleft()
+            du = conj_dist[u]
+            if du >= 4:
+                continue
+            for v, _, _ in adj[u]:
+                if spd[d_idx, v] == du + 1:
+                    u_ok = (u == d_idx) or bool(is_sp2[u] or is_arom[u])
+                    if u_ok and conj_dist[v] > du + 1:
+                        conj_dist[v] = du + 1
+                        if du + 1 < 4 and (is_sp2[v] or is_arom[v]):
+                            q.append(v)
+        for a_idx in range(n):
+            if not is_acc[a_idx]:
+                continue
+            d = int(spd[d_idx, a_idx])
+            if d in (2, 3, 4):
+                if d == 2:
+                    x2[d_idx, 55] = 1.0
+                elif d == 3:
+                    x2[d_idx, 56] = 1.0
+                    if conj_dist[a_idx] == 3:
+                        x2[d_idx, 58] = 1.0
+                elif d == 4:
+                    x2[d_idx, 57] = 1.0
+                    if conj_dist[a_idx] == 4:
+                        x2[d_idx, 59] = 1.0
+                if is_o_acc[a_idx]:
+                    x2[d_idx, 60] = 1.0
+                if is_n_acc[a_idx]:
+                    x2[d_idx, 61] = 1.0
+                x2[a_idx, 62] = 1.0
+
+    arom_nodes = np.where(is_arom)[0]
+    carb_nodes = np.where(is_carbonyl_c)[0]
+    het_nodes = np.where((el_idx == 1) | (el_idx == 2) | (el_idx == 3) | (el_idx == 5) | (el_idx == 6) | (el_idx == 7) | (el_idx == 8))[0]
+    for i in range(n):
+        d_row = spd[i]
+        da = int(d_row[arom_nodes].min()) if len(arom_nodes) > 0 else 255
+        x2[i, 63 + min(da, 4)] = 1.0
+        dc = int(d_row[carb_nodes].min()) if len(carb_nodes) > 0 else 255
+        x2[i, 68 + min(dc, 4)] = 1.0
+        dh = int(d_row[het_nodes].min()) if len(het_nodes) > 0 else 255
+        x2[i, 73 + min(dh, 4)] = 1.0
+        if len(arom_nodes) > 0:
+            ad = d_row[arom_nodes]
+            x2[i, 78] = min(int(np.sum((ad >= 1) & (ad <= 2))), 6) / 6.0
+            x2[i, 79] = min(int(np.sum((ad >= 1) & (ad <= 3))), 10) / 10.0
+
+    for i in range(n):
+        c_nb = n_nb = o_nb = s_nb = hal_nb = pi_on_nb = 0
+        ewg_adj = False
+        alpha_sp = False
+        for nb, bo, _ in adj[i]:
+            nel = int(el_idx[nb])
+            if nel == 0:
+                c_nb += 1
+            elif nel == 1:
+                n_nb += 1
+            elif nel == 2:
+                o_nb += 1
+            elif nel == 5:
+                s_nb += 1
+            elif nel in (3, 6, 7, 8):
+                hal_nb += 1
+            if nel in (1, 2) and bo >= 2:
+                pi_on_nb += 1
+            if is_nitro_n[nb] or is_so_or_so2[nb] or (nel == 0 and has_triple[nb]):
+                ewg_adj = True
+            if is_sp[nb]:
+                alpha_sp = True
+        x2[i, 80] = min(c_nb, 4) / 4.0
+        x2[i, 81] = min(n_nb, 4) / 4.0
+        x2[i, 82] = min(o_nb, 4) / 4.0
+        x2[i, 83] = min(s_nb, 4) / 4.0
+        x2[i, 84] = min(hal_nb, 4) / 4.0
+        x2[i, 85] = min(pi_on_nb, 3) / 3.0
+        if ewg_adj:
+            x2[i, 86] = 1.0
+        if is_arom[i] and any(is_arom[j] and int(el_idx[j]) in (1, 2, 5) and spd[i, j] <= 2 for j in range(n)):
+            x2[i, 87] = 1.0
+        if in_ring[i] and (len(adj[i]) >= 3 or is_fused[i]):
+            x2[i, 88] = 1.0
+        if is_arom[i] and in_ring5[i]:
+            x2[i, 89] = 1.0
+        if is_arom[i] and in_ring6[i]:
+            x2[i, 90] = 1.0
+        if alpha_sp:
+            x2[i, 91] = 1.0
+
+    for e_idx in range(m_edges):
+        u = int(ei[e_idx, 0])
+        v = int(ei[e_idx, 1])
+        is_arom_e = ea1[e_idx, 3] > 0.5
+        is_single = ea1[e_idx, 0] > 0.5
+        is_double = ea1[e_idx, 1] > 0.5
+        if is_single:
+            if (is_carbonyl_c[u] and int(el_idx[v]) == 1) or (is_carbonyl_c[v] and int(el_idx[u]) == 1):
+                ea2[e_idx, 14] = 1.0
+            if (is_carbonyl_c[u] and int(el_idx[v]) == 2 and len(adj[v]) >= 2) or (
+                is_carbonyl_c[v] and int(el_idx[u]) == 2 and len(adj[u]) >= 2
+            ):
+                ea2[e_idx, 15] = 1.0
+        if is_double and not is_arom_e and (in_ring[u] != in_ring[v]):
+            ea2[e_idx, 16] = 1.0
+        if is_arom[u] and is_arom[v]:
+            ea2[e_idx, 17] = 1.0
+
+    return x2, ea2
+
+
 # ============================================================================
 # FERRIC_NMRGNN_V1 Quantization & Binary Codec (Matches `nmr_gnn.rs`)
 # ============================================================================
@@ -493,6 +919,190 @@ def read_ferric_nmrgnn_v1(
     return decode_ferric_nmrgnn_v1_bytes(path.read_bytes())
 
 
+def _write_v2_ensemble(
+    buf: bytearray,
+    members: Sequence[NmrGnnV2MemberModel],
+    sigma_scale: float,
+    sigma_scale_h1: float,
+) -> None:
+    m0 = members[0]
+    buf.extend(
+        struct.pack(
+            "<HHHHHH",
+            len(members),
+            m0.hidden_dim,
+            m0.edge_dim,
+            m0.num_layers,
+            m0.node_feat_dim,
+            m0.edge_feat_dim,
+        )
+    )
+    ens_flags = 0
+    if m0.shared_dual_head:
+        ens_flags |= V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD
+    if m0.has_xh_head:
+        ens_flags |= V2_ENSEMBLE_FLAG_HAS_XH_HEAD
+    buf.extend(struct.pack("<Bff", ens_flags, float(sigma_scale), float(sigma_scale_h1)))
+    for m in members:
+        _write_quant_linear(buf, m.node_enc)
+        _write_layer_norm(buf, m.node_norm)
+        _write_quant_linear(buf, m.edge_init)
+        _write_layer_norm(buf, m.edge_init_norm)
+        for layer in m.layers:
+            buf.extend(struct.pack("<f", float(layer.eps.detach().cpu().item())))
+            _write_quant_linear(buf, layer.edge_u)
+            _write_quant_linear(buf, layer.edge_v)
+            _write_quant_linear(buf, layer.edge_e)
+            _write_layer_norm(buf, layer.edge_norm)
+            _write_quant_linear(buf, layer.gate_e)
+            _write_quant_linear(buf, layer.msg_e)
+            buf.extend(layer.alpha_mean.detach().cpu().numpy().astype("<f4").tobytes())
+            _write_quant_linear(buf, layer.mlp1)
+            _write_layer_norm(buf, layer.norm1)
+            _write_quant_linear(buf, layer.mlp2)
+            _write_layer_norm(buf, layer.norm2)
+        _write_quant_linear(buf, m.head_fc1)
+        _write_layer_norm(buf, m.head_norm)
+        _write_quant_linear(buf, m.head_fc2)
+        if m0.shared_dual_head:
+            _write_quant_linear(buf, m.head_h1_fc1)  # type: ignore[arg-type]
+            _write_layer_norm(buf, m.head_h1_norm)  # type: ignore[arg-type]
+            _write_quant_linear(buf, m.head_h1_fc2)  # type: ignore[arg-type]
+        if m0.has_xh_head:
+            _write_quant_linear(buf, m.xh_fc1)  # type: ignore[arg-type]
+            _write_layer_norm(buf, m.xh_norm)  # type: ignore[arg-type]
+            _write_quant_linear(buf, m.xh_fc2)  # type: ignore[arg-type]
+
+
+def _read_v2_ensemble(buf: bytes, pos: int) -> Tuple[List[NmrGnnV2MemberModel], float, float, bool, int]:
+    n_members, hidden_dim, edge_dim, num_layers, node_feat_dim, edge_feat_dim = struct.unpack_from("<HHHHHH", buf, pos)
+    pos += 12
+    ens_flags, sigma_scale, sigma_scale_h1 = struct.unpack_from("<Bff", buf, pos)
+    pos += 9
+    shared_dual_head = (ens_flags & V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD) != 0
+    has_xh_head = (ens_flags & V2_ENSEMBLE_FLAG_HAS_XH_HEAD) != 0
+    members: List[NmrGnnV2MemberModel] = []
+    for _ in range(n_members):
+        m = NmrGnnV2MemberModel(
+            node_feat_dim=node_feat_dim,
+            edge_feat_dim=edge_feat_dim,
+            hidden_dim=hidden_dim,
+            edge_dim=edge_dim,
+            num_layers=num_layers,
+            shared_dual_head=shared_dual_head,
+            has_xh_head=has_xh_head,
+        )
+        pos = _read_quant_linear_into(buf, pos, m.node_enc)
+        pos = _read_layer_norm_into(buf, pos, m.node_norm)
+        pos = _read_quant_linear_into(buf, pos, m.edge_init)
+        pos = _read_layer_norm_into(buf, pos, m.edge_init_norm)
+        for layer in m.layers:
+            eps = struct.unpack_from("<f", buf, pos)[0]
+            pos += 4
+            with torch.no_grad():
+                layer.eps.fill_(eps)
+            pos = _read_quant_linear_into(buf, pos, layer.edge_u)
+            pos = _read_quant_linear_into(buf, pos, layer.edge_v)
+            pos = _read_quant_linear_into(buf, pos, layer.edge_e)
+            pos = _read_layer_norm_into(buf, pos, layer.edge_norm)
+            pos = _read_quant_linear_into(buf, pos, layer.gate_e)
+            pos = _read_quant_linear_into(buf, pos, layer.msg_e)
+            alpha = np.frombuffer(buf, dtype="<f4", count=hidden_dim, offset=pos)
+            pos += 4 * hidden_dim
+            with torch.no_grad():
+                layer.alpha_mean.copy_(torch.from_numpy(alpha.astype(np.float32).copy()))
+            pos = _read_quant_linear_into(buf, pos, layer.mlp1)
+            pos = _read_layer_norm_into(buf, pos, layer.norm1)
+            pos = _read_quant_linear_into(buf, pos, layer.mlp2)
+            pos = _read_layer_norm_into(buf, pos, layer.norm2)
+        pos = _read_quant_linear_into(buf, pos, m.head_fc1)
+        pos = _read_layer_norm_into(buf, pos, m.head_norm)
+        pos = _read_quant_linear_into(buf, pos, m.head_fc2)
+        if shared_dual_head:
+            pos = _read_quant_linear_into(buf, pos, m.head_h1_fc1)  # type: ignore[arg-type]
+            pos = _read_layer_norm_into(buf, pos, m.head_h1_norm)  # type: ignore[arg-type]
+            pos = _read_quant_linear_into(buf, pos, m.head_h1_fc2)  # type: ignore[arg-type]
+        if has_xh_head:
+            pos = _read_quant_linear_into(buf, pos, m.xh_fc1)  # type: ignore[arg-type]
+            pos = _read_layer_norm_into(buf, pos, m.xh_norm)  # type: ignore[arg-type]
+            pos = _read_quant_linear_into(buf, pos, m.xh_fc2)  # type: ignore[arg-type]
+        m.eval()
+        members.append(m)
+    return members, float(sigma_scale), float(sigma_scale_h1), shared_dual_head, pos
+
+
+def serialize_ferric_nmrgnn_v2(
+    metadata: Dict[str, Any],
+    c13_members: Sequence[NmrGnnV2MemberModel],
+    c13_sigma_scale: float,
+    h1_sigma_scale: float,
+    h1_members: Optional[Sequence[NmrGnnV2MemberModel]] = None,
+) -> bytes:
+    """Serialize trained V2 ensemble(s) to `FERRIC_NMRGNN_V2` bytes with SHA-256."""
+    shared = bool(c13_members[0].shared_dual_head)
+    if not shared and not h1_members:
+        raise ValueError("h1_members required when shared_dual_head=False")
+    payload = bytearray()
+    meta_bytes = json.dumps(metadata, separators=(",", ":")).encode("utf-8")
+    payload.extend(struct.pack("<I", len(meta_bytes)))
+    payload.extend(meta_bytes)
+    payload.append(1 if shared else 0)
+    _write_v2_ensemble(payload, c13_members, c13_sigma_scale, h1_sigma_scale if shared else 1.0)
+    if not shared:
+        _write_v2_ensemble(payload, h1_members, h1_sigma_scale, h1_sigma_scale)  # type: ignore[arg-type]
+    digest = hashlib.sha256(bytes(payload)).digest()
+    out = bytearray()
+    out.extend(FERRIC_NMRGNN_MAGIC)
+    out.extend(struct.pack("<III", FERRIC_NMRGNN_VERSION_V2, FLAG_WEIGHTS_TRAINED, len(payload)))
+    out.extend(digest)
+    out.extend(payload)
+    return bytes(out)
+
+
+def decode_ferric_nmrgnn_v2_bytes(
+    raw: bytes,
+) -> Tuple[Dict[str, Any], bool, List[NmrGnnV2MemberModel], float, Optional[List[NmrGnnV2MemberModel]], float]:
+    if len(raw) < 52 or raw[:8] != FERRIC_NMRGNN_MAGIC:
+        raise ValueError("Invalid FERRIC_NMRGNN magic")
+    version, flags, payload_len = struct.unpack_from("<III", raw, 8)
+    if version != FERRIC_NMRGNN_VERSION_V2:
+        raise ValueError(f"Unsupported V2 version {version}")
+    if (flags & FLAG_WEIGHTS_TRAINED) == 0:
+        raise ValueError("Bundle marked untrained")
+    expected_digest = raw[20:52]
+    payload = raw[52:]
+    if len(payload) != payload_len:
+        raise ValueError("Payload length mismatch")
+    if hashlib.sha256(payload).digest() != expected_digest:
+        raise ValueError("SHA-256 digest mismatch")
+    meta_len = struct.unpack_from("<I", payload, 0)[0]
+    pos = 4
+    metadata = json.loads(payload[pos : pos + meta_len].decode("utf-8"))
+    pos += meta_len
+    shared_byte = payload[pos]
+    pos += 1
+    shared_dual_head = shared_byte == 1
+    c13_members, c13_scale, c13_scale_h1, ens_shared, pos = _read_v2_ensemble(payload, pos)
+    if ens_shared != shared_dual_head:
+        raise ValueError("V2 shared_dual_head flag mismatch")
+    if shared_dual_head:
+        h1_members = None
+        h1_scale = c13_scale_h1
+    else:
+        h1_members, h1_scale, _, h1_shared, pos = _read_v2_ensemble(payload, pos)
+        if h1_shared:
+            raise ValueError("Separate V2 h1 ensemble marked shared")
+    if pos != len(payload):
+        raise ValueError(f"Trailing {len(payload) - pos} bytes")
+    return metadata, shared_dual_head, c13_members, c13_scale, h1_members, h1_scale
+
+
+def read_ferric_nmrgnn_v2(
+    path: pathlib.Path,
+) -> Tuple[Dict[str, Any], bool, List[NmrGnnV2MemberModel], float, Optional[List[NmrGnnV2MemberModel]], float]:
+    return decode_ferric_nmrgnn_v2_bytes(path.read_bytes())
+
+
 # ============================================================================
 # Dataset Loading, Zero-Leakage Splits & Fast Batching
 # ============================================================================
@@ -500,9 +1110,9 @@ def read_ferric_nmrgnn_v1(
 
 @dataclass
 class ExportedDataset:
-    x_node: np.ndarray        # [total_nodes, 44] float32
+    x_node: np.ndarray        # [total_nodes, nf] float32 (44 for V1, 92 for V2)
     edge_index: np.ndarray    # [total_edges, 2] int32
-    edge_attr: np.ndarray     # [total_edges, 14] float32
+    edge_attr: np.ndarray     # [total_edges, ef] float32 (14 for V1, 18 for V2)
     records: List[Dict[str, Any]]
     meta: Dict[str, Any]
     # Pre-extracted per-record slices for fast collation
@@ -515,9 +1125,11 @@ class ExportedDataset:
 
 def load_exported_dataset(features_dir: pathlib.Path) -> ExportedDataset:
     meta = json.loads((features_dir / "meta.json").read_text(encoding="utf-8"))
-    x_node = np.fromfile(features_dir / "x_node.bin", dtype="<f4").reshape(-1, NODE_FEAT_DIM)
+    nf = int(meta.get("node_feat_dim", NODE_FEAT_DIM))
+    ef = int(meta.get("edge_feat_dim", EDGE_FEAT_DIM))
+    x_node = np.fromfile(features_dir / "x_node.bin", dtype="<f4").reshape(-1, nf)
     edge_index = np.fromfile(features_dir / "edge_index.bin", dtype="<i4").reshape(-1, 2)
-    edge_attr = np.fromfile(features_dir / "edge_attr.bin", dtype="<f4").reshape(-1, EDGE_FEAT_DIM)
+    edge_attr = np.fromfile(features_dir / "edge_attr.bin", dtype="<f4").reshape(-1, ef)
     records: List[Dict[str, Any]] = []
     with (features_dir / "records.jsonl").open("r", encoding="utf-8") as f:
         for line in f:
@@ -612,6 +1224,8 @@ def make_batches(
         valid_indices = list(valid_indices)
         (rng or random).shuffle(valid_indices)
 
+    nf = ds.x_node.shape[1]
+    ef = ds.edge_attr.shape[1]
     eye_solv = np.eye(SOLVENT_DIM, dtype=np.float32)
     batches: List[Dict[str, torch.Tensor]] = []
     for start in range(0, len(valid_indices), batch_size):
@@ -619,11 +1233,11 @@ def make_batches(
         tot_n = int(ds.rec_n[chunk].sum())
         tot_e = int(ds.rec_e[chunk].sum())
 
-        x_buf = np.empty((tot_n, NODE_FEAT_DIM), dtype=np.float32)
+        x_buf = np.empty((tot_n, nf), dtype=np.float32)
         solv_buf = np.empty((tot_n, SOLVENT_DIM), dtype=np.float32)
         src_buf = np.empty(tot_e, dtype=np.int64)
         dst_buf = np.empty(tot_e, dtype=np.int64)
-        ea_buf = np.empty((tot_e, EDGE_FEAT_DIM), dtype=np.float32)
+        ea_buf = np.empty((tot_e, ef), dtype=np.float32)
         target_nodes: List[int] = []
         target_vals: List[float] = []
 
@@ -647,6 +1261,9 @@ def make_batches(
             nb += n
             eb += e
 
+        deg = np.bincount(dst_buf, minlength=tot_n).astype(np.float32) if tot_e > 0 else np.zeros(tot_n, dtype=np.float32)
+        inv_deg = (1.0 / np.maximum(deg, 1.0))[:, None].astype(np.float32)
+
         batches.append(
             {
                 "x": torch.from_numpy(x_buf),
@@ -654,6 +1271,7 @@ def make_batches(
                 "dst": torch.from_numpy(dst_buf),
                 "ea": torch.from_numpy(ea_buf),
                 "solv": torch.from_numpy(solv_buf),
+                "inv_deg": torch.from_numpy(inv_deg),
                 "tnode": torch.tensor(target_nodes, dtype=torch.int64),
                 "tval": torch.tensor(target_vals, dtype=torch.float32),
             }
@@ -666,13 +1284,326 @@ HOSE_FUSION_CONFIG: Dict[str, Any] = {
     "min_count": 2,
     "nu0": 2.0,
     "sigma_prior": {
-        "13C": {"6": 1.0, "5": 1.5, "4": 2.5},
+        "13C": {"6": 1.3, "5": 2.0, "4": 3.2},
         "1H": {"6": 0.12, "5": 0.18, "4": 0.28},
     },
-    "sigma_floor": {"13C": 0.50, "1H": 0.06},
+    "sigma_floor": {"13C": 0.70, "1H": 0.05},
+    "gnn_sd_scale": {"13C": 0.85, "1H": 1.0},
+    "solvent_mode": {"13C": "prefer_solv_ge3", "1H": "prefer_solv_ge2"},
+    "xh_hose_gate": "solv_matched_only",
+    "calibrated_fusion_sigma_scales": {"13C": 1.31, "1H_CH": 1.30, "1H_XH": 2.20},
     "posterior_predictive_factor": "1 + 1/n",
     "disagreement_variance_inflation": True,
 }
+
+
+def upgrade_dataset_to_v2(ds: ExportedDataset) -> ExportedDataset:
+    """Return a copy of `ds` with V2 [N, 92] and [E, 18] features (no-op if already V2)."""
+    if ds.x_node.shape[1] == NODE_FEAT_DIM_V2 and ds.edge_attr.shape[1] == EDGE_FEAT_DIM_V2:
+        return ds
+    n_recs = len(ds.records)
+    x2 = np.empty((len(ds.x_node), NODE_FEAT_DIM_V2), dtype=np.float32)
+    ea2 = np.empty((len(ds.edge_attr), EDGE_FEAT_DIM_V2), dtype=np.float32)
+    for ri in range(n_recs):
+        n = int(ds.rec_n[ri])
+        e = int(ds.rec_e[ri])
+        no = int(ds.rec_no[ri])
+        eo = int(ds.rec_eo[ri])
+        rx2, rea2 = extract_v2_mol_features(
+            ds.x_node[no : no + n],
+            ds.edge_index[eo : eo + e],
+            ds.edge_attr[eo : eo + e],
+        )
+        x2[no : no + n] = rx2
+        ea2[eo : eo + e] = rea2
+    return ExportedDataset(
+        x_node=x2,
+        edge_index=ds.edge_index,
+        edge_attr=ea2,
+        records=ds.records,
+        meta=ds.meta,
+        rec_n=ds.rec_n,
+        rec_e=ds.rec_e,
+        rec_no=ds.rec_no,
+        rec_eo=ds.rec_eo,
+        rec_solv=ds.rec_solv,
+    )
+
+
+def predict_v2_ensemble_on_records(
+    ds: ExportedDataset,
+    rec_indices: Sequence[int],
+    nucleus: str,
+    members: Sequence[NmrGnnV2MemberModel],
+    sigma_scale: float,
+    device: torch.device,
+    batch_size: int = 256,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[Tuple[int, int]]]:
+    """Run V2 ensemble forward pass matching Rust `NmrGnnBundle::forward_all_heavy_atoms`."""
+    t_key = "c13_targets" if nucleus == "13C" else "h1_targets"
+    batches = make_batches(ds, rec_indices, nucleus, batch_size=batch_size, shuffle=False)
+    for m in members:
+        m.to(device)
+        m.eval()
+
+    head_type = "h1" if (members[0].shared_dual_head and nucleus == "1H") else "primary"
+    all_y: List[np.ndarray] = []
+    all_mu_ens: List[np.ndarray] = []
+    all_sd_ens: List[np.ndarray] = []
+    all_alea_raw: List[np.ndarray] = []
+    all_epistemic: List[np.ndarray] = []
+
+    with torch.no_grad():
+        for b in batches:
+            x = b["x"].to(device)
+            src = b["src"].to(device)
+            dst = b["dst"].to(device)
+            ea = b["ea"].to(device)
+            solv = b["solv"].to(device)
+            inv_deg = b["inv_deg"].to(device)
+            tnode = b["tnode"].to(device)
+            y = b["tval"].numpy().astype(np.float64)
+
+            mus = []
+            sigs = []
+            for m in members:
+                mu, sig = m(x, src, dst, ea, solv, inv_deg, head_type=head_type, qat=False)
+                mus.append(mu[tnode].cpu().numpy().astype(np.float64))
+                sigs.append(sig[tnode].cpu().numpy().astype(np.float64))
+
+            mus_arr = np.stack(mus, axis=0)
+            sigs_arr = np.stack(sigs, axis=0)
+            mu_ens = np.mean(mus_arr, axis=0)
+            aleatoric_var_raw = np.mean(sigs_arr ** 2, axis=0)
+            epistemic_var = np.mean((mus_arr - mu_ens[None, :]) ** 2, axis=0)
+            sd_ens = np.sqrt((sigma_scale ** 2) * aleatoric_var_raw + epistemic_var)
+
+            all_y.append(y)
+            all_mu_ens.append(mu_ens)
+            all_sd_ens.append(sd_ens)
+            all_alea_raw.append(aleatoric_var_raw)
+            all_epistemic.append(epistemic_var)
+
+    meta_pairs: List[Tuple[int, int]] = []
+    for ri in rec_indices:
+        rec = ds.records[ri]
+        for hi, _ in rec[t_key]:
+            meta_pairs.append((ri, hi))
+
+    if not all_y:
+        empty = np.zeros(0, dtype=np.float64)
+        return empty, empty, empty, empty, empty, meta_pairs
+
+    return (
+        np.concatenate(all_y, axis=0),
+        np.concatenate(all_mu_ens, axis=0),
+        np.concatenate(all_sd_ens, axis=0),
+        np.concatenate(all_alea_raw, axis=0),
+        np.concatenate(all_epistemic, axis=0),
+        meta_pairs,
+    )
+
+
+def train_v2_shared_member(
+    ds: ExportedDataset,
+    train_idx: Sequence[int],
+    val_idx: Sequence[int],
+    hidden_dim: int,
+    edge_dim: int,
+    num_layers: int,
+    epochs: int,
+    lr: float,
+    weight_decay: float,
+    batch_size: int,
+    seed: int,
+    device: torch.device,
+) -> Tuple[NmrGnnV2MemberModel, float]:
+    """Train one shared-trunk dual-head V2 Edge-Gated member (`e3c_shared_dual`)."""
+    set_seed(seed)
+    c_vals = [v for i in train_idx for _, v in ds.records[i]["c13_targets"]]
+    h_vals = [v for i in train_idx for _, v in ds.records[i]["h1_targets"]]
+    init_c = float(np.mean(c_vals)) if c_vals else 75.0
+    init_h = float(np.mean(h_vals)) if h_vals else 4.5
+
+    model = NmrGnnV2MemberModel(
+        node_feat_dim=ds.x_node.shape[1],
+        edge_feat_dim=ds.edge_attr.shape[1],
+        hidden_dim=hidden_dim,
+        edge_dim=edge_dim,
+        num_layers=num_layers,
+        shared_dual_head=True,
+        has_xh_head=True,
+        init_mu_bias=init_c,
+        init_mu_w_std=2.5 / math.sqrt(hidden_dim),
+        init_sig_bias=0.0,
+        init_mu_bias_h1=init_h,
+    ).to(device)
+
+    no_decay = [
+        p
+        for n, p in model.named_parameters()
+        if ("bias" in n or "norm" in n or "head_fc2" in n or "head_h1_fc2" in n or "xh_fc2" in n or "eps" in n or "alpha_mean" in n)
+    ]
+    decay = [
+        p
+        for n, p in model.named_parameters()
+        if not ("bias" in n or "norm" in n or "head_fc2" in n or "head_h1_fc2" in n or "xh_fc2" in n or "eps" in n or "alpha_mean" in n)
+    ]
+    optimizer = torch.optim.AdamW(
+        [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
+        lr=lr * 0.25,
+    )
+
+    val_c = make_batches(ds, val_idx, "13C", batch_size=256, shuffle=False)
+    val_h = make_batches(ds, val_idx, "1H", batch_size=256, shuffle=False)
+
+    def make_joint_batches(indices: Sequence[int], do_shuffle: bool, rng_obj: Optional[random.Random]) -> List[Dict[str, torch.Tensor]]:
+        valid = [i for i in indices if len(ds.records[i]["c13_targets"]) > 0 or len(ds.records[i]["h1_targets"]) > 0]
+        if do_shuffle:
+            valid = list(valid)
+            (rng_obj or random).shuffle(valid)
+        eye_solv = np.eye(SOLVENT_DIM, dtype=np.float32)
+        nf = ds.x_node.shape[1]
+        ef = ds.edge_attr.shape[1]
+        out_b: List[Dict[str, torch.Tensor]] = []
+        for s in range(0, len(valid), batch_size):
+            chunk = valid[s : s + batch_size]
+            tot_n = int(ds.rec_n[chunk].sum())
+            tot_e = int(ds.rec_e[chunk].sum())
+            x_buf = np.empty((tot_n, nf), dtype=np.float32)
+            solv_buf = np.empty((tot_n, SOLVENT_DIM), dtype=np.float32)
+            src_buf = np.empty(tot_e, dtype=np.int64)
+            dst_buf = np.empty(tot_e, dtype=np.int64)
+            ea_buf = np.empty((tot_e, ef), dtype=np.float32)
+            c_nodes, c_tvals, h_nodes, h_tvals = [], [], [], []
+            nb = eb = 0
+            for ri in chunk:
+                n = int(ds.rec_n[ri]); e = int(ds.rec_e[ri]); no = int(ds.rec_no[ri]); eo = int(ds.rec_eo[ri])
+                x_buf[nb : nb + n] = ds.x_node[no : no + n]
+                solv_buf[nb : nb + n] = eye_solv[ds.rec_solv[ri]]
+                if e > 0:
+                    ei = ds.edge_index[eo : eo + e]
+                    src_buf[eb : eb + e] = ei[:, 0] + nb
+                    dst_buf[eb : eb + e] = ei[:, 1] + nb
+                    ea_buf[eb : eb + e] = ds.edge_attr[eo : eo + e]
+                for hi, val in ds.records[ri]["c13_targets"]:
+                    c_nodes.append(nb + hi); c_tvals.append(val)
+                for hi, val in ds.records[ri]["h1_targets"]:
+                    h_nodes.append(nb + hi); h_tvals.append(val)
+                nb += n; eb += e
+            deg = np.bincount(dst_buf, minlength=tot_n).astype(np.float32) if tot_e > 0 else np.zeros(tot_n, dtype=np.float32)
+            inv_deg = (1.0 / np.maximum(deg, 1.0))[:, None].astype(np.float32)
+            out_b.append({
+                "x": torch.from_numpy(x_buf), "src": torch.from_numpy(src_buf), "dst": torch.from_numpy(dst_buf),
+                "ea": torch.from_numpy(ea_buf), "solv": torch.from_numpy(solv_buf), "inv_deg": torch.from_numpy(inv_deg),
+                "c_tnode": torch.tensor(c_nodes, dtype=torch.int64), "c_tval": torch.tensor(c_tvals, dtype=torch.float32),
+                "h_tnode": torch.tensor(h_nodes, dtype=torch.int64), "h_tval": torch.tensor(h_tvals, dtype=torch.float32),
+            })
+        return out_b
+
+    n_steps = max(1, len(make_joint_batches(train_idx, False, None)))
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optimizer, max_lr=lr, epochs=epochs, steps_per_epoch=n_steps, pct_start=0.10, div_factor=10.0, final_div_factor=100.0
+    )
+    ema_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    best_score = float("inf")
+    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    best_qat_score = float("inf")
+    best_qat_state: Optional[Dict[str, torch.Tensor]] = None
+    qat_start = max(1, int(epochs * 0.78))
+    rng = random.Random(seed)
+    t0 = time.time()
+
+    for ep in range(1, epochs + 1):
+        model.train()
+        use_qat = ep >= qat_start
+        for b in make_joint_batches(train_idx, True, rng):
+            x = b["x"].to(device); src = b["src"].to(device); dst = b["dst"].to(device)
+            ea = b["ea"].to(device); solv = b["solv"].to(device); inv_deg = b["inv_deg"].to(device)
+            optimizer.zero_grad(set_to_none=True)
+            jk = model.encode_trunk(x, src, dst, ea, solv, inv_deg, qat=use_qat)
+            loss = torch.zeros((), device=device)
+            if b["c_tval"].numel() > 0:
+                mc, sc = model.forward_head(jk, x, solv, head_type="primary", qat=use_qat)
+                cn = b["c_tnode"].to(device); ct = b["c_tval"].to(device)
+                pm, ps = mc[cn], sc[cn]
+                lc = F.smooth_l1_loss(pm, ct, beta=1.0)
+                lsc = 0.5 * 6.0 * torch.log1p(((ct - pm.detach()) ** 2) / (5.0 * (ps ** 2 + 1e-6))) + torch.log(ps)
+                loss = loss + lc + 0.10 * lsc.mean()
+            if b["h_tval"].numel() > 0:
+                mh, sh = model.forward_head(jk, x, solv, head_type="h1", qat=use_qat)
+                hn = b["h_tnode"].to(device); ht = b["h_tval"].to(device)
+                pm, ps = mh[hn], sh[hn]
+                lh = F.smooth_l1_loss(pm, ht, beta=0.10)
+                lsh = 0.5 * 6.0 * torch.log1p(((ht - pm.detach()) ** 2) / (5.0 * (ps ** 2 + 1e-6))) + torch.log(ps)
+                loss = loss + 5.0 * (lh + 0.10 * lsh.mean())
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            optimizer.step()
+            scheduler.step()
+            with torch.no_grad():
+                for k, v in model.state_dict().items():
+                    vc = v.detach().cpu()
+                    if vc.is_floating_point():
+                        ema_state[k].mul_(0.995).add_(vc, alpha=0.005)
+                    else:
+                        ema_state[k].copy_(vc)
+
+        cur_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        model.load_state_dict(ema_state)
+        model.eval()
+        c_abs = c_n = h_abs = h_n = 0
+        with torch.no_grad():
+            for b in val_c:
+                mc, _ = model(b["x"].to(device), b["src"].to(device), b["dst"].to(device), b["ea"].to(device), b["solv"].to(device), b["inv_deg"].to(device), head_type="primary", qat=use_qat)
+                err = torch.abs(mc[b["tnode"].to(device)] - b["tval"].to(device))
+                c_abs += float(err.sum().item()); c_n += int(err.numel())
+            for b in val_h:
+                mh, _ = model(b["x"].to(device), b["src"].to(device), b["dst"].to(device), b["ea"].to(device), b["solv"].to(device), b["inv_deg"].to(device), head_type="h1", qat=use_qat)
+                err = torch.abs(mh[b["tnode"].to(device)] - b["tval"].to(device))
+                h_abs += float(err.sum().item()); h_n += int(err.numel())
+        c_mae = c_abs / max(c_n, 1)
+        h_mae = h_abs / max(h_n, 1)
+        score = c_mae + 5.0 * h_mae
+        if score < best_score:
+            best_score = score
+            best_state = {k: v.clone() for k, v in ema_state.items()}
+        if use_qat and score < best_qat_score:
+            best_qat_score = score
+            best_qat_state = {k: v.clone() for k, v in ema_state.items()}
+        model.load_state_dict(cur_state)
+        if ep == 1 or ep % 15 == 0 or ep == epochs:
+            print(f"  [V2 BOTH seed={seed}] ep {ep:3d}/{epochs} 13C_mae={c_mae:.4f} 1H_mae={h_mae:.4f} qat={int(use_qat)} ({time.time()-t0:.1f}s)", flush=True)
+
+    model.load_state_dict(best_qat_state if best_qat_state is not None else best_state)
+    model.cpu().eval()
+    return model, (best_qat_score if best_qat_state is not None else best_score)
+
+
+def calibrate_v2_sigma_scale(
+    ds: ExportedDataset,
+    val_idx: Sequence[int],
+    nucleus: str,
+    members: Sequence[NmrGnnV2MemberModel],
+    device: torch.device,
+) -> float:
+    """Optimize aleatoric `sigma_scale` for V2 members via Student-t (nu=5) NLL."""
+    y_val, mu_val, _, aleatoric_var, epistemic_var, _ = predict_v2_ensemble_on_records(
+        ds, val_idx, nucleus, members, sigma_scale=1.0, device=device
+    )
+    if len(y_val) == 0:
+        return 1.0
+    err2 = (y_val - mu_val) ** 2
+    nu = 5.0
+    best_s = 1.0
+    best_nll = float("inf")
+    for s in np.linspace(0.3, 3.0, 271):
+        sd_s = np.maximum(np.sqrt((s ** 2) * aleatoric_var + epistemic_var), 1e-4)
+        nll = float(np.mean(0.5 * (nu + 1.0) * np.log1p(err2 / (nu * (sd_s ** 2))) + np.log(sd_s)))
+        if nll < best_nll:
+            best_nll = nll
+            best_s = float(s)
+    return best_s
 
 
 def predict_ensemble_on_records(
@@ -990,6 +1921,7 @@ def inverse_variance_combine(
     nu0 = float(HOSE_FUSION_CONFIG["nu0"])
     prior_map = HOSE_FUSION_CONFIG["sigma_prior"][nucleus]
     sigma_floor = float(HOSE_FUSION_CONFIG["sigma_floor"][nucleus])
+    gnn_sd_scale = float(HOSE_FUSION_CONFIG.get("gnn_sd_scale", {}).get(nucleus, 1.0))
 
     valid = (
         np.isfinite(mu_hose)
@@ -998,7 +1930,7 @@ def inverse_variance_combine(
         & (count_hose >= min_cnt)
     )
     mu_out = mu_gnn.copy()
-    sd_out = sd_gnn.copy()
+    sd_out = np.maximum(sd_gnn * gnn_sd_scale, 1e-4)
     if np.any(valid):
         n_v = count_hose[valid].astype(np.float64)
         lv_v = level_hose[valid]
@@ -1013,7 +1945,7 @@ def inverse_variance_combine(
             ((n_v - 1.0) * (sd_raw ** 2) + nu0 * (sigma_prior ** 2)) / ((n_v - 1.0) + nu0)
         ) * (1.0 + 1.0 / n_v) + (sigma_floor ** 2)
 
-        inv_g = 1.0 / (np.maximum(sd_gnn[valid], 1e-4) ** 2)
+        inv_g = 1.0 / (sd_out[valid] ** 2)
         inv_h = 1.0 / var_hose_eff
         inv_sum = inv_g + inv_h
         w_g = inv_g / inv_sum
@@ -1185,15 +2117,28 @@ def verify_pytorch_vs_rust_parity(
     subprocess.run(cmd, check=True)
 
     rust_entries = {e["spectrum_id"]: e for e in json.loads(rust_preds_path.read_text(encoding="utf-8"))}
-    _, c13_members, c13_scale, h1_members, h1_scale = read_ferric_nmrgnn_v1(bundle_path)
+    raw_hdr = bundle_path.read_bytes()[:20]
+    bundle_ver = struct.unpack_from("<I", raw_hdr, 8)[0]
     cpu_dev = torch.device("cpu")
 
-    _, py_c13_mu, py_c13_sd, _, _, _ = predict_ensemble_on_records(
-        ds, chosen_idx, "13C", c13_members, c13_scale, cpu_dev
-    )
-    _, py_h1_mu, py_h1_sd, _, _, _ = predict_ensemble_on_records(
-        ds, chosen_idx, "1H", h1_members, h1_scale, cpu_dev
-    )
+    if bundle_ver == FERRIC_NMRGNN_VERSION_V2:
+        ds_eval = upgrade_dataset_to_v2(ds)
+        _, shared_dual, c13_members, c13_scale, h1_members, h1_scale = read_ferric_nmrgnn_v2(bundle_path)
+        h1_eval_members = c13_members if shared_dual else h1_members  # type: ignore[assignment]
+        _, py_c13_mu, py_c13_sd, _, _, _ = predict_v2_ensemble_on_records(
+            ds_eval, chosen_idx, "13C", c13_members, c13_scale, cpu_dev
+        )
+        _, py_h1_mu, py_h1_sd, _, _, _ = predict_v2_ensemble_on_records(
+            ds_eval, chosen_idx, "1H", h1_eval_members, h1_scale, cpu_dev
+        )
+    else:
+        _, c13_members_v1, c13_scale, h1_members_v1, h1_scale = read_ferric_nmrgnn_v1(bundle_path)
+        _, py_c13_mu, py_c13_sd, _, _, _ = predict_ensemble_on_records(
+            ds, chosen_idx, "13C", c13_members_v1, c13_scale, cpu_dev
+        )
+        _, py_h1_mu, py_h1_sd, _, _, _ = predict_ensemble_on_records(
+            ds, chosen_idx, "1H", h1_members_v1, h1_scale, cpu_dev
+        )
 
     rust_c13_mu_list: List[float] = []
     rust_c13_sd_list: List[float] = []
@@ -1228,9 +2173,11 @@ def verify_pytorch_vs_rust_parity(
     max_h1_sd = float(np.max(h1_sd_diff)) if len(h1_sd_diff) else 0.0
 
     max_all = max(max_c13_mu, max_c13_sd, max_h1_mu, max_h1_sd)
-    assert max_all < 1e-3, f"PyTorch-vs-Rust parity diff {max_all:.6e} >= 1e-3 ppm!"
+    tol = 1e-4 if bundle_ver == FERRIC_NMRGNN_VERSION_V2 else 1e-3
+    assert max_all < tol, f"PyTorch-vs-Rust parity diff {max_all:.6e} >= {tol:.1e} ppm!"
 
     return {
+        "bundle_version": int(bundle_ver),
         "n_molecules": len(chosen_idx),
         "n_c13_atoms": len(c13_mu_diff),
         "n_h1_atoms": len(h1_mu_diff),
@@ -1239,6 +2186,7 @@ def verify_pytorch_vs_rust_parity(
         "max_h1_mu_diff_ppm": max_h1_mu,
         "max_h1_sd_diff_ppm": max_h1_sd,
         "max_overall_diff_ppm": max_all,
+        "passed_1e_4_ppm": max_all < 1e-4,
         "passed_1e_3_ppm": max_all < 1e-3,
     }
 
@@ -1296,85 +2244,145 @@ def run_split_ablation(
         pruned_onmr_path,
     )
 
-    # Train 13C ensemble
-    print(f"\nTraining 13C GINE ensemble (K={k_c13}, D={args.d_c13}, L={args.layers}, ep={epochs_c13})...", flush=True)
-    c13_members: List[GineMemberModel] = []
-    for k in range(k_c13):
-        m, _ = train_single_member(
-            ds,
-            train_idx,
-            val_idx,
-            "13C",
-            args.d_c13,
-            args.layers,
-            epochs_c13,
-            args.lr,
-            args.weight_decay,
-            args.batch_size,
-            args.seed + k * 101,
-            device,
+    if getattr(args, "arch", "v1") == "v2":
+        ds_work = upgrade_dataset_to_v2(ds)
+        print(
+            f"\nTraining V2 Shared Edge-Gated Ensemble (K={k_c13}, D={args.d_c13}, E={args.edge_dim}, L={args.layers}, ep={epochs_c13})...",
+            flush=True,
         )
-        c13_members.append(m)
+        v2_members: List[NmrGnnV2MemberModel] = []
+        for k in range(k_c13):
+            m, _ = train_v2_shared_member(
+                ds_work,
+                train_idx,
+                val_idx,
+                args.d_c13,
+                args.edge_dim,
+                args.layers,
+                epochs_c13,
+                args.lr,
+                args.weight_decay,
+                args.batch_size,
+                args.seed + k * 101,
+                device,
+            )
+            v2_members.append(m)
 
-    # Train 1H ensemble
-    print(f"\nTraining 1H GINE ensemble (K={k_h1}, D={args.d_h1}, L={args.layers}, ep={epochs_h1})...", flush=True)
-    h1_members: List[GineMemberModel] = []
-    for k in range(k_h1):
-        m, _ = train_single_member(
-            ds,
-            train_idx,
-            val_idx,
-            "1H",
-            args.d_h1,
-            args.layers,
-            epochs_h1,
-            args.lr,
-            args.weight_decay,
-            args.batch_size,
-            args.seed + 1000 + k * 101,
-            device,
+        init_meta = {
+            "format": "FERRIC_NMRGNN_V2",
+            "provenance": "Clean-room Edge-Gated MP + multi-scale JK + X-H chelate 2D GNN trained on NMRShiftDB2 experimental spectra only",
+            "created_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "train_records": len(train_idx),
+            "val_mae_c13": None,
+            "val_mae_h1": None,
+            "solvent_names": SOLVENT_NAMES,
+        }
+        raw_tmp = serialize_ferric_nmrgnn_v2(init_meta, v2_members, 1.0, 1.0)
+        _, _, q_v2_tmp, _, _, _ = decode_ferric_nmrgnn_v2_bytes(raw_tmp)
+
+        c13_sigma_scale = calibrate_v2_sigma_scale(ds_work, val_idx, "13C", q_v2_tmp, device)
+        h1_sigma_scale = calibrate_v2_sigma_scale(ds_work, val_idx, "1H", q_v2_tmp, device)
+        print(f"Calibrated quantized V2 sigma_scales: 13C={c13_sigma_scale:.3f}, 1H={h1_sigma_scale:.3f}", flush=True)
+
+        val_y_c13, val_mu_c13, _, _, _, _ = predict_v2_ensemble_on_records(ds_work, val_idx, "13C", q_v2_tmp, c13_sigma_scale, device)
+        val_y_h1, val_mu_h1, _, _, _, _ = predict_v2_ensemble_on_records(ds_work, val_idx, "1H", q_v2_tmp, h1_sigma_scale, device)
+        val_mae_c13 = float(np.mean(np.abs(val_y_c13 - val_mu_c13))) if len(val_y_c13) else 0.0
+        val_mae_h1 = float(np.mean(np.abs(val_y_h1 - val_mu_h1))) if len(val_y_h1) else 0.0
+
+        metadata = dict(init_meta)
+        metadata["val_mae_c13"] = val_mae_c13
+        metadata["val_mae_h1"] = val_mae_h1
+        bundle_bytes = serialize_ferric_nmrgnn_v2(metadata, v2_members, c13_sigma_scale, h1_sigma_scale)
+        bundle_path = split_dir / "nmr_gnn_v2.bin"
+        bundle_path.write_bytes(bundle_bytes)
+
+        _, _, q_v2_members, q_c13_scale, _, q_h1_scale = read_ferric_nmrgnn_v2(bundle_path)
+        q_c13_members: Sequence[Any] = q_v2_members
+        q_h1_members: Sequence[Any] = q_v2_members
+        predict_fn = predict_v2_ensemble_on_records
+    else:
+        ds_work = ds
+        # Train 13C ensemble
+        print(f"\nTraining 13C GINE ensemble (K={k_c13}, D={args.d_c13}, L={args.layers}, ep={epochs_c13})...", flush=True)
+        c13_members: List[GineMemberModel] = []
+        for k in range(k_c13):
+            m, _ = train_single_member(
+                ds,
+                train_idx,
+                val_idx,
+                "13C",
+                args.d_c13,
+                args.layers,
+                epochs_c13,
+                args.lr,
+                args.weight_decay,
+                args.batch_size,
+                args.seed + k * 101,
+                device,
+            )
+            c13_members.append(m)
+
+        # Train 1H ensemble
+        print(f"\nTraining 1H GINE ensemble (K={k_h1}, D={args.d_h1}, L={args.layers}, ep={epochs_h1})...", flush=True)
+        h1_members: List[GineMemberModel] = []
+        for k in range(k_h1):
+            m, _ = train_single_member(
+                ds,
+                train_idx,
+                val_idx,
+                "1H",
+                args.d_h1,
+                args.layers,
+                epochs_h1,
+                args.lr,
+                args.weight_decay,
+                args.batch_size,
+                args.seed + 1000 + k * 101,
+                device,
+            )
+            h1_members.append(m)
+
+        # Quantize first, then calibrate aleatoric sigma_scale on quantized ensembles using val split!
+        init_meta = {
+            "format": "FERRIC_NMRGNN_V1",
+            "provenance": "Clean-room GINE (Jonas & Kuhn 2019; Hu et al. ICLR 2020) trained on NMRShiftDB2 experimental spectra only",
+            "created_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "train_records": len(train_idx),
+            "val_mae_c13": None,
+            "val_mae_h1": None,
+            "solvent_names": SOLVENT_NAMES,
+        }
+        raw_tmp = serialize_ferric_nmrgnn_v1(init_meta, c13_members, 1.0, h1_members, 1.0)
+        _, q_c13_tmp, _, q_h1_tmp, _ = decode_ferric_nmrgnn_v1_bytes(raw_tmp)
+
+        c13_sigma_scale = calibrate_sigma_scale(ds, val_idx, "13C", q_c13_tmp, device)
+        h1_sigma_scale = calibrate_sigma_scale(ds, val_idx, "1H", q_h1_tmp, device)
+        print(f"Calibrated quantized aleatoric sigma_scales: 13C={c13_sigma_scale:.3f}, 1H={h1_sigma_scale:.3f}", flush=True)
+
+        val_y_c13, val_mu_c13, _, _, _, _ = predict_ensemble_on_records(
+            ds, val_idx, "13C", q_c13_tmp, c13_sigma_scale, device
         )
-        h1_members.append(m)
+        val_y_h1, val_mu_h1, _, _, _, _ = predict_ensemble_on_records(
+            ds, val_idx, "1H", q_h1_tmp, h1_sigma_scale, device
+        )
+        val_mae_c13 = float(np.mean(np.abs(val_y_c13 - val_mu_c13))) if len(val_y_c13) else 0.0
+        val_mae_h1 = float(np.mean(np.abs(val_y_h1 - val_mu_h1))) if len(val_y_h1) else 0.0
 
-    # Quantize first, then calibrate aleatoric sigma_scale on quantized ensembles using val split!
-    init_meta = {
-        "format": "FERRIC_NMRGNN_V1",
-        "provenance": "Clean-room GINE (Jonas & Kuhn 2019; Hu et al. ICLR 2020) trained on NMRShiftDB2 experimental spectra only",
-        "created_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "train_records": len(train_idx),
-        "val_mae_c13": None,
-        "val_mae_h1": None,
-        "solvent_names": SOLVENT_NAMES,
-    }
-    raw_tmp = serialize_ferric_nmrgnn_v1(init_meta, c13_members, 1.0, h1_members, 1.0)
-    _, q_c13_tmp, _, q_h1_tmp, _ = decode_ferric_nmrgnn_v1_bytes(raw_tmp)
+        metadata = dict(init_meta)
+        metadata["val_mae_c13"] = val_mae_c13
+        metadata["val_mae_h1"] = val_mae_h1
 
-    c13_sigma_scale = calibrate_sigma_scale(ds, val_idx, "13C", q_c13_tmp, device)
-    h1_sigma_scale = calibrate_sigma_scale(ds, val_idx, "1H", q_h1_tmp, device)
-    print(f"Calibrated quantized aleatoric sigma_scales: 13C={c13_sigma_scale:.3f}, 1H={h1_sigma_scale:.3f}", flush=True)
+        bundle_bytes = serialize_ferric_nmrgnn_v1(
+            metadata, c13_members, c13_sigma_scale, h1_members, h1_sigma_scale
+        )
+        bundle_path = split_dir / "nmr_gnn_v1.bin"
+        bundle_path.write_bytes(bundle_bytes)
 
-    val_y_c13, val_mu_c13, _, _, _, _ = predict_ensemble_on_records(
-        ds, val_idx, "13C", q_c13_tmp, c13_sigma_scale, device
-    )
-    val_y_h1, val_mu_h1, _, _, _, _ = predict_ensemble_on_records(
-        ds, val_idx, "1H", q_h1_tmp, h1_sigma_scale, device
-    )
-    val_mae_c13 = float(np.mean(np.abs(val_y_c13 - val_mu_c13))) if len(val_y_c13) else 0.0
-    val_mae_h1 = float(np.mean(np.abs(val_y_h1 - val_mu_h1))) if len(val_y_h1) else 0.0
+        # Reload final quantized bundle for held-out evaluation
+        _, q_c13_members, q_c13_scale, q_h1_members, q_h1_scale = read_ferric_nmrgnn_v1(bundle_path)
+        predict_fn = predict_ensemble_on_records
 
-    metadata = dict(init_meta)
-    metadata["val_mae_c13"] = val_mae_c13
-    metadata["val_mae_h1"] = val_mae_h1
-
-    bundle_bytes = serialize_ferric_nmrgnn_v1(
-        metadata, c13_members, c13_sigma_scale, h1_members, h1_sigma_scale
-    )
-    bundle_path = split_dir / "nmr_gnn_v1.bin"
-    bundle_path.write_bytes(bundle_bytes)
-
-    # Reload final quantized bundle for held-out evaluation
-    _, q_c13_members, q_c13_scale, q_h1_members, q_h1_scale = read_ferric_nmrgnn_v1(bundle_path)
-    test_records = [ds.records[i] for i in test_idx]
+    test_records = [ds_work.records[i] for i in test_idx]
     full_onmr = read_onmr_tables(full_onmr_path)
     pruned_onmr = read_onmr_tables(pruned_onmr_path)
 
@@ -1400,8 +2408,8 @@ def run_split_ablation(
         ("13C", q_c13_members, q_c13_scale),
         ("1H", q_h1_members, q_h1_scale),
     ]:
-        y_true, mu_gnn, sd_gnn, _, _, meta_pairs = predict_ensemble_on_records(
-            ds, test_idx, nucleus, q_members, q_scale, device
+        y_true, mu_gnn, sd_gnn, _, _, meta_pairs = predict_fn(
+            ds_work, test_idx, nucleus, q_members, q_scale, device
         )
         mu_hose_full, sd_hose_full, cnt_hose_full, lv_hose_full = lookup_hose_for_records(
             test_records, full_onmr, nucleus
@@ -1423,16 +2431,16 @@ def run_split_ablation(
             "gnn_quantized_only": compute_metrics(y_true, mu_gnn, sd_gnn),
             "ensemble_gnn_plus_hose_full": compute_metrics(y_true, mu_ens_full, sd_ens_full),
             "ensemble_gnn_plus_hose_pruned": compute_metrics(y_true, mu_ens_pruned, sd_ens_pruned),
-            "gnn_breakdown": build_breakdown(ds, meta_pairs, y_true, mu_gnn, sd_gnn, nucleus),
+            "gnn_breakdown": build_breakdown(ds_work, meta_pairs, y_true, mu_gnn, sd_gnn, nucleus),
             "ensemble_pruned_breakdown": build_breakdown(
-                ds, meta_pairs, y_true, mu_ens_pruned, sd_ens_pruned, nucleus
+                ds_work, meta_pairs, y_true, mu_ens_pruned, sd_ens_pruned, nucleus
             ),
         }
 
     ablation["parity"] = verify_pytorch_vs_rust_parity(
         bundle_path,
         args.features_dir,
-        ds,
+        ds_work,
         test_idx,
         args.gnn_engine_manifest,
         args.target_dir,
@@ -1480,6 +2488,9 @@ def main() -> None:
     parser.add_argument("--scratch-dir", type=pathlib.Path, required=True)
     parser.add_argument("--out-bundle", type=pathlib.Path, required=True)
     parser.add_argument("--out-hose", type=pathlib.Path, required=True)
+    parser.add_argument("--arch", choices=["v1", "v2"], default="v1")
+    parser.add_argument("--edge-dim", type=int, default=48)
+    parser.add_argument("--exclude-ik14-json", type=pathlib.Path, default=None)
     parser.add_argument("--seed", type=int, default=20260419)
     parser.add_argument("--k-c13", type=int, default=4)
     parser.add_argument("--d-c13", type=int, default=96)
@@ -1501,6 +2512,23 @@ def main() -> None:
     print(f"Using PyTorch {torch.__version__} on device={device} (mps={torch.backends.mps.is_available()})")
 
     ds = load_exported_dataset(args.features_dir)
+    if args.exclude_ik14_json is not None:
+        raw_excl = json.loads(args.exclude_ik14_json.read_text(encoding="utf-8"))
+        excl_ik14 = set(raw_excl["all_r1_test_ik14"] if isinstance(raw_excl, dict) and "all_r1_test_ik14" in raw_excl else raw_excl)
+        keep_idx = np.array([i for i, r in enumerate(ds.records) if r["inchikey14"] not in excl_ik14], dtype=np.int64)
+        ds = ExportedDataset(
+            x_node=ds.x_node,
+            edge_index=ds.edge_index,
+            edge_attr=ds.edge_attr,
+            records=[ds.records[int(i)] for i in keep_idx],
+            meta=ds.meta,
+            rec_n=ds.rec_n[keep_idx],
+            rec_e=ds.rec_e[keep_idx],
+            rec_no=ds.rec_no[keep_idx],
+            rec_eo=ds.rec_eo[keep_idx],
+            rec_solv=ds.rec_solv[keep_idx],
+        )
+        print(f"Excluded {len(excl_ik14)} ik14 keys -> {len(ds.records)} remaining records", flush=True)
     audit = compute_dataset_audit(ds)
     print(
         f"Loaded exported dataset: {len(ds.records)} records, "

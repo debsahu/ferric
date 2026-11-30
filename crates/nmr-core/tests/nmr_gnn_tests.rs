@@ -1,10 +1,12 @@
 //! Unit and integration tests for `nmr_core::octet_analyt::nmr_gnn`.
 
 use nmr_core::octet_analyt::nmr_gnn::{
-    extract_nmr_graph_features, solvent_to_index, try_extract_nmr_graph_features, GineEnsemble,
-    GineLayer, GineMember, GnnBundleMetadata, LayerNormParams, NmrGnnBundle, NmrGnnError,
-    QuantLinear, EDGE_FEAT_DIM, FERRIC_NMRGNN_MAGIC, MAX_ATOMS, MAX_BUNDLE_BYTES, NODE_FEAT_DIM,
-    SOLVENT_DIM,
+    extract_nmr_graph_features, extract_nmr_graph_features_v2, solvent_to_index,
+    try_extract_nmr_graph_features, try_extract_nmr_graph_features_v2, EdgeGatedLayerV2,
+    GineEnsemble, GineLayer, GineMember, GnnBundleMetadata, LayerNormParams, NmrGnnBundle,
+    NmrGnnError, NmrGnnV2Bundle, NmrGnnV2Ensemble, NmrGnnV2Member, QuantLinear, EDGE_FEAT_DIM,
+    EDGE_FEAT_DIM_V2, FERRIC_NMRGNN_MAGIC, FERRIC_NMRGNN_VERSION, FERRIC_NMRGNN_VERSION_V2,
+    MAX_ATOMS, MAX_BUNDLE_BYTES, NODE_FEAT_DIM, NODE_FEAT_DIM_V2, SOLVENT_DIM,
 };
 use nmr_core::octet_analyt::{AnalytAtom, AnalytBond, AnalytMol, BondStereoTag};
 use nmr_core::octet_mol::{
@@ -903,4 +905,617 @@ fn test_p2_5_malformed_weights_nan_inf_bounds_rejected() {
         member.forward(&bad_feat),
         Err(NmrGnnError::DimensionMismatch(_))
     ));
+}
+
+fn build_dummy_v2_member(
+    hidden_dim: usize,
+    edge_dim: usize,
+    num_layers: usize,
+    shared_dual_head: bool,
+    has_xh_head: bool,
+    seed: u64,
+) -> Result<NmrGnnV2Member, NmrGnnError> {
+    let mut s = seed;
+    let node_enc = next_ql(
+        &mut s,
+        hidden_dim,
+        NODE_FEAT_DIM_V2 + SOLVENT_DIM,
+        0.2,
+        0.05,
+    )?;
+    let node_norm = next_ln(&mut s, hidden_dim);
+    let edge_init = next_ql(&mut s, edge_dim, EDGE_FEAT_DIM_V2, 0.2, 0.05)?;
+    let edge_init_norm = next_ln(&mut s, edge_dim);
+
+    let mut layers = Vec::with_capacity(num_layers);
+    for l in 0..num_layers {
+        s = s.wrapping_add(31);
+        layers.push(EdgeGatedLayerV2 {
+            eps: 0.05 * ((l % 3) as f32),
+            edge_u: next_ql(&mut s, edge_dim, hidden_dim, 0.15, 0.02)?,
+            edge_v: next_ql(&mut s, edge_dim, hidden_dim, 0.15, 0.02)?,
+            edge_e: next_ql(&mut s, edge_dim, edge_dim, 0.15, 0.02)?,
+            edge_norm: next_ln(&mut s, edge_dim),
+            gate_e: next_ql(&mut s, hidden_dim, edge_dim, 0.15, 0.02)?,
+            msg_e: next_ql(&mut s, hidden_dim, edge_dim, 0.15, 0.02)?,
+            alpha_mean: deterministic_vec(hidden_dim, s, 0.5),
+            mlp1: next_ql(&mut s, hidden_dim, hidden_dim, 0.15, 0.02)?,
+            norm1: next_ln(&mut s, hidden_dim),
+            mlp2: next_ql(&mut s, hidden_dim, hidden_dim, 0.15, 0.02)?,
+            norm2: next_ln(&mut s, hidden_dim),
+        });
+    }
+
+    let jk_dim = 3 * hidden_dim + SOLVENT_DIM;
+    let head_fc1 = next_ql(&mut s, hidden_dim, jk_dim, 0.2, 0.05)?;
+    let head_norm = next_ln(&mut s, hidden_dim);
+    let head_fc2 = next_ql(&mut s, 2, hidden_dim, 0.4, 0.8)?;
+
+    let (head_h1_fc1, head_h1_norm, head_h1_fc2) = if shared_dual_head {
+        (
+            Some(next_ql(&mut s, hidden_dim, jk_dim, 0.2, 0.05)?),
+            Some(next_ln(&mut s, hidden_dim)),
+            Some(next_ql(&mut s, 2, hidden_dim, 0.3, 0.5)?),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    let (xh_fc1, xh_norm, xh_fc2) = if has_xh_head {
+        let xh_d = hidden_dim / 2;
+        (
+            Some(next_ql(
+                &mut s,
+                xh_d,
+                hidden_dim + 19 + SOLVENT_DIM,
+                0.2,
+                0.05,
+            )?),
+            Some(next_ln(&mut s, xh_d)),
+            Some(next_ql(&mut s, 2, xh_d, 0.25, 0.2)?),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    Ok(NmrGnnV2Member {
+        hidden_dim,
+        edge_dim,
+        node_feat_dim: NODE_FEAT_DIM_V2,
+        edge_feat_dim: EDGE_FEAT_DIM_V2,
+        shared_dual_head,
+        has_xh_head,
+        node_enc,
+        node_norm,
+        edge_init,
+        edge_init_norm,
+        layers,
+        head_fc1,
+        head_norm,
+        head_fc2,
+        head_h1_fc1,
+        head_h1_norm,
+        head_h1_fc2,
+        xh_fc1,
+        xh_norm,
+        xh_fc2,
+    })
+}
+
+fn build_dummy_v2_bundle(shared: bool, trained: bool) -> NmrGnnBundle {
+    let v2 = if shared {
+        NmrGnnV2Bundle {
+            shared_dual_head: true,
+            c13: NmrGnnV2Ensemble {
+                hidden_dim: 48,
+                edge_dim: 24,
+                num_layers: 3,
+                node_feat_dim: NODE_FEAT_DIM_V2,
+                edge_feat_dim: EDGE_FEAT_DIM_V2,
+                shared_dual_head: true,
+                has_xh_head: true,
+                sigma_scale: 1.05,
+                sigma_scale_h1: 1.15,
+                members: (0..3)
+                    .map(|k| build_dummy_v2_member(48, 24, 3, true, true, 10 + k * 77).unwrap())
+                    .collect(),
+            },
+            h1: None,
+        }
+    } else {
+        NmrGnnV2Bundle {
+            shared_dual_head: false,
+            c13: NmrGnnV2Ensemble {
+                hidden_dim: 48,
+                edge_dim: 24,
+                num_layers: 3,
+                node_feat_dim: NODE_FEAT_DIM_V2,
+                edge_feat_dim: EDGE_FEAT_DIM_V2,
+                shared_dual_head: false,
+                has_xh_head: false,
+                sigma_scale: 1.05,
+                sigma_scale_h1: 1.0,
+                members: (0..3)
+                    .map(|k| build_dummy_v2_member(48, 24, 3, false, false, 20 + k * 77).unwrap())
+                    .collect(),
+            },
+            h1: Some(NmrGnnV2Ensemble {
+                hidden_dim: 40,
+                edge_dim: 20,
+                num_layers: 3,
+                node_feat_dim: NODE_FEAT_DIM_V2,
+                edge_feat_dim: EDGE_FEAT_DIM_V2,
+                shared_dual_head: false,
+                has_xh_head: true,
+                sigma_scale: 1.12,
+                sigma_scale_h1: 1.0,
+                members: (0..3)
+                    .map(|k| build_dummy_v2_member(40, 20, 3, false, true, 300 + k * 77).unwrap())
+                    .collect(),
+            }),
+        }
+    };
+    let meta = GnnBundleMetadata {
+        format: "FERRIC_NMRGNN_V2".to_string(),
+        created_utc: "2026-11-30T00:00:00Z".to_string(),
+        train_records: 100,
+        ..Default::default()
+    };
+    if trained {
+        NmrGnnBundle::new_v2_trained(v2, meta)
+    } else {
+        NmrGnnBundle::new_v2_untrained(v2, meta)
+    }
+}
+
+#[test]
+fn test_v2_codec_roundtrip_tamper_and_v1_backward_compat() {
+    // 1. Existing embedded V1 bundle still decodes cleanly via from_bytes.
+    let v1_bytes = include_bytes!("../data/nmr_gnn_v1.bin");
+    let v1_bundle = NmrGnnBundle::from_bytes(v1_bytes).expect("decode embedded V1 bundle");
+    assert_eq!(v1_bundle.version, FERRIC_NMRGNN_VERSION);
+    assert!(v1_bundle.weights_trained);
+    let asp = AnalytMol::from_smiles("CC(=O)Oc1ccccc1C(=O)O").unwrap();
+    assert_eq!(v1_bundle.predict_c13(&asp, Some("CDCl3")).unwrap().len(), 9);
+
+    // 2. Both shared_dual_head=true and shared_dual_head=false V2 roundtrips + SHA-256 tamper rejection.
+    for shared in [true, false] {
+        let bundle = build_dummy_v2_bundle(shared, true);
+        let bytes = bundle.to_bytes().expect("serialize V2");
+        assert_eq!(&bytes[0..8], FERRIC_NMRGNN_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            FERRIC_NMRGNN_VERSION_V2
+        );
+        let decoded = NmrGnnBundle::from_bytes(&bytes).expect("decode V2");
+        assert_eq!(bundle, decoded);
+
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(matches!(
+            NmrGnnBundle::from_bytes(&tampered),
+            Err(NmrGnnError::ChecksumMismatch { .. })
+        ));
+
+        let untrained = build_dummy_v2_bundle(shared, false);
+        let u_bytes = untrained.to_bytes().unwrap();
+        let u_dec = NmrGnnBundle::from_bytes(&u_bytes).unwrap();
+        assert_eq!(
+            u_dec.predict_c13(&asp, Some("CDCl3")),
+            Err(NmrGnnError::UntrainedWeights)
+        );
+        assert_eq!(
+            u_dec.predict_h1(&asp, Some("CDCl3")),
+            Err(NmrGnnError::UntrainedWeights)
+        );
+        assert_eq!(
+            u_dec
+                .predict_c13_with_options(&asp, Some("CDCl3"), true)
+                .unwrap()
+                .len(),
+            9
+        );
+    }
+}
+
+#[test]
+fn test_v2_50_permutation_invariance_and_chelate_semantics() {
+    // Verify V2 X-H sub-class and H-bond chelate semantic bits.
+    let sal = AnalytMol::from_smiles("Oc1ccccc1C=O").expect("salicylaldehyde");
+    let f_sal = extract_nmr_graph_features_v2(&sal, Some("CDCl3"));
+    let row_sal = |i: usize| &f_sal.x_node[i * NODE_FEAT_DIM_V2..(i + 1) * NODE_FEAT_DIM_V2];
+    // Atom 0: phenolic OH -> phenol Ar-OH [45]=1, 6-atom chelate [57]=1, conjugated 6-atom chelate [59]=1, O-acceptor [60]=1
+    assert_eq!(row_sal(0)[45], 1.0);
+    assert_eq!(row_sal(0)[57], 1.0);
+    assert_eq!(row_sal(0)[59], 1.0);
+    assert_eq!(row_sal(0)[60], 1.0);
+    // Atom 8: carbonyl O -> chelate acceptor [62]=1
+    assert_eq!(row_sal(8)[62], 1.0);
+
+    let asp = AnalytMol::from_smiles("CC(=O)Oc1ccccc1C(=O)O").expect("aspirin");
+    let f_asp = extract_nmr_graph_features_v2(&asp, Some("DMSO-d6"));
+    let row_asp = |i: usize| &f_asp.x_node[i * NODE_FEAT_DIM_V2..(i + 1) * NODE_FEAT_DIM_V2];
+    // Atom 12: -COOH OH -> -COOH [44]=1, 4-atom chelate [55]=1
+    assert_eq!(row_asp(12)[44], 1.0);
+    assert_eq!(row_asp(12)[55], 1.0);
+
+    let sulf = AnalytMol::from_smiles("NS(=O)(=O)c1ccc(N)cc1").expect("sulfanilamide");
+    let f_sulf = extract_nmr_graph_features_v2(&sulf, Some("DMSO-d6"));
+    let row_sulf = |i: usize| &f_sulf.x_node[i * NODE_FEAT_DIM_V2..(i + 1) * NODE_FEAT_DIM_V2];
+    // Atom 0: SO2NH2 -> [50]=1; Atom 8: aniline Ar-NH2 -> [51]=1 (atom 7 is ipso aromatic C)
+    assert_eq!(row_sulf(0)[50], 1.0);
+    assert_eq!(row_sulf(8)[51], 1.0);
+
+    // 50-permutation invariance across bridged polycycles + chelates + heteroaromatics
+    let bundle = build_dummy_v2_bundle(true, true);
+    let mols = [
+        ("salicylaldehyde", "Oc1ccccc1C=O"),
+        ("aspirin", "CC(=O)Oc1ccccc1C(=O)O"),
+        ("sulfanilamide", "NS(=O)(=O)c1ccc(N)cc1"),
+        ("indole", "c1ccc2[nH]ccc2c1"),
+        ("adamantane", "C1C2CC3CC1CC(C2)C3"),
+        ("cubane", "C12C3C4C1C5C4C3C25"),
+        ("quinuclidine", "C1CN2CCC1CC2"),
+        ("estrone", "Oc1ccc2c(c1)CCC1C2CCC2(C)C1CCC2=O"),
+        ("triptycene", "c1ccc2c(c1)C1c3ccccc3C2c2ccccc12"),
+    ];
+    for (name, smi) in mols {
+        let base = AnalytMol::from(&parse_smiles(smi).unwrap());
+        let f_base = try_extract_nmr_graph_features_v2(&base, Some("DMSO-d6")).unwrap();
+        let c13_base = bundle.predict_c13(&base, Some("DMSO-d6")).unwrap();
+        let h1_base = bundle.predict_h1(&base, Some("DMSO-d6")).unwrap();
+
+        let edge_map = |f: &nmr_core::octet_analyt::nmr_gnn::NmrGraphFeatures,
+                        inv_map: Option<&[usize]>| {
+            let mut map = std::collections::BTreeMap::new();
+            for (ei, &[u, v]) in f.edge_index.iter().enumerate() {
+                let mu = inv_map.map_or(u, |m| m[u]);
+                let mv = inv_map.map_or(v, |m| m[v]);
+                let attr = f.edge_attr[ei * EDGE_FEAT_DIM_V2..(ei + 1) * EDGE_FEAT_DIM_V2].to_vec();
+                map.insert((mu, mv), attr);
+            }
+            map
+        };
+        let base_edges = edge_map(&f_base, None);
+
+        for seed in 0..50u64 {
+            let (perm_mol, old_to_new) = permute_analyt_mol(&base, seed + 101);
+            let f_perm = try_extract_nmr_graph_features_v2(&perm_mol, Some("DMSO-d6")).unwrap();
+            let mut perm_heavy_to_base = vec![0usize; f_base.num_atoms];
+            for old_h in 0..f_base.num_atoms {
+                let new_mol_idx = old_to_new[f_base.from_mol[old_h]];
+                let new_h = f_perm.to_heavy[new_mol_idx].unwrap();
+                perm_heavy_to_base[new_h] = old_h;
+                let b_row =
+                    &f_base.x_node[old_h * NODE_FEAT_DIM_V2..(old_h + 1) * NODE_FEAT_DIM_V2];
+                let p_row =
+                    &f_perm.x_node[new_h * NODE_FEAT_DIM_V2..(new_h + 1) * NODE_FEAT_DIM_V2];
+                assert_eq!(b_row, p_row, "{name} seed={seed} V2 node {old_h} mismatch");
+            }
+            assert_eq!(
+                base_edges,
+                edge_map(&f_perm, Some(&perm_heavy_to_base)),
+                "{name} seed={seed} V2 edge mismatch"
+            );
+
+            let c13_perm = bundle.predict_c13(&perm_mol, Some("DMSO-d6")).unwrap();
+            for pb in &c13_base {
+                let target_idx = old_to_new[pb.mol_atom_idx];
+                let pp = c13_perm
+                    .iter()
+                    .find(|x| x.mol_atom_idx == target_idx)
+                    .unwrap();
+                assert!((pb.mu_ppm - pp.mu_ppm).abs() < 1e-4);
+            }
+            let h1_perm = bundle.predict_h1(&perm_mol, Some("DMSO-d6")).unwrap();
+            for pb in &h1_base {
+                let target_idx = old_to_new[pb.mol_atom_idx];
+                let pp = h1_perm
+                    .iter()
+                    .find(|x| x.mol_atom_idx == target_idx)
+                    .unwrap();
+                assert!((pb.mu_ppm - pp.mu_ppm).abs() < 1e-4);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_v2_latency_under_5ms_per_mol() {
+    // Construct a full-size K=4 shared dual-head V2 bundle (D=136, E=48, L=7) and verify < 5 ms/mol.
+    let v2 = NmrGnnV2Bundle {
+        shared_dual_head: true,
+        c13: NmrGnnV2Ensemble {
+            hidden_dim: 136,
+            edge_dim: 48,
+            num_layers: 7,
+            node_feat_dim: NODE_FEAT_DIM_V2,
+            edge_feat_dim: EDGE_FEAT_DIM_V2,
+            shared_dual_head: true,
+            has_xh_head: true,
+            sigma_scale: 1.0,
+            sigma_scale_h1: 1.0,
+            members: (0..4)
+                .map(|k| build_dummy_v2_member(136, 48, 7, true, true, 900 + k * 37).unwrap())
+                .collect(),
+        },
+        h1: None,
+    };
+    let bundle = NmrGnnBundle::new_v2_trained(v2, GnnBundleMetadata::default());
+    let bytes = bundle.to_bytes().unwrap();
+    assert!(
+        bytes.len() < 2_850_000,
+        "K=4 V2 bundle {} bytes exceeds 2.85 MB headroom",
+        bytes.len()
+    );
+
+    let mols = [
+        AnalytMol::from_smiles("CC(=O)Oc1ccccc1C(=O)O").unwrap(),
+        AnalytMol::from_smiles("Cn1cnc2c1c(=O)n(C)c(=O)n2C").unwrap(),
+        AnalytMol::from_smiles("CC(C)Cc1ccc(C(C)C(=O)O)cc1").unwrap(),
+        AnalytMol::from_smiles("Oc1ccc2c(c1)CCC1C2CCC2(C)C1CCC2=O").unwrap(),
+    ];
+    for mol in &mols {
+        let _ = bundle.predict_c13(mol, Some("CDCl3")).unwrap();
+    }
+    let mut feat_ns = 0u128;
+    let mut fwd_ns = 0u128;
+    let iters = 20usize;
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        for mol in &mols {
+            let tf = std::time::Instant::now();
+            let feat = try_extract_nmr_graph_features_v2(mol, Some("CDCl3")).unwrap();
+            feat_ns += tf.elapsed().as_nanos();
+            let tm = std::time::Instant::now();
+            let _ = bundle.forward_all_heavy_atoms(&feat, true, false).unwrap();
+            fwd_ns += tm.elapsed().as_nanos();
+        }
+    }
+    let denom = (iters * mols.len()) as f64;
+    let ms_per_mol = (t0.elapsed().as_secs_f64() * 1000.0) / denom;
+    let feat_ms = (feat_ns as f64 / 1e6) / denom;
+    let fwd_ms = (fwd_ns as f64 / 1e6) / denom;
+    eprintln!(
+        "V2 K=4 D=136 L=7 bundle={} bytes, total={ms_per_mol:.3} ms/mol (feat={feat_ms:.3}, fwd={fwd_ms:.3})",
+        bytes.len()
+    );
+    assert!(
+        ms_per_mol < 5.0,
+        "V2 inference latency {ms_per_mol:.3} ms/mol >= 5.0 ms/mol"
+    );
+}
+
+#[test]
+fn test_v2_analytical_forward_parity() {
+    // Compare Rust quantized V2 bundle against an independent f64 reference evaluation
+    // using `dequantize_weights()` and standard `f64::exp`/`ln` on salicylaldehyde (C + O-H).
+    let ref_linear = |ql: &QuantLinear, xs: &[Vec<f64>]| -> Vec<Vec<f64>> {
+        let w = ql.dequantize_weights();
+        xs.iter()
+            .map(|x| {
+                (0..ql.out_dim)
+                    .map(|r| {
+                        let mut acc = ql.bias[r] as f64;
+                        for c in 0..ql.in_dim {
+                            acc += (w[r * ql.in_dim + c] as f64) * x[c];
+                        }
+                        acc
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let ref_ln = |ln: &LayerNormParams, xs: &[Vec<f64>]| -> Vec<Vec<f64>> {
+        xs.iter()
+            .map(|x| {
+                let n = x.len() as f64;
+                let mean = x.iter().sum::<f64>() / n;
+                let var = x.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / n;
+                let inv_std = 1.0 / (var + 1e-5f64).sqrt();
+                (0..x.len())
+                    .map(|i| (x[i] - mean) * inv_std * (ln.gamma[i] as f64) + (ln.beta[i] as f64))
+                    .collect()
+            })
+            .collect()
+    };
+    let ref_silu = |v: f64| -> f64 { v / (1.0 + (-v).exp()) };
+    let ref_sig = |v: f64| -> f64 { 1.0 / (1.0 + (-v).exp()) };
+    let ref_member = |m: &NmrGnnV2Member,
+                      feat: &nmr_core::octet_analyt::nmr_gnn::NmrGraphFeatures,
+                      use_h1: bool|
+     -> Vec<(f64, f64)> {
+        let n = feat.num_atoms;
+        let ne = feat.num_edges;
+        let nf = m.node_feat_dim;
+        let ef = m.edge_feat_dim;
+        let x_in: Vec<Vec<f64>> = (0..n)
+            .map(|i| {
+                let mut row: Vec<f64> = feat.x_node[i * nf..(i + 1) * nf]
+                    .iter()
+                    .map(|&v| v as f64)
+                    .collect();
+                row.extend(feat.solvent_onehot.iter().map(|&v| v as f64));
+                row
+            })
+            .collect();
+        let mut h: Vec<Vec<f64>> = ref_ln(&m.node_norm, &ref_linear(&m.node_enc, &x_in))
+            .into_iter()
+            .map(|row| row.into_iter().map(ref_silu).collect())
+            .collect();
+        let h_0 = h.clone();
+        let mut h_2 = h.clone();
+        let e_in: Vec<Vec<f64>> = (0..ne)
+            .map(|ei| {
+                feat.edge_attr[ei * ef..(ei + 1) * ef]
+                    .iter()
+                    .map(|&v| v as f64)
+                    .collect()
+            })
+            .collect();
+        let mut e: Vec<Vec<f64>> = ref_ln(&m.edge_init_norm, &ref_linear(&m.edge_init, &e_in))
+            .into_iter()
+            .map(|row| row.into_iter().map(ref_silu).collect())
+            .collect();
+        let mut deg = vec![0.0f64; n];
+        for &[_, dst] in &feat.edge_index {
+            deg[dst] += 1.0;
+        }
+        let tap = if m.layers.len() >= 2 { 1 } else { 0 };
+        for (li, l) in m.layers.iter().enumerate() {
+            let eu = ref_linear(&l.edge_u, &h);
+            let ev = ref_linear(&l.edge_v, &h);
+            let ee = ref_linear(&l.edge_e, &e);
+            let e_pre: Vec<Vec<f64>> = (0..ne)
+                .map(|ei| {
+                    let [u, v] = feat.edge_index[ei];
+                    (0..m.edge_dim)
+                        .map(|k| eu[u][k] + ev[v][k] + ee[ei][k])
+                        .collect()
+                })
+                .collect();
+            let e_upd = ref_ln(&l.edge_norm, &e_pre);
+            for ei in 0..ne {
+                for k in 0..m.edge_dim {
+                    e[ei][k] += ref_silu(e_upd[ei][k]);
+                }
+            }
+            let gates = ref_linear(&l.gate_e, &e);
+            let msgs = ref_linear(&l.msg_e, &e);
+            let mut agg = vec![vec![0.0f64; m.hidden_dim]; n];
+            for ei in 0..ne {
+                let [u, v] = feat.edge_index[ei];
+                for c in 0..m.hidden_dim {
+                    agg[v][c] += ref_sig(gates[ei][c]) * ref_silu(h[u][c] + msgs[ei][c]);
+                }
+            }
+            let comb: Vec<Vec<f64>> = (0..n)
+                .map(|i| {
+                    let idg = 1.0 / deg[i].max(1.0);
+                    (0..m.hidden_dim)
+                        .map(|c| {
+                            (1.0 + l.eps as f64) * h[i][c]
+                                + agg[i][c]
+                                + (l.alpha_mean[c] as f64) * agg[i][c] * idg
+                        })
+                        .collect()
+                })
+                .collect();
+            let z1: Vec<Vec<f64>> = ref_ln(&l.norm1, &ref_linear(&l.mlp1, &comb))
+                .into_iter()
+                .map(|row| row.into_iter().map(ref_silu).collect())
+                .collect();
+            let z2 = ref_ln(&l.norm2, &ref_linear(&l.mlp2, &z1));
+            for i in 0..n {
+                for c in 0..m.hidden_dim {
+                    h[i][c] += z2[i][c];
+                }
+            }
+            if li == tap {
+                h_2 = h.clone();
+            }
+        }
+        let jk: Vec<Vec<f64>> = (0..n)
+            .map(|i| {
+                let mut row = Vec::new();
+                row.extend_from_slice(&h_0[i]);
+                row.extend_from_slice(&h_2[i]);
+                row.extend_from_slice(&h[i]);
+                row.extend(feat.solvent_onehot.iter().map(|&v| v as f64));
+                row
+            })
+            .collect();
+        let (fc1, hn, fc2) = if use_h1 && m.shared_dual_head {
+            (
+                m.head_h1_fc1.as_ref().unwrap(),
+                m.head_h1_norm.as_ref().unwrap(),
+                m.head_h1_fc2.as_ref().unwrap(),
+            )
+        } else {
+            (&m.head_fc1, &m.head_norm, &m.head_fc2)
+        };
+        let hh: Vec<Vec<f64>> = ref_ln(hn, &ref_linear(fc1, &jk))
+            .into_iter()
+            .map(|row| row.into_iter().map(ref_silu).collect())
+            .collect();
+        let mut out = ref_linear(fc2, &hh);
+        if m.has_xh_head && (!m.shared_dual_head || use_h1) {
+            let xh_in: Vec<Vec<f64>> = (0..n)
+                .map(|i| {
+                    let mut row = hh[i].clone();
+                    row.extend(
+                        feat.x_node[i * nf + 44..i * nf + 63]
+                            .iter()
+                            .map(|&v| v as f64),
+                    );
+                    row.extend(feat.solvent_onehot.iter().map(|&v| v as f64));
+                    row
+                })
+                .collect();
+            let xh_h: Vec<Vec<f64>> = ref_ln(
+                m.xh_norm.as_ref().unwrap(),
+                &ref_linear(m.xh_fc1.as_ref().unwrap(), &xh_in),
+            )
+            .into_iter()
+            .map(|row| row.into_iter().map(ref_silu).collect())
+            .collect();
+            let xh_d = ref_linear(m.xh_fc2.as_ref().unwrap(), &xh_h);
+            for i in 0..n {
+                if feat.x_node[i * nf] < 0.5 {
+                    out[i][0] += xh_d[i][0];
+                    out[i][1] += xh_d[i][1];
+                }
+            }
+        }
+        out.into_iter()
+            .map(|o| (o[0], (1.0 + o[1].exp()).ln() + 1e-3f64))
+            .collect()
+    };
+
+    let bundle = build_dummy_v2_bundle(true, true);
+    let sal = AnalytMol::from_smiles("Oc1ccccc1C=O").unwrap();
+    let feat = try_extract_nmr_graph_features_v2(&sal, Some("DMSO-d6")).unwrap();
+    let v2 = bundle.v2.as_ref().unwrap();
+    for (is_c13, use_h1, scale) in [
+        (true, false, v2.c13.sigma_scale as f64),
+        (false, true, v2.c13.sigma_scale_h1 as f64),
+    ] {
+        let rust_preds = bundle
+            .forward_all_heavy_atoms(&feat, is_c13, false)
+            .unwrap();
+        let ref_members: Vec<Vec<(f64, f64)>> = v2
+            .c13
+            .members
+            .iter()
+            .map(|m| ref_member(m, &feat, use_h1))
+            .collect();
+        let k = ref_members.len() as f64;
+        for (i, rp) in rust_preds.iter().enumerate() {
+            let mu_ref = ref_members.iter().map(|rm| rm[i].0).sum::<f64>() / k;
+            let alea = ref_members
+                .iter()
+                .map(|rm| (rm[i].1 * scale).powi(2))
+                .sum::<f64>()
+                / k;
+            let epi = ref_members
+                .iter()
+                .map(|rm| (rm[i].0 - mu_ref).powi(2))
+                .sum::<f64>()
+                / k;
+            let sd_ref = (alea + epi).sqrt();
+            assert!(
+                (rp.mu_ppm - mu_ref).abs() < 1e-4,
+                "atom {i} is_c13={is_c13} mu diff: {} vs {}",
+                rp.mu_ppm,
+                mu_ref
+            );
+            assert!(
+                (rp.sd_ppm - sd_ref).abs() < 1e-4,
+                "atom {i} is_c13={is_c13} sd diff: {} vs {}",
+                rp.sd_ppm,
+                sd_ref
+            );
+        }
+    }
 }
