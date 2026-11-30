@@ -20,8 +20,10 @@ use octet_analyt::mass_props::{
     FragmentationMode, MsIonKind,
 };
 use octet_analyt::nmr_predict::{
-    all_hose_codes, fnv1a_code_hash, perceive_topological_env, predict_nmr, NmrNucleus, NmrSignal,
-    OnmrShiftTable, OnmrTables, ShiftQuality, ShiftSource,
+    all_hose_codes, embedded_gnn_ensemble, embedded_hose_tables, fnv1a_code_hash,
+    parse_predictor_mode, perceive_topological_env, predict_nmr, predict_nmr_with_options,
+    NmrNucleus, NmrPredictOptions, NmrPredictorMode, NmrSignal, OnmrShiftTable, OnmrTables,
+    ShiftQuality, ShiftSource,
 };
 use octet_analyt::stoichiometry::{
     check_reaction_balance, format_stoich_amount, parse_stoich_amount, perceive_reaction_canvas,
@@ -717,10 +719,53 @@ fn test_nmr_shift_source_uncertainty_and_hose_vs_additivity() {
     assert_eq!(ShiftSource::Gnn.as_str(), "gnn");
     assert_eq!(ShiftSource::Additivity.as_str(), "additivity");
 
+    // Predictor mode parsing & defaults
+    assert_eq!(NmrPredictorMode::default(), NmrPredictorMode::Ensemble);
+    assert_eq!(NmrPredictorMode::Ensemble.as_str(), "ensemble");
+    assert_eq!(NmrPredictorMode::GnnOnly.as_str(), "gnn");
+    assert_eq!(NmrPredictorMode::HoseOnly.as_str(), "hose");
+    assert_eq!(NmrPredictorMode::Additivity.as_str(), "additivity");
+    assert_eq!(
+        "ensemble".parse::<NmrPredictorMode>().unwrap(),
+        NmrPredictorMode::Ensemble
+    );
+    assert_eq!(
+        parse_predictor_mode("gnn").unwrap(),
+        NmrPredictorMode::GnnOnly
+    );
+    assert_eq!(
+        "gnn-only".parse::<NmrPredictorMode>().unwrap(),
+        NmrPredictorMode::GnnOnly
+    );
+    assert_eq!(
+        parse_predictor_mode("hose").unwrap(),
+        NmrPredictorMode::HoseOnly
+    );
+    assert_eq!(
+        "hose-only".parse::<NmrPredictorMode>().unwrap(),
+        NmrPredictorMode::HoseOnly
+    );
+    assert_eq!(
+        "additivity".parse::<NmrPredictorMode>().unwrap(),
+        NmrPredictorMode::Additivity
+    );
+    assert!(parse_predictor_mode("invalid-mode").is_err());
+
+    // Embedded Option-1 artifacts decode cleanly
+    let emb_gnn = embedded_gnn_ensemble().expect("embedded GNN bundle must decode");
+    assert!(emb_gnn.weights_trained);
+    let emb_hose = embedded_hose_tables().expect("embedded ONMR v2 tables must decode");
+    assert!(emb_hose.solvent_c13.is_some());
+    assert!(emb_hose.solvent_h1.is_some());
+
     let etoh = AnalytMol::from_smiles("CCO").expect("valid ethanol SMILES");
 
-    // 1. Pure additivity fallback: honest uncertainty, sphere_level == 0, source == Additivity, quality == Rough
-    let c13_add = predict_nmr(&etoh, NmrNucleus::C13, Some("CDCl3"), None);
+    // 1. Pure additivity mode: honest uncertainty, sphere_level == 0, source == Additivity, quality == Rough
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        ..Default::default()
+    };
+    let c13_add = predict_nmr_with_options(&etoh, NmrNucleus::C13, Some("CDCl3"), &add_opts);
     for sig in &c13_add.signals {
         assert_eq!(sig.source, ShiftSource::Additivity);
         assert_eq!(sig.sphere_level, 0);
@@ -731,7 +776,7 @@ fn test_nmr_shift_source_uncertainty_and_hose_vs_additivity() {
         );
         assert_eq!(sig.quality(NmrNucleus::C13), ShiftQuality::Rough);
     }
-    let h1_add = predict_nmr(&etoh, NmrNucleus::H1, Some("CDCl3"), None);
+    let h1_add = predict_nmr_with_options(&etoh, NmrNucleus::H1, Some("CDCl3"), &add_opts);
     for sig in &h1_add.signals {
         assert_eq!(sig.source, ShiftSource::Additivity);
         assert_eq!(sig.sphere_level, 0);
@@ -754,7 +799,7 @@ fn test_nmr_shift_source_uncertainty_and_hose_vs_additivity() {
     assert!(c13_add.details_tsv().contains("additivity"));
     assert!(h1_add.details_tsv().contains("additivity"));
 
-    // 2. HOSE table hit at sphere >= 4 with tight sd_ppm -> ShiftSource::Hose and ShiftQuality::Good
+    // 2. HOSE-only mode at sphere >= 4 with tight sd_ppm -> ShiftSource::Hose and ShiftQuality::Good
     let env = perceive_topological_env(&etoh);
     let mut c13_entries: Vec<(u32, i16, u16, u16)> = Vec::new();
     let mut h1_entries: Vec<(u32, i16, u16, u16)> = Vec::new();
@@ -787,7 +832,12 @@ fn test_nmr_shift_source_uncertainty_and_hose_vs_additivity() {
         solvent_h1: None,
     };
 
-    let c13_hose = predict_nmr(&etoh, NmrNucleus::C13, Some("CDCl3"), Some(&tables));
+    let hose_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::HoseOnly,
+        custom_hose: Some(&tables),
+        custom_gnn: None,
+    };
+    let c13_hose = predict_nmr_with_options(&etoh, NmrNucleus::C13, Some("CDCl3"), &hose_opts);
     assert_eq!(c13_hose.signals.len(), 2);
     for sig in &c13_hose.signals {
         assert_eq!(sig.source, ShiftSource::Hose);
@@ -795,7 +845,7 @@ fn test_nmr_shift_source_uncertainty_and_hose_vs_additivity() {
         assert_eq!(sig.quality(NmrNucleus::C13), ShiftQuality::Good);
     }
 
-    let h1_hose = predict_nmr(&etoh, NmrNucleus::H1, Some("CDCl3"), Some(&tables));
+    let h1_hose = predict_nmr_with_options(&etoh, NmrNucleus::H1, Some("CDCl3"), &hose_opts);
     for sig in &h1_hose.signals {
         if sig.broad {
             // Labile OH wasn't in HOSE table -> honest Additivity fallback
@@ -807,6 +857,33 @@ fn test_nmr_shift_source_uncertainty_and_hose_vs_additivity() {
             assert_eq!(sig.sphere_level, 6);
             assert_eq!(sig.quality(NmrNucleus::H1), ShiftQuality::Good);
         }
+    }
+
+    // 3. GnnOnly mode -> ShiftSource::Gnn, sphere_level == 0
+    let gnn_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::GnnOnly,
+        ..Default::default()
+    };
+    let c13_gnn = predict_nmr_with_options(&etoh, NmrNucleus::C13, Some("CDCl3"), &gnn_opts);
+    assert_eq!(c13_gnn.signals.len(), 2);
+    for sig in &c13_gnn.signals {
+        assert_eq!(sig.source, ShiftSource::Gnn);
+        assert_eq!(sig.sphere_level, 0);
+        assert!(sig.sd_ppm.is_finite() && sig.sd_ppm > 0.0);
+    }
+
+    // 4. Default Ensemble mode with custom HOSE hit -> ShiftSource::Ensemble
+    let c13_ens = predict_nmr(&etoh, NmrNucleus::C13, Some("CDCl3"), Some(&tables));
+    for sig in &c13_ens.signals {
+        assert_eq!(sig.source, ShiftSource::Ensemble);
+        assert_eq!(sig.sphere_level, 6);
+    }
+    // Empty custom HOSE table in Ensemble mode -> pure ShiftSource::Gnn (no fusion)
+    let empty_tables = OnmrTables::default();
+    let c13_ens_no_hose = predict_nmr(&etoh, NmrNucleus::C13, Some("CDCl3"), Some(&empty_tables));
+    for sig in &c13_ens_no_hose.signals {
+        assert_eq!(sig.source, ShiftSource::Gnn);
+        assert_eq!(sig.sphere_level, 0);
     }
 }
 
@@ -1010,19 +1087,36 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
         },
     ];
 
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        ..Default::default()
+    };
+    let ens_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Ensemble,
+        ..Default::default()
+    };
+
+    let mut ens_c13_abs_errs = Vec::new();
+    let mut ens_h1_abs_errs = Vec::new();
+
     for c in cases {
         let mol = AnalytMol::from_smiles(c.smiles)
             .unwrap_or_else(|e| panic!("invalid SMILES for {}: {e}", c.name));
 
-        let c13 = predict_nmr(&mol, NmrNucleus::C13, Some(c.solvent), None);
+        // 1. Additivity mode regression
+        let c13_add = predict_nmr_with_options(&mol, NmrNucleus::C13, Some(c.solvent), &add_opts);
         assert_eq!(
-            c13.signals.len(),
+            c13_add.signals.len(),
             c.exp_c13_desc.len(),
-            "{} 13C signal count mismatch: {:?}",
+            "{} 13C additivity signal count mismatch: {:?}",
             c.name,
-            c13.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+            c13_add
+                .signals
+                .iter()
+                .map(|s| s.shift_ppm)
+                .collect::<Vec<_>>()
         );
-        for (sig, &exp) in c13.signals.iter().zip(c.exp_c13_desc.iter()) {
+        for (sig, &exp) in c13_add.signals.iter().zip(c.exp_c13_desc.iter()) {
             assert_eq!(sig.source, ShiftSource::Additivity, "{} 13C source", c.name);
             assert_eq!(sig.sphere_level, 0, "{} 13C sphere_level", c.name);
             assert!(
@@ -1034,26 +1128,33 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             let err = (sig.shift_ppm - exp).abs();
             assert!(
                 err <= c.max_c13_err,
-                "{} 13C shift {:.1} vs exp {:.1} (err {:.1} > {:.1}); pred={:?}",
+                "{} 13C additivity shift {:.1} vs exp {:.1} (err {:.1} > {:.1}); pred={:?}",
                 c.name,
                 sig.shift_ppm,
                 exp,
                 err,
                 c.max_c13_err,
-                c13.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+                c13_add
+                    .signals
+                    .iter()
+                    .map(|s| s.shift_ppm)
+                    .collect::<Vec<_>>()
             );
         }
 
-        let h1 = predict_nmr(&mol, NmrNucleus::H1, Some(c.solvent), None);
-        let nonlabile: Vec<_> = h1.signals.iter().filter(|s| !s.broad).collect();
+        let h1_add = predict_nmr_with_options(&mol, NmrNucleus::H1, Some(c.solvent), &add_opts);
+        let nonlabile_add: Vec<_> = h1_add.signals.iter().filter(|s| !s.broad).collect();
         assert_eq!(
-            nonlabile.len(),
+            nonlabile_add.len(),
             c.exp_h1_nonlabile_desc.len(),
-            "{} 1H non-labile signal count mismatch: {:?}",
+            "{} 1H additivity non-labile signal count mismatch: {:?}",
             c.name,
-            nonlabile.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+            nonlabile_add
+                .iter()
+                .map(|s| s.shift_ppm)
+                .collect::<Vec<_>>()
         );
-        for (sig, &exp) in nonlabile.iter().zip(c.exp_h1_nonlabile_desc.iter()) {
+        for (sig, &exp) in nonlabile_add.iter().zip(c.exp_h1_nonlabile_desc.iter()) {
             assert_eq!(sig.source, ShiftSource::Additivity, "{} 1H source", c.name);
             assert_eq!(sig.sphere_level, 0, "{} 1H sphere_level", c.name);
             assert!(
@@ -1065,14 +1166,420 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             let err = (sig.shift_ppm - exp).abs();
             assert!(
                 err <= c.max_h1_err,
-                "{} 1H shift {:.2} vs exp {:.2} (err {:.2} > {:.2}); pred={:?}",
+                "{} 1H additivity shift {:.2} vs exp {:.2} (err {:.2} > {:.2}); pred={:?}",
                 c.name,
                 sig.shift_ppm,
                 exp,
                 err,
                 c.max_h1_err,
-                nonlabile.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+                nonlabile_add
+                    .iter()
+                    .map(|s| s.shift_ppm)
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // 2. Ensemble mode regression
+        let c13_ens = predict_nmr_with_options(&mol, NmrNucleus::C13, Some(c.solvent), &ens_opts);
+        assert_eq!(
+            c13_ens.signals.len(),
+            c.exp_c13_desc.len(),
+            "{} 13C ensemble signal count mismatch",
+            c.name
+        );
+        for (sig, &exp) in c13_ens.signals.iter().zip(c.exp_c13_desc.iter()) {
+            assert!(
+                matches!(sig.source, ShiftSource::Ensemble | ShiftSource::Gnn),
+                "{} 13C ensemble expected Ensemble/Gnn, got {:?}",
+                c.name,
+                sig.source
+            );
+            assert!(
+                sig.sd_ppm.is_finite() && sig.sd_ppm >= 0.10 && sig.sd_ppm <= 10.0,
+                "{} 13C ensemble sd_ppm={} out of range",
+                c.name,
+                sig.sd_ppm
+            );
+            let err = (sig.shift_ppm - exp).abs();
+            ens_c13_abs_errs.push(err);
+            assert!(
+                err <= c.max_c13_err.max(5.5),
+                "{} 13C ensemble shift {:.1} vs exp {:.1} (err {:.1}); pred={:?}",
+                c.name,
+                sig.shift_ppm,
+                exp,
+                err,
+                c13_ens
+                    .signals
+                    .iter()
+                    .map(|s| s.shift_ppm)
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        let h1_ens = predict_nmr_with_options(&mol, NmrNucleus::H1, Some(c.solvent), &ens_opts);
+        let nonlabile_ens: Vec<_> = h1_ens.signals.iter().filter(|s| !s.broad).collect();
+        assert_eq!(
+            nonlabile_ens.len(),
+            c.exp_h1_nonlabile_desc.len(),
+            "{} 1H ensemble non-labile signal count mismatch",
+            c.name
+        );
+        for (sig, &exp) in nonlabile_ens.iter().zip(c.exp_h1_nonlabile_desc.iter()) {
+            assert!(
+                matches!(sig.source, ShiftSource::Ensemble | ShiftSource::Gnn),
+                "{} 1H ensemble expected Ensemble/Gnn, got {:?}",
+                c.name,
+                sig.source
+            );
+            assert!(
+                sig.sd_ppm.is_finite() && sig.sd_ppm >= 0.02 && sig.sd_ppm <= 2.5,
+                "{} 1H ensemble sd_ppm={} out of range",
+                c.name,
+                sig.sd_ppm
+            );
+            let err = (sig.shift_ppm - exp).abs();
+            ens_h1_abs_errs.push(err);
+            assert!(
+                err <= c.max_h1_err.max(0.60),
+                "{} 1H ensemble shift {:.2} vs exp {:.2} (err {:.2}); pred={:?}",
+                c.name,
+                sig.shift_ppm,
+                exp,
+                err,
+                nonlabile_ens
+                    .iter()
+                    .map(|s| s.shift_ppm)
+                    .collect::<Vec<_>>()
             );
         }
     }
+
+    let c13_mae = ens_c13_abs_errs.iter().sum::<f64>() / ens_c13_abs_errs.len() as f64;
+    let h1_mae = ens_h1_abs_errs.iter().sum::<f64>() / ens_h1_abs_errs.len() as f64;
+    assert!(
+        c13_mae <= 1.5,
+        "20-compound Ensemble 13C MAE {c13_mae:.3} > 1.50 ppm"
+    );
+    assert!(
+        h1_mae <= 0.15,
+        "20-compound Ensemble 1H MAE {h1_mae:.3} > 0.15 ppm"
+    );
+}
+
+#[test]
+fn test_nmr_solvent_canonicalization_hose_parity() {
+    // Build an ONMR v2 table keyed on canonical "CDCl3|..." and "DMSO-d6|..."
+    let etoh = AnalytMol::from_smiles("CCO").unwrap();
+    let env = perceive_topological_env(&etoh);
+    let codes0 = all_hose_codes(&env, 0);
+    let codes1 = all_hose_codes(&env, 1);
+
+    let mut main_c13 = [
+        (
+            fnv1a_code_hash(NmrNucleus::C13, codes0.last().unwrap()),
+            1800i16,
+            60u16,
+            20u16,
+        ),
+        (
+            fnv1a_code_hash(NmrNucleus::C13, codes1.last().unwrap()),
+            5800i16,
+            60u16,
+            20u16,
+        ),
+    ];
+    main_c13.sort_by_key(|e| e.0);
+
+    let mut solv_c13 = [
+        (
+            fnv1a_code_hash(
+                NmrNucleus::C13,
+                &format!("CDCl3|{}", codes0.last().unwrap()),
+            ),
+            1845i16,
+            50u16,
+            15u16,
+        ),
+        (
+            fnv1a_code_hash(
+                NmrNucleus::C13,
+                &format!("CDCl3|{}", codes1.last().unwrap()),
+            ),
+            5835i16,
+            50u16,
+            15u16,
+        ),
+        (
+            fnv1a_code_hash(
+                NmrNucleus::C13,
+                &format!("DMSO-d6|{}", codes0.last().unwrap()),
+            ),
+            1890i16,
+            50u16,
+            15u16,
+        ),
+        (
+            fnv1a_code_hash(
+                NmrNucleus::C13,
+                &format!("DMSO-d6|{}", codes1.last().unwrap()),
+            ),
+            5640i16,
+            50u16,
+            15u16,
+        ),
+    ];
+    solv_c13.sort_by_key(|e| e.0);
+
+    let tables = OnmrTables {
+        c13: OnmrShiftTable {
+            hashes: main_c13.iter().map(|e| e.0).collect(),
+            shifts_centi_ppm: main_c13.iter().map(|e| e.1).collect(),
+            sds_centi_ppm: main_c13.iter().map(|e| e.2).collect(),
+            counts: main_c13.iter().map(|e| e.3).collect(),
+        },
+        h1: OnmrShiftTable::default(),
+        solvent_c13: Some(OnmrShiftTable {
+            hashes: solv_c13.iter().map(|e| e.0).collect(),
+            shifts_centi_ppm: solv_c13.iter().map(|e| e.1).collect(),
+            sds_centi_ppm: solv_c13.iter().map(|e| e.2).collect(),
+            counts: solv_c13.iter().map(|e| e.3).collect(),
+        }),
+        solvent_h1: None,
+    };
+
+    for mode in [NmrPredictorMode::HoseOnly, NmrPredictorMode::Ensemble] {
+        let opts = NmrPredictOptions {
+            mode,
+            custom_hose: Some(&tables),
+            custom_gnn: None,
+        };
+        let p_ascii = predict_nmr_with_options(&etoh, NmrNucleus::C13, Some("CDCl3"), &opts);
+        let p_sub = predict_nmr_with_options(&etoh, NmrNucleus::C13, Some("CDCl₃"), &opts);
+        let p_name = predict_nmr_with_options(&etoh, NmrNucleus::C13, Some("chloroform"), &opts);
+        assert_eq!(p_ascii.signals.len(), 2);
+        for i in 0..2 {
+            assert_eq!(p_ascii.signals[i].shift_ppm, p_sub.signals[i].shift_ppm);
+            assert_eq!(p_ascii.signals[i].shift_ppm, p_name.signals[i].shift_ppm);
+            assert!((p_ascii.signals[i].sd_ppm - p_sub.signals[i].sd_ppm).abs() < 1e-12);
+            assert_eq!(p_ascii.signals[i].solvent.as_deref(), Some("CDCl3"));
+            assert_eq!(p_sub.signals[i].solvent.as_deref(), Some("CDCl3"));
+            assert_eq!(p_name.signals[i].solvent.as_deref(), Some("CDCl3"));
+        }
+
+        let p_dmso = predict_nmr_with_options(&etoh, NmrNucleus::C13, Some("DMSO"), &opts);
+        let p_dmso_d6 = predict_nmr_with_options(&etoh, NmrNucleus::C13, Some("DMSO-d6"), &opts);
+        for i in 0..2 {
+            assert_eq!(p_dmso.signals[i].shift_ppm, p_dmso_d6.signals[i].shift_ppm);
+            assert_eq!(p_dmso.signals[i].solvent.as_deref(), Some("DMSO-d6"));
+        }
+    }
+}
+
+#[test]
+fn test_nmr_metal_and_ood_bypass_and_disagreement_inflation() {
+    // 1. Ferrocene (Fe coordinated to two Cp rings) must bypass GNN cleanly in Ensemble & GnnOnly modes
+    let mut ferrocene = AnalytMol::new();
+    let fe = ferrocene.add_atom(AnalytAtom::new("Fe"));
+    let mut cp1 = Vec::new();
+    let mut cp2 = Vec::new();
+    for _ in 0..5 {
+        cp1.push(ferrocene.add_atom(AnalytAtom::new("C")));
+        cp2.push(ferrocene.add_atom(AnalytAtom::new("C")));
+    }
+    for k in 0..5 {
+        ferrocene.add_bond(AnalytBond::aromatic_bond(cp1[k], cp1[(k + 1) % 5], 1));
+        ferrocene.add_bond(AnalytBond::aromatic_bond(cp2[k], cp2[(k + 1) % 5], 1));
+        ferrocene.add_bond(AnalytBond::new(fe, cp1[k], 0));
+        ferrocene.add_bond(AnalytBond::new(fe, cp2[k], 0));
+    }
+
+    for mode in [NmrPredictorMode::Ensemble, NmrPredictorMode::GnnOnly] {
+        let opts = NmrPredictOptions {
+            mode,
+            custom_hose: Some(&OnmrTables::default()),
+            custom_gnn: None,
+        };
+        let c13 = predict_nmr_with_options(&ferrocene, NmrNucleus::C13, Some("CDCl3"), &opts);
+        let h1 = predict_nmr_with_options(&ferrocene, NmrNucleus::H1, Some("CDCl3"), &opts);
+        assert_eq!(c13.signals.len(), 1);
+        assert_eq!(h1.signals.len(), 1);
+        assert_eq!(c13.signals[0].source, ShiftSource::Additivity);
+        assert_eq!(h1.signals[0].source, ShiftSource::Additivity);
+        assert!(c13.signals[0].shift_ppm.is_finite() && c13.signals[0].sd_ppm > 0.0);
+        assert!(h1.signals[0].shift_ppm.is_finite() && h1.signals[0].sd_ppm > 0.0);
+    }
+
+    // 2. Disconnected salt [Na+].CC(=O)[O-]: organic acetate component still uses GNN/Ensemble cleanly
+    let na_oac = AnalytMol::from_smiles("[Na+].CC(=O)[O-]").unwrap();
+    let c13_salt = predict_nmr(&na_oac, NmrNucleus::C13, Some("D2O"), None);
+    assert_eq!(c13_salt.signals.len(), 2);
+    for sig in &c13_salt.signals {
+        assert!(matches!(
+            sig.source,
+            ShiftSource::Ensemble | ShiftSource::Gnn
+        ));
+    }
+
+    // 3. Disagreement variance inflation & L0..L3 / count < 2 gate in Ensemble mode
+    let etoh = AnalytMol::from_smiles("CCO").unwrap();
+    let env = perceive_topological_env(&etoh);
+    let c0_codes = all_hose_codes(&env, 0);
+    let c1_codes = all_hose_codes(&env, 1);
+
+    // Get pure GNN baseline shifts for ethanol
+    let gnn_pred = predict_nmr_with_options(
+        &etoh,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &NmrPredictOptions {
+            mode: NmrPredictorMode::GnnOnly,
+            ..Default::default()
+        },
+    );
+    let ch3_gnn = gnn_pred
+        .signals
+        .iter()
+        .find(|s| s.shift_ppm < 30.0)
+        .unwrap();
+    let ch2_gnn = gnn_pred
+        .signals
+        .iter()
+        .find(|s| s.shift_ppm > 40.0)
+        .unwrap();
+
+    let build_l6_tables = |ch3_centi: i16, ch2_centi: i16, count: u16| -> OnmrTables {
+        let mut entries = [
+            (
+                fnv1a_code_hash(NmrNucleus::C13, c0_codes.last().unwrap()),
+                ch3_centi,
+                80u16,
+                count,
+            ),
+            (
+                fnv1a_code_hash(NmrNucleus::C13, c1_codes.last().unwrap()),
+                ch2_centi,
+                80u16,
+                count,
+            ),
+        ];
+        entries.sort_by_key(|e| e.0);
+        OnmrTables {
+            c13: OnmrShiftTable {
+                hashes: entries.iter().map(|e| e.0).collect(),
+                shifts_centi_ppm: entries.iter().map(|e| e.1).collect(),
+                sds_centi_ppm: entries.iter().map(|e| e.2).collect(),
+                counts: entries.iter().map(|e| e.3).collect(),
+            },
+            h1: OnmrShiftTable::default(),
+            solvent_c13: None,
+            solvent_h1: None,
+        }
+    };
+
+    // Agreement case vs large disagreement case (+20 ppm) with identical raw SD & count
+    let t_agree = build_l6_tables(
+        (ch3_gnn.shift_ppm * 100.0).round() as i16,
+        (ch2_gnn.shift_ppm * 100.0).round() as i16,
+        50,
+    );
+    let t_disagree = build_l6_tables(
+        ((ch3_gnn.shift_ppm + 20.0) * 100.0).round() as i16,
+        ((ch2_gnn.shift_ppm + 20.0) * 100.0).round() as i16,
+        50,
+    );
+
+    let p_agree = predict_nmr(&etoh, NmrNucleus::C13, Some("CDCl3"), Some(&t_agree));
+    let p_disagree = predict_nmr(&etoh, NmrNucleus::C13, Some("CDCl3"), Some(&t_disagree));
+    for (s_ag, s_dis) in p_agree.signals.iter().zip(p_disagree.signals.iter()) {
+        assert_eq!(s_ag.source, ShiftSource::Ensemble);
+        assert_eq!(s_dis.source, ShiftSource::Ensemble);
+        assert!(
+            s_dis.sd_ppm > s_ag.sd_ppm + 3.0,
+            "Disagreement must inflate sd_ppm: agree={}, disagree={}",
+            s_ag.sd_ppm,
+            s_dis.sd_ppm
+        );
+    }
+
+    // Count < 2 must NOT fuse in Ensemble mode (stays ShiftSource::Gnn, sphere_level == 0)
+    let t_cnt1 = build_l6_tables(1800, 5800, 1);
+    let p_cnt1 = predict_nmr(&etoh, NmrNucleus::C13, Some("CDCl3"), Some(&t_cnt1));
+    for sig in &p_cnt1.signals {
+        assert_eq!(sig.source, ShiftSource::Gnn);
+        assert_eq!(sig.sphere_level, 0);
+    }
+
+    // Sphere level < 4 (L3) must NOT fuse in Ensemble mode, but MUST hit in HoseOnly mode
+    let mut l3_entries = [
+        (
+            fnv1a_code_hash(NmrNucleus::C13, &c0_codes[3]),
+            1800i16,
+            120u16,
+            25u16,
+        ),
+        (
+            fnv1a_code_hash(NmrNucleus::C13, &c1_codes[3]),
+            5800i16,
+            120u16,
+            25u16,
+        ),
+    ];
+    l3_entries.sort_by_key(|e| e.0);
+    let t_l3 = OnmrTables {
+        c13: OnmrShiftTable {
+            hashes: l3_entries.iter().map(|e| e.0).collect(),
+            shifts_centi_ppm: l3_entries.iter().map(|e| e.1).collect(),
+            sds_centi_ppm: l3_entries.iter().map(|e| e.2).collect(),
+            counts: l3_entries.iter().map(|e| e.3).collect(),
+        },
+        h1: OnmrShiftTable::default(),
+        solvent_c13: None,
+        solvent_h1: None,
+    };
+    let p_l3_ens = predict_nmr(&etoh, NmrNucleus::C13, Some("CDCl3"), Some(&t_l3));
+    for sig in &p_l3_ens.signals {
+        assert_eq!(sig.source, ShiftSource::Gnn);
+        assert_eq!(sig.sphere_level, 0);
+    }
+    let p_l3_hose = predict_nmr_with_options(
+        &etoh,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &NmrPredictOptions {
+            mode: NmrPredictorMode::HoseOnly,
+            custom_hose: Some(&t_l3),
+            custom_gnn: None,
+        },
+    );
+    for sig in &p_l3_hose.signals {
+        assert_eq!(sig.source, ShiftSource::Hose);
+        assert_eq!(sig.sphere_level, 3);
+    }
+
+    // 4. Equivalence-class averaging: benzene 6 equivalent CH atoms must NOT divide sd_ppm by sqrt(6)
+    let benzene = AnalytMol::from_smiles("c1ccccc1").unwrap();
+    let benz_gnn_raw = embedded_gnn_ensemble()
+        .unwrap()
+        .predict_c13(&benzene, Some("CDCl3"))
+        .unwrap();
+    let mean_atom_sd =
+        benz_gnn_raw.iter().map(|p| p.sd_ppm).sum::<f64>() / benz_gnn_raw.len() as f64;
+    let benz_pred = predict_nmr_with_options(
+        &benzene,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &NmrPredictOptions {
+            mode: NmrPredictorMode::GnnOnly,
+            ..Default::default()
+        },
+    );
+    assert_eq!(benz_pred.signals.len(), 1);
+    assert_eq!(benz_pred.signals[0].nuclei, 6);
+    assert!(
+        (benz_pred.signals[0].sd_ppm - mean_atom_sd).abs() < 1e-6,
+        "Equivalent atoms must average sd_ppm ({}) rather than dividing by sqrt(6) ({})",
+        mean_atom_sd,
+        benz_pred.signals[0].sd_ppm
+    );
 }

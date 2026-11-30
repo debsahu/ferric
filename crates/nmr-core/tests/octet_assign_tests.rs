@@ -972,3 +972,130 @@ fn p1_2_toluene_5h_composite_aromatic_multiplet_assigns_all_constituent_groups()
         "A 1H peak must not absorb a second 1H group"
     );
 }
+
+#[test]
+fn t24_4d_calibrated_sd_ppm_from_nmr_prediction_flows_into_cost_and_confidence() {
+    use nmr_core::octet_analyt::nmr_predict::{
+        predict_nmr, NmrNucleus, NmrPrediction, NmrSignal, ShiftSource,
+    };
+    use nmr_core::octet_analyt::AnalytMol;
+
+    // 1. Verify from_nmr_signal preserves calibrated sd_ppm, floors tiny positive values,
+    //    and defaults <= 0 / non-finite values cleanly.
+    let base_sig = NmrSignal {
+        atoms: vec![0],
+        shift_ppm: 58.3,
+        nuclei: 1,
+        couplings: vec![],
+        multiplet_lines: vec![],
+        broad: false,
+        sd_ppm: 0.90,
+        sphere_level: 6,
+        group_label: "CH2".to_string(),
+        hose_hash: String::new(),
+        hose_code: String::new(),
+        solvent: Some("CDCl3".to_string()),
+        source: ShiftSource::Ensemble,
+    };
+    let g_cal = PredictedGroup1D::from_nmr_signal(0, &base_sig, true);
+    assert!((g_cal.sd_ppm - 0.90).abs() < 1e-12);
+    assert_eq!(g_cal.label, "CH2");
+
+    let mut tiny_sig = base_sig.clone();
+    tiny_sig.sd_ppm = 0.05;
+    assert!((PredictedGroup1D::from_nmr_signal(0, &tiny_sig, true).sd_ppm - 0.50).abs() < 1e-12);
+    assert!((PredictedGroup1D::from_nmr_signal(0, &tiny_sig, false).sd_ppm - 0.06).abs() < 1e-12);
+
+    let mut bad_sig = base_sig.clone();
+    bad_sig.sd_ppm = f64::NAN;
+    assert!((PredictedGroup1D::from_nmr_signal(0, &bad_sig, true).sd_ppm - 4.0).abs() < 1e-12);
+    bad_sig.sd_ppm = 0.0;
+    assert!((PredictedGroup1D::from_nmr_signal(0, &bad_sig, false).sd_ppm - 0.40).abs() < 1e-12);
+
+    // 2. Verify tighter calibrated sd_ppm increases (delta / sigma)^2 shift cost for an off-center peak
+    //    instead of being flattened to 3.5 ppm (13C) or 0.35 ppm (1H).
+    let mut wide_sig = base_sig.clone();
+    wide_sig.sd_ppm = 3.6;
+    let tight_pred = NmrPrediction {
+        nucleus: NmrNucleus::C13,
+        signals: vec![base_sig],
+        solvent: "CDCl3".to_string(),
+    };
+    let wide_pred = NmrPrediction {
+        nucleus: NmrNucleus::C13,
+        signals: vec![wide_sig],
+        solvent: "CDCl3".to_string(),
+    };
+    let groups_tight = PredictedGroup1D::from_nmr_prediction(&tight_pred);
+    let groups_wide = PredictedGroup1D::from_nmr_prediction(&wide_pred);
+    let offset_peak = vec![ExperimentalPeak1D {
+        peak_idx: 0,
+        ppm: 59.8, // +1.5 ppm residual: 1.67 sigma under tight (0.9), 0.42 sigma under wide (3.6)
+        integral: None,
+        multiplicity: None,
+        couplings_hz: vec![],
+        intensity: 1.0,
+    }];
+    let res_tight = auto_assign_1d_to_structure(&groups_tight, &offset_peak, "13C", 100.6, "CDCl3");
+    let res_wide = auto_assign_1d_to_structure(&groups_wide, &offset_peak, "13C", 100.6, "CDCl3");
+    assert!(
+        res_tight.assignments[0].cost > res_wide.assignments[0].cost + 2.0,
+        "Tight calibrated sd_ppm must yield strictly higher z^2 cost: tight={}, wide={}",
+        res_tight.assignments[0].cost,
+        res_wide.assignments[0].cost
+    );
+    assert!(
+        res_tight.assignments[0].confidence < res_wide.assignments[0].confidence,
+        "Higher shift residual z^2 must yield lower confidence: tight={}, wide={}",
+        res_tight.assignments[0].confidence,
+        res_wide.assignments[0].confidence
+    );
+
+    // 3. End-to-end ethyl acetate 13C assignment directly from embedded Ensemble `NmrPrediction`
+    let etoac = AnalytMol::from_smiles("CC(=O)OCC").unwrap();
+    let c13_pred = predict_nmr(&etoac, NmrNucleus::C13, Some("CDCl3"), None);
+    let groups = PredictedGroup1D::from_nmr_prediction(&c13_pred);
+    assert_eq!(groups.len(), 4);
+    let exp_c13 = vec![
+        ExperimentalPeak1D {
+            peak_idx: 0,
+            ppm: 14.2,
+            integral: None,
+            multiplicity: None,
+            couplings_hz: vec![],
+            intensity: 1.0,
+        },
+        ExperimentalPeak1D {
+            peak_idx: 1,
+            ppm: 21.0,
+            integral: None,
+            multiplicity: None,
+            couplings_hz: vec![],
+            intensity: 1.0,
+        },
+        ExperimentalPeak1D {
+            peak_idx: 2,
+            ppm: 60.4,
+            integral: None,
+            multiplicity: None,
+            couplings_hz: vec![],
+            intensity: 1.0,
+        },
+        ExperimentalPeak1D {
+            peak_idx: 3,
+            ppm: 171.1,
+            integral: None,
+            multiplicity: None,
+            couplings_hz: vec![],
+            intensity: 0.5,
+        },
+    ];
+    let assign_res = auto_assign_1d_to_structure(&groups, &exp_c13, "13C", 100.6, "CDCl3");
+    assert_eq!(assign_res.matched_count, 4);
+    assert!(assign_res.rmsd_ppm < 2.0);
+    // Signals are sorted downfield->upfield (C=O, OCH2, Ac CH3, Et CH3) -> peaks 3, 2, 1, 0
+    assert_eq!(assign_res.assignments[0].peak_idx, Some(3));
+    assert_eq!(assign_res.assignments[1].peak_idx, Some(2));
+    assert_eq!(assign_res.assignments[2].peak_idx, Some(1));
+    assert_eq!(assign_res.assignments[3].peak_idx, Some(0));
+}

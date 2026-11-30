@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::csp::hungarian_min_cost_assignment;
+use crate::octet_analyt::nmr_predict::{NmrNucleus, NmrPrediction, NmrSignal};
 use crate::octet_render::{SceneSpectrum1D, SpectrumSignal1D};
 
 /// Ratio of `¹³C` to `¹H` nuclear gyromagnetic ratios (`γ_13C / γ_1H ≈ 0.25145`).
@@ -181,6 +182,50 @@ impl PredictedGroup1D {
             couplings_hz: deduplicate_couplings_hz(&sig.couplings_hz),
         }
     }
+
+    /// Construct a predicted group from an [`NmrSignal`], preserving its calibrated `sd_ppm`
+    /// (floored at `0.50` ppm for `13C` / `0.06` ppm for `1H`, or defaulted to `4.0` / `0.40` ppm
+    /// when `<= 0` or non-finite).
+    pub fn from_nmr_signal(group_idx: usize, sig: &NmrSignal, is_c13: bool) -> Self {
+        let trimmed_label = sig.group_label.trim();
+        let label =
+            if !trimmed_label.is_empty() && !is_bare_nuclei_count_label(trimmed_label, is_c13) {
+                trimmed_label.to_string()
+            } else {
+                format_atom_group_label(&sig.atoms, group_idx, is_c13)
+            };
+        let min_sd = if is_c13 { 0.50 } else { 0.06 };
+        let default_sd = if is_c13 { 4.0 } else { 0.40 };
+        let sd_ppm = if sig.sd_ppm.is_finite() && sig.sd_ppm > 0.0 {
+            sig.sd_ppm.max(min_sd)
+        } else {
+            default_sd
+        };
+        let couplings_hz =
+            deduplicate_couplings_hz(&sig.couplings.iter().map(|c| c.j_hz).collect::<Vec<f64>>());
+        Self {
+            group_idx,
+            atom_indices: sig.atoms.clone(),
+            label,
+            shift_ppm: sig.shift_ppm,
+            sd_ppm,
+            expected_integral: (sig.nuclei.max(1)) as f64,
+            multiplicity: sig.multiplicity(),
+            couplings_hz,
+        }
+    }
+
+    /// Convert an [`NmrPrediction`] into [`PredictedGroup1D`] records with calibrated `sd_ppm`,
+    /// excluding any non-finite (`NaN` / `±∞`) shifts cleanly.
+    pub fn from_nmr_prediction(pred: &NmrPrediction) -> Vec<Self> {
+        let is_c13 = pred.nucleus == NmrNucleus::C13;
+        pred.signals
+            .iter()
+            .filter(|s| s.shift_ppm.is_finite())
+            .enumerate()
+            .map(|(i, s)| Self::from_nmr_signal(i, s, is_c13))
+            .collect()
+    }
 }
 
 /// Assignment pairing one predicted structure group with an optional experimental peak.
@@ -277,6 +322,7 @@ impl AutoAssign1DResult {
 struct AssignWeights {
     is_c13: bool,
     sigma_floor_ppm: f64,
+    default_sigma_ppm: f64,
     weight_shift: f64,
     weight_integral: f64,
     weight_multiplicity: f64,
@@ -289,7 +335,8 @@ impl AssignWeights {
         if is_c13 {
             Self {
                 is_c13: true,
-                sigma_floor_ppm: 3.5,
+                sigma_floor_ppm: 0.50,
+                default_sigma_ppm: 3.5,
                 weight_shift: 1.0,
                 weight_integral: 0.05,
                 weight_multiplicity: 0.0,
@@ -298,12 +345,21 @@ impl AssignWeights {
         } else {
             Self {
                 is_c13: false,
-                sigma_floor_ppm: 0.35,
+                sigma_floor_ppm: 0.06,
+                default_sigma_ppm: 0.35,
                 weight_shift: 1.0,
                 weight_integral: 0.65,
                 weight_multiplicity: 0.55,
                 unassigned_cost: 9.0,
             }
+        }
+    }
+
+    fn effective_sigma(self, group: &PredictedGroup1D) -> f64 {
+        if group.sd_ppm.is_finite() && group.sd_ppm > 0.0 {
+            group.sd_ppm.max(self.sigma_floor_ppm)
+        } else {
+            self.default_sigma_ppm
         }
     }
 }
@@ -643,11 +699,7 @@ fn pairwise_cost(
     }
     let pred_ppm = group.shift_ppm;
     let obs_ppm = peak.ppm;
-    let sigma = if group.sd_ppm.is_finite() && group.sd_ppm > 0.0 {
-        group.sd_ppm.max(weights.sigma_floor_ppm)
-    } else {
-        weights.sigma_floor_ppm
-    };
+    let sigma = weights.effective_sigma(group);
 
     let z_shift = (obs_ppm - pred_ppm).abs() / sigma;
     let c_shift = weights.weight_shift * z_shift * z_shift;
@@ -909,11 +961,7 @@ pub fn auto_assign_1d_to_structure_with_locks(
                     continue;
                 }
                 let g_int = g.expected_integral.max(0.5);
-                let sigma = if g.sd_ppm.is_finite() && g.sd_ppm > 0.0 {
-                    g.sd_ppm.max(weights.sigma_floor_ppm)
-                } else {
-                    weights.sigma_floor_ppm
-                };
+                let sigma = weights.effective_sigma(g);
 
                 // Eligible to join a composite multiplet if currently unassigned, OR if forced in
                 // Pass 1 onto a severely under-integrated peak (e.g. a tiny residual solvent peak).
@@ -1016,11 +1064,7 @@ pub fn auto_assign_1d_to_structure_with_locks(
                     continue;
                 }
                 let g = &predicted[row];
-                let sigma = if g.sd_ppm.is_finite() && g.sd_ppm > 0.0 {
-                    g.sd_ppm.max(weights.sigma_floor_ppm)
-                } else {
-                    weights.sigma_floor_ppm
-                };
+                let sigma = weights.effective_sigma(g);
                 let z_shift = (pk.ppm - g.shift_ppm).abs() / sigma;
                 let c_shift = weights.weight_shift * z_shift * z_shift;
                 let c_mult = composite_mult_cost(g, pk);
