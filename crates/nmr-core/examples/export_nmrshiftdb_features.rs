@@ -9,8 +9,9 @@
 //! - Jonas, E.; Kuhn, S. *J. Cheminform.* **2019**, 11, 50 & Hu, W. et al. *ICLR* **2020** (GINE).
 
 use nmr_core::octet_analyt::nmr_gnn::{
-    solvent_name_from_index, solvent_to_index, try_extract_nmr_graph_features, NmrGnnBundle,
-    NmrGraphFeatures, EDGE_FEAT_DIM, NODE_FEAT_DIM, SOLVENT_DIM, SOLVENT_NAMES,
+    count_p1_6_ring_feature_diffs, solvent_name_from_index, solvent_to_index,
+    try_extract_nmr_graph_features, NmrGnnBundle, NmrGraphFeatures, EDGE_FEAT_DIM, NODE_FEAT_DIM,
+    SOLVENT_DIM, SOLVENT_NAMES,
 };
 use nmr_core::octet_analyt::nmr_predict::{
     all_hose_codes, fnv1a_code_hash, perceive_topological_env, NmrNucleus, OnmrShiftTable,
@@ -39,6 +40,53 @@ const CALC_PROP_KEYS: [&str; 6] = [
     "geombasisset",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetAgg {
+    Mean,
+    Median,
+}
+
+impl TargetAgg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Mean => "mean",
+            Self::Median => "median",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mean" => Ok(Self::Mean),
+            "median" => Ok(Self::Median),
+            other => Err(format!(
+                "Invalid --target-agg '{other}': expected 'mean' or 'median'"
+            )),
+        }
+    }
+
+    fn aggregate(self, vals: &[f64]) -> f64 {
+        if vals.is_empty() {
+            return 0.0;
+        }
+        match self {
+            Self::Mean => vals.iter().sum::<f64>() / vals.len() as f64,
+            Self::Median => {
+                let mut sorted: Vec<f64> = vals.iter().copied().filter(|v| v.is_finite()).collect();
+                if sorted.is_empty() {
+                    return 0.0;
+                }
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                let mid = sorted.len() / 2;
+                if sorted.len() % 2 == 1 {
+                    sorted[mid]
+                } else {
+                    0.5 * (sorted[mid - 1] + sorted[mid])
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct FilterAuditStats {
     total_sdf_records: usize,
@@ -49,6 +97,7 @@ struct FilterAuditStats {
     skipped_disconnected: usize,
     skipped_size_out_of_range: usize,
     spectra_total_seen: usize,
+    spectra_accepted: usize,
     spectra_rejected_calculated: usize,
     spectra_rejected_invalid_solvent: usize,
     spectra_rejected_no_assigned_shifts: usize,
@@ -58,6 +107,8 @@ struct FilterAuditStats {
     exported_h1_atoms: usize,
     total_nodes: usize,
     total_edges: usize,
+    ring_features_changed_p1_6: usize,
+    ring_atoms_changed_p1_6: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,7 +120,30 @@ struct ExportMeta {
     x_node_dtype: String,
     edge_index_dtype: String,
     edge_attr_dtype: String,
+    target_agg: String,
     stats: FilterAuditStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RawH1Reading {
+    heavy_idx: usize,
+    element: String,
+    total_h: u8,
+    shift_ppm: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RawSpectrumDumpEntry {
+    mol_id: String,
+    spectrum_id: String,
+    raw_spec_idx: usize,
+    inchikey14: String,
+    scaffold_key: String,
+    solvent_idx: usize,
+    solvent_name: String,
+    raw_solvent: Option<String>,
+    c13_readings: Vec<(usize, f64)>,
+    h1_readings: Vec<RawH1Reading>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,7 +185,8 @@ fn print_usage() {
     eprintln!(
         "Usage:\n\
          1) Export features from NMRShiftDB2 SDF:\n\
-            export_nmrshiftdb_features --sdf <path.sd> --out-dir <dir> [--limit <N>]\n\
+            export_nmrshiftdb_features --sdf <path.sd> --out-dir <dir> [--limit <N>] \\\n\
+              [--target-agg mean|median] [--dump-raw-spectra <path.jsonl|.tsv>] [--compare-ring-fix]\n\
          2) Build strictly train-only ONMR v2 HOSE tables:\n\
             export_nmrshiftdb_features --build-hose (--features-dir <dir> | --sdf <path.sd>) \\\n\
               --split-json <train_keys.json> --out-onmr <full.onmr> --out-pruned-onmr <pruned.onmr>\n\
@@ -145,6 +220,9 @@ fn run() -> Result<(), String> {
     let mut out_preds: Option<PathBuf> = None;
     let mut limit: Option<usize> = None;
     let mut build_hose = false;
+    let mut target_agg = TargetAgg::Mean;
+    let mut dump_raw_spectra: Option<PathBuf> = None;
+    let mut compare_ring_fix = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -207,6 +285,22 @@ fn run() -> Result<(), String> {
             "--build-hose" => {
                 build_hose = true;
             }
+            "--target-agg" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--target-agg requires 'mean' or 'median'")?;
+                target_agg = TargetAgg::parse(raw)?;
+            }
+            "--dump-raw-spectra" => {
+                i += 1;
+                dump_raw_spectra = Some(PathBuf::from(
+                    args.get(i).ok_or("--dump-raw-spectra requires a path")?,
+                ));
+            }
+            "--compare-ring-fix" => {
+                compare_ring_fix = true;
+            }
             other => return Err(format!("Unknown argument: {other}")),
         }
         i += 1;
@@ -234,14 +328,28 @@ fn run() -> Result<(), String> {
 
     let sdf = sdf_path.ok_or("Missing --sdf <path>")?;
     let out = out_dir.ok_or("Missing --out-dir <dir>")?;
-    run_export_sdf(&sdf, &out, limit)
+    run_export_sdf(
+        &sdf,
+        &out,
+        limit,
+        target_agg,
+        dump_raw_spectra.as_deref(),
+        compare_ring_fix,
+    )
 }
 
 // ============================================================================
 // Mode 1: Export SDF -> Binary Graph Tensors + JSONL Metadata + HOSE Hashes
 // ============================================================================
 
-fn run_export_sdf(sdf_path: &Path, out_dir: &Path, limit: Option<usize>) -> Result<(), String> {
+fn run_export_sdf(
+    sdf_path: &Path,
+    out_dir: &Path,
+    limit: Option<usize>,
+    target_agg: TargetAgg,
+    dump_raw_spectra: Option<&Path>,
+    compare_ring_fix: bool,
+) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
 
     let mut x_node_w = BufWriter::new(
@@ -261,53 +369,140 @@ fn run_export_sdf(sdf_path: &Path, out_dir: &Path, limit: Option<usize>) -> Resu
             .map_err(|e| format!("create records.jsonl failed: {e}"))?,
     );
 
+    let is_tsv_raw = dump_raw_spectra
+        .and_then(|p| p.extension().and_then(|s| s.to_str()))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tsv"));
+    let mut raw_w: Option<BufWriter<File>> = match dump_raw_spectra {
+        Some(raw_path) => {
+            if let Some(parent) = raw_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+            }
+            let mut w = BufWriter::new(
+                File::create(raw_path)
+                    .map_err(|e| format!("create {} failed: {e}", raw_path.display()))?,
+            );
+            if is_tsv_raw {
+                writeln!(
+                    w,
+                    "mol_id\tspectrum_id\traw_spec_idx\tinchikey14\tsolvent_idx\tsolvent_name\traw_solvent\tnucleus\theavy_idx\telement\ttotal_h\tshift_ppm"
+                )
+                .map_err(|e| format!("write raw spectra TSV header failed: {e}"))?;
+            }
+            Some(w)
+        }
+        None => None,
+    };
+
     let mut stats = FilterAuditStats::default();
     let mut unique_ik14: HashSet<String> = HashSet::new();
 
-    process_sdf_stream(sdf_path, limit, &mut stats, |rec, st| {
-        unique_ik14.insert(rec.inchikey14.clone());
-        let mut out_rec = rec.exported;
-        out_rec.node_offset = st.total_nodes;
-        out_rec.edge_offset = st.total_edges;
+    process_sdf_stream(
+        sdf_path,
+        limit,
+        target_agg,
+        compare_ring_fix,
+        &mut stats,
+        |rec, raw_specs, st| {
+            if let Some(ref mut rw) = raw_w {
+                for raw in raw_specs {
+                    if is_tsv_raw {
+                        let raw_solv_cell = raw
+                            .raw_solvent
+                            .as_deref()
+                            .unwrap_or("")
+                            .replace(['\t', '\n', '\r'], " ");
+                        for &(hi, sh) in &raw.c13_readings {
+                            writeln!(
+                                rw,
+                                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t13C\t{}\tC\t0\t{:.4}",
+                                raw.mol_id,
+                                raw.spectrum_id,
+                                raw.raw_spec_idx,
+                                raw.inchikey14,
+                                raw.solvent_idx,
+                                raw.solvent_name,
+                                raw_solv_cell,
+                                hi,
+                                sh
+                            )
+                            .map_err(|e| format!("write raw spectra TSV failed: {e}"))?;
+                        }
+                        for hr in &raw.h1_readings {
+                            writeln!(
+                                rw,
+                                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t1H\t{}\t{}\t{}\t{:.4}",
+                                raw.mol_id,
+                                raw.spectrum_id,
+                                raw.raw_spec_idx,
+                                raw.inchikey14,
+                                raw.solvent_idx,
+                                raw.solvent_name,
+                                raw_solv_cell,
+                                hr.heavy_idx,
+                                hr.element,
+                                hr.total_h,
+                                hr.shift_ppm
+                            )
+                            .map_err(|e| format!("write raw spectra TSV failed: {e}"))?;
+                        }
+                    } else {
+                        serde_json::to_writer(&mut *rw, &raw)
+                            .map_err(|e| format!("write raw spectra JSONL failed: {e}"))?;
+                        rw.write_all(b"\n")
+                            .map_err(|e| format!("write raw spectra newline failed: {e}"))?;
+                    }
+                }
+            }
 
-        for &v in &rec.features.x_node {
-            x_node_w
-                .write_all(&v.to_le_bytes())
-                .map_err(|e| format!("write x_node.bin failed: {e}"))?;
-        }
-        for &[s, d] in &rec.features.edge_index {
-            edge_index_w
-                .write_all(&(s as i32).to_le_bytes())
-                .map_err(|e| format!("write edge_index.bin failed: {e}"))?;
-            edge_index_w
-                .write_all(&(d as i32).to_le_bytes())
-                .map_err(|e| format!("write edge_index.bin failed: {e}"))?;
-        }
-        for &v in &rec.features.edge_attr {
-            edge_attr_w
-                .write_all(&v.to_le_bytes())
-                .map_err(|e| format!("write edge_attr.bin failed: {e}"))?;
-        }
+            unique_ik14.insert(rec.inchikey14.clone());
+            let mut out_rec = rec.exported;
+            out_rec.node_offset = st.total_nodes;
+            out_rec.edge_offset = st.total_edges;
 
-        serde_json::to_writer(&mut records_w, &out_rec)
-            .map_err(|e| format!("write records.jsonl failed: {e}"))?;
-        records_w
-            .write_all(b"\n")
-            .map_err(|e| format!("write records.jsonl newline failed: {e}"))?;
+            for &v in &rec.features.x_node {
+                x_node_w
+                    .write_all(&v.to_le_bytes())
+                    .map_err(|e| format!("write x_node.bin failed: {e}"))?;
+            }
+            for &[s, d] in &rec.features.edge_index {
+                edge_index_w
+                    .write_all(&(s as i32).to_le_bytes())
+                    .map_err(|e| format!("write edge_index.bin failed: {e}"))?;
+                edge_index_w
+                    .write_all(&(d as i32).to_le_bytes())
+                    .map_err(|e| format!("write edge_index.bin failed: {e}"))?;
+            }
+            for &v in &rec.features.edge_attr {
+                edge_attr_w
+                    .write_all(&v.to_le_bytes())
+                    .map_err(|e| format!("write edge_attr.bin failed: {e}"))?;
+            }
 
-        st.total_nodes += out_rec.n_heavy;
-        st.total_edges += out_rec.n_edges;
-        st.exported_c13_atoms += out_rec.c13_targets.len();
-        st.exported_h1_atoms += out_rec.h1_targets.len();
-        st.exported_records += 1;
-        Ok(())
-    })?;
+            serde_json::to_writer(&mut records_w, &out_rec)
+                .map_err(|e| format!("write records.jsonl failed: {e}"))?;
+            records_w
+                .write_all(b"\n")
+                .map_err(|e| format!("write records.jsonl newline failed: {e}"))?;
+
+            st.total_nodes += out_rec.n_heavy;
+            st.total_edges += out_rec.n_edges;
+            st.exported_c13_atoms += out_rec.c13_targets.len();
+            st.exported_h1_atoms += out_rec.h1_targets.len();
+            st.exported_records += 1;
+            Ok(())
+        },
+    )?;
 
     stats.exported_unique_inchikey14 = unique_ik14.len();
     x_node_w.flush().map_err(|e| e.to_string())?;
     edge_index_w.flush().map_err(|e| e.to_string())?;
     edge_attr_w.flush().map_err(|e| e.to_string())?;
     records_w.flush().map_err(|e| e.to_string())?;
+    if let Some(ref mut rw) = raw_w {
+        rw.flush().map_err(|e| e.to_string())?;
+    }
 
     let meta = ExportMeta {
         node_feat_dim: NODE_FEAT_DIM,
@@ -317,6 +512,7 @@ fn run_export_sdf(sdf_path: &Path, out_dir: &Path, limit: Option<usize>) -> Resu
         x_node_dtype: "float32".to_string(),
         edge_index_dtype: "int32".to_string(),
         edge_attr_dtype: "float32".to_string(),
+        target_agg: target_agg.as_str().to_string(),
         stats: stats.clone(),
     };
     let meta_json =
@@ -325,11 +521,13 @@ fn run_export_sdf(sdf_path: &Path, out_dir: &Path, limit: Option<usize>) -> Resu
         .map_err(|e| format!("write meta.json failed: {e}"))?;
 
     println!(
-        "Exported {} records ({} unique InChIKey-14, {} 13C atoms, {} 1H atoms) to {}",
+        "Exported {} solvent-grouped records (from {} accepted spectra, {} unique InChIKey-14, {} 13C atoms, {} 1H atoms, agg={}) to {}",
         stats.exported_records,
+        stats.spectra_accepted,
         stats.exported_unique_inchikey14,
         stats.exported_c13_atoms,
         stats.exported_h1_atoms,
+        target_agg.as_str(),
         out_dir.display()
     );
     println!(
@@ -343,6 +541,13 @@ fn run_export_sdf(sdf_path: &Path, out_dir: &Path, limit: Option<usize>) -> Resu
         stats.spectra_rejected_invalid_solvent,
         stats.spectra_rejected_no_assigned_shifts
     );
+    if compare_ring_fix {
+        println!(
+            "P1-6 ring fix diff: {} solvent-grouped records ({} heavy atoms) changed vs legacy heavy_sssr_rings",
+            stats.ring_features_changed_p1_6,
+            stats.ring_atoms_changed_p1_6
+        );
+    }
     Ok(())
 }
 
@@ -352,30 +557,32 @@ fn run_export_sdf(sdf_path: &Path, out_dir: &Path, limit: Option<usize>) -> Resu
 
 #[derive(Default)]
 struct HoseAccum {
-    sum: f64,
-    sum_sq: f64,
     count: u32,
+    mean: f64,
+    m2: f64,
 }
 
 impl HoseAccum {
     fn add(&mut self, shift: f64) {
-        self.sum += shift;
-        self.sum_sq += shift * shift;
         self.count = self.count.saturating_add(1);
+        let delta = shift - self.mean;
+        self.mean += delta / (self.count as f64);
+        let delta2 = shift - self.mean;
+        self.m2 += delta * delta2;
     }
 
     fn into_entry(self, default_sd: f64) -> Option<(i16, u16, u16)> {
         if self.count == 0 {
             return None;
         }
-        let n = self.count as f64;
-        let mean = self.sum / n;
+        let mean = self.mean;
         let mean_centi = (mean * 100.0).round();
         if mean_centi < i16::MIN as f64 || mean_centi > i16::MAX as f64 {
             return None;
         }
         let sd = if self.count >= 2 {
-            let var = ((self.sum_sq / n) - mean * mean).max(0.0);
+            // Sample variance (Bessel correction n - 1) per P2-14.
+            let var = (self.m2 / ((self.count - 1) as f64)).max(0.0);
             var.sqrt().max(0.05)
         } else {
             default_sd
@@ -579,10 +786,17 @@ fn run_build_hose(
         }
     } else if let Some(sdf) = sdf_path {
         let mut stats = FilterAuditStats::default();
-        process_sdf_stream(sdf, limit, &mut stats, |rec, _| {
-            ingest_record(&rec.exported);
-            Ok(())
-        })?;
+        process_sdf_stream(
+            sdf,
+            limit,
+            TargetAgg::Mean,
+            false,
+            &mut stats,
+            |rec, _, _| {
+                ingest_record(&rec.exported);
+                Ok(())
+            },
+        )?;
     } else {
         return Err("--build-hose requires either --features-dir or --sdf".to_string());
     }
@@ -768,24 +982,27 @@ struct ProcessedRecord {
 fn process_sdf_stream<F>(
     sdf_path: &Path,
     limit: Option<usize>,
+    target_agg: TargetAgg,
+    compare_ring_fix: bool,
     stats: &mut FilterAuditStats,
     mut on_record: F,
 ) -> Result<(), String>
 where
-    F: FnMut(ProcessedRecord, &mut FilterAuditStats) -> Result<(), String>,
+    F: FnMut(ProcessedRecord, &[RawSpectrumDumpEntry], &mut FilterAuditStats) -> Result<(), String>,
 {
     let file =
         File::open(sdf_path).map_err(|e| format!("failed to open {}: {e}", sdf_path.display()))?;
     let mut reader = BufReader::new(file);
     let mut raw_block = String::new();
-    let mut line = String::new();
+    let mut byte_line = Vec::new();
 
     loop {
-        line.clear();
+        byte_line.clear();
         let n_read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("SDF read_line failed: {e}"))?;
+            .read_until(b'\n', &mut byte_line)
+            .map_err(|e| format!("SDF read_until failed: {e}"))?;
         let at_eof = n_read == 0;
+        let line = String::from_utf8_lossy(&byte_line);
         let is_delim = !at_eof && line.trim() == "$$$$";
 
         if is_delim || at_eof {
@@ -798,9 +1015,12 @@ where
                 match read_sdf(&sdf_input) {
                     Ok(mut parsed) if !parsed.is_empty() => {
                         let rec = parsed.remove(0);
-                        let processed = process_single_sdf_record(&rec, stats);
-                        for item in processed {
-                            on_record(item, stats)?;
+                        let (processed, raw_specs) =
+                            process_single_sdf_record(&rec, target_agg, compare_ring_fix, stats);
+                        for (idx, item) in processed.into_iter().enumerate() {
+                            let specs_slice: &[RawSpectrumDumpEntry] =
+                                if idx == 0 { &raw_specs } else { &[] };
+                            on_record(item, specs_slice, stats)?;
                         }
                     }
                     Ok(_) | Err(_) => {
@@ -902,16 +1122,18 @@ fn classify_nmr_solvent(raw: Option<&str>) -> (usize, &'static str) {
 
 fn process_single_sdf_record(
     rec: &SdfRecord,
+    target_agg: TargetAgg,
+    compare_ring_fix: bool,
     stats: &mut FilterAuditStats,
-) -> Vec<ProcessedRecord> {
+) -> (Vec<ProcessedRecord>, Vec<RawSpectrumDumpEntry>) {
     let mol_raw = &rec.molecule;
     if mol_raw.atoms.iter().any(|a| a.superatom_label.is_some()) {
         stats.skipped_superatoms += 1;
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     if mol_raw.atoms.iter().any(|a| a.radical != Radical::None) {
         stats.skipped_radicals += 1;
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     // Check elements before building AnalytMol.
@@ -923,7 +1145,7 @@ fn process_single_sdf_record(
         };
         if z == 0 || is_metal_element(&a.symbol) {
             stats.skipped_unsupported_element += 1;
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
     }
 
@@ -932,13 +1154,13 @@ fn process_single_sdf_record(
         Ok(f) => f,
         Err(_) => {
             stats.skipped_size_out_of_range += 1;
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
     };
 
     if features_base.num_atoms < MIN_HEAVY_ATOMS || features_base.num_atoms > MAX_HEAVY_ATOMS {
         stats.skipped_size_out_of_range += 1;
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     // Check elements on heavy graph and connectivity (reject salts / disconnected fragments).
@@ -950,29 +1172,34 @@ fn process_single_sdf_record(
             )
         {
             stats.skipped_unsupported_element += 1;
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
     }
     if !is_connected_heavy_graph(features_base.num_atoms, &features_base.edge_index)
         || !is_connected_full_mol(&analyt)
     {
         stats.skipped_disconnected += 1;
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     // Check calculated spectrum indices across all forbidden calculated metadata fields.
     let mut all_calc = false;
     let mut calc_spec_indices: HashSet<usize> = HashSet::new();
     for (k, v) in &rec.properties {
-        let base_key = k
-            .trim()
-            .trim_end_matches(|c: char| c.is_ascii_digit() || c.is_ascii_whitespace())
-            .to_ascii_lowercase();
+        let kt = k.trim();
+        let base_slice =
+            kt.trim_end_matches(|c: char| c.is_ascii_digit() || c.is_ascii_whitespace());
+        let base_key = base_slice.to_ascii_lowercase();
         if CALC_PROP_KEYS.contains(&base_key.as_str()) {
+            let key_spec_idx = kt[base_slice.len()..].trim().parse::<usize>().ok();
             let (unindexed, indexed) = parse_indexed_property(v);
             if indexed.is_empty() {
                 if unindexed.is_some() {
-                    all_calc = true;
+                    if let Some(si) = key_spec_idx {
+                        calc_spec_indices.insert(si);
+                    } else {
+                        all_calc = true;
+                    }
                 }
             } else {
                 for &spec_idx in indexed.keys() {
@@ -1028,6 +1255,23 @@ fn process_single_sdf_record(
 
     stats.spectra_total_seen += seen_spec_indices.len();
 
+    let mol_id = rec
+        .properties
+        .get("nmrshiftdb2 ID")
+        .or_else(|| rec.properties.get("ID"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if mol_raw.name.trim().is_empty() {
+                format!("rec_{}", stats.total_sdf_records)
+            } else {
+                mol_raw.name.trim().to_string()
+            }
+        });
+
+    let inchikey14 = extract_inchikey14(rec);
+    let scaffold_key = compute_murcko_scaffold_key(&features_base);
+
     // Group accepted experimental spectra by solvent_idx so 13C and 1H measured in the same
     // solvent share one graph entry while distinct solvents remain separate conditioned records.
     struct SolvBucket {
@@ -1035,6 +1279,7 @@ fn process_single_sdf_record(
         h1_accum: BTreeMap<usize, Vec<f64>>,
     }
     let mut by_solvent: BTreeMap<usize, SolvBucket> = BTreeMap::new();
+    let mut raw_dumps: Vec<RawSpectrumDumpEntry> = Vec::new();
 
     for spec_idx in seen_spec_indices {
         if all_calc || calc_spec_indices.contains(&spec_idx) {
@@ -1049,7 +1294,7 @@ fn process_single_sdf_record(
             } else {
                 None
             });
-        let (solv_idx, _) = classify_nmr_solvent(solv_str);
+        let (solv_idx, solv_name) = classify_nmr_solvent(solv_str);
 
         let c13_list = c13_spectra.get(&spec_idx);
         let h1_list = h1_spectra.get(&spec_idx);
@@ -1057,6 +1302,33 @@ fn process_single_sdf_record(
             stats.spectra_rejected_no_assigned_shifts += 1;
             continue;
         }
+
+        stats.spectra_accepted += 1;
+        let c13_readings = c13_list.cloned().unwrap_or_default();
+        let h1_readings: Vec<RawH1Reading> = h1_list
+            .map(|list| {
+                list.iter()
+                    .map(|&(hi, sh)| RawH1Reading {
+                        heavy_idx: hi,
+                        element: features_base.heavy_elements[hi].clone(),
+                        total_h: features_base.heavy_total_h[hi],
+                        shift_ppm: sh,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        raw_dumps.push(RawSpectrumDumpEntry {
+            mol_id: mol_id.clone(),
+            spectrum_id: format!("{mol_id}_s{solv_idx}"),
+            raw_spec_idx: spec_idx,
+            inchikey14: inchikey14.clone(),
+            scaffold_key: scaffold_key.clone(),
+            solvent_idx: solv_idx,
+            solvent_name: solv_name.to_string(),
+            raw_solvent: solv_str.map(|s| s.to_string()),
+            c13_readings,
+            h1_readings,
+        });
 
         let bucket = by_solvent.entry(solv_idx).or_insert_with(|| SolvBucket {
             c13_accum: BTreeMap::new(),
@@ -1075,25 +1347,15 @@ fn process_single_sdf_record(
     }
 
     if by_solvent.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
-    let mol_id = rec
-        .properties
-        .get("nmrshiftdb2 ID")
-        .or_else(|| rec.properties.get("ID"))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if mol_raw.name.trim().is_empty() {
-                format!("rec_{}", stats.total_sdf_records)
-            } else {
-                mol_raw.name.trim().to_string()
-            }
-        });
+    let ring_diff_atoms = if compare_ring_fix {
+        count_p1_6_ring_feature_diffs(&analyt)
+    } else {
+        0
+    };
 
-    let inchikey14 = extract_inchikey14(rec);
-    let scaffold_key = compute_murcko_scaffold_key(&features_base);
     let env = perceive_topological_env(&analyt);
 
     // Precompute HOSE 6-sphere codes for each heavy atom once per molecule.
@@ -1112,16 +1374,21 @@ fn process_single_sdf_record(
         let c13_targets: Vec<(usize, f64)> = bucket
             .c13_accum
             .into_iter()
-            .map(|(hi, vals)| (hi, vals.iter().sum::<f64>() / vals.len() as f64))
+            .map(|(hi, vals)| (hi, target_agg.aggregate(&vals)))
             .collect();
         let h1_targets: Vec<(usize, f64)> = bucket
             .h1_accum
             .into_iter()
-            .map(|(hi, vals)| (hi, vals.iter().sum::<f64>() / vals.len() as f64))
+            .map(|(hi, vals)| (hi, target_agg.aggregate(&vals)))
             .collect();
 
         if c13_targets.is_empty() && h1_targets.is_empty() {
             continue;
+        }
+
+        if ring_diff_atoms > 0 {
+            stats.ring_features_changed_p1_6 += 1;
+            stats.ring_atoms_changed_p1_6 += ring_diff_atoms;
         }
 
         let mut c13_hose_hashes = Vec::with_capacity(c13_targets.len());
@@ -1166,7 +1433,7 @@ fn process_single_sdf_record(
         });
     }
 
-    out
+    (out, raw_dumps)
 }
 
 fn build_atom_hose_entry(

@@ -7,6 +7,11 @@ use nmr_core::octet_analyt::nmr_gnn::{
     SOLVENT_DIM,
 };
 use nmr_core::octet_analyt::{AnalytAtom, AnalytBond, AnalytMol, BondStereoTag};
+use nmr_core::octet_mol::{
+    clean_2d, parse_inchi, parse_smiles, read_mol, write_inchi, write_mol_v2000, Molecule,
+};
+use nmr_core::octet_render::RenderScene;
+use nmr_core::torsion_db::sha256_hex;
 
 fn deterministic_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -457,4 +462,445 @@ fn test_solvent_conditioning_and_feature_semantics() {
         (0..f_ecis.num_edges).any(|e| f_ecis.edge_attr[e * EDGE_FEAT_DIM + 13] > 0.5),
         "explicit BondStereoTag::Cis must set edge feature [13]"
     );
+}
+
+#[test]
+fn test_p1_5_ez_stereo_across_smiles_mol_inchi_and_scene_paths() {
+    let extract_ez_counts = |amol: &AnalytMol| -> (usize, usize) {
+        let f = extract_nmr_graph_features(amol, Some("CDCl3"));
+        let e_cnt = (0..f.num_edges)
+            .filter(|&e| f.edge_attr[e * EDGE_FEAT_DIM + 12] > 0.5)
+            .count();
+        let z_cnt = (0..f.num_edges)
+            .filter(|&e| f.edge_attr[e * EDGE_FEAT_DIM + 13] > 0.5)
+            .count();
+        (e_cnt, z_cnt)
+    };
+
+    // Disubstituted 2-butene: (E) vs (Z)
+    for (smi, expect_e, expect_z) in [("C/C=C/C", 2, 0), ("C/C=C\\C", 0, 2)] {
+        let omol = parse_smiles(smi).expect("parse_smiles");
+        let a_from_omol = AnalytMol::from(&omol);
+        let a_direct = AnalytMol::from_smiles(smi).expect("AnalytMol::from_smiles");
+        assert_eq!(
+            extract_ez_counts(&a_from_omol),
+            (expect_e, expect_z),
+            "{smi}"
+        );
+        assert_eq!(extract_ez_counts(&a_direct), (expect_e, expect_z), "{smi}");
+
+        let mut omol_2d = omol.clone();
+        clean_2d(&mut omol_2d);
+        assert_eq!(
+            extract_ez_counts(&AnalytMol::from(&omol_2d)),
+            (expect_e, expect_z),
+            "clean_2d {smi}"
+        );
+
+        let scene = RenderScene::from(&omol_2d);
+        let from_scene = Molecule::from(&scene);
+        assert_eq!(
+            extract_ez_counts(&AnalytMol::from(&from_scene)),
+            (expect_e, expect_z),
+            "RenderScene roundtrip {smi}"
+        );
+
+        let mol_block = write_mol_v2000(&omol_2d).expect("write_mol_v2000");
+        let from_mol = read_mol(&mol_block).expect("read_mol");
+        assert_eq!(
+            extract_ez_counts(&AnalytMol::from(&from_mol)),
+            (expect_e, expect_z),
+            "MolFile roundtrip {smi}"
+        );
+
+        let inchi = write_inchi(&omol);
+        let from_inchi = parse_inchi(&inchi).expect("parse_inchi");
+        assert_eq!(
+            extract_ez_counts(&AnalytMol::from(&from_inchi)),
+            (expect_e, expect_z),
+            "InChI roundtrip {smi} -> {inchi}"
+        );
+    }
+
+    // Methyl angelate (Z) written in two different SMILES reference-atom orders:
+    // previously failed P1-5 because `C/C(C(=O)OC)=C/C` had DoubleBondGeometry::Trans
+    // relative to methyl reference atoms despite being CIP (Z)!
+    let bundle = build_dummy_bundle(true);
+    let angelate_spellings = ["C/C(C(=O)OC)=C/C", "COC(=O)/C(C)=C\\C", "C/C=C(/C)C(=O)OC"];
+    let mut angelate_preds = Vec::new();
+    for smi in angelate_spellings {
+        let omol = parse_smiles(smi).expect(smi);
+        let amol = AnalytMol::from(&omol);
+        assert_eq!(
+            extract_ez_counts(&amol),
+            (0, 2),
+            "methyl angelate {smi} must have CIP (Z) edge feature [13]"
+        );
+
+        let mut omol_2d = omol.clone();
+        clean_2d(&mut omol_2d);
+        assert_eq!(extract_ez_counts(&AnalytMol::from(&omol_2d)), (0, 2));
+
+        let scene = RenderScene::from(&omol_2d);
+        assert_eq!(
+            extract_ez_counts(&AnalytMol::from(&Molecule::from(&scene))),
+            (0, 2)
+        );
+
+        let inchi = write_inchi(&omol);
+        let from_inchi = parse_inchi(&inchi).expect("parse_inchi angelate");
+        assert_eq!(extract_ez_counts(&AnalytMol::from(&from_inchi)), (0, 2));
+
+        assert_eq!(
+            extract_ez_counts(&AnalytMol::from_smiles(smi).unwrap()),
+            (0, 2)
+        );
+
+        let mut c13 = bundle.predict_c13(&amol, Some("CDCl3")).unwrap();
+        c13.sort_by(|a, b| a.mu_ppm.total_cmp(&b.mu_ppm));
+        angelate_preds.push(c13.into_iter().map(|p| p.mu_ppm).collect::<Vec<_>>());
+    }
+    for (a, b) in angelate_preds[0].iter().zip(angelate_preds[1].iter()) {
+        assert!(
+            (a - b).abs() < 1e-4,
+            "methyl angelate spellings diverged: {a} vs {b}"
+        );
+    }
+    for (a, b) in angelate_preds[0].iter().zip(angelate_preds[2].iter()) {
+        assert!(
+            (a - b).abs() < 1e-4,
+            "methyl angelate spellings diverged (0 vs 2): {a} vs {b}"
+        );
+    }
+
+    // Methyl tiglate (E) in two SMILES spellings + tetrasubstituted alkene (E) vs (Z)
+    for smi in ["C/C=C(\\C)C(=O)OC", "COC(=O)/C(C)=C/C"] {
+        let omol = parse_smiles(smi).expect(smi);
+        let amol = AnalytMol::from(&omol);
+        assert_eq!(
+            extract_ez_counts(&amol),
+            (2, 0),
+            "methyl tiglate {smi} must have CIP (E) edge feature [12]"
+        );
+        let inchi = write_inchi(&omol);
+        let from_inchi = parse_inchi(&inchi).expect("parse_inchi tiglate");
+        assert_eq!(extract_ez_counts(&AnalytMol::from(&from_inchi)), (2, 0));
+    }
+
+    for (smi, expect) in [
+        ("Br/C(Cl)=C(/F)I", (0, 2)),  // I > F, Br > Cl: Z
+        ("Br/C(Cl)=C(\\F)I", (2, 0)), // I > F, Br > Cl: E
+    ] {
+        let omol = parse_smiles(smi).expect(smi);
+        assert_eq!(extract_ez_counts(&AnalytMol::from(&omol)), expect, "{smi}");
+    }
+}
+
+fn permute_analyt_mol(base: &AnalytMol, seed: u64) -> (AnalytMol, Vec<usize>) {
+    let n = base.atoms.len();
+    let mut perm: Vec<usize> = (0..n).collect();
+    let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
+    for i in (1..n).rev() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let j = (s as usize) % (i + 1);
+        perm.swap(i, j);
+    }
+
+    let mut old_to_new = vec![0usize; n];
+    let mut out = AnalytMol::new();
+    for (new_i, &old_i) in perm.iter().enumerate() {
+        old_to_new[old_i] = new_i;
+        let mut a = base.atoms[old_i].clone();
+        a.smiles_neighbor_order.clear();
+        out.add_atom(a);
+    }
+
+    let m = base.bonds.len();
+    let mut bond_perm: Vec<usize> = (0..m).collect();
+    for i in (1..m).rev() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let j = (s as usize) % (i + 1);
+        bond_perm.swap(i, j);
+    }
+    for &bi in &bond_perm {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let flip = (s & 1) == 1;
+        let mut b = base.bonds[bi].clone();
+        let (na, nb) = (old_to_new[b.a], old_to_new[b.b]);
+        if flip {
+            b.a = nb;
+            b.b = na;
+            b.stereo = match b.stereo {
+                BondStereoTag::Slash => BondStereoTag::Backslash,
+                BondStereoTag::Backslash => BondStereoTag::Slash,
+                other => other,
+            };
+        } else {
+            b.a = na;
+            b.b = nb;
+        }
+        out.add_bond(b);
+    }
+
+    (out, old_to_new)
+}
+
+#[test]
+fn test_p1_6_50_permutation_invariance_bridged_cage_fused_polycycles() {
+    let bundle = build_dummy_bundle(true);
+    let polycycles = [
+        ("adamantane", "C1C2CC3CC1CC(C2)C3"),
+        ("norbornane", "C1CC2CCC1C2"),
+        ("cubane", "C12C3C4C1C5C4C3C25"),
+        ("bullvalene", "C1=CC2C3C2C=CC1C=C3"),
+        ("quinuclidine", "C1CN2CCC1CC2"),
+        ("dabco", "C1CN2CCN1CC2"),
+        ("bicyclo222octane", "C1CC2CCC1CC2"),
+        ("steroid_estrone", "Oc1ccc2c(c1)CCC1C2CCC2(C)C1CCC2=O"),
+        ("triptycene", "c1ccc2c(c1)C1c3ccccc3C2c2ccccc12"),
+    ];
+
+    for (name, smi) in polycycles {
+        let omol = parse_smiles(smi).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let base = AnalytMol::from(&omol);
+        let feat_base = extract_nmr_graph_features(&base, Some("CDCl3"));
+        let pred_base = bundle.predict_c13(&base, Some("CDCl3")).unwrap();
+
+        let edge_map = |f: &nmr_core::octet_analyt::nmr_gnn::NmrGraphFeatures,
+                        inv_map: Option<&[usize]>| {
+            let mut map = std::collections::BTreeMap::new();
+            for (ei, &[u, v]) in f.edge_index.iter().enumerate() {
+                let mu = inv_map.map_or(u, |m| m[u]);
+                let mv = inv_map.map_or(v, |m| m[v]);
+                let attr = f.edge_attr[ei * EDGE_FEAT_DIM..(ei + 1) * EDGE_FEAT_DIM].to_vec();
+                map.insert((mu, mv), attr);
+            }
+            map
+        };
+        let base_edges = edge_map(&feat_base, None);
+
+        for seed in 0..50u64 {
+            let (perm_mol, old_to_new) = permute_analyt_mol(&base, seed + 1);
+            let feat_perm = extract_nmr_graph_features(&perm_mol, Some("CDCl3"));
+            assert_eq!(
+                feat_base.num_atoms, feat_perm.num_atoms,
+                "{name} seed={seed}"
+            );
+            assert_eq!(
+                feat_base.num_edges, feat_perm.num_edges,
+                "{name} seed={seed}"
+            );
+
+            let mut perm_heavy_to_base = vec![0usize; feat_base.num_atoms];
+            for old_h in 0..feat_base.num_atoms {
+                let new_mol_idx = old_to_new[feat_base.from_mol[old_h]];
+                let new_h = feat_perm.to_heavy[new_mol_idx].unwrap();
+                perm_heavy_to_base[new_h] = old_h;
+
+                let base_row =
+                    &feat_base.x_node[old_h * NODE_FEAT_DIM..(old_h + 1) * NODE_FEAT_DIM];
+                let perm_row =
+                    &feat_perm.x_node[new_h * NODE_FEAT_DIM..(new_h + 1) * NODE_FEAT_DIM];
+                assert_eq!(
+                    base_row, perm_row,
+                    "{name} seed={seed} node {old_h} feature mismatch"
+                );
+            }
+
+            let perm_edges = edge_map(&feat_perm, Some(&perm_heavy_to_base));
+            assert_eq!(
+                base_edges, perm_edges,
+                "{name} seed={seed} edge_attr mismatch"
+            );
+
+            let pred_perm = bundle.predict_c13(&perm_mol, Some("CDCl3")).unwrap();
+            for pb in &pred_base {
+                let target_mol_idx = old_to_new[pb.mol_atom_idx];
+                let pp = pred_perm
+                    .iter()
+                    .find(|x| x.mol_atom_idx == target_mol_idx)
+                    .unwrap();
+                assert!(
+                    (pb.mu_ppm - pp.mu_ppm).abs() < 1e-4,
+                    "{name} seed={seed} pred diff: {} vs {}",
+                    pb.mu_ppm,
+                    pp.mu_ppm
+                );
+            }
+        }
+    }
+
+    // Two distinct SMILES spellings of quinuclidine (reproduced in Round-1 P1-6) must agree!
+    let q1 = AnalytMol::from(&parse_smiles("C1CN2CCC1CC2").unwrap());
+    let q2 = AnalytMol::from(&parse_smiles("N12CCC(CC1)CC2").unwrap());
+    let mut p1: Vec<f64> = bundle
+        .predict_h1(&q1, Some("CDCl3"))
+        .unwrap()
+        .into_iter()
+        .map(|p| p.mu_ppm)
+        .collect();
+    let mut p2: Vec<f64> = bundle
+        .predict_h1(&q2, Some("CDCl3"))
+        .unwrap()
+        .into_iter()
+        .map(|p| p.mu_ppm)
+        .collect();
+    p1.sort_by(|a, b| a.total_cmp(b));
+    p2.sort_by(|a, b| a.total_cmp(b));
+    assert_eq!(p1.len(), p2.len());
+    for (a, b) in p1.iter().zip(p2.iter()) {
+        assert!((a - b).abs() < 1e-4, "quinuclidine 1H mismatch: {a} vs {b}");
+    }
+}
+
+#[test]
+fn test_p2_10_solvent_normalization_chlorobenzene_mixtures_and_bmrb() {
+    // Canonical classes 0..=5
+    assert_eq!(solvent_to_index(Some("CDCl3")), 0);
+    assert_eq!(solvent_to_index(Some("Chloroform-D1 (CDCl3)")), 0);
+    assert_eq!(solvent_to_index(Some("Deuterochloroform")), 0);
+    assert_eq!(solvent_to_index(Some("DMSO-d6")), 1);
+    assert_eq!(solvent_to_index(Some("Dimethylsulphoxide-D6 (DMSO-D6)")), 1);
+    assert_eq!(solvent_to_index(Some("(CD3)2SO")), 1);
+    assert_eq!(solvent_to_index(Some("CD3OD")), 2);
+    assert_eq!(solvent_to_index(Some("Methanol-d4 (CD3OD)")), 2);
+    assert_eq!(solvent_to_index(Some("CD3OD/D4")), 2);
+    assert_eq!(solvent_to_index(Some("D2O")), 3);
+    assert_eq!(solvent_to_index(Some("Deuteriumoxide (D2O)")), 3);
+    assert_eq!(solvent_to_index(Some("H2O/D2O")), 3);
+    assert_eq!(solvent_to_index(Some("90% H2O / 10% D2O")), 3);
+    assert_eq!(solvent_to_index(Some("H2O + D2O")), 3);
+    assert_eq!(solvent_to_index(Some("Acetone-d6")), 4);
+    assert_eq!(solvent_to_index(Some("Acetone-D6 ((CD3)2CO)")), 4);
+    assert_eq!(solvent_to_index(Some("C6D6")), 5);
+    assert_eq!(solvent_to_index(Some("Benzene-D6 (C6D6)")), 5);
+    assert_eq!(solvent_to_index(Some("Benzene")), 5);
+    assert_eq!(solvent_to_index(Some("Hexadeuterobenzene")), 5);
+
+    // Chlorobenzene & substituted benzenes MUST map to Other (6), NOT C6D6 (5)
+    assert_eq!(solvent_to_index(Some("C6D5Cl")), 6);
+    assert_eq!(solvent_to_index(Some("chlorobenzene-d5")), 6);
+    assert_eq!(solvent_to_index(Some("Chlorobenzene")), 6);
+    assert_eq!(solvent_to_index(Some("1,2-Dichlorobenzene-d4")), 6);
+    assert_eq!(solvent_to_index(Some("Toluene-d8")), 6);
+
+    // Mixtures MUST map to Other (6)
+    assert_eq!(solvent_to_index(Some("CDCl3/CD3OD")), 6);
+    assert_eq!(solvent_to_index(Some("CDCl3 / CD3OD (1:1)")), 6);
+    assert_eq!(solvent_to_index(Some("DMSO-d6/D2O")), 6);
+    assert_eq!(solvent_to_index(Some("DMSO-d6 + D2O")), 6);
+    assert_eq!(solvent_to_index(Some("CDCl3:CD3OD")), 6);
+    assert_eq!(solvent_to_index(Some("Methanol-d4/D2O")), 6);
+    assert_eq!(solvent_to_index(Some("CDCl3 CD3OD")), 6);
+
+    // Unreported / None / Other
+    assert_eq!(solvent_to_index(None), 6);
+    assert_eq!(solvent_to_index(Some("")), 6);
+    assert_eq!(solvent_to_index(Some("Unreported")), 6);
+    assert_eq!(solvent_to_index(Some("CD3CN")), 6);
+    assert_eq!(solvent_to_index(Some("THF-d8")), 6);
+}
+
+fn resign_bundle_bytes(mut raw: Vec<u8>) -> Vec<u8> {
+    let payload = &raw[52..];
+    let hex = sha256_hex(payload);
+    for i in 0..32 {
+        raw[20 + i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+    }
+    raw
+}
+
+#[test]
+fn test_p2_5_malformed_weights_nan_inf_bounds_rejected() {
+    // 1. QuantLinear rejects NaN / Inf inputs
+    let mut bad_w = vec![0.0f32; 8];
+    bad_w[3] = f32::NAN;
+    assert!(matches!(
+        QuantLinear::quantize_from_f32(2, 4, &bad_w, &[0.0, 0.0]),
+        Err(NmrGnnError::InvalidFormat(_))
+    ));
+    assert!(matches!(
+        QuantLinear::quantize_from_f32(2, 4, &[0.0; 8], &[0.0, f32::INFINITY]),
+        Err(NmrGnnError::InvalidFormat(_))
+    ));
+
+    // 2. Corrupt scales / sigma_scale / NaN / Inf with VALID SHA-256 checksums must fail cleanly
+    let mut bad_sigma = build_dummy_bundle(true);
+    bad_sigma.c13.sigma_scale = 0.0;
+    let bytes_zero_sigma = resign_bundle_bytes(bad_sigma.to_bytes().unwrap());
+    assert!(matches!(
+        NmrGnnBundle::from_bytes(&bytes_zero_sigma),
+        Err(NmrGnnError::InvalidFormat(_))
+    ));
+
+    let mut absurd_sigma = build_dummy_bundle(true);
+    absurd_sigma.h1.sigma_scale = 1e9;
+    let bytes_absurd_sigma = resign_bundle_bytes(absurd_sigma.to_bytes().unwrap());
+    assert!(matches!(
+        NmrGnnBundle::from_bytes(&bytes_absurd_sigma),
+        Err(NmrGnnError::InvalidFormat(_))
+    ));
+
+    let mut absurd_scale = build_dummy_bundle(true);
+    absurd_scale.c13.members[0].node_enc.scales[0] = 1e20;
+    let bytes_absurd_scale = resign_bundle_bytes(absurd_scale.to_bytes().unwrap());
+    assert!(matches!(
+        NmrGnnBundle::from_bytes(&bytes_absurd_scale),
+        Err(NmrGnnError::InvalidFormat(_))
+    ));
+
+    let mut zero_scale = build_dummy_bundle(true);
+    zero_scale.c13.members[0].head_fc2.scales[0] = 0.0;
+    let bytes_zero_scale = resign_bundle_bytes(zero_scale.to_bytes().unwrap());
+    assert!(matches!(
+        NmrGnnBundle::from_bytes(&bytes_zero_scale),
+        Err(NmrGnnError::InvalidFormat(_))
+    ));
+
+    let mut nan_scale = build_dummy_bundle(true);
+    nan_scale.c13.members[0].node_enc.scales[0] = f32::NAN;
+    let bytes_nan = resign_bundle_bytes(nan_scale.to_bytes().unwrap());
+    assert!(matches!(
+        NmrGnnBundle::from_bytes(&bytes_nan),
+        Err(NmrGnnError::InvalidFormat(_))
+    ));
+
+    // 3. Trailing bytes inside valid-checksum payload rejected
+    let mut with_trailing = build_dummy_bundle(true).to_bytes().unwrap();
+    with_trailing.push(0x42);
+    let new_payload_len = (with_trailing.len() - 52) as u32;
+    with_trailing[16..20].copy_from_slice(&new_payload_len.to_le_bytes());
+    let with_trailing = resign_bundle_bytes(with_trailing);
+    assert!(matches!(
+        NmrGnnBundle::from_bytes(&with_trailing),
+        Err(NmrGnnError::InvalidFormat(_))
+    ));
+
+    // 4. Trained bundle with 0 members rejected
+    let empty_trained = NmrGnnBundle::new_trained(
+        GineEnsemble::empty(8, 2),
+        GineEnsemble::empty(8, 2),
+        GnnBundleMetadata::default(),
+    );
+    let empty_trained_bytes = resign_bundle_bytes(empty_trained.to_bytes().unwrap());
+    assert!(matches!(
+        NmrGnnBundle::from_bytes(&empty_trained_bytes),
+        Err(NmrGnnError::InvalidFormat(_))
+    ));
+
+    // 5. Direct forward() call with mismatched edge_index length returns Err instead of panicking
+    let member = build_dummy_member(16, 2, 7).unwrap();
+    let mol = AnalytMol::from_smiles("CCO").unwrap();
+    let mut bad_feat = extract_nmr_graph_features(&mol, None);
+    bad_feat.edge_index.pop();
+    assert!(matches!(
+        member.forward(&bad_feat),
+        Err(NmrGnnError::DimensionMismatch(_))
+    ));
 }

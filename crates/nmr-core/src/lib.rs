@@ -148,18 +148,24 @@ impl From<&octet_mol::Molecule> for octet_analyt::AnalytMol {
                 }
                 octet_mol::BondKind::HashDown => octet_analyt::BondStereoTag::Down,
                 octet_mol::BondKind::Wavy => octet_analyt::BondStereoTag::Either,
-                octet_mol::BondKind::Double => match b.double_geometry {
-                    octet_mol::DoubleBondGeometry::Either => octet_analyt::BondStereoTag::Either,
-                    octet_mol::DoubleBondGeometry::Cis { .. } => octet_analyt::BondStereoTag::Cis,
-                    octet_mol::DoubleBondGeometry::Trans { .. } => {
-                        octet_analyt::BondStereoTag::Trans
+                octet_mol::BondKind::Double => {
+                    if b.double_geometry == octet_mol::DoubleBondGeometry::Either {
+                        octet_analyt::BondStereoTag::Either
+                    } else {
+                        // DoubleBondGeometry::Cis/Trans encodes orientation relative to
+                        // arbitrary parser/layout reference atoms (`ref_a`, `ref_b`), whereas
+                        // `BondStereoTag::Cis/Trans` denotes CIP (Z)/(E) descriptors.
+                        match cip.bonds.get(&bi) {
+                            Some(octet_mol::CipBondDescriptor::Z) => {
+                                octet_analyt::BondStereoTag::Cis
+                            }
+                            Some(octet_mol::CipBondDescriptor::E) => {
+                                octet_analyt::BondStereoTag::Trans
+                            }
+                            None => octet_analyt::BondStereoTag::None,
+                        }
                     }
-                    octet_mol::DoubleBondGeometry::Auto => match cip.bonds.get(&bi) {
-                        Some(octet_mol::CipBondDescriptor::Z) => octet_analyt::BondStereoTag::Cis,
-                        Some(octet_mol::CipBondDescriptor::E) => octet_analyt::BondStereoTag::Trans,
-                        None => octet_analyt::BondStereoTag::None,
-                    },
-                },
+                }
                 _ => octet_analyt::BondStereoTag::None,
             };
             bonds.push(octet_analyt::AnalytBond {
