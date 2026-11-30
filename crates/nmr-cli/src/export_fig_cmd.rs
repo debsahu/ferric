@@ -3390,7 +3390,7 @@ fn render_08_octet_svg(_seed: u64) -> Result<String, String> {
 
     let mut svg = svg_open_header(
         "Octet 2D Chemical Structure Linked to 1H & 13C NMR Shift-Multiplet Table",
-        "(S)-Ibuprofen (C13H18O2, CDCl3, 400 MHz) · 6-sphere HOSE + additivity shift prediction & CIP (S)-stereocenter",
+        "(S)-Ibuprofen (C13H18O2, CDCl3, 400 MHz) · GNN + 6-sphere HOSE shift prediction & CIP (S)-stereocenter",
         "Octet-Draw · 1H/13C",
     );
 
