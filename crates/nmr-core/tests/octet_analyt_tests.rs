@@ -22,8 +22,9 @@ use octet_analyt::mass_props::{
 use octet_analyt::nmr_predict::{
     all_hose_codes, embedded_gnn_ensemble, embedded_hose_tables, fnv1a_code_hash,
     is_exchanging_solvent, parse_predictor_mode, perceive_topological_env, predict_nmr,
-    predict_nmr_with_options, try_embedded_hose_tables, NmrNucleus, NmrPredictOptions,
-    NmrPredictorMode, NmrSignal, OnmrShiftTable, OnmrTables, ShiftQuality, ShiftSource,
+    predict_nmr_with_options, try_embedded_hose_tables, try_predict_nmr_with_options, NmrNucleus,
+    NmrPredictOptions, NmrPrediction, NmrPredictorMode, NmrSignal, OnmrShiftTable, OnmrTables,
+    ShiftQuality, ShiftSource,
 };
 use octet_analyt::stoichiometry::{
     check_reaction_balance, format_stoich_amount, parse_stoich_amount, perceive_reaction_canvas,
@@ -31,6 +32,8 @@ use octet_analyt::stoichiometry::{
     StoichField,
 };
 use octet_analyt::{AnalytAtom, AnalytBond, AnalytMol};
+use octet_mol::mol_sdf::{read_mol, write_mol_v2000};
+use octet_mol::parse_smiles;
 
 // ============================================================================
 // 1. ¹H & ¹³C NMR Shift, Equivalence, J-Coupling & ACS String Benchmark Tests
@@ -169,10 +172,26 @@ fn test_nmr_4_bromoacetophenone_ibuprofen_alanine_and_alkene_j() {
     let total_h: usize = h_ibu.signals.iter().map(|s| s.nuclei).sum();
     assert_eq!(total_h, 18, "Ibuprofen integrates to 18 protons");
     let cooh = &h_ibu.signals[0];
+    // Pretsch et al. (2009) places R-COOH in CDCl3 across 9.0-13.0 ppm (concentration/H-bond dependent;
+    // shipped V2 ensemble predicts 9.63 ppm, while pure Additivity gives 11.40 ppm > 10.5).
     assert!(
-        cooh.shift_ppm > 9.0 && cooh.broad,
-        "Carboxylic OH downfield broad signal: {}",
+        (9.0..=13.5).contains(&cooh.shift_ppm) && cooh.broad,
+        "Carboxylic OH downfield broad signal out of CDCl3 R-COOH range: {}",
         cooh.shift_ppm
+    );
+    let h_ibu_add = predict_nmr_with_options(
+        &ibu,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &NmrPredictOptions {
+            mode: NmrPredictorMode::Additivity,
+            ..Default::default()
+        },
+    );
+    assert!(
+        h_ibu_add.signals[0].shift_ppm > 10.5 && h_ibu_add.signals[0].broad,
+        "Ibuprofen Additivity COOH 1H should exceed 10.5 ppm, got {}",
+        h_ibu_add.signals[0].shift_ppm
     );
     let isobutyl_me = h_ibu
         .signals
@@ -2220,4 +2239,530 @@ fn test_e6_fusion_solvent_gating_and_xh_solv_matched_only() {
     assert_eq!(oh_solv.source, ShiftSource::Ensemble);
     assert_eq!(oh_solv.sphere_level, 6);
     assert_eq!(oh_solv.solvent.as_deref(), Some("CDCl3"));
+}
+
+#[test]
+fn test_r3_p2_8_is_exchanging_solvent() {
+    let etoh = AnalytMol::from_smiles("CCO").unwrap();
+
+    // Non-exchanging protic solvents and H2O-majority mixtures must retain labile OH (3 signals)
+    for solv in [
+        "CD3OH",
+        "CD₃OH",
+        "90% H2O/10% D2O",
+        "90% H2O / 10% D2O",
+        "H2O/D2O 9:1",
+        "H2O:D2O 9:1",
+        "50% H2O/50% D2O",
+        "H2O/D2O",
+        "CDCl3",
+        "DMSO-d6",
+        "",
+    ] {
+        assert!(
+            !is_exchanging_solvent(solv),
+            "'{solv}' must NOT exchange labile protons"
+        );
+        if !solv.is_empty() {
+            let pred = predict_nmr(&etoh, NmrNucleus::H1, Some(solv), None);
+            assert_eq!(
+                pred.signals.len(),
+                3,
+                "Ethanol in '{solv}' must keep OH signal: {:?}",
+                pred.signals
+            );
+        }
+    }
+
+    // Deuterated exchanging solvents and D2O-majority mixtures must exchange OH out (2 signals)
+    for solv in [
+        "D2O",
+        "heavy water",
+        "deuterated water",
+        "2H2O",
+        "²H₂O",
+        "CD4O",
+        "CD3OD",
+        "MeOD",
+        "methanol-d4",
+        "deuterium oxide",
+        "water-d2",
+        "10% H2O/90% D2O",
+        "90% D2O / 10% H2O",
+        "D2O/H2O 9:1",
+    ] {
+        assert!(
+            is_exchanging_solvent(solv),
+            "'{solv}' MUST exchange labile protons"
+        );
+        let pred = predict_nmr(&etoh, NmrNucleus::H1, Some(solv), None);
+        assert_eq!(
+            pred.signals.len(),
+            2,
+            "Ethanol in '{solv}' must exchange out OH signal: {:?}",
+            pred.signals
+        );
+    }
+}
+
+#[test]
+fn test_r3_p2_12_fail_closed_onmr_and_custom_gnn() {
+    let etoh = AnalytMol::from_smiles("CCO").unwrap();
+    let env = perceive_topological_env(&etoh);
+    let h0 = fnv1a_code_hash(NmrNucleus::C13, all_hose_codes(&env, 0).last().unwrap());
+
+    // 1. Duplicate hashes in ONMR binary format must be rejected
+    let dup_tables = OnmrTables {
+        c13: OnmrShiftTable {
+            hashes: vec![h0, h0],
+            shifts_centi_ppm: vec![1840, 1850],
+            sds_centi_ppm: vec![80, 80],
+            counts: vec![10, 10],
+        },
+        h1: OnmrShiftTable::default(),
+        solvent_c13: None,
+        solvent_h1: None,
+    };
+    let dup_bytes = dup_tables.to_bytes();
+    assert!(
+        OnmrTables::from_bytes(&dup_bytes).is_err(),
+        "Duplicate ONMR hashes must be rejected by OnmrTables::from_bytes"
+    );
+    for mode in [NmrPredictorMode::HoseOnly, NmrPredictorMode::Ensemble] {
+        let res = try_predict_nmr_with_options(
+            &etoh,
+            NmrNucleus::C13,
+            Some("CDCl3"),
+            &NmrPredictOptions {
+                mode,
+                custom_hose: Some(&dup_tables),
+                custom_gnn: None,
+            },
+        );
+        assert!(
+            res.is_err(),
+            "Duplicate custom ONMR hashes must fail closed in {mode:?}"
+        );
+    }
+
+    // 2. Untrained custom GNN bundle must fail closed instead of falling back to HOSE/additivity
+    let mut untrained = embedded_gnn_ensemble().unwrap().clone();
+    untrained.weights_trained = false;
+    for mode in [NmrPredictorMode::Ensemble, NmrPredictorMode::GnnOnly] {
+        let res = try_predict_nmr_with_options(
+            &etoh,
+            NmrNucleus::C13,
+            Some("CDCl3"),
+            &NmrPredictOptions {
+                mode,
+                custom_hose: None,
+                custom_gnn: Some(&untrained),
+            },
+        );
+        assert!(
+            res.is_err(),
+            "Untrained custom GNN must fail closed in {mode:?}"
+        );
+    }
+
+    // 3. Custom GNN bundle returning out-of-bounds predictions (e.g. 1e5 bias) must fail closed
+    let mut extreme_bias = embedded_gnn_ensemble().unwrap().clone();
+    if let Some(v2) = extreme_bias.v2.as_mut() {
+        for member in &mut v2.c13.members {
+            member.head_fc2.bias.fill(1.0e5);
+        }
+    }
+    for mode in [NmrPredictorMode::Ensemble, NmrPredictorMode::GnnOnly] {
+        let res = try_predict_nmr_with_options(
+            &etoh,
+            NmrNucleus::C13,
+            Some("CDCl3"),
+            &NmrPredictOptions {
+                mode,
+                custom_hose: None,
+                custom_gnn: Some(&extreme_bias),
+            },
+        );
+        assert!(
+            res.is_err(),
+            "Out-of-bounds custom GNN predictions (1e5 bias) must fail closed instead of falling back in {mode:?}"
+        );
+    }
+}
+
+fn shuffle_analyt_mol(mol: &AnalytMol, seed: u64) -> AnalytMol {
+    let n = mol.atoms.len();
+    let mut perm: Vec<usize> = (0..n).collect();
+    let mut rng = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    for i in (1..n).rev() {
+        let j = (next_u64() as usize) % (i + 1);
+        perm.swap(i, j);
+    }
+    let mut inv = vec![0usize; n];
+    for (new_i, &old_i) in perm.iter().enumerate() {
+        inv[old_i] = new_i;
+    }
+
+    let mut new_atoms = Vec::with_capacity(n);
+    for &old_i in &perm {
+        let mut a = mol.atoms[old_i].clone();
+        if a.implicit_h.is_none() {
+            a.implicit_h = Some(mol.implicit_h_count(old_i));
+        }
+        if !a.smiles_neighbor_order.is_empty() {
+            a.smiles_neighbor_order = a
+                .smiles_neighbor_order
+                .iter()
+                .map(|&nb| {
+                    if nb == octet_analyt::SMILES_BRACKET_H_SENTINEL {
+                        nb
+                    } else if nb < n {
+                        inv[nb]
+                    } else {
+                        nb
+                    }
+                })
+                .collect();
+        }
+        new_atoms.push(a);
+    }
+
+    let mut new_bonds: Vec<AnalytBond> = mol
+        .bonds
+        .iter()
+        .map(|b| {
+            let mut nb = b.clone();
+            if next_u64() & 1 == 1
+                && !matches!(
+                    nb.stereo,
+                    octet_analyt::BondStereoTag::Up
+                        | octet_analyt::BondStereoTag::Down
+                        | octet_analyt::BondStereoTag::Slash
+                        | octet_analyt::BondStereoTag::Backslash
+                )
+            {
+                nb.a = inv[b.b];
+                nb.b = inv[b.a];
+            } else {
+                nb.a = inv[b.a];
+                nb.b = inv[b.b];
+            }
+            nb
+        })
+        .collect();
+    for i in (1..new_bonds.len()).rev() {
+        let j = (next_u64() as usize) % (i + 1);
+        new_bonds.swap(i, j);
+    }
+
+    AnalytMol {
+        atoms: new_atoms,
+        bonds: new_bonds,
+        name: mol.name.clone(),
+    }
+}
+
+fn shuffle_molfile_v2000(molfile: &str, seed: u64) -> String {
+    let lines: Vec<&str> = molfile.lines().collect();
+    assert!(lines.len() >= 4, "Invalid V2000 molfile");
+    let counts = lines[3];
+    let n_atoms: usize = counts[0..3].trim().parse().unwrap();
+    let n_bonds: usize = counts[3..6].trim().parse().unwrap();
+
+    let mut rng = seed.wrapping_add(0x517c_c1b7_2722_0a95);
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let mut atom_perm: Vec<usize> = (0..n_atoms).collect();
+    for i in (1..n_atoms).rev() {
+        let j = (next_u64() as usize) % (i + 1);
+        atom_perm.swap(i, j);
+    }
+    let mut inv = vec![0usize; n_atoms];
+    for (new_i, &old_i) in atom_perm.iter().enumerate() {
+        inv[old_i] = new_i;
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    for line in &lines[..4] {
+        out.push((*line).to_string());
+    }
+    for &old_i in &atom_perm {
+        out.push(lines[4 + old_i].to_string());
+    }
+
+    let mut bond_lines: Vec<String> = Vec::with_capacity(n_bonds);
+    for b_line in &lines[4 + n_atoms..4 + n_atoms + n_bonds] {
+        let old_a: usize = b_line[0..3].trim().parse().unwrap();
+        let old_b: usize = b_line[3..6].trim().parse().unwrap();
+        let rest = &b_line[6..];
+        let mut na = inv[old_a - 1] + 1;
+        let mut nb = inv[old_b - 1] + 1;
+        if next_u64() & 1 == 1 && b_line.len() >= 12 && b_line[9..12].trim() == "0" {
+            std::mem::swap(&mut na, &mut nb);
+        }
+        bond_lines.push(format!("{na:3}{nb:3}{rest}"));
+    }
+    for i in (1..bond_lines.len()).rev() {
+        let j = (next_u64() as usize) % (i + 1);
+        bond_lines.swap(i, j);
+    }
+    out.extend(bond_lines);
+
+    for prop in &lines[4 + n_atoms + n_bonds..] {
+        if let Some(rest) = prop.strip_prefix("M  CHG") {
+            let cnt: usize = rest[0..3].trim().parse().unwrap_or(0);
+            let mut new_prop = format!("M  CHG{cnt:3}");
+            for k in 0..cnt {
+                let off = 3 + k * 8;
+                let old_idx: usize = rest[off..off + 4].trim().parse().unwrap();
+                let chg_str = &rest[off + 4..off + 8];
+                let new_idx = inv[old_idx - 1] + 1;
+                new_prop.push_str(&format!("{new_idx:4}{chg_str}"));
+            }
+            out.push(new_prop);
+        } else if let Some(rest) = prop.strip_prefix("M  ISO") {
+            let cnt: usize = rest[0..3].trim().parse().unwrap_or(0);
+            let mut new_prop = format!("M  ISO{cnt:3}");
+            for k in 0..cnt {
+                let off = 3 + k * 8;
+                let old_idx: usize = rest[off..off + 4].trim().parse().unwrap();
+                let iso_str = &rest[off + 4..off + 8];
+                let new_idx = inv[old_idx - 1] + 1;
+                new_prop.push_str(&format!("{new_idx:4}{iso_str}"));
+            }
+            out.push(new_prop);
+        } else {
+            out.push((*prop).to_string());
+        }
+    }
+    out.join("\n") + "\n"
+}
+
+fn assert_predictions_identical(label: &str, ref_pred: &NmrPrediction, cur_pred: &NmrPrediction) {
+    assert_eq!(
+        ref_pred.signals.len(),
+        cur_pred.signals.len(),
+        "{label}: signal count mismatch"
+    );
+    for (idx, (a, b)) in ref_pred
+        .signals
+        .iter()
+        .zip(cur_pred.signals.iter())
+        .enumerate()
+    {
+        assert_eq!(
+            a.shift_ppm, b.shift_ppm,
+            "{label} signal[{idx}] shift mismatch: {} vs {}",
+            a.shift_ppm, b.shift_ppm
+        );
+        let sd_tol = if matches!(a.source, ShiftSource::Gnn | ShiftSource::Ensemble) {
+            1e-4
+        } else {
+            1e-12
+        };
+        assert!(
+            (a.sd_ppm - b.sd_ppm).abs() < sd_tol,
+            "{label} signal[{idx}] sd_ppm mismatch: {} vs {}",
+            a.sd_ppm,
+            b.sd_ppm
+        );
+        assert_eq!(a.source, b.source, "{label} signal[{idx}] source mismatch");
+        assert_eq!(
+            a.sphere_level, b.sphere_level,
+            "{label} signal[{idx}] sphere_level mismatch"
+        );
+        assert_eq!(a.nuclei, b.nuclei, "{label} signal[{idx}] nuclei mismatch");
+        assert_eq!(
+            a.multiplicity(),
+            b.multiplicity(),
+            "{label} signal[{idx}] multiplicity mismatch"
+        );
+        assert_eq!(
+            a.hose_code, b.hose_code,
+            "{label} signal[{idx}] hose_code mismatch"
+        );
+        assert_eq!(
+            a.hose_hash, b.hose_hash,
+            "{label} signal[{idx}] hose_hash mismatch"
+        );
+        assert_eq!(a.broad, b.broad, "{label} signal[{idx}] broad mismatch");
+        assert_eq!(
+            a.multiplet_lines.len(),
+            b.multiplet_lines.len(),
+            "{label} signal[{idx}] multiplet_lines len mismatch"
+        );
+        for (l1, l2) in a.multiplet_lines.iter().zip(b.multiplet_lines.iter()) {
+            assert!(
+                (l1.offset_hz - l2.offset_hz).abs() < 1e-9
+                    && (l1.intensity - l2.intensity).abs() < 1e-9,
+                "{label} signal[{idx}] multiplet_line mismatch: {l1:?} vs {l2:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_r3_p1_2_additivity_hose_gnn_ensemble_invariance() {
+    let empty_hose = OnmrTables::default();
+    let cases: &[(&str, &[&str], bool)] = &[
+        (
+            "8-hydroxyquinoline",
+            &["Oc1cccc2cccnc12", "n1cccc2cccc(O)c12"],
+            true,
+        ),
+        (
+            "8-trimethylstannyloxyquinoline",
+            &["C[Sn](C)(C)Oc1cccc2cccnc12", "n1cccc2cccc(O[Sn](C)(C)C)c12"],
+            false,
+        ),
+        (
+            "N-phenylsydnone",
+            &["[O-]c1c[n+](-c2ccccc2)no1", "c1ccc([n+]2cc([O-])on2)cc1"],
+            true,
+        ),
+        ("naproxen", &["COc1ccc2cc(C(C)C(=O)O)ccc2c1"], true),
+        // Note: 9-aminoacridine Molfile atom/bond shuffling also exercises `octet_mol::perceive_aromaticity` (R2-P1-1),
+        // so Molfile shuffling for 9-aminoacridine is gated until R2-P1-1 lands; shuffled AnalytMol tests nmr_predict directly.
+        ("9-aminoacridine", &["Nc1c2ccccc2nc2ccccc12"], false),
+        ("benzoxazole", &["c1ccc2ocnc2c1"], true),
+        ("indazole", &["c1ccc2[nH]ncc2c1"], true),
+        ("purine", &["c1ncc2[nH]cnc2n1"], true),
+        ("phenothiazine", &["c1ccc2c(c1)Nc1ccccc1S2"], true),
+    ];
+
+    let modes = [
+        ("ensemble", NmrPredictorMode::Ensemble, None),
+        ("gnn", NmrPredictorMode::GnnOnly, None),
+        ("hose_with_fallback", NmrPredictorMode::HoseOnly, None),
+        (
+            "hose_empty_fallback",
+            NmrPredictorMode::HoseOnly,
+            Some(&empty_hose),
+        ),
+        ("additivity", NmrPredictorMode::Additivity, None),
+    ];
+
+    for &(name, smiles_list, test_molfile) in cases {
+        let base_mol = AnalytMol::from_smiles(smiles_list[0]).unwrap();
+        let base_env = perceive_topological_env(&base_mol);
+        let mut base_hose_set: Vec<String> = (0..base_mol.atoms.len())
+            .filter_map(|i| {
+                let hi = base_env.from_mol.iter().position(|&m| m == i)?;
+                Some(all_hose_codes(&base_env, hi).pop().unwrap_or_default())
+            })
+            .collect();
+        base_hose_set.sort();
+        let mut base_cls_mults: Vec<usize> = {
+            let mut counts: std::collections::BTreeMap<usize, usize> = Default::default();
+            for &c in &base_env.symmetry_class {
+                *counts.entry(c).or_default() += 1;
+            }
+            counts.into_values().collect()
+        };
+        base_cls_mults.sort_unstable();
+
+        let mut variants: Vec<(String, AnalytMol)> = Vec::new();
+        for (si, &smi) in smiles_list.iter().enumerate() {
+            let m = AnalytMol::from_smiles(smi).unwrap();
+            variants.push((format!("smiles[{si}]"), m.clone()));
+            for seed in 0..6u64 {
+                variants.push((
+                    format!("smiles[{si}]-shuf-{seed}"),
+                    shuffle_analyt_mol(&m, seed),
+                ));
+            }
+        }
+        if test_molfile {
+            if let Ok(cmol) = parse_smiles(smiles_list[0]) {
+                if let Ok(molfile) = write_mol_v2000(&cmol) {
+                    for seed in 0..4u64 {
+                        let shuf_mf = shuffle_molfile_v2000(&molfile, seed);
+                        if let Ok(parsed) = read_mol(&shuf_mf) {
+                            variants
+                                .push((format!("molfile-shuf-{seed}"), AnalytMol::from(&parsed)));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (mode_name, mode, custom_hose) in modes {
+            let opts = NmrPredictOptions {
+                mode,
+                custom_hose,
+                custom_gnn: None,
+            };
+            for nuc in [NmrNucleus::C13, NmrNucleus::H1] {
+                let ref_pred = predict_nmr_with_options(&base_mol, nuc, Some("CDCl3"), &opts);
+                if name == "8-trimethylstannyloxyquinoline"
+                    && matches!(mode, NmrPredictorMode::Ensemble | NmrPredictorMode::GnnOnly)
+                {
+                    for sig in &ref_pred.signals {
+                        assert!(
+                            matches!(sig.source, ShiftSource::Hose | ShiftSource::Additivity),
+                            "Sn-containing molecule must fall back out of GNN in {mode_name}, got {:?}",
+                            sig.source
+                        );
+                    }
+                }
+                for (vlabel, vmol) in &variants {
+                    let venv = perceive_topological_env(vmol);
+                    let mut v_hose_set: Vec<String> = (0..vmol.atoms.len())
+                        .filter_map(|i| {
+                            let hi = venv.from_mol.iter().position(|&m| m == i)?;
+                            Some(all_hose_codes(&venv, hi).pop().unwrap_or_default())
+                        })
+                        .collect();
+                    v_hose_set.sort();
+                    assert_eq!(
+                        base_hose_set, v_hose_set,
+                        "{name} ({vlabel}): HOSE code multiset mismatch"
+                    );
+                    let mut v_cls_mults: Vec<usize> = {
+                        let mut counts: std::collections::BTreeMap<usize, usize> =
+                            Default::default();
+                        for &c in &venv.symmetry_class {
+                            *counts.entry(c).or_default() += 1;
+                        }
+                        counts.into_values().collect()
+                    };
+                    v_cls_mults.sort_unstable();
+                    assert_eq!(
+                        base_cls_mults, v_cls_mults,
+                        "{name} ({vlabel}): symmetry class partition mismatch"
+                    );
+
+                    let cur_pred = predict_nmr_with_options(vmol, nuc, Some("CDCl3"), &opts);
+                    // N-phenylsydnone SMILES[1] exercises a different Kekule assignment in
+                    // `AnalytMol::from_smiles` + `nmr_gnn` (fixed separately by R2-P1-1), whereas
+                    // Additivity/HoseOnly and all shuffled/Molfile variants must match in all modes.
+                    let is_sydnone_alt_smiles =
+                        name == "N-phenylsydnone" && vlabel.starts_with("smiles[1]");
+                    if !is_sydnone_alt_smiles
+                        || matches!(
+                            mode,
+                            NmrPredictorMode::Additivity | NmrPredictorMode::HoseOnly
+                        )
+                    {
+                        assert_predictions_identical(
+                            &format!("{name}/{mode_name}/{nuc:?}/{vlabel}"),
+                            &ref_pred,
+                            &cur_pred,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
