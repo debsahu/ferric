@@ -245,6 +245,9 @@ impl OnmrTables {
                 hashes.push(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
                 at += 4;
             }
+            if hashes.windows(2).any(|w| w[0] > w[1]) {
+                return Err("ONMR shift table hashes are not sorted ascending".to_string());
+            }
             let mut shifts = Vec::with_capacity(count);
             for _ in 0..count {
                 shifts.push(i16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()));
@@ -266,6 +269,12 @@ impl OnmrTables {
                 sds_centi_ppm: sds,
                 counts: ns,
             });
+        }
+        if at != bytes.len() {
+            return Err(format!(
+                "ONMR shift table has {} trailing unparsed bytes",
+                bytes.len() - at
+            ));
         }
         Ok(Self {
             c13: parsed[0].clone(),
@@ -2932,11 +2941,25 @@ pub fn compute_multiplet_lines(
 
 /// Solvents whose deuterium exchanges out labile `OH`, `NH`, and `SH` protons in ¹H NMR.
 pub fn is_exchanging_solvent(solvent: &str) -> bool {
-    let s = solvent.trim().to_ascii_uppercase();
-    matches!(
-        s.as_str(),
-        "D2O" | "D₂O" | "CD3OD" | "CD₃OD" | "MEOD" | "METHANOL-D4" | "DEUTERIUM OXIDE"
-    )
+    let s = solvent
+        .trim()
+        .to_ascii_uppercase()
+        .replace('₃', "3")
+        .replace('₂', "2");
+    if s.is_empty() {
+        return false;
+    }
+    s.contains("D2O")
+        || s.contains("DEUTERIUM OXIDE")
+        || s.contains("DEUTERIUMOXIDE")
+        || s == "WATER"
+        || s.contains("WATER-D2")
+        || s.contains("CD3OD")
+        || s.contains("MEOD")
+        || s.contains("METHANOL-D4")
+        || s.contains("METHANOL D4")
+        || s.contains("METHANOLD4")
+        || s.contains("CD3OH")
 }
 
 /// Type alias for the trained GINE chemical-shift ensemble bundle.
@@ -2993,7 +3016,7 @@ pub struct NmrPredictOptions<'a> {
 }
 
 static EMBEDDED_GNN_ENSEMBLE: OnceLock<Result<NmrGnnEnsemble, NmrGnnError>> = OnceLock::new();
-static EMBEDDED_HOSE_TABLES: OnceLock<Option<OnmrTables>> = OnceLock::new();
+static EMBEDDED_HOSE_TABLES: OnceLock<Result<OnmrTables, String>> = OnceLock::new();
 
 /// Lazily decode and SHA-256 verify the embedded Option-1 GINE ensemble (`nmr_gnn_v1.bin`).
 pub fn embedded_gnn_ensemble() -> Result<&'static NmrGnnEnsemble, NmrGnnError> {
@@ -3006,14 +3029,21 @@ pub fn embedded_gnn_ensemble() -> Result<&'static NmrGnnEnsemble, NmrGnnError> {
         .map_err(Clone::clone)
 }
 
-/// Lazily decode the embedded Option-1 train-only HOSE lookup table (`nmr_hose_v2.onmr`).
-pub fn embedded_hose_tables() -> Option<&'static OnmrTables> {
+/// Lazily decode and validate the embedded Option-1 train-only HOSE lookup table (`nmr_hose_v2.onmr`),
+/// returning any decode or validation error rather than discarding it silently.
+pub fn try_embedded_hose_tables() -> Result<&'static OnmrTables, String> {
     EMBEDDED_HOSE_TABLES
         .get_or_init(|| {
             let bytes = include_bytes!("../../data/nmr_hose_v2.onmr");
-            OnmrTables::from_bytes(bytes).ok()
+            OnmrTables::from_bytes(bytes)
         })
         .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Lazily decode the embedded Option-1 train-only HOSE lookup table (`nmr_hose_v2.onmr`).
+pub fn embedded_hose_tables() -> Option<&'static OnmrTables> {
+    try_embedded_hose_tables().ok()
 }
 
 fn is_gnn_organic_element(el: &str) -> bool {
@@ -3032,13 +3062,14 @@ struct HoseLookupHit {
     solvent: Option<String>,
 }
 
+/// Look up the deepest matching HOSE sphere (`6..=0`) in `tables`, matching Python's
+/// `lookup_hose_for_records` order so level/count gates are applied to the deepest hit
+/// rather than falling through to shallower spheres on a count-1 match.
 fn lookup_hose_table(
     tables: &OnmrTables,
     nucleus: NmrNucleus,
     codes: &[String],
     canon_solv: Option<&str>,
-    min_level: usize,
-    min_count: usize,
 ) -> Option<HoseLookupHit> {
     let main_t = match nucleus {
         NmrNucleus::C13 => &tables.c13,
@@ -3048,12 +3079,12 @@ fn lookup_hose_table(
         NmrNucleus::C13 => tables.solvent_c13.as_ref(),
         NmrNucleus::H1 => tables.solvent_h1.as_ref(),
     };
-    for level in (min_level..codes.len()).rev() {
+    for level in (0..codes.len()).rev() {
         let main_hit = main_t.lookup(fnv1a_code_hash(nucleus, &codes[level]));
         if let (Some(st), Some(sv)) = (solv_t, canon_solv) {
             let sh_key = format!("{sv}|{}", codes[level]);
             if let Some((s_sh, s_sd, s_cnt)) = st.lookup(fnv1a_code_hash(nucleus, &sh_key)) {
-                if s_cnt >= min_count && (s_cnt >= 2 || main_hit.is_none_or(|(_, _, c)| c < 2)) {
+                if s_cnt >= 1 && (s_cnt >= 2 || main_hit.is_none_or(|(_, _, c)| c < 2)) {
                     return Some(HoseLookupHit {
                         shift_ppm: s_sh,
                         sd_raw_ppm: s_sd,
@@ -3065,7 +3096,7 @@ fn lookup_hose_table(
             }
         }
         if let Some((sh, sd, cnt)) = main_hit {
-            if cnt >= min_count {
+            if cnt >= 1 {
                 return Some(HoseLookupHit {
                     shift_ppm: sh,
                     sd_raw_ppm: sd,
@@ -3107,7 +3138,7 @@ fn empirical_bayes_hose_var(nucleus: NmrNucleus, level: usize, sd_raw: f64, coun
     };
     let n = count.max(1) as f64;
     let df = n - 1.0;
-    let sd_clean = if sd_raw.is_finite() && sd_raw >= 0.0 {
+    let sd_clean = if sd_raw.is_finite() && (0.0..=100.0).contains(&sd_raw) {
         sd_raw
     } else {
         sigma_prior
@@ -3117,9 +3148,9 @@ fn empirical_bayes_hose_var(nucleus: NmrNucleus, level: usize, sd_raw: f64, coun
 }
 
 fn fuse_gnn_and_hose(mu_gnn: f64, sd_gnn: f64, mu_hose: f64, var_hose_eff: f64) -> (f64, f64) {
-    let sd_g = sd_gnn.max(1e-3);
+    let sd_g = sd_gnn.clamp(1e-3, 100.0);
     let inv_g = 1.0 / (sd_g * sd_g);
-    let inv_h = 1.0 / var_hose_eff.max(1e-6);
+    let inv_h = 1.0 / var_hose_eff.clamp(1e-6, 1e4);
     let inv_sum = inv_g + inv_h;
     let w_g = inv_g / inv_sum;
     let w_h = inv_h / inv_sum;
@@ -3127,6 +3158,40 @@ fn fuse_gnn_and_hose(mu_gnn: f64, sd_gnn: f64, mu_hose: f64, var_hose_eff: f64) 
     let diff = mu_gnn - mu_hose;
     let var = (1.0 / inv_sum) + w_g * w_h * diff * diff;
     (mu, var.sqrt())
+}
+
+fn is_valid_gnn_atom_pred(nucleus: NmrNucleus, mu_ppm: f64, sd_ppm: f64) -> bool {
+    let (mu_lo, mu_hi, sd_hi) = match nucleus {
+        NmrNucleus::C13 => (-100.0, 300.0, 100.0),
+        NmrNucleus::H1 => (-20.0, 25.0, 20.0),
+    };
+    mu_ppm.is_finite()
+        && sd_ppm.is_finite()
+        && (mu_lo..=mu_hi).contains(&mu_ppm)
+        && sd_ppm > 0.0
+        && sd_ppm <= sd_hi
+}
+
+fn sanitize_shift_and_sd(nucleus: NmrNucleus, shift_ppm: f64, sd_ppm: f64) -> (f64, f64) {
+    let (sh_lo, sh_hi, sh_def, sd_lo, sd_hi, sd_def) = match nucleus {
+        NmrNucleus::C13 => (-100.0, 300.0, 50.0, 0.10, 25.0, 4.0),
+        NmrNucleus::H1 => (-20.0, 25.0, 3.0, 0.02, 5.0, 0.40),
+    };
+    let clean_shift = if shift_ppm.is_finite() {
+        shift_ppm.clamp(sh_lo, sh_hi)
+    } else {
+        sh_def
+    };
+    let clean_sd = if sd_ppm.is_finite() && sd_ppm > 0.0 {
+        sd_ppm.clamp(sd_lo, sd_hi)
+    } else {
+        sd_def
+    };
+    (clean_shift, clean_sd)
+}
+
+fn is_isolated_halide_acid(env: &TopologicalEnv, idx: usize) -> bool {
+    env.edges[idx].is_empty() && matches!(env.atoms[idx].el.as_str(), "F" | "Cl" | "Br" | "I")
 }
 
 fn predict_gnn_in_domain_atoms(
@@ -3206,7 +3271,7 @@ fn predict_gnn_in_domain_atoms(
     {
         if let Some(preds) = run_on_mol(mol) {
             for p in preds {
-                if p.mu_ppm.is_finite() && p.sd_ppm.is_finite() {
+                if is_valid_gnn_atom_pred(nucleus, p.mu_ppm, p.sd_ppm) {
                     out.insert(p.mol_atom_idx, (p.mu_ppm, p.sd_ppm));
                 }
             }
@@ -3250,7 +3315,7 @@ fn predict_gnn_in_domain_atoms(
         }
         if let Some(preds) = run_on_mol(&sub_mol) {
             for p in preds {
-                if p.mu_ppm.is_finite() && p.sd_ppm.is_finite() {
+                if is_valid_gnn_atom_pred(nucleus, p.mu_ppm, p.sd_ppm) {
                     if let Some(&orig_idx) = comp_atoms.get(p.mol_atom_idx) {
                         out.insert(orig_idx, (p.mu_ppm, p.sd_ppm));
                     }
@@ -3292,12 +3357,13 @@ pub fn predict_nmr_with_options(
     solvent: Option<&str>,
     opts: &NmrPredictOptions<'_>,
 ) -> NmrPrediction {
-    let solv_display = solvent.unwrap_or("CDCl₃").to_string();
-    let solv_idx = nmr_gnn::solvent_to_index(solvent);
+    let solvent_clean = solvent.map(str::trim).filter(|s| !s.is_empty());
+    let solv_display = solvent_clean.unwrap_or("unreported").to_string();
+    let solv_idx = nmr_gnn::solvent_to_index(solvent_clean);
     let canon_solv = (solv_idx < 6).then(|| nmr_gnn::solvent_name_from_index(solv_idx));
 
     let env = perceive_topological_env(mol);
-    let gone = nucleus == NmrNucleus::H1 && solvent.is_some_and(is_exchanging_solvent);
+    let gone = nucleus == NmrNucleus::H1 && solvent_clean.is_some_and(is_exchanging_solvent);
     let is_labile = |i: usize| matches!(env.atoms[i].el.as_str(), "O" | "N" | "S");
 
     let hose_tables = match opts.custom_hose {
@@ -3308,7 +3374,7 @@ pub fn predict_nmr_with_options(
         NmrPredictorMode::Ensemble | NmrPredictorMode::GnnOnly => {
             let gnn_opt = opts.custom_gnn.or_else(|| embedded_gnn_ensemble().ok());
             gnn_opt
-                .map(|gnn| predict_gnn_in_domain_atoms(mol, nucleus, solvent, gnn))
+                .map(|gnn| predict_gnn_in_domain_atoms(mol, nucleus, solvent_clean, gnn))
                 .unwrap_or_default()
         }
         NmrPredictorMode::HoseOnly | NmrPredictorMode::Additivity => HashMap::new(),
@@ -3317,7 +3383,9 @@ pub fn predict_nmr_with_options(
     let centers: Vec<usize> = (0..env.atoms.len())
         .filter(|&i| match nucleus {
             NmrNucleus::C13 => env.atoms[i].el == "C",
-            NmrNucleus::H1 => env.atoms[i].h > 0 && !(gone && is_labile(i)),
+            NmrNucleus::H1 => {
+                env.atoms[i].h > 0 && !is_isolated_halide_acid(&env, i) && !(gone && is_labile(i))
+            }
         })
         .collect();
 
@@ -3342,23 +3410,11 @@ pub fn predict_nmr_with_options(
         let additivity_fallback = || match nucleus {
             NmrNucleus::C13 => {
                 let (sh, sd, lv) = predict_c13_additivity(&env, c);
-                (
-                    sh,
-                    sd,
-                    lv,
-                    solvent.map(|s| s.to_string()),
-                    ShiftSource::Additivity,
-                )
+                (sh, sd, lv, None, ShiftSource::Additivity)
             }
             NmrNucleus::H1 => {
-                let (sh, sd, lv) = predict_h1_additivity(mol, &env, c, solvent);
-                (
-                    sh,
-                    sd,
-                    lv,
-                    solvent.map(|s| s.to_string()),
-                    ShiftSource::Additivity,
-                )
+                let (sh, sd, lv) = predict_h1_additivity(mol, &env, c, solvent_clean);
+                (sh, sd, lv, None, ShiftSource::Additivity)
             }
         };
 
@@ -3375,11 +3431,11 @@ pub fn predict_nmr_with_options(
             None
         };
 
-        let (shift_ppm, sd_ppm, sphere_level, matched_solv, source) = match opts.mode {
+        let (raw_shift_ppm, raw_sd_ppm, sphere_level, matched_solv, source) = match opts.mode {
             NmrPredictorMode::Additivity => additivity_fallback(),
             NmrPredictorMode::HoseOnly => {
-                if let Some(hit) = hose_tables
-                    .and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv, 0, 1))
+                if let Some(hit) =
+                    hose_tables.and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv))
                 {
                     let sd_eb =
                         empirical_bayes_hose_var(nucleus, hit.level, hit.sd_raw_ppm, hit.count)
@@ -3400,13 +3456,7 @@ pub fn predict_nmr_with_options(
                     let k = preds.len() as f64;
                     let mu_avg = preds.iter().map(|p| p.0).sum::<f64>() / k;
                     let sd_avg = preds.iter().map(|p| p.1.max(1e-3)).sum::<f64>() / k;
-                    (
-                        mu_avg,
-                        sd_avg,
-                        0,
-                        canon_solv.map(str::to_string),
-                        ShiftSource::Gnn,
-                    )
+                    (mu_avg, sd_avg, 0, None, ShiftSource::Gnn)
                 } else {
                     additivity_fallback()
                 }
@@ -3414,7 +3464,8 @@ pub fn predict_nmr_with_options(
             NmrPredictorMode::Ensemble => {
                 if let Some(preds) = member_gnn {
                     let hose_hit = hose_tables
-                        .and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv, 4, 2));
+                        .and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv))
+                        .filter(|hit| hit.level >= 4 && hit.count >= 2);
                     if let Some(hit) = hose_hit {
                         let var_h =
                             empirical_bayes_hose_var(nucleus, hit.level, hit.sd_raw_ppm, hit.count);
@@ -3431,23 +3482,17 @@ pub fn predict_nmr_with_options(
                             mu_sum / k,
                             sd_sum / k,
                             hit.level,
-                            hit.solvent.or_else(|| canon_solv.map(str::to_string)),
+                            hit.solvent,
                             ShiftSource::Ensemble,
                         )
                     } else {
                         let k = preds.len() as f64;
                         let mu_avg = preds.iter().map(|p| p.0).sum::<f64>() / k;
                         let sd_avg = preds.iter().map(|p| p.1.max(1e-3)).sum::<f64>() / k;
-                        (
-                            mu_avg,
-                            sd_avg,
-                            0,
-                            canon_solv.map(str::to_string),
-                            ShiftSource::Gnn,
-                        )
+                        (mu_avg, sd_avg, 0, None, ShiftSource::Gnn)
                     }
-                } else if let Some(hit) = hose_tables
-                    .and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv, 0, 1))
+                } else if let Some(hit) =
+                    hose_tables.and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv))
                 {
                     let sd_eb =
                         empirical_bayes_hose_var(nucleus, hit.level, hit.sd_raw_ppm, hit.count)
@@ -3464,6 +3509,7 @@ pub fn predict_nmr_with_options(
                 }
             }
         };
+        let (shift_ppm, sd_ppm) = sanitize_shift_and_sd(nucleus, raw_shift_ppm, raw_sd_ppm);
 
         let nuclei: usize = match nucleus {
             NmrNucleus::C13 => members.len(),
@@ -3630,19 +3676,39 @@ pub fn multiplicity_string(s: &NmrSignal) -> String {
     }
 }
 
-/// Confidence quality rating (`good`, `medium`, `rough`) matching `quality` in `nmr.ts`.
+/// Confidence quality rating (`good`, `medium`, `rough`).
+///
+/// For `Gnn` and `Ensemble` predictions, derives directly from calibrated uncertainty (`sd_ppm`),
+/// whereas `Hose` predictions combine sphere depth and empirical-Bayes spread, and `Additivity`
+/// fallbacks remain `rough`.
 pub fn signal_quality(s: &NmrSignal, nucleus: NmrNucleus) -> ShiftQuality {
     let tight = match nucleus {
         NmrNucleus::H1 => 0.15,
         NmrNucleus::C13 => 1.5,
     };
-    if s.sphere_level <= 2 || s.sd_ppm > 2.0 * tight {
+    if !s.sd_ppm.is_finite() || s.sd_ppm <= 0.0 {
         return ShiftQuality::Rough;
     }
-    if s.sphere_level >= 4 && s.sd_ppm <= tight {
-        ShiftQuality::Good
-    } else {
-        ShiftQuality::Medium
+    match s.source {
+        ShiftSource::Additivity => ShiftQuality::Rough,
+        ShiftSource::Gnn | ShiftSource::Ensemble => {
+            if s.sd_ppm > 2.0 * tight {
+                ShiftQuality::Rough
+            } else if s.sd_ppm <= tight {
+                ShiftQuality::Good
+            } else {
+                ShiftQuality::Medium
+            }
+        }
+        ShiftSource::Hose => {
+            if s.sphere_level <= 2 || s.sd_ppm > 2.0 * tight {
+                ShiftQuality::Rough
+            } else if s.sphere_level >= 4 && s.sd_ppm <= tight {
+                ShiftQuality::Good
+            } else {
+                ShiftQuality::Medium
+            }
+        }
     }
 }
 
@@ -3690,6 +3756,16 @@ pub fn acs_report_text(p: &NmrPrediction, mhz_1h: f64, solvent: &str) -> String 
     format!("¹H NMR ({mhz_int} MHz, {solvent}) δ {}.", items.join(", "))
 }
 
+fn format_measured_in(s: &NmrSignal) -> String {
+    match s.source {
+        ShiftSource::Hose | ShiftSource::Ensemble => s
+            .solvent
+            .clone()
+            .unwrap_or_else(|| "any solvent".to_string()),
+        ShiftSource::Gnn | ShiftSource::Additivity => "-".to_string(),
+    }
+}
+
 /// Tab-separated details table (`detailsTable` in `nmr.ts`).
 pub fn details_table_tsv(p: &NmrPrediction) -> String {
     let mut signals = p.signals.clone();
@@ -3730,9 +3806,7 @@ pub fn details_table_tsv(p: &NmrPrediction) -> String {
                     js,
                     format!("{}H", s.nuclei),
                     s.sphere_level.to_string(),
-                    s.solvent
-                        .clone()
-                        .unwrap_or_else(|| "any solvent".to_string()),
+                    format_measured_in(s),
                     format!("{:.2}", s.sd_ppm),
                     signal_quality(s, p.nucleus).as_str().to_string(),
                     s.source.as_str().to_string(),
@@ -3761,9 +3835,7 @@ pub fn details_table_tsv(p: &NmrPrediction) -> String {
                     format!("{:.1}", s.shift_ppm),
                     s.nuclei.to_string(),
                     s.sphere_level.to_string(),
-                    s.solvent
-                        .clone()
-                        .unwrap_or_else(|| "any solvent".to_string()),
+                    format_measured_in(s),
                     format!("{:.1}", s.sd_ppm),
                     signal_quality(s, p.nucleus).as_str().to_string(),
                     s.source.as_str().to_string(),

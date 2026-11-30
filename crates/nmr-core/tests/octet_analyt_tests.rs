@@ -21,9 +21,9 @@ use octet_analyt::mass_props::{
 };
 use octet_analyt::nmr_predict::{
     all_hose_codes, embedded_gnn_ensemble, embedded_hose_tables, fnv1a_code_hash,
-    parse_predictor_mode, perceive_topological_env, predict_nmr, predict_nmr_with_options,
-    NmrNucleus, NmrPredictOptions, NmrPredictorMode, NmrSignal, OnmrShiftTable, OnmrTables,
-    ShiftQuality, ShiftSource,
+    is_exchanging_solvent, parse_predictor_mode, perceive_topological_env, predict_nmr,
+    predict_nmr_with_options, try_embedded_hose_tables, NmrNucleus, NmrPredictOptions,
+    NmrPredictorMode, NmrSignal, OnmrShiftTable, OnmrTables, ShiftQuality, ShiftSource,
 };
 use octet_analyt::stoichiometry::{
     check_reaction_balance, format_stoich_amount, parse_stoich_amount, perceive_reaction_canvas,
@@ -895,8 +895,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
         solvent: &'a str,
         exp_c13_desc: &'a [f64],
         max_c13_err: f64,
+        ens_max_c13_err: f64,
         exp_h1_nonlabile_desc: &'a [f64],
         max_h1_err: f64,
+        ens_max_h1_err: f64,
     }
 
     // All literature chemical shifts (CDCl3 / D2O) sorted descending (downfield -> upfield)
@@ -907,8 +909,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[58.3, 18.4],
             max_c13_err: 2.5,
+            ens_max_c13_err: 2.5,
             exp_h1_nonlabile_desc: &[3.66, 1.22],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.25,
         },
         Case {
             name: "Ethyl acetate",
@@ -916,8 +920,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[171.1, 60.4, 21.0, 14.2],
             max_c13_err: 2.0,
+            ens_max_c13_err: 2.5,
             exp_h1_nonlabile_desc: &[4.12, 2.05, 1.26],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.25,
         },
         Case {
             name: "Acetone",
@@ -925,8 +931,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[206.7, 30.9],
             max_c13_err: 2.0,
+            ens_max_c13_err: 2.5,
             exp_h1_nonlabile_desc: &[2.17],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.25,
         },
         Case {
             name: "THF",
@@ -934,8 +942,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[67.9, 25.6],
             max_c13_err: 2.5,
+            ens_max_c13_err: 2.5,
             exp_h1_nonlabile_desc: &[3.74, 1.85],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.25,
         },
         Case {
             name: "DMF",
@@ -943,8 +953,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[162.5, 34.0],
             max_c13_err: 2.0,
+            ens_max_c13_err: 2.5,
             exp_h1_nonlabile_desc: &[8.02, 2.92],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.25,
         },
         Case {
             name: "Toluene",
@@ -952,8 +964,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[137.9, 129.1, 128.3, 125.4, 21.5],
             max_c13_err: 2.0,
+            ens_max_c13_err: 2.5,
             exp_h1_nonlabile_desc: &[7.25, 7.17, 7.17, 2.36],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.25,
         },
         Case {
             name: "Anisole",
@@ -961,8 +975,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[159.7, 129.5, 120.7, 114.0, 55.2],
             max_c13_err: 1.5,
+            ens_max_c13_err: 2.0,
             exp_h1_nonlabile_desc: &[7.29, 6.95, 6.91, 3.79],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.25,
         },
         Case {
             name: "Nitrobenzene",
@@ -970,8 +986,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[148.3, 134.6, 129.4, 123.5],
             max_c13_err: 1.5,
+            ens_max_c13_err: 2.0,
             exp_h1_nonlabile_desc: &[8.23, 7.70, 7.55],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.25,
         },
         Case {
             name: "Benzaldehyde",
@@ -979,8 +997,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[192.4, 136.5, 134.4, 129.7, 129.0],
             max_c13_err: 1.5,
+            ens_max_c13_err: 2.0,
             exp_h1_nonlabile_desc: &[10.02, 7.88, 7.63, 7.53],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.25,
         },
         Case {
             name: "4-Bromoacetophenone",
@@ -988,8 +1008,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[197.0, 135.8, 131.9, 129.8, 128.3, 26.5],
             max_c13_err: 2.0,
+            ens_max_c13_err: 2.5,
             exp_h1_nonlabile_desc: &[7.82, 7.61, 2.58],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.25,
         },
         Case {
             name: "Aspirin",
@@ -997,8 +1019,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[170.2, 169.8, 151.3, 134.9, 132.5, 126.2, 124.0, 122.4, 21.1],
             max_c13_err: 2.5,
+            ens_max_c13_err: 4.0,
             exp_h1_nonlabile_desc: &[8.12, 7.62, 7.36, 7.14, 2.35],
             max_h1_err: 0.35,
+            ens_max_h1_err: 0.35,
         },
         Case {
             name: "Ibuprofen",
@@ -1008,8 +1032,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
                 181.2, 140.8, 137.7, 129.4, 127.3, 45.1, 45.0, 30.2, 22.4, 18.2,
             ],
             max_c13_err: 2.5,
+            ens_max_c13_err: 2.5,
             exp_h1_nonlabile_desc: &[7.22, 7.10, 3.71, 2.45, 1.85, 1.50, 0.90],
             max_h1_err: 0.25,
+            ens_max_h1_err: 0.25,
         },
         Case {
             name: "Caffeine",
@@ -1017,8 +1043,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[155.4, 151.7, 148.8, 141.5, 107.7, 33.6, 29.8, 28.0],
             max_c13_err: 2.5,
+            ens_max_c13_err: 2.5,
             exp_h1_nonlabile_desc: &[7.51, 3.99, 3.59, 3.41],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.60,
         },
         Case {
             name: "Pyridine",
@@ -1026,8 +1054,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[149.9, 135.9, 123.8],
             max_c13_err: 1.0,
+            ens_max_c13_err: 1.5,
             exp_h1_nonlabile_desc: &[8.62, 7.68, 7.28],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.25,
         },
         Case {
             name: "Indole",
@@ -1035,8 +1065,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[135.8, 127.9, 124.2, 122.0, 120.8, 119.9, 111.1, 102.6],
             max_c13_err: 1.0,
+            ens_max_c13_err: 1.5,
             exp_h1_nonlabile_desc: &[7.65, 7.40, 7.22, 7.20, 7.12, 6.55],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.25,
         },
         Case {
             name: "Naphthalene",
@@ -1044,8 +1076,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[133.5, 127.9, 125.9],
             max_c13_err: 1.0,
+            ens_max_c13_err: 1.5,
             exp_h1_nonlabile_desc: &[7.85, 7.48],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.25,
         },
         Case {
             name: "Quinoline",
@@ -1055,8 +1089,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
                 150.4, 148.3, 136.1, 129.5, 129.4, 128.3, 127.8, 126.5, 121.1,
             ],
             max_c13_err: 1.0,
+            ens_max_c13_err: 1.5,
             exp_h1_nonlabile_desc: &[8.92, 8.15, 8.11, 7.81, 7.72, 7.54, 7.39],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.25,
         },
         Case {
             name: "Cyclohexanone",
@@ -1064,8 +1100,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[212.1, 42.0, 27.0, 25.0],
             max_c13_err: 3.0,
+            ens_max_c13_err: 3.0,
             exp_h1_nonlabile_desc: &[2.33, 1.87, 1.72],
             max_h1_err: 0.30,
+            ens_max_h1_err: 0.30,
         },
         Case {
             name: "alpha-D-Glucose",
@@ -1073,8 +1111,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "D2O",
             exp_c13_desc: &[92.7, 73.4, 72.1, 72.0, 70.3, 61.2],
             max_c13_err: 5.0,
+            ens_max_c13_err: 5.0,
             exp_h1_nonlabile_desc: &[5.23, 3.84, 3.80, 3.71, 3.53, 3.41],
             max_h1_err: 0.40,
+            ens_max_h1_err: 0.40,
         },
         Case {
             name: "Chloroform",
@@ -1082,8 +1122,10 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             solvent: "CDCl3",
             exp_c13_desc: &[77.2],
             max_c13_err: 1.5,
+            ens_max_c13_err: 2.0,
             exp_h1_nonlabile_desc: &[7.26],
             max_h1_err: 0.15,
+            ens_max_h1_err: 0.25,
         },
     ];
 
@@ -1203,12 +1245,13 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             let err = (sig.shift_ppm - exp).abs();
             ens_c13_abs_errs.push(err);
             assert!(
-                err <= c.max_c13_err.max(5.5),
-                "{} 13C ensemble shift {:.1} vs exp {:.1} (err {:.1}); pred={:?}",
+                err <= c.ens_max_c13_err,
+                "{} 13C ensemble shift {:.1} vs exp {:.1} (err {:.1} > {:.1}); pred={:?}",
                 c.name,
                 sig.shift_ppm,
                 exp,
                 err,
+                c.ens_max_c13_err,
                 c13_ens
                     .signals
                     .iter()
@@ -1241,12 +1284,13 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             let err = (sig.shift_ppm - exp).abs();
             ens_h1_abs_errs.push(err);
             assert!(
-                err <= c.max_h1_err.max(0.60),
-                "{} 1H ensemble shift {:.2} vs exp {:.2} (err {:.2}); pred={:?}",
+                err <= c.ens_max_h1_err,
+                "{} 1H ensemble shift {:.2} vs exp {:.2} (err {:.2} > {:.2}); pred={:?}",
                 c.name,
                 sig.shift_ppm,
                 exp,
                 err,
+                c.ens_max_h1_err,
                 nonlabile_ens
                     .iter()
                     .map(|s| s.shift_ppm)
@@ -1582,4 +1626,310 @@ fn test_nmr_metal_and_ood_bypass_and_disagreement_inflation() {
         mean_atom_sd,
         benz_pred.signals[0].sd_ppm
     );
+}
+
+#[test]
+fn test_r2_predict_hardening_quality_provenance_hose_solvent_and_salts() {
+    // P2-5: try_embedded_hose_tables returns Ok matching embedded_hose_tables
+    let emb_hose_res = try_embedded_hose_tables().expect("embedded ONMR v2 tables must validate");
+    let emb_hose_opt = embedded_hose_tables().expect("embedded_hose_tables returns Some");
+    assert_eq!(emb_hose_res.c13.hashes.len(), emb_hose_opt.c13.hashes.len());
+
+    // P2-8: OnmrTables::from_bytes rejects unsorted hashes and trailing unparsed bytes
+    let etoh = AnalytMol::from_smiles("CCO").unwrap();
+    let env = perceive_topological_env(&etoh);
+    let c0_codes = all_hose_codes(&env, 0);
+    let c1_codes = all_hose_codes(&env, 1);
+    let h0 = fnv1a_code_hash(NmrNucleus::C13, c0_codes.last().unwrap());
+    let h1 = fnv1a_code_hash(NmrNucleus::C13, c1_codes.last().unwrap());
+    let (hi_h, lo_h) = if h0 > h1 { (h0, h1) } else { (h1, h0) };
+
+    let unsorted_tables = OnmrTables {
+        c13: OnmrShiftTable {
+            hashes: vec![hi_h, lo_h],
+            shifts_centi_ppm: vec![1840, 5830],
+            sds_centi_ppm: vec![80, 80],
+            counts: vec![10, 10],
+        },
+        h1: OnmrShiftTable::default(),
+        solvent_c13: None,
+        solvent_h1: None,
+    };
+    let unsorted_bytes = unsorted_tables.to_bytes();
+    assert!(
+        OnmrTables::from_bytes(&unsorted_bytes).is_err(),
+        "Unsorted ONMR hashes must be rejected"
+    );
+
+    let sorted_tables = OnmrTables {
+        c13: OnmrShiftTable {
+            hashes: vec![lo_h, hi_h],
+            shifts_centi_ppm: vec![1840, 5830],
+            sds_centi_ppm: vec![80, 80],
+            counts: vec![10, 10],
+        },
+        h1: OnmrShiftTable::default(),
+        solvent_c13: None,
+        solvent_h1: None,
+    };
+    let mut with_trailing = sorted_tables.to_bytes();
+    with_trailing.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    assert!(
+        OnmrTables::from_bytes(&with_trailing).is_err(),
+        "Trailing unparsed bytes in ONMR table must be rejected"
+    );
+
+    // P2-6: signal_quality derives from calibrated sd_ppm for Gnn & Ensemble (not Rough when sphere_level==0)
+    let make_sig = |source: ShiftSource, sphere_level: usize, sd_ppm: f64| NmrSignal {
+        atoms: vec![0],
+        shift_ppm: 58.3,
+        nuclei: 1,
+        couplings: vec![],
+        multiplet_lines: vec![],
+        broad: false,
+        sd_ppm,
+        sphere_level,
+        group_label: "CH2".to_string(),
+        hose_hash: String::new(),
+        hose_code: String::new(),
+        solvent: None,
+        source,
+    };
+    assert_eq!(
+        make_sig(ShiftSource::Gnn, 0, 0.70).quality(NmrNucleus::C13),
+        ShiftQuality::Good
+    );
+    assert_eq!(
+        make_sig(ShiftSource::Gnn, 0, 2.20).quality(NmrNucleus::C13),
+        ShiftQuality::Medium
+    );
+    assert_eq!(
+        make_sig(ShiftSource::Gnn, 0, 3.50).quality(NmrNucleus::C13),
+        ShiftQuality::Rough
+    );
+    assert_eq!(
+        make_sig(ShiftSource::Gnn, 0, 0.10).quality(NmrNucleus::H1),
+        ShiftQuality::Good
+    );
+    assert_eq!(
+        make_sig(ShiftSource::Gnn, 0, 0.22).quality(NmrNucleus::H1),
+        ShiftQuality::Medium
+    );
+    assert_eq!(
+        make_sig(ShiftSource::Gnn, 0, 0.40).quality(NmrNucleus::H1),
+        ShiftQuality::Rough
+    );
+    assert_eq!(
+        make_sig(ShiftSource::Ensemble, 6, 0.90).quality(NmrNucleus::C13),
+        ShiftQuality::Good
+    );
+    assert_eq!(
+        make_sig(ShiftSource::Additivity, 0, 0.70).quality(NmrNucleus::C13),
+        ShiftQuality::Rough
+    );
+
+    // P2-7: Gnn and Additivity report Measured in = "-" (solvent = None), never requested solvent
+    let c13_gnn = predict_nmr_with_options(
+        &etoh,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &NmrPredictOptions {
+            mode: NmrPredictorMode::GnnOnly,
+            ..Default::default()
+        },
+    );
+    for sig in &c13_gnn.signals {
+        assert_eq!(sig.source, ShiftSource::Gnn);
+        assert_eq!(sig.solvent, None);
+    }
+    let gnn_tsv = c13_gnn.details_tsv();
+    for line in gnn_tsv.lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols[4], "-", "GNN Measured-in column must be '-'");
+    }
+
+    let c13_add = predict_nmr_with_options(
+        &etoh,
+        NmrNucleus::C13,
+        Some("DMSO-d6"),
+        &NmrPredictOptions {
+            mode: NmrPredictorMode::Additivity,
+            ..Default::default()
+        },
+    );
+    for sig in &c13_add.signals {
+        assert_eq!(sig.source, ShiftSource::Additivity);
+        assert_eq!(sig.solvent, None);
+    }
+    for line in c13_add.details_tsv().lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols[4], "-", "Additivity Measured-in column must be '-'");
+    }
+
+    // Main-table HOSE hit reports "any solvent", not fabricated requested solvent
+    let h1_gnn = predict_nmr_with_options(
+        &etoh,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &NmrPredictOptions {
+            mode: NmrPredictorMode::GnnOnly,
+            ..Default::default()
+        },
+    );
+    for line in h1_gnn.details_tsv().lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols[6], "-", "1H GNN Measured-in column must be '-'");
+    }
+
+    // P2-9: Full (unpruned) HOSE table parity: L6 count=1 hit stops search and does NOT fall back to L5 count=20 in Ensemble mode
+    let mut unpruned_entries = [
+        (
+            fnv1a_code_hash(NmrNucleus::C13, &c0_codes[6]),
+            1840i16,
+            50u16,
+            1u16,
+        ),
+        (
+            fnv1a_code_hash(NmrNucleus::C13, &c0_codes[5]),
+            1950i16,
+            80u16,
+            20u16,
+        ),
+        (
+            fnv1a_code_hash(NmrNucleus::C13, &c1_codes[6]),
+            5830i16,
+            50u16,
+            1u16,
+        ),
+        (
+            fnv1a_code_hash(NmrNucleus::C13, &c1_codes[5]),
+            5950i16,
+            80u16,
+            20u16,
+        ),
+    ];
+    unpruned_entries.sort_by_key(|e| e.0);
+    let unpruned_tables = OnmrTables {
+        c13: OnmrShiftTable {
+            hashes: unpruned_entries.iter().map(|e| e.0).collect(),
+            shifts_centi_ppm: unpruned_entries.iter().map(|e| e.1).collect(),
+            sds_centi_ppm: unpruned_entries.iter().map(|e| e.2).collect(),
+            counts: unpruned_entries.iter().map(|e| e.3).collect(),
+        },
+        h1: OnmrShiftTable::default(),
+        solvent_c13: None,
+        solvent_h1: None,
+    };
+    let ens_unpruned = predict_nmr(
+        &etoh,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        Some(&unpruned_tables),
+    );
+    for sig in &ens_unpruned.signals {
+        assert_eq!(
+            sig.source,
+            ShiftSource::Gnn,
+            "Ensemble must reject L6 count=1 instead of falling back to L5 count=20"
+        );
+        assert_eq!(sig.sphere_level, 0);
+    }
+    let hose_unpruned = predict_nmr_with_options(
+        &etoh,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &NmrPredictOptions {
+            mode: NmrPredictorMode::HoseOnly,
+            custom_hose: Some(&unpruned_tables),
+            custom_gnn: None,
+        },
+    );
+    for sig in &hose_unpruned.signals {
+        assert_eq!(sig.source, ShiftSource::Hose);
+        assert_eq!(sig.sphere_level, 6);
+    }
+
+    // P2-10: CD3OD ("Methanol-d4 (CD3OD)") exchanges labile protons consistently with D2O;
+    //        None / empty solvent normalizes to "unreported" (not "CDCl3").
+    assert!(is_exchanging_solvent("CD3OD"));
+    assert!(is_exchanging_solvent("Methanol-d4 (CD3OD)"));
+    assert!(is_exchanging_solvent("CD₃OD"));
+    assert!(is_exchanging_solvent("Deuteriumoxide (D2O)"));
+    assert!(!is_exchanging_solvent("CDCl3"));
+    assert!(!is_exchanging_solvent("DMSO-d6"));
+
+    let h1_meod = predict_nmr(&etoh, NmrNucleus::H1, Some("Methanol-d4 (CD3OD)"), None);
+    assert_eq!(
+        h1_meod.signals.len(),
+        2,
+        "Labile OH must exchange in Methanol-d4 (CD3OD) like D2O"
+    );
+    let h1_unrep = predict_nmr(&etoh, NmrNucleus::H1, None, None);
+    assert_eq!(h1_unrep.solvent, "unreported");
+    let h1_empty = predict_nmr(&etoh, NmrNucleus::H1, Some("   "), None);
+    assert_eq!(h1_empty.solvent, "unreported");
+
+    // P2-11: Suppress dissociated mineral acid / halide protons (ClH, BrH, IH, FH)
+    for salt_smiles in ["CCN.Cl", "CCN.Br", "CCN.I", "CCN.F", "CCN.[H]Cl"] {
+        let salt = AnalytMol::from_smiles(salt_smiles).unwrap();
+        let h1_salt = predict_nmr(&salt, NmrNucleus::H1, Some("CDCl3"), None);
+        assert!(
+            h1_salt
+                .signals
+                .iter()
+                .all(|s| !matches!(s.group_label.as_str(), "ClH" | "BrH" | "IH" | "FH")),
+            "Mineral acid halide proton leaked in {salt_smiles}: {:?}",
+            h1_salt.signals
+        );
+    }
+
+    // P2-15: Per-signal shift & sd_ppm sanity bounds clamp extreme values cleanly
+    let mut extreme_entries = [
+        (
+            fnv1a_code_hash(NmrNucleus::C13, &c0_codes[6]),
+            32500i16, // 325.00 ppm -> clamped to 300.0 ppm
+            0u16,
+            10u16,
+        ),
+        (
+            fnv1a_code_hash(NmrNucleus::C13, &c1_codes[6]),
+            -15000i16, // -150.00 ppm -> clamped to -100.0 ppm
+            3000u16,   // 30.00 ppm -> clamped to <= 25.0 ppm
+            10u16,
+        ),
+    ];
+    extreme_entries.sort_by_key(|e| e.0);
+    let extreme_tables = OnmrTables {
+        c13: OnmrShiftTable {
+            hashes: extreme_entries.iter().map(|e| e.0).collect(),
+            shifts_centi_ppm: extreme_entries.iter().map(|e| e.1).collect(),
+            sds_centi_ppm: extreme_entries.iter().map(|e| e.2).collect(),
+            counts: extreme_entries.iter().map(|e| e.3).collect(),
+        },
+        h1: OnmrShiftTable::default(),
+        solvent_c13: None,
+        solvent_h1: None,
+    };
+    let clamped_c13 = predict_nmr_with_options(
+        &etoh,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &NmrPredictOptions {
+            mode: NmrPredictorMode::HoseOnly,
+            custom_hose: Some(&extreme_tables),
+            custom_gnn: None,
+        },
+    );
+    for sig in &clamped_c13.signals {
+        assert!(
+            (-100.0..=300.0).contains(&sig.shift_ppm),
+            "13C shift_ppm={} out of sanity bounds",
+            sig.shift_ppm
+        );
+        assert!(
+            (0.10..=25.0).contains(&sig.sd_ppm),
+            "13C sd_ppm={} out of sanity bounds",
+            sig.sd_ppm
+        );
+    }
 }

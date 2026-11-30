@@ -157,6 +157,19 @@ pub struct PredictedGroup1D {
     pub couplings_hz: Vec<f64>,
 }
 
+/// Normalize a predicted shift standard deviation `sd_ppm` for assignment scoring:
+/// positive finite values are floored to `0.50` ppm (`13C`) or `0.06` ppm (`1H`),
+/// while non-positive or non-finite values fall back to `4.0` ppm (`13C`) or `0.40` ppm (`1H`).
+fn normalize_sd_ppm(raw_sd: f64, is_c13: bool) -> f64 {
+    let min_sd = if is_c13 { 0.50 } else { 0.06 };
+    let default_sd = if is_c13 { 4.0 } else { 0.40 };
+    if raw_sd.is_finite() && raw_sd > 0.0 {
+        raw_sd.max(min_sd)
+    } else {
+        default_sd
+    }
+}
+
 impl PredictedGroup1D {
     /// Construct a predicted group from a [`SpectrumSignal1D`] entry.
     pub fn from_spectrum_signal(group_idx: usize, sig: &SpectrumSignal1D, is_c13: bool) -> Self {
@@ -194,13 +207,7 @@ impl PredictedGroup1D {
             } else {
                 format_atom_group_label(&sig.atoms, group_idx, is_c13)
             };
-        let min_sd = if is_c13 { 0.50 } else { 0.06 };
-        let default_sd = if is_c13 { 4.0 } else { 0.40 };
-        let sd_ppm = if sig.sd_ppm.is_finite() && sig.sd_ppm > 0.0 {
-            sig.sd_ppm.max(min_sd)
-        } else {
-            default_sd
-        };
+        let sd_ppm = normalize_sd_ppm(sig.sd_ppm, is_c13);
         let couplings_hz =
             deduplicate_couplings_hz(&sig.couplings.iter().map(|c| c.j_hz).collect::<Vec<f64>>());
         Self {
@@ -317,6 +324,10 @@ impl AutoAssign1DResult {
     }
 }
 
+/// Student-t degrees of freedom (`ν = 5`) for heavy-tailed 1D shift likelihood scoring,
+/// matching the calibrated `nmr_gnn` / `nmr_predict` Student-t NLL scale.
+const STUDENT_T_NU: f64 = 5.0;
+
 /// Configuration weights for 1D experimental-to-predicted Hungarian assignment.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct AssignWeights {
@@ -340,7 +351,7 @@ impl AssignWeights {
                 weight_shift: 1.0,
                 weight_integral: 0.05,
                 weight_multiplicity: 0.0,
-                unassigned_cost: 9.0,
+                unassigned_cost: 12.0,
             }
         } else {
             Self {
@@ -350,7 +361,7 @@ impl AssignWeights {
                 weight_shift: 1.0,
                 weight_integral: 0.65,
                 weight_multiplicity: 0.55,
-                unassigned_cost: 9.0,
+                unassigned_cost: 12.0,
             }
         }
     }
@@ -382,6 +393,30 @@ pub fn predicted_groups_from_signals(
         .enumerate()
         .filter(|(_, s)| s.ppm.is_finite())
         .map(|(i, s)| PredictedGroup1D::from_spectrum_signal(i, s, is_c13))
+        .collect()
+}
+
+/// Convert a slice of predicted [`SpectrumSignal1D`] items and aligned calibrated uncertainties
+/// (`sd_ppms`, one per signal) into [`PredictedGroup1D`] records with `sd_ppm` populated
+/// (floored at `0.50` ppm for `13C` / `0.06` ppm for `1H`, or defaulted when missing/invalid).
+/// Non-finite (`NaN`/`±∞`) chemical shifts are excluded cleanly.
+pub fn predicted_groups_from_signals_with_sd(
+    signals: &[SpectrumSignal1D],
+    sd_ppms: &[f64],
+    nucleus: &str,
+) -> Vec<PredictedGroup1D> {
+    let is_c13 = is_carbon_nucleus(nucleus);
+    signals
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.ppm.is_finite())
+        .map(|(i, s)| {
+            let mut g = PredictedGroup1D::from_spectrum_signal(i, s, is_c13);
+            if let Some(&sd) = sd_ppms.get(i) {
+                g.sd_ppm = normalize_sd_ppm(sd, is_c13);
+            }
+            g
+        })
         .collect()
 }
 
@@ -686,23 +721,34 @@ fn integral_scale_factor(
     }
 }
 
-/// Compute the pairwise assignment cost between one predicted group and one experimental peak.
-/// Returns a prohibitive cost (`1e6`) when either chemical shift is non-finite (`NaN`/`±∞`).
-fn pairwise_cost(
+/// Compute `(total_shift_cost, residual_fit_cost)` for a chemical shift residual under a
+/// heteroscedastic Student-t (`ν = 5`) negative log-likelihood plus `2.0 * ln(σ / σ_floor)`
+/// normalization penalty so wide-uncertainty predictions cannot unfairly undercut tight ones.
+fn shift_nll_and_fit(
+    pred_ppm: f64,
+    obs_ppm: f64,
+    sigma: f64,
+    weights: AssignWeights,
+) -> (f64, f64) {
+    let z = (obs_ppm - pred_ppm).abs() / sigma;
+    let fit = weights.weight_shift * (STUDENT_T_NU + 1.0) * (1.0 + (z * z) / STUDENT_T_NU).ln();
+    let log_norm = weights.weight_shift * 2.0 * (sigma / weights.sigma_floor_ppm).max(1.0).ln();
+    (fit + log_norm, fit)
+}
+
+/// Compute `(total_cost, residual_fit_cost)` between one predicted group and one experimental peak.
+/// Returns `(1e6, 1e6)` when either chemical shift is non-finite (`NaN`/`±∞`).
+fn pairwise_cost_and_fit(
     group: &PredictedGroup1D,
     peak: &ExperimentalPeak1D,
     weights: AssignWeights,
     int_scale: f64,
-) -> f64 {
+) -> (f64, f64) {
     if !group.shift_ppm.is_finite() || !peak.ppm.is_finite() {
-        return 1e6;
+        return (1e6, 1e6);
     }
-    let pred_ppm = group.shift_ppm;
-    let obs_ppm = peak.ppm;
     let sigma = weights.effective_sigma(group);
-
-    let z_shift = (obs_ppm - pred_ppm).abs() / sigma;
-    let c_shift = weights.weight_shift * z_shift * z_shift;
+    let (c_shift, c_shift_fit) = shift_nll_and_fit(group.shift_ppm, peak.ppm, sigma, weights);
 
     let c_int = if weights.weight_integral > 0.0 {
         if let Some(obs_int) = peak.integral.filter(|v| v.is_finite() && *v > 0.0) {
@@ -724,28 +770,43 @@ fn pairwise_cost(
         0.0
     };
 
-    (c_shift + c_int + c_mult).min(1e4)
+    (
+        (c_shift + c_int + c_mult).min(1e4),
+        (c_shift_fit + c_int + c_mult).min(1e4),
+    )
 }
 
-/// Compute confidence in `[0.0, 1.0]` from pairwise fit cost and assignment margin.
-fn confidence_from_cost_and_margin(cost_ij: f64, margin: f64) -> f64 {
-    let fit_factor = (-0.25 * cost_ij.max(0.0)).exp();
+/// Compute the pairwise assignment cost between one predicted group and one experimental peak.
+/// Returns a prohibitive cost (`1e6`) when either chemical shift is non-finite (`NaN`/`±∞`).
+fn pairwise_cost(
+    group: &PredictedGroup1D,
+    peak: &ExperimentalPeak1D,
+    weights: AssignWeights,
+    int_scale: f64,
+) -> f64 {
+    pairwise_cost_and_fit(group, peak, weights, int_scale).0
+}
+
+/// Compute confidence in `[0.0, 1.0]` from pairwise residual fit cost and assignment margin.
+fn confidence_from_cost_and_margin(fit_cost_ij: f64, margin: f64) -> f64 {
+    let fit_factor = (-0.25 * fit_cost_ij.max(0.0)).exp();
     let margin_factor = 1.0 / (1.0 + (-margin.max(0.0)).exp());
     (fit_factor * margin_factor).clamp(0.0, 1.0)
 }
 
 /// Optimally assign collected experimental 1D NMR peaks (`¹H` or `¹³C`) to predicted
-/// chemically-equivalent structure groups via exact Kuhn–Munkres (Hungarian) bipartite matching,
+/// chemically-equivalent structure groups via exact Kuhn-Munkres (Hungarian) bipartite matching,
 /// followed by integral-capacity-aware many-to-one composite multiplet matching (e.g. a 5H
 /// toluene aromatic multiplet covering 2H + 2H + 1H aromatic groups).
 ///
 /// The cost matrix combines:
-/// 1. Normalized squared chemical shift residual `(Δδ / σ)^2`,
+/// 1. Heteroscedastic Student-t (`ν = 5`) chemical shift negative log-likelihood plus
+///    `2 ln(σ / σ_floor)` uncertainty normalization penalty,
 /// 2. Relative integral consistency (for ¹H when integrals are available), and
 /// 3. Multiplicity pattern compatibility (for ¹H when multiplicities are available).
 ///
-/// Unmatched groups (outliers beyond the `3σ` cutoff or missing peaks) and unmatched experimental
-/// peaks (solvent/impurity resonances) are handled natively via augmented dummy columns.
+/// Unmatched groups (outliers beyond the unassigned cutoff or missing peaks) and unmatched
+/// experimental peaks (solvent/impurity resonances) are handled natively via augmented dummy columns.
 pub fn auto_assign_1d_to_structure(
     predicted: &[PredictedGroup1D],
     experimental: &[ExperimentalPeak1D],
@@ -857,10 +918,13 @@ pub fn auto_assign_1d_to_structure_with_locks(
         // Pass 1: Augmented `nf x (mf + nf)` 1-to-1 Hungarian matching
         let total_cols = mf + nf;
         let mut aug_cost = vec![vec![weights.unassigned_cost; total_cols]; nf];
+        let mut aug_fit_cost = vec![vec![weights.unassigned_cost; mf]; nf];
         for (fr_i, &row) in free_rows.iter().enumerate() {
             for (fc_j, &col) in free_cols.iter().enumerate() {
-                aug_cost[fr_i][fc_j] =
-                    pairwise_cost(&predicted[row], &experimental[col], weights, int_scale);
+                let (tot, fit) =
+                    pairwise_cost_and_fit(&predicted[row], &experimental[col], weights, int_scale);
+                aug_cost[fr_i][fc_j] = tot;
+                aug_fit_cost[fr_i][fc_j] = fit;
             }
         }
 
@@ -911,7 +975,8 @@ pub fn auto_assign_1d_to_structure_with_locks(
                             0.0
                         }
                     };
-                    row_confidence[row] = confidence_from_cost_and_margin(c_ij, margin);
+                    let fit_ij = aug_fit_cost[fr_i][assigned_c];
+                    row_confidence[row] = confidence_from_cost_and_margin(fit_ij, margin);
                 }
             } else {
                 matched_col_for_row[row] = None;
@@ -1001,8 +1066,7 @@ pub fn auto_assign_1d_to_structure_with_locks(
                         continue;
                     }
 
-                    let z_shift = (pk.ppm - g.shift_ppm).abs() / sigma;
-                    let c_shift = weights.weight_shift * z_shift * z_shift;
+                    let (c_shift, _) = shift_nll_and_fit(g.shift_ppm, pk.ppm, sigma, weights);
                     if c_shift > weights.unassigned_cost {
                         continue;
                     }
@@ -1065,10 +1129,10 @@ pub fn auto_assign_1d_to_structure_with_locks(
                 }
                 let g = &predicted[row];
                 let sigma = weights.effective_sigma(g);
-                let z_shift = (pk.ppm - g.shift_ppm).abs() / sigma;
-                let c_shift = weights.weight_shift * z_shift * z_shift;
+                let (c_shift, c_shift_fit) = shift_nll_and_fit(g.shift_ppm, pk.ppm, sigma, weights);
                 let c_mult = composite_mult_cost(g, pk);
                 let comp_cost = (c_shift + c_int_comp + c_mult).min(1e4);
+                let comp_fit_cost = (c_shift_fit + c_int_comp + c_mult).min(1e4);
                 row_cost[row] = comp_cost;
 
                 if locked_row_to_col.contains_key(&row) {
@@ -1084,7 +1148,7 @@ pub fn auto_assign_1d_to_structure_with_locks(
                         }
                     }
                     let margin = (runner_up - comp_cost).max(0.0);
-                    row_confidence[row] = confidence_from_cost_and_margin(comp_cost, margin);
+                    row_confidence[row] = confidence_from_cost_and_margin(comp_fit_cost, margin);
                 }
             }
         }
@@ -1258,11 +1322,11 @@ pub fn swap_or_lock_assignment(
             if let (Some(pk_id), Some(group)) = (pk_opt, g) {
                 if let Some(peak) = res.experimental_peaks.iter().find(|p| p.peak_idx == pk_id) {
                     if peak.ppm.is_finite() && group.shift_ppm.is_finite() {
-                        let c = pairwise_cost(&group, peak, weights, int_scale);
+                        let (c, fit_c) = pairwise_cost_and_fit(&group, peak, weights, int_scale);
                         let conf = if locked_flag {
                             1.0
                         } else {
-                            confidence_from_cost_and_margin(c, 1.0)
+                            confidence_from_cost_and_margin(fit_c, 1.0)
                         };
                         let entry = &mut res.assignments[r];
                         entry.peak_idx = Some(pk_id);

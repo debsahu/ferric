@@ -7,7 +7,8 @@ use nmr_core::octet_assign::{
     auto_assign_1d_to_structure, auto_assign_1d_to_structure_with_locks, c13_frequency_mhz,
     decimate_trace_peak_preserving, extract_experimental_peaks_from_spectrum,
     extract_experimental_peaks_full_res, format_acs_with_atom_labels,
-    predicted_groups_from_signals, swap_or_lock_assignment, ExperimentalPeak1D, PredictedGroup1D,
+    predicted_groups_from_signals, predicted_groups_from_signals_with_sd, swap_or_lock_assignment,
+    ExperimentalPeak1D, PredictedGroup1D,
 };
 use nmr_core::octet_render::{SceneSpectrum1D, SpectrumSignal1D};
 
@@ -1012,8 +1013,12 @@ fn t24_4d_calibrated_sd_ppm_from_nmr_prediction_flows_into_cost_and_confidence()
     bad_sig.sd_ppm = 0.0;
     assert!((PredictedGroup1D::from_nmr_signal(0, &bad_sig, false).sd_ppm - 0.40).abs() < 1e-12);
 
-    // 2. Verify tighter calibrated sd_ppm increases (delta / sigma)^2 shift cost for an off-center peak
-    //    instead of being flattened to 3.5 ppm (13C) or 0.35 ppm (1H).
+    // 2. Verify heteroscedastic Student-t + 2 ln(sigma / sigma_floor) scoring:
+    //    - At moderate residual (+1.5 ppm), the 2 ln(sigma / sigma_floor) normalization penalty
+    //      causes tight calibrated sd_ppm (0.9) to beat wide sd_ppm (3.6) instead of wide sigma
+    //      unfairly winning on small z alone.
+    //    - At larger residual (+3.0 ppm, >3 sigma for tight vs <1 sigma for wide), tight exceeds
+    //      its uncertainty and incurs higher cost & lower confidence than wide.
     let mut wide_sig = base_sig.clone();
     wide_sig.sd_ppm = 3.6;
     let tight_pred = NmrPrediction {
@@ -1028,25 +1033,44 @@ fn t24_4d_calibrated_sd_ppm_from_nmr_prediction_flows_into_cost_and_confidence()
     };
     let groups_tight = PredictedGroup1D::from_nmr_prediction(&tight_pred);
     let groups_wide = PredictedGroup1D::from_nmr_prediction(&wide_pred);
-    let offset_peak = vec![ExperimentalPeak1D {
+    let moderate_peak = vec![ExperimentalPeak1D {
         peak_idx: 0,
-        ppm: 59.8, // +1.5 ppm residual: 1.67 sigma under tight (0.9), 0.42 sigma under wide (3.6)
+        ppm: 59.8, // +1.5 ppm residual
         integral: None,
         multiplicity: None,
         couplings_hz: vec![],
         intensity: 1.0,
     }];
-    let res_tight = auto_assign_1d_to_structure(&groups_tight, &offset_peak, "13C", 100.6, "CDCl3");
-    let res_wide = auto_assign_1d_to_structure(&groups_wide, &offset_peak, "13C", 100.6, "CDCl3");
+    let res_tight_mod =
+        auto_assign_1d_to_structure(&groups_tight, &moderate_peak, "13C", 100.6, "CDCl3");
+    let res_wide_mod =
+        auto_assign_1d_to_structure(&groups_wide, &moderate_peak, "13C", 100.6, "CDCl3");
+    assert!(
+        res_tight_mod.assignments[0].cost < res_wide_mod.assignments[0].cost,
+        "Heteroscedastic log(sigma) penalty must prevent wide sigma from beating tight at +1.5 ppm: tight={}, wide={}",
+        res_tight_mod.assignments[0].cost,
+        res_wide_mod.assignments[0].cost
+    );
+
+    let far_peak = vec![ExperimentalPeak1D {
+        peak_idx: 0,
+        ppm: 61.3, // +3.0 ppm residual: 3.33 sigma under tight (0.9), 0.83 sigma under wide (3.6)
+        integral: None,
+        multiplicity: None,
+        couplings_hz: vec![],
+        intensity: 1.0,
+    }];
+    let res_tight = auto_assign_1d_to_structure(&groups_tight, &far_peak, "13C", 100.6, "CDCl3");
+    let res_wide = auto_assign_1d_to_structure(&groups_wide, &far_peak, "13C", 100.6, "CDCl3");
     assert!(
         res_tight.assignments[0].cost > res_wide.assignments[0].cost + 2.0,
-        "Tight calibrated sd_ppm must yield strictly higher z^2 cost: tight={}, wide={}",
+        "Outside tight sigma (+3.0 ppm = 3.33 sigma), tight must yield strictly higher cost than wide: tight={}, wide={}",
         res_tight.assignments[0].cost,
         res_wide.assignments[0].cost
     );
     assert!(
         res_tight.assignments[0].confidence < res_wide.assignments[0].confidence,
-        "Higher shift residual z^2 must yield lower confidence: tight={}, wide={}",
+        "Higher shift residual z must yield lower confidence: tight={}, wide={}",
         res_tight.assignments[0].confidence,
         res_wide.assignments[0].confidence
     );
@@ -1098,4 +1122,206 @@ fn t24_4d_calibrated_sd_ppm_from_nmr_prediction_flows_into_cost_and_confidence()
     assert_eq!(assign_res.assignments[1].peak_idx, Some(2));
     assert_eq!(assign_res.assignments[2].peak_idx, Some(1));
     assert_eq!(assign_res.assignments[3].peak_idx, Some(0));
+}
+
+#[test]
+fn p1_7_predicted_groups_from_signals_with_sd_and_heteroscedastic_student_t_cost() {
+    // 1. Verify `predicted_groups_from_signals_with_sd` populates calibrated `sd_ppm`,
+    //    floors tiny values, and defaults invalid/missing entries while preserving `predicted_groups_from_signals`.
+    let signals = vec![
+        SpectrumSignal1D {
+            ppm: 58.3,
+            multiplicity: "s".to_string(),
+            couplings_hz: vec![],
+            integral: 1.0,
+            atom_indices: vec![1],
+            assignment_label: Some("CH2O".to_string()),
+        },
+        SpectrumSignal1D {
+            ppm: 18.4,
+            multiplicity: "s".to_string(),
+            couplings_hz: vec![],
+            integral: 1.0,
+            atom_indices: vec![0],
+            assignment_label: Some("CH3".to_string()),
+        },
+        SpectrumSignal1D {
+            ppm: 128.0,
+            multiplicity: "s".to_string(),
+            couplings_hz: vec![],
+            integral: 1.0,
+            atom_indices: vec![2],
+            assignment_label: Some("Ar".to_string()),
+        },
+        SpectrumSignal1D {
+            ppm: f64::NAN,
+            multiplicity: "s".to_string(),
+            couplings_hz: vec![],
+            integral: 1.0,
+            atom_indices: vec![3],
+            assignment_label: Some("Invalid".to_string()),
+        },
+    ];
+    let sds = vec![0.85, 0.10, f64::NAN];
+    let groups_c13 = predicted_groups_from_signals_with_sd(&signals, &sds, "13C");
+    assert_eq!(groups_c13.len(), 3);
+    assert!((groups_c13[0].sd_ppm - 0.85).abs() < 1e-12);
+    assert!((groups_c13[1].sd_ppm - 0.50).abs() < 1e-12); // floored at 0.50 for 13C
+    assert!((groups_c13[2].sd_ppm - 4.0).abs() < 1e-12); // NaN falls back to 4.0
+
+    let groups_h1 = predicted_groups_from_signals_with_sd(&signals[..2], &[0.01, 0.22], "1H");
+    assert!((groups_h1[0].sd_ppm - 0.06).abs() < 1e-12); // floored at 0.06 for 1H
+    assert!((groups_h1[1].sd_ppm - 0.22).abs() < 1e-12);
+
+    // Legacy `predicted_groups_from_signals` continues to use fixed defaults cleanly
+    let groups_legacy = predicted_groups_from_signals(&signals, "13C");
+    assert_eq!(groups_legacy.len(), 3);
+    assert!((groups_legacy[0].sd_ppm - 4.0).abs() < 1e-12);
+
+    // 2. Competitive matching with a missing peak:
+    //    Tight high-confidence group (pred 50.0, sd=0.60) vs ambiguous wide-sigma group (pred 52.0, sd=5.0)
+    //    competing for a single observed peak at 50.6 ppm.
+    //    Without 2*ln(sigma/floor), wide sigma had smaller z (0.28 < 1.0) and stole the peak;
+    //    with heteroscedastic Student-t + 2*ln(sigma/floor), the tight close prediction wins!
+    let comp_groups = vec![
+        PredictedGroup1D {
+            group_idx: 0,
+            atom_indices: vec![0],
+            label: "C-tight".to_string(),
+            shift_ppm: 50.0,
+            sd_ppm: 0.60,
+            expected_integral: 1.0,
+            multiplicity: "s".to_string(),
+            couplings_hz: vec![],
+        },
+        PredictedGroup1D {
+            group_idx: 1,
+            atom_indices: vec![1],
+            label: "C-wide".to_string(),
+            shift_ppm: 52.0,
+            sd_ppm: 5.00,
+            expected_integral: 1.0,
+            multiplicity: "s".to_string(),
+            couplings_hz: vec![],
+        },
+    ];
+    let single_peak = vec![ExperimentalPeak1D {
+        peak_idx: 0,
+        ppm: 50.6,
+        integral: None,
+        multiplicity: None,
+        couplings_hz: vec![],
+        intensity: 1.0,
+    }];
+    let comp_res = auto_assign_1d_to_structure(&comp_groups, &single_peak, "13C", 125.7, "CDCl3");
+    assert_eq!(comp_res.matched_count, 1);
+    assert_eq!(
+        comp_res.assignments[0].peak_idx,
+        Some(0),
+        "Tight high-confidence group must win peak over wide-sigma competitor: {:?}",
+        comp_res.assignments
+    );
+    assert_eq!(comp_res.assignments[1].peak_idx, None);
+
+    // Equal residuals: tight sd (0.60) also beats wide sd (5.00) at 0.5 ppm residual
+    let equal_res_groups = vec![
+        PredictedGroup1D {
+            group_idx: 0,
+            atom_indices: vec![0],
+            label: "C-tight".to_string(),
+            shift_ppm: 50.0,
+            sd_ppm: 0.60,
+            expected_integral: 1.0,
+            multiplicity: "s".to_string(),
+            couplings_hz: vec![],
+        },
+        PredictedGroup1D {
+            group_idx: 1,
+            atom_indices: vec![1],
+            label: "C-wide".to_string(),
+            shift_ppm: 51.0,
+            sd_ppm: 5.00,
+            expected_integral: 1.0,
+            multiplicity: "s".to_string(),
+            couplings_hz: vec![],
+        },
+    ];
+    let mid_peak = vec![ExperimentalPeak1D {
+        peak_idx: 0,
+        ppm: 50.5,
+        integral: None,
+        multiplicity: None,
+        couplings_hz: vec![],
+        intensity: 1.0,
+    }];
+    let eq_res = auto_assign_1d_to_structure(&equal_res_groups, &mid_peak, "13C", 125.7, "CDCl3");
+    assert_eq!(eq_res.assignments[0].peak_idx, Some(0));
+    assert_eq!(eq_res.assignments[1].peak_idx, None);
+
+    // 3. Unassigned dummy balance:
+    //    Valid wide-sigma predictions (13C sd=6.0 at 1.0 ppm offset; 1H X-H sd=1.5 at 0.5 ppm offset)
+    //    must NOT collapse to the unassigned dummy, while a severe outlier (100 ppm off) obeys
+    //    Student-t bounded cost and stays unassigned.
+    let wide_valid_13c = vec![PredictedGroup1D {
+        group_idx: 0,
+        atom_indices: vec![0],
+        label: "C-wide-valid".to_string(),
+        shift_ppm: 120.0,
+        sd_ppm: 6.0,
+        expected_integral: 1.0,
+        multiplicity: "s".to_string(),
+        couplings_hz: vec![],
+    }];
+    let pk_13c = vec![ExperimentalPeak1D {
+        peak_idx: 0,
+        ppm: 121.0,
+        integral: None,
+        multiplicity: None,
+        couplings_hz: vec![],
+        intensity: 1.0,
+    }];
+    let res_wide_c = auto_assign_1d_to_structure(&wide_valid_13c, &pk_13c, "13C", 125.7, "CDCl3");
+    assert_eq!(
+        res_wide_c.matched_count, 1,
+        "Valid wide-sigma 13C prediction must assign instead of collapsing to dummy"
+    );
+
+    let wide_valid_xh = vec![PredictedGroup1D {
+        group_idx: 0,
+        atom_indices: vec![0],
+        label: "OH".to_string(),
+        shift_ppm: 5.0,
+        sd_ppm: 1.5,
+        expected_integral: 1.0,
+        multiplicity: "br s".to_string(),
+        couplings_hz: vec![],
+    }];
+    let pk_xh = vec![ExperimentalPeak1D {
+        peak_idx: 0,
+        ppm: 5.5,
+        integral: Some(1.0),
+        multiplicity: Some("br s".to_string()),
+        couplings_hz: vec![],
+        intensity: 1.0,
+    }];
+    let res_wide_xh = auto_assign_1d_to_structure(&wide_valid_xh, &pk_xh, "1H", 500.0, "CDCl3");
+    assert_eq!(
+        res_wide_xh.matched_count, 1,
+        "Valid wide-sigma X-H prediction must assign instead of collapsing to dummy"
+    );
+
+    let outlier_pk = vec![ExperimentalPeak1D {
+        peak_idx: 0,
+        ppm: 220.0, // +100 ppm outlier
+        integral: None,
+        multiplicity: None,
+        couplings_hz: vec![],
+        intensity: 1.0,
+    }];
+    let res_outlier =
+        auto_assign_1d_to_structure(&wide_valid_13c, &outlier_pk, "13C", 125.7, "CDCl3");
+    assert_eq!(
+        res_outlier.matched_count, 0,
+        "Severe +100 ppm outlier must remain unassigned"
+    );
 }
