@@ -1070,13 +1070,22 @@ fn build_dummy_v2_bundle(shared: bool, trained: bool) -> NmrGnnBundle {
 
 #[test]
 fn test_v2_codec_roundtrip_tamper_and_v1_backward_compat() {
-    // 1. Existing embedded V1 bundle still decodes cleanly via from_bytes.
-    let v1_bytes = include_bytes!("../data/nmr_gnn_v1.bin");
-    let v1_bundle = NmrGnnBundle::from_bytes(v1_bytes).expect("decode embedded V1 bundle");
+    // 1. V1 bundle format backward compatibility via FERRIC_NMRGNN_V1 blob + embedded V2 bundle.
+    let v1_bytes = build_dummy_bundle(true).to_bytes().expect("serialize V1");
+    let v1_bundle = NmrGnnBundle::from_bytes(&v1_bytes).expect("decode V1 bundle");
     assert_eq!(v1_bundle.version, FERRIC_NMRGNN_VERSION);
     assert!(v1_bundle.weights_trained);
     let asp = AnalytMol::from_smiles("CC(=O)Oc1ccccc1C(=O)O").unwrap();
     assert_eq!(v1_bundle.predict_c13(&asp, Some("CDCl3")).unwrap().len(), 9);
+
+    let v2_shipped_bytes = include_bytes!("../data/nmr_gnn_v2.bin");
+    let v2_shipped = NmrGnnBundle::from_bytes(v2_shipped_bytes).expect("decode embedded V2 bundle");
+    assert_eq!(v2_shipped.version, FERRIC_NMRGNN_VERSION_V2);
+    assert!(v2_shipped.weights_trained);
+    assert_eq!(
+        v2_shipped.predict_c13(&asp, Some("CDCl3")).unwrap().len(),
+        9
+    );
 
     // 2. Both shared_dual_head=true and shared_dual_head=false V2 roundtrips + SHA-256 tamper rejection.
     for shared in [true, false] {

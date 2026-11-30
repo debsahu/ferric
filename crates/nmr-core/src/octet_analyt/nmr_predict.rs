@@ -4398,11 +4398,11 @@ pub struct NmrPredictOptions<'a> {
 static EMBEDDED_GNN_ENSEMBLE: OnceLock<Result<NmrGnnEnsemble, NmrGnnError>> = OnceLock::new();
 static EMBEDDED_HOSE_TABLES: OnceLock<Result<OnmrTables, String>> = OnceLock::new();
 
-/// Lazily decode and SHA-256 verify the embedded Option-1 GINE ensemble (`nmr_gnn_v1.bin`).
+/// Lazily decode and SHA-256 verify the embedded V2 Edge-Gated ensemble (`nmr_gnn_v2.bin`).
 pub fn embedded_gnn_ensemble() -> Result<&'static NmrGnnEnsemble, NmrGnnError> {
     EMBEDDED_GNN_ENSEMBLE
         .get_or_init(|| {
-            let bytes = include_bytes!("../../data/nmr_gnn_v1.bin");
+            let bytes = include_bytes!("../../data/nmr_gnn_v2.bin");
             NmrGnnBundle::from_bytes(bytes)
         })
         .as_ref()
