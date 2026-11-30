@@ -4,12 +4,16 @@
 //! Provenance & Licence:
 //! Ported/adapted from Octet-Draw by Sam Ellis (<https://github.com/SamChemMan/Octet-Draw>, Apache-2.0)
 //! and published chemical shift additivity / IUPAC nomenclature rules:
-//! - Bremser, W. *Anal. Chim. Acta* **1978**, 103, 355–365 (HOSE 6-sphere topological codes).
-//! - Morgan, H. L. *J. Chem. Doc.* **1965**, 5, 107–113 (extended connectivity symmetry classes).
-//! - Grant, D. M.; Paul, E. G. *J. Am. Chem. Soc.* **1964**, 86, 2984–2990 (¹³C alkane additivity).
-//! - Pascual, C.; Meier, J.; Simon, W. *Helv. Chim. Acta* **1966**, 49, 164–168 (vinylic ¹H additivity).
-//! - Pretsch, E.; Bühlmann, P.; Badertscher, M. *Structure Determination of Organic Compounds:
-//!   Tables of Spectral Data*, 4th ed., Springer, 2009 (¹H/¹³C substituent increments & J-couplings).
+//! - Bremser, W. *Anal. Chim. Acta* **1978**, 103, 355-365 (HOSE 6-sphere topological codes).
+//! - Morgan, H. L. *J. Chem. Doc.* **1965**, 5, 107-113 (extended connectivity symmetry classes).
+//! - Grant, D. M.; Paul, E. G. *J. Am. Chem. Soc.* **1964**, 86, 2984-2990 (13C alkane additivity).
+//! - Lindeman, L. P.; Adams, J. Q. *Anal. Chem.* **1971**, 43, 1245-1252 (13C branched paraffin increments).
+//! - Pascual, C.; Meier, J.; Simon, W. *Helv. Chim. Acta* **1966**, 49, 164-168 (vinylic 1H additivity).
+//! - Pretsch, E.; Buhlmann, P.; Badertscher, M. *Structure Determination of Organic Compounds:
+//!   Tables of Spectral Data*, 4th ed., Springer, 2009 (1H/13C substituent increments & J-couplings).
+//! - Kalinowski, H.-O.; Berger, S.; Braun, S. *Carbon-13 NMR Spectroscopy*, Wiley, 1988.
+//! - Silverstein, R. M.; Webster, F. X.; Kiemle, D. J. *Spectrometric Identification of Organic Compounds*,
+//!   7th ed., Wiley, 2005.
 
 use crate::octet_analyt::nmr_gnn::{self, NmrGnnBundle, NmrGnnError};
 use crate::octet_analyt::{is_metal_element, AnalytBond, AnalytMol, BondStereoTag};
@@ -746,11 +750,13 @@ pub fn all_hose_codes(env: &TopologicalEnv, center: usize) -> Vec<String> {
 enum CarbonHybrid {
     Sp3,
     Sp2Alkene,
+    Sp2Imine,
     Sp2Aromatic,
     Sp2Carbonyl,
     SpAlkyne,
     SpNitrile,
     SpAllene,
+    SpCumulene,
     HaptoCp,
     HaptoArene,
 }
@@ -760,6 +766,7 @@ enum SubstituentKind {
     Alkyl,
     Aryl,
     Alkenyl,
+    Imine,
     Alkynyl,
     CarbonylKetoneAld,
     CarbonylAcidEsterAmide,
@@ -807,12 +814,24 @@ fn classify_carbon_hybrid(env: &TopologicalEnv, i: usize) -> CarbonHybrid {
     let mut n_double = 0usize;
     let mut n_triple = 0usize;
     let mut double_to_terminal_o_s = false;
+    let mut double_to_n = false;
+    let mut all_double_to_c = true;
+    let mut double_partner_c: Option<usize> = None;
     let mut triple_to_n = false;
     for e in &env.edges[i] {
         let b = &env.bonds[e.bond_idx];
         if b.order == 2 {
             n_double += 1;
-            if matches!(env.atoms[e.to].el.as_str(), "O" | "S") && env.edges[e.to].len() == 1 {
+            let el_to = env.atoms[e.to].el.as_str();
+            if el_to != "C" {
+                all_double_to_c = false;
+            } else {
+                double_partner_c = Some(e.to);
+            }
+            if el_to == "N" {
+                double_to_n = true;
+            }
+            if matches!(el_to, "O" | "S") && env.edges[e.to].len() == 1 {
                 double_to_terminal_o_s = true;
             }
         } else if b.order == 3 {
@@ -820,6 +839,15 @@ fn classify_carbon_hybrid(env: &TopologicalEnv, i: usize) -> CarbonHybrid {
             if env.atoms[e.to].el == "N" {
                 triple_to_n = true;
             }
+        }
+    }
+    // Cumulenes (allenes, isocyanates O=C=N-, isothiocyanates S=C=N-, carbodiimides, ketenes)
+    // must be checked before terminal =O/=S so O=C=N-R is not misclassified as an amide carbonyl.
+    if n_double >= 2 && !env.aromatic[i] {
+        if all_double_to_c {
+            return CarbonHybrid::SpAllene;
+        } else {
+            return CarbonHybrid::SpCumulene;
         }
     }
     // Exocyclic =O / =S carbons (including pyridones, xanthines, coumarins) are carbonyls,
@@ -836,22 +864,47 @@ fn classify_carbon_hybrid(env: &TopologicalEnv, i: usize) -> CarbonHybrid {
         } else {
             CarbonHybrid::SpAlkyne
         }
-    } else if n_double >= 2 {
-        CarbonHybrid::SpAllene
     } else if n_double == 1 {
-        CarbonHybrid::Sp2Alkene
+        if double_to_n {
+            CarbonHybrid::Sp2Imine
+        } else if let Some(partner) = double_partner_c {
+            // Terminal allene (=CH2 / =CHR) bonded to central allene carbon
+            let partner_doubles = env.edges[partner]
+                .iter()
+                .filter(|e| env.bonds[e.bond_idx].order == 2)
+                .count();
+            let partner_all_c = env.edges[partner]
+                .iter()
+                .filter(|e| env.bonds[e.bond_idx].order == 2)
+                .all(|e| env.atoms[e.to].el == "C");
+            if partner_doubles >= 2 && partner_all_c {
+                CarbonHybrid::SpAllene
+            } else {
+                CarbonHybrid::Sp2Alkene
+            }
+        } else {
+            CarbonHybrid::Sp2Alkene
+        }
     } else {
         CarbonHybrid::Sp3
     }
 }
 
 fn is_carbonyl_carbon(env: &TopologicalEnv, idx: usize) -> bool {
-    env.atoms[idx].el == "C"
-        && env.edges[idx].iter().any(|e| {
-            env.bonds[e.bond_idx].order == 2
-                && matches!(env.atoms[e.to].el.as_str(), "O" | "S")
-                && env.edges[e.to].len() == 1
-        })
+    if env.atoms[idx].el != "C" {
+        return false;
+    }
+    let mut n_double = 0usize;
+    let mut has_term_os = false;
+    for e in &env.edges[idx] {
+        if env.bonds[e.bond_idx].order == 2 {
+            n_double += 1;
+            if matches!(env.atoms[e.to].el.as_str(), "O" | "S") && env.edges[e.to].len() == 1 {
+                has_term_os = true;
+            }
+        }
+    }
+    has_term_os && n_double == 1
 }
 
 fn is_acid_ester_amide_carbonyl(env: &TopologicalEnv, idx: usize) -> bool {
@@ -932,6 +985,7 @@ fn classify_substituent(env: &TopologicalEnv, center: usize, sub: usize) -> Subs
         "C" => match classify_carbon_hybrid(env, sub) {
             CarbonHybrid::Sp2Aromatic => SubstituentKind::Aryl,
             CarbonHybrid::Sp2Alkene | CarbonHybrid::SpAllene => SubstituentKind::Alkenyl,
+            CarbonHybrid::Sp2Imine => SubstituentKind::Imine,
             CarbonHybrid::SpAlkyne => SubstituentKind::Alkynyl,
             CarbonHybrid::SpNitrile => SubstituentKind::Nitrile,
             CarbonHybrid::Sp2Carbonyl => {
@@ -947,8 +1001,8 @@ fn classify_substituent(env: &TopologicalEnv, center: usize, sub: usize) -> Subs
     }
 }
 
-/// Aromatic substituent increments `(d_ipso, d_ortho, d_meta, d_para)` for ¹³C (base 128.5 ppm)
-/// and `(h_ortho, h_meta, h_para)` for ¹H (base 7.27 ppm), from Pretsch et al. (2009).
+/// Aromatic substituent increments `(d_ipso, d_ortho, d_meta, d_para)` for 13C (base 128.5 ppm)
+/// and `(h_ortho, h_meta, h_para)` for 1H (base 7.27 ppm), from Pretsch et al. (2009).
 fn benzene_substituent_increments(
     env: &TopologicalEnv,
     ring_c: usize,
@@ -960,12 +1014,45 @@ fn benzene_substituent_increments(
             match c_deg {
                 1 => ([9.3, 0.7, -0.1, -2.9], [-0.15, -0.10, -0.18]), // -CH3
                 2 => ([15.6, -0.4, -0.1, -2.6], [-0.14, -0.06, -0.17]), // -CH2R (e.g. -CH2iPr)
-                3 => ([20.1, -2.0, -0.0, -2.5], [-0.10, -0.04, -0.14]), // -CHR2 (e.g. -CH(Me)COOH ~12.5 if COOH on alpha)
-                _ => ([22.4, -3.1, -0.2, -2.9], [0.02, -0.08, -0.16]),  // -CR3
+                3 => ([20.1, -2.0, -0.0, -2.5], [-0.10, -0.04, -0.14]), // -CHR2
+                _ => {
+                    let n_f = env.edges[sub]
+                        .iter()
+                        .filter(|e| e.to != ring_c && env.atoms[e.to].el == "F")
+                        .count();
+                    if n_f >= 3 {
+                        ([2.3, -3.1, 0.5, 3.5], [0.32, 0.16, 0.22]) // -CF3
+                    } else if n_f == 2 {
+                        ([6.5, -2.5, 0.3, 2.2], [0.24, 0.12, 0.16]) // -CF2R
+                    } else {
+                        ([22.4, -3.1, -0.2, -2.9], [0.02, -0.08, -0.16]) // -CR3
+                    }
+                }
             }
         }
-        SubstituentKind::Aryl => ([13.1, -1.1, 0.4, -1.2], [0.30, 0.12, 0.10]),
+        SubstituentKind::Aryl => {
+            if let Some(r5) = find_aromatic_5ring_containing(env, sub) {
+                let n_het = r5.iter().filter(|&&rv| env.atoms[rv].el != "C").count();
+                if n_het >= 2 {
+                    ([6.5, -1.0, 0.3, 0.5], [0.35, 0.12, 0.12])
+                } else {
+                    ([9.5, -1.5, 0.4, -0.5], [0.30, 0.12, 0.10])
+                }
+            } else if let Some(r6) = find_aromatic_6ring_containing(env, sub) {
+                let n_het = r6.iter().filter(|&&rv| env.atoms[rv].el != "C").count();
+                if n_het >= 2 {
+                    ([8.5, -0.5, 0.4, 0.5], [0.38, 0.14, 0.14])
+                } else if n_het == 1 {
+                    ([10.5, -0.8, 0.4, 0.0], [0.34, 0.13, 0.12])
+                } else {
+                    ([13.1, -1.1, 0.4, -1.2], [0.30, 0.12, 0.10])
+                }
+            } else {
+                ([13.1, -1.1, 0.4, -1.2], [0.30, 0.12, 0.10])
+            }
+        }
         SubstituentKind::Alkenyl => ([9.1, -2.3, 0.2, -0.8], [0.13, 0.04, -0.05]),
+        SubstituentKind::Imine => ([6.5, -0.8, 0.2, 1.5], [0.35, 0.10, 0.15]),
         SubstituentKind::Alkynyl => ([-6.2, 3.6, -0.4, -0.3], [0.19, 0.02, 0.05]),
         SubstituentKind::CarbonylKetoneAld => {
             if env.atoms[sub].h >= 1 {
@@ -998,7 +1085,20 @@ fn benzene_substituent_increments(
         SubstituentKind::Alkoxy => ([31.4, -14.4, 1.0, -7.7], [-0.45, -0.09, -0.37]),
         SubstituentKind::Acyloxy => ([22.4, -7.1, 0.4, -3.2], [-0.21, 0.08, -0.08]),
         SubstituentKind::Amino => {
-            if env.atoms[sub].h == 2 {
+            if env.aromatic[sub] {
+                ([11.5, -8.2, 0.8, -3.5], [0.05, 0.05, -0.08]) // N-aryl pyrrole/indole/azole
+            } else if env.edges[sub].iter().any(|e| {
+                e.to != ring_c
+                    && env.bonds[e.bond_idx].order == 2
+                    && env.atoms[e.to].el == "C"
+                    && classify_carbon_hybrid(env, e.to) == CarbonHybrid::SpCumulene
+            }) {
+                ([5.0, -3.8, 1.1, -2.8], [-0.20, 0.05, -0.10]) // -N=C=O / -N=C=S
+            } else if env.edges[sub].iter().any(|e| {
+                e.to != ring_c && env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].el == "C"
+            }) {
+                ([23.0, -7.5, 0.8, -2.5], [-0.05, 0.05, -0.10]) // -N=CR2 Schiff base
+            } else if env.atoms[sub].h == 2 {
                 ([18.2, -13.4, 0.8, -10.0], [-0.65, -0.18, -0.58]) // -NH2
             } else {
                 ([21.5, -16.0, 0.7, -11.8], [-0.66, -0.16, -0.62]) // -NHR / -NR2
@@ -1017,7 +1117,360 @@ fn benzene_substituent_increments(
     }
 }
 
-/// Predict ¹³C chemical shift `(ppm, sd_ppm, level)` for carbon `c` using substituent additivity.
+/// Predict 13C chemical shift for imine / oxime / hydrazone / amidine / guanidine carbons (C=N),
+/// based on Pretsch et al. (2009) Ch. 5 and Kalinowski et al. (1988).
+fn predict_imine_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
+    let dbl_n = env.edges[c]
+        .iter()
+        .find(|e| env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].el == "N")
+        .map(|e| e.to);
+    let mut n_sub_is_o = false;
+    let mut n_sub_is_n = false;
+    let mut n_sub_is_acyl = false;
+    if let Some(n_idx) = dbl_n {
+        for e in &env.edges[n_idx] {
+            if e.to == c {
+                continue;
+            }
+            match env.atoms[e.to].el.as_str() {
+                "O" => n_sub_is_o = true,
+                "N" => n_sub_is_n = true,
+                "C" if is_carbonyl_carbon(env, e.to) => n_sub_is_acyl = true,
+                _ => {}
+            }
+        }
+    }
+
+    let mut n_o = 0usize;
+    let mut n_n = 0usize;
+    let mut n_s = 0usize;
+    let mut n_hal = 0usize;
+    let mut n_aryl = 0usize;
+    let mut n_alkenyl = 0usize;
+    let mut n_alkyl = 0usize;
+    for e in &env.edges[c] {
+        if Some(e.to) == dbl_n {
+            continue;
+        }
+        match classify_substituent(env, c, e.to) {
+            SubstituentKind::Hydroxy | SubstituentKind::Alkoxy | SubstituentKind::Acyloxy => {
+                n_o += 1
+            }
+            SubstituentKind::Amino | SubstituentKind::Ammonium | SubstituentKind::AmidoN => {
+                n_n += 1
+            }
+            SubstituentKind::Thio | SubstituentKind::Sulfonyl | SubstituentKind::Sulfinyl => {
+                n_s += 1
+            }
+            SubstituentKind::Fluoro
+            | SubstituentKind::Chloro
+            | SubstituentKind::Bromo
+            | SubstituentKind::Iodo => n_hal += 1,
+            SubstituentKind::Aryl => n_aryl += 1,
+            SubstituentKind::Alkenyl | SubstituentKind::Imine => n_alkenyl += 1,
+            SubstituentKind::Alkyl => n_alkyl += 1,
+            _ => {}
+        }
+    }
+    let is_aldimine =
+        env.atoms[c].h >= 1 || (n_o + n_n + n_s + n_hal + n_aryl + n_alkenyl + n_alkyl) <= 1;
+    let in_5ring = find_simple_cycle_containing(env, c, 5, false).is_some();
+    let in_6ring = !in_5ring && find_simple_cycle_containing(env, c, 6, false).is_some();
+
+    let mut shift = if n_n >= 2 {
+        154.5 // guanidine / aminotriazole
+    } else if n_n == 1 && n_o >= 1 {
+        156.5 // isourea / amino-oxazoline
+    } else if n_n == 1 && n_s >= 1 {
+        161.0 // isothiourea / amino-thiazoline
+    } else if n_n == 1 {
+        if n_aryl >= 1 {
+            155.5 // aryl amidine
+        } else {
+            153.8 // amidine / hydrazonamide
+        }
+    } else if n_o >= 1 {
+        if is_aldimine {
+            159.0 // formimidate
+        } else if n_aryl >= 1 {
+            160.5 // aryl imidate / oxazoline
+        } else {
+            162.5 // alkyl imidate / oxazoline
+        }
+    } else if n_s >= 1 {
+        if is_aldimine {
+            159.5
+        } else if n_aryl >= 1 {
+            165.5 // aryl thiazoline
+        } else {
+            168.5 // thioimidate / thiazoline
+        }
+    } else if n_hal >= 1 {
+        143.0 // imidoyl halide
+    } else if n_sub_is_o {
+        // Oxime / O-alkyl oxime
+        if is_aldimine {
+            if n_aryl >= 1 {
+                149.5
+            } else {
+                150.5
+            }
+        } else if n_aryl >= 1 {
+            155.5
+        } else {
+            158.0
+        }
+    } else if n_sub_is_n {
+        // Hydrazone / semicarbazone / azine
+        if is_aldimine {
+            if n_aryl >= 1 {
+                145.5
+            } else {
+                142.5
+            }
+        } else if n_aryl >= 1 {
+            151.5
+        } else {
+            153.0
+        }
+    } else if n_sub_is_acyl {
+        if is_aldimine {
+            156.0
+        } else {
+            163.0
+        }
+    } else {
+        // Standard aldimine / ketimine (Schiff base)
+        if is_aldimine {
+            if n_aryl >= 1 {
+                159.5
+            } else if n_alkenyl >= 1 {
+                158.0
+            } else {
+                161.5
+            }
+        } else if n_aryl >= 2 {
+            164.5
+        } else if n_aryl == 1 {
+            163.0
+        } else {
+            167.0
+        }
+    };
+
+    if in_5ring && (n_sub_is_n || n_n >= 1) {
+        shift += 5.5;
+    } else if in_5ring && (n_o == 0 && n_s == 0 && n_n == 0) {
+        shift += 2.5;
+    } else if in_6ring && !n_sub_is_o && !n_sub_is_n && (n_o == 0 && n_s == 0 && n_n == 0) {
+        shift -= 3.5;
+    }
+    (shift, 4.0, 0)
+}
+
+/// Predict 13C chemical shift for C=C alkene carbons using Pretsch / Dorman-Jautelat-Roberts
+/// additivity with geminal steric compression, ring corrections, and push-pull conjugation.
+fn predict_alkene_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
+    let mut shift = 123.3;
+    let dbl = env.edges[c]
+        .iter()
+        .find(|e| env.bonds[e.bond_idx].order == 2)
+        .map(|e| e.to);
+
+    let mut n_self_c = 0usize;
+    let mut self_has_acceptor = false;
+
+    for e in &env.edges[c] {
+        if Some(e.to) == dbl {
+            continue;
+        }
+        let kind = classify_substituent(env, c, e.to);
+        if matches!(
+            kind,
+            SubstituentKind::Alkyl
+                | SubstituentKind::Aryl
+                | SubstituentKind::Alkenyl
+                | SubstituentKind::Imine
+                | SubstituentKind::Alkynyl
+                | SubstituentKind::CarbonylKetoneAld
+                | SubstituentKind::CarbonylAcidEsterAmide
+                | SubstituentKind::Nitrile
+        ) {
+            n_self_c += 1;
+        }
+        if matches!(
+            kind,
+            SubstituentKind::CarbonylKetoneAld
+                | SubstituentKind::CarbonylAcidEsterAmide
+                | SubstituentKind::Nitrile
+                | SubstituentKind::Nitro
+                | SubstituentKind::Sulfonyl
+        ) {
+            self_has_acceptor = true;
+        }
+        shift += match kind {
+            SubstituentKind::Alkyl => {
+                let mut beta_c = 0usize;
+                let mut beta_ewg = false;
+                for x in &env.edges[e.to] {
+                    if x.to == c {
+                        continue;
+                    }
+                    if env.atoms[x.to].el == "C" {
+                        beta_c += 1;
+                    } else if matches!(
+                        env.atoms[x.to].el.as_str(),
+                        "O" | "N" | "F" | "Cl" | "Br" | "I"
+                    ) {
+                        beta_ewg = true;
+                    }
+                }
+                let beta_inc = match beta_c {
+                    0 => 0.0,
+                    1 => 6.2,
+                    2 => 10.6,
+                    _ => 13.5,
+                };
+                let ewg_adj = if beta_ewg { -3.2 } else { 0.0 };
+                10.6 + beta_inc + ewg_adj
+            }
+            SubstituentKind::Aryl => 13.2,
+            SubstituentKind::Alkenyl => 13.6,
+            SubstituentKind::Imine => 9.0,
+            SubstituentKind::Alkynyl => 0.5,
+            SubstituentKind::CarbonylKetoneAld => 12.2,
+            SubstituentKind::CarbonylAcidEsterAmide => 5.2,
+            SubstituentKind::Nitrile => -15.0,
+            SubstituentKind::Hydroxy | SubstituentKind::Alkoxy => 27.5,
+            SubstituentKind::Acyloxy => 18.0,
+            SubstituentKind::Amino => {
+                let aryl_n = env.edges[e.to]
+                    .iter()
+                    .any(|x| x.to != c && env.aromatic[x.to]);
+                if aryl_n {
+                    13.0
+                } else {
+                    22.0
+                }
+            }
+            SubstituentKind::AmidoN => 13.0,
+            SubstituentKind::Thio => 8.0,
+            SubstituentKind::Sulfonyl => 15.0,
+            SubstituentKind::Sulfinyl => 12.0,
+            SubstituentKind::Chloro => 2.8,
+            SubstituentKind::Bromo => -8.0,
+            SubstituentKind::Iodo => -38.0,
+            SubstituentKind::Fluoro => 24.9,
+            SubstituentKind::Nitro => 22.0,
+            SubstituentKind::Silyl => 12.0,
+            SubstituentKind::Phosphoryl => 8.5,
+            SubstituentKind::Boron => 10.0,
+            _ => 4.0,
+        };
+    }
+
+    if n_self_c >= 2 {
+        shift -= 4.5; // geminal C-C steric compression on sp2 carbon
+    }
+
+    let mut other_has_strong_donor = false;
+    let mut n_other_subs = 0usize;
+    let mut n_other_c = 0usize;
+    if let Some(other_c) = dbl {
+        for e in &env.edges[other_c] {
+            if e.to == c {
+                continue;
+            }
+            n_other_subs += 1;
+            let kind = classify_substituent(env, other_c, e.to);
+            if matches!(
+                kind,
+                SubstituentKind::Alkyl
+                    | SubstituentKind::Aryl
+                    | SubstituentKind::Alkenyl
+                    | SubstituentKind::Imine
+                    | SubstituentKind::Alkynyl
+                    | SubstituentKind::CarbonylKetoneAld
+                    | SubstituentKind::CarbonylAcidEsterAmide
+                    | SubstituentKind::Nitrile
+            ) {
+                n_other_c += 1;
+            }
+            if kind == SubstituentKind::Amino
+                && !env.edges[e.to]
+                    .iter()
+                    .any(|x| x.to != other_c && env.aromatic[x.to])
+            {
+                other_has_strong_donor = true;
+            }
+            shift += match kind {
+                SubstituentKind::Alkyl => {
+                    let beta_c = env.edges[e.to]
+                        .iter()
+                        .filter(|x| x.to != other_c && env.atoms[x.to].el == "C")
+                        .count();
+                    -7.9 - (beta_c.min(3) as f64) * 0.9
+                }
+                SubstituentKind::Aryl => -10.5,
+                SubstituentKind::Alkenyl => -6.5,
+                SubstituentKind::Imine => -4.5,
+                SubstituentKind::Alkynyl => 5.5,
+                SubstituentKind::CarbonylKetoneAld => 9.0,
+                SubstituentKind::CarbonylAcidEsterAmide => 8.8,
+                SubstituentKind::Nitrile => 14.0,
+                SubstituentKind::Hydroxy | SubstituentKind::Alkoxy => -37.0,
+                SubstituentKind::Acyloxy => -25.0,
+                SubstituentKind::Amino => {
+                    let aryl_n = env.edges[e.to]
+                        .iter()
+                        .any(|x| x.to != other_c && env.aromatic[x.to]);
+                    if aryl_n {
+                        -20.5
+                    } else {
+                        -31.5
+                    }
+                }
+                SubstituentKind::AmidoN => -20.0,
+                SubstituentKind::Thio => -9.0,
+                SubstituentKind::Sulfonyl => 10.0,
+                SubstituentKind::Sulfinyl => 8.0,
+                SubstituentKind::Chloro => -6.0,
+                SubstituentKind::Bromo => -1.5,
+                SubstituentKind::Iodo => 7.0,
+                SubstituentKind::Fluoro => -33.0,
+                SubstituentKind::Nitro => -5.0,
+                SubstituentKind::Silyl => 6.0,
+                SubstituentKind::Phosphoryl => 6.0,
+                SubstituentKind::Boron => 8.0,
+                _ => -2.0,
+            };
+        }
+    }
+
+    if n_other_c >= 2 {
+        shift += 2.0; // geminal disubstitution on other_c relieves beta shielding (isobutene C1)
+    }
+    if self_has_acceptor && other_has_strong_donor {
+        shift -= 3.5;
+    }
+
+    // Ring strain & cis crowding corrections for endocyclic alkenes
+    let in_5ring = find_simple_cycle_containing(env, c, 5, false).is_some();
+    let in_6ring = !in_5ring && find_simple_cycle_containing(env, c, 6, false).is_some();
+    if in_6ring && n_self_c >= 1 && n_other_subs >= 1 {
+        shift -= if n_self_c >= 2 || n_other_c >= 2 {
+            4.2
+        } else {
+            2.0
+        };
+    } else if in_5ring && n_self_c >= 1 && n_other_subs >= 1 {
+        shift += 3.5;
+    }
+
+    (shift, 3.5, 0)
+}
+
+/// Predict 13C chemical shift `(ppm, sd_ppm, level)` for carbon `c` using substituent additivity.
 fn predict_c13_additivity(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
     match classify_carbon_hybrid(env, c) {
         CarbonHybrid::HaptoCp => {
@@ -1030,29 +1483,98 @@ fn predict_c13_additivity(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
         }
         CarbonHybrid::HaptoArene => (86.0, 4.2, 0),
         CarbonHybrid::SpNitrile => {
-            let mut shift = 118.2;
+            let mut shift = 117.6;
             for e in &env.edges[c] {
-                if env.bonds[e.bond_idx].order == 1 && env.aromatic[e.to] {
-                    shift = 118.8;
+                if env.bonds[e.bond_idx].order == 1 {
+                    match classify_substituent(env, c, e.to) {
+                        SubstituentKind::Aryl => shift = 117.5,
+                        SubstituentKind::Alkenyl | SubstituentKind::Imine => shift = 115.8,
+                        SubstituentKind::Alkyl => {
+                            let has_ewg = env.edges[e.to].iter().any(|x| {
+                                x.to != c
+                                    && is_electronegative_hetero_kind(classify_substituent(
+                                        env, e.to, x.to,
+                                    ))
+                            });
+                            if has_ewg {
+                                shift = 115.2;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             (shift, 2.8, 0)
         }
         CarbonHybrid::SpAlkyne => {
-            let mut shift = if env.atoms[c].h >= 1 { 71.5 } else { 80.5 };
+            // Pretsch (2009) Ch. 4 alkyne 13C increments (base 71.9 ppm)
+            let mut shift = 71.9;
+            let triple_nb = env.edges[c]
+                .iter()
+                .find(|e| env.bonds[e.bond_idx].order == 3)
+                .map(|e| e.to);
             for e in &env.edges[c] {
-                if env.bonds[e.bond_idx].order == 1 {
-                    match classify_substituent(env, c, e.to) {
-                        SubstituentKind::Alkyl => shift += 9.5,
-                        SubstituentKind::Aryl => shift += 12.0,
-                        SubstituentKind::CarbonylKetoneAld
-                        | SubstituentKind::CarbonylAcidEsterAmide => shift += 4.5,
-                        SubstituentKind::Silyl => shift += 18.0,
-                        _ => shift += 5.0,
+                if Some(e.to) == triple_nb {
+                    continue;
+                }
+                shift += match classify_substituent(env, c, e.to) {
+                    SubstituentKind::Alkyl => {
+                        let c_deg = env.edges[e.to].len();
+                        let has_hetero = env.edges[e.to].iter().any(|x| {
+                            x.to != c
+                                && matches!(
+                                    env.atoms[x.to].el.as_str(),
+                                    "O" | "N" | "F" | "Cl" | "Br" | "I"
+                                )
+                        });
+                        let base_inc = match c_deg {
+                            1 => 10.5,
+                            2 => 15.5,
+                            3 => 19.5,
+                            _ => 22.0,
+                        };
+                        if has_hetero {
+                            base_inc - 5.0
+                        } else {
+                            base_inc
+                        }
                     }
+                    SubstituentKind::Aryl => 11.5,
+                    SubstituentKind::Alkenyl | SubstituentKind::Imine => 10.0,
+                    SubstituentKind::Alkynyl => -4.5,
+                    SubstituentKind::CarbonylKetoneAld
+                    | SubstituentKind::CarbonylAcidEsterAmide => 4.5,
+                    SubstituentKind::Silyl => 16.0,
+                    SubstituentKind::Alkoxy => 28.0,
+                    _ => 5.0,
+                };
+            }
+            if let Some(other_c) = triple_nb {
+                for e in &env.edges[other_c] {
+                    if e.to == c {
+                        continue;
+                    }
+                    shift += match classify_substituent(env, other_c, e.to) {
+                        SubstituentKind::Alkyl => {
+                            let c_deg = env.edges[e.to].len();
+                            match c_deg {
+                                1 => -5.5,
+                                2 => -4.5,
+                                _ => -3.5,
+                            }
+                        }
+                        SubstituentKind::Aryl => 5.0,
+                        SubstituentKind::Alkenyl | SubstituentKind::Imine => 4.0,
+                        SubstituentKind::Alkynyl => -4.0,
+                        SubstituentKind::CarbonylKetoneAld
+                        | SubstituentKind::CarbonylAcidEsterAmide => 8.0,
+                        SubstituentKind::Silyl => 20.0,
+                        SubstituentKind::Alkoxy => -38.0,
+                        _ => 0.0,
+                    };
                 }
             }
-            (shift, 3.0, 0)
+            (shift, 3.2, 0)
         }
         CarbonHybrid::SpAllene => {
             let is_central = env.edges[c]
@@ -1063,21 +1585,51 @@ fn predict_c13_additivity(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
             if is_central {
                 (208.0, 4.2, 0)
             } else {
-                (76.0, 4.0, 0)
+                (76.5, 4.0, 0)
             }
         }
+        CarbonHybrid::SpCumulene => {
+            let has_o = env.edges[c]
+                .iter()
+                .any(|e| env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].el == "O");
+            let has_s = env.edges[c]
+                .iter()
+                .any(|e| env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].el == "S");
+            let n_n = env.edges[c]
+                .iter()
+                .filter(|e| env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].el == "N")
+                .count();
+            let shift = if has_o && n_n >= 1 {
+                123.5 // isocyanate R-N=C=O
+            } else if has_s && n_n >= 1 {
+                133.5 // isothiocyanate R-N=C=S
+            } else if n_n >= 2 {
+                138.5 // carbodiimide R-N=C=N-R
+            } else if has_o {
+                194.0 // ketene C=C=O
+            } else {
+                140.0
+            };
+            (shift, 3.8, 0)
+        }
+        CarbonHybrid::Sp2Imine => predict_imine_c13(env, c),
         CarbonHybrid::Sp2Carbonyl => {
             // Check hetero/aryl/alkyl neighbors on the carbonyl carbon
             let mut has_thio = false;
             let mut n_oh = 0;
             let mut n_or = 0;
             let mut n_nr2 = 0;
+            let mut n_sr = 0;
             let mut n_hal = 0;
             let mut n_aryl = 0;
             let mut n_alkenyl = 0;
             let mut n_alkyl = 0;
             let mut alpha_amino = false;
+            let mut alpha_ewg_sp3 = false;
+            let mut alpha_polyhalo = false;
             let mut aryl_neighbor_in_5ring = false;
+            let mut alkenyl_with_beta_o = false;
+            let mut alkenyl_with_beta_n = false;
             for e in &env.edges[c] {
                 let b = &env.bonds[e.bond_idx];
                 if b.order == 2
@@ -1093,6 +1645,7 @@ fn predict_c13_additivity(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                     SubstituentKind::Hydroxy => n_oh += 1,
                     SubstituentKind::Alkoxy | SubstituentKind::Acyloxy => n_or += 1,
                     SubstituentKind::Amino | SubstituentKind::AmidoN => n_nr2 += 1,
+                    SubstituentKind::Thio => n_sr += 1,
                     SubstituentKind::Fluoro
                     | SubstituentKind::Chloro
                     | SubstituentKind::Bromo
@@ -1103,48 +1656,142 @@ fn predict_c13_additivity(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                             aryl_neighbor_in_5ring = true;
                         }
                     }
-                    SubstituentKind::Alkenyl | SubstituentKind::Alkynyl => n_alkenyl += 1,
+                    SubstituentKind::Alkenyl
+                    | SubstituentKind::Imine
+                    | SubstituentKind::Alkynyl => {
+                        n_alkenyl += 1;
+                        // Check if conjugated beta-atom across C=C has O or N (chromone/pyrone/enaminone)
+                        if let Some(dbl) = env.edges[e.to]
+                            .iter()
+                            .find(|x| x.to != c && env.bonds[x.bond_idx].order == 2)
+                            .map(|x| x.to)
+                        {
+                            if env.edges[dbl]
+                                .iter()
+                                .any(|y| y.to != e.to && env.atoms[y.to].el == "O")
+                            {
+                                alkenyl_with_beta_o = true;
+                            }
+                            if env.edges[dbl]
+                                .iter()
+                                .any(|y| y.to != e.to && env.atoms[y.to].el == "N")
+                            {
+                                alkenyl_with_beta_n = true;
+                            }
+                        }
+                    }
                     SubstituentKind::Alkyl => {
                         n_alkyl += 1;
-                        if env.edges[e.to].iter().any(|x| {
-                            x.to != c
-                                && matches!(
-                                    classify_substituent(env, e.to, x.to),
-                                    SubstituentKind::Amino | SubstituentKind::Ammonium
-                                )
-                        }) {
-                            alpha_amino = true;
+                        let mut hal_cnt = 0usize;
+                        for x in &env.edges[e.to] {
+                            if x.to == c {
+                                continue;
+                            }
+                            let xk = classify_substituent(env, e.to, x.to);
+                            if matches!(xk, SubstituentKind::Amino | SubstituentKind::Ammonium) {
+                                alpha_amino = true;
+                            }
+                            if matches!(
+                                xk,
+                                SubstituentKind::Hydroxy
+                                    | SubstituentKind::Alkoxy
+                                    | SubstituentKind::Acyloxy
+                                    | SubstituentKind::AmidoN
+                                    | SubstituentKind::Fluoro
+                                    | SubstituentKind::Chloro
+                                    | SubstituentKind::Bromo
+                                    | SubstituentKind::Iodo
+                                    | SubstituentKind::Sulfonyl
+                                    | SubstituentKind::Nitrile
+                            ) {
+                                alpha_ewg_sp3 = true;
+                            }
+                            if matches!(xk, SubstituentKind::Fluoro | SubstituentKind::Chloro) {
+                                hal_cnt += 1;
+                            }
+                        }
+                        if hal_cnt >= 2 {
+                            alpha_polyhalo = true;
                         }
                     }
                     _ => {}
                 }
             }
-            let in_6ring = find_simple_cycle_containing(env, c, 6, false).is_some();
-            let mut shift = if n_or + n_oh >= 2 {
-                155.0 // carbonate / carbonic acid
+            let ring6_opt = find_simple_cycle_containing(env, c, 6, false);
+            let in_6ring = ring6_opt.is_some();
+            let in_5ring = !in_6ring && find_simple_cycle_containing(env, c, 5, false).is_some();
+            let in_4ring =
+                !in_6ring && !in_5ring && find_simple_cycle_containing(env, c, 4, false).is_some();
+            let ring6_has_beta_o = ring6_opt.as_ref().is_some_and(|r| {
+                r.iter()
+                    .any(|&rv| env.atoms[rv].el == "O" && env.edges[rv].iter().all(|x| x.to != c))
+            });
+            let is_quinone = ring6_opt.as_ref().is_some_and(|r| {
+                r.iter()
+                    .filter(|&&rv| rv != c && is_carbonyl_carbon(env, rv))
+                    .count()
+                    >= 1
+            });
+
+            let mut shift = if n_sr >= 1 && (n_or + n_oh + n_nr2) == 0 && !has_thio {
+                195.5 // thioester RC(=O)SR
+            } else if n_sr >= 2 && has_thio {
+                198.0 // trithiocarbonate (shift += 24 below -> 222)
+            } else if n_sr >= 1 && n_nr2 >= 1 {
+                if has_thio {
+                    174.0
+                } else {
+                    167.0
+                } // dithiocarbamate / thiocarbamate
+            } else if n_sr >= 1 && (n_or + n_oh) >= 1 {
+                if has_thio {
+                    190.0
+                } else {
+                    171.0
+                } // xanthate / thiocarbonate
+            } else if n_or + n_oh >= 2 {
+                154.5 // carbonate / carbonic acid
             } else if (n_or + n_oh == 1) && n_nr2 == 1 {
                 156.5 // carbamate
             } else if n_nr2 >= 2 {
                 if env.aromatic[c] || in_6ring {
                     152.0 // cyclic conjugated / xanthine / uracil C2=O urea
                 } else {
-                    158.5 // acyclic urea
+                    158.0 // acyclic urea
                 }
             } else if n_oh == 1 {
                 if alpha_amino {
-                    176.5 // alpha-amino acid COOH / COO-
+                    175.5 // alpha-amino acid COOH / COO-
                 } else if n_aryl >= 1 {
-                    172.0 // benzoic acid
+                    169.8 // benzoic acid
+                } else if n_alkenyl >= 1 {
+                    169.2 // alpha,beta-unsaturated carboxylic acid
                 } else if env.atoms[c].h >= 1 {
                     166.3 // formic acid
+                } else if alpha_polyhalo {
+                    162.5 // CF3COOH / CCl3COOH
+                } else if alpha_ewg_sp3 {
+                    170.8 // alpha-hetero carboxylic acid
                 } else {
-                    178.5 // aliphatic carboxylic acid (e.g. ibuprofen ~180.5 with branching)
+                    177.2 // aliphatic carboxylic acid (Ibuprofen ~179.7 with branching)
                 }
             } else if n_or == 1 {
-                if n_aryl >= 1 {
-                    166.5 // benzoate ester
+                if in_5ring && n_alkenyl == 0 && n_aryl == 0 {
+                    177.0 // gamma-lactone
+                } else if in_5ring {
+                    172.5 // butenolide / phthalide
+                } else if in_6ring && (n_aryl >= 1 || n_alkenyl >= 1) {
+                    162.0 // coumarin / 2-pyrone
+                } else if in_6ring {
+                    171.5 // delta-lactone
+                } else if n_aryl >= 1 || n_alkenyl >= 1 {
+                    166.5 // benzoate / acrylate / cinnamate ester
                 } else if env.atoms[c].h >= 1 {
                     161.0 // formate ester
+                } else if alpha_polyhalo {
+                    158.5 // trifluoroacetate / trichloroacetate
+                } else if alpha_ewg_sp3 {
+                    167.5 // alpha-hetero ester
                 } else {
                     171.2 // aliphatic ester (ethyl acetate = 171.2)
                 }
@@ -1155,55 +1802,108 @@ fn predict_c13_additivity(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                     } else if env.aromatic[c] || in_6ring {
                         162.5 // pyridone / quinolone / cyclic conjugated lactam
                     } else {
-                        168.0 // benzamide
+                        167.5 // benzamide
                     }
+                } else if n_alkenyl >= 1 {
+                    165.5 // acrylamide / pyridone / conjugated lactam
                 } else if env.atoms[c].h >= 1 {
                     162.5 // formamide (DMF = 162.5)
+                } else if in_4ring {
+                    167.0 // beta-lactam
+                } else if in_5ring {
+                    176.5 // gamma-lactam
+                } else if in_6ring {
+                    169.5 // delta-lactam
+                } else if alpha_polyhalo {
+                    158.0 // trifluoroacetamide
+                } else if alpha_ewg_sp3 {
+                    168.0 // alpha-hetero amide
                 } else {
-                    172.5
+                    171.5
                 }
             } else if n_hal >= 1 {
-                170.5 // acyl halide
+                169.5 // acyl halide
             } else if env.atoms[c].h >= 1 {
                 if n_aryl >= 1 {
-                    192.0 // benzaldehyde
+                    if aryl_neighbor_in_5ring {
+                        180.5 // furfural / thiophene-2-carbaldehyde / pyrrole-2-carbaldehyde
+                    } else {
+                        192.0 // benzaldehyde
+                    }
                 } else if n_alkenyl >= 1 {
-                    194.0
+                    if alkenyl_with_beta_o || alkenyl_with_beta_n {
+                        188.0 // push-pull enal
+                    } else {
+                        193.0 // acrolein / cinnamaldehyde
+                    }
                 } else {
                     201.5 // aliphatic aldehyde
                 }
             } else {
                 // Ketone
-                if n_aryl >= 2 {
-                    196.5 // benzophenone
+                if is_quinone {
+                    182.5 // quinone
+                } else if in_6ring && ring6_has_beta_o && (n_alkenyl >= 1 || n_aryl >= 1) {
+                    178.0 // 4-pyrone / chromone / flavone / xanthone
+                } else if n_aryl >= 1 && n_alkenyl >= 1 {
+                    189.0 // chalcone / aryl-alkenyl ketone
+                } else if n_aryl >= 2 {
+                    196.0 // benzophenone
                 } else if n_aryl == 1 {
-                    197.4 // acetophenone / 4-bromoacetophenone ~197.0
+                    196.8 // acetophenone / 4-bromoacetophenone ~197.0
+                } else if n_alkenyl >= 2 {
+                    186.5 // cross-conjugated dienone
                 } else if n_alkenyl >= 1 {
-                    198.5 // enone
+                    if in_5ring {
+                        206.5 // cyclopentenone
+                    } else if in_6ring {
+                        196.0 // cyclohexenone / cyclic enone
+                    } else if alkenyl_with_beta_o || alkenyl_with_beta_n {
+                        190.5 // enaminone / beta-diketone enol
+                    } else {
+                        196.8 // acyclic enone
+                    }
+                } else if in_5ring {
+                    218.0 // cyclopentanone C=O
                 } else if in_6ring {
                     211.0 // cyclohexanone C=O
+                } else if in_4ring {
+                    208.0 // cyclobutanone
                 } else {
                     207.5 // dialkyl ketone
                 }
             };
-            // Slight branching adjustment on aliphatic acids/ketones
-            if (n_oh == 1 || (n_oh == 0 && n_or == 0 && n_nr2 == 0)) && n_alkyl >= 1 && !alpha_amino
+            // Slight branching adjustment on saturated aliphatic acids/ketones (not conjugated/aryl)
+            if (n_oh == 1 || (n_oh == 0 && n_or == 0 && n_nr2 == 0 && n_sr == 0))
+                && n_alkyl >= 1
+                && n_aryl == 0
+                && n_alkenyl == 0
+                && !alpha_amino
+                && !alpha_ewg_sp3
             {
+                let mut bonus: f64 = 0.0;
                 for e in &env.edges[c] {
                     if env.bonds[e.bond_idx].order == 1
                         && env.atoms[e.to].el == "C"
                         && !env.aromatic[e.to]
+                        && classify_carbon_hybrid(env, e.to) == CarbonHybrid::Sp3
                     {
                         let branch = env.edges[e.to].len().saturating_sub(1);
                         if branch >= 2 {
-                            shift += 2.0;
+                            bonus += 2.5;
                         }
                     }
                 }
+                shift += bonus.min(2.5);
             }
             let sd = if has_thio {
-                shift += 25.0;
-                3.5
+                let thio_delta = if env.aromatic[c] || in_6ring || in_5ring || n_nr2 >= 2 {
+                    20.0
+                } else {
+                    24.0
+                };
+                shift += thio_delta;
+                4.0
             } else if env.aromatic[c] || in_6ring {
                 3.2
             } else {
@@ -1211,67 +1911,7 @@ fn predict_c13_additivity(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
             };
             (shift, sd, 0)
         }
-        CarbonHybrid::Sp2Alkene => {
-            // Pascual-Meier-Simon / Pretsch alkene 13C additivity (base 123.3 ppm)
-            let mut shift = 123.3;
-            let dbl = env.edges[c]
-                .iter()
-                .find(|e| env.bonds[e.bond_idx].order == 2)
-                .map(|e| e.to);
-            for e in &env.edges[c] {
-                if Some(e.to) == dbl {
-                    continue;
-                }
-                shift += match classify_substituent(env, c, e.to) {
-                    SubstituentKind::Alkyl => {
-                        let extra_c = env.edges[e.to]
-                            .iter()
-                            .filter(|x| x.to != c && env.atoms[x.to].el == "C")
-                            .count();
-                        10.6 + (extra_c as f64) * 4.5
-                    }
-                    SubstituentKind::Aryl => 12.5,
-                    SubstituentKind::Alkenyl => 13.6,
-                    SubstituentKind::CarbonylKetoneAld => 15.0,
-                    SubstituentKind::CarbonylAcidEsterAmide => 6.0,
-                    SubstituentKind::Nitrile => -15.0,
-                    SubstituentKind::Hydroxy | SubstituentKind::Alkoxy => 29.0,
-                    SubstituentKind::Acyloxy => 18.0,
-                    SubstituentKind::Amino => 28.0,
-                    SubstituentKind::Chloro => 2.8,
-                    SubstituentKind::Bromo => -8.0,
-                    SubstituentKind::Iodo => -38.0,
-                    SubstituentKind::Fluoro => 24.9,
-                    SubstituentKind::Nitro => 22.0,
-                    _ => 5.0,
-                };
-            }
-            if let Some(other_c) = dbl {
-                for e in &env.edges[other_c] {
-                    if e.to == c {
-                        continue;
-                    }
-                    shift += match classify_substituent(env, other_c, e.to) {
-                        SubstituentKind::Alkyl => -7.9,
-                        SubstituentKind::Aryl => -11.0,
-                        SubstituentKind::Alkenyl => -7.0,
-                        SubstituentKind::CarbonylKetoneAld => 13.5,
-                        SubstituentKind::CarbonylAcidEsterAmide => 9.5,
-                        SubstituentKind::Nitrile => 15.0,
-                        SubstituentKind::Hydroxy | SubstituentKind::Alkoxy => -38.0,
-                        SubstituentKind::Acyloxy => -27.0,
-                        SubstituentKind::Amino => -32.0,
-                        SubstituentKind::Chloro => -6.0,
-                        SubstituentKind::Bromo => -1.5,
-                        SubstituentKind::Iodo => 7.0,
-                        SubstituentKind::Fluoro => -34.0,
-                        SubstituentKind::Nitro => -5.0,
-                        _ => -2.0,
-                    };
-                }
-            }
-            (shift, 3.2, 0)
-        }
+        CarbonHybrid::Sp2Alkene => predict_alkene_c13(env, c),
         CarbonHybrid::Sp2Aromatic => predict_aromatic_c13(env, c),
         CarbonHybrid::Sp3 => predict_sp3_c13(env, c),
     }
@@ -1447,6 +2087,10 @@ fn predict_aromatic_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
 
         // Count ring nitrogens inside `ring6`
         let mut ring6_n_positions = Vec::new();
+        let mut c_ortho_subs = 0usize;
+        let mut c_ortho_donors = 0usize;
+        let mut c_ipso_kind: Option<SubstituentKind> = None;
+
         for (pos, &rv) in ring6.iter().enumerate() {
             let d_steps = pos.min(6 - pos);
             if env.atoms[rv].el == "N" {
@@ -1461,27 +2105,186 @@ fn predict_aromatic_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
             }
             for e in &env.edges[rv] {
                 if !ring6.contains(&e.to) && !fused_exo_atoms.contains(&e.to) {
+                    let kind = classify_substituent(env, rv, e.to);
+                    if pos == 0 {
+                        c_ipso_kind = Some(kind);
+                    } else if d_steps == 1 {
+                        c_ortho_subs += 1;
+                        if matches!(
+                            kind,
+                            SubstituentKind::Hydroxy
+                                | SubstituentKind::Alkoxy
+                                | SubstituentKind::Amino
+                                | SubstituentKind::Acyloxy
+                        ) {
+                            c_ortho_donors += 1;
+                        }
+                    }
                     let (mut inc_c, _) = benzene_substituent_increments(env, rv, e.to);
-                    // Benzylic sp3 alpha-EWG attenuation (e.g. ibuprofen -CH(Me)COOH)
+                    // Benzylic sp3 alpha-EWG / alpha-aryl attenuation
                     if env.atoms[e.to].el == "C"
                         && classify_carbon_hybrid(env, e.to) == CarbonHybrid::Sp3
                     {
-                        let has_alpha_ewg = env.edges[e.to].iter().any(|x| {
-                            x.to != rv
-                                && matches!(
-                                    classify_substituent(env, e.to, x.to),
-                                    SubstituentKind::CarbonylAcidEsterAmide
-                                        | SubstituentKind::CarbonylKetoneAld
-                                        | SubstituentKind::Nitrile
-                                        | SubstituentKind::Hydroxy
-                                )
-                        });
-                        if has_alpha_ewg {
-                            inc_c[0] -= 7.8;
+                        let mut has_ewg = false;
+                        let mut has_pi = false;
+                        let mut n_beta_alk = 0usize;
+                        for x in &env.edges[e.to] {
+                            if x.to == rv {
+                                continue;
+                            }
+                            let xk = classify_substituent(env, e.to, x.to);
+                            if matches!(
+                                xk,
+                                SubstituentKind::CarbonylAcidEsterAmide
+                                    | SubstituentKind::CarbonylKetoneAld
+                                    | SubstituentKind::Nitrile
+                                    | SubstituentKind::Hydroxy
+                                    | SubstituentKind::Alkoxy
+                                    | SubstituentKind::Acyloxy
+                                    | SubstituentKind::Amino
+                                    | SubstituentKind::Ammonium
+                                    | SubstituentKind::AmidoN
+                                    | SubstituentKind::Sulfonyl
+                                    | SubstituentKind::Sulfinyl
+                                    | SubstituentKind::Thio
+                                    | SubstituentKind::Fluoro
+                                    | SubstituentKind::Chloro
+                                    | SubstituentKind::Bromo
+                                    | SubstituentKind::Iodo
+                                    | SubstituentKind::Nitro
+                                    | SubstituentKind::Phosphoryl
+                            ) {
+                                has_ewg = true;
+                            } else if matches!(
+                                xk,
+                                SubstituentKind::Aryl
+                                    | SubstituentKind::Alkenyl
+                                    | SubstituentKind::Alkynyl
+                                    | SubstituentKind::Imine
+                            ) {
+                                has_pi = true;
+                            } else if xk == SubstituentKind::Alkyl {
+                                n_beta_alk += 1;
+                            }
+                        }
+                        if has_ewg {
+                            inc_c[0] -= 7.5;
                             inc_c[1] += 0.8;
+                        } else if has_pi {
+                            inc_c[0] -= 3.5;
+                        } else if env.edges[e.to].len() == 2 && n_beta_alk >= 1 {
+                            inc_c[0] -= 1.5;
+                        } else if env.edges[e.to].len() == 3 && n_beta_alk >= 1 {
+                            inc_c[0] -= 3.0;
                         }
                     }
                     shift += inc_c[d_steps];
+                }
+            }
+        }
+
+        // Diazine / triazine multi-N saturation and adjacent N-N correction (Pretsch Ch. 5)
+        if ring6_n_positions.len() >= 2 {
+            let n_ortho_n = ring6_n_positions
+                .iter()
+                .filter(|&&p| p == 1 || p == 5)
+                .count();
+            let n_meta_n = ring6_n_positions
+                .iter()
+                .filter(|&&p| p == 2 || p == 4)
+                .count();
+            let n_para_n = ring6_n_positions.iter().filter(|&&p| p == 3).count();
+            if n_ortho_n >= 2 {
+                shift -= 12.8; // Pyrimidine C2 / 1,3,5-triazine saturation
+            }
+            // Check adjacent N-N (pyridazine / 1,2,4-triazine)
+            let has_nn_pair = ring6_n_positions
+                .iter()
+                .any(|&p1| ring6_n_positions.iter().any(|&p2| (p1 + 1) % 6 == p2));
+            if has_nn_pair {
+                if n_ortho_n == 1 && n_meta_n == 1 && n_para_n == 0 {
+                    shift += 7.5; // Pyridazine C3/C6
+                } else if n_ortho_n == 0 && n_meta_n == 1 && n_para_n == 1 {
+                    shift -= 3.5; // Pyridazine C4/C5
+                }
+            }
+        }
+
+        // 2- / 4-substituted azine ipso saturation (2-methoxypyridine, 2-aminopyridine, etc.)
+        if let Some(ipso_k) = c_ipso_kind {
+            let n_ortho_n = ring6_n_positions
+                .iter()
+                .filter(|&&p| p == 1 || p == 5)
+                .count();
+            let n_para_n = ring6_n_positions.iter().filter(|&&p| p == 3).count();
+            if n_ortho_n >= 1 || n_para_n >= 1 {
+                let damp_frac = if n_ortho_n >= 2 {
+                    0.58
+                } else if n_ortho_n == 1 {
+                    0.42
+                } else {
+                    0.22
+                };
+                let (inc_c, _) = benzene_substituent_increments(
+                    env,
+                    c,
+                    env.edges[c]
+                        .iter()
+                        .find(|e| !ring6.contains(&e.to) && !fused_exo_atoms.contains(&e.to))
+                        .map(|e| e.to)
+                        .unwrap_or(c),
+                );
+                if matches!(
+                    ipso_k,
+                    SubstituentKind::Hydroxy
+                        | SubstituentKind::Alkoxy
+                        | SubstituentKind::Acyloxy
+                        | SubstituentKind::Amino
+                        | SubstituentKind::AmidoN
+                        | SubstituentKind::Thio
+                        | SubstituentKind::Fluoro
+                        | SubstituentKind::Chloro
+                        | SubstituentKind::Bromo
+                        | SubstituentKind::Iodo
+                ) {
+                    shift -= inc_c[0] * damp_frac;
+                }
+            }
+
+            // Ortho-crowding saturation for strong +M donors & heavy halogens (catechols, 2,6-disubstituted phenols/anisoles/iodoarenes)
+            if matches!(ipso_k, SubstituentKind::Hydroxy | SubstituentKind::Alkoxy) {
+                if c_ortho_donors >= 1 {
+                    shift += 3.0 * (c_ortho_donors as f64);
+                } else if c_ortho_subs >= 2 {
+                    shift += 3.0;
+                }
+            } else if ipso_k == SubstituentKind::Amino && c_ortho_subs >= 2 {
+                shift -= 4.0; // steric deconjugation of 2,6-disubstituted aniline -NR2
+            } else if ipso_k == SubstituentKind::Iodo && c_ortho_subs >= 1 {
+                shift += 4.5 * (c_ortho_subs as f64);
+            }
+        }
+
+        // Non-aromatic fused ring junctions (tetralin, indane, chromane, dihydrobenzofuran, indoline)
+        'nonarom_fuse: for e in &env.edges[c] {
+            if ring6.contains(&e.to) || fused_exo_atoms.contains(&e.to) {
+                continue;
+            }
+            let ex = e.to;
+            for &adj_v in &[ring6[1], ring6[5]] {
+                for cyc_len in [5usize, 6usize] {
+                    if let Some(cyc) = find_simple_cycle_containing(env, c, cyc_len, false) {
+                        if cyc.contains(&ex) && cyc.contains(&adj_v) {
+                            let delta = match (cyc_len, env.atoms[ex].el.as_str()) {
+                                (6, "C") => -4.2,
+                                (6, "O" | "N") => -2.2,
+                                (5, "C") => -1.8,
+                                _ => -1.0,
+                            };
+                            shift += delta;
+                            break 'nonarom_fuse;
+                        }
+                    }
                 }
             }
         }
@@ -1492,24 +2295,61 @@ fn predict_aromatic_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
             let d_v = fp.pos_v.min(6 - fp.pos_v);
             let d_min = d_u.min(d_v);
             if fp.partner.len() == 6 {
-                // [6,6] fusion (Naphthalene / Quinoline / Isoquinoline)
-                let partner_has_n = fp.partner.iter().any(|&w| {
-                    !ring6.contains(&w) && env.atoms[w].el == "N" && !is_carbonyl_carbon(env, w)
-                });
+                // [6,6] fusion (Naphthalene / Quinoline / Isoquinoline / Quinoxaline / Coumarin / Chromone)
+                let partner_n_count = fp
+                    .partner
+                    .iter()
+                    .filter(|&&w| {
+                        !ring6.contains(&w) && env.atoms[w].el == "N" && !is_carbonyl_carbon(env, w)
+                    })
+                    .count();
+                let partner_has_o = fp
+                    .partner
+                    .iter()
+                    .any(|&w| !ring6.contains(&w) && env.atoms[w].el == "O");
                 let self_has_n = !ring6_n_positions.is_empty();
-                if !self_has_n {
+                if !self_has_n && partner_has_o {
+                    // Coumarin / Chromone / Flavone / Xanthone / Xanthene benzene ring
+                    let o_adj_u = env.atoms[fp.partner[5]].el == "O";
+                    let o_adj_v = env.atoms[fp.partner[2]].el == "O";
+                    if o_adj_u || o_adj_v {
+                        let (d_o_bh, d_other_bh) = if o_adj_u { (d_u, d_v) } else { (d_v, d_u) };
+                        shift += match (d_o_bh, d_other_bh) {
+                            (0, 1) => 26.5,  // C8a (bonded to ring O)
+                            (1, 0) => -6.5,  // C4a (bridgehead ortho to O)
+                            (1, 2) => -11.0, // C8 (ortho to C8a-O)
+                            (2, 1) => -1.5,  // C5
+                            (2, 3) => 3.5,   // C7
+                            (3, 2) => -3.5,  // C6
+                            _ => 0.0,
+                        };
+                    } else {
+                        shift += match d_min {
+                            0 => 4.0,
+                            1 => -1.5,
+                            _ => -1.5,
+                        };
+                    }
+                } else if !self_has_n {
                     // Naphthalene-like benzenoid ring: +5.0 bridgehead, -0.6 alpha, -2.6 beta
                     shift += match d_min {
                         0 => 5.0,
                         1 => -0.6,
                         _ => -2.6,
                     };
-                    if partner_has_n {
-                        // Peri-like perturbation from pyridine N in fused ring (Quinoline benzene ring)
+                    if partner_n_count >= 1 {
+                        // Peri-like perturbation from pyridine N in fused ring (Quinoline / Quinoxaline benzene ring)
                         // partner[0] = u, partner[1] = v; partner[5] is bonded to u, partner[2] is bonded to v.
                         let n_adj_u = env.atoms[fp.partner[5]].el == "N";
                         let n_adj_v = env.atoms[fp.partner[2]].el == "N";
-                        if n_adj_u || n_adj_v {
+                        if n_adj_u && n_adj_v {
+                            // Quinoxaline / cinnoline-like symmetric N at both peri positions
+                            shift += match d_min {
+                                0 => 9.5,
+                                1 => 1.2,
+                                _ => 1.5,
+                            };
+                        } else if n_adj_u || n_adj_v {
                             let (d_n_bh, d_other_bh) =
                                 if n_adj_u { (d_u, d_v) } else { (d_v, d_u) };
                             shift += match (d_n_bh, d_other_bh) {
@@ -1530,8 +2370,8 @@ fn predict_aromatic_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                             };
                         }
                     }
-                } else {
-                    // Pyridine ring fused to benzene (Quinoline pyridine ring)
+                } else if ring6_n_positions.len() == 1 {
+                    // Pyridine ring fused to benzene (Quinoline / Isoquinoline pyridine ring)
                     let n_pos = ring6_n_positions[0];
                     let d_c_to_n = n_pos.min(6 - n_pos);
                     let n_adj_to_bh = (n_pos + 1) % 6 == fp.pos_u
@@ -1539,7 +2379,6 @@ fn predict_aromatic_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                         || (n_pos + 1) % 6 == fp.pos_v
                         || (fp.pos_v + 1) % 6 == n_pos;
                     if n_adj_to_bh {
-                        // Quinoline pyridine ring
                         shift += match (d_min, d_c_to_n) {
                             (0, 1) => -1.6, // C8a (bridgehead alpha to N)
                             (0, 2) => 4.5,  // C4a (bridgehead beta to N)
@@ -1549,20 +2388,64 @@ fn predict_aromatic_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                             _ => -1.0,
                         };
                     } else {
-                        // Isoquinoline pyridine ring
                         shift += match d_min {
                             0 => 3.0,
                             1 => 0.0,
                             _ => -1.5,
                         };
                     }
+                } else {
+                    // Diazine fused to benzene (Quinoxaline / Quinazoline)
+                    shift += match d_min {
+                        0 => -2.5,
+                        1 => 0.0,
+                        _ => -1.5,
+                    };
                 }
             } else if fp.partner.len() == 5 {
-                // [6,5] fusion (Indole / Benzofuran / Benzothiophene / Benzimidazole)
+                // [6,5] fusion (Indole / Benzofuran / Benzothiophene / Benzimidazole / Benzoxazole / Benzothiazole)
                 // partner[0] = u, partner[1] = v; partner[4] bonded to u, partner[2] bonded to v.
-                let het_at_u = matches!(env.atoms[fp.partner[4]].el.as_str(), "N" | "O" | "S");
-                let het_at_v = matches!(env.atoms[fp.partner[2]].el.as_str(), "N" | "O" | "S");
-                if het_at_u || het_at_v {
+                let el_u = env.atoms[fp.partner[4]].el.as_str();
+                let el_v = env.atoms[fp.partner[2]].el.as_str();
+                let het_at_u = matches!(el_u, "N" | "O" | "S");
+                let het_at_v = matches!(el_v, "N" | "O" | "S");
+                if het_at_u && het_at_v {
+                    // Benzimidazole / Benzoxazole / Benzothiazole (heteroatoms at both positions 4 and 2)
+                    let has_o = el_u == "O" || el_v == "O";
+                    let has_s = el_u == "S" || el_v == "S";
+                    if has_o {
+                        // Benzoxazole benzene ring: C7a=150.1, C3a=142.0, C4=120.0, C5=124.5, C6=125.2, C7=110.8
+                        let (d_o_bh, d_n_bh) = if el_u == "O" { (d_u, d_v) } else { (d_v, d_u) };
+                        shift += match (d_o_bh, d_n_bh) {
+                            (0, 1) => 21.6,
+                            (1, 0) => 13.5,
+                            (1, 2) => -17.7,
+                            (2, 1) => -8.5,
+                            (2, 3) => -3.3,
+                            (3, 2) => -4.0,
+                            _ => 0.0,
+                        };
+                    } else if has_s {
+                        // Benzothiazole benzene ring: C3a=153.3, C7a=133.7, C4=123.3, C5=125.9, C6=125.2, C7=121.6
+                        let (d_s_bh, d_n_bh) = if el_u == "S" { (d_u, d_v) } else { (d_v, d_u) };
+                        shift += match (d_s_bh, d_n_bh) {
+                            (0, 1) => 5.2,
+                            (1, 0) => 24.8,
+                            (1, 2) => -6.9,
+                            (2, 1) => -5.2,
+                            (2, 3) => -3.3,
+                            (3, 2) => -2.6,
+                            _ => 0.0,
+                        };
+                    } else {
+                        // Benzimidazole: C3a/7a ~ 138.0, C4/7 ~ 115.2, C5/6 ~ 122.4
+                        shift += match d_min {
+                            0 => 9.5,
+                            1 => -13.3,
+                            _ => -6.1,
+                        };
+                    }
+                } else if het_at_u || het_at_v {
                     let (het_idx, d_h_bh, d_c_bh) = if het_at_u {
                         (fp.partner[4], d_u, d_v)
                     } else {
@@ -1625,10 +2508,11 @@ fn predict_aromatic_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
             }
         }
 
-        // First identify primary pi-donor heteroatom (O, S, or pyrrole-like N)
+        // First identify primary pi-donor heteroatom (O, S, or pyrrole-like N) and azine =N- positions
         let mut base = 125.0;
         let mut donor_pos: Option<(usize, &str)> = None;
         let mut azine_n_dists: Vec<usize> = Vec::new();
+        let mut n_donor_n = 0usize;
         for (pos, &rv) in ring5.iter().enumerate() {
             if pos == 0 {
                 continue;
@@ -1649,6 +2533,7 @@ fn predict_aromatic_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                 }
                 "N" => {
                     if env.atoms[rv].h >= 1 || env.edges[rv].len() == 3 {
+                        n_donor_n += 1;
                         if donor_pos.is_none() {
                             donor_pos = Some((d, "N"));
                             base = if d == 1 { 118.2 } else { 107.9 };
@@ -1662,11 +2547,119 @@ fn predict_aromatic_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                 _ => {}
             }
         }
-        for d in azine_n_dists {
-            base += if d == 1 { 18.0 } else { -2.0 };
+        // Refined 5-ring azole base calibrations (Pretsch Ch. 5)
+        match (donor_pos, azine_n_dists.as_slice()) {
+            (Some((1, "O")), [1]) => base = 151.0, // Oxazole C2
+            (Some((2, "O")), [1]) => {
+                // Isoxazole C3 (if O at d=2 and =N at d=1) vs Oxazole C4 (if O and =N are at opposite positions)
+                let o_pos = ring5
+                    .iter()
+                    .position(|&rv| env.atoms[rv].el == "O")
+                    .unwrap_or(0);
+                let n_pos = ring5
+                    .iter()
+                    .position(|&rv| env.atoms[rv].el == "N")
+                    .unwrap_or(0);
+                let adj_on = (o_pos + 1) % 5 == n_pos || (n_pos + 1) % 5 == o_pos;
+                base = if adj_on { 149.1 } else { 125.4 };
+            }
+            (Some((1, "O")), [2]) => {
+                let o_pos = ring5
+                    .iter()
+                    .position(|&rv| env.atoms[rv].el == "O")
+                    .unwrap_or(0);
+                let n_pos = ring5
+                    .iter()
+                    .position(|&rv| env.atoms[rv].el == "N")
+                    .unwrap_or(0);
+                let adj_on = (o_pos + 1) % 5 == n_pos || (n_pos + 1) % 5 == o_pos;
+                base = if adj_on { 157.9 } else { 138.1 }; // Isoxazole C5 vs Oxazole C5
+            }
+            (Some((2, "O")), [2]) => base = 103.7, // Isoxazole C4
+            (Some((1, "S")), [1]) => base = 153.4, // Thiazole C2
+            (Some((2, "S")), [1]) => {
+                let s_pos = ring5
+                    .iter()
+                    .position(|&rv| env.atoms[rv].el == "S")
+                    .unwrap_or(0);
+                let n_pos = ring5
+                    .iter()
+                    .position(|&rv| env.atoms[rv].el == "N")
+                    .unwrap_or(0);
+                let adj_sn = (s_pos + 1) % 5 == n_pos || (n_pos + 1) % 5 == s_pos;
+                base = if adj_sn { 157.0 } else { 143.1 }; // Isothiazole C3 vs Thiazole C4
+            }
+            (Some((1, "S")), [2]) => {
+                let s_pos = ring5
+                    .iter()
+                    .position(|&rv| env.atoms[rv].el == "S")
+                    .unwrap_or(0);
+                let n_pos = ring5
+                    .iter()
+                    .position(|&rv| env.atoms[rv].el == "N")
+                    .unwrap_or(0);
+                let adj_sn = (s_pos + 1) % 5 == n_pos || (n_pos + 1) % 5 == s_pos;
+                base = if adj_sn { 147.8 } else { 118.5 }; // Isothiazole C5 vs Thiazole C5
+            }
+            (Some((2, "S")), [2]) => base = 123.4, // Isothiazole C4
+            (Some((1, "N")), [2]) if n_donor_n == 1 => {
+                // Pyrazole C5 (130.5) vs Imidazole C5 (122.0)
+                let d1_pos = ring5
+                    .iter()
+                    .position(|&rv| {
+                        env.atoms[rv].el == "N"
+                            && (env.atoms[rv].h >= 1 || env.edges[rv].len() == 3)
+                    })
+                    .unwrap_or(0);
+                let a1_pos = ring5
+                    .iter()
+                    .position(|&rv| {
+                        env.atoms[rv].el == "N"
+                            && !(env.atoms[rv].h >= 1 || env.edges[rv].len() == 3)
+                    })
+                    .unwrap_or(0);
+                let adj_nn = (d1_pos + 1) % 5 == a1_pos || (a1_pos + 1) % 5 == d1_pos;
+                base = if adj_nn { 130.5 } else { 122.0 };
+            }
+            (Some((2, "N")), [1]) if n_donor_n == 1 => {
+                // Pyrazole C3 (135.5) vs Imidazole C4 (122.0)
+                let d1_pos = ring5
+                    .iter()
+                    .position(|&rv| {
+                        env.atoms[rv].el == "N"
+                            && (env.atoms[rv].h >= 1 || env.edges[rv].len() == 3)
+                    })
+                    .unwrap_or(0);
+                let a1_pos = ring5
+                    .iter()
+                    .position(|&rv| {
+                        env.atoms[rv].el == "N"
+                            && !(env.atoms[rv].h >= 1 || env.edges[rv].len() == 3)
+                    })
+                    .unwrap_or(0);
+                let adj_nn = (d1_pos + 1) % 5 == a1_pos || (a1_pos + 1) % 5 == d1_pos;
+                base = if adj_nn { 135.5 } else { 122.0 };
+            }
+            _ => {
+                for &d in &azine_n_dists {
+                    base += if d == 1 { 17.0 } else { -2.0 };
+                }
+                if azine_n_dists.len() >= 2 {
+                    // Triazole / tetrazole / oxadiazole / thiadiazole saturation
+                    let n_d1 = azine_n_dists.iter().filter(|&&d| d == 1).count();
+                    if n_d1 >= 2 {
+                        base -= 6.0;
+                    }
+                    if donor_pos.is_some_and(|(_, el)| el == "S") {
+                        base += 14.0; // Thiadiazole
+                    } else if donor_pos.is_some_and(|(_, el)| el == "O") {
+                        base += 4.0; // Oxadiazole
+                    }
+                }
+            }
         }
 
-        // Fused 6-ring effects on 5-ring carbons (Indole C2/C3, Caffeine C4/C5/C8)
+        // Fused 6-ring effects on 5-ring carbons (Indole C2/C3, Caffeine C4/C5/C8, Benzoxazole/Benzothiazole C2)
         for fp in &fused_partners {
             if fp.partner.len() == 6 {
                 let partner_has_co = fp
@@ -1683,30 +2676,151 @@ fn predict_aromatic_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                             .iter()
                             .any(|e| !ring5.contains(&e.to) && env.atoms[e.to].el == "N");
                         if bonded_to_n_exo {
-                            base += 22.8; // C4 (~148.7 vs 148.8 exp)
+                            base += 26.8; // C4 (~148.8 vs 148.8 exp)
                         } else {
-                            base -= 8.5; // C5 (~107.7 vs 107.7 exp, push-pull C=O conjugation)
+                            base -= 14.3; // C5 (~107.7 vs 107.7 exp, push-pull C=O conjugation)
                         }
                     }
                 } else if !is_bh {
-                    // Indole / Benzofuran / Benzothiophene 5-ring CH
-                    if let Some((d_het, _)) = donor_pos {
+                    // Indole / Benzofuran / Benzothiophene / Benzazole 5-ring CH
+                    if azine_n_dists.contains(&1) && donor_pos.is_some_and(|(d, _)| d == 1) {
+                        // C2 of benzimidazole (141.5), benzoxazole (152.6), benzothiazole (153.2)
+                        base += match donor_pos.map(|(_, el)| el) {
+                            Some("O") => 1.6,
+                            Some("S") => 0.0,
+                            _ => 5.3,
+                        };
+                    } else if let Some((d_het, _)) = donor_pos {
                         base += if d_het == 1 { 6.0 } else { -5.3 }; // C2 +6.0 (124.2), C3 -5.3 (102.6)
                     }
                 }
             }
         }
 
-        for e in &env.edges[c] {
-            if !ring5.contains(&e.to) && !fused_exo_atoms.contains(&e.to) {
-                let (inc_c, _) = benzene_substituent_increments(env, c, e.to);
-                base += inc_c[0] * 0.75;
+        // Substituents on ring5 (both ipso on c and transmitted from other ring5 carbons/nitrogens)
+        for (pos, &rv) in ring5.iter().enumerate() {
+            let d = pos.min(5 - pos);
+            for e in &env.edges[rv] {
+                if !ring5.contains(&e.to) && !fused_exo_atoms.contains(&e.to) {
+                    let (inc_c, _) = benzene_substituent_increments(env, rv, e.to);
+                    if d == 0 {
+                        base += inc_c[0] * 0.94;
+                    } else if env.atoms[rv].el == "C" {
+                        let weight = if d == 1 { 0.45 } else { 0.30 };
+                        base += inc_c[d] * weight;
+                    }
+                }
             }
         }
         return (base, 4.0, 0);
     }
 
-    (128.5, 4.5, 0)
+    // Fallback for aromatic-tagged 6-membered or 5-membered rings containing carbonyls
+    // (coumarins, 2-pyrones, 4-pyrones, chromones, flavones, pyridones, uracils, furanones)
+    if let Some(ring6) = find_simple_cycle_containing(env, c, 6, false) {
+        let co_positions: Vec<usize> = ring6
+            .iter()
+            .enumerate()
+            .filter(|&(p, &rv)| p != 0 && is_carbonyl_carbon(env, rv))
+            .map(|(p, _)| p)
+            .collect();
+        let o_positions: Vec<usize> = ring6
+            .iter()
+            .enumerate()
+            .filter(|&(p, &rv)| p != 0 && env.atoms[rv].el == "O")
+            .map(|(p, _)| p)
+            .collect();
+        let n_positions: Vec<usize> = ring6
+            .iter()
+            .enumerate()
+            .filter(|&(p, &rv)| p != 0 && env.atoms[rv].el == "N")
+            .map(|(p, _)| p)
+            .collect();
+        if !co_positions.is_empty() {
+            let mut shift = if !o_positions.is_empty() && n_positions.is_empty() {
+                // 2-Pyrone / Coumarin / 4-Pyrone / Chromone
+                let d_o = o_positions[0].min(6 - o_positions[0]);
+                let d_co = co_positions[0].min(6 - co_positions[0]);
+                match (d_o, d_co) {
+                    (2, 1) => 116.5, // 2-pyrone C3 / 4-pyrone C3
+                    (1, 3) => 155.5, // 4-pyrone C2,6
+                    (1, 2) => 151.0, // 2-pyrone C6
+                    (3, 2) => 143.5, // 2-pyrone C4
+                    _ => 124.5,
+                }
+            } else if n_positions.len() >= 2 {
+                // Uracil / Thymine / Pyrimidinone
+                let n_d1 = n_positions.iter().filter(|&&p| p == 1 || p == 5).count();
+                if n_d1 >= 1 {
+                    142.0
+                } else {
+                    102.0
+                }
+            } else if n_positions.len() == 1 {
+                // 2-Pyridone / 4-Pyridone / Quinolone
+                let d_n = n_positions[0].min(6 - n_positions[0]);
+                let d_co = co_positions[0].min(6 - co_positions[0]);
+                match (d_n, d_co) {
+                    (1, 3) => 139.5, // 4-pyridone C2,6
+                    (2, 1) => 119.5, // 2-pyridone C3 / 4-pyridone C3
+                    (1, 2) => 136.0, // 2-pyridone C6
+                    (3, 2) => 141.0, // 2-pyridone C4
+                    (2, 3) => 107.0, // 2-pyridone C5
+                    _ => 128.5,
+                }
+            } else {
+                // Quinone / cyclohexadienone C=C
+                let d_co = co_positions[0].min(6 - co_positions[0]);
+                if d_co == 1 {
+                    134.5
+                } else {
+                    145.0
+                }
+            };
+            for (pos, &rv) in ring6.iter().enumerate() {
+                if env.atoms[rv].el != "C" || is_carbonyl_carbon(env, rv) {
+                    continue;
+                }
+                let d = pos.min(6 - pos);
+                for e in &env.edges[rv] {
+                    if !ring6.contains(&e.to) {
+                        let (inc_c, _) = benzene_substituent_increments(env, rv, e.to);
+                        let wt = if d == 0 { 0.72 } else { 0.45 };
+                        shift += inc_c[d] * wt;
+                    }
+                }
+            }
+            return (shift, 4.5, 0);
+        }
+    }
+
+    if let Some(ring5) = find_simple_cycle_containing(env, c, 5, false) {
+        let mut shift = 128.5;
+        for (pos, &rv) in ring5.iter().enumerate() {
+            if pos == 0 {
+                continue;
+            }
+            let d = pos.min(5 - pos);
+            if is_carbonyl_carbon(env, rv) {
+                shift += if d == 1 { -10.0 } else { 15.0 };
+            } else if env.atoms[rv].el == "O" {
+                shift += if d == 1 { 20.0 } else { -8.0 };
+            } else if env.atoms[rv].el == "N" {
+                shift += if d == 1 { 12.0 } else { -5.0 };
+            } else if env.atoms[rv].el == "S" {
+                shift += if d == 1 { 5.0 } else { 2.0 };
+            }
+        }
+        for e in &env.edges[c] {
+            if !ring5.contains(&e.to) {
+                let (inc_c, _) = benzene_substituent_increments(env, c, e.to);
+                shift += inc_c[0] * 0.75;
+            }
+        }
+        return (shift, 4.5, 0);
+    }
+
+    (132.0, 4.5, 0)
 }
 
 fn bfs_sp3_distances(env: &TopologicalEnv, root: usize) -> Vec<usize> {
@@ -1770,11 +2884,20 @@ fn is_electronegative_hetero_kind(k: SubstituentKind) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeteroBucket {
+    HeavyHal,
+    Fluoro,
+    Thio,
+    Onf,
+}
+
 fn predict_sp3_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
-    // Base chemical shift + Grant-Paul & Pretsch alpha/beta/gamma substituent increments
+    // Base chemical shift + Grant-Paul (1964) / Lindeman-Adams (1971) / Pretsch (2009) increments
     let mut non_hetero_alpha_sum = 0.0;
-    let mut hetero_alpha_incs: Vec<(bool, f64)> = Vec::new(); // (is_heavy_hal, inc)
+    let mut hetero_alpha_incs: Vec<(HeteroBucket, f64)> = Vec::new();
     let mut n_alpha_c = 0usize;
+    let mut n_alpha_f = 0usize;
     let mut has_alpha_aryl = false;
     let mut has_alpha_carbonyl = false;
     let mut has_alpha_hetero = false;
@@ -1792,9 +2915,13 @@ fn predict_sp3_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                 has_alpha_aryl = true;
                 non_hetero_alpha_sum += 22.8;
             }
-            SubstituentKind::Alkenyl => {
+            SubstituentKind::Alkenyl | SubstituentKind::Imine => {
                 n_alpha_c += 1;
-                non_hetero_alpha_sum += 19.5;
+                non_hetero_alpha_sum += if kind == SubstituentKind::Imine {
+                    15.5
+                } else {
+                    19.5
+                };
             }
             SubstituentKind::Alkynyl => {
                 n_alpha_c += 1;
@@ -1812,26 +2939,53 @@ fn predict_sp3_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                 non_hetero_alpha_sum += 3.2;
             }
             SubstituentKind::Silyl => {
-                non_hetero_alpha_sum += -2.5;
+                let extra_c = env.edges[a]
+                    .iter()
+                    .filter(|x| x.to != c && env.atoms[x.to].el == "C")
+                    .count();
+                non_hetero_alpha_sum += 1.2 + (extra_c as f64) * 0.4;
+            }
+            SubstituentKind::Phosphoryl => {
+                let has_o = env.edges[a]
+                    .iter()
+                    .any(|x| x.to != c && env.atoms[x.to].el == "O");
+                non_hetero_alpha_sum += if has_o { 23.0 } else { 15.0 };
+            }
+            SubstituentKind::Boron => {
+                non_hetero_alpha_sum += 18.0;
             }
             SubstituentKind::Hydroxy => {
                 has_alpha_hetero = true;
-                hetero_alpha_incs.push((false, 50.5));
+                hetero_alpha_incs.push((HeteroBucket::Onf, 49.5));
             }
             SubstituentKind::Alkoxy => {
                 has_alpha_hetero = true;
                 let aryl_o = env.edges[a].iter().any(|x| x.to != c && env.aromatic[x.to]);
-                let inc = if aryl_o { 57.5 } else { 53.5 };
-                hetero_alpha_incs.push((false, inc));
+                let inc = if aryl_o { 57.5 } else { 56.4 };
+                hetero_alpha_incs.push((HeteroBucket::Onf, inc));
             }
             SubstituentKind::Acyloxy => {
                 has_alpha_hetero = true;
-                hetero_alpha_incs.push((false, 53.5));
+                hetero_alpha_incs.push((HeteroBucket::Onf, 53.5));
             }
-            SubstituentKind::Amino | SubstituentKind::Ammonium => {
+            SubstituentKind::Amino => {
                 has_alpha_hetero = true;
-                let inc = if env.aromatic[a] { 36.0 } else { 30.0 };
-                hetero_alpha_incs.push((false, inc));
+                let inc = if env.aromatic[a] {
+                    36.0
+                } else if env.edges[a].len() >= 3 {
+                    35.0
+                } else if env.atoms[a].h == 1 {
+                    31.5
+                } else {
+                    29.5
+                };
+                hetero_alpha_incs.push((HeteroBucket::Onf, inc));
+            }
+            SubstituentKind::Ammonium => {
+                has_alpha_hetero = true;
+                let is_quat_n = env.edges[a].len() >= 4;
+                let inc = if is_quat_n { 49.5 } else { 41.0 };
+                hetero_alpha_incs.push((HeteroBucket::Onf, inc));
             }
             SubstituentKind::AmidoN => {
                 has_alpha_hetero = true;
@@ -1845,7 +2999,8 @@ fn predict_sp3_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                 let inc = if n_co >= 2 || (n_co >= 1 && has_ar) {
                     31.5 // imide / xanthine N1/N3
                 } else {
-                    // Simple amide (e.g., DMF): include +2.5 for any second alkyl substituent on N
+                    // Simple amide (e.g., DMF): include +2.5 for any second alkyl substituent on N;
+                    // secondary -NH-C(=O)R has weaker alpha shift than tertiary -NR-C(=O)R.
                     let extra_alkyl = env.edges[a]
                         .iter()
                         .filter(|x| {
@@ -1853,40 +3008,55 @@ fn predict_sp3_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                                 && classify_substituent(env, a, x.to) == SubstituentKind::Alkyl
                         })
                         .count();
-                    33.5 + (extra_alkyl as f64) * 2.5
+                    if extra_alkyl == 0 {
+                        29.5
+                    } else {
+                        33.5 + (extra_alkyl as f64) * 2.5
+                    }
                 };
-                hetero_alpha_incs.push((false, inc));
+                hetero_alpha_incs.push((HeteroBucket::Onf, inc));
             }
             SubstituentKind::Nitro => {
                 has_alpha_hetero = true;
-                hetero_alpha_incs.push((false, 63.5));
+                hetero_alpha_incs.push((HeteroBucket::Onf, 63.5));
             }
             SubstituentKind::Sulfonyl => {
                 has_alpha_hetero = true;
-                hetero_alpha_incs.push((false, 41.0));
+                hetero_alpha_incs.push((HeteroBucket::Onf, 41.0));
             }
             SubstituentKind::Sulfinyl => {
                 has_alpha_hetero = true;
-                hetero_alpha_incs.push((false, 38.0));
+                hetero_alpha_incs.push((HeteroBucket::Onf, 38.0));
             }
             SubstituentKind::Thio => {
-                hetero_alpha_incs.push((false, 11.5));
+                has_alpha_hetero = true;
+                let is_thiol = env.atoms[a].h >= 1;
+                let is_aryl_s = env.edges[a].iter().any(|x| x.to != c && env.aromatic[x.to]);
+                let inc = if is_thiol {
+                    11.0
+                } else if is_aryl_s {
+                    17.0
+                } else {
+                    17.5
+                };
+                hetero_alpha_incs.push((HeteroBucket::Thio, inc));
             }
             SubstituentKind::Fluoro => {
                 has_alpha_hetero = true;
-                hetero_alpha_incs.push((false, 70.0));
+                n_alpha_f += 1;
+                hetero_alpha_incs.push((HeteroBucket::Fluoro, 69.0));
             }
             SubstituentKind::Chloro => {
                 has_alpha_hetero = true;
-                hetero_alpha_incs.push((true, 31.0));
+                hetero_alpha_incs.push((HeteroBucket::HeavyHal, 31.0));
             }
             SubstituentKind::Bromo => {
                 has_alpha_hetero = true;
-                hetero_alpha_incs.push((true, 19.5));
+                hetero_alpha_incs.push((HeteroBucket::HeavyHal, 19.5));
             }
             SubstituentKind::Iodo => {
                 has_alpha_hetero = true;
-                hetero_alpha_incs.push((true, -6.0));
+                hetero_alpha_incs.push((HeteroBucket::HeavyHal, -6.0));
             }
             _ => {
                 non_hetero_alpha_sum += 8.0;
@@ -1898,28 +3068,71 @@ fn predict_sp3_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
     hetero_alpha_incs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     let mut hetero_alpha_sum = 0.0;
     let mut heavy_hal_idx = 0usize;
+    let mut fluoro_idx = 0usize;
+    let mut thio_idx = 0usize;
     let mut onf_idx = 0usize;
-    for &(is_hal, inc) in &hetero_alpha_incs {
-        let w = if is_hal {
-            let wt = match heavy_hal_idx {
-                0 => 1.00,
-                1 => 0.82,
-                2 => 0.74,
-                _ => 0.63,
-            };
-            heavy_hal_idx += 1;
-            wt
-        } else {
-            let wt = match onf_idx {
-                0 => 1.00,
-                1 => 0.64,
-                2 => 0.48,
-                _ => 0.36,
-            };
-            onf_idx += 1;
-            wt
+    let n_alpha_alkoxy_only = env.edges[c]
+        .iter()
+        .filter(|e| {
+            matches!(
+                classify_substituent(env, c, e.to),
+                SubstituentKind::Alkoxy | SubstituentKind::Acyloxy
+            )
+        })
+        .count();
+    for &(bucket, inc) in &hetero_alpha_incs {
+        let w = match bucket {
+            HeteroBucket::HeavyHal => {
+                let wt = match heavy_hal_idx {
+                    0 => 1.00,
+                    1 => 0.82,
+                    2 => 0.74,
+                    _ => 0.63,
+                };
+                heavy_hal_idx += 1;
+                wt
+            }
+            HeteroBucket::Fluoro => {
+                let wt = match fluoro_idx {
+                    0 => 1.00,
+                    1 => 0.62,
+                    _ => 0.08,
+                };
+                fluoro_idx += 1;
+                wt
+            }
+            HeteroBucket::Thio => {
+                let wt = match thio_idx {
+                    0 => 1.00,
+                    1 => 0.90,
+                    _ => 0.75,
+                };
+                thio_idx += 1;
+                wt
+            }
+            HeteroBucket::Onf => {
+                let wt = match onf_idx {
+                    0 => 1.00,
+                    1 => {
+                        if n_alpha_alkoxy_only >= 2 && hetero_alpha_incs.len() == 2 {
+                            0.71 // acetal / ketal / 1,3-dioxolane (R-O-CH2-O-R)
+                        } else {
+                            0.67
+                        }
+                    }
+                    2 => 0.50,
+                    _ => 0.36,
+                };
+                onf_idx += 1;
+                wt
+            }
         };
         hetero_alpha_sum += inc * w;
+    }
+
+    // Polyfluoro / polyhetero saturation of carbon alpha increments (e.g., CF3-Ph, CF3-CH2R)
+    if n_alpha_f >= 2 {
+        non_hetero_alpha_sum *= if n_alpha_f >= 3 { 0.48 } else { 0.70 };
     }
 
     let mut shift = -2.3 + non_hetero_alpha_sum + hetero_alpha_sum;
@@ -1933,9 +3146,13 @@ fn predict_sp3_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
     let dist = bfs_sp3_distances(env, c);
     let n_alpha_hetero = hetero_alpha_incs.len();
     let in_3ring = find_simple_cycle_containing(env, c, 3, false).is_some();
-    let in_5ring = !in_3ring && find_simple_cycle_containing(env, c, 5, false).is_some();
-    let in_6ring =
-        !in_3ring && !in_5ring && find_simple_cycle_containing(env, c, 6, false).is_some();
+    let in_4ring = !in_3ring && find_simple_cycle_containing(env, c, 4, false).is_some();
+    let in_5ring =
+        !in_3ring && !in_4ring && find_simple_cycle_containing(env, c, 5, false).is_some();
+    let in_6ring = !in_3ring
+        && !in_4ring
+        && !in_5ring
+        && find_simple_cycle_containing(env, c, 6, false).is_some();
 
     let mut n_beta_c = 0usize;
     let mut beta_c_sum = 0.0;
@@ -1974,12 +3191,16 @@ fn predict_sp3_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                 match b_kind {
                     SubstituentKind::Alkyl => {
                         n_beta_c += 1;
-                        let factor = if n_alpha_hetero >= 2 {
+                        let factor = if n_alpha_f >= 2 {
+                            0.35
+                        } else if n_alpha_hetero >= 2 {
                             0.45
                         } else if n_alpha_hetero == 1 && a_has_hetero {
                             0.55
                         } else if n_alpha_hetero == 1 {
-                            0.88
+                            0.84
+                        } else if a_has_hetero {
+                            0.85
                         } else {
                             1.0
                         };
@@ -1987,9 +3208,10 @@ fn predict_sp3_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                     }
                     SubstituentKind::Aryl => {
                         n_beta_c += 1;
-                        beta_c_sum += 9.5;
+                        let factor = if n_alpha_hetero >= 1 { 0.72 } else { 1.0 };
+                        beta_c_sum += 9.5 * factor;
                     }
-                    SubstituentKind::Alkenyl => {
+                    SubstituentKind::Alkenyl | SubstituentKind::Imine => {
                         n_beta_c += 1;
                         beta_c_sum += 7.0;
                     }
@@ -2004,8 +3226,9 @@ fn predict_sp3_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                     | SubstituentKind::AmidoN => beta_hetero_incs.push(8.0),
                     SubstituentKind::Chloro | SubstituentKind::Bromo => beta_hetero_incs.push(10.0),
                     SubstituentKind::Fluoro => beta_hetero_incs.push(7.8),
+                    SubstituentKind::Thio => beta_hetero_incs.push(6.0),
                     SubstituentKind::Nitro => beta_c_sum += 3.0,
-                    _ => beta_c_sum += 5.0,
+                    _ => beta_c_sum += 4.5,
                 }
             }
             SubstituentKind::Alkoxy => {
@@ -2015,9 +3238,28 @@ fn predict_sp3_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                     beta_c_sum += 3.0 * f;
                 }
             }
+            SubstituentKind::Thio => {
+                if b_kind == SubstituentKind::Alkyl || b_kind == SubstituentKind::Aryl {
+                    let f = if n_alpha_hetero >= 2 { 0.55 } else { 1.0 };
+                    beta_c_sum += 4.5 * f;
+                }
+            }
             SubstituentKind::Amino => {
-                if !env.aromatic[a] && b_kind == SubstituentKind::Alkyl {
-                    beta_c_sum += 8.5;
+                if !env.aromatic[a]
+                    && (b_kind == SubstituentKind::Alkyl || b_kind == SubstituentKind::Aryl)
+                {
+                    let inc = if b_kind == SubstituentKind::Aryl {
+                        5.0
+                    } else {
+                        6.2
+                    };
+                    let f = if n_alpha_hetero >= 2 { 0.65 } else { 1.0 };
+                    beta_c_sum += inc * f;
+                }
+            }
+            SubstituentKind::Ammonium => {
+                if b_kind == SubstituentKind::Alkyl || b_kind == SubstituentKind::Aryl {
+                    beta_c_sum += 2.5;
                 }
             }
             SubstituentKind::AmidoN => {
@@ -2065,13 +3307,10 @@ fn predict_sp3_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
     shift += beta_c_sum + beta_hetero_sum;
 
     // Gamma steric gauche effect (-2.5 ppm) for unique distance-3 atoms reached via Sp3/ether/amine chains.
-    // Note: in a 6-membered chair ring, the C4 across-ring atom has two gauche paths, which
-    // we account for by counting unique dist==3 atoms plus a 6-ring chair gauche adjustment.
     for (g, &dg) in dist.iter().enumerate() {
         if dg != 3 {
             continue;
         }
-        // Only count gamma reached from an Sp3 carbon at dist==2 (or ether/amine with non-carbonyl link)
         let via_sp3 = env.edges[g].iter().any(|e| {
             dist[e.to] == 2
                 && env.atoms[e.to].el == "C"
@@ -2079,45 +3318,158 @@ fn predict_sp3_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
         });
         let via_hetero = env.edges[g]
             .iter()
-            .any(|e| dist[e.to] == 2 && matches!(env.atoms[e.to].el.as_str(), "O" | "N"));
+            .any(|e| dist[e.to] == 2 && matches!(env.atoms[e.to].el.as_str(), "O" | "N" | "S"));
         if via_sp3 {
             n_gamma_paths += 1;
         } else if via_hetero {
-            // Milder gamma across O/N (e.g., C-O-C-C)
             shift -= 1.5;
         }
     }
     shift -= (n_gamma_paths as f64) * 2.5;
 
-    // Ring-size corrections (cyclopentane/THF 5-ring shielding; cyclohexane/pyranose chair 1,4-gauche)
+    // Ring-size corrections (3-ring, 4-ring, 5-ring, 6-ring chair 1,4-gauche)
     let has_beta_carbonyl = dist
         .iter()
         .enumerate()
         .any(|(b, &db)| db == 2 && is_carbonyl_carbon(env, b));
+    let total_heavy_deg = env.edges[c].len();
     if in_3ring {
-        shift -= 18.0;
+        shift -= if has_alpha_hetero {
+            21.0 // epoxide / aziridine
+        } else if n_beta_c == 0 {
+            18.5 // unsubstituted cyclopropane
+        } else {
+            12.5 // substituted cyclopropane
+        };
+    } else if in_4ring {
+        shift -= if n_alpha_hetero == 0 && total_heavy_deg == 2 {
+            3.5
+        } else {
+            1.5
+        };
     } else if in_5ring {
-        shift -= if has_alpha_hetero { 4.0 } else { 6.5 };
+        shift -= if has_alpha_hetero {
+            4.0
+        } else if !beta_hetero_incs.is_empty() {
+            6.5
+        } else {
+            3.5
+        };
     } else if in_6ring {
         if has_beta_carbonyl {
             shift += 2.5; // Planar C=O at beta position relieves 1,3-diaxial steric shielding (cyclohexanone C3,5)
         } else if !has_alpha_carbonyl {
-            shift -= 2.5;
+            shift -= if n_alpha_hetero == 0 && !beta_hetero_incs.is_empty() {
+                4.0 // 6-membered hetero-ring chair C3/C5 (e.g., THP, piperidine, morpholine)
+            } else {
+                2.5
+            };
         }
     }
 
-    // Grant-Paul branching steric crowding correction
-    if n_alpha_c >= 2 && n_beta_c >= 1 {
-        let corr = match (n_alpha_c, n_beta_c) {
-            (2, 1) => -1.1,
-            (2, 2) => -2.5,
-            (2, _) => -3.5,
-            (3, 1) => -3.7,
-            (3, _) => -5.5,
-            (4, _) => -7.5,
-            _ => 0.0,
-        };
-        shift += corr;
+    // Grant-Paul (1964) / Lindeman-Adams (1971) per-bond branching steric crowding correction
+    if n_alpha_hetero == 0 && !has_alpha_carbonyl {
+        if n_alpha_c >= 3 {
+            let mut gp_corr = 0.0;
+            for e1 in &env.edges[c] {
+                let a = e1.to;
+                if matches!(
+                    classify_substituent(env, c, a),
+                    SubstituentKind::Alkyl | SubstituentKind::Aryl | SubstituentKind::Alkenyl
+                ) {
+                    let a_deg = env.edges[a].len();
+                    gp_corr += if n_alpha_c == 3 {
+                        match a_deg {
+                            1 => 0.0,
+                            2 => -2.9,
+                            3 => -6.0,
+                            _ => -7.8,
+                        }
+                    } else {
+                        match a_deg {
+                            1 => -1.5,
+                            2 => -7.5,
+                            3 => -8.0,
+                            _ => -9.5,
+                        }
+                    };
+                }
+            }
+            shift += gp_corr;
+        } else if n_alpha_c == 2 && n_beta_c >= 1 {
+            let mut corr = match n_beta_c {
+                1 => -1.1,
+                2 => -2.5,
+                _ => -3.5,
+            };
+            let has_quat_alpha = env.edges[c].iter().any(|e1| {
+                classify_substituent(env, c, e1.to) == SubstituentKind::Alkyl
+                    && env.edges[e1.to].len() >= 4
+            });
+            if has_quat_alpha {
+                corr -= 2.5;
+            }
+            shift += corr;
+        } else if n_alpha_c == 1 && total_heavy_deg == 1 {
+            let a = env.edges[c][0].to;
+            if env.atoms[a].el == "C" && env.edges[a].len() >= 4 {
+                shift -= 2.6; // neopentyl / tert-butyl methyl steric compression
+            }
+        }
+    } else if n_alpha_hetero == 1 && total_heavy_deg >= 3 {
+        // Steric crowding attenuation for 3- and 4-substituted mono-hetero sp3 carbons
+        let has_oh = env.edges[c]
+            .iter()
+            .any(|e| classify_substituent(env, c, e.to) == SubstituentKind::Hydroxy);
+        let has_alkoxy = env.edges[c]
+            .iter()
+            .any(|e| classify_substituent(env, c, e.to) == SubstituentKind::Alkoxy);
+        let has_acyloxy = env.edges[c]
+            .iter()
+            .any(|e| classify_substituent(env, c, e.to) == SubstituentKind::Acyloxy);
+        let has_amine = env.edges[c]
+            .iter()
+            .any(|e| classify_substituent(env, c, e.to) == SubstituentKind::Amino);
+        let has_amido_nh = env.edges[c].iter().any(|e| {
+            classify_substituent(env, c, e.to) == SubstituentKind::AmidoN
+                && env.edges[e.to].len() <= 2
+        });
+        let has_amido_nr = env.edges[c].iter().any(|e| {
+            classify_substituent(env, c, e.to) == SubstituentKind::AmidoN
+                && env.edges[e.to].len() >= 3
+        });
+        if total_heavy_deg == 4 {
+            if has_acyloxy {
+                shift -= 0.8;
+            } else if has_oh {
+                shift += -7.0 - (n_beta_c.min(3) as f64) * 2.5;
+            } else {
+                let base_crowd = if has_alkoxy { -9.0 } else { -5.0 };
+                shift += base_crowd - (n_beta_c.min(3) as f64) * 1.4;
+            }
+        } else if total_heavy_deg == 3 && n_alpha_c >= 2 {
+            shift -= if has_oh {
+                4.8
+            } else if has_acyloxy {
+                7.0
+            } else if has_alkoxy {
+                3.5
+            } else if has_amine {
+                9.8
+            } else if has_amido_nh {
+                6.5
+            } else if has_amido_nr {
+                4.5
+            } else {
+                2.0
+            };
+        } else if total_heavy_deg == 3 && has_alpha_carbonyl {
+            shift -= if has_amido_nh || has_amido_nr {
+                5.0
+            } else {
+                2.0
+            };
+        }
     }
 
     // Special well-known methyl-ketone / acetate methyl calibration:
@@ -2142,7 +3494,8 @@ fn predict_sp3_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
 
     let sd = if n_alpha_hetero >= 2 || (n_alpha_hetero >= 1 && !beta_hetero_incs.is_empty()) {
         4.2
-    } else if in_3ring || in_5ring || in_6ring || (has_alpha_aryl && has_alpha_carbonyl) {
+    } else if in_3ring || in_4ring || in_5ring || in_6ring || (has_alpha_aryl && has_alpha_carbonyl)
+    {
         3.5
     } else {
         2.5
@@ -2223,7 +3576,32 @@ fn predict_h1_additivity(
             (shift, 0.28, 0)
         }
         CarbonHybrid::SpAllene => (4.85, 0.35, 0),
+        CarbonHybrid::SpCumulene => (4.50, 0.40, 0),
         CarbonHybrid::SpNitrile => (2.0, 0.40, 0),
+        CarbonHybrid::Sp2Imine => {
+            let dbl_n = env.edges[c]
+                .iter()
+                .find(|e| env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].el == "N")
+                .map(|e| e.to);
+            let mut shift = 8.15;
+            if let Some(n_idx) = dbl_n {
+                if env.edges[n_idx]
+                    .iter()
+                    .any(|e| e.to != c && env.atoms[e.to].el == "O")
+                {
+                    shift = 7.65; // aldoxime
+                } else if env.edges[n_idx]
+                    .iter()
+                    .any(|e| e.to != c && env.atoms[e.to].el == "N")
+                {
+                    shift = 7.75; // hydrazone
+                }
+            }
+            if env.edges[c].iter().any(|e| env.aromatic[e.to]) {
+                shift += 0.35;
+            }
+            (shift, 0.35, 0)
+        }
         CarbonHybrid::Sp2Carbonyl => {
             // Aldehyde or formyl H
             let mut shift = 9.76;
@@ -2261,6 +3639,7 @@ fn predict_alkene_h1(mol: &AnalytMol, env: &TopologicalEnv, c: usize) -> (f64, f
             SubstituentKind::Alkyl => (0.45, -0.22, -0.28),
             SubstituentKind::Aryl => (1.38, 0.36, -0.07),
             SubstituentKind::Alkenyl => (1.00, -0.09, -0.23),
+            SubstituentKind::Imine => (0.75, 0.45, 0.25),
             SubstituentKind::Alkynyl => (0.47, 0.38, 0.12),
             SubstituentKind::CarbonylKetoneAld => (1.10, 0.98, 0.32),
             SubstituentKind::CarbonylAcidEsterAmide => (0.80, 0.98, 0.32),
@@ -2541,6 +3920,7 @@ fn predict_sp3_h1(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
             SubstituentKind::Alkyl => 0.0,
             SubstituentKind::Aryl => 1.38,
             SubstituentKind::Alkenyl => 0.78,
+            SubstituentKind::Imine => 0.95,
             SubstituentKind::Alkynyl => 0.95,
             SubstituentKind::CarbonylKetoneAld => {
                 if env.edges[a].iter().any(|x| x.to != c && env.aromatic[x.to]) {

@@ -1312,6 +1312,161 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
 }
 
 #[test]
+fn test_nmr_additivity_e7_chemical_classes() {
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        ..Default::default()
+    };
+
+    // Representative literature compounds (Pretsch 2009, Kalinowski 1988, Silverstein 2005)
+    // covering heteroaromatics, enones, branched sp3, esters/amides/lactones/lactams,
+    // isocyanates/imines/oximes, halocarbons, thioethers, acetals, and alkynes.
+    // Expected shifts are symmetry-unique descending lists matching `predict_nmr_with_options`.
+    let cases: &[(&str, &str, &[f64], f64)] = &[
+        // Heterocycles
+        ("Pyrimidine", "c1cncnc1", &[159.0, 156.9, 121.9], 3.0),
+        ("Pyrazine", "c1cnccn1", &[145.1], 2.5),
+        ("Pyridazine", "c1ccnnc1", &[152.3, 127.6], 3.0),
+        ("Oxazole", "c1cocn1", &[150.6, 138.1, 125.4], 3.5),
+        ("Thiazole", "c1cscn1", &[153.4, 143.1, 118.5], 3.5),
+        (
+            "2-Methoxypyridine",
+            "COc1ccccn1",
+            &[164.0, 146.7, 138.6, 116.7, 110.9, 53.3],
+            4.5,
+        ),
+        (
+            "Coumarin",
+            "O=c1ccc2ccccc2o1",
+            &[
+                160.8, 154.0, 143.5, 131.8, 127.9, 124.4, 118.8, 116.8, 116.6,
+            ],
+            4.5,
+        ),
+        (
+            "Benzothiazole",
+            "c1ccc2scnc2c1",
+            &[153.3, 153.2, 133.7, 125.9, 125.2, 123.3, 121.6],
+            3.5,
+        ),
+        // Alpha,beta-unsaturated carbonyls and pyrones
+        (
+            "Methyl vinyl ketone",
+            "CC(=O)C=C",
+            &[197.7, 137.4, 128.4, 26.0],
+            4.5,
+        ),
+        (
+            "Cyclohex-2-en-1-one",
+            "O=C1CCCC=C1",
+            &[199.6, 150.7, 129.8, 38.1, 25.7, 22.8],
+            6.0,
+        ),
+        ("4-Pyrone", "O=c1ccocc1", &[179.5, 155.8, 118.0], 5.0),
+        // Branched sp3 (Grant-Paul / Lindeman-Adams) and polycyclic
+        (
+            "3,3-Dimethylpentane",
+            "CCC(C)(C)CC",
+            &[33.1, 32.5, 25.9, 8.2],
+            3.5,
+        ),
+        ("tert-Butanol", "CC(C)(C)O", &[68.9, 31.3], 3.5),
+        (
+            "Methylcyclohexane",
+            "CC1CCCCC1",
+            &[35.8, 33.1, 26.6, 26.5, 22.9],
+            3.5,
+        ),
+        ("Neopentane", "CC(C)(C)C", &[31.7, 27.9], 4.5),
+        // Esters, lactones, lactams, isocyanates, oximes
+        (
+            "Ethyl benzoate",
+            "CCOC(=O)c1ccccc1",
+            &[166.6, 132.8, 130.6, 129.5, 128.3, 60.9, 14.3],
+            3.5,
+        ),
+        (
+            "gamma-Butyrolactone",
+            "O=C1CCCO1",
+            &[177.9, 68.6, 27.8, 22.2],
+            7.0,
+        ),
+        (
+            "2-Pyrrolidone",
+            "O=C1CCCN1",
+            &[179.4, 42.3, 30.2, 20.9],
+            5.0,
+        ),
+        (
+            "Phenyl isocyanate",
+            "O=C=Nc1ccccc1",
+            &[133.5, 129.6, 125.7, 124.7, 124.4],
+            2.5,
+        ),
+        (
+            "Acetophenone oxime",
+            "CC(=NO)c1ccccc1",
+            &[155.9, 136.6, 129.2, 128.5, 126.0, 12.3],
+            4.5,
+        ),
+        // Halocarbons, acetals, thioethers, alkynes
+        (
+            "Trifluorotoluene",
+            "FC(F)(F)c1ccccc1",
+            &[131.9, 130.9, 128.8, 125.3, 124.3],
+            4.5,
+        ),
+        ("1,1-Difluoroethane", "CC(F)F", &[116.5, 20.5], 4.5),
+        ("1,3-Dioxolane", "C1COCO1", &[95.2, 64.8], 4.5),
+        ("Ethyl methyl sulfide", "CCSC", &[28.3, 14.6, 14.3], 4.5),
+        ("1-Butyne", "CCC#C", &[85.0, 67.3, 13.5, 12.1], 3.5),
+    ];
+
+    let mut failures: Vec<String> = Vec::new();
+    for &(name, smiles, lit_c13, tol) in cases {
+        let mol = AnalytMol::from_smiles(smiles)
+            .unwrap_or_else(|e| panic!("Failed to parse {name} ({smiles}): {e}"));
+        let spec = predict_nmr_with_options(&mol, NmrNucleus::C13, Some("CDCl3"), &add_opts);
+        assert!(
+            !spec.signals.is_empty(),
+            "{name}: expected non-empty 13C additivity spectrum"
+        );
+        for sig in &spec.signals {
+            assert_eq!(sig.source, ShiftSource::Additivity, "{name}: wrong source");
+            assert_eq!(sig.sphere_level, 0, "{name}: expected sphere_level 0");
+            assert!(
+                sig.shift_ppm.is_finite() && sig.sd_ppm >= 2.0 && sig.sd_ppm <= 6.0,
+                "{name}: unexpected shift/sd ({}, {})",
+                sig.shift_ppm,
+                sig.sd_ppm
+            );
+        }
+        let preds: Vec<f64> = spec.signals.iter().map(|s| s.shift_ppm).collect();
+        if preds.len() != lit_c13.len() {
+            failures.push(format!(
+                "{name} ({smiles}): C count mismatch ({} vs {}, preds={preds:?})",
+                preds.len(),
+                lit_c13.len()
+            ));
+            continue;
+        }
+        for (&pred, &exp) in preds.iter().zip(lit_c13.iter()) {
+            let err = (pred - exp).abs();
+            if err > tol {
+                failures.push(format!(
+                    "{name} ({smiles}): shift {pred:.2} vs exp {exp:.2} (err={err:.2} > {tol:.2}, preds={preds:?}, lit={lit_c13:?})"
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "E7 additivity class checks failed:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
 fn test_nmr_solvent_canonicalization_hose_parity() {
     // Build an ONMR v2 table keyed on canonical "CDCl3|..." and "DMSO-d6|..."
     let etoh = AnalytMol::from_smiles("CCO").unwrap();
