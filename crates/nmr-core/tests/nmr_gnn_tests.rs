@@ -1519,3 +1519,56 @@ fn test_v2_analytical_forward_parity() {
         }
     }
 }
+
+#[test]
+fn test_v2_sigma_scale_h1_xh_scales_only_xh_atoms() {
+    // Metadata JSON without `sigma_scale_h1_xh` must default to 1.0 cleanly.
+    let legacy_json = r#"{"format":"FERRIC_NMRGNN_V2","provenance":"p","created_utc":"t","train_records":1,"val_mae_c13":null,"val_mae_h1":null,"solvent_names":["CDCl3"]}"#;
+    let parsed_meta: GnnBundleMetadata =
+        serde_json::from_str(legacy_json).expect("legacy metadata");
+    assert_eq!(parsed_meta.sigma_scale_h1_xh, 1.0);
+
+    let b1 = build_dummy_v2_bundle(true, true);
+    let mut b2 = b1.clone();
+    b2.metadata.sigma_scale_h1_xh = 2.25;
+    let bytes2 = b2.to_bytes().expect("serialize with sigma_scale_h1_xh");
+    let dec2 = NmrGnnBundle::from_bytes(&bytes2).expect("decode with sigma_scale_h1_xh");
+    assert!((dec2.metadata.sigma_scale_h1_xh - 2.25).abs() < 1e-6);
+
+    let sal = AnalytMol::from_smiles("Oc1ccccc1C=O").unwrap();
+    let feat = try_extract_nmr_graph_features_v2(&sal, Some("DMSO-d6")).unwrap();
+
+    // 13C must be unaffected by sigma_scale_h1_xh
+    let c13_1 = b1.forward_all_heavy_atoms(&feat, true, false).unwrap();
+    let c13_2 = dec2.forward_all_heavy_atoms(&feat, true, false).unwrap();
+    for (p1, p2) in c13_1.iter().zip(c13_2.iter()) {
+        assert!((p1.sd_ppm - p2.sd_ppm).abs() < 1e-12);
+    }
+
+    // 1H: C-H (x_node[0] >= 0.5) unchanged, X-H (atom 0, O) scaled by 2.25
+    let h1_1 = b1.forward_all_heavy_atoms(&feat, false, false).unwrap();
+    let h1_2 = dec2.forward_all_heavy_atoms(&feat, false, false).unwrap();
+    for (i, (p1, p2)) in h1_1.iter().zip(h1_2.iter()).enumerate() {
+        assert!((p1.mu_ppm - p2.mu_ppm).abs() < 1e-12);
+        if p1.element == "C" {
+            assert!(
+                (p1.sd_ppm - p2.sd_ppm).abs() < 1e-12,
+                "C atom {i} sd_ppm should not scale"
+            );
+        } else {
+            assert!(
+                (p2.sd_ppm - p1.sd_ppm * 2.25).abs() < 1e-6,
+                "X-H atom {i} ({}) sd_ppm={} expected {}",
+                p1.element,
+                p2.sd_ppm,
+                p1.sd_ppm * 2.25
+            );
+        }
+    }
+
+    // Invalid sigma_scale_h1_xh <= 0 must be rejected
+    let mut bad = b1;
+    bad.metadata.sigma_scale_h1_xh = 0.0;
+    let bad_bytes = bad.to_bytes().expect("serialize bad");
+    assert!(NmrGnnBundle::from_bytes(&bad_bytes).is_err());
+}

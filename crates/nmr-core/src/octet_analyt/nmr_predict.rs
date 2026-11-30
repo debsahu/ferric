@@ -4442,14 +4442,14 @@ struct HoseLookupHit {
     solvent: Option<String>,
 }
 
-/// Look up the deepest matching HOSE sphere (`6..=0`) in `tables`, matching Python's
-/// `lookup_hose_for_records` order so level/count gates are applied to the deepest hit
-/// rather than falling through to shallower spheres on a count-1 match.
+/// Look up the deepest matching pooled and solvent-specific HOSE spheres (`6..=0`) in `tables`
+/// and apply the OOF-tuned E6 solvent-gating rule (`prefer_solv_ge3` for `13C`, `prefer_solv_ge2` for `1H`).
 fn lookup_hose_table(
     tables: &OnmrTables,
     nucleus: NmrNucleus,
     codes: &[String],
     canon_solv: Option<&str>,
+    for_fusion: bool,
 ) -> Option<HoseLookupHit> {
     let main_t = match nucleus {
         NmrNucleus::C13 => &tables.c13,
@@ -4459,35 +4459,71 @@ fn lookup_hose_table(
         NmrNucleus::C13 => tables.solvent_c13.as_ref(),
         NmrNucleus::H1 => tables.solvent_h1.as_ref(),
     };
+    let mut pool_hit: Option<HoseLookupHit> = None;
     for level in (0..codes.len()).rev() {
-        let main_hit = main_t.lookup(fnv1a_code_hash(nucleus, &codes[level]));
-        if let (Some(st), Some(sv)) = (solv_t, canon_solv) {
-            let sh_key = format!("{sv}|{}", codes[level]);
-            if let Some((s_sh, s_sd, s_cnt)) = st.lookup(fnv1a_code_hash(nucleus, &sh_key)) {
-                if s_cnt >= 1 && (s_cnt >= 2 || main_hit.is_none_or(|(_, _, c)| c < 2)) {
-                    return Some(HoseLookupHit {
-                        shift_ppm: s_sh,
-                        sd_raw_ppm: s_sd,
-                        count: s_cnt,
-                        level,
-                        solvent: Some(sv.to_string()),
-                    });
-                }
-            }
-        }
-        if let Some((sh, sd, cnt)) = main_hit {
+        if let Some((sh, sd, cnt)) = main_t.lookup(fnv1a_code_hash(nucleus, &codes[level])) {
             if cnt >= 1 {
-                return Some(HoseLookupHit {
+                pool_hit = Some(HoseLookupHit {
                     shift_ppm: sh,
                     sd_raw_ppm: sd,
                     count: cnt,
                     level,
                     solvent: None,
                 });
+                break;
             }
         }
     }
-    None
+    let mut solv_hit: Option<HoseLookupHit> = None;
+    if let (Some(st), Some(sv)) = (solv_t, canon_solv) {
+        for level in (0..codes.len()).rev() {
+            let sh_key = format!("{sv}|{}", codes[level]);
+            if let Some((s_sh, s_sd, s_cnt)) = st.lookup(fnv1a_code_hash(nucleus, &sh_key)) {
+                if s_cnt >= 1 {
+                    solv_hit = Some(HoseLookupHit {
+                        shift_ppm: s_sh,
+                        sd_raw_ppm: s_sd,
+                        count: s_cnt,
+                        level,
+                        solvent: Some(sv.to_string()),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    if for_fusion {
+        let min_lv = 4usize;
+        if let Some(s) = solv_hit {
+            let use_solv = match nucleus {
+                NmrNucleus::C13 => s.level >= min_lv && s.count >= 3,
+                NmrNucleus::H1 => {
+                    s.level >= min_lv
+                        && (s.count >= 2 || pool_hit.as_ref().is_none_or(|p| p.count < 2))
+                }
+            };
+            if use_solv {
+                return Some(s);
+            }
+        }
+        return pool_hit;
+    }
+    if let Some(s) = solv_hit {
+        let use_solv = match nucleus {
+            NmrNucleus::C13 => {
+                s.count >= 3
+                    && (s.level >= 4 || pool_hit.as_ref().is_none_or(|p| s.level >= p.level))
+            }
+            NmrNucleus::H1 => {
+                (s.count >= 2 || pool_hit.as_ref().is_none_or(|p| p.count < 2))
+                    && (s.level >= 4 || pool_hit.as_ref().is_none_or(|p| s.level >= p.level))
+            }
+        };
+        if use_solv || pool_hit.is_none() {
+            return Some(s);
+        }
+    }
+    pool_hit
 }
 
 fn empirical_bayes_hose_var(nucleus: NmrNucleus, level: usize, sd_raw: f64, count: usize) -> f64 {
@@ -4495,14 +4531,14 @@ fn empirical_bayes_hose_var(nucleus: NmrNucleus, level: usize, sd_raw: f64, coun
     let (sigma_prior, sigma_floor) = match nucleus {
         NmrNucleus::C13 => (
             match level {
-                6.. => 1.0,
-                5 => 1.5,
-                4 => 2.5,
+                6.. => 1.3,
+                5 => 2.0,
+                4 => 3.2,
                 3 => 3.5,
                 2 => 4.5,
                 _ => 5.5,
             },
-            0.50,
+            0.70,
         ),
         NmrNucleus::H1 => (
             match level {
@@ -4513,7 +4549,7 @@ fn empirical_bayes_hose_var(nucleus: NmrNucleus, level: usize, sd_raw: f64, coun
                 2 => 0.42,
                 _ => 0.50,
             },
-            0.06,
+            0.05,
         ),
     };
     let n = count.max(1) as f64;
@@ -4527,8 +4563,18 @@ fn empirical_bayes_hose_var(nucleus: NmrNucleus, level: usize, sd_raw: f64, coun
     post_var * (1.0 + 1.0 / n) + sigma_floor * sigma_floor
 }
 
-fn fuse_gnn_and_hose(mu_gnn: f64, sd_gnn: f64, mu_hose: f64, var_hose_eff: f64) -> (f64, f64) {
-    let sd_g = sd_gnn.clamp(1e-3, 100.0);
+fn fuse_gnn_and_hose(
+    nucleus: NmrNucleus,
+    mu_gnn: f64,
+    sd_gnn: f64,
+    mu_hose: f64,
+    var_hose_eff: f64,
+) -> (f64, f64) {
+    let gnn_sd_scale = match nucleus {
+        NmrNucleus::C13 => 0.85,
+        NmrNucleus::H1 => 1.0,
+    };
+    let sd_g = (sd_gnn * gnn_sd_scale).clamp(1e-4, 100.0);
     let inv_g = 1.0 / (sd_g * sd_g);
     let inv_h = 1.0 / var_hose_eff.clamp(1e-6, 1e4);
     let inv_sum = inv_g + inv_h;
@@ -4537,7 +4583,7 @@ fn fuse_gnn_and_hose(mu_gnn: f64, sd_gnn: f64, mu_hose: f64, var_hose_eff: f64) 
     let mu = w_g * mu_gnn + w_h * mu_hose;
     let diff = mu_gnn - mu_hose;
     let var = (1.0 / inv_sum) + w_g * w_h * diff * diff;
-    (mu, var.sqrt())
+    (mu, var.max(1e-8).sqrt())
 }
 
 fn is_valid_gnn_atom_pred(nucleus: NmrNucleus, mu_ppm: f64, sd_ppm: f64) -> bool {
@@ -4814,8 +4860,8 @@ pub fn predict_nmr_with_options(
         let (raw_shift_ppm, raw_sd_ppm, sphere_level, matched_solv, source) = match opts.mode {
             NmrPredictorMode::Additivity => additivity_fallback(),
             NmrPredictorMode::HoseOnly => {
-                if let Some(hit) =
-                    hose_tables.and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv))
+                if let Some(hit) = hose_tables
+                    .and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv, false))
                 {
                     let sd_eb =
                         empirical_bayes_hose_var(nucleus, hit.level, hit.sd_raw_ppm, hit.count)
@@ -4843,9 +4889,16 @@ pub fn predict_nmr_with_options(
             }
             NmrPredictorMode::Ensemble => {
                 if let Some(preds) = member_gnn {
+                    let is_xh = env.atoms[c].el != "C";
                     let hose_hit = hose_tables
-                        .and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv))
-                        .filter(|hit| hit.level >= 4 && hit.count >= 2);
+                        .and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv, true))
+                        .filter(|hit| {
+                            hit.level >= 4
+                                && hit.count >= 2
+                                && (nucleus != NmrNucleus::H1
+                                    || !is_xh
+                                    || (canon_solv.is_some() && hit.solvent.is_some()))
+                        });
                     if let Some(hit) = hose_hit {
                         let var_h =
                             empirical_bayes_hose_var(nucleus, hit.level, hit.sd_raw_ppm, hit.count);
@@ -4853,7 +4906,7 @@ pub fn predict_nmr_with_options(
                         let mut sd_sum = 0.0;
                         for (mu_g, sd_g) in &preds {
                             let (mu_f, sd_f) =
-                                fuse_gnn_and_hose(*mu_g, *sd_g, hit.shift_ppm, var_h);
+                                fuse_gnn_and_hose(nucleus, *mu_g, *sd_g, hit.shift_ppm, var_h);
                             mu_sum += mu_f;
                             sd_sum += sd_f;
                         }
@@ -4871,8 +4924,8 @@ pub fn predict_nmr_with_options(
                         let sd_avg = preds.iter().map(|p| p.1.max(1e-3)).sum::<f64>() / k;
                         (mu_avg, sd_avg, 0, None, ShiftSource::Gnn)
                     }
-                } else if let Some(hit) =
-                    hose_tables.and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv))
+                } else if let Some(hit) = hose_tables
+                    .and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv, false))
                 {
                     let sd_eb =
                         empirical_bayes_hose_var(nucleus, hit.level, hit.sd_raw_ppm, hit.count)

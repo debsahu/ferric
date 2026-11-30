@@ -2088,3 +2088,135 @@ fn test_r2_predict_hardening_quality_provenance_hose_solvent_and_salts() {
         );
     }
 }
+
+#[test]
+fn test_e6_fusion_solvent_gating_and_xh_solv_matched_only() {
+    let etoh = AnalytMol::from_smiles("CCO").unwrap();
+    let env = perceive_topological_env(&etoh);
+    let c0_codes = all_hose_codes(&env, 0);
+    let c1_codes = all_hose_codes(&env, 1);
+    let o2_codes = all_hose_codes(&env, 2);
+
+    // 1. 13C prefer_solv_ge3:
+    // Pooled L6 (count 10) vs solvent-specific L5 (count 3) -> prefers solvent L5!
+    let mut pool_c13 = vec![
+        (
+            fnv1a_code_hash(NmrNucleus::C13, &c0_codes[6]),
+            1840i16,
+            80u16,
+            10u16,
+        ),
+        (
+            fnv1a_code_hash(NmrNucleus::C13, &c1_codes[6]),
+            5800i16,
+            80u16,
+            10u16,
+        ),
+    ];
+    pool_c13.sort_by_key(|e| e.0);
+    let solv_c13_cnt3 = vec![(
+        fnv1a_code_hash(NmrNucleus::C13, &format!("CDCl3|{}", c1_codes[5])),
+        5990i16,
+        60u16,
+        3u16,
+    )];
+    let t_ge3 = OnmrTables {
+        c13: OnmrShiftTable {
+            hashes: pool_c13.iter().map(|e| e.0).collect(),
+            shifts_centi_ppm: pool_c13.iter().map(|e| e.1).collect(),
+            sds_centi_ppm: pool_c13.iter().map(|e| e.2).collect(),
+            counts: pool_c13.iter().map(|e| e.3).collect(),
+        },
+        h1: OnmrShiftTable::default(),
+        solvent_c13: Some(OnmrShiftTable {
+            hashes: solv_c13_cnt3.iter().map(|e| e.0).collect(),
+            shifts_centi_ppm: solv_c13_cnt3.iter().map(|e| e.1).collect(),
+            sds_centi_ppm: solv_c13_cnt3.iter().map(|e| e.2).collect(),
+            counts: solv_c13_cnt3.iter().map(|e| e.3).collect(),
+        }),
+        solvent_h1: None,
+    };
+    let p_ge3 = predict_nmr(&etoh, NmrNucleus::C13, Some("CDCl3"), Some(&t_ge3));
+    let ch2_ge3 = p_ge3.signals.iter().find(|s| s.atoms == vec![1]).unwrap();
+    assert_eq!(ch2_ge3.source, ShiftSource::Ensemble);
+    assert_eq!(ch2_ge3.sphere_level, 5);
+    assert_eq!(ch2_ge3.solvent.as_deref(), Some("CDCl3"));
+
+    // Solvent-specific L6 with count == 2 (< 3) must fall back to pooled L6!
+    let mut t_cnt2 = t_ge3.clone();
+    t_cnt2.solvent_c13 = Some(OnmrShiftTable {
+        hashes: vec![fnv1a_code_hash(
+            NmrNucleus::C13,
+            &format!("CDCl3|{}", c1_codes[6]),
+        )],
+        shifts_centi_ppm: vec![5990],
+        sds_centi_ppm: vec![60],
+        counts: vec![2],
+    });
+    let p_cnt2 = predict_nmr(&etoh, NmrNucleus::C13, Some("CDCl3"), Some(&t_cnt2));
+    let ch2_cnt2 = p_cnt2.signals.iter().find(|s| s.atoms == vec![1]).unwrap();
+    assert_eq!(ch2_cnt2.source, ShiftSource::Ensemble);
+    assert_eq!(ch2_cnt2.sphere_level, 6);
+    assert_eq!(ch2_cnt2.solvent, None);
+
+    // 2. 1H xh_hose_gate = "solv_matched_only":
+    // Pooled L6 (count 20) for CH3, CH2, and OH, with no solvent_h1 ->
+    // CH3 & CH2 fuse (Ensemble), OH stays Gnn!
+    let mut pool_h1 = vec![
+        (
+            fnv1a_code_hash(NmrNucleus::H1, &c0_codes[6]),
+            122i16,
+            10u16,
+            20u16,
+        ),
+        (
+            fnv1a_code_hash(NmrNucleus::H1, &c1_codes[6]),
+            366i16,
+            10u16,
+            20u16,
+        ),
+        (
+            fnv1a_code_hash(NmrNucleus::H1, &o2_codes[6]),
+            450i16,
+            30u16,
+            20u16,
+        ),
+    ];
+    pool_h1.sort_by_key(|e| e.0);
+    let t_h1_pool_only = OnmrTables {
+        c13: OnmrShiftTable::default(),
+        h1: OnmrShiftTable {
+            hashes: pool_h1.iter().map(|e| e.0).collect(),
+            shifts_centi_ppm: pool_h1.iter().map(|e| e.1).collect(),
+            sds_centi_ppm: pool_h1.iter().map(|e| e.2).collect(),
+            counts: pool_h1.iter().map(|e| e.3).collect(),
+        },
+        solvent_c13: None,
+        solvent_h1: None,
+    };
+    let p_h1_pool = predict_nmr(&etoh, NmrNucleus::H1, Some("CDCl3"), Some(&t_h1_pool_only));
+    let oh_pool = p_h1_pool.signals.iter().find(|s| s.broad).unwrap();
+    assert_eq!(oh_pool.source, ShiftSource::Gnn);
+    assert_eq!(oh_pool.sphere_level, 0);
+    for ch_sig in p_h1_pool.signals.iter().filter(|s| !s.broad) {
+        assert_eq!(ch_sig.source, ShiftSource::Ensemble);
+        assert_eq!(ch_sig.sphere_level, 6);
+    }
+
+    // Add solvent-matched L6 (count 2) for OH -> now OH fuses!
+    let mut t_h1_solv = t_h1_pool_only;
+    t_h1_solv.solvent_h1 = Some(OnmrShiftTable {
+        hashes: vec![fnv1a_code_hash(
+            NmrNucleus::H1,
+            &format!("CDCl3|{}", o2_codes[6]),
+        )],
+        shifts_centi_ppm: vec![240],
+        sds_centi_ppm: vec![20],
+        counts: vec![2],
+    });
+    let p_h1_solv = predict_nmr(&etoh, NmrNucleus::H1, Some("CDCl3"), Some(&t_h1_solv));
+    let oh_solv = p_h1_solv.signals.iter().find(|s| s.broad).unwrap();
+    assert_eq!(oh_solv.source, ShiftSource::Ensemble);
+    assert_eq!(oh_solv.sphere_level, 6);
+    assert_eq!(oh_solv.solvent.as_deref(), Some("CDCl3"));
+}

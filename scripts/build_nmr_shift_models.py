@@ -149,62 +149,108 @@ def read_onmr_tables(path: pathlib.Path) -> OnmrTablesPy:
     )
 
 
-def lookup_hose_for_records(
+def lookup_hose_for_records_detailed(
     records: Sequence[Dict[str, Any]],
     tables: OnmrTablesPy,
     nucleus: str,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Query ONMR v2 tables for every target atom in `records`, matching `nmr_predict.rs`.
+    for_fusion: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Query ONMR v2 tables for every target atom in `records`, matching `nmr_predict.rs`
+    and `run_e6_e8_fusion.py` (`prefer_solv_ge3` for 13C, `prefer_solv_ge2` for 1H).
 
-    Returns `(mus, sds, counts, levels)`.
+    Returns `(mus, sds, counts, levels, is_solv_matched)`.
     """
     main_t = tables.c13 if nucleus == "13C" else tables.h1
     solv_t = tables.solv_c13 if nucleus == "13C" else tables.solv_h1
     targets_key = "c13_targets" if nucleus == "13C" else "h1_targets"
     hose_key = "c13_hose_hashes" if nucleus == "13C" else "h1_hose_hashes"
+    solv_mode = HOSE_FUSION_CONFIG.get("solvent_mode", {}).get(nucleus, "prefer_solv_ge2")
+    min_lv = int(HOSE_FUSION_CONFIG["min_sphere_level"])
 
     mus: List[float] = []
     sds: List[float] = []
     counts: List[int] = []
     levels: List[int] = []
+    is_solv_matched: List[bool] = []
 
     for rec in records:
         hose_by_hi = {e["heavy_idx"]: e for e in rec[hose_key]}
         use_solv = solv_t is not None and int(rec["solvent_idx"]) < 6
         for hi, _ in rec[targets_key]:
             entry = hose_by_hi.get(hi)
-            hit = None
+            pool_hit = None
+            solv_hit = None
             if entry is not None:
                 base_h = entry["base_hashes"]
                 solv_h = entry["solvent_hashes"]
                 for level in range(6, -1, -1):
-                    bh = base_h[level]
-                    res = main_t.get(bh)
-                    if res is not None:
-                        if use_solv:
-                            sres = solv_t.get(solv_h[level])  # type: ignore[union-attr]
-                            if sres is not None and (sres[2] >= 2 or res[2] < 2):
-                                hit = (sres[0], sres[1], sres[2], level)
-                                break
-                        hit = (res[0], res[1], res[2], level)
+                    if pool_hit is None:
+                        res = main_t.get(base_h[level])
+                        if res is not None and res[2] >= 1:
+                            pool_hit = (res[0], res[1], res[2], level)
+                    if use_solv and solv_hit is None:
+                        sres = solv_t.get(solv_h[level])  # type: ignore[union-attr]
+                        if sres is not None and sres[2] >= 1:
+                            solv_hit = (sres[0], sres[1], sres[2], level)
+                    if pool_hit is not None and (not use_solv or solv_hit is not None):
                         break
-            if hit is None:
+
+            chosen = pool_hit
+            chosen_solv = False
+            if solv_hit is not None:
+                s_lv = solv_hit[3]
+                s_cnt = solv_hit[2]
+                p_cnt = pool_hit[2] if pool_hit is not None else 0
+                p_lv = pool_hit[3] if pool_hit is not None else -1
+                if for_fusion:
+                    if solv_mode == "prefer_solv_ge3":
+                        use_s = (s_lv >= min_lv) and (s_cnt >= 3)
+                    elif solv_mode == "prefer_solv_ge2":
+                        use_s = (s_lv >= min_lv) and (s_cnt >= 2 or p_cnt < 2)
+                    else:
+                        use_s = False
+                    if use_s:
+                        chosen = solv_hit
+                        chosen_solv = True
+                else:
+                    if solv_mode == "prefer_solv_ge3":
+                        use_s = (s_cnt >= 3) and (s_lv >= 4 or pool_hit is None or s_lv >= p_lv)
+                    else:
+                        use_s = (s_cnt >= 2 or p_cnt < 2) and (s_lv >= 4 or pool_hit is None or s_lv >= p_lv)
+                    if use_s or pool_hit is None:
+                        chosen = solv_hit
+                        chosen_solv = True
+
+            if chosen is None:
                 mus.append(float("nan"))
                 sds.append(float("nan"))
                 counts.append(0)
                 levels.append(-1)
+                is_solv_matched.append(False)
             else:
-                mus.append(hit[0])
-                sds.append(hit[1])
-                counts.append(hit[2])
-                levels.append(hit[3])
+                mus.append(chosen[0])
+                sds.append(chosen[1])
+                counts.append(chosen[2])
+                levels.append(chosen[3])
+                is_solv_matched.append(chosen_solv)
 
     return (
         np.asarray(mus, dtype=np.float64),
         np.asarray(sds, dtype=np.float64),
         np.asarray(counts, dtype=np.int32),
         np.asarray(levels, dtype=np.int32),
+        np.asarray(is_solv_matched, dtype=bool),
     )
+
+
+def lookup_hose_for_records(
+    records: Sequence[Dict[str, Any]],
+    tables: OnmrTablesPy,
+    nucleus: str,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Query ONMR v2 tables for every target atom in `records`, matching `nmr_predict.rs`."""
+    mus, sds, counts, levels, _ = lookup_hose_for_records_detailed(records, tables, nucleus, for_fusion=True)
+    return mus, sds, counts, levels
 
 
 # ============================================================================
@@ -1289,6 +1335,7 @@ HOSE_FUSION_CONFIG: Dict[str, Any] = {
     },
     "sigma_floor": {"13C": 0.70, "1H": 0.05},
     "gnn_sd_scale": {"13C": 0.85, "1H": 1.0},
+    "disagreement_scale": 1.0,
     "solvent_mode": {"13C": "prefer_solv_ge3", "1H": "prefer_solv_ge2"},
     "xh_hose_gate": "solv_matched_only",
     "calibrated_fusion_sigma_scales": {"13C": 1.31, "1H_CH": 1.30, "1H_XH": 2.20},
@@ -1338,6 +1385,7 @@ def predict_v2_ensemble_on_records(
     sigma_scale: float,
     device: torch.device,
     batch_size: int = 256,
+    sigma_scale_xh: float = 1.0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[Tuple[int, int]]]:
     """Run V2 ensemble forward pass matching Rust `NmrGnnBundle::forward_all_heavy_atoms`."""
     t_key = "c13_targets" if nucleus == "13C" else "h1_targets"
@@ -1377,6 +1425,9 @@ def predict_v2_ensemble_on_records(
             aleatoric_var_raw = np.mean(sigs_arr ** 2, axis=0)
             epistemic_var = np.mean((mus_arr - mu_ens[None, :]) ** 2, axis=0)
             sd_ens = np.sqrt((sigma_scale ** 2) * aleatoric_var_raw + epistemic_var)
+            if nucleus == "1H" and sigma_scale_xh != 1.0:
+                is_xh = (x[tnode, 0] < 0.5).cpu().numpy()
+                sd_ens = np.where(is_xh, sd_ens * sigma_scale_xh, sd_ens)
 
             all_y.append(y)
             all_mu_ens.append(mu_ens)
@@ -1442,16 +1493,16 @@ def train_v2_shared_member(
     no_decay = [
         p
         for n, p in model.named_parameters()
-        if ("bias" in n or "norm" in n or "head_fc2" in n or "head_h1_fc2" in n or "xh_fc2" in n or "eps" in n or "alpha_mean" in n)
+        if ("bias" in n or "norm" in n or "head_fc2" in n or "head_h1_fc2" in n or "eps" in n)
     ]
     decay = [
         p
         for n, p in model.named_parameters()
-        if not ("bias" in n or "norm" in n or "head_fc2" in n or "head_h1_fc2" in n or "xh_fc2" in n or "eps" in n or "alpha_mean" in n)
+        if not ("bias" in n or "norm" in n or "head_fc2" in n or "head_h1_fc2" in n or "eps" in n)
     ]
     optimizer = torch.optim.AdamW(
         [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
-        lr=lr * 0.25,
+        lr=lr,
     )
 
     val_c = make_batches(ds, val_idx, "13C", batch_size=256, shuffle=False)
@@ -1502,9 +1553,16 @@ def train_v2_shared_member(
         return out_b
 
     n_steps = max(1, len(make_joint_batches(train_idx, False, None)))
-    scheduler = torch.optim.lr_scheduler.OneCycleLR(
-        optimizer, max_lr=lr, epochs=epochs, steps_per_epoch=n_steps, pct_start=0.10, div_factor=10.0, final_div_factor=100.0
-    )
+    total_steps = epochs * n_steps
+    warmup_steps = int(0.08 * total_steps)
+
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return 0.1 + 0.9 * (step / max(1, warmup_steps))
+        prog = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+        return 0.01 + 0.99 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
     ema_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     best_score = float("inf")
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -1549,8 +1607,10 @@ def train_v2_shared_member(
                     else:
                         ema_state[k].copy_(vc)
 
-        cur_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        model.load_state_dict(ema_state)
+        cur_state = None
+        if ep >= 5:
+            cur_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            model.load_state_dict(ema_state)
         model.eval()
         c_abs = c_n = h_abs = h_n = 0
         with torch.no_grad():
@@ -1564,14 +1624,15 @@ def train_v2_shared_member(
                 h_abs += float(err.sum().item()); h_n += int(err.numel())
         c_mae = c_abs / max(c_n, 1)
         h_mae = h_abs / max(h_n, 1)
-        score = c_mae + 5.0 * h_mae
+        score = c_mae + 6.0 * h_mae
         if score < best_score:
             best_score = score
-            best_state = {k: v.clone() for k, v in ema_state.items()}
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         if use_qat and score < best_qat_score:
             best_qat_score = score
-            best_qat_state = {k: v.clone() for k, v in ema_state.items()}
-        model.load_state_dict(cur_state)
+            best_qat_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        if cur_state is not None:
+            model.load_state_dict(cur_state)
         if ep == 1 or ep % 15 == 0 or ep == epochs:
             print(f"  [V2 BOTH seed={seed}] ep {ep:3d}/{epochs} 13C_mae={c_mae:.4f} 1H_mae={h_mae:.4f} qat={int(use_qat)} ({time.time()-t0:.1f}s)", flush=True)
 
@@ -1604,6 +1665,54 @@ def calibrate_v2_sigma_scale(
             best_nll = nll
             best_s = float(s)
     return best_s
+
+
+def calibrate_v2_h1_ch_and_xh_sigma_scales(
+    ds: ExportedDataset,
+    val_idx: Sequence[int],
+    members: Sequence[NmrGnnV2MemberModel],
+    device: torch.device,
+) -> Tuple[float, float]:
+    """Optimize aleatoric `h1_ch_sigma_scale` on C-H val atoms and `sigma_scale_h1_xh` on X-H val atoms."""
+    y_val, mu_val, _, aleatoric_var, epistemic_var, meta_pairs = predict_v2_ensemble_on_records(
+        ds, val_idx, "1H", members, sigma_scale=1.0, device=device
+    )
+    if len(y_val) == 0:
+        return 1.0, 1.0
+    is_ch = np.array(
+        [ds.x_node[ds.records[ri]["node_offset"] + hi, 0] > 0.5 for ri, hi in meta_pairs],
+        dtype=bool,
+    )
+    nu = 5.0
+
+    def opt_subset(mask: np.ndarray, base_scale: Optional[float] = None) -> float:
+        if not np.any(mask):
+            return 1.0
+        err2 = (y_val[mask] - mu_val[mask]) ** 2
+        av = aleatoric_var[mask]
+        ev = epistemic_var[mask]
+        best_s = 1.0
+        best_nll = float("inf")
+        if base_scale is None:
+            for s in np.linspace(0.3, 3.0, 271):
+                sd_s = np.maximum(np.sqrt((s ** 2) * av + ev), 1e-4)
+                nll = float(np.mean(0.5 * (nu + 1.0) * np.log1p(err2 / (nu * (sd_s ** 2))) + np.log(sd_s)))
+                if nll < best_nll:
+                    best_nll = nll
+                    best_s = float(s)
+        else:
+            sd_base = np.maximum(np.sqrt((base_scale ** 2) * av + ev), 1e-4)
+            for s in np.linspace(0.3, 4.0, 371):
+                sd_s = np.maximum(sd_base * s, 1e-4)
+                nll = float(np.mean(0.5 * (nu + 1.0) * np.log1p(err2 / (nu * (sd_s ** 2))) + np.log(sd_s)))
+                if nll < best_nll:
+                    best_nll = nll
+                    best_s = float(s)
+        return best_s
+
+    h1_ch_scale = opt_subset(is_ch, base_scale=None)
+    h1_xh_scale = opt_subset(~is_ch, base_scale=h1_ch_scale)
+    return h1_ch_scale, h1_xh_scale
 
 
 def predict_ensemble_on_records(
@@ -1911,8 +2020,10 @@ def inverse_variance_combine(
     count_hose: Optional[np.ndarray],
     level_hose: Optional[np.ndarray],
     nucleus: str,
+    is_ch: Optional[np.ndarray] = None,
+    is_solv_matched: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Empirical-Bayes HOSE predictive SD + sphere/count gate + disagreement variance inflation."""
+    """Empirical-Bayes HOSE predictive SD + sphere/count/X-H gate + disagreement variance inflation."""
     if mu_hose is None or sd_hose is None or count_hose is None or level_hose is None:
         return mu_gnn, sd_gnn
 
@@ -1929,8 +2040,12 @@ def inverse_variance_combine(
         & (level_hose >= min_lv)
         & (count_hose >= min_cnt)
     )
+    if nucleus == "1H" and HOSE_FUSION_CONFIG.get("xh_hose_gate") == "solv_matched_only" and is_ch is not None:
+        xh_ok = is_solv_matched if is_solv_matched is not None else np.zeros_like(valid)
+        valid = valid & (is_ch | xh_ok)
+
     mu_out = mu_gnn.copy()
-    sd_out = np.maximum(sd_gnn * gnn_sd_scale, 1e-4)
+    sd_out = sd_gnn.copy()
     if np.any(valid):
         n_v = count_hose[valid].astype(np.float64)
         lv_v = level_hose[valid]
@@ -1945,8 +2060,9 @@ def inverse_variance_combine(
             ((n_v - 1.0) * (sd_raw ** 2) + nu0 * (sigma_prior ** 2)) / ((n_v - 1.0) + nu0)
         ) * (1.0 + 1.0 / n_v) + (sigma_floor ** 2)
 
-        inv_g = 1.0 / (sd_out[valid] ** 2)
-        inv_h = 1.0 / var_hose_eff
+        sd_g_v = np.clip(sd_gnn[valid] * gnn_sd_scale, 1e-4, 100.0)
+        inv_g = 1.0 / (sd_g_v ** 2)
+        inv_h = 1.0 / np.clip(var_hose_eff, 1e-6, 1e4)
         inv_sum = inv_g + inv_h
         w_g = inv_g / inv_sum
         w_h = inv_h / inv_sum
@@ -1955,7 +2071,7 @@ def inverse_variance_combine(
         mu_h_v = mu_hose[valid]
         mu_out[valid] = w_g * mu_g_v + w_h * mu_h_v
         var_out = (1.0 / inv_sum) + w_g * w_h * ((mu_g_v - mu_h_v) ** 2)
-        sd_out[valid] = np.sqrt(var_out)
+        sd_out[valid] = np.sqrt(np.maximum(var_out, 1e-8))
     return mu_out, sd_out
 
 
@@ -2084,7 +2200,10 @@ def verify_pytorch_vs_rust_parity(
 ) -> Dict[str, Any]:
     rng = random.Random(seed)
     candidates = [i for i in test_indices if ds.records[i]["c13_targets"] or ds.records[i]["h1_targets"]]
-    chosen_idx = rng.sample(candidates, min(n_mols, len(candidates)))
+    if n_mols <= 0 or n_mols >= len(candidates):
+        chosen_idx = list(candidates)
+    else:
+        chosen_idx = rng.sample(candidates, n_mols)
     chosen_spec_ids = [ds.records[i]["spectrum_id"] for i in chosen_idx]
     parity_keys_path = scratch_dir / "parity_test_keys.json"
     rust_preds_path = scratch_dir / "rust_parity_preds.json"
@@ -2123,13 +2242,14 @@ def verify_pytorch_vs_rust_parity(
 
     if bundle_ver == FERRIC_NMRGNN_VERSION_V2:
         ds_eval = upgrade_dataset_to_v2(ds)
-        _, shared_dual, c13_members, c13_scale, h1_members, h1_scale = read_ferric_nmrgnn_v2(bundle_path)
+        meta_v2, shared_dual, c13_members, c13_scale, h1_members, h1_scale = read_ferric_nmrgnn_v2(bundle_path)
+        sigma_scale_xh = float(meta_v2.get("sigma_scale_h1_xh", 1.0))
         h1_eval_members = c13_members if shared_dual else h1_members  # type: ignore[assignment]
         _, py_c13_mu, py_c13_sd, _, _, _ = predict_v2_ensemble_on_records(
             ds_eval, chosen_idx, "13C", c13_members, c13_scale, cpu_dev
         )
         _, py_h1_mu, py_h1_sd, _, _, _ = predict_v2_ensemble_on_records(
-            ds_eval, chosen_idx, "1H", h1_eval_members, h1_scale, cpu_dev
+            ds_eval, chosen_idx, "1H", h1_eval_members, h1_scale, cpu_dev, sigma_scale_xh=sigma_scale_xh
         )
     else:
         _, c13_members_v1, c13_scale, h1_members_v1, h1_scale = read_ferric_nmrgnn_v1(bundle_path)
@@ -2281,17 +2401,24 @@ def run_split_ablation(
         _, _, q_v2_tmp, _, _, _ = decode_ferric_nmrgnn_v2_bytes(raw_tmp)
 
         c13_sigma_scale = calibrate_v2_sigma_scale(ds_work, val_idx, "13C", q_v2_tmp, device)
-        h1_sigma_scale = calibrate_v2_sigma_scale(ds_work, val_idx, "1H", q_v2_tmp, device)
-        print(f"Calibrated quantized V2 sigma_scales: 13C={c13_sigma_scale:.3f}, 1H={h1_sigma_scale:.3f}", flush=True)
+        h1_sigma_scale, h1_xh_sigma_scale = calibrate_v2_h1_ch_and_xh_sigma_scales(ds_work, val_idx, q_v2_tmp, device)
+        print(
+            f"Calibrated quantized V2 sigma_scales: 13C={c13_sigma_scale:.3f}, "
+            f"1H_CH={h1_sigma_scale:.3f}, 1H_XH_mult={h1_xh_sigma_scale:.3f}",
+            flush=True,
+        )
 
         val_y_c13, val_mu_c13, _, _, _, _ = predict_v2_ensemble_on_records(ds_work, val_idx, "13C", q_v2_tmp, c13_sigma_scale, device)
-        val_y_h1, val_mu_h1, _, _, _, _ = predict_v2_ensemble_on_records(ds_work, val_idx, "1H", q_v2_tmp, h1_sigma_scale, device)
+        val_y_h1, val_mu_h1, _, _, _, _ = predict_v2_ensemble_on_records(
+            ds_work, val_idx, "1H", q_v2_tmp, h1_sigma_scale, device, sigma_scale_xh=h1_xh_sigma_scale
+        )
         val_mae_c13 = float(np.mean(np.abs(val_y_c13 - val_mu_c13))) if len(val_y_c13) else 0.0
         val_mae_h1 = float(np.mean(np.abs(val_y_h1 - val_mu_h1))) if len(val_y_h1) else 0.0
 
         metadata = dict(init_meta)
         metadata["val_mae_c13"] = val_mae_c13
         metadata["val_mae_h1"] = val_mae_h1
+        metadata["sigma_scale_h1_xh"] = h1_xh_sigma_scale
         bundle_bytes = serialize_ferric_nmrgnn_v2(metadata, v2_members, c13_sigma_scale, h1_sigma_scale)
         bundle_path = split_dir / "nmr_gnn_v2.bin"
         bundle_path.write_bytes(bundle_bytes)
@@ -2300,6 +2427,7 @@ def run_split_ablation(
         q_c13_members: Sequence[Any] = q_v2_members
         q_h1_members: Sequence[Any] = q_v2_members
         predict_fn = predict_v2_ensemble_on_records
+        sigma_scale_h1_xh = h1_xh_sigma_scale
     else:
         ds_work = ds
         # Train 13C ensemble
@@ -2381,6 +2509,7 @@ def run_split_ablation(
         # Reload final quantized bundle for held-out evaluation
         _, q_c13_members, q_c13_scale, q_h1_members, q_h1_scale = read_ferric_nmrgnn_v1(bundle_path)
         predict_fn = predict_ensemble_on_records
+        sigma_scale_h1_xh = 1.0
 
     test_records = [ds_work.records[i] for i in test_idx]
     full_onmr = read_onmr_tables(full_onmr_path)
@@ -2400,6 +2529,7 @@ def run_split_ablation(
         "pruned_onmr_bytes": pruned_onmr_path.stat().st_size,
         "c13_sigma_scale": c13_sigma_scale,
         "h1_sigma_scale": h1_sigma_scale,
+        "sigma_scale_h1_xh": sigma_scale_h1_xh,
         "val_mae_c13": val_mae_c13,
         "val_mae_h1": val_mae_h1,
     }
@@ -2408,21 +2538,32 @@ def run_split_ablation(
         ("13C", q_c13_members, q_c13_scale),
         ("1H", q_h1_members, q_h1_scale),
     ]:
-        y_true, mu_gnn, sd_gnn, _, _, meta_pairs = predict_fn(
-            ds_work, test_idx, nucleus, q_members, q_scale, device
+        if predict_fn is predict_v2_ensemble_on_records and nucleus == "1H":
+            y_true, mu_gnn, sd_gnn, _, _, meta_pairs = predict_v2_ensemble_on_records(
+                ds_work, test_idx, nucleus, q_members, q_scale, device, sigma_scale_xh=sigma_scale_h1_xh
+            )
+        else:
+            y_true, mu_gnn, sd_gnn, _, _, meta_pairs = predict_fn(
+                ds_work, test_idx, nucleus, q_members, q_scale, device
+            )
+        is_ch = np.array(
+            [ds_work.x_node[ds_work.records[ri]["node_offset"] + hi, 0] > 0.5 for ri, hi in meta_pairs],
+            dtype=bool,
         )
-        mu_hose_full, sd_hose_full, cnt_hose_full, lv_hose_full = lookup_hose_for_records(
-            test_records, full_onmr, nucleus
+        mu_hose_full, sd_hose_full, cnt_hose_full, lv_hose_full, solv_full = lookup_hose_for_records_detailed(
+            test_records, full_onmr, nucleus, for_fusion=True
         )
-        mu_hose_pruned, sd_hose_pruned, cnt_hose_pruned, lv_hose_pruned = lookup_hose_for_records(
-            test_records, pruned_onmr, nucleus
+        mu_hose_pruned, sd_hose_pruned, cnt_hose_pruned, lv_hose_pruned, solv_pruned = lookup_hose_for_records_detailed(
+            test_records, pruned_onmr, nucleus, for_fusion=True
         )
 
         mu_ens_full, sd_ens_full = inverse_variance_combine(
-            mu_gnn, sd_gnn, mu_hose_full, sd_hose_full, cnt_hose_full, lv_hose_full, nucleus
+            mu_gnn, sd_gnn, mu_hose_full, sd_hose_full, cnt_hose_full, lv_hose_full, nucleus,
+            is_ch=is_ch, is_solv_matched=solv_full,
         )
         mu_ens_pruned, sd_ens_pruned = inverse_variance_combine(
-            mu_gnn, sd_gnn, mu_hose_pruned, sd_hose_pruned, cnt_hose_pruned, lv_hose_pruned, nucleus
+            mu_gnn, sd_gnn, mu_hose_pruned, sd_hose_pruned, cnt_hose_pruned, lv_hose_pruned, nucleus,
+            is_ch=is_ch, is_solv_matched=solv_pruned,
         )
 
         ablation[nucleus] = {

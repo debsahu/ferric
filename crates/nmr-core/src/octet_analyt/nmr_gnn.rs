@@ -3447,7 +3447,11 @@ impl GineEnsemble {
     }
 }
 
-/// Metadata stored inside the `FERRIC_NMRGNN_V1` payload (covered by SHA-256).
+fn default_sigma_scale_h1_xh() -> f32 {
+    1.0
+}
+
+/// Metadata stored inside the `FERRIC_NMRGNN_V1` / `FERRIC_NMRGNN_V2` payload (covered by SHA-256).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GnnBundleMetadata {
     pub format: String,
@@ -3457,6 +3461,9 @@ pub struct GnnBundleMetadata {
     pub val_mae_c13: Option<f32>,
     pub val_mae_h1: Option<f32>,
     pub solvent_names: Vec<String>,
+    /// Additional X-H (`1H` on non-carbon heavy atoms) `sd_ppm` multiplier for `FERRIC_NMRGNN_V2`.
+    #[serde(default = "default_sigma_scale_h1_xh")]
+    pub sigma_scale_h1_xh: f32,
 }
 
 impl Default for GnnBundleMetadata {
@@ -3469,6 +3476,7 @@ impl Default for GnnBundleMetadata {
             val_mae_c13: None,
             val_mae_h1: None,
             solvent_names: SOLVENT_NAMES.iter().map(|s| (*s).to_string()).collect(),
+            sigma_scale_h1_xh: 1.0,
         }
     }
 }
@@ -3642,6 +3650,11 @@ impl NmrGnnBundle {
                 ens.sigma_scale
             };
             check_positive_bounded(raw_scale, MAX_SIGMA_SCALE, "NmrGnnV2Ensemble sigma_scale")?;
+            check_positive_bounded(
+                self.metadata.sigma_scale_h1_xh,
+                MAX_SIGMA_SCALE,
+                "GnnBundleMetadata sigma_scale_h1_xh",
+            )?;
             let mut outputs = Vec::with_capacity(ens.members.len());
             for member in &ens.members {
                 outputs.push(member.forward(features, use_h1_head)?);
@@ -3685,6 +3698,16 @@ impl NmrGnnBundle {
                 .sum::<f64>()
                 / kf;
             let sd_ens = (aleatoric_var + epistemic_var).sqrt();
+            let xh_sd_scale = if self.version == FERRIC_NMRGNN_VERSION_V2
+                && !is_c13
+                && features.x_node.len() == n * NODE_FEAT_DIM_V2
+                && features.x_node[i * NODE_FEAT_DIM_V2] < 0.5
+            {
+                self.metadata.sigma_scale_h1_xh as f64
+            } else {
+                1.0
+            };
+            let sd_ppm = sd_ens * xh_sd_scale;
 
             out.push(AtomShiftPrediction {
                 heavy_idx: i,
@@ -3692,9 +3715,9 @@ impl NmrGnnBundle {
                 element: features.heavy_elements[i].clone(),
                 total_h: features.heavy_total_h[i],
                 mu_ppm: mu_ens,
-                sd_ppm: sd_ens,
-                aleatoric_sd_ppm: aleatoric_var.sqrt(),
-                epistemic_sd_ppm: epistemic_var.sqrt(),
+                sd_ppm,
+                aleatoric_sd_ppm: aleatoric_var.sqrt() * xh_sd_scale,
+                epistemic_sd_ppm: epistemic_var.sqrt() * xh_sd_scale,
                 member_mus: mus,
                 member_sigmas: sigmas,
             });
@@ -3812,6 +3835,11 @@ impl NmrGnnBundle {
         let meta_bytes = cursor.read_bytes(meta_len)?;
         let metadata: GnnBundleMetadata = serde_json::from_slice(meta_bytes)
             .map_err(|e| NmrGnnError::InvalidFormat(format!("invalid metadata JSON: {e}")))?;
+        check_positive_bounded(
+            metadata.sigma_scale_h1_xh,
+            MAX_SIGMA_SCALE,
+            "GnnBundleMetadata sigma_scale_h1_xh",
+        )?;
 
         if version == FERRIC_NMRGNN_VERSION_V2 {
             let v2 = read_v2_bundle(&mut cursor)?;
