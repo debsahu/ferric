@@ -3059,6 +3059,8 @@ pub struct Stack1dState {
     pub active_octet_smiles_hint: Option<String>,
     /// Queued prediction request `(smiles_or_empty_for_octet, is_13c)` consumed by the host workbench.
     pub pending_predict_1d_request: Option<(String, bool)>,
+    /// Last prediction source `(smiles_or_empty_for_octet, is_13c)` used for overlay refresh on solvent change.
+    pub last_predicted_overlay_source: Option<(String, bool)>,
     /// Optional predicted `1H` or `13C` [`Spectrum1D`] rendered as an amber/mirror overlay on the same ppm scale.
     pub predicted_overlay_spectrum: Option<Spectrum1D>,
     /// Human-readable label shown for [`Self::predicted_overlay_spectrum`].
@@ -3204,6 +3206,7 @@ impl Default for Stack1dState {
             prediction_solvent_override: None,
             active_octet_smiles_hint: None,
             pending_predict_1d_request: None,
+            last_predicted_overlay_source: None,
             predicted_overlay_spectrum: None,
             predicted_overlay_label: "Predicted 1H".to_string(),
             show_predicted_overlay: false,
@@ -4307,6 +4310,7 @@ impl Stack1dState {
         if spectra.is_empty() {
             return;
         }
+        let prev_eff_solv = self.effective_prediction_solvent();
         let batch_count = spectra.len();
         if self.traces.iter().all(|t| t.is_demo) {
             self.traces.clear();
@@ -4362,6 +4366,9 @@ impl Stack1dState {
         self.y_gain = 1.0;
         self.refresh_active_trace_peaks_and_multiplets();
         self.save_active_trace_curation_state();
+        if self.effective_prediction_solvent() != prev_eff_solv {
+            self.on_prediction_solvent_changed();
+        }
     }
 
     fn ensure_active_raw_spec(&mut self) -> Option<usize> {
@@ -4931,6 +4938,7 @@ impl Stack1dState {
         let nuc = if is_13c { "13C" } else { "1H" };
         if s.is_empty() {
             self.status_message = format!("Requested {nuc} prediction from active Octet molecule.");
+            self.last_predicted_overlay_source = Some((s.clone(), is_13c));
             self.pending_predict_1d_request = Some((s, is_13c));
             return;
         }
@@ -4940,7 +4948,49 @@ impl Stack1dState {
             return;
         }
         self.status_message = format!("Requested {nuc} prediction for SMILES '{s}'.");
+        self.last_predicted_overlay_source = Some((s.clone(), is_13c));
         self.pending_predict_1d_request = Some((s, is_13c));
+    }
+
+    /// Update `prediction_solvent_override` and immediately clear or recompute any active
+    /// predicted 1D overlay so stale overlays never remain.
+    pub fn set_prediction_solvent_override(&mut self, next: Option<String>) {
+        if next != self.prediction_solvent_override {
+            self.prediction_solvent_override = next;
+            self.on_prediction_solvent_changed();
+        }
+    }
+
+    /// Immediately clear any stale predicted 1D overlay after a 1D solvent change, and
+    /// recompute (or re-queue for Octet) if a previous prediction source was active.
+    pub fn on_prediction_solvent_changed(&mut self) {
+        let prev_overlay = self.predicted_overlay_spectrum.take();
+        self.show_predicted_overlay = false;
+        let Some(old_spec) = prev_overlay else {
+            return;
+        };
+        let is_13c_fallback = matches!(
+            old_spec.experiment,
+            Experiment1DKind::Carbon13Decoupled
+                | Experiment1DKind::Dept90
+                | Experiment1DKind::Dept135
+        ) || old_spec.axis.label.eq_ignore_ascii_case("13C");
+        let (target_smiles, is_13c) = match self.last_predicted_overlay_source.clone() {
+            Some(src) => src,
+            None => (
+                self.predict_smiles_input.trim().to_string(),
+                is_13c_fallback,
+            ),
+        };
+        if !target_smiles.trim().is_empty() {
+            if let Err(err) = self.predict_1d_overlay_from_smiles(&target_smiles, is_13c) {
+                self.status_message = format!("1D prediction failed: {err}");
+            }
+        } else {
+            self.pending_predict_1d_request = Some((String::new(), is_13c));
+            self.status_message =
+                "Cleared stale predicted overlay; refreshing Octet 1D prediction.".to_string();
+        }
     }
 
     /// Resolve the effective solvent for 1D overlay prediction:
@@ -4984,6 +5034,7 @@ impl Stack1dState {
             proton_mhz,
             solv_opt.as_deref(),
         )?;
+        self.last_predicted_overlay_source = Some((smiles.trim().to_string(), is_13c));
         self.set_predicted_overlay(spec, label);
         Ok(())
     }
@@ -5008,6 +5059,7 @@ impl Stack1dState {
     pub fn clear_predicted_overlay(&mut self) {
         self.predicted_overlay_spectrum = None;
         self.show_predicted_overlay = false;
+        self.last_predicted_overlay_source = None;
         self.status_message = "Cleared predicted 1D overlay.".to_string();
     }
 
@@ -5652,6 +5704,7 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
                     Some(ov) if ov.trim().is_empty() => "Unreported".to_string(),
                     Some(ov) => ov.clone(),
                 };
+                let prev_override = state.prediction_solvent_override.clone();
                 egui::ComboBox::from_id_salt("stack1d_predict_solvent_combo")
                     .selected_text(egui::RichText::new(selected_lbl).size(TYPE_CAPTION_PX))
                     .width(145.0)
@@ -5682,6 +5735,9 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
                             );
                         }
                     });
+                if state.prediction_solvent_override != prev_override {
+                    state.on_prediction_solvent_changed();
+                }
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -6825,6 +6881,7 @@ fn render_phase_baseline_inspector_tab(ui: &mut egui::Ui, state: &mut Stack1dSta
     ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
         ui.strong("Solvent Ref:");
+        let prev_eff_solv = state.effective_prediction_solvent();
         let solvent_display = if state.solvent_choice.trim().is_empty() {
             "Unspecified"
         } else {
@@ -6839,6 +6896,9 @@ fn render_phase_baseline_inspector_tab(ui: &mut egui::Ui, state: &mut Stack1dSta
                     ui.selectable_value(&mut state.solvent_choice, s.to_string(), s);
                 }
             });
+        if state.effective_prediction_solvent() != prev_eff_solv {
+            state.on_prediction_solvent_changed();
+        }
         if ui.button("Auto-Calibrate δ").clicked() {
             state.calibrate_solvent_active_trace();
         }
@@ -10770,5 +10830,52 @@ mod tests {
         let ov_d2o = state.predicted_overlay_spectrum.as_ref().unwrap();
         assert_eq!(ov_d2o.solvent.as_deref(), Some("D2O"));
         assert!(state.predicted_overlay_label.contains("D2O"));
+    }
+
+    #[test]
+    fn p2_9_solvent_change_clears_and_refreshes_predicted_overlay() {
+        let mut state = Stack1dState::default();
+        state.set_prediction_solvent_override(Some("CDCl3".to_string()));
+        state
+            .predict_1d_overlay_from_smiles("CCO", false)
+            .expect("ethanol in CDCl3");
+        assert_eq!(
+            state
+                .predicted_overlay_spectrum
+                .as_ref()
+                .and_then(|s| s.solvent.as_deref()),
+            Some("CDCl3")
+        );
+
+        // Switching solvent override immediately refreshes SMILES overlay to D2O (no stale CDCl3)
+        state.set_prediction_solvent_override(Some("D2O".to_string()));
+        let ov_d2o = state
+            .predicted_overlay_spectrum
+            .as_ref()
+            .expect("overlay refreshed to D2O");
+        assert_eq!(ov_d2o.solvent.as_deref(), Some("D2O"));
+        assert!(state.predicted_overlay_label.contains("D2O"));
+
+        // Switching to Unreported immediately refreshes overlay to unreported solvent (None)
+        state.set_prediction_solvent_override(Some(String::new()));
+        let ov_unrep = state
+            .predicted_overlay_spectrum
+            .as_ref()
+            .expect("overlay refreshed to Unreported");
+        assert_eq!(ov_unrep.solvent, None);
+
+        // For an Octet-sourced overlay (empty SMILES source), changing solvent immediately clears
+        // the stale overlay and queues a fresh Octet prediction request.
+        state.last_predicted_overlay_source = Some((String::new(), false));
+        state.set_prediction_solvent_override(Some("DMSO-d6".to_string()));
+        assert!(
+            state.predicted_overlay_spectrum.is_none(),
+            "stale overlay must be cleared immediately when Octet re-prediction is queued"
+        );
+        assert!(!state.show_predicted_overlay);
+        assert_eq!(
+            state.pending_predict_1d_request,
+            Some((String::new(), false))
+        );
     }
 }

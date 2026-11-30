@@ -9,9 +9,12 @@
 //! - Jonas, E.; Kuhn, S. *J. Cheminform.* **2019**, 11, 50 & Hu, W. et al. *ICLR* **2020** (`GINE`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nmr_core::octet_analyt::iupac_naming::{iupac_name_to_mol, mol_to_iupac_name};
 use nmr_core::octet_analyt::jcamp_spec1d::{
@@ -319,6 +322,29 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
         let out_path =
             out_file.ok_or_else(|| "--build-hose requires --out <table.onmr>".to_string())?;
         return run_build_hose(&sdf_path, &out_path, min_sphere, min_count, limit);
+    }
+
+    if gnn_weights_path.is_some()
+        && matches!(
+            predictor_mode,
+            NmrPredictorMode::HoseOnly | NmrPredictorMode::Additivity
+        )
+    {
+        return Err(format!(
+            "--gnn-weights cannot be used with --predictor {} (GNN is disabled in this mode)",
+            predictor_mode.as_str()
+        ));
+    }
+    if hose_table_path.is_some()
+        && matches!(
+            predictor_mode,
+            NmrPredictorMode::GnnOnly | NmrPredictorMode::Additivity
+        )
+    {
+        return Err(format!(
+            "--hose-table cannot be used with --predictor {} (HOSE is disabled in this mode)",
+            predictor_mode.as_str()
+        ));
     }
 
     let custom_hose = match &hose_table_path {
@@ -1122,20 +1148,86 @@ enum PerAtomFormat {
     Jsonl,
 }
 
+static PER_ATOM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn ensure_per_atom_out_distinct_from_input(out_path: &Path, in_path: &Path) -> Result<(), String> {
+    let in_canon = fs::canonicalize(in_path)
+        .map_err(|e| format!("failed to canonicalize --in {}: {e}", in_path.display()))?;
+    if fs::metadata(out_path).is_ok_and(|m| m.is_dir()) {
+        return Err(format!(
+            "--per-atom-out {} is a directory, expected a file path",
+            out_path.display()
+        ));
+    }
+    if let Ok(out_canon) = fs::canonicalize(out_path) {
+        if out_canon == in_canon {
+            return Err(format!(
+                "refusing --per-atom-out {}: resolves to the same file as --in {}",
+                out_path.display(),
+                in_path.display()
+            ));
+        }
+    }
+    #[cfg(unix)]
+    if let (Ok(in_meta), Ok(out_meta)) = (fs::metadata(&in_canon), fs::metadata(out_path)) {
+        if (in_meta.dev(), in_meta.ino()) == (out_meta.dev(), out_meta.ino()) {
+            return Err(format!(
+                "refusing --per-atom-out {}: shares device/inode with --in {}",
+                out_path.display(),
+                in_path.display()
+            ));
+        }
+    }
+    let parent = match out_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let (Ok(parent_canon), Some(fname)) = (fs::canonicalize(parent), out_path.file_name()) {
+        let dest_canon = parent_canon.join(fname);
+        if dest_canon == in_canon {
+            return Err(format!(
+                "refusing --per-atom-out {}: resolves to the same file as --in {}",
+                out_path.display(),
+                in_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct PerAtomWriter {
-    writer: BufWriter<File>,
+    writer: Option<BufWriter<File>>,
+    tmp_path: PathBuf,
+    dest_path: PathBuf,
     format: PerAtomFormat,
     rows_written: usize,
+    committed: bool,
+}
+
+impl Drop for PerAtomWriter {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.writer.take();
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 impl PerAtomWriter {
-    fn create(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+    fn create(path: &Path, in_path: &Path) -> Result<Self, String> {
+        ensure_per_atom_out_distinct_from_input(path, in_path)?;
+        let parent_dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => {
+                fs::create_dir_all(p)
+                    .map_err(|e| format!("create_dir_all {}: {e}", p.display()))?;
+                p
             }
-        }
+            _ => Path::new("."),
+        };
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("invalid --per-atom-out file name: {}", path.display()))?;
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -1146,29 +1238,64 @@ impl PerAtomWriter {
         } else {
             PerAtomFormat::Tsv
         };
-        let file = File::create(path)
-            .map_err(|e| format!("failed to create --per-atom-out {}: {e}", path.display()))?;
-        let mut writer = BufWriter::new(file);
-        if matches!(format, PerAtomFormat::Tsv) {
-            writer
+        let pid = std::process::id();
+        let mut attempt = 0u64;
+        let (file, tmp_path) = loop {
+            let seq = PER_ATOM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = if attempt == 0 && seq == 0 {
+                format!("{fname}.tmp.{pid}")
+            } else {
+                format!("{fname}.tmp.{pid}.{seq}")
+            };
+            let candidate = parent_dir.join(tmp_name);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => break (f, candidate),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < 64 => {
+                    attempt += 1;
+                    continue;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed to create temp file for --per-atom-out {}: {e}",
+                        candidate.display()
+                    ));
+                }
+            }
+        };
+        let mut paw = Self {
+            writer: Some(BufWriter::new(file)),
+            tmp_path,
+            dest_path: path.to_path_buf(),
+            format,
+            rows_written: 0,
+            committed: false,
+        };
+        if matches!(paw.format, PerAtomFormat::Tsv) {
+            paw.writer
+                .as_mut()
+                .expect("writer present")
                 .write_all(
                     b"mol_id\tinchikey\tatom_idx\theavy_idx\tnucleus\telem\th_class\ttrue_ppm\tpred_ppm\tsd_ppm\tsource\tcovered\tsolvent\n",
                 )
                 .map_err(|e| format!("write per-atom header failed: {e}"))?;
         }
-        Ok(Self {
-            writer,
-            format,
-            rows_written: 0,
-        })
+        Ok(paw)
     }
 
     fn write_row(&mut self, rec: &PerAtomEvalRecord<'_>) -> Result<(), String> {
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| "per-atom writer already closed".to_string())?;
         match self.format {
             PerAtomFormat::Jsonl => {
-                serde_json::to_writer(&mut self.writer, rec)
+                serde_json::to_writer(&mut *writer, rec)
                     .map_err(|e| format!("write per-atom JSONL failed: {e}"))?;
-                self.writer
+                writer
                     .write_all(b"\n")
                     .map_err(|e| format!("write per-atom JSONL newline failed: {e}"))?;
             }
@@ -1177,7 +1304,7 @@ impl PerAtomWriter {
                 let pred_str = rec.pred_ppm.map(|v| format!("{v:.6}")).unwrap_or_default();
                 let sd_str = rec.sd_ppm.map(|v| format!("{v:.6}")).unwrap_or_default();
                 writeln!(
-                    self.writer,
+                    writer,
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}\t{}\t{}\t{}",
                     clean(rec.mol_id),
                     clean(rec.inchikey),
@@ -1201,9 +1328,18 @@ impl PerAtomWriter {
     }
 
     fn finish(mut self) -> Result<usize, String> {
-        self.writer
-            .flush()
-            .map_err(|e| format!("flush --per-atom-out failed: {e}"))?;
+        if let Some(mut w) = self.writer.take() {
+            w.flush()
+                .map_err(|e| format!("flush --per-atom-out failed: {e}"))?;
+        }
+        fs::rename(&self.tmp_path, &self.dest_path).map_err(|e| {
+            format!(
+                "atomic rename {} -> {} failed: {e}",
+                self.tmp_path.display(),
+                self.dest_path.display()
+            )
+        })?;
+        self.committed = true;
         Ok(self.rows_written)
     }
 }
@@ -1220,7 +1356,7 @@ fn run_eval_sdf(
     let mut s_ch_1h = EvalSubsetStats::default();
     let mut s_xh_1h = EvalSubsetStats::default();
     let mut atom_writer = match per_atom_out {
-        Some(p) => Some(PerAtomWriter::create(p)?),
+        Some(p) => Some(PerAtomWriter::create(p, sdf_path)?),
         None => None,
     };
 
@@ -1511,7 +1647,11 @@ fn extract_sdf_inchikey(rec: &SdfRecord) -> String {
     for key in ["INChI key", "InChIKey", "INCHIKEY", "InChI key"] {
         if let Some(val) = rec.properties.get(key) {
             let trimmed = val.trim();
-            if trimmed.len() >= 14 && trimmed[..14].bytes().all(|b| b.is_ascii_uppercase()) {
+            if trimmed.is_char_boundary(14)
+                && trimmed
+                    .get(..14)
+                    .is_some_and(|prefix| prefix.bytes().all(|b| b.is_ascii_uppercase()))
+            {
                 return trimmed.to_ascii_uppercase();
             }
         }

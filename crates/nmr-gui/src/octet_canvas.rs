@@ -448,6 +448,8 @@ pub struct OctetDrawPanel {
     pub pending_send_to_1d: Option<SceneSpectrum1D>,
     /// Collected experimental 1D spectra (`1H` / `13C`) available for overlay, mirror, and auto-assign.
     pub experimental_spectra: Vec<SceneSpectrum1D>,
+    /// Per-spectrum experimental solvent annotations aligned by index with `experimental_spectra`.
+    pub experimental_spectra_solvents: Vec<Option<String>>,
     /// Optional measured experimental NMR solvent (e.g. `Some("CDCl3".into())`); `None` when unknown
     /// (never fabricated in ACS output).
     pub experimental_solvent: Option<String>,
@@ -540,6 +542,7 @@ impl OctetDrawPanel {
             prediction_solvent: "CDCl3".to_string(),
             pending_send_to_1d: None,
             experimental_spectra: Vec::new(),
+            experimental_spectra_solvents: Vec::new(),
             experimental_solvent: None,
             selected_experimental_idx: None,
             mirror_experimental: false,
@@ -591,6 +594,50 @@ impl OctetDrawPanel {
         }
     }
 
+    /// Update the measured experimental 1D solvent and clear stale auto-assignments if changed.
+    pub fn set_experimental_solvent(&mut self, solvent: Option<String>) {
+        let next = solvent
+            .as_deref()
+            .and_then(normalize_prediction_solvent_opt)
+            .map(str::to_string);
+        if next != self.experimental_solvent {
+            self.experimental_solvent = next;
+            self.auto_assign_result = None;
+            self.swap_source_group = None;
+        }
+    }
+
+    /// Replace synced experimental 1D spectra and per-spectrum solvent annotations, propagating
+    /// the selected/active spectrum's solvent into `experimental_solvent` and `prediction_solvent`.
+    pub fn sync_experimental_spectra_with_solvents(
+        &mut self,
+        spectra: Vec<SceneSpectrum1D>,
+        solvents: Vec<Option<String>>,
+        active_trace_idx: usize,
+    ) {
+        self.experimental_spectra = spectra;
+        self.experimental_spectra_solvents = solvents;
+        if self
+            .selected_experimental_idx
+            .is_some_and(|i| i >= self.experimental_spectra.len())
+        {
+            self.selected_experimental_idx = None;
+        }
+        self.auto_assign_result = None;
+        self.swap_source_group = None;
+        let lookup_idx = self.selected_experimental_idx.unwrap_or(active_trace_idx);
+        let synced_solv = self
+            .experimental_spectra_solvents
+            .get(lookup_idx)
+            .and_then(|s| s.as_deref())
+            .and_then(normalize_prediction_solvent_opt)
+            .map(str::to_string);
+        self.experimental_solvent = synced_solv.clone();
+        if let Some(solv) = synced_solv {
+            self.set_prediction_solvent(solv);
+        }
+    }
+
     /// Clear transient 1D assignment, hover, highlight, and swap state whenever the scene changes.
     fn clear_stale_assignment_and_hover_state(&mut self) {
         self.highlighted_nmr_atoms.clear();
@@ -615,12 +662,16 @@ impl OctetDrawPanel {
     }
 
     /// Push current scene onto the undo stack before mutating `self.scene`.
+    /// Clears stale auto-assignment and swap state so locked pairs cannot re-attach to
+    /// different atoms after topology or atom-count-preserving edits.
     pub fn push_undo(&mut self) {
         if self.undo_stack.len() >= 128 {
             self.undo_stack.remove(0);
         }
         self.undo_stack.push(self.scene.clone());
         self.redo_stack.clear();
+        self.auto_assign_result = None;
+        self.swap_source_group = None;
         self.scene_dirty = true;
     }
 
@@ -1514,9 +1565,15 @@ impl OctetDrawPanel {
             Ok(sc) => {
                 if self.selected_io_format == IoFormat::JcampDx {
                     if let Some(last_spec) = sc.spectra_1d.last().cloned() {
+                        let jcamp_solv = parse_jcamp_solvent(&buf);
                         self.experimental_spectra.push(last_spec);
+                        self.experimental_spectra_solvents.push(jcamp_solv.clone());
                         self.selected_experimental_idx =
                             Some(self.experimental_spectra.len().saturating_sub(1));
+                        self.experimental_solvent = jcamp_solv.clone();
+                        if let Some(solv) = jcamp_solv {
+                            self.set_prediction_solvent(solv);
+                        }
                         self.show_bottom_nmr_panel = true;
                         self.auto_assign_result = None;
                     }
@@ -3910,6 +3967,7 @@ impl OctetDrawPanel {
                                 .clicked()
                             {
                                 self.selected_experimental_idx = None;
+                                self.experimental_solvent = None;
                                 self.auto_assign_result = None;
                                 self.swap_source_group = None;
                             }
@@ -3939,11 +3997,64 @@ impl OctetDrawPanel {
                                     } else {
                                         NmrViewTab::Proton1H
                                     };
+                                    let sp_solv = self
+                                        .experimental_spectra_solvents
+                                        .get(idx)
+                                        .and_then(|s| s.as_deref())
+                                        .and_then(normalize_prediction_solvent_opt)
+                                        .map(str::to_string);
+                                    self.experimental_solvent = sp_solv.clone();
+                                    if let Some(solv) = sp_solv {
+                                        self.set_prediction_solvent(solv);
+                                    }
                                     self.auto_assign_result = None;
                                     self.swap_source_group = None;
                                 }
                             }
                         });
+
+                    ui.label(egui::RichText::new("Exp. Solvent:").size(11.5));
+                    let cur_exp_solv_display = self
+                        .experimental_solvent
+                        .as_deref()
+                        .and_then(normalize_prediction_solvent_opt)
+                        .unwrap_or("Unreported");
+                    let mut next_exp_solvent: Option<Option<String>> = None;
+                    egui::ComboBox::from_id_salt("octet_exp_solvent_combo")
+                        .selected_text(egui::RichText::new(cur_exp_solv_display).size(11.5))
+                        .width(96.0)
+                        .show_ui(ui, |ui| {
+                            for (val, label) in [
+                                ("", "Unreported"),
+                                ("CDCl3", "CDCl3"),
+                                ("DMSO-d6", "DMSO-d6"),
+                                ("D2O", "D2O"),
+                                ("CD3OD", "CD3OD"),
+                                ("Acetone-d6", "Acetone-d6"),
+                                ("CD3CN", "CD3CN"),
+                                ("C6D6", "C6D6"),
+                            ] {
+                                let is_selected = self
+                                    .experimental_solvent
+                                    .as_deref()
+                                    .and_then(normalize_prediction_solvent_opt)
+                                    .unwrap_or("")
+                                    == val;
+                                if ui
+                                    .selectable_label(
+                                        is_selected,
+                                        egui::RichText::new(label).size(11.5),
+                                    )
+                                    .clicked()
+                                {
+                                    next_exp_solvent =
+                                        Some((!val.is_empty()).then(|| val.to_string()));
+                                }
+                            }
+                        });
+                    if let Some(next_solv) = next_exp_solvent {
+                        self.set_experimental_solvent(next_solv);
+                    }
 
                     let has_exp = self
                         .selected_experimental_idx
@@ -7346,6 +7457,21 @@ fn export_builtin_jcamp_dx(
     jdx
 }
 
+fn parse_jcamp_solvent(jdx: &str) -> Option<String> {
+    for line in jdx.lines() {
+        let t = line.trim();
+        let up = t.to_ascii_uppercase();
+        if up.starts_with("##.SOLVENT NAME=") || up.starts_with("##.SOLVENT=") {
+            if let Some((_, rhs)) = t.split_once('=') {
+                if let Some(solv) = normalize_prediction_solvent_opt(rhs) {
+                    return Some(solv.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn import_builtin_jcamp_dx(jdx: &str, current_scene: &RenderScene) -> Result<RenderScene, String> {
     if !jdx.contains("##JCAMP-DX") && !jdx.contains("##TITLE") {
         return Err("Not a valid JCAMP-DX file (missing ##TITLE / ##JCAMP-DX)".to_string());
@@ -8217,5 +8343,125 @@ mod tests {
         assert!(history.contains(&Some("DMSO-d6".to_string())));
         assert!(history.contains(&Some("D2O".to_string())));
         assert!(history.contains(&None));
+    }
+
+    #[test]
+    fn p2_10_push_undo_clears_auto_assign_result_and_locks() {
+        let mut panel = OctetDrawPanel::new();
+        let sc = builtin_name_or_smiles_to_scene("CCO", &panel.library).expect("ethanol");
+        panel.set_scene(sc);
+
+        let exp_13c_sigs: Vec<SpectrumSignal1D> = panel
+            .cached_13c
+            .iter()
+            .map(|s| SpectrumSignal1D {
+                ppm: s.ppm + 0.05,
+                multiplicity: String::new(),
+                couplings_hz: vec![],
+                integral: 0.0,
+                atom_indices: vec![],
+                assignment_label: None,
+            })
+            .collect();
+        panel.experimental_spectra.push(SceneSpectrum1D {
+            origin: [0.0, 0.0],
+            width_mol: 10.0,
+            height_mol: 3.4,
+            nucleus: "13C".to_string(),
+            spectrometer_mhz: 150.0,
+            ppm_min: 0.0,
+            ppm_max: 220.0,
+            linewidth_hz: 2.0,
+            show_integrals: false,
+            show_peak_labels: true,
+            title: Some("Ethanol 13C".to_string()),
+            signals: exp_13c_sigs,
+            custom_trace: Vec::new(),
+        });
+        panel.selected_experimental_idx = Some(0);
+        panel.run_auto_assign_1d();
+        assert!(panel.auto_assign_result.is_some());
+
+        // Lock assignment (0 -> peak 0)
+        panel.swap_or_lock_nmr_assignment(0, Some(0), true);
+        assert!(
+            !panel
+                .auto_assign_result
+                .as_ref()
+                .unwrap()
+                .locked_pairs()
+                .is_empty(),
+            "lock must be recorded before edit"
+        );
+
+        // Atom-count-preserving edit via push_undo (e.g. O -> N) must clear stale auto_assign_result
+        panel.push_undo();
+        if let Some(o_atom) = panel.scene.atoms.iter_mut().find(|a| a.label == "O") {
+            *o_atom = SceneAtom::new("N", o_atom.x, o_atom.y);
+        }
+        assert!(
+            panel.auto_assign_result.is_none(),
+            "push_undo must clear stale auto_assign_result so old locks cannot survive edits"
+        );
+
+        panel.run_auto_assign_1d();
+        let res_after = panel.auto_assign_result.as_ref().unwrap();
+        assert!(
+            res_after.locked_pairs().is_empty(),
+            "old locks must not re-attach after push_undo edit"
+        );
+    }
+
+    #[test]
+    fn p2_9_octet_sync_experimental_solvent_and_jcamp_import() {
+        let mut panel = OctetDrawPanel::new();
+        let sc = builtin_name_or_smiles_to_scene("CCO", &panel.library).expect("ethanol");
+        panel.set_scene(sc);
+
+        let dummy_spec = SceneSpectrum1D {
+            origin: [0.0, 0.0],
+            width_mol: 10.0,
+            height_mol: 3.0,
+            nucleus: "1H".to_string(),
+            spectrometer_mhz: 500.0,
+            ppm_min: -0.5,
+            ppm_max: 11.0,
+            linewidth_hz: 1.2,
+            show_integrals: false,
+            show_peak_labels: false,
+            title: Some("Exp D2O".to_string()),
+            signals: Vec::new(),
+            custom_trace: Vec::new(),
+        };
+
+        // Syncing a D2O spectrum updates both experimental_solvent and prediction_solvent.
+        panel.sync_experimental_spectra_with_solvents(
+            vec![dummy_spec.clone()],
+            vec![Some("D2O".to_string())],
+            0,
+        );
+        assert_eq!(panel.experimental_solvent.as_deref(), Some("D2O"));
+        assert_eq!(panel.prediction_solvent_opt(), Some("D2O"));
+
+        // Syncing a spectrum with unreported solvent clears experimental_solvent to None.
+        panel.sync_experimental_spectra_with_solvents(vec![dummy_spec], vec![None], 0);
+        assert_eq!(panel.experimental_solvent, None);
+
+        // JCAMP-DX import parses ##.SOLVENT NAME= and propagates to experimental_solvent + prediction_solvent.
+        panel.selected_io_format = IoFormat::JcampDx;
+        panel.io_text_buffer = "\
+##TITLE= Ethanol
+##JCAMP-DX= 5.01
+##.OBSERVE NUCLEUS=^1H
+##.OBSERVE FREQUENCY=500.0
+##.SOLVENT NAME= DMSO-d6
+##PEAK TABLE=(XY..XY), 1
+1.18, 100.0
+##END=
+"
+        .to_string();
+        panel.import_from_buffer();
+        assert_eq!(panel.experimental_solvent.as_deref(), Some("DMSO-d6"));
+        assert_eq!(panel.prediction_solvent_opt(), Some("DMSO-d6"));
     }
 }

@@ -957,3 +957,346 @@ $$$$
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_chem_r3_p2_6_per_atom_out_never_overwrites_input_and_atomic_write() {
+    let dir = env::temp_dir().join(format!("ferric_chem_r3_p2_6_{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let in_sdf = dir.join("input.sd");
+    fs::write(&in_sdf, synthetic_v2000_sdf_fixture()).unwrap();
+    let orig_bytes = fs::read(&in_sdf).unwrap();
+
+    let assert_no_temp_files = |d: &std::path::Path| {
+        for entry in fs::read_dir(d).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.contains(".tmp."),
+                "leftover temporary file found in {}: {name}",
+                d.display()
+            );
+        }
+    };
+
+    // 1. Direct --per-atom-out pointing to --in must fail without modifying input
+    let direct_out = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "--eval",
+            "--in",
+            in_sdf.to_str().unwrap(),
+            "--per-atom-out",
+            in_sdf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !direct_out.status.success(),
+        "--per-atom-out equal to --in must fail"
+    );
+    assert_eq!(
+        fs::read(&in_sdf).unwrap(),
+        orig_bytes,
+        "input SDF bytes must remain 100% untouched on direct --per-atom-out collision"
+    );
+    assert_no_temp_files(&dir);
+
+    // 2. Symlink and hardlink pointing to --in must fail without modifying input
+    #[cfg(unix)]
+    {
+        let sym_path = dir.join("symlink_to_in.sd");
+        std::os::unix::fs::symlink(&in_sdf, &sym_path).unwrap();
+        let sym_out = Command::new(ferric_bin())
+            .args([
+                "chem",
+                "--eval",
+                "--in",
+                in_sdf.to_str().unwrap(),
+                "--per-atom-out",
+                sym_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !sym_out.status.success(),
+            "--per-atom-out symlink to --in must fail"
+        );
+        assert_eq!(
+            fs::read(&in_sdf).unwrap(),
+            orig_bytes,
+            "input SDF bytes must remain 100% untouched on symlink collision"
+        );
+        assert_no_temp_files(&dir);
+
+        let hard_path = dir.join("hardlink_to_in.sd");
+        fs::hard_link(&in_sdf, &hard_path).unwrap();
+        let hard_out = Command::new(ferric_bin())
+            .args([
+                "chem",
+                "--eval",
+                "--in",
+                in_sdf.to_str().unwrap(),
+                "--per-atom-out",
+                hard_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !hard_out.status.success(),
+            "--per-atom-out hardlink to --in must fail"
+        );
+        assert_eq!(
+            fs::read(&in_sdf).unwrap(),
+            orig_bytes,
+            "input SDF bytes must remain 100% untouched on hardlink collision"
+        );
+        assert_no_temp_files(&dir);
+    }
+
+    // 3. Failed --eval must not create destination file or leave temp files behind
+    let empty_sdf = dir.join("empty.sd");
+    fs::write(&empty_sdf, "").unwrap();
+    let aborted_out = dir.join("should_not_exist.tsv");
+    let fail_eval = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "--eval",
+            "--in",
+            empty_sdf.to_str().unwrap(),
+            "--per-atom-out",
+            aborted_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail_eval.status.success());
+    assert!(
+        !aborted_out.exists(),
+        "aborted --eval must not create --per-atom-out destination"
+    );
+    assert_no_temp_files(&dir);
+
+    // 4. Valid --eval atomically writes destination and leaves no temp files
+    let ok_out = dir.join("ok_per_atom.tsv");
+    let ok_eval = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "--eval",
+            "--in",
+            in_sdf.to_str().unwrap(),
+            "--per-atom-out",
+            ok_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_eval.status.success(),
+        "valid --eval failed: {}",
+        String::from_utf8_lossy(&ok_eval.stderr)
+    );
+    assert!(ok_out.exists());
+    let tsv = fs::read_to_string(&ok_out).unwrap();
+    assert!(tsv.starts_with("mol_id\tinchikey\t"));
+    assert_no_temp_files(&dir);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_chem_r3_p2_7_non_ascii_inchikey_does_not_panic() {
+    let dir = env::temp_dir().join(format!("ferric_chem_r3_p2_7_{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Byte 14 falls inside the 2-byte UTF-8 character 'é' (13 ASCII bytes + 'é' + "XYZ")
+    let sdf_non_ascii_ik = "\
+EthanolUtf8Ik
+  FERRIC_TEST
+
+  3  2  0  0  0  0  0  0  0  0999 V2000
+    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    1.5000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    2.2500    1.2990    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  1  0  0  0  0
+M  END
+>  <nmrshiftdb2 ID>
+40001
+
+>  <InChIKey>
+ABCDEFGHIJKLM\u{00E9}XYZ
+
+>  <Solvent>
+0:CDCl3
+
+>  <Spectrum 13C 0>
+18.4;0;0|58.2;0;1
+
+$$$$
+";
+    let sdf_path = dir.join("utf8_ik.sd");
+    let tsv_path = dir.join("utf8_ik.tsv");
+    fs::write(&sdf_path, sdf_non_ascii_ik).unwrap();
+
+    let out = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "--eval",
+            "--in",
+            sdf_path.to_str().unwrap(),
+            "--per-atom-out",
+            tsv_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "non-ASCII InChIKey must not panic: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tsv = fs::read_to_string(&tsv_path).unwrap();
+    assert!(tsv.contains("40001\t"));
+    assert!(!tsv.contains("ABCDEFGHIJKLM"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_chem_r3_p2_12_rejects_ignored_weights_and_hose_table() {
+    let dir = env::temp_dir().join(format!("ferric_chem_r3_p2_12_{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let sdf_path = dir.join("syn.sd");
+    fs::write(&sdf_path, synthetic_v2000_sdf_fixture()).unwrap();
+    let onmr_path = dir.join("syn.onmr");
+    let build_out = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "--build-hose",
+            "--in",
+            sdf_path.to_str().unwrap(),
+            "--out",
+            onmr_path.to_str().unwrap(),
+            "--min-sphere",
+            "0",
+            "--min-count",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(build_out.status.success());
+
+    let shipped_gnn = repo_root().join("crates/nmr-core/data/nmr_gnn_v2.bin");
+    let gnn_str = shipped_gnn.to_str().unwrap();
+    let onmr_str = onmr_path.to_str().unwrap();
+    let sdf_str = sdf_path.to_str().unwrap();
+
+    let rejected_cases: Vec<Vec<&str>> = vec![
+        vec![
+            "chem",
+            "--smiles",
+            "CCO",
+            "--predictor",
+            "hose",
+            "--gnn-weights",
+            gnn_str,
+        ],
+        vec![
+            "chem",
+            "--smiles",
+            "CCO",
+            "--predictor",
+            "additivity",
+            "--gnn-weights",
+            gnn_str,
+        ],
+        vec![
+            "chem",
+            "--smiles",
+            "CCO",
+            "--predictor",
+            "gnn",
+            "--hose-table",
+            onmr_str,
+        ],
+        vec![
+            "chem",
+            "--smiles",
+            "CCO",
+            "--predictor",
+            "additivity",
+            "--hose-table",
+            onmr_str,
+        ],
+        vec![
+            "chem",
+            "--eval",
+            "--in",
+            sdf_str,
+            "--predictor",
+            "hose",
+            "--gnn-weights",
+            gnn_str,
+        ],
+        vec![
+            "chem",
+            "--eval",
+            "--in",
+            sdf_str,
+            "--predictor",
+            "gnn",
+            "--hose-table",
+            onmr_str,
+        ],
+    ];
+    for args in rejected_cases {
+        let out = Command::new(ferric_bin()).args(&args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "ignored custom artifact flags must be rejected: {args:?}"
+        );
+    }
+
+    let accepted_cases: Vec<Vec<&str>> = vec![
+        vec![
+            "chem",
+            "--smiles",
+            "CCO",
+            "--predictor",
+            "gnn",
+            "--gnn-weights",
+            gnn_str,
+        ],
+        vec![
+            "chem",
+            "--smiles",
+            "CCO",
+            "--predictor",
+            "hose",
+            "--hose-table",
+            onmr_str,
+        ],
+        vec![
+            "chem",
+            "--smiles",
+            "CCO",
+            "--predictor",
+            "ensemble",
+            "--gnn-weights",
+            gnn_str,
+            "--hose-table",
+            onmr_str,
+        ],
+    ];
+    for args in accepted_cases {
+        let out = Command::new(ferric_bin()).args(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "compatible custom artifact flags must succeed: {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

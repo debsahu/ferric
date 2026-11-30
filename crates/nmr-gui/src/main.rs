@@ -1911,7 +1911,7 @@ struct NmrWorkbenchApp {
     background_joint_idp: Option<mpsc::Receiver<(Result<JointIdpAssignResult, String>, f64)>>,
     about_references_modal: AboutReferencesModal,
     p22_tools_panel: P22ToolsPanel,
-    octet_exp_sync_key: (usize, usize),
+    octet_exp_sync_key: (usize, usize, u64),
     relax_peaks_sync_key: (usize, usize, u64),
     mcp_last_viewport_key: (u64, i32, i32, i32),
     mcp_tables_dirty_key: (usize, usize, usize, u64, usize, usize, u64, u64),
@@ -3259,7 +3259,7 @@ impl Default for NmrWorkbenchApp {
             background_joint_idp: None,
             about_references_modal: AboutReferencesModal::new(),
             p22_tools_panel: P22ToolsPanel::new(),
-            octet_exp_sync_key: (0, usize::MAX),
+            octet_exp_sync_key: (0, usize::MAX, 0),
             relax_peaks_sync_key: (0, 0, u64::MAX),
             mcp_last_viewport_key: (0, 0, 0, -1),
             mcp_tables_dirty_key: (usize::MAX, 0, 0, 0, 0, 0, 0, 0),
@@ -17867,6 +17867,7 @@ impl eframe::App for NmrWorkbenchApp {
         let mut shell = std::mem::take(&mut self.responsive_shell);
         let _ = render_responsive_workbench(ui, now_ms, &mut shell, self);
         self.responsive_shell = shell;
+        self.handle_pending_predict_1d_request();
         self.drain_1d_undo_into_journal();
     }
 }
@@ -20034,13 +20035,10 @@ impl NmrWorkbenchApp {
             .filter(|f| f.is_finite() && *f > 0.0)
             .unwrap_or(600.0);
 
-        let solv_owned = if self.stack1d_panel.prediction_solvent_override.is_some() {
-            self.stack1d_panel.effective_prediction_solvent()
-        } else {
-            self.stack1d_panel
-                .effective_prediction_solvent()
-                .or_else(|| self.octet_app.prediction_solvent_opt().map(str::to_string))
-        };
+        // Honor `effective_prediction_solvent()` strictly so `"Auto (Unreported)"` in the 1D
+        // popover predicts with unreported solvent (`None`) rather than silently pulling Octet's
+        // default `CDCl3`.
+        let solv_owned = self.stack1d_panel.effective_prediction_solvent();
         let solv_opt = solv_owned.as_deref();
         let pred_res = if smiles.trim().is_empty() {
             self.octet_app
@@ -20399,66 +20397,95 @@ impl NmrWorkbenchApp {
             self.status_msg = format!("Sent '{label}' to 1D Suite");
         }
 
-        // 4. Open 1D Spectra -> Octet experimental_spectra sync (peak-preserving + real obs_freq_mhz)
+        // 4. Open 1D Spectra -> Octet experimental_spectra sync (peak-preserving + real obs_freq_mhz + solvent)
+        let exp_fp = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.stack1d_panel.solvent_choice.hash(&mut h);
+            for tr in &self.stack1d_panel.traces {
+                tr.id.hash(&mut h);
+                tr.label.hash(&mut h);
+                if let Some(att) = tr.raw_spec.as_ref() {
+                    att.0.solvent.hash(&mut h);
+                    att.0.axis.obs_mhz.to_bits().hash(&mut h);
+                }
+            }
+            h.finish()
+        };
         let exp_key = (
             self.stack1d_panel.traces.len(),
             self.stack1d_panel.ref_trace_idx,
+            exp_fp,
         );
         if exp_key != self.octet_exp_sync_key {
             self.octet_exp_sync_key = exp_key;
-            self.octet_app.experimental_spectra = self
-                .stack1d_panel
-                .traces
-                .iter()
-                .map(|tr| {
-                    let nuc = trace_1d_nucleus(tr).to_string();
-                    let ppms = tr.raw_ppm();
-                    let vals = tr.intensities();
-                    let (p_min, p_max) = ppms
-                        .iter()
-                        .copied()
-                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
-                            (a.min(x), b.max(x))
-                        });
-                    let max_y = vals
-                        .iter()
-                        .copied()
-                        .map(f64::abs)
-                        .fold(0.0f64, f64::max)
-                        .max(1e-12);
-                    let norm_vals: Vec<f64> =
-                        vals.iter().map(|&y| (y / max_y).clamp(-0.2, 1.0)).collect();
-                    let custom_trace = nmr_core::octet_assign::decimate_trace_peak_preserving(
-                        ppms, &norm_vals, 1024,
-                    );
-                    let default_mhz = if nuc.eq_ignore_ascii_case("13C") {
-                        nmr_core::octet_assign::c13_frequency_mhz(600.0)
-                    } else {
-                        600.0
-                    };
-                    let spectrometer_mhz = tr
-                        .raw_spec
-                        .as_ref()
-                        .map(|a| a.0.axis.obs_mhz)
-                        .filter(|f| f.is_finite() && *f > 0.0)
-                        .unwrap_or(default_mhz);
-                    SceneSpectrum1D {
-                        origin: [0.0, 0.0],
-                        width_mol: 10.0,
-                        height_mol: 3.0,
-                        nucleus: nuc,
-                        spectrometer_mhz,
-                        ppm_min: if p_min.is_finite() { p_min } else { -0.5 },
-                        ppm_max: if p_max.is_finite() { p_max } else { 12.0 },
-                        linewidth_hz: 1.5,
-                        show_integrals: false,
-                        show_peak_labels: false,
-                        title: Some(tr.label.clone()),
-                        signals: Vec::new(),
-                        custom_trace,
-                    }
-                })
-                .collect();
+            let mut synced_spectra = Vec::with_capacity(self.stack1d_panel.traces.len());
+            let mut synced_solvents = Vec::with_capacity(self.stack1d_panel.traces.len());
+            let fallback_solv = {
+                let s = self.stack1d_panel.solvent_choice.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            };
+            for tr in &self.stack1d_panel.traces {
+                let nuc = trace_1d_nucleus(tr).to_string();
+                let ppms = tr.raw_ppm();
+                let vals = tr.intensities();
+                let (p_min, p_max) = ppms
+                    .iter()
+                    .copied()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
+                        (a.min(x), b.max(x))
+                    });
+                let max_y = vals
+                    .iter()
+                    .copied()
+                    .map(f64::abs)
+                    .fold(0.0f64, f64::max)
+                    .max(1e-12);
+                let norm_vals: Vec<f64> =
+                    vals.iter().map(|&y| (y / max_y).clamp(-0.2, 1.0)).collect();
+                let custom_trace =
+                    nmr_core::octet_assign::decimate_trace_peak_preserving(ppms, &norm_vals, 1024);
+                let default_mhz = if nuc.eq_ignore_ascii_case("13C") {
+                    nmr_core::octet_assign::c13_frequency_mhz(600.0)
+                } else {
+                    600.0
+                };
+                let spectrometer_mhz = tr
+                    .raw_spec
+                    .as_ref()
+                    .map(|a| a.0.axis.obs_mhz)
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .unwrap_or(default_mhz);
+                let tr_solv = tr
+                    .raw_spec
+                    .as_ref()
+                    .and_then(|a| a.0.solvent.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| fallback_solv.clone());
+                synced_solvents.push(tr_solv);
+                synced_spectra.push(SceneSpectrum1D {
+                    origin: [0.0, 0.0],
+                    width_mol: 10.0,
+                    height_mol: 3.0,
+                    nucleus: nuc,
+                    spectrometer_mhz,
+                    ppm_min: if p_min.is_finite() { p_min } else { -0.5 },
+                    ppm_max: if p_max.is_finite() { p_max } else { 12.0 },
+                    linewidth_hz: 1.5,
+                    show_integrals: false,
+                    show_peak_labels: false,
+                    title: Some(tr.label.clone()),
+                    signals: Vec::new(),
+                    custom_trace,
+                });
+            }
+            self.octet_app.sync_experimental_spectra_with_solvents(
+                synced_spectra,
+                synced_solvents,
+                self.stack1d_panel.ref_trace_idx,
+            );
         }
 
         // 5. 1D Suite `Predict 1H / 13C` quick request bridge (uses current Octet scene when SMILES blank; fail-closed otherwise)
@@ -27209,5 +27236,74 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             "JCAMP export should reflect DMSO-d6, got:\n{}",
             app.octet_app.io_text_buffer
         );
+    }
+
+    #[test]
+    fn p2_9_1d_to_octet_solvent_sync_and_auto_unreported_parity() {
+        use super::octet_canvas::OctetBackendAdapter;
+        use super::CoreOctetBackendAdapter;
+        use eframe::egui;
+        use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
+        use nmr_core::spectrum::AxisPpm;
+
+        let mut app = super::NmrWorkbenchApp::default();
+        let sc = CoreOctetBackendAdapter
+            .name_or_smiles_to_scene("CCO")
+            .expect("hook")
+            .expect("ethanol");
+        app.octet_app.set_scene(sc);
+        assert_eq!(app.octet_app.prediction_solvent_opt(), Some("CDCl3"));
+
+        // 1. With NO 1D solvent set, UI shows "Auto (Unreported)" and prediction must NOT
+        //    silently pull Octet's default CDCl3.
+        assert_eq!(app.stack1d_panel.effective_prediction_solvent(), None);
+        app.stack1d_panel.pending_predict_1d_request = Some((String::new(), false));
+        app.handle_pending_predict_1d_request();
+        let ov_auto_unrep = app
+            .stack1d_panel
+            .predicted_overlay_spectrum
+            .as_ref()
+            .expect("auto unreported overlay populated");
+        assert_eq!(
+            ov_auto_unrep.solvent, None,
+            "Auto (Unreported) must predict with unreported solvent (None), not Octet default CDCl3"
+        );
+
+        // 2. Loading a D2O 1D spectrum and running the workbench bridge propagates D2O into both
+        //    octet_app.experimental_solvent and octet_app.prediction_solvent.
+        let axis = AxisPpm::from_bounds("1H", 128, 10.0, 0.0, 500.0);
+        let mut exp_d2o = Spectrum1D::new(
+            "ethanol_d2o",
+            Experiment1DKind::Proton1D,
+            axis.clone(),
+            vec![0.0; 128],
+            None,
+        );
+        exp_d2o.solvent = Some("D2O".to_string());
+        app.stack1d_panel.load_user_spectra(vec![exp_d2o]);
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput::default();
+        let _ = ctx.run_ui(raw.clone(), |_| {
+            app.draw_v0171_windows_and_bridges(&ctx);
+        });
+        assert_eq!(app.octet_app.experimental_solvent.as_deref(), Some("D2O"));
+        assert_eq!(app.octet_app.prediction_solvent_opt(), Some("D2O"));
+
+        // 3. Replacing with an unannotated spectrum (solvent = None, solvent_choice = "") clears
+        //    octet_app.experimental_solvent back to None.
+        let exp_unrep = Spectrum1D::new(
+            "ethanol_unrep",
+            Experiment1DKind::Proton1D,
+            axis,
+            vec![0.0; 128],
+            None,
+        );
+        app.stack1d_panel.solvent_choice.clear();
+        app.stack1d_panel.load_user_spectra(vec![exp_unrep]);
+        let _ = ctx.run_ui(raw, |_| {
+            app.draw_v0171_windows_and_bridges(&ctx);
+        });
+        assert_eq!(app.octet_app.experimental_solvent, None);
     }
 }
