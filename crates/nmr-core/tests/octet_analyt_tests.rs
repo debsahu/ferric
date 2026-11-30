@@ -19,7 +19,10 @@ use octet_analyt::mass_props::{
     fragments_from_bond_cuts, hrms_report_line, isotope_envelope_for_mol, predict_ms_fragments,
     FragmentationMode, MsIonKind,
 };
-use octet_analyt::nmr_predict::{predict_nmr, NmrNucleus};
+use octet_analyt::nmr_predict::{
+    all_hose_codes, fnv1a_code_hash, perceive_topological_env, predict_nmr, NmrNucleus, NmrSignal,
+    OnmrShiftTable, OnmrTables, ShiftQuality, ShiftSource,
+};
 use octet_analyt::stoichiometry::{
     check_reaction_balance, format_stoich_amount, parse_stoich_amount, perceive_reaction_canvas,
     solve_stoichiometry, ReactionArrow, ReactionCaption, ReactionRole, StoichComponent,
@@ -704,4 +707,372 @@ fn test_bidirectional_iupac_structure_and_name() {
     manual.add_bond(AnalytBond::single(c0, c1));
     manual.add_bond(AnalytBond::single(c1, o2));
     assert_eq!(mol_to_iupac_name(&manual).unwrap(), "ethanol");
+}
+
+#[test]
+fn test_nmr_shift_source_uncertainty_and_hose_vs_additivity() {
+    assert_eq!(ShiftSource::default(), ShiftSource::Additivity);
+    assert_eq!(ShiftSource::Ensemble.as_str(), "ensemble");
+    assert_eq!(ShiftSource::Hose.as_str(), "hose");
+    assert_eq!(ShiftSource::Gnn.as_str(), "gnn");
+    assert_eq!(ShiftSource::Additivity.as_str(), "additivity");
+
+    let etoh = AnalytMol::from_smiles("CCO").expect("valid ethanol SMILES");
+
+    // 1. Pure additivity fallback: honest uncertainty, sphere_level == 0, source == Additivity, quality == Rough
+    let c13_add = predict_nmr(&etoh, NmrNucleus::C13, Some("CDCl3"), None);
+    for sig in &c13_add.signals {
+        assert_eq!(sig.source, ShiftSource::Additivity);
+        assert_eq!(sig.sphere_level, 0);
+        assert!(
+            (2.5..=5.0).contains(&sig.sd_ppm),
+            "13C additivity sd_ppm={} should be in 2.5..=5.0",
+            sig.sd_ppm
+        );
+        assert_eq!(sig.quality(NmrNucleus::C13), ShiftQuality::Rough);
+    }
+    let h1_add = predict_nmr(&etoh, NmrNucleus::H1, Some("CDCl3"), None);
+    for sig in &h1_add.signals {
+        assert_eq!(sig.source, ShiftSource::Additivity);
+        assert_eq!(sig.sphere_level, 0);
+        assert!(
+            (0.25..=0.45).contains(&sig.sd_ppm),
+            "1H additivity sd_ppm={} should be in 0.25..=0.45",
+            sig.sd_ppm
+        );
+        assert_eq!(sig.quality(NmrNucleus::H1), ShiftQuality::Rough);
+    }
+
+    // Serde backward compatibility: deserializing NmrSignal JSON without `source` defaults to Additivity
+    let mut val = serde_json::to_value(&c13_add.signals[0]).expect("serialize signal");
+    val.as_object_mut().unwrap().remove("source");
+    let roundtrip: NmrSignal = serde_json::from_value(val).expect("deserialize legacy NmrSignal");
+    assert_eq!(roundtrip.source, ShiftSource::Additivity);
+
+    // details_tsv includes Source column
+    assert!(c13_add.details_tsv().contains("Source"));
+    assert!(c13_add.details_tsv().contains("additivity"));
+    assert!(h1_add.details_tsv().contains("additivity"));
+
+    // 2. HOSE table hit at sphere >= 4 with tight sd_ppm -> ShiftSource::Hose and ShiftQuality::Good
+    let env = perceive_topological_env(&etoh);
+    let mut c13_entries: Vec<(u32, i16, u16, u16)> = Vec::new();
+    let mut h1_entries: Vec<(u32, i16, u16, u16)> = Vec::new();
+    for c in 0..2 {
+        let c_codes = all_hose_codes(&env, c);
+        let h_codes = all_hose_codes(&env, c);
+        let c_hash = fnv1a_code_hash(NmrNucleus::C13, c_codes.last().unwrap());
+        let h_hash = fnv1a_code_hash(NmrNucleus::H1, h_codes.last().unwrap());
+        let c_shift = if c == 0 { 1840 } else { 5830 };
+        let h_shift = if c == 0 { 122 } else { 366 };
+        c13_entries.push((c_hash, c_shift, 80, 120));
+        h1_entries.push((h_hash, h_shift, 8, 120));
+    }
+    c13_entries.sort_by_key(|e| e.0);
+    h1_entries.sort_by_key(|e| e.0);
+    let tables = OnmrTables {
+        c13: OnmrShiftTable {
+            hashes: c13_entries.iter().map(|e| e.0).collect(),
+            shifts_centi_ppm: c13_entries.iter().map(|e| e.1).collect(),
+            sds_centi_ppm: c13_entries.iter().map(|e| e.2).collect(),
+            counts: c13_entries.iter().map(|e| e.3).collect(),
+        },
+        h1: OnmrShiftTable {
+            hashes: h1_entries.iter().map(|e| e.0).collect(),
+            shifts_centi_ppm: h1_entries.iter().map(|e| e.1).collect(),
+            sds_centi_ppm: h1_entries.iter().map(|e| e.2).collect(),
+            counts: h1_entries.iter().map(|e| e.3).collect(),
+        },
+        solvent_c13: None,
+        solvent_h1: None,
+    };
+
+    let c13_hose = predict_nmr(&etoh, NmrNucleus::C13, Some("CDCl3"), Some(&tables));
+    assert_eq!(c13_hose.signals.len(), 2);
+    for sig in &c13_hose.signals {
+        assert_eq!(sig.source, ShiftSource::Hose);
+        assert_eq!(sig.sphere_level, 6);
+        assert_eq!(sig.quality(NmrNucleus::C13), ShiftQuality::Good);
+    }
+
+    let h1_hose = predict_nmr(&etoh, NmrNucleus::H1, Some("CDCl3"), Some(&tables));
+    for sig in &h1_hose.signals {
+        if sig.broad {
+            // Labile OH wasn't in HOSE table -> honest Additivity fallback
+            assert_eq!(sig.source, ShiftSource::Additivity);
+            assert_eq!(sig.sphere_level, 0);
+            assert_eq!(sig.quality(NmrNucleus::H1), ShiftQuality::Rough);
+        } else {
+            assert_eq!(sig.source, ShiftSource::Hose);
+            assert_eq!(sig.sphere_level, 6);
+            assert_eq!(sig.quality(NmrNucleus::H1), ShiftQuality::Good);
+        }
+    }
+}
+
+#[test]
+fn test_nmr_20_textbook_compounds_literature_regression() {
+    struct Case<'a> {
+        name: &'a str,
+        smiles: &'a str,
+        solvent: &'a str,
+        exp_c13_desc: &'a [f64],
+        max_c13_err: f64,
+        exp_h1_nonlabile_desc: &'a [f64],
+        max_h1_err: f64,
+    }
+
+    // All literature chemical shifts (CDCl3 / D2O) sorted descending (downfield -> upfield)
+    let cases = [
+        Case {
+            name: "Ethanol",
+            smiles: "CCO",
+            solvent: "CDCl3",
+            exp_c13_desc: &[58.3, 18.4],
+            max_c13_err: 2.5,
+            exp_h1_nonlabile_desc: &[3.66, 1.22],
+            max_h1_err: 0.15,
+        },
+        Case {
+            name: "Ethyl acetate",
+            smiles: "CC(=O)OCC",
+            solvent: "CDCl3",
+            exp_c13_desc: &[171.1, 60.4, 21.0, 14.2],
+            max_c13_err: 2.0,
+            exp_h1_nonlabile_desc: &[4.12, 2.05, 1.26],
+            max_h1_err: 0.15,
+        },
+        Case {
+            name: "Acetone",
+            smiles: "CC(=O)C",
+            solvent: "CDCl3",
+            exp_c13_desc: &[206.7, 30.9],
+            max_c13_err: 2.0,
+            exp_h1_nonlabile_desc: &[2.17],
+            max_h1_err: 0.15,
+        },
+        Case {
+            name: "THF",
+            smiles: "C1CCOC1",
+            solvent: "CDCl3",
+            exp_c13_desc: &[67.9, 25.6],
+            max_c13_err: 2.5,
+            exp_h1_nonlabile_desc: &[3.74, 1.85],
+            max_h1_err: 0.15,
+        },
+        Case {
+            name: "DMF",
+            smiles: "CN(C)C=O",
+            solvent: "CDCl3",
+            exp_c13_desc: &[162.5, 34.0],
+            max_c13_err: 2.0,
+            exp_h1_nonlabile_desc: &[8.02, 2.92],
+            max_h1_err: 0.15,
+        },
+        Case {
+            name: "Toluene",
+            smiles: "Cc1ccccc1",
+            solvent: "CDCl3",
+            exp_c13_desc: &[137.9, 129.1, 128.3, 125.4, 21.5],
+            max_c13_err: 2.0,
+            exp_h1_nonlabile_desc: &[7.25, 7.17, 7.17, 2.36],
+            max_h1_err: 0.15,
+        },
+        Case {
+            name: "Anisole",
+            smiles: "COc1ccccc1",
+            solvent: "CDCl3",
+            exp_c13_desc: &[159.7, 129.5, 120.7, 114.0, 55.2],
+            max_c13_err: 1.5,
+            exp_h1_nonlabile_desc: &[7.29, 6.95, 6.91, 3.79],
+            max_h1_err: 0.15,
+        },
+        Case {
+            name: "Nitrobenzene",
+            smiles: "O=[N+]([O-])c1ccccc1",
+            solvent: "CDCl3",
+            exp_c13_desc: &[148.3, 134.6, 129.4, 123.5],
+            max_c13_err: 1.5,
+            exp_h1_nonlabile_desc: &[8.23, 7.70, 7.55],
+            max_h1_err: 0.15,
+        },
+        Case {
+            name: "Benzaldehyde",
+            smiles: "O=Cc1ccccc1",
+            solvent: "CDCl3",
+            exp_c13_desc: &[192.4, 136.5, 134.4, 129.7, 129.0],
+            max_c13_err: 1.5,
+            exp_h1_nonlabile_desc: &[10.02, 7.88, 7.63, 7.53],
+            max_h1_err: 0.15,
+        },
+        Case {
+            name: "4-Bromoacetophenone",
+            smiles: "CC(=O)c1ccc(Br)cc1",
+            solvent: "CDCl3",
+            exp_c13_desc: &[197.0, 135.8, 131.9, 129.8, 128.3, 26.5],
+            max_c13_err: 2.0,
+            exp_h1_nonlabile_desc: &[7.82, 7.61, 2.58],
+            max_h1_err: 0.15,
+        },
+        Case {
+            name: "Aspirin",
+            smiles: "CC(=O)Oc1ccccc1C(=O)O",
+            solvent: "CDCl3",
+            exp_c13_desc: &[170.2, 169.8, 151.3, 134.9, 132.5, 126.2, 124.0, 122.4, 21.1],
+            max_c13_err: 2.5,
+            exp_h1_nonlabile_desc: &[8.12, 7.62, 7.36, 7.14, 2.35],
+            max_h1_err: 0.35,
+        },
+        Case {
+            name: "Ibuprofen",
+            smiles: "CC(C)Cc1ccc(C(C)C(=O)O)cc1",
+            solvent: "CDCl3",
+            exp_c13_desc: &[
+                181.2, 140.8, 137.7, 129.4, 127.3, 45.1, 45.0, 30.2, 22.4, 18.2,
+            ],
+            max_c13_err: 2.5,
+            exp_h1_nonlabile_desc: &[7.22, 7.10, 3.71, 2.45, 1.85, 1.50, 0.90],
+            max_h1_err: 0.25,
+        },
+        Case {
+            name: "Caffeine",
+            smiles: "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
+            solvent: "CDCl3",
+            exp_c13_desc: &[155.4, 151.7, 148.8, 141.5, 107.7, 33.6, 29.8, 28.0],
+            max_c13_err: 2.5,
+            exp_h1_nonlabile_desc: &[7.51, 3.99, 3.59, 3.41],
+            max_h1_err: 0.15,
+        },
+        Case {
+            name: "Pyridine",
+            smiles: "c1ccncc1",
+            solvent: "CDCl3",
+            exp_c13_desc: &[149.9, 135.9, 123.8],
+            max_c13_err: 1.0,
+            exp_h1_nonlabile_desc: &[8.62, 7.68, 7.28],
+            max_h1_err: 0.15,
+        },
+        Case {
+            name: "Indole",
+            smiles: "c1ccc2[nH]ccc2c1",
+            solvent: "CDCl3",
+            exp_c13_desc: &[135.8, 127.9, 124.2, 122.0, 120.8, 119.9, 111.1, 102.6],
+            max_c13_err: 1.0,
+            exp_h1_nonlabile_desc: &[7.65, 7.40, 7.22, 7.20, 7.12, 6.55],
+            max_h1_err: 0.15,
+        },
+        Case {
+            name: "Naphthalene",
+            smiles: "c1ccc2ccccc2c1",
+            solvent: "CDCl3",
+            exp_c13_desc: &[133.5, 127.9, 125.9],
+            max_c13_err: 1.0,
+            exp_h1_nonlabile_desc: &[7.85, 7.48],
+            max_h1_err: 0.15,
+        },
+        Case {
+            name: "Quinoline",
+            smiles: "n1cccc2ccccc12",
+            solvent: "CDCl3",
+            exp_c13_desc: &[
+                150.4, 148.3, 136.1, 129.5, 129.4, 128.3, 127.8, 126.5, 121.1,
+            ],
+            max_c13_err: 1.0,
+            exp_h1_nonlabile_desc: &[8.92, 8.15, 8.11, 7.81, 7.72, 7.54, 7.39],
+            max_h1_err: 0.15,
+        },
+        Case {
+            name: "Cyclohexanone",
+            smiles: "O=C1CCCCC1",
+            solvent: "CDCl3",
+            exp_c13_desc: &[212.1, 42.0, 27.0, 25.0],
+            max_c13_err: 3.0,
+            exp_h1_nonlabile_desc: &[2.33, 1.87, 1.72],
+            max_h1_err: 0.30,
+        },
+        Case {
+            name: "alpha-D-Glucose",
+            smiles: "OC[C@H]1O[C@H](O)[C@H](O)[C@@H](O)[C@@H]1O",
+            solvent: "D2O",
+            exp_c13_desc: &[92.7, 73.4, 72.1, 72.0, 70.3, 61.2],
+            max_c13_err: 5.0,
+            exp_h1_nonlabile_desc: &[5.23, 3.84, 3.80, 3.71, 3.53, 3.41],
+            max_h1_err: 0.40,
+        },
+        Case {
+            name: "Chloroform",
+            smiles: "ClC(Cl)Cl",
+            solvent: "CDCl3",
+            exp_c13_desc: &[77.2],
+            max_c13_err: 1.5,
+            exp_h1_nonlabile_desc: &[7.26],
+            max_h1_err: 0.15,
+        },
+    ];
+
+    for c in cases {
+        let mol = AnalytMol::from_smiles(c.smiles)
+            .unwrap_or_else(|e| panic!("invalid SMILES for {}: {e}", c.name));
+
+        let c13 = predict_nmr(&mol, NmrNucleus::C13, Some(c.solvent), None);
+        assert_eq!(
+            c13.signals.len(),
+            c.exp_c13_desc.len(),
+            "{} 13C signal count mismatch: {:?}",
+            c.name,
+            c13.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+        );
+        for (sig, &exp) in c13.signals.iter().zip(c.exp_c13_desc.iter()) {
+            assert_eq!(sig.source, ShiftSource::Additivity, "{} 13C source", c.name);
+            assert_eq!(sig.sphere_level, 0, "{} 13C sphere_level", c.name);
+            assert!(
+                (2.5..=5.0).contains(&sig.sd_ppm),
+                "{} 13C sd_ppm={} out of [2.5, 5.0]",
+                c.name,
+                sig.sd_ppm
+            );
+            let err = (sig.shift_ppm - exp).abs();
+            assert!(
+                err <= c.max_c13_err,
+                "{} 13C shift {:.1} vs exp {:.1} (err {:.1} > {:.1}); pred={:?}",
+                c.name,
+                sig.shift_ppm,
+                exp,
+                err,
+                c.max_c13_err,
+                c13.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+            );
+        }
+
+        let h1 = predict_nmr(&mol, NmrNucleus::H1, Some(c.solvent), None);
+        let nonlabile: Vec<_> = h1.signals.iter().filter(|s| !s.broad).collect();
+        assert_eq!(
+            nonlabile.len(),
+            c.exp_h1_nonlabile_desc.len(),
+            "{} 1H non-labile signal count mismatch: {:?}",
+            c.name,
+            nonlabile.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+        );
+        for (sig, &exp) in nonlabile.iter().zip(c.exp_h1_nonlabile_desc.iter()) {
+            assert_eq!(sig.source, ShiftSource::Additivity, "{} 1H source", c.name);
+            assert_eq!(sig.sphere_level, 0, "{} 1H sphere_level", c.name);
+            assert!(
+                (0.25..=0.45).contains(&sig.sd_ppm),
+                "{} 1H sd_ppm={} out of [0.25, 0.45]",
+                c.name,
+                sig.sd_ppm
+            );
+            let err = (sig.shift_ppm - exp).abs();
+            assert!(
+                err <= c.max_h1_err,
+                "{} 1H shift {:.2} vs exp {:.2} (err {:.2} > {:.2}); pred={:?}",
+                c.name,
+                sig.shift_ppm,
+                exp,
+                err,
+                c.max_h1_err,
+                nonlabile.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+            );
+        }
+    }
 }
