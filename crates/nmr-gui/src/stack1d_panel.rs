@@ -3052,6 +3052,9 @@ pub struct Stack1dState {
     // Predict 1H / 13C popover, amber/mirror predicted overlay, 1-click export & VnmrJ rail state
     /// Optional SMILES string typed into the 1D `Predict 1H / 13C` quick popover (empty = pull active Octet molecule).
     pub predict_smiles_input: String,
+    /// Optional explicit solvent override for 1D overlay prediction (`None` = follow active spectrum / `solvent_choice`,
+    /// `Some("")` = Unreported, `Some("DMSO-d6")` = explicit solvent).
+    pub prediction_solvent_override: Option<String>,
     /// Optional active Octet molecule SMILES hint supplied by the host workbench.
     pub active_octet_smiles_hint: Option<String>,
     /// Queued prediction request `(smiles_or_empty_for_octet, is_13c)` consumed by the host workbench.
@@ -3198,6 +3201,7 @@ impl Default for Stack1dState {
             show_params_card: false,
             show_journal_card: false,
             predict_smiles_input: String::new(),
+            prediction_solvent_override: None,
             active_octet_smiles_hint: None,
             pending_predict_1d_request: None,
             predicted_overlay_spectrum: None,
@@ -4939,23 +4943,47 @@ impl Stack1dState {
         self.pending_predict_1d_request = Some((s, is_13c));
     }
 
+    /// Resolve the effective solvent for 1D overlay prediction:
+    /// - `prediction_solvent_override == Some(s)` uses `s` (`""` / `"Unreported"` -> `None`),
+    /// - `None` follows the active trace's solvent or `solvent_choice`.
+    pub fn effective_prediction_solvent(&self) -> Option<String> {
+        if let Some(ref ov) = self.prediction_solvent_override {
+            let trimmed = ov.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("unreported")
+                || trimmed.eq_ignore_ascii_case("none")
+            {
+                return None;
+            }
+            return Some(trimmed.to_string());
+        }
+        self.active_report_metadata().3
+    }
+
     /// Predict a `1H` or `13C` overlay directly from a SMILES string using the pure non-clobbering
-    /// standalone predictor (`octet_canvas::predict_1d_from_smiles_standalone`), failing closed on
-    /// invalid SMILES without touching the Octet canvas scene.
+    /// standalone predictor (`octet_canvas::predict_1d_from_smiles_standalone_with_solvent`)
+    /// conditioned on `effective_prediction_solvent()`, failing closed on invalid SMILES without
+    /// touching the Octet canvas scene.
     pub fn predict_1d_overlay_from_smiles(
         &mut self,
         smiles: &str,
         is_13c: bool,
     ) -> Result<(), String> {
-        let proton_mhz = match self.active_report_metadata() {
-            (ReportNucleus::C13, _, Some(c_mhz), _) if c_mhz > 0.0 => {
+        let (rn, _, mhz_opt, _) = self.active_report_metadata();
+        let proton_mhz = match (rn, mhz_opt) {
+            (ReportNucleus::C13, Some(c_mhz)) if c_mhz > 0.0 => {
                 c_mhz / nmr_core::octet_assign::C13_TO_H1_LARMOR_RATIO
             }
-            (_, _, Some(h_mhz), _) if h_mhz > 0.0 => h_mhz,
+            (_, Some(h_mhz)) if h_mhz > 0.0 => h_mhz,
             _ => 500.0,
         };
-        let (spec, label) =
-            crate::octet_canvas::predict_1d_from_smiles_standalone(smiles, is_13c, proton_mhz)?;
+        let solv_opt = self.effective_prediction_solvent();
+        let (spec, label) = crate::octet_canvas::predict_1d_from_smiles_standalone_with_solvent(
+            smiles,
+            is_13c,
+            proton_mhz,
+            solv_opt.as_deref(),
+        )?;
         self.set_predicted_overlay(spec, label);
         Ok(())
     }
@@ -5611,6 +5639,49 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
                         .hint_text("e.g. CC(=O)Oc1ccccc1C(=O)O (blank = Octet)")
                         .desired_width(205.0),
                 );
+            });
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Solvent:").size(TYPE_CAPTION_PX));
+                let eff_solv = state.effective_prediction_solvent();
+                let selected_lbl = match &state.prediction_solvent_override {
+                    None => match eff_solv {
+                        Some(s) => format!("Auto ({s})"),
+                        None => "Auto (Unreported)".to_string(),
+                    },
+                    Some(ov) if ov.trim().is_empty() => "Unreported".to_string(),
+                    Some(ov) => ov.clone(),
+                };
+                egui::ComboBox::from_id_salt("stack1d_predict_solvent_combo")
+                    .selected_text(egui::RichText::new(selected_lbl).size(TYPE_CAPTION_PX))
+                    .width(145.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.prediction_solvent_override,
+                            None,
+                            "Auto (Spectrum)",
+                        );
+                        ui.selectable_value(
+                            &mut state.prediction_solvent_override,
+                            Some(String::new()),
+                            "Unreported",
+                        );
+                        for s in [
+                            "CDCl3",
+                            "DMSO-d6",
+                            "D2O",
+                            "CD3OD",
+                            "Acetone-d6",
+                            "CD3CN",
+                            "C6D6",
+                        ] {
+                            ui.selectable_value(
+                                &mut state.prediction_solvent_override,
+                                Some(s.to_string()),
+                                s,
+                            );
+                        }
+                    });
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -10690,5 +10761,14 @@ mod tests {
             .as_ref()
             .expect("overlay attached");
         assert!((ov.axis.obs_mhz - 500.0 * 0.251_45).abs() < 1e-4);
+
+        // P1-9: solvent override propagates into standalone 1D overlay prediction
+        state.prediction_solvent_override = Some("D2O".to_string());
+        state
+            .predict_1d_overlay_from_smiles("CCO", false)
+            .expect("ethanol in D2O");
+        let ov_d2o = state.predicted_overlay_spectrum.as_ref().unwrap();
+        assert_eq!(ov_d2o.solvent.as_deref(), Some("D2O"));
+        assert!(state.predicted_overlay_label.contains("D2O"));
     }
 }

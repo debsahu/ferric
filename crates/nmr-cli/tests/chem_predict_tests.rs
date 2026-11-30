@@ -551,3 +551,390 @@ fn test_chem_build_hose_and_eval_roundtrip_on_synthetic_sdf() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_chem_p1_8_strict_hose_coverage_fallback_markers_and_per_atom_out() {
+    let dir = env::temp_dir().join(format!("ferric_chem_p1_8_{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Build a minimal HOSE table containing ONLY ethanol (3 heavy atoms: C, C, O).
+    let ethanol_only_sdf = "\
+Ethanol
+  FERRIC_TEST
+
+  3  2  0  0  0  0  0  0  0  0999 V2000
+    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    1.5000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    2.2500    1.2990    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  1  0  0  0  0
+M  END
+>  <nmrshiftdb2 ID>
+20001
+
+>  <Solvent>
+0:CDCl3
+
+>  <Spectrum 13C 0>
+18.4;0;0|58.2;0;1
+
+>  <Spectrum 1H 0>
+1.24;0;0|3.72;0;1|2.60;0;2
+
+$$$$
+";
+    let eth_sdf_path = dir.join("ethanol.sd");
+    fs::write(&eth_sdf_path, ethanol_only_sdf).unwrap();
+    let eth_onmr = dir.join("ethanol.onmr");
+    let build_res = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "--build-hose",
+            "--in",
+            eth_sdf_path.to_str().unwrap(),
+            "--out",
+            eth_onmr.to_str().unwrap(),
+            "--min-sphere",
+            "0",
+            "--min-count",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(build_res.status.success());
+
+    // 1. Normal prediction on ibuprofen with --predictor hose and ethanol-only table
+    //    must visibly mark additivity fallback even WITHOUT --details.
+    let pred_no_details = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "--smiles",
+            "CC(C)Cc1ccc(cc1)C(C)C(=O)O",
+            "--predictor",
+            "hose",
+            "--hose-table",
+            eth_onmr.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(pred_no_details.status.success());
+    let pred_stdout = String::from_utf8_lossy(&pred_no_details.stdout);
+    assert!(
+        pred_stdout.contains("[fallback: additivity"),
+        "expected visible fallback marker without --details, got:\n{pred_stdout}"
+    );
+
+    // 2. --eval --predictor hose on ethanol + acetone SDF using ethanol-only HOSE table
+    //    (min-sphere 4 so sphere-0/1/2/3 does not accidentally match acetone)
+    let eth_s6_onmr = dir.join("ethanol_s6.onmr");
+    let build_s6 = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "--build-hose",
+            "--in",
+            eth_sdf_path.to_str().unwrap(),
+            "--out",
+            eth_s6_onmr.to_str().unwrap(),
+            "--min-sphere",
+            "6",
+            "--min-count",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(build_s6.status.success());
+
+    let mixed_sdf = dir.join("mixed.sd");
+    fs::write(&mixed_sdf, synthetic_v2000_sdf_fixture()).unwrap();
+
+    let tsv_out = dir.join("per_atom.tsv");
+    let eval_hose = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "--eval",
+            "--in",
+            mixed_sdf.to_str().unwrap(),
+            "--predictor",
+            "hose",
+            "--hose-table",
+            eth_s6_onmr.to_str().unwrap(),
+            "--per-atom-out",
+            tsv_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        eval_hose.status.success(),
+        "--eval failed: {}",
+        String::from_utf8_lossy(&eval_hose.stderr)
+    );
+    let eval_stdout = String::from_utf8_lossy(&eval_hose.stdout);
+    // Ethanol has 2 13C atoms (covered by HOSE), Acetone has 3 13C atoms (fallback to additivity) => 2/5 strict!
+    assert!(
+        eval_stdout.contains("2/5"),
+        "expected strict 13C HOSE coverage 2/5, got:\n{eval_stdout}"
+    );
+    assert!(
+        eval_stdout.contains("Full-Set Metrics"),
+        "expected separated Full-Set Metrics table when fallbacks occur, got:\n{eval_stdout}"
+    );
+    assert!(
+        eval_stdout.contains("Sources 13C:") && eval_stdout.contains("fallback="),
+        "expected explicit source/fallback breakdown, got:\n{eval_stdout}"
+    );
+
+    let tsv_txt = fs::read_to_string(&tsv_out).unwrap();
+    let tsv_lines: Vec<&str> = tsv_txt.lines().collect();
+    assert_eq!(tsv_lines[0].split('\t').count(), 13);
+    // 5 13C atoms + 5 1H atoms = 10 data rows + 1 header = 11 lines
+    assert_eq!(tsv_lines.len(), 11, "TSV lines:\n{tsv_txt}");
+    assert!(tsv_txt.contains("\tC-H\t") && tsv_txt.contains("\tX-H\t"));
+    assert!(tsv_txt.contains("\those\ttrue\t"));
+    assert!(tsv_txt.contains("\tadditivity\tfalse\t"));
+
+    // 3. JSONL per-atom export under --predictor ensemble
+    let jsonl_out = dir.join("per_atom.jsonl");
+    let eval_ens = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "--eval",
+            "--in",
+            mixed_sdf.to_str().unwrap(),
+            "--predictor",
+            "ensemble",
+            "--per-atom-out",
+            jsonl_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(eval_ens.status.success());
+    let ens_stdout = String::from_utf8_lossy(&eval_ens.stdout);
+    assert!(ens_stdout.contains("Sources 13C:") && ens_stdout.contains("Sources ALL_1H:"));
+    let jsonl_txt = fs::read_to_string(&jsonl_out).unwrap();
+    let jsonl_lines: Vec<&str> = jsonl_txt.lines().collect();
+    assert_eq!(jsonl_lines.len(), 10);
+    for line in &jsonl_lines {
+        let v: serde_json::Value = serde_json::from_str(line).expect("valid JSONL row");
+        assert!(v.get("mol_id").is_some());
+        assert!(v.get("inchikey").is_some());
+        assert!(v.get("atom_idx").is_some());
+        assert!(v.get("h_class").is_some());
+        assert!(v.get("true_ppm").is_some());
+        assert!(v.get("pred_ppm").is_some());
+        assert!(v.get("sd_ppm").is_some());
+        assert!(v.get("source").is_some());
+        assert!(v.get("solvent").is_some());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_chem_p2_12_mhz_validation_and_incompatible_eval_flags() {
+    let dir = env::temp_dir().join(format!("ferric_chem_p2_12_{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let sdf_path = dir.join("syn.sd");
+    fs::write(&sdf_path, synthetic_v2000_sdf_fixture()).unwrap();
+
+    for bad_mhz in ["0", "-400", "NaN", "inf", "-inf", "5000", "5"] {
+        let out = Command::new(ferric_bin())
+            .args(["chem", "--smiles", "CCO", "--mhz", bad_mhz])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "--mhz {bad_mhz} must be rejected cleanly"
+        );
+    }
+
+    let bad_eval_invocations: Vec<Vec<&str>> = vec![
+        vec![
+            "chem",
+            "--eval",
+            "--in",
+            sdf_path.to_str().unwrap(),
+            "--solvent",
+            "DMSO-d6",
+        ],
+        vec![
+            "chem",
+            "--eval",
+            "--in",
+            sdf_path.to_str().unwrap(),
+            "--details",
+        ],
+        vec![
+            "chem",
+            "--eval",
+            "--in",
+            sdf_path.to_str().unwrap(),
+            "--mhz",
+            "600",
+        ],
+        vec![
+            "chem",
+            "--eval",
+            "--in",
+            sdf_path.to_str().unwrap(),
+            "--smiles",
+            "CCO",
+        ],
+        vec!["chem", "eval", "--in", sdf_path.to_str().unwrap(), "CCO"],
+        vec![
+            "chem",
+            "--eval",
+            "--in",
+            sdf_path.to_str().unwrap(),
+            "--out",
+            "out.sdf",
+        ],
+        vec![
+            "chem",
+            "--eval",
+            "--in",
+            sdf_path.to_str().unwrap(),
+            "--min-sphere",
+            "2",
+        ],
+    ];
+    for args in bad_eval_invocations {
+        let out = Command::new(ferric_bin()).args(&args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "incompatible flags {args:?} must be rejected"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_chem_p2_13_and_p2_14_utf8_lossy_program0_and_bessel_sd() {
+    let dir = env::temp_dir().join(format!("ferric_chem_p2_13_14_{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. SDF containing a non-UTF-8 byte (0xE9) in a comment/property AND a molecule with
+    //    `>  <Program 0>` having an unindexed value `"Gaussian"` alongside experimental spectrum 1.
+    let sdf_template = "\
+Ethanol
+  FERRIC_COMMENT
+
+  3  2  0  0  0  0  0  0  0  0999 V2000
+    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    1.5000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    2.2500    1.2990    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  1  0  0  0  0
+M  END
+>  <nmrshiftdb2 ID>
+30001
+
+>  <Program 0>
+Gaussian
+
+>  <Solvent>
+0:CDCl3 1:DMSO-d6
+
+>  <Spectrum 13C 0>
+250.0;0;0
+
+>  <Spectrum 13C 1>
+18.4;0;0|58.2;0;1
+
+$$$$
+";
+    let marker = b"FERRIC_COMMENT";
+    let mut raw_bytes = sdf_template.as_bytes().to_vec();
+    let pos = raw_bytes
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .unwrap();
+    raw_bytes.splice(pos..pos + marker.len(), b"Caf\xe9_note".iter().copied());
+    let non_utf8_sdf = dir.join("non_utf8_prog0.sd");
+    fs::write(&non_utf8_sdf, &raw_bytes).unwrap();
+
+    let eval_out = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "--eval",
+            "--in",
+            non_utf8_sdf.to_str().unwrap(),
+            "--predictor",
+            "ensemble",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        eval_out.status.success(),
+        "non-UTF-8 SDF with Program 0 must succeed: {}",
+        String::from_utf8_lossy(&eval_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&eval_out.stdout);
+    assert!(stdout.contains("solvent_groups=1"));
+    assert!(stdout.contains("accepted_spectra=1"));
+    assert!(stdout.contains("rejected_calculated=1"));
+
+    // 2. P2-14: Bessel correction (n - 1) in --build-hose for n = 2 observations (10.0 and 12.0 ppm).
+    //    Sample SD = sqrt((1 + 1) / 1) = sqrt(2) ~= 1.4142 ppm (141 centi-ppm), NOT 1.00 ppm (100).
+    let two_obs_sdf = "\
+EthanolA
+  FERRIC_TEST
+
+  3  2  0  0  0  0  0  0  0  0999 V2000
+    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    1.5000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    2.2500    1.2990    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  1  0  0  0  0
+M  END
+>  <Spectrum 13C 0>
+10.0;0;0|50.0;0;1
+
+$$$$
+EthanolB
+  FERRIC_TEST
+
+  3  2  0  0  0  0  0  0  0  0999 V2000
+    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    1.5000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    2.2500    1.2990    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0  0  0  0
+  2  3  1  0  0  0  0
+M  END
+>  <Spectrum 13C 0>
+12.0;0;0|52.0;0;1
+
+$$$$
+";
+    let two_sdf_path = dir.join("two_obs.sd");
+    let two_onmr = dir.join("two_obs.onmr");
+    fs::write(&two_sdf_path, two_obs_sdf).unwrap();
+    let b_out = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "--build-hose",
+            "--in",
+            two_sdf_path.to_str().unwrap(),
+            "--out",
+            two_onmr.to_str().unwrap(),
+            "--min-sphere",
+            "0",
+            "--min-count",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(b_out.status.success());
+    let tables = OnmrTables::from_bytes(&fs::read(&two_onmr).unwrap()).unwrap();
+    assert!(!tables.c13.sds_centi_ppm.is_empty());
+    assert!(
+        tables.c13.sds_centi_ppm.iter().all(|&sd| sd == 141),
+        "expected Bessel-corrected sample SD 141 centi-ppm, got {:?}",
+        tables.c13.sds_centi_ppm
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

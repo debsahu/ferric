@@ -182,13 +182,21 @@ pub trait OctetBackendAdapter: Send {
     ) -> Option<(Vec<SpectrumSignal1D>, Vec<SpectrumSignal1D>)> {
         None
     }
-    fn predict_nmr_1h_13c_with_meta(
+    fn predict_nmr_1h_13c_in_solvent(
         &self,
         scene: &RenderScene,
         freq_mhz: f64,
         _solvent: Option<&str>,
+    ) -> Option<(Vec<SpectrumSignal1D>, Vec<SpectrumSignal1D>)> {
+        self.predict_nmr_1h_13c(scene, freq_mhz)
+    }
+    fn predict_nmr_1h_13c_with_meta(
+        &self,
+        scene: &RenderScene,
+        freq_mhz: f64,
+        solvent: Option<&str>,
     ) -> Option<PredictedSignals1h13cWithMeta> {
-        let (h1, c13) = self.predict_nmr_1h_13c(scene, freq_mhz)?;
+        let (h1, c13) = self.predict_nmr_1h_13c_in_solvent(scene, freq_mhz, solvent)?;
         let wrap = |sigs: Vec<SpectrumSignal1D>| {
             sigs.into_iter()
                 .map(|s| (s, SignalPredictionMeta::default()))
@@ -203,6 +211,15 @@ pub trait OctetBackendAdapter: Send {
         _format: IoFormat,
     ) -> Option<Result<String, String>> {
         None
+    }
+    fn export_custom_with_solvent(
+        &self,
+        scene: &RenderScene,
+        style: &DocumentStyle,
+        format: IoFormat,
+        _solvent: Option<&str>,
+    ) -> Option<Result<String, String>> {
+        self.export_custom(scene, style, format)
     }
     fn import_custom(
         &self,
@@ -555,6 +572,23 @@ impl OctetDrawPanel {
     /// Borrow the current [`RenderScene`].
     pub fn scene(&self) -> &RenderScene {
         &self.scene
+    }
+
+    /// Return normalized prediction solvent (`None` when unreported/empty).
+    pub fn prediction_solvent_opt(&self) -> Option<&str> {
+        normalize_prediction_solvent_opt(&self.prediction_solvent)
+    }
+
+    /// Update the live 1D prediction solvent, clear stale auto-assignments, and refresh predictions.
+    pub fn set_prediction_solvent(&mut self, solvent: impl AsRef<str>) {
+        let next = normalize_prediction_solvent_string(solvent.as_ref());
+        if next != self.prediction_solvent {
+            self.prediction_solvent = next;
+            self.auto_assign_result = None;
+            self.swap_source_group = None;
+            self.scene_dirty = true;
+            self.recompute_live_analytics();
+        }
     }
 
     /// Clear transient 1D assignment, hover, highlight, and swap state whenever the scene changes.
@@ -1060,6 +1094,11 @@ impl OctetDrawPanel {
             format!(" ({})", self.cached_props.formula_hill)
         };
 
+        let solv_suffix = self
+            .prediction_solvent_opt()
+            .map(|s| format!(", {s}"))
+            .unwrap_or_default();
+
         match self.nmr_tab {
             NmrViewTab::Proton1H => SceneSpectrum1D {
                 origin: [cx - 5.0, min_y - 4.8],
@@ -1073,7 +1112,7 @@ impl OctetDrawPanel {
                 show_integrals: true,
                 show_peak_labels: true,
                 title: Some(format!(
-                    "Predicted 1H NMR{formula} ({:.0} MHz)",
+                    "Predicted 1H NMR{formula} ({:.0} MHz{solv_suffix})",
                     self.spectrometer_mhz
                 )),
                 signals: self.cached_1h.clone(),
@@ -1091,7 +1130,7 @@ impl OctetDrawPanel {
                 show_integrals: false,
                 show_peak_labels: true,
                 title: Some(format!(
-                    "Predicted 13C{{1H}} NMR{formula} ({:.0} MHz)",
+                    "Predicted 13C{{1H}} NMR{formula} ({:.0} MHz{solv_suffix})",
                     self.spectrometer_mhz * 0.251_45
                 )),
                 signals: self.cached_13c.clone(),
@@ -1167,11 +1206,19 @@ impl OctetDrawPanel {
             self.recompute_live_analytics();
         }
 
-        let (nucleus, pred_signals) = match self.nmr_tab {
-            NmrViewTab::Proton1H => ("1H", &self.cached_1h),
-            NmrViewTab::Carbon13C => ("13C", &self.cached_13c),
+        let (nucleus, pred_signals, pred_metas) = match self.nmr_tab {
+            NmrViewTab::Proton1H => ("1H", &self.cached_1h, &self.cached_1h_meta),
+            NmrViewTab::Carbon13C => ("13C", &self.cached_13c, &self.cached_13c_meta),
         };
-        let pred_groups = predicted_groups_from_signals(pred_signals, nucleus);
+        let min_sd = if exp_is_c13 { 0.50 } else { 0.06 };
+        let mut pred_groups = predicted_groups_from_signals(pred_signals, nucleus);
+        for grp in &mut pred_groups {
+            if let Some(meta) = pred_metas.get(grp.group_idx) {
+                if meta.sd_ppm.is_finite() && meta.sd_ppm > 0.0 {
+                    grp.sd_ppm = meta.sd_ppm.max(min_sd);
+                }
+            }
+        }
         let exp_peaks = extract_experimental_peaks_from_spectrum(&exp_spec);
 
         let locks: Vec<(usize, usize)> = self
@@ -1273,6 +1320,7 @@ impl OctetDrawPanel {
         self.active_molecule_index = resolved_idx;
         self.total_molecules = total_mols;
 
+        let pred_solv_opt = self.prediction_solvent_opt().map(str::to_string);
         if let Some(ad) = &self.backend {
             if let Some(props) = ad.compute_properties(&sub) {
                 self.cached_props = props;
@@ -1282,7 +1330,7 @@ impl OctetDrawPanel {
             if let Some((mut h1_pairs, mut c13_pairs)) = ad.predict_nmr_1h_13c_with_meta(
                 &sub,
                 self.spectrometer_mhz,
-                Some(&self.prediction_solvent),
+                pred_solv_opt.as_deref(),
             ) {
                 sanitize_predicted_signals_with_meta(&mut h1_pairs, &sub, false);
                 sanitize_predicted_signals_with_meta(&mut c13_pairs, &sub, true);
@@ -1351,8 +1399,14 @@ impl OctetDrawPanel {
 
     /// Generate export payload into `self.io_text_buffer` for the selected [`IoFormat`].
     pub fn refresh_export_buffer(&mut self) {
+        let pred_solv_opt = self.prediction_solvent_opt().map(str::to_string);
         if let Some(ad) = &self.backend {
-            if let Some(res) = ad.export_custom(&self.scene, &self.style, self.selected_io_format) {
+            if let Some(res) = ad.export_custom_with_solvent(
+                &self.scene,
+                &self.style,
+                self.selected_io_format,
+                pred_solv_opt.as_deref(),
+            ) {
                 match res {
                     Ok(txt) => {
                         self.io_text_buffer = txt;
@@ -1417,6 +1471,7 @@ impl OctetDrawPanel {
                     &self.cached_1h,
                     self.spectrometer_mhz,
                     &self.cached_props.formula_hill,
+                    pred_solv_opt.as_deref(),
                 );
             }
         }
@@ -3772,6 +3827,35 @@ impl OctetDrawPanel {
                 self.recompute_live_analytics();
             }
 
+            let cur_solv_display = self.prediction_solvent_opt().unwrap_or("Unreported");
+            let mut next_solvent: Option<String> = None;
+            egui::ComboBox::from_id_salt("octet_prediction_solvent_combo")
+                .selected_text(egui::RichText::new(cur_solv_display).size(11.5))
+                .width(96.0)
+                .show_ui(ui, |ui| {
+                    for (val, label) in [
+                        ("", "Unreported"),
+                        ("CDCl3", "CDCl3"),
+                        ("DMSO-d6", "DMSO-d6"),
+                        ("D2O", "D2O"),
+                        ("CD3OD", "CD3OD"),
+                        ("Acetone-d6", "Acetone-d6"),
+                        ("CD3CN", "CD3CN"),
+                        ("C6D6", "C6D6"),
+                    ] {
+                        let is_selected = self.prediction_solvent_opt().unwrap_or("") == val;
+                        if ui
+                            .selectable_label(is_selected, egui::RichText::new(label).size(11.5))
+                            .clicked()
+                        {
+                            next_solvent = Some(val.to_string());
+                        }
+                    }
+                });
+            if let Some(solv) = next_solvent {
+                self.set_prediction_solvent(solv);
+            }
+
             if ui
                 .button(egui::RichText::new("Embed on Canvas").size(11.5))
                 .on_hover_text(
@@ -3949,11 +4033,12 @@ impl OctetDrawPanel {
                     };
                     if !metas_summary.is_empty() {
                         let summary_src = summarize_prediction_sources(metas_summary);
+                        let solv_lbl = self.prediction_solvent_opt().unwrap_or("unreported");
                         ui.separator();
                         ui.label(
                             egui::RichText::new(format!(
                                 "Predictor: {} ({})",
-                                summary_src, self.prediction_solvent
+                                summary_src, solv_lbl
                             ))
                             .size(11.0)
                             .color(egui::Color32::from_rgb(100, 116, 139)),
@@ -5260,28 +5345,97 @@ pub fn predict_1d_from_smiles_standalone_with_solvent(
         format!("Predicted {nuc_str} ({trimmed}, {:.0} MHz)", obs_mhz)
     };
     let axis = nmr_core::spectrum::AxisPpm::from_bounds(nuc_str, n_pts, ppm_hi, ppm_lo, obs_mhz);
-    let spec = nmr_core::nmr1d::Spectrum1D::new(label.clone(), kind, axis, data, None);
+    let mut spec = nmr_core::nmr1d::Spectrum1D::new(label.clone(), kind, axis, data, None);
+    spec.solvent = solv_opt.map(str::to_string);
     Ok((spec, label))
+}
+
+fn normalize_prediction_solvent_opt(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("unreported")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn normalize_prediction_solvent_string(raw: &str) -> String {
+    normalize_prediction_solvent_opt(raw)
+        .map(str::to_string)
+        .unwrap_or_default()
 }
 
 impl OctetDrawPanel {
     /// Synthesize a high-resolution predicted `1H` or `13C` [`nmr_core::nmr1d::Spectrum1D`]
     /// directly from the currently drawn Octet canvas molecule without mutating `self.scene` or
-    /// `self.nmr_tab`. Used by the 1D Suite `"Use Octet (1H/13C)"` and blank-SMILES overlay bridge.
+    /// `self.nmr_tab`, using `self.prediction_solvent_opt()`.
     pub fn predict_1d_from_current_scene(
         &self,
         is_13c: bool,
         proton_mhz: f64,
+    ) -> Result<(nmr_core::nmr1d::Spectrum1D, String), String> {
+        self.predict_1d_from_current_scene_with_solvent(
+            is_13c,
+            proton_mhz,
+            self.prediction_solvent_opt(),
+        )
+    }
+
+    /// Solvent-conditioned variant of [`Self::predict_1d_from_current_scene`]. Used by the 1D
+    /// Suite `"Use Octet (1H/13C)"` and blank-SMILES overlay bridge so the spectrum's solvent is
+    /// propagated cleanly instead of falling back to a hardcoded solvent.
+    pub fn predict_1d_from_current_scene_with_solvent(
+        &self,
+        is_13c: bool,
+        proton_mhz: f64,
+        solvent: Option<&str>,
     ) -> Result<(nmr_core::nmr1d::Spectrum1D, String), String> {
         if !proton_mhz.is_finite() || proton_mhz <= 0.0 {
             return Err(
                 "Spectrometer proton frequency (MHz) must be finite and positive".to_string(),
             );
         }
-        let signals = if is_13c {
+        let solv_opt = solvent.and_then(normalize_prediction_solvent_opt);
+        let matches_cached = solv_opt == self.prediction_solvent_opt();
+        let cached_signals = if is_13c {
             &self.cached_13c
         } else {
             &self.cached_1h
+        };
+        let owned_signals: Vec<SpectrumSignal1D>;
+        let signals: &[SpectrumSignal1D] = if matches_cached && !cached_signals.is_empty() {
+            cached_signals
+        } else {
+            let sub = self.active_molecule_subgraph();
+            if sub.atoms.is_empty() {
+                return Err(format!(
+                    "No {} NMR signals predicted for the current Octet canvas structure",
+                    if is_13c { "13C" } else { "1H" }
+                ));
+            }
+            if let Some(ad) = &self.backend {
+                if let Some((mut h1_pairs, mut c13_pairs)) =
+                    ad.predict_nmr_1h_13c_with_meta(&sub, proton_mhz, solv_opt)
+                {
+                    if is_13c {
+                        sanitize_predicted_signals_with_meta(&mut c13_pairs, &sub, true);
+                        owned_signals = c13_pairs.into_iter().map(|(s, _)| s).collect();
+                    } else {
+                        sanitize_predicted_signals_with_meta(&mut h1_pairs, &sub, false);
+                        owned_signals = h1_pairs.into_iter().map(|(s, _)| s).collect();
+                    }
+                } else {
+                    let (h1, c13) = predict_builtin_nmr_1h_13c(&sub);
+                    owned_signals = if is_13c { c13 } else { h1 };
+                }
+            } else {
+                let (h1, c13) = predict_builtin_nmr_1h_13c(&sub);
+                owned_signals = if is_13c { c13 } else { h1 };
+            }
+            &owned_signals
         };
         if signals.is_empty() {
             return Err(format!(
@@ -5345,10 +5499,15 @@ impl OctetDrawPanel {
             *slot = y;
         }
 
-        let label = format!("Predicted {nuc_str} (Octet, {:.0} MHz)", obs_mhz);
+        let label = if let Some(sv) = solv_opt {
+            format!("Predicted {nuc_str} (Octet, {:.0} MHz, {sv})", obs_mhz)
+        } else {
+            format!("Predicted {nuc_str} (Octet, {:.0} MHz)", obs_mhz)
+        };
         let axis =
             nmr_core::spectrum::AxisPpm::from_bounds(nuc_str, n_pts, ppm_hi, ppm_lo, obs_mhz);
-        let spec = nmr_core::nmr1d::Spectrum1D::new(label.clone(), kind, axis, data, None);
+        let mut spec = nmr_core::nmr1d::Spectrum1D::new(label.clone(), kind, axis, data, None);
+        spec.solvent = solv_opt.map(str::to_string);
         Ok((spec, label))
     }
 }
@@ -7166,6 +7325,7 @@ fn export_builtin_jcamp_dx(
     signals_1h: &[SpectrumSignal1D],
     freq_mhz: f64,
     formula: &str,
+    solvent: Option<&str>,
 ) -> String {
     let mut jdx = String::new();
     jdx.push_str("##TITLE=Octet-Draw / FERRIC Predicted 1D 1H NMR\n");
@@ -7174,6 +7334,9 @@ fn export_builtin_jcamp_dx(
     jdx.push_str(&format!("##MOLFORM={formula}\n"));
     jdx.push_str("##.OBSERVE NUCLEUS=^1H\n");
     jdx.push_str(&format!("##.OBSERVE FREQUENCY={freq_mhz:.4}\n"));
+    if let Some(solv) = solvent.and_then(normalize_prediction_solvent_opt) {
+        jdx.push_str(&format!("##.SOLVENT NAME={solv}\n"));
+    }
     jdx.push_str("##XUNITS=PPM\n##YUNITS=ARBITRARY UNITS\n");
     jdx.push_str(&format!("##PEAK TABLE=(XY..XY), {}\n", signals_1h.len()));
     for sig in signals_1h {
@@ -7901,5 +8064,158 @@ mod tests {
         assert!(audit.texts.iter().any(|t| t.text.contains("±0.14")));
         assert!(audit.texts.iter().any(|t| t.text.contains("ensemble")));
         assert!(audit.min_font_px >= crate::workbench_mode::MIN_FONT_PX - 1e-3);
+    }
+
+    #[test]
+    fn p1_7_and_p1_9_sd_ppm_and_solvent_propagation_with_stale_assign_clear() {
+        use std::sync::{Arc, Mutex};
+
+        let seen_solvents: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        struct SolventTrackingAdapter {
+            seen: Arc<Mutex<Vec<Option<String>>>>,
+        }
+        impl OctetBackendAdapter for SolventTrackingAdapter {
+            fn predict_nmr_1h_13c_with_meta(
+                &self,
+                _scene: &RenderScene,
+                _freq_mhz: f64,
+                solvent: Option<&str>,
+            ) -> Option<PredictedSignals1h13cWithMeta> {
+                self.seen.lock().unwrap().push(solvent.map(str::to_string));
+                let oh_shift = match solvent {
+                    Some("DMSO-d6") => 9.85,
+                    Some("CDCl3") => 5.20,
+                    _ => 6.50,
+                };
+                let mut h1 = vec![(
+                    SpectrumSignal1D {
+                        ppm: 7.20,
+                        multiplicity: "s".to_string(),
+                        couplings_hz: vec![],
+                        integral: 1.0,
+                        atom_indices: vec![0],
+                        assignment_label: Some("H-1".to_string()),
+                    },
+                    SignalPredictionMeta {
+                        sd_ppm: 0.13,
+                        source: "ensemble".to_string(),
+                        sphere_level: 5,
+                        quality: "good".to_string(),
+                    },
+                )];
+                if solvent != Some("D2O") {
+                    h1.push((
+                        SpectrumSignal1D {
+                            ppm: oh_shift,
+                            multiplicity: "br s".to_string(),
+                            couplings_hz: vec![],
+                            integral: 1.0,
+                            atom_indices: vec![1],
+                            assignment_label: Some("OH".to_string()),
+                        },
+                        SignalPredictionMeta {
+                            sd_ppm: 0.92,
+                            source: "gnn".to_string(),
+                            sphere_level: 0,
+                            quality: "medium".to_string(),
+                        },
+                    ));
+                }
+                Some((h1, Vec::new()))
+            }
+
+            fn export_custom_with_solvent(
+                &self,
+                _scene: &RenderScene,
+                _style: &DocumentStyle,
+                format: IoFormat,
+                solvent: Option<&str>,
+            ) -> Option<Result<String, String>> {
+                if format == IoFormat::JcampDx {
+                    let solv_line = solvent
+                        .map(|s| format!("##.SOLVENT NAME= {s}\n"))
+                        .unwrap_or_default();
+                    return Some(Ok(format!(
+                        "##TITLE= Mock\n##JCAMP-DX= 5.01\n{solv_line}##END=\n"
+                    )));
+                }
+                None
+            }
+        }
+
+        let mut panel = OctetDrawPanel::new();
+        panel.set_backend_adapter(Box::new(SolventTrackingAdapter {
+            seen: Arc::clone(&seen_solvents),
+        }));
+        panel.experimental_spectra.push(SceneSpectrum1D {
+            origin: [0.0, 0.0],
+            width_mol: 10.0,
+            height_mol: 3.4,
+            nucleus: "1H".to_string(),
+            spectrometer_mhz: 500.0,
+            ppm_min: -0.5,
+            ppm_max: 11.5,
+            linewidth_hz: 1.4,
+            show_integrals: true,
+            show_peak_labels: true,
+            title: Some("Exp".to_string()),
+            signals: vec![
+                SpectrumSignal1D {
+                    ppm: 7.21,
+                    multiplicity: "s".to_string(),
+                    couplings_hz: vec![],
+                    integral: 1.0,
+                    atom_indices: Vec::new(),
+                    assignment_label: None,
+                },
+                SpectrumSignal1D {
+                    ppm: 5.22,
+                    multiplicity: "br s".to_string(),
+                    couplings_hz: vec![],
+                    integral: 1.0,
+                    atom_indices: Vec::new(),
+                    assignment_label: None,
+                },
+            ],
+            custom_trace: Vec::new(),
+        });
+        panel.selected_experimental_idx = Some(0);
+        panel.run_auto_assign_1d();
+        let res = panel
+            .auto_assign_result
+            .as_ref()
+            .expect("auto_assign_result populated");
+        assert!((res.predicted_groups[0].sd_ppm - 0.13).abs() < 1e-6);
+        assert!((res.predicted_groups[1].sd_ppm - 0.92).abs() < 1e-6);
+
+        // Changing prediction_solvent clears stale auto_assign_result and refreshes predictions.
+        panel.set_prediction_solvent("DMSO-d6");
+        assert!(panel.auto_assign_result.is_none());
+        assert_eq!(panel.prediction_solvent_opt(), Some("DMSO-d6"));
+        assert!((panel.cached_1h[1].ppm - 9.85).abs() < 1e-6);
+
+        // JCAMP export propagates prediction_solvent.
+        panel.selected_io_format = IoFormat::JcampDx;
+        panel.refresh_export_buffer();
+        assert!(panel.io_text_buffer.contains("##.SOLVENT NAME= DMSO-d6"));
+
+        // predict_1d_from_current_scene_with_solvent forwards D2O even when panel is DMSO-d6.
+        let (spec_d2o, lbl_d2o) = panel
+            .predict_1d_from_current_scene_with_solvent(false, 500.0, Some("D2O"))
+            .expect("D2O current scene prediction");
+        assert!(lbl_d2o.contains("D2O"));
+        assert_eq!(spec_d2o.solvent.as_deref(), Some("D2O"));
+
+        // Unreported clears to None without fabricating CDCl3.
+        panel.set_prediction_solvent("Unreported");
+        assert_eq!(panel.prediction_solvent_opt(), None);
+        panel.refresh_export_buffer();
+        assert!(!panel.io_text_buffer.contains("CDCl3"));
+
+        let history = seen_solvents.lock().unwrap().clone();
+        assert!(history.contains(&Some("CDCl3".to_string())));
+        assert!(history.contains(&Some("DMSO-d6".to_string())));
+        assert!(history.contains(&Some("D2O".to_string())));
+        assert!(history.contains(&None));
     }
 }

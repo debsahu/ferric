@@ -253,7 +253,7 @@ fn usage() -> String {
        ferric export-tour     --out-dir <dir> [--module all|01..08|<slug>] [--render-videos] [--keyframes-only] [--width 1280] [--height 720] [--fps 30]\n\
        ferric chem [info]     (--smiles <smi> | --name <name> | --inchi <inchi> | --peptide <seq> | --input <file>) [--out <file.{{cdxml,cdx,oct,mol,sdf,smi,inchi,svg,pdf,png,jdx}}>] [--solvent CDCl3] [--mhz 400] [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--details]\n\
        ferric chem --build-hose|build-hose --in <nmrshiftdb2.sd> --out <table.onmr> [--min-sphere 0..6] [--min-count <u16>] [--limit <n>]\n\
-       ferric chem --eval|eval --in <exp.sd> [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--limit <n>]\n",
+       ferric chem --eval|eval --in <exp.sd> [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--per-atom-out <path.tsv|path.jsonl>] [--limit <n>]\n",
         version_string()
     )
 }

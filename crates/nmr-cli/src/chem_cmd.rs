@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use nmr_core::octet_analyt::iupac_naming::{iupac_name_to_mol, mol_to_iupac_name};
@@ -24,8 +24,8 @@ use nmr_core::octet_analyt::nmr_gnn::{
 };
 use nmr_core::octet_analyt::nmr_predict::{
     all_hose_codes, fnv1a_code_hash, parse_predictor_mode, perceive_topological_env,
-    predict_nmr_with_options, NmrGnnEnsemble, NmrNucleus, NmrPredictOptions, NmrPredictorMode,
-    OnmrShiftTable, OnmrTables,
+    predict_nmr_with_options, NmrGnnEnsemble, NmrNucleus, NmrPredictOptions, NmrPrediction,
+    NmrPredictorMode, OnmrShiftTable, OnmrTables, ShiftSource,
 };
 use nmr_core::octet_analyt::{is_metal_element, AnalytMol};
 use nmr_core::octet_mol::{
@@ -38,6 +38,7 @@ use nmr_core::octet_mol::{
 use nmr_core::octet_render::{
     render_scene_pdf, render_scene_png, render_scene_svg, DocumentStyle, JournalStyle, RenderScene,
 };
+use serde::Serialize;
 
 const CALC_PROP_KEYS: [&str; 6] = [
     "program",
@@ -56,7 +57,7 @@ fn chem_usage() -> &'static str {
        ferric chem --build-hose | build-hose\n\
          --in <nmrshiftdb2.sd> --out <table.onmr> [--min-sphere 0..6] [--min-count <u16>] [--limit <n>]\n\
        ferric chem --eval | eval\n\
-         --in <exp.sd> [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--limit <n>]\n"
+         --in <exp.sd> [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--per-atom-out <path.tsv|path.jsonl>] [--limit <n>]\n"
 }
 
 pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
@@ -65,10 +66,14 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
+    let mut explicit_info = false;
     let mut build_hose = false;
     let mut eval_mode = false;
     let slice = match args.first().map(String::as_str) {
-        Some("info") => &args[1..],
+        Some("info") => {
+            explicit_info = true;
+            &args[1..]
+        }
         Some("build-hose") => {
             build_hose = true;
             &args[1..]
@@ -86,14 +91,20 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
     let mut peptide_in: Option<String> = None;
     let mut input_file: Option<PathBuf> = None;
     let mut out_file: Option<PathBuf> = None;
+    let mut per_atom_out: Option<PathBuf> = None;
     let mut solvent = "CDCl3".to_string();
+    let mut solvent_explicit = false;
     let mut mhz = 400.0f64;
+    let mut mhz_explicit = false;
     let mut predictor_mode = NmrPredictorMode::Ensemble;
+    let mut predictor_explicit = false;
     let mut details = false;
     let mut hose_table_path: Option<PathBuf> = None;
     let mut gnn_weights_path: Option<PathBuf> = None;
     let mut min_sphere = 0usize;
+    let mut min_sphere_explicit = false;
     let mut min_count = 1u16;
+    let mut min_count_explicit = false;
     let mut limit: Option<usize> = None;
 
     let mut i = 0;
@@ -150,20 +161,36 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
                         .ok_or_else(|| "missing path for --out".to_string())?,
                 ));
             }
+            "--per-atom-out" => {
+                i += 1;
+                per_atom_out =
+                    Some(PathBuf::from(slice.get(i).ok_or_else(|| {
+                        "missing path for --per-atom-out".to_string()
+                    })?));
+            }
             "--solvent" => {
                 i += 1;
                 solvent = slice
                     .get(i)
                     .ok_or_else(|| "missing value for --solvent".to_string())?
                     .clone();
+                solvent_explicit = true;
             }
             "--mhz" => {
                 i += 1;
-                mhz = slice
+                let raw_mhz = slice
                     .get(i)
-                    .ok_or_else(|| "missing value for --mhz".to_string())?
+                    .ok_or_else(|| "missing value for --mhz".to_string())?;
+                let parsed: f64 = raw_mhz
                     .parse()
-                    .map_err(|e| format!("invalid --mhz: {e}"))?;
+                    .map_err(|e| format!("invalid --mhz {raw_mhz:?}: {e}"))?;
+                if !parsed.is_finite() || !(10.0..=2000.0).contains(&parsed) {
+                    return Err(format!(
+                        "invalid --mhz {raw_mhz:?}: expected finite 1H frequency in 10.0..=2000.0 MHz"
+                    ));
+                }
+                mhz = parsed;
+                mhz_explicit = true;
             }
             "--predictor" => {
                 i += 1;
@@ -171,6 +198,7 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
                     .get(i)
                     .ok_or_else(|| "missing value for --predictor".to_string())?;
                 predictor_mode = parse_predictor_mode(raw)?;
+                predictor_explicit = true;
             }
             "--details" => {
                 details = true;
@@ -206,6 +234,7 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
                     return Err(format!("--min-sphere {val} out of range 0..=6"));
                 }
                 min_sphere = val;
+                min_sphere_explicit = true;
             }
             "--min-count" => {
                 i += 1;
@@ -218,6 +247,7 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
                     return Err("--min-count must be >= 1".to_string());
                 }
                 min_count = val;
+                min_count_explicit = true;
             }
             "--limit" => {
                 i += 1;
@@ -236,11 +266,54 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    if explicit_info && (build_hose || eval_mode) {
+        return Err("'info' cannot be combined with --build-hose or --eval".to_string());
+    }
     if build_hose && eval_mode {
         return Err("--build-hose and --eval cannot be combined in one invocation".to_string());
     }
 
     if build_hose {
+        let mut rejected = Vec::new();
+        if smiles_in.is_some() {
+            rejected.push("--smiles");
+        }
+        if name_in.is_some() {
+            rejected.push("--name");
+        }
+        if inchi_in.is_some() {
+            rejected.push("--inchi");
+        }
+        if peptide_in.is_some() {
+            rejected.push("--peptide");
+        }
+        if solvent_explicit {
+            rejected.push("--solvent");
+        }
+        if mhz_explicit {
+            rejected.push("--mhz");
+        }
+        if predictor_explicit {
+            rejected.push("--predictor");
+        }
+        if details {
+            rejected.push("--details");
+        }
+        if hose_table_path.is_some() {
+            rejected.push("--hose-table");
+        }
+        if gnn_weights_path.is_some() {
+            rejected.push("--gnn-weights");
+        }
+        if per_atom_out.is_some() {
+            rejected.push("--per-atom-out");
+        }
+        if !rejected.is_empty() {
+            return Err(format!(
+                "--build-hose does not accept incompatible flag(s): {}",
+                rejected.join(", ")
+            ));
+        }
         let sdf_path =
             input_file.ok_or_else(|| "--build-hose requires --in <nmrshiftdb2.sd>".to_string())?;
         let out_path =
@@ -258,6 +331,43 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
     };
 
     if eval_mode {
+        let mut rejected = Vec::new();
+        if smiles_in.is_some() {
+            rejected.push("--smiles");
+        }
+        if name_in.is_some() {
+            rejected.push("--name");
+        }
+        if inchi_in.is_some() {
+            rejected.push("--inchi");
+        }
+        if peptide_in.is_some() {
+            rejected.push("--peptide");
+        }
+        if out_file.is_some() {
+            rejected.push("--out");
+        }
+        if solvent_explicit {
+            rejected.push("--solvent");
+        }
+        if mhz_explicit {
+            rejected.push("--mhz");
+        }
+        if details {
+            rejected.push("--details");
+        }
+        if min_sphere_explicit {
+            rejected.push("--min-sphere");
+        }
+        if min_count_explicit {
+            rejected.push("--min-count");
+        }
+        if !rejected.is_empty() {
+            return Err(format!(
+                "--eval does not accept incompatible flag(s): {}",
+                rejected.join(", ")
+            ));
+        }
         let sdf_path =
             input_file.ok_or_else(|| "--eval requires --in <experimental.sd>".to_string())?;
         let opts = NmrPredictOptions {
@@ -265,7 +375,41 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
             custom_hose: custom_hose.as_ref(),
             custom_gnn: custom_gnn.as_ref(),
         };
-        return run_eval_sdf(&sdf_path, &opts, limit);
+        return run_eval_sdf(&sdf_path, &opts, limit, per_atom_out.as_deref());
+    }
+
+    {
+        let mut rejected = Vec::new();
+        if min_sphere_explicit {
+            rejected.push("--min-sphere");
+        }
+        if min_count_explicit {
+            rejected.push("--min-count");
+        }
+        if limit.is_some() {
+            rejected.push("--limit");
+        }
+        if per_atom_out.is_some() {
+            rejected.push("--per-atom-out");
+        }
+        if !rejected.is_empty() {
+            return Err(format!(
+                "incompatible flag(s) for structure/NMR report mode: {}",
+                rejected.join(", ")
+            ));
+        }
+    }
+
+    let structure_inputs = usize::from(smiles_in.is_some())
+        + usize::from(name_in.is_some())
+        + usize::from(inchi_in.is_some())
+        + usize::from(peptide_in.is_some())
+        + usize::from(input_file.is_some());
+    if structure_inputs > 1 {
+        return Err(
+            "specify only one structure input among --smiles, --name, --inchi, --peptide, or --input"
+                .to_string(),
+        );
     }
 
     let mut doc_opt: Option<ChemDocument> = None;
@@ -377,8 +521,22 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
     let h1 = predict_nmr_with_options(&amol, NmrNucleus::H1, Some(&solvent), &pred_opts);
     let c13 = predict_nmr_with_options(&amol, NmrNucleus::C13, Some(&solvent), &pred_opts);
 
+    let (h1_fb, h1_fb_labels) = collect_fallback_signals(&h1, predictor_mode);
+    let (c13_fb, c13_fb_labels) = collect_fallback_signals(&c13, predictor_mode);
+
     println!("=== Octet Chemical Structure & 1D NMR Report ===");
-    println!("Predictor:        {}", predictor_mode.as_str());
+    if h1_fb > 0 || c13_fb > 0 {
+        println!(
+            "Predictor:        {} [fallback: additivity on {}/{} 1H, {}/{} 13C signals]",
+            predictor_mode.as_str(),
+            h1_fb,
+            h1.signals.len(),
+            c13_fb,
+            c13.signals.len()
+        );
+    } else {
+        println!("Predictor:        {}", predictor_mode.as_str());
+    }
     println!("IUPAC Name:       {pin}");
     println!("Canonical SMILES: {can_smi}");
     println!("InChI:            {inchi}");
@@ -410,12 +568,44 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
         }
     }
     println!("\n{}", h1.acs_text(mhz));
+    if h1_fb > 0 {
+        println!(
+            "  [fallback: additivity] {}/{} 1H signal(s) not covered by {}: {}",
+            h1_fb,
+            h1.signals.len(),
+            predictor_mode.as_str(),
+            h1_fb_labels.join(", ")
+        );
+    }
     println!("{}", c13.acs_text(mhz));
+    if c13_fb > 0 {
+        println!(
+            "  [fallback: additivity] {}/{} 13C signal(s) not covered by {}: {}",
+            c13_fb,
+            c13.signals.len(),
+            predictor_mode.as_str(),
+            c13_fb_labels.join(", ")
+        );
+    }
 
     if details {
         println!("\n--- 1H NMR Details (Source / Sphere / SD_ppm / Quality) ---");
+        if h1_fb > 0 {
+            println!(
+                "Note: {}/{} 1H signal(s) fell back to additivity ([fallback: additivity]).",
+                h1_fb,
+                h1.signals.len()
+            );
+        }
         println!("{}", h1.details_tsv());
         println!("\n--- 13C NMR Details (Source / Sphere / SD_ppm / Quality) ---");
+        if c13_fb > 0 {
+            println!(
+                "Note: {}/{} 13C signal(s) fell back to additivity ([fallback: additivity]).",
+                c13_fb,
+                c13.signals.len()
+            );
+        }
         println!("{}", c13.details_tsv());
     }
 
@@ -533,6 +723,40 @@ fn load_gnn_weights(path: &Path) -> Result<NmrGnnEnsemble, String> {
 // ONMR v2 HOSE Table Builder (--build-hose) & Experimental SDF Eval (--eval)
 // ============================================================================
 
+fn is_strict_engine_match(mode: NmrPredictorMode, source: ShiftSource) -> bool {
+    match mode {
+        NmrPredictorMode::HoseOnly => source == ShiftSource::Hose,
+        NmrPredictorMode::GnnOnly => source == ShiftSource::Gnn,
+        NmrPredictorMode::Additivity => source == ShiftSource::Additivity,
+        NmrPredictorMode::Ensemble => !matches!(source, ShiftSource::Additivity),
+    }
+}
+
+fn collect_fallback_signals(pred: &NmrPrediction, mode: NmrPredictorMode) -> (usize, Vec<String>) {
+    let mut labels = Vec::new();
+    for sig in &pred.signals {
+        if !is_strict_engine_match(mode, sig.source) {
+            let lbl = if pred.nucleus == NmrNucleus::C13 {
+                format!(
+                    "{} ({:.1} ppm, {})",
+                    sig.group_label,
+                    sig.shift_ppm,
+                    sig.source.as_str()
+                )
+            } else {
+                format!(
+                    "{} ({:.2} ppm, {})",
+                    sig.group_label,
+                    sig.shift_ppm,
+                    sig.source.as_str()
+                )
+            };
+            labels.push(lbl);
+        }
+    }
+    (labels.len(), labels)
+}
+
 #[derive(Default)]
 struct SdfAuditStats {
     total_sdf_records: usize,
@@ -545,35 +769,38 @@ struct SdfAuditStats {
     spectra_total_seen: usize,
     spectra_rejected_calculated: usize,
     spectra_rejected_no_assigned_shifts: usize,
+    accepted_spectra: usize,
     accepted_records: usize,
 }
 
 #[derive(Default)]
 struct HoseAccum {
-    sum: f64,
-    sum_sq: f64,
+    mean: f64,
+    m2: f64,
     count: u32,
 }
 
 impl HoseAccum {
     fn add(&mut self, shift: f64) {
-        self.sum += shift;
-        self.sum_sq += shift * shift;
         self.count = self.count.saturating_add(1);
+        let delta = shift - self.mean;
+        self.mean += delta / (self.count as f64);
+        let delta2 = shift - self.mean;
+        self.m2 += delta * delta2;
     }
 
     fn into_entry(self, default_sd: f64) -> Option<(i16, u16, u16)> {
         if self.count == 0 {
             return None;
         }
-        let n = self.count as f64;
-        let mean = self.sum / n;
+        let mean = self.mean;
         let mean_centi = (mean * 100.0).round();
         if mean_centi < i16::MIN as f64 || mean_centi > i16::MAX as f64 {
             return None;
         }
         let sd = if self.count >= 2 {
-            let var = ((self.sum_sq / n) - mean * mean).max(0.0);
+            // Sample variance with Bessel correction (n - 1).
+            let var = (self.m2 / ((self.count - 1) as f64)).max(0.0);
             var.sqrt().max(0.05)
         } else {
             default_sd
@@ -615,6 +842,8 @@ fn finalize_onmr_table(
 }
 
 struct ExperimentalSpectrumRecord {
+    mol_id: String,
+    inchikey: String,
     analyt: AnalytMol,
     features: NmrGraphFeatures,
     solvent_idx: usize,
@@ -727,10 +956,11 @@ fn run_build_hose(
         .map_err(|e| format!("failed to write {}: {e}", out_onmr.display()))?;
 
     println!(
-        "Built ONMR v2 HOSE table ({} bytes, min_sphere={}, min_count={}) from {} experimental spectra ({} SDF records, {} calculated rejected) -> {}\n  Entries: c13={}, h1={}, solvent_c13={}, solvent_h1={}",
+        "Built ONMR v2 HOSE table ({} bytes, min_sphere={}, min_count={}) from {} experimental spectra ({} solvent groups, {} SDF records, {} calculated rejected) -> {}\n  Entries: c13={}, h1={}, solvent_c13={}, solvent_h1={}",
         bytes.len(),
         min_sphere,
         min_count,
+        stats.accepted_spectra,
         stats.accepted_records,
         stats.total_sdf_records,
         stats.spectra_rejected_calculated,
@@ -799,16 +1029,195 @@ impl EvalBucket {
     }
 }
 
+#[derive(Default)]
+struct EvalSubsetStats {
+    strict: EvalBucket,
+    full: EvalBucket,
+    n_ensemble: usize,
+    n_gnn: usize,
+    n_hose: usize,
+    n_additivity: usize,
+    n_missing: usize,
+    n_fallback: usize,
+}
+
+impl EvalSubsetStats {
+    fn record(
+        &mut self,
+        mode: NmrPredictorMode,
+        y_true: f64,
+        pred_opt: Option<(f64, f64, ShiftSource)>,
+    ) -> bool {
+        match pred_opt {
+            Some((y_pred, sd, src)) if y_true.is_finite() && y_pred.is_finite() => {
+                match src {
+                    ShiftSource::Ensemble => self.n_ensemble += 1,
+                    ShiftSource::Gnn => self.n_gnn += 1,
+                    ShiftSource::Hose => self.n_hose += 1,
+                    ShiftSource::Additivity => self.n_additivity += 1,
+                }
+                let is_strict = is_strict_engine_match(mode, src);
+                if !is_strict {
+                    self.n_fallback += 1;
+                }
+                self.full.record_target(y_true, Some((y_pred, sd)));
+                self.strict
+                    .record_target(y_true, is_strict.then_some((y_pred, sd)));
+                is_strict
+            }
+            _ => {
+                self.n_missing += 1;
+                self.full.record_target(y_true, None);
+                self.strict.record_target(y_true, None);
+                false
+            }
+        }
+    }
+
+    fn format_sources_line(&self, label: &str) -> String {
+        let tot = self.strict.n_total.max(1) as f64;
+        format!(
+            "Sources {:<8} total={}, ensemble={} ({:.2}%), gnn={} ({:.2}%), hose={} ({:.2}%), additivity={} ({:.2}%), missing={}, fallback={} ({:.2}%)",
+            format!("{label}:"),
+            self.strict.n_total,
+            self.n_ensemble,
+            100.0 * (self.n_ensemble as f64) / tot,
+            self.n_gnn,
+            100.0 * (self.n_gnn as f64) / tot,
+            self.n_hose,
+            100.0 * (self.n_hose as f64) / tot,
+            self.n_additivity,
+            100.0 * (self.n_additivity as f64) / tot,
+            self.n_missing,
+            self.n_fallback,
+            100.0 * (self.n_fallback as f64) / tot,
+        )
+    }
+}
+
+#[derive(Serialize)]
+struct PerAtomEvalRecord<'a> {
+    mol_id: &'a str,
+    inchikey: &'a str,
+    atom_idx: usize,
+    heavy_idx: usize,
+    nucleus: &'a str,
+    elem: &'a str,
+    h_class: &'a str,
+    true_ppm: f64,
+    pred_ppm: Option<f64>,
+    sd_ppm: Option<f64>,
+    source: &'a str,
+    covered: bool,
+    solvent: &'a str,
+}
+
+enum PerAtomFormat {
+    Tsv,
+    Jsonl,
+}
+
+struct PerAtomWriter {
+    writer: BufWriter<File>,
+    format: PerAtomFormat,
+    rows_written: usize,
+}
+
+impl PerAtomWriter {
+    fn create(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+            }
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let format = if ext == "jsonl" || ext == "ndjson" {
+            PerAtomFormat::Jsonl
+        } else {
+            PerAtomFormat::Tsv
+        };
+        let file = File::create(path)
+            .map_err(|e| format!("failed to create --per-atom-out {}: {e}", path.display()))?;
+        let mut writer = BufWriter::new(file);
+        if matches!(format, PerAtomFormat::Tsv) {
+            writer
+                .write_all(
+                    b"mol_id\tinchikey\tatom_idx\theavy_idx\tnucleus\telem\th_class\ttrue_ppm\tpred_ppm\tsd_ppm\tsource\tcovered\tsolvent\n",
+                )
+                .map_err(|e| format!("write per-atom header failed: {e}"))?;
+        }
+        Ok(Self {
+            writer,
+            format,
+            rows_written: 0,
+        })
+    }
+
+    fn write_row(&mut self, rec: &PerAtomEvalRecord<'_>) -> Result<(), String> {
+        match self.format {
+            PerAtomFormat::Jsonl => {
+                serde_json::to_writer(&mut self.writer, rec)
+                    .map_err(|e| format!("write per-atom JSONL failed: {e}"))?;
+                self.writer
+                    .write_all(b"\n")
+                    .map_err(|e| format!("write per-atom JSONL newline failed: {e}"))?;
+            }
+            PerAtomFormat::Tsv => {
+                let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+                let pred_str = rec.pred_ppm.map(|v| format!("{v:.6}")).unwrap_or_default();
+                let sd_str = rec.sd_ppm.map(|v| format!("{v:.6}")).unwrap_or_default();
+                writeln!(
+                    self.writer,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}\t{}\t{}\t{}",
+                    clean(rec.mol_id),
+                    clean(rec.inchikey),
+                    rec.atom_idx,
+                    rec.heavy_idx,
+                    rec.nucleus,
+                    rec.elem,
+                    rec.h_class,
+                    rec.true_ppm,
+                    pred_str,
+                    sd_str,
+                    rec.source,
+                    rec.covered,
+                    clean(rec.solvent)
+                )
+                .map_err(|e| format!("write per-atom TSV failed: {e}"))?;
+            }
+        }
+        self.rows_written += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<usize, String> {
+        self.writer
+            .flush()
+            .map_err(|e| format!("flush --per-atom-out failed: {e}"))?;
+        Ok(self.rows_written)
+    }
+}
+
 fn run_eval_sdf(
     sdf_path: &Path,
     opts: &NmrPredictOptions<'_>,
     limit: Option<usize>,
+    per_atom_out: Option<&Path>,
 ) -> Result<(), String> {
     let mut stats = SdfAuditStats::default();
-    let mut b_c13 = EvalBucket::default();
-    let mut b_all_1h = EvalBucket::default();
-    let mut b_ch_1h = EvalBucket::default();
-    let mut b_xh_1h = EvalBucket::default();
+    let mut s_c13 = EvalSubsetStats::default();
+    let mut s_all_1h = EvalSubsetStats::default();
+    let mut s_ch_1h = EvalSubsetStats::default();
+    let mut s_xh_1h = EvalSubsetStats::default();
+    let mut atom_writer = match per_atom_out {
+        Some(p) => Some(PerAtomWriter::create(p)?),
+        None => None,
+    };
 
     process_sdf_stream(sdf_path, limit, &mut stats, |rec, st| {
         st.accepted_records += 1;
@@ -816,34 +1225,80 @@ fn run_eval_sdf(
 
         if !rec.c13_targets.is_empty() {
             let pred_c = predict_nmr_with_options(&rec.analyt, NmrNucleus::C13, solv_opt, opts);
-            let mut atom_map: HashMap<usize, (f64, f64)> = HashMap::new();
+            let mut atom_map: HashMap<usize, (f64, f64, ShiftSource)> = HashMap::new();
             for sig in &pred_c.signals {
                 for &ai in &sig.atoms {
-                    atom_map.insert(ai, (sig.shift_ppm, sig.sd_ppm));
+                    atom_map.insert(ai, (sig.shift_ppm, sig.sd_ppm, sig.source));
                 }
             }
             for &(hi, y_true) in &rec.c13_targets {
                 let orig = rec.features.from_mol[hi];
-                b_c13.record_target(y_true, atom_map.get(&orig).copied());
+                let pred = atom_map.get(&orig).copied();
+                let covered = s_c13.record(opts.mode, y_true, pred);
+                if let Some(w) = atom_writer.as_mut() {
+                    let (pred_ppm, sd_ppm, source) = match pred {
+                        Some((p, sd, src)) if p.is_finite() => (Some(p), Some(sd), src.as_str()),
+                        _ => (None, None, "missing"),
+                    };
+                    w.write_row(&PerAtomEvalRecord {
+                        mol_id: &rec.mol_id,
+                        inchikey: &rec.inchikey,
+                        atom_idx: orig,
+                        heavy_idx: hi,
+                        nucleus: "13C",
+                        elem: &rec.features.heavy_elements[hi],
+                        h_class: "C",
+                        true_ppm: y_true,
+                        pred_ppm,
+                        sd_ppm,
+                        source,
+                        covered,
+                        solvent: rec.solvent_name,
+                    })?;
+                }
             }
         }
 
         if !rec.h1_targets.is_empty() {
             let pred_h = predict_nmr_with_options(&rec.analyt, NmrNucleus::H1, solv_opt, opts);
-            let mut atom_map: HashMap<usize, (f64, f64)> = HashMap::new();
+            let mut atom_map: HashMap<usize, (f64, f64, ShiftSource)> = HashMap::new();
             for sig in &pred_h.signals {
                 for &ai in &sig.atoms {
-                    atom_map.insert(ai, (sig.shift_ppm, sig.sd_ppm));
+                    atom_map.insert(ai, (sig.shift_ppm, sig.sd_ppm, sig.source));
                 }
             }
             for &(hi, y_true) in &rec.h1_targets {
                 let orig = rec.features.from_mol[hi];
                 let pred = atom_map.get(&orig).copied();
-                b_all_1h.record_target(y_true, pred);
-                if rec.features.heavy_elements[hi] == "C" {
-                    b_ch_1h.record_target(y_true, pred);
+                let covered = s_all_1h.record(opts.mode, y_true, pred);
+                let elem = rec.features.heavy_elements[hi].as_str();
+                let h_class = if elem == "C" {
+                    s_ch_1h.record(opts.mode, y_true, pred);
+                    "C-H"
                 } else {
-                    b_xh_1h.record_target(y_true, pred);
+                    s_xh_1h.record(opts.mode, y_true, pred);
+                    "X-H"
+                };
+                if let Some(w) = atom_writer.as_mut() {
+                    let (pred_ppm, sd_ppm, source) = match pred {
+                        Some((p, sd, src)) if p.is_finite() => (Some(p), Some(sd), src.as_str()),
+                        _ => (None, None, "missing"),
+                    };
+                    w.write_row(&PerAtomEvalRecord {
+                        mol_id: &rec.mol_id,
+                        inchikey: &rec.inchikey,
+                        atom_idx: orig,
+                        heavy_idx: hi,
+                        nucleus: "1H",
+                        elem,
+                        h_class,
+                        true_ppm: y_true,
+                        pred_ppm,
+                        sd_ppm,
+                        source,
+                        covered,
+                        solvent: rec.solvent_name,
+                    })?;
                 }
             }
         }
@@ -856,7 +1311,7 @@ fn run_eval_sdf(
             sdf_path.display()
         ));
     }
-    if stats.accepted_records == 0 || (b_c13.n_total == 0 && b_all_1h.n_total == 0) {
+    if stats.accepted_records == 0 || (s_c13.strict.n_total == 0 && s_all_1h.strict.n_total == 0) {
         return Err(format!(
             "No valid experimental NMR targets evaluated in {} (sdf_records={}, parse_err={}, rejected_calc={}, no_shifts={})",
             sdf_path.display(),
@@ -867,27 +1322,57 @@ fn run_eval_sdf(
         ));
     }
 
+    let written_rows = match atom_writer {
+        Some(w) => Some(w.finish()?),
+        None => None,
+    };
+
     println!(
         "=== FERRIC Experimental SDF Evaluation ({}) ===",
         opts.mode.as_str()
     );
     println!("Input SDF:        {}", sdf_path.display());
     println!(
-        "Audit:            sdf_records={}, accepted_spectra={}, parse_err={}, rejected_calculated={}, no_shifts={}",
+        "Audit:            sdf_records={}, solvent_groups={}, accepted_spectra={}, parse_err={}, rejected_calculated={}, no_shifts={}",
         stats.total_sdf_records,
         stats.accepted_records,
+        stats.accepted_spectra,
         stats.parse_errors,
         stats.spectra_rejected_calculated,
         stats.spectra_rejected_no_assigned_shifts
     );
     println!(
+        "--- Strict Covered Metrics (requested predictor: {}) ---",
+        opts.mode.as_str()
+    );
+    println!(
         "{:<10} {:>15} {:>8} {:>8} {:>8} {:>7} {:>7}",
         "Subset", "Covered/Total", "MAE", "RMSE", "MedAE", "1σ", "2σ"
     );
-    println!("{}", b_c13.format_row("13C"));
-    println!("{}", b_all_1h.format_row("ALL_1H"));
-    println!("{}", b_ch_1h.format_row("1H C-H"));
-    println!("{}", b_xh_1h.format_row("1H X-H"));
+    println!("{}", s_c13.strict.format_row("13C"));
+    println!("{}", s_all_1h.strict.format_row("ALL_1H"));
+    println!("{}", s_ch_1h.strict.format_row("1H C-H"));
+    println!("{}", s_xh_1h.strict.format_row("1H X-H"));
+
+    println!("{}", s_c13.format_sources_line("13C"));
+    println!("{}", s_all_1h.format_sources_line("ALL_1H"));
+
+    let any_fallbacks = s_c13.n_fallback > 0 || s_all_1h.n_fallback > 0;
+    if any_fallbacks {
+        println!("--- Full-Set Metrics (including fallback predictions) ---");
+        println!(
+            "{:<10} {:>15} {:>8} {:>8} {:>8} {:>7} {:>7}",
+            "Subset", "Covered/Total", "MAE", "RMSE", "MedAE", "1σ", "2σ"
+        );
+        println!("{}", s_c13.full.format_row("13C"));
+        println!("{}", s_all_1h.full.format_row("ALL_1H"));
+        println!("{}", s_ch_1h.full.format_row("1H C-H"));
+        println!("{}", s_xh_1h.full.format_row("1H X-H"));
+    }
+
+    if let (Some(p), Some(n)) = (per_atom_out, written_rows) {
+        println!("Per-atom export:  {} ({n} rows)", p.display());
+    }
     Ok(())
 }
 
@@ -904,14 +1389,15 @@ where
         File::open(sdf_path).map_err(|e| format!("failed to open {}: {e}", sdf_path.display()))?;
     let mut reader = BufReader::new(file);
     let mut raw_block = String::new();
-    let mut line = String::new();
+    let mut buf: Vec<u8> = Vec::new();
 
     loop {
-        line.clear();
+        buf.clear();
         let n_read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("SDF read_line failed: {e}"))?;
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("SDF read_until failed: {e}"))?;
         let at_eof = n_read == 0;
+        let line = String::from_utf8_lossy(&buf);
         let is_delim = !at_eof && line.trim() == "$$$$";
 
         if is_delim || at_eof {
@@ -1016,6 +1502,18 @@ fn parse_indexed_property(raw: &str) -> (Option<String>, BTreeMap<usize, String>
     (None, map)
 }
 
+fn extract_sdf_inchikey(rec: &SdfRecord) -> String {
+    for key in ["INChI key", "InChIKey", "INCHIKEY", "InChI key"] {
+        if let Some(val) = rec.properties.get(key) {
+            let trimmed = val.trim();
+            if trimmed.len() >= 14 && trimmed[..14].bytes().all(|b| b.is_ascii_uppercase()) {
+                return trimmed.to_ascii_uppercase();
+            }
+        }
+    }
+    write_inchikey(&rec.molecule)
+}
+
 fn process_single_sdf_record(
     rec: &SdfRecord,
     stats: &mut SdfAuditStats,
@@ -1077,19 +1575,22 @@ fn process_single_sdf_record(
     let mut all_calc = false;
     let mut calc_spec_indices: HashSet<usize> = HashSet::new();
     for (k, v) in &rec.properties {
-        let base_key = k
-            .trim()
-            .trim_end_matches(|c: char| c.is_ascii_digit() || c.is_ascii_whitespace())
-            .to_ascii_lowercase();
+        let kt = k.trim();
+        let prefix = kt.trim_end_matches(|c: char| c.is_ascii_digit() || c.is_ascii_whitespace());
+        let base_key = prefix.to_ascii_lowercase();
         if CALC_PROP_KEYS.contains(&base_key.as_str()) {
+            let suffix = kt[prefix.len()..].trim();
+            let key_spec_idx = suffix.parse::<usize>().ok();
             let (unindexed, indexed) = parse_indexed_property(v);
-            if indexed.is_empty() {
-                if unindexed.is_some() {
-                    all_calc = true;
-                }
-            } else {
+            if !indexed.is_empty() {
                 for &spec_idx in indexed.keys() {
                     calc_spec_indices.insert(spec_idx);
+                }
+            } else if unindexed.is_some() {
+                if let Some(si) = key_spec_idx {
+                    calc_spec_indices.insert(si);
+                } else {
+                    all_calc = true;
                 }
             }
         }
@@ -1178,6 +1679,7 @@ fn process_single_sdf_record(
             stats.spectra_rejected_no_assigned_shifts += 1;
             continue;
         }
+        stats.accepted_spectra += 1;
 
         let bucket = by_solvent.entry(solv_idx).or_insert_with(|| SolvBucket {
             c13_accum: BTreeMap::new(),
@@ -1194,6 +1696,25 @@ fn process_single_sdf_record(
             }
         }
     }
+
+    if by_solvent.is_empty() {
+        return Vec::new();
+    }
+
+    let mol_id = rec
+        .properties
+        .get("nmrshiftdb2 ID")
+        .or_else(|| rec.properties.get("ID"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if mol_raw.name.trim().is_empty() {
+                format!("rec_{}", stats.total_sdf_records)
+            } else {
+                mol_raw.name.trim().to_string()
+            }
+        });
+    let inchikey = extract_sdf_inchikey(rec);
 
     let mut out = Vec::with_capacity(by_solvent.len());
     for (solv_idx, bucket) in by_solvent {
@@ -1214,6 +1735,8 @@ fn process_single_sdf_record(
         }
 
         out.push(ExperimentalSpectrumRecord {
+            mol_id: mol_id.clone(),
+            inchikey: inchikey.clone(),
             analyt: analyt.clone(),
             features: features_base.clone(),
             solvent_idx: solv_idx,

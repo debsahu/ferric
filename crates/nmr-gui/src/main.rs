@@ -1389,7 +1389,16 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
         scene: &RenderScene,
         freq_mhz: f64,
     ) -> Option<(Vec<SpectrumSignal1D>, Vec<SpectrumSignal1D>)> {
-        let (h1, c13) = self.predict_nmr_1h_13c_with_meta(scene, freq_mhz, Some("CDCl3"))?;
+        self.predict_nmr_1h_13c_in_solvent(scene, freq_mhz, None)
+    }
+
+    fn predict_nmr_1h_13c_in_solvent(
+        &self,
+        scene: &RenderScene,
+        freq_mhz: f64,
+        solvent: Option<&str>,
+    ) -> Option<(Vec<SpectrumSignal1D>, Vec<SpectrumSignal1D>)> {
+        let (h1, c13) = self.predict_nmr_1h_13c_with_meta(scene, freq_mhz, solvent)?;
         Some((
             h1.into_iter().map(|(s, _)| s).collect(),
             c13.into_iter().map(|(s, _)| s).collect(),
@@ -1416,10 +1425,11 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
         };
         let amol = AnalytMol::from(&mol);
 
-        let solv_opt = solvent
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(Some("CDCl3"));
+        let solv_opt = solvent.map(str::trim).filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("unreported")
+                && !s.eq_ignore_ascii_case("none")
+        });
         let pred_h = predict_nmr(&amol, NmrNucleus::H1, solv_opt, None);
         let pred_c = predict_nmr(&amol, NmrNucleus::C13, solv_opt, None);
 
@@ -1500,6 +1510,16 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
         style: &DocumentStyle,
         format: IoFormat,
     ) -> Option<Result<String, String>> {
+        self.export_custom_with_solvent(scene, style, format, None)
+    }
+
+    fn export_custom_with_solvent(
+        &self,
+        scene: &RenderScene,
+        style: &DocumentStyle,
+        format: IoFormat,
+        solvent: Option<&str>,
+    ) -> Option<Result<String, String>> {
         match format {
             IoFormat::Cdxml => {
                 let doc = ChemDocument::from(scene);
@@ -1564,7 +1584,12 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
                 let mut mol = Molecule::from(scene);
                 let _ = expand_abbreviations(&mut mol);
                 let amol = AnalytMol::from(&mol);
-                let pred = predict_nmr(&amol, NmrNucleus::H1, Some("CDCl3"), None);
+                let solv_opt = solvent.map(str::trim).filter(|s| {
+                    !s.is_empty()
+                        && !s.eq_ignore_ascii_case("unreported")
+                        && !s.eq_ignore_ascii_case("none")
+                });
+                let pred = predict_nmr(&amol, NmrNucleus::H1, solv_opt, None);
                 let spec = synthesize_1d_nmr(&pred, &Synthesize1dOptions::default());
                 Some(Ok(write_jcamp_nmr(&spec, JcampCompression::Affn)))
             }
@@ -20009,21 +20034,17 @@ impl NmrWorkbenchApp {
             .filter(|f| f.is_finite() && *f > 0.0)
             .unwrap_or(600.0);
 
-        let solv_opt = self
-            .stack1d_panel
-            .traces
-            .get(self.stack1d_panel.ref_trace_idx)
-            .and_then(|tr| tr.raw_spec.as_ref())
-            .and_then(|att| att.0.solvent.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let s = self.stack1d_panel.solvent_choice.trim();
-                (!s.is_empty()).then_some(s)
-            });
+        let solv_owned = if self.stack1d_panel.prediction_solvent_override.is_some() {
+            self.stack1d_panel.effective_prediction_solvent()
+        } else {
+            self.stack1d_panel
+                .effective_prediction_solvent()
+                .or_else(|| self.octet_app.prediction_solvent_opt().map(str::to_string))
+        };
+        let solv_opt = solv_owned.as_deref();
         let pred_res = if smiles.trim().is_empty() {
             self.octet_app
-                .predict_1d_from_current_scene(is_13c, proton_mhz)
+                .predict_1d_from_current_scene_with_solvent(is_13c, proton_mhz, solv_opt)
         } else {
             octet_canvas::predict_1d_from_smiles_standalone_with_solvent(
                 &smiles, is_13c, proton_mhz, solv_opt,
@@ -20368,8 +20389,9 @@ impl NmrWorkbenchApp {
             } else {
                 nmr_core::nmr1d::Experiment1DKind::Proton1D
             };
-            let spec =
+            let mut spec =
                 nmr_core::nmr1d::Spectrum1D::new(label.clone(), kind, axis, intensities, None);
+            spec.solvent = self.octet_app.prediction_solvent_opt().map(str::to_string);
             self.prepare_workbook_for_user_append();
             self.stack1d_panel.load_user_spectra(vec![spec]);
             self.activate_1d_studio_mode();
@@ -27138,5 +27160,54 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             .cached_13c_meta
             .iter()
             .any(|m| m.source == "ensemble" || m.source == "gnn"));
+    }
+
+    #[test]
+    fn p1_9_blank_smiles_1d_bridge_and_jcamp_export_propagate_solvent() {
+        use super::octet_canvas::{IoFormat, OctetBackendAdapter};
+        use super::CoreOctetBackendAdapter;
+        use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
+        use nmr_core::spectrum::AxisPpm;
+
+        let mut app = super::NmrWorkbenchApp::default();
+        let sc = CoreOctetBackendAdapter
+            .name_or_smiles_to_scene("CCO")
+            .expect("hook")
+            .expect("ethanol");
+        app.octet_app.set_scene(sc);
+
+        // Attach a 1D D2O spectrum in 1D Suite and request blank-SMILES ("Use Octet (1H)") overlay.
+        let axis = AxisPpm::from_bounds("1H", 128, 10.0, 0.0, 500.0);
+        let mut exp_d2o = Spectrum1D::new(
+            "ethanol_d2o",
+            Experiment1DKind::Proton1D,
+            axis,
+            vec![0.0; 128],
+            None,
+        );
+        exp_d2o.solvent = Some("D2O".to_string());
+        app.stack1d_panel.load_user_spectra(vec![exp_d2o]);
+        app.stack1d_panel.pending_predict_1d_request = Some((String::new(), false));
+        app.handle_pending_predict_1d_request();
+
+        let ov = app
+            .stack1d_panel
+            .predicted_overlay_spectrum
+            .as_ref()
+            .expect("overlay populated");
+        assert_eq!(ov.solvent.as_deref(), Some("D2O"));
+        assert!(app.stack1d_panel.predicted_overlay_label.contains("D2O"));
+
+        // JCAMP export honors prediction_solvent instead of always using CDCl3.
+        app.octet_app.set_prediction_solvent("DMSO-d6");
+        app.octet_app.selected_io_format = IoFormat::JcampDx;
+        app.octet_app.refresh_export_buffer();
+        assert!(
+            app.octet_app
+                .io_text_buffer
+                .contains("##.SOLVENT NAME= DMSO-d6"),
+            "JCAMP export should reflect DMSO-d6, got:\n{}",
+            app.octet_app.io_text_buffer
+        );
     }
 }
