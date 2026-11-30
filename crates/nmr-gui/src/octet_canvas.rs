@@ -129,6 +129,33 @@ pub struct StoichiometryRow {
     pub mass_mg: f64,
 }
 
+/// Per-signal calibrated uncertainty and predictor provenance surfaced in the Octet UI
+/// without modifying [`SpectrumSignal1D`]'s fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignalPredictionMeta {
+    pub sd_ppm: f64,
+    pub source: String,
+    pub sphere_level: usize,
+    pub quality: String,
+}
+
+impl Default for SignalPredictionMeta {
+    fn default() -> Self {
+        Self {
+            sd_ppm: 0.0,
+            source: "additivity".to_string(),
+            sphere_level: 0,
+            quality: "medium".to_string(),
+        }
+    }
+}
+
+/// Pair of `(signal, calibrated uncertainty/source metadata)` for `1H` and `13C`.
+pub type PredictedSignalWithMeta = (SpectrumSignal1D, SignalPredictionMeta);
+/// Combined `(1H signals with meta, 13C signals with meta)` prediction output.
+pub type PredictedSignals1h13cWithMeta =
+    (Vec<PredictedSignalWithMeta>, Vec<PredictedSignalWithMeta>);
+
 /// Optional adapter trait allowing `integrator` in `crates/nmr-gui/src/main.rs` to delegate
 /// SMILES/InChI/CDX/CDXML, Clean 2D, IUPAC naming, exact properties, and HOSE NMR prediction
 /// directly to `nmr_core::octet_mol` and `nmr_core::octet_analyt`!
@@ -154,6 +181,20 @@ pub trait OctetBackendAdapter: Send {
         _freq_mhz: f64,
     ) -> Option<(Vec<SpectrumSignal1D>, Vec<SpectrumSignal1D>)> {
         None
+    }
+    fn predict_nmr_1h_13c_with_meta(
+        &self,
+        scene: &RenderScene,
+        freq_mhz: f64,
+        _solvent: Option<&str>,
+    ) -> Option<PredictedSignals1h13cWithMeta> {
+        let (h1, c13) = self.predict_nmr_1h_13c(scene, freq_mhz)?;
+        let wrap = |sigs: Vec<SpectrumSignal1D>| {
+            sigs.into_iter()
+                .map(|s| (s, SignalPredictionMeta::default()))
+                .collect()
+        };
+        Some((wrap(h1), wrap(c13)))
     }
     fn export_custom(
         &self,
@@ -383,6 +424,9 @@ pub struct OctetDrawPanel {
     pub cached_stoich: Vec<StoichiometryRow>,
     pub cached_1h: Vec<SpectrumSignal1D>,
     pub cached_13c: Vec<SpectrumSignal1D>,
+    pub cached_1h_meta: Vec<SignalPredictionMeta>,
+    pub cached_13c_meta: Vec<SignalPredictionMeta>,
+    pub prediction_solvent: String,
     /// Pending predicted 1D spectrum queued by `Send to 1D Suite` for `main.rs` to consume.
     pub pending_send_to_1d: Option<SceneSpectrum1D>,
     /// Collected experimental 1D spectra (`1H` / `13C`) available for overlay, mirror, and auto-assign.
@@ -474,6 +518,9 @@ impl OctetDrawPanel {
             cached_stoich: Vec::new(),
             cached_1h: Vec::new(),
             cached_13c: Vec::new(),
+            cached_1h_meta: Vec::new(),
+            cached_13c_meta: Vec::new(),
+            prediction_solvent: "CDCl3".to_string(),
             pending_send_to_1d: None,
             experimental_spectra: Vec::new(),
             experimental_solvent: None,
@@ -1083,7 +1130,17 @@ impl OctetDrawPanel {
         is_13c: bool,
         proton_mhz: f64,
     ) -> Result<(nmr_core::nmr1d::Spectrum1D, String), String> {
-        predict_1d_from_smiles_standalone(smiles, is_13c, proton_mhz)
+        predict_1d_from_smiles_standalone_with_solvent(smiles, is_13c, proton_mhz, None)
+    }
+
+    /// Solvent-conditioned variant of [`Self::predict_1d_from_smiles_standalone`].
+    pub fn predict_1d_from_smiles_standalone_with_solvent(
+        smiles: &str,
+        is_13c: bool,
+        proton_mhz: f64,
+        solvent: Option<&str>,
+    ) -> Result<(nmr_core::nmr1d::Spectrum1D, String), String> {
+        predict_1d_from_smiles_standalone_with_solvent(smiles, is_13c, proton_mhz, solvent)
     }
 
     /// Run optimal Kuhn-Munkres (Hungarian) 1D experimental-to-structure auto-assignment
@@ -1222,17 +1279,43 @@ impl OctetDrawPanel {
             } else {
                 self.cached_props = compute_builtin_properties(&sub);
             }
-            if let Some((mut h1, mut c13)) = ad.predict_nmr_1h_13c(&sub, self.spectrometer_mhz) {
-                sanitize_predicted_signals(&mut h1, &sub, false);
-                sanitize_predicted_signals(&mut c13, &sub, true);
+            if let Some((mut h1_pairs, mut c13_pairs)) = ad.predict_nmr_1h_13c_with_meta(
+                &sub,
+                self.spectrometer_mhz,
+                Some(&self.prediction_solvent),
+            ) {
+                sanitize_predicted_signals_with_meta(&mut h1_pairs, &sub, false);
+                sanitize_predicted_signals_with_meta(&mut c13_pairs, &sub, true);
+                let (mut h1, h1_meta): (Vec<_>, Vec<_>) = h1_pairs.into_iter().unzip();
+                let (mut c13, c13_meta): (Vec<_>, Vec<_>) = c13_pairs.into_iter().unzip();
                 remap_signal_atoms_to_parent(&mut h1, &parent_map);
                 remap_signal_atoms_to_parent(&mut c13, &parent_map);
                 self.cached_1h = h1;
                 self.cached_13c = c13;
+                self.cached_1h_meta = h1_meta;
+                self.cached_13c_meta = c13_meta;
             } else {
                 let (mut h1, mut c13) = predict_builtin_nmr_1h_13c(&sub);
                 remap_signal_atoms_to_parent(&mut h1, &parent_map);
                 remap_signal_atoms_to_parent(&mut c13, &parent_map);
+                self.cached_1h_meta = vec![
+                    SignalPredictionMeta {
+                        sd_ppm: 0.35,
+                        source: "additivity".to_string(),
+                        sphere_level: 0,
+                        quality: "rough".to_string(),
+                    };
+                    h1.len()
+                ];
+                self.cached_13c_meta = vec![
+                    SignalPredictionMeta {
+                        sd_ppm: 3.5,
+                        source: "additivity".to_string(),
+                        sphere_level: 0,
+                        quality: "rough".to_string(),
+                    };
+                    c13.len()
+                ];
                 self.cached_1h = h1;
                 self.cached_13c = c13;
             }
@@ -1241,6 +1324,24 @@ impl OctetDrawPanel {
             let (mut h1, mut c13) = predict_builtin_nmr_1h_13c(&sub);
             remap_signal_atoms_to_parent(&mut h1, &parent_map);
             remap_signal_atoms_to_parent(&mut c13, &parent_map);
+            self.cached_1h_meta = vec![
+                SignalPredictionMeta {
+                    sd_ppm: 0.35,
+                    source: "additivity".to_string(),
+                    sphere_level: 0,
+                    quality: "rough".to_string(),
+                };
+                h1.len()
+            ];
+            self.cached_13c_meta = vec![
+                SignalPredictionMeta {
+                    sd_ppm: 3.5,
+                    source: "additivity".to_string(),
+                    sphere_level: 0,
+                    quality: "rough".to_string(),
+                };
+                c13.len()
+            ];
             self.cached_1h = h1;
             self.cached_13c = c13;
         }
@@ -3841,13 +3942,33 @@ impl OctetDrawPanel {
                             self.swap_source_group = None;
                         }
                     }
+
+                    let metas_summary = match self.nmr_tab {
+                        NmrViewTab::Proton1H => &self.cached_1h_meta,
+                        NmrViewTab::Carbon13C => &self.cached_13c_meta,
+                    };
+                    if !metas_summary.is_empty() {
+                        let summary_src = summarize_prediction_sources(metas_summary);
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Predictor: {} ({})",
+                                summary_src, self.prediction_solvent
+                            ))
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(100, 116, 139)),
+                        )
+                        .on_hover_text(
+                            "Clean-room GINE Deep Ensemble + Empirical-Bayes HOSE + Additivity predictor with calibrated ±σ (ppm)",
+                        );
+                    }
                 });
 
                 ui.add_space(4.0);
 
-                let signals = match self.nmr_tab {
-                    NmrViewTab::Proton1H => self.cached_1h.clone(),
-                    NmrViewTab::Carbon13C => self.cached_13c.clone(),
+                let (signals, signal_metas) = match self.nmr_tab {
+                    NmrViewTab::Proton1H => (self.cached_1h.clone(), self.cached_1h_meta.clone()),
+                    NmrViewTab::Carbon13C => (self.cached_13c.clone(), self.cached_13c_meta.clone()),
                 };
                 let active_exp = self
                     .selected_experimental_idx
@@ -4090,14 +4211,33 @@ impl OctetDrawPanel {
                         }
 
                         // Predicted signal hover highlight on 2D structure
-                        for sig in &signals {
-                            if (sig.ppm - cur_ppm).abs() < peak_tol {
+                        let mut nearest_pred: Option<(usize, &SpectrumSignal1D, f64)> = None;
+                        for (g_idx, sig) in signals.iter().enumerate() {
+                            let d = (sig.ppm - cur_ppm).abs();
+                            if d < peak_tol {
                                 for &ai in &sig.atom_indices {
                                     self.highlighted_nmr_atoms.insert(ai);
                                 }
                                 if next_hovered_atom.is_none() {
                                     next_hovered_atom = sig.atom_indices.first().copied();
                                 }
+                                if nearest_pred.is_none_or(|(_, _, best_d)| d < best_d) {
+                                    nearest_pred = Some((g_idx, sig, d));
+                                }
+                            }
+                        }
+                        if let Some((g_idx, sig, _)) = nearest_pred {
+                            if let Some(meta) = signal_metas.get(g_idx) {
+                                painter.text(
+                                    egui::pos2(rect.right() - 8.0, top_y + 2.0),
+                                    egui::Align2::RIGHT_TOP,
+                                    format!(
+                                        "δ {:.2} ± {:.2} ppm [{}]",
+                                        sig.ppm, meta.sd_ppm, meta.source
+                                    ),
+                                    egui::FontId::monospace(11.0),
+                                    egui::Color32::from_rgb(56, 189, 248),
+                                );
                             }
                         }
                     }
@@ -4153,6 +4293,7 @@ impl OctetDrawPanel {
                                 .min_col_width(38.0)
                                 .show(ui, |ui| {
                                     ui.label(egui::RichText::new("Pred").size(11.5).strong());
+                                    ui.label(egui::RichText::new("±σ").size(11.5).strong());
                                     if active_assign.is_some() {
                                         ui.label(egui::RichText::new("Exp").size(11.5).strong());
                                     }
@@ -4160,6 +4301,7 @@ impl OctetDrawPanel {
                                     ui.label(egui::RichText::new("J (Hz)").size(11.5).strong());
                                     ui.label(egui::RichText::new("Int.").size(11.5).strong());
                                     ui.label(egui::RichText::new("Group").size(11.5).strong());
+                                    ui.label(egui::RichText::new("Src").size(11.5).strong());
                                     if active_assign.is_some() {
                                         ui.label(
                                             egui::RichText::new("Conf / Edit").size(11.5).strong(),
@@ -4168,6 +4310,10 @@ impl OctetDrawPanel {
                                     ui.end_row();
 
                                     for (g_idx, sig) in signals.iter().enumerate() {
+                                        let meta = signal_metas
+                                            .get(g_idx)
+                                            .cloned()
+                                            .unwrap_or_default();
                                         let asgn_opt = active_assign.as_ref().and_then(|r| {
                                             r.assignments.iter().find(|a| a.group_idx == g_idx)
                                         });
@@ -4182,12 +4328,34 @@ impl OctetDrawPanel {
                                         } else {
                                             ui.visuals().text_color()
                                         };
-                                        let r_shift = ui.label(
-                                            egui::RichText::new(format!("{:.2}", sig.ppm))
-                                                .size(11.5)
-                                                .monospace()
-                                                .color(col),
+                                        let pred_tip = format!(
+                                            "δ {:.2} ± {:.2} ppm | Source: {} (L{}) | Quality: {}",
+                                            sig.ppm,
+                                            meta.sd_ppm,
+                                            meta.source,
+                                            meta.sphere_level,
+                                            meta.quality
                                         );
+                                        let r_shift = ui
+                                            .label(
+                                                egui::RichText::new(format!("{:.2}", sig.ppm))
+                                                    .size(11.5)
+                                                    .monospace()
+                                                    .color(col),
+                                            )
+                                            .on_hover_text(pred_tip.clone());
+                                        let sd_txt = if meta.sd_ppm > 0.0 {
+                                            format!("±{:.2}", meta.sd_ppm)
+                                        } else {
+                                            "-".to_string()
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(sd_txt)
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(egui::Color32::from_rgb(100, 116, 139)),
+                                        )
+                                        .on_hover_text(pred_tip.clone());
                                         if let Some(asgn) = asgn_opt {
                                             let exp_txt = asgn
                                                 .experimental_ppm
@@ -4241,6 +4409,13 @@ impl OctetDrawPanel {
                                             )
                                             .size(11.5),
                                         );
+                                        ui.label(
+                                            egui::RichText::new(&meta.source)
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(egui::Color32::from_rgb(100, 116, 139)),
+                                        )
+                                        .on_hover_text(pred_tip);
 
                                         if let Some(asgn) = asgn_opt {
                                             ui.horizontal(|ui| {
@@ -4996,6 +5171,16 @@ pub fn predict_1d_from_smiles_standalone(
     is_13c: bool,
     proton_mhz: f64,
 ) -> Result<(nmr_core::nmr1d::Spectrum1D, String), String> {
+    predict_1d_from_smiles_standalone_with_solvent(smiles, is_13c, proton_mhz, None)
+}
+
+/// Solvent-conditioned pure, fail-closed 1D NMR (`1H` / `13C`) spectrum predictor from SMILES.
+pub fn predict_1d_from_smiles_standalone_with_solvent(
+    smiles: &str,
+    is_13c: bool,
+    proton_mhz: f64,
+    solvent: Option<&str>,
+) -> Result<(nmr_core::nmr1d::Spectrum1D, String), String> {
     let trimmed = smiles.trim();
     if trimmed.is_empty() {
         return Err("SMILES string is empty".to_string());
@@ -5031,7 +5216,8 @@ pub fn predict_1d_from_smiles_standalone(
         )
     };
 
-    let pred = predict_nmr(&amol, nucleus_enum, None, None);
+    let solv_opt = solvent.map(str::trim).filter(|s| !s.is_empty());
+    let pred = predict_nmr(&amol, nucleus_enum, solv_opt, None);
     let n_pts = 8192_usize;
     let span = (ppm_hi - ppm_lo).max(1.0);
     let lw_hz = if is_13c { 2.5 } else { 1.4 };
@@ -5068,7 +5254,11 @@ pub fn predict_1d_from_smiles_standalone(
         *slot = y;
     }
 
-    let label = format!("Predicted {nuc_str} ({trimmed}, {:.0} MHz)", obs_mhz);
+    let label = if let Some(sv) = solv_opt {
+        format!("Predicted {nuc_str} ({trimmed}, {:.0} MHz, {sv})", obs_mhz)
+    } else {
+        format!("Predicted {nuc_str} ({trimmed}, {:.0} MHz)", obs_mhz)
+    };
     let axis = nmr_core::spectrum::AxisPpm::from_bounds(nuc_str, n_pts, ppm_hi, ppm_lo, obs_mhz);
     let spec = nmr_core::nmr1d::Spectrum1D::new(label.clone(), kind, axis, data, None);
     Ok((spec, label))
@@ -5163,55 +5353,75 @@ impl OctetDrawPanel {
     }
 }
 
-/// Sanitize predicted [`SpectrumSignal1D`] items returned by a backend adapter:
-/// - Filter out non-finite chemical shifts
-/// - Deduplicate repeated scalar `J`-couplings (`[7.0, 7.0, 7.0]` -> `[7.0]`)
-/// - Replace bare nuclei-count labels (`"2H"`, `"3H"`, `"1C"`) with true atom-group labels (`H-3`, `C-1`).
-fn sanitize_predicted_signals(
-    signals: &mut Vec<SpectrumSignal1D>,
+fn summarize_prediction_sources(metas: &[SignalPredictionMeta]) -> String {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for m in metas {
+        *counts.entry(m.source.as_str()).or_insert(0) += 1;
+    }
+    let mut items: Vec<(&str, usize)> = counts.into_iter().collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    items
+        .into_iter()
+        .map(|(src, _)| src)
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Sanitize predicted `(SpectrumSignal1D, SignalPredictionMeta)` pairs returned by a backend adapter.
+fn sanitize_predicted_signals_with_meta(
+    pairs: &mut Vec<(SpectrumSignal1D, SignalPredictionMeta)>,
     sub: &RenderScene,
     is_c13: bool,
 ) {
-    signals.retain(|s| s.ppm.is_finite());
-    for (idx, sig) in signals.iter_mut().enumerate() {
-        sig.couplings_hz = deduplicate_couplings_hz(&sig.couplings_hz);
-        let is_bare_count = sig.assignment_label.as_deref().is_none_or(|raw| {
-            let t = raw.trim();
-            if t.is_empty() {
-                return true;
-            }
-            let suf = if is_c13 { 'C' } else { 'H' };
-            let mut ch = t.chars();
-            ch.next_back().is_some_and(|c| c.eq_ignore_ascii_case(&suf))
-                && !ch.as_str().is_empty()
-                && ch.as_str().chars().all(|c| c.is_ascii_digit())
-        });
-        if is_bare_count {
-            let prefix = if is_c13 { "C" } else { "H" };
-            let lbl = if let Some(&first_ai) = sig.atom_indices.first() {
-                if sig.atom_indices.len() == 1 {
-                    let elem = sub
-                        .atoms
-                        .get(first_ai)
-                        .map(|a| a.label.as_str())
-                        .unwrap_or(prefix);
-                    if !is_c13 && elem != "C" && !elem.is_empty() {
-                        format!("{elem}H-{}", first_ai + 1)
-                    } else {
-                        format!("{prefix}-{}", first_ai + 1)
-                    }
+    pairs.retain(|(s, _)| s.ppm.is_finite());
+    for (idx, (sig, _)) in pairs.iter_mut().enumerate() {
+        sanitize_single_predicted_signal(sig, idx, sub, is_c13);
+    }
+}
+
+fn sanitize_single_predicted_signal(
+    sig: &mut SpectrumSignal1D,
+    idx: usize,
+    sub: &RenderScene,
+    is_c13: bool,
+) {
+    sig.couplings_hz = deduplicate_couplings_hz(&sig.couplings_hz);
+    let is_bare_count = sig.assignment_label.as_deref().is_none_or(|raw| {
+        let t = raw.trim();
+        if t.is_empty() {
+            return true;
+        }
+        let suf = if is_c13 { 'C' } else { 'H' };
+        let mut ch = t.chars();
+        ch.next_back().is_some_and(|c| c.eq_ignore_ascii_case(&suf))
+            && !ch.as_str().is_empty()
+            && ch.as_str().chars().all(|c| c.is_ascii_digit())
+    });
+    if is_bare_count {
+        let prefix = if is_c13 { "C" } else { "H" };
+        let lbl = if let Some(&first_ai) = sig.atom_indices.first() {
+            if sig.atom_indices.len() == 1 {
+                let elem = sub
+                    .atoms
+                    .get(first_ai)
+                    .map(|a| a.label.as_str())
+                    .unwrap_or(prefix);
+                if !is_c13 && elem != "C" && !elem.is_empty() {
+                    format!("{elem}H-{}", first_ai + 1)
                 } else {
-                    let mut sorted = sig.atom_indices.clone();
-                    sorted.sort_unstable();
-                    sorted.dedup();
-                    let nums: Vec<String> = sorted.iter().map(|i| (i + 1).to_string()).collect();
-                    format!("{prefix}-{}", nums.join("/"))
+                    format!("{prefix}-{}", first_ai + 1)
                 }
             } else {
-                format!("{prefix}-{}", idx + 1)
-            };
-            sig.assignment_label = Some(lbl);
-        }
+                let mut sorted = sig.atom_indices.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                let nums: Vec<String> = sorted.iter().map(|i| (i + 1).to_string()).collect();
+                format!("{prefix}-{}", nums.join("/"))
+            }
+        } else {
+            format!("{prefix}-{}", idx + 1)
+        };
+        sig.assignment_label = Some(lbl);
     }
 }
 
@@ -7609,5 +7819,87 @@ mod tests {
         assert!(acs.starts_with("¹³C NMR (151 MHz) δ "), "Got: {acs}");
         assert!(!acs.contains("600 MHz"));
         assert!(!acs.contains("CDCl3"));
+    }
+
+    #[test]
+    fn p2_octet_predict_1d_with_solvent_and_uncertainty_meta_surfaces_in_ui() {
+        let (spec_dmso, lbl_dmso) = predict_1d_from_smiles_standalone_with_solvent(
+            "CC(=O)Oc1ccccc1C(=O)O",
+            false,
+            500.0,
+            Some("DMSO-d6"),
+        )
+        .expect("DMSO-d6 1H prediction");
+        assert!(lbl_dmso.contains("DMSO-d6") && lbl_dmso.contains("500 MHz"));
+        assert!(spec_dmso.real.iter().copied().fold(0.0_f64, f64::max) > 0.0);
+
+        struct MockEnsembleAdapter;
+        impl OctetBackendAdapter for MockEnsembleAdapter {
+            fn predict_nmr_1h_13c_with_meta(
+                &self,
+                _scene: &RenderScene,
+                _freq_mhz: f64,
+                _solvent: Option<&str>,
+            ) -> Option<PredictedSignals1h13cWithMeta> {
+                Some((
+                    vec![(
+                        SpectrumSignal1D {
+                            ppm: 7.26,
+                            multiplicity: "s".to_string(),
+                            couplings_hz: vec![],
+                            integral: 1.0,
+                            atom_indices: vec![0],
+                            assignment_label: Some("H-1".to_string()),
+                        },
+                        SignalPredictionMeta {
+                            sd_ppm: 0.14,
+                            source: "ensemble".to_string(),
+                            sphere_level: 5,
+                            quality: "good".to_string(),
+                        },
+                    )],
+                    vec![(
+                        SpectrumSignal1D {
+                            ppm: 77.2,
+                            multiplicity: "s".to_string(),
+                            couplings_hz: vec![],
+                            integral: 1.0,
+                            atom_indices: vec![0],
+                            assignment_label: Some("C-1".to_string()),
+                        },
+                        SignalPredictionMeta {
+                            sd_ppm: 0.85,
+                            source: "gnn".to_string(),
+                            sphere_level: 0,
+                            quality: "medium".to_string(),
+                        },
+                    )],
+                ))
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut panel = OctetDrawPanel::new();
+        panel.set_backend_adapter(Box::new(MockEnsembleAdapter));
+        panel.show_bottom_nmr_panel = true;
+        assert_eq!(panel.cached_1h_meta.len(), 1);
+        assert!((panel.cached_1h_meta[0].sd_ppm - 0.14).abs() < 1e-6);
+        assert_eq!(panel.cached_1h_meta[0].source, "ensemble");
+
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let raw = egui::RawInput {
+            screen_rect: Some(vp),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(raw.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| panel.ui(ui));
+        });
+        let out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| panel.ui(ui));
+        });
+        let audit = crate::workbench_mode::audit_text_layout(&out.shapes, vp);
+        assert!(audit.texts.iter().any(|t| t.text.contains("±0.14")));
+        assert!(audit.texts.iter().any(|t| t.text.contains("ensemble")));
+        assert!(audit.min_font_px >= crate::workbench_mode::MIN_FONT_PX - 1e-3);
     }
 }

@@ -8,6 +8,7 @@
 
 pub mod af_assign_cmd;
 pub mod af_validate_cmd;
+pub mod chem_cmd;
 pub mod cofold_cmd;
 pub mod dag_cmd;
 pub mod domain_dock_cmd;
@@ -69,22 +70,6 @@ use nmr_core::nmrstar::{
 use nmr_core::noesy::{
     compute_chain_torsions, parse_pdb_first_model, parse_pdb_str_first_model, simulate_noesy_peaks,
     summarize_adrs, NoesySimConfig, Vec3,
-};
-use nmr_core::octet_analyt::iupac_naming::{iupac_name_to_mol, mol_to_iupac_name};
-use nmr_core::octet_analyt::jcamp_spec1d::{
-    synthesize_1d_nmr, write_jcamp_nmr, JcampCompression, Synthesize1dOptions,
-};
-use nmr_core::octet_analyt::mass_props::compute_phys_chem_props;
-use nmr_core::octet_analyt::nmr_predict::{predict_nmr, NmrNucleus};
-use nmr_core::octet_analyt::AnalytMol;
-use nmr_core::octet_mol::{
-    build_peptide_2d, clean_2d, expand_abbreviations, kekulize, parse_condensed_formula,
-    parse_inchi, parse_smiles, perceive_cip, read_cdx, read_cdxml, read_mol, read_oct, read_sdf,
-    write_canonical_smiles, write_cdx, write_cdxml, write_inchi, write_inchikey, write_mol_v2000,
-    write_oct, write_sdf, ChemDocument, Molecule, SdfRecord,
-};
-use nmr_core::octet_render::{
-    render_scene_pdf, render_scene_png, render_scene_svg, DocumentStyle, JournalStyle, RenderScene,
 };
 use nmr_core::paramagnetic::{
     assign_paramagnetic_backbone, assign_paramagnetic_from_peaks, fit_pcs_tensor_svd,
@@ -266,7 +251,9 @@ fn usage() -> String {
        ferric dag             preset|validate|compile|run [--in <dag_or_manifest.json>] [-o <out.json>] [--out-dir <dir>] [--star <ref.str>] [--peaks <peaks.tsv>] [--nef <proj.nef>] [--cache <cache.json>] [--dry-run] [--demo]\n\
        ferric export-fig      --out-dir <dir> [--panel all|hsqc|strips|pdb-s2|nmr1d-stack|dosy|metabolomics|exchange|octet]\n\
        ferric export-tour     --out-dir <dir> [--module all|01..08|<slug>] [--render-videos] [--keyframes-only] [--width 1280] [--height 720] [--fps 30]\n\
-       ferric chem [info]     (--smiles <smi> | --name <name> | --inchi <inchi> | --peptide <seq> | --input <file>) [--out <file.{{cdxml,cdx,oct,mol,sdf,smi,svg,pdf,png,jdx}}>] [--solvent CDCl3] [--mhz 400]\n",
+       ferric chem [info]     (--smiles <smi> | --name <name> | --inchi <inchi> | --peptide <seq> | --input <file>) [--out <file.{{cdxml,cdx,oct,mol,sdf,smi,inchi,svg,pdf,png,jdx}}>] [--solvent CDCl3] [--mhz 400] [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--details]\n\
+       ferric chem --build-hose|build-hose --in <nmrshiftdb2.sd> --out <table.onmr> [--min-sphere 0..6] [--min-count <u16>] [--limit <n>]\n\
+       ferric chem --eval|eval --in <exp.sd> [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--limit <n>]\n",
         version_string()
     )
 }
@@ -9645,277 +9632,6 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     start_server_with_options(&bind_addr, storage, options)
 }
 
-fn cmd_chem(args: &[String]) -> Result<(), String> {
-    let slice = if args.first().map(String::as_str) == Some("info") {
-        &args[1..]
-    } else {
-        args
-    };
-
-    let mut smiles_in: Option<String> = None;
-    let mut name_in: Option<String> = None;
-    let mut inchi_in: Option<String> = None;
-    let mut peptide_in: Option<String> = None;
-    let mut input_file: Option<PathBuf> = None;
-    let mut out_file: Option<PathBuf> = None;
-    let mut solvent = "CDCl3".to_string();
-    let mut mhz = 400.0f64;
-
-    let mut i = 0;
-    while i < slice.len() {
-        match slice[i].as_str() {
-            "--smiles" => {
-                i += 1;
-                smiles_in = slice.get(i).cloned();
-            }
-            "--name" => {
-                i += 1;
-                name_in = slice.get(i).cloned();
-            }
-            "--inchi" => {
-                i += 1;
-                inchi_in = slice.get(i).cloned();
-            }
-            "--peptide" => {
-                i += 1;
-                peptide_in = slice.get(i).cloned();
-            }
-            "--input" | "--in" => {
-                i += 1;
-                input_file = slice.get(i).map(PathBuf::from);
-            }
-            "--out" => {
-                i += 1;
-                out_file = slice.get(i).map(PathBuf::from);
-            }
-            "--solvent" => {
-                i += 1;
-                solvent = slice.get(i).ok_or("missing --solvent")?.clone();
-            }
-            "--mhz" => {
-                i += 1;
-                mhz = slice
-                    .get(i)
-                    .ok_or("missing --mhz")?
-                    .parse()
-                    .map_err(|e| format!("{e}"))?;
-            }
-            other => return Err(format!("unknown chem flag {other:?}")),
-        }
-        i += 1;
-    }
-
-    let mut doc_opt: Option<ChemDocument> = None;
-    let mut mol: Molecule = if let Some(smi) = smiles_in {
-        let mut m = parse_smiles(&smi).map_err(|e| format!("SMILES error: {e}"))?;
-        clean_2d(&mut m);
-        m
-    } else if let Some(nm) = name_in {
-        if let Ok(amol) = iupac_name_to_mol(&nm) {
-            let mut m = parse_smiles(&amol.to_smiles())
-                .map_err(|e| format!("SMILES conversion error: {e}"))?;
-            clean_2d(&mut m);
-            m
-        } else {
-            let mut m = parse_condensed_formula(&nm)
-                .map_err(|e| format!("unrecognized chemical name '{nm}': {e}"))?;
-            clean_2d(&mut m);
-            m
-        }
-    } else if let Some(inc) = inchi_in {
-        let mut m = parse_inchi(&inc).map_err(|e| format!("InChI error: {e}"))?;
-        clean_2d(&mut m);
-        m
-    } else if let Some(pep) = peptide_in {
-        build_peptide_2d(&pep).map_err(|e| format!("peptide error: {e}"))?
-    } else if let Some(inp) = &input_file {
-        let ext = inp
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        match ext.as_str() {
-            "cdx" => {
-                let bytes = fs::read(inp).map_err(|e| format!("read {}: {e}", inp.display()))?;
-                let doc = read_cdx(&bytes).map_err(|e| format!("CDX error: {e}"))?;
-                let first = doc.molecules.first().cloned().unwrap_or_default();
-                doc_opt = Some(doc);
-                first
-            }
-            "cdxml" => {
-                let txt =
-                    fs::read_to_string(inp).map_err(|e| format!("read {}: {e}", inp.display()))?;
-                let doc = read_cdxml(&txt).map_err(|e| format!("CDXML error: {e}"))?;
-                let first = doc.molecules.first().cloned().unwrap_or_default();
-                doc_opt = Some(doc);
-                first
-            }
-            "oct" => {
-                let txt =
-                    fs::read_to_string(inp).map_err(|e| format!("read {}: {e}", inp.display()))?;
-                let doc = read_oct(&txt).map_err(|e| format!("OCT error: {e}"))?;
-                let first = doc.molecules.first().cloned().unwrap_or_default();
-                doc_opt = Some(doc);
-                first
-            }
-            "mol" => {
-                let txt =
-                    fs::read_to_string(inp).map_err(|e| format!("read {}: {e}", inp.display()))?;
-                read_mol(&txt).map_err(|e| format!("MOL error: {e}"))?
-            }
-            "sdf" => {
-                let txt =
-                    fs::read_to_string(inp).map_err(|e| format!("read {}: {e}", inp.display()))?;
-                let recs = read_sdf(&txt).map_err(|e| format!("SDF error: {e}"))?;
-                recs.into_iter()
-                    .next()
-                    .ok_or("SDF file has no records")?
-                    .molecule
-            }
-            "inchi" => {
-                let txt =
-                    fs::read_to_string(inp).map_err(|e| format!("read {}: {e}", inp.display()))?;
-                let mut m = parse_inchi(txt.trim()).map_err(|e| format!("InChI error: {e}"))?;
-                clean_2d(&mut m);
-                m
-            }
-            _ => {
-                let txt =
-                    fs::read_to_string(inp).map_err(|e| format!("read {}: {e}", inp.display()))?;
-                let tok = txt.split_whitespace().next().unwrap_or("");
-                let mut m = parse_smiles(tok).map_err(|e| format!("SMILES error: {e}"))?;
-                clean_2d(&mut m);
-                m
-            }
-        }
-    } else {
-        return Err(
-            "chem requires --smiles <smi>, --name <name>, --inchi <inchi>, --peptide <seq>, or --input <file>"
-                .to_string(),
-        );
-    };
-
-    let _ = expand_abbreviations(&mut mol);
-    let _ = kekulize(&mut mol);
-    let amol = AnalytMol::from(&mol);
-    let props = compute_phys_chem_props(&amol)?;
-    let pin =
-        mol_to_iupac_name(&amol).unwrap_or_else(|_| "(multi-component / non-PIN)".to_string());
-    let can_smi = write_canonical_smiles(&mol);
-    let inchi = write_inchi(&mol);
-    let inchikey = write_inchikey(&mol);
-    let cip = perceive_cip(&mol);
-    let h1 = predict_nmr(&amol, NmrNucleus::H1, Some(&solvent), None);
-    let c13 = predict_nmr(&amol, NmrNucleus::C13, Some(&solvent), None);
-
-    println!("=== Octet Chemical Structure & 1D NMR Report ===");
-    println!("IUPAC Name:       {pin}");
-    println!("Canonical SMILES: {can_smi}");
-    println!("InChI:            {inchi}");
-    println!("InChIKey:         {inchikey}");
-    println!(
-        "Formula:          {}  (MW: {:.2} g/mol, Exact Mass: {:.5} Da, RDBE: {:.1})",
-        props.formula, props.molecular_weight, props.monoisotopic_mass, props.rdbe
-    );
-    println!("Composition:      {}", props.elemental_analysis_text);
-    println!(
-        "PhysChem:         cLogP={:.2}, TPSA={:.1} A^2, HBD={}, HBA={}, RotBonds={}, Lipinski Ro5={}",
-        props.clogp,
-        props.tpsa,
-        props.h_bond_donors,
-        props.h_bond_acceptors,
-        props.rotatable_bonds,
-        if props.lipinski_ro5_pass { "PASS" } else { "FAIL" }
-    );
-    if !cip.atoms.is_empty() || !cip.bonds.is_empty() {
-        let mut tags = Vec::new();
-        for (&idx, lbl) in &cip.atoms {
-            tags.push(format!("atom {}={}", idx + 1, lbl.as_str()));
-        }
-        for (&idx, lbl) in &cip.bonds {
-            tags.push(format!("bond {}={}", idx + 1, lbl.as_str()));
-        }
-        if !tags.is_empty() {
-            println!("CIP Stereocenters: {}", tags.join(", "));
-        }
-    }
-    println!("\n{}", h1.acs_text(mhz));
-    println!("{}", c13.acs_text(mhz));
-
-    if let Some(out_p) = out_file {
-        let ext = out_p
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let doc = doc_opt.unwrap_or_else(|| {
-            let mut d = ChemDocument::new();
-            d.molecules.push(mol.clone());
-            d
-        });
-        match ext.as_str() {
-            "cdxml" => fs::write(&out_p, write_cdxml(&doc)).map_err(|e| format!("{e}"))?,
-            "cdx" => fs::write(&out_p, write_cdx(&doc)).map_err(|e| format!("{e}"))?,
-            "oct" => {
-                let s = write_oct(&doc).map_err(|e| format!("{e}"))?;
-                fs::write(&out_p, s).map_err(|e| format!("{e}"))?;
-            }
-            "mol" => {
-                let s = write_mol_v2000(&mol).map_err(|e| format!("{e}"))?;
-                fs::write(&out_p, s).map_err(|e| format!("{e}"))?;
-            }
-            "sdf" => {
-                let mut pmap = BTreeMap::new();
-                pmap.insert("IUPAC_NAME".to_string(), pin);
-                pmap.insert("INCHIKEY".to_string(), inchikey);
-                let rec = SdfRecord {
-                    molecule: mol,
-                    properties: pmap,
-                };
-                fs::write(&out_p, write_sdf(&[rec])).map_err(|e| format!("{e}"))?;
-            }
-            "smi" => {
-                fs::write(&out_p, format!("{can_smi}\n")).map_err(|e| format!("{e}"))?;
-            }
-            "inchi" => {
-                fs::write(&out_p, format!("{inchi}\n")).map_err(|e| format!("{e}"))?;
-            }
-            "jdx" | "dx" => {
-                let syn_opts = Synthesize1dOptions {
-                    mhz_1h: mhz,
-                    ..Synthesize1dOptions::default()
-                };
-                let spec = synthesize_1d_nmr(&h1, &syn_opts);
-                fs::write(&out_p, write_jcamp_nmr(&spec, JcampCompression::Affn))
-                    .map_err(|e| format!("{e}"))?;
-            }
-            "svg" => {
-                let sc = RenderScene::from(&doc);
-                let svg = render_scene_svg(&sc, &DocumentStyle::from_preset(JournalStyle::Acs1996));
-                fs::write(&out_p, svg).map_err(|e| format!("{e}"))?;
-            }
-            "pdf" => {
-                let sc = RenderScene::from(&doc);
-                let pdf = render_scene_pdf(&sc, &DocumentStyle::from_preset(JournalStyle::Acs1996));
-                fs::write(&out_p, pdf).map_err(|e| format!("{e}"))?;
-            }
-            "png" => {
-                let sc = RenderScene::from(&doc);
-                let png =
-                    render_scene_png(&sc, &DocumentStyle::from_preset(JournalStyle::Acs1996), 2.0);
-                fs::write(&out_p, png).map_err(|e| format!("{e}"))?;
-            }
-            other => {
-                return Err(format!(
-                    "unsupported --out extension .{other} (expected .cdxml, .cdx, .oct, .mol, .sdf, .smi, .inchi, .jdx, .svg, .pdf, .png)"
-                ))
-            }
-        }
-        println!("\nExported -> {}", out_p.display());
-    }
-    Ok(())
-}
-
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
@@ -9970,7 +9686,7 @@ fn main() {
             Some(export_tour_chem::build_chem_tour_bundle_with_seed),
             Some(export_tour_chem::render_chem_tour_frame),
         ),
-        "chem" => cmd_chem(&args[1..]),
+        "chem" => chem_cmd::run_chem_cli(&args[1..]),
         other => Err(format!("unknown subcommand {other:?}\n\n{}", usage())),
     };
     if let Err(err) = res {

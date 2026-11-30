@@ -1387,8 +1387,21 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
     fn predict_nmr_1h_13c(
         &self,
         scene: &RenderScene,
-        _freq_mhz: f64,
+        freq_mhz: f64,
     ) -> Option<(Vec<SpectrumSignal1D>, Vec<SpectrumSignal1D>)> {
+        let (h1, c13) = self.predict_nmr_1h_13c_with_meta(scene, freq_mhz, Some("CDCl3"))?;
+        Some((
+            h1.into_iter().map(|(s, _)| s).collect(),
+            c13.into_iter().map(|(s, _)| s).collect(),
+        ))
+    }
+
+    fn predict_nmr_1h_13c_with_meta(
+        &self,
+        scene: &RenderScene,
+        _freq_mhz: f64,
+        solvent: Option<&str>,
+    ) -> Option<octet_canvas::PredictedSignals1h13cWithMeta> {
         if scene.atoms.is_empty() {
             return Some((Vec::new(), Vec::new()));
         }
@@ -1403,8 +1416,12 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
         };
         let amol = AnalytMol::from(&mol);
 
-        let pred_h = predict_nmr(&amol, NmrNucleus::H1, Some("CDCl3"), None);
-        let pred_c = predict_nmr(&amol, NmrNucleus::C13, Some("CDCl3"), None);
+        let solv_opt = solvent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(Some("CDCl3"));
+        let pred_h = predict_nmr(&amol, NmrNucleus::H1, solv_opt, None);
+        let pred_c = predict_nmr(&amol, NmrNucleus::C13, solv_opt, None);
 
         let n_scene_atoms = scene.atoms.len();
         let sigs_1h = pred_h
@@ -1412,6 +1429,7 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
             .into_iter()
             .map(|s| {
                 let mult = s.multiplicity();
+                let qual = s.quality(NmrNucleus::H1).as_str().to_string();
                 let mut couplings_hz = Vec::new();
                 for c in &s.couplings {
                     for _ in 0..c.count.min(12) {
@@ -1423,14 +1441,23 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
                 } else {
                     s.atoms.into_iter().filter(|&i| i < n_scene_atoms).collect()
                 };
-                SpectrumSignal1D {
-                    ppm: s.shift_ppm,
-                    multiplicity: mult,
-                    couplings_hz,
-                    integral: s.nuclei as f64,
-                    atom_indices,
-                    assignment_label: Some(format!("{}H", s.nuclei)),
-                }
+                let meta = octet_canvas::SignalPredictionMeta {
+                    sd_ppm: s.sd_ppm,
+                    source: s.source.as_str().to_string(),
+                    sphere_level: s.sphere_level,
+                    quality: qual,
+                };
+                (
+                    SpectrumSignal1D {
+                        ppm: s.shift_ppm,
+                        multiplicity: mult,
+                        couplings_hz,
+                        integral: s.nuclei as f64,
+                        atom_indices,
+                        assignment_label: Some(format!("{}H", s.nuclei)),
+                    },
+                    meta,
+                )
             })
             .collect();
 
@@ -1438,19 +1465,29 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
             .signals
             .into_iter()
             .map(|s| {
+                let qual = s.quality(NmrNucleus::C13).as_str().to_string();
                 let atom_indices: Vec<usize> = if has_abbrevs {
                     Vec::new()
                 } else {
                     s.atoms.into_iter().filter(|&i| i < n_scene_atoms).collect()
                 };
-                SpectrumSignal1D {
-                    ppm: s.shift_ppm,
-                    multiplicity: "s".to_string(),
-                    couplings_hz: Vec::new(),
-                    integral: s.nuclei as f64,
-                    atom_indices,
-                    assignment_label: Some(format!("{}C", s.nuclei)),
-                }
+                let meta = octet_canvas::SignalPredictionMeta {
+                    sd_ppm: s.sd_ppm,
+                    source: s.source.as_str().to_string(),
+                    sphere_level: s.sphere_level,
+                    quality: qual,
+                };
+                (
+                    SpectrumSignal1D {
+                        ppm: s.shift_ppm,
+                        multiplicity: "s".to_string(),
+                        couplings_hz: Vec::new(),
+                        integral: s.nuclei as f64,
+                        atom_indices,
+                        assignment_label: Some(format!("{}C", s.nuclei)),
+                    },
+                    meta,
+                )
             })
             .collect();
 
@@ -19972,11 +20009,25 @@ impl NmrWorkbenchApp {
             .filter(|f| f.is_finite() && *f > 0.0)
             .unwrap_or(600.0);
 
+        let solv_opt = self
+            .stack1d_panel
+            .traces
+            .get(self.stack1d_panel.ref_trace_idx)
+            .and_then(|tr| tr.raw_spec.as_ref())
+            .and_then(|att| att.0.solvent.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let s = self.stack1d_panel.solvent_choice.trim();
+                (!s.is_empty()).then_some(s)
+            });
         let pred_res = if smiles.trim().is_empty() {
             self.octet_app
                 .predict_1d_from_current_scene(is_13c, proton_mhz)
         } else {
-            octet_canvas::predict_1d_from_smiles_standalone(&smiles, is_13c, proton_mhz)
+            octet_canvas::predict_1d_from_smiles_standalone_with_solvent(
+                &smiles, is_13c, proton_mhz, solv_opt,
+            )
         };
         match pred_res {
             Ok((spec1d, label)) => {
@@ -27058,5 +27109,34 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             parsed_pass.meta_data.ferric_provisional_status.as_deref(),
             Some("QC=PASS")
         );
+    }
+
+    #[test]
+    fn core_octet_backend_adapter_surfaces_ensemble_sd_and_source() {
+        use super::octet_canvas::{OctetBackendAdapter, OctetDrawPanel};
+        use super::CoreOctetBackendAdapter;
+
+        let mut panel = OctetDrawPanel::new();
+        panel.set_backend_adapter(Box::new(CoreOctetBackendAdapter));
+        let sc = CoreOctetBackendAdapter
+            .name_or_smiles_to_scene("CN1C=NC2=C1C(=O)N(C(=O)N2C)C")
+            .expect("adapter hook")
+            .expect("valid caffeine SMILES");
+        panel.set_scene(sc);
+        assert!(!panel.cached_1h.is_empty());
+        assert_eq!(panel.cached_1h.len(), panel.cached_1h_meta.len());
+        assert_eq!(panel.cached_13c.len(), panel.cached_13c_meta.len());
+        assert!(panel
+            .cached_1h_meta
+            .iter()
+            .all(|m| m.sd_ppm.is_finite() && m.sd_ppm > 0.0));
+        assert!(panel
+            .cached_1h_meta
+            .iter()
+            .any(|m| m.source == "ensemble" || m.source == "gnn"));
+        assert!(panel
+            .cached_13c_meta
+            .iter()
+            .any(|m| m.source == "ensemble" || m.source == "gnn"));
     }
 }
