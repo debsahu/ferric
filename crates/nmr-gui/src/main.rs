@@ -27284,9 +27284,10 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
 
         let ctx = egui::Context::default();
         let raw = egui::RawInput::default();
-        let _ = ctx.run_ui(raw.clone(), |_| {
+        let mut out1 = ctx.run_ui(raw.clone(), |_| {
             app.draw_v0171_windows_and_bridges(&ctx);
         });
+        out1.textures_delta.clear();
         assert_eq!(app.octet_app.experimental_solvent.as_deref(), Some("D2O"));
         assert_eq!(app.octet_app.prediction_solvent_opt(), Some("D2O"));
 
@@ -27301,9 +27302,10 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         );
         app.stack1d_panel.solvent_choice.clear();
         app.stack1d_panel.load_user_spectra(vec![exp_unrep]);
-        let _ = ctx.run_ui(raw, |_| {
+        let mut out2 = ctx.run_ui(raw, |_| {
             app.draw_v0171_windows_and_bridges(&ctx);
         });
+        out2.textures_delta.clear();
         assert_eq!(app.octet_app.experimental_solvent, None);
     }
 }

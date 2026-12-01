@@ -8180,12 +8180,14 @@ mod tests {
             screen_rect: Some(vp),
             ..Default::default()
         };
-        let _ = ctx.run_ui(raw.clone(), |ui| {
+        let mut out0 = ctx.run_ui(raw.clone(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| panel.ui(ui));
         });
-        let out = ctx.run_ui(raw, |ui| {
+        out0.textures_delta.clear();
+        let mut out = ctx.run_ui(raw, |ui| {
             egui::CentralPanel::default().show(ui, |ui| panel.ui(ui));
         });
+        out.textures_delta.clear();
         let audit = crate::workbench_mode::audit_text_layout(&out.shapes, vp);
         assert!(audit.texts.iter().any(|t| t.text.contains("±0.14")));
         assert!(audit.texts.iter().any(|t| t.text.contains("ensemble")));
