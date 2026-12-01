@@ -14,7 +14,6 @@
     "r3_freeze_manifest_sha256": "d57fb7b9e31d46d7a47f98f11335f35b2ccea6e1e753b972643ff3b2b469c2d7",
     "r3_retrain_manifest_sha256": "91ec85ad25da255fd62792e0ce3eca8499513dcdf0ab5a50373c3a5d37a31b57",
     "reexport_delta_report_sha256": "d41a29d1334b39f5bf4fa859f137821f9ef93911847f8677915cec1377b9c621",
-    "test_set_scored_prior_to_freeze": false,
     "frozen_model_and_fusion_spec": {
       "architecture": {
         "arch": "FERRIC_NMRGNN_V2 e3c_shared_dual",
@@ -147,7 +146,17 @@
       "nmrnet_PROVENANCE_sha256": "a247416912b593dc17992569e9abed6e9a0c4625c9bf295a634ccaf2c6d76555",
       "nmrnet_13C_fold0_checkpoint_best_sha256": "0efb06c233a6e851629f695e516d94209963fb60df39194a5dbb20bd3cb9db7b",
       "nmrnet_1H_fold0_checkpoint_best_sha256": "bb25d02a103a63c54cb4dbd0a010bf5425ffb3c15ba8209cc38bab12f0a2341f"
-    }
+    },
+    "model_and_code_committed_prior_to_first_eval": true,
+    "final_manifest_rewritten_after_first_eval": true,
+    "evaluator_edited_after_second_eval_cisd3_pdata_flag_only": true,
+    "first_eval_outputs_overwritten": true,
+    "r3_freeze_manifest_correction_sha256": "a1c12868d85d5ac64743dc7de3b2ddb8c76352f3e7ae8732e2fba160b0becd5a",
+    "run_stepc_r3_py_manifest_bytes": 81333,
+    "run_stepc_r3_py_manifest_sha256": "e01a4471fecf26b39915f3fb0f90cd7c4117a87a1b8f09572b90ebb38a724d9f",
+    "run_stepc_r3_py_on_disk_bytes": 81320,
+    "run_stepc_r3_py_on_disk_sha256": "cf7178968ce1b66d0a7ced4aa7c5e3ee11cbccd6f35a55227ff1b08738a0da58",
+    "evaluation_history_summary": "Model commit 3db8a88 (19:36:35 EST) and target/release/ferric (19:37:58 EST) preceded all evaluations. Attempt 0 (19:44:48) failed on CLI flag guards before scoring. Run 1 (19:46:38..19:52:28) scored Cohorts 1-3 and original 99-ik14 Cohort 4 before crashing on leading newlines in the newly added 1,467-record new_2024_external.sdf. run_stepc_r3.py:1028 was fixed and R3_FREEZE_MANIFEST.json was rewritten (19:52:44); Run 2 (19:52:49..20:00:14) completed and overwrote Run 1 files. After Run 2, --ignored was removed from the CISD3 pdata cargo test invocation (20:01:54, 81,333 B e01a4471... -> 81,320 B cf717896...) and stepc_r3_master_report.json was rewritten (20:01:55). Run 1 outputs/manifest are unavailable for independent comparison, though committed 3db8a88 reproduces all reported CLI predictions."
   },
   "dataset_and_reexport": {
     "meta_r3_stats": {
@@ -546,6 +555,20 @@
           "count_range_gt_1.0ppm": 1
         }
       }
+    },
+    "scaffold_key_reexport_audit": {
+      "changed_scaffold_key_records": 575,
+      "original_round1_keys_overlap": {
+        "train_test": 0,
+        "train_val": 0,
+        "val_test": 0
+      },
+      "round3_canonical_keys_overlap": {
+        "train_test": 0,
+        "train_val": 2,
+        "val_test": 0
+      },
+      "split_frozen": true
     }
   },
   "fold0_ablations": {
@@ -18150,7 +18173,7 @@
     },
     "full_1467_sdf_organic_ferric_unseen": {
       "cohort_name": "new_2024_external_all1467_organic",
-      "cohort_status": "previously_viewed",
+      "cohort_status": "first scored in Round 3; not pre-specified; now viewed; FERRIC only",
       "n_paired_atoms": 8065,
       "n_unique_ik14": 183,
       "n_unique_mols": 196,
@@ -18820,11 +18843,18 @@
           ],
           "status": "MISS"
         }
+      },
+      "nmrnet_train_overlap_note": "1,139 / 1,423 unique InChIKey-14 structures appear in NMRNet training data; keep the original 99-ik14 NEW_2024_EXTERNAL_NMRNET_TEST cohort as the 2024 NMRNet comparison.",
+      "ferric_cli_parent_atom_all_1h": {
+        "n_rows": 3700,
+        "mae": 0.2519,
+        "rmse": 0.4165,
+        "status": "MISS"
       }
     },
     "full_1467_sdf_with_om_ferric_unseen": {
       "cohort_name": "new_2024_external_all1467_full_with_om",
-      "cohort_status": "previously_viewed",
+      "cohort_status": "first scored in Round 3; not pre-specified; now viewed; FERRIC only",
       "n_paired_atoms": 10123,
       "n_unique_ik14": 453,
       "n_unique_mols": 478,
@@ -19494,7 +19524,8 @@
           ],
           "status": "MISS"
         }
-      }
+      },
+      "nmrnet_train_overlap_note": "1,139 / 1,423 unique InChIKey-14 structures appear in NMRNet training data; keep the original 99-ik14 NEW_2024_EXTERNAL_NMRNET_TEST cohort as the 2024 NMRNet comparison."
     },
     "organic_1h_gap_note": "Organic subset excludes all metals (0 organometallics); All-1H and 1H C-H gaps on NEW_2024_EXTERNAL organic molecules are intrinsic 2D/shift-distribution generalization errors and are NOT attributable to organometallics."
   },
@@ -19568,7 +19599,8 @@
         "max_1h_delta": 0.0,
         "max_sd_delta": 0.0
       }
-    }
+    },
+    "audit_scope": "atom_and_bond_line_order_only_same_kekule_form"
   },
   "agents_md_protein_solver_gates": {
     "ubiquitin_realistic_5seed": {
@@ -20020,6 +20052,44 @@
           "delta_rmse_r3_minus_r2": 0.07468643170330957
         }
       }
+    }
+  },
+  "kekule_invariance_limitations": {
+    "v0190_status": "deferred_to_v0191_T25_0_by_maintainer_decision_2026_11_30",
+    "rdkit_3_variant_kekule_audit": {
+      "inchikey14_test": {
+        "total": 4278,
+        "gnn_hose_changing": 6,
+        "additivity_changing": 4,
+        "rdkit_unparsed_variants": 2
+      },
+      "scaffold_test": {
+        "total": 4319,
+        "gnn_hose_changing": 16,
+        "additivity_changing": 15,
+        "rdkit_unparsed_variants": 5
+      },
+      "unique_gnn_hose_affected_molecules": 20,
+      "breakdown": {
+        "conjugated_macrocycles": 17,
+        "selenopyryliums_se_plus": 3
+      },
+      "example_macrocycle_13c_delta_ppm": 19.6,
+      "example_macrocycle_id": "nmrnet2024_2296_test_5263 / NSFSLUUZQIAOOX",
+      "example_selenopyrylium_1h_delta_ppm": 1.52,
+      "example_se_plus_13c_pair": {
+        "smiles_pair": [
+          "CC1=CC=CC=[Se+]1",
+          "CC1=[Se+]C=CC=C1"
+        ],
+        "shifts_ppm": [
+          169.8,
+          196.0
+        ],
+        "delta_ppm": 26.2
+      },
+      "te_plus_note": "Te+ analogues also differ with Kekule form and route through the additivity fallback",
+      "sydnone_charge_form_caveat": "N-phenylsydnone alternate zwitterionic formal-charge Lewis SMILES ([O-]C1=C[N+](Ph)=NO1 vs O=C1C=[N+](Ph)[N-]O1) differ; invariant within O=c1c[n+](-c2ccccc2)[n-]o1"
     }
   }
 }
