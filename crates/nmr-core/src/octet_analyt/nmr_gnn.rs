@@ -3496,6 +3496,70 @@ fn default_sigma_scale_h1_xh() -> f32 {
     1.0
 }
 
+fn check_cal_scale(val: f64, lo: f64, hi: f64, label: &str) -> Result<f64, NmrGnnError> {
+    if !val.is_finite() || val < lo || val > hi {
+        return Err(NmrGnnError::InvalidFormat(format!(
+            "invalid {label}: {val} (expected finite in [{lo}, {hi}])"
+        )));
+    }
+    Ok(val)
+}
+
+/// Separate-dev Student-t (nu = 5) uncertainty calibration parameters (`M6_alea_epi_hose_scaf_ens`).
+///
+/// Decomposes GNN aleatoric (`s_al`) and epistemic (`s_ep`) variance, sets ensemble GNN scale
+/// (`gnn_sd_scale`), calibrates HOSE disagreement variance (`disagree_scale`) and HOSE-hit SD
+/// (`s_hose_hit`), and applies novel-scaffold multipliers (`s_novel*`) via the embedded
+/// Bemis-Murcko training scaffold table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UncertaintyCalibrationV1 {
+    pub method: String,
+    pub student_t_nu: f64,
+    pub c13_s_al: f64,
+    pub c13_s_ep: f64,
+    pub c13_gnn_sd_scale: f64,
+    pub c13_disagree_scale: f64,
+    pub c13_s_hose_hit: f64,
+    pub c13_s_novel: f64,
+    pub h1_ch_s_al: f64,
+    pub h1_ch_s_ep: f64,
+    pub h1_xh_s_al: f64,
+    pub h1_xh_s_ep: f64,
+    pub h1_gnn_sd_scale: f64,
+    pub h1_disagree_scale: f64,
+    pub h1_s_hose_hit: f64,
+    pub h1_ch_s_novel: f64,
+    pub h1_xh_s_novel: f64,
+}
+
+impl UncertaintyCalibrationV1 {
+    /// Validate that all calibration parameters are finite and within physical bounds.
+    pub fn validate(&self) -> Result<(), NmrGnnError> {
+        if self.method.trim().is_empty() {
+            return Err(NmrGnnError::InvalidFormat(
+                "UncertaintyCalibrationV1 method must not be empty".to_string(),
+            ));
+        }
+        check_cal_scale(self.student_t_nu, 2.001, 1000.0, "student_t_nu")?;
+        check_cal_scale(self.c13_s_al, 1e-3, 1e3, "c13_s_al")?;
+        check_cal_scale(self.c13_s_ep, 1e-3, 1e3, "c13_s_ep")?;
+        check_cal_scale(self.c13_gnn_sd_scale, 1e-3, 1e3, "c13_gnn_sd_scale")?;
+        check_cal_scale(self.c13_disagree_scale, 0.0, 1e3, "c13_disagree_scale")?;
+        check_cal_scale(self.c13_s_hose_hit, 1e-3, 1e3, "c13_s_hose_hit")?;
+        check_cal_scale(self.c13_s_novel, 1e-3, 1e3, "c13_s_novel")?;
+        check_cal_scale(self.h1_ch_s_al, 1e-3, 1e3, "h1_ch_s_al")?;
+        check_cal_scale(self.h1_ch_s_ep, 1e-3, 1e3, "h1_ch_s_ep")?;
+        check_cal_scale(self.h1_xh_s_al, 1e-3, 1e3, "h1_xh_s_al")?;
+        check_cal_scale(self.h1_xh_s_ep, 1e-3, 1e3, "h1_xh_s_ep")?;
+        check_cal_scale(self.h1_gnn_sd_scale, 1e-3, 1e3, "h1_gnn_sd_scale")?;
+        check_cal_scale(self.h1_disagree_scale, 0.0, 1e3, "h1_disagree_scale")?;
+        check_cal_scale(self.h1_s_hose_hit, 1e-3, 1e3, "h1_s_hose_hit")?;
+        check_cal_scale(self.h1_ch_s_novel, 1e-3, 1e3, "h1_ch_s_novel")?;
+        check_cal_scale(self.h1_xh_s_novel, 1e-3, 1e3, "h1_xh_s_novel")?;
+        Ok(())
+    }
+}
+
 /// Metadata stored inside the `FERRIC_NMRGNN_V1` / `FERRIC_NMRGNN_V2` payload (covered by SHA-256).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GnnBundleMetadata {
@@ -3509,6 +3573,9 @@ pub struct GnnBundleMetadata {
     /// Additional X-H (`1H` on non-carbon heavy atoms) `sd_ppm` multiplier for `FERRIC_NMRGNN_V2`.
     #[serde(default = "default_sigma_scale_h1_xh")]
     pub sigma_scale_h1_xh: f32,
+    /// Optional Student-t (`nu = 5`) uncertainty calibration (`M6_alea_epi_hose_scaf_ens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertainty_calibration: Option<UncertaintyCalibrationV1>,
 }
 
 impl Default for GnnBundleMetadata {
@@ -3522,6 +3589,7 @@ impl Default for GnnBundleMetadata {
             val_mae_h1: None,
             solvent_names: SOLVENT_NAMES.iter().map(|s| (*s).to_string()).collect(),
             sigma_scale_h1_xh: 1.0,
+            uncertainty_calibration: None,
         }
     }
 }
@@ -3629,13 +3697,8 @@ impl NmrGnnBundle {
         solvent: Option<&str>,
         allow_untrained: bool,
     ) -> Result<Vec<AtomShiftPrediction>, NmrGnnError> {
-        let features = if self.version == FERRIC_NMRGNN_VERSION_V2 {
-            try_extract_nmr_graph_features_v2(mol, solvent)?
-        } else {
-            try_extract_nmr_graph_features(mol, solvent)?
-        };
-        let all = self.forward_all_heavy_atoms(&features, true, allow_untrained)?;
-        Ok(all.into_iter().filter(|p| p.element == "C").collect())
+        let (preds, _) = self.predict_with_scaffold_hash(mol, solvent, true, allow_untrained)?;
+        Ok(preds)
     }
 
     /// Predict ¹H chemical shifts with explicit opt-in for untrained weights (tests only).
@@ -3645,13 +3708,32 @@ impl NmrGnnBundle {
         solvent: Option<&str>,
         allow_untrained: bool,
     ) -> Result<Vec<AtomShiftPrediction>, NmrGnnError> {
+        let (preds, _) = self.predict_with_scaffold_hash(mol, solvent, false, allow_untrained)?;
+        Ok(preds)
+    }
+
+    /// Predict ¹³C or ¹H chemical shifts along with the component's canonical Murcko scaffold hash
+    /// (`None` if acyclic) in a single graph-feature extraction pass.
+    pub fn predict_with_scaffold_hash(
+        &self,
+        mol: &AnalytMol,
+        solvent: Option<&str>,
+        is_c13: bool,
+        allow_untrained: bool,
+    ) -> Result<(Vec<AtomShiftPrediction>, Option<u64>), NmrGnnError> {
         let features = if self.version == FERRIC_NMRGNN_VERSION_V2 {
             try_extract_nmr_graph_features_v2(mol, solvent)?
         } else {
             try_extract_nmr_graph_features(mol, solvent)?
         };
-        let all = self.forward_all_heavy_atoms(&features, false, allow_untrained)?;
-        Ok(all.into_iter().filter(|p| p.total_h > 0).collect())
+        let scaffold_hash = compute_murcko_scaffold_hash(&features);
+        let all = self.forward_all_heavy_atoms(&features, is_c13, allow_untrained)?;
+        let filtered = if is_c13 {
+            all.into_iter().filter(|p| p.element == "C").collect()
+        } else {
+            all.into_iter().filter(|p| p.total_h > 0).collect()
+        };
+        Ok((filtered, scaffold_hash))
     }
 
     /// Run ensemble inference for every heavy atom `0..features.num_atoms`.
@@ -3672,6 +3754,10 @@ impl NmrGnnBundle {
             return Err(NmrGnnError::DimensionMismatch(
                 "NmrGraphFeatures metadata vectors do not match num_atoms".to_string(),
             ));
+        }
+
+        if let Some(ref cal) = self.metadata.uncertainty_calibration {
+            cal.validate()?;
         }
 
         let (k_members, sigma_scale, member_outputs) = if self.version == FERRIC_NMRGNN_VERSION_V2 {
@@ -3721,14 +3807,30 @@ impl NmrGnnBundle {
             (ens.members.len(), ens.sigma_scale as f64, outputs)
         };
 
+        let node_dim = if features.x_node.len() == n * NODE_FEAT_DIM_V2 {
+            NODE_FEAT_DIM_V2
+        } else {
+            NODE_FEAT_DIM
+        };
+        let has_valid_x = features.x_node.len() == n * node_dim;
+        let cal = self.metadata.uncertainty_calibration.as_ref();
+
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
             let mut mus = Vec::with_capacity(k_members);
             let mut sigmas = Vec::with_capacity(k_members);
+            let is_ch = has_valid_x && features.x_node[i * node_dim] >= 0.5;
+            let (s_al_cal, s_ep_cal) = match cal {
+                Some(c) if is_c13 => (c.c13_s_al, c.c13_s_ep),
+                Some(c) if is_ch => (c.h1_ch_s_al, c.h1_ch_s_ep),
+                Some(c) => (c.h1_xh_s_al, c.h1_xh_s_ep),
+                None => (1.0, 1.0),
+            };
+            let sigma_mult = if cal.is_some() { s_al_cal } else { sigma_scale };
             for m in &member_outputs {
                 let (mu, sig) = m[i];
                 mus.push(mu);
-                sigmas.push(sig * sigma_scale);
+                sigmas.push(sig * sigma_mult);
             }
             let kf = k_members as f64;
             let mu_ens = mus.iter().sum::<f64>() / kf;
@@ -3741,17 +3843,30 @@ impl NmrGnnBundle {
                 })
                 .sum::<f64>()
                 / kf;
-            let sd_ens = (aleatoric_var + epistemic_var).sqrt();
-            let xh_sd_scale = if self.version == FERRIC_NMRGNN_VERSION_V2
-                && !is_c13
-                && features.x_node.len() == n * NODE_FEAT_DIM_V2
-                && features.x_node[i * NODE_FEAT_DIM_V2] < 0.5
-            {
-                self.metadata.sigma_scale_h1_xh as f64
+            let (sd_ppm, aleatoric_sd_ppm, epistemic_sd_ppm) = if cal.is_some() {
+                let ep_scaled = s_ep_cal * s_ep_cal * epistemic_var;
+                (
+                    (aleatoric_var + ep_scaled).sqrt(),
+                    aleatoric_var.sqrt(),
+                    ep_scaled.sqrt(),
+                )
             } else {
-                1.0
+                let sd_ens = (aleatoric_var + epistemic_var).sqrt();
+                let xh_sd_scale = if self.version == FERRIC_NMRGNN_VERSION_V2
+                    && !is_c13
+                    && features.x_node.len() == n * NODE_FEAT_DIM_V2
+                    && !is_ch
+                {
+                    self.metadata.sigma_scale_h1_xh as f64
+                } else {
+                    1.0
+                };
+                (
+                    sd_ens * xh_sd_scale,
+                    aleatoric_var.sqrt() * xh_sd_scale,
+                    epistemic_var.sqrt() * xh_sd_scale,
+                )
             };
-            let sd_ppm = sd_ens * xh_sd_scale;
 
             out.push(AtomShiftPrediction {
                 heavy_idx: i,
@@ -3760,8 +3875,8 @@ impl NmrGnnBundle {
                 total_h: features.heavy_total_h[i],
                 mu_ppm: mu_ens,
                 sd_ppm,
-                aleatoric_sd_ppm: aleatoric_var.sqrt() * xh_sd_scale,
-                epistemic_sd_ppm: epistemic_var.sqrt() * xh_sd_scale,
+                aleatoric_sd_ppm,
+                epistemic_sd_ppm,
                 member_mus: mus,
                 member_sigmas: sigmas,
             });
@@ -3772,6 +3887,9 @@ impl NmrGnnBundle {
 
     /// Serialize bundle to the compact `FERRIC_NMRGNN_V1` or `FERRIC_NMRGNN_V2` binary format with SHA-256 digest.
     pub fn to_bytes(&self) -> Result<Vec<u8>, NmrGnnError> {
+        if let Some(ref cal) = self.metadata.uncertainty_calibration {
+            cal.validate()?;
+        }
         let mut payload = Vec::new();
         let meta_json = serde_json::to_vec(&self.metadata)
             .map_err(|e| NmrGnnError::InvalidFormat(format!("metadata JSON encode error: {e}")))?;
@@ -3883,6 +4001,9 @@ impl NmrGnnBundle {
             metadata.sigma_scale_h1_xh,
             "GnnBundleMetadata sigma_scale_h1_xh",
         )?;
+        if let Some(ref cal) = metadata.uncertainty_calibration {
+            cal.validate()?;
+        }
 
         if version == FERRIC_NMRGNN_VERSION_V2 {
             let v2 = read_v2_bundle(&mut cursor)?;
@@ -4476,4 +4597,206 @@ fn read_v2_bundle(cursor: &mut ByteCursor<'_>) -> Result<NmrGnnV2Bundle, NmrGnnE
         c13,
         h1,
     })
+}
+
+/// Canonical 2D Bemis-Murcko ring-system + linker scaffold 64-bit FNV-1a hash (`None` if acyclic).
+///
+/// Works identically on both V1 (`NODE_FEAT_DIM=44`, `EDGE_FEAT_DIM=14`) and V2
+/// (`NODE_FEAT_DIM_V2=92`, `EDGE_FEAT_DIM_V2=18`) [`NmrGraphFeatures`].
+pub fn compute_murcko_scaffold_hash(features: &NmrGraphFeatures) -> Option<u64> {
+    let n = features.num_atoms;
+    if n == 0 || features.heavy_elements.len() != n {
+        return None;
+    }
+    let node_dim = if features.x_node.len() == n * NODE_FEAT_DIM_V2 {
+        NODE_FEAT_DIM_V2
+    } else if features.x_node.len() == n * NODE_FEAT_DIM {
+        NODE_FEAT_DIM
+    } else {
+        return None;
+    };
+    let edge_dim = if features.num_edges == 0 {
+        EDGE_FEAT_DIM
+    } else if features.edge_attr.len() == features.num_edges * EDGE_FEAT_DIM_V2 {
+        EDGE_FEAT_DIM_V2
+    } else if features.edge_attr.len() == features.num_edges * EDGE_FEAT_DIM {
+        EDGE_FEAT_DIM
+    } else {
+        return None;
+    };
+
+    let mut adj: Vec<Vec<(usize, u8)>> = vec![Vec::new(); n];
+    for (ei, &[s, d]) in features.edge_index.iter().enumerate() {
+        let e_row = &features.edge_attr[ei * edge_dim..(ei + 1) * edge_dim];
+        let b_code = if e_row[3] > 0.5 {
+            4u8
+        } else if e_row[2] > 0.5 {
+            3
+        } else if e_row[1] > 0.5 {
+            2
+        } else {
+            1
+        };
+        adj[s].push((d, b_code));
+    }
+
+    // Iteratively peel degree-1 terminal acyclic leaves.
+    let mut active = vec![true; n];
+    let mut deg: Vec<usize> = adj.iter().map(|a| a.len()).collect();
+    let mut q: VecDeque<usize> = (0..n).filter(|&i| deg[i] <= 1).collect();
+    while let Some(u) = q.pop_front() {
+        if !active[u] {
+            continue;
+        }
+        active[u] = false;
+        for &(v, _) in &adj[u] {
+            if active[v] {
+                deg[v] = deg[v].saturating_sub(1);
+                if deg[v] <= 1 {
+                    q.push_back(v);
+                }
+            }
+        }
+    }
+
+    let kept: Vec<usize> = (0..n).filter(|&i| active[i]).collect();
+    if kept.is_empty() {
+        return None;
+    }
+
+    // Canonical 4-round Weisfeiler-Lehman node refinement on the pruned Murcko graph.
+    let mut labels: Vec<String> = kept
+        .iter()
+        .map(|&i| {
+            let x_row = &features.x_node[i * node_dim..(i + 1) * node_dim];
+            let arom = u8::from(x_row[29] > 0.5);
+            format!("{}:{}:{}", features.heavy_elements[i], deg[i], arom)
+        })
+        .collect();
+    let mut local_idx = vec![usize::MAX; n];
+    for (li, &orig) in kept.iter().enumerate() {
+        local_idx[orig] = li;
+    }
+
+    for _ in 0..4 {
+        let mut next = Vec::with_capacity(kept.len());
+        for (li, &orig) in kept.iter().enumerate() {
+            let mut nbs: Vec<String> = adj[orig]
+                .iter()
+                .filter_map(|&(nb, bcode)| {
+                    let lnb = local_idx[nb];
+                    (lnb != usize::MAX).then(|| format!("{bcode}:{}", labels[lnb]))
+                })
+                .collect();
+            nbs.sort();
+            next.push(format!("{}({})", labels[li], nbs.join(",")));
+        }
+        labels = next;
+    }
+
+    labels.sort();
+    let canonical = labels.join("|");
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in canonical.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(h)
+}
+
+/// Canonical 2D Bemis-Murcko ring-system + linker scaffold hash (`SCAFFOLD_<16-hex>` or `ACYCLIC`).
+pub fn compute_murcko_scaffold_key(features: &NmrGraphFeatures) -> String {
+    match compute_murcko_scaffold_hash(features) {
+        Some(h) => format!("SCAFFOLD_{h:016x}"),
+        None => "ACYCLIC".to_string(),
+    }
+}
+
+/// Magic header for `FERRSCAF` v1 sorted unique `u64` Murcko training scaffold table.
+pub const FERRIC_SCAFFOLD_MAGIC: &[u8; 8] = b"FERRSCAF";
+pub const FERRIC_SCAFFOLD_VERSION: u32 = 1;
+
+/// Sorted unique `u64` Bemis-Murcko training scaffold hashes for `O(log N)` novelty lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrainScaffoldTable {
+    hashes: Vec<u64>,
+}
+
+impl TrainScaffoldTable {
+    /// Construct a validated table from arbitrary `u64` hashes (sorted and deduplicated).
+    pub fn from_hashes(mut hashes: Vec<u64>) -> Self {
+        hashes.sort_unstable();
+        hashes.dedup();
+        Self { hashes }
+    }
+
+    /// Number of unique cyclic scaffolds in the table.
+    pub fn len(&self) -> usize {
+        self.hashes.len()
+    }
+
+    /// Returns `true` if the scaffold table is empty.
+    pub fn is_empty(&self) -> bool {
+        self.hashes.is_empty()
+    }
+
+    /// Returns `true` if `hash` is present in the sorted training scaffold set.
+    pub fn contains(&self, hash: u64) -> bool {
+        self.hashes.binary_search(&hash).is_ok()
+    }
+
+    /// Returns `true` if `scaffold_hash` represents a cyclic scaffold absent from training (`None` = acyclic -> seen).
+    pub fn is_novel_hash(&self, scaffold_hash: Option<u64>) -> bool {
+        scaffold_hash.is_some_and(|h| !self.contains(h))
+    }
+
+    /// Parse and validate a `FERRSCAF` v1 binary buffer (strictly ascending unique `u64` hashes).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 16 || &bytes[0..8] != FERRIC_SCAFFOLD_MAGIC {
+            return Err("Invalid FERRSCAF scaffold table header".to_string());
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if version != FERRIC_SCAFFOLD_VERSION {
+            return Err(format!("Unsupported FERRSCAF version {version}"));
+        }
+        let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let expected_len = count
+            .checked_mul(8)
+            .and_then(|n| n.checked_add(16))
+            .ok_or_else(|| "FERRSCAF scaffold table length overflow".to_string())?;
+        if bytes.len() != expected_len {
+            return Err(format!(
+                "FERRSCAF scaffold table length mismatch: expected {expected_len}, got {}",
+                bytes.len()
+            ));
+        }
+        let mut hashes = Vec::with_capacity(count);
+        for chunk in bytes[16..].chunks_exact(8) {
+            let h = u64::from_le_bytes(chunk.try_into().unwrap());
+            if let Some(&prev) = hashes.last() {
+                if h <= prev {
+                    return Err(
+                        "FERRSCAF scaffold hashes are not strictly ascending (duplicate or unsorted)"
+                            .to_string(),
+                    );
+                }
+            }
+            hashes.push(h);
+        }
+        Ok(Self { hashes })
+    }
+
+    /// Serialize to `FERRSCAF` v1 binary format.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        let count = u32::try_from(self.hashes.len())
+            .map_err(|_| "FERRSCAF scaffold table exceeds u32::MAX entries".to_string())?;
+        let mut out = Vec::with_capacity(16 + self.hashes.len() * 8);
+        out.extend_from_slice(FERRIC_SCAFFOLD_MAGIC);
+        out.extend_from_slice(&FERRIC_SCAFFOLD_VERSION.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        for &h in &self.hashes {
+            out.extend_from_slice(&h.to_le_bytes());
+        }
+        Ok(out)
+    }
 }

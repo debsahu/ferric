@@ -1,12 +1,14 @@
 //! Unit and integration tests for `nmr_core::octet_analyt::nmr_gnn`.
 
 use nmr_core::octet_analyt::nmr_gnn::{
-    extract_nmr_graph_features, extract_nmr_graph_features_v2, solvent_to_index,
-    try_extract_nmr_graph_features, try_extract_nmr_graph_features_v2, EdgeGatedLayerV2,
-    GineEnsemble, GineLayer, GineMember, GnnBundleMetadata, LayerNormParams, NmrGnnBundle,
-    NmrGnnError, NmrGnnV2Bundle, NmrGnnV2Ensemble, NmrGnnV2Member, QuantLinear, EDGE_FEAT_DIM,
-    EDGE_FEAT_DIM_V2, FERRIC_NMRGNN_MAGIC, FERRIC_NMRGNN_VERSION, FERRIC_NMRGNN_VERSION_V2,
-    MAX_ATOMS, MAX_BUNDLE_BYTES, NODE_FEAT_DIM, NODE_FEAT_DIM_V2, SOLVENT_DIM,
+    compute_murcko_scaffold_hash, compute_murcko_scaffold_key, extract_nmr_graph_features,
+    extract_nmr_graph_features_v2, solvent_to_index, try_extract_nmr_graph_features,
+    try_extract_nmr_graph_features_v2, EdgeGatedLayerV2, GineEnsemble, GineLayer, GineMember,
+    GnnBundleMetadata, LayerNormParams, NmrGnnBundle, NmrGnnError, NmrGnnV2Bundle,
+    NmrGnnV2Ensemble, NmrGnnV2Member, QuantLinear, TrainScaffoldTable, UncertaintyCalibrationV1,
+    EDGE_FEAT_DIM, EDGE_FEAT_DIM_V2, FERRIC_NMRGNN_MAGIC, FERRIC_NMRGNN_VERSION,
+    FERRIC_NMRGNN_VERSION_V2, MAX_ATOMS, MAX_BUNDLE_BYTES, NODE_FEAT_DIM, NODE_FEAT_DIM_V2,
+    SOLVENT_DIM,
 };
 use nmr_core::octet_analyt::{AnalytAtom, AnalytBond, AnalytMol, BondStereoTag};
 use nmr_core::octet_mol::{
@@ -2529,4 +2531,249 @@ fn test_t25_0_b_minus_phosphazene_antiaromatic_and_polycycle_kekule_invariance()
         ),
     ];
     assert_kekule_variants_invariant(cases);
+}
+
+#[test]
+fn test_t25_2a_m6_uncertainty_calibration_backcompat_and_validation() {
+    use nmr_core::octet_analyt::nmr_predict::{
+        all_hose_codes, embedded_gnn_ensemble, fnv1a_code_hash, perceive_topological_env,
+        try_embedded_train_scaffolds, try_predict_nmr_with_options_and_scaffolds, NmrNucleus,
+        NmrPredictOptions, NmrPredictorMode, OnmrShiftTable, OnmrTables,
+    };
+
+    // 1. Legacy v0.19.0 metadata JSON without `uncertainty_calibration` must deserialize as None.
+    let legacy_json = r#"{"format":"FERRIC_NMRGNN_V2","provenance":"p","created_utc":"t","train_records":1,"val_mae_c13":null,"val_mae_h1":null,"solvent_names":["CDCl3"],"sigma_scale_h1_xh":1.65}"#;
+    let parsed: GnnBundleMetadata = serde_json::from_str(legacy_json).expect("legacy metadata");
+    assert!(parsed.uncertainty_calibration.is_none());
+    assert!((parsed.sigma_scale_h1_xh - 1.65).abs() < 1e-6);
+
+    // 2. Shipped assets must decode with M6 calibration and 8,549 training scaffolds.
+    let shipped_gnn = embedded_gnn_ensemble().expect("shipped nmr_gnn_v2.bin");
+    let cal = shipped_gnn
+        .metadata
+        .uncertainty_calibration
+        .as_ref()
+        .expect("shipped bundle must carry M6 uncertainty_calibration");
+    assert_eq!(cal.method, "M6_alea_epi_hose_scaf_ens");
+    assert!((cal.student_t_nu - 5.0).abs() < 1e-12);
+    assert!((cal.c13_gnn_sd_scale - 1.0).abs() < 1e-12);
+    assert!((cal.h1_gnn_sd_scale - 1.0).abs() < 1e-12);
+    let shipped_scaf = try_embedded_train_scaffolds().expect("shipped nmr_train_scaffolds_v2.bin");
+    assert_eq!(shipped_scaf.len(), 8549);
+
+    // 3. Invalid calibration values must be rejected on to_bytes / from_bytes.
+    let mut bad_bundle = build_dummy_v2_bundle(true, true);
+    let mut bad_cal = cal.clone();
+    bad_cal.student_t_nu = 1.5;
+    bad_bundle.metadata.uncertainty_calibration = Some(bad_cal);
+    assert!(bad_bundle.to_bytes().is_err());
+
+    let mut bad_cal2 = cal.clone();
+    bad_cal2.c13_disagree_scale = -0.1;
+    bad_bundle.metadata.uncertainty_calibration = Some(bad_cal2);
+    assert!(bad_bundle.to_bytes().is_err());
+
+    // 4. Round-trip and verify M6 parameters (s_al, s_ep, s_hose_hit, disagree_scale, s_novel).
+    let mut b_m6 = build_dummy_v2_bundle(true, true);
+    b_m6.metadata.uncertainty_calibration = Some(UncertaintyCalibrationV1 {
+        method: "M6_alea_epi_hose_scaf_ens".to_string(),
+        student_t_nu: 5.0,
+        c13_s_al: 1.5,
+        c13_s_ep: 2.0,
+        c13_gnn_sd_scale: 1.0,
+        c13_disagree_scale: 2.5,
+        c13_s_hose_hit: 0.5,
+        c13_s_novel: 1.4,
+        h1_ch_s_al: 1.2,
+        h1_ch_s_ep: 1.6,
+        h1_xh_s_al: 1.8,
+        h1_xh_s_ep: 2.4,
+        h1_gnn_sd_scale: 1.0,
+        h1_disagree_scale: 1.5,
+        h1_s_hose_hit: 0.8,
+        h1_ch_s_novel: 1.3,
+        h1_xh_s_novel: 1.25,
+    });
+    let raw_m6 = b_m6.to_bytes().expect("serialize M6 bundle");
+    let dec_m6 = NmrGnnBundle::from_bytes(&raw_m6).expect("decode M6 bundle");
+    assert_eq!(
+        dec_m6.metadata.uncertainty_calibration,
+        b_m6.metadata.uncertainty_calibration
+    );
+
+    // Check GNN pre-fusion decomposition uses raw unscaled aleatoric + s_al/s_ep (ignoring legacy sigma_scale).
+    let benz = AnalytMol::from_smiles("c1ccccc1").unwrap();
+    let feat_benz = try_extract_nmr_graph_features_v2(&benz, Some("CDCl3")).unwrap();
+    let scaf_hash_benz = compute_murcko_scaffold_hash(&feat_benz).expect("benzene is cyclic");
+    assert!(shipped_scaf.contains(scaf_hash_benz));
+
+    let preds_m6 = dec_m6
+        .forward_all_heavy_atoms(&feat_benz, true, false)
+        .unwrap();
+    let p0 = &preds_m6[0];
+    let expected_sd = (p0.aleatoric_sd_ppm * p0.aleatoric_sd_ppm
+        + p0.epistemic_sd_ppm * p0.epistemic_sd_ppm)
+        .sqrt();
+    assert!((p0.sd_ppm - expected_sd).abs() < 1e-12);
+
+    // Check s_novel multiplier via seen vs empty TrainScaffoldTable on GnnOnly & Ensemble.
+    let seen_tbl = TrainScaffoldTable::from_hashes(vec![scaf_hash_benz]);
+    let novel_tbl = TrainScaffoldTable::default();
+    let empty_hose = OnmrTables::default();
+    let opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Ensemble,
+        custom_hose: Some(&empty_hose),
+        custom_gnn: Some(&dec_m6),
+    };
+    let pred_seen = try_predict_nmr_with_options_and_scaffolds(
+        &benz,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &opts,
+        Some(&seen_tbl),
+    )
+    .unwrap();
+    let pred_novel = try_predict_nmr_with_options_and_scaffolds(
+        &benz,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &opts,
+        Some(&novel_tbl),
+    )
+    .unwrap();
+    assert!(
+        (pred_novel.signals[0].sd_ppm - pred_seen.signals[0].sd_ppm * 1.4).abs() < 1e-6,
+        "novel scaffold must scale sd_ppm by 1.4: seen={}, novel={}",
+        pred_seen.signals[0].sd_ppm,
+        pred_novel.signals[0].sd_ppm
+    );
+
+    // Check s_hose_hit scales HOSE-fused sd_ppm when HOSE hits cleanly.
+    let env_benz = perceive_topological_env(&benz);
+    let codes_c0 = all_hose_codes(&env_benz, 0);
+    let h_c0 = fnv1a_code_hash(NmrNucleus::C13, &codes_c0[6]);
+    let hit_tables = OnmrTables {
+        c13: OnmrShiftTable {
+            hashes: vec![h_c0],
+            shifts_centi_ppm: vec![(p0.mu_ppm * 100.0).round() as i16],
+            sds_centi_ppm: vec![100],
+            counts: vec![50],
+        },
+        h1: OnmrShiftTable::default(),
+        solvent_c13: None,
+        solvent_h1: None,
+    };
+    let opts_hit = NmrPredictOptions {
+        mode: NmrPredictorMode::Ensemble,
+        custom_hose: Some(&hit_tables),
+        custom_gnn: Some(&dec_m6),
+    };
+    let pred_hit_seen = try_predict_nmr_with_options_and_scaffolds(
+        &benz,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &opts_hit,
+        Some(&seen_tbl),
+    )
+    .unwrap();
+    let pred_hit_novel = try_predict_nmr_with_options_and_scaffolds(
+        &benz,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &opts_hit,
+        Some(&novel_tbl),
+    )
+    .unwrap();
+    assert!(
+        (pred_hit_novel.signals[0].sd_ppm - pred_hit_seen.signals[0].sd_ppm * 1.4).abs() < 1e-6
+    );
+}
+
+#[test]
+fn test_t25_2a_student_t5_interval_helpers_and_distinct_sigma_bands() {
+    use nmr_core::octet_analyt::nmr_predict::{
+        predict_nmr, student_t5_interval_68, student_t5_interval_95, student_t5_sigma_band,
+        NmrNucleus, STUDENT_T5_COVERAGE_1SIGMA, STUDENT_T5_COVERAGE_2SIGMA, STUDENT_T5_QUANTILE_68,
+        STUDENT_T5_QUANTILE_95,
+    };
+
+    assert!((STUDENT_T5_COVERAGE_1SIGMA - 0.636_782_5).abs() < 1e-6);
+    assert!((STUDENT_T5_COVERAGE_2SIGMA - 0.898_060_5).abs() < 1e-6);
+    assert!((STUDENT_T5_QUANTILE_68 - 1.103_668_3).abs() < 1e-6);
+    assert!((STUDENT_T5_QUANTILE_95 - 2.570_581_8).abs() < 1e-6);
+
+    let (lo68, hi68) = student_t5_interval_68(128.5, 2.0);
+    let (lo1s, hi1s) = student_t5_sigma_band(128.5, 2.0, 1.0);
+    assert!(((hi68 - lo68) - 2.0 * STUDENT_T5_QUANTILE_68 * 2.0).abs() < 1e-12);
+    assert!(((hi1s - lo1s) - 4.0).abs() < 1e-12);
+    assert!((hi68 - lo68) > (hi1s - lo1s));
+
+    let (lo95, hi95) = student_t5_interval_95(128.5, 2.0);
+    let (lo2s, hi2s) = student_t5_sigma_band(128.5, 2.0, 2.0);
+    assert!(((hi95 - lo95) - 2.0 * STUDENT_T5_QUANTILE_95 * 2.0).abs() < 1e-12);
+    assert!(((hi2s - lo2s) - 8.0).abs() < 1e-12);
+    assert!((hi95 - lo95) > (hi2s - lo2s));
+
+    let ibu = AnalytMol::from_smiles("CC(C)Cc1ccc(C(C)C(=O)O)cc1").unwrap();
+    let pred = predict_nmr(&ibu, NmrNucleus::C13, Some("CDCl3"), None);
+    let sig = &pred.signals[0];
+    let (s_lo68, s_hi68) = sig.interval_68_ppm();
+    let (s_lo95, s_hi95) = sig.interval_95_ppm();
+    assert!((s_hi68 - s_lo68 - 2.0 * STUDENT_T5_QUANTILE_68 * sig.sd_ppm).abs() < 1e-12);
+    assert!((s_hi95 - s_lo95 - 2.0 * STUDENT_T5_QUANTILE_95 * sig.sd_ppm).abs() < 1e-12);
+}
+
+#[test]
+fn test_t25_2a_murcko_scaffold_hash_kekule_and_atom_order_invariance() {
+    // Acyclic molecules must yield None / "ACYCLIC" across V1 and V2 features.
+    let etoh = AnalytMol::from_smiles("CCO").unwrap();
+    let f1 = try_extract_nmr_graph_features(&etoh, Some("CDCl3")).unwrap();
+    let f2 = try_extract_nmr_graph_features_v2(&etoh, Some("CDCl3")).unwrap();
+    assert_eq!(compute_murcko_scaffold_hash(&f1), None);
+    assert_eq!(compute_murcko_scaffold_hash(&f2), None);
+    assert_eq!(compute_murcko_scaffold_key(&f1), "ACYCLIC");
+    assert_eq!(compute_murcko_scaffold_key(&f2), "ACYCLIC");
+
+    // Multi-Kekule molecules must produce identical Murcko scaffold hashes in V1 and V2,
+    // and identical Ensemble sd_ppm.
+    let kekule_pairs = [
+        ("Nc1c2ccccc2nc2ccccc12", "NC1=C2C=CC=CC2=NC2=CC=CC=C12"),
+        ("[O-]c1c[n+](-c2ccccc2)no1", "c1ccc([n+]2cc([O-])on2)cc1"),
+        ("CN(Cc1ccccc1)[b-]1ccccc1", "CN(CC1=CC=CC=C1)[B-]1=CC=CC=C1"),
+        (
+            "COC(=O)C1=C/C=C2/C=C\\C=C/C=C(/C=C\\1C(=O)OC)C2",
+            "C12=C/C=C\\C=C/C(=C/C=C(C(=O)OC)\\C(C(=O)OC)=C/1)C2",
+        ),
+        ("c1ccc2c(c1)ccc1ccccc12", "C1=CC=C2C(=C1)C=CC1=CC=CC=C21"),
+    ];
+    for (s1, s2) in kekule_pairs {
+        use nmr_core::octet_analyt::nmr_predict::{predict_nmr, NmrNucleus};
+        let m1 = AnalytMol::from_smiles(s1).unwrap();
+        let m2 = AnalytMol::from_smiles(s2).unwrap();
+        let v1_1 = try_extract_nmr_graph_features(&m1, None).unwrap();
+        let v2_1 = try_extract_nmr_graph_features_v2(&m1, None).unwrap();
+        let v2_2 = try_extract_nmr_graph_features_v2(&m2, None).unwrap();
+        let h1 = compute_murcko_scaffold_hash(&v1_1).expect("cyclic");
+        assert_eq!(h1, compute_murcko_scaffold_hash(&v2_1).expect("cyclic"));
+        assert_eq!(h1, compute_murcko_scaffold_hash(&v2_2).expect("cyclic"));
+        let p1 = predict_nmr(&m1, NmrNucleus::C13, Some("CDCl3"), None);
+        let p2 = predict_nmr(&m2, NmrNucleus::C13, Some("CDCl3"), None);
+        assert_eq!(p1.signals.len(), p2.signals.len());
+        for (a, b) in p1.signals.iter().zip(p2.signals.iter()) {
+            assert!((a.sd_ppm - b.sd_ppm).abs() < 1e-12);
+        }
+    }
+
+    // Atom-order shuffling of a Molfile must preserve the Murcko scaffold hash.
+    let cmol = parse_smiles("c1ccc2c(c1)Nc1ccccc1S2").unwrap();
+    let mf = write_mol_v2000(&cmol).unwrap();
+    let (shuf_mf, _) = shuffle_v2000_mol_text(&mf, 42);
+    let m_ref = AnalytMol::from(&read_mol(&mf).unwrap());
+    let m_shuf = AnalytMol::from(&read_mol(&shuf_mf).unwrap());
+    let f_ref = try_extract_nmr_graph_features_v2(&m_ref, Some("DMSO-d6")).unwrap();
+    let f_shuf = try_extract_nmr_graph_features_v2(&m_shuf, Some("DMSO-d6")).unwrap();
+    assert_eq!(
+        compute_murcko_scaffold_hash(&f_ref),
+        compute_murcko_scaffold_hash(&f_shuf)
+    );
 }

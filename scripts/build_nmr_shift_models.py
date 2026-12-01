@@ -69,6 +69,15 @@ FLAG_WEIGHTS_TRAINED = 1
 V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD = 1
 V2_ENSEMBLE_FLAG_HAS_XH_HEAD = 2
 
+FERRIC_SCAFFOLD_MAGIC = b"FERRSCAF"
+FERRIC_SCAFFOLD_VERSION = 1
+
+STUDENT_T5_NU = 5.0
+STUDENT_T5_COV_1SIGMA = 0.6367825323508773
+STUDENT_T5_COV_2SIGMA = 0.8980605211701418
+STUDENT_T5_Q68 = 1.1036682729560623
+STUDENT_T5_Q95 = 2.5705818356363146
+
 SOLVENT_NAMES = [
     "CDCl3",
     "DMSO-d6",
@@ -2022,6 +2031,9 @@ def inverse_variance_combine(
     nucleus: str,
     is_ch: Optional[np.ndarray] = None,
     is_solv_matched: Optional[np.ndarray] = None,
+    gnn_sd_scale_override: Optional[float] = None,
+    disagree_scale: float = 1.0,
+    s_hose_hit: float = 1.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Empirical-Bayes HOSE predictive SD + sphere/count/X-H gate + disagreement variance inflation."""
     if mu_hose is None or sd_hose is None or count_hose is None or level_hose is None:
@@ -2032,7 +2044,11 @@ def inverse_variance_combine(
     nu0 = float(HOSE_FUSION_CONFIG["nu0"])
     prior_map = HOSE_FUSION_CONFIG["sigma_prior"][nucleus]
     sigma_floor = float(HOSE_FUSION_CONFIG["sigma_floor"][nucleus])
-    gnn_sd_scale = float(HOSE_FUSION_CONFIG.get("gnn_sd_scale", {}).get(nucleus, 1.0))
+    gnn_sd_scale = (
+        float(gnn_sd_scale_override)
+        if gnn_sd_scale_override is not None
+        else float(HOSE_FUSION_CONFIG.get("gnn_sd_scale", {}).get(nucleus, 1.0))
+    )
 
     valid = (
         np.isfinite(mu_hose)
@@ -2045,7 +2061,7 @@ def inverse_variance_combine(
         valid = valid & (is_ch | xh_ok)
 
     mu_out = mu_gnn.copy()
-    sd_out = sd_gnn.copy()
+    sd_out = np.clip(sd_gnn * gnn_sd_scale, 1e-4, 100.0) if gnn_sd_scale_override is not None else sd_gnn.copy()
     if np.any(valid):
         n_v = count_hose[valid].astype(np.float64)
         lv_v = level_hose[valid]
@@ -2070,9 +2086,174 @@ def inverse_variance_combine(
         mu_g_v = mu_gnn[valid]
         mu_h_v = mu_hose[valid]
         mu_out[valid] = w_g * mu_g_v + w_h * mu_h_v
-        var_out = (1.0 / inv_sum) + w_g * w_h * ((mu_g_v - mu_h_v) ** 2)
-        sd_out[valid] = np.sqrt(np.maximum(var_out, 1e-8))
+        var_out = (1.0 / inv_sum) + float(disagree_scale) * w_g * w_h * ((mu_g_v - mu_h_v) ** 2)
+        sd_out[valid] = np.sqrt(np.maximum(var_out, 1e-8)) * float(s_hose_hit)
     return mu_out, sd_out
+
+
+def student_t5_interval_68(mu: np.ndarray, sd: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Nominal 68% Student-t (nu=5) prediction interval (distinct from 1-sigma ~63.7%)."""
+    hw = STUDENT_T5_Q68 * np.maximum(sd, 0.0)
+    return mu - hw, mu + hw
+
+
+def student_t5_interval_95(mu: np.ndarray, sd: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Nominal 95% Student-t (nu=5) prediction interval (distinct from 2-sigma ~89.8%)."""
+    hw = STUDENT_T5_Q95 * np.maximum(sd, 0.0)
+    return mu - hw, mu + hw
+
+
+def read_train_scaffolds_v2_bin(path: pathlib.Path) -> Set[int]:
+    """Read and validate a FERRSCAF v1 sorted unique u64 Murcko scaffold hash table."""
+    raw = path.read_bytes()
+    if len(raw) < 16 or raw[:8] != FERRIC_SCAFFOLD_MAGIC:
+        raise ValueError(f"Invalid FERRSCAF header in {path}")
+    version, count = struct.unpack_from("<II", raw, 8)
+    if version != FERRIC_SCAFFOLD_VERSION:
+        raise ValueError(f"Unsupported FERRSCAF version {version}")
+    if len(raw) != 16 + count * 8:
+        raise ValueError(f"FERRSCAF length mismatch in {path}: {len(raw)} != {16 + count * 8}")
+    arr = np.frombuffer(raw, dtype="<u8", count=count, offset=16)
+    if count > 1 and np.any(arr[:-1] >= arr[1:]):
+        raise ValueError(f"FERRSCAF hashes not strictly ascending in {path}")
+    return set(int(x) for x in arr.tolist())
+
+
+def write_train_scaffolds_v2_bin(hashes: Sequence[int], path: pathlib.Path) -> int:
+    """Write sorted unique u64 Murcko scaffold hashes in FERRSCAF v1 binary format."""
+    uniq = sorted({int(h) for h in hashes})
+    buf = bytearray(FERRIC_SCAFFOLD_MAGIC)
+    buf.extend(struct.pack("<II", FERRIC_SCAFFOLD_VERSION, len(uniq)))
+    if uniq:
+        buf.extend(np.asarray(uniq, dtype="<u8").tobytes())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(buf))
+    return len(buf)
+
+
+def parse_scaffold_key_u64(scaffold_key: str) -> Optional[int]:
+    """Parse Rust `compute_murcko_scaffold_key` output (`SCAFFOLD_<16-hex>` or `ACYCLIC`)."""
+    k = scaffold_key.strip()
+    if k == "ACYCLIC":
+        return None
+    if not k.startswith("SCAFFOLD_"):
+        raise ValueError(f"Unexpected scaffold_key: {scaffold_key!r}")
+    return int(k[len("SCAFFOLD_"):], 16)
+
+
+def attach_uncertainty_calibration_to_v2_bundle(
+    src_bundle_path: pathlib.Path,
+    uncertainty_calibration: Dict[str, Any],
+    dst_bundle_path: pathlib.Path,
+) -> int:
+    """Update `metadata.uncertainty_calibration` in a FERRIC_NMRGNN_V2 bundle and re-sign SHA-256."""
+    raw = src_bundle_path.read_bytes()
+    if len(raw) < 52 or raw[:8] != FERRIC_NMRGNN_MAGIC:
+        raise ValueError(f"Invalid FERRIC_NMRGNN header in {src_bundle_path}")
+    version, flags, payload_len = struct.unpack_from("<III", raw, 8)
+    if version != FERRIC_NMRGNN_VERSION_V2:
+        raise ValueError(f"Expected V2 bundle, got version {version}")
+    payload = raw[52:]
+    if len(payload) != payload_len:
+        raise ValueError("Payload length mismatch")
+    if hashlib.sha256(payload).digest() != raw[20:52]:
+        raise ValueError("Source bundle SHA-256 mismatch")
+
+    meta_len = struct.unpack_from("<I", payload, 0)[0]
+    meta = json.loads(payload[4 : 4 + meta_len].decode("utf-8"))
+    meta["uncertainty_calibration"] = uncertainty_calibration
+    new_meta_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+    new_payload = struct.pack("<I", len(new_meta_bytes)) + new_meta_bytes + payload[4 + meta_len :]
+    new_digest = hashlib.sha256(new_payload).digest()
+
+    out = bytearray(FERRIC_NMRGNN_MAGIC)
+    out.extend(struct.pack("<III", version, flags, len(new_payload)))
+    out.extend(new_digest)
+    out.extend(new_payload)
+    dst_bundle_path.parent.mkdir(parents=True, exist_ok=True)
+    dst_bundle_path.write_bytes(bytes(out))
+    return len(out)
+
+
+def compute_m6_calibrated_gnn_sd(
+    aleatoric_var_raw: np.ndarray,
+    epistemic_var: np.ndarray,
+    nucleus: str,
+    cal: Dict[str, Any],
+    is_ch: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Compute M6 calibrated pre-fusion GNN SD matching Rust `NmrGnnBundle::forward_all_heavy_atoms`."""
+    if nucleus == "13C":
+        s_al = np.full_like(aleatoric_var_raw, float(cal["c13_s_al"]))
+        s_ep = np.full_like(epistemic_var, float(cal["c13_s_ep"]))
+    else:
+        assert is_ch is not None, "is_ch mask required for 1H M6 calibration"
+        s_al = np.where(is_ch, float(cal["h1_ch_s_al"]), float(cal["h1_xh_s_al"]))
+        s_ep = np.where(is_ch, float(cal["h1_ch_s_ep"]), float(cal["h1_xh_s_ep"]))
+    return np.sqrt((s_al ** 2) * aleatoric_var_raw + (s_ep ** 2) * epistemic_var)
+
+
+def apply_m6_ensemble_calibration(
+    ds: ExportedDataset,
+    rec_indices: Sequence[int],
+    nucleus: str,
+    mu_gnn: np.ndarray,
+    aleatoric_var_raw: np.ndarray,
+    epistemic_var: np.ndarray,
+    meta_pairs: Sequence[Tuple[int, int]],
+    tables: Optional[OnmrTables],
+    cal: Dict[str, Any],
+    train_scaffold_hashes: Set[int],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Full M6_alea_epi_hose_scaf_ens forward pass matching Rust `predict_nmr`."""
+    is_ch = np.array(
+        [ds.x_node[ds.records[ri]["node_offset"] + hi, 0] > 0.5 for ri, hi in meta_pairs],
+        dtype=bool,
+    )
+    sd_gnn = compute_m6_calibrated_gnn_sd(aleatoric_var_raw, epistemic_var, nucleus, cal, is_ch=is_ch)
+
+    if tables is not None:
+        recs = [ds.records[ri] for ri in rec_indices]
+        mu_h, sd_h, cnt_h, lv_h, solv_h = lookup_hose_for_records_detailed(
+            recs, tables, nucleus, for_fusion=True
+        )
+        gnn_sc = float(cal["c13_gnn_sd_scale"] if nucleus == "13C" else cal["h1_gnn_sd_scale"])
+        d_sc = float(cal["c13_disagree_scale"] if nucleus == "13C" else cal["h1_disagree_scale"])
+        h_sc = float(cal["c13_s_hose_hit"] if nucleus == "13C" else cal["h1_s_hose_hit"])
+        mu_ens, sd_ens = inverse_variance_combine(
+            mu_gnn,
+            sd_gnn,
+            mu_h,
+            sd_h,
+            cnt_h,
+            lv_h,
+            nucleus,
+            is_ch=is_ch,
+            is_solv_matched=solv_h,
+            gnn_sd_scale_override=gnn_sc,
+            disagree_scale=d_sc,
+            s_hose_hit=h_sc,
+        )
+    else:
+        gnn_sc = float(cal["c13_gnn_sd_scale"] if nucleus == "13C" else cal["h1_gnn_sd_scale"])
+        mu_ens = mu_gnn.copy()
+        sd_ens = np.clip(sd_gnn * gnn_sc, 1e-4, 100.0)
+
+    is_novel = np.array(
+        [
+            (lambda h: h is not None and h not in train_scaffold_hashes)(
+                parse_scaffold_key_u64(str(ds.records[ri]["scaffold_key"]))
+            )
+            for ri, _ in meta_pairs
+        ],
+        dtype=bool,
+    )
+    if nucleus == "13C":
+        mult = np.where(is_novel, float(cal["c13_s_novel"]), 1.0)
+    else:
+        nov_mult = np.where(is_ch, float(cal["h1_ch_s_novel"]), float(cal["h1_xh_s_novel"]))
+        mult = np.where(is_novel, nov_mult, 1.0)
+    return mu_ens, sd_ens * mult
 
 
 def classify_atom_environment(ds: ExportedDataset, rec_idx: int, heavy_idx: int) -> str:
@@ -2244,13 +2425,21 @@ def verify_pytorch_vs_rust_parity(
         ds_eval = upgrade_dataset_to_v2(ds)
         meta_v2, shared_dual, c13_members, c13_scale, h1_members, h1_scale = read_ferric_nmrgnn_v2(bundle_path)
         sigma_scale_xh = float(meta_v2.get("sigma_scale_h1_xh", 1.0))
+        cal_v1 = meta_v2.get("uncertainty_calibration")
         h1_eval_members = c13_members if shared_dual else h1_members  # type: ignore[assignment]
-        _, py_c13_mu, py_c13_sd, _, _, _ = predict_v2_ensemble_on_records(
+        _, py_c13_mu, py_c13_sd, py_c13_al, py_c13_ep, _ = predict_v2_ensemble_on_records(
             ds_eval, chosen_idx, "13C", c13_members, c13_scale, cpu_dev
         )
-        _, py_h1_mu, py_h1_sd, _, _, _ = predict_v2_ensemble_on_records(
+        _, py_h1_mu, py_h1_sd, py_h1_al, py_h1_ep, py_h1_pairs = predict_v2_ensemble_on_records(
             ds_eval, chosen_idx, "1H", h1_eval_members, h1_scale, cpu_dev, sigma_scale_xh=sigma_scale_xh
         )
+        if isinstance(cal_v1, dict):
+            py_c13_sd = compute_m6_calibrated_gnn_sd(py_c13_al, py_c13_ep, "13C", cal_v1)
+            py_h1_ch = np.array(
+                [ds_eval.x_node[ds_eval.records[ri]["node_offset"] + hi, 0] >= 0.5 for ri, hi in py_h1_pairs],
+                dtype=bool,
+            )
+            py_h1_sd = compute_m6_calibrated_gnn_sd(py_h1_al, py_h1_ep, "1H", cal_v1, is_ch=py_h1_ch)
     else:
         _, c13_members_v1, c13_scale, h1_members_v1, h1_scale = read_ferric_nmrgnn_v1(bundle_path)
         _, py_c13_mu, py_c13_sd, _, _, _ = predict_ensemble_on_records(

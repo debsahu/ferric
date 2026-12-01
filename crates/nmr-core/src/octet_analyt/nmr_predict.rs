@@ -17,7 +17,7 @@
 //! - Silverstein, R. M.; Webster, F. X.; Kiemle, D. J. *Spectrometric Identification of Organic Compounds*,
 //!   7th ed., Wiley, 2005.
 
-use crate::octet_analyt::nmr_gnn::{self, NmrGnnBundle, NmrGnnError};
+use crate::octet_analyt::nmr_gnn::{self, NmrGnnBundle, NmrGnnError, TrainScaffoldTable};
 use crate::octet_analyt::{is_metal_element, AnalytBond, AnalytMol, BondStereoTag};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -144,6 +144,18 @@ impl NmrSignal {
     /// Prediction quality tier (`good`, `medium`, `rough`).
     pub fn quality(&self, nucleus: NmrNucleus) -> ShiftQuality {
         signal_quality(self, nucleus)
+    }
+
+    /// Nominal 68% Student-t (`nu = 5`) prediction interval `(lo, hi)` in ppm
+    /// (`shift_ppm ± 1.103668 * sd_ppm`), kept distinct from the `±1 * sd_ppm` (~63.7%) band.
+    pub fn interval_68_ppm(&self) -> (f64, f64) {
+        student_t5_interval_68(self.shift_ppm, self.sd_ppm)
+    }
+
+    /// Nominal 95% Student-t (`nu = 5`) prediction interval `(lo, hi)` in ppm
+    /// (`shift_ppm ± 2.570582 * sd_ppm`), kept distinct from the `±2 * sd_ppm` (~89.8%) band.
+    pub fn interval_95_ppm(&self) -> (f64, f64) {
+        student_t5_interval_95(self.shift_ppm, self.sd_ppm)
     }
 
     /// Realized sub-peak `(ppm, intensity)` pairs at a given ¹H spectrometer frequency (`mhz_1h`).
@@ -5085,6 +5097,37 @@ pub struct NmrPredictOptions<'a> {
 
 static EMBEDDED_GNN_ENSEMBLE: OnceLock<Result<NmrGnnEnsemble, NmrGnnError>> = OnceLock::new();
 static EMBEDDED_HOSE_TABLES: OnceLock<Result<OnmrTables, String>> = OnceLock::new();
+static EMBEDDED_TRAIN_SCAFFOLDS: OnceLock<Result<TrainScaffoldTable, String>> = OnceLock::new();
+
+/// Student-t (`nu = 5`) theoretical standardized `1-sigma` (`±1.0 * sd_ppm`) coverage (~63.68%).
+pub const STUDENT_T5_COVERAGE_1SIGMA: f64 = 0.636_782_532_350_877_3;
+/// Student-t (`nu = 5`) theoretical standardized `2-sigma` (`±2.0 * sd_ppm`) coverage (~89.81%).
+pub const STUDENT_T5_COVERAGE_2SIGMA: f64 = 0.898_060_521_170_141_8;
+/// Student-t (`nu = 5`) quantile multiplier for a nominal `68%` interval (`t_{5, 0.84}`).
+pub const STUDENT_T5_QUANTILE_68: f64 = 1.103_668_272_956_062_3;
+/// Student-t (`nu = 5`) quantile multiplier for a nominal `95%` interval (`t_{5, 0.975}`).
+pub const STUDENT_T5_QUANTILE_95: f64 = 2.570_581_835_636_314_6;
+
+/// Compute the nominal `68%` Student-t (`nu = 5`) prediction interval `(lo, hi)` in ppm
+/// (`mu_ppm ± 1.103668 * sd_ppm`), kept distinct from standardized `±1 * sd_ppm` (~63.7%).
+pub fn student_t5_interval_68(mu_ppm: f64, sd_ppm: f64) -> (f64, f64) {
+    let hw = STUDENT_T5_QUANTILE_68 * sd_ppm.max(0.0);
+    (mu_ppm - hw, mu_ppm + hw)
+}
+
+/// Compute the nominal `95%` Student-t (`nu = 5`) prediction interval `(lo, hi)` in ppm
+/// (`mu_ppm ± 2.570582 * sd_ppm`), kept distinct from standardized `±2 * sd_ppm` (~89.8%).
+pub fn student_t5_interval_95(mu_ppm: f64, sd_ppm: f64) -> (f64, f64) {
+    let hw = STUDENT_T5_QUANTILE_95 * sd_ppm.max(0.0);
+    (mu_ppm - hw, mu_ppm + hw)
+}
+
+/// Compute the standardized `±n_sigma * sd_ppm` band `(lo, hi)` (`1-sigma` ~63.7%, `2-sigma` ~89.8%
+/// under Student-t `nu = 5`), kept distinct from nominal `68%` / `95%` quantile intervals.
+pub fn student_t5_sigma_band(mu_ppm: f64, sd_ppm: f64, n_sigma: f64) -> (f64, f64) {
+    let hw = n_sigma.max(0.0) * sd_ppm.max(0.0);
+    (mu_ppm - hw, mu_ppm + hw)
+}
 
 /// Lazily decode and SHA-256 verify the embedded V2 Edge-Gated ensemble (`nmr_gnn_v2.bin`).
 pub fn embedded_gnn_ensemble() -> Result<&'static NmrGnnEnsemble, NmrGnnError> {
@@ -5112,6 +5155,23 @@ pub fn try_embedded_hose_tables() -> Result<&'static OnmrTables, String> {
 /// Lazily decode the embedded Option-1 train-only HOSE lookup table (`nmr_hose_v2.onmr`).
 pub fn embedded_hose_tables() -> Option<&'static OnmrTables> {
     try_embedded_hose_tables().ok()
+}
+
+/// Lazily decode and validate the embedded sorted `u64` Bemis-Murcko training scaffold table
+/// (`nmr_train_scaffolds_v2.bin`).
+pub fn try_embedded_train_scaffolds() -> Result<&'static TrainScaffoldTable, String> {
+    EMBEDDED_TRAIN_SCAFFOLDS
+        .get_or_init(|| {
+            let bytes = include_bytes!("../../data/nmr_train_scaffolds_v2.bin");
+            TrainScaffoldTable::from_bytes(bytes)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Lazily decode the embedded Bemis-Murcko training scaffold table (`nmr_train_scaffolds_v2.bin`).
+pub fn embedded_train_scaffolds() -> Option<&'static TrainScaffoldTable> {
+    try_embedded_train_scaffolds().ok()
 }
 
 fn is_gnn_organic_element(el: &str) -> bool {
@@ -5252,16 +5312,14 @@ fn empirical_bayes_hose_var(nucleus: NmrNucleus, level: usize, sd_raw: f64, coun
 }
 
 fn fuse_gnn_and_hose(
-    nucleus: NmrNucleus,
     mu_gnn: f64,
     sd_gnn: f64,
     mu_hose: f64,
     var_hose_eff: f64,
+    gnn_sd_scale: f64,
+    disagree_scale: f64,
+    s_hose_hit: f64,
 ) -> (f64, f64) {
-    let gnn_sd_scale = match nucleus {
-        NmrNucleus::C13 => 0.85,
-        NmrNucleus::H1 => 1.0,
-    };
     let sd_g = (sd_gnn * gnn_sd_scale).clamp(1e-4, 100.0);
     let inv_g = 1.0 / (sd_g * sd_g);
     let inv_h = 1.0 / var_hose_eff.clamp(1e-6, 1e4);
@@ -5270,8 +5328,8 @@ fn fuse_gnn_and_hose(
     let w_h = inv_h / inv_sum;
     let mu = w_g * mu_gnn + w_h * mu_hose;
     let diff = mu_gnn - mu_hose;
-    let var = (1.0 / inv_sum) + w_g * w_h * diff * diff;
-    (mu, var.max(1e-8).sqrt())
+    let var = (1.0 / inv_sum) + disagree_scale * w_g * w_h * diff * diff;
+    (mu, var.max(1e-8).sqrt() * s_hose_hit)
 }
 
 fn is_valid_gnn_atom_pred(nucleus: NmrNucleus, mu_ppm: f64, sd_ppm: f64) -> bool {
@@ -5313,7 +5371,8 @@ fn predict_gnn_in_domain_atoms(
     nucleus: NmrNucleus,
     solvent: Option<&str>,
     gnn: &NmrGnnEnsemble,
-) -> Result<HashMap<usize, (f64, f64)>, String> {
+    train_scaffolds: Option<&TrainScaffoldTable>,
+) -> Result<HashMap<usize, (f64, f64, bool)>, String> {
     if !gnn.weights_trained {
         return Err(NmrGnnError::UntrainedWeights.to_string());
     }
@@ -5374,19 +5433,21 @@ fn predict_gnn_in_domain_atoms(
         return Ok(out);
     }
 
-    let run_on_mol = |target: &AnalytMol| -> Result<Vec<nmr_gnn::AtomShiftPrediction>, String> {
-        let res = match nucleus {
-            NmrNucleus::C13 => gnn.predict_c13(target, solvent),
-            NmrNucleus::H1 => gnn.predict_h1(target, solvent),
+    let is_c13 = nucleus == NmrNucleus::C13;
+    let run_on_mol =
+        |target: &AnalytMol| -> Result<(Vec<nmr_gnn::AtomShiftPrediction>, bool), String> {
+            let (preds, scaf_hash) = gnn
+                .predict_with_scaffold_hash(target, solvent, is_c13, false)
+                .map_err(|e| e.to_string())?;
+            let is_novel = train_scaffolds.is_some_and(|tbl| tbl.is_novel_hash(scaf_hash));
+            Ok((preds, is_novel))
         };
-        res.map_err(|e| e.to_string())
-    };
 
     if all_comps_in_domain
         && mol.atoms.len() <= nmr_gnn::MAX_ATOMS
         && mol.bonds.len() <= nmr_gnn::MAX_BONDS
     {
-        let preds = run_on_mol(mol)?;
+        let (preds, is_novel) = run_on_mol(mol)?;
         for p in preds {
             if !is_valid_gnn_atom_pred(nucleus, p.mu_ppm, p.sd_ppm) {
                 return Err(format!(
@@ -5397,7 +5458,7 @@ fn predict_gnn_in_domain_atoms(
                     p.sd_ppm
                 ));
             }
-            out.insert(p.mol_atom_idx, (p.mu_ppm, p.sd_ppm));
+            out.insert(p.mol_atom_idx, (p.mu_ppm, p.sd_ppm, is_novel));
         }
         return Ok(out);
     }
@@ -5436,7 +5497,7 @@ fn predict_gnn_in_domain_atoms(
                 sub_mol.bonds.push(nb);
             }
         }
-        let preds = run_on_mol(&sub_mol)?;
+        let (preds, is_novel) = run_on_mol(&sub_mol)?;
         for p in preds {
             if !is_valid_gnn_atom_pred(nucleus, p.mu_ppm, p.sd_ppm) {
                 return Err(format!(
@@ -5448,7 +5509,7 @@ fn predict_gnn_in_domain_atoms(
                 ));
             }
             if let Some(&orig_idx) = comp_atoms.get(p.mol_atom_idx) {
-                out.insert(orig_idx, (p.mu_ppm, p.sd_ppm));
+                out.insert(orig_idx, (p.mu_ppm, p.sd_ppm, is_novel));
             }
         }
     }
@@ -5538,6 +5599,17 @@ pub fn try_predict_nmr_with_options(
     solvent: Option<&str>,
     opts: &NmrPredictOptions<'_>,
 ) -> Result<NmrPrediction, String> {
+    try_predict_nmr_with_options_and_scaffolds(mol, nucleus, solvent, opts, None)
+}
+
+/// Fallible 1D ¹H or ¹³C NMR prediction with optional custom training scaffold table override (for tests).
+pub fn try_predict_nmr_with_options_and_scaffolds(
+    mol: &AnalytMol,
+    nucleus: NmrNucleus,
+    solvent: Option<&str>,
+    opts: &NmrPredictOptions<'_>,
+    custom_scaffolds: Option<&TrainScaffoldTable>,
+) -> Result<NmrPrediction, String> {
     let solvent_clean = solvent.map(str::trim).filter(|s| !s.is_empty());
     let solv_display = solvent_clean.unwrap_or("unreported").to_string();
     let solv_idx = nmr_gnn::solvent_to_index(solvent_clean);
@@ -5562,15 +5634,30 @@ pub fn try_predict_nmr_with_options(
             None
         }
     };
-    let gnn_preds = match opts.mode {
+    let (gnn_preds, gnn_cal) = match opts.mode {
         NmrPredictorMode::Ensemble | NmrPredictorMode::GnnOnly => {
             let gnn = match opts.custom_gnn {
                 Some(g) => g,
                 None => embedded_gnn_ensemble().map_err(|e| e.to_string())?,
             };
-            predict_gnn_in_domain_atoms(mol, nucleus, solvent_clean, gnn)?
+            let cal = gnn.metadata.uncertainty_calibration.as_ref();
+            if let Some(c) = cal {
+                c.validate().map_err(|e| e.to_string())?;
+            }
+            let scaffolds = if cal.is_some() {
+                match custom_scaffolds {
+                    Some(s) => Some(s),
+                    None => Some(try_embedded_train_scaffolds()?),
+                }
+            } else {
+                None
+            };
+            (
+                predict_gnn_in_domain_atoms(mol, nucleus, solvent_clean, gnn, scaffolds)?,
+                cal,
+            )
         }
-        NmrPredictorMode::HoseOnly | NmrPredictorMode::Additivity => HashMap::new(),
+        NmrPredictorMode::HoseOnly | NmrPredictorMode::Additivity => (HashMap::new(), None),
     };
 
     let centers: Vec<usize> = (0..env.atoms.len())
@@ -5611,7 +5698,7 @@ pub fn try_predict_nmr_with_options(
             }
         };
 
-        let mut member_gnn: Option<Vec<(f64, f64)>> = if matches!(
+        let mut member_gnn: Option<Vec<(f64, f64, bool)>> = if matches!(
             opts.mode,
             NmrPredictorMode::Ensemble | NmrPredictorMode::GnnOnly
         ) && !gnn_preds.is_empty()
@@ -5624,8 +5711,43 @@ pub fn try_predict_nmr_with_options(
             None
         };
         if let Some(preds) = member_gnn.as_mut() {
-            preds.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            preds.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
         }
+
+        let is_xh = env.atoms[c].el != "C";
+        let (gnn_sd_scale, disagree_scale, s_hose_hit, s_novel_mult) = match gnn_cal {
+            Some(cal) => match nucleus {
+                NmrNucleus::C13 => (
+                    cal.c13_gnn_sd_scale,
+                    cal.c13_disagree_scale,
+                    cal.c13_s_hose_hit,
+                    cal.c13_s_novel,
+                ),
+                NmrNucleus::H1 => (
+                    cal.h1_gnn_sd_scale,
+                    cal.h1_disagree_scale,
+                    cal.h1_s_hose_hit,
+                    if is_xh {
+                        cal.h1_xh_s_novel
+                    } else {
+                        cal.h1_ch_s_novel
+                    },
+                ),
+            },
+            None => (
+                match nucleus {
+                    NmrNucleus::C13 => 0.85,
+                    NmrNucleus::H1 => 1.0,
+                },
+                1.0,
+                1.0,
+                1.0,
+            ),
+        };
 
         let (raw_shift_ppm, raw_sd_ppm, sphere_level, matched_solv, source) = match opts.mode {
             NmrPredictorMode::Additivity => additivity_fallback(),
@@ -5651,7 +5773,22 @@ pub fn try_predict_nmr_with_options(
                 if let Some(preds) = member_gnn {
                     let k = preds.len() as f64;
                     let mu_avg = preds.iter().map(|p| p.0).sum::<f64>() / k;
-                    let sd_avg = preds.iter().map(|p| p.1.max(1e-3)).sum::<f64>() / k;
+                    let sd_avg = preds
+                        .iter()
+                        .map(|p| {
+                            let base_sd = if gnn_cal.is_some() {
+                                (p.1 * gnn_sd_scale).clamp(1e-4, 100.0)
+                            } else {
+                                p.1.max(1e-3)
+                            };
+                            if p.2 {
+                                base_sd * s_novel_mult
+                            } else {
+                                base_sd
+                            }
+                        })
+                        .sum::<f64>()
+                        / k;
                     (mu_avg, sd_avg, 0, None, ShiftSource::Gnn)
                 } else {
                     additivity_fallback()
@@ -5659,7 +5796,6 @@ pub fn try_predict_nmr_with_options(
             }
             NmrPredictorMode::Ensemble => {
                 if let Some(preds) = member_gnn {
-                    let is_xh = env.atoms[c].el != "C";
                     let hose_hit = hose_tables
                         .and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv, true))
                         .filter(|hit| {
@@ -5674,11 +5810,18 @@ pub fn try_predict_nmr_with_options(
                             empirical_bayes_hose_var(nucleus, hit.level, hit.sd_raw_ppm, hit.count);
                         let mut mu_sum = 0.0;
                         let mut sd_sum = 0.0;
-                        for (mu_g, sd_g) in &preds {
-                            let (mu_f, sd_f) =
-                                fuse_gnn_and_hose(nucleus, *mu_g, *sd_g, hit.shift_ppm, var_h);
+                        for (mu_g, sd_g, is_novel) in &preds {
+                            let (mu_f, sd_f) = fuse_gnn_and_hose(
+                                *mu_g,
+                                *sd_g,
+                                hit.shift_ppm,
+                                var_h,
+                                gnn_sd_scale,
+                                disagree_scale,
+                                s_hose_hit,
+                            );
                             mu_sum += mu_f;
-                            sd_sum += sd_f;
+                            sd_sum += if *is_novel { sd_f * s_novel_mult } else { sd_f };
                         }
                         let k = preds.len() as f64;
                         (
@@ -5691,7 +5834,22 @@ pub fn try_predict_nmr_with_options(
                     } else {
                         let k = preds.len() as f64;
                         let mu_avg = preds.iter().map(|p| p.0).sum::<f64>() / k;
-                        let sd_avg = preds.iter().map(|p| p.1.max(1e-3)).sum::<f64>() / k;
+                        let sd_avg = preds
+                            .iter()
+                            .map(|p| {
+                                let base_sd = if gnn_cal.is_some() {
+                                    (p.1 * gnn_sd_scale).clamp(1e-4, 100.0)
+                                } else {
+                                    p.1.max(1e-3)
+                                };
+                                if p.2 {
+                                    base_sd * s_novel_mult
+                                } else {
+                                    base_sd
+                                }
+                            })
+                            .sum::<f64>()
+                            / k;
                         (mu_avg, sd_avg, 0, None, ShiftSource::Gnn)
                     }
                 } else if let Some(hit) = hose_tables

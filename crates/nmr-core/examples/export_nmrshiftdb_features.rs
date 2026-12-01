@@ -9,10 +9,10 @@
 //! - Jonas, E.; Kuhn, S. *J. Cheminform.* **2019**, 11, 50 & Hu, W. et al. *ICLR* **2020** (GINE).
 
 use nmr_core::octet_analyt::nmr_gnn::{
-    augment_v1_to_v2_features, count_p1_6_ring_feature_diffs, solvent_name_from_index,
-    solvent_to_index, try_extract_nmr_graph_features, NmrGnnBundle, NmrGraphFeatures,
-    EDGE_FEAT_DIM, EDGE_FEAT_DIM_V2, FERRIC_NMRGNN_VERSION_V2, NODE_FEAT_DIM, NODE_FEAT_DIM_V2,
-    SOLVENT_DIM, SOLVENT_NAMES,
+    augment_v1_to_v2_features, compute_murcko_scaffold_key, count_p1_6_ring_feature_diffs,
+    solvent_name_from_index, solvent_to_index, try_extract_nmr_graph_features, NmrGnnBundle,
+    NmrGraphFeatures, TrainScaffoldTable, EDGE_FEAT_DIM, EDGE_FEAT_DIM_V2,
+    FERRIC_NMRGNN_VERSION_V2, NODE_FEAT_DIM, NODE_FEAT_DIM_V2, SOLVENT_DIM, SOLVENT_NAMES,
 };
 use nmr_core::octet_analyt::nmr_predict::{
     all_hose_codes, fnv1a_code_hash, perceive_topological_env, NmrNucleus, OnmrShiftTable,
@@ -193,7 +193,10 @@ fn print_usage() {
               --split-json <train_keys.json> --out-onmr <full.onmr> --out-pruned-onmr <pruned.onmr>\n\
          3) Run Rust FERRIC_NMRGNN_V1 inference on exported features (PyTorch parity / eval):\n\
             export_nmrshiftdb_features --predict-bundle <nmr_gnn_v1.bin> --features-dir <dir> \\\n\
-              [--split-json <keys.json>] --out-preds <preds.json>"
+              [--split-json <keys.json>] --out-preds <preds.json>\n\
+         4) Build sorted u64 train-only Murcko scaffold table (FERRSCAF v1):\n\
+            export_nmrshiftdb_features --build-scaffolds --features-dir <dir> \\\n\
+              --split-json <train_keys.json> --out-scaffolds <nmr_train_scaffolds_v2.bin>"
     );
 }
 
@@ -219,8 +222,10 @@ fn run() -> Result<(), String> {
     let mut out_pruned_onmr: Option<PathBuf> = None;
     let mut predict_bundle: Option<PathBuf> = None;
     let mut out_preds: Option<PathBuf> = None;
+    let mut out_scaffolds: Option<PathBuf> = None;
     let mut limit: Option<usize> = None;
     let mut build_hose = false;
+    let mut build_scaffolds = false;
     let mut target_agg = TargetAgg::Mean;
     let mut dump_raw_spectra: Option<PathBuf> = None;
     let mut compare_ring_fix = false;
@@ -275,6 +280,12 @@ fn run() -> Result<(), String> {
                     args.get(i).ok_or("--out-preds requires a path")?,
                 ));
             }
+            "--out-scaffolds" => {
+                i += 1;
+                out_scaffolds = Some(PathBuf::from(
+                    args.get(i).ok_or("--out-scaffolds requires a path")?,
+                ));
+            }
             "--limit" => {
                 i += 1;
                 limit = Some(
@@ -286,6 +297,9 @@ fn run() -> Result<(), String> {
             }
             "--build-hose" => {
                 build_hose = true;
+            }
+            "--build-scaffolds" => {
+                build_scaffolds = true;
             }
             "--target-agg" => {
                 i += 1;
@@ -323,6 +337,13 @@ fn run() -> Result<(), String> {
         let fdir = features_dir.ok_or("--predict-bundle requires --features-dir")?;
         let out_p = out_preds.ok_or("--predict-bundle requires --out-preds")?;
         return run_predict_bundle(&bundle_path, &fdir, split_json.as_deref(), &out_p);
+    }
+
+    if build_scaffolds {
+        let fdir = features_dir.ok_or("--build-scaffolds requires --features-dir")?;
+        let split_p = split_json.ok_or("--build-scaffolds requires --split-json")?;
+        let out_p = out_scaffolds.ok_or("--build-scaffolds requires --out-scaffolds")?;
+        return run_build_scaffolds(&fdir, &split_p, &out_p);
     }
 
     if build_hose {
@@ -872,6 +893,71 @@ fn run_build_hose(
         pruned_tables.h1.hashes.len(),
         pruned_tables.solvent_c13.as_ref().map_or(0, |t| t.hashes.len()),
         pruned_tables.solvent_h1.as_ref().map_or(0, |t| t.hashes.len()),
+    );
+    Ok(())
+}
+
+fn parse_scaffold_hash(key: &str) -> Result<Option<u64>, String> {
+    let k = key.trim();
+    if k == "ACYCLIC" {
+        return Ok(None);
+    }
+    let hex = k
+        .strip_prefix("SCAFFOLD_")
+        .ok_or_else(|| format!("Unexpected scaffold_key format: {k}"))?;
+    let h =
+        u64::from_str_radix(hex, 16).map_err(|e| format!("Invalid scaffold_key hex '{k}': {e}"))?;
+    Ok(Some(h))
+}
+
+fn run_build_scaffolds(
+    features_dir: &Path,
+    split_json: &Path,
+    out_scaffolds: &Path,
+) -> Result<(), String> {
+    let train_keys = load_split_key_set(split_json)?;
+    let records_path = features_dir.join("records.jsonl");
+    let file = File::open(&records_path)
+        .map_err(|e| format!("open {} failed: {e}", records_path.display()))?;
+    let reader = BufReader::new(file);
+
+    let mut matched_records = 0usize;
+    let mut acyclic_records = 0usize;
+    let mut hashes = Vec::new();
+    for line in reader.lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let rec: ExportedRecord = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        if !record_matches_split(&train_keys, &rec.inchikey14, &rec.mol_id, &rec.spectrum_id) {
+            continue;
+        }
+        matched_records += 1;
+        match parse_scaffold_hash(&rec.scaffold_key)? {
+            Some(h) => hashes.push(h),
+            None => acyclic_records += 1,
+        }
+    }
+    if matched_records == 0 {
+        return Err("No training records matched --split-json".to_string());
+    }
+    let table = TrainScaffoldTable::from_hashes(hashes);
+    let bytes = table.to_bytes()?;
+    TrainScaffoldTable::from_bytes(&bytes)
+        .map_err(|e| format!("Scaffold table verification failed: {e}"))?;
+    if let Some(p) = out_scaffolds.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    fs::write(out_scaffolds, &bytes)
+        .map_err(|e| format!("write {} failed: {e}", out_scaffolds.display()))?;
+    println!(
+        "Built train-only Murcko scaffold table from {} train records ({} acyclic): {} unique cyclic scaffolds, {} bytes -> {}",
+        matched_records,
+        acyclic_records,
+        table.len(),
+        bytes.len(),
+        out_scaffolds.display()
     );
     Ok(())
 }
@@ -1625,89 +1711,4 @@ fn is_connected_full_mol(mol: &AnalytMol) -> bool {
         }
     }
     count == n
-}
-
-/// Canonical 2D Bemis-Murcko ring-system + linker scaffold hash (`SCAFFOLD_<16-hex>` or `ACYCLIC`).
-fn compute_murcko_scaffold_key(features: &NmrGraphFeatures) -> String {
-    let n = features.num_atoms;
-    if n == 0 {
-        return "ACYCLIC".to_string();
-    }
-    let mut adj: Vec<Vec<(usize, u8)>> = vec![Vec::new(); n];
-    for (ei, &[s, d]) in features.edge_index.iter().enumerate() {
-        let e_row = &features.edge_attr[ei * EDGE_FEAT_DIM..(ei + 1) * EDGE_FEAT_DIM];
-        let b_code = if e_row[3] > 0.5 {
-            4u8
-        } else if e_row[2] > 0.5 {
-            3
-        } else if e_row[1] > 0.5 {
-            2
-        } else {
-            1
-        };
-        adj[s].push((d, b_code));
-    }
-
-    // Iteratively peel degree-1 terminal acyclic leaves.
-    let mut active = vec![true; n];
-    let mut deg: Vec<usize> = adj.iter().map(|a| a.len()).collect();
-    let mut q: VecDeque<usize> = (0..n).filter(|&i| deg[i] <= 1).collect();
-    while let Some(u) = q.pop_front() {
-        if !active[u] {
-            continue;
-        }
-        active[u] = false;
-        for &(v, _) in &adj[u] {
-            if active[v] {
-                deg[v] = deg[v].saturating_sub(1);
-                if deg[v] <= 1 {
-                    q.push_back(v);
-                }
-            }
-        }
-    }
-
-    let kept: Vec<usize> = (0..n).filter(|&i| active[i]).collect();
-    if kept.is_empty() {
-        return "ACYCLIC".to_string();
-    }
-
-    // Canonical 4-round Weisfeiler-Lehman node refinement on the pruned Murcko graph.
-    let mut labels: Vec<String> = kept
-        .iter()
-        .map(|&i| {
-            let x_row = &features.x_node[i * NODE_FEAT_DIM..(i + 1) * NODE_FEAT_DIM];
-            let arom = u8::from(x_row[29] > 0.5);
-            format!("{}:{}:{}", features.heavy_elements[i], deg[i], arom)
-        })
-        .collect();
-    let mut local_idx = vec![usize::MAX; n];
-    for (li, &orig) in kept.iter().enumerate() {
-        local_idx[orig] = li;
-    }
-
-    for _ in 0..4 {
-        let mut next = Vec::with_capacity(kept.len());
-        for (li, &orig) in kept.iter().enumerate() {
-            let mut nbs: Vec<String> = adj[orig]
-                .iter()
-                .filter_map(|&(nb, bcode)| {
-                    let lnb = local_idx[nb];
-                    (lnb != usize::MAX).then(|| format!("{bcode}:{}", labels[lnb]))
-                })
-                .collect();
-            nbs.sort();
-            next.push(format!("{}({})", labels[li], nbs.join(",")));
-        }
-        labels = next;
-    }
-
-    labels.sort();
-    let canonical = labels.join("|");
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in canonical.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("SCAFFOLD_{h:016x}")
 }
