@@ -535,3 +535,54 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 - **Clean-Room Literature Citations**: Full clean-room citations (including Han et al. 2022, Bremser 1978, Pretsch/Grant-Paul/Lindeman-Adams/Dorman-Jautelat-Roberts/Kalinowski/Silverstein, Xu et al. 2025 exact title external comparison) + `nmrshiftdb2` Open Content Data attribution.
 - **User/CLI/GUI Contract**: Deterministic Round-3 doc-table generator/validator (`scripts/sync_v0190_docs_tables.py` + `docs/benchmarks/v0190_r3_small_molecule_report.json`, `R2-P1-3`), same-fold Fold-0 all-11-run ablations without post-hoc selection rules (`P2-1`), `NEW_2024_EXTERNAL_NMRNET_TEST` + per-nucleus `ik14` counts + CIs + sigma coverage + zero-metal organic reality check + `"previously viewed"` disclosures (`P2-2`), `NMRNet` `pre3D`/`regen3D` + unshipped scaffold + Zenodo `19142375` checkpoint caveats + `boot_win_frac` + HOSE-covered 5-way comparison (`P2-3`), calibration/additivity provenance clarity (`P2-4`, `P2-5`), and `P2-14` tracking in `TODO.md`.
 - **Quantitative Done Gate**: `python3 scripts/sync_v0190_docs_tables.py --check`, `python3 scripts/build_docs_manual.py --out target/manual --check`, `python3 scripts/check_docs_cli_flags.py --check`, `python3 scripts/verify_p17_preregistration.py --check`, `python3 scripts/package_release.py --self-test`, and clean-room token / zero-em-dash audits pass with `0`-byte diff on `docs/specs/03-assignment.md`. `[x]`
+
+---
+
+## Phase 25: Small-Molecule NMR DFT Pretraining, Solvent Physics & OOD Calibration (`v0.19.1`)
+
+### T25.1: Continuous Solvent Physics & Intramolecular H-Bond Conditioning (`v0.19.1`) `[ ]`
+- **Task ID**: `T25.1`
+- **Owned Files/Modules**: `crates/nmr-core/src/octet_analyt/nmr_gnn.rs`, `crates/nmr-core/src/octet_analyt/nmr_predict.rs`, `crates/nmr-core/examples/export_nmrshiftdb_features.rs`
+- **Clean-Room Literature Citations**: Abraham (*Chem. Soc. Rev.* 1993; solvation parameters $\alpha, \beta, \pi^*$); Kamlet, Abboud, Abraham & Taft (*J. Org. Chem.* 1983); Reichardt (*Solvents and Solvent Effects in Organic Chemistry*, 4th ed.).
+- **User/CLI/GUI Contract**: Replace the 7-class solvent one-hot vector with continuous physical solvent descriptors (dielectric constant $\varepsilon$, Abraham hydrogen-bond acidity $\alpha$ / basicity $\beta$, dipolarity $\pi^*$) alongside explicit intramolecular H-bond chelate/exchange features for `X-H` (`OH`, `NH`, `SH`) protons, preserving full atom/bond/Kekule order invariance and `<= 5.0 MB` embedded asset limits.
+- **Quantitative Done Gate**: Held-out `1H X-H` and solvent-sensitive `13C`/`1H` MAE improve vs `v0.19.0` on frozen `R2_DEV` CV with `0 / 4,278` order-invariance regressions and `< 1e-4 ppm` Rust-vs-Python parity. `[ ]`
+
+### T25.2: Scaffold-Aware OOD Sigma Calibration, Open Experimental Expansion & Unseen Holdout (`v0.19.1`) `[ ]`
+- **Task ID**: `T25.2`
+- **Owned Files/Modules**: `scripts/build_nmr_shift_models.py`, `docs/benchmarks/`, `docs/specs/22-small-molecule-nmr-prediction.md`
+- **Clean-Room Literature Citations**: Kuhn & Johnson (*Applied Predictive Modeling*, scaffold split validation); Vovk, Gammerman & Shafer (conformal/out-of-distribution calibration).
+- **User/CLI/GUI Contract**: Calibrate Student-$t$ sigma scaling on scaffold-disjoint and HOSE-miss strata targeting `~68%` `1s` coverage on OOD cohorts (addressing the `47.1%` OOD `1H` `1s` coverage observed on `2024`), ingest additional open-license experimental spectra (NP-MRD, BMRB small molecules, post-2023 open deposits deduplicated by canonical InChIKey-14), and lock a **genuinely unseen** post-2024 external holdout cohort before any training run.
+- **Quantitative Done Gate**: Pre-registered freeze SHA-256 recorded prior to holdout scoring; OOD `1s` empirical coverage lies within `[62%, 74%]` and non-overlapping experimental training coverage expands without leakage (`0` holdout `InChIKey-14` matches). `[ ]`
+
+### T25.3: Open-License DFT Pretraining & Experimental Fine-Tuning (`v0.19.1`) `[ ]`
+- **Task ID**: `T25.3`
+- **Owned Files/Modules**: `scripts/build_nmr_shift_models.py`, `crates/nmr-core/data/{nmr_gnn_v2.bin,nmr_hose_v2.onmr}`, `docs/specs/22-small-molecule-nmr-prediction.md`, `THIRD_PARTY.md`
+- **Clean-Room Literature Citations**: Jonas & Kuhn (*J. Cheminform.* 2019); Han et al. (*PCCP* 2022); Xu et al. (*Sci. Bull.* 2025); open CC-BY/CC0 DFT NMR shielding corpora (`QM9-NMR` / open DFT datasets with full license attribution in `THIRD_PARTY.md`).
+- **User/CLI/GUI Contract**: Pretrain the compact pure-Rust GNN trunk on open-license DFT chemical shifts (strictly excluding holdout `InChIKey-14`s) and fine-tune on the expanded experimental dataset while preserving the single-file quantized binary (`<= 5.0 MB` total embedded assets) and `~5 ms/mol` pure-Rust/WASM CPU inference.
+- **Quantitative Done Gate**: Closes novel-scaffold `13C` / `1H` RMSE gap vs `v0.19.0` on Scaffold and unseen post-2024 cohorts with `< 1e-4 ppm` Rust-vs-Python parity, `<= 5.0 MB` asset size, and zero regressions on all 6 `AGENTS.md` protein solver gates. `[ ]`
+
+---
+
+## Phase 26: 3D-to-2D Ring-Current Physics Distillation & Optional Pure-Rust 3D Mode (`v0.19.2`)
+
+### T26.1: Clean-Room 3D Conformer Teacher (`v0.19.2`) `[ ]`
+- **Task ID**: `T26.1`
+- **Owned Files/Modules**: `scripts/build_nmr_3d_teacher.py` (offline trainer/distillation pipeline), `docs/specs/22-small-molecule-nmr-prediction.md`
+- **Clean-Room Literature Citations**: Haigh & Mallion (*Prog. NMR Spectrosc.* 1979); Johnson & Bovey (*J. Chem. Phys.* 1958); McConnell (*J. Chem. Phys.* 1957, magnetic anisotropy); Han et al. (*PCCP* 2022); Zhou et al. (*ICLR* 2023).
+- **User/CLI/GUI Contract**: Train a 3D conformer teacher incorporating interatomic radial-basis distance encodings, explicit Haigh-Mallion/Johnson-Bovey aromatic ring-current geometric features, carbonyl/alkyne anisotropy terms, steric compression, and through-space H-bond geometry over Boltzmann-weighted conformer ensembles on DFT + experimental shifts.
+- **Quantitative Done Gate**: Teacher surpasses 2D-only baseline on `Scaffold` and `1H C-H`/`All-1H` CV folds with documented provenance and zero holdout overlap. `[ ]`
+
+### T26.2: 3D-to-2D Knowledge Distillation into Pure-Rust Student (`v0.19.2`) `[ ]`
+- **Task ID**: `T26.2`
+- **Owned Files/Modules**: `crates/nmr-core/src/octet_analyt/nmr_gnn.rs`, `crates/nmr-core/data/nmr_gnn_v2.bin`, `scripts/build_nmr_shift_models.py`
+- **Clean-Room Literature Citations**: Hinton, Vinyals & Dean (2015, knowledge distillation); clean-room multi-conformer student distillation citations as in `T26.1`.
+- **User/CLI/GUI Contract**: Distill the 3D ring-current teacher representations and Boltzmann conformer shift targets into the compact pure-Rust/WASM 2D student so default `ferric chem` inference stays zero-conformer, `<= 5.0 MB`, and `~5 ms/mol` on CPU while capturing 3D shielding inductive biases.
+- **Quantitative Done Gate**: Achieves target `All-1H MAE <= 0.18 ppm` / `RMSE <= 0.30 ppm` gate on held-out experimental splits, improves novel-scaffold `1H` vs `v0.19.0` without added runtime latency, and maintains `0` order-invariance regressions and `< 1e-4 ppm` Rust-vs-Python parity. `[ ]`
+
+### T26.3: Optional Pure-Rust 3D Conformer Refinement & Single-Shot Unseen Evaluation (`v0.19.2`) `[ ]`
+- **Task ID**: `T26.3`
+- **Owned Files/Modules**: `crates/nmr-core/src/octet_mol/`, `crates/nmr-core/src/octet_analyt/{nmr_gnn,nmr_predict}.rs`, `crates/nmr-cli/src/chem_cmd.rs`, `docs/specs/22-small-molecule-nmr-prediction.md`, `docs/manual/05-nmr1d-multiplets-and-dosy.md`
+- **Clean-Room Literature Citations**: Riniker & Landrum (*J. Chem. Inf. Model.* 2015, ETKDG conformer principles); Crippen & Havel (*Distance Geometry and Molecular Conformation*, 1988).
+- **User/CLI/GUI Contract**: Expose an opt-in pure-Rust distance-geometry 3D conformer refinement + through-space ring-current/anisotropy scoring mode on `ferric chem` for stereoisomers and high-uncertainty protons while keeping default fast 2D mode unchanged, and execute a frozen single-shot benchmark against 3D Transformer baselines on the unseen post-2024 holdout.
+- **Quantitative Done Gate**: Pre-registered freeze manifest locked before single-shot holdout evaluation; both default 2D distilled and opt-in 3D modes pass order-invariance, WASM, CLI/manual, Packaging, P17, and all 6 `AGENTS.md` protein solver gates with zero regressions. `[ ]`
+
