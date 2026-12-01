@@ -23,6 +23,12 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 <!-- V0190-SYNC:END changelog_v0190_metrics -->
 - **Ensemble Fusion, CLI, GUI & Uncertainty Calibration (`T24.4`, `T24.5`)**:
   - Added `R2_DEV` OOF-tuned `prefer_solv` HOSE fusion (`prefer_solv_ge3`, `prefer_solv_ge2`, `solv_matched_only`), CLI `--per-atom-out`, exporter `--target-agg`, `--compare-ring-fix`, and `--dump-raw-spectra`, strict `--eval` HOSE coverage & `[fallback: additivity]` markers, `Octet` & 1D Stack solvent `ComboBox` (`P1-9`), Student-$t(\nu=5)$ heteroscedastic `octet_assign` matching (`P1-7`), and full `P2-1`–`P2-5` / `P2-14` documentation in Spec 22, manual, roadmap, TODO, README, and `THIRD_PARTY.md`.
+- **Maintainer Release Exception (`2026-11-30`, `v0.19.0` only) & Known Limitations**:
+  - **Accuracy-gate exception (`190.gate:P1-1` all-1H, `190.core:P1-2` additivity)**: Per maintainer (`(M)`) decision on `2026-11-30`, `v0.19.0` may ship with its missed accuracy gates recorded strictly as a **release exception for `v0.19.0` only**, NOT a gate change or a PASS. Original gate limits (`All-1H <= 0.18 / 0.30 ppm`, `13C <= 1.45 / 2.80 ppm`, `Additivity 13C <= 3.80 ppm`), every `MISS` verdict across cohorts, and open `[ ]` tracking of `T24.1` and `T24.3` remain unchanged. This exception does NOT waive `R3-P1-1` or `R3-P1-2`, and does NOT authorize a push or tag prior to Claude's Round-4 approval marker.
+  - **Known limitations (`v0.19.0` release notes)**:
+    * `All-1H` gate missed across all four previously viewed cohorts (`InChIKey-14` `0.1853 / 0.4223 ppm` vs `<= 0.18 / 0.30`, `Scaffold` `0.2312 / 0.5103 ppm`, `NEW_2024_EXTERNAL_NMRNET_TEST` organic `0.2831 / 0.5091 ppm`, full+OM `0.3161 / 0.5431 ppm`); `13C RMSE` also missed on `2024` (`3.0995` organic / `5.9081` full+OM).
+    * `Additivity 13C` (`<= 3.80 ppm`) hits `3.7827 ppm` point estimate on `InChIKey-14` with `95% CI [3.7076, 3.8635]` crossing `3.80`, and misses on `Scaffold` (`3.9840 ppm`) and `2024` (`4.0444 ppm` organic / `4.5356 ppm` full+OM).
+    * **Kekule perception on conjugated macrocycles and `Se+`/`Te+` rings**: Per maintainer decision on `2026-11-30`, the Kekule code fix for conjugated macrocycles (`> 18` pi atoms, e.g., chlorins/porphyrins) and `Se+`/`Te+` rings is deferred to `v0.19.1` (`T25.0` in `TODO.md`); predictions on different Kekule representations of such systems can differ in `v0.19.0`.
 
 ---
 
