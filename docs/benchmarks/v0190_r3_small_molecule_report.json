@@ -151,12 +151,26 @@
     "final_manifest_rewritten_after_first_eval": true,
     "evaluator_edited_after_second_eval_cisd3_pdata_flag_only": true,
     "first_eval_outputs_overwritten": true,
-    "r3_freeze_manifest_correction_sha256": "a1c12868d85d5ac64743dc7de3b2ddb8c76352f3e7ae8732e2fba160b0becd5a",
     "run_stepc_r3_py_manifest_bytes": 81333,
     "run_stepc_r3_py_manifest_sha256": "e01a4471fecf26b39915f3fb0f90cd7c4117a87a1b8f09572b90ebb38a724d9f",
     "run_stepc_r3_py_on_disk_bytes": 81320,
     "run_stepc_r3_py_on_disk_sha256": "cf7178968ce1b66d0a7ced4aa7c5e3ee11cbccd6f35a55227ff1b08738a0da58",
-    "evaluation_history_summary": "Model commit 3db8a88 (19:36:35 EST) and target/release/ferric (19:37:58 EST) preceded all evaluations. Attempt 0 (19:44:48) failed on CLI flag guards before scoring. Run 1 (19:46:38..19:52:28) scored Cohorts 1-3 and original 99-ik14 Cohort 4 before crashing on leading newlines in the newly added 1,467-record new_2024_external.sdf. run_stepc_r3.py:1028 was fixed and R3_FREEZE_MANIFEST.json was rewritten (19:52:44); Run 2 (19:52:49..20:00:14) completed and overwrote Run 1 files. After Run 2, --ignored was removed from the CISD3 pdata cargo test invocation (20:01:54, 81,333 B e01a4471... -> 81,320 B cf717896...) and stepc_r3_master_report.json was rewritten (20:01:55). Run 1 outputs/manifest are unavailable for independent comparison, though committed 3db8a88 reproduces all reported CLI predictions."
+    "evaluation_history_summary": "Model commit 3db8a88 (19:36:35 EST) and target/release/ferric (19:37:58 EST) preceded all evaluations. Initial R3_FREEZE_MANIFEST.json (e43ee95d8b3c875d9dd67ccbf88bc53e91b7e52fb68c826f0d13d06c8c283b40) was written at 19:44:44 EST before Attempt 0. Attempt 0 (19:44:48..19:46:09 EST, transcript L155) scored all 7 Cohort 1 evaluations (v0.18.0, additivity, hose, gnn, gnn+hose, full-HOSE) and Cohort 2 scaffold v0.18.0 (19:46:08) before failing at Cohort 2 scaffold additivity (19:46:09). After fixing Cohort 2 flag wiring, R3_FREEZE_MANIFEST.json was rewritten (1a6f7ccca621fade099bdc5d6886a57e8be208f0d3987231746f14b27bdfd344, 19:46:38..19:46:49). Run 1 (19:46:38..19:52:28) scored Cohorts 1-3 and original 99-ik14 Cohort 4 before crashing on leading newlines in new_2024_external.sdf. The 81,333-byte run_stepc_r3.py (e01a4471...) was saved at 19:52:43 after Run 1, R3_FREEZE_MANIFEST.json was rewritten a second time (d57fb7b9e31d46d7a47f98f11335f35b2ccea6e1e753b972643ff3b2b469c2d7, 19:52:44), and Run 2 (19:52:49..20:00:14) used that 81,333-byte evaluator for Run 2 only, overwriting Attempt 0 and Run 1 output files. After Run 2, --ignored was removed from the CISD3 pdata cargo test invocation (20:01:54, 81,333 B e01a4471... -> 81,320 B cf717896...) and stepc_r3_master_report.json was rewritten (20:01:55). Attempt 0 and Run 1 outputs and earlier manifests are unavailable for independent comparison, though committed 3db8a88 reproduces the four InChIKey-14 files Claude checked (GNN+HOSE, GNN, HOSE, and additivity) byte-for-byte. Superseded Attempt 0 details in R3_FREEZE_MANIFEST_CORRECTION_20261130.json (a1c12868...) are corrected in R3_FREEZE_MANIFEST_CORRECTION_20261130_R5.json (64899d671a08...).",
+    "r3_freeze_manifest_correction_r4_sha256": "a1c12868d85d5ac64743dc7de3b2ddb8c76352f3e7ae8732e2fba160b0becd5a",
+    "r3_freeze_manifest_correction_r5_sha256": "64899d671a0866ff51c23064d1c64324d4513a8158973baea563a9edf77b96a0",
+    "r3_freeze_manifest_all_three_sha256": {
+      "initial_194444_est": "e43ee95d8b3c875d9dd67ccbf88bc53e91b7e52fb68c826f0d13d06c8c283b40",
+      "post_attempt0_194649_est": "1a6f7ccca621fade099bdc5d6886a57e8be208f0d3987231746f14b27bdfd344",
+      "post_run1_195244_est": "d57fb7b9e31d46d7a47f98f11335f35b2ccea6e1e753b972643ff3b2b469c2d7"
+    },
+    "attempt0_and_run1_outputs_overwritten": true,
+    "evaluator_81333b_used_for_run2_only": true,
+    "claude_byte_for_byte_reproduced_files": [
+      "ik14_ensemble.tsv (GNN+HOSE)",
+      "ik14_gnn.tsv (GNN)",
+      "ik14_hose.tsv (HOSE)",
+      "ik14_additivity.tsv (additivity)"
+    ]
   },
   "dataset_and_reexport": {
     "meta_r3_stats": {
@@ -337,9 +351,13 @@
         "unique_ik14_total": 1423,
         "records_total": 1467,
         "unique_ik14_in_nmrnet_train": 1139,
-        "unique_ik14_in_nmrnet_test_unseen_by_both": 297,
-        "records_in_nmrnet_test_unseen_by_both": 299,
-        "in_nmrnet_lmdb_valid_unseen_by_both_ik14": 279
+        "unique_ik14_in_nmrnet_test_ferric_unseen": 297,
+        "records_in_nmrnet_test_ferric_unseen": 299,
+        "in_nmrnet_lmdb_valid_ferric_unseen_ik14": 279,
+        "ferric_overlap_ik14": 0,
+        "nmrnet_train_overlap_ik14_in_297_test_candidates": 13,
+        "nmrnet_train_overlap_full_inchikey": 0,
+        "original_overlap_audit_misnomer_note": "The original overlap_audit.json (fab1c8d5...) used an 'unseen by both' field name for these 297 candidates because audit_overlap.py removed FERRIC training data only without excluding NMRNet's training portion. That 'unseen by both' name is wrong: 13 of 297 candidates (8 of 99 scored, 5 of 40 organic) overlap NMRNet's training portion by InChIKey-14 (0 full InChIKey). Future holdouts and NMRNet comparisons must use the corrected filter excluding both tools' training sets."
       }
     },
     "e1_label_noise_r2_dev": {
@@ -15907,7 +15925,14 @@
     "cohort_status": "previously_viewed",
     "leakage_audit": {
       "new_2024_unique_ik14_with_shifts": 99,
-      "overlap_with_ferric_local_dataset": 0
+      "overlap_with_ferric_local_dataset": 0,
+      "nmrnet_comparison_status": "not overlap-free",
+      "overlap_with_nmrnet_train_ik14_in_297_candidates": 13,
+      "overlap_with_nmrnet_train_ik14_in_99_scored": 8,
+      "overlap_with_nmrnet_train_ik14_in_40_organic_scored": 5,
+      "overlap_with_nmrnet_train_full_inchikey": 0,
+      "scored_13c_overlap_ik14": 0,
+      "note": "FERRIC overlap is 0 (0/1,423 in 44,279 FERRIC records). For NMRNet, the 99-ik14 comparison is not overlap-free by InChIKey-14 (8/99 scored, 5/40 organic; 0 full InChIKey)."
     },
     "organic_chem_eval_subset": {
       "n_total_cohort_atoms": 2146,
@@ -18844,7 +18869,7 @@
           "status": "MISS"
         }
       },
-      "nmrnet_train_overlap_note": "1,139 / 1,423 unique InChIKey-14 structures appear in NMRNet training data; keep the original 99-ik14 NEW_2024_EXTERNAL_NMRNET_TEST cohort as the 2024 NMRNet comparison.",
+      "nmrnet_train_overlap_note": "1,139 / 1,423 unique InChIKey-14 structures appear in NMRNet training data; the 99-ik14 NEW_2024_EXTERNAL_NMRNET_TEST cohort is also not overlap-free for NMRNet (0 FERRIC overlap; 13 / 297 candidates and 8 / 99 scored, including 5 / 40 organic, overlap NMRNet train by InChIKey-14; 0 full InChIKey; see cohort_4_posthoc_nmrnet_overlap_sensitivity).",
       "ferric_cli_parent_atom_all_1h": {
         "n_rows": 3700,
         "mae": 0.2519,
@@ -19525,7 +19550,7 @@
           "status": "MISS"
         }
       },
-      "nmrnet_train_overlap_note": "1,139 / 1,423 unique InChIKey-14 structures appear in NMRNet training data; keep the original 99-ik14 NEW_2024_EXTERNAL_NMRNET_TEST cohort as the 2024 NMRNet comparison."
+      "nmrnet_train_overlap_note": "1,139 / 1,423 unique InChIKey-14 structures appear in NMRNet training data; the 99-ik14 NEW_2024_EXTERNAL_NMRNET_TEST cohort is also not overlap-free for NMRNet (0 FERRIC overlap; 13 / 297 candidates and 8 / 99 scored, including 5 / 40 organic, overlap NMRNet train by InChIKey-14; 0 full InChIKey; see cohort_4_posthoc_nmrnet_overlap_sensitivity)."
     },
     "organic_1h_gap_note": "Organic subset excludes all metals (0 organometallics); All-1H and 1H C-H gaps on NEW_2024_EXTERNAL organic molecules are intrinsic 2D/shift-distribution generalization errors and are NOT attributable to organometallics."
   },
@@ -20090,6 +20115,157 @@
       },
       "te_plus_note": "Te+ analogues also differ with Kekule form and route through the additivity fallback",
       "sydnone_charge_form_caveat": "N-phenylsydnone alternate zwitterionic formal-charge Lewis SMILES ([O-]C1=C[N+](Ph)=NO1 vs O=C1C=[N+](Ph)[N-]O1) differ; invariant within O=c1c[n+](-c2ccccc2)[n-]o1"
+    }
+  },
+  "cohort_4_posthoc_nmrnet_overlap_sensitivity": {
+    "ferric_overlap_ik14": 0,
+    "nmrnet_train_overlap_ik14_in_297_candidates": 13,
+    "nmrnet_train_overlap_ik14_in_99_scored": 8,
+    "nmrnet_train_overlap_ik14_in_40_organic_scored": 5,
+    "nmrnet_train_overlap_full_inchikey": 0,
+    "nmrnet_comparison_label": "not overlap-free",
+    "original_audit_misnomer": "overlap_audit.json and audit_overlap.py used an 'unseen by both' field name for the 297 candidates because the filter removed FERRIC training data only without excluding NMRNet training structures; that 'unseen by both' name is wrong and future holdouts and NMRNet comparisons must exclude both.",
+    "inchikey14_match_note": "Full InChIKeys do not overlap; exact cause of the 13 InChIKey-14 matches is not inferred.",
+    "overlap_13_in_297_candidates": [
+      "AYIUOMOTFKXBSJ",
+      "CDOOAUSHHFGWSA",
+      "DGEYAYYQHZQORP",
+      "GIXHWYXAPBEUJI",
+      "JTJDLJMVBZZACL",
+      "KDFPKYXLDWZTDT",
+      "LOTMGRJAEQTVHF",
+      "OMASCUHTNSOPQK",
+      "PVFKLOSKDANCJL",
+      "RBTROQHBNLSUTL",
+      "XPSUJJSVFGRUGM",
+      "ZRUSJGCTVVAQEA",
+      "ZXLQGUQHHAEEHL"
+    ],
+    "overlap_8_in_99_scored_1h_only": [
+      {
+        "inchikey14": "AYIUOMOTFKXBSJ",
+        "mol_ids": [
+          "nmrnet2024_20168443_test_1655"
+        ],
+        "organic_subset": false,
+        "n_13C_scored": 0,
+        "n_1H_scored": 3
+      },
+      {
+        "inchikey14": "DGEYAYYQHZQORP",
+        "mol_ids": [
+          "nmrnet2024_20165834_test_1090"
+        ],
+        "organic_subset": false,
+        "n_13C_scored": 0,
+        "n_1H_scored": 4
+      },
+      {
+        "inchikey14": "JTJDLJMVBZZACL",
+        "mol_ids": [
+          "nmrnet2024_20174398_test_6391"
+        ],
+        "organic_subset": true,
+        "n_13C_scored": 0,
+        "n_1H_scored": 23
+      },
+      {
+        "inchikey14": "LOTMGRJAEQTVHF",
+        "mol_ids": [
+          "nmrnet2024_20174645_test_7752"
+        ],
+        "organic_subset": true,
+        "n_13C_scored": 0,
+        "n_1H_scored": 15
+      },
+      {
+        "inchikey14": "PVFKLOSKDANCJL",
+        "mol_ids": [
+          "nmrnet2024_20175566_test_8224"
+        ],
+        "organic_subset": true,
+        "n_13C_scored": 0,
+        "n_1H_scored": 15
+      },
+      {
+        "inchikey14": "XPSUJJSVFGRUGM",
+        "mol_ids": [
+          "nmrnet2024_20167789_test_3479"
+        ],
+        "organic_subset": true,
+        "n_13C_scored": 0,
+        "n_1H_scored": 16
+      },
+      {
+        "inchikey14": "ZRUSJGCTVVAQEA",
+        "mol_ids": [
+          "nmrnet2024_20168554_test_7483"
+        ],
+        "organic_subset": false,
+        "n_13C_scored": 0,
+        "n_1H_scored": 5
+      },
+      {
+        "inchikey14": "ZXLQGUQHHAEEHL",
+        "mol_ids": [
+          "nmrnet2024_20167375_test_144"
+        ],
+        "organic_subset": true,
+        "n_13C_scored": 0,
+        "n_1H_scored": 23
+      }
+    ],
+    "overlap_5_unscored_in_297": [
+      "CDOOAUSHHFGWSA",
+      "GIXHWYXAPBEUJI",
+      "KDFPKYXLDWZTDT",
+      "OMASCUHTNSOPQK",
+      "RBTROQHBNLSUTL"
+    ],
+    "posthoc_1h_sensitivity_from_saved_predictions": {
+      "source_files": [
+        "/Users/debsahu/.gemini/antigravity/brain/39f4489b-181d-4609-91f8-9369a7c6aaa5/scratch/v0190_r3/stepc_r3/n24_ik14_ensemble.tsv",
+        "/Users/debsahu/.gemini/antigravity/brain/39f4489b-181d-4609-91f8-9369a7c6aaa5/scratch/v0190_r3/stepc_r3/n24_full_ensemble.tsv",
+        "/Users/debsahu/.gemini/antigravity/brain/39f4489b-181d-4609-91f8-9369a7c6aaa5/scratch/v0190_r2/nmrnet/eval_new_2024_external_nmrnet_test.jsonl",
+        "/Users/debsahu/.gemini/antigravity/brain/39f4489b-181d-4609-91f8-9369a7c6aaa5/scratch/v0190_r2/stepc_eval/new_2024_atom_map.jsonl"
+      ],
+      "organic_all_not_overlap_free": {
+        "n_structures_ik14": 27,
+        "n_atoms_1H": 811,
+        "ferric_1H_mae": 0.2831,
+        "ferric_1H_rmse": 0.5091,
+        "nmrnet_1H_mae": 0.1669,
+        "nmrnet_1H_rmse": 0.2997
+      },
+      "organic_overlap_removed_posthoc": {
+        "n_structures_ik14": 22,
+        "n_atoms_1H": 719,
+        "ferric_1H_mae": 0.2993,
+        "ferric_1H_rmse": 0.5345,
+        "nmrnet_1H_mae": 0.177,
+        "nmrnet_1H_rmse": 0.3153
+      },
+      "with_organometallics_all_not_overlap_free": {
+        "n_structures_ik14": 67,
+        "n_atoms_1H": 986,
+        "ferric_1H_mae": 0.3161,
+        "ferric_1H_rmse": 0.5431,
+        "nmrnet_1H_mae": 0.1837,
+        "nmrnet_1H_rmse": 0.3281
+      },
+      "with_organometallics_overlap_removed_posthoc": {
+        "n_structures_ik14": 59,
+        "n_atoms_1H": 882,
+        "ferric_1H_mae": 0.3317,
+        "ferric_1H_rmse": 0.5665,
+        "nmrnet_1H_mae": 0.1945,
+        "nmrnet_1H_rmse": 0.3439
+      },
+      "conclusions": [
+        "None of the 8 overlapping scored structures have scored 13C shifts, so 13C metrics are completely unchanged.",
+        "FERRIC still misses the All-1H gate across both overlap-removed subsets (0.2993/0.5345 organic; 0.3317/0.5665 with organometallics).",
+        "Training-set overlap in NMRNet does not explain FERRIC's accuracy gap to NMRNet."
+      ]
     }
   }
 }
