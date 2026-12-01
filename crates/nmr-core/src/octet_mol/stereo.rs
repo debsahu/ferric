@@ -379,9 +379,22 @@ pub struct AromaticityResult {
     pub aromatic_bonds: Vec<bool>,
 }
 
+/// Maximum cycle and fused-perimeter length considered for Huckel 4n+2 aromaticity.
+/// Covers macrocycles up to 26 atoms (e.g. 12/14/16/18/22/26-atom annulenes, porphyrins,
+/// chlorins, corroles, phthalocyanines, sapphyrins, and hexaphyrins).
+const MAX_AROM_CYCLE_LEN: usize = 26;
+
+fn mix_canon_u64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
 /// Canonical, strictly atom-order, bond-order, and Kekule-form invariant Huckel 4n+2
 /// aromaticity perception over 2-edge-connected ring blocks `B` (Tarjan bridges) and all
-/// minimal elementary simple cycles (`len 3..=8`, keeping all shortest-path ties).
+/// minimal elementary simple cycles (`len 3..=MAX_AROM_CYCLE_LEN`, keeping all shortest-path ties)
+/// inside the pi-eligible subgraph `P` of `B`.
 pub(crate) fn perceive_huckel_graph_aromaticity<F>(
     n_atoms: usize,
     cov_edges: &[(usize, usize, usize)],
@@ -449,16 +462,12 @@ where
         let mut block_orig_bonds: BTreeSet<usize> = BTreeSet::new();
         let mut block_edges: Vec<(usize, usize, usize)> =
             Vec::with_capacity(block_local_edges.len());
-        let mut b_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); bn];
         for &le in &block_local_edges {
             let (ga, gb, bi) = cov_edges[le];
             let la = global_to_local[&ga];
             let lb = global_to_local[&gb];
-            let be_idx = block_edges.len();
             block_edges.push((la, lb, bi));
             block_orig_bonds.insert(bi);
-            b_adj[la].push((lb, be_idx));
-            b_adj[lb].push((la, be_idx));
         }
 
         // Compute per-atom pi contribution across the ENTIRE block B.
@@ -467,41 +476,96 @@ where
             pi_map.push(pi_contrib_in_block(ga, &block_orig_bonds));
         }
 
-        // Find ALL canonical minimal simple cycles (len 3..=8) by shortest paths in B \ {e},
-        // keeping all tied shortest paths, deduplicated by sorted vertex set (BTreeSet<usize>).
+        // Restrict cycle search to the 2-edge-connected pi-eligible subgraph P of B so
+        // non-conjugated sp3 bridges (e.g. reduced pyrroline rings in chlorins or alkyl straps)
+        // never shortcut a conjugated macrocycle bond.
+        let p_raw_edges: Vec<(usize, usize, usize)> = block_edges
+            .iter()
+            .copied()
+            .filter(|&(la, lb, _)| pi_map[la].is_some() && pi_map[lb].is_some())
+            .collect();
+        if p_raw_edges.len() < 3 {
+            continue;
+        }
+        let p_bridges = tarjan_bridges_for_edges(bn, &p_raw_edges);
+        let mut p_edges: Vec<(usize, usize, usize)> = Vec::with_capacity(p_raw_edges.len());
+        let mut p_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); bn];
+        for (idx, &edge) in p_raw_edges.iter().enumerate() {
+            if !p_bridges[idx] {
+                let pe_idx = p_edges.len();
+                p_edges.push(edge);
+                p_adj[edge.0].push((edge.1, pe_idx));
+                p_adj[edge.1].push((edge.0, pe_idx));
+            }
+        }
+        if p_edges.len() < 3 {
+            continue;
+        }
+
+        // Canonical 2-round Weisfeiler-Lehman atom colors in P (strictly index-independent).
+        let mut atom_colors: Vec<u64> = (0..bn)
+            .map(|li| {
+                let p = pi_map[li].unwrap_or(99) as u64;
+                let deg = p_adj[li].len() as u64;
+                mix_canon_u64((p << 16) ^ deg)
+            })
+            .collect();
+        let mut next_colors = vec![0u64; bn];
+        for _ in 0..2 {
+            for li in 0..bn {
+                if p_adj[li].is_empty() {
+                    next_colors[li] = atom_colors[li];
+                    continue;
+                }
+                let mut nbs: Vec<u64> =
+                    p_adj[li].iter().map(|&(nxt, _)| atom_colors[nxt]).collect();
+                nbs.sort_unstable();
+                let mut h = mix_canon_u64(atom_colors[li]);
+                for c in nbs {
+                    h = mix_canon_u64(h ^ c);
+                }
+                next_colors[li] = h;
+            }
+            std::mem::swap(&mut atom_colors, &mut next_colors);
+        }
+        for adj_list in &mut p_adj {
+            adj_list.sort_by_key(|&(nxt, _)| (atom_colors[nxt], nxt));
+        }
+
+        // Find ALL canonical minimal simple cycles (len 3..=MAX_AROM_CYCLE_LEN) by shortest paths
+        // in P \ {e}, keeping all tied shortest paths, deduplicated by sorted vertex set.
+        let max_path_len = MAX_AROM_CYCLE_LEN - 1;
         let mut cycle_map: BTreeMap<BTreeSet<usize>, BTreeSet<usize>> = BTreeMap::new();
         let mut dist_u = vec![usize::MAX; bn];
         let mut dist_v = vec![usize::MAX; bn];
-        let mut paths_u = vec![0u32; bn];
 
-        for (be_idx, &(lu, lv, base_orig_bi)) in block_edges.iter().enumerate() {
+        for (pe_idx, &(lu, lv, base_orig_bi)) in p_edges.iter().enumerate() {
             dist_u.fill(usize::MAX);
-            paths_u.fill(0);
             let mut bq = VecDeque::new();
             dist_u[lu] = 0;
-            paths_u[lu] = 1;
             bq.push_back(lu);
+            let mut max_d = max_path_len;
             while let Some(cur) = bq.pop_front() {
                 let d = dist_u[cur];
-                if d >= 7 {
+                if d >= max_d {
                     continue;
                 }
-                let cp = paths_u[cur];
-                for &(nxt, ei) in &b_adj[cur] {
-                    if ei == be_idx {
+                for &(nxt, ei) in &p_adj[cur] {
+                    if ei == pe_idx {
                         continue;
                     }
                     if dist_u[nxt] == usize::MAX {
                         dist_u[nxt] = d + 1;
-                        paths_u[nxt] = cp;
-                        bq.push_back(nxt);
-                    } else if dist_u[nxt] == d + 1 {
-                        paths_u[nxt] = paths_u[nxt].saturating_add(cp).min(512);
+                        if nxt == lv {
+                            max_d = d + 1;
+                        } else {
+                            bq.push_back(nxt);
+                        }
                     }
                 }
             }
             let d = dist_u[lv];
-            if d == usize::MAX || !(2..=7).contains(&d) {
+            if d == usize::MAX || !(2..=max_path_len).contains(&d) {
                 continue;
             }
 
@@ -514,11 +578,11 @@ where
                 if dv >= d {
                     continue;
                 }
-                for &(nxt, ei) in &b_adj[cur] {
-                    if ei == be_idx {
+                for &(nxt, ei) in &p_adj[cur] {
+                    if ei == pe_idx {
                         continue;
                     }
-                    if dist_v[nxt] == usize::MAX {
+                    if dist_u[nxt] <= d && dist_v[nxt] == usize::MAX {
                         dist_v[nxt] = dv + 1;
                         bq.push_back(nxt);
                     }
@@ -529,9 +593,9 @@ where
             struct PathCollectCtx<'a> {
                 lv: usize,
                 d: usize,
-                be_idx: usize,
-                b_adj: &'a [Vec<(usize, usize)>],
-                block_edges: &'a [(usize, usize, usize)],
+                pe_idx: usize,
+                p_adj: &'a [Vec<(usize, usize)>],
+                p_edges: &'a [(usize, usize, usize)],
                 block_atoms_vec: &'a [usize],
                 dist_u: &'a [usize],
                 dist_v: &'a [usize],
@@ -546,7 +610,7 @@ where
                 v_stack: &mut Vec<usize>,
                 e_stack: &mut Vec<usize>,
             ) {
-                if ctx.emitted_count >= 256 {
+                if ctx.emitted_count >= 2048 {
                     return;
                 }
                 if cur == ctx.lv {
@@ -559,15 +623,15 @@ where
                     return;
                 }
                 let nd = depth + 1;
-                for &(nxt, ei) in &ctx.b_adj[cur] {
-                    if ei == ctx.be_idx {
+                for &(nxt, ei) in &ctx.p_adj[cur] {
+                    if ei == ctx.pe_idx {
                         continue;
                     }
                     if ctx.dist_u[nxt] == nd
                         && ctx.dist_u[nxt].saturating_add(ctx.dist_v[nxt]) == ctx.d
                     {
                         v_stack.push(nxt);
-                        e_stack.push(ctx.block_edges[ei].2);
+                        e_stack.push(ctx.p_edges[ei].2);
                         dfs_paths(ctx, nxt, nd, v_stack, e_stack);
                         e_stack.pop();
                         v_stack.pop();
@@ -581,9 +645,9 @@ where
             let mut ctx = PathCollectCtx {
                 lv,
                 d,
-                be_idx,
-                b_adj: &b_adj,
-                block_edges: &block_edges,
+                pe_idx,
+                p_adj: &p_adj,
+                p_edges: &p_edges,
                 block_atoms_vec: &block_atoms_vec,
                 dist_u: &dist_u,
                 dist_v: &dist_v,
@@ -594,18 +658,30 @@ where
             dfs_paths(&mut ctx, lu, 0, &mut v_stack, &mut e_stack);
         }
 
-        // Keep only pi-eligible elementary cycles.
-        let elig_cycles: Vec<(BTreeSet<usize>, BTreeSet<usize>)> = cycle_map
-            .into_iter()
-            .filter(|(vset, _)| vset.iter().all(|ga| pi_map[global_to_local[ga]].is_some()))
-            .collect();
+        // All cycles in `cycle_map` already consist exclusively of pi-eligible atoms in P.
+        let elig_cycles: Vec<(BTreeSet<usize>, BTreeSet<usize>)> = cycle_map.into_iter().collect();
         let m_rings = elig_cycles.len();
         if m_rings == 0 {
             continue;
         }
 
-        // Build ring-adjacency graph (two cycles are adjacent iff they share >= 1 bond).
-        let mut ring_adj: Vec<Vec<usize>> = vec![Vec::new(); m_rings];
+        // Canonical cycle signature (size, edge count, sorted canonical atom colors) for order-invariant neighbor ranking.
+        type CycleSig = (usize, usize, Vec<u64>);
+        let cycle_sigs: Vec<CycleSig> = elig_cycles
+            .iter()
+            .map(|(vset, eset)| {
+                let mut cols: Vec<u64> = vset
+                    .iter()
+                    .map(|ga| atom_colors[global_to_local[ga]])
+                    .collect();
+                cols.sort_unstable();
+                (vset.len(), eset.len(), cols)
+            })
+            .collect();
+
+        // Build ring-adjacency graph (two cycles are adjacent iff they share >= 1 bond)
+        // and count shared bonds per adjacent pair.
+        let mut shared_counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         let mut bond_to_rings: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (ri, (_, eset)) in elig_cycles.iter().enumerate() {
             for &bi in eset {
@@ -617,27 +693,71 @@ where
                 for idx_b in (idx_a + 1)..r_list.len() {
                     let ra = r_list[idx_a];
                     let rb = r_list[idx_b];
-                    ring_adj[ra].push(rb);
-                    ring_adj[rb].push(ra);
+                    let pair = if ra < rb { (ra, rb) } else { (rb, ra) };
+                    *shared_counts.entry(pair).or_insert(0) += 1;
                 }
             }
         }
-        for nbs in &mut ring_adj {
-            nbs.sort_unstable();
-            nbs.dedup();
+        let mut ring_adj: Vec<Vec<usize>> = vec![Vec::new(); m_rings];
+        for &(ra, rb) in shared_counts.keys() {
+            ring_adj[ra].push(rb);
+            ring_adj[rb].push(ra);
         }
 
+        // For blocks with > 24 rings, rank neighbors canonically by (shared_bonds desc, cycle_sig asc)
+        // and keep up to 16 neighbors plus all ties at the 16th cutoff (capped at 64), then symmetrize
+        // so subset enumeration with `nb > start` remains strictly atom- and bond-order invariant.
+        let sym_adj: Vec<Vec<usize>> = if m_rings <= 24 {
+            for nbs in &mut ring_adj {
+                nbs.sort_unstable();
+            }
+            ring_adj
+        } else {
+            let mut kept: Vec<Vec<usize>> = vec![Vec::new(); m_rings];
+            for r in 0..m_rings {
+                let mut ranked: Vec<(std::cmp::Reverse<usize>, &CycleSig, usize)> = ring_adj[r]
+                    .iter()
+                    .map(|&nb| {
+                        let pair = if r < nb { (r, nb) } else { (nb, r) };
+                        let sc = shared_counts[&pair];
+                        (std::cmp::Reverse(sc), &cycle_sigs[nb], nb)
+                    })
+                    .collect();
+                ranked.sort();
+                if ranked.len() <= 16 {
+                    kept[r] = ranked.into_iter().map(|(_, _, nb)| nb).collect();
+                } else {
+                    let cutoff_key = (ranked[15].0, ranked[15].1);
+                    for (sc, sig, nb) in ranked {
+                        if kept[r].len() < 16 || ((sc, sig) == cutoff_key && kept[r].len() < 64) {
+                            kept[r].push(nb);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut sym: Vec<Vec<usize>> = vec![Vec::new(); m_rings];
+            for (u, nbs) in kept.iter().enumerate() {
+                for &v in nbs {
+                    sym[u].push(v);
+                    sym[v].push(u);
+                }
+            }
+            for nbs in &mut sym {
+                nbs.sort_unstable();
+                nbs.dedup();
+            }
+            sym
+        };
+
         // Enumerate connected cycle subsets S of size 1..=4 (canonical sorted-index deduplication).
-        // For blocks with > 24 rings, run bounded per-ring BFS fusion up to 4 rings per starting ring
-        // (and max 12 neighbors per step) so large polycycles remain fast and order-invariant.
         let mut seen_subsets: BTreeSet<Vec<usize>> = BTreeSet::new();
-        let high_deg_cap = if m_rings > 24 { 12usize } else { usize::MAX };
 
         fn collect_subsets(
             start: usize,
             cur: &mut Vec<usize>,
-            ring_adj: &[Vec<usize>],
-            high_deg_cap: usize,
+            sym_adj: &[Vec<usize>],
             seen_subsets: &mut BTreeSet<Vec<usize>>,
         ) {
             if !seen_subsets.insert(cur.clone()) {
@@ -648,7 +768,7 @@ where
             }
             let mut cand_nbs: Vec<usize> = Vec::new();
             for &r in cur.iter() {
-                for &nb in ring_adj[r].iter().take(high_deg_cap) {
+                for &nb in &sym_adj[r] {
                     if nb > start && !cur.contains(&nb) {
                         cand_nbs.push(nb);
                     }
@@ -659,22 +779,14 @@ where
             for nb in cand_nbs {
                 let pos = cur.binary_search(&nb).unwrap_err();
                 cur.insert(pos, nb);
-                collect_subsets(start, cur, ring_adj, high_deg_cap, seen_subsets);
+                collect_subsets(start, cur, sym_adj, seen_subsets);
                 cur.remove(pos);
             }
         }
 
-        if m_rings <= 24 {
-            for start in 0..m_rings {
-                let mut cur = vec![start];
-                collect_subsets(start, &mut cur, &ring_adj, high_deg_cap, &mut seen_subsets);
-            }
-        } else {
-            // Order-invariant per-ring BFS fusion up to 4 rings per starting ring.
-            for start in 0..m_rings {
-                let mut cur = vec![start];
-                collect_subsets(start, &mut cur, &ring_adj, high_deg_cap, &mut seen_subsets);
-            }
+        for start in 0..m_rings {
+            let mut cur = vec![start];
+            collect_subsets(start, &mut cur, &sym_adj, &mut seen_subsets);
         }
 
         for subset in &seen_subsets {
@@ -689,7 +801,7 @@ where
                 .into_iter()
                 .filter_map(|(bi, cnt)| (cnt % 2 == 1).then_some(bi))
                 .collect();
-            if sym_diff.len() < 3 || sym_diff.len() > 18 {
+            if sym_diff.len() < 3 || sym_diff.len() > MAX_AROM_CYCLE_LEN {
                 continue;
             }
 
@@ -791,7 +903,7 @@ fn mol_pi_contrib_in_block(
                 BondKind::Triple => return None,
                 BondKind::Double => {
                     let zv = mol.atoms[v].z;
-                    if matches!(zv, 7 | 8 | 16 | 34) {
+                    if matches!(zv, 7 | 8 | 16 | 34 | 52) {
                         exo_double_hetero = true;
                     } else {
                         return None;
@@ -803,7 +915,8 @@ fn mol_pi_contrib_in_block(
     }
 
     let total_deg = nbs.len() + mol.implicit_hydrogens(u) as usize;
-    if total_deg >= 4 || endo_block_double > 1 {
+    let allow_deg4_pv = a.z == 15 && a.formal_charge == 0 && total_deg == 4;
+    if (total_deg >= 4 && !allow_deg4_pv) || endo_block_double > 1 {
         return None;
     }
 
@@ -841,15 +954,19 @@ fn mol_pi_contrib_in_block(
         (8, 0) | (16, 0) | (34, 0) | (52, 0) => {
             (endo_block_double == 0 && !exo_double_hetero && total_deg == 2).then_some(2)
         }
-        (8, 1) | (16, 1) => {
+        (8, 1) | (16, 1) | (34, 1) | (52, 1) => {
             ((endo_block_double == 1 || has_unkek_arom) && !exo_double_hetero && total_deg == 2)
                 .then_some(1)
         }
         (5, 0) => (endo_block_double == 0 && !exo_double_hetero && total_deg == 3).then_some(0),
+        (5, -1) => {
+            ((endo_block_double == 1 || has_unkek_arom) && !exo_double_hetero && total_deg == 3)
+                .then_some(1)
+        }
         (15, 0) | (33, 0) => {
             if !exo_double_hetero
                 && (endo_block_double == 1 || (has_unkek_arom && endo_block_double == 0))
-                && total_deg == 2
+                && (total_deg == 2 || (a.z == 15 && total_deg == 4))
             {
                 Some(1)
             } else if !exo_double_hetero && endo_block_double == 0 && total_deg == 3 {
@@ -860,6 +977,279 @@ fn mol_pi_contrib_in_block(
         }
         _ => None,
     }
+}
+
+/// Edmonds (1965) blossom alternating-path check in component `0..k`:
+/// returns `true` iff an `M`-alternating path exists between the two unmatched vertices `s` and `t`.
+fn edmonds_has_augmenting_path(
+    k: usize,
+    adj: &[Vec<(usize, usize)>],
+    mate: &[Option<usize>],
+    s: usize,
+    t: usize,
+    forbid_pair: Option<(usize, usize)>,
+    forbid_edge: Option<(usize, usize)>,
+) -> bool {
+    use std::collections::VecDeque;
+
+    let is_forbidden_node =
+        |u: usize| -> bool { matches!(forbid_pair, Some((a, b)) if u == a || u == b) };
+    let is_forbidden_edge = |u: usize, v: usize| -> bool {
+        matches!(forbid_edge, Some((a, b)) if (u == a && v == b) || (u == b && v == a))
+    };
+
+    let mut base: Vec<usize> = (0..k).collect();
+    let mut parent: Vec<Option<usize>> = vec![None; k];
+    // -1 = unvisited, 0 = even (S), 1 = odd (T)
+    let mut state: Vec<i8> = vec![-1; k];
+    let mut q: VecDeque<usize> = VecDeque::new();
+    state[s] = 0;
+    q.push_back(s);
+
+    let lca =
+        |mut a: usize, mut b: usize, base: &[usize], parent: &[Option<usize>]| -> Option<usize> {
+            let mut used = vec![false; k];
+            loop {
+                a = base[a];
+                used[a] = true;
+                match mate[a] {
+                    Some(ma) => a = parent[ma]?,
+                    None => break,
+                }
+            }
+            loop {
+                b = base[b];
+                if used[b] {
+                    return Some(b);
+                }
+                let mb = mate[b]?;
+                b = parent[mb]?;
+            }
+        };
+
+    let mark_path = |mut v: usize,
+                     b_lca: usize,
+                     mut child: usize,
+                     base: &[usize],
+                     parent: &mut [Option<usize>],
+                     blossom: &mut [bool]| {
+        while base[v] != b_lca {
+            let Some(mv) = mate[v] else {
+                break;
+            };
+            blossom[base[v]] = true;
+            blossom[base[mv]] = true;
+            parent[v] = Some(child);
+            child = mv;
+            let Some(next_v) = parent[mv] else {
+                break;
+            };
+            v = next_v;
+        }
+    };
+
+    while let Some(v) = q.pop_front() {
+        for &(to, _) in &adj[v] {
+            if is_forbidden_node(to)
+                || is_forbidden_edge(v, to)
+                || base[v] == base[to]
+                || mate[v] == Some(to)
+            {
+                continue;
+            }
+            if to == t {
+                return true;
+            }
+            if state[to] == -1 {
+                let Some(nxt) = mate[to] else {
+                    continue;
+                };
+                parent[to] = Some(v);
+                state[to] = 1;
+                state[nxt] = 0;
+                q.push_back(nxt);
+            } else if state[to] == 0 {
+                let Some(b_lca) = lca(v, to, &base, &parent) else {
+                    continue;
+                };
+                let mut blossom = vec![false; k];
+                mark_path(v, b_lca, to, &base, &mut parent, &mut blossom);
+                mark_path(to, b_lca, v, &base, &mut parent, &mut blossom);
+                for i in 0..k {
+                    if blossom[base[i]] {
+                        base[i] = b_lca;
+                        if state[i] == 1 {
+                            state[i] = 0;
+                            q.push_back(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detect bonds in a Kekule graph that lie on at least one alternating cycle of the double-bond
+/// matching (Lovasz-Plummer matching-covered / resonance-variable edges).
+///
+/// The returned `Vec<bool>` (indexed by `orig_bond_idx`) is 100% invariant to atom/bond ordering
+/// and Kekule double-bond placement across any H-preserving, charge-preserving resonance forms.
+pub fn find_kekule_variable_bonds(
+    n: usize,
+    cov_edges: &[(usize, usize, usize)],
+    bond_orders: &[u8],
+) -> Vec<bool> {
+    let mut out = vec![false; bond_orders.len()];
+    if n < 4 || cov_edges.len() < 4 {
+        return out;
+    }
+
+    let mol_bridges = tarjan_bridges_for_edges(n, cov_edges);
+    let mut dbl_cnt = vec![0usize; n];
+    let mut triple_cnt = vec![0usize; n];
+    let mut has_exo_dbl = vec![false; n];
+    for (le, &(u, v, bi)) in cov_edges.iter().enumerate() {
+        let ord = bond_orders[bi];
+        if ord >= 3 {
+            triple_cnt[u] += 1;
+            triple_cnt[v] += 1;
+        } else if ord == 2 {
+            dbl_cnt[u] += 1;
+            dbl_cnt[v] += 1;
+            if mol_bridges[le] {
+                has_exo_dbl[u] = true;
+                has_exo_dbl[v] = true;
+            }
+        }
+    }
+
+    let mut in_v: Vec<bool> = (0..n)
+        .map(|u| triple_cnt[u] == 0 && dbl_cnt[u] == 1 && !has_exo_dbl[u])
+        .collect();
+
+    // Iteratively keep only 2-edge-connected components of V_match whose every atom retains its
+    // unique double bond inside the surviving subgraph.
+    let mut surv_edges: Vec<(usize, usize, usize)>;
+    loop {
+        let cand_edges: Vec<(usize, usize, usize)> = cov_edges
+            .iter()
+            .copied()
+            .filter(|&(u, v, bi)| in_v[u] && in_v[v] && matches!(bond_orders[bi], 1 | 2))
+            .collect();
+        if cand_edges.len() < 4 {
+            return out;
+        }
+        let bridges = tarjan_bridges_for_edges(n, &cand_edges);
+        surv_edges = cand_edges
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, e)| (!bridges[i]).then_some(e))
+            .collect();
+        if surv_edges.len() < 4 {
+            return out;
+        }
+        let mut surv_dbl = vec![0usize; n];
+        let mut surv_deg = vec![0usize; n];
+        for &(u, v, bi) in &surv_edges {
+            surv_deg[u] += 1;
+            surv_deg[v] += 1;
+            if bond_orders[bi] == 2 {
+                surv_dbl[u] += 1;
+                surv_dbl[v] += 1;
+            }
+        }
+        let mut changed = false;
+        for u in 0..n {
+            if in_v[u] && (surv_dbl[u] != 1 || surv_deg[u] < 2) {
+                in_v[u] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Partition surviving subgraph into connected components.
+    let mut full_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    for &(u, v, bi) in &surv_edges {
+        full_adj[u].push((v, bi));
+        full_adj[v].push((u, bi));
+    }
+
+    let mut visited = vec![false; n];
+    for start in 0..n {
+        if !in_v[start] || visited[start] {
+            continue;
+        }
+        let mut comp_nodes = Vec::new();
+        let mut stack = vec![start];
+        visited[start] = true;
+        while let Some(u) = stack.pop() {
+            comp_nodes.push(u);
+            for &(v, _) in &full_adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        let k = comp_nodes.len();
+        if k < 4 {
+            continue;
+        }
+        let mut global_to_local = vec![usize::MAX; n];
+        for (li, &ga) in comp_nodes.iter().enumerate() {
+            global_to_local[ga] = li;
+        }
+        let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); k];
+        let mut mate: Vec<Option<usize>> = vec![None; k];
+        let mut comp_edges: Vec<(usize, usize, usize)> = Vec::new();
+        for &ga in &comp_nodes {
+            let lu = global_to_local[ga];
+            for &(gb, bi) in &full_adj[ga] {
+                let lv = global_to_local[gb];
+                adj[lu].push((lv, bi));
+                if lu < lv {
+                    comp_edges.push((lu, lv, bi));
+                    if bond_orders[bi] == 2 {
+                        mate[lu] = Some(lv);
+                        mate[lv] = Some(lu);
+                    }
+                }
+            }
+        }
+        if mate.iter().any(|m| m.is_none()) {
+            continue;
+        }
+
+        for &(u, v, bi) in &comp_edges {
+            if bond_orders[bi] == 1 {
+                let (Some(su), Some(tv)) = (mate[u], mate[v]) else {
+                    continue;
+                };
+                if su == tv {
+                    continue;
+                }
+                let mut m_uv = mate.clone();
+                m_uv[su] = None;
+                m_uv[tv] = None;
+                if edmonds_has_augmenting_path(k, &adj, &m_uv, su, tv, Some((u, v)), None) {
+                    out[bi] = true;
+                }
+            } else if bond_orders[bi] == 2 {
+                let mut m_wo = mate.clone();
+                m_wo[u] = None;
+                m_wo[v] = None;
+                if edmonds_has_augmenting_path(k, &adj, &m_wo, u, v, None, Some((u, v))) {
+                    out[bi] = true;
+                }
+            }
+        }
+    }
+
+    out
 }
 
 /// Perceive Hückel $4n+2$ aromatic atoms and bonds across isolated and fused ring systems.
@@ -977,14 +1367,16 @@ pub fn kekulize(mol: &mut Molecule) -> Result<(), ChemError> {
                     Some(false)
                 }
             }
-            (8, 1) | (16, 1) => Some(true),
+            (8, 1) | (16, 1) | (34, 1) | (52, 1) => Some(true),
             (5, 0) => Some(false),
+            (5, -1) => Some(true),
             (15, 0) | (33, 0) => {
                 let h = eh.unwrap_or(0);
-                if arom_deg + non_arom_order + h >= 3 {
-                    Some(false)
-                } else {
+                let sigma = arom_deg + non_arom_order + h;
+                if sigma < 3 || (a.z == 15 && sigma == 4) {
                     Some(true)
+                } else {
+                    Some(false)
                 }
             }
             _ => None,
@@ -3040,4 +3432,351 @@ pub fn perceive_axial_chirality(mol: &Molecule) -> BTreeMap<usize, AxialChiralit
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::octet_mol::smiles_inchi::parse_smiles;
+
+    #[test]
+    fn test_p2_2_m_rings_gt_24_order_invariant() {
+        // Construct a fused polycyclic conjugated graph with >24 minimal rings and high ring
+        // adjacency degree (>16 neighbors for the hub ring) and verify atom-index permutation
+        // invariance of `perceive_huckel_graph_aromaticity`.
+        // Base graph: 26 fused 6-membered rings sharing bonds around a central 26-atom wheel
+        // (1 inner 26-cycle + 26 outer 6-cycles sharing edges with the inner cycle and neighbors,
+        // so m_rings = 27 > 24 and the inner 26-cycle has ring_adj degree 26 > 16).
+        let n_hub = 26usize;
+        let mut base_edges: Vec<(usize, usize)> = Vec::new();
+        for i in 0..n_hub {
+            base_edges.push((i, (i + 1) % n_hub));
+        }
+        // Attach 4-atom outer bridges (0->a->b->c->d->1) on every hub edge to form 26 outer 6-rings.
+        let mut next_atom = n_hub;
+        for i in 0..n_hub {
+            let a = next_atom;
+            let b = next_atom + 1;
+            let c = next_atom + 2;
+            let d = next_atom + 3;
+            next_atom += 4;
+            base_edges.push((i, a));
+            base_edges.push((a, b));
+            base_edges.push((b, c));
+            base_edges.push((c, d));
+            base_edges.push((d, (i + 1) % n_hub));
+        }
+        let n_atoms = next_atom;
+        let cov_edges: Vec<(usize, usize, usize)> = base_edges
+            .iter()
+            .enumerate()
+            .map(|(bi, &(u, v))| (u, v, bi))
+            .collect();
+
+        let (base_a, base_b) =
+            perceive_huckel_graph_aromaticity(n_atoms, &cov_edges, cov_edges.len(), |_, _| Some(1));
+        // Inner 26-cycle has 26 pi electrons (4*6+2) and outer 6-cycles have 6 pi electrons.
+        assert!(base_a.iter().all(|&x| x));
+        assert!(base_b.iter().all(|&x| x));
+
+        // Now test a non-aromatic hub (24-atom hub = 4n) with 24 outer 6-rings + 1 non-aromatic
+        // bridge so m_rings = 25 > 24 and hub degree = 24 > 16, across 6 permutations.
+        let n_hub2 = 24usize;
+        let mut edges2: Vec<(usize, usize)> = Vec::new();
+        for i in 0..n_hub2 {
+            edges2.push((i, (i + 1) % n_hub2));
+        }
+        let mut na = n_hub2;
+        for i in 0..n_hub2 {
+            let a = na;
+            let b = na + 1;
+            let c = na + 2;
+            let d = na + 3;
+            na += 4;
+            edges2.push((i, a));
+            edges2.push((a, b));
+            edges2.push((b, c));
+            edges2.push((c, d));
+            edges2.push((d, (i + 1) % n_hub2));
+        }
+        // Add one 4-ring chord between hub atoms 0 and 2 so an additional 4-ring enters m_rings (>25).
+        edges2.push((0, 2));
+        let cov2: Vec<(usize, usize, usize)> = edges2
+            .iter()
+            .enumerate()
+            .map(|(bi, &(u, v))| (u, v, bi))
+            .collect();
+        let (ref_a, ref_b) = perceive_huckel_graph_aromaticity(na, &cov2, cov2.len(), |u, _| {
+            // Make atom 1 have 0 pi (e.g. C=O) so local symmetries break cleanly.
+            if u == 1 {
+                Some(0)
+            } else {
+                Some(1)
+            }
+        });
+
+        for seed in 1u64..=6 {
+            let mut rng = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mut next_r = || {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                rng >> 32
+            };
+            let mut atom_perm: Vec<usize> = (0..na).collect();
+            for i in (1..na).rev() {
+                let j = (next_r() as usize) % (i + 1);
+                atom_perm.swap(i, j);
+            }
+            let mut old_to_new = vec![0usize; na];
+            for (new_i, &old_i) in atom_perm.iter().enumerate() {
+                old_to_new[old_i] = new_i;
+            }
+            let mut perm_edges: Vec<(usize, usize, usize)> = cov2
+                .iter()
+                .map(|&(u, v, bi)| (old_to_new[u], old_to_new[v], bi))
+                .collect();
+            for i in (1..perm_edges.len()).rev() {
+                let j = (next_r() as usize) % (i + 1);
+                perm_edges.swap(i, j);
+            }
+            let (pa, pb) =
+                perceive_huckel_graph_aromaticity(na, &perm_edges, cov2.len(), |u, _| {
+                    if u == old_to_new[1] {
+                        Some(0)
+                    } else {
+                        Some(1)
+                    }
+                });
+            for old_u in 0..na {
+                assert_eq!(
+                    ref_a[old_u], pa[old_to_new[old_u]],
+                    "m_rings>24 atom aromaticity diverged at seed={seed}, atom={old_u}"
+                );
+            }
+            assert_eq!(
+                ref_b, pb,
+                "m_rings>24 bond aromaticity diverged at seed={seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_se_te_cation_and_macrocycle_aromaticity_and_kekulize() {
+        // 1. Se+ and Te+ 6-membered heterocycles (both Kekule forms and aromatic SMILES)
+        for smi_pair in [
+            ["CC1=CC=CC=[Se+]1", "CC1=[Se+]C=CC=C1", "Cc1cccc[se+]1"],
+            ["CC1=CC=CC=[Te+]1", "CC1=[Te+]C=CC=C1", "Cc1cccc[te+]1"],
+        ] {
+            for smi in smi_pair {
+                let mut mol = parse_smiles(smi).unwrap_or_else(|e| panic!("{smi}: {e}"));
+                let arom = perceive_aromaticity(&mol);
+                assert_eq!(
+                    arom.aromatic_atoms.iter().filter(|&&b| b).count(),
+                    6,
+                    "{smi} must perceive 6 aromatic ring atoms"
+                );
+                assert_eq!(
+                    arom.aromatic_bonds.iter().filter(|&&b| b).count(),
+                    6,
+                    "{smi} must perceive 6 aromatic ring bonds"
+                );
+                kekulize(&mut mol).unwrap_or_else(|e| panic!("kekulize {smi}: {e}"));
+                let arom_after = perceive_aromaticity(&mol);
+                assert_eq!(arom_after.aromatic_atoms, arom.aromatic_atoms);
+                assert_eq!(arom_after.aromatic_bonds, arom.aromatic_bonds);
+            }
+        }
+
+        // 2. Neutral Te(0) tellurophene + exocyclic C=Te aromatic pyridone analogue
+        for (smi, exp_arom) in [
+            ("c1cc[te]c1", 5usize),
+            ("C1=CC=C[Te]1", 5),
+            ("O=c1cccc[nH]1", 6),
+            ("C1=CC(=[Te])C=CN1", 6),
+        ] {
+            let mut mol = parse_smiles(smi).unwrap_or_else(|e| panic!("{smi}: {e}"));
+            let arom = perceive_aromaticity(&mol);
+            assert_eq!(
+                arom.aromatic_atoms.iter().filter(|&&b| b).count(),
+                exp_arom,
+                "{smi} aromatic atom count"
+            );
+            kekulize(&mut mol).unwrap();
+            assert_eq!(perceive_aromaticity(&mol), arom);
+        }
+
+        // 3. 12-atom, 14-atom, and 16-atom conjugated macrocycles across Kekule forms
+        let macro_pairs: &[(&str, &str, usize)] = &[
+            // 12-atom bis-pyrrole macrocycle (14 pi electrons, scaffold 20176779)
+            (
+                "C1=CC2=CC=CC3=CC=C(C=CC=C1N2)N3",
+                "N1C2=CC=C1C=CC=C1NC(=CC=C2)C=C1",
+                16,
+            ),
+            // 14-annulene (14 pi electrons)
+            ("C1=CC=CC=CC=CC=CC=CC=C1", "C=1C=CC=CC=CC=CC=CC=CC1", 14),
+            // Porphine (16-atom inner 18-pi cycle + 2 NH pyrrole 5-rings = 20 aromatic atoms)
+            (
+                "C1=CC2=CC3=CC=C(N3)C=C3C=CC(=N3)C=C3C=CC(=CC1=N2)N3",
+                "c1cc2cc3ccc(cc4ccc(cc5ccc(cc1[nH]2)n5)[nH]4)n3",
+                20,
+            ),
+        ];
+        for &(s1, s2, exp_arom) in macro_pairs {
+            let m1 = parse_smiles(s1).unwrap_or_else(|e| panic!("{s1}: {e}"));
+            let m2 = parse_smiles(s2).unwrap_or_else(|e| panic!("{s2}: {e}"));
+            let a1 = perceive_aromaticity(&m1);
+            let a2 = perceive_aromaticity(&m2);
+            assert_eq!(
+                a1.aromatic_atoms.iter().filter(|&&b| b).count(),
+                exp_arom,
+                "{s1} expected {exp_arom} aromatic atoms"
+            );
+            assert_eq!(
+                a2.aromatic_atoms.iter().filter(|&&b| b).count(),
+                exp_arom,
+                "{s2} expected {exp_arom} aromatic atoms"
+            );
+        }
+    }
+
+    #[test]
+    fn test_b_minus_phosphazene_and_kekule_variable_bonds() {
+        // 1. [B-] heterocycles (6-pi boratabenzene and 10-pi 4b-aza-8a-boranaphthalene)
+        for (pair, exp_arom) in [
+            (
+                &["CN(Cc1ccccc1)[b-]1ccccc1", "CN(CC1=CC=CC=C1)[B-]1=CC=CC=C1"][..],
+                12usize,
+            ),
+            (
+                &[
+                    "c1cc[n+]2cccc[b-]2c1",
+                    "[N+]12=CC=CC=[B-]1C=CC=C2",
+                    "C1=CC=[N+]2C=CC=C[B-]2=C1",
+                ][..],
+                10usize,
+            ),
+        ] {
+            for smi in pair {
+                let mut mol = parse_smiles(smi).unwrap_or_else(|e| panic!("{smi}: {e}"));
+                let arom = perceive_aromaticity(&mol);
+                assert_eq!(
+                    arom.aromatic_atoms.iter().filter(|&&b| b).count(),
+                    exp_arom,
+                    "{smi} aromatic atom count"
+                );
+                kekulize(&mut mol).unwrap_or_else(|e| panic!("kekulize {smi}: {e}"));
+                assert_eq!(perceive_aromaticity(&mol), arom);
+            }
+        }
+
+        // 2. Cyclic P(V) phosphazene (20165598 and lowercase c1np(Cl)(Cl)ncc1)
+        for (pair, exp_arom) in [
+            (
+                &[
+                    "CCN(CC)C1=NP(Cl)(Cl)=NC=C1C#N",
+                    "CCN(CC)C1=C(C#N)C=NP(Cl)(Cl)=N1",
+                ][..],
+                6usize,
+            ),
+            (&["c1np(Cl)(Cl)ncc1", "C1=NP(Cl)(Cl)=NC=C1"][..], 6usize),
+        ] {
+            for smi in pair {
+                let mut mol = parse_smiles(smi).unwrap_or_else(|e| panic!("{smi}: {e}"));
+                let arom = perceive_aromaticity(&mol);
+                assert_eq!(
+                    arom.aromatic_atoms.iter().filter(|&&b| b).count(),
+                    exp_arom,
+                    "{smi} aromatic atom count"
+                );
+                kekulize(&mut mol).unwrap_or_else(|e| panic!("kekulize {smi}: {e}"));
+                assert_eq!(perceive_aromaticity(&mol), arom);
+            }
+        }
+
+        // 3. Exact brute-force verification of find_kekule_variable_bonds on non-bipartite
+        // Petersen graph (10 vertices, 15 edges, 3-regular: every edge belongs to some perfect matching
+        // and no edge belongs to all perfect matchings, so all 15 edges are Kekule-variable).
+        let petersen_edges_raw: [(usize, usize, u8); 15] = [
+            // Matching M (5 spokes connecting outer 5-cycle to inner 5-star):
+            (0, 5, 2),
+            (1, 6, 2),
+            (2, 7, 2),
+            (3, 8, 2),
+            (4, 9, 2),
+            // Outer 5-cycle
+            (0, 1, 1),
+            (1, 2, 1),
+            (2, 3, 1),
+            (3, 4, 1),
+            (4, 0, 1),
+            // Inner 5-star
+            (5, 7, 1),
+            (7, 9, 1),
+            (9, 6, 1),
+            (6, 8, 1),
+            (8, 5, 1),
+        ];
+        let cov_edges: Vec<(usize, usize, usize)> = petersen_edges_raw
+            .iter()
+            .enumerate()
+            .map(|(bi, &(u, v, _))| (u, v, bi))
+            .collect();
+        let orders: Vec<u8> = petersen_edges_raw.iter().map(|&(_, _, o)| o).collect();
+        let kv = find_kekule_variable_bonds(10, &cov_edges, &orders);
+        assert!(
+            kv.iter().all(|&b| b),
+            "all 15 Petersen edges must be Kekule-variable via Edmonds blossom: {kv:?}"
+        );
+
+        // 4. Acenaphthylene (C=C vinylene bridge is FORCED double in every Kekule structure) vs
+        // pyracylene (two bridges are Kekule-variable).
+        let acenaph = parse_smiles("C1=Cc2cccc3cccc1c23").unwrap();
+        let cov_ac: Vec<(usize, usize, usize)> = acenaph
+            .bonds
+            .iter()
+            .enumerate()
+            .map(|(bi, b)| (b.a, b.b, bi))
+            .collect();
+        let ord_ac: Vec<u8> = acenaph
+            .bonds
+            .iter()
+            .map(|b| if b.kind == BondKind::Double { 2 } else { 1 })
+            .collect();
+        let kv_ac = find_kekule_variable_bonds(acenaph.atoms.len(), &cov_ac, &ord_ac);
+        let arom_ac = perceive_aromaticity(&acenaph);
+        let non_arom_kv_ac = kv_ac
+            .iter()
+            .enumerate()
+            .filter(|&(bi, &v)| v && !arom_ac.aromatic_bonds[bi])
+            .count();
+        assert_eq!(
+            non_arom_kv_ac, 0,
+            "acenaphthylene CH=CH bridge must remain forced double, not Kekule-variable"
+        );
+
+        // Pyracylene (10017788) has variable non-aromatic bridge bonds identical across Kekule forms
+        // and invariant under atom/bond permutations.
+        let p1 = parse_smiles("C1=Cc2ccc3c4c(ccc1c24)C=C3").unwrap();
+        let p2 = parse_smiles("C12=CC=C3C1=C1C(=CC=C1C=C3)C=C2").unwrap();
+        for m in [&p1, &p2] {
+            let cov: Vec<(usize, usize, usize)> = m
+                .bonds
+                .iter()
+                .enumerate()
+                .map(|(bi, b)| (b.a, b.b, bi))
+                .collect();
+            let ord: Vec<u8> = m
+                .bonds
+                .iter()
+                .map(|b| if b.kind == BondKind::Double { 2 } else { 1 })
+                .collect();
+            let kv = find_kekule_variable_bonds(m.atoms.len(), &cov, &ord);
+            assert!(
+                kv.iter().filter(|&&b| b).count() >= 14,
+                "pyracylene core edges should be Kekule-variable"
+            );
+        }
+    }
 }

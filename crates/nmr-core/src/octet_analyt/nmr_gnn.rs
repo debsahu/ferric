@@ -698,7 +698,7 @@ fn perceive_invariant_aromaticity(
                         return None;
                     } else if b.order == 2 {
                         let nb_el = atoms[nb].el.as_str();
-                        if matches!(nb_el, "O" | "S" | "Se" | "N") {
+                        if matches!(nb_el, "O" | "S" | "Se" | "Te" | "N") {
                             exo_double_hetero = true;
                         } else {
                             return None;
@@ -706,7 +706,8 @@ fn perceive_invariant_aromaticity(
                     }
                 }
                 let total_deg = total_heavy_deg + a.total_h as usize;
-                if total_deg >= 4 || endo_block_double > 1 {
+                let allow_deg4_pv = el == "P" && a.charge == 0 && total_deg == 4;
+                if (total_deg >= 4 && !allow_deg4_pv) || endo_block_double > 1 {
                     return None;
                 }
                 let block_unkekulized = block_bonds.iter().any(|&bi| bonds[bi].aromatic)
@@ -730,12 +731,13 @@ fn perceive_invariant_aromaticity(
                     ("N" | "P" | "As", 0) => {
                         if exo_double_hetero {
                             None
-                        } else if endo_block_double == 1 && total_deg == 2 {
+                        } else if (endo_block_double == 1
+                            || (has_unkek_arom && endo_block_double == 0))
+                            && (total_deg == 2 || (el == "P" && total_deg == 4))
+                        {
                             Some(1)
                         } else if endo_block_double == 0 && total_deg == 3 {
                             Some(2)
-                        } else if has_unkek_arom && endo_block_double == 0 && total_deg == 2 {
-                            Some(1)
                         } else {
                             None
                         }
@@ -750,12 +752,16 @@ fn perceive_invariant_aromaticity(
                         (endo_block_double == 0 && !exo_double_hetero && total_deg == 2)
                             .then_some(2)
                     }
-                    ("O" | "S", 1) => ((endo_block_double == 1 || has_unkek_arom)
+                    ("O" | "S" | "Se" | "Te", 1) => ((endo_block_double == 1 || has_unkek_arom)
                         && !exo_double_hetero
                         && total_deg == 2)
                         .then_some(1),
                     ("B", 0) => (endo_block_double == 0 && !exo_double_hetero && total_deg == 3)
                         .then_some(0),
+                    ("B", -1) => ((endo_block_double == 1 || has_unkek_arom)
+                        && !exo_double_hetero
+                        && total_deg == 3)
+                        .then_some(1),
                     _ => None,
                 }
             },
@@ -1038,23 +1044,49 @@ pub fn try_extract_nmr_graph_features(
 
     let ring_info = compute_invariant_rings_and_bonds(n, &bonds, &adj);
     let (aromatic, aromatic_bonds) = perceive_invariant_aromaticity(n, &atoms, &bonds, &adj, &eta);
+    let cov_edges_kv: Vec<(usize, usize, usize)> = bonds
+        .iter()
+        .enumerate()
+        .filter_map(|(bi, b)| {
+            (b.order > 0
+                && b.a < n
+                && b.b < n
+                && b.a != b.b
+                && eta[b.a].is_none()
+                && eta[b.b].is_none())
+            .then_some((b.a, b.b, bi))
+        })
+        .collect();
+    let bond_orders_kv: Vec<u8> = bonds.iter().map(|b| b.order).collect();
+    let mut kekule_variable_bonds =
+        crate::octet_mol::stereo::find_kekule_variable_bonds(n, &cov_edges_kv, &bond_orders_kv);
+    let mut atom_has_kv = vec![false; n];
+    for (bi, b) in bonds.iter().enumerate() {
+        if aromatic_bonds[bi] {
+            kekule_variable_bonds[bi] = false;
+        } else if kekule_variable_bonds[bi] {
+            atom_has_kv[b.a] = true;
+            atom_has_kv[b.b] = true;
+        }
+    }
     let atom_ring_sizes = &ring_info.atom_ring_sizes;
     let atom_ring_fused = &ring_info.atom_ring_fused;
     let bond_min_ring = &ring_info.bond_min_ring;
 
     // Pi-system and conjugation perception across heavy bonds.
-    // All aromatic bonds are treated uniformly regardless of arbitrary Kekule 1 vs 2 assignment.
+    // All aromatic and Kekule-variable bonds are treated uniformly regardless of arbitrary 1 vs 2 placement.
     let mut has_double_or_triple = vec![false; n];
     let mut has_triple = vec![false; n];
     let mut num_double = vec![0usize; n];
     let mut pi_count = vec![0usize; n];
     for (bi, b) in bonds.iter().enumerate() {
         let is_arom_bond = aromatic_bonds[bi];
-        if b.order >= 2 || is_arom_bond {
+        let is_kv_bond = kekule_variable_bonds[bi];
+        if b.order >= 2 || is_arom_bond || is_kv_bond {
             pi_count[b.a] += 1;
             pi_count[b.b] += 1;
         }
-        if b.order >= 2 && !is_arom_bond {
+        if (b.order >= 2 && !is_arom_bond) || is_kv_bond {
             has_double_or_triple[b.a] = true;
             has_double_or_triple[b.b] = true;
         }
@@ -1062,7 +1094,7 @@ pub fn try_extract_nmr_graph_features(
             has_triple[b.a] = true;
             has_triple[b.b] = true;
         }
-        if b.order == 2 && !is_arom_bond {
+        if b.order == 2 && !is_arom_bond && !is_kv_bond {
             num_double[b.a] += 1;
             num_double[b.b] += 1;
         }
@@ -1083,9 +1115,10 @@ pub fn try_extract_nmr_graph_features(
     let mut atom_conjugated = vec![false; n];
     for (bi, b) in bonds.iter().enumerate() {
         let is_arom_bond = aromatic_bonds[bi];
+        let is_kv_bond = kekule_variable_bonds[bi];
         let is_conj = if b.order == 0 {
             false
-        } else if is_arom_bond {
+        } else if is_arom_bond || is_kv_bond {
             true
         } else if b.order == 1 {
             (pi_capable[b.a] && (pi_capable[b.b] || lone_pair_hetero[b.b]))
@@ -1164,6 +1197,7 @@ pub fn try_extract_nmr_graph_features(
         } else if (has_triple[i] || num_double[i] >= 2) && total_neighbors <= 2 {
             25
         } else if aromatic[i]
+            || atom_has_kv[i]
             || (num_double[i] == 1 && total_neighbors <= 3)
             || (el == "B" && q == 0 && total_neighbors == 3)
             || (el == "C" && q == 1 && total_neighbors == 3)
@@ -1245,6 +1279,9 @@ pub fn try_extract_nmr_graph_features(
         // [0..4] bond order (1, 2, 3, arom)
         if aromatic_bonds[bi] {
             feat[3] = 1.0;
+        } else if kekule_variable_bonds[bi] {
+            feat[0] = 0.5;
+            feat[1] = 0.5;
         } else {
             match b.order {
                 1 => feat[0] = 1.0,
@@ -1273,7 +1310,7 @@ pub fn try_extract_nmr_graph_features(
         }
 
         // [11..14] stereo (none, E/trans, Z/cis)
-        let ez = if aromatic_bonds[bi] {
+        let ez = if aromatic_bonds[bi] || kekule_variable_bonds[bi] {
             None
         } else {
             match b.stereo {

@@ -399,6 +399,10 @@ pub struct TopologicalEnv {
     /// Canonical symmetry equivalence class per heavy atom (`0..num_classes`).
     pub symmetry_class: Vec<usize>,
     pub aromatic: Vec<bool>,
+    /// Bonds whose single vs double assignment alternates across valid Kekule forms.
+    pub kekule_variable_bonds: Vec<bool>,
+    /// Non-aromatic heavy atoms participating in at least one non-aromatic Kekule-variable bond.
+    pub atom_kekule_variable: Vec<bool>,
     /// Index of η-coordinated metal atom in `HeavyGraph` if hapto-bonded, else `None`.
     pub eta_metal: Vec<Option<usize>>,
     /// Map from heavy-atom index back to atom index in the original `AnalytMol`.
@@ -578,6 +582,33 @@ pub fn perceive_topological_env(mol: &AnalytMol) -> TopologicalEnv {
 
     let bridge_set = tarjan_bridges(n, &adj);
 
+    let cov_edges_kv: Vec<(usize, usize, usize)> = hg
+        .bonds
+        .iter()
+        .enumerate()
+        .filter_map(|(k, b)| {
+            (b.order > 0
+                && b.a < n
+                && b.b < n
+                && b.a != b.b
+                && eta[b.a].is_none()
+                && eta[b.b].is_none())
+            .then_some((b.a, b.b, k))
+        })
+        .collect();
+    let bond_orders_kv: Vec<u8> = hg.bonds.iter().map(|b| b.order).collect();
+    let mut kekule_variable_bonds =
+        crate::octet_mol::stereo::find_kekule_variable_bonds(n, &cov_edges_kv, &bond_orders_kv);
+    let mut atom_kekule_variable = vec![false; n];
+    for (k, b) in hg.bonds.iter().enumerate() {
+        if aromatic[b.a] && aromatic[b.b] && !bridge_set.contains(&k) {
+            kekule_variable_bonds[k] = false;
+        } else if kekule_variable_bonds[k] {
+            atom_kekule_variable[b.a] = true;
+            atom_kekule_variable[b.b] = true;
+        }
+    }
+
     // Perceive E/Z double-bond stereochemistry so trans vs cis substituents on unsymmetrical alkenes
     // (e.g. RCH=CH2 or R1R2C=CHR3) split properly in symmetry classes when geometrically distinct.
     let stereo = mol.perceive_cip_stereo();
@@ -590,7 +621,8 @@ pub fn perceive_topological_env(mol: &AnalytMol) -> TopologicalEnv {
         if eta[b.a] == Some(b.b) || eta[b.b] == Some(b.a) {
             return "^";
         }
-        if aromatic[b.a] && aromatic[b.b] && !bridge_set.contains(&k) {
+        if (aromatic[b.a] && aromatic[b.b] && !bridge_set.contains(&k)) || kekule_variable_bonds[k]
+        {
             "*"
         } else if b.order == 2 {
             "="
@@ -700,6 +732,8 @@ pub fn perceive_topological_env(mol: &AnalytMol) -> TopologicalEnv {
         labels,
         symmetry_class: cls,
         aromatic,
+        kekule_variable_bonds,
+        atom_kekule_variable,
         eta_metal: eta,
         from_mol: hg.from_mol,
     }
@@ -914,6 +948,8 @@ fn classify_carbon_hybrid(env: &TopologicalEnv, i: usize) -> CarbonHybrid {
         } else {
             CarbonHybrid::SpAlkyne
         }
+    } else if env.atom_kekule_variable[i] {
+        CarbonHybrid::Sp2Alkene
     } else if n_double == 1 {
         if double_to_n {
             CarbonHybrid::Sp2Imine
@@ -1190,7 +1226,9 @@ fn benzene_substituent_increments(
             }) {
                 ([5.0, -3.8, 1.1, -2.8], [-0.20, 0.05, -0.10]) // -N=C=O / -N=C=S
             } else if env.edges[sub].iter().any(|e| {
-                e.to != ring_c && env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].el == "C"
+                e.to != ring_c
+                    && (env.bonds[e.bond_idx].order == 2 || env.kekule_variable_bonds[e.bond_idx])
+                    && env.atoms[e.to].el == "C"
             }) {
                 ([23.0, -7.5, 0.8, -2.5], [-0.05, 0.05, -0.10]) // -N=CR2 Schiff base
             } else if env.atoms[sub].h == 2 {
@@ -1219,6 +1257,14 @@ fn predict_imine_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
         .iter()
         .find(|e| env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].el == "N")
         .map(|e| e.to);
+    predict_imine_c13_for_dbl(env, c, dbl_n)
+}
+
+fn predict_imine_c13_for_dbl(
+    env: &TopologicalEnv,
+    c: usize,
+    dbl_n: Option<usize>,
+) -> (f64, f64, usize) {
     let mut n_sub_is_o = false;
     let mut n_sub_is_n = false;
     let mut n_sub_is_acyl = false;
@@ -1367,11 +1413,37 @@ fn predict_imine_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
 /// (2009) Ch. 4 and Dorman-Jautelat-Roberts (1971) (base 123.3 ppm, alpha/beta substituent
 /// increments), with beta-alkyl, geminal, push-pull conjugation, and 5/6-ring terms tuned on `R2_DEV`.
 fn predict_alkene_c13(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
-    let mut shift = 123.3;
+    if env.atom_kekule_variable[c] {
+        let mut shifts: Vec<f64> = env.edges[c]
+            .iter()
+            .filter(|e| env.kekule_variable_bonds[e.bond_idx])
+            .map(|e| {
+                if env.atoms[e.to].el == "N" {
+                    predict_imine_c13_for_dbl(env, c, Some(e.to)).0
+                } else {
+                    predict_alkene_c13_for_dbl(env, c, Some(e.to)).0
+                }
+            })
+            .collect();
+        if !shifts.is_empty() {
+            shifts.sort_by(f64::total_cmp);
+            let mean = shifts.iter().sum::<f64>() / (shifts.len() as f64);
+            return (mean, 3.5, 0);
+        }
+    }
     let dbl = env.edges[c]
         .iter()
         .find(|e| env.bonds[e.bond_idx].order == 2)
         .map(|e| e.to);
+    predict_alkene_c13_for_dbl(env, c, dbl)
+}
+
+fn predict_alkene_c13_for_dbl(
+    env: &TopologicalEnv,
+    c: usize,
+    dbl: Option<usize>,
+) -> (f64, f64, usize) {
+    let mut shift = 123.3;
 
     let mut n_self_c = 0usize;
     let mut self_has_acceptor = false;
@@ -1781,11 +1853,14 @@ fn predict_c13_additivity(env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
                     | SubstituentKind::Alkynyl => {
                         n_alkenyl += 1;
                         // Check if conjugated beta-atom across C=C has O or N (chromone/pyrone/enaminone)
-                        if let Some(dbl) = env.edges[e.to]
-                            .iter()
-                            .find(|x| x.to != c && env.bonds[x.bond_idx].order == 2)
-                            .map(|x| x.to)
-                        {
+                        for x in &env.edges[e.to] {
+                            if x.to == c
+                                || !(env.bonds[x.bond_idx].order == 2
+                                    || env.kekule_variable_bonds[x.bond_idx])
+                            {
+                                continue;
+                            }
+                            let dbl = x.to;
                             if env.edges[dbl]
                                 .iter()
                                 .any(|y| y.to != e.to && env.atoms[y.to].el == "O")
@@ -3953,24 +4028,7 @@ fn predict_h1_additivity(
                 .iter()
                 .find(|e| env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].el == "N")
                 .map(|e| e.to);
-            let mut shift = 8.15;
-            if let Some(n_idx) = dbl_n {
-                if env.edges[n_idx]
-                    .iter()
-                    .any(|e| e.to != c && env.atoms[e.to].el == "O")
-                {
-                    shift = 7.65; // aldoxime
-                } else if env.edges[n_idx]
-                    .iter()
-                    .any(|e| e.to != c && env.atoms[e.to].el == "N")
-                {
-                    shift = 7.75; // hydrazone
-                }
-            }
-            if env.edges[c].iter().any(|e| env.aromatic[e.to]) {
-                shift += 0.35;
-            }
-            (shift, 0.35, 0)
+            predict_imine_h1_for_dbl(env, c, dbl_n)
         }
         CarbonHybrid::Sp2Carbonyl => {
             // Aldehyde or formyl H
@@ -3995,13 +4053,66 @@ fn predict_h1_additivity(
     }
 }
 
+fn predict_imine_h1_for_dbl(
+    env: &TopologicalEnv,
+    c: usize,
+    dbl_n: Option<usize>,
+) -> (f64, f64, usize) {
+    let mut shift = 8.15;
+    if let Some(n_idx) = dbl_n {
+        if env.edges[n_idx]
+            .iter()
+            .any(|e| e.to != c && env.atoms[e.to].el == "O")
+        {
+            shift = 7.65; // aldoxime
+        } else if env.edges[n_idx]
+            .iter()
+            .any(|e| e.to != c && env.atoms[e.to].el == "N")
+        {
+            shift = 7.75; // hydrazone
+        }
+    }
+    if env.edges[c].iter().any(|e| env.aromatic[e.to]) {
+        shift += 0.35;
+    }
+    (shift, 0.35, 0)
+}
+
 fn predict_alkene_h1(mol: &AnalytMol, env: &TopologicalEnv, c: usize) -> (f64, f64, usize) {
-    // Pascual-Meier-Simon rule (1966): delta = 5.25 + Z_gem + Z_cis + Z_trans
-    let mut shift = 5.25;
+    if env.atom_kekule_variable[c] {
+        let mut shifts: Vec<f64> = env.edges[c]
+            .iter()
+            .filter(|e| env.kekule_variable_bonds[e.bond_idx])
+            .map(|e| {
+                if env.atoms[e.to].el == "N" {
+                    predict_imine_h1_for_dbl(env, c, Some(e.to)).0
+                } else {
+                    predict_alkene_h1_for_dbl(mol, env, c, Some(e.to), true).0
+                }
+            })
+            .collect();
+        if !shifts.is_empty() {
+            shifts.sort_by(f64::total_cmp);
+            let mean = shifts.iter().sum::<f64>() / (shifts.len() as f64);
+            return (mean, 0.28, 0);
+        }
+    }
     let dbl_nb = env.edges[c]
         .iter()
         .find(|e| env.bonds[e.bond_idx].order == 2)
         .map(|e| e.to);
+    predict_alkene_h1_for_dbl(mol, env, c, dbl_nb, false)
+}
+
+fn predict_alkene_h1_for_dbl(
+    mol: &AnalytMol,
+    env: &TopologicalEnv,
+    c: usize,
+    dbl_nb: Option<usize>,
+    ignore_stereo: bool,
+) -> (f64, f64, usize) {
+    // Pascual-Meier-Simon rule (1966): delta = 5.25 + Z_gem + Z_cis + Z_trans
+    let mut shift = 5.25;
 
     let pms_inc = |kind: SubstituentKind| -> (f64, f64, f64) {
         // (Z_gem, Z_cis, Z_trans)
@@ -4055,7 +4166,7 @@ fn predict_alkene_h1(mol: &AnalytMol, env: &TopologicalEnv, c: usize) -> (f64, f
                 .filter(|e| e.to != other)
                 .map(|e| e.to)
                 .collect();
-            let rel = if c_subs.len() == 1 {
+            let rel = if !ignore_stereo && c_subs.len() == 1 {
                 alkene_heavy_subs_trans(
                     mol,
                     env.from_mol[c],

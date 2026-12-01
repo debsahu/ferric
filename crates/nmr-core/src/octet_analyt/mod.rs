@@ -389,6 +389,11 @@ pub fn standard_valences(el: &str, charge: i8) -> &'static [u8] {
         ("S", 1) => &[3],
         ("S", -1) => &[1],
         ("Se", 0) => &[2, 4, 6],
+        ("Se", 1) => &[3],
+        ("Se", -1) => &[1],
+        ("Te", 0) => &[2, 4, 6],
+        ("Te", 1) => &[3],
+        ("Te", -1) => &[1],
         ("As", 0) => &[3, 5],
         _ => &[0],
     }
@@ -592,7 +597,7 @@ impl AnalytMol {
                         return None;
                     } else if b.order == 2 {
                         let nb_el = self.atoms[nb].element.as_str();
-                        if matches!(nb_el, "O" | "S" | "Se" | "N") {
+                        if matches!(nb_el, "O" | "S" | "Se" | "Te" | "N") {
                             exo_double_hetero = true;
                         } else {
                             return None;
@@ -601,7 +606,8 @@ impl AnalytMol {
                 }
                 let h = self.total_h_count(i);
                 let total_deg = total_heavy_deg + h as usize;
-                if total_deg >= 4 || endo_block_double > 1 {
+                let allow_deg4_pv = el == "P" && a.formal_charge == 0 && total_deg == 4;
+                if (total_deg >= 4 && !allow_deg4_pv) || endo_block_double > 1 {
                     return None;
                 }
                 let block_unkekulized = block_bonds.iter().any(|&bi| self.bonds[bi].aromatic)
@@ -625,12 +631,13 @@ impl AnalytMol {
                     ("N" | "P" | "As", 0) => {
                         if exo_double_hetero {
                             None
-                        } else if endo_block_double == 1 && total_deg == 2 {
+                        } else if (endo_block_double == 1
+                            || (has_unkek_arom && endo_block_double == 0))
+                            && (total_deg == 2 || (el == "P" && total_deg == 4))
+                        {
                             Some(1)
                         } else if endo_block_double == 0 && total_deg == 3 {
                             Some(2)
-                        } else if has_unkek_arom && endo_block_double == 0 && total_deg == 2 {
-                            Some(1)
                         } else {
                             None
                         }
@@ -645,12 +652,16 @@ impl AnalytMol {
                         (endo_block_double == 0 && !exo_double_hetero && total_deg == 2)
                             .then_some(2)
                     }
-                    ("O" | "S", 1) => ((endo_block_double == 1 || has_unkek_arom)
+                    ("O" | "S" | "Se" | "Te", 1) => ((endo_block_double == 1 || has_unkek_arom)
                         && !exo_double_hetero
                         && total_deg == 2)
                         .then_some(1),
                     ("B", 0) => (endo_block_double == 0 && !exo_double_hetero && total_deg == 3)
                         .then_some(0),
+                    ("B", -1) => ((endo_block_double == 1 || has_unkek_arom)
+                        && !exo_double_hetero
+                        && total_deg == 3)
+                        .then_some(1),
                     _ => None,
                 }
             },
@@ -731,17 +742,11 @@ impl AnalytMol {
                     }
                 }
                 ("N" | "P" | "As", 0) => {
-                    if has_explicit_h_flag {
-                        // `[nH]` has sigma_sum == 3 -> pyrrole-like lone pair (no double bond); `[n]` with H=0 and 2 arom bonds -> pyridine-like
-                        if sigma_sum == 2 {
-                            needs_double[i] = true;
-                            can_double[i] = true;
-                        }
-                    } else if sigma_sum == 2 {
+                    if sigma_sum == 2 || (a.element == "P" && sigma_sum == 4) {
                         needs_double[i] = true;
                         can_double[i] = true;
                     }
-                    // If sigma_sum == 3 (e.g. N-methylpyrrole `cn(C)c`), needs_double = false.
+                    // If sigma_sum == 3 (e.g. N-methylpyrrole `cn(C)c` or `[nH]`), needs_double = false.
                 }
                 ("N", 1) => {
                     if sigma_sum == 3 {
@@ -749,11 +754,15 @@ impl AnalytMol {
                         can_double[i] = true;
                     }
                 }
-                ("O" | "S" | "Se", 0) => {
-                    // furan/thiophene: 2 single bonds, lone pair donates 2 pi electrons
+                ("O" | "S" | "Se" | "Te", 0) => {
+                    // furan/thiophene/selenophene/tellurophene: 2 single bonds, lone pair donates 2 pi electrons
                     needs_double[i] = false;
                 }
-                ("O" | "S", 1) if sigma_sum == 2 => {
+                ("O" | "S" | "Se" | "Te", 1) if sigma_sum == 2 => {
+                    needs_double[i] = true;
+                    can_double[i] = true;
+                }
+                ("B", -1) if sigma_sum == 3 => {
                     needs_double[i] = true;
                     can_double[i] = true;
                 }

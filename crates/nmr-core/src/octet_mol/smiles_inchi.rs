@@ -461,7 +461,7 @@ fn parse_bracket_atom(inner: &str) -> Result<(Atom, Option<bool>), ChemError> {
         return Err(ChemError::new("Empty atom symbol in SMILES bracket"));
     }
 
-    // 2. Element symbol (uppercase `[A-Z][a-z]?`, aromatic `b,c,n,o,p,s,se,as`, or `*`)
+    // 2. Element symbol (uppercase `[A-Z][a-z]?`, aromatic `b,c,n,o,p,s,se,te,as`, or `*`)
     let (sym, is_arom) = if bytes[i] == b'*' {
         i += 1;
         ("*".to_string(), false)
@@ -469,6 +469,9 @@ fn parse_bracket_atom(inner: &str) -> Result<(Atom, Option<bool>), ChemError> {
         if inner[i..].starts_with("se") {
             i += 2;
             ("Se".to_string(), true)
+        } else if inner[i..].starts_with("te") {
+            i += 2;
+            ("Te".to_string(), true)
         } else if inner[i..].starts_with("as") {
             i += 2;
             ("As".to_string(), true)

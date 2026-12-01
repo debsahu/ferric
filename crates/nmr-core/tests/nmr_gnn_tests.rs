@@ -2221,3 +2221,312 @@ fn test_p2_12_fail_closed_head_bias_and_sigma_scale_bounds() {
         assert!(NmrGnnBundle::from_bytes(&raw_xh).is_err());
     }
 }
+
+fn assert_kekule_variants_invariant(cases: &[(&str, &[&str], bool)]) {
+    use nmr_core::octet_analyt::nmr_predict::{
+        predict_nmr_with_options, NmrNucleus, NmrPredictOptions, NmrPredictorMode,
+    };
+
+    let shipped =
+        NmrGnnBundle::from_bytes(include_bytes!("../data/nmr_gnn_v2.bin")).expect("shipped V2");
+
+    let sorted_shifts = |amol: &AnalytMol, mode: NmrPredictorMode| {
+        let opts = NmrPredictOptions {
+            mode,
+            ..Default::default()
+        };
+        let mut c13: Vec<(f64, f64)> =
+            predict_nmr_with_options(amol, NmrNucleus::C13, Some("CDCl3"), &opts)
+                .signals
+                .into_iter()
+                .map(|s| (s.shift_ppm, s.sd_ppm))
+                .collect();
+        let mut h1: Vec<(f64, f64)> =
+            predict_nmr_with_options(amol, NmrNucleus::H1, Some("CDCl3"), &opts)
+                .signals
+                .into_iter()
+                .map(|s| (s.shift_ppm, s.sd_ppm))
+                .collect();
+        c13.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        h1.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        (c13, h1)
+    };
+
+    for &(name, variants, gnn_in_domain) in cases {
+        let mut cli_amols: Vec<(String, AnalytMol)> = Vec::new();
+        let mut oned_amols: Vec<(String, AnalytMol)> = Vec::new();
+        for (vi, &smi) in variants.iter().enumerate() {
+            let mut omol = parse_smiles(smi).unwrap_or_else(|e| panic!("{name}[{vi}]: {e}"));
+            clean_2d(&mut omol);
+            cli_amols.push((format!("cli_smiles[{vi}]"), AnalytMol::from(&omol)));
+            oned_amols.push((
+                format!("1d_smiles[{vi}]"),
+                AnalytMol::from_smiles(smi).unwrap_or_else(|e| panic!("{name}[{vi}] 1d: {e}")),
+            ));
+            let mol_txt = write_mol_v2000(&omol).unwrap();
+            for seed in 0..4u64 {
+                let (shuf_txt, _) = shuffle_v2000_mol_text(&mol_txt, seed + 1);
+                let parsed = read_mol(&shuf_txt).unwrap();
+                cli_amols.push((format!("mol_shuf[{vi},{seed}]"), AnalytMol::from(&parsed)));
+            }
+        }
+
+        // Verify V2 graph feature multiset invariance across ALL variants (CLI + 1D + Molfile shuffles).
+        let base_feat = try_extract_nmr_graph_features_v2(&cli_amols[0].1, Some("CDCl3")).unwrap();
+        let mut base_rows: Vec<Vec<u32>> = (0..base_feat.num_atoms)
+            .map(|i| {
+                base_feat.x_node[i * NODE_FEAT_DIM_V2..(i + 1) * NODE_FEAT_DIM_V2]
+                    .iter()
+                    .map(|&v| v.to_bits())
+                    .collect()
+            })
+            .collect();
+        base_rows.sort();
+
+        for (vlabel, amol) in cli_amols.iter().skip(1).chain(oned_amols.iter()) {
+            let feat = try_extract_nmr_graph_features_v2(amol, Some("CDCl3")).unwrap();
+            let mut rows: Vec<Vec<u32>> = (0..feat.num_atoms)
+                .map(|i| {
+                    feat.x_node[i * NODE_FEAT_DIM_V2..(i + 1) * NODE_FEAT_DIM_V2]
+                        .iter()
+                        .map(|&v| v.to_bits())
+                        .collect()
+                })
+                .collect();
+            rows.sort();
+            assert_eq!(
+                base_rows, rows,
+                "{name} {vlabel}: V2 node feature multiset mismatch"
+            );
+        }
+
+        if gnn_in_domain {
+            let mut base_gnn_c13: Vec<f64> = shipped
+                .predict_c13(&cli_amols[0].1, Some("CDCl3"))
+                .unwrap()
+                .into_iter()
+                .map(|p| p.mu_ppm)
+                .collect();
+            base_gnn_c13.sort_by(f64::total_cmp);
+            for (vlabel, amol) in cli_amols.iter().skip(1).chain(oned_amols.iter()) {
+                let mut cur: Vec<f64> = shipped
+                    .predict_c13(amol, Some("CDCl3"))
+                    .unwrap()
+                    .into_iter()
+                    .map(|p| p.mu_ppm)
+                    .collect();
+                cur.sort_by(f64::total_cmp);
+                assert_eq!(base_gnn_c13.len(), cur.len());
+                for (k, (&b, &c)) in base_gnn_c13.iter().zip(cur.iter()).enumerate() {
+                    assert!(
+                        (b - c).abs() < 1e-6,
+                        "{name} {vlabel} raw GNN 13C[{k}]: {b} vs {c}"
+                    );
+                }
+            }
+        }
+
+        for mode in [
+            NmrPredictorMode::Ensemble,
+            NmrPredictorMode::GnnOnly,
+            NmrPredictorMode::HoseOnly,
+            NmrPredictorMode::Additivity,
+        ] {
+            for group in [&cli_amols, &oned_amols] {
+                let base_s = sorted_shifts(&group[0].1, mode);
+                for (vlabel, amol) in &group[1..] {
+                    let cur_s = sorted_shifts(amol, mode);
+                    assert_eq!(
+                        base_s.0.len(),
+                        cur_s.0.len(),
+                        "{name} {mode:?} {vlabel} 13C len"
+                    );
+                    assert_eq!(
+                        base_s.1.len(),
+                        cur_s.1.len(),
+                        "{name} {mode:?} {vlabel} 1H len"
+                    );
+                    for (k, (&(bm, bs), &(cm, cs))) in
+                        base_s.0.iter().zip(cur_s.0.iter()).enumerate()
+                    {
+                        assert!(
+                            (bm - cm).abs() < 1e-6 && (bs - cs).abs() < 1e-4,
+                            "{name} {mode:?} {vlabel} 13C[{k}] delta: ({bm}, {bs}) vs ({cm}, {cs})"
+                        );
+                    }
+                    for (k, (&(bm, bs), &(cm, cs))) in
+                        base_s.1.iter().zip(cur_s.1.iter()).enumerate()
+                    {
+                        assert!(
+                            (bm - cm).abs() < 1e-6 && (bs - cs).abs() < 1e-4,
+                            "{name} {mode:?} {vlabel} 1H[{k}] delta: ({bm}, {bs}) vs ({cm}, {cs})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_t25_0_se_te_and_macrocycle_kekule_invariance() {
+    let cases: &[(&str, &[&str], bool)] = &[
+        (
+            "2-methylselenopyrylium_Se+",
+            &["CC1=CC=CC=[Se+]1", "CC1=[Se+]C=CC=C1", "Cc1cccc[se+]1"],
+            true,
+        ),
+        (
+            "2-methyltelluropyrylium_Te+",
+            &["CC1=CC=CC=[Te+]1", "CC1=[Te+]C=CC=C1", "Cc1cccc[te+]1"],
+            false,
+        ),
+        (
+            "12-atom_bis_pyrrole_macrocycle_20176779",
+            &[
+                "C1=CC2=CC=CC3=CC=C(C=CC=C1N2)N3",
+                "N1C2=CC=C1C=CC=C1NC(=CC=C2)C=C1",
+            ],
+            true,
+        ),
+        (
+            "12-atom_bis_pyrrole_diester_20170958",
+            &[
+                "CCOC(=O)/C1=C/C=C2C=C/C(=C/C=C(/C(=O)OCC)C3=CC=C1N3)N/2",
+                "CCOC(=O)C1=CC=C2NC(=CC=C(C(=O)OCC)C3=CC=C1N3)C=C2",
+            ],
+            true,
+        ),
+        (
+            "16-atom_inner_porphine",
+            &[
+                "C1=CC2=CC3=CC=C(N3)C=C3C=CC(=N3)C=C3C=CC(=CC1=N2)N3",
+                "c1cc2cc3ccc(cc4ccc(cc5ccc(cc1[nH]2)n5)[nH]4)n3",
+            ],
+            true,
+        ),
+        (
+            "16-atom_chlorin_2296_pheophorbide_a_methyl_ester",
+            &[
+                "C=CC1=C(C)C2=CC3=NC(=C4C5=C(C(=O)C4C(=O)OC)C(C)=C(C=C4N=C(C=C1N2)C(C)=C4CC)N5)[C@@H](CCC(=O)O)[C@@H]3C",
+                "C=CC1=C2C=C3N=C(C=C4NC5=C(C6=NC(=CC(=C1C)N2)[C@@H](C)[C@@H]6CCC(=O)O)C(C(=O)OC)C(=O)C5=C4C)C(CC)=C3C",
+                "C=Cc1c(C)c2cc3nc(c4c5[nH]c(cc6nc(cc1[nH]2)C(C)=C6CC)c(C)c5C(=O)C4C(=O)OC)[C@@H](CCC(=O)O)[C@@H]3C",
+            ],
+            true,
+        ),
+    ];
+    assert_kekule_variants_invariant(cases);
+}
+
+#[test]
+fn test_t25_0_b_minus_phosphazene_antiaromatic_and_polycycle_kekule_invariance() {
+    let cases: &[(&str, &[&str], bool)] = &[
+        (
+            "boratabenzene_20165574",
+            &["CN(Cc1ccccc1)[b-]1ccccc1", "CN(CC1=CC=CC=C1)[B-]1=CC=CC=C1"],
+            true,
+        ),
+        (
+            "aza_boranaphthalene_20167764",
+            &[
+                "c1cc[n+]2cccc[b-]2c1",
+                "[N+]12=CC=CC=[B-]1C=CC=C2",
+                "C1=CC=[N+]2C=CC=C[B-]2=C1",
+            ],
+            true,
+        ),
+        (
+            "cyclophosphazene_20165598",
+            &[
+                "CCN(CC)C1=NP(Cl)(Cl)=NC=C1C#N",
+                "CCN(CC)C1=C(C#N)C=NP(Cl)(Cl)=N1",
+            ],
+            true,
+        ),
+        (
+            "biphenylene_10023687",
+            &[
+                "C#Cc1cccc2c1-c1ccccc1-2",
+                "C#CC1=C2C3=CC=CC=C3C2=CC=C1",
+                "C#CC1=CC=CC2=C3C=CC=CC3=C12",
+            ],
+            true,
+        ),
+        (
+            "pentalene_20168941",
+            &[
+                "CN(C)C1=CC(N(C)C)=C2C=CC=C12",
+                "C1(N(C)C)=CC(N(C)C)=C2C1=CC=C2",
+                "C1(N(C)C)=C2C(=CC=C2)C(N(C)C)=C1",
+            ],
+            true,
+        ),
+        (
+            "cyclobutadiene_pyrone_20180545",
+            &[
+                "CC1=C(C)c2c1oc(=O)c1c(C)c(C)c(=O)oc21",
+                "C12=C(C(=O)OC3=C1C(C)=C3C)C(C)=C(C)C(=O)O2",
+                "C12=C(C(=O)OC3=C(C)C(C)=C13)C(C)=C(C)C(=O)O2",
+            ],
+            true,
+        ),
+        (
+            "cot_diindole_11220",
+            &[
+                "COC(=O)/C1=C/c2c([nH]c3ccccc23)/C(C(=O)OC)=C\\c2c1[nH]c1ccccc21",
+                "C1=C(/C(OC)=O)C2=C(/C=C(/C(OC)=O)C3=C/1C1=CC=CC=C1N3)C1=CC=CC=C1N2",
+                "C1=C2\\C(=C(C(OC)=O)/C=C3\\C(=C/1C(OC)=O)NC1=CC=CC=C31)NC1=CC=CC=C21",
+            ],
+            true,
+        ),
+        (
+            "phenalenyl_anion_20168289",
+            &[
+                "C1=CC2=CC=CC3=CC=CC(=C1)[C-]23",
+                "C12=CC=CC3=CC=CC(=CC=C1)[C-]23",
+            ],
+            true,
+        ),
+        (
+            "pyracylene_10017788",
+            &[
+                "C1=Cc2ccc3c4c(ccc1c24)C=C3",
+                "C12=C3C4=C(C=C1)C=CC4=CC=C3C=C2",
+                "C12=CC=C3C1=C1C(=CC=C1C=C3)C=C2",
+            ],
+            true,
+        ),
+        (
+            "heptalene_benzo_10019074",
+            &[
+                "COC(=O)C1=C2C=CC=CC=C2c2ccccc2C=C1",
+                "C12=CC=CC=CC1=C(C(OC)=O)C=CC1=CC=CC=C21",
+                "C12=C3C(=CC=C(C(OC)=O)C1=CC=CC=C2)C=CC=C3",
+            ],
+            true,
+        ),
+        (
+            "bridged_12annulene_20176808",
+            &[
+                "COC(=O)C1=C/C=C2/C=C\\C=C/C=C(/C=C\\1C(=O)OC)C2",
+                "C12=C/C=C\\C=C/C(=C/C=C(C(=O)OC)\\C(C(=O)OC)=C/1)C2",
+                "C12=C/C(C(=O)OC)=C(C(=O)OC)\\C=C/C(=C/C=C\\C=C/1)C2",
+            ],
+            true,
+        ),
+        (
+            "substituted_12annulene_probe",
+            &["CC1=CC(O)=CC=CC=CC=CC=C1", "C=1C(C)=CC(O)=CC=CC=CC=CC1"],
+            true,
+        ),
+        (
+            "substituted_16annulene_probe",
+            &[
+                "CC1=CC(O)=CC=CC=CC=CC=CC=CC=C1",
+                "C=1C(C)=CC(O)=CC=CC=CC=CC=CC=CC1",
+            ],
+            true,
+        ),
+    ];
+    assert_kekule_variants_invariant(cases);
+}
