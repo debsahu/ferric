@@ -353,11 +353,11 @@
         "unique_ik14_in_nmrnet_train": 1139,
         "unique_ik14_in_nmrnet_test_ferric_unseen": 297,
         "records_in_nmrnet_test_ferric_unseen": 299,
-        "in_nmrnet_lmdb_valid_ferric_unseen_ik14": 279,
+        "in_nmrnet_lmdb_valid_ferric_and_nmrnet_lmdb_train_excluded_ik14": 279,
         "ferric_overlap_ik14": 0,
         "nmrnet_train_overlap_ik14_in_297_test_candidates": 13,
         "nmrnet_train_overlap_full_inchikey": 0,
-        "original_overlap_audit_misnomer_note": "The original overlap_audit.json (fab1c8d5...) used an 'unseen by both' field name for these 297 candidates because audit_overlap.py removed FERRIC training data only without excluding NMRNet's training portion. That 'unseen by both' name is wrong: 13 of 297 candidates (8 of 99 scored, 5 of 40 organic) overlap NMRNet's training portion by InChIKey-14 (0 full InChIKey). Future holdouts and NMRNet comparisons must use the corrected filter excluding both tools' training sets."
+        "original_overlap_audit_misnomer_note": "The original overlap_audit.json (fab1c8d5...) used an 'unseen by both' field name on the 297 unique InChIKey-14 and 299 record candidate counts because audit_overlap.py removed FERRIC training data only without excluding NMRNet's training portion. That 'unseen by both' name is wrong for the 297 and 299 counts: 13 of 297 candidates (8 of 99 scored, 5 of 40 organic) overlap NMRNet's training portion by InChIKey-14 (0 full InChIKey). By contrast, the separate 279 in_nmrnet_lmdb_valid count (in_nmrnet_lmdb_valid_ferric_and_nmrnet_lmdb_train_excluded_ik14) excluded both FERRIC and NMRNet LMDB training structures. Future holdouts and NMRNet comparisons must use the corrected filter excluding both tools' training sets."
       }
     },
     "e1_label_noise_r2_dev": {
@@ -20124,7 +20124,7 @@
     "nmrnet_train_overlap_ik14_in_40_organic_scored": 5,
     "nmrnet_train_overlap_full_inchikey": 0,
     "nmrnet_comparison_label": "not overlap-free",
-    "original_audit_misnomer": "overlap_audit.json and audit_overlap.py used an 'unseen by both' field name for the 297 candidates because the filter removed FERRIC training data only without excluding NMRNet training structures; that 'unseen by both' name is wrong and future holdouts and NMRNet comparisons must exclude both.",
+    "original_audit_misnomer": "overlap_audit.json and audit_overlap.py used an 'unseen by both' field name for the 297 unique InChIKey-14 and 299 record counts because that filter removed FERRIC training data only without excluding NMRNet training structures; that 'unseen by both' name is wrong for the 297 and 299 counts (whereas the separate 279 lmdb_valid count excluded both FERRIC and NMRNet LMDB training structures). Future holdouts and NMRNet comparisons must exclude both.",
     "inchikey14_match_note": "Full InChIKeys do not overlap; exact cause of the 13 InChIKey-14 matches is not inferred.",
     "overlap_13_in_297_candidates": [
       "AYIUOMOTFKXBSJ",

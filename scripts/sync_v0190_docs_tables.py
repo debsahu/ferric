@@ -676,8 +676,9 @@ def check_numerical_claims_and_hygiene(d: Dict[str, Any]) -> List[str]:
     ]
     for rel in OWNED_DOCS:
         doc_txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        doc_plain = doc_txt.replace("`", "")
         for bad in forbidden_claims:
-            if bad in doc_txt:
+            if bad in doc_txt or (bad == "0 overlap with FERRIC & NMRNet train" and bad in doc_plain):
                 errors.append(f"{rel}: contains unsupported/mislabeled Round-3/4 claim '{bad}'")
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
