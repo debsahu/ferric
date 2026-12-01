@@ -1,0 +1,898 @@
+{
+  "task": "T25.2a",
+  "created_utc": "2026-12-01T22:10:06Z",
+  "r2_dev_audit": {
+    "r2_dev_3fold_path": "/Users/debsahu/.gemini/antigravity/brain/39f4489b-181d-4609-91f8-9369a7c6aaa5/scratch/v0190_r2/exp_gnn/r2_dev_3fold.json",
+    "r1_all_test_path": "/Users/debsahu/.gemini/antigravity/brain/39f4489b-181d-4609-91f8-9369a7c6aaa5/scratch/v0190_r2/r1_all_test_ik14.json",
+    "folds": [
+      0,
+      1,
+      2
+    ],
+    "n_unique_r2_dev_records_covered": 35875,
+    "r1_test_overlap": 0
+  },
+  "holdout_blocklist_audit": {
+    "blocklist_path": "/Users/debsahu/.gemini/antigravity/brain/39f4489b-181d-4609-91f8-9369a7c6aaa5/scratch/v0191_holdouts/excluded_holdout_standard_ik14.txt",
+    "blocklist_sha256": "6312d2d56a3745b02676228ebb80268e16dc43ac73823e7af2b722c1a1d27656",
+    "blocklist_count": 449,
+    "checked_groups": {
+      "r2_dev_train_val_hose": 35875
+    },
+    "sdf_standard_ik14_verified_mol_ids": 34631,
+    "overlap_count": 0
+  },
+  "stage1_prescreen": {
+    "run_1_gnn_hose_v0190_ref": {
+      "run_id": "run_1_gnn_hose_v0190_ref",
+      "kind": "gnn_plus_hose",
+      "config": {
+        "run_id": "run_1_gnn_hose_v0190_ref",
+        "kind": "gnn_plus_hose",
+        "hidden_dim": 136,
+        "edge_dim": 48,
+        "num_layers": 7,
+        "k_members": 4,
+        "use_hose": true,
+        "hose_ref_bytes": 1952954,
+        "epochs": 75,
+        "lr": 0.0025,
+        "weight_decay": 0.00025,
+        "batch_size": 128,
+        "rationale": "Frozen v0.19.0 baseline: GNN (~2.66 MB) + pruned ONMR v2 (~1.95 MB) = ~4.62 MB"
+      },
+      "gnn_bytes": 2663390,
+      "hose_bytes": 1952954,
+      "total_embedded_bytes": 4616344,
+      "passes_5mb_budget": true,
+      "rust_latency": {
+        "n_small": 10,
+        "t_small_sec": 0.2536,
+        "n_large": 217,
+        "t_large_sec": 1.8443,
+        "rust_dual_ms_per_mol": 7.685,
+        "rust_single_pass_ms_per_mol": 3.8425,
+        "passes_5ms_gate": true
+      }
+    },
+    "run_2_gnn_wider_d160_e56_l7_k4": {
+      "run_id": "run_2_gnn_wider_d160_e56_l7_k4",
+      "kind": "gnn_standalone",
+      "config": {
+        "run_id": "run_2_gnn_wider_d160_e56_l7_k4",
+        "kind": "gnn_standalone",
+        "hidden_dim": 160,
+        "edge_dim": 56,
+        "num_layers": 7,
+        "k_members": 4,
+        "use_hose": false,
+        "hose_ref_bytes": 0,
+        "epochs": 75,
+        "lr": 0.0025,
+        "weight_decay": 0.00025,
+        "batch_size": 128,
+        "rationale": "Moderate wider standalone GNN (~3.59 MB, ~1.37x compute, latency-safe headroom)"
+      },
+      "gnn_bytes": 3602756,
+      "hose_bytes": 0,
+      "total_embedded_bytes": 3602756,
+      "passes_5mb_budget": true,
+      "rust_latency": {
+        "n_small": 10,
+        "t_small_sec": 0.2763,
+        "n_large": 217,
+        "t_large_sec": 2.4085,
+        "rust_dual_ms_per_mol": 10.3006,
+        "rust_single_pass_ms_per_mol": 5.1503,
+        "passes_5ms_gate": false
+      }
+    },
+    "run_3_gnn_wider_d184_e64_l7_k4": {
+      "run_id": "run_3_gnn_wider_d184_e64_l7_k4",
+      "kind": "gnn_standalone",
+      "config": {
+        "run_id": "run_3_gnn_wider_d184_e64_l7_k4",
+        "kind": "gnn_standalone",
+        "hidden_dim": 184,
+        "edge_dim": 64,
+        "num_layers": 7,
+        "k_members": 4,
+        "use_hose": false,
+        "hose_ref_bytes": 0,
+        "epochs": 75,
+        "lr": 0.0025,
+        "weight_decay": 0.00025,
+        "batch_size": 128,
+        "rationale": "Full-budget wider standalone GNN (~4.68 MB, 0 HOSE bytes)"
+      },
+      "gnn_bytes": 4683172,
+      "hose_bytes": 0,
+      "total_embedded_bytes": 4683172,
+      "passes_5mb_budget": true,
+      "rust_latency": {
+        "n_small": 10,
+        "t_small_sec": 0.3062,
+        "n_large": 217,
+        "t_large_sec": 3.1006,
+        "rust_dual_ms_per_mol": 13.4995,
+        "rust_single_pass_ms_per_mol": 6.7497,
+        "passes_5ms_gate": false
+      }
+    },
+    "run_4_gnn_deeper_d160_e56_l10_k4": {
+      "run_id": "run_4_gnn_deeper_d160_e56_l10_k4",
+      "kind": "gnn_standalone",
+      "config": {
+        "run_id": "run_4_gnn_deeper_d160_e56_l10_k4",
+        "kind": "gnn_standalone",
+        "hidden_dim": 160,
+        "edge_dim": 56,
+        "num_layers": 10,
+        "k_members": 4,
+        "use_hose": false,
+        "hose_ref_bytes": 0,
+        "epochs": 75,
+        "lr": 0.0025,
+        "weight_decay": 0.00025,
+        "batch_size": 128,
+        "rationale": "Full-budget deeper long-range MP standalone GNN (L=10, ~4.81 MB, 0 HOSE bytes)"
+      },
+      "gnn_bytes": 4806670,
+      "hose_bytes": 0,
+      "total_embedded_bytes": 4806670,
+      "passes_5mb_budget": true,
+      "rust_latency": {
+        "n_small": 10,
+        "t_small_sec": 0.314,
+        "n_large": 217,
+        "t_large_sec": 3.2593,
+        "rust_dual_ms_per_mol": 14.2284,
+        "rust_single_pass_ms_per_mol": 7.1142,
+        "passes_5ms_gate": false
+      }
+    },
+    "run_5_gnn_ens_d136_e48_l7_k7": {
+      "run_id": "run_5_gnn_ens_d136_e48_l7_k7",
+      "kind": "gnn_standalone",
+      "config": {
+        "run_id": "run_5_gnn_ens_d136_e48_l7_k7",
+        "kind": "gnn_standalone",
+        "hidden_dim": 136,
+        "edge_dim": 48,
+        "num_layers": 7,
+        "k_members": 7,
+        "use_hose": false,
+        "hose_ref_bytes": 0,
+        "epochs": 75,
+        "lr": 0.0025,
+        "weight_decay": 0.00025,
+        "batch_size": 128,
+        "rationale": "Full-budget larger ensemble standalone GNN (K=7, ~4.66 MB, 0 HOSE bytes)"
+      },
+      "gnn_bytes": 4660662,
+      "hose_bytes": 0,
+      "total_embedded_bytes": 4660662,
+      "passes_5mb_budget": true,
+      "rust_latency": {
+        "n_small": 10,
+        "t_small_sec": 0.3082,
+        "n_large": 217,
+        "t_large_sec": 3.0951,
+        "rust_dual_ms_per_mol": 13.4629,
+        "rust_single_pass_ms_per_mol": 6.7315,
+        "passes_5ms_gate": false
+      }
+    },
+    "run_6_gnn_balanced_d176_e64_l8_k4": {
+      "run_id": "run_6_gnn_balanced_d176_e64_l8_k4",
+      "kind": "gnn_standalone",
+      "config": {
+        "run_id": "run_6_gnn_balanced_d176_e64_l8_k4",
+        "kind": "gnn_standalone",
+        "hidden_dim": 176,
+        "edge_dim": 64,
+        "num_layers": 8,
+        "k_members": 4,
+        "use_hose": false,
+        "hose_ref_bytes": 0,
+        "epochs": 75,
+        "lr": 0.0025,
+        "weight_decay": 0.00025,
+        "batch_size": 128,
+        "rationale": "Full-budget balanced wider+deeper standalone GNN (D=176, L=8, ~4.86 MB, 0 HOSE bytes)"
+      },
+      "gnn_bytes": 4861407,
+      "hose_bytes": 0,
+      "total_embedded_bytes": 4861407,
+      "passes_5mb_budget": true,
+      "rust_latency": {
+        "n_small": 10,
+        "t_small_sec": 0.3159,
+        "n_large": 217,
+        "t_large_sec": 3.2857,
+        "rust_dual_ms_per_mol": 14.3472,
+        "rust_single_pass_ms_per_mol": 7.1736,
+        "passes_5ms_gate": false
+      }
+    }
+  },
+  "fallback_diag_id": "run_2_gnn_wider_d160_e56_l7_k4",
+  "selection_rule": {
+    "max_runs": 6,
+    "two_stage_protocol": {
+      "stage1": "Upfront Rust CPU latency prescreen on all 6 architectures with quantized dummy weights (<= 5.0 ms/mol); fallback runs fastest standalone candidate on Fold 0 only as diagnostic if all 5 standalone candidates exceed 5.0 ms/mol.",
+      "stage2": "Fold-0 screen (paired vs run_1 Fold 0) -> expand to Folds 1 & 2 iff Fold-0 point delta_composite_mae < 0.0 and <= 5.0 ms/mol."
+    },
+    "asset_budget_bytes": 5000000,
+    "rust_cpu_ms_per_mol_gate": 5.0,
+    "primary_metric": "composite_mae = oof_13C_mae + 6.0 * oof_1H_all_mae",
+    "bootstrap_resampling_unit": "molecule_inchikey14",
+    "bootstrap_iterations": 1000,
+    "bootstrap_ci_level": 0.95,
+    "rule_text": "Select a standalone GNN over GNN+HOSE iff: (1) total_embedded_bytes <= 5,000,000; (2) rust_single_pass_ms_per_mol <= 5.0; (3) passes Fold-0 screen (delta_composite_mae < 0.0) and expands to full 3-fold CV; (4) full 3-fold paired molecule-level 95% CI upper bound for delta_composite_mae (cand - GNN+HOSE) < 0.0; (5) delta_13C_rmse <= 0.02 and delta_1H_rmse <= 0.005; (6) delta_13C_st5_nll <= 0.0 and delta_1H_st5_nll <= 0.0. Among qualifying standalone GNNs, pick lowest OOF composite_mae; otherwise retain GNN+HOSE."
+  },
+  "selection_result": {
+    "decision": "RETAIN_GNN_PLUS_HOSE",
+    "selected_run_id": "run_1_gnn_hose_v0190_ref",
+    "n_qualifying_standalone": 0,
+    "qualifying_run_ids": [],
+    "selection_rule": {
+      "max_runs": 6,
+      "two_stage_protocol": {
+        "stage1": "Upfront Rust CPU latency prescreen on all 6 architectures with quantized dummy weights (<= 5.0 ms/mol); fallback runs fastest standalone candidate on Fold 0 only as diagnostic if all 5 standalone candidates exceed 5.0 ms/mol.",
+        "stage2": "Fold-0 screen (paired vs run_1 Fold 0) -> expand to Folds 1 & 2 iff Fold-0 point delta_composite_mae < 0.0 and <= 5.0 ms/mol."
+      },
+      "asset_budget_bytes": 5000000,
+      "rust_cpu_ms_per_mol_gate": 5.0,
+      "primary_metric": "composite_mae = oof_13C_mae + 6.0 * oof_1H_all_mae",
+      "bootstrap_resampling_unit": "molecule_inchikey14",
+      "bootstrap_iterations": 1000,
+      "bootstrap_ci_level": 0.95,
+      "rule_text": "Select a standalone GNN over GNN+HOSE iff: (1) total_embedded_bytes <= 5,000,000; (2) rust_single_pass_ms_per_mol <= 5.0; (3) passes Fold-0 screen (delta_composite_mae < 0.0) and expands to full 3-fold CV; (4) full 3-fold paired molecule-level 95% CI upper bound for delta_composite_mae (cand - GNN+HOSE) < 0.0; (5) delta_13C_rmse <= 0.02 and delta_1H_rmse <= 0.005; (6) delta_13C_st5_nll <= 0.0 and delta_1H_st5_nll <= 0.0. Among qualifying standalone GNNs, pick lowest OOF composite_mae; otherwise retain GNN+HOSE."
+    }
+  },
+  "runs": [
+    {
+      "run_id": "run_3_gnn_wider_d184_e64_l7_k4",
+      "kind": "gnn_standalone",
+      "stage": "stage1_latency_prescreen",
+      "status": "disqualified_latency_prescreen",
+      "config": {
+        "run_id": "run_3_gnn_wider_d184_e64_l7_k4",
+        "kind": "gnn_standalone",
+        "hidden_dim": 184,
+        "edge_dim": 64,
+        "num_layers": 7,
+        "k_members": 4,
+        "use_hose": false,
+        "hose_ref_bytes": 0,
+        "epochs": 75,
+        "lr": 0.0025,
+        "weight_decay": 0.00025,
+        "batch_size": 128,
+        "rationale": "Full-budget wider standalone GNN (~4.68 MB, 0 HOSE bytes)"
+      },
+      "timestamp_utc": "2026-12-01T22:09:56Z",
+      "asset_budget": {
+        "gnn_bytes": 4683172,
+        "hose_bytes": 0,
+        "total_embedded_bytes": 4683172,
+        "budget_bytes": 5000000,
+        "passes_5mb_budget": true,
+        "onmr_duplicate_hashes": 0
+      },
+      "rust_latency": {
+        "n_small": 10,
+        "t_small_sec": 0.3062,
+        "n_large": 217,
+        "t_large_sec": 3.1006,
+        "rust_dual_ms_per_mol": 13.4995,
+        "rust_single_pass_ms_per_mol": 6.7497,
+        "passes_5ms_gate": false
+      },
+      "oof_primary": null,
+      "paired_vs_gnn_hose": null
+    },
+    {
+      "run_id": "run_4_gnn_deeper_d160_e56_l10_k4",
+      "kind": "gnn_standalone",
+      "stage": "stage1_latency_prescreen",
+      "status": "disqualified_latency_prescreen",
+      "config": {
+        "run_id": "run_4_gnn_deeper_d160_e56_l10_k4",
+        "kind": "gnn_standalone",
+        "hidden_dim": 160,
+        "edge_dim": 56,
+        "num_layers": 10,
+        "k_members": 4,
+        "use_hose": false,
+        "hose_ref_bytes": 0,
+        "epochs": 75,
+        "lr": 0.0025,
+        "weight_decay": 0.00025,
+        "batch_size": 128,
+        "rationale": "Full-budget deeper long-range MP standalone GNN (L=10, ~4.81 MB, 0 HOSE bytes)"
+      },
+      "timestamp_utc": "2026-12-01T22:09:56Z",
+      "asset_budget": {
+        "gnn_bytes": 4806670,
+        "hose_bytes": 0,
+        "total_embedded_bytes": 4806670,
+        "budget_bytes": 5000000,
+        "passes_5mb_budget": true,
+        "onmr_duplicate_hashes": 0
+      },
+      "rust_latency": {
+        "n_small": 10,
+        "t_small_sec": 0.314,
+        "n_large": 217,
+        "t_large_sec": 3.2593,
+        "rust_dual_ms_per_mol": 14.2284,
+        "rust_single_pass_ms_per_mol": 7.1142,
+        "passes_5ms_gate": false
+      },
+      "oof_primary": null,
+      "paired_vs_gnn_hose": null
+    },
+    {
+      "run_id": "run_5_gnn_ens_d136_e48_l7_k7",
+      "kind": "gnn_standalone",
+      "stage": "stage1_latency_prescreen",
+      "status": "disqualified_latency_prescreen",
+      "config": {
+        "run_id": "run_5_gnn_ens_d136_e48_l7_k7",
+        "kind": "gnn_standalone",
+        "hidden_dim": 136,
+        "edge_dim": 48,
+        "num_layers": 7,
+        "k_members": 7,
+        "use_hose": false,
+        "hose_ref_bytes": 0,
+        "epochs": 75,
+        "lr": 0.0025,
+        "weight_decay": 0.00025,
+        "batch_size": 128,
+        "rationale": "Full-budget larger ensemble standalone GNN (K=7, ~4.66 MB, 0 HOSE bytes)"
+      },
+      "timestamp_utc": "2026-12-01T22:09:56Z",
+      "asset_budget": {
+        "gnn_bytes": 4660662,
+        "hose_bytes": 0,
+        "total_embedded_bytes": 4660662,
+        "budget_bytes": 5000000,
+        "passes_5mb_budget": true,
+        "onmr_duplicate_hashes": 0
+      },
+      "rust_latency": {
+        "n_small": 10,
+        "t_small_sec": 0.3082,
+        "n_large": 217,
+        "t_large_sec": 3.0951,
+        "rust_dual_ms_per_mol": 13.4629,
+        "rust_single_pass_ms_per_mol": 6.7315,
+        "passes_5ms_gate": false
+      },
+      "oof_primary": null,
+      "paired_vs_gnn_hose": null
+    },
+    {
+      "run_id": "run_6_gnn_balanced_d176_e64_l8_k4",
+      "kind": "gnn_standalone",
+      "stage": "stage1_latency_prescreen",
+      "status": "disqualified_latency_prescreen",
+      "config": {
+        "run_id": "run_6_gnn_balanced_d176_e64_l8_k4",
+        "kind": "gnn_standalone",
+        "hidden_dim": 176,
+        "edge_dim": 64,
+        "num_layers": 8,
+        "k_members": 4,
+        "use_hose": false,
+        "hose_ref_bytes": 0,
+        "epochs": 75,
+        "lr": 0.0025,
+        "weight_decay": 0.00025,
+        "batch_size": 128,
+        "rationale": "Full-budget balanced wider+deeper standalone GNN (D=176, L=8, ~4.86 MB, 0 HOSE bytes)"
+      },
+      "timestamp_utc": "2026-12-01T22:09:56Z",
+      "asset_budget": {
+        "gnn_bytes": 4861407,
+        "hose_bytes": 0,
+        "total_embedded_bytes": 4861407,
+        "budget_bytes": 5000000,
+        "passes_5mb_budget": true,
+        "onmr_duplicate_hashes": 0
+      },
+      "rust_latency": {
+        "n_small": 10,
+        "t_small_sec": 0.3159,
+        "n_large": 217,
+        "t_large_sec": 3.2857,
+        "rust_dual_ms_per_mol": 14.3472,
+        "rust_single_pass_ms_per_mol": 7.1736,
+        "passes_5ms_gate": false
+      },
+      "oof_primary": null,
+      "paired_vs_gnn_hose": null
+    },
+    {
+      "run_id": "run_1_gnn_hose_v0190_ref",
+      "kind": "gnn_plus_hose",
+      "folds_evaluated": [
+        0,
+        1,
+        2
+      ],
+      "config": {
+        "run_id": "run_1_gnn_hose_v0190_ref",
+        "kind": "gnn_plus_hose",
+        "hidden_dim": 136,
+        "edge_dim": 48,
+        "num_layers": 7,
+        "k_members": 4,
+        "use_hose": true,
+        "hose_ref_bytes": 1952954,
+        "epochs": 75,
+        "lr": 0.0025,
+        "weight_decay": 0.00025,
+        "batch_size": 128,
+        "rationale": "Frozen v0.19.0 baseline: GNN (~2.66 MB) + pruned ONMR v2 (~1.95 MB) = ~4.62 MB"
+      },
+      "timestamp_utc": "2026-12-01T22:10:02Z",
+      "elapsed_sec": 2.54,
+      "asset_budget": {
+        "gnn_bytes": 2663388,
+        "hose_bytes": 1952954,
+        "total_embedded_bytes": 4616342,
+        "budget_bytes": 5000000,
+        "passes_5mb_budget": true,
+        "onmr_duplicate_hashes": 0
+      },
+      "rust_latency": {
+        "n_small": 10,
+        "t_small_sec": 0.2698,
+        "n_large": 217,
+        "t_large_sec": 1.848,
+        "rust_dual_ms_per_mol": 7.6239,
+        "rust_single_pass_ms_per_mol": 3.8119,
+        "passes_5ms_gate": true
+      },
+      "oof_primary": {
+        "composite_mae": 2.347127980494614,
+        "13C": {
+          "n": 282512,
+          "mae": 1.1749004591015837,
+          "rmse": 2.361877574975184,
+          "medae": 0.5892313003540011,
+          "st5_nll": 1.6410823204459255,
+          "q68": 1.160513719840377,
+          "q95": 3.49083398871021,
+          "cov_1sigma": 0.6267698363255366,
+          "cov_2sigma": 0.8572874780540296,
+          "cov_3sigma": 0.9361584640652433
+        },
+        "1H_all": {
+          "n": 97691,
+          "mae": 0.19537125356550505,
+          "rmse": 0.46208691892343295,
+          "medae": 0.07504803657531767,
+          "st5_nll": -0.2733086906875117,
+          "q68": 1.2935925227482898,
+          "q95": 4.355969199698635,
+          "cov_1sigma": 0.5870243932399095,
+          "cov_2sigma": 0.8212220163576993,
+          "cov_3sigma": 0.9081491642014106
+        },
+        "1H_CH": {
+          "n": 92434,
+          "mae": 0.1533143141433775,
+          "rmse": 0.30676276855783674,
+          "medae": 0.06998815417289728,
+          "st5_nll": -0.39370155500929555,
+          "q68": 1.2639469150793656,
+          "q95": 4.1587911971553195,
+          "cov_1sigma": 0.5946513187788043,
+          "cov_2sigma": 0.8290455892853279,
+          "cov_3sigma": 0.9139926866737348
+        },
+        "1H_XH": {
+          "n": 5257,
+          "mae": 0.934859771454974,
+          "rmse": 1.5209557109393335,
+          "medae": 0.4915534639358521,
+          "st5_nll": 1.8435629130255884,
+          "q68": 1.9924519934462797,
+          "q95": 7.524677506268042,
+          "cov_1sigma": 0.4529199163020734,
+          "cov_2sigma": 0.6836598820620126,
+          "cov_3sigma": 0.8054023207152369
+        }
+      },
+      "oof_gnn_only_raw": {
+        "13C": {
+          "n": 282512,
+          "mae": 1.175402010060399,
+          "rmse": 2.3599019986135876,
+          "medae": 0.5899917602539091,
+          "st5_nll": 1.6540016556914074,
+          "q68": 1.1089940336482988,
+          "q95": 3.3878853164546436,
+          "cov_1sigma": 0.6451513564025599,
+          "cov_2sigma": 0.8672374978761964,
+          "cov_3sigma": 0.9401653735062582
+        },
+        "1H_all": {
+          "n": 97691,
+          "mae": 0.19646730440514984,
+          "rmse": 0.46307780084937583,
+          "medae": 0.07597237110137911,
+          "st5_nll": -0.26182623449355424,
+          "q68": 1.2800750435169448,
+          "q95": 4.327958559895445,
+          "cov_1sigma": 0.5907401910104308,
+          "cov_2sigma": 0.824292923606064,
+          "cov_3sigma": 0.9089168910135017
+        }
+      },
+      "folds": [
+        {
+          "fold": 0,
+          "bundle_bytes": 2663388,
+          "gnn_13C": {
+            "n": 92827,
+            "mae": 1.1642107664308716,
+            "rmse": 2.3265628088576555,
+            "medae": 0.5841434478759737,
+            "st5_nll": 1.6448248290560674,
+            "q68": 1.1032196789809217,
+            "q95": 3.361093241974716,
+            "cov_1sigma": 0.6470100294095468,
+            "cov_2sigma": 0.8690144031370183,
+            "cov_3sigma": 0.9410839518674523
+          },
+          "gnn_1H_all": {
+            "n": 32877,
+            "mae": 0.19253269655810987,
+            "rmse": 0.4479045711224371,
+            "medae": 0.07523346424102773,
+            "st5_nll": -0.2788937155745894,
+            "q68": 1.2772401593444664,
+            "q95": 4.34274822983096,
+            "cov_1sigma": 0.5924810657906743,
+            "cov_2sigma": 0.8273260942300088,
+            "cov_3sigma": 0.9105149496608571
+          },
+          "fusion_13C": {
+            "n": 92827,
+            "mae": 1.16334778703605,
+            "rmse": 2.326927157755645,
+            "medae": 0.5824001312255831,
+            "st5_nll": 1.631821120485217,
+            "q68": 1.154661847250189,
+            "q95": 3.4640258382931335,
+            "cov_1sigma": 0.6296551649843257,
+            "cov_2sigma": 0.8587156753961671,
+            "cov_3sigma": 0.9366671334848697
+          },
+          "fusion_1H_all": {
+            "n": 32877,
+            "mae": 0.19167511603247514,
+            "rmse": 0.4472378599492387,
+            "medae": 0.0743321566581725,
+            "st5_nll": -0.2895742962169447,
+            "q68": 1.2955252452254467,
+            "q95": 4.377494115457407,
+            "cov_1sigma": 0.5872190285001673,
+            "cov_2sigma": 0.8238282081698451,
+            "cov_3sigma": 0.9096632904462086
+          }
+        },
+        {
+          "fold": 1,
+          "bundle_bytes": 2663388,
+          "gnn_13C": {
+            "n": 93968,
+            "mae": 1.1738702658029352,
+            "rmse": 2.3270376144344422,
+            "medae": 0.5932212829589822,
+            "st5_nll": 1.6549463650184482,
+            "q68": 1.1058709035554006,
+            "q95": 3.351337856462411,
+            "cov_1sigma": 0.6456666099097566,
+            "cov_2sigma": 0.8681253192576196,
+            "cov_3sigma": 0.9414481525625745
+          },
+          "gnn_1H_all": {
+            "n": 32552,
+            "mae": 0.19988381550999523,
+            "rmse": 0.4773757322942973,
+            "medae": 0.07747584939002983,
+            "st5_nll": -0.2530300941371745,
+            "q68": 1.2927781861854986,
+            "q95": 4.258804533708685,
+            "cov_1sigma": 0.5869071024821824,
+            "cov_2sigma": 0.8233288277217989,
+            "cov_3sigma": 0.9096522487097567
+          },
+          "fusion_13C": {
+            "n": 93968,
+            "mae": 1.1734293352259042,
+            "rmse": 2.3262030986994726,
+            "medae": 0.5940231323242244,
+            "st5_nll": 1.6416287892033754,
+            "q68": 1.1568706394743606,
+            "q95": 3.4485800996605525,
+            "cov_1sigma": 0.6269155457176911,
+            "cov_2sigma": 0.8583134684147795,
+            "cov_3sigma": 0.9382768602077303
+          },
+          "fusion_1H_all": {
+            "n": 32552,
+            "mae": 0.19810087887756253,
+            "rmse": 0.47531381673108963,
+            "medae": 0.07624727699805,
+            "st5_nll": -0.26691092795897275,
+            "q68": 1.3038977634335625,
+            "q95": 4.2788146620187035,
+            "cov_1sigma": 0.5830978127304006,
+            "cov_2sigma": 0.8209326615876137,
+            "cov_3sigma": 0.9092221676087491
+          }
+        },
+        {
+          "fold": 2,
+          "bundle_bytes": 2663388,
+          "gnn_13C": {
+            "n": 95717,
+            "mae": 1.1877591098105327,
+            "rmse": 2.423196587882892,
+            "medae": 0.5919567871093818,
+            "st5_nll": 1.6619739577906731,
+            "q68": 1.117687874526832,
+            "q95": 3.4437168982840443,
+            "cov_1sigma": 0.6428429641547478,
+            "cov_2sigma": 0.8646426444623212,
+            "cov_3sigma": 0.9380151906139975
+          },
+          "gnn_1H_all": {
+            "n": 32262,
+            "mae": 0.19702969460731357,
+            "rmse": 0.4636374438321308,
+            "medae": 0.0753439998626706,
+            "st5_nll": -0.25330860959056267,
+            "q68": 1.2683793101310956,
+            "q95": 4.378219886985266,
+            "cov_1sigma": 0.5928336742917364,
+            "cov_2sigma": 0.8221746946872481,
+            "cov_3sigma": 0.9065464013390366
+          },
+          "fusion_13C": {
+            "n": 95717,
+            "mae": 1.1875485619273833,
+            "rmse": 2.429317240759807,
+            "medae": 0.59014892578125,
+            "st5_nll": 1.6495274120446242,
+            "q68": 1.1700642314401895,
+            "q95": 3.551664360903967,
+            "cov_1sigma": 0.6238285779955494,
+            "cov_2sigma": 0.8548951596895014,
+            "cov_3sigma": 0.9335854654867997
+          },
+          "fusion_1H_all": {
+            "n": 32262,
+            "mae": 0.19638368771451412,
+            "rmse": 0.4634371344870195,
+            "medae": 0.07472925507044392,
+            "st5_nll": -0.2631882908160912,
+            "q68": 1.2818574200281618,
+            "q95": 4.4035397361248405,
+            "cov_1sigma": 0.5907879238732875,
+            "cov_2sigma": 0.8188580993118839,
+            "cov_3sigma": 0.9055235261298121
+          }
+        }
+      ],
+      "stage": "stage2_full_3fold",
+      "status": "completed_3fold",
+      "paired_vs_gnn_hose": null
+    },
+    {
+      "run_id": "run_2_gnn_wider_d160_e56_l7_k4",
+      "kind": "gnn_standalone",
+      "folds_evaluated": [
+        0
+      ],
+      "config": {
+        "run_id": "run_2_gnn_wider_d160_e56_l7_k4",
+        "kind": "gnn_standalone",
+        "hidden_dim": 160,
+        "edge_dim": 56,
+        "num_layers": 7,
+        "k_members": 4,
+        "use_hose": false,
+        "hose_ref_bytes": 0,
+        "epochs": 75,
+        "lr": 0.0025,
+        "weight_decay": 0.00025,
+        "batch_size": 128,
+        "rationale": "Moderate wider standalone GNN (~3.59 MB, ~1.37x compute, latency-safe headroom)"
+      },
+      "timestamp_utc": "2026-12-01T22:10:05Z",
+      "elapsed_sec": 2.73,
+      "asset_budget": {
+        "gnn_bytes": 3602754,
+        "hose_bytes": 0,
+        "total_embedded_bytes": 3602754,
+        "budget_bytes": 5000000,
+        "passes_5mb_budget": true,
+        "onmr_duplicate_hashes": 0
+      },
+      "rust_latency": {
+        "n_small": 10,
+        "t_small_sec": 0.2911,
+        "n_large": 217,
+        "t_large_sec": 2.4137,
+        "rust_dual_ms_per_mol": 10.2543,
+        "rust_single_pass_ms_per_mol": 5.1272,
+        "passes_5ms_gate": false
+      },
+      "oof_primary": {
+        "composite_mae": 2.307678609121664,
+        "13C": {
+          "n": 92827,
+          "mae": 1.1562752503228433,
+          "rmse": 2.3239625830533552,
+          "medae": 0.5772933959960938,
+          "st5_nll": 1.6403930910439701,
+          "q68": 1.131436297440829,
+          "q95": 3.527888678210917,
+          "cov_1sigma": 0.6372176198735282,
+          "cov_2sigma": 0.86102103913732,
+          "cov_3sigma": 0.9365701789350082
+        },
+        "1H_all": {
+          "n": 32877,
+          "mae": 0.19190055979980342,
+          "rmse": 0.4473660382600833,
+          "medae": 0.0746576189994812,
+          "st5_nll": -0.27711799976304974,
+          "q68": 1.2953908069120479,
+          "q95": 4.399469326643746,
+          "cov_1sigma": 0.5858198740761018,
+          "cov_2sigma": 0.8206649025154363,
+          "cov_3sigma": 0.9068649815980777
+        },
+        "1H_CH": {
+          "n": 31072,
+          "mae": 0.15236049277257618,
+          "rmse": 0.31040096591436045,
+          "medae": 0.0693533718585968,
+          "st5_nll": -0.39137148104343567,
+          "q68": 1.2710911760771901,
+          "q95": 4.265412511482941,
+          "cov_1sigma": 0.5920764675592173,
+          "cov_2sigma": 0.827336508753862,
+          "cov_3sigma": 0.9114315139031925
+        },
+        "1H_XH": {
+          "n": 1805,
+          "mae": 0.8725592648801381,
+          "rmse": 1.4095312375518774,
+          "medae": 0.44667237997055054,
+          "st5_nll": 1.689687634776645,
+          "q68": 1.8591473077389382,
+          "q95": 6.655566120148496,
+          "cov_1sigma": 0.4781163434903047,
+          "cov_2sigma": 0.7058171745152355,
+          "cov_3sigma": 0.8282548476454293
+        }
+      },
+      "oof_gnn_only_raw": {
+        "13C": {
+          "n": 92827,
+          "mae": 1.1562752503228433,
+          "rmse": 2.3239625830533552,
+          "medae": 0.5772933959960938,
+          "st5_nll": 1.6403930910439701,
+          "q68": 1.131436297440829,
+          "q95": 3.527888678210917,
+          "cov_1sigma": 0.6372176198735282,
+          "cov_2sigma": 0.86102103913732,
+          "cov_3sigma": 0.9365701789350082
+        },
+        "1H_all": {
+          "n": 32877,
+          "mae": 0.19190055979980342,
+          "rmse": 0.4473660382600833,
+          "medae": 0.0746576189994812,
+          "st5_nll": -0.27711799976304974,
+          "q68": 1.2953908069120479,
+          "q95": 4.399469326643746,
+          "cov_1sigma": 0.5858198740761018,
+          "cov_2sigma": 0.8206649025154363,
+          "cov_3sigma": 0.9068649815980777
+        }
+      },
+      "folds": [
+        {
+          "fold": 0,
+          "bundle_bytes": 3602754,
+          "gnn_13C": {
+            "n": 92827,
+            "mae": 1.1562752503228433,
+            "rmse": 2.3239625830533552,
+            "medae": 0.5772933959960938,
+            "st5_nll": 1.6403930910439701,
+            "q68": 1.131436297440829,
+            "q95": 3.527888678210917,
+            "cov_1sigma": 0.6372176198735282,
+            "cov_2sigma": 0.86102103913732,
+            "cov_3sigma": 0.9365701789350082
+          },
+          "gnn_1H_all": {
+            "n": 32877,
+            "mae": 0.19190055979980342,
+            "rmse": 0.4473660382600833,
+            "medae": 0.0746576189994812,
+            "st5_nll": -0.27711799976304974,
+            "q68": 1.2953908069120479,
+            "q95": 4.399469326643746,
+            "cov_1sigma": 0.5858198740761018,
+            "cov_2sigma": 0.8206649025154363,
+            "cov_3sigma": 0.9068649815980777
+          }
+        }
+      ],
+      "paired_vs_gnn_hose": {
+        "n_molecules": 11089,
+        "n_boot": 1000,
+        "delta_13C_mae": {
+          "point_delta": -0.007072536713206512,
+          "ci95_lo": -0.011563255884534707,
+          "ci95_hi": -0.002180074207646665,
+          "boot_win_frac": 0.999
+        },
+        "delta_13C_rmse": {
+          "point_delta": -0.002964574702289724,
+          "ci95_lo": -0.017787690254261357,
+          "ci95_hi": 0.01159644003866904,
+          "boot_win_frac": 0.65
+        },
+        "delta_13C_st5_nll": {
+          "point_delta": 0.008571970558753472,
+          "ci95_lo": 0.0038632192064099345,
+          "ci95_hi": 0.013141167442146743,
+          "boot_win_frac": 0.0
+        },
+        "delta_1H_all_mae": {
+          "point_delta": 0.00022544376732830385,
+          "ci95_lo": -0.0009871869500253094,
+          "ci95_hi": 0.0015062774276486286,
+          "boot_win_frac": 0.372
+        },
+        "delta_1H_all_rmse": {
+          "point_delta": 0.00012817831084466214,
+          "ci95_lo": -0.005166172809944201,
+          "ci95_hi": 0.00516076004236186,
+          "boot_win_frac": 0.476
+        },
+        "delta_1H_all_st5_nll": {
+          "point_delta": 0.012456296453894844,
+          "ci95_lo": 0.004020275834385113,
+          "ci95_hi": 0.021269807551682222,
+          "boot_win_frac": 0.001
+        },
+        "delta_composite_mae": {
+          "point_delta": -0.005719874109236689,
+          "ci95_lo": -0.014880102806304928,
+          "ci95_hi": 0.003718467230302457,
+          "boot_win_frac": 0.892
+        }
+      },
+      "stage": "stage2_fold0_diagnostic",
+      "status": "diagnostic_fold0_failed_latency_gate"
+    }
+  ],
+  "jsonl_log_path": "/Users/debsahu/.gemini/antigravity/brain/39f4489b-181d-4609-91f8-9369a7c6aaa5/scratch/v0191_t25_0/t25_2a_dev/dev_benchmark_runs.jsonl"
+}

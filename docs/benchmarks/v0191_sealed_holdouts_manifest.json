@@ -1,0 +1,694 @@
+{
+  "schema_version": "v1",
+  "created_utc": "2026-12-01T10:24:21Z",
+  "policy": {
+    "experimental_only": true,
+    "calculated_or_predicted_excluded": true,
+    "post_2024_only": true,
+    "permissive_licenses_only": [
+      "Apache-2.0",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "CC-BY-4.0",
+      "CC0-1.0",
+      "MIT",
+      "Open Content Data"
+    ],
+    "no_model_scored_on_holdouts": true,
+    "inchikey_engine": "RDKit_IUPAC_Standard_InChI",
+    "primary_organic_element_allowlist": [
+      "As",
+      "B",
+      "Br",
+      "C",
+      "Cl",
+      "F",
+      "H",
+      "I",
+      "N",
+      "O",
+      "P",
+      "S",
+      "Se",
+      "Si"
+    ],
+    "heavy_atom_bounds": [
+      1,
+      128
+    ]
+  },
+  "stratum_counts": {
+    "organic_primary_records": 521,
+    "organic_primary_unique_ik14": 449,
+    "organometallic_records": 0,
+    "organometallic_unique_ik14": 0,
+    "organometallic_note": "Screened Edmond CBCNQG, BMRB 2025-2026 metabolomics/small-mol, live post-2026-03-15 NMRShiftDB2, and CC-BY 2025-2026 literature sets; zero permissive post-2024 experimental organometallic structures passed quality gates, so organic_primary and organometallic strata are cleanly separated with 0 organometallics."
+  },
+  "holdout_a_v0192": {
+    "n_records": 259,
+    "n_unique_ik14": 225,
+    "n_unique_ik14_13C": 225,
+    "n_unique_ik14_1H": 225,
+    "n_13C_signals": 4408,
+    "n_1H_signals": 6197,
+    "n_in_nmrnet_train_ik14": 0,
+    "n_unique_ik14_in_nmrnet_train": 0,
+    "n_unique_scaffolds_incl_acyclic": 67,
+    "n_unique_cyclic_scaffolds": 66,
+    "n_acyclic_ik14": 92,
+    "by_source_family_records": {
+      "BMRB_2025_2026": 7,
+      "Edmond_CBCNQG": 170,
+      "Literature_CC_BY": 82
+    },
+    "by_source_family_unique_ik14": {
+      "BMRB_2025_2026": 7,
+      "Edmond_CBCNQG": 137,
+      "Literature_CC_BY": 81
+    },
+    "by_license_records": {
+      "CC-BY-4.0": 252,
+      "CC0-1.0": 7
+    },
+    "by_solvent_records": {
+      "CD3OD": 24,
+      "CDCl3": 43,
+      "D2O": 7,
+      "DMSO-d6": 13,
+      "H2O+D2O": 170,
+      "pyridine-d5": 2
+    }
+  },
+  "holdout_b_v0200": {
+    "n_records": 262,
+    "n_unique_ik14": 224,
+    "n_unique_ik14_13C": 224,
+    "n_unique_ik14_1H": 224,
+    "n_13C_signals": 4197,
+    "n_1H_signals": 6151,
+    "n_in_nmrnet_train_ik14": 0,
+    "n_unique_ik14_in_nmrnet_train": 0,
+    "n_unique_scaffolds_incl_acyclic": 64,
+    "n_unique_cyclic_scaffolds": 63,
+    "n_acyclic_ik14": 87,
+    "by_source_family_records": {
+      "BMRB_2025_2026": 6,
+      "Edmond_CBCNQG": 172,
+      "Literature_CC_BY": 82,
+      "NMRShiftDB2_live": 2
+    },
+    "by_source_family_unique_ik14": {
+      "BMRB_2025_2026": 5,
+      "Edmond_CBCNQG": 138,
+      "Literature_CC_BY": 80,
+      "NMRShiftDB2_live": 1
+    },
+    "by_license_records": {
+      "CC-BY-4.0": 254,
+      "CC0-1.0": 6,
+      "Open Content Data": 2
+    },
+    "by_solvent_records": {
+      "CD3OD": 35,
+      "CDCl3": 37,
+      "Chloroform-D1 (CDCl3)": 2,
+      "D2O": 6,
+      "D2O+DMSO-d6": 1,
+      "DMSO-d6": 9,
+      "H2O+D2O": 171,
+      "H2O+D2O+DMSO": 1
+    }
+  },
+  "overlap_audit": {
+    "holdout_a_vs_holdout_b_ik14": 0,
+    "union_vs_nmrshiftdb2withsignals_sd_ik14": 0,
+    "union_vs_r1_r2_cohort_all_ik14": 0,
+    "union_vs_ferric_exclusion_universe_ik14": 0,
+    "union_vs_r2_r3_scanned_cohorts_ik14": 0,
+    "union_vs_nmrnet_train_ik14": 0,
+    "union_vs_nmrnet_valid_ik14": 0,
+    "reference_universe_sizes": {
+      "nmrshiftdb2withsignals_sd_ik14": 56493,
+      "ferric_union_excluded_ik14": 56500,
+      "r2_r3_scanned_cohort_ik14": 42769,
+      "nmrnet_train_ik14": 33625,
+      "nmrnet_valid_ik14": 8657
+    }
+  },
+  "scaffold_overlap_report": {
+    "nmrshiftdb_train_dev_scaffolds_incl_acyclic": 12982,
+    "nmrshiftdb_train_dev_cyclic_scaffolds": 12981,
+    "nmrshiftdb_all_scaffolds_incl_acyclic": 15625,
+    "nmrshiftdb_all_cyclic_scaffolds": 15624,
+    "holdout_a_vs_holdout_b_incl_acyclic": [
+      "ACYCLIC"
+    ],
+    "holdout_a_vs_holdout_b_incl_acyclic_count": 1,
+    "holdout_a_vs_holdout_b_cyclic": [],
+    "holdout_a_vs_holdout_b_cyclic_count": 0,
+    "holdout_a_vs_train_dev_incl_acyclic_count": 13,
+    "holdout_a_vs_train_dev_cyclic_count": 12,
+    "holdout_a_vs_train_dev_shared_cyclic_scaffolds": [
+      "C1=CCCCC1",
+      "[c]1ccccc1",
+      "c1ccc(-c2ccc[nH]c2)cc1",
+      "c1ccc(CCCN2CCCC2)cc1",
+      "c1ccc(CNc2ccccc2)cc1",
+      "c1ccc2c(c1)CC1(CCCCC1)O2",
+      "c1ccc2c(c1)CCCC2",
+      "c1ccc2c(c1)COC2",
+      "c1ccc2c3c([nH]c2c1)[C@H]1CCCCN1CC3",
+      "c1ccc2nc3ccccc3nc2c1",
+      "c1ccc2scnc2c1",
+      "c1ccccc1"
+    ],
+    "holdout_b_vs_train_dev_incl_acyclic_count": 7,
+    "holdout_b_vs_train_dev_cyclic_count": 6,
+    "holdout_b_vs_train_dev_shared_cyclic_scaffolds": [
+      "C1CCNC1",
+      "c1c[nH]cn1",
+      "c1ccc(CCCc2ccccc2)cc1",
+      "c1ccc2c(c1)[nH]c1cnccc12",
+      "c1ccc2c3c(ccc2c1)CCCC3",
+      "c1ccc2ncccc2c1"
+    ],
+    "holdout_a_vs_all_nmrshiftdb_cyclic_count": 12,
+    "holdout_b_vs_all_nmrshiftdb_cyclic_count": 7,
+    "union_vs_train_dev_cyclic_count": 18,
+    "union_vs_all_nmrshiftdb_cyclic_count": 19
+  },
+  "sources": [
+    {
+      "source": "BMRB_2025_2026",
+      "source_url": "https://bmrb.io/data_library/summary/index.php?bmrbId=31255",
+      "license": "CC0-1.0",
+      "publication_date": "2026-07-30",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 0,
+      "holdout_b_records": 1,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "BMRB_2025_2026",
+      "source_url": "https://bmrb.io/data_library/summary/index.php?bmrbId=31256",
+      "license": "CC0-1.0",
+      "publication_date": "2026-07-30",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 0,
+      "holdout_b_records": 1,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "BMRB_2025_2026",
+      "source_url": "https://bmrb.io/data_library/summary/index.php?bmrbId=52894",
+      "license": "CC0-1.0",
+      "publication_date": "2026-06-26",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 0,
+      "holdout_b_records": 1,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "BMRB_2025_2026",
+      "source_url": "https://bmrb.io/data_library/summary/index.php?bmrbId=52965",
+      "license": "CC0-1.0",
+      "publication_date": "2025-12-15",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 1,
+      "holdout_b_records": 0,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "BMRB_2025_2026",
+      "source_url": "https://bmrb.io/data_library/summary/index.php?bmrbId=52986",
+      "license": "CC0-1.0",
+      "publication_date": "2025-12-15",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 1,
+      "holdout_b_records": 0,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "BMRB_2025_2026",
+      "source_url": "https://bmrb.io/data_library/summary/index.php?bmrbId=52987",
+      "license": "CC0-1.0",
+      "publication_date": "2025-12-15",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 1,
+      "holdout_b_records": 0,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "BMRB_2025_2026",
+      "source_url": "https://bmrb.io/data_library/summary/index.php?bmrbId=52988",
+      "license": "CC0-1.0",
+      "publication_date": "2025-12-15",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 1,
+      "holdout_b_records": 0,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "BMRB_2025_2026",
+      "source_url": "https://bmrb.io/data_library/summary/index.php?bmrbId=52990",
+      "license": "CC0-1.0",
+      "publication_date": "2025-12-15",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 1,
+      "holdout_b_records": 0,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "BMRB_2025_2026",
+      "source_url": "https://bmrb.io/data_library/summary/index.php?bmrbId=52991",
+      "license": "CC0-1.0",
+      "publication_date": "2025-12-15",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 1,
+      "holdout_b_records": 0,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "BMRB_2025_2026",
+      "source_url": "https://bmrb.io/data_library/summary/index.php?bmrbId=52993",
+      "license": "CC0-1.0",
+      "publication_date": "2025-12-15",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 1,
+      "holdout_b_records": 0,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "BMRB_2025_2026",
+      "source_url": "https://bmrb.io/data_library/summary/index.php?bmrbId=53041",
+      "license": "CC0-1.0",
+      "publication_date": "2025-05-28",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 0,
+      "holdout_b_records": 1,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "BMRB_2025_2026",
+      "source_url": "https://bmrb.io/data_library/summary/index.php?bmrbId=53707",
+      "license": "CC0-1.0",
+      "publication_date": "2026-10-27",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 0,
+      "holdout_b_records": 1,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "BMRB_2025_2026",
+      "source_url": "https://bmrb.io/data_library/summary/index.php?bmrbId=53708",
+      "license": "CC0-1.0",
+      "publication_date": "2026-10-27",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 0,
+      "holdout_b_records": 1,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "Edmond_10.17617/3.CBCNQG",
+      "source_url": "https://doi.org/10.17617/3.CBCNQG",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026-06-01",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 170,
+      "holdout_b_records": 172,
+      "total_unique_ik14": 275
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00503-0",
+      "source_url": "https://doi.org/10.1007/s13659-025-00503-0",
+      "license": "CC-BY-4.0",
+      "publication_date": "2025",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 6,
+      "holdout_b_records": 0,
+      "total_unique_ik14": 6
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00507-w",
+      "source_url": "https://doi.org/10.1007/s13659-025-00507-w",
+      "license": "CC-BY-4.0",
+      "publication_date": "2025",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 2,
+      "holdout_b_records": 0,
+      "total_unique_ik14": 2
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00512-z",
+      "source_url": "https://doi.org/10.1007/s13659-025-00512-z",
+      "license": "CC-BY-4.0",
+      "publication_date": "2025",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 2,
+      "holdout_b_records": 0,
+      "total_unique_ik14": 2
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00515-w",
+      "source_url": "https://doi.org/10.1007/s13659-025-00515-w",
+      "license": "CC-BY-4.0",
+      "publication_date": "2025",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 2,
+      "holdout_b_records": 3,
+      "total_unique_ik14": 5
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00519-6",
+      "source_url": "https://doi.org/10.1007/s13659-025-00519-6",
+      "license": "CC-BY-4.0",
+      "publication_date": "2025",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 4,
+      "holdout_b_records": 3,
+      "total_unique_ik14": 6
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00520-z",
+      "source_url": "https://doi.org/10.1007/s13659-025-00520-z",
+      "license": "CC-BY-4.0",
+      "publication_date": "2025",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 1,
+      "holdout_b_records": 3,
+      "total_unique_ik14": 4
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00544-5",
+      "source_url": "https://doi.org/10.1007/s13659-025-00544-5",
+      "license": "CC-BY-4.0",
+      "publication_date": "2025",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 1,
+      "holdout_b_records": 1,
+      "total_unique_ik14": 2
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00553-4",
+      "source_url": "https://doi.org/10.1007/s13659-025-00553-4",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 3,
+      "holdout_b_records": 3,
+      "total_unique_ik14": 6
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00557-0",
+      "source_url": "https://doi.org/10.1007/s13659-025-00557-0",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 1,
+      "holdout_b_records": 5,
+      "total_unique_ik14": 6
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00558-z",
+      "source_url": "https://doi.org/10.1007/s13659-025-00558-z",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 4,
+      "holdout_b_records": 10,
+      "total_unique_ik14": 14
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00562-3",
+      "source_url": "https://doi.org/10.1007/s13659-025-00562-3",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 4,
+      "holdout_b_records": 3,
+      "total_unique_ik14": 7
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00563-2",
+      "source_url": "https://doi.org/10.1007/s13659-025-00563-2",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 6,
+      "holdout_b_records": 3,
+      "total_unique_ik14": 9
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00572-1",
+      "source_url": "https://doi.org/10.1007/s13659-025-00572-1",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 3,
+      "holdout_b_records": 4,
+      "total_unique_ik14": 7
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00574-z",
+      "source_url": "https://doi.org/10.1007/s13659-025-00574-z",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 3,
+      "holdout_b_records": 2,
+      "total_unique_ik14": 5
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00575-y",
+      "source_url": "https://doi.org/10.1007/s13659-025-00575-y",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 5,
+      "holdout_b_records": 4,
+      "total_unique_ik14": 9
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-025-00576-x",
+      "source_url": "https://doi.org/10.1007/s13659-025-00576-x",
+      "license": "CC-BY-4.0",
+      "publication_date": "2025",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 3,
+      "holdout_b_records": 5,
+      "total_unique_ik14": 8
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-026-00592-5",
+      "source_url": "https://doi.org/10.1007/s13659-026-00592-5",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 5,
+      "holdout_b_records": 0,
+      "total_unique_ik14": 5
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-026-00595-2",
+      "source_url": "https://doi.org/10.1007/s13659-026-00595-2",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 0,
+      "holdout_b_records": 1,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-026-00597-2",
+      "source_url": "https://doi.org/10.1007/s13659-026-00597-2",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 3,
+      "holdout_b_records": 2,
+      "total_unique_ik14": 5
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-026-00603-5",
+      "source_url": "https://doi.org/10.1007/s13659-026-00603-5",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 2,
+      "holdout_b_records": 2,
+      "total_unique_ik14": 4
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-026-00607-1",
+      "source_url": "https://doi.org/10.1007/s13659-026-00607-1",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 1,
+      "holdout_b_records": 4,
+      "total_unique_ik14": 5
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-026-00610-6",
+      "source_url": "https://doi.org/10.1007/s13659-026-00610-6",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 4,
+      "holdout_b_records": 2,
+      "total_unique_ik14": 6
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-026-00629-9",
+      "source_url": "https://doi.org/10.1007/s13659-026-00629-9",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 2,
+      "holdout_b_records": 2,
+      "total_unique_ik14": 4
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-026-00632-0",
+      "source_url": "https://doi.org/10.1007/s13659-026-00632-0",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 3,
+      "holdout_b_records": 1,
+      "total_unique_ik14": 4
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-026-00637-9",
+      "source_url": "https://doi.org/10.1007/s13659-026-00637-9",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 4,
+      "holdout_b_records": 1,
+      "total_unique_ik14": 5
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-026-00644-w",
+      "source_url": "https://doi.org/10.1007/s13659-026-00644-w",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 0,
+      "holdout_b_records": 1,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-026-00652-w",
+      "source_url": "https://doi.org/10.1007/s13659-026-00652-w",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 2,
+      "holdout_b_records": 2,
+      "total_unique_ik14": 4
+    },
+    {
+      "source": "Literature_CC_BY_10.1007/s13659-026-00655-7",
+      "source_url": "https://doi.org/10.1007/s13659-026-00655-7",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 3,
+      "holdout_b_records": 3,
+      "total_unique_ik14": 6
+    },
+    {
+      "source": "Literature_CC_BY_10.1038/s41598-025-15999-2",
+      "source_url": "https://doi.org/10.1038/s41598-025-15999-2",
+      "license": "CC-BY-4.0",
+      "publication_date": "2025",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 0,
+      "holdout_b_records": 4,
+      "total_unique_ik14": 3
+    },
+    {
+      "source": "Literature_CC_BY_10.3390/md24090297",
+      "source_url": "https://doi.org/10.3390/md24090297",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 3,
+      "holdout_b_records": 2,
+      "total_unique_ik14": 5
+    },
+    {
+      "source": "Literature_CC_BY_10.3390/md24090326",
+      "source_url": "https://doi.org/10.3390/md24090326",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 0,
+      "holdout_b_records": 1,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "Literature_CC_BY_10.3762/bjoc.22.90",
+      "source_url": "https://doi.org/10.3762/bjoc.22.90",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 0,
+      "holdout_b_records": 3,
+      "total_unique_ik14": 3
+    },
+    {
+      "source": "NMRShiftDB2_live_post20260315",
+      "source_url": "https://nmrshiftdb.nmr.uni-koeln.de/NmrshiftdbServlet/nmrshiftdbaction/doSearch/searchfield/molecule+id/searchstring/80042293",
+      "license": "Open Content Data",
+      "publication_date": "2026-03+",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 0,
+      "holdout_b_records": 1,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "NMRShiftDB2_live_post20260315",
+      "source_url": "https://nmrshiftdb.nmr.uni-koeln.de/NmrshiftdbServlet/nmrshiftdbaction/doSearch/searchfield/molecule+id/searchstring/80042294",
+      "license": "Open Content Data",
+      "publication_date": "2026-03+",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 0,
+      "holdout_b_records": 1,
+      "total_unique_ik14": 1
+    },
+    {
+      "source": "Zenodo_19458261_Griselimycin",
+      "source_url": "https://zenodo.org/records/19458261",
+      "license": "CC-BY-4.0",
+      "publication_date": "2026-04-07",
+      "access_date_utc": "2026-12-01",
+      "holdout_a_records": 0,
+      "holdout_b_records": 2,
+      "total_unique_ik14": 1
+    }
+  ],
+  "files": {
+    "holdout_a_v0192.sdf": {
+      "sha256": "a43afad6958adf493f51a00cde4d5381497ad3478c8924cf84d83a50477838d8",
+      "bytes": 1537509
+    },
+    "holdout_a_v0192.jsonl": {
+      "sha256": "610cba93fa32da732670b5f420fd3c4bccc4b8c5d690a3d0956fd9497fb5045b",
+      "bytes": 1502545
+    },
+    "holdout_b_v0200.sdf": {
+      "sha256": "fba828a5e24cd79d1bc6d1e197642ab91985c8090c52c3dac677395bc99881f5",
+      "bytes": 1504446
+    },
+    "holdout_b_v0200.jsonl": {
+      "sha256": "dada17c9c9b9917e2479c62a18e8444d555ef435257b6ed3daeac1732281d37b",
+      "bytes": 1473814
+    },
+    "excluded_holdout_standard_ik14.txt": {
+      "sha256": "6312d2d56a3745b02676228ebb80268e16dc43ac73823e7af2b722c1a1d27656",
+      "bytes": 6735
+    }
+  }
+}
