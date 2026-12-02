@@ -9,10 +9,11 @@
 //! - Jonas, E.; Kuhn, S. *J. Cheminform.* **2019**, 11, 50 & Hu, W. et al. *ICLR* **2020** (GINE).
 
 use nmr_core::octet_analyt::nmr_gnn::{
-    augment_v1_to_v2_features, compute_murcko_scaffold_key, count_p1_6_ring_feature_diffs,
-    solvent_name_from_index, solvent_to_index, try_extract_nmr_graph_features, NmrGnnBundle,
-    NmrGraphFeatures, TrainScaffoldTable, EDGE_FEAT_DIM, EDGE_FEAT_DIM_V2,
-    FERRIC_NMRGNN_VERSION_V2, NODE_FEAT_DIM, NODE_FEAT_DIM_V2, SOLVENT_DIM, SOLVENT_NAMES,
+    augment_v1_to_t25_1_features, augment_v1_to_v2_features, compute_murcko_scaffold_key,
+    count_p1_6_ring_feature_diffs, solvent_name_from_index, solvent_to_index, solvent_to_physics,
+    try_extract_nmr_graph_features, NmrGnnBundle, NmrGraphFeatures, TrainScaffoldTable,
+    EDGE_FEAT_DIM, EDGE_FEAT_DIM_V2, FERRIC_NMRGNN_VERSION_V2, NODE_FEAT_DIM, NODE_FEAT_DIM_V2,
+    NODE_FEAT_DIM_V2_HBOND, SOLVENT_DIM, SOLVENT_NAMES, SOLVENT_PHYS_DIM, SOLVENT_PHYS_NAMES,
 };
 use nmr_core::octet_analyt::nmr_predict::{
     all_hose_codes, fnv1a_code_hash, perceive_topological_env, NmrNucleus, OnmrShiftTable,
@@ -118,6 +119,12 @@ struct ExportMeta {
     edge_feat_dim: usize,
     solvent_dim: usize,
     solvent_names: Vec<String>,
+    #[serde(default)]
+    solvent_phys_dim: usize,
+    #[serde(default)]
+    solvent_phys_names: Vec<String>,
+    #[serde(default)]
+    unmodelled_factors_note: String,
     x_node_dtype: String,
     edge_index_dtype: String,
     edge_attr_dtype: String,
@@ -162,6 +169,12 @@ struct ExportedRecord {
     scaffold_key: String,
     solvent_idx: usize,
     solvent_name: String,
+    #[serde(default)]
+    solvent_missing: bool,
+    #[serde(default)]
+    solvent_key: String,
+    #[serde(default)]
+    solvent_physics: [f32; SOLVENT_PHYS_DIM],
     n_heavy: usize,
     n_edges: usize,
     node_offset: usize,
@@ -321,11 +334,11 @@ fn run() -> Result<(), String> {
                 i += 1;
                 feature_version = args
                     .get(i)
-                    .ok_or("--feature-version requires 1 or 2")?
+                    .ok_or("--feature-version requires 1, 2, or 3")?
                     .parse::<u32>()
                     .map_err(|_| "invalid --feature-version")?;
-                if feature_version != 1 && feature_version != 2 {
-                    return Err("--feature-version must be 1 or 2".to_string());
+                if !matches!(feature_version, 1..=3) {
+                    return Err("--feature-version must be 1, 2, or 3".to_string());
                 }
             }
             other => return Err(format!("Unknown argument: {other}")),
@@ -439,6 +452,7 @@ fn run_export_sdf(
         limit,
         target_agg,
         compare_ring_fix,
+        feature_version,
         &mut stats,
         |rec, raw_specs, st| {
             if let Some(ref mut rw) = raw_w {
@@ -497,10 +511,10 @@ fn run_export_sdf(
             out_rec.node_offset = st.total_nodes;
             out_rec.edge_offset = st.total_edges;
 
-            let feat_out = if feature_version == 2 {
-                augment_v1_to_v2_features(&rec.features).map_err(|e| e.to_string())?
-            } else {
-                rec.features
+            let feat_out = match feature_version {
+                3 => augment_v1_to_t25_1_features(&rec.features).map_err(|e| e.to_string())?,
+                2 => augment_v1_to_v2_features(&rec.features).map_err(|e| e.to_string())?,
+                _ => rec.features,
             };
 
             for &v in &feat_out.x_node {
@@ -546,16 +560,23 @@ fn run_export_sdf(
         rw.flush().map_err(|e| e.to_string())?;
     }
 
-    let (out_nf, out_ef) = if feature_version == 2 {
-        (NODE_FEAT_DIM_V2, EDGE_FEAT_DIM_V2)
-    } else {
-        (NODE_FEAT_DIM, EDGE_FEAT_DIM)
+    let (out_nf, out_ef) = match feature_version {
+        3 => (NODE_FEAT_DIM_V2_HBOND, EDGE_FEAT_DIM_V2),
+        2 => (NODE_FEAT_DIM_V2, EDGE_FEAT_DIM_V2),
+        _ => (NODE_FEAT_DIM, EDGE_FEAT_DIM),
     };
     let meta = ExportMeta {
         node_feat_dim: out_nf,
         edge_feat_dim: out_ef,
         solvent_dim: SOLVENT_DIM,
         solvent_names: SOLVENT_NAMES.iter().map(|s| (*s).to_string()).collect(),
+        solvent_phys_dim: SOLVENT_PHYS_DIM,
+        solvent_phys_names: SOLVENT_PHYS_NAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        unmodelled_factors_note:
+            "Sample concentration, temperature, and trace water/acid are unmodelled.".to_string(),
         x_node_dtype: "float32".to_string(),
         edge_index_dtype: "int32".to_string(),
         edge_attr_dtype: "float32".to_string(),
@@ -838,6 +859,7 @@ fn run_build_hose(
             limit,
             TargetAgg::Mean,
             false,
+            2,
             &mut stats,
             |rec, _, _| {
                 ingest_record(&rec.exported);
@@ -1033,6 +1055,14 @@ fn run_predict_bundle(
 
         let mut solvent_onehot = [0.0f32; SOLVENT_DIM];
         solvent_onehot[rec.solvent_idx.min(SOLVENT_DIM - 1)] = 1.0;
+        let (solvent_missing, solvent_physics) =
+            if rec.solvent_physics != [0.0; SOLVENT_PHYS_DIM] || rec.solvent_missing {
+                (rec.solvent_missing, rec.solvent_physics)
+            } else {
+                let phys =
+                    solvent_to_physics((rec.solvent_idx < 6).then_some(rec.solvent_name.as_str()));
+                (phys.solvent_missing, phys.to_feature_array())
+            };
         let raw_features = NmrGraphFeatures {
             num_atoms: n,
             num_edges: e,
@@ -1041,13 +1071,38 @@ fn run_predict_bundle(
             edge_attr,
             solvent_idx: rec.solvent_idx,
             solvent_onehot,
+            solvent_missing,
+            solvent_physics,
             from_mol: (0..n).collect(),
             to_heavy: (0..n).map(Some).collect(),
             heavy_elements: vec!["C".to_string(); n],
             heavy_total_h: vec![1; n],
         };
+        let bundle_nf = bundle
+            .v2
+            .as_ref()
+            .map(|v| v.c13.node_feat_dim)
+            .unwrap_or(NODE_FEAT_DIM_V2);
         let features = if bundle.version == FERRIC_NMRGNN_VERSION_V2 && nf == NODE_FEAT_DIM {
-            augment_v1_to_v2_features(&raw_features).map_err(|err| err.to_string())?
+            if bundle_nf == NODE_FEAT_DIM_V2_HBOND {
+                augment_v1_to_t25_1_features(&raw_features).map_err(|err| err.to_string())?
+            } else {
+                augment_v1_to_v2_features(&raw_features).map_err(|err| err.to_string())?
+            }
+        } else if bundle.version == FERRIC_NMRGNN_VERSION_V2
+            && nf == NODE_FEAT_DIM_V2_HBOND
+            && bundle_nf == NODE_FEAT_DIM_V2
+        {
+            let mut sliced = raw_features;
+            let mut x_sliced = Vec::with_capacity(n * NODE_FEAT_DIM_V2);
+            for i in 0..n {
+                x_sliced.extend_from_slice(
+                    &sliced.x_node
+                        [i * NODE_FEAT_DIM_V2_HBOND..i * NODE_FEAT_DIM_V2_HBOND + NODE_FEAT_DIM_V2],
+                );
+            }
+            sliced.x_node = x_sliced;
+            sliced
         } else {
             raw_features
         };
@@ -1108,6 +1163,7 @@ fn process_sdf_stream<F>(
     limit: Option<usize>,
     target_agg: TargetAgg,
     compare_ring_fix: bool,
+    feature_version: u32,
     stats: &mut FilterAuditStats,
     mut on_record: F,
 ) -> Result<(), String>
@@ -1139,8 +1195,13 @@ where
                 match read_sdf(&sdf_input) {
                     Ok(mut parsed) if !parsed.is_empty() => {
                         let rec = parsed.remove(0);
-                        let (processed, raw_specs) =
-                            process_single_sdf_record(&rec, target_agg, compare_ring_fix, stats);
+                        let (processed, raw_specs) = process_single_sdf_record(
+                            &rec,
+                            target_agg,
+                            compare_ring_fix,
+                            feature_version,
+                            stats,
+                        );
                         for (idx, item) in processed.into_iter().enumerate() {
                             let specs_slice: &[RawSpectrumDumpEntry] =
                                 if idx == 0 { &raw_specs } else { &[] };
@@ -1248,6 +1309,7 @@ fn process_single_sdf_record(
     rec: &SdfRecord,
     target_agg: TargetAgg,
     compare_ring_fix: bool,
+    feature_version: u32,
     stats: &mut FilterAuditStats,
 ) -> (Vec<ProcessedRecord>, Vec<RawSpectrumDumpEntry>) {
     let mol_raw = &rec.molecule;
@@ -1396,13 +1458,18 @@ fn process_single_sdf_record(
     let inchikey14 = extract_inchikey14(rec);
     let scaffold_key = compute_murcko_scaffold_key(&features_base);
 
-    // Group accepted experimental spectra by solvent_idx so 13C and 1H measured in the same
-    // solvent share one graph entry while distinct solvents remain separate conditioned records.
+    // Group accepted experimental spectra by solvent key so 13C and 1H measured in the same
+    // solvent share one graph entry while distinct solvents (including missing vs named Other)
+    // remain separate conditioned records under T25.1 (`--feature-version 3`).
     struct SolvBucket {
+        solv_idx: usize,
+        solvent_missing: bool,
+        solvent_key: String,
+        solvent_physics: [f32; SOLVENT_PHYS_DIM],
         c13_accum: BTreeMap<usize, Vec<f64>>,
         h1_accum: BTreeMap<usize, Vec<f64>>,
     }
-    let mut by_solvent: BTreeMap<usize, SolvBucket> = BTreeMap::new();
+    let mut by_solvent: BTreeMap<(usize, String), SolvBucket> = BTreeMap::new();
     let mut raw_dumps: Vec<RawSpectrumDumpEntry> = Vec::new();
 
     for spec_idx in seen_spec_indices {
@@ -1419,6 +1486,12 @@ fn process_single_sdf_record(
                 None
             });
         let (solv_idx, solv_name) = classify_nmr_solvent(solv_str);
+        let solv_phys = solvent_to_physics(solv_str);
+        let bucket_subkey = if feature_version >= 3 {
+            solv_phys.canonical_key.to_string()
+        } else {
+            String::new()
+        };
 
         let c13_list = c13_spectra.get(&spec_idx);
         let h1_list = h1_spectra.get(&spec_idx);
@@ -1441,9 +1514,15 @@ fn process_single_sdf_record(
                     .collect()
             })
             .unwrap_or_default();
+        let spec_id_str = if bucket_subkey.is_empty() || solv_idx < 6 || bucket_subkey == "missing"
+        {
+            format!("{mol_id}_s{solv_idx}")
+        } else {
+            format!("{mol_id}_s{solv_idx}_{bucket_subkey}")
+        };
         raw_dumps.push(RawSpectrumDumpEntry {
             mol_id: mol_id.clone(),
-            spectrum_id: format!("{mol_id}_s{solv_idx}"),
+            spectrum_id: spec_id_str,
             raw_spec_idx: spec_idx,
             inchikey14: inchikey14.clone(),
             scaffold_key: scaffold_key.clone(),
@@ -1454,10 +1533,16 @@ fn process_single_sdf_record(
             h1_readings,
         });
 
-        let bucket = by_solvent.entry(solv_idx).or_insert_with(|| SolvBucket {
-            c13_accum: BTreeMap::new(),
-            h1_accum: BTreeMap::new(),
-        });
+        let bucket = by_solvent
+            .entry((solv_idx, bucket_subkey.clone()))
+            .or_insert_with(|| SolvBucket {
+                solv_idx,
+                solvent_missing: solv_phys.solvent_missing,
+                solvent_key: solv_phys.canonical_key.to_string(),
+                solvent_physics: solv_phys.to_feature_array(),
+                c13_accum: BTreeMap::new(),
+                h1_accum: BTreeMap::new(),
+            });
         if let Some(list) = c13_list {
             for &(hi, sh) in list {
                 bucket.c13_accum.entry(hi).or_default().push(sh);
@@ -1488,12 +1573,14 @@ fn process_single_sdf_record(
         .collect();
 
     let mut out = Vec::with_capacity(by_solvent.len());
-    for (solv_idx, bucket) in by_solvent {
+    for ((solv_idx, bucket_subkey), bucket) in by_solvent {
         let solv_name = solvent_name_from_index(solv_idx);
         let mut features = features_base.clone();
         features.solvent_idx = solv_idx;
         features.solvent_onehot = [0.0f32; SOLVENT_DIM];
         features.solvent_onehot[solv_idx] = 1.0;
+        features.solvent_missing = bucket.solvent_missing;
+        features.solvent_physics = bucket.solvent_physics;
 
         let c13_targets: Vec<(usize, f64)> = bucket
             .c13_accum
@@ -1535,15 +1622,25 @@ fn process_single_sdf_record(
             ));
         }
 
+        let spectrum_id =
+            if bucket_subkey.is_empty() || bucket.solv_idx < 6 || bucket_subkey == "missing" {
+                format!("{mol_id}_s{}", bucket.solv_idx)
+            } else {
+                format!("{mol_id}_s{}_{bucket_subkey}", bucket.solv_idx)
+            };
+
         out.push(ProcessedRecord {
             inchikey14: inchikey14.clone(),
             exported: ExportedRecord {
                 mol_id: mol_id.clone(),
-                spectrum_id: format!("{mol_id}_s{solv_idx}"),
+                spectrum_id,
                 inchikey14: inchikey14.clone(),
                 scaffold_key: scaffold_key.clone(),
                 solvent_idx: solv_idx,
                 solvent_name: solv_name.to_string(),
+                solvent_missing: bucket.solvent_missing,
+                solvent_key: bucket.solvent_key,
+                solvent_physics: bucket.solvent_physics,
                 n_heavy: features.num_atoms,
                 n_edges: features.num_edges,
                 node_offset: 0,

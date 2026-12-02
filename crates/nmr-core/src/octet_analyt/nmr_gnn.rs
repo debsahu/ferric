@@ -12,6 +12,13 @@
 //! - Ramachandran, P.; Zoph, B.; Le, Q. V. *arXiv:1710.05941* **2017** (SiLU / Swish activation).
 //! - Nix, D. A.; Weigend, A. S. *IEEE ICNN* **1994** & Lakshminarayanan, B.; Pritzel, A.;
 //!   Blundell, C. *NeurIPS* **2017** (Heteroscedastic dual-head `(mu, sigma)` Deep Ensembles).
+//! - Kamlet, M. J.; Abboud, J.-L. M.; Abraham, M. H.; Taft, R. W. *J. Org. Chem.* **1983**, 48,
+//!   2877–2887 (Kamlet-Taft solvatochromic parameters `pi*`, `alpha`, `beta`).
+//! - Abraham, M. H. *Chem. Soc. Rev.* **1993**, 22, 73–83 & Marcus, Y. *Chem. Soc. Rev.* **1993**,
+//!   22, 409–416 (Solute/solvent hydrogen-bonding scales and physicochemical properties).
+//! - Reichardt, C.; Welton, T. *Solvents and Solvent Effects in Organic Chemistry*, 4th ed.;
+//!   Wiley-VCH: Weinheim, **2011** (Dielectric constants `eps_r` and solvatochromic scales).
+//!   Note: sample concentration, temperature, and trace water/acid are unmodelled.
 
 use crate::octet_analyt::{is_metal_element, AnalytMol, BondStereoTag};
 use crate::torsion_db::sha256_hex;
@@ -25,10 +32,18 @@ pub const NODE_FEAT_DIM: usize = 44;
 pub const EDGE_FEAT_DIM: usize = 14;
 /// Input node feature width per heavy atom (V2: V1 + X-H classes, chelates, topology).
 pub const NODE_FEAT_DIM_V2: usize = 92;
+/// Separate T25.1 intramolecular H-bond node feature width (ring closure, counts, RAHB, pKa/pKb proxies).
+pub const HBOND_FEAT_DIM: usize = 16;
+/// Input node feature width per heavy atom (V2 + T25.1 H-bond block).
+pub const NODE_FEAT_DIM_V2_HBOND: usize = NODE_FEAT_DIM_V2 + HBOND_FEAT_DIM;
 /// Input edge feature width per directed heavy-atom bond (V2: V1 + amide/ester/exo/arom-arom).
 pub const EDGE_FEAT_DIM_V2: usize = 18;
 /// Solvent conditioning one-hot width.
 pub const SOLVENT_DIM: usize = 7;
+/// Missing-flagged continuous solvent physics width (`[solvent_missing, eps_log_norm, alpha, beta, pi_star]`).
+pub const SOLVENT_PHYS_DIM: usize = 5;
+/// Total T25.1 solvent conditioning width (`SOLVENT_DIM + SOLVENT_PHYS_DIM`).
+pub const SOLVENT_TOTAL_DIM_T25_1: usize = SOLVENT_DIM + SOLVENT_PHYS_DIM;
 
 /// Security / DoS safety bounds for graph inference and model deserialization.
 pub const MAX_ATOMS: usize = 512;
@@ -53,6 +68,7 @@ const HEADER_BYTES: usize = 52;
 const FLAG_WEIGHTS_TRAINED: u32 = 1;
 const V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD: u8 = 1 << 0;
 const V2_ENSEMBLE_FLAG_HAS_XH_HEAD: u8 = 1 << 1;
+const V2_ENSEMBLE_FLAG_HAS_SOLVENT_PHYSICS: u8 = 1 << 2;
 
 /// Canonical solvent class names indexed `0..SOLVENT_DIM`.
 pub const SOLVENT_NAMES: [&str; SOLVENT_DIM] = [
@@ -63,6 +79,15 @@ pub const SOLVENT_NAMES: [&str; SOLVENT_DIM] = [
     "Acetone-d6",
     "C6D6",
     "Other",
+];
+
+/// Names of the 5 missing-flagged solvent physics channels (`SOLVENT_PHYS_DIM`).
+pub const SOLVENT_PHYS_NAMES: [&str; SOLVENT_PHYS_DIM] = [
+    "solvent_missing",
+    "eps_log_norm",
+    "alpha",
+    "beta",
+    "pi_star",
 ];
 
 fn normalize_solvent_str(raw: &str) -> String {
@@ -316,6 +341,215 @@ pub fn solvent_name_from_index(idx: usize) -> &'static str {
     SOLVENT_NAMES.get(idx).copied().unwrap_or("Other")
 }
 
+/// Physically grounded bulk solvent descriptors with explicit missing-metadata flag.
+///
+/// Sources (298 K / 25 C bulk solvent scales; sample concentration, temperature, and trace
+/// water/acid are unmodelled):
+/// - Kamlet, M. J.; Abboud, J.-L. M.; Abraham, M. H.; Taft, R. W. *J. Org. Chem.* **1983**, 48, 2877–2887.
+/// - Abraham, M. H. *Chem. Soc. Rev.* **1993**, 22, 73–83; Marcus, Y. *Chem. Soc. Rev.* **1993**, 22, 409–416.
+/// - Reichardt, C.; Welton, T. *Solvents and Solvent Effects in Organic Chemistry*, 4th ed., **2011**.
+///
+/// When `solvent_missing` is `true` (absent, `"unknown"`, `"unreported"`, unquantified mixture,
+/// non-solution, or unmapped solvent), all continuous physical descriptors are strictly `0.0`
+/// (never invented or imputed).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SolventPhysics {
+    /// Canonical class index (`0..SOLVENT_DIM`).
+    pub solvent_idx: usize,
+    /// Stable canonical key (`"CDCl3"`, `"CD3CN"`, `"missing"`, `"other_unmapped"`, ...).
+    pub canonical_key: &'static str,
+    /// `true` when solvent metadata are absent/unknown/unmapped; continuous fields are zeroed.
+    pub solvent_missing: bool,
+    /// Relative dielectric constant `eps_r` (`0.0` when `solvent_missing`).
+    pub eps_r: f32,
+    /// Abraham / Kamlet-Taft hydrogen-bond donor acidity `alpha` (`0.0` when `solvent_missing`).
+    pub alpha: f32,
+    /// Abraham / Kamlet-Taft hydrogen-bond acceptor basicity `beta` (`0.0` when `solvent_missing`).
+    pub beta: f32,
+    /// Kamlet-Taft dipolarity/polarizability `pi*` (`0.0` when `solvent_missing`).
+    pub pi_star: f32,
+}
+
+impl SolventPhysics {
+    /// Missing-flagged zero descriptor (`solvent_missing = 1.0`, zero continuous values).
+    pub const fn missing(solvent_idx: usize, canonical_key: &'static str) -> Self {
+        Self {
+            solvent_idx,
+            canonical_key,
+            solvent_missing: true,
+            eps_r: 0.0,
+            alpha: 0.0,
+            beta: 0.0,
+            pi_star: 0.0,
+        }
+    }
+
+    /// Encode as `[solvent_missing, eps_log_norm, alpha, beta, pi_star]`.
+    /// `eps_log_norm = ln(eps_r) / ln(80.0)` when `solvent_missing == false`, else `0.0`.
+    pub fn to_feature_array(&self) -> [f32; SOLVENT_PHYS_DIM] {
+        if self.solvent_missing || self.eps_r <= 0.0 {
+            [1.0, 0.0, 0.0, 0.0, 0.0]
+        } else {
+            // Normalize dielectric constant logarithmically relative to water (~80) so nonpolar
+            // (eps=2..5) and polar (eps=20..78) regimes retain resolution inside [0, 1].
+            let eps_log_norm = (self.eps_r.ln() / 80.0f32.ln()).max(0.0);
+            [0.0, eps_log_norm, self.alpha, self.beta, self.pi_star]
+        }
+    }
+}
+
+fn known_solvent_physics_from_idx(idx: usize) -> Option<SolventPhysics> {
+    let (key, eps, alpha, beta, pi_star) = match idx {
+        0 => ("CDCl3", 4.81, 0.44, 0.00, 0.58),
+        1 => ("DMSO-d6", 46.7, 0.00, 0.76, 1.00),
+        2 => ("CD3OD", 32.7, 0.98, 0.66, 0.60),
+        3 => ("D2O", 78.4, 1.17, 0.47, 1.09),
+        4 => ("Acetone-d6", 20.7, 0.08, 0.48, 0.71),
+        5 => ("C6D6", 2.27, 0.00, 0.10, 0.59),
+        _ => return None,
+    };
+    Some(SolventPhysics {
+        solvent_idx: idx,
+        canonical_key: key,
+        solvent_missing: false,
+        eps_r: eps,
+        alpha,
+        beta,
+        pi_star,
+    })
+}
+
+fn known_non_canonical_solvent_physics(s: &str) -> Option<SolventPhysics> {
+    let (key, eps, alpha, beta, pi_star) = if s.contains("c2d2cl4")
+        || s.contains("tetrachloroethane")
+        || s.contains("tetrachloro-ethane")
+        || s.contains("tetrachloro-ethanol")
+    {
+        ("C2D2Cl4", 8.42, 0.00, 0.00, 0.95)
+    } else if s.contains("ccl4")
+        || s.contains("tetrachloromethane")
+        || s.contains("tetrachloro-methane")
+        || s.contains("carbon tetrachloride")
+    {
+        ("CCl4", 2.24, 0.00, 0.00, 0.28)
+    } else if s.contains("pyridine")
+        || s.contains("pyridin")
+        || s.contains("c5d5n")
+        || s.contains("c5h5n")
+    {
+        ("Pyridine-d5", 12.4, 0.00, 0.64, 0.87)
+    } else if s.contains("ethanol")
+        || s.contains("c2d5od")
+        || s.contains("cd3cd2od")
+        || has_word_token(s, "etoh")
+    {
+        ("Ethanol", 24.5, 0.86, 0.75, 0.54)
+    } else if s.contains("cd3cn")
+        || s.contains("acetonitrile")
+        || s.contains("ch3cn")
+        || has_word_token(s, "mecn")
+    {
+        ("CD3CN", 35.9, 0.19, 0.40, 0.75)
+    } else if s.contains("thf") || s.contains("tetrahydrofuran") {
+        ("THF-d8", 7.58, 0.00, 0.55, 0.58)
+    } else if s.contains("cd2cl2")
+        || s.contains("ch2cl2")
+        || s.contains("dichloromethane")
+        || s.contains("methylene chloride")
+        || s.contains("methylenchloride")
+    {
+        ("CD2Cl2", 8.93, 0.13, 0.10, 0.82)
+    } else if s.contains("cyclohexane") || s.contains("c6d12") || s.contains("c6h12") {
+        ("Cyclohexane", 2.02, 0.00, 0.00, 0.00)
+    } else if s.contains("toluene") || s.contains("toluol") {
+        ("Toluene-d8", 2.38, 0.00, 0.11, 0.54)
+    } else if s.contains("dmf") || s.contains("dimethylformamide") {
+        ("DMF-d7", 36.7, 0.00, 0.69, 0.88)
+    } else if s.contains("dcood") || s.contains("formic acid") || s.contains("hcooh") {
+        ("DCOOD", 51.1, 1.23, 0.38, 0.65)
+    } else if s.contains("trifluoroacetic") || has_word_token(s, "tfa") || s.contains("tfa-d1") {
+        ("TFA-d1", 8.55, 1.96, 0.00, 0.50)
+    } else if s.contains("diethylether") || s.contains("diethyl ether") || s.contains("et2o") {
+        ("Et2O", 4.33, 0.00, 0.47, 0.27)
+    } else if s.contains("dioxane") {
+        ("Dioxane", 2.21, 0.00, 0.37, 0.55)
+    } else if s.contains("nitromethane") || s.contains("cd3no2") || s.contains("ch3no2") {
+        ("CD3NO2", 35.9, 0.22, 0.06, 0.85)
+    } else if s.contains("c6d5cl") || s.contains("c6h5cl") || s.contains("chlorobenzene") {
+        ("C6D5Cl", 5.62, 0.00, 0.07, 0.71)
+    } else if has_word_token(s, "meoh") {
+        ("MeOH", 32.7, 0.98, 0.66, 0.60)
+    } else {
+        return None;
+    };
+    Some(SolventPhysics {
+        solvent_idx: 6,
+        canonical_key: key,
+        solvent_missing: false,
+        eps_r: eps,
+        alpha,
+        beta,
+        pi_star,
+    })
+}
+
+fn is_explicitly_missing_solvent_str(s: &str) -> bool {
+    if s.is_empty() || s.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if matches!(s, "-" | "?" | "n/a" | "na" | "none" | "null") {
+        return true;
+    }
+    has_word_token(s, "unreported")
+        || has_word_token(s, "unknown")
+        || has_word_token(s, "unspecified")
+        || s.contains("not reported")
+        || s.contains("not specified")
+        || has_word_token(s, "solid")
+        || s.contains("cp-mas")
+        || s.contains("cpmas")
+        || has_word_token(s, "neat")
+        || has_word_token(s, "or")
+        || s.contains(',')
+}
+
+/// Map a solvent string to [`SolventPhysics`] (`solvent_missing`, `eps_r`, `alpha`, `beta`, `pi_star`)
+/// without ever inventing continuous descriptors when metadata are absent, unknown, or unmapped.
+pub fn solvent_to_physics(solvent: Option<&str>) -> SolventPhysics {
+    let idx = solvent_to_index(solvent);
+    let Some(raw) = solvent else {
+        return SolventPhysics::missing(idx, "missing");
+    };
+    let s = normalize_solvent_str(raw);
+    if is_explicitly_missing_solvent_str(&s) {
+        return SolventPhysics::missing(idx, "missing");
+    }
+    if idx < 6 {
+        return known_solvent_physics_from_idx(idx)
+            .unwrap_or_else(|| SolventPhysics::missing(idx, "missing"));
+    }
+
+    let raw_parts = split_mixture_components(&s);
+    let parts: Vec<&str> = raw_parts
+        .into_iter()
+        .filter(|p| !is_reference_additive_part(p))
+        .collect();
+    if parts.len() >= 2 {
+        return SolventPhysics::missing(6, "mixture");
+    }
+
+    if let Some(p) = known_non_canonical_solvent_physics(&s) {
+        return p;
+    }
+
+    SolventPhysics::missing(6, "other_unmapped")
+}
+
+/// Return `true` when solvent metadata are absent/unknown/unmapped (no continuous physics available).
+pub fn is_solvent_missing(solvent: Option<&str>) -> bool {
+    solvent_to_physics(solvent).solvent_missing
+}
+
 /// Errors returned by `nmr_gnn` feature extraction, codec parsing, and inference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NmrGnnError {
@@ -386,6 +620,10 @@ pub struct NmrGraphFeatures {
     pub solvent_idx: usize,
     /// One-hot solvent vector of length `SOLVENT_DIM`.
     pub solvent_onehot: [f32; SOLVENT_DIM],
+    /// `true` when solvent metadata are absent/unknown/unmapped (continuous descriptors zeroed).
+    pub solvent_missing: bool,
+    /// Missing-flagged solvent physics `[solvent_missing, eps_log_norm, alpha, beta, pi_star]`.
+    pub solvent_physics: [f32; SOLVENT_PHYS_DIM],
     /// Mapping `heavy_idx -> original AnalytMol atom index`.
     pub from_mol: Vec<usize>,
     /// Reverse mapping `original AnalytMol atom index -> Some(heavy_idx)` (or `None` for protium `1H`).
@@ -1334,7 +1572,8 @@ pub fn try_extract_nmr_graph_features(
         }
     }
 
-    let solvent_idx = solvent_to_index(solvent);
+    let solv_phys = solvent_to_physics(solvent);
+    let solvent_idx = solv_phys.solvent_idx;
     let mut solvent_onehot = [0.0f32; SOLVENT_DIM];
     solvent_onehot[solvent_idx] = 1.0;
 
@@ -1349,6 +1588,8 @@ pub fn try_extract_nmr_graph_features(
         edge_attr,
         solvent_idx,
         solvent_onehot,
+        solvent_missing: solv_phys.solvent_missing,
+        solvent_physics: solv_phys.to_feature_array(),
         from_mol,
         to_heavy,
         heavy_elements,
@@ -1370,6 +1611,22 @@ pub fn extract_nmr_graph_features(mol: &AnalytMol, solvent: Option<&str>) -> Nmr
 /// including 11 `X-H`/`C-H` sub-classes, exact BFS intramolecular H-bond chelate motifs,
 /// shortest topological distances to aromatic/carbonyl/heteroatom centers, and functional descriptors.
 pub fn augment_v1_to_v2_features(v1: &NmrGraphFeatures) -> Result<NmrGraphFeatures, NmrGnnError> {
+    augment_v1_features_impl(v1, false)
+}
+
+/// Augment V1 [`NmrGraphFeatures`] (`NODE_FEAT_DIM=44`, `EDGE_FEAT_DIM=14`) into `T25.1`
+/// features (`NODE_FEAT_DIM_V2_HBOND=108`, `EDGE_FEAT_DIM_V2=18`), appending the separate
+/// 16-dimensional intramolecular H-bond block `[92..108]` while preserving exact V2 `[0..92]`.
+pub fn augment_v1_to_t25_1_features(
+    v1: &NmrGraphFeatures,
+) -> Result<NmrGraphFeatures, NmrGnnError> {
+    augment_v1_features_impl(v1, true)
+}
+
+fn augment_v1_features_impl(
+    v1: &NmrGraphFeatures,
+    include_hbond_t25_1: bool,
+) -> Result<NmrGraphFeatures, NmrGnnError> {
     let n = v1.num_atoms;
     let m_edges = v1.num_edges;
     if v1.x_node.len() != n * NODE_FEAT_DIM || v1.edge_attr.len() != m_edges * EDGE_FEAT_DIM {
@@ -1378,9 +1635,14 @@ pub fn augment_v1_to_v2_features(v1: &NmrGraphFeatures) -> Result<NmrGraphFeatur
         ));
     }
 
-    let mut x2 = vec![0.0f32; n * NODE_FEAT_DIM_V2];
+    let out_nf = if include_hbond_t25_1 {
+        NODE_FEAT_DIM_V2_HBOND
+    } else {
+        NODE_FEAT_DIM_V2
+    };
+    let mut x2 = vec![0.0f32; n * out_nf];
     for i in 0..n {
-        x2[i * NODE_FEAT_DIM_V2..i * NODE_FEAT_DIM_V2 + NODE_FEAT_DIM]
+        x2[i * out_nf..i * out_nf + NODE_FEAT_DIM]
             .copy_from_slice(&v1.x_node[i * NODE_FEAT_DIM..(i + 1) * NODE_FEAT_DIM]);
     }
 
@@ -1391,6 +1653,7 @@ pub fn augment_v1_to_v2_features(v1: &NmrGraphFeatures) -> Result<NmrGraphFeatur
     }
 
     let mut adj: Vec<Vec<(usize, u8)>> = vec![Vec::new(); n];
+    let mut adj_meta: Vec<Vec<AdjMetaEdge>> = vec![Vec::new(); n];
     for (e_idx, &[u, v]) in v1.edge_index.iter().enumerate() {
         if u >= n || v >= n {
             return Err(NmrGnnError::DimensionMismatch(format!(
@@ -1407,12 +1670,17 @@ pub fn augment_v1_to_v2_features(v1: &NmrGraphFeatures) -> Result<NmrGraphFeatur
         } else {
             1u8
         };
+        let is_arom_e = ea_row[3] > 0.5;
+        let is_conj_e = ea_row[10] > 0.5;
+        let is_trans_e = ea_row[12] > 0.5;
         adj[u].push((v, bo));
+        adj_meta[u].push((v, bo, is_arom_e, is_conj_e, is_trans_e));
     }
 
     let mut el_idx = vec![11usize; n];
     let mut has_h = vec![false; n];
     let mut neg_q = vec![false; n];
+    let mut pos_q = vec![false; n];
     let mut is_sp = vec![false; n];
     let mut is_sp2 = vec![false; n];
     let mut is_arom = vec![false; n];
@@ -1435,6 +1703,7 @@ pub fn augment_v1_to_v2_features(v1: &NmrGraphFeatures) -> Result<NmrGraphFeatur
         el_idx[i] = best_el;
         has_h[i] = row[12] < 0.5;
         neg_q[i] = row[22] > 0.5;
+        pos_q[i] = row[24] > 0.5;
         is_sp[i] = row[25] > 0.5;
         is_sp2[i] = row[26] > 0.5;
         is_arom[i] = row[29] > 0.5;
@@ -1484,7 +1753,7 @@ pub fn augment_v1_to_v2_features(v1: &NmrGraphFeatures) -> Result<NmrGraphFeatur
         if !has_h[i] {
             continue;
         }
-        let out = &mut x2[i * NODE_FEAT_DIM_V2..(i + 1) * NODE_FEAT_DIM_V2];
+        let out = &mut x2[i * out_nf..(i + 1) * out_nf];
         match el_idx[i] {
             0 => out[54] = 1.0,
             2 => {
@@ -1591,7 +1860,7 @@ pub fn augment_v1_to_v2_features(v1: &NmrGraphFeatures) -> Result<NmrGraphFeatur
             }
             let d = spd_row[a_idx];
             if matches!(d, 2..=4) {
-                let d_out = &mut x2[d_idx * NODE_FEAT_DIM_V2..(d_idx + 1) * NODE_FEAT_DIM_V2];
+                let d_out = &mut x2[d_idx * out_nf..(d_idx + 1) * out_nf];
                 match d {
                     2 => d_out[55] = 1.0,
                     3 => {
@@ -1614,7 +1883,7 @@ pub fn augment_v1_to_v2_features(v1: &NmrGraphFeatures) -> Result<NmrGraphFeatur
                 if is_n_acceptor[a_idx] {
                     d_out[61] = 1.0;
                 }
-                x2[a_idx * NODE_FEAT_DIM_V2 + 62] = 1.0;
+                x2[a_idx * out_nf + 62] = 1.0;
             }
         }
     }
@@ -1645,7 +1914,7 @@ pub fn augment_v1_to_v2_features(v1: &NmrGraphFeatures) -> Result<NmrGraphFeatur
                 dh = dh.min(d);
             }
         }
-        let out = &mut x2[i * NODE_FEAT_DIM_V2..(i + 1) * NODE_FEAT_DIM_V2];
+        let out = &mut x2[i * out_nf..(i + 1) * out_nf];
         out[63 + (da as usize).min(4)] = 1.0;
         out[68 + (dc as usize).min(4)] = 1.0;
         out[73 + (dh as usize).min(4)] = 1.0;
@@ -1686,7 +1955,7 @@ pub fn augment_v1_to_v2_features(v1: &NmrGraphFeatures) -> Result<NmrGraphFeatur
         let hetero_arom_2hop = is_arom[i]
             && (0..n).any(|j| is_arom[j] && matches!(el_idx[j], 1 | 2 | 5) && spd[i * n + j] <= 2);
 
-        let out = &mut x2[i * NODE_FEAT_DIM_V2..(i + 1) * NODE_FEAT_DIM_V2];
+        let out = &mut x2[i * out_nf..(i + 1) * out_nf];
         out[80] = (c_nb.min(4) as f32) / 4.0;
         out[81] = (n_nb.min(4) as f32) / 4.0;
         out[82] = (o_nb.min(4) as f32) / 4.0;
@@ -1711,6 +1980,30 @@ pub fn augment_v1_to_v2_features(v1: &NmrGraphFeatures) -> Result<NmrGraphFeatur
         if alpha_sp {
             out[91] = 1.0;
         }
+    }
+
+    if include_hbond_t25_1 {
+        append_t25_1_hbond_features(
+            n,
+            out_nf,
+            &adj_meta,
+            &spd,
+            &el_idx,
+            &has_h,
+            &neg_q,
+            &pos_q,
+            &is_sp,
+            &is_sp2,
+            &is_arom,
+            &is_fused,
+            &is_carbonyl_c,
+            &has_triple,
+            &c_eq_s_c,
+            &is_so_or_so2,
+            &is_po,
+            &is_nitro_n,
+            &mut x2,
+        );
     }
 
     // [14..18] V2 extra edge features.
@@ -1746,11 +2039,491 @@ pub fn augment_v1_to_v2_features(v1: &NmrGraphFeatures) -> Result<NmrGraphFeatur
         edge_attr: ea2,
         solvent_idx: v1.solvent_idx,
         solvent_onehot: v1.solvent_onehot,
+        solvent_missing: v1.solvent_missing,
+        solvent_physics: v1.solvent_physics,
         from_mol: v1.from_mol.clone(),
         to_heavy: v1.to_heavy.clone(),
         heavy_elements: v1.heavy_elements.clone(),
         heavy_total_h: v1.heavy_total_h.clone(),
     })
+}
+
+type AdjMetaEdge = (usize, u8, bool, bool, bool);
+
+#[allow(clippy::too_many_arguments)]
+fn append_t25_1_hbond_features(
+    n: usize,
+    out_nf: usize,
+    adj_meta: &[Vec<AdjMetaEdge>],
+    spd: &[u8],
+    el_idx: &[usize],
+    has_h: &[bool],
+    neg_q: &[bool],
+    pos_q: &[bool],
+    is_sp: &[bool],
+    is_sp2: &[bool],
+    is_arom: &[bool],
+    is_fused: &[bool],
+    is_carbonyl_c: &[bool],
+    has_triple: &[bool],
+    c_eq_s_c: &[bool],
+    is_so_or_so2: &[bool],
+    is_po: &[bool],
+    is_nitro_n: &[bool],
+    x2: &mut [f32],
+) {
+    if n == 0 {
+        return;
+    }
+
+    let mut is_carboxylate_c = vec![false; n];
+    let mut is_amide_c = vec![false; n];
+    let mut is_ester_or_acid_c = vec![false; n];
+    for i in 0..n {
+        if is_carbonyl_c[i] {
+            let has_neg_o = adj_meta[i]
+                .iter()
+                .any(|&(nb, bo, _, _, _)| el_idx[nb] == 2 && bo == 1 && neg_q[nb]);
+            let has_n = adj_meta[i]
+                .iter()
+                .any(|&(nb, bo, _, _, _)| el_idx[nb] == 1 && bo == 1);
+            let has_o_single = adj_meta[i]
+                .iter()
+                .any(|&(nb, bo, _, _, _)| el_idx[nb] == 2 && bo == 1);
+            if has_neg_o {
+                is_carboxylate_c[i] = true;
+            } else if has_n {
+                is_amide_c[i] = true;
+            } else if has_o_single {
+                is_ester_or_acid_c[i] = true;
+            }
+        }
+    }
+
+    let mut is_donor_on = vec![false; n];
+    let mut is_donor_any = vec![false; n];
+    let mut is_sp3_o_acc = vec![false; n];
+    let mut is_strong_acc = vec![false; n];
+    let mut acceptor_basicity = vec![0.0f32; n];
+
+    for i in 0..n {
+        if has_h[i] && matches!(el_idx[i], 1 | 2) {
+            is_donor_on[i] = true;
+        }
+        if has_h[i] && matches!(el_idx[i], 1 | 2 | 5) {
+            is_donor_any[i] = true;
+        }
+
+        if el_idx[i] == 2 {
+            // Oxygen acceptor classification & basicity proxy.
+            let adj_nitro = adj_meta[i].iter().any(|&(nb, _, _, _, _)| is_nitro_n[nb]);
+            let adj_carbox = adj_meta[i]
+                .iter()
+                .any(|&(nb, _, _, _, _)| is_carboxylate_c[nb]);
+            let adj_ewg_o = adj_meta[i].iter().any(|&(nb, _, _, _, _)| {
+                is_carbonyl_c[nb] || is_so_or_so2[nb] || is_po[nb] || is_nitro_n[nb]
+            });
+            let double_nb = adj_meta[i]
+                .iter()
+                .find(|&&(_, bo, _, _, _)| bo == 2)
+                .map(|&(nb, _, _, _, _)| nb);
+
+            if adj_nitro {
+                acceptor_basicity[i] = 0.20;
+                is_strong_acc[i] = true;
+            } else if neg_q[i] || adj_carbox {
+                acceptor_basicity[i] = 1.00;
+                is_strong_acc[i] = true;
+            } else if let Some(nb) = double_nb {
+                is_strong_acc[i] = true;
+                if is_po[nb] {
+                    acceptor_basicity[i] = 0.85;
+                } else if is_so_or_so2[nb] {
+                    let o_pi_cnt = adj_meta[nb]
+                        .iter()
+                        .filter(|&&(onb, obo, _, _, _)| {
+                            el_idx[onb] == 2 && (obo == 2 || neg_q[onb])
+                        })
+                        .count();
+                    acceptor_basicity[i] = if o_pi_cnt == 1 { 0.85 } else { 0.55 };
+                } else if is_amide_c[nb] {
+                    acceptor_basicity[i] = 0.85;
+                } else if is_ester_or_acid_c[nb] {
+                    acceptor_basicity[i] = 0.55;
+                } else {
+                    acceptor_basicity[i] = 0.70;
+                }
+            } else if !is_arom[i] && !pos_q[i] && !adj_ewg_o {
+                is_sp3_o_acc[i] = true;
+                acceptor_basicity[i] = 0.40;
+            } else if is_arom[i] || adj_ewg_o {
+                acceptor_basicity[i] = 0.20;
+            }
+        } else if el_idx[i] == 1 && !pos_q[i] && !is_nitro_n[i] {
+            // Nitrogen acceptor classification & basicity proxy.
+            if neg_q[i] {
+                acceptor_basicity[i] = 1.00;
+                is_strong_acc[i] = true;
+            } else if (is_arom[i] && !has_h[i] && adj_meta[i].len() <= 2)
+                || (!is_arom[i]
+                    && adj_meta[i]
+                        .iter()
+                        .any(|&(nb, bo, _, _, _)| bo == 2 && el_idx[nb] == 0))
+            {
+                acceptor_basicity[i] = 0.70;
+                is_strong_acc[i] = true;
+            } else if !is_arom[i]
+                && !is_sp2[i]
+                && !adj_meta[i].iter().any(|&(nb, _, _, _, _)| {
+                    is_carbonyl_c[nb]
+                        || c_eq_s_c[nb]
+                        || is_so_or_so2[nb]
+                        || is_po[nb]
+                        || is_arom[nb]
+                })
+            {
+                acceptor_basicity[i] = 0.85;
+                is_strong_acc[i] = true;
+            } else if !is_arom[i]
+                && adj_meta[i].iter().any(|&(nb, _, _, _, _)| is_arom[nb])
+                && !adj_meta[i]
+                    .iter()
+                    .any(|&(nb, _, _, _, _)| is_carbonyl_c[nb] || is_so_or_so2[nb] || is_po[nb])
+            {
+                acceptor_basicity[i] = 0.20;
+            }
+        }
+    }
+
+    let is_any_acc: Vec<bool> = (0..n)
+        .map(|i| is_strong_acc[i] || is_sp3_o_acc[i])
+        .collect();
+    let total_donors = is_donor_any.iter().filter(|&&v| v).count();
+    let total_acceptors = is_any_acc.iter().filter(|&&v| v).count();
+    let mol_donor_density = ((total_donors as f32) / (n.max(1) as f32)).clamp(0.0, 1.0);
+    let mol_acc_density = ((total_acceptors as f32) / (n.max(1) as f32)).clamp(0.0, 1.0);
+
+    // Feasible 5- and 6-membered intramolecular H-bond ring closure DAG DP per donor.
+    // State per node u at shortest distance du: bit 0 = reachable ending with non-fused aromatic edge,
+    // bit 1 = reachable ending with non-aromatic (or fused-pivot) edge; same for conjugated & aryl-locked.
+    let mut is_chelated_enol_or_aryl = vec![false; n];
+    let mut ring_acc_part = vec![false; n];
+    let mut ring_bridge = vec![false; n];
+    let mut chelate_partner_basicity = vec![0.0f32; n];
+    let mut ring5_closure = vec![false; n];
+    let mut ring6_closure = vec![false; n];
+    let mut ring_sp3o_closure = vec![false; n];
+    let mut ortho_aryl_locked = vec![false; n];
+
+    let mut reach_mask = vec![0u8; n];
+    let mut conj_mask = vec![0u8; n];
+    let mut aryl_mask = vec![0u8; n];
+    let mut back_ok = vec![false; n];
+    let mut layer_nodes: [Vec<usize>; 5] = Default::default();
+
+    for d_idx in 0..n {
+        if !is_donor_on[d_idx] {
+            continue;
+        }
+        reach_mask.fill(0);
+        conj_mask.fill(0);
+        aryl_mask.fill(0);
+        for lv in &mut layer_nodes {
+            lv.clear();
+        }
+        let spd_row = &spd[d_idx * n..(d_idx + 1) * n];
+        reach_mask[d_idx] = 0b10; // start has no prior non-fused aromatic edge
+        conj_mask[d_idx] = 0b10;
+        layer_nodes[0].push(d_idx);
+
+        for du in 0..4usize {
+            let mut next_added = vec![false; n];
+            let cur_len = layer_nodes[du].len();
+            for idx_in_layer in 0..cur_len {
+                let u = layer_nodes[du][idx_in_layer];
+                let rm = reach_mask[u];
+                if rm == 0 {
+                    continue;
+                }
+                if u != d_idx && is_sp[u] {
+                    continue;
+                }
+                let cm = conj_mask[u];
+                let am = aryl_mask[u];
+                for &(v, _bo, is_arom_e, is_conj_e, is_trans_e) in &adj_meta[u] {
+                    if spd_row[v] as usize != du + 1 || is_trans_e {
+                        continue;
+                    }
+                    // Reject two consecutive aromatic edges across a non-fused ring atom (prevents
+                    // false meta/para 3-/4-hydroxypyridine or 3-substituted pyrrole closures).
+                    let u_prev_nonarom_or_fused = (rm & 0b10) != 0 || (u != d_idx && is_fused[u]);
+                    let allow_via_arom = u_prev_nonarom_or_fused;
+                    let mut new_rm = 0u8;
+                    if is_arom_e {
+                        if allow_via_arom {
+                            new_rm |= 0b01;
+                        }
+                    } else {
+                        new_rm |= 0b10;
+                    }
+                    if new_rm == 0 {
+                        continue;
+                    }
+
+                    let mut new_am = 0u8;
+                    if is_arom_e {
+                        if allow_via_arom {
+                            new_am |= 0b01;
+                        }
+                    } else {
+                        if (am & 0b10) != 0 || (am & 0b01) != 0 {
+                            new_am |= 0b10;
+                        }
+                    }
+
+                    let mut new_cm = 0u8;
+                    let u_conj_ok = u == d_idx || is_sp2[u] || is_arom[u];
+                    if u_conj_ok && is_conj_e && cm != 0 {
+                        let c_allow_arom = (cm & 0b10) != 0 || (u != d_idx && is_fused[u]);
+                        if is_arom_e {
+                            if c_allow_arom {
+                                new_cm |= 0b01;
+                            }
+                        } else {
+                            new_cm |= 0b10;
+                        }
+                    }
+
+                    let prev_rm = reach_mask[v];
+                    reach_mask[v] |= new_rm;
+                    conj_mask[v] |= new_cm;
+                    aryl_mask[v] |= new_am;
+                    if prev_rm == 0 && reach_mask[v] != 0 && !next_added[v] {
+                        next_added[v] = true;
+                        layer_nodes[du + 1].push(v);
+                    }
+                }
+            }
+        }
+
+        let mut hit_targets: Vec<(usize, usize)> = Vec::new();
+        for d in [3usize, 4usize] {
+            for &a_idx in &layer_nodes[d] {
+                if !is_any_acc[a_idx] || reach_mask[a_idx] == 0 {
+                    continue;
+                }
+                hit_targets.push((a_idx, d));
+                if d == 3 {
+                    ring5_closure[d_idx] = true;
+                } else {
+                    ring6_closure[d_idx] = true;
+                    if conj_mask[a_idx] != 0 && is_strong_acc[a_idx] {
+                        is_chelated_enol_or_aryl[d_idx] = true;
+                        is_chelated_enol_or_aryl[a_idx] = true;
+                    }
+                }
+                if is_sp3_o_acc[a_idx] {
+                    ring_sp3o_closure[d_idx] = true;
+                }
+                if aryl_mask[a_idx] != 0 {
+                    ortho_aryl_locked[d_idx] = true;
+                }
+                ring_acc_part[a_idx] = true;
+                if acceptor_basicity[a_idx] > chelate_partner_basicity[d_idx] {
+                    chelate_partner_basicity[d_idx] = acceptor_basicity[a_idx];
+                }
+            }
+        }
+
+        if !hit_targets.is_empty() {
+            back_ok.fill(false);
+            for &(a_idx, _) in &hit_targets {
+                back_ok[a_idx] = true;
+            }
+            for dist_back in (1..=3usize).rev() {
+                for &u in &layer_nodes[dist_back] {
+                    if reach_mask[u] == 0 || is_sp[u] {
+                        continue;
+                    }
+                    let u_leads_to_hit = adj_meta[u].iter().any(|&(v, _, _, _, is_trans_e)| {
+                        !is_trans_e && spd_row[v] as usize == dist_back + 1 && back_ok[v]
+                    });
+                    if u_leads_to_hit {
+                        back_ok[u] = true;
+                        ring_bridge[u] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // EWG-activated conjugated system check (for phenol/enol acidity proxy).
+    let mut conj_ewg_within4 = vec![false; n];
+    let mut q_ewg = VecDeque::with_capacity(n);
+    let mut ewg_dist = vec![255u8; n];
+    for i in 0..n {
+        if !(has_h[i] && el_idx[i] == 2) {
+            continue;
+        }
+        ewg_dist.fill(255);
+        ewg_dist[i] = 0;
+        q_ewg.clear();
+        q_ewg.push_back(i);
+        while let Some(u) = q_ewg.pop_front() {
+            let du = ewg_dist[u];
+            if du >= 5 {
+                continue;
+            }
+            for &(v, _, _, is_conj_e, _) in &adj_meta[u] {
+                if u != i && !is_conj_e {
+                    continue;
+                }
+                if ewg_dist[v] == 255 {
+                    ewg_dist[v] = du + 1;
+                    if is_nitro_n[v]
+                        || is_so_or_so2[v]
+                        || is_carbonyl_c[v]
+                        || (el_idx[v] == 0 && has_triple[v])
+                    {
+                        conj_ewg_within4[i] = true;
+                        break;
+                    }
+                    if du + 1 < 5 && (is_arom[v] || is_sp2[v]) {
+                        q_ewg.push_back(v);
+                    }
+                }
+            }
+            if conj_ewg_within4[i] {
+                break;
+            }
+        }
+    }
+
+    // Assemble final 16 features at [92..108].
+    for i in 0..n {
+        let d_row = &spd[i * n..(i + 1) * n];
+        let mut d2 = 0usize;
+        let mut d3 = 0usize;
+        let mut a2 = 0usize;
+        let mut a3 = 0usize;
+        for j in 0..n {
+            let d = d_row[j];
+            if (1..=2).contains(&d) {
+                if is_donor_any[j] {
+                    d2 += 1;
+                }
+                if is_any_acc[j] {
+                    a2 += 1;
+                }
+            }
+            if (1..=3).contains(&d) {
+                if is_donor_any[j] {
+                    d3 += 1;
+                }
+                if is_any_acc[j] {
+                    a3 += 1;
+                }
+            }
+        }
+
+        let donor_acidity = if !has_h[i] {
+            0.0
+        } else if pos_q[i] && matches!(el_idx[i], 1 | 2) {
+            1.00
+        } else {
+            match el_idx[i] {
+                2 => {
+                    if adj_meta[i]
+                        .iter()
+                        .any(|&(nb, _, _, _, _)| is_carbonyl_c[nb] || is_so_or_so2[nb] || is_po[nb])
+                    {
+                        1.00
+                    } else if adj_meta[i].iter().any(|&(nb, _, _, _, _)| el_idx[nb] == 1) {
+                        0.85
+                    } else if adj_meta[i].iter().any(|&(nb, _, _, _, _)| el_idx[nb] == 2) {
+                        0.70
+                    } else if adj_meta[i].iter().any(|&(nb, _, _, _, _)| {
+                        is_arom[nb] || (el_idx[nb] == 0 && is_sp2[nb] && !is_carbonyl_c[nb])
+                    }) {
+                        if is_chelated_enol_or_aryl[i] || conj_ewg_within4[i] {
+                            0.85
+                        } else {
+                            0.70
+                        }
+                    } else {
+                        0.25
+                    }
+                }
+                1 => {
+                    let ewg_nb_cnt = adj_meta[i]
+                        .iter()
+                        .filter(|&&(nb, _, _, _, _)| {
+                            is_carbonyl_c[nb] || c_eq_s_c[nb] || is_so_or_so2[nb] || is_po[nb]
+                        })
+                        .count();
+                    if ewg_nb_cnt >= 2
+                        || adj_meta[i]
+                            .iter()
+                            .any(|&(nb, _, _, _, _)| is_so_or_so2[nb] || is_po[nb])
+                    {
+                        0.70
+                    } else if is_arom[i] {
+                        let arom_n_2hop = (0..n)
+                            .filter(|&j| is_arom[j] && el_idx[j] == 1 && spd[i * n + j] <= 2)
+                            .count();
+                        if arom_n_2hop >= 2 {
+                            0.70
+                        } else {
+                            0.55
+                        }
+                    } else if ewg_nb_cnt >= 1 {
+                        0.55
+                    } else if adj_meta[i]
+                        .iter()
+                        .any(|&(nb, _, _, _, _)| is_arom[nb] || el_idx[nb] == 1 || is_sp2[nb])
+                    {
+                        0.40
+                    } else {
+                        0.10
+                    }
+                }
+                5 => 0.25,
+                _ => 0.0,
+            }
+        };
+
+        let out = &mut x2[i * out_nf..(i + 1) * out_nf];
+        if ring5_closure[i] {
+            out[92] = 1.0;
+        }
+        if ring6_closure[i] {
+            out[93] = 1.0;
+        }
+        if ring_sp3o_closure[i] {
+            out[94] = 1.0;
+        }
+        if ring_acc_part[i] {
+            out[95] = 1.0;
+        }
+        if ring_bridge[i] {
+            out[96] = 1.0;
+        }
+        if is_chelated_enol_or_aryl[i] {
+            out[97] = 1.0;
+        }
+        if ortho_aryl_locked[i] {
+            out[98] = 1.0;
+        }
+        out[99] = (d2.min(4) as f32) / 4.0;
+        out[100] = (d3.min(6) as f32) / 6.0;
+        out[101] = (a2.min(4) as f32) / 4.0;
+        out[102] = (a3.min(6) as f32) / 6.0;
+        out[103] = mol_donor_density;
+        out[104] = mol_acc_density;
+        out[105] = donor_acidity;
+        out[106] = acceptor_basicity[i];
+        out[107] = chelate_partner_basicity[i];
+    }
 }
 
 /// Extract V2 heavy-atom graph and solvent features from an [`AnalytMol`] (fallible DoS-checked).
@@ -1765,6 +2538,24 @@ pub fn try_extract_nmr_graph_features_v2(
 /// Deterministic V2 heavy-atom graph and solvent feature extractor for `mol`.
 pub fn extract_nmr_graph_features_v2(mol: &AnalytMol, solvent: Option<&str>) -> NmrGraphFeatures {
     try_extract_nmr_graph_features_v2(mol, solvent)
+        .expect("AnalytMol exceeds MAX_ATOMS/MAX_BONDS safety limit")
+}
+
+/// Extract `T25.1` heavy-atom graph, missing-flagged solvent physics, and H-bond features (`108`-dim).
+pub fn try_extract_nmr_graph_features_t25_1(
+    mol: &AnalytMol,
+    solvent: Option<&str>,
+) -> Result<NmrGraphFeatures, NmrGnnError> {
+    let v1 = try_extract_nmr_graph_features(mol, solvent)?;
+    augment_v1_to_t25_1_features(&v1)
+}
+
+/// Deterministic `T25.1` feature extractor for `mol`.
+pub fn extract_nmr_graph_features_t25_1(
+    mol: &AnalytMol,
+    solvent: Option<&str>,
+) -> NmrGraphFeatures {
+    try_extract_nmr_graph_features_t25_1(mol, solvent)
         .expect("AnalytMol exceeds MAX_ATOMS/MAX_BONDS safety limit")
 }
 
@@ -2633,6 +3424,8 @@ pub struct NmrGnnV2Member {
     pub edge_feat_dim: usize,
     pub shared_dual_head: bool,
     pub has_xh_head: bool,
+    #[serde(default)]
+    pub has_solvent_physics: bool,
     pub node_enc: QuantLinear,
     pub node_norm: LayerNormParams,
     pub edge_init: QuantLinear,
@@ -2650,12 +3443,48 @@ pub struct NmrGnnV2Member {
 }
 
 impl NmrGnnV2Member {
+    pub fn solvent_dim(&self) -> usize {
+        if self.has_solvent_physics {
+            SOLVENT_TOTAL_DIM_T25_1
+        } else {
+            SOLVENT_DIM
+        }
+    }
+
+    pub fn xh_feat_slice_dim(&self) -> usize {
+        if self.node_feat_dim == NODE_FEAT_DIM_V2_HBOND {
+            19 + HBOND_FEAT_DIM
+        } else {
+            19
+        }
+    }
+
     pub fn zeros(
         hidden_dim: usize,
         edge_dim: usize,
         num_layers: usize,
         shared_dual_head: bool,
         has_xh_head: bool,
+    ) -> Result<Self, NmrGnnError> {
+        Self::zeros_with_dims(
+            hidden_dim,
+            edge_dim,
+            num_layers,
+            NODE_FEAT_DIM_V2,
+            shared_dual_head,
+            has_xh_head,
+            false,
+        )
+    }
+
+    pub fn zeros_with_dims(
+        hidden_dim: usize,
+        edge_dim: usize,
+        num_layers: usize,
+        node_feat_dim: usize,
+        shared_dual_head: bool,
+        has_xh_head: bool,
+        has_solvent_physics: bool,
     ) -> Result<Self, NmrGnnError> {
         if hidden_dim == 0 || hidden_dim > MAX_HIDDEN_DIM {
             return Err(NmrGnnError::DimensionMismatch(format!(
@@ -2672,7 +3501,22 @@ impl NmrGnnV2Member {
                 "num_layers {num_layers} out of 1..={MAX_LAYERS}"
             )));
         }
-        let jk_dim = 3 * hidden_dim + SOLVENT_DIM;
+        if node_feat_dim != NODE_FEAT_DIM_V2 && node_feat_dim != NODE_FEAT_DIM_V2_HBOND {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "V2 member node_feat_dim must be {NODE_FEAT_DIM_V2} or {NODE_FEAT_DIM_V2_HBOND}, got {node_feat_dim}"
+            )));
+        }
+        let s_dim = if has_solvent_physics {
+            SOLVENT_TOTAL_DIM_T25_1
+        } else {
+            SOLVENT_DIM
+        };
+        let xh_slice = if node_feat_dim == NODE_FEAT_DIM_V2_HBOND {
+            19 + HBOND_FEAT_DIM
+        } else {
+            19
+        };
+        let jk_dim = 3 * hidden_dim + s_dim;
         let xh_dim = hidden_dim / 2;
         if has_xh_head && xh_dim == 0 {
             return Err(NmrGnnError::DimensionMismatch(
@@ -2682,11 +3526,12 @@ impl NmrGnnV2Member {
         Ok(Self {
             hidden_dim,
             edge_dim,
-            node_feat_dim: NODE_FEAT_DIM_V2,
+            node_feat_dim,
             edge_feat_dim: EDGE_FEAT_DIM_V2,
             shared_dual_head,
             has_xh_head,
-            node_enc: QuantLinear::zeros(hidden_dim, NODE_FEAT_DIM_V2 + SOLVENT_DIM),
+            has_solvent_physics,
+            node_enc: QuantLinear::zeros(hidden_dim, node_feat_dim + s_dim),
             node_norm: LayerNormParams::identity(hidden_dim),
             edge_init: QuantLinear::zeros(edge_dim, EDGE_FEAT_DIM_V2),
             edge_init_norm: LayerNormParams::identity(edge_dim),
@@ -2699,7 +3544,7 @@ impl NmrGnnV2Member {
             head_h1_fc1: shared_dual_head.then(|| QuantLinear::zeros(hidden_dim, jk_dim)),
             head_h1_norm: shared_dual_head.then(|| LayerNormParams::identity(hidden_dim)),
             head_h1_fc2: shared_dual_head.then(|| QuantLinear::zeros(2, hidden_dim)),
-            xh_fc1: has_xh_head.then(|| QuantLinear::zeros(xh_dim, hidden_dim + 19 + SOLVENT_DIM)),
+            xh_fc1: has_xh_head.then(|| QuantLinear::zeros(xh_dim, hidden_dim + xh_slice + s_dim)),
             xh_norm: has_xh_head.then(|| LayerNormParams::identity(xh_dim)),
             xh_fc2: has_xh_head.then(|| QuantLinear::zeros(2, xh_dim)),
         })
@@ -2724,21 +3569,24 @@ impl NmrGnnV2Member {
                 self.layers.len()
             )));
         }
-        if self.node_feat_dim != NODE_FEAT_DIM_V2 || self.edge_feat_dim != EDGE_FEAT_DIM_V2 {
+        if (self.node_feat_dim != NODE_FEAT_DIM_V2 && self.node_feat_dim != NODE_FEAT_DIM_V2_HBOND)
+            || self.edge_feat_dim != EDGE_FEAT_DIM_V2
+        {
             return Err(NmrGnnError::DimensionMismatch(format!(
-                "V2 member expects ({NODE_FEAT_DIM_V2}, {EDGE_FEAT_DIM_V2}), got ({}, {})",
+                "V2 member expects ({NODE_FEAT_DIM_V2}|{NODE_FEAT_DIM_V2_HBOND}, {EDGE_FEAT_DIM_V2}), got ({}, {})",
                 self.node_feat_dim, self.edge_feat_dim
             )));
         }
-        self.node_enc
-            .validate(d, self.node_feat_dim + SOLVENT_DIM)?;
+        let s_dim = self.solvent_dim();
+        let xh_slice = self.xh_feat_slice_dim();
+        self.node_enc.validate(d, self.node_feat_dim + s_dim)?;
         self.node_norm.validate(d)?;
         self.edge_init.validate(de, self.edge_feat_dim)?;
         self.edge_init_norm.validate(de)?;
         for layer in &self.layers {
             layer.validate(d, de)?;
         }
-        let jk_dim = 3 * d + SOLVENT_DIM;
+        let jk_dim = 3 * d + s_dim;
         self.head_fc1.validate(d, jk_dim)?;
         self.head_norm.validate(d)?;
         self.head_fc2.validate(2, d)?;
@@ -2775,7 +3623,7 @@ impl NmrGnnV2Member {
                     "has_xh_head=true missing xh parameters".to_string(),
                 ));
             };
-            fc1.validate(xh_d, d + 19 + SOLVENT_DIM)?;
+            fc1.validate(xh_d, d + xh_slice + s_dim)?;
             norm.validate(xh_d)?;
             fc2.validate(2, xh_d)?;
             for &b in &fc2.bias {
@@ -2801,6 +3649,8 @@ impl NmrGnnV2Member {
         let de = self.edge_dim;
         let nf = self.node_feat_dim;
         let ef = self.edge_feat_dim;
+        let s_dim = self.solvent_dim();
+        let xh_slice = self.xh_feat_slice_dim();
         if n > MAX_ATOMS {
             return Err(NmrGnnError::TooManyAtoms {
                 count: n,
@@ -2840,17 +3690,25 @@ impl NmrGnnV2Member {
         if features.x_node.iter().any(|v| !v.is_finite())
             || features.edge_attr.iter().any(|v| !v.is_finite())
             || features.solvent_onehot.iter().any(|v| !v.is_finite())
+            || (self.has_solvent_physics && features.solvent_physics.iter().any(|v| !v.is_finite()))
         {
             return Err(NmrGnnError::InvalidFormat(
                 "non-finite input feature in NmrGraphFeatures".to_string(),
             ));
         }
 
-        let mut node_in_all = vec![0.0f32; n * (nf + SOLVENT_DIM)];
+        let mut solv_vec = [0.0f32; SOLVENT_TOTAL_DIM_T25_1];
+        solv_vec[..SOLVENT_DIM].copy_from_slice(&features.solvent_onehot);
+        if self.has_solvent_physics {
+            solv_vec[SOLVENT_DIM..].copy_from_slice(&features.solvent_physics);
+        }
+        let solv_slice = &solv_vec[..s_dim];
+
+        let mut node_in_all = vec![0.0f32; n * (nf + s_dim)];
         for i in 0..n {
-            let dst_row = &mut node_in_all[i * (nf + SOLVENT_DIM)..(i + 1) * (nf + SOLVENT_DIM)];
+            let dst_row = &mut node_in_all[i * (nf + s_dim)..(i + 1) * (nf + s_dim)];
             dst_row[..nf].copy_from_slice(&features.x_node[i * nf..(i + 1) * nf]);
-            dst_row[nf..].copy_from_slice(&features.solvent_onehot);
+            dst_row[nf..].copy_from_slice(solv_slice);
         }
         let mut h = vec![0.0f32; n * d];
         self.node_enc.forward_batch(&node_in_all, n, &mut h);
@@ -3016,14 +3874,14 @@ impl NmrGnnV2Member {
             (&self.head_fc1, &self.head_norm, &self.head_fc2)
         };
 
-        let jk_w = 3 * d + SOLVENT_DIM;
+        let jk_w = 3 * d + s_dim;
         let mut jk_all = vec![0.0f32; n * jk_w];
         for i in 0..n {
             let jk_row = &mut jk_all[i * jk_w..(i + 1) * jk_w];
             jk_row[..d].copy_from_slice(&h_0[i * d..(i + 1) * d]);
             jk_row[d..2 * d].copy_from_slice(&h_2[i * d..(i + 1) * d]);
             jk_row[2 * d..3 * d].copy_from_slice(&h[i * d..(i + 1) * d]);
-            jk_row[3 * d..jk_w].copy_from_slice(&features.solvent_onehot);
+            jk_row[3 * d..jk_w].copy_from_slice(solv_slice);
         }
         let mut head_h_all = vec![0.0f32; n * d];
         let mut head_out_all = vec![0.0f32; n * 2];
@@ -3039,7 +3897,7 @@ impl NmrGnnV2Member {
 
         let apply_xh = self.has_xh_head && (!self.shared_dual_head || use_h1_head);
         let mut xh_in = if apply_xh {
-            vec![0.0f32; d + 19 + SOLVENT_DIM]
+            vec![0.0f32; d + xh_slice + s_dim]
         } else {
             Vec::new()
         };
@@ -3058,7 +3916,13 @@ impl NmrGnnV2Member {
             if apply_xh && features.x_node[i * nf] < 0.5 {
                 xh_in[..d].copy_from_slice(&head_h_all[i * d..(i + 1) * d]);
                 xh_in[d..d + 19].copy_from_slice(&features.x_node[i * nf + 44..i * nf + 63]);
-                xh_in[d + 19..].copy_from_slice(&features.solvent_onehot);
+                if nf == NODE_FEAT_DIM_V2_HBOND {
+                    xh_in[d + 19..d + 19 + HBOND_FEAT_DIM].copy_from_slice(
+                        &features.x_node
+                            [i * nf + NODE_FEAT_DIM_V2..i * nf + NODE_FEAT_DIM_V2_HBOND],
+                    );
+                }
+                xh_in[d + xh_slice..].copy_from_slice(solv_slice);
                 self.xh_fc1
                     .as_ref()
                     .unwrap()
@@ -3098,6 +3962,8 @@ pub struct NmrGnnV2Ensemble {
     pub edge_feat_dim: usize,
     pub shared_dual_head: bool,
     pub has_xh_head: bool,
+    #[serde(default)]
+    pub has_solvent_physics: bool,
     pub sigma_scale: f32,
     pub sigma_scale_h1: f32,
     pub members: Vec<NmrGnnV2Member>,
@@ -3144,6 +4010,7 @@ impl NmrGnnV2Ensemble {
                 || m.edge_feat_dim != self.edge_feat_dim
                 || m.shared_dual_head != self.shared_dual_head
                 || m.has_xh_head != self.has_xh_head
+                || m.has_solvent_physics != self.has_solvent_physics
             {
                 return Err(NmrGnnError::DimensionMismatch(
                     "V2 member dims do not match ensemble header".to_string(),
@@ -3722,7 +4589,16 @@ impl NmrGnnBundle {
         allow_untrained: bool,
     ) -> Result<(Vec<AtomShiftPrediction>, Option<u64>), NmrGnnError> {
         let features = if self.version == FERRIC_NMRGNN_VERSION_V2 {
-            try_extract_nmr_graph_features_v2(mol, solvent)?
+            let nf = self
+                .v2
+                .as_ref()
+                .map(|v| v.c13.node_feat_dim)
+                .unwrap_or(NODE_FEAT_DIM_V2);
+            if nf == NODE_FEAT_DIM_V2_HBOND {
+                try_extract_nmr_graph_features_t25_1(mol, solvent)?
+            } else {
+                try_extract_nmr_graph_features_v2(mol, solvent)?
+            }
         } else {
             try_extract_nmr_graph_features(mol, solvent)?
         };
@@ -3807,7 +4683,9 @@ impl NmrGnnBundle {
             (ens.members.len(), ens.sigma_scale as f64, outputs)
         };
 
-        let node_dim = if features.x_node.len() == n * NODE_FEAT_DIM_V2 {
+        let node_dim = if features.x_node.len() == n * NODE_FEAT_DIM_V2_HBOND {
+            NODE_FEAT_DIM_V2_HBOND
+        } else if features.x_node.len() == n * NODE_FEAT_DIM_V2 {
             NODE_FEAT_DIM_V2
         } else {
             NODE_FEAT_DIM
@@ -3854,7 +4732,8 @@ impl NmrGnnBundle {
                 let sd_ens = (aleatoric_var + epistemic_var).sqrt();
                 let xh_sd_scale = if self.version == FERRIC_NMRGNN_VERSION_V2
                     && !is_c13
-                    && features.x_node.len() == n * NODE_FEAT_DIM_V2
+                    && (features.x_node.len() == n * NODE_FEAT_DIM_V2
+                        || features.x_node.len() == n * NODE_FEAT_DIM_V2_HBOND)
                     && !is_ch
                 {
                     self.metadata.sigma_scale_h1_xh as f64
@@ -4370,6 +5249,9 @@ fn write_v2_ensemble(ens: &NmrGnnV2Ensemble, out: &mut Vec<u8>) -> Result<(), Nm
     if ens.has_xh_head {
         ens_flags |= V2_ENSEMBLE_FLAG_HAS_XH_HEAD;
     }
+    if ens.has_solvent_physics {
+        ens_flags |= V2_ENSEMBLE_FLAG_HAS_SOLVENT_PHYSICS;
+    }
     out.push(ens_flags);
     out.extend_from_slice(&ens.sigma_scale.to_le_bytes());
     out.extend_from_slice(&ens.sigma_scale_h1.to_le_bytes());
@@ -4422,6 +5304,7 @@ fn read_v2_ensemble(cursor: &mut ByteCursor<'_>) -> Result<NmrGnnV2Ensemble, Nmr
     let ens_flags = cursor.read_u8()?;
     let shared_dual_head = (ens_flags & V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD) != 0;
     let has_xh_head = (ens_flags & V2_ENSEMBLE_FLAG_HAS_XH_HEAD) != 0;
+    let has_solvent_physics = (ens_flags & V2_ENSEMBLE_FLAG_HAS_SOLVENT_PHYSICS) != 0;
     let sigma_scale = cursor.read_f32()?;
     let sigma_scale_h1 = cursor.read_f32()?;
     check_sigma_scale(sigma_scale, "NmrGnnV2Ensemble sigma_scale")?;
@@ -4447,13 +5330,25 @@ fn read_v2_ensemble(cursor: &mut ByteCursor<'_>) -> Result<NmrGnnV2Ensemble, Nmr
             "num_layers {num_layers} out of 1..={MAX_LAYERS}"
         )));
     }
-    if node_feat_dim != NODE_FEAT_DIM_V2 || edge_feat_dim != EDGE_FEAT_DIM_V2 {
+    if (node_feat_dim != NODE_FEAT_DIM_V2 && node_feat_dim != NODE_FEAT_DIM_V2_HBOND)
+        || edge_feat_dim != EDGE_FEAT_DIM_V2
+    {
         return Err(NmrGnnError::DimensionMismatch(format!(
-            "V2 feature dims ({node_feat_dim}, {edge_feat_dim}) != ({NODE_FEAT_DIM_V2}, {EDGE_FEAT_DIM_V2})"
+            "V2 feature dims ({node_feat_dim}, {edge_feat_dim}) != ({NODE_FEAT_DIM_V2}|{NODE_FEAT_DIM_V2_HBOND}, {EDGE_FEAT_DIM_V2})"
         )));
     }
 
-    let jk_dim = 3 * hidden_dim + SOLVENT_DIM;
+    let s_dim = if has_solvent_physics {
+        SOLVENT_TOTAL_DIM_T25_1
+    } else {
+        SOLVENT_DIM
+    };
+    let xh_slice = if node_feat_dim == NODE_FEAT_DIM_V2_HBOND {
+        19 + HBOND_FEAT_DIM
+    } else {
+        19
+    };
+    let jk_dim = 3 * hidden_dim + s_dim;
     let xh_dim = hidden_dim / 2;
     if has_xh_head && xh_dim == 0 {
         return Err(NmrGnnError::InvalidFormat(
@@ -4463,7 +5358,7 @@ fn read_v2_ensemble(cursor: &mut ByteCursor<'_>) -> Result<NmrGnnV2Ensemble, Nmr
 
     let mut members = Vec::with_capacity(n_members);
     for _ in 0..n_members {
-        let node_enc = read_quant_linear(cursor, hidden_dim, node_feat_dim + SOLVENT_DIM)?;
+        let node_enc = read_quant_linear(cursor, hidden_dim, node_feat_dim + s_dim)?;
         let node_norm = read_layer_norm(cursor, hidden_dim)?;
         let edge_init = read_quant_linear(cursor, edge_dim, edge_feat_dim)?;
         let edge_init_norm = read_layer_norm(cursor, edge_dim)?;
@@ -4519,7 +5414,7 @@ fn read_v2_ensemble(cursor: &mut ByteCursor<'_>) -> Result<NmrGnnV2Ensemble, Nmr
                 Some(read_quant_linear(
                     cursor,
                     xh_dim,
-                    hidden_dim + 19 + SOLVENT_DIM,
+                    hidden_dim + xh_slice + s_dim,
                 )?),
                 Some(read_layer_norm(cursor, xh_dim)?),
                 Some(read_quant_linear(cursor, 2, xh_dim)?),
@@ -4534,6 +5429,7 @@ fn read_v2_ensemble(cursor: &mut ByteCursor<'_>) -> Result<NmrGnnV2Ensemble, Nmr
             edge_feat_dim,
             shared_dual_head,
             has_xh_head,
+            has_solvent_physics,
             node_enc,
             node_norm,
             edge_init,
@@ -4559,6 +5455,7 @@ fn read_v2_ensemble(cursor: &mut ByteCursor<'_>) -> Result<NmrGnnV2Ensemble, Nmr
         edge_feat_dim,
         shared_dual_head,
         has_xh_head,
+        has_solvent_physics,
         sigma_scale,
         sigma_scale_h1,
         members,
@@ -4601,14 +5498,17 @@ fn read_v2_bundle(cursor: &mut ByteCursor<'_>) -> Result<NmrGnnV2Bundle, NmrGnnE
 
 /// Canonical 2D Bemis-Murcko ring-system + linker scaffold 64-bit FNV-1a hash (`None` if acyclic).
 ///
-/// Works identically on both V1 (`NODE_FEAT_DIM=44`, `EDGE_FEAT_DIM=14`) and V2
-/// (`NODE_FEAT_DIM_V2=92`, `EDGE_FEAT_DIM_V2=18`) [`NmrGraphFeatures`].
+/// Works identically on V1 (`NODE_FEAT_DIM=44`, `EDGE_FEAT_DIM=14`), V2
+/// (`NODE_FEAT_DIM_V2=92`, `EDGE_FEAT_DIM_V2=18`), and `T25.1` (`NODE_FEAT_DIM_V2_HBOND=108`)
+/// [`NmrGraphFeatures`].
 pub fn compute_murcko_scaffold_hash(features: &NmrGraphFeatures) -> Option<u64> {
     let n = features.num_atoms;
     if n == 0 || features.heavy_elements.len() != n {
         return None;
     }
-    let node_dim = if features.x_node.len() == n * NODE_FEAT_DIM_V2 {
+    let node_dim = if features.x_node.len() == n * NODE_FEAT_DIM_V2_HBOND {
+        NODE_FEAT_DIM_V2_HBOND
+    } else if features.x_node.len() == n * NODE_FEAT_DIM_V2 {
         NODE_FEAT_DIM_V2
     } else if features.x_node.len() == n * NODE_FEAT_DIM {
         NODE_FEAT_DIM

@@ -5603,6 +5603,11 @@ pub fn try_predict_nmr_with_options(
 }
 
 /// Fallible 1D ¹H or ¹³C NMR prediction with optional custom training scaffold table override (for tests).
+///
+/// Solvent conditioning uses missing-flagged bulk solvent descriptors (`solvent_missing`, dielectric
+/// constant `eps_r`, and Kamlet-Taft/Abraham `alpha`, `beta`, `pi*`; Abraham 1993,
+/// Kamlet-Abboud-Abraham-Taft 1983, Reichardt 4th ed.) zeroed whenever solvent metadata are absent
+/// or unmapped. Sample concentration, temperature, and trace water/acid are unmodelled.
 pub fn try_predict_nmr_with_options_and_scaffolds(
     mol: &AnalytMol,
     nucleus: NmrNucleus,

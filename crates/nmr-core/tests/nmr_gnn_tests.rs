@@ -2,13 +2,15 @@
 
 use nmr_core::octet_analyt::nmr_gnn::{
     compute_murcko_scaffold_hash, compute_murcko_scaffold_key, extract_nmr_graph_features,
-    extract_nmr_graph_features_v2, solvent_to_index, try_extract_nmr_graph_features,
+    extract_nmr_graph_features_v2, is_solvent_missing, solvent_to_index, solvent_to_physics,
+    try_extract_nmr_graph_features, try_extract_nmr_graph_features_t25_1,
     try_extract_nmr_graph_features_v2, EdgeGatedLayerV2, GineEnsemble, GineLayer, GineMember,
     GnnBundleMetadata, LayerNormParams, NmrGnnBundle, NmrGnnError, NmrGnnV2Bundle,
     NmrGnnV2Ensemble, NmrGnnV2Member, QuantLinear, TrainScaffoldTable, UncertaintyCalibrationV1,
     EDGE_FEAT_DIM, EDGE_FEAT_DIM_V2, FERRIC_NMRGNN_MAGIC, FERRIC_NMRGNN_VERSION,
-    FERRIC_NMRGNN_VERSION_V2, MAX_ATOMS, MAX_BUNDLE_BYTES, NODE_FEAT_DIM, NODE_FEAT_DIM_V2,
-    SOLVENT_DIM,
+    FERRIC_NMRGNN_VERSION_V2, HBOND_FEAT_DIM, MAX_ATOMS, MAX_BUNDLE_BYTES, NODE_FEAT_DIM,
+    NODE_FEAT_DIM_V2, NODE_FEAT_DIM_V2_HBOND, SOLVENT_DIM, SOLVENT_PHYS_DIM,
+    SOLVENT_TOTAL_DIM_T25_1,
 };
 use nmr_core::octet_analyt::{AnalytAtom, AnalytBond, AnalytMol, BondStereoTag};
 use nmr_core::octet_mol::{
@@ -989,6 +991,7 @@ fn build_dummy_v2_member(
         edge_feat_dim: EDGE_FEAT_DIM_V2,
         shared_dual_head,
         has_xh_head,
+        has_solvent_physics: false,
         node_enc,
         node_norm,
         edge_init,
@@ -1018,6 +1021,7 @@ fn build_dummy_v2_bundle(shared: bool, trained: bool) -> NmrGnnBundle {
                 edge_feat_dim: EDGE_FEAT_DIM_V2,
                 shared_dual_head: true,
                 has_xh_head: true,
+                has_solvent_physics: false,
                 sigma_scale: 1.05,
                 sigma_scale_h1: 1.15,
                 members: (0..3)
@@ -1037,6 +1041,7 @@ fn build_dummy_v2_bundle(shared: bool, trained: bool) -> NmrGnnBundle {
                 edge_feat_dim: EDGE_FEAT_DIM_V2,
                 shared_dual_head: false,
                 has_xh_head: false,
+                has_solvent_physics: false,
                 sigma_scale: 1.05,
                 sigma_scale_h1: 1.0,
                 members: (0..3)
@@ -1051,6 +1056,7 @@ fn build_dummy_v2_bundle(shared: bool, trained: bool) -> NmrGnnBundle {
                 edge_feat_dim: EDGE_FEAT_DIM_V2,
                 shared_dual_head: false,
                 has_xh_head: true,
+                has_solvent_physics: false,
                 sigma_scale: 1.12,
                 sigma_scale_h1: 1.0,
                 members: (0..3)
@@ -1247,6 +1253,7 @@ fn test_v2_latency_under_5ms_per_mol() {
             edge_feat_dim: EDGE_FEAT_DIM_V2,
             shared_dual_head: true,
             has_xh_head: true,
+            has_solvent_physics: false,
             sigma_scale: 1.0,
             sigma_scale_h1: 1.0,
             members: (0..4)
@@ -2776,4 +2783,364 @@ fn test_t25_2a_murcko_scaffold_hash_kekule_and_atom_order_invariance() {
         compute_murcko_scaffold_hash(&f_ref),
         compute_murcko_scaffold_hash(&f_shuf)
     );
+}
+
+#[test]
+fn test_t25_1_solvent_missing_and_zero_invention() {
+    let missing_inputs = [
+        None,
+        Some(""),
+        Some("   "),
+        Some("Unreported"),
+        Some("unknown"),
+        Some("1"),
+        Some("solid"),
+        Some("neat"),
+        Some("CDCl3/CD3OD"),
+        Some("CD3CN or CDCL3"),
+        Some("some_unmapped_exotic_solvent"),
+    ];
+    for s in missing_inputs {
+        let p = solvent_to_physics(s);
+        assert!(
+            p.solvent_missing,
+            "expected solvent_missing=true for {s:?}, got {p:?}"
+        );
+        assert!(is_solvent_missing(s));
+        assert_eq!(p.eps_r, 0.0, "eps_r must not be invented for {s:?}");
+        assert_eq!(p.alpha, 0.0, "alpha must not be invented for {s:?}");
+        assert_eq!(p.beta, 0.0, "beta must not be invented for {s:?}");
+        assert_eq!(p.pi_star, 0.0, "pi_star must not be invented for {s:?}");
+        assert_eq!(p.to_feature_array(), [1.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    let known_inputs = [
+        ("CDCl3", 0usize, 4.81f32, 0.44f32, 0.00f32, 0.58f32),
+        ("DMSO-d6", 1, 46.7, 0.00, 0.76, 1.00),
+        ("CD3OD", 2, 32.7, 0.98, 0.66, 0.60),
+        ("D2O", 3, 78.4, 1.17, 0.47, 1.09),
+        ("Acetone-d6", 4, 20.7, 0.08, 0.48, 0.71),
+        ("C6D6", 5, 2.27, 0.00, 0.10, 0.59),
+        ("CD3CN", 6, 35.9, 0.19, 0.40, 0.75),
+        ("CCl4", 6, 2.24, 0.00, 0.00, 0.28),
+        ("Pyridin-D5", 6, 12.4, 0.00, 0.64, 0.87),
+        ("THF-d8", 6, 7.58, 0.00, 0.55, 0.58),
+        ("CD2Cl2", 6, 8.93, 0.13, 0.10, 0.82),
+        ("Toluol-d8", 6, 2.38, 0.00, 0.11, 0.54),
+    ];
+    for (s, exp_idx, exp_eps, exp_alpha, exp_beta, exp_pi) in known_inputs {
+        assert_eq!(solvent_to_index(Some(s)), exp_idx);
+        let p = solvent_to_physics(Some(s));
+        assert!(!p.solvent_missing, "expected known solvent for {s}");
+        assert!(!is_solvent_missing(Some(s)));
+        assert!((p.eps_r - exp_eps).abs() < 1e-4);
+        assert!((p.alpha - exp_alpha).abs() < 1e-4);
+        assert!((p.beta - exp_beta).abs() < 1e-4);
+        assert!((p.pi_star - exp_pi).abs() < 1e-4);
+        let arr = p.to_feature_array();
+        assert_eq!(arr[0], 0.0);
+        let expected_log_eps = exp_eps.ln() / 80.0f32.ln();
+        assert!((arr[1] - expected_log_eps).abs() < 1e-5);
+        assert!((arr[2] - exp_alpha).abs() < 1e-5);
+        assert!((arr[3] - exp_beta).abs() < 1e-5);
+        assert!((arr[4] - exp_pi).abs() < 1e-5);
+    }
+
+    assert_eq!(SOLVENT_DIM + SOLVENT_PHYS_DIM, SOLVENT_TOTAL_DIM_T25_1);
+    assert_eq!(NODE_FEAT_DIM_V2 + HBOND_FEAT_DIM, NODE_FEAT_DIM_V2_HBOND);
+}
+
+#[test]
+fn test_t25_1_intramolecular_hbond_features_semantics() {
+    // 1) Salicylaldehyde: O=Cc1ccccc1O -> 6-ring chelate RAHB + ortho-aryl lock.
+    let sal = AnalytMol::from_smiles("O=Cc1ccccc1O").unwrap();
+    let f_sal = try_extract_nmr_graph_features_t25_1(&sal, Some("CDCl3")).unwrap();
+    assert_eq!(f_sal.x_node.len(), f_sal.num_atoms * NODE_FEAT_DIM_V2_HBOND);
+    assert!(!f_sal.solvent_missing);
+    let mut found_phenolic_chelate = false;
+    let mut found_ald_acceptor = false;
+    for i in 0..f_sal.num_atoms {
+        let off = i * NODE_FEAT_DIM_V2_HBOND;
+        let hb = &f_sal.x_node[off + NODE_FEAT_DIM_V2..off + NODE_FEAT_DIM_V2_HBOND];
+        if f_sal.heavy_elements[i] == "O" && f_sal.heavy_total_h[i] > 0 {
+            assert_eq!(hb[0], 0.0, "salicylaldehyde OH is 6-ring, not 5-ring");
+            assert_eq!(hb[1], 1.0, "salicylaldehyde OH must close 6-ring H-bond");
+            assert_eq!(hb[5], 1.0, "salicylaldehyde OH must flag RAHB/enol chelate");
+            assert_eq!(hb[6], 1.0, "salicylaldehyde OH must flag ortho-aryl lock");
+            assert!(hb[13] >= 0.45, "phenol acidity proxy too low: {}", hb[13]);
+            found_phenolic_chelate = true;
+        } else if f_sal.heavy_elements[i] == "O" && f_sal.heavy_total_h[i] == 0 {
+            assert_eq!(hb[3], 1.0, "carbonyl O must flag participating acceptor");
+            assert!(
+                hb[14] > 0.35,
+                "carbonyl acceptor basicity too low: {}",
+                hb[14]
+            );
+            found_ald_acceptor = true;
+        }
+    }
+    assert!(found_phenolic_chelate && found_ald_acceptor);
+
+    // 2) Guaiacol: COc1ccccc1O -> 5-ring with sp3 ether O acceptor.
+    let gua = AnalytMol::from_smiles("COc1ccccc1O").unwrap();
+    let f_gua = try_extract_nmr_graph_features_t25_1(&gua, None).unwrap();
+    assert!(f_gua.solvent_missing);
+    assert_eq!(f_gua.solvent_physics, [1.0, 0.0, 0.0, 0.0, 0.0]);
+    for i in 0..f_gua.num_atoms {
+        if f_gua.heavy_elements[i] == "O" && f_gua.heavy_total_h[i] > 0 {
+            let off = i * NODE_FEAT_DIM_V2_HBOND;
+            let hb = &f_gua.x_node[off + NODE_FEAT_DIM_V2..off + NODE_FEAT_DIM_V2_HBOND];
+            assert_eq!(hb[0], 1.0, "guaiacol OH must close 5-ring H-bond");
+            assert_eq!(hb[2], 1.0, "guaiacol OH must flag sp3 O acceptor");
+            assert_eq!(hb[6], 1.0, "guaiacol OH must flag ortho-aryl lock");
+        }
+    }
+
+    // 3) Trans (E) vs Cis (Z) enol-carbonyl: trans-3-hydroxyacrolein cannot close across E double bond.
+    let trans_enol = AnalytMol::from_smiles("O/C=C/C=O").unwrap();
+    let cis_enol = AnalytMol::from_smiles("O/C=C\\C=O").unwrap();
+    let f_trans = try_extract_nmr_graph_features_t25_1(&trans_enol, Some("CDCl3")).unwrap();
+    let f_cis = try_extract_nmr_graph_features_t25_1(&cis_enol, Some("CDCl3")).unwrap();
+    let trans_oh = (0..f_trans.num_atoms)
+        .find(|&i| f_trans.heavy_elements[i] == "O" && f_trans.heavy_total_h[i] > 0)
+        .unwrap();
+    let cis_oh = (0..f_cis.num_atoms)
+        .find(|&i| f_cis.heavy_elements[i] == "O" && f_cis.heavy_total_h[i] > 0)
+        .unwrap();
+    assert_eq!(
+        f_trans.x_node[trans_oh * NODE_FEAT_DIM_V2_HBOND + NODE_FEAT_DIM_V2 + 1],
+        0.0,
+        "(E) double bond must block intramolecular H-bond closure"
+    );
+    assert_eq!(
+        f_cis.x_node[cis_oh * NODE_FEAT_DIM_V2_HBOND + NODE_FEAT_DIM_V2 + 1],
+        1.0,
+        "(Z) double bond must allow 6-ring intramolecular H-bond closure"
+    );
+
+    // 4) Non-ortho aromatic false-positive guard: 3-hydroxypyridine must NOT close a 5-ring across meta ring edges.
+    let py3 = AnalytMol::from_smiles("Oc1cccnc1").unwrap();
+    let f_py3 = try_extract_nmr_graph_features_t25_1(&py3, Some("DMSO-d6")).unwrap();
+    for i in 0..f_py3.num_atoms {
+        if f_py3.heavy_elements[i] == "O" && f_py3.heavy_total_h[i] > 0 {
+            let off = i * NODE_FEAT_DIM_V2_HBOND;
+            assert_eq!(
+                f_py3.x_node[off + NODE_FEAT_DIM_V2],
+                0.0,
+                "3-hydroxypyridine must not trigger false 5-ring closure"
+            );
+            assert_eq!(
+                f_py3.x_node[off + NODE_FEAT_DIM_V2 + 1],
+                0.0,
+                "3-hydroxypyridine must not trigger false 6-ring closure"
+            );
+        }
+    }
+
+    // 5) 8-hydroxyquinoline HAS an ortho-fused 5-ring H-bond closure across the ring fusion!
+    let oxine = AnalytMol::from_smiles("Oc1cccc2cccnc12").unwrap();
+    let f_ox = try_extract_nmr_graph_features_t25_1(&oxine, Some("CDCl3")).unwrap();
+    let ox_oh = (0..f_ox.num_atoms)
+        .find(|&i| f_ox.heavy_elements[i] == "O" && f_ox.heavy_total_h[i] > 0)
+        .unwrap();
+    assert_eq!(
+        f_ox.x_node[ox_oh * NODE_FEAT_DIM_V2_HBOND + NODE_FEAT_DIM_V2],
+        1.0,
+        "8-hydroxyquinoline must detect 5-ring closure across fused ring junction"
+    );
+
+    // 6) Acidity proxies for cationic [NH3+] and oxime =N-OH, plus symmetric carboxylate basicity.
+    let cat = AnalytMol::from_smiles("[NH3+]C").unwrap();
+    let f_cat = try_extract_nmr_graph_features_t25_1(&cat, Some("D2O")).unwrap();
+    let cat_n = (0..f_cat.num_atoms)
+        .find(|&i| f_cat.heavy_elements[i] == "N")
+        .unwrap();
+    assert!(
+        f_cat.x_node[cat_n * NODE_FEAT_DIM_V2_HBOND + NODE_FEAT_DIM_V2 + 13] >= 0.70,
+        "protonated [NH3+] acidity proxy should be >= 0.70"
+    );
+
+    let oxime = AnalytMol::from_smiles("CC(=NO)C").unwrap();
+    let f_oxime = try_extract_nmr_graph_features_t25_1(&oxime, Some("DMSO-d6")).unwrap();
+    let oxime_oh = (0..f_oxime.num_atoms)
+        .find(|&i| f_oxime.heavy_elements[i] == "O" && f_oxime.heavy_total_h[i] > 0)
+        .unwrap();
+    assert!(
+        f_oxime.x_node[oxime_oh * NODE_FEAT_DIM_V2_HBOND + NODE_FEAT_DIM_V2 + 13] >= 0.50,
+        "oxime OH acidity proxy should be >= 0.50"
+    );
+
+    let acet = AnalytMol::from_smiles("CC(=O)[O-]").unwrap();
+    let f_acet = try_extract_nmr_graph_features_t25_1(&acet, Some("D2O")).unwrap();
+    let o_basics: Vec<f32> = (0..f_acet.num_atoms)
+        .filter(|&i| f_acet.heavy_elements[i] == "O")
+        .map(|i| f_acet.x_node[i * NODE_FEAT_DIM_V2_HBOND + NODE_FEAT_DIM_V2 + 14])
+        .collect();
+    assert_eq!(o_basics.len(), 2);
+    assert!(
+        (o_basics[0] - o_basics[1]).abs() < 1e-5 && o_basics[0] >= 0.85,
+        "carboxylate oxygens must be Kekule-symmetrized and basic: {o_basics:?}"
+    );
+}
+
+#[test]
+fn test_t25_1_permutation_and_kekule_invariance() {
+    let kekule_pairs = [
+        ("O=Cc1ccccc1O", "O=CC1=CC=CC=C1O"),
+        ("COc1ccccc1O", "COC1=CC=CC=C1O"),
+        ("Oc1cccc2cccnc12", "OC1=CC=CC2=CC=CN=C12"),
+        ("CC(=O)[O-]", "CC([O-])=O"),
+        ("O=C(O)c1ccccc1O", "O=C(O)C1=CC=CC=C1O"),
+        ("c1ccc2c(c1)ccc1ccccc12", "C1=CC=C2C(=C1)C=CC1=CC=CC=C21"),
+    ];
+    for (s1, s2) in kekule_pairs {
+        let m1 = AnalytMol::from_smiles(s1).unwrap();
+        let m2 = AnalytMol::from_smiles(s2).unwrap();
+        let f1 = try_extract_nmr_graph_features_t25_1(&m1, Some("CDCl3")).unwrap();
+        let f2 = try_extract_nmr_graph_features_t25_1(&m2, Some("CDCl3")).unwrap();
+        let v2_1 = try_extract_nmr_graph_features_v2(&m1, Some("CDCl3")).unwrap();
+        assert_eq!(f1.num_atoms, f2.num_atoms);
+        // V2 dims [0..92] inside T25.1 must match V2 extractor identically.
+        for i in 0..f1.num_atoms {
+            assert_eq!(
+                &f1.x_node
+                    [i * NODE_FEAT_DIM_V2_HBOND..i * NODE_FEAT_DIM_V2_HBOND + NODE_FEAT_DIM_V2],
+                &v2_1.x_node[i * NODE_FEAT_DIM_V2..(i + 1) * NODE_FEAT_DIM_V2]
+            );
+        }
+        // Multiset of full 108-d node feature vectors must be identical across Kekule variants.
+        let mut rows1: Vec<Vec<i32>> = (0..f1.num_atoms)
+            .map(|i| {
+                f1.x_node[i * NODE_FEAT_DIM_V2_HBOND..(i + 1) * NODE_FEAT_DIM_V2_HBOND]
+                    .iter()
+                    .map(|v| (v * 1e4).round() as i32)
+                    .collect()
+            })
+            .collect();
+        let mut rows2: Vec<Vec<i32>> = (0..f2.num_atoms)
+            .map(|i| {
+                f2.x_node[i * NODE_FEAT_DIM_V2_HBOND..(i + 1) * NODE_FEAT_DIM_V2_HBOND]
+                    .iter()
+                    .map(|v| (v * 1e4).round() as i32)
+                    .collect()
+            })
+            .collect();
+        rows1.sort();
+        rows2.sort();
+        assert_eq!(rows1, rows2, "Kekule mismatch for pair ({s1}, {s2})");
+    }
+
+    // 50 atom-order permutations of Molfile V2000 for salicylaldehyde & 8-hydroxyquinoline.
+    for smi in ["O=Cc1ccccc1O", "Oc1cccc2cccnc12"] {
+        let cmol = parse_smiles(smi).unwrap();
+        let mf = write_mol_v2000(&cmol).unwrap();
+        let m_ref = AnalytMol::from(&read_mol(&mf).unwrap());
+        let f_ref = try_extract_nmr_graph_features_t25_1(&m_ref, Some("DMSO-d6")).unwrap();
+        for seed in 1u64..=50 {
+            let (shuf_mf, old_to_new) = shuffle_v2000_mol_text(&mf, seed);
+            let m_shuf = AnalytMol::from(&read_mol(&shuf_mf).unwrap());
+            let f_shuf = try_extract_nmr_graph_features_t25_1(&m_shuf, Some("DMSO-d6")).unwrap();
+            assert_eq!(f_shuf.num_atoms, f_ref.num_atoms);
+            for (old_i, &new_i) in old_to_new.iter().enumerate() {
+                let a = &f_shuf.x_node
+                    [new_i * NODE_FEAT_DIM_V2_HBOND..(new_i + 1) * NODE_FEAT_DIM_V2_HBOND];
+                let b = &f_ref.x_node
+                    [old_i * NODE_FEAT_DIM_V2_HBOND..(old_i + 1) * NODE_FEAT_DIM_V2_HBOND];
+                for (d, (va, vb)) in a.iter().zip(b.iter()).enumerate() {
+                    assert!(
+                        (va - vb).abs() < 1e-6,
+                        "{smi} seed={seed} atom {old_i}->{new_i} dim {d}: {va} vs {vb}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_t25_1_bundle_codec_and_forward_modes() {
+    let modes = [
+        ("solvent_only", NODE_FEAT_DIM_V2, true),
+        ("hbond_only", NODE_FEAT_DIM_V2_HBOND, false),
+        ("both", NODE_FEAT_DIM_V2_HBOND, true),
+    ];
+    let mol_sal = AnalytMol::from_smiles("O=Cc1ccccc1O").unwrap();
+    let mol_sal_kek = AnalytMol::from_smiles("O=CC1=CC=CC=C1O").unwrap();
+
+    for (label, node_dim, has_solv_phys) in modes {
+        let ens = NmrGnnV2Ensemble {
+            hidden_dim: 24,
+            edge_dim: 12,
+            num_layers: 2,
+            node_feat_dim: node_dim,
+            edge_feat_dim: EDGE_FEAT_DIM_V2,
+            shared_dual_head: true,
+            has_xh_head: true,
+            has_solvent_physics: has_solv_phys,
+            sigma_scale: 1.0,
+            sigma_scale_h1: 1.0,
+            members: vec![NmrGnnV2Member::zeros_with_dims(
+                24,
+                12,
+                2,
+                node_dim,
+                true,
+                true,
+                has_solv_phys,
+            )
+            .unwrap()],
+        };
+        let bundle = NmrGnnBundle::new_v2_trained(
+            NmrGnnV2Bundle {
+                shared_dual_head: true,
+                c13: ens,
+                h1: None,
+            },
+            GnnBundleMetadata::default(),
+        );
+        let bytes = bundle.to_bytes().unwrap();
+        let rt = NmrGnnBundle::from_bytes(&bytes).unwrap();
+        let v2_rt = rt.v2.as_ref().unwrap();
+        assert_eq!(v2_rt.c13.node_feat_dim, node_dim, "{label}");
+        assert_eq!(v2_rt.c13.has_solvent_physics, has_solv_phys, "{label}");
+        assert_eq!(
+            v2_rt.c13.members[0].has_solvent_physics, has_solv_phys,
+            "{label}"
+        );
+
+        let p_c13 = rt.predict_c13(&mol_sal, Some("CD3CN")).unwrap();
+        let p_h1 = rt.predict_h1(&mol_sal, None).unwrap();
+        let p_h1_kek = rt.predict_h1(&mol_sal_kek, None).unwrap();
+        assert!(!p_c13.is_empty());
+        assert!(!p_h1.is_empty());
+        assert_eq!(p_h1.len(), p_h1_kek.len());
+
+        // Verify `sigma_scale_h1_xh` scales only X-H atoms (and matches scaffold hash across V2 / 108-d).
+        let f_v2 = try_extract_nmr_graph_features_v2(&mol_sal, Some("CDCl3")).unwrap();
+        let f_t1 = try_extract_nmr_graph_features_t25_1(&mol_sal, Some("CDCl3")).unwrap();
+        assert_eq!(
+            compute_murcko_scaffold_hash(&f_t1),
+            compute_murcko_scaffold_hash(&f_v2),
+            "T25.1 108-d scaffold hash must match V2 92-d ({label})"
+        );
+        let mut scaled = rt.clone();
+        scaled.metadata.sigma_scale_h1_xh = 1.62;
+        let p_base = rt.predict_h1(&mol_sal, Some("CDCl3")).unwrap();
+        let p_scaled = scaled.predict_h1(&mol_sal, Some("CDCl3")).unwrap();
+        for (a, b) in p_base.iter().zip(p_scaled.iter()) {
+            if a.element == "C" {
+                assert!(
+                    (a.sd_ppm - b.sd_ppm).abs() < 1e-6,
+                    "C-H sd_ppm must ignore sigma_scale_h1_xh ({label})"
+                );
+            } else {
+                assert!(
+                    (b.sd_ppm - a.sd_ppm * 1.62).abs() < 1e-5,
+                    "X-H sd_ppm must scale by sigma_scale_h1_xh ({label}): {} vs {}",
+                    b.sd_ppm,
+                    a.sd_ppm * 1.62
+                );
+            }
+        }
+    }
 }

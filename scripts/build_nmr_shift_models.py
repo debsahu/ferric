@@ -30,6 +30,12 @@ Provenance & Literature Citations:
   Nix, D. A. & Weigend, A. S. (1994). IEEE ICNN; Lakshminarayanan, B., Pritzel, A. &
   Blundell, C. (2017). Simple and Scalable Predictive Uncertainty Estimation using Deep
   Ensembles. NeurIPS 2017.
+- Missing-flagged bulk solvent physics (eps_r, alpha, beta, pi*; zeroed when solvent_missing=1;
+  sample concentration, temperature, and trace water/acid are unmodelled):
+  Kamlet, M. J., Abboud, J.-L. M., Abraham, M. H. & Taft, R. W. (1983). J. Org. Chem. 48, 2877-2887;
+  Abraham, M. H. (1993). Chem. Soc. Rev. 22, 73-83;
+  Marcus, Y. (1993). Chem. Soc. Rev. 22, 409-416;
+  Reichardt, C. & Welton, T. (2011). Solvents and Solvent Effects in Organic Chemistry, 4th ed.
 """
 
 from __future__ import annotations
@@ -57,8 +63,12 @@ import torch.nn.functional as F
 NODE_FEAT_DIM = 44
 EDGE_FEAT_DIM = 14
 NODE_FEAT_DIM_V2 = 92
+HBOND_FEAT_DIM = 16
+NODE_FEAT_DIM_V2_HBOND = NODE_FEAT_DIM_V2 + HBOND_FEAT_DIM
 EDGE_FEAT_DIM_V2 = 18
 SOLVENT_DIM = 7
+SOLVENT_PHYS_DIM = 5
+SOLVENT_TOTAL_DIM_T25_1 = SOLVENT_DIM + SOLVENT_PHYS_DIM
 SIGMA_FLOOR = 1e-3
 LAYER_NORM_EPS = 1e-5
 
@@ -68,6 +78,7 @@ FERRIC_NMRGNN_VERSION_V2 = 2
 FLAG_WEIGHTS_TRAINED = 1
 V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD = 1
 V2_ENSEMBLE_FLAG_HAS_XH_HEAD = 2
+V2_ENSEMBLE_FLAG_HAS_SOLVENT_PHYSICS = 4
 
 FERRIC_SCAFFOLD_MAGIC = b"FERRSCAF"
 FERRIC_SCAFFOLD_VERSION = 1
@@ -430,6 +441,7 @@ class NmrGnnV2MemberModel(nn.Module):
         num_layers: int = 7,
         shared_dual_head: bool = True,
         has_xh_head: bool = True,
+        has_solvent_physics: bool = False,
         init_mu_bias: float = 0.0,
         init_mu_w_std: Optional[float] = None,
         init_sig_bias: float = 0.0,
@@ -443,14 +455,18 @@ class NmrGnnV2MemberModel(nn.Module):
         self.num_layers = num_layers
         self.shared_dual_head = shared_dual_head
         self.has_xh_head = has_xh_head
+        self.has_solvent_physics = has_solvent_physics
 
-        self.node_enc = nn.Linear(node_feat_dim + SOLVENT_DIM, hidden_dim)
+        s_dim = SOLVENT_TOTAL_DIM_T25_1 if has_solvent_physics else SOLVENT_DIM
+        xh_slice = (19 + HBOND_FEAT_DIM) if node_feat_dim == NODE_FEAT_DIM_V2_HBOND else 19
+
+        self.node_enc = nn.Linear(node_feat_dim + s_dim, hidden_dim)
         self.node_norm = nn.LayerNorm(hidden_dim, eps=LAYER_NORM_EPS)
         self.edge_init = nn.Linear(edge_feat_dim, edge_dim)
         self.edge_init_norm = nn.LayerNorm(edge_dim, eps=LAYER_NORM_EPS)
         self.layers = nn.ModuleList([EdgeGatedLayerV2Model(hidden_dim, edge_dim) for _ in range(num_layers)])
 
-        jk_dim = 3 * hidden_dim + SOLVENT_DIM
+        jk_dim = 3 * hidden_dim + s_dim
         self.head_fc1 = nn.Linear(jk_dim, hidden_dim)
         self.head_norm = nn.LayerNorm(hidden_dim, eps=LAYER_NORM_EPS)
         self.head_fc2 = nn.Linear(hidden_dim, 2)
@@ -465,7 +481,7 @@ class NmrGnnV2MemberModel(nn.Module):
             self.head_h1_fc2 = None
 
         if has_xh_head:
-            self.xh_fc1: Optional[nn.Linear] = nn.Linear(hidden_dim + 19 + SOLVENT_DIM, hidden_dim // 2)
+            self.xh_fc1: Optional[nn.Linear] = nn.Linear(hidden_dim + xh_slice + s_dim, hidden_dim // 2)
             self.xh_norm: Optional[nn.LayerNorm] = nn.LayerNorm(hidden_dim // 2, eps=LAYER_NORM_EPS)
             self.xh_fc2: Optional[nn.Linear] = nn.Linear(hidden_dim // 2, 2)
             with torch.no_grad():
@@ -526,7 +542,14 @@ class NmrGnnV2MemberModel(nn.Module):
         raw_sig = out[:, 1]
         if self.xh_fc1 is not None and (not self.shared_dual_head or head_type == "h1"):
             is_xh = (x_node[:, 0] < 0.5).to(out.dtype)
-            xh_feats = torch.cat([head_h, x_node[:, 44:63], node_solvent], dim=-1)
+            if self.node_feat_dim == NODE_FEAT_DIM_V2_HBOND:
+                xh_node = torch.cat(
+                    [x_node[:, 44:63], x_node[:, NODE_FEAT_DIM_V2:NODE_FEAT_DIM_V2_HBOND]],
+                    dim=-1,
+                )
+            else:
+                xh_node = x_node[:, 44:63]
+            xh_feats = torch.cat([head_h, xh_node, node_solvent], dim=-1)
             xh_h = F.silu(self.xh_norm(apply_linear(self.xh_fc1, xh_feats, qat)))  # type: ignore[arg-type]
             xh_delta = apply_linear(self.xh_fc2, xh_h, qat)  # type: ignore[arg-type]
             mu = mu + is_xh * xh_delta[:, 0]
@@ -997,6 +1020,8 @@ def _write_v2_ensemble(
         ens_flags |= V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD
     if m0.has_xh_head:
         ens_flags |= V2_ENSEMBLE_FLAG_HAS_XH_HEAD
+    if getattr(m0, "has_solvent_physics", False):
+        ens_flags |= V2_ENSEMBLE_FLAG_HAS_SOLVENT_PHYSICS
     buf.extend(struct.pack("<Bff", ens_flags, float(sigma_scale), float(sigma_scale_h1)))
     for m in members:
         _write_quant_linear(buf, m.node_enc)
@@ -1036,6 +1061,7 @@ def _read_v2_ensemble(buf: bytes, pos: int) -> Tuple[List[NmrGnnV2MemberModel], 
     pos += 9
     shared_dual_head = (ens_flags & V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD) != 0
     has_xh_head = (ens_flags & V2_ENSEMBLE_FLAG_HAS_XH_HEAD) != 0
+    has_solvent_physics = (ens_flags & V2_ENSEMBLE_FLAG_HAS_SOLVENT_PHYSICS) != 0
     members: List[NmrGnnV2MemberModel] = []
     for _ in range(n_members):
         m = NmrGnnV2MemberModel(
@@ -1046,6 +1072,7 @@ def _read_v2_ensemble(buf: bytes, pos: int) -> Tuple[List[NmrGnnV2MemberModel], 
             num_layers=num_layers,
             shared_dual_head=shared_dual_head,
             has_xh_head=has_xh_head,
+            has_solvent_physics=has_solvent_physics,
         )
         pos = _read_quant_linear_into(buf, pos, m.node_enc)
         pos = _read_layer_norm_into(buf, pos, m.node_norm)
@@ -1165,7 +1192,7 @@ def read_ferric_nmrgnn_v2(
 
 @dataclass
 class ExportedDataset:
-    x_node: np.ndarray        # [total_nodes, nf] float32 (44 for V1, 92 for V2)
+    x_node: np.ndarray        # [total_nodes, nf] float32 (44 for V1, 92 for V2, 108 for T25.1)
     edge_index: np.ndarray    # [total_edges, 2] int32
     edge_attr: np.ndarray     # [total_edges, ef] float32 (14 for V1, 18 for V2)
     records: List[Dict[str, Any]]
@@ -1176,6 +1203,22 @@ class ExportedDataset:
     rec_no: np.ndarray
     rec_eo: np.ndarray
     rec_solv: np.ndarray
+    rec_solv_vec: Optional[np.ndarray] = None  # [n_recs, 12] float32 ([onehot(7), phys(5)])
+
+
+def build_rec_solv_vec(records: Sequence[Dict[str, Any]], rec_solv: np.ndarray) -> np.ndarray:
+    """Build [N_recs, 12] solvent feature matrix `[onehot(7), solvent_missing, eps, alpha, beta, pi*]`."""
+    n = len(records)
+    out = np.zeros((n, SOLVENT_TOTAL_DIM_T25_1), dtype=np.float32)
+    for i, r in enumerate(records):
+        si = int(rec_solv[i])
+        out[i, si] = 1.0
+        sp = r.get("solvent_physics")
+        if isinstance(sp, list) and len(sp) == SOLVENT_PHYS_DIM:
+            out[i, SOLVENT_DIM:] = np.asarray(sp, dtype=np.float32)
+        else:
+            out[i, SOLVENT_DIM] = 1.0  # solvent_missing=1, continuous=0
+    return out
 
 
 def load_exported_dataset(features_dir: pathlib.Path) -> ExportedDataset:
@@ -1196,6 +1239,7 @@ def load_exported_dataset(features_dir: pathlib.Path) -> ExportedDataset:
     rec_no = np.array([r["node_offset"] for r in records], dtype=np.int64)
     rec_eo = np.array([r["edge_offset"] for r in records], dtype=np.int64)
     rec_solv = np.array([min(r["solvent_idx"], SOLVENT_DIM - 1) for r in records], dtype=np.int64)
+    rec_solv_vec = build_rec_solv_vec(records, rec_solv)
     return ExportedDataset(
         x_node=x_node,
         edge_index=edge_index,
@@ -1207,6 +1251,7 @@ def load_exported_dataset(features_dir: pathlib.Path) -> ExportedDataset:
         rec_no=rec_no,
         rec_eo=rec_eo,
         rec_solv=rec_solv,
+        rec_solv_vec=rec_solv_vec,
     )
 
 
@@ -1271,6 +1316,7 @@ def make_batches(
     batch_size: int = 128,
     shuffle: bool = False,
     rng: Optional[random.Random] = None,
+    use_solvent_physics: bool = False,
 ) -> List[Dict[str, torch.Tensor]]:
     """Collate graph batches cleanly using preallocated numpy buffers."""
     t_key = "c13_targets" if nucleus == "13C" else "h1_targets"
@@ -1281,7 +1327,9 @@ def make_batches(
 
     nf = ds.x_node.shape[1]
     ef = ds.edge_attr.shape[1]
+    s_dim = SOLVENT_TOTAL_DIM_T25_1 if use_solvent_physics else SOLVENT_DIM
     eye_solv = np.eye(SOLVENT_DIM, dtype=np.float32)
+    solv_table = ds.rec_solv_vec if (use_solvent_physics and ds.rec_solv_vec is not None) else None
     batches: List[Dict[str, torch.Tensor]] = []
     for start in range(0, len(valid_indices), batch_size):
         chunk = valid_indices[start : start + batch_size]
@@ -1289,7 +1337,7 @@ def make_batches(
         tot_e = int(ds.rec_e[chunk].sum())
 
         x_buf = np.empty((tot_n, nf), dtype=np.float32)
-        solv_buf = np.empty((tot_n, SOLVENT_DIM), dtype=np.float32)
+        solv_buf = np.empty((tot_n, s_dim), dtype=np.float32)
         src_buf = np.empty(tot_e, dtype=np.int64)
         dst_buf = np.empty(tot_e, dtype=np.int64)
         ea_buf = np.empty((tot_e, ef), dtype=np.float32)
@@ -1304,7 +1352,7 @@ def make_batches(
             no = int(ds.rec_no[ri])
             eo = int(ds.rec_eo[ri])
             x_buf[nb : nb + n] = ds.x_node[no : no + n]
-            solv_buf[nb : nb + n] = eye_solv[ds.rec_solv[ri]]
+            solv_buf[nb : nb + n] = solv_table[ri] if solv_table is not None else eye_solv[ds.rec_solv[ri]]
             if e > 0:
                 ei = ds.edge_index[eo : eo + e]
                 src_buf[eb : eb + e] = ei[:, 0] + nb
@@ -1354,8 +1402,8 @@ HOSE_FUSION_CONFIG: Dict[str, Any] = {
 
 
 def upgrade_dataset_to_v2(ds: ExportedDataset) -> ExportedDataset:
-    """Return a copy of `ds` with V2 [N, 92] and [E, 18] features (no-op if already V2)."""
-    if ds.x_node.shape[1] == NODE_FEAT_DIM_V2 and ds.edge_attr.shape[1] == EDGE_FEAT_DIM_V2:
+    """Return a copy of `ds` with V2 [N, 92] and [E, 18] features (no-op if already V2 or T25.1)."""
+    if ds.x_node.shape[1] in (NODE_FEAT_DIM_V2, NODE_FEAT_DIM_V2_HBOND) and ds.edge_attr.shape[1] == EDGE_FEAT_DIM_V2:
         return ds
     n_recs = len(ds.records)
     x2 = np.empty((len(ds.x_node), NODE_FEAT_DIM_V2), dtype=np.float32)
@@ -1383,6 +1431,7 @@ def upgrade_dataset_to_v2(ds: ExportedDataset) -> ExportedDataset:
         rec_no=ds.rec_no,
         rec_eo=ds.rec_eo,
         rec_solv=ds.rec_solv,
+        rec_solv_vec=ds.rec_solv_vec,
     )
 
 
@@ -1398,7 +1447,32 @@ def predict_v2_ensemble_on_records(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[Tuple[int, int]]]:
     """Run V2 ensemble forward pass matching Rust `NmrGnnBundle::forward_all_heavy_atoms`."""
     t_key = "c13_targets" if nucleus == "13C" else "h1_targets"
-    batches = make_batches(ds, rec_indices, nucleus, batch_size=batch_size, shuffle=False)
+    use_solv_phys = bool(getattr(members[0], "has_solvent_physics", False))
+    target_nf = int(members[0].node_feat_dim)
+    if ds.x_node.shape[1] > target_nf:
+        ds_eval = ExportedDataset(
+            x_node=np.ascontiguousarray(ds.x_node[:, :target_nf]),
+            edge_index=ds.edge_index,
+            edge_attr=ds.edge_attr,
+            records=ds.records,
+            meta=ds.meta,
+            rec_n=ds.rec_n,
+            rec_e=ds.rec_e,
+            rec_no=ds.rec_no,
+            rec_eo=ds.rec_eo,
+            rec_solv=ds.rec_solv,
+            rec_solv_vec=ds.rec_solv_vec,
+        )
+    else:
+        ds_eval = ds
+    batches = make_batches(
+        ds_eval,
+        rec_indices,
+        nucleus,
+        batch_size=batch_size,
+        shuffle=False,
+        use_solvent_physics=use_solv_phys,
+    )
     for m in members:
         m.to(device)
         m.eval()
@@ -1477,6 +1551,7 @@ def train_v2_shared_member(
     batch_size: int,
     seed: int,
     device: torch.device,
+    has_solvent_physics: bool = False,
 ) -> Tuple[NmrGnnV2MemberModel, float]:
     """Train one shared-trunk dual-head V2 Edge-Gated member (`e3c_shared_dual`)."""
     set_seed(seed)
@@ -1493,6 +1568,7 @@ def train_v2_shared_member(
         num_layers=num_layers,
         shared_dual_head=True,
         has_xh_head=True,
+        has_solvent_physics=has_solvent_physics,
         init_mu_bias=init_c,
         init_mu_w_std=2.5 / math.sqrt(hidden_dim),
         init_sig_bias=0.0,
@@ -1514,8 +1590,8 @@ def train_v2_shared_member(
         lr=lr,
     )
 
-    val_c = make_batches(ds, val_idx, "13C", batch_size=256, shuffle=False)
-    val_h = make_batches(ds, val_idx, "1H", batch_size=256, shuffle=False)
+    val_c = make_batches(ds, val_idx, "13C", batch_size=256, shuffle=False, use_solvent_physics=has_solvent_physics)
+    val_h = make_batches(ds, val_idx, "1H", batch_size=256, shuffle=False, use_solvent_physics=has_solvent_physics)
 
     def make_joint_batches(indices: Sequence[int], do_shuffle: bool, rng_obj: Optional[random.Random]) -> List[Dict[str, torch.Tensor]]:
         valid = [i for i in indices if len(ds.records[i]["c13_targets"]) > 0 or len(ds.records[i]["h1_targets"]) > 0]
@@ -1523,6 +1599,10 @@ def train_v2_shared_member(
             valid = list(valid)
             (rng_obj or random).shuffle(valid)
         eye_solv = np.eye(SOLVENT_DIM, dtype=np.float32)
+        solv_table = ds.rec_solv_vec if has_solvent_physics else None
+        if has_solvent_physics and solv_table is None:
+            solv_table = build_rec_solv_vec(ds.records, ds.rec_solv)
+        sdim = SOLVENT_TOTAL_DIM_T25_1 if has_solvent_physics else SOLVENT_DIM
         nf = ds.x_node.shape[1]
         ef = ds.edge_attr.shape[1]
         out_b: List[Dict[str, torch.Tensor]] = []
@@ -1531,7 +1611,7 @@ def train_v2_shared_member(
             tot_n = int(ds.rec_n[chunk].sum())
             tot_e = int(ds.rec_e[chunk].sum())
             x_buf = np.empty((tot_n, nf), dtype=np.float32)
-            solv_buf = np.empty((tot_n, SOLVENT_DIM), dtype=np.float32)
+            solv_buf = np.empty((tot_n, sdim), dtype=np.float32)
             src_buf = np.empty(tot_e, dtype=np.int64)
             dst_buf = np.empty(tot_e, dtype=np.int64)
             ea_buf = np.empty((tot_e, ef), dtype=np.float32)
@@ -1540,7 +1620,7 @@ def train_v2_shared_member(
             for ri in chunk:
                 n = int(ds.rec_n[ri]); e = int(ds.rec_e[ri]); no = int(ds.rec_no[ri]); eo = int(ds.rec_eo[ri])
                 x_buf[nb : nb + n] = ds.x_node[no : no + n]
-                solv_buf[nb : nb + n] = eye_solv[ds.rec_solv[ri]]
+                solv_buf[nb : nb + n] = solv_table[ri] if solv_table is not None else eye_solv[ds.rec_solv[ri]]
                 if e > 0:
                     ei = ds.edge_index[eo : eo + e]
                     src_buf[eb : eb + e] = ei[:, 0] + nb
@@ -2424,6 +2504,8 @@ def verify_pytorch_vs_rust_parity(
     if bundle_ver == FERRIC_NMRGNN_VERSION_V2:
         ds_eval = upgrade_dataset_to_v2(ds)
         meta_v2, shared_dual, c13_members, c13_scale, h1_members, h1_scale = read_ferric_nmrgnn_v2(bundle_path)
+        if ds_eval.rec_solv_vec is None:
+            ds_eval.rec_solv_vec = build_rec_solv_vec(ds_eval.records, ds_eval.rec_solv)
         sigma_scale_xh = float(meta_v2.get("sigma_scale_h1_xh", 1.0))
         cal_v1 = meta_v2.get("uncertainty_calibration")
         h1_eval_members = c13_members if shared_dual else h1_members  # type: ignore[assignment]
