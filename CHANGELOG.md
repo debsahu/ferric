@@ -4,11 +4,15 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
-## [0.19.1] - Unreleased
+## [0.19.1]: 2026-12-01
 
 ### Small-Molecule Kekule Invariance Fix (`T25.0`), Sealed Holdouts A/B, `M6` Student-t (`nu=5`) Dev Calibration & Dev HOSE-vs-GNN Selection (`T25.2a`)
 
-- **`T25.0` Conjugated Macrocycle, `Se+`/`Te+` & Kekule-Variable Bond Fix (`674ead79`, `08679eea`)**:
+- **Protein Backbone Non-Regression & Workspace Verification Gates (`ec0bfb9`)**:
+  - `cargo +1.100.0 fmt --all -- --check`, `clippy --workspace --all-targets -- -D warnings`, both `wasm32-unknown-unknown` targets (`nmr-core`, `nmr-gui`), `sync_v0190_docs_tables.py --check`, `check_docs_cli_flags.py --check` (`1,222` flags / `62` constants / `35` docs / `44` subcommands), `build_docs_manual.py --out target/manual --check` (`11` pages / `176` sections / `418` links), `verify_p17_preregistration.py --check` (`8/8`), `package_release.py --self-test` (`8/8`), and `125` workspace release test suites (`1,204 passed, 0 failed, 8 ignored`, `RUSTFLAGS="-D warnings"`) all pass with `0`-byte diff on `docs/specs/03-assignment.md` and `.github/workflows/docs.yml`.
+  - Ubiquitin 5-seed `--realistic`: `evo-graph` CPU `acc=98.4%, rec=90.8%, HC_prec=98.4% (310/315)`; `standard` CPU `acc=90.0%, rec=72.5%, HC_prec=97.1% (170/175)`; `standard` WebGPU Apple M5 Pro `acc=88.4%, rec=70.2%, HC_prec=95.8% (181/189)`.
+  - `CISD3` (`BMRB 51439`) 5-seed evaluation (`real-benchmark --split dev --seeds 5`): `evo-graph` CPU `acc=64.4%, rec=40.4%, HC_prec=100.0% (59/59)`; `standard` CPU `acc=62.5%, rec=39.2%, HC_prec=92.9% (52/56)`; `standard` WebGPU `acc=58.8%, rec=36.9%, HC_prec=96.6% (57/59)`.
+- **`T25.0` Conjugated Macrocycle, `Se+`/`Te+` & Kekule-Variable Bond Fix (`cc09cff`, `4493852`)**:
   - Fixed `Se+`/`Te+`/`[B-]`/cyclic `P(V)` pi contributions and `"te"` SMILES parsing, extended `MAX_AROM_CYCLE_LEN = 26` on the 2-edge-connected pi-subgraph `P` with canonical 2-round WL + `CycleSig` selection when `m_rings > 24` (`R3 P2-2`), and added exact Lovasz-Plummer / Edmonds alternating-cycle `find_kekule_variable_bonds` normalization across GNN (`0.5/0.5`), HOSE (`*`), and Additivity.
   - Corpus-wide formal-charge-preserving Kekule audit passes with `0` failing multi-Kekule molecules across `InChIKey-14` (`2,450` multi-Kekule), `Scaffold` (`2,738`), and `nmrshiftdb2withsignals.sd` (`24,787` / `43,021` unique eval) across all 4 modes (`max_13c_delta = 0.0`, `max_1h_delta = 0.0`, `max_sd_delta = 0.0`; `te_and_probe_details_audit` `0/21` diffs).
   - Feature re-export updated `162 / 44,279` records (`0` overlap across `42,409` verified `mol_id`s with `449` sealed holdouts); retrained `InChIKey-14`, `Scaffold`, and `r2_dev_oof` with frozen `v0.19.0` settings (`docs/benchmarks/v0191_t25_0_baseline.json`).

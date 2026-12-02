@@ -434,7 +434,7 @@ Manifests and baseline summaries for `v0.19.1` are recorded in [`docs/benchmarks
 
 ### 8.1 `T25.0` Conjugated Macrocycle, `Se+`/`Te+`, & Kekule-Variable Bond Fix
 
-1. **Root Perception Fixes (`crates/nmr-core/src/octet_mol/stereo.rs`, `graph.rs`, `smiles_inchi.rs`, `octet_analyt/{mod,nmr_gnn,nmr_predict}.rs`, commit `674ead79` cherry-picked from `528e7cf8`)**:
+1. **Root Perception Fixes (`crates/nmr-core/src/octet_mol/stereo.rs`, `graph.rs`, `smiles_inchi.rs`, `octet_analyt/{mod,nmr_gnn,nmr_predict}.rs`, commit `cc09cff` cherry-picked from `528e7cf8`)**:
    - **`Se+` / `Te+` / `[B-]` / Cyclic `P(V)` Valence & Huckel Aromaticity**: Added `(34, 1)`, `(52, 1)`, `(5, -1)`, and degree-4 cyclic `(15, 0)` `=P(X)2-` pi contributions and kekulization rules, lowercase `"te"` SMILES parsing, and `"Te"` exo-double heteroatom support.
    - **Conjugated Macrocycles & Bridged Annulenes (`R3 P2-2`)**: Extended `MAX_AROM_CYCLE_LEN = 26`, restricted cycle BFS to the 2-edge-connected pi-eligible subgraph `P` (preventing `sp3` bridges such as chlorins and methano[10]annulene from shortcutting perimeter aromatic cycles), and replaced index-order `.take(12)` when `m_rings > 24` with canonical 2-round Weisfeiler-Lehman coloring + `CycleSig` tie-group selection.
    - **Non-Huckel Kekule-Variable Bonds (`find_kekule_variable_bonds`)**: Exact Lovasz-Plummer / Edmonds (1965) blossom alternating-cycle detection marks edges in `G_match` whose `1/2` bond order varies across valid Kekule matchings without altering Huckel `4n+2` aromaticity. GNN node/edge features normalize variable edges (`0.5/0.5` bond-order split, `ez = None`, `hyb = sp2`, invariant biphenylene 4-ring links), HOSE encodes `*`, and Additivity averages across variable bond partners.
@@ -443,7 +443,7 @@ Manifests and baseline summaries for `v0.19.1` are recorded in [`docs/benchmarks
    - **`InChIKey-14`** (`4,278` records / `2,450` multi-Kekule): `0` failing (`0` `4f_or_source`, `0` `1e6_or_source`, `0` `exact_f64`, `max_13c_delta = 0.0`, `max_1h_delta = 0.0`, `max_sd_delta = 0.0`) across `ensemble`, `gnn`, `hose`, and `additivity`.
    - **`Scaffold`** (`4,319` records / `2,738` multi-Kekule): `0` failing (`0` `exact_f64`, `0.0` `13C`/`1H`/`sd` delta) across all 4 modes.
    - **`nmrshiftdb2withsignals.sd`** (`58,187` records / `43,021` unique eval / `24,787` multi-Kekule): `0` failing (`0` `exact_f64`, `0.0` `13C`/`1H`/`sd` delta) across all 4 modes, plus `0/21` diffs in `te_and_probe_details_audit` (`Se+`, `Te+`, `12`-/`16`-atom rings, bridged annulenes, macrocycles).
-3. **`T25.0` Retrained Baseline, Embedded Assets, Parity & Historical Deltas (`08679eea`)**:
+3. **`T25.0` Retrained Baseline, Embedded Assets, Parity & Historical Deltas (`4493852`)**:
    - Feature re-export changed `162 / 44,279` records (`158` unique `ik14`, `1,793` atom rows, `3,298` edge rows, `290` `13C` & `1,142` `1H` HOSE atoms) relative to Round-3; `0` overlap across all `42,409` verified `mol_id`s with the `449` sealed holdout keys (`docs/benchmarks/v0191_excluded_holdout_standard_ik14.txt`).
    - Retrained `InChIKey-14`, `Scaffold`, and 3-fold `r2_dev_oof` using identical frozen `v0.19.0` hyperparameters (`D=136, E=48, L=7, K=4, epochs=75, qat_frac=0.78, target_agg=median`).
    - **Shipped Embedded Assets (`4,686,320` B total = `4.686320 MB` <= `5.0 MB`)**:
