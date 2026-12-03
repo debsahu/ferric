@@ -2151,9 +2151,210 @@
     "disclosure": "Cloud Option A MISSES both original T25.3 preset magnitude gates (13C_all delta MAE -0.0207 ppm vs <= -0.030 ppm; 1H_novel_scaffold delta MAE -0.0052 ppm vs <= -0.015 ppm) and passes ONLY its Stage-4 conditional trigger (all 95% CIs exclude 0 in favor of Option A on 13C_all and 1H_XH, non-inferior on 1H_CH and Student-t nu=5 NLL). Adoption for v0.19.2 requires an explicit maintainer (M) decision.",
     "maintainer_adoption_decision": {
       "required": true,
-      "status": "PENDING_MAINTAINER_SIGN_OFF",
+      "status": "ADOPTED_AS_EXCEPTION_2026-12-03",
+      "is_gate_change": false,
+      "adopted_by": "Maintainer (M)",
+      "adopted_date_utc": "2026-12-03",
       "task_id": "T27.4",
-      "note": "Adopting Option A for v0.19.2 requires a recorded (M) maintainer exception/approval because it passes its conditional Stage-4 trigger but misses the original T25.3 magnitude gates (13C -0.0207 vs <= -0.030; novel-scaffold 1H -0.0052 vs <= -0.015)."
+      "integrated_main_commit": "5b62ff0",
+      "release_status": "Maintainer (M) adopted Cloud Option A for v0.19.2 on 2026-12-03 as a documented exception; integrated onto main at 5b62ff0; T27.4 remains unchecked pending final v0.19.2 version bump/tag.",
+      "note": "Documented maintainer adoption exception, NOT a gate change: both original T25.3 magnitude MISS verdicts remain unchanged (13C_all -0.0207 vs <= -0.030; 1H_novel_scaffold -0.0052 vs <= -0.015), while Option A passes its conditional Stage-4 trigger."
     }
-  }
+  },
+  "package_effect_disclosure": {
+    "id": "V192R1-P2-3",
+    "framing": "package_effect",
+    "summary": "Option A's 3-fold OOF dev improvement over the 92-d T25.0 baseline is a combined package effect comprising: (1) QM9-NMR 3-seed Stage-2 DFT pretraining, (2) 108-d T25.1 H-bond and solvent-aware features (+16 features over 92-d), and (3) cleaned/deduplicated T25.2b expansion + R2_DEV training data (35,816 spectra / 33,206 ik14). Isolated single-component causal attribution within Cloud Option A is not separated in the Stage-4 comparison."
+  },
+  "integrated_crates_1000_record_verification": {
+    "id": "V192R1-P2-4",
+    "verified_utc": "2026-12-03T20:44:49Z",
+    "integrated_git_head": "5b62ff0cfc4d7cf25b7c8b44c6997de01a9ef70e",
+    "ferric_cli_version_banner": "ferric 0.19.1 (ced6e55) - Rust + WebGPU (built prior to final doc/SVG commit with byte-identical embedded Option A assets)",
+    "embedded_assets_sha256": {
+      "nmr_gnn_v2.bin": "4a99c797f669c904ab6199a2d99b245daae253ba55c92ca0d2b84aa82583c4e6",
+      "nmr_hose_v2.onmr": "6891f705491d9395d02a429c07de59ab29450cc49969357fd36f623026d17e89",
+      "nmr_train_scaffolds_v2.bin": "03653dbe5074aef94638aea72afe238c647627cca9d1ba258cf2fdf253f62b3f"
+    },
+    "sample_cohort": {
+      "source": "R2_DEV Fold-0 single-spectrum records (0 overlap with 449 holdouts and 9,743 exclusions)",
+      "seed": 20260419,
+      "n_records": 1000,
+      "n_c13_targets": 8032,
+      "n_h1_targets": 2922,
+      "n_h1_ch": 2753,
+      "n_h1_xh": 169,
+      "mean_n_heavy": 17.386
+    },
+    "single_pass_integrated_gnn_parity": {
+      "n_records": 1000,
+      "max_abs_diff": {
+        "c_mu": 7.62939453125e-05,
+        "c_cal_sd": 7.360993473648492e-05,
+        "h_mu": 3.337860107421875e-06,
+        "h_cal_sd": 3.509074078977825e-06,
+        "overall": 7.62939453125e-05
+      },
+      "passes_1e4_parity": true,
+      "latency_delta_10_to_1000": {
+        "trials": [
+          {
+            "rep": 0,
+            "n_lo_preds": 10,
+            "t_lo_s": 0.338,
+            "n_hi_preds": 1000,
+            "t_hi_s": 8.7531,
+            "dual_pass_ms_per_mol": 8.5001,
+            "single_pass_ms_per_mol": 4.2501
+          },
+          {
+            "rep": 1,
+            "n_lo_preds": 10,
+            "t_lo_s": 0.3285,
+            "n_hi_preds": 1000,
+            "t_hi_s": 8.8408,
+            "dual_pass_ms_per_mol": 8.5982,
+            "single_pass_ms_per_mol": 4.2991
+          },
+          {
+            "rep": 2,
+            "n_lo_preds": 10,
+            "t_lo_s": 0.3361,
+            "n_hi_preds": 1000,
+            "t_hi_s": 8.9822,
+            "dual_pass_ms_per_mol": 8.7334,
+            "single_pass_ms_per_mol": 4.3667
+          }
+        ],
+        "median_single_pass_ms_per_mol": 4.2991,
+        "min_single_pass_ms_per_mol": 4.2501,
+        "passes_5ms_gate": true
+      }
+    },
+    "shipped_prediction_path_ferric_chem_eval": {
+      "note": "Native embedded assets (108-d M6 GNN + 35,816-dev ONMR v2 HOSE + 7,789-hash FERRSCAF v1 + Additivity fallback + symmetry averaging) via `ferric chem --eval`",
+      "cli_gnn_latency": {
+        "mode": "gnn",
+        "trials": [
+          {
+            "rep": 0,
+            "t_10_s": 0.1229,
+            "t_1000_s": 5.2985,
+            "delta_ms_per_mol_over_990": 5.2279,
+            "wall_ms_per_mol_over_1000": 5.2985,
+            "audit_line": "Audit:            sdf_records=1000, solvent_groups=1000, accepted_spectra=1174, parse_err=0, rejected_calculated=146, no_shifts=0"
+          },
+          {
+            "rep": 1,
+            "t_10_s": 0.1018,
+            "t_1000_s": 5.3655,
+            "delta_ms_per_mol_over_990": 5.3168,
+            "wall_ms_per_mol_over_1000": 5.3655,
+            "audit_line": "Audit:            sdf_records=1000, solvent_groups=1000, accepted_spectra=1174, parse_err=0, rejected_calculated=146, no_shifts=0"
+          },
+          {
+            "rep": 2,
+            "t_10_s": 0.1011,
+            "t_1000_s": 5.2791,
+            "delta_ms_per_mol_over_990": 5.2303,
+            "wall_ms_per_mol_over_1000": 5.2791,
+            "audit_line": "Audit:            sdf_records=1000, solvent_groups=1000, accepted_spectra=1174, parse_err=0, rejected_calculated=146, no_shifts=0"
+          }
+        ],
+        "median_delta_ms_per_mol": 5.2303,
+        "median_wall_ms_per_mol": 5.2985
+      },
+      "cli_ensemble_latency": {
+        "mode": "ensemble",
+        "trials": [
+          {
+            "rep": 0,
+            "t_10_s": 0.0991,
+            "t_1000_s": 5.2284,
+            "delta_ms_per_mol_over_990": 5.1812,
+            "wall_ms_per_mol_over_1000": 5.2284,
+            "audit_line": "Audit:            sdf_records=1000, solvent_groups=1000, accepted_spectra=1174, parse_err=0, rejected_calculated=146, no_shifts=0"
+          },
+          {
+            "rep": 1,
+            "t_10_s": 0.099,
+            "t_1000_s": 5.2089,
+            "delta_ms_per_mol_over_990": 5.1615,
+            "wall_ms_per_mol_over_1000": 5.2089,
+            "audit_line": "Audit:            sdf_records=1000, solvent_groups=1000, accepted_spectra=1174, parse_err=0, rejected_calculated=146, no_shifts=0"
+          },
+          {
+            "rep": 2,
+            "t_10_s": 0.0999,
+            "t_1000_s": 5.2034,
+            "delta_ms_per_mol_over_990": 5.155,
+            "wall_ms_per_mol_over_1000": 5.2034,
+            "audit_line": "Audit:            sdf_records=1000, solvent_groups=1000, accepted_spectra=1174, parse_err=0, rejected_calculated=146, no_shifts=0"
+          }
+        ],
+        "median_delta_ms_per_mol": 5.1615,
+        "median_wall_ms_per_mol": 5.2089
+      },
+      "cli_gnn_rounded_0_01_parity": {
+        "note": "ferric chem --eval rounds output shift_ppm to 0.01 ppm and averages across topologically symmetric atoms",
+        "covered_rows": 10954,
+        "exact_match_after_0_01_round_rows": 10943,
+        "symmetry_averaged_or_round_boundary_rows": 11,
+        "max_abs_diff_matched_0_01_rows": 0.0
+      },
+      "cli_ensemble_1000_summary": {
+        "total_rows": 10954,
+        "covered_rows": 10954,
+        "shift_sources": {
+          "gnn": 4109,
+          "ensemble": 6845
+        },
+        "c13_n": 8032,
+        "c13_mae": 0.5579,
+        "c13_cov_68_t5": 0.8271,
+        "c13_cov_95_t5": 0.9663,
+        "h1_n": 2922,
+        "h1_mae": 0.0808,
+        "h1_cov_68_t5": 0.8374,
+        "h1_cov_95_t5": 0.9699
+      }
+    }
+  },
+  "m6_nominal_coverage_disclosure": {
+    "id": "V192R1-P2-5",
+    "student_t_nu": 5.0,
+    "q68_t5": 1.1036682729560623,
+    "q95_t5": 2.570581835636314,
+    "oof_empirical_coverage": {
+      "13C_all": {
+        "n": 282363,
+        "cov_1sigma": 0.6653881705464243,
+        "cov_2sigma": 0.8834620683304824,
+        "cov_68_nominal": 0.7034597309137529,
+        "cov_95_nominal": 0.9294702209567117,
+        "ci95_cov_95_nominal": [
+          0.9280196506795227,
+          0.9308554654969985
+        ]
+      },
+      "1H_all": {
+        "n": 97462,
+        "cov_1sigma": 0.6732983111366482,
+        "cov_2sigma": 0.8826106585130615,
+        "cov_68_nominal": 0.70988693029078,
+        "cov_95_nominal": 0.9244628675791591,
+        "ci95_cov_95_nominal": [
+          0.9219022076943346,
+          0.9269440521831622
+        ]
+      },
+      "combined_weighted": {
+        "n": 379825,
+        "cov_68_nominal": 0.7051089317448825,
+        "cov_95_nominal": 0.9281853485157638
+      }
+    },
+    "disclosure": "At nominal 95% (Student-t nu=5, q=2.5706), M6 achieves 92.95% on 13C (0.9295, reported as 92.9%) and 92.45% on 1H (0.9245) across 3-fold OOF (combined 92.82%), slightly under-covering 95% by 2.05-2.55 percentage points even while meeting M1b's 2-sigma check (88.35% 13C, 88.26% 1H vs [86%, 93%]) and nominal 68% (70.35% 13C, 70.99% 1H)."
+  },
+  "r2_updated_utc": "2026-12-03T20:49:01Z"
 }

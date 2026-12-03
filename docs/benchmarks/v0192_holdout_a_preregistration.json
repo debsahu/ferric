@@ -1,12 +1,12 @@
 {
-  "schema": "ferric_v0192_holdout_a_preregistration_v1",
+  "schema": "ferric_v0192_holdout_a_preregistration_v2",
   "created_utc": "2026-12-03T20:00:55Z",
   "task": "T27.3",
-  "unsealed": false,
-  "holdout_a_scored": false,
+  "unsealed": true,
+  "holdout_a_scored": true,
   "holdout_b_untouched": true,
   "max_attempts": 1,
-  "attempts_used": 0,
+  "attempts_used": 1,
   "record_of_truth": "cloud_gpu_outputs_2_v0192_option_a",
   "sealed_cohort": {
     "name": "holdout_a_v0192",
@@ -192,9 +192,11 @@
     }
   },
   "pre_unseal_prerequisites": [
-    "Maintainer (M) sign-off under T27.1/T27.4 acknowledging Option A MISSES original T25.3 magnitude gates (-0.0207 vs <= -0.030 13C; -0.0052 vs <= -0.015 novel-scaffold 1H) and passes only its conditional Stage-4 trigger.",
-    "Integrate 108-d +hbond_only featurizer (already verified on branch swarm-t25-1-solvent-hbond-a7c64622) plus option_a_cloud_v0192_calibrated.bin, option_a_cloud_hose_v2.onmr, and option_a_cloud_train_scaffolds_v2.bin into the release binary (or add explicit --scaffold-table CLI override) BEFORE unsealing Holdout A, so `ferric chem --eval` evaluates the true 35,816-dev scaffold hash table rather than v0.19.1's 8,549-hash embedded table.",
-    "Verify SHA-256 of holdout_a_v0192.sdf, holdout_a_v0192.jsonl, v0.19.2 candidate assets, and comparator binary immediately before single-shot execution."
+    "Record Maintainer (M) Option A adoption exception (done 2026-12-03; not a gate change).",
+    "Integrate 108-d +hbond_only featurizer and Cloud Option A assets into main crates/ (done at 5b62ff0).",
+    "If confirmatory Holdout A scoring of Cloud Option A (4a99c797...) is later requested, fix the scaffold-table key matching bug (Murcko SMILES vs SCAFFOLD_<16hex> hash) first; results remain confirmatory only (attempts_used=1).",
+    "Keep Holdout B strictly sealed and untouched.",
+    "Build fresh post-2024 open Holdout C under T25.2a rules for true zero-exposure prospective evaluation."
   ],
   "analysis_plan": {
     "modes": [
@@ -229,11 +231,34 @@
   },
   "preregistered_gates": {
     "ship_non_inferiority": {
-      "13C_all_delta_mae_ci95_hi_le": 0.03,
-      "1H_CH_delta_mae_ci95_hi_le": 0.005,
-      "13C_all_delta_st5_nll_ci95_hi_le": 0.03,
-      "1H_all_delta_st5_nll_ci95_hi_le": 0.03,
-      "note": "Primary acceptance gate for promoting the Stage-4 candidate on unseen post-2024 data: zero regression beyond pre-registered non-inferiority margins across 13C, 1H C-H, and Student-t5 NLL."
+      "confirmatory_only_notice": "Holdout A was viewed once on 2026-12-03T10:45:19Z by sibling local model 92b0b91d...; confirmatory results on Holdout A cannot substitute for a fresh unviewed benchmark (see fresh_holdout_c_proposal).",
+      "mae_ci95_hi_thresholds_by_stratum": {
+        "13C_all_delta_mae_ci95_hi_le": 0.03,
+        "13C_seen_scaffold_delta_mae_ci95_hi_le": 0.03,
+        "13C_novel_scaffold_delta_mae_ci95_hi_le": 0.03,
+        "1H_all_delta_mae_ci95_hi_le": 0.005,
+        "1H_CH_delta_mae_ci95_hi_le": 0.005,
+        "1H_XH_delta_mae_ci95_hi_le": 0.05,
+        "1H_seen_scaffold_delta_mae_ci95_hi_le": 0.005,
+        "1H_novel_scaffold_delta_mae_ci95_hi_le": 0.005
+      },
+      "st5_nll_ci95_hi_thresholds_by_stratum": {
+        "13C_all_delta_st5_nll_ci95_hi_le": 0.03,
+        "13C_seen_scaffold_delta_st5_nll_ci95_hi_le": 0.03,
+        "13C_novel_scaffold_delta_st5_nll_ci95_hi_le": 0.03,
+        "1H_all_delta_st5_nll_ci95_hi_le": 0.03,
+        "1H_CH_delta_st5_nll_ci95_hi_le": 0.03,
+        "1H_XH_delta_st5_nll_ci95_hi_le": 0.05,
+        "1H_seen_scaffold_delta_st5_nll_ci95_hi_le": 0.03,
+        "1H_novel_scaffold_delta_st5_nll_ci95_hi_le": 0.03
+      },
+      "margin_justification": {
+        "13C_0.030_ppm": "Approx. 1.7% of typical unseen-scaffold 13C MAE (~1.7-1.8 ppm in Spec 22) and well inside 0.1 ppm experimental peak-list precision; matches T25.3 improvement magnitude on an equal-or-better non-inferiority scale.",
+        "1H_all_CH_seen_novel_0.005_ppm": "Half of typical 0.01 ppm 1H peak-reporting granularity (~3% of ~0.16 ppm Spec 22 target MAE), protecting against subtle seen- or novel-scaffold 1H degradation.",
+        "1H_XH_0.050_ppm": "Wider margin reflecting ~1.0 ppm labile X-H baseline dispersion and small exchangeable-proton sample sizes (n < 100).",
+        "st5_nll_0.030_and_0.050_nats": "Strict non-inferiority bound on calibrated Student-t nu=5 log-score matching M1b/M6 nuisance-tolerance tolerances without permitting tail-risk blowup."
+      },
+      "prior_sibling_check_note": "Margins were set strictly from Spec 22 resolution and prior calibration specs without tuning to the viewed sibling run; notably, the viewed sibling run (1H_seen_scaffold delta MAE +0.0082 [+0.0032, +0.0135], NLL +0.0998 [+0.0691, +0.1315]) exceeds both the +/-0.005 ppm and +/-0.030 NLL gates."
     },
     "directional_superiority_checks": {
       "13C_all_delta_mae_lt": 0.0,
@@ -261,5 +286,566 @@
       ]
     }
   },
-  "governance_provenance_note": "Cloud Option A (uncal sha256 858f0f54..., cal sha256 4a99c797..., trained on cloud 35,816 dev spectra / 33,206 ik14) is strictly UNSCORED on Holdout A (attempts_used=0, unsealed=false). For complete governance candor under T27.2/T27.3, an earlier pre-reconciliation local Apple MPS reproduction bundle (92b0b91d...) was evaluated once against Holdout A before ~/Downloads/outputs-2/ arrived; zero labels or metrics from that local run are included or used anywhere in T27.1-T27.6 or in this preregistration."
+  "governance_provenance_note": "Updated under V192R1-P1-1: Holdout A status is 'viewed once (sibling model); confirmatory only' (attempts_used=1 from the 2026-12-03T10:45:19Z local MPS 92b0b91d... evaluation). Cloud Option A (4a99c797...) has NOT been scored against Holdout A in R2, and Holdout B remains strictly sealed and untouched.",
+  "r2_updated_utc": "2026-12-03T20:49:01Z",
+  "holdout_a_status": "viewed once (sibling model); confirmatory only",
+  "holdout_a_scored_cloud_option_a": false,
+  "holdout_a_scored_sibling_local_mps": true,
+  "attempts_used_detail": "1 (sibling local MPS Option A bundle 92b0b91da0b574c3... evaluated 2026-12-03T10:45:19Z against Holdout A; Cloud Option A 4a99c797f669c904... remains unscored on Holdout A and Holdout B remains strictly untouched).",
+  "prior_sibling_exposure_disclosure": {
+    "id": "V192R1-P1-1",
+    "evaluated_utc": "2026-12-03T10:45:19Z",
+    "freeze_created_utc": "2026-12-03T10:41:35Z",
+    "freeze_manifest_sha256": "c133a98a88aed3436f0947de2efe0b4c7b7dc0290122c946c82d25a55053dd3c",
+    "holdout_a_status": "viewed once (sibling model); confirmatory only",
+    "holdout_b_untouched": true,
+    "timings_sec": {
+      "v0191_gnn_sec": 3.082,
+      "option_a_gnn_sec": 3.092,
+      "v0191_ensemble_sec": 3.107,
+      "option_a_ensemble_sec": 3.169
+    },
+    "sibling_assets": {
+      "option_a_prod_v0192_calibrated_bin_sha256": "92b0b91da0b574c335881b5f446ffdc50af0a4b2a67a9e6f0a29cf47acda7fa6",
+      "option_a_hose_v2_onmr_sha256": "3b6eef3867f4ab821ce3862bc73012e3f617215a2bd3ace0933cfb1fbd2693f6",
+      "option_a_train_scaffolds_v2_bin_sha256": "03653dbe5074aef94638aea72afe238c647627cca9d1ba258cf2fdf253f62b3f",
+      "option_a_worktree_ferric_sha256": "46cc0f3d21b7e7d6242fbbb118b9592351fb46e643de933c82c6323d3b7293e4",
+      "v0191_comparator_ferric_sha256": "b048d3081a0d5cfa259d81086db02d6696b86f88d2bfd2abc752b8ee36f30ef5"
+    },
+    "script_bug_note": "eval_holdout_a_single_shot.py compared raw RDKit murcko_scaffold SMILES against hashed SCAFFOLD_<16hex> keys, placing only the 92 ACYCLIC molecules into seen_scaffold and routing 12 cyclic overlapping scaffolds into novel_scaffold.",
+    "highlighted_regression": {
+      "stratum": "1H_seen_scaffold",
+      "n_molecules": 92,
+      "n_targets": 838,
+      "ensemble_delta_mae": {
+        "point": 0.008219809069212457,
+        "ci95_lo": 0.0031853988599828574,
+        "ci95_hi": 0.013540819586558237,
+        "boot_win_frac": 0.0005
+      },
+      "ensemble_delta_st5_nll": {
+        "point": 0.0998007341999323,
+        "ci95_lo": 0.06906937631579674,
+        "ci95_hi": 0.13153692774940035,
+        "boot_win_frac": 0.0
+      },
+      "gnn_delta_mae": {
+        "point": 0.008899761336515544,
+        "ci95_lo": 0.0037666204865765187,
+        "ci95_hi": 0.014204914877074083,
+        "boot_win_frac": 0.0005
+      },
+      "gnn_delta_st5_nll": {
+        "point": 0.09183839265079896,
+        "ci95_lo": 0.06116587563068765,
+        "ci95_hi": 0.1220518610497088,
+        "boot_win_frac": 0.0
+      },
+      "note": "Both ensemble and GNN regressed on 1H_seen_scaffold in the 10:45:19Z sibling run; if replicated on the confirmatory Holdout A run, this violates the +/-0.005 ppm 1H_seen_scaffold gate."
+    },
+    "paired_vs_v0191_shipped_all_strata": {
+      "ensemble": {
+        "_coverage": {
+          "total_rows": 8080,
+          "covered_rows": 7403,
+          "uncovered_rows": 677,
+          "coverage_exact_match": true
+        },
+        "strata": {
+          "13C_all": {
+            "n_molecules": 223,
+            "n": 4362,
+            "option_a_mae": 1.3270546767537827,
+            "v0191_mae": 1.4124601788170568,
+            "delta_mae": {
+              "point": -0.08540550206327402,
+              "ci95_lo": -0.13453439444811466,
+              "ci95_hi": -0.04334436771026442,
+              "boot_win_frac": 1.0
+            },
+            "delta_rmse": {
+              "point": -0.5654282889308586,
+              "ci95_lo": -0.8698423537114539,
+              "ci95_hi": -0.2961459766474056,
+              "boot_win_frac": 1.0
+            },
+            "delta_st5_nll": {
+              "point": 0.01527951818159523,
+              "ci95_lo": -0.0007248045890298325,
+              "ci95_hi": 0.030668854780130057,
+              "boot_win_frac": 0.032
+            },
+            "option_a_cov_68_t5": 0.7847317744154058,
+            "option_a_cov_95_t5": 0.9564419990829894,
+            "v0191_cov_68_t5": 0.7650160476845483,
+            "v0191_cov_95_t5": 0.9662998624484181
+          },
+          "13C_seen_scaffold": {
+            "n_molecules": 92,
+            "n": 1292,
+            "option_a_mae": 0.9927763157894738,
+            "v0191_mae": 1.2167959752321984,
+            "delta_mae": {
+              "point": -0.22401965944272462,
+              "ci95_lo": -0.33944211836771654,
+              "ci95_hi": -0.12004585419771269,
+              "boot_win_frac": 1.0
+            },
+            "delta_rmse": {
+              "point": -1.734938114038375,
+              "ci95_lo": -2.2443862965599473,
+              "ci95_hi": -1.1557547097962122,
+              "boot_win_frac": 1.0
+            },
+            "delta_st5_nll": {
+              "point": 0.039206060001523824,
+              "ci95_lo": 0.020328542189312113,
+              "ci95_hi": 0.05735924101862873,
+              "boot_win_frac": 0.0
+            },
+            "option_a_cov_68_t5": 0.8854489164086687,
+            "option_a_cov_95_t5": 0.9852941176470589,
+            "v0191_cov_68_t5": 0.8320433436532507,
+            "v0191_cov_95_t5": 0.9922600619195047
+          },
+          "13C_novel_scaffold": {
+            "n_molecules": 131,
+            "n": 3070,
+            "option_a_mae": 1.4677346905537458,
+            "v0191_mae": 1.4948048534201959,
+            "delta_mae": {
+              "point": -0.02707016286645003,
+              "ci95_lo": -0.06512174144297951,
+              "ci95_hi": 0.010090997938902974,
+              "boot_win_frac": 0.9275
+            },
+            "delta_rmse": {
+              "point": -0.0631151177444762,
+              "ci95_lo": -0.2243032000253748,
+              "ci95_hi": 0.055567260392537815,
+              "boot_win_frac": 0.813
+            },
+            "delta_st5_nll": {
+              "point": 0.005210107096466299,
+              "ci95_lo": -0.016760819630374457,
+              "ci95_hi": 0.02652106756571971,
+              "boot_win_frac": 0.3235
+            },
+            "option_a_cov_68_t5": 0.7423452768729641,
+            "option_a_cov_95_t5": 0.9442996742671009,
+            "v0191_cov_68_t5": 0.7368078175895766,
+            "v0191_cov_95_t5": 0.9553745928338763
+          },
+          "1H_all": {
+            "n_molecules": 223,
+            "n": 3041,
+            "option_a_mae": 0.14760475172640578,
+            "v0191_mae": 0.14784385070700426,
+            "delta_mae": {
+              "point": -0.00023909898059848445,
+              "ci95_lo": -0.004128636776088589,
+              "ci95_hi": 0.0036243142810134777,
+              "boot_win_frac": 0.54
+            },
+            "delta_rmse": {
+              "point": -0.006866098305052137,
+              "ci95_lo": -0.019959649677746667,
+              "ci95_hi": 0.004434990710099535,
+              "boot_win_frac": 0.8695
+            },
+            "delta_st5_nll": {
+              "point": -0.027829454420551236,
+              "ci95_lo": -0.07398449710828411,
+              "ci95_hi": 0.015940930478899756,
+              "boot_win_frac": 0.8785
+            },
+            "option_a_cov_68_t5": 0.7339690891154226,
+            "option_a_cov_95_t5": 0.9362051956593226,
+            "v0191_cov_68_t5": 0.708648470897731,
+            "v0191_cov_95_t5": 0.9240381453469253
+          },
+          "1H_CH": {
+            "n_molecules": 223,
+            "n": 3007,
+            "option_a_mae": 0.13992219820419022,
+            "v0191_mae": 0.13879718989025605,
+            "delta_mae": {
+              "point": 0.0011250083139341671,
+              "ci95_lo": -0.0021211801130682885,
+              "ci95_hi": 0.004343106865265352,
+              "boot_win_frac": 0.2455
+            },
+            "delta_rmse": {
+              "point": 0.00016096428504164262,
+              "ci95_lo": -0.004324195321292379,
+              "ci95_hi": 0.004772727273901167,
+              "boot_win_frac": 0.4785
+            },
+            "delta_st5_nll": {
+              "point": -0.02443926308680644,
+              "ci95_lo": -0.07098473174872766,
+              "ci95_hi": 0.020110998212020354,
+              "boot_win_frac": 0.8415
+            },
+            "option_a_cov_68_t5": 0.7326238776188893,
+            "option_a_cov_95_t5": 0.9358164283338876,
+            "v0191_cov_68_t5": 0.7090123046225474,
+            "v0191_cov_95_t5": 0.9248420352510808
+          },
+          "1H_XH": {
+            "n_molecules": 20,
+            "n": 34,
+            "option_a_mae": 0.8270588235294116,
+            "v0191_mae": 0.9479411764705884,
+            "delta_mae": {
+              "point": -0.12088235294117677,
+              "ci95_lo": -0.33485235732009927,
+              "ci95_hi": 0.05135544635544627,
+              "boot_win_frac": 0.91
+            },
+            "delta_rmse": {
+              "point": -0.13492597381047866,
+              "ci95_lo": -0.4032546304029429,
+              "ci95_hi": 0.06766936407300464,
+              "boot_win_frac": 0.878
+            },
+            "delta_st5_nll": {
+              "point": -0.32766196443732687,
+              "ci95_lo": -0.656145873163044,
+              "ci95_hi": -0.0326291097721691,
+              "boot_win_frac": 0.99
+            },
+            "option_a_cov_68_t5": 0.8529411764705882,
+            "option_a_cov_95_t5": 0.9705882352941176,
+            "v0191_cov_68_t5": 0.6764705882352942,
+            "v0191_cov_95_t5": 0.8529411764705882
+          },
+          "1H_seen_scaffold": {
+            "n_molecules": 92,
+            "n": 838,
+            "option_a_mae": 0.06952237470167068,
+            "v0191_mae": 0.06130256563245822,
+            "delta_mae": {
+              "point": 0.008219809069212457,
+              "ci95_lo": 0.0031853988599828574,
+              "ci95_hi": 0.013540819586558237,
+              "boot_win_frac": 0.0005
+            },
+            "delta_rmse": {
+              "point": 0.014243455642683714,
+              "ci95_lo": 0.00571257868824324,
+              "ci95_hi": 0.022877985163476177,
+              "boot_win_frac": 0.0
+            },
+            "delta_st5_nll": {
+              "point": 0.0998007341999323,
+              "ci95_lo": 0.06906937631579674,
+              "ci95_hi": 0.13153692774940035,
+              "boot_win_frac": 0.0
+            },
+            "option_a_cov_68_t5": 0.8090692124105012,
+            "option_a_cov_95_t5": 0.9677804295942721,
+            "v0191_cov_68_t5": 0.8317422434367542,
+            "v0191_cov_95_t5": 0.9725536992840096
+          },
+          "1H_novel_scaffold": {
+            "n_molecules": 131,
+            "n": 2203,
+            "option_a_mae": 0.1773065365410803,
+            "v0191_mae": 0.18076332274171583,
+            "delta_mae": {
+              "point": -0.0034567862006355254,
+              "ci95_lo": -0.008581022655568227,
+              "ci95_hi": 0.0016270450436702386,
+              "boot_win_frac": 0.91
+            },
+            "delta_rmse": {
+              "point": -0.009666817573611652,
+              "ci95_lo": -0.025698994089672272,
+              "ci95_hi": 0.004207673147902649,
+              "boot_win_frac": 0.9
+            },
+            "delta_st5_nll": {
+              "point": -0.07637874995571453,
+              "ci95_lo": -0.12613946681814198,
+              "ci95_hi": -0.022808607313357248,
+              "boot_win_frac": 0.9975
+            },
+            "option_a_cov_68_t5": 0.7054017249205629,
+            "option_a_cov_95_t5": 0.9241942805265547,
+            "v0191_cov_68_t5": 0.6618247843849296,
+            "v0191_cov_95_t5": 0.905583295506128
+          }
+        }
+      },
+      "gnn": {
+        "_coverage": {
+          "total_rows": 8080,
+          "covered_rows": 7403,
+          "uncovered_rows": 677,
+          "coverage_exact_match": true
+        },
+        "strata": {
+          "13C_all": {
+            "n_molecules": 223,
+            "n": 4362,
+            "option_a_mae": 1.3479788858321873,
+            "v0191_mae": 1.3980217102246673,
+            "delta_mae": {
+              "point": -0.05004282439247998,
+              "ci95_lo": -0.10287138914173695,
+              "ci95_hi": 0.0005973931548299603,
+              "boot_win_frac": 0.973
+            },
+            "delta_rmse": {
+              "point": -0.40655373670880923,
+              "ci95_lo": -0.7518560853355721,
+              "ci95_hi": -0.09545435805384317,
+              "boot_win_frac": 0.996
+            },
+            "delta_st5_nll": {
+              "point": 0.01618821195524167,
+              "ci95_lo": 0.0006961837169403074,
+              "ci95_hi": 0.03202691523207387,
+              "boot_win_frac": 0.018
+            },
+            "option_a_cov_68_t5": 0.7881705639614855,
+            "option_a_cov_95_t5": 0.9559834938101788,
+            "v0191_cov_68_t5": 0.7659330582301697,
+            "v0191_cov_95_t5": 0.9669876203576341
+          },
+          "13C_seen_scaffold": {
+            "n_molecules": 92,
+            "n": 1292,
+            "option_a_mae": 0.9258320433436535,
+            "v0191_mae": 1.1497934984520122,
+            "delta_mae": {
+              "point": -0.22396145510835863,
+              "ci95_lo": -0.3419592964629673,
+              "ci95_hi": -0.11704147622065246,
+              "boot_win_frac": 1.0
+            },
+            "delta_rmse": {
+              "point": -1.7634802025817047,
+              "ci95_lo": -2.2700739958531106,
+              "ci95_hi": -1.1842038186672064,
+              "boot_win_frac": 1.0
+            },
+            "delta_st5_nll": {
+              "point": 0.028978714502393643,
+              "ci95_lo": 0.011713273080103883,
+              "ci95_hi": 0.045915979161179794,
+              "boot_win_frac": 0.0005
+            },
+            "option_a_cov_68_t5": 0.8746130030959752,
+            "option_a_cov_95_t5": 0.9860681114551083,
+            "v0191_cov_68_t5": 0.8181114551083591,
+            "v0191_cov_95_t5": 0.9922600619195047
+          },
+          "13C_novel_scaffold": {
+            "n_molecules": 131,
+            "n": 3070,
+            "option_a_mae": 1.5256380781758956,
+            "v0191_mae": 1.5024877850162863,
+            "delta_mae": {
+              "point": 0.02315029315960926,
+              "ci95_lo": -0.03025261059366145,
+              "ci95_hi": 0.08270586848872599,
+              "boot_win_frac": 0.214
+            },
+            "delta_rmse": {
+              "point": 0.13010640560800013,
+              "ci95_lo": -0.11400913886256604,
+              "ci95_hi": 0.41051867175436885,
+              "boot_win_frac": 0.178
+            },
+            "delta_st5_nll": {
+              "point": 0.010805368538004068,
+              "ci95_lo": -0.011047815547845933,
+              "ci95_hi": 0.03251923115582979,
+              "boot_win_frac": 0.17
+            },
+            "option_a_cov_68_t5": 0.7517915309446254,
+            "option_a_cov_95_t5": 0.9433224755700326,
+            "v0191_cov_68_t5": 0.7439739413680782,
+            "v0191_cov_95_t5": 0.9563517915309446
+          },
+          "1H_all": {
+            "n_molecules": 223,
+            "n": 3041,
+            "option_a_mae": 0.14884000328839195,
+            "v0191_mae": 0.14950422558368956,
+            "delta_mae": {
+              "point": -0.0006642222952976118,
+              "ci95_lo": -0.004961540745873686,
+              "ci95_hi": 0.0033218745847634784,
+              "boot_win_frac": 0.6155
+            },
+            "delta_rmse": {
+              "point": -0.007722789433077137,
+              "ci95_lo": -0.022110076977047526,
+              "ci95_hi": 0.0047226593088907035,
+              "boot_win_frac": 0.875
+            },
+            "delta_st5_nll": {
+              "point": -0.016283924705380703,
+              "ci95_lo": -0.05329271487151511,
+              "ci95_hi": 0.019545776215659557,
+              "boot_win_frac": 0.804
+            },
+            "option_a_cov_68_t5": 0.7553436369615258,
+            "option_a_cov_95_t5": 0.9454126931930286,
+            "v0191_cov_68_t5": 0.7359421243012167,
+            "v0191_cov_95_t5": 0.9302860901019402
+          },
+          "1H_CH": {
+            "n_molecules": 223,
+            "n": 3007,
+            "option_a_mae": 0.1409319753907549,
+            "v0191_mae": 0.1399575490522115,
+            "delta_mae": {
+              "point": 0.0009744263385433882,
+              "ci95_lo": -0.002347680266944916,
+              "ci95_hi": 0.0043031350508895535,
+              "boot_win_frac": 0.2755
+            },
+            "delta_rmse": {
+              "point": 0.00045864283577301546,
+              "ci95_lo": -0.004301668949439236,
+              "ci95_hi": 0.005290168005851614,
+              "boot_win_frac": 0.4415
+            },
+            "delta_st5_nll": {
+              "point": -0.013295369638621213,
+              "ci95_lo": -0.05104633876771759,
+              "ci95_hi": 0.022730475186419546,
+              "boot_win_frac": 0.7565
+            },
+            "option_a_cov_68_t5": 0.7545726637845028,
+            "option_a_cov_95_t5": 0.9451280345859661,
+            "v0191_cov_68_t5": 0.7366145660126372,
+            "v0191_cov_95_t5": 0.9308280678417027
+          },
+          "1H_XH": {
+            "n_molecules": 20,
+            "n": 34,
+            "option_a_mae": 0.8482352941176469,
+            "v0191_mae": 0.9938235294117649,
+            "delta_mae": {
+              "point": -0.14558823529411802,
+              "ci95_lo": -0.4020101190476191,
+              "ci95_hi": 0.07268333333333322,
+              "boot_win_frac": 0.89
+            },
+            "delta_rmse": {
+              "point": -0.15816170835869814,
+              "ci95_lo": -0.446127625507265,
+              "ci95_hi": 0.0750962033114654,
+              "boot_win_frac": 0.889
+            },
+            "delta_st5_nll": {
+              "point": -0.2805952507567333,
+              "ci95_lo": -0.6006235575369318,
+              "ci95_hi": 0.020281363689179946,
+              "boot_win_frac": 0.9675
+            },
+            "option_a_cov_68_t5": 0.8235294117647058,
+            "option_a_cov_95_t5": 0.9705882352941176,
+            "v0191_cov_68_t5": 0.6764705882352942,
+            "v0191_cov_95_t5": 0.8823529411764706
+          },
+          "1H_seen_scaffold": {
+            "n_molecules": 92,
+            "n": 838,
+            "option_a_mae": 0.0699054295942721,
+            "v0191_mae": 0.06100566825775655,
+            "delta_mae": {
+              "point": 0.008899761336515544,
+              "ci95_lo": 0.0037666204865765187,
+              "ci95_hi": 0.014204914877074083,
+              "boot_win_frac": 0.0005
+            },
+            "delta_rmse": {
+              "point": 0.014680495375679281,
+              "ci95_lo": 0.0061235367229315225,
+              "ci95_hi": 0.023305617922818055,
+              "boot_win_frac": 0.0
+            },
+            "delta_st5_nll": {
+              "point": 0.09183839265079896,
+              "ci95_lo": 0.06116587563068765,
+              "ci95_hi": 0.1220518610497088,
+              "boot_win_frac": 0.0
+            },
+            "option_a_cov_68_t5": 0.8221957040572793,
+            "option_a_cov_95_t5": 0.9737470167064439,
+            "v0191_cov_68_t5": 0.8460620525059666,
+            "v0191_cov_95_t5": 0.9737470167064439
+          },
+          "1H_novel_scaffold": {
+            "n_molecules": 131,
+            "n": 2203,
+            "option_a_mae": 0.1788659555152065,
+            "v0191_mae": 0.1831682251475261,
+            "delta_mae": {
+              "point": -0.004302269632319583,
+              "ci95_lo": -0.009931711029846345,
+              "ci95_hi": 0.0012452428390987739,
+              "boot_win_frac": 0.943
+            },
+            "delta_rmse": {
+              "point": -0.010669528829922503,
+              "ci95_lo": -0.027810511171007253,
+              "ci95_hi": 0.004055858124751446,
+              "boot_win_frac": 0.9085
+            },
+            "delta_st5_nll": {
+              "point": -0.05741261374055012,
+              "ci95_lo": -0.09746827241930704,
+              "ci95_hi": -0.013127371174416915,
+              "boot_win_frac": 0.995
+            },
+            "option_a_cov_68_t5": 0.7299137539718565,
+            "option_a_cov_95_t5": 0.9346345891965502,
+            "v0191_cov_68_t5": 0.6940535633227417,
+            "v0191_cov_95_t5": 0.9137539718565593
+          }
+        }
+      }
+    }
+  },
+  "fresh_holdout_c_proposal": {
+    "purpose": "Fresh prospective zero-exposure post-2024 open experimental benchmark replacing Holdout A's single-attempt status while leaving Holdout B strictly untouched.",
+    "construction_standard": "Identical to T25.2a (docs/benchmarks/v0191_sealed_holdouts_manifest.json)",
+    "holdout_b_status": "UNTOUCHED_SEALED",
+    "target_counts": {
+      "min_unique_ik14": 200,
+      "target_unique_ik14": 250,
+      "required_nuclei_per_molecule": "Experimental 13C and 1H chemical shifts recorded",
+      "min_cyclic_scaffolds": 60
+    },
+    "allowed_permissive_sources": [
+      "Post-2024 BMRB small-molecule entries (bmse/bmr, CC0-1.0 / public domain)",
+      "Post-2024 permissive CC-BY-4.0 open literature (e.g., Marine Drugs, Natural Products & Bioprospecting, Beilstein J. Org. Chem., Scientific Reports)",
+      "Post-cutoff open experimental NMRShiftDB2 records (experimental only, zero calculated properties)",
+      "Post-2024 Zenodo open NMReDATA / SDF deposits with explicit CC-BY-4.0 or CC0-1.0 license metadata"
+    ],
+    "rejected_sources": [
+      "NP-MRD and any CC-BY-NC / non-commercial or unlicensed dataset",
+      "Commercial/academic closed NMR packages listed in AGENTS.md clean-room rules"
+    ],
+    "disjointness_invariants_zero_ik14_overlap": [
+      "Holdout A + Holdout B (449 excluded ik14)",
+      "all_exclusions_standard_ik14 (9,743 ik14)",
+      "R2_DEV training/dev set (33,206 ik14)",
+      "T25.2b open expansion datasets (bmrb_bmse, bmrb_bmr_small, nmredata_repos)",
+      "QM9-NMR pretraining dataset (~130k ik14)",
+      "NMRNet training split (24,578 ik14)"
+    ],
+    "seal_and_execution_protocol": [
+      "Generate holdout_c_v0193.sdf, holdout_c_v0193.jsonl, holdout_c_manifest.json, and appended exclusion ik14 list offline with SHA-256 checksums before any model evaluation.",
+      "Enforce canonical SCAFFOLD_<16hex> matching across seen_scaffold vs novel_scaffold in evaluation scripts.",
+      "Single preregistered attempt with all 8 strata MAE/NLL gates above applied prospectively before unsealing."
+    ]
+  }
 }

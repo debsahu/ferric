@@ -15892,6 +15892,536 @@
           "empirically_split_diastereotopic_ch2": null
         }
       }
+    },
+    "cohort3_paired_molecule_clustered_95ci": {
+      "cohort": "Cohort 3 (NMRShiftDB2 zero_leakage vs NMRNet, 4,785 1H targets, 572 unique ik14, 100% <= 64 heavy atoms)",
+      "option_a_ensemble_vs_nmrnet": {
+        "all_1h": {
+          "n_atoms": 4785,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.2004706039707419,
+          "nmrnet_mae": 0.2051510425950254,
+          "delta_mae_ferric_minus_nmrnet": -0.004680438624283497,
+          "ci_95_mol_clustered": [
+            -0.01298657937547212,
+            0.0034271927879122623
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.013775682410967719,
+            "ci_95": [
+              -0.026402764730467806,
+              -0.0014354086483530366
+            ],
+            "n_mols_improved": 306,
+            "n_mols_worsened": 266,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.534965034965035
+          }
+        },
+        "ch": {
+          "n_atoms": 4593,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.17157802961027652,
+          "nmrnet_mae": 0.17685612714724083,
+          "delta_mae_ferric_minus_nmrnet": -0.00527809753696433,
+          "ci_95_mol_clustered": [
+            -0.012055440485256499,
+            0.001881770432744304
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.014529985218085115,
+            "ci_95": [
+              -0.025554451300745025,
+              -0.0037126128486473643
+            ],
+            "n_mols_improved": 318,
+            "n_mols_worsened": 254,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.5559440559440559
+          }
+        },
+        "xh": {
+          "n_atoms": 192,
+          "n_mols_ik14": 153,
+          "ferric_mae": 0.8916351562500001,
+          "nmrnet_mae": 0.8820184730724968,
+          "delta_mae_ferric_minus_nmrnet": 0.009616683177503249,
+          "ci_95_mol_clustered": [
+            -0.11339878632040486,
+            0.14059488428683392
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": 0.06631196304055441,
+            "ci_95": [
+              -0.061137437322902215,
+              0.18879041742444314
+            ],
+            "n_mols_improved": 68,
+            "n_mols_worsened": 85,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.4444444444444444
+          }
+        },
+        "ik14_test_subset": {
+          "n_atoms": 2409,
+          "n_mols_ik14": 301,
+          "ferric_mae": 0.17442540473225407,
+          "nmrnet_mae": 0.19464627884139427,
+          "delta_mae_ferric_minus_nmrnet": -0.02022087410914024,
+          "ci_95_mol_clustered": [
+            -0.03178665366888678,
+            -0.009023618308705683
+          ],
+          "ci_95_crosses_zero": false,
+          "verdict": "ferric_better",
+          "mol_equal_weighted": {
+            "delta_mae": -0.028559940783658484,
+            "ci_95": [
+              -0.04718704743112144,
+              -0.01200792399656256
+            ],
+            "n_mols_improved": 180,
+            "n_mols_worsened": 121,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.5980066445182725
+          }
+        },
+        "scaffold_only_subset": {
+          "n_atoms": 2376,
+          "n_mols_ik14": 271,
+          "ferric_mae": 0.2268775420875421,
+          "nmrnet_mae": 0.21580170584523475,
+          "delta_mae_ferric_minus_nmrnet": 0.011075836242307362,
+          "ci_95_mol_clustered": [
+            -0.0003743358707502118,
+            0.023054800090447573
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": 0.002645209729917601,
+            "ci_95": [
+              -0.01693944963639643,
+              0.02083734400452723
+            ],
+            "n_mols_improved": 126,
+            "n_mols_worsened": 145,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.46494464944649444
+          }
+        }
+      },
+      "option_a_gnn_vs_nmrnet": {
+        "all_1h": {
+          "n_atoms": 4785,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.2017970407523511,
+          "nmrnet_mae": 0.2051510425950254,
+          "delta_mae_ferric_minus_nmrnet": -0.0033540018426743024,
+          "ci_95_mol_clustered": [
+            -0.011928216058282426,
+            0.00479836695953021
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.01347570143899925,
+            "ci_95": [
+              -0.02596544293285548,
+              -0.001240221437132281
+            ],
+            "n_mols_improved": 306,
+            "n_mols_worsened": 266,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.534965034965035
+          }
+        },
+        "ch": {
+          "n_atoms": 4593,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.17295991508817768,
+          "nmrnet_mae": 0.17685612714724083,
+          "delta_mae_ferric_minus_nmrnet": -0.0038962120590631754,
+          "ci_95_mol_clustered": [
+            -0.010795637989446648,
+            0.0031635165718735736
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.014203446655882414,
+            "ci_95": [
+              -0.02525823013837247,
+              -0.0034856568690263615
+            ],
+            "n_mols_improved": 314,
+            "n_mols_worsened": 258,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.548951048951049
+          }
+        },
+        "xh": {
+          "n_atoms": 192,
+          "n_mols_ik14": 153,
+          "ferric_mae": 0.8916351562500001,
+          "nmrnet_mae": 0.8820184730724968,
+          "delta_mae_ferric_minus_nmrnet": 0.009616683177503249,
+          "ci_95_mol_clustered": [
+            -0.11339878632040486,
+            0.14059488428683392
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": 0.06631196304055441,
+            "ci_95": [
+              -0.061137437322902215,
+              0.18879041742444314
+            ],
+            "n_mols_improved": 68,
+            "n_mols_worsened": 85,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.4444444444444444
+          }
+        },
+        "ik14_test_subset": {
+          "n_atoms": 2409,
+          "n_mols_ik14": 301,
+          "ferric_mae": 0.17596587795765878,
+          "nmrnet_mae": 0.19464627884139427,
+          "delta_mae_ferric_minus_nmrnet": -0.018680400883735508,
+          "ci_95_mol_clustered": [
+            -0.030276969104808416,
+            -0.007513368125194408
+          ],
+          "ci_95_crosses_zero": false,
+          "verdict": "ferric_better",
+          "mol_equal_weighted": {
+            "delta_mae": -0.028397891554339357,
+            "ci_95": [
+              -0.04713269000722435,
+              -0.011692309320649356
+            ],
+            "n_mols_improved": 180,
+            "n_mols_worsened": 121,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.5980066445182725
+          }
+        },
+        "scaffold_only_subset": {
+          "n_atoms": 2376,
+          "n_mols_ik14": 271,
+          "ferric_mae": 0.22798696969696972,
+          "nmrnet_mae": 0.21580170584523475,
+          "delta_mae_ferric_minus_nmrnet": 0.012185263851734978,
+          "ci_95_mol_clustered": [
+            0.0006530768030049017,
+            0.02417578857698031
+          ],
+          "ci_95_crosses_zero": false,
+          "verdict": "nmrnet_better",
+          "mol_equal_weighted": {
+            "delta_mae": 0.00309839164113865,
+            "ci_95": [
+              -0.01632896478851537,
+              0.020975192631679053
+            ],
+            "n_mols_improved": 126,
+            "n_mols_worsened": 145,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.46494464944649444
+          }
+        }
+      },
+      "v0190_combined_ensemble_vs_nmrnet": {
+        "all_1h": {
+          "n_atoms": 4785,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.20512379101358413,
+          "nmrnet_mae": 0.2051510425950254,
+          "delta_mae_ferric_minus_nmrnet": -2.7251581441288885e-05,
+          "ci_95_mol_clustered": [
+            -0.009020003717235084,
+            0.00894042904346806
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.008590747838598164,
+            "ci_95": [
+              -0.021972826557894693,
+              0.004442083343925771
+            ],
+            "n_mols_improved": 296,
+            "n_mols_worsened": 276,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.5174825174825175
+          }
+        },
+        "ch": {
+          "n_atoms": 4593,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.1746665338558676,
+          "nmrnet_mae": 0.17685612714724083,
+          "delta_mae_ferric_minus_nmrnet": -0.0021895932913732173,
+          "ci_95_mol_clustered": [
+            -0.009147916654629752,
+            0.0055031355396130055
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.00983831610010596,
+            "ci_95": [
+              -0.02125004537623428,
+              0.0016985760334890852
+            ],
+            "n_mols_improved": 311,
+            "n_mols_worsened": 261,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.5437062937062938
+          }
+        },
+        "xh": {
+          "n_atoms": 192,
+          "n_mols_ik14": 153,
+          "ferric_mae": 0.9337184895833334,
+          "nmrnet_mae": 0.8820184730724968,
+          "delta_mae_ferric_minus_nmrnet": 0.051700016510836534,
+          "ci_95_mol_clustered": [
+            -0.09018280907732452,
+            0.20679407473354125
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": 0.09731958831288554,
+            "ci_95": [
+              -0.03542343361482994,
+              0.24633288894868505
+            ],
+            "n_mols_improved": 70,
+            "n_mols_worsened": 83,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.45751633986928103
+          }
+        },
+        "ik14_test_subset": {
+          "n_atoms": 2409,
+          "n_mols_ik14": 301,
+          "ferric_mae": 0.17775022831050227,
+          "nmrnet_mae": 0.19464627884139427,
+          "delta_mae_ferric_minus_nmrnet": -0.016896050530892007,
+          "ci_95_mol_clustered": [
+            -0.028585477241141865,
+            -0.00531946524138983
+          ],
+          "ci_95_crosses_zero": false,
+          "verdict": "ferric_better",
+          "mol_equal_weighted": {
+            "delta_mae": -0.025739906035751853,
+            "ci_95": [
+              -0.04605034888978905,
+              -0.007852040875233866
+            ],
+            "n_mols_improved": 171,
+            "n_mols_worsened": 130,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.5681063122923588
+          }
+        },
+        "scaffold_only_subset": {
+          "n_atoms": 2376,
+          "n_mols_ik14": 271,
+          "ferric_mae": 0.23287754208754205,
+          "nmrnet_mae": 0.21580170584523475,
+          "delta_mae_ferric_minus_nmrnet": 0.017075836242307352,
+          "ci_95_mol_clustered": [
+            0.0034108684687474745,
+            0.030900748345937167
+          ],
+          "ci_95_crosses_zero": false,
+          "verdict": "nmrnet_better",
+          "mol_equal_weighted": {
+            "delta_mae": 0.010456841155288407,
+            "ci_95": [
+              -0.00985534795139548,
+              0.029149497786504323
+            ],
+            "n_mols_improved": 125,
+            "n_mols_worsened": 146,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.4612546125461255
+          }
+        }
+      },
+      "option_a_ensemble_vs_v0190_combined": {
+        "all_1h": {
+          "n_atoms": 4785,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.2004706039707419,
+          "nmrnet_mae": 0.20512379101358413,
+          "delta_mae_ferric_minus_nmrnet": -0.004653187042842209,
+          "ci_95_mol_clustered": [
+            -0.01002937222716316,
+            0.0005633657283239295
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.005184934572369555,
+            "ci_95": [
+              -0.012024053612969595,
+              0.001323484702813096
+            ],
+            "n_mols_improved": 304,
+            "n_mols_worsened": 259,
+            "n_mols_tied": 9,
+            "mol_win_rate": 0.5399644760213144
+          }
+        },
+        "ch": {
+          "n_atoms": 4593,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.17157802961027652,
+          "nmrnet_mae": 0.1746665338558676,
+          "delta_mae_ferric_minus_nmrnet": -0.0030885042455911127,
+          "ci_95_mol_clustered": [
+            -0.007425796086163573,
+            0.0009634015168943591
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.004691669117979154,
+            "ci_95": [
+              -0.010657016372241885,
+              0.0016723037785715317
+            ],
+            "n_mols_improved": 289,
+            "n_mols_worsened": 271,
+            "n_mols_tied": 12,
+            "mol_win_rate": 0.5160714285714286
+          }
+        },
+        "xh": {
+          "n_atoms": 192,
+          "n_mols_ik14": 153,
+          "ferric_mae": 0.8916351562500001,
+          "nmrnet_mae": 0.9337184895833334,
+          "delta_mae_ferric_minus_nmrnet": -0.042083333333333285,
+          "ci_95_mol_clustered": [
+            -0.13253764441591778,
+            0.03779680938096536
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.031007625272331127,
+            "ci_95": [
+              -0.11116380718954252,
+              0.042787309368191716
+            ],
+            "n_mols_improved": 72,
+            "n_mols_worsened": 76,
+            "n_mols_tied": 5,
+            "mol_win_rate": 0.4864864864864865
+          }
+        },
+        "ik14_test_subset": {
+          "n_atoms": 2409,
+          "n_mols_ik14": 301,
+          "ferric_mae": 0.17442540473225407,
+          "nmrnet_mae": 0.17775022831050227,
+          "delta_mae_ferric_minus_nmrnet": -0.0033248235782482346,
+          "ci_95_mol_clustered": [
+            -0.009521338889845491,
+            0.002654939299401652
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.0028200347479066384,
+            "ci_95": [
+              -0.011455856962763111,
+              0.005390450559653632
+            ],
+            "n_mols_improved": 165,
+            "n_mols_worsened": 131,
+            "n_mols_tied": 5,
+            "mol_win_rate": 0.5574324324324325
+          }
+        },
+        "scaffold_only_subset": {
+          "n_atoms": 2376,
+          "n_mols_ik14": 271,
+          "ferric_mae": 0.2268775420875421,
+          "nmrnet_mae": 0.23287754208754205,
+          "delta_mae_ferric_minus_nmrnet": -0.00599999999999999,
+          "ci_95_mol_clustered": [
+            -0.015029974307797294,
+            0.0026568844884488586
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.007811631425370806,
+            "ci_95": [
+              -0.018907705940840364,
+              0.003419742490475675
+            ],
+            "n_mols_improved": 139,
+            "n_mols_worsened": 128,
+            "n_mols_tied": 4,
+            "mol_win_rate": 0.5205992509363296
+          }
+        }
+      },
+      "summary_note": "Option A ensemble vs NMRNet on Cohort 3 (4,785 targets, 572 ik14) has paired delta within noise/CI (see ci_95_mol_clustered); classified per ci_95_crosses_zero."
+    },
+    "cohort4_sample_size_and_limit_disclosure": {
+      "cohort": "Cohort 4 (new_2024_external organic ex-13-overlap)",
+      "n_targets": 719,
+      "n_molecules_ik14": 22,
+      "n_molecules_gt_64_heavy_atoms": 20,
+      "n_molecules_le_64_heavy_atoms": 2,
+      "n_targets_gt_64_heavy_atoms": 705,
+      "n_targets_le_64_heavy_atoms": 14,
+      "option_a_ensemble_vs_nmrnet": {
+        "n_atoms": 719,
+        "n_mols_ik14": 22,
+        "ferric_mae": 0.2852433936022253,
+        "nmrnet_mae": 0.17695654789544635,
+        "delta_mae_ferric_minus_nmrnet": 0.10828684570677896,
+        "ci_95_mol_clustered": [
+          0.053475160294154014,
+          0.17405005543679244
+        ],
+        "ci_95_crosses_zero": false,
+        "verdict": "nmrnet_better",
+        "mol_equal_weighted": {
+          "delta_mae": 0.14944607675779636,
+          "ci_95": [
+            0.06425412669174248,
+            0.2754133403625413
+          ],
+          "n_mols_improved": 3,
+          "n_mols_worsened": 19,
+          "n_mols_tied": 0,
+          "mol_win_rate": 0.13636363636363635
+        }
+      },
+      "tracked_product_limitation": {
+        "constant": "crates/nmr-core/examples/export_nmrshiftdb_features.rs::MAX_HEAVY_ATOMS = 64",
+        "status": "TRACKED_LIMITATION_OPEN",
+        "impact": "20 of 22 molecules (705 of 719 targets) in the Cohort 4 organic subset exceed MAX_HEAVY_ATOMS = 64; every Cohort 4 gap claim must explicitly disclose n = 22 molecules (20 > 64 heavy atoms)."
+      }
     }
   },
   "size_and_hose_diagnostics": {
@@ -16013,5 +16543,540 @@
       "c4_org_gap_share_pct": 8.094891706383123,
       "primary_wave27_w3_lever": "Future explicit-H geminal split head / T27.8 (distilled 2D stereochemical CH2 head)"
     }
-  ]
+  ],
+  "r2_p2_remediation": {
+    "schema": "ferric_t27_6_r2_p2_updates_v1",
+    "bootstrap_seed": 20260419,
+    "bootstrap_iters": 2000,
+    "p2_1_cohort3_zero_leakage_paired_cis": {
+      "cohort": "Cohort 3 (NMRShiftDB2 zero_leakage vs NMRNet, 4,785 1H targets, 572 unique ik14, 100% <= 64 heavy atoms)",
+      "option_a_ensemble_vs_nmrnet": {
+        "all_1h": {
+          "n_atoms": 4785,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.2004706039707419,
+          "nmrnet_mae": 0.2051510425950254,
+          "delta_mae_ferric_minus_nmrnet": -0.004680438624283497,
+          "ci_95_mol_clustered": [
+            -0.01298657937547212,
+            0.0034271927879122623
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.013775682410967719,
+            "ci_95": [
+              -0.026402764730467806,
+              -0.0014354086483530366
+            ],
+            "n_mols_improved": 306,
+            "n_mols_worsened": 266,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.534965034965035
+          }
+        },
+        "ch": {
+          "n_atoms": 4593,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.17157802961027652,
+          "nmrnet_mae": 0.17685612714724083,
+          "delta_mae_ferric_minus_nmrnet": -0.00527809753696433,
+          "ci_95_mol_clustered": [
+            -0.012055440485256499,
+            0.001881770432744304
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.014529985218085115,
+            "ci_95": [
+              -0.025554451300745025,
+              -0.0037126128486473643
+            ],
+            "n_mols_improved": 318,
+            "n_mols_worsened": 254,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.5559440559440559
+          }
+        },
+        "xh": {
+          "n_atoms": 192,
+          "n_mols_ik14": 153,
+          "ferric_mae": 0.8916351562500001,
+          "nmrnet_mae": 0.8820184730724968,
+          "delta_mae_ferric_minus_nmrnet": 0.009616683177503249,
+          "ci_95_mol_clustered": [
+            -0.11339878632040486,
+            0.14059488428683392
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": 0.06631196304055441,
+            "ci_95": [
+              -0.061137437322902215,
+              0.18879041742444314
+            ],
+            "n_mols_improved": 68,
+            "n_mols_worsened": 85,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.4444444444444444
+          }
+        },
+        "ik14_test_subset": {
+          "n_atoms": 2409,
+          "n_mols_ik14": 301,
+          "ferric_mae": 0.17442540473225407,
+          "nmrnet_mae": 0.19464627884139427,
+          "delta_mae_ferric_minus_nmrnet": -0.02022087410914024,
+          "ci_95_mol_clustered": [
+            -0.03178665366888678,
+            -0.009023618308705683
+          ],
+          "ci_95_crosses_zero": false,
+          "verdict": "ferric_better",
+          "mol_equal_weighted": {
+            "delta_mae": -0.028559940783658484,
+            "ci_95": [
+              -0.04718704743112144,
+              -0.01200792399656256
+            ],
+            "n_mols_improved": 180,
+            "n_mols_worsened": 121,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.5980066445182725
+          }
+        },
+        "scaffold_only_subset": {
+          "n_atoms": 2376,
+          "n_mols_ik14": 271,
+          "ferric_mae": 0.2268775420875421,
+          "nmrnet_mae": 0.21580170584523475,
+          "delta_mae_ferric_minus_nmrnet": 0.011075836242307362,
+          "ci_95_mol_clustered": [
+            -0.0003743358707502118,
+            0.023054800090447573
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": 0.002645209729917601,
+            "ci_95": [
+              -0.01693944963639643,
+              0.02083734400452723
+            ],
+            "n_mols_improved": 126,
+            "n_mols_worsened": 145,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.46494464944649444
+          }
+        }
+      },
+      "option_a_gnn_vs_nmrnet": {
+        "all_1h": {
+          "n_atoms": 4785,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.2017970407523511,
+          "nmrnet_mae": 0.2051510425950254,
+          "delta_mae_ferric_minus_nmrnet": -0.0033540018426743024,
+          "ci_95_mol_clustered": [
+            -0.011928216058282426,
+            0.00479836695953021
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.01347570143899925,
+            "ci_95": [
+              -0.02596544293285548,
+              -0.001240221437132281
+            ],
+            "n_mols_improved": 306,
+            "n_mols_worsened": 266,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.534965034965035
+          }
+        },
+        "ch": {
+          "n_atoms": 4593,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.17295991508817768,
+          "nmrnet_mae": 0.17685612714724083,
+          "delta_mae_ferric_minus_nmrnet": -0.0038962120590631754,
+          "ci_95_mol_clustered": [
+            -0.010795637989446648,
+            0.0031635165718735736
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.014203446655882414,
+            "ci_95": [
+              -0.02525823013837247,
+              -0.0034856568690263615
+            ],
+            "n_mols_improved": 314,
+            "n_mols_worsened": 258,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.548951048951049
+          }
+        },
+        "xh": {
+          "n_atoms": 192,
+          "n_mols_ik14": 153,
+          "ferric_mae": 0.8916351562500001,
+          "nmrnet_mae": 0.8820184730724968,
+          "delta_mae_ferric_minus_nmrnet": 0.009616683177503249,
+          "ci_95_mol_clustered": [
+            -0.11339878632040486,
+            0.14059488428683392
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": 0.06631196304055441,
+            "ci_95": [
+              -0.061137437322902215,
+              0.18879041742444314
+            ],
+            "n_mols_improved": 68,
+            "n_mols_worsened": 85,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.4444444444444444
+          }
+        },
+        "ik14_test_subset": {
+          "n_atoms": 2409,
+          "n_mols_ik14": 301,
+          "ferric_mae": 0.17596587795765878,
+          "nmrnet_mae": 0.19464627884139427,
+          "delta_mae_ferric_minus_nmrnet": -0.018680400883735508,
+          "ci_95_mol_clustered": [
+            -0.030276969104808416,
+            -0.007513368125194408
+          ],
+          "ci_95_crosses_zero": false,
+          "verdict": "ferric_better",
+          "mol_equal_weighted": {
+            "delta_mae": -0.028397891554339357,
+            "ci_95": [
+              -0.04713269000722435,
+              -0.011692309320649356
+            ],
+            "n_mols_improved": 180,
+            "n_mols_worsened": 121,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.5980066445182725
+          }
+        },
+        "scaffold_only_subset": {
+          "n_atoms": 2376,
+          "n_mols_ik14": 271,
+          "ferric_mae": 0.22798696969696972,
+          "nmrnet_mae": 0.21580170584523475,
+          "delta_mae_ferric_minus_nmrnet": 0.012185263851734978,
+          "ci_95_mol_clustered": [
+            0.0006530768030049017,
+            0.02417578857698031
+          ],
+          "ci_95_crosses_zero": false,
+          "verdict": "nmrnet_better",
+          "mol_equal_weighted": {
+            "delta_mae": 0.00309839164113865,
+            "ci_95": [
+              -0.01632896478851537,
+              0.020975192631679053
+            ],
+            "n_mols_improved": 126,
+            "n_mols_worsened": 145,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.46494464944649444
+          }
+        }
+      },
+      "v0190_combined_ensemble_vs_nmrnet": {
+        "all_1h": {
+          "n_atoms": 4785,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.20512379101358413,
+          "nmrnet_mae": 0.2051510425950254,
+          "delta_mae_ferric_minus_nmrnet": -2.7251581441288885e-05,
+          "ci_95_mol_clustered": [
+            -0.009020003717235084,
+            0.00894042904346806
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.008590747838598164,
+            "ci_95": [
+              -0.021972826557894693,
+              0.004442083343925771
+            ],
+            "n_mols_improved": 296,
+            "n_mols_worsened": 276,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.5174825174825175
+          }
+        },
+        "ch": {
+          "n_atoms": 4593,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.1746665338558676,
+          "nmrnet_mae": 0.17685612714724083,
+          "delta_mae_ferric_minus_nmrnet": -0.0021895932913732173,
+          "ci_95_mol_clustered": [
+            -0.009147916654629752,
+            0.0055031355396130055
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.00983831610010596,
+            "ci_95": [
+              -0.02125004537623428,
+              0.0016985760334890852
+            ],
+            "n_mols_improved": 311,
+            "n_mols_worsened": 261,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.5437062937062938
+          }
+        },
+        "xh": {
+          "n_atoms": 192,
+          "n_mols_ik14": 153,
+          "ferric_mae": 0.9337184895833334,
+          "nmrnet_mae": 0.8820184730724968,
+          "delta_mae_ferric_minus_nmrnet": 0.051700016510836534,
+          "ci_95_mol_clustered": [
+            -0.09018280907732452,
+            0.20679407473354125
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": 0.09731958831288554,
+            "ci_95": [
+              -0.03542343361482994,
+              0.24633288894868505
+            ],
+            "n_mols_improved": 70,
+            "n_mols_worsened": 83,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.45751633986928103
+          }
+        },
+        "ik14_test_subset": {
+          "n_atoms": 2409,
+          "n_mols_ik14": 301,
+          "ferric_mae": 0.17775022831050227,
+          "nmrnet_mae": 0.19464627884139427,
+          "delta_mae_ferric_minus_nmrnet": -0.016896050530892007,
+          "ci_95_mol_clustered": [
+            -0.028585477241141865,
+            -0.00531946524138983
+          ],
+          "ci_95_crosses_zero": false,
+          "verdict": "ferric_better",
+          "mol_equal_weighted": {
+            "delta_mae": -0.025739906035751853,
+            "ci_95": [
+              -0.04605034888978905,
+              -0.007852040875233866
+            ],
+            "n_mols_improved": 171,
+            "n_mols_worsened": 130,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.5681063122923588
+          }
+        },
+        "scaffold_only_subset": {
+          "n_atoms": 2376,
+          "n_mols_ik14": 271,
+          "ferric_mae": 0.23287754208754205,
+          "nmrnet_mae": 0.21580170584523475,
+          "delta_mae_ferric_minus_nmrnet": 0.017075836242307352,
+          "ci_95_mol_clustered": [
+            0.0034108684687474745,
+            0.030900748345937167
+          ],
+          "ci_95_crosses_zero": false,
+          "verdict": "nmrnet_better",
+          "mol_equal_weighted": {
+            "delta_mae": 0.010456841155288407,
+            "ci_95": [
+              -0.00985534795139548,
+              0.029149497786504323
+            ],
+            "n_mols_improved": 125,
+            "n_mols_worsened": 146,
+            "n_mols_tied": 0,
+            "mol_win_rate": 0.4612546125461255
+          }
+        }
+      },
+      "option_a_ensemble_vs_v0190_combined": {
+        "all_1h": {
+          "n_atoms": 4785,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.2004706039707419,
+          "nmrnet_mae": 0.20512379101358413,
+          "delta_mae_ferric_minus_nmrnet": -0.004653187042842209,
+          "ci_95_mol_clustered": [
+            -0.01002937222716316,
+            0.0005633657283239295
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.005184934572369555,
+            "ci_95": [
+              -0.012024053612969595,
+              0.001323484702813096
+            ],
+            "n_mols_improved": 304,
+            "n_mols_worsened": 259,
+            "n_mols_tied": 9,
+            "mol_win_rate": 0.5399644760213144
+          }
+        },
+        "ch": {
+          "n_atoms": 4593,
+          "n_mols_ik14": 572,
+          "ferric_mae": 0.17157802961027652,
+          "nmrnet_mae": 0.1746665338558676,
+          "delta_mae_ferric_minus_nmrnet": -0.0030885042455911127,
+          "ci_95_mol_clustered": [
+            -0.007425796086163573,
+            0.0009634015168943591
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.004691669117979154,
+            "ci_95": [
+              -0.010657016372241885,
+              0.0016723037785715317
+            ],
+            "n_mols_improved": 289,
+            "n_mols_worsened": 271,
+            "n_mols_tied": 12,
+            "mol_win_rate": 0.5160714285714286
+          }
+        },
+        "xh": {
+          "n_atoms": 192,
+          "n_mols_ik14": 153,
+          "ferric_mae": 0.8916351562500001,
+          "nmrnet_mae": 0.9337184895833334,
+          "delta_mae_ferric_minus_nmrnet": -0.042083333333333285,
+          "ci_95_mol_clustered": [
+            -0.13253764441591778,
+            0.03779680938096536
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.031007625272331127,
+            "ci_95": [
+              -0.11116380718954252,
+              0.042787309368191716
+            ],
+            "n_mols_improved": 72,
+            "n_mols_worsened": 76,
+            "n_mols_tied": 5,
+            "mol_win_rate": 0.4864864864864865
+          }
+        },
+        "ik14_test_subset": {
+          "n_atoms": 2409,
+          "n_mols_ik14": 301,
+          "ferric_mae": 0.17442540473225407,
+          "nmrnet_mae": 0.17775022831050227,
+          "delta_mae_ferric_minus_nmrnet": -0.0033248235782482346,
+          "ci_95_mol_clustered": [
+            -0.009521338889845491,
+            0.002654939299401652
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.0028200347479066384,
+            "ci_95": [
+              -0.011455856962763111,
+              0.005390450559653632
+            ],
+            "n_mols_improved": 165,
+            "n_mols_worsened": 131,
+            "n_mols_tied": 5,
+            "mol_win_rate": 0.5574324324324325
+          }
+        },
+        "scaffold_only_subset": {
+          "n_atoms": 2376,
+          "n_mols_ik14": 271,
+          "ferric_mae": 0.2268775420875421,
+          "nmrnet_mae": 0.23287754208754205,
+          "delta_mae_ferric_minus_nmrnet": -0.00599999999999999,
+          "ci_95_mol_clustered": [
+            -0.015029974307797294,
+            0.0026568844884488586
+          ],
+          "ci_95_crosses_zero": true,
+          "verdict": "comparable",
+          "mol_equal_weighted": {
+            "delta_mae": -0.007811631425370806,
+            "ci_95": [
+              -0.018907705940840364,
+              0.003419742490475675
+            ],
+            "n_mols_improved": 139,
+            "n_mols_worsened": 128,
+            "n_mols_tied": 4,
+            "mol_win_rate": 0.5205992509363296
+          }
+        }
+      },
+      "summary_note": "Option A ensemble vs NMRNet on Cohort 3 (4,785 targets, 572 ik14) has paired delta within noise/CI (see ci_95_mol_clustered); classified per ci_95_crosses_zero."
+    },
+    "p2_2_cohort4_sample_size_and_size_cap": {
+      "cohort": "Cohort 4 (new_2024_external organic ex-13-overlap)",
+      "n_targets": 719,
+      "n_molecules_ik14": 22,
+      "n_molecules_gt_64_heavy_atoms": 20,
+      "n_molecules_le_64_heavy_atoms": 2,
+      "n_targets_gt_64_heavy_atoms": 705,
+      "n_targets_le_64_heavy_atoms": 14,
+      "option_a_ensemble_vs_nmrnet": {
+        "n_atoms": 719,
+        "n_mols_ik14": 22,
+        "ferric_mae": 0.2852433936022253,
+        "nmrnet_mae": 0.17695654789544635,
+        "delta_mae_ferric_minus_nmrnet": 0.10828684570677896,
+        "ci_95_mol_clustered": [
+          0.053475160294154014,
+          0.17405005543679244
+        ],
+        "ci_95_crosses_zero": false,
+        "verdict": "nmrnet_better",
+        "mol_equal_weighted": {
+          "delta_mae": 0.14944607675779636,
+          "ci_95": [
+            0.06425412669174248,
+            0.2754133403625413
+          ],
+          "n_mols_improved": 3,
+          "n_mols_worsened": 19,
+          "n_mols_tied": 0,
+          "mol_win_rate": 0.13636363636363635
+        }
+      },
+      "tracked_product_limitation": {
+        "constant": "crates/nmr-core/examples/export_nmrshiftdb_features.rs::MAX_HEAVY_ATOMS = 64",
+        "status": "TRACKED_LIMITATION_OPEN",
+        "impact": "20 of 22 molecules (705 of 719 targets) in the Cohort 4 organic subset exceed MAX_HEAVY_ATOMS = 64; every Cohort 4 gap claim must explicitly disclose n = 22 molecules (20 > 64 heavy atoms)."
+      }
+    }
+  }
 }
