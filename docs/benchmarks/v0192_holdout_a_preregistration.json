@@ -1,0 +1,265 @@
+{
+  "schema": "ferric_v0192_holdout_a_preregistration_v1",
+  "created_utc": "2026-12-03T20:00:55Z",
+  "task": "T27.3",
+  "unsealed": false,
+  "holdout_a_scored": false,
+  "holdout_b_untouched": true,
+  "max_attempts": 1,
+  "attempts_used": 0,
+  "record_of_truth": "cloud_gpu_outputs_2_v0192_option_a",
+  "sealed_cohort": {
+    "name": "holdout_a_v0192",
+    "manifest_path": "docs/benchmarks/v0191_sealed_holdouts_manifest.json",
+    "manifest_sha256": "5d34fc60e1b50dae8e3a0f988a32d8fce9cbee10aaba4a7eba4e39c811ede810",
+    "counts_from_manifest": {
+      "n_records": 259,
+      "n_unique_ik14": 225,
+      "n_unique_ik14_13C": 225,
+      "n_unique_ik14_1H": 225,
+      "n_13C_signals": 4408,
+      "n_1H_signals": 6197,
+      "n_in_nmrnet_train_ik14": 0,
+      "n_unique_ik14_in_nmrnet_train": 0,
+      "n_unique_scaffolds_incl_acyclic": 67,
+      "n_unique_cyclic_scaffolds": 66,
+      "n_acyclic_ik14": 92,
+      "by_source_family_records": {
+        "BMRB_2025_2026": 7,
+        "Edmond_CBCNQG": 170,
+        "Literature_CC_BY": 82
+      },
+      "by_source_family_unique_ik14": {
+        "BMRB_2025_2026": 7,
+        "Edmond_CBCNQG": 137,
+        "Literature_CC_BY": 81
+      },
+      "by_license_records": {
+        "CC-BY-4.0": 252,
+        "CC0-1.0": 7
+      },
+      "by_solvent_records": {
+        "CD3OD": 24,
+        "CDCl3": 43,
+        "D2O": 7,
+        "DMSO-d6": 13,
+        "H2O+D2O": 170,
+        "pyridine-d5": 2
+      }
+    },
+    "files_from_manifest": {
+      "holdout_a_v0192.sdf": {
+        "sha256": "a43afad6958adf493f51a00cde4d5381497ad3478c8924cf84d83a50477838d8",
+        "bytes": 1537509
+      },
+      "holdout_a_v0192.jsonl": {
+        "sha256": "610cba93fa32da732670b5f420fd3c4bccc4b8c5d690a3d0956fd9497fb5045b",
+        "bytes": 1502545
+      },
+      "excluded_holdout_standard_ik14.txt": {
+        "sha256": "6312d2d56a3745b02676228ebb80268e16dc43ac73823e7af2b722c1a1d27656",
+        "bytes": 6735
+      }
+    },
+    "scaffold_overlap_with_r2_dev": {
+      "cyclic_count": 12,
+      "incl_acyclic_count": 13,
+      "shared_cyclic_scaffolds": [
+        "C1=CCCCC1",
+        "[c]1ccccc1",
+        "c1ccc(-c2ccc[nH]c2)cc1",
+        "c1ccc(CCCN2CCCC2)cc1",
+        "c1ccc(CNc2ccccc2)cc1",
+        "c1ccc2c(c1)CC1(CCCCC1)O2",
+        "c1ccc2c(c1)CCCC2",
+        "c1ccc2c(c1)COC2",
+        "c1ccc2c3c([nH]c2c1)[C@H]1CCCCN1CC3",
+        "c1ccc2nc3ccccc3nc2c1",
+        "c1ccc2scnc2c1",
+        "c1ccccc1"
+      ]
+    }
+  },
+  "candidate_v0192_option_a_frozen": {
+    "node_feat_dim": 108,
+    "edge_feat_dim": 18,
+    "has_solvent_physics": false,
+    "uncalibrated_gnn_bin": {
+      "source_path": "<cloud_outputs_2>/v0192_option_a/option_a_prod_v0192_uncalibrated.bin",
+      "bytes": 2676919,
+      "sha256": "858f0f545be86b574d08453f408ee196028a8cddeb6e8c477c18721afabd58e1"
+    },
+    "calibrated_gnn_bin": {
+      "staging_path": "<scratch>/phase27/assets/option_a_cloud_v0192_calibrated.bin",
+      "bytes": 2677485,
+      "sha256": "4a99c797f669c904ab6199a2d99b245daae253ba55c92ca0d2b84aa82583c4e6",
+      "calibration_method": "M6_alea_epi_hose_scaf_ens",
+      "student_t_nu": 5.0
+    },
+    "hose_table_v2": {
+      "staging_path": "<scratch>/phase27/assets/option_a_cloud_hose_v2.onmr",
+      "bytes": 1960954,
+      "sha256": "6891f705491d9395d02a429c07de59ab29450cc49969357fd36f623026d17e89",
+      "dev_spectra_count": 35816,
+      "duplicate_or_unsorted_hashes": 0,
+      "exclusion_overlap": 0
+    },
+    "train_scaffolds_v2": {
+      "staging_path": "<scratch>/phase27/assets/option_a_cloud_train_scaffolds_v2.bin",
+      "bytes": 62328,
+      "sha256": "03653dbe5074aef94638aea72afe238c647627cca9d1ba258cf2fdf253f62b3f",
+      "unique_cyclic_scaffolds": 7789,
+      "exclusion_overlap": 0
+    },
+    "combined_embedded_bytes": 4700767,
+    "passes_5mb_gate": true,
+    "rust_parity_max_abs_diff": 6.4849853515625e-05,
+    "idle_cpu_ms_per_mol": 4.0073
+  },
+  "comparator_v0191_shipped": {
+    "git_tag": "v0.19.1",
+    "git_commit": "415bf99aa8da10eb59522412ae3eb409030bb96b",
+    "assets": {
+      "total_bytes": 4686320,
+      "total_mb": 4.68632,
+      "total_mib": 4.469223,
+      "budget_bytes": 5000000,
+      "passes_5mb_budget": true,
+      "nmr_gnn_v2_bin": {
+        "path": "crates/nmr-core/data/nmr_gnn_v2.bin",
+        "bytes": 2664098,
+        "sha256": "c48c174e4000ceec9675247515c15058fe1ea8054e07c702519a58b77f38e62b",
+        "pre_m6_retrain_bytes": 2663530,
+        "pre_m6_retrain_sha256": "be2b228bebc8943cd3e987c3de75a892e72441bd59b196f9db52e3a5d9813ba7"
+      },
+      "nmr_hose_v2_onmr": {
+        "path": "crates/nmr-core/data/nmr_hose_v2.onmr",
+        "bytes": 1953814,
+        "sha256": "6b6c90437b1c674d84700b19de960193d5b9044b11471e7a1d70141e59638ecf",
+        "total_entries": 195379,
+        "duplicate_hashes": 0,
+        "unsorted_pairs": 0,
+        "subtables": {
+          "c13": {
+            "entries": 126821,
+            "unique_hashes": 126821,
+            "duplicate_hashes": 0,
+            "unsorted_pairs": 0
+          },
+          "h1": {
+            "entries": 41663,
+            "unique_hashes": 41663,
+            "duplicate_hashes": 0,
+            "unsorted_pairs": 0
+          },
+          "solv_c13": {
+            "entries": 19870,
+            "unique_hashes": 19870,
+            "duplicate_hashes": 0,
+            "unsorted_pairs": 0
+          },
+          "solv_h1": {
+            "entries": 7025,
+            "unique_hashes": 7025,
+            "duplicate_hashes": 0,
+            "unsorted_pairs": 0
+          }
+        }
+      },
+      "nmr_train_scaffolds_v2_bin": {
+        "path": "crates/nmr-core/data/nmr_train_scaffolds_v2.bin",
+        "format": "FERRSCAF v1",
+        "bytes": 68408,
+        "sha256": "74394cac8d3f3b4d7921a9392f0d1ed6b9f0dcbb13b46eb70cf8fef301fc5b51",
+        "unique_u64_hashes": 8549,
+        "train_records": 35424,
+        "train_unique_ik14": 32867,
+        "acyclic_records": 4624,
+        "overlap_with_val_test_holdout_blocklist": 0
+      },
+      "unshipped_scaffold_retrain_artifacts": {
+        "scaffold_gnn_v2_bin": {
+          "bytes": 2663514,
+          "sha256": "4b416e023dfef5098565fede5d6fe4106a5ac8384439f8303e8602136f5d1bb9"
+        },
+        "scaffold_train_pruned_onmr": {
+          "bytes": 1953744,
+          "sha256": "ba8069cf9b84deedd2b3ee1b87b5b65df1f533d94132a51ddfc51c5217724468",
+          "total_entries": 195372,
+          "duplicate_hashes": 0
+        }
+      }
+    }
+  },
+  "pre_unseal_prerequisites": [
+    "Maintainer (M) sign-off under T27.1/T27.4 acknowledging Option A MISSES original T25.3 magnitude gates (-0.0207 vs <= -0.030 13C; -0.0052 vs <= -0.015 novel-scaffold 1H) and passes only its conditional Stage-4 trigger.",
+    "Integrate 108-d +hbond_only featurizer (already verified on branch swarm-t25-1-solvent-hbond-a7c64622) plus option_a_cloud_v0192_calibrated.bin, option_a_cloud_hose_v2.onmr, and option_a_cloud_train_scaffolds_v2.bin into the release binary (or add explicit --scaffold-table CLI override) BEFORE unsealing Holdout A, so `ferric chem --eval` evaluates the true 35,816-dev scaffold hash table rather than v0.19.1's 8,549-hash embedded table.",
+    "Verify SHA-256 of holdout_a_v0192.sdf, holdout_a_v0192.jsonl, v0.19.2 candidate assets, and comparator binary immediately before single-shot execution."
+  ],
+  "analysis_plan": {
+    "modes": [
+      "ensemble",
+      "gnn"
+    ],
+    "primary_production_mode": "ensemble",
+    "coverage_rule": "Assert exact coverage parity between v0.19.2 Option A and v0.19.1 across aligned (mol_id, atom_idx, heavy_idx, nucleus) rows; mask statistical comparisons to covered rows and report suppressed exchangeable X-H in D2O counts transparently.",
+    "resampling": "Paired molecule-clustered bootstrap on RDKit standard InChIKey-14 (n_boot=2000, seed=20260419, two-sided 95% CI, delta = option_a_v0192 - v0191_shipped so negative = improvement).",
+    "primary_strata": [
+      "13C_all",
+      "13C_seen_scaffold",
+      "13C_novel_scaffold",
+      "1H_all",
+      "1H_CH",
+      "1H_XH",
+      "1H_seen_scaffold",
+      "1H_novel_scaffold"
+    ],
+    "metrics_per_stratum": [
+      "mae",
+      "median_ae",
+      "rmse",
+      "st5_nll",
+      "cov_1sigma",
+      "cov_2sigma",
+      "cov_68_t5",
+      "cov_95_t5",
+      "width68_median",
+      "width95_median"
+    ]
+  },
+  "preregistered_gates": {
+    "ship_non_inferiority": {
+      "13C_all_delta_mae_ci95_hi_le": 0.03,
+      "1H_CH_delta_mae_ci95_hi_le": 0.005,
+      "13C_all_delta_st5_nll_ci95_hi_le": 0.03,
+      "1H_all_delta_st5_nll_ci95_hi_le": 0.03,
+      "note": "Primary acceptance gate for promoting the Stage-4 candidate on unseen post-2024 data: zero regression beyond pre-registered non-inferiority margins across 13C, 1H C-H, and Student-t5 NLL."
+    },
+    "directional_superiority_checks": {
+      "13C_all_delta_mae_lt": 0.0,
+      "1H_XH_delta_mae_or_st5_nll_improved": true,
+      "1H_all_delta_st5_nll_lt": 0.0
+    },
+    "original_t25_3_magnitude_reference": {
+      "13C_all_delta_mae_le": -0.03,
+      "1H_novel_scaffold_delta_mae_le": -0.015,
+      "note": "Preserved verbatim from T25.3 for continuity; expected to MISS on Holdout A just as on 3-fold R2_DEV (-0.0207 / -0.0052) unless post-2024 novel chemistry shows larger gains."
+    },
+    "uncertainty_calibration_targets": {
+      "student_t_nu": 5.0,
+      "nominal_cov_68_target_range": [
+        0.64,
+        0.74
+      ],
+      "nominal_cov_95_target_range": [
+        0.91,
+        0.98
+      ],
+      "m6_1sigma_target_range": [
+        0.6,
+        0.72
+      ]
+    }
+  },
+  "governance_provenance_note": "Cloud Option A (uncal sha256 858f0f54..., cal sha256 4a99c797..., trained on cloud 35,816 dev spectra / 33,206 ik14) is strictly UNSCORED on Holdout A (attempts_used=0, unsealed=false). For complete governance candor under T27.2/T27.3, an earlier pre-reconciliation local Apple MPS reproduction bundle (92b0b91d...) was evaluated once against Holdout A before ~/Downloads/outputs-2/ arrived; zero labels or metrics from that local run are included or used anywhere in T27.1-T27.6 or in this preregistration."
+}
