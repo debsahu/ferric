@@ -2554,8 +2554,18 @@ fn test_t25_2a_m6_uncertainty_calibration_backcompat_and_validation() {
     assert!(parsed.uncertainty_calibration.is_none());
     assert!((parsed.sigma_scale_h1_xh - 1.65).abs() < 1e-6);
 
-    // 2. Shipped assets must decode with M6 calibration and 8,549 training scaffolds.
+    // 2. Shipped assets must decode with M6 calibration, 108-d H-bond features, <= 5 MB total, and 7,789 training scaffolds.
     let shipped_gnn = embedded_gnn_ensemble().expect("shipped nmr_gnn_v2.bin");
+    let v2 = shipped_gnn.v2.as_ref().expect("shipped bundle must be V2");
+    assert_eq!(v2.c13.node_feat_dim, NODE_FEAT_DIM_V2_HBOND);
+    assert!(!v2.c13.has_solvent_physics);
+    let total_embedded_bytes = include_bytes!("../data/nmr_gnn_v2.bin").len()
+        + include_bytes!("../data/nmr_hose_v2.onmr").len()
+        + include_bytes!("../data/nmr_train_scaffolds_v2.bin").len();
+    assert!(
+        total_embedded_bytes <= 5_000_000,
+        "embedded assets exceed 5 MB budget: {total_embedded_bytes}"
+    );
     let cal = shipped_gnn
         .metadata
         .uncertainty_calibration
@@ -2566,7 +2576,7 @@ fn test_t25_2a_m6_uncertainty_calibration_backcompat_and_validation() {
     assert!((cal.c13_gnn_sd_scale - 1.0).abs() < 1e-12);
     assert!((cal.h1_gnn_sd_scale - 1.0).abs() < 1e-12);
     let shipped_scaf = try_embedded_train_scaffolds().expect("shipped nmr_train_scaffolds_v2.bin");
-    assert_eq!(shipped_scaf.len(), 8549);
+    assert_eq!(shipped_scaf.len(), 7789);
 
     // 3. Invalid calibration values must be rejected on to_bytes / from_bytes.
     let mut bad_bundle = build_dummy_v2_bundle(true, true);
