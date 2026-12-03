@@ -847,5 +847,12 @@
       "Enforce canonical SCAFFOLD_<16hex> matching across seen_scaffold vs novel_scaffold in evaluation scripts.",
       "Single preregistered attempt with all 8 strata MAE/NLL gates above applied prospectively before unsealing."
     ]
+  },
+  "r3_updated_utc": "2026-12-03T21:50:18Z",
+  "confirmatory_consequence_rule": {
+    "id": "V192R2-C2",
+    "confirmatory_scoring_planned_for_v0192": false,
+    "v0192_release_basis": "v0.19.2 ships on 3-fold R2_DEV evidence under the 2026-12-03 Maintainer (M) adoption exception; confirmatory Holdout A scoring is NOT planned for v0.19.2, Holdout B remains strictly untouched, and prospective unseen evaluation is targeted at fresh post-2024 Holdout C for v0.19.3.",
+    "consequence_rule_if_confirmatory_scored": "Rule frozen before any confirmatory Holdout A run (now or post-release): any Holdout A gate failure (including on 1H_seen_scaffold, where the prior sibling run regressed +0.0082 [+0.0032, +0.0135] MAE) is published transparently as a known limitation and does NOT automatically reverse the 2026-12-03 Maintainer (M) adoption exception; blocking or reverting v0.19.2 requires a separate explicit (M) decision."
   }
 }

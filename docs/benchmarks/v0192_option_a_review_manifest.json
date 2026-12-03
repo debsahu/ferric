@@ -2356,5 +2356,14 @@
     },
     "disclosure": "At nominal 95% (Student-t nu=5, q=2.5706), M6 achieves 92.95% on 13C (0.9295, reported as 92.9%) and 92.45% on 1H (0.9245) across 3-fold OOF (combined 92.82%), slightly under-covering 95% by 2.05-2.55 percentage points even while meeting M1b's 2-sigma check (88.35% 13C, 88.26% 1H vs [86%, 93%]) and nominal 68% (70.35% 13C, 70.99% 1H)."
   },
-  "r2_updated_utc": "2026-12-03T20:49:01Z"
+  "r2_updated_utc": "2026-12-03T20:49:01Z",
+  "r3_updated_utc": "2026-12-03T21:50:18Z",
+  "latency_gate_scope": {
+    "id": "V192R2-C1",
+    "gate_threshold_ms_per_mol": 5.0,
+    "gate_target": "single_pass_pure_rust_gnn_cpu_inference",
+    "spec_reference": "docs/specs/22-small-molecule-nmr-prediction.md (Section 8.1 test_v2_latency_under_5ms_per_mol & Section 8.3 Stage-1 latency prescreen)",
+    "end_to_end_cli_status": "informational_throughput_only_not_gated_at_5ms",
+    "note": "The <= 5.0 ms/mol budget applies specifically to single-pass pure-Rust GNN CPU inference (matching v0.19.1's 3.62 ms/mol unit test / 3.84 ms/mol Stage-1 prescreen). Option A passes at ~4.30 ms/mol on the 1,000-record single-pass delta benchmark. End-to-end `ferric chem --eval` CLI wall latency (~5.16 ms/mol ensemble, including SDF parsing, aromaticity/symmetry perception, dual 13C+1H prediction, HOSE fusion, J-coupling synthesis, and TSV disk I/O) is reported separately as informational CLI throughput. Post-version-bump rebuilt v0.19.2 binary SHA-256 and exact 1,000-record rerun verification are recorded in data/private/V0192_R3_PREMERGE_SUMMARY.md."
+  }
 }

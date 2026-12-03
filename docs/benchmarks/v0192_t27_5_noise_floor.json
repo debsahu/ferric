@@ -4442,10 +4442,210 @@
         "Across the top 30 13C strict repeat disagreements, all 30 reflect assignable causes: 10/30 arginine D2O full-molecule atom-index scrambling + pH shift, 6/30 flat-wedge steroid 5alpha/5beta diastereomer masking, 5/30 quinolizidine protonation/salt or epimer differences, 3/30 sparteinium dication DMSO-d6 counterion/assignment differences, 2/30 pyridine atom-index swaps, 2/30 prochiral E/Z allylic methyl swaps in geraniol (collapsed under 2D symmetry rank), 1/30 single ketone C=O typo/outlier, and 1/30 nitrosamine E/Z rotamer/outlier.",
         "Even after canonical isomeric SMILES filtering, records with omitted/unspecified stereocenters can still conflate distinct diastereomers (e.g., myo- vs scyllo-inositol, 5alpha- vs 5beta-cholestane); chiral-tag presence is therefore required to isolate true conformational/measurement noise."
       ]
+    },
+    "methodological_caveats": {
+      "within_mol_id_1h_heavy_idx_collapse": {
+        "flag": "HEAVY_IDX_KEYED_1H_COLLAPSE",
+        "note": "In raw_sdf_strict_within_mol_id_repeats (and R2_DEV 1H feature targets), 1H shifts are keyed by heavy_idx using the per-heavy-atom median across attached protons within each spectrum, so diastereotopic CH2 protons collapse to a single shift value per heavy atom per spectrum rather than being compared individually by H atom index."
+      },
+      "cross_mol_id_13c_possible_duplicate_deposits": {
+        "flag": "POSSIBLE_DUPLICATE_DEPOSITS_IN_13C_CROSS_MOL_ID_REPEATS",
+        "total_groups": 12,
+        "total_pairs": 163,
+        "exact_zero_pairs_count": 56,
+        "le_0_01_pairs_count": 90,
+        "exact_zero_pairs_pct": 34.36,
+        "le_0_01_pairs_pct": 55.21,
+        "suspected_duplicate_or_copied_groups_count": 6,
+        "suspected_duplicate_or_copied_pairs_count": 94,
+        "suspected_duplicate_groups": [
+          {
+            "ik14": "FNQIPMBDHMNBAB",
+            "solvent": "CD3OD",
+            "spectrum_ids": [
+              "20025028_s2",
+              "20244329_s2"
+            ],
+            "n_pairs": 21,
+            "n_exact_zero_pairs": 19,
+            "n_le_0_01_pairs": 19,
+            "group_median_abs_diff": 0.0,
+            "group_max_abs_diff": 5.149997711181641
+          },
+          {
+            "ik14": "HULFDGRJZFOLFD",
+            "solvent": "CDCl3",
+            "spectrum_ids": [
+              "10007524_s0",
+              "20244172_s0"
+            ],
+            "n_pairs": 28,
+            "n_exact_zero_pairs": 24,
+            "n_le_0_01_pairs": 24,
+            "group_median_abs_diff": 0.0,
+            "group_max_abs_diff": 3.0
+          },
+          {
+            "ik14": "JBHSDODMGMJWSE",
+            "solvent": "CDCl3",
+            "spectrum_ids": [
+              "40057413_s0",
+              "40093877_s0"
+            ],
+            "n_pairs": 12,
+            "n_exact_zero_pairs": 0,
+            "n_le_0_01_pairs": 12,
+            "group_median_abs_diff": 0.002506256103515625,
+            "group_max_abs_diff": 0.0049896240234375
+          },
+          {
+            "ik14": "NHUBKENKCSFBEG",
+            "solvent": "CDCl3",
+            "spectrum_ids": [
+              "40057048_s0",
+              "40093874_s0"
+            ],
+            "n_pairs": 13,
+            "n_exact_zero_pairs": 1,
+            "n_le_0_01_pairs": 13,
+            "group_median_abs_diff": 0.0026998519897460938,
+            "group_max_abs_diff": 0.0045013427734375
+          },
+          {
+            "ik14": "NTIBMIIYTKPBNR",
+            "solvent": "CDCl3",
+            "spectrum_ids": [
+              "40057019_s0",
+              "40093506_s0"
+            ],
+            "n_pairs": 9,
+            "n_exact_zero_pairs": 0,
+            "n_le_0_01_pairs": 9,
+            "group_median_abs_diff": 0.0019989013671875,
+            "group_max_abs_diff": 0.00749969482421875
+          },
+          {
+            "ik14": "QJVOZXGJOGJKPT",
+            "solvent": "CDCl3",
+            "spectrum_ids": [
+              "30085512_s0",
+              "30085514_s0"
+            ],
+            "n_pairs": 11,
+            "n_exact_zero_pairs": 7,
+            "n_le_0_01_pairs": 7,
+            "group_median_abs_diff": 0.0,
+            "group_max_abs_diff": 15.199996948242188
+          }
+        ],
+        "remaining_non_duplicate_groups_count": 6,
+        "remaining_non_duplicate_pairs_count": 69,
+        "remaining_non_duplicate_groups": [
+          {
+            "ik14": "BWHOZHOGCMHOBV",
+            "solvent": "CDCl3",
+            "spectrum_ids": [
+              "30001041_s0",
+              "40001873_s0"
+            ],
+            "n_pairs": 8,
+            "n_exact_zero_pairs": 0,
+            "n_le_0_01_pairs": 0,
+            "group_median_abs_diff": 0.09999942779541016,
+            "group_max_abs_diff": 0.399993896484375
+          },
+          {
+            "ik14": "DOUMFZQKYFQNTF",
+            "solvent": "CD3OD",
+            "spectrum_ids": [
+              "10019788_s2",
+              "60022929_s2"
+            ],
+            "n_pairs": 18,
+            "n_exact_zero_pairs": 0,
+            "n_le_0_01_pairs": 0,
+            "group_median_abs_diff": 0.34999847412109375,
+            "group_max_abs_diff": 3.1894989013671875
+          },
+          {
+            "ik14": "KSEBMYQBYZTDHS",
+            "solvent": "DMSO-d6",
+            "spectrum_ids": [
+              "10009240_s1",
+              "60005418_s1"
+            ],
+            "n_pairs": 10,
+            "n_exact_zero_pairs": 0,
+            "n_le_0_01_pairs": 0,
+            "group_median_abs_diff": 0.10550308227539062,
+            "group_max_abs_diff": 4.4739990234375
+          },
+          {
+            "ik14": "NGSWKAQJJWESNS",
+            "solvent": "DMSO-d6",
+            "spectrum_ids": [
+              "10006420_s1",
+              "10018811_s1"
+            ],
+            "n_pairs": 7,
+            "n_exact_zero_pairs": 0,
+            "n_le_0_01_pairs": 1,
+            "group_median_abs_diff": 0.1150054931640625,
+            "group_max_abs_diff": 0.1450042724609375
+          },
+          {
+            "ik14": "QAWIUTFPTXHINC",
+            "solvent": "CD3OD",
+            "spectrum_ids": [
+              "30085515_s2",
+              "30085516_s2"
+            ],
+            "n_pairs": 11,
+            "n_exact_zero_pairs": 5,
+            "n_le_0_01_pairs": 5,
+            "group_median_abs_diff": 0.09999847412109375,
+            "group_max_abs_diff": 0.6999969482421875
+          },
+          {
+            "ik14": "SLRCCWJSBJZJBV",
+            "solvent": "DMSO-d6",
+            "spectrum_ids": [
+              "30085414_s1",
+              "30085438_s1"
+            ],
+            "n_pairs": 15,
+            "n_exact_zero_pairs": 0,
+            "n_le_0_01_pairs": 0,
+            "group_median_abs_diff": 1.5999984741210938,
+            "group_max_abs_diff": 7.099998474121094
+          }
+        ],
+        "sensitivity_excluding_suspected_duplicates": {
+          "n": 69,
+          "signed_bias": 0.9492167044376981,
+          "median_ae": 0.1999969482421875,
+          "trimmed_5_mae": 0.730094485812717,
+          "trimmed_10_mae": 0.5879992434853002,
+          "upper_trimmed_5_mae": 0.6969083728212299,
+          "upper_trimmed_10_mae": 0.5320945013137091,
+          "iqr_ae": 0.9040069580078125,
+          "p25_ae": 0.0959930419921875,
+          "p75_ae": 1.0,
+          "mae": 0.9492167044376981,
+          "rmse": 1.8378006762638914,
+          "p90_ae": 3.251599884033204,
+          "p95_ae": 4.444399261474609,
+          "max_ae": 7.099998474121094,
+          "top10_residual_share_mae": 0.541621297600244,
+          "top10_residual_share_mse": 0.8254799794826706
+        },
+        "note": "56/163 (34.4%) of pairwise differences across the 12 strict 13C cross-mol_id groups are byte-identical (0.0000 ppm) and 90/163 (55.2%) are <= 0.01 ppm, concentrated in 6 groups with near-zero medians (copied or trivially re-referenced deposits across distinct NMRShiftDB mol_ids, e.g., FNQIPMBDHMNBAB 19/21 exact 0, HULFDGRJZFOLFD 24/28 exact 0, QJVOZXGJOGJKPT 7/11 exact 0, and three 40057xxx/40093xxx series pairs all <= 0.0075 ppm). These should be treated as possible duplicate deposits rather than independent repeats; sensitivity stats excluding those 6 groups are reported alongside."
+      }
     }
   },
   "r2_dev_repeat_noise_and_like_for_like_DEPRECATED_R1": {
     "status": "SUPERSEDED_BY_R2_STRICT_REPEATABILITY_FLOOR",
     "reason": "Included 1,073 s6 missing/Other solvent groups, 62 stereo/tautomer mismatches, and Gaussian pair_mae/sqrt(2); see r2_strict_repeatability_floor."
-  }
+  },
+  "r3_updated_utc": "2026-12-03T21:50:18Z"
 }
