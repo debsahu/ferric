@@ -5617,8 +5617,6 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
 ) -> Result<NmrPrediction, String> {
     let solvent_clean = solvent.map(str::trim).filter(|s| !s.is_empty());
     let solv_display = solvent_clean.unwrap_or("unreported").to_string();
-    let solv_idx = nmr_gnn::solvent_to_index(solvent_clean);
-    let canon_solv = (solv_idx < 6).then(|| nmr_gnn::solvent_name_from_index(solv_idx));
 
     let env = perceive_topological_env(mol);
     let gone = nucleus == NmrNucleus::H1 && solvent_clean.is_some_and(is_exchanging_solvent);
@@ -5639,12 +5637,21 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
             None
         }
     };
-    let (gnn_preds, gnn_cal) = match opts.mode {
-        NmrPredictorMode::Ensemble | NmrPredictorMode::GnnOnly => {
-            let gnn = match opts.custom_gnn {
-                Some(g) => g,
-                None => embedded_gnn_ensemble().map_err(|e| e.to_string())?,
-            };
+    let gnn_opt = match opts.mode {
+        NmrPredictorMode::Ensemble | NmrPredictorMode::GnnOnly => Some(match opts.custom_gnn {
+            Some(g) => g,
+            None => embedded_gnn_ensemble().map_err(|e| e.to_string())?,
+        }),
+        NmrPredictorMode::HoseOnly | NmrPredictorMode::Additivity => None,
+    };
+    // Gate the H2O/D2O -> s6 index change on v0.19.3+ bundles (`uses_solvent_physics() == true`)
+    // so legacy v0.19.2 GNN weights continue to receive legacy index 3 for "90% H2O/10% D2O".
+    let use_v0193_h2o_idx = gnn_opt.is_none_or(|g| g.uses_solvent_physics());
+    let solv_idx = nmr_gnn::solvent_to_index_for_model(solvent_clean, use_v0193_h2o_idx);
+    let canon_solv = (solv_idx < 6).then(|| nmr_gnn::solvent_name_from_index(solv_idx));
+
+    let (gnn_preds, gnn_cal) = match gnn_opt {
+        Some(gnn) => {
             let cal = gnn.metadata.uncertainty_calibration.as_ref();
             if let Some(c) = cal {
                 c.validate().map_err(|e| e.to_string())?;
@@ -5662,7 +5669,7 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
                 cal,
             )
         }
-        NmrPredictorMode::HoseOnly | NmrPredictorMode::Additivity => (HashMap::new(), None),
+        None => (HashMap::new(), None),
     };
 
     let centers: Vec<usize> = (0..env.atoms.len())

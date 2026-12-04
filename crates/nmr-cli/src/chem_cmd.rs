@@ -22,8 +22,8 @@ use nmr_core::octet_analyt::jcamp_spec1d::{
 };
 use nmr_core::octet_analyt::mass_props::compute_phys_chem_props;
 use nmr_core::octet_analyt::nmr_gnn::{
-    solvent_name_from_index, solvent_to_index, try_extract_nmr_graph_features, NmrGnnError,
-    NmrGraphFeatures, MAX_ATOMS,
+    solvent_name_from_index, solvent_to_index, solvent_to_physics, try_extract_nmr_graph_features,
+    NmrGnnError, NmrGraphFeatures, MAX_ATOMS,
 };
 use nmr_core::octet_analyt::nmr_predict::{
     all_hose_codes, fnv1a_code_hash, parse_predictor_mode, perceive_topological_env,
@@ -879,6 +879,7 @@ struct ExperimentalSpectrumRecord {
     features: NmrGraphFeatures,
     solvent_idx: usize,
     solvent_name: &'static str,
+    raw_solvent: Option<String>,
     c13_targets: Vec<(usize, f64)>,
     h1_targets: Vec<(usize, f64)>,
 }
@@ -1362,7 +1363,16 @@ fn run_eval_sdf(
 
     process_sdf_stream(sdf_path, limit, &mut stats, |rec, st| {
         st.accepted_records += 1;
-        let solv_opt = (rec.solvent_idx < 6).then_some(rec.solvent_name);
+        let solv_opt = rec
+            .raw_solvent
+            .as_deref()
+            .or_else(|| (rec.solvent_idx < 6).then_some(rec.solvent_name));
+        let tsv_solvent = rec
+            .raw_solvent
+            .as_deref()
+            .filter(|s| rec.solvent_idx == 6 && !solvent_to_physics(Some(s)).solvent_missing)
+            .map(|s| solvent_to_physics(Some(s)).canonical_key)
+            .unwrap_or(rec.solvent_name);
 
         if !rec.c13_targets.is_empty() {
             let pred_c = predict_nmr_with_options(&rec.analyt, NmrNucleus::C13, solv_opt, opts);
@@ -1394,7 +1404,7 @@ fn run_eval_sdf(
                         sd_ppm,
                         source,
                         covered,
-                        solvent: rec.solvent_name,
+                        solvent: tsv_solvent,
                     })?;
                 }
             }
@@ -1438,7 +1448,7 @@ fn run_eval_sdf(
                         sd_ppm,
                         source,
                         covered,
-                        solvent: rec.solvent_name,
+                        solvent: tsv_solvent,
                     })?;
                 }
             }
@@ -1800,10 +1810,11 @@ fn process_single_sdf_record(
     stats.spectra_total_seen += seen_spec_indices.len();
 
     struct SolvBucket {
+        raw_solvent: Option<String>,
         c13_accum: BTreeMap<usize, Vec<f64>>,
         h1_accum: BTreeMap<usize, Vec<f64>>,
     }
-    let mut by_solvent: BTreeMap<usize, SolvBucket> = BTreeMap::new();
+    let mut by_solvent: BTreeMap<(usize, String), SolvBucket> = BTreeMap::new();
 
     for spec_idx in seen_spec_indices {
         if all_calc || calc_spec_indices.contains(&spec_idx) {
@@ -1819,6 +1830,20 @@ fn process_single_sdf_record(
                 None
             });
         let solv_idx = solvent_to_index(solv_str);
+        let raw_clean = solv_str
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let bucket_key = if solv_idx < 6 {
+            (solv_idx, String::new())
+        } else {
+            let phys = solvent_to_physics(solv_str);
+            if phys.solvent_missing {
+                (6, String::new())
+            } else {
+                (6, phys.canonical_key.to_string())
+            }
+        };
 
         let c13_list = c13_spectra.get(&spec_idx);
         let h1_list = h1_spectra.get(&spec_idx);
@@ -1828,10 +1853,14 @@ fn process_single_sdf_record(
         }
         stats.accepted_spectra += 1;
 
-        let bucket = by_solvent.entry(solv_idx).or_insert_with(|| SolvBucket {
+        let bucket = by_solvent.entry(bucket_key).or_insert_with(|| SolvBucket {
+            raw_solvent: raw_clean.clone(),
             c13_accum: BTreeMap::new(),
             h1_accum: BTreeMap::new(),
         });
+        if bucket.raw_solvent.is_none() {
+            bucket.raw_solvent = raw_clean;
+        }
         if let Some(list) = c13_list {
             for &(hi, sh) in list {
                 bucket.c13_accum.entry(hi).or_default().push(sh);
@@ -1864,7 +1893,7 @@ fn process_single_sdf_record(
     let inchikey = extract_sdf_inchikey(rec);
 
     let mut out = Vec::with_capacity(by_solvent.len());
-    for (solv_idx, bucket) in by_solvent {
+    for ((solv_idx, _), bucket) in by_solvent {
         let solv_name = solvent_name_from_index(solv_idx);
         let c13_targets: Vec<(usize, f64)> = bucket
             .c13_accum
@@ -1888,6 +1917,7 @@ fn process_single_sdf_record(
             features: features_base.clone(),
             solvent_idx: solv_idx,
             solvent_name: solv_name,
+            raw_solvent: bucket.raw_solvent,
             c13_targets,
             h1_targets,
         });

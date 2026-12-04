@@ -208,7 +208,7 @@ fn has_protic_water_keyword(s: &str) -> bool {
     false
 }
 
-fn canonical_class_mask(s: &str) -> u8 {
+fn canonical_class_mask_with_policy(s: &str, legacy_v0192_h2o_as_d2o: bool) -> u8 {
     let mut mask = 0u8;
     if s.contains("cdcl3")
         || s.contains("chcl3")
@@ -242,7 +242,11 @@ fn canonical_class_mask(s: &str) -> u8 {
     {
         mask |= 1 << 2;
     }
-    if has_d2o_keyword(s) && !has_protic_water_keyword(s) {
+    if legacy_v0192_h2o_as_d2o {
+        if has_d2o_keyword(s) || has_protic_water_keyword(s) {
+            mask |= 1 << 3;
+        }
+    } else if has_d2o_keyword(s) && !has_protic_water_keyword(s) {
         mask |= 1 << 3;
     }
     if s.contains("acetone")
@@ -261,6 +265,10 @@ fn canonical_class_mask(s: &str) -> u8 {
         mask |= 1 << 5;
     }
     mask
+}
+
+fn canonical_class_mask(s: &str) -> u8 {
+    canonical_class_mask_with_policy(s, false)
 }
 
 fn split_mixture_components(s: &str) -> Vec<&str> {
@@ -321,15 +329,7 @@ fn is_pure_aqueous_part(part: &str) -> bool {
         && (has_d2o_keyword(part) || has_protic_water_keyword(part))
 }
 
-/// Map a solvent string to one of the 7 canonical solvent class indices.
-///
-/// Indices:
-/// `0 = CDCl3`, `1 = DMSO-d6`, `2 = CD3OD`, `3 = D2O`, `4 = Acetone-d6`, `5 = C6D6`, `6 = Other`.
-///
-/// Pure deuterated water (`D2O`, `2H2O`, `heavy water`, `deuterated water`, `water-d2`) maps to
-/// `3 = D2O`, while protic aqueous `H2O/D2O` mixtures (e.g. `90% H2O / 10% D2O`) and protic `H2O`
-/// map to `6 = Other` (carrying aqueous bulk descriptors under `"H2O/D2O"` in `solvent_to_physics`).
-pub fn solvent_to_index(solvent: Option<&str>) -> usize {
+fn solvent_to_index_impl(solvent: Option<&str>, legacy_v0192_h2o_as_d2o: bool) -> usize {
     let Some(raw) = solvent else {
         return 6;
     };
@@ -347,12 +347,14 @@ pub fn solvent_to_index(solvent: Option<&str>) -> usize {
         .filter(|p| !is_reference_additive_part(p))
         .collect();
     if parts.len() >= 2 {
-        if has_protic_water_keyword(&s) {
+        if !legacy_v0192_h2o_as_d2o && has_protic_water_keyword(&s) {
             return 6;
         }
         let mut all_d2o = true;
         for part in &parts {
-            if has_non_canonical_solvent_keyword(part) || canonical_class_mask(part) != (1 << 3) {
+            if has_non_canonical_solvent_keyword(part)
+                || canonical_class_mask_with_policy(part, legacy_v0192_h2o_as_d2o) != (1 << 3)
+            {
                 all_d2o = false;
                 break;
             }
@@ -364,12 +366,37 @@ pub fn solvent_to_index(solvent: Option<&str>) -> usize {
         return 6;
     }
 
-    let mask = canonical_class_mask(&s);
+    let mask = canonical_class_mask_with_policy(&s, legacy_v0192_h2o_as_d2o);
     if mask.count_ones() == 1 {
         mask.trailing_zeros() as usize
     } else {
         6
     }
+}
+
+/// Map a solvent string to one of the 7 canonical solvent class indices (`v0.19.3+` semantics).
+///
+/// Indices:
+/// `0 = CDCl3`, `1 = DMSO-d6`, `2 = CD3OD`, `3 = D2O`, `4 = Acetone-d6`, `5 = C6D6`, `6 = Other`.
+///
+/// Pure deuterated water (`D2O`, `2H2O`, `heavy water`, `deuterated water`, `water-d2`) maps to
+/// `3 = D2O`, while protic aqueous `H2O/D2O` mixtures (e.g. `90% H2O / 10% D2O`) and protic `H2O`
+/// map to `6 = Other` (carrying aqueous bulk descriptors under `"H2O/D2O"` in `solvent_to_physics`).
+pub fn solvent_to_index(solvent: Option<&str>) -> usize {
+    solvent_to_index_impl(solvent, false)
+}
+
+/// Legacy `v0.19.2` solvent index mapping where protic `H2O`/`water` and `90% H2O/10% D2O`
+/// mapped to index `3` (`D2O`), preserved for backwards-compatible inference on `v0.19.2` bundles
+/// (`has_solvent_physics == false`).
+pub fn solvent_to_index_legacy_v0192(solvent: Option<&str>) -> usize {
+    solvent_to_index_impl(solvent, true)
+}
+
+/// Model-version-gated solvent index lookup (`v0.19.3+` when `has_solvent_physics == true`,
+/// legacy `v0.19.2` index when `has_solvent_physics == false`).
+pub fn solvent_to_index_for_model(solvent: Option<&str>, has_solvent_physics: bool) -> usize {
+    solvent_to_index_impl(solvent, !has_solvent_physics)
 }
 
 /// Canonical solvent label for a `solvent_idx` (`0..SOLVENT_DIM`).
@@ -1259,6 +1286,17 @@ pub fn try_extract_nmr_graph_features(
     mol: &AnalytMol,
     solvent: Option<&str>,
 ) -> Result<NmrGraphFeatures, NmrGnnError> {
+    try_extract_nmr_graph_features_for_model(mol, solvent, true)
+}
+
+/// Extract heavy-atom graph and solvent features with explicit model-version gating for
+/// `H2O/D2O`: `has_solvent_physics == false` preserves `v0.19.2` legacy index `3` for protic
+/// `H2O`/`90% H2O/10% D2O`, while `true` uses `v0.19.3+` index `6` + `"H2O/D2O"` physics.
+pub fn try_extract_nmr_graph_features_for_model(
+    mol: &AnalytMol,
+    solvent: Option<&str>,
+    has_solvent_physics: bool,
+) -> Result<NmrGraphFeatures, NmrGnnError> {
     if mol.atoms.len() > MAX_ATOMS {
         return Err(NmrGnnError::TooManyAtoms {
             count: mol.atoms.len(),
@@ -1642,7 +1680,11 @@ pub fn try_extract_nmr_graph_features(
     }
 
     let solv_phys = solvent_to_physics(solvent);
-    let solvent_idx = solv_phys.solvent_idx;
+    let solvent_idx = if has_solvent_physics {
+        solv_phys.solvent_idx
+    } else {
+        solvent_to_index_legacy_v0192(solvent)
+    };
     let mut solvent_onehot = [0.0f32; SOLVENT_DIM];
     solvent_onehot[solvent_idx] = 1.0;
 
@@ -2600,7 +2642,16 @@ pub fn try_extract_nmr_graph_features_v2(
     mol: &AnalytMol,
     solvent: Option<&str>,
 ) -> Result<NmrGraphFeatures, NmrGnnError> {
-    let v1 = try_extract_nmr_graph_features(mol, solvent)?;
+    try_extract_nmr_graph_features_v2_for_model(mol, solvent, true)
+}
+
+/// Extract V2 graph features with explicit model-version gating for `H2O/D2O`.
+pub fn try_extract_nmr_graph_features_v2_for_model(
+    mol: &AnalytMol,
+    solvent: Option<&str>,
+    has_solvent_physics: bool,
+) -> Result<NmrGraphFeatures, NmrGnnError> {
+    let v1 = try_extract_nmr_graph_features_for_model(mol, solvent, has_solvent_physics)?;
     augment_v1_to_v2_features(&v1)
 }
 
@@ -2615,7 +2666,16 @@ pub fn try_extract_nmr_graph_features_t25_1(
     mol: &AnalytMol,
     solvent: Option<&str>,
 ) -> Result<NmrGraphFeatures, NmrGnnError> {
-    let v1 = try_extract_nmr_graph_features(mol, solvent)?;
+    try_extract_nmr_graph_features_t25_1_for_model(mol, solvent, true)
+}
+
+/// Extract `T25.1` features (`108`-dim) with explicit model-version gating for `H2O/D2O`.
+pub fn try_extract_nmr_graph_features_t25_1_for_model(
+    mol: &AnalytMol,
+    solvent: Option<&str>,
+    has_solvent_physics: bool,
+) -> Result<NmrGraphFeatures, NmrGnnError> {
+    let v1 = try_extract_nmr_graph_features_for_model(mol, solvent, has_solvent_physics)?;
     augment_v1_to_t25_1_features(&v1)
 }
 
@@ -4648,6 +4708,15 @@ impl NmrGnnBundle {
         Ok(preds)
     }
 
+    /// Returns `true` when this bundle consumes the 5-d continuous `solvent_physics` features
+    /// (`v0.19.3+`). Legacy `v0.19.2` bundles (`false`) preserve legacy index `3` for `H2O/D2O`.
+    pub fn uses_solvent_physics(&self) -> bool {
+        self.version == FERRIC_NMRGNN_VERSION_V2
+            && self.v2.as_ref().is_some_and(|v| {
+                v.c13.has_solvent_physics || v.h1.as_ref().is_some_and(|h| h.has_solvent_physics)
+            })
+    }
+
     /// Predict ¹³C or ¹H chemical shifts along with the component's canonical Murcko scaffold hash
     /// (`None` if acyclic) in a single graph-feature extraction pass.
     pub fn predict_with_scaffold_hash(
@@ -4657,6 +4726,7 @@ impl NmrGnnBundle {
         is_c13: bool,
         allow_untrained: bool,
     ) -> Result<(Vec<AtomShiftPrediction>, Option<u64>), NmrGnnError> {
+        let use_solv_phys = self.uses_solvent_physics();
         let features = if self.version == FERRIC_NMRGNN_VERSION_V2 {
             let nf = self
                 .v2
@@ -4664,12 +4734,12 @@ impl NmrGnnBundle {
                 .map(|v| v.c13.node_feat_dim)
                 .unwrap_or(NODE_FEAT_DIM_V2);
             if nf == NODE_FEAT_DIM_V2_HBOND {
-                try_extract_nmr_graph_features_t25_1(mol, solvent)?
+                try_extract_nmr_graph_features_t25_1_for_model(mol, solvent, use_solv_phys)?
             } else {
-                try_extract_nmr_graph_features_v2(mol, solvent)?
+                try_extract_nmr_graph_features_v2_for_model(mol, solvent, use_solv_phys)?
             }
         } else {
-            try_extract_nmr_graph_features(mol, solvent)?
+            try_extract_nmr_graph_features_for_model(mol, solvent, false)?
         };
         let scaffold_hash = compute_murcko_scaffold_hash(&features);
         let all = self.forward_all_heavy_atoms(&features, is_c13, allow_untrained)?;

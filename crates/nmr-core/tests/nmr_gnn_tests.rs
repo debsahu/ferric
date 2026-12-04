@@ -2,8 +2,10 @@
 
 use nmr_core::octet_analyt::nmr_gnn::{
     compute_murcko_scaffold_hash, compute_murcko_scaffold_key, extract_nmr_graph_features,
-    extract_nmr_graph_features_v2, is_solvent_missing, solvent_to_index, solvent_to_physics,
-    try_extract_nmr_graph_features, try_extract_nmr_graph_features_t25_1,
+    extract_nmr_graph_features_v2, is_solvent_missing, solvent_to_index,
+    solvent_to_index_for_model, solvent_to_index_legacy_v0192, solvent_to_physics,
+    try_extract_nmr_graph_features, try_extract_nmr_graph_features_for_model,
+    try_extract_nmr_graph_features_t25_1, try_extract_nmr_graph_features_t25_1_for_model,
     try_extract_nmr_graph_features_v2, EdgeGatedLayerV2, GineEnsemble, GineLayer, GineMember,
     GnnBundleMetadata, LayerNormParams, NmrGnnBundle, NmrGnnError, NmrGnnV2Bundle,
     NmrGnnV2Ensemble, NmrGnnV2Member, QuantLinear, TrainScaffoldTable, UncertaintyCalibrationV1,
@@ -11,6 +13,10 @@ use nmr_core::octet_analyt::nmr_gnn::{
     FERRIC_NMRGNN_VERSION_V2, HBOND_FEAT_DIM, MAX_ATOMS, MAX_BUNDLE_BYTES, NODE_FEAT_DIM,
     NODE_FEAT_DIM_V2, NODE_FEAT_DIM_V2_HBOND, SOLVENT_DIM, SOLVENT_PHYS_DIM,
     SOLVENT_TOTAL_DIM_T25_1,
+};
+use nmr_core::octet_analyt::nmr_predict::{
+    is_exchanging_solvent, try_predict_nmr_with_options, NmrNucleus, NmrPredictOptions,
+    NmrPredictorMode,
 };
 use nmr_core::octet_analyt::{AnalytAtom, AnalytBond, AnalytMol, BondStereoTag};
 use nmr_core::octet_mol::{
@@ -3468,4 +3474,121 @@ fn test_t27_10_comma_solvent_physics_preservation_and_mixture_isolation() {
         assert!(!p.solvent_missing);
         assert_eq!(p.canonical_key, "D2O");
     }
+}
+
+#[test]
+fn test_p1_1_v0192_legacy_bundle_h2o_d2o_gating() {
+    assert_eq!(solvent_to_index_legacy_v0192(Some("90% H2O/10% D2O")), 3);
+    assert_eq!(solvent_to_index_legacy_v0192(Some("H2O")), 3);
+    assert_eq!(
+        solvent_to_index_for_model(Some("90% H2O/10% D2O"), false),
+        3
+    );
+    assert_eq!(solvent_to_index_for_model(Some("90% H2O/10% D2O"), true), 6);
+
+    let mol = AnalytMol::from_smiles("CC(=O)NC(C)C(=O)O").expect("valid peptide-like acid");
+
+    // 1. Feature extractor gating: legacy model sees s3, v0.19.3 model sees s6 + H2O/D2O physics
+    let f_legacy =
+        try_extract_nmr_graph_features_for_model(&mol, Some("90% H2O/10% D2O"), false).unwrap();
+    assert_eq!(f_legacy.solvent_idx, 3);
+    assert_eq!(f_legacy.solvent_onehot[3], 1.0);
+
+    let f_v0193 =
+        try_extract_nmr_graph_features_t25_1_for_model(&mol, Some("90% H2O/10% D2O"), true)
+            .unwrap();
+    assert_eq!(f_v0193.solvent_idx, 6);
+    assert_eq!(f_v0193.solvent_onehot[6], 1.0);
+    assert!(!f_v0193.solvent_missing);
+
+    // 2. Real shipped v0.19.2 bundle (`has_solvent_physics == false`) must keep exact index 3
+    // mapping for "90% H2O/10% D2O", matching "D2O" predictions bit-for-bit and differing from s6.
+    let v2_shipped =
+        NmrGnnBundle::from_bytes(include_bytes!("../data/nmr_gnn_v2.bin")).expect("decode v0.19.2");
+    assert!(
+        !v2_shipped.uses_solvent_physics(),
+        "shipped v0.19.2 bundle must report uses_solvent_physics=false"
+    );
+
+    let c13_h2o_d2o = v2_shipped
+        .predict_c13(&mol, Some("90% H2O/10% D2O"))
+        .unwrap();
+    let c13_d2o = v2_shipped.predict_c13(&mol, Some("D2O")).unwrap();
+    let c13_unrep = v2_shipped.predict_c13(&mol, Some("Unreported")).unwrap();
+    assert_eq!(c13_h2o_d2o.len(), c13_d2o.len());
+    for (a, b) in c13_h2o_d2o.iter().zip(c13_d2o.iter()) {
+        assert_eq!(
+            a.mu_ppm, b.mu_ppm,
+            "v0.19.2 bundle must give bit-identical 13C prediction for 90% H2O/10% D2O vs D2O"
+        );
+    }
+    assert!(
+        c13_h2o_d2o
+            .iter()
+            .zip(c13_unrep.iter())
+            .any(|(a, b)| (a.mu_ppm - b.mu_ppm).abs() > 1e-5),
+        "v0.19.2 bundle must route 90% H2O/10% D2O to legacy s3 (not s6 Unreported)"
+    );
+
+    let h1_h2o_d2o = v2_shipped
+        .predict_h1(&mol, Some("90% H2O/10% D2O"))
+        .unwrap();
+    let h1_d2o = v2_shipped.predict_h1(&mol, Some("D2O")).unwrap();
+    for (a, b) in h1_h2o_d2o.iter().zip(h1_d2o.iter()) {
+        assert_eq!(
+            a.mu_ppm, b.mu_ppm,
+            "v0.19.2 bundle must give bit-identical 1H prediction for 90% H2O/10% D2O vs D2O"
+        );
+    }
+}
+
+#[test]
+fn test_p2_6_d2o_vs_h2o_d2o_exchangeable_h_suppression() {
+    assert!(is_exchanging_solvent("D2O"));
+    assert!(is_exchanging_solvent("heavy water"));
+    assert!(!is_exchanging_solvent("90% H2O/10% D2O"));
+    assert!(!is_exchanging_solvent("H2O/D2O"));
+
+    let eth = AnalytMol::from_smiles("CCO").expect("ethanol");
+    let opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        ..Default::default()
+    };
+    let pred_d2o = try_predict_nmr_with_options(&eth, NmrNucleus::H1, Some("D2O"), &opts)
+        .expect("predict ethanol in D2O");
+    let pred_90_10 =
+        try_predict_nmr_with_options(&eth, NmrNucleus::H1, Some("90% H2O/10% D2O"), &opts)
+            .expect("predict ethanol in 90% H2O/10% D2O");
+
+    assert_eq!(
+        pred_d2o.signals.len(),
+        2,
+        "pure D2O (s3) must suppress exchangeable OH, keeping only CH3 and CH2"
+    );
+    assert_eq!(
+        pred_90_10.signals.len(),
+        3,
+        "90% H2O/10% D2O (s6) must score exchangeable OH (CH3, CH2, and OH)"
+    );
+    assert!(pred_90_10
+        .signals
+        .iter()
+        .any(|s| s.broad && s.group_label == "OH"));
+    assert!(!pred_d2o.signals.iter().any(|s| s.broad));
+
+    // Also verify GnnOnly pipeline retains OH in 90% H2O/10% D2O and suppresses it in pure D2O
+    let v2_shipped =
+        NmrGnnBundle::from_bytes(include_bytes!("../data/nmr_gnn_v2.bin")).expect("decode v0.19.2");
+    let gnn_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::GnnOnly,
+        custom_gnn: Some(&v2_shipped),
+        ..Default::default()
+    };
+    let gnn_d2o = try_predict_nmr_with_options(&eth, NmrNucleus::H1, Some("D2O"), &gnn_opts)
+        .expect("gnn predict ethanol in D2O");
+    let gnn_90_10 =
+        try_predict_nmr_with_options(&eth, NmrNucleus::H1, Some("90% H2O/10% D2O"), &gnn_opts)
+            .expect("gnn predict ethanol in 90% H2O/10% D2O");
+    assert_eq!(gnn_d2o.signals.len(), 2);
+    assert_eq!(gnn_90_10.signals.len(), 3);
 }
