@@ -3337,3 +3337,98 @@ fn test_macrocycles_80_to_120_heavy_atoms_108d_invariance_and_gnn_inference() {
         }
     }
 }
+
+#[test]
+fn test_t27_10_comma_solvent_physics_preservation_and_mixture_isolation() {
+    // Canonical single solvents with parenthetical formula lists, comma-separated TMS/DSS
+    // internal standards, or recovered abbreviations/typos must keep valid bulk physics.
+    let preserved = [
+        (
+            "Dimethylsulphoxide-D6 (DMSO-D6, C2D6SO)",
+            1usize,
+            "DMSO-d6",
+            46.7f32,
+            0.00f32,
+            0.76f32,
+            1.00f32,
+        ),
+        ("CDCL3,TMS", 0, "CDCl3", 4.81, 0.44, 0.00, 0.58),
+        ("CDCl3, 0.03% v/v TMS", 0, "CDCl3", 4.81, 0.44, 0.00, 0.58),
+        ("MeOH", 2, "CD3OD", 32.7, 0.98, 0.66, 0.60),
+        ("CD3COCD", 4, "Acetone-d6", 20.7, 0.08, 0.48, 0.71),
+        ("DMCO-d6", 1, "DMSO-d6", 46.7, 0.00, 0.76, 1.00),
+        ("90% H2O, 10% D2O", 3, "D2O", 78.4, 1.17, 0.47, 1.09),
+        (
+            "Tetrahydrofuran-D8 (THF-D8, C4D4O)",
+            6,
+            "THF-d8",
+            7.58,
+            0.00,
+            0.55,
+            0.58,
+        ),
+        (
+            "Trifluoroacetic Acid (TFA-D1, C2DF3O2)",
+            6,
+            "TFA-d1",
+            8.55,
+            1.96,
+            0.00,
+            0.50,
+        ),
+    ];
+    for (raw, exp_idx, exp_key, exp_eps, exp_alpha, exp_beta, exp_pi) in preserved {
+        assert_eq!(
+            solvent_to_index(Some(raw)),
+            exp_idx,
+            "solvent_idx mismatch for {raw}"
+        );
+        let p = solvent_to_physics(Some(raw));
+        assert!(
+            !p.solvent_missing,
+            "expected solvent_missing=false for {raw}, got {p:?}"
+        );
+        assert_eq!(p.solvent_idx, exp_idx);
+        assert_eq!(p.canonical_key, exp_key);
+        assert!((p.eps_r - exp_eps).abs() < 1e-4);
+        assert!((p.alpha - exp_alpha).abs() < 1e-4);
+        assert!((p.beta - exp_beta).abs() < 1e-4);
+        assert!((p.pi_star - exp_pi).abs() < 1e-4);
+    }
+
+    // Genuine mixtures (slash/plus/comma-separated), locant-comma unmapped solvents,
+    // and aqueous/organic mixtures must stay s6 (Other) with zeroed physics.
+    let isolated = [
+        ("CDCl3/CD3OD", "mixture"),
+        ("DMSO-d6/D2O", "mixture"),
+        ("DMSO-d6, DMCO-d6, CD3OD, CDCl3", "mixture"),
+        ("CDCl3, CD3OD", "mixture"),
+        (
+            "Chloroform-D1 (CDCl3) + Dimethylsulphoxide (DMSO-D6, C2D6SO)",
+            "mixture",
+        ),
+        (
+            "Chloroform-D1 (CDCl3) + Methanol-D4 (CD3OD) (9:1)",
+            "mixture",
+        ),
+        ("CDCl3 + THF-d8", "mixture"),
+        ("acetone-d6 + 1 drop D2O", "mixture"),
+        ("1,2-Dichlorobenzene-d4", "other_unmapped"),
+        ("2,2,2-Trifluoroethanol-d3", "other_unmapped"),
+        ("CD3CN or CDCL3", "missing"),
+        ("CDCl3, unknown", "missing"),
+    ];
+    for (raw, exp_key) in isolated {
+        assert_eq!(solvent_to_index(Some(raw)), 6, "expected s6 for {raw}");
+        let p = solvent_to_physics(Some(raw));
+        assert!(
+            p.solvent_missing,
+            "expected solvent_missing=true for {raw}, got {p:?}"
+        );
+        assert_eq!(p.solvent_idx, 6);
+        assert_eq!(p.canonical_key, exp_key);
+        assert_eq!(p.to_feature_array(), [1.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+    assert_eq!(solvent_to_index(Some("H2O+D2O")), 3);
+    assert!(!solvent_to_physics(Some("H2O+D2O")).solvent_missing);
+}

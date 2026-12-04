@@ -203,6 +203,7 @@ fn canonical_class_mask(s: &str) -> u8 {
         || s.contains("(ch3)2so")
         || s.contains("cd3socd3")
         || s.contains("me2so")
+        || has_word_token(s, "dmco-d6")
     {
         mask |= 1 << 1;
     }
@@ -213,6 +214,7 @@ fn canonical_class_mask(s: &str) -> u8 {
         || s.contains("cd3oh")
         || s.contains("ch3od")
         || s.contains("ch3oh")
+        || has_word_token(s, "meoh")
     {
         mask |= 1 << 2;
     }
@@ -231,6 +233,7 @@ fn canonical_class_mask(s: &str) -> u8 {
     if s.contains("acetone")
         || s.contains("(cd3)2co")
         || s.contains("cd3cocd3")
+        || has_word_token(s, "cd3cocd")
         || s.contains("propanone-d6")
     {
         mask |= 1 << 4;
@@ -249,14 +252,33 @@ fn split_mixture_components(s: &str) -> Vec<&str> {
     let bytes = s.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0usize;
+    let mut paren_depth = 0usize;
     for i in 0..bytes.len() {
         let b = bytes[i];
+        if b == b'(' {
+            paren_depth += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            continue;
+        }
         let is_non_numeric_colon = b == b':'
             && !(i > 0
                 && i + 1 < bytes.len()
                 && bytes[i - 1].is_ascii_digit()
                 && bytes[i + 1].is_ascii_digit());
-        if matches!(b, b'+' | b'/' | b'&' | b';') || is_non_numeric_colon {
+        // Commas at top level split distinct mixture/additive parts (e.g. "CDCl3, TMS" or
+        // "CDCl3, CD3OD"), whereas parenthetical alias lists "(DMSO-D6, C2D6SO)" and IUPAC
+        // locants "1,2-dichlorobenzene" must not fragment a single solvent.
+        let is_top_level_list_comma = b == b','
+            && paren_depth == 0
+            && !(i > 0
+                && i + 1 < bytes.len()
+                && bytes[i - 1].is_ascii_digit()
+                && bytes[i + 1].is_ascii_digit());
+        if matches!(b, b'+' | b'/' | b'&' | b';') || is_non_numeric_colon || is_top_level_list_comma
+        {
             parts.push(s[start..i].trim());
             start = i + 1;
         }
@@ -438,7 +460,7 @@ fn known_non_canonical_solvent_physics(s: &str) -> Option<SolventPhysics> {
         || s.contains("c5h5n")
     {
         ("Pyridine-d5", 12.4, 0.00, 0.64, 0.87)
-    } else if s.contains("ethanol")
+    } else if has_word_token(s, "ethanol")
         || s.contains("c2d5od")
         || s.contains("cd3cd2od")
         || has_word_token(s, "etoh")
@@ -475,7 +497,14 @@ fn known_non_canonical_solvent_physics(s: &str) -> Option<SolventPhysics> {
         ("Dioxane", 2.21, 0.00, 0.37, 0.55)
     } else if s.contains("nitromethane") || s.contains("cd3no2") || s.contains("ch3no2") {
         ("CD3NO2", 35.9, 0.22, 0.06, 0.85)
-    } else if s.contains("c6d5cl") || s.contains("c6h5cl") || s.contains("chlorobenzene") {
+    } else if !s.contains("dichlorobenzene")
+        && !s.contains("trichlorobenzene")
+        && !s.contains("hexachlorobenzene")
+        && (s.contains("c6d5cl")
+            || s.contains("c6h5cl")
+            || has_word_token(s, "chlorobenzene")
+            || s.contains("chlorobenzene-d"))
+    {
         ("C6D5Cl", 5.62, 0.00, 0.07, 0.71)
     } else if has_word_token(s, "meoh") {
         ("MeOH", 32.7, 0.98, 0.66, 0.60)
@@ -510,7 +539,6 @@ fn is_explicitly_missing_solvent_str(s: &str) -> bool {
         || s.contains("cpmas")
         || has_word_token(s, "neat")
         || has_word_token(s, "or")
-        || s.contains(',')
 }
 
 /// Map a solvent string to [`SolventPhysics`] (`solvent_missing`, `eps_r`, `alpha`, `beta`, `pi_star`)
@@ -538,7 +566,15 @@ pub fn solvent_to_physics(solvent: Option<&str>) -> SolventPhysics {
         return SolventPhysics::missing(6, "mixture");
     }
 
+    let mask = canonical_class_mask(&s);
+    if mask.count_ones() >= 2 {
+        return SolventPhysics::missing(6, "mixture");
+    }
+
     if let Some(p) = known_non_canonical_solvent_physics(&s) {
+        if mask != 0 {
+            return SolventPhysics::missing(6, "mixture");
+        }
         return p;
     }
 
