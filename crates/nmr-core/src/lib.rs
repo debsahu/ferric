@@ -33,6 +33,7 @@ pub mod evo_graph;
 pub mod excited_state;
 pub mod fid;
 pub mod fidnet;
+pub mod fig_pdf;
 pub mod idp_propensity;
 pub mod idp_solver;
 pub mod joint_idp_solver;
