@@ -5644,9 +5644,10 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
         }),
         NmrPredictorMode::HoseOnly | NmrPredictorMode::Additivity => None,
     };
-    // Gate the H2O/D2O -> s6 index change on v0.19.3+ bundles (`uses_solvent_physics() == true`)
-    // so legacy v0.19.2 GNN weights continue to receive legacy index 3 for "90% H2O/10% D2O".
-    let use_v0193_h2o_idx = gnn_opt.is_none_or(|g| g.uses_solvent_physics());
+    // Gate the H2O/D2O -> s6 index change on a loaded v0.19.3+ GNN bundle (`uses_solvent_physics() == true`).
+    // When no GNN is loaded (HoseOnly / Additivity) or a v0.19.2 GNN is loaded, keep legacy index 3
+    // so shipped ONMR v2 HOSE solvent tables and v0.19.2 GNN weights both see legacy D2O for "90% H2O/10% D2O".
+    let use_v0193_h2o_idx = gnn_opt.is_some_and(|g| g.uses_solvent_physics());
     let solv_idx = nmr_gnn::solvent_to_index_for_model(solvent_clean, use_v0193_h2o_idx);
     let canon_solv = (solv_idx < 6).then(|| nmr_gnn::solvent_name_from_index(solv_idx));
 

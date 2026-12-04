@@ -10,11 +10,11 @@
 
 use nmr_core::octet_analyt::nmr_gnn::{
     augment_v1_to_t25_1_features, augment_v1_to_v2_features, compute_murcko_scaffold_key,
-    count_p1_6_ring_feature_diffs, solvent_name_from_index, solvent_to_index, solvent_to_physics,
-    try_extract_nmr_graph_features, NmrGnnBundle, NmrGraphFeatures, TrainScaffoldTable,
-    EDGE_FEAT_DIM, EDGE_FEAT_DIM_V2, FERRIC_NMRGNN_VERSION_V2, MAX_ATOMS, NODE_FEAT_DIM,
-    NODE_FEAT_DIM_V2, NODE_FEAT_DIM_V2_HBOND, SOLVENT_DIM, SOLVENT_NAMES, SOLVENT_PHYS_DIM,
-    SOLVENT_PHYS_NAMES,
+    count_p1_6_ring_feature_diffs, solvent_name_from_index, solvent_to_index_for_model,
+    solvent_to_physics, try_extract_nmr_graph_features, NmrGnnBundle, NmrGraphFeatures,
+    TrainScaffoldTable, EDGE_FEAT_DIM, EDGE_FEAT_DIM_V2, FERRIC_NMRGNN_VERSION_V2, MAX_ATOMS,
+    NODE_FEAT_DIM, NODE_FEAT_DIM_V2, NODE_FEAT_DIM_V2_HBOND, SOLVENT_DIM, SOLVENT_NAMES,
+    SOLVENT_PHYS_DIM, SOLVENT_PHYS_NAMES,
 };
 use nmr_core::octet_analyt::nmr_predict::{
     all_hose_codes, fnv1a_code_hash, perceive_topological_env, NmrNucleus, OnmrShiftTable,
@@ -47,6 +47,35 @@ const CALC_PROP_KEYS: [&str; 6] = [
 enum TargetAgg {
     Mean,
     Median,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SolventPolicy {
+    LegacyV0192,
+    V0193,
+}
+
+impl SolventPolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::LegacyV0192 => "legacy_v0192",
+            Self::V0193 => "v0193",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "legacy_v0192" => Ok(Self::LegacyV0192),
+            "v0193" => Ok(Self::V0193),
+            other => Err(format!(
+                "Invalid --solvent-policy '{other}': expected 'legacy_v0192' or 'v0193'"
+            )),
+        }
+    }
+
+    fn uses_v0193_h2o_idx(self) -> bool {
+        matches!(self, Self::V0193)
+    }
 }
 
 impl TargetAgg {
@@ -132,6 +161,8 @@ struct ExportMeta {
     target_agg: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_heavy_atoms: Option<usize>,
+    #[serde(default)]
+    solvent_policy: String,
     stats: FilterAuditStats,
 }
 
@@ -205,10 +236,11 @@ fn print_usage() {
         "Usage:\n\
          1) Export features from NMRShiftDB2 SDF:\n\
             export_nmrshiftdb_features --sdf <path.sd> --out-dir <dir> [--limit <N>] \\\n\
-              [--max-heavy-atoms <N>] [--target-agg mean|median] [--dump-raw-spectra <path.jsonl|.tsv>] [--compare-ring-fix]\n\
+              [--max-heavy-atoms <N>] [--target-agg mean|median] [--solvent-policy legacy_v0192|v0193] \\\n\
+              [--dump-raw-spectra <path.jsonl|.tsv>] [--compare-ring-fix]\n\
          2) Build strictly train-only ONMR v2 HOSE tables:\n\
             export_nmrshiftdb_features --build-hose (--features-dir <dir> | --sdf <path.sd>) \\\n\
-              [--max-heavy-atoms <N>] --split-json <train_keys.json> --out-onmr <full.onmr> --out-pruned-onmr <pruned.onmr>\n\
+              [--max-heavy-atoms <N>] [--solvent-policy legacy_v0192|v0193] --split-json <train_keys.json> --out-onmr <full.onmr> --out-pruned-onmr <pruned.onmr>\n\
          3) Run Rust FERRIC_NMRGNN_V1 inference on exported features (PyTorch parity / eval):\n\
             export_nmrshiftdb_features --predict-bundle <nmr_gnn_v1.bin> --features-dir <dir> \\\n\
               [--split-json <keys.json>] --out-preds <preds.json>\n\
@@ -216,7 +248,8 @@ fn print_usage() {
             export_nmrshiftdb_features --build-scaffolds --features-dir <dir> \\\n\
               --split-json <train_keys.json> --out-scaffolds <nmr_train_scaffolds_v2.bin>\n\n\
          Options:\n\
-           --max-heavy-atoms <N>  Maximum heavy atoms per exported SDF molecule (default: {DEFAULT_MAX_HEAVY_ATOMS}, valid: {MIN_HEAVY_ATOMS}..={MAX_ATOMS})"
+           --max-heavy-atoms <N>                 Maximum heavy atoms per exported SDF molecule (default: {DEFAULT_MAX_HEAVY_ATOMS}, valid: {MIN_HEAVY_ATOMS}..={MAX_ATOMS})\n\
+           --solvent-policy legacy_v0192|v0193   H2O/D2O routing during export (default: v0193; use legacy_v0192 for Arm 0 baseline)"
     );
 }
 
@@ -252,6 +285,7 @@ fn run() -> Result<(), String> {
     let mut feature_version: u32 = 1;
     let mut max_heavy_atoms: usize = DEFAULT_MAX_HEAVY_ATOMS;
     let mut max_heavy_atoms_explicit = false;
+    let mut solvent_policy = SolventPolicy::V0193;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -364,6 +398,13 @@ fn run() -> Result<(), String> {
                 max_heavy_atoms = val;
                 max_heavy_atoms_explicit = true;
             }
+            "--solvent-policy" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--solvent-policy requires 'legacy_v0192' or 'v0193'")?;
+                solvent_policy = SolventPolicy::parse(raw)?;
+            }
             other => return Err(format!("Unknown argument: {other}")),
         }
         i += 1;
@@ -403,6 +444,7 @@ fn run() -> Result<(), String> {
             &pruned_p,
             limit,
             max_heavy_atoms,
+            solvent_policy,
         );
     }
 
@@ -417,6 +459,7 @@ fn run() -> Result<(), String> {
         compare_ring_fix,
         feature_version,
         max_heavy_atoms,
+        solvent_policy,
     )
 }
 
@@ -434,6 +477,7 @@ fn run_export_sdf(
     compare_ring_fix: bool,
     feature_version: u32,
     max_heavy_atoms: usize,
+    solvent_policy: SolventPolicy,
 ) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
 
@@ -490,6 +534,7 @@ fn run_export_sdf(
         compare_ring_fix,
         feature_version,
         max_heavy_atoms,
+        solvent_policy,
         &mut stats,
         |rec, raw_specs, st| {
             if let Some(ref mut rw) = raw_w {
@@ -619,6 +664,7 @@ fn run_export_sdf(
         edge_attr_dtype: "float32".to_string(),
         target_agg: target_agg.as_str().to_string(),
         max_heavy_atoms: Some(max_heavy_atoms),
+        solvent_policy: solvent_policy.as_str().to_string(),
         stats: stats.clone(),
     };
     let meta_json =
@@ -627,7 +673,7 @@ fn run_export_sdf(
         .map_err(|e| format!("write meta.json failed: {e}"))?;
 
     println!(
-        "Exported {} solvent-grouped records (from {} accepted spectra, {} unique InChIKey-14, {} 13C atoms, {} 1H atoms, agg={}, max_heavy_atoms={}) to {}",
+        "Exported {} solvent-grouped records (from {} accepted spectra, {} unique InChIKey-14, {} 13C atoms, {} 1H atoms, agg={}, max_heavy_atoms={}, solvent_policy={}) to {}",
         stats.exported_records,
         stats.spectra_accepted,
         stats.exported_unique_inchikey14,
@@ -635,6 +681,7 @@ fn run_export_sdf(
         stats.exported_h1_atoms,
         target_agg.as_str(),
         max_heavy_atoms,
+        solvent_policy.as_str(),
         out_dir.display()
     );
     println!(
@@ -788,6 +835,7 @@ fn run_build_hose(
     out_pruned: &Path,
     limit: Option<usize>,
     max_heavy_atoms: usize,
+    solvent_policy: SolventPolicy,
 ) -> Result<(), String> {
     let train_keys = load_split_key_set(split_json)?;
 
@@ -906,6 +954,7 @@ fn run_build_hose(
             false,
             2,
             max_heavy_atoms,
+            solvent_policy,
             &mut stats,
             |rec, _, _| {
                 ingest_record(&rec.exported);
@@ -1213,6 +1262,7 @@ fn process_sdf_stream<F>(
     compare_ring_fix: bool,
     feature_version: u32,
     max_heavy_atoms: usize,
+    solvent_policy: SolventPolicy,
     stats: &mut FilterAuditStats,
     mut on_record: F,
 ) -> Result<(), String>
@@ -1250,6 +1300,7 @@ where
                             compare_ring_fix,
                             feature_version,
                             max_heavy_atoms,
+                            solvent_policy,
                             stats,
                         );
                         for (idx, item) in processed.into_iter().enumerate() {
@@ -1348,10 +1399,10 @@ fn parse_indexed_property(raw: &str) -> (Option<String>, BTreeMap<usize, String>
     (None, map)
 }
 
-/// Classify any non-calculated spectrum's solvent string into `0..=6`.
+/// Classify any non-calculated spectrum's solvent string into `0..=6` under the chosen policy.
 /// `"Unreported"`, `"Unknown"`, or omitted `<Solvent>` cleanly map to `6` (`"Other"`).
-fn classify_nmr_solvent(raw: Option<&str>) -> (usize, &'static str) {
-    let idx = solvent_to_index(raw);
+fn classify_nmr_solvent(raw: Option<&str>, solvent_policy: SolventPolicy) -> (usize, &'static str) {
+    let idx = solvent_to_index_for_model(raw, solvent_policy.uses_v0193_h2o_idx());
     (idx, solvent_name_from_index(idx))
 }
 
@@ -1361,6 +1412,7 @@ fn process_single_sdf_record(
     compare_ring_fix: bool,
     feature_version: u32,
     max_heavy_atoms: usize,
+    solvent_policy: SolventPolicy,
     stats: &mut FilterAuditStats,
 ) -> (Vec<ProcessedRecord>, Vec<RawSpectrumDumpEntry>) {
     let mol_raw = &rec.molecule;
@@ -1540,8 +1592,14 @@ fn process_single_sdf_record(
             } else {
                 None
             });
-        let (solv_idx, solv_name) = classify_nmr_solvent(solv_str);
-        let solv_phys = solvent_to_physics(solv_str);
+        let (solv_idx, solv_name) = classify_nmr_solvent(solv_str, solvent_policy);
+        let mut solv_phys = solvent_to_physics(solv_str);
+        if matches!(solvent_policy, SolventPolicy::LegacyV0192)
+            && solv_idx == 3
+            && solv_phys.canonical_key == "H2O/D2O"
+        {
+            solv_phys = solvent_to_physics(Some("D2O"));
+        }
         let bucket_subkey = if feature_version >= 3 {
             solv_phys.canonical_key.to_string()
         } else {

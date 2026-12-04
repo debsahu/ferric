@@ -3592,3 +3592,63 @@ fn test_p2_6_d2o_vs_h2o_d2o_exchangeable_h_suppression() {
     assert_eq!(gnn_d2o.signals.len(), 2);
     assert_eq!(gnn_90_10.signals.len(), 3);
 }
+
+#[test]
+fn test_minor_hose_only_uses_legacy_h2o_d2o_index() {
+    use nmr_core::octet_analyt::nmr_predict::{
+        all_hose_codes, fnv1a_code_hash, perceive_topological_env, try_predict_nmr_with_options,
+        NmrNucleus, NmrPredictOptions, NmrPredictorMode, OnmrShiftTable, OnmrTables, ShiftSource,
+    };
+
+    let mol = AnalytMol::from_smiles("CC").expect("ethane");
+    let env = perceive_topological_env(&mol);
+    let codes = all_hose_codes(&env, 0);
+    let lv = codes.len() - 1;
+    let base_hash = fnv1a_code_hash(NmrNucleus::C13, &codes[lv]);
+    let solv_hash_d2o = fnv1a_code_hash(NmrNucleus::C13, &format!("D2O|{}", codes[lv]));
+
+    let tables = OnmrTables {
+        c13: OnmrShiftTable {
+            hashes: vec![base_hash],
+            shifts_centi_ppm: vec![1500],
+            sds_centi_ppm: vec![50],
+            counts: vec![20],
+        },
+        h1: OnmrShiftTable::default(),
+        solvent_c13: Some(OnmrShiftTable {
+            hashes: vec![solv_hash_d2o],
+            shifts_centi_ppm: vec![3250],
+            sds_centi_ppm: vec![50],
+            counts: vec![20],
+        }),
+        solvent_h1: None,
+    };
+
+    let hose_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::HoseOnly,
+        custom_hose: Some(&tables),
+        custom_gnn: None,
+    };
+    let pred_90_10 =
+        try_predict_nmr_with_options(&mol, NmrNucleus::C13, Some("90% H2O/10% D2O"), &hose_opts)
+            .expect("hose predict 90/10 H2O/D2O");
+    let pred_d2o = try_predict_nmr_with_options(&mol, NmrNucleus::C13, Some("D2O"), &hose_opts)
+        .expect("hose predict D2O");
+    let pred_unrep =
+        try_predict_nmr_with_options(&mol, NmrNucleus::C13, Some("Unreported"), &hose_opts)
+            .expect("hose predict Unreported");
+
+    assert_eq!(pred_90_10.signals.len(), 1);
+    assert_eq!(pred_90_10.signals[0].source, ShiftSource::Hose);
+    assert_eq!(
+        pred_90_10.signals[0].solvent.as_deref(),
+        Some("D2O"),
+        "HoseOnly without a GNN must look up legacy D2O solvent table for 90% H2O/10% D2O"
+    );
+    assert!((pred_90_10.signals[0].shift_ppm - 32.50).abs() < 1e-6);
+    assert_eq!(
+        pred_90_10.signals[0].shift_ppm,
+        pred_d2o.signals[0].shift_ppm
+    );
+    assert!((pred_unrep.signals[0].shift_ppm - 15.00).abs() < 1e-6);
+}
