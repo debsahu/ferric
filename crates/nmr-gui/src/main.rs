@@ -34,10 +34,23 @@ use nmr_core::c13_detected::{
 use nmr_core::classify::{
     DataState, ExperimentDimensionality, ExperimentVendor, ProblemRegime, PulseSequenceClass,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use nmr_core::csp::read_sparky_peak_list;
+use nmr_core::csp::{
+    align_peak_list_to_2d_spectrum, analyze_2d_ligand_series, parse_sparky_peak_list_str,
+    quadratic_bound_fraction, sparky_records_to_assigned_peaks, Alignment2DConfig,
+    AssignedAmidePeak, CspAlphaMode, ExchangeMode, LigandSeriesAnalysisResult,
+    LigandSeriesCondition, LigandSeriesConfig, ResidueCspTrajectory, SparkyPeakRecord,
+};
 use nmr_core::evaluate::{score, to_reference, Metrics};
 use nmr_core::evo_graph::{assign_evo_graph_from_peaks, EvoGraphConfig};
 use nmr_core::fid::read_bruker_fid_2d_from_bytes;
 use nmr_core::fid::read_bruker_fid_3d_from_bytes;
+use nmr_core::fig_pdf::{
+    default_publication_palette, render_multi_page_pdf, ContourViewBox, IsothermCurveSeries,
+    OverlayLayerPdf, OverlayPdfSpec, PeakAnnotation2D, PdfFigurePage, ResidueBarDatum,
+    SummaryFigurePdfSpec, ThresholdLineSpec, ZoomConditionLayer, ZoomGridPdfSpec, ZoomPanelSpec,
+};
 use nmr_core::idp_propensity::{PropensityConfig, PropensityReport};
 use nmr_core::idp_solver::{
     assign_idp_13c_cpu, idp_to_reference, register_and_build_con_dipeptide_systems, IdpSolverConfig,
@@ -107,13 +120,13 @@ use nmr_core::solver::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use nmr_core::spectrum::{
-    read_bruker_pdata_2d, read_bruker_pdata_3d, read_nmrpipe_2d, read_nmrpipe_3d, read_ucsf_2d,
-    read_ucsf_3d, resolve_bruker_pdata_dir,
+    read_bruker_pdata_2d, read_bruker_pdata_3d, read_bruker_pdata_title, read_nmrpipe_2d,
+    read_nmrpipe_3d, read_ucsf_2d, read_ucsf_3d, resolve_bruker_pdata_dir,
 };
 use nmr_core::spectrum::{
-    read_bruker_pdata_2d_from_bytes, read_bruker_pdata_3d_from_bytes, read_nmrpipe_2d_from_bytes,
-    read_nmrpipe_3d_from_bytes, read_ucsf_2d_from_bytes, read_ucsf_3d_from_bytes, Spectrum2D,
-    Spectrum3D,
+    format_bruker_title_bytes, read_bruker_pdata_2d_from_bytes, read_bruker_pdata_3d_from_bytes,
+    read_nmrpipe_2d_from_bytes, read_nmrpipe_3d_from_bytes, read_ucsf_2d_from_bytes,
+    read_ucsf_3d_from_bytes, Spectrum2D, Spectrum3D,
 };
 use nmr_core::spinsystems::{build_spin_systems, SpinSystem, Tolerances};
 use nmr_core::stereospec::{
@@ -128,7 +141,8 @@ use nmr_gpu::GpuEngine;
 use nmr_gui::idp_joint_panel::CasAxisConsistency;
 #[cfg(not(target_arch = "wasm32"))]
 use nmr_gui::ingest_panel::{
-    ingest_dropped_files_native, load_native_path_1d_or_workspace, sanitize_user_path_input,
+    ingest_dropped_files_native, load_native_path_1d_or_workspace, resolve_macos_fileloc_path,
+    sanitize_user_path_input,
 };
 #[cfg(target_arch = "wasm32")]
 use nmr_gui::ingest_panel::{
@@ -150,7 +164,11 @@ use nmr_gui::{
     },
     demo_preset::{build_builtin_demo_suite, BUILTIN_DEMO_SUITE_SEED},
     dosy_panel::{render_dosy_panel, DosyPanelAction, DosyPanelState},
-    dynamics_panel::{DynamicsStudioOutput, DynamicsStudioPanel, DynamicsStudioTab},
+    dynamics_panel::{
+        generate_pymol_csp_script, parse_ligand_conc_um_from_title, CspAlphaMetricUi,
+        CspExchangeModeUi, DynamicsStudioOutput, DynamicsStudioPanel, DynamicsStudioTab,
+        Overlaid2dConditionInput,
+    },
     idp_joint_panel::{
         joint_route_color, joint_route_short_code, CasDirection, CasSlotEntry, IdpJointAction,
         IdpJointPanelState, IdpRegimeSelection,
@@ -2028,6 +2046,7 @@ struct IngestLoadedPayload {
     plan: IngestExecutionPlan,
     run_full_pipeline: bool,
     loaded_2d_list: Vec<(String, PulseSequenceClass, Option<&'static str>, Spectrum2D)>,
+    loaded_2d_titles: Vec<Option<String>>,
     cubes_3d: Vec<(String, PulseSequenceClass, Spectrum3D)>,
     loaded_1d_specs: Vec<nmr_core::nmr1d::Spectrum1D>,
     ingested_recipes: BTreeMap<String, ProcessingRecipe>,
@@ -2130,6 +2149,7 @@ fn load_ingest_plan_payload(
     let mut load_errors: Vec<String> = Vec::new();
     let mut loaded_2d_list: Vec<(String, PulseSequenceClass, Option<&'static str>, Spectrum2D)> =
         Vec::new();
+    let mut loaded_2d_titles: Vec<Option<String>> = Vec::new();
     let mut cubes_3d: Vec<(String, PulseSequenceClass, Spectrum3D)> = Vec::new();
     let mut processed_fids = 0usize;
 
@@ -2250,6 +2270,7 @@ fn load_ingest_plan_payload(
         match item.experiment.dimensionality {
             ExperimentDimensionality::Dim2D | ExperimentDimensionality::Pseudo3D => {
                 let mut loaded_2d: Option<Spectrum2D> = None;
+                let mut loaded_2d_title: Option<String> = item.experiment.title.clone();
                 let mut item_err: Option<String> = None;
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(ref path) = item.resolved_path {
@@ -2270,6 +2291,9 @@ fn load_ingest_plan_payload(
                                 ExperimentVendor::NmrPipe => read_nmrpipe_2d(path),
                                 ExperimentVendor::Bruker => {
                                     let pdata = resolve_bruker_pdata_dir(path, "2rr");
+                                    if let Some(t) = read_bruker_pdata_title(&pdata) {
+                                        loaded_2d_title = Some(t);
+                                    }
                                     read_bruker_pdata_2d(&pdata)
                                 }
                                 _ => Err("Unsupported 2D vendor format".to_string()),
@@ -2395,6 +2419,16 @@ fn load_ingest_plan_payload(
                                             rr,
                                         ) {
                                             Ok(s2) => {
+                                                let k_title = if pfx.is_empty() {
+                                                    "title".to_string()
+                                                } else {
+                                                    format!("{pfx}/title")
+                                                };
+                                                if let Some(t) = find_mem_file(rel, &k_title)
+                                                    .and_then(format_bruker_title_bytes)
+                                                {
+                                                    loaded_2d_title = Some(t);
+                                                }
                                                 found_s2 = Some(s2);
                                                 break;
                                             }
@@ -2429,6 +2463,7 @@ fn load_ingest_plan_payload(
 
                 if let Some(s2) = loaded_2d {
                     loaded_2d_list.push((disp.clone(), cls, item.solver_exp_name, s2));
+                    loaded_2d_titles.push(loaded_2d_title);
                 } else if item.experiment.dimensionality == ExperimentDimensionality::Dim2D
                     || plan.selected_experiments.len() == 1
                 {
@@ -2769,6 +2804,7 @@ fn load_ingest_plan_payload(
         plan,
         run_full_pipeline,
         loaded_2d_list,
+        loaded_2d_titles,
         cubes_3d,
         loaded_1d_specs,
         ingested_recipes,
@@ -3145,7 +3181,7 @@ impl Default for NmrWorkbenchApp {
             water_undo_stack_2d: KeyedSnapshotStack::default(),
             water_undo_stack_3d: KeyedSnapshotStack::default(),
             octet_app,
-            dosy_panel: DosyPanelState::default(),
+            dosy_panel: DosyPanelState::new_empty(),
             metabolomics_panel: MetabolomicsStudioPanel::new(),
             solver_kind: GuiSolverKind::default(),
             regime_kind: GuiRegimeKind::default(),
@@ -3196,7 +3232,7 @@ impl Default for NmrWorkbenchApp {
             dynamics_panel: DynamicsStudioPanel::new(),
             show_dynamics_panel: false,
             stack1d_panel: Stack1dState::default(),
-            show_stack1d_panel: true,
+            show_stack1d_panel: false,
             show_strips_dock: false,
             show_strip_details_drawer: false,
             last_sequence_ribbon_rect: None,
@@ -3250,7 +3286,7 @@ impl Default for NmrWorkbenchApp {
             show_integrative_af_window: false,
             workflow_dag_panel: WorkflowDagPanel::new(),
             show_workflow_dag_window: false,
-            assign_setup_drawer: AssignSetupDrawerState::new(),
+            assign_setup_drawer: AssignSetupDrawerState::closed(),
             idp_joint_panel: IdpJointPanelState::new(),
             joint_idp_result: None,
             joint_route_by_res: BTreeMap::new(),
@@ -3429,8 +3465,39 @@ fn match_cas_slot_for_ingest(
     None
 }
 
+/// Startup launch configuration for [`NmrWorkbenchApp`] (`T28.1`).
+///
+/// Desktop binaries default to a clean empty workspace (`load_demo = false`) unless explicitly
+/// launched with `--demo` or `FERRIC_LOAD_DEMO=1`. Browser showcase builds (`wasm32`) pass
+/// `load_demo = true` explicitly from `fn main()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkbenchLaunchOptions {
+    pub load_demo: bool,
+}
+
+impl WorkbenchLaunchOptions {
+    /// Resolve desktop launch options from CLI `--demo` or `FERRIC_LOAD_DEMO=1` (`T28.1`).
+    pub fn from_env_and_args() -> Self {
+        let arg_demo = std::env::args().any(|a| a == "--demo");
+        let env_demo = std::env::var("FERRIC_LOAD_DEMO")
+            .map(|v| {
+                let t = v.trim();
+                t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+            })
+            .unwrap_or(false);
+        Self {
+            load_demo: arg_demo || env_demo,
+        }
+    }
+}
+
 impl NmrWorkbenchApp {
+    #[allow(dead_code)]
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::new_with_options(cc, WorkbenchLaunchOptions::default())
+    }
+
+    fn new_with_options(cc: &eframe::CreationContext<'_>, opts: WorkbenchLaunchOptions) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         let mut style = (*cc.egui_ctx.style_of(egui::Theme::Dark)).clone();
         style.visuals = egui::Visuals::dark();
@@ -3494,7 +3561,9 @@ impl NmrWorkbenchApp {
             ..Self::default()
         };
 
-        app.load_builtin_demo_suite();
+        if opts.load_demo {
+            app.load_builtin_demo_suite();
+        }
         app
     }
 
@@ -3752,29 +3821,31 @@ impl NmrWorkbenchApp {
                         self.status_msg = "Small molecule mode — 2D chemical sketcher".to_string();
                     }
                     SmallMoleculeView::Dosy => {
-                        if self.dosy_panel.peaks.is_empty() {
-                            self.dosy_panel = DosyPanelState::with_synthetic_demo();
-                        }
                         self.workspace_mode = WorkspaceMode::Dosy;
-                        self.status_msg = format!(
-                            "Small molecule mode — DOSY ({} diffusion components)",
-                            self.dosy_panel.peaks.len()
-                        );
+                        self.status_msg = if self.dosy_panel.peaks.is_empty() {
+                            "Small molecule mode — DOSY (empty workspace)".to_string()
+                        } else {
+                            format!(
+                                "Small molecule mode — DOSY ({} diffusion components)",
+                                self.dosy_panel.peaks.len()
+                            )
+                        };
                     }
                 }
             }
             WorkbenchMode::Metabolomics => {
-                if self.metabolomics_panel.samples.is_empty() {
-                    self.metabolomics_panel.load_demo_cohort();
-                }
                 self.workspace_mode = WorkspaceMode::Metabolomics;
                 self.show_stack1d_panel = false;
                 self.show_mol3d_viewport = false;
                 self.show_strips_dock = false;
-                self.status_msg = format!(
-                    "Metabolomics mode — {} cohort spectra",
-                    self.metabolomics_panel.samples.len()
-                );
+                self.status_msg = if self.metabolomics_panel.samples.is_empty() {
+                    "Metabolomics mode — empty cohort (load samples or demo)".to_string()
+                } else {
+                    format!(
+                        "Metabolomics mode — {} cohort spectra",
+                        self.metabolomics_panel.samples.len()
+                    )
+                };
             }
         }
     }
@@ -5225,6 +5296,18 @@ impl NmrWorkbenchApp {
                 self.has_structure_or_dynamics = true;
                 self.workspace_mode = WorkspaceMode::ProteinNmr;
                 self.sync_mol3d_from_app();
+                if !self.dynamics_panel.csp_trajectories.is_empty() {
+                    if let Some(proj) = self
+                        .dynamics_panel
+                        .build_overlay_projection(QuantitativeTrack::LigandCsp)
+                    {
+                        self.apply_dynamics_panel_output(DynamicsStudioOutput {
+                            overlay_projection: Some(proj),
+                            ..Default::default()
+                        });
+                        return;
+                    }
+                }
                 self.status_msg = format!(
                     "Loaded 3D structure from {source_label}: {}",
                     self.mol3d_panel.status_banner
@@ -5281,7 +5364,683 @@ impl NmrWorkbenchApp {
         }
     }
 
-    fn apply_dynamics_panel_output(&mut self, out: DynamicsStudioOutput) {
+    fn collect_overlaid_2d_series_for_csp(&self) -> Vec<Overlaid2dConditionInput> {
+        let mut out = Vec::new();
+        let default_prot = self.dynamics_panel.csp_protein_conc_um.max(0.1);
+        if self.primary_2d_visible && self.hsqc_spec.is_some() {
+            let active_pg = self.workbook.pages_2d.get(self.workbook.active_2d_idx);
+            let title = active_pg
+                .and_then(|pg| pg.experiment_title.clone())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    active_pg
+                        .map(|pg| pg.subtitle.clone())
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| self.primary_2d_label.clone());
+            let (def_pos, _) = contour_palette_for_theme(0, self.paper_white_canvas);
+            let pos_rgba = active_pg.and_then(|pg| pg.custom_pos_rgba).unwrap_or(def_pos);
+            let parsed = parse_ligand_conc_um_from_title(&title)
+                .or_else(|| parse_ligand_conc_um_from_title(&self.primary_2d_label));
+            let ligand_conc_um = parsed.map(|(l, _)| l).unwrap_or(0.0);
+            let protein_conc_um = parsed.and_then(|(_, p)| p).unwrap_or(default_prot);
+            out.push(Overlaid2dConditionInput {
+                page_id: active_pg.map(|pg| pg.id),
+                label: self.primary_2d_label.clone(),
+                title,
+                pos_rgba,
+                ligand_conc_um,
+                protein_conc_um,
+                is_apo: parsed.is_none_or(|(l, _)| l <= 0.0),
+            });
+        }
+        for (lbl, ov) in &self.overlay_layers {
+            if !ov.visible {
+                continue;
+            }
+            let matching_pg = ov
+                .page_id
+                .and_then(|pid| self.workbook.pages_2d.iter().find(|pg| pg.id == pid));
+            let title = matching_pg
+                .and_then(|pg| pg.experiment_title.clone())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    matching_pg
+                        .map(|pg| pg.subtitle.clone())
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| lbl.clone());
+            let parsed = parse_ligand_conc_um_from_title(&title)
+                .or_else(|| parse_ligand_conc_um_from_title(lbl));
+            let ligand_conc_um = parsed.map(|(l, _)| l).unwrap_or(0.0);
+            let protein_conc_um = parsed.and_then(|(_, p)| p).unwrap_or(default_prot);
+            out.push(Overlaid2dConditionInput {
+                page_id: ov.page_id,
+                label: lbl.clone(),
+                title,
+                pos_rgba: ov.pos_rgba,
+                ligand_conc_um,
+                protein_conc_um,
+                is_apo: parsed.is_some_and(|(l, _)| l <= 0.0),
+            });
+        }
+        out
+    }
+
+    fn send_overlaid_2d_series_to_ligand_csp(&mut self) {
+        let conds = self.collect_overlaid_2d_series_for_csp();
+        let n = conds.len();
+        self.dynamics_panel.load_overlaid_2d_series(conds);
+        self.workspace_mode = WorkspaceMode::ProteinNmr;
+        self.workbench_mode = WorkbenchMode::Dynamics;
+        self.dynamics_view = DynamicsView::Exchange;
+        self.show_dynamics_panel = true;
+        self.show_relax_panel = false;
+        self.show_stack1d_panel = false;
+        self.has_structure_or_dynamics = true;
+        self.status_msg = format!("Sent {n} 2D spectrum condition(s) to Ligand CSP Studio");
+    }
+
+    fn collect_overlaid_2d_spectra_for_csp(&self) -> Result<Vec<LigandSeriesCondition>, String> {
+        let mut ordered = self.dynamics_panel.overlaid_2d_series.clone();
+        if ordered.is_empty() {
+            return Err(
+                "No overlaid 2D spectra queued; open 'ol' and click 'Send Overlaid 2D Series -> Ligand CSP'."
+                    .to_string(),
+            );
+        }
+        if let Some(apo_pos) = ordered.iter().position(|c| c.is_apo) {
+            if apo_pos > 0 {
+                let apo = ordered.remove(apo_pos);
+                ordered.insert(0, apo);
+            }
+        }
+        let mut out = Vec::with_capacity(ordered.len());
+        for c in &ordered {
+            let page = c
+                .page_id
+                .and_then(|pid| self.workbook.pages_2d.iter().find(|pg| pg.id == pid))
+                .or_else(|| self.workbook.pages_2d.iter().find(|pg| pg.title == c.label))
+                .ok_or_else(|| format!("2D page '{}' is no longer loaded in workbook", c.label))?;
+            let display_label = if !c.title.trim().is_empty() {
+                c.title.clone()
+            } else {
+                c.label.clone()
+            };
+            out.push(LigandSeriesCondition {
+                label: display_label,
+                spectrum: page.spec.clone(),
+                protein_conc_um: c.protein_conc_um.max(0.1),
+                ligand_conc_um: c.ligand_conc_um.max(0.0),
+            });
+        }
+        Ok(out)
+    }
+
+    fn resolve_csp_apo_peaks(
+        &self,
+        apo_spectrum: Option<&Spectrum2D>,
+    ) -> Result<Vec<AssignedAmidePeak>, String> {
+        let text = self.dynamics_panel.csp_sparky_list_text.trim();
+        if !text.is_empty() {
+            let recs = parse_sparky_peak_list_str(text)?;
+            let peaks = sparky_records_to_assigned_peaks(&recs, false);
+            if peaks.is_empty() {
+                return Err("No assigned backbone amide peaks found in pasted Sparky .list".to_string());
+            }
+            return Ok(peaks);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path_str = self.dynamics_panel.csp_sparky_list_path.trim();
+            if !path_str.is_empty() {
+                let recs = read_sparky_peak_list(Path::new(path_str))?;
+                let peaks = sparky_records_to_assigned_peaks(&recs, false);
+                if peaks.is_empty() {
+                    return Err(format!(
+                        "No assigned backbone amide peaks found in Sparky .list '{path_str}'"
+                    ));
+                }
+                return Ok(peaks);
+            }
+        }
+
+        let mut assigned: Vec<AssignedAmidePeak> = Vec::new();
+        let mut seen_seq = BTreeSet::new();
+        if let Some(ref ar) = self.assign_res {
+            for (ss_idx, &pos) in ar.position.iter().enumerate() {
+                if pos < 0 {
+                    continue;
+                }
+                let seq_idx = pos as usize;
+                let Some(ss) = self.systems.get(ss_idx) else {
+                    continue;
+                };
+                let seq_id = self
+                    .seq_ids
+                    .get(seq_idx)
+                    .copied()
+                    .unwrap_or((seq_idx + 1) as i32);
+                if !seen_seq.insert(seq_id) {
+                    continue;
+                }
+                let res_name = self
+                    .sequence
+                    .get(seq_idx)
+                    .cloned()
+                    .unwrap_or_else(|| "RES".to_string());
+                assigned.push(AssignedAmidePeak {
+                    seq_index: seq_idx,
+                    seq_id,
+                    res_name,
+                    h_ppm: ss.h,
+                    n_ppm: ss.n,
+                });
+            }
+        }
+        if !assigned.is_empty() {
+            assigned.sort_by_key(|p| p.seq_index);
+            return Ok(assigned);
+        }
+
+        if let Some(spec) = apo_spectrum {
+            let picked = pick_hsqc_2d(spec, &PickerConfig::default());
+            if !picked.is_empty() {
+                return Ok(picked
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, p)| AssignedAmidePeak {
+                        seq_index: i,
+                        seq_id: (i + 1) as i32,
+                        res_name: "RES".to_string(),
+                        h_ppm: p.h,
+                        n_ppm: p.n,
+                    })
+                    .collect());
+            }
+        }
+
+        Err(
+            "Provide a Sparky .list (path or paste text) or load assigned HN/N peaks to run 2D CSP analysis."
+                .to_string(),
+        )
+    }
+
+    fn apply_ligand_series_result_to_panel(
+        &mut self,
+        res: LigandSeriesAnalysisResult,
+    ) -> Option<nmr_gui::dynamics_panel::QuantitativeOverlayProjection> {
+        let mut trajs: Vec<ResidueCspTrajectory> = Vec::with_capacity(res.residues.len());
+        for r in &res.residues {
+            let mut traj = if let Some(ref ft) = r.fast_trajectory {
+                ft.clone()
+            } else {
+                ResidueCspTrajectory {
+                    seq_index: r.seq_index,
+                    seq_id: r.seq_id,
+                    res_name: r.res_name.clone(),
+                    apo_h_ppm: r.apo_h_ppm,
+                    apo_n_ppm: r.apo_n_ppm,
+                    points: Vec::new(),
+                    max_observed_csp_ppm: r.effective_csp_ppm,
+                }
+            };
+            // Always surface effective CSP (min bound CSP in slow exchange, trajectory max in fast)
+            traj.max_observed_csp_ppm = r.effective_csp_ppm;
+            trajs.push(traj);
+        }
+        self.dynamics_panel.csp_trajectories = trajs;
+        self.dynamics_panel.csp_threshold = Some(res.thresholds.clone());
+        self.dynamics_panel.csp_fit = res.fast_kd_fit.clone();
+        self.dynamics_panel.selected_seq_id = res
+            .residues
+            .iter()
+            .filter(|r| !r.low_snr)
+            .max_by(|a, b| a.effective_csp_ppm.total_cmp(&b.effective_csp_ppm))
+            .map(|r| r.seq_id)
+            .or_else(|| res.residues.first().map(|r| r.seq_id));
+
+        let sig_count = res
+            .residues
+            .iter()
+            .filter(|r| !r.low_snr && r.significant_binding_site)
+            .count();
+        let kd_note = match (res.primary_kd_um, res.primary_kd_sd_um) {
+            (Some(k), Some(sd)) => format!(" | Kd = {k:.2} ± {sd:.2} µM"),
+            (Some(k), None) => format!(" | Kd = {k:.2} µM"),
+            _ => String::new(),
+        };
+        let align_note = res
+            .apo_alignment
+            .as_ref()
+            .map(|a| {
+                format!(
+                    " | align ({:+.4}, {:+.3}) ppm ({}/{})",
+                    a.delta_h_ppm, a.delta_n_ppm, a.matched_count, a.entries.len()
+                )
+            })
+            .unwrap_or_default();
+        let status = format!(
+            "Analyzed {} 2D conditions ({} residues, mode={}, {} significant sites{}{})",
+            res.condition_labels.len(),
+            res.residues.len(),
+            res.resolved_mode.as_str(),
+            sig_count,
+            align_note,
+            kd_note,
+        );
+        self.dynamics_panel.csp_series_result = Some(res);
+        if (!self.dynamics_panel.csp_sparky_list_text.trim().is_empty()
+            || !self.dynamics_panel.csp_sparky_list_path.trim().is_empty())
+            && (self.peaks.iter().all(|p| p.c.is_some()) || self.peak_2d_labels.is_empty())
+        {
+            let _ = self.apply_sparky_list_to_2d_spectra(true);
+        }
+        self.dynamics_panel.csp_series_status = status.clone();
+        self.status_msg = status;
+
+        if self.mol3d_panel.ensemble.is_some() || !self.sequence.is_empty() {
+            self.dynamics_panel
+                .build_overlay_projection(QuantitativeTrack::LigandCsp)
+        } else {
+            None
+        }
+    }
+
+    fn build_csp_vector_pdf_bytes(&self) -> Result<Vec<u8>, String> {
+        struct PdfLayerInput<'a> {
+            title: String,
+            spec: &'a Spectrum2D,
+            pos: RgbaColor,
+            neg: RgbaColor,
+            base: f64,
+            factor: f64,
+            num_levels: usize,
+            show_neg: bool,
+            nudge: [f64; 2],
+        }
+        let mut pages: Vec<PdfFigurePage<'_>> = Vec::new();
+        let mut layer_specs: Vec<PdfLayerInput<'_>> = Vec::new();
+
+        let to_rgba = |c: [f32; 4]| -> RgbaColor {
+            RgbaColor::rgba(
+                (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+            )
+        };
+
+        if self.primary_2d_visible {
+            if let Some(pg) = self.workbook.pages_2d.get(self.workbook.active_2d_idx) {
+                let (def_p, def_n) = contour_palette_for_theme(0, true);
+                let pos = to_rgba(pg.custom_pos_rgba.unwrap_or(def_p));
+                let neg = to_rgba(pg.custom_neg_rgba.unwrap_or(def_n));
+                let title = pg
+                    .experiment_title
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&pg.title)
+                    .to_string();
+                layer_specs.push(PdfLayerInput {
+                    title,
+                    spec: &pg.spec,
+                    pos,
+                    neg,
+                    base: pg.base_level.max(1e-6) as f64,
+                    factor: pg.level_factor.max(1.05) as f64,
+                    num_levels: (pg.num_levels as usize).clamp(1, 24),
+                    show_neg: pg.show_negative,
+                    nudge: [pg.ppm_nudge[0] as f64, pg.ppm_nudge[1] as f64],
+                });
+            }
+        }
+        for (idx, (lbl, ov)) in self.overlay_layers.iter().enumerate() {
+            if !ov.visible {
+                continue;
+            }
+            let Some(pg) = ov
+                .page_id
+                .and_then(|pid| self.workbook.pages_2d.iter().find(|p| p.id == pid))
+                .or_else(|| self.workbook.pages_2d.iter().find(|p| &p.title == lbl))
+            else {
+                continue;
+            };
+            let (def_p, def_n) = default_publication_palette(idx + 1);
+            let pos = if ov.custom_color || pg.custom_pos_rgba.is_some() {
+                to_rgba(pg.custom_pos_rgba.unwrap_or(ov.pos_rgba))
+            } else {
+                def_p
+            };
+            let neg = if ov.custom_color || pg.custom_neg_rgba.is_some() {
+                to_rgba(pg.custom_neg_rgba.unwrap_or(ov.neg_rgba))
+            } else {
+                def_n
+            };
+            let title = pg
+                .experiment_title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(lbl)
+                .to_string();
+            layer_specs.push(PdfLayerInput {
+                title,
+                spec: &pg.spec,
+                pos,
+                neg,
+                base: ov.base_level.max(1e-6) as f64,
+                factor: ov.level_factor.max(1.05) as f64,
+                num_levels: (ov.num_levels as usize).clamp(1, 24),
+                show_neg: ov.show_negative,
+                nudge: [ov.ppm_nudge[0] as f64, ov.ppm_nudge[1] as f64],
+            });
+        }
+
+        if !layer_specs.is_empty() {
+            let view = if (self.view_h_left - self.view_h_right).abs() > 1e-4
+                && (self.view_n_top - self.view_n_bottom).abs() > 1e-4
+            {
+                ContourViewBox::new(
+                    self.view_h_left.max(self.view_h_right) as f64,
+                    self.view_h_left.min(self.view_h_right) as f64,
+                    self.view_n_top.min(self.view_n_bottom) as f64,
+                    self.view_n_top.max(self.view_n_bottom) as f64,
+                )
+            } else {
+                ContourViewBox::from_spectrum_y_ascending(layer_specs[0].spec)
+            };
+
+            let mut layers = Vec::with_capacity(layer_specs.len());
+            for (i, item) in layer_specs.iter().enumerate() {
+                let scale_factor = self
+                    .dynamics_panel
+                    .csp_series_result
+                    .as_ref()
+                    .and_then(|sr| sr.scale_factors.get(i).copied())
+                    .unwrap_or(1.0)
+                    .max(1e-6);
+                let mut l =
+                    OverlayLayerPdf::new(item.spec, item.title.as_str(), item.base / scale_factor, i);
+                l.pos_color = item.pos;
+                l.neg_color = item.neg;
+                l.level_factor = item.factor;
+                l.num_levels = item.num_levels;
+                l.show_negative = item.show_neg;
+                l.ppm_nudge = item.nudge;
+                layers.push(l);
+            }
+            let mut overlay_spec = OverlayPdfSpec::new("FERRIC 2D NMR Overlay", view, layers);
+            if let Some(ref sr) = self.dynamics_panel.csp_series_result {
+                overlay_spec.subtitle = Some(format!(
+                    "Regime: {} | {} >=2sigma binding sites",
+                    sr.resolved_mode.as_str(),
+                    sr.thresholds.significant_seq_ids.len()
+                ));
+                overlay_spec.peaks = sr
+                    .residues
+                    .iter()
+                    .filter(|r| !r.low_snr && r.significant_binding_site)
+                    .take(16)
+                    .map(|r| {
+                        PeakAnnotation2D::new(
+                            format!("{}{}", r.res_name, r.seq_id),
+                            r.apo_h_ppm,
+                            r.apo_n_ppm,
+                        )
+                    })
+                    .collect();
+            }
+            pages.push(PdfFigurePage::Overlay2D(overlay_spec));
+
+            if let Some(ref sr) = self.dynamics_panel.csp_series_result {
+                let mut ranked = sr.residues.clone();
+                ranked.sort_by(|a, b| b.effective_csp_ppm.total_cmp(&a.effective_csp_ppm));
+                let panels: Vec<ZoomPanelSpec> = ranked
+                    .into_iter()
+                    .filter(|r| !r.low_snr && r.effective_csp_ppm > 0.0)
+                    .take(8)
+                    .map(|r| ZoomPanelSpec {
+                        title: format!("{}{}", r.res_name, r.seq_id),
+                        subtitle: r
+                            .matched_bound_peak
+                            .map(|(bh, bn)| format!("Bound ({bh:.2}, {bn:.1})")),
+                        view: ContourViewBox::around_point(
+                            r.apo_h_ppm,
+                            r.apo_n_ppm,
+                            0.14,
+                            0.70,
+                            false,
+                        ),
+                        apo_h_ppm: r.apo_h_ppm,
+                        apo_n_ppm: r.apo_n_ppm,
+                        bound_peak_ppm: r.matched_bound_peak.map(|(bh, bn)| [bh, bn]),
+                        retention_pct: r.apo_retention_last.map(|v| v * 100.0),
+                        csp_ppm: Some(r.effective_csp_ppm),
+                        low_snr: r.low_snr,
+                    })
+                    .collect();
+                if !panels.is_empty() {
+                    let zoom_layers: Vec<ZoomConditionLayer<'_>> = layer_specs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, item)| {
+                            let scale_factor = sr.scale_factors.get(i).copied().unwrap_or(1.0).max(1e-6);
+                            let mut zl = ZoomConditionLayer::new(
+                                item.spec,
+                                item.title.as_str(),
+                                item.base / scale_factor,
+                                i,
+                            );
+                            zl.pos_color = item.pos;
+                            zl.neg_color = item.neg;
+                            zl.level_factor = item.factor;
+                            zl.num_levels = item.num_levels;
+                            zl.show_negative = item.show_neg;
+                            zl.ppm_nudge = item.nudge;
+                            zl
+                        })
+                        .collect();
+                    pages.push(PdfFigurePage::ZoomStripGrid(ZoomGridPdfSpec::new(
+                        "Perturbed Binding Hotspot Zoom Strips",
+                        zoom_layers,
+                        panels,
+                        4,
+                        2,
+                    )));
+                }
+            }
+        }
+
+        let residue_bars: Vec<ResidueBarDatum> = if let Some(ref sr) = self.dynamics_panel.csp_series_result {
+            sr.residues
+                .iter()
+                .map(|r| ResidueBarDatum {
+                    seq_id: r.seq_id,
+                    label: format!("{}{}", r.res_name, r.seq_id),
+                    csp_ppm: r.effective_csp_ppm,
+                    retention_pct: r.apo_retention_last.map(|v| v * 100.0),
+                    low_snr: r.low_snr,
+                    highlighted: r.significant_binding_site,
+                })
+                .collect()
+        } else {
+            let t2 = self
+                .dynamics_panel
+                .csp_threshold
+                .as_ref()
+                .map(|t| t.threshold_2sigma_ppm)
+                .unwrap_or(f64::INFINITY);
+            self.dynamics_panel
+                .csp_trajectories
+                .iter()
+                .map(|t| ResidueBarDatum {
+                    seq_id: t.seq_id,
+                    label: format!("{}{}", t.res_name, t.seq_id),
+                    csp_ppm: t.max_observed_csp_ppm,
+                    retention_pct: None,
+                    low_snr: false,
+                    highlighted: t.max_observed_csp_ppm >= t2,
+                })
+                .collect()
+        };
+
+        if !residue_bars.is_empty() {
+            let max_csp = residue_bars
+                .iter()
+                .map(|r| r.csp_ppm)
+                .fold(0.0_f64, f64::max)
+                .max(0.10);
+            let cap_val = self
+                .dynamics_panel
+                .csp_cap_ppm
+                .filter(|c| c.is_finite() && *c > 0.0)
+                .map(|c| c as f64)
+                .unwrap_or(max_csp);
+            let mut thresholds = Vec::new();
+            if let Some(ref th) = self.dynamics_panel.csp_threshold {
+                thresholds.push(ThresholdLineSpec {
+                    value: th.threshold_1sigma_ppm,
+                    label: "mean + 1sigma".to_string(),
+                    color: default_publication_palette(5).0,
+                    dashed: true,
+                });
+                thresholds.push(ThresholdLineSpec {
+                    value: th.threshold_2sigma_ppm,
+                    label: "mean + 2sigma".to_string(),
+                    color: default_publication_palette(0).1,
+                    dashed: true,
+                });
+            }
+            let mut kd_plots = Vec::new();
+            if let Some(ref fit) = self.dynamics_panel.csp_fit {
+                let mut ranked = self.dynamics_panel.csp_trajectories.clone();
+                ranked.sort_by(|a, b| b.max_observed_csp_ppm.total_cmp(&a.max_observed_csp_ppm));
+                let p_nom = ranked
+                    .first()
+                    .and_then(|t| t.points.first())
+                    .map(|p| p.protein_conc_um)
+                    .unwrap_or(self.dynamics_panel.csp_protein_conc_um)
+                    .max(0.1);
+                for (idx, traj) in ranked.into_iter().take(6).enumerate() {
+                    let pts: Vec<[f64; 2]> = traj
+                        .points
+                        .iter()
+                        .filter_map(|p| p.csp_ppm.map(|y| [p.ligand_conc_um, y]))
+                        .collect();
+                    if pts.len() < 2 {
+                        continue;
+                    }
+                    let dmax = fit
+                        .global_ddelta_max_by_seq_id
+                        .iter()
+                        .find(|&&(sid, _, _)| sid == traj.seq_id)
+                        .map(|&(_, dm, _)| dm)
+                        .unwrap_or(traj.max_observed_csp_ppm.max(0.01));
+                    let (col, _) = default_publication_palette(idx);
+                    let mut fitted_curve = Vec::with_capacity(61);
+                    let l_max = pts.iter().map(|p| p[0]).fold(0.0_f64, f64::max).max(1.0);
+                    for s in 0..=60 {
+                        let l = l_max * (s as f64) / 60.0;
+                        fitted_curve.push([
+                            l,
+                            dmax * quadratic_bound_fraction(p_nom, l, fit.global_kd_um),
+                        ]);
+                    }
+                    kd_plots.push(IsothermCurveSeries {
+                        label: format!("{}{} (Fast CSP)", traj.res_name, traj.seq_id),
+                        color: col,
+                        points: pts,
+                        protein_conc_um: p_nom,
+                        kd_um: fit.global_kd_um,
+                        kd_err_um: Some(fit.global_kd_sd_um),
+                        amplitude: dmax,
+                        r_squared: 0.99,
+                        fitted_curve,
+                        x_axis_label: Some("Total [L] (uM)".to_string()),
+                        y_axis_label: Some("CSP (ppm)".to_string()),
+                    });
+                }
+            } else if let Some(ref sr) = self.dynamics_panel.csp_series_result {
+                if let Some(ref df) = sr.apo_depletion_kd_fit {
+                    let mut dep: Vec<_> = sr
+                        .residues
+                        .iter()
+                        .filter(|r| !r.low_snr && r.apo_depletion_max.unwrap_or(0.0) > 0.10)
+                        .collect();
+                    dep.sort_by(|a, b| {
+                        b.apo_depletion_max
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.apo_depletion_max.unwrap_or(0.0))
+                    });
+                    let p_nom = sr.protein_concs_um.first().copied().unwrap_or(100.0).max(0.1);
+                    for (idx, r) in dep.into_iter().take(6).enumerate() {
+                        let pts: Vec<[f64; 2]> = sr
+                            .ligand_concs_um
+                            .iter()
+                            .zip(r.apo_retention_by_step.iter())
+                            .filter_map(|(&l, rv)| rv.map(|v| [l, (1.0 - v).clamp(0.0, 1.25)]))
+                            .collect();
+                        if pts.len() < 2 {
+                            continue;
+                        }
+                        let (col, _) = default_publication_palette(idx);
+                        kd_plots.push(IsothermCurveSeries {
+                            label: format!("{}{} (Apo Depl.)", r.res_name, r.seq_id),
+                            color: col,
+                            points: pts,
+                            protein_conc_um: p_nom,
+                            kd_um: df.kd_um,
+                            kd_err_um: Some(df.kd_sd_um),
+                            amplitude: 1.0,
+                            r_squared: 0.99,
+                            fitted_curve: Vec::new(),
+                            x_axis_label: Some("Total [L] (uM)".to_string()),
+                            y_axis_label: Some("1 - I/I0".to_string()),
+                        });
+                    }
+                }
+            }
+            let kd_summary = self
+                .dynamics_panel
+                .csp_fit
+                .as_ref()
+                .map(|f| {
+                    format!(
+                        "Global 1:1 Kd = {:.2} +- {:.2} uM",
+                        f.global_kd_um, f.global_kd_sd_um
+                    )
+                })
+                .or_else(|| {
+                    self.dynamics_panel
+                        .csp_series_result
+                        .as_ref()
+                        .and_then(|sr| sr.primary_kd_um)
+                        .map(|k| format!("Global 1:1 Kd = {k:.2} uM"))
+                });
+            pages.push(PdfFigurePage::Summary(SummaryFigurePdfSpec {
+                title: "Ligand-Binding CSP, Retention & Tight-Binding Kd Summary".to_string(),
+                residues: residue_bars,
+                csp_cap_ppm: cap_val,
+                show_retention_panel: self
+                    .dynamics_panel
+                    .csp_series_result
+                    .as_ref()
+                    .is_some_and(|sr| sr.residues.iter().any(|r| r.apo_retention_last.is_some())),
+                thresholds,
+                kd_plots,
+                kd_global_summary: kd_summary,
+                ..SummaryFigurePdfSpec::default()
+            }));
+        }
+
+        if pages.is_empty() {
+            return Err("No overlaid 2D spectra or CSP trajectories to export to PDF.".to_string());
+        }
+        Ok(render_multi_page_pdf(&pages))
+    }
+
+    fn apply_dynamics_panel_output(&mut self, mut out: DynamicsStudioOutput) {
         if let Some(sid) = out.clicked_seq_id {
             let res_idx = if !self.seq_ids.is_empty() {
                 self.seq_ids.iter().position(|&id| id == sid)
@@ -5294,6 +6053,172 @@ impl NmrWorkbenchApp {
                 self.select_residue_and_sync_strip(k);
             }
         }
+        if self.dynamics_panel.pending_show_sparky_on_2d {
+            self.dynamics_panel.pending_show_sparky_on_2d = false;
+            match self.apply_sparky_list_to_2d_spectra(true) {
+                Ok((n, dh, dn)) if n > 0 => {
+                    self.workbook.two_d.show_peak_table = true;
+                    self.set_workbench_mode(WorkbenchMode::Process);
+                    let off_note = if dh.abs() > 1e-4 || dn.abs() > 1e-3 {
+                        format!(" (aligned {dh:+.4}, {dn:+.3} ppm)")
+                    } else {
+                        String::new()
+                    };
+                    let msg = format!("Plotted {n} Sparky .list peak(s) on 2D spectrum{off_note}");
+                    self.dynamics_panel.csp_series_status = msg.clone();
+                    self.status_msg = msg;
+                }
+                Ok(_) => {
+                    let msg = "Load a 1H-15N 2D spectrum first to overlay Sparky .list peaks."
+                        .to_string();
+                    self.dynamics_panel.csp_series_status = msg.clone();
+                    self.status_msg = msg;
+                }
+                Err(e) => {
+                    self.dynamics_panel.csp_series_status = e.clone();
+                    self.status_msg = e;
+                }
+            }
+        }
+        if self.dynamics_panel.pending_run_2d_csp_series {
+            self.dynamics_panel.pending_run_2d_csp_series = false;
+            match self.collect_overlaid_2d_spectra_for_csp() {
+                Ok(conditions) => {
+                    match self.resolve_csp_apo_peaks(conditions.first().map(|c| &c.spectrum)) {
+                        Ok(apo_peaks) => {
+                            let alpha_mode = match self.dynamics_panel.csp_alpha_mode {
+                                CspAlphaMetricUi::Williamson => CspAlphaMode::Williamson,
+                                CspAlphaMetricUi::Uniform010 => CspAlphaMode::UniformAlphaN(0.10),
+                                CspAlphaMetricUi::Garrett => CspAlphaMode::UniformAlphaN(0.20),
+                                CspAlphaMetricUi::Custom => {
+                                    CspAlphaMode::UniformAlphaN(self.dynamics_panel.csp_custom_alpha_n)
+                                }
+                            };
+                            let exchange_mode = match self.dynamics_panel.csp_exchange_mode {
+                                CspExchangeModeUi::Auto => ExchangeMode::Auto,
+                                CspExchangeModeUi::Fast => ExchangeMode::Fast,
+                                CspExchangeModeUi::Slow => ExchangeMode::Slow,
+                            };
+                            let cfg = LigandSeriesConfig {
+                                alpha_mode,
+                                exchange_mode,
+                                align_to_apo_spectrum: true,
+                                normalize_folded_core: self.dynamics_panel.csp_normalize_folded_core,
+                                ..LigandSeriesConfig::default()
+                            };
+                            match analyze_2d_ligand_series(&apo_peaks, &conditions, &cfg) {
+                                Ok(res) => {
+                                    if let Some(proj) = self.apply_ligand_series_result_to_panel(res) {
+                                        if out.overlay_projection.is_none() {
+                                            out.overlay_projection = Some(proj);
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = format!("2D CSP analysis error: {e}");
+                                    self.dynamics_panel.csp_series_status = msg.clone();
+                                    self.status_msg = msg;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.dynamics_panel.csp_series_status = e.clone();
+                            self.status_msg = e;
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.dynamics_panel.csp_series_status = e.clone();
+                    self.status_msg = e;
+                }
+            }
+        }
+        if self.dynamics_panel.pending_export_vector_pdf {
+            self.dynamics_panel.pending_export_vector_pdf = false;
+            match self.build_csp_vector_pdf_bytes() {
+                Ok(pdf_bytes) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let prefix = self.export_prefix.trim();
+                        let out_name = if prefix.is_empty() {
+                            "ferric_csp_report.pdf".to_string()
+                        } else {
+                            format!("{prefix}_csp_report.pdf")
+                        };
+                        if let Err(e) = std::fs::write(&out_name, &pdf_bytes) {
+                            let msg = format!("Vector PDF write error: {e}");
+                            self.dynamics_panel.csp_series_status = msg.clone();
+                            self.status_msg = msg;
+                        } else {
+                            let msg = format!(
+                                "Exported publication vector PDF ({:.1} KB) to {out_name}",
+                                (pdf_bytes.len() as f64) / 1024.0
+                            );
+                            self.dynamics_panel.csp_series_status = msg.clone();
+                            self.status_msg = msg;
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let msg = format!(
+                            "Rendered vector PDF report ({:.1} KB)",
+                            (pdf_bytes.len() as f64) / 1024.0
+                        );
+                        self.dynamics_panel.csp_series_status = msg.clone();
+                        self.status_msg = msg;
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("Vector PDF export error: {e}");
+                    self.dynamics_panel.csp_series_status = msg.clone();
+                    self.status_msg = msg;
+                }
+            }
+        }
+        if self.dynamics_panel.pending_export_pymol_pml {
+            self.dynamics_panel.pending_export_pymol_pml = false;
+            let mut csp_vals = BTreeMap::new();
+            for traj in &self.dynamics_panel.csp_trajectories {
+                csp_vals.insert(traj.seq_id, traj.max_observed_csp_ppm.max(0.0));
+            }
+            let pml = generate_pymol_csp_script(
+                &csp_vals,
+                self.dynamics_panel.csp_cap_ppm,
+                self.mol3d_panel.seq_alignment_offset,
+                self.mol3d_panel.scene_cfg.chain_filter,
+            );
+            self.dynamics_panel.last_pymol_script = Some(pml.clone());
+            self.export_text_buf = pml.clone();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let prefix = self.export_prefix.trim();
+                let out_name = if prefix.is_empty() {
+                    "ferric_csp.pml".to_string()
+                } else {
+                    format!("{prefix}_csp.pml")
+                };
+                if let Err(e) = std::fs::write(&out_name, &pml) {
+                    self.status_msg = format!("PyMOL .pml write error: {e}");
+                } else {
+                    let msg = format!(
+                        "Exported PyMOL CSP script ({} residues) to {out_name}",
+                        csp_vals.len()
+                    );
+                    self.dynamics_panel.csp_series_status = msg.clone();
+                    self.status_msg = msg;
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let msg = format!(
+                    "Generated PyMOL CSP script ({} residues) in Export modal buffer",
+                    csp_vals.len()
+                );
+                self.dynamics_panel.csp_series_status = msg.clone();
+                self.status_msg = msg;
+                self.show_text_io_modal = true;
+            }
+        }
         if let Some(proj) = out.overlay_projection {
             let count = proj.values_by_seq_id.len();
             let track_label = match proj.track {
@@ -5302,13 +6227,48 @@ impl NmrWorkbenchApp {
                 QuantitativeTrack::LigandCsp => "Ligand Titration CSP Δδ_comb",
                 _ => "Quantitative Track",
             };
-            proj.apply_to(&mut self.mol3d_panel.track_data, &self.seq_ids);
+            let mut effective_ids = self.seq_ids.clone();
+            if proj.track == QuantitativeTrack::LigandCsp {
+                // Always key LigandCsp by the CSP trajectories' own residue numbering so PDB-derived
+                // `self.seq_ids` (e.g. `105..=201` on 1SXE) still receives automatic offset alignment.
+                let (nmr_seq, nmr_ids): (Vec<String>, Vec<i32>) =
+                    if !self.dynamics_panel.csp_trajectories.is_empty() {
+                        self.dynamics_panel
+                            .csp_trajectories
+                            .iter()
+                            .map(|t| (t.res_name.clone(), t.seq_id))
+                            .unzip()
+                    } else {
+                        (self.sequence.clone(), self.seq_ids.clone())
+                    };
+                if !nmr_ids.is_empty() {
+                    if self.mol3d_panel.ensemble.is_some() {
+                        self.mol3d_panel.rebind_to_nmr_sequence(&nmr_seq, &nmr_ids);
+                    }
+                    effective_ids = nmr_ids;
+                }
+            }
+            proj.apply_to(&mut self.mol3d_panel.track_data, &effective_ids);
+            self.mol3d_panel.track_data.putty_enabled = proj.putty_enabled;
+            self.mol3d_panel.track_data.colormap = proj.colormap;
             self.show_mol3d_viewport = true;
             self.has_structure_or_dynamics = true;
             self.sync_ss_ribbon_and_concordance();
             self.mol3d_panel.rebuild_for_test();
+            if out.switch_to_structure_tab && self.mol3d_panel.ensemble.is_some() {
+                self.set_workbench_mode(WorkbenchMode::Structure);
+            }
+            let mapped_n = self.mol3d_panel.track_data.csp_ppm.len();
+            let offset_note = if self.mol3d_panel.ensemble.is_some() {
+                format!(
+                    ", {mapped_n} mapped, offset {:+}",
+                    self.mol3d_panel.seq_alignment_offset
+                )
+            } else {
+                String::new()
+            };
             self.status_msg =
-                format!("Mapped {track_label} ({count} residues) onto 3D structure putty");
+                format!("Mapped {track_label} ({count} residues{offset_note}) onto 3D structure");
         }
     }
 
@@ -6012,7 +6972,7 @@ impl NmrWorkbenchApp {
         }
     }
 
-    fn load_builtin_demo_suite(&mut self) {
+    pub fn load_builtin_demo_suite(&mut self) {
         let seed = BUILTIN_DEMO_SUITE_SEED.wrapping_add(self.sim_seed);
         match build_builtin_demo_suite(seed) {
             Ok(suite) => {
@@ -7519,6 +8479,12 @@ impl NmrWorkbenchApp {
             return;
         }
 
+        // Check Sparky `.list` assigned amide peak list (`T28.3` / `T28.4`)
+        if lower_label.ends_with(".list") || Self::looks_like_sparky_peak_list_str(trimmed) {
+            self.load_sparky_list_text(trimmed, source_label);
+            return;
+        }
+
         // Check 1D JCAMP-DX (`.jdx` / `.dx` / `##TITLE=`) or 1D `ppm\treal` trace TSV for Stack1dPanel
         if lower_label.ends_with(".jdx")
             || lower_label.ends_with(".dx")
@@ -7731,6 +8697,17 @@ impl NmrWorkbenchApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn install_single_2d_spectrum(&mut self, spec: Spectrum2D, label: String, status: String) {
+        self.install_single_2d_spectrum_with_title(spec, label, None, status);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn install_single_2d_spectrum_with_title(
+        &mut self,
+        spec: Spectrum2D,
+        label: String,
+        title: Option<String>,
+        status: String,
+    ) {
         self.bare_bruker_hint = None;
         self.prepare_workbook_for_user_append();
         self.water_undo_2d = None;
@@ -7744,9 +8721,13 @@ impl NmrWorkbenchApp {
         self.primary_ppm_nudge = [0.0, 0.0];
         self.hsqc_arc = Arc::new(spec.data.clone());
         self.hsqc_gen = self.hsqc_gen.wrapping_add(1);
-        let new_idx = self
-            .workbook
-            .add_2d_page(label.clone(), spec.clone(), false, false);
+        let new_idx = self.workbook.add_2d_page_with_title(
+            label.clone(),
+            spec.clone(),
+            false,
+            false,
+            title.as_deref(),
+        );
         self.workbook.active_2d_idx = new_idx;
         self.hsqc_spec = Some(spec);
         self.sync_overlay_layers_from_workbook();
@@ -7773,6 +8754,11 @@ impl NmrWorkbenchApp {
             self.regime_kind = GuiRegimeKind::Globular;
         }
         self.save_live_2d_into_workbook();
+        if self.peaks.iter().all(|p| p.c.is_some())
+            && !self.dynamics_panel.csp_sparky_list_text.trim().is_empty()
+        {
+            let _ = self.apply_sparky_list_to_2d_spectra(true);
+        }
         self.sync_session_from_app_fresh(&label);
         self.status_msg = status;
     }
@@ -7789,16 +8775,367 @@ impl NmrWorkbenchApp {
         )
     }
 
+    fn looks_like_sparky_peak_list_str(text: &str) -> bool {
+        let has_hdr = text.lines().take(6).any(|ln| {
+            let l = ln.to_ascii_lowercase();
+            l.contains("assignment") && l.contains("w1") && l.contains("w2")
+        });
+        if !has_hdr {
+            return false;
+        }
+        parse_sparky_peak_list_str(text)
+            .map(|recs| !recs.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn format_sparky_2d_label(rec: &SparkyPeakRecord) -> String {
+        let one = three_to_one(&rec.res_name);
+        if rec.seq_id > 0 && one != 'X' {
+            if !rec.is_sidechain {
+                return format!("{one}{}", rec.seq_id);
+            }
+            let atom_h = rec.atom_h.trim();
+            let atom_n = rec.atom_n.trim();
+            if atom_h.len() >= 4 && (atom_h.ends_with('1') || atom_h.ends_with('2')) {
+                return format!("{one}{}{atom_h}", rec.seq_id);
+            }
+            if !atom_n.is_empty() {
+                return format!("{one}{}{atom_n}", rec.seq_id);
+            }
+        }
+        let raw = rec.assignment.trim();
+        if raw.is_empty() {
+            "Peak".to_string()
+        } else {
+            raw.to_string()
+        }
+    }
+
+    fn sample_2d_bilinear(spec: &Spectrum2D, f2_ppm: f64, f1_ppm: f64) -> f64 {
+        let nx = spec.nx();
+        let ny = spec.ny();
+        if nx == 0 || ny == 0 || spec.data.len() < nx * ny {
+            return 0.0;
+        }
+        let ix_f = spec.axis_x.ppm_to_index(f2_ppm).clamp(0.0, (nx - 1) as f64);
+        let iy_f = spec.axis_y.ppm_to_index(f1_ppm).clamp(0.0, (ny - 1) as f64);
+        let ix0 = (ix_f.floor() as usize).min(nx - 1);
+        let ix1 = (ix0 + 1).min(nx - 1);
+        let iy0 = (iy_f.floor() as usize).min(ny - 1);
+        let iy1 = (iy0 + 1).min(ny - 1);
+        let tx = (ix_f - ix0 as f64) as f32;
+        let ty = (iy_f - iy0 as f64) as f32;
+        let r0 = spec.get(ix0, iy0) * (1.0 - tx) + spec.get(ix1, iy0) * tx;
+        let r1 = spec.get(ix0, iy1) * (1.0 - tx) + spec.get(ix1, iy1) * tx;
+        (r0 * (1.0 - ty) + r1 * ty) as f64
+    }
+
+    fn apply_sparky_list_to_2d_spectra(
+        &mut self,
+        align_to_spec: bool,
+    ) -> Result<(usize, f64, f64), String> {
+        let raw_text = {
+            let txt = self.dynamics_panel.csp_sparky_list_text.trim();
+            if !txt.is_empty() {
+                txt.to_string()
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let p_str = self.dynamics_panel.csp_sparky_list_path.trim();
+                    if p_str.is_empty() {
+                        return Err("No Sparky .list peak list loaded yet.".to_string());
+                    }
+                    std::fs::read_to_string(Path::new(p_str))
+                        .map_err(|e| format!("Failed to read Sparky .list '{p_str}': {e}"))?
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    return Err("No Sparky .list peak list loaded yet.".to_string());
+                }
+            }
+        };
+        let recs = parse_sparky_peak_list_str(&raw_text)?;
+        if recs.is_empty() {
+            return Err("Sparky .list contains no peaks.".to_string());
+        }
+
+        if !self.show_stack1d_panel
+            && self.workspace_mode == WorkspaceMode::ProteinNmr
+            && !self.workbook.pages_2d.is_empty()
+        {
+            self.save_live_2d_into_workbook();
+        }
+
+        let is_compat_hn_page = |pg: &nmr_gui::workbook::Stored2dPage| -> bool {
+            !pg.is_cube_3d() && !pg.is_demo && pg.nuc_x == "1H" && pg.nuc_y == "15N"
+        };
+        let compat_indices: Vec<usize> = self
+            .workbook
+            .pages_2d
+            .iter()
+            .enumerate()
+            .filter_map(|(i, pg)| is_compat_hn_page(pg).then_some(i))
+            .collect();
+
+        let all_peaks = sparky_records_to_assigned_peaks(&recs, true);
+        let min_match = if all_peaks.len() >= 3 {
+            (all_peaks.len().min(6) / 2).max(3)
+        } else {
+            all_peaks.len().max(1)
+        };
+
+        let mut per_page_reps: Vec<Option<nmr_core::csp::Alignment2DReport>> =
+            vec![None; compat_indices.len()];
+        let mut apo_compat_pos: Option<usize> = None;
+
+        let (apo_spec_opt, apo_rep_opt) = if !compat_indices.is_empty() {
+            let apo_page_id = self
+                .dynamics_panel
+                .overlaid_2d_series
+                .iter()
+                .find(|c| c.is_apo)
+                .and_then(|c| c.page_id);
+            let explicit_pos = apo_page_id.and_then(|pid| {
+                compat_indices
+                    .iter()
+                    .position(|&pi| self.workbook.pages_2d[pi].id == pid)
+            });
+
+            if align_to_spec && !all_peaks.is_empty() {
+                for (pos, &pi) in compat_indices.iter().enumerate() {
+                    per_page_reps[pos] = align_peak_list_to_2d_spectrum(
+                        &all_peaks,
+                        &self.workbook.pages_2d[pi].spec,
+                        &Alignment2DConfig::default(),
+                    )
+                    .ok();
+                }
+            }
+
+            let chosen_pos = explicit_pos
+                .or_else(|| {
+                    per_page_reps
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(pos, r_opt)| {
+                            r_opt.as_ref().map(|r| {
+                                (pos, r.matched_count, r.matched_count.saturating_sub(r.rescued_count))
+                            })
+                        })
+                        .max_by_key(|&(_, m, direct)| (m, direct))
+                        .map(|(pos, _, _)| pos)
+                })
+                .or_else(|| {
+                    compat_indices
+                        .iter()
+                        .position(|&pi| pi == self.workbook.active_2d_idx)
+                })
+                .unwrap_or(0);
+            apo_compat_pos = Some(chosen_pos);
+            let apo_rep = per_page_reps[chosen_pos]
+                .clone()
+                .filter(|r| r.matched_count >= min_match);
+            (
+                Some(self.workbook.pages_2d[compat_indices[chosen_pos]].spec.clone()),
+                apo_rep,
+            )
+        } else if self.workbook.pages_2d.is_empty()
+            && self.hsqc_spec.is_some()
+            && self.active_2d_nuclei() == ("1H", "15N")
+        {
+            let sp = self.hsqc_spec.clone();
+            let apo_rep = if align_to_spec && !all_peaks.is_empty() {
+                sp.as_ref().and_then(|s| {
+                    align_peak_list_to_2d_spectrum(&all_peaks, s, &Alignment2DConfig::default())
+                        .ok()
+                        .filter(|r| r.matched_count >= min_match)
+                })
+            } else {
+                None
+            };
+            (sp, apo_rep)
+        } else {
+            return Ok((0, 0.0, 0.0));
+        };
+
+        let (dh, dn) = apo_rep_opt
+            .as_ref()
+            .map(|r| (r.delta_h_ppm, r.delta_n_ppm))
+            .unwrap_or((0.0, 0.0));
+        let apo_matched_count = apo_rep_opt.as_ref().map(|r| r.matched_count).unwrap_or(0);
+
+        let build_peaks_and_labels =
+            |spec_opt: Option<&Spectrum2D>,
+             page_rep_opt: Option<&nmr_core::csp::Alignment2DReport>|
+             -> (Vec<Peak>, BTreeMap<(i64, i64), String>) {
+                let page_well_matched = page_rep_opt.is_some_and(|pr| {
+                    pr.matched_count >= min_match
+                        && pr.matched_count * 2 >= apo_matched_count.max(min_match)
+                });
+                let mut pks = Vec::with_capacity(recs.len());
+                let mut lbls = BTreeMap::new();
+                for (idx, rec) in recs.iter().enumerate() {
+                    let apo_entry = apo_rep_opt
+                        .as_ref()
+                        .and_then(|r| r.entries.get(idx))
+                        .filter(|e| e.matched);
+                    let page_entry = page_rep_opt
+                        .filter(|_| page_well_matched)
+                        .and_then(|r| r.entries.get(idx))
+                        .filter(|e| e.matched);
+
+                    let (mut h, mut n) = if let Some(pe) = page_entry {
+                        (pe.aligned_h_ppm, pe.aligned_n_ppm)
+                    } else if let Some(ae) = apo_entry {
+                        (ae.aligned_h_ppm, ae.aligned_n_ppm)
+                    } else {
+                        (rec.h_ppm + dh, rec.n_ppm + dn)
+                    };
+
+                    // On strongly attenuated titration planes (<50% matched), tighten surviving peaks cleanly
+                    if !page_well_matched {
+                        if let Some(sp) = spec_opt {
+                            let base_val = Self::sample_2d_bilinear(sp, h, n);
+                            if base_val > 0.0 {
+                                let (sh, sn, samp, _) = Self::snap_2d_extremum_on_spec(
+                                    sp,
+                                    h,
+                                    n,
+                                    (sp.axis_x.step_ppm.abs() * 4.0).max(0.015),
+                                    (sp.axis_y.step_ppm.abs() * 4.0).max(0.10),
+                                    false,
+                                );
+                                if samp >= base_val * 0.95 {
+                                    h = sh;
+                                    n = sn;
+                                }
+                            }
+                        }
+                    }
+
+                    let amp = spec_opt
+                        .map(|sp| Self::sample_2d_bilinear(sp, h, n))
+                        .or(rec.data_height)
+                        .or(rec.volume)
+                        .unwrap_or(1.0);
+                    let sign = if amp < 0.0 { -1 } else { 1 };
+                    pks.push(Peak {
+                        exp: "HSQC".to_string(),
+                        h,
+                        n,
+                        c: None,
+                        h2: None,
+                        sign,
+                        height: Some(amp),
+                        volume: rec.volume.or(Some(amp)),
+                    });
+                    lbls.insert(peak_label_key_2d(h, n), Self::format_sparky_2d_label(rec));
+                }
+                (pks, lbls)
+            };
+
+        if !compat_indices.is_empty() {
+            let _ = apo_compat_pos;
+            for (pos, &pi) in compat_indices.iter().enumerate() {
+                let page_rep_ref = per_page_reps[pos].as_ref();
+                let (pks_2d, lbls_2d) =
+                    build_peaks_and_labels(Some(&self.workbook.pages_2d[pi].spec), page_rep_ref);
+                let pg = &mut self.workbook.pages_2d[pi];
+                pg.peaks.retain(|p| p.c.is_some());
+                pg.peaks.extend(pks_2d);
+                pg.peak_2d_labels = lbls_2d;
+            }
+            if compat_indices.contains(&self.workbook.active_2d_idx) {
+                let pg = &self.workbook.pages_2d[self.workbook.active_2d_idx];
+                self.peaks = pg.peaks.clone();
+                self.peak_2d_labels = pg.peak_2d_labels.clone();
+                self.workbook.two_d.selected_peak_idx = None;
+            }
+        } else if let Some(ref ref_sp) = apo_spec_opt {
+            let (pks_2d, lbls_2d) =
+                build_peaks_and_labels(Some(ref_sp), apo_rep_opt.as_ref());
+            self.peaks.retain(|p| p.c.is_some());
+            self.peaks.extend(pks_2d);
+            self.peak_2d_labels = lbls_2d;
+            self.workbook.two_d.selected_peak_idx = None;
+        }
+
+        if self.assign_res.is_none() && self.cubes_3d.is_empty() {
+            self.systems.clear();
+        }
+        self.show_peak_labels = true;
+        Ok((recs.len(), dh, dn))
+    }
+
+    fn load_sparky_list_text(&mut self, text: &str, source_label: &str) {
+        match parse_sparky_peak_list_str(text) {
+            Ok(recs) => {
+                let assigned = sparky_records_to_assigned_peaks(&recs, false);
+                #[cfg(not(target_arch = "wasm32"))]
+                if Path::new(source_label).is_file() {
+                    self.dynamics_panel.csp_sparky_list_path = source_label.to_string();
+                } else {
+                    self.dynamics_panel.csp_sparky_list_path.clear();
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = source_label;
+                    self.dynamics_panel.csp_sparky_list_path.clear();
+                }
+                self.dynamics_panel.csp_sparky_list_text = text.to_string();
+                let plotted_note = match self.apply_sparky_list_to_2d_spectra(true) {
+                    Ok((n, dh, dn)) if n > 0 => {
+                        if dh.abs() > 1e-4 || dn.abs() > 1e-3 {
+                            format!(" — plotted {n} peaks on 2D (offset {dh:+.4}, {dn:+.3} ppm)")
+                        } else {
+                            format!(" — plotted {n} peaks on 2D")
+                        }
+                    }
+                    _ => {
+                        self.dynamics_panel.active_tab = DynamicsStudioTab::LigandCsp;
+                        String::new()
+                    }
+                };
+                let msg = format!(
+                    "Loaded Sparky .list ({} parsed peaks, {} backbone amides) from {}{}",
+                    recs.len(),
+                    assigned.len(),
+                    source_label,
+                    plotted_note,
+                );
+                self.dynamics_panel.csp_series_status = msg.clone();
+                self.status_msg = msg;
+            }
+            Err(e) => {
+                self.status_msg = format!("Sparky .list error ({source_label}): {e}");
+            }
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn load_path_auto(&mut self) {
         let path_str = sanitize_user_path_input(&self.path_input);
-        self.path_input = path_str.clone();
-        let p = Path::new(&path_str);
-        if !p.exists() {
-            self.status_msg = format!("Path not found: {}", p.display());
+        let raw_p = Path::new(&path_str);
+        if !raw_p.exists() {
+            self.status_msg = format!("Path not found: {path_str}");
+            self.path_input = path_str;
             return;
         }
-        let lower_full = path_str.to_ascii_lowercase();
+        let resolved_opt = match resolve_macos_fileloc_path(raw_p) {
+            Ok(opt) => opt,
+            Err(e) => {
+                self.path_input = path_str;
+                self.status_msg = e;
+                return;
+            }
+        };
+        let resolved_str = resolved_opt
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| path_str.clone());
+        self.path_input = resolved_str.clone();
+        let p = Path::new(&resolved_str);
+        let lower_full = resolved_str.to_ascii_lowercase();
         let fname_low = p
             .file_name()
             .and_then(|s| s.to_str())
@@ -7819,12 +9156,14 @@ impl NmrWorkbenchApp {
             )
         {
             if p.is_dir() && p.join("2rr").exists() {
+                let title_opt = read_bruker_pdata_title(p);
                 match read_bruker_pdata_2d(p) {
                     Ok(spec) => {
                         let lbl = spec.name.clone();
-                        self.install_single_2d_spectrum(
+                        self.install_single_2d_spectrum_with_title(
                             spec,
                             lbl,
+                            title_opt,
                             format!("Loaded Bruker 2D pdata from {}", p.display()),
                         );
                     }
@@ -7841,12 +9180,14 @@ impl NmrWorkbenchApp {
 
         if p.file_name().and_then(|s| s.to_str()) == Some("2rr") {
             let dir = p.parent().unwrap_or(p);
+            let title_opt = read_bruker_pdata_title(dir);
             match read_bruker_pdata_2d(dir) {
                 Ok(spec) => {
                     let lbl = spec.name.clone();
-                    self.install_single_2d_spectrum(
+                    self.install_single_2d_spectrum_with_title(
                         spec,
                         lbl,
+                        title_opt,
                         format!("Loaded Bruker 2D pdata from {}", dir.display()),
                     );
                 }
@@ -7871,6 +9212,10 @@ impl NmrWorkbenchApp {
                     self.workspace_mode = WorkspaceMode::ProteinNmr;
                 }
                 Err(e) => self.status_msg = format!("NMR-STAR error: {e}"),
+            },
+            "list" => match std::fs::read_to_string(p) {
+                Ok(txt) => self.load_sparky_list_text(&txt, &p.display().to_string()),
+                Err(e) => self.status_msg = format!("Sparky .list read error: {e}"),
             },
             "nef" => match std::fs::read_to_string(p) {
                 Ok(txt) => self.load_text_in_memory(&txt, &p.display().to_string()),
@@ -8295,6 +9640,75 @@ impl NmrWorkbenchApp {
         }
     }
 
+    fn snap_2d_extremum_on_spec(
+        spec: &Spectrum2D,
+        f2_ppm: f64,
+        f1_ppm: f64,
+        rx_ppm: f64,
+        ry_ppm: f64,
+        allow_negative: bool,
+    ) -> (f64, f64, f64, i32) {
+        let nx = spec.nx();
+        let ny = spec.ny();
+        if nx < 3 || ny < 3 || spec.data.len() < nx * ny {
+            return (f2_ppm, f1_ppm, Self::sample_2d_bilinear(spec, f2_ppm, f1_ppm), 1);
+        }
+        let cx = spec
+            .axis_x
+            .ppm_to_index(f2_ppm)
+            .round()
+            .clamp(1.0, (nx - 2) as f64) as isize;
+        let cy = spec
+            .axis_y
+            .ppm_to_index(f1_ppm)
+            .round()
+            .clamp(1.0, (ny - 2) as f64) as isize;
+        let rx = ((rx_ppm / spec.axis_x.step_ppm.abs().max(1e-6)).ceil() as isize).clamp(1, 24);
+        let ry = ((ry_ppm / spec.axis_y.step_ppm.abs().max(1e-6)).ceil() as isize).clamp(1, 24);
+        let mut best_ix = cx as usize;
+        let mut best_iy = cy as usize;
+        let mut best_score = f32::NEG_INFINITY;
+        for dy in -ry..=ry {
+            let iy = (cy + dy).clamp(1, (ny - 2) as isize) as usize;
+            for dx in -rx..=rx {
+                let ix = (cx + dx).clamp(1, (nx - 2) as isize) as usize;
+                let v = spec.get(ix, iy);
+                let score = if allow_negative { v.abs() } else { v };
+                if score > best_score {
+                    best_score = score;
+                    best_ix = ix;
+                    best_iy = iy;
+                }
+            }
+        }
+        let v0 = spec.get(best_ix, best_iy) as f64;
+        let sign = if v0 < 0.0 && allow_negative { -1 } else { 1 };
+        let sgn = sign as f64;
+        let xm = (spec.get(best_ix - 1, best_iy) as f64) * sgn;
+        let xc = v0 * sgn;
+        let xp = (spec.get(best_ix + 1, best_iy) as f64) * sgn;
+        let denom_x = xm - 2.0 * xc + xp;
+        let sub_x = if denom_x < -1e-9 {
+            (0.5 * (xm - xp) / denom_x).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let ym = (spec.get(best_ix, best_iy - 1) as f64) * sgn;
+        let yp = (spec.get(best_ix, best_iy + 1) as f64) * sgn;
+        let denom_y = ym - 2.0 * xc + yp;
+        let sub_y = if denom_y < -1e-9 {
+            (0.5 * (ym - yp) / denom_y).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        (
+            spec.axis_x.index_to_ppm(best_ix as f64 + sub_x),
+            spec.axis_y.index_to_ppm(best_iy as f64 + sub_y),
+            v0,
+            sign,
+        )
+    }
+
     fn sample_2d_extremum_or_exact(
         &self,
         f2_ppm: f64,
@@ -8310,76 +9724,16 @@ impl NmrWorkbenchApp {
             return (f2_ppm, f1_ppm, 100.0, 1);
         }
         if let Some((rx_ppm, ry_ppm)) = snap_radius_ppm {
-            let cx = spec
-                .axis_x
-                .ppm_to_index(f2_ppm)
-                .round()
-                .clamp(1.0, (nx - 2) as f64) as isize;
-            let cy = spec
-                .axis_y
-                .ppm_to_index(f1_ppm)
-                .round()
-                .clamp(1.0, (ny - 2) as f64) as isize;
-            let rx = ((rx_ppm / spec.axis_x.step_ppm.abs().max(1e-6)).ceil() as isize).clamp(1, 8);
-            let ry = ((ry_ppm / spec.axis_y.step_ppm.abs().max(1e-6)).ceil() as isize).clamp(1, 8);
-            let mut best_ix = cx as usize;
-            let mut best_iy = cy as usize;
-            let mut best_score = -1.0_f32;
-            for dy in -ry..=ry {
-                let iy = (cy + dy).clamp(1, (ny - 2) as isize) as usize;
-                for dx in -rx..=rx {
-                    let ix = (cx + dx).clamp(1, (nx - 2) as isize) as usize;
-                    let v = spec.get(ix, iy);
-                    let score = if self.show_negative { v.abs() } else { v };
-                    if score > best_score {
-                        best_score = score;
-                        best_ix = ix;
-                        best_iy = iy;
-                    }
-                }
-            }
-            let v0 = spec.get(best_ix, best_iy) as f64;
-            let sign = if v0 < 0.0 && self.show_negative {
-                -1
-            } else {
-                1
-            };
-            let sgn = sign as f64;
-            let xm = (spec.get(best_ix - 1, best_iy) as f64) * sgn;
-            let xc = v0 * sgn;
-            let xp = (spec.get(best_ix + 1, best_iy) as f64) * sgn;
-            let denom_x = xm - 2.0 * xc + xp;
-            let sub_x = if denom_x < -1e-9 {
-                (0.5 * (xm - xp) / denom_x).clamp(-0.5, 0.5)
-            } else {
-                0.0
-            };
-            let ym = (spec.get(best_ix, best_iy - 1) as f64) * sgn;
-            let yp = (spec.get(best_ix, best_iy + 1) as f64) * sgn;
-            let denom_y = ym - 2.0 * xc + yp;
-            let sub_y = if denom_y < -1e-9 {
-                (0.5 * (ym - yp) / denom_y).clamp(-0.5, 0.5)
-            } else {
-                0.0
-            };
-            (
-                spec.axis_x.index_to_ppm(best_ix as f64 + sub_x),
-                spec.axis_y.index_to_ppm(best_iy as f64 + sub_y),
-                v0,
-                sign,
+            Self::snap_2d_extremum_on_spec(
+                spec,
+                f2_ppm,
+                f1_ppm,
+                rx_ppm,
+                ry_ppm,
+                self.show_negative,
             )
         } else {
-            let ix_f = spec.axis_x.ppm_to_index(f2_ppm).clamp(0.0, (nx - 1) as f64);
-            let iy_f = spec.axis_y.ppm_to_index(f1_ppm).clamp(0.0, (ny - 1) as f64);
-            let ix0 = (ix_f.floor() as usize).min(nx - 1);
-            let ix1 = (ix0 + 1).min(nx - 1);
-            let iy0 = (iy_f.floor() as usize).min(ny - 1);
-            let iy1 = (iy0 + 1).min(ny - 1);
-            let tx = (ix_f - ix0 as f64) as f32;
-            let ty = (iy_f - iy0 as f64) as f32;
-            let r0 = spec.get(ix0, iy0) * (1.0 - tx) + spec.get(ix1, iy0) * tx;
-            let r1 = spec.get(ix0, iy1) * (1.0 - tx) + spec.get(ix1, iy1) * tx;
-            let amp = (r0 * (1.0 - ty) + r1 * ty) as f64;
+            let amp = Self::sample_2d_bilinear(spec, f2_ppm, f1_ppm);
             let sign = if amp < 0.0 && self.show_negative {
                 -1
             } else {
@@ -8547,6 +9901,49 @@ impl NmrWorkbenchApp {
         self.crosshair.snap_to(h, n, self.crosshair.c_ppm);
         self.sync_2d_peaks_after_edit();
         self.status_msg = format!("Snapped 2D peak #{} to ({h:.3}, {n:.3}) ppm", peak_idx + 1);
+    }
+
+    fn snap_all_2d_peaks_to_extrema(&mut self) -> usize {
+        let Some(spec) = self.hsqc_spec.clone() else {
+            return 0;
+        };
+        let two_d_indices: Vec<usize> = self
+            .peaks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.c.is_none().then_some(i))
+            .collect();
+        if two_d_indices.is_empty() {
+            return 0;
+        }
+        self.record_2d_peaks_snapshot("Snap all 2D peaks to extrema");
+        let rx_ppm = (spec.axis_x.step_ppm.abs() * 6.0).max(0.025);
+        let ry_ppm = (spec.axis_y.step_ppm.abs() * 6.0).max(0.18);
+        let allow_neg = self.show_negative;
+        let mut updated_labels = Vec::new();
+        for &pi in &two_d_indices {
+            let (cur_h, cur_n) = (self.peaks[pi].h, self.peaks[pi].n);
+            let (h, n, amp, sign) =
+                Self::snap_2d_extremum_on_spec(&spec, cur_h, cur_n, rx_ppm, ry_ppm, allow_neg);
+            let old_key = peak_label_key_2d(cur_h, cur_n);
+            let new_key = peak_label_key_2d(h, n);
+            self.peaks[pi].h = h;
+            self.peaks[pi].n = n;
+            self.peaks[pi].height = Some(amp);
+            self.peaks[pi].sign = sign;
+            if old_key != new_key {
+                if let Some(lbl) = self.peak_2d_labels.remove(&old_key) {
+                    updated_labels.push((new_key, lbl));
+                }
+            }
+        }
+        for (new_key, lbl) in updated_labels {
+            self.peak_2d_labels.insert(new_key, lbl);
+        }
+        self.sync_2d_peaks_after_edit();
+        let n = two_d_indices.len();
+        self.status_msg = format!("Snapped {n} 2D peak(s) to local parabolic extrema");
+        n
     }
 
     fn delete_2d_peak(&mut self, peak_idx: usize) {
@@ -8997,6 +10394,47 @@ impl NmrWorkbenchApp {
             {
                 self.pick_2d_roots();
             }
+            if !indices.is_empty()
+                && ui
+                    .small_button("Snap All")
+                    .on_hover_text("Snap every visible 2D peak marker onto its local parabolic apex")
+                    .clicked()
+            {
+                let _ = self.snap_all_2d_peaks_to_extrema();
+            }
+            if ui
+                .selectable_label(self.show_peak_labels, "Labels (pl)")
+                .on_hover_text("Show / hide 2D peak labels on the spectrum canvas (shortcut: p l)")
+                .clicked()
+            {
+                self.show_peak_labels = !self.show_peak_labels;
+            }
+            if (!self.dynamics_panel.csp_sparky_list_text.trim().is_empty()
+                || !self.dynamics_panel.csp_sparky_list_path.trim().is_empty())
+                && ui
+                    .small_button("Plot .list")
+                    .on_hover_text(
+                        "Overlay aligned Sparky .list peaks and labels on open 1H-15N 2D spectra",
+                    )
+                    .clicked()
+            {
+                match self.apply_sparky_list_to_2d_spectra(true) {
+                    Ok((n, dh, dn)) if n > 0 => {
+                        let off_note = if dh.abs() > 1e-4 || dn.abs() > 1e-3 {
+                            format!(" (offset {dh:+.4}, {dn:+.3} ppm)")
+                        } else {
+                            String::new()
+                        };
+                        self.status_msg = format!("Plotted {n} Sparky .list peaks{off_note}");
+                    }
+                    Ok(_) => {
+                        self.status_msg =
+                            "Switch to a 1H-15N 2D spectrum to plot Sparky .list peaks"
+                                .to_string();
+                    }
+                    Err(e) => self.status_msg = e,
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let toggle_lbl = if self.workbook.two_d.show_peak_table {
                     "Hide Table"
@@ -9092,7 +10530,7 @@ impl NmrWorkbenchApp {
                 if indices.is_empty() {
                     ui.label(
                         egui::RichText::new(
-                            "No 2D peaks picked yet. Click 'Auto-Pick', use [K] on the left tool rail to click/box-pick on the spectrum, or Right-Click anywhere on the 2D plot.",
+                            "No 2D peaks picked yet. Drop a Sparky .list, click 'Auto-Pick', use [K] on the left tool rail, or Right-Click on the 2D plot.",
                         )
                         .weak()
                         .small(),
@@ -9526,16 +10964,10 @@ impl NmrWorkbenchApp {
                         self.show_dynamics_panel = false;
                     }
                     WorkbookStudioKind::DosyDiffusion => {
-                        if self.dosy_panel.peaks.is_empty() {
-                            self.dosy_panel = DosyPanelState::with_synthetic_demo();
-                        }
                         self.workspace_mode = WorkspaceMode::Dosy;
                         self.show_stack1d_panel = false;
                     }
                     WorkbookStudioKind::MetabolomicsCohort => {
-                        if self.metabolomics_panel.samples.is_empty() {
-                            self.metabolomics_panel.load_demo_cohort();
-                        }
                         self.workspace_mode = WorkspaceMode::Metabolomics;
                         self.show_stack1d_panel = false;
                     }
@@ -9686,40 +11118,72 @@ impl NmrWorkbenchApp {
 
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
-            // Intercept 3D biomolecular structure files (`.pdb`, `.ent`, `.cif`, `.mmcif`) directly
-            let mut struct_files = Vec::new();
-            let mut remaining = Vec::with_capacity(dropped.len());
-            for df in dropped {
-                let fname = df
-                    .path()
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| df.path().display().to_string());
-                let low = fname.to_ascii_lowercase();
-                if low.ends_with(".pdb")
-                    || low.ends_with(".ent")
-                    || low.ends_with(".cif")
-                    || low.ends_with(".mmcif")
-                {
-                    struct_files.push((fname, df));
-                } else {
-                    remaining.push(df);
-                }
-            }
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let _ = ctx;
-                for (fname, df) in struct_files {
-                    let loaded_txt = df
-                        .bytes()
-                        .or_else(|_| std::fs::read(df.path()).map_err(|e| e.to_string()))
-                        .and_then(|b| {
-                            String::from_utf8(b).map_err(|e| format!("UTF-8 error: {e}"))
-                        });
-                    match loaded_txt {
-                        Ok(txt) => self.load_structure_3d_in_memory(&txt, &fname),
-                        Err(e) => self.status_msg = format!("Structure drop error: {e}"),
+                let mut struct_files: Vec<(String, String)> = Vec::new();
+                let mut sparky_lists: Vec<(String, String)> = Vec::new();
+                let mut resolved_fileloc_paths: Vec<std::path::PathBuf> = Vec::new();
+                let mut remaining = Vec::with_capacity(dropped.len());
+                for df in dropped {
+                    let raw_p = df.path();
+                    let resolved_opt = match resolve_macos_fileloc_path(raw_p) {
+                        Ok(opt) => opt,
+                        Err(e) => {
+                            self.record_ingest_error("Drop ingest error", e);
+                            continue;
+                        }
+                    };
+                    let effective_path = resolved_opt.clone().unwrap_or_else(|| raw_p.to_path_buf());
+                    let eff_str = effective_path.display().to_string();
+                    let low = eff_str.to_ascii_lowercase();
+                    let is_struct = low.ends_with(".pdb")
+                        || low.ends_with(".ent")
+                        || low.ends_with(".cif")
+                        || low.ends_with(".mmcif");
+                    let is_sparky_list = low.ends_with(".list");
+                    if is_struct {
+                        let loaded_txt = if resolved_opt.is_some() || effective_path.is_file() {
+                            std::fs::read_to_string(&effective_path)
+                                .map_err(|e| format!("failed to read '{}': {e}", effective_path.display()))
+                        } else {
+                            df.bytes().and_then(|b| {
+                                String::from_utf8(b).map_err(|e| format!("UTF-8 error: {e}"))
+                            })
+                        };
+                        match loaded_txt {
+                            Ok(txt) => struct_files.push((eff_str, txt)),
+                            Err(e) => self.status_msg = format!("Structure drop error: {e}"),
+                        }
+                    } else if is_sparky_list {
+                        let loaded_txt = if resolved_opt.is_some() || effective_path.is_file() {
+                            std::fs::read_to_string(&effective_path)
+                                .map_err(|e| format!("failed to read '{}': {e}", effective_path.display()))
+                        } else {
+                            df.bytes().and_then(|b| {
+                                String::from_utf8(b).map_err(|e| format!("UTF-8 error: {e}"))
+                            })
+                        };
+                        match loaded_txt {
+                            Ok(txt) => sparky_lists.push((eff_str, txt)),
+                            Err(e) => self.status_msg = format!("Sparky .list drop error: {e}"),
+                        }
+                    } else if let Some(target_p) = resolved_opt {
+                        resolved_fileloc_paths.push(target_p);
+                    } else {
+                        remaining.push(df);
+                    }
+                }
+                for (src_lbl, txt) in struct_files {
+                    self.load_structure_3d_in_memory(&txt, &src_lbl);
+                }
+                for (src_lbl, txt) in sparky_lists {
+                    self.load_sparky_list_text(&txt, &src_lbl);
+                }
+                for target_p in resolved_fileloc_paths {
+                    match load_native_path_1d_or_workspace(&target_p) {
+                        Ok(outcome) => self.apply_drop_outcome(outcome),
+                        Err(e) => self.record_ingest_error("Drop ingest error", e),
                     }
                 }
                 if !remaining.is_empty() {
@@ -9731,7 +11195,30 @@ impl NmrWorkbenchApp {
             }
             #[cfg(target_arch = "wasm32")]
             {
-                if let Some((fname, df)) = struct_files.into_iter().next() {
+                let mut struct_files = Vec::new();
+                let mut sparky_files = Vec::new();
+                let mut remaining = Vec::with_capacity(dropped.len());
+                for df in dropped {
+                    let fname = df
+                        .path()
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| df.path().display().to_string());
+                    let low = fname.to_ascii_lowercase();
+                    if low.ends_with(".pdb")
+                        || low.ends_with(".ent")
+                        || low.ends_with(".cif")
+                        || low.ends_with(".mmcif")
+                    {
+                        struct_files.push((fname, df));
+                    } else if low.ends_with(".list") {
+                        sparky_files.push((fname, df));
+                    } else {
+                        remaining.push(df);
+                    }
+                }
+                if let Some((fname, df)) = struct_files.into_iter().chain(sparky_files).next() {
                     let slot = Arc::clone(&self.pending_drop_outcome);
                     let egui_ctx = ctx.clone();
                     wasm_bindgen_futures::spawn_local(async move {
@@ -10823,6 +12310,32 @@ impl NmrWorkbenchApp {
                         {
                             self.show_overlay_manager = !self.show_overlay_manager;
                         }
+                        let theme_m_lbl = if self.paper_white_canvas {
+                            "White"
+                        } else {
+                            "Dark"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(theme_m_lbl)
+                                    .min_size(egui::vec2(48.0, MOBILE_TOUCH_MIN_HEIGHT)),
+                            )
+                            .clicked()
+                        {
+                            self.paper_white_canvas = !self.paper_white_canvas;
+                            self.sync_overlay_layers_from_workbook();
+                        }
+                        if !self.overlay_layers.is_empty()
+                            && ui
+                                .add(
+                                    egui::Button::new("-> Ligand CSP")
+                                        .min_size(egui::vec2(88.0, MOBILE_TOUCH_MIN_HEIGHT)),
+                                )
+                                .on_hover_text("Send Overlaid 2D Series -> Ligand CSP")
+                                .clicked()
+                        {
+                            self.send_overlaid_2d_series_to_ligand_csp();
+                        }
                         let lock_txt = if self.crosshair.locked {
                             "Locked"
                         } else {
@@ -11077,7 +12590,67 @@ impl NmrWorkbenchApp {
                     egui::vec2(bw, 28.0),
                 )
             });
-        let in_peak_edit_bar = |p: egui::Pos2| peak_edit_bar_rect.is_some_and(|r| r.contains(p));
+        let active_title_line = self
+            .workbook
+            .pages_2d
+            .get(self.workbook.active_2d_idx)
+            .and_then(|pg| {
+                pg.experiment_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| {
+                        if pg.title.trim().is_empty() || pg.title.trim() == t {
+                            t.to_string()
+                        } else {
+                            format!("{} — {t}", pg.title.trim())
+                        }
+                    })
+            })
+            .unwrap_or_else(|| self.primary_2d_label.clone());
+        let has_top_title = !active_title_line.trim().is_empty();
+        let show_hud_peaks_pill = rect.width() >= 520.0;
+        let show_hud_csp_pill = !self.overlay_layers.is_empty() && rect.width() >= 660.0;
+        let hud_peaks_2d_count = self.peaks.iter().filter(|p| p.c.is_none()).count();
+        let canvas_hud_rect = (!is_compact_mobile
+            && self.hsqc_spec.is_some()
+            && rect.width() >= 420.0
+            && rect.height() >= 140.0)
+            .then(|| {
+                let btn_row_w: f32 = if show_hud_csp_pill {
+                    394.0
+                } else if show_hud_peaks_pill {
+                    290.0
+                } else {
+                    188.0
+                };
+                let title_w = if has_top_title {
+                    (active_title_line.chars().count() as f32) * 6.8 + 20.0
+                } else {
+                    0.0
+                };
+                let target_w = btn_row_w.max(title_w.min(540.0));
+                let hw = target_w.min((rect.width() * 0.68).max(180.0));
+                let hh = if has_top_title { 46.0 } else { 26.0 };
+                egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
+                    egui::vec2(hw, hh),
+                )
+            });
+        let empty_welcome_rect = (self.hsqc_spec.is_none()
+            && !self.ingest_panel.open
+            && rect.width() >= 260.0
+            && rect.height() >= 170.0)
+            .then(|| {
+                let w = 420.0_f32.min((rect.width() - 24.0).max(200.0));
+                let h = if rect.width() < 360.0 { 164.0 } else { 142.0 };
+                egui::Rect::from_center_size(rect.center(), egui::vec2(w, h))
+            });
+        let in_peak_edit_bar = |p: egui::Pos2| {
+            peak_edit_bar_rect.is_some_and(|r| r.contains(p))
+                || canvas_hud_rect.is_some_and(|r| r.contains(p))
+                || empty_welcome_rect.is_some_and(|r| r.contains(p))
+        };
 
         let screen_to_ppm_cur = |p: egui::Pos2, vh: [f32; 4]| -> (f64, f64) {
             let u = ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
@@ -11759,6 +13332,22 @@ impl NmrWorkbenchApp {
                 self.workbook.two_d.show_peak_table = !self.workbook.two_d.show_peak_table;
                 ui.close();
             }
+            let lbl_txt = if self.show_peak_labels {
+                "Hide Peak Labels (pl)"
+            } else {
+                "Show Peak Labels (pl)"
+            };
+            if ui.button(lbl_txt).clicked() {
+                self.show_peak_labels = !self.show_peak_labels;
+                ui.close();
+            }
+            if (!self.dynamics_panel.csp_sparky_list_text.trim().is_empty()
+                || !self.dynamics_panel.csp_sparky_list_path.trim().is_empty())
+                && ui.button("Plot Sparky .list on 2D").clicked()
+            {
+                let _ = self.apply_sparky_list_to_2d_spectra(true);
+                ui.close();
+            }
             if ui.button("Suppress Water Band (ws)").clicked() {
                 self.suppress_water_active_spectrum();
                 ui.close();
@@ -11951,9 +13540,13 @@ impl NmrWorkbenchApp {
                     self.contour_base,
                     0,
                 );
-                let (pos_c, neg_c) = contour_palette_for_theme(0, self.paper_white_canvas);
-                base_layer.pos_rgba = pos_c;
-                base_layer.neg_rgba = neg_c;
+                let (def_pos, def_neg) = contour_palette_for_theme(0, self.paper_white_canvas);
+                let active_pg = self.workbook.pages_2d.get(self.workbook.active_2d_idx);
+                base_layer.page_id = active_pg.map(|pg| pg.id);
+                base_layer.pos_rgba = active_pg.and_then(|pg| pg.custom_pos_rgba).unwrap_or(def_pos);
+                base_layer.neg_rgba = active_pg.and_then(|pg| pg.custom_neg_rgba).unwrap_or(def_neg);
+                base_layer.custom_color = active_pg
+                    .is_some_and(|pg| pg.custom_pos_rgba.is_some() || pg.custom_neg_rgba.is_some());
                 base_layer.level_factor = self.contour_factor;
                 base_layer.num_levels = self.contour_levels;
                 base_layer.show_negative = self.show_negative;
@@ -11964,8 +13557,8 @@ impl NmrWorkbenchApp {
         for (idx, (_, ov)) in self.overlay_layers.iter().enumerate() {
             if ov.visible {
                 let mut layer = ov.clone();
-                if self.paper_white_canvas && !ov.custom_color {
-                    let (pos_c, neg_c) = contour_palette_for_theme(idx + 1, true);
+                if !ov.custom_color {
+                    let (pos_c, neg_c) = contour_palette_for_theme(idx + 1, self.paper_white_canvas);
                     layer.pos_rgba = [pos_c[0], pos_c[1], pos_c[2], ov.pos_rgba[3]];
                     layer.neg_rgba = [neg_c[0], neg_c[1], neg_c[2], ov.neg_rgba[3]];
                 }
@@ -12174,6 +13767,9 @@ impl NmrWorkbenchApp {
         if let Some(bar_r) = peak_edit_bar_rect {
             label_obstacles.push(bar_r.expand(4.0));
         }
+        if let Some(hud_r) = canvas_hud_rect {
+            label_obstacles.push(hud_r.expand(4.0));
+        }
 
         let push_2d_label_candidate = |items: &mut Vec<(
             nmr_gui::label_layout::LabelCandidate,
@@ -12370,7 +13966,7 @@ impl NmrWorkbenchApp {
                     .peak_2d_labels
                     .get(&peak_label_key_2d(ss.h, ss.n))
                     .cloned();
-                if self.show_peak_labels || custom_lbl.is_some() || is_sel {
+                if self.show_peak_labels || is_sel {
                     let text = if let Some(cl) = custom_lbl {
                         cl
                     } else if assigned_k >= 0 && (assigned_k as usize) < self.sequence.len() {
@@ -12465,34 +14061,36 @@ impl NmrWorkbenchApp {
                     .peak_2d_labels
                     .get(&peak_label_key_2d(pk.h, pk.n))
                     .cloned();
-                if let Some(cl) = custom_lbl {
-                    push_2d_label_candidate(
-                        &mut label_items,
-                        &mut label_obstacles,
-                        pt,
-                        cl,
-                        if is_sel { 1.0e9 } else { 1.0e5 },
-                        marker_col,
-                    );
-                } else if (self.show_peak_labels && visible_count <= 260) || is_sel {
-                    let lbl = if is_con_view && pk.n >= 131.5 {
-                        format!("Pro#{}", ord + 1)
-                    } else {
-                        format!("#{}", ord + 1)
-                    };
-                    let prio = if is_sel {
-                        1.0e9
-                    } else {
-                        pk.height.unwrap_or(1.0).abs() as f32
-                    };
-                    push_2d_label_candidate(
-                        &mut label_items,
-                        &mut label_obstacles,
-                        pt,
-                        lbl,
-                        prio,
-                        marker_col,
-                    );
+                if self.show_peak_labels || is_sel {
+                    if let Some(cl) = custom_lbl {
+                        push_2d_label_candidate(
+                            &mut label_items,
+                            &mut label_obstacles,
+                            pt,
+                            cl,
+                            if is_sel { 1.0e9 } else { 1.0e5 },
+                            marker_col,
+                        );
+                    } else if visible_count <= 260 || is_sel {
+                        let lbl = if is_con_view && pk.n >= 131.5 {
+                            format!("Pro#{}", ord + 1)
+                        } else {
+                            format!("#{}", ord + 1)
+                        };
+                        let prio = if is_sel {
+                            1.0e9
+                        } else {
+                            pk.height.unwrap_or(1.0).abs() as f32
+                        };
+                        push_2d_label_candidate(
+                            &mut label_items,
+                            &mut label_obstacles,
+                            pt,
+                            lbl,
+                            prio,
+                            marker_col,
+                        );
+                    }
                 }
             }
         }
@@ -12831,15 +14429,25 @@ impl NmrWorkbenchApp {
                 .color(theme.card_body),
             );
 
+            let mut card_toggled_pages: Vec<(Option<u64>, bool)> = Vec::new();
             for (lbl, ov) in self.overlay_layers.iter_mut().take(4) {
                 card_ui.horizontal(|ui| {
-                    ui.checkbox(&mut ov.visible, "");
+                    if ui.checkbox(&mut ov.visible, "").changed() {
+                        card_toggled_pages.push((ov.page_id, ov.visible));
+                    }
                     ui.label(
                         egui::RichText::new(lbl.as_str())
                             .size(11.0)
                             .color(theme.card_body),
                     );
                 });
+            }
+            for (pid_opt, vis) in card_toggled_pages {
+                if let Some(pid) = pid_opt {
+                    if let Some(pg) = self.workbook.pages_2d.iter_mut().find(|p| p.id == pid) {
+                        pg.overlay_enabled = vis;
+                    }
+                }
             }
         }
 
@@ -13073,6 +14681,172 @@ impl NmrWorkbenchApp {
                 self.snap_2d_peak_by_index(sel_idx);
             } else if do_desel {
                 self.workbook.two_d.selected_peak_idx = None;
+            }
+        }
+
+        // 8. Discoverable Top-Left 2D Canvas Title, Theme & Overlay HUD (`T28.1` / `T28.2` / `T28.4`)
+        if let Some(hud_r) = canvas_hud_rect {
+            painter.rect_filled(hud_r, 4.0, theme.card_bg);
+            painter.rect_stroke(
+                hud_r,
+                4.0,
+                egui::Stroke::new(1.0, theme.card_border),
+                egui::StrokeKind::Inside,
+            );
+            let mut toggle_theme = false;
+            let mut toggle_ol = false;
+            let mut toggle_peaks = false;
+            let mut send_csp = false;
+            let mut outer_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(hud_r.shrink2(egui::vec2(6.0, 2.0)))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            outer_ui.spacing_mut().item_spacing.y = 2.0;
+            if has_top_title {
+                outer_ui
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new(&active_title_line)
+                                .size(11.5)
+                                .strong()
+                                .color(theme.card_title),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&active_title_line);
+            }
+            outer_ui.horizontal(|hud_ui| {
+                hud_ui.spacing_mut().item_spacing.x = 6.0;
+                let theme_lbl = if self.paper_white_canvas {
+                    "White (w t)"
+                } else {
+                    "Dark (w t)"
+                };
+                if hud_ui
+                    .button(egui::RichText::new(theme_lbl).size(11.0))
+                    .on_hover_text(
+                        "Toggle Paper White / Dark Oscilloscope canvas theme (shortcut: w t)",
+                    )
+                    .clicked()
+                {
+                    toggle_theme = true;
+                }
+                if hud_ui
+                    .button(
+                        egui::RichText::new(format!(
+                            "Layers ({}) (ol)",
+                            1 + self.overlay_layers.len()
+                        ))
+                        .size(11.0),
+                    )
+                    .on_hover_text("Open Multi-Spectrum GPU Contour Overlays & colors (shortcut: o l)")
+                    .clicked()
+                {
+                    toggle_ol = true;
+                }
+                if show_hud_peaks_pill
+                    && hud_ui
+                        .button(
+                            egui::RichText::new(format!("Peaks ({hud_peaks_2d_count}) (lt)"))
+                                .size(11.0),
+                        )
+                        .on_hover_text(
+                            "Show / hide 2D Peaks Table, Auto-Pick, Labels (pl), & Sparky .list plot (shortcut: l t)",
+                        )
+                        .clicked()
+                {
+                    toggle_peaks = true;
+                }
+                if show_hud_csp_pill
+                    && hud_ui
+                        .button(egui::RichText::new("-> Ligand CSP").size(11.0))
+                        .on_hover_text("Send Overlaid 2D Series -> Ligand CSP Studio")
+                        .clicked()
+                {
+                    send_csp = true;
+                }
+            });
+            if toggle_theme {
+                self.paper_white_canvas = !self.paper_white_canvas;
+                self.sync_overlay_layers_from_workbook();
+            }
+            if toggle_ol {
+                self.show_overlay_manager = !self.show_overlay_manager;
+            }
+            if toggle_peaks {
+                self.workbook.two_d.show_peak_table = !self.workbook.two_d.show_peak_table;
+            }
+            if send_csp {
+                self.send_overlaid_2d_series_to_ligand_csp();
+            }
+        }
+
+        // 9. Clean Startup Empty-Workspace Prompt (`T28.1`)
+        if let Some(empty_r) = empty_welcome_rect {
+            painter.rect_filled(empty_r, 6.0, theme.card_bg);
+            painter.rect_stroke(
+                empty_r,
+                6.0,
+                egui::Stroke::new(1.0, theme.card_border),
+                egui::StrokeKind::Inside,
+            );
+            let mut open_files = false;
+            let mut load_demo = false;
+            let mut open_paste = false;
+            let mut emp_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(empty_r.shrink(12.0))
+                    .layout(egui::Layout::top_down(egui::Align::Center)),
+            );
+            emp_ui.spacing_mut().item_spacing.y = 8.0;
+            emp_ui.label(
+                egui::RichText::new("FERRIC NMR Workbench — Empty Workspace")
+                    .size(14.0)
+                    .strong()
+                    .color(theme.card_title),
+            );
+            emp_ui.label(
+                egui::RichText::new(
+                    "Drop a Bruker / NMRPipe / Sparky folder, .pdb/.cif, or .str file — or launch the built-in showcase.",
+                )
+                .size(11.5)
+                .color(theme.card_body),
+            );
+            emp_ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(egui::RichText::new("Open Folder / Files...").size(11.5))
+                    .clicked()
+                {
+                    open_files = true;
+                }
+                if ui
+                    .button(egui::RichText::new("Load Demo Suite").size(11.5))
+                    .clicked()
+                {
+                    load_demo = true;
+                }
+                if ui
+                    .button(egui::RichText::new("Paste STAR / TSV...").size(11.5))
+                    .clicked()
+                {
+                    open_paste = true;
+                }
+            });
+            if open_files {
+                self.arm_browser_picker_wakeup();
+                #[cfg(target_arch = "wasm32")]
+                trigger_browser_files_picker();
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.show_native_global_open_bar = true;
+                }
+            }
+            if load_demo {
+                self.load_builtin_demo_suite();
+            }
+            if open_paste {
+                self.show_text_io_modal = true;
             }
         }
 
@@ -14786,6 +16560,7 @@ impl NmrWorkbenchApp {
             plan,
             run_full_pipeline,
             mut loaded_2d_list,
+            mut loaded_2d_titles,
             mut cubes_3d,
             loaded_1d_specs,
             mut ingested_recipes,
@@ -14877,6 +16652,11 @@ impl NmrWorkbenchApp {
                     .map(|(idx, _)| idx)
                     .unwrap_or(0);
                 let (prim_lbl, prim_c, _, hsqc) = loaded_2d_list.remove(best_idx);
+                let prim_title = if best_idx < loaded_2d_titles.len() {
+                    loaded_2d_titles.remove(best_idx)
+                } else {
+                    None
+                };
                 primary_cls = Some(prim_c);
 
                 let prim_nx = Self::canonical_2d_axis_nucleus(
@@ -14927,9 +16707,13 @@ impl NmrWorkbenchApp {
                 self.hsqc_arc = Arc::new(hsqc.data.clone());
                 self.hsqc_gen = self.hsqc_gen.wrapping_add(1);
                 let has_any_3d = !cubes_3d.is_empty() || !self.cubes_3d.is_empty();
-                let prim_idx = self
-                    .workbook
-                    .add_2d_page(prim_lbl, hsqc.clone(), false, has_any_3d);
+                let prim_idx = self.workbook.add_2d_page_with_title(
+                    prim_lbl,
+                    hsqc.clone(),
+                    false,
+                    has_any_3d,
+                    prim_title.as_deref(),
+                );
                 self.workbook.active_2d_idx = prim_idx;
                 self.workbook.two_d.zoom_history.clear();
                 self.hsqc_spec = Some(hsqc);
@@ -14978,7 +16762,8 @@ impl NmrWorkbenchApp {
             let mut any_extra_2d = false;
             let mut con_2d_extra_specs: Vec<Spectrum2D> = Vec::new();
             let mut cas_2d_loaded: Vec<(String, PulseSequenceClass, Spectrum2D)> = Vec::new();
-            for (lbl, cls_ov, _, s2) in loaded_2d_list {
+            for (idx_ov, (lbl, cls_ov, _, s2)) in loaded_2d_list.into_iter().enumerate() {
+                let ov_title = loaded_2d_titles.get(idx_ov).and_then(|o| o.as_deref());
                 if cls_ov == PulseSequenceClass::Caco2D {
                     caco_2d_specs.push(s2.clone());
                 } else if cls_ov == PulseSequenceClass::Con2D {
@@ -14989,7 +16774,9 @@ impl NmrWorkbenchApp {
                 ) {
                     cas_2d_loaded.push((lbl.clone(), cls_ov, s2.clone()));
                 }
-                let _ = self.workbook.add_2d_page(lbl, s2, true, false);
+                let _ = self
+                    .workbook
+                    .add_2d_page_with_title(lbl, s2, true, false, ov_title);
                 any_extra_2d = true;
             }
             if any_extra_2d || added_primary_2d {
@@ -14999,6 +16786,12 @@ impl NmrWorkbenchApp {
             if added_primary_2d {
                 self.reset_view_to_spec();
                 self.save_live_2d_into_workbook();
+            }
+            if (added_primary_2d || any_extra_2d)
+                && self.peaks.iter().all(|p| p.c.is_some())
+                && !self.dynamics_panel.csp_sparky_list_text.trim().is_empty()
+            {
+                let _ = self.apply_sparky_list_to_2d_spectra(true);
             }
 
             // Sync classified CAS slots (`CasCacon2D`/`CasCanco2D`) into `idp_joint_panel` and
@@ -15671,6 +17464,9 @@ impl NmrWorkbenchApp {
             }
             WorkbenchAction::LoadUbiquitinDemo => {
                 self.load_demo_and_solve();
+            }
+            WorkbenchAction::LoadDemoSuite => {
+                self.load_builtin_demo_suite();
             }
             WorkbenchAction::SaveSessionNef | WorkbenchAction::SaveSessionNefAs => {
                 self.save_session_nef_action(ctx);
@@ -16508,8 +18304,8 @@ impl NmrWorkbenchApp {
                             .build_overlay_projection(QuantitativeTrack::ChemicalExchangeRex)
                         {
                             self.apply_dynamics_panel_output(DynamicsStudioOutput {
-                                clicked_seq_id: None,
                                 overlay_projection: Some(proj),
+                                ..Default::default()
                             });
                         }
                     }
@@ -16533,13 +18329,16 @@ impl NmrWorkbenchApp {
                             .build_overlay_projection(QuantitativeTrack::LigandCsp)
                         {
                             self.apply_dynamics_panel_output(DynamicsStudioOutput {
-                                clicked_seq_id: None,
                                 overlay_projection: Some(proj),
+                                ..Default::default()
                             });
                         }
                     }
                     Err(e) => self.status_msg = format!("CSP tight-binding Kd error: {e}"),
                 }
+            }
+            WorkbenchAction::SendOverlaid2dToLigandCsp => {
+                self.send_overlaid_2d_series_to_ligand_csp();
             }
             WorkbenchAction::AssignNoesyRestraints
             | WorkbenchAction::FoldStructureEnsemble
@@ -16899,7 +18698,7 @@ impl NmrWorkbenchApp {
             self.show_ornament_modal = open;
         }
 
-        // 5. Multi-Spectrum Overlay Stack Manager (`T09.5`, `UI-C12`)
+        // 5. Multi-Spectrum Overlay Stack Manager (`T09.5`, `UI-C12`, `T28.1`, `T28.2`, `T28.4`)
         if self.show_overlay_manager {
             let mut open = self.show_overlay_manager;
             let cur_view = [
@@ -16908,41 +18707,188 @@ impl NmrWorkbenchApp {
                 self.view_n_top,
                 self.view_n_bottom,
             ];
+            let mut do_toggle_theme = false;
+            let mut do_reset_colors = false;
+            let mut do_send_to_csp = false;
+
             egui::Window::new("Multi-Spectrum GPU Contour Overlays")
                 .id(egui::Id::unique("nmr_overlay_stack_manager"))
                 .open(&mut open)
                 .collapsible(false)
-                .default_width(620.0_f32.min(max_modal_w))
+                .default_width(660.0_f32.min(max_modal_w))
                 .max_width(max_modal_w)
                 .show(ctx, |ui| {
                     let (nx_m, ny_m) = self.active_2d_nuclei();
                     let px_m = Self::pretty_nucleus_unicode(nx_m);
                     let py_m = Self::pretty_nucleus_unicode(ny_m);
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.primary_2d_visible, "");
-                        ui.label(format!(
-                            "Primary 2D ({}) Nudge (ppm):",
-                            self.primary_2d_label
-                        ));
-                        ui.add(
-                            egui::DragValue::new(&mut self.primary_ppm_nudge[0])
-                                .speed(0.002)
-                                .prefix(format!("d{px_m} ")),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut self.primary_ppm_nudge[1])
-                                .speed(0.01)
-                                .prefix(format!("d{py_m} ")),
-                        );
-                        if ui.small_button("Zero").clicked() {
-                            self.primary_ppm_nudge = [0.0, 0.0];
+
+                    // Top controls bar: Canvas theme pill + Reset Colors + 2D -> Ligand CSP bridge
+                    ui.horizontal_wrapped(|ui| {
+                        let theme_btn = if self.paper_white_canvas {
+                            "Canvas: White (w t)"
+                        } else {
+                            "Canvas: Dark (w t)"
+                        };
+                        if ui
+                            .button(theme_btn)
+                            .on_hover_text("Switch between Paper White and Dark Oscilloscope 2D canvas theme (shortcut: w t)")
+                            .clicked()
+                        {
+                            do_toggle_theme = true;
+                        }
+                        if ui
+                            .button("Reset Colors")
+                            .on_hover_text("Clear custom overlay contour colors across all 2D workbook pages and restore theme defaults")
+                            .clicked()
+                        {
+                            do_reset_colors = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                self.hsqc_spec.is_some(),
+                                egui::Button::new("Send Overlaid 2D Series -> Ligand CSP"),
+                            )
+                            .on_hover_text(
+                                "Send active 2D + visible overlaid 2D series (titles, colors, concentrations) into Dynamics Ligand CSP Studio",
+                            )
+                            .clicked()
+                        {
+                            do_send_to_csp = true;
                         }
                     });
+                    ui.separator();
+
+                    // Primary 2D row (persistent on active page)
+                    let (def_prim_pos, def_prim_neg) =
+                        contour_palette_for_theme(0, self.paper_white_canvas);
+                    let active_subtitle = self
+                        .workbook
+                        .pages_2d
+                        .get(self.workbook.active_2d_idx)
+                        .and_then(|pg| {
+                            pg.experiment_title
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| (!pg.subtitle.trim().is_empty()).then(|| pg.subtitle.clone()))
+                        });
+                    let mut prim_pos_col = self
+                        .workbook
+                        .pages_2d
+                        .get(self.workbook.active_2d_idx)
+                        .and_then(|pg| pg.custom_pos_rgba)
+                        .unwrap_or(def_prim_pos);
+                    let mut prim_neg_col = self
+                        .workbook
+                        .pages_2d
+                        .get(self.workbook.active_2d_idx)
+                        .and_then(|pg| pg.custom_neg_rgba)
+                        .unwrap_or(def_prim_neg);
+                    let mut prim_pos_changed = false;
+                    let mut prim_neg_changed = false;
+                    let mut prim_contour_changed = false;
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.primary_2d_visible, "");
+                        let title_tag = active_subtitle
+                            .as_deref()
+                            .filter(|s| *s != self.primary_2d_label)
+                            .map(|s| format!(" [{s}]"))
+                            .unwrap_or_default();
+                        ui.label(format!("Primary 2D ({}){title_tag}:", self.primary_2d_label));
+                        if ui
+                            .color_edit_button_rgba_unmultiplied(&mut prim_pos_col)
+                            .on_hover_text("Primary positive contour color")
+                            .changed()
+                        {
+                            prim_pos_changed = true;
+                        }
+                        if ui
+                            .color_edit_button_rgba_unmultiplied(&mut prim_neg_col)
+                            .on_hover_text("Primary negative contour color")
+                            .changed()
+                        {
+                            prim_neg_changed = true;
+                        }
+                        let prim_spd = (self.contour_base * 0.05).max(0.01);
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.contour_base)
+                                    .speed(prim_spd)
+                                    .range(1e-6..=1e12)
+                                    .prefix("Base "),
+                            )
+                            .changed()
+                        {
+                            prim_contour_changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.contour_levels)
+                                    .range(1..=24)
+                                    .prefix("Lvls "),
+                            )
+                            .changed()
+                        {
+                            prim_contour_changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.contour_factor)
+                                    .speed(0.02)
+                                    .range(1.08..=2.2)
+                                    .fixed_decimals(2)
+                                    .prefix("Ratio "),
+                            )
+                            .changed()
+                        {
+                            prim_contour_changed = true;
+                        }
+                        if ui.checkbox(&mut self.show_negative, "Neg").changed() {
+                            prim_contour_changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.primary_ppm_nudge[0])
+                                    .speed(0.002)
+                                    .prefix(format!("d{px_m} ")),
+                            )
+                            .changed()
+                        {
+                            prim_contour_changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.primary_ppm_nudge[1])
+                                    .speed(0.01)
+                                    .prefix(format!("d{py_m} ")),
+                            )
+                            .changed()
+                        {
+                            prim_contour_changed = true;
+                        }
+                        if ui.button("Zero").clicked() {
+                            self.primary_ppm_nudge = [0.0, 0.0];
+                            prim_contour_changed = true;
+                        }
+                    });
+                    if prim_pos_changed || prim_neg_changed {
+                        if let Some(pg) = self.workbook.pages_2d.get_mut(self.workbook.active_2d_idx) {
+                            if prim_pos_changed {
+                                pg.custom_pos_rgba = Some(prim_pos_col);
+                            }
+                            if prim_neg_changed {
+                                pg.custom_neg_rgba = Some(prim_neg_col);
+                            }
+                        }
+                    }
+                    if prim_contour_changed {
+                        self.save_live_2d_into_workbook();
+                    }
 
                     ui.horizontal(|ui| {
                         if let Some(s3) = self.hncacb_3d.as_deref() {
                             if ui
-                                .small_button("+ Add 3D HNCACB 1H-15N Plane Slice")
+                                .button("+ Add 3D HNCACB 1H-15N Plane Slice")
                                 .clicked()
                             {
                                 let c_ppm = self.crosshair.c_ppm.unwrap_or(56.0);
@@ -16961,17 +18907,48 @@ impl NmrWorkbenchApp {
                             }
                         }
                         if !self.overlay_layers.is_empty()
-                            && ui.small_button("Clear Overlays").clicked()
+                            && ui.button("Clear Overlays").clicked()
                         {
                             self.overlay_layers.clear();
+                            for (idx_p, pg) in self.workbook.pages_2d.iter_mut().enumerate() {
+                                if idx_p != self.workbook.active_2d_idx {
+                                    pg.overlay_enabled = false;
+                                }
+                            }
                         }
                     });
                     ui.separator();
 
+                    let subtitles_by_page_id: BTreeMap<u64, String> = self
+                        .workbook
+                        .pages_2d
+                        .iter()
+                        .filter_map(|pg| {
+                            let txt = pg
+                                .experiment_title
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    (!pg.subtitle.trim().is_empty()).then(|| pg.subtitle.clone())
+                                })?;
+                            Some((pg.id, txt))
+                        })
+                        .collect();
+                    let mut dirty_overlay_indices: Vec<usize> = Vec::new();
+
                     for (idx, (lbl, ov)) in self.overlay_layers.iter_mut().enumerate() {
+                        let mut row_changed = false;
                         ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(&mut ov.visible, "");
-                            ui.monospace(format!("#{} {lbl}", idx + 1));
+                            if ui.checkbox(&mut ov.visible, "").changed() {
+                                row_changed = true;
+                            }
+                            let title_suffix = ov
+                                .page_id
+                                .and_then(|pid| subtitles_by_page_id.get(&pid))
+                                .filter(|s| s.as_str() != lbl.as_str())
+                                .map(|s| format!(" — {s}"))
+                                .unwrap_or_default();
+                            ui.monospace(format!("#{} {lbl}{title_suffix}", idx + 1));
                             let mut pos_col = ov.pos_rgba;
                             if ui
                                 .color_edit_button_rgba_unmultiplied(&mut pos_col)
@@ -16980,46 +18957,134 @@ impl NmrWorkbenchApp {
                             {
                                 ov.pos_rgba = pos_col;
                                 ov.custom_color = true;
+                                row_changed = true;
+                            }
+                            let mut neg_col = ov.neg_rgba;
+                            if ui
+                                .color_edit_button_rgba_unmultiplied(&mut neg_col)
+                                .on_hover_text("Negative contour color")
+                                .changed()
+                            {
+                                ov.neg_rgba = neg_col;
+                                ov.custom_color = true;
+                                row_changed = true;
                             }
                             let spd = (ov.base_level * 0.05).max(0.01);
-                            ui.add(
-                                egui::DragValue::new(&mut ov.base_level)
-                                    .speed(spd)
-                                    .range(1e-6..=1e12)
-                                    .prefix("Base "),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut ov.num_levels)
-                                    .range(1..=24)
-                                    .prefix("Lvls "),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut ov.level_factor)
-                                    .speed(0.02)
-                                    .range(1.08..=2.2)
-                                    .fixed_decimals(2)
-                                    .prefix("Ratio "),
-                            );
-                            ui.checkbox(&mut ov.show_negative, "Neg");
-                            if ui.checkbox(&mut ov.sync_f2, "Sync F2").changed() && !ov.sync_f2 {
-                                ov.unlinked_view_ppm.get_or_insert(cur_view);
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut ov.base_level)
+                                        .speed(spd)
+                                        .range(1e-6..=1e12)
+                                        .prefix("Base "),
+                                )
+                                .changed()
+                            {
+                                row_changed = true;
                             }
-                            if ui.checkbox(&mut ov.sync_f1, "Sync F1").changed() && !ov.sync_f1 {
-                                ov.unlinked_view_ppm.get_or_insert(cur_view);
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut ov.num_levels)
+                                        .range(1..=24)
+                                        .prefix("Lvls "),
+                                )
+                                .changed()
+                            {
+                                row_changed = true;
                             }
-                            ui.add(
-                                egui::DragValue::new(&mut ov.ppm_nudge[0])
-                                    .speed(0.002)
-                                    .prefix(format!("d{px_m} ")),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut ov.ppm_nudge[1])
-                                    .speed(0.01)
-                                    .prefix(format!("d{py_m} ")),
-                            );
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut ov.level_factor)
+                                        .speed(0.02)
+                                        .range(1.08..=2.2)
+                                        .fixed_decimals(2)
+                                        .prefix("Ratio "),
+                                )
+                                .changed()
+                            {
+                                row_changed = true;
+                            }
+                            if ui.checkbox(&mut ov.show_negative, "Neg").changed() {
+                                row_changed = true;
+                            }
+                            if ui.checkbox(&mut ov.sync_f2, "Sync F2").changed() {
+                                if !ov.sync_f2 {
+                                    ov.unlinked_view_ppm.get_or_insert(cur_view);
+                                }
+                                row_changed = true;
+                            }
+                            if ui.checkbox(&mut ov.sync_f1, "Sync F1").changed() {
+                                if !ov.sync_f1 {
+                                    ov.unlinked_view_ppm.get_or_insert(cur_view);
+                                }
+                                row_changed = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut ov.ppm_nudge[0])
+                                        .speed(0.002)
+                                        .prefix(format!("d{px_m} ")),
+                                )
+                                .changed()
+                            {
+                                row_changed = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut ov.ppm_nudge[1])
+                                        .speed(0.01)
+                                        .prefix(format!("d{py_m} ")),
+                                )
+                                .changed()
+                            {
+                                row_changed = true;
+                            }
                         });
+                        if row_changed {
+                            dirty_overlay_indices.push(idx);
+                        }
+                    }
+
+                    // Persist every edit immediately onto the matching Stored2dPage by page_id
+                    for ov_idx in dirty_overlay_indices {
+                        if let Some((_, ov)) = self.overlay_layers.get(ov_idx) {
+                            if let Some(pid) = ov.page_id {
+                                if let Some(pg) =
+                                    self.workbook.pages_2d.iter_mut().find(|p| p.id == pid)
+                                {
+                                    pg.overlay_enabled = ov.visible;
+                                    if ov.custom_color {
+                                        pg.custom_pos_rgba = Some(ov.pos_rgba);
+                                        pg.custom_neg_rgba = Some(ov.neg_rgba);
+                                    }
+                                    pg.base_level = ov.base_level;
+                                    pg.level_factor = ov.level_factor;
+                                    pg.num_levels = ov.num_levels;
+                                    pg.show_negative = ov.show_negative;
+                                    pg.axis_sync = [ov.sync_f2, ov.sync_f1];
+                                    pg.ppm_nudge = ov.ppm_nudge;
+                                }
+                            }
+                        }
                     }
                 });
+            if do_toggle_theme {
+                self.paper_white_canvas = !self.paper_white_canvas;
+                self.sync_overlay_layers_from_workbook();
+            }
+            if do_reset_colors {
+                for pg in &mut self.workbook.pages_2d {
+                    pg.custom_pos_rgba = None;
+                    pg.custom_neg_rgba = None;
+                }
+                for (_, ov) in &mut self.overlay_layers {
+                    ov.custom_color = false;
+                }
+                self.sync_overlay_layers_from_workbook();
+            }
+            if do_send_to_csp {
+                self.send_overlaid_2d_series_to_ligand_csp();
+                open = false;
+            }
             self.show_overlay_manager = open;
         }
 
@@ -18191,12 +20256,30 @@ impl NmrWorkbenchApp {
         rect
     }
 
-    fn draw_mobile_chem_1d_qnmr(&mut self, ui: &mut egui::Ui) {
-        if self.stack1d_panel.traces.is_empty() {
-            let (traces, rois) = build_kinetics_demo_traces();
-            self.stack1d_panel = Stack1dState::with_traces(traces);
-            self.stack1d_panel.roi_regions = rois;
+    fn draw_empty_1d_banner_if_needed(&mut self, ui: &mut egui::Ui) {
+        if !self.stack1d_panel.traces.is_empty() {
+            return;
         }
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(20, 26, 37))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        "No 1D NMR traces loaded. Drop Bruker 1r, JCAMP-DX, NMRPipe, or UCSF — or:",
+                    );
+                    if ui.button("Load Demo 1D Series").clicked() {
+                        let (traces, rois) = build_kinetics_demo_traces();
+                        self.stack1d_panel = Stack1dState::with_traces(traces);
+                        self.stack1d_panel.roi_regions = rois;
+                        self.status_msg = "Loaded synthetic 1D kinetic NMR series".to_string();
+                    }
+                });
+            });
+        ui.add_space(4.0);
+    }
+
+    fn draw_mobile_chem_1d_qnmr(&mut self, ui: &mut egui::Ui) {
+        self.draw_empty_1d_banner_if_needed(ui);
         let active_sub = self.octet_app.active_molecule_subgraph();
         if let Some(props) = CoreOctetBackendAdapter.compute_properties(&active_sub) {
             egui::Frame::group(ui.style())
@@ -18586,6 +20669,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
             dyn_output = Some(self.dynamics_panel.show(ui));
             self.dynamics_panel.last_canvas_rect.unwrap_or(body_avail)
         } else if self.show_stack1d_panel {
+            self.draw_empty_1d_banner_if_needed(ui);
             self.render_and_sync_stack1d_panel(ui);
             self.stack1d_panel.last_plot_rect.unwrap_or(body_avail)
         } else {
@@ -18653,11 +20737,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
     }
 
     fn draw_stack1d_view(&mut self, ui: &mut egui::Ui) {
-        if self.stack1d_panel.traces.is_empty() {
-            let (traces, rois) = build_kinetics_demo_traces();
-            self.stack1d_panel = Stack1dState::with_traces(traces);
-            self.stack1d_panel.roi_regions = rois;
-        }
+        self.draw_empty_1d_banner_if_needed(ui);
         self.render_and_sync_stack1d_panel(ui);
     }
 
@@ -18713,6 +20793,21 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
     }
 
     fn draw_dosy_view(&mut self, ui: &mut egui::Ui) {
+        if self.dosy_panel.peaks.is_empty() {
+            egui::Frame::group(ui.style())
+                .fill(egui::Color32::from_rgb(20, 26, 37))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("No DOSY diffusion dataset loaded.");
+                        if ui.button("Load Demo DOSY Mixture").clicked() {
+                            self.dosy_panel = DosyPanelState::with_synthetic_demo();
+                            self.status_msg =
+                                "Loaded synthetic 3-species DOSY mixture".to_string();
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
         for action in render_dosy_panel(ui, &mut self.dosy_panel) {
             match action {
                 DosyPanelAction::SelectedPeak { index, ppm } => {
@@ -19659,6 +21754,9 @@ impl NmrWorkbenchApp {
                     serde_json::json!({
                         "index": idx,
                         "name": pg.title,
+                        "title": pg.experiment_title,
+                        "subtitle": pg.subtitle,
+                        "custom_color": pg.custom_pos_rgba.is_some(),
                         "is_cube_3d": pg.is_cube_3d(),
                         "nuc_x": pg.nuc_x,
                         "nuc_y": pg.nuc_y,
@@ -20662,10 +22760,11 @@ fn main() -> eframe::Result {
             .with_min_inner_size([360.0, 560.0]),
         ..Default::default()
     };
+    let launch_opts = WorkbenchLaunchOptions::from_env_and_args();
     eframe::run_native(
         "FERRIC",
         native_options,
-        Box::new(|cc| Ok(Box::new(NmrWorkbenchApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(NmrWorkbenchApp::new_with_options(cc, launch_opts)))),
     )
 }
 
@@ -20695,7 +22794,12 @@ fn main() {
             .start(
                 canvas,
                 web_options,
-                Box::new(|cc| Ok(Box::new(NmrWorkbenchApp::new(cc)))),
+                Box::new(|cc| {
+                    Ok(Box::new(NmrWorkbenchApp::new_with_options(
+                        cc,
+                        WorkbenchLaunchOptions { load_demo: true },
+                    )))
+                }),
             )
             .await;
 
@@ -24257,6 +26361,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             },
             run_full_pipeline: false,
             loaded_2d_list: Vec::new(),
+            loaded_2d_titles: Vec::new(),
             cubes_3d: vec![
                 (
                     "demo_hncacb".into(),
@@ -24846,6 +26951,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             },
             run_full_pipeline: false,
             loaded_2d_list: Vec::new(),
+            loaded_2d_titles: Vec::new(),
             cubes_3d: vec![
                 (
                     "CBCACONH.ucsf".into(),
@@ -27307,5 +29413,498 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         });
         out2.textures_delta.clear();
         assert_eq!(app.octet_app.experimental_solvent, None);
+    }
+
+    #[test]
+    fn test_t28_1_clean_startup_starts_empty_and_load_demo_suite_populates() {
+        use eframe::egui;
+        use nmr_gui::workbench_mode::audit_text_layout;
+
+        assert!(!super::WorkbenchLaunchOptions::default().load_demo);
+
+        let mut app = super::NmrWorkbenchApp::default();
+        assert!(app.workbook.pages_2d.is_empty());
+        assert!(app.hsqc_spec.is_none());
+        assert!(app.stack1d_panel.traces.is_empty());
+        assert!(app.dosy_panel.peaks.is_empty());
+        assert!(app.metabolomics_panel.samples.is_empty());
+        assert!(app.sequence.is_empty());
+        assert!(!app.show_stack1d_panel);
+        assert!(
+            !app.assign_setup_drawer.open,
+            "Assignment Setup floating window must start closed on launch"
+        );
+
+        let ctx = egui::Context::default();
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(vp),
+                ..Default::default()
+            },
+            |ui| {
+                app.draw_phase9_modals(ui.ctx());
+                app.draw_v0171_windows_and_bridges(ui.ctx());
+            },
+        );
+        out.textures_delta.clear();
+        let audit = audit_text_layout(&out.shapes, vp);
+        assert!(
+            !audit
+                .texts
+                .iter()
+                .any(|t| t.text.contains("Assignment Setup")),
+            "Assignment Setup window must not render on startup; got {:?}",
+            audit.texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+
+        app.load_builtin_demo_suite();
+        assert!(!app.workbook.pages_2d.is_empty());
+        assert!(app.hsqc_spec.is_some());
+        assert!(!app.stack1d_panel.traces.is_empty());
+        assert!(!app.dosy_panel.peaks.is_empty());
+        assert!(!app.metabolomics_panel.samples.is_empty());
+        assert!(!app.sequence.is_empty());
+    }
+
+    #[test]
+    fn test_t28_1_persistent_ol_colors_and_contours_across_page_switches() {
+        use nmr_core::spectrum::{AxisPpm, Spectrum2D};
+
+        let mk_hsqc = |name: &str| Spectrum2D {
+            name: name.to_string(),
+            axis_x: AxisPpm::from_bounds("1H", 8, 10.0, 6.5, 600.0),
+            axis_y: AxisPpm::from_bounds("15N", 8, 130.0, 105.0, 60.8),
+            data: vec![500.0; 64],
+        };
+
+        let mut app = super::NmrWorkbenchApp::default();
+        app.workbook
+            .add_2d_page_with_title("Page 1", mk_hsqc("p1"), true, false, Some("Apo 0 uM"));
+        app.workbook
+            .add_2d_page_with_title("Page 2", mk_hsqc("p2"), true, false, Some("100 uM"));
+        app.workbook
+            .add_2d_page_with_title("Page 3", mk_hsqc("p3"), true, false, Some("300 uM"));
+        app.activate_2d_workbook_page(0);
+
+        let custom_p1 = [0.92, 0.14, 0.18, 1.0];
+        let custom_p3 = [0.08, 0.72, 0.28, 1.0];
+
+        // Customize Page 1 (primary) and Page 3 (overlaid via page_id)
+        app.workbook.pages_2d[0].custom_pos_rgba = Some(custom_p1);
+        let p3_id = app.workbook.pages_2d[2].id;
+        let ov_p3_idx = app
+            .overlay_layers
+            .iter()
+            .position(|(_, ov)| ov.page_id == Some(p3_id))
+            .expect("Page 3 overlay must exist when Page 1 is active");
+        {
+            let (_, ov3) = &mut app.overlay_layers[ov_p3_idx];
+            ov3.pos_rgba = custom_p3;
+            ov3.custom_color = true;
+            ov3.base_level = 1234.0;
+            ov3.num_levels = 9;
+        }
+        if let Some(pg3) = app.workbook.pages_2d.iter_mut().find(|p| p.id == p3_id) {
+            pg3.custom_pos_rgba = Some(custom_p3);
+            pg3.base_level = 1234.0;
+            pg3.num_levels = 9;
+        }
+
+        // Switch to Page 3: Page 3 gets its contour settings and Page 1 overlay keeps custom_p1
+        app.activate_2d_workbook_page(2);
+        assert!((app.contour_base - 1234.0).abs() < 1e-3);
+        assert_eq!(app.contour_levels, 9);
+        assert_eq!(app.workbook.pages_2d[2].custom_pos_rgba, Some(custom_p3));
+        let p1_id = app.workbook.pages_2d[0].id;
+        let p1_ov = app
+            .overlay_layers
+            .iter()
+            .find(|(_, ov)| ov.page_id == Some(p1_id))
+            .expect("Page 1 must appear as overlay on Page 3");
+        assert!(p1_ov.1.custom_color);
+        assert_eq!(p1_ov.1.pos_rgba, custom_p1);
+
+        // Adjust Page 3 contour level & switch back to Page 1 -> BOTH persist!
+        app.contour_base = 2222.0;
+        app.contour_levels = 11;
+        app.activate_2d_workbook_page(0);
+        assert_eq!(app.workbook.pages_2d[0].custom_pos_rgba, Some(custom_p1));
+        let p3_ov = app
+            .overlay_layers
+            .iter()
+            .find(|(_, ov)| ov.page_id == Some(p3_id))
+            .expect("Page 3 must appear as overlay on Page 1");
+        assert!(p3_ov.1.custom_color);
+        assert_eq!(p3_ov.1.pos_rgba, custom_p3);
+        assert!((p3_ov.1.base_level - 2222.0).abs() < 1e-3);
+        assert_eq!(p3_ov.1.num_levels, 11);
+    }
+
+    #[test]
+    fn test_t28_4_send_overlaid_2d_series_to_ligand_csp_preserves_titles_and_colors() {
+        use nmr_core::spectrum::{AxisPpm, Spectrum2D};
+
+        let mk_hsqc = |name: &str| Spectrum2D {
+            name: name.to_string(),
+            axis_x: AxisPpm::from_bounds("1H", 8, 10.0, 6.5, 600.0),
+            axis_y: AxisPpm::from_bounds("15N", 8, 130.0, 105.0, 60.8),
+            data: vec![400.0; 64],
+        };
+
+        let mut app = super::NmrWorkbenchApp::default();
+        app.workbook.add_2d_page_with_title(
+            "HSQC_apo",
+            mk_hsqc("apo"),
+            false,
+            false,
+            Some("15N-HSQC apo reference"),
+        );
+        app.workbook.add_2d_page_with_title(
+            "HSQC_250uM",
+            mk_hsqc("250uM"),
+            true,
+            false,
+            Some("15N-HSQC + 250 uM ligand"),
+        );
+        let custom_c = [0.85, 0.22, 0.12, 1.0];
+        app.workbook.pages_2d[1].custom_pos_rgba = Some(custom_c);
+        app.activate_2d_workbook_page(0);
+
+        let ctx = eframe::egui::Context::default();
+        app.dispatch_workbench_action(
+            &ctx,
+            nmr_gui::workflow_bar::WorkbenchAction::SendOverlaid2dToLigandCsp,
+        );
+
+        assert_eq!(app.workbench_mode, super::WorkbenchMode::Dynamics);
+        assert!(app.show_dynamics_panel);
+        assert_eq!(
+            app.dynamics_panel.active_tab,
+            nmr_gui::dynamics_panel::DynamicsStudioTab::LigandCsp
+        );
+        assert_eq!(app.dynamics_panel.overlaid_2d_series.len(), 2);
+        assert_eq!(
+            app.dynamics_panel.overlaid_2d_series[0].title,
+            "15N-HSQC apo reference"
+        );
+        assert!(app.dynamics_panel.overlaid_2d_series[0].is_apo);
+        assert_eq!(
+            app.dynamics_panel.overlaid_2d_series[1].title,
+            "15N-HSQC + 250 uM ligand"
+        );
+        assert!((app.dynamics_panel.overlaid_2d_series[1].ligand_conc_um - 250.0).abs() < 1e-6);
+        assert_eq!(app.dynamics_panel.overlaid_2d_series[1].pos_rgba, custom_c);
+        assert_eq!(
+            app.dynamics_panel.csp_colormap,
+            nmr_gui::mol3d_overlay::ColormapKind::LinearGrayYlOrRd
+        );
+        assert!(!app.dynamics_panel.csp_putty_enabled);
+    }
+
+    #[test]
+    fn test_t28_4_6_gui_run_2d_csp_series_and_export_vector_pdf() {
+        use nmr_core::spectrum::{AxisPpm, Spectrum2D};
+
+        let mk_gaussian_hsqc = |name: &str, peaks: &[(f64, f64, f64)]| -> Spectrum2D {
+            let nx = 48usize;
+            let ny = 48usize;
+            let ax_x = AxisPpm::from_bounds("1H", nx, 9.5, 6.5, 600.0);
+            let ax_y = AxisPpm::from_bounds("15N", ny, 128.0, 108.0, 60.8);
+            let mut data = vec![5.0f32; nx * ny];
+            for iy in 0..ny {
+                let n = ax_y.first_ppm + (iy as f64) * ax_y.step_ppm;
+                for ix in 0..nx {
+                    let h = ax_x.first_ppm + (ix as f64) * ax_x.step_ppm;
+                    let mut val = 5.0_f64;
+                    for &(ph, pn, amp) in peaks {
+                        let dh = (h - ph) / 0.04;
+                        let dn = (n - pn) / 0.35;
+                        val += amp * (-0.5_f64 * (dh * dh + dn * dn)).exp();
+                    }
+                    data[iy * nx + ix] = val as f32;
+                }
+            }
+            Spectrum2D {
+                name: name.to_string(),
+                axis_x: ax_x,
+                axis_y: ax_y,
+                data,
+            }
+        };
+
+        let apo = mk_gaussian_hsqc(
+            "apo",
+            &[
+                (8.60, 114.0, 1000.0),
+                (7.80, 118.0, 1000.0),
+                (7.20, 122.0, 1000.0),
+            ],
+        );
+        let holo = mk_gaussian_hsqc(
+            "holo_250uM",
+            &[
+                (8.60, 114.0, 1000.0),
+                (7.80, 118.0, 120.0),
+                (7.96, 119.2, 850.0),
+                (7.20, 122.0, 1000.0),
+            ],
+        );
+
+        let mut app = super::NmrWorkbenchApp::default();
+        app.workbook.add_2d_page_with_title(
+            "Exp3_apo",
+            apo,
+            false,
+            false,
+            Some("15N PNT apo"),
+        );
+        app.workbook.add_2d_page_with_title(
+            "Exp6_3002",
+            holo,
+            true,
+            false,
+            Some("15N PNT + 250 uM ligand"),
+        );
+        app.workbook.pages_2d[1].custom_pos_rgba = Some([0.85, 0.20, 0.15, 1.0]);
+        app.activate_2d_workbook_page(0);
+
+        let ctx = eframe::egui::Context::default();
+        app.dispatch_workbench_action(
+            &ctx,
+            nmr_gui::workflow_bar::WorkbenchAction::SendOverlaid2dToLigandCsp,
+        );
+        app.dynamics_panel.csp_sparky_list_text =
+            "Assignment w1 w2\nA1N-HN 114.0 8.60\nG2N-HN 118.0 7.80\nL3N-HN 122.0 7.20\n"
+                .to_string();
+        app.dynamics_panel.csp_alpha_mode =
+            nmr_gui::dynamics_panel::CspAlphaMetricUi::Uniform010;
+        app.dynamics_panel.csp_exchange_mode =
+            nmr_gui::dynamics_panel::CspExchangeModeUi::Slow;
+        app.dynamics_panel.pending_run_2d_csp_series = true;
+        app.apply_dynamics_panel_output(nmr_gui::dynamics_panel::DynamicsStudioOutput::default());
+
+        let sr = app
+            .dynamics_panel
+            .csp_series_result
+            .as_ref()
+            .expect("2D CSP series result computed natively inside GUI");
+        assert_eq!(sr.residues.len(), 3);
+        let g2 = sr.residues.iter().find(|r| r.seq_id == 2).unwrap();
+        assert!(g2.apo_retention_last.unwrap() < 0.25);
+        assert!(g2.effective_csp_ppm > 0.15);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ferric_gui_csp_pdf_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        app.export_prefix = tmp.join("gui_csp").to_string_lossy().into_owned();
+        app.dynamics_panel.pending_export_vector_pdf = true;
+        app.apply_dynamics_panel_output(nmr_gui::dynamics_panel::DynamicsStudioOutput::default());
+
+        let pdf_path = tmp.join("gui_csp_csp_report.pdf");
+        let pdf_bytes = std::fs::read(&pdf_path).expect("vector PDF written from GUI");
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+        assert!(pdf_bytes.windows(5).any(|w| w == b"%%EOF"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_t28_3_gui_sparky_list_and_fileloc_text_ingest() {
+        let mut app = super::NmrWorkbenchApp::default();
+        let sparky_txt = "  Assignment         w1         w2\n  A29N-HN    121.400    8.120\n  G30N-HN    109.800    8.450\n";
+        app.load_text_in_memory(sparky_txt, "pnt_apo.list");
+        assert!(app.dynamics_panel.csp_sparky_list_text.contains("A29N-HN"));
+        assert!(app.status_msg.contains("Loaded Sparky .list"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ferric_gui_drop_fileloc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let list_path = tmp.join("real_peaks.list");
+        std::fs::write(&list_path, sparky_txt).unwrap();
+        let fileloc_path = tmp.join("real_peaks.list.fileloc");
+        std::fs::write(
+            &fileloc_path,
+            format!(
+                "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>URL</key><string>file://{}</string></dict></plist>",
+                list_path.display()
+            ),
+        )
+        .unwrap();
+        let outcome = nmr_gui::ingest_panel::load_native_path_1d_or_workspace(&fileloc_path)
+            .expect("fileloc resolves to TextTable");
+        app.apply_drop_outcome(outcome);
+        assert_eq!(
+            app.dynamics_panel.csp_sparky_list_path,
+            list_path.display().to_string()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_t28_5_gui_pdb_first_with_plus_104_offset_maps_csp_colors() {
+        // Synthetic PDB numbered 105..=112 (matching seq_id 1..=8 shifted by +104)
+        let pdb_aas = ["GLY", "SER", "HIS", "MET", "GLU", "TRP", "ALA", "LEU"];
+        let mut pdb_txt = String::new();
+        let mut atom_id = 1usize;
+        for (idx, res) in pdb_aas.iter().enumerate() {
+            let resi = 105 + idx;
+            let x = (idx as f64) * 3.8;
+            for (aname, dx, dy, dz) in [
+                ("N", -1.2, 0.0, 0.0),
+                ("CA", 0.0, 0.0, 0.0),
+                ("C", 1.2, 0.4, 0.0),
+                ("O", 1.8, 1.3, 0.2),
+            ] {
+                pdb_txt.push_str(&format!(
+                    "ATOM  {:>5}  {:<3} {:>3} A{:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00 20.00           {}\n",
+                    atom_id,
+                    aname,
+                    res,
+                    resi,
+                    x + dx,
+                    dy,
+                    dz,
+                    &aname[..1],
+                ));
+                atom_id += 1;
+            }
+        }
+        pdb_txt.push_str("END\n");
+
+        let mut app = super::NmrWorkbenchApp::default();
+        app.load_structure_3d_in_memory(&pdb_txt, "shifted_104.pdb");
+        // PDB load set self.seq_ids to 105..=112; CSP trajectories use construct 1..=8
+        assert_eq!(app.seq_ids, vec![105, 106, 107, 108, 109, 110, 111, 112]);
+
+        let trajs: Vec<nmr_core::csp::ResidueCspTrajectory> = pdb_aas
+            .iter()
+            .enumerate()
+            .map(|(i, res)| nmr_core::csp::ResidueCspTrajectory {
+                seq_index: i,
+                seq_id: (i + 1) as i32,
+                res_name: (*res).to_string(),
+                apo_h_ppm: 8.0,
+                apo_n_ppm: 120.0,
+                points: Vec::new(),
+                max_observed_csp_ppm: if i == 5 { 0.25 } else { 0.02 },
+            })
+            .collect();
+        app.dynamics_panel.csp_trajectories = trajs;
+        app.dynamics_panel.csp_colormap = nmr_gui::mol3d_overlay::ColormapKind::LinearGrayYlOrRd;
+        app.dynamics_panel.csp_putty_enabled = false;
+        app.dynamics_panel.csp_cap_ppm = Some(0.25);
+
+        let proj = app
+            .dynamics_panel
+            .build_overlay_projection(nmr_gui::mol3d_overlay::QuantitativeTrack::LigandCsp)
+            .expect("builds CSP projection");
+        app.apply_dynamics_panel_output(nmr_gui::dynamics_panel::DynamicsStudioOutput {
+            clicked_seq_id: None,
+            overlay_projection: Some(proj),
+            switch_to_structure_tab: true,
+        });
+
+        assert_eq!(app.mol3d_panel.seq_alignment_offset, 104);
+        assert_eq!(
+            app.mol3d_panel.track_data.active_track,
+            nmr_gui::mol3d_overlay::QuantitativeTrack::LigandCsp
+        );
+        assert!(!app.mol3d_panel.track_data.putty_enabled);
+        assert_eq!(app.mol3d_panel.track_data.csp_ppm.len(), 8);
+        assert!((app.mol3d_panel.track_data.csp_ppm[&5] - 0.25).abs() < 1e-6);
+        assert_eq!(app.workbench_mode, super::WorkbenchMode::Structure);
+    }
+
+    #[test]
+    fn test_t28_6_sparky_list_plots_aligned_labels_on_2d_spectra() {
+        use nmr_core::spectrum::{AxisPpm, Spectrum2D};
+
+        let mut apo = Spectrum2D {
+            name: "Exp3_Apo".to_string(),
+            axis_x: AxisPpm::from_bounds("1H", 160, 10.6, 6.6, 600.0),
+            axis_y: AxisPpm::from_bounds("15N", 160, 132.0, 106.0, 60.8),
+            data: vec![1.0; 160 * 160],
+        };
+        let add_peak = |sp: &mut Spectrum2D, h: f64, n: f64, amp: f32| {
+            let nx_sp = sp.nx();
+            let ny_sp = sp.ny();
+            for iy in 0..ny_sp {
+                let fn_p = sp.axis_y.index_to_ppm(iy as f64);
+                let dn = (fn_p - n) / 0.20;
+                for ix in 0..nx_sp {
+                    let fh_p = sp.axis_x.index_to_ppm(ix as f64);
+                    let dh = (fh_p - h) / 0.025;
+                    let idx = iy * nx_sp + ix;
+                    sp.data[idx] += amp * (-0.5 * (dh * dh + dn * dn)).exp() as f32;
+                }
+            }
+        };
+        // Simulated TROSY shift (-0.04 1H, +0.15 15N) PLUS an individual per-peak shift on I83
+        add_peak(&mut apo, 8.231, 122.687, 500.0); // E5N-H
+        add_peak(&mut apo, 7.350, 120.652, 500.0); // W30N-H
+        add_peak(&mut apo, 10.111, 127.323, 450.0); // W30NE1-HE1
+        add_peak(&mut apo, 6.912, 121.198, 500.0); // I83N-H (+0.015 H, -0.12 N vs global shift)
+
+        let mut app = super::NmrWorkbenchApp::default();
+        app.install_single_2d_spectrum(apo, "Exp3_Apo".to_string(), "Loaded Exp3".to_string());
+
+        let sparky_txt = "\
+  Assignment         w1         w2\n\
+       E5N-H    122.537      8.271\n\
+      W30N-H    120.502      7.390\n\
+  W30NE1-HE1    127.173     10.151\n\
+      I83N-H    121.168      6.937\n";
+        app.load_text_in_memory(sparky_txt, "pnt_apo.list");
+
+        let pks_2d: Vec<&nmr_core::peaks::Peak> =
+            app.peaks.iter().filter(|p| p.c.is_none()).collect();
+        assert_eq!(pks_2d.len(), 4);
+        assert!(app.show_peak_labels);
+
+        let e5_pk = pks_2d
+            .iter()
+            .find(|p| app.peak_2d_labels.get(&super::peak_label_key_2d(p.h, p.n)).map(String::as_str) == Some("E5"))
+            .expect("E5 peak label on 2D");
+        assert!((e5_pk.h - 8.231).abs() < 0.005, "aligned H={}", e5_pk.h);
+        assert!((e5_pk.n - 122.687).abs() < 0.03, "aligned N={}", e5_pk.n);
+        let i83_pk = pks_2d
+            .iter()
+            .find(|p| app.peak_2d_labels.get(&super::peak_label_key_2d(p.h, p.n)).map(String::as_str) == Some("I83"))
+            .expect("I83 peak label on 2D");
+        assert!((i83_pk.h - 6.912).abs() < 0.003, "snapped I83 H={}", i83_pk.h);
+        assert!((i83_pk.n - 121.198).abs() < 0.02, "snapped I83 N={}", i83_pk.n);
+        assert!(
+            app.peak_2d_labels.values().any(|v| v == "W30NE1"),
+            "sidechain label mapped: {:?}",
+            app.peak_2d_labels
+        );
+
+        // Toggle Peak Labels (pl) off -> non-selected custom labels hide on render
+        let ctx = eframe::egui::Context::default();
+        let vp = eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1280.0, 800.0));
+        app.show_peak_labels = false;
+        let mut out_hidden = ctx.run_ui(
+            eframe::egui::RawInput {
+                screen_rect: Some(vp),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = app.draw_hsqc_canvas(ui);
+            },
+        );
+        out_hidden.textures_delta.clear();
+        let audit_hidden = nmr_gui::workbench_mode::audit_text_layout(&out_hidden.shapes, vp);
+        assert!(
+            !audit_hidden.texts.iter().any(|t| t.text == "E5" || t.text == "W30NE1"),
+            "toggling Peak Labels off must hide Sparky labels cleanly"
+        );
+        assert!(
+            audit_hidden.texts.iter().any(|t| t.text.contains("Peaks (4) (lt)")),
+            "2D canvas HUD must expose Peaks (4) (lt) pill"
+        );
     }
 }

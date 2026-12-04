@@ -140,6 +140,8 @@ pub struct GpuContourLayerUniforms {
 #[derive(Clone, Debug)]
 pub struct OverlayLayerSpec {
     pub layer_id: u64,
+    /// Optional owning [`crate::workbook::Stored2dPage`] `id` so `ol` edits persist across page switches.
+    pub page_id: Option<u64>,
     pub spec_gen: u64,
     pub spec_data: Arc<Vec<f32>>,
     /// `(first_x_ppm, step_x_ppm, first_y_ppm, step_y_ppm)`
@@ -192,6 +194,7 @@ impl OverlayLayerSpec {
         let dims = [spec.nx() as u32, spec.ny() as u32];
         Self {
             layer_id,
+            page_id: None,
             spec_gen,
             spec_data,
             axis_ppm,
@@ -268,6 +271,7 @@ impl OverlayLayerSpec {
         let dims = [nx as u32, n_axis.size as u32];
         Self {
             layer_id,
+            page_id: None,
             spec_gen,
             spec_data: Arc::new(plane_data),
             axis_ppm,
@@ -328,6 +332,7 @@ impl OverlayLayerSpec {
         let dims = [nx as u32, ny as u32];
         Self {
             layer_id,
+            page_id: None,
             spec_gen,
             spec_data: Arc::new(plane),
             axis_ppm,

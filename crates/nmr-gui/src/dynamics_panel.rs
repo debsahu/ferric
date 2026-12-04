@@ -41,8 +41,11 @@ use nmr_core::cpmg::{
 };
 use nmr_core::csp::{
     fit_csp_global_kd, fit_naive_michaelis_menten_kd, naive_michaelis_menten_csp,
-    quadratic_tight_binding_csp, CspAnalysisConfig, CspGlobalFitResult, ResidueCspTrajectory,
-    ResidueTitrationPoint, TrimmedCspThresholds,
+    quadratic_tight_binding_csp, CspAnalysisConfig, CspGlobalFitResult, ExchangeMode,
+    LigandSeriesAnalysisResult, ResidueCspTrajectory, ResidueTitrationPoint, TrimmedCspThresholds,
+};
+use nmr_core::fig_pdf::{
+    format_pymol_csp_script, PyMolCspSpec, PyMolHotspotResidue, PyMolResidueCsp,
 };
 use nmr_core::multi_cest::{
     deepest_dip_heuristic_seed, fit_multi_cest_grid_lm, fit_multi_cest_lm,
@@ -356,6 +359,8 @@ pub struct QuantitativeOverlayProjection {
     pub track: QuantitativeTrack,
     pub colormap: ColormapKind,
     pub putty_enabled: bool,
+    /// Optional fixed upper CSP display ceiling in ppm (`T28.5`).
+    pub csp_cap_ppm: Option<f32>,
     /// Map from `seq_id` (e.g. `1..=N` NMR-STAR sequence numbering) to quantitative scalar value.
     pub values_by_seq_id: BTreeMap<i32, f64>,
     /// Suggested upper display clamp (`s^-1` for `R_ex`, `ppm` for `CSP`, `1.0` for `S^2`).
@@ -413,6 +418,7 @@ impl QuantitativeOverlayProjection {
                         target.csp_ppm.insert(idx, val.max(0.0));
                     }
                 }
+                target.csp_cap_ppm = self.csp_cap_ppm;
                 if self.display_max > 0.0 {
                     target.csp_max_ppm = self.display_max;
                 }
@@ -429,6 +435,8 @@ pub struct DynamicsStudioOutput {
     pub clicked_seq_id: Option<i32>,
     /// One-click 3D structure putty projection triggered this frame.
     pub overlay_projection: Option<QuantitativeOverlayProjection>,
+    /// True when the user explicitly clicked a `Project ... -> 3D` button and expects the 3D Structure view.
+    pub switch_to_structure_tab: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -438,6 +446,209 @@ struct SequenceBarEntry {
     value: f64,
     err: f64,
     highlight: bool,
+}
+
+/// Alias preserving concise `DynamicsPanelState` naming (`T28.4`).
+pub type DynamicsPanelState = DynamicsStudioPanel;
+
+/// One overlaid 2D HSQC titration point transferred from the 2D workbook overlay dialog (`T28.4`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Overlaid2dConditionInput {
+    pub page_id: Option<u64>,
+    pub label: String,
+    pub title: String,
+    pub pos_rgba: [f32; 4],
+    pub ligand_conc_um: f64,
+    pub protein_conc_um: f64,
+    pub is_apo: bool,
+}
+
+/// Nitrogen weighting `α_N` convention for combined backbone amide CSP (`T28.4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CspAlphaMetricUi {
+    /// Williamson (2013): `0.14` for non-Gly, `0.20` for Gly.
+    #[default]
+    Williamson,
+    /// Uniform `α_N = 0.10` (`sqrt(Δδ_H² + (Δδ_N / 10)²)`).
+    Uniform010,
+    /// Garrett / Grzesiek uniform `0.20`.
+    Garrett,
+    /// User-specified constant `α_N`.
+    Custom,
+}
+
+impl CspAlphaMetricUi {
+    pub const ALL: [Self; 4] = [Self::Williamson, Self::Uniform010, Self::Garrett, Self::Custom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Williamson => "Williamson (0.14 / Gly 0.20)",
+            Self::Uniform010 => "Uniform 0.10 (15N/10)",
+            Self::Garrett => "Uniform 0.20 (Garrett)",
+            Self::Custom => "Custom α_N",
+        }
+    }
+
+    pub fn alpha_n(self, res_name: Option<&str>, custom_alpha: f64) -> f64 {
+        match self {
+            Self::Williamson => {
+                let is_gly = res_name
+                    .map(|r| {
+                        let u = r.trim().to_ascii_uppercase();
+                        u == "GLY" || u == "G"
+                    })
+                    .unwrap_or(false);
+                if is_gly { 0.20 } else { 0.14 }
+            }
+            Self::Uniform010 => 0.10,
+            Self::Garrett => 0.20,
+            Self::Custom => custom_alpha.clamp(0.01, 1.0),
+        }
+    }
+}
+
+/// Exchange regime override / tracking mode for 2D titration CSP extraction (`T28.4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CspExchangeModeUi {
+    #[default]
+    Auto,
+    Fast,
+    Slow,
+}
+
+impl CspExchangeModeUi {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Fast, Self::Slow];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Fast => "Fast",
+            Self::Slow => "Slow",
+        }
+    }
+}
+
+/// Parse ligand (and optional protein) concentration in micromolar (`µM`) from a Bruker spectrum
+/// title or layer label, handling `apo`, `µM`/`uM`, `mM`, `nM`, and `[L]=...` tokens (`T28.4`).
+pub fn parse_ligand_conc_um_from_title(title: &str) -> Option<(f64, Option<f64>)> {
+    let lower = title.to_ascii_lowercase();
+    if lower.split(|c: char| !c.is_alphanumeric()).any(|w| w == "apo") {
+        return Some((0.0, None));
+    }
+    let clean = lower
+        .replace(['=', ',', ';'], " ")
+        .replace(['µ', 'μ'], "u");
+    let tokens: Vec<&str> = clean.split_whitespace().collect();
+    let mut ligand_um: Option<f64> = None;
+    let mut protein_um: Option<f64> = None;
+
+    let parse_unit_token = |raw: &str, next: Option<&str>| -> Option<(f64, bool)> {
+        let mut num_end = 0usize;
+        let mut saw_dot = false;
+        for (idx, ch) in raw.char_indices() {
+            if ch.is_ascii_digit() {
+                num_end = idx + ch.len_utf8();
+            } else if ch == '.' && !saw_dot && idx > 0 {
+                saw_dot = true;
+                num_end = idx + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if num_end == 0 {
+            return None;
+        }
+        let val: f64 = raw[..num_end].parse().ok()?;
+        let inline_unit = raw[num_end..].trim();
+        let (unit, consumed_next) = if !inline_unit.is_empty() {
+            (inline_unit, false)
+        } else if let Some(nxt) = next {
+            (nxt, true)
+        } else {
+            ("", false)
+        };
+        let scale = match unit {
+            "um" | "umol" => Some(1.0),
+            "mm" | "mmol" => Some(1000.0),
+            "nm" | "nmol" => Some(0.001),
+            _ => None,
+        }?;
+        Some((val * scale, consumed_next))
+    };
+
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        let nxt = tokens.get(i + 1).copied();
+        if let Some((um, consumed_next)) = parse_unit_token(tok, nxt) {
+            let ctx_prev = if i > 0 { tokens[i - 1] } else { "" };
+            let ctx_next = tokens.get(i + 1 + usize::from(consumed_next)).copied().unwrap_or("");
+            let is_protein = ctx_prev.contains("prot")
+                || ctx_prev == "p"
+                || ctx_prev == "[p]"
+                || ctx_next.contains("prot");
+            if is_protein {
+                protein_um = Some(um);
+            } else if ligand_um.is_none() {
+                ligand_um = Some(um);
+            }
+            i += 1 + usize::from(consumed_next);
+            continue;
+        }
+        i += 1;
+    }
+
+    ligand_um.map(|l| (l, protein_um))
+}
+
+/// Generate a standalone PyMOL `.pml` script mapping amide `CSP` values onto a flat cartoon with
+/// the `LinearGrayYlOrRd` ramp (`#e2e8f0 -> #fef08a -> #f59e0b -> #ea580c -> #b91c1c`) via
+/// [`nmr_core::fig_pdf::format_pymol_csp_script`] (`T28.4`/`T28.5`/`T28.6`).
+pub fn generate_pymol_csp_script(
+    values_by_seq_id: &BTreeMap<i32, f64>,
+    cap_ppm: Option<f32>,
+    seq_offset: i32,
+    chain_filter: Option<char>,
+) -> String {
+    let chain = chain_filter.map(|c| c.to_string()).unwrap_or_default();
+    let residues: Vec<PyMolResidueCsp> = values_by_seq_id
+        .iter()
+        .filter(|(_, &csp)| csp.is_finite() && csp >= 0.0)
+        .map(|(&sid, &csp)| PyMolResidueCsp {
+            chain: chain.clone(),
+            seq_id: sid + seq_offset,
+            res_name: "RES".to_string(),
+            csp_ppm: csp,
+        })
+        .collect();
+    let mut ranked = residues.clone();
+    ranked.sort_by(|a, b| b.csp_ppm.total_cmp(&a.csp_ppm));
+    let hotspots: Vec<PyMolHotspotResidue> = ranked
+        .into_iter()
+        .filter(|r| r.csp_ppm > 1e-6)
+        .take(8)
+        .map(|r| PyMolHotspotResidue {
+            chain: chain.clone(),
+            seq_id: r.seq_id,
+            label: format!("{}", r.seq_id),
+        })
+        .collect();
+    let auto_max = residues
+        .iter()
+        .map(|r| r.csp_ppm)
+        .fold(0.0_f64, f64::max)
+        .max(1e-3);
+    let csp_cap_ppm = cap_ppm
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .map(|c| c as f64)
+        .unwrap_or(auto_max);
+    let spec = PyMolCspSpec {
+        csp_cap_ppm,
+        residues,
+        hotspots,
+        ..PyMolCspSpec::default()
+    };
+    format_pymol_csp_script(&spec)
 }
 
 /// Self-contained `egui` Dynamics & Ligand Titration Studio (`desktop` + `wasm32`).
@@ -463,6 +674,24 @@ pub struct DynamicsStudioPanel {
     pub csp_threshold: Option<TrimmedCspThresholds>,
     pub csp_sub_tab: CspSubTab,
     pub titration_2d: Titration2dUiState,
+    pub overlaid_2d_series: Vec<Overlaid2dConditionInput>,
+    pub csp_protein_conc_um: f64,
+    pub csp_sparky_list_path: String,
+    pub csp_sparky_list_text: String,
+    pub csp_alpha_mode: CspAlphaMetricUi,
+    pub csp_custom_alpha_n: f64,
+    pub csp_exchange_mode: CspExchangeModeUi,
+    pub csp_normalize_folded_core: bool,
+    pub csp_colormap: ColormapKind,
+    pub csp_putty_enabled: bool,
+    pub csp_cap_ppm: Option<f32>,
+    pub csp_series_result: Option<LigandSeriesAnalysisResult>,
+    pub csp_series_status: String,
+    pub pending_run_2d_csp_series: bool,
+    pub pending_show_sparky_on_2d: bool,
+    pub pending_export_vector_pdf: bool,
+    pub pending_export_pymol_pml: bool,
+    pub last_pymol_script: Option<String>,
     pub last_canvas_rect: Option<egui::Rect>,
     pub last_plot_rect: Option<egui::Rect>,
 }
@@ -489,6 +718,24 @@ impl Default for DynamicsStudioPanel {
             csp_threshold: None,
             csp_sub_tab: CspSubTab::FastExchangeCsp,
             titration_2d: Titration2dUiState::default(),
+            overlaid_2d_series: Vec::new(),
+            csp_protein_conc_um: 100.0,
+            csp_sparky_list_path: String::new(),
+            csp_sparky_list_text: String::new(),
+            csp_alpha_mode: CspAlphaMetricUi::Williamson,
+            csp_custom_alpha_n: 0.14,
+            csp_exchange_mode: CspExchangeModeUi::Auto,
+            csp_normalize_folded_core: false,
+            csp_colormap: ColormapKind::LinearGrayYlOrRd,
+            csp_putty_enabled: false,
+            csp_cap_ppm: None,
+            csp_series_result: None,
+            csp_series_status: String::new(),
+            pending_run_2d_csp_series: false,
+            pending_show_sparky_on_2d: false,
+            pending_export_vector_pdf: false,
+            pending_export_pymol_pml: false,
+            last_pymol_script: None,
             last_canvas_rect: None,
             last_plot_rect: None,
         }
@@ -498,6 +745,29 @@ impl Default for DynamicsStudioPanel {
 impl DynamicsStudioPanel {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Receive base + overlaid 2D HSQC titration series from the workbook overlay dialog (`T28.4`).
+    pub fn load_overlaid_2d_series(&mut self, mut conditions: Vec<Overlaid2dConditionInput>) {
+        if !conditions.is_empty() && !conditions.iter().any(|c| c.is_apo) {
+            conditions[0].is_apo = true;
+            if conditions[0].ligand_conc_um <= 0.0 {
+                conditions[0].ligand_conc_um = 0.0;
+            }
+        }
+        let count = conditions.len();
+        self.overlaid_2d_series = conditions;
+        self.active_tab = DynamicsStudioTab::LigandCsp;
+        self.csp_sub_tab = CspSubTab::FastExchangeCsp;
+        self.csp_colormap = ColormapKind::LinearGrayYlOrRd;
+        self.csp_putty_enabled = false;
+        self.csp_series_status = if count > 0 {
+            format!(
+                "Loaded {count} 2D spectrum condition(s) into Ligand CSP Studio; verify [L]/[P] µM and click Analyze 2D Series."
+            )
+        } else {
+            "No compatible 2D spectra to transfer into Ligand CSP Studio.".to_string()
+        };
     }
 
     /// Populate per-residue `R1 / R2 / hetNOE / S^2 / R_ex` records and select the first residue if none is active.
@@ -1911,12 +2181,26 @@ impl DynamicsStudioPanel {
             return None;
         }
 
+        let (colormap, putty_enabled, csp_cap_ppm, display_max) =
+            if track == QuantitativeTrack::LigandCsp {
+                let cap = self.csp_cap_ppm;
+                let dm = cap
+                    .filter(|c| c.is_finite() && *c > 0.0)
+                    .map(|c| c as f64)
+                    .unwrap_or(max_val)
+                    .max(1e-3);
+                (self.csp_colormap, self.csp_putty_enabled, cap, dm)
+            } else {
+                (self.overlay_colormap, self.putty_enabled, None, max_val.max(1e-3))
+            };
+
         Some(QuantitativeOverlayProjection {
             track,
-            colormap: self.overlay_colormap,
-            putty_enabled: self.putty_enabled,
+            colormap,
+            putty_enabled,
+            csp_cap_ppm,
             values_by_seq_id,
-            display_max: max_val.max(1e-3),
+            display_max,
         })
     }
 
@@ -1985,6 +2269,7 @@ impl DynamicsStudioPanel {
                 .clicked()
             {
                 output.overlay_projection = self.build_overlay_projection(default_track);
+                output.switch_to_structure_tab = output.overlay_projection.is_some();
             }
 
             if (self.cest_profiles.is_empty()
@@ -2044,6 +2329,7 @@ impl DynamicsStudioPanel {
                     {
                         output.overlay_projection =
                             self.build_overlay_projection(QuantitativeTrack::LigandCsp);
+                        output.switch_to_structure_tab = output.overlay_projection.is_some();
                     }
 
                     if self.active_tab == DynamicsStudioTab::LigandCsp {
@@ -2983,11 +3269,290 @@ impl DynamicsStudioPanel {
         }
     }
 
+    fn render_csp_2d_bridge_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        output: &mut DynamicsStudioOutput,
+    ) {
+        let open_default = !self.overlaid_2d_series.is_empty();
+        egui::CollapsingHeader::new(
+            egui::RichText::new("Overlaid 2D Titration Series -> Ligand CSP Bridge").size(12.5),
+        )
+        .id_salt("csp_2d_bridge_header")
+        .default_open(open_default)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("[P] (µM):").size(11.5));
+                ui.add(
+                    egui::DragValue::new(&mut self.csp_protein_conc_um)
+                        .range(0.1..=5000.0)
+                        .speed(2.0),
+                );
+                ui.label(egui::RichText::new("α_N:").size(11.5));
+                egui::ComboBox::from_id_salt("csp_alpha_metric_combo")
+                    .selected_text(self.csp_alpha_mode.label())
+                    .width(178.0)
+                    .show_ui(ui, |ui| {
+                        for m in CspAlphaMetricUi::ALL {
+                            ui.selectable_value(&mut self.csp_alpha_mode, m, m.label());
+                        }
+                    });
+                if self.csp_alpha_mode == CspAlphaMetricUi::Custom {
+                    ui.add(
+                        egui::DragValue::new(&mut self.csp_custom_alpha_n)
+                            .range(0.01..=1.0)
+                            .speed(0.01)
+                            .fixed_decimals(2),
+                    );
+                }
+                ui.label(egui::RichText::new("Regime:").size(11.5));
+                egui::ComboBox::from_id_salt("csp_exchange_mode_combo")
+                    .selected_text(self.csp_exchange_mode.label())
+                    .width(78.0)
+                    .show_ui(ui, |ui| {
+                        for m in CspExchangeModeUi::ALL {
+                            ui.selectable_value(&mut self.csp_exchange_mode, m, m.label());
+                        }
+                    });
+                ui.checkbox(&mut self.csp_normalize_folded_core, "Normalize folded core");
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Sparky .list:").size(11.5));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.csp_sparky_list_path)
+                        .hint_text("Optional Sparky .list path (or paste below)")
+                        .desired_width(220.0),
+                );
+                let has_series = !self.overlaid_2d_series.is_empty();
+                if ui
+                    .add_enabled(
+                        has_series || !self.csp_sparky_list_text.trim().is_empty(),
+                        egui::Button::new("Analyze 2D Series"),
+                    )
+                    .on_hover_text(
+                        "Extract CSP shifts from the overlaid 2D series + Sparky resonance list",
+                    )
+                    .clicked()
+                {
+                    self.pending_run_2d_csp_series = true;
+                }
+                if ui
+                    .add_enabled(
+                        !self.csp_sparky_list_text.trim().is_empty()
+                            || !self.csp_sparky_list_path.trim().is_empty(),
+                        egui::Button::new("Show on 2D"),
+                    )
+                    .on_hover_text(
+                        "Overlay Sparky .list peaks and residue labels onto open 1H-15N 2D spectra",
+                    )
+                    .clicked()
+                {
+                    self.pending_show_sparky_on_2d = true;
+                }
+                if ui
+                    .add_enabled(
+                        !self.csp_trajectories.is_empty(),
+                        egui::Button::new("Export Vector PDF"),
+                    )
+                    .on_hover_text("Export vector CSP bar plot & titration curves (.pdf)")
+                    .clicked()
+                {
+                    self.pending_export_vector_pdf = true;
+                }
+                if ui
+                    .add_enabled(
+                        !self.csp_trajectories.is_empty(),
+                        egui::Button::new("Export PyMOL (.pml)"),
+                    )
+                    .on_hover_text("Export LinearGrayYlOrRd PyMOL CSP coloring script (.pml)")
+                    .clicked()
+                {
+                    self.pending_export_pymol_pml = true;
+                }
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("3D Palette:").size(11.5));
+                egui::ComboBox::from_id_salt("csp_3d_palette_combo")
+                    .selected_text(self.csp_colormap.label())
+                    .width(126.0)
+                    .show_ui(ui, |ui| {
+                        for cm in ColormapKind::ALL {
+                            ui.selectable_value(&mut self.csp_colormap, cm, cm.label());
+                        }
+                    });
+                ui.checkbox(&mut self.csp_putty_enabled, "Putty radius");
+                let mut has_cap = self.csp_cap_ppm.is_some();
+                if ui.checkbox(&mut has_cap, "Fixed Cap").changed() {
+                    self.csp_cap_ppm = if has_cap { Some(0.30) } else { None };
+                }
+                if let Some(cap) = self.csp_cap_ppm.as_mut() {
+                    ui.add(
+                        egui::DragValue::new(cap)
+                            .range(0.02f32..=2.5f32)
+                            .speed(0.01)
+                            .fixed_decimals(2)
+                            .suffix(" ppm"),
+                    );
+                }
+                if ui
+                    .add_enabled(
+                        !self.csp_trajectories.is_empty(),
+                        egui::Button::new("Project CSP -> 3D"),
+                    )
+                    .clicked()
+                {
+                    output.overlay_projection =
+                        self.build_overlay_projection(QuantitativeTrack::LigandCsp);
+                    output.switch_to_structure_tab = output.overlay_projection.is_some();
+                }
+            });
+
+            if !self.overlaid_2d_series.is_empty() {
+                let mut selected_apo_idx: Option<usize> = None;
+                egui::Grid::new("csp_2d_series_grid")
+                    .num_columns(5)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.strong("Apo");
+                        ui.strong("Color");
+                        ui.strong("2D Spectrum / Bruker Title");
+                        ui.strong("[L] (µM)");
+                        ui.strong("[P] (µM)");
+                        ui.end_row();
+
+                        for (idx, cond) in self.overlaid_2d_series.iter_mut().enumerate() {
+                            if ui.radio(cond.is_apo, "").clicked() {
+                                selected_apo_idx = Some(idx);
+                            }
+                            let [r, g, b, _] = cond.pos_rgba;
+                            let swatch = egui::Color32::from_rgb(
+                                (r.clamp(0.0, 1.0) * 255.0) as u8,
+                                (g.clamp(0.0, 1.0) * 255.0) as u8,
+                                (b.clamp(0.0, 1.0) * 255.0) as u8,
+                            );
+                            let (sw_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(16.0, 12.0), egui::Sense::hover());
+                            ui.painter().rect_filled(sw_rect, 2.0, swatch);
+
+                            let title_lbl = if cond.title.trim().is_empty()
+                                || cond.title == cond.label
+                            {
+                                cond.label.clone()
+                            } else {
+                                format!("{} — {}", cond.label, cond.title)
+                            };
+                            ui.label(egui::RichText::new(title_lbl).size(11.5));
+                            ui.add(
+                                egui::DragValue::new(&mut cond.ligand_conc_um)
+                                    .range(0.0..=50_000.0)
+                                    .speed(5.0),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut cond.protein_conc_um)
+                                    .range(0.1..=5_000.0)
+                                    .speed(2.0),
+                            );
+                            ui.end_row();
+                        }
+                    });
+                if let Some(apo_i) = selected_apo_idx {
+                    for (idx, cond) in self.overlaid_2d_series.iter_mut().enumerate() {
+                        cond.is_apo = idx == apo_i;
+                        if cond.is_apo {
+                            cond.ligand_conc_um = 0.0;
+                        }
+                    }
+                }
+            }
+
+            egui::CollapsingHeader::new("Paste Sparky .list text")
+                .id_salt("csp_sparky_paste_hdr")
+                .default_open(!self.csp_sparky_list_text.trim().is_empty())
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.csp_sparky_list_text)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Assignment   w1   w2\nA29N-HN   121.4   8.12"),
+                    );
+                });
+
+            if !self.csp_series_status.is_empty() {
+                ui.label(egui::RichText::new(&self.csp_series_status).size(11.5));
+            }
+        });
+        ui.add_space(4.0);
+    }
+
     fn render_fast_exchange_csp_body(
         &mut self,
         ui: &mut egui::Ui,
         output: &mut DynamicsStudioOutput,
     ) {
+        self.render_csp_2d_bridge_panel(ui, output);
+        if let Some(sres) = self.csp_series_result.clone() {
+            let align_note = sres
+                .apo_alignment
+                .as_ref()
+                .map(|a| {
+                    format!(
+                        " | Align: ({:+.4}, {:+.3}) ppm ({}/{})",
+                        a.delta_h_ppm, a.delta_n_ppm, a.matched_count, a.entries.len()
+                    )
+                })
+                .unwrap_or_default();
+            let slow_kd_note = sres
+                .apo_depletion_kd_fit
+                .as_ref()
+                .map(|k| format!(" | Slow Depl. Kd = {:.2} ± {:.2} µM", k.kd_um, k.kd_sd_um))
+                .unwrap_or_default();
+            let sig_count = sres
+                .residues
+                .iter()
+                .filter(|r| !r.low_snr && r.significant_binding_site)
+                .count();
+            draw_static_label(
+                ui,
+                egui::RichText::new(format!(
+                    "2D Series ({}{}{})  |  Significant sites: {}",
+                    sres.resolved_mode.as_str(),
+                    align_note,
+                    slow_kd_note,
+                    sig_count,
+                ))
+                .size(11.5),
+            );
+            let ret_bars: Vec<SequenceBarEntry> = sres
+                .residues
+                .iter()
+                .filter_map(|r| {
+                    r.apo_retention_last.map(|ret| SequenceBarEntry {
+                        seq_id: r.seq_id,
+                        res_name: r.res_name.clone(),
+                        value: (ret * 100.0).clamp(0.0, 150.0),
+                        err: 0.0,
+                        highlight: !r.low_snr && ret < 0.70,
+                    })
+                })
+                .collect();
+            if !ret_bars.is_empty() {
+                let (clicked_ret, rrect) = draw_sequence_bar_plot(
+                    ui,
+                    "Apo Retention I/I0 (%)  [red = attenuated <70%]",
+                    &ret_bars,
+                    self.selected_seq_id,
+                    &[(100.0, egui::Color32::from_rgb(148, 163, 184))],
+                    egui::Color32::from_rgb(56, 189, 248),
+                );
+                self.record_plot_rect(rrect);
+                if let Some(clicked_sid) = clicked_ret {
+                    self.selected_seq_id = Some(clicked_sid);
+                    output.clicked_seq_id = Some(clicked_sid);
+                }
+            }
+        }
         if self.csp_trajectories.is_empty() {
             ui.label("No ligand titration HSQC CSP trajectories loaded. Click Load Demo or switch to 2D Titration Lineshape (T22.8).");
             return;
@@ -3062,6 +3627,62 @@ impl DynamicsStudioPanel {
         else {
             return;
         };
+
+        let sres_entry = self.csp_series_result.as_ref().and_then(|sr| {
+            sr.residues
+                .iter()
+                .find(|r| r.seq_id == target_sid)
+                .map(|r| (sr, r))
+        });
+        let has_fast_pts = traj.points.iter().filter(|p| p.csp_ppm.is_some()).count() >= 2;
+        if let Some((sr, entry)) = sres_entry {
+            if sr.resolved_mode == ExchangeMode::Slow || !has_fast_pts {
+                let depl_pts: Vec<(f64, f64, f64)> = sr
+                    .ligand_concs_um
+                    .iter()
+                    .zip(entry.apo_retention_by_step.iter())
+                    .filter_map(|(&l_um, ret)| {
+                        ret.map(|rv| (l_um, (1.0 - rv).clamp(0.0, 1.25), 0.035))
+                    })
+                    .collect();
+                if !depl_pts.is_empty() {
+                    let dl_max = depl_pts
+                        .iter()
+                        .map(|&(l, _, _)| l)
+                        .fold(0.0f64, f64::max)
+                        .max(10.0);
+                    let dp_nom = sr.protein_concs_um.first().copied().unwrap_or(100.0).max(0.1);
+                    let mut depl_curves = Vec::new();
+                    let title = if let Some(ref dfit) = sr.apo_depletion_kd_fit {
+                        let q_poly =
+                            build_tight_binding_isotherm_curve(dp_nom, dfit.kd_um, 1.0, dl_max, 100);
+                        depl_curves.push((q_poly, egui::Color32::from_rgb(245, 158, 11), false));
+                        format!(
+                            "Slow-Exchange Apo Depletion — {}{} (Global Kd = {:.2} ± {:.2} µM)",
+                            entry.res_name, target_sid, dfit.kd_um, dfit.kd_sd_um
+                        )
+                    } else {
+                        let ret_pct = entry
+                            .apo_retention_last
+                            .map(|v| format!(" (I/I0 = {:.1}%, CSP = {:.3} ppm)", v * 100.0, entry.effective_csp_ppm))
+                            .unwrap_or_default();
+                        format!("Slow-Exchange Apo Depletion — {}{}{}", entry.res_name, target_sid, ret_pct)
+                    };
+                    let curve_rect = draw_xy_curve_canvas(
+                        ui,
+                        &title,
+                        "Total Ligand [L]_t (µM)",
+                        "Bound Fraction (1 - I/I0)",
+                        &[(&depl_pts, egui::Color32::from_rgb(251, 191, 36))],
+                        &depl_curves,
+                        &[],
+                        false,
+                    );
+                    self.record_plot_rect(curve_rect);
+                    return;
+                }
+            }
+        }
 
         let obs_pl_y: Vec<(f64, f64, f64)> = traj
             .points
@@ -4707,5 +5328,51 @@ mod tests {
             .import_exchange_or_csp_tsv(&csp_tsv)
             .expect("import csp tsv");
         assert_eq!(fresh.active_tab, DynamicsStudioTab::LigandCsp);
+    }
+
+    #[test]
+    fn test_t28_4_title_conc_parser_and_overlaid_2d_bridge_defaults() {
+        assert_eq!(parse_ligand_conc_um_from_title("HSQC apo reference"), Some((0.0, None)));
+        assert_eq!(
+            parse_ligand_conc_um_from_title("15N HSQC + 150 uM ligand, 100 uM protein"),
+            Some((150.0, Some(100.0)))
+        );
+        assert_eq!(
+            parse_ligand_conc_um_from_title("titration 0.5 mM"),
+            Some((500.0, None))
+        );
+
+        let mut panel = DynamicsStudioPanel::new();
+        panel.load_overlaid_2d_series(vec![
+            Overlaid2dConditionInput {
+                page_id: Some(1),
+                label: "HSQC_01".to_string(),
+                title: "Apo protein 100 uM".to_string(),
+                pos_rgba: [0.1, 0.2, 0.9, 1.0],
+                ligand_conc_um: 0.0,
+                protein_conc_um: 100.0,
+                is_apo: true,
+            },
+            Overlaid2dConditionInput {
+                page_id: Some(2),
+                label: "HSQC_02".to_string(),
+                title: "200 uM drug".to_string(),
+                pos_rgba: [0.9, 0.2, 0.2, 1.0],
+                ligand_conc_um: 200.0,
+                protein_conc_um: 100.0,
+                is_apo: false,
+            },
+        ]);
+        assert_eq!(panel.active_tab, DynamicsStudioTab::LigandCsp);
+        assert_eq!(panel.csp_colormap, ColormapKind::LinearGrayYlOrRd);
+        assert!(!panel.csp_putty_enabled);
+        assert_eq!(panel.overlaid_2d_series.len(), 2);
+
+        let mut map = BTreeMap::new();
+        map.insert(10, 0.25);
+        let pml = generate_pymol_csp_script(&map, Some(0.40), 104, Some('A'));
+        assert!(pml.contains("resi 114"));
+        assert!(pml.contains("chain A"));
+        assert!(pml.contains("maximum=0.4000"));
     }
 }

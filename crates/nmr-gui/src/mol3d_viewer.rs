@@ -27,11 +27,11 @@ use nmr_core::priors::Priors;
 use wgpu::util::DeviceExt;
 
 use crate::mol3d_overlay::{
-    pick_scene_analytical, resolve_3d_pick_sync, AtomCoordLookup, ColormapKind,
-    ConcordanceTrackClass, CylinderInstance, DistanceRestraint3d, Mol3dSyncAction,
-    PickableRestraint3d, PickableRibbonSegment3d, PickableSphere3d, Picked3dHit, QuantitativeTrack,
-    QuantitativeTrackData, ResiduePuttyStyle, RestraintFilterConfig, RestraintOverlayBuild,
-    SsState4,
+    canonical_aa_3, estimate_residue_alignment_offset, pick_scene_analytical, resolve_3d_pick_sync,
+    AtomCoordLookup, ColormapKind, ConcordanceTrackClass, CylinderInstance, DistanceRestraint3d,
+    Mol3dSyncAction, PickableRestraint3d, PickableRibbonSegment3d, PickableSphere3d, Picked3dHit,
+    QuantitativeTrack, QuantitativeTrackData, ResiduePuttyStyle, RestraintFilterConfig,
+    RestraintOverlayBuild, SequenceAlignmentOffsetReport, SsState4,
 };
 
 /// Maximum coordinate input text size (`64 MiB`) accepted before allocation (`docs/specs/21` §1.1).
@@ -429,33 +429,109 @@ impl StructureEnsemble3d {
     }
 
     /// Re-align `sequence_idx` on polymer residues to an external NMR [`Reference`] sequence when
-    /// loaded independently (matching by author `seq_id` offset or direct `0`-based index).
-    pub fn bind_to_nmr_sequence(&mut self, nmr_seq: &[String], nmr_seq_ids: &[i32]) {
+    /// loaded independently, estimating integer numbering offset (`pdb_seq_id = nmr_seq_id + delta`)
+    /// or applying an explicit `manual_offset` on the selected chain (`T28.5`).
+    pub fn bind_to_nmr_sequence_with_options(
+        &mut self,
+        nmr_seq: &[String],
+        nmr_seq_ids: &[i32],
+        target_chain: Option<char>,
+        manual_offset: Option<i32>,
+    ) -> SequenceAlignmentOffsetReport {
         if nmr_seq.is_empty() {
-            return;
+            return SequenceAlignmentOffsetReport::default();
         }
         let mut seq_id_to_pos: HashMap<i32, usize> = HashMap::with_capacity(nmr_seq_ids.len());
-        for (pos, &sid) in nmr_seq_ids.iter().enumerate() {
-            if pos < nmr_seq.len() {
-                seq_id_to_pos.entry(sid).or_insert(pos);
-            }
+        for pos in 0..nmr_seq.len() {
+            let sid = nmr_seq_ids.get(pos).copied().unwrap_or((pos + 1) as i32);
+            seq_id_to_pos.entry(sid).or_insert(pos);
         }
-        let map_res = |seq_id: i32, fallback_idx: usize, res_name: &str| -> Option<usize> {
-            if let Some(&pos) = seq_id_to_pos.get(&seq_id) {
-                return Some(pos);
-            }
-            if seq_id >= 1 && ((seq_id - 1) as usize) < nmr_seq.len() {
-                let k = (seq_id - 1) as usize;
-                if nmr_seq[k].eq_ignore_ascii_case(res_name) || nmr_seq.len() > fallback_idx {
-                    return Some(k);
+
+        let align_chain_id = target_chain.or_else(|| {
+            self.models
+                .first()
+                .and_then(|m| m.chains.first())
+                .map(|c| c.chain_id)
+        });
+
+        let report = if let Some(delta) = manual_offset {
+            let mut matched = 0usize;
+            let mut overlapping = 0usize;
+            if let Some(ch) = self.models.first().and_then(|m| {
+                m.chains
+                    .iter()
+                    .find(|c| Some(c.chain_id) == align_chain_id)
+                    .or_else(|| m.chains.first())
+            }) {
+                for res in &ch.residues {
+                    if let Some(nmr_sid) = res.seq_id.checked_sub(delta) {
+                        if let Some(&pos) = seq_id_to_pos.get(&nmr_sid) {
+                            overlapping += 1;
+                            if canonical_aa_3(&nmr_seq[pos]) == canonical_aa_3(&res.res_name) {
+                                matched += 1;
+                            }
+                        }
+                    }
                 }
             }
-            (fallback_idx < nmr_seq.len()).then_some(fallback_idx)
+            SequenceAlignmentOffsetReport {
+                offset: delta,
+                matched_residues: matched,
+                overlapping_positions: overlapping,
+                identity_fraction: if overlapping > 0 {
+                    (matched as f64) / (overlapping as f64)
+                } else {
+                    0.0
+                },
+            }
+        } else if let Some(ch) = self.models.first().and_then(|m| {
+            m.chains
+                .iter()
+                .find(|c| Some(c.chain_id) == align_chain_id)
+                .or_else(|| m.chains.first())
+        }) {
+            let pdb_pairs: Vec<(i32, &str)> = ch
+                .residues
+                .iter()
+                .map(|r| (r.seq_id, r.res_name.as_str()))
+                .collect();
+            estimate_residue_alignment_offset(nmr_seq, nmr_seq_ids, &pdb_pairs)
+        } else {
+            SequenceAlignmentOffsetReport::default()
+        };
+
+        let offset = report.offset;
+        let allow_legacy_pos_fallback =
+            manual_offset.is_none() && offset == 0 && report.matched_residues == 0;
+
+        let map_res = |seq_id: i32, fallback_idx: usize, res_name: &str| -> Option<usize> {
+            if let Some(nmr_sid) = seq_id.checked_sub(offset) {
+                if let Some(&pos) = seq_id_to_pos.get(&nmr_sid) {
+                    return Some(pos);
+                }
+            }
+            if allow_legacy_pos_fallback {
+                if seq_id >= 1 && ((seq_id - 1) as usize) < nmr_seq.len() {
+                    let k = (seq_id - 1) as usize;
+                    if nmr_seq[k].eq_ignore_ascii_case(res_name) || nmr_seq.len() > fallback_idx {
+                        return Some(k);
+                    }
+                }
+                return (fallback_idx < nmr_seq.len()).then_some(fallback_idx);
+            }
+            None
         };
 
         for model in &mut self.models {
             for (c_idx, chain) in model.chains.iter_mut().enumerate() {
-                if c_idx > 0 {
+                let is_target = match target_chain {
+                    Some(tc) => chain.chain_id == tc,
+                    None => c_idx == 0,
+                };
+                if !is_target {
+                    for res in &mut chain.residues {
+                        res.sequence_idx = None;
+                    }
                     continue;
                 }
                 for (r_idx, res) in chain.residues.iter_mut().enumerate() {
@@ -464,6 +540,13 @@ impl StructureEnsemble3d {
             }
         }
         self.rebuild_coord_lookup();
+        report
+    }
+
+    /// Re-align `sequence_idx` on polymer residues to an external NMR [`Reference`] sequence when
+    /// loaded independently (matching by estimated residue-numbering offset or direct `seq_id`).
+    pub fn bind_to_nmr_sequence(&mut self, nmr_seq: &[String], nmr_seq_ids: &[i32]) {
+        let _ = self.bind_to_nmr_sequence_with_options(nmr_seq, nmr_seq_ids, None, None);
     }
 
     fn rebuild_coord_lookup(&mut self) {
@@ -3136,6 +3219,8 @@ pub struct SceneBuildConfig {
     pub show_metal_cofactors: bool,
     pub highlighted_seq_idx: Option<usize>,
     pub highlighted_seq_id: Option<i32>,
+    /// Optional single-chain filter (`Some('A')`, etc.); `None` renders all chains.
+    pub chain_filter: Option<char>,
 }
 
 impl Default for SceneBuildConfig {
@@ -3149,6 +3234,7 @@ impl Default for SceneBuildConfig {
             show_metal_cofactors: true,
             highlighted_seq_idx: None,
             highlighted_seq_id: None,
+            chain_filter: None,
         }
     }
 }
@@ -3285,6 +3371,9 @@ pub fn build_mol3d_scene(
         // 1. Carson & Bugg (1986) Cubic Ribbon Extrusion along each contiguous polypeptide segment
         if draw_cartoon {
             for chain in &model.chains {
+                if cfg.chain_filter.is_some_and(|fc| chain.chain_id != fc) {
+                    continue;
+                }
                 append_chain_cartoon_ribbon(
                     chain,
                     m_idx,
@@ -3309,6 +3398,9 @@ pub fn build_mol3d_scene(
             || (draw_sidechain_sticks && (is_primary || ensemble.models.len() <= 5));
 
         for chain in &model.chains {
+            if cfg.chain_filter.is_some_and(|fc| chain.chain_id != fc) {
+                continue;
+            }
             let mut prev_c_atom: Option<(i32, [f32; 3], [f32; 4])> = None;
             for res in &chain.residues {
                 let is_hi = (cfg.highlighted_seq_idx.is_some()
@@ -3487,6 +3579,9 @@ pub fn build_mol3d_scene(
         // 3. Metal Cofactors, Ligands & Coordination Bonds (`<= 2.75 Å` to Cys/His/Asp/Glu donors)
         if cfg.show_metal_cofactors {
             for het in &model.het_atoms {
+                if cfg.chain_filter.is_some_and(|fc| het.chain_id != fc) {
+                    continue;
+                }
                 let rad = if het.is_metal {
                     if cfg.style == RepresentationStyle::Spacefill {
                         1.55
@@ -4927,6 +5022,9 @@ pub fn export_structure_svg(
             .min(ensemble.models.len().saturating_sub(1)),
     ) {
         for chain in &m0.chains {
+            if cfg.chain_filter.is_some_and(|cid| cid != chain.chain_id) {
+                continue;
+            }
             for w_pair in chain.residues.windows(2) {
                 let (r0, r1) = (&w_pair[0], &w_pair[1]);
                 let (Some(ca0), Some(ca1)) = (r0.atom_pos("CA"), r1.atom_pos("CA")) else {
@@ -4977,6 +5075,9 @@ pub fn export_structure_svg(
 
         if cfg.show_metal_cofactors {
             for het in &m0.het_atoms {
+                if cfg.chain_filter.is_some_and(|cid| cid != het.chain_id) {
+                    continue;
+                }
                 let p = [het.pos[0] as f64, het.pos[1] as f64, het.pos[2] as f64];
                 if let Some((cx, cy, depth)) = camera.project_world_to_screen(p, w, h) {
                     let col = cpk_element_rgba(&het.element, het.is_metal, 1.0);
@@ -5093,6 +5194,51 @@ pub fn export_structure_svg(
         svg,
         r##"  <text x="16" y="26" fill="#dce6f5" font-family="monospace" font-size="13">{safe_title} — {safe_track}</text>"##
     );
+    if !track_data.active_track.uses_semantic_palette() && h >= 120.0 {
+        let bar_x = 16.0f64;
+        let bar_y = (h - 32.0).max(40.0);
+        let bar_w = 132.0f64;
+        let bar_h = 10.0f64;
+        let (min_lbl, max_lbl) = match track_data.active_track {
+            QuantitativeTrack::LigandCsp => (
+                "0.00".to_string(),
+                format!("{:.2} ppm", track_data.effective_csp_max_ppm()),
+            ),
+            QuantitativeTrack::EnsembleRmsd => (
+                "0.0 Å".to_string(),
+                format!("{:.1} Å", track_data.rmsd_max_angstrom),
+            ),
+            QuantitativeTrack::ChemicalExchangeRex => (
+                "0.0 s⁻¹".to_string(),
+                format!("{:.1} s⁻¹", track_data.rex_max_s_inv),
+            ),
+            QuantitativeTrack::ChemicalShiftIndex => ("-1.0".to_string(), "+1.0".to_string()),
+            _ => ("0.0".to_string(), "1.0".to_string()),
+        };
+        let mut stops = String::new();
+        for (pct, t) in [(0, 0.0f32), (25, 0.25), (50, 0.5), (75, 0.75), (100, 1.0)] {
+            let (hex, _) = rgba_to_svg_hex(track_data.colormap.sample_rgba(t, 1.0));
+            let _ = write!(stops, r#"<stop offset="{pct}%" stop-color="{hex}"/>"#);
+        }
+        let _ = writeln!(
+            svg,
+            r##"  <defs><linearGradient id="ferric_cbar" x1="0%" y1="0%" x2="100%" y2="0%">{stops}</linearGradient></defs>"##
+        );
+        let _ = writeln!(
+            svg,
+            r##"  <rect x="{bar_x:.1}" y="{bar_y:.1}" width="{bar_w:.1}" height="{bar_h:.1}" fill="url(#ferric_cbar)" stroke="#3b495e" stroke-width="1"/>"##
+        );
+        let lbl_y = bar_y + bar_h + 13.0;
+        let end_x = bar_x + bar_w;
+        let _ = writeln!(
+            svg,
+            r##"  <text x="{bar_x:.1}" y="{lbl_y:.1}" fill="#dce6f5" font-family="monospace" font-size="11">{min_lbl}</text>"##
+        );
+        let _ = writeln!(
+            svg,
+            r##"  <text x="{end_x:.1}" y="{lbl_y:.1}" text-anchor="end" fill="#dce6f5" font-family="monospace" font-size="11">{max_lbl}</text>"##
+        );
+    }
     let _ = writeln!(svg, "</svg>");
     svg
 }
@@ -5122,6 +5268,9 @@ pub struct Mol3dViewerPanel {
     pub last_exported_png_bytes: Option<Vec<u8>>,
     pub show_mobile_options: bool,
     pub treat_bfactors_as_plddt: bool,
+    pub seq_alignment_offset: i32,
+    pub auto_seq_alignment_offset: bool,
+    pub alignment_report: SequenceAlignmentOffsetReport,
     pub last_canvas_rect: Option<egui::Rect>,
     suppress_single_drag_until_release: bool,
     secondary_drag_accum: f32,
@@ -5159,6 +5308,9 @@ impl Mol3dViewerPanel {
             last_exported_png_bytes: None,
             show_mobile_options: false,
             treat_bfactors_as_plddt: false,
+            seq_alignment_offset: 0,
+            auto_seq_alignment_offset: true,
+            alignment_report: SequenceAlignmentOffsetReport::default(),
             last_canvas_rect: None,
             suppress_single_drag_until_release: false,
             secondary_drag_accum: 0.0,
@@ -5194,6 +5346,9 @@ impl Mol3dViewerPanel {
         let next = QuantitativeTrack::ALL[(idx + 1) % QuantitativeTrack::ALL.len()];
         self.track_data.active_track = next;
         self.track_data.colormap = next.default_colormap();
+        if next == QuantitativeTrack::LigandCsp {
+            self.track_data.putty_enabled = false;
+        }
         self.putty_only_dirty = true;
     }
 
@@ -5216,8 +5371,14 @@ impl Mol3dViewerPanel {
         {
             return;
         }
+        let selected_chain = ens.models.first().and_then(|m| {
+            self.scene_cfg
+                .chain_filter
+                .and_then(|cid| m.chains.iter().find(|c| c.chain_id == cid))
+                .or_else(|| m.chains.first())
+        });
         if let Some(ref plddt_vals) = ens.per_residue_plddt {
-            if let Some(c0) = ens.models.first().and_then(|m| m.chains.first()) {
+            if let Some(c0) = selected_chain {
                 for (r_idx, res) in c0.residues.iter().enumerate() {
                     if let (Some(seq_k), Some(&pv)) = (res.sequence_idx, plddt_vals.get(r_idx)) {
                         if pv.is_finite() && (0.0..=100.0).contains(&pv) {
@@ -5227,7 +5388,7 @@ impl Mol3dViewerPanel {
                 }
             }
         } else if self.treat_bfactors_as_plddt {
-            if let Some(c0) = ens.models.first().and_then(|m| m.chains.first()) {
+            if let Some(c0) = selected_chain {
                 let mut raw = Vec::with_capacity(c0.residues.len());
                 let mut keys = Vec::with_capacity(c0.residues.len());
                 for res in &c0.residues {
@@ -5270,6 +5431,24 @@ impl Mol3dViewerPanel {
         }
     }
 
+    /// Re-run NMR↔PDB residue numbering alignment (`±Δ` or auto) against the selected chain (`T28.5`).
+    pub fn rebind_to_nmr_sequence(&mut self, nmr_seq: &[String], nmr_seq_ids: &[i32]) {
+        let manual = (!self.auto_seq_alignment_offset).then_some(self.seq_alignment_offset);
+        let chain_filter = self.scene_cfg.chain_filter;
+        let report = if let Some(ens) = self.ensemble.as_mut() {
+            ens.bind_to_nmr_sequence_with_options(nmr_seq, nmr_seq_ids, chain_filter, manual)
+        } else {
+            SequenceAlignmentOffsetReport::default()
+        };
+        self.alignment_report = report;
+        if self.auto_seq_alignment_offset {
+            self.seq_alignment_offset = report.offset;
+        }
+        self.sync_plddt_from_ensemble();
+        self.scene_dirty = true;
+        self.restraints_only_dirty = true;
+    }
+
     /// Parse `.pdb` or `.cif`/`.mmcif` text, Kabsch-superpose conformers, fit camera, and rebuild
     /// GPU scene buffers.
     pub fn load_structure_text(
@@ -5279,7 +5458,17 @@ impl Mol3dViewerPanel {
         nmr_seq_ids: &[i32],
     ) -> Result<(), String> {
         let mut ens = parse_structure_with_options(text, self.treat_bfactors_as_plddt)?;
-        ens.bind_to_nmr_sequence(nmr_seq, nmr_seq_ids);
+        let manual = (!self.auto_seq_alignment_offset).then_some(self.seq_alignment_offset);
+        let report = ens.bind_to_nmr_sequence_with_options(
+            nmr_seq,
+            nmr_seq_ids,
+            self.scene_cfg.chain_filter,
+            manual,
+        );
+        self.alignment_report = report;
+        if self.auto_seq_alignment_offset {
+            self.seq_alignment_offset = report.offset;
+        }
         self.camera.fit_ensemble(&ens);
         self.status_banner = format_ensemble_status_banner(&ens);
         self.ensemble = Some(ens);
@@ -5296,7 +5485,17 @@ impl Mol3dViewerPanel {
         nmr_seq: &[String],
         nmr_seq_ids: &[i32],
     ) {
-        ens.bind_to_nmr_sequence(nmr_seq, nmr_seq_ids);
+        let manual = (!self.auto_seq_alignment_offset).then_some(self.seq_alignment_offset);
+        let report = ens.bind_to_nmr_sequence_with_options(
+            nmr_seq,
+            nmr_seq_ids,
+            self.scene_cfg.chain_filter,
+            manual,
+        );
+        self.alignment_report = report;
+        if self.auto_seq_alignment_offset {
+            self.seq_alignment_offset = report.offset;
+        }
         self.camera.fit_ensemble(&ens);
         self.status_banner = format_ensemble_status_banner(&ens);
         self.ensemble = Some(ens);
@@ -5352,7 +5551,12 @@ impl Mol3dViewerPanel {
                 if let Some(ca) = ens
                     .models
                     .first()
-                    .and_then(|m| m.chains.first())
+                    .and_then(|m| {
+                        self.scene_cfg
+                            .chain_filter
+                            .and_then(|cid| m.chains.iter().find(|c| c.chain_id == cid))
+                            .or_else(|| m.chains.first())
+                    })
                     .and_then(|c| c.residues.iter().find(|r| r.sequence_idx == Some(k)))
                     .and_then(|r| r.atom_pos("CA"))
                 {
@@ -5541,6 +5745,9 @@ impl Mol3dViewerPanel {
                                         .changed()
                                     {
                                         self.track_data.colormap = trk.default_colormap();
+                                        if trk == QuantitativeTrack::LigandCsp {
+                                            self.track_data.putty_enabled = false;
+                                        }
                                         self.putty_only_dirty = true;
                                     }
                                 }
@@ -5619,6 +5826,9 @@ impl Mol3dViewerPanel {
                                 .changed()
                             {
                                 self.track_data.colormap = trk.default_colormap();
+                                if trk == QuantitativeTrack::LigandCsp {
+                                    self.track_data.putty_enabled = false;
+                                }
                                 self.putty_only_dirty = true;
                             }
                         }
@@ -5736,6 +5946,115 @@ impl Mol3dViewerPanel {
                         {
                             self.camera.slab_far_offset =
                                 (far_f as f64).max(self.camera.slab_near_offset + 1.0);
+                        }
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        let avail_chains: Vec<char> = self
+                            .ensemble
+                            .as_ref()
+                            .and_then(|e| e.models.first())
+                            .map(|m| m.chains.iter().map(|c| c.chain_id).collect())
+                            .unwrap_or_default();
+                        if !avail_chains.is_empty() {
+                            let chain_label = self
+                                .scene_cfg
+                                .chain_filter
+                                .map(|c| format!("Chain {c}"))
+                                .unwrap_or_else(|| "All Chains".to_string());
+                            let prev_chain = self.scene_cfg.chain_filter;
+                            egui::ComboBox::from_id_salt("mol3d_chain_filter_combo")
+                                .selected_text(chain_label)
+                                .width(102.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.scene_cfg.chain_filter,
+                                        None,
+                                        "All Chains",
+                                    );
+                                    for cid in &avail_chains {
+                                        ui.selectable_value(
+                                            &mut self.scene_cfg.chain_filter,
+                                            Some(*cid),
+                                            format!("Chain {cid}"),
+                                        );
+                                    }
+                                });
+                            if self.scene_cfg.chain_filter != prev_chain {
+                                self.rebind_to_nmr_sequence(nmr_seq, nmr_seq_ids);
+                            }
+                        }
+
+                        ui.label("Seq Offset ±Δ:");
+                        let mut offset_val = self.seq_alignment_offset;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut offset_val)
+                                    .range(-2000..=2000)
+                                    .speed(1.0)
+                                    .prefix("Δ "),
+                            )
+                            .on_hover_text(
+                                "PDB residue numbering offset relative to BMRB/CSP sequence (pdb_seq_id = nmr_seq_id + Δ)",
+                            )
+                            .changed()
+                        {
+                            self.auto_seq_alignment_offset = false;
+                            self.seq_alignment_offset = offset_val;
+                            self.rebind_to_nmr_sequence(nmr_seq, nmr_seq_ids);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new("Auto Δ")
+                                    .selected(self.auto_seq_alignment_offset),
+                            )
+                            .on_hover_text(
+                                "Automatically estimate sequence alignment offset between NMR sequence and selected PDB chain",
+                            )
+                            .clicked()
+                        {
+                            self.auto_seq_alignment_offset = true;
+                            self.rebind_to_nmr_sequence(nmr_seq, nmr_seq_ids);
+                        }
+                        if self.alignment_report.overlapping_positions > 0 {
+                            ui.small(format!(
+                                "{}/{} ({:.0}% id)",
+                                self.alignment_report.matched_residues,
+                                self.alignment_report.overlapping_positions,
+                                self.alignment_report.identity_fraction * 100.0
+                            ));
+                        }
+
+                        if self.track_data.active_track == QuantitativeTrack::LigandCsp {
+                            let mut cap_enabled = self.track_data.csp_cap_ppm.is_some();
+                            if ui
+                                .checkbox(&mut cap_enabled, "Fixed Cap")
+                                .on_hover_text(
+                                    "Fix the Ligand CSP colorbar ceiling in ppm instead of auto-scaling to the dataset max",
+                                )
+                                .changed()
+                            {
+                                self.track_data.csp_cap_ppm = if cap_enabled {
+                                    Some(self.track_data.effective_csp_max_ppm() as f32)
+                                } else {
+                                    None
+                                };
+                                self.putty_only_dirty = true;
+                            }
+                            if let Some(cap) = self.track_data.csp_cap_ppm.as_mut() {
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(cap)
+                                            .range(0.02f32..=2.5f32)
+                                            .speed(0.01)
+                                            .fixed_decimals(2)
+                                            .suffix(" ppm"),
+                                    )
+                                    .changed()
+                                {
+                                    self.putty_only_dirty = true;
+                                }
+                            }
                         }
                     });
 
@@ -6119,6 +6438,80 @@ impl Mol3dViewerPanel {
             egui::Stroke::new(1.0, egui::Color32::from_rgb(42, 54, 72)),
             egui::StrokeKind::Inside,
         );
+
+        if !self.track_data.active_track.uses_semantic_palette()
+            && rect.width() >= 220.0
+            && rect.height() >= 150.0
+        {
+            let bar_w = 132.0f32;
+            let bar_h = 10.0f32;
+            let pad_x = 12.0f32;
+            let bar_x = rect.min.x + pad_x;
+            let bar_y = rect.max.y - 36.0;
+            let box_rect = egui::Rect::from_min_max(
+                egui::pos2(bar_x - 7.0, bar_y - 6.0),
+                egui::pos2(bar_x + bar_w + 7.0, bar_y + bar_h + 22.0),
+            );
+            let painter = ui.painter().with_clip_rect(rect);
+            painter.rect_filled(
+                box_rect,
+                4.0,
+                egui::Color32::from_rgba_unmultiplied(15, 22, 34, 212),
+            );
+            let steps = 24usize;
+            for i in 0..steps {
+                let t = (i as f32 + 0.5) / (steps as f32);
+                let [r, g, b, _] = self.track_data.colormap.sample_rgba(t, 1.0);
+                let seg = egui::Rect::from_min_max(
+                    egui::pos2(bar_x + bar_w * (i as f32 / steps as f32), bar_y),
+                    egui::pos2(
+                        bar_x + bar_w * ((i + 1) as f32 / steps as f32),
+                        bar_y + bar_h,
+                    ),
+                );
+                painter.rect_filled(
+                    seg,
+                    0.0,
+                    egui::Color32::from_rgb(
+                        (r.clamp(0.0, 1.0) * 255.0) as u8,
+                        (g.clamp(0.0, 1.0) * 255.0) as u8,
+                        (b.clamp(0.0, 1.0) * 255.0) as u8,
+                    ),
+                );
+            }
+            let (min_lbl, max_lbl) = match self.track_data.active_track {
+                QuantitativeTrack::LigandCsp => (
+                    "0.00".to_string(),
+                    format!("{:.2} ppm", self.track_data.effective_csp_max_ppm()),
+                ),
+                QuantitativeTrack::EnsembleRmsd => (
+                    "0.0 Å".to_string(),
+                    format!("{:.1} Å", self.track_data.rmsd_max_angstrom),
+                ),
+                QuantitativeTrack::ChemicalExchangeRex => (
+                    "0.0 s⁻¹".to_string(),
+                    format!("{:.1} s⁻¹", self.track_data.rex_max_s_inv),
+                ),
+                QuantitativeTrack::ChemicalShiftIndex => ("-1.0".to_string(), "+1.0".to_string()),
+                _ => ("0.0".to_string(), "1.0".to_string()),
+            };
+            let font = egui::FontId::proportional(11.0);
+            let col = egui::Color32::from_rgb(226, 234, 246);
+            painter.text(
+                egui::pos2(bar_x, bar_y + bar_h + 3.0),
+                egui::Align2::LEFT_TOP,
+                min_lbl,
+                font.clone(),
+                col,
+            );
+            painter.text(
+                egui::pos2(bar_x + bar_w, bar_y + bar_h + 3.0),
+                egui::Align2::RIGHT_TOP,
+                max_lbl,
+                font,
+                col,
+            );
+        }
 
         if is_compact_mobile {
             egui::ScrollArea::horizontal()
@@ -6685,5 +7078,64 @@ ATOM 3 CA ILE A 3 7.600 0.000 0.000 {const_b}
                 "constant B={const_b} must remain rejected even when treat_as_model=true"
             );
         }
+    }
+
+    #[test]
+    fn test_t28_5_viewer_chain_filter_offset_alignment_and_csp_flat_ribbon() {
+        let pdb = "\
+ATOM      1  N   MET A 105       0.000   0.000   0.000  1.00 10.00           N
+ATOM      2  CA  MET A 105       1.458   0.000   0.000  1.00 10.00           C
+ATOM      3  N   GLN A 106       3.325   1.540   0.000  1.00 10.00           N
+ATOM      4  CA  GLN A 106       3.970   2.845   0.000  1.00 10.00           C
+ATOM      5  N   ILE A 107       6.200   3.100   0.000  1.00 10.00           N
+ATOM      6  CA  ILE A 107       7.400   4.100   0.000  1.00 10.00           C
+ATOM      7  N   PHE B   1      20.000   0.000   0.000  1.00 10.00           N
+ATOM      8  CA  PHE B   1      21.458   0.000   0.000  1.00 10.00           C
+ATOM      9  N   VAL B   2      23.325   1.540   0.000  1.00 10.00           N
+ATOM     10  CA  VAL B   2      23.970   2.845   0.000  1.00 10.00           C
+END
+";
+        let mut panel = Mol3dViewerPanel::new();
+        panel.scene_cfg.chain_filter = Some('A');
+        let nmr_seq = vec!["M".to_string(), "Q".to_string(), "I".to_string()];
+        let nmr_ids = vec![1, 2, 3];
+        panel
+            .load_structure_text(pdb, &nmr_seq, &nmr_ids)
+            .expect("multichain PDB loads");
+
+        assert_eq!(panel.seq_alignment_offset, 104);
+        assert_eq!(panel.alignment_report.matched_residues, 3);
+        let ens = panel.ensemble.as_ref().unwrap();
+        let chain_a = &ens.models[0].chains[0];
+        let chain_b = &ens.models[0].chains[1];
+        assert_eq!(chain_a.residues[0].sequence_idx, Some(0));
+        assert_eq!(chain_a.residues[2].sequence_idx, Some(2));
+        assert_eq!(chain_b.residues[0].sequence_idx, None);
+
+        // Chain filter excludes Chain B residues from exported SVG
+        let svg = export_structure_svg(
+            ens,
+            &panel.camera,
+            &panel.scene_cfg,
+            &panel.track_data,
+            None,
+            400,
+            300,
+        );
+        assert!(svg.contains("A:MET105"));
+        assert!(!svg.contains("B:PHE1"));
+
+        // Cycling onto LigandCsp defaults to flat uniform ribbon + LinearGrayYlOrRd
+        panel.track_data.putty_enabled = true;
+        panel.track_data.active_track = QuantitativeTrack::SecondaryStructure;
+        for _ in 0..QuantitativeTrack::ALL.len() {
+            panel.cycle_color_track();
+            if panel.track_data.active_track == QuantitativeTrack::LigandCsp {
+                break;
+            }
+        }
+        assert_eq!(panel.track_data.active_track, QuantitativeTrack::LigandCsp);
+        assert_eq!(panel.track_data.colormap, ColormapKind::LinearGrayYlOrRd);
+        assert!(!panel.track_data.putty_enabled);
     }
 }

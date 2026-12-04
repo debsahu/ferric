@@ -2606,6 +2606,19 @@ fn scan_pdata_procno_dir(
         procnos.into_iter().map(|(_, p)| p).collect()
     };
 
+    let push_title_file = |pdir: &Path, entries: &mut Vec<VirtualEntry>| {
+        let title_path = pdir.join("title");
+        if title_path.is_file() {
+            if let Ok(rel_os) = title_path.strip_prefix(root) {
+                if let Ok(prefix) = read_prefix_from_disk(&title_path, MAX_TEXT_HEADER_BYTES) {
+                    let sz = prefix.len() as u64;
+                    let rel = normalize_rel_path(&rel_os.to_string_lossy());
+                    entries.push(VirtualEntry::header_only(rel, prefix, sz));
+                }
+            }
+        }
+    };
+
     let push_proc_headers = |pdir: &Path, bin_name: &str, entries: &mut Vec<VirtualEntry>| {
         let header_pairs: &[(&str, &str)] = match bin_name {
             "1r" => &[("procs", "proc")],
@@ -2636,11 +2649,12 @@ fn scan_pdata_procno_dir(
                 }
             }
         }
+        push_title_file(pdir, entries);
     };
 
     // Ultra-fast path when `acqus` already exists in the parent Bruker experiment folder:
     // probe `pdata/1/{3rrr,2rr,1r,4rrrr}` directly via `fs::metadata` without `opendir`/`readdir`,
-    // reading only the matching `proc*s` parameter headers for processed `SI`/range checks,
+    // reading only the matching `proc*s` parameter headers + `title` for processed `SI`/range checks,
     // and fall back to scanning other `pdata/<procno>` (`2`, `10`, `101`, ...) only if `pdata/1` lacks binary data!
     let proc1 = pdata_dir.join("1");
     if has_acqus_parent {
@@ -2672,6 +2686,17 @@ fn scan_pdata_procno_dir(
                         push_proc_headers(&pdir, bin_name, entries);
                         return;
                     }
+                }
+            }
+        }
+        // FID-only or unacquired shell: still capture `pdata/1/title` (or first available procno title).
+        if proc1.join("title").is_file() {
+            push_title_file(&proc1, entries);
+        } else {
+            for pdir in find_sorted_procnos() {
+                if pdir.join("title").is_file() {
+                    push_title_file(&pdir, entries);
+                    break;
                 }
             }
         }
@@ -5074,15 +5099,7 @@ fn build_bruker_experiment(
     let title = grp
         .title
         .as_deref()
-        .map(|b| {
-            String::from_utf8_lossy(b)
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-                .join(" | ")
-        })
-        .filter(|s| !s.is_empty());
+        .and_then(crate::spectrum::format_bruker_title_bytes);
 
     // Detect `Pseudo3D`:
     // 1. `vdlist` or `vclist` present (relaxation T1/T2 or CPMG counter stepped across planes), OR
@@ -7097,7 +7114,20 @@ pub fn classify_nmr_workspace(path: &Path) -> Result<WorkspaceInventory, String>
         } else {
             return Err(format!("unsupported path kind: {}", path.display()));
         }
-        Ok(classify_nmr_entries_named(&root_name, &entries))
+        let mut out = classify_nmr_entries_named(&root_name, &entries);
+        if meta.is_dir() {
+            for exp in &mut out.experiments {
+                if exp.vendor == ExperimentVendor::Bruker && exp.title.is_none() {
+                    let exp_dir = if exp.relative_path == "." {
+                        path.to_path_buf()
+                    } else {
+                        path.join(&exp.relative_path)
+                    };
+                    exp.title = crate::spectrum::read_bruker_pdata_title(&exp_dir);
+                }
+            }
+        }
+        Ok(out)
     });
 
     if let Ok(ref mut inventory) = inv {
@@ -7513,5 +7543,79 @@ mod tests {
             inv_cest2d.experiments[0].pulse_class,
             PulseSequenceClass::Cest
         );
+    }
+
+    #[test]
+    fn test_classify_workspace_populates_bruker_pdata_title_reliably() {
+        let root = std::env::temp_dir().join(format!(
+            "nmr_classify_title_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let exp1 = root.join("10_apo");
+        let pdata1 = exp1.join("pdata").join("1");
+        fs::create_dir_all(&pdata1).unwrap();
+        fs::write(
+            exp1.join("acqus"),
+            "##$PULPROG= <fhsqcf3gpph>\n##$NUC1= <1H>\n##$SFO1= 600.13\n##$SW= 14.0\n##$TD= 64\n##END=\n",
+        )
+        .unwrap();
+        fs::write(
+            exp1.join("acqu2s"),
+            "##$NUC1= <15N>\n##$SFO1= 60.81\n##$SW= 32.0\n##$TD= 16\n##$FnMODE= 6\n##END=\n",
+        )
+        .unwrap();
+        fs::write(
+            pdata1.join("procs"),
+            "##$SI= 4\n##$XDIM= 4\n##$SW_p= 8400.0\n##$SF= 600.13\n##$OFFSET= 11.5\n##$AXNUC= <1H>\n##$BYTORDP= 0\n##$DTYPP= 0\n##$NC_proc= 0\n##END=\n",
+        )
+        .unwrap();
+        fs::write(
+            pdata1.join("proc2s"),
+            "##$SI= 4\n##$XDIM= 4\n##$SW_p= 1945.0\n##$SF= 60.81\n##$OFFSET= 134.0\n##$AXNUC= <15N>\n##$BYTORDP= 0\n##$DTYPP= 0\n##$NC_proc= 0\n##END=\n",
+        )
+        .unwrap();
+        fs::write(pdata1.join("2rr"), vec![0u8; 4 * 4 * 4]).unwrap();
+        fs::write(
+            pdata1.join("title"),
+            "Tube #8 Apo 15N-HSQC\n100 uM protein\n",
+        )
+        .unwrap();
+
+        // Also an FID-only Bruker folder (no 2rr, only ser + pdata/1/title)
+        let exp2 = root.join("20_fid_only");
+        let pdata2 = exp2.join("pdata").join("1");
+        fs::create_dir_all(&pdata2).unwrap();
+        fs::write(
+            exp2.join("acqus"),
+            "##$PULPROG= <fhsqcf3gpph>\n##$NUC1= <1H>\n##$SFO1= 600.13\n##$SW= 14.0\n##$TD= 64\n##END=\n",
+        )
+        .unwrap();
+        fs::write(
+            exp2.join("acqu2s"),
+            "##$NUC1= <15N>\n##$SFO1= 60.81\n##$SW= 32.0\n##$TD= 16\n##$FnMODE= 6\n##END=\n",
+        )
+        .unwrap();
+        fs::write(exp2.join("ser"), vec![0u8; 256]).unwrap();
+        fs::write(pdata2.join("title"), "Tube #9 +200 uM Ligand\n").unwrap();
+
+        let inv = classify_nmr_workspace(&root).expect("classify_nmr_workspace");
+        let e1 = inv
+            .experiments
+            .iter()
+            .find(|e| e.relative_path == "10_apo")
+            .expect("find 10_apo");
+        assert_eq!(
+            e1.title.as_deref(),
+            Some("Tube #8 Apo 15N-HSQC | 100 uM protein")
+        );
+        let e2 = inv
+            .experiments
+            .iter()
+            .find(|e| e.relative_path == "20_fid_only")
+            .expect("find 20_fid_only");
+        assert_eq!(e2.title.as_deref(), Some("Tube #9 +200 uM Ligand"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
