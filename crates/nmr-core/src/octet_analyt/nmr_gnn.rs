@@ -184,6 +184,30 @@ fn has_non_canonical_solvent_keyword(s: &str) -> bool {
         || s.contains("bromoacetone")
 }
 
+fn has_d2o_keyword(s: &str) -> bool {
+    s.contains("d2o")
+        || s.contains("2h2o")
+        || s.contains("deuterium oxide")
+        || s.contains("deuteriumoxide")
+        || s.contains("deuterated water")
+        || s.contains("heavy water")
+        || s.contains("water-d2")
+}
+
+fn has_protic_water_keyword(s: &str) -> bool {
+    if has_word_token(s, "h2o") {
+        return true;
+    }
+    if has_word_token(s, "water") {
+        let stripped = s
+            .replace("heavy water", " ")
+            .replace("deuterated water", " ")
+            .replace("water-d2", " ");
+        return has_word_token(&stripped, "water");
+    }
+    false
+}
+
 fn canonical_class_mask(s: &str) -> u8 {
     let mut mask = 0u8;
     if s.contains("cdcl3")
@@ -218,16 +242,7 @@ fn canonical_class_mask(s: &str) -> u8 {
     {
         mask |= 1 << 2;
     }
-    if s.contains("d2o")
-        || s.contains("2h2o")
-        || s.contains("deuterium oxide")
-        || s.contains("deuteriumoxide")
-        || s.contains("deuterated water")
-        || s.contains("heavy water")
-        || s.contains("water-d2")
-        || has_word_token(s, "water")
-        || has_word_token(s, "h2o")
-    {
+    if has_d2o_keyword(s) && !has_protic_water_keyword(s) {
         mask |= 1 << 3;
     }
     if s.contains("acetone")
@@ -296,10 +311,24 @@ fn is_reference_additive_part(part: &str) -> bool {
         && !has_non_canonical_solvent_keyword(part)
 }
 
+fn is_pure_aqueous_part(part: &str) -> bool {
+    !has_non_canonical_solvent_keyword(part)
+        && !part.contains("h2so4")
+        && !part.contains("sulfuric")
+        && !part.contains("h3po4")
+        && !part.contains("phosphoric")
+        && (canonical_class_mask(part) & !(1 << 3)) == 0
+        && (has_d2o_keyword(part) || has_protic_water_keyword(part))
+}
+
 /// Map a solvent string to one of the 7 canonical solvent class indices.
 ///
 /// Indices:
 /// `0 = CDCl3`, `1 = DMSO-d6`, `2 = CD3OD`, `3 = D2O`, `4 = Acetone-d6`, `5 = C6D6`, `6 = Other`.
+///
+/// Pure deuterated water (`D2O`, `2H2O`, `heavy water`, `deuterated water`, `water-d2`) maps to
+/// `3 = D2O`, while protic aqueous `H2O/D2O` mixtures (e.g. `90% H2O / 10% D2O`) and protic `H2O`
+/// map to `6 = Other` (carrying aqueous bulk descriptors under `"H2O/D2O"` in `solvent_to_physics`).
 pub fn solvent_to_index(solvent: Option<&str>) -> usize {
     let Some(raw) = solvent else {
         return 6;
@@ -310,7 +339,7 @@ pub fn solvent_to_index(solvent: Option<&str>) -> usize {
     }
 
     // Explicit mixture delimiters (`+`, `/`, `&`, `;`, or non-ratio `:`):
-    // map to Other (6), except pure aqueous H2O/D2O mixtures (which map to D2O = 3)
+    // map to Other (6), except pure deuterated-water D2O synonyms (which map to D2O = 3)
     // and single solvents paired with an internal NMR reference additive (e.g. TMS/DSS/TSP).
     let raw_parts = split_mixture_components(&s);
     let parts: Vec<&str> = raw_parts
@@ -318,32 +347,17 @@ pub fn solvent_to_index(solvent: Option<&str>) -> usize {
         .filter(|p| !is_reference_additive_part(p))
         .collect();
     if parts.len() >= 2 {
-        let mut all_aqueous = true;
-        let mut saw_d2o = false;
+        if has_protic_water_keyword(&s) {
+            return 6;
+        }
+        let mut all_d2o = true;
         for part in &parts {
-            if has_non_canonical_solvent_keyword(part) {
-                return 6;
-            }
-            let m = canonical_class_mask(part);
-            if m != (1 << 3) {
-                all_aqueous = false;
+            if has_non_canonical_solvent_keyword(part) || canonical_class_mask(part) != (1 << 3) {
+                all_d2o = false;
                 break;
             }
-            if part.contains("d2o")
-                || part.contains("2h2o")
-                || part.contains("deuterium")
-                || part.contains("heavy water")
-                || part.contains("deuterated water")
-                || part.contains("water-d2")
-            {
-                saw_d2o = true;
-            }
         }
-        return if all_aqueous && (saw_d2o || s.contains("d2o") || s.contains("2h2o")) {
-            3
-        } else {
-            6
-        };
+        return if all_d2o { 3 } else { 6 };
     }
 
     if has_non_canonical_solvent_keyword(&s) {
@@ -562,6 +576,25 @@ pub fn solvent_to_physics(solvent: Option<&str>) -> SolventPhysics {
         .into_iter()
         .filter(|p| !is_reference_additive_part(p))
         .collect();
+
+    let non_water_mask = canonical_class_mask(&s) & !(1 << 3);
+    if !has_non_canonical_solvent_keyword(&s)
+        && non_water_mask == 0
+        && !parts.is_empty()
+        && parts.iter().all(|p| is_pure_aqueous_part(p))
+        && known_non_canonical_solvent_physics(&s).is_none()
+    {
+        return SolventPhysics {
+            solvent_idx: 6,
+            canonical_key: "H2O/D2O",
+            solvent_missing: false,
+            eps_r: 78.4,
+            alpha: 1.17,
+            beta: 0.47,
+            pi_star: 1.09,
+        };
+    }
+
     if parts.len() >= 2 {
         return SolventPhysics::missing(6, "mixture");
     }

@@ -781,9 +781,10 @@ fn test_p2_10_solvent_normalization_chlorobenzene_mixtures_and_bmrb() {
     assert_eq!(solvent_to_index(Some("CD3OD/D4")), 2);
     assert_eq!(solvent_to_index(Some("D2O")), 3);
     assert_eq!(solvent_to_index(Some("Deuteriumoxide (D2O)")), 3);
-    assert_eq!(solvent_to_index(Some("H2O/D2O")), 3);
-    assert_eq!(solvent_to_index(Some("90% H2O / 10% D2O")), 3);
-    assert_eq!(solvent_to_index(Some("H2O + D2O")), 3);
+    assert_eq!(solvent_to_index(Some("H2O/D2O")), 6);
+    assert_eq!(solvent_to_index(Some("90% H2O / 10% D2O")), 6);
+    assert_eq!(solvent_to_index(Some("H2O + D2O")), 6);
+    assert_eq!(solvent_to_index(Some("H2O")), 6);
     assert_eq!(solvent_to_index(Some("Acetone-d6")), 4);
     assert_eq!(solvent_to_index(Some("Acetone-D6 ((CD3)2CO)")), 4);
     assert_eq!(solvent_to_index(Some("C6D6")), 5);
@@ -2132,9 +2133,10 @@ fn test_p2_8_solvent_parsing_edge_cases() {
 
     assert_eq!(solvent_to_index(Some("heavy water")), 3);
     assert_eq!(solvent_to_index(Some("deuterated water")), 3);
+    assert_eq!(solvent_to_index(Some("water-d2")), 3);
     assert_eq!(solvent_to_index(Some("2H2O")), 3);
-    assert_eq!(solvent_to_index(Some("90% H2O/10% D2O")), 3);
-    assert_eq!(solvent_to_index(Some("90% H2O / 10% 2H2O")), 3);
+    assert_eq!(solvent_to_index(Some("90% H2O/10% D2O")), 6);
+    assert_eq!(solvent_to_index(Some("90% H2O / 10% 2H2O")), 6);
 
     assert_eq!(solvent_to_index(Some("CD4O")), 2);
     assert_eq!(solvent_to_index(Some("CD3OH")), 2);
@@ -3357,7 +3359,7 @@ fn test_t27_10_comma_solvent_physics_preservation_and_mixture_isolation() {
         ("MeOH", 2, "CD3OD", 32.7, 0.98, 0.66, 0.60),
         ("CD3COCD", 4, "Acetone-d6", 20.7, 0.08, 0.48, 0.71),
         ("DMCO-d6", 1, "DMSO-d6", 46.7, 0.00, 0.76, 1.00),
-        ("90% H2O, 10% D2O", 3, "D2O", 78.4, 1.17, 0.47, 1.09),
+        ("D2O", 3, "D2O", 78.4, 1.17, 0.47, 1.09),
         (
             "Tetrahydrofuran-D8 (THF-D8, C4D4O)",
             6,
@@ -3417,6 +3419,8 @@ fn test_t27_10_comma_solvent_physics_preservation_and_mixture_isolation() {
         ("2,2,2-Trifluoroethanol-d3", "other_unmapped"),
         ("CD3CN or CDCL3", "missing"),
         ("CDCl3, unknown", "missing"),
+        ("98% H2SO4/2% H2O", "mixture"),
+        ("DMSO-d6 + 10% H2O", "mixture"),
     ];
     for (raw, exp_key) in isolated {
         assert_eq!(solvent_to_index(Some(raw)), 6, "expected s6 for {raw}");
@@ -3429,6 +3433,39 @@ fn test_t27_10_comma_solvent_physics_preservation_and_mixture_isolation() {
         assert_eq!(p.canonical_key, exp_key);
         assert_eq!(p.to_feature_array(), [1.0, 0.0, 0.0, 0.0, 0.0]);
     }
-    assert_eq!(solvent_to_index(Some("H2O+D2O")), 3);
-    assert!(!solvent_to_physics(Some("H2O+D2O")).solvent_missing);
+    let aq_h2o_inputs = [
+        "H2O/D2O",
+        "90% H2O / 10% D2O",
+        "H2O + D2O",
+        "90% H2O/10% D2O",
+        "90% H2O / 10% 2H2O",
+        "90% H2O, 10% D2O",
+        "H2O+D2O",
+        "H2O",
+        "water",
+    ];
+    for raw in aq_h2o_inputs {
+        assert_eq!(solvent_to_index(Some(raw)), 6, "expected s6 for {raw}");
+        let p = solvent_to_physics(Some(raw));
+        assert!(!p.solvent_missing, "expected aqueous physics for {raw}");
+        assert_eq!(p.solvent_idx, 6);
+        assert_eq!(p.canonical_key, "H2O/D2O");
+        assert!((p.eps_r - 78.4).abs() < 1e-4);
+        assert!((p.alpha - 1.17).abs() < 1e-4);
+        assert!((p.beta - 0.47).abs() < 1e-4);
+        assert!((p.pi_star - 1.09).abs() < 1e-4);
+    }
+    for pure_d2o in [
+        "D2O",
+        "2H2O",
+        "Deuteriumoxide (D2O)",
+        "heavy water",
+        "deuterated water",
+        "D2O w/ 0.1% v/v DSS",
+    ] {
+        assert_eq!(solvent_to_index(Some(pure_d2o)), 3);
+        let p = solvent_to_physics(Some(pure_d2o));
+        assert!(!p.solvent_missing);
+        assert_eq!(p.canonical_key, "D2O");
+    }
 }

@@ -178,6 +178,8 @@ struct ExportedRecord {
     solvent_key: String,
     #[serde(default)]
     solvent_physics: [f32; SOLVENT_PHYS_DIM],
+    #[serde(default)]
+    is_peptide: bool,
     n_heavy: usize,
     n_edges: usize,
     node_offset: usize,
@@ -800,9 +802,14 @@ fn run_build_hose(
     let mut pruned_solv_h1: HashMap<u32, HoseAccum> = HashMap::new();
 
     let mut matched_records = 0usize;
+    let mut skipped_peptide_records = 0usize;
 
     let mut ingest_record = |rec: &ExportedRecord| {
         if !record_matches_split(&train_keys, &rec.inchikey14, &rec.mol_id, &rec.spectrum_id) {
+            return;
+        }
+        if rec.is_peptide {
+            skipped_peptide_records += 1;
             return;
         }
         matched_records += 1;
@@ -942,8 +949,9 @@ fn run_build_hose(
     fs::write(out_pruned, &pruned_bytes).map_err(|e| format!("write pruned ONMR failed: {e}"))?;
 
     println!(
-        "Built train-only ONMR v2 tables from {} train records:\n  Full: {} bytes (c13={}, h1={}, solv_c13={}, solv_h1={})\n  Pruned (spheres 4..=6, count>=2): {} bytes (c13={}, h1={}, solv_c13={}, solv_h1={})",
+        "Built train-only ONMR v2 tables from {} non-peptide train records (skipped_peptide_records={}):\n  Full: {} bytes (c13={}, h1={}, solv_c13={}, solv_h1={})\n  Pruned (spheres 4..=6, count>=2): {} bytes (c13={}, h1={}, solv_c13={}, solv_h1={})",
         matched_records,
+        skipped_peptide_records,
         full_bytes.len(),
         full_tables.c13.hashes.len(),
         full_tables.h1.hashes.len(),
@@ -1500,6 +1508,10 @@ fn process_single_sdf_record(
 
     let inchikey14 = extract_inchikey14(rec);
     let scaffold_key = compute_murcko_scaffold_key(&features_base);
+    let is_peptide = rec.properties.iter().any(|(k, v)| {
+        k.trim().eq_ignore_ascii_case("ferric_is_peptide")
+            && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    });
 
     // Group accepted experimental spectra by solvent key so 13C and 1H measured in the same
     // solvent share one graph entry while distinct solvents (including missing vs named Other)
@@ -1684,6 +1696,7 @@ fn process_single_sdf_record(
                 solvent_missing: bucket.solvent_missing,
                 solvent_key: bucket.solvent_key,
                 solvent_physics: bucket.solvent_physics,
+                is_peptide,
                 n_heavy: features.num_atoms,
                 n_edges: features.num_edges,
                 node_offset: 0,
