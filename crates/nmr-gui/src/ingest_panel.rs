@@ -1469,7 +1469,11 @@ pub fn ingest_dropped_payloads(payloads: &[DroppedPayload]) -> Result<IngestDrop
                     });
                 }
             }
-            if lower.ends_with(".str") || lower.ends_with(".star") || lower.ends_with(".tsv") {
+            if lower.ends_with(".str")
+                || lower.ends_with(".star")
+                || lower.ends_with(".tsv")
+                || lower.ends_with(".list")
+            {
                 if let Ok(text) = std::str::from_utf8(&p.bytes) {
                     return Ok(IngestDropOutcome::TextTable {
                         source_name: p.name.clone(),
@@ -1639,11 +1643,107 @@ pub fn ingest_dropped_payloads(payloads: &[DroppedPayload]) -> Result<IngestDrop
     Ok(IngestDropOutcome::Workspace(Box::new(panel)))
 }
 
-/// Native helper: inspect a disk path (directory, archive, single file, or bare Bruker `1r`/`fid`/`2rr`/`ser`)
+fn percent_decode_file_url_path(raw: &str) -> String {
+    let mut out = Vec::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse a macOS Finder `.fileloc` XML property list and extract its local `file://` target path.
+pub fn resolve_macos_fileloc_bytes(bytes: &[u8]) -> Option<PathBuf> {
+    let raw = String::from_utf8_lossy(bytes);
+    if !raw.contains("<plist") {
+        return None;
+    }
+    let key_idx = raw.find("<key>URL</key>")?;
+    let after_key = &raw[key_idx + "<key>URL</key>".len()..];
+    let str_open = after_key.find("<string>")?;
+    let after_open = &after_key[str_open + "<string>".len()..];
+    let str_close = after_open.find("</string>")?;
+    let url_raw = after_open[..str_close]
+        .trim()
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">");
+    let stripped = if let Some(rest) = url_raw.strip_prefix("file://localhost") {
+        rest
+    } else {
+        url_raw.strip_prefix("file://")?
+    };
+    let decoded = percent_decode_file_url_path(stripped);
+    if decoded.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(decoded))
+    }
+}
+
+/// Resolve a macOS `.fileloc` shortcut file (up to 3 hops) to an existing local target path.
+/// Returns `Ok(None)` when `path` is not a `.fileloc` plist.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_macos_fileloc_path(path: &Path) -> Result<Option<PathBuf>, String> {
+    let is_fileloc_ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("fileloc"));
+    if !is_fileloc_ext || !path.is_file() {
+        return Ok(None);
+    }
+    let mut cur = path.to_path_buf();
+    for _ in 0..3 {
+        let bytes = std::fs::read(&cur)
+            .map_err(|e| format!("failed to read Finder .fileloc '{}': {e}", cur.display()))?;
+        let target = resolve_macos_fileloc_bytes(&bytes).ok_or_else(|| {
+            format!(
+                "Finder .fileloc '{}' does not contain a local file:// URL",
+                cur.display()
+            )
+        })?;
+        if !target.exists() {
+            return Err(format!(
+                "Finder .fileloc '{}' points to missing target '{}'",
+                cur.display(),
+                target.display()
+            ));
+        }
+        cur = target;
+        let next_is_fileloc = cur
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("fileloc"));
+        if !next_is_fileloc {
+            return Ok(Some(cur));
+        }
+    }
+    Err(format!(
+        "Finder .fileloc chain exceeded 3 hops starting at '{}'",
+        path.display()
+    ))
+}
+
+/// Native helper: inspect a disk path (directory, archive, single file, `.fileloc` alias, or bare Bruker `1r`/`fid`/`2rr`/`ser`)
 /// and route 1D-only datasets directly to [`IngestDropOutcome::Spectra1D`] while preserving
 /// [`IngestDropOutcome::Workspace`] for 2D/3D/4D multi-experiment workspaces.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_native_path_1d_or_workspace(path: &Path) -> Result<IngestDropOutcome, String> {
+    if let Some(resolved) = resolve_macos_fileloc_path(path)? {
+        return load_native_path_1d_or_workspace(&resolved);
+    }
     let p_str = path.display().to_string();
     let lower = p_str.to_ascii_lowercase();
     let fname_low = path
@@ -1651,6 +1751,25 @@ pub fn load_native_path_1d_or_workspace(path: &Path) -> Result<IngestDropOutcome
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+
+    if path.is_file()
+        && !is_archive_name_lower(&lower)
+        && (lower.ends_with(".str")
+            || lower.ends_with(".star")
+            || lower.ends_with(".tsv")
+            || lower.ends_with(".list")
+            || lower.ends_with(".pdb")
+            || lower.ends_with(".ent")
+            || lower.ends_with(".cif")
+            || lower.ends_with(".mmcif"))
+    {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        return Ok(IngestDropOutcome::TextTable {
+            source_name: p_str,
+            text,
+        });
+    }
 
     // Bare Bruker sibling resolution on native desktop: dropping `1r`, `1i`, `fid`, `procs`, `acqus`, `2rr`, `3rrr`, or `ser`
     // automatically inspects `path.parent()` on disk so users never hit a missing-sibling error!
@@ -1845,7 +1964,9 @@ pub fn ingest_dropped_files_native(
 
     if files.len() == 1 {
         let f = &files[0];
-        let p = f.path();
+        let raw_p = f.path();
+        let resolved_p = resolve_macos_fileloc_path(raw_p)?;
+        let p = resolved_p.as_deref().unwrap_or(raw_p);
         let p_str = p.display().to_string();
         let lower = p_str.to_ascii_lowercase();
 
@@ -1865,7 +1986,10 @@ pub fn ingest_dropped_files_native(
         if p.exists() {
             if p.is_file()
                 && !is_archive_name_lower(&lower)
-                && (lower.ends_with(".str") || lower.ends_with(".star") || lower.ends_with(".tsv"))
+                && (lower.ends_with(".str")
+                    || lower.ends_with(".star")
+                    || lower.ends_with(".tsv")
+                    || lower.ends_with(".list"))
             {
                 let text = std::fs::read_to_string(p)
                     .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
@@ -2436,5 +2560,48 @@ impl IngestPanelState {
             self.open = false;
         }
         emitted
+    }
+}
+
+#[cfg(test)]
+mod fileloc_unit_tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_macos_fileloc_bytes_decodes_local_url() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>URL</key>
+	<string>file:///Users/test/My%20Data/pnt%20PNT.list</string>
+</dict>
+</plist>"#;
+        let parsed = resolve_macos_fileloc_bytes(xml).expect("valid fileloc URL");
+        assert_eq!(parsed, PathBuf::from("/Users/test/My Data/pnt PNT.list"));
+    }
+
+    #[test]
+    fn test_resolve_macos_fileloc_path_errors_cleanly_on_missing_target() {
+        let tmp = std::env::temp_dir().join(format!("ferric_fileloc_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let target = tmp.join("apo_peaks.list");
+        std::fs::write(&target, "Assignment w1 w2\nA1N-HN 114.0 8.50\n").unwrap();
+        let fileloc = tmp.join("apo_peaks.list.fileloc");
+        std::fs::write(
+            &fileloc,
+            format!(
+                "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>URL</key><string>file://{}</string></dict></plist>",
+                target.display()
+            ),
+        )
+        .unwrap();
+        let res = resolve_macos_fileloc_path(&fileloc).expect("fileloc lookup");
+        assert_eq!(res.as_deref(), Some(target.as_path()));
+        let out = load_native_path_1d_or_workspace(&fileloc).expect("loads Sparky list via fileloc");
+        assert!(matches!(out, IngestDropOutcome::TextTable { .. }));
+        std::fs::remove_file(&target).unwrap();
+        assert!(resolve_macos_fileloc_path(&fileloc).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

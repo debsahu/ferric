@@ -140,7 +140,8 @@ use nmr_gpu::GpuEngine;
 use nmr_gui::idp_joint_panel::CasAxisConsistency;
 #[cfg(not(target_arch = "wasm32"))]
 use nmr_gui::ingest_panel::{
-    ingest_dropped_files_native, load_native_path_1d_or_workspace, sanitize_user_path_input,
+    ingest_dropped_files_native, load_native_path_1d_or_workspace, resolve_macos_fileloc_path,
+    sanitize_user_path_input,
 };
 #[cfg(target_arch = "wasm32")]
 use nmr_gui::ingest_panel::{
@@ -8407,6 +8408,12 @@ impl NmrWorkbenchApp {
             return;
         }
 
+        // Check Sparky `.list` assigned amide peak list (`T28.3` / `T28.4`)
+        if lower_label.ends_with(".list") || Self::looks_like_sparky_peak_list_str(trimmed) {
+            self.load_sparky_list_text(trimmed, source_label);
+            return;
+        }
+
         // Check 1D JCAMP-DX (`.jdx` / `.dx` / `##TITLE=`) or 1D `ppm\treal` trace TSV for Stack1dPanel
         if lower_label.ends_with(".jdx")
             || lower_label.ends_with(".dx")
@@ -8692,16 +8699,75 @@ impl NmrWorkbenchApp {
         )
     }
 
+    fn looks_like_sparky_peak_list_str(text: &str) -> bool {
+        let has_hdr = text.lines().take(6).any(|ln| {
+            let l = ln.to_ascii_lowercase();
+            l.contains("assignment") && l.contains("w1") && l.contains("w2")
+        });
+        if !has_hdr {
+            return false;
+        }
+        parse_sparky_peak_list_str(text)
+            .map(|recs| !recs.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn load_sparky_list_text(&mut self, text: &str, source_label: &str) {
+        match parse_sparky_peak_list_str(text) {
+            Ok(recs) => {
+                let assigned = sparky_records_to_assigned_peaks(&recs, false);
+                #[cfg(not(target_arch = "wasm32"))]
+                if Path::new(source_label).is_file() {
+                    self.dynamics_panel.csp_sparky_list_path = source_label.to_string();
+                } else {
+                    self.dynamics_panel.csp_sparky_list_path.clear();
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = source_label;
+                    self.dynamics_panel.csp_sparky_list_path.clear();
+                }
+                self.dynamics_panel.csp_sparky_list_text = text.to_string();
+                self.dynamics_panel.active_tab = DynamicsStudioTab::LigandCsp;
+                let msg = format!(
+                    "Loaded Sparky .list ({} parsed peaks, {} backbone amides) from {}",
+                    recs.len(),
+                    assigned.len(),
+                    source_label
+                );
+                self.dynamics_panel.csp_series_status = msg.clone();
+                self.status_msg = msg;
+            }
+            Err(e) => {
+                self.status_msg = format!("Sparky .list error ({source_label}): {e}");
+            }
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn load_path_auto(&mut self) {
         let path_str = sanitize_user_path_input(&self.path_input);
-        self.path_input = path_str.clone();
-        let p = Path::new(&path_str);
-        if !p.exists() {
-            self.status_msg = format!("Path not found: {}", p.display());
+        let raw_p = Path::new(&path_str);
+        if !raw_p.exists() {
+            self.status_msg = format!("Path not found: {path_str}");
+            self.path_input = path_str;
             return;
         }
-        let lower_full = path_str.to_ascii_lowercase();
+        let resolved_opt = match resolve_macos_fileloc_path(raw_p) {
+            Ok(opt) => opt,
+            Err(e) => {
+                self.path_input = path_str;
+                self.status_msg = e;
+                return;
+            }
+        };
+        let resolved_str = resolved_opt
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| path_str.clone());
+        self.path_input = resolved_str.clone();
+        let p = Path::new(&resolved_str);
+        let lower_full = resolved_str.to_ascii_lowercase();
         let fname_low = p
             .file_name()
             .and_then(|s| s.to_str())
@@ -8780,21 +8846,7 @@ impl NmrWorkbenchApp {
                 Err(e) => self.status_msg = format!("NMR-STAR error: {e}"),
             },
             "list" => match std::fs::read_to_string(p) {
-                Ok(txt) => match parse_sparky_peak_list_str(&txt) {
-                    Ok(recs) => {
-                        let assigned = sparky_records_to_assigned_peaks(&recs, false);
-                        self.dynamics_panel.csp_sparky_list_path = p.display().to_string();
-                        self.dynamics_panel.csp_sparky_list_text = txt;
-                        self.dynamics_panel.active_tab = DynamicsStudioTab::LigandCsp;
-                        self.status_msg = format!(
-                            "Loaded Sparky .list ({} parsed peaks, {} backbone amides) from {}",
-                            recs.len(),
-                            assigned.len(),
-                            p.display()
-                        );
-                    }
-                    Err(e) => self.status_msg = format!("Sparky .list error: {e}"),
-                },
+                Ok(txt) => self.load_sparky_list_text(&txt, &p.display().to_string()),
                 Err(e) => self.status_msg = format!("Sparky .list read error: {e}"),
             },
             "nef" => match std::fs::read_to_string(p) {
@@ -10605,40 +10657,72 @@ impl NmrWorkbenchApp {
 
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
-            // Intercept 3D biomolecular structure files (`.pdb`, `.ent`, `.cif`, `.mmcif`) directly
-            let mut struct_files = Vec::new();
-            let mut remaining = Vec::with_capacity(dropped.len());
-            for df in dropped {
-                let fname = df
-                    .path()
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| df.path().display().to_string());
-                let low = fname.to_ascii_lowercase();
-                if low.ends_with(".pdb")
-                    || low.ends_with(".ent")
-                    || low.ends_with(".cif")
-                    || low.ends_with(".mmcif")
-                {
-                    struct_files.push((fname, df));
-                } else {
-                    remaining.push(df);
-                }
-            }
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let _ = ctx;
-                for (fname, df) in struct_files {
-                    let loaded_txt = df
-                        .bytes()
-                        .or_else(|_| std::fs::read(df.path()).map_err(|e| e.to_string()))
-                        .and_then(|b| {
-                            String::from_utf8(b).map_err(|e| format!("UTF-8 error: {e}"))
-                        });
-                    match loaded_txt {
-                        Ok(txt) => self.load_structure_3d_in_memory(&txt, &fname),
-                        Err(e) => self.status_msg = format!("Structure drop error: {e}"),
+                let mut struct_files: Vec<(String, String)> = Vec::new();
+                let mut sparky_lists: Vec<(String, String)> = Vec::new();
+                let mut resolved_fileloc_paths: Vec<std::path::PathBuf> = Vec::new();
+                let mut remaining = Vec::with_capacity(dropped.len());
+                for df in dropped {
+                    let raw_p = df.path();
+                    let resolved_opt = match resolve_macos_fileloc_path(raw_p) {
+                        Ok(opt) => opt,
+                        Err(e) => {
+                            self.record_ingest_error("Drop ingest error", e);
+                            continue;
+                        }
+                    };
+                    let effective_path = resolved_opt.clone().unwrap_or_else(|| raw_p.to_path_buf());
+                    let eff_str = effective_path.display().to_string();
+                    let low = eff_str.to_ascii_lowercase();
+                    let is_struct = low.ends_with(".pdb")
+                        || low.ends_with(".ent")
+                        || low.ends_with(".cif")
+                        || low.ends_with(".mmcif");
+                    let is_sparky_list = low.ends_with(".list");
+                    if is_struct {
+                        let loaded_txt = if resolved_opt.is_some() || effective_path.is_file() {
+                            std::fs::read_to_string(&effective_path)
+                                .map_err(|e| format!("failed to read '{}': {e}", effective_path.display()))
+                        } else {
+                            df.bytes().and_then(|b| {
+                                String::from_utf8(b).map_err(|e| format!("UTF-8 error: {e}"))
+                            })
+                        };
+                        match loaded_txt {
+                            Ok(txt) => struct_files.push((eff_str, txt)),
+                            Err(e) => self.status_msg = format!("Structure drop error: {e}"),
+                        }
+                    } else if is_sparky_list {
+                        let loaded_txt = if resolved_opt.is_some() || effective_path.is_file() {
+                            std::fs::read_to_string(&effective_path)
+                                .map_err(|e| format!("failed to read '{}': {e}", effective_path.display()))
+                        } else {
+                            df.bytes().and_then(|b| {
+                                String::from_utf8(b).map_err(|e| format!("UTF-8 error: {e}"))
+                            })
+                        };
+                        match loaded_txt {
+                            Ok(txt) => sparky_lists.push((eff_str, txt)),
+                            Err(e) => self.status_msg = format!("Sparky .list drop error: {e}"),
+                        }
+                    } else if let Some(target_p) = resolved_opt {
+                        resolved_fileloc_paths.push(target_p);
+                    } else {
+                        remaining.push(df);
+                    }
+                }
+                for (src_lbl, txt) in struct_files {
+                    self.load_structure_3d_in_memory(&txt, &src_lbl);
+                }
+                for (src_lbl, txt) in sparky_lists {
+                    self.load_sparky_list_text(&txt, &src_lbl);
+                }
+                for target_p in resolved_fileloc_paths {
+                    match load_native_path_1d_or_workspace(&target_p) {
+                        Ok(outcome) => self.apply_drop_outcome(outcome),
+                        Err(e) => self.record_ingest_error("Drop ingest error", e),
                     }
                 }
                 if !remaining.is_empty() {
@@ -10650,7 +10734,30 @@ impl NmrWorkbenchApp {
             }
             #[cfg(target_arch = "wasm32")]
             {
-                if let Some((fname, df)) = struct_files.into_iter().next() {
+                let mut struct_files = Vec::new();
+                let mut sparky_files = Vec::new();
+                let mut remaining = Vec::with_capacity(dropped.len());
+                for df in dropped {
+                    let fname = df
+                        .path()
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| df.path().display().to_string());
+                    let low = fname.to_ascii_lowercase();
+                    if low.ends_with(".pdb")
+                        || low.ends_with(".ent")
+                        || low.ends_with(".cif")
+                        || low.ends_with(".mmcif")
+                    {
+                        struct_files.push((fname, df));
+                    } else if low.ends_with(".list") {
+                        sparky_files.push((fname, df));
+                    } else {
+                        remaining.push(df);
+                    }
+                }
+                if let Some((fname, df)) = struct_files.into_iter().chain(sparky_files).next() {
                     let slot = Arc::clone(&self.pending_drop_outcome);
                     let egui_ctx = ctx.clone();
                     wasm_bindgen_futures::spawn_local(async move {
@@ -29013,6 +29120,40 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         let pdf_bytes = std::fs::read(&pdf_path).expect("vector PDF written from GUI");
         assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
         assert!(pdf_bytes.windows(5).any(|w| w == b"%%EOF"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_t28_3_gui_sparky_list_and_fileloc_text_ingest() {
+        let mut app = super::NmrWorkbenchApp::default();
+        let sparky_txt = "  Assignment         w1         w2\n  A29N-HN    121.400    8.120\n  G30N-HN    109.800    8.450\n";
+        app.load_text_in_memory(sparky_txt, "pnt_apo.list");
+        assert!(app.dynamics_panel.csp_sparky_list_text.contains("A29N-HN"));
+        assert!(app.status_msg.contains("Loaded Sparky .list"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ferric_gui_drop_fileloc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let list_path = tmp.join("real_peaks.list");
+        std::fs::write(&list_path, sparky_txt).unwrap();
+        let fileloc_path = tmp.join("real_peaks.list.fileloc");
+        std::fs::write(
+            &fileloc_path,
+            format!(
+                "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>URL</key><string>file://{}</string></dict></plist>",
+                list_path.display()
+            ),
+        )
+        .unwrap();
+        let outcome = nmr_gui::ingest_panel::load_native_path_1d_or_workspace(&fileloc_path)
+            .expect("fileloc resolves to TextTable");
+        app.apply_drop_outcome(outcome);
+        assert_eq!(
+            app.dynamics_panel.csp_sparky_list_path,
+            list_path.display().to_string()
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
