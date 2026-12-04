@@ -401,6 +401,14 @@ impl AssignSetupDrawerState {
         }
     }
 
+    /// Construct an initially closed drawer state for clean workbench startup.
+    pub fn closed() -> Self {
+        Self {
+            open: false,
+            ..Self::new()
+        }
+    }
+
     /// Drain all Step 2 7-slot data-input mapper actions emitted during the last frame.
     pub fn take_slot_actions(&mut self) -> Vec<AssignSlotAction> {
         std::mem::take(&mut self.pending_slot_actions)

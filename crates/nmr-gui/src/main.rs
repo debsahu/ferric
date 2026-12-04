@@ -3285,7 +3285,7 @@ impl Default for NmrWorkbenchApp {
             show_integrative_af_window: false,
             workflow_dag_panel: WorkflowDagPanel::new(),
             show_workflow_dag_window: false,
-            assign_setup_drawer: AssignSetupDrawerState::new(),
+            assign_setup_drawer: AssignSetupDrawerState::closed(),
             idp_joint_panel: IdpJointPanelState::new(),
             joint_idp_result: None,
             joint_route_by_res: BTreeMap::new(),
@@ -28944,6 +28944,9 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
 
     #[test]
     fn test_t28_1_clean_startup_starts_empty_and_load_demo_suite_populates() {
+        use eframe::egui;
+        use nmr_gui::workbench_mode::audit_text_layout;
+
         assert!(!super::WorkbenchLaunchOptions::default().load_demo);
 
         let mut app = super::NmrWorkbenchApp::default();
@@ -28954,6 +28957,33 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         assert!(app.metabolomics_panel.samples.is_empty());
         assert!(app.sequence.is_empty());
         assert!(!app.show_stack1d_panel);
+        assert!(
+            !app.assign_setup_drawer.open,
+            "Assignment Setup floating window must start closed on launch"
+        );
+
+        let ctx = egui::Context::default();
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(vp),
+                ..Default::default()
+            },
+            |ui| {
+                app.draw_phase9_modals(ui.ctx());
+                app.draw_v0171_windows_and_bridges(ui.ctx());
+            },
+        );
+        out.textures_delta.clear();
+        let audit = audit_text_layout(&out.shapes, vp);
+        assert!(
+            !audit
+                .texts
+                .iter()
+                .any(|t| t.text.contains("Assignment Setup")),
+            "Assignment Setup window must not render on startup; got {:?}",
+            audit.texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
 
         app.load_builtin_demo_suite();
         assert!(!app.workbook.pages_2d.is_empty());
