@@ -37,9 +37,10 @@ use nmr_core::classify::{
 #[cfg(not(target_arch = "wasm32"))]
 use nmr_core::csp::read_sparky_peak_list;
 use nmr_core::csp::{
-    analyze_2d_ligand_series, parse_sparky_peak_list_str, quadratic_bound_fraction,
-    sparky_records_to_assigned_peaks, AssignedAmidePeak, CspAlphaMode, ExchangeMode,
-    LigandSeriesAnalysisResult, LigandSeriesCondition, LigandSeriesConfig, ResidueCspTrajectory,
+    align_peak_list_to_2d_spectrum, analyze_2d_ligand_series, parse_sparky_peak_list_str,
+    quadratic_bound_fraction, sparky_records_to_assigned_peaks, Alignment2DConfig,
+    AssignedAmidePeak, CspAlphaMode, ExchangeMode, LigandSeriesAnalysisResult,
+    LigandSeriesCondition, LigandSeriesConfig, ResidueCspTrajectory, SparkyPeakRecord,
 };
 use nmr_core::evaluate::{score, to_reference, Metrics};
 use nmr_core::evo_graph::{assign_evo_graph_from_peaks, EvoGraphConfig};
@@ -5630,6 +5631,12 @@ impl NmrWorkbenchApp {
             kd_note,
         );
         self.dynamics_panel.csp_series_result = Some(res);
+        if (!self.dynamics_panel.csp_sparky_list_text.trim().is_empty()
+            || !self.dynamics_panel.csp_sparky_list_path.trim().is_empty())
+            && (self.peaks.iter().all(|p| p.c.is_some()) || self.peak_2d_labels.is_empty())
+        {
+            let _ = self.apply_sparky_list_to_2d_spectra(true);
+        }
         self.dynamics_panel.csp_series_status = status.clone();
         self.status_msg = status;
 
@@ -6044,6 +6051,33 @@ impl NmrWorkbenchApp {
             };
             if let Some(k) = res_idx.filter(|&k| k < self.sequence.len()) {
                 self.select_residue_and_sync_strip(k);
+            }
+        }
+        if self.dynamics_panel.pending_show_sparky_on_2d {
+            self.dynamics_panel.pending_show_sparky_on_2d = false;
+            match self.apply_sparky_list_to_2d_spectra(true) {
+                Ok((n, dh, dn)) if n > 0 => {
+                    self.workbook.two_d.show_peak_table = true;
+                    self.set_workbench_mode(WorkbenchMode::Process);
+                    let off_note = if dh.abs() > 1e-4 || dn.abs() > 1e-3 {
+                        format!(" (aligned {dh:+.4}, {dn:+.3} ppm)")
+                    } else {
+                        String::new()
+                    };
+                    let msg = format!("Plotted {n} Sparky .list peak(s) on 2D spectrum{off_note}");
+                    self.dynamics_panel.csp_series_status = msg.clone();
+                    self.status_msg = msg;
+                }
+                Ok(_) => {
+                    let msg = "Load a 1H-15N 2D spectrum first to overlay Sparky .list peaks."
+                        .to_string();
+                    self.dynamics_panel.csp_series_status = msg.clone();
+                    self.status_msg = msg;
+                }
+                Err(e) => {
+                    self.dynamics_panel.csp_series_status = e.clone();
+                    self.status_msg = e;
+                }
             }
         }
         if self.dynamics_panel.pending_run_2d_csp_series {
@@ -8720,6 +8754,11 @@ impl NmrWorkbenchApp {
             self.regime_kind = GuiRegimeKind::Globular;
         }
         self.save_live_2d_into_workbook();
+        if self.peaks.iter().all(|p| p.c.is_some())
+            && !self.dynamics_panel.csp_sparky_list_text.trim().is_empty()
+        {
+            let _ = self.apply_sparky_list_to_2d_spectra(true);
+        }
         self.sync_session_from_app_fresh(&label);
         self.status_msg = status;
     }
@@ -8749,6 +8788,209 @@ impl NmrWorkbenchApp {
             .unwrap_or(false)
     }
 
+    fn format_sparky_2d_label(rec: &SparkyPeakRecord) -> String {
+        let one = three_to_one(&rec.res_name);
+        if rec.seq_id > 0 && one != 'X' {
+            if !rec.is_sidechain {
+                return format!("{one}{}", rec.seq_id);
+            }
+            let atom_h = rec.atom_h.trim();
+            let atom_n = rec.atom_n.trim();
+            if atom_h.len() >= 4 && (atom_h.ends_with('1') || atom_h.ends_with('2')) {
+                return format!("{one}{}{atom_h}", rec.seq_id);
+            }
+            if !atom_n.is_empty() {
+                return format!("{one}{}{atom_n}", rec.seq_id);
+            }
+        }
+        let raw = rec.assignment.trim();
+        if raw.is_empty() {
+            "Peak".to_string()
+        } else {
+            raw.to_string()
+        }
+    }
+
+    fn sample_2d_bilinear(spec: &Spectrum2D, f2_ppm: f64, f1_ppm: f64) -> f64 {
+        let nx = spec.nx();
+        let ny = spec.ny();
+        if nx == 0 || ny == 0 || spec.data.len() < nx * ny {
+            return 0.0;
+        }
+        let ix_f = spec.axis_x.ppm_to_index(f2_ppm).clamp(0.0, (nx - 1) as f64);
+        let iy_f = spec.axis_y.ppm_to_index(f1_ppm).clamp(0.0, (ny - 1) as f64);
+        let ix0 = (ix_f.floor() as usize).min(nx - 1);
+        let ix1 = (ix0 + 1).min(nx - 1);
+        let iy0 = (iy_f.floor() as usize).min(ny - 1);
+        let iy1 = (iy0 + 1).min(ny - 1);
+        let tx = (ix_f - ix0 as f64) as f32;
+        let ty = (iy_f - iy0 as f64) as f32;
+        let r0 = spec.get(ix0, iy0) * (1.0 - tx) + spec.get(ix1, iy0) * tx;
+        let r1 = spec.get(ix0, iy1) * (1.0 - tx) + spec.get(ix1, iy1) * tx;
+        (r0 * (1.0 - ty) + r1 * ty) as f64
+    }
+
+    fn apply_sparky_list_to_2d_spectra(
+        &mut self,
+        align_to_spec: bool,
+    ) -> Result<(usize, f64, f64), String> {
+        let raw_text = {
+            let txt = self.dynamics_panel.csp_sparky_list_text.trim();
+            if !txt.is_empty() {
+                txt.to_string()
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let p_str = self.dynamics_panel.csp_sparky_list_path.trim();
+                    if p_str.is_empty() {
+                        return Err("No Sparky .list peak list loaded yet.".to_string());
+                    }
+                    std::fs::read_to_string(Path::new(p_str))
+                        .map_err(|e| format!("Failed to read Sparky .list '{p_str}': {e}"))?
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    return Err("No Sparky .list peak list loaded yet.".to_string());
+                }
+            }
+        };
+        let recs = parse_sparky_peak_list_str(&raw_text)?;
+        if recs.is_empty() {
+            return Err("Sparky .list contains no peaks.".to_string());
+        }
+
+        if !self.show_stack1d_panel
+            && self.workspace_mode == WorkspaceMode::ProteinNmr
+            && !self.workbook.pages_2d.is_empty()
+        {
+            self.save_live_2d_into_workbook();
+        }
+
+        let is_compat_hn_page = |pg: &nmr_gui::workbook::Stored2dPage| -> bool {
+            !pg.is_cube_3d() && !pg.is_demo && pg.nuc_x == "1H" && pg.nuc_y == "15N"
+        };
+        let compat_indices: Vec<usize> = self
+            .workbook
+            .pages_2d
+            .iter()
+            .enumerate()
+            .filter_map(|(i, pg)| is_compat_hn_page(pg).then_some(i))
+            .collect();
+
+        let ref_spec_opt: Option<Spectrum2D> = if !compat_indices.is_empty() {
+            let apo_page_id = self
+                .dynamics_panel
+                .overlaid_2d_series
+                .iter()
+                .find(|c| c.is_apo)
+                .and_then(|c| c.page_id);
+            let apo_idx = apo_page_id
+                .and_then(|pid| {
+                    compat_indices
+                        .iter()
+                        .copied()
+                        .find(|&i| self.workbook.pages_2d[i].id == pid)
+                })
+                .or_else(|| {
+                    compat_indices
+                        .contains(&self.workbook.active_2d_idx)
+                        .then_some(self.workbook.active_2d_idx)
+                })
+                .or_else(|| compat_indices.first().copied());
+            apo_idx.map(|i| self.workbook.pages_2d[i].spec.clone())
+        } else if self.workbook.pages_2d.is_empty()
+            && self.hsqc_spec.is_some()
+            && self.active_2d_nuclei() == ("1H", "15N")
+        {
+            self.hsqc_spec.clone()
+        } else {
+            return Ok((0, 0.0, 0.0));
+        };
+
+        let (dh, dn) = if align_to_spec {
+            if let Some(ref ref_sp) = ref_spec_opt {
+                let backbone = sparky_records_to_assigned_peaks(&recs, false);
+                if !backbone.is_empty() {
+                    if let Ok(rep) =
+                        align_peak_list_to_2d_spectrum(&backbone, ref_sp, &Alignment2DConfig::default())
+                    {
+                        let min_match = (backbone.len().min(6) / 2).max(3);
+                        if rep.matched_count >= min_match {
+                            (rep.delta_h_ppm, rep.delta_n_ppm)
+                        } else {
+                            (0.0, 0.0)
+                        }
+                    } else {
+                        (0.0, 0.0)
+                    }
+                } else {
+                    (0.0, 0.0)
+                }
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+
+        let build_peaks_and_labels =
+            |spec_opt: Option<&Spectrum2D>| -> (Vec<Peak>, BTreeMap<(i64, i64), String>) {
+                let mut pks = Vec::with_capacity(recs.len());
+                let mut lbls = BTreeMap::new();
+                for rec in &recs {
+                    let h = rec.h_ppm + dh;
+                    let n = rec.n_ppm + dn;
+                    let amp = spec_opt
+                        .map(|sp| Self::sample_2d_bilinear(sp, h, n))
+                        .or(rec.data_height)
+                        .or(rec.volume)
+                        .unwrap_or(1.0);
+                    let sign = if amp < 0.0 { -1 } else { 1 };
+                    pks.push(Peak {
+                        exp: "HSQC".to_string(),
+                        h,
+                        n,
+                        c: None,
+                        h2: None,
+                        sign,
+                        height: Some(amp),
+                        volume: rec.volume.or(Some(amp)),
+                    });
+                    lbls.insert(peak_label_key_2d(h, n), Self::format_sparky_2d_label(rec));
+                }
+                (pks, lbls)
+            };
+
+        if !compat_indices.is_empty() {
+            for &pi in &compat_indices {
+                let (pks_2d, lbls_2d) =
+                    build_peaks_and_labels(Some(&self.workbook.pages_2d[pi].spec));
+                let pg = &mut self.workbook.pages_2d[pi];
+                pg.peaks.retain(|p| p.c.is_some());
+                pg.peaks.extend(pks_2d);
+                pg.peak_2d_labels = lbls_2d;
+            }
+            if compat_indices.contains(&self.workbook.active_2d_idx) {
+                let pg = &self.workbook.pages_2d[self.workbook.active_2d_idx];
+                self.peaks = pg.peaks.clone();
+                self.peak_2d_labels = pg.peak_2d_labels.clone();
+                self.workbook.two_d.selected_peak_idx = None;
+            }
+        } else if let Some(ref ref_sp) = ref_spec_opt {
+            let (pks_2d, lbls_2d) = build_peaks_and_labels(Some(ref_sp));
+            self.peaks.retain(|p| p.c.is_some());
+            self.peaks.extend(pks_2d);
+            self.peak_2d_labels = lbls_2d;
+            self.workbook.two_d.selected_peak_idx = None;
+        }
+
+        if self.assign_res.is_none() && self.cubes_3d.is_empty() {
+            self.systems.clear();
+        }
+        self.show_peak_labels = true;
+        Ok((recs.len(), dh, dn))
+    }
+
     fn load_sparky_list_text(&mut self, text: &str, source_label: &str) {
         match parse_sparky_peak_list_str(text) {
             Ok(recs) => {
@@ -8765,12 +9007,25 @@ impl NmrWorkbenchApp {
                     self.dynamics_panel.csp_sparky_list_path.clear();
                 }
                 self.dynamics_panel.csp_sparky_list_text = text.to_string();
-                self.dynamics_panel.active_tab = DynamicsStudioTab::LigandCsp;
+                let plotted_note = match self.apply_sparky_list_to_2d_spectra(true) {
+                    Ok((n, dh, dn)) if n > 0 => {
+                        if dh.abs() > 1e-4 || dn.abs() > 1e-3 {
+                            format!(" — plotted {n} peaks on 2D (offset {dh:+.4}, {dn:+.3} ppm)")
+                        } else {
+                            format!(" — plotted {n} peaks on 2D")
+                        }
+                    }
+                    _ => {
+                        self.dynamics_panel.active_tab = DynamicsStudioTab::LigandCsp;
+                        String::new()
+                    }
+                };
                 let msg = format!(
-                    "Loaded Sparky .list ({} parsed peaks, {} backbone amides) from {}",
+                    "Loaded Sparky .list ({} parsed peaks, {} backbone amides) from {}{}",
                     recs.len(),
                     assigned.len(),
-                    source_label
+                    source_label,
+                    plotted_note,
                 );
                 self.dynamics_panel.csp_series_status = msg.clone();
                 self.status_msg = msg;
@@ -9383,17 +9638,7 @@ impl NmrWorkbenchApp {
                 sign,
             )
         } else {
-            let ix_f = spec.axis_x.ppm_to_index(f2_ppm).clamp(0.0, (nx - 1) as f64);
-            let iy_f = spec.axis_y.ppm_to_index(f1_ppm).clamp(0.0, (ny - 1) as f64);
-            let ix0 = (ix_f.floor() as usize).min(nx - 1);
-            let ix1 = (ix0 + 1).min(nx - 1);
-            let iy0 = (iy_f.floor() as usize).min(ny - 1);
-            let iy1 = (iy0 + 1).min(ny - 1);
-            let tx = (ix_f - ix0 as f64) as f32;
-            let ty = (iy_f - iy0 as f64) as f32;
-            let r0 = spec.get(ix0, iy0) * (1.0 - tx) + spec.get(ix1, iy0) * tx;
-            let r1 = spec.get(ix0, iy1) * (1.0 - tx) + spec.get(ix1, iy1) * tx;
-            let amp = (r0 * (1.0 - ty) + r1 * ty) as f64;
+            let amp = Self::sample_2d_bilinear(spec, f2_ppm, f1_ppm);
             let sign = if amp < 0.0 && self.show_negative {
                 -1
             } else {
@@ -10011,6 +10256,39 @@ impl NmrWorkbenchApp {
             {
                 self.pick_2d_roots();
             }
+            if ui
+                .selectable_label(self.show_peak_labels, "Labels (pl)")
+                .on_hover_text("Show / hide 2D peak labels on the spectrum canvas (shortcut: p l)")
+                .clicked()
+            {
+                self.show_peak_labels = !self.show_peak_labels;
+            }
+            if (!self.dynamics_panel.csp_sparky_list_text.trim().is_empty()
+                || !self.dynamics_panel.csp_sparky_list_path.trim().is_empty())
+                && ui
+                    .small_button("Plot .list")
+                    .on_hover_text(
+                        "Overlay aligned Sparky .list peaks and labels on open 1H-15N 2D spectra",
+                    )
+                    .clicked()
+            {
+                match self.apply_sparky_list_to_2d_spectra(true) {
+                    Ok((n, dh, dn)) if n > 0 => {
+                        let off_note = if dh.abs() > 1e-4 || dn.abs() > 1e-3 {
+                            format!(" (offset {dh:+.4}, {dn:+.3} ppm)")
+                        } else {
+                            String::new()
+                        };
+                        self.status_msg = format!("Plotted {n} Sparky .list peaks{off_note}");
+                    }
+                    Ok(_) => {
+                        self.status_msg =
+                            "Switch to a 1H-15N 2D spectrum to plot Sparky .list peaks"
+                                .to_string();
+                    }
+                    Err(e) => self.status_msg = e,
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let toggle_lbl = if self.workbook.two_d.show_peak_table {
                     "Hide Table"
@@ -10106,7 +10384,7 @@ impl NmrWorkbenchApp {
                 if indices.is_empty() {
                     ui.label(
                         egui::RichText::new(
-                            "No 2D peaks picked yet. Click 'Auto-Pick', use [K] on the left tool rail to click/box-pick on the spectrum, or Right-Click anywhere on the 2D plot.",
+                            "No 2D peaks picked yet. Drop a Sparky .list, click 'Auto-Pick', use [K] on the left tool rail, or Right-Click on the 2D plot.",
                         )
                         .weak()
                         .small(),
@@ -12185,20 +12463,28 @@ impl NmrWorkbenchApp {
             })
             .unwrap_or_else(|| self.primary_2d_label.clone());
         let has_top_title = !active_title_line.trim().is_empty();
-        let show_hud_csp_pill = !self.overlay_layers.is_empty() && rect.width() >= 580.0;
+        let show_hud_peaks_pill = rect.width() >= 520.0;
+        let show_hud_csp_pill = !self.overlay_layers.is_empty() && rect.width() >= 660.0;
+        let hud_peaks_2d_count = self.peaks.iter().filter(|p| p.c.is_none()).count();
         let canvas_hud_rect = (!is_compact_mobile
             && self.hsqc_spec.is_some()
             && rect.width() >= 420.0
             && rect.height() >= 140.0)
             .then(|| {
-                let btn_row_w: f32 = if show_hud_csp_pill { 286.0 } else { 188.0 };
+                let btn_row_w: f32 = if show_hud_csp_pill {
+                    394.0
+                } else if show_hud_peaks_pill {
+                    290.0
+                } else {
+                    188.0
+                };
                 let title_w = if has_top_title {
                     (active_title_line.chars().count() as f32) * 6.8 + 20.0
                 } else {
                     0.0
                 };
                 let target_w = btn_row_w.max(title_w.min(540.0));
-                let hw = target_w.min((rect.width() * 0.64).max(180.0));
+                let hw = target_w.min((rect.width() * 0.68).max(180.0));
                 let hh = if has_top_title { 46.0 } else { 26.0 };
                 egui::Rect::from_min_size(
                     egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
@@ -12900,6 +13186,22 @@ impl NmrWorkbenchApp {
                 self.workbook.two_d.show_peak_table = !self.workbook.two_d.show_peak_table;
                 ui.close();
             }
+            let lbl_txt = if self.show_peak_labels {
+                "Hide Peak Labels (pl)"
+            } else {
+                "Show Peak Labels (pl)"
+            };
+            if ui.button(lbl_txt).clicked() {
+                self.show_peak_labels = !self.show_peak_labels;
+                ui.close();
+            }
+            if (!self.dynamics_panel.csp_sparky_list_text.trim().is_empty()
+                || !self.dynamics_panel.csp_sparky_list_path.trim().is_empty())
+                && ui.button("Plot Sparky .list on 2D").clicked()
+            {
+                let _ = self.apply_sparky_list_to_2d_spectra(true);
+                ui.close();
+            }
             if ui.button("Suppress Water Band (ws)").clicked() {
                 self.suppress_water_active_spectrum();
                 ui.close();
@@ -13518,7 +13820,7 @@ impl NmrWorkbenchApp {
                     .peak_2d_labels
                     .get(&peak_label_key_2d(ss.h, ss.n))
                     .cloned();
-                if self.show_peak_labels || custom_lbl.is_some() || is_sel {
+                if self.show_peak_labels || is_sel {
                     let text = if let Some(cl) = custom_lbl {
                         cl
                     } else if assigned_k >= 0 && (assigned_k as usize) < self.sequence.len() {
@@ -13613,34 +13915,36 @@ impl NmrWorkbenchApp {
                     .peak_2d_labels
                     .get(&peak_label_key_2d(pk.h, pk.n))
                     .cloned();
-                if let Some(cl) = custom_lbl {
-                    push_2d_label_candidate(
-                        &mut label_items,
-                        &mut label_obstacles,
-                        pt,
-                        cl,
-                        if is_sel { 1.0e9 } else { 1.0e5 },
-                        marker_col,
-                    );
-                } else if (self.show_peak_labels && visible_count <= 260) || is_sel {
-                    let lbl = if is_con_view && pk.n >= 131.5 {
-                        format!("Pro#{}", ord + 1)
-                    } else {
-                        format!("#{}", ord + 1)
-                    };
-                    let prio = if is_sel {
-                        1.0e9
-                    } else {
-                        pk.height.unwrap_or(1.0).abs() as f32
-                    };
-                    push_2d_label_candidate(
-                        &mut label_items,
-                        &mut label_obstacles,
-                        pt,
-                        lbl,
-                        prio,
-                        marker_col,
-                    );
+                if self.show_peak_labels || is_sel {
+                    if let Some(cl) = custom_lbl {
+                        push_2d_label_candidate(
+                            &mut label_items,
+                            &mut label_obstacles,
+                            pt,
+                            cl,
+                            if is_sel { 1.0e9 } else { 1.0e5 },
+                            marker_col,
+                        );
+                    } else if visible_count <= 260 || is_sel {
+                        let lbl = if is_con_view && pk.n >= 131.5 {
+                            format!("Pro#{}", ord + 1)
+                        } else {
+                            format!("#{}", ord + 1)
+                        };
+                        let prio = if is_sel {
+                            1.0e9
+                        } else {
+                            pk.height.unwrap_or(1.0).abs() as f32
+                        };
+                        push_2d_label_candidate(
+                            &mut label_items,
+                            &mut label_obstacles,
+                            pt,
+                            lbl,
+                            prio,
+                            marker_col,
+                        );
+                    }
                 }
             }
         }
@@ -14245,6 +14549,7 @@ impl NmrWorkbenchApp {
             );
             let mut toggle_theme = false;
             let mut toggle_ol = false;
+            let mut toggle_peaks = false;
             let mut send_csp = false;
             let mut outer_ui = ui.new_child(
                 egui::UiBuilder::new()
@@ -14294,6 +14599,19 @@ impl NmrWorkbenchApp {
                 {
                     toggle_ol = true;
                 }
+                if show_hud_peaks_pill
+                    && hud_ui
+                        .button(
+                            egui::RichText::new(format!("Peaks ({hud_peaks_2d_count}) (lt)"))
+                                .size(11.0),
+                        )
+                        .on_hover_text(
+                            "Show / hide 2D Peaks Table, Auto-Pick, Labels (pl), & Sparky .list plot (shortcut: l t)",
+                        )
+                        .clicked()
+                {
+                    toggle_peaks = true;
+                }
                 if show_hud_csp_pill
                     && hud_ui
                         .button(egui::RichText::new("-> Ligand CSP").size(11.0))
@@ -14309,6 +14627,9 @@ impl NmrWorkbenchApp {
             }
             if toggle_ol {
                 self.show_overlay_manager = !self.show_overlay_manager;
+            }
+            if toggle_peaks {
+                self.workbook.two_d.show_peak_table = !self.workbook.two_d.show_peak_table;
             }
             if send_csp {
                 self.send_overlaid_2d_series_to_ligand_csp();
@@ -16319,6 +16640,12 @@ impl NmrWorkbenchApp {
             if added_primary_2d {
                 self.reset_view_to_spec();
                 self.save_live_2d_into_workbook();
+            }
+            if (added_primary_2d || any_extra_2d)
+                && self.peaks.iter().all(|p| p.c.is_some())
+                && !self.dynamics_panel.csp_sparky_list_text.trim().is_empty()
+            {
+                let _ = self.apply_sparky_list_to_2d_spectra(true);
             }
 
             // Sync classified CAS slots (`CasCacon2D`/`CasCanco2D`) into `idp_joint_panel` and
@@ -29344,5 +29671,88 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         assert_eq!(app.mol3d_panel.track_data.csp_ppm.len(), 8);
         assert!((app.mol3d_panel.track_data.csp_ppm[&5] - 0.25).abs() < 1e-6);
         assert_eq!(app.workbench_mode, super::WorkbenchMode::Structure);
+    }
+
+    #[test]
+    fn test_t28_6_sparky_list_plots_aligned_labels_on_2d_spectra() {
+        use nmr_core::spectrum::{AxisPpm, Spectrum2D};
+
+        let mut apo = Spectrum2D {
+            name: "Exp3_Apo".to_string(),
+            axis_x: AxisPpm::from_bounds("1H", 160, 10.6, 6.6, 600.0),
+            axis_y: AxisPpm::from_bounds("15N", 160, 132.0, 106.0, 60.8),
+            data: vec![1.0; 160 * 160],
+        };
+        let add_peak = |sp: &mut Spectrum2D, h: f64, n: f64, amp: f32| {
+            let nx_sp = sp.nx();
+            let ny_sp = sp.ny();
+            for iy in 0..ny_sp {
+                let fn_p = sp.axis_y.index_to_ppm(iy as f64);
+                let dn = (fn_p - n) / 0.20;
+                for ix in 0..nx_sp {
+                    let fh_p = sp.axis_x.index_to_ppm(ix as f64);
+                    let dh = (fh_p - h) / 0.025;
+                    let idx = iy * nx_sp + ix;
+                    sp.data[idx] += amp * (-0.5 * (dh * dh + dn * dn)).exp() as f32;
+                }
+            }
+        };
+        // Simulated TROSY shift: (-0.04 1H, +0.15 15N) relative to HSQC peak list
+        add_peak(&mut apo, 8.231, 122.687, 500.0); // E5N-H
+        add_peak(&mut apo, 7.350, 120.652, 500.0); // W30N-H
+        add_peak(&mut apo, 10.111, 127.323, 450.0); // W30NE1-HE1
+        add_peak(&mut apo, 6.897, 121.318, 500.0); // I83N-H
+
+        let mut app = super::NmrWorkbenchApp::default();
+        app.install_single_2d_spectrum(apo, "Exp3_Apo".to_string(), "Loaded Exp3".to_string());
+
+        let sparky_txt = "\
+  Assignment         w1         w2\n\
+       E5N-H    122.537      8.271\n\
+      W30N-H    120.502      7.390\n\
+  W30NE1-HE1    127.173     10.151\n\
+      I83N-H    121.168      6.937\n";
+        app.load_text_in_memory(sparky_txt, "pnt_apo.list");
+
+        let pks_2d: Vec<&nmr_core::peaks::Peak> =
+            app.peaks.iter().filter(|p| p.c.is_none()).collect();
+        assert_eq!(pks_2d.len(), 4);
+        assert!(app.show_peak_labels);
+
+        let e5_pk = pks_2d
+            .iter()
+            .find(|p| app.peak_2d_labels.get(&super::peak_label_key_2d(p.h, p.n)).map(String::as_str) == Some("E5"))
+            .expect("E5 peak label on 2D");
+        assert!((e5_pk.h - 8.231).abs() < 0.02, "aligned H={}", e5_pk.h);
+        assert!((e5_pk.n - 122.687).abs() < 0.15, "aligned N={}", e5_pk.n);
+        assert!(
+            app.peak_2d_labels.values().any(|v| v == "W30NE1"),
+            "sidechain label mapped: {:?}",
+            app.peak_2d_labels
+        );
+
+        // Toggle Peak Labels (pl) off -> non-selected custom labels hide on render
+        let ctx = eframe::egui::Context::default();
+        let vp = eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1280.0, 800.0));
+        app.show_peak_labels = false;
+        let mut out_hidden = ctx.run_ui(
+            eframe::egui::RawInput {
+                screen_rect: Some(vp),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = app.draw_hsqc_canvas(ui);
+            },
+        );
+        out_hidden.textures_delta.clear();
+        let audit_hidden = nmr_gui::workbench_mode::audit_text_layout(&out_hidden.shapes, vp);
+        assert!(
+            !audit_hidden.texts.iter().any(|t| t.text == "E5" || t.text == "W30NE1"),
+            "toggling Peak Labels off must hide Sparky labels cleanly"
+        );
+        assert!(
+            audit_hidden.texts.iter().any(|t| t.text.contains("Peaks (4) (lt)")),
+            "2D canvas HUD must expose Peaks (4) (lt) pill"
+        );
     }
 }

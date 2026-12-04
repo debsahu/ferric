@@ -688,6 +688,7 @@ pub struct DynamicsStudioPanel {
     pub csp_series_result: Option<LigandSeriesAnalysisResult>,
     pub csp_series_status: String,
     pub pending_run_2d_csp_series: bool,
+    pub pending_show_sparky_on_2d: bool,
     pub pending_export_vector_pdf: bool,
     pub pending_export_pymol_pml: bool,
     pub last_pymol_script: Option<String>,
@@ -731,6 +732,7 @@ impl Default for DynamicsStudioPanel {
             csp_series_result: None,
             csp_series_status: String::new(),
             pending_run_2d_csp_series: false,
+            pending_show_sparky_on_2d: false,
             pending_export_vector_pdf: false,
             pending_export_pymol_pml: false,
             last_pymol_script: None,
@@ -3334,6 +3336,19 @@ impl DynamicsStudioPanel {
                     .clicked()
                 {
                     self.pending_run_2d_csp_series = true;
+                }
+                if ui
+                    .add_enabled(
+                        !self.csp_sparky_list_text.trim().is_empty()
+                            || !self.csp_sparky_list_path.trim().is_empty(),
+                        egui::Button::new("Show on 2D"),
+                    )
+                    .on_hover_text(
+                        "Overlay Sparky .list peaks and residue labels onto open 1H-15N 2D spectra",
+                    )
+                    .clicked()
+                {
+                    self.pending_show_sparky_on_2d = true;
                 }
                 if ui
                     .add_enabled(
