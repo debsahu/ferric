@@ -12,8 +12,9 @@ use nmr_core::octet_analyt::nmr_gnn::{
     augment_v1_to_t25_1_features, augment_v1_to_v2_features, compute_murcko_scaffold_key,
     count_p1_6_ring_feature_diffs, solvent_name_from_index, solvent_to_index, solvent_to_physics,
     try_extract_nmr_graph_features, NmrGnnBundle, NmrGraphFeatures, TrainScaffoldTable,
-    EDGE_FEAT_DIM, EDGE_FEAT_DIM_V2, FERRIC_NMRGNN_VERSION_V2, NODE_FEAT_DIM, NODE_FEAT_DIM_V2,
-    NODE_FEAT_DIM_V2_HBOND, SOLVENT_DIM, SOLVENT_NAMES, SOLVENT_PHYS_DIM, SOLVENT_PHYS_NAMES,
+    EDGE_FEAT_DIM, EDGE_FEAT_DIM_V2, FERRIC_NMRGNN_VERSION_V2, MAX_ATOMS, NODE_FEAT_DIM,
+    NODE_FEAT_DIM_V2, NODE_FEAT_DIM_V2_HBOND, SOLVENT_DIM, SOLVENT_NAMES, SOLVENT_PHYS_DIM,
+    SOLVENT_PHYS_NAMES,
 };
 use nmr_core::octet_analyt::nmr_predict::{
     all_hose_codes, fnv1a_code_hash, perceive_topological_env, NmrNucleus, OnmrShiftTable,
@@ -31,7 +32,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const MIN_HEAVY_ATOMS: usize = 2;
-const MAX_HEAVY_ATOMS: usize = 64;
+const DEFAULT_MAX_HEAVY_ATOMS: usize = 128;
 
 const CALC_PROP_KEYS: [&str; 6] = [
     "program",
@@ -129,6 +130,8 @@ struct ExportMeta {
     edge_index_dtype: String,
     edge_attr_dtype: String,
     target_agg: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_heavy_atoms: Option<usize>,
     stats: FilterAuditStats,
 }
 
@@ -200,16 +203,18 @@ fn print_usage() {
         "Usage:\n\
          1) Export features from NMRShiftDB2 SDF:\n\
             export_nmrshiftdb_features --sdf <path.sd> --out-dir <dir> [--limit <N>] \\\n\
-              [--target-agg mean|median] [--dump-raw-spectra <path.jsonl|.tsv>] [--compare-ring-fix]\n\
+              [--max-heavy-atoms <N>] [--target-agg mean|median] [--dump-raw-spectra <path.jsonl|.tsv>] [--compare-ring-fix]\n\
          2) Build strictly train-only ONMR v2 HOSE tables:\n\
             export_nmrshiftdb_features --build-hose (--features-dir <dir> | --sdf <path.sd>) \\\n\
-              --split-json <train_keys.json> --out-onmr <full.onmr> --out-pruned-onmr <pruned.onmr>\n\
+              [--max-heavy-atoms <N>] --split-json <train_keys.json> --out-onmr <full.onmr> --out-pruned-onmr <pruned.onmr>\n\
          3) Run Rust FERRIC_NMRGNN_V1 inference on exported features (PyTorch parity / eval):\n\
             export_nmrshiftdb_features --predict-bundle <nmr_gnn_v1.bin> --features-dir <dir> \\\n\
               [--split-json <keys.json>] --out-preds <preds.json>\n\
          4) Build sorted u64 train-only Murcko scaffold table (FERRSCAF v1):\n\
             export_nmrshiftdb_features --build-scaffolds --features-dir <dir> \\\n\
-              --split-json <train_keys.json> --out-scaffolds <nmr_train_scaffolds_v2.bin>"
+              --split-json <train_keys.json> --out-scaffolds <nmr_train_scaffolds_v2.bin>\n\n\
+         Options:\n\
+           --max-heavy-atoms <N>  Maximum heavy atoms per exported SDF molecule (default: {DEFAULT_MAX_HEAVY_ATOMS}, valid: {MIN_HEAVY_ATOMS}..={MAX_ATOMS})"
     );
 }
 
@@ -243,6 +248,8 @@ fn run() -> Result<(), String> {
     let mut dump_raw_spectra: Option<PathBuf> = None;
     let mut compare_ring_fix = false;
     let mut feature_version: u32 = 1;
+    let mut max_heavy_atoms: usize = DEFAULT_MAX_HEAVY_ATOMS;
+    let mut max_heavy_atoms_explicit = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -341,18 +348,38 @@ fn run() -> Result<(), String> {
                     return Err("--feature-version must be 1, 2, or 3".to_string());
                 }
             }
+            "--max-heavy-atoms" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--max-heavy-atoms requires an integer")?;
+                let val = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-heavy-atoms '{raw}'"))?;
+                if !(MIN_HEAVY_ATOMS..=MAX_ATOMS).contains(&val) {
+                    return Err(format!(
+                        "--max-heavy-atoms {val} out of range {MIN_HEAVY_ATOMS}..={MAX_ATOMS}"
+                    ));
+                }
+                max_heavy_atoms = val;
+                max_heavy_atoms_explicit = true;
+            }
             other => return Err(format!("Unknown argument: {other}")),
         }
         i += 1;
     }
 
     if let Some(bundle_path) = predict_bundle {
+        if max_heavy_atoms_explicit {
+            return Err("--max-heavy-atoms only applies when reading --sdf".to_string());
+        }
         let fdir = features_dir.ok_or("--predict-bundle requires --features-dir")?;
         let out_p = out_preds.ok_or("--predict-bundle requires --out-preds")?;
         return run_predict_bundle(&bundle_path, &fdir, split_json.as_deref(), &out_p);
     }
 
     if build_scaffolds {
+        if max_heavy_atoms_explicit {
+            return Err("--max-heavy-atoms only applies when reading --sdf".to_string());
+        }
         let fdir = features_dir.ok_or("--build-scaffolds requires --features-dir")?;
         let split_p = split_json.ok_or("--build-scaffolds requires --split-json")?;
         let out_p = out_scaffolds.ok_or("--build-scaffolds requires --out-scaffolds")?;
@@ -360,6 +387,9 @@ fn run() -> Result<(), String> {
     }
 
     if build_hose {
+        if max_heavy_atoms_explicit && sdf_path.is_none() {
+            return Err("--max-heavy-atoms only applies when reading --sdf".to_string());
+        }
         let split_p = split_json.ok_or("--build-hose requires --split-json")?;
         let full_p = out_onmr.ok_or("--build-hose requires --out-onmr")?;
         let pruned_p = out_pruned_onmr.ok_or("--build-hose requires --out-pruned-onmr")?;
@@ -370,6 +400,7 @@ fn run() -> Result<(), String> {
             &full_p,
             &pruned_p,
             limit,
+            max_heavy_atoms,
         );
     }
 
@@ -383,6 +414,7 @@ fn run() -> Result<(), String> {
         dump_raw_spectra.as_deref(),
         compare_ring_fix,
         feature_version,
+        max_heavy_atoms,
     )
 }
 
@@ -390,6 +422,7 @@ fn run() -> Result<(), String> {
 // Mode 1: Export SDF -> Binary Graph Tensors + JSONL Metadata + HOSE Hashes
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn run_export_sdf(
     sdf_path: &Path,
     out_dir: &Path,
@@ -398,6 +431,7 @@ fn run_export_sdf(
     dump_raw_spectra: Option<&Path>,
     compare_ring_fix: bool,
     feature_version: u32,
+    max_heavy_atoms: usize,
 ) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
 
@@ -453,6 +487,7 @@ fn run_export_sdf(
         target_agg,
         compare_ring_fix,
         feature_version,
+        max_heavy_atoms,
         &mut stats,
         |rec, raw_specs, st| {
             if let Some(ref mut rw) = raw_w {
@@ -581,6 +616,7 @@ fn run_export_sdf(
         edge_index_dtype: "int32".to_string(),
         edge_attr_dtype: "float32".to_string(),
         target_agg: target_agg.as_str().to_string(),
+        max_heavy_atoms: Some(max_heavy_atoms),
         stats: stats.clone(),
     };
     let meta_json =
@@ -589,13 +625,14 @@ fn run_export_sdf(
         .map_err(|e| format!("write meta.json failed: {e}"))?;
 
     println!(
-        "Exported {} solvent-grouped records (from {} accepted spectra, {} unique InChIKey-14, {} 13C atoms, {} 1H atoms, agg={}) to {}",
+        "Exported {} solvent-grouped records (from {} accepted spectra, {} unique InChIKey-14, {} 13C atoms, {} 1H atoms, agg={}, max_heavy_atoms={}) to {}",
         stats.exported_records,
         stats.spectra_accepted,
         stats.exported_unique_inchikey14,
         stats.exported_c13_atoms,
         stats.exported_h1_atoms,
         target_agg.as_str(),
+        max_heavy_atoms,
         out_dir.display()
     );
     println!(
@@ -748,6 +785,7 @@ fn run_build_hose(
     out_full: &Path,
     out_pruned: &Path,
     limit: Option<usize>,
+    max_heavy_atoms: usize,
 ) -> Result<(), String> {
     let train_keys = load_split_key_set(split_json)?;
 
@@ -860,6 +898,7 @@ fn run_build_hose(
             TargetAgg::Mean,
             false,
             2,
+            max_heavy_atoms,
             &mut stats,
             |rec, _, _| {
                 ingest_record(&rec.exported);
@@ -1158,12 +1197,14 @@ struct ProcessedRecord {
     exported: ExportedRecord,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_sdf_stream<F>(
     sdf_path: &Path,
     limit: Option<usize>,
     target_agg: TargetAgg,
     compare_ring_fix: bool,
     feature_version: u32,
+    max_heavy_atoms: usize,
     stats: &mut FilterAuditStats,
     mut on_record: F,
 ) -> Result<(), String>
@@ -1200,6 +1241,7 @@ where
                             target_agg,
                             compare_ring_fix,
                             feature_version,
+                            max_heavy_atoms,
                             stats,
                         );
                         for (idx, item) in processed.into_iter().enumerate() {
@@ -1310,6 +1352,7 @@ fn process_single_sdf_record(
     target_agg: TargetAgg,
     compare_ring_fix: bool,
     feature_version: u32,
+    max_heavy_atoms: usize,
     stats: &mut FilterAuditStats,
 ) -> (Vec<ProcessedRecord>, Vec<RawSpectrumDumpEntry>) {
     let mol_raw = &rec.molecule;
@@ -1344,7 +1387,7 @@ fn process_single_sdf_record(
         }
     };
 
-    if features_base.num_atoms < MIN_HEAVY_ATOMS || features_base.num_atoms > MAX_HEAVY_ATOMS {
+    if features_base.num_atoms < MIN_HEAVY_ATOMS || features_base.num_atoms > max_heavy_atoms {
         stats.skipped_size_out_of_range += 1;
         return (Vec::new(), Vec::new());
     }

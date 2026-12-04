@@ -44,7 +44,7 @@ Small-molecule ${}^{1}\text{H}$ and ${}^{13}\text{C}$ shift prediction (`nmr_cor
 
 ### 2.1 Order-Invariant V2 Graph Extraction (`NODE_FEAT_DIM_V2 = 92`, `EDGE_FEAT_DIM_V2 = 18`, `SOLVENT_DIM = 7`)
 
-`try_extract_nmr_graph_features_v2` builds on the base `44`-dim node / `14`-dim edge representation (`try_extract_nmr_graph_features`, DoS bounds `MAX_ATOMS = 512`, `MAX_BONDS = 2048` at inference; `2 <= n_heavy <= 64` during export) with two Round-1 correctness fixes and rich V2 chemical descriptors:
+`try_extract_nmr_graph_features_v2` builds on the base `44`-dim node / `14`-dim edge representation (`try_extract_nmr_graph_features`, DoS bounds `MAX_ATOMS = 512`, `MAX_BONDS = 2048` at inference and `ferric chem --eval` / `--build-hose`; `2 <= n_heavy <= 128` default during `export_nmrshiftdb_features` via `--max-heavy-atoms <N>` in `2..=512`, previously `64` in `v0.19.0`-`v0.19.2`) with two Round-1 correctness fixes and rich V2 chemical descriptors:
 
 1. **Stereo & Atom/Bond-Order Invariance Fixes (`P1-5`, `P1-6`, `R2-P1-1`, `R2-P1-2`)**:
    - **CIP `(E)/(Z)` Double-Bond Geometry (`P1-5`)**: `crates/nmr-core/src/lib.rs` and `nmr_gnn.rs` derive `edge_attr[11..14]` directly from `cip.bonds` whenever double-bond stereochemistry is specified, eliminating SMILES-spelling differences across trisubstituted alkenes (e.g., methyl angelate spellings).

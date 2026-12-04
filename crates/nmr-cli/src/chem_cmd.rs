@@ -23,7 +23,7 @@ use nmr_core::octet_analyt::jcamp_spec1d::{
 use nmr_core::octet_analyt::mass_props::compute_phys_chem_props;
 use nmr_core::octet_analyt::nmr_gnn::{
     solvent_name_from_index, solvent_to_index, try_extract_nmr_graph_features, NmrGnnError,
-    NmrGraphFeatures,
+    NmrGraphFeatures, MAX_ATOMS,
 };
 use nmr_core::octet_analyt::nmr_predict::{
     all_hose_codes, fnv1a_code_hash, parse_predictor_mode, perceive_topological_env,
@@ -1694,7 +1694,9 @@ fn process_single_sdf_record(
         }
     };
 
-    if features_base.num_atoms == 0 || features_base.num_atoms > 128 {
+    // `try_extract_nmr_graph_features` enforces `MAX_ATOMS` (512) and `MAX_BONDS` (2048);
+    // do not apply a tighter heavy-atom ceiling in `ferric chem --eval` / `--build-hose`.
+    if features_base.num_atoms == 0 || features_base.num_atoms > MAX_ATOMS {
         stats.skipped_size_out_of_range += 1;
         return Vec::new();
     }

@@ -3154,3 +3154,186 @@ fn test_t25_1_bundle_codec_and_forward_modes() {
         }
     }
 }
+
+#[test]
+fn test_macrocycles_80_to_120_heavy_atoms_108d_invariance_and_gnn_inference() {
+    use nmr_core::octet_analyt::nmr_predict::{
+        try_predict_nmr_with_options, NmrNucleus, NmrPredictOptions, NmrPredictorMode,
+    };
+
+    let macrocycles = [
+        (
+            "cyclic_peptolide_sulfonamide_88",
+            80usize,
+            120usize,
+            "O=C1NC(Cc2ccc(O)cc2)C(=O)NC(Cc2ccc(OC)c(Cl)c2)C(=O)OC(C)C(=O)NC(Cc2c[nH]c3ccccc23)C(=O)NC(CCCCN)C(=O)NC(CC(=O)O)C(=O)NC(c2ccc(S(N)(=O)=O)cc2)C(=O)OCCOCCOCC1",
+        ),
+        (
+            "cyclic_heteroaryl_depsipeptide_117",
+            80usize,
+            120usize,
+            "O=C1NC(Cc2ccc(O)c(F)c2)C(=O)NC(Cc2ccc(OC)c(Br)c2)C(=O)OC(C)C(=O)NC(Cc2c[nH]c3ccccc23)C(=O)NC(CCCCNC(=O)c2ccncc2)C(=O)NC(CC(=O)O)C(=O)NC(c2ccc(S(=O)(=O)N3CCOCC3)cc2)C(=O)NCC(=O)NC(Cc2ccc(O)cc2)C(=O)OCCOCCOCC1",
+        ),
+        (
+            "extended_macrocycle_over_128",
+            129usize,
+            MAX_ATOMS,
+            "O=C1NC(Cc2ccc(O)c(F)c2)C(=O)NC(Cc2ccc(OC)c(Br)c2)C(=O)OC(C)C(=O)NC(Cc2c[nH]c3ccccc23)C(=O)NC(CCCCNC(=O)c2ccncc2)C(=O)NC(CC(=O)O)C(=O)NC(c2ccc(S(=O)(=O)N3CCOCC3)cc2)C(=O)NCC(=O)NC(Cc2ccc(O)cc2)C(=O)NC(Cc2ccc(O)cc2)C(=O)NC(CC(C)C)C(=O)NC(C(=O)O)C(=O)OCCOCCOCC1",
+        ),
+    ];
+
+    let shipped =
+        NmrGnnBundle::from_bytes(include_bytes!("../data/nmr_gnn_v2.bin")).expect("shipped V2");
+
+    for (name, min_heavy, max_heavy, smi) in macrocycles {
+        let mut cmol = parse_smiles(smi).unwrap_or_else(|e| panic!("{name}: parse_smiles: {e}"));
+        clean_2d(&mut cmol);
+        let mol = AnalytMol::from(&cmol);
+        let feat = try_extract_nmr_graph_features_t25_1(&mol, Some("DMSO-d6"))
+            .unwrap_or_else(|e| panic!("{name}: feature extraction failed: {e}"));
+
+        assert!(
+            (min_heavy..=max_heavy).contains(&feat.num_atoms),
+            "{name}: expected num_atoms in {min_heavy}..={max_heavy}, got {}",
+            feat.num_atoms
+        );
+        assert_eq!(feat.x_node.len(), feat.num_atoms * NODE_FEAT_DIM_V2_HBOND);
+        assert_eq!(feat.edge_attr.len(), feat.num_edges * EDGE_FEAT_DIM_V2);
+        assert!(
+            feat.x_node.iter().all(|v| v.is_finite()),
+            "{name}: non-finite x_node"
+        );
+        assert!(
+            feat.edge_attr.iter().all(|v| v.is_finite()),
+            "{name}: non-finite edge_attr"
+        );
+        assert!(!feat.solvent_missing, "{name}: DMSO-d6 must not be missing");
+
+        let base_scaf = compute_murcko_scaffold_hash(&feat);
+        assert!(
+            base_scaf.is_some(),
+            "{name}: macrocycle must have non-acyclic scaffold"
+        );
+
+        // Verify atom-order permutation invariance on 108-d features across both
+        // direct AnalytMol permutations and V2000 Molfile atom/bond line shuffles.
+        for seed in 1u64..=8 {
+            let (perm_mol, perm_map) = permute_analyt_mol(&mol, seed);
+            let f_perm = try_extract_nmr_graph_features_t25_1(&perm_mol, Some("DMSO-d6")).unwrap();
+            assert_eq!(f_perm.num_atoms, feat.num_atoms);
+            assert_eq!(compute_murcko_scaffold_hash(&f_perm), base_scaf);
+            for old_mol_idx in 0..mol.atoms.len() {
+                if let (Some(old_hi), Some(new_hi)) = (
+                    feat.to_heavy[old_mol_idx],
+                    f_perm.to_heavy[perm_map[old_mol_idx]],
+                ) {
+                    let a = &feat.x_node
+                        [old_hi * NODE_FEAT_DIM_V2_HBOND..(old_hi + 1) * NODE_FEAT_DIM_V2_HBOND];
+                    let b = &f_perm.x_node
+                        [new_hi * NODE_FEAT_DIM_V2_HBOND..(new_hi + 1) * NODE_FEAT_DIM_V2_HBOND];
+                    for (d, (va, vb)) in a.iter().zip(b.iter()).enumerate() {
+                        assert!(
+                            (va - vb).abs() < 1e-6,
+                            "{name} perm seed={seed} atom {old_hi}->{new_hi} dim {d}: {va} vs {vb}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let mf = write_mol_v2000(&cmol).unwrap();
+        let m_mol_ref = AnalytMol::from(&read_mol(&mf).unwrap());
+        let f_mol_ref = try_extract_nmr_graph_features_t25_1(&m_mol_ref, Some("CDCl3")).unwrap();
+        assert_eq!(f_mol_ref.num_atoms, feat.num_atoms);
+        for seed in 1u64..=4 {
+            let (shuf_mf, old_to_new) = shuffle_v2000_mol_text(&mf, seed);
+            let m_shuf = AnalytMol::from(&read_mol(&shuf_mf).unwrap());
+            let f_shuf = try_extract_nmr_graph_features_t25_1(&m_shuf, Some("CDCl3")).unwrap();
+            assert_eq!(f_shuf.num_atoms, f_mol_ref.num_atoms);
+            for (old_i, &new_i) in old_to_new.iter().enumerate() {
+                let a = &f_shuf.x_node
+                    [new_i * NODE_FEAT_DIM_V2_HBOND..(new_i + 1) * NODE_FEAT_DIM_V2_HBOND];
+                let b = &f_mol_ref.x_node
+                    [old_i * NODE_FEAT_DIM_V2_HBOND..(old_i + 1) * NODE_FEAT_DIM_V2_HBOND];
+                for (d, (va, vb)) in a.iter().zip(b.iter()).enumerate() {
+                    assert!(
+                        (va - vb).abs() < 1e-6,
+                        "{name} v2000 seed={seed} atom {old_i}->{new_i} dim {d}: {va} vs {vb}"
+                    );
+                }
+            }
+        }
+
+        // Run raw bundle inference + predictor pipeline cleanly with finite outputs & invariance.
+        let mut c13_ref: Vec<f64> = shipped
+            .predict_c13(&mol, Some("DMSO-d6"))
+            .unwrap()
+            .into_iter()
+            .map(|p| {
+                assert!(p.mu_ppm.is_finite() && p.sd_ppm.is_finite() && p.sd_ppm > 0.0);
+                p.mu_ppm
+            })
+            .collect();
+        let mut h1_ref: Vec<f64> = shipped
+            .predict_h1(&mol, Some("DMSO-d6"))
+            .unwrap()
+            .into_iter()
+            .map(|p| {
+                assert!(p.mu_ppm.is_finite() && p.sd_ppm.is_finite() && p.sd_ppm > 0.0);
+                p.mu_ppm
+            })
+            .collect();
+        assert!(!c13_ref.is_empty() && !h1_ref.is_empty());
+        c13_ref.sort_by(f64::total_cmp);
+        h1_ref.sort_by(f64::total_cmp);
+
+        let (perm_mol, _) = permute_analyt_mol(&mol, 42);
+        let mut c13_perm: Vec<f64> = shipped
+            .predict_c13(&perm_mol, Some("DMSO-d6"))
+            .unwrap()
+            .into_iter()
+            .map(|p| p.mu_ppm)
+            .collect();
+        let mut h1_perm: Vec<f64> = shipped
+            .predict_h1(&perm_mol, Some("DMSO-d6"))
+            .unwrap()
+            .into_iter()
+            .map(|p| p.mu_ppm)
+            .collect();
+        c13_perm.sort_by(f64::total_cmp);
+        h1_perm.sort_by(f64::total_cmp);
+        assert_eq!(c13_ref.len(), c13_perm.len());
+        assert_eq!(h1_ref.len(), h1_perm.len());
+        for (a, b) in c13_ref.iter().zip(c13_perm.iter()) {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "{name}: 13C permutation mismatch {a} vs {b}"
+            );
+        }
+        for (a, b) in h1_ref.iter().zip(h1_perm.iter()) {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "{name}: 1H permutation mismatch {a} vs {b}"
+            );
+        }
+
+        for mode in [NmrPredictorMode::GnnOnly, NmrPredictorMode::Ensemble] {
+            let opts = NmrPredictOptions {
+                mode,
+                ..Default::default()
+            };
+            let pred_c = try_predict_nmr_with_options(&mol, NmrNucleus::C13, Some("CDCl3"), &opts)
+                .unwrap_or_else(|e| panic!("{name} {mode:?} 13C failed: {e}"));
+            let pred_h = try_predict_nmr_with_options(&mol, NmrNucleus::H1, Some("CDCl3"), &opts)
+                .unwrap_or_else(|e| panic!("{name} {mode:?} 1H failed: {e}"));
+            assert!(!pred_c.signals.is_empty());
+            assert!(!pred_h.signals.is_empty());
+            for sig in pred_c.signals.iter().chain(pred_h.signals.iter()) {
+                assert!(
+                    sig.shift_ppm.is_finite() && sig.sd_ppm.is_finite() && sig.sd_ppm > 0.0,
+                    "{name} {mode:?}: invalid signal {sig:?}"
+                );
+            }
+        }
+    }
+}

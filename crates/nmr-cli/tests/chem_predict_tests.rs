@@ -1300,3 +1300,56 @@ fn test_chem_r3_p2_12_rejects_ignored_weights_and_hose_table() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_chem_eval_accepts_over_128_heavy_atom_macrocycle_sdf() {
+    use nmr_core::octet_analyt::AnalytMol;
+    use nmr_core::octet_mol::{clean_2d, parse_smiles, write_mol_v2000};
+
+    let dir = env::temp_dir().join(format!("ferric_chem_gt128_{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 143-heavy-atom macrocycle (> 128, <= MAX_ATOMS=512)
+    let smi = "O=C1NC(Cc2ccc(O)c(F)c2)C(=O)NC(Cc2ccc(OC)c(Br)c2)C(=O)OC(C)C(=O)NC(Cc2c[nH]c3ccccc23)C(=O)NC(CCCCNC(=O)c2ccncc2)C(=O)NC(CC(=O)O)C(=O)NC(c2ccc(S(=O)(=O)N3CCOCC3)cc2)C(=O)NCC(=O)NC(Cc2ccc(O)cc2)C(=O)NC(Cc2ccc(O)cc2)C(=O)NC(CC(C)C)C(=O)NC(C(=O)O)C(=O)OCCOCCOCC1";
+    let mut mol = parse_smiles(smi).unwrap();
+    clean_2d(&mut mol);
+    assert!(mol.atoms.len() > 128 && mol.atoms.len() <= 512);
+    let analyt = AnalytMol::from(&mol);
+    let ch_atom_idx = (0..analyt.atoms.len())
+        .find(|&i| analyt.atoms[i].element == "C" && analyt.total_h_count(i) > 0)
+        .unwrap();
+    let mol_block = write_mol_v2000(&mol).unwrap();
+    let sdf_text = format!(
+        "{mol_block}>  <nmrshiftdb2 ID>\n999143\n\n>  <Solvent>\n0:DMSO-d6\n\n>  <Spectrum 13C 0>\n129.0;0;{ch_atom_idx}\n\n>  <Spectrum 1H 0>\n7.10;0;{ch_atom_idx}\n\n$$$$\n"
+    );
+    let sdf_path = dir.join("macrocycle_gt128.sd");
+    fs::write(&sdf_path, sdf_text).unwrap();
+
+    let eval_out = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "--eval",
+            "--in",
+            sdf_path.to_str().unwrap(),
+            "--predictor",
+            "gnn",
+        ])
+        .output()
+        .expect("run ferric chem --eval on >128 heavy atom macrocycle");
+    assert!(
+        eval_out.status.success(),
+        "ferric chem --eval must accept >128 heavy-atom molecule up to MAX_ATOMS=512: {}",
+        String::from_utf8_lossy(&eval_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&eval_out.stdout);
+    assert!(
+        stdout.contains("solvent_groups=1")
+            && stdout.contains("accepted_spectra=1")
+            && stdout.contains("13C              1/1")
+            && stdout.contains("ALL_1H           1/1"),
+        "expected solvent_groups=1 and 1/1 13C + 1/1 1H evaluated in stdout:\n{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
