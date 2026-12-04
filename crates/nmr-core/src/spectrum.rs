@@ -907,6 +907,203 @@ pub fn read_bruker_pdata_2d(pdata_dir: impl AsRef<Path>) -> Result<Spectrum2D, S
     Ok(spec)
 }
 
+/// Normalize raw Bruker `pdata/<procno>/title` bytes into a single-line summary string.
+pub fn format_bruker_title_bytes(bytes: &[u8]) -> Option<String> {
+    let joined = String::from_utf8_lossy(bytes)
+        .lines()
+        .map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\0'))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    (!joined.is_empty()).then_some(joined)
+}
+
+fn format_bruker_raw_title_bytes(bytes: &[u8]) -> Option<String> {
+    let normalized = String::from_utf8_lossy(bytes)
+        .replace('\0', "")
+        .replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn resolve_bruker_title_path(pdata_dir: &Path) -> Option<std::path::PathBuf> {
+    let base = if pdata_dir.is_file() {
+        pdata_dir.parent()?
+    } else {
+        pdata_dir
+    };
+    let direct = base.join("title");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let pdata_container = if base
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("pdata"))
+    {
+        base.to_path_buf()
+    } else {
+        base.join("pdata")
+    };
+    if !pdata_container.is_dir() {
+        return None;
+    }
+    let mut procnos: Vec<(usize, std::path::PathBuf)> = fs::read_dir(&pdata_container)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let s = e.file_name().into_string().ok()?;
+            let n = s.parse::<usize>().ok()?;
+            e.file_type().ok()?.is_dir().then_some((n, e.path()))
+        })
+        .collect();
+    procnos.sort_by_key(|(n, _)| *n);
+    if let Some((_, p)) = procnos.iter().find(|(_, p)| {
+        p.join("title").is_file()
+            && ["2rr", "3rrr", "1r", "4rrrr"]
+                .iter()
+                .any(|b| p.join(b).is_file())
+    }) {
+        return Some(p.join("title"));
+    }
+    procnos
+        .into_iter()
+        .map(|(_, p)| p.join("title"))
+        .find(|t| t.is_file())
+}
+
+/// Read Bruker `pdata/<procno>/title` from either a `pdata/<procno>` directory, a `pdata`
+/// directory, or its parent `<expno>` directory, returning `None` when absent or empty.
+pub fn read_bruker_pdata_title(pdata_dir: &Path) -> Option<String> {
+    let title_path = resolve_bruker_title_path(pdata_dir)?;
+    let bytes = fs::read(title_path).ok()?;
+    format_bruker_title_bytes(&bytes)
+}
+
+/// Parse Bruker `##$NC_proc=` scaling exponent from a `procs` file (or its parent `pdata`/`expno` directory).
+pub fn parse_bruker_nc_proc(procs_path: &Path) -> Option<i32> {
+    let resolved = if procs_path.is_file() {
+        procs_path.to_path_buf()
+    } else if procs_path.is_dir() {
+        let p_direct = procs_path.join("procs");
+        if p_direct.is_file() {
+            p_direct
+        } else {
+            let p_fb = procs_path.join("proc");
+            if p_fb.is_file() {
+                p_fb
+            } else {
+                let pdata = resolve_bruker_pdata_dir(procs_path, "2rr");
+                if pdata.join("procs").is_file() {
+                    pdata.join("procs")
+                } else {
+                    pdata.join("proc")
+                }
+            }
+        }
+    } else {
+        return None;
+    };
+    let txt = fs::read_to_string(resolved).ok()?;
+    let params = parse_jcamp_params(&txt);
+    params
+        .get("NC_proc")
+        .or_else(|| {
+            params
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("nc_proc"))
+                .map(|(_, v)| v)
+        })
+        .and_then(|v| v.trim().parse::<i32>().ok())
+}
+
+fn exact_median_f64(vals: &mut [f64]) -> f64 {
+    let n = vals.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let mid = n / 2;
+    let (_, upper, _) = vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let u = *upper;
+    if n % 2 == 1 {
+        u
+    } else {
+        let (_, lower, _) = vals[..mid].select_nth_unstable_by(mid - 1, |a, b| a.total_cmp(b));
+        0.5 * (*lower + u)
+    }
+}
+
+/// Estimate 2D spectrum noise `sigma_MAD = 1.4826 * median(|x - median(x)|)` over finite values.
+///
+/// Uses deterministic strided sampling above 262,144 points for sub-millisecond performance on
+/// large processed matrices.
+pub fn estimate_2d_noise_mad(spec: &Spectrum2D) -> f64 {
+    if spec.data.is_empty() {
+        return 0.0;
+    }
+    let stride = (spec.data.len() / 262_144).max(1);
+    let mut sample: Vec<f64> = spec
+        .data
+        .iter()
+        .step_by(stride)
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(f64::from)
+        .collect();
+    if sample.len() < 16 {
+        sample = spec
+            .data
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .take(262_144)
+            .map(f64::from)
+            .collect();
+    }
+    if sample.is_empty() {
+        return 0.0;
+    }
+    let med = exact_median_f64(&mut sample);
+    let mut devs: Vec<f64> = sample.into_iter().map(|v| (v - med).abs()).collect();
+    1.4826 * exact_median_f64(&mut devs)
+}
+
+/// Loaded 2D Bruker `pdata` spectrum bundled with `title`, `NC_proc`, `sigma_MAD`, and axis warnings.
+#[derive(Clone, Debug)]
+pub struct BrukerPdata2DLoaded {
+    pub spectrum: Spectrum2D,
+    pub title: Option<String>,
+    pub raw_title: Option<String>,
+    pub nc_proc: Option<i32>,
+    pub noise_mad: f64,
+    pub warnings: Vec<String>,
+    pub resolved_pdata_dir: std::path::PathBuf,
+}
+
+/// Read a Bruker TopSpin 2D processed directory (`procs`, `proc2s`, `2rr`, `title`) together
+/// with `title`, `NC_proc`, `sigma_MAD`, and RD-9/RD-12 axis diagnostics.
+pub fn read_bruker_pdata_2d_with_meta(pdata_dir: &Path) -> Result<BrukerPdata2DLoaded, String> {
+    let dir = resolve_bruker_pdata_dir(pdata_dir, "2rr");
+    let (spectrum, warnings) = read_bruker_pdata_2d_with_warnings(pdata_dir)?;
+    let title = read_bruker_pdata_title(&dir).or_else(|| read_bruker_pdata_title(pdata_dir));
+    let raw_title = resolve_bruker_title_path(&dir)
+        .or_else(|| resolve_bruker_title_path(pdata_dir))
+        .and_then(|p| fs::read(p).ok())
+        .and_then(|b| format_bruker_raw_title_bytes(&b));
+    let nc_proc = parse_bruker_nc_proc(&dir.join("procs"))
+        .or_else(|| parse_bruker_nc_proc(&dir.join("proc")));
+    let noise_mad = estimate_2d_noise_mad(&spectrum);
+    Ok(BrukerPdata2DLoaded {
+        spectrum,
+        title,
+        raw_title,
+        nc_proc,
+        noise_mad,
+        warnings,
+        resolved_pdata_dir: dir,
+    })
+}
+
 /// Write a Bruker TopSpin 2D processed directory (`procs`, `proc2s`, `2rr`) for round-trip testing and export.
 pub fn write_bruker_pdata_2d(pdata_dir: impl AsRef<Path>, spec: &Spectrum2D) -> Result<(), String> {
     let dir = pdata_dir.as_ref();
@@ -2963,6 +3160,92 @@ mod tests {
             );
         }
         assert!(check_spectrum3d_axis_ranges(&spec, Some("Hncaconh")).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bruker_pdata_title_nc_proc_mad_noise_and_with_meta() {
+        let dir = env::temp_dir().join(format!("nmr_bruker_meta_test_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let pdata = dir.join("pdata").join("1");
+        fs::create_dir_all(&pdata).unwrap();
+
+        // Missing title gracefully returns None
+        assert_eq!(read_bruker_pdata_title(&dir), None);
+
+        // Multi-line title normalized to single line with " | "
+        fs::write(
+            pdata.join("title"),
+            b"BT-TROSY 15N apo\r\n100 uM protein, pH 6.8\n\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_bruker_pdata_title(&pdata).as_deref(),
+            Some("BT-TROSY 15N apo | 100 uM protein, pH 6.8")
+        );
+        assert_eq!(
+            read_bruker_pdata_title(&dir).as_deref(),
+            Some("BT-TROSY 15N apo | 100 uM protein, pH 6.8")
+        );
+
+        let (nx, ny) = (32usize, 24usize);
+        let procs_txt = "##TITLE= test\n##$SI= 32\n##$XDIM= 32\n##$SW_p= 3000.0\n##$SF= 600.13\n##$OFFSET= 10.5\n##$AXNUC= <1H>\n##$BYTORDP= 0\n##$DTYPP= 0\n##$NC_proc= 2\n##END=\n";
+        let proc2s_txt = "##TITLE= test\n##$SI= 24\n##$XDIM= 24\n##$SW_p= 2000.0\n##$SF= 60.81\n##$OFFSET= 134.0\n##$AXNUC= <15N>\n##$BYTORDP= 0\n##$DTYPP= 0\n##$NC_proc= 2\n##END=\n";
+        fs::write(pdata.join("procs"), procs_txt).unwrap();
+        fs::write(pdata.join("proc2s"), proc2s_txt).unwrap();
+
+        assert_eq!(parse_bruker_nc_proc(&pdata.join("procs")), Some(2));
+        assert_eq!(parse_bruker_nc_proc(&dir), Some(2));
+
+        // Deterministic noise background + 1 strong signal peak
+        let mut rng_state: u64 = 123456789;
+        let mut next_u = || {
+            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng_state >> 33) as f64) / ((1u64 << 31) as f64)
+        };
+        let mut raw = Vec::with_capacity(nx * ny * 4);
+        for iy in 0..ny {
+            for ix in 0..nx {
+                // Box-Muller Gaussian(0, 10) in raw integer counts -> * 2^2 = sigma 40
+                let u1 = next_u().max(1e-9);
+                let u2 = next_u();
+                let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+                let mut val = (10.0 * z).round() as i32;
+                if ix == 16 && iy == 12 {
+                    val = 5000;
+                }
+                raw.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        fs::write(pdata.join("2rr"), raw).unwrap();
+
+        let loaded = read_bruker_pdata_2d_with_meta(&dir).expect("read_bruker_pdata_2d_with_meta");
+        assert_eq!(
+            loaded.title.as_deref(),
+            Some("BT-TROSY 15N apo | 100 uM protein, pH 6.8")
+        );
+        assert!(loaded
+            .raw_title
+            .as_deref()
+            .is_some_and(|r| r.contains('\n')));
+        assert_eq!(loaded.nc_proc, Some(2));
+        // Peak decoded with 2^2 = 4x scale
+        assert!((loaded.spectrum.get(16, 12) - 20_000.0).abs() < 1e-2);
+        // MAD noise ~ 40.0
+        assert!(
+            (loaded.noise_mad - 40.0).abs() < 6.0,
+            "expected MAD noise ~40, got {}",
+            loaded.noise_mad
+        );
+
+        let zero_spec = Spectrum2D {
+            name: "z".to_string(),
+            axis_x: AxisPpm::from_bounds("1H", 8, 10.0, 6.0, 600.0),
+            axis_y: AxisPpm::from_bounds("15N", 8, 130.0, 110.0, 60.8),
+            data: vec![0.0; 64],
+        };
+        assert_eq!(estimate_2d_noise_mad(&zero_spec), 0.0);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
