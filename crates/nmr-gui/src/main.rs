@@ -48,7 +48,7 @@ use nmr_core::fid::read_bruker_fid_2d_from_bytes;
 use nmr_core::fid::read_bruker_fid_3d_from_bytes;
 use nmr_core::fig_pdf::{
     default_publication_palette, render_multi_page_pdf, ContourViewBox, IsothermCurveSeries,
-    OverlayLayerPdf, OverlayPdfSpec, PeakAnnotation2D, PdfFigurePage, ResidueBarDatum,
+    OverlayLayerPdf, OverlayPdfSpec, PdfFigurePage, PeakAnnotation2D, ResidueBarDatum,
     SummaryFigurePdfSpec, ThresholdLineSpec, ZoomConditionLayer, ZoomGridPdfSpec, ZoomPanelSpec,
 };
 use nmr_core::idp_propensity::{PropensityConfig, PropensityReport};
@@ -118,15 +118,15 @@ use nmr_core::solver::{
     assign_from_matrices, pair_matrix, unary_matrix, AnnealConfig, AssignResult, Matrix2D,
     ScoreConfig, FORBID,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use nmr_core::spectrum::{
-    read_bruker_pdata_2d, read_bruker_pdata_3d, read_bruker_pdata_title, read_nmrpipe_2d,
-    read_nmrpipe_3d, read_ucsf_2d, read_ucsf_3d, resolve_bruker_pdata_dir,
-};
 use nmr_core::spectrum::{
     format_bruker_title_bytes, read_bruker_pdata_2d_from_bytes, read_bruker_pdata_3d_from_bytes,
     read_nmrpipe_2d_from_bytes, read_nmrpipe_3d_from_bytes, read_ucsf_2d_from_bytes,
     read_ucsf_3d_from_bytes, Spectrum2D, Spectrum3D,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use nmr_core::spectrum::{
+    read_bruker_pdata_2d, read_bruker_pdata_3d, read_bruker_pdata_title, read_nmrpipe_2d,
+    read_nmrpipe_3d, read_ucsf_2d, read_ucsf_3d, resolve_bruker_pdata_dir,
 };
 use nmr_core::spinsystems::{build_spin_systems, SpinSystem, Tolerances};
 use nmr_core::stereospec::{
@@ -5379,7 +5379,9 @@ impl NmrWorkbenchApp {
                 })
                 .unwrap_or_else(|| self.primary_2d_label.clone());
             let (def_pos, _) = contour_palette_for_theme(0, self.paper_white_canvas);
-            let pos_rgba = active_pg.and_then(|pg| pg.custom_pos_rgba).unwrap_or(def_pos);
+            let pos_rgba = active_pg
+                .and_then(|pg| pg.custom_pos_rgba)
+                .unwrap_or(def_pos);
             let parsed = parse_ligand_conc_um_from_title(&title)
                 .or_else(|| parse_ligand_conc_um_from_title(&self.primary_2d_label));
             let ligand_conc_um = parsed.map(|(l, _)| l).unwrap_or(0.0);
@@ -5486,7 +5488,9 @@ impl NmrWorkbenchApp {
             let recs = parse_sparky_peak_list_str(text)?;
             let peaks = sparky_records_to_assigned_peaks(&recs, false);
             if peaks.is_empty() {
-                return Err("No assigned backbone amide peaks found in pasted Sparky .list".to_string());
+                return Err(
+                    "No assigned backbone amide peaks found in pasted Sparky .list".to_string(),
+                );
             }
             return Ok(peaks);
         }
@@ -5617,7 +5621,10 @@ impl NmrWorkbenchApp {
             .map(|a| {
                 format!(
                     " | align ({:+.4}, {:+.3}) ppm ({}/{})",
-                    a.delta_h_ppm, a.delta_n_ppm, a.matched_count, a.entries.len()
+                    a.delta_h_ppm,
+                    a.delta_n_ppm,
+                    a.matched_count,
+                    a.entries.len()
                 )
             })
             .unwrap_or_default();
@@ -5760,8 +5767,12 @@ impl NmrWorkbenchApp {
                     .and_then(|sr| sr.scale_factors.get(i).copied())
                     .unwrap_or(1.0)
                     .max(1e-6);
-                let mut l =
-                    OverlayLayerPdf::new(item.spec, item.title.as_str(), item.base / scale_factor, i);
+                let mut l = OverlayLayerPdf::new(
+                    item.spec,
+                    item.title.as_str(),
+                    item.base / scale_factor,
+                    i,
+                );
                 l.pos_color = item.pos;
                 l.neg_color = item.neg;
                 l.level_factor = item.factor;
@@ -5825,7 +5836,8 @@ impl NmrWorkbenchApp {
                         .iter()
                         .enumerate()
                         .map(|(i, item)| {
-                            let scale_factor = sr.scale_factors.get(i).copied().unwrap_or(1.0).max(1e-6);
+                            let scale_factor =
+                                sr.scale_factors.get(i).copied().unwrap_or(1.0).max(1e-6);
                             let mut zl = ZoomConditionLayer::new(
                                 item.spec,
                                 item.title.as_str(),
@@ -5852,38 +5864,39 @@ impl NmrWorkbenchApp {
             }
         }
 
-        let residue_bars: Vec<ResidueBarDatum> = if let Some(ref sr) = self.dynamics_panel.csp_series_result {
-            sr.residues
-                .iter()
-                .map(|r| ResidueBarDatum {
-                    seq_id: r.seq_id,
-                    label: format!("{}{}", r.res_name, r.seq_id),
-                    csp_ppm: r.effective_csp_ppm,
-                    retention_pct: r.apo_retention_last.map(|v| v * 100.0),
-                    low_snr: r.low_snr,
-                    highlighted: r.significant_binding_site,
-                })
-                .collect()
-        } else {
-            let t2 = self
-                .dynamics_panel
-                .csp_threshold
-                .as_ref()
-                .map(|t| t.threshold_2sigma_ppm)
-                .unwrap_or(f64::INFINITY);
-            self.dynamics_panel
-                .csp_trajectories
-                .iter()
-                .map(|t| ResidueBarDatum {
-                    seq_id: t.seq_id,
-                    label: format!("{}{}", t.res_name, t.seq_id),
-                    csp_ppm: t.max_observed_csp_ppm,
-                    retention_pct: None,
-                    low_snr: false,
-                    highlighted: t.max_observed_csp_ppm >= t2,
-                })
-                .collect()
-        };
+        let residue_bars: Vec<ResidueBarDatum> =
+            if let Some(ref sr) = self.dynamics_panel.csp_series_result {
+                sr.residues
+                    .iter()
+                    .map(|r| ResidueBarDatum {
+                        seq_id: r.seq_id,
+                        label: format!("{}{}", r.res_name, r.seq_id),
+                        csp_ppm: r.effective_csp_ppm,
+                        retention_pct: r.apo_retention_last.map(|v| v * 100.0),
+                        low_snr: r.low_snr,
+                        highlighted: r.significant_binding_site,
+                    })
+                    .collect()
+            } else {
+                let t2 = self
+                    .dynamics_panel
+                    .csp_threshold
+                    .as_ref()
+                    .map(|t| t.threshold_2sigma_ppm)
+                    .unwrap_or(f64::INFINITY);
+                self.dynamics_panel
+                    .csp_trajectories
+                    .iter()
+                    .map(|t| ResidueBarDatum {
+                        seq_id: t.seq_id,
+                        label: format!("{}{}", t.res_name, t.seq_id),
+                        csp_ppm: t.max_observed_csp_ppm,
+                        retention_pct: None,
+                        low_snr: false,
+                        highlighted: t.max_observed_csp_ppm >= t2,
+                    })
+                    .collect()
+            };
 
         if !residue_bars.is_empty() {
             let max_csp = residue_bars
@@ -5973,7 +5986,12 @@ impl NmrWorkbenchApp {
                             .unwrap_or(0.0)
                             .total_cmp(&a.apo_depletion_max.unwrap_or(0.0))
                     });
-                    let p_nom = sr.protein_concs_um.first().copied().unwrap_or(100.0).max(0.1);
+                    let p_nom = sr
+                        .protein_concs_um
+                        .first()
+                        .copied()
+                        .unwrap_or(100.0)
+                        .max(0.1);
                     for (idx, r) in dep.into_iter().take(6).enumerate() {
                         let pts: Vec<[f64; 2]> = sr
                             .ligand_concs_um
@@ -6090,9 +6108,9 @@ impl NmrWorkbenchApp {
                                 CspAlphaMetricUi::Williamson => CspAlphaMode::Williamson,
                                 CspAlphaMetricUi::Uniform010 => CspAlphaMode::UniformAlphaN(0.10),
                                 CspAlphaMetricUi::Garrett => CspAlphaMode::UniformAlphaN(0.20),
-                                CspAlphaMetricUi::Custom => {
-                                    CspAlphaMode::UniformAlphaN(self.dynamics_panel.csp_custom_alpha_n)
-                                }
+                                CspAlphaMetricUi::Custom => CspAlphaMode::UniformAlphaN(
+                                    self.dynamics_panel.csp_custom_alpha_n,
+                                ),
                             };
                             let exchange_mode = match self.dynamics_panel.csp_exchange_mode {
                                 CspExchangeModeUi::Auto => ExchangeMode::Auto,
@@ -6103,12 +6121,16 @@ impl NmrWorkbenchApp {
                                 alpha_mode,
                                 exchange_mode,
                                 align_to_apo_spectrum: true,
-                                normalize_folded_core: self.dynamics_panel.csp_normalize_folded_core,
+                                normalize_folded_core: self
+                                    .dynamics_panel
+                                    .csp_normalize_folded_core,
                                 ..LigandSeriesConfig::default()
                             };
                             match analyze_2d_ligand_series(&apo_peaks, &conditions, &cfg) {
                                 Ok(res) => {
-                                    if let Some(proj) = self.apply_ligand_series_result_to_panel(res) {
+                                    if let Some(proj) =
+                                        self.apply_ligand_series_result_to_panel(res)
+                                    {
                                         if out.overlay_projection.is_none() {
                                             out.overlay_projection = Some(proj);
                                         }
@@ -8919,7 +8941,11 @@ impl NmrWorkbenchApp {
                         .enumerate()
                         .filter_map(|(pos, r_opt)| {
                             r_opt.as_ref().map(|r| {
-                                (pos, r.matched_count, r.matched_count.saturating_sub(r.rescued_count))
+                                (
+                                    pos,
+                                    r.matched_count,
+                                    r.matched_count.saturating_sub(r.rescued_count),
+                                )
                             })
                         })
                         .max_by_key(|&(_, m, direct)| (m, direct))
@@ -8936,7 +8962,11 @@ impl NmrWorkbenchApp {
                 .clone()
                 .filter(|r| r.matched_count >= min_match);
             (
-                Some(self.workbook.pages_2d[compat_indices[chosen_pos]].spec.clone()),
+                Some(
+                    self.workbook.pages_2d[compat_indices[chosen_pos]]
+                        .spec
+                        .clone(),
+                ),
                 apo_rep,
             )
         } else if self.workbook.pages_2d.is_empty()
@@ -8964,75 +8994,74 @@ impl NmrWorkbenchApp {
             .unwrap_or((0.0, 0.0));
         let apo_matched_count = apo_rep_opt.as_ref().map(|r| r.matched_count).unwrap_or(0);
 
-        let build_peaks_and_labels =
-            |spec_opt: Option<&Spectrum2D>,
-             page_rep_opt: Option<&nmr_core::csp::Alignment2DReport>|
-             -> (Vec<Peak>, BTreeMap<(i64, i64), String>) {
-                let page_well_matched = page_rep_opt.is_some_and(|pr| {
-                    pr.matched_count >= min_match
-                        && pr.matched_count * 2 >= apo_matched_count.max(min_match)
-                });
-                let mut pks = Vec::with_capacity(recs.len());
-                let mut lbls = BTreeMap::new();
-                for (idx, rec) in recs.iter().enumerate() {
-                    let apo_entry = apo_rep_opt
-                        .as_ref()
-                        .and_then(|r| r.entries.get(idx))
-                        .filter(|e| e.matched);
-                    let page_entry = page_rep_opt
-                        .filter(|_| page_well_matched)
-                        .and_then(|r| r.entries.get(idx))
-                        .filter(|e| e.matched);
+        let build_peaks_and_labels = |spec_opt: Option<&Spectrum2D>,
+                                      page_rep_opt: Option<&nmr_core::csp::Alignment2DReport>|
+         -> (Vec<Peak>, BTreeMap<(i64, i64), String>) {
+            let page_well_matched = page_rep_opt.is_some_and(|pr| {
+                pr.matched_count >= min_match
+                    && pr.matched_count * 2 >= apo_matched_count.max(min_match)
+            });
+            let mut pks = Vec::with_capacity(recs.len());
+            let mut lbls = BTreeMap::new();
+            for (idx, rec) in recs.iter().enumerate() {
+                let apo_entry = apo_rep_opt
+                    .as_ref()
+                    .and_then(|r| r.entries.get(idx))
+                    .filter(|e| e.matched);
+                let page_entry = page_rep_opt
+                    .filter(|_| page_well_matched)
+                    .and_then(|r| r.entries.get(idx))
+                    .filter(|e| e.matched);
 
-                    let (mut h, mut n) = if let Some(pe) = page_entry {
-                        (pe.aligned_h_ppm, pe.aligned_n_ppm)
-                    } else if let Some(ae) = apo_entry {
-                        (ae.aligned_h_ppm, ae.aligned_n_ppm)
-                    } else {
-                        (rec.h_ppm + dh, rec.n_ppm + dn)
-                    };
+                let (mut h, mut n) = if let Some(pe) = page_entry {
+                    (pe.aligned_h_ppm, pe.aligned_n_ppm)
+                } else if let Some(ae) = apo_entry {
+                    (ae.aligned_h_ppm, ae.aligned_n_ppm)
+                } else {
+                    (rec.h_ppm + dh, rec.n_ppm + dn)
+                };
 
-                    // On strongly attenuated titration planes (<50% matched), tighten surviving peaks cleanly
-                    if !page_well_matched {
-                        if let Some(sp) = spec_opt {
-                            let base_val = Self::sample_2d_bilinear(sp, h, n);
-                            if base_val > 0.0 {
-                                let (sh, sn, samp, _) = Self::snap_2d_extremum_on_spec(
-                                    sp,
-                                    h,
-                                    n,
-                                    (sp.axis_x.step_ppm.abs() * 4.0).max(0.015),
-                                    (sp.axis_y.step_ppm.abs() * 4.0).max(0.10),
-                                    false,
-                                );
-                                if samp >= base_val * 0.95 {
-                                    h = sh;
-                                    n = sn;
-                                }
+                // On strongly attenuated titration planes (<50% matched), tighten surviving peaks cleanly
+                if !page_well_matched {
+                    if let Some(sp) = spec_opt {
+                        let base_val = Self::sample_2d_bilinear(sp, h, n);
+                        if base_val > 0.0 {
+                            let (sh, sn, samp, _) = Self::snap_2d_extremum_on_spec(
+                                sp,
+                                h,
+                                n,
+                                (sp.axis_x.step_ppm.abs() * 4.0).max(0.015),
+                                (sp.axis_y.step_ppm.abs() * 4.0).max(0.10),
+                                false,
+                            );
+                            if samp >= base_val * 0.95 {
+                                h = sh;
+                                n = sn;
                             }
                         }
                     }
-
-                    let amp = spec_opt
-                        .map(|sp| Self::sample_2d_bilinear(sp, h, n))
-                        .or(rec.data_height)
-                        .or(rec.volume)
-                        .unwrap_or(1.0);
-                    let sign = if amp < 0.0 { -1 } else { 1 };
-                    pks.push(Peak {
-                        exp: "HSQC".to_string(),
-                        h,
-                        n,
-                        c: None,
-                        h2: None,
-                        sign,
-                        height: Some(amp),
-                        volume: rec.volume.or(Some(amp)),
-                    });
-                    lbls.insert(peak_label_key_2d(h, n), Self::format_sparky_2d_label(rec));
                 }
-                (pks, lbls)
-            };
+
+                let amp = spec_opt
+                    .map(|sp| Self::sample_2d_bilinear(sp, h, n))
+                    .or(rec.data_height)
+                    .or(rec.volume)
+                    .unwrap_or(1.0);
+                let sign = if amp < 0.0 { -1 } else { 1 };
+                pks.push(Peak {
+                    exp: "HSQC".to_string(),
+                    h,
+                    n,
+                    c: None,
+                    h2: None,
+                    sign,
+                    height: Some(amp),
+                    volume: rec.volume.or(Some(amp)),
+                });
+                lbls.insert(peak_label_key_2d(h, n), Self::format_sparky_2d_label(rec));
+            }
+            (pks, lbls)
+        };
 
         if !compat_indices.is_empty() {
             let _ = apo_compat_pos;
@@ -9052,8 +9081,7 @@ impl NmrWorkbenchApp {
                 self.workbook.two_d.selected_peak_idx = None;
             }
         } else if let Some(ref ref_sp) = apo_spec_opt {
-            let (pks_2d, lbls_2d) =
-                build_peaks_and_labels(Some(ref_sp), apo_rep_opt.as_ref());
+            let (pks_2d, lbls_2d) = build_peaks_and_labels(Some(ref_sp), apo_rep_opt.as_ref());
             self.peaks.retain(|p| p.c.is_some());
             self.peaks.extend(pks_2d);
             self.peak_2d_labels = lbls_2d;
@@ -9651,7 +9679,12 @@ impl NmrWorkbenchApp {
         let nx = spec.nx();
         let ny = spec.ny();
         if nx < 3 || ny < 3 || spec.data.len() < nx * ny {
-            return (f2_ppm, f1_ppm, Self::sample_2d_bilinear(spec, f2_ppm, f1_ppm), 1);
+            return (
+                f2_ppm,
+                f1_ppm,
+                Self::sample_2d_bilinear(spec, f2_ppm, f1_ppm),
+                1,
+            );
         }
         let cx = spec
             .axis_x
@@ -9724,14 +9757,7 @@ impl NmrWorkbenchApp {
             return (f2_ppm, f1_ppm, 100.0, 1);
         }
         if let Some((rx_ppm, ry_ppm)) = snap_radius_ppm {
-            Self::snap_2d_extremum_on_spec(
-                spec,
-                f2_ppm,
-                f1_ppm,
-                rx_ppm,
-                ry_ppm,
-                self.show_negative,
-            )
+            Self::snap_2d_extremum_on_spec(spec, f2_ppm, f1_ppm, rx_ppm, ry_ppm, self.show_negative)
         } else {
             let amp = Self::sample_2d_bilinear(spec, f2_ppm, f1_ppm);
             let sign = if amp < 0.0 && self.show_negative {
@@ -11134,7 +11160,8 @@ impl NmrWorkbenchApp {
                             continue;
                         }
                     };
-                    let effective_path = resolved_opt.clone().unwrap_or_else(|| raw_p.to_path_buf());
+                    let effective_path =
+                        resolved_opt.clone().unwrap_or_else(|| raw_p.to_path_buf());
                     let eff_str = effective_path.display().to_string();
                     let low = eff_str.to_ascii_lowercase();
                     let is_struct = low.ends_with(".pdb")
@@ -11144,8 +11171,9 @@ impl NmrWorkbenchApp {
                     let is_sparky_list = low.ends_with(".list");
                     if is_struct {
                         let loaded_txt = if resolved_opt.is_some() || effective_path.is_file() {
-                            std::fs::read_to_string(&effective_path)
-                                .map_err(|e| format!("failed to read '{}': {e}", effective_path.display()))
+                            std::fs::read_to_string(&effective_path).map_err(|e| {
+                                format!("failed to read '{}': {e}", effective_path.display())
+                            })
                         } else {
                             df.bytes().and_then(|b| {
                                 String::from_utf8(b).map_err(|e| format!("UTF-8 error: {e}"))
@@ -11157,8 +11185,9 @@ impl NmrWorkbenchApp {
                         }
                     } else if is_sparky_list {
                         let loaded_txt = if resolved_opt.is_some() || effective_path.is_file() {
-                            std::fs::read_to_string(&effective_path)
-                                .map_err(|e| format!("failed to read '{}': {e}", effective_path.display()))
+                            std::fs::read_to_string(&effective_path).map_err(|e| {
+                                format!("failed to read '{}': {e}", effective_path.display())
+                            })
                         } else {
                             df.bytes().and_then(|b| {
                                 String::from_utf8(b).map_err(|e| format!("UTF-8 error: {e}"))
@@ -13543,8 +13572,12 @@ impl NmrWorkbenchApp {
                 let (def_pos, def_neg) = contour_palette_for_theme(0, self.paper_white_canvas);
                 let active_pg = self.workbook.pages_2d.get(self.workbook.active_2d_idx);
                 base_layer.page_id = active_pg.map(|pg| pg.id);
-                base_layer.pos_rgba = active_pg.and_then(|pg| pg.custom_pos_rgba).unwrap_or(def_pos);
-                base_layer.neg_rgba = active_pg.and_then(|pg| pg.custom_neg_rgba).unwrap_or(def_neg);
+                base_layer.pos_rgba = active_pg
+                    .and_then(|pg| pg.custom_pos_rgba)
+                    .unwrap_or(def_pos);
+                base_layer.neg_rgba = active_pg
+                    .and_then(|pg| pg.custom_neg_rgba)
+                    .unwrap_or(def_neg);
                 base_layer.custom_color = active_pg
                     .is_some_and(|pg| pg.custom_pos_rgba.is_some() || pg.custom_neg_rgba.is_some());
                 base_layer.level_factor = self.contour_factor;
@@ -13558,7 +13591,8 @@ impl NmrWorkbenchApp {
             if ov.visible {
                 let mut layer = ov.clone();
                 if !ov.custom_color {
-                    let (pos_c, neg_c) = contour_palette_for_theme(idx + 1, self.paper_white_canvas);
+                    let (pos_c, neg_c) =
+                        contour_palette_for_theme(idx + 1, self.paper_white_canvas);
                     layer.pos_rgba = [pos_c[0], pos_c[1], pos_c[2], ov.pos_rgba[3]];
                     layer.neg_rgba = [neg_c[0], neg_c[1], neg_c[2], ov.neg_rgba[3]];
                 }
@@ -20801,8 +20835,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
                         ui.label("No DOSY diffusion dataset loaded.");
                         if ui.button("Load Demo DOSY Mixture").clicked() {
                             self.dosy_panel = DosyPanelState::with_synthetic_demo();
-                            self.status_msg =
-                                "Loaded synthetic 3-species DOSY mixture".to_string();
+                            self.status_msg = "Loaded synthetic 3-species DOSY mixture".to_string();
                         }
                     });
                 });
@@ -29652,13 +29685,8 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         );
 
         let mut app = super::NmrWorkbenchApp::default();
-        app.workbook.add_2d_page_with_title(
-            "Exp3_apo",
-            apo,
-            false,
-            false,
-            Some("15N PNT apo"),
-        );
+        app.workbook
+            .add_2d_page_with_title("Exp3_apo", apo, false, false, Some("15N PNT apo"));
         app.workbook.add_2d_page_with_title(
             "Exp6_3002",
             holo,
@@ -29677,10 +29705,8 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         app.dynamics_panel.csp_sparky_list_text =
             "Assignment w1 w2\nA1N-HN 114.0 8.60\nG2N-HN 118.0 7.80\nL3N-HN 122.0 7.20\n"
                 .to_string();
-        app.dynamics_panel.csp_alpha_mode =
-            nmr_gui::dynamics_panel::CspAlphaMetricUi::Uniform010;
-        app.dynamics_panel.csp_exchange_mode =
-            nmr_gui::dynamics_panel::CspExchangeModeUi::Slow;
+        app.dynamics_panel.csp_alpha_mode = nmr_gui::dynamics_panel::CspAlphaMetricUi::Uniform010;
+        app.dynamics_panel.csp_exchange_mode = nmr_gui::dynamics_panel::CspExchangeModeUi::Slow;
         app.dynamics_panel.pending_run_2d_csp_series = true;
         app.apply_dynamics_panel_output(nmr_gui::dynamics_panel::DynamicsStudioOutput::default());
 
@@ -29694,10 +29720,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         assert!(g2.apo_retention_last.unwrap() < 0.25);
         assert!(g2.effective_csp_ppm > 0.15);
 
-        let tmp = std::env::temp_dir().join(format!(
-            "ferric_gui_csp_pdf_{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("ferric_gui_csp_pdf_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         app.export_prefix = tmp.join("gui_csp").to_string_lossy().into_owned();
         app.dynamics_panel.pending_export_vector_pdf = true;
@@ -29718,10 +29741,8 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         assert!(app.dynamics_panel.csp_sparky_list_text.contains("A29N-HN"));
         assert!(app.status_msg.contains("Loaded Sparky .list"));
 
-        let tmp = std::env::temp_dir().join(format!(
-            "ferric_gui_drop_fileloc_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("ferric_gui_drop_fileloc_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         let list_path = tmp.join("real_peaks.list");
         std::fs::write(&list_path, sparky_txt).unwrap();
@@ -29867,16 +29888,34 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
 
         let e5_pk = pks_2d
             .iter()
-            .find(|p| app.peak_2d_labels.get(&super::peak_label_key_2d(p.h, p.n)).map(String::as_str) == Some("E5"))
+            .find(|p| {
+                app.peak_2d_labels
+                    .get(&super::peak_label_key_2d(p.h, p.n))
+                    .map(String::as_str)
+                    == Some("E5")
+            })
             .expect("E5 peak label on 2D");
         assert!((e5_pk.h - 8.231).abs() < 0.005, "aligned H={}", e5_pk.h);
         assert!((e5_pk.n - 122.687).abs() < 0.03, "aligned N={}", e5_pk.n);
         let i83_pk = pks_2d
             .iter()
-            .find(|p| app.peak_2d_labels.get(&super::peak_label_key_2d(p.h, p.n)).map(String::as_str) == Some("I83"))
+            .find(|p| {
+                app.peak_2d_labels
+                    .get(&super::peak_label_key_2d(p.h, p.n))
+                    .map(String::as_str)
+                    == Some("I83")
+            })
             .expect("I83 peak label on 2D");
-        assert!((i83_pk.h - 6.912).abs() < 0.003, "snapped I83 H={}", i83_pk.h);
-        assert!((i83_pk.n - 121.198).abs() < 0.02, "snapped I83 N={}", i83_pk.n);
+        assert!(
+            (i83_pk.h - 6.912).abs() < 0.003,
+            "snapped I83 H={}",
+            i83_pk.h
+        );
+        assert!(
+            (i83_pk.n - 121.198).abs() < 0.02,
+            "snapped I83 N={}",
+            i83_pk.n
+        );
         assert!(
             app.peak_2d_labels.values().any(|v| v == "W30NE1"),
             "sidechain label mapped: {:?}",
@@ -29885,7 +29924,10 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
 
         // Toggle Peak Labels (pl) off -> non-selected custom labels hide on render
         let ctx = eframe::egui::Context::default();
-        let vp = eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1280.0, 800.0));
+        let vp = eframe::egui::Rect::from_min_size(
+            eframe::egui::Pos2::ZERO,
+            eframe::egui::vec2(1280.0, 800.0),
+        );
         app.show_peak_labels = false;
         let mut out_hidden = ctx.run_ui(
             eframe::egui::RawInput {
@@ -29899,11 +29941,17 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         out_hidden.textures_delta.clear();
         let audit_hidden = nmr_gui::workbench_mode::audit_text_layout(&out_hidden.shapes, vp);
         assert!(
-            !audit_hidden.texts.iter().any(|t| t.text == "E5" || t.text == "W30NE1"),
+            !audit_hidden
+                .texts
+                .iter()
+                .any(|t| t.text == "E5" || t.text == "W30NE1"),
             "toggling Peak Labels off must hide Sparky labels cleanly"
         );
         assert!(
-            audit_hidden.texts.iter().any(|t| t.text.contains("Peaks (4) (lt)")),
+            audit_hidden
+                .texts
+                .iter()
+                .any(|t| t.text.contains("Peaks (4) (lt)")),
             "2D canvas HUD must expose Peaks (4) (lt) pill"
         );
     }

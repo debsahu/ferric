@@ -4386,7 +4386,9 @@ mod tests {
             wb.pages_2d[idx1].experiment_title.as_deref(),
             Some("Ubq + 50 uM Ligand · 298 K")
         );
-        assert!(wb.pages_2d[idx1].subtitle.contains("Ubq + 50 uM Ligand · 298 K"));
+        assert!(wb.pages_2d[idx1]
+            .subtitle
+            .contains("Ubq + 50 uM Ligand · 298 K"));
 
         let custom_pos = [0.91, 0.12, 0.34, 1.0];
         let custom_neg = [0.11, 0.77, 0.88, 0.9];

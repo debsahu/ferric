@@ -478,7 +478,12 @@ pub enum CspAlphaMetricUi {
 }
 
 impl CspAlphaMetricUi {
-    pub const ALL: [Self; 4] = [Self::Williamson, Self::Uniform010, Self::Garrett, Self::Custom];
+    pub const ALL: [Self; 4] = [
+        Self::Williamson,
+        Self::Uniform010,
+        Self::Garrett,
+        Self::Custom,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -498,7 +503,11 @@ impl CspAlphaMetricUi {
                         u == "GLY" || u == "G"
                     })
                     .unwrap_or(false);
-                if is_gly { 0.20 } else { 0.14 }
+                if is_gly {
+                    0.20
+                } else {
+                    0.14
+                }
             }
             Self::Uniform010 => 0.10,
             Self::Garrett => 0.20,
@@ -532,12 +541,13 @@ impl CspExchangeModeUi {
 /// title or layer label, handling `apo`, `µM`/`uM`, `mM`, `nM`, and `[L]=...` tokens (`T28.4`).
 pub fn parse_ligand_conc_um_from_title(title: &str) -> Option<(f64, Option<f64>)> {
     let lower = title.to_ascii_lowercase();
-    if lower.split(|c: char| !c.is_alphanumeric()).any(|w| w == "apo") {
+    if lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w == "apo")
+    {
         return Some((0.0, None));
     }
-    let clean = lower
-        .replace(['=', ',', ';'], " ")
-        .replace(['µ', 'μ'], "u");
+    let clean = lower.replace(['=', ',', ';'], " ").replace(['µ', 'μ'], "u");
     let tokens: Vec<&str> = clean.split_whitespace().collect();
     let mut ligand_um: Option<f64> = None;
     let mut protein_um: Option<f64> = None;
@@ -582,7 +592,10 @@ pub fn parse_ligand_conc_um_from_title(title: &str) -> Option<(f64, Option<f64>)
         let nxt = tokens.get(i + 1).copied();
         if let Some((um, consumed_next)) = parse_unit_token(tok, nxt) {
             let ctx_prev = if i > 0 { tokens[i - 1] } else { "" };
-            let ctx_next = tokens.get(i + 1 + usize::from(consumed_next)).copied().unwrap_or("");
+            let ctx_next = tokens
+                .get(i + 1 + usize::from(consumed_next))
+                .copied()
+                .unwrap_or("");
             let is_protein = ctx_prev.contains("prot")
                 || ctx_prev == "p"
                 || ctx_prev == "[p]"
@@ -2191,7 +2204,12 @@ impl DynamicsStudioPanel {
                     .max(1e-3);
                 (self.csp_colormap, self.csp_putty_enabled, cap, dm)
             } else {
-                (self.overlay_colormap, self.putty_enabled, None, max_val.max(1e-3))
+                (
+                    self.overlay_colormap,
+                    self.putty_enabled,
+                    None,
+                    max_val.max(1e-3),
+                )
             };
 
         Some(QuantitativeOverlayProjection {
@@ -3269,11 +3287,7 @@ impl DynamicsStudioPanel {
         }
     }
 
-    fn render_csp_2d_bridge_panel(
-        &mut self,
-        ui: &mut egui::Ui,
-        output: &mut DynamicsStudioOutput,
-    ) {
+    fn render_csp_2d_bridge_panel(&mut self, ui: &mut egui::Ui, output: &mut DynamicsStudioOutput) {
         let open_default = !self.overlaid_2d_series.is_empty();
         egui::CollapsingHeader::new(
             egui::RichText::new("Overlaid 2D Titration Series -> Ligand CSP Bridge").size(12.5),
@@ -3432,17 +3446,16 @@ impl DynamicsStudioPanel {
                                 (g.clamp(0.0, 1.0) * 255.0) as u8,
                                 (b.clamp(0.0, 1.0) * 255.0) as u8,
                             );
-                            let (sw_rect, _) =
-                                ui.allocate_exact_size(egui::vec2(16.0, 12.0), egui::Sense::hover());
+                            let (sw_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(16.0, 12.0), egui::Sense::hover());
                             ui.painter().rect_filled(sw_rect, 2.0, swatch);
 
-                            let title_lbl = if cond.title.trim().is_empty()
-                                || cond.title == cond.label
-                            {
-                                cond.label.clone()
-                            } else {
-                                format!("{} — {}", cond.label, cond.title)
-                            };
+                            let title_lbl =
+                                if cond.title.trim().is_empty() || cond.title == cond.label {
+                                    cond.label.clone()
+                                } else {
+                                    format!("{} — {}", cond.label, cond.title)
+                                };
                             ui.label(egui::RichText::new(title_lbl).size(11.5));
                             ui.add(
                                 egui::DragValue::new(&mut cond.ligand_conc_um)
@@ -3499,7 +3512,10 @@ impl DynamicsStudioPanel {
                 .map(|a| {
                     format!(
                         " | Align: ({:+.4}, {:+.3}) ppm ({}/{})",
-                        a.delta_h_ppm, a.delta_n_ppm, a.matched_count, a.entries.len()
+                        a.delta_h_ppm,
+                        a.delta_n_ppm,
+                        a.matched_count,
+                        a.entries.len()
                     )
                 })
                 .unwrap_or_default();
@@ -3651,11 +3667,17 @@ impl DynamicsStudioPanel {
                         .map(|&(l, _, _)| l)
                         .fold(0.0f64, f64::max)
                         .max(10.0);
-                    let dp_nom = sr.protein_concs_um.first().copied().unwrap_or(100.0).max(0.1);
+                    let dp_nom = sr
+                        .protein_concs_um
+                        .first()
+                        .copied()
+                        .unwrap_or(100.0)
+                        .max(0.1);
                     let mut depl_curves = Vec::new();
                     let title = if let Some(ref dfit) = sr.apo_depletion_kd_fit {
-                        let q_poly =
-                            build_tight_binding_isotherm_curve(dp_nom, dfit.kd_um, 1.0, dl_max, 100);
+                        let q_poly = build_tight_binding_isotherm_curve(
+                            dp_nom, dfit.kd_um, 1.0, dl_max, 100,
+                        );
                         depl_curves.push((q_poly, egui::Color32::from_rgb(245, 158, 11), false));
                         format!(
                             "Slow-Exchange Apo Depletion — {}{} (Global Kd = {:.2} ± {:.2} µM)",
@@ -3664,9 +3686,18 @@ impl DynamicsStudioPanel {
                     } else {
                         let ret_pct = entry
                             .apo_retention_last
-                            .map(|v| format!(" (I/I0 = {:.1}%, CSP = {:.3} ppm)", v * 100.0, entry.effective_csp_ppm))
+                            .map(|v| {
+                                format!(
+                                    " (I/I0 = {:.1}%, CSP = {:.3} ppm)",
+                                    v * 100.0,
+                                    entry.effective_csp_ppm
+                                )
+                            })
                             .unwrap_or_default();
-                        format!("Slow-Exchange Apo Depletion — {}{}{}", entry.res_name, target_sid, ret_pct)
+                        format!(
+                            "Slow-Exchange Apo Depletion — {}{}{}",
+                            entry.res_name, target_sid, ret_pct
+                        )
                     };
                     let curve_rect = draw_xy_curve_canvas(
                         ui,
@@ -5332,7 +5363,10 @@ mod tests {
 
     #[test]
     fn test_t28_4_title_conc_parser_and_overlaid_2d_bridge_defaults() {
-        assert_eq!(parse_ligand_conc_um_from_title("HSQC apo reference"), Some((0.0, None)));
+        assert_eq!(
+            parse_ligand_conc_um_from_title("HSQC apo reference"),
+            Some((0.0, None))
+        );
         assert_eq!(
             parse_ligand_conc_um_from_title("15N HSQC + 150 uM ligand, 100 uM protein"),
             Some((150.0, Some(100.0)))

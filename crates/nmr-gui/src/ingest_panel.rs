@@ -2598,7 +2598,8 @@ mod fileloc_unit_tests {
         .unwrap();
         let res = resolve_macos_fileloc_path(&fileloc).expect("fileloc lookup");
         assert_eq!(res.as_deref(), Some(target.as_path()));
-        let out = load_native_path_1d_or_workspace(&fileloc).expect("loads Sparky list via fileloc");
+        let out =
+            load_native_path_1d_or_workspace(&fileloc).expect("loads Sparky list via fileloc");
         assert!(matches!(out, IngestDropOutcome::TextTable { .. }));
         std::fs::remove_file(&target).unwrap();
         assert!(resolve_macos_fileloc_path(&fileloc).is_err());

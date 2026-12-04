@@ -1167,9 +1167,7 @@ fn parse_seq_and_atom_suffix(rest: &str) -> Option<(i32, String)> {
 
 type ParsedSparkyAssignment = (String, i32, String, String, bool);
 
-fn parse_sparky_assignment_token(
-    raw_tok: &str,
-) -> Option<Result<ParsedSparkyAssignment, String>> {
+fn parse_sparky_assignment_token(raw_tok: &str) -> Option<Result<ParsedSparkyAssignment, String>> {
     let tok = raw_tok.trim();
     if tok.is_empty()
         || tok.contains('?')
@@ -1236,8 +1234,7 @@ fn parse_sparky_assignment_token(
     } else {
         (a1_up, a2_up)
     };
-    let is_backbone_amide =
-        atom_n == "N" && (atom_h == "H" || atom_h == "HN" || atom_h == "H1");
+    let is_backbone_amide = atom_n == "N" && (atom_h == "H" || atom_h == "HN" || atom_h == "H1");
     Some(Ok((
         res_name.to_string(),
         seq_id,
@@ -1310,12 +1307,20 @@ pub fn parse_sparky_peak_list_str(text: &str) -> Result<Vec<SparkyPeakRecord>, S
             }
         };
 
-        let w1: f64 = toks[1]
-            .parse()
-            .map_err(|e| format!("Sparky .list line {}: invalid w1 {:?}: {e}", line_idx + 1, toks[1]))?;
-        let w2: f64 = toks[2]
-            .parse()
-            .map_err(|e| format!("Sparky .list line {}: invalid w2 {:?}: {e}", line_idx + 1, toks[2]))?;
+        let w1: f64 = toks[1].parse().map_err(|e| {
+            format!(
+                "Sparky .list line {}: invalid w1 {:?}: {e}",
+                line_idx + 1,
+                toks[1]
+            )
+        })?;
+        let w2: f64 = toks[2].parse().map_err(|e| {
+            format!(
+                "Sparky .list line {}: invalid w2 {:?}: {e}",
+                line_idx + 1,
+                toks[2]
+            )
+        })?;
         if !w1.is_finite() || !w2.is_finite() {
             return Err(format!(
                 "Sparky .list line {}: non-finite chemical shifts ({w1}, {w2})",
@@ -1323,8 +1328,14 @@ pub fn parse_sparky_peak_list_str(text: &str) -> Result<Vec<SparkyPeakRecord>, S
             ));
         }
 
-        let col3 = toks.get(3).and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite());
-        let col4 = toks.get(4).and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite());
+        let col3 = toks
+            .get(3)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite());
+        let col4 = toks
+            .get(4)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite());
 
         rows.push(RawSparkyRow {
             assignment: toks[0].to_string(),
@@ -1709,7 +1720,9 @@ pub fn align_peak_list_to_2d_spectrum(
     config: &Alignment2DConfig,
 ) -> Result<Alignment2DReport, String> {
     if ref_peaks.is_empty() {
-        return Err("align_peak_list_to_2d_spectrum requires at least one reference peak".to_string());
+        return Err(
+            "align_peak_list_to_2d_spectrum requires at least one reference peak".to_string(),
+        );
     }
 
     let (sigma_mad, obs_peaks) = extract_2d_local_maxima(spec, config.min_peak_snr, true);
@@ -1762,10 +1775,10 @@ pub fn align_peak_list_to_2d_spectrum(
 
     let step_h = config.coarse_step_h_ppm.max(1e-4);
     let step_n = config.coarse_step_n_ppm.max(1e-3);
-    let nh_steps = (((config.delta_h_max_ppm - config.delta_h_min_ppm) / step_h).round() as usize)
-        .max(1);
-    let nn_steps = (((config.delta_n_max_ppm - config.delta_n_min_ppm) / step_n).round() as usize)
-        .max(1);
+    let nh_steps =
+        (((config.delta_h_max_ppm - config.delta_h_min_ppm) / step_h).round() as usize).max(1);
+    let nn_steps =
+        (((config.delta_n_max_ppm - config.delta_n_min_ppm) / step_n).round() as usize).max(1);
 
     let mut best_dh = 0.0;
     let mut best_dn = 0.0;
@@ -2088,10 +2101,14 @@ fn sample_2d_peak_intensity(
     let n0 = n_ax.ppm_to_index(n_ppm + tol_n_ppm);
     let n1 = n_ax.ppm_to_index(n_ppm - tol_n_ppm);
 
-    let ih_lo = ((h0.min(h1).floor() as isize).min(ch as isize)).clamp(0, (nh - 1) as isize) as usize;
-    let ih_hi = ((h0.max(h1).ceil() as isize).max(ch as isize)).clamp(0, (nh - 1) as isize) as usize;
-    let in_lo = ((n0.min(n1).floor() as isize).min(cn as isize)).clamp(0, (nn - 1) as isize) as usize;
-    let in_hi = ((n0.max(n1).ceil() as isize).max(cn as isize)).clamp(0, (nn - 1) as isize) as usize;
+    let ih_lo =
+        ((h0.min(h1).floor() as isize).min(ch as isize)).clamp(0, (nh - 1) as isize) as usize;
+    let ih_hi =
+        ((h0.max(h1).ceil() as isize).max(ch as isize)).clamp(0, (nh - 1) as isize) as usize;
+    let in_lo =
+        ((n0.min(n1).floor() as isize).min(cn as isize)).clamp(0, (nn - 1) as isize) as usize;
+    let in_hi =
+        ((n0.max(n1).ceil() as isize).max(cn as isize)).clamp(0, (nn - 1) as isize) as usize;
 
     let mut best = 0.0_f64;
     for in_idx in in_lo..=in_hi {
@@ -2124,10 +2141,14 @@ fn locate_ref_peak_coord(
     let h1 = h_ax.ppm_to_index(h_ppm - tol_h_ppm);
     let n0 = n_ax.ppm_to_index(n_ppm + tol_n_ppm);
     let n1 = n_ax.ppm_to_index(n_ppm - tol_n_ppm);
-    let ih_lo = ((h0.min(h1).floor() as isize).min(ch as isize)).clamp(0, (nh - 1) as isize) as usize;
-    let ih_hi = ((h0.max(h1).ceil() as isize).max(ch as isize)).clamp(0, (nh - 1) as isize) as usize;
-    let in_lo = ((n0.min(n1).floor() as isize).min(cn as isize)).clamp(0, (nn - 1) as isize) as usize;
-    let in_hi = ((n0.max(n1).ceil() as isize).max(cn as isize)).clamp(0, (nn - 1) as isize) as usize;
+    let ih_lo =
+        ((h0.min(h1).floor() as isize).min(ch as isize)).clamp(0, (nh - 1) as isize) as usize;
+    let ih_hi =
+        ((h0.max(h1).ceil() as isize).max(ch as isize)).clamp(0, (nh - 1) as isize) as usize;
+    let in_lo =
+        ((n0.min(n1).floor() as isize).min(cn as isize)).clamp(0, (nn - 1) as isize) as usize;
+    let in_hi =
+        ((n0.max(n1).ceil() as isize).max(cn as isize)).clamp(0, (nn - 1) as isize) as usize;
 
     let mut best_ih = ch;
     let mut best_in = cn;
@@ -2158,7 +2179,10 @@ fn locate_ref_peak_coord(
             n_ax.index_to_ppm(best_in as f64 + dn),
         )
     } else {
-        (h_ax.index_to_ppm(best_ih as f64), n_ax.index_to_ppm(best_in as f64))
+        (
+            h_ax.index_to_ppm(best_ih as f64),
+            n_ax.index_to_ppm(best_in as f64),
+        )
     }
 }
 
@@ -2201,7 +2225,9 @@ pub fn normalize_2d_spectra_by_folded_core(
     min_snr: f64,
 ) -> Result<FoldedCoreNormalizationResult, String> {
     if spectra.is_empty() {
-        return Err("normalize_2d_spectra_by_folded_core requires at least one spectrum".to_string());
+        return Err(
+            "normalize_2d_spectra_by_folded_core requires at least one spectrum".to_string(),
+        );
     }
 
     let ref_spec = &spectra[0];
@@ -2557,9 +2583,16 @@ pub fn analyze_2d_ligand_series(
 
     let raw_spectra: Vec<Spectrum2D> = conditions.iter().map(|c| c.spectrum.clone()).collect();
     let (spectra, scale_factors, raw_core_ratios) = if config.normalize_folded_core {
-        let norm =
-            normalize_2d_spectra_by_folded_core(&raw_spectra, Some(&apo_peaks), config.min_apo_snr)?;
-        (norm.normalized_spectra, norm.scale_factors, norm.raw_core_ratios)
+        let norm = normalize_2d_spectra_by_folded_core(
+            &raw_spectra,
+            Some(&apo_peaks),
+            config.min_apo_snr,
+        )?;
+        (
+            norm.normalized_spectra,
+            norm.scale_factors,
+            norm.raw_core_ratios,
+        )
     } else {
         let n = raw_spectra.len();
         (raw_spectra, vec![1.0; n], vec![1.0; n])
@@ -2817,9 +2850,9 @@ pub fn analyze_2d_ligand_series(
         let n_pos_steps = n_cond.saturating_sub(1).max(1);
         let smooth_intermediate = n_cond >= 3
             && matched_pts.len() >= n_pos_steps.div_ceil(2)
-            && matched_pts.iter().any(|&(_, c)| {
-                c >= 0.015 && (traj.max_observed_csp_ppm - c).abs() >= 0.015
-            });
+            && matched_pts
+                .iter()
+                .any(|&(_, c)| c >= 0.015 && (traj.max_observed_csp_ppm - c).abs() >= 0.015);
         let tracked_retention_ok = if !low_snr_by_res[r] && apo_intensities_by_res[r][0] > 0.0 {
             let mut sum_ratio = 0.0;
             let mut cnt = 0usize;
@@ -2842,7 +2875,10 @@ pub fn analyze_2d_ligand_series(
             .copied()
             .reduce(f64::min);
 
-        if traj.max_observed_csp_ppm >= 0.025 && (smooth_intermediate || n_cond == 2) && tracked_retention_ok {
+        if traj.max_observed_csp_ppm >= 0.025
+            && (smooth_intermediate || n_cond == 2)
+            && tracked_retention_ok
+        {
             n_fast_shifters += 1;
             if ret_min.is_some_and(|v| v < 0.50) && !smooth_intermediate {
                 n_attenuated_in_fast += 1;
@@ -3030,14 +3066,15 @@ pub fn analyze_2d_ligand_series(
     let effective_csps: Vec<f64> = (0..n_res)
         .map(|r| match resolved_mode {
             ExchangeMode::Fast => fast_trajectories[r].max_observed_csp_ppm,
-            ExchangeMode::Slow | ExchangeMode::Auto => min_bound_csp_by_res[r]
-                .unwrap_or_else(|| {
+            ExchangeMode::Slow | ExchangeMode::Auto => {
+                min_bound_csp_by_res[r].unwrap_or_else(|| {
                     if resolved_mode == ExchangeMode::Auto {
                         fast_trajectories[r].max_observed_csp_ppm
                     } else {
                         0.0
                     }
-                }),
+                })
+            }
         })
         .collect();
 
@@ -3053,7 +3090,11 @@ pub fn analyze_2d_ligand_series(
     let mut depletion_scores_3d = Vec::with_capacity(n_res);
 
     for (r, ap) in apo_peaks.iter().enumerate() {
-        let ret_min = retentions_by_res[r][1..].iter().flatten().copied().reduce(f64::min);
+        let ret_min = retentions_by_res[r][1..]
+            .iter()
+            .flatten()
+            .copied()
+            .reduce(f64::min);
         let ret_last = retentions_by_res[r].last().copied().flatten();
         let dep_max = ret_min.map(|v| (1.0 - v).clamp(0.0, 1.0));
         let eff = effective_csps[r];
@@ -3326,13 +3367,13 @@ mod tests {
 
     #[test]
     fn test_csp_uniform_alpha_n_010_and_williamson() {
-        let c_010 = combined_amide_csp_with_mode(0.0, 1.0, "GLY", CspAlphaMode::UniformAlphaN(0.10));
+        let c_010 =
+            combined_amide_csp_with_mode(0.0, 1.0, "GLY", CspAlphaMode::UniformAlphaN(0.10));
         assert!((c_010 - 0.10).abs() < 1e-12);
         let c_010_ala =
             combined_amide_csp_with_mode(0.03, 0.40, "ALA", CspAlphaMode::UniformAlphaN(0.10));
         assert!((c_010_ala - 0.05).abs() < 1e-12);
-        let c_will_gly =
-            combined_amide_csp_with_mode(0.0, 1.0, "GLY", CspAlphaMode::Williamson);
+        let c_will_gly = combined_amide_csp_with_mode(0.0, 1.0, "GLY", CspAlphaMode::Williamson);
         assert!((c_will_gly - 0.20).abs() < 1e-12);
     }
 

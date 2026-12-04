@@ -7547,10 +7547,8 @@ mod tests {
 
     #[test]
     fn test_classify_workspace_populates_bruker_pdata_title_reliably() {
-        let root = std::env::temp_dir().join(format!(
-            "nmr_classify_title_test_{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("nmr_classify_title_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let exp1 = root.join("10_apo");
         let pdata1 = exp1.join("pdata").join("1");

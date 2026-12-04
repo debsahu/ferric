@@ -54,7 +54,7 @@ use nmr_core::excited_state::{
 use nmr_core::fig_pdf::{
     default_publication_palette, format_pymol_csp_script, render_csp_kd_summary_pdf,
     render_multi_page_pdf, ContourViewBox, IsothermCurveSeries, OverlayLayerPdf, OverlayPdfSpec,
-    PeakAnnotation2D, PdfFigurePage, PyMolCspSpec, PyMolHotspotResidue, PyMolResidueCsp,
+    PdfFigurePage, PeakAnnotation2D, PyMolCspSpec, PyMolHotspotResidue, PyMolResidueCsp,
     ResidueBarDatum, SummaryFigurePdfSpec, ThresholdLineSpec, ZoomConditionLayer, ZoomGridPdfSpec,
     ZoomPanelSpec,
 };
@@ -1039,7 +1039,10 @@ fn is_2d_spectrum_path(path: &Path) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    matches!(ext.as_str(), "ucsf" | "usf" | "sp2" | "ft2" | "pipe" | "2rr") || is_ucsf_file(path)
+    matches!(
+        ext.as_str(),
+        "ucsf" | "usf" | "sp2" | "ft2" | "pipe" | "2rr"
+    ) || is_ucsf_file(path)
 }
 
 fn load_unassigned_step_peaks(
@@ -1402,7 +1405,10 @@ fn resolve_pdb_mapping(
 ) -> Result<ResolvedPdbMapping, String> {
     let model = StructureModel::parse_file(pdb_path, false)?;
     if model.residues.is_empty() {
-        return Err(format!("no residues found in PDB/CIF '{}'", pdb_path.display()));
+        return Err(format!(
+            "no residues found in PDB/CIF '{}'",
+            pdb_path.display()
+        ));
     }
     let primary_chain = model
         .residues
@@ -1570,7 +1576,9 @@ fn build_pymol_csp_script_for_cli(
         structure_path: pdb_path
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "structure.pdb".to_string()),
-        csp_cap_ppm: csp_cap.filter(|c| c.is_finite() && *c > 0.0).unwrap_or(max_obs),
+        csp_cap_ppm: csp_cap
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .unwrap_or(max_obs),
         residues,
         hotspots,
         ..PyMolCspSpec::default()
@@ -1603,7 +1611,12 @@ fn build_kd_isotherms_from_series(res: &LigandSeriesAnalysisResult) -> Vec<Isoth
         return Vec::new();
     }
     let mut out = Vec::new();
-    let p_nom = res.protein_concs_um.first().copied().unwrap_or(100.0).max(1e-3);
+    let p_nom = res
+        .protein_concs_um
+        .first()
+        .copied()
+        .unwrap_or(100.0)
+        .max(1e-3);
 
     if let Some(ref ffit) = res.fast_kd_fit {
         let mut ranked: Vec<&nmr_core::csp::ResidueCspTrajectory> =
@@ -1695,7 +1708,12 @@ fn write_2d_series_report_pdf(
     if conditions.is_empty() {
         return Err("cannot write 2D CSP PDF report with zero spectrum conditions".to_string());
     }
-    let apo_noise = res.noise_mad_by_step.first().copied().unwrap_or(1.0).max(1e-6);
+    let apo_noise = res
+        .noise_mad_by_step
+        .first()
+        .copied()
+        .unwrap_or(1.0)
+        .max(1e-6);
     let view_2d = ContourViewBox::from_spectrum_y_ascending(&conditions[0].spectrum);
 
     let overlay_layers: Vec<OverlayLayerPdf<'_>> = conditions
@@ -1750,7 +1768,9 @@ fn write_2d_series_report_pdf(
         .take(8)
         .map(|r| ZoomPanelSpec {
             title: format!("{}{}", r.res_name, r.seq_id),
-            subtitle: r.matched_bound_peak.map(|(bh, bn)| format!("Bound ({bh:.2}, {bn:.1})")),
+            subtitle: r
+                .matched_bound_peak
+                .map(|(bh, bn)| format!("Bound ({bh:.2}, {bn:.1})")),
             view: ContourViewBox::around_point(r.apo_h_ppm, r.apo_n_ppm, 0.14, 0.70, false),
             apo_h_ppm: r.apo_h_ppm,
             apo_n_ppm: r.apo_n_ppm,
@@ -1797,7 +1817,9 @@ fn write_2d_series_report_pdf(
         .map(|b| b.csp_ppm)
         .fold(0.0_f64, f64::max)
         .max(0.10);
-    let cap_val = csp_cap.filter(|c| c.is_finite() && *c > 0.0).unwrap_or(max_csp);
+    let cap_val = csp_cap
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .unwrap_or(max_csp);
     let kd_summary = res.primary_kd_um.map(|kd| match res.primary_kd_sd_um {
         Some(sd) => format!("Global 1:1 Kd = {kd:.2} +- {sd:.2} uM"),
         None => format!("Global 1:1 Kd = {kd:.2} uM"),
@@ -1913,7 +1935,9 @@ fn write_legacy_csp_report_pdf(
             fit.thresholds.significant_seq_ids.len()
         )),
         residues: residue_bars,
-        csp_cap_ppm: csp_cap.filter(|c| c.is_finite() && *c > 0.0).unwrap_or(max_csp),
+        csp_cap_ppm: csp_cap
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .unwrap_or(max_csp),
         show_retention_panel: false,
         thresholds: vec![
             ThresholdLineSpec {
@@ -2244,10 +2268,8 @@ pub fn run_csp_cli(args: &[String]) -> Result<(), String> {
         .iter()
         .map(|s| parse_condition_arg(s))
         .collect::<Result<Vec<_>, _>>()?;
-    let steps_are_2d = !step_parsed.is_empty()
-        && step_parsed
-            .iter()
-            .all(|st| is_2d_spectrum_path(&st.path));
+    let steps_are_2d =
+        !step_parsed.is_empty() && step_parsed.iter().all(|st| is_2d_spectrum_path(&st.path));
     let has_zero_2d_step =
         steps_are_2d && step_parsed.iter().any(|st| st.ligand_conc_um == Some(0.0));
 
@@ -2266,7 +2288,10 @@ pub fn run_csp_cli(args: &[String]) -> Result<(), String> {
         let had_existing = !series_raw.is_empty();
         series_raw.extend(step_parsed.clone());
         if !had_existing {
-            if let Some(zpos) = series_raw.iter().position(|s| s.ligand_conc_um == Some(0.0)) {
+            if let Some(zpos) = series_raw
+                .iter()
+                .position(|s| s.ligand_conc_um == Some(0.0))
+            {
                 if zpos > 0 {
                     let zero_item = series_raw.remove(zpos);
                     series_raw.insert(0, zero_item);
@@ -2379,7 +2404,12 @@ pub fn run_csp_cli(args: &[String]) -> Result<(), String> {
             .map(|r| (r.seq_id, r.res_name.as_str(), r.effective_csp_ppm))
             .collect();
         let resolved_pdb = if let Some(ref pdb) = pdb_path {
-            Some(summarize_pdb_mapping(pdb, pdb_offset, csp_cap, &score_pairs)?)
+            Some(summarize_pdb_mapping(
+                pdb,
+                pdb_offset,
+                csp_cap,
+                &score_pairs,
+            )?)
         } else {
             None
         };
@@ -2515,7 +2545,12 @@ pub fn run_csp_cli(args: &[String]) -> Result<(), String> {
         .map(|r| (r.seq_id, r.res_name.as_str(), r.max_observed_csp_ppm))
         .collect();
     let resolved_pdb = if let Some(ref pdb) = pdb_path {
-        Some(summarize_pdb_mapping(pdb, pdb_offset, csp_cap, &score_pairs)?)
+        Some(summarize_pdb_mapping(
+            pdb,
+            pdb_offset,
+            csp_cap,
+            &score_pairs,
+        )?)
     } else {
         None
     };
@@ -3151,7 +3186,10 @@ mod csp_cli_unit_tests {
         assert!((align.delta_n_ppm - trosy_dn).abs() < 0.08);
         assert!((res.raw_core_ratios[1] - 4.0).abs() < 0.35);
         let kd = res.primary_kd_um.expect("primary Kd present");
-        assert!((kd - kd_true).abs() / kd_true < 0.25, "Kd={kd:.2} vs {kd_true}");
+        assert!(
+            (kd - kd_true).abs() / kd_true < 0.25,
+            "Kd={kd:.2} vs {kd_true}"
+        );
 
         let csv_txt = fs::read_to_string(&out_csv).unwrap();
         assert!(csv_txt.contains("seq_index,seq_id,res_name"));
@@ -3162,7 +3200,10 @@ mod csp_cli_unit_tests {
         assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
         assert!(pdf_bytes.windows(5).any(|w| w == b"%%EOF"));
         let pdf_txt = String::from_utf8_lossy(&pdf_bytes);
-        assert!(pdf_txt.contains("/Count 3"), "multi-page PDF (overlay + zooms + summary): {pdf_txt}");
+        assert!(
+            pdf_txt.contains("/Count 3"),
+            "multi-page PDF (overlay + zooms + summary): {pdf_txt}"
+        );
 
         assert!(out_pml.is_file(), "PyMOL CSP script must be written");
         let pml_txt = fs::read_to_string(&out_pml).unwrap();

@@ -30,12 +30,30 @@ pub const LANDSCAPE_LETTER: PageSetup = PageSetup {
 
 /// High-contrast publication ink palettes `(positive_rgba, negative_rgba)` for white-paper PDFs.
 pub const PUBLICATION_OVERLAY_PALETTES: [(RgbaColor, RgbaColor); 6] = [
-    (RgbaColor::rgb(0x02, 0x84, 0xC7), RgbaColor::rgb(0xE1, 0x1D, 0x48)), // Cobalt / Crimson
-    (RgbaColor::rgb(0x05, 0x96, 0x69), RgbaColor::rgb(0xD9, 0x77, 0x06)), // Emerald / Amber
-    (RgbaColor::rgb(0x7C, 0x3A, 0xED), RgbaColor::rgb(0xEA, 0x58, 0x0C)), // Violet / Orange
-    (RgbaColor::rgb(0x0F, 0x76, 0x6E), RgbaColor::rgb(0xBE, 0x18, 0x5D)), // Teal / Magenta
-    (RgbaColor::rgb(0x43, 0x38, 0xCA), RgbaColor::rgb(0xB9, 0x1C, 0x1C)), // Indigo / Brick
-    (RgbaColor::rgb(0x33, 0x41, 0x55), RgbaColor::rgb(0x9A, 0x34, 0x12)), // Slate / Sienna
+    (
+        RgbaColor::rgb(0x02, 0x84, 0xC7),
+        RgbaColor::rgb(0xE1, 0x1D, 0x48),
+    ), // Cobalt / Crimson
+    (
+        RgbaColor::rgb(0x05, 0x96, 0x69),
+        RgbaColor::rgb(0xD9, 0x77, 0x06),
+    ), // Emerald / Amber
+    (
+        RgbaColor::rgb(0x7C, 0x3A, 0xED),
+        RgbaColor::rgb(0xEA, 0x58, 0x0C),
+    ), // Violet / Orange
+    (
+        RgbaColor::rgb(0x0F, 0x76, 0x6E),
+        RgbaColor::rgb(0xBE, 0x18, 0x5D),
+    ), // Teal / Magenta
+    (
+        RgbaColor::rgb(0x43, 0x38, 0xCA),
+        RgbaColor::rgb(0xB9, 0x1C, 0x1C),
+    ), // Indigo / Brick
+    (
+        RgbaColor::rgb(0x33, 0x41, 0x55),
+        RgbaColor::rgb(0x9A, 0x34, 0x12),
+    ), // Slate / Sienna
 ];
 
 /// Return publication `(positive, negative)` contour ink pair cycling cleanly by `layer_idx`.
@@ -363,10 +381,7 @@ pub fn extract_contour_polylines(
                         EdgeKey::Horiz(ix, iy + 1),
                         [x0 + interp(s01, s11, lvl) * dx, y1],
                     ),
-                    _ => (
-                        EdgeKey::Vert(ix, iy),
-                        [x0, y0 + interp(s00, s01, lvl) * dy],
-                    ),
+                    _ => (EdgeKey::Vert(ix, iy), [x0, y0 + interp(s00, s01, lvl) * dy]),
                 }
             };
 
@@ -1013,7 +1028,12 @@ pub fn format_pymol_csp_script(spec: &PyMolCspSpec) -> String {
 
     let _ = writeln!(out);
     let _ = writeln!(out, "orient {obj}");
-    if let Some(png_path) = spec.ray_png_out.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(png_path) = spec
+        .ray_png_out
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if png_path.chars().any(char::is_whitespace) {
             let esc = png_path.replace('\\', "\\\\").replace('"', "\\\"");
             let _ = writeln!(
@@ -1021,7 +1041,10 @@ pub fn format_pymol_csp_script(spec: &PyMolCspSpec) -> String {
                 "cmd.png(r\"{esc}\", width=2400, height=1800, dpi=300, ray=1)"
             );
         } else {
-            let _ = writeln!(out, "png {png_path}, width=2400, height=1800, dpi=300, ray=1");
+            let _ = writeln!(
+                out,
+                "png {png_path}, width=2400, height=1800, dpi=300, ray=1"
+            );
         }
     }
 
@@ -1120,7 +1143,10 @@ impl PdfCanvas {
         stream.extend_from_slice(b"q\n1 J 1 j\n");
         if background.a > 0 {
             let [r, g, b] = background.to_pdf_rgb();
-            let _ = writeln!(stream_fmt(&mut stream), "{r:.4} {g:.4} {b:.4} rg\n0 0 {w:.2} {h:.2} re f");
+            let _ = writeln!(
+                stream_fmt(&mut stream),
+                "{r:.4} {g:.4} {b:.4} rg\n0 0 {w:.2} {h:.2} re f"
+            );
         }
         Self {
             width_pt: w,
@@ -1299,7 +1325,11 @@ impl PdfCanvas {
         }
         if let Some((sw, sc)) = stroke {
             let [cr, cg, cb] = sc.to_pdf_rgb();
-            let _ = writeln!(self.stream, "{cr:.4} {cg:.4} {cb:.4} RG\n{:.3} w", sw.max(0.1));
+            let _ = writeln!(
+                self.stream,
+                "{cr:.4} {cg:.4} {cb:.4} RG\n{:.3} w",
+                sw.max(0.1)
+            );
         }
         let _ = writeln!(
             self.stream,
@@ -1363,7 +1393,11 @@ impl PdfCanvas {
         }
         if let Some((sw, sc)) = stroke {
             let [cr, cg, cb] = sc.to_pdf_rgb();
-            let _ = writeln!(self.stream, "{cr:.4} {cg:.4} {cb:.4} RG\n{:.3} w", sw.max(0.1));
+            let _ = writeln!(
+                self.stream,
+                "{cr:.4} {cg:.4} {cb:.4} RG\n{:.3} w",
+                sw.max(0.1)
+            );
         }
         let _ = writeln!(
             self.stream,
@@ -1385,7 +1419,13 @@ impl PdfCanvas {
         }
     }
 
-    fn draw_crosshair_marker(&mut self, center: [f64; 2], arm_pt: f64, line_w: f64, color: RgbaColor) {
+    fn draw_crosshair_marker(
+        &mut self,
+        center: [f64; 2],
+        arm_pt: f64,
+        line_w: f64,
+        color: RgbaColor,
+    ) {
         self.draw_line(
             [center[0] - arm_pt, center[1]],
             [center[0] + arm_pt, center[1]],
@@ -1443,7 +1483,15 @@ impl PdfCanvas {
         color: RgbaColor,
     ) {
         let w = text_advance_pt(text, font_size_pt);
-        self.draw_text(cx - 0.5 * w, baseline_y, text, font_size_pt, bold, italic, color);
+        self.draw_text(
+            cx - 0.5 * w,
+            baseline_y,
+            text,
+            font_size_pt,
+            bold,
+            italic,
+            color,
+        );
     }
 
     fn draw_text_right(
@@ -1540,7 +1588,12 @@ pub fn assemble_multi_page_pdf(pages: &[PdfPageContent]) -> Vec<u8> {
     };
 
     // Object 1: Catalog
-    push_obj(&mut pdf, &mut offsets, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        1,
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+    );
 
     // Object 2: Pages dictionary referencing page object IDs 7, 9, 11, ...
     let mut kids = String::with_capacity(n_pages * 8);
@@ -1594,7 +1647,11 @@ pub fn assemble_multi_page_pdf(pages: &[PdfPageContent]) -> Vec<u8> {
         push_obj(&mut pdf, &mut offsets, page_id, page_dict.as_bytes());
 
         offsets.push(pdf.len());
-        let _ = write!(pdf, "{stream_id} 0 obj\n<< /Length {} >>\nstream\n", pg.stream.len());
+        let _ = write!(
+            pdf,
+            "{stream_id} 0 obj\n<< /Length {} >>\nstream\n",
+            pg.stream.len()
+        );
         pdf.extend_from_slice(&pg.stream);
         if !pg.stream.ends_with(b"\n") {
             pdf.push(b'\n');
@@ -1622,7 +1679,9 @@ pub fn render_multi_page_pdf(pages: &[PdfFigurePage<'_>]) -> Vec<u8> {
     for page in pages {
         match page {
             PdfFigurePage::Overlay2D(spec) => rendered.push(render_overlay_2d_page(spec)),
-            PdfFigurePage::ZoomStripGrid(spec) => rendered.extend(render_zoom_strip_grid_pages(spec)),
+            PdfFigurePage::ZoomStripGrid(spec) => {
+                rendered.extend(render_zoom_strip_grid_pages(spec))
+            }
             PdfFigurePage::Summary(spec) => rendered.extend(render_csp_kd_summary_pages(spec)),
             PdfFigurePage::RawPage(raw) => rendered.push(raw.clone()),
         }
@@ -1873,11 +1932,32 @@ fn render_overlay_2d_page(spec: &OverlayPdfSpec<'_>) -> PdfPageContent {
 
     // Header
     let mut top_y = margin;
-    canvas.draw_text(margin, top_y + 11.0, &spec.title, 13.0, true, false, INK_PRIMARY);
+    canvas.draw_text(
+        margin,
+        top_y + 11.0,
+        &spec.title,
+        13.0,
+        true,
+        false,
+        INK_PRIMARY,
+    );
     top_y += 17.0;
-    if let Some(sub) = spec.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sub) = spec
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let sub_clean = truncate_to_width(&normalize_single_line(sub), w - 2.0 * margin, 8.5);
-        canvas.draw_text(margin, top_y + 7.5, &sub_clean, 8.5, false, false, INK_MUTED);
+        canvas.draw_text(
+            margin,
+            top_y + 7.5,
+            &sub_clean,
+            8.5,
+            false,
+            false,
+            INK_MUTED,
+        );
         top_y += 14.0;
     }
     top_y += 6.0;
@@ -1958,8 +2038,20 @@ fn render_overlay_2d_page(spec: &OverlayPdfSpec<'_>) -> PdfPageContent {
         let cx = rect.map_x(ch.h_ppm);
         let cy = rect.map_y(ch.n_ppm);
         if ch.full_span {
-            canvas.draw_line([rect.x0, cy], [plot_x1, cy], 0.65, ch.color, Some([3.0, 2.2]));
-            canvas.draw_line([cx, rect.y0], [cx, plot_y1], 0.65, ch.color, Some([3.0, 2.2]));
+            canvas.draw_line(
+                [rect.x0, cy],
+                [plot_x1, cy],
+                0.65,
+                ch.color,
+                Some([3.0, 2.2]),
+            );
+            canvas.draw_line(
+                [cx, rect.y0],
+                [cx, plot_y1],
+                0.65,
+                ch.color,
+                Some([3.0, 2.2]),
+            );
         } else {
             canvas.draw_crosshair_marker([cx, cy], 5.0, 0.85, ch.color);
         }
@@ -1992,9 +2084,24 @@ fn render_overlay_2d_page(spec: &OverlayPdfSpec<'_>) -> PdfPageContent {
         let lw = text_advance_pt(label, font_sz) + 4.0;
         let lh = 9.5;
         let box_rect = if let Some([dx, dy]) = pk.label_offset_pt {
-            [px + dx, py + dy - lh * 0.75, px + dx + lw, py + dy + lh * 0.25]
+            [
+                px + dx,
+                py + dy - lh * 0.75,
+                px + dx + lw,
+                py + dy + lh * 0.25,
+            ]
         } else {
-            choose_non_overlapping_box(px, py, lw, lh, rect.x0, rect.y0, plot_x1, plot_y1, &placed_boxes)
+            choose_non_overlapping_box(
+                px,
+                py,
+                lw,
+                lh,
+                rect.x0,
+                rect.y0,
+                plot_x1,
+                plot_y1,
+                &placed_boxes,
+            )
         };
         let cx_box = 0.5 * (box_rect[0] + box_rect[2]);
         let cy_box = 0.5 * (box_rect[1] + box_rect[3]);
@@ -2081,8 +2188,24 @@ fn render_overlay_2d_page(spec: &OverlayPdfSpec<'_>) -> PdfPageContent {
             rows_meta.push((wrapped, layer));
         }
         let box_h = content_h.min(rect.h);
-        canvas.fill_and_stroke_rect(lx, ly, legend_w, box_h, 0.75, PLOT_BG, RgbaColor::rgb(0xCB, 0xD5, 0xE1));
-        canvas.draw_text(lx + 8.0, ly + 13.0, "Spectra Legend", 8.5, true, false, INK_PRIMARY);
+        canvas.fill_and_stroke_rect(
+            lx,
+            ly,
+            legend_w,
+            box_h,
+            0.75,
+            PLOT_BG,
+            RgbaColor::rgb(0xCB, 0xD5, 0xE1),
+        );
+        canvas.draw_text(
+            lx + 8.0,
+            ly + 13.0,
+            "Spectra Legend",
+            8.5,
+            true,
+            false,
+            INK_PRIMARY,
+        );
         cursor_y += 6.0;
 
         for (wrapped, layer) in rows_meta {
@@ -2206,11 +2329,32 @@ fn render_zoom_strip_grid_pages(spec: &ZoomGridPdfSpec<'_>) -> Vec<PdfPageConten
         } else {
             spec.title.clone()
         };
-        canvas.draw_text(margin, top_y + 11.0, &page_title, 12.5, true, false, INK_PRIMARY);
+        canvas.draw_text(
+            margin,
+            top_y + 11.0,
+            &page_title,
+            12.5,
+            true,
+            false,
+            INK_PRIMARY,
+        );
         top_y += 16.0;
-        if let Some(sub) = spec.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(sub) = spec
+            .subtitle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let sub_clean = truncate_to_width(&normalize_single_line(sub), w - 2.0 * margin, 8.2);
-            canvas.draw_text(margin, top_y + 7.5, &sub_clean, 8.2, false, false, INK_MUTED);
+            canvas.draw_text(
+                margin,
+                top_y + 7.5,
+                &sub_clean,
+                8.2,
+                false,
+                false,
+                INK_MUTED,
+            );
             top_y += 13.0;
         }
 
@@ -2277,7 +2421,15 @@ fn render_zoom_strip_grid_pages(spec: &ZoomGridPdfSpec<'_>) -> Vec<PdfPageConten
 
             // Panel header
             let p_title = truncate_to_width(&panel.title, card_w - 58.0, 8.6);
-            canvas.draw_text(cx0 + 6.0, cy0 + 11.0, &p_title, 8.6, true, false, INK_PRIMARY);
+            canvas.draw_text(
+                cx0 + 6.0,
+                cy0 + 11.0,
+                &p_title,
+                8.6,
+                true,
+                false,
+                INK_PRIMARY,
+            );
             if panel.low_snr {
                 canvas.draw_text_right(
                     cx0 + card_w - 6.0,
@@ -2290,7 +2442,15 @@ fn render_zoom_strip_grid_pages(spec: &ZoomGridPdfSpec<'_>) -> Vec<PdfPageConten
                 );
             } else if let Some(sub) = panel.subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
                 let s_fit = truncate_to_width(sub.trim(), 60.0, 7.0);
-                canvas.draw_text_right(cx0 + card_w - 6.0, cy0 + 11.0, &s_fit, 7.0, false, false, INK_MUTED);
+                canvas.draw_text_right(
+                    cx0 + card_w - 6.0,
+                    cy0 + 11.0,
+                    &s_fit,
+                    7.0,
+                    false,
+                    false,
+                    INK_MUTED,
+                );
             }
 
             // Inner contour sub-plot
@@ -2364,13 +2524,37 @@ fn render_zoom_strip_grid_pages(spec: &ZoomGridPdfSpec<'_>) -> Vec<PdfPageConten
             // Compact range ticks at edges of sub-plot
             let x_l_lbl = format!("{:.2}", panel.view.x_left_ppm);
             let x_r_lbl = format!("{:.2}", panel.view.x_right_ppm);
-            canvas.draw_text(rect.x0, sub_y1 + 8.5, &x_l_lbl, 6.4, false, false, INK_MUTED);
+            canvas.draw_text(
+                rect.x0,
+                sub_y1 + 8.5,
+                &x_l_lbl,
+                6.4,
+                false,
+                false,
+                INK_MUTED,
+            );
             canvas.draw_text_right(sub_x1, sub_y1 + 8.5, &x_r_lbl, 6.4, false, false, INK_MUTED);
 
             let y_t_lbl = format!("{:.1}", panel.view.y_top_ppm);
             let y_b_lbl = format!("{:.1}", panel.view.y_bottom_ppm);
-            canvas.draw_text_right(rect.x0 - 2.5, rect.y0 + 6.5, &y_t_lbl, 6.2, false, false, INK_MUTED);
-            canvas.draw_text_right(rect.x0 - 2.5, sub_y1, &y_b_lbl, 6.2, false, false, INK_MUTED);
+            canvas.draw_text_right(
+                rect.x0 - 2.5,
+                rect.y0 + 6.5,
+                &y_t_lbl,
+                6.2,
+                false,
+                false,
+                INK_MUTED,
+            );
+            canvas.draw_text_right(
+                rect.x0 - 2.5,
+                sub_y1,
+                &y_b_lbl,
+                6.2,
+                false,
+                false,
+                INK_MUTED,
+            );
 
             // Footer metrics: retention % and CSP
             let mut parts: Vec<String> = Vec::with_capacity(2);
@@ -2399,8 +2583,19 @@ fn render_zoom_strip_grid_pages(spec: &ZoomGridPdfSpec<'_>) -> Vec<PdfPageConten
         }
 
         // Bottom shared axis caption
-        let foot = format!("{} (horizontal) · {} (vertical) · Circle: Apo · Diamond: Bound", spec.x_label, spec.y_label);
-        canvas.draw_text_centered(0.5 * w, h - margin + 2.0, &foot, 7.5, false, false, INK_MUTED);
+        let foot = format!(
+            "{} (horizontal) · {} (vertical) · Circle: Apo · Diamond: Bound",
+            spec.x_label, spec.y_label
+        );
+        canvas.draw_text_centered(
+            0.5 * w,
+            h - margin + 2.0,
+            &foot,
+            7.5,
+            false,
+            false,
+            INK_MUTED,
+        );
 
         pages.push(canvas.finish());
     }
@@ -2449,7 +2644,15 @@ fn render_csp_kd_summary_pages(spec: &SummaryFigurePdfSpec) -> Vec<PdfPageConten
         } else {
             spec.title.clone()
         };
-        canvas.draw_text(margin, top_y + 11.0, &title_str, 13.0, true, false, INK_PRIMARY);
+        canvas.draw_text(
+            margin,
+            top_y + 11.0,
+            &title_str,
+            13.0,
+            true,
+            false,
+            INK_PRIMARY,
+        );
         if let Some(kd_sum) = spec
             .kd_global_summary
             .as_deref()
@@ -2467,9 +2670,22 @@ fn render_csp_kd_summary_pages(spec: &SummaryFigurePdfSpec) -> Vec<PdfPageConten
             );
         }
         top_y += 17.0;
-        if let Some(sub) = spec.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(sub) = spec
+            .subtitle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let sub_clean = truncate_to_width(&normalize_single_line(sub), w - 2.0 * margin, 8.4);
-            canvas.draw_text(margin, top_y + 7.5, &sub_clean, 8.4, false, false, INK_MUTED);
+            canvas.draw_text(
+                margin,
+                top_y + 7.5,
+                &sub_clean,
+                8.4,
+                false,
+                false,
+                INK_MUTED,
+            );
             top_y += 13.0;
         }
         top_y += 6.0;
@@ -2494,7 +2710,14 @@ fn render_csp_kd_summary_pages(spec: &SummaryFigurePdfSpec) -> Vec<PdfPageConten
 
         if has_res {
             let panel_a_h = if has_kd { content_h * 0.46 } else { content_h };
-            draw_residue_csp_panel(&mut canvas, spec, margin, top_y, w - 2.0 * margin, panel_a_h);
+            draw_residue_csp_panel(
+                &mut canvas,
+                spec,
+                margin,
+                top_y,
+                w - 2.0 * margin,
+                panel_a_h,
+            );
             if has_kd {
                 let panel_b_y = top_y + panel_a_h + 12.0;
                 let panel_b_h = (h - margin - panel_b_y).max(80.0);
@@ -2589,12 +2812,24 @@ fn draw_residue_csp_panel(
 
     let max_bar_csp = sorted
         .iter()
-        .map(|r| if r.csp_ppm.is_finite() { r.csp_ppm.max(0.0) } else { 0.0 })
+        .map(|r| {
+            if r.csp_ppm.is_finite() {
+                r.csp_ppm.max(0.0)
+            } else {
+                0.0
+            }
+        })
         .fold(0.0_f64, f64::max);
     let max_thr = spec
         .thresholds
         .iter()
-        .map(|t| if t.value.is_finite() { t.value.max(0.0) } else { 0.0 })
+        .map(|t| {
+            if t.value.is_finite() {
+                t.value.max(0.0)
+            } else {
+                0.0
+            }
+        })
         .fold(0.0_f64, f64::max);
 
     let csp_cap = if spec.csp_cap_ppm.is_finite() && spec.csp_cap_ppm > 1e-6 {
@@ -2604,7 +2839,10 @@ fn draw_residue_csp_panel(
     } else {
         0.25
     };
-    let y_max = (max_bar_csp * 1.15).max(max_thr * 1.12).max(csp_cap * 1.02).max(0.05);
+    let y_max = (max_bar_csp * 1.15)
+        .max(max_thr * 1.12)
+        .max(csp_cap * 1.02)
+        .max(0.05);
 
     // Horizontal colorbar legend in top-right of Panel A
     let cb_w = 132.0_f64.min(w * 0.25);
@@ -2612,7 +2850,15 @@ fn draw_residue_csp_panel(
     let cb_x = x + w - cb_w - 14.0;
     let cb_y = y + 8.0;
     let cb_lbl_w = text_advance_pt("Scale:", 7.2);
-    canvas.draw_text(cb_x - cb_lbl_w - 5.0, cb_y + 7.0, "Scale:", 7.2, true, false, INK_MUTED);
+    canvas.draw_text(
+        cb_x - cb_lbl_w - 5.0,
+        cb_y + 7.0,
+        "Scale:",
+        7.2,
+        true,
+        false,
+        INK_MUTED,
+    );
     let n_strips = 64usize;
     let strip_w = cb_w / (n_strips as f64);
     for i in 0..n_strips {
@@ -2621,7 +2867,15 @@ fn draw_residue_csp_panel(
         canvas.fill_rect(cb_x + (i as f64) * strip_w, cb_y, strip_w + 0.25, cb_h, col);
     }
     canvas.stroke_rect(cb_x, cb_y, cb_w, cb_h, 0.55, BORDER_INK, None);
-    canvas.draw_text(cb_x, cb_y + cb_h + 7.5, "0.00", 6.5, false, false, INK_MUTED);
+    canvas.draw_text(
+        cb_x,
+        cb_y + cb_h + 7.5,
+        "0.00",
+        6.5,
+        false,
+        false,
+        INK_MUTED,
+    );
     canvas.draw_text_centered(
         cb_x + 0.5 * cb_w,
         cb_y + cb_h + 7.5,
@@ -2699,7 +2953,15 @@ fn draw_residue_csp_panel(
             let fill = sample_csp_linear_gray_yl_or_rd(t);
             canvas.fill_rect(bx, by, bar_w, bh, fill);
             if bar_w >= 3.0 {
-                canvas.stroke_rect(bx, by, bar_w, bh, 0.35, RgbaColor::rgb(0x64, 0x74, 0x8B), None);
+                canvas.stroke_rect(
+                    bx,
+                    by,
+                    bar_w,
+                    bh,
+                    0.35,
+                    RgbaColor::rgb(0x64, 0x74, 0x8B),
+                    None,
+                );
             }
         }
         if r.highlighted && !r.label.is_empty() {
@@ -2718,7 +2980,15 @@ fn draw_residue_csp_panel(
         let dash = if thr.dashed { Some([3.2, 2.0]) } else { None };
         canvas.draw_line([px0, ty], [px1, ty], 0.85, thr.color, dash);
         if !thr.label.trim().is_empty() {
-            canvas.draw_text_right(px1 - 4.0, (ty - 2.5).max(csp_y0 + 7.0), thr.label.trim(), 6.8, true, false, thr.color);
+            canvas.draw_text_right(
+                px1 - 4.0,
+                (ty - 2.5).max(csp_y0 + 7.0),
+                thr.label.trim(),
+                6.8,
+                true,
+                false,
+                thr.color,
+            );
         }
     }
 
@@ -2837,7 +3107,15 @@ fn draw_kd_grid_panel(
         RgbaColor::WHITE,
         RgbaColor::rgb(0xCB, 0xD5, 0xE1),
     );
-    canvas.draw_text(x + 10.0, y + 14.0, section_title, 9.5, true, false, INK_PRIMARY);
+    canvas.draw_text(
+        x + 10.0,
+        y + 14.0,
+        section_title,
+        9.5,
+        true,
+        false,
+        INK_PRIMARY,
+    );
 
     if plots.is_empty() {
         return;
@@ -2876,15 +3154,7 @@ fn draw_single_kd_panel(
     w: f64,
     h: f64,
 ) {
-    canvas.fill_and_stroke_rect(
-        x,
-        y,
-        w,
-        h,
-        0.5,
-        PLOT_BG,
-        RgbaColor::rgb(0xE2, 0xE8, 0xF0),
-    );
+    canvas.fill_and_stroke_rect(x, y, w, h, 0.5, PLOT_BG, RgbaColor::rgb(0xE2, 0xE8, 0xF0));
 
     let px0 = x + 36.0;
     let px1 = (x + w - 10.0).max(px0 + 28.0);
@@ -2896,13 +3166,24 @@ fn draw_single_kd_panel(
     // Header + Kd / R^2 legend line
     let kd_text = match series.kd_err_um {
         Some(err) if err.is_finite() && err > 0.0 => {
-            format!("Kd = {:.2} ± {:.2} µM · R² = {:.3}", series.kd_um, err, series.r_squared)
+            format!(
+                "Kd = {:.2} ± {:.2} µM · R² = {:.3}",
+                series.kd_um, err, series.r_squared
+            )
         }
         _ => format!("Kd = {:.2} µM · R² = {:.3}", series.kd_um, series.r_squared),
     };
     let lbl_fit = truncate_to_width(&series.label, w * 0.45, 7.8);
     canvas.draw_text(x + 8.0, y + 10.5, &lbl_fit, 7.8, true, false, series.color);
-    canvas.draw_text_right(x + w - 8.0, y + 10.5, &kd_text, 7.2, true, false, INK_PRIMARY);
+    canvas.draw_text_right(
+        x + w - 8.0,
+        y + 10.5,
+        &kd_text,
+        7.2,
+        true,
+        false,
+        INK_PRIMARY,
+    );
 
     let x_max_pts = series
         .points
@@ -2923,7 +3204,8 @@ fn draw_single_kd_panel(
         (0..=steps)
             .map(|s| {
                 let l = x_max * (s as f64) / (steps as f64);
-                let val = series.amplitude * quadratic_bound_fraction(series.protein_conc_um, l, series.kd_um);
+                let val = series.amplitude
+                    * quadratic_bound_fraction(series.protein_conc_um, l, series.kd_um);
                 [l, val]
             })
             .collect()
@@ -3008,20 +3290,18 @@ fn draw_single_kd_panel(
 
     canvas.stroke_rect(px0, py0, pw, ph, 0.7, BORDER_INK, None);
 
-    let x_lbl = series
-        .x_axis_label
-        .as_deref()
-        .unwrap_or("[Ligand] (µM)");
+    let x_lbl = series.x_axis_label.as_deref().unwrap_or("[Ligand] (µM)");
     let y_lbl = series.y_axis_label.as_deref().unwrap_or("CSP (ppm)");
-    canvas.draw_text_centered(px0 + 0.5 * pw, y + h - 4.0, x_lbl, 6.8, true, false, INK_MUTED);
-    canvas.draw_text_rotated_90_ccw(
-        x + 10.5,
-        py0 + 0.5 * ph,
-        y_lbl,
+    canvas.draw_text_centered(
+        px0 + 0.5 * pw,
+        y + h - 4.0,
+        x_lbl,
         6.8,
         true,
+        false,
         INK_MUTED,
     );
+    canvas.draw_text_rotated_90_ccw(x + 10.5, py0 + 0.5 * ph, y_lbl, 6.8, true, INK_MUTED);
 }
 
 // ============================================================================
@@ -3064,15 +3344,9 @@ mod tests {
     }
 
     fn verify_pdf_14_structure(pdf: &[u8], expected_pages: usize) {
-        assert!(
-            pdf.starts_with(b"%PDF-1.4\n"),
-            "missing %PDF-1.4 header"
-        );
+        assert!(pdf.starts_with(b"%PDF-1.4\n"), "missing %PDF-1.4 header");
         let text = String::from_utf8_lossy(pdf);
-        assert!(
-            text.ends_with("%%EOF\n"),
-            "missing trailing %%EOF"
-        );
+        assert!(text.ends_with("%%EOF\n"), "missing trailing %%EOF");
         let pages_tag = format!("/Count {expected_pages} >>");
         assert!(
             text.contains(&pages_tag),
@@ -3150,8 +3424,14 @@ mod tests {
         );
         let mean_h = main_loop.iter().map(|p| p[0]).sum::<f64>() / (main_loop.len() as f64);
         let mean_n = main_loop.iter().map(|p| p[1]).sum::<f64>() / (main_loop.len() as f64);
-        assert!((mean_h - 8.40).abs() < 0.08, "unexpected contour center H: {mean_h}");
-        assert!((mean_n - 120.0).abs() < 0.6, "unexpected contour center N: {mean_n}");
+        assert!(
+            (mean_h - 8.40).abs() < 0.08,
+            "unexpected contour center H: {mean_h}"
+        );
+        assert!(
+            (mean_n - 120.0).abs() < 0.6,
+            "unexpected contour center N: {mean_n}"
+        );
 
         // Negative contours around (7.65, 115.0)
         let neg_polys = extract_contour_polylines(&spec, view_desc, -200.0, [0.02, -0.3]);
@@ -3160,7 +3440,10 @@ mod tests {
         let nh = nudged_loop.iter().map(|p| p[0]).sum::<f64>() / (nudged_loop.len() as f64);
         let nn = nudged_loop.iter().map(|p| p[1]).sum::<f64>() / (nudged_loop.len() as f64);
         assert!((nh - 7.67).abs() < 0.1, "expected nudged H ~7.67, got {nh}");
-        assert!((nn - 114.7).abs() < 0.8, "expected nudged N ~114.7, got {nn}");
+        assert!(
+            (nn - 114.7).abs() < 0.8,
+            "expected nudged N ~114.7, got {nn}"
+        );
     }
 
     #[test]
@@ -3182,7 +3465,9 @@ mod tests {
             vec![layer0, layer1],
         );
         ov_spec.subtitle = Some("Synthetic Gaussian test spectrum".to_string());
-        ov_spec.peaks.push(PeakAnnotation2D::new("A29", 8.40, 120.0));
+        ov_spec
+            .peaks
+            .push(PeakAnnotation2D::new("A29", 8.40, 120.0));
         let mut offset_pk = PeakAnnotation2D::new("G44", 7.65, 115.0);
         offset_pk.label_offset_pt = Some([22.0, -18.0]);
         ov_spec.peaks.push(offset_pk);
@@ -3198,11 +3483,20 @@ mod tests {
         verify_pdf_14_structure(&pdf, 1);
 
         let pdf_text = String::from_utf8_lossy(&pdf);
-        assert!(pdf_text.contains("re W n"), "expected PDF clipping rect `W n`");
-        assert!(pdf_text.contains("[2.60 1.70] 0 d"), "expected dashed negative contour style");
+        assert!(
+            pdf_text.contains("re W n"),
+            "expected PDF clipping rect `W n`"
+        );
+        assert!(
+            pdf_text.contains("[2.60 1.70] 0 d"),
+            "expected dashed negative contour style"
+        );
         assert!(pdf_text.contains(r"1H \(ppm\)"), "expected 1H axis label");
         assert!(pdf_text.contains(r"15N \(ppm\)"), "expected 15N axis label");
-        assert!(pdf_text.contains("Apo 15N-HSQC"), "expected Bruker-style legend title");
+        assert!(
+            pdf_text.contains("Apo 15N-HSQC"),
+            "expected Bruker-style legend title"
+        );
         assert!(pdf_text.contains("A29"), "expected peak label A29");
         assert!(pdf_text.contains("G44"), "expected callout peak label G44");
     }
@@ -3241,15 +3535,28 @@ mod tests {
 
     #[test]
     fn test_summary_figure_multipage_pdf_and_colormap() {
-        assert_eq!(sample_csp_linear_gray_yl_or_rd(0.0), RgbaColor::rgb(0xE2, 0xE8, 0xF0));
-        assert_eq!(sample_csp_linear_gray_yl_or_rd(0.5), RgbaColor::rgb(0xF5, 0x9E, 0x0B));
-        assert_eq!(sample_csp_linear_gray_yl_or_rd(1.0), RgbaColor::rgb(0xB9, 0x1C, 0x1C));
+        assert_eq!(
+            sample_csp_linear_gray_yl_or_rd(0.0),
+            RgbaColor::rgb(0xE2, 0xE8, 0xF0)
+        );
+        assert_eq!(
+            sample_csp_linear_gray_yl_or_rd(0.5),
+            RgbaColor::rgb(0xF5, 0x9E, 0x0B)
+        );
+        assert_eq!(
+            sample_csp_linear_gray_yl_or_rd(1.0),
+            RgbaColor::rgb(0xB9, 0x1C, 0x1C)
+        );
 
         let residues: Vec<ResidueBarDatum> = (1..=20)
             .map(|seq| ResidueBarDatum {
                 seq_id: seq,
                 label: format!("R{seq}"),
-                csp_ppm: if seq == 8 || seq == 14 { 0.21 } else { 0.02 + (seq as f64) * 0.003 },
+                csp_ppm: if seq == 8 || seq == 14 {
+                    0.21
+                } else {
+                    0.02 + (seq as f64) * 0.003
+                },
                 retention_pct: Some(if seq == 8 { 32.0 } else { 95.0 }),
                 low_snr: seq == 3,
                 highlighted: seq == 8 || seq == 14,
@@ -3397,8 +3704,17 @@ mod tests {
         assert!(extract_contour_polylines(&spec, disjoint, 100.0, [0.0, 0.0]).is_empty());
 
         verify_pdf_14_structure(&assemble_multi_page_pdf(&[]), 1);
-        verify_pdf_14_structure(&render_overlay_2d_pdf(&OverlayPdfSpec::new("Empty", view_asc, vec![])), 1);
-        verify_pdf_14_structure(&render_zoom_strip_grid_pdf(&ZoomGridPdfSpec::new("Empty", vec![], vec![], 2, 2)), 1);
-        verify_pdf_14_structure(&render_csp_kd_summary_pdf(&SummaryFigurePdfSpec::default()), 1);
+        verify_pdf_14_structure(
+            &render_overlay_2d_pdf(&OverlayPdfSpec::new("Empty", view_asc, vec![])),
+            1,
+        );
+        verify_pdf_14_structure(
+            &render_zoom_strip_grid_pdf(&ZoomGridPdfSpec::new("Empty", vec![], vec![], 2, 2)),
+            1,
+        );
+        verify_pdf_14_structure(
+            &render_csp_kd_summary_pdf(&SummaryFigurePdfSpec::default()),
+            1,
+        );
     }
 }
