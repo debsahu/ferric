@@ -51,6 +51,13 @@ use nmr_core::excited_state::{
     parse_exchange_observations_tsv_with_meta, parse_ground_shifts_str, AltConformerInput,
     ExchangeShiftObservation, ExcitedStateConfig,
 };
+use nmr_core::fig_pdf::{
+    default_publication_palette, format_pymol_csp_script, render_csp_kd_summary_pdf,
+    render_multi_page_pdf, ContourViewBox, IsothermCurveSeries, OverlayLayerPdf, OverlayPdfSpec,
+    PeakAnnotation2D, PdfFigurePage, PyMolCspSpec, PyMolHotspotResidue, PyMolResidueCsp,
+    ResidueBarDatum, SummaryFigurePdfSpec, ThresholdLineSpec, ZoomConditionLayer, ZoomGridPdfSpec,
+    ZoomPanelSpec,
+};
 use nmr_core::nmrstar::{read_star, read_star_all_atoms};
 use nmr_core::peaks::read_peaks;
 use nmr_core::picker::{pick_c13_hsqc_2d, pick_hsqc_2d, PickerConfig};
@@ -1382,12 +1389,17 @@ fn format_legacy_csp_csv(res: &CspGlobalFitResult) -> String {
     out
 }
 
-fn summarize_pdb_mapping(
+struct ResolvedPdbMapping {
+    primary_chain: String,
+    offset: i32,
+    mapped: Vec<(i32, String, f64)>,
+}
+
+fn resolve_pdb_mapping(
     pdb_path: &Path,
     explicit_offset: Option<i32>,
-    csp_cap: Option<f64>,
     residues_and_scores: &[(i32, &str, f64)],
-) -> Result<(), String> {
+) -> Result<ResolvedPdbMapping, String> {
     let model = StructureModel::parse_file(pdb_path, false)?;
     if model.residues.is_empty() {
         return Err(format!("no residues found in PDB/CIF '{}'", pdb_path.display()));
@@ -1435,19 +1447,41 @@ fn summarize_pdb_mapping(
     if explicit_offset.is_some() {
         pdb_set = model.residues.iter().map(|r| r.seq_id).collect();
     }
-    let mut mapped: Vec<(i32, &str, f64)> = residues_and_scores
+    let mapped = residues_and_scores
         .iter()
         .filter_map(|&(sid, rn, score)| {
             let pdb_sid = sid + offset;
-            pdb_set.contains(&pdb_sid).then(|| {
-                let capped = csp_cap.map_or(score, |cap| score.min(cap));
-                (pdb_sid, rn, capped)
-            })
+            pdb_set
+                .contains(&pdb_sid)
+                .then(|| (pdb_sid, rn.to_string(), score))
         })
         .collect();
-    let n_mapped = mapped.len();
-    mapped.sort_by(|a, b| b.2.total_cmp(&a.2));
-    let top_str: Vec<String> = mapped
+
+    Ok(ResolvedPdbMapping {
+        primary_chain,
+        offset,
+        mapped,
+    })
+}
+
+fn summarize_pdb_mapping(
+    pdb_path: &Path,
+    explicit_offset: Option<i32>,
+    csp_cap: Option<f64>,
+    residues_and_scores: &[(i32, &str, f64)],
+) -> Result<ResolvedPdbMapping, String> {
+    let resolved = resolve_pdb_mapping(pdb_path, explicit_offset, residues_and_scores)?;
+    let n_mapped = resolved.mapped.len();
+    let mut ranked: Vec<(i32, &str, f64)> = resolved
+        .mapped
+        .iter()
+        .map(|(sid, rn, sc)| {
+            let capped = csp_cap.map_or(*sc, |cap| sc.min(cap));
+            (*sid, rn.as_str(), capped)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let top_str: Vec<String> = ranked
         .iter()
         .take(5)
         .filter(|x| x.2 > 0.0)
@@ -1459,29 +1493,454 @@ fn summarize_pdb_mapping(
     println!(
         "PDB 3D mapping ('{}' chain {}, offset={:+}, mapped={}/{} residues{}): top=[{}]",
         pdb_path.display(),
-        primary_chain,
-        offset,
+        resolved.primary_chain,
+        resolved.offset,
         n_mapped,
         residues_and_scores.len(),
         cap_note,
         top_str.join(", ")
     );
-    Ok(())
+    Ok(resolved)
 }
 
-fn emit_pending_export_notes(report_pdf: &Option<PathBuf>, pymol_out: &Option<PathBuf>) {
-    if let Some(ref pdf) = report_pdf {
-        eprintln!(
-            "Note: --report-pdf '{}' accepted; vector PDF export via nmr_core::fig_pdf will be wired after Phase 28 integration.",
-            pdf.display()
-        );
+fn build_pymol_csp_script_for_cli(
+    pdb_path: Option<&Path>,
+    explicit_offset: Option<i32>,
+    csp_cap: Option<f64>,
+    resolved_pdb: Option<&ResolvedPdbMapping>,
+    residues_and_scores: &[(i32, &str, f64)],
+    threshold_2sigma_ppm: f64,
+) -> String {
+    let (chain, mapped): (String, Vec<(i32, String, f64)>) = if let Some(rp) = resolved_pdb {
+        (rp.primary_chain.clone(), rp.mapped.clone())
+    } else {
+        let off = explicit_offset.unwrap_or(0);
+        (
+            "A".to_string(),
+            residues_and_scores
+                .iter()
+                .map(|&(sid, rn, sc)| (sid + off, rn.to_string(), sc))
+                .collect(),
+        )
+    };
+
+    let residues: Vec<PyMolResidueCsp> = mapped
+        .iter()
+        .filter(|(_, _, sc)| sc.is_finite() && *sc >= 0.0)
+        .map(|(sid, rn, sc)| PyMolResidueCsp {
+            chain: chain.clone(),
+            seq_id: *sid,
+            res_name: rn.clone(),
+            csp_ppm: *sc,
+        })
+        .collect();
+
+    let mut ranked = mapped.clone();
+    ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let min_hot = threshold_2sigma_ppm.max(1e-6);
+    let mut hotspots: Vec<PyMolHotspotResidue> = ranked
+        .iter()
+        .filter(|(_, _, sc)| sc.is_finite() && *sc >= min_hot)
+        .take(8)
+        .map(|(sid, rn, _)| PyMolHotspotResidue {
+            chain: chain.clone(),
+            seq_id: *sid,
+            label: format!("{rn}{sid}"),
+        })
+        .collect();
+    if hotspots.is_empty() {
+        hotspots = ranked
+            .iter()
+            .filter(|(_, _, sc)| sc.is_finite() && *sc > 1e-6)
+            .take(5)
+            .map(|(sid, rn, _)| PyMolHotspotResidue {
+                chain: chain.clone(),
+                seq_id: *sid,
+                label: format!("{rn}{sid}"),
+            })
+            .collect();
     }
-    if let Some(ref pml) = pymol_out {
-        eprintln!(
-            "Note: --pymol-out '{}' accepted; PyMOL script export via nmr_core::fig_pdf will be wired after Phase 28 integration.",
-            pml.display()
-        );
+
+    let max_obs = residues
+        .iter()
+        .map(|r| r.csp_ppm)
+        .fold(0.0_f64, f64::max)
+        .max(0.05);
+    let spec = PyMolCspSpec {
+        structure_path: pdb_path
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "structure.pdb".to_string()),
+        csp_cap_ppm: csp_cap.filter(|c| c.is_finite() && *c > 0.0).unwrap_or(max_obs),
+        residues,
+        hotspots,
+        ..PyMolCspSpec::default()
+    };
+    format_pymol_csp_script(&spec)
+}
+
+fn compute_kd_curve_r2(points: &[[f64; 2]], protein_um: f64, kd_um: f64, amp: f64) -> f64 {
+    if points.len() < 2 {
+        return 0.0;
     }
+    let mean_y = points.iter().map(|p| p[1]).sum::<f64>() / (points.len() as f64);
+    let mut ss_tot = 0.0;
+    let mut ss_res = 0.0;
+    for &[l_um, y] in points {
+        let yhat = amp * nmr_core::csp::quadratic_bound_fraction(protein_um, l_um, kd_um);
+        ss_tot += (y - mean_y).powi(2);
+        ss_res += (y - yhat).powi(2);
+    }
+    if ss_tot <= 1e-12 {
+        1.0
+    } else {
+        (1.0 - ss_res / ss_tot).clamp(0.0, 1.0)
+    }
+}
+
+fn build_kd_isotherms_from_series(res: &LigandSeriesAnalysisResult) -> Vec<IsothermCurveSeries> {
+    let n_nonzero_l = res.ligand_concs_um.iter().filter(|&&l| l > 0.0).count();
+    if n_nonzero_l < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let p_nom = res.protein_concs_um.first().copied().unwrap_or(100.0).max(1e-3);
+
+    if let Some(ref ffit) = res.fast_kd_fit {
+        let mut ranked: Vec<&nmr_core::csp::ResidueCspTrajectory> =
+            ffit.trajectories.iter().collect();
+        ranked.sort_by(|a, b| b.max_observed_csp_ppm.total_cmp(&a.max_observed_csp_ppm));
+        for (idx, traj) in ranked.into_iter().take(6).enumerate() {
+            let pts: Vec<[f64; 2]> = traj
+                .points
+                .iter()
+                .filter_map(|pt| pt.csp_ppm.map(|y| [pt.ligand_conc_um, y]))
+                .collect();
+            if pts.len() < 2 {
+                continue;
+            }
+            let dmax = ffit
+                .global_ddelta_max_by_seq_id
+                .iter()
+                .find(|&&(sid, _, _)| sid == traj.seq_id)
+                .map(|&(_, dm, _)| dm)
+                .unwrap_or(traj.max_observed_csp_ppm.max(0.01));
+            let r2 = compute_kd_curve_r2(&pts, p_nom, ffit.global_kd_um, dmax);
+            let (col, _) = default_publication_palette(idx);
+            out.push(IsothermCurveSeries {
+                label: format!("{}{} (Fast CSP)", traj.res_name, traj.seq_id),
+                color: col,
+                points: pts,
+                protein_conc_um: p_nom,
+                kd_um: ffit.global_kd_um,
+                kd_err_um: Some(ffit.global_kd_sd_um),
+                amplitude: dmax,
+                r_squared: r2,
+                fitted_curve: Vec::new(),
+                x_axis_label: Some("Total [L] (uM)".to_string()),
+                y_axis_label: Some("CSP (ppm)".to_string()),
+            });
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    if let Some(ref dfit) = res.apo_depletion_kd_fit {
+        let mut candidates: Vec<_> = res
+            .residues
+            .iter()
+            .filter(|r| !r.low_snr && r.apo_depletion_max.unwrap_or(0.0) > 0.10)
+            .collect();
+        candidates.sort_by(|a, b| {
+            b.apo_depletion_max
+                .unwrap_or(0.0)
+                .total_cmp(&a.apo_depletion_max.unwrap_or(0.0))
+        });
+        for (idx, r) in candidates.into_iter().take(6).enumerate() {
+            let pts: Vec<[f64; 2]> = res
+                .ligand_concs_um
+                .iter()
+                .zip(r.apo_retention_by_step.iter())
+                .filter_map(|(&l_um, ret)| ret.map(|rv| [l_um, (1.0 - rv).clamp(0.0, 1.25)]))
+                .collect();
+            if pts.len() < 2 {
+                continue;
+            }
+            let r2 = compute_kd_curve_r2(&pts, p_nom, dfit.kd_um, 1.0);
+            let (col, _) = default_publication_palette(idx);
+            out.push(IsothermCurveSeries {
+                label: format!("{}{} (Apo Depl.)", r.res_name, r.seq_id),
+                color: col,
+                points: pts,
+                protein_conc_um: p_nom,
+                kd_um: dfit.kd_um,
+                kd_err_um: Some(dfit.kd_sd_um),
+                amplitude: 1.0,
+                r_squared: r2,
+                fitted_curve: Vec::new(),
+                x_axis_label: Some("Total [L] (uM)".to_string()),
+                y_axis_label: Some("1 - I/I0".to_string()),
+            });
+        }
+    }
+    out
+}
+
+fn write_2d_series_report_pdf(
+    pdf_path: &Path,
+    conditions: &[LigandSeriesCondition],
+    res: &LigandSeriesAnalysisResult,
+    csp_cap: Option<f64>,
+) -> Result<(), String> {
+    if conditions.is_empty() {
+        return Err("cannot write 2D CSP PDF report with zero spectrum conditions".to_string());
+    }
+    let apo_noise = res.noise_mad_by_step.first().copied().unwrap_or(1.0).max(1e-6);
+    let view_2d = ContourViewBox::from_spectrum_y_ascending(&conditions[0].spectrum);
+
+    let overlay_layers: Vec<OverlayLayerPdf<'_>> = conditions
+        .iter()
+        .enumerate()
+        .map(|(i, cond)| {
+            let scale = res.scale_factors.get(i).copied().unwrap_or(1.0).max(1e-6);
+            let base = (apo_noise * 5.0) / scale;
+            OverlayLayerPdf::new(&cond.spectrum, &cond.label, base, i)
+        })
+        .collect();
+
+    let mut ranked = res.residues.clone();
+    ranked.sort_by(|a, b| {
+        b.low_snr
+            .cmp(&a.low_snr)
+            .then_with(|| b.effective_csp_ppm.total_cmp(&a.effective_csp_ppm))
+    });
+
+    let mut peaks = Vec::new();
+    for r in ranked
+        .iter()
+        .filter(|r| !r.low_snr && r.significant_binding_site)
+        .take(16)
+    {
+        peaks.push(PeakAnnotation2D::new(
+            format!("{}{}", r.res_name, r.seq_id),
+            r.apo_h_ppm,
+            r.apo_n_ppm,
+        ));
+    }
+
+    let mut overlay_spec = OverlayPdfSpec::new(
+        "FERRIC 2D NMR Ligand-Binding Overlay",
+        view_2d,
+        overlay_layers,
+    );
+    overlay_spec.subtitle = Some(format!(
+        "Regime: {}  |  {} conditions  |  {} significant sites (>=2sigma)",
+        res.resolved_mode.as_str(),
+        conditions.len(),
+        res.thresholds.significant_seq_ids.len()
+    ));
+    overlay_spec.peaks = peaks;
+
+    let mut pages = vec![PdfFigurePage::Overlay2D(overlay_spec)];
+
+    // Page 2: Slow-exchange / hotspot zoom grid
+    let zoom_panels: Vec<ZoomPanelSpec> = ranked
+        .iter()
+        .filter(|r| !r.low_snr && r.effective_csp_ppm > 0.0)
+        .take(8)
+        .map(|r| ZoomPanelSpec {
+            title: format!("{}{}", r.res_name, r.seq_id),
+            subtitle: r.matched_bound_peak.map(|(bh, bn)| format!("Bound ({bh:.2}, {bn:.1})")),
+            view: ContourViewBox::around_point(r.apo_h_ppm, r.apo_n_ppm, 0.14, 0.70, false),
+            apo_h_ppm: r.apo_h_ppm,
+            apo_n_ppm: r.apo_n_ppm,
+            bound_peak_ppm: r.matched_bound_peak.map(|(bh, bn)| [bh, bn]),
+            retention_pct: r.apo_retention_last.map(|v| v * 100.0),
+            csp_ppm: Some(r.effective_csp_ppm),
+            low_snr: r.low_snr,
+        })
+        .collect();
+    if !zoom_panels.is_empty() {
+        let zoom_layers: Vec<ZoomConditionLayer<'_>> = conditions
+            .iter()
+            .enumerate()
+            .map(|(i, cond)| {
+                let scale = res.scale_factors.get(i).copied().unwrap_or(1.0).max(1e-6);
+                let base = (apo_noise * 5.0) / scale;
+                ZoomConditionLayer::new(&cond.spectrum, &cond.label, base, i)
+            })
+            .collect();
+        pages.push(PdfFigurePage::ZoomStripGrid(ZoomGridPdfSpec::new(
+            "Top Binding Hotspot Zoom Strips",
+            zoom_layers,
+            zoom_panels,
+            4,
+            2,
+        )));
+    }
+
+    // Page 3: CSP / retention bar chart + Kd isotherms
+    let residue_bars: Vec<ResidueBarDatum> = res
+        .residues
+        .iter()
+        .map(|r| ResidueBarDatum {
+            seq_id: r.seq_id,
+            label: format!("{}{}", r.res_name, r.seq_id),
+            csp_ppm: r.effective_csp_ppm,
+            retention_pct: r.apo_retention_last.map(|v| v * 100.0),
+            low_snr: r.low_snr,
+            highlighted: r.significant_binding_site,
+        })
+        .collect();
+    let max_csp = residue_bars
+        .iter()
+        .map(|b| b.csp_ppm)
+        .fold(0.0_f64, f64::max)
+        .max(0.10);
+    let cap_val = csp_cap.filter(|c| c.is_finite() && *c > 0.0).unwrap_or(max_csp);
+    let kd_summary = res.primary_kd_um.map(|kd| match res.primary_kd_sd_um {
+        Some(sd) => format!("Global 1:1 Kd = {kd:.2} +- {sd:.2} uM"),
+        None => format!("Global 1:1 Kd = {kd:.2} uM"),
+    });
+    let summary_spec = SummaryFigurePdfSpec {
+        title: "Per-Residue CSP, Apo Intensity Retention & Binding Summary".to_string(),
+        subtitle: Some(format!(
+            "Regime: {}  |  Significant (>=2sigma): {}",
+            res.resolved_mode.as_str(),
+            res.thresholds.significant_seq_ids.len()
+        )),
+        residues: residue_bars,
+        csp_cap_ppm: cap_val,
+        show_retention_panel: res.residues.iter().any(|r| r.apo_retention_last.is_some()),
+        thresholds: vec![
+            ThresholdLineSpec {
+                value: res.thresholds.threshold_1sigma_ppm,
+                label: "mean + 1sigma".to_string(),
+                color: default_publication_palette(5).0,
+                dashed: true,
+            },
+            ThresholdLineSpec {
+                value: res.thresholds.threshold_2sigma_ppm,
+                label: "mean + 2sigma".to_string(),
+                color: default_publication_palette(0).1,
+                dashed: true,
+            },
+        ],
+        kd_plots: build_kd_isotherms_from_series(res),
+        kd_global_summary: kd_summary,
+        ..SummaryFigurePdfSpec::default()
+    };
+    pages.push(PdfFigurePage::Summary(summary_spec));
+
+    let pdf_bytes = render_multi_page_pdf(&pages);
+    fs::write(pdf_path, pdf_bytes)
+        .map_err(|e| format!("failed to write '{}': {e}", pdf_path.display()))
+}
+
+fn write_legacy_csp_report_pdf(
+    pdf_path: &Path,
+    fit: &CspGlobalFitResult,
+    csp_cap: Option<f64>,
+) -> Result<(), String> {
+    let residue_bars: Vec<ResidueBarDatum> = fit
+        .residue_fits
+        .iter()
+        .map(|r| ResidueBarDatum {
+            seq_id: r.seq_id,
+            label: format!("{}{}", r.res_name, r.seq_id),
+            csp_ppm: r.max_observed_csp_ppm,
+            retention_pct: None,
+            low_snr: false,
+            highlighted: r.significant_binding_site,
+        })
+        .collect();
+    let max_csp = residue_bars
+        .iter()
+        .map(|b| b.csp_ppm)
+        .fold(0.0_f64, f64::max)
+        .max(0.10);
+    let mut ranked_fits: Vec<&nmr_core::csp::ResidueKdFit> = fit.residue_fits.iter().collect();
+    ranked_fits.sort_by(|a, b| b.max_observed_csp_ppm.total_cmp(&a.max_observed_csp_ppm));
+
+    let p_nom = fit
+        .trajectories
+        .first()
+        .and_then(|t| t.points.first())
+        .map(|p| p.protein_conc_um)
+        .unwrap_or(100.0)
+        .max(1e-3);
+    let mut kd_plots = Vec::new();
+    for (idx, rf) in ranked_fits.into_iter().take(6).enumerate() {
+        let Some(traj) = fit.trajectories.iter().find(|t| t.seq_id == rf.seq_id) else {
+            continue;
+        };
+        let pts: Vec<[f64; 2]> = traj
+            .points
+            .iter()
+            .filter_map(|p| p.csp_ppm.map(|y| [p.ligand_conc_um, y]))
+            .collect();
+        if pts.len() < 2 {
+            continue;
+        }
+        let dmax = fit
+            .global_ddelta_max_by_seq_id
+            .iter()
+            .find(|&&(sid, _, _)| sid == rf.seq_id)
+            .map(|&(_, dm, _)| dm)
+            .unwrap_or(rf.ddelta_max_ppm);
+        let r2 = compute_kd_curve_r2(&pts, p_nom, fit.global_kd_um, dmax);
+        let (col, _) = default_publication_palette(idx);
+        kd_plots.push(IsothermCurveSeries {
+            label: format!("{}{} (Kd={:.1} uM)", rf.res_name, rf.seq_id, rf.kd_um),
+            color: col,
+            points: pts,
+            protein_conc_um: p_nom,
+            kd_um: fit.global_kd_um,
+            kd_err_um: Some(fit.global_kd_sd_um),
+            amplitude: dmax,
+            r_squared: r2,
+            fitted_curve: Vec::new(),
+            x_axis_label: Some("Total [L] (uM)".to_string()),
+            y_axis_label: Some("CSP (ppm)".to_string()),
+        });
+    }
+
+    let summary = SummaryFigurePdfSpec {
+        title: "Fast-Exchange Ligand Titration CSP & 1:1 Tight-Binding Kd".to_string(),
+        subtitle: Some(format!(
+            "{} residues  |  {} >=2sigma pocket sites",
+            fit.residue_fits.len(),
+            fit.thresholds.significant_seq_ids.len()
+        )),
+        residues: residue_bars,
+        csp_cap_ppm: csp_cap.filter(|c| c.is_finite() && *c > 0.0).unwrap_or(max_csp),
+        show_retention_panel: false,
+        thresholds: vec![
+            ThresholdLineSpec {
+                value: fit.thresholds.threshold_1sigma_ppm,
+                label: "mean + 1sigma".to_string(),
+                color: default_publication_palette(5).0,
+                dashed: true,
+            },
+            ThresholdLineSpec {
+                value: fit.thresholds.threshold_2sigma_ppm,
+                label: "mean + 2sigma".to_string(),
+                color: default_publication_palette(0).1,
+                dashed: true,
+            },
+        ],
+        kd_plots,
+        kd_global_summary: Some(format!(
+            "Global 1:1 Kd = {:.2} +- {:.2} uM (95% CI [{:.2}, {:.2}] uM)",
+            fit.global_kd_um,
+            fit.global_kd_sd_um,
+            fit.global_kd_ci95_low_um,
+            fit.global_kd_ci95_high_um
+        )),
+        ..SummaryFigurePdfSpec::default()
+    };
+    let bytes = render_csp_kd_summary_pdf(&summary);
+    fs::write(pdf_path, bytes).map_err(|e| format!("failed to write '{}': {e}", pdf_path.display()))
 }
 
 pub fn run_csp_cli(args: &[String]) -> Result<(), String> {
@@ -1914,15 +2373,31 @@ pub fn run_csp_cli(args: &[String]) -> Result<(), String> {
             fs::write(jp, js).map_err(|e| format!("failed to write '{}': {e}", jp.display()))?;
         }
 
-        if let Some(ref pdb) = pdb_path {
-            let pairs: Vec<(i32, &str, f64)> = res
-                .residues
-                .iter()
-                .map(|r| (r.seq_id, r.res_name.as_str(), r.effective_csp_ppm))
-                .collect();
-            summarize_pdb_mapping(pdb, pdb_offset, csp_cap, &pairs)?;
+        let score_pairs: Vec<(i32, &str, f64)> = res
+            .residues
+            .iter()
+            .map(|r| (r.seq_id, r.res_name.as_str(), r.effective_csp_ppm))
+            .collect();
+        let resolved_pdb = if let Some(ref pdb) = pdb_path {
+            Some(summarize_pdb_mapping(pdb, pdb_offset, csp_cap, &score_pairs)?)
+        } else {
+            None
+        };
+        if let Some(ref pdf) = report_pdf {
+            write_2d_series_report_pdf(pdf, &conditions, &res, csp_cap)?;
         }
-        emit_pending_export_notes(&report_pdf, &pymol_out);
+        if let Some(ref pml) = pymol_out {
+            let script = build_pymol_csp_script_for_cli(
+                pdb_path.as_deref(),
+                pdb_offset,
+                csp_cap,
+                resolved_pdb.as_ref(),
+                &score_pairs,
+                res.thresholds.threshold_2sigma_ppm,
+            );
+            fs::write(pml, script)
+                .map_err(|e| format!("failed to write '{}': {e}", pml.display()))?;
+        }
 
         for w in &res.warnings {
             eprintln!("Warning: {w}");
@@ -2034,15 +2509,30 @@ pub fn run_csp_cli(args: &[String]) -> Result<(), String> {
         let js = format_csp_json(&fit)?;
         fs::write(jp, js).map_err(|e| format!("failed to write '{}': {e}", jp.display()))?;
     }
-    if let Some(ref pdb) = pdb_path {
-        let pairs: Vec<(i32, &str, f64)> = fit
-            .residue_fits
-            .iter()
-            .map(|r| (r.seq_id, r.res_name.as_str(), r.max_observed_csp_ppm))
-            .collect();
-        summarize_pdb_mapping(pdb, pdb_offset, csp_cap, &pairs)?;
+    let score_pairs: Vec<(i32, &str, f64)> = fit
+        .residue_fits
+        .iter()
+        .map(|r| (r.seq_id, r.res_name.as_str(), r.max_observed_csp_ppm))
+        .collect();
+    let resolved_pdb = if let Some(ref pdb) = pdb_path {
+        Some(summarize_pdb_mapping(pdb, pdb_offset, csp_cap, &score_pairs)?)
+    } else {
+        None
+    };
+    if let Some(ref pdf) = report_pdf {
+        write_legacy_csp_report_pdf(pdf, &fit, csp_cap)?;
     }
-    emit_pending_export_notes(&report_pdf, &pymol_out);
+    if let Some(ref pml) = pymol_out {
+        let script = build_pymol_csp_script_for_cli(
+            pdb_path.as_deref(),
+            pdb_offset,
+            csp_cap,
+            resolved_pdb.as_ref(),
+            &score_pairs,
+            fit.thresholds.threshold_2sigma_ppm,
+        );
+        fs::write(pml, script).map_err(|e| format!("failed to write '{}': {e}", pml.display()))?;
+    }
 
     println!(
         "CSP titration global 1:1 tight-binding fit ({} residues, {} >=2sigma pocket sites, {:.1} ms): Kd = {:.3} +- {:.3} uM (95% CI [{:.3}, {:.3}] uM; naive MM = {:.3} uM)",
@@ -2666,6 +3156,19 @@ mod csp_cli_unit_tests {
         let csv_txt = fs::read_to_string(&out_csv).unwrap();
         assert!(csv_txt.contains("seq_index,seq_id,res_name"));
         assert!(csv_txt.contains("min_bound_csp_ppm"));
+
+        assert!(out_pdf.is_file(), "vector PDF report must be written");
+        let pdf_bytes = fs::read(&out_pdf).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+        assert!(pdf_bytes.windows(5).any(|w| w == b"%%EOF"));
+        let pdf_txt = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_txt.contains("/Count 3"), "multi-page PDF (overlay + zooms + summary): {pdf_txt}");
+
+        assert!(out_pml.is_file(), "PyMOL CSP script must be written");
+        let pml_txt = fs::read_to_string(&out_pml).unwrap();
+        assert!(pml_txt.contains("spectrum b, 0xe2e8f0 0xfef08a 0xf59e0b 0xea580c 0xb91c1c"));
+        assert!(pml_txt.contains("maximum=0.3000"));
+        assert!(pml_txt.contains("cartoon_putty_transform, 0"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

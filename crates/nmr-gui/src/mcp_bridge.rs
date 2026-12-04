@@ -407,6 +407,7 @@ pub const fn workbench_action_is_destructive(action: WorkbenchAction) -> bool {
         action,
         WorkbenchAction::ResetWorkspace
             | WorkbenchAction::LoadUbiquitinDemo
+            | WorkbenchAction::LoadDemoSuite
             | WorkbenchAction::LoadSessionNef
             | WorkbenchAction::LoadPathOrSpectrum
             | WorkbenchAction::ReSimulateSyntheticNoise
@@ -8142,6 +8143,7 @@ mod tests {
         for d in [
             "ResetWorkspace",
             "LoadUbiquitinDemo",
+            "LoadDemoSuite",
             "LoadSessionNef",
             "LoadPathOrSpectrum",
             "ReSimulateSyntheticNoise",

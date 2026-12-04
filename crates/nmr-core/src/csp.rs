@@ -1165,9 +1165,11 @@ fn parse_seq_and_atom_suffix(rest: &str) -> Option<(i32, String)> {
     Some((seq_id, atom.to_string()))
 }
 
+type ParsedSparkyAssignment = (String, i32, String, String, bool);
+
 fn parse_sparky_assignment_token(
     raw_tok: &str,
-) -> Option<Result<(String, i32, String, String, bool), String>> {
+) -> Option<Result<ParsedSparkyAssignment, String>> {
     let tok = raw_tok.trim();
     if tok.is_empty()
         || tok.contains('?')
@@ -1914,10 +1916,8 @@ pub fn align_peak_list_to_2d_spectrum(
         let matched_grid_pts: Vec<(usize, usize)> = assignment
             .iter()
             .enumerate()
-            .filter_map(|(r, &col)| {
-                (col < n_obs && cost[r][col] <= gate_sq)
-                    .then(|| (obs_peaks[col].ih, obs_peaks[col].in_idx))
-            })
+            .filter(|&(r, &col)| col < n_obs && cost[r][col] <= gate_sq)
+            .map(|(_, &col)| (obs_peaks[col].ih, obs_peaks[col].in_idx))
             .collect();
 
         for (r, entry) in entries.iter_mut().enumerate() {

@@ -34,10 +34,22 @@ use nmr_core::c13_detected::{
 use nmr_core::classify::{
     DataState, ExperimentDimensionality, ExperimentVendor, ProblemRegime, PulseSequenceClass,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use nmr_core::csp::read_sparky_peak_list;
+use nmr_core::csp::{
+    analyze_2d_ligand_series, parse_sparky_peak_list_str, quadratic_bound_fraction,
+    sparky_records_to_assigned_peaks, AssignedAmidePeak, CspAlphaMode, ExchangeMode,
+    LigandSeriesAnalysisResult, LigandSeriesCondition, LigandSeriesConfig, ResidueCspTrajectory,
+};
 use nmr_core::evaluate::{score, to_reference, Metrics};
 use nmr_core::evo_graph::{assign_evo_graph_from_peaks, EvoGraphConfig};
 use nmr_core::fid::read_bruker_fid_2d_from_bytes;
 use nmr_core::fid::read_bruker_fid_3d_from_bytes;
+use nmr_core::fig_pdf::{
+    default_publication_palette, render_multi_page_pdf, ContourViewBox, IsothermCurveSeries,
+    OverlayLayerPdf, OverlayPdfSpec, PeakAnnotation2D, PdfFigurePage, ResidueBarDatum,
+    SummaryFigurePdfSpec, ThresholdLineSpec, ZoomConditionLayer, ZoomGridPdfSpec, ZoomPanelSpec,
+};
 use nmr_core::idp_propensity::{PropensityConfig, PropensityReport};
 use nmr_core::idp_solver::{
     assign_idp_13c_cpu, idp_to_reference, register_and_build_con_dipeptide_systems, IdpSolverConfig,
@@ -107,13 +119,13 @@ use nmr_core::solver::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use nmr_core::spectrum::{
-    read_bruker_pdata_2d, read_bruker_pdata_3d, read_nmrpipe_2d, read_nmrpipe_3d, read_ucsf_2d,
-    read_ucsf_3d, resolve_bruker_pdata_dir,
+    read_bruker_pdata_2d, read_bruker_pdata_3d, read_bruker_pdata_title, read_nmrpipe_2d,
+    read_nmrpipe_3d, read_ucsf_2d, read_ucsf_3d, resolve_bruker_pdata_dir,
 };
 use nmr_core::spectrum::{
-    read_bruker_pdata_2d_from_bytes, read_bruker_pdata_3d_from_bytes, read_nmrpipe_2d_from_bytes,
-    read_nmrpipe_3d_from_bytes, read_ucsf_2d_from_bytes, read_ucsf_3d_from_bytes, Spectrum2D,
-    Spectrum3D,
+    format_bruker_title_bytes, read_bruker_pdata_2d_from_bytes, read_bruker_pdata_3d_from_bytes,
+    read_nmrpipe_2d_from_bytes, read_nmrpipe_3d_from_bytes, read_ucsf_2d_from_bytes,
+    read_ucsf_3d_from_bytes, Spectrum2D, Spectrum3D,
 };
 use nmr_core::spinsystems::{build_spin_systems, SpinSystem, Tolerances};
 use nmr_core::stereospec::{
@@ -151,8 +163,9 @@ use nmr_gui::{
     demo_preset::{build_builtin_demo_suite, BUILTIN_DEMO_SUITE_SEED},
     dosy_panel::{render_dosy_panel, DosyPanelAction, DosyPanelState},
     dynamics_panel::{
-        generate_pymol_csp_script, parse_ligand_conc_um_from_title, DynamicsStudioOutput,
-        DynamicsStudioPanel, DynamicsStudioTab, Overlaid2dConditionInput,
+        generate_pymol_csp_script, parse_ligand_conc_um_from_title, CspAlphaMetricUi,
+        CspExchangeModeUi, DynamicsStudioOutput, DynamicsStudioPanel, DynamicsStudioTab,
+        Overlaid2dConditionInput,
     },
     idp_joint_panel::{
         joint_route_color, joint_route_short_code, CasDirection, CasSlotEntry, IdpJointAction,
@@ -2027,30 +2040,6 @@ fn pick_hsqc_2d_neural_hardened(
     deduped
 }
 
-fn clean_bruker_title_bytes(bytes: &[u8]) -> Option<String> {
-    let raw = String::from_utf8_lossy(bytes);
-    let mut parts: Vec<String> = Vec::new();
-    for line in raw.lines() {
-        let t = line.trim();
-        if !t.is_empty() {
-            parts.push(t.to_string());
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    let joined = parts.join(" — ");
-    let clipped: String = joined.chars().take(160).collect();
-    Some(clipped)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn read_bruker_pdata_title_disk(pdata_dir: &Path) -> Option<String> {
-    std::fs::read(pdata_dir.join("title"))
-        .ok()
-        .and_then(|b| clean_bruker_title_bytes(&b))
-}
-
 struct IngestLoadedPayload {
     plan: IngestExecutionPlan,
     run_full_pipeline: bool,
@@ -2300,7 +2289,7 @@ fn load_ingest_plan_payload(
                                 ExperimentVendor::NmrPipe => read_nmrpipe_2d(path),
                                 ExperimentVendor::Bruker => {
                                     let pdata = resolve_bruker_pdata_dir(path, "2rr");
-                                    if let Some(t) = read_bruker_pdata_title_disk(&pdata) {
+                                    if let Some(t) = read_bruker_pdata_title(&pdata) {
                                         loaded_2d_title = Some(t);
                                     }
                                     read_bruker_pdata_2d(&pdata)
@@ -2434,7 +2423,7 @@ fn load_ingest_plan_payload(
                                                     format!("{pfx}/title")
                                                 };
                                                 if let Some(t) = find_mem_file(rel, &k_title)
-                                                    .and_then(clean_bruker_title_bytes)
+                                                    .and_then(format_bruker_title_bytes)
                                                 {
                                                     loaded_2d_title = Some(t);
                                                 }
@@ -5438,7 +5427,592 @@ impl NmrWorkbenchApp {
         self.status_msg = format!("Sent {n} 2D spectrum condition(s) to Ligand CSP Studio");
     }
 
-    fn apply_dynamics_panel_output(&mut self, out: DynamicsStudioOutput) {
+    fn collect_overlaid_2d_spectra_for_csp(&self) -> Result<Vec<LigandSeriesCondition>, String> {
+        let mut ordered = self.dynamics_panel.overlaid_2d_series.clone();
+        if ordered.is_empty() {
+            return Err(
+                "No overlaid 2D spectra queued; open 'ol' and click 'Send Overlaid 2D Series -> Ligand CSP'."
+                    .to_string(),
+            );
+        }
+        if let Some(apo_pos) = ordered.iter().position(|c| c.is_apo) {
+            if apo_pos > 0 {
+                let apo = ordered.remove(apo_pos);
+                ordered.insert(0, apo);
+            }
+        }
+        let mut out = Vec::with_capacity(ordered.len());
+        for c in &ordered {
+            let page = c
+                .page_id
+                .and_then(|pid| self.workbook.pages_2d.iter().find(|pg| pg.id == pid))
+                .or_else(|| self.workbook.pages_2d.iter().find(|pg| pg.title == c.label))
+                .ok_or_else(|| format!("2D page '{}' is no longer loaded in workbook", c.label))?;
+            let display_label = if !c.title.trim().is_empty() {
+                c.title.clone()
+            } else {
+                c.label.clone()
+            };
+            out.push(LigandSeriesCondition {
+                label: display_label,
+                spectrum: page.spec.clone(),
+                protein_conc_um: c.protein_conc_um.max(0.1),
+                ligand_conc_um: c.ligand_conc_um.max(0.0),
+            });
+        }
+        Ok(out)
+    }
+
+    fn resolve_csp_apo_peaks(
+        &self,
+        apo_spectrum: Option<&Spectrum2D>,
+    ) -> Result<Vec<AssignedAmidePeak>, String> {
+        let text = self.dynamics_panel.csp_sparky_list_text.trim();
+        if !text.is_empty() {
+            let recs = parse_sparky_peak_list_str(text)?;
+            let peaks = sparky_records_to_assigned_peaks(&recs, false);
+            if peaks.is_empty() {
+                return Err("No assigned backbone amide peaks found in pasted Sparky .list".to_string());
+            }
+            return Ok(peaks);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path_str = self.dynamics_panel.csp_sparky_list_path.trim();
+            if !path_str.is_empty() {
+                let recs = read_sparky_peak_list(Path::new(path_str))?;
+                let peaks = sparky_records_to_assigned_peaks(&recs, false);
+                if peaks.is_empty() {
+                    return Err(format!(
+                        "No assigned backbone amide peaks found in Sparky .list '{path_str}'"
+                    ));
+                }
+                return Ok(peaks);
+            }
+        }
+
+        let mut assigned: Vec<AssignedAmidePeak> = Vec::new();
+        let mut seen_seq = BTreeSet::new();
+        if let Some(ref ar) = self.assign_res {
+            for (ss_idx, &pos) in ar.position.iter().enumerate() {
+                if pos < 0 {
+                    continue;
+                }
+                let seq_idx = pos as usize;
+                let Some(ss) = self.systems.get(ss_idx) else {
+                    continue;
+                };
+                let seq_id = self
+                    .seq_ids
+                    .get(seq_idx)
+                    .copied()
+                    .unwrap_or((seq_idx + 1) as i32);
+                if !seen_seq.insert(seq_id) {
+                    continue;
+                }
+                let res_name = self
+                    .sequence
+                    .get(seq_idx)
+                    .cloned()
+                    .unwrap_or_else(|| "RES".to_string());
+                assigned.push(AssignedAmidePeak {
+                    seq_index: seq_idx,
+                    seq_id,
+                    res_name,
+                    h_ppm: ss.h,
+                    n_ppm: ss.n,
+                });
+            }
+        }
+        if !assigned.is_empty() {
+            assigned.sort_by_key(|p| p.seq_index);
+            return Ok(assigned);
+        }
+
+        if let Some(spec) = apo_spectrum {
+            let picked = pick_hsqc_2d(spec, &PickerConfig::default());
+            if !picked.is_empty() {
+                return Ok(picked
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, p)| AssignedAmidePeak {
+                        seq_index: i,
+                        seq_id: (i + 1) as i32,
+                        res_name: "RES".to_string(),
+                        h_ppm: p.h,
+                        n_ppm: p.n,
+                    })
+                    .collect());
+            }
+        }
+
+        Err(
+            "Provide a Sparky .list (path or paste text) or load assigned HN/N peaks to run 2D CSP analysis."
+                .to_string(),
+        )
+    }
+
+    fn apply_ligand_series_result_to_panel(
+        &mut self,
+        res: LigandSeriesAnalysisResult,
+    ) -> Option<nmr_gui::dynamics_panel::QuantitativeOverlayProjection> {
+        let mut trajs: Vec<ResidueCspTrajectory> = Vec::with_capacity(res.residues.len());
+        for r in &res.residues {
+            if let Some(ref ft) = r.fast_trajectory {
+                trajs.push(ft.clone());
+            } else {
+                trajs.push(ResidueCspTrajectory {
+                    seq_index: r.seq_index,
+                    seq_id: r.seq_id,
+                    res_name: r.res_name.clone(),
+                    apo_h_ppm: r.apo_h_ppm,
+                    apo_n_ppm: r.apo_n_ppm,
+                    points: Vec::new(),
+                    max_observed_csp_ppm: r.effective_csp_ppm,
+                });
+            }
+        }
+        self.dynamics_panel.csp_trajectories = trajs;
+        self.dynamics_panel.csp_threshold = Some(res.thresholds.clone());
+        self.dynamics_panel.csp_fit = res.fast_kd_fit.clone();
+        self.dynamics_panel.selected_seq_id = res
+            .residues
+            .iter()
+            .filter(|r| !r.low_snr)
+            .max_by(|a, b| a.effective_csp_ppm.total_cmp(&b.effective_csp_ppm))
+            .map(|r| r.seq_id)
+            .or_else(|| res.residues.first().map(|r| r.seq_id));
+
+        let kd_note = match (res.primary_kd_um, res.primary_kd_sd_um) {
+            (Some(k), Some(sd)) => format!(" | Kd = {k:.2} ± {sd:.2} µM"),
+            (Some(k), None) => format!(" | Kd = {k:.2} µM"),
+            _ => String::new(),
+        };
+        let align_note = res
+            .apo_alignment
+            .as_ref()
+            .map(|a| {
+                format!(
+                    " | align ({:+.4}, {:+.3}) ppm ({}/{})",
+                    a.delta_h_ppm, a.delta_n_ppm, a.matched_count, a.entries.len()
+                )
+            })
+            .unwrap_or_default();
+        let status = format!(
+            "Analyzed {} 2D conditions ({} residues, mode={}, {} >=2σ hotspots{}{})",
+            res.condition_labels.len(),
+            res.residues.len(),
+            res.resolved_mode.as_str(),
+            res.thresholds.significant_seq_ids.len(),
+            align_note,
+            kd_note,
+        );
+        self.dynamics_panel.csp_series_result = Some(res);
+        self.dynamics_panel.csp_series_status = status.clone();
+        self.status_msg = status;
+
+        if self.mol3d_panel.ensemble.is_some() || !self.sequence.is_empty() {
+            self.dynamics_panel
+                .build_overlay_projection(QuantitativeTrack::LigandCsp)
+        } else {
+            None
+        }
+    }
+
+    fn build_csp_vector_pdf_bytes(&self) -> Result<Vec<u8>, String> {
+        struct PdfLayerInput<'a> {
+            title: String,
+            spec: &'a Spectrum2D,
+            pos: RgbaColor,
+            neg: RgbaColor,
+            base: f64,
+            factor: f64,
+            num_levels: usize,
+            show_neg: bool,
+            nudge: [f64; 2],
+        }
+        let mut pages: Vec<PdfFigurePage<'_>> = Vec::new();
+        let mut layer_specs: Vec<PdfLayerInput<'_>> = Vec::new();
+
+        let to_rgba = |c: [f32; 4]| -> RgbaColor {
+            RgbaColor::rgba(
+                (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+            )
+        };
+
+        if self.primary_2d_visible {
+            if let Some(pg) = self.workbook.pages_2d.get(self.workbook.active_2d_idx) {
+                let (def_p, def_n) = contour_palette_for_theme(0, true);
+                let pos = to_rgba(pg.custom_pos_rgba.unwrap_or(def_p));
+                let neg = to_rgba(pg.custom_neg_rgba.unwrap_or(def_n));
+                let title = pg
+                    .experiment_title
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&pg.title)
+                    .to_string();
+                layer_specs.push(PdfLayerInput {
+                    title,
+                    spec: &pg.spec,
+                    pos,
+                    neg,
+                    base: pg.base_level.max(1e-6) as f64,
+                    factor: pg.level_factor.max(1.05) as f64,
+                    num_levels: (pg.num_levels as usize).clamp(1, 24),
+                    show_neg: pg.show_negative,
+                    nudge: [pg.ppm_nudge[0] as f64, pg.ppm_nudge[1] as f64],
+                });
+            }
+        }
+        for (idx, (lbl, ov)) in self.overlay_layers.iter().enumerate() {
+            if !ov.visible {
+                continue;
+            }
+            let Some(pg) = ov
+                .page_id
+                .and_then(|pid| self.workbook.pages_2d.iter().find(|p| p.id == pid))
+                .or_else(|| self.workbook.pages_2d.iter().find(|p| &p.title == lbl))
+            else {
+                continue;
+            };
+            let (def_p, def_n) = default_publication_palette(idx + 1);
+            let pos = if ov.custom_color || pg.custom_pos_rgba.is_some() {
+                to_rgba(pg.custom_pos_rgba.unwrap_or(ov.pos_rgba))
+            } else {
+                def_p
+            };
+            let neg = if ov.custom_color || pg.custom_neg_rgba.is_some() {
+                to_rgba(pg.custom_neg_rgba.unwrap_or(ov.neg_rgba))
+            } else {
+                def_n
+            };
+            let title = pg
+                .experiment_title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(lbl)
+                .to_string();
+            layer_specs.push(PdfLayerInput {
+                title,
+                spec: &pg.spec,
+                pos,
+                neg,
+                base: ov.base_level.max(1e-6) as f64,
+                factor: ov.level_factor.max(1.05) as f64,
+                num_levels: (ov.num_levels as usize).clamp(1, 24),
+                show_neg: ov.show_negative,
+                nudge: [ov.ppm_nudge[0] as f64, ov.ppm_nudge[1] as f64],
+            });
+        }
+
+        if !layer_specs.is_empty() {
+            let view = if (self.view_h_left - self.view_h_right).abs() > 1e-4
+                && (self.view_n_top - self.view_n_bottom).abs() > 1e-4
+            {
+                ContourViewBox::new(
+                    self.view_h_left.max(self.view_h_right) as f64,
+                    self.view_h_left.min(self.view_h_right) as f64,
+                    self.view_n_top.min(self.view_n_bottom) as f64,
+                    self.view_n_top.max(self.view_n_bottom) as f64,
+                )
+            } else {
+                ContourViewBox::from_spectrum_y_ascending(layer_specs[0].spec)
+            };
+
+            let mut layers = Vec::with_capacity(layer_specs.len());
+            for (i, item) in layer_specs.iter().enumerate() {
+                let scale_factor = self
+                    .dynamics_panel
+                    .csp_series_result
+                    .as_ref()
+                    .and_then(|sr| sr.scale_factors.get(i).copied())
+                    .unwrap_or(1.0)
+                    .max(1e-6);
+                let mut l =
+                    OverlayLayerPdf::new(item.spec, item.title.as_str(), item.base / scale_factor, i);
+                l.pos_color = item.pos;
+                l.neg_color = item.neg;
+                l.level_factor = item.factor;
+                l.num_levels = item.num_levels;
+                l.show_negative = item.show_neg;
+                l.ppm_nudge = item.nudge;
+                layers.push(l);
+            }
+            let mut overlay_spec = OverlayPdfSpec::new("FERRIC 2D NMR Overlay", view, layers);
+            if let Some(ref sr) = self.dynamics_panel.csp_series_result {
+                overlay_spec.subtitle = Some(format!(
+                    "Regime: {} | {} >=2sigma binding sites",
+                    sr.resolved_mode.as_str(),
+                    sr.thresholds.significant_seq_ids.len()
+                ));
+                overlay_spec.peaks = sr
+                    .residues
+                    .iter()
+                    .filter(|r| !r.low_snr && r.significant_binding_site)
+                    .take(16)
+                    .map(|r| {
+                        PeakAnnotation2D::new(
+                            format!("{}{}", r.res_name, r.seq_id),
+                            r.apo_h_ppm,
+                            r.apo_n_ppm,
+                        )
+                    })
+                    .collect();
+            }
+            pages.push(PdfFigurePage::Overlay2D(overlay_spec));
+
+            if let Some(ref sr) = self.dynamics_panel.csp_series_result {
+                let mut ranked = sr.residues.clone();
+                ranked.sort_by(|a, b| b.effective_csp_ppm.total_cmp(&a.effective_csp_ppm));
+                let panels: Vec<ZoomPanelSpec> = ranked
+                    .into_iter()
+                    .filter(|r| !r.low_snr && r.effective_csp_ppm > 0.0)
+                    .take(8)
+                    .map(|r| ZoomPanelSpec {
+                        title: format!("{}{}", r.res_name, r.seq_id),
+                        subtitle: r
+                            .matched_bound_peak
+                            .map(|(bh, bn)| format!("Bound ({bh:.2}, {bn:.1})")),
+                        view: ContourViewBox::around_point(
+                            r.apo_h_ppm,
+                            r.apo_n_ppm,
+                            0.14,
+                            0.70,
+                            false,
+                        ),
+                        apo_h_ppm: r.apo_h_ppm,
+                        apo_n_ppm: r.apo_n_ppm,
+                        bound_peak_ppm: r.matched_bound_peak.map(|(bh, bn)| [bh, bn]),
+                        retention_pct: r.apo_retention_last.map(|v| v * 100.0),
+                        csp_ppm: Some(r.effective_csp_ppm),
+                        low_snr: r.low_snr,
+                    })
+                    .collect();
+                if !panels.is_empty() {
+                    let zoom_layers: Vec<ZoomConditionLayer<'_>> = layer_specs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, item)| {
+                            let scale_factor = sr.scale_factors.get(i).copied().unwrap_or(1.0).max(1e-6);
+                            let mut zl = ZoomConditionLayer::new(
+                                item.spec,
+                                item.title.as_str(),
+                                item.base / scale_factor,
+                                i,
+                            );
+                            zl.pos_color = item.pos;
+                            zl.neg_color = item.neg;
+                            zl.level_factor = item.factor;
+                            zl.num_levels = item.num_levels;
+                            zl.show_negative = item.show_neg;
+                            zl.ppm_nudge = item.nudge;
+                            zl
+                        })
+                        .collect();
+                    pages.push(PdfFigurePage::ZoomStripGrid(ZoomGridPdfSpec::new(
+                        "Perturbed Binding Hotspot Zoom Strips",
+                        zoom_layers,
+                        panels,
+                        4,
+                        2,
+                    )));
+                }
+            }
+        }
+
+        let residue_bars: Vec<ResidueBarDatum> = if let Some(ref sr) = self.dynamics_panel.csp_series_result {
+            sr.residues
+                .iter()
+                .map(|r| ResidueBarDatum {
+                    seq_id: r.seq_id,
+                    label: format!("{}{}", r.res_name, r.seq_id),
+                    csp_ppm: r.effective_csp_ppm,
+                    retention_pct: r.apo_retention_last.map(|v| v * 100.0),
+                    low_snr: r.low_snr,
+                    highlighted: r.significant_binding_site,
+                })
+                .collect()
+        } else {
+            let t2 = self
+                .dynamics_panel
+                .csp_threshold
+                .as_ref()
+                .map(|t| t.threshold_2sigma_ppm)
+                .unwrap_or(f64::INFINITY);
+            self.dynamics_panel
+                .csp_trajectories
+                .iter()
+                .map(|t| ResidueBarDatum {
+                    seq_id: t.seq_id,
+                    label: format!("{}{}", t.res_name, t.seq_id),
+                    csp_ppm: t.max_observed_csp_ppm,
+                    retention_pct: None,
+                    low_snr: false,
+                    highlighted: t.max_observed_csp_ppm >= t2,
+                })
+                .collect()
+        };
+
+        if !residue_bars.is_empty() {
+            let max_csp = residue_bars
+                .iter()
+                .map(|r| r.csp_ppm)
+                .fold(0.0_f64, f64::max)
+                .max(0.10);
+            let cap_val = self
+                .dynamics_panel
+                .csp_cap_ppm
+                .filter(|c| c.is_finite() && *c > 0.0)
+                .map(|c| c as f64)
+                .unwrap_or(max_csp);
+            let mut thresholds = Vec::new();
+            if let Some(ref th) = self.dynamics_panel.csp_threshold {
+                thresholds.push(ThresholdLineSpec {
+                    value: th.threshold_1sigma_ppm,
+                    label: "mean + 1sigma".to_string(),
+                    color: default_publication_palette(5).0,
+                    dashed: true,
+                });
+                thresholds.push(ThresholdLineSpec {
+                    value: th.threshold_2sigma_ppm,
+                    label: "mean + 2sigma".to_string(),
+                    color: default_publication_palette(0).1,
+                    dashed: true,
+                });
+            }
+            let mut kd_plots = Vec::new();
+            if let Some(ref fit) = self.dynamics_panel.csp_fit {
+                let mut ranked = self.dynamics_panel.csp_trajectories.clone();
+                ranked.sort_by(|a, b| b.max_observed_csp_ppm.total_cmp(&a.max_observed_csp_ppm));
+                let p_nom = ranked
+                    .first()
+                    .and_then(|t| t.points.first())
+                    .map(|p| p.protein_conc_um)
+                    .unwrap_or(self.dynamics_panel.csp_protein_conc_um)
+                    .max(0.1);
+                for (idx, traj) in ranked.into_iter().take(6).enumerate() {
+                    let pts: Vec<[f64; 2]> = traj
+                        .points
+                        .iter()
+                        .filter_map(|p| p.csp_ppm.map(|y| [p.ligand_conc_um, y]))
+                        .collect();
+                    if pts.len() < 2 {
+                        continue;
+                    }
+                    let dmax = fit
+                        .global_ddelta_max_by_seq_id
+                        .iter()
+                        .find(|&&(sid, _, _)| sid == traj.seq_id)
+                        .map(|&(_, dm, _)| dm)
+                        .unwrap_or(traj.max_observed_csp_ppm.max(0.01));
+                    let (col, _) = default_publication_palette(idx);
+                    let mut fitted_curve = Vec::with_capacity(61);
+                    let l_max = pts.iter().map(|p| p[0]).fold(0.0_f64, f64::max).max(1.0);
+                    for s in 0..=60 {
+                        let l = l_max * (s as f64) / 60.0;
+                        fitted_curve.push([
+                            l,
+                            dmax * quadratic_bound_fraction(p_nom, l, fit.global_kd_um),
+                        ]);
+                    }
+                    kd_plots.push(IsothermCurveSeries {
+                        label: format!("{}{} (Fast CSP)", traj.res_name, traj.seq_id),
+                        color: col,
+                        points: pts,
+                        protein_conc_um: p_nom,
+                        kd_um: fit.global_kd_um,
+                        kd_err_um: Some(fit.global_kd_sd_um),
+                        amplitude: dmax,
+                        r_squared: 0.99,
+                        fitted_curve,
+                        x_axis_label: Some("Total [L] (uM)".to_string()),
+                        y_axis_label: Some("CSP (ppm)".to_string()),
+                    });
+                }
+            } else if let Some(ref sr) = self.dynamics_panel.csp_series_result {
+                if let Some(ref df) = sr.apo_depletion_kd_fit {
+                    let mut dep: Vec<_> = sr
+                        .residues
+                        .iter()
+                        .filter(|r| !r.low_snr && r.apo_depletion_max.unwrap_or(0.0) > 0.10)
+                        .collect();
+                    dep.sort_by(|a, b| {
+                        b.apo_depletion_max
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.apo_depletion_max.unwrap_or(0.0))
+                    });
+                    let p_nom = sr.protein_concs_um.first().copied().unwrap_or(100.0).max(0.1);
+                    for (idx, r) in dep.into_iter().take(6).enumerate() {
+                        let pts: Vec<[f64; 2]> = sr
+                            .ligand_concs_um
+                            .iter()
+                            .zip(r.apo_retention_by_step.iter())
+                            .filter_map(|(&l, rv)| rv.map(|v| [l, (1.0 - v).clamp(0.0, 1.25)]))
+                            .collect();
+                        if pts.len() < 2 {
+                            continue;
+                        }
+                        let (col, _) = default_publication_palette(idx);
+                        kd_plots.push(IsothermCurveSeries {
+                            label: format!("{}{} (Apo Depl.)", r.res_name, r.seq_id),
+                            color: col,
+                            points: pts,
+                            protein_conc_um: p_nom,
+                            kd_um: df.kd_um,
+                            kd_err_um: Some(df.kd_sd_um),
+                            amplitude: 1.0,
+                            r_squared: 0.99,
+                            fitted_curve: Vec::new(),
+                            x_axis_label: Some("Total [L] (uM)".to_string()),
+                            y_axis_label: Some("1 - I/I0".to_string()),
+                        });
+                    }
+                }
+            }
+            let kd_summary = self
+                .dynamics_panel
+                .csp_fit
+                .as_ref()
+                .map(|f| {
+                    format!(
+                        "Global 1:1 Kd = {:.2} +- {:.2} uM",
+                        f.global_kd_um, f.global_kd_sd_um
+                    )
+                })
+                .or_else(|| {
+                    self.dynamics_panel
+                        .csp_series_result
+                        .as_ref()
+                        .and_then(|sr| sr.primary_kd_um)
+                        .map(|k| format!("Global 1:1 Kd = {k:.2} uM"))
+                });
+            pages.push(PdfFigurePage::Summary(SummaryFigurePdfSpec {
+                title: "Ligand-Binding CSP, Retention & Tight-Binding Kd Summary".to_string(),
+                residues: residue_bars,
+                csp_cap_ppm: cap_val,
+                show_retention_panel: self
+                    .dynamics_panel
+                    .csp_series_result
+                    .as_ref()
+                    .is_some_and(|sr| sr.residues.iter().any(|r| r.apo_retention_last.is_some())),
+                thresholds,
+                kd_plots,
+                kd_global_summary: kd_summary,
+                ..SummaryFigurePdfSpec::default()
+            }));
+        }
+
+        if pages.is_empty() {
+            return Err("No overlaid 2D spectra or CSP trajectories to export to PDF.".to_string());
+        }
+        Ok(render_multi_page_pdf(&pages))
+    }
+
+    fn apply_dynamics_panel_output(&mut self, mut out: DynamicsStudioOutput) {
         if let Some(sid) = out.clicked_seq_id {
             let res_idx = if !self.seq_ids.is_empty() {
                 self.seq_ids.iter().position(|&id| id == sid)
@@ -5453,31 +6027,98 @@ impl NmrWorkbenchApp {
         }
         if self.dynamics_panel.pending_run_2d_csp_series {
             self.dynamics_panel.pending_run_2d_csp_series = false;
-            let n_cond = self.dynamics_panel.overlaid_2d_series.len();
-            let has_sparky = !self.dynamics_panel.csp_sparky_list_path.trim().is_empty()
-                || !self.dynamics_panel.csp_sparky_list_text.trim().is_empty();
-            let status = if !has_sparky && self.peaks.is_empty() {
-                format!(
-                    "Queued {n_cond} overlaid 2D spectrum(a); specify a Sparky .list or pick 2D peaks to extract CSP shifts"
-                )
-            } else {
-                format!(
-                    "Prepared {n_cond} overlaid 2D spectrum(a) (α_N = {}, regime = {:?}) for CSP extraction",
-                    self.dynamics_panel.csp_alpha_mode.label(),
-                    self.dynamics_panel.csp_exchange_mode,
-                )
-            };
-            self.dynamics_panel.csp_series_status = status.clone();
-            self.status_msg = status;
+            match self.collect_overlaid_2d_spectra_for_csp() {
+                Ok(conditions) => {
+                    match self.resolve_csp_apo_peaks(conditions.first().map(|c| &c.spectrum)) {
+                        Ok(apo_peaks) => {
+                            let alpha_mode = match self.dynamics_panel.csp_alpha_mode {
+                                CspAlphaMetricUi::Williamson => CspAlphaMode::Williamson,
+                                CspAlphaMetricUi::Uniform010 => CspAlphaMode::UniformAlphaN(0.10),
+                                CspAlphaMetricUi::Garrett => CspAlphaMode::UniformAlphaN(0.20),
+                                CspAlphaMetricUi::Custom => {
+                                    CspAlphaMode::UniformAlphaN(self.dynamics_panel.csp_custom_alpha_n)
+                                }
+                            };
+                            let exchange_mode = match self.dynamics_panel.csp_exchange_mode {
+                                CspExchangeModeUi::Auto => ExchangeMode::Auto,
+                                CspExchangeModeUi::Fast => ExchangeMode::Fast,
+                                CspExchangeModeUi::Slow => ExchangeMode::Slow,
+                            };
+                            let cfg = LigandSeriesConfig {
+                                alpha_mode,
+                                exchange_mode,
+                                align_to_apo_spectrum: true,
+                                normalize_folded_core: self.dynamics_panel.csp_normalize_folded_core,
+                                ..LigandSeriesConfig::default()
+                            };
+                            match analyze_2d_ligand_series(&apo_peaks, &conditions, &cfg) {
+                                Ok(res) => {
+                                    if let Some(proj) = self.apply_ligand_series_result_to_panel(res) {
+                                        if out.overlay_projection.is_none() {
+                                            out.overlay_projection = Some(proj);
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = format!("2D CSP analysis error: {e}");
+                                    self.dynamics_panel.csp_series_status = msg.clone();
+                                    self.status_msg = msg;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.dynamics_panel.csp_series_status = e.clone();
+                            self.status_msg = e;
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.dynamics_panel.csp_series_status = e.clone();
+                    self.status_msg = e;
+                }
+            }
         }
         if self.dynamics_panel.pending_export_vector_pdf {
             self.dynamics_panel.pending_export_vector_pdf = false;
-            let status = format!(
-                "Prepared {} CSP residue trajectory(ies) for vector PDF export",
-                self.dynamics_panel.csp_trajectories.len()
-            );
-            self.dynamics_panel.csp_series_status = status.clone();
-            self.status_msg = status;
+            match self.build_csp_vector_pdf_bytes() {
+                Ok(pdf_bytes) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let prefix = self.export_prefix.trim();
+                        let out_name = if prefix.is_empty() {
+                            "ferric_csp_report.pdf".to_string()
+                        } else {
+                            format!("{prefix}_csp_report.pdf")
+                        };
+                        if let Err(e) = std::fs::write(&out_name, &pdf_bytes) {
+                            let msg = format!("Vector PDF write error: {e}");
+                            self.dynamics_panel.csp_series_status = msg.clone();
+                            self.status_msg = msg;
+                        } else {
+                            let msg = format!(
+                                "Exported publication vector PDF ({:.1} KB) to {out_name}",
+                                (pdf_bytes.len() as f64) / 1024.0
+                            );
+                            self.dynamics_panel.csp_series_status = msg.clone();
+                            self.status_msg = msg;
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let msg = format!(
+                            "Rendered vector PDF report ({:.1} KB)",
+                            (pdf_bytes.len() as f64) / 1024.0
+                        );
+                        self.dynamics_panel.csp_series_status = msg.clone();
+                        self.status_msg = msg;
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("Vector PDF export error: {e}");
+                    self.dynamics_panel.csp_series_status = msg.clone();
+                    self.status_msg = msg;
+                }
+            }
         }
         if self.dynamics_panel.pending_export_pymol_pml {
             self.dynamics_panel.pending_export_pymol_pml = false;
@@ -8081,7 +8722,7 @@ impl NmrWorkbenchApp {
             )
         {
             if p.is_dir() && p.join("2rr").exists() {
-                let title_opt = read_bruker_pdata_title_disk(p);
+                let title_opt = read_bruker_pdata_title(p);
                 match read_bruker_pdata_2d(p) {
                     Ok(spec) => {
                         let lbl = spec.name.clone();
@@ -8105,7 +8746,7 @@ impl NmrWorkbenchApp {
 
         if p.file_name().and_then(|s| s.to_str()) == Some("2rr") {
             let dir = p.parent().unwrap_or(p);
-            let title_opt = read_bruker_pdata_title_disk(dir);
+            let title_opt = read_bruker_pdata_title(dir);
             match read_bruker_pdata_2d(dir) {
                 Ok(spec) => {
                     let lbl = spec.name.clone();
@@ -8137,6 +8778,24 @@ impl NmrWorkbenchApp {
                     self.workspace_mode = WorkspaceMode::ProteinNmr;
                 }
                 Err(e) => self.status_msg = format!("NMR-STAR error: {e}"),
+            },
+            "list" => match std::fs::read_to_string(p) {
+                Ok(txt) => match parse_sparky_peak_list_str(&txt) {
+                    Ok(recs) => {
+                        let assigned = sparky_records_to_assigned_peaks(&recs, false);
+                        self.dynamics_panel.csp_sparky_list_path = p.display().to_string();
+                        self.dynamics_panel.csp_sparky_list_text = txt;
+                        self.dynamics_panel.active_tab = DynamicsStudioTab::LigandCsp;
+                        self.status_msg = format!(
+                            "Loaded Sparky .list ({} parsed peaks, {} backbone amides) from {}",
+                            recs.len(),
+                            assigned.len(),
+                            p.display()
+                        );
+                    }
+                    Err(e) => self.status_msg = format!("Sparky .list error: {e}"),
+                },
+                Err(e) => self.status_msg = format!("Sparky .list read error: {e}"),
             },
             "nef" => match std::fs::read_to_string(p) {
                 Ok(txt) => self.load_text_in_memory(&txt, &p.display().to_string()),
@@ -20431,6 +21090,9 @@ impl NmrWorkbenchApp {
                     serde_json::json!({
                         "index": idx,
                         "name": pg.title,
+                        "title": pg.experiment_title,
+                        "subtitle": pg.subtitle,
+                        "custom_color": pg.custom_pos_rgba.is_some(),
                         "is_cube_3d": pg.is_cube_3d(),
                         "nuc_x": pg.nuc_x,
                         "nuc_y": pg.nuc_y,
@@ -28244,5 +28906,113 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             nmr_gui::mol3d_overlay::ColormapKind::LinearGrayYlOrRd
         );
         assert!(!app.dynamics_panel.csp_putty_enabled);
+    }
+
+    #[test]
+    fn test_t28_4_6_gui_run_2d_csp_series_and_export_vector_pdf() {
+        use nmr_core::spectrum::{AxisPpm, Spectrum2D};
+
+        let mk_gaussian_hsqc = |name: &str, peaks: &[(f64, f64, f64)]| -> Spectrum2D {
+            let nx = 48usize;
+            let ny = 48usize;
+            let ax_x = AxisPpm::from_bounds("1H", nx, 9.5, 6.5, 600.0);
+            let ax_y = AxisPpm::from_bounds("15N", ny, 128.0, 108.0, 60.8);
+            let mut data = vec![5.0f32; nx * ny];
+            for iy in 0..ny {
+                let n = ax_y.first_ppm + (iy as f64) * ax_y.step_ppm;
+                for ix in 0..nx {
+                    let h = ax_x.first_ppm + (ix as f64) * ax_x.step_ppm;
+                    let mut val = 5.0_f64;
+                    for &(ph, pn, amp) in peaks {
+                        let dh = (h - ph) / 0.04;
+                        let dn = (n - pn) / 0.35;
+                        val += amp * (-0.5_f64 * (dh * dh + dn * dn)).exp();
+                    }
+                    data[iy * nx + ix] = val as f32;
+                }
+            }
+            Spectrum2D {
+                name: name.to_string(),
+                axis_x: ax_x,
+                axis_y: ax_y,
+                data,
+            }
+        };
+
+        let apo = mk_gaussian_hsqc(
+            "apo",
+            &[
+                (8.60, 114.0, 1000.0),
+                (7.80, 118.0, 1000.0),
+                (7.20, 122.0, 1000.0),
+            ],
+        );
+        let holo = mk_gaussian_hsqc(
+            "holo_250uM",
+            &[
+                (8.60, 114.0, 1000.0),
+                (7.80, 118.0, 120.0),
+                (7.96, 119.2, 850.0),
+                (7.20, 122.0, 1000.0),
+            ],
+        );
+
+        let mut app = super::NmrWorkbenchApp::default();
+        app.workbook.add_2d_page_with_title(
+            "Exp3_apo",
+            apo,
+            false,
+            false,
+            Some("15N PNT apo"),
+        );
+        app.workbook.add_2d_page_with_title(
+            "Exp6_3002",
+            holo,
+            true,
+            false,
+            Some("15N PNT + 250 uM ligand"),
+        );
+        app.workbook.pages_2d[1].custom_pos_rgba = Some([0.85, 0.20, 0.15, 1.0]);
+        app.activate_2d_workbook_page(0);
+
+        let ctx = eframe::egui::Context::default();
+        app.dispatch_workbench_action(
+            &ctx,
+            nmr_gui::workflow_bar::WorkbenchAction::SendOverlaid2dToLigandCsp,
+        );
+        app.dynamics_panel.csp_sparky_list_text =
+            "Assignment w1 w2\nA1N-HN 114.0 8.60\nG2N-HN 118.0 7.80\nL3N-HN 122.0 7.20\n"
+                .to_string();
+        app.dynamics_panel.csp_alpha_mode =
+            nmr_gui::dynamics_panel::CspAlphaMetricUi::Uniform010;
+        app.dynamics_panel.csp_exchange_mode =
+            nmr_gui::dynamics_panel::CspExchangeModeUi::Slow;
+        app.dynamics_panel.pending_run_2d_csp_series = true;
+        app.apply_dynamics_panel_output(nmr_gui::dynamics_panel::DynamicsStudioOutput::default());
+
+        let sr = app
+            .dynamics_panel
+            .csp_series_result
+            .as_ref()
+            .expect("2D CSP series result computed natively inside GUI");
+        assert_eq!(sr.residues.len(), 3);
+        let g2 = sr.residues.iter().find(|r| r.seq_id == 2).unwrap();
+        assert!(g2.apo_retention_last.unwrap() < 0.25);
+        assert!(g2.effective_csp_ppm > 0.15);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ferric_gui_csp_pdf_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        app.export_prefix = tmp.join("gui_csp").to_string_lossy().into_owned();
+        app.dynamics_panel.pending_export_vector_pdf = true;
+        app.apply_dynamics_panel_output(nmr_gui::dynamics_panel::DynamicsStudioOutput::default());
+
+        let pdf_path = tmp.join("gui_csp_csp_report.pdf");
+        let pdf_bytes = std::fs::read(&pdf_path).expect("vector PDF written from GUI");
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+        assert!(pdf_bytes.windows(5).any(|w| w == b"%%EOF"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -41,8 +41,11 @@ use nmr_core::cpmg::{
 };
 use nmr_core::csp::{
     fit_csp_global_kd, fit_naive_michaelis_menten_kd, naive_michaelis_menten_csp,
-    quadratic_tight_binding_csp, CspAnalysisConfig, CspGlobalFitResult, ResidueCspTrajectory,
-    ResidueTitrationPoint, TrimmedCspThresholds,
+    quadratic_tight_binding_csp, CspAnalysisConfig, CspGlobalFitResult, LigandSeriesAnalysisResult,
+    ResidueCspTrajectory, ResidueTitrationPoint, TrimmedCspThresholds,
+};
+use nmr_core::fig_pdf::{
+    format_pymol_csp_script, PyMolCspSpec, PyMolHotspotResidue, PyMolResidueCsp,
 };
 use nmr_core::multi_cest::{
     deepest_dip_heuristic_seed, fit_multi_cest_grid_lm, fit_multi_cest_lm,
@@ -464,6 +467,8 @@ pub enum CspAlphaMetricUi {
     /// Williamson (2013): `0.14` for non-Gly, `0.20` for Gly.
     #[default]
     Williamson,
+    /// Uniform `α_N = 0.10` (`sqrt(Δδ_H² + (Δδ_N / 10)²)`).
+    Uniform010,
     /// Garrett / Grzesiek uniform `0.20`.
     Garrett,
     /// User-specified constant `α_N`.
@@ -471,11 +476,12 @@ pub enum CspAlphaMetricUi {
 }
 
 impl CspAlphaMetricUi {
-    pub const ALL: [Self; 3] = [Self::Williamson, Self::Garrett, Self::Custom];
+    pub const ALL: [Self; 4] = [Self::Williamson, Self::Uniform010, Self::Garrett, Self::Custom];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Williamson => "Williamson (0.14 / Gly 0.20)",
+            Self::Uniform010 => "Uniform 0.10 (15N/10)",
             Self::Garrett => "Uniform 0.20 (Garrett)",
             Self::Custom => "Custom α_N",
         }
@@ -492,6 +498,7 @@ impl CspAlphaMetricUi {
                     .unwrap_or(false);
                 if is_gly { 0.20 } else { 0.14 }
             }
+            Self::Uniform010 => 0.10,
             Self::Garrett => 0.20,
             Self::Custom => custom_alpha.clamp(0.01, 1.0),
         }
@@ -593,57 +600,53 @@ pub fn parse_ligand_conc_um_from_title(title: &str) -> Option<(f64, Option<f64>)
 }
 
 /// Generate a standalone PyMOL `.pml` script mapping amide `CSP` values onto a flat cartoon with
-/// the `LinearGrayYlOrRd` ramp (`#e2e8f0 -> #fef08a -> #f59e0b -> #ea580c -> #b91c1c`) (`T28.4`/`T28.5`).
+/// the `LinearGrayYlOrRd` ramp (`#e2e8f0 -> #fef08a -> #f59e0b -> #ea580c -> #b91c1c`) via
+/// [`nmr_core::fig_pdf::format_pymol_csp_script`] (`T28.4`/`T28.5`/`T28.6`).
 pub fn generate_pymol_csp_script(
     values_by_seq_id: &BTreeMap<i32, f64>,
     cap_ppm: Option<f32>,
     seq_offset: i32,
     chain_filter: Option<char>,
 ) -> String {
-    use std::fmt::Write;
-    let auto_max = values_by_seq_id
-        .values()
-        .copied()
-        .fold(0.0f64, f64::max)
+    let chain = chain_filter.map(|c| c.to_string()).unwrap_or_default();
+    let residues: Vec<PyMolResidueCsp> = values_by_seq_id
+        .iter()
+        .filter(|(_, &csp)| csp.is_finite() && csp >= 0.0)
+        .map(|(&sid, &csp)| PyMolResidueCsp {
+            chain: chain.clone(),
+            seq_id: sid + seq_offset,
+            res_name: "RES".to_string(),
+            csp_ppm: csp,
+        })
+        .collect();
+    let mut ranked = residues.clone();
+    ranked.sort_by(|a, b| b.csp_ppm.total_cmp(&a.csp_ppm));
+    let hotspots: Vec<PyMolHotspotResidue> = ranked
+        .into_iter()
+        .filter(|r| r.csp_ppm > 1e-6)
+        .take(8)
+        .map(|r| PyMolHotspotResidue {
+            chain: chain.clone(),
+            seq_id: r.seq_id,
+            label: format!("{}", r.seq_id),
+        })
+        .collect();
+    let auto_max = residues
+        .iter()
+        .map(|r| r.csp_ppm)
+        .fold(0.0_f64, f64::max)
         .max(1e-3);
-    let max_val = cap_ppm
+    let csp_cap_ppm = cap_ppm
         .filter(|c| c.is_finite() && *c > 0.0)
         .map(|c| c as f64)
         .unwrap_or(auto_max);
-
-    let mut pml = String::new();
-    let _ = writeln!(pml, "# FERRIC NMR Ligand CSP PyMOL Visualization Script");
-    let _ = writeln!(pml, "bg_color white");
-    let _ = writeln!(pml, "hide everything");
-    let sel_target = match chain_filter {
-        Some(c) => format!("polymer and chain {c}"),
-        None => "polymer".to_string(),
+    let spec = PyMolCspSpec {
+        csp_cap_ppm,
+        residues,
+        hotspots,
+        ..PyMolCspSpec::default()
     };
-    let _ = writeln!(pml, "show cartoon, {sel_target}");
-    let _ = writeln!(pml, "cartoon automatic, {sel_target}");
-    let _ = writeln!(pml, "set cartoon_putty_scale_min, 1.0");
-    let _ = writeln!(pml, "set cartoon_putty_scale_max, 1.0");
-    let _ = writeln!(pml, "alter all, b=0.0");
-    for (&sid, &csp) in values_by_seq_id {
-        if csp.is_finite() && csp >= 0.0 {
-            let pdb_resi = sid + seq_offset;
-            let chain_clause = chain_filter
-                .map(|c| format!("chain {c} and "))
-                .unwrap_or_default();
-            let _ = writeln!(pml, "alter {chain_clause}resi {pdb_resi}, b={csp:.5}");
-        }
-    }
-    let _ = writeln!(pml, "set_color ferric_csp0, [0.886, 0.910, 0.941]");
-    let _ = writeln!(pml, "set_color ferric_csp1, [0.996, 0.941, 0.541]");
-    let _ = writeln!(pml, "set_color ferric_csp2, [0.961, 0.620, 0.043]");
-    let _ = writeln!(pml, "set_color ferric_csp3, [0.918, 0.345, 0.047]");
-    let _ = writeln!(pml, "set_color ferric_csp4, [0.725, 0.110, 0.110]");
-    let _ = writeln!(
-        pml,
-        "spectrum b, ferric_csp0 ferric_csp1 ferric_csp2 ferric_csp3 ferric_csp4, {sel_target}, minimum=0.0, maximum={max_val:.4}"
-    );
-    let _ = writeln!(pml, "orient {sel_target}");
-    pml
+    format_pymol_csp_script(&spec)
 }
 
 /// Self-contained `egui` Dynamics & Ligand Titration Studio (`desktop` + `wasm32`).
@@ -680,6 +683,7 @@ pub struct DynamicsStudioPanel {
     pub csp_colormap: ColormapKind,
     pub csp_putty_enabled: bool,
     pub csp_cap_ppm: Option<f32>,
+    pub csp_series_result: Option<LigandSeriesAnalysisResult>,
     pub csp_series_status: String,
     pub pending_run_2d_csp_series: bool,
     pub pending_export_vector_pdf: bool,
@@ -722,6 +726,7 @@ impl Default for DynamicsStudioPanel {
             csp_colormap: ColormapKind::LinearGrayYlOrRd,
             csp_putty_enabled: false,
             csp_cap_ppm: None,
+            csp_series_result: None,
             csp_series_status: String::new(),
             pending_run_2d_csp_series: false,
             pending_export_vector_pdf: false,
@@ -3442,6 +3447,18 @@ impl DynamicsStudioPanel {
                 }
             }
 
+            egui::CollapsingHeader::new("Paste Sparky .list text")
+                .id_salt("csp_sparky_paste_hdr")
+                .default_open(!self.csp_sparky_list_text.trim().is_empty())
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.csp_sparky_list_text)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Assignment   w1   w2\nA29N-HN   121.4   8.12"),
+                    );
+                });
+
             if !self.csp_series_status.is_empty() {
                 ui.label(egui::RichText::new(&self.csp_series_status).size(11.5));
             }
@@ -3455,6 +3472,62 @@ impl DynamicsStudioPanel {
         output: &mut DynamicsStudioOutput,
     ) {
         self.render_csp_2d_bridge_panel(ui, output);
+        if let Some(sres) = self.csp_series_result.clone() {
+            let align_note = sres
+                .apo_alignment
+                .as_ref()
+                .map(|a| {
+                    format!(
+                        " | Align: ({:+.4}, {:+.3}) ppm ({}/{})",
+                        a.delta_h_ppm, a.delta_n_ppm, a.matched_count, a.entries.len()
+                    )
+                })
+                .unwrap_or_default();
+            let slow_kd_note = sres
+                .apo_depletion_kd_fit
+                .as_ref()
+                .map(|k| format!(" | Slow Depl. Kd = {:.2} ± {:.2} µM", k.kd_um, k.kd_sd_um))
+                .unwrap_or_default();
+            draw_static_label(
+                ui,
+                egui::RichText::new(format!(
+                    "2D Series ({}{}{})  |  Significant (>=2σ): {}",
+                    sres.resolved_mode.as_str(),
+                    align_note,
+                    slow_kd_note,
+                    sres.thresholds.significant_seq_ids.len()
+                ))
+                .size(11.5),
+            );
+            let ret_bars: Vec<SequenceBarEntry> = sres
+                .residues
+                .iter()
+                .filter_map(|r| {
+                    r.apo_retention_last.map(|ret| SequenceBarEntry {
+                        seq_id: r.seq_id,
+                        res_name: r.res_name.clone(),
+                        value: (ret * 100.0).clamp(0.0, 150.0),
+                        err: 0.0,
+                        highlight: !r.low_snr && ret < 0.70,
+                    })
+                })
+                .collect();
+            if !ret_bars.is_empty() {
+                let (clicked_ret, rrect) = draw_sequence_bar_plot(
+                    ui,
+                    "Apo Retention I/I0 (%)",
+                    &ret_bars,
+                    self.selected_seq_id,
+                    &[(100.0, egui::Color32::from_rgb(148, 163, 184))],
+                    egui::Color32::from_rgb(245, 158, 11),
+                );
+                self.record_plot_rect(rrect);
+                if let Some(clicked_sid) = clicked_ret {
+                    self.selected_seq_id = Some(clicked_sid);
+                    output.clicked_seq_id = Some(clicked_sid);
+                }
+            }
+        }
         if self.csp_trajectories.is_empty() {
             ui.label("No ligand titration HSQC CSP trajectories loaded. Click Load Demo or switch to 2D Titration Lineshape (T22.8).");
             return;
@@ -3529,6 +3602,57 @@ impl DynamicsStudioPanel {
         else {
             return;
         };
+
+        let sres_entry = self.csp_series_result.as_ref().and_then(|sr| {
+            sr.residues
+                .iter()
+                .find(|r| r.seq_id == target_sid)
+                .map(|r| (sr, r))
+        });
+        if traj.points.iter().filter(|p| p.csp_ppm.is_some()).count() < 2 {
+            if let Some((sr, entry)) = sres_entry {
+                let depl_pts: Vec<(f64, f64, f64)> = sr
+                    .ligand_concs_um
+                    .iter()
+                    .zip(entry.apo_retention_by_step.iter())
+                    .filter_map(|(&l_um, ret)| {
+                        ret.map(|rv| (l_um, (1.0 - rv).clamp(0.0, 1.25), 0.035))
+                    })
+                    .collect();
+                if !depl_pts.is_empty() {
+                    let dl_max = depl_pts
+                        .iter()
+                        .map(|&(l, _, _)| l)
+                        .fold(0.0f64, f64::max)
+                        .max(10.0);
+                    let dp_nom = sr.protein_concs_um.first().copied().unwrap_or(100.0).max(0.1);
+                    let mut depl_curves = Vec::new();
+                    let title = if let Some(ref dfit) = sr.apo_depletion_kd_fit {
+                        let q_poly =
+                            build_tight_binding_isotherm_curve(dp_nom, dfit.kd_um, 1.0, dl_max, 100);
+                        depl_curves.push((q_poly, egui::Color32::from_rgb(245, 158, 11), false));
+                        format!(
+                            "Slow-Exchange Apo Depletion — {}{} (Global Kd = {:.2} ± {:.2} µM)",
+                            entry.res_name, target_sid, dfit.kd_um, dfit.kd_sd_um
+                        )
+                    } else {
+                        format!("Slow-Exchange Apo Depletion — {}{}", entry.res_name, target_sid)
+                    };
+                    let curve_rect = draw_xy_curve_canvas(
+                        ui,
+                        &title,
+                        "Total Ligand [L]_t (µM)",
+                        "Bound Fraction (1 - I/I0)",
+                        &[(&depl_pts, egui::Color32::from_rgb(251, 191, 36))],
+                        &depl_curves,
+                        &[],
+                        false,
+                    );
+                    self.record_plot_rect(curve_rect);
+                    return;
+                }
+            }
+        }
 
         let obs_pl_y: Vec<(f64, f64, f64)> = traj
             .points
