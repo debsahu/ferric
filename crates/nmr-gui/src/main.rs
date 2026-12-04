@@ -8877,69 +8877,142 @@ impl NmrWorkbenchApp {
             .filter_map(|(i, pg)| is_compat_hn_page(pg).then_some(i))
             .collect();
 
-        let ref_spec_opt: Option<Spectrum2D> = if !compat_indices.is_empty() {
+        let all_peaks = sparky_records_to_assigned_peaks(&recs, true);
+        let min_match = if all_peaks.len() >= 3 {
+            (all_peaks.len().min(6) / 2).max(3)
+        } else {
+            all_peaks.len().max(1)
+        };
+
+        let mut per_page_reps: Vec<Option<nmr_core::csp::Alignment2DReport>> =
+            vec![None; compat_indices.len()];
+        let mut apo_compat_pos: Option<usize> = None;
+
+        let (apo_spec_opt, apo_rep_opt) = if !compat_indices.is_empty() {
             let apo_page_id = self
                 .dynamics_panel
                 .overlaid_2d_series
                 .iter()
                 .find(|c| c.is_apo)
                 .and_then(|c| c.page_id);
-            let apo_idx = apo_page_id
-                .and_then(|pid| {
-                    compat_indices
+            let explicit_pos = apo_page_id.and_then(|pid| {
+                compat_indices
+                    .iter()
+                    .position(|&pi| self.workbook.pages_2d[pi].id == pid)
+            });
+
+            if align_to_spec && !all_peaks.is_empty() {
+                for (pos, &pi) in compat_indices.iter().enumerate() {
+                    per_page_reps[pos] = align_peak_list_to_2d_spectrum(
+                        &all_peaks,
+                        &self.workbook.pages_2d[pi].spec,
+                        &Alignment2DConfig::default(),
+                    )
+                    .ok();
+                }
+            }
+
+            let chosen_pos = explicit_pos
+                .or_else(|| {
+                    per_page_reps
                         .iter()
-                        .copied()
-                        .find(|&i| self.workbook.pages_2d[i].id == pid)
+                        .enumerate()
+                        .filter_map(|(pos, r_opt)| {
+                            r_opt.as_ref().map(|r| {
+                                (pos, r.matched_count, r.matched_count.saturating_sub(r.rescued_count))
+                            })
+                        })
+                        .max_by_key(|&(_, m, direct)| (m, direct))
+                        .map(|(pos, _, _)| pos)
                 })
                 .or_else(|| {
                     compat_indices
-                        .contains(&self.workbook.active_2d_idx)
-                        .then_some(self.workbook.active_2d_idx)
+                        .iter()
+                        .position(|&pi| pi == self.workbook.active_2d_idx)
                 })
-                .or_else(|| compat_indices.first().copied());
-            apo_idx.map(|i| self.workbook.pages_2d[i].spec.clone())
+                .unwrap_or(0);
+            apo_compat_pos = Some(chosen_pos);
+            let apo_rep = per_page_reps[chosen_pos]
+                .clone()
+                .filter(|r| r.matched_count >= min_match);
+            (
+                Some(self.workbook.pages_2d[compat_indices[chosen_pos]].spec.clone()),
+                apo_rep,
+            )
         } else if self.workbook.pages_2d.is_empty()
             && self.hsqc_spec.is_some()
             && self.active_2d_nuclei() == ("1H", "15N")
         {
-            self.hsqc_spec.clone()
+            let sp = self.hsqc_spec.clone();
+            let apo_rep = if align_to_spec && !all_peaks.is_empty() {
+                sp.as_ref().and_then(|s| {
+                    align_peak_list_to_2d_spectrum(&all_peaks, s, &Alignment2DConfig::default())
+                        .ok()
+                        .filter(|r| r.matched_count >= min_match)
+                })
+            } else {
+                None
+            };
+            (sp, apo_rep)
         } else {
             return Ok((0, 0.0, 0.0));
         };
 
-        let (dh, dn) = if align_to_spec {
-            if let Some(ref ref_sp) = ref_spec_opt {
-                let backbone = sparky_records_to_assigned_peaks(&recs, false);
-                if !backbone.is_empty() {
-                    if let Ok(rep) =
-                        align_peak_list_to_2d_spectrum(&backbone, ref_sp, &Alignment2DConfig::default())
-                    {
-                        let min_match = (backbone.len().min(6) / 2).max(3);
-                        if rep.matched_count >= min_match {
-                            (rep.delta_h_ppm, rep.delta_n_ppm)
-                        } else {
-                            (0.0, 0.0)
-                        }
-                    } else {
-                        (0.0, 0.0)
-                    }
-                } else {
-                    (0.0, 0.0)
-                }
-            } else {
-                (0.0, 0.0)
-            }
-        } else {
-            (0.0, 0.0)
-        };
+        let (dh, dn) = apo_rep_opt
+            .as_ref()
+            .map(|r| (r.delta_h_ppm, r.delta_n_ppm))
+            .unwrap_or((0.0, 0.0));
+        let apo_matched_count = apo_rep_opt.as_ref().map(|r| r.matched_count).unwrap_or(0);
 
         let build_peaks_and_labels =
-            |spec_opt: Option<&Spectrum2D>| -> (Vec<Peak>, BTreeMap<(i64, i64), String>) {
+            |spec_opt: Option<&Spectrum2D>,
+             page_rep_opt: Option<&nmr_core::csp::Alignment2DReport>|
+             -> (Vec<Peak>, BTreeMap<(i64, i64), String>) {
+                let page_well_matched = page_rep_opt.is_some_and(|pr| {
+                    pr.matched_count >= min_match
+                        && pr.matched_count * 2 >= apo_matched_count.max(min_match)
+                });
                 let mut pks = Vec::with_capacity(recs.len());
                 let mut lbls = BTreeMap::new();
-                for rec in &recs {
-                    let h = rec.h_ppm + dh;
-                    let n = rec.n_ppm + dn;
+                for (idx, rec) in recs.iter().enumerate() {
+                    let apo_entry = apo_rep_opt
+                        .as_ref()
+                        .and_then(|r| r.entries.get(idx))
+                        .filter(|e| e.matched);
+                    let page_entry = page_rep_opt
+                        .filter(|_| page_well_matched)
+                        .and_then(|r| r.entries.get(idx))
+                        .filter(|e| e.matched);
+
+                    let (mut h, mut n) = if let Some(pe) = page_entry {
+                        (pe.aligned_h_ppm, pe.aligned_n_ppm)
+                    } else if let Some(ae) = apo_entry {
+                        (ae.aligned_h_ppm, ae.aligned_n_ppm)
+                    } else {
+                        (rec.h_ppm + dh, rec.n_ppm + dn)
+                    };
+
+                    // On strongly attenuated titration planes (<50% matched), tighten surviving peaks cleanly
+                    if !page_well_matched {
+                        if let Some(sp) = spec_opt {
+                            let base_val = Self::sample_2d_bilinear(sp, h, n);
+                            if base_val > 0.0 {
+                                let (sh, sn, samp, _) = Self::snap_2d_extremum_on_spec(
+                                    sp,
+                                    h,
+                                    n,
+                                    (sp.axis_x.step_ppm.abs() * 4.0).max(0.015),
+                                    (sp.axis_y.step_ppm.abs() * 4.0).max(0.10),
+                                    false,
+                                );
+                                if samp >= base_val * 0.95 {
+                                    h = sh;
+                                    n = sn;
+                                }
+                            }
+                        }
+                    }
+
                     let amp = spec_opt
                         .map(|sp| Self::sample_2d_bilinear(sp, h, n))
                         .or(rec.data_height)
@@ -8962,9 +9035,11 @@ impl NmrWorkbenchApp {
             };
 
         if !compat_indices.is_empty() {
-            for &pi in &compat_indices {
+            let _ = apo_compat_pos;
+            for (pos, &pi) in compat_indices.iter().enumerate() {
+                let page_rep_ref = per_page_reps[pos].as_ref();
                 let (pks_2d, lbls_2d) =
-                    build_peaks_and_labels(Some(&self.workbook.pages_2d[pi].spec));
+                    build_peaks_and_labels(Some(&self.workbook.pages_2d[pi].spec), page_rep_ref);
                 let pg = &mut self.workbook.pages_2d[pi];
                 pg.peaks.retain(|p| p.c.is_some());
                 pg.peaks.extend(pks_2d);
@@ -8976,8 +9051,9 @@ impl NmrWorkbenchApp {
                 self.peak_2d_labels = pg.peak_2d_labels.clone();
                 self.workbook.two_d.selected_peak_idx = None;
             }
-        } else if let Some(ref ref_sp) = ref_spec_opt {
-            let (pks_2d, lbls_2d) = build_peaks_and_labels(Some(ref_sp));
+        } else if let Some(ref ref_sp) = apo_spec_opt {
+            let (pks_2d, lbls_2d) =
+                build_peaks_and_labels(Some(ref_sp), apo_rep_opt.as_ref());
             self.peaks.retain(|p| p.c.is_some());
             self.peaks.extend(pks_2d);
             self.peak_2d_labels = lbls_2d;
@@ -9564,6 +9640,75 @@ impl NmrWorkbenchApp {
         }
     }
 
+    fn snap_2d_extremum_on_spec(
+        spec: &Spectrum2D,
+        f2_ppm: f64,
+        f1_ppm: f64,
+        rx_ppm: f64,
+        ry_ppm: f64,
+        allow_negative: bool,
+    ) -> (f64, f64, f64, i32) {
+        let nx = spec.nx();
+        let ny = spec.ny();
+        if nx < 3 || ny < 3 || spec.data.len() < nx * ny {
+            return (f2_ppm, f1_ppm, Self::sample_2d_bilinear(spec, f2_ppm, f1_ppm), 1);
+        }
+        let cx = spec
+            .axis_x
+            .ppm_to_index(f2_ppm)
+            .round()
+            .clamp(1.0, (nx - 2) as f64) as isize;
+        let cy = spec
+            .axis_y
+            .ppm_to_index(f1_ppm)
+            .round()
+            .clamp(1.0, (ny - 2) as f64) as isize;
+        let rx = ((rx_ppm / spec.axis_x.step_ppm.abs().max(1e-6)).ceil() as isize).clamp(1, 24);
+        let ry = ((ry_ppm / spec.axis_y.step_ppm.abs().max(1e-6)).ceil() as isize).clamp(1, 24);
+        let mut best_ix = cx as usize;
+        let mut best_iy = cy as usize;
+        let mut best_score = f32::NEG_INFINITY;
+        for dy in -ry..=ry {
+            let iy = (cy + dy).clamp(1, (ny - 2) as isize) as usize;
+            for dx in -rx..=rx {
+                let ix = (cx + dx).clamp(1, (nx - 2) as isize) as usize;
+                let v = spec.get(ix, iy);
+                let score = if allow_negative { v.abs() } else { v };
+                if score > best_score {
+                    best_score = score;
+                    best_ix = ix;
+                    best_iy = iy;
+                }
+            }
+        }
+        let v0 = spec.get(best_ix, best_iy) as f64;
+        let sign = if v0 < 0.0 && allow_negative { -1 } else { 1 };
+        let sgn = sign as f64;
+        let xm = (spec.get(best_ix - 1, best_iy) as f64) * sgn;
+        let xc = v0 * sgn;
+        let xp = (spec.get(best_ix + 1, best_iy) as f64) * sgn;
+        let denom_x = xm - 2.0 * xc + xp;
+        let sub_x = if denom_x < -1e-9 {
+            (0.5 * (xm - xp) / denom_x).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let ym = (spec.get(best_ix, best_iy - 1) as f64) * sgn;
+        let yp = (spec.get(best_ix, best_iy + 1) as f64) * sgn;
+        let denom_y = ym - 2.0 * xc + yp;
+        let sub_y = if denom_y < -1e-9 {
+            (0.5 * (ym - yp) / denom_y).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        (
+            spec.axis_x.index_to_ppm(best_ix as f64 + sub_x),
+            spec.axis_y.index_to_ppm(best_iy as f64 + sub_y),
+            v0,
+            sign,
+        )
+    }
+
     fn sample_2d_extremum_or_exact(
         &self,
         f2_ppm: f64,
@@ -9579,63 +9724,13 @@ impl NmrWorkbenchApp {
             return (f2_ppm, f1_ppm, 100.0, 1);
         }
         if let Some((rx_ppm, ry_ppm)) = snap_radius_ppm {
-            let cx = spec
-                .axis_x
-                .ppm_to_index(f2_ppm)
-                .round()
-                .clamp(1.0, (nx - 2) as f64) as isize;
-            let cy = spec
-                .axis_y
-                .ppm_to_index(f1_ppm)
-                .round()
-                .clamp(1.0, (ny - 2) as f64) as isize;
-            let rx = ((rx_ppm / spec.axis_x.step_ppm.abs().max(1e-6)).ceil() as isize).clamp(1, 8);
-            let ry = ((ry_ppm / spec.axis_y.step_ppm.abs().max(1e-6)).ceil() as isize).clamp(1, 8);
-            let mut best_ix = cx as usize;
-            let mut best_iy = cy as usize;
-            let mut best_score = -1.0_f32;
-            for dy in -ry..=ry {
-                let iy = (cy + dy).clamp(1, (ny - 2) as isize) as usize;
-                for dx in -rx..=rx {
-                    let ix = (cx + dx).clamp(1, (nx - 2) as isize) as usize;
-                    let v = spec.get(ix, iy);
-                    let score = if self.show_negative { v.abs() } else { v };
-                    if score > best_score {
-                        best_score = score;
-                        best_ix = ix;
-                        best_iy = iy;
-                    }
-                }
-            }
-            let v0 = spec.get(best_ix, best_iy) as f64;
-            let sign = if v0 < 0.0 && self.show_negative {
-                -1
-            } else {
-                1
-            };
-            let sgn = sign as f64;
-            let xm = (spec.get(best_ix - 1, best_iy) as f64) * sgn;
-            let xc = v0 * sgn;
-            let xp = (spec.get(best_ix + 1, best_iy) as f64) * sgn;
-            let denom_x = xm - 2.0 * xc + xp;
-            let sub_x = if denom_x < -1e-9 {
-                (0.5 * (xm - xp) / denom_x).clamp(-0.5, 0.5)
-            } else {
-                0.0
-            };
-            let ym = (spec.get(best_ix, best_iy - 1) as f64) * sgn;
-            let yp = (spec.get(best_ix, best_iy + 1) as f64) * sgn;
-            let denom_y = ym - 2.0 * xc + yp;
-            let sub_y = if denom_y < -1e-9 {
-                (0.5 * (ym - yp) / denom_y).clamp(-0.5, 0.5)
-            } else {
-                0.0
-            };
-            (
-                spec.axis_x.index_to_ppm(best_ix as f64 + sub_x),
-                spec.axis_y.index_to_ppm(best_iy as f64 + sub_y),
-                v0,
-                sign,
+            Self::snap_2d_extremum_on_spec(
+                spec,
+                f2_ppm,
+                f1_ppm,
+                rx_ppm,
+                ry_ppm,
+                self.show_negative,
             )
         } else {
             let amp = Self::sample_2d_bilinear(spec, f2_ppm, f1_ppm);
@@ -9806,6 +9901,49 @@ impl NmrWorkbenchApp {
         self.crosshair.snap_to(h, n, self.crosshair.c_ppm);
         self.sync_2d_peaks_after_edit();
         self.status_msg = format!("Snapped 2D peak #{} to ({h:.3}, {n:.3}) ppm", peak_idx + 1);
+    }
+
+    fn snap_all_2d_peaks_to_extrema(&mut self) -> usize {
+        let Some(spec) = self.hsqc_spec.clone() else {
+            return 0;
+        };
+        let two_d_indices: Vec<usize> = self
+            .peaks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.c.is_none().then_some(i))
+            .collect();
+        if two_d_indices.is_empty() {
+            return 0;
+        }
+        self.record_2d_peaks_snapshot("Snap all 2D peaks to extrema");
+        let rx_ppm = (spec.axis_x.step_ppm.abs() * 6.0).max(0.025);
+        let ry_ppm = (spec.axis_y.step_ppm.abs() * 6.0).max(0.18);
+        let allow_neg = self.show_negative;
+        let mut updated_labels = Vec::new();
+        for &pi in &two_d_indices {
+            let (cur_h, cur_n) = (self.peaks[pi].h, self.peaks[pi].n);
+            let (h, n, amp, sign) =
+                Self::snap_2d_extremum_on_spec(&spec, cur_h, cur_n, rx_ppm, ry_ppm, allow_neg);
+            let old_key = peak_label_key_2d(cur_h, cur_n);
+            let new_key = peak_label_key_2d(h, n);
+            self.peaks[pi].h = h;
+            self.peaks[pi].n = n;
+            self.peaks[pi].height = Some(amp);
+            self.peaks[pi].sign = sign;
+            if old_key != new_key {
+                if let Some(lbl) = self.peak_2d_labels.remove(&old_key) {
+                    updated_labels.push((new_key, lbl));
+                }
+            }
+        }
+        for (new_key, lbl) in updated_labels {
+            self.peak_2d_labels.insert(new_key, lbl);
+        }
+        self.sync_2d_peaks_after_edit();
+        let n = two_d_indices.len();
+        self.status_msg = format!("Snapped {n} 2D peak(s) to local parabolic extrema");
+        n
     }
 
     fn delete_2d_peak(&mut self, peak_idx: usize) {
@@ -10255,6 +10393,14 @@ impl NmrWorkbenchApp {
                 .clicked()
             {
                 self.pick_2d_roots();
+            }
+            if !indices.is_empty()
+                && ui
+                    .small_button("Snap All")
+                    .on_hover_text("Snap every visible 2D peak marker onto its local parabolic apex")
+                    .clicked()
+            {
+                let _ = self.snap_all_2d_peaks_to_extrema();
             }
             if ui
                 .selectable_label(self.show_peak_labels, "Labels (pl)")
@@ -29697,11 +29843,11 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                 }
             }
         };
-        // Simulated TROSY shift: (-0.04 1H, +0.15 15N) relative to HSQC peak list
+        // Simulated TROSY shift (-0.04 1H, +0.15 15N) PLUS an individual per-peak shift on I83
         add_peak(&mut apo, 8.231, 122.687, 500.0); // E5N-H
         add_peak(&mut apo, 7.350, 120.652, 500.0); // W30N-H
         add_peak(&mut apo, 10.111, 127.323, 450.0); // W30NE1-HE1
-        add_peak(&mut apo, 6.897, 121.318, 500.0); // I83N-H
+        add_peak(&mut apo, 6.912, 121.198, 500.0); // I83N-H (+0.015 H, -0.12 N vs global shift)
 
         let mut app = super::NmrWorkbenchApp::default();
         app.install_single_2d_spectrum(apo, "Exp3_Apo".to_string(), "Loaded Exp3".to_string());
@@ -29723,8 +29869,14 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             .iter()
             .find(|p| app.peak_2d_labels.get(&super::peak_label_key_2d(p.h, p.n)).map(String::as_str) == Some("E5"))
             .expect("E5 peak label on 2D");
-        assert!((e5_pk.h - 8.231).abs() < 0.02, "aligned H={}", e5_pk.h);
-        assert!((e5_pk.n - 122.687).abs() < 0.15, "aligned N={}", e5_pk.n);
+        assert!((e5_pk.h - 8.231).abs() < 0.005, "aligned H={}", e5_pk.h);
+        assert!((e5_pk.n - 122.687).abs() < 0.03, "aligned N={}", e5_pk.n);
+        let i83_pk = pks_2d
+            .iter()
+            .find(|p| app.peak_2d_labels.get(&super::peak_label_key_2d(p.h, p.n)).map(String::as_str) == Some("I83"))
+            .expect("I83 peak label on 2D");
+        assert!((i83_pk.h - 6.912).abs() < 0.003, "snapped I83 H={}", i83_pk.h);
+        assert!((i83_pk.n - 121.198).abs() < 0.02, "snapped I83 N={}", i83_pk.n);
         assert!(
             app.peak_2d_labels.values().any(|v| v == "W30NE1"),
             "sidechain label mapped: {:?}",
