@@ -19,7 +19,7 @@
 //!   Williamson, M. P. (*Nat. Commun.* 2020, 11, 5982; *Structure* 2022, 30, 925–933 — `pLDDT`
 //!   vs solution NMR `RCI-S^2` / `S^2` structural concordance & discordance modes, `T21.3`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use bytemuck::{Pod, Zeroable};
 use nmr_core::nmrstar::Reference;
@@ -97,16 +97,24 @@ pub enum ColormapKind {
     Cividis,
     /// Diverging sapphire-white-crimson (`[-1, +1]` or midpoint-centered scalar tracks).
     BlueWhiteRed,
+    /// Linear gray-to-yellow-orange-red ligand CSP ramp (`#e2e8f0 -> #fef08a -> #f59e0b -> #ea580c -> #b91c1c`).
+    LinearGrayYlOrRd,
 }
 
 impl ColormapKind {
-    pub const ALL: [Self; 3] = [Self::Viridis, Self::Cividis, Self::BlueWhiteRed];
+    pub const ALL: [Self; 4] = [
+        Self::Viridis,
+        Self::Cividis,
+        Self::BlueWhiteRed,
+        Self::LinearGrayYlOrRd,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Viridis => "Viridis",
             Self::Cividis => "Cividis (CVD-Safe)",
             Self::BlueWhiteRed => "Blue-White-Red",
+            Self::LinearGrayYlOrRd => "Linear Gray-YlOrRd",
         }
     }
 
@@ -146,11 +154,19 @@ impl ColormapKind {
             [0.875, 0.263, 0.247],
             [0.698, 0.086, 0.149],
         ];
+        const LINEAR_GRAY_YLORRD_LUT: [[f32; 3]; 5] = [
+            [226.0 / 255.0, 232.0 / 255.0, 240.0 / 255.0], // #e2e8f0
+            [254.0 / 255.0, 240.0 / 255.0, 138.0 / 255.0], // #fef08a
+            [245.0 / 255.0, 158.0 / 255.0, 11.0 / 255.0],  // #f59e0b
+            [234.0 / 255.0, 88.0 / 255.0, 12.0 / 255.0],   // #ea580c
+            [185.0 / 255.0, 28.0 / 255.0, 28.0 / 255.0],   // #b91c1c
+        ];
 
-        let lut = match self {
+        let lut: &[[f32; 3]] = match self {
             Self::Viridis => &VIRIDIS_LUT,
             Self::Cividis => &CIVIDIS_LUT,
             Self::BlueWhiteRed => &BWR_LUT,
+            Self::LinearGrayYlOrRd => &LINEAR_GRAY_YLORRD_LUT,
         };
         let u = t.clamp(0.0, 1.0) * ((lut.len() - 1) as f32);
         let idx = (u.floor() as usize).min(lut.len() - 2);
@@ -533,9 +549,8 @@ impl QuantitativeTrack {
     pub const fn default_colormap(self) -> ColormapKind {
         match self {
             Self::ChemicalShiftIndex => ColormapKind::BlueWhiteRed,
-            Self::AssignmentConfidence | Self::EnsembleRmsd | Self::LigandCsp => {
-                ColormapKind::Viridis
-            }
+            Self::LigandCsp => ColormapKind::LinearGrayYlOrRd,
+            Self::AssignmentConfidence | Self::EnsembleRmsd => ColormapKind::Viridis,
             Self::LipariSzaboS2
             | Self::ChemicalExchangeRex
             | Self::AlphaFoldPlddt
@@ -604,6 +619,8 @@ pub struct QuantitativeTrackData {
     pub rex_max_s_inv: f64,
     /// Upper display clamp for `CSP` (`ppm`, auto-scaled when `<= 0`).
     pub csp_max_ppm: f64,
+    /// Optional fixed upper `CSP` display cap (`ppm`), overriding auto-scale (`T28.5`).
+    pub csp_cap_ppm: Option<f32>,
     /// Upper display clamp for ensemble `CA` RMSD (`Å`, auto-scaled when `<= 0`).
     pub rmsd_max_angstrom: f64,
 }
@@ -625,12 +642,22 @@ impl Default for QuantitativeTrackData {
             concordance: BTreeMap::new(),
             rex_max_s_inv: 15.0,
             csp_max_ppm: 0.50,
+            csp_cap_ppm: None,
             rmsd_max_angstrom: 2.50,
         }
     }
 }
 
 impl QuantitativeTrackData {
+    /// Effective upper `CSP` clamp (`ppm`), preferring [`Self::csp_cap_ppm`] when set and positive.
+    #[inline]
+    pub fn effective_csp_max_ppm(&self) -> f64 {
+        self.csp_cap_ppm
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .map(|c| c as f64)
+            .unwrap_or(self.csp_max_ppm)
+            .max(0.05)
+    }
     /// Populate `plddt` (`0`-based sequence index -> `[0.0, 100.0]`) from a dense slice.
     pub fn set_plddt_dense(&mut self, values: &[f64]) {
         self.plddt.clear();
@@ -828,7 +855,11 @@ impl QuantitativeTrackData {
                     c[3] = alpha;
                     return ResiduePuttyStyle {
                         rgba: c,
-                        radius_angstrom: min_r,
+                        radius_angstrom: if self.putty_enabled {
+                            min_r
+                        } else {
+                            base_coil_radius
+                        },
                         normalized_t: None,
                         raw_value: None,
                     };
@@ -856,7 +887,11 @@ impl QuantitativeTrackData {
                     c[3] = alpha;
                     return ResiduePuttyStyle {
                         rgba: c,
-                        radius_angstrom: min_r,
+                        radius_angstrom: if self.putty_enabled {
+                            min_r
+                        } else {
+                            base_coil_radius
+                        },
                         normalized_t: None,
                         raw_value: None,
                     };
@@ -883,7 +918,11 @@ impl QuantitativeTrackData {
                     c[3] = alpha;
                     return ResiduePuttyStyle {
                         rgba: c,
-                        radius_angstrom: min_r,
+                        radius_angstrom: if self.putty_enabled {
+                            min_r
+                        } else {
+                            base_coil_radius
+                        },
                         normalized_t: None,
                         raw_value: None,
                     };
@@ -911,7 +950,11 @@ impl QuantitativeTrackData {
                     c[3] = alpha;
                     return ResiduePuttyStyle {
                         rgba: c,
-                        radius_angstrom: min_r,
+                        radius_angstrom: if self.putty_enabled {
+                            min_r
+                        } else {
+                            base_coil_radius
+                        },
                         normalized_t: None,
                         raw_value: None,
                     };
@@ -939,12 +982,16 @@ impl QuantitativeTrackData {
                     c[3] = alpha;
                     return ResiduePuttyStyle {
                         rgba: c,
-                        radius_angstrom: min_r,
+                        radius_angstrom: if self.putty_enabled {
+                            min_r
+                        } else {
+                            base_coil_radius
+                        },
                         normalized_t: None,
                         raw_value: None,
                     };
                 };
-                let denom = self.csp_max_ppm.max(0.05);
+                let denom = self.effective_csp_max_ppm();
                 let t = ((csp.max(0.0) / denom) as f32).clamp(0.0, 1.0);
                 let r = if self.putty_enabled {
                     min_r + t * (max_r - min_r)
@@ -2313,6 +2360,181 @@ pub fn parse_distance_restraints_tsv(text: &str) -> Result<Vec<DistanceRestraint
     Ok(out)
 }
 
+// ============================================================================
+// 6. BMRB / NMR-Construct <-> PDB auth_seq_id Sequence Alignment Offset (`T28.5`)
+// ============================================================================
+
+/// Result of automatic BMRB / NMR-construct <-> PDB `auth_seq_id` sequence offset estimation.
+///
+/// Sign convention: `pdb_auth_seq_id ≈ nmr_seq_id + offset` (for example, `offset = +104` maps
+/// 1-based construct `seq_id = 1..=N` onto PDB `auth_seq_id = 105..=104+N`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SequenceAlignmentOffsetReport {
+    /// Integer residue numbering shift `delta = pdb_seq_id - nmr_seq_id`.
+    pub offset: i32,
+    /// Number of aligned `(nmr_seq_id + offset == pdb_seq_id)` positions with matching amino acids.
+    pub matched_residues: usize,
+    /// Total overlapping residue positions compared at `offset`.
+    pub overlapping_positions: usize,
+    /// Fraction of overlapping positions with matching amino-acid identity in `[0.0, 1.0]`.
+    pub identity_fraction: f64,
+}
+
+/// Normalize 3-letter / 1-letter / modified residue names (`MSE` -> `MET`, `HID`/`HIE`/`HIP` -> `HIS`)
+/// to canonical uppercase 3-letter IUPAC residue codes for sequence offset voting.
+#[inline]
+pub fn canonical_aa_3(raw: &str) -> String {
+    let up = raw.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "HID" | "HIE" | "HIP" | "HSD" | "HSE" | "HSP" => "HIS".to_string(),
+        "MSE" => "MET".to_string(),
+        "CYX" | "CYSS" | "CSO" => "CYS".to_string(),
+        "SEP" => "SER".to_string(),
+        "TPO" => "THR".to_string(),
+        "PTR" => "TYR".to_string(),
+        "A" => "ALA".to_string(),
+        "R" => "ARG".to_string(),
+        "N" => "ASN".to_string(),
+        "D" => "ASP".to_string(),
+        "C" => "CYS".to_string(),
+        "Q" => "GLN".to_string(),
+        "E" => "GLU".to_string(),
+        "G" => "GLY".to_string(),
+        "H" => "HIS".to_string(),
+        "I" => "ILE".to_string(),
+        "L" => "LEU".to_string(),
+        "K" => "LYS".to_string(),
+        "M" => "MET".to_string(),
+        "F" => "PHE".to_string(),
+        "P" => "PRO".to_string(),
+        "S" => "SER".to_string(),
+        "T" => "THR".to_string(),
+        "W" => "TRP".to_string(),
+        "Y" => "TYR".to_string(),
+        "V" => "VAL".to_string(),
+        _ => up,
+    }
+}
+
+/// Estimate the integer residue-numbering offset (`pdb_seq_id = nmr_seq_id + offset`) aligning
+/// an NMR construct / BMRB sequence (`nmr_seq`, `nmr_seq_ids`) onto PDB `auth_seq_id` residues.
+///
+/// Tolerates N-/C-terminal expression tags, missing loops, and shifted multi-domain numbering
+/// (such as `+104` on multi-domain crystal structures) using clean-room exact residue-identity
+/// offset voting and overlap scoring.
+pub fn estimate_residue_alignment_offset(
+    nmr_seq: &[String],
+    nmr_seq_ids: &[i32],
+    pdb_residues: &[(i32, &str)],
+) -> SequenceAlignmentOffsetReport {
+    if nmr_seq.is_empty() || pdb_residues.is_empty() {
+        return SequenceAlignmentOffsetReport::default();
+    }
+
+    let mut nmr_entries: Vec<(i32, String)> = Vec::with_capacity(nmr_seq.len());
+    for (k, raw_aa) in nmr_seq.iter().enumerate() {
+        let sid = nmr_seq_ids.get(k).copied().unwrap_or((k + 1) as i32);
+        let canon = canonical_aa_3(raw_aa);
+        if !canon.is_empty() && canon != "UNK" && canon != "X" {
+            nmr_entries.push((sid, canon));
+        }
+    }
+    if nmr_entries.is_empty() {
+        return SequenceAlignmentOffsetReport::default();
+    }
+
+    let mut pdb_map: HashMap<i32, String> = HashMap::with_capacity(pdb_residues.len());
+    let mut pdb_entries: Vec<(i32, String)> = Vec::with_capacity(pdb_residues.len());
+    for &(pdb_sid, raw_aa) in pdb_residues {
+        let canon = canonical_aa_3(raw_aa);
+        if !canon.is_empty() && canon != "UNK" && canon != "X" {
+            pdb_map.entry(pdb_sid).or_insert_with(|| canon.clone());
+            pdb_entries.push((pdb_sid, canon));
+        }
+    }
+    if pdb_entries.is_empty() {
+        return SequenceAlignmentOffsetReport::default();
+    }
+
+    // Vote on candidate `delta = pdb_sid - nmr_sid` for every matching residue pair.
+    let mut votes: HashMap<i32, usize> = HashMap::new();
+    for (nmr_sid, nmr_aa) in &nmr_entries {
+        for (pdb_sid, pdb_aa) in &pdb_entries {
+            if nmr_aa == pdb_aa {
+                if let Some(delta) = pdb_sid.checked_sub(*nmr_sid) {
+                    *votes.entry(delta).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    let mut ranked: Vec<(i32, usize)> = votes.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.abs().cmp(&b.0.abs())));
+    let mut candidates: Vec<i32> = ranked.into_iter().take(24).map(|(d, _)| d).collect();
+    if !candidates.contains(&0) {
+        candidates.push(0);
+    }
+
+    let eval_delta = |delta: i32| -> (i64, usize, usize) {
+        let mut matched = 0usize;
+        let mut overlapping = 0usize;
+        for (nmr_sid, nmr_aa) in &nmr_entries {
+            let Some(shifted) = nmr_sid.checked_add(delta) else {
+                continue;
+            };
+            if let Some(pdb_aa) = pdb_map.get(&shifted) {
+                overlapping += 1;
+                if nmr_aa == pdb_aa {
+                    matched += 1;
+                }
+            }
+        }
+        let mismatches = overlapping.saturating_sub(matched);
+        let score = (matched as i64) * 100 - (mismatches as i64) * 80;
+        (score, matched, overlapping)
+    };
+
+    let (_, zero_matched, zero_overlap) = eval_delta(0);
+    let mut best_delta = 0i32;
+    let mut best_score = i64::MIN;
+    let mut best_matched = 0usize;
+    let mut best_overlap = 0usize;
+
+    for delta in candidates {
+        let (score, matched, overlapping) = eval_delta(delta);
+        let better = score > best_score
+            || (score == best_score
+                && (matched > best_matched
+                    || (matched == best_matched && delta.abs() < best_delta.abs())));
+        if better {
+            best_score = score;
+            best_delta = delta;
+            best_matched = matched;
+            best_overlap = overlapping;
+        }
+    }
+
+    // Do not invent a non-zero offset from trivial 1-residue collisions when no real alignment exists.
+    if best_delta != 0 && best_matched < 2 && best_matched <= zero_matched {
+        best_delta = 0;
+        best_matched = zero_matched;
+        best_overlap = zero_overlap;
+    }
+
+    let identity_fraction = if best_overlap > 0 {
+        (best_matched as f64) / (best_overlap as f64)
+    } else {
+        0.0
+    };
+
+    SequenceAlignmentOffsetReport {
+        offset: best_delta,
+        matched_residues: best_matched,
+        overlapping_positions: best_overlap,
+        identity_fraction,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2398,5 +2620,98 @@ bad_row atom_x other_y atom_z not_a_float
         let err2 = parse_distance_restraints_tsv(double_header)
             .expect_err("second non-numeric row must error");
         assert!(err2.contains("Invalid seq_id_1 'bad_row'"), "got: {err2}");
+    }
+
+    #[test]
+    fn test_t28_5_linear_gray_ylorrd_colormap_stops_and_default() {
+        assert_eq!(
+            QuantitativeTrack::LigandCsp.default_colormap(),
+            ColormapKind::LinearGrayYlOrRd
+        );
+        assert!(ColormapKind::ALL.contains(&ColormapKind::LinearGrayYlOrRd));
+
+        let c0 = ColormapKind::LinearGrayYlOrRd.sample_rgba(0.0, 1.0);
+        let c25 = ColormapKind::LinearGrayYlOrRd.sample_rgba(0.25, 1.0);
+        let c50 = ColormapKind::LinearGrayYlOrRd.sample_rgba(0.50, 1.0);
+        let c75 = ColormapKind::LinearGrayYlOrRd.sample_rgba(0.75, 1.0);
+        let c100 = ColormapKind::LinearGrayYlOrRd.sample_rgba(1.0, 0.85);
+
+        let expect = [
+            (c0, [226.0 / 255.0, 232.0 / 255.0, 240.0 / 255.0, 1.0]),
+            (c25, [254.0 / 255.0, 240.0 / 255.0, 138.0 / 255.0, 1.0]),
+            (c50, [245.0 / 255.0, 158.0 / 255.0, 11.0 / 255.0, 1.0]),
+            (c75, [234.0 / 255.0, 88.0 / 255.0, 12.0 / 255.0, 1.0]),
+            (c100, [185.0 / 255.0, 28.0 / 255.0, 28.0 / 255.0, 0.85]),
+        ];
+        for (got, exp) in expect {
+            for i in 0..4 {
+                assert!((got[i] - exp[i]).abs() < 1e-5, "got={got:?} exp={exp:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_t28_5_flat_cartoon_putty_and_fixed_csp_cap() {
+        let mut td = QuantitativeTrackData {
+            active_track: QuantitativeTrack::LigandCsp,
+            colormap: ColormapKind::LinearGrayYlOrRd,
+            putty_enabled: false,
+            csp_max_ppm: 0.50,
+            csp_cap_ppm: Some(0.20),
+            ..QuantitativeTrackData::default()
+        };
+        td.csp_ppm.insert(0, 0.00);
+        td.csp_ppm.insert(1, 0.10);
+        td.csp_ppm.insert(2, 0.35);
+
+        // Flat cartoon (`putty_enabled = false`) preserves constant radius across assigned & unassigned residues
+        let s0 = td.evaluate_residue_style(Some(0), [0.5; 4], 0.28, None, 1.0);
+        let s1 = td.evaluate_residue_style(Some(1), [0.5; 4], 0.28, None, 1.0);
+        let s2 = td.evaluate_residue_style(Some(2), [0.5; 4], 0.28, None, 1.0);
+        let su = td.evaluate_residue_style(Some(99), [0.5; 4], 0.28, None, 1.0);
+        assert!((s0.radius_angstrom - 0.28).abs() < 1e-6);
+        assert!((s1.radius_angstrom - 0.28).abs() < 1e-6);
+        assert!((s2.radius_angstrom - 0.28).abs() < 1e-6);
+        assert!((su.radius_angstrom - 0.28).abs() < 1e-6);
+
+        // Fixed cap 0.20 ppm saturates 0.35 ppm at t = 1.0 (#b91c1c) and maps 0.10 ppm to t = 0.50 (#f59e0b)
+        assert_eq!(s0.normalized_t, Some(0.0));
+        assert!((s1.normalized_t.unwrap() - 0.5).abs() < 1e-6);
+        assert!((s2.normalized_t.unwrap() - 1.0).abs() < 1e-6);
+        assert!((td.effective_csp_max_ppm() - 0.20).abs() < 1e-6);
+        let c_top = ColormapKind::LinearGrayYlOrRd.sample_rgba(1.0, 1.0);
+        assert!((s2.rgba[0] - c_top[0]).abs() < 1e-5);
+
+        // Putty enabled swells radius monotonically with normalized CSP
+        td.putty_enabled = true;
+        let p0 = td.evaluate_residue_style(Some(0), [0.5; 4], 0.28, None, 1.0);
+        let p2 = td.evaluate_residue_style(Some(2), [0.5; 4], 0.28, None, 1.0);
+        assert!(p2.radius_angstrom > p0.radius_angstrom + 0.5);
+    }
+
+    #[test]
+    fn test_t28_5_sequence_alignment_offset_recovers_plus_104_with_tag() {
+        // Construct has a 2-residue Gly-Ser N-terminal affinity tag at seq_id 1..=2,
+        // followed by a 24-residue folded domain at seq_id 3..=26.
+        // Crystal PDB starts at auth_seq_id 107..=130 (missing the tag, shifted by +104).
+        let domain = [
+            "MET", "GLN", "ILE", "PHE", "VAL", "LYS", "THR", "LEU", "THR", "GLY", "LYS", "THR",
+            "ILE", "THR", "LEU", "GLU", "VAL", "GLU", "PRO", "SER", "ASP", "THR", "ILE", "GLU",
+        ];
+        let mut nmr_seq: Vec<String> = vec!["GLY".to_string(), "SER".to_string()];
+        nmr_seq.extend(domain.iter().map(|s| (*s).to_string()));
+        let nmr_seq_ids: Vec<i32> = (1..=(nmr_seq.len() as i32)).collect();
+
+        let pdb_residues: Vec<(i32, &str)> = domain
+            .iter()
+            .enumerate()
+            .map(|(k, &aa)| (107 + (k as i32), aa))
+            .collect();
+
+        let report = estimate_residue_alignment_offset(&nmr_seq, &nmr_seq_ids, &pdb_residues);
+        assert_eq!(report.offset, 104, "expected +104 offset, got {report:?}");
+        assert_eq!(report.matched_residues, domain.len());
+        assert_eq!(report.overlapping_positions, domain.len());
+        assert!((report.identity_fraction - 1.0).abs() < 1e-9);
     }
 }

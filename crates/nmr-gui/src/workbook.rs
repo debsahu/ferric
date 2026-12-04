@@ -1664,7 +1664,16 @@ pub struct Stored2dPage {
     pub water_undo_3d_stack: Vec<Spectrum3D>,
     /// Per-layer axis-sync flags `[sync_f2, sync_f1]` for overlays (`UI-C12`).
     pub axis_sync: [bool; 2],
+    /// User-customized positive contour color persisted across page switches and overlays (`T28.1`).
+    pub custom_pos_rgba: Option<[f32; 4]>,
+    /// User-customized negative contour color persisted across page switches and overlays (`T28.1`).
+    pub custom_neg_rgba: Option<[f32; 4]>,
+    /// Single-line Bruker `pdata/<procno>/title` or experiment comment metadata (`T28.2`).
+    pub experiment_title: Option<String>,
 }
+
+/// Alias matching specification terminology (`docs/specs/23-ligand-binding-workflow-and-ux.md`).
+pub type Spectrum2DPage = Stored2dPage;
 
 fn relabeled_axis(axis: &AxisPpm, nuc: &'static str) -> AxisPpm {
     let mut out = axis.clone();
@@ -1910,7 +1919,36 @@ impl Stored2dPage {
             water_undo_2d_stack: Vec::new(),
             water_undo_3d_stack: Vec::new(),
             axis_sync: [true, true],
+            custom_pos_rgba: None,
+            custom_neg_rgba: None,
+            experiment_title: None,
         }
+    }
+
+    /// Store a single-line experiment title (e.g. Bruker `pdata/<procno>/title`) and surface it in `subtitle`.
+    pub fn set_experiment_title(&mut self, raw_title: Option<&str>) {
+        let cleaned = raw_title
+            .map(|s| {
+                s.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            })
+            .filter(|s| !s.is_empty());
+        self.experiment_title = cleaned.clone();
+        let px = pretty_nucleus(self.nuc_x);
+        let py = pretty_nucleus(self.nuc_y);
+        let strip_tag = if self.has_3d_strips { " · +3D" } else { "" };
+        let base_sub = format!(
+            "{}×{} · F2 {px} / F1 {py}{strip_tag}",
+            self.spec.nx(),
+            self.spec.ny()
+        );
+        self.subtitle = match cleaned {
+            Some(t) => format!("{t} · {base_sub}"),
+            None => base_sub,
+        };
     }
 
     pub fn from_3d_cube(
@@ -2603,6 +2641,24 @@ impl WorkbookState {
         self.pages_2d.len() - 1
     }
 
+    pub fn add_2d_page_with_title(
+        &mut self,
+        label: impl Into<String>,
+        spec: Spectrum2D,
+        overlay_enabled: bool,
+        has_3d_strips: bool,
+        experiment_title: Option<&str>,
+    ) -> usize {
+        let id = self.alloc_page_id();
+        let mut p = Stored2dPage::from_spectrum_2d(id, label, spec, has_3d_strips);
+        p.overlay_enabled = overlay_enabled;
+        if experiment_title.is_some() {
+            p.set_experiment_title(experiment_title);
+        }
+        self.pages_2d.push(p);
+        self.pages_2d.len() - 1
+    }
+
     pub fn add_2d_page(
         &mut self,
         label: impl Into<String>,
@@ -2610,11 +2666,7 @@ impl WorkbookState {
         overlay_enabled: bool,
         has_3d_strips: bool,
     ) -> usize {
-        let id = self.alloc_page_id();
-        let mut p = Stored2dPage::from_spectrum_2d(id, label, spec, has_3d_strips);
-        p.overlay_enabled = overlay_enabled;
-        self.pages_2d.push(p);
-        self.pages_2d.len() - 1
+        self.add_2d_page_with_title(label, spec, overlay_enabled, has_3d_strips, None)
     }
 
     pub fn add_demo_2d_page(
@@ -2677,13 +2729,23 @@ impl WorkbookState {
                 pg.base_level,
                 pal_idx,
             );
-            let (pos, neg) = contour_palette_for_theme(pal_idx, paper_white);
-            ov.pos_rgba = pos;
-            ov.neg_rgba = neg;
+            ov.page_id = Some(pg.id);
+            let (def_pos, def_neg) = contour_palette_for_theme(pal_idx, paper_white);
+            if pg.custom_pos_rgba.is_some() || pg.custom_neg_rgba.is_some() {
+                ov.pos_rgba = pg.custom_pos_rgba.unwrap_or(def_pos);
+                ov.neg_rgba = pg.custom_neg_rgba.unwrap_or(def_neg);
+                ov.custom_color = true;
+            } else {
+                ov.pos_rgba = def_pos;
+                ov.neg_rgba = def_neg;
+                ov.custom_color = false;
+            }
             ov.level_factor = pg.level_factor;
             ov.num_levels = pg.num_levels;
             ov.show_negative = pg.show_negative;
             ov.ppm_nudge = pg.ppm_nudge;
+            ov.sync_f2 = pg.axis_sync[0];
+            ov.sync_f1 = pg.axis_sync[1];
             ov.visible = true;
             out.push((pg.title.clone(), ov));
             pal_idx += 1;
@@ -3953,8 +4015,8 @@ pub fn render_workbook_sidebar(
 
                 let resp = resp.on_hover_text(if compat_with_active {
                     format!(
-                        "{}\nClick card to inspect · Click '+'/eye to overlay GPU contours",
-                        pg.title
+                        "{}\n{}\nClick card to inspect · Click '+'/eye to overlay GPU contours",
+                        pg.title, pg.subtitle
                     )
                 } else {
                     format!("{}\n{}", pg.title, pg.subtitle)
@@ -4290,5 +4352,56 @@ mod tests {
         assert_eq!(pg.cube_picker_config().min_abs_intensity, 0.0);
         pg.base_level = f32::NAN;
         assert_eq!(pg.cube_picker_config().min_abs_intensity, 0.0);
+    }
+
+    #[test]
+    fn test_overlay_custom_colors_and_bruker_title_persist_across_rebuild() {
+        let ax_h = AxisPpm::from_bounds("1H", 32, 10.2, 6.0, 600.0);
+        let ax_n = AxisPpm::from_bounds("15N", 16, 105.0, 134.0, 60.8);
+        let mk_hsqc = |name: &str| Spectrum2D {
+            name: name.to_string(),
+            axis_x: ax_h.clone(),
+            axis_y: ax_n.clone(),
+            data: vec![1.0_f32; 32 * 16],
+        };
+
+        let mut wb = WorkbookState::default();
+        wb.set_single_2d_page("Apo", mk_hsqc("apo"), false);
+        let idx1 = wb.add_2d_page_with_title(
+            "Exp8",
+            mk_hsqc("exp8"),
+            true,
+            false,
+            Some("Ubq + 50 uM Ligand\n298 K"),
+        );
+        let idx2 = wb.add_2d_page_with_title(
+            "Exp9",
+            mk_hsqc("exp9"),
+            true,
+            false,
+            Some("Ubq + 200 uM Ligand"),
+        );
+
+        assert_eq!(
+            wb.pages_2d[idx1].experiment_title.as_deref(),
+            Some("Ubq + 50 uM Ligand · 298 K")
+        );
+        assert!(wb.pages_2d[idx1].subtitle.contains("Ubq + 50 uM Ligand · 298 K"));
+
+        let custom_pos = [0.91, 0.12, 0.34, 1.0];
+        let custom_neg = [0.11, 0.77, 0.88, 0.9];
+        wb.pages_2d[idx1].custom_pos_rgba = Some(custom_pos);
+        wb.pages_2d[idx1].custom_neg_rgba = Some(custom_neg);
+
+        let ov = wb.build_compatible_overlay_layers(true);
+        assert_eq!(ov.len(), 2);
+        assert_eq!(ov[0].1.page_id, Some(wb.pages_2d[idx1].id));
+        assert!(ov[0].1.custom_color);
+        assert_eq!(ov[0].1.pos_rgba, custom_pos);
+        assert_eq!(ov[0].1.neg_rgba, custom_neg);
+
+        assert_eq!(ov[1].1.page_id, Some(wb.pages_2d[idx2].id));
+        assert!(!ov[1].1.custom_color);
+        assert_eq!(ov[1].1.pos_rgba, PAPER_OVERLAY_PALETTES[2].0);
     }
 }

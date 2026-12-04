@@ -150,7 +150,10 @@ use nmr_gui::{
     },
     demo_preset::{build_builtin_demo_suite, BUILTIN_DEMO_SUITE_SEED},
     dosy_panel::{render_dosy_panel, DosyPanelAction, DosyPanelState},
-    dynamics_panel::{DynamicsStudioOutput, DynamicsStudioPanel, DynamicsStudioTab},
+    dynamics_panel::{
+        generate_pymol_csp_script, parse_ligand_conc_um_from_title, DynamicsStudioOutput,
+        DynamicsStudioPanel, DynamicsStudioTab, Overlaid2dConditionInput,
+    },
     idp_joint_panel::{
         joint_route_color, joint_route_short_code, CasDirection, CasSlotEntry, IdpJointAction,
         IdpJointPanelState, IdpRegimeSelection,
@@ -2024,10 +2027,35 @@ fn pick_hsqc_2d_neural_hardened(
     deduped
 }
 
+fn clean_bruker_title_bytes(bytes: &[u8]) -> Option<String> {
+    let raw = String::from_utf8_lossy(bytes);
+    let mut parts: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if !t.is_empty() {
+            parts.push(t.to_string());
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join(" — ");
+    let clipped: String = joined.chars().take(160).collect();
+    Some(clipped)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_bruker_pdata_title_disk(pdata_dir: &Path) -> Option<String> {
+    std::fs::read(pdata_dir.join("title"))
+        .ok()
+        .and_then(|b| clean_bruker_title_bytes(&b))
+}
+
 struct IngestLoadedPayload {
     plan: IngestExecutionPlan,
     run_full_pipeline: bool,
     loaded_2d_list: Vec<(String, PulseSequenceClass, Option<&'static str>, Spectrum2D)>,
+    loaded_2d_titles: Vec<Option<String>>,
     cubes_3d: Vec<(String, PulseSequenceClass, Spectrum3D)>,
     loaded_1d_specs: Vec<nmr_core::nmr1d::Spectrum1D>,
     ingested_recipes: BTreeMap<String, ProcessingRecipe>,
@@ -2130,6 +2158,7 @@ fn load_ingest_plan_payload(
     let mut load_errors: Vec<String> = Vec::new();
     let mut loaded_2d_list: Vec<(String, PulseSequenceClass, Option<&'static str>, Spectrum2D)> =
         Vec::new();
+    let mut loaded_2d_titles: Vec<Option<String>> = Vec::new();
     let mut cubes_3d: Vec<(String, PulseSequenceClass, Spectrum3D)> = Vec::new();
     let mut processed_fids = 0usize;
 
@@ -2250,6 +2279,7 @@ fn load_ingest_plan_payload(
         match item.experiment.dimensionality {
             ExperimentDimensionality::Dim2D | ExperimentDimensionality::Pseudo3D => {
                 let mut loaded_2d: Option<Spectrum2D> = None;
+                let mut loaded_2d_title: Option<String> = item.experiment.title.clone();
                 let mut item_err: Option<String> = None;
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(ref path) = item.resolved_path {
@@ -2270,6 +2300,9 @@ fn load_ingest_plan_payload(
                                 ExperimentVendor::NmrPipe => read_nmrpipe_2d(path),
                                 ExperimentVendor::Bruker => {
                                     let pdata = resolve_bruker_pdata_dir(path, "2rr");
+                                    if let Some(t) = read_bruker_pdata_title_disk(&pdata) {
+                                        loaded_2d_title = Some(t);
+                                    }
                                     read_bruker_pdata_2d(&pdata)
                                 }
                                 _ => Err("Unsupported 2D vendor format".to_string()),
@@ -2395,6 +2428,16 @@ fn load_ingest_plan_payload(
                                             rr,
                                         ) {
                                             Ok(s2) => {
+                                                let k_title = if pfx.is_empty() {
+                                                    "title".to_string()
+                                                } else {
+                                                    format!("{pfx}/title")
+                                                };
+                                                if let Some(t) = find_mem_file(rel, &k_title)
+                                                    .and_then(clean_bruker_title_bytes)
+                                                {
+                                                    loaded_2d_title = Some(t);
+                                                }
                                                 found_s2 = Some(s2);
                                                 break;
                                             }
@@ -2429,6 +2472,7 @@ fn load_ingest_plan_payload(
 
                 if let Some(s2) = loaded_2d {
                     loaded_2d_list.push((disp.clone(), cls, item.solver_exp_name, s2));
+                    loaded_2d_titles.push(loaded_2d_title);
                 } else if item.experiment.dimensionality == ExperimentDimensionality::Dim2D
                     || plan.selected_experiments.len() == 1
                 {
@@ -2769,6 +2813,7 @@ fn load_ingest_plan_payload(
         plan,
         run_full_pipeline,
         loaded_2d_list,
+        loaded_2d_titles,
         cubes_3d,
         loaded_1d_specs,
         ingested_recipes,
@@ -3145,7 +3190,7 @@ impl Default for NmrWorkbenchApp {
             water_undo_stack_2d: KeyedSnapshotStack::default(),
             water_undo_stack_3d: KeyedSnapshotStack::default(),
             octet_app,
-            dosy_panel: DosyPanelState::default(),
+            dosy_panel: DosyPanelState::new_empty(),
             metabolomics_panel: MetabolomicsStudioPanel::new(),
             solver_kind: GuiSolverKind::default(),
             regime_kind: GuiRegimeKind::default(),
@@ -3196,7 +3241,7 @@ impl Default for NmrWorkbenchApp {
             dynamics_panel: DynamicsStudioPanel::new(),
             show_dynamics_panel: false,
             stack1d_panel: Stack1dState::default(),
-            show_stack1d_panel: true,
+            show_stack1d_panel: false,
             show_strips_dock: false,
             show_strip_details_drawer: false,
             last_sequence_ribbon_rect: None,
@@ -3429,8 +3474,39 @@ fn match_cas_slot_for_ingest(
     None
 }
 
+/// Startup launch configuration for [`NmrWorkbenchApp`] (`T28.1`).
+///
+/// Desktop binaries default to a clean empty workspace (`load_demo = false`) unless explicitly
+/// launched with `--demo` or `FERRIC_LOAD_DEMO=1`. Browser showcase builds (`wasm32`) pass
+/// `load_demo = true` explicitly from `fn main()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkbenchLaunchOptions {
+    pub load_demo: bool,
+}
+
+impl WorkbenchLaunchOptions {
+    /// Resolve desktop launch options from CLI `--demo` or `FERRIC_LOAD_DEMO=1` (`T28.1`).
+    pub fn from_env_and_args() -> Self {
+        let arg_demo = std::env::args().any(|a| a == "--demo");
+        let env_demo = std::env::var("FERRIC_LOAD_DEMO")
+            .map(|v| {
+                let t = v.trim();
+                t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+            })
+            .unwrap_or(false);
+        Self {
+            load_demo: arg_demo || env_demo,
+        }
+    }
+}
+
 impl NmrWorkbenchApp {
+    #[allow(dead_code)]
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::new_with_options(cc, WorkbenchLaunchOptions::default())
+    }
+
+    fn new_with_options(cc: &eframe::CreationContext<'_>, opts: WorkbenchLaunchOptions) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         let mut style = (*cc.egui_ctx.style_of(egui::Theme::Dark)).clone();
         style.visuals = egui::Visuals::dark();
@@ -3494,7 +3570,9 @@ impl NmrWorkbenchApp {
             ..Self::default()
         };
 
-        app.load_builtin_demo_suite();
+        if opts.load_demo {
+            app.load_builtin_demo_suite();
+        }
         app
     }
 
@@ -3752,29 +3830,31 @@ impl NmrWorkbenchApp {
                         self.status_msg = "Small molecule mode — 2D chemical sketcher".to_string();
                     }
                     SmallMoleculeView::Dosy => {
-                        if self.dosy_panel.peaks.is_empty() {
-                            self.dosy_panel = DosyPanelState::with_synthetic_demo();
-                        }
                         self.workspace_mode = WorkspaceMode::Dosy;
-                        self.status_msg = format!(
-                            "Small molecule mode — DOSY ({} diffusion components)",
-                            self.dosy_panel.peaks.len()
-                        );
+                        self.status_msg = if self.dosy_panel.peaks.is_empty() {
+                            "Small molecule mode — DOSY (empty workspace)".to_string()
+                        } else {
+                            format!(
+                                "Small molecule mode — DOSY ({} diffusion components)",
+                                self.dosy_panel.peaks.len()
+                            )
+                        };
                     }
                 }
             }
             WorkbenchMode::Metabolomics => {
-                if self.metabolomics_panel.samples.is_empty() {
-                    self.metabolomics_panel.load_demo_cohort();
-                }
                 self.workspace_mode = WorkspaceMode::Metabolomics;
                 self.show_stack1d_panel = false;
                 self.show_mol3d_viewport = false;
                 self.show_strips_dock = false;
-                self.status_msg = format!(
-                    "Metabolomics mode — {} cohort spectra",
-                    self.metabolomics_panel.samples.len()
-                );
+                self.status_msg = if self.metabolomics_panel.samples.is_empty() {
+                    "Metabolomics mode — empty cohort (load samples or demo)".to_string()
+                } else {
+                    format!(
+                        "Metabolomics mode — {} cohort spectra",
+                        self.metabolomics_panel.samples.len()
+                    )
+                };
             }
         }
     }
@@ -5281,6 +5361,83 @@ impl NmrWorkbenchApp {
         }
     }
 
+    fn collect_overlaid_2d_series_for_csp(&self) -> Vec<Overlaid2dConditionInput> {
+        let mut out = Vec::new();
+        let default_prot = self.dynamics_panel.csp_protein_conc_um.max(0.1);
+        if self.primary_2d_visible && self.hsqc_spec.is_some() {
+            let active_pg = self.workbook.pages_2d.get(self.workbook.active_2d_idx);
+            let title = active_pg
+                .and_then(|pg| pg.experiment_title.clone())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    active_pg
+                        .map(|pg| pg.subtitle.clone())
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| self.primary_2d_label.clone());
+            let (def_pos, _) = contour_palette_for_theme(0, self.paper_white_canvas);
+            let pos_rgba = active_pg.and_then(|pg| pg.custom_pos_rgba).unwrap_or(def_pos);
+            let parsed = parse_ligand_conc_um_from_title(&title)
+                .or_else(|| parse_ligand_conc_um_from_title(&self.primary_2d_label));
+            let ligand_conc_um = parsed.map(|(l, _)| l).unwrap_or(0.0);
+            let protein_conc_um = parsed.and_then(|(_, p)| p).unwrap_or(default_prot);
+            out.push(Overlaid2dConditionInput {
+                page_id: active_pg.map(|pg| pg.id),
+                label: self.primary_2d_label.clone(),
+                title,
+                pos_rgba,
+                ligand_conc_um,
+                protein_conc_um,
+                is_apo: parsed.is_none_or(|(l, _)| l <= 0.0),
+            });
+        }
+        for (lbl, ov) in &self.overlay_layers {
+            if !ov.visible {
+                continue;
+            }
+            let matching_pg = ov
+                .page_id
+                .and_then(|pid| self.workbook.pages_2d.iter().find(|pg| pg.id == pid));
+            let title = matching_pg
+                .and_then(|pg| pg.experiment_title.clone())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    matching_pg
+                        .map(|pg| pg.subtitle.clone())
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| lbl.clone());
+            let parsed = parse_ligand_conc_um_from_title(&title)
+                .or_else(|| parse_ligand_conc_um_from_title(lbl));
+            let ligand_conc_um = parsed.map(|(l, _)| l).unwrap_or(0.0);
+            let protein_conc_um = parsed.and_then(|(_, p)| p).unwrap_or(default_prot);
+            out.push(Overlaid2dConditionInput {
+                page_id: ov.page_id,
+                label: lbl.clone(),
+                title,
+                pos_rgba: ov.pos_rgba,
+                ligand_conc_um,
+                protein_conc_um,
+                is_apo: parsed.is_some_and(|(l, _)| l <= 0.0),
+            });
+        }
+        out
+    }
+
+    fn send_overlaid_2d_series_to_ligand_csp(&mut self) {
+        let conds = self.collect_overlaid_2d_series_for_csp();
+        let n = conds.len();
+        self.dynamics_panel.load_overlaid_2d_series(conds);
+        self.workspace_mode = WorkspaceMode::ProteinNmr;
+        self.workbench_mode = WorkbenchMode::Dynamics;
+        self.dynamics_view = DynamicsView::Exchange;
+        self.show_dynamics_panel = true;
+        self.show_relax_panel = false;
+        self.show_stack1d_panel = false;
+        self.has_structure_or_dynamics = true;
+        self.status_msg = format!("Sent {n} 2D spectrum condition(s) to Ligand CSP Studio");
+    }
+
     fn apply_dynamics_panel_output(&mut self, out: DynamicsStudioOutput) {
         if let Some(sid) = out.clicked_seq_id {
             let res_idx = if !self.seq_ids.is_empty() {
@@ -5294,6 +5451,78 @@ impl NmrWorkbenchApp {
                 self.select_residue_and_sync_strip(k);
             }
         }
+        if self.dynamics_panel.pending_run_2d_csp_series {
+            self.dynamics_panel.pending_run_2d_csp_series = false;
+            let n_cond = self.dynamics_panel.overlaid_2d_series.len();
+            let has_sparky = !self.dynamics_panel.csp_sparky_list_path.trim().is_empty()
+                || !self.dynamics_panel.csp_sparky_list_text.trim().is_empty();
+            let status = if !has_sparky && self.peaks.is_empty() {
+                format!(
+                    "Queued {n_cond} overlaid 2D spectrum(a); specify a Sparky .list or pick 2D peaks to extract CSP shifts"
+                )
+            } else {
+                format!(
+                    "Prepared {n_cond} overlaid 2D spectrum(a) (α_N = {}, regime = {:?}) for CSP extraction",
+                    self.dynamics_panel.csp_alpha_mode.label(),
+                    self.dynamics_panel.csp_exchange_mode,
+                )
+            };
+            self.dynamics_panel.csp_series_status = status.clone();
+            self.status_msg = status;
+        }
+        if self.dynamics_panel.pending_export_vector_pdf {
+            self.dynamics_panel.pending_export_vector_pdf = false;
+            let status = format!(
+                "Prepared {} CSP residue trajectory(ies) for vector PDF export",
+                self.dynamics_panel.csp_trajectories.len()
+            );
+            self.dynamics_panel.csp_series_status = status.clone();
+            self.status_msg = status;
+        }
+        if self.dynamics_panel.pending_export_pymol_pml {
+            self.dynamics_panel.pending_export_pymol_pml = false;
+            let mut csp_vals = BTreeMap::new();
+            for traj in &self.dynamics_panel.csp_trajectories {
+                csp_vals.insert(traj.seq_id, traj.max_observed_csp_ppm.max(0.0));
+            }
+            let pml = generate_pymol_csp_script(
+                &csp_vals,
+                self.dynamics_panel.csp_cap_ppm,
+                self.mol3d_panel.seq_alignment_offset,
+                self.mol3d_panel.scene_cfg.chain_filter,
+            );
+            self.dynamics_panel.last_pymol_script = Some(pml.clone());
+            self.export_text_buf = pml.clone();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let prefix = self.export_prefix.trim();
+                let out_name = if prefix.is_empty() {
+                    "ferric_csp.pml".to_string()
+                } else {
+                    format!("{prefix}_csp.pml")
+                };
+                if let Err(e) = std::fs::write(&out_name, &pml) {
+                    self.status_msg = format!("PyMOL .pml write error: {e}");
+                } else {
+                    let msg = format!(
+                        "Exported PyMOL CSP script ({} residues) to {out_name}",
+                        csp_vals.len()
+                    );
+                    self.dynamics_panel.csp_series_status = msg.clone();
+                    self.status_msg = msg;
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let msg = format!(
+                    "Generated PyMOL CSP script ({} residues) in Export modal buffer",
+                    csp_vals.len()
+                );
+                self.dynamics_panel.csp_series_status = msg.clone();
+                self.status_msg = msg;
+                self.show_text_io_modal = true;
+            }
+        }
         if let Some(proj) = out.overlay_projection {
             let count = proj.values_by_seq_id.len();
             let track_label = match proj.track {
@@ -5302,13 +5531,31 @@ impl NmrWorkbenchApp {
                 QuantitativeTrack::LigandCsp => "Ligand Titration CSP Δδ_comb",
                 _ => "Quantitative Track",
             };
-            proj.apply_to(&mut self.mol3d_panel.track_data, &self.seq_ids);
+            let mut effective_ids = self.seq_ids.clone();
+            if proj.track == QuantitativeTrack::LigandCsp {
+                let (nmr_seq, nmr_ids): (Vec<String>, Vec<i32>) = if !self.sequence.is_empty() {
+                    (self.sequence.clone(), self.seq_ids.clone())
+                } else {
+                    self.dynamics_panel
+                        .csp_trajectories
+                        .iter()
+                        .map(|t| (t.res_name.clone(), t.seq_id))
+                        .unzip()
+                };
+                if !nmr_ids.is_empty() {
+                    if self.mol3d_panel.ensemble.is_some() {
+                        self.mol3d_panel.rebind_to_nmr_sequence(&nmr_seq, &nmr_ids);
+                    }
+                    effective_ids = nmr_ids;
+                }
+            }
+            proj.apply_to(&mut self.mol3d_panel.track_data, &effective_ids);
             self.show_mol3d_viewport = true;
             self.has_structure_or_dynamics = true;
             self.sync_ss_ribbon_and_concordance();
             self.mol3d_panel.rebuild_for_test();
             self.status_msg =
-                format!("Mapped {track_label} ({count} residues) onto 3D structure putty");
+                format!("Mapped {track_label} ({count} residues) onto 3D structure");
         }
     }
 
@@ -6012,7 +6259,7 @@ impl NmrWorkbenchApp {
         }
     }
 
-    fn load_builtin_demo_suite(&mut self) {
+    pub fn load_builtin_demo_suite(&mut self) {
         let seed = BUILTIN_DEMO_SUITE_SEED.wrapping_add(self.sim_seed);
         match build_builtin_demo_suite(seed) {
             Ok(suite) => {
@@ -7731,6 +7978,17 @@ impl NmrWorkbenchApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn install_single_2d_spectrum(&mut self, spec: Spectrum2D, label: String, status: String) {
+        self.install_single_2d_spectrum_with_title(spec, label, None, status);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn install_single_2d_spectrum_with_title(
+        &mut self,
+        spec: Spectrum2D,
+        label: String,
+        title: Option<String>,
+        status: String,
+    ) {
         self.bare_bruker_hint = None;
         self.prepare_workbook_for_user_append();
         self.water_undo_2d = None;
@@ -7744,9 +8002,13 @@ impl NmrWorkbenchApp {
         self.primary_ppm_nudge = [0.0, 0.0];
         self.hsqc_arc = Arc::new(spec.data.clone());
         self.hsqc_gen = self.hsqc_gen.wrapping_add(1);
-        let new_idx = self
-            .workbook
-            .add_2d_page(label.clone(), spec.clone(), false, false);
+        let new_idx = self.workbook.add_2d_page_with_title(
+            label.clone(),
+            spec.clone(),
+            false,
+            false,
+            title.as_deref(),
+        );
         self.workbook.active_2d_idx = new_idx;
         self.hsqc_spec = Some(spec);
         self.sync_overlay_layers_from_workbook();
@@ -7819,12 +8081,14 @@ impl NmrWorkbenchApp {
             )
         {
             if p.is_dir() && p.join("2rr").exists() {
+                let title_opt = read_bruker_pdata_title_disk(p);
                 match read_bruker_pdata_2d(p) {
                     Ok(spec) => {
                         let lbl = spec.name.clone();
-                        self.install_single_2d_spectrum(
+                        self.install_single_2d_spectrum_with_title(
                             spec,
                             lbl,
+                            title_opt,
                             format!("Loaded Bruker 2D pdata from {}", p.display()),
                         );
                     }
@@ -7841,12 +8105,14 @@ impl NmrWorkbenchApp {
 
         if p.file_name().and_then(|s| s.to_str()) == Some("2rr") {
             let dir = p.parent().unwrap_or(p);
+            let title_opt = read_bruker_pdata_title_disk(dir);
             match read_bruker_pdata_2d(dir) {
                 Ok(spec) => {
                     let lbl = spec.name.clone();
-                    self.install_single_2d_spectrum(
+                    self.install_single_2d_spectrum_with_title(
                         spec,
                         lbl,
+                        title_opt,
                         format!("Loaded Bruker 2D pdata from {}", dir.display()),
                     );
                 }
@@ -9526,16 +9792,10 @@ impl NmrWorkbenchApp {
                         self.show_dynamics_panel = false;
                     }
                     WorkbookStudioKind::DosyDiffusion => {
-                        if self.dosy_panel.peaks.is_empty() {
-                            self.dosy_panel = DosyPanelState::with_synthetic_demo();
-                        }
                         self.workspace_mode = WorkspaceMode::Dosy;
                         self.show_stack1d_panel = false;
                     }
                     WorkbookStudioKind::MetabolomicsCohort => {
-                        if self.metabolomics_panel.samples.is_empty() {
-                            self.metabolomics_panel.load_demo_cohort();
-                        }
                         self.workspace_mode = WorkspaceMode::Metabolomics;
                         self.show_stack1d_panel = false;
                     }
@@ -10823,6 +11083,32 @@ impl NmrWorkbenchApp {
                         {
                             self.show_overlay_manager = !self.show_overlay_manager;
                         }
+                        let theme_m_lbl = if self.paper_white_canvas {
+                            "White"
+                        } else {
+                            "Dark"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(theme_m_lbl)
+                                    .min_size(egui::vec2(48.0, MOBILE_TOUCH_MIN_HEIGHT)),
+                            )
+                            .clicked()
+                        {
+                            self.paper_white_canvas = !self.paper_white_canvas;
+                            self.sync_overlay_layers_from_workbook();
+                        }
+                        if !self.overlay_layers.is_empty()
+                            && ui
+                                .add(
+                                    egui::Button::new("-> Ligand CSP")
+                                        .min_size(egui::vec2(88.0, MOBILE_TOUCH_MIN_HEIGHT)),
+                                )
+                                .on_hover_text("Send Overlaid 2D Series -> Ligand CSP")
+                                .clicked()
+                        {
+                            self.send_overlaid_2d_series_to_ligand_csp();
+                        }
                         let lock_txt = if self.crosshair.locked {
                             "Locked"
                         } else {
@@ -11077,7 +11363,33 @@ impl NmrWorkbenchApp {
                     egui::vec2(bw, 28.0),
                 )
             });
-        let in_peak_edit_bar = |p: egui::Pos2| peak_edit_bar_rect.is_some_and(|r| r.contains(p));
+        let show_hud_csp_pill = !self.overlay_layers.is_empty() && rect.width() >= 580.0;
+        let canvas_hud_rect = (!is_compact_mobile
+            && self.hsqc_spec.is_some()
+            && rect.width() >= 420.0
+            && rect.height() >= 140.0)
+            .then(|| {
+                let target_w: f32 = if show_hud_csp_pill { 286.0 } else { 188.0 };
+                let hw = target_w.min((rect.width() * 0.46).max(160.0));
+                egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
+                    egui::vec2(hw, 26.0),
+                )
+            });
+        let empty_welcome_rect = (self.hsqc_spec.is_none()
+            && !self.ingest_panel.open
+            && rect.width() >= 260.0
+            && rect.height() >= 170.0)
+            .then(|| {
+                let w = 420.0_f32.min((rect.width() - 24.0).max(200.0));
+                let h = if rect.width() < 360.0 { 164.0 } else { 142.0 };
+                egui::Rect::from_center_size(rect.center(), egui::vec2(w, h))
+            });
+        let in_peak_edit_bar = |p: egui::Pos2| {
+            peak_edit_bar_rect.is_some_and(|r| r.contains(p))
+                || canvas_hud_rect.is_some_and(|r| r.contains(p))
+                || empty_welcome_rect.is_some_and(|r| r.contains(p))
+        };
 
         let screen_to_ppm_cur = |p: egui::Pos2, vh: [f32; 4]| -> (f64, f64) {
             let u = ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
@@ -11951,9 +12263,13 @@ impl NmrWorkbenchApp {
                     self.contour_base,
                     0,
                 );
-                let (pos_c, neg_c) = contour_palette_for_theme(0, self.paper_white_canvas);
-                base_layer.pos_rgba = pos_c;
-                base_layer.neg_rgba = neg_c;
+                let (def_pos, def_neg) = contour_palette_for_theme(0, self.paper_white_canvas);
+                let active_pg = self.workbook.pages_2d.get(self.workbook.active_2d_idx);
+                base_layer.page_id = active_pg.map(|pg| pg.id);
+                base_layer.pos_rgba = active_pg.and_then(|pg| pg.custom_pos_rgba).unwrap_or(def_pos);
+                base_layer.neg_rgba = active_pg.and_then(|pg| pg.custom_neg_rgba).unwrap_or(def_neg);
+                base_layer.custom_color = active_pg
+                    .is_some_and(|pg| pg.custom_pos_rgba.is_some() || pg.custom_neg_rgba.is_some());
                 base_layer.level_factor = self.contour_factor;
                 base_layer.num_levels = self.contour_levels;
                 base_layer.show_negative = self.show_negative;
@@ -11964,8 +12280,8 @@ impl NmrWorkbenchApp {
         for (idx, (_, ov)) in self.overlay_layers.iter().enumerate() {
             if ov.visible {
                 let mut layer = ov.clone();
-                if self.paper_white_canvas && !ov.custom_color {
-                    let (pos_c, neg_c) = contour_palette_for_theme(idx + 1, true);
+                if !ov.custom_color {
+                    let (pos_c, neg_c) = contour_palette_for_theme(idx + 1, self.paper_white_canvas);
                     layer.pos_rgba = [pos_c[0], pos_c[1], pos_c[2], ov.pos_rgba[3]];
                     layer.neg_rgba = [neg_c[0], neg_c[1], neg_c[2], ov.neg_rgba[3]];
                 }
@@ -12173,6 +12489,9 @@ impl NmrWorkbenchApp {
         let mut label_obstacles: Vec<egui::Rect> = Vec::new();
         if let Some(bar_r) = peak_edit_bar_rect {
             label_obstacles.push(bar_r.expand(4.0));
+        }
+        if let Some(hud_r) = canvas_hud_rect {
+            label_obstacles.push(hud_r.expand(4.0));
         }
 
         let push_2d_label_candidate = |items: &mut Vec<(
@@ -12831,15 +13150,25 @@ impl NmrWorkbenchApp {
                 .color(theme.card_body),
             );
 
+            let mut card_toggled_pages: Vec<(Option<u64>, bool)> = Vec::new();
             for (lbl, ov) in self.overlay_layers.iter_mut().take(4) {
                 card_ui.horizontal(|ui| {
-                    ui.checkbox(&mut ov.visible, "");
+                    if ui.checkbox(&mut ov.visible, "").changed() {
+                        card_toggled_pages.push((ov.page_id, ov.visible));
+                    }
                     ui.label(
                         egui::RichText::new(lbl.as_str())
                             .size(11.0)
                             .color(theme.card_body),
                     );
                 });
+            }
+            for (pid_opt, vis) in card_toggled_pages {
+                if let Some(pid) = pid_opt {
+                    if let Some(pg) = self.workbook.pages_2d.iter_mut().find(|p| p.id == pid) {
+                        pg.overlay_enabled = vis;
+                    }
+                }
             }
         }
 
@@ -13073,6 +13402,134 @@ impl NmrWorkbenchApp {
                 self.snap_2d_peak_by_index(sel_idx);
             } else if do_desel {
                 self.workbook.two_d.selected_peak_idx = None;
+            }
+        }
+
+        // 8. Discoverable Top-Left 2D Canvas Theme & Overlay HUD (`T28.1` / `T28.4`)
+        if let Some(hud_r) = canvas_hud_rect {
+            painter.rect_filled(hud_r, 4.0, theme.card_bg);
+            painter.rect_stroke(
+                hud_r,
+                4.0,
+                egui::Stroke::new(1.0, theme.card_border),
+                egui::StrokeKind::Inside,
+            );
+            let mut toggle_theme = false;
+            let mut toggle_ol = false;
+            let mut send_csp = false;
+            let mut hud_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(hud_r.shrink2(egui::vec2(6.0, 2.0)))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            hud_ui.spacing_mut().item_spacing.x = 6.0;
+            let theme_lbl = if self.paper_white_canvas {
+                "White (w t)"
+            } else {
+                "Dark (w t)"
+            };
+            if hud_ui
+                .button(egui::RichText::new(theme_lbl).size(11.0))
+                .on_hover_text("Toggle Paper White / Dark Oscilloscope canvas theme (shortcut: w t)")
+                .clicked()
+            {
+                toggle_theme = true;
+            }
+            if hud_ui
+                .button(
+                    egui::RichText::new(format!("Layers ({}) (ol)", 1 + self.overlay_layers.len()))
+                        .size(11.0),
+                )
+                .on_hover_text("Open Multi-Spectrum GPU Contour Overlays & colors (shortcut: o l)")
+                .clicked()
+            {
+                toggle_ol = true;
+            }
+            if show_hud_csp_pill
+                && hud_ui
+                    .button(egui::RichText::new("-> Ligand CSP").size(11.0))
+                    .on_hover_text("Send Overlaid 2D Series -> Ligand CSP Studio")
+                    .clicked()
+            {
+                send_csp = true;
+            }
+            if toggle_theme {
+                self.paper_white_canvas = !self.paper_white_canvas;
+                self.sync_overlay_layers_from_workbook();
+            }
+            if toggle_ol {
+                self.show_overlay_manager = !self.show_overlay_manager;
+            }
+            if send_csp {
+                self.send_overlaid_2d_series_to_ligand_csp();
+            }
+        }
+
+        // 9. Clean Startup Empty-Workspace Prompt (`T28.1`)
+        if let Some(empty_r) = empty_welcome_rect {
+            painter.rect_filled(empty_r, 6.0, theme.card_bg);
+            painter.rect_stroke(
+                empty_r,
+                6.0,
+                egui::Stroke::new(1.0, theme.card_border),
+                egui::StrokeKind::Inside,
+            );
+            let mut open_files = false;
+            let mut load_demo = false;
+            let mut open_paste = false;
+            let mut emp_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(empty_r.shrink(12.0))
+                    .layout(egui::Layout::top_down(egui::Align::Center)),
+            );
+            emp_ui.spacing_mut().item_spacing.y = 8.0;
+            emp_ui.label(
+                egui::RichText::new("FERRIC NMR Workbench — Empty Workspace")
+                    .size(14.0)
+                    .strong()
+                    .color(theme.card_title),
+            );
+            emp_ui.label(
+                egui::RichText::new(
+                    "Drop a Bruker / NMRPipe / Sparky folder, .pdb/.cif, or .str file — or launch the built-in showcase.",
+                )
+                .size(11.5)
+                .color(theme.card_body),
+            );
+            emp_ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(egui::RichText::new("Open Folder / Files...").size(11.5))
+                    .clicked()
+                {
+                    open_files = true;
+                }
+                if ui
+                    .button(egui::RichText::new("Load Demo Suite").size(11.5))
+                    .clicked()
+                {
+                    load_demo = true;
+                }
+                if ui
+                    .button(egui::RichText::new("Paste STAR / TSV...").size(11.5))
+                    .clicked()
+                {
+                    open_paste = true;
+                }
+            });
+            if open_files {
+                self.arm_browser_picker_wakeup();
+                #[cfg(target_arch = "wasm32")]
+                trigger_browser_files_picker();
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.show_native_global_open_bar = true;
+                }
+            }
+            if load_demo {
+                self.load_builtin_demo_suite();
+            }
+            if open_paste {
+                self.show_text_io_modal = true;
             }
         }
 
@@ -14786,6 +15243,7 @@ impl NmrWorkbenchApp {
             plan,
             run_full_pipeline,
             mut loaded_2d_list,
+            mut loaded_2d_titles,
             mut cubes_3d,
             loaded_1d_specs,
             mut ingested_recipes,
@@ -14877,6 +15335,11 @@ impl NmrWorkbenchApp {
                     .map(|(idx, _)| idx)
                     .unwrap_or(0);
                 let (prim_lbl, prim_c, _, hsqc) = loaded_2d_list.remove(best_idx);
+                let prim_title = if best_idx < loaded_2d_titles.len() {
+                    loaded_2d_titles.remove(best_idx)
+                } else {
+                    None
+                };
                 primary_cls = Some(prim_c);
 
                 let prim_nx = Self::canonical_2d_axis_nucleus(
@@ -14927,9 +15390,13 @@ impl NmrWorkbenchApp {
                 self.hsqc_arc = Arc::new(hsqc.data.clone());
                 self.hsqc_gen = self.hsqc_gen.wrapping_add(1);
                 let has_any_3d = !cubes_3d.is_empty() || !self.cubes_3d.is_empty();
-                let prim_idx = self
-                    .workbook
-                    .add_2d_page(prim_lbl, hsqc.clone(), false, has_any_3d);
+                let prim_idx = self.workbook.add_2d_page_with_title(
+                    prim_lbl,
+                    hsqc.clone(),
+                    false,
+                    has_any_3d,
+                    prim_title.as_deref(),
+                );
                 self.workbook.active_2d_idx = prim_idx;
                 self.workbook.two_d.zoom_history.clear();
                 self.hsqc_spec = Some(hsqc);
@@ -14978,7 +15445,8 @@ impl NmrWorkbenchApp {
             let mut any_extra_2d = false;
             let mut con_2d_extra_specs: Vec<Spectrum2D> = Vec::new();
             let mut cas_2d_loaded: Vec<(String, PulseSequenceClass, Spectrum2D)> = Vec::new();
-            for (lbl, cls_ov, _, s2) in loaded_2d_list {
+            for (idx_ov, (lbl, cls_ov, _, s2)) in loaded_2d_list.into_iter().enumerate() {
+                let ov_title = loaded_2d_titles.get(idx_ov).and_then(|o| o.as_deref());
                 if cls_ov == PulseSequenceClass::Caco2D {
                     caco_2d_specs.push(s2.clone());
                 } else if cls_ov == PulseSequenceClass::Con2D {
@@ -14989,7 +15457,9 @@ impl NmrWorkbenchApp {
                 ) {
                     cas_2d_loaded.push((lbl.clone(), cls_ov, s2.clone()));
                 }
-                let _ = self.workbook.add_2d_page(lbl, s2, true, false);
+                let _ = self
+                    .workbook
+                    .add_2d_page_with_title(lbl, s2, true, false, ov_title);
                 any_extra_2d = true;
             }
             if any_extra_2d || added_primary_2d {
@@ -15671,6 +16141,9 @@ impl NmrWorkbenchApp {
             }
             WorkbenchAction::LoadUbiquitinDemo => {
                 self.load_demo_and_solve();
+            }
+            WorkbenchAction::LoadDemoSuite => {
+                self.load_builtin_demo_suite();
             }
             WorkbenchAction::SaveSessionNef | WorkbenchAction::SaveSessionNefAs => {
                 self.save_session_nef_action(ctx);
@@ -16541,6 +17014,9 @@ impl NmrWorkbenchApp {
                     Err(e) => self.status_msg = format!("CSP tight-binding Kd error: {e}"),
                 }
             }
+            WorkbenchAction::SendOverlaid2dToLigandCsp => {
+                self.send_overlaid_2d_series_to_ligand_csp();
+            }
             WorkbenchAction::AssignNoesyRestraints
             | WorkbenchAction::FoldStructureEnsemble
             | WorkbenchAction::ValidateEnsembleRmsdRamachandran => {
@@ -16899,7 +17375,7 @@ impl NmrWorkbenchApp {
             self.show_ornament_modal = open;
         }
 
-        // 5. Multi-Spectrum Overlay Stack Manager (`T09.5`, `UI-C12`)
+        // 5. Multi-Spectrum Overlay Stack Manager (`T09.5`, `UI-C12`, `T28.1`, `T28.2`, `T28.4`)
         if self.show_overlay_manager {
             let mut open = self.show_overlay_manager;
             let cur_view = [
@@ -16908,41 +17384,188 @@ impl NmrWorkbenchApp {
                 self.view_n_top,
                 self.view_n_bottom,
             ];
+            let mut do_toggle_theme = false;
+            let mut do_reset_colors = false;
+            let mut do_send_to_csp = false;
+
             egui::Window::new("Multi-Spectrum GPU Contour Overlays")
                 .id(egui::Id::unique("nmr_overlay_stack_manager"))
                 .open(&mut open)
                 .collapsible(false)
-                .default_width(620.0_f32.min(max_modal_w))
+                .default_width(660.0_f32.min(max_modal_w))
                 .max_width(max_modal_w)
                 .show(ctx, |ui| {
                     let (nx_m, ny_m) = self.active_2d_nuclei();
                     let px_m = Self::pretty_nucleus_unicode(nx_m);
                     let py_m = Self::pretty_nucleus_unicode(ny_m);
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.primary_2d_visible, "");
-                        ui.label(format!(
-                            "Primary 2D ({}) Nudge (ppm):",
-                            self.primary_2d_label
-                        ));
-                        ui.add(
-                            egui::DragValue::new(&mut self.primary_ppm_nudge[0])
-                                .speed(0.002)
-                                .prefix(format!("d{px_m} ")),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut self.primary_ppm_nudge[1])
-                                .speed(0.01)
-                                .prefix(format!("d{py_m} ")),
-                        );
-                        if ui.small_button("Zero").clicked() {
-                            self.primary_ppm_nudge = [0.0, 0.0];
+
+                    // Top controls bar: Canvas theme pill + Reset Colors + 2D -> Ligand CSP bridge
+                    ui.horizontal_wrapped(|ui| {
+                        let theme_btn = if self.paper_white_canvas {
+                            "Canvas: White (w t)"
+                        } else {
+                            "Canvas: Dark (w t)"
+                        };
+                        if ui
+                            .button(theme_btn)
+                            .on_hover_text("Switch between Paper White and Dark Oscilloscope 2D canvas theme (shortcut: w t)")
+                            .clicked()
+                        {
+                            do_toggle_theme = true;
+                        }
+                        if ui
+                            .button("Reset Colors")
+                            .on_hover_text("Clear custom overlay contour colors across all 2D workbook pages and restore theme defaults")
+                            .clicked()
+                        {
+                            do_reset_colors = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                self.hsqc_spec.is_some(),
+                                egui::Button::new("Send Overlaid 2D Series -> Ligand CSP"),
+                            )
+                            .on_hover_text(
+                                "Send active 2D + visible overlaid 2D series (titles, colors, concentrations) into Dynamics Ligand CSP Studio",
+                            )
+                            .clicked()
+                        {
+                            do_send_to_csp = true;
                         }
                     });
+                    ui.separator();
+
+                    // Primary 2D row (persistent on active page)
+                    let (def_prim_pos, def_prim_neg) =
+                        contour_palette_for_theme(0, self.paper_white_canvas);
+                    let active_subtitle = self
+                        .workbook
+                        .pages_2d
+                        .get(self.workbook.active_2d_idx)
+                        .and_then(|pg| {
+                            pg.experiment_title
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| (!pg.subtitle.trim().is_empty()).then(|| pg.subtitle.clone()))
+                        });
+                    let mut prim_pos_col = self
+                        .workbook
+                        .pages_2d
+                        .get(self.workbook.active_2d_idx)
+                        .and_then(|pg| pg.custom_pos_rgba)
+                        .unwrap_or(def_prim_pos);
+                    let mut prim_neg_col = self
+                        .workbook
+                        .pages_2d
+                        .get(self.workbook.active_2d_idx)
+                        .and_then(|pg| pg.custom_neg_rgba)
+                        .unwrap_or(def_prim_neg);
+                    let mut prim_pos_changed = false;
+                    let mut prim_neg_changed = false;
+                    let mut prim_contour_changed = false;
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.primary_2d_visible, "");
+                        let title_tag = active_subtitle
+                            .as_deref()
+                            .filter(|s| *s != self.primary_2d_label)
+                            .map(|s| format!(" [{s}]"))
+                            .unwrap_or_default();
+                        ui.label(format!("Primary 2D ({}){title_tag}:", self.primary_2d_label));
+                        if ui
+                            .color_edit_button_rgba_unmultiplied(&mut prim_pos_col)
+                            .on_hover_text("Primary positive contour color")
+                            .changed()
+                        {
+                            prim_pos_changed = true;
+                        }
+                        if ui
+                            .color_edit_button_rgba_unmultiplied(&mut prim_neg_col)
+                            .on_hover_text("Primary negative contour color")
+                            .changed()
+                        {
+                            prim_neg_changed = true;
+                        }
+                        let prim_spd = (self.contour_base * 0.05).max(0.01);
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.contour_base)
+                                    .speed(prim_spd)
+                                    .range(1e-6..=1e12)
+                                    .prefix("Base "),
+                            )
+                            .changed()
+                        {
+                            prim_contour_changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.contour_levels)
+                                    .range(1..=24)
+                                    .prefix("Lvls "),
+                            )
+                            .changed()
+                        {
+                            prim_contour_changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.contour_factor)
+                                    .speed(0.02)
+                                    .range(1.08..=2.2)
+                                    .fixed_decimals(2)
+                                    .prefix("Ratio "),
+                            )
+                            .changed()
+                        {
+                            prim_contour_changed = true;
+                        }
+                        if ui.checkbox(&mut self.show_negative, "Neg").changed() {
+                            prim_contour_changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.primary_ppm_nudge[0])
+                                    .speed(0.002)
+                                    .prefix(format!("d{px_m} ")),
+                            )
+                            .changed()
+                        {
+                            prim_contour_changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.primary_ppm_nudge[1])
+                                    .speed(0.01)
+                                    .prefix(format!("d{py_m} ")),
+                            )
+                            .changed()
+                        {
+                            prim_contour_changed = true;
+                        }
+                        if ui.button("Zero").clicked() {
+                            self.primary_ppm_nudge = [0.0, 0.0];
+                            prim_contour_changed = true;
+                        }
+                    });
+                    if prim_pos_changed || prim_neg_changed {
+                        if let Some(pg) = self.workbook.pages_2d.get_mut(self.workbook.active_2d_idx) {
+                            if prim_pos_changed {
+                                pg.custom_pos_rgba = Some(prim_pos_col);
+                            }
+                            if prim_neg_changed {
+                                pg.custom_neg_rgba = Some(prim_neg_col);
+                            }
+                        }
+                    }
+                    if prim_contour_changed {
+                        self.save_live_2d_into_workbook();
+                    }
 
                     ui.horizontal(|ui| {
                         if let Some(s3) = self.hncacb_3d.as_deref() {
                             if ui
-                                .small_button("+ Add 3D HNCACB 1H-15N Plane Slice")
+                                .button("+ Add 3D HNCACB 1H-15N Plane Slice")
                                 .clicked()
                             {
                                 let c_ppm = self.crosshair.c_ppm.unwrap_or(56.0);
@@ -16961,17 +17584,48 @@ impl NmrWorkbenchApp {
                             }
                         }
                         if !self.overlay_layers.is_empty()
-                            && ui.small_button("Clear Overlays").clicked()
+                            && ui.button("Clear Overlays").clicked()
                         {
                             self.overlay_layers.clear();
+                            for (idx_p, pg) in self.workbook.pages_2d.iter_mut().enumerate() {
+                                if idx_p != self.workbook.active_2d_idx {
+                                    pg.overlay_enabled = false;
+                                }
+                            }
                         }
                     });
                     ui.separator();
 
+                    let subtitles_by_page_id: BTreeMap<u64, String> = self
+                        .workbook
+                        .pages_2d
+                        .iter()
+                        .filter_map(|pg| {
+                            let txt = pg
+                                .experiment_title
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    (!pg.subtitle.trim().is_empty()).then(|| pg.subtitle.clone())
+                                })?;
+                            Some((pg.id, txt))
+                        })
+                        .collect();
+                    let mut dirty_overlay_indices: Vec<usize> = Vec::new();
+
                     for (idx, (lbl, ov)) in self.overlay_layers.iter_mut().enumerate() {
+                        let mut row_changed = false;
                         ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(&mut ov.visible, "");
-                            ui.monospace(format!("#{} {lbl}", idx + 1));
+                            if ui.checkbox(&mut ov.visible, "").changed() {
+                                row_changed = true;
+                            }
+                            let title_suffix = ov
+                                .page_id
+                                .and_then(|pid| subtitles_by_page_id.get(&pid))
+                                .filter(|s| s.as_str() != lbl.as_str())
+                                .map(|s| format!(" — {s}"))
+                                .unwrap_or_default();
+                            ui.monospace(format!("#{} {lbl}{title_suffix}", idx + 1));
                             let mut pos_col = ov.pos_rgba;
                             if ui
                                 .color_edit_button_rgba_unmultiplied(&mut pos_col)
@@ -16980,46 +17634,134 @@ impl NmrWorkbenchApp {
                             {
                                 ov.pos_rgba = pos_col;
                                 ov.custom_color = true;
+                                row_changed = true;
+                            }
+                            let mut neg_col = ov.neg_rgba;
+                            if ui
+                                .color_edit_button_rgba_unmultiplied(&mut neg_col)
+                                .on_hover_text("Negative contour color")
+                                .changed()
+                            {
+                                ov.neg_rgba = neg_col;
+                                ov.custom_color = true;
+                                row_changed = true;
                             }
                             let spd = (ov.base_level * 0.05).max(0.01);
-                            ui.add(
-                                egui::DragValue::new(&mut ov.base_level)
-                                    .speed(spd)
-                                    .range(1e-6..=1e12)
-                                    .prefix("Base "),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut ov.num_levels)
-                                    .range(1..=24)
-                                    .prefix("Lvls "),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut ov.level_factor)
-                                    .speed(0.02)
-                                    .range(1.08..=2.2)
-                                    .fixed_decimals(2)
-                                    .prefix("Ratio "),
-                            );
-                            ui.checkbox(&mut ov.show_negative, "Neg");
-                            if ui.checkbox(&mut ov.sync_f2, "Sync F2").changed() && !ov.sync_f2 {
-                                ov.unlinked_view_ppm.get_or_insert(cur_view);
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut ov.base_level)
+                                        .speed(spd)
+                                        .range(1e-6..=1e12)
+                                        .prefix("Base "),
+                                )
+                                .changed()
+                            {
+                                row_changed = true;
                             }
-                            if ui.checkbox(&mut ov.sync_f1, "Sync F1").changed() && !ov.sync_f1 {
-                                ov.unlinked_view_ppm.get_or_insert(cur_view);
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut ov.num_levels)
+                                        .range(1..=24)
+                                        .prefix("Lvls "),
+                                )
+                                .changed()
+                            {
+                                row_changed = true;
                             }
-                            ui.add(
-                                egui::DragValue::new(&mut ov.ppm_nudge[0])
-                                    .speed(0.002)
-                                    .prefix(format!("d{px_m} ")),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut ov.ppm_nudge[1])
-                                    .speed(0.01)
-                                    .prefix(format!("d{py_m} ")),
-                            );
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut ov.level_factor)
+                                        .speed(0.02)
+                                        .range(1.08..=2.2)
+                                        .fixed_decimals(2)
+                                        .prefix("Ratio "),
+                                )
+                                .changed()
+                            {
+                                row_changed = true;
+                            }
+                            if ui.checkbox(&mut ov.show_negative, "Neg").changed() {
+                                row_changed = true;
+                            }
+                            if ui.checkbox(&mut ov.sync_f2, "Sync F2").changed() {
+                                if !ov.sync_f2 {
+                                    ov.unlinked_view_ppm.get_or_insert(cur_view);
+                                }
+                                row_changed = true;
+                            }
+                            if ui.checkbox(&mut ov.sync_f1, "Sync F1").changed() {
+                                if !ov.sync_f1 {
+                                    ov.unlinked_view_ppm.get_or_insert(cur_view);
+                                }
+                                row_changed = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut ov.ppm_nudge[0])
+                                        .speed(0.002)
+                                        .prefix(format!("d{px_m} ")),
+                                )
+                                .changed()
+                            {
+                                row_changed = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut ov.ppm_nudge[1])
+                                        .speed(0.01)
+                                        .prefix(format!("d{py_m} ")),
+                                )
+                                .changed()
+                            {
+                                row_changed = true;
+                            }
                         });
+                        if row_changed {
+                            dirty_overlay_indices.push(idx);
+                        }
+                    }
+
+                    // Persist every edit immediately onto the matching Stored2dPage by page_id
+                    for ov_idx in dirty_overlay_indices {
+                        if let Some((_, ov)) = self.overlay_layers.get(ov_idx) {
+                            if let Some(pid) = ov.page_id {
+                                if let Some(pg) =
+                                    self.workbook.pages_2d.iter_mut().find(|p| p.id == pid)
+                                {
+                                    pg.overlay_enabled = ov.visible;
+                                    if ov.custom_color {
+                                        pg.custom_pos_rgba = Some(ov.pos_rgba);
+                                        pg.custom_neg_rgba = Some(ov.neg_rgba);
+                                    }
+                                    pg.base_level = ov.base_level;
+                                    pg.level_factor = ov.level_factor;
+                                    pg.num_levels = ov.num_levels;
+                                    pg.show_negative = ov.show_negative;
+                                    pg.axis_sync = [ov.sync_f2, ov.sync_f1];
+                                    pg.ppm_nudge = ov.ppm_nudge;
+                                }
+                            }
+                        }
                     }
                 });
+            if do_toggle_theme {
+                self.paper_white_canvas = !self.paper_white_canvas;
+                self.sync_overlay_layers_from_workbook();
+            }
+            if do_reset_colors {
+                for pg in &mut self.workbook.pages_2d {
+                    pg.custom_pos_rgba = None;
+                    pg.custom_neg_rgba = None;
+                }
+                for (_, ov) in &mut self.overlay_layers {
+                    ov.custom_color = false;
+                }
+                self.sync_overlay_layers_from_workbook();
+            }
+            if do_send_to_csp {
+                self.send_overlaid_2d_series_to_ligand_csp();
+                open = false;
+            }
             self.show_overlay_manager = open;
         }
 
@@ -18191,12 +18933,30 @@ impl NmrWorkbenchApp {
         rect
     }
 
-    fn draw_mobile_chem_1d_qnmr(&mut self, ui: &mut egui::Ui) {
-        if self.stack1d_panel.traces.is_empty() {
-            let (traces, rois) = build_kinetics_demo_traces();
-            self.stack1d_panel = Stack1dState::with_traces(traces);
-            self.stack1d_panel.roi_regions = rois;
+    fn draw_empty_1d_banner_if_needed(&mut self, ui: &mut egui::Ui) {
+        if !self.stack1d_panel.traces.is_empty() {
+            return;
         }
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(20, 26, 37))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        "No 1D NMR traces loaded. Drop Bruker 1r, JCAMP-DX, NMRPipe, or UCSF — or:",
+                    );
+                    if ui.button("Load Demo 1D Series").clicked() {
+                        let (traces, rois) = build_kinetics_demo_traces();
+                        self.stack1d_panel = Stack1dState::with_traces(traces);
+                        self.stack1d_panel.roi_regions = rois;
+                        self.status_msg = "Loaded synthetic 1D kinetic NMR series".to_string();
+                    }
+                });
+            });
+        ui.add_space(4.0);
+    }
+
+    fn draw_mobile_chem_1d_qnmr(&mut self, ui: &mut egui::Ui) {
+        self.draw_empty_1d_banner_if_needed(ui);
         let active_sub = self.octet_app.active_molecule_subgraph();
         if let Some(props) = CoreOctetBackendAdapter.compute_properties(&active_sub) {
             egui::Frame::group(ui.style())
@@ -18586,6 +19346,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
             dyn_output = Some(self.dynamics_panel.show(ui));
             self.dynamics_panel.last_canvas_rect.unwrap_or(body_avail)
         } else if self.show_stack1d_panel {
+            self.draw_empty_1d_banner_if_needed(ui);
             self.render_and_sync_stack1d_panel(ui);
             self.stack1d_panel.last_plot_rect.unwrap_or(body_avail)
         } else {
@@ -18653,11 +19414,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
     }
 
     fn draw_stack1d_view(&mut self, ui: &mut egui::Ui) {
-        if self.stack1d_panel.traces.is_empty() {
-            let (traces, rois) = build_kinetics_demo_traces();
-            self.stack1d_panel = Stack1dState::with_traces(traces);
-            self.stack1d_panel.roi_regions = rois;
-        }
+        self.draw_empty_1d_banner_if_needed(ui);
         self.render_and_sync_stack1d_panel(ui);
     }
 
@@ -18713,6 +19470,21 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
     }
 
     fn draw_dosy_view(&mut self, ui: &mut egui::Ui) {
+        if self.dosy_panel.peaks.is_empty() {
+            egui::Frame::group(ui.style())
+                .fill(egui::Color32::from_rgb(20, 26, 37))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("No DOSY diffusion dataset loaded.");
+                        if ui.button("Load Demo DOSY Mixture").clicked() {
+                            self.dosy_panel = DosyPanelState::with_synthetic_demo();
+                            self.status_msg =
+                                "Loaded synthetic 3-species DOSY mixture".to_string();
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
         for action in render_dosy_panel(ui, &mut self.dosy_panel) {
             match action {
                 DosyPanelAction::SelectedPeak { index, ppm } => {
@@ -20662,10 +21434,11 @@ fn main() -> eframe::Result {
             .with_min_inner_size([360.0, 560.0]),
         ..Default::default()
     };
+    let launch_opts = WorkbenchLaunchOptions::from_env_and_args();
     eframe::run_native(
         "FERRIC",
         native_options,
-        Box::new(|cc| Ok(Box::new(NmrWorkbenchApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(NmrWorkbenchApp::new_with_options(cc, launch_opts)))),
     )
 }
 
@@ -20695,7 +21468,12 @@ fn main() {
             .start(
                 canvas,
                 web_options,
-                Box::new(|cc| Ok(Box::new(NmrWorkbenchApp::new(cc)))),
+                Box::new(|cc| {
+                    Ok(Box::new(NmrWorkbenchApp::new_with_options(
+                        cc,
+                        WorkbenchLaunchOptions { load_demo: true },
+                    )))
+                }),
             )
             .await;
 
@@ -24257,6 +25035,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             },
             run_full_pipeline: false,
             loaded_2d_list: Vec::new(),
+            loaded_2d_titles: Vec::new(),
             cubes_3d: vec![
                 (
                     "demo_hncacb".into(),
@@ -24846,6 +25625,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             },
             run_full_pipeline: false,
             loaded_2d_list: Vec::new(),
+            loaded_2d_titles: Vec::new(),
             cubes_3d: vec![
                 (
                     "CBCACONH.ucsf".into(),
@@ -27307,5 +28087,162 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         });
         out2.textures_delta.clear();
         assert_eq!(app.octet_app.experimental_solvent, None);
+    }
+
+    #[test]
+    fn test_t28_1_clean_startup_starts_empty_and_load_demo_suite_populates() {
+        assert!(!super::WorkbenchLaunchOptions::default().load_demo);
+
+        let mut app = super::NmrWorkbenchApp::default();
+        assert!(app.workbook.pages_2d.is_empty());
+        assert!(app.hsqc_spec.is_none());
+        assert!(app.stack1d_panel.traces.is_empty());
+        assert!(app.dosy_panel.peaks.is_empty());
+        assert!(app.metabolomics_panel.samples.is_empty());
+        assert!(app.sequence.is_empty());
+        assert!(!app.show_stack1d_panel);
+
+        app.load_builtin_demo_suite();
+        assert!(!app.workbook.pages_2d.is_empty());
+        assert!(app.hsqc_spec.is_some());
+        assert!(!app.stack1d_panel.traces.is_empty());
+        assert!(!app.dosy_panel.peaks.is_empty());
+        assert!(!app.metabolomics_panel.samples.is_empty());
+        assert!(!app.sequence.is_empty());
+    }
+
+    #[test]
+    fn test_t28_1_persistent_ol_colors_and_contours_across_page_switches() {
+        use nmr_core::spectrum::{AxisPpm, Spectrum2D};
+
+        let mk_hsqc = |name: &str| Spectrum2D {
+            name: name.to_string(),
+            axis_x: AxisPpm::from_bounds("1H", 8, 10.0, 6.5, 600.0),
+            axis_y: AxisPpm::from_bounds("15N", 8, 130.0, 105.0, 60.8),
+            data: vec![500.0; 64],
+        };
+
+        let mut app = super::NmrWorkbenchApp::default();
+        app.workbook
+            .add_2d_page_with_title("Page 1", mk_hsqc("p1"), true, false, Some("Apo 0 uM"));
+        app.workbook
+            .add_2d_page_with_title("Page 2", mk_hsqc("p2"), true, false, Some("100 uM"));
+        app.workbook
+            .add_2d_page_with_title("Page 3", mk_hsqc("p3"), true, false, Some("300 uM"));
+        app.activate_2d_workbook_page(0);
+
+        let custom_p1 = [0.92, 0.14, 0.18, 1.0];
+        let custom_p3 = [0.08, 0.72, 0.28, 1.0];
+
+        // Customize Page 1 (primary) and Page 3 (overlaid via page_id)
+        app.workbook.pages_2d[0].custom_pos_rgba = Some(custom_p1);
+        let p3_id = app.workbook.pages_2d[2].id;
+        let ov_p3_idx = app
+            .overlay_layers
+            .iter()
+            .position(|(_, ov)| ov.page_id == Some(p3_id))
+            .expect("Page 3 overlay must exist when Page 1 is active");
+        {
+            let (_, ov3) = &mut app.overlay_layers[ov_p3_idx];
+            ov3.pos_rgba = custom_p3;
+            ov3.custom_color = true;
+            ov3.base_level = 1234.0;
+            ov3.num_levels = 9;
+        }
+        if let Some(pg3) = app.workbook.pages_2d.iter_mut().find(|p| p.id == p3_id) {
+            pg3.custom_pos_rgba = Some(custom_p3);
+            pg3.base_level = 1234.0;
+            pg3.num_levels = 9;
+        }
+
+        // Switch to Page 3: Page 3 gets its contour settings and Page 1 overlay keeps custom_p1
+        app.activate_2d_workbook_page(2);
+        assert!((app.contour_base - 1234.0).abs() < 1e-3);
+        assert_eq!(app.contour_levels, 9);
+        assert_eq!(app.workbook.pages_2d[2].custom_pos_rgba, Some(custom_p3));
+        let p1_id = app.workbook.pages_2d[0].id;
+        let p1_ov = app
+            .overlay_layers
+            .iter()
+            .find(|(_, ov)| ov.page_id == Some(p1_id))
+            .expect("Page 1 must appear as overlay on Page 3");
+        assert!(p1_ov.1.custom_color);
+        assert_eq!(p1_ov.1.pos_rgba, custom_p1);
+
+        // Adjust Page 3 contour level & switch back to Page 1 -> BOTH persist!
+        app.contour_base = 2222.0;
+        app.contour_levels = 11;
+        app.activate_2d_workbook_page(0);
+        assert_eq!(app.workbook.pages_2d[0].custom_pos_rgba, Some(custom_p1));
+        let p3_ov = app
+            .overlay_layers
+            .iter()
+            .find(|(_, ov)| ov.page_id == Some(p3_id))
+            .expect("Page 3 must appear as overlay on Page 1");
+        assert!(p3_ov.1.custom_color);
+        assert_eq!(p3_ov.1.pos_rgba, custom_p3);
+        assert!((p3_ov.1.base_level - 2222.0).abs() < 1e-3);
+        assert_eq!(p3_ov.1.num_levels, 11);
+    }
+
+    #[test]
+    fn test_t28_4_send_overlaid_2d_series_to_ligand_csp_preserves_titles_and_colors() {
+        use nmr_core::spectrum::{AxisPpm, Spectrum2D};
+
+        let mk_hsqc = |name: &str| Spectrum2D {
+            name: name.to_string(),
+            axis_x: AxisPpm::from_bounds("1H", 8, 10.0, 6.5, 600.0),
+            axis_y: AxisPpm::from_bounds("15N", 8, 130.0, 105.0, 60.8),
+            data: vec![400.0; 64],
+        };
+
+        let mut app = super::NmrWorkbenchApp::default();
+        app.workbook.add_2d_page_with_title(
+            "HSQC_apo",
+            mk_hsqc("apo"),
+            false,
+            false,
+            Some("15N-HSQC apo reference"),
+        );
+        app.workbook.add_2d_page_with_title(
+            "HSQC_250uM",
+            mk_hsqc("250uM"),
+            true,
+            false,
+            Some("15N-HSQC + 250 uM ligand"),
+        );
+        let custom_c = [0.85, 0.22, 0.12, 1.0];
+        app.workbook.pages_2d[1].custom_pos_rgba = Some(custom_c);
+        app.activate_2d_workbook_page(0);
+
+        let ctx = eframe::egui::Context::default();
+        app.dispatch_workbench_action(
+            &ctx,
+            nmr_gui::workflow_bar::WorkbenchAction::SendOverlaid2dToLigandCsp,
+        );
+
+        assert_eq!(app.workbench_mode, super::WorkbenchMode::Dynamics);
+        assert!(app.show_dynamics_panel);
+        assert_eq!(
+            app.dynamics_panel.active_tab,
+            nmr_gui::dynamics_panel::DynamicsStudioTab::LigandCsp
+        );
+        assert_eq!(app.dynamics_panel.overlaid_2d_series.len(), 2);
+        assert_eq!(
+            app.dynamics_panel.overlaid_2d_series[0].title,
+            "15N-HSQC apo reference"
+        );
+        assert!(app.dynamics_panel.overlaid_2d_series[0].is_apo);
+        assert_eq!(
+            app.dynamics_panel.overlaid_2d_series[1].title,
+            "15N-HSQC + 250 uM ligand"
+        );
+        assert!((app.dynamics_panel.overlaid_2d_series[1].ligand_conc_um - 250.0).abs() < 1e-6);
+        assert_eq!(app.dynamics_panel.overlaid_2d_series[1].pos_rgba, custom_c);
+        assert_eq!(
+            app.dynamics_panel.csp_colormap,
+            nmr_gui::mol3d_overlay::ColormapKind::LinearGrayYlOrRd
+        );
+        assert!(!app.dynamics_panel.csp_putty_enabled);
     }
 }
