@@ -41,8 +41,8 @@ use nmr_core::cpmg::{
 };
 use nmr_core::csp::{
     fit_csp_global_kd, fit_naive_michaelis_menten_kd, naive_michaelis_menten_csp,
-    quadratic_tight_binding_csp, CspAnalysisConfig, CspGlobalFitResult, LigandSeriesAnalysisResult,
-    ResidueCspTrajectory, ResidueTitrationPoint, TrimmedCspThresholds,
+    quadratic_tight_binding_csp, CspAnalysisConfig, CspGlobalFitResult, ExchangeMode,
+    LigandSeriesAnalysisResult, ResidueCspTrajectory, ResidueTitrationPoint, TrimmedCspThresholds,
 };
 use nmr_core::fig_pdf::{
     format_pymol_csp_script, PyMolCspSpec, PyMolHotspotResidue, PyMolResidueCsp,
@@ -435,6 +435,8 @@ pub struct DynamicsStudioOutput {
     pub clicked_seq_id: Option<i32>,
     /// One-click 3D structure putty projection triggered this frame.
     pub overlay_projection: Option<QuantitativeOverlayProjection>,
+    /// True when the user explicitly clicked a `Project ... -> 3D` button and expects the 3D Structure view.
+    pub switch_to_structure_tab: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2265,6 +2267,7 @@ impl DynamicsStudioPanel {
                 .clicked()
             {
                 output.overlay_projection = self.build_overlay_projection(default_track);
+                output.switch_to_structure_tab = output.overlay_projection.is_some();
             }
 
             if (self.cest_profiles.is_empty()
@@ -2324,6 +2327,7 @@ impl DynamicsStudioPanel {
                     {
                         output.overlay_projection =
                             self.build_overlay_projection(QuantitativeTrack::LigandCsp);
+                        output.switch_to_structure_tab = output.overlay_projection.is_some();
                     }
 
                     if self.active_tab == DynamicsStudioTab::LigandCsp {
@@ -3386,6 +3390,7 @@ impl DynamicsStudioPanel {
                 {
                     output.overlay_projection =
                         self.build_overlay_projection(QuantitativeTrack::LigandCsp);
+                    output.switch_to_structure_tab = output.overlay_projection.is_some();
                 }
             });
 
@@ -3488,14 +3493,19 @@ impl DynamicsStudioPanel {
                 .as_ref()
                 .map(|k| format!(" | Slow Depl. Kd = {:.2} ± {:.2} µM", k.kd_um, k.kd_sd_um))
                 .unwrap_or_default();
+            let sig_count = sres
+                .residues
+                .iter()
+                .filter(|r| !r.low_snr && r.significant_binding_site)
+                .count();
             draw_static_label(
                 ui,
                 egui::RichText::new(format!(
-                    "2D Series ({}{}{})  |  Significant (>=2σ): {}",
+                    "2D Series ({}{}{})  |  Significant sites: {}",
                     sres.resolved_mode.as_str(),
                     align_note,
                     slow_kd_note,
-                    sres.thresholds.significant_seq_ids.len()
+                    sig_count,
                 ))
                 .size(11.5),
             );
@@ -3515,11 +3525,11 @@ impl DynamicsStudioPanel {
             if !ret_bars.is_empty() {
                 let (clicked_ret, rrect) = draw_sequence_bar_plot(
                     ui,
-                    "Apo Retention I/I0 (%)",
+                    "Apo Retention I/I0 (%)  [red = attenuated <70%]",
                     &ret_bars,
                     self.selected_seq_id,
                     &[(100.0, egui::Color32::from_rgb(148, 163, 184))],
-                    egui::Color32::from_rgb(245, 158, 11),
+                    egui::Color32::from_rgb(56, 189, 248),
                 );
                 self.record_plot_rect(rrect);
                 if let Some(clicked_sid) = clicked_ret {
@@ -3609,8 +3619,9 @@ impl DynamicsStudioPanel {
                 .find(|r| r.seq_id == target_sid)
                 .map(|r| (sr, r))
         });
-        if traj.points.iter().filter(|p| p.csp_ppm.is_some()).count() < 2 {
-            if let Some((sr, entry)) = sres_entry {
+        let has_fast_pts = traj.points.iter().filter(|p| p.csp_ppm.is_some()).count() >= 2;
+        if let Some((sr, entry)) = sres_entry {
+            if sr.resolved_mode == ExchangeMode::Slow || !has_fast_pts {
                 let depl_pts: Vec<(f64, f64, f64)> = sr
                     .ligand_concs_um
                     .iter()
@@ -3636,7 +3647,11 @@ impl DynamicsStudioPanel {
                             entry.res_name, target_sid, dfit.kd_um, dfit.kd_sd_um
                         )
                     } else {
-                        format!("Slow-Exchange Apo Depletion — {}{}", entry.res_name, target_sid)
+                        let ret_pct = entry
+                            .apo_retention_last
+                            .map(|v| format!(" (I/I0 = {:.1}%, CSP = {:.3} ppm)", v * 100.0, entry.effective_csp_ppm))
+                            .unwrap_or_default();
+                        format!("Slow-Exchange Apo Depletion — {}{}{}", entry.res_name, target_sid, ret_pct)
                     };
                     let curve_rect = draw_xy_curve_canvas(
                         ui,

@@ -2262,8 +2262,13 @@ pub fn normalize_2d_spectra_by_folded_core(
 
         let (ratio_k, used_k) = if ratios.len() >= 2 {
             ratios.sort_by(|a, b| a.total_cmp(b));
-            // Initial mode over the top 50% of surviving ratios (immune to depleted binding sites)
-            let upper_start = ratios.len() / 2;
+            // Anchor to unperturbed surviving reference peaks (top quintile on larger sets >=16,
+            // immune even when >60% of a covalent/allosteric core attenuates).
+            let upper_start = if ratios.len() >= 16 {
+                (ratios.len() * 4) / 5
+            } else {
+                ratios.len() / 2
+            };
             let mut upper = ratios[upper_start..].to_vec();
             let s_init = median_sorted_or_unsorted(&mut upper);
             let mut inliers: Vec<f64> = ratios

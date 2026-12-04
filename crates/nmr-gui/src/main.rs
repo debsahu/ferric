@@ -5295,6 +5295,18 @@ impl NmrWorkbenchApp {
                 self.has_structure_or_dynamics = true;
                 self.workspace_mode = WorkspaceMode::ProteinNmr;
                 self.sync_mol3d_from_app();
+                if !self.dynamics_panel.csp_trajectories.is_empty() {
+                    if let Some(proj) = self
+                        .dynamics_panel
+                        .build_overlay_projection(QuantitativeTrack::LigandCsp)
+                    {
+                        self.apply_dynamics_panel_output(DynamicsStudioOutput {
+                            overlay_projection: Some(proj),
+                            ..Default::default()
+                        });
+                        return;
+                    }
+                }
                 self.status_msg = format!(
                     "Loaded 3D structure from {source_label}: {}",
                     self.mol3d_panel.status_banner
@@ -5560,10 +5572,10 @@ impl NmrWorkbenchApp {
     ) -> Option<nmr_gui::dynamics_panel::QuantitativeOverlayProjection> {
         let mut trajs: Vec<ResidueCspTrajectory> = Vec::with_capacity(res.residues.len());
         for r in &res.residues {
-            if let Some(ref ft) = r.fast_trajectory {
-                trajs.push(ft.clone());
+            let mut traj = if let Some(ref ft) = r.fast_trajectory {
+                ft.clone()
             } else {
-                trajs.push(ResidueCspTrajectory {
+                ResidueCspTrajectory {
                     seq_index: r.seq_index,
                     seq_id: r.seq_id,
                     res_name: r.res_name.clone(),
@@ -5571,8 +5583,11 @@ impl NmrWorkbenchApp {
                     apo_n_ppm: r.apo_n_ppm,
                     points: Vec::new(),
                     max_observed_csp_ppm: r.effective_csp_ppm,
-                });
-            }
+                }
+            };
+            // Always surface effective CSP (min bound CSP in slow exchange, trajectory max in fast)
+            traj.max_observed_csp_ppm = r.effective_csp_ppm;
+            trajs.push(traj);
         }
         self.dynamics_panel.csp_trajectories = trajs;
         self.dynamics_panel.csp_threshold = Some(res.thresholds.clone());
@@ -5585,6 +5600,11 @@ impl NmrWorkbenchApp {
             .map(|r| r.seq_id)
             .or_else(|| res.residues.first().map(|r| r.seq_id));
 
+        let sig_count = res
+            .residues
+            .iter()
+            .filter(|r| !r.low_snr && r.significant_binding_site)
+            .count();
         let kd_note = match (res.primary_kd_um, res.primary_kd_sd_um) {
             (Some(k), Some(sd)) => format!(" | Kd = {k:.2} ± {sd:.2} µM"),
             (Some(k), None) => format!(" | Kd = {k:.2} µM"),
@@ -5601,11 +5621,11 @@ impl NmrWorkbenchApp {
             })
             .unwrap_or_default();
         let status = format!(
-            "Analyzed {} 2D conditions ({} residues, mode={}, {} >=2σ hotspots{}{})",
+            "Analyzed {} 2D conditions ({} residues, mode={}, {} significant sites{}{})",
             res.condition_labels.len(),
             res.residues.len(),
             res.resolved_mode.as_str(),
-            res.thresholds.significant_seq_ids.len(),
+            sig_count,
             align_note,
             kd_note,
         );
@@ -6175,15 +6195,18 @@ impl NmrWorkbenchApp {
             };
             let mut effective_ids = self.seq_ids.clone();
             if proj.track == QuantitativeTrack::LigandCsp {
-                let (nmr_seq, nmr_ids): (Vec<String>, Vec<i32>) = if !self.sequence.is_empty() {
-                    (self.sequence.clone(), self.seq_ids.clone())
-                } else {
-                    self.dynamics_panel
-                        .csp_trajectories
-                        .iter()
-                        .map(|t| (t.res_name.clone(), t.seq_id))
-                        .unzip()
-                };
+                // Always key LigandCsp by the CSP trajectories' own residue numbering so PDB-derived
+                // `self.seq_ids` (e.g. `105..=201` on 1SXE) still receives automatic offset alignment.
+                let (nmr_seq, nmr_ids): (Vec<String>, Vec<i32>) =
+                    if !self.dynamics_panel.csp_trajectories.is_empty() {
+                        self.dynamics_panel
+                            .csp_trajectories
+                            .iter()
+                            .map(|t| (t.res_name.clone(), t.seq_id))
+                            .unzip()
+                    } else {
+                        (self.sequence.clone(), self.seq_ids.clone())
+                    };
                 if !nmr_ids.is_empty() {
                     if self.mol3d_panel.ensemble.is_some() {
                         self.mol3d_panel.rebind_to_nmr_sequence(&nmr_seq, &nmr_ids);
@@ -6192,12 +6215,26 @@ impl NmrWorkbenchApp {
                 }
             }
             proj.apply_to(&mut self.mol3d_panel.track_data, &effective_ids);
+            self.mol3d_panel.track_data.putty_enabled = proj.putty_enabled;
+            self.mol3d_panel.track_data.colormap = proj.colormap;
             self.show_mol3d_viewport = true;
             self.has_structure_or_dynamics = true;
             self.sync_ss_ribbon_and_concordance();
             self.mol3d_panel.rebuild_for_test();
+            if out.switch_to_structure_tab && self.mol3d_panel.ensemble.is_some() {
+                self.set_workbench_mode(WorkbenchMode::Structure);
+            }
+            let mapped_n = self.mol3d_panel.track_data.csp_ppm.len();
+            let offset_note = if self.mol3d_panel.ensemble.is_some() {
+                format!(
+                    ", {mapped_n} mapped, offset {:+}",
+                    self.mol3d_panel.seq_alignment_offset
+                )
+            } else {
+                String::new()
+            };
             self.status_msg =
-                format!("Mapped {track_label} ({count} residues) onto 3D structure");
+                format!("Mapped {track_label} ({count} residues{offset_note}) onto 3D structure");
         }
     }
 
@@ -12129,17 +12166,43 @@ impl NmrWorkbenchApp {
                     egui::vec2(bw, 28.0),
                 )
             });
+        let active_title_line = self
+            .workbook
+            .pages_2d
+            .get(self.workbook.active_2d_idx)
+            .and_then(|pg| {
+                pg.experiment_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| {
+                        if pg.title.trim().is_empty() || pg.title.trim() == t {
+                            t.to_string()
+                        } else {
+                            format!("{} — {t}", pg.title.trim())
+                        }
+                    })
+            })
+            .unwrap_or_else(|| self.primary_2d_label.clone());
+        let has_top_title = !active_title_line.trim().is_empty();
         let show_hud_csp_pill = !self.overlay_layers.is_empty() && rect.width() >= 580.0;
         let canvas_hud_rect = (!is_compact_mobile
             && self.hsqc_spec.is_some()
             && rect.width() >= 420.0
             && rect.height() >= 140.0)
             .then(|| {
-                let target_w: f32 = if show_hud_csp_pill { 286.0 } else { 188.0 };
-                let hw = target_w.min((rect.width() * 0.46).max(160.0));
+                let btn_row_w: f32 = if show_hud_csp_pill { 286.0 } else { 188.0 };
+                let title_w = if has_top_title {
+                    (active_title_line.chars().count() as f32) * 6.8 + 20.0
+                } else {
+                    0.0
+                };
+                let target_w = btn_row_w.max(title_w.min(540.0));
+                let hw = target_w.min((rect.width() * 0.64).max(180.0));
+                let hh = if has_top_title { 46.0 } else { 26.0 };
                 egui::Rect::from_min_size(
                     egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
-                    egui::vec2(hw, 26.0),
+                    egui::vec2(hw, hh),
                 )
             });
         let empty_welcome_rect = (self.hsqc_spec.is_none()
@@ -14171,7 +14234,7 @@ impl NmrWorkbenchApp {
             }
         }
 
-        // 8. Discoverable Top-Left 2D Canvas Theme & Overlay HUD (`T28.1` / `T28.4`)
+        // 8. Discoverable Top-Left 2D Canvas Title, Theme & Overlay HUD (`T28.1` / `T28.2` / `T28.4`)
         if let Some(hud_r) = canvas_hud_rect {
             painter.rect_filled(hud_r, 4.0, theme.card_bg);
             painter.rect_stroke(
@@ -14183,42 +14246,63 @@ impl NmrWorkbenchApp {
             let mut toggle_theme = false;
             let mut toggle_ol = false;
             let mut send_csp = false;
-            let mut hud_ui = ui.new_child(
+            let mut outer_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(hud_r.shrink2(egui::vec2(6.0, 2.0)))
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
             );
-            hud_ui.spacing_mut().item_spacing.x = 6.0;
-            let theme_lbl = if self.paper_white_canvas {
-                "White (w t)"
-            } else {
-                "Dark (w t)"
-            };
-            if hud_ui
-                .button(egui::RichText::new(theme_lbl).size(11.0))
-                .on_hover_text("Toggle Paper White / Dark Oscilloscope canvas theme (shortcut: w t)")
-                .clicked()
-            {
-                toggle_theme = true;
+            outer_ui.spacing_mut().item_spacing.y = 2.0;
+            if has_top_title {
+                outer_ui
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new(&active_title_line)
+                                .size(11.5)
+                                .strong()
+                                .color(theme.card_title),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&active_title_line);
             }
-            if hud_ui
-                .button(
-                    egui::RichText::new(format!("Layers ({}) (ol)", 1 + self.overlay_layers.len()))
-                        .size(11.0),
-                )
-                .on_hover_text("Open Multi-Spectrum GPU Contour Overlays & colors (shortcut: o l)")
-                .clicked()
-            {
-                toggle_ol = true;
-            }
-            if show_hud_csp_pill
-                && hud_ui
-                    .button(egui::RichText::new("-> Ligand CSP").size(11.0))
-                    .on_hover_text("Send Overlaid 2D Series -> Ligand CSP Studio")
+            outer_ui.horizontal(|hud_ui| {
+                hud_ui.spacing_mut().item_spacing.x = 6.0;
+                let theme_lbl = if self.paper_white_canvas {
+                    "White (w t)"
+                } else {
+                    "Dark (w t)"
+                };
+                if hud_ui
+                    .button(egui::RichText::new(theme_lbl).size(11.0))
+                    .on_hover_text(
+                        "Toggle Paper White / Dark Oscilloscope canvas theme (shortcut: w t)",
+                    )
                     .clicked()
-            {
-                send_csp = true;
-            }
+                {
+                    toggle_theme = true;
+                }
+                if hud_ui
+                    .button(
+                        egui::RichText::new(format!(
+                            "Layers ({}) (ol)",
+                            1 + self.overlay_layers.len()
+                        ))
+                        .size(11.0),
+                    )
+                    .on_hover_text("Open Multi-Spectrum GPU Contour Overlays & colors (shortcut: o l)")
+                    .clicked()
+                {
+                    toggle_ol = true;
+                }
+                if show_hud_csp_pill
+                    && hud_ui
+                        .button(egui::RichText::new("-> Ligand CSP").size(11.0))
+                        .on_hover_text("Send Overlaid 2D Series -> Ligand CSP Studio")
+                        .clicked()
+                {
+                    send_csp = true;
+                }
+            });
             if toggle_theme {
                 self.paper_white_canvas = !self.paper_white_canvas;
                 self.sync_overlay_layers_from_workbook();
@@ -17747,8 +17831,8 @@ impl NmrWorkbenchApp {
                             .build_overlay_projection(QuantitativeTrack::ChemicalExchangeRex)
                         {
                             self.apply_dynamics_panel_output(DynamicsStudioOutput {
-                                clicked_seq_id: None,
                                 overlay_projection: Some(proj),
+                                ..Default::default()
                             });
                         }
                     }
@@ -17772,8 +17856,8 @@ impl NmrWorkbenchApp {
                             .build_overlay_projection(QuantitativeTrack::LigandCsp)
                         {
                             self.apply_dynamics_panel_output(DynamicsStudioOutput {
-                                clicked_seq_id: None,
                                 overlay_projection: Some(proj),
+                                ..Default::default()
                             });
                         }
                     }
@@ -29155,5 +29239,80 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             list_path.display().to_string()
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_t28_5_gui_pdb_first_with_plus_104_offset_maps_csp_colors() {
+        // Synthetic PDB numbered 105..=112 (matching seq_id 1..=8 shifted by +104)
+        let pdb_aas = ["GLY", "SER", "HIS", "MET", "GLU", "TRP", "ALA", "LEU"];
+        let mut pdb_txt = String::new();
+        let mut atom_id = 1usize;
+        for (idx, res) in pdb_aas.iter().enumerate() {
+            let resi = 105 + idx;
+            let x = (idx as f64) * 3.8;
+            for (aname, dx, dy, dz) in [
+                ("N", -1.2, 0.0, 0.0),
+                ("CA", 0.0, 0.0, 0.0),
+                ("C", 1.2, 0.4, 0.0),
+                ("O", 1.8, 1.3, 0.2),
+            ] {
+                pdb_txt.push_str(&format!(
+                    "ATOM  {:>5}  {:<3} {:>3} A{:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00 20.00           {}\n",
+                    atom_id,
+                    aname,
+                    res,
+                    resi,
+                    x + dx,
+                    dy,
+                    dz,
+                    &aname[..1],
+                ));
+                atom_id += 1;
+            }
+        }
+        pdb_txt.push_str("END\n");
+
+        let mut app = super::NmrWorkbenchApp::default();
+        app.load_structure_3d_in_memory(&pdb_txt, "shifted_104.pdb");
+        // PDB load set self.seq_ids to 105..=112; CSP trajectories use construct 1..=8
+        assert_eq!(app.seq_ids, vec![105, 106, 107, 108, 109, 110, 111, 112]);
+
+        let trajs: Vec<nmr_core::csp::ResidueCspTrajectory> = pdb_aas
+            .iter()
+            .enumerate()
+            .map(|(i, res)| nmr_core::csp::ResidueCspTrajectory {
+                seq_index: i,
+                seq_id: (i + 1) as i32,
+                res_name: (*res).to_string(),
+                apo_h_ppm: 8.0,
+                apo_n_ppm: 120.0,
+                points: Vec::new(),
+                max_observed_csp_ppm: if i == 5 { 0.25 } else { 0.02 },
+            })
+            .collect();
+        app.dynamics_panel.csp_trajectories = trajs;
+        app.dynamics_panel.csp_colormap = nmr_gui::mol3d_overlay::ColormapKind::LinearGrayYlOrRd;
+        app.dynamics_panel.csp_putty_enabled = false;
+        app.dynamics_panel.csp_cap_ppm = Some(0.25);
+
+        let proj = app
+            .dynamics_panel
+            .build_overlay_projection(nmr_gui::mol3d_overlay::QuantitativeTrack::LigandCsp)
+            .expect("builds CSP projection");
+        app.apply_dynamics_panel_output(nmr_gui::dynamics_panel::DynamicsStudioOutput {
+            clicked_seq_id: None,
+            overlay_projection: Some(proj),
+            switch_to_structure_tab: true,
+        });
+
+        assert_eq!(app.mol3d_panel.seq_alignment_offset, 104);
+        assert_eq!(
+            app.mol3d_panel.track_data.active_track,
+            nmr_gui::mol3d_overlay::QuantitativeTrack::LigandCsp
+        );
+        assert!(!app.mol3d_panel.track_data.putty_enabled);
+        assert_eq!(app.mol3d_panel.track_data.csp_ppm.len(), 8);
+        assert!((app.mol3d_panel.track_data.csp_ppm[&5] - 0.25).abs() < 1e-6);
+        assert_eq!(app.workbench_mode, super::WorkbenchMode::Structure);
     }
 }
