@@ -5366,22 +5366,8 @@ fn is_isolated_halide_acid(env: &TopologicalEnv, idx: usize) -> bool {
     env.edges[idx].is_empty() && matches!(env.atoms[idx].el.as_str(), "F" | "Cl" | "Br" | "I")
 }
 
-fn predict_gnn_in_domain_atoms(
-    mol: &AnalytMol,
-    nucleus: NmrNucleus,
-    solvent: Option<&str>,
-    gnn: &NmrGnnEnsemble,
-    train_scaffolds: Option<&TrainScaffoldTable>,
-) -> Result<HashMap<usize, (f64, f64, bool)>, String> {
-    if !gnn.weights_trained {
-        return Err(NmrGnnError::UntrainedWeights.to_string());
-    }
-    let mut out = HashMap::new();
+fn partition_in_domain_components(mol: &AnalytMol) -> (Vec<(Vec<usize>, Vec<usize>)>, bool) {
     let n = mol.atoms.len();
-    if n == 0 {
-        return Ok(out);
-    }
-
     let mut adj = vec![Vec::new(); n];
     for (bi, b) in mol.bonds.iter().enumerate() {
         if b.a < n && b.b < n {
@@ -5428,7 +5414,95 @@ fn predict_gnn_in_domain_atoms(
             all_comps_in_domain = false;
         }
     }
+    (in_domain_comps, all_comps_in_domain)
+}
 
+fn extract_in_domain_submol(
+    mol: &AnalytMol,
+    comp_atoms: &[usize],
+    comp_bonds: &[usize],
+) -> AnalytMol {
+    let n = mol.atoms.len();
+    let mut orig_to_sub = vec![None; n];
+    for (sub_i, &orig_i) in comp_atoms.iter().enumerate() {
+        orig_to_sub[orig_i] = Some(sub_i);
+    }
+    let mut sub_mol = AnalytMol::new();
+    for &orig_i in comp_atoms {
+        let mut atom = mol.atoms[orig_i].clone();
+        if !atom.smiles_neighbor_order.is_empty() {
+            atom.smiles_neighbor_order = atom
+                .smiles_neighbor_order
+                .iter()
+                .map(|&nb| {
+                    if nb == crate::octet_analyt::SMILES_BRACKET_H_SENTINEL {
+                        crate::octet_analyt::SMILES_BRACKET_H_SENTINEL
+                    } else if nb < n {
+                        orig_to_sub[nb].unwrap_or(usize::MAX - 1)
+                    } else {
+                        usize::MAX - 1
+                    }
+                })
+                .collect();
+        }
+        sub_mol.atoms.push(atom);
+    }
+    for &bi in comp_bonds {
+        let b = &mol.bonds[bi];
+        if let (Some(sa), Some(sb)) = (orig_to_sub[b.a], orig_to_sub[b.b]) {
+            let mut nb = b.clone();
+            nb.a = sa;
+            nb.b = sb;
+            sub_mol.bonds.push(nb);
+        }
+    }
+    sub_mol
+}
+
+fn record_gnn_preds(
+    nucleus: NmrNucleus,
+    preds: Vec<nmr_gnn::AtomShiftPrediction>,
+    is_novel: bool,
+    comp_atoms: Option<&[usize]>,
+    out: &mut HashMap<usize, (f64, f64, bool)>,
+) -> Result<(), String> {
+    for p in preds {
+        if !is_valid_gnn_atom_pred(nucleus, p.mu_ppm, p.sd_ppm) {
+            return Err(format!(
+                "Out-of-bounds GNN {} prediction at atom {}: mu={}, sd={}",
+                nucleus.as_str(),
+                p.mol_atom_idx,
+                p.mu_ppm,
+                p.sd_ppm
+            ));
+        }
+        let orig_idx = match comp_atoms {
+            Some(atoms) => atoms.get(p.mol_atom_idx).copied(),
+            None => Some(p.mol_atom_idx),
+        };
+        if let Some(idx) = orig_idx {
+            out.insert(idx, (p.mu_ppm, p.sd_ppm, is_novel));
+        }
+    }
+    Ok(())
+}
+
+fn predict_gnn_in_domain_atoms(
+    mol: &AnalytMol,
+    nucleus: NmrNucleus,
+    solvent: Option<&str>,
+    gnn: &NmrGnnEnsemble,
+    train_scaffolds: Option<&TrainScaffoldTable>,
+) -> Result<HashMap<usize, (f64, f64, bool)>, String> {
+    if !gnn.weights_trained {
+        return Err(NmrGnnError::UntrainedWeights.to_string());
+    }
+    let mut out = HashMap::new();
+    if mol.atoms.is_empty() {
+        return Ok(out);
+    }
+
+    let (in_domain_comps, all_comps_in_domain) = partition_in_domain_components(mol);
     if in_domain_comps.is_empty() {
         return Ok(out);
     }
@@ -5448,72 +5522,88 @@ fn predict_gnn_in_domain_atoms(
         && mol.bonds.len() <= nmr_gnn::MAX_BONDS
     {
         let (preds, is_novel) = run_on_mol(mol)?;
-        for p in preds {
-            if !is_valid_gnn_atom_pred(nucleus, p.mu_ppm, p.sd_ppm) {
-                return Err(format!(
-                    "Out-of-bounds GNN {} prediction at atom {}: mu={}, sd={}",
-                    nucleus.as_str(),
-                    p.mol_atom_idx,
-                    p.mu_ppm,
-                    p.sd_ppm
-                ));
-            }
-            out.insert(p.mol_atom_idx, (p.mu_ppm, p.sd_ppm, is_novel));
-        }
+        record_gnn_preds(nucleus, preds, is_novel, None, &mut out)?;
         return Ok(out);
     }
 
     for (comp_atoms, comp_bonds) in in_domain_comps {
-        let mut orig_to_sub = vec![None; n];
-        for (sub_i, &orig_i) in comp_atoms.iter().enumerate() {
-            orig_to_sub[orig_i] = Some(sub_i);
-        }
-        let mut sub_mol = AnalytMol::new();
-        for &orig_i in &comp_atoms {
-            let mut atom = mol.atoms[orig_i].clone();
-            if !atom.smiles_neighbor_order.is_empty() {
-                atom.smiles_neighbor_order = atom
-                    .smiles_neighbor_order
-                    .iter()
-                    .map(|&nb| {
-                        if nb == crate::octet_analyt::SMILES_BRACKET_H_SENTINEL {
-                            crate::octet_analyt::SMILES_BRACKET_H_SENTINEL
-                        } else if nb < n {
-                            orig_to_sub[nb].unwrap_or(usize::MAX - 1)
-                        } else {
-                            usize::MAX - 1
-                        }
-                    })
-                    .collect();
-            }
-            sub_mol.atoms.push(atom);
-        }
-        for bi in comp_bonds {
-            let b = &mol.bonds[bi];
-            if let (Some(sa), Some(sb)) = (orig_to_sub[b.a], orig_to_sub[b.b]) {
-                let mut nb = b.clone();
-                nb.a = sa;
-                nb.b = sb;
-                sub_mol.bonds.push(nb);
-            }
-        }
+        let sub_mol = extract_in_domain_submol(mol, &comp_atoms, &comp_bonds);
         let (preds, is_novel) = run_on_mol(&sub_mol)?;
-        for p in preds {
-            if !is_valid_gnn_atom_pred(nucleus, p.mu_ppm, p.sd_ppm) {
-                return Err(format!(
-                    "Out-of-bounds GNN {} prediction at atom {}: mu={}, sd={}",
-                    nucleus.as_str(),
-                    p.mol_atom_idx,
-                    p.mu_ppm,
-                    p.sd_ppm
-                ));
-            }
-            if let Some(&orig_idx) = comp_atoms.get(p.mol_atom_idx) {
-                out.insert(orig_idx, (p.mu_ppm, p.sd_ppm, is_novel));
-            }
-        }
+        record_gnn_preds(nucleus, preds, is_novel, Some(&comp_atoms), &mut out)?;
     }
     Ok(out)
+}
+
+fn predict_gnn_both_in_domain_atoms(
+    mol: &AnalytMol,
+    solvent: Option<&str>,
+    gnn: &NmrGnnEnsemble,
+    train_scaffolds: Option<&TrainScaffoldTable>,
+) -> Result<
+    (
+        HashMap<usize, (f64, f64, bool)>,
+        HashMap<usize, (f64, f64, bool)>,
+    ),
+    String,
+> {
+    if !gnn.weights_trained {
+        return Err(NmrGnnError::UntrainedWeights.to_string());
+    }
+    let mut out_c13 = HashMap::new();
+    let mut out_h1 = HashMap::new();
+    if mol.atoms.is_empty() {
+        return Ok((out_c13, out_h1));
+    }
+
+    let (in_domain_comps, all_comps_in_domain) = partition_in_domain_components(mol);
+    if in_domain_comps.is_empty() {
+        return Ok((out_c13, out_h1));
+    }
+
+    let run_both_on_mol = |target: &AnalytMol| -> Result<
+        (
+            Vec<nmr_gnn::AtomShiftPrediction>,
+            Vec<nmr_gnn::AtomShiftPrediction>,
+            bool,
+        ),
+        String,
+    > {
+        let (c_preds, h_preds, scaf_hash) = gnn
+            .predict_both_with_scaffold_hash(target, solvent, false)
+            .map_err(|e| e.to_string())?;
+        let is_novel = train_scaffolds.is_some_and(|tbl| tbl.is_novel_hash(scaf_hash));
+        Ok((c_preds, h_preds, is_novel))
+    };
+
+    if all_comps_in_domain
+        && mol.atoms.len() <= nmr_gnn::MAX_ATOMS
+        && mol.bonds.len() <= nmr_gnn::MAX_BONDS
+    {
+        let (c_preds, h_preds, is_novel) = run_both_on_mol(mol)?;
+        record_gnn_preds(NmrNucleus::C13, c_preds, is_novel, None, &mut out_c13)?;
+        record_gnn_preds(NmrNucleus::H1, h_preds, is_novel, None, &mut out_h1)?;
+        return Ok((out_c13, out_h1));
+    }
+
+    for (comp_atoms, comp_bonds) in in_domain_comps {
+        let sub_mol = extract_in_domain_submol(mol, &comp_atoms, &comp_bonds);
+        let (c_preds, h_preds, is_novel) = run_both_on_mol(&sub_mol)?;
+        record_gnn_preds(
+            NmrNucleus::C13,
+            c_preds,
+            is_novel,
+            Some(&comp_atoms),
+            &mut out_c13,
+        )?;
+        record_gnn_preds(
+            NmrNucleus::H1,
+            h_preds,
+            is_novel,
+            Some(&comp_atoms),
+            &mut out_h1,
+        )?;
+    }
+    Ok((out_c13, out_h1))
 }
 
 fn cmp_signals_canonical(a: &NmrSignal, b: &NmrSignal) -> std::cmp::Ordering {
@@ -5592,6 +5682,18 @@ pub fn predict_nmr_with_options(
         .unwrap_or_else(|e| panic!("NMR prediction failed closed: {e}"))
 }
 
+/// Predict 1D ¹H or ¹³C NMR shifts with explicit predictor mode, custom HOSE / GNN, and custom scaffold table overrides.
+pub fn predict_nmr_with_options_and_scaffolds(
+    mol: &AnalytMol,
+    nucleus: NmrNucleus,
+    solvent: Option<&str>,
+    opts: &NmrPredictOptions<'_>,
+    custom_scaffolds: Option<&TrainScaffoldTable>,
+) -> NmrPrediction {
+    try_predict_nmr_with_options_and_scaffolds(mol, nucleus, solvent, opts, custom_scaffolds)
+        .unwrap_or_else(|e| panic!("NMR prediction failed closed: {e}"))
+}
+
 /// Fallible 1D ¹H or ¹³C NMR prediction with explicit predictor mode and optional custom HOSE / GNN overrides.
 pub fn try_predict_nmr_with_options(
     mol: &AnalytMol,
@@ -5602,25 +5704,23 @@ pub fn try_predict_nmr_with_options(
     try_predict_nmr_with_options_and_scaffolds(mol, nucleus, solvent, opts, None)
 }
 
-/// Fallible 1D ¹H or ¹³C NMR prediction with optional custom training scaffold table override (for tests).
-///
-/// Solvent conditioning uses missing-flagged bulk solvent descriptors (`solvent_missing`, dielectric
-/// constant `eps_r`, and Kamlet-Taft/Abraham `alpha`, `beta`, `pi*`; Abraham 1993,
-/// Kamlet-Abboud-Abraham-Taft 1983, Reichardt 4th ed.) zeroed whenever solvent metadata are absent
-/// or unmapped. Sample concentration, temperature, and trace water/acid are unmodelled.
-pub fn try_predict_nmr_with_options_and_scaffolds(
-    mol: &AnalytMol,
-    nucleus: NmrNucleus,
-    solvent: Option<&str>,
-    opts: &NmrPredictOptions<'_>,
-    custom_scaffolds: Option<&TrainScaffoldTable>,
-) -> Result<NmrPrediction, String> {
+struct ResolvedPredictContext<'a> {
+    solvent_clean: Option<&'a str>,
+    solv_display: String,
+    hose_tables: Option<&'a OnmrTables>,
+    gnn_opt: Option<&'a NmrGnnEnsemble>,
+    canon_solv: Option<&'static str>,
+    gnn_cal: Option<&'a nmr_gnn::UncertaintyCalibrationV1>,
+    scaffolds: Option<&'a TrainScaffoldTable>,
+}
+
+fn resolve_predict_context<'a>(
+    solvent: Option<&'a str>,
+    opts: &NmrPredictOptions<'a>,
+    custom_scaffolds: Option<&'a TrainScaffoldTable>,
+) -> Result<ResolvedPredictContext<'a>, String> {
     let solvent_clean = solvent.map(str::trim).filter(|s| !s.is_empty());
     let solv_display = solvent_clean.unwrap_or("unreported").to_string();
-
-    let env = perceive_topological_env(mol);
-    let gone = nucleus == NmrNucleus::H1 && solvent_clean.is_some_and(is_exchanging_solvent);
-    let is_labile = |i: usize| matches!(env.atoms[i].el.as_str(), "O" | "N" | "S");
 
     let hose_tables = match opts.mode {
         NmrPredictorMode::Ensemble | NmrPredictorMode::HoseOnly => match opts.custom_hose {
@@ -5651,13 +5751,13 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
     let solv_idx = nmr_gnn::solvent_to_index_for_model(solvent_clean, use_v0193_h2o_idx);
     let canon_solv = (solv_idx < 6).then(|| nmr_gnn::solvent_name_from_index(solv_idx));
 
-    let (gnn_preds, gnn_cal) = match gnn_opt {
+    let (gnn_cal, scaffolds) = match gnn_opt {
         Some(gnn) => {
             let cal = gnn.metadata.uncertainty_calibration.as_ref();
             if let Some(c) = cal {
                 c.validate().map_err(|e| e.to_string())?;
             }
-            let scaffolds = if cal.is_some() {
+            let scafs = if cal.is_some() {
                 match custom_scaffolds {
                     Some(s) => Some(s),
                     None => Some(try_embedded_train_scaffolds()?),
@@ -5665,19 +5765,38 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
             } else {
                 None
             };
-            (
-                predict_gnn_in_domain_atoms(mol, nucleus, solvent_clean, gnn, scaffolds)?,
-                cal,
-            )
+            (cal, scafs)
         }
-        None => (HashMap::new(), None),
+        None => (None, None),
     };
+
+    Ok(ResolvedPredictContext {
+        solvent_clean,
+        solv_display,
+        hose_tables,
+        gnn_opt,
+        canon_solv,
+        gnn_cal,
+        scaffolds,
+    })
+}
+
+fn synthesize_prediction_for_nucleus(
+    mol: &AnalytMol,
+    env: &TopologicalEnv,
+    nucleus: NmrNucleus,
+    ctx: &ResolvedPredictContext<'_>,
+    opts: &NmrPredictOptions<'_>,
+    gnn_preds: &HashMap<usize, (f64, f64, bool)>,
+) -> NmrPrediction {
+    let gone = nucleus == NmrNucleus::H1 && ctx.solvent_clean.is_some_and(is_exchanging_solvent);
+    let is_labile = |i: usize| matches!(env.atoms[i].el.as_str(), "O" | "N" | "S");
 
     let centers: Vec<usize> = (0..env.atoms.len())
         .filter(|&i| match nucleus {
             NmrNucleus::C13 => env.atoms[i].el == "C",
             NmrNucleus::H1 => {
-                env.atoms[i].h > 0 && !is_isolated_halide_acid(&env, i) && !(gone && is_labile(i))
+                env.atoms[i].h > 0 && !is_isolated_halide_acid(env, i) && !(gone && is_labile(i))
             }
         })
         .collect();
@@ -5697,16 +5816,16 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
             .filter(|&i| env.symmetry_class[i] == cls)
             .collect();
 
-        let codes = all_hose_codes(&env, c);
+        let codes = all_hose_codes(env, c);
         let full_hose = codes.last().cloned().unwrap_or_default();
 
         let additivity_fallback = || match nucleus {
             NmrNucleus::C13 => {
-                let (sh, sd, lv) = predict_c13_additivity(&env, c);
+                let (sh, sd, lv) = predict_c13_additivity(env, c);
                 (sh, sd, lv, None, ShiftSource::Additivity)
             }
             NmrNucleus::H1 => {
-                let (sh, sd, lv) = predict_h1_additivity(mol, &env, c, solvent_clean);
+                let (sh, sd, lv) = predict_h1_additivity(mol, env, c, ctx.solvent_clean);
                 (sh, sd, lv, None, ShiftSource::Additivity)
             }
         };
@@ -5732,7 +5851,7 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
         }
 
         let is_xh = env.atoms[c].el != "C";
-        let (gnn_sd_scale, disagree_scale, s_hose_hit, s_novel_mult) = match gnn_cal {
+        let (gnn_sd_scale, disagree_scale, s_hose_hit, s_novel_mult) = match ctx.gnn_cal {
             Some(cal) => match nucleus {
                 NmrNucleus::C13 => (
                     cal.c13_gnn_sd_scale,
@@ -5765,8 +5884,9 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
         let (raw_shift_ppm, raw_sd_ppm, sphere_level, matched_solv, source) = match opts.mode {
             NmrPredictorMode::Additivity => additivity_fallback(),
             NmrPredictorMode::HoseOnly => {
-                if let Some(hit) = hose_tables
-                    .and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv, false))
+                if let Some(hit) = ctx
+                    .hose_tables
+                    .and_then(|t| lookup_hose_table(t, nucleus, &codes, ctx.canon_solv, false))
                 {
                     let sd_eb =
                         empirical_bayes_hose_var(nucleus, hit.level, hit.sd_raw_ppm, hit.count)
@@ -5789,7 +5909,7 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
                     let sd_avg = preds
                         .iter()
                         .map(|p| {
-                            let base_sd = if gnn_cal.is_some() {
+                            let base_sd = if ctx.gnn_cal.is_some() {
                                 (p.1 * gnn_sd_scale).clamp(1e-4, 100.0)
                             } else {
                                 p.1.max(1e-3)
@@ -5809,14 +5929,15 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
             }
             NmrPredictorMode::Ensemble => {
                 if let Some(preds) = member_gnn {
-                    let hose_hit = hose_tables
-                        .and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv, true))
+                    let hose_hit = ctx
+                        .hose_tables
+                        .and_then(|t| lookup_hose_table(t, nucleus, &codes, ctx.canon_solv, true))
                         .filter(|hit| {
                             hit.level >= 4
                                 && hit.count >= 2
                                 && (nucleus != NmrNucleus::H1
                                     || !is_xh
-                                    || (canon_solv.is_some() && hit.solvent.is_some()))
+                                    || (ctx.canon_solv.is_some() && hit.solvent.is_some()))
                         });
                     if let Some(hit) = hose_hit {
                         let var_h =
@@ -5850,7 +5971,7 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
                         let sd_avg = preds
                             .iter()
                             .map(|p| {
-                                let base_sd = if gnn_cal.is_some() {
+                                let base_sd = if ctx.gnn_cal.is_some() {
                                     (p.1 * gnn_sd_scale).clamp(1e-4, 100.0)
                                 } else {
                                     p.1.max(1e-3)
@@ -5865,8 +5986,9 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
                             / k;
                         (mu_avg, sd_avg, 0, None, ShiftSource::Gnn)
                     }
-                } else if let Some(hit) = hose_tables
-                    .and_then(|t| lookup_hose_table(t, nucleus, &codes, canon_solv, false))
+                } else if let Some(hit) = ctx
+                    .hose_tables
+                    .and_then(|t| lookup_hose_table(t, nucleus, &codes, ctx.canon_solv, false))
                 {
                     let sd_eb =
                         empirical_bayes_hose_var(nucleus, hit.level, hit.sd_raw_ppm, hit.count)
@@ -5899,7 +6021,7 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
             for e in &env.edges[c] {
                 let nb = e.to;
                 if env.atoms[nb].h > 0 && !is_labile(nb) && env.symmetry_class[nb] != cls {
-                    let (j, kind) = estimate_vicinal_j(mol, &env, c, nb);
+                    let (j, kind) = estimate_vicinal_j(mol, env, c, nb);
                     raw_couplings.push((
                         j,
                         env.atoms[nb].h as usize,
@@ -6011,11 +6133,70 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
 
     signals.sort_by(cmp_signals_canonical);
 
-    Ok(NmrPrediction {
+    NmrPrediction {
         nucleus,
         signals,
-        solvent: solv_display,
-    })
+        solvent: ctx.solv_display.clone(),
+    }
+}
+
+/// Fallible 1D ¹H or ¹³C NMR prediction with optional custom training scaffold table override (for tests).
+///
+/// Solvent conditioning uses missing-flagged bulk solvent descriptors (`solvent_missing`, dielectric
+/// constant `eps_r`, and Kamlet-Taft/Abraham `alpha`, `beta`, `pi*`; Abraham 1993,
+/// Kamlet-Abboud-Abraham-Taft 1983, Reichardt 4th ed.) zeroed whenever solvent metadata are absent
+/// or unmapped. Sample concentration, temperature, and trace water/acid are unmodelled.
+pub fn try_predict_nmr_with_options_and_scaffolds(
+    mol: &AnalytMol,
+    nucleus: NmrNucleus,
+    solvent: Option<&str>,
+    opts: &NmrPredictOptions<'_>,
+    custom_scaffolds: Option<&TrainScaffoldTable>,
+) -> Result<NmrPrediction, String> {
+    let ctx = resolve_predict_context(solvent, opts, custom_scaffolds)?;
+    let env = perceive_topological_env(mol);
+    let gnn_preds = match ctx.gnn_opt {
+        Some(gnn) => {
+            predict_gnn_in_domain_atoms(mol, nucleus, ctx.solvent_clean, gnn, ctx.scaffolds)?
+        }
+        None => HashMap::new(),
+    };
+    Ok(synthesize_prediction_for_nucleus(
+        mol, &env, nucleus, &ctx, opts, &gnn_preds,
+    ))
+}
+
+/// Fallible joint `(13C, 1H)` 1D NMR prediction sharing topology perception and (for shared
+/// dual-head V2 GNN bundles) a single GNN trunk pass across both nuclei.
+pub fn try_predict_nmr_both_with_options_and_scaffolds(
+    mol: &AnalytMol,
+    solvent: Option<&str>,
+    opts: &NmrPredictOptions<'_>,
+    custom_scaffolds: Option<&TrainScaffoldTable>,
+) -> Result<(NmrPrediction, NmrPrediction), String> {
+    let ctx = resolve_predict_context(solvent, opts, custom_scaffolds)?;
+    let env = perceive_topological_env(mol);
+    let (c13_gnn_preds, h1_gnn_preds) = match ctx.gnn_opt {
+        Some(gnn) => predict_gnn_both_in_domain_atoms(mol, ctx.solvent_clean, gnn, ctx.scaffolds)?,
+        None => (HashMap::new(), HashMap::new()),
+    };
+    let c13 =
+        synthesize_prediction_for_nucleus(mol, &env, NmrNucleus::C13, &ctx, opts, &c13_gnn_preds);
+    let h1 =
+        synthesize_prediction_for_nucleus(mol, &env, NmrNucleus::H1, &ctx, opts, &h1_gnn_preds);
+    Ok((c13, h1))
+}
+
+/// Predict BOTH `13C` and `1H` 1D NMR spectra using one shared GNN trunk pass when supported,
+/// panicking fail-closed if assets or inference fail validation.
+pub fn predict_nmr_both_with_options_and_scaffolds(
+    mol: &AnalytMol,
+    solvent: Option<&str>,
+    opts: &NmrPredictOptions<'_>,
+    custom_scaffolds: Option<&TrainScaffoldTable>,
+) -> (NmrPrediction, NmrPrediction) {
+    try_predict_nmr_both_with_options_and_scaffolds(mol, solvent, opts, custom_scaffolds)
+        .unwrap_or_else(|e| panic!("NMR dual-nucleus prediction failed closed: {e}"))
 }
 
 fn to_base36(mut v: u32) -> String {

@@ -1353,3 +1353,177 @@ fn test_chem_eval_accepts_over_128_heavy_atom_macrocycle_sdf() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_chem_scaffolds_table_cli_flag_load_scaling_and_rejection() {
+    use nmr_core::octet_analyt::nmr_gnn::TrainScaffoldTable;
+    use nmr_core::octet_mol::{clean_2d, parse_smiles, write_mol_v2000};
+
+    let dir = env::temp_dir().join(format!("ferric_chem_scaf_cli_{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let empty_scaf_path = dir.join("empty_scaffolds.bin");
+    let empty_bytes = TrainScaffoldTable::from_hashes(Vec::new())
+        .to_bytes()
+        .expect("serialize empty scaffold table");
+    fs::write(&empty_scaf_path, empty_bytes).unwrap();
+
+    let corrupt_scaf_path = dir.join("corrupt_scaffolds.bin");
+    fs::write(&corrupt_scaf_path, b"BAD_FERRSCAF_PAYLOAD").unwrap();
+
+    let shipped_scaf = repo_root().join("crates/nmr-core/data/nmr_train_scaffolds_v2.bin");
+    let shipped_gnn = repo_root().join("crates/nmr-core/data/nmr_gnn_v2.bin");
+
+    // Benzene (cyclic Murcko scaffold present in shipped training scaffolds -> seen vs novel via empty table)
+    let mut mol = parse_smiles("c1ccccc1").unwrap();
+    clean_2d(&mut mol);
+    let mol_block = write_mol_v2000(&mol).unwrap();
+    let sdf_text = format!(
+        "{mol_block}>  <nmrshiftdb2 ID>\n888001\n\n>  <Solvent>\n0:CDCl3\n\n>  <Spectrum 13C 0>\n128.4;0;0\n\n>  <Spectrum 1H 0>\n7.36;0;0\n\n$$$$\n"
+    );
+    let sdf_path = dir.join("benzene_eval.sd");
+    fs::write(&sdf_path, sdf_text).unwrap();
+
+    let seen_tsv = dir.join("seen_eval.tsv");
+    let novel_tsv = dir.join("novel_eval.tsv");
+    for (scaf_path, out_tsv) in [(&shipped_scaf, &seen_tsv), (&empty_scaf_path, &novel_tsv)] {
+        let out = Command::new(ferric_bin())
+            .args([
+                "chem",
+                "--eval",
+                "--in",
+                sdf_path.to_str().unwrap(),
+                "--predictor",
+                "gnn",
+                "--gnn-weights",
+                shipped_gnn.to_str().unwrap(),
+                "--scaffolds-table",
+                scaf_path.to_str().unwrap(),
+                "--per-atom-out",
+                out_tsv.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "ferric chem --eval --scaffolds-table must succeed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let parse_tsv_map = |p: &PathBuf| -> std::collections::HashMap<String, (f64, f64)> {
+        let txt = fs::read_to_string(p).unwrap();
+        let mut map = std::collections::HashMap::new();
+        for line in txt.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 10 {
+                let nuc = cols[4].to_string();
+                let pred: f64 = cols[8].parse().unwrap();
+                let sd: f64 = cols[9].parse().unwrap();
+                map.insert(nuc, (pred, sd));
+            }
+        }
+        map
+    };
+    let seen_map = parse_tsv_map(&seen_tsv);
+    let novel_map = parse_tsv_map(&novel_tsv);
+    for nuc in ["13C", "1H"] {
+        let (mu_s, sd_s) = seen_map[nuc];
+        let (mu_n, sd_n) = novel_map[nuc];
+        assert!(
+            (mu_s - mu_n).abs() < 1e-6,
+            "{nuc} mu must match across scaffold tables"
+        );
+        assert!(
+            sd_n > sd_s,
+            "novel scaffold table must inflate {nuc} sd_ppm: novel={sd_n} vs seen={sd_s}"
+        );
+    }
+
+    // Info mode accepts --scaffolds-table cleanly
+    let info_out = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "--smiles",
+            "c1ccccc1",
+            "--predictor",
+            "ensemble",
+            "--scaffolds-table",
+            shipped_scaf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        info_out.status.success(),
+        "info mode --scaffolds-table failed: {}",
+        String::from_utf8_lossy(&info_out.stderr)
+    );
+
+    // Rejected combinations & fail-closed invalid/missing scaffold table checks
+    let onmr_tmp = dir.join("dummy.onmr");
+    let missing_scaf_path = dir.join("missing_scaffolds.bin");
+    let rejected_cases: Vec<Vec<&str>> = vec![
+        vec![
+            "chem",
+            "--build-hose",
+            "--in",
+            sdf_path.to_str().unwrap(),
+            "--out",
+            onmr_tmp.to_str().unwrap(),
+            "--scaffolds-table",
+            shipped_scaf.to_str().unwrap(),
+        ],
+        vec![
+            "chem",
+            "--smiles",
+            "CCO",
+            "--predictor",
+            "hose",
+            "--scaffolds-table",
+            shipped_scaf.to_str().unwrap(),
+        ],
+        vec![
+            "chem",
+            "--smiles",
+            "CCO",
+            "--predictor",
+            "additivity",
+            "--scaffolds-table",
+            shipped_scaf.to_str().unwrap(),
+        ],
+        vec![
+            "chem",
+            "--eval",
+            "--in",
+            sdf_path.to_str().unwrap(),
+            "--predictor",
+            "hose",
+            "--scaffolds-table",
+            shipped_scaf.to_str().unwrap(),
+        ],
+        vec![
+            "chem",
+            "--smiles",
+            "CCO",
+            "--scaffolds-table",
+            corrupt_scaf_path.to_str().unwrap(),
+        ],
+        vec![
+            "chem",
+            "--smiles",
+            "CCO",
+            "--scaffolds-table",
+            missing_scaf_path.to_str().unwrap(),
+        ],
+    ];
+    for args in rejected_cases {
+        let out = Command::new(ferric_bin()).args(&args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for invalid/incompatible --scaffolds-table case: {args:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

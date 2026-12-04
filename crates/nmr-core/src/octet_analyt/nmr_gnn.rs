@@ -2857,6 +2857,27 @@ impl QuantLinear {
         assert_eq!(input.len(), self.in_dim);
         assert_eq!(out.len(), self.out_dim);
         let in_dim = self.in_dim;
+        let out_dim = self.out_dim;
+        if in_dim == 0 || out_dim == 0 {
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: lengths of `weights_i8`, `scales`, `bias`, `input`, and `out` match dims.
+            unsafe {
+                neon_quant_matvec(
+                    &self.weights_i8,
+                    &self.scales,
+                    &self.bias,
+                    input,
+                    out,
+                    out_dim,
+                    in_dim,
+                );
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for (r, out_val) in out.iter_mut().enumerate() {
             let row = &self.weights_i8[r * in_dim..(r + 1) * in_dim];
             let mut acc0 = 0.0f32;
@@ -2880,13 +2901,26 @@ impl QuantLinear {
     }
 
     /// Batched `out[b, r] = W x[b, :] + bias[r]` over `batch` contiguous row vectors.
-    /// When `in_dim <= 512` and `batch >= 4`, dequantizes 4 output rows once into L1
-    /// and accumulates across 4-column SIMD tiles to minimize `i8 -> f32` conversions.
     pub fn forward_batch(&self, inputs: &[f32], batch: usize, outputs: &mut [f32]) {
+        self.forward_batch_with_scratch(inputs, batch, outputs, None);
+    }
+
+    /// Batched `out[b, r] = W x[b, :] + bias[r]` reusing an optional dequantized-weight scratch
+    /// buffer to keep input tiles hot in L1d without per-member allocations.
+    pub(crate) fn forward_batch_with_scratch(
+        &self,
+        inputs: &[f32],
+        batch: usize,
+        outputs: &mut [f32],
+        dequant_scratch: Option<&mut Vec<f32>>,
+    ) {
         let in_dim = self.in_dim;
         let out_dim = self.out_dim;
         assert_eq!(inputs.len(), batch * in_dim);
         assert_eq!(outputs.len(), batch * out_dim);
+        assert_eq!(self.weights_i8.len(), out_dim * in_dim);
+        assert_eq!(self.scales.len(), out_dim);
+        assert_eq!(self.bias.len(), out_dim);
         if batch == 0 || in_dim == 0 || out_dim == 0 {
             return;
         }
@@ -2894,6 +2928,50 @@ impl QuantLinear {
             self.forward_into(inputs, outputs);
             return;
         }
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            if let Some(w_buf) = dequant_scratch {
+                if let Some(total) = out_dim.checked_mul(in_dim) {
+                    if total <= 131_072 {
+                        w_buf.resize(total, 0.0f32);
+                        // SAFETY: bounds match `out_dim * in_dim`.
+                        unsafe {
+                            neon_dequantize_matrix_i8(
+                                &self.weights_i8,
+                                &self.scales,
+                                out_dim,
+                                in_dim,
+                                w_buf,
+                            );
+                            neon_gemm_btiled_f32(
+                                w_buf, &self.bias, inputs, batch, out_dim, in_dim, outputs,
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+            if in_dim <= 512 && batch >= 4 {
+                // SAFETY: `in_dim <= 512` fits in aligned 4-row stack panels.
+                unsafe {
+                    neon_forward_batch_panel4(
+                        &self.weights_i8,
+                        &self.scales,
+                        &self.bias,
+                        inputs,
+                        batch,
+                        out_dim,
+                        in_dim,
+                        outputs,
+                    );
+                }
+                return;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = dequant_scratch;
+
         if in_dim <= 512 && batch >= 4 {
             let mut w0_buf = [0.0f32; 512];
             let mut w1_buf = [0.0f32; 512];
@@ -3371,6 +3449,642 @@ impl QuantLinear {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn neon_dequant_row_i8(src: *const i8, scale: f32, len: usize, dst: *mut f32) {
+    use std::arch::aarch64::*;
+    let sc_vec = vdupq_n_f32(scale);
+    let mut c = 0usize;
+    while c + 16 <= len {
+        let v = vld1q_s8(src.add(c));
+        let lo16 = vmovl_s8(vget_low_s8(v));
+        let hi16 = vmovl_s8(vget_high_s8(v));
+        let q0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))), sc_vec);
+        let q1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))), sc_vec);
+        let q2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))), sc_vec);
+        let q3 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))), sc_vec);
+        vst1q_f32(dst.add(c), q0);
+        vst1q_f32(dst.add(c + 4), q1);
+        vst1q_f32(dst.add(c + 8), q2);
+        vst1q_f32(dst.add(c + 12), q3);
+        c += 16;
+    }
+    while c + 4 <= len {
+        let mut tmp = [0i8; 8];
+        std::ptr::copy_nonoverlapping(src.add(c), tmp.as_mut_ptr(), 4);
+        let v8 = vld1_s8(tmp.as_ptr());
+        let v16 = vmovl_s8(v8);
+        let v32 = vmovl_s16(vget_low_s16(v16));
+        let f = vmulq_f32(vcvtq_f32_s32(v32), sc_vec);
+        vst1q_f32(dst.add(c), f);
+        c += 4;
+    }
+    while c < len {
+        *dst.add(c) = (*src.add(c) as f32) * scale;
+        c += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn neon_dequantize_matrix_i8(
+    weights_i8: &[i8],
+    scales: &[f32],
+    out_dim: usize,
+    in_dim: usize,
+    dst: &mut [f32],
+) {
+    debug_assert_eq!(weights_i8.len(), out_dim * in_dim);
+    debug_assert_eq!(scales.len(), out_dim);
+    debug_assert_eq!(dst.len(), out_dim * in_dim);
+    let src_base = weights_i8.as_ptr();
+    let dst_base = dst.as_mut_ptr();
+    for r in 0..out_dim {
+        let off = r * in_dim;
+        neon_dequant_row_i8(
+            src_base.add(off),
+            *scales.get_unchecked(r),
+            in_dim,
+            dst_base.add(off),
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn neon_quant_matvec(
+    weights_i8: &[i8],
+    scales: &[f32],
+    bias: &[f32],
+    input: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+) {
+    use std::arch::aarch64::*;
+    let mut r = 0usize;
+    let w_ptr = weights_i8.as_ptr();
+    let x_ptr = input.as_ptr();
+    let o_ptr = out.as_mut_ptr();
+
+    while r + 4 <= out_dim {
+        let row0 = w_ptr.add(r * in_dim);
+        let row1 = w_ptr.add((r + 1) * in_dim);
+        let row2 = w_ptr.add((r + 2) * in_dim);
+        let row3 = w_ptr.add((r + 3) * in_dim);
+        let mut a0 = vdupq_n_f32(0.0);
+        let mut a1 = vdupq_n_f32(0.0);
+        let mut a2 = vdupq_n_f32(0.0);
+        let mut a3 = vdupq_n_f32(0.0);
+        let mut c = 0usize;
+        while c + 8 <= in_dim {
+            let x_lo = vld1q_f32(x_ptr.add(c));
+            let x_hi = vld1q_f32(x_ptr.add(c + 4));
+
+            let w0_16 = vmovl_s8(vld1_s8(row0.add(c)));
+            a0 = vfmaq_f32(a0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w0_16))), x_lo);
+            a0 = vfmaq_f32(a0, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w0_16))), x_hi);
+
+            let w1_16 = vmovl_s8(vld1_s8(row1.add(c)));
+            a1 = vfmaq_f32(a1, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w1_16))), x_lo);
+            a1 = vfmaq_f32(a1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w1_16))), x_hi);
+
+            let w2_16 = vmovl_s8(vld1_s8(row2.add(c)));
+            a2 = vfmaq_f32(a2, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w2_16))), x_lo);
+            a2 = vfmaq_f32(a2, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w2_16))), x_hi);
+
+            let w3_16 = vmovl_s8(vld1_s8(row3.add(c)));
+            a3 = vfmaq_f32(a3, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w3_16))), x_lo);
+            a3 = vfmaq_f32(a3, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w3_16))), x_hi);
+            c += 8;
+        }
+        let mut t0 = 0.0f32;
+        let mut t1 = 0.0f32;
+        let mut t2 = 0.0f32;
+        let mut t3 = 0.0f32;
+        while c < in_dim {
+            let xv = *x_ptr.add(c);
+            t0 += (*row0.add(c) as f32) * xv;
+            t1 += (*row1.add(c) as f32) * xv;
+            t2 += (*row2.add(c) as f32) * xv;
+            t3 += (*row3.add(c) as f32) * xv;
+            c += 1;
+        }
+        let p01 = vpaddq_f32(a0, a1);
+        let p23 = vpaddq_f32(a2, a3);
+        let sum4 = vpaddq_f32(p01, p23);
+        let tail_arr = [t0, t1, t2, t3];
+        let tail4 = vld1q_f32(tail_arr.as_ptr());
+        let sc4 = vld1q_f32(scales.as_ptr().add(r));
+        let b4 = vld1q_f32(bias.as_ptr().add(r));
+        let res = vfmaq_f32(b4, vaddq_f32(sum4, tail4), sc4);
+        vst1q_f32(o_ptr.add(r), res);
+        r += 4;
+    }
+    while r < out_dim {
+        let row = w_ptr.add(r * in_dim);
+        let mut a = vdupq_n_f32(0.0);
+        let mut c = 0usize;
+        while c + 8 <= in_dim {
+            let x_lo = vld1q_f32(x_ptr.add(c));
+            let x_hi = vld1q_f32(x_ptr.add(c + 4));
+            let w16 = vmovl_s8(vld1_s8(row.add(c)));
+            a = vfmaq_f32(a, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w16))), x_lo);
+            a = vfmaq_f32(a, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w16))), x_hi);
+            c += 8;
+        }
+        let mut t = vaddvq_f32(a);
+        while c < in_dim {
+            t += (*row.add(c) as f32) * *x_ptr.add(c);
+            c += 1;
+        }
+        *o_ptr.add(r) = t * *scales.get_unchecked(r) + *bias.get_unchecked(r);
+        r += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn neon_gemm_4x4_f32(
+    w0: *const f32,
+    w1: *const f32,
+    w2: *const f32,
+    w3: *const f32,
+    bias4: std::arch::aarch64::float32x4_t,
+    inputs: *const f32,
+    outputs: *mut f32,
+    b_start: usize,
+    b_end: usize,
+    r: usize,
+    out_dim: usize,
+    in_dim: usize,
+) {
+    use std::arch::aarch64::*;
+    let mut b = b_start;
+    while b + 4 <= b_end {
+        let x0 = inputs.add(b * in_dim);
+        let x1 = x0.add(in_dim);
+        let x2 = x1.add(in_dim);
+        let x3 = x2.add(in_dim);
+
+        let mut a00 = vdupq_n_f32(0.0);
+        let mut a01 = vdupq_n_f32(0.0);
+        let mut a02 = vdupq_n_f32(0.0);
+        let mut a03 = vdupq_n_f32(0.0);
+        let mut a10 = vdupq_n_f32(0.0);
+        let mut a11 = vdupq_n_f32(0.0);
+        let mut a12 = vdupq_n_f32(0.0);
+        let mut a13 = vdupq_n_f32(0.0);
+        let mut a20 = vdupq_n_f32(0.0);
+        let mut a21 = vdupq_n_f32(0.0);
+        let mut a22 = vdupq_n_f32(0.0);
+        let mut a23 = vdupq_n_f32(0.0);
+        let mut a30 = vdupq_n_f32(0.0);
+        let mut a31 = vdupq_n_f32(0.0);
+        let mut a32 = vdupq_n_f32(0.0);
+        let mut a33 = vdupq_n_f32(0.0);
+
+        let mut c = 0usize;
+        while c + 8 <= in_dim {
+            let vw0a = vld1q_f32(w0.add(c));
+            let vw1a = vld1q_f32(w1.add(c));
+            let vw2a = vld1q_f32(w2.add(c));
+            let vw3a = vld1q_f32(w3.add(c));
+            let vx0a = vld1q_f32(x0.add(c));
+            let vx1a = vld1q_f32(x1.add(c));
+            let vx2a = vld1q_f32(x2.add(c));
+            let vx3a = vld1q_f32(x3.add(c));
+
+            a00 = vfmaq_f32(a00, vw0a, vx0a);
+            a01 = vfmaq_f32(a01, vw0a, vx1a);
+            a02 = vfmaq_f32(a02, vw0a, vx2a);
+            a03 = vfmaq_f32(a03, vw0a, vx3a);
+            a10 = vfmaq_f32(a10, vw1a, vx0a);
+            a11 = vfmaq_f32(a11, vw1a, vx1a);
+            a12 = vfmaq_f32(a12, vw1a, vx2a);
+            a13 = vfmaq_f32(a13, vw1a, vx3a);
+            a20 = vfmaq_f32(a20, vw2a, vx0a);
+            a21 = vfmaq_f32(a21, vw2a, vx1a);
+            a22 = vfmaq_f32(a22, vw2a, vx2a);
+            a23 = vfmaq_f32(a23, vw2a, vx3a);
+            a30 = vfmaq_f32(a30, vw3a, vx0a);
+            a31 = vfmaq_f32(a31, vw3a, vx1a);
+            a32 = vfmaq_f32(a32, vw3a, vx2a);
+            a33 = vfmaq_f32(a33, vw3a, vx3a);
+
+            let vw0b = vld1q_f32(w0.add(c + 4));
+            let vw1b = vld1q_f32(w1.add(c + 4));
+            let vw2b = vld1q_f32(w2.add(c + 4));
+            let vw3b = vld1q_f32(w3.add(c + 4));
+            let vx0b = vld1q_f32(x0.add(c + 4));
+            let vx1b = vld1q_f32(x1.add(c + 4));
+            let vx2b = vld1q_f32(x2.add(c + 4));
+            let vx3b = vld1q_f32(x3.add(c + 4));
+
+            a00 = vfmaq_f32(a00, vw0b, vx0b);
+            a01 = vfmaq_f32(a01, vw0b, vx1b);
+            a02 = vfmaq_f32(a02, vw0b, vx2b);
+            a03 = vfmaq_f32(a03, vw0b, vx3b);
+            a10 = vfmaq_f32(a10, vw1b, vx0b);
+            a11 = vfmaq_f32(a11, vw1b, vx1b);
+            a12 = vfmaq_f32(a12, vw1b, vx2b);
+            a13 = vfmaq_f32(a13, vw1b, vx3b);
+            a20 = vfmaq_f32(a20, vw2b, vx0b);
+            a21 = vfmaq_f32(a21, vw2b, vx1b);
+            a22 = vfmaq_f32(a22, vw2b, vx2b);
+            a23 = vfmaq_f32(a23, vw2b, vx3b);
+            a30 = vfmaq_f32(a30, vw3b, vx0b);
+            a31 = vfmaq_f32(a31, vw3b, vx1b);
+            a32 = vfmaq_f32(a32, vw3b, vx2b);
+            a33 = vfmaq_f32(a33, vw3b, vx3b);
+            c += 8;
+        }
+        while c + 4 <= in_dim {
+            let vw0a = vld1q_f32(w0.add(c));
+            let vw1a = vld1q_f32(w1.add(c));
+            let vw2a = vld1q_f32(w2.add(c));
+            let vw3a = vld1q_f32(w3.add(c));
+            let vx0a = vld1q_f32(x0.add(c));
+            let vx1a = vld1q_f32(x1.add(c));
+            let vx2a = vld1q_f32(x2.add(c));
+            let vx3a = vld1q_f32(x3.add(c));
+            a00 = vfmaq_f32(a00, vw0a, vx0a);
+            a01 = vfmaq_f32(a01, vw0a, vx1a);
+            a02 = vfmaq_f32(a02, vw0a, vx2a);
+            a03 = vfmaq_f32(a03, vw0a, vx3a);
+            a10 = vfmaq_f32(a10, vw1a, vx0a);
+            a11 = vfmaq_f32(a11, vw1a, vx1a);
+            a12 = vfmaq_f32(a12, vw1a, vx2a);
+            a13 = vfmaq_f32(a13, vw1a, vx3a);
+            a20 = vfmaq_f32(a20, vw2a, vx0a);
+            a21 = vfmaq_f32(a21, vw2a, vx1a);
+            a22 = vfmaq_f32(a22, vw2a, vx2a);
+            a23 = vfmaq_f32(a23, vw2a, vx3a);
+            a30 = vfmaq_f32(a30, vw3a, vx0a);
+            a31 = vfmaq_f32(a31, vw3a, vx1a);
+            a32 = vfmaq_f32(a32, vw3a, vx2a);
+            a33 = vfmaq_f32(a33, vw3a, vx3a);
+            c += 4;
+        }
+        let mut s0 = vpaddq_f32(vpaddq_f32(a00, a10), vpaddq_f32(a20, a30));
+        let mut s1 = vpaddq_f32(vpaddq_f32(a01, a11), vpaddq_f32(a21, a31));
+        let mut s2 = vpaddq_f32(vpaddq_f32(a02, a12), vpaddq_f32(a22, a32));
+        let mut s3 = vpaddq_f32(vpaddq_f32(a03, a13), vpaddq_f32(a23, a33));
+        while c < in_dim {
+            let w_arr = [*w0.add(c), *w1.add(c), *w2.add(c), *w3.add(c)];
+            let vw = vld1q_f32(w_arr.as_ptr());
+            s0 = vfmaq_f32(s0, vw, vdupq_n_f32(*x0.add(c)));
+            s1 = vfmaq_f32(s1, vw, vdupq_n_f32(*x1.add(c)));
+            s2 = vfmaq_f32(s2, vw, vdupq_n_f32(*x2.add(c)));
+            s3 = vfmaq_f32(s3, vw, vdupq_n_f32(*x3.add(c)));
+            c += 1;
+        }
+        vst1q_f32(outputs.add(b * out_dim + r), vaddq_f32(s0, bias4));
+        vst1q_f32(outputs.add((b + 1) * out_dim + r), vaddq_f32(s1, bias4));
+        vst1q_f32(outputs.add((b + 2) * out_dim + r), vaddq_f32(s2, bias4));
+        vst1q_f32(outputs.add((b + 3) * out_dim + r), vaddq_f32(s3, bias4));
+        b += 4;
+    }
+    while b + 2 <= b_end {
+        let x0 = inputs.add(b * in_dim);
+        let x1 = x0.add(in_dim);
+        let mut a00 = vdupq_n_f32(0.0);
+        let mut a01 = vdupq_n_f32(0.0);
+        let mut a10 = vdupq_n_f32(0.0);
+        let mut a11 = vdupq_n_f32(0.0);
+        let mut a20 = vdupq_n_f32(0.0);
+        let mut a21 = vdupq_n_f32(0.0);
+        let mut a30 = vdupq_n_f32(0.0);
+        let mut a31 = vdupq_n_f32(0.0);
+        let mut c = 0usize;
+        while c + 4 <= in_dim {
+            let vw0 = vld1q_f32(w0.add(c));
+            let vw1 = vld1q_f32(w1.add(c));
+            let vw2 = vld1q_f32(w2.add(c));
+            let vw3 = vld1q_f32(w3.add(c));
+            let vx0 = vld1q_f32(x0.add(c));
+            let vx1 = vld1q_f32(x1.add(c));
+            a00 = vfmaq_f32(a00, vw0, vx0);
+            a01 = vfmaq_f32(a01, vw0, vx1);
+            a10 = vfmaq_f32(a10, vw1, vx0);
+            a11 = vfmaq_f32(a11, vw1, vx1);
+            a20 = vfmaq_f32(a20, vw2, vx0);
+            a21 = vfmaq_f32(a21, vw2, vx1);
+            a30 = vfmaq_f32(a30, vw3, vx0);
+            a31 = vfmaq_f32(a31, vw3, vx1);
+            c += 4;
+        }
+        let mut s0 = vpaddq_f32(vpaddq_f32(a00, a10), vpaddq_f32(a20, a30));
+        let mut s1 = vpaddq_f32(vpaddq_f32(a01, a11), vpaddq_f32(a21, a31));
+        while c < in_dim {
+            let w_arr = [*w0.add(c), *w1.add(c), *w2.add(c), *w3.add(c)];
+            let vw = vld1q_f32(w_arr.as_ptr());
+            s0 = vfmaq_f32(s0, vw, vdupq_n_f32(*x0.add(c)));
+            s1 = vfmaq_f32(s1, vw, vdupq_n_f32(*x1.add(c)));
+            c += 1;
+        }
+        vst1q_f32(outputs.add(b * out_dim + r), vaddq_f32(s0, bias4));
+        vst1q_f32(outputs.add((b + 1) * out_dim + r), vaddq_f32(s1, bias4));
+        b += 2;
+    }
+    while b < b_end {
+        let x0 = inputs.add(b * in_dim);
+        let mut a0 = vdupq_n_f32(0.0);
+        let mut a1 = vdupq_n_f32(0.0);
+        let mut a2 = vdupq_n_f32(0.0);
+        let mut a3 = vdupq_n_f32(0.0);
+        let mut c = 0usize;
+        while c + 4 <= in_dim {
+            let vx = vld1q_f32(x0.add(c));
+            a0 = vfmaq_f32(a0, vld1q_f32(w0.add(c)), vx);
+            a1 = vfmaq_f32(a1, vld1q_f32(w1.add(c)), vx);
+            a2 = vfmaq_f32(a2, vld1q_f32(w2.add(c)), vx);
+            a3 = vfmaq_f32(a3, vld1q_f32(w3.add(c)), vx);
+            c += 4;
+        }
+        let mut s0 = vpaddq_f32(vpaddq_f32(a0, a1), vpaddq_f32(a2, a3));
+        while c < in_dim {
+            let w_arr = [*w0.add(c), *w1.add(c), *w2.add(c), *w3.add(c)];
+            let vw = vld1q_f32(w_arr.as_ptr());
+            s0 = vfmaq_f32(s0, vw, vdupq_n_f32(*x0.add(c)));
+            c += 1;
+        }
+        vst1q_f32(outputs.add(b * out_dim + r), vaddq_f32(s0, bias4));
+        b += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn neon_gemm_tail_rows_f32(
+    w_base: *const f32,
+    bias: &[f32],
+    inputs: *const f32,
+    outputs: *mut f32,
+    b_start: usize,
+    b_end: usize,
+    r_start: usize,
+    out_dim: usize,
+    in_dim: usize,
+) {
+    use std::arch::aarch64::*;
+    let mut r = r_start;
+    while r + 2 <= out_dim {
+        let w0 = w_base.add(r * in_dim);
+        let w1 = w_base.add((r + 1) * in_dim);
+        let b0 = *bias.get_unchecked(r);
+        let b1 = *bias.get_unchecked(r + 1);
+        let mut b = b_start;
+        while b + 4 <= b_end {
+            let x0 = inputs.add(b * in_dim);
+            let x1 = x0.add(in_dim);
+            let x2 = x1.add(in_dim);
+            let x3 = x2.add(in_dim);
+            let mut a00 = vdupq_n_f32(0.0);
+            let mut a01 = vdupq_n_f32(0.0);
+            let mut a02 = vdupq_n_f32(0.0);
+            let mut a03 = vdupq_n_f32(0.0);
+            let mut a10 = vdupq_n_f32(0.0);
+            let mut a11 = vdupq_n_f32(0.0);
+            let mut a12 = vdupq_n_f32(0.0);
+            let mut a13 = vdupq_n_f32(0.0);
+            let mut c = 0usize;
+            while c + 4 <= in_dim {
+                let vw0 = vld1q_f32(w0.add(c));
+                let vw1 = vld1q_f32(w1.add(c));
+                let vx0 = vld1q_f32(x0.add(c));
+                let vx1 = vld1q_f32(x1.add(c));
+                let vx2 = vld1q_f32(x2.add(c));
+                let vx3 = vld1q_f32(x3.add(c));
+                a00 = vfmaq_f32(a00, vw0, vx0);
+                a01 = vfmaq_f32(a01, vw0, vx1);
+                a02 = vfmaq_f32(a02, vw0, vx2);
+                a03 = vfmaq_f32(a03, vw0, vx3);
+                a10 = vfmaq_f32(a10, vw1, vx0);
+                a11 = vfmaq_f32(a11, vw1, vx1);
+                a12 = vfmaq_f32(a12, vw1, vx2);
+                a13 = vfmaq_f32(a13, vw1, vx3);
+                c += 4;
+            }
+            let p0 = vpaddq_f32(a00, a10);
+            let p1 = vpaddq_f32(a01, a11);
+            let p2 = vpaddq_f32(a02, a12);
+            let p3 = vpaddq_f32(a03, a13);
+            let mut t00 = vgetq_lane_f32(p0, 0) + vgetq_lane_f32(p0, 1);
+            let mut t10 = vgetq_lane_f32(p0, 2) + vgetq_lane_f32(p0, 3);
+            let mut t01 = vgetq_lane_f32(p1, 0) + vgetq_lane_f32(p1, 1);
+            let mut t11 = vgetq_lane_f32(p1, 2) + vgetq_lane_f32(p1, 3);
+            let mut t02 = vgetq_lane_f32(p2, 0) + vgetq_lane_f32(p2, 1);
+            let mut t12 = vgetq_lane_f32(p2, 2) + vgetq_lane_f32(p2, 3);
+            let mut t03 = vgetq_lane_f32(p3, 0) + vgetq_lane_f32(p3, 1);
+            let mut t13 = vgetq_lane_f32(p3, 2) + vgetq_lane_f32(p3, 3);
+            while c < in_dim {
+                let rw0 = *w0.add(c);
+                let rw1 = *w1.add(c);
+                let fx0 = *x0.add(c);
+                let fx1 = *x1.add(c);
+                let fx2 = *x2.add(c);
+                let fx3 = *x3.add(c);
+                t00 += rw0 * fx0;
+                t10 += rw1 * fx0;
+                t01 += rw0 * fx1;
+                t11 += rw1 * fx1;
+                t02 += rw0 * fx2;
+                t12 += rw1 * fx2;
+                t03 += rw0 * fx3;
+                t13 += rw1 * fx3;
+                c += 1;
+            }
+            *outputs.add(b * out_dim + r) = t00 + b0;
+            *outputs.add(b * out_dim + r + 1) = t10 + b1;
+            *outputs.add((b + 1) * out_dim + r) = t01 + b0;
+            *outputs.add((b + 1) * out_dim + r + 1) = t11 + b1;
+            *outputs.add((b + 2) * out_dim + r) = t02 + b0;
+            *outputs.add((b + 2) * out_dim + r + 1) = t12 + b1;
+            *outputs.add((b + 3) * out_dim + r) = t03 + b0;
+            *outputs.add((b + 3) * out_dim + r + 1) = t13 + b1;
+            b += 4;
+        }
+        while b < b_end {
+            let x0 = inputs.add(b * in_dim);
+            let mut a0 = vdupq_n_f32(0.0);
+            let mut a1 = vdupq_n_f32(0.0);
+            let mut c = 0usize;
+            while c + 4 <= in_dim {
+                let vx = vld1q_f32(x0.add(c));
+                a0 = vfmaq_f32(a0, vld1q_f32(w0.add(c)), vx);
+                a1 = vfmaq_f32(a1, vld1q_f32(w1.add(c)), vx);
+                c += 4;
+            }
+            let mut s0 = vaddvq_f32(a0);
+            let mut s1 = vaddvq_f32(a1);
+            while c < in_dim {
+                let xv = *x0.add(c);
+                s0 += *w0.add(c) * xv;
+                s1 += *w1.add(c) * xv;
+                c += 1;
+            }
+            *outputs.add(b * out_dim + r) = s0 + b0;
+            *outputs.add(b * out_dim + r + 1) = s1 + b1;
+            b += 1;
+        }
+        r += 2;
+    }
+    while r < out_dim {
+        let w0 = w_base.add(r * in_dim);
+        let bi = *bias.get_unchecked(r);
+        for b in b_start..b_end {
+            let x0 = inputs.add(b * in_dim);
+            let mut a = vdupq_n_f32(0.0);
+            let mut c = 0usize;
+            while c + 4 <= in_dim {
+                a = vfmaq_f32(a, vld1q_f32(w0.add(c)), vld1q_f32(x0.add(c)));
+                c += 4;
+            }
+            let mut s = vaddvq_f32(a);
+            while c < in_dim {
+                s += *w0.add(c) * *x0.add(c);
+                c += 1;
+            }
+            *outputs.add(b * out_dim + r) = s + bi;
+        }
+        r += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn neon_gemm_btiled_f32(
+    w_dequant: &[f32],
+    bias: &[f32],
+    inputs: &[f32],
+    batch: usize,
+    out_dim: usize,
+    in_dim: usize,
+    outputs: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+    let b_tile = if in_dim <= 192 { 64 } else { 32 };
+    let w_ptr = w_dequant.as_ptr();
+    let in_ptr = inputs.as_ptr();
+    let out_ptr = outputs.as_mut_ptr();
+    let bias_ptr = bias.as_ptr();
+
+    let mut b0 = 0usize;
+    while b0 < batch {
+        let b1 = (b0 + b_tile).min(batch);
+        let mut r = 0usize;
+        while r + 4 <= out_dim {
+            let w0 = w_ptr.add(r * in_dim);
+            let w1 = w_ptr.add((r + 1) * in_dim);
+            let w2 = w_ptr.add((r + 2) * in_dim);
+            let w3 = w_ptr.add((r + 3) * in_dim);
+            let bias4 = vld1q_f32(bias_ptr.add(r));
+            neon_gemm_4x4_f32(
+                w0, w1, w2, w3, bias4, in_ptr, out_ptr, b0, b1, r, out_dim, in_dim,
+            );
+            r += 4;
+        }
+        if r < out_dim {
+            neon_gemm_tail_rows_f32(w_ptr, bias, in_ptr, out_ptr, b0, b1, r, out_dim, in_dim);
+        }
+        b0 = b1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn neon_forward_batch_panel4(
+    weights_i8: &[i8],
+    scales: &[f32],
+    bias: &[f32],
+    inputs: &[f32],
+    batch: usize,
+    out_dim: usize,
+    in_dim: usize,
+    outputs: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+    #[repr(align(16))]
+    struct AlignedPanel([f32; 512]);
+    let mut w0_buf = AlignedPanel([0.0f32; 512]);
+    let mut w1_buf = AlignedPanel([0.0f32; 512]);
+    let mut w2_buf = AlignedPanel([0.0f32; 512]);
+    let mut w3_buf = AlignedPanel([0.0f32; 512]);
+
+    let src_ptr = weights_i8.as_ptr();
+    let in_ptr = inputs.as_ptr();
+    let out_ptr = outputs.as_mut_ptr();
+    let mut r = 0usize;
+    while r + 4 <= out_dim {
+        neon_dequant_row_i8(
+            src_ptr.add(r * in_dim),
+            *scales.get_unchecked(r),
+            in_dim,
+            w0_buf.0.as_mut_ptr(),
+        );
+        neon_dequant_row_i8(
+            src_ptr.add((r + 1) * in_dim),
+            *scales.get_unchecked(r + 1),
+            in_dim,
+            w1_buf.0.as_mut_ptr(),
+        );
+        neon_dequant_row_i8(
+            src_ptr.add((r + 2) * in_dim),
+            *scales.get_unchecked(r + 2),
+            in_dim,
+            w2_buf.0.as_mut_ptr(),
+        );
+        neon_dequant_row_i8(
+            src_ptr.add((r + 3) * in_dim),
+            *scales.get_unchecked(r + 3),
+            in_dim,
+            w3_buf.0.as_mut_ptr(),
+        );
+        let bias4 = vld1q_f32(bias.as_ptr().add(r));
+        neon_gemm_4x4_f32(
+            w0_buf.0.as_ptr(),
+            w1_buf.0.as_ptr(),
+            w2_buf.0.as_ptr(),
+            w3_buf.0.as_ptr(),
+            bias4,
+            in_ptr,
+            out_ptr,
+            0,
+            batch,
+            r,
+            out_dim,
+            in_dim,
+        );
+        r += 4;
+    }
+    while r < out_dim {
+        neon_dequant_row_i8(
+            src_ptr.add(r * in_dim),
+            *scales.get_unchecked(r),
+            in_dim,
+            w0_buf.0.as_mut_ptr(),
+        );
+        let bi = *bias.get_unchecked(r);
+        let w0 = w0_buf.0.as_ptr();
+        for b in 0..batch {
+            let x0 = in_ptr.add(b * in_dim);
+            let mut a = vdupq_n_f32(0.0);
+            let mut c = 0usize;
+            while c + 4 <= in_dim {
+                a = vfmaq_f32(a, vld1q_f32(w0.add(c)), vld1q_f32(x0.add(c)));
+                c += 4;
+            }
+            let mut s = vaddvq_f32(a);
+            while c < in_dim {
+                s += *w0.add(c) * *x0.add(c);
+                c += 1;
+            }
+            *out_ptr.add(b * out_dim + r) = s + bi;
+        }
+        r += 1;
+    }
+}
+
 /// Affine LayerNorm parameters (`eps = 1e-5` population variance matching `torch.nn.LayerNorm`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayerNormParams {
@@ -3409,43 +4123,321 @@ impl LayerNormParams {
         Ok(())
     }
 
-    pub fn forward_inplace(&self, x: &mut [f32]) {
-        debug_assert_eq!(x.len(), self.dim);
-        let n = self.dim as f32;
-        let mut s = [0.0f32; 4];
-        let mut xc = x.chunks_exact(4);
-        for c in xc.by_ref() {
-            s[0] += c[0];
-            s[1] += c[1];
-            s[2] += c[2];
-            s[3] += c[3];
+    #[inline]
+    fn compute_mean_and_inv_std(&self, x: &[f32]) -> (f32, f32) {
+        let dim = self.dim;
+        let n = dim as f32;
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `x.len() == dim`.
+        unsafe {
+            use std::arch::aarch64::*;
+            let xp = x.as_ptr();
+            let mut s = vdupq_n_f32(0.0);
+            let mut c = 0usize;
+            while c + 4 <= dim {
+                s = vaddq_f32(s, vld1q_f32(xp.add(c)));
+                c += 4;
+            }
+            let mut sum = vaddvq_f32(s);
+            while c < dim {
+                sum += *xp.add(c);
+                c += 1;
+            }
+            let mean = sum / n;
+            let vmean = vdupq_n_f32(mean);
+            let mut vv = vdupq_n_f32(0.0);
+            c = 0;
+            while c + 4 <= dim {
+                let d = vsubq_f32(vld1q_f32(xp.add(c)), vmean);
+                vv = vfmaq_f32(vv, d, d);
+                c += 4;
+            }
+            let mut vsum = vaddvq_f32(vv);
+            while c < dim {
+                let d = *xp.add(c) - mean;
+                vsum += d * d;
+                c += 1;
+            }
+            let inv_std = 1.0f32 / (vsum / n + LAYER_NORM_EPS).sqrt();
+            return (mean, inv_std);
         }
-        let mut sum = s[0] + s[1] + s[2] + s[3];
-        for &v in xc.remainder() {
-            sum += v;
-        }
-        let mean = sum / n;
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut s = [0.0f32; 4];
+            let mut xc = x.chunks_exact(4);
+            for c in xc.by_ref() {
+                s[0] += c[0];
+                s[1] += c[1];
+                s[2] += c[2];
+                s[3] += c[3];
+            }
+            let mut sum = s[0] + s[1] + s[2] + s[3];
+            for &v in xc.remainder() {
+                sum += v;
+            }
+            let mean = sum / n;
 
-        let mut v4 = [0.0f32; 4];
-        let mut vc = x.chunks_exact(4);
-        for c in vc.by_ref() {
-            let d0 = c[0] - mean;
-            let d1 = c[1] - mean;
-            let d2 = c[2] - mean;
-            let d3 = c[3] - mean;
-            v4[0] += d0 * d0;
-            v4[1] += d1 * d1;
-            v4[2] += d2 * d2;
-            v4[3] += d3 * d3;
+            let mut v4 = [0.0f32; 4];
+            let mut vc = x.chunks_exact(4);
+            for c in vc.by_ref() {
+                let d0 = c[0] - mean;
+                let d1 = c[1] - mean;
+                let d2 = c[2] - mean;
+                let d3 = c[3] - mean;
+                v4[0] += d0 * d0;
+                v4[1] += d1 * d1;
+                v4[2] += d2 * d2;
+                v4[3] += d3 * d3;
+            }
+            let mut vsum = v4[0] + v4[1] + v4[2] + v4[3];
+            for &v in vc.remainder() {
+                let d = v - mean;
+                vsum += d * d;
+            }
+            let inv_std = 1.0f32 / (vsum / n + LAYER_NORM_EPS).sqrt();
+            (mean, inv_std)
         }
-        let mut vsum = v4[0] + v4[1] + v4[2] + v4[3];
-        for &v in vc.remainder() {
-            let d = v - mean;
-            vsum += d * d;
+    }
+
+    pub fn forward_inplace(&self, x: &mut [f32]) {
+        assert_eq!(x.len(), self.dim);
+        assert_eq!(self.gamma.len(), self.dim);
+        assert_eq!(self.beta.len(), self.dim);
+        if self.dim == 0 {
+            return;
         }
-        let inv_std = 1.0f32 / (vsum / n + LAYER_NORM_EPS).sqrt();
+        let (mean, inv_std) = self.compute_mean_and_inv_std(x);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: lengths checked above.
+            unsafe {
+                use std::arch::aarch64::*;
+                let dim = self.dim;
+                let xp = x.as_mut_ptr();
+                let gp = self.gamma.as_ptr();
+                let bp = self.beta.as_ptr();
+                let vmean = vdupq_n_f32(mean);
+                let vinv = vdupq_n_f32(inv_std);
+                let mut c = 0usize;
+                while c + 4 <= dim {
+                    let xv = vld1q_f32(xp.add(c));
+                    let norm = vmulq_f32(vsubq_f32(xv, vmean), vinv);
+                    let res = vfmaq_f32(vld1q_f32(bp.add(c)), norm, vld1q_f32(gp.add(c)));
+                    vst1q_f32(xp.add(c), res);
+                    c += 4;
+                }
+                while c < dim {
+                    *xp.add(c) = (*xp.add(c) - mean) * inv_std * *gp.add(c) + *bp.add(c);
+                    c += 1;
+                }
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for ((xv, &g), &b) in x.iter_mut().zip(self.gamma.iter()).zip(self.beta.iter()) {
             *xv = (*xv - mean) * inv_std * g + b;
+        }
+    }
+
+    /// Apply affine LayerNorm immediately followed by SiLU (`x = silu(LN(x))`).
+    pub(crate) fn forward_inplace_silu(&self, x: &mut [f32]) {
+        assert_eq!(x.len(), self.dim);
+        assert_eq!(self.gamma.len(), self.dim);
+        assert_eq!(self.beta.len(), self.dim);
+        if self.dim == 0 {
+            return;
+        }
+        let (mean, inv_std) = self.compute_mean_and_inv_std(x);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: lengths checked above.
+            unsafe {
+                use std::arch::aarch64::*;
+                let dim = self.dim;
+                let xp = x.as_mut_ptr();
+                let gp = self.gamma.as_ptr();
+                let bp = self.beta.as_ptr();
+                let vmean = vdupq_n_f32(mean);
+                let vinv = vdupq_n_f32(inv_std);
+                let ones = vdupq_n_f32(1.0);
+                let mut c = 0usize;
+                while c + 4 <= dim {
+                    let xv = vld1q_f32(xp.add(c));
+                    let norm = vmulq_f32(vsubq_f32(xv, vmean), vinv);
+                    let y = vfmaq_f32(vld1q_f32(bp.add(c)), norm, vld1q_f32(gp.add(c)));
+                    let ex = fast_exp_f32x4(vnegq_f32(y));
+                    let s = vdivq_f32(y, vaddq_f32(ones, ex));
+                    vst1q_f32(xp.add(c), s);
+                    c += 4;
+                }
+                while c < dim {
+                    let y = (*xp.add(c) - mean) * inv_std * *gp.add(c) + *bp.add(c);
+                    *xp.add(c) = silu(y);
+                    c += 1;
+                }
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for ((xv, &g), &b) in x.iter_mut().zip(self.gamma.iter()).zip(self.beta.iter()) {
+            let y = (*xv - mean) * inv_std * g + b;
+            *xv = silu(y);
+        }
+    }
+
+    /// Apply affine LayerNorm + SiLU onto `ee` and add into residual `dst` (`dst += silu(LN(ee))`).
+    pub(crate) fn forward_add_silu(&self, ee: &[f32], dst: &mut [f32]) {
+        assert_eq!(ee.len(), self.dim);
+        assert_eq!(dst.len(), self.dim);
+        assert_eq!(self.gamma.len(), self.dim);
+        assert_eq!(self.beta.len(), self.dim);
+        if self.dim == 0 {
+            return;
+        }
+        let (mean, inv_std) = self.compute_mean_and_inv_std(ee);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: lengths checked above.
+            unsafe {
+                use std::arch::aarch64::*;
+                let dim = self.dim;
+                let ep = ee.as_ptr();
+                let dp = dst.as_mut_ptr();
+                let gp = self.gamma.as_ptr();
+                let bp = self.beta.as_ptr();
+                let vmean = vdupq_n_f32(mean);
+                let vinv = vdupq_n_f32(inv_std);
+                let ones = vdupq_n_f32(1.0);
+                let mut c = 0usize;
+                while c + 4 <= dim {
+                    let xv = vld1q_f32(ep.add(c));
+                    let norm = vmulq_f32(vsubq_f32(xv, vmean), vinv);
+                    let y = vfmaq_f32(vld1q_f32(bp.add(c)), norm, vld1q_f32(gp.add(c)));
+                    let ex = fast_exp_f32x4(vnegq_f32(y));
+                    let s = vdivq_f32(y, vaddq_f32(ones, ex));
+                    vst1q_f32(dp.add(c), vaddq_f32(vld1q_f32(dp.add(c)), s));
+                    c += 4;
+                }
+                while c < dim {
+                    let y = (*ep.add(c) - mean) * inv_std * *gp.add(c) + *bp.add(c);
+                    *dp.add(c) += silu(y);
+                    c += 1;
+                }
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for (((&ev, dv), &g), &b) in ee
+            .iter()
+            .zip(dst.iter_mut())
+            .zip(self.gamma.iter())
+            .zip(self.beta.iter())
+        {
+            let y = (ev - mean) * inv_std * g + b;
+            *dv += silu(y);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn fast_exp_f32x4(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    let xc = vmaxq_f32(vminq_f32(x, vdupq_n_f32(87.0)), vdupq_n_f32(-87.0));
+    let kf = vrndaq_f32(vmulq_f32(xc, vdupq_n_f32(std::f32::consts::LOG2_E)));
+    let k = vcvtq_s32_f32(kf);
+    let r = vfmsq_f32(
+        vfmsq_f32(xc, kf, vdupq_n_f32(0.693_145_75_f32)),
+        kf,
+        vdupq_n_f32(1.428_606_8e-6_f32),
+    );
+    let mut p = vfmaq_f32(
+        vdupq_n_f32(0.041_666_668_f32),
+        r,
+        vdupq_n_f32(0.008_333_334_f32),
+    );
+    p = vfmaq_f32(vdupq_n_f32(0.166_666_67_f32), r, p);
+    p = vfmaq_f32(vdupq_n_f32(0.5_f32), r, p);
+    p = vfmaq_f32(vdupq_n_f32(1.0_f32), r, p);
+    p = vfmaq_f32(vdupq_n_f32(1.0_f32), r, p);
+    let scale = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(k, vdupq_n_s32(127))));
+    vmulq_f32(p, scale)
+}
+
+#[inline]
+fn accumulate_gated_edge_messages_f64(
+    h_src: &[f32],
+    gate_row: &[f32],
+    me_row: &[f32],
+    agg_dst: &mut [f64],
+) {
+    let d = agg_dst.len();
+    assert_eq!(h_src.len(), d);
+    assert_eq!(gate_row.len(), d);
+    assert_eq!(me_row.len(), d);
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: lengths checked equal to `d` above.
+        unsafe {
+            use std::arch::aarch64::*;
+            let hp = h_src.as_ptr();
+            let gp = gate_row.as_ptr();
+            let mp = me_row.as_ptr();
+            let ap = agg_dst.as_mut_ptr();
+            let ones = vdupq_n_f32(1.0);
+            let mut k = 0usize;
+            while k + 4 <= d {
+                let x = vaddq_f32(vld1q_f32(hp.add(k)), vld1q_f32(mp.add(k)));
+                let g = vld1q_f32(gp.add(k));
+                let eg = vaddq_f32(ones, fast_exp_f32x4(vnegq_f32(g)));
+                let ex = vaddq_f32(ones, fast_exp_f32x4(vnegq_f32(x)));
+                let msg = vdivq_f32(x, vmulq_f32(eg, ex));
+                let lo = vcvt_f64_f32(vget_low_f32(msg));
+                let hi = vcvt_f64_f32(vget_high_f32(msg));
+                vst1q_f64(ap.add(k), vaddq_f64(vld1q_f64(ap.add(k)), lo));
+                vst1q_f64(ap.add(k + 2), vaddq_f64(vld1q_f64(ap.add(k + 2)), hi));
+                k += 4;
+            }
+            while k < d {
+                let x = *hp.add(k) + *mp.add(k);
+                let g = *gp.add(k);
+                *ap.add(k) +=
+                    (x / ((1.0f32 + fast_exp_f32(-g)) * (1.0f32 + fast_exp_f32(-x)))) as f64;
+                k += 1;
+            }
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut ac = agg_dst.chunks_exact_mut(4);
+        let mut gc = gate_row.chunks_exact(4);
+        let mut hc = h_src.chunks_exact(4);
+        let mut mc = me_row.chunks_exact(4);
+        for (((ad, g), hs), me) in ac
+            .by_ref()
+            .zip(gc.by_ref())
+            .zip(hc.by_ref())
+            .zip(mc.by_ref())
+        {
+            let x0 = hs[0] + me[0];
+            let x1 = hs[1] + me[1];
+            let x2 = hs[2] + me[2];
+            let x3 = hs[3] + me[3];
+            ad[0] += (x0 / ((1.0f32 + fast_exp_f32(-g[0])) * (1.0f32 + fast_exp_f32(-x0)))) as f64;
+            ad[1] += (x1 / ((1.0f32 + fast_exp_f32(-g[1])) * (1.0f32 + fast_exp_f32(-x1)))) as f64;
+            ad[2] += (x2 / ((1.0f32 + fast_exp_f32(-g[2])) * (1.0f32 + fast_exp_f32(-x2)))) as f64;
+            ad[3] += (x3 / ((1.0f32 + fast_exp_f32(-g[3])) * (1.0f32 + fast_exp_f32(-x3)))) as f64;
+        }
+        for (((ad, &g), &hs), &me) in ac
+            .into_remainder()
+            .iter_mut()
+            .zip(gc.remainder())
+            .zip(hc.remainder())
+            .zip(mc.remainder())
+        {
+            let x = hs + me;
+            *ad += (x / ((1.0f32 + fast_exp_f32(-g)) * (1.0f32 + fast_exp_f32(-x)))) as f64;
         }
     }
 }
@@ -3766,12 +4758,87 @@ impl NmrGnnV2Member {
         Ok(())
     }
 
+    /// Run V2 forward inference for a single head (`use_h1_head = true` selects the `1H` head
+    /// when `self.shared_dual_head == true`).
     pub fn forward(
         &self,
         features: &NmrGraphFeatures,
         use_h1_head: bool,
     ) -> Result<Vec<(f64, f64)>, NmrGnnError> {
+        let mut ws = V2ForwardWorkspace::default();
+        self.forward_with_ws(features, use_h1_head, &mut ws)
+    }
+
+    /// Run V2 forward inference for BOTH `13C` (primary) and `1H` heads in ONE shared trunk pass
+    /// when `self.shared_dual_head == true`.
+    pub fn forward_both(
+        &self,
+        features: &NmrGraphFeatures,
+    ) -> Result<(Vec<(f64, f64)>, Vec<(f64, f64)>), NmrGnnError> {
+        let mut ws = V2ForwardWorkspace::default();
+        self.forward_both_with_ws(features, &mut ws)
+    }
+
+    pub(crate) fn forward_with_ws(
+        &self,
+        features: &NmrGraphFeatures,
+        use_h1_head: bool,
+        ws: &mut V2ForwardWorkspace,
+    ) -> Result<Vec<(f64, f64)>, NmrGnnError> {
         self.validate()?;
+        if features.num_atoms == 0 {
+            return Ok(Vec::new());
+        }
+        let s_dim = self.solvent_dim();
+        let mut solv_vec = [0.0f32; SOLVENT_TOTAL_DIM_T25_1];
+        self.populate_solv_vec(features, &mut solv_vec);
+        let solv_slice = &solv_vec[..s_dim];
+        self.forward_trunk_into_ws(features, solv_slice, ws)?;
+        self.eval_head_into_preds(features, solv_slice, use_h1_head, ws)
+    }
+
+    pub(crate) fn forward_both_with_ws(
+        &self,
+        features: &NmrGraphFeatures,
+        ws: &mut V2ForwardWorkspace,
+    ) -> Result<(Vec<(f64, f64)>, Vec<(f64, f64)>), NmrGnnError> {
+        if !self.shared_dual_head {
+            return Err(NmrGnnError::InvalidFormat(
+                "NmrGnnV2Member::forward_both requires shared_dual_head == true".to_string(),
+            ));
+        }
+        self.validate()?;
+        if features.num_atoms == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let s_dim = self.solvent_dim();
+        let mut solv_vec = [0.0f32; SOLVENT_TOTAL_DIM_T25_1];
+        self.populate_solv_vec(features, &mut solv_vec);
+        let solv_slice = &solv_vec[..s_dim];
+        self.forward_trunk_into_ws(features, solv_slice, ws)?;
+        let c13_preds = self.eval_head_into_preds(features, solv_slice, false, ws)?;
+        let h1_preds = self.eval_head_into_preds(features, solv_slice, true, ws)?;
+        Ok((c13_preds, h1_preds))
+    }
+
+    #[inline]
+    fn populate_solv_vec(
+        &self,
+        features: &NmrGraphFeatures,
+        solv_vec: &mut [f32; SOLVENT_TOTAL_DIM_T25_1],
+    ) {
+        solv_vec[..SOLVENT_DIM].copy_from_slice(&features.solvent_onehot);
+        if self.has_solvent_physics {
+            solv_vec[SOLVENT_DIM..].copy_from_slice(&features.solvent_physics);
+        }
+    }
+
+    fn forward_trunk_into_ws(
+        &self,
+        features: &NmrGraphFeatures,
+        solv_slice: &[f32],
+        ws: &mut V2ForwardWorkspace,
+    ) -> Result<(), NmrGnnError> {
         let n = features.num_atoms;
         let m_edges = features.num_edges;
         let d = self.hidden_dim;
@@ -3779,7 +4846,6 @@ impl NmrGnnV2Member {
         let nf = self.node_feat_dim;
         let ef = self.edge_feat_dim;
         let s_dim = self.solvent_dim();
-        let xh_slice = self.xh_feat_slice_dim();
         if n > MAX_ATOMS {
             return Err(NmrGnnError::TooManyAtoms {
                 count: n,
@@ -3791,9 +4857,6 @@ impl NmrGnnV2Member {
                 count: m_edges,
                 max: MAX_BONDS * 2,
             });
-        }
-        if n == 0 {
-            return Ok(Vec::new());
         }
         if features.x_node.len() != n * nf {
             return Err(NmrGnnError::DimensionMismatch(format!(
@@ -3826,172 +4889,188 @@ impl NmrGnnV2Member {
             ));
         }
 
-        let mut solv_vec = [0.0f32; SOLVENT_TOTAL_DIM_T25_1];
-        solv_vec[..SOLVENT_DIM].copy_from_slice(&features.solvent_onehot);
-        if self.has_solvent_physics {
-            solv_vec[SOLVENT_DIM..].copy_from_slice(&features.solvent_physics);
-        }
-        let solv_slice = &solv_vec[..s_dim];
-
-        let mut node_in_all = vec![0.0f32; n * (nf + s_dim)];
+        let node_in_w = nf + s_dim;
+        ws.node_in_all.resize(n * node_in_w, 0.0f32);
         for i in 0..n {
-            let dst_row = &mut node_in_all[i * (nf + s_dim)..(i + 1) * (nf + s_dim)];
+            let dst_row = &mut ws.node_in_all[i * node_in_w..(i + 1) * node_in_w];
             dst_row[..nf].copy_from_slice(&features.x_node[i * nf..(i + 1) * nf]);
             dst_row[nf..].copy_from_slice(solv_slice);
         }
-        let mut h = vec![0.0f32; n * d];
-        self.node_enc.forward_batch(&node_in_all, n, &mut h);
-        for i in 0..n {
-            let h_row = &mut h[i * d..(i + 1) * d];
-            self.node_norm.forward_inplace(h_row);
-            for v in h_row.iter_mut() {
-                *v = silu(*v);
-            }
-        }
-        let h_0 = h.clone();
-        let mut h_2 = h.clone();
 
-        let mut e_state = vec![0.0f32; m_edges * de];
-        let mut deg = vec![0.0f32; n];
-        for e_idx in 0..m_edges {
-            let [src, dst] = features.edge_index[e_idx];
+        ws.h.resize(n * d, 0.0f32);
+        self.node_enc.forward_batch_with_scratch(
+            &ws.node_in_all,
+            n,
+            &mut ws.h,
+            Some(&mut ws.w_dequant),
+        );
+        for h_row in ws.h.chunks_exact_mut(d) {
+            self.node_norm.forward_inplace_silu(h_row);
+        }
+        ws.h_0.resize(n * d, 0.0f32);
+        ws.h_0.copy_from_slice(&ws.h);
+        ws.h_2.resize(n * d, 0.0f32);
+        ws.h_2.copy_from_slice(&ws.h);
+
+        ws.deg.resize(n, 0.0f32);
+        ws.deg.fill(0.0f32);
+        for &[src, dst] in &features.edge_index {
             if src >= n || dst >= n {
                 return Err(NmrGnnError::DimensionMismatch(format!(
                     "Edge index [{src}, {dst}] out of bounds for {n} atoms"
                 )));
             }
-            deg[dst] += 1.0;
+            ws.deg[dst] += 1.0;
         }
+
+        ws.e_state.resize(m_edges * de, 0.0f32);
         if m_edges > 0 {
-            self.edge_init
-                .forward_batch(&features.edge_attr, m_edges, &mut e_state);
-            for e_idx in 0..m_edges {
-                let e_row = &mut e_state[e_idx * de..(e_idx + 1) * de];
-                self.edge_init_norm.forward_inplace(e_row);
-                for v in e_row.iter_mut() {
-                    *v = silu(*v);
-                }
+            self.edge_init.forward_batch_with_scratch(
+                &features.edge_attr,
+                m_edges,
+                &mut ws.e_state,
+                Some(&mut ws.w_dequant),
+            );
+            for e_row in ws.e_state.chunks_exact_mut(de) {
+                self.edge_init_norm.forward_inplace_silu(e_row);
             }
         }
-        let inv_deg: Vec<f32> = deg.into_iter().map(|dg| 1.0f32 / dg.max(1.0f32)).collect();
+        ws.inv_deg.resize(n, 0.0f32);
+        for i in 0..n {
+            ws.inv_deg[i] = 1.0f32 / ws.deg[i].max(1.0f32);
+        }
 
-        let mut eu = vec![0.0f32; n * de];
-        let mut ev = vec![0.0f32; n * de];
-        let mut ee_all = vec![0.0f32; m_edges * de];
-        let mut gate_all = vec![0.0f32; m_edges * d];
-        let mut me_all = vec![0.0f32; m_edges * d];
-        let mut agg_sum_f64 = vec![0.0f64; n * d];
-        let mut agg_sum = vec![0.0f32; n * d];
-        let mut comb_all = vec![0.0f32; n * d];
-        let mut z1_all = vec![0.0f32; n * d];
-        let mut z2_all = vec![0.0f32; n * d];
+        ws.eu.resize(n * de, 0.0f32);
+        ws.ev.resize(n * de, 0.0f32);
+        ws.ee_all.resize(m_edges * de, 0.0f32);
+        ws.gate_all.resize(m_edges * d, 0.0f32);
+        ws.me_all.resize(m_edges * d, 0.0f32);
+        ws.agg_sum_f64.resize(n * d, 0.0f64);
+        ws.agg_sum.resize(n * d, 0.0f32);
+        ws.comb_all.resize(n * d, 0.0f32);
+        ws.z1_all.resize(n * d, 0.0f32);
+        ws.z2_all.resize(n * d, 0.0f32);
 
         let jk_tap_idx = if self.layers.len() >= 2 { 1 } else { 0 };
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            agg_sum_f64.fill(0.0);
+            ws.agg_sum_f64.fill(0.0);
             if m_edges > 0 {
-                layer.edge_u.forward_batch(&h, n, &mut eu);
-                layer.edge_v.forward_batch(&h, n, &mut ev);
-                layer.edge_e.forward_batch(&e_state, m_edges, &mut ee_all);
-                for e_idx in 0..m_edges {
-                    let [src, dst] = features.edge_index[e_idx];
-                    let e_row = &mut e_state[e_idx * de..(e_idx + 1) * de];
-                    let ee_row = &mut ee_all[e_idx * de..(e_idx + 1) * de];
-                    let eu_src = &eu[src * de..(src + 1) * de];
-                    let ev_dst = &ev[dst * de..(dst + 1) * de];
+                layer.edge_u.forward_batch_with_scratch(
+                    &ws.h,
+                    n,
+                    &mut ws.eu,
+                    Some(&mut ws.w_dequant),
+                );
+                layer.edge_v.forward_batch_with_scratch(
+                    &ws.h,
+                    n,
+                    &mut ws.ev,
+                    Some(&mut ws.w_dequant),
+                );
+                layer.edge_e.forward_batch_with_scratch(
+                    &ws.e_state,
+                    m_edges,
+                    &mut ws.ee_all,
+                    Some(&mut ws.w_dequant),
+                );
+                for (e_idx, &[src, dst]) in features.edge_index.iter().enumerate() {
+                    let e_row = &mut ws.e_state[e_idx * de..(e_idx + 1) * de];
+                    let ee_row = &mut ws.ee_all[e_idx * de..(e_idx + 1) * de];
+                    let eu_src = &ws.eu[src * de..(src + 1) * de];
+                    let ev_dst = &ws.ev[dst * de..(dst + 1) * de];
                     for k in 0..de {
                         ee_row[k] += eu_src[k] + ev_dst[k];
                     }
-                    layer.edge_norm.forward_inplace(ee_row);
-                    for k in 0..de {
-                        e_row[k] += silu(ee_row[k]);
-                    }
+                    layer.edge_norm.forward_add_silu(ee_row, e_row);
                 }
-                layer.gate_e.forward_batch(&e_state, m_edges, &mut gate_all);
-                layer.msg_e.forward_batch(&e_state, m_edges, &mut me_all);
-                for e_idx in 0..m_edges {
-                    let [src, dst] = features.edge_index[e_idx];
-                    let h_src = &h[src * d..(src + 1) * d];
-                    let gate_row = &gate_all[e_idx * d..(e_idx + 1) * d];
-                    let me_row = &me_all[e_idx * d..(e_idx + 1) * d];
-                    let agg_dst = &mut agg_sum_f64[dst * d..(dst + 1) * d];
-                    let mut ac = agg_dst.chunks_exact_mut(4);
-                    let mut gc = gate_row.chunks_exact(4);
-                    let mut hc = h_src.chunks_exact(4);
-                    let mut mc = me_row.chunks_exact(4);
-                    for (((ad, g), hs), me) in ac
-                        .by_ref()
-                        .zip(gc.by_ref())
-                        .zip(hc.by_ref())
-                        .zip(mc.by_ref())
-                    {
-                        let x0 = hs[0] + me[0];
-                        let x1 = hs[1] + me[1];
-                        let x2 = hs[2] + me[2];
-                        let x3 = hs[3] + me[3];
-                        ad[0] += (x0
-                            / ((1.0f32 + fast_exp_f32(-g[0])) * (1.0f32 + fast_exp_f32(-x0))))
-                            as f64;
-                        ad[1] += (x1
-                            / ((1.0f32 + fast_exp_f32(-g[1])) * (1.0f32 + fast_exp_f32(-x1))))
-                            as f64;
-                        ad[2] += (x2
-                            / ((1.0f32 + fast_exp_f32(-g[2])) * (1.0f32 + fast_exp_f32(-x2))))
-                            as f64;
-                        ad[3] += (x3
-                            / ((1.0f32 + fast_exp_f32(-g[3])) * (1.0f32 + fast_exp_f32(-x3))))
-                            as f64;
-                    }
-                    for (((ad, &g), &hs), &me) in ac
-                        .into_remainder()
-                        .iter_mut()
-                        .zip(gc.remainder())
-                        .zip(hc.remainder())
-                        .zip(mc.remainder())
-                    {
-                        let x = hs + me;
-                        *ad += (x / ((1.0f32 + fast_exp_f32(-g)) * (1.0f32 + fast_exp_f32(-x))))
-                            as f64;
-                    }
+                layer.gate_e.forward_batch_with_scratch(
+                    &ws.e_state,
+                    m_edges,
+                    &mut ws.gate_all,
+                    Some(&mut ws.w_dequant),
+                );
+                layer.msg_e.forward_batch_with_scratch(
+                    &ws.e_state,
+                    m_edges,
+                    &mut ws.me_all,
+                    Some(&mut ws.w_dequant),
+                );
+                for (e_idx, &[src, dst]) in features.edge_index.iter().enumerate() {
+                    let h_src = &ws.h[src * d..(src + 1) * d];
+                    let gate_row = &ws.gate_all[e_idx * d..(e_idx + 1) * d];
+                    let me_row = &ws.me_all[e_idx * d..(e_idx + 1) * d];
+                    let agg_dst = &mut ws.agg_sum_f64[dst * d..(dst + 1) * d];
+                    accumulate_gated_edge_messages_f64(h_src, gate_row, me_row, agg_dst);
                 }
             }
             for k in 0..n * d {
-                agg_sum[k] = agg_sum_f64[k] as f32;
+                ws.agg_sum[k] = ws.agg_sum_f64[k] as f32;
             }
 
             let self_w = 1.0f32 + layer.eps;
             for i in 0..n {
-                let h_row = &h[i * d..(i + 1) * d];
-                let agg_row = &agg_sum[i * d..(i + 1) * d];
-                let comb_row = &mut comb_all[i * d..(i + 1) * d];
-                let idg = inv_deg[i];
+                let h_row = &ws.h[i * d..(i + 1) * d];
+                let agg_row = &ws.agg_sum[i * d..(i + 1) * d];
+                let comb_row = &mut ws.comb_all[i * d..(i + 1) * d];
+                let idg = ws.inv_deg[i];
                 for c in 0..d {
                     comb_row[c] =
                         self_w * h_row[c] + agg_row[c] + layer.alpha_mean[c] * (agg_row[c] * idg);
                 }
             }
-            layer.mlp1.forward_batch(&comb_all, n, &mut z1_all);
-            for i in 0..n {
-                let z1_row = &mut z1_all[i * d..(i + 1) * d];
-                layer.norm1.forward_inplace(z1_row);
-                for v in z1_row.iter_mut() {
-                    *v = silu(*v);
-                }
+            layer.mlp1.forward_batch_with_scratch(
+                &ws.comb_all,
+                n,
+                &mut ws.z1_all,
+                Some(&mut ws.w_dequant),
+            );
+            for z1_row in ws.z1_all.chunks_exact_mut(d) {
+                layer.norm1.forward_inplace_silu(z1_row);
             }
-            layer.mlp2.forward_batch(&z1_all, n, &mut z2_all);
+            layer.mlp2.forward_batch_with_scratch(
+                &ws.z1_all,
+                n,
+                &mut ws.z2_all,
+                Some(&mut ws.w_dequant),
+            );
             for i in 0..n {
-                let z2_row = &mut z2_all[i * d..(i + 1) * d];
+                let z2_row = &mut ws.z2_all[i * d..(i + 1) * d];
                 layer.norm2.forward_inplace(z2_row);
-                let h_row = &mut h[i * d..(i + 1) * d];
+                let h_row = &mut ws.h[i * d..(i + 1) * d];
                 for c in 0..d {
                     h_row[c] += z2_row[c];
                 }
             }
             if layer_idx == jk_tap_idx {
-                h_2.copy_from_slice(&h);
+                ws.h_2.copy_from_slice(&ws.h);
             }
         }
+
+        let jk_w = 3 * d + s_dim;
+        ws.jk_all.resize(n * jk_w, 0.0f32);
+        for i in 0..n {
+            let jk_row = &mut ws.jk_all[i * jk_w..(i + 1) * jk_w];
+            jk_row[..d].copy_from_slice(&ws.h_0[i * d..(i + 1) * d]);
+            jk_row[d..2 * d].copy_from_slice(&ws.h_2[i * d..(i + 1) * d]);
+            jk_row[2 * d..3 * d].copy_from_slice(&ws.h[i * d..(i + 1) * d]);
+            jk_row[3 * d..jk_w].copy_from_slice(solv_slice);
+        }
+        Ok(())
+    }
+
+    fn eval_head_into_preds(
+        &self,
+        features: &NmrGraphFeatures,
+        solv_slice: &[f32],
+        use_h1_head: bool,
+        ws: &mut V2ForwardWorkspace,
+    ) -> Result<Vec<(f64, f64)>, NmrGnnError> {
+        let n = features.num_atoms;
+        let d = self.hidden_dim;
+        let nf = self.node_feat_dim;
+        let s_dim = self.solvent_dim();
+        let xh_slice = self.xh_feat_slice_dim();
 
         let (fc1, hnorm, fc2) = if use_h1_head && self.shared_dual_head {
             (
@@ -4003,67 +5082,53 @@ impl NmrGnnV2Member {
             (&self.head_fc1, &self.head_norm, &self.head_fc2)
         };
 
-        let jk_w = 3 * d + s_dim;
-        let mut jk_all = vec![0.0f32; n * jk_w];
-        for i in 0..n {
-            let jk_row = &mut jk_all[i * jk_w..(i + 1) * jk_w];
-            jk_row[..d].copy_from_slice(&h_0[i * d..(i + 1) * d]);
-            jk_row[d..2 * d].copy_from_slice(&h_2[i * d..(i + 1) * d]);
-            jk_row[2 * d..3 * d].copy_from_slice(&h[i * d..(i + 1) * d]);
-            jk_row[3 * d..jk_w].copy_from_slice(solv_slice);
+        ws.head_h_all.resize(n * d, 0.0f32);
+        ws.head_out_all.resize(n * 2, 0.0f32);
+        fc1.forward_batch_with_scratch(&ws.jk_all, n, &mut ws.head_h_all, Some(&mut ws.w_dequant));
+        for hh in ws.head_h_all.chunks_exact_mut(d) {
+            hnorm.forward_inplace_silu(hh);
         }
-        let mut head_h_all = vec![0.0f32; n * d];
-        let mut head_out_all = vec![0.0f32; n * 2];
-        fc1.forward_batch(&jk_all, n, &mut head_h_all);
-        for i in 0..n {
-            let hh = &mut head_h_all[i * d..(i + 1) * d];
-            hnorm.forward_inplace(hh);
-            for v in hh.iter_mut() {
-                *v = silu(*v);
-            }
-        }
-        fc2.forward_batch(&head_h_all, n, &mut head_out_all);
+        fc2.forward_batch_with_scratch(
+            &ws.head_h_all,
+            n,
+            &mut ws.head_out_all,
+            Some(&mut ws.w_dequant),
+        );
 
         let apply_xh = self.has_xh_head && (!self.shared_dual_head || use_h1_head);
-        let mut xh_in = if apply_xh {
-            vec![0.0f32; d + xh_slice + s_dim]
-        } else {
-            Vec::new()
-        };
-        let mut xh_h = if apply_xh {
-            vec![0.0f32; d / 2]
-        } else {
-            Vec::new()
-        };
+        if apply_xh {
+            ws.xh_in.resize(d + xh_slice + s_dim, 0.0f32);
+            ws.xh_h.resize(d / 2, 0.0f32);
+        }
         let mut xh_delta = [0.0f32; 2];
 
         let mut preds = Vec::with_capacity(n);
         for i in 0..n {
-            let mut mu_raw = head_out_all[i * 2];
-            let mut sig_raw = head_out_all[i * 2 + 1];
+            let mut mu_raw = ws.head_out_all[i * 2];
+            let mut sig_raw = ws.head_out_all[i * 2 + 1];
 
             if apply_xh && features.x_node[i * nf] < 0.5 {
-                xh_in[..d].copy_from_slice(&head_h_all[i * d..(i + 1) * d]);
-                xh_in[d..d + 19].copy_from_slice(&features.x_node[i * nf + 44..i * nf + 63]);
+                ws.xh_in[..d].copy_from_slice(&ws.head_h_all[i * d..(i + 1) * d]);
+                ws.xh_in[d..d + 19].copy_from_slice(&features.x_node[i * nf + 44..i * nf + 63]);
                 if nf == NODE_FEAT_DIM_V2_HBOND {
-                    xh_in[d + 19..d + 19 + HBOND_FEAT_DIM].copy_from_slice(
+                    ws.xh_in[d + 19..d + 19 + HBOND_FEAT_DIM].copy_from_slice(
                         &features.x_node
                             [i * nf + NODE_FEAT_DIM_V2..i * nf + NODE_FEAT_DIM_V2_HBOND],
                     );
                 }
-                xh_in[d + xh_slice..].copy_from_slice(solv_slice);
+                ws.xh_in[d + xh_slice..].copy_from_slice(solv_slice);
                 self.xh_fc1
                     .as_ref()
                     .unwrap()
-                    .forward_into(&xh_in, &mut xh_h);
-                self.xh_norm.as_ref().unwrap().forward_inplace(&mut xh_h);
-                for v in xh_h.iter_mut() {
-                    *v = silu(*v);
-                }
+                    .forward_into(&ws.xh_in, &mut ws.xh_h);
+                self.xh_norm
+                    .as_ref()
+                    .unwrap()
+                    .forward_inplace_silu(&mut ws.xh_h);
                 self.xh_fc2
                     .as_ref()
                     .unwrap()
-                    .forward_into(&xh_h, &mut xh_delta);
+                    .forward_into(&ws.xh_h, &mut xh_delta);
                 mu_raw += xh_delta[0];
                 sig_raw += xh_delta[1];
             }
@@ -4079,6 +5144,33 @@ impl NmrGnnV2Member {
         }
         Ok(preds)
     }
+}
+
+#[derive(Default)]
+pub(crate) struct V2ForwardWorkspace {
+    node_in_all: Vec<f32>,
+    h: Vec<f32>,
+    h_0: Vec<f32>,
+    h_2: Vec<f32>,
+    deg: Vec<f32>,
+    inv_deg: Vec<f32>,
+    e_state: Vec<f32>,
+    eu: Vec<f32>,
+    ev: Vec<f32>,
+    ee_all: Vec<f32>,
+    gate_all: Vec<f32>,
+    me_all: Vec<f32>,
+    agg_sum_f64: Vec<f64>,
+    agg_sum: Vec<f32>,
+    comb_all: Vec<f32>,
+    z1_all: Vec<f32>,
+    z2_all: Vec<f32>,
+    jk_all: Vec<f32>,
+    head_h_all: Vec<f32>,
+    head_out_all: Vec<f32>,
+    xh_in: Vec<f32>,
+    xh_h: Vec<f32>,
+    w_dequant: Vec<f32>,
 }
 
 /// Deep Ensemble of V2 Edge-Gated members.
@@ -4717,6 +5809,28 @@ impl NmrGnnBundle {
             })
     }
 
+    fn extract_graph_features_for_bundle(
+        &self,
+        mol: &AnalytMol,
+        solvent: Option<&str>,
+    ) -> Result<NmrGraphFeatures, NmrGnnError> {
+        let use_solv_phys = self.uses_solvent_physics();
+        if self.version == FERRIC_NMRGNN_VERSION_V2 {
+            let nf = self
+                .v2
+                .as_ref()
+                .map(|v| v.c13.node_feat_dim)
+                .unwrap_or(NODE_FEAT_DIM_V2);
+            if nf == NODE_FEAT_DIM_V2_HBOND {
+                try_extract_nmr_graph_features_t25_1_for_model(mol, solvent, use_solv_phys)
+            } else {
+                try_extract_nmr_graph_features_v2_for_model(mol, solvent, use_solv_phys)
+            }
+        } else {
+            try_extract_nmr_graph_features_for_model(mol, solvent, false)
+        }
+    }
+
     /// Predict ¹³C or ¹H chemical shifts along with the component's canonical Murcko scaffold hash
     /// (`None` if acyclic) in a single graph-feature extraction pass.
     pub fn predict_with_scaffold_hash(
@@ -4726,21 +5840,7 @@ impl NmrGnnBundle {
         is_c13: bool,
         allow_untrained: bool,
     ) -> Result<(Vec<AtomShiftPrediction>, Option<u64>), NmrGnnError> {
-        let use_solv_phys = self.uses_solvent_physics();
-        let features = if self.version == FERRIC_NMRGNN_VERSION_V2 {
-            let nf = self
-                .v2
-                .as_ref()
-                .map(|v| v.c13.node_feat_dim)
-                .unwrap_or(NODE_FEAT_DIM_V2);
-            if nf == NODE_FEAT_DIM_V2_HBOND {
-                try_extract_nmr_graph_features_t25_1_for_model(mol, solvent, use_solv_phys)?
-            } else {
-                try_extract_nmr_graph_features_v2_for_model(mol, solvent, use_solv_phys)?
-            }
-        } else {
-            try_extract_nmr_graph_features_for_model(mol, solvent, false)?
-        };
+        let features = self.extract_graph_features_for_bundle(mol, solvent)?;
         let scaffold_hash = compute_murcko_scaffold_hash(&features);
         let all = self.forward_all_heavy_atoms(&features, is_c13, allow_untrained)?;
         let filtered = if is_c13 {
@@ -4751,13 +5851,35 @@ impl NmrGnnBundle {
         Ok((filtered, scaffold_hash))
     }
 
-    /// Run ensemble inference for every heavy atom `0..features.num_atoms`.
-    pub fn forward_all_heavy_atoms(
+    /// Predict BOTH ¹³C and ¹H chemical shifts along with the component's canonical Murcko scaffold
+    /// hash (`None` if acyclic) using a single graph extraction and (when `v2.shared_dual_head`)
+    /// a single shared GNN trunk pass per ensemble member.
+    pub fn predict_both_with_scaffold_hash(
+        &self,
+        mol: &AnalytMol,
+        solvent: Option<&str>,
+        allow_untrained: bool,
+    ) -> Result<
+        (
+            Vec<AtomShiftPrediction>,
+            Vec<AtomShiftPrediction>,
+            Option<u64>,
+        ),
+        NmrGnnError,
+    > {
+        let features = self.extract_graph_features_for_bundle(mol, solvent)?;
+        let scaffold_hash = compute_murcko_scaffold_hash(&features);
+        let (all_c13, all_h1) = self.forward_both_heavy_atoms(&features, allow_untrained)?;
+        let c13_filtered = all_c13.into_iter().filter(|p| p.element == "C").collect();
+        let h1_filtered = all_h1.into_iter().filter(|p| p.total_h > 0).collect();
+        Ok((c13_filtered, h1_filtered, scaffold_hash))
+    }
+
+    fn validate_forward_inputs(
         &self,
         features: &NmrGraphFeatures,
-        is_c13: bool,
         allow_untrained: bool,
-    ) -> Result<Vec<AtomShiftPrediction>, NmrGnnError> {
+    ) -> Result<(), NmrGnnError> {
         if !self.weights_trained && !allow_untrained {
             return Err(NmrGnnError::UntrainedWeights);
         }
@@ -4770,10 +5892,76 @@ impl NmrGnnBundle {
                 "NmrGraphFeatures metadata vectors do not match num_atoms".to_string(),
             ));
         }
-
         if let Some(ref cal) = self.metadata.uncertainty_calibration {
             cal.validate()?;
         }
+        Ok(())
+    }
+
+    /// Run ensemble inference for BOTH ¹³C and ¹H across every heavy atom `0..features.num_atoms`.
+    /// Executes one shared trunk pass per ensemble member when `v2.shared_dual_head == true`
+    /// and falls back cleanly to dual calls when `false`.
+    pub fn forward_both_heavy_atoms(
+        &self,
+        features: &NmrGraphFeatures,
+        allow_untrained: bool,
+    ) -> Result<(Vec<AtomShiftPrediction>, Vec<AtomShiftPrediction>), NmrGnnError> {
+        self.validate_forward_inputs(features, allow_untrained)?;
+        if self.version == FERRIC_NMRGNN_VERSION_V2 {
+            let v2 = self.v2.as_ref().ok_or_else(|| {
+                NmrGnnError::InvalidFormat("V2 bundle missing v2 payload".to_string())
+            })?;
+            if v2.shared_dual_head {
+                let ens = &v2.c13;
+                if ens.members.is_empty() {
+                    return Err(NmrGnnError::EmptyEnsemble("13C"));
+                }
+                check_sigma_scale(ens.sigma_scale, "NmrGnnV2Ensemble sigma_scale")?;
+                check_sigma_scale(ens.sigma_scale_h1, "NmrGnnV2Ensemble sigma_scale_h1")?;
+                check_sigma_scale(
+                    self.metadata.sigma_scale_h1_xh,
+                    "GnnBundleMetadata sigma_scale_h1_xh",
+                )?;
+                let mut ws = V2ForwardWorkspace::default();
+                let mut c13_outputs = Vec::with_capacity(ens.members.len());
+                let mut h1_outputs = Vec::with_capacity(ens.members.len());
+                for member in &ens.members {
+                    let (c_out, h_out) = member.forward_both_with_ws(features, &mut ws)?;
+                    c13_outputs.push(c_out);
+                    h1_outputs.push(h_out);
+                }
+                let k = ens.members.len();
+                let c13_preds = self.aggregate_member_outputs(
+                    features,
+                    true,
+                    k,
+                    ens.sigma_scale as f64,
+                    &c13_outputs,
+                );
+                let h1_preds = self.aggregate_member_outputs(
+                    features,
+                    false,
+                    k,
+                    ens.sigma_scale_h1 as f64,
+                    &h1_outputs,
+                );
+                return Ok((c13_preds, h1_preds));
+            }
+        }
+        Ok((
+            self.forward_all_heavy_atoms(features, true, allow_untrained)?,
+            self.forward_all_heavy_atoms(features, false, allow_untrained)?,
+        ))
+    }
+
+    /// Run ensemble inference for every heavy atom `0..features.num_atoms`.
+    pub fn forward_all_heavy_atoms(
+        &self,
+        features: &NmrGraphFeatures,
+        is_c13: bool,
+        allow_untrained: bool,
+    ) -> Result<Vec<AtomShiftPrediction>, NmrGnnError> {
+        self.validate_forward_inputs(features, allow_untrained)?;
 
         let (k_members, sigma_scale, member_outputs) = if self.version == FERRIC_NMRGNN_VERSION_V2 {
             let v2 = self.v2.as_ref().ok_or_else(|| {
@@ -4800,9 +5988,10 @@ impl NmrGnnBundle {
                 self.metadata.sigma_scale_h1_xh,
                 "GnnBundleMetadata sigma_scale_h1_xh",
             )?;
+            let mut ws = V2ForwardWorkspace::default();
             let mut outputs = Vec::with_capacity(ens.members.len());
             for member in &ens.members {
-                outputs.push(member.forward(features, use_h1_head)?);
+                outputs.push(member.forward_with_ws(features, use_h1_head, &mut ws)?);
             }
             (ens.members.len(), raw_scale as f64, outputs)
         } else {
@@ -4822,6 +6011,26 @@ impl NmrGnnBundle {
             (ens.members.len(), ens.sigma_scale as f64, outputs)
         };
 
+        Ok(
+            self.aggregate_member_outputs(
+                features,
+                is_c13,
+                k_members,
+                sigma_scale,
+                &member_outputs,
+            ),
+        )
+    }
+
+    fn aggregate_member_outputs(
+        &self,
+        features: &NmrGraphFeatures,
+        is_c13: bool,
+        k_members: usize,
+        sigma_scale: f64,
+        member_outputs: &[Vec<(f64, f64)>],
+    ) -> Vec<AtomShiftPrediction> {
+        let n = features.num_atoms;
         let node_dim = if features.x_node.len() == n * NODE_FEAT_DIM_V2_HBOND {
             NODE_FEAT_DIM_V2_HBOND
         } else if features.x_node.len() == n * NODE_FEAT_DIM_V2 {
@@ -4844,7 +6053,7 @@ impl NmrGnnBundle {
                 None => (1.0, 1.0),
             };
             let sigma_mult = if cal.is_some() { s_al_cal } else { sigma_scale };
-            for m in &member_outputs {
+            for m in member_outputs {
                 let (mu, sig) = m[i];
                 mus.push(mu);
                 sigmas.push(sig * sigma_mult);
@@ -4900,7 +6109,7 @@ impl NmrGnnBundle {
             });
         }
 
-        Ok(out)
+        out
     }
 
     /// Serialize bundle to the compact `FERRIC_NMRGNN_V1` or `FERRIC_NMRGNN_V2` binary format with SHA-256 digest.

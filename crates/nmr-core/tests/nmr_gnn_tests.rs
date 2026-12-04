@@ -3652,3 +3652,240 @@ fn test_minor_hose_only_uses_legacy_h2o_d2o_index() {
     );
     assert!((pred_unrep.signals[0].shift_ppm - 15.00).abs() < 1e-6);
 }
+
+#[test]
+fn test_quant_linear_neon_vs_scalar_arbitrary_shapes() {
+    use nmr_core::octet_analyt::nmr_gnn::QuantLinear;
+
+    let shapes = [
+        (2usize, 17usize, 1usize),
+        (2, 17, 7),
+        (3, 21, 5),
+        (48, 136, 65),
+        (136, 426, 67),
+    ];
+    for &(out_dim, in_dim, batch) in &shapes {
+        let mut weights_f32 = vec![0.0f32; out_dim * in_dim];
+        for r in 0..out_dim {
+            for c in 0..in_dim {
+                let idx = (r * 131 + c * 17) as f32;
+                weights_f32[r * in_dim + c] = (idx * 0.013).sin() * 0.5;
+            }
+        }
+        let bias: Vec<f32> = (0..out_dim)
+            .map(|r| (r as f32 * 0.11).cos() * 0.2)
+            .collect();
+        let ql = QuantLinear::quantize_from_f32(out_dim, in_dim, &weights_f32, &bias)
+            .expect("quantize shape");
+
+        let mut inputs = vec![0.0f32; batch * in_dim];
+        for (idx, v) in inputs.iter_mut().enumerate() {
+            *v = ((idx as f32) * 0.037).sin();
+        }
+        let mut out_batch = vec![0.0f32; batch * out_dim];
+        ql.forward_batch(&inputs, batch, &mut out_batch);
+
+        for b in 0..batch {
+            let x = &inputs[b * in_dim..(b + 1) * in_dim];
+            let mut single = vec![0.0f32; out_dim];
+            ql.forward_into(x, &mut single);
+            for r in 0..out_dim {
+                let mut ref_dot = 0.0f64;
+                for c in 0..in_dim {
+                    ref_dot += (ql.weights_i8[r * in_dim + c] as f64) * (x[c] as f64);
+                }
+                let ref_val = (ref_dot * (ql.scales[r] as f64) + (ql.bias[r] as f64)) as f32;
+                let db = (out_batch[b * out_dim + r] - ref_val).abs();
+                let ds = (single[r] - ref_val).abs();
+                assert!(
+                    db < 1e-4 && ds < 1e-4,
+                    "shape ({out_dim},{in_dim},{batch}) mismatch at ({b},{r}): batch={db}, single={ds}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_v2_forward_both_and_predict_both_exact_parity_with_single_pass() {
+    use nmr_core::octet_analyt::nmr_gnn::{
+        try_extract_nmr_graph_features_t25_1_for_model,
+        try_extract_nmr_graph_features_v2_for_model, NmrGnnBundle, TrainScaffoldTable,
+        NODE_FEAT_DIM_V2_HBOND,
+    };
+    use nmr_core::octet_analyt::nmr_predict::{
+        try_predict_nmr_both_with_options_and_scaffolds,
+        try_predict_nmr_with_options_and_scaffolds, NmrNucleus, NmrPredictOptions,
+        NmrPredictorMode,
+    };
+
+    let bundle = NmrGnnBundle::from_bytes(include_bytes!("../data/nmr_gnn_v2.bin"))
+        .expect("decode embedded V2 bundle");
+    let v2 = bundle.v2.as_ref().expect("v2 payload");
+    assert!(v2.shared_dual_head);
+
+    let scaf_bytes = include_bytes!("../data/nmr_train_scaffolds_v2.bin");
+    let scaf_tbl = TrainScaffoldTable::from_bytes(scaf_bytes).expect("decode embedded scaffolds");
+
+    let smiles_cases = [
+        "CC(=O)Nc1ccc(O)cc1",
+        "CC(C)NCC(O)COc1cccc2ccccc12",
+        "CC(=O)O.[Na+]",
+    ];
+    for smi in smiles_cases {
+        let mol = AnalytMol::from_smiles(smi).expect("parse smiles");
+        for solv in [Some("CDCl3"), Some("DMSO-d6")] {
+            if !smi.contains('.') {
+                let nf = v2.c13.node_feat_dim;
+                let use_phys = bundle.uses_solvent_physics();
+                let feat = if nf == NODE_FEAT_DIM_V2_HBOND {
+                    try_extract_nmr_graph_features_t25_1_for_model(&mol, solv, use_phys)
+                } else {
+                    try_extract_nmr_graph_features_v2_for_model(&mol, solv, use_phys)
+                }
+                .expect("extract features");
+
+                let (both_c, both_h) = bundle
+                    .forward_both_heavy_atoms(&feat, false)
+                    .expect("forward_both_heavy_atoms");
+                let single_c = bundle
+                    .forward_all_heavy_atoms(&feat, true, false)
+                    .expect("single C13");
+                let single_h = bundle
+                    .forward_all_heavy_atoms(&feat, false, false)
+                    .expect("single H1");
+                for (a, b) in both_c
+                    .iter()
+                    .zip(single_c.iter())
+                    .chain(both_h.iter().zip(single_h.iter()))
+                {
+                    assert!((a.mu_ppm - b.mu_ppm).abs() < 1e-6);
+                    assert!((a.sd_ppm - b.sd_ppm).abs() < 1e-6);
+                    assert!((a.aleatoric_sd_ppm - b.aleatoric_sd_ppm).abs() < 1e-6);
+                    assert!((a.epistemic_sd_ppm - b.epistemic_sd_ppm).abs() < 1e-6);
+                }
+
+                let m0 = &v2.c13.members[0];
+                let (mc, mh) = m0.forward_both(&feat).expect("member forward_both");
+                let sc = m0.forward(&feat, false).expect("member forward C13");
+                let sh = m0.forward(&feat, true).expect("member forward H1");
+                for (a, b) in mc.iter().zip(sc.iter()).chain(mh.iter().zip(sh.iter())) {
+                    assert!((a.0 - b.0).abs() < 1e-6);
+                    assert!((a.1 - b.1).abs() < 1e-6);
+                }
+            }
+
+            for mode in [
+                NmrPredictorMode::Ensemble,
+                NmrPredictorMode::GnnOnly,
+                NmrPredictorMode::HoseOnly,
+                NmrPredictorMode::Additivity,
+            ] {
+                let opts = NmrPredictOptions {
+                    mode,
+                    custom_hose: None,
+                    custom_gnn: Some(&bundle),
+                };
+                let (bc, bh) = try_predict_nmr_both_with_options_and_scaffolds(
+                    &mol,
+                    solv,
+                    &opts,
+                    Some(&scaf_tbl),
+                )
+                .expect("joint predict_nmr_both");
+                let sc = try_predict_nmr_with_options_and_scaffolds(
+                    &mol,
+                    NmrNucleus::C13,
+                    solv,
+                    &opts,
+                    Some(&scaf_tbl),
+                )
+                .expect("single predict_nmr C13");
+                let sh = try_predict_nmr_with_options_and_scaffolds(
+                    &mol,
+                    NmrNucleus::H1,
+                    solv,
+                    &opts,
+                    Some(&scaf_tbl),
+                )
+                .expect("single predict_nmr H1");
+                assert_eq!(bc.signals.len(), sc.signals.len());
+                assert_eq!(bh.signals.len(), sh.signals.len());
+                for (p, q) in bc
+                    .signals
+                    .iter()
+                    .zip(sc.signals.iter())
+                    .chain(bh.signals.iter().zip(sh.signals.iter()))
+                {
+                    assert_eq!(p.atoms, q.atoms);
+                    assert_eq!(p.shift_ppm, q.shift_ppm);
+                    assert!((p.sd_ppm - q.sd_ppm).abs() < 1e-9);
+                    assert_eq!(p.source, q.source);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_v2_forward_both_non_shared_member_err_and_bundle_fallback() {
+    use nmr_core::octet_analyt::nmr_gnn::{
+        try_extract_nmr_graph_features_v2_for_model, GineEnsemble, GnnBundleMetadata, NmrGnnBundle,
+        NmrGnnV2Bundle, NmrGnnV2Ensemble, NmrGnnV2Member, EDGE_FEAT_DIM_V2,
+        FERRIC_NMRGNN_VERSION_V2, NODE_FEAT_DIM_V2,
+    };
+
+    let mol = AnalytMol::from_smiles("CCO").expect("ethanol");
+    let feat = try_extract_nmr_graph_features_v2_for_model(&mol, Some("CDCl3"), false)
+        .expect("extract features");
+    let m_c = NmrGnnV2Member::zeros(16, 8, 2, false, false).expect("non-shared c member");
+    let m_h = NmrGnnV2Member::zeros(16, 8, 2, false, false).expect("non-shared h member");
+    assert!(
+        m_c.forward_both(&feat).is_err(),
+        "NmrGnnV2Member::forward_both must reject shared_dual_head=false"
+    );
+
+    let bundle = NmrGnnBundle {
+        version: FERRIC_NMRGNN_VERSION_V2,
+        weights_trained: true,
+        metadata: GnnBundleMetadata::default(),
+        c13: GineEnsemble::empty(16, 2),
+        h1: GineEnsemble::empty(16, 2),
+        v2: Some(NmrGnnV2Bundle {
+            shared_dual_head: false,
+            c13: NmrGnnV2Ensemble {
+                hidden_dim: 16,
+                edge_dim: 8,
+                num_layers: 2,
+                node_feat_dim: NODE_FEAT_DIM_V2,
+                edge_feat_dim: EDGE_FEAT_DIM_V2,
+                shared_dual_head: false,
+                has_xh_head: false,
+                has_solvent_physics: false,
+                sigma_scale: 1.0,
+                sigma_scale_h1: 1.0,
+                members: vec![m_c],
+            },
+            h1: Some(NmrGnnV2Ensemble {
+                hidden_dim: 16,
+                edge_dim: 8,
+                num_layers: 2,
+                node_feat_dim: NODE_FEAT_DIM_V2,
+                edge_feat_dim: EDGE_FEAT_DIM_V2,
+                shared_dual_head: false,
+                has_xh_head: false,
+                has_solvent_physics: false,
+                sigma_scale: 1.0,
+                sigma_scale_h1: 1.0,
+                members: vec![m_h],
+            }),
+        }),
+    };
+    let (bc, bh) = bundle
+        .forward_both_heavy_atoms(&feat, false)
+        .expect("bundle fallback must support shared_dual_head=false");
+    let sc = bundle.forward_all_heavy_atoms(&feat, true, false).unwrap();
+    let sh = bundle.forward_all_heavy_atoms(&feat, false, false).unwrap();
+    assert_eq!(bc.len(), sc.len());
+    assert_eq!(bh.len(), sh.len());
+}

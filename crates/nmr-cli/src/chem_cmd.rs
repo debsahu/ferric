@@ -23,12 +23,13 @@ use nmr_core::octet_analyt::jcamp_spec1d::{
 use nmr_core::octet_analyt::mass_props::compute_phys_chem_props;
 use nmr_core::octet_analyt::nmr_gnn::{
     solvent_name_from_index, solvent_to_index, solvent_to_physics, try_extract_nmr_graph_features,
-    NmrGnnError, NmrGraphFeatures, MAX_ATOMS,
+    NmrGnnError, NmrGraphFeatures, TrainScaffoldTable, MAX_ATOMS,
 };
 use nmr_core::octet_analyt::nmr_predict::{
     all_hose_codes, fnv1a_code_hash, parse_predictor_mode, perceive_topological_env,
-    predict_nmr_with_options, NmrGnnEnsemble, NmrNucleus, NmrPredictOptions, NmrPrediction,
-    NmrPredictorMode, OnmrShiftTable, OnmrTables, ShiftSource,
+    try_predict_nmr_both_with_options_and_scaffolds, try_predict_nmr_with_options_and_scaffolds,
+    NmrGnnEnsemble, NmrNucleus, NmrPredictOptions, NmrPrediction, NmrPredictorMode, OnmrShiftTable,
+    OnmrTables, ShiftSource,
 };
 use nmr_core::octet_analyt::{is_metal_element, AnalytMol};
 use nmr_core::octet_mol::{
@@ -56,11 +57,11 @@ fn chem_usage() -> &'static str {
     "Usage:\n\
        ferric chem [info] (--smiles <smi> | --name <name> | --inchi <inchi> | --peptide <seq> | --input <file>)\n\
          [--out <file.{cdxml,cdx,oct,mol,sdf,smi,inchi,svg,pdf,png,jdx}>] [--solvent CDCl3] [--mhz 400]\n\
-         [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--details]\n\
+         [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--scaffolds-table <path.bin>] [--details]\n\
        ferric chem --build-hose | build-hose\n\
          --in <nmrshiftdb2.sd> --out <table.onmr> [--min-sphere 0..6] [--min-count <u16>] [--limit <n>]\n\
        ferric chem --eval | eval\n\
-         --in <exp.sd> [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--per-atom-out <path.tsv|path.jsonl>] [--limit <n>]\n"
+         --in <exp.sd> [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--scaffolds-table <path.bin>] [--per-atom-out <path.tsv|path.jsonl>] [--limit <n>]\n"
 }
 
 pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
@@ -104,6 +105,7 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
     let mut details = false;
     let mut hose_table_path: Option<PathBuf> = None;
     let mut gnn_weights_path: Option<PathBuf> = None;
+    let mut scaffolds_table_path: Option<PathBuf> = None;
     let mut min_sphere = 0usize;
     let mut min_sphere_explicit = false;
     let mut min_count = 1u16;
@@ -220,6 +222,13 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
                         "missing path for --gnn-weights".to_string()
                     })?));
             }
+            "--scaffolds-table" => {
+                i += 1;
+                scaffolds_table_path =
+                    Some(PathBuf::from(slice.get(i).ok_or_else(|| {
+                        "missing path for --scaffolds-table".to_string()
+                    })?));
+            }
             "--build-hose" => {
                 build_hose = true;
             }
@@ -308,6 +317,9 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
         if gnn_weights_path.is_some() {
             rejected.push("--gnn-weights");
         }
+        if scaffolds_table_path.is_some() {
+            rejected.push("--scaffolds-table");
+        }
         if per_atom_out.is_some() {
             rejected.push("--per-atom-out");
         }
@@ -335,6 +347,17 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
             predictor_mode.as_str()
         ));
     }
+    if scaffolds_table_path.is_some()
+        && matches!(
+            predictor_mode,
+            NmrPredictorMode::HoseOnly | NmrPredictorMode::Additivity
+        )
+    {
+        return Err(format!(
+            "--scaffolds-table cannot be used with --predictor {} (GNN is disabled in this mode)",
+            predictor_mode.as_str()
+        ));
+    }
     if hose_table_path.is_some()
         && matches!(
             predictor_mode,
@@ -353,6 +376,10 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
     };
     let custom_gnn = match &gnn_weights_path {
         Some(p) => Some(load_gnn_weights(p)?),
+        None => None,
+    };
+    let custom_scaffolds = match &scaffolds_table_path {
+        Some(p) => Some(load_train_scaffolds(p)?),
         None => None,
     };
 
@@ -401,7 +428,13 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
             custom_hose: custom_hose.as_ref(),
             custom_gnn: custom_gnn.as_ref(),
         };
-        return run_eval_sdf(&sdf_path, &opts, limit, per_atom_out.as_deref());
+        return run_eval_sdf(
+            &sdf_path,
+            &opts,
+            custom_scaffolds.as_ref(),
+            limit,
+            per_atom_out.as_deref(),
+        );
     }
 
     {
@@ -544,8 +577,12 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
         custom_hose: custom_hose.as_ref(),
         custom_gnn: custom_gnn.as_ref(),
     };
-    let h1 = predict_nmr_with_options(&amol, NmrNucleus::H1, Some(&solvent), &pred_opts);
-    let c13 = predict_nmr_with_options(&amol, NmrNucleus::C13, Some(&solvent), &pred_opts);
+    let (c13, h1) = try_predict_nmr_both_with_options_and_scaffolds(
+        &amol,
+        Some(&solvent),
+        &pred_opts,
+        custom_scaffolds.as_ref(),
+    )?;
 
     let (h1_fb, h1_fb_labels) = collect_fallback_signals(&h1, predictor_mode);
     let (c13_fb, c13_fb_labels) = collect_fallback_signals(&c13, predictor_mode);
@@ -748,6 +785,13 @@ fn load_gnn_weights(path: &Path) -> Result<NmrGnnEnsemble, String> {
         }
     }
     Ok(bundle)
+}
+
+fn load_train_scaffolds(path: &Path) -> Result<TrainScaffoldTable, String> {
+    let bytes = fs::read(path)
+        .map_err(|e| format!("failed to read scaffold table {}: {e}", path.display()))?;
+    TrainScaffoldTable::from_bytes(&bytes)
+        .map_err(|e| format!("invalid scaffold table {}: {e}", path.display()))
 }
 
 // ============================================================================
@@ -1348,6 +1392,7 @@ impl PerAtomWriter {
 fn run_eval_sdf(
     sdf_path: &Path,
     opts: &NmrPredictOptions<'_>,
+    custom_scaffolds: Option<&TrainScaffoldTable>,
     limit: Option<usize>,
     per_atom_out: Option<&Path>,
 ) -> Result<(), String> {
@@ -1374,8 +1419,42 @@ fn run_eval_sdf(
             .map(|s| solvent_to_physics(Some(s)).canonical_key)
             .unwrap_or(rec.solvent_name);
 
-        if !rec.c13_targets.is_empty() {
-            let pred_c = predict_nmr_with_options(&rec.analyt, NmrNucleus::C13, solv_opt, opts);
+        let (pred_c_opt, pred_h_opt) = if !rec.c13_targets.is_empty() && !rec.h1_targets.is_empty()
+        {
+            let (pred_c, pred_h) = try_predict_nmr_both_with_options_and_scaffolds(
+                &rec.analyt,
+                solv_opt,
+                opts,
+                custom_scaffolds,
+            )?;
+            (Some(pred_c), Some(pred_h))
+        } else if !rec.c13_targets.is_empty() {
+            (
+                Some(try_predict_nmr_with_options_and_scaffolds(
+                    &rec.analyt,
+                    NmrNucleus::C13,
+                    solv_opt,
+                    opts,
+                    custom_scaffolds,
+                )?),
+                None,
+            )
+        } else if !rec.h1_targets.is_empty() {
+            (
+                None,
+                Some(try_predict_nmr_with_options_and_scaffolds(
+                    &rec.analyt,
+                    NmrNucleus::H1,
+                    solv_opt,
+                    opts,
+                    custom_scaffolds,
+                )?),
+            )
+        } else {
+            (None, None)
+        };
+
+        if let Some(pred_c) = pred_c_opt.as_ref() {
             let mut atom_map: HashMap<usize, (f64, f64, ShiftSource)> = HashMap::new();
             for sig in &pred_c.signals {
                 for &ai in &sig.atoms {
@@ -1410,8 +1489,7 @@ fn run_eval_sdf(
             }
         }
 
-        if !rec.h1_targets.is_empty() {
-            let pred_h = predict_nmr_with_options(&rec.analyt, NmrNucleus::H1, solv_opt, opts);
+        if let Some(pred_h) = pred_h_opt.as_ref() {
             let mut atom_map: HashMap<usize, (f64, f64, ShiftSource)> = HashMap::new();
             for sig in &pred_h.signals {
                 for &ai in &sig.atoms {

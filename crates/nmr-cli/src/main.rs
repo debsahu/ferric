@@ -251,9 +251,9 @@ fn usage() -> String {
        ferric dag             preset|validate|compile|run [--in <dag_or_manifest.json>] [-o <out.json>] [--out-dir <dir>] [--star <ref.str>] [--peaks <peaks.tsv>] [--nef <proj.nef>] [--cache <cache.json>] [--dry-run] [--demo]\n\
        ferric export-fig      --out-dir <dir> [--panel all|hsqc|strips|pdb-s2|nmr1d-stack|dosy|metabolomics|exchange|octet]\n\
        ferric export-tour     --out-dir <dir> [--module all|01..08|<slug>] [--render-videos] [--keyframes-only] [--width 1280] [--height 720] [--fps 30]\n\
-       ferric chem [info]     (--smiles <smi> | --name <name> | --inchi <inchi> | --peptide <seq> | --input <file>) [--out <file.{{cdxml,cdx,oct,mol,sdf,smi,inchi,svg,pdf,png,jdx}}>] [--solvent CDCl3] [--mhz 400] [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--details]\n\
+       ferric chem [info]     (--smiles <smi> | --name <name> | --inchi <inchi> | --peptide <seq> | --input <file>) [--out <file.{{cdxml,cdx,oct,mol,sdf,smi,inchi,svg,pdf,png,jdx}}>] [--solvent CDCl3] [--mhz 400] [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--scaffolds-table <path.bin>] [--details]\n\
        ferric chem --build-hose|build-hose --in <nmrshiftdb2.sd> --out <table.onmr> [--min-sphere 0..6] [--min-count <u16>] [--limit <n>]\n\
-       ferric chem --eval|eval --in <exp.sd> [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--per-atom-out <path.tsv|path.jsonl>] [--limit <n>]\n",
+       ferric chem --eval|eval --in <exp.sd> [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--scaffolds-table <path.bin>] [--per-atom-out <path.tsv|path.jsonl>] [--limit <n>]\n",
         version_string()
     )
 }
