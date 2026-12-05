@@ -60,6 +60,16 @@ pub const LAYER_NORM_EPS: f32 = 1e-5;
 /// Minimum positive standard deviation floor (ppm) for softplus readout.
 pub const SIGMA_FLOOR: f32 = 1e-3;
 
+/// Per-atom `(mu, sd)` prediction vectors for simultaneous `(13C, 1H)` dual-head GNN forward passes.
+pub type DualHeadShiftPairs = (Vec<(f64, f64)>, Vec<(f64, f64)>);
+
+/// Simultaneous `(13C, 1H, scaffold_hash)` predictions returned by ensemble dual-head inference.
+pub type DualHeadAtomPredictions = (
+    Vec<AtomShiftPrediction>,
+    Vec<AtomShiftPrediction>,
+    Option<u64>,
+);
+
 /// Compact quantized model bundle magic header and format versions.
 pub const FERRIC_NMRGNN_MAGIC: &[u8; 8] = b"FNMRGN01";
 pub const FERRIC_NMRGNN_VERSION: u32 = 1;
@@ -2875,7 +2885,6 @@ impl QuantLinear {
                     in_dim,
                 );
             }
-            return;
         }
         #[cfg(not(target_arch = "aarch64"))]
         for (r, out_val) in out.iter_mut().enumerate() {
@@ -3605,6 +3614,7 @@ unsafe fn neon_quant_matvec(
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
+#[allow(clippy::too_many_arguments)]
 unsafe fn neon_gemm_4x4_f32(
     w0: *const f32,
     w1: *const f32,
@@ -3816,6 +3826,7 @@ unsafe fn neon_gemm_4x4_f32(
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
+#[allow(clippy::too_many_arguments)]
 unsafe fn neon_gemm_tail_rows_f32(
     w_base: *const f32,
     bias: &[f32],
@@ -3993,6 +4004,7 @@ unsafe fn neon_gemm_btiled_f32(
 }
 
 #[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn neon_forward_batch_panel4(
     weights_i8: &[i8],
     scales: &[f32],
@@ -4159,7 +4171,7 @@ impl LayerNormParams {
                 c += 1;
             }
             let inv_std = 1.0f32 / (vsum / n + LAYER_NORM_EPS).sqrt();
-            return (mean, inv_std);
+            (mean, inv_std)
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -4231,7 +4243,6 @@ impl LayerNormParams {
                     c += 1;
                 }
             }
-            return;
         }
         #[cfg(not(target_arch = "aarch64"))]
         for ((xv, &g), &b) in x.iter_mut().zip(self.gamma.iter()).zip(self.beta.iter()) {
@@ -4276,7 +4287,6 @@ impl LayerNormParams {
                     c += 1;
                 }
             }
-            return;
         }
         #[cfg(not(target_arch = "aarch64"))]
         for ((xv, &g), &b) in x.iter_mut().zip(self.gamma.iter()).zip(self.beta.iter()) {
@@ -4324,7 +4334,6 @@ impl LayerNormParams {
                     c += 1;
                 }
             }
-            return;
         }
         #[cfg(not(target_arch = "aarch64"))]
         for (((&ev, dv), &g), &b) in ee
@@ -4406,7 +4415,6 @@ fn accumulate_gated_edge_messages_f64(
                 k += 1;
             }
         }
-        return;
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -4774,7 +4782,7 @@ impl NmrGnnV2Member {
     pub fn forward_both(
         &self,
         features: &NmrGraphFeatures,
-    ) -> Result<(Vec<(f64, f64)>, Vec<(f64, f64)>), NmrGnnError> {
+    ) -> Result<DualHeadShiftPairs, NmrGnnError> {
         let mut ws = V2ForwardWorkspace::default();
         self.forward_both_with_ws(features, &mut ws)
     }
@@ -4801,7 +4809,7 @@ impl NmrGnnV2Member {
         &self,
         features: &NmrGraphFeatures,
         ws: &mut V2ForwardWorkspace,
-    ) -> Result<(Vec<(f64, f64)>, Vec<(f64, f64)>), NmrGnnError> {
+    ) -> Result<DualHeadShiftPairs, NmrGnnError> {
         if !self.shared_dual_head {
             return Err(NmrGnnError::InvalidFormat(
                 "NmrGnnV2Member::forward_both requires shared_dual_head == true".to_string(),
@@ -5859,14 +5867,7 @@ impl NmrGnnBundle {
         mol: &AnalytMol,
         solvent: Option<&str>,
         allow_untrained: bool,
-    ) -> Result<
-        (
-            Vec<AtomShiftPrediction>,
-            Vec<AtomShiftPrediction>,
-            Option<u64>,
-        ),
-        NmrGnnError,
-    > {
+    ) -> Result<DualHeadAtomPredictions, NmrGnnError> {
         let features = self.extract_graph_features_for_bundle(mol, solvent)?;
         let scaffold_hash = compute_murcko_scaffold_hash(&features);
         let (all_c13, all_h1) = self.forward_both_heavy_atoms(&features, allow_untrained)?;

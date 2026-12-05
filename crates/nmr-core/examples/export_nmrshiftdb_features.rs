@@ -827,6 +827,7 @@ fn finalize_onmr_table(
     table
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_build_hose(
     features_dir: Option<&Path>,
     sdf_path: Option<&Path>,

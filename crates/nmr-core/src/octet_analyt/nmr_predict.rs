@@ -5366,7 +5366,10 @@ fn is_isolated_halide_acid(env: &TopologicalEnv, idx: usize) -> bool {
     env.edges[idx].is_empty() && matches!(env.atoms[idx].el.as_str(), "F" | "Cl" | "Br" | "I")
 }
 
-fn partition_in_domain_components(mol: &AnalytMol) -> (Vec<(Vec<usize>, Vec<usize>)>, bool) {
+type InDomainComponent = (Vec<usize>, Vec<usize>);
+type AtomShiftMetaMap = HashMap<usize, (f64, f64, bool)>;
+
+fn partition_in_domain_components(mol: &AnalytMol) -> (Vec<InDomainComponent>, bool) {
     let n = mol.atoms.len();
     let mut adj = vec![Vec::new(); n];
     for (bi, b) in mol.bonds.iter().enumerate() {
@@ -5539,13 +5542,7 @@ fn predict_gnn_both_in_domain_atoms(
     solvent: Option<&str>,
     gnn: &NmrGnnEnsemble,
     train_scaffolds: Option<&TrainScaffoldTable>,
-) -> Result<
-    (
-        HashMap<usize, (f64, f64, bool)>,
-        HashMap<usize, (f64, f64, bool)>,
-    ),
-    String,
-> {
+) -> Result<(AtomShiftMetaMap, AtomShiftMetaMap), String> {
     if !gnn.weights_trained {
         return Err(NmrGnnError::UntrainedWeights.to_string());
     }
