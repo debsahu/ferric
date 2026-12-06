@@ -2083,6 +2083,20 @@ pub fn evaluate_dataset_qc_with_gate(
     let inter_exp_c13_offset_warn = c13_ca_consistency.warn_triggered;
     let max_inter_exp_ca_drift_ppm = c13_ca_consistency.max_abs_drift_ppm;
 
+    let has_global_ca_cb = systems.iter().any(|ss| {
+        ss.cands
+            .iter()
+            .any(|((nuc, _), v)| !v.is_empty() && (nuc == "CA" || nuc == "CB"))
+    });
+    let has_global_ha_hb = systems.iter().any(|ss| {
+        ss.cands
+            .iter()
+            .any(|((nuc, _), v)| !v.is_empty() && (nuc == "HA" || nuc == "HB"))
+    });
+    // Support HA/HB-only backbone suites (`HN(CA)HA` + `HBHA(CO)NH`) without altering carbon QC
+    // metrics on any dataset containing `CA` or `CB` observations.
+    let use_ha_hb_aliphatic = !has_global_ca_cb && has_global_ha_hb;
+
     let aliphatic_support_frac = if systems.is_empty() {
         1.0
     } else {
@@ -2096,9 +2110,14 @@ pub fn evaluate_dataset_qc_with_gate(
             let n_aliph = systems
                 .iter()
                 .filter(|ss| {
-                    ss.cands
-                        .iter()
-                        .any(|((nuc, _), v)| !v.is_empty() && (nuc == "CA" || nuc == "CB"))
+                    ss.cands.iter().any(|((nuc, _), v)| {
+                        !v.is_empty()
+                            && if use_ha_hb_aliphatic {
+                                nuc == "HA" || nuc == "HB"
+                            } else {
+                                nuc == "CA" || nuc == "CB"
+                            }
+                    })
                 })
                 .count();
             (n_aliph as f64) / (n_carbon_backed as f64)
@@ -2147,7 +2166,12 @@ pub fn evaluate_dataset_qc_with_gate(
     }
 
     let has_resolved_bidir_aliphatic = |ss: &SpinSystem| -> bool {
-        for nuc in ["CA", "CB"] {
+        let nuclei: &[(&str, f64)] = if use_ha_hb_aliphatic {
+            &[("HA", 0.035), ("HB", 0.035)]
+        } else {
+            &[("CA", 0.18), ("CB", 0.18)]
+        };
+        for &(nuc, sep_min) in nuclei {
             let Some(c0) = ss.cands.get(&(nuc.to_string(), 0)) else {
                 continue;
             };
@@ -2157,7 +2181,7 @@ pub fn evaluate_dataset_qc_with_gate(
             let resolved = c0.iter().any(|&(v0, sup0)| {
                 cm1.iter().any(|&(vm1, supm1)| {
                     supm1 > 0
-                        && ((sup0 > 0 && (v0 - vm1).abs() > 0.18) || (sup0 == 0 && supm1 >= 2))
+                        && ((sup0 > 0 && (v0 - vm1).abs() > sep_min) || (sup0 == 0 && supm1 >= 2))
                 })
             });
             if resolved {
@@ -2203,6 +2227,7 @@ pub fn evaluate_dataset_qc_with_gate(
             (0.0, 0.0, 0.0)
         } else {
             let p_mat = pair_matrix(systems, score_cfg);
+            let seq_ids_opt = score_cfg.seq_ids.as_deref();
             let mut linkable_assigned = 0usize;
             let mut linked_assigned = 0usize;
             let mut corr_linked_assigned = 0usize;
@@ -2211,8 +2236,12 @@ pub fn evaluate_dataset_qc_with_gate(
                 if s < 0 {
                     continue;
                 }
-                let can_prev = k >= 2 && norm_seq[k - 1] != "PRO";
-                let can_next = k + 1 < k_len && norm_seq[k + 1] != "PRO";
+                let can_prev = k >= 2
+                    && crate::sequence::is_adjacent_pair(seq_ids_opt, k - 1)
+                    && norm_seq[k - 1] != "PRO";
+                let can_next = k + 1 < k_len
+                    && crate::sequence::is_adjacent_pair(seq_ids_opt, k)
+                    && norm_seq[k + 1] != "PRO";
                 if !can_prev && !can_next {
                     continue;
                 }
@@ -2246,7 +2275,10 @@ pub fn evaluate_dataset_qc_with_gate(
                     continue;
                 }
                 let mut seg_end = seg_start;
-                while seg_end + 1 < k_len && norm_seq[seg_end + 1] != "PRO" {
+                while seg_end + 1 < k_len
+                    && crate::sequence::is_adjacent_pair(seq_ids_opt, seg_end)
+                    && norm_seq[seg_end + 1] != "PRO"
+                {
                     seg_end += 1;
                 }
                 let seg_len = seg_end - seg_start + 1;

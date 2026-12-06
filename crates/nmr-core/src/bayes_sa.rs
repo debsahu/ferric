@@ -32,7 +32,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::peaks::Peak;
 use crate::priors::{
-    covalent_atom_offset, delta_covalent, estimate_reference_offsets_detailed, one_to_three,
+    covalent_atom_offset, delta_covalent_with_seq_ids,
+    estimate_reference_offsets_detailed_with_seq_ids, one_to_three,
     sync_detailed_reference_offsets, DetailedReferenceOffsets, Priors, ShiftOffsets,
     COVALENT_COIL_WEIGHT, STANDARD_RESIDUES,
 };
@@ -204,6 +205,9 @@ pub struct BayesSaConfig {
     pub max_cands: usize,
     /// Hard user-locked `(spin_system, seq_index)` constraints.
     pub locked_assignments: Vec<LockedAssignment>,
+    /// Optional 1-to-1 residue numbers (`seq_ids.len() == sequence.len()`).
+    /// When present with gaps (`seq_ids[k] != seq_ids[k - 1] + 1`), gaps act as chain breaks.
+    pub seq_ids: Option<Vec<i32>>,
     /// Deterministic PRNG seed.
     pub seed: u64,
 }
@@ -242,6 +246,7 @@ impl Default for BayesSaConfig {
             tolerances: Tolerances::default(),
             max_cands: 3,
             locked_assignments: Vec::new(),
+            seq_ids: None,
             seed: 0,
         }
     }
@@ -283,6 +288,7 @@ impl BayesSaConfig {
                 .iter()
                 .map(|l| (l.spin_system, l.seq_index))
                 .collect(),
+            seq_ids: self.seq_ids.clone(),
         }
     }
 
@@ -341,6 +347,8 @@ pub struct BayesSaMatrices {
     pub resolved_locks: Vec<(usize, usize)>,
     /// Number of active unlocked non-Proline amide sequence positions $N_{\text{active}}$.
     pub active_slots: usize,
+    /// Per-edge sequential adjacency flags (`len == K.saturating_sub(1)`, `true` unless `seq_ids` has a gap).
+    pub edge_active: Vec<bool>,
 }
 
 /// Diagnostic and thermodynamic telemetry returned by `solve_bayes_sa` / `solve_bayes_sa_gpu`.
@@ -446,6 +454,8 @@ pub struct BayesPackedScoringInputs {
     pub lock_k_for_s: Vec<i32>,
     /// `K` locked spin system (`-1` if unlocked).
     pub lock_s_for_k: Vec<i32>,
+    /// `K` sequential adjacency flags (`edge_active[e] == 1` iff edge `(e, e + 1)` is bonded).
+    pub edge_active: Vec<u32>,
     pub applied_offsets: ShiftOffsets,
     pub detailed_offsets: DetailedReferenceOffsets,
     pub effective_priors: Priors,
@@ -715,7 +725,17 @@ fn compute_root_penalties_and_mu_null(
             sys_forbidden[s] = 1;
             continue;
         }
-        let has_any_ca = has_ca0[s] || has_cam1[s];
+        let has_global_ca = systems.iter().any(|ss| {
+            ss.cands
+                .iter()
+                .any(|((a, _), l)| a == "CA" && l.iter().any(|&(_, sup)| sup > 0))
+        });
+        let has_ha_hb_any = !has_global_ca
+            && ss
+                .cands
+                .iter()
+                .any(|((a, _), l)| (a == "HA" || a == "HB") && l.iter().any(|&(_, sup)| sup > 0));
+        let has_any_ca = has_ca0[s] || has_cam1[s] || has_ha_hb_any;
         // Only hard-forbid CA-less excess roots when they also have at most 1 uncorroborated peak;
         // multi-slot strips that lost CA due to missing-peak dropout get a soft penalty instead.
         if has_excess && !has_any_ca && obs_slots[s] <= 1 && max_sup[s] <= 1 {
@@ -989,6 +1009,15 @@ pub fn pack_bayes_scoring_inputs(
     let sys_extra_unary: Vec<f64> = weak_penalties.iter().map(|&w| w + mu_null).collect();
 
     // Estimate global reference offsets using only clean (non-artifact) spin systems
+    let seq_ids_opt = cfg.seq_ids.as_deref();
+    let edge_active_flags = crate::sequence::sequential_edges(k_len, seq_ids_opt);
+    let edge_active: Vec<u32> = {
+        let mut out = vec![0u32; k_len];
+        for (idx, &flag) in edge_active_flags.iter().enumerate() {
+            out[idx] = u32::from(flag);
+        }
+        out
+    };
     let raw_detailed = if cfg.auto_reference && !systems.is_empty() && !norm_seq.is_empty() {
         let clean_systems: Vec<SpinSystem> = systems
             .iter()
@@ -997,9 +1026,19 @@ pub fn pack_bayes_scoring_inputs(
             .map(|(_, ss)| ss.clone())
             .collect();
         if clean_systems.len() >= 4 {
-            estimate_reference_offsets_detailed(&clean_systems, &norm_seq, priors)
+            estimate_reference_offsets_detailed_with_seq_ids(
+                &clean_systems,
+                &norm_seq,
+                seq_ids_opt,
+                priors,
+            )
         } else {
-            estimate_reference_offsets_detailed(systems, &norm_seq, priors)
+            estimate_reference_offsets_detailed_with_seq_ids(
+                systems,
+                &norm_seq,
+                seq_ids_opt,
+                priors,
+            )
         }
     } else {
         DetailedReferenceOffsets::default()
@@ -1075,8 +1114,10 @@ pub fn pack_bayes_scoring_inputs(
             cnt_all[ri] += 1;
             if k >= 1 && r_str != "PRO" {
                 cnt_i[ri] += 1;
-                if let Some(prev_i) = residue_index(&norm_seq[k - 1]) {
-                    cnt_im1[prev_i] += 1;
+                if edge_active_flags[k - 1] {
+                    if let Some(prev_i) = residue_index(&norm_seq[k - 1]) {
+                        cnt_im1[prev_i] += 1;
+                    }
                 }
             }
         }
@@ -1164,8 +1205,8 @@ pub fn pack_bayes_scoring_inputs(
     const NATURAL_PRO_FRAC: f64 = 91.0 / 2508.0;
     for k in 0..k_len {
         let res_str = norm_seq[k].as_str();
-        let next_is_pro = k + 1 < k_len && norm_seq[k + 1] == "PRO";
-        let prev_str = if k > 0 {
+        let next_is_pro = k + 1 < k_len && edge_active_flags[k] && norm_seq[k + 1] == "PRO";
+        let prev_str = if k > 0 && edge_active_flags[k - 1] {
             norm_seq[k - 1].as_str()
         } else {
             "ALA"
@@ -1177,7 +1218,7 @@ pub fn pack_bayes_scoring_inputs(
             continue;
         };
         seq_res_idx[k] = r_idx as u32;
-        let cov = delta_covalent(&norm_seq, k);
+        let cov = delta_covalent_with_seq_ids(&norm_seq, seq_ids_opt, k);
 
         for (a_idx, &atom) in BAYES_CHANNEL_ATOMS.iter().enumerate() {
             let d_cov_mean = covalent_atom_offset(cov, atom);
@@ -1329,6 +1370,7 @@ pub fn pack_bayes_scoring_inputs(
         weak_penalties,
         lock_k_for_s,
         lock_s_for_k,
+        edge_active,
         applied_offsets,
         detailed_offsets,
         effective_priors,
@@ -1407,7 +1449,7 @@ fn eval_slot_log_bf_residue(
     bf_sum.max(1e-12).ln()
 }
 
-fn compute_spin_ln_z_bg(inp: &BayesPackedScoringInputs, s: usize) -> f64 {
+fn compute_spin_ln_z_bg(inp: &BayesPackedScoringInputs, s: usize) -> (f64, [f64; 3]) {
     let mut ln_bi = [0.0_f64; 3];
     for (c, ln_bi_c) in ln_bi.iter_mut().enumerate() {
         let mut terms = Vec::with_capacity(19);
@@ -1444,7 +1486,7 @@ fn compute_spin_ln_z_bg(inp: &BayesPackedScoringInputs, s: usize) -> f64 {
             joint9[3 * c + c_prev] = inp.log_p0_joint[3 * c + c_prev] + ln_bi[c] + ln_bim1[c_prev];
         }
     }
-    logsumexp_slice(&joint9)
+    (logsumexp_slice(&joint9), ln_bim1)
 }
 
 /// Compute `E_type`, `E_unary`, and `E_link` on the CPU from `systems`, `sequence`, and `priors`.
@@ -1462,6 +1504,9 @@ pub fn compute_bayes_energy_matrices(
 pub fn compute_bayes_matrices_from_packed(inp: &BayesPackedScoringInputs) -> BayesSaMatrices {
     let s_len = inp.s_len;
     let k_len = inp.k_len;
+    let edge_active: Vec<bool> = (0..k_len.saturating_sub(1))
+        .map(|e| inp.edge_active.get(e).copied().unwrap_or(1) != 0)
+        .collect();
     let mut e_type = Matrix2D::filled(s_len, k_len, FORBID_ENERGY);
     let mut e_unary = Matrix2D::filled(s_len, k_len, FORBID_ENERGY);
     let mut e_link = Matrix2D::filled(s_len, s_len, 0.0);
@@ -1478,17 +1523,19 @@ pub fn compute_bayes_matrices_from_packed(inp: &BayesPackedScoringInputs) -> Bay
             effective_priors: inp.effective_priors.clone(),
             resolved_locks: inp.resolved_locks.clone(),
             active_slots: inp.active_slots,
+            edge_active,
         };
     }
 
-    let ln_z_bg: Vec<f64> = (0..s_len).map(|s| compute_spin_ln_z_bg(inp, s)).collect();
+    let ln_z_bg: Vec<(f64, [f64; 3])> = (0..s_len).map(|s| compute_spin_ln_z_bg(inp, s)).collect();
 
-    for (s, &ln_z_bg_s) in ln_z_bg.iter().enumerate() {
+    for (s, &(ln_z_bg_s, ln_bim1_s)) in ln_z_bg.iter().enumerate() {
         for k in 1..k_len {
             let rk = inp.seq_res_idx[k];
             if rk == PRO_RES_IDX {
                 continue;
             }
+            let has_prev = edge_active[k - 1];
             let is_exact_lock =
                 inp.lock_k_for_s[s] == (k as i32) && inp.lock_s_for_k[k] == (s as i32);
             if !is_exact_lock {
@@ -1498,15 +1545,14 @@ pub fn compute_bayes_matrices_from_packed(inp: &BayesPackedScoringInputs) -> Bay
                 if inp.sys_forbidden[s] != 0 {
                     continue;
                 }
-                let rkm1 = inp.seq_res_idx[k - 1];
-                if inp.sys_ca_less_forbid[s] != 0 && rk != GLY_RES_IDX && rkm1 != PRO_RES_IDX {
+                let rkm1_is_pro = has_prev && inp.seq_res_idx[k - 1] == PRO_RES_IDX;
+                if inp.sys_ca_less_forbid[s] != 0 && rk != GLY_RES_IDX && !rkm1_is_pro {
                     continue;
                 }
             }
 
-            let raw_et = if rk < 20 && inp.seq_res_idx[k - 1] < 20 {
+            let raw_et = if rk < 20 && (!has_prev || inp.seq_res_idx[k - 1] < 20) {
                 let rk_u = rk as usize;
-                let rkm1_u = inp.seq_res_idx[k - 1] as usize;
                 let mut ll_i = [0.0_f64; 3];
                 for (c, ll_i_c) in ll_i.iter_mut().enumerate() {
                     let mut acc = 0.0_f64;
@@ -1515,22 +1561,28 @@ pub fn compute_bayes_matrices_from_packed(inp: &BayesPackedScoringInputs) -> Bay
                     }
                     *ll_i_c = acc;
                 }
-                let mut ll_im1 = [0.0_f64; 3];
-                for (c_prev, ll_im1_c) in ll_im1.iter_mut().enumerate() {
-                    let mut acc = 0.0_f64;
-                    for a_idx in 0..4 {
-                        acc += eval_slot_log_bf_residue(
-                            inp,
-                            s,
-                            6 + a_idx,
-                            a_idx,
-                            rkm1_u,
-                            c_prev,
-                            Some(k - 1),
-                        );
+                let ll_im1 = if has_prev {
+                    let rkm1_u = inp.seq_res_idx[k - 1] as usize;
+                    let mut out = [0.0_f64; 3];
+                    for (c_prev, ll_im1_c) in out.iter_mut().enumerate() {
+                        let mut acc = 0.0_f64;
+                        for a_idx in 0..4 {
+                            acc += eval_slot_log_bf_residue(
+                                inp,
+                                s,
+                                6 + a_idx,
+                                a_idx,
+                                rkm1_u,
+                                c_prev,
+                                Some(k - 1),
+                            );
+                        }
+                        *ll_im1_c = acc;
                     }
-                    *ll_im1_c = acc;
-                }
+                    out
+                } else {
+                    ln_bim1_s
+                };
                 let mut joint9 = [0.0_f64; 9];
                 for c in 0..3 {
                     for c_prev in 0..3 {
@@ -1614,6 +1666,7 @@ pub fn compute_bayes_matrices_from_packed(inp: &BayesPackedScoringInputs) -> Bay
         effective_priors: inp.effective_priors.clone(),
         resolved_locks: inp.resolved_locks.clone(),
         active_slots: inp.active_slots,
+        edge_active,
     }
 }
 
@@ -1647,7 +1700,7 @@ pub fn evaluate_state_energy(at: &[i32], matrices: &BayesSaMatrices) -> Result<f
         }
     }
     for k in 1..k_len {
-        if at[k - 1] >= 0 && at[k] >= 0 {
+        if matrices.edge_active[k - 1] && at[k - 1] >= 0 && at[k] >= 0 {
             total += matrices.e_link.get(at[k - 1] as usize, at[k] as usize);
         }
     }
@@ -1790,7 +1843,7 @@ pub fn build_bayes_move_tables(matrices: &BayesSaMatrices, cfg: &BayesSaConfig) 
             for &k_u32 in &free_k {
                 let k = k_u32 as usize;
                 // Left neighbor k - 1
-                if k > 1 {
+                if k > 1 && matrices.edge_active[k - 1] {
                     let km1 = k - 1;
                     if lock_at_k[km1] >= 0 {
                         let p = lock_at_k[km1] as usize;
@@ -1832,7 +1885,7 @@ pub fn build_bayes_move_tables(matrices: &BayesSaMatrices, cfg: &BayesSaConfig) 
                     }
                 }
                 // Right neighbor k + 1
-                if k + 1 < k_len {
+                if k + 1 < k_len && matrices.edge_active[k] {
                     let kp1 = k + 1;
                     if lock_at_k[kp1] >= 0 {
                         let t = lock_at_k[kp1] as usize;
@@ -2091,24 +2144,37 @@ struct CpuReplicaState {
 }
 
 #[inline]
-fn site_energy(at: &[i32], e_unary: &Matrix2D, e_link: &Matrix2D, k: usize) -> f64 {
+fn site_energy(
+    at: &[i32],
+    e_unary: &Matrix2D,
+    e_link: &Matrix2D,
+    edge_active: &[bool],
+    k: usize,
+) -> f64 {
     let s = at[k];
     if s < 0 {
         return 0.0;
     }
     let su = s as usize;
     let mut e = e_unary.get(su, k);
-    if k > 0 && at[k - 1] >= 0 {
+    if k > 0 && edge_active[k - 1] && at[k - 1] >= 0 {
         e += e_link.get(at[k - 1] as usize, su);
     }
-    if k + 1 < at.len() && at[k + 1] >= 0 {
+    if k + 1 < at.len() && edge_active[k] && at[k + 1] >= 0 {
         e += e_link.get(su, at[k + 1] as usize);
     }
     e
 }
 
 #[inline]
-fn two_site_energy(at: &[i32], e_unary: &Matrix2D, e_link: &Matrix2D, ka: usize, kb: usize) -> f64 {
+fn two_site_energy(
+    at: &[i32],
+    e_unary: &Matrix2D,
+    e_link: &Matrix2D,
+    edge_active: &[bool],
+    ka: usize,
+    kb: usize,
+) -> f64 {
     let (lo, hi) = if ka < kb { (ka, kb) } else { (kb, ka) };
     let slo = at[lo];
     let shi = at[hi];
@@ -2116,20 +2182,20 @@ fn two_site_energy(at: &[i32], e_unary: &Matrix2D, e_link: &Matrix2D, ka: usize,
     if slo >= 0 {
         let su = slo as usize;
         e += e_unary.get(su, lo);
-        if lo > 0 && at[lo - 1] >= 0 {
+        if lo > 0 && edge_active[lo - 1] && at[lo - 1] >= 0 {
             e += e_link.get(at[lo - 1] as usize, su);
         }
-        if at[lo + 1] >= 0 {
+        if edge_active[lo] && at[lo + 1] >= 0 {
             e += e_link.get(su, at[lo + 1] as usize);
         }
     }
     if shi >= 0 {
         let su = shi as usize;
         e += e_unary.get(su, hi);
-        if hi > lo + 1 && at[hi - 1] >= 0 {
+        if hi > lo + 1 && edge_active[hi - 1] && at[hi - 1] >= 0 {
             e += e_link.get(at[hi - 1] as usize, su);
         }
-        if hi + 1 < at.len() && at[hi + 1] >= 0 {
+        if hi + 1 < at.len() && edge_active[hi] && at[hi + 1] >= 0 {
             e += e_link.get(su, at[hi + 1] as usize);
         }
     }
@@ -2141,6 +2207,7 @@ fn interval_energy(
     at: &[i32],
     e_unary: &Matrix2D,
     e_link: &Matrix2D,
+    edge_active: &[bool],
     start: usize,
     len: usize,
 ) -> f64 {
@@ -2154,7 +2221,7 @@ fn interval_energy(
     let edge_lo = start.max(1);
     let edge_hi = end.min(at.len().saturating_sub(1));
     for k in edge_lo..=edge_hi {
-        if k < at.len() && at[k - 1] >= 0 && at[k] >= 0 {
+        if k < at.len() && edge_active[k - 1] && at[k - 1] >= 0 && at[k] >= 0 {
             e += e_link.get(at[k - 1] as usize, at[k] as usize);
         }
     }
@@ -2162,10 +2229,12 @@ fn interval_energy(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn two_disjoint_spans_energy(
     at: &[i32],
     e_unary: &Matrix2D,
     e_link: &Matrix2D,
+    edge_active: &[bool],
     a_start: usize,
     a_len: usize,
     b_start: usize,
@@ -2176,9 +2245,9 @@ fn two_disjoint_spans_energy(
     } else {
         (b_start, b_len, a_start, a_len)
     };
-    let mut e = interval_energy(at, e_unary, e_link, lo_s, lo_len)
-        + interval_energy(at, e_unary, e_link, hi_s, hi_len);
-    if lo_s + lo_len == hi_s && at[hi_s - 1] >= 0 && at[hi_s] >= 0 {
+    let mut e = interval_energy(at, e_unary, e_link, edge_active, lo_s, lo_len)
+        + interval_energy(at, e_unary, e_link, edge_active, hi_s, hi_len);
+    if lo_s + lo_len == hi_s && edge_active[hi_s - 1] && at[hi_s - 1] >= 0 && at[hi_s] >= 0 {
         e -= e_link.get(at[hi_s - 1] as usize, at[hi_s] as usize);
     }
     e
@@ -2213,9 +2282,11 @@ fn in_list8(list8: &[i32], row: i32, target: i32) -> bool {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn pair_proposal_weight(
     at: &[i32],
     tables: &BayesMoveTables,
+    edge_active: &[bool],
     k: usize,
     s: i32,
     r_glob: f64,
@@ -2226,19 +2297,21 @@ fn pair_proposal_weight(
     if r_cand > 0.0 && in_cand_spins(tables, k, s) {
         w += r_cand;
     }
-    if k > 0 && in_list8(&tables.succ8, at[k - 1], s) {
+    if k > 0 && edge_active[k - 1] && in_list8(&tables.succ8, at[k - 1], s) {
         w += r_ext;
     }
-    if k + 1 < at.len() && in_list8(&tables.pred8, at[k + 1], s) {
+    if k + 1 < at.len() && edge_active[k] && in_list8(&tables.pred8, at[k + 1], s) {
         w += r_ext;
     }
     w
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn block_swap_proposal_weight(
     at: &[i32],
     tables: &BayesMoveTables,
+    edge_active: &[bool],
     ia: usize,
     ib: usize,
     l: usize,
@@ -2254,16 +2327,22 @@ fn block_swap_proposal_weight(
     let kb_end = tables.free_k[ib + l - 1] as usize;
 
     // Partner-guided stitching across interval boundaries
-    if ka0 > 1 && in_list8(&tables.succ8, at[ka0 - 1], at[kb0]) {
+    if ka0 > 1 && edge_active[ka0 - 1] && in_list8(&tables.succ8, at[ka0 - 1], at[kb0]) {
         w += r_guided;
     }
-    if kb0 > 1 && in_list8(&tables.succ8, at[kb0 - 1], at[ka0]) {
+    if kb0 > 1 && edge_active[kb0 - 1] && in_list8(&tables.succ8, at[kb0 - 1], at[ka0]) {
         w += r_guided;
     }
-    if ka_end + 1 < at.len() && in_list8(&tables.pred8, at[ka_end + 1], at[kb_end]) {
+    if ka_end + 1 < at.len()
+        && edge_active[ka_end]
+        && in_list8(&tables.pred8, at[ka_end + 1], at[kb_end])
+    {
         w += r_guided;
     }
-    if kb_end + 1 < at.len() && in_list8(&tables.pred8, at[kb_end + 1], at[ka_end]) {
+    if kb_end + 1 < at.len()
+        && edge_active[kb_end]
+        && in_list8(&tables.pred8, at[kb_end + 1], at[ka_end])
+    {
         w += r_guided;
     }
 
@@ -2297,6 +2376,7 @@ fn run_cpu_replica_stage(
     let k_len = matrices.e_unary.cols;
     let e_u = &matrices.e_unary;
     let e_l = &matrices.e_link;
+    let edge_active = &matrices.edge_active;
 
     if n_fk == 0 || n_fs == 0 || steps == 0 {
         return ReplicaStageStats {
@@ -2357,10 +2437,10 @@ fn run_cpu_replica_stage(
                     && (s1 < 0 || e_u.get(s1 as usize, k2) < FORBID_ENERGY * 0.5)
                     && (s2 < 0 || e_u.get(s2 as usize, k1) < FORBID_ENERGY * 0.5)
                 {
-                    let before = two_site_energy(&rep.at, e_u, e_l, k1, k2);
+                    let before = two_site_energy(&rep.at, e_u, e_l, edge_active, k1, k2);
                     rep.at[k1] = s2;
                     rep.at[k2] = s1;
-                    let after = two_site_energy(&rep.at, e_u, e_l, k1, k2);
+                    let after = two_site_energy(&rep.at, e_u, e_l, edge_active, k1, k2);
                     let de = after - before;
                     if de <= 0.0 || rep.rng.f64() < (-de * inv_t).exp() {
                         if s1 >= 0 {
@@ -2384,12 +2464,12 @@ fn run_cpu_replica_stage(
             let s_i32 = if sub >= 0.62 {
                 let use_left = rep.rng.f64() < 0.5;
                 let anchor = if use_left {
-                    if k > 0 {
+                    if k > 0 && edge_active[k - 1] {
                         rep.at[k - 1]
                     } else {
                         -1
                     }
-                } else if k + 1 < k_len {
+                } else if k + 1 < k_len && edge_active[k] {
                     rep.at[k + 1]
                 } else {
                     -1
@@ -2416,6 +2496,7 @@ fn run_cpu_replica_stage(
                     rep,
                     e_u,
                     e_l,
+                    edge_active,
                     tables,
                     k,
                     s_i32 as usize,
@@ -2467,7 +2548,7 @@ fn run_cpu_replica_stage(
                         let k_lo = tables.free_k[ia] as usize;
                         let k_hi = tables.free_k[ia + w - 1] as usize;
                         let span = k_hi - k_lo + 1;
-                        let before = interval_energy(&rep.at, e_u, e_l, k_lo, span);
+                        let before = interval_energy(&rep.at, e_u, e_l, edge_active, k_lo, span);
                         if shift_right {
                             let last_s = rep.at[tables.free_k[ia + w - 1] as usize];
                             for off in (1..w).rev() {
@@ -2483,7 +2564,7 @@ fn run_cpu_replica_stage(
                             }
                             rep.at[tables.free_k[ia + w - 1] as usize] = first_s;
                         }
-                        let after = interval_energy(&rep.at, e_u, e_l, k_lo, span);
+                        let after = interval_energy(&rep.at, e_u, e_l, edge_active, k_lo, span);
                         let de = after - before;
                         if de <= 0.0 || rep.rng.f64() < (-de * inv_t).exp() {
                             for off in 0..w {
@@ -2533,7 +2614,11 @@ fn run_cpu_replica_stage(
                             let stitch_left = rep.rng.f64() < 0.5;
                             let j = rep.rng.usize(8);
                             if stitch_left {
-                                let anc = if ka0 > 1 { rep.at[ka0 - 1] } else { -1 };
+                                let anc = if ka0 > 1 && edge_active[ka0 - 1] {
+                                    rep.at[ka0 - 1]
+                                } else {
+                                    -1
+                                };
                                 if anc >= 0 {
                                     let sp = tables.succ8[(anc as usize) * 8 + j];
                                     if sp >= 0 {
@@ -2555,7 +2640,7 @@ fn run_cpu_replica_stage(
                                     None
                                 }
                             } else {
-                                let anc = if ka_end + 1 < k_len {
+                                let anc = if ka_end + 1 < k_len && edge_active[ka_end] {
                                     rep.at[ka_end + 1]
                                 } else {
                                     -1
@@ -2648,10 +2733,23 @@ fn run_cpu_replica_stage(
                                     let b_span = kb_end - kb0 + 1;
 
                                     let w_fwd = block_swap_proposal_weight(
-                                        &rep.at, tables, ia, ib, l, m_start_f,
+                                        &rep.at,
+                                        tables,
+                                        edge_active,
+                                        ia,
+                                        ib,
+                                        l,
+                                        m_start_f,
                                     );
                                     let before = two_disjoint_spans_energy(
-                                        &rep.at, e_u, e_l, ka0, a_span, kb0, b_span,
+                                        &rep.at,
+                                        e_u,
+                                        e_l,
+                                        edge_active,
+                                        ka0,
+                                        a_span,
+                                        kb0,
+                                        b_span,
                                     );
                                     for off in 0..l {
                                         let ka = tables.free_k[ia + off] as usize;
@@ -2659,10 +2757,23 @@ fn run_cpu_replica_stage(
                                         rep.at.swap(ka, kb);
                                     }
                                     let after = two_disjoint_spans_energy(
-                                        &rep.at, e_u, e_l, ka0, a_span, kb0, b_span,
+                                        &rep.at,
+                                        e_u,
+                                        e_l,
+                                        edge_active,
+                                        ka0,
+                                        a_span,
+                                        kb0,
+                                        b_span,
                                     );
                                     let w_rev = block_swap_proposal_weight(
-                                        &rep.at, tables, ia, ib, l, m_start_f,
+                                        &rep.at,
+                                        tables,
+                                        edge_active,
+                                        ia,
+                                        ib,
+                                        l,
+                                        m_start_f,
                                     );
                                     let de = after - before;
                                     let log_acc = -de * inv_t + (w_rev / w_fwd).ln();
@@ -2736,6 +2847,7 @@ fn apply_mh_spin_slot_move(
     rep: &mut CpuReplicaState,
     e_u: &Matrix2D,
     e_l: &Matrix2D,
+    edge_active: &[bool],
     tables: &BayesMoveTables,
     k: usize,
     s: usize,
@@ -2753,7 +2865,7 @@ fn apply_mh_spin_slot_move(
 
     if t == s_i32 {
         // Case 1: Delete s from slot k to null (-1); neighbor slots unchanged => log_q == 0
-        let before = site_energy(&rep.at, e_u, e_l, k);
+        let before = site_energy(&rep.at, e_u, e_l, edge_active, k);
         rep.at[k] = -1;
         let de = -before;
         if de <= 0.0 || rep.rng.f64() < (-de * inv_t).exp() {
@@ -2768,9 +2880,9 @@ fn apply_mh_spin_slot_move(
         if e_u.get(s, k) >= FORBID_ENERGY * 0.5 {
             return;
         }
-        let before = site_energy(&rep.at, e_u, e_l, k);
+        let before = site_energy(&rep.at, e_u, e_l, edge_active, k);
         rep.at[k] = s_i32;
-        let after = site_energy(&rep.at, e_u, e_l, k);
+        let after = site_energy(&rep.at, e_u, e_l, edge_active, k);
         let de = after - before;
         if de <= 0.0 || rep.rng.f64() < (-de * inv_t).exp() {
             rep.pos[s] = k as i32;
@@ -2804,20 +2916,29 @@ fn apply_mh_spin_slot_move(
             {
                 return;
             }
-            let w_fwd = pair_proposal_weight(&rep.at, tables, k, s_i32, r_glob, r_cand, r_ext)
-                * P_RESTORE_EVICT_BAYES
+            let w_fwd = pair_proposal_weight(
+                &rep.at,
+                tables,
+                edge_active,
+                k,
+                s_i32,
+                r_glob,
+                r_cand,
+                r_ext,
+            ) * P_RESTORE_EVICT_BAYES
                 * evict_slot_weight(tables, t, m, n_fk_f);
-            let before = two_site_energy(&rep.at, e_u, e_l, k, m);
+            let before = two_site_energy(&rep.at, e_u, e_l, edge_active, k, m);
             rep.at[k] = s_i32;
             rep.at[m] = t;
-            let after = two_site_energy(&rep.at, e_u, e_l, k, m);
+            let after = two_site_energy(&rep.at, e_u, e_l, edge_active, k, m);
             let p_ev_rev = if e_u.get(s, m) < FORBID_ENERGY * 0.5 {
                 P_EVICT_WHEN_SWAP_OK
             } else {
                 1.0
             };
             let w_rev =
-                pair_proposal_weight(&rep.at, tables, k, t, r_glob, r_cand, r_ext) * p_ev_rev;
+                pair_proposal_weight(&rep.at, tables, edge_active, k, t, r_glob, r_cand, r_ext)
+                    * p_ev_rev;
             let de = after - before;
             let log_acc = -de * inv_t + (w_rev / w_fwd).ln();
             if log_acc >= 0.0 || rep.rng.f64() < log_acc.exp() {
@@ -2831,11 +2952,21 @@ fn apply_mh_spin_slot_move(
             }
         } else {
             // Case 3a: Replace t at slot k with unassigned s (sending t to null -1)
-            let w_fwd = pair_proposal_weight(&rep.at, tables, k, s_i32, r_glob, r_cand, r_ext);
-            let w_rev = pair_proposal_weight(&rep.at, tables, k, t, r_glob, r_cand, r_ext);
-            let before = site_energy(&rep.at, e_u, e_l, k);
+            let w_fwd = pair_proposal_weight(
+                &rep.at,
+                tables,
+                edge_active,
+                k,
+                s_i32,
+                r_glob,
+                r_cand,
+                r_ext,
+            );
+            let w_rev =
+                pair_proposal_weight(&rep.at, tables, edge_active, k, t, r_glob, r_cand, r_ext);
+            let before = site_energy(&rep.at, e_u, e_l, edge_active, k);
             rep.at[k] = s_i32;
-            let after = site_energy(&rep.at, e_u, e_l, k);
+            let after = site_energy(&rep.at, e_u, e_l, edge_active, k);
             let de = after - before;
             let log_acc = -de * inv_t + (w_rev / w_fwd).ln();
             if log_acc >= 0.0 || rep.rng.f64() < log_acc.exp() {
@@ -2853,12 +2984,30 @@ fn apply_mh_spin_slot_move(
         if tables.unlocked_k_flag[ks_u] == 0 || e_u.get(s, k) >= FORBID_ENERGY * 0.5 {
             return;
         }
-        let w_fwd = pair_proposal_weight(&rep.at, tables, k, s_i32, r_glob, r_cand, r_ext);
-        let before = two_site_energy(&rep.at, e_u, e_l, k, ks_u);
+        let w_fwd = pair_proposal_weight(
+            &rep.at,
+            tables,
+            edge_active,
+            k,
+            s_i32,
+            r_glob,
+            r_cand,
+            r_ext,
+        );
+        let before = two_site_energy(&rep.at, e_u, e_l, edge_active, k, ks_u);
         rep.at[ks_u] = -1;
         rep.at[k] = s_i32;
-        let after = two_site_energy(&rep.at, e_u, e_l, k, ks_u);
-        let w_rev = pair_proposal_weight(&rep.at, tables, ks_u, s_i32, r_glob, r_cand, r_ext);
+        let after = two_site_energy(&rep.at, e_u, e_l, edge_active, k, ks_u);
+        let w_rev = pair_proposal_weight(
+            &rep.at,
+            tables,
+            edge_active,
+            ks_u,
+            s_i32,
+            r_glob,
+            r_cand,
+            r_ext,
+        );
         let de = after - before;
         let log_acc = -de * inv_t + (w_rev / w_fwd).ln();
         if log_acc >= 0.0 || rep.rng.f64() < log_acc.exp() {
@@ -2884,15 +3033,24 @@ fn apply_mh_spin_slot_move(
                 return;
             }
             let p_ev = if swap_ok { P_EVICT_WHEN_SWAP_OK } else { 1.0 };
-            let w_fwd =
-                pair_proposal_weight(&rep.at, tables, k, s_i32, r_glob, r_cand, r_ext) * p_ev;
-            let before = two_site_energy(&rep.at, e_u, e_l, k, ks_u);
+            let w_fwd = pair_proposal_weight(
+                &rep.at,
+                tables,
+                edge_active,
+                k,
+                s_i32,
+                r_glob,
+                r_cand,
+                r_ext,
+            ) * p_ev;
+            let before = two_site_energy(&rep.at, e_u, e_l, edge_active, k, ks_u);
             rep.at[ks_u] = -1;
             rep.at[k] = s_i32;
-            let after = two_site_energy(&rep.at, e_u, e_l, k, ks_u);
-            let w_rev = pair_proposal_weight(&rep.at, tables, k, t, r_glob, r_cand, r_ext)
-                * P_RESTORE_EVICT_BAYES
-                * evict_slot_weight(tables, s_i32, ks_u, n_fk_f);
+            let after = two_site_energy(&rep.at, e_u, e_l, edge_active, k, ks_u);
+            let w_rev =
+                pair_proposal_weight(&rep.at, tables, edge_active, k, t, r_glob, r_cand, r_ext)
+                    * P_RESTORE_EVICT_BAYES
+                    * evict_slot_weight(tables, s_i32, ks_u, n_fk_f);
             let de = after - before;
             let log_acc = -de * inv_t + (w_rev / w_fwd).ln();
             if log_acc >= 0.0 || rep.rng.f64() < log_acc.exp() {
@@ -2906,14 +3064,41 @@ fn apply_mh_spin_slot_move(
             }
         } else {
             // Case 5a: 2-Swap s (at ks) <-> t (at k)
-            let w_fwd = pair_proposal_weight(&rep.at, tables, k, s_i32, r_glob, r_cand, r_ext)
-                + pair_proposal_weight(&rep.at, tables, ks_u, t, r_glob, r_cand, r_ext);
-            let before = two_site_energy(&rep.at, e_u, e_l, k, ks_u);
+            let w_fwd = pair_proposal_weight(
+                &rep.at,
+                tables,
+                edge_active,
+                k,
+                s_i32,
+                r_glob,
+                r_cand,
+                r_ext,
+            ) + pair_proposal_weight(
+                &rep.at,
+                tables,
+                edge_active,
+                ks_u,
+                t,
+                r_glob,
+                r_cand,
+                r_ext,
+            );
+            let before = two_site_energy(&rep.at, e_u, e_l, edge_active, k, ks_u);
             rep.at[k] = s_i32;
             rep.at[ks_u] = t;
-            let after = two_site_energy(&rep.at, e_u, e_l, k, ks_u);
-            let w_rev = pair_proposal_weight(&rep.at, tables, k, t, r_glob, r_cand, r_ext)
-                + pair_proposal_weight(&rep.at, tables, ks_u, s_i32, r_glob, r_cand, r_ext);
+            let after = two_site_energy(&rep.at, e_u, e_l, edge_active, k, ks_u);
+            let w_rev =
+                pair_proposal_weight(&rep.at, tables, edge_active, k, t, r_glob, r_cand, r_ext)
+                    + pair_proposal_weight(
+                        &rep.at,
+                        tables,
+                        edge_active,
+                        ks_u,
+                        s_i32,
+                        r_glob,
+                        r_cand,
+                        r_ext,
+                    );
             let de = after - before;
             let log_acc = -de * inv_t + (w_rev / w_fwd).ln();
             if log_acc >= 0.0 || rep.rng.f64() < log_acc.exp() {
@@ -3197,9 +3382,11 @@ pub fn finalize_bayes_sa_from_replicas_for_engine(
                 continue;
             }
             let linked_left = k > 1
+                && matrices.edge_active[k - 1]
                 && winner_at[k - 1] >= 0
                 && matrices.e_link.get(winner_at[k - 1] as usize, s) <= -2.0;
             let linked_right = k + 1 < k_len
+                && matrices.edge_active[k]
                 && winner_at[k + 1] >= 0
                 && matrices.e_link.get(s, winner_at[k + 1] as usize) <= -2.0;
             let strong_link = (linked_left && linked_right)
@@ -3417,7 +3604,15 @@ fn synthesize_and_polish_mbr_consensus(
         }
     }
 
-    polish_bayes_state_zero_temp(&mut mbr_at, &mut mbr_pos, &locked_s, &locked_k, e_u, e_l);
+    polish_bayes_state_zero_temp(
+        &mut mbr_at,
+        &mut mbr_pos,
+        &locked_s,
+        &locked_k,
+        e_u,
+        e_l,
+        &matrices.edge_active,
+    );
 
     let mut win_at = seed_winner_at.to_vec();
     let mut win_pos = vec![-1i32; s_len];
@@ -3426,7 +3621,15 @@ fn synthesize_and_polish_mbr_consensus(
             win_pos[s_raw as usize] = k as i32;
         }
     }
-    polish_bayes_state_zero_temp(&mut win_at, &mut win_pos, &locked_s, &locked_k, e_u, e_l);
+    polish_bayes_state_zero_temp(
+        &mut win_at,
+        &mut win_pos,
+        &locked_s,
+        &locked_k,
+        e_u,
+        e_l,
+        &matrices.edge_active,
+    );
 
     let e_mbr = evaluate_state_energy(&mbr_at, matrices).unwrap_or(f64::INFINITY);
     let e_win = evaluate_state_energy(&win_at, matrices).unwrap_or(f64::INFINITY);
@@ -3446,6 +3649,7 @@ fn polish_bayes_state_zero_temp(
     locked_k: &[bool],
     e_u: &Matrix2D,
     e_l: &Matrix2D,
+    edge_active: &[bool],
 ) {
     let s_len = pos.len();
     let k_len = at.len();
@@ -3462,7 +3666,7 @@ fn polish_bayes_state_zero_temp(
                 continue;
             }
             let cur_s = at[k];
-            let cur_e = site_energy(at, e_u, e_l, k);
+            let cur_e = site_energy(at, e_u, e_l, edge_active, k);
             let mut best_cand = cur_s;
             let mut best_de = -1e-9_f64;
 
@@ -3475,10 +3679,10 @@ fn polish_bayes_state_zero_temp(
                     continue;
                 }
                 let mut cand_e = e_u.get(s, k);
-                if k > 0 && at[k - 1] >= 0 {
+                if k > 0 && edge_active[k - 1] && at[k - 1] >= 0 {
                     cand_e += e_l.get(at[k - 1] as usize, s);
                 }
-                if k + 1 < k_len && at[k + 1] >= 0 {
+                if k + 1 < k_len && edge_active[k] && at[k + 1] >= 0 {
                     cand_e += e_l.get(s, at[k + 1] as usize);
                 }
                 let de = cand_e - cur_e;
@@ -3518,10 +3722,10 @@ fn polish_bayes_state_zero_temp(
                 {
                     continue;
                 }
-                let before = two_site_energy(at, e_u, e_l, k1, k2);
+                let before = two_site_energy(at, e_u, e_l, edge_active, k1, k2);
                 at[k1] = s2;
                 at[k2] = s1;
-                let after = two_site_energy(at, e_u, e_l, k1, k2);
+                let after = two_site_energy(at, e_u, e_l, edge_active, k1, k2);
                 if after - before < -1e-9 {
                     if s1 >= 0 {
                         pos[s1 as usize] = k2 as i32;
@@ -3546,6 +3750,7 @@ fn polish_bayes_state_zero_temp(
             }
             let start = k;
             while k + 1 < k_len
+                && edge_active[k]
                 && at[k + 1] >= 0
                 && !locked_k[k + 1]
                 && e_l.get(at[k] as usize, at[k + 1] as usize) <= -2.0
@@ -3580,11 +3785,13 @@ fn polish_bayes_state_zero_temp(
                     if !ok {
                         continue;
                     }
-                    let before = two_disjoint_spans_energy(at, e_u, e_l, start, len, dst, len);
+                    let before =
+                        two_disjoint_spans_energy(at, e_u, e_l, edge_active, start, len, dst, len);
                     for off in 0..len {
                         at.swap(start + off, dst + off);
                     }
-                    let after = two_disjoint_spans_energy(at, e_u, e_l, start, len, dst, len);
+                    let after =
+                        two_disjoint_spans_energy(at, e_u, e_l, edge_active, start, len, dst, len);
                     for off in 0..len {
                         at.swap(start + off, dst + off);
                     }
@@ -3673,6 +3880,7 @@ fn compute_bayes_marginal_confidence(
 
     let e_u = &matrices.e_unary;
     let e_l = &matrices.e_link;
+    let edge_active = &matrices.edge_active;
 
     // Identify connected sequential stretches (`E_link(at[k], at[k+1]) <= -1.5`) and cooperative
     // multi-residue island support for large multi-domain sequences where independent replicas
@@ -3688,7 +3896,7 @@ fn compute_bayes_marginal_confidence(
             }
             let start = k;
             let mut neg_link_sum = 0.0_f64;
-            while k + 1 < k_len && at[k + 1] >= 0 {
+            while k + 1 < k_len && edge_active[k] && at[k + 1] >= 0 {
                 let el = e_l.get(at[k] as usize, at[k + 1] as usize);
                 if el <= -1.5 {
                     neg_link_sum += -el;
@@ -3709,7 +3917,7 @@ fn compute_bayes_marginal_confidence(
             if clen >= 4 && max_r >= 0.06 {
                 let mean_r = sum_r / (clen as f64);
                 let mean_neg_link = neg_link_sum / ((clen - 1) as f64);
-                let stretch_e = interval_energy(at, e_u, e_l, start, clen);
+                let stretch_e = interval_energy(at, e_u, e_l, edge_active, start, clen);
                 if stretch_e < -(1.5 * (clen as f64)) && mean_neg_link >= 3.5 {
                     let mut island_floor = 0.75 * mean_r;
                     if matrices.active_slots >= 180 && mean_r >= 0.06 && mean_neg_link >= 4.0 {
@@ -3741,11 +3949,11 @@ fn compute_bayes_marginal_confidence(
 
     let weighted_site_e = |spin: usize, slot: usize| -> f64 {
         let mut e = e_u.get(spin, slot);
-        if slot > 0 && at[slot - 1] >= 0 {
+        if slot > 0 && edge_active[slot - 1] && at[slot - 1] >= 0 {
             let sl = at[slot - 1] as usize;
             e += clamp_w(sl) * e_l.get(sl, spin);
         }
-        if slot + 1 < k_len && at[slot + 1] >= 0 {
+        if slot + 1 < k_len && edge_active[slot] && at[slot + 1] >= 0 {
             let sr = at[slot + 1] as usize;
             e += clamp_w(sr) * e_l.get(spin, sr);
         }
@@ -3765,7 +3973,8 @@ fn compute_bayes_marginal_confidence(
         let mut alt_part = e_self.clamp(-40.0, 20.0).exp();
 
         // Singleton caution when linkable neighbors exist in sequence
-        let can_link = (k > 1 && col_assignable[k - 1]) || (k + 1 < k_len && col_assignable[k + 1]);
+        let can_link = (k > 1 && edge_active[k - 1] && col_assignable[k - 1])
+            || (k + 1 < k_len && edge_active[k] && col_assignable[k + 1]);
         if can_link && chain_len[s] == 1 {
             alt_part += 0.22;
         }
@@ -3784,11 +3993,11 @@ fn compute_bayes_marginal_confidence(
                 continue;
             }
             let mut e_s_k2 = e_u.get(s, k2);
-            if k2 > 0 && k2 - 1 != k && at[k2 - 1] >= 0 {
+            if k2 > 0 && edge_active[k2 - 1] && k2 - 1 != k && at[k2 - 1] >= 0 {
                 let sl = at[k2 - 1] as usize;
                 e_s_k2 += clamp_w(sl) * e_l.get(sl, s);
             }
-            if k2 + 1 < k_len && k2 + 1 != k && at[k2 + 1] >= 0 {
+            if k2 + 1 < k_len && edge_active[k2] && k2 + 1 != k && at[k2 + 1] >= 0 {
                 let sr = at[k2 + 1] as usize;
                 e_s_k2 += clamp_w(sr) * e_l.get(s, sr);
             }
@@ -3806,29 +4015,31 @@ fn compute_bayes_marginal_confidence(
                     let (a, sa, b, sb) = if k < k2 { (k, s, k2, t) } else { (k2, t, k, s) };
                     let mut e_before = e_u.get(sa, a) + e_u.get(sb, b);
                     let mut e_after = e_u.get(sb, a) + e_u.get(sa, b);
-                    if a > 0 && at[a - 1] >= 0 {
+                    if a > 0 && edge_active[a - 1] && at[a - 1] >= 0 {
                         let sl = at[a - 1] as usize;
                         let w = clamp_w(sl);
                         e_before += w * e_l.get(sl, sa);
                         e_after += w * e_l.get(sl, sb);
                     }
-                    if b + 1 < k_len && at[b + 1] >= 0 {
+                    if b + 1 < k_len && edge_active[b] && at[b + 1] >= 0 {
                         let sr = at[b + 1] as usize;
                         let w = clamp_w(sr);
                         e_before += w * e_l.get(sb, sr);
                         e_after += w * e_l.get(sa, sr);
                     }
                     if a + 1 == b {
-                        e_before += e_l.get(sa, sb);
-                        e_after += e_l.get(sb, sa);
+                        if edge_active[a] {
+                            e_before += e_l.get(sa, sb);
+                            e_after += e_l.get(sb, sa);
+                        }
                     } else {
-                        if a + 1 < k_len && at[a + 1] >= 0 {
+                        if a + 1 < k_len && edge_active[a] && at[a + 1] >= 0 {
                             let ma = at[a + 1] as usize;
                             let w = clamp_w(ma);
                             e_before += w * e_l.get(sa, ma);
                             e_after += w * e_l.get(sb, ma);
                         }
-                        if b > 0 && at[b - 1] >= 0 {
+                        if b > 0 && edge_active[b - 1] && at[b - 1] >= 0 {
                             let mb = at[b - 1] as usize;
                             let w = clamp_w(mb);
                             e_before += w * e_l.get(mb, sb);

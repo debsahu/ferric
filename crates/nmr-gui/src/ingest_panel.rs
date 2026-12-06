@@ -37,7 +37,8 @@ use nmr_core::nmr1d::{
     load_1d_from_virtual_entries, prepare_loaded_1d_for_studio, Experiment1DKind, Spectrum1D,
 };
 use nmr_core::nmrstar::read_star_str;
-use nmr_core::priors::{one_to_three, three_to_one};
+use nmr_core::priors::three_to_one;
+use nmr_core::sequence::{parse_sequence_text, seq_ids_contiguous};
 use nmr_core::session::read_session_nef_str;
 use nmr_core::spectrum::{AxisPpm, MAX_SPECTRUM_POINTS};
 
@@ -457,6 +458,8 @@ pub const ALL_PULSE_CLASSES: &[PulseSequenceClass] = &[
     PulseSequenceClass::Hncoca,
     PulseSequenceClass::Hnco,
     PulseSequenceClass::Hncaco,
+    PulseSequenceClass::Hncaha,
+    PulseSequenceClass::Hbhaconh,
     PulseSequenceClass::Hncaconh,
     PulseSequenceClass::C13Hsqc,
     PulseSequenceClass::C13Hmqc,
@@ -524,6 +527,8 @@ pub fn pulse_class_display_label(cls: PulseSequenceClass) -> &'static str {
         PulseSequenceClass::Hncoca => "3D HN(CO)CA",
         PulseSequenceClass::Hncacb => "3D HNCACB",
         PulseSequenceClass::Cbcaconh => "3D CBCA(CO)NH",
+        PulseSequenceClass::Hncaha => "3D HN(CA)HA",
+        PulseSequenceClass::Hbhaconh => "3D HBHA(CO)NH",
         PulseSequenceClass::Ccconh => "3D CC(CO)NH",
         PulseSequenceClass::Hccconh => "3D H(CCO)NH",
         PulseSequenceClass::HcchTocsy => "3D HCCH-TOCSY",
@@ -579,66 +584,63 @@ pub fn should_select_experiment_by_default(exp: &ClassifiedExperiment) -> bool {
     exp.selected_by_default
 }
 
-/// Parse a sequence string (FASTA, raw 1-letter, or whitespace-separated 3-letter codes)
+/// Parse a sequence string (FASTA, raw 1-letter, unnumbered 3-letter, or numbered 3-letter `.seq`)
+/// into `(sequence, seq_ids)`.
+pub fn parse_sequence_three_letter_with_ids(
+    input: &str,
+    first_seq_id: i32,
+) -> (Vec<String>, Vec<i32>) {
+    parse_sequence_text(input, first_seq_id).unwrap_or_default()
+}
+
+/// Parse a sequence string (FASTA, raw 1-letter, or 3-letter `.seq` codes)
 /// into canonical uppercase 3-letter amino-acid codes (`MET`, `GLN`, ...).
 pub fn parse_sequence_three_letter(input: &str) -> Vec<String> {
-    let mut body_lines = Vec::new();
-    for line in input.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('>') || trimmed.starts_with('#') {
-            continue;
-        }
-        body_lines.push(trimmed);
-    }
-    if body_lines.is_empty() {
-        return Vec::new();
-    }
-    let joined = body_lines.join(" ");
-    let tokens: Vec<&str> = joined.split_whitespace().collect();
-    let looks_three_letter = tokens.len() >= 2
-        && tokens
-            .iter()
-            .all(|t| t.len() == 3 && t.chars().all(|c| c.is_ascii_alphabetic()));
+    parse_sequence_three_letter_with_ids(input, 1).0
+}
 
-    if looks_three_letter {
-        tokens.into_iter().map(|t| t.to_ascii_uppercase()).collect()
+fn format_reference_for_ingest_box(seq: &[String], seq_ids: &[i32]) -> String {
+    let default_contiguous = seq_ids.len() == seq.len()
+        && seq_ids.first().copied() == Some(1)
+        && seq_ids_contiguous(seq_ids);
+    let one: String = seq.iter().map(|s| three_to_one(s)).collect();
+    if default_contiguous && !one.contains('X') {
+        one
     } else {
-        let mut out = Vec::new();
-        for ch in joined.chars() {
-            if ch.is_ascii_alphabetic() {
-                let tri = one_to_three(ch.to_ascii_uppercase());
-                if tri != "UNK" || ch.eq_ignore_ascii_case(&'X') {
-                    out.push(tri.to_string());
-                }
-            }
-        }
-        out
+        seq.iter()
+            .enumerate()
+            .map(|(i, aa)| {
+                let id = seq_ids.get(i).copied().unwrap_or((i + 1) as i32);
+                format!("{aa} {id}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
-/// Extract a 1-letter sequence string from a FASTA, NMR-STAR (`.str`), or NEF (`.nef`) text buffer.
+/// Extract sequence text (preserving numbered 3-letter `.seq` / gap `seq_ids`) from FASTA, `.seq`, NMR-STAR (`.str`), or NEF (`.nef`).
 pub fn extract_sequence_from_auxiliary_text(filename: &str, text: &str) -> Option<String> {
     let lower = filename.to_ascii_lowercase();
     if lower.ends_with(".str") || lower.ends_with(".star") || lower.ends_with(".bmrb") {
         if let Ok(r) = read_star_str(text, None) {
             if !r.sequence.is_empty() {
-                let one: String = r.sequence.iter().map(|s| three_to_one(s)).collect();
-                return Some(one);
+                return Some(format_reference_for_ingest_box(&r.sequence, &r.seq_ids));
             }
         }
     }
     if lower.ends_with(".nef") || text.contains("data_nef_") {
         if let Ok(sess) = read_session_nef_str(text) {
             if !sess.sequence.is_empty() {
-                let one: String = sess.sequence.iter().map(|s| three_to_one(s)).collect();
-                return Some(one);
+                return Some(format_reference_for_ingest_box(
+                    &sess.sequence,
+                    &sess.seq_ids,
+                ));
             }
         }
         if let Ok(doc) = read_nef_str(text) {
             if let Ok(r) = doc.to_reference() {
                 if !r.sequence.is_empty() {
-                    let one: String = r.sequence.iter().map(|s| three_to_one(s)).collect();
-                    return Some(one);
+                    return Some(format_reference_for_ingest_box(&r.sequence, &r.seq_ids));
                 }
             }
         }
@@ -649,10 +651,10 @@ pub fn extract_sequence_from_auxiliary_text(filename: &str, text: &str) -> Optio
         || lower.ends_with(".faa")
         || lower.ends_with(".seq")
     {
-        let parsed = parse_sequence_three_letter(text);
-        if !parsed.is_empty() {
-            let one: String = parsed.iter().map(|s| three_to_one(s)).collect();
-            return Some(one);
+        if let Ok((seq, seq_ids)) = parse_sequence_text(text, 1) {
+            if !seq.is_empty() {
+                return Some(format_reference_for_ingest_box(&seq, &seq_ids));
+            }
         }
     }
     None
@@ -734,6 +736,7 @@ pub struct IngestExecutionPlan {
     pub root_path: Option<PathBuf>,
     pub problem_regime: ProblemRegime,
     pub sequence_three_letter: Vec<String>,
+    pub sequence_seq_ids: Vec<i32>,
     pub selected_experiments: Vec<SelectedExperimentSpec>,
     /// Retained normalized `(rel_path, bytes)` map for in-memory / browser `wasm32` 1D/2D/3D loading.
     pub in_memory_files: Arc<BTreeMap<String, Vec<u8>>>,
@@ -749,6 +752,8 @@ fn is_hn_backbone_class(cls: PulseSequenceClass) -> bool {
             | PulseSequenceClass::Hncoca
             | PulseSequenceClass::Hncacb
             | PulseSequenceClass::Cbcaconh
+            | PulseSequenceClass::Hncaha
+            | PulseSequenceClass::Hbhaconh
             | PulseSequenceClass::Hncaconh
     )
 }
@@ -988,7 +993,7 @@ impl IngestPanelState {
                         state.sequence_source_label = Some(format!(
                             "{} ({} aa)",
                             aux.relative_path,
-                            seq1.chars().count()
+                            parse_sequence_three_letter(&seq1).len()
                         ));
                         state.sequence_text = seq1;
                         break;
@@ -1029,7 +1034,7 @@ impl IngestPanelState {
                     self.sequence_source_label = Some(format!(
                         "{} ({} aa)",
                         entry.relative_path,
-                        seq1.chars().count()
+                        parse_sequence_three_letter(&seq1).len()
                     ));
                     self.sequence_text = seq1;
                     break;
@@ -1080,6 +1085,11 @@ impl IngestPanelState {
     /// Count of currently checked rows.
     pub fn selected_count(&self) -> usize {
         self.selected.iter().filter(|&&b| b).count()
+    }
+
+    /// Parse the inline sequence box into `(sequence, seq_ids)` (respecting numbered `.seq` / gaps).
+    pub fn parsed_sequence_with_ids(&self) -> (Vec<String>, Vec<i32>) {
+        parse_sequence_three_letter_with_ids(&self.sequence_text, 1)
     }
 
     /// Parse the inline sequence box into uppercase 3-letter residue codes.
@@ -1206,11 +1216,13 @@ impl IngestPanelState {
 
     /// Build a concrete [`IngestExecutionPlan`] from the current matrix state.
     pub fn build_execution_plan(&self) -> IngestExecutionPlan {
+        let (sequence_three_letter, sequence_seq_ids) = self.parsed_sequence_with_ids();
         IngestExecutionPlan {
             root_name: self.inventory.root_name.clone(),
             root_path: self.root_path.clone(),
             problem_regime: self.inventory.problem_regime,
-            sequence_three_letter: self.parsed_sequence_three_letter(),
+            sequence_three_letter,
+            sequence_seq_ids,
             selected_experiments: self.selected_experiments(),
             in_memory_files: Arc::clone(&self.in_memory_files),
         }
@@ -2059,7 +2071,11 @@ pub fn ingest_dropped_files_native(
                             extract_sequence_from_auxiliary_text(&aux.relative_path, &txt)
                         {
                             seq_found = Some((
-                                format!("{} ({} aa)", aux.relative_path, seq1.chars().count()),
+                                format!(
+                                    "{} ({} aa)",
+                                    aux.relative_path,
+                                    parse_sequence_three_letter(&seq1).len()
+                                ),
                                 seq1,
                             ));
                         }
@@ -2342,7 +2358,7 @@ impl IngestPanelState {
                             .desired_rows(2)
                             .desired_width(f32::INFINITY)
                             .hint_text(
-                                "Paste FASTA, 1-letter (MQIFVKTL…), or 3-letter sequence here…",
+                                "Paste FASTA, 1-letter (MQIFVKTL…), or 3-letter .seq (ALA 42) here…",
                             ),
                     );
                 }

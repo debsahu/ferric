@@ -327,6 +327,17 @@ impl RelaxPanelState {
     /// whitespace/comma-separated 3-letter residue codes).
     pub fn sync_assigned_hsqc_peaks(&mut self, peaks: &[Peak2D], sequence: &str) -> usize {
         let seq_3letter = parse_sequence_3letter_tokens(sequence);
+        self.sync_assigned_hsqc_peaks_with_ids(peaks, &seq_3letter, &[])
+    }
+
+    /// Sync assigned HSQC peaks using explicit `(seq_3letter, seq_ids)` so arbitrary start numbers
+    /// and sequence gaps resolve residue names accurately.
+    pub fn sync_assigned_hsqc_peaks_with_ids(
+        &mut self,
+        peaks: &[Peak2D],
+        seq_3letter: &[String],
+        seq_ids: &[i32],
+    ) -> usize {
         let mut seeds = Vec::with_capacity(peaks.len());
         let mut used_ids = std::collections::BTreeSet::new();
         let mut skipped_unassigned = 0usize;
@@ -353,7 +364,12 @@ impl RelaxPanelState {
                 .filter(|s| !s.is_empty())
                 .map(normalize_res_name_3letter)
                 .or_else(|| {
-                    if seq_id >= 1 {
+                    if !seq_ids.is_empty() {
+                        seq_ids
+                            .iter()
+                            .position(|&id| id == seq_id)
+                            .and_then(|idx| seq_3letter.get(idx).cloned())
+                    } else if seq_id >= 1 {
                         seq_3letter.get((seq_id - 1) as usize).cloned()
                     } else {
                         None

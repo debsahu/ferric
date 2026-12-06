@@ -37,8 +37,8 @@ use crate::picker::estimate_noise_mad;
 use crate::priors::Priors;
 use crate::rng::Rng;
 use crate::solver::{
-    assign_from_matrices, pair_matrix, unary_matrix, AnnealConfig, AssignResult, Matrix2D,
-    ScoreConfig, FORBID,
+    assign_from_matrices_with_locks_and_seq_ids, pair_matrix, unary_matrix, AnnealConfig,
+    AssignResult, Matrix2D, ScoreConfig, FORBID,
 };
 use crate::spectrum::{AxisPpm, Spectrum2D, Spectrum3D};
 use crate::spinsystems::SpinSystem;
@@ -2505,8 +2505,12 @@ pub fn solve_joint_backbone_sidechain(
     anneal_cfg: &AnnealConfig,
     sc_cfg: &SidechainSolverConfig,
 ) -> JointAssignOutput {
-    let mut u = unary_matrix(systems, sequence, backbone_priors, score_cfg);
-    let mut p = pair_matrix(systems, score_cfg);
+    let mut eff_score_cfg = score_cfg.clone();
+    if eff_score_cfg.seq_ids.is_none() && seq_ids.len() == sequence.len() {
+        eff_score_cfg.seq_ids = Some(seq_ids.to_vec());
+    }
+    let mut u = unary_matrix(systems, sequence, backbone_priors, &eff_score_cfg);
+    let mut p = pair_matrix(systems, &eff_score_cfg);
 
     let (du, dp) = compute_sidechain_spin_type_boosts(
         systems,
@@ -2533,7 +2537,13 @@ pub fn solve_joint_backbone_sidechain(
         }
     }
 
-    let bb_res = assign_from_matrices(&u, &p, anneal_cfg);
+    let bb_res = assign_from_matrices_with_locks_and_seq_ids(
+        &u,
+        &p,
+        anneal_cfg,
+        &[],
+        eff_score_cfg.seq_ids.as_deref(),
+    );
     let (bb_ref, bb_conf) = to_reference(
         &bb_res,
         systems,
@@ -2809,4 +2819,69 @@ pub fn evaluate_sidechain_shifts(
     m.total_aliph_assigned = m.sc_c_assigned + m.aliph_h_assigned;
     m.total_aliph_correct = m.sc_c_correct + m.aliph_h_correct;
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_p2_solve_joint_backbone_sidechain_propagates_seq_ids() {
+        let bb_priors = Priors::bmrb();
+        let sc_priors = SidechainPriors::default();
+        let seq = vec![
+            "ALA".to_string(),
+            "GLY".to_string(),
+            "VAL".to_string(),
+            "VAL".to_string(),
+        ];
+        let mut s0 = SpinSystem::new(8.33, 109.2);
+        s0.cands.insert(("CA".into(), 0), vec![(45.4, 3)]);
+        s0.cands.insert(("C".into(), 0), vec![(174.0, 2)]);
+        let mut s1 = SpinSystem::new(8.18, 120.5);
+        s1.cands.insert(("CA".into(), -1), vec![(45.4, 3)]);
+        s1.cands.insert(("C".into(), -1), vec![(174.0, 2)]);
+        s1.cands.insert(("CA".into(), 0), vec![(62.5, 2)]);
+        s1.cands.insert(("CB".into(), 0), vec![(32.7, 2)]);
+        let systems = vec![s0, s1];
+        let scfg = ScoreConfig {
+            assign_cost: 0.0,
+            auto_reference: false,
+            ..ScoreConfig::default()
+        };
+        let acfg = AnnealConfig {
+            runs: 8,
+            steps_per_system: 200,
+            seed: 13,
+            ..AnnealConfig::default()
+        };
+        let gapped = solve_joint_backbone_sidechain(
+            &systems,
+            &seq,
+            &[-2, -1, 5, 6],
+            &bb_priors,
+            &sc_priors,
+            &[],
+            &scfg,
+            &acfg,
+            &SidechainSolverConfig::default(),
+        );
+        let contig = solve_joint_backbone_sidechain(
+            &systems,
+            &seq,
+            &[1, 2, 3, 4],
+            &bb_priors,
+            &sc_priors,
+            &[],
+            &scfg,
+            &acfg,
+            &SidechainSolverConfig::default(),
+        );
+        assert!(
+            gapped.backbone_result.score < contig.backbone_result.score - 0.5,
+            "joint backbone-sidechain solver must suppress cross-gap pair score (gapped={}, contig={})",
+            gapped.backbone_result.score,
+            contig.backbone_result.score
+        );
+    }
 }

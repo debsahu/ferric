@@ -2306,7 +2306,7 @@ fn test_v0150_p1_9_hcchdi_hbhacon_t1ir_and_no_invented_noesy_cosy_fallback() {
         "hcchdigp3d must classify as HcchTocsy, never C13Noesy"
     );
 
-    // 2. `hbhaconhgp3d` & Varian `ghbha_co_nh` (`HBHA(CO)NH` with 1H, 15N, 1H axes) -> `Unknown`, NEVER `N15Noesy`!
+    // 2. `hbhaconhgp3d` & Varian `ghbha_co_nh` (`HBHA(CO)NH` with 1H, 15N, 1H axes) -> `Hbhaconh`, NEVER `N15Noesy`!
     let inv_hbha = classify_nmr_entries(&[
         VirtualEntry::new(
             "20_hbha/acqus",
@@ -2344,11 +2344,11 @@ fn test_v0150_p1_9_hcchdi_hbhacon_t1ir_and_no_invented_noesy_cosy_fallback() {
     for exp in &inv_hbha.experiments {
         assert_eq!(
             exp.pulse_class,
-            PulseSequenceClass::Unknown,
-            "HBHA(CO)NH ({}) must return Unknown, never N15Noesy",
+            PulseSequenceClass::Hbhaconh,
+            "HBHA(CO)NH ({}) must classify as Hbhaconh, never N15Noesy",
             exp.relative_path
         );
-        assert!(!exp.selected_by_default);
+        assert!(exp.selected_by_default);
     }
 
     // 3. `t1ir` + `vdlist` inversion-recovery T1 -> `Pseudo3D` `RelaxR1`, NEVER `Cosy2D`!
@@ -3149,5 +3149,143 @@ fn test_v0173_r2_p1_8_proc_axes_swapped_2d_ucsf_and_unknown_conflict_note() {
             .any(|n| n.contains("conflicts with axis nuclei")),
         "expected PULPROG/axis conflict note: {:?}",
         inv_100.experiments[0].notes
+    );
+}
+
+#[test]
+fn test_hncaha_and_hbhaconh_bruker_varian_and_hnha_guard() {
+    let entries = vec![
+        // Bruker HN(CA)HA (1H direct amide, 15N, 1H indirect aliphatic)
+        VirtualEntry::new(
+            "101_hncaha/acqus",
+            bruker_acqus("hncahagp3d", "1H", 800.25, 13.0, 1024, 0).into_bytes(),
+        ),
+        VirtualEntry::new(
+            "101_hncaha/acqu2s",
+            bruker_indirect_acqus("15N", 81.09, 34.0, 96, 5).into_bytes(),
+        ),
+        VirtualEntry::new(
+            "101_hncaha/acqu3s",
+            bruker_indirect_acqus("1H", 800.25, 7.2, 96, 6).into_bytes(),
+        ),
+        VirtualEntry::header_only("101_hncaha/ser", Vec::new(), 65536),
+        // Bruker HBHA(CO)NH
+        VirtualEntry::new(
+            "102_hbhaconh/acqus",
+            bruker_acqus("hbhaconhgp3d", "1H", 800.25, 13.0, 1024, 0).into_bytes(),
+        ),
+        VirtualEntry::new(
+            "102_hbhaconh/acqu2s",
+            bruker_indirect_acqus("15N", 81.09, 34.0, 96, 5).into_bytes(),
+        ),
+        VirtualEntry::new(
+            "102_hbhaconh/acqu3s",
+            bruker_indirect_acqus("1H", 800.25, 7.2, 96, 6).into_bytes(),
+        ),
+        VirtualEntry::header_only("102_hbhaconh/ser", Vec::new(), 65536),
+        // Bruker 2D HSQC so backbone readiness knows HA/HB triples are present
+        VirtualEntry::new(
+            "100_hsqc/acqus",
+            bruker_acqus("hsqcetfpf3gpsi", "1H", 800.25, 13.0, 1024, 0).into_bytes(),
+        ),
+        VirtualEntry::new(
+            "100_hsqc/acqu2s",
+            bruker_indirect_acqus("15N", 81.09, 34.0, 128, 5).into_bytes(),
+        ),
+        VirtualEntry::header_only("100_hsqc/ser", Vec::new(), 65536),
+        // Scalar 3D HNHA must NOT be misclassified as HN(CA)HA
+        VirtualEntry::new(
+            "103_hnha/acqus",
+            bruker_acqus("hnhagp3d", "1H", 800.25, 13.0, 1024, 0).into_bytes(),
+        ),
+        VirtualEntry::new(
+            "103_hnha/acqu2s",
+            bruker_indirect_acqus("15N", 81.09, 34.0, 96, 5).into_bytes(),
+        ),
+        VirtualEntry::new(
+            "103_hnha/acqu3s",
+            bruker_indirect_acqus("1H", 800.25, 7.2, 96, 6).into_bytes(),
+        ),
+        VirtualEntry::header_only("103_hnha/ser", Vec::new(), 65536),
+        // Varian HN(CA)HA
+        VirtualEntry::new(
+            "104_ghncaha.fid/procpar",
+            varian_procpar_3d(
+                "ghn_ca_ha",
+                800.25,
+                800.25,
+                81.09,
+                "H1",
+                "N15",
+                10400.0,
+                5600.0,
+                2750.0,
+                96,
+                96,
+            )
+            .into_bytes(),
+        ),
+        VirtualEntry::header_only("104_ghncaha.fid/fid", Vec::new(), 65536),
+        // Varian HBHA(CO)NH
+        VirtualEntry::new(
+            "105_ghbhaconh.fid/procpar",
+            varian_procpar_3d(
+                "ghbha_co_nh",
+                800.25,
+                800.25,
+                81.09,
+                "H1",
+                "N15",
+                10400.0,
+                5600.0,
+                2750.0,
+                96,
+                96,
+            )
+            .into_bytes(),
+        ),
+        VirtualEntry::header_only("105_ghbhaconh.fid/fid", Vec::new(), 65536),
+    ];
+
+    let inv = classify_nmr_entries(&entries);
+    let find = |needle: &str| {
+        inv.experiments
+            .iter()
+            .find(|e| e.relative_path.contains(needle))
+            .unwrap_or_else(|| panic!("missing experiment matching {needle}"))
+    };
+
+    let hncaha = find("101_hncaha");
+    assert_eq!(hncaha.pulse_class, PulseSequenceClass::Hncaha);
+    assert_eq!(hncaha.pulse_class.canonical_solver_exp(), Some("HNCAHA"));
+    assert!(hncaha.pulse_class.is_1h_backbone_triple());
+    assert!(hncaha.selected_by_default);
+
+    let hbhaconh = find("102_hbhaconh");
+    assert_eq!(hbhaconh.pulse_class, PulseSequenceClass::Hbhaconh);
+    assert_eq!(
+        hbhaconh.pulse_class.canonical_solver_exp(),
+        Some("HBHACONH")
+    );
+    assert!(hbhaconh.pulse_class.is_1h_backbone_triple());
+    assert!(hbhaconh.selected_by_default);
+
+    let scalar_hnha = find("103_hnha");
+    assert_eq!(scalar_hnha.pulse_class, PulseSequenceClass::Unknown);
+
+    let v_hncaha = find("104_ghncaha");
+    assert_eq!(v_hncaha.pulse_class, PulseSequenceClass::Hncaha);
+    assert!(v_hncaha.selected_by_default);
+
+    let v_hbha = find("105_ghbhaconh");
+    assert_eq!(v_hbha.pulse_class, PulseSequenceClass::Hbhaconh);
+    assert!(v_hbha.selected_by_default);
+
+    assert!(
+        !inv.missing_input_hints
+            .iter()
+            .any(|n| n.contains("no HNCACB or CBCA(CO)NH")),
+        "HA/HB backbone triples should not trigger missing-carbon warning: {:?}",
+        inv.missing_input_hints
     );
 }

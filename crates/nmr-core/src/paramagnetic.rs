@@ -26,7 +26,7 @@ use crate::noesy::{reconstruct_ca_substituents, v_dist, v_unit, PdbChain, PdbRes
 use crate::peaks::Peak;
 use crate::priors::{one_to_three, Priors};
 use crate::solver::{
-    assign_from_matrices_with_locks, pair_matrix, prepare_scoring_priors,
+    assign_from_matrices_with_locks_and_seq_ids, pair_matrix, prepare_scoring_priors,
     resolve_locked_assignments, unary_matrix, AnnealConfig, AssignResult, Matrix2D, ScoreConfig,
     FORBID,
 };
@@ -1855,7 +1855,9 @@ fn apply_paramagnetic_prior_to_unary(
 
             if apply_ca_less_filter {
                 let res_k = sequence.get(k).map(String::as_str).unwrap_or("");
-                let prev_pro = k > 0 && sequence.get(k - 1).is_some_and(|r| r == "PRO");
+                let has_prev =
+                    crate::sequence::is_adjacent_pair(cfg.score_cfg.seq_ids.as_deref(), k - 1);
+                let prev_pro = has_prev && sequence.get(k - 1).is_some_and(|r| r == "PRO");
                 if !obs_ca[s] && res_k != "GLY" && !prev_pro {
                     u.set(s, k, FORBID);
                     continue;
@@ -1900,9 +1902,13 @@ fn penumbra_placement_is_corroborated(
         return false;
     }
 
+    let seq_ids_opt = cfg.score_cfg.seq_ids.as_deref();
     // Check CB(i-1) survival on k+1 when dataset provides CB(-1) and sequence[k] != GLY
     if dataset_has_cb_im1 && !sequence[k].eq_ignore_ascii_case("GLY") {
-        if k + 1 >= sequence.len() || at[k + 1] < 0 {
+        if k + 1 >= sequence.len()
+            || !crate::sequence::is_adjacent_pair(seq_ids_opt, k)
+            || at[k + 1] < 0
+        {
             return false;
         }
         let s_next = at[k + 1] as usize;
@@ -1926,7 +1932,11 @@ fn penumbra_placement_is_corroborated(
     let mut c_steps = 0usize;
     let mut c_reaches_diamag = false;
     let mut cur_k = k;
-    while cur_k + 1 < sequence.len() && at[cur_k] >= 0 && at[cur_k + 1] >= 0 {
+    while cur_k + 1 < sequence.len()
+        && crate::sequence::is_adjacent_pair(seq_ids_opt, cur_k)
+        && at[cur_k] >= 0
+        && at[cur_k + 1] >= 0
+    {
         let sa = at[cur_k] as usize;
         let sb = at[cur_k + 1] as usize;
         if p_mat.get(sa, sb) < 2.8 {
@@ -1949,7 +1959,11 @@ fn penumbra_placement_is_corroborated(
     let mut n_steps = 0usize;
     let mut n_reaches_diamag = false;
     cur_k = k;
-    while cur_k > 1 && at[cur_k - 1] >= 0 && at[cur_k] >= 0 {
+    while cur_k > 1
+        && crate::sequence::is_adjacent_pair(seq_ids_opt, cur_k - 1)
+        && at[cur_k - 1] >= 0
+        && at[cur_k] >= 0
+    {
         let sa = at[cur_k - 1] as usize;
         let sb = at[cur_k] as usize;
         if p_mat.get(sa, sb) < 2.8 {
@@ -2084,11 +2098,18 @@ fn filter_blind_zones_and_reoptimize(
                 if u_val <= 0.5 {
                     continue;
                 }
+                let seq_ids_opt = cfg.score_cfg.seq_ids.as_deref();
                 let mut link_gain = 0.0_f64;
-                if k_open > 0 && at[k_open - 1] >= 0 {
+                if k_open > 0
+                    && crate::sequence::is_adjacent_pair(seq_ids_opt, k_open - 1)
+                    && at[k_open - 1] >= 0
+                {
                     link_gain += p_mat.get(at[k_open - 1] as usize, s_free).max(0.0);
                 }
-                if k_open + 1 < k_len && at[k_open + 1] >= 0 {
+                if k_open + 1 < k_len
+                    && crate::sequence::is_adjacent_pair(seq_ids_opt, k_open)
+                    && at[k_open + 1] >= 0
+                {
                     link_gain += p_mat.get(s_free, at[k_open + 1] as usize).max(0.0);
                 }
                 if link_gain >= 2.2 || u_val >= 3.0 {
@@ -2163,7 +2184,13 @@ pub fn assign_paramagnetic_backbone(
         seed: cfg.seed,
         ..cfg.anneal_cfg.clone()
     };
-    let initial_res = assign_from_matrices_with_locks(&u_para, &p_mat, &acfg, &locks);
+    let initial_res = assign_from_matrices_with_locks_and_seq_ids(
+        &u_para,
+        &p_mat,
+        &acfg,
+        &locks,
+        cfg.score_cfg.seq_ids.as_deref(),
+    );
     let (final_res, n_abstained) = filter_blind_zones_and_reoptimize(
         initial_res,
         systems,
@@ -3271,4 +3298,143 @@ pub fn refine_metal_position_and_tensor(
         grid_step_angstrom,
         &PcsFitOptions::default(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_p1_2_paramagnetic_backbone_and_penumbra_walk_respect_seq_id_gaps() {
+        let priors = Priors::bmrb();
+        // 1. Test `penumbra_placement_is_corroborated`: k = 0 (penumbra, pb=0.75) links C-terminally
+        //    0 -> 1 -> 2 where residue 2 is diamagnetic (pb=0.10).
+        let sequence = vec![
+            "GLY".to_string(),
+            "ALA".to_string(),
+            "SER".to_string(),
+            "VAL".to_string(),
+        ];
+        let mut s0 = SpinSystem::new(8.3, 109.0);
+        s0.cands.insert(("CA".into(), 0), vec![(45.4, 2)]);
+        s0.cands.insert(("C".into(), 0), vec![(174.0, 2)]);
+        let mut s1 = SpinSystem::new(8.1, 123.0);
+        s1.cands.insert(("CA".into(), 0), vec![(53.0, 2)]);
+        s1.cands.insert(("CA".into(), -1), vec![(45.4, 2)]);
+        s1.cands.insert(("CB".into(), 0), vec![(19.0, 2)]);
+        let mut s2 = SpinSystem::new(8.2, 116.0);
+        s2.cands.insert(("CA".into(), 0), vec![(58.3, 2)]);
+        s2.cands.insert(("CA".into(), -1), vec![(53.0, 2)]);
+        s2.cands.insert(("CB".into(), 0), vec![(63.8, 2)]);
+        s2.cands.insert(("CB".into(), -1), vec![(19.0, 2)]);
+        let systems = vec![s0.clone(), s1.clone(), s2.clone()];
+
+        let mut u_base = Matrix2D::filled(3, 4, 3.5);
+        let _ = &mut u_base;
+        let mut p_mat = Matrix2D::filled(3, 3, -4.0);
+        p_mat.set(0, 1, 4.0);
+        p_mat.set(1, 2, 4.0);
+        let at = vec![0i32, 1, 2, -1];
+        let p_bleach = vec![0.75, 0.70, 0.10, 0.10];
+
+        let cfg_contig = ParamagneticAssignConfig {
+            enable_u_para_bleach_prior: true,
+            enable_generic_ca_less_filter: false,
+            score_cfg: ScoreConfig {
+                seq_ids: Some(vec![10, 11, 12, 13]),
+                ..ScoreConfig::default()
+            },
+            ..ParamagneticAssignConfig::default()
+        };
+        assert!(
+            penumbra_placement_is_corroborated(
+                0,
+                0,
+                &at,
+                &systems,
+                &sequence,
+                &priors,
+                &u_base,
+                &p_mat,
+                &p_bleach,
+                &cfg_contig,
+                false,
+            ),
+            "contiguous C-terminal walk 0->1->2 into diamagnetic scaffold must corroborate"
+        );
+
+        let cfg_gapped_walk = ParamagneticAssignConfig {
+            enable_u_para_bleach_prior: true,
+            enable_generic_ca_less_filter: false,
+            score_cfg: ScoreConfig {
+                seq_ids: Some(vec![10, 15, 16, 17]),
+                ..ScoreConfig::default()
+            },
+            ..ParamagneticAssignConfig::default()
+        };
+        assert!(
+            !penumbra_placement_is_corroborated(
+                0,
+                0,
+                &at,
+                &systems,
+                &sequence,
+                &priors,
+                &u_base,
+                &p_mat,
+                &p_bleach,
+                &cfg_gapped_walk,
+                false,
+            ),
+            "C-terminal walk across gap 10 -> 15 must NOT corroborate penumbra placement"
+        );
+
+        // 2. Test `assign_paramagnetic_backbone` passes seq_ids to annealer so no cross-gap link forms
+        let para_seq = vec![
+            "ALA".to_string(),
+            "GLY".to_string(),
+            "VAL".to_string(),
+            "VAL".to_string(),
+        ];
+        let mut g0 = SpinSystem::new(8.33, 109.2);
+        g0.cands.insert(("CA".into(), 0), vec![(45.4, 3)]);
+        g0.cands.insert(("C".into(), 0), vec![(174.0, 2)]);
+        let mut g1 = SpinSystem::new(8.18, 120.5);
+        g1.cands.insert(("CA".into(), -1), vec![(45.4, 3)]);
+        g1.cands.insert(("C".into(), -1), vec![(174.0, 2)]);
+        g1.cands.insert(("CA".into(), 0), vec![(62.5, 2)]);
+        g1.cands.insert(("CB".into(), 0), vec![(32.7, 2)]);
+        let para_systems = vec![g0, g1];
+        let mut para_cfg_gapped = ParamagneticAssignConfig {
+            enable_u_para_bleach_prior: false,
+            enable_generic_ca_less_filter: false,
+            seed: 11,
+            score_cfg: ScoreConfig {
+                assign_cost: 0.0,
+                auto_reference: false,
+                seq_ids: Some(vec![-2, -1, 5, 6]),
+                ..ScoreConfig::default()
+            },
+            anneal_cfg: AnnealConfig {
+                runs: 8,
+                steps_per_system: 200,
+                seed: 11,
+                ..AnnealConfig::default()
+            },
+            ..ParamagneticAssignConfig::default()
+        };
+        let (gapped_res, _) =
+            assign_paramagnetic_backbone(&para_systems, &para_seq, &priors, &para_cfg_gapped);
+        // On [-2, -1, 5, 6], g0->1 (-1) and g1->2 (5) must have zero cross-gap pair boost;
+        // verify specifically that scoring energy difference vs contiguous removes P(0,1) link:
+        para_cfg_gapped.score_cfg.seq_ids = Some(vec![1, 2, 3, 4]);
+        let (contig_res, _) =
+            assign_paramagnetic_backbone(&para_systems, &para_seq, &priors, &para_cfg_gapped);
+        assert!(
+            gapped_res.score < contig_res.score - 0.5,
+            "gapped paramagnetic assigner must NOT award cross-gap pair score (gapped={}, contig={})",
+            gapped_res.score,
+            contig_res.score
+        );
+    }
 }

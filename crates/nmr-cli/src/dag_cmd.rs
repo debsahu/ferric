@@ -23,7 +23,7 @@ fn dag_usage() -> &'static str {
      ferric dag preset   <backbone|dynamics|metabolomics> [-o|--out <dag.json>]\n  \
      ferric dag validate --in <dag.json> [--json]\n  \
      ferric dag compile  --in <dag.json> [-o|--out <manifest.json>]\n  \
-     ferric dag run      --in <manifest_or_dag.json> [--out-dir <dir>] [--data-dir <dir>] [--star <file.str>] [--peaks <peaks.tsv>] [--nef <file.nef>] [--seq <SEQ|fasta>] [--cache <cache.json>] [--dry-run] [--demo] [--seed <u64>] [--runs <N>] [--steps <N>] [--json-out <trace.json>]\n"
+     ferric dag run      --in <manifest_or_dag.json> [--out-dir <dir>] [--data-dir <dir>] [--star <file.str>] [--peaks <peaks.tsv>] [--nef <file.nef>] [--seq <SEQ|fasta|file.seq>] [--cache <cache.json>] [--dry-run] [--demo] [--seed <u64>] [--runs <N>] [--steps <N>] [--json-out <trace.json>]\n"
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: usize, label: &str) -> Result<String, String> {
@@ -451,6 +451,17 @@ fn cmd_dag_run(args: &[String]) -> Result<(), String> {
             if p.is_file() {
                 Some(read_bounded_utf8(p, MAX_INPUT_DATA_BYTES, "sequence file")?)
             } else {
+                let lower = s.to_ascii_lowercase();
+                if !s.contains('\n')
+                    && !s.contains('\r')
+                    && (lower.ends_with(".seq")
+                        || lower.ends_with(".fasta")
+                        || lower.ends_with(".fa")
+                        || s.contains('/')
+                        || s.contains('\\'))
+                {
+                    return Err(format!("sequence file not found: {s}"));
+                }
                 Some(s.clone())
             }
         }

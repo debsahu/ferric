@@ -119,7 +119,7 @@ pub const EXPERIMENT_NAMES: [&str; 7] = [
     "HSQC", "HNCA", "HNCOCA", "HNCACB", "CBCACONH", "HNCO", "HNCACO",
 ];
 
-pub const ALL_EXPERIMENT_NAMES: [&str; 21] = [
+pub const ALL_EXPERIMENT_NAMES: [&str; 23] = [
     "HSQC",
     "HNCA",
     "HNCOCA",
@@ -127,6 +127,8 @@ pub const ALL_EXPERIMENT_NAMES: [&str; 21] = [
     "CBCACONH",
     "HNCO",
     "HNCACO",
+    "HNCAHA",
+    "HBHACONH",
     "C13HSQC",
     "CCCONH",
     "HCCCONH",
@@ -147,7 +149,32 @@ pub fn is_known_experiment(exp: &str) -> bool {
     ALL_EXPERIMENT_NAMES.contains(&exp)
 }
 
+/// True for any supported backbone resonance-assignment experiment (the 7 core carbon
+/// triple-resonance experiments plus `HN(CA)HA` and `HBHA(CO)NH`).
+#[inline]
+pub fn is_backbone_experiment(exp: &str) -> bool {
+    EXPERIMENT_NAMES.contains(&exp) || matches!(exp, "HNCAHA" | "HBHACONH")
+}
+
+/// True for backbone 3D `1H`-detected triple-resonance experiments correlating `(H_N, N)` with
+/// aliphatic `1H` (`HA`/`HB`) shifts (`HN(CA)HA`, `HBHA(CO)NH`).
+#[inline]
+pub fn is_ha_hb_backbone_experiment(exp: &str) -> bool {
+    matches!(exp, "HNCAHA" | "HBHACONH")
+}
+
 /// Expected `(atom, offset, sign)` peaks per residue root for a given backbone experiment.
+///
+/// Provenance:
+/// - `HNCA` / `HN(CO)CA` / `HNCO` / `HN(CA)CO` / `HNCACB` / `CBCA(CO)NH`: Grzesiek & Bax,
+///   *J. Magn. Reson.* **96** (1992), 432–440; Wittekind & Mueller, *J. Magn. Reson. B*
+///   **101** (1993), 201–205.
+/// - `HN(CA)HA` (`"HNCAHA"`): correlates intra-residue `(0)` and sequential `(-1)` `HA`
+///   via `1J(N,CA)/1J(CA,HA)` and `2J(N_i,CA_{i-1})/1J(CA_{i-1},HA_{i-1})` — Clubb, Thanabal
+///   & Wagner, *J. Biomol. NMR* **2** (1992), 203–210; Kay, Wittekind, McCoy, Friedrichs &
+///   Mueller, *J. Magn. Reson.* **98** (1992), 443–450.
+/// - `HBHA(CO)NH` (`"HBHACONH"`): correlates sequential `(-1)` `HA` and `HB` exclusively via
+///   carbonyl coherence transfer — Grzesiek & Bax, *J. Biomol. NMR* **3** (1993), 185–204.
 pub fn experiment_rules(exp: &str) -> Option<&'static [(&'static str, i32, i32)]> {
     match exp {
         "HSQC" => Some(&[]),
@@ -157,12 +184,14 @@ pub fn experiment_rules(exp: &str) -> Option<&'static [(&'static str, i32, i32)]
         "CBCACONH" => Some(&[("CA", -1, 1), ("CB", -1, 1)]),
         "HNCO" => Some(&[("C", -1, 1)]),
         "HNCACO" => Some(&[("C", 0, 1), ("C", -1, 1)]),
+        "HNCAHA" => Some(&[("HA", 0, 1), ("HA", -1, 1)]),
+        "HBHACONH" => Some(&[("HA", -1, 1), ("HB", -1, 1)]),
         _ => None,
     }
 }
 
 pub fn is_i_minus_1_only(exp: &str) -> bool {
-    matches!(exp, "HNCOCA" | "HNCO" | "CBCACONH")
+    matches!(exp, "HNCOCA" | "HNCO" | "CBCACONH" | "HBHACONH")
 }
 
 pub fn write_peaks(path: impl AsRef<Path>, peaks: &[Peak]) -> Result<(), String> {
@@ -249,6 +278,8 @@ pub fn read_peaks_str(text: &str) -> Result<Vec<Peak>, String> {
             .to_ascii_uppercase()
             .replace(['(', ')', '-'], "");
         let exp = match raw_exp.as_str() {
+            "HN_CA_HA" | "HNCA_HA" => "HNCAHA".to_string(),
+            "HBHACONNH" | "HBHACOCANH" | "HBHA_CO_NH" | "HBHA_CONH" => "HBHACONH".to_string(),
             "AROMC13HSQC" => "AROM_C13HSQC".to_string(),
             "AROMHCCHTOCSY" | "AROMHCCHCOSY" => "AROM_HCCH_TOCSY".to_string(),
             "HISLRN15HMQC" | "LRN15HMQC" => "HIS_LR_N15HMQC".to_string(),
@@ -303,4 +334,53 @@ pub fn read_peaks_str(text: &str) -> Result<Vec<Peak>, String> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hncaha_and_hbhaconh_rules_and_aliases() {
+        assert!(ALL_EXPERIMENT_NAMES.contains(&"HNCAHA"));
+        assert!(ALL_EXPERIMENT_NAMES.contains(&"HBHACONH"));
+        assert_eq!(EXPERIMENT_NAMES.len(), 7);
+        assert!(!EXPERIMENT_NAMES.contains(&"HNCAHA"));
+        assert!(!EXPERIMENT_NAMES.contains(&"HBHACONH"));
+
+        assert!(is_backbone_experiment("HNCAHA"));
+        assert!(is_backbone_experiment("HBHACONH"));
+        assert!(is_ha_hb_backbone_experiment("HNCAHA"));
+        assert!(is_ha_hb_backbone_experiment("HBHACONH"));
+        assert!(!is_ha_hb_backbone_experiment("HNCACB"));
+
+        assert_eq!(
+            experiment_rules("HNCAHA"),
+            Some([("HA", 0, 1), ("HA", -1, 1)].as_slice())
+        );
+        assert_eq!(
+            experiment_rules("HBHACONH"),
+            Some([("HA", -1, 1), ("HB", -1, 1)].as_slice())
+        );
+        assert!(is_i_minus_1_only("HBHACONH"));
+        assert!(!is_i_minus_1_only("HNCAHA"));
+
+        let tsv = "\
+experiment\th_ppm\tn_ppm\tc_ppm\tsign\theight\tvolume\th2_ppm
+HN(CA)HA\t8.210\t120.4\t4.310\t1\t100.0\t.\t4.310
+HN_CA_HA\t8.210\t120.4\t4.150\t1\t90.0\t.\t.
+HNCA_HA\t8.210\t120.4\t.\t1\t80.0\t.\t4.020
+HBHA(CO)NH\t8.210\t120.4\t4.150\t1\t95.0\t.\t.
+HBHACONNH\t8.210\t120.4\t2.050\t1\t85.0\t.\t.
+HBHACOCANH\t8.210\t120.4\t1.920\t1\t80.0\t.\t.
+HBHA_CO_NH\t8.210\t120.4\t4.150\t1\t75.0\t.\t.
+HBHA_CONH\t8.210\t120.4\t2.050\t1\t70.0\t.\t.
+";
+        let peaks = read_peaks_str(tsv).expect("parse HN(CA)HA and HBHA(CO)NH aliases");
+        assert_eq!(peaks.len(), 8);
+        assert!(peaks[..3].iter().all(|p| p.exp == "HNCAHA"));
+        assert!(peaks[3..].iter().all(|p| p.exp == "HBHACONH"));
+        assert_eq!(peaks[2].c, None);
+        assert_eq!(peaks[2].h2, Some(4.020));
+    }
 }

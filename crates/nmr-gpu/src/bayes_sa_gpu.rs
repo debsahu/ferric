@@ -30,6 +30,7 @@ use nmr_core::bayes_sa::{
 use nmr_core::peaks::Peak;
 use nmr_core::priors::Priors;
 use nmr_core::rng::Rng;
+use nmr_core::sequence::sequential_edges;
 use nmr_core::solver::AssignResult;
 #[cfg(not(target_arch = "wasm32"))]
 use nmr_core::solver::Matrix2D;
@@ -158,7 +159,7 @@ struct BayesGpuParams {
 
     off_i8: u32,
     off_mat_link_out: u32,
-    _pad_u0: u32,
+    off_i9: u32,
     _pad_u1: u32,
 }
 
@@ -202,13 +203,14 @@ pub fn validate_bayes_gpu_buffer_budget(
         .checked_mul(s_len)
         .ok_or_else(|| "s_len * s_len overflow".to_string())?;
     let mat_ab_elems = sk
-        .checked_add(ss.max(s_len))
+        .checked_add(ss.max(4 * s_len))
         .ok_or_else(|| "matrix element count overflow".to_string())?;
     let mat_bytes = (mat_ab_elems as u64).saturating_mul(4).max(16);
     check_storage_buffer_limits(device, "energy-matrices", mat_bytes)?;
 
     let q36_elems = sk
         .checked_add(ss)
+        .and_then(|v| v.checked_add(k_len))
         .ok_or_else(|| "q36 matrix element count overflow".to_string())?
         .max(2);
     let q36_bytes = (q36_elems as u64).saturating_mul(8).max(16);
@@ -224,7 +226,7 @@ pub fn validate_bayes_gpu_buffer_budget(
     check_storage_buffer_limits(device, "score-ro-floats", score_ro_f_bytes)?;
 
     let score_ro_i_elems = k_len
-        .checked_mul(2)
+        .checked_mul(3)
         .and_then(|v| s_len.checked_mul(29).and_then(|u| v.checked_add(u)))
         .and_then(|v| v.checked_add(120))
         .ok_or_else(|| "score-ro-ints element count overflow".to_string())?
@@ -233,7 +235,7 @@ pub fn validate_bayes_gpu_buffer_budget(
     check_storage_buffer_limits(device, "score-ro-ints", score_ro_i_bytes)?;
 
     let move_tbl_elems = k_len
-        .checked_mul(35)
+        .checked_mul(36)
         .and_then(|v| s_len.checked_mul(25).and_then(|u| v.checked_add(u)))
         .ok_or_else(|| "anneal-move-tables element count overflow".to_string())?
         .max(4);
@@ -344,6 +346,7 @@ fn pack_scoring_buffers(inp: &BayesPackedScoringInputs) -> (BayesGpuParams, Vec<
     let off_i6 = push_u32s_as_i32(&mut ro_i, &inp.sys_ca_less_forbid);
     let off_i7 = push_i32s(&mut ro_i, &inp.lock_k_for_s);
     let off_i8 = push_i32s(&mut ro_i, &inp.lock_s_for_k);
+    let off_i9 = push_u32s_as_i32(&mut ro_i, &inp.edge_active);
     while ro_i.len() < 4 {
         ro_i.push(0);
     }
@@ -391,7 +394,7 @@ fn pack_scoring_buffers(inp: &BayesPackedScoringInputs) -> (BayesGpuParams, Vec<
         off_f12,
         off_f13,
         off_f14,
-        off_f15: inp.s_len as u32,
+        off_f15: (4 * inp.s_len) as u32,
         off_i0,
         off_i1,
         off_i2,
@@ -402,7 +405,7 @@ fn pack_scoring_buffers(inp: &BayesPackedScoringInputs) -> (BayesGpuParams, Vec<
         off_i7,
         off_i8,
         off_mat_link_out: (inp.s_len * inp.k_len) as u32,
-        _pad_u0: 0,
+        off_i9,
         _pad_u1: 0,
     };
 
@@ -410,7 +413,7 @@ fn pack_scoring_buffers(inp: &BayesPackedScoringInputs) -> (BayesGpuParams, Vec<
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-fn pack_move_tables_buffer(tables: &BayesMoveTables) -> ([u32; 8], Vec<i32>) {
+fn pack_move_tables_buffer(tables: &BayesMoveTables, edge_active: &[bool]) -> ([u32; 9], Vec<i32>) {
     let mut buf = Vec::new();
     let off_free_k = buf.len() as u32;
     buf.extend(tables.free_k.iter().map(|&v| v as i32));
@@ -450,6 +453,11 @@ fn pack_move_tables_buffer(tables: &BayesMoveTables) -> ([u32; 8], Vec<i32>) {
     let off_pred8 = buf.len() as u32;
     buf.extend_from_slice(&sort_rows8_desc(&tables.pred8));
 
+    let off_edge_active = buf.len() as u32;
+    buf.extend(edge_active.iter().map(|&b| i32::from(b)));
+    // Sentinel for zero-edge cases (matches `edge_is_active` returning 1 when active)
+    buf.push(0);
+
     while buf.len() < 4 {
         buf.push(0);
     }
@@ -464,6 +472,7 @@ fn pack_move_tables_buffer(tables: &BayesMoveTables) -> ([u32; 8], Vec<i32>) {
             off_top_k8,
             off_succ8,
             off_pred8,
+            off_edge_active,
         ],
         buf,
     )
@@ -486,9 +495,9 @@ fn pack_matrices_f32(matrices: &BayesSaMatrices) -> Vec<f32> {
 const Q36_SCALE: f64 = 68_719_476_736.0; // 2^36 (~1.45e-11 nats resolution)
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-fn pack_matrices_q36(matrices: &BayesSaMatrices) -> Vec<i32> {
+fn pack_matrices_q36_with_edges(matrices: &BayesSaMatrices) -> (u32, Vec<i32>) {
     let total = (matrices.e_unary.data.len() + matrices.e_link.data.len()).max(2);
-    let mut out = Vec::with_capacity(2 * total);
+    let mut out = Vec::with_capacity(2 * total + matrices.edge_active.len() + 1);
     for &v in matrices
         .e_unary
         .data
@@ -505,10 +514,13 @@ fn pack_matrices_q36(matrices: &BayesSaMatrices) -> Vec<i32> {
             out.push(((u >> 32) as u32) as i32);
         }
     }
+    let off_edge = out.len() as u32;
+    out.extend(matrices.edge_active.iter().map(|&b| i32::from(b)));
+    out.push(0);
     while out.len() < 4 {
         out.push(0);
     }
-    out
+    (off_edge, out)
 }
 
 fn infer_software_adapter_from_name(adapter_name: &str) -> bool {
@@ -778,6 +790,7 @@ impl BayesSaGpuSolver {
                     effective_priors: inp.effective_priors,
                     resolved_locks: inp.resolved_locks,
                     active_slots: inp.active_slots,
+                    edge_active: sequential_edges(k_len, cfg.seq_ids.as_deref()),
                 };
                 return Ok((empty, None));
             }
@@ -795,7 +808,7 @@ impl BayesSaGpuSolver {
                 (ro_i.len() * 4) as u64,
             )?;
 
-            let mat_a_len = (s_len + s_len * k_len).max(4);
+            let mat_a_len = (4 * s_len + s_len * k_len).max(4);
             let mat_b_len = (s_len * k_len + s_len * s_len).max(4);
             let mat_a_bytes = (mat_a_len * 4) as u64;
             let mat_b_bytes = (mat_b_len * 4) as u64;
@@ -934,7 +947,8 @@ impl BayesSaGpuSolver {
 
             let sk = s_len * k_len;
             let ss = s_len * s_len;
-            let e_type_f64: Vec<f64> = raw_a[s_len..s_len + sk]
+            let e_type_off = 4 * s_len;
+            let e_type_f64: Vec<f64> = raw_a[e_type_off..e_type_off + sk]
                 .iter()
                 .map(|&v| if v >= 5.0e8 { FORBID_ENERGY } else { v as f64 })
                 .collect();
@@ -945,6 +959,9 @@ impl BayesSaGpuSolver {
             let e_link_f64: Vec<f64> = raw_b[sk..sk + ss]
                 .iter()
                 .map(|&v| if v >= 5.0e8 { FORBID_ENERGY } else { v as f64 })
+                .collect();
+            let edge_active = (0..k_len.saturating_sub(1))
+                .map(|e| inp.edge_active.get(e).copied().unwrap_or(1) != 0)
                 .collect();
 
             let matrices = BayesSaMatrices {
@@ -970,6 +987,7 @@ impl BayesSaGpuSolver {
                 effective_priors: inp.effective_priors,
                 resolved_locks: inp.resolved_locks,
                 active_slots: inp.active_slots,
+                edge_active,
             };
 
             Ok((matrices, Some(b_mat_b)))
@@ -1073,7 +1091,7 @@ impl BayesSaGpuSolver {
                 ));
             }
 
-            let q36_ints = pack_matrices_q36(matrices);
+            let (off_edge, q36_ints) = pack_matrices_q36_with_edges(matrices);
 
             let mut at_flat = Vec::with_capacity(at_elems);
             for at in state_ats {
@@ -1089,6 +1107,7 @@ impl BayesSaGpuSolver {
             params.replicas = n_states as u32;
             params.off_f0 = 0;
             params.off_f1 = (s_len * k_len) as u32;
+            params.off_i9 = off_edge;
 
             let dev = &self.engine.device;
             let u_params = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1265,7 +1284,7 @@ impl BayesSaGpuSolver {
             validate_bayes_gpu_buffer_budget(&self.engine.device, s_len, k_len, r_cnt)?;
 
             let ro_f = pack_matrices_f32(matrices);
-            let (tbl_offs, ro_i) = pack_move_tables_buffer(tables);
+            let (tbl_offs, ro_i) = pack_move_tables_buffer(tables, &matrices.edge_active);
             check_storage_buffer_limits(
                 &self.engine.device,
                 "stage-ro-f",
@@ -1345,6 +1364,7 @@ impl BayesSaGpuSolver {
             base_params.off_i5 = tbl_offs[5];
             base_params.off_i6 = tbl_offs[6];
             base_params.off_i7 = tbl_offs[7];
+            base_params.off_i9 = tbl_offs[8];
 
             let dev = &self.engine.device;
             let u_params = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1554,7 +1574,7 @@ impl BayesSaGpuSolver {
             validate_bayes_gpu_buffer_budget(&self.engine.device, s_len, k_len, r_cnt)?;
 
             let tables = build_bayes_move_tables(&matrices, cfg);
-            let (tbl_offs, ro_i) = pack_move_tables_buffer(&tables);
+            let (tbl_offs, ro_i) = pack_move_tables_buffer(&tables, &matrices.edge_active);
             check_storage_buffer_limits(
                 &self.engine.device,
                 "anneal-move-tables",
@@ -1630,6 +1650,7 @@ impl BayesSaGpuSolver {
             base_params.off_i5 = tbl_offs[5];
             base_params.off_i6 = tbl_offs[6];
             base_params.off_i7 = tbl_offs[7];
+            base_params.off_i9 = tbl_offs[8];
 
             let dev = &self.engine.device;
             let u_params = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {

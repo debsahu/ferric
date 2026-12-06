@@ -213,6 +213,8 @@ fn test_strip_tiler_full_co_walk_folder_tabs_and_hncaco_pairing() {
                         let full = StripSpectra3DFull {
                             aliphatic_3d: None,
                             aliphatic_inter_3d: None,
+                            hnca_3d: None,
+                            hncoca_3d: None,
                             carbonyl_3d: Some(&hnco),
                             carbonyl_intra_3d: Some(&hncaco),
                         };
@@ -406,6 +408,8 @@ fn test_strip_tiler_paired_aliphatic_and_carbonyl_lanes_audit() {
                         let full = StripSpectra3DFull {
                             aliphatic_3d: Some(&hncacb),
                             aliphatic_inter_3d: Some(&cbcaconh),
+                            hnca_3d: None,
+                            hncoca_3d: None,
                             carbonyl_3d: Some(&hnco),
                             carbonyl_intra_3d: Some(&hncaco),
                         };

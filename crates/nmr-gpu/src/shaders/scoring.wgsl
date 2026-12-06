@@ -39,7 +39,7 @@ struct SeqEntry {
     d_ca: f32,
     d_cb: f32,
     d_c: f32,
-    _pad: u32,
+    has_prev: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: ScoreParams;
@@ -134,8 +134,8 @@ fn compute_unary(@builtin(global_invocation_id) gid: vec3<u32>) {
         out_u[out_idx] = FORBID;
         return;
     }
-    let prev_e = seq_res[k - 1u];
-    let prev = prev_e.res_idx;
+    let has_prev = cur.has_prev != 0u;
+    let prev = select(255u, seq_res[k - 1u].res_idx, has_prev);
 
     var sc: f32 = 0.0;
     var total_pos_cands: u32 = 0u;
@@ -145,6 +145,9 @@ fn compute_unary(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var atom_c: u32 = 0u; atom_c < 3u; atom_c = atom_c + 1u) {
         let atom_idx = atom_c + 2u; // 2=CA, 3=CB, 4=C
         for (var off_idx: u32 = 0u; off_idx < 2u; off_idx = off_idx + 1u) {
+            if (off_idx != 0u && !has_prev) {
+                continue;
+            }
             let slot = (s * 3u + atom_c) * 2u + off_idx;
             let n_raw = cand_counts[slot];
             if (n_raw == 0u) {
@@ -302,7 +305,7 @@ struct AfCandEntry {
 
 struct AfSeqEntry {
     res_idx: u32,
-    _pad0: u32,
+    has_prev: u32,
     d_n_hi: f32,
     d_n_lo: f32,
     d_ca_hi: f32,
@@ -473,8 +476,8 @@ fn compute_unary_af(@builtin(global_invocation_id) gid: vec3<u32>) {
         af_out_u[out_idx] = FORBID;
         return;
     }
-    let prev_e = af_seq_res[k - 1u];
-    let prev = prev_e.res_idx;
+    let has_prev = cur.has_prev != 0u;
+    let prev = select(255u, af_seq_res[k - 1u].res_idx, has_prev);
 
     var slot_seq = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     var slot_delta = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
@@ -486,6 +489,9 @@ fn compute_unary_af(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var atom_c: u32 = 0u; atom_c < 3u; atom_c = atom_c + 1u) {
         let atom_idx = atom_c + 2u; // 2=CA, 3=CB, 4=C
         for (var off_idx: u32 = 0u; off_idx < 2u; off_idx = off_idx + 1u) {
+            if (off_idx != 0u && !has_prev) {
+                continue;
+            }
             let local_slot = atom_c * 2u + off_idx;
             let slot = s * 6u + local_slot;
             let n_raw = af_cand_counts[slot];

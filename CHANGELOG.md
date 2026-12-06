@@ -4,6 +4,13 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [Unreleased]
+
+- **`ferric assign` always writes `<prefix>_assigned_peaks.tsv`**: Every `ferric assign` run now emits `<prefix>_assigned_peaks.tsv` by default alongside the assignment outputs, matching the per-peak schema documented in the interchange spec.
+- **NEF peak lists carry assignments**: NEF exports (`--nef-out` / `ferric pipeline` `result.nef` peak-list saveframes) now populate assigned atom and residue identifiers on peak rows rather than leaving assignment columns unassigned.
+- **`HBHA(CO)NH` (`HBHACONH`) and `HN(CA)HA` now ingested**: Spin-system extraction and graph solvers ingest `HBHA(CO)NH` / `HN(CA)HA` HA/HB correlations when provided, which can change assignments on datasets containing those spectra.
+- **Gapped-sequence and Sparky axis fixes**: Propagated `seq_ids` gap boundaries through the `nmr-gui` standard CPU fallback, `paramagnetic` annealer and penumbra walk, and `sidechain` joint solver so cross-gap sequential links cannot form; fixed Sparky 3D axis assignment for `NOESY13C` and `HCCHTOCSY` (`w2` uses 13C instead of 15N, `w1` uses indirect proton when present).
+
 ## [0.19.3]: 2026-12-05
 
 ### Phase 28 Ligand-Binding / 3D CSP / Vector PDF Export & Non-Model Small-Molecule Engineering Upgrades (`v0.19.2` ML Weights Retained; Holdout C Sealed)

@@ -1005,3 +1005,73 @@ fn test_f27_bayes_sa_wgsl_dawn_tint_const_eval_portability_and_parity() {
         "F27 CPU/GPU state-energy parity error {max_err:.3e} exceeded 4.6e-5 ceiling"
     );
 }
+
+#[test]
+fn test_bayes_sa_gpu_gap_break_cpu_parity() {
+    let Some(gpu) = require_gpu_solver() else {
+        return;
+    };
+    let priors = Priors::default();
+    let seq = vec![
+        "MET".to_string(),
+        "ALA".to_string(),
+        "SER".to_string(),
+        "VAL".to_string(),
+    ];
+    let mk_sys = |h: f64, n: f64, ca: f64, cb: f64, ca_m1: f64, cb_m1: f64| {
+        let mut s = nmr_core::spinsystems::SpinSystem::new(h, n);
+        s.cands.insert(("CA".to_string(), 0), vec![(ca, 1)]);
+        s.cands.insert(("CB".to_string(), 0), vec![(cb, 1)]);
+        s.cands.insert(("CA".to_string(), -1), vec![(ca_m1, 1)]);
+        s.cands.insert(("CB".to_string(), -1), vec![(cb_m1, 1)]);
+        s
+    };
+    let sys = vec![
+        mk_sys(8.10, 120.0, 55.4, 32.9, 55.4, 32.9),
+        mk_sys(8.20, 121.0, 53.2, 19.0, 55.4, 32.9),
+        mk_sys(8.35, 116.5, 58.3, 63.8, 53.2, 19.0),
+        mk_sys(8.25, 121.5, 62.5, 32.7, 58.3, 63.8),
+    ];
+    let cfg = BayesSaConfig {
+        auto_reference: false,
+        replicas: 8,
+        max_stages: 8,
+        seq_ids: Some(vec![42, 43, 48, 49]),
+        seed: 29,
+        ..BayesSaConfig::default_gpu()
+    };
+
+    let cpu_mats = compute_bayes_energy_matrices(&sys, &seq, &priors, &cfg);
+    let gpu_mats = gpu
+        .compute_energy_matrices(&sys, &seq, &priors, &cfg)
+        .expect("gpu gapped mats");
+    assert_eq!(cpu_mats.edge_active, vec![true, false, true]);
+    assert_eq!(gpu_mats.edge_active, cpu_mats.edge_active);
+
+    for i in 0..cpu_mats.e_type.data.len() {
+        let ce = cpu_mats.e_type.data[i];
+        let ge = gpu_mats.e_type.data[i];
+        if ce < FORBID_ENERGY * 0.5 || ge < FORBID_ENERGY * 0.5 {
+            assert!(
+                (ce - ge).abs() < 1e-4,
+                "GPU vs CPU gapped E_type mismatch at {i}: cpu={ce}, gpu={ge}"
+            );
+        }
+    }
+
+    let state = vec![-1i32, 1, 2, 3];
+    let cpu_e = evaluate_state_energy(&state, &cpu_mats).expect("cpu state e");
+    let gpu_es = gpu
+        .evaluate_states_energy(&gpu_mats, std::slice::from_ref(&state))
+        .expect("gpu state e");
+    assert!(
+        (cpu_e - gpu_es[0]).abs() < 4.6e-5,
+        "GPU vs CPU gapped state energy mismatch: cpu={cpu_e}, gpu={}",
+        gpu_es[0]
+    );
+
+    let (res, _rep) = gpu
+        .solve(&sys, &seq, &priors, &cfg)
+        .expect("gpu solve gapped");
+    assert_eq!(res.position.len(), sys.len());
+}

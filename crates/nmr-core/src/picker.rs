@@ -370,10 +370,24 @@ fn active_amide_window(axis_min_ppm: f64, cfg: &PickerConfig) -> Option<(f64, f6
 }
 
 #[inline]
+fn normalize_triple_picker_exp(exp: &str) -> String {
+    exp.trim().to_ascii_uppercase().replace(['(', ')', '-'], "")
+}
+
+#[inline]
+fn is_indirect_1h_triple_exp(exp: &str) -> bool {
+    matches!(
+        normalize_triple_picker_exp(exp).as_str(),
+        "HNCAHA" | "HBHACONH"
+    )
+}
+
+#[inline]
 fn carbon_bounds_for_exp(exp: &str) -> Option<(f64, f64)> {
-    match exp {
+    match normalize_triple_picker_exp(exp).as_str() {
         "HNCACB" | "CBCACONH" | "HNCA" | "HNCOCA" => Some((8.0, 76.0)),
         "HNCO" | "HNCACO" => Some((164.0, 187.0)),
+        "HNCAHA" | "HBHACONH" => Some((-0.5, 6.8)),
         _ => None,
     }
 }
@@ -735,10 +749,12 @@ pub fn pick_triple_3d(spec: &Spectrum3D, hsqc_roots: &[Peak], cfg: &PickerConfig
             }
         }
     }
+    let norm_exp = normalize_triple_picker_exp(&spec.exp);
+    let is_h_indirect = matches!(norm_exp.as_str(), "HNCAHA" | "HBHACONH");
     let single_sign_backbone = !allow_neg
         && matches!(
-            spec.exp.as_str(),
-            "HNCA" | "HNCOCA" | "CBCACONH" | "HNCO" | "HNCACO"
+            norm_exp.as_str(),
+            "HNCA" | "HNCOCA" | "CBCACONH" | "HNCO" | "HNCACO" | "HNCAHA" | "HBHACONH"
         );
     let invert_polarity = single_sign_backbone && max_neg > 2.5 * max_pos.max(thresh);
     let spec_max_abs = if invert_polarity {
@@ -881,16 +897,21 @@ pub fn pick_triple_3d(spec: &Spectrum3D, hsqc_roots: &[Peak], cfg: &PickerConfig
                 let dh = (pi.h - pj.h).abs();
                 let dn = (pi.n - pj.n).abs();
                 let dc = (ci - cj).abs();
-                // 13C indirect sinc ripple along the same (H, N) strip
-                if dh <= 0.025 && dn <= 0.30 && dc > 0.25 && dc <= 6.0 {
-                    let env = half_sinc + 0.16 / (1.0 + (dc / 0.85).powi(2));
+                // Indirect dimension sinc ripple along the same (H, N) strip (1H indirect vs 13C)
+                let (dc_lo, dc_hi, dc_scale, dc_match_n) = if is_h_indirect {
+                    (0.03, 0.65, 0.10, 0.04)
+                } else {
+                    (0.25, 6.0, 0.85, 0.25)
+                };
+                if dh <= 0.025 && dn <= 0.30 && dc > dc_lo && dc <= dc_hi {
+                    let env = half_sinc + 0.16 / (1.0 + (dc / dc_scale).powi(2));
                     if hti < htj * env {
                         keep[i] = false;
                         break;
                     }
                 }
-                // 15N indirect sinc ripple at identical (H, C) plane
-                if dh <= 0.020 && dc <= 0.25 && dn > 0.20 && dn <= 4.0 && pi.sign == pj.sign {
+                // 15N indirect sinc ripple at identical (H, Z) plane
+                if dh <= 0.020 && dc <= dc_match_n && dn > 0.20 && dn <= 4.0 && pi.sign == pj.sign {
                     let env = half_sinc + 0.14 / (1.0 + (dn / 0.70).powi(2));
                     if hti < htj * env {
                         keep[i] = false;
@@ -965,6 +986,7 @@ struct ActiveStripCol {
 #[derive(Clone, Debug)]
 pub struct StripCube3D {
     exp: String,
+    is_h_indirect: bool,
     axis_h: AxisPpm,
     axis_n: AxisPpm,
     axis_c: AxisPpm,
@@ -988,6 +1010,7 @@ impl StripCube3D {
         let noise = estimate_noise_mad(&spec.data);
         let thresh = cfg.snr_threshold * noise;
         let allow_neg = cfg.allow_negative || spec.exp == "HNCACB";
+        let is_h_indirect = is_indirect_1h_triple_exp(&spec.exp);
         let c_bounds = carbon_bounds_for_exp(&spec.exp);
 
         let y_is_n = spec.axis_y.label.contains('N')
@@ -1009,6 +1032,7 @@ impl StripCube3D {
         if nx < 3 || ny < 3 || nz < 3 || hsqc_roots.is_empty() {
             return Self {
                 exp: spec.exp.clone(),
+                is_h_indirect,
                 axis_h: spec.axis_x.clone(),
                 axis_n,
                 axis_c,
@@ -1060,6 +1084,7 @@ impl StripCube3D {
         if active_c.is_empty() || raw_active.is_empty() {
             return Self {
                 exp: spec.exp.clone(),
+                is_h_indirect,
                 axis_h: spec.axis_x.clone(),
                 axis_n,
                 axis_c,
@@ -1097,10 +1122,11 @@ impl StripCube3D {
                 }
             }
         }
+        let norm_exp = normalize_triple_picker_exp(&spec.exp);
         let single_sign_backbone = !allow_neg
             && matches!(
-                spec.exp.as_str(),
-                "HNCA" | "HNCOCA" | "CBCACONH" | "HNCO" | "HNCACO"
+                norm_exp.as_str(),
+                "HNCA" | "HNCOCA" | "CBCACONH" | "HNCO" | "HNCACO" | "HNCAHA" | "HBHACONH"
             );
         let invert_polarity = single_sign_backbone && max_neg > 2.5 * max_pos.max(thresh);
         let spec_max_abs = if invert_polarity {
@@ -1163,6 +1189,7 @@ impl StripCube3D {
 
         Self {
             exp: spec.exp.clone(),
+            is_h_indirect,
             axis_h: spec.axis_x.clone(),
             axis_n,
             axis_c,
@@ -1416,15 +1443,20 @@ impl StripCube3D {
                         let dhp = (h - pj.h).abs();
                         let dnp = (n - pj.n).abs();
                         let dcp = (c - cj).abs();
-                        if dhp <= 0.025 && dnp <= 0.30 && dcp > 0.25 && dcp <= 6.0 {
-                            let env = half_sinc + 0.16 / (1.0 + (dcp / 0.85).powi(2));
+                        let (dc_lo, dc_hi, dc_scale, dc_match_n) = if self.is_h_indirect {
+                            (0.03, 0.65, 0.10, 0.04)
+                        } else {
+                            (0.25, 6.0, 0.85, 0.25)
+                        };
+                        if dhp <= 0.025 && dnp <= 0.30 && dcp > dc_lo && dcp <= dc_hi {
+                            let env = half_sinc + 0.16 / (1.0 + (dcp / dc_scale).powi(2));
                             if hti < htj * env {
                                 is_sidelobe = true;
                                 break;
                             }
                         }
                         if dhp <= 0.020
-                            && dcp <= 0.25
+                            && dcp <= dc_match_n
                             && dnp > 0.20
                             && dnp <= 4.0
                             && sign == pj.sign
@@ -1453,11 +1485,12 @@ impl StripCube3D {
                 }
 
                 // Skip if Pass 1 already picked this extremum
+                let c_dup = if self.is_h_indirect { 0.035 } else { 0.20 };
                 if existing_exp_peaks.iter().any(|pj| {
                     pj.sign == sign
                         && (pj.h - h).abs() <= 0.030
                         && (pj.n - n).abs() <= 0.30
-                        && (pj.c.unwrap_or(0.0) - c).abs() <= 0.20
+                        && (pj.c.unwrap_or(0.0) - c).abs() <= c_dup
                 }) {
                     continue;
                 }
@@ -1843,6 +1876,68 @@ pub fn corroborated_re_pick_3d(
                             r.n,
                             rp.c,
                             co_win,
+                            Some(1),
+                            intra_snr,
+                            existing,
+                            cfg,
+                        ) {
+                            if best_cand.as_ref().is_none_or(|b| cand.1 > b.1) {
+                                best_cand = Some(cand);
+                            }
+                        }
+                    }
+                }
+                if let Some((pk, _)) = best_cand {
+                    rescued.push(pk);
+                }
+            }
+        }
+
+        // 3. HBHA(CO)NH <-> HN(CA)HA intra-strip HA(i-1) corroboration (1H indirect tolerance)
+        let ha_win = 0.055;
+        let hbha_ha_anchors: Vec<f64> = root_peaks[ri]
+            .iter()
+            .filter(|rp| {
+                rp.exp == "HBHACONH" && rp.lsnr >= anchor_min_snr && (3.1..=6.2).contains(&rp.c)
+            })
+            .map(|rp| rp.c)
+            .collect();
+        for ha0 in hbha_ha_anchors {
+            if let Some(cube) = bank.get("HNCAHA") {
+                if !has_near(ri, "HNCAHA", ha0, Some(1), ha_win, &rescued) {
+                    let existing = by_exp.get("HNCAHA").map(Vec::as_slice).unwrap_or(&[]);
+                    if let Some((pk, _)) = cube.search_corroborated_window(
+                        r.h,
+                        r.n,
+                        ha0,
+                        ha_win,
+                        Some(1),
+                        intra_snr,
+                        existing,
+                        cfg,
+                    ) {
+                        rescued.push(pk);
+                    }
+                }
+            }
+        }
+        if !root_peaks[ri]
+            .iter()
+            .any(|rp| rp.exp == "HBHACONH" && rp.c >= 3.1)
+        {
+            if let Some(cube) = bank.get("HBHACONH") {
+                let existing = by_exp.get("HBHACONH").map(Vec::as_slice).unwrap_or(&[]);
+                let mut best_cand: Option<(Peak, f32)> = None;
+                for rp in &root_peaks[ri] {
+                    if rp.exp == "HNCAHA"
+                        && rp.lsnr >= anchor_min_snr
+                        && (3.1..=6.2).contains(&rp.c)
+                    {
+                        if let Some(cand) = cube.search_corroborated_window(
+                            r.h,
+                            r.n,
+                            rp.c,
+                            ha_win,
                             Some(1),
                             intra_snr,
                             existing,

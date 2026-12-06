@@ -31,11 +31,12 @@ use bytemuck::{Pod, Zeroable};
 use nmr_core::af_assign_priors::{
     AfAssignPriors, AfNoesyPairwiseTable, AF_GPU_CARRIER_CENTERS_PPM, STUDENT_T4_NORM_CONST,
 };
-use nmr_core::priors::{delta_covalent, Priors, ATOMS, STANDARD_RESIDUES};
+use nmr_core::priors::{delta_covalent_with_seq_ids, Priors, ATOMS, STANDARD_RESIDUES};
 use nmr_core::rng::Rng;
+use nmr_core::sequence::{is_adjacent_pair, sequential_edges};
 use nmr_core::solver::{
-    apply_locked_assignments_to_unary, calibrate_standard_confidence_uncalibrated,
-    calibrate_standard_gpu_confidence, consensus_from_runs, prepare_scoring_priors,
+    apply_locked_assignments_to_unary, calibrate_standard_confidence_uncalibrated_with_seq_ids,
+    calibrate_standard_gpu_confidence_with_seq_ids, consensus_from_runs, prepare_scoring_priors,
     resolve_locked_assignments, AnnealConfig, AssignResult, Matrix2D, ScoreConfig, FORBID,
 };
 use nmr_core::spinsystems::SpinSystem;
@@ -79,7 +80,7 @@ struct SeqEntryGpu {
     d_ca: f32,
     d_cb: f32,
     d_c: f32,
-    _pad: u32,
+    has_prev: u32,
 }
 
 #[repr(C)]
@@ -152,7 +153,7 @@ struct AfCandEntryGpu {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct AfSeqEntryGpu {
     res_idx: u32,
-    _pad0: u32,
+    has_prev: u32,
     d_n_hi: f32,
     d_n_lo: f32,
     d_ca_hi: f32,
@@ -175,7 +176,7 @@ struct AnnealParamsGpu {
     total_steps: u32,
     step_offset: u32,
     chunk_steps: u32,
-    _pad: u32,
+    edge_active_off: u32,
     t_start: f32,
     t_end: f32,
     _pad2: [f32; 2],
@@ -709,6 +710,20 @@ impl GpuEngine {
                 Matrix2D::filled(s_len, s_len, FORBID),
             ));
         }
+        // `scoring.wgsl` models the 3 carbon channels (`CA`, `CB`, `C`) + `(H, N)`. When `HA` or
+        // `HB` (`HN(CA)HA` / `HBHA(CO)NH`) candidates are present, delegate `U`/`P` construction to
+        // `nmr_core::solver` so `BMRB_ALL_ATOM_PRIORS` + `HA(i)<->HA(i-1)` scoring are preserved while
+        // still executing parallel GPU simulated annealing downstream.
+        if systems.iter().any(|ss| {
+            ss.cands
+                .keys()
+                .any(|(atom, _)| atom == "HA" || atom == "HB")
+        }) {
+            return Ok((
+                nmr_core::solver::unary_matrix(systems, sequence, priors, cfg),
+                nmr_core::solver::pair_matrix(systems, cfg),
+            ));
+        }
 
         let max_cands = systems
             .iter()
@@ -810,6 +825,7 @@ impl GpuEngine {
             }
         }
 
+        let seq_ids_opt = cfg.seq_ids.as_deref();
         let seq_res: Vec<SeqEntryGpu> = sequence
             .iter()
             .enumerate()
@@ -819,14 +835,15 @@ impl GpuEngine {
                     .position(|&(three, _)| three == r.as_str())
                     .map(|i| i as u32)
                     .unwrap_or(255);
-                let (d_n, d_ca, d_cb, d_c) = delta_covalent(sequence, k);
+                let (d_n, d_ca, d_cb, d_c) = delta_covalent_with_seq_ids(sequence, seq_ids_opt, k);
+                let has_prev = u32::from(k > 0 && is_adjacent_pair(seq_ids_opt, k - 1));
                 SeqEntryGpu {
                     res_idx,
                     d_n: d_n as f32,
                     d_ca: d_ca as f32,
                     d_cb: d_cb as f32,
                     d_c: d_c as f32,
-                    _pad: 0,
+                    has_prev,
                 }
             })
             .collect();
@@ -1089,6 +1106,26 @@ impl GpuEngine {
                 af.sequence_len()
             ));
         }
+        // `scoring.wgsl` models the 3 carbon channels (`CA`, `CB`, `C`) + `(H, N)`. When `HA` or
+        // `HB` (`HN(CA)HA` / `HBHA(CO)NH`) candidates are present, delegate `U`/`P` construction to
+        // `nmr_core::solver` so `BMRB_ALL_ATOM_PRIORS` + `HA(i)<->HA(i-1)` + AF priors are preserved
+        // while still executing parallel GPU simulated annealing downstream.
+        if systems.iter().any(|ss| {
+            ss.cands
+                .keys()
+                .any(|(atom, _)| atom == "HA" || atom == "HB")
+        }) {
+            return Ok((
+                nmr_core::solver::unary_matrix_with_af_priors(
+                    systems,
+                    sequence,
+                    priors,
+                    cfg,
+                    Some(af),
+                ),
+                nmr_core::solver::pair_matrix(systems, cfg),
+            ));
+        }
 
         let max_cands = systems
             .iter()
@@ -1225,6 +1262,7 @@ impl GpuEngine {
             }
         }
 
+        let seq_ids_opt = cfg.seq_ids.as_deref();
         let seq_res: Vec<AfSeqEntryGpu> = sequence
             .iter()
             .enumerate()
@@ -1234,14 +1272,15 @@ impl GpuEngine {
                     .position(|&(three, _)| three == r.as_str())
                     .map(|i| i as u32)
                     .unwrap_or(255);
-                let (d_n, d_ca, d_cb, d_c) = delta_covalent(sequence, k);
+                let (d_n, d_ca, d_cb, d_c) = delta_covalent_with_seq_ids(sequence, seq_ids_opt, k);
+                let has_prev = u32::from(k > 0 && is_adjacent_pair(seq_ids_opt, k - 1));
                 let (d_n_hi, d_n_lo) = split_dyadic16(d_n);
                 let (d_ca_hi, d_ca_lo) = split_dyadic16(d_ca);
                 let (d_cb_hi, d_cb_lo) = split_dyadic16(d_cb);
                 let (d_c_hi, d_c_lo) = split_dyadic16(d_c);
                 AfSeqEntryGpu {
                     res_idx,
-                    _pad0: 0,
+                    has_prev,
                     d_n_hi,
                     d_n_lo,
                     d_ca_hi,
@@ -1412,7 +1451,15 @@ impl GpuEngine {
         let (u, p) = self.score_matrices_gpu(systems, sequence, priors, score_cfg)?;
         let locks =
             resolve_locked_assignments(systems.len(), sequence, &score_cfg.locked_assignments);
-        self.anneal_from_matrices_with_locks_gpu(&u, &p, cfg, &locks)
+        self.anneal_from_matrices_with_locks_and_af_noe_gpu_opts_with_seq_ids(
+            &u,
+            &p,
+            None,
+            cfg,
+            &locks,
+            score_cfg.seq_ids.as_deref(),
+            true,
+        )
     }
 
     /// Run multi-replica Simulated Annealing on the GPU with optional 3D AlphaFold shift &
@@ -1436,12 +1483,13 @@ impl GpuEngine {
         let locks =
             resolve_locked_assignments(systems.len(), sequence, &score_cfg.locked_assignments);
         let af_noe = af.build_noesy_pairwise_table(systems);
-        self.anneal_from_matrices_with_locks_and_af_noe_gpu_opts(
+        self.anneal_from_matrices_with_locks_and_af_noe_gpu_opts_with_seq_ids(
             &u,
             &p,
             af_noe.as_ref(),
             cfg,
             &locks,
+            score_cfg.seq_ids.as_deref(),
             false,
         )
     }
@@ -1459,7 +1507,15 @@ impl GpuEngine {
         let (u, p) = self.score_matrices_gpu(systems, sequence, priors, score_cfg)?;
         let locks =
             resolve_locked_assignments(systems.len(), sequence, &score_cfg.locked_assignments);
-        self.anneal_from_matrices_with_locks_gpu_opts(&u, &p, cfg, &locks, false)
+        self.anneal_from_matrices_with_locks_and_af_noe_gpu_opts_with_seq_ids(
+            &u,
+            &p,
+            None,
+            cfg,
+            &locks,
+            score_cfg.seq_ids.as_deref(),
+            false,
+        )
     }
 
     /// Run GPU simulated annealing directly from precomputed `(U, P)` matrices.
@@ -1518,6 +1574,28 @@ impl GpuEngine {
         locks: &[(usize, usize)],
         apply_calibration_map: bool,
     ) -> Result<AssignResult, String> {
+        self.anneal_from_matrices_with_locks_and_af_noe_gpu_opts_with_seq_ids(
+            u,
+            p,
+            af_noe,
+            cfg,
+            locks,
+            None,
+            apply_calibration_map,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn anneal_from_matrices_with_locks_and_af_noe_gpu_opts_with_seq_ids(
+        &self,
+        u: &Matrix2D,
+        p: &Matrix2D,
+        af_noe: Option<&AfNoesyPairwiseTable>,
+        cfg: &AnnealConfig,
+        locks: &[(usize, usize)],
+        seq_ids: Option<&[i32]>,
+        apply_calibration_map: bool,
+    ) -> Result<AssignResult, String> {
         let s_len = u.rows;
         let k_len = u.cols;
         if p.rows != s_len || p.cols != s_len {
@@ -1536,7 +1614,8 @@ impl GpuEngine {
             });
         }
 
-        let mut slots_packed = Vec::with_capacity(s_len + 1 + s_len * k_len / 2);
+        let edge_active = sequential_edges(k_len, seq_ids);
+        let mut slots_packed = Vec::with_capacity(s_len + 1 + s_len * k_len / 2 + k_len);
         let mut slot_indices = Vec::new();
         slots_packed.push(0u32);
         for s in 0..s_len {
@@ -1551,6 +1630,11 @@ impl GpuEngine {
             slot_indices.push(0);
         }
         slots_packed.extend_from_slice(&slot_indices);
+        let edge_active_off = slots_packed.len() as u32;
+        for &flag in &edge_active {
+            slots_packed.push(u32::from(flag));
+        }
+        slots_packed.push(0);
 
         let u_bytes = (s_len as u64) * (k_len as u64) * 4;
         let p_bytes = (s_len as u64) * (s_len as u64) * 4;
@@ -1600,6 +1684,9 @@ impl GpuEngine {
                 }
             }
             for e in 0..k_len.saturating_sub(1) {
+                if !edge_active[e] {
+                    continue;
+                }
                 let a = init_single_at[e];
                 let b = init_single_at[e + 1];
                 if a >= 0 && b >= 0 {
@@ -1738,7 +1825,7 @@ impl GpuEngine {
                     total_steps,
                     step_offset,
                     chunk_steps,
-                    _pad: 0,
+                    edge_active_off,
                     t_start: cfg.t_start as f32,
                     t_end: cfg.t_end as f32,
                     _pad2: [0.0; 2],
@@ -1780,6 +1867,9 @@ impl GpuEngine {
                     }
                 }
                 for e in 0..k_len.saturating_sub(1) {
+                    if !edge_active[e] {
+                        continue;
+                    }
                     let a = at_slice[e];
                     let b = at_slice[e + 1];
                     if a >= 0 && b >= 0 {
@@ -1799,9 +1889,21 @@ impl GpuEngine {
 
         let mut result = consensus_from_runs(&positions, exact_scores);
         if apply_calibration_map {
-            calibrate_standard_gpu_confidence(&mut result, Some(&positions), u, p);
+            calibrate_standard_gpu_confidence_with_seq_ids(
+                &mut result,
+                Some(&positions),
+                u,
+                p,
+                seq_ids,
+            );
         } else {
-            calibrate_standard_confidence_uncalibrated(&mut result, Some(&positions), u, p);
+            calibrate_standard_confidence_uncalibrated_with_seq_ids(
+                &mut result,
+                Some(&positions),
+                u,
+                p,
+                seq_ids,
+            );
         }
         for &(s_lock, k_lock) in locks {
             if s_lock < result.position.len() && k_lock < k_len {

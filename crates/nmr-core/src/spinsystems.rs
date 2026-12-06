@@ -20,6 +20,8 @@ pub struct Tolerances {
     pub match_ca: f64,
     pub match_cb: f64,
     pub match_c: f64,
+    /// Indirect `1H` (`HA` / `HB`) matching & clustering tolerance in ppm (`HN(CA)HA`, `HBHA(CO)NH`).
+    pub match_ha: f64,
 }
 
 impl Default for Tolerances {
@@ -30,6 +32,7 @@ impl Default for Tolerances {
             match_ca: 0.25,
             match_cb: 0.35,
             match_c: 0.25,
+            match_ha: 0.05,
         }
     }
 }
@@ -41,8 +44,21 @@ impl Tolerances {
             "CA" => self.match_ca,
             "CB" => self.match_cb,
             "C" => self.match_c,
+            "HA" | "HB" => self.match_ha,
             _ => 0.25,
         }
+    }
+}
+
+#[inline]
+pub(crate) fn triple_indirect_ppm(p: &Peak) -> Option<f64> {
+    if matches!(
+        p.exp.as_str(),
+        "HNCAHA" | "HBHACONH" | "HN(CA)HA" | "HBHA(CO)NH"
+    ) {
+        p.c.or(p.h2)
+    } else {
+        p.c
     }
 }
 
@@ -106,10 +122,12 @@ enum ExpSignKey {
     Cbcaconh,
     Hnco,
     Hncaco,
+    Hncaha,
+    Hbhaconh,
 }
 
 impl ExpSignKey {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::Hnca,
         Self::Hncoca,
         Self::HncacbPos,
@@ -117,6 +135,8 @@ impl ExpSignKey {
         Self::Cbcaconh,
         Self::Hnco,
         Self::Hncaco,
+        Self::Hncaha,
+        Self::Hbhaconh,
     ];
 
     #[inline]
@@ -132,18 +152,21 @@ impl ExpSignKey {
             "CBCACONH" | "HNCOCACB" => Some(Self::Cbcaconh),
             "HNCO" => Some(Self::Hnco),
             "HNCACO" => Some(Self::Hncaco),
+            "HNCAHA" => Some(Self::Hncaha),
+            "HBHACONH" => Some(Self::Hbhaconh),
             _ => None,
         }
     }
 
     /// Physically expected maximum peaks per `(root, experiment, sign_class)`, allowing up to 2x
-    /// the nominal single-root multiplicity (`1` for `i-1`-only `HNCO`/`HNCOCA`, `2` otherwise)
-    /// so overlapped HSQC roots retain both spin systems' peaks while suppressing ripple tails.
+    /// the nominal single-root multiplicity (`1` for `i-1`-only `HNCO`/`HNCOCA`, `2` otherwise,
+    /// `3` for `HBHA(CO)NH`/`HN(CA)HA` to preserve diastereotopic `HA2/HA3`/`HB2/HB3` pairs).
     #[inline]
     fn max_peaks(self) -> usize {
         match self {
             Self::Hnco | Self::Hncoca => 2,
             Self::Hnca | Self::Hncaco | Self::Cbcaconh | Self::HncacbPos | Self::HncacbNeg => 4,
+            Self::Hncaha | Self::Hbhaconh => 6,
         }
     }
 
@@ -157,6 +180,8 @@ impl ExpSignKey {
             Self::Cbcaconh => 1 << 3,
             Self::Hnco => 1 << 4,
             Self::Hncaco => 1 << 5,
+            Self::Hncaha => 1 << 6,
+            Self::Hbhaconh => 1 << 7,
         }
     }
 }
@@ -743,10 +768,26 @@ pub fn merge_nh2_root_pairs(
     let has_ca_3d = peaks
         .iter()
         .any(|p| (p.exp == "HNCA" || p.exp == "HNCACB") && p.c.is_some());
+    let has_ha_3d = peaks
+        .iter()
+        .any(|p| p.exp == "HNCAHA" && triple_indirect_ppm(p).is_some());
 
     let lacks_ca: Vec<bool> = hsqc_indices
         .iter()
-        .map(|&idx| !has_ca_3d || !root_has_intra_ca_support(peaks, &peaks[idx], tol))
+        .map(|&idx| {
+            if has_ca_3d {
+                !root_has_intra_ca_support(peaks, &peaks[idx], tol)
+            } else if has_ha_3d {
+                let root = &peaks[idx];
+                !peaks.iter().any(|p| {
+                    p.exp == "HNCAHA"
+                        && triple_indirect_ppm(p).is_some_and(|v| (2.8..=6.2).contains(&v))
+                        && ((p.h - root.h) / tol.h).hypot((p.n - root.n) / tol.n) <= 1.25
+                })
+            } else {
+                true
+            }
+        })
         .collect();
 
     let hnco_peaks: Vec<&Peak> = peaks
@@ -1030,11 +1071,12 @@ pub fn build_spin_systems_with_options(
 
     let has_heights = peaks
         .iter()
-        .any(|p| p.exp != "HSQC" && p.c.is_some() && p.height.is_some());
+        .any(|p| p.exp != "HSQC" && triple_indirect_ppm(p).is_some() && p.height.is_some());
 
     let mut attached: Vec<Vec<&Peak>> = vec![Vec::new(); roots.len()];
     for p in peaks {
-        if p.exp == "HSQC" || p.c.is_none() || ExpSignKey::from_peak(p).is_none() {
+        if p.exp == "HSQC" || triple_indirect_ppm(p).is_none() || ExpSignKey::from_peak(p).is_none()
+        {
             continue;
         }
         for (j, r) in roots.iter().enumerate() {
@@ -1135,6 +1177,12 @@ pub fn build_spin_systems_with_options(
             .any(|p| p.c.is_some() && (p.exp == "CBCACONH" || p.exp == "HNCOCACB")),
         peaks.iter().any(|p| p.c.is_some() && p.exp == "HNCO"),
     );
+    let global_hbhaconh = peaks
+        .iter()
+        .any(|p| p.exp == "HBHACONH" && triple_indirect_ppm(p).is_some());
+    let has_ca_3d_global = peaks.iter().any(|p| {
+        p.c.is_some() && matches!(p.exp.as_str(), "HNCA" | "HNCACB" | "HNCOCA" | "CBCACONH")
+    });
 
     let use_degenerate = degenerate || has_heights;
     let mut systems = Vec::with_capacity(roots.len());
@@ -1150,6 +1198,8 @@ pub fn build_spin_systems_with_options(
             has_heights,
             &med_by_key,
             global_im1_exp,
+            global_hbhaconh,
+            has_ca_3d_global,
             cbcaconh_opposite_signs,
         );
         lacks_ca_support[idx] = !has_credible_ca;
@@ -1305,6 +1355,35 @@ pub(crate) fn populate_root_heights(
     }
 }
 
+/// Disambiguate `HBHA(CO)NH` peaks not matched directly to an `HN(CA)HA` peak on the same strip
+/// using empirical BMRB aliphatic `1H` chemical-shift bands (`< 3.15 ppm` unambiguous `HB`;
+/// `> 4.65 ppm` unambiguous `HA`; Ser/Thr `[3.15, 4.45]` vs higher-shift `HA` sibling).
+#[inline]
+pub(crate) fn classify_unmatched_hbhaconh_atom(
+    v: f64,
+    all_hbha_vals: &[f64],
+    matched_hncaha_count: usize,
+) -> &'static str {
+    if v < 3.15 {
+        return "HB";
+    }
+    if v > 4.65 {
+        return "HA";
+    }
+    let has_low_hb = all_hbha_vals.iter().any(|&x| x < 3.15);
+    if matched_hncaha_count > 0 && !has_low_hb && v < 4.45 {
+        return "HB";
+    }
+    if !has_low_hb && v <= 4.35 && all_hbha_vals.iter().any(|&x| x >= (v + 0.30).max(4.25)) {
+        return "HB";
+    }
+    if v >= 3.60 {
+        "HA"
+    } else {
+        "HB"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_root(
     root: &Peak,
@@ -1315,6 +1394,8 @@ fn resolve_root(
     has_heights: bool,
     med_by_key: &BTreeMap<ExpSignKey, f64>,
     global_im1_exp: (bool, bool, bool),
+    global_hbhaconh: bool,
+    has_ca_3d_global: bool,
     cbcaconh_opposite_signs: bool,
 ) -> (SpinSystem, bool) {
     let hn_dist = |p: &Peak| ((root.h - p.h) / tol.h).hypot((root.n - p.n) / tol.n);
@@ -1463,6 +1544,81 @@ fn resolve_root(
     }
     entries.extend(hncacb);
 
+    // Collect HN(CA)HA (HA_i + HA_{i-1}) and HBHA(CO)NH (HA_{i-1} + HB_{i-1}) only when present.
+    let mut hncaha_entries: Vec<Entry> = plist
+        .iter()
+        .filter(|p| p.exp == "HNCAHA")
+        .filter_map(|p| {
+            let v = triple_indirect_ppm(p)?;
+            let key = ExpSignKey::from_peak(p)?;
+            let hd = hn_dist(p);
+            Some(Entry {
+                exp: "HNCAHA",
+                key,
+                atom: Some("HA"),
+                offset: None,
+                val: v,
+                hn_dist: hd,
+                height: p.height,
+                eff_norm_height: eff_norm(p, key, hd),
+                both_offsets: true,
+            })
+        })
+        .collect();
+    let hbha_peaks: Vec<(&Peak, f64)> = plist
+        .iter()
+        .filter(|p| p.exp == "HBHACONH")
+        .filter_map(|p| Some((*p, triple_indirect_ppm(p)?)))
+        .collect();
+    if !hbha_peaks.is_empty() {
+        let all_hbha_vals: Vec<f64> = hbha_peaks.iter().map(|&(_, v)| v).collect();
+        let mut hncaha_matches: Vec<Option<usize>> = Vec::with_capacity(hbha_peaks.len());
+        let mut matched_count = 0usize;
+        for &(_, v) in &hbha_peaks {
+            let mut best_idx: Option<usize> = None;
+            let mut best_d = f64::INFINITY;
+            for (idx, e) in hncaha_entries.iter().enumerate() {
+                let d = (e.val - v).abs();
+                if d <= tol.match_ha && d < best_d {
+                    best_d = d;
+                    best_idx = Some(idx);
+                }
+            }
+            if best_idx.is_some() {
+                matched_count += 1;
+            }
+            hncaha_matches.push(best_idx);
+        }
+        for (&(p, v), m_idx) in hbha_peaks.iter().zip(hncaha_matches) {
+            let hd = hn_dist(p);
+            let enh = eff_norm(p, ExpSignKey::Hbhaconh, hd);
+            let atom = if let Some(idx) = m_idx {
+                hncaha_entries[idx].offset = Some(-1);
+                // Also mark near-coincident HN(CA)HA peaks within match_ha as i-1
+                for e in &mut hncaha_entries {
+                    if (e.val - v).abs() <= tol.match_ha {
+                        e.offset = Some(-1);
+                    }
+                }
+                "HA"
+            } else {
+                classify_unmatched_hbhaconh_atom(v, &all_hbha_vals, matched_count)
+            };
+            entries.push(Entry {
+                exp: "HBHACONH",
+                key: ExpSignKey::Hbhaconh,
+                atom: Some(atom),
+                offset: Some(-1),
+                val: v,
+                hn_dist: hd,
+                height: p.height,
+                eff_norm_height: enh,
+                both_offsets: false,
+            });
+        }
+    }
+    entries.extend(hncaha_entries);
+
     // Type untyped CBCA(CO)NH peaks by matching other i-1 references.
     for i in 0..entries.len() {
         if entries[i].atom.is_none() {
@@ -1505,7 +1661,20 @@ fn resolve_root(
     // Within each "both_offsets" experiment (`HNCA`, `HNCACB`, `HNCACO`), if exactly 2 well-centered
     // peaks exist for `atom` (`hn_dist <= 0.72`) and one is >= 1.6x stronger (`1J` vs `2J`),
     // assign the stronger to `i` (`0`) and the weaker to `i-1` (`-1`).
-    for atom in ["CA", "CB", "C"] {
+    let has_ha_hb_entries = entries
+        .iter()
+        .any(|e| e.atom == Some("HA") || e.atom == Some("HB"));
+    let disambig_atoms: &[&str] = if has_ha_hb_entries {
+        &["CA", "CB", "C", "HA"]
+    } else {
+        &["CA", "CB", "C"]
+    };
+    let disambig_exps: &[&str] = if has_ha_hb_entries {
+        &["HNCA", "HNCACB", "HNCACO", "HNCAHA"]
+    } else {
+        &["HNCA", "HNCACB", "HNCACO"]
+    };
+    for &atom in disambig_atoms {
         let m = tol.carbon_tol(atom);
         let any_im1 = entries
             .iter()
@@ -1517,9 +1686,10 @@ fn resolve_root(
             "CA" => global_im1_exp.0,
             "CB" => global_im1_exp.1,
             "C" => global_im1_exp.2,
+            "HA" => global_hbhaconh,
             _ => true,
         };
-        for &ename in &["HNCA", "HNCACB", "HNCACO"] {
+        for &ename in disambig_exps {
             let mut idxs: Vec<usize> = entries
                 .iter()
                 .enumerate()
@@ -1614,13 +1784,21 @@ fn resolve_root(
     let mut ss = SpinSystem::new(root.h, root.n);
     let mut max_ca_i_sup = 0usize;
     let mut max_ca_i_norm = 0.0f64;
+    let mut max_ha_i_sup = 0usize;
+    let mut max_ha_i_norm = 0.0f64;
 
-    for atom in ["CA", "CB", "C"] {
+    let build_atoms: &[&str] = if has_ha_hb_entries {
+        &["CA", "CB", "C", "HA", "HB"]
+    } else {
+        &["CA", "CB", "C"]
+    };
+    for &atom in build_atoms {
         let m = tol.carbon_tol(atom);
         let has_im1_spectrum = match atom {
             "CA" => global_im1_exp.0,
             "CB" => global_im1_exp.1,
             "C" => global_im1_exp.2,
+            "HA" | "HB" => global_hbhaconh,
             _ => true,
         };
         for off in [0, -1] {
@@ -1689,6 +1867,11 @@ fn resolve_root(
                         max_ca_i_sup = max_ca_i_sup.max(distinct_support(c));
                         max_ca_i_norm = max_ca_i_norm.max(max_norm_height(c));
                     }
+                } else if atom == "HA" && off == 0 {
+                    for c in &clusters {
+                        max_ha_i_sup = max_ha_i_sup.max(distinct_support(c));
+                        max_ha_i_norm = max_ha_i_norm.max(max_norm_height(c));
+                    }
                 }
                 let cands: Vec<(f64, usize)> = clusters
                     .into_iter()
@@ -1735,7 +1918,9 @@ fn resolve_root(
     }
     let has_credible_ca =
         max_ca_i_sup >= 2 || (max_ca_i_sup == 1 && (!has_heights || max_ca_i_norm >= 0.30));
-    (ss, has_credible_ca)
+    let has_credible_ha =
+        !has_ca_3d_global && max_ha_i_sup >= 1 && (!has_heights || max_ha_i_norm >= 0.30);
+    (ss, has_credible_ca || has_credible_ha)
 }
 
 #[cfg(test)]

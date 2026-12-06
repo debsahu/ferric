@@ -15,6 +15,7 @@ pub mod af_assign_priors;
 pub mod af_concordance;
 pub mod aromatic;
 pub mod artsy_rdc;
+pub mod assigned_peaks;
 pub mod bayes_sa;
 pub mod c13_detected;
 pub mod ccr_relax;
@@ -71,6 +72,7 @@ pub mod relax_fit;
 pub mod relax_io;
 pub mod report;
 pub mod rng;
+pub mod sequence;
 pub mod service;
 pub mod session;
 pub mod sidechain;
@@ -86,6 +88,12 @@ pub mod topology;
 pub mod torsion_db;
 pub mod water;
 pub mod workflow_dag;
+
+pub use assigned_peaks::{
+    assign_peaks_from_reference, assign_peaks_from_result, assign_peaks_from_solution,
+    format_assigned_peaks_sparky, format_assigned_peaks_tsv, write_assigned_peaks_sparky_dir,
+    write_assigned_peaks_tsv, AssignedPeak,
+};
 
 // ============================================================================
 // Seamless Interoperability Bridges: `octet_mol` <-> `octet_analyt` <-> `octet_render`

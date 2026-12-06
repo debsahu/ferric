@@ -6,6 +6,8 @@
 //! solver/regime configuration, and post-assignment confidence triage into one structured drawer.
 
 use eframe::egui;
+use nmr_core::priors::three_to_one;
+use nmr_core::sequence::parse_sequence_text;
 
 use crate::workbench_mode::{TYPE_BODY_PX, TYPE_CAPTION_PX, TYPE_HEADER_PX};
 
@@ -18,6 +20,22 @@ pub const CANONICAL_BACKBONE_EXPERIMENTS: [&str; 7] = [
     "HN(CO)CA",
     "HNCO",
     "HN(CA)CO",
+];
+
+/// Supplemental 1H-detected (`HA`/`HB`) backbone triple-resonance slots supported in Step 2.
+pub const HA_HB_BACKBONE_EXPERIMENTS: [&str; 2] = ["HN(CA)HA", "HBHA(CO)NH"];
+
+/// All 9 supported 1H-detected backbone slots (core 7 + `HN(CA)HA` + `HBHA(CO)NH`).
+pub const ALL_BACKBONE_CHECKLIST_EXPERIMENTS: [&str; 9] = [
+    "HSQC",
+    "HNCACB",
+    "CBCA(CO)NH",
+    "HNCA",
+    "HN(CO)CA",
+    "HNCO",
+    "HN(CA)CO",
+    "HN(CA)HA",
+    "HBHA(CO)NH",
 ];
 
 /// Assignment solver engine selectable in Step 3.
@@ -267,10 +285,17 @@ impl AssignSetupInput {
 /// Actions emitted by [`AssignSetupDrawerState`] to the host workbench.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AssignSetupAction {
-    /// User clicked `Load FASTA/STAR` to open a sequence or NMR-STAR file.
+    /// User clicked `Load FASTA/.seq/STAR` to open a sequence or NMR-STAR file.
     LoadSequenceFile,
     /// User clicked `Apply Sequence` with a validated clean 1-letter sequence string.
     ApplySequenceText(String),
+    /// User applied a numbered 3-letter `.seq` or custom-start sequence with explicit `seq_ids`.
+    ApplySequenceWithIds {
+        sequence: Vec<String>,
+        seq_ids: Vec<i32>,
+    },
+    /// User adjusted `Start Res#` in Step 1 (`i32`, default `1`).
+    SetStartResId(i32),
     /// User clicked `Pick All (2D + 3D)` with the selected SNR threshold.
     PickAllSpectra { snr_threshold: f64 },
     /// User clicked `Auto` next to the `SNR:` slider to estimate threshold from spectrum stats.
@@ -351,13 +376,60 @@ pub fn parse_inline_sequence(raw: &str) -> Result<String, String> {
     Ok(seq)
 }
 
+/// Parsed `(sequence, seq_ids, simple_one_letter_if_default_1_start)` tuple from inline sequence text.
+pub type ParsedInlineSequence = (Vec<String>, Vec<i32>, Option<String>);
+
+/// Parse inline FASTA, 1-letter, or 3-letter `.seq` sequence text with `start_res_id`.
+///
+/// Returns `(sequence, seq_ids, simple_one_letter_if_default_1_start)`.
+pub fn parse_inline_sequence_with_start(
+    raw: &str,
+    start_res_id: i32,
+) -> Result<ParsedInlineSequence, String> {
+    if raw.trim().is_empty() {
+        return Err(
+            "Enter a 1-letter FASTA or 3-letter .seq sequence before applying.".to_string(),
+        );
+    }
+    match parse_sequence_text(raw, start_res_id) {
+        Ok((sequence, seq_ids)) => {
+            let one_letter: String = sequence.iter().map(|r| three_to_one(r)).collect();
+            let all_std_20 = !one_letter.is_empty() && !one_letter.contains('X');
+            let default_one_based = start_res_id == 1
+                && seq_ids.len() == sequence.len()
+                && seq_ids
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &id)| id == (i as i32) + 1);
+            let simple_1letter = (all_std_20 && default_one_based).then_some(one_letter);
+            Ok((sequence, seq_ids, simple_1letter))
+        }
+        Err(seq_err) => {
+            // Allow standard 1-letter FASTA containing `-` / `*` gap/stop symbols only when
+            // input has no numbered `.seq` digit tokens.
+            let has_digit = raw.chars().any(|c| c.is_ascii_digit());
+            if !has_digit && (raw.contains('-') || raw.contains('*')) {
+                if let Ok(clean) = parse_inline_sequence(raw) {
+                    return parse_sequence_text(&clean, start_res_id).map(|(seq, ids)| {
+                        let simple = (start_res_id == 1).then_some(clean);
+                        (seq, ids, simple)
+                    });
+                }
+            }
+            Err(seq_err)
+        }
+    }
+}
+
 /// Stateful 3-step `Assignment Setup` collapsible drawer / floating window (`wasm32`-safe).
 #[derive(Clone, Debug)]
 pub struct AssignSetupDrawerState {
     /// Whether the collapsible drawer / window is currently expanded/open.
     pub open: bool,
-    /// Inline 1-letter / FASTA sequence paste buffer (Step 1).
+    /// Inline 1-letter / FASTA / 3-letter `.seq` sequence paste buffer (Step 1).
     pub sequence_paste_buf: String,
+    /// Starting residue number for unnumbered FASTA / 1-letter sequences (default `1`).
+    pub start_res_id: i32,
     /// Unified 2D+3D peak picking SNR threshold (Step 2).
     pub snr_threshold: f64,
     /// Selected solver engine (Step 3).
@@ -389,6 +461,7 @@ impl AssignSetupDrawerState {
         Self {
             open: true,
             sequence_paste_buf: String::new(),
+            start_res_id: 1,
             snr_threshold: 5.0,
             engine: AssignSolverEngine::EvoGraph,
             regime: AssignProteinRegime::Globular,
@@ -564,9 +637,11 @@ impl AssignSetupDrawerState {
                 ui.horizontal(|ui| {
                     if ui
                         .add(egui::Button::new(
-                            egui::RichText::new("Load FASTA/STAR").size(TYPE_BODY_PX),
+                            egui::RichText::new("Load Seq/STAR").size(TYPE_BODY_PX),
                         ))
-                        .on_hover_text("Load protein sequence from FASTA or NMR-STAR v3 file")
+                        .on_hover_text(
+                            "Load protein sequence from FASTA, numbered 3-letter .seq, or NMR-STAR v3 file",
+                        )
                         .clicked()
                     {
                         actions.push(AssignSetupAction::LoadSequenceFile);
@@ -575,18 +650,48 @@ impl AssignSetupDrawerState {
                         .add(egui::Button::new(
                             egui::RichText::new("Apply Sequence").size(TYPE_BODY_PX),
                         ))
-                        .on_hover_text("Validate and apply the pasted 1-letter or FASTA sequence")
+                        .on_hover_text(
+                            "Validate and apply the pasted 1-letter FASTA or 3-letter .seq sequence",
+                        )
                         .clicked()
                     {
-                        match parse_inline_sequence(&self.sequence_paste_buf) {
-                            Ok(clean) => {
+                        match parse_inline_sequence_with_start(
+                            &self.sequence_paste_buf,
+                            self.start_res_id,
+                        ) {
+                            Ok((sequence, seq_ids, simple_opt)) => {
                                 self.validation_error = None;
-                                actions.push(AssignSetupAction::ApplySequenceText(clean));
+                                if let Some(clean) = simple_opt {
+                                    actions.push(AssignSetupAction::ApplySequenceText(clean));
+                                } else {
+                                    actions.push(AssignSetupAction::ApplySequenceWithIds {
+                                        sequence,
+                                        seq_ids,
+                                    });
+                                }
                             }
                             Err(err) => {
                                 self.validation_error = Some(err);
                             }
                         }
+                    }
+                    ui.label(
+                        egui::RichText::new("Start Res#")
+                            .size(TYPE_CAPTION_PX)
+                            .color(egui::Color32::from_rgb(184, 198, 220)),
+                    );
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.start_res_id)
+                                .range(-999..=99_999)
+                                .speed(1.0),
+                        )
+                        .on_hover_text(
+                            "Starting residue number for unnumbered FASTA / 1-letter sequences (default: 1)",
+                        )
+                        .changed()
+                    {
+                        actions.push(AssignSetupAction::SetStartResId(self.start_res_id));
                     }
                 });
 
@@ -597,7 +702,9 @@ impl AssignSetupDrawerState {
                         .desired_rows(2)
                         .desired_width(f32::INFINITY)
                         .font(egui::FontId::monospace(TYPE_CAPTION_PX))
-                        .hint_text("Paste 1-letter sequence or FASTA (>name\\nMQIFVK...)"),
+                        .hint_text(
+                            "Paste 1-letter FASTA or 3-letter .seq (e.g. ALA 42\\nGLN 43\\nTHR 48)",
+                        ),
                 );
 
                 if let Some(err) = &self.validation_error {
@@ -827,7 +934,7 @@ impl AssignSetupDrawerState {
                                                     .size(TYPE_CAPTION_PX),
                                             )
                                             .show_ui(ui, |ui| {
-                                                for &cand in &CANONICAL_BACKBONE_EXPERIMENTS {
+                                                for &cand in &ALL_BACKBONE_CHECKLIST_EXPERIMENTS {
                                                     let is_cur =
                                                         cand.eq_ignore_ascii_case(&row.exp_name);
                                                     if ui
@@ -1276,5 +1383,101 @@ mod tests {
             "dragging SNR slider to right end must reach cryo-probe range (50..=200), got {}",
             drawer.snr_threshold
         );
+    }
+
+    #[test]
+    fn test_assign_setup_drawer_start_res_id_and_seq_paste() {
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 960.0));
+        let ctx = egui::Context::default();
+        let mut drawer = AssignSetupDrawerState::new();
+        assert_eq!(drawer.start_res_id, 1);
+
+        let input = AssignSetupInput {
+            experiments: AssignSetupInput::canonical_checklist([(false, 0); 7]),
+            ..Default::default()
+        };
+
+        let render = |drawer: &mut AssignSetupDrawerState,
+                      events: Vec<egui::Event>|
+         -> (egui::FullOutput, Vec<AssignSetupAction>) {
+            let mut emitted = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    apply_type_scale(ui.ctx());
+                    egui::Panel::left("assign_setup_seq_resnr_host")
+                        .default_size(340.0)
+                        .show(ui, |ui| {
+                            emitted = drawer.show_contents(ui, &input);
+                        });
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.label("Main");
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            (out, emitted)
+        };
+
+        let _ = render(&mut drawer, Vec::new());
+        let (out, _) = render(&mut drawer, Vec::new());
+        let audit = audit_text_layout(&out.shapes, vp);
+        assert!(audit.min_font_px >= MIN_FONT_PX);
+        assert!(
+            audit.clipped.is_empty(),
+            "clipped text at 340px with Start Res#: {:?}",
+            audit.clipped
+        );
+        assert!(
+            audit.overlapping.is_empty(),
+            "overlapping text at 340px with Start Res#: {:?}",
+            audit.overlapping
+        );
+        assert!(
+            audit.texts.iter().any(|t| t.text.contains("Start Res#")),
+            "Step 1 must display Start Res# control"
+        );
+
+        let apply_center = audit
+            .texts
+            .iter()
+            .find(|t| t.text == "Apply Sequence")
+            .expect("Apply Sequence button")
+            .rect
+            .center();
+
+        // 1. Pasting numbered 3-letter .seq with gap emits ApplySequenceWithIds
+        drawer.sequence_paste_buf = "! comment\nALA 42\nGLN 43\nTHR 48\n".to_string();
+        let (_, acts_seq) = render(&mut drawer, click_at(apply_center));
+        assert!(drawer.validation_error.is_none());
+        assert_eq!(
+            acts_seq,
+            vec![AssignSetupAction::ApplySequenceWithIds {
+                sequence: vec!["ALA".into(), "GLN".into(), "THR".into()],
+                seq_ids: vec![42, 43, 48],
+            }]
+        );
+
+        // 2. Pasting unnumbered 1-letter FASTA with Start Res# = 42 emits ApplySequenceWithIds
+        drawer.start_res_id = 42;
+        drawer.sequence_paste_buf = ">dom\nMQIF".to_string();
+        let (_, acts_off) = render(&mut drawer, click_at(apply_center));
+        assert_eq!(
+            acts_off,
+            vec![AssignSetupAction::ApplySequenceWithIds {
+                sequence: vec!["MET".into(), "GLN".into(), "ILE".into(), "PHE".into()],
+                seq_ids: vec![42, 43, 44, 45],
+            }]
+        );
+
+        // 3. Duplicate residue number surfaces validation_error and emits nothing
+        drawer.sequence_paste_buf = "ALA 42\nGLY 42\n".to_string();
+        let (_, acts_err) = render(&mut drawer, click_at(apply_center));
+        assert!(acts_err.is_empty());
+        assert!(drawer.validation_error.is_some());
     }
 }

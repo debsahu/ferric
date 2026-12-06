@@ -534,8 +534,17 @@ impl StructureEnsemble3d {
                     }
                     continue;
                 }
+                let any_author_id_match = !nmr_seq_ids.is_empty()
+                    && chain
+                        .residues
+                        .iter()
+                        .any(|r| seq_id_to_pos.contains_key(&r.seq_id));
                 for (r_idx, res) in chain.residues.iter_mut().enumerate() {
-                    res.sequence_idx = map_res(res.seq_id, r_idx, &res.res_name);
+                    res.sequence_idx = if any_author_id_match {
+                        seq_id_to_pos.get(&res.seq_id).copied()
+                    } else {
+                        map_res(res.seq_id, r_idx, &res.res_name)
+                    };
                 }
             }
         }

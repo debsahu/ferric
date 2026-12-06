@@ -488,15 +488,56 @@ pub struct StripSpectra3D<'a> {
     pub carbonyl_3d: Option<&'a Spectrum3D>,
 }
 
-/// Full 3D strip cube bundle pairing intra+inter/inter-residue aliphatic cubes (`HNCACB`/`HNCA`
-/// and `CBCA(CO)NH`/`HN(CO)CA`) with inter-residue carbonyl (`HNCO`: `C'_{i-1}`) and intra+inter
+/// Normalize an experiment label to uppercase alphanumeric tokens (`"HN(CO)CA"` -> `"HNCOCA"`).
+fn normalize_strip_exp_key(exp: &str) -> String {
+    exp.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+/// Resolved aliphatic cubes partitioned into `HNCACB`/`CBCA(CO)NH` and `HNCA`/`HN(CO)CA` pairs.
+#[derive(Clone, Copy, Default)]
+struct ResolvedAliphaticCubes<'a> {
+    hncacb: Option<&'a Spectrum3D>,
+    cbcaconh: Option<&'a Spectrum3D>,
+    hnca: Option<&'a Spectrum3D>,
+    hncoca: Option<&'a Spectrum3D>,
+    has_cacb_family: bool,
+    has_hnca_family: bool,
+}
+
+impl<'a> ResolvedAliphaticCubes<'a> {
+    fn has_left(self) -> bool {
+        self.cbcaconh.is_some() || self.hncoca.is_some()
+    }
+
+    fn has_right(self) -> bool {
+        self.hncacb.is_some() || self.hnca.is_some()
+    }
+
+    fn is_paired(self) -> bool {
+        self.has_left() && self.has_right()
+    }
+
+    fn active_cubes(self) -> [Option<&'a Spectrum3D>; 4] {
+        [self.hncacb, self.cbcaconh, self.hnca, self.hncoca]
+    }
+}
+
+/// Full 3D strip cube bundle pairing intra+inter/inter-residue aliphatic cubes (`HNCACB`/`CBCA(CO)NH`
+/// and optional `HNCA`/`HN(CO)CA`) with inter-residue carbonyl (`HNCO`: `C'_{i-1}`) and intra+inter
 /// carbonyl (`HN(CA)CO`: `C'_i + C'_{i-1}`) volumetric cubes.
 #[derive(Clone, Copy, Default)]
 pub struct StripSpectra3DFull<'a> {
-    /// Aliphatic intra+inter `13C` 3D cube (`HNCACB` or `HNCA`: `i` and `i-1`).
+    /// Aliphatic intra+inter `13C` 3D cube (`HNCACB`, or fallback `HNCA`: `i` and `i-1`).
     pub aliphatic_3d: Option<&'a Spectrum3D>,
-    /// Aliphatic inter-residue `13C` 3D cube (`CBCA(CO)NH` or `HN(CO)CA`: `i-1` only).
+    /// Aliphatic inter-residue `13C` 3D cube (`CBCA(CO)NH`, or fallback `HN(CO)CA`: `i-1` only).
     pub aliphatic_inter_3d: Option<&'a Spectrum3D>,
+    /// Dedicated `HNCA` (`CA(i)` + weaker `CA(i-1)`) 3D cube shown alongside `HNCACB`/`CBCA(CO)NH`.
+    pub hnca_3d: Option<&'a Spectrum3D>,
+    /// Dedicated `HN(CO)CA` (`CA(i-1)` only) 3D cube shown alongside `HNCACB`/`CBCA(CO)NH`.
+    pub hncoca_3d: Option<&'a Spectrum3D>,
     /// Inter-residue carbonyl `13C'` 3D cube (`HNCO`, `C'_{i-1}`).
     pub carbonyl_3d: Option<&'a Spectrum3D>,
     /// Intra+inter carbonyl `13C'` 3D cube (`HN(CA)CO`, `C'_i + C'_{i-1}`).
@@ -511,6 +552,78 @@ impl<'a> StripSpectra3DFull<'a> {
             carbonyl_3d: self.carbonyl_3d,
         }
     }
+
+    fn effective_hncacb(self) -> Option<&'a Spectrum3D> {
+        self.aliphatic_3d.filter(|c| {
+            let k = normalize_strip_exp_key(&c.exp);
+            k != "HNCA" && k != "HNCOCA"
+        })
+    }
+
+    fn effective_cbcaconh(self) -> Option<&'a Spectrum3D> {
+        self.aliphatic_inter_3d.filter(|c| {
+            let k = normalize_strip_exp_key(&c.exp);
+            k != "HNCA" && k != "HNCOCA"
+        })
+    }
+
+    fn effective_hnca(self) -> Option<&'a Spectrum3D> {
+        self.hnca_3d.or_else(|| {
+            self.aliphatic_3d
+                .filter(|c| normalize_strip_exp_key(&c.exp) == "HNCA")
+        })
+    }
+
+    fn effective_hncoca(self) -> Option<&'a Spectrum3D> {
+        self.hncoca_3d.or_else(|| {
+            self.aliphatic_inter_3d
+                .filter(|c| normalize_strip_exp_key(&c.exp) == "HNCOCA")
+        })
+    }
+
+    fn resolved_aliphatic_cubes(self, mode: CaCbSourceMode) -> ResolvedAliphaticCubes<'a> {
+        let raw_hncacb = self.effective_hncacb();
+        let raw_cbcaconh = self.effective_cbcaconh();
+        let raw_hnca = self.effective_hnca();
+        let raw_hncoca = self.effective_hncoca();
+        let has_cacb_family = raw_hncacb.is_some() || raw_cbcaconh.is_some();
+        let has_hnca_family = raw_hnca.is_some() || raw_hncoca.is_some();
+        match mode {
+            CaCbSourceMode::All => ResolvedAliphaticCubes {
+                hncacb: raw_hncacb,
+                cbcaconh: raw_cbcaconh,
+                hnca: raw_hnca,
+                hncoca: raw_hncoca,
+                has_cacb_family,
+                has_hnca_family,
+            },
+            CaCbSourceMode::Hncacb => ResolvedAliphaticCubes {
+                hncacb: raw_hncacb,
+                cbcaconh: raw_cbcaconh,
+                hnca: None,
+                hncoca: None,
+                has_cacb_family,
+                has_hnca_family,
+            },
+            CaCbSourceMode::Hnca => ResolvedAliphaticCubes {
+                hncacb: None,
+                cbcaconh: None,
+                hnca: raw_hnca,
+                hncoca: raw_hncoca,
+                has_cacb_family,
+                has_hnca_family,
+            },
+        }
+    }
+
+    fn all_aliphatic_cubes(self) -> [Option<&'a Spectrum3D>; 4] {
+        [
+            self.effective_hncacb(),
+            self.effective_cbcaconh(),
+            self.effective_hnca(),
+            self.effective_hncoca(),
+        ]
+    }
 }
 
 impl<'a> From<StripSpectra3D<'a>> for StripSpectra3DFull<'a> {
@@ -518,8 +631,59 @@ impl<'a> From<StripSpectra3D<'a>> for StripSpectra3DFull<'a> {
         Self {
             aliphatic_3d: s.aliphatic_3d,
             aliphatic_inter_3d: None,
+            hnca_3d: None,
+            hncoca_3d: None,
             carbonyl_3d: s.carbonyl_3d,
             carbonyl_intra_3d: None,
+        }
+    }
+}
+
+/// Source experiment selector for the `CA/CB` aliphatic strip panel (`All/Overlay`,
+/// `HNCACB/CBCA(CO)`, or `HNCA/HN(CO)CA`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CaCbSourceMode {
+    /// Overlay both `HNCACB`/`CBCA(CO)NH` and `HNCA`/`HN(CO)CA` when loaded.
+    #[default]
+    All,
+    /// Show `HNCACB` / `CBCA(CO)NH` cubes and `CA`/`CB` peaks only.
+    Hncacb,
+    /// Show `HNCA` / `HN(CO)CA` cubes and `CA` peaks only.
+    Hnca,
+}
+
+impl CaCbSourceMode {
+    pub const ALL: [Self; 3] = [Self::All, Self::Hncacb, Self::Hnca];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All/Overlay",
+            Self::Hncacb => "HNCACB/CBCA(CO)",
+            Self::Hnca => "HNCA/HN(CO)CA",
+        }
+    }
+
+    pub const fn medium_label(self) -> &'static str {
+        match self {
+            Self::All => "All/Overlay",
+            Self::Hncacb => "HNCACB/CO",
+            Self::Hnca => "HNCA/CO",
+        }
+    }
+
+    pub const fn compact_label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Hncacb => "HNCACB/CO",
+            Self::Hnca => "HNCA/CO",
+        }
+    }
+
+    pub const fn tiny_label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Hncacb => "CACB",
+            Self::Hnca => "HNCA",
         }
     }
 }
@@ -612,6 +776,8 @@ pub struct StripTilerPanel {
     /// Active strip band selector (`CA/CB` | `CO (HNCO/HN(CA)CO)` | `Both`), controlled by the
     /// connected folder-style tabs on the 3D strip header.
     pub band_view: StripBandView,
+    /// Active aliphatic `CA/CB` source selector (`All/Overlay` | `HNCACB/CBCA(CO)` | `HNCA/HN(CO)CA`).
+    pub cacb_source_mode: CaCbSourceMode,
     pub strip_half_width_h_ppm: f64,
     /// Shared indirect (`13C`) aliphatic zoom range across all strips (`None` = full range).
     pub indirect_zoom: Option<(f64, f64)>,
@@ -628,6 +794,8 @@ pub struct StripTilerPanel {
     pub last_canvas_rect: Option<egui::Rect>,
     /// Bounding rectangles of the three connected folder-style band tabs from the most recent frame.
     pub last_band_tab_rects: [(StripBandView, egui::Rect); 3],
+    /// Bounding rectangles of the three compact `CA/CB` source mode pills from the most recent frame.
+    pub last_source_tab_rects: [(CaCbSourceMode, egui::Rect); 3],
     /// Bounding rectangles of each rendered strip column from the most recent frame.
     pub last_column_rects: Vec<egui::Rect>,
     /// Data-plot rectangles (the `C'` and `Cα/Cβ` band boxes of every rendered strip) from the most
@@ -672,6 +840,7 @@ impl Default for StripTilerPanel {
             c_aliphatic_range: (13.0, 74.0),
             c_carbonyl_range: (167.5, 182.5),
             band_view: StripBandView::Both,
+            cacb_source_mode: CaCbSourceMode::All,
             strip_half_width_h_ppm: 0.04,
             indirect_zoom: None,
             co_indirect_zoom: None,
@@ -683,6 +852,11 @@ impl Default for StripTilerPanel {
                 (StripBandView::CaCb, egui::Rect::ZERO),
                 (StripBandView::Co, egui::Rect::ZERO),
                 (StripBandView::Both, egui::Rect::ZERO),
+            ],
+            last_source_tab_rects: [
+                (CaCbSourceMode::All, egui::Rect::ZERO),
+                (CaCbSourceMode::Hncacb, egui::Rect::ZERO),
+                (CaCbSourceMode::Hnca, egui::Rect::ZERO),
             ],
             last_column_rects: Vec::new(),
             last_plot_rects: Vec::new(),
@@ -748,10 +922,14 @@ impl StripTilerPanel {
             return Some(existing_lock);
         }
 
+        let seq_ids_opt = (!ctx.seq_ids.is_empty()).then_some(ctx.seq_ids);
         match col {
             ColumnRole::Predecessor { .. } => {
                 if let Some(rk) = root_k {
-                    if rk > 1 && ctx.sequence.get(rk - 1).is_some_and(|r| r != "PRO") {
+                    if rk > 1
+                        && nmr_core::sequence::is_adjacent_pair(seq_ids_opt, rk - 1)
+                        && ctx.sequence.get(rk - 1).is_some_and(|r| r != "PRO")
+                    {
                         return Some(rk - 1);
                     }
                 }
@@ -759,6 +937,7 @@ impl StripTilerPanel {
             ColumnRole::Successor { .. } => {
                 if let Some(rk) = root_k {
                     if rk + 1 < ctx.sequence.len()
+                        && nmr_core::sequence::is_adjacent_pair(seq_ids_opt, rk)
                         && ctx.sequence.get(rk + 1).is_some_and(|r| r != "PRO")
                     {
                         return Some(rk + 1);
@@ -813,6 +992,8 @@ impl StripTilerPanel {
         let spectra_full = StripSpectra3DFull {
             aliphatic_3d: ctx.spectra_3d.aliphatic_3d,
             aliphatic_inter_3d: None,
+            hnca_3d: None,
+            hncoca_3d: None,
             carbonyl_3d: ctx.spectra_3d.carbonyl_3d,
             carbonyl_intra_3d,
         };
@@ -980,14 +1161,30 @@ impl StripTilerPanel {
             (left_axis_w + (columns.len() as f32) * col_w + 8.0).max(avail_w)
         };
 
-        let (ali_nuc, base_ali_range) = if let Some(s3) = spectra_full
-            .aliphatic_3d
-            .or(spectra_full.aliphatic_inter_3d)
-        {
-            let (_, nuc, bounds) = strip_vertical_axis_metadata(s3);
-            (nuc, bounds)
-        } else {
-            ("13C", self.c_aliphatic_range)
+        let resolved_ali = spectra_full.resolved_aliphatic_cubes(self.cacb_source_mode);
+        let (ali_nuc, base_ali_range) = {
+            let mut active_iter = resolved_ali.active_cubes().into_iter().flatten();
+            if let Some(first_s3) = active_iter.next() {
+                let (_, nuc, mut bounds) = strip_vertical_axis_metadata(first_s3);
+                for s3 in active_iter {
+                    let (_, s_nuc, s_bounds) = strip_vertical_axis_metadata(s3);
+                    if s_nuc == nuc {
+                        bounds.0 = bounds.0.min(s_bounds.0);
+                        bounds.1 = bounds.1.max(s_bounds.1);
+                    }
+                }
+                (nuc, bounds)
+            } else if let Some(fallback_s3) = spectra_full
+                .all_aliphatic_cubes()
+                .into_iter()
+                .flatten()
+                .next()
+            {
+                let (_, nuc, bounds) = strip_vertical_axis_metadata(fallback_s3);
+                (nuc, bounds)
+            } else {
+                ("13C", self.c_aliphatic_range)
+            }
         };
         let base_ali_lo = base_ali_range.0.min(base_ali_range.1);
         let base_ali_hi = base_ali_range.0.max(base_ali_range.1);
@@ -1187,7 +1384,145 @@ impl StripTilerPanel {
             }
             self.last_band_tab_rects = tab_rects;
 
-            let col_hdr_top = tab_bar_rect.bottom();
+            let show_source_bar = show_ali_band
+                && ((resolved_ali.has_cacb_family && resolved_ali.has_hnca_family)
+                    || self.cacb_source_mode != CaCbSourceMode::All);
+            let source_bar_h = if show_source_bar { 19.0f32 } else { 0.0f32 };
+            let mut source_tab_rects = [
+                (CaCbSourceMode::All, egui::Rect::ZERO),
+                (CaCbSourceMode::Hncacb, egui::Rect::ZERO),
+                (CaCbSourceMode::Hnca, egui::Rect::ZERO),
+            ];
+            if show_source_bar {
+                let src_bar_rect = egui::Rect::from_min_max(
+                    egui::pos2(canvas_rect.left(), tab_bar_rect.bottom()),
+                    egui::pos2(canvas_rect.right(), tab_bar_rect.bottom() + source_bar_h),
+                );
+                painter.rect_filled(src_bar_rect, 0.0, egui::Color32::from_rgb(17, 22, 31));
+                painter.line_segment(
+                    [
+                        egui::pos2(src_bar_rect.left(), src_bar_rect.bottom()),
+                        egui::pos2(src_bar_rect.right(), src_bar_rect.bottom()),
+                    ],
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(44, 56, 76)),
+                );
+                let pill_font = egui::FontId::proportional(TYPE_CAPTION_PX);
+                let avail_src_w = (canvas_rect.width() - 8.0).max(40.0);
+                let prefix_galley = painter.layout_no_wrap(
+                    "CA/CB:".to_string(),
+                    pill_font.clone(),
+                    egui::Color32::from_rgb(150, 168, 195),
+                );
+                let prefix_w = prefix_galley.size().x + 6.0;
+                let mode_labels = |tier: usize, m: CaCbSourceMode| -> &'static str {
+                    match tier {
+                        0 | 1 => m.label(),
+                        2 => m.medium_label(),
+                        3 => m.compact_label(),
+                        _ => m.tiny_label(),
+                    }
+                };
+                let mut chosen_tier = 4usize;
+                let mut use_prefix = false;
+                for tier in 0..=4usize {
+                    let pills_w: f32 = CaCbSourceMode::ALL
+                        .iter()
+                        .map(|&m| {
+                            painter
+                                .layout_no_wrap(
+                                    mode_labels(tier, m).to_string(),
+                                    pill_font.clone(),
+                                    egui::Color32::WHITE,
+                                )
+                                .size()
+                                .x
+                                + 10.0
+                        })
+                        .sum::<f32>()
+                        + 6.0;
+                    let extra_prefix = if tier == 0 { prefix_w } else { 0.0 };
+                    if pills_w + extra_prefix <= avail_src_w {
+                        chosen_tier = tier;
+                        use_prefix = tier == 0;
+                        break;
+                    }
+                }
+                let mut sx = canvas_rect.left() + 4.0;
+                if use_prefix {
+                    painter.galley(
+                        egui::pos2(sx, src_bar_rect.center().y - prefix_galley.size().y * 0.5),
+                        prefix_galley,
+                        egui::Color32::from_rgb(150, 168, 195),
+                    );
+                    sx += prefix_w;
+                }
+                let mut hovering_src = false;
+                for (idx, mode) in CaCbSourceMode::ALL.into_iter().enumerate() {
+                    let lbl = mode_labels(chosen_tier, mode);
+                    let galley = painter.layout_no_wrap(
+                        lbl.to_string(),
+                        pill_font.clone(),
+                        egui::Color32::WHITE,
+                    );
+                    let pw =
+                        (galley.size().x + 10.0).min((canvas_rect.right() - sx - 2.0).max(24.0));
+                    let pr = egui::Rect::from_min_max(
+                        egui::pos2(sx, src_bar_rect.top() + 2.0),
+                        egui::pos2(sx + pw, src_bar_rect.bottom() - 2.0),
+                    );
+                    source_tab_rects[idx] = (mode, pr);
+                    sx += pw + 3.0;
+                    let is_active = self.cacb_source_mode == mode;
+                    let is_hovered = hover_pos.is_some_and(|hp| pr.contains(hp));
+                    if is_hovered {
+                        hovering_src = true;
+                    }
+                    let accent = match mode {
+                        CaCbSourceMode::All => egui::Color32::from_rgb(125, 225, 210),
+                        CaCbSourceMode::Hncacb => egui::Color32::from_rgb(75, 215, 255),
+                        CaCbSourceMode::Hnca => egui::Color32::from_rgb(95, 242, 155),
+                    };
+                    let fill = if is_active {
+                        egui::Color32::from_rgb(28, 39, 56)
+                    } else if is_hovered {
+                        egui::Color32::from_rgb(30, 38, 52)
+                    } else {
+                        egui::Color32::from_rgb(21, 27, 38)
+                    };
+                    let border = if is_active {
+                        accent
+                    } else {
+                        egui::Color32::from_rgb(56, 70, 92)
+                    };
+                    painter.rect(
+                        pr,
+                        3.0,
+                        fill,
+                        egui::Stroke::new(if is_active { 1.2 } else { 0.8 }, border),
+                        egui::StrokeKind::Inside,
+                    );
+                    let txt_col = if is_active {
+                        accent
+                    } else if is_hovered {
+                        egui::Color32::from_rgb(214, 228, 246)
+                    } else {
+                        egui::Color32::from_rgb(162, 180, 206)
+                    };
+                    painter.text(
+                        pr.center(),
+                        egui::Align2::CENTER_CENTER,
+                        lbl,
+                        pill_font.clone(),
+                        txt_col,
+                    );
+                }
+                if hovering_src {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+            }
+            self.last_source_tab_rects = source_tab_rects;
+
+            let col_hdr_top = tab_bar_rect.bottom() + source_bar_h;
             let col_hdr_h = 28.0f32;
             let body_top = col_hdr_top + col_hdr_h;
             let body_bot = canvas_rect.bottom() - 4.0;
@@ -1464,13 +1799,25 @@ impl StripTilerPanel {
             }
 
             // Draw horizontal dashed CA (cyan), CB (orange-red), and C' (emerald/amber) alignment guides
-            // Left half (Predecessors -> Active Root): anchored at Active Root's (i - 1) shifts (C'_{i-1}(i) <-> C'_i(i-1))
-            // Right half (Active Root -> Successors): anchored at Active Root's (i) shifts (C'_i(i) <-> C'_{i-1}(i+1))
+            // Left half (Predecessor -> Active Root): anchored at Predecessor (i) RIGHT lane -> Active Root (i-1) LEFT lane.
+            // Right half (Active Root -> Successor): anchored at Active Root (i) RIGHT lane -> Successor (i-1) LEFT lane.
             let x_pred_left = canvas_rect.left() + left_axis_w + 2.0;
-            let x_center_mid =
-                canvas_rect.left() + left_axis_w + (center_col_idx as f32 + 0.5) * eff_col_w;
             let x_succ_right =
                 canvas_rect.left() + left_axis_w + (columns.len() as f32) * eff_col_w - 2.0;
+            let co_paired =
+                spectra_full.carbonyl_3d.is_some() && spectra_full.carbonyl_intra_3d.is_some();
+            let ali_paired = resolved_ali.is_paired();
+            let col_boxes: Vec<egui::Rect> = (0..columns.len())
+                .map(|c_idx| {
+                    let x0 = canvas_rect.left() + left_axis_w + (c_idx as f32) * eff_col_w + 1.5;
+                    let x1 = x0 + eff_col_w - 3.0;
+                    egui::Rect::from_min_max(egui::pos2(x0, ali_top), egui::pos2(x1, ali_bot))
+                })
+                .collect();
+            let (ali_pred_span, ali_succ_span) =
+                sequential_tie_line_spans(&col_boxes, center_col_idx, ali_paired);
+            let (co_pred_span, co_succ_span) =
+                sequential_tie_line_spans(&col_boxes, center_col_idx, co_paired);
 
             let root_ss = &ctx.systems[ctx.active_root];
             let guide_specs = [
@@ -1480,13 +1827,19 @@ impl StripTilerPanel {
                     egui::Color32::from_rgba_unmultiplied(75, 215, 255, 195),
                     egui::Color32::from_rgba_unmultiplied(75, 215, 255, 195),
                     false,
+                    ali_pred_span,
+                    ali_succ_span,
                 ),
                 (
                     "CB",
-                    self.show_cb_guides && show_ali_band,
+                    self.show_cb_guides
+                        && show_ali_band
+                        && self.cacb_source_mode != CaCbSourceMode::Hnca,
                     egui::Color32::from_rgba_unmultiplied(255, 120, 75, 195),
                     egui::Color32::from_rgba_unmultiplied(255, 120, 75, 195),
                     false,
+                    ali_pred_span,
+                    ali_succ_span,
                 ),
                 (
                     "C",
@@ -1494,15 +1847,17 @@ impl StripTilerPanel {
                     egui::Color32::from_rgba_unmultiplied(255, 198, 72, 210),
                     egui::Color32::from_rgba_unmultiplied(86, 235, 148, 210),
                     true,
+                    co_pred_span,
+                    co_succ_span,
                 ),
             ];
 
-            for (atom, enabled, col_im1, col_i, is_carbonyl) in guide_specs {
+            for (atom, enabled, col_im1, col_i, is_carbonyl, pred_span, succ_span) in guide_specs {
                 if !enabled {
                     continue;
                 }
                 let (r_lo, r_hi) = if is_carbonyl { co_range } else { ali_range };
-                if center_col_idx > 0 {
+                if let Some((gx0, gx1)) = pred_span {
                     if let Some(&(ppm_im1, _)) = root_ss
                         .cands
                         .get(&(atom.to_string(), -1))
@@ -1514,11 +1869,11 @@ impl StripTilerPanel {
                             } else {
                                 ali_to_y(ppm_im1)
                             };
-                            draw_dashed_hline(&painter, x_pred_left, x_center_mid, y, col_im1);
+                            draw_dashed_hline(&painter, gx0, gx1, y, col_im1);
                         }
                     }
                 }
-                if center_col_idx + 1 < columns.len() {
+                if let Some((gx0, gx1)) = succ_span {
                     if let Some(&(ppm_i, sup)) = root_ss
                         .cands
                         .get(&(atom.to_string(), 0))
@@ -1530,7 +1885,7 @@ impl StripTilerPanel {
                             } else {
                                 ali_to_y(ppm_i)
                             };
-                            draw_dashed_hline(&painter, x_center_mid, x_succ_right, y, col_i);
+                            draw_dashed_hline(&painter, gx0, gx1, y, col_i);
                         }
                     }
                 }
@@ -1699,11 +2054,6 @@ impl StripTilerPanel {
                     sub_col,
                 );
 
-                let co_paired =
-                    spectra_full.carbonyl_3d.is_some() && spectra_full.carbonyl_intra_3d.is_some();
-                let ali_paired = spectra_full.aliphatic_3d.is_some()
-                    && spectra_full.aliphatic_inter_3d.is_some();
-
                 // Paint volumetric 3D slice OR synthetic Gaussian strip profile
                 if show_co_band {
                     let co_painter = painter.with_clip_rect(co_box);
@@ -1723,21 +2073,20 @@ impl StripTilerPanel {
                         &ali_painter,
                         ali_box,
                         ss,
-                        spectra_full.aliphatic_3d,
-                        spectra_full.aliphatic_inter_3d,
+                        resolved_ali,
                         ali_range,
                         &ali_to_y,
                     );
                 }
 
-                // Paint resolved candidate markers: (i) filled circles on left lane, (i-1) diamonds on right lane
+                // Paint resolved candidate markers: (i-1) diamonds on left lane, (i) filled circles on right lane
                 self.paint_spin_system_markers(
                     &painter,
-                    cx,
                     co_box,
                     ali_box,
                     co_paired,
                     ali_paired,
+                    self.cacb_source_mode != CaCbSourceMode::Hnca,
                     ss_idx,
                     ss,
                     show_co_band,
@@ -1798,7 +2147,7 @@ impl StripTilerPanel {
                 );
             }
 
-            // Primary click: band tab takes first priority, then peak selection within 10 px, else header click -> SelectRoot
+            // Primary click: band tab / CA/CB source pill first, then peak selection within 10 px, else header click -> SelectRoot
             if canvas_resp.clicked_by(egui::PointerButton::Primary) && !canvas_resp.double_clicked()
             {
                 if let Some(cp) = canvas_resp.interact_pointer_pos() {
@@ -1807,6 +2156,17 @@ impl StripTilerPanel {
                     {
                         self.band_view = clicked_view;
                         canvas_resp.request_focus();
+                    } else if show_source_bar
+                        && source_tab_rects.iter().any(|(_, r)| r.contains(cp))
+                    {
+                        if let Some((clicked_src, _)) = source_tab_rects
+                            .iter()
+                            .find(|(_, r)| r.contains(cp))
+                            .copied()
+                        {
+                            self.cacb_source_mode = clicked_src;
+                            canvas_resp.request_focus();
+                        }
                     } else if let Some(&(m_ss, m_pk, _)) = marker_hits
                         .iter()
                         .filter(|(_, _, mp)| mp.distance(cp) <= 10.0)
@@ -2353,36 +2713,16 @@ impl StripTilerPanel {
 
         match (hncaco_3d, hnco_3d) {
             (Some(s_intra), Some(s_inter)) => {
-                // Paired side-by-side carbonyl lanes: left = HN(CA)CO (C'_i + C'_{i-1}, emerald),
-                // right = HNCO (C'_{i-1}, amber-gold) so intra-residue C'_i peaks stand out immediately.
-                let mid_x = band_box.center().x;
-                let left_lane = egui::Rect::from_min_max(
-                    band_box.min,
-                    egui::pos2(mid_x - 0.5, band_box.bottom()),
-                );
-                let right_lane =
-                    egui::Rect::from_min_max(egui::pos2(mid_x + 0.5, band_box.top()), band_box.max);
-                painter.line_segment(
-                    [
-                        egui::pos2(mid_x, band_box.top() + 1.0),
-                        egui::pos2(mid_x, band_box.bottom() - 1.0),
-                    ],
-                    egui::Stroke::new(0.8, egui::Color32::from_rgb(38, 48, 64)),
+                // Paired side-by-side carbonyl lanes:
+                // left = HNCO (C'_{i-1}, amber-gold), right = HN(CA)CO (C'_i + C'_{i-1}, emerald).
+                let (left_lane, right_lane) = split_paired_lanes_with_divider(
+                    painter,
+                    band_box,
+                    egui::Color32::from_rgb(38, 48, 64),
                 );
                 self.paint_single_cube_signed(
                     painter,
                     left_lane,
-                    ss,
-                    s_intra,
-                    (lo, hi),
-                    c_to_y,
-                    emerald_rgb,
-                    emerald_rgb,
-                    160.0,
-                );
-                self.paint_single_cube_signed(
-                    painter,
-                    right_lane,
                     ss,
                     s_inter,
                     (lo, hi),
@@ -2391,18 +2731,30 @@ impl StripTilerPanel {
                     amber_rgb,
                     160.0,
                 );
-                Self::paint_lane_micro_labels(
+                self.paint_single_cube_signed(
+                    painter,
+                    right_lane,
+                    ss,
+                    s_intra,
+                    (lo, hi),
+                    c_to_y,
+                    emerald_rgb,
+                    emerald_rgb,
+                    160.0,
+                );
+                Self::paint_lane_micro_labels_at(
                     painter,
                     band_box,
+                    band_box.top() + 2.0,
                     left_lane,
                     right_lane,
-                    egui::Color32::from_rgb(138, 240, 178),
                     egui::Color32::from_rgb(255, 212, 110),
+                    egui::Color32::from_rgb(138, 240, 178),
                     &[
-                        ("HN(CA)CO", "HNCO"),
-                        ("CACO", "HNCO"),
-                        ("i+i-1", "i-1"),
-                        ("i", "i-1"),
+                        ("HNCO", "HN(CA)CO"),
+                        ("HNCO", "CACO"),
+                        ("i-1", "i+i-1"),
+                        ("i-1", "i"),
                     ],
                 );
             }
@@ -2433,59 +2785,24 @@ impl StripTilerPanel {
                 );
             }
             (None, None) => {
-                // Peak-only synthetic paired carbonyl profile: C'_i (emerald, left) & C'_{i-1} (amber, right)
+                // Peak-only synthetic paired carbonyl profile: C'_{i-1} (amber, LEFT) & C'_i (emerald, RIGHT)
+                let (left_lane, right_lane) = split_paired_lanes_with_divider(
+                    painter,
+                    band_box,
+                    egui::Color32::from_rgb(32, 42, 56),
+                );
                 let mid_x = band_box.center().x;
                 let n_samples = (band_box.height().round() as usize).clamp(24, 180);
-                let lw = 0.24_f64;
                 for s_idx in 0..=n_samples {
                     let t = (s_idx as f64) / (n_samples as f64);
                     let c_ppm = c_range.0 + t * (c_range.1 - c_range.0);
                     let y = c_to_y(c_ppm);
-                    let mut amp_i = 0.0_f64;
-                    if let Some(cands) = ss.cands.get(&("C".to_string(), 0)) {
-                        for (rank, &(ppm, sup)) in cands.iter().enumerate() {
-                            if sup == 0 && rank > 0 {
-                                continue;
-                            }
-                            let d = (c_ppm - ppm) / lw;
-                            if d.abs() <= 4.2 {
-                                amp_i += (-0.5 * d * d).exp() / ((rank + 1) as f64);
-                            }
-                        }
-                    }
-                    let mut amp_im1 = 0.0_f64;
-                    if let Some(cands) = ss.cands.get(&("C".to_string(), -1)) {
-                        for (rank, &(ppm, sup)) in cands.iter().enumerate() {
-                            if sup == 0 && rank > 0 {
-                                continue;
-                            }
-                            let d = (c_ppm - ppm) / lw;
-                            if d.abs() <= 4.2 {
-                                amp_im1 += (-0.5 * d * d).exp() / ((rank + 1) as f64);
-                            }
-                        }
-                    }
-                    let norm_i = ((amp_i as f32) * gain).clamp(0.0, 1.0);
-                    if norm_i > 0.08 {
-                        let w = norm_i * (band_box.width() * 0.36);
-                        painter.line_segment(
-                            [egui::pos2(mid_x - w, y), egui::pos2(mid_x, y)],
-                            egui::Stroke::new(
-                                1.8,
-                                egui::Color32::from_rgba_unmultiplied(
-                                    emerald_rgb.0,
-                                    emerald_rgb.1,
-                                    emerald_rgb.2,
-                                    (norm_i * 145.0) as u8,
-                                ),
-                            ),
-                        );
-                    }
+                    let amp_im1 = synthetic_carbonyl_offset_profile(ss, c_ppm, -1);
                     let norm_im1 = ((amp_im1 as f32) * gain).clamp(0.0, 1.0);
                     if norm_im1 > 0.08 {
                         let w = norm_im1 * (band_box.width() * 0.36);
                         painter.line_segment(
-                            [egui::pos2(mid_x, y), egui::pos2(mid_x + w, y)],
+                            [egui::pos2(mid_x - w, y), egui::pos2(mid_x, y)],
                             egui::Stroke::new(
                                 1.8,
                                 egui::Color32::from_rgba_unmultiplied(
@@ -2497,38 +2814,103 @@ impl StripTilerPanel {
                             ),
                         );
                     }
+                    let amp_i = synthetic_carbonyl_offset_profile(ss, c_ppm, 0);
+                    let norm_i = ((amp_i as f32) * gain).clamp(0.0, 1.0);
+                    if norm_i > 0.08 {
+                        let w = norm_i * (band_box.width() * 0.36);
+                        painter.line_segment(
+                            [egui::pos2(mid_x, y), egui::pos2(mid_x + w, y)],
+                            egui::Stroke::new(
+                                1.8,
+                                egui::Color32::from_rgba_unmultiplied(
+                                    emerald_rgb.0,
+                                    emerald_rgb.1,
+                                    emerald_rgb.2,
+                                    (norm_i * 145.0) as u8,
+                                ),
+                            ),
+                        );
+                    }
                 }
+                Self::paint_lane_micro_labels_at(
+                    painter,
+                    band_box,
+                    band_box.top() + 2.0,
+                    left_lane,
+                    right_lane,
+                    egui::Color32::from_rgb(255, 212, 110),
+                    egui::Color32::from_rgb(138, 240, 178),
+                    &[("i-1", "i")],
+                );
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_lane_micro_labels(
+    fn paint_lane_micro_labels_at(
         painter: &egui::Painter,
         band_box: egui::Rect,
+        y_top: f32,
         left_lane: egui::Rect,
         right_lane: egui::Rect,
         left_col: egui::Color32,
         right_col: egui::Color32,
         candidates: &[(&str, &str)],
+    ) -> Option<f32> {
+        if band_box.height() < 28.0 {
+            return None;
+        }
+        let font = egui::FontId::monospace(TYPE_CAPTION_PX);
+        for &(lbl_l, lbl_r) in candidates {
+            let g_l = (!lbl_l.is_empty())
+                .then(|| painter.layout_no_wrap(lbl_l.to_string(), font.clone(), left_col));
+            let g_r = (!lbl_r.is_empty())
+                .then(|| painter.layout_no_wrap(lbl_r.to_string(), font.clone(), right_col));
+            let max_h = g_l
+                .as_ref()
+                .map_or(0.0, |g| g.size().y)
+                .max(g_r.as_ref().map_or(0.0, |g| g.size().y));
+            if max_h <= 0.0 {
+                continue;
+            }
+            let fits_l = g_l
+                .as_ref()
+                .is_none_or(|g| g.size().x + 4.0 <= left_lane.width());
+            let fits_r = g_r
+                .as_ref()
+                .is_none_or(|g| g.size().x + 4.0 <= right_lane.width());
+            let ty = y_top.round();
+            if ty + max_h + 2.0 <= band_box.bottom() && fits_l && fits_r {
+                if let Some(g) = g_l {
+                    let lx = (left_lane.center().x - g.size().x * 0.5).round();
+                    painter.galley(egui::pos2(lx, ty), g, left_col);
+                }
+                if let Some(g) = g_r {
+                    let rx = (right_lane.center().x - g.size().x * 0.5).round();
+                    painter.galley(egui::pos2(rx, ty), g, right_col);
+                }
+                return Some(max_h);
+            }
+        }
+        None
+    }
+
+    fn paint_band_top_label(
+        painter: &egui::Painter,
+        band_box: egui::Rect,
+        col: egui::Color32,
+        candidates: &[&str],
     ) {
         if band_box.height() < 28.0 {
             return;
         }
         let font = egui::FontId::monospace(TYPE_CAPTION_PX);
-        for &(lbl_l, lbl_r) in candidates {
-            let g_l = painter.layout_no_wrap(lbl_l.to_string(), font.clone(), left_col);
-            let g_r = painter.layout_no_wrap(lbl_r.to_string(), font.clone(), right_col);
-            let max_h = g_l.size().y.max(g_r.size().y);
-            if 2.0 + max_h + 2.0 <= band_box.height()
-                && g_l.size().x + 4.0 <= left_lane.width()
-                && g_r.size().x + 4.0 <= right_lane.width()
-            {
-                let lx = (left_lane.center().x - g_l.size().x * 0.5).round();
-                let rx = (right_lane.center().x - g_r.size().x * 0.5).round();
-                let ty = (band_box.top() + 2.0).round();
-                painter.galley(egui::pos2(lx, ty), g_l, left_col);
-                painter.galley(egui::pos2(rx, ty), g_r, right_col);
+        for &lbl in candidates {
+            let g = painter.layout_no_wrap(lbl.to_string(), font.clone(), col);
+            let ty = (band_box.top() + 2.0).round();
+            if ty + g.size().y + 2.0 <= band_box.bottom() && g.size().x + 6.0 <= band_box.width() {
+                let lx = (band_box.center().x - g.size().x * 0.5).round();
+                painter.galley(egui::pos2(lx, ty), g, col);
                 return;
             }
         }
@@ -2585,12 +2967,10 @@ impl StripTilerPanel {
         painter: &egui::Painter,
         band_box: egui::Rect,
         ss: &SpinSystem,
-        intra_3d: Option<&Spectrum3D>,
-        inter_3d: Option<&Spectrum3D>,
+        resolved: ResolvedAliphaticCubes<'_>,
         c_range: (f64, f64),
         c_to_y: &dyn Fn(f64) -> f32,
     ) {
-        let cx = band_box.center().x;
         let lo = c_range.0.min(c_range.1);
         let hi = c_range.0.max(c_range.1);
         let gain = self.strip_gain as f32;
@@ -2598,134 +2978,338 @@ impl StripTilerPanel {
         let cb_neg_rgb = (255u8, 105u8, 95u8);
         let inter_pos_rgb = (250u8, 198u8, 82u8);
         let inter_neg_rgb = (255u8, 130u8, 115u8);
+        let hnca_ov_pos_rgb = (95u8, 242u8, 155u8);
+        let hnca_ov_neg_rgb = (255u8, 145u8, 115u8);
+        let hncoca_ov_pos_rgb = (192u8, 142u8, 255u8);
+        let hncoca_ov_neg_rgb = (255u8, 130u8, 165u8);
 
-        match (intra_3d, inter_3d) {
-            (Some(s_intra), Some(s_inter)) => {
-                // Paired side-by-side aliphatic lanes:
-                // left = HNCACB / HNCA (4 peaks: +CA_i/+CA_{i-1}, -CB_i/-CB_{i-1}),
-                // right = CBCA(CO)NH / HN(CO)CA (2 i-1-only peaks).
-                let mid_x = band_box.center().x;
-                let left_lane = egui::Rect::from_min_max(
-                    band_box.min,
-                    egui::pos2(mid_x - 0.5, band_box.bottom()),
-                );
-                let right_lane =
-                    egui::Rect::from_min_max(egui::pos2(mid_x + 0.5, band_box.top()), band_box.max);
-                painter.line_segment(
-                    [
-                        egui::pos2(mid_x, band_box.top() + 1.0),
-                        egui::pos2(mid_x, band_box.bottom() - 1.0),
-                    ],
-                    egui::Stroke::new(0.8, egui::Color32::from_rgb(38, 48, 64)),
-                );
+        let has_cacb_in_view = resolved.hncacb.is_some() || resolved.cbcaconh.is_some();
+        let has_hnca_in_view = resolved.hnca.is_some() || resolved.hncoca.is_some();
+
+        if resolved.is_paired() {
+            // Paired side-by-side aliphatic lanes:
+            // LEFT = i-1 inter-only (`CBCA(CO)NH` and/or `HN(CO)CA`),
+            // RIGHT = i+i-1 (`HNCACB` and/or `HNCA`).
+            let (left_lane, right_lane) = split_paired_lanes_with_divider(
+                painter,
+                band_box,
+                egui::Color32::from_rgb(38, 48, 64),
+            );
+
+            if let Some(s_cbca) = resolved.cbcaconh {
                 self.paint_single_cube_signed(
                     painter,
                     left_lane,
                     ss,
-                    s_intra,
-                    (lo, hi),
-                    c_to_y,
-                    ca_pos_rgb,
-                    cb_neg_rgb,
-                    155.0,
-                );
-                self.paint_single_cube_signed(
-                    painter,
-                    right_lane,
-                    ss,
-                    s_inter,
+                    s_cbca,
                     (lo, hi),
                     c_to_y,
                     inter_pos_rgb,
                     inter_neg_rgb,
                     155.0,
                 );
-                let is_hnca = s_intra.exp.eq_ignore_ascii_case("HNCA");
-                let label_tiers: &[(&str, &str)] = if is_hnca {
-                    &[
-                        ("HNCA", "HN(CO)CA"),
-                        ("HNCA", "HNCOCA"),
-                        ("CA", "CO-CA"),
-                        ("i+i-1", "i-1"),
-                        ("i", "i-1"),
-                    ]
+            }
+            if let Some(s_hncoca) = resolved.hncoca {
+                let (pos, neg, alpha) = if has_cacb_in_view {
+                    (hncoca_ov_pos_rgb, hncoca_ov_neg_rgb, 140.0)
                 } else {
-                    &[
-                        ("HNCACB", "CBCA(CO)"),
-                        ("CACB", "CBCO"),
-                        ("i+i-1", "i-1"),
-                        ("i", "i-1"),
-                    ]
+                    (inter_pos_rgb, inter_neg_rgb, 155.0)
                 };
-                Self::paint_lane_micro_labels(
-                    painter,
-                    band_box,
-                    left_lane,
-                    right_lane,
-                    egui::Color32::from_rgb(125, 224, 255),
-                    egui::Color32::from_rgb(255, 212, 110),
-                    label_tiers,
-                );
-            }
-            (Some(s_intra), None) => {
                 self.paint_single_cube_signed(
                     painter,
-                    band_box,
+                    left_lane,
                     ss,
-                    s_intra,
+                    s_hncoca,
+                    (lo, hi),
+                    c_to_y,
+                    pos,
+                    neg,
+                    alpha,
+                );
+            }
+
+            if let Some(s_hncacb) = resolved.hncacb {
+                self.paint_single_cube_signed(
+                    painter,
+                    right_lane,
+                    ss,
+                    s_hncacb,
                     (lo, hi),
                     c_to_y,
                     ca_pos_rgb,
                     cb_neg_rgb,
-                    150.0,
+                    155.0,
                 );
             }
-            (None, Some(s_inter)) => {
+            if let Some(s_hnca) = resolved.hnca {
+                let (pos, neg, alpha) = if has_cacb_in_view {
+                    (hnca_ov_pos_rgb, hnca_ov_neg_rgb, 140.0)
+                } else {
+                    (ca_pos_rgb, cb_neg_rgb, 155.0)
+                };
                 self.paint_single_cube_signed(
                     painter,
-                    band_box,
+                    right_lane,
                     ss,
-                    s_inter,
+                    s_hnca,
                     (lo, hi),
                     c_to_y,
-                    inter_pos_rgb,
-                    inter_neg_rgb,
-                    150.0,
+                    pos,
+                    neg,
+                    alpha,
                 );
             }
-            (None, None) => {
-                // Peak-only synthetic Gaussian strip profile
-                let n_samples = (band_box.height().round() as usize).clamp(24, 180);
-                for s_idx in 0..=n_samples {
-                    let t = (s_idx as f64) / (n_samples as f64);
-                    let c_ppm = c_range.0 + t * (c_range.1 - c_range.0);
-                    let amp = synthetic_strip_intensity_at_ppm(ss, c_ppm);
-                    let norm = (amp.abs() * gain).clamp(0.0, 1.0);
-                    if norm > 0.08 {
-                        let y = c_to_y(c_ppm);
-                        let col = if amp >= 0.0 {
-                            egui::Color32::from_rgba_unmultiplied(
-                                55,
-                                200,
-                                255,
-                                (norm * 115.0) as u8,
-                            )
-                        } else {
-                            egui::Color32::from_rgba_unmultiplied(
-                                255,
-                                115,
-                                85,
-                                (norm * 115.0) as u8,
-                            )
-                        };
-                        let half_w = norm * (band_box.width() * 0.34);
-                        painter.line_segment(
-                            [egui::pos2(cx - half_w, y), egui::pos2(cx + half_w, y)],
-                            egui::Stroke::new(1.8, col),
+
+            let left_col = if resolved.cbcaconh.is_some() || !has_cacb_in_view {
+                egui::Color32::from_rgb(255, 212, 110)
+            } else {
+                egui::Color32::from_rgb(210, 172, 255)
+            };
+            let right_col = if resolved.hncacb.is_some() || !has_cacb_in_view {
+                egui::Color32::from_rgb(125, 224, 255)
+            } else {
+                egui::Color32::from_rgb(135, 248, 185)
+            };
+
+            let row1_tiers: &[(&str, &str)] = match (
+                resolved.cbcaconh.is_some(),
+                resolved.hncacb.is_some(),
+                has_cacb_in_view,
+            ) {
+                (_, _, false) => &[
+                    ("HN(CO)CA", "HNCA"),
+                    ("HNCOCA", "HNCA"),
+                    ("CO-CA", "CA"),
+                    ("i-1", "i+i-1"),
+                    ("i-1", "i"),
+                ],
+                (true, true, true) => &[
+                    ("CBCA(CO)", "HNCACB"),
+                    ("CBCO", "CACB"),
+                    ("i-1", "i+i-1"),
+                    ("i-1", "i"),
+                ],
+                (false, true, true) => &[
+                    ("HN(CO)CA", "HNCACB"),
+                    ("HNCOCA", "CACB"),
+                    ("i-1", "i+i-1"),
+                    ("i-1", "i"),
+                ],
+                (true, false, true) => &[
+                    ("CBCA(CO)", "HNCA"),
+                    ("CBCO", "HNCA"),
+                    ("i-1", "i+i-1"),
+                    ("i-1", "i"),
+                ],
+                (false, false, true) => &[("i-1", "i")],
+            };
+
+            let row1_h = Self::paint_lane_micro_labels_at(
+                painter,
+                band_box,
+                band_box.top() + 2.0,
+                left_lane,
+                right_lane,
+                left_col,
+                right_col,
+                row1_tiers,
+            );
+
+            // Secondary overlay micro-labels when HNCA/HN(CO)CA overlay onto HNCACB/CBCA(CO)NH
+            if has_cacb_in_view && has_hnca_in_view {
+                if let Some(h1) = row1_h {
+                    let show_ov_left = resolved.cbcaconh.is_some() && resolved.hncoca.is_some();
+                    let show_ov_right = resolved.hncacb.is_some() && resolved.hnca.is_some();
+                    let ov_tiers: &[(&str, &str)] = match (show_ov_left, show_ov_right) {
+                        (true, true) => &[
+                            ("+HN(CO)CA", "+HNCA"),
+                            ("+HNCOCA", "+HNCA"),
+                            ("+CO-CA", "+CA"),
+                            ("+CA", "+CA"),
+                        ],
+                        (true, false) => &[
+                            ("+HN(CO)CA", ""),
+                            ("+HNCOCA", ""),
+                            ("+CO-CA", ""),
+                            ("+CA", ""),
+                        ],
+                        (false, true) => &[("", "+HNCA"), ("", "+CA")],
+                        (false, false) => &[],
+                    };
+                    if !ov_tiers.is_empty() {
+                        Self::paint_lane_micro_labels_at(
+                            painter,
+                            band_box,
+                            band_box.top() + 2.0 + h1 + 2.0,
+                            left_lane,
+                            right_lane,
+                            egui::Color32::from_rgb(210, 172, 255),
+                            egui::Color32::from_rgb(135, 248, 185),
+                            ov_tiers,
                         );
                     }
                 }
             }
+        } else if resolved.has_left() || resolved.has_right() {
+            if let Some(s_cbca) = resolved.cbcaconh {
+                self.paint_single_cube_signed(
+                    painter,
+                    band_box,
+                    ss,
+                    s_cbca,
+                    (lo, hi),
+                    c_to_y,
+                    inter_pos_rgb,
+                    inter_neg_rgb,
+                    150.0,
+                );
+            }
+            if let Some(s_hncoca) = resolved.hncoca {
+                let (pos, neg, alpha) = if has_cacb_in_view {
+                    (hncoca_ov_pos_rgb, hncoca_ov_neg_rgb, 140.0)
+                } else {
+                    (inter_pos_rgb, inter_neg_rgb, 150.0)
+                };
+                self.paint_single_cube_signed(
+                    painter,
+                    band_box,
+                    ss,
+                    s_hncoca,
+                    (lo, hi),
+                    c_to_y,
+                    pos,
+                    neg,
+                    alpha,
+                );
+            }
+            if let Some(s_hncacb) = resolved.hncacb {
+                self.paint_single_cube_signed(
+                    painter,
+                    band_box,
+                    ss,
+                    s_hncacb,
+                    (lo, hi),
+                    c_to_y,
+                    ca_pos_rgb,
+                    cb_neg_rgb,
+                    150.0,
+                );
+            }
+            if let Some(s_hnca) = resolved.hnca {
+                let (pos, neg, alpha) = if has_cacb_in_view {
+                    (hnca_ov_pos_rgb, hnca_ov_neg_rgb, 140.0)
+                } else {
+                    (ca_pos_rgb, cb_neg_rgb, 150.0)
+                };
+                self.paint_single_cube_signed(
+                    painter,
+                    band_box,
+                    ss,
+                    s_hnca,
+                    (lo, hi),
+                    c_to_y,
+                    pos,
+                    neg,
+                    alpha,
+                );
+            }
+            if has_hnca_in_view {
+                match (
+                    resolved.hncacb.is_some(),
+                    resolved.hnca.is_some(),
+                    resolved.cbcaconh.is_some(),
+                    resolved.hncoca.is_some(),
+                ) {
+                    (true, true, _, _) => Self::paint_band_top_label(
+                        painter,
+                        band_box,
+                        egui::Color32::from_rgb(135, 248, 185),
+                        &["HNCACB+HNCA", "CACB+HNCA", "+HNCA"],
+                    ),
+                    (false, true, _, _) => Self::paint_band_top_label(
+                        painter,
+                        band_box,
+                        egui::Color32::from_rgb(125, 224, 255),
+                        &["HNCA", "CA"],
+                    ),
+                    (_, _, true, true) => Self::paint_band_top_label(
+                        painter,
+                        band_box,
+                        egui::Color32::from_rgb(210, 172, 255),
+                        &["CBCA(CO)+HN(CO)CA", "CBCO+HNCOCA", "+HNCOCA"],
+                    ),
+                    (_, _, false, true) => Self::paint_band_top_label(
+                        painter,
+                        band_box,
+                        egui::Color32::from_rgb(255, 212, 110),
+                        &["HN(CO)CA", "HNCOCA", "i-1"],
+                    ),
+                    _ => {}
+                }
+            }
+        } else {
+            // Peak-only synthetic paired aliphatic profile: (i-1) on LEFT & (i) on RIGHT
+            let include_cb = self.cacb_source_mode != CaCbSourceMode::Hnca;
+            let (left_lane, right_lane) = split_paired_lanes_with_divider(
+                painter,
+                band_box,
+                egui::Color32::from_rgb(32, 42, 56),
+            );
+            let mid_x = band_box.center().x;
+            let n_samples = (band_box.height().round() as usize).clamp(24, 180);
+            for s_idx in 0..=n_samples {
+                let t = (s_idx as f64) / (n_samples as f64);
+                let c_ppm = c_range.0 + t * (c_range.1 - c_range.0);
+                let y = c_to_y(c_ppm);
+                let amp_im1 = synthetic_aliphatic_offset_profile(ss, c_ppm, -1, include_cb);
+                let norm_im1 = ((amp_im1.abs() as f32) * gain).clamp(0.0, 1.0);
+                if norm_im1 > 0.08 {
+                    let col = if amp_im1 >= 0.0 {
+                        egui::Color32::from_rgba_unmultiplied(
+                            55,
+                            200,
+                            255,
+                            (norm_im1 * 115.0) as u8,
+                        )
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(
+                            255,
+                            115,
+                            85,
+                            (norm_im1 * 115.0) as u8,
+                        )
+                    };
+                    let w = norm_im1 * (band_box.width() * 0.34);
+                    painter.line_segment(
+                        [egui::pos2(mid_x - w, y), egui::pos2(mid_x, y)],
+                        egui::Stroke::new(1.8, col),
+                    );
+                }
+                let amp_i = synthetic_aliphatic_offset_profile(ss, c_ppm, 0, include_cb);
+                let norm_i = ((amp_i.abs() as f32) * gain).clamp(0.0, 1.0);
+                if norm_i > 0.08 {
+                    let col = if amp_i >= 0.0 {
+                        egui::Color32::from_rgba_unmultiplied(55, 200, 255, (norm_i * 115.0) as u8)
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(255, 115, 85, (norm_i * 115.0) as u8)
+                    };
+                    let w = norm_i * (band_box.width() * 0.34);
+                    painter.line_segment(
+                        [egui::pos2(mid_x, y), egui::pos2(mid_x + w, y)],
+                        egui::Stroke::new(1.8, col),
+                    );
+                }
+            }
+            Self::paint_lane_micro_labels_at(
+                painter,
+                band_box,
+                band_box.top() + 2.0,
+                left_lane,
+                right_lane,
+                egui::Color32::from_rgb(255, 212, 110),
+                egui::Color32::from_rgb(125, 224, 255),
+                &[("i-1", "i")],
+            );
         }
     }
 
@@ -2733,11 +3317,11 @@ impl StripTilerPanel {
     fn paint_spin_system_markers(
         &self,
         painter: &egui::Painter,
-        cx: f32,
         co_box: egui::Rect,
         ali_box: egui::Rect,
         co_paired: bool,
         ali_paired: bool,
+        show_cb_markers: bool,
         ss_idx: usize,
         ss: &SpinSystem,
         show_co_band: bool,
@@ -2756,7 +3340,7 @@ impl StripTilerPanel {
         for (peak_idx, ((atom, off), cands)) in ss.cands.iter().enumerate() {
             let (base_col, is_co) = match atom.as_str() {
                 "CA" => (egui::Color32::from_rgb(75, 225, 255), false),
-                "CB" => (egui::Color32::from_rgb(255, 120, 80), false),
+                "CB" if show_cb_markers => (egui::Color32::from_rgb(255, 120, 80), false),
                 "C" => {
                     if *off == 0 {
                         (egui::Color32::from_rgb(75, 235, 145), true)
@@ -2789,22 +3373,13 @@ impl StripTilerPanel {
             } else {
                 (ali_box, ali_paired)
             };
+            let (x_im1_left, x_i_right) = strip_lane_anchor_xs(band_box, is_paired);
             let pos = if *off == 0 {
-                let px = if is_paired {
-                    band_box.left() + band_box.width() * 0.25
-                } else {
-                    cx - 7.0
-                };
-                let p = egui::pos2(px, y);
+                let p = egui::pos2(x_i_right, y);
                 painter.circle_filled(p, 3.6, base_col);
                 p
             } else {
-                let px = if is_paired {
-                    band_box.left() + band_box.width() * 0.75
-                } else {
-                    cx + 7.0
-                };
-                let p = egui::pos2(px, y);
+                let p = egui::pos2(x_im1_left, y);
                 let pts = vec![
                     egui::pos2(p.x, y - 3.8),
                     egui::pos2(p.x + 3.8, y),
@@ -2828,6 +3403,118 @@ impl StripTilerPanel {
             marker_hits.push((ss_idx, peak_idx, pos));
         }
     }
+}
+
+/// Compute `(left_lane, right_lane)` sub-rectangles inside `band_box` for paired `(i-1 | i)` strips.
+fn split_paired_lanes(band_box: egui::Rect) -> (egui::Rect, egui::Rect) {
+    let mid_x = band_box.center().x;
+    let left_lane =
+        egui::Rect::from_min_max(band_box.min, egui::pos2(mid_x - 0.5, band_box.bottom()));
+    let right_lane =
+        egui::Rect::from_min_max(egui::pos2(mid_x + 0.5, band_box.top()), band_box.max);
+    (left_lane, right_lane)
+}
+
+fn split_paired_lanes_with_divider(
+    painter: &egui::Painter,
+    band_box: egui::Rect,
+    divider_col: egui::Color32,
+) -> (egui::Rect, egui::Rect) {
+    let (left_lane, right_lane) = split_paired_lanes(band_box);
+    let mid_x = band_box.center().x;
+    painter.line_segment(
+        [
+            egui::pos2(mid_x, band_box.top() + 1.0),
+            egui::pos2(mid_x, band_box.bottom() - 1.0),
+        ],
+        egui::Stroke::new(0.8, divider_col),
+    );
+    (left_lane, right_lane)
+}
+
+/// Horizontal marker/tie-line anchor x-positions `(x_im1_left, x_i_right)` inside a strip band box:
+/// `(i-1)` sits on the LEFT lane and `(i)` sits on the RIGHT lane.
+pub fn strip_lane_anchor_xs(band_box: egui::Rect, is_paired: bool) -> (f32, f32) {
+    if is_paired {
+        (
+            band_box.left() + band_box.width() * 0.25,
+            band_box.left() + band_box.width() * 0.75,
+        )
+    } else {
+        let cx = band_box.center().x;
+        (cx - 7.0, cx + 7.0)
+    }
+}
+
+/// Horizontal `(start_x, end_x)` tie-line spans for `(predecessor -> center, center -> successor)`.
+pub type SequentialTieLineSpans = (Option<(f32, f32)>, Option<(f32, f32)>);
+
+/// Compute `(pred_tie_span, succ_tie_span)` horizontal anchor endpoints across strip columns so
+/// `(i)` on the RIGHT lane of strip `k-1` connects to `(i-1)` on the LEFT lane of strip `k`, and
+/// `(i)` on the RIGHT lane of strip `k` connects to `(i-1)` on the LEFT lane of strip `k+1`.
+pub fn sequential_tie_line_spans(
+    col_boxes: &[egui::Rect],
+    center_col_idx: usize,
+    is_paired: bool,
+) -> SequentialTieLineSpans {
+    let pred_span = if center_col_idx > 0 && center_col_idx < col_boxes.len() {
+        let (_, x_pred_i) = strip_lane_anchor_xs(col_boxes[0], is_paired);
+        let (x_center_im1, _) = strip_lane_anchor_xs(col_boxes[center_col_idx], is_paired);
+        Some((x_pred_i, x_center_im1))
+    } else {
+        None
+    };
+    let succ_span = if center_col_idx + 1 < col_boxes.len() {
+        let (_, x_center_i) = strip_lane_anchor_xs(col_boxes[center_col_idx], is_paired);
+        let (x_succ_im1, _) = strip_lane_anchor_xs(col_boxes[col_boxes.len() - 1], is_paired);
+        Some((x_center_i, x_succ_im1))
+    } else {
+        None
+    };
+    (pred_span, succ_span)
+}
+
+fn synthetic_carbonyl_offset_profile(ss: &SpinSystem, c_ppm: f64, off: i32) -> f64 {
+    let lw = 0.24_f64;
+    let mut amp = 0.0_f64;
+    if let Some(cands) = ss.cands.get(&("C".to_string(), off)) {
+        for (rank, &(ppm, sup)) in cands.iter().enumerate() {
+            if sup == 0 && rank > 0 {
+                continue;
+            }
+            let d = (c_ppm - ppm) / lw;
+            if d.abs() <= 4.2 {
+                amp += (-0.5 * d * d).exp() / ((rank + 1) as f64);
+            }
+        }
+    }
+    amp
+}
+
+fn synthetic_aliphatic_offset_profile(
+    ss: &SpinSystem,
+    c_ppm: f64,
+    off: i32,
+    include_cb: bool,
+) -> f64 {
+    let mut acc = 0.0_f64;
+    for (atom, lw, sign) in [("CA", 0.32_f64, 1.0_f64), ("CB", 0.38_f64, -1.0_f64)] {
+        if atom == "CB" && !include_cb {
+            continue;
+        }
+        if let Some(cands) = ss.cands.get(&(atom.to_string(), off)) {
+            for (rank, &(ppm, sup)) in cands.iter().enumerate() {
+                if sup == 0 && rank > 0 {
+                    continue;
+                }
+                let d = (c_ppm - ppm) / lw;
+                if d.abs() <= 4.2 {
+                    acc += sign * (-0.5 * d * d).exp() / ((rank + 1) as f64);
+                }
+            }
+        }
+    }
+    acc.clamp(-1.5, 1.5)
 }
 
 fn draw_dashed_hline(
@@ -3458,5 +4145,744 @@ mod tests {
             "Ubiquitin .ucsf top-3 sequential neighbor recovery {:.2}% ({hits}/{total}) below 97.0% gate",
             recall * 100.0
         );
+    }
+
+    fn make_gaussian_3d_cube(
+        name: &str,
+        exp: &str,
+        c_hi: f64,
+        c_lo: f64,
+        peaks: &[(f64, f64, f64, f32)],
+    ) -> Spectrum3D {
+        let nx = 20usize;
+        let ny = 16usize;
+        let nz = 128usize;
+        let axis_x = nmr_core::spectrum::AxisPpm::from_bounds("1H", nx, 9.2, 7.6, 600.0);
+        let axis_y = nmr_core::spectrum::AxisPpm::from_bounds("15N", ny, 128.0, 112.0, 60.8);
+        let axis_z = nmr_core::spectrum::AxisPpm::from_bounds("13C", nz, c_hi, c_lo, 150.9);
+        let mut data = vec![0.0_f32; nx * ny * nz];
+        for &(h, n, c, amp) in peaks {
+            for iz in 0..nz {
+                let cz = axis_z.index_to_ppm(iz as f64);
+                let dz = (cz - c) / 0.35;
+                if dz.abs() > 3.5 {
+                    continue;
+                }
+                for iy in 0..ny {
+                    let ny_ppm = axis_y.index_to_ppm(iy as f64);
+                    let dy = (ny_ppm - n) / 0.60;
+                    if dy.abs() > 3.5 {
+                        continue;
+                    }
+                    for ix in 0..nx {
+                        let hx = axis_x.index_to_ppm(ix as f64);
+                        let dx = (hx - h) / 0.06;
+                        if dx.abs() > 3.5 {
+                            continue;
+                        }
+                        let val = amp * ((-0.5 * (dx * dx + dy * dy + dz * dz)).exp() as f32);
+                        data[(iz * ny + iy) * nx + ix] += val;
+                    }
+                }
+            }
+        }
+        Spectrum3D {
+            name: name.to_string(),
+            exp: exp.to_string(),
+            axis_x,
+            axis_y,
+            axis_z,
+            data,
+        }
+    }
+
+    #[derive(Default)]
+    struct CollectedShapes {
+        texts: Vec<(String, egui::Rect)>,
+        filled_circles: Vec<(egui::Pos2, f32, egui::Color32)>,
+        diamonds: Vec<(egui::Pos2, egui::Color32)>,
+        lines: Vec<(egui::Pos2, egui::Pos2, egui::Stroke)>,
+    }
+
+    fn collect_shapes_recursive(shape: &egui::Shape, out: &mut CollectedShapes) {
+        match shape {
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_shapes_recursive(s, out);
+                }
+            }
+            egui::Shape::Text(ts) => {
+                let txt = ts.galley.job.text.clone();
+                if !txt.trim().is_empty() {
+                    let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                    out.texts.push((txt, rect));
+                }
+            }
+            egui::Shape::Circle(c) => {
+                if c.fill != egui::Color32::TRANSPARENT {
+                    out.filled_circles.push((c.center, c.radius, c.fill));
+                }
+            }
+            egui::Shape::Path(p) => {
+                if p.points.len() == 4 && p.fill != egui::Color32::TRANSPARENT {
+                    let cx = p.points.iter().map(|pt| pt.x).sum::<f32>() * 0.25;
+                    let cy = p.points.iter().map(|pt| pt.y).sum::<f32>() * 0.25;
+                    out.diamonds.push((egui::pos2(cx, cy), p.fill));
+                }
+            }
+            egui::Shape::LineSegment { points, stroke } => {
+                out.lines.push((points[0], points[1], *stroke));
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_output_shapes(shapes: &[egui::epaint::ClippedShape]) -> CollectedShapes {
+        let mut out = CollectedShapes::default();
+        for cs in shapes {
+            collect_shapes_recursive(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    fn click_events_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn test_strip_lane_geometry_and_tie_lines_im1_left_i_right() {
+        // 1. Unit check on strip_lane_anchor_xs & sequential_tie_line_spans
+        let boxes = [
+            egui::Rect::from_min_size(egui::pos2(100.0, 40.0), egui::vec2(100.0, 200.0)),
+            egui::Rect::from_min_size(egui::pos2(204.0, 40.0), egui::vec2(100.0, 200.0)),
+            egui::Rect::from_min_size(egui::pos2(308.0, 40.0), egui::vec2(100.0, 200.0)),
+        ];
+        for &paired in &[true, false] {
+            let (l0, r0) = strip_lane_anchor_xs(boxes[0], paired);
+            let (l1, r1) = strip_lane_anchor_xs(boxes[1], paired);
+            let (l2, r2) = strip_lane_anchor_xs(boxes[2], paired);
+            assert!(l0 < r0 && l1 < r1 && l2 < r2);
+            let (pred_span, succ_span) = sequential_tie_line_spans(&boxes, 1, paired);
+            assert_eq!(pred_span, Some((r0, l1)));
+            assert_eq!(succ_span, Some((r1, l2)));
+        }
+
+        // 2. Render paired volumetric strips (HNCACB + CBCA(CO)NH + HNCO + HN(CA)CO) and verify:
+        //    - HNCO left of HN(CA)CO; CBCA(CO) left of HNCACB
+        //    - (i-1) diamonds on LEFT lane, (i) circles on RIGHT lane
+        //    - dashed sequential tie-lines connect strip k-1 RIGHT -> strip k LEFT, and strip k RIGHT -> strip k+1 LEFT
+        let systems = vec![
+            make_ss(
+                8.30,
+                120.0,
+                &[
+                    ("CA", 0, 56.20, 2),
+                    ("CB", 0, 31.40, 2),
+                    ("C", 0, 175.10, 2),
+                ],
+            ),
+            make_ss(
+                8.10,
+                118.4,
+                &[
+                    ("CA", -1, 56.20, 2),
+                    ("CB", -1, 31.40, 2),
+                    ("C", -1, 175.10, 2),
+                    ("CA", 0, 61.10, 2),
+                    ("CB", 0, 68.50, 2),
+                    ("C", 0, 173.80, 2),
+                ],
+            ),
+            make_ss(
+                8.65,
+                123.2,
+                &[
+                    ("CA", -1, 61.10, 2),
+                    ("CB", -1, 68.50, 2),
+                    ("C", -1, 173.80, 2),
+                    ("CA", 0, 45.10, 2),
+                    ("C", 0, 171.90, 2),
+                ],
+            ),
+        ];
+        let seq = vec![
+            "MET".to_string(),
+            "GLN".to_string(),
+            "ILE".to_string(),
+            "THR".to_string(),
+        ];
+        let seq_ids = vec![1, 2, 3, 4];
+        let p_mat = pair_matrix(&systems, &ScoreConfig::default());
+        let assignments = vec![1, 2, 3];
+
+        let hncacb = make_gaussian_3d_cube(
+            "HNCACB",
+            "HNCACB",
+            74.0,
+            14.0,
+            &[(8.10, 118.4, 61.10, 10.0), (8.10, 118.4, 68.50, -9.0)],
+        );
+        let cbcaconh = make_gaussian_3d_cube(
+            "CBCACONH",
+            "CBCACONH",
+            74.0,
+            14.0,
+            &[(8.10, 118.4, 56.20, 10.0), (8.10, 118.4, 31.40, 8.0)],
+        );
+        let hnco =
+            make_gaussian_3d_cube("HNCO", "HNCO", 182.5, 167.5, &[(8.10, 118.4, 175.10, 9.0)]);
+        let hncaco = make_gaussian_3d_cube(
+            "HNCACO",
+            "HNCACO",
+            182.5,
+            167.5,
+            &[(8.10, 118.4, 175.10, 5.0), (8.10, 118.4, 173.80, 10.0)],
+        );
+
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+        let egui_ctx = egui::Context::default();
+        let mut panel = StripTilerPanel::new();
+        let spectra_full = StripSpectra3DFull {
+            aliphatic_3d: Some(&hncacb),
+            aliphatic_inter_3d: Some(&cbcaconh),
+            hnca_3d: None,
+            hncoca_3d: None,
+            carbonyl_3d: Some(&hnco),
+            carbonyl_intra_3d: Some(&hncaco),
+        };
+        let tctx = StripTilerContext {
+            systems: &systems,
+            pair_mat: &p_mat,
+            u_mat: None,
+            sequence: &seq,
+            seq_ids: &seq_ids,
+            active_root: 1,
+            assignments: Some(&assignments),
+            locks: None,
+            confirmed_links: None,
+            spectra_3d: spectra_full.to_legacy(),
+        };
+        let mut out = egui_ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(vp),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::right("lane_geom_dock")
+                    .default_size(480.0)
+                    .min_size(480.0)
+                    .show(ui, |ui| {
+                        let _ = panel.show_full(ui, &tctx, spectra_full, None);
+                    });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.label("HSQC");
+                });
+            },
+        );
+        out.textures_delta.clear();
+        let shapes = collect_output_shapes(&out.shapes);
+
+        assert_eq!(panel.last_plot_rects.len(), 6);
+        let co_boxes = [
+            panel.last_plot_rects[0],
+            panel.last_plot_rects[2],
+            panel.last_plot_rects[4],
+        ];
+        let ali_boxes = [
+            panel.last_plot_rects[1],
+            panel.last_plot_rects[3],
+            panel.last_plot_rects[5],
+        ];
+
+        // Check micro-labels in every column: HNCO left of HN(CA)CO, CBCA(CO) left of HNCACB
+        for (&co_b, &ali_b) in co_boxes.iter().zip(ali_boxes.iter()) {
+            let hnco_t = shapes
+                .texts
+                .iter()
+                .find(|(t, r)| t == "HNCO" && co_b.contains(r.center()))
+                .expect("HNCO micro-label");
+            let hncaco_t = shapes
+                .texts
+                .iter()
+                .find(|(t, r)| (t == "HN(CA)CO" || t == "CACO") && co_b.contains(r.center()))
+                .expect("HN(CA)CO micro-label");
+            assert!(
+                hnco_t.1.center().x < co_b.center().x && hncaco_t.1.center().x > co_b.center().x,
+                "CO micro-labels must place HNCO LEFT and HN(CA)CO RIGHT: {:?} vs {:?}",
+                hnco_t.1,
+                hncaco_t.1
+            );
+
+            let cbca_t = shapes
+                .texts
+                .iter()
+                .find(|(t, r)| (t == "CBCA(CO)" || t == "CBCO") && ali_b.contains(r.center()))
+                .expect("CBCA(CO) micro-label");
+            let hncacb_t = shapes
+                .texts
+                .iter()
+                .find(|(t, r)| (t == "HNCACB" || t == "CACB") && ali_b.contains(r.center()))
+                .expect("HNCACB micro-label");
+            assert!(
+                cbca_t.1.center().x < ali_b.center().x && hncacb_t.1.center().x > ali_b.center().x,
+                "Ali micro-labels must place CBCA(CO) LEFT and HNCACB RIGHT: {:?} vs {:?}",
+                cbca_t.1,
+                hncacb_t.1
+            );
+
+            let (expected_im1_x, expected_i_x) = strip_lane_anchor_xs(ali_b, true);
+            for (pt, _) in shapes
+                .diamonds
+                .iter()
+                .filter(|(pt, _)| ali_b.contains(*pt) || co_b.contains(*pt))
+            {
+                assert!(
+                    (pt.x - expected_im1_x).abs() < 1.0,
+                    "(i-1) diamond must sit on LEFT lane ({expected_im1_x}), got {}",
+                    pt.x
+                );
+            }
+            for (pt, _, _) in shapes
+                .filled_circles
+                .iter()
+                .filter(|(pt, _, _)| ali_b.contains(*pt) || co_b.contains(*pt))
+            {
+                assert!(
+                    (pt.x - expected_i_x).abs() < 1.0,
+                    "(i) filled circle must sit on RIGHT lane ({expected_i_x}), got {}",
+                    pt.x
+                );
+            }
+        }
+
+        // Check dashed sequential tie-lines for active root (col 1):
+        // Left tie-line spans strictly [col 0 right lane (i) .. col 1 left lane (i-1)]
+        // Right tie-line spans strictly [col 1 right lane (i) .. col 2 left lane (i-1)]
+        let (_, x_k_m1_i) = strip_lane_anchor_xs(ali_boxes[0], true);
+        let (x_k_im1, x_k_i) = strip_lane_anchor_xs(ali_boxes[1], true);
+        let (x_k_p1_im1, _) = strip_lane_anchor_xs(ali_boxes[2], true);
+
+        let pred_y = SyncCrosshair::ppm_to_strip_y(
+            14.0,
+            74.0,
+            ali_boxes[1].top(),
+            ali_boxes[1].bottom(),
+            56.20,
+        );
+        let pred_dashes: Vec<_> = shapes
+            .lines
+            .iter()
+            .filter(|(a, b, s)| {
+                (a.y - pred_y).abs() < 1.0
+                    && (b.y - pred_y).abs() < 1.0
+                    && (s.width - 1.2).abs() < 0.05
+            })
+            .collect();
+        assert!(!pred_dashes.is_empty(), "expected CA(i-1) dashed tie-line");
+        let min_px = pred_dashes
+            .iter()
+            .map(|(a, b, _)| a.x.min(b.x))
+            .fold(f32::INFINITY, f32::min);
+        let max_px = pred_dashes
+            .iter()
+            .map(|(a, b, _)| a.x.max(b.x))
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (min_px - x_k_m1_i).abs() <= 1.5 && (max_px - x_k_im1).abs() <= 1.5,
+            "pred tie-line must span [k-1 right={x_k_m1_i:.1} .. k left={x_k_im1:.1}], got [{min_px:.1} .. {max_px:.1}]"
+        );
+
+        let succ_y = SyncCrosshair::ppm_to_strip_y(
+            14.0,
+            74.0,
+            ali_boxes[1].top(),
+            ali_boxes[1].bottom(),
+            61.10,
+        );
+        let succ_dashes: Vec<_> = shapes
+            .lines
+            .iter()
+            .filter(|(a, b, s)| {
+                (a.y - succ_y).abs() < 1.0
+                    && (b.y - succ_y).abs() < 1.0
+                    && (s.width - 1.2).abs() < 0.05
+            })
+            .collect();
+        assert!(!succ_dashes.is_empty(), "expected CA(i) dashed tie-line");
+        let min_sx = succ_dashes
+            .iter()
+            .map(|(a, b, _)| a.x.min(b.x))
+            .fold(f32::INFINITY, f32::min);
+        let max_sx = succ_dashes
+            .iter()
+            .map(|(a, b, _)| a.x.max(b.x))
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (min_sx - x_k_i).abs() <= 1.5 && (max_sx - x_k_p1_im1).abs() <= 1.5,
+            "succ tie-line must span [k right={x_k_i:.1} .. k+1 left={x_k_p1_im1:.1}], got [{min_sx:.1} .. {max_sx:.1}]"
+        );
+
+        // 3. Peak-only mode check: C'_{i-1} & CA/CB(i-1) on LEFT, C'_i & CA/CB(i) on RIGHT
+        let mut peak_panel = StripTilerPanel::new();
+        let empty_full = StripSpectra3DFull::default();
+        let tctx_empty = StripTilerContext {
+            spectra_3d: StripSpectra3D::default(),
+            ..tctx
+        };
+        let mut out_peak = egui_ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(vp),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::right("peak_only_lane_dock")
+                    .default_size(480.0)
+                    .min_size(480.0)
+                    .show(ui, |ui| {
+                        let _ = peak_panel.show_full(ui, &tctx_empty, empty_full, None);
+                    });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.label("HSQC");
+                });
+            },
+        );
+        out_peak.textures_delta.clear();
+        let peak_shapes = collect_output_shapes(&out_peak.shapes);
+        let co_mid = peak_panel.last_plot_rects[2];
+        let ali_mid = peak_panel.last_plot_rects[3];
+        let y_co_im1 =
+            SyncCrosshair::ppm_to_strip_y(167.5, 182.5, co_mid.top(), co_mid.bottom(), 175.10);
+        let y_co_i =
+            SyncCrosshair::ppm_to_strip_y(167.5, 182.5, co_mid.top(), co_mid.bottom(), 173.80);
+        assert!(peak_shapes.lines.iter().any(|(a, b, s)| {
+            (s.width - 1.8).abs() < 0.05
+                && (a.y - y_co_im1).abs() < 2.0
+                && a.x.max(b.x) <= co_mid.center().x + 0.5
+        }));
+        assert!(peak_shapes.lines.iter().any(|(a, b, s)| {
+            (s.width - 1.8).abs() < 0.05
+                && (a.y - y_co_i).abs() < 2.0
+                && a.x.min(b.x) >= co_mid.center().x - 0.5
+        }));
+        for (pt, _) in peak_shapes
+            .diamonds
+            .iter()
+            .filter(|(pt, _)| ali_mid.contains(*pt) || co_mid.contains(*pt))
+        {
+            assert!(pt.x < ali_mid.center().x);
+        }
+        for (pt, _, _) in peak_shapes
+            .filled_circles
+            .iter()
+            .filter(|(pt, _, _)| ali_mid.contains(*pt) || co_mid.contains(*pt))
+        {
+            assert!(pt.x > ali_mid.center().x);
+        }
+    }
+
+    #[test]
+    fn test_strip_tiler_hnca_hncoca_alongside_hncacb_cbcaconh_and_source_selector() {
+        let systems = vec![
+            make_ss(8.30, 120.0, &[("CA", 0, 56.20, 2), ("CB", 0, 31.40, 2)]),
+            make_ss(
+                8.10,
+                118.4,
+                &[
+                    ("CA", -1, 56.20, 2),
+                    ("CB", -1, 31.40, 2),
+                    ("CA", 0, 61.10, 2),
+                    ("CB", 0, 68.50, 2),
+                ],
+            ),
+            make_ss(
+                8.65,
+                123.2,
+                &[
+                    ("CA", -1, 61.10, 2),
+                    ("CB", -1, 68.50, 2),
+                    ("CA", 0, 45.10, 2),
+                ],
+            ),
+        ];
+        let seq = vec![
+            "MET".to_string(),
+            "GLN".to_string(),
+            "ILE".to_string(),
+            "THR".to_string(),
+        ];
+        let seq_ids = vec![1, 2, 3, 4];
+        let p_mat = pair_matrix(&systems, &ScoreConfig::default());
+        let assignments = vec![1, 2, 3];
+
+        // Distinct non-overlapping signal coordinates so rendered strokes prove exact cube presence:
+        // - HNCACB: +61.1, -68.5 (CB)
+        // - CBCA(CO)NH: +56.2, +31.4
+        // - HNCA: +48.0 (unique HNCA-only CA signal)
+        // - HN(CO)CA: +51.0 (unique HN(CO)CA-only CA signal)
+        let hncacb = make_gaussian_3d_cube(
+            "HNCACB",
+            "HNCACB",
+            74.0,
+            14.0,
+            &[(8.10, 118.4, 61.10, 10.0), (8.10, 118.4, 68.50, -9.0)],
+        );
+        let cbcaconh = make_gaussian_3d_cube(
+            "CBCACONH",
+            "CBCACONH",
+            74.0,
+            14.0,
+            &[(8.10, 118.4, 56.20, 10.0), (8.10, 118.4, 31.40, 8.0)],
+        );
+        let hnca = make_gaussian_3d_cube("HNCA", "HNCA", 74.0, 14.0, &[(8.10, 118.4, 48.00, 10.0)]);
+        let hncoca = make_gaussian_3d_cube(
+            "HNCOCA",
+            "HNCOCA",
+            74.0,
+            14.0,
+            &[(8.10, 118.4, 51.00, 10.0)],
+        );
+
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+        let egui_ctx = egui::Context::default();
+        let mut panel = StripTilerPanel::new();
+        assert_eq!(panel.cacb_source_mode, CaCbSourceMode::All);
+
+        let spectra_full = StripSpectra3DFull {
+            aliphatic_3d: Some(&hncacb),
+            aliphatic_inter_3d: Some(&cbcaconh),
+            hnca_3d: Some(&hnca),
+            hncoca_3d: Some(&hncoca),
+            carbonyl_3d: None,
+            carbonyl_intra_3d: None,
+        };
+        let tctx = StripTilerContext {
+            systems: &systems,
+            pair_mat: &p_mat,
+            u_mat: None,
+            sequence: &seq,
+            seq_ids: &seq_ids,
+            active_root: 1,
+            assignments: Some(&assignments),
+            locks: None,
+            confirmed_links: None,
+            spectra_3d: spectra_full.to_legacy(),
+        };
+
+        let run_dock = |dock_w: f32,
+                        panel: &mut StripTilerPanel,
+                        sf: StripSpectra3DFull<'_>,
+                        events: Vec<egui::Event>|
+         -> egui::FullOutput {
+            let mut out = egui_ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    crate::workbench_mode::apply_type_scale(ui.ctx());
+                    egui::Panel::right(egui::Id::unique(("hnca_ov_dock", dock_w.to_bits())))
+                        .default_size(dock_w)
+                        .min_size(dock_w)
+                        .show(ui, |ui| {
+                            let _ = panel.show_full(ui, &tctx, sf, None);
+                        });
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.label("HSQC");
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        // 1. Both narrow (244px) and wide (480px) docks audit cleanly in default All/Overlay mode
+        for dock_w in [244.0_f32, 480.0_f32] {
+            let _ = run_dock(dock_w, &mut panel, spectra_full, Vec::new());
+            let out = run_dock(dock_w, &mut panel, spectra_full, Vec::new());
+            let audit = crate::workbench_mode::audit_text_layout(&out.shapes, vp);
+            assert!(
+                audit.min_font_px >= 11.0,
+                "dock_w={dock_w}: min font {} < 11.0",
+                audit.min_font_px
+            );
+            assert!(
+                audit.clipped.is_empty(),
+                "dock_w={dock_w}: clipped text {:?}",
+                audit.clipped
+            );
+            assert!(
+                audit.overlapping.is_empty(),
+                "dock_w={dock_w}: overlapping text {:?}",
+                audit.overlapping
+            );
+            for &(_, r) in &panel.last_source_tab_rects {
+                assert!(r.width() > 20.0 && r.height() >= 12.0);
+            }
+        }
+
+        // Verify All/Overlay on wide dock paints HNCA (48.0 RIGHT) + HN(CO)CA (51.0 LEFT) + HNCACB (-68.5 RIGHT)
+        let out_all = run_dock(480.0, &mut panel, spectra_full, Vec::new());
+        let shapes_all = collect_output_shapes(&out_all.shapes);
+        let ali_box = panel.last_plot_rects[3];
+        let mid_x = ali_box.center().x;
+        let has_slice_stroke_at = |shapes: &CollectedShapes,
+                                   c_ppm: f64,
+                                   on_left: bool,
+                                   rgb: (u8, u8, u8)|
+         -> bool {
+            let y =
+                SyncCrosshair::ppm_to_strip_y(14.0, 74.0, ali_box.top(), ali_box.bottom(), c_ppm);
+            shapes.lines.iter().any(|(a, b, s)| {
+                let [sr, sg, sb, sa] = s.color.to_srgba_unmultiplied();
+                (s.width - 2.0).abs() < 0.05
+                    && sa > 0
+                    && sr.abs_diff(rgb.0) <= 6
+                    && sg.abs_diff(rgb.1) <= 6
+                    && sb.abs_diff(rgb.2) <= 6
+                    && (a.y - y).abs() <= 4.5
+                    && ali_box.contains(*a)
+                    && if on_left {
+                        a.x.max(b.x) <= mid_x + 0.5
+                    } else {
+                        a.x.min(b.x) >= mid_x - 0.5
+                    }
+            })
+        };
+        let hnca_ov_rgb = (95, 242, 155);
+        let hncoca_ov_rgb = (192, 142, 255);
+        let cb_neg_rgb = (255, 105, 95);
+        let cbca_pos_rgb = (250, 198, 82);
+        let hnca_solo_rgb = (45, 200, 255);
+        assert!(
+            has_slice_stroke_at(&shapes_all, 48.0, false, hnca_ov_rgb),
+            "All/Overlay must render HNCA on RIGHT lane"
+        );
+        assert!(
+            has_slice_stroke_at(&shapes_all, 51.0, true, hncoca_ov_rgb),
+            "All/Overlay must render HN(CO)CA on LEFT lane"
+        );
+        assert!(
+            has_slice_stroke_at(&shapes_all, 68.5, false, cb_neg_rgb),
+            "All/Overlay must render HNCACB -CB on RIGHT lane"
+        );
+        assert!(
+            has_slice_stroke_at(&shapes_all, 31.4, true, cbca_pos_rgb),
+            "All/Overlay must render CBCA(CO)NH on LEFT lane"
+        );
+        assert!(shapes_all.texts.iter().any(|(t, r)| t == "+HN(CO)CA"
+            && ali_box.contains(r.center())
+            && r.center().x < mid_x));
+        assert!(shapes_all
+            .texts
+            .iter()
+            .any(|(t, r)| t == "+HNCA" && ali_box.contains(r.center()) && r.center().x > mid_x));
+
+        // 2. Switch to HNCACB/CBCA(CO) mode by clicking source pill
+        let hncacb_pill = panel.last_source_tab_rects[1].1;
+        let _ = run_dock(
+            480.0,
+            &mut panel,
+            spectra_full,
+            click_events_at(hncacb_pill.center()),
+        );
+        assert_eq!(panel.cacb_source_mode, CaCbSourceMode::Hncacb);
+        let out_cacb = run_dock(480.0, &mut panel, spectra_full, Vec::new());
+        let shapes_cacb = collect_output_shapes(&out_cacb.shapes);
+        assert!(
+            !has_slice_stroke_at(&shapes_cacb, 48.0, false, hnca_ov_rgb)
+                && !has_slice_stroke_at(&shapes_cacb, 48.0, false, hnca_solo_rgb),
+            "HNCACB-only mode must hide HNCA"
+        );
+        assert!(
+            !has_slice_stroke_at(&shapes_cacb, 51.0, true, hncoca_ov_rgb)
+                && !has_slice_stroke_at(&shapes_cacb, 51.0, true, cbca_pos_rgb),
+            "HNCACB-only mode must hide HN(CO)CA"
+        );
+        assert!(has_slice_stroke_at(&shapes_cacb, 68.5, false, cb_neg_rgb));
+        assert!(has_slice_stroke_at(&shapes_cacb, 31.4, true, cbca_pos_rgb));
+
+        // 3. Switch to HNCA/HN(CO)CA mode by clicking source pill
+        let hnca_pill = panel.last_source_tab_rects[2].1;
+        let _ = run_dock(
+            480.0,
+            &mut panel,
+            spectra_full,
+            click_events_at(hnca_pill.center()),
+        );
+        assert_eq!(panel.cacb_source_mode, CaCbSourceMode::Hnca);
+        let out_hnca = run_dock(480.0, &mut panel, spectra_full, Vec::new());
+        let shapes_hnca = collect_output_shapes(&out_hnca.shapes);
+        assert!(
+            has_slice_stroke_at(&shapes_hnca, 48.0, false, hnca_solo_rgb),
+            "HNCA mode must render HNCA on RIGHT lane"
+        );
+        assert!(
+            has_slice_stroke_at(&shapes_hnca, 51.0, true, cbca_pos_rgb),
+            "HNCA mode must render HN(CO)CA on LEFT lane"
+        );
+        assert!(
+            !has_slice_stroke_at(&shapes_hnca, 68.5, false, cb_neg_rgb),
+            "HNCA mode must hide HNCACB -CB"
+        );
+        assert!(
+            !has_slice_stroke_at(&shapes_hnca, 31.4, true, cbca_pos_rgb),
+            "HNCA mode must hide CBCA(CO)NH CB"
+        );
+        assert!(shapes_hnca
+            .texts
+            .iter()
+            .any(|(t, r)| t == "HN(CO)CA" && ali_box.contains(r.center()) && r.center().x < mid_x));
+        assert!(shapes_hnca
+            .texts
+            .iter()
+            .any(|(t, r)| t == "HNCA" && ali_box.contains(r.center()) && r.center().x > mid_x));
+        // CB markers are hidden in HNCA/HN(CO)CA mode (only CA circles/diamonds appear)
+        let cb_coral = egui::Color32::from_rgb(255, 120, 80);
+        assert!(
+            !shapes_hnca
+                .filled_circles
+                .iter()
+                .any(|(p, _, c)| ali_box.contains(*p) && *c == cb_coral)
+                && !shapes_hnca
+                    .diamonds
+                    .iter()
+                    .any(|(p, c)| ali_box.contains(*p) && *c == cb_coral),
+            "HNCA/HN(CO)CA mode must hide CB candidate markers"
+        );
+
+        // 4. Fallback when ONLY HNCA / HN(CO)CA are loaded (both dedicated and legacy fields)
+        let mut fallback_panel = StripTilerPanel::new();
+        let legacy_hnca_only = StripSpectra3DFull {
+            aliphatic_3d: Some(&hnca),
+            aliphatic_inter_3d: Some(&hncoca),
+            hnca_3d: None,
+            hncoca_3d: None,
+            carbonyl_3d: None,
+            carbonyl_intra_3d: None,
+        };
+        let out_fb = run_dock(480.0, &mut fallback_panel, legacy_hnca_only, Vec::new());
+        let shapes_fb = collect_output_shapes(&out_fb.shapes);
+        let fb_ali_box = fallback_panel.last_plot_rects[1];
+        assert!(shapes_fb.texts.iter().any(|(t, r)| t == "HN(CO)CA"
+            && fb_ali_box.contains(r.center())
+            && r.center().x < fb_ali_box.center().x));
+        assert!(shapes_fb.texts.iter().any(|(t, r)| t == "HNCA"
+            && fb_ali_box.contains(r.center())
+            && r.center().x > fb_ali_box.center().x));
     }
 }

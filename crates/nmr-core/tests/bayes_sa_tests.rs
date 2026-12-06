@@ -836,3 +836,137 @@ fn large_480aa_protein_cpu_accuracy_gate() {
         100.0 * m.hc_precision()
     );
 }
+
+#[test]
+fn bayes_sa_gap_breaks_coupling_and_preserves_contiguous_parity() {
+    let priors = Priors::bmrb();
+    let seq_a = vec![
+        "MET".to_string(),
+        "ALA".to_string(),
+        "LEU".to_string(),
+        "SER".to_string(),
+        "PHE".to_string(),
+        "VAL".to_string(),
+    ];
+    // Swap pre-gap k=2 (LEU) with C-terminal k=5 (VAL) so global cnt_all, cnt_i, and cnt_im1
+    // compositions stay identical while pre-gap residue seq[2] changes completely.
+    let seq_b = vec![
+        "MET".to_string(),
+        "ALA".to_string(),
+        "VAL".to_string(),
+        "SER".to_string(),
+        "PHE".to_string(),
+        "LEU".to_string(),
+    ];
+    let systems = vec![
+        make_spin_system(
+            0,
+            8.10,
+            120.0,
+            &[("CA", 0, &[(55.4, 1)]), ("CB", 0, &[(32.9, 1)])],
+        ),
+        make_spin_system(
+            1,
+            8.20,
+            121.0,
+            &[
+                ("CA", 0, &[(53.2, 1)]),
+                ("CB", 0, &[(19.0, 1)]),
+                ("CA", -1, &[(55.4, 1)]),
+                ("CB", -1, &[(32.9, 1)]),
+            ],
+        ),
+        make_spin_system(
+            2,
+            8.30,
+            122.0,
+            &[
+                ("CA", 0, &[(55.7, 1)]),
+                ("CB", 0, &[(42.2, 1)]),
+                ("CA", -1, &[(53.2, 1)]),
+                ("CB", -1, &[(19.0, 1)]),
+            ],
+        ),
+        make_spin_system(
+            3,
+            8.35,
+            116.5,
+            &[
+                ("CA", 0, &[(58.3, 1)]),
+                ("CB", 0, &[(63.8, 1)]),
+                ("CA", -1, &[(55.7, 1)]),
+                ("CB", -1, &[(42.2, 1)]),
+            ],
+        ),
+        make_spin_system(
+            4,
+            8.45,
+            120.5,
+            &[
+                ("CA", 0, &[(58.0, 1)]),
+                ("CB", 0, &[(39.5, 1)]),
+                ("CA", -1, &[(58.3, 1)]),
+                ("CB", -1, &[(63.8, 1)]),
+            ],
+        ),
+        make_spin_system(
+            5,
+            8.25,
+            121.5,
+            &[
+                ("CA", 0, &[(62.5, 1)]),
+                ("CB", 0, &[(32.7, 1)]),
+                ("CA", -1, &[(58.0, 1)]),
+                ("CB", -1, &[(39.5, 1)]),
+            ],
+        ),
+    ];
+
+    // 1. Contiguous 1..=6 parity with seq_ids=None
+    let cfg_none = BayesSaConfig {
+        auto_reference: false,
+        replicas: 4,
+        max_stages: 6,
+        seed: 11,
+        ..BayesSaConfig::default()
+    };
+    let cfg_one = BayesSaConfig {
+        seq_ids: Some(vec![1, 2, 3, 4, 5, 6]),
+        ..cfg_none.clone()
+    };
+    let m_none = compute_bayes_energy_matrices(&systems, &seq_a, &priors, &cfg_none);
+    let m_one = compute_bayes_energy_matrices(&systems, &seq_a, &priors, &cfg_one);
+    assert_eq!(m_none.e_type.data, m_one.e_type.data);
+    assert_eq!(m_none.e_unary.data, m_one.e_unary.data);
+    assert_eq!(m_none.e_link.data, m_one.e_link.data);
+    assert_eq!(m_one.edge_active, vec![true, true, true, true, true]);
+
+    // 2. Gap [41, 42, 43, 48, 49, 50] zeroes edge 2 (43 -> 48) and marginalizes i-1 in E_type(k=3)
+    let cfg_gap = BayesSaConfig {
+        seq_ids: Some(vec![41, 42, 43, 48, 49, 50]),
+        ..cfg_none
+    };
+    let m_gap_a = compute_bayes_energy_matrices(&systems, &seq_a, &priors, &cfg_gap);
+    let m_gap_b = compute_bayes_energy_matrices(&systems, &seq_b, &priors, &cfg_gap);
+    assert_eq!(m_gap_a.edge_active, vec![true, true, false, true, true]);
+    for s in 0..systems.len() {
+        assert!(
+            (m_gap_a.e_type.get(s, 3) - m_gap_b.e_type.get(s, 3)).abs() < 1e-12,
+            "post-gap E_type(s={s}, k=3) must not depend on pre-gap residue seq[2]"
+        );
+    }
+
+    let state = vec![-1i32, 1, 2, 3, 4, 5];
+    let e_gap = evaluate_state_energy(&state, &m_gap_a).expect("eval gapped state");
+    let expected = (1..6).map(|k| m_gap_a.e_unary.get(k, k)).sum::<f64>()
+        + m_gap_a.e_link.get(1, 2)
+        + m_gap_a.e_link.get(3, 4)
+        + m_gap_a.e_link.get(4, 5);
+    assert!(
+        (e_gap - expected).abs() < 1e-10,
+        "evaluate_state_energy must omit broken gap link E_link(2,3): got {e_gap}, expected {expected}"
+    );
+
+    let (res, _rep) = solve_bayes_sa(&systems, &seq_a, &priors, &cfg_gap);
+    assert_eq!(res.position.len(), systems.len());
+}

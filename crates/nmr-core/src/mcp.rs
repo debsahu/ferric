@@ -97,11 +97,11 @@ use crate::nmr1d::{
 };
 use crate::nmrstar::{read_star_str_all_atoms, write_star_with_header, Reference};
 use crate::peaks::{
-    experiment_rules, read_peaks_str, write_peaks, Peak, ALL_EXPERIMENT_NAMES, EXPERIMENT_NAMES,
+    experiment_rules, is_backbone_experiment, read_peaks_str, write_peaks, Peak,
+    ALL_EXPERIMENT_NAMES, EXPERIMENT_NAMES,
 };
 use crate::priors::{
-    estimate_reference_offsets_detailed, one_to_three, sync_detailed_reference_offsets, Priors,
-    ATOMS,
+    estimate_reference_offsets_detailed, sync_detailed_reference_offsets, Priors, ATOMS,
 };
 use crate::pulprog::interpret_experiment_dir;
 use crate::qc::{apply_dataset_qc_to_assignments, evaluate_dataset_qc};
@@ -2195,7 +2195,7 @@ impl McpServer {
 
         if uri == "nmr://catalog/experiments" {
             let mut rules_map = Map::new();
-            for &exp in &EXPERIMENT_NAMES {
+            for &exp in &ALL_EXPERIMENT_NAMES {
                 if let Some(rules) = experiment_rules(exp) {
                     let entries: Vec<Value> = rules
                         .iter()
@@ -2716,10 +2716,9 @@ impl McpServer {
         }
 
         let has_hsqc = by_exp.contains_key("HSQC");
-        let has_3d_triple = EXPERIMENT_NAMES
-            .iter()
-            .skip(1)
-            .any(|e| by_exp.contains_key(*e));
+        let has_3d_triple = by_exp
+            .keys()
+            .any(|e| is_backbone_experiment(e) && e != "HSQC");
         let spin_system_count = if has_hsqc {
             build_spin_systems(&peaks, &Tolerances::default(), 4, false)
                 .ok()
@@ -2768,46 +2767,46 @@ impl McpServer {
             }
         };
 
-        let seq3: Vec<String> = if let Some(seq_text) = args.get("sequence").and_then(Value::as_str)
-        {
-            match parse_sequence_to_three_letter(seq_text) {
-                Ok(s) => s,
-                Err(e) => {
-                    return McpCallToolResult::domain_error(
-                        "sequence_parse_error",
-                        structured_parse_error("sequence_parse_error", &e),
-                    );
+        let (seq3, seq_ids): (Vec<String>, Vec<i32>) =
+            if let Some(seq_text) = args.get("sequence").and_then(Value::as_str) {
+                match crate::sequence::parse_sequence_text(seq_text, 1) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        return McpCallToolResult::domain_error(
+                            "sequence_parse_error",
+                            structured_parse_error("sequence_parse_error", &e),
+                        );
+                    }
                 }
-            }
-        } else if let Some(star_raw) = args.get("star_path").and_then(Value::as_str) {
-            let resolved_star = match self.policy.resolve_sandboxed_path(star_raw) {
-                Ok(p) => p,
-                Err(sec) => return sec.to_tool_error_result(),
-            };
-            let star_lbl = self.policy.relativize_display_path(&resolved_star);
-            let star_text = match read_bounded_regular_file_to_string(
-                &resolved_star,
-                &star_lbl,
-                MAX_MCP_PHASE21_TEXT_BYTES,
-            ) {
-                Ok(t) => t,
-                Err(err_res) => return err_res,
-            };
-            match read_star_str_all_atoms(&star_text, None) {
-                Ok(r) => r.sequence,
-                Err(e) => {
-                    return McpCallToolResult::domain_error(
-                        "nmrstar_parse_error",
-                        structured_parse_error("nmrstar_parse_error", &e),
-                    );
+            } else if let Some(star_raw) = args.get("star_path").and_then(Value::as_str) {
+                let resolved_star = match self.policy.resolve_sandboxed_path(star_raw) {
+                    Ok(p) => p,
+                    Err(sec) => return sec.to_tool_error_result(),
+                };
+                let star_lbl = self.policy.relativize_display_path(&resolved_star);
+                let star_text = match read_bounded_regular_file_to_string(
+                    &resolved_star,
+                    &star_lbl,
+                    MAX_MCP_PHASE21_TEXT_BYTES,
+                ) {
+                    Ok(t) => t,
+                    Err(err_res) => return err_res,
+                };
+                match read_star_str_all_atoms(&star_text, None) {
+                    Ok(r) => (r.sequence, r.seq_ids),
+                    Err(e) => {
+                        return McpCallToolResult::domain_error(
+                            "nmrstar_parse_error",
+                            structured_parse_error("nmrstar_parse_error", &e),
+                        );
+                    }
                 }
-            }
-        } else {
-            return McpCallToolResult::domain_error(
-                "invalid_arguments",
-                "evaluate_dataset_qc requires either 'sequence' or 'star_path'",
-            );
-        };
+            } else {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "evaluate_dataset_qc requires either 'sequence' or 'star_path'",
+                );
+            };
 
         for rn in &seq3 {
             self.taint(rn);
@@ -2824,7 +2823,10 @@ impl McpServer {
 
         let seed = args.get("seed").and_then(Value::as_u64).unwrap_or(0);
         let priors = Priors::bmrb();
-        let score_cfg = ScoreConfig::default();
+        let score_cfg = ScoreConfig {
+            seq_ids: (!seq_ids.is_empty()).then_some(seq_ids),
+            ..ScoreConfig::default()
+        };
         let base_detailed = estimate_reference_offsets_detailed(&systems, &seq3, &priors);
         let (_, offsets) = prepare_scoring_priors(&systems, &seq3, &priors, &score_cfg);
         let detailed_offsets = sync_detailed_reference_offsets(&offsets, &base_detailed);
@@ -3201,20 +3203,20 @@ impl McpServer {
                     }
                 }
             } else if let Some(seq_str) = args.get("sequence").and_then(Value::as_str) {
-                let seq3 = match parse_sequence_to_three_letter(seq_str) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return McpCallToolResult::domain_error(
-                            "sequence_parse_error",
-                            structured_parse_error("sequence_parse_error", &e),
-                        );
-                    }
-                };
                 let first_seq_id = args
                     .get("first_seq_id")
                     .and_then(Value::as_i64)
                     .unwrap_or(1) as i32;
-                let seq_ids: Vec<i32> = (0..seq3.len()).map(|i| first_seq_id + i as i32).collect();
+                let (seq3, seq_ids) =
+                    match crate::sequence::parse_sequence_text(seq_str, first_seq_id) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            return McpCallToolResult::domain_error(
+                                "sequence_parse_error",
+                                structured_parse_error("sequence_parse_error", &e),
+                            );
+                        }
+                    };
                 Reference::new(seq3, seq_ids)
             } else {
                 return McpCallToolResult::domain_error(
@@ -7961,33 +7963,6 @@ fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
         }
     }
     None
-}
-
-fn parse_sequence_to_three_letter(raw: &str) -> Result<Vec<String>, String> {
-    let mut one_letter = String::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('>') || trimmed.starts_with('#') {
-            continue;
-        }
-        for ch in trimmed.chars() {
-            if ch.is_ascii_alphabetic() {
-                one_letter.push(ch.to_ascii_uppercase());
-            }
-        }
-    }
-    if one_letter.is_empty() {
-        return Err("sequence text contains zero amino-acid residues".to_string());
-    }
-    let mut seq3 = Vec::with_capacity(one_letter.len());
-    for ch in one_letter.chars() {
-        let three = one_to_three(ch);
-        if three == "UNK" && ch != 'X' {
-            return Err(format!("unknown one-letter amino-acid code '{ch}'"));
-        }
-        seq3.push(three.to_string());
-    }
-    Ok(seq3)
 }
 
 fn collect_sandboxed_resource_files(

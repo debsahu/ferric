@@ -134,6 +134,7 @@ impl SimConfig {
             "CA" => self.ref_offset_ca,
             "CB" => self.ref_offset_cb,
             "C" => self.ref_offset_c,
+            "HA" | "HB" => self.ref_offset_h,
             _ => 0.0,
         }
     }
@@ -144,6 +145,8 @@ fn carbon_range(atom: &str) -> (f64, f64) {
         "CA" => (42.0, 68.0),
         "CB" => (15.0, 72.0),
         "C" => (170.0, 181.0),
+        "HA" => (3.5, 5.5),
+        "HB" => (0.9, 4.3),
         _ => (15.0, 181.0),
     }
 }
@@ -171,6 +174,7 @@ pub fn simulate(ref_data: &Reference, cfg: &SimConfig) -> (Vec<Peak>, Vec<i32>) 
     let mut root_amps: Vec<(f64, f64, f64)> = Vec::new();
     let mut parent_3d_peaks: Vec<(String, f64, f64, f64, i32, f64)> = Vec::new();
     let apply_offsets = cfg.has_ref_offsets();
+    let has_seq_ids = ref_data.seq_ids.len() == ref_data.sequence.len();
 
     for (k, res) in ref_data.sequence.iter().enumerate() {
         let h = ref_data.shifts.get(&(k, "H".to_string())).copied();
@@ -222,45 +226,80 @@ pub fn simulate(ref_data: &Reference, cfg: &SimConfig) -> (Vec<Peak>, Vec<i32>) 
             let has_both = rules.iter().any(|r| r.1 == 0) && rules.iter().any(|r| r.1 == -1);
             // Detect coincident i / i-1 carbon shifts so simulated intensity sums realistically
             for &(atom, off, sign) in rules {
+                if off == -1
+                    && (k == 0
+                        || (has_seq_ids
+                            && !crate::sequence::is_adjacent_pair(Some(&ref_data.seq_ids), k - 1)))
+                {
+                    continue;
+                }
                 let target = (k as isize) + (off as isize);
                 if target < 0 {
                     continue;
                 }
-                let Some(&c_raw) = ref_data.shifts.get(&(target as usize, atom.to_string())) else {
-                    continue;
-                };
-                if rng.f64() < cfg.p_missing_peak {
+                let tgt = target as usize;
+                let mut shift_vals: Vec<f64> = Vec::new();
+                if let Some(&s) = ref_data.shifts.get(&(tgt, atom.to_string())) {
+                    shift_vals.push(s);
+                } else if atom == "HA" {
+                    for sub in ["HA2", "HA3"] {
+                        if let Some(&s) = ref_data.shifts.get(&(tgt, sub.to_string())) {
+                            if !shift_vals.iter().any(|&x: &f64| (x - s).abs() < 1e-4) {
+                                shift_vals.push(s);
+                            }
+                        }
+                    }
+                } else if atom == "HB" {
+                    for sub in ["HB2", "HB3"] {
+                        if let Some(&s) = ref_data.shifts.get(&(tgt, sub.to_string())) {
+                            if !shift_vals.iter().any(|&x: &f64| (x - s).abs() < 1e-4) {
+                                shift_vals.push(s);
+                            }
+                        }
+                    }
+                }
+                if shift_vals.is_empty() {
                     continue;
                 }
-                let c_val = if apply_offsets {
-                    c_raw + cfg.carbon_offset(atom)
+                let z_noise = if atom == "HA" || atom == "HB" {
+                    cfg.noise_h
                 } else {
-                    c_raw
+                    cfg.noise_c
                 };
-                let ph = h_val + rng.normal(0.0, cfg.noise_h);
-                let pn = n_val + rng.normal(0.0, cfg.noise_n);
-                let pc = c_val + rng.normal(0.0, cfg.noise_c);
-                let mut pk = Peak::triple(exp.clone(), ph, pn, pc, sign);
-                let mut ht = 90.0;
-                if cfg.include_intensities {
-                    // Intraresidue (i) 1J transfer is ~2.2x stronger than sequential (i-1) 2J transfer
-                    let base = if !has_both {
-                        90.0
-                    } else if off == 0 {
-                        100.0
+                for c_raw in shift_vals {
+                    if rng.f64() < cfg.p_missing_peak {
+                        continue;
+                    }
+                    let c_val = if apply_offsets {
+                        c_raw + cfg.carbon_offset(atom)
                     } else {
-                        44.0
+                        c_raw
                     };
-                    let exp_attenuation = if cfg.exchange_sigma > 0.0 && exp == "HNCACO" {
-                        0.42
-                    } else {
-                        1.0
-                    };
-                    ht = base * (irng.normal(0.0, 0.20)).exp() * res_scale * exp_attenuation;
-                    pk = pk.with_intensity(ht, Some(ht * 5.8));
+                    let ph = h_val + rng.normal(0.0, cfg.noise_h);
+                    let pn = n_val + rng.normal(0.0, cfg.noise_n);
+                    let pc = c_val + rng.normal(0.0, z_noise);
+                    let mut pk = Peak::triple(exp.clone(), ph, pn, pc, sign);
+                    let mut ht = 90.0;
+                    if cfg.include_intensities {
+                        // Intraresidue (i) 1J transfer is ~2.2x stronger than sequential (i-1) 2J transfer
+                        let base = if !has_both {
+                            90.0
+                        } else if off == 0 {
+                            100.0
+                        } else {
+                            44.0
+                        };
+                        let exp_attenuation = if cfg.exchange_sigma > 0.0 && exp == "HNCACO" {
+                            0.42
+                        } else {
+                            1.0
+                        };
+                        ht = base * (irng.normal(0.0, 0.20)).exp() * res_scale * exp_attenuation;
+                        pk = pk.with_intensity(ht, Some(ht * 5.8));
+                    }
+                    parent_3d_peaks.push((exp.clone(), ph, pn, pc, sign, ht));
+                    peaks.push(pk);
                 }
-                parent_3d_peaks.push((exp.clone(), ph, pn, pc, sign, ht));
-                peaks.push(pk);
             }
         }
     }
@@ -1009,15 +1048,37 @@ pub fn render_hsqc_2d(peaks: &[Peak], cfg: &SpectrumRenderConfig) -> Spectrum2D 
     }
 }
 
-/// Render a synthetic 3D triple-resonance spectrum (`HNCACB`, `HNCA`, `HNCO`, etc.) from peaks.
+/// Render a synthetic 3D triple-resonance spectrum (`HNCACB`, `HNCA`, `HNCO`, `HNCAHA`, `HBHACONH`, etc.) from peaks.
 pub fn render_triple_3d(exp: &str, peaks: &[Peak], cfg: &SpectrumRenderConfig) -> Spectrum3D {
-    let is_co = exp == "HNCO" || exp == "HNCACO";
-    let (c_high, c_low) = if is_co {
-        (cfg.c_co_high_ppm, cfg.c_co_low_ppm)
-    } else if exp == "HNCACB" || exp == "CBCACONH" {
-        (cfg.c_aliph_high_ppm, cfg.c_aliph_low_ppm)
+    let exp_norm = exp.trim().to_ascii_uppercase().replace(['(', ')', '-'], "");
+    let is_co = exp_norm == "HNCO" || exp_norm == "HNCACO";
+    let is_h_ind = exp_norm == "HNCAHA" || exp_norm == "HBHACONH";
+    let (z_high, z_low, z_label, z_sf, z_lw) = if is_co {
+        (
+            cfg.c_co_high_ppm,
+            cfg.c_co_low_ppm,
+            "13C",
+            cfg.sf_c_mhz,
+            cfg.lw_c_co_ppm,
+        )
+    } else if is_h_ind {
+        (6.8, -0.4, "1H", cfg.sf_h_mhz, cfg.lw_h_ppm * 1.4)
+    } else if exp_norm == "HNCACB" || exp_norm == "CBCACONH" {
+        (
+            cfg.c_aliph_high_ppm,
+            cfg.c_aliph_low_ppm,
+            "13C",
+            cfg.sf_c_mhz,
+            cfg.lw_c_ppm,
+        )
     } else {
-        (cfg.c_ca_high_ppm, cfg.c_ca_low_ppm)
+        (
+            cfg.c_ca_high_ppm,
+            cfg.c_ca_low_ppm,
+            "13C",
+            cfg.sf_c_mhz,
+            cfg.lw_c_ppm,
+        )
     };
 
     if !cfg.has_realistic_artifacts() {
@@ -1025,7 +1086,7 @@ pub fn render_triple_3d(exp: &str, peaks: &[Peak], cfg: &SpectrumRenderConfig) -
             AxisPpm::from_bounds("1H", cfg.nx_h, cfg.h_high_ppm, cfg.h_low_ppm, cfg.sf_h_mhz);
         let axis_y =
             AxisPpm::from_bounds("15N", cfg.ny_n, cfg.n_high_ppm, cfg.n_low_ppm, cfg.sf_n_mhz);
-        let axis_z = AxisPpm::from_bounds("13C", cfg.nz_c, c_high, c_low, cfg.sf_c_mhz);
+        let axis_z = AxisPpm::from_bounds(z_label, cfg.nz_c, z_high, z_low, z_sf);
         let mut rng = Rng::new(cfg.seed.wrapping_add(1337));
 
         let mut data = vec![0.0f32; cfg.nz_c * cfg.ny_n * cfg.nx_h];
@@ -1037,10 +1098,10 @@ pub fn render_triple_3d(exp: &str, peaks: &[Peak], cfg: &SpectrumRenderConfig) -
 
         let rad_x = ((3.0 * cfg.lw_h_ppm / axis_x.step_ppm.abs()).ceil() as isize).max(2);
         let rad_y = ((3.0 * cfg.lw_n_ppm / axis_y.step_ppm.abs()).ceil() as isize).max(2);
-        let rad_z = ((3.0 * cfg.lw_c_ppm / axis_z.step_ppm.abs()).ceil() as isize).max(2);
+        let rad_z = ((3.0 * z_lw / axis_z.step_ppm.abs()).ceil() as isize).max(2);
 
         for p in peaks.iter().filter(|p| p.exp == exp) {
-            let Some(c_ppm) = p.c else { continue };
+            let Some(c_ppm) = p.c.or(p.h2) else { continue };
             let cx = axis_x.ppm_to_index(p.h).round() as isize;
             let cy = axis_y.ppm_to_index(p.n).round() as isize;
             let cz = axis_z.ppm_to_index(c_ppm).round() as isize;
@@ -1064,7 +1125,7 @@ pub fn render_triple_3d(exp: &str, peaks: &[Peak], cfg: &SpectrumRenderConfig) -
 
             for iz in z0..=z1 {
                 let pz = axis_z.index_to_ppm(iz as f64);
-                let wz = lineshape_1d(pz - c_ppm, cfg.lw_c_ppm, cfg.gaussian_mix);
+                let wz = lineshape_1d(pz - c_ppm, z_lw, cfg.gaussian_mix);
                 for iy in y0..=y1 {
                     let py = axis_y.index_to_ppm(iy as f64);
                     let wy = lineshape_1d(py - p.n, cfg.lw_n_ppm, cfg.gaussian_mix);
@@ -1089,13 +1150,13 @@ pub fn render_triple_3d(exp: &str, peaks: &[Peak], cfg: &SpectrumRenderConfig) -
 
     let axis_x = AxisPpm::from_bounds("1H", cfg.nx_h, cfg.h_high_ppm, cfg.h_low_ppm, cfg.sf_h_mhz);
     let axis_y = AxisPpm::from_bounds("15N", cfg.ny_n, cfg.n_high_ppm, cfg.n_low_ppm, cfg.sf_n_mhz);
-    let axis_z = AxisPpm::from_bounds("13C", cfg.nz_c, c_high, c_low, cfg.sf_c_mhz);
+    let axis_z = AxisPpm::from_bounds(z_label, cfg.nz_c, z_high, z_low, z_sf);
     let mut rng = Rng::new(cfg.seed.wrapping_add(1337));
     let mut data = vec![0.0f32; cfg.nz_c * cfg.ny_n * cfg.nx_h];
 
-    let lw_c = if is_co { cfg.lw_c_co_ppm } else { cfg.lw_c_ppm };
+    let lw_c = z_lw;
     let sw_n = (cfg.n_high_ppm - cfg.n_low_ppm).abs();
-    let sw_c = (c_high - c_low).abs();
+    let sw_c = (z_high - z_low).abs();
     let delta_acq_n = indirect_delta_acq_ppm(sw_n, cfg.ny_n, cfg.td_n_indirect);
     let delta_acq_c = indirect_delta_acq_ppm(sw_c, cfg.nz_c, cfg.td_c_indirect);
 
@@ -1120,9 +1181,9 @@ pub fn render_triple_3d(exp: &str, peaks: &[Peak], cfg: &SpectrumRenderConfig) -
     let mut wy_buf = Vec::new();
     let mut wz_buf = Vec::new();
 
-    // 1. Render 3D peaks with separable finite-TD apodized sinc ripples along indirect 15N & 13C
+    // 1. Render 3D peaks with separable finite-TD apodized sinc ripples along indirect 15N & Z
     for p in peaks.iter().filter(|p| p.exp == exp) {
-        let Some(c_ppm) = p.c else { continue };
+        let Some(c_ppm) = p.c.or(p.h2) else { continue };
         let cx = axis_x.ppm_to_index(p.h).round() as isize;
         let cy = axis_y.ppm_to_index(p.n).round() as isize;
         let cz = axis_z.ppm_to_index(c_ppm).round() as isize;
@@ -1282,8 +1343,9 @@ pub fn render_triple_3d(exp: &str, peaks: &[Peak], cfg: &SpectrumRenderConfig) -
         if up_lo < up_hi {
             let n_lo = cfg.n_low_ppm.min(cfg.n_high_ppm) + 2.0;
             let n_hi = cfg.n_low_ppm.max(cfg.n_high_ppm) - 2.0;
-            let c_min = c_low.min(c_high) + 1.0;
-            let c_max = c_low.max(c_high) - 1.0;
+            let z_pad = if is_h_ind { 0.3 } else { 1.0 };
+            let c_min = z_low.min(z_high) + z_pad;
+            let c_max = z_low.max(z_high) - z_pad;
             for _ in 0..8 {
                 let bh = rng.uniform(up_lo, up_hi);
                 let bn = rng.uniform(n_lo, n_hi);

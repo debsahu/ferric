@@ -34,9 +34,10 @@ use crate::dihedrals::{align_by_res_names, periodic_angle_diff_deg, random_coil_
 use crate::noesy::{compute_chain_torsions, parse_pdb_first_model, PdbChain};
 use crate::peaks::Peak;
 use crate::priors::{
-    covalent_atom_offset, delta_covalent, estimate_reference_offsets_detailed,
-    expected_covalent_atom_offset, logpdf, one_to_three, sync_detailed_reference_offsets,
-    DetailedReferenceOffsets, OffsetFitStatus, Priors, ShiftOffsets, STANDARD_RESIDUES,
+    covalent_atom_offset, delta_covalent_with_seq_ids,
+    estimate_reference_offsets_detailed_with_seq_ids, expected_covalent_atom_offset, logpdf,
+    one_to_three, sync_detailed_reference_offsets, DetailedReferenceOffsets, OffsetFitStatus,
+    Priors, ShiftOffsets, STANDARD_RESIDUES,
 };
 use crate::qc::{
     apply_dataset_qc_to_assignments, apply_evo_graph_calibration_map, evaluate_dataset_qc,
@@ -44,10 +45,13 @@ use crate::qc::{
 };
 use crate::rng::Rng;
 use crate::solver::{
-    candidate_llr_shifted, consensus_from_runs, pair_matrix, resolve_locked_assignments,
-    AssignResult, Matrix2D, ScoreConfig, FORBID,
+    candidate_llr_ha_hb, candidate_llr_shifted, consensus_from_runs, pair_matrix,
+    resolve_locked_assignments, AssignResult, Matrix2D, ScoreConfig, FORBID,
 };
-use crate::spinsystems::{populate_root_heights, SpinSystem, Tolerances};
+use crate::spinsystems::{
+    classify_unmatched_hbhaconh_atom, populate_root_heights, triple_indirect_ppm, SpinSystem,
+    Tolerances,
+};
 
 /// Estimated uniform chemical-shift reference offsets `(obs_ppm - dss_prior_ppm)` per backbone nucleus.
 ///
@@ -160,6 +164,7 @@ impl Default for EvoGraphConfig<'_> {
                 match_ca: 0.25,
                 match_cb: 0.35,
                 match_c: 0.25,
+                match_ha: 0.05,
             },
             max_cands: 3,
             score_cfg: ScoreConfig::default(),
@@ -282,6 +287,13 @@ struct SequenceStoichiometry {
 }
 
 fn compute_stoichiometry(seq: &[String]) -> SequenceStoichiometry {
+    compute_stoichiometry_with_seq_ids(seq, None)
+}
+
+fn compute_stoichiometry_with_seq_ids(
+    seq: &[String],
+    seq_ids: Option<&[i32]>,
+) -> SequenceStoichiometry {
     if seq.is_empty() {
         return SequenceStoichiometry {
             n_amide: 64,
@@ -299,7 +311,7 @@ fn compute_stoichiometry(seq: &[String]) -> SequenceStoichiometry {
             if seq[k] != "GLY" {
                 n_non_gly_intra += 1;
             }
-            if seq[k - 1] != "GLY" {
+            if !crate::sequence::is_adjacent_pair(seq_ids, k - 1) || seq[k - 1] != "GLY" {
                 n_non_gly_prev += 1;
             }
         }
@@ -324,6 +336,8 @@ fn expected_signed_peaks(exp: &str, sign: i32, st: &SequenceStoichiometry) -> us
         "HNCA" => 2 * st.n_amide,
         "HNCOCA" => st.n_amide,
         "CBCACONH" => st.n_amide + st.n_non_gly_prev,
+        "HNCAHA" => 2 * st.n_amide,
+        "HBHACONH" => st.n_amide + st.n_non_gly_prev,
         "HNCACB" => {
             if sign >= 0 {
                 2 * st.n_amide
@@ -365,6 +379,7 @@ fn per_strip_cap(exp: &str) -> usize {
     match exp {
         "HNCO" | "HNCOCA" => 2,
         "HNCA" | "HNCACO" | "CBCACONH" | "HNCACB" => 4,
+        "HNCAHA" | "HBHACONH" => 6,
         _ => 4,
     }
 }
@@ -378,6 +393,8 @@ fn canonical_exp_key(exp: &str, sign: i32) -> (&'static str, i32) {
         "CBCACONH" => ("CBCACONH", 1),
         "HNCO" => ("HNCO", 1),
         "HNCACO" => ("HNCACO", 1),
+        "HNCAHA" => ("HNCAHA", 1),
+        "HBHACONH" => ("HBHACONH", 1),
         "HNCACB" => {
             if sign >= 0 {
                 ("HNCACB", 1)
@@ -398,6 +415,8 @@ fn exp_channel_label(exp: &str, sign: i32) -> &'static str {
         ("CBCACONH", _) => "CBCACONH",
         ("HNCO", _) => "HNCO",
         ("HNCACO", _) => "HNCACO",
+        ("HNCAHA", _) => "HNCAHA",
+        ("HBHACONH", _) => "HBHACONH",
         ("HNCACB", true) => "HNCACB(+)",
         ("HNCACB", false) => "HNCACB(-)",
         _ => "OTHER",
@@ -424,7 +443,7 @@ fn filter_peaks_with_report(
     report: &mut EvoGraphReport,
 ) -> Vec<Peak> {
     let norm_seq = normalize_sequence(sequence);
-    let st = compute_stoichiometry(&norm_seq);
+    let st = compute_stoichiometry_with_seq_ids(&norm_seq, cfg.score_cfg.seq_ids.as_deref());
 
     report.raw_peak_count = peaks.len();
     report.raw_hsqc_count = peaks.iter().filter(|p| p.exp == "HSQC").count();
@@ -473,13 +492,14 @@ fn filter_peaks_with_report(
             other_peaks.push(p.clone());
             continue;
         }
-        let Some(c) = p.c else {
+        let Some(c) = triple_indirect_ppm(p) else {
             continue;
         };
         let in_window = match ekey {
             "HNCO" | "HNCACO" => c >= cfg.co_window.0 && c <= cfg.co_window.1,
             "HNCA" | "HNCOCA" => c >= 35.0_f64.max(cfg.ca_cb_window.0) && c <= cfg.ca_cb_window.1,
             "CBCACONH" => c >= cfg.ca_cb_window.0 && c <= cfg.ca_cb_window.1,
+            "HNCAHA" | "HBHACONH" => (-0.5..=6.8).contains(&c),
             "HNCACB" => {
                 if sgn > 0 {
                     // Positive HNCACB phase encodes CA only; values < 35 ppm are sinc sidelobes of negative CB.
@@ -663,11 +683,15 @@ fn filter_peaks_with_report(
             hb.total_cmp(&ha)
         });
         let single_peak_strip = matches!(ekey, "HNCO" | "HNCOCA");
-        let sinc_dc = if matches!(ekey, "HNCO" | "HNCACO") {
+        let is_h_ind = matches!(ekey, "HNCAHA" | "HBHACONH");
+        let sinc_dc = if is_h_ind {
+            0.08
+        } else if matches!(ekey, "HNCO" | "HNCACO") {
             0.55
         } else {
             0.60
         };
+        let dc_plane_tol = if is_h_ind { 0.04 } else { 0.18 };
         let min_norm = if ekey == "HNCACO" && p_floor > 0.0 {
             0.09
         } else {
@@ -681,11 +705,11 @@ fn filter_peaks_with_report(
             if norm_hq < min_norm || (p_floor > 0.0 && hq < 1.35 * p_floor) {
                 continue;
             }
-            let cq = q.c.unwrap_or(0.0);
+            let cq = triple_indirect_ppm(&q).unwrap_or(0.0);
             let mut is_artifact = false;
             for p in &kept {
                 let hp = p.height.map(f64::abs).unwrap_or(0.0);
-                let cp = p.c.unwrap_or(0.0);
+                let cp = triple_indirect_ppm(p).unwrap_or(0.0);
                 let dh = (q.h - p.h).abs();
                 let dn = (q.n - p.n).abs();
                 let dc = (cq - cp).abs();
@@ -703,14 +727,14 @@ fn filter_peaks_with_report(
                     }
                 }
 
-                // Indirect F2 (15N) truncation sinc ripple at identical (1H, 13C)
-                if dh <= 0.025 && dc <= 0.18 && dn <= 2.00 && hq < 0.12 * hp {
+                // Indirect F2 (15N) truncation sinc ripple at identical (1H, Z)
+                if dh <= 0.025 && dc <= dc_plane_tol && dn <= 2.00 && hq < 0.12 * hp {
                     is_artifact = true;
                     break;
                 }
 
-                // Direct/indirect F3 (1H) ripple at identical (15N, 13C)
-                if dn <= 0.22 && dc <= 0.18 && dh <= 0.20 && hq < 0.10 * hp {
+                // Direct/indirect F3 (1H) ripple at identical (15N, Z)
+                if dn <= 0.22 && dc <= dc_plane_tol && dh <= 0.20 && hq < 0.10 * hp {
                     is_artifact = true;
                     break;
                 }
@@ -724,6 +748,10 @@ fn filter_peaks_with_report(
 
     // 5. Evaluate 3D corroboration per HSQC root candidate
     let has_any_3d = cleaned_3d.values().any(|v| !v.is_empty());
+    let has_ca_3d_chan = cleaned_3d.get(&("HNCA", 1)).is_some_and(|v| !v.is_empty())
+        || cleaned_3d
+            .get(&("HNCACB", 1))
+            .is_some_and(|v| !v.is_empty());
     let has_i_minus_1_ca = cleaned_3d
         .get(&("CBCACONH", 1))
         .is_some_and(|v| !v.is_empty())
@@ -748,6 +776,7 @@ fn filter_peaks_with_report(
         let mut strong_carbons: Vec<(f64, &'static str)> = Vec::new();
         let mut im1_ca_vals: Vec<f64> = Vec::new();
         let mut both_ca_vals: Vec<(f64, f64)> = Vec::new();
+        let mut has_ha_band = false;
 
         for (&(ekey, sgn), list) in &cleaned_3d {
             let iref = *ref_height_3d.get(&(ekey, sgn)).unwrap_or(&1.0);
@@ -763,9 +792,12 @@ fn filter_peaks_with_report(
                     if nh > *entry {
                         *entry = nh;
                     }
-                    if let Some(c) = p.c {
+                    if let Some(c) = triple_indirect_ppm(p) {
                         if nh >= 0.12 {
                             strong_carbons.push((c, ekey));
+                        }
+                        if ekey == "HNCAHA" && (2.8..=6.2).contains(&c) {
+                            has_ha_band = true;
                         }
                         if (ekey == "CBCACONH" || ekey == "HNCOCA") && (37.0..=74.0).contains(&c) {
                             im1_ca_vals.push(c);
@@ -782,7 +814,7 @@ fn filter_peaks_with_report(
         }
 
         let has_intra_ca = if both_ca_vals.is_empty() {
-            false
+            !has_ca_3d_chan && has_ha_band
         } else if !has_i_minus_1_ca {
             both_ca_vals.iter().any(|&(_, nh)| nh >= 0.10)
         } else {
@@ -823,10 +855,15 @@ fn filter_peaks_with_report(
             .strong_carbons
             .iter()
             .filter(|&&(cq, eq)| {
+                let sep = if matches!(eq, "HNCAHA" | "HBHACONH") {
+                    0.05
+                } else {
+                    0.30
+                };
                 !p_sum
                     .strong_carbons
                     .iter()
-                    .any(|&(cp, ep)| eq == ep && (cq - cp).abs() <= 0.30)
+                    .any(|&(cp, ep)| eq == ep && (cq - cp).abs() <= sep)
             })
             .count();
         distinct_c >= 1 && (q_sum.distinct_exps >= 2 || q_sum.sum_best_norm_h >= 0.65)
@@ -1142,6 +1179,8 @@ pub fn build_stoichiometric_spin_systems(
             ("HNCACO", 1),
             ("HNCACB", 1),
             ("HNCACB", -1),
+            ("HNCAHA", 1),
+            ("HBHACONH", 1),
         ] {
             let mut hs: Vec<f64> = peaks
                 .iter()
@@ -1161,12 +1200,12 @@ pub fn build_stoichiometric_spin_systems(
 
     let mut attached: Vec<Vec<&Peak>> = vec![Vec::new(); roots.len()];
     for p in peaks {
-        if p.exp == "HSQC" || p.c.is_none() {
+        if p.exp == "HSQC" || triple_indirect_ppm(p).is_none() {
             continue;
         }
         if !matches!(
             p.exp.as_str(),
-            "HNCA" | "HNCOCA" | "HNCACB" | "CBCACONH" | "HNCO" | "HNCACO"
+            "HNCA" | "HNCOCA" | "HNCACB" | "CBCACONH" | "HNCO" | "HNCACO" | "HNCAHA" | "HBHACONH"
         ) {
             continue;
         }
@@ -1216,6 +1255,8 @@ fn resolve_stoichiometric_root(
             ("HNCACO", 1),
             ("HNCACB", 1),
             ("HNCACB", -1),
+            ("HNCAHA", 1),
+            ("HBHACONH", 1),
         ] {
             let mut group: Vec<(&Peak, f64)> = plist
                 .iter()
@@ -1405,6 +1446,71 @@ fn resolve_stoichiometric_root(
     entries.extend(cbcaconh_entries);
     entries.extend(hncacb);
 
+    // HN(CA)HA and HBHA(CO)NH (`HA`, `HB` proton indirect axis)
+    let mut hncaha_entries: Vec<StoichEntry> = capped_peaks
+        .iter()
+        .filter(|p| p.exp == "HNCAHA")
+        .filter_map(|p| {
+            triple_indirect_ppm(p).map(|v| StoichEntry {
+                exp: "HNCAHA",
+                atom: Some("HA"),
+                offset: None,
+                val: v,
+                hn_dist: hn_dist(p),
+                norm_height: norm_h(p),
+                both_offsets: true,
+            })
+        })
+        .collect();
+    let hbha_peaks: Vec<(&Peak, f64)> = capped_peaks
+        .iter()
+        .filter(|p| p.exp == "HBHACONH")
+        .filter_map(|p| Some((*p, triple_indirect_ppm(p)?)))
+        .collect();
+    if !hbha_peaks.is_empty() {
+        let all_hbha_vals: Vec<f64> = hbha_peaks.iter().map(|&(_, v)| v).collect();
+        let mut hncaha_matches: Vec<Option<usize>> = Vec::with_capacity(hbha_peaks.len());
+        let mut matched_count = 0usize;
+        for &(_, v) in &hbha_peaks {
+            let mut best_idx: Option<usize> = None;
+            let mut best_d = f64::INFINITY;
+            for (idx, e) in hncaha_entries.iter().enumerate() {
+                let d = (e.val - v).abs();
+                if d <= tol.match_ha && d < best_d {
+                    best_d = d;
+                    best_idx = Some(idx);
+                }
+            }
+            if best_idx.is_some() {
+                matched_count += 1;
+            }
+            hncaha_matches.push(best_idx);
+        }
+        for (&(p, v), m_idx) in hbha_peaks.iter().zip(hncaha_matches) {
+            let atom = if let Some(idx) = m_idx {
+                hncaha_entries[idx].offset = Some(-1);
+                for e in &mut hncaha_entries {
+                    if (e.val - v).abs() <= tol.match_ha {
+                        e.offset = Some(-1);
+                    }
+                }
+                "HA"
+            } else {
+                classify_unmatched_hbhaconh_atom(v, &all_hbha_vals, matched_count)
+            };
+            entries.push(StoichEntry {
+                exp: "HBHACONH",
+                atom: Some(atom),
+                offset: Some(-1),
+                val: v,
+                hn_dist: hn_dist(p),
+                norm_height: norm_h(p),
+                both_offsets: false,
+            });
+        }
+    }
+    entries.extend(hncaha_entries);
+
     // Resolve offsets of "i and i-1" peaks against i-1 references
     for i in 0..entries.len() {
         if let (Some(atom), None) = (entries[i].atom, entries[i].offset) {
@@ -1442,7 +1548,20 @@ fn resolve_stoichiometric_root(
     }
 
     // Intensity-ratio 1J vs 2J i / i-1 disambiguation when no i-1 reference exists for `atom`
-    for atom in ["CA", "CB", "C"] {
+    let has_ha_hb_entries = entries
+        .iter()
+        .any(|e| e.atom == Some("HA") || e.atom == Some("HB"));
+    let disambig_atoms: &[&str] = if has_ha_hb_entries {
+        &["CA", "CB", "C", "HA"]
+    } else {
+        &["CA", "CB", "C"]
+    };
+    let disambig_exps: &[&str] = if has_ha_hb_entries {
+        &["HNCA", "HNCACB", "HNCACO", "HNCAHA"]
+    } else {
+        &["HNCA", "HNCACB", "HNCACO"]
+    };
+    for &atom in disambig_atoms {
         let m = tol.carbon_tol(atom);
         let any_im1 = entries
             .iter()
@@ -1450,7 +1569,7 @@ fn resolve_stoichiometric_root(
         if any_im1 {
             continue;
         }
-        for &ename in &["HNCA", "HNCACB", "HNCACO"] {
+        for &ename in disambig_exps {
             let idxs: Vec<usize> = entries
                 .iter()
                 .enumerate()
@@ -1500,7 +1619,12 @@ fn resolve_stoichiometric_root(
     }
 
     let mut ss = SpinSystem::new(root.h, root.n);
-    for atom in ["CA", "CB", "C"] {
+    let build_atoms: &[&str] = if has_ha_hb_entries {
+        &["CA", "CB", "C", "HA", "HB"]
+    } else {
+        &["CA", "CB", "C"]
+    };
+    for &atom in build_atoms {
         let m = tol.carbon_tol(atom);
         for off in [0, -1] {
             let pts: Vec<StoichClusterPoint> = entries
@@ -1566,7 +1690,12 @@ fn resolve_stoichiometric_root(
 // Component 2: Two-Pass Reference-Offset Estimation (Mixture -> Anchor)
 // ============================================================================
 
-fn sequence_atom_weights(seq: &[String], priors: &Priors, atom: &str) -> Vec<(f64, f64, f64)> {
+fn sequence_atom_weights_with_seq_ids(
+    seq: &[String],
+    seq_ids: Option<&[i32]>,
+    priors: &Priors,
+    atom: &str,
+) -> Vec<(f64, f64, f64)> {
     let mut counts: BTreeMap<&str, (usize, f64)> = BTreeMap::new();
     if seq.is_empty() {
         for &(res, _) in &STANDARD_RESIDUES {
@@ -1582,7 +1711,10 @@ fn sequence_atom_weights(seq: &[String], priors: &Priors, atom: &str) -> Vec<(f6
             }
             for &(std_r, _) in &STANDARD_RESIDUES {
                 if r == std_r && priors.has(std_r, atom) {
-                    let d_cov = expected_covalent_atom_offset(delta_covalent(seq, idx), atom);
+                    let d_cov = expected_covalent_atom_offset(
+                        delta_covalent_with_seq_ids(seq, seq_ids, idx),
+                        atom,
+                    );
                     let entry = counts.entry(std_r).or_insert((0, 0.0));
                     entry.0 += 1;
                     entry.1 += d_cov;
@@ -1676,6 +1808,16 @@ pub fn estimate_mixture_reference_offsets(
     sequence: &[String],
     priors: &Priors,
 ) -> ReferenceOffsets {
+    estimate_mixture_reference_offsets_with_seq_ids(systems, sequence, None, priors)
+}
+
+/// Gap-aware variant of [`estimate_mixture_reference_offsets`].
+pub fn estimate_mixture_reference_offsets_with_seq_ids(
+    systems: &[SpinSystem],
+    sequence: &[String],
+    seq_ids: Option<&[i32]>,
+    priors: &Priors,
+) -> ReferenceOffsets {
     let norm_seq = normalize_sequence(sequence);
     if systems.len() < 6 {
         return ReferenceOffsets::default();
@@ -1714,15 +1856,16 @@ pub fn estimate_mixture_reference_offsets(
         .map(|s| s.n)
         .collect();
 
-    let comp_ca = sequence_atom_weights(&norm_seq, priors, "CA");
-    let comp_cb = sequence_atom_weights(&norm_seq, priors, "CB");
-    let comp_c = sequence_atom_weights(&norm_seq, priors, "C");
-    let comp_h = sequence_atom_weights(&norm_seq, priors, "H");
-    let comp_n = sequence_atom_weights(&norm_seq, priors, "N");
+    let comp_ca = sequence_atom_weights_with_seq_ids(&norm_seq, seq_ids, priors, "CA");
+    let comp_cb = sequence_atom_weights_with_seq_ids(&norm_seq, seq_ids, priors, "CB");
+    let comp_c = sequence_atom_weights_with_seq_ids(&norm_seq, seq_ids, priors, "C");
+    let comp_h = sequence_atom_weights_with_seq_ids(&norm_seq, seq_ids, priors, "H");
+    let comp_n = sequence_atom_weights_with_seq_ids(&norm_seq, seq_ids, priors, "N");
 
     // Step A: Check whether the unified joint prior estimator detected a genuine two-channel
     // divergent carrier/folding break (both CA and CB Fitted and differing beyond the Huber barrier).
-    let base_joint = estimate_reference_offsets_detailed(systems, &norm_seq, priors);
+    let base_joint =
+        estimate_reference_offsets_detailed_with_seq_ids(systems, &norm_seq, seq_ids, priors);
     let divergent_aliph = base_joint.ca.status == OffsetFitStatus::Fitted
         && base_joint.cb.status == OffsetFitStatus::Fitted
         && (base_joint.ca.applied_ppm - base_joint.cb.applied_ppm).abs()
@@ -1839,9 +1982,10 @@ pub fn refine_anchor_reference_offsets(
     min_consensus: f64,
     init_offsets: ReferenceOffsets,
 ) -> (ReferenceOffsets, usize) {
-    refine_anchor_reference_offsets_with_torsions(
+    refine_anchor_reference_offsets_with_torsions_and_seq_ids(
         systems,
         sequence,
+        None,
         priors,
         pass1,
         min_consensus,
@@ -1850,9 +1994,11 @@ pub fn refine_anchor_reference_offsets(
     )
 }
 
-fn refine_anchor_reference_offsets_with_torsions(
+#[allow(clippy::too_many_arguments)]
+fn refine_anchor_reference_offsets_with_torsions_and_seq_ids(
     systems: &[SpinSystem],
     sequence: &[String],
+    seq_ids: Option<&[i32]>,
     priors: &Priors,
     pass1: &AssignResult,
     min_consensus: f64,
@@ -1880,9 +2026,18 @@ fn refine_anchor_reference_offsets_with_torsions(
         n_anchors += 1;
         let ss = &systems[s];
         let rname = &norm_seq[k];
-        let prev_name = &norm_seq[k - 1];
-        let cov_k = delta_covalent(&norm_seq, k);
-        let cov_km1 = delta_covalent(&norm_seq, k - 1);
+        let has_prev = crate::sequence::is_adjacent_pair(seq_ids, k - 1);
+        let prev_name = if has_prev {
+            norm_seq[k - 1].as_str()
+        } else {
+            "UNK"
+        };
+        let cov_k = delta_covalent_with_seq_ids(&norm_seq, seq_ids, k);
+        let cov_km1 = if has_prev {
+            delta_covalent_with_seq_ids(&norm_seq, seq_ids, k - 1)
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
         let (phi_k, psi_k) = structure_torsions
             .and_then(|t| t.get(k).copied())
             .unwrap_or((None, None));
@@ -1966,31 +2121,69 @@ fn refine_anchor_reference_offsets_with_torsions(
                 }
             }
         }
-        if let Some(cands) = ss.cands.get(&("C".to_string(), -1)) {
-            let obs: Vec<(f64, usize)> = cands.iter().copied().filter(|c| c.1 > 0).collect();
-            if !obs.is_empty() {
-                if let Some((mu_c, _)) = priors.get(prev_name, "C") {
-                    let (_, idx) = if has_tors {
-                        conditioned_candidate_llr(
-                            &init_priors,
-                            prev_name,
-                            "C",
-                            &obs,
-                            0.7,
-                            (phi_km1, psi_km1),
-                            cov_km1.3,
-                        )
-                    } else {
-                        candidate_llr_shifted(&init_priors, prev_name, "C", &obs, 0.7, cov_km1.3)
-                    };
-                    let d_tors = if has_tors {
-                        torsion_shift_adjustment(prev_name, "C", phi_km1, psi_km1).0
-                    } else {
-                        0.0
-                    };
-                    res_c.push(
-                        obs[idx].0 - (mu_c + expected_covalent_atom_offset(cov_km1, "C") + d_tors),
-                    );
+        if has_prev {
+            if let Some(cands) = ss.cands.get(&("C".to_string(), -1)) {
+                let obs: Vec<(f64, usize)> = cands.iter().copied().filter(|c| c.1 > 0).collect();
+                if !obs.is_empty() {
+                    if let Some((mu_c, _)) = priors.get(prev_name, "C") {
+                        let (_, idx) = if has_tors {
+                            conditioned_candidate_llr(
+                                &init_priors,
+                                prev_name,
+                                "C",
+                                &obs,
+                                0.7,
+                                (phi_km1, psi_km1),
+                                cov_km1.3,
+                            )
+                        } else {
+                            candidate_llr_shifted(
+                                &init_priors,
+                                prev_name,
+                                "C",
+                                &obs,
+                                0.7,
+                                cov_km1.3,
+                            )
+                        };
+                        let d_tors = if has_tors {
+                            torsion_shift_adjustment(prev_name, "C", phi_km1, psi_km1).0
+                        } else {
+                            0.0
+                        };
+                        res_c.push(
+                            obs[idx].0
+                                - (mu_c + expected_covalent_atom_offset(cov_km1, "C") + d_tors),
+                        );
+                    }
+                }
+            } else if let Some(cands) = ss.cands.get(&("C".to_string(), 0)) {
+                let obs: Vec<(f64, usize)> = cands.iter().copied().filter(|c| c.1 > 0).collect();
+                if !obs.is_empty() {
+                    if let Some((mu_c, _)) = priors.get(rname, "C") {
+                        let (_, idx) = if has_tors {
+                            conditioned_candidate_llr(
+                                &init_priors,
+                                rname,
+                                "C",
+                                &obs,
+                                0.7,
+                                (phi_k, psi_k),
+                                cov_k.3,
+                            )
+                        } else {
+                            candidate_llr_shifted(&init_priors, rname, "C", &obs, 0.7, cov_k.3)
+                        };
+                        let d_tors = if has_tors {
+                            torsion_shift_adjustment(rname, "C", phi_k, psi_k).0
+                        } else {
+                            0.0
+                        };
+                        res_c.push(
+                            obs[idx].0
+                                - (mu_c + expected_covalent_atom_offset(cov_k, "C") + d_tors),
+                        );
+                    }
                 }
             }
         } else if let Some(cands) = ss.cands.get(&("C".to_string(), 0)) {
@@ -2106,16 +2299,34 @@ pub fn torsions_from_pdb_chain(
     chain: &PdbChain,
     sequence: &[String],
 ) -> Vec<(Option<f64>, Option<f64>)> {
+    torsions_from_pdb_chain_with_seq_ids(chain, sequence, None)
+}
+
+/// Extract `(Option<phi_deg>, Option<psi_deg>)` torsions aligned to `sequence` with optional
+/// custom `seq_ids`.
+pub fn torsions_from_pdb_chain_with_seq_ids(
+    chain: &PdbChain,
+    sequence: &[String],
+    seq_ids: Option<&[i32]>,
+) -> Vec<(Option<f64>, Option<f64>)> {
     let norm_seq = normalize_sequence(sequence);
     let mut out = vec![(None, None); norm_seq.len()];
     if norm_seq.is_empty() || chain.residues.is_empty() {
         return out;
     }
     let exp_torsions = compute_chain_torsions(chain);
+    let has_ids = seq_ids.is_some_and(|ids| ids.len() == norm_seq.len());
     let seq_keys: Vec<(i32, &str)> = norm_seq
         .iter()
         .enumerate()
-        .map(|(i, r)| ((i + 1) as i32, r.as_str()))
+        .map(|(i, r)| {
+            let sid = if has_ids {
+                seq_ids.unwrap()[i]
+            } else {
+                (i + 1) as i32
+            };
+            (sid, r.as_str())
+        })
         .collect();
     let exp_keys: Vec<(i32, &str)> = exp_torsions
         .iter()
@@ -2134,8 +2345,19 @@ pub fn torsions_from_pdb_path(
     path: impl AsRef<Path>,
     sequence: &[String],
 ) -> Result<Vec<ResidueTorsion>, String> {
+    torsions_from_pdb_path_with_seq_ids(path, sequence, None)
+}
+
+/// Gap/start-aware variant of [`torsions_from_pdb_path`] aligning torsions against explicit `seq_ids`.
+pub fn torsions_from_pdb_path_with_seq_ids(
+    path: impl AsRef<Path>,
+    sequence: &[String],
+    seq_ids: Option<&[i32]>,
+) -> Result<Vec<ResidueTorsion>, String> {
     let chain = parse_pdb_first_model(path)?;
-    Ok(torsions_from_pdb_chain(&chain, sequence))
+    Ok(torsions_from_pdb_chain_with_seq_ids(
+        &chain, sequence, seq_ids,
+    ))
 }
 
 /// Empirical `(phi, psi)` secondary-shift expectation `(delta_mu_ppm, sd_scale)` relative to BMRB
@@ -2494,14 +2716,20 @@ fn build_evo_unary_matrix(
     let assignable_slots = (1..k_len).filter(|&k| seq[k] != "PRO").count();
     let surplus_roots = s_len > assignable_slots;
 
+    let seq_ids_opt = cfg.score_cfg.seq_ids.as_deref();
     for k in 1..k_len {
         let res = &seq[k];
-        let prev = &seq[k - 1];
         if res == "PRO" {
             continue;
         }
-        let cov_k = delta_covalent(seq, k);
-        let cov_km1 = delta_covalent(seq, k - 1);
+        let has_prev = crate::sequence::is_adjacent_pair(seq_ids_opt, k - 1);
+        let prev = if has_prev { seq[k - 1].as_str() } else { "UNK" };
+        let cov_k = delta_covalent_with_seq_ids(seq, seq_ids_opt, k);
+        let cov_km1 = if has_prev {
+            delta_covalent_with_seq_ids(seq, seq_ids_opt, k - 1)
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
         let (phi_k, psi_k) = cfg
             .structure_torsions
             .and_then(|t| t.get(k).copied())
@@ -2553,6 +2781,9 @@ fn build_evo_unary_matrix(
             let mut sc = 0.0;
 
             for ((atom, off), raw_cands) in &ss.cands {
+                if *off != 0 && !has_prev {
+                    continue;
+                }
                 let cands: Vec<(f64, usize)> =
                     raw_cands.iter().copied().filter(|c| c.1 > 0).collect();
                 if cands.is_empty() {
@@ -2561,30 +2792,42 @@ fn build_evo_unary_matrix(
                 let (target_res, phi_t, psi_t, cov) = if *off == 0 {
                     (res.as_str(), phi_k, psi_k, cov_k)
                 } else {
-                    (prev.as_str(), phi_km1, psi_km1, cov_km1)
+                    (prev, phi_km1, psi_km1, cov_km1)
                 };
-                let d_cov = covalent_atom_offset(cov, atom);
-                if cfg.structure_torsions.is_some() {
-                    sc += conditioned_candidate_llr(
-                        shifted_priors,
+                if atom == "HA" || atom == "HB" {
+                    sc += candidate_llr_ha_hb(
+                        Priors::all_atoms_ref(),
                         target_res,
                         atom,
                         &cands,
                         cfg.score_cfg.support_bonus,
-                        (phi_t, psi_t),
-                        d_cov,
+                        applied_offsets.d_h,
                     )
                     .0;
                 } else {
-                    sc += candidate_llr_shifted(
-                        shifted_priors,
-                        target_res,
-                        atom,
-                        &cands,
-                        cfg.score_cfg.support_bonus,
-                        d_cov,
-                    )
-                    .0;
+                    let d_cov = covalent_atom_offset(cov, atom);
+                    if cfg.structure_torsions.is_some() {
+                        sc += conditioned_candidate_llr(
+                            shifted_priors,
+                            target_res,
+                            atom,
+                            &cands,
+                            cfg.score_cfg.support_bonus,
+                            (phi_t, psi_t),
+                            d_cov,
+                        )
+                        .0;
+                    } else {
+                        sc += candidate_llr_shifted(
+                            shifted_priors,
+                            target_res,
+                            atom,
+                            &cands,
+                            cfg.score_cfg.support_bonus,
+                            d_cov,
+                        )
+                        .0;
+                    }
                 }
             }
             if cfg.score_cfg.use_hn {
@@ -2636,7 +2879,7 @@ fn build_evo_unary_matrix(
         if lock_sc <= FORBID * 0.5 || !lock_sc.is_finite() {
             let ss = &systems[s_lock];
             let res = &seq[k_lock];
-            let cov_k = delta_covalent(seq, k_lock);
+            let cov_k = delta_covalent_with_seq_ids(seq, seq_ids_opt, k_lock);
             let mut sc = 0.0;
             if cfg.score_cfg.use_hn {
                 sc += shifted_priors.llr_shifted(res, "N", ss.n, cov_k.0)
@@ -2665,8 +2908,9 @@ fn calibrate_boltzmann_confidence(
     u: &Matrix2D,
     p: &Matrix2D,
     af_noe: Option<&AfNoesyPairwiseTable>,
+    seq_ids: Option<&[i32]>,
 ) {
-    calibrate_boltzmann_confidence_with_null_scale(res, u, p, af_noe, 1.0);
+    calibrate_boltzmann_confidence_with_null_scale(res, u, p, af_noe, seq_ids, 1.0);
 }
 
 fn calibrate_boltzmann_confidence_with_null_scale(
@@ -2674,6 +2918,7 @@ fn calibrate_boltzmann_confidence_with_null_scale(
     u: &Matrix2D,
     p: &Matrix2D,
     af_noe: Option<&AfNoesyPairwiseTable>,
+    seq_ids: Option<&[i32]>,
     null_scale: f64,
 ) {
     let s_len = u.rows;
@@ -2681,6 +2926,7 @@ fn calibrate_boltzmann_confidence_with_null_scale(
     if s_len == 0 || k_len == 0 {
         return;
     }
+    let edge_active = crate::sequence::sequential_edges(k_len, seq_ids);
     let mut at = vec![-1i32; k_len];
     for (s, &k) in res.position.iter().enumerate() {
         if k >= 0 && (k as usize) < k_len {
@@ -2690,10 +2936,10 @@ fn calibrate_boltzmann_confidence_with_null_scale(
 
     let site_energy = |spin: usize, slot: usize, cur_at: &[i32]| -> f64 {
         let mut sc = u.get(spin, slot);
-        if slot > 0 && cur_at[slot - 1] >= 0 {
+        if slot > 0 && edge_active[slot - 1] && cur_at[slot - 1] >= 0 {
             sc += p.get(cur_at[slot - 1] as usize, spin);
         }
-        if slot + 1 < k_len && cur_at[slot + 1] >= 0 {
+        if slot + 1 < k_len && edge_active[slot] && cur_at[slot + 1] >= 0 {
             sc += p.get(spin, cur_at[slot + 1] as usize);
         }
         if let Some(noe) = af_noe {
@@ -2727,10 +2973,10 @@ fn calibrate_boltzmann_confidence_with_null_scale(
             let t_raw = at[k2];
             if t_raw < 0 {
                 let mut e_s_k2 = u.get(s, k2);
-                if k2 > 0 && k2 - 1 != k && at[k2 - 1] >= 0 {
+                if k2 > 0 && edge_active[k2 - 1] && k2 - 1 != k && at[k2 - 1] >= 0 {
                     e_s_k2 += p.get(at[k2 - 1] as usize, s);
                 }
-                if k2 + 1 < k_len && k2 + 1 != k && at[k2 + 1] >= 0 {
+                if k2 + 1 < k_len && edge_active[k2] && k2 + 1 != k && at[k2 + 1] >= 0 {
                     e_s_k2 += p.get(s, at[k2 + 1] as usize);
                 }
                 let delta = e_s_k2 - e_self;
@@ -2744,41 +2990,45 @@ fn calibrate_boltzmann_confidence_with_null_scale(
                 let mut before = u.get(s, k) + u.get(t, k2);
                 let mut after = u.get(t, k) + u.get(s, k2);
                 if k + 1 == k2 {
-                    if k > 0 && at[k - 1] >= 0 {
+                    if k > 0 && edge_active[k - 1] && at[k - 1] >= 0 {
                         before += p.get(at[k - 1] as usize, s);
                         after += p.get(at[k - 1] as usize, t);
                     }
-                    before += p.get(s, t);
-                    after += p.get(t, s);
-                    if k2 + 1 < k_len && at[k2 + 1] >= 0 {
+                    if edge_active[k] {
+                        before += p.get(s, t);
+                        after += p.get(t, s);
+                    }
+                    if k2 + 1 < k_len && edge_active[k2] && at[k2 + 1] >= 0 {
                         before += p.get(t, at[k2 + 1] as usize);
                         after += p.get(s, at[k2 + 1] as usize);
                     }
                 } else if k2 + 1 == k {
-                    if k2 > 0 && at[k2 - 1] >= 0 {
+                    if k2 > 0 && edge_active[k2 - 1] && at[k2 - 1] >= 0 {
                         before += p.get(at[k2 - 1] as usize, t);
                         after += p.get(at[k2 - 1] as usize, s);
                     }
-                    before += p.get(t, s);
-                    after += p.get(s, t);
-                    if k + 1 < k_len && at[k + 1] >= 0 {
+                    if edge_active[k2] {
+                        before += p.get(t, s);
+                        after += p.get(s, t);
+                    }
+                    if k + 1 < k_len && edge_active[k] && at[k + 1] >= 0 {
                         before += p.get(s, at[k + 1] as usize);
                         after += p.get(t, at[k + 1] as usize);
                     }
                 } else {
-                    if k > 0 && at[k - 1] >= 0 {
+                    if k > 0 && edge_active[k - 1] && at[k - 1] >= 0 {
                         before += p.get(at[k - 1] as usize, s);
                         after += p.get(at[k - 1] as usize, t);
                     }
-                    if k + 1 < k_len && at[k + 1] >= 0 {
+                    if k + 1 < k_len && edge_active[k] && at[k + 1] >= 0 {
                         before += p.get(s, at[k + 1] as usize);
                         after += p.get(t, at[k + 1] as usize);
                     }
-                    if k2 > 0 && at[k2 - 1] >= 0 {
+                    if k2 > 0 && edge_active[k2 - 1] && at[k2 - 1] >= 0 {
                         before += p.get(at[k2 - 1] as usize, t);
                         after += p.get(at[k2 - 1] as usize, s);
                     }
-                    if k2 + 1 < k_len && at[k2 + 1] >= 0 {
+                    if k2 + 1 < k_len && edge_active[k2] && at[k2 + 1] >= 0 {
                         before += p.get(t, at[k2 + 1] as usize);
                         after += p.get(s, at[k2 + 1] as usize);
                     }
@@ -2804,6 +3054,7 @@ fn calibrate_final_marginal_confidence(
     u: &Matrix2D,
     p: &Matrix2D,
     af_noe: Option<&AfNoesyPairwiseTable>,
+    seq_ids: Option<&[i32]>,
     apply_calibration_map: bool,
 ) {
     let k_len = u.cols;
@@ -2811,6 +3062,7 @@ fn calibrate_final_marginal_confidence(
     if k_len <= 1 || s_len == 0 {
         return;
     }
+    let edge_active = crate::sequence::sequential_edges(k_len, seq_ids);
 
     let mut at = vec![-1i32; k_len];
     let mut n_assigned = 0usize;
@@ -2832,17 +3084,17 @@ fn calibrate_final_marginal_confidence(
     let null_scale = 1.0 - 0.80 * high_completeness;
 
     let c0 = res.confidence.clone();
-    calibrate_boltzmann_confidence_with_null_scale(res, u, p, af_noe, null_scale);
+    calibrate_boltzmann_confidence_with_null_scale(res, u, p, af_noe, seq_ids, null_scale);
 
     let b1 = res.confidence.clone();
     let clamp_w = |spin_idx: usize| -> f64 { b1[spin_idx].clamp(0.0, 1.0).powi(4) };
     let weighted_site = |spin: usize, slot: usize| -> f64 {
         let mut sc = u.get(spin, slot);
-        if slot > 0 && at[slot - 1] >= 0 {
+        if slot > 0 && edge_active[slot - 1] && at[slot - 1] >= 0 {
             let sl = at[slot - 1] as usize;
             sc += clamp_w(sl) * p.get(sl, spin);
         }
-        if slot + 1 < k_len && at[slot + 1] >= 0 {
+        if slot + 1 < k_len && edge_active[slot] && at[slot + 1] >= 0 {
             let sr = at[slot + 1] as usize;
             sc += clamp_w(sr) * p.get(spin, sr);
         }
@@ -2861,6 +3113,7 @@ fn calibrate_final_marginal_confidence(
             continue;
         }
         let left_anchored = a > 0
+            && edge_active[a - 1]
             && at[a - 1] >= 0
             && b1[at[a - 1] as usize] >= 0.91
             && p.get(at[a - 1] as usize, at[a] as usize) >= 1.5;
@@ -2869,10 +3122,11 @@ fn calibrate_final_marginal_confidence(
         }
         for len in 2..=max_island_len {
             let b = a + len - 1;
-            if b >= k_len || at[b] < 0 {
+            if b >= k_len || !edge_active[b - 1] || at[b] < 0 {
                 break;
             }
             let right_anchored = b + 1 < k_len
+                && edge_active[b]
                 && at[b + 1] >= 0
                 && b1[at[b + 1] as usize] >= 0.91
                 && p.get(at[b] as usize, at[b + 1] as usize) >= 1.5;
@@ -2884,16 +3138,16 @@ fn calibrate_final_marginal_confidence(
             let mut internal_p = 0.0;
             for off in 0..len {
                 u_self_sum += u.get(at[a + off] as usize, a + off);
-                if off + 1 < len {
+                if off + 1 < len && edge_active[a + off] {
                     internal_p += p.get(at[a + off] as usize, at[a + off + 1] as usize);
                 }
             }
             let mut bnd_self = 0.0;
-            if a > 0 && at[a - 1] >= 0 {
+            if a > 0 && edge_active[a - 1] && at[a - 1] >= 0 {
                 let sl = at[a - 1] as usize;
                 bnd_self += clamp_w(sl) * p.get(sl, at[a] as usize);
             }
-            if b + 1 < k_len && at[b + 1] >= 0 {
+            if b + 1 < k_len && edge_active[b] && at[b + 1] >= 0 {
                 let sr = at[b + 1] as usize;
                 bnd_self += clamp_w(sr) * p.get(at[b] as usize, sr);
             }
@@ -2924,13 +3178,18 @@ fn calibrate_final_marginal_confidence(
                         let occ = at[q] as usize;
                         let mut e_occ = u.get(occ, q);
                         // Count external left edge only when `q - 1` is neither moved nor evicted
-                        if q > 0 && !in_src(q - 1) && !in_dst(q - 1) && at[q - 1] >= 0 {
+                        if q > 0
+                            && edge_active[q - 1]
+                            && !in_src(q - 1)
+                            && !in_dst(q - 1)
+                            && at[q - 1] >= 0
+                        {
                             let sl = at[q - 1] as usize;
                             e_occ += clamp_w(sl) * p.get(sl, occ);
                         }
                         // Count internal evicted edge `(q, q + 1)` once, and skip moved `[a..=b]`
                         // since `bnd_self` already accounts for `(a - 1, a)` and `(b, b + 1)`
-                        if q + 1 < k_len && !in_src(q + 1) && at[q + 1] >= 0 {
+                        if q + 1 < k_len && edge_active[q] && !in_src(q + 1) && at[q + 1] >= 0 {
                             let sr = at[q + 1] as usize;
                             let edge_w = if in_dst(q + 1) {
                                 clamp_w(occ).min(clamp_w(sr))
@@ -2943,15 +3202,29 @@ fn calibrate_final_marginal_confidence(
                     }
                 }
                 let mut bnd_alt = 0.0;
-                if k2 > 0 && (k2 - 1 < a || k2 - 1 > b) && at[k2 - 1] >= 0 {
+                if k2 > 0 && edge_active[k2 - 1] && (k2 - 1 < a || k2 - 1 > b) && at[k2 - 1] >= 0 {
                     let sl = at[k2 - 1] as usize;
                     bnd_alt += clamp_w(sl) * p.get(sl, at[a] as usize);
                 }
-                if k2 + len < k_len && (k2 + len < a || k2 + len > b) && at[k2 + len] >= 0 {
+                if k2 + len < k_len
+                    && edge_active[k2 + len - 1]
+                    && (k2 + len < a || k2 + len > b)
+                    && at[k2 + len] >= 0
+                {
                     let sr = at[k2 + len] as usize;
                     bnd_alt += clamp_w(sr) * p.get(at[b] as usize, sr);
                 }
-                let delta_frag = (u_alt_sum + bnd_alt - occ_cost) - e_frag_self;
+                let mut missed_alt_p = 0.0;
+                for off in 0..len.saturating_sub(1) {
+                    if !edge_active[k2 + off] && edge_active[a + off] {
+                        missed_alt_p += p.get(at[a + off] as usize, at[a + off + 1] as usize);
+                    }
+                }
+                let delta_frag = if missed_alt_p != 0.0 {
+                    (u_alt_sum + bnd_alt - missed_alt_p - occ_cost) - e_frag_self
+                } else {
+                    (u_alt_sum + bnd_alt - occ_cost) - e_frag_self
+                };
                 for off in 0..len {
                     let sj = at[a + off] as usize;
                     let k_dest = k2 + off;
@@ -2973,7 +3246,7 @@ fn calibrate_final_marginal_confidence(
             }
             let start = k;
             let mut p_acc = 0.0_f64;
-            while k + 1 < k_len && at[k + 1] >= 0 {
+            while k + 1 < k_len && edge_active[k] && at[k + 1] >= 0 {
                 let pv = p.get(at[k] as usize, at[k + 1] as usize);
                 if pv >= 1.5 {
                     p_acc += pv;
@@ -3027,11 +3300,11 @@ fn calibrate_final_marginal_confidence(
             let mut best_k2 = bp_frag_dest[s][k2];
             if u.get(s, k2) > FORBID * 0.5 {
                 let mut e_k2 = u.get(s, k2);
-                if k2 > 0 && k2 - 1 != k && at[k2 - 1] >= 0 {
+                if k2 > 0 && edge_active[k2 - 1] && k2 - 1 != k && at[k2 - 1] >= 0 {
                     let sl = at[k2 - 1] as usize;
                     e_k2 += clamp_w(sl) * p.get(sl, s);
                 }
-                if k2 + 1 < k_len && k2 + 1 != k && at[k2 + 1] >= 0 {
+                if k2 + 1 < k_len && edge_active[k2] && k2 + 1 != k && at[k2 + 1] >= 0 {
                     let sr = at[k2 + 1] as usize;
                     e_k2 += clamp_w(sr) * p.get(s, sr);
                 }
@@ -3081,12 +3354,14 @@ fn apply_graph_self_consistency(
     af_noe: Option<&AfNoesyPairwiseTable>,
     systems: &[SpinSystem],
     seq: &[String],
+    seq_ids: Option<&[i32]>,
     shifted_priors: &Priors,
     offsets: &ReferenceOffsets,
     pass1: &AssignResult,
     locks: &[(usize, usize)],
 ) -> (Vec<bool>, usize, usize) {
     let k_len = seq.len();
+    let edge_active = crate::sequence::sequential_edges(k_len, seq_ids);
     let mut at = vec![-1i32; k_len];
     for (s, &k) in pass1.position.iter().enumerate() {
         if k >= 0 && (k as usize) < k_len {
@@ -3105,9 +3380,9 @@ fn apply_graph_self_consistency(
         let s = s_raw as usize;
         let ss = &systems[s];
         let rname = &seq[k];
-        let next_pro = k + 1 < k_len && seq[k + 1] == "PRO";
+        let next_pro = k + 1 < k_len && edge_active[k] && seq[k + 1] == "PRO";
         let rc = random_coil_shifts(rname, false, next_pro);
-        let cov_k = delta_covalent(seq, k);
+        let cov_k = delta_covalent_with_seq_ids(seq, seq_ids, k);
 
         let mut dca = 0.0;
         let mut dcb = 0.0;
@@ -3144,7 +3419,7 @@ fn apply_graph_self_consistency(
                 dc = (obs[idx].0 - offsets.d_c) - rc.c;
                 cnt += 1;
             }
-        } else if k + 1 < k_len && at[k + 1] >= 0 {
+        } else if k + 1 < k_len && edge_active[k] && at[k + 1] >= 0 {
             let ns = at[k + 1] as usize;
             if let Some(cands) = systems[ns].cands.get(&("C".to_string(), -1)) {
                 let obs: Vec<(f64, usize)> = cands.iter().copied().filter(|c| c.1 > 0).collect();
@@ -3166,7 +3441,7 @@ fn apply_graph_self_consistency(
     // Edge reliability weights w(k, k+1) in [0, 1]
     let mut edge_w = vec![0.0_f64; k_len.saturating_sub(1)];
     for k in 0..k_len.saturating_sub(1) {
-        if at[k] >= 0 && at[k + 1] >= 0 {
+        if edge_active[k] && at[k] >= 0 && at[k + 1] >= 0 {
             let mut p_sc = p.get(at[k] as usize, at[k + 1] as usize);
             if let Some(noe) = af_noe {
                 p_sc += noe.sequential_bonus(at[k] as usize, at[k + 1] as usize, k + 1);
@@ -3189,11 +3464,11 @@ fn apply_graph_self_consistency(
 
         let mut nbr_sum = 0.0;
         let mut nbr_cnt = 0usize;
-        if k > 1 && seq[k - 1] != "PRO" {
+        if k > 1 && edge_active[k - 1] && seq[k - 1] != "PRO" {
             nbr_sum += edge_w[k - 1];
             nbr_cnt += 1;
         }
-        if k + 1 < k_len && seq[k + 1] != "PRO" {
+        if k + 1 < k_len && edge_active[k] && seq[k + 1] != "PRO" {
             nbr_sum += edge_w[k];
             nbr_cnt += 1;
         }
@@ -3208,7 +3483,9 @@ fn apply_graph_self_consistency(
         if has_chi[k]
             && seq[k] != "GLY"
             && k > 1
+            && edge_active[k - 1]
             && k + 1 < k_len
+            && edge_active[k]
             && has_chi[k - 1]
             && has_chi[k + 1]
         {
@@ -3229,22 +3506,22 @@ fn apply_graph_self_consistency(
         if at[k] < 0 {
             continue;
         }
-        let left_msg = if k > 1 {
+        let left_msg = if k > 1 && edge_active[k - 1] {
             edge_w[k - 1] * h1[k - 1]
         } else {
             0.0
         };
-        let right_msg = if k + 1 < k_len {
+        let right_msg = if k + 1 < k_len && edge_active[k] {
             edge_w[k] * h1[k + 1]
         } else {
             0.0
         };
         let norm =
-            0.55 + if k > 1 && seq[k - 1] != "PRO" {
+            0.55 + if k > 1 && edge_active[k - 1] && seq[k - 1] != "PRO" {
                 0.225 * edge_w[k - 1]
             } else {
                 0.0
-            } + if k + 1 < k_len && seq[k + 1] != "PRO" {
+            } + if k + 1 < k_len && edge_active[k] && seq[k + 1] != "PRO" {
                 0.225 * edge_w[k]
             } else {
                 0.0
@@ -3269,6 +3546,7 @@ fn apply_graph_self_consistency(
         }
 
         let strong_left = k > 1
+            && edge_active[k - 1]
             && at[k - 1] >= 0
             && p.get(at[k - 1] as usize, s) >= 3.5
             && pass1
@@ -3278,6 +3556,7 @@ fn apply_graph_self_consistency(
                 .unwrap_or(0.0)
                 >= 0.70;
         let strong_right = k + 1 < k_len
+            && edge_active[k]
             && at[k + 1] >= 0
             && p.get(s, at[k + 1] as usize) >= 3.5
             && pass1
@@ -3288,6 +3567,7 @@ fn apply_graph_self_consistency(
                 >= 0.70;
 
         let clash_left = k > 1
+            && edge_active[k - 1]
             && at[k - 1] >= 0
             && pass1
                 .confidence
@@ -3297,6 +3577,7 @@ fn apply_graph_self_consistency(
                 >= 0.80
             && p.get(at[k - 1] as usize, s) < -2.5;
         let clash_right = k + 1 < k_len
+            && edge_active[k]
             && at[k + 1] >= 0
             && pass1
                 .confidence
@@ -3369,11 +3650,22 @@ impl Individual {
     }
 }
 
+#[allow(dead_code)]
 fn evaluate_total_score_with_af_noe(
     at: &[i32],
     u: &Matrix2D,
     p: &Matrix2D,
     af_noe: Option<&AfNoesyPairwiseTable>,
+) -> f64 {
+    evaluate_total_score_with_af_noe_and_edges(at, u, p, af_noe, None)
+}
+
+fn evaluate_total_score_with_af_noe_and_edges(
+    at: &[i32],
+    u: &Matrix2D,
+    p: &Matrix2D,
+    af_noe: Option<&AfNoesyPairwiseTable>,
+    edge_active: Option<&[bool]>,
 ) -> f64 {
     let k_len = at.len();
     let mut sc = 0.0;
@@ -3383,6 +3675,9 @@ fn evaluate_total_score_with_af_noe(
         }
     }
     for e in 0..k_len.saturating_sub(1) {
+        if edge_active.is_some_and(|ea| !ea[e]) {
+            continue;
+        }
         let a = at[e];
         let b = at[e + 1];
         if a >= 0 && b >= 0 {
@@ -3402,6 +3697,7 @@ struct LocalAnnealer<'a> {
     slots: &'a [Vec<usize>],
     locked_s: Vec<bool>,
     locked_k: Vec<bool>,
+    edge_active: Vec<bool>,
     s_len: usize,
     k_len: usize,
     edge_marks: Vec<u32>,
@@ -3416,6 +3712,7 @@ impl<'a> LocalAnnealer<'a> {
         af_noe: Option<&'a AfNoesyPairwiseTable>,
         slots: &'a [Vec<usize>],
         locks: &[(usize, usize)],
+        edge_active: Vec<bool>,
     ) -> Self {
         let mut locked_s = vec![false; u.rows];
         let mut locked_k = vec![false; u.cols];
@@ -3433,6 +3730,7 @@ impl<'a> LocalAnnealer<'a> {
             slots,
             locked_s,
             locked_k,
+            edge_active,
             s_len: u.rows,
             k_len: u.cols,
             edge_marks: vec![0; u.cols],
@@ -3462,12 +3760,16 @@ impl<'a> LocalAnnealer<'a> {
             if s >= 0 {
                 sc += self.u.get(s as usize, k);
             }
-            if k > 0 && k - 1 < self.k_len - 1 && self.edge_marks[k - 1] != gen {
+            if k > 0
+                && k - 1 < self.k_len - 1
+                && self.edge_active[k - 1]
+                && self.edge_marks[k - 1] != gen
+            {
                 self.edge_marks[k - 1] = gen;
                 edges[n_edges] = k - 1;
                 n_edges += 1;
             }
-            if k < self.k_len - 1 && self.edge_marks[k] != gen {
+            if k < self.k_len - 1 && self.edge_active[k] && self.edge_marks[k] != gen {
                 self.edge_marks[k] = gen;
                 edges[n_edges] = k;
                 n_edges += 1;
@@ -3527,10 +3829,10 @@ impl<'a> LocalAnnealer<'a> {
                     continue;
                 }
                 let mut gain = self.u.get(s, k);
-                if k > 0 && ind.at[k - 1] >= 0 {
+                if k > 0 && self.edge_active[k - 1] && ind.at[k - 1] >= 0 {
                     gain += self.p.get(ind.at[k - 1] as usize, s);
                 }
-                if k + 1 < self.k_len && ind.at[k + 1] >= 0 {
+                if k + 1 < self.k_len && self.edge_active[k] && ind.at[k + 1] >= 0 {
                     gain += self.p.get(s, ind.at[k + 1] as usize);
                 }
                 if let Some(noe) = self.af_noe {
@@ -3558,10 +3860,22 @@ impl<'a> LocalAnnealer<'a> {
         max_block: usize,
     ) {
         if self.s_len == 0 || self.k_len == 0 || steps == 0 {
-            ind.score = evaluate_total_score_with_af_noe(&ind.at, self.u, self.p, self.af_noe);
+            ind.score = evaluate_total_score_with_af_noe_and_edges(
+                &ind.at,
+                self.u,
+                self.p,
+                self.af_noe,
+                Some(&self.edge_active),
+            );
             return;
         }
-        let mut cur = evaluate_total_score_with_af_noe(&ind.at, self.u, self.p, self.af_noe);
+        let mut cur = evaluate_total_score_with_af_noe_and_edges(
+            &ind.at,
+            self.u,
+            self.p,
+            self.af_noe,
+            Some(&self.edge_active),
+        );
         let mut best = cur;
         let mut best_at = ind.at.clone();
 
@@ -3679,12 +3993,14 @@ impl<'a> LocalAnnealer<'a> {
 /// Extract contiguous well-linked sequential fragments (`P(s_k, s_{k+1}) > link_threshold`)
 /// from `donor` and splice a selected stretch cleanly into `child` (cloned from `receiver`),
 /// evicting any conflicting spin systems to maintain strict injectivity.
+#[allow(clippy::too_many_arguments)]
 fn crossover_sequential_fragment(
     donor: &Individual,
     receiver: &Individual,
     u: &Matrix2D,
     p: &Matrix2D,
     af_noe: Option<&AfNoesyPairwiseTable>,
+    edge_active: &[bool],
     link_threshold: f64,
     rng: &mut Rng,
 ) -> Individual {
@@ -3705,7 +4021,7 @@ fn crossover_sequential_fragment(
         let start = k;
         let mut end = k;
         let mut frag_sc = u.get(donor.at[k] as usize, k);
-        while end + 1 < k_len && donor.at[end + 1] >= 0 {
+        while end + 1 < k_len && edge_active[end] && donor.at[end + 1] >= 0 {
             let mut edge = p.get(donor.at[end] as usize, donor.at[end + 1] as usize);
             if let Some(noe) = af_noe {
                 edge += noe.sequential_bonus(
@@ -3828,6 +4144,7 @@ fn evolve_island(
     p: &Matrix2D,
     af_noe: Option<&AfNoesyPairwiseTable>,
     slots: &[Vec<usize>],
+    edge_active: &[bool],
     island_pop_size: usize,
     cfg: &EvoGraphConfig<'_>,
     locks: &[(usize, usize)],
@@ -3838,7 +4155,7 @@ fn evolve_island(
     let k_len = u.cols;
     let pop_m = island_pop_size.max(2);
     let mut rng = Rng::new(seed);
-    let mut annealer = LocalAnnealer::new(u, p, af_noe, slots, locks);
+    let mut annealer = LocalAnnealer::new(u, p, af_noe, slots, locks, edge_active.to_vec());
     let steps_gen0 = cfg.steps_per_system_per_gen.max(50) * s_len;
     let steps_gen = ((cfg.steps_per_system_per_gen * 4) / 5).max(40) * s_len;
 
@@ -3899,6 +4216,7 @@ fn evolve_island(
                     u,
                     p,
                     af_noe,
+                    edge_active,
                     cfg.fragment_link_threshold,
                     &mut rng,
                 );
@@ -3941,6 +4259,7 @@ fn run_parallel_islands(
 ) -> (Vec<Vec<i32>>, Vec<f64>) {
     let s_len = u.rows;
     let k_len = u.cols;
+    let edge_active = crate::sequence::sequential_edges(k_len, cfg.score_cfg.seq_ids.as_deref());
     let n_islands = cfg.num_islands.max(1);
     let island_pop = cfg.population_size.div_ceil(n_islands).max(2);
 
@@ -3966,7 +4285,16 @@ fn run_parallel_islands(
         for (idx, &sd) in seeds.iter().enumerate() {
             let warm = warm_positions.and_then(|wp| wp.get(idx).map(Vec::as_slice));
             winners.push(evolve_island(
-                u, p, af_noe, &slots, island_pop, cfg, locks, warm, sd,
+                u,
+                p,
+                af_noe,
+                &slots,
+                &edge_active,
+                island_pop,
+                cfg,
+                locks,
+                warm,
+                sd,
             ));
         }
     } else {
@@ -3977,6 +4305,7 @@ fn run_parallel_islands(
             let mut parts: Vec<Vec<Individual>> = Vec::with_capacity(n_threads);
             std::thread::scope(|scope| {
                 let slots_ref = &slots;
+                let edge_active_ref = &edge_active;
                 let seeds_ref = &seeds;
                 let mut handles = Vec::new();
                 for idx_chunk in indices.chunks(chunk_len) {
@@ -3990,6 +4319,7 @@ fn run_parallel_islands(
                                 p,
                                 af_noe,
                                 slots_ref,
+                                edge_active_ref,
                                 island_pop,
                                 cfg,
                                 locks,
@@ -4015,7 +4345,13 @@ fn run_parallel_islands(
     let mut positions = Vec::with_capacity(winners.len());
     let mut scores = Vec::with_capacity(winners.len());
     for w in winners {
-        let phys_sc = evaluate_total_score_with_af_noe(&w.at, u_eval, p, af_noe);
+        let phys_sc = evaluate_total_score_with_af_noe_and_edges(
+            &w.at,
+            u_eval,
+            p,
+            af_noe,
+            Some(&edge_active),
+        );
         positions.push(w.pos);
         scores.push(phys_sc);
     }
@@ -4045,11 +4381,12 @@ pub fn assign_evo_graph(
 fn compute_evo_detailed_offsets(
     systems: &[SpinSystem],
     norm_seq: &[String],
+    seq_ids: Option<&[i32]>,
     priors: &Priors,
     applied: &ReferenceOffsets,
     auto_reference: bool,
 ) -> DetailedReferenceOffsets {
-    let base = estimate_reference_offsets_detailed(systems, norm_seq, priors);
+    let base = estimate_reference_offsets_detailed_with_seq_ids(systems, norm_seq, seq_ids, priors);
     let shifts = if auto_reference {
         ShiftOffsets {
             h: applied.d_h,
@@ -4093,6 +4430,7 @@ pub fn assign_evo_graph_with_report(
     let evo_det = compute_evo_detailed_offsets(
         systems,
         &norm_seq,
+        cfg.score_cfg.seq_ids.as_deref(),
         priors,
         &report.final_offsets,
         cfg.auto_reference,
@@ -4164,9 +4502,10 @@ fn assign_evo_graph_core(
         cfg.score_cfg.assign_cost.max(cfg.min_assign_cost * 0.5)
     };
 
+    let seq_ids_opt = cfg.score_cfg.seq_ids.as_deref();
     // Pass 1: Mixture reference-offset estimation + initial evolutionary assignment
     let pass1_offsets = if cfg.auto_reference {
-        estimate_mixture_reference_offsets(systems, &norm_seq, priors)
+        estimate_mixture_reference_offsets_with_seq_ids(systems, &norm_seq, seq_ids_opt, priors)
     } else {
         ReferenceOffsets::default()
     };
@@ -4209,15 +4548,16 @@ fn assign_evo_graph_core(
     // phases with the initial `dev` entries visible; 13-fold LOPO certifies the post-Pass-2
     // isotonic PAV map (`EVO_GRAPH_CALIBRATION_KNOTS`), while end-to-end generalization is
     // evaluated single-shot on pre-registered cold held-out cohorts (`cold_p12`).
-    calibrate_boltzmann_confidence(&mut res1, &u1, &p, af_noe.as_ref());
+    calibrate_boltzmann_confidence(&mut res1, &u1, &p, af_noe.as_ref(), seq_ids_opt);
     apply_locked_result_overrides(&mut res1, norm_seq.len(), locks);
     report.pass1_best_score = res1.score;
 
     // Pass 2: High-consensus anchor reference offset refinement + 2-layer graph self-consistency
     let (final_offsets, n_anchors) = if cfg.auto_reference {
-        refine_anchor_reference_offsets_with_torsions(
+        refine_anchor_reference_offsets_with_torsions_and_seq_ids(
             systems,
             &norm_seq,
+            seq_ids_opt,
             priors,
             &res1,
             cfg.anchor_consensus_threshold,
@@ -4253,6 +4593,7 @@ fn assign_evo_graph_core(
             af_noe.as_ref(),
             systems,
             &norm_seq,
+            seq_ids_opt,
             &priors_pass2,
             &final_offsets,
             &res1,
@@ -4289,6 +4630,7 @@ fn assign_evo_graph_core(
         &u2_phys,
         &p,
         af_noe.as_ref(),
+        seq_ids_opt,
         cfg.apply_qc_calibration && cfg.af_priors.is_none(),
     );
     apply_locked_result_overrides(&mut res2, norm_seq.len(), locks);
@@ -4351,6 +4693,7 @@ pub fn assign_evo_graph_from_peaks_with_minor_damping(
     let evo_det = compute_evo_detailed_offsets(
         &systems,
         &norm_seq,
+        cfg.score_cfg.seq_ids.as_deref(),
         priors,
         &report.final_offsets,
         cfg.auto_reference,

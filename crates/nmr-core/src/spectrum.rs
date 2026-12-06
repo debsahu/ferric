@@ -1210,8 +1210,17 @@ fn read_bruker_pdata_3d_from_reader<R: Read>(
     let p3 = parse_jcamp_params(proc3s_txt);
 
     let (axis_x, xdim_x, bytordp, dtypp, nc_proc) = parse_bruker_axis(&p1, "1H")?;
-    let (axis_y, xdim_y, ..) = parse_bruker_axis(&p2, "15N")?;
-    let (axis_z, xdim_z, ..) = parse_bruker_axis(&p3, "13C")?;
+    let (mut axis_y, xdim_y, ..) = parse_bruker_axis(&p2, "15N")?;
+    let exp_norm = exp.trim().to_ascii_uppercase().replace(['(', ')', '-'], "");
+    let z_default = if matches!(
+        exp_norm.as_str(),
+        "HNCAHA" | "HBHACONH" | "N15NOESY" | "NOESY15N" | "HCCCONH"
+    ) {
+        "1H"
+    } else {
+        "13C"
+    };
+    let (mut axis_z, xdim_z, ..) = parse_bruker_axis(&p3, z_default)?;
 
     let (nx, ny, nz) = (axis_x.size, axis_y.size, axis_z.size);
     let tx = xdim_x.min(nx).max(1);
@@ -1264,6 +1273,22 @@ fn read_bruker_pdata_3d_from_reader<R: Read>(
                 }
             }
         }
+    }
+
+    let swap_yz = !axis_y.label.contains('N')
+        && (axis_z.label.contains('N')
+            || (axis_z.max_ppm() > 95.0 && axis_z.min_ppm() < 145.0 && axis_y.max_ppm() < 80.0));
+    if swap_yz {
+        let mut swapped = vec![0.0f32; n];
+        for iz_n in 0..nz {
+            for iy_c in 0..ny {
+                let src_row = (iz_n * ny + iy_c) * nx;
+                let dst_row = (iy_c * nz + iz_n) * nx;
+                swapped[dst_row..dst_row + nx].copy_from_slice(&data[src_row..src_row + nx]);
+            }
+        }
+        data = swapped;
+        std::mem::swap(&mut axis_y, &mut axis_z);
     }
 
     Ok(Spectrum3D {
@@ -2182,14 +2207,27 @@ fn choose_ucsf_3d_axis_perm(axes: &[AxisPpm; 3]) -> (usize, usize, usize) {
         // Triple-resonance (1H, 15N, 13C) -> Spectrum3D(X=1H, Y=15N, Z=13C)
         (h_dims[0], n_dims[0], c_dims[0])
     } else if h_dims.len() == 2 && (n_dims.len() == 1 || c_dims.len() == 1) {
-        // 3D NOESY / HCCCONH / HCCH-TOCSY -> X = direct 1H (highest axis index), Y = heavy (15N/13C), Z = indirect 1H
+        // 3D NOESY / HCCCONH / HCCH-TOCSY / HN(CA)HA / HBHA(CO)NH -> X = direct 1H (amide / highest axis), Y = heavy (15N/13C), Z = indirect 1H
         let heavy = if n_dims.len() == 1 {
             n_dims[0]
         } else {
             c_dims[0]
         };
-        let x_dim = *h_dims.iter().max().unwrap();
-        let z_dim = *h_dims.iter().min().unwrap();
+        let d_lo = *h_dims.iter().min().unwrap();
+        let d_hi = *h_dims.iter().max().unwrap();
+        let is_aliphatic_band = |ax: &AxisPpm| -> bool {
+            let (lo, hi) = (ax.min_ppm(), ax.max_ppm());
+            lo >= -2.5 && hi <= 7.2 && lo <= 3.5
+        };
+        let is_amide_band = |ax: &AxisPpm| -> bool {
+            let (lo, hi) = (ax.min_ppm(), ax.max_ppm());
+            hi >= 8.2 && lo >= 3.8
+        };
+        let (x_dim, z_dim) = if is_amide_band(&axes[d_lo]) && is_aliphatic_band(&axes[d_hi]) {
+            (d_lo, d_hi)
+        } else {
+            (d_hi, d_lo)
+        };
         (x_dim, heavy, z_dim)
     } else if h_dims.len() == 1 {
         // One 1H axis + two heavy axes (e.g. CCCONH or custom 3D) -> X = 1H, Y/Z preserve indirect order
@@ -2502,6 +2540,8 @@ pub fn expected_axis_shift_window(
                     | "HNCOCA"
                     | "HNCACB"
                     | "CBCACONH"
+                    | "HNCAHA"
+                    | "HBHACONH"
                     | "CCCONH"
                     | "HCCCONH"
                     | "HCCHTOCSY"
@@ -2536,6 +2576,8 @@ pub fn expected_axis_shift_window(
                     | "HNCOCA"
                     | "HNCACB"
                     | "CBCACONH"
+                    | "HNCAHA"
+                    | "HBHACONH"
                     | "CCCONH"
                     | "HCCCONH"
                     | "N15NOESY"

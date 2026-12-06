@@ -2359,6 +2359,94 @@ impl SharedBridgeInner {
         Ok(resolved_targets)
     }
 
+    /// Build the `<stem>_assigned_peaks` prefix used for assigned peak TSV sandbox checks.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assigned_peaks_export_prefix(raw_prefix: &str) -> Result<String, McpSecurityError> {
+        let base_p = validate_raw_prefix(raw_prefix)?;
+        let stem = base_p.with_extension("");
+        Ok(format!("{}_assigned_peaks", stem.display()))
+    }
+
+    /// Validate, canonicalize, and check non-overwrite on `<stem>_assigned_peaks_sparky/`
+    /// and any `.list` files inside it against approved sandbox roots.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn resolve_sandboxed_sparky_dir(
+        &self,
+        raw_prefix: &str,
+        overwrite: bool,
+        resolve_relative_against_cwd: bool,
+        tool_name: &str,
+    ) -> Result<PathBuf, SandboxedWriteCheckError> {
+        let base_p = validate_raw_prefix(raw_prefix).map_err(SandboxedWriteCheckError::Security)?;
+        let stem = base_p.with_extension("");
+        let mut target_dir = PathBuf::from(format!("{}_assigned_peaks_sparky", stem.display()));
+        if resolve_relative_against_cwd && !target_dir.is_absolute() {
+            target_dir =
+                absolutize_against_cwd(&target_dir).map_err(SandboxedWriteCheckError::Security)?;
+        }
+        let target_str = target_dir.to_str().ok_or_else(|| {
+            SandboxedWriteCheckError::Security(McpSecurityError::new(
+                McpSecurityErrorKind::NullByteOrInvalidPath,
+                "sparky export directory path must be valid UTF-8",
+            ))
+        })?;
+        let policy = self.security_policy(McpBridgePermission::ReadWrite);
+        let resolved_dir = policy
+            .resolve_sandboxed_write_path(target_str, tool_name)
+            .map_err(SandboxedWriteCheckError::Security)?;
+        match std::fs::symlink_metadata(&resolved_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(SandboxedWriteCheckError::Security(McpSecurityError::new(
+                        McpSecurityErrorKind::SymlinkEscape,
+                        "refusing to write through a symlinked directory",
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(SandboxedWriteCheckError::Security(McpSecurityError::new(
+                        McpSecurityErrorKind::NullByteOrInvalidPath,
+                        "sparky export destination exists and is not a directory",
+                    )));
+                }
+                if let Ok(entries) = std::fs::read_dir(&resolved_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        let is_list = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.ends_with(".list"));
+                        if !is_list {
+                            continue;
+                        }
+                        if let Ok(fmeta) = std::fs::symlink_metadata(&p) {
+                            if fmeta.file_type().is_symlink() {
+                                return Err(SandboxedWriteCheckError::Security(
+                                    McpSecurityError::new(
+                                        McpSecurityErrorKind::SymlinkEscape,
+                                        "refusing to overwrite a symlinked .list file",
+                                    ),
+                                ));
+                            }
+                            if !overwrite {
+                                return Err(SandboxedWriteCheckError::OverwriteRefused {
+                                    display_name: policy.relativize_display_path(&p),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(SandboxedWriteCheckError::Security(McpSecurityError::new(
+                    McpSecurityErrorKind::IoError,
+                    format!("failed to inspect sparky destination metadata: {e}"),
+                )));
+            }
+        }
+        Ok(resolved_dir)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn resolve_sandboxed_session_load_path(
         &self,
@@ -3902,6 +3990,56 @@ fn dispatch_mcp_jsonrpc_object(
                                 ));
                             }
                         }
+                        WorkbenchAction::ExportAssignedPeaksTsv => {
+                            let check = SharedBridgeInner::assigned_peaks_export_prefix(
+                                &inner.current_export_prefix,
+                            )
+                            .map_err(SandboxedWriteCheckError::Security)
+                            .and_then(|ap_prefix| {
+                                inner.resolve_sandboxed_export_targets(
+                                    &ap_prefix,
+                                    &["tsv"],
+                                    overwrite,
+                                    true,
+                                    "dispatch_workbench_action",
+                                )
+                            });
+                            if let Err(err) = check {
+                                let msg = err.message();
+                                inner.undo_log.record_blocked_security(format!(
+                                    "dispatch_workbench_action({canonical_action}): {msg}"
+                                ));
+                                return Some(mcp_security_denied_response(
+                                    id,
+                                    &canonical_action,
+                                    effective_permission,
+                                    err.error_kind(),
+                                    err.rpc_code(),
+                                    msg,
+                                ));
+                            }
+                        }
+                        WorkbenchAction::ExportAssignedSparkyLists => {
+                            if let Err(err) = inner.resolve_sandboxed_sparky_dir(
+                                &inner.current_export_prefix,
+                                overwrite,
+                                true,
+                                "dispatch_workbench_action",
+                            ) {
+                                let msg = err.message();
+                                inner.undo_log.record_blocked_security(format!(
+                                    "dispatch_workbench_action({canonical_action}): {msg}"
+                                ));
+                                return Some(mcp_security_denied_response(
+                                    id,
+                                    &canonical_action,
+                                    effective_permission,
+                                    err.error_kind(),
+                                    err.rpc_code(),
+                                    msg,
+                                ));
+                            }
+                        }
                         WorkbenchAction::ExportQualityReportHtml => {
                             if let Err(err) = inner.resolve_sandboxed_export_targets(
                                 &inner.current_export_prefix,
@@ -5307,6 +5445,53 @@ impl McpBridgeController {
         g.resolve_sandboxed_export_targets(
             raw_prefix,
             exts,
+            overwrite,
+            resolve_relative_against_cwd,
+            "export_results",
+        )
+        .map_err(|e| e.message())
+    }
+
+    /// Validate, canonicalize, and check non-overwrite for `<stem>_assigned_peaks.tsv` inside approved roots.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn resolve_sandboxed_assigned_peaks_tsv(
+        &self,
+        raw_prefix: &str,
+        overwrite: bool,
+        resolve_relative_against_cwd: bool,
+    ) -> Result<PathBuf, String> {
+        let g = self
+            .shared
+            .lock()
+            .map_err(|_| "MCP bridge state lock poisoned".to_string())?;
+        let ap_prefix =
+            SharedBridgeInner::assigned_peaks_export_prefix(raw_prefix).map_err(|e| e.message)?;
+        let targets = g
+            .resolve_sandboxed_export_targets(
+                &ap_prefix,
+                &["tsv"],
+                overwrite,
+                resolve_relative_against_cwd,
+                "export_results",
+            )
+            .map_err(|e| e.message())?;
+        Ok(targets.into_iter().next().unwrap_or_default())
+    }
+
+    /// Validate, canonicalize, and check non-overwrite for `<stem>_assigned_peaks_sparky/` inside approved roots.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn resolve_sandboxed_assigned_sparky_dir(
+        &self,
+        raw_prefix: &str,
+        overwrite: bool,
+        resolve_relative_against_cwd: bool,
+    ) -> Result<PathBuf, String> {
+        let g = self
+            .shared
+            .lock()
+            .map_err(|_| "MCP bridge state lock poisoned".to_string())?;
+        g.resolve_sandboxed_sparky_dir(
+            raw_prefix,
             overwrite,
             resolve_relative_against_cwd,
             "export_results",

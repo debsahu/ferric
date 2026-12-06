@@ -167,12 +167,15 @@ impl Priors {
 
     /// Empirical BMRB all-atom priors (backbone + sidechain `13C`/`15N`/`1H`) trained on 21 disjoint BMRB entries.
     pub fn all_atoms() -> Self {
-        BMRB_ALL_ATOM_PRIORS
-            .get_or_init(|| {
-                Self::from_json_str(EMBEDDED_BMRB_ALL_ATOM_PRIORS_JSON)
-                    .expect("valid embedded data/priors/bmrb_all_atom_priors.json")
-            })
-            .clone()
+        Self::all_atoms_ref().clone()
+    }
+
+    /// Borrow the static empirical BMRB all-atom priors without cloning.
+    pub fn all_atoms_ref() -> &'static Self {
+        BMRB_ALL_ATOM_PRIORS.get_or_init(|| {
+            Self::from_json_str(EMBEDDED_BMRB_ALL_ATOM_PRIORS_JSON)
+                .expect("valid embedded data/priors/bmrb_all_atom_priors.json")
+        })
     }
 
     /// Default backbone priors entry point (backed by empirical BMRB statistics from `bmrb_priors.json`).
@@ -522,6 +525,73 @@ impl Priors {
             logpdf(v, mu + d_mu, sd)
         };
         (lp - self.background(atom, v)).max(floor)
+    }
+
+    /// Collect `(mean, sd)` pairs from `self.table[res]` for `"HA"` (`HA` or Gly `HA2`/`HA3`)
+    /// and `"HB"` (`HB` or methylene `HB2`/`HB3`). Returns empty for missing atoms (e.g. Gly `HB`).
+    pub fn ha_hb_stats(&self, res: &str, atom: &str) -> Vec<(f64, f64)> {
+        let Some(entry) = self.table.get(res) else {
+            return Vec::new();
+        };
+        if let Some(&st) = entry.get(atom) {
+            return vec![st];
+        }
+        let subs: [&str; 2] = match atom {
+            "HA" => ["HA2", "HA3"],
+            "HB" => ["HB2", "HB3"],
+            _ => return Vec::new(),
+        };
+        subs.iter()
+            .filter_map(|sub| entry.get(*sub).copied())
+            .collect()
+    }
+
+    fn ha_hb_log_density(&self, res: &str, atom: &str, v: f64, d_mu: f64) -> Option<f64> {
+        let stats = self.ha_hb_stats(res, atom);
+        if stats.is_empty() {
+            return None;
+        }
+        if stats.len() == 1 {
+            let (mu, sd) = stats[0];
+            return Some(logpdf(v, mu + d_mu, sd));
+        }
+        let lps: Vec<f64> = stats
+            .iter()
+            .map(|&(mu, sd)| logpdf(v, mu + d_mu, sd))
+            .collect();
+        let m = lps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let sum: f64 = lps.iter().map(|&lp| (lp - m).exp()).sum();
+        Some(m + (sum / (lps.len() as f64)).ln())
+    }
+
+    /// Residue-averaged density background for `"HA"`/`"HB"` across canonical amino acids in
+    /// `BMRB_ALL_ATOM_PRIORS` (handling Gly `HA2`/`HA3`, methyl `HB`, and methylene `HB2`/`HB3`).
+    pub fn ha_hb_background(&self, atom: &str, v: f64, d_mu: f64) -> f64 {
+        let mut vals = Vec::with_capacity(20);
+        for &(res, _) in &STANDARD_RESIDUES {
+            if let Some(lp) = self.ha_hb_log_density(res, atom, v, d_mu) {
+                vals.push(lp);
+            }
+        }
+        if vals.is_empty() {
+            return 0.0;
+        }
+        let m = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let sum: f64 = vals.iter().map(|&x| (x - m).exp()).sum();
+        m + (sum / (vals.len() as f64)).ln()
+    }
+
+    /// Log-likelihood ratio for `"HA"` or `"HB"` against empirical all-atom priors (`d_mu` = `1H`
+    /// referencing offset), gracefully modeling Gly `HA2`/`HA3`, missing Gly `HB` (`gly_cb`),
+    /// and degenerate vs methylene `HB`/`HB2`/`HB3`.
+    pub fn llr_ha_hb(&self, res: &str, atom: &str, v: f64, d_mu: f64) -> f64 {
+        if !self.table.contains_key(res) {
+            return 0.0;
+        }
+        let Some(lp) = self.ha_hb_log_density(res, atom, v, d_mu) else {
+            return 0.02_f64.ln();
+        };
+        (lp - self.ha_hb_background(atom, v, d_mu)).max(-12.0)
     }
 
     fn typing_llr_atom(&self, res: &str, atom: &str, v: f64, allow_pro_imide_n: bool) -> f64 {
@@ -979,9 +1049,18 @@ pub const COVALENT_COIL_WEIGHT: f64 = 0.85;
 ///   Soc.* 1994, 116, 8466–8469; Schwarzinger et al., 2001) are dominated and inverted by folded
 ///   backbone `(phi, psi)` and hydrogen-bonding dispersion, and are kept at `0.0` per empirical
 ///   ablation.
+///
+/// Gap-aware variant of [`delta_covalent`] honoring optional residue numbering `seq_ids`.
+///
+/// Across a numbering gap (`seq_ids[k + 1] != seq_ids[k] + 1`), residue `k` does not precede
+/// residue `k + 1` in the polypeptide chain, so the `i+1` Proline gating term is zeroed.
 #[inline]
-pub fn delta_covalent(sequence: &[String], k: usize) -> (f64, f64, f64, f64) {
-    if k + 1 >= sequence.len() {
+pub fn delta_covalent_with_seq_ids(
+    sequence: &[String],
+    seq_ids: Option<&[i32]>,
+    k: usize,
+) -> (f64, f64, f64, f64) {
+    if k + 1 >= sequence.len() || !crate::sequence::is_adjacent_pair(seq_ids, k) {
         return (0.0, 0.0, 0.0, 0.0);
     }
     let res = sequence[k].as_str();
@@ -999,6 +1078,11 @@ pub fn delta_covalent(sequence: &[String], k: usize) -> (f64, f64, f64, f64) {
         _ => (-1.95, -1.80),
     };
     (0.0, scale * raw_ca, 0.0, scale * raw_c)
+}
+
+#[inline]
+pub fn delta_covalent(sequence: &[String], k: usize) -> (f64, f64, f64, f64) {
+    delta_covalent_with_seq_ids(sequence, None, k)
 }
 
 /// Extract the covalent shift adjustment in ppm for a named backbone atom (`"N"`, `"CA"`, `"CB"`, `"C"`).
@@ -1020,8 +1104,9 @@ pub fn expected_covalent_atom_offset(cov: (f64, f64, f64, f64), atom: &str) -> f
     covalent_atom_offset(cov, atom)
 }
 
-fn build_sequence_mixture(
+fn build_sequence_mixture_with_seq_ids(
     sequence: &[String],
+    seq_ids: Option<&[i32]>,
     priors: &Priors,
     atom: &str,
     is_im1: bool,
@@ -1031,10 +1116,16 @@ fn build_sequence_mixture(
         if sequence[k] == "PRO" {
             continue;
         }
+        if is_im1 && !crate::sequence::is_adjacent_pair(seq_ids, k - 1) {
+            continue;
+        }
         let target_idx = if is_im1 { k - 1 } else { k };
         let target = &sequence[target_idx];
         if priors.has(target, atom) {
-            let d_cov = covalent_atom_offset(delta_covalent(sequence, target_idx), atom);
+            let d_cov = covalent_atom_offset(
+                delta_covalent_with_seq_ids(sequence, seq_ids, target_idx),
+                atom,
+            );
             let entry = counts.entry(target.as_str()).or_insert((0, 0.0));
             entry.0 += 1;
             entry.1 += d_cov;
@@ -1156,12 +1247,25 @@ pub fn sync_detailed_reference_offsets(
 /// outlier-robust marginal mixture log-likelihood of observed spin-system shifts against
 /// sequence-weighted `Priors` (delegating directly to [`estimate_reference_offsets_detailed`]
 /// so the solver and `DatasetQcReport` share one canonical joint `(CA, CB, C')` estimator).
+/// Estimate `(dH, dN, dCA, dCB, dC)` global chemical-shift reference offsets against
+/// sequence-weighted `Priors` while honoring `seq_ids` numbering gaps.
+pub fn estimate_reference_offsets_with_seq_ids(
+    systems: &[SpinSystem],
+    sequence: &[String],
+    seq_ids: Option<&[i32]>,
+    priors: &Priors,
+) -> ShiftOffsets {
+    estimate_reference_offsets_detailed_with_seq_ids(systems, sequence, seq_ids, priors)
+        .to_shift_offsets()
+}
+
 pub fn estimate_reference_offsets(
     systems: &[SpinSystem],
     sequence: &[String],
     priors: &Priors,
 ) -> ShiftOffsets {
-    estimate_reference_offsets_detailed(systems, sequence, priors).to_shift_offsets()
+    estimate_reference_offsets_detailed_with_seq_ids(systems, sequence, None, priors)
+        .to_shift_offsets()
 }
 
 /// Unified joint `(CA, CB, C')` + `(H, N)` unlabelled reference offset estimator against
@@ -1177,6 +1281,16 @@ pub fn estimate_reference_offsets(
 pub fn estimate_reference_offsets_detailed(
     systems: &[SpinSystem],
     sequence: &[String],
+    priors: &Priors,
+) -> DetailedReferenceOffsets {
+    estimate_reference_offsets_detailed_with_seq_ids(systems, sequence, None, priors)
+}
+
+/// Gap-aware variant of [`estimate_reference_offsets_detailed`].
+pub fn estimate_reference_offsets_detailed_with_seq_ids(
+    systems: &[SpinSystem],
+    sequence: &[String],
+    seq_ids: Option<&[i32]>,
     priors: &Priors,
 ) -> DetailedReferenceOffsets {
     if systems.is_empty() {
@@ -1271,8 +1385,8 @@ pub fn estimate_reference_offsets_detailed(
     let round3 = |x: f64| (x * 1000.0).round() / 1000.0;
 
     let eval_c_curve = |atom: &str, obs: &[(f64, bool)], scale: f64, range_ppm: f64| -> Vec<f64> {
-        let mix0 = build_sequence_mixture(sequence, priors, atom, false);
-        let mixm1 = build_sequence_mixture(sequence, priors, atom, true);
+        let mix0 = build_sequence_mixture_with_seq_ids(sequence, seq_ids, priors, atom, false);
+        let mixm1 = build_sequence_mixture_with_seq_ids(sequence, seq_ids, priors, atom, true);
         (0..N_GRID_C)
             .map(|i| {
                 let d = MIN_C + (i as f64) * STEP_C;
@@ -1519,7 +1633,7 @@ pub fn estimate_reference_offsets_detailed(
         const ZERO_H: usize = 150;
         const MIN_H: f64 = -1.5;
         const STEP_H: f64 = 0.01;
-        let mix_h = build_sequence_mixture(sequence, priors, "H", false);
+        let mix_h = build_sequence_mixture_with_seq_ids(sequence, seq_ids, priors, "H", false);
         let l_h: Vec<f64> = (0..N_GRID_H)
             .map(|i| {
                 let d = MIN_H + (i as f64) * STEP_H;
@@ -1555,7 +1669,7 @@ pub fn estimate_reference_offsets_detailed(
     let n = if obs_n.len() < 5 || selected.len() < 6 {
         mk_tfv(obs_n.len())
     } else {
-        let mix_n = build_sequence_mixture(sequence, priors, "N", false);
+        let mix_n = build_sequence_mixture_with_seq_ids(sequence, seq_ids, priors, "N", false);
         let l_n: Vec<f64> = (0..N_GRID_C)
             .map(|i| {
                 let d = MIN_C + (i as f64) * STEP_C;

@@ -19,7 +19,7 @@ struct AnnealParams {
     total_steps: u32,
     step_offset: u32,
     chunk_steps: u32,
-    _pad: u32,
+    edge_active_off: u32,
     t_start: f32,
     t_end: f32,
     _pad2: vec2<f32>,
@@ -70,18 +70,22 @@ fn rand_below(st: ptr<function, vec4<u32>>, upper: u32) -> u32 {
     return next_u32(st) % max(upper, 1u);
 }
 
+fn edge_is_active(e: u32) -> bool {
+    return slots_packed[params.edge_active_off + e] != 0u;
+}
+
 fn eval_1_wg(wg_base: u32, k_len: u32, s_len: u32, k0: u32) -> f32 {
     var sc: f32 = 0.0;
     let s0 = wg_at[wg_base + k0];
     if (s0 >= 0) {
         sc = sc + u_mat[u32(s0) * k_len + k0];
-        if (k0 > 0u) {
+        if (k0 > 0u && edge_is_active(k0 - 1u)) {
             let a = wg_at[wg_base + k0 - 1u];
             if (a >= 0) {
                 sc = sc + p_mat[u32(a) * s_len + u32(s0)];
             }
         }
-        if (k0 + 1u < k_len) {
+        if (k0 + 1u < k_len && edge_is_active(k0)) {
             let b = wg_at[wg_base + k0 + 1u];
             if (b >= 0) {
                 sc = sc + p_mat[u32(s0) * s_len + u32(b)];
@@ -99,26 +103,28 @@ fn eval_2_wg(wg_base: u32, k_len: u32, s_len: u32, k_a: u32, k_b: u32) -> f32 {
     let s_hi = wg_at[wg_base + hi];
     if (s_lo >= 0) {
         sc = sc + u_mat[u32(s_lo) * k_len + lo];
-        if (lo > 0u) {
+        if (lo > 0u && edge_is_active(lo - 1u)) {
             let a = wg_at[wg_base + lo - 1u];
             if (a >= 0) {
                 sc = sc + p_mat[u32(a) * s_len + u32(s_lo)];
             }
         }
-        let b_lo = wg_at[wg_base + lo + 1u];
-        if (b_lo >= 0) {
-            sc = sc + p_mat[u32(s_lo) * s_len + u32(b_lo)];
+        if (edge_is_active(lo)) {
+            let b_lo = wg_at[wg_base + lo + 1u];
+            if (b_lo >= 0) {
+                sc = sc + p_mat[u32(s_lo) * s_len + u32(b_lo)];
+            }
         }
     }
     if (s_hi >= 0) {
         sc = sc + u_mat[u32(s_hi) * k_len + hi];
-        if (hi > lo + 1u) {
+        if (hi > lo + 1u && edge_is_active(hi - 1u)) {
             let a_hi = wg_at[wg_base + hi - 1u];
             if (a_hi >= 0) {
                 sc = sc + p_mat[u32(a_hi) * s_len + u32(s_hi)];
             }
         }
-        if (hi + 1u < k_len) {
+        if (hi + 1u < k_len && edge_is_active(hi)) {
             let b_hi = wg_at[wg_base + hi + 1u];
             if (b_hi >= 0) {
                 sc = sc + p_mat[u32(s_hi) * s_len + u32(b_hi)];
@@ -147,6 +153,9 @@ fn eval_block_wg(wg_base: u32, k_len: u32, s_len: u32, k1: u32, k2: u32, l: u32)
         let e0_start = select(0u, b0 - 1u, b0 > 0u);
         let e0_end = min(b0 + l, max_e);
         for (var e: u32 = e0_start; e < e0_end; e = e + 1u) {
+            if (!edge_is_active(e)) {
+                continue;
+            }
             let a = wg_at[wg_base + e];
             let b = wg_at[wg_base + e + 1u];
             if (a >= 0 && b >= 0) {
@@ -156,6 +165,9 @@ fn eval_block_wg(wg_base: u32, k_len: u32, s_len: u32, k1: u32, k2: u32, l: u32)
         let e1_start = max(b1 - 1u, e0_end);
         let e1_end = min(b1 + l, max_e);
         for (var e: u32 = e1_start; e < e1_end; e = e + 1u) {
+            if (!edge_is_active(e)) {
+                continue;
+            }
             let a = wg_at[wg_base + e];
             let b = wg_at[wg_base + e + 1u];
             if (a >= 0 && b >= 0) {
@@ -176,6 +188,9 @@ fn eval_total_wg(wg_base: u32, k_len: u32, s_len: u32) -> f32 {
     }
     if (k_len > 1u) {
         for (var e: u32 = 0u; e + 1u < k_len; e = e + 1u) {
+            if (!edge_is_active(e)) {
+                continue;
+            }
             let a = wg_at[wg_base + e];
             let b = wg_at[wg_base + e + 1u];
             if (a >= 0 && b >= 0) {
@@ -426,13 +441,13 @@ fn eval_1_global(at_base: u32, k_len: u32, s_len: u32, k0: u32) -> f32 {
     let s0 = at_state[at_base + k0];
     if (s0 >= 0) {
         sc = sc + u_mat[u32(s0) * k_len + k0];
-        if (k0 > 0u) {
+        if (k0 > 0u && edge_is_active(k0 - 1u)) {
             let a = at_state[at_base + k0 - 1u];
             if (a >= 0) {
                 sc = sc + p_mat[u32(a) * s_len + u32(s0)];
             }
         }
-        if (k0 + 1u < k_len) {
+        if (k0 + 1u < k_len && edge_is_active(k0)) {
             let b = at_state[at_base + k0 + 1u];
             if (b >= 0) {
                 sc = sc + p_mat[u32(s0) * s_len + u32(b)];
@@ -450,26 +465,28 @@ fn eval_2_global(at_base: u32, k_len: u32, s_len: u32, k_a: u32, k_b: u32) -> f3
     let s_hi = at_state[at_base + hi];
     if (s_lo >= 0) {
         sc = sc + u_mat[u32(s_lo) * k_len + lo];
-        if (lo > 0u) {
+        if (lo > 0u && edge_is_active(lo - 1u)) {
             let a = at_state[at_base + lo - 1u];
             if (a >= 0) {
                 sc = sc + p_mat[u32(a) * s_len + u32(s_lo)];
             }
         }
-        let b_lo = at_state[at_base + lo + 1u];
-        if (b_lo >= 0) {
-            sc = sc + p_mat[u32(s_lo) * s_len + u32(b_lo)];
+        if (edge_is_active(lo)) {
+            let b_lo = at_state[at_base + lo + 1u];
+            if (b_lo >= 0) {
+                sc = sc + p_mat[u32(s_lo) * s_len + u32(b_lo)];
+            }
         }
     }
     if (s_hi >= 0) {
         sc = sc + u_mat[u32(s_hi) * k_len + hi];
-        if (hi > lo + 1u) {
+        if (hi > lo + 1u && edge_is_active(hi - 1u)) {
             let a_hi = at_state[at_base + hi - 1u];
             if (a_hi >= 0) {
                 sc = sc + p_mat[u32(a_hi) * s_len + u32(s_hi)];
             }
         }
-        if (hi + 1u < k_len) {
+        if (hi + 1u < k_len && edge_is_active(hi)) {
             let b_hi = at_state[at_base + hi + 1u];
             if (b_hi >= 0) {
                 sc = sc + p_mat[u32(s_hi) * s_len + u32(b_hi)];
@@ -498,6 +515,9 @@ fn eval_block_global(at_base: u32, k_len: u32, s_len: u32, k1: u32, k2: u32, l: 
         let e0_start = select(0u, b0 - 1u, b0 > 0u);
         let e0_end = min(b0 + l, max_e);
         for (var e: u32 = e0_start; e < e0_end; e = e + 1u) {
+            if (!edge_is_active(e)) {
+                continue;
+            }
             let a = at_state[at_base + e];
             let b = at_state[at_base + e + 1u];
             if (a >= 0 && b >= 0) {
@@ -507,6 +527,9 @@ fn eval_block_global(at_base: u32, k_len: u32, s_len: u32, k1: u32, k2: u32, l: 
         let e1_start = max(b1 - 1u, e0_end);
         let e1_end = min(b1 + l, max_e);
         for (var e: u32 = e1_start; e < e1_end; e = e + 1u) {
+            if (!edge_is_active(e)) {
+                continue;
+            }
             let a = at_state[at_base + e];
             let b = at_state[at_base + e + 1u];
             if (a >= 0 && b >= 0) {
@@ -527,6 +550,9 @@ fn eval_total_global(at_base: u32, k_len: u32, s_len: u32) -> f32 {
     }
     if (k_len > 1u) {
         for (var e: u32 = 0u; e + 1u < k_len; e = e + 1u) {
+            if (!edge_is_active(e)) {
+                continue;
+            }
             let a = at_state[at_base + e];
             let b = at_state[at_base + e + 1u];
             if (a >= 0 && b >= 0) {

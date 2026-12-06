@@ -31,6 +31,10 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
+use nmr_core::assigned_peaks::{
+    assign_peaks_from_reference, assign_peaks_from_result, write_assigned_peaks_sparky_dir,
+    write_assigned_peaks_tsv, AssignedPeak,
+};
 use nmr_core::bayes_sa::{
     solve_bayes_sa_from_peaks, BayesSaConfig, BayesSaReport, LockedAssignment,
 };
@@ -76,7 +80,7 @@ use nmr_core::paramagnetic::{
     parse_metal_ligands, refine_metal_position_and_tensor, DeltaChiTensor,
     ParamagneticAssignConfig, ParamagneticAssignReport, ParamagneticSolverMode, PcsObservation,
 };
-use nmr_core::peaks::{read_peaks, write_peaks, Peak, EXPERIMENT_NAMES};
+use nmr_core::peaks::{is_backbone_experiment, read_peaks, write_peaks, Peak};
 use nmr_core::picker::{
     corroborated_re_pick_3d, pick_c13_hsqc_2d, pick_hsqc_2d, pick_triple_3d,
     CorroboratedRepickConfig, PickerConfig, StripBank3D,
@@ -218,7 +222,7 @@ fn usage() -> String {
        ferric fetch-bmrb      --id <bmrb_id> [--dest <dir>] [--dry-run] [--all-archives] [--max-bytes <bytes>]\n\
        ferric process         --in <fid_dir> --out <path_or_dir> [--exp <EXP>] [--recipe <json>] [--crop-h 5.5:11.5] [--no-crop] [--lp] [--auto-phase] [--phase-x P0:P1] [--phase-y P0:P1] [--phase-z P0:P1] [--hilbert] [--nus-method fista|ist]\n\
        ferric e2e-benchmark   [--star data/fixtures/synthetic_ubiquitin.str] [--noise 1.0] [--seed 42]\n\
-       ferric assign          [--peaks <peaks.tsv>] [--hsqc <path>] (--seq <SEQ|fasta> | --star <ref.str>) --out <prefix> [--regime globular|idp-13c|idp-joint|paramagnetic] [--hncacb-polarity auto|cb-negative|cb-positive] [--roots all|hnco] [--cas X=path ...] [--af-structure <model.cif|pdb>] [--af-pae <pae.json>] [--noesy-15n <noesy.tsv|nef>] [--af-weight 0.65] [--af-clamp-nats 4.0] [--metal-ligands <SPEC>] [--r-bleach 11.0] [--pdb <model.pdb>] [--pcs <pcs.tsv>] [--temp-k 298.15] [--ph <f64>] [--con <path>] [--caco <path>] [--canco <path>] [--cbcacon <path>] [--cccon <path>] [--ncaco <path>] [--hncacon <path> ...] [--hncaconh <path>] [--solver evo-graph|standard|bayes-sa] [--engine auto|gpu|cpu] [--runs 16] [--steps 1500] [--assign-cost 0.0] [--no-auto-ref] [--locks <SPEC>] [--json-out <path>] [--nef-out <path>] [--report-out <path>] [--priors priors.json] [-v]\n\
+       ferric assign          [--peaks <peaks.tsv>] [--hsqc <path>] (--seq <SEQ|fasta|file.seq> | --star <ref.str>) [--first-seq-id <N> | --start-res <N>] --out <prefix> [--regime globular|idp-13c|idp-joint|paramagnetic] [--hncacb-polarity auto|cb-negative|cb-positive] [--roots all|hnco] [--cas X=path ...] [--af-structure <model.cif|pdb>] [--af-pae <pae.json>] [--noesy-15n <noesy.tsv|nef>] [--af-weight 0.65] [--af-clamp-nats 4.0] [--metal-ligands <SPEC>] [--r-bleach 11.0] [--pdb <model.pdb>] [--pcs <pcs.tsv>] [--temp-k 298.15] [--ph <f64>] [--con <path>] [--caco <path>] [--canco <path>] [--cbcacon <path>] [--cccon <path>] [--ncaco <path>] [--hncacon <path> ...] [--hncaconh <path>] [--solver evo-graph|standard|bayes-sa] [--engine auto|gpu|cpu] [--runs 16] [--steps 1500] [--assign-cost 0.0] [--no-auto-ref] [--locks <SPEC>] [--assigned-peaks-out <path>] [--sparky-peaks-dir <dir>] [--json-out <path>] [--nef-out <path>] [--report-out <path>] [--priors priors.json] [-v]\n\
        ferric propensity      --shifts <assigned.str|assigned.nef> [--temp-k 298.15] [--ph <f64>] [--format tsv|json] [-o <out_path>]\n\
        ferric torsions        --shifts <assigned.str|assigned.nef> -o <out.tsv|out.nef|out.json> [--include-chi1] [--exclude-pdb <ids>] [--exclude-bmrb <ids>] [--exclude-topology <id>]\n\
        ferric af-validate     --structure <model.cif|model.pdb> [--pae <pae.json>] --shifts <assigned.str|assigned.nef> [--s2 <modelfree.tsv>] [--fetch-uniprot <id> --cache-dir <dir>] [--exclude-pdb <ids>] [--exclude-bmrb <ids>] [-o <out.json|out.tsv|report.html>]\n\
@@ -242,7 +246,7 @@ fn usage() -> String {
        ferric nef-import      --in <project.nef> [--out-star <shifts.str>] [--out-peaks <peaks.tsv>]\n\
        ferric nef-export      --star <shifts.str> [--peaks <peaks.tsv>] --out <project.nef> [--name <entry>]\n\
        ferric report          --star|--shifts <shifts.str|shifts.nef> [--peaks <peaks.tsv>] [--pdb <ensemble.pdb>] [--rdc <rdcs.tsv|rdcs.nef>] [--idp-propensity] [--temp-k 298.15] [--ph <f64>] --out <report.html> [--title <name>]\n\
-       ferric pipeline        (--seq <SEQ|fasta> (--hsqc <path> [--triple EXP=path ...] | --fid-hsqc <dir> [--fid-triple EXP=dir ...] | --fid <dir> | --peaks <peaks.tsv>) | --star <entry.str> | --nef <project.nef>) --out-dir <dir> [--regime globular|idp-13c|idp-joint|paramagnetic] [--hncacb-polarity auto|cb-negative|cb-positive] [--roots all|hnco] [--cas X=path ...] [--hncacon <path> ...] [--hncaconh <path>] [--metal-ligands <SPEC>] [--pdb <model.pdb>] [--pcs <pcs.tsv>] [--temp-k 298.15] [--ph <f64>] [--idp-propensity] [--recipe <json>] [--no-crop] [--lp] [--auto-phase] [--solver evo-graph|standard|bayes-sa] [--no-auto-ref] [--locks <SPEC>] [--method classical|neural] [--engine auto|gpu|cpu] [--fold] [--pdb-ref <ref.pdb>]\n\
+       ferric pipeline        (--seq <SEQ|fasta|file.seq> (--hsqc <path> [--triple EXP=path ...] | --fid-hsqc <dir> [--fid-triple EXP=dir ...] | --fid <dir> | --peaks <peaks.tsv>) | --star <entry.str> | --nef <project.nef>) [--first-seq-id <N> | --start-res <N>] --out-dir <dir> [--regime globular|idp-13c|idp-joint|paramagnetic] [--hncacb-polarity auto|cb-negative|cb-positive] [--roots all|hnco] [--cas X=path ...] [--hncacon <path> ...] [--hncaconh <path>] [--metal-ligands <SPEC>] [--pdb <model.pdb>] [--pcs <pcs.tsv>] [--temp-k 298.15] [--ph <f64>] [--idp-propensity] [--recipe <json>] [--no-crop] [--lp] [--auto-phase] [--solver evo-graph|standard|bayes-sa] [--no-auto-ref] [--locks <SPEC>] [--method classical|neural] [--engine auto|gpu|cpu] [--fold] [--pdb-ref <ref.pdb>]\n\
        ferric serve           [--bind 127.0.0.1:8080] [--storage ./jobs]\n\
        ferric mcp             [--transport stdio|http] [--root <dir> ...] [--mode read-only|read-write] [--bind 127.0.0.1:<port>] [--token <bearer>]\n\
        ferric mcp-config      --client antigravity|claude-desktop|cursor [--root <dir> ...] [--mode read-only|read-write] [--bridge-port <port>] [-o <out.json>]\n\
@@ -566,6 +570,7 @@ pub(crate) fn build_bayes_sa_config_cli(
                 seq_index: residue_idx,
             })
             .collect(),
+        seq_ids: score_cfg.seq_ids.clone(),
         ..base
     };
     tol_overrides.apply_to(&mut cfg.tolerances);
@@ -1524,6 +1529,7 @@ fn cmd_benchmark(args: &[String]) -> Result<(), String> {
         assign_cost,
         auto_reference,
         locked_assignments,
+        seq_ids: (!ref_data.seq_ids.is_empty()).then(|| ref_data.seq_ids.clone()),
         ..ScoreConfig::default()
     };
 
@@ -2782,6 +2788,10 @@ fn is_hn_triple_name(exp_raw: &str) -> bool {
             | "HNCOCACB"
             | "HNCA"
             | "HNCOCA"
+            | "HNCAHA"
+            | "HBHACONH"
+            | "HBHACONNH"
+            | "HBHACOCANH"
     )
 }
 
@@ -2879,6 +2889,7 @@ fn load_joint_idp_dataset_from_cli(
     for (exp_norm, path) in hn_triples {
         let canon_exp = match exp_norm.as_str() {
             "HNCOCACB" => "CBCACONH".to_string(),
+            "HBHACONNH" | "HBHACOCANH" => "HBHACONH".to_string(),
             other => other.to_string(),
         };
         if is_probable_peak_tsv(&path) {
@@ -3828,6 +3839,8 @@ fn cmd_assign(args: &[String]) -> Result<(), String> {
     let mut seq_arg: Option<String> = None;
     let mut star_arg: Option<String> = None;
     let mut out_arg: Option<String> = None;
+    let mut assigned_peaks_out_path: Option<PathBuf> = None;
+    let mut sparky_peaks_dir: Option<PathBuf> = None;
     let mut json_out_path: Option<PathBuf> = None;
     let mut nef_out_path: Option<PathBuf> = None;
     let mut report_out_path: Option<PathBuf> = None;
@@ -3893,6 +3906,18 @@ fn cmd_assign(args: &[String]) -> Result<(), String> {
             "--out" | "-o" => {
                 i += 1;
                 out_arg = args.get(i).cloned();
+            }
+            "--assigned-peaks-out" => {
+                i += 1;
+                assigned_peaks_out_path = Some(PathBuf::from(
+                    args.get(i).ok_or("missing --assigned-peaks-out")?,
+                ));
+            }
+            "--sparky-peaks-dir" => {
+                i += 1;
+                sparky_peaks_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("missing --sparky-peaks-dir")?,
+                ));
             }
             "--json-out" => {
                 i += 1;
@@ -4026,11 +4051,12 @@ fn cmd_assign(args: &[String]) -> Result<(), String> {
                 solver = parse_solver(args.get(i).ok_or("missing --solver")?)?;
                 solver_explicit = true;
             }
-            "--first-seq-id" => {
+            "--first-seq-id" | "--start-res" => {
+                let flag = args[i].as_str();
                 i += 1;
                 first_seq_id = args
                     .get(i)
-                    .ok_or("missing --first-seq-id")?
+                    .ok_or_else(|| format!("missing {flag}"))?
                     .parse()
                     .map_err(|e| format!("{e}"))?;
             }
@@ -4237,6 +4263,9 @@ fn cmd_assign(args: &[String]) -> Result<(), String> {
 
     let str_out = out_prefix.with_extension("str");
     let tsv_out = out_prefix.with_extension("tsv");
+    let assigned_peaks_out = assigned_peaks_out_path
+        .clone()
+        .unwrap_or_else(|| default_assigned_peaks_tsv_path(&out_prefix));
 
     match regime {
         RegimeKind::Idp13C => {
@@ -4261,6 +4290,9 @@ fn cmd_assign(args: &[String]) -> Result<(), String> {
             )?;
             write_star_with_header(&str_out, &wf.pred, Some(&wf.conf), Some(&wf.star_header))?;
             write_shifts_tsv(&tsv_out, &wf.pred, &wf.conf)?;
+            if assigned_peaks_out_path.is_some() || sparky_peaks_dir.is_some() {
+                emit_assigned_peaks_outputs(&[], &assigned_peaks_out, sparky_peaks_dir.as_deref())?;
+            }
             let n_hc = wf.conf.values().filter(|&&c| c >= 0.8).count();
             let n_pro_res = sequence.iter().filter(|r| r.as_str() == "PRO").count();
             let n_pro_with_shifts = sequence
@@ -4320,6 +4352,15 @@ fn cmd_assign(args: &[String]) -> Result<(), String> {
             let dt_solve = t_solve.elapsed().as_secs_f64();
             write_joint_idp_star(&str_out, &wf)?;
             write_joint_shifts_tsv(&tsv_out, &wf)?;
+            let mut tol = Tolerances::default();
+            tol_overrides.apply_to(&mut tol);
+            let assigned_peaks =
+                assign_peaks_from_reference(&dataset.hn_peaks, &wf.pred, Some(&wf.conf), &tol);
+            emit_assigned_peaks_outputs(
+                &assigned_peaks,
+                &assigned_peaks_out,
+                sparky_peaks_dir.as_deref(),
+            )?;
 
             if let Some(ref jp) = json_out_path {
                 if let Some(parent) = jp.parent() {
@@ -4370,7 +4411,12 @@ fn cmd_assign(args: &[String]) -> Result<(), String> {
                 wf.result.fitted_offsets.d_c,
                 wf.result.fitted_offsets.d_n,
             );
-            println!("wrote {} and {}", str_out.display(), tsv_out.display());
+            print_assign_outputs_summary(
+                &str_out,
+                &tsv_out,
+                &assigned_peaks_out,
+                sparky_peaks_dir.as_deref(),
+            );
             Ok(())
         }
         RegimeKind::Paramagnetic => {
@@ -4388,6 +4434,7 @@ fn cmd_assign(args: &[String]) -> Result<(), String> {
                 assign_cost,
                 auto_reference,
                 locked_assignments,
+                seq_ids: (!seq_ids.is_empty()).then(|| seq_ids.clone()),
                 ..ScoreConfig::default()
             };
             let engine_req = engine_req_opt.unwrap_or(EngineRequest::Auto);
@@ -4436,6 +4483,22 @@ fn cmd_assign(args: &[String]) -> Result<(), String> {
             }
             write_star_with_header(&str_out, &pred, Some(&conf), Some(&hdr))?;
             write_shifts_tsv(&tsv_out, &pred, &conf)?;
+            let mut tol = Tolerances::default();
+            tol_overrides.apply_to(&mut tol);
+            let assigned_peaks = assign_peaks_from_result(
+                &peaks,
+                &systems,
+                &result,
+                &sequence,
+                &seq_ids,
+                Some(&pred),
+                &tol,
+            );
+            emit_assigned_peaks_outputs(
+                &assigned_peaks,
+                &assigned_peaks_out,
+                sparky_peaks_dir.as_deref(),
+            )?;
             let n_hc = conf.values().filter(|&&c| c >= 0.8).count();
             println!(
                 "[{}] regime=paramagnetic | {} clusters, {} blind-zone residues ({} abstained) | {} spin systems; {} residues assigned ({n_hc} with confidence >= 0.8)",
@@ -4446,7 +4509,12 @@ fn cmd_assign(args: &[String]) -> Result<(), String> {
                 systems.len(),
                 conf.len(),
             );
-            println!("wrote {} and {}", str_out.display(), tsv_out.display());
+            print_assign_outputs_summary(
+                &str_out,
+                &tsv_out,
+                &assigned_peaks_out,
+                sparky_peaks_dir.as_deref(),
+            );
             Ok(())
         }
         RegimeKind::Globular => {
@@ -4464,6 +4532,7 @@ fn cmd_assign(args: &[String]) -> Result<(), String> {
                 assign_cost,
                 auto_reference,
                 locked_assignments,
+                seq_ids: (!seq_ids.is_empty()).then(|| seq_ids.clone()),
                 ..ScoreConfig::default()
             };
             let engine_opt = match engine_req_opt {
@@ -4583,6 +4652,22 @@ fn cmd_assign(args: &[String]) -> Result<(), String> {
             };
             write_star_with_header(&str_out, &pred, Some(&conf), star_hdr.as_deref())?;
             write_shifts_tsv(&tsv_out, &pred, &conf)?;
+            let mut tol = Tolerances::default();
+            tol_overrides.apply_to(&mut tol);
+            let assigned_peaks = assign_peaks_from_result(
+                &peaks,
+                &wf.systems,
+                &wf.result,
+                &sequence,
+                &seq_ids,
+                Some(&pred),
+                &tol,
+            );
+            emit_assigned_peaks_outputs(
+                &assigned_peaks,
+                &assigned_peaks_out,
+                sparky_peaks_dir.as_deref(),
+            )?;
 
             let n_hc = conf.values().filter(|&&c| c >= 0.8).count();
             if let Some(ref jp) = json_out_path {
@@ -4604,8 +4689,13 @@ fn cmd_assign(args: &[String]) -> Result<(), String> {
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("ferric_project");
-                let nef_doc =
-                    NefDocument::from_reference_and_peaks(entry_name, &pred, Some(&conf), &peaks);
+                let nef_doc = NefDocument::from_reference_and_assigned_peaks(
+                    entry_name,
+                    &pred,
+                    Some(&conf),
+                    &assigned_peaks,
+                    "A",
+                );
                 write_nef_with_optional_header(np, &nef_doc, star_hdr.as_deref())?;
             }
             if let Some(ref rp) = report_out_path {
@@ -4655,32 +4745,80 @@ fn cmd_assign(args: &[String]) -> Result<(), String> {
                 hc_msg,
                 wf.detailed_offsets.format_compact(),
             );
-            println!("wrote {} and {}", str_out.display(), tsv_out.display());
+            print_assign_outputs_summary(
+                &str_out,
+                &tsv_out,
+                &assigned_peaks_out,
+                sparky_peaks_dir.as_deref(),
+            );
             Ok(())
         }
     }
 }
 
-fn parse_sequence_arg(sq: &str, first_seq_id: i32) -> Result<(Vec<String>, Vec<i32>), String> {
-    let raw = if Path::new(sq).exists() {
-        let txt = fs::read_to_string(sq).map_err(|e| format!("{e}"))?;
-        txt.lines()
-            .filter(|l| !l.trim_start().starts_with('>'))
-            .map(|l| l.trim())
-            .collect::<String>()
-    } else {
-        sq.to_string()
-    };
-    let seq: Vec<String> = raw
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .map(|c| one_to_three(c).to_string())
-        .collect();
-    if seq.is_empty() {
-        return Err("empty sequence provided to --seq".to_string());
+fn default_assigned_peaks_tsv_path(out_prefix: &Path) -> PathBuf {
+    let str_out = out_prefix.with_extension("str");
+    let stem = str_out
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("assigned");
+    str_out.with_file_name(format!("{stem}_assigned_peaks.tsv"))
+}
+
+fn emit_assigned_peaks_outputs(
+    assigned_peaks: &[AssignedPeak],
+    tsv_path: &Path,
+    sparky_dir_opt: Option<&Path>,
+) -> Result<(), String> {
+    write_assigned_peaks_tsv(tsv_path, assigned_peaks)?;
+    if let Some(sdir) = sparky_dir_opt {
+        write_assigned_peaks_sparky_dir(sdir, assigned_peaks)?;
     }
-    let ids: Vec<i32> = (first_seq_id..first_seq_id + (seq.len() as i32)).collect();
-    Ok((seq, ids))
+    Ok(())
+}
+
+fn print_assign_outputs_summary(
+    str_out: &Path,
+    tsv_out: &Path,
+    assigned_peaks_out: &Path,
+    sparky_dir_opt: Option<&Path>,
+) {
+    if let Some(sdir) = sparky_dir_opt {
+        println!(
+            "wrote {}, {}, {}, and Sparky lists in {}",
+            str_out.display(),
+            tsv_out.display(),
+            assigned_peaks_out.display(),
+            sdir.display()
+        );
+    } else {
+        println!(
+            "wrote {}, {}, and {}",
+            str_out.display(),
+            tsv_out.display(),
+            assigned_peaks_out.display()
+        );
+    }
+}
+
+fn parse_sequence_arg(sq: &str, first_seq_id: i32) -> Result<(Vec<String>, Vec<i32>), String> {
+    let p = Path::new(sq);
+    if p.exists() {
+        return nmr_core::sequence::read_sequence_file(p, first_seq_id);
+    }
+    let lower = sq.to_ascii_lowercase();
+    if !sq.contains('\n')
+        && !sq.contains('\r')
+        && (lower.ends_with(".seq")
+            || lower.ends_with(".fasta")
+            || lower.ends_with(".fa")
+            || lower.ends_with(".txt")
+            || sq.contains('/')
+            || sq.contains('\\'))
+    {
+        return Err(format!("sequence file not found: {sq}"));
+    }
+    nmr_core::sequence::parse_sequence_text(sq, first_seq_id)
 }
 
 fn write_shifts_tsv(
@@ -6309,7 +6447,7 @@ fn run_sidechain(args: &[String]) -> Result<(), String> {
             let mut sc = Vec::new();
             let mut ar = Vec::new();
             for p in loaded {
-                if EXPERIMENT_NAMES.contains(&p.exp.as_str()) {
+                if is_backbone_experiment(&p.exp) {
                     bb.push(p);
                 } else if AROMATIC_EXPERIMENTS.contains(&p.exp.as_str()) || p.exp == "AROM_HB_NOE" {
                     ar.push(p);
@@ -7707,11 +7845,12 @@ fn cmd_pipeline(args: &[String]) -> Result<(), String> {
                 i += 1;
                 seq_arg = args.get(i).cloned();
             }
-            "--first-seq-id" => {
+            "--first-seq-id" | "--start-res" => {
+                let flag = args[i].as_str();
                 i += 1;
                 first_seq_id = args
                     .get(i)
-                    .ok_or("missing --first-seq-id")?
+                    .ok_or_else(|| format!("missing {flag}"))?
                     .parse()
                     .map_err(|e| format!("{e}"))?;
             }
@@ -8352,9 +8491,20 @@ fn cmd_pipeline(args: &[String]) -> Result<(), String> {
         let nef_out = dir.join("result.nef");
         let html_out = dir.join("report.html");
         let prop_out = dir.join("propensity.tsv");
+        let assigned_peaks_out = dir.join("assigned_peaks.tsv");
+        let sparky_peaks_out = dir.join("assigned_peaks_sparky");
 
         write_joint_idp_star(&star_out, &wf)?;
         write_joint_shifts_tsv(&tsv_out, &wf)?;
+        let mut tol = Tolerances::default();
+        tol_overrides.apply_to(&mut tol);
+        let assigned_peaks =
+            assign_peaks_from_reference(&dataset.hn_peaks, &wf.pred, Some(&wf.conf), &tol);
+        emit_assigned_peaks_outputs(
+            &assigned_peaks,
+            &assigned_peaks_out,
+            Some(&sparky_peaks_out),
+        )?;
         let json_txt = render_joint_idp_json(&wf)?;
         fs::write(&json_out, format!("{json_txt}\n")).map_err(|e| format!("{e}"))?;
         write_joint_idp_nef(&nef_out, &project_name, &wf, &dataset.hn_peaks)?;
@@ -8389,7 +8539,7 @@ fn cmd_pipeline(args: &[String]) -> Result<(), String> {
         let dt_total = t_total.elapsed().as_secs_f64();
         let (pro_ok, pro_tot) = wf.result.proline_bridge_recovery;
         println!(
-            "[{}] Pipeline '{}' (idp-joint, QC={}, Pro={pro_ok}/{pro_tot}) completed in {:.2}s (solve {:.2}s) -> {}, {}, {}, {}, {}, {}",
+            "[{}] Pipeline '{}' (idp-joint, QC={}, Pro={pro_ok}/{pro_tot}) completed in {:.2}s (solve {:.2}s) -> {}, {}, {}, {}, {}, {}, {}, {}",
             wf.engine_label,
             project_name,
             wf.result.qc_verdict,
@@ -8397,6 +8547,8 @@ fn cmd_pipeline(args: &[String]) -> Result<(), String> {
             dt_solve,
             star_out.display(),
             tsv_out.display(),
+            assigned_peaks_out.display(),
+            sparky_peaks_out.display(),
             json_out.display(),
             prop_out.display(),
             nef_out.display(),
@@ -8512,7 +8664,7 @@ fn cmd_pipeline(args: &[String]) -> Result<(), String> {
             (r.sequence, r.seq_ids, nm)
         } else {
             return Err(
-                "pipeline with --fid / --fid-hsqc requires --seq <SEQ|fasta> (or --star)"
+                "pipeline with --fid / --fid-hsqc requires --seq <SEQ|fasta|file.seq> (or --star)"
                     .to_string(),
             );
         };
@@ -8562,7 +8714,9 @@ fn cmd_pipeline(args: &[String]) -> Result<(), String> {
                 .to_string();
             (r.sequence, r.seq_ids, nm)
         } else {
-            return Err("pipeline with --hsqc requires --seq <SEQ|fasta> (or --star)".to_string());
+            return Err(
+                "pipeline with --hsqc requires --seq <SEQ|fasta|file.seq> (or --star)".to_string(),
+            );
         };
         let (roots, pks, method_label, audits) = pick_spectra_bundle_with_audit(
             hp,
@@ -8602,7 +8756,9 @@ fn cmd_pipeline(args: &[String]) -> Result<(), String> {
                 .to_string();
             (r.sequence, r.seq_ids, nm)
         } else {
-            return Err("pipeline with --peaks requires --seq <SEQ|fasta> (or --star)".to_string());
+            return Err(
+                "pipeline with --peaks requires --seq <SEQ|fasta|file.seq> (or --star)".to_string(),
+            );
         };
         let pks = read_peaks(pp)?;
         (
@@ -8627,7 +8783,7 @@ fn cmd_pipeline(args: &[String]) -> Result<(), String> {
         (r, pks, name_arg.unwrap_or(nm))
     } else {
         return Err(
-            "pipeline requires (--seq <SEQ|fasta> + (--fid <dir> | --fid-hsqc <dir> [--fid-triple EXP=dir ...] | --hsqc <path> [--triple EXP=path ...] | --peaks <peaks.tsv>)), --star <entry.str>, or --nef <project.nef>"
+            "pipeline requires (--seq <SEQ|fasta|file.seq> + (--fid <dir> | --fid-hsqc <dir> [--fid-triple EXP=dir ...] | --hsqc <path> [--triple EXP=path ...] | --peaks <peaks.tsv>)), --star <entry.str>, or --nef <project.nef>"
                 .to_string(),
         );
     };
@@ -8645,10 +8801,13 @@ fn cmd_pipeline(args: &[String]) -> Result<(), String> {
         assign_cost,
         auto_reference,
         locked_assignments,
+        seq_ids: (!base_ref.seq_ids.is_empty()).then(|| base_ref.seq_ids.clone()),
         ..ScoreConfig::default()
     };
     let t_solve = Instant::now();
     let peaks_out = dir.join("peaks.tsv");
+    let assigned_peaks_out = dir.join("assigned_peaks.tsv");
+    let sparky_peaks_out = dir.join("assigned_peaks_sparky");
     let star_out = dir.join("shifts.str");
     let tsv_out = dir.join("shifts.tsv");
     let nef_out = dir.join("result.nef");
@@ -8807,6 +8966,22 @@ fn cmd_pipeline(args: &[String]) -> Result<(), String> {
     };
 
     write_peaks(&peaks_out, &peaks)?;
+    let mut tol = Tolerances::default();
+    tol_overrides.apply_to(&mut tol);
+    let assigned_peaks = assign_peaks_from_result(
+        &peaks,
+        &systems,
+        &result,
+        &base_ref.sequence,
+        &base_ref.seq_ids,
+        Some(&pred_ref),
+        &tol,
+    );
+    emit_assigned_peaks_outputs(
+        &assigned_peaks,
+        &assigned_peaks_out,
+        Some(&sparky_peaks_out),
+    )?;
     write_star_with_header(&star_out, &pred_ref, Some(&conf), star_hdr.as_deref())?;
     write_shifts_tsv(&tsv_out, &pred_ref, &conf)?;
     if let Some(ref qcr) = qc_opt {
@@ -8833,8 +9008,13 @@ fn cmd_pipeline(args: &[String]) -> Result<(), String> {
         }
         let _ = fs::write(&qc_out, format!("{base_json}\n"));
     }
-    let nef_doc =
-        NefDocument::from_reference_and_peaks(&project_name, &pred_ref, Some(&conf), &peaks);
+    let nef_doc = NefDocument::from_reference_and_assigned_peaks(
+        &project_name,
+        &pred_ref,
+        Some(&conf),
+        &assigned_peaks,
+        "A",
+    );
     write_nef_with_optional_header(&nef_out, &nef_doc, star_hdr.as_deref())?;
 
     let mut rep = ReportInput::new(&project_name, pred_ref.clone(), conf.clone());
@@ -8896,13 +9076,15 @@ fn cmd_pipeline(args: &[String]) -> Result<(), String> {
     write_quality_report_html(&html_out, &rep)?;
     let dt_total = t_total.elapsed().as_secs_f64();
     println!(
-        "[{engine_label}] Pipeline '{}' completed in {:.2}s (solve {:.2}s) -> {}, {}, {}, {}, {}",
+        "[{engine_label}] Pipeline '{}' completed in {:.2}s (solve {:.2}s) -> {}, {}, {}, {}, {}, {}, {}",
         project_name,
         dt_total,
         dt_solve,
         star_out.display(),
         tsv_out.display(),
         peaks_out.display(),
+        assigned_peaks_out.display(),
+        sparky_peaks_out.display(),
         nef_out.display(),
         html_out.display()
     );
@@ -11464,6 +11646,224 @@ seq#\tresidue\tH\tN\tC\tCA\tsidechains
             .ferric_provisional_status
             .as_deref()
             .is_some_and(|s| s.contains("PROVISIONAL (QC=ABSTAIN)")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_seq_file_start_res_alias_and_gap_propagation() {
+        let u = usage();
+        assert!(u.contains("--seq <SEQ|fasta|file.seq>"));
+        assert!(u.contains("--first-seq-id <N>"));
+        assert!(u.contains("--start-res <N>"));
+
+        let dir = env::temp_dir().join(format!("ferric_cli_seq_resnr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // 1. parse_sequence_arg routes .seq with negative start, gap, aliases, and comments
+        let seq_file = dir.join("frag.seq");
+        fs::write(
+            &seq_file,
+            "! comment\nGLY -2\nHID -1\nCYSS 0\n! gap 1..3 omitted\nALA 4\nVAL 5\n",
+        )
+        .expect("write .seq");
+        let (seq, ids) = parse_sequence_arg(seq_file.to_str().unwrap(), 99).expect(".seq arg");
+        assert_eq!(seq, vec!["GLY", "HIS", "CYS", "ALA", "VAL"]);
+        assert_eq!(ids, vec![-2, -1, 0, 4, 5]);
+
+        let dup_file = dir.join("dup.seq");
+        fs::write(&dup_file, "ALA 4\nGLY 4\n").expect("write dup .seq");
+        assert!(parse_sequence_arg(dup_file.to_str().unwrap(), 1).is_err());
+
+        // 2. cmd_assign accepts --start-res -5 on raw 1-letter & writes shifted seq_ids
+        let peaks_tsv = dir.join("peaks.tsv");
+        let sim_ref = Reference::new(
+            vec![
+                "MET".to_string(),
+                "ALA".to_string(),
+                "SER".to_string(),
+                "VAL".to_string(),
+            ],
+            vec![-5, -4, -3, -2],
+        );
+        let priors = Priors::default();
+        let (mut sim_ref_shifts, _) = (sim_ref.clone(), ());
+        for (k, aa) in sim_ref_shifts.sequence.iter().enumerate() {
+            for (atom, &(mu, _)) in priors.table.get(aa).unwrap() {
+                if atom == "H" && k == 0 {
+                    continue;
+                }
+                sim_ref_shifts.shifts.insert((k, atom.clone()), mu);
+            }
+        }
+        let (peaks, _) = simulate(&sim_ref_shifts, &SimConfig::default());
+        write_peaks(&peaks_tsv, &peaks).expect("write peaks");
+
+        let out_prefix = dir.join("neg_out");
+        cmd_assign(&[
+            "--peaks".into(),
+            peaks_tsv.to_string_lossy().into_owned(),
+            "--seq".into(),
+            "MASV".into(),
+            "--start-res".into(),
+            "-5".into(),
+            "--solver".into(),
+            "standard".into(),
+            "--engine".into(),
+            "cpu".into(),
+            "--runs".into(),
+            "4".into(),
+            "--steps".into(),
+            "200".into(),
+            "--out".into(),
+            out_prefix.to_string_lossy().into_owned(),
+        ])
+        .expect("cmd_assign --start-res -5");
+        let star_out = read_star(out_prefix.with_extension("str"), None).expect("read shifts.str");
+        assert_eq!(star_out.seq_ids, vec![-5, -4, -3, -2]);
+        let tsv_txt = fs::read_to_string(out_prefix.with_extension("tsv")).expect("read tsv");
+        assert!(
+            tsv_txt
+                .lines()
+                .any(|l| l.starts_with("-4\tALA\t") || l.starts_with("-3\tSER\t")),
+            "shifts.tsv must preserve negative seq_ids from --start-res: {tsv_txt}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cli_hncaha_hbhaconh_ucsf_pick_and_pipeline() {
+        assert!(is_hn_triple_name("HNCAHA"));
+        assert!(is_hn_triple_name("HN(CA)HA"));
+        assert!(is_hn_triple_name("HBHACONH"));
+        assert!(is_hn_triple_name("HBHA(CO)NH"));
+        assert!(is_hn_triple_name("HBHACONNH"));
+
+        let dir = env::temp_dir().join(format!("nmr_cli_hncaha_hbha_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let seq_3 = [
+            "MET", "GLY", "ALA", "SER", "VAL", "LEU", "ILE", "ASP", "THR", "GLU", "LYS", "PHE",
+            "ARG", "GLN", "ASN",
+        ];
+        let sequence: Vec<String> = seq_3.iter().map(|s| (*s).to_string()).collect();
+        let seq_ids: Vec<i32> = (1..=sequence.len() as i32).collect();
+        let mut shifts = BTreeMap::new();
+        let bb = Priors::bmrb();
+        let all = Priors::all_atoms();
+        for (i, aa) in sequence.iter().enumerate() {
+            let spread = ((i % 5) as f64 - 2.0) * 0.4 + ((i / 5) as f64 - 1.0) * 0.25;
+            let (mh, sh) = bb.get(aa, "H").unwrap_or((8.25, 0.55));
+            let (mn, sn) = bb.get(aa, "N").unwrap_or((119.5, 4.0));
+            shifts.insert((i, "H".to_string()), mh + 0.35 * sh * spread);
+            shifts.insert((i, "N".to_string()), mn + 0.45 * sn * spread);
+            for atom in ["CA", "CB", "C"] {
+                if let Some((mu, sd)) = bb.get(aa, atom) {
+                    shifts.insert((i, atom.to_string()), mu + 0.35 * sd * spread);
+                }
+            }
+            if aa == "GLY" {
+                let (m2, s2) = all.get(aa, "HA2").unwrap();
+                let (m3, s3) = all.get(aa, "HA3").unwrap();
+                shifts.insert((i, "HA2".to_string()), m2 + 0.3 * s2 * spread - 0.08);
+                shifts.insert((i, "HA3".to_string()), m3 + 0.3 * s3 * spread + 0.08);
+            } else {
+                let (ma, sa) = all.get(aa, "HA").unwrap();
+                shifts.insert((i, "HA".to_string()), ma + 0.35 * sa * spread);
+                if let Some((mb, sb)) = all.get(aa, "HB") {
+                    shifts.insert((i, "HB".to_string()), mb + 0.35 * sb * spread);
+                } else if let (Some((mb2, sb2)), Some((mb3, sb3))) =
+                    (all.get(aa, "HB2"), all.get(aa, "HB3"))
+                {
+                    shifts.insert((i, "HB2".to_string()), mb2 + 0.3 * sb2 * spread - 0.05);
+                    shifts.insert((i, "HB3".to_string()), mb3 + 0.3 * sb3 * spread + 0.05);
+                }
+            }
+        }
+        let ref_data = nmr_core::nmrstar::Reference {
+            sequence: sequence.clone(),
+            seq_ids,
+            shifts,
+            ambiguity_codes: BTreeMap::new(),
+        };
+        let (sim_peaks, _) = simulate(
+            &ref_data,
+            &SimConfig {
+                experiments: vec!["HSQC".into(), "HNCAHA".into(), "HBHACONH".into()],
+                p_missing_peak: 0.0,
+                spurious_rate: 0.0,
+                noise_h: 0.0,
+                noise_n: 0.0,
+                noise_c: 0.0,
+                sidechain_nh2: false,
+                seed: 11,
+                ..SimConfig::default()
+            },
+        );
+        let rcfg = SpectrumRenderConfig {
+            nx_h: 192,
+            ny_n: 96,
+            nz_c: 96,
+            ..SpectrumRenderConfig::default()
+        };
+        let hsqc = render_hsqc_2d(&sim_peaks, &rcfg);
+        let hncaha = render_triple_3d("HNCAHA", &sim_peaks, &rcfg);
+        let hbhaconh = render_triple_3d("HBHACONH", &sim_peaks, &rcfg);
+
+        let hsqc_ucsf = dir.join("HSQC.ucsf");
+        let hncaha_ucsf = dir.join("HNCAHA.ucsf");
+        let hbha_ucsf = dir.join("HBHACONH.ucsf");
+        write_ucsf_2d_tiled(&hsqc_ucsf, &hsqc, 24, 48).unwrap();
+        write_ucsf_3d_tiled(&hncaha_ucsf, &hncaha, 24, 16, 48).unwrap();
+        write_ucsf_3d_tiled(&hbha_ucsf, &hbhaconh, 24, 16, 48).unwrap();
+
+        let fasta_path = dir.join("seq.fasta");
+        fs::write(&fasta_path, ">ha_hb_test\nMGASVLIDTEKFRQN\n").unwrap();
+        let out_dir = dir.join("out_pipe");
+        let pipe_args: Vec<String> = vec![
+            "--seq".into(),
+            fasta_path.to_string_lossy().into_owned(),
+            "--hsqc".into(),
+            hsqc_ucsf.to_string_lossy().into_owned(),
+            "--triple".into(),
+            format!("HNCAHA={}", hncaha_ucsf.display()),
+            "--triple".into(),
+            format!("HBHACONH={}", hbha_ucsf.display()),
+            "--method".into(),
+            "classical".into(),
+            "--engine".into(),
+            "cpu".into(),
+            "--solver".into(),
+            "evo-graph".into(),
+            "--runs".into(),
+            "4".into(),
+            "--steps".into(),
+            "400".into(),
+            "--out-dir".into(),
+            out_dir.to_string_lossy().into_owned(),
+        ];
+        cmd_pipeline(&pipe_args).unwrap();
+
+        for fname in [
+            "shifts.str",
+            "shifts.tsv",
+            "peaks.tsv",
+            "result.nef",
+            "report.html",
+        ] {
+            assert!(out_dir.join(fname).exists(), "missing output {fname}");
+        }
+        let picked = read_peaks(out_dir.join("peaks.tsv")).unwrap();
+        assert!(picked.iter().any(|p| p.exp == "HNCAHA"));
+        assert!(picked.iter().any(|p| p.exp == "HBHACONH"));
+        assert!(picked
+            .iter()
+            .filter(|p| p.exp == "HNCAHA" || p.exp == "HBHACONH")
+            .filter_map(|p| p.c.or(p.h2))
+            .all(|v| (-0.5..=6.8).contains(&v)));
 
         let _ = fs::remove_dir_all(&dir);
     }

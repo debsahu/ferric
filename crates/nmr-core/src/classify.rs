@@ -274,6 +274,8 @@ pub enum PulseSequenceClass {
     Hncoca,
     Hncacb,
     Cbcaconh,
+    Hncaha,
+    Hbhaconh,
     Ccconh,
     Hccconh,
     HcchTocsy,
@@ -327,6 +329,8 @@ impl PulseSequenceClass {
             Self::Hncoca => "Hncoca",
             Self::Hncacb => "Hncacb",
             Self::Cbcaconh => "Cbcaconh",
+            Self::Hncaha => "Hncaha",
+            Self::Hbhaconh => "Hbhaconh",
             Self::Ccconh => "Ccconh",
             Self::Hccconh => "Hccconh",
             Self::HcchTocsy => "HcchTocsy",
@@ -368,6 +372,8 @@ impl PulseSequenceClass {
             Self::Hncoca => Some("HNCOCA"),
             Self::Hncacb => Some("HNCACB"),
             Self::Cbcaconh => Some("CBCACONH"),
+            Self::Hncaha => Some("HNCAHA"),
+            Self::Hbhaconh => Some("HBHACONH"),
             Self::Ccconh => Some("CCCONH"),
             Self::Hccconh => Some("HCCCONH"),
             Self::HcchTocsy => Some("HCCH_TOCSY"),
@@ -388,6 +394,8 @@ impl PulseSequenceClass {
                 | Self::Hncoca
                 | Self::Hncacb
                 | Self::Cbcaconh
+                | Self::Hncaha
+                | Self::Hbhaconh
         )
     }
 
@@ -3584,13 +3592,6 @@ fn classify_pulse_token(
     let has_15n = axes.iter().skip(1).any(|a| a.nucleus == "15N");
     let has_13c = axes.iter().skip(1).any(|a| a.nucleus == "13C");
 
-    // HBHA(CO)NH (`hbhaconhgp3d`, `hbhaconh`): sidechain Ha/Hb -> N-H correlation. It has the same
-    // 1H/15N/1H axes as a 15N-NOESY-HSQC but is NOT one (mislabelled NOESY peaks could become
-    // distance restraints) and is not a backbone assignment input, so it stays `Unknown`.
-    if compact.contains("hbhacon") {
-        return Some(PulseSequenceClass::Unknown);
-    }
-
     // 0. Pseudo-2D DOSY Diffusion (`ledbpgp*`, `stebpgp*`, `dstebpgp*`, `doneshot*`, `dbppste*`, `dosy*`)
     if matches!(
         dim,
@@ -3840,17 +3841,40 @@ fn classify_pulse_token(
         dim,
         ExperimentDimensionality::Dim3D | ExperimentDimensionality::Dim4D
     ) {
+        let indirect_h_count = axes.iter().skip(1).filter(|a| a.nucleus == "1H").count();
         let is_hnn_axes = if has_full_3d_nuclei {
             direct_nuc == "1H" && indirect_n_count == 2 && indirect_c_count == 0
         } else {
             direct_nuc != "13C"
                 && (indirect_n_count >= 2 || (axes.len() < 3 && indirect_c_count == 0))
         };
+        let is_hnh_backbone_axes = if has_full_3d_nuclei {
+            direct_nuc == "1H"
+                && indirect_n_count == 1
+                && indirect_h_count == 1
+                && indirect_c_count == 0
+        } else {
+            direct_nuc != "13C" && indirect_c_count == 0
+        };
         let is_hnc_backbone_axes = if has_full_3d_nuclei {
             direct_nuc == "1H" && indirect_n_count == 1 && indirect_c_count == 1
         } else {
             direct_nuc != "13C"
         };
+        if is_hnh_backbone_axes {
+            if compact.contains("hbhacon")
+                || base.contains("hbha_co_nh")
+                || base.contains("hbha_conh")
+                || base.contains("ghbha_co_nh")
+            {
+                return Some(PulseSequenceClass::Hbhaconh);
+            }
+            if (compact.contains("hncaha") || base.contains("hn_ca_ha"))
+                && !compact.contains("hnhagp")
+            {
+                return Some(PulseSequenceClass::Hncaha);
+            }
+        }
         if is_hnn_axes
             && (compact.contains("hncaconh")
                 || compact.contains("hncocanh")
@@ -3879,7 +3903,10 @@ fn classify_pulse_token(
             if compact.contains("hncoca") {
                 return Some(PulseSequenceClass::Hncoca);
             }
-            if compact.contains("hnca") && !compact.contains("hncannh") {
+            if compact.contains("hnca")
+                && !compact.contains("hncannh")
+                && !compact.contains("hncaha")
+            {
                 return Some(PulseSequenceClass::Hnca);
             }
             if compact.contains("hnco") {
@@ -5527,21 +5554,10 @@ fn build_bruker_experiment(
     }
     let is_known_specialized_j = pulprog.as_deref().is_some_and(|s| {
         let sl = s.to_ascii_lowercase();
-        sl == "ghnha"
-            || sl == "hnha"
-            || sl.starts_with("hnhagp")
-            || sl.contains("hbhacon")
-            || sl.contains("hbhanh")
+        sl == "ghnha" || sl == "hnha" || sl.starts_with("hnhagp") || sl.contains("hbhanh")
     });
     if is_known_specialized_j {
-        if pulprog
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains("hbha"))
-        {
-            notes.push("3D HBHA(CO)NH aliphatic proton correlation".to_string());
-        } else {
-            notes.push("3D HNHA scalar-coupling experiment".to_string());
-        }
+        notes.push("3D HNHA scalar-coupling experiment".to_string());
     }
     if is_known_specialized_j {
         pulse_class = PulseSequenceClass::Unknown;
@@ -5716,6 +5732,10 @@ fn build_varian_experiment(
                     || sf_low.contains("ghc_co_nh")
                     || sf_low.contains("hccconh")
                     || sf_low.contains("hcconh")
+                    || sf_low.contains("hbhacon")
+                    || sf_low.contains("hbha_co_nh")
+                    || sf_low.contains("hncaha")
+                    || sf_low.contains("hn_ca_ha")
                     || sf_low.contains("ghnha")
                     || sf_low == "hnha")
             {
@@ -6013,21 +6033,10 @@ fn build_varian_experiment(
     let disp = display_name_from_rel(rel_root, root_name);
     let is_known_specialized_j = seqfil.as_deref().is_some_and(|s| {
         let sl = s.to_ascii_lowercase();
-        sl == "ghnha"
-            || sl == "hnha"
-            || sl.starts_with("hnhagp")
-            || sl.contains("hbhacon")
-            || sl.contains("hbhanh")
+        sl == "ghnha" || sl == "hnha" || sl.starts_with("hnhagp") || sl.contains("hbhanh")
     });
     if is_known_specialized_j {
-        if seqfil
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains("hbha"))
-        {
-            notes.push("3D HBHA(CO)NH aliphatic proton correlation".to_string());
-        } else {
-            notes.push("3D HNHA scalar-coupling experiment".to_string());
-        }
+        notes.push("3D HNHA scalar-coupling experiment".to_string());
     }
     let is_cal_scout = seqfil.as_deref().is_some_and(is_calibration_scout_token);
     let mut pulse_class = if is_varian_dosy {
@@ -6326,7 +6335,13 @@ fn infer_regime_and_hints(
             PulseSequenceClass::Hncacb | PulseSequenceClass::Cbcaconh
         )
     });
-    if count_1h_triple > 0 && !has_cb {
+    let has_ha_hb = experiments.iter().any(|e| {
+        matches!(
+            e.pulse_class,
+            PulseSequenceClass::Hncaha | PulseSequenceClass::Hbhaconh
+        )
+    });
+    if count_1h_triple > 0 && !has_cb && !has_ha_hb {
         hints.push(
             "Sparse CA/CO-only backbone suite (no HNCACB or CBCA(CO)NH detected); amino-acid CB typing unavailable."
                 .to_string(),

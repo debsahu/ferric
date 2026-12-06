@@ -305,8 +305,18 @@ impl WorkbenchSessionState {
         }
     }
 
-    /// Construct a new session state from a 1-letter FASTA sequence string (ignoring whitespace and `>` header lines).
+    /// Construct a new session state from a FASTA, raw 1-letter, or 3-letter `.seq` sequence string.
     pub fn from_fasta_sequence(protein_name: impl Into<String>, fasta_or_raw: &str) -> Self {
+        let name: String = protein_name.into();
+        if let Ok((seq, seq_ids)) = crate::sequence::parse_sequence_text(fasta_or_raw, 1) {
+            return Self {
+                protein_name: name,
+                chain_code: "A".to_string(),
+                sequence: seq,
+                seq_ids,
+                ..Self::default()
+            };
+        }
         let mut seq = Vec::new();
         for line in fasta_or_raw.lines() {
             let trimmed = line.trim();
@@ -319,7 +329,7 @@ impl WorkbenchSessionState {
                 }
             }
         }
-        Self::new(protein_name, seq)
+        Self::new(name, seq)
     }
 
     /// Construct a session state from a `Reference` shift table, optional solver `AssignResult`, and `Peak` slice.
@@ -1265,7 +1275,17 @@ pub fn write_session_nef_str(state: &WorkbenchSessionState) -> String {
             chain,
         ));
     }
-    doc.peak_lists = crate::nef::peaks_to_nef_lists(&state.peaks);
+    doc.peak_lists = if !state.peaks.is_empty() && !ref_data.shifts.is_empty() {
+        let assigned = crate::assigned_peaks::assign_peaks_from_reference(
+            &state.peaks,
+            &ref_data,
+            Some(&conf_map),
+            &crate::spinsystems::Tolerances::default(),
+        );
+        crate::nef::assigned_peaks_to_nef_lists(&assigned, chain)
+    } else {
+        crate::nef::peaks_to_nef_lists(&state.peaks)
+    };
 
     let seq_ids = if state.seq_ids.len() == state.sequence.len() {
         state.seq_ids.clone()

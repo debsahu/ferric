@@ -14,11 +14,13 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::assigned_peaks::{assign_peaks_from_reference, AssignedPeak};
 use crate::nmrstar::Reference;
 use crate::peaks::Peak;
 pub use crate::session::{
     read_session_nef_file, read_session_nef_str, write_session_nef_file, write_session_nef_str,
 };
+use crate::spinsystems::Tolerances;
 
 /// Alias to `nmr-core`'s `Reference` shift/sequence container for interoperability.
 pub type StarData = Reference;
@@ -1050,6 +1052,9 @@ impl NefDocument {
     }
 
     /// Build a NEF v1.1 document from `nmr-core`'s `Reference` shifts and `Peak` lists.
+    /// When `ref_data.shifts` is populated, backbone peaks are automatically projected and
+    /// annotated with `_nef_peak` atom/residue assignments (`chain_code_1..3`,
+    /// `sequence_code_1..3`, `residue_name_1..3`, `atom_name_1..3`).
     pub fn from_reference_and_peaks(
         project_name: &str,
         ref_data: &Reference,
@@ -1062,7 +1067,36 @@ impl NefDocument {
             doc.shift_lists
                 .push(NefShiftList::from_reference(ref_data, confidence, "A"));
         }
-        doc.peak_lists = peaks_to_nef_lists(peaks);
+        doc.peak_lists = if !ref_data.shifts.is_empty() && !peaks.is_empty() {
+            let assigned =
+                assign_peaks_from_reference(peaks, ref_data, confidence, &Tolerances::default());
+            assigned_peaks_to_nef_lists(&assigned, "A")
+        } else {
+            peaks_to_nef_lists(peaks)
+        };
+        doc
+    }
+
+    /// Build a NEF v1.1 document from `Reference` shifts and pre-projected [`AssignedPeak`]s.
+    pub fn from_reference_and_assigned_peaks(
+        project_name: &str,
+        ref_data: &Reference,
+        confidence: Option<&BTreeMap<usize, f64>>,
+        assigned_peaks: &[AssignedPeak],
+        chain_code: &str,
+    ) -> Self {
+        let ch = if chain_code.trim().is_empty() {
+            "A"
+        } else {
+            chain_code
+        };
+        let mut doc = Self::new(project_name);
+        doc.molecular_system = NefMolecularSystem::from_reference(ref_data, ch);
+        if !ref_data.shifts.is_empty() {
+            doc.shift_lists
+                .push(NefShiftList::from_reference(ref_data, confidence, ch));
+        }
+        doc.peak_lists = assigned_peaks_to_nef_lists(assigned_peaks, ch);
         doc
     }
 
@@ -1131,15 +1165,34 @@ impl NefDocument {
     }
 }
 
-/// Convert flat `nmr-core` `Peak` slice into per-experiment `NefPeakList` saveframes.
-pub fn peaks_to_nef_lists(peaks: &[Peak]) -> Vec<NefPeakList> {
-    let mut grouped: BTreeMap<String, Vec<&Peak>> = BTreeMap::new();
+struct NefPeakInput<'a> {
+    exp: &'a str,
+    h: f64,
+    n: f64,
+    c: Option<f64>,
+    h2: Option<f64>,
+    sign: i32,
+    height: Option<f64>,
+    volume: Option<f64>,
+    assigned: Option<&'a AssignedPeak>,
+}
+
+fn build_nef_peak_lists<'a>(
+    items: impl Iterator<Item = NefPeakInput<'a>>,
+    chain_code: &str,
+) -> Vec<NefPeakList> {
+    let ch = if chain_code.trim().is_empty() {
+        "A"
+    } else {
+        chain_code
+    };
+    let mut grouped: BTreeMap<String, Vec<NefPeakInput<'a>>> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
-    for p in peaks {
-        if !grouped.contains_key(&p.exp) {
-            order.push(p.exp.clone());
+    for item in items {
+        if !grouped.contains_key(item.exp) {
+            order.push(item.exp.to_string());
         }
-        grouped.entry(p.exp.clone()).or_default().push(p);
+        grouped.entry(item.exp.to_string()).or_default().push(item);
     }
 
     let mut out = Vec::with_capacity(order.len());
@@ -1157,6 +1210,10 @@ pub fn peaks_to_nef_lists(peaks: &[Peak]) -> Vec<NefPeakList> {
                     let third = p.h2.or(p.c).unwrap_or(0.0);
                     vec![p.h, p.n, third]
                 }
+                "HNCAHA" | "HBHACONH" => {
+                    let third = p.c.or(p.h2).unwrap_or(0.0);
+                    vec![p.h, p.n, third]
+                }
                 "NOESY13C" | "HCCHTOCSY" => {
                     let heavy = p.c.unwrap_or(p.n);
                     let indirect = p.h2.or(p.c).unwrap_or(0.0);
@@ -1172,14 +1229,51 @@ pub fn peaks_to_nef_lists(peaks: &[Peak]) -> Vec<NefPeakList> {
             } else {
                 None
             };
-            nef_peaks.push(NefPeak::unassigned(
+            let mut np = NefPeak::unassigned(
                 i + 1,
                 i + 1,
                 positions,
                 signed_height,
                 signed_volume,
                 details,
-            ));
+            );
+            if let Some(ap) = p.assigned {
+                let is_non_backbone = matches!(
+                    exp.as_str(),
+                    "C13HSQC" | "NOESY15N" | "NOESY13C" | "HCCHTOCSY" | "HCCCONH"
+                );
+                if !is_non_backbone {
+                    if let (Some(rsid), Some(rres)) = (ap.root_seq_id, ap.root_res.as_deref()) {
+                        let rres_up = rres.to_ascii_uppercase();
+                        if !np.positions.is_empty() {
+                            np.chain_codes[0] = Some(ch.to_string());
+                            np.sequence_codes[0] = Some(rsid);
+                            np.residue_names[0] = Some(rres_up.clone());
+                            np.atom_names[0] = Some("H".to_string());
+                        }
+                        if np.positions.len() >= 2 {
+                            np.chain_codes[1] = Some(ch.to_string());
+                            np.sequence_codes[1] = Some(rsid);
+                            np.residue_names[1] = Some(rres_up);
+                            np.atom_names[1] = Some("N".to_string());
+                        }
+                    }
+                    if np.positions.len() >= 3 {
+                        if let (Some(tsid), Some(tres), Some(tatom)) = (
+                            ap.target_seq_id,
+                            ap.target_res.as_deref(),
+                            ap.atom_f3.as_deref(),
+                        ) {
+                            let tres_up = tres.to_ascii_uppercase();
+                            np.chain_codes[2] = Some(ch.to_string());
+                            np.sequence_codes[2] = Some(tsid);
+                            np.residue_names[2] = Some(tres_up.clone());
+                            np.atom_names[2] = Some(normalize_nef_atom_name(&tres_up, tatom));
+                        }
+                    }
+                }
+            }
+            nef_peaks.push(np);
         }
 
         out.push(NefPeakList {
@@ -1192,6 +1286,47 @@ pub fn peaks_to_nef_lists(peaks: &[Peak]) -> Vec<NefPeakList> {
         });
     }
     out
+}
+
+/// Convert flat `nmr-core` `Peak` slice into per-experiment `NefPeakList` saveframes.
+pub fn peaks_to_nef_lists(peaks: &[Peak]) -> Vec<NefPeakList> {
+    build_nef_peak_lists(
+        peaks.iter().map(|p| NefPeakInput {
+            exp: &p.exp,
+            h: p.h,
+            n: p.n,
+            c: p.c,
+            h2: p.h2,
+            sign: p.sign,
+            height: p.height,
+            volume: p.volume,
+            assigned: None,
+        }),
+        "A",
+    )
+}
+
+/// Convert projected [`AssignedPeak`] entries into per-experiment `NefPeakList` saveframes
+/// with `chain_code_1..3`, `sequence_code_1..3`, `residue_name_1..3`, and `atom_name_1..3`
+/// populated on assigned dimensions.
+pub fn assigned_peaks_to_nef_lists(
+    assigned: &[AssignedPeak],
+    chain_code: &str,
+) -> Vec<NefPeakList> {
+    build_nef_peak_lists(
+        assigned.iter().map(|p| NefPeakInput {
+            exp: &p.experiment,
+            h: p.h,
+            n: p.n,
+            c: p.c,
+            h2: p.h2,
+            sign: p.sign,
+            height: p.height,
+            volume: p.volume,
+            assigned: Some(p),
+        }),
+        chain_code,
+    )
 }
 
 /// Convert NEF spectrum peak lists back into `nmr-core` `Peak` structs.
@@ -1241,6 +1376,12 @@ pub fn nef_lists_to_peaks(lists: &[NefPeakList]) -> Vec<Peak> {
                     np.positions[1],
                     np.positions.get(2).copied(),
                     np.positions.get(2).copied(),
+                ),
+                "HNCAHA" | "HBHACONH" => (
+                    np.positions[0],
+                    np.positions[1],
+                    np.positions.get(2).copied(),
+                    None,
                 ),
                 "NOESY13C" => (
                     np.positions[0],
@@ -1368,6 +1509,24 @@ fn spectrum_dimensions_for_exp(
             ],
             "H_N_CO_CAB",
             "CBCA(CO)NH",
+        ),
+        "HNCAHA" => (
+            vec![
+                NefSpectrumDimension::ppm_axis(1, "1H", 600.13, true),
+                NefSpectrumDimension::ppm_axis(2, "15N", 60.81, false),
+                NefSpectrumDimension::ppm_axis(3, "1H", 600.13, false),
+            ],
+            "H_N_CA_HA",
+            "HN(CA)HA",
+        ),
+        "HBHACONH" => (
+            vec![
+                NefSpectrumDimension::ppm_axis(1, "1H", 600.13, true),
+                NefSpectrumDimension::ppm_axis(2, "15N", 60.81, false),
+                NefSpectrumDimension::ppm_axis(3, "1H", 600.13, false),
+            ],
+            "H_N_CO_CA_HA_HB",
+            "HBHA(CO)NH",
         ),
         "HNCO" => (
             vec![

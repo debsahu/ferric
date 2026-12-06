@@ -81,7 +81,7 @@ struct BayesGpuParams {
 
     off_i8: u32,
     off_mat_link_out: u32,
-    _pad_u0: u32,
+    off_i9: u32,
     _pad_u1: u32,
 };
 
@@ -314,7 +314,9 @@ fn compute_ln_z_bg(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             terms_im1[rp] = ro_floats[params.off_f5 + rp] + ll;
         }
-        ln_bim1[cp] = logsumexp20(terms_im1);
+        let b_cp = logsumexp20(terms_im1);
+        ln_bim1[cp] = b_cp;
+        rw_mat_a[params.s_len + s * 3u + cp] = b_cp;
     }
 
     var joint9: array<f32, 9>;
@@ -349,6 +351,7 @@ fn compute_e_type(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    let has_prev = ro_ints[params.off_i9 + (k - 1u)] != 0;
     let lock_ks = ro_ints[params.off_i7 + s];
     let lock_sk = ro_ints[params.off_i8 + k];
     let is_exact_lock = (lock_ks == i32(k)) && (lock_sk == i32(s));
@@ -358,7 +361,7 @@ fn compute_e_type(@builtin(global_invocation_id) gid: vec3<u32>) {
             rw_mat_b[cell] = FORBID_ENERGY;
             return;
         }
-        let rkm1_chk = ro_ints[params.off_i1 + (k - 1u)];
+        let rkm1_chk = select(-1, ro_ints[params.off_i1 + (k - 1u)], has_prev);
         if (ro_ints[params.off_i6 + s] != 0 && rk != GLY_RES_IDX && rkm1_chk != PRO_RES_IDX) {
             rw_mat_a[et_off] = FORBID_ENERGY;
             rw_mat_b[cell] = FORBID_ENERGY;
@@ -368,9 +371,8 @@ fn compute_e_type(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let rkm1 = ro_ints[params.off_i1 + (k - 1u)];
     var raw_et: f32 = 0.0;
-    if (rk >= 0 && rk < 20 && rkm1 >= 0 && rkm1 < 20) {
+    if (rk >= 0 && rk < 20 && (!has_prev || (rkm1 >= 0 && rkm1 < 20))) {
         let rk_u = u32(rk);
-        let rkm1_u = u32(rkm1);
         var ll_i: array<f32, 3>;
         for (var c: u32 = 0u; c < 3u; c = c + 1u) {
             var acc: f32 = 0.0;
@@ -380,12 +382,19 @@ fn compute_e_type(@builtin(global_invocation_id) gid: vec3<u32>) {
             ll_i[c] = acc;
         }
         var ll_im1: array<f32, 3>;
-        for (var cp: u32 = 0u; cp < 3u; cp = cp + 1u) {
-            var acc: f32 = 0.0;
-            for (var a_idx: u32 = 0u; a_idx < 4u; a_idx = a_idx + 1u) {
-                acc = acc + eval_slot_log_bf(s, 6u + a_idx, a_idx, rkm1_u, cp, true, k - 1u);
+        if (has_prev) {
+            let rkm1_u = u32(rkm1);
+            for (var cp: u32 = 0u; cp < 3u; cp = cp + 1u) {
+                var acc: f32 = 0.0;
+                for (var a_idx: u32 = 0u; a_idx < 4u; a_idx = a_idx + 1u) {
+                    acc = acc + eval_slot_log_bf(s, 6u + a_idx, a_idx, rkm1_u, cp, true, k - 1u);
+                }
+                ll_im1[cp] = acc;
             }
-            ll_im1[cp] = acc;
+        } else {
+            for (var cp: u32 = 0u; cp < 3u; cp = cp + 1u) {
+                ll_im1[cp] = rw_mat_a[params.s_len + s * 3u + cp];
+            }
         }
         var joint9: array<f32, 9>;
         for (var c: u32 = 0u; c < 3u; c = c + 1u) {
@@ -493,6 +502,9 @@ fn eval_state_energies(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     for (var k: u32 = 1u; k < k_len; k = k + 1u) {
+        if (ro_ints[params.off_i9 + k - 1u] == 0) {
+            continue;
+        }
         let sa = at_buf[base_at + k - 1u];
         let sb = at_buf[base_at + k];
         if (sa >= 0 && sb >= 0) {
@@ -566,6 +578,10 @@ fn get_eu(s: u32, k: u32) -> f32 {
     return ro_floats[params.off_f0 + s * params.k_len + k];
 }
 
+fn edge_is_active(e: u32) -> bool {
+    return ro_ints[params.off_i9 + e] != 0;
+}
+
 fn get_el(sa: u32, sb: u32) -> f32 {
     return ro_floats[params.off_f1 + sa * params.s_len + sb];
 }
@@ -577,10 +593,10 @@ fn pair_prop_w_wg(base_k: u32, k: u32, s: i32) -> f32 {
     if (params.r_cand > 0.0 && in_cand_spins(k, s)) {
         w = w + params.r_cand;
     }
-    if (k > 0u && in_list8(params.off_i6, wg_get_at(base_k, k - 1u), s)) {
+    if (k > 0u && edge_is_active(k - 1u) && in_list8(params.off_i6, wg_get_at(base_k, k - 1u), s)) {
         w = w + params.r_ext;
     }
-    if (k + 1u < params.k_len && in_list8(params.off_i7, wg_get_at(base_k, k + 1u), s)) {
+    if (k + 1u < params.k_len && edge_is_active(k) && in_list8(params.off_i7, wg_get_at(base_k, k + 1u), s)) {
         w = w + params.r_ext;
     }
     return w;
@@ -599,10 +615,10 @@ fn block_swap_prop_w_wg(base_k: u32, ia: u32, ib: u32, l: u32, m_start_f: f32) -
     let sa_e = wg_get_at(base_k, ka_end);
     let sb_e = wg_get_at(base_k, kb_end);
 
-    if (ka0 > 1u && in_list8(params.off_i6, wg_get_at(base_k, ka0 - 1u), sb0)) { w = w + r_guided; }
-    if (kb0 > 1u && in_list8(params.off_i6, wg_get_at(base_k, kb0 - 1u), sa0)) { w = w + r_guided; }
-    if (ka_end + 1u < params.k_len && in_list8(params.off_i7, wg_get_at(base_k, ka_end + 1u), sb_e)) { w = w + r_guided; }
-    if (kb_end + 1u < params.k_len && in_list8(params.off_i7, wg_get_at(base_k, kb_end + 1u), sa_e)) { w = w + r_guided; }
+    if (ka0 > 1u && edge_is_active(ka0 - 1u) && in_list8(params.off_i6, wg_get_at(base_k, ka0 - 1u), sb0)) { w = w + r_guided; }
+    if (kb0 > 1u && edge_is_active(kb0 - 1u) && in_list8(params.off_i6, wg_get_at(base_k, kb0 - 1u), sa0)) { w = w + r_guided; }
+    if (ka_end + 1u < params.k_len && edge_is_active(ka_end) && in_list8(params.off_i7, wg_get_at(base_k, ka_end + 1u), sb_e)) { w = w + r_guided; }
+    if (kb_end + 1u < params.k_len && edge_is_active(kb_end) && in_list8(params.off_i7, wg_get_at(base_k, kb_end + 1u), sa_e)) { w = w + r_guided; }
 
     if (in_list8(params.off_i5, sa0, i32(kb0))) { w = w + r_guided; }
     if (in_list8(params.off_i5, sb0, i32(ka0))) { w = w + r_guided; }
@@ -625,6 +641,9 @@ fn eval_full_wg(base_k: u32) -> f32 {
         }
     }
     for (var k: u32 = 1u; k < k_len; k = k + 1u) {
+        if (!edge_is_active(k - 1u)) {
+            continue;
+        }
         let sa = wg_get_at(base_k, k - 1u);
         let sb = wg_get_at(base_k, k);
         if (sa >= 0 && sb >= 0) {
@@ -643,13 +662,13 @@ fn site_e_cand_wg(base_k: u32, k: u32, s: i32) -> f32 {
     }
     let su = u32(s);
     var e = get_eu(su, k);
-    if (k > 0u) {
+    if (k > 0u && edge_is_active(k - 1u)) {
         let sl = wg_get_at(base_k, k - 1u);
         if (sl >= 0) {
             e = e + get_el(u32(sl), su);
         }
     }
-    if (k + 1u < params.k_len) {
+    if (k + 1u < params.k_len && edge_is_active(k)) {
         let sr = wg_get_at(base_k, k + 1u);
         if (sr >= 0) {
             e = e + get_el(su, u32(sr));
@@ -667,21 +686,23 @@ fn two_site_e_cand_wg(base_k: u32, ka: u32, sa: i32, kb: u32, sb: i32) -> f32 {
     if (slo >= 0) {
         let su = u32(slo);
         e = e + get_eu(su, lo);
-        if (lo > 0u) {
+        if (lo > 0u && edge_is_active(lo - 1u)) {
             let sl = wg_get_at(base_k, lo - 1u);
             if (sl >= 0) { e = e + get_el(u32(sl), su); }
         }
-        let sr = select(wg_get_at(base_k, lo + 1u), shi, hi == lo + 1u);
-        if (sr >= 0) { e = e + get_el(su, u32(sr)); }
+        if (edge_is_active(lo)) {
+            let sr = select(wg_get_at(base_k, lo + 1u), shi, hi == lo + 1u);
+            if (sr >= 0) { e = e + get_el(su, u32(sr)); }
+        }
     }
     if (shi >= 0) {
         let su = u32(shi);
         e = e + get_eu(su, hi);
-        if (hi > lo + 1u) {
+        if (hi > lo + 1u && edge_is_active(hi - 1u)) {
             let sl = wg_get_at(base_k, hi - 1u);
             if (sl >= 0) { e = e + get_el(u32(sl), su); }
         }
-        if (hi + 1u < params.k_len) {
+        if (hi + 1u < params.k_len && edge_is_active(hi)) {
             let sr = wg_get_at(base_k, hi + 1u);
             if (sr >= 0) { e = e + get_el(su, u32(sr)); }
         }
@@ -701,6 +722,9 @@ fn interval_e_wg(base_k: u32, start: u32, len: u32) -> f32 {
     let edge_lo = max(start, 1u);
     let edge_hi = min(end_k, params.k_len - 1u);
     for (var k: u32 = edge_lo; k <= edge_hi; k = k + 1u) {
+        if (!edge_is_active(k - 1u)) {
+            continue;
+        }
         let sa = wg_get_at(base_k, k - 1u);
         let sb = wg_get_at(base_k, k);
         if (sa >= 0 && sb >= 0) {
@@ -722,7 +746,7 @@ fn two_spans_e_wg(base_k: u32, a_start: u32, a_len: u32, b_start: u32, b_len: u3
         hi_len = a_len;
     }
     var e = interval_e_wg(base_k, lo_s, lo_len) + interval_e_wg(base_k, hi_s, hi_len);
-    if (lo_s + lo_len == hi_s) {
+    if (lo_s + lo_len == hi_s && edge_is_active(hi_s - 1u)) {
         let sa = wg_get_at(base_k, hi_s - 1u);
         let sb = wg_get_at(base_k, hi_s);
         if (sa >= 0 && sb >= 0) {
@@ -845,9 +869,9 @@ fn run_anneal_wg_impl(r: u32, base: u32) {
                 let use_left = rand_f32(&rng) < 0.5;
                 var anchor: i32 = -1;
                 if (use_left) {
-                    if (k > 0u) { anchor = wg_get_at(base, k - 1u); }
+                    if (k > 0u && edge_is_active(k - 1u)) { anchor = wg_get_at(base, k - 1u); }
                 } else {
-                    if (k + 1u < k_len) { anchor = wg_get_at(base, k + 1u); }
+                    if (k + 1u < k_len && edge_is_active(k)) { anchor = wg_get_at(base, k + 1u); }
                 }
                 if (anchor >= 0) {
                     let j = rand_below(&rng, 8u);
@@ -1138,7 +1162,7 @@ fn run_anneal_wg_impl(r: u32, base: u32) {
                             let stitch_left = rand_f32(&rng) < 0.5;
                             let j = rand_below(&rng, 8u);
                             if (stitch_left) {
-                                if (ka0 > 1u) {
+                                if (ka0 > 1u && edge_is_active(ka0 - 1u)) {
                                     let anc = wg_get_at(base, ka0 - 1u);
                                     if (anc >= 0) {
                                         let sp = ro_ints[params.off_i6 + u32(anc) * 8u + j];
@@ -1155,7 +1179,7 @@ fn run_anneal_wg_impl(r: u32, base: u32) {
                                     }
                                 }
                             } else {
-                                if (ka_end + 1u < k_len) {
+                                if (ka_end + 1u < k_len && edge_is_active(ka_end)) {
                                     let anc = wg_get_at(base, ka_end + 1u);
                                     if (anc >= 0) {
                                         let sp = ro_ints[params.off_i7 + u32(anc) * 8u + j];
@@ -1321,10 +1345,10 @@ fn pair_prop_w_gl(cur_base: u32, k: u32, s: i32) -> f32 {
     if (params.r_cand > 0.0 && in_cand_spins(k, s)) {
         w = w + params.r_cand;
     }
-    if (k > 0u && in_list8(params.off_i6, at_buf[cur_base + k - 1u], s)) {
+    if (k > 0u && edge_is_active(k - 1u) && in_list8(params.off_i6, at_buf[cur_base + k - 1u], s)) {
         w = w + params.r_ext;
     }
-    if (k + 1u < params.k_len && in_list8(params.off_i7, at_buf[cur_base + k + 1u], s)) {
+    if (k + 1u < params.k_len && edge_is_active(k) && in_list8(params.off_i7, at_buf[cur_base + k + 1u], s)) {
         w = w + params.r_ext;
     }
     return w;
@@ -1344,6 +1368,7 @@ fn eval_full_gl(cur_base: u32) -> f32 {
         }
     }
     for (var k: u32 = 1u; k < k_len; k = k + 1u) {
+        if (!edge_is_active(k - 1u)) { continue; }
         let sa = at_buf[cur_base + k - 1u];
         let sb = at_buf[cur_base + k];
         if (sa >= 0 && sb >= 0) {
@@ -1360,11 +1385,11 @@ fn site_e_cand_gl(cur_base: u32, k: u32, s: i32) -> f32 {
     if (s < 0) { return 0.0; }
     let su = u32(s);
     var e = get_eu(su, k);
-    if (k > 0u) {
+    if (k > 0u && edge_is_active(k - 1u)) {
         let sl = at_buf[cur_base + k - 1u];
         if (sl >= 0) { e = e + get_el(u32(sl), su); }
     }
-    if (k + 1u < params.k_len) {
+    if (k + 1u < params.k_len && edge_is_active(k)) {
         let sr = at_buf[cur_base + k + 1u];
         if (sr >= 0) { e = e + get_el(su, u32(sr)); }
     }
@@ -1380,21 +1405,23 @@ fn two_site_e_cand_gl(cur_base: u32, ka: u32, sa: i32, kb: u32, sb: i32) -> f32 
     if (slo >= 0) {
         let su = u32(slo);
         e = e + get_eu(su, lo);
-        if (lo > 0u) {
+        if (lo > 0u && edge_is_active(lo - 1u)) {
             let sl = at_buf[cur_base + lo - 1u];
             if (sl >= 0) { e = e + get_el(u32(sl), su); }
         }
-        let sr = select(at_buf[cur_base + lo + 1u], shi, hi == lo + 1u);
-        if (sr >= 0) { e = e + get_el(su, u32(sr)); }
+        if (edge_is_active(lo)) {
+            let sr = select(at_buf[cur_base + lo + 1u], shi, hi == lo + 1u);
+            if (sr >= 0) { e = e + get_el(su, u32(sr)); }
+        }
     }
     if (shi >= 0) {
         let su = u32(shi);
         e = e + get_eu(su, hi);
-        if (hi > lo + 1u) {
+        if (hi > lo + 1u && edge_is_active(hi - 1u)) {
             let sl = at_buf[cur_base + hi - 1u];
             if (sl >= 0) { e = e + get_el(u32(sl), su); }
         }
-        if (hi + 1u < params.k_len) {
+        if (hi + 1u < params.k_len && edge_is_active(hi)) {
             let sr = at_buf[cur_base + hi + 1u];
             if (sr >= 0) { e = e + get_el(su, u32(sr)); }
         }
@@ -1415,10 +1442,10 @@ fn block_swap_prop_w_gl(cur_base: u32, ia: u32, ib: u32, l: u32, m_start_f: f32)
     let sa_e = at_buf[cur_base + ka_end];
     let sb_e = at_buf[cur_base + kb_end];
 
-    if (ka0 > 1u && in_list8(params.off_i6, at_buf[cur_base + ka0 - 1u], sb0)) { w = w + r_guided; }
-    if (kb0 > 1u && in_list8(params.off_i6, at_buf[cur_base + kb0 - 1u], sa0)) { w = w + r_guided; }
-    if (ka_end + 1u < params.k_len && in_list8(params.off_i7, at_buf[cur_base + ka_end + 1u], sb_e)) { w = w + r_guided; }
-    if (kb_end + 1u < params.k_len && in_list8(params.off_i7, at_buf[cur_base + kb_end + 1u], sa_e)) { w = w + r_guided; }
+    if (ka0 > 1u && edge_is_active(ka0 - 1u) && in_list8(params.off_i6, at_buf[cur_base + ka0 - 1u], sb0)) { w = w + r_guided; }
+    if (kb0 > 1u && edge_is_active(kb0 - 1u) && in_list8(params.off_i6, at_buf[cur_base + kb0 - 1u], sa0)) { w = w + r_guided; }
+    if (ka_end + 1u < params.k_len && edge_is_active(ka_end) && in_list8(params.off_i7, at_buf[cur_base + ka_end + 1u], sb_e)) { w = w + r_guided; }
+    if (kb_end + 1u < params.k_len && edge_is_active(kb_end) && in_list8(params.off_i7, at_buf[cur_base + kb_end + 1u], sa_e)) { w = w + r_guided; }
 
     if (in_list8(params.off_i5, sa0, i32(kb0))) { w = w + r_guided; }
     if (in_list8(params.off_i5, sb0, i32(ka0))) { w = w + r_guided; }
@@ -1439,6 +1466,7 @@ fn interval_e_gl(cur_base: u32, start: u32, len: u32) -> f32 {
     let edge_lo = max(start, 1u);
     let edge_hi = min(end_k, params.k_len - 1u);
     for (var k: u32 = edge_lo; k <= edge_hi; k = k + 1u) {
+        if (!edge_is_active(k - 1u)) { continue; }
         let sa = at_buf[cur_base + k - 1u];
         let sb = at_buf[cur_base + k];
         if (sa >= 0 && sb >= 0) {
@@ -1460,7 +1488,7 @@ fn two_spans_e_gl(cur_base: u32, a_start: u32, a_len: u32, b_start: u32, b_len: 
         hi_len = a_len;
     }
     var e = interval_e_gl(cur_base, lo_s, lo_len) + interval_e_gl(cur_base, hi_s, hi_len);
-    if (lo_s + lo_len == hi_s) {
+    if (lo_s + lo_len == hi_s && hi_s > 0u && edge_is_active(hi_s - 1u)) {
         let sa = at_buf[cur_base + hi_s - 1u];
         let sb = at_buf[cur_base + hi_s];
         if (sa >= 0 && sb >= 0) {
@@ -1606,8 +1634,8 @@ fn anneal_bayes_global(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (sub >= 0.62) {
                 let use_left = rand_f32(&rng) < 0.5;
                 var anchor: i32 = -1;
-                if (use_left && k > 0u) { anchor = at_buf[cur_base + k - 1u]; }
-                if (!use_left && k + 1u < k_len) { anchor = at_buf[cur_base + k + 1u]; }
+                if (use_left && k > 0u && edge_is_active(k - 1u)) { anchor = at_buf[cur_base + k - 1u]; }
+                if (!use_left && k + 1u < k_len && edge_is_active(k)) { anchor = at_buf[cur_base + k + 1u]; }
                 if (anchor >= 0) {
                     let j = rand_below(&rng, 8u);
                     s_i32 = select(
@@ -1884,7 +1912,7 @@ fn anneal_bayes_global(@builtin(global_invocation_id) gid: vec3<u32>) {
                             let stitch_left = rand_f32(&rng) < 0.5;
                             let j = rand_below(&rng, 8u);
                             if (stitch_left) {
-                                if (ka0 > 1u) {
+                                if (ka0 > 1u && edge_is_active(ka0 - 1u)) {
                                     let anc = at_buf[cur_base + ka0 - 1u];
                                     if (anc >= 0) {
                                         let sp = ro_ints[params.off_i6 + u32(anc) * 8u + j];
@@ -1901,7 +1929,7 @@ fn anneal_bayes_global(@builtin(global_invocation_id) gid: vec3<u32>) {
                                     }
                                 }
                             } else {
-                                if (ka_end + 1u < k_len) {
+                                if (ka_end + 1u < k_len && edge_is_active(ka_end)) {
                                     let anc = at_buf[cur_base + ka_end + 1u];
                                     if (anc >= 0) {
                                         let sp = ro_ints[params.off_i7 + u32(anc) * 8u + j];

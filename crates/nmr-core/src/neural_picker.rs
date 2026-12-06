@@ -3366,16 +3366,25 @@ fn render_realistic_triple_3d(
     baseline_roll_sigma: f32,
     seed: u64,
 ) -> Spectrum3D {
-    let (c_hi, c_lo, lw_c) = if exp == "HNCO" || exp == "HNCACO" {
-        (183.0, 168.0, 0.28)
+    let is_h_ind = matches!(
+        exp.trim()
+            .to_ascii_uppercase()
+            .replace(['(', ')', '-'], "")
+            .as_str(),
+        "HNCAHA" | "HBHACONH"
+    );
+    let (c_hi, c_lo, lw_c, z_label, z_sf) = if exp == "HNCO" || exp == "HNCACO" {
+        (183.0, 168.0, 0.28, "13C", 150.90)
+    } else if is_h_ind {
+        (6.8, -0.4, 0.04, "1H", 600.13)
     } else if exp == "HNCACB" || exp == "CBCACONH" {
-        (76.0, 13.0, 0.78)
+        (76.0, 13.0, 0.78, "13C", 150.90)
     } else {
-        (70.0, 40.0, 0.45)
+        (70.0, 40.0, 0.45, "13C", 150.90)
     };
     let axis_x = AxisPpm::from_bounds("1H", nx, 10.6, 5.8, 600.13);
     let axis_y = AxisPpm::from_bounds("15N", ny, 136.0, 102.0, 60.81);
-    let axis_z = AxisPpm::from_bounds("13C", nz, c_hi, c_lo, 150.90);
+    let axis_z = AxisPpm::from_bounds(z_label, nz, c_hi, c_lo, z_sf);
 
     let mut rng = Rng::new(seed);
     let mut data = vec![0.0f32; nz * ny * nx];

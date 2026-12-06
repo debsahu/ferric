@@ -26,7 +26,7 @@ use crate::nef::{
 };
 use crate::nmrstar::{read_star_str, Reference};
 use crate::peaks::{read_peaks_str, Peak};
-use crate::priors::{one_to_three, Priors, ATOMS};
+use crate::priors::{Priors, ATOMS};
 use crate::report::{
     generate_quality_report_html, predict_csi_dihedrals, ReportInput, SecondaryStructureClass,
 };
@@ -1540,7 +1540,7 @@ fn execute_job(
     // 1. Resolve sequence & Seq_IDs
     let (sequence, seq_ids) =
         if let Some(seq_txt) = req.sequence.as_deref().filter(|s| !s.trim().is_empty()) {
-            parse_fasta_or_raw_sequence(seq_txt, req.first_seq_id.unwrap_or(1))?
+            crate::sequence::parse_sequence_text(seq_txt, req.first_seq_id.unwrap_or(1))?
         } else if let Some(star_txt) = req.star_text.as_deref().filter(|s| !s.trim().is_empty()) {
             let r = read_star_str(star_txt, None)?;
             (r.sequence, r.seq_ids)
@@ -1578,7 +1578,10 @@ fn execute_job(
         seed: req.seed.unwrap_or(0),
         ..AnnealConfig::default()
     };
-    let score_cfg = ScoreConfig::default();
+    let score_cfg = ScoreConfig {
+        seq_ids: Some(seq_ids.clone()),
+        ..ScoreConfig::default()
+    };
 
     let assign_res = assign(&systems, &sequence, &priors, &score_cfg, &anneal_cfg);
     let (pred_ref, conf) = to_reference(
@@ -1598,8 +1601,22 @@ fn execute_job(
 
     // 5. Predict secondary-shift dihedrals & write canonical NEF v1.1 bundle (result.nef)
     let csi_dihedrals = predict_csi_dihedrals(&pred_ref);
-    let mut nef_doc =
-        NefDocument::from_reference_and_peaks(&project_name, &pred_ref, Some(&conf), &peaks);
+    let assigned_peaks = crate::assigned_peaks::assign_peaks_from_result(
+        &peaks,
+        &systems,
+        &assign_res,
+        &sequence,
+        &seq_ids,
+        Some(&pred_ref),
+        &Tolerances::default(),
+    );
+    let mut nef_doc = NefDocument::from_reference_and_assigned_peaks(
+        &project_name,
+        &pred_ref,
+        Some(&conf),
+        &assigned_peaks,
+        "A",
+    );
     let dih_restraints = build_nef_dihedrals_from_csi(&pred_ref, &csi_dihedrals);
     if !dih_restraints.is_empty() {
         nef_doc
@@ -1674,36 +1691,6 @@ fn execute_job(
     };
 
     Ok((metrics, artifacts))
-}
-
-fn parse_fasta_or_raw_sequence(
-    text: &str,
-    first_seq_id: i32,
-) -> Result<(Vec<String>, Vec<i32>), String> {
-    let raw: String = text
-        .lines()
-        .filter(|l| {
-            let t = l.trim_start();
-            !t.starts_with('>') && !t.starts_with(';') && !t.starts_with('#')
-        })
-        .flat_map(|l| l.chars())
-        .filter(|c| c.is_ascii_alphabetic())
-        .collect();
-
-    if raw.is_empty() {
-        return Err("sequence string contains no amino-acid letters".to_string());
-    }
-
-    let mut sequence = Vec::with_capacity(raw.len());
-    for ch in raw.chars() {
-        let three = one_to_three(ch);
-        if three == "UNK" {
-            return Err(format!("unrecognized one-letter amino acid code '{ch}'"));
-        }
-        sequence.push(three.to_string());
-    }
-    let seq_ids: Vec<i32> = (first_seq_id..(first_seq_id + sequence.len() as i32)).collect();
-    Ok((sequence, seq_ids))
 }
 
 fn format_peaks_tsv(peaks: &[Peak]) -> String {
@@ -1845,48 +1832,57 @@ fn build_nef_dihedrals_from_csi(
         let Some(&k) = seq_to_idx.get(&pt.seq_id) else {
             continue;
         };
-        if k == 0 || k + 1 >= ref_data.sequence.len() {
+        let has_prev =
+            crate::sequence::is_adjacent_pair(Some(&ref_data.seq_ids), k.saturating_sub(1))
+                && k > 0;
+        let has_next = k + 1 < ref_data.sequence.len()
+            && crate::sequence::is_adjacent_pair(Some(&ref_data.seq_ids), k);
+        if !has_prev && !has_next {
             continue;
         }
-        let prev_sid = ref_data.seq_ids[k - 1];
-        let prev_res = &ref_data.sequence[k - 1];
-        let next_sid = ref_data.seq_ids[k + 1];
-        let next_res = &ref_data.sequence[k + 1];
         let tol = match pt.ss_class {
             SecondaryStructureClass::Helix => 20.0,
             SecondaryStructureClass::Strand => 28.0,
             SecondaryStructureClass::Coil => 35.0,
         };
 
-        out.push(NefDihedralRestraint::phi(
-            idx_row,
-            rid,
-            "A",
-            prev_sid,
-            prev_res,
-            pt.seq_id,
-            &pt.residue,
-            pt.phi_deg,
-            tol,
-            1.0,
-        ));
-        idx_row += 1;
-        rid += 1;
+        if has_prev {
+            let prev_sid = ref_data.seq_ids[k - 1];
+            let prev_res = &ref_data.sequence[k - 1];
+            out.push(NefDihedralRestraint::phi(
+                idx_row,
+                rid,
+                "A",
+                prev_sid,
+                prev_res,
+                pt.seq_id,
+                &pt.residue,
+                pt.phi_deg,
+                tol,
+                1.0,
+            ));
+            idx_row += 1;
+            rid += 1;
+        }
 
-        out.push(NefDihedralRestraint::psi(
-            idx_row,
-            rid,
-            "A",
-            pt.seq_id,
-            &pt.residue,
-            next_sid,
-            next_res,
-            pt.psi_deg,
-            tol,
-            1.0,
-        ));
-        idx_row += 1;
-        rid += 1;
+        if has_next {
+            let next_sid = ref_data.seq_ids[k + 1];
+            let next_res = &ref_data.sequence[k + 1];
+            out.push(NefDihedralRestraint::psi(
+                idx_row,
+                rid,
+                "A",
+                pt.seq_id,
+                &pt.residue,
+                next_sid,
+                next_res,
+                pt.psi_deg,
+                tol,
+                1.0,
+            ));
+            idx_row += 1;
+            rid += 1;
+        }
     }
     out
 }

@@ -404,6 +404,25 @@ pub fn infer_3d_experiment_label(fid: &Fid3D) -> String {
         return "HNCA".to_string();
     }
 
+    if nx == "1H" && ((ny == "15N" && nz == "1H") || (ny == "1H" && nz == "15N")) {
+        if pp.contains("hbhacon")
+            || pp.contains("hbha_co_nh")
+            || pp.contains("hbha_conh")
+            || nm.contains("hbhacon")
+            || nm.contains("hbha_co_nh")
+            || nm.contains("hbha_conh")
+        {
+            return "HBHA(CO)NH".to_string();
+        }
+        if pp.contains("hncaha")
+            || pp.contains("hn_ca_ha")
+            || nm.contains("hncaha")
+            || nm.contains("hn_ca_ha")
+        {
+            return "HN(CA)HA".to_string();
+        }
+    }
+
     format!(
         "3D({}/{}/{})",
         fid.axis_x.label, fid.axis_y.label, fid.axis_z.label
@@ -445,11 +464,22 @@ pub fn resolve_3d_experiment_label(fid: &Fid3D, exp_hint: Option<&str>) -> Strin
                 | "CBCACONH"
                 | "HNCO"
                 | "HNCACO"
+                | "HNCAHA"
+                | "HBHACONH"
                 | "HNCACONH"
                 | "HNN"
         )
     {
         return infer_3d_experiment_label(fid);
+    }
+
+    if nx == "1H" && ((ny == "15N" && nz == "1H") || (ny == "1H" && nz == "15N")) {
+        if up.contains("HBHACON") || up.contains("HBHACO") {
+            return "HBHA(CO)NH".to_string();
+        }
+        if up.contains("HNCAHA") {
+            return "HN(CA)HA".to_string();
+        }
     }
 
     if nx == "1H"
@@ -4131,10 +4161,13 @@ fn process_fid_3d_inner(
     );
 
     // Scatter `planes_by_x[ix * (nz_out * ny_out) + iz * ny_out + iy]` -> `Spectrum3D[(iz * ny_out + iy) * nx_out + ix]`
-    // Also ensure `Spectrum3D` canonical triple-resonance order `(X=1H, Y=15N, Z=13C)`:
-    // If `axis_y_out` is `13C` and `axis_z_out` is `15N` (e.g. Varian BioPack where `ni` is 13C and `ni2` is 15N),
-    // transpose `(Y, Z)` so `Spectrum3D` always has `Y = 15N, Z = 13C` matching `read_ucsf_3d` / `picker`!
-    let swap_yz = axis_y_out.label.contains('C') && axis_z_out.label.contains('N');
+    // Also ensure `Spectrum3D` canonical triple-resonance order `(X=1H, Y=15N, Z=13C or indirect 1H)`:
+    // If `axis_y_out` is `13C` (or indirect `1H`) and `axis_z_out` is `15N` (e.g. Varian BioPack where
+    // `ni` is `13C`/`1H` and `ni2` is `15N`), transpose `(Y, Z)` so `Spectrum3D` always has
+    // `Y = 15N, Z = 13C/1H_ind` matching `read_ucsf_3d` / `picker`!
+    let y_nuc = norm_nuc_label(&axis_y_out.label);
+    let z_nuc = norm_nuc_label(&axis_z_out.label);
+    let swap_yz = (y_nuc == "13C" || y_nuc == "1H") && z_nuc == "15N";
     let run_x_baseline = !(dim_x.roi_ppm.is_none() && dim_x.remove_digital_filter);
 
     let mut out_spec = if !swap_yz {

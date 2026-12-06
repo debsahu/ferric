@@ -177,6 +177,8 @@ fn canonicalize_exp_token(raw: &str) -> String {
         "15NHSQC" | "NHSQC" | "HNHSQC" | "HSQC" | "TROSY" | "15NTROSY" => "HSQC".to_string(),
         "HNCOCACB" | "CBCACONH" | "CBCACOCANH" => "CBCACONH".to_string(),
         "CBCANH" | "HNCACB" => "HNCACB".to_string(),
+        "HNCAHA" | "HN_CA_HA" => "HNCAHA".to_string(),
+        "HBHACONH" | "HBHACONNH" | "HBHACOCANH" => "HBHACONH".to_string(),
         other => other.to_string(),
     }
 }
@@ -1822,11 +1824,12 @@ fn classify_backbone_experiment(
     if dims == 3 {
         let has_15n = indirect_nucs.iter().any(|n| n == "15N");
         let has_13c = indirect_nucs.iter().any(|n| n == "13C");
-        if !has_15n || !has_13c {
+        let has_1h_ind = indirect_nucs.iter().any(|n| n == "1H");
+        if !has_15n || (!has_13c && !has_1h_ind) {
             return None;
         }
 
-        // Reject sidechain / NOESY / TOCSY 3D sequences first
+        // Reject sidechain / NOESY / TOCSY / scalar-J HNHA 3D sequences first
         for sidechain_or_noe in [
             "hccconh",
             "ccconh",
@@ -1834,8 +1837,6 @@ fn classify_backbone_experiment(
             "noesy",
             "tocsy",
             "dipsi",
-            "hbhaconh",
-            "hbhacbcanh",
             "hnha",
             "hnhb",
             "hncannh",
@@ -1844,6 +1845,27 @@ fn classify_backbone_experiment(
             if p_norm.contains(sidechain_or_noe) {
                 return None;
             }
+        }
+
+        if has_15n && has_1h_ind && !has_13c {
+            let match_1h_ind = |tok: &str| -> Option<&'static str> {
+                if tok.contains("hbhacon") || tok.contains("hbhacocanh") {
+                    Some("HBHACONH")
+                } else if tok.contains("hncaha") {
+                    Some("HNCAHA")
+                } else {
+                    None
+                }
+            };
+            let cand = match_1h_ind(&p_norm)
+                .or_else(|| match_1h_ind(&cmt_norm))
+                .or_else(|| match_1h_ind(&t_norm))
+                .or_else(|| match_1h_ind(&d_norm));
+            return cand.map(|s| s.to_string());
+        }
+
+        if !has_13c {
+            return None;
         }
 
         let match_3d_token = |tok: &str| -> Option<&'static str> {

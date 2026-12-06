@@ -10,6 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 #[cfg(not(target_arch = "wasm32"))]
@@ -21,6 +23,12 @@ use nmr_core::aromatic::{
     merge_aromatic_assignments_preserving_existing, AromaticRingCluster, AromaticSolverConfig,
     AROMATIC_EXPERIMENTS,
 };
+use nmr_core::assigned_peaks::{
+    assign_peaks_from_reference, assign_peaks_from_result, format_assigned_peaks_sparky,
+    format_assigned_peaks_tsv, AssignedPeak,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use nmr_core::assigned_peaks::{write_assigned_peaks_sparky_dir, write_assigned_peaks_tsv};
 use nmr_core::bayes_sa::{
     solve_bayes_sa, solve_bayes_sa_from_peaks, BayesSaConfig, BayesSaReport, LockedAssignment,
 };
@@ -88,9 +96,9 @@ use nmr_core::paramagnetic::{
     assign_paramagnetic_backbone, assign_paramagnetic_from_peaks, parse_metal_ligands,
     ParamagneticAssignConfig, ParamagneticSolverMode,
 };
+use nmr_core::peaks::{is_backbone_experiment, read_peaks_str, Peak};
 #[cfg(not(target_arch = "wasm32"))]
 use nmr_core::peaks::{read_peaks, write_peaks};
-use nmr_core::peaks::{read_peaks_str, Peak, EXPERIMENT_NAMES};
 use nmr_core::picker::{
     estimate_auto_snr_2d, estimate_auto_snr_3d, estimate_noise_mad, pick_c13_hsqc_2d, pick_hsqc_2d,
     pick_triple_3d_two_pass, CorroboratedRepickConfig, CubePeak3D, PickerConfig,
@@ -115,8 +123,8 @@ use nmr_core::simulate::{
     render_hsqc_2d, render_triple_3d, simulate, SimConfig, SpectrumRenderConfig,
 };
 use nmr_core::solver::{
-    assign_from_matrices, pair_matrix, unary_matrix, AnnealConfig, AssignResult, Matrix2D,
-    ScoreConfig, FORBID,
+    assign_from_matrices_with_locks_and_seq_ids, pair_matrix, unary_matrix, AnnealConfig,
+    AssignResult, Matrix2D, ScoreConfig, FORBID,
 };
 use nmr_core::spectrum::{
     format_bruker_title_bytes, read_bruker_pdata_2d_from_bytes, read_bruker_pdata_3d_from_bytes,
@@ -198,8 +206,8 @@ use nmr_gui::{
         Stack1dState, Stack1dUndoSnapshot, Stack1dViewMode, ToolMode1d, Trace1d,
     },
     strip_tiler::{
-        compute_nice_strip_ticks, strip_vertical_axis_metadata, StripSpectra3D, StripSpectra3DFull,
-        StripTilerAction, StripTilerContext, StripTilerPanel,
+        compute_nice_strip_ticks, strip_vertical_axis_metadata, CaCbSourceMode, StripSpectra3D,
+        StripSpectra3DFull, StripTilerAction, StripTilerContext, StripTilerPanel,
     },
     undo_journal::{KeyedSnapshotStack, SpectrumKey, UndoJournal, UndoOrigin},
     vnmrj_rail::{
@@ -1877,8 +1885,12 @@ struct NmrWorkbenchApp {
     hsqc_gen: u64,
     hncacb_3d: Option<Arc<Spectrum3D>>,
     cbcaconh_3d: Option<Arc<Spectrum3D>>,
+    hnca_3d: Option<Arc<Spectrum3D>>,
+    hncoca_3d: Option<Arc<Spectrum3D>>,
     hnco_3d: Option<Arc<Spectrum3D>>,
     hncaco_3d: Option<Arc<Spectrum3D>>,
+    hncaha_3d: Option<Arc<Spectrum3D>>,
+    hbhaconh_3d: Option<Arc<Spectrum3D>>,
     cubes_3d: Vec<Arc<Spectrum3D>>,
     active_cube_idx: Option<usize>,
     cube_slice: Cube3dSliceState,
@@ -3247,8 +3259,12 @@ impl Default for NmrWorkbenchApp {
             hsqc_gen: 1,
             hncacb_3d: None,
             cbcaconh_3d: None,
+            hnca_3d: None,
+            hncoca_3d: None,
             hnco_3d: None,
             hncaco_3d: None,
+            hncaha_3d: None,
+            hbhaconh_3d: None,
             cubes_3d: Vec::new(),
             active_cube_idx: None,
             cube_slice: Cube3dSliceState::default(),
@@ -3567,34 +3583,56 @@ impl NmrWorkbenchApp {
         app
     }
 
+    fn clear_named_3d_slots(&mut self) {
+        self.hncacb_3d = None;
+        self.cbcaconh_3d = None;
+        self.hnca_3d = None;
+        self.hncoca_3d = None;
+        self.hnco_3d = None;
+        self.hncaco_3d = None;
+        self.hncaha_3d = None;
+        self.hbhaconh_3d = None;
+    }
+
+    fn named_3d_slot_count(&self) -> usize {
+        usize::from(self.hncacb_3d.is_some())
+            + usize::from(self.cbcaconh_3d.is_some())
+            + usize::from(self.hnca_3d.is_some())
+            + usize::from(self.hncoca_3d.is_some())
+            + usize::from(self.hnco_3d.is_some())
+            + usize::from(self.hncaco_3d.is_some())
+            + usize::from(self.hncaha_3d.is_some())
+            + usize::from(self.hbhaconh_3d.is_some())
+    }
+
+    fn update_extra_3d_count(&mut self) {
+        self.extra_3d_count = self
+            .cubes_3d
+            .len()
+            .saturating_sub(self.named_3d_slot_count());
+    }
+
+    fn has_any_3d_spectrum(&self) -> bool {
+        self.named_3d_slot_count() > 0 || !self.cubes_3d.is_empty()
+    }
+
     fn sync_named_3d_slots(&mut self, cube: &Arc<Spectrum3D>) {
-        if self
-            .hncacb_3d
-            .as_ref()
-            .is_some_and(|s| s.name == cube.name && s.exp == cube.exp)
-        {
-            self.hncacb_3d = Some(Arc::clone(cube));
-        }
-        if self
-            .cbcaconh_3d
-            .as_ref()
-            .is_some_and(|s| s.name == cube.name && s.exp == cube.exp)
-        {
-            self.cbcaconh_3d = Some(Arc::clone(cube));
-        }
-        if self
-            .hnco_3d
-            .as_ref()
-            .is_some_and(|s| s.name == cube.name && s.exp == cube.exp)
-        {
-            self.hnco_3d = Some(Arc::clone(cube));
-        }
-        if self
-            .hncaco_3d
-            .as_ref()
-            .is_some_and(|s| s.name == cube.name && s.exp == cube.exp)
-        {
-            self.hncaco_3d = Some(Arc::clone(cube));
+        for slot in [
+            &mut self.hncacb_3d,
+            &mut self.cbcaconh_3d,
+            &mut self.hnca_3d,
+            &mut self.hncoca_3d,
+            &mut self.hnco_3d,
+            &mut self.hncaco_3d,
+            &mut self.hncaha_3d,
+            &mut self.hbhaconh_3d,
+        ] {
+            if slot
+                .as_ref()
+                .is_some_and(|s| s.name == cube.name && s.exp == cube.exp)
+            {
+                *slot = Some(Arc::clone(cube));
+            }
         }
     }
 
@@ -3609,6 +3647,24 @@ impl NmrWorkbenchApp {
             "HNCACO" => {
                 if self.hncaco_3d.is_none() {
                     self.hncaco_3d = Some(Arc::clone(cube));
+                }
+            }
+            "HNCAHA" => {
+                if self
+                    .hncaha_3d
+                    .as_ref()
+                    .is_none_or(|s| Self::normalize_exp_key(&s.exp) != "HNCAHA")
+                {
+                    self.hncaha_3d = Some(Arc::clone(cube));
+                }
+            }
+            "HBHACONH" => {
+                if self
+                    .hbhaconh_3d
+                    .as_ref()
+                    .is_none_or(|s| Self::normalize_exp_key(&s.exp) != "HBHACONH")
+                {
+                    self.hbhaconh_3d = Some(Arc::clone(cube));
                 }
             }
             "HNCACB" => {
@@ -3630,13 +3686,13 @@ impl NmrWorkbenchApp {
                 }
             }
             "HNCA" => {
-                if self.hncacb_3d.is_none() {
-                    self.hncacb_3d = Some(Arc::clone(cube));
+                if self.hnca_3d.is_none() {
+                    self.hnca_3d = Some(Arc::clone(cube));
                 }
             }
             "HNCOCA" => {
-                if self.cbcaconh_3d.is_none() {
-                    self.cbcaconh_3d = Some(Arc::clone(cube));
+                if self.hncoca_3d.is_none() {
+                    self.hncoca_3d = Some(Arc::clone(cube));
                 }
             }
             _ => {
@@ -3648,44 +3704,43 @@ impl NmrWorkbenchApp {
     }
 
     fn resync_all_named_3d_slots(&mut self) {
-        self.hncacb_3d = None;
-        self.cbcaconh_3d = None;
-        self.hnco_3d = None;
-        self.hncaco_3d = None;
+        self.clear_named_3d_slots();
         let cubes = self.cubes_3d.clone();
         for cube in &cubes {
             self.assign_named_3d_slot(cube);
         }
-        let stored_3d = usize::from(self.hncacb_3d.is_some())
-            + usize::from(self.cbcaconh_3d.is_some())
-            + usize::from(self.hnco_3d.is_some())
-            + usize::from(self.hncaco_3d.is_some());
-        self.extra_3d_count = self.cubes_3d.len().saturating_sub(stored_3d);
+        self.update_extra_3d_count();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn infer_3d_exp_from_path(p: &Path) -> &'static str {
-        const PATTERNS_BY_LEN: [(&str, &str); 26] = [
+        const PATTERNS_BY_LEN: [(&str, &str); 32] = [
             // Length 10
             ("HACANCACON", "NCACON"),
             ("CBCACOCANH", "CBCACONH"),
+            ("HBHACOCANH", "HBHACONH"),
+            ("HBHACOCONH", "HBHACONH"),
             // Length 9
             ("CBCACONNH", "CBCACONH"),
+            ("HBHACONNH", "HBHACONH"),
             // Length 8
             ("CBCACONH", "CBCACONH"),
             ("HNCOCACB", "CBCACONH"),
             ("HNCACONH", "HNCACONH"),
             ("CBCACOGP", "CBCACONH"),
+            ("HBHACONH", "HBHACONH"),
             // Length 7
             ("HCCCONH", "HCCCONH"),
             ("HNCANNH", "HNCACONH"),
             ("HNCACON", "NCACON"),
             ("CBCACON", "CBCACON"),
             ("CBCANCO", "CBCACON"),
+            ("HBHACON", "HBHACONH"),
             // Length 6
             ("HCCCON", "HCCCON"),
             ("NCACON", "NCACON"),
             ("CCCONH", "CCCONH"),
+            ("HNCAHA", "HNCAHA"),
             ("HNCACB", "HNCACB"),
             ("CBCANH", "HNCACB"),
             ("HNCACO", "HNCACO"),
@@ -4462,10 +4517,7 @@ impl NmrWorkbenchApp {
         self.sync_ss_ribbon_and_concordance();
         self.has_structure_or_dynamics = false;
         if !keep_3d_cubes {
-            self.hncacb_3d = None;
-            self.cbcaconh_3d = None;
-            self.hnco_3d = None;
-            self.hncaco_3d = None;
+            self.clear_named_3d_slots();
             self.extra_3d_count = 0;
             self.show_mol3d_viewport = false;
             self.show_strips_dock = false;
@@ -4882,6 +4934,7 @@ impl NmrWorkbenchApp {
                 let scfg = ScoreConfig {
                     assign_cost: self.assign_cost,
                     locked_assignments: locked,
+                    seq_ids: (!self.seq_ids.is_empty()).then(|| self.seq_ids.clone()),
                     ..ScoreConfig::default()
                 };
                 let (u, p) = self.compute_matrices(&sys, &scfg);
@@ -4980,10 +5033,9 @@ impl NmrWorkbenchApp {
         self.workbook
             .set_single_2d_page("15N-HSQC", hsqc.clone(), true);
         self.hsqc_spec = Some(hsqc);
+        self.clear_named_3d_slots();
         self.hncacb_3d = Some(Arc::new(render_triple_3d("HNCACB", &self.peaks, &rcfg)));
-        self.cbcaconh_3d = None;
         self.hnco_3d = Some(Arc::new(render_triple_3d("HNCO", &self.peaks, &rcfg)));
-        self.hncaco_3d = None;
         self.extra_3d_count = 0;
         self.overlay_layers.clear();
         self.primary_2d_label = "15N-HSQC".to_string();
@@ -5078,6 +5130,7 @@ impl NmrWorkbenchApp {
             let scfg = ScoreConfig {
                 assign_cost: self.assign_cost,
                 locked_assignments: locked,
+                seq_ids: (!self.seq_ids.is_empty()).then(|| self.seq_ids.clone()),
                 ..ScoreConfig::default()
             };
             self.u_mat = Some(unary_matrix(
@@ -6578,11 +6631,7 @@ impl NmrWorkbenchApp {
                 self.systems.clear();
             }
         }
-        let has_3d = self.hncacb_3d.is_some()
-            || self.cbcaconh_3d.is_some()
-            || self.hnco_3d.is_some()
-            || self.hncaco_3d.is_some()
-            || !self.cubes_3d.is_empty();
+        let has_3d = self.has_any_3d_spectrum();
         self.show_strips_dock = pg.has_3d_strips && has_3d && self.active_cube_idx.is_none();
         if !pg.has_3d_strips {
             self.show_mol3d_viewport = false;
@@ -7027,10 +7076,9 @@ impl NmrWorkbenchApp {
                 self.hsqc_arc = Arc::new(ubiq_hsqc.data.clone());
                 self.hsqc_gen = self.hsqc_gen.wrapping_add(1);
                 self.hsqc_spec = Some(ubiq_hsqc.clone());
+                self.clear_named_3d_slots();
                 self.hncacb_3d = Some(Arc::new(suite.hncacb_3d));
-                self.cbcaconh_3d = None;
                 self.hnco_3d = Some(Arc::new(suite.hnco_3d));
-                self.hncaco_3d = None;
                 self.extra_3d_count = 0;
                 self.overlay_layers.clear();
                 self.primary_2d_label = "20 · Ubiquitin 2D ¹H–¹⁵N HSQC".to_string();
@@ -7889,6 +7937,7 @@ impl NmrWorkbenchApp {
         let scfg = ScoreConfig {
             assign_cost: self.assign_cost,
             locked_assignments: self.session.state.locked_assignments_vec(),
+            seq_ids: (!self.seq_ids.is_empty()).then(|| self.seq_ids.clone()),
             ..ScoreConfig::default()
         };
         let acfg = AnnealConfig {
@@ -8041,6 +8090,7 @@ impl NmrWorkbenchApp {
                 let raw_locks = self.raw_hsqc_locks_for_peaks();
                 let scfg_base = ScoreConfig {
                     assign_cost: self.assign_cost,
+                    seq_ids: (!self.seq_ids.is_empty()).then(|| self.seq_ids.clone()),
                     ..ScoreConfig::default()
                 };
                 let mut evo_cfg = EvoGraphConfig {
@@ -8080,6 +8130,7 @@ impl NmrWorkbenchApp {
                 let scfg_u = ScoreConfig {
                     assign_cost: self.assign_cost,
                     locked_assignments: self.session.state.locked_assignments_vec(),
+                    seq_ids: (!self.seq_ids.is_empty()).then(|| self.seq_ids.clone()),
                     ..ScoreConfig::default()
                 };
                 let shifted_pri = rep.shifted_priors(&self.priors);
@@ -8123,6 +8174,7 @@ impl NmrWorkbenchApp {
                 let scfg = ScoreConfig {
                     assign_cost: self.assign_cost,
                     locked_assignments: self.session.state.locked_assignments_vec(),
+                    seq_ids: (!self.seq_ids.is_empty()).then(|| self.seq_ids.clone()),
                     ..ScoreConfig::default()
                 };
                 self.p_mat = Some(pair_matrix(&self.systems, &scfg));
@@ -8174,7 +8226,16 @@ impl NmrWorkbenchApp {
                         .clone()
                         .unwrap_or_else(|| pair_matrix(&self.systems, &scfg));
                     self.u_mat = Some(u.clone());
-                    (assign_from_matrices(&u, &p, &acfg), default_tag)
+                    (
+                        assign_from_matrices_with_locks_and_seq_ids(
+                            &u,
+                            &p,
+                            &acfg,
+                            &[],
+                            scfg.seq_ids.as_deref(),
+                        ),
+                        default_tag,
+                    )
                 });
                 let qc = evaluate_dataset_qc(
                     Some(&self.peaks),
@@ -8220,6 +8281,7 @@ impl NmrWorkbenchApp {
                             seed: self.sim_seed,
                             locked_assignments: raw_locks.clone(),
                             mu_null_override: mu_override,
+                            seq_ids: (!self.seq_ids.is_empty()).then(|| self.seq_ids.clone()),
                             ..BayesSaConfig::default_gpu()
                         };
                         if gcfg.replicas == 64 {
@@ -8263,6 +8325,7 @@ impl NmrWorkbenchApp {
                             seed: self.sim_seed,
                             locked_assignments: raw_locks,
                             mu_null_override: mu_override,
+                            seq_ids: (!self.seq_ids.is_empty()).then(|| self.seq_ids.clone()),
                             ..BayesSaConfig::default()
                         };
                         #[cfg(target_arch = "wasm32")]
@@ -8306,6 +8369,7 @@ impl NmrWorkbenchApp {
                 let scfg_u = ScoreConfig {
                     assign_cost: self.assign_cost,
                     locked_assignments: self.session.state.locked_assignments_vec(),
+                    seq_ids: (!self.seq_ids.is_empty()).then(|| self.seq_ids.clone()),
                     ..ScoreConfig::default()
                 };
                 let shifted_pri = self.priors.with_offsets(&rep.applied_offsets);
@@ -8664,6 +8728,31 @@ impl NmrWorkbenchApp {
             return;
         }
 
+        if lower_label.ends_with(".seq")
+            || lower_label.ends_with(".fasta")
+            || lower_label.ends_with(".fa")
+            || lower_label.ends_with(".faa")
+        {
+            match nmr_core::sequence::parse_sequence_text(
+                trimmed,
+                self.assign_setup_drawer.start_res_id,
+            ) {
+                Ok((seq, ids)) => {
+                    let n_res = seq.len();
+                    self.apply_parsed_sequence(
+                        seq,
+                        ids,
+                        format!("Loaded {n_res} residue sequence from {source_label}"),
+                    );
+                    self.workspace_mode = WorkspaceMode::ProteinNmr;
+                }
+                Err(e) => {
+                    self.status_msg = format!("Sequence parse error ({source_label}): {e}");
+                }
+            }
+            return;
+        }
+
         let looks_like_star = trimmed.contains("loop_")
             || trimmed.contains("_Atom_chem_shift")
             || trimmed.contains("_Chem_shift_value")
@@ -8709,12 +8798,43 @@ impl NmrWorkbenchApp {
                                 "Loaded 13C-IDP TSV ({n_con} CON roots, {n_strip} 3D peaks) — load sequence/.str to assign"
                             );
                         }
+                    } else if !trimmed.lines().any(|l| l.contains('\t')) {
+                        match nmr_core::sequence::parse_sequence_text(
+                            trimmed,
+                            self.assign_setup_drawer.start_res_id,
+                        ) {
+                            Ok((seq, ids)) => {
+                                let n_res = seq.len();
+                                self.apply_parsed_sequence(
+                                    seq,
+                                    ids,
+                                    format!("Loaded {n_res} residue sequence from {source_label}"),
+                                );
+                                self.workspace_mode = WorkspaceMode::ProteinNmr;
+                            }
+                            Err(_) => {
+                                self.status_msg =
+                                    format!("Peak TSV parse error ({source_label}): {e}");
+                            }
+                        }
                     } else {
                         self.status_msg = format!("Peak TSV parse error ({source_label}): {e}");
                     }
                 }
             }
         }
+    }
+
+    fn apply_parsed_sequence(&mut self, seq: Vec<String>, ids: Vec<i32>, status_msg: String) {
+        self.clear_joint_route_state();
+        self.sequence = seq;
+        self.seq_ids = ids;
+        self.session.state.sequence = self.sequence.clone();
+        self.session.state.seq_ids = self.seq_ids.clone();
+        self.octet_app
+            .set_loaded_protein_sequence(self.sequence.clone());
+        self.rebuild_systems_and_matrices();
+        self.status_msg = status_msg;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -9250,29 +9370,24 @@ impl NmrWorkbenchApp {
                 Err(e) => self.status_msg = format!("NEF read error: {e}"),
             },
             "fasta" | "fa" | "faa" | "seq" => match std::fs::read_to_string(p) {
-                Ok(txt) => {
-                    let parsed = nmr_gui::ingest_panel::parse_sequence_three_letter(&txt);
-                    if parsed.is_empty() {
-                        self.status_msg =
-                            format!("No amino-acid sequence found in {}", p.display());
-                    } else {
-                        self.clear_joint_route_state();
-                        self.sequence = parsed;
-                        self.seq_ids = (1..=(self.sequence.len() as i32)).collect();
-                        self.octet_app
-                            .set_loaded_protein_sequence(self.sequence.clone());
-                        self.session.state.sequence = self.sequence.clone();
-                        self.session.state.seq_ids = self.seq_ids.clone();
-                        self.rebuild_systems_and_matrices();
-                        self.workspace_mode = WorkspaceMode::ProteinNmr;
-                        self.status_msg = format!(
-                            "Loaded {} residue sequence from {}",
-                            self.sequence.len(),
-                            p.display()
+                Ok(txt) => match nmr_core::sequence::parse_sequence_text(
+                    &txt,
+                    self.assign_setup_drawer.start_res_id,
+                ) {
+                    Ok((seq, ids)) => {
+                        let n_res = seq.len();
+                        self.apply_parsed_sequence(
+                            seq,
+                            ids,
+                            format!("Loaded {n_res} residue sequence from {}", p.display()),
                         );
+                        self.workspace_mode = WorkspaceMode::ProteinNmr;
                     }
-                }
-                Err(e) => self.status_msg = format!("FASTA read error: {e}"),
+                    Err(e) => {
+                        self.status_msg = format!("Sequence error in {}: {e}", p.display());
+                    }
+                },
+                Err(e) => self.status_msg = format!("Sequence read error: {e}"),
             },
             "tsv" => match read_peaks(p) {
                 Ok(pks) => {
@@ -9326,11 +9441,7 @@ impl NmrWorkbenchApp {
                         let disp = arc.name.clone();
                         self.assign_named_3d_slot(&arc);
                         self.cubes_3d.push(arc);
-                        let stored_3d = usize::from(self.hncacb_3d.is_some())
-                            + usize::from(self.cbcaconh_3d.is_some())
-                            + usize::from(self.hnco_3d.is_some())
-                            + usize::from(self.hncaco_3d.is_some());
-                        self.extra_3d_count = self.cubes_3d.len().saturating_sub(stored_3d);
+                        self.update_extra_3d_count();
                         self.workspace_mode = WorkspaceMode::ProteinNmr;
                         let _ = c_idx;
                         let _ = disp;
@@ -9376,11 +9487,7 @@ impl NmrWorkbenchApp {
                     let arc = Arc::new(spec3d);
                     self.assign_named_3d_slot(&arc);
                     self.cubes_3d.push(arc);
-                    let stored_3d = usize::from(self.hncacb_3d.is_some())
-                        + usize::from(self.cbcaconh_3d.is_some())
-                        + usize::from(self.hnco_3d.is_some())
-                        + usize::from(self.hncaco_3d.is_some());
-                    self.extra_3d_count = self.cubes_3d.len().saturating_sub(stored_3d);
+                    self.update_extra_3d_count();
                     self.workspace_mode = WorkspaceMode::ProteinNmr;
                     self.status_msg = format!("Loaded NMRPipe 3D spectrum {}", p.display());
                 }
@@ -10800,6 +10907,173 @@ impl NmrWorkbenchApp {
         }
     }
 
+    fn build_assigned_peaks(&self) -> Result<Vec<AssignedPeak>, String> {
+        let pred = self
+            .pred_ref
+            .as_ref()
+            .ok_or_else(|| "Run assignment first before exporting assigned peaks".to_string())?;
+        if self.peaks.is_empty() {
+            return Err("No peaks loaded to export assigned peak lists".to_string());
+        }
+        let tol = Tolerances::default();
+        if let Some(res) = &self.assign_res {
+            if !self.systems.is_empty() && res.position.len() == self.systems.len() {
+                return Ok(assign_peaks_from_result(
+                    &self.peaks,
+                    &self.systems,
+                    res,
+                    &self.sequence,
+                    &self.seq_ids,
+                    Some(pred),
+                    &tol,
+                ));
+            }
+        }
+        Ok(assign_peaks_from_reference(
+            &self.peaks,
+            pred,
+            Some(&self.pred_conf),
+            &tol,
+        ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assigned_peaks_tsv_path(export_prefix: &str) -> PathBuf {
+        let stem = Path::new(export_prefix.trim()).with_extension("");
+        PathBuf::from(format!("{}_assigned_peaks.tsv", stem.display()))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assigned_sparky_dir_path(export_prefix: &str) -> PathBuf {
+        let stem = Path::new(export_prefix.trim()).with_extension("");
+        PathBuf::from(format!("{}_assigned_peaks_sparky", stem.display()))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn canonical_base_prefix_from_child(resolved_child: &Path, suffix: &str) -> String {
+        let raw = resolved_child.display().to_string();
+        raw.strip_suffix(suffix).unwrap_or(&raw).to_string()
+    }
+
+    fn format_sparky_preview(sparky_files: &BTreeMap<String, String>) -> String {
+        let mut out = String::new();
+        for (idx, (fname, content)) in sparky_files.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str(&format!("# --- {fname} ---\n"));
+            out.push_str(content);
+        }
+        out
+    }
+
+    fn export_assigned_peaks_tsv_action(&mut self, ctx: &egui::Context) {
+        let assigned = match self.build_assigned_peaks() {
+            Ok(a) => a,
+            Err(msg) => {
+                self.status_msg = msg;
+                return;
+            }
+        };
+        let tsv_text = format_assigned_peaks_tsv(&assigned);
+        self.export_text_buf = tsv_text.clone();
+        self.exported_in_session = true;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = ctx;
+            let out_p = Self::assigned_peaks_tsv_path(&self.export_prefix);
+            match write_assigned_peaks_tsv(&out_p, &assigned) {
+                Ok(()) => {
+                    self.status_msg = format!(
+                        "Exported {} assigned/tracked peaks to {}",
+                        assigned.len(),
+                        out_p.display()
+                    );
+                }
+                Err(e) => {
+                    self.status_msg = format!("Assigned peaks TSV export failed: {e}");
+                }
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let stem: String = self
+                .session
+                .state
+                .protein_name
+                .trim()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let fname = if stem.is_empty() {
+                "assigned_peaks.tsv".to_string()
+            } else {
+                format!("{stem}_assigned_peaks.tsv")
+            };
+            let _ = trigger_browser_nef_download(&fname, tsv_text.as_bytes());
+            ctx.copy_text(tsv_text);
+            self.show_text_io_modal = true;
+            self.status_msg = format!(
+                "Exported {} assigned/tracked peaks to '{}' (copied to clipboard)",
+                assigned.len(),
+                fname
+            );
+        }
+    }
+
+    fn export_assigned_sparky_action(&mut self, ctx: &egui::Context) {
+        let assigned = match self.build_assigned_peaks() {
+            Ok(a) => a,
+            Err(msg) => {
+                self.status_msg = msg;
+                return;
+            }
+        };
+        let sparky_files = format_assigned_peaks_sparky(&assigned);
+        let preview = Self::format_sparky_preview(&sparky_files);
+        self.export_text_buf = preview.clone();
+        self.exported_in_session = true;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = ctx;
+            let out_dir = Self::assigned_sparky_dir_path(&self.export_prefix);
+            match write_assigned_peaks_sparky_dir(&out_dir, &assigned) {
+                Ok(paths) => {
+                    self.status_msg = format!(
+                        "Exported {} Sparky assigned peak list(s) to {}",
+                        paths.len(),
+                        out_dir.display()
+                    );
+                }
+                Err(e) => {
+                    self.status_msg = format!("Assigned Sparky export failed: {e}");
+                }
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            for (fname, body) in &sparky_files {
+                let _ = trigger_browser_nef_download(fname, body.as_bytes());
+            }
+            ctx.copy_text(preview);
+            self.show_text_io_modal = true;
+            self.status_msg = format!(
+                "Exported {} Sparky assigned peak list(s) in memory (copied to clipboard)",
+                sparky_files.len()
+            );
+        }
+    }
+
     fn is_1d_studio_active(&self) -> bool {
         self.workspace_mode == WorkspaceMode::ProteinNmr && self.show_stack1d_panel
     }
@@ -11295,7 +11569,7 @@ impl NmrWorkbenchApp {
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(
-                        "Paste an NMR-STAR (.str) entry or TSV peak list below (or drag & drop a .str/.tsv file onto the canvas):",
+                        "Paste an NMR-STAR (.str), TSV peak list, FASTA, or 3-letter .seq below (or drag & drop a .str/.tsv/.fasta/.seq file onto the canvas):",
                     )
                     .small(),
                 );
@@ -11323,26 +11597,40 @@ impl NmrWorkbenchApp {
                         );
                     });
 
-                if !self.export_text_buf.is_empty() {
+                if !self.export_text_buf.is_empty() || self.pred_ref.is_some() {
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Exported NMR-STAR / TSV:").small().strong());
-                        if ui.small_button("Copy All to Clipboard").clicked() {
+                        ui.label(egui::RichText::new("Exported NMR-STAR / TSV / Peaks:").small().strong());
+                        if !self.export_text_buf.is_empty()
+                            && ui.small_button("Copy All to Clipboard").clicked()
+                        {
                             ui.ctx().copy_text(self.export_text_buf.clone());
                         }
+                        if self.pred_ref.is_some() {
+                            if ui.small_button("Export Assigned Peaks (.tsv)").clicked() {
+                                let ctx = ui.ctx().clone();
+                                self.export_assigned_peaks_tsv_action(&ctx);
+                            }
+                            if ui.small_button("Export Assigned Sparky (.list)").clicked() {
+                                let ctx = ui.ctx().clone();
+                                self.export_assigned_sparky_action(&ctx);
+                            }
+                        }
                     });
-                    egui::ScrollArea::vertical()
-                        .id_salt("export_text_scroll")
-                        .max_height(180.0)
-                        .show(ui, |ui| {
-                            let mut preview = self.export_text_buf.as_str();
-                            ui.add(
-                                egui::TextEdit::multiline(&mut preview)
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_rows(8)
-                                    .desired_width(f32::INFINITY),
-                            );
-                        });
+                    if !self.export_text_buf.is_empty() {
+                        egui::ScrollArea::vertical()
+                            .id_salt("export_text_scroll")
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                let mut preview = self.export_text_buf.as_str();
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut preview)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_rows(8)
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
+                    }
                 }
             });
         self.show_text_io_modal = open;
@@ -11573,6 +11861,26 @@ impl NmrWorkbenchApp {
                             ui.close();
                             self.export_results(&ctx);
                         }
+                        if ui
+                            .add_enabled(
+                                self.pred_ref.is_some(),
+                                egui::Button::new("Export Assigned Peaks (.tsv)"),
+                            )
+                            .clicked()
+                        {
+                            ui.close();
+                            self.export_assigned_peaks_tsv_action(&ctx);
+                        }
+                        if ui
+                            .add_enabled(
+                                self.pred_ref.is_some(),
+                                egui::Button::new("Export Assigned Sparky (.list)"),
+                            )
+                            .clicked()
+                        {
+                            ui.close();
+                            self.export_assigned_sparky_action(&ctx);
+                        }
                         if ui.button("Save Session (.nef)").clicked() {
                             ui.close();
                             self.save_session_nef_action(&ctx);
@@ -11792,6 +12100,16 @@ impl NmrWorkbenchApp {
             if ui.button("Export").clicked() {
                 let ctx = ui.ctx().clone();
                 self.export_results(&ctx);
+            }
+            if self.pred_ref.is_some() {
+                if ui.button("Export Assigned Peaks (.tsv)").clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.export_assigned_peaks_tsv_action(&ctx);
+                }
+                if ui.button("Export Assigned Sparky (.list)").clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.export_assigned_sparky_action(&ctx);
+                }
             }
         });
     }
@@ -14963,7 +15281,7 @@ impl NmrWorkbenchApp {
         let mut loaded_sc_peaks = Vec::new();
         let mut loaded_arom_peaks = Vec::new();
         for p in &self.peaks {
-            if EXPERIMENT_NAMES.contains(&p.exp.as_str()) {
+            if is_backbone_experiment(&p.exp) {
                 continue;
             }
             if AROMATIC_EXPERIMENTS.contains(&p.exp.as_str()) || p.exp == "AROM_HB_NOE" {
@@ -14985,6 +15303,7 @@ impl NmrWorkbenchApp {
                 let scfg = ScoreConfig {
                     assign_cost: self.assign_cost,
                     locked_assignments: locked_pairs,
+                    seq_ids: (!self.seq_ids.is_empty()).then(|| self.seq_ids.clone()),
                     ..ScoreConfig::default()
                 };
                 let acfg = AnnealConfig {
@@ -15452,6 +15771,18 @@ impl NmrWorkbenchApp {
                         self.show_assign_popover = true;
                         ui.close();
                     }
+                    if self.pred_ref.is_some() {
+                        if ui.button("Export Assigned Peaks (.tsv)").clicked() {
+                            let ctx = ui.ctx().clone();
+                            ui.close();
+                            self.export_assigned_peaks_tsv_action(&ctx);
+                        }
+                        if ui.button("Export Assigned Sparky (.list)").clicked() {
+                            let ctx = ui.ctx().clone();
+                            ui.close();
+                            self.export_assigned_sparky_action(&ctx);
+                        }
+                    }
                     ui.separator();
                     ui.label(egui::RichText::new("Match-Finder Guides").strong());
                     ui.horizontal(|ui| {
@@ -15471,6 +15802,21 @@ impl NmrWorkbenchApp {
                     ui.checkbox(&mut self.strip_tiler.show_ca_guides, "CA guides");
                     ui.checkbox(&mut self.strip_tiler.show_cb_guides, "CB guides");
                     ui.checkbox(&mut self.strip_tiler.show_c_guides, "C' guides");
+                    ui.horizontal(|ui| {
+                        ui.label("CA/CB:");
+                        for (mode, lbl) in [
+                            (CaCbSourceMode::All, "All"),
+                            (CaCbSourceMode::Hncacb, "HNCACB"),
+                            (CaCbSourceMode::Hnca, "HNCA"),
+                        ] {
+                            if ui
+                                .selectable_label(self.strip_tiler.cacb_source_mode == mode, lbl)
+                                .clicked()
+                            {
+                                self.strip_tiler.cacb_source_mode = mode;
+                            }
+                        }
+                    });
                     ui.checkbox(
                         &mut self.strip_tiler.cfg.exclude_conflicting_locks,
                         "Filter conflicting locks",
@@ -15590,28 +15936,48 @@ impl NmrWorkbenchApp {
                 let locks_snapshot = self.session.state.locked_residues.clone();
                 let links_snapshot = self.session.state.confirmed_links.clone();
                 let strip_actions = {
-                    let cbcaconh_3d_ref = self.cbcaconh_3d.as_deref().or_else(|| {
+                    let find_cube = |canon_key: &str| -> Option<&Spectrum3D> {
                         self.cubes_3d
                             .iter()
-                            .find(|c| {
-                                let k = Self::normalize_exp_key(&c.exp);
-                                k == "CBCACONH" || k == "HNCOCA"
-                            })
+                            .find(|c| Self::normalize_exp_key(&c.exp) == canon_key)
                             .map(|v| &**v)
-                    });
-                    let hncaco_3d_ref = self.hncaco_3d.as_deref().or_else(|| {
-                        self.cubes_3d
-                            .iter()
-                            .find(|c| {
-                                let k = Self::normalize_exp_key(&c.exp);
-                                k == "HNCACO"
-                            })
-                            .map(|v| &**v)
-                    });
+                    };
+                    let hncacb_3d_ref = self
+                        .hncacb_3d
+                        .as_deref()
+                        .filter(|c| Self::normalize_exp_key(&c.exp) != "HNCA")
+                        .or_else(|| find_cube("HNCACB"));
+                    let cbcaconh_3d_ref = self
+                        .cbcaconh_3d
+                        .as_deref()
+                        .filter(|c| Self::normalize_exp_key(&c.exp) != "HNCOCA")
+                        .or_else(|| find_cube("CBCACONH"));
+                    let hnca_3d_ref = self
+                        .hnca_3d
+                        .as_deref()
+                        .or_else(|| {
+                            self.hncacb_3d
+                                .as_deref()
+                                .filter(|c| Self::normalize_exp_key(&c.exp) == "HNCA")
+                        })
+                        .or_else(|| find_cube("HNCA"));
+                    let hncoca_3d_ref = self
+                        .hncoca_3d
+                        .as_deref()
+                        .or_else(|| {
+                            self.cbcaconh_3d
+                                .as_deref()
+                                .filter(|c| Self::normalize_exp_key(&c.exp) == "HNCOCA")
+                        })
+                        .or_else(|| find_cube("HNCOCA"));
+                    let hnco_3d_ref = self.hnco_3d.as_deref().or_else(|| find_cube("HNCO"));
+                    let hncaco_3d_ref = self.hncaco_3d.as_deref().or_else(|| find_cube("HNCACO"));
                     let spectra_full = StripSpectra3DFull {
-                        aliphatic_3d: self.hncacb_3d.as_deref(),
+                        aliphatic_3d: hncacb_3d_ref,
                         aliphatic_inter_3d: cbcaconh_3d_ref,
-                        carbonyl_3d: self.hnco_3d.as_deref(),
+                        hnca_3d: hnca_3d_ref,
+                        hncoca_3d: hncoca_3d_ref,
+                        carbonyl_3d: hnco_3d_ref,
                         carbonyl_intra_3d: hncaco_3d_ref,
                     };
                     let tiler_ctx = StripTilerContext {
@@ -15625,8 +15991,8 @@ impl NmrWorkbenchApp {
                         locks: Some(&locks_snapshot),
                         confirmed_links: Some(&links_snapshot),
                         spectra_3d: StripSpectra3D {
-                            aliphatic_3d: self.hncacb_3d.as_deref(),
-                            carbonyl_3d: self.hnco_3d.as_deref(),
+                            aliphatic_3d: hncacb_3d_ref.or(hnca_3d_ref),
+                            carbonyl_3d: hnco_3d_ref,
                         },
                     };
                     self.strip_tiler.show_full(
@@ -15643,7 +16009,7 @@ impl NmrWorkbenchApp {
         } else {
             ui.label(
                 egui::RichText::new(
-                    "Cyan = +CA, Coral = -CB, Gold diamond = (i-1), Dashed = sequential tie",
+                    "Left: (i-1) diamond, Right: (i) circle | Cyan = +CA, Coral = -CB, Dashed = sequential tie",
                 )
                 .small()
                 .weak(),
@@ -15788,8 +16154,14 @@ impl NmrWorkbenchApp {
         if let Some(res) = &self.assign_res {
             let k = res.position[sel_s];
             if k >= 0 {
-                let pred = res.position.iter().position(|&pk| pk == k - 1);
-                let succ = res.position.iter().position(|&pk| pk == k + 1);
+                let ku = k as usize;
+                let seq_ids_opt = (!self.seq_ids.is_empty()).then_some(self.seq_ids.as_slice());
+                let pred = (ku > 0 && nmr_core::sequence::is_adjacent_pair(seq_ids_opt, ku - 1))
+                    .then(|| res.position.iter().position(|&pk| pk == k - 1))
+                    .flatten();
+                let succ = (nmr_core::sequence::is_adjacent_pair(seq_ids_opt, ku))
+                    .then(|| res.position.iter().position(|&pk| pk == k + 1))
+                    .flatten();
                 return (pred, succ);
             }
         }
@@ -15814,13 +16186,75 @@ impl NmrWorkbenchApp {
         strips: &[(Option<usize>, &str)],
     ) {
         painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(13, 17, 24));
-        let (strip_nuc, (c_top, c_bot)) =
-            if let Some(s3) = self.hncacb_3d.as_deref().or(self.cbcaconh_3d.as_deref()) {
-                let (_, nuc, bounds) = strip_vertical_axis_metadata(s3);
-                (nuc, bounds)
-            } else {
-                ("13C", (13.0f64, 74.0f64))
-            };
+        let find_cube = |canon_key: &str| -> Option<&Spectrum3D> {
+            self.cubes_3d
+                .iter()
+                .find(|c| Self::normalize_exp_key(&c.exp) == canon_key)
+                .map(|v| &**v)
+        };
+        let hncacb_ref = self
+            .hncacb_3d
+            .as_deref()
+            .filter(|c| Self::normalize_exp_key(&c.exp) != "HNCA")
+            .or_else(|| find_cube("HNCACB"));
+        let cbcaconh_ref = self
+            .cbcaconh_3d
+            .as_deref()
+            .filter(|c| Self::normalize_exp_key(&c.exp) != "HNCOCA")
+            .or_else(|| find_cube("CBCACONH"));
+        let hnca_ref = self
+            .hnca_3d
+            .as_deref()
+            .or_else(|| {
+                self.hncacb_3d
+                    .as_deref()
+                    .filter(|c| Self::normalize_exp_key(&c.exp) == "HNCA")
+            })
+            .or_else(|| find_cube("HNCA"));
+        let hncoca_ref = self
+            .hncoca_3d
+            .as_deref()
+            .or_else(|| {
+                self.cbcaconh_3d
+                    .as_deref()
+                    .filter(|c| Self::normalize_exp_key(&c.exp) == "HNCOCA")
+            })
+            .or_else(|| find_cube("HNCOCA"));
+        type LegacySliceLayer<'a> = (&'a Spectrum3D, (u8, u8, u8), (u8, u8, u8));
+        let src_mode = self.strip_tiler.cacb_source_mode;
+        let active_intra_list: [Option<LegacySliceLayer<'_>>; 2] = match src_mode {
+            CaCbSourceMode::All => [
+                hncacb_ref.map(|s| (s, (40, 195, 255), (255, 95, 105))),
+                hnca_ref.map(|s| {
+                    let pos = if hncacb_ref.is_some() {
+                        (95, 242, 155)
+                    } else {
+                        (40, 195, 255)
+                    };
+                    (s, pos, (255, 145, 115))
+                }),
+            ],
+            CaCbSourceMode::Hncacb => [
+                hncacb_ref.map(|s| (s, (40, 195, 255), (255, 95, 105))),
+                None,
+            ],
+            CaCbSourceMode::Hnca => [hnca_ref.map(|s| (s, (40, 195, 255), (255, 145, 115))), None],
+        };
+        let axis_cube = active_intra_list
+            .into_iter()
+            .flatten()
+            .map(|(s, _, _)| s)
+            .next()
+            .or(cbcaconh_ref)
+            .or(hncoca_ref)
+            .or(hncacb_ref)
+            .or(hnca_ref);
+        let (strip_nuc, (c_top, c_bot)) = if let Some(s3) = axis_cube {
+            let (_, nuc, bounds) = strip_vertical_axis_metadata(s3);
+            (nuc, bounds)
+        } else {
+            ("13C", (13.0f64, 74.0f64))
+        };
         let top_pad = 22.0f32;
         let bot_pad = 8.0f32;
         let left_axis_w = 38.0f32;
@@ -15925,8 +16359,8 @@ impl NmrWorkbenchApp {
                 egui::Color32::from_rgb(225, 238, 255),
             );
 
-            // Render 3D HNCACB strip slice intensity heatmap if available
-            if let Some(s3) = self.hncacb_3d.as_deref() {
+            // Render 3D HNCACB / HNCA strip slice intensity heatmap if available
+            for (s3, pos_rgb, neg_rgb) in active_intra_list.into_iter().flatten() {
                 let slice = s3.extract_strip(ss.h, ss.n, 0.04);
                 let max_v = slice.max_abs().max(1.0);
                 for ic in 0..slice.ny() {
@@ -15939,21 +16373,13 @@ impl NmrWorkbenchApp {
                     let val = slice.get(mid_x, ic);
                     let norm = (val.abs() / max_v).clamp(0.0, 1.0);
                     if norm > 0.14 {
-                        let col = if val >= 0.0 {
-                            egui::Color32::from_rgba_unmultiplied(
-                                40,
-                                195,
-                                255,
-                                (norm * 130.0) as u8,
-                            )
-                        } else {
-                            egui::Color32::from_rgba_unmultiplied(
-                                255,
-                                95,
-                                105,
-                                (norm * 130.0) as u8,
-                            )
-                        };
+                        let rgb = if val >= 0.0 { pos_rgb } else { neg_rgb };
+                        let col = egui::Color32::from_rgba_unmultiplied(
+                            rgb.0,
+                            rgb.1,
+                            rgb.2,
+                            (norm * 130.0) as u8,
+                        );
                         let half_bar = norm * (strip_box.width() * 0.36);
                         painter.line_segment(
                             [egui::pos2(cx - half_bar, y), egui::pos2(cx + half_bar, y)],
@@ -15963,21 +16389,39 @@ impl NmrWorkbenchApp {
                 }
             }
 
-            // Plot resolved spin-system candidates in strip: (i) solid circles, (i-1) diamonds
+            // Plot resolved spin-system candidates in strip: (i-1) diamonds LEFT, (i) solid circles RIGHT
+            let strip_clip = painter.with_clip_rect(strip_box);
+            let show_cb = src_mode != CaCbSourceMode::Hnca;
             for atom in ["CA", "CB"] {
+                if atom == "CB" && !show_cb {
+                    continue;
+                }
                 let base_col = if atom == "CA" {
                     egui::Color32::from_rgb(80, 230, 255)
                 } else {
                     egui::Color32::from_rgb(255, 115, 120)
                 };
+                if let Some(cands_im1) = ss.cands.get(&(atom.to_string(), -1)) {
+                    if let Some(&(ppm, _)) = cands_im1.first() {
+                        let y = c_to_y(ppm);
+                        let d_col = egui::Color32::from_rgb(250, 205, 90);
+                        let pts = vec![
+                            egui::pos2(cx - 8.0, y - 4.2),
+                            egui::pos2(cx - 3.8, y),
+                            egui::pos2(cx - 8.0, y + 4.2),
+                            egui::pos2(cx - 12.2, y),
+                        ];
+                        strip_clip.add(egui::Shape::convex_polygon(pts, d_col, egui::Stroke::NONE));
+                    }
+                }
                 if let Some(cands_i) = ss.cands.get(&(atom.to_string(), 0)) {
                     if let Some(&(ppm, sup)) = cands_i.first() {
                         if sup > 0 {
                             let y = c_to_y(ppm);
-                            painter.circle_filled(egui::pos2(cx - 8.0, y), 4.2, base_col);
-                            painter.text(
-                                egui::pos2(cx - 14.0, y),
-                                egui::Align2::RIGHT_CENTER,
+                            strip_clip.circle_filled(egui::pos2(cx + 8.0, y), 4.2, base_col);
+                            strip_clip.text(
+                                egui::pos2(cx + 14.0, y),
+                                egui::Align2::LEFT_CENTER,
                                 format!("{ppm:.1}"),
                                 egui::FontId::monospace(11.0),
                                 base_col,
@@ -15985,28 +16429,19 @@ impl NmrWorkbenchApp {
                         }
                     }
                 }
-                if let Some(cands_im1) = ss.cands.get(&(atom.to_string(), -1)) {
-                    if let Some(&(ppm, _)) = cands_im1.first() {
-                        let y = c_to_y(ppm);
-                        let d_col = egui::Color32::from_rgb(250, 205, 90);
-                        let pts = vec![
-                            egui::pos2(cx + 8.0, y - 4.2),
-                            egui::pos2(cx + 12.2, y),
-                            egui::pos2(cx + 8.0, y + 4.2),
-                            egui::pos2(cx + 3.8, y),
-                        ];
-                        painter.add(egui::Shape::convex_polygon(pts, d_col, egui::Stroke::NONE));
-                    }
-                }
             }
         }
 
-        // Draw sequential connectivity tie-lines between strip[w] (offset 0) and strip[w+1] (offset -1)
+        // Draw sequential connectivity tie-lines between strip[w] (i, RIGHT) and strip[w+1] (i-1, LEFT)
+        let show_cb = src_mode != CaCbSourceMode::Hnca;
         for w in 0..strips.len().saturating_sub(1) {
             let (Some(sa), Some(sb)) = (strips[w].0, strips[w + 1].0) else {
                 continue;
             };
             for atom in ["CA", "CB"] {
+                if atom == "CB" && !show_cb {
+                    continue;
+                }
                 let Some(va) = self.systems[sa]
                     .cands
                     .get(&(atom.to_string(), 0))
@@ -16027,8 +16462,8 @@ impl NmrWorkbenchApp {
                 if (va - vb).abs() <= 0.45 {
                     let ya = c_to_y(va);
                     let yb = c_to_y(vb);
-                    let x_start = col_centers[w] - 4.0;
-                    let x_end = col_centers[w + 1] + 4.0;
+                    let x_start = col_centers[w] + 8.0;
+                    let x_end = col_centers[w + 1] - 8.0;
                     let col = if atom == "CA" {
                         egui::Color32::from_rgba_unmultiplied(110, 245, 255, 210)
                     } else {
@@ -16053,11 +16488,7 @@ impl NmrWorkbenchApp {
     }
     fn compute_workspace_readiness(&self) -> WorkspaceReadiness {
         let spectra_2d_count = usize::from(self.hsqc_spec.is_some()) + self.overlay_layers.len();
-        let spectra_3d_count = usize::from(self.hncacb_3d.is_some())
-            + usize::from(self.cbcaconh_3d.is_some())
-            + usize::from(self.hnco_3d.is_some())
-            + usize::from(self.hncaco_3d.is_some())
-            + self.extra_3d_count;
+        let spectra_3d_count = self.named_3d_slot_count() + self.extra_3d_count;
         let assigned_residues_count = self.pred_conf.len();
         let high_confidence_count = self.pred_conf.values().filter(|&&c| c >= 0.80).count();
         let qc_verdict = self
@@ -16630,7 +17061,11 @@ impl NmrWorkbenchApp {
             self.clear_stale_protein_demo_state(has_user_seq, false);
             if has_user_seq {
                 self.sequence = plan.sequence_three_letter.clone();
-                self.seq_ids = (1..=(self.sequence.len() as i32)).collect();
+                self.seq_ids = if plan.sequence_seq_ids.len() == self.sequence.len() {
+                    plan.sequence_seq_ids.clone()
+                } else {
+                    (1..=(self.sequence.len() as i32)).collect()
+                };
                 self.octet_app
                     .set_loaded_protein_sequence(self.sequence.clone());
             }
@@ -16639,7 +17074,11 @@ impl NmrWorkbenchApp {
         } else if has_user_seq && self.sequence.is_empty() {
             self.clear_joint_route_state();
             self.sequence = plan.sequence_three_letter.clone();
-            self.seq_ids = (1..=(self.sequence.len() as i32)).collect();
+            self.seq_ids = if plan.sequence_seq_ids.len() == self.sequence.len() {
+                plan.sequence_seq_ids.clone()
+            } else {
+                (1..=(self.sequence.len() as i32)).collect()
+            };
             self.octet_app
                 .set_loaded_protein_sequence(self.sequence.clone());
         }
@@ -17077,11 +17516,7 @@ impl NmrWorkbenchApp {
                 }
                 self.cubes_3d.push(s3_arc);
             }
-            let stored_3d = usize::from(self.hncacb_3d.is_some())
-                + usize::from(self.cbcaconh_3d.is_some())
-                + usize::from(self.hnco_3d.is_some())
-                + usize::from(self.hncaco_3d.is_some());
-            self.extra_3d_count = self.cubes_3d.len().saturating_sub(stored_3d);
+            self.update_extra_3d_count();
             if added_primary_2d {
                 self.save_live_2d_into_workbook();
             } else if let Some(p_idx) = first_3d_page_idx {
@@ -17125,12 +17560,7 @@ impl NmrWorkbenchApp {
             }
         }
 
-        let n_3d_total = self.cubes_3d.len().max(
-            usize::from(self.hncacb_3d.is_some())
-                + usize::from(self.cbcaconh_3d.is_some())
-                + usize::from(self.hnco_3d.is_some())
-                + usize::from(self.hncaco_3d.is_some()),
-        );
+        let n_3d_total = self.cubes_3d.len().max(self.named_3d_slot_count());
         if !keep_existing_peaks && !keep_existing_assign {
             self.sync_session_from_app_fresh(&plan.root_name);
             self.session.state.processing_recipes = ingested_recipes;
@@ -17529,6 +17959,12 @@ impl NmrWorkbenchApp {
             WorkbenchAction::ExportNmrStar | WorkbenchAction::ExportPeaksTsv => {
                 self.export_results(ctx);
             }
+            WorkbenchAction::ExportAssignedPeaksTsv => {
+                self.export_assigned_peaks_tsv_action(ctx);
+            }
+            WorkbenchAction::ExportAssignedSparkyLists => {
+                self.export_assigned_sparky_action(ctx);
+            }
             WorkbenchAction::ExportQualityReportHtml => {
                 if let Some(inp) = self.build_quality_report_input() {
                     let html = generate_quality_report_html(&inp);
@@ -17576,10 +18012,7 @@ impl NmrWorkbenchApp {
                 self.box_zoom_2d_mode = false;
                 self.box_zoom_2d_anchor = None;
                 self.hsqc_spec = None;
-                self.hncacb_3d = None;
-                self.cbcaconh_3d = None;
-                self.hnco_3d = None;
-                self.hncaco_3d = None;
+                self.clear_named_3d_slots();
                 self.cubes_3d.clear();
                 self.active_cube_idx = None;
                 self.peaks_3d.clear();
@@ -17604,22 +18037,19 @@ impl NmrWorkbenchApp {
             }
             WorkbenchAction::Register3dToHsqc2d => {
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(ref hsqc) = self.hsqc_spec {
+                if let Some(hsqc) = self.hsqc_spec.take() {
                     let mut n_reg = 0usize;
                     self.axis_rescue_notices.clear();
                     self.axis_rescue_audits.clear();
                     if !self.cubes_3d.is_empty() {
                         // Drop redundant named-slot Arc references before Arc::make_mut so cubes mutate
                         // in place without triggering a full-cube copy-on-write clone.
-                        self.hncacb_3d = None;
-                        self.cbcaconh_3d = None;
-                        self.hnco_3d = None;
-                        self.hncaco_3d = None;
+                        self.clear_named_3d_slots();
                         for s3_arc in &mut self.cubes_3d {
                             let s3 = Arc::make_mut(s3_arc);
                             Self::register_one_3d_cube(
                                 s3,
-                                hsqc,
+                                &hsqc,
                                 self.enable_axis_rescue,
                                 &mut self.axis_rescue_notices,
                                 &mut self.axis_rescue_audits,
@@ -17631,8 +18061,12 @@ impl NmrWorkbenchApp {
                         for s3_arc in [
                             &mut self.hncacb_3d,
                             &mut self.cbcaconh_3d,
+                            &mut self.hnca_3d,
+                            &mut self.hncoca_3d,
                             &mut self.hnco_3d,
                             &mut self.hncaco_3d,
+                            &mut self.hncaha_3d,
+                            &mut self.hbhaconh_3d,
                         ]
                         .into_iter()
                         .flatten()
@@ -17640,7 +18074,7 @@ impl NmrWorkbenchApp {
                             let s3 = Arc::make_mut(s3_arc);
                             Self::register_one_3d_cube(
                                 s3,
-                                hsqc,
+                                &hsqc,
                                 self.enable_axis_rescue,
                                 &mut self.axis_rescue_notices,
                                 &mut self.axis_rescue_audits,
@@ -17648,6 +18082,7 @@ impl NmrWorkbenchApp {
                             n_reg += 1;
                         }
                     }
+                    self.hsqc_spec = Some(hsqc);
                     self.status_msg = if let Some(first_warn) = self.axis_rescue_notices.first() {
                         first_warn.clone()
                     } else {
@@ -17998,8 +18433,12 @@ impl NmrWorkbenchApp {
                         [
                             self.hncacb_3d.as_deref(),
                             self.cbcaconh_3d.as_deref(),
+                            self.hnca_3d.as_deref(),
+                            self.hncoca_3d.as_deref(),
                             self.hnco_3d.as_deref(),
                             self.hncaco_3d.as_deref(),
+                            self.hncaha_3d.as_deref(),
+                            self.hbhaconh_3d.as_deref(),
                         ]
                         .into_iter()
                         .flatten()
@@ -20420,11 +20859,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
         match self.workbench_mode {
             WorkbenchMode::Process | WorkbenchMode::Assign => {
                 let sel = self.current_workbook_selection();
-                let has_3d = self.hncacb_3d.is_some()
-                    || self.cbcaconh_3d.is_some()
-                    || self.hnco_3d.is_some()
-                    || self.hncaco_3d.is_some()
-                    || !self.cubes_3d.is_empty();
+                let has_3d = self.has_any_3d_spectrum();
                 let has_pdb = self.loaded_pdb_text.is_some() || self.mol3d_panel.ensemble.is_some();
                 let show_strips = self.show_strips_dock && self.is_protein_2d_context();
                 let show_mol3d = self.show_mol3d_viewport && self.is_protein_2d_context();
@@ -20867,13 +21302,12 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
 
 impl NmrWorkbenchApp {
     fn resolve_seq_idx_by_id(&self, seq_id: i32) -> Option<usize> {
-        self.seq_ids
-            .iter()
-            .position(|&sid| sid == seq_id)
-            .or_else(|| {
-                let idx = (seq_id - 1).max(0) as usize;
-                (idx < self.sequence.len()).then_some(idx)
-            })
+        if !self.seq_ids.is_empty() {
+            self.seq_ids.iter().position(|&sid| sid == seq_id)
+        } else {
+            let idx = usize::try_from(seq_id - 1).ok()?;
+            (idx < self.sequence.len()).then_some(idx)
+        }
     }
 
     #[cfg(test)]
@@ -21050,24 +21484,24 @@ impl NmrWorkbenchApp {
                     }
                     #[cfg(target_arch = "wasm32")]
                     let _ = sequence_path;
-                    let parsed = nmr_gui::ingest_panel::parse_sequence_three_letter(&raw_seq);
-                    if parsed.is_empty() {
-                        self.status_msg =
-                            "MCP set_sequence parsed 0 valid amino-acid residues".to_string();
-                    } else {
-                        self.clear_joint_route_state();
-                        self.sequence = parsed;
-                        self.seq_ids = (1..=(self.sequence.len() as i32)).collect();
-                        self.session.state.sequence = self.sequence.clone();
-                        self.session.state.seq_ids = self.seq_ids.clone();
-                        self.octet_app
-                            .set_loaded_protein_sequence(self.sequence.clone());
-                        self.assign_res = None;
-                        self.pred_ref = None;
-                        self.pred_conf.clear();
-                        self.rebuild_systems_and_matrices();
-                        self.status_msg =
-                            format!("MCP set sequence ({} residues)", self.sequence.len());
+                    match nmr_core::sequence::parse_sequence_text(
+                        &raw_seq,
+                        self.assign_setup_drawer.start_res_id,
+                    ) {
+                        Ok((parsed, seq_ids)) => {
+                            let n_res = parsed.len();
+                            self.assign_res = None;
+                            self.pred_ref = None;
+                            self.pred_conf.clear();
+                            self.apply_parsed_sequence(
+                                parsed,
+                                seq_ids,
+                                format!("MCP set sequence ({n_res} residues)"),
+                            );
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("MCP set_sequence error: {e}");
+                        }
                     }
                 }
                 McpUiCommand::PickAllSpectra {
@@ -21415,6 +21849,42 @@ impl NmrWorkbenchApp {
                     }
                     Err(e) => {
                         self.status_msg = format!("MCP ExportNmrStar/Peaks denied: {e}");
+                        return;
+                    }
+                }
+            }
+            WorkbenchAction::ExportAssignedPeaksTsv => {
+                match self.mcp_bridge.resolve_sandboxed_assigned_peaks_tsv(
+                    &self.export_prefix,
+                    overwrite,
+                    true,
+                ) {
+                    Ok(target) => {
+                        self.export_prefix =
+                            Self::canonical_base_prefix_from_child(&target, "_assigned_peaks.tsv");
+                        self.mcp_bridge
+                            .set_current_export_prefix(&self.export_prefix);
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("MCP ExportAssignedPeaksTsv denied: {e}");
+                        return;
+                    }
+                }
+            }
+            WorkbenchAction::ExportAssignedSparkyLists => {
+                match self.mcp_bridge.resolve_sandboxed_assigned_sparky_dir(
+                    &self.export_prefix,
+                    overwrite,
+                    true,
+                ) {
+                    Ok(dir) => {
+                        self.export_prefix =
+                            Self::canonical_base_prefix_from_child(&dir, "_assigned_peaks_sparky");
+                        self.mcp_bridge
+                            .set_current_export_prefix(&self.export_prefix);
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("MCP ExportAssignedSparkyLists denied: {e}");
                         return;
                     }
                 }
@@ -21968,6 +22438,7 @@ impl NmrWorkbenchApp {
             "HSQC" | "15NHSQC" | "1H15NHSQC" | "NHHSQC" | "TROSYHSQC" | "TROSY" => {
                 "HSQC".to_string()
             }
+            "HBHACONNH" | "HBHACOCANH" => "HBHACONH".to_string(),
             _ => stripped,
         }
     }
@@ -21997,34 +22468,6 @@ impl NmrWorkbenchApp {
     /// assignments (`self.assign_res` + `self.systems`). Unassigned peaks keep `None` rather than
     /// fabricating sequential residue IDs.
     fn sync_assigned_hsqc_peaks_to_relax(&mut self) {
-        let seq_str: String = self
-            .sequence
-            .iter()
-            .map(|s| match s.to_ascii_uppercase().as_str() {
-                "ALA" | "A" => 'A',
-                "ARG" | "R" => 'R',
-                "ASN" | "N" => 'N',
-                "ASP" | "D" => 'D',
-                "CYS" | "C" => 'C',
-                "GLN" | "Q" => 'Q',
-                "GLU" | "E" => 'E',
-                "GLY" | "G" => 'G',
-                "HIS" | "H" => 'H',
-                "ILE" | "I" => 'I',
-                "LEU" | "L" => 'L',
-                "LYS" | "K" => 'K',
-                "MET" | "M" => 'M',
-                "PHE" | "F" => 'F',
-                "PRO" | "P" => 'P',
-                "SER" | "S" => 'S',
-                "THR" | "T" => 'T',
-                "TRP" | "W" => 'W',
-                "TYR" | "Y" => 'Y',
-                "VAL" | "V" => 'V',
-                _ => 'X',
-            })
-            .collect();
-
         // Build list of assigned spin systems: (h_ppm, n_ppm, seq_id, res_name).
         let mut assigned_roots: Vec<(f64, f64, i32, &str)> = Vec::new();
         if let Some(ref res) = self.assign_res {
@@ -22081,9 +22524,11 @@ impl NmrWorkbenchApp {
             ));
         }
 
-        let _ = self
-            .relax_panel
-            .sync_assigned_hsqc_peaks(&hsqc_peaks_2d, &seq_str);
+        let _ = self.relax_panel.sync_assigned_hsqc_peaks_with_ids(
+            &hsqc_peaks_2d,
+            &self.sequence,
+            &self.seq_ids,
+        );
     }
 
     /// Pick 2D HSQC roots and then run real two-pass 3D triple-resonance peak picking across all
@@ -22230,14 +22675,22 @@ impl NmrWorkbenchApp {
                         .retain(|c| Self::normalize_exp_key(&c.exp) != target_key);
                     if had_cubes {
                         self.resync_all_named_3d_slots();
-                    } else if target_key == "HNCACB" || target_key == "HNCA" {
+                    } else if target_key == "HNCACB" {
                         self.hncacb_3d = None;
-                    } else if target_key == "CBCACONH" || target_key == "HNCOCA" {
+                    } else if target_key == "CBCACONH" {
                         self.cbcaconh_3d = None;
+                    } else if target_key == "HNCA" {
+                        self.hnca_3d = None;
+                    } else if target_key == "HNCOCA" {
+                        self.hncoca_3d = None;
                     } else if target_key == "HNCO" {
                         self.hnco_3d = None;
                     } else if target_key == "HNCACO" {
                         self.hncaco_3d = None;
+                    } else if target_key == "HNCAHA" {
+                        self.hncaha_3d = None;
+                    } else if target_key == "HBHACONH" {
+                        self.hbhaconh_3d = None;
                     }
                 }
                 self.status_msg = format!("Cleared slot '{slot}'");
@@ -22254,10 +22707,7 @@ impl NmrWorkbenchApp {
                     }
                 }
                 self.session.state.peaks = self.peaks.clone();
-                self.hncacb_3d = None;
-                self.cbcaconh_3d = None;
-                self.hnco_3d = None;
-                self.hncaco_3d = None;
+                self.clear_named_3d_slots();
                 for cube_arc in &mut self.cubes_3d {
                     if Self::normalize_exp_key(&cube_arc.exp) == from_key {
                         Arc::make_mut(cube_arc).exp = to_key.clone();
@@ -22325,6 +22775,8 @@ impl NmrWorkbenchApp {
                     || (*name == "HSQC" && self.hsqc_spec.is_some())
                     || (*name == "HNCACB" && self.hncacb_3d.is_some())
                     || (*name == "CBCA(CO)NH" && self.cbcaconh_3d.is_some())
+                    || (*name == "HNCA" && self.hnca_3d.is_some())
+                    || (*name == "HN(CO)CA" && self.hncoca_3d.is_some())
                     || (*name == "HNCO" && self.hnco_3d.is_some())
                     || (*name == "HN(CA)CO" && self.hncaco_3d.is_some())
                     || has_cube(name);
@@ -22370,10 +22822,21 @@ impl NmrWorkbenchApp {
                 .map(|s| s.as_str())
                 .collect::<Vec<_>>()
                 .join("-");
+            let mut drawer_experiments = AssignSetupInput::canonical_checklist(exp_counts);
+            for (name, has_slot) in [
+                ("HN(CA)HA", self.hncaha_3d.is_some()),
+                ("HBHA(CO)NH", self.hbhaconh_3d.is_some()),
+            ] {
+                let pc = count_peaks(name);
+                let loaded = pc > 0 || has_slot || has_cube(name);
+                drawer_experiments.push(nmr_gui::assign_setup_drawer::ExperimentChecklistRow::new(
+                    name, loaded, pc,
+                ));
+            }
             let input = AssignSetupInput {
                 sequence_len: self.sequence.len(),
                 sequence_preview: seq_preview,
-                experiments: AssignSetupInput::canonical_checklist(exp_counts),
+                experiments: drawer_experiments,
                 has_af_structure: self.integrative_af_panel.af_model.is_some(),
                 solver_running: false,
                 triage,
@@ -22385,7 +22848,7 @@ impl NmrWorkbenchApp {
                     AssignSetupAction::LoadSequenceFile => {
                         self.show_text_io_modal = true;
                         self.status_msg =
-                            "Open Paste NMR-STAR / FASTA modal to load sequence".to_string();
+                            "Open Paste NMR-STAR / FASTA / .seq modal to load sequence".to_string();
                     }
                     AssignSetupAction::ApplySequenceText(seq_str) => {
                         let res_names: Vec<String> = seq_str
@@ -22417,13 +22880,44 @@ impl NmrWorkbenchApp {
                                 .to_string()
                             })
                             .collect();
-                        self.clear_joint_route_state();
-                        self.seq_ids = (1..=res_names.len() as i32).collect();
-                        self.sequence = res_names;
-                        self.octet_app
-                            .set_loaded_protein_sequence(self.sequence.clone());
-                        self.status_msg =
-                            format!("Applied sequence ({} residues)", self.sequence.len());
+                        let start = self.assign_setup_drawer.start_res_id;
+                        let ids: Vec<i32> =
+                            (0..res_names.len() as i32).map(|i| start + i).collect();
+                        let n_res = res_names.len();
+                        self.apply_parsed_sequence(
+                            res_names,
+                            ids,
+                            format!("Applied sequence ({n_res} residues, start {start})"),
+                        );
+                    }
+                    AssignSetupAction::ApplySequenceWithIds { sequence, seq_ids } => {
+                        let n_res = sequence.len();
+                        let msg = if let (Some(&lo), Some(&hi)) = (seq_ids.first(), seq_ids.last())
+                        {
+                            format!("Applied sequence ({n_res} residues, res {lo}..={hi})")
+                        } else {
+                            format!("Applied sequence ({n_res} residues)")
+                        };
+                        self.apply_parsed_sequence(sequence, seq_ids, msg);
+                    }
+                    AssignSetupAction::SetStartResId(start) => {
+                        if !self.sequence.is_empty()
+                            && (self.seq_ids.is_empty()
+                                || (self.seq_ids.len() == self.sequence.len()
+                                    && nmr_core::sequence::seq_ids_contiguous(&self.seq_ids)))
+                        {
+                            self.seq_ids =
+                                (0..self.sequence.len() as i32).map(|i| start + i).collect();
+                            self.session.state.seq_ids = self.seq_ids.clone();
+                            if let Some(ref mut pr) = self.pred_ref {
+                                if pr.sequence.len() == self.seq_ids.len() {
+                                    pr.seq_ids = self.seq_ids.clone();
+                                }
+                            }
+                            self.rebuild_systems_and_matrices();
+                            self.status_msg =
+                                format!("Updated sequence starting residue number to {start}");
+                        }
                     }
                     AssignSetupAction::PickAllSpectra { snr_threshold } => {
                         self.pick_all_2d_and_3d_spectra(snr_threshold);
@@ -26389,6 +26883,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                 root_path: None,
                 problem_regime: ProblemRegime::GlobularBackbone,
                 sequence_three_letter: Vec::new(),
+                sequence_seq_ids: Vec::new(),
                 selected_experiments: Vec::new(),
                 in_memory_files: Arc::new(BTreeMap::new()),
             },
@@ -26447,6 +26942,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             root_path: None,
             problem_regime: ProblemRegime::GlobularBackbone,
             sequence_three_letter: Vec::new(),
+            sequence_seq_ids: Vec::new(),
             selected_experiments: Vec::new(),
             in_memory_files: Arc::new(BTreeMap::new()),
         };
@@ -26979,6 +27475,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                 root_path: None,
                 problem_regime: ProblemRegime::GlobularBackbone,
                 sequence_three_letter: Vec::new(),
+                sequence_seq_ids: Vec::new(),
                 selected_experiments: Vec::new(),
                 in_memory_files: Arc::new(BTreeMap::new()),
             },
@@ -27685,6 +28182,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             root_path: tmp_ucsf.parent().map(|p| p.to_path_buf()),
             problem_regime: ProblemRegime::GlobularBackbone,
             sequence_three_letter: Vec::new(),
+            sequence_seq_ids: Vec::new(),
             selected_experiments: vec![SelectedExperimentSpec {
                 row_index: 0,
                 experiment: ClassifiedExperiment {
@@ -29953,6 +30451,602 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                 .iter()
                 .any(|t| t.text.contains("Peaks (4) (lt)")),
             "2D canvas HUD must expose Peaks (4) (lt) pill"
+        );
+    }
+
+    #[test]
+    fn test_gui_seq_resnr_and_gap_propagation() {
+        let mut app = super::NmrWorkbenchApp::default();
+        // 1. Load .seq with negative start + gap via load_text_in_memory
+        app.load_text_in_memory("GLY -2\nALA -1\n! gap\nSER 3\nVAL 4\n", "frag.seq");
+        assert_eq!(app.sequence, vec!["GLY", "ALA", "SER", "VAL"]);
+        assert_eq!(app.seq_ids, vec![-2, -1, 3, 4]);
+        assert_eq!(app.session.state.seq_ids, vec![-2, -1, 3, 4]);
+
+        // 2. resolve_seq_idx_by_id must reject missing gap ID 1 and negative out-of-range ID -5
+        assert_eq!(app.resolve_seq_idx_by_id(-2), Some(0));
+        assert_eq!(app.resolve_seq_idx_by_id(3), Some(2));
+        assert_eq!(app.resolve_seq_idx_by_id(1), None);
+        assert_eq!(app.resolve_seq_idx_by_id(-5), None);
+
+        // 3. find_walk_neighbors must treat -1 -> 3 as a chain break
+        app.assign_res = Some(nmr_core::solver::AssignResult {
+            position: vec![0, 1, 2, 3],
+            confidence: vec![1.0; 4],
+            score: 0.0,
+            run_scores: vec![0.0],
+        });
+        assert_eq!(app.find_walk_neighbors(1), (Some(0), None));
+        assert_eq!(app.find_walk_neighbors(2), (None, Some(3)));
+
+        // 4. Setting Start Res# on contiguous sequence shifts seq_ids cleanly
+        app.load_text_in_memory(">ubq\nMQIF\n", "ubq.fasta");
+        assert_eq!(app.seq_ids, vec![1, 2, 3, 4]);
+        app.assign_setup_drawer.start_res_id = 42;
+        app.apply_parsed_sequence(
+            app.sequence.clone(),
+            vec![42, 43, 44, 45],
+            "test".to_string(),
+        );
+        assert_eq!(app.seq_ids, vec![42, 43, 44, 45]);
+        assert_eq!(app.resolve_seq_idx_by_id(42), Some(0));
+        assert_eq!(app.resolve_seq_idx_by_id(1), None);
+    }
+
+    #[test]
+    fn hncaha_hbhaconh_path_inference_slots_and_checklist() {
+        use nmr_core::peaks::is_backbone_experiment;
+        use nmr_core::spectrum::{AxisPpm, Spectrum3D};
+        use nmr_gui::assign_setup_drawer::{
+            AssignSetupDrawerState, AssignSetupInput, ExperimentChecklistRow,
+            ALL_BACKBONE_CHECKLIST_EXPERIMENTS,
+        };
+        use std::path::Path;
+        use std::sync::Arc;
+
+        assert_eq!(
+            super::NmrWorkbenchApp::infer_3d_exp_from_path(Path::new("/tmp/hncaha.ucsf")),
+            "HNCAHA"
+        );
+        assert_eq!(
+            super::NmrWorkbenchApp::infer_3d_exp_from_path(Path::new("/tmp/HN(CA)HA_3d.ft3")),
+            "HNCAHA"
+        );
+        assert_eq!(
+            super::NmrWorkbenchApp::infer_3d_exp_from_path(Path::new("/tmp/hbhaconh.ucsf")),
+            "HBHACONH"
+        );
+        assert_eq!(
+            super::NmrWorkbenchApp::infer_3d_exp_from_path(Path::new("/tmp/HBHA(CO)NH_nus.ft3")),
+            "HBHACONH"
+        );
+        assert_eq!(
+            super::NmrWorkbenchApp::infer_3d_exp_from_path(Path::new("/tmp/hbhacoconh.ucsf")),
+            "HBHACONH"
+        );
+        assert_eq!(
+            super::NmrWorkbenchApp::infer_3d_exp_from_path(Path::new("/tmp/hncacb.ucsf")),
+            "HNCACB"
+        );
+
+        let mk_cube = |exp: &str| {
+            Arc::new(Spectrum3D {
+                name: exp.to_string(),
+                exp: exp.to_string(),
+                axis_x: AxisPpm::from_bounds("1H", 4, 10.0, 6.0, 800.0),
+                axis_y: AxisPpm::from_bounds("15N", 4, 130.0, 105.0, 81.0),
+                axis_z: AxisPpm::from_bounds("1H", 4, 6.8, -0.4, 800.0),
+                data: vec![0.0; 64],
+            })
+        };
+
+        let mut app = super::NmrWorkbenchApp::default();
+        let hncaha_cube = mk_cube("HN(CA)HA");
+        let hbha_cube = mk_cube("HBHA(CO)NH");
+        app.assign_named_3d_slot(&hncaha_cube);
+        app.assign_named_3d_slot(&hbha_cube);
+        assert!(app.hncaha_3d.is_some());
+        assert!(app.hbhaconh_3d.is_some());
+        assert!(app.hncacb_3d.is_none());
+        assert!(app.cbcaconh_3d.is_none());
+        assert_eq!(app.named_3d_slot_count(), 2);
+        app.clear_named_3d_slots();
+        assert_eq!(app.named_3d_slot_count(), 0);
+
+        assert!(ALL_BACKBONE_CHECKLIST_EXPERIMENTS.contains(&"HN(CA)HA"));
+        assert!(ALL_BACKBONE_CHECKLIST_EXPERIMENTS.contains(&"HBHA(CO)NH"));
+        assert!(is_backbone_experiment("HNCAHA"));
+        assert!(is_backbone_experiment("HBHACONH"));
+
+        let mut rows = AssignSetupInput::canonical_checklist([(false, 0); 7]);
+        rows[0] = ExperimentChecklistRow::new("HSQC", true, 24);
+        rows.push(ExperimentChecklistRow::new("HN(CA)HA", true, 48));
+        rows.push(ExperimentChecklistRow::new("HBHA(CO)NH", true, 42));
+        let mut drawer = AssignSetupDrawerState::new();
+        drawer.open = true;
+        let input = AssignSetupInput {
+            sequence_len: 24,
+            sequence_preview: "M-G-A-S-V-L".to_string(),
+            experiments: rows,
+            ..Default::default()
+        };
+        let ctx = eframe::egui::Context::default();
+        let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |_| {
+            let _ = drawer.show_window(&ctx, &input);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn test_v192_gui_export_assigned_peaks_tsv_and_sparky() {
+        use eframe::egui;
+        use nmr_core::peaks::Peak;
+        use nmr_gui::mcp_bridge::McpBridgePermission;
+        use nmr_gui::workflow_bar::WorkbenchAction;
+        use std::path::{Path, PathBuf};
+
+        let mut app = make_headless_test_app();
+        let ctx = egui::Context::default();
+
+        // Guardrails before assignment completes
+        app.dispatch_workbench_action(&ctx, WorkbenchAction::ExportAssignedPeaksTsv);
+        assert!(app.status_msg.contains("Run assignment first"));
+        app.dispatch_workbench_action(&ctx, WorkbenchAction::ExportAssignedSparkyLists);
+        assert!(app.status_msg.contains("Run assignment first"));
+
+        let sequence = vec![
+            "ALA".to_string(),
+            "GLY".to_string(),
+            "LYS".to_string(),
+            "SER".to_string(),
+        ];
+        let seq_ids = vec![10, 11, 12, 13];
+        let mut shifts = BTreeMap::new();
+        shifts.insert((0, "H".to_string()), 8.05);
+        shifts.insert((0, "N".to_string()), 121.0);
+        shifts.insert((0, "CA".to_string()), 52.4);
+        shifts.insert((1, "H".to_string()), 8.32);
+        shifts.insert((1, "N".to_string()), 108.6);
+        shifts.insert((1, "CA".to_string()), 45.1);
+        shifts.insert((2, "H".to_string()), 7.88);
+        shifts.insert((2, "N".to_string()), 119.4);
+        shifts.insert((2, "CA".to_string()), 56.2);
+        shifts.insert((2, "CB".to_string()), 33.0);
+        shifts.insert((2, "C".to_string()), 176.4);
+        shifts.insert((3, "H".to_string()), 8.44);
+        shifts.insert((3, "N".to_string()), 116.8);
+        shifts.insert((3, "CA".to_string()), 58.0);
+        let ref_data = Reference {
+            sequence: sequence.clone(),
+            seq_ids: seq_ids.clone(),
+            shifts,
+            ambiguity_codes: BTreeMap::new(),
+        };
+        let mut conf = BTreeMap::new();
+        conf.insert(1usize, 0.90);
+        conf.insert(2usize, 0.95);
+        conf.insert(3usize, 0.92);
+
+        app.sequence = sequence;
+        app.seq_ids = seq_ids;
+        app.peaks = vec![
+            Peak {
+                exp: "HSQC".to_string(),
+                h: 7.88,
+                n: 119.4,
+                c: None,
+                sign: 1,
+                height: Some(1.0e6),
+                volume: Some(1.0e7),
+                h2: None,
+            },
+            Peak {
+                exp: "HNCACB".to_string(),
+                h: 7.88,
+                n: 119.4,
+                c: Some(33.0),
+                sign: -1,
+                height: Some(-3.0e5),
+                volume: Some(-3.0e6),
+                h2: None,
+            },
+            Peak {
+                exp: "HNCA".to_string(),
+                h: 7.88,
+                n: 119.4,
+                c: Some(45.1),
+                sign: 1,
+                height: Some(2.5e5),
+                volume: Some(2.5e6),
+                h2: None,
+            },
+            Peak {
+                exp: "HSQC".to_string(),
+                h: 9.75,
+                n: 132.0,
+                c: None,
+                sign: 1,
+                height: Some(2.0e5),
+                volume: None,
+                h2: None,
+            },
+        ];
+        app.pred_ref = Some(ref_data);
+        app.pred_conf = conf;
+
+        struct LocalTempDir(PathBuf);
+        impl LocalTempDir {
+            fn new(tag: &str) -> Self {
+                let unique = format!(
+                    "ferric_v192_{tag}_{}_{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                );
+                let p = std::env::temp_dir().join(unique);
+                std::fs::create_dir_all(&p).expect("create local temp dir");
+                Self(p)
+            }
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for LocalTempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let sandbox_root = LocalTempDir::new("sandbox");
+        let outside_root = LocalTempDir::new("outside");
+        app.mcp_bridge
+            .set_approved_roots([sandbox_root.path()])
+            .expect("approve sandbox root");
+        app.mcp_bridge
+            .set_permission(McpBridgePermission::ReadWrite);
+
+        // Outside sandbox must be denied via MCP dispatch
+        app.export_prefix = outside_root.path().join("bad").display().to_string();
+        app.execute_mcp_dispatched_action(
+            Some(&ctx),
+            WorkbenchAction::ExportAssignedPeaksTsv,
+            true,
+            false,
+        );
+        assert!(app.status_msg.contains("denied"));
+        assert!(!outside_root.path().join("bad_assigned_peaks.tsv").exists());
+
+        // Inside sandbox succeeds and preserves base export_prefix stem
+        let good_prefix = sandbox_root.path().join("ubq_gui");
+        app.export_prefix = good_prefix.display().to_string();
+        app.execute_mcp_dispatched_action(
+            Some(&ctx),
+            WorkbenchAction::ExportAssignedPeaksTsv,
+            false,
+            false,
+        );
+        assert!(app.exported_in_session);
+        let ap_tsv = sandbox_root.path().join("ubq_gui_assigned_peaks.tsv");
+        assert!(ap_tsv.is_file(), "GUI assigned peaks TSV missing");
+        let tsv_txt = std::fs::read_to_string(&ap_tsv).expect("read GUI TSV");
+        assert!(tsv_txt.contains("K12CB"));
+        assert!(tsv_txt.contains("G11CA"));
+        assert!(tsv_txt.contains("unassigned"));
+        assert!(
+            app.export_prefix.ends_with("ubq_gui"),
+            "export_prefix must stay base stem, got {}",
+            app.export_prefix
+        );
+
+        app.execute_mcp_dispatched_action(
+            Some(&ctx),
+            WorkbenchAction::ExportAssignedSparkyLists,
+            false,
+            false,
+        );
+        let sparky_dir = sandbox_root.path().join("ubq_gui_assigned_peaks_sparky");
+        assert!(sparky_dir.join("HSQC_assigned.list").is_file());
+        assert!(sparky_dir.join("HNCACB_assigned.list").is_file());
+        assert!(sparky_dir.join("HNCA_assigned.list").is_file());
+        let hncacb_list = std::fs::read_to_string(sparky_dir.join("HNCACB_assigned.list")).unwrap();
+        assert!(hncacb_list.contains("K12CB-N-H"));
+        assert!(
+            app.export_prefix.ends_with("ubq_gui"),
+            "export_prefix must stay base stem after Sparky export, got {}",
+            app.export_prefix
+        );
+
+        // Non-overwrite refusal on existing Sparky list directory via MCP
+        app.execute_mcp_dispatched_action(
+            Some(&ctx),
+            WorkbenchAction::ExportAssignedSparkyLists,
+            false,
+            false,
+        );
+        assert!(
+            app.status_msg.contains("denied"),
+            "existing Sparky .list must refuse overwrite=false: {}",
+            app.status_msg
+        );
+
+        // Overwrite=true succeeds
+        app.execute_mcp_dispatched_action(
+            Some(&ctx),
+            WorkbenchAction::ExportAssignedSparkyLists,
+            true,
+            false,
+        );
+        assert!(
+            !app.status_msg.contains("denied"),
+            "overwrite=true should succeed: {}",
+            app.status_msg
+        );
+    }
+
+    #[test]
+    fn test_workbench_wires_hnca_hncoca_alongside_hncacb_cbcaconh_in_strips() {
+        use super::*;
+        use eframe::egui;
+        use nmr_core::spectrum::AxisPpm;
+        use nmr_gui::strip_tiler::CaCbSourceMode;
+        use nmr_gui::workbench_mode::audit_text_layout;
+
+        let mut app = make_headless_test_app();
+        app.load_builtin_demo_suite();
+        app.regenerate_synthetic_spectra();
+        app.clear_named_3d_slots();
+        app.set_workbench_mode(WorkbenchMode::Assign);
+        app.show_strips_dock = true;
+        if app.selected_ss.is_none() && !app.systems.is_empty() {
+            app.selected_ss = Some(0);
+        }
+
+        let mk_cube = |name: &str, exp: &str, c_hi: f64, c_lo: f64| -> Spectrum3D {
+            Spectrum3D {
+                name: name.into(),
+                exp: exp.into(),
+                axis_x: AxisPpm::from_bounds("1H", 8, 10.0, 6.5, 600.0),
+                axis_y: AxisPpm::from_bounds("15N", 8, 130.0, 105.0, 60.8),
+                axis_z: AxisPpm::from_bounds("13C", 8, c_hi, c_lo, 150.9),
+                data: vec![1.0_f32; 512],
+            }
+        };
+
+        let payload = IngestLoadedPayload {
+            plan: nmr_gui::ingest_panel::IngestExecutionPlan {
+                root_name: "all-6-3d".into(),
+                root_path: None,
+                problem_regime: ProblemRegime::GlobularBackbone,
+                sequence_three_letter: Vec::new(),
+                sequence_seq_ids: Vec::new(),
+                selected_experiments: Vec::new(),
+                in_memory_files: Arc::new(BTreeMap::new()),
+            },
+            run_full_pipeline: false,
+            loaded_2d_list: Vec::new(),
+            loaded_2d_titles: Vec::new(),
+            cubes_3d: vec![
+                (
+                    "HNCACB.ucsf".into(),
+                    PulseSequenceClass::Hncacb,
+                    mk_cube("HNCACB.ucsf", "HNCACB", 74.0, 14.0),
+                ),
+                (
+                    "CBCACONH.ucsf".into(),
+                    PulseSequenceClass::Cbcaconh,
+                    mk_cube("CBCACONH.ucsf", "CBCACONH", 74.0, 14.0),
+                ),
+                (
+                    "HNCA.ucsf".into(),
+                    PulseSequenceClass::Hnca,
+                    mk_cube("HNCA.ucsf", "HNCA", 74.0, 14.0),
+                ),
+                (
+                    "HNCOCA.ucsf".into(),
+                    PulseSequenceClass::Hncoca,
+                    mk_cube("HNCOCA.ucsf", "HNCOCA", 74.0, 14.0),
+                ),
+                (
+                    "HNCO.ucsf".into(),
+                    PulseSequenceClass::Hnco,
+                    mk_cube("HNCO.ucsf", "HNCO", 182.0, 168.0),
+                ),
+                (
+                    "HNCACO.ucsf".into(),
+                    PulseSequenceClass::Hncaco,
+                    mk_cube("HNCACO.ucsf", "HNCACO", 182.0, 168.0),
+                ),
+            ],
+            loaded_1d_specs: Vec::new(),
+            ingested_recipes: BTreeMap::new(),
+            load_errors: Vec::new(),
+            processed_fids: 0,
+        };
+        app.apply_loaded_ingest_payload(payload);
+
+        assert_eq!(app.cubes_3d.len(), 6);
+        assert_eq!(app.extra_3d_count, 0);
+        assert!(Arc::ptr_eq(
+            &app.cubes_3d[0],
+            app.hncacb_3d.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &app.cubes_3d[1],
+            app.cbcaconh_3d.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(&app.cubes_3d[2], app.hnca_3d.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(
+            &app.cubes_3d[3],
+            app.hncoca_3d.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(&app.cubes_3d[4], app.hnco_3d.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(
+            &app.cubes_3d[5],
+            app.hncaco_3d.as_ref().unwrap()
+        ));
+
+        app.activate_2d_workbook_page(0);
+        app.set_workbench_mode(WorkbenchMode::Assign);
+        app.show_strips_dock = true;
+        if app.selected_ss.is_none() && !app.systems.is_empty() {
+            app.selected_ss = Some(0);
+        }
+        app.strip_tiler.cacb_source_mode = CaCbSourceMode::All;
+
+        let ctx = egui::Context::default();
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+        let render_once = |app: &mut NmrWorkbenchApp| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut shell = std::mem::take(&mut app.responsive_shell);
+                    let _ = render_responsive_workbench(ui, 300, &mut shell, app);
+                    app.responsive_shell = shell;
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        let _ = render_once(&mut app);
+        let out = render_once(&mut app);
+        let audit = audit_text_layout(&out.shapes, vp);
+        assert!(audit.clipped.is_empty(), "clipped: {:?}", audit.clipped);
+        assert!(
+            audit.overlapping.is_empty(),
+            "overlapping: {:?}",
+            audit.overlapping
+        );
+        assert!(
+            app.strip_tiler
+                .last_source_tab_rects
+                .iter()
+                .all(|(_, r)| r.width() > 20.0),
+            "strip header must show CA/CB source selector when both pairs are loaded"
+        );
+
+        // Even when dedicated hnca_3d/hncoca_3d slots are cleared, cubes_3d fallback wires them cleanly
+        app.hnca_3d = None;
+        app.hncoca_3d = None;
+        let _ = render_once(&mut app);
+        assert!(
+            app.strip_tiler
+                .last_source_tab_rects
+                .iter()
+                .all(|(_, r)| r.width() > 20.0),
+            "cubes_3d fallback must still wire HNCA/HN(CO)CA into strip header selector"
+        );
+    }
+
+    #[test]
+    fn test_p1_1_gui_standard_cpu_fallback_respects_seq_id_gaps() {
+        use nmr_core::solver::{
+            assign_from_matrices_with_locks_and_seq_ids, AnnealConfig, AssignResult, Matrix2D,
+        };
+        use nmr_core::spinsystems::SpinSystem;
+
+        let seq = vec![
+            "ALA".to_string(),
+            "GLY".to_string(),
+            "MET".to_string(),
+            "VAL".to_string(),
+        ];
+        // Build two spin systems:
+        // - s0 matches GLY at k = 1 cleanly (`H=8.33, N=109.2, CA(0)=45.4`)
+        // - s1 matches VAL at k = 3 cleanly (`CA(0)=62.5, CB(0)=32.7`), AND carries a strong
+        //   CA(-1)=45.4 match to s0 (`P(0, 1) > 0`). Without gap suppression (`seq_ids = [1,2,3,4]`),
+        //   P(0, 1) could only reward linking k=1 -> k=2. With gap `-1 -> 5` (`[-2,-1,5,6]`),
+        //   no cross-gap link may form and score must exclude any k=1 -> k=2 pair energy.
+        let mut s0 = SpinSystem::new(8.33, 109.2);
+        s0.cands.insert(("CA".into(), 0), vec![(45.4, 2)]);
+        let mut s1 = SpinSystem::new(8.15, 119.5);
+        s1.cands.insert(("CA".into(), -1), vec![(45.4, 2)]);
+        s1.cands.insert(("CA".into(), 0), vec![(62.5, 2)]);
+        s1.cands.insert(("CB".into(), 0), vec![(32.7, 2)]);
+
+        let run_case = |seq_ids: Vec<i32>| -> (AssignResult, f64) {
+            let mut app = make_headless_test_app();
+            app.use_gpu = false;
+            app.regime_kind = GuiRegimeKind::Globular;
+            app.solver_kind = GuiSolverKind::Standard;
+            app.assign_cost = 0.0;
+            app.replicas = 8;
+            app.steps_per_sys = 200;
+            app.sim_seed = 7;
+            app.sequence = seq.clone();
+            app.seq_ids = seq_ids;
+            app.peaks.clear();
+            app.systems = vec![s0.clone(), s1.clone()];
+            app.run_assignment();
+            let res = app.assign_res.clone().expect("assign_res populated");
+            let u = app.u_mat.clone().expect("u_mat populated");
+            let p = app.p_mat.clone().expect("p_mat populated");
+            // Check exact P(0, 1) link energy Contribution if placed at k=1 and k=2
+            let pair_01 = p.get(0, 1);
+            assert_eq!(u.rows, 2);
+            (res, pair_01)
+        };
+
+        let (gapped_res, gapped_p01) = run_case(vec![-2, -1, 5, 6]);
+        assert!(
+            gapped_p01 > 1.0,
+            "expected strong P(0, 1) sequential link: {gapped_p01}"
+        );
+        assert_eq!(gapped_res.position[0], 1, "s0 must place at GLY k=1");
+        assert_ne!(
+            gapped_res.position[1], 2,
+            "gapped GUI CPU Standard solver must never link across -1 -> 5 gap (pos={:?})",
+            gapped_res.position
+        );
+
+        // Verify directly on ambiguous unary matrix (U equal for k=2 vs k=3, zero covariant difference):
+        let u_ambig = Matrix2D {
+            rows: 2,
+            cols: 4,
+            data: vec![
+                -5.0, 5.0, -5.0, -5.0, // s0 strictly at k=1
+                -5.0, -5.0, 1.0, 1.01, // s1 marginally prefers k=3 over k=2 via unary alone
+            ],
+        };
+        let p_ambig = Matrix2D {
+            rows: 2,
+            cols: 2,
+            data: vec![0.0, 6.0, 0.0, 0.0],
+        };
+        let acfg = AnnealConfig {
+            runs: 8,
+            steps_per_system: 150,
+            seed: 7,
+            ..AnnealConfig::default()
+        };
+        let contig = assign_from_matrices_with_locks_and_seq_ids(
+            &u_ambig,
+            &p_ambig,
+            &acfg,
+            &[],
+            Some(&[1, 2, 3, 4]),
+        );
+        let gapped = assign_from_matrices_with_locks_and_seq_ids(
+            &u_ambig,
+            &p_ambig,
+            &acfg,
+            &[],
+            Some(&[-2, -1, 5, 6]),
+        );
+        assert_eq!(
+            contig.position,
+            vec![1, 2],
+            "contiguous seq links s0->1, s1->2"
+        );
+        assert_eq!(
+            gapped.position,
+            vec![1, 3],
+            "gapped seq blocks -1->5 cross-gap link"
         );
     }
 }

@@ -58,9 +58,7 @@ use crate::dihedrals::align_by_res_names;
 use crate::nef::read_nef_str;
 use crate::noesy::v_dist;
 use crate::peaks::{read_peaks_str, Peak};
-use crate::priors::{
-    covalent_atom_offset, delta_covalent, one_to_three, Priors, ShiftOffsets, ATOMS,
-};
+use crate::priors::{covalent_atom_offset, one_to_three, Priors, ShiftOffsets, ATOMS};
 use crate::solver::{Matrix2D, ScoreConfig, FORBID};
 use crate::spinsystems::SpinSystem;
 use crate::struct_shifts::{
@@ -1224,16 +1222,29 @@ impl AfAssignPriors {
             return 0.0;
         }
         let res = &sequence[k];
-        let prev = &sequence[k - 1];
-        let cov_k = delta_covalent(sequence, k);
-        let cov_km1 = delta_covalent(sequence, k - 1);
+        let seq_ids_opt = score_cfg.seq_ids.as_deref();
+        let has_prev = crate::sequence::is_adjacent_pair(seq_ids_opt, k - 1);
+        let prev = if has_prev {
+            sequence[k - 1].as_str()
+        } else {
+            "UNK"
+        };
+        let cov_k = crate::priors::delta_covalent_with_seq_ids(sequence, seq_ids_opt, k);
+        let cov_km1 = if has_prev {
+            crate::priors::delta_covalent_with_seq_ids(sequence, seq_ids_opt, k - 1)
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
         let mut delta = 0.0_f64;
         for ((atom, off), raw_cands) in &ss.cands {
+            if *off != 0 && !has_prev {
+                continue;
+            }
             let Some(a_idx) = atom_index(atom) else {
                 continue;
             };
             let (target_k, target_res, cov) = if *off == 0 {
-                (k, res, cov_k)
+                (k, res.as_str(), cov_k)
             } else {
                 (k - 1, prev, cov_km1)
             };

@@ -62,6 +62,7 @@ pub fn to_reference(
             cands[idx].0
         };
 
+    let has_seq_ids = seq_ids.len() == sequence.len();
     for (s, &k_raw) in result.position.iter().enumerate() {
         if k_raw < 0 || result.confidence[s] < min_conf {
             continue;
@@ -71,7 +72,12 @@ pub fn to_reference(
         conf.insert(k, result.confidence[s]);
         out.shifts.insert((k, "H".to_string()), ss.h);
         out.shifts.insert((k, "N".to_string()), ss.n);
-        let nxt = at.get(&(k + 1)).map(|&ns| &systems[ns]);
+        let adj_next = !has_seq_ids || crate::sequence::is_adjacent_pair(Some(seq_ids), k);
+        let nxt = if adj_next {
+            at.get(&(k + 1)).map(|&ns| &systems[ns])
+        } else {
+            None
+        };
         for ((atom, off), cands) in &ss.cands {
             if *off == 0 && !cands.is_empty() {
                 let partner = nxt
@@ -88,6 +94,9 @@ pub fn to_reference(
             continue;
         }
         let k = k_raw as usize;
+        if has_seq_ids && !crate::sequence::is_adjacent_pair(Some(seq_ids), k - 1) {
+            continue;
+        }
         for ((atom, off), cands) in &systems[s].cands {
             if *off == -1 && !cands.is_empty() && !out.shifts.contains_key(&(k - 1, atom.clone())) {
                 let val = pick(cands, &sequence[k - 1], atom, None);

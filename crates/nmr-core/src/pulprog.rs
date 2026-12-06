@@ -327,6 +327,7 @@ pub enum PulprogSequenceFamily {
     Hncoca,
     Hncacb,
     Cbcaconh,
+    Hncaha,
     Hbhaconh,
     Ccconh,
     Hccconh,
@@ -350,7 +351,7 @@ pub enum PulprogSequenceFamily {
 }
 
 impl PulprogSequenceFamily {
-    /// Map to `classify::PulseSequenceClass` (preserving `Unknown` for `Dosy`/`OneDim`/`Hbhaconh`
+    /// Map to `classify::PulseSequenceClass` (preserving `Unknown` for `Dosy`/`OneDim`
     /// so non-assignment decoys are never auto-selected as backbone assignment spectra).
     pub fn to_pulse_sequence_class(self) -> PulseSequenceClass {
         match self {
@@ -364,6 +365,8 @@ impl PulprogSequenceFamily {
             Self::Hncoca => PulseSequenceClass::Hncoca,
             Self::Hncacb => PulseSequenceClass::Hncacb,
             Self::Cbcaconh => PulseSequenceClass::Cbcaconh,
+            Self::Hncaha => PulseSequenceClass::Hncaha,
+            Self::Hbhaconh => PulseSequenceClass::Hbhaconh,
             Self::Ccconh => PulseSequenceClass::Ccconh,
             Self::Hccconh => PulseSequenceClass::Hccconh,
             Self::HcchTocsy => PulseSequenceClass::HcchTocsy,
@@ -380,9 +383,7 @@ impl PulprogSequenceFamily {
             Self::HetNoe => PulseSequenceClass::HetNoe,
             Self::Cpmg => PulseSequenceClass::Cpmg,
             Self::Cest => PulseSequenceClass::Cest,
-            Self::Dosy | Self::Hbhaconh | Self::OneDim | Self::Unknown => {
-                PulseSequenceClass::Unknown
-            }
+            Self::Dosy | Self::OneDim | Self::Unknown => PulseSequenceClass::Unknown,
         }
     }
 }
@@ -4437,6 +4438,9 @@ fn deduce_family_from_graph(
         if has_n && has_h_ind && visited_co {
             return PulprogSequenceFamily::Hbhaconh;
         }
+        if has_n && has_h_ind && visited_ca && has_1h_13c_inept && !visited_cacb {
+            return PulprogSequenceFamily::Hncaha;
+        }
 
         if has_n {
             if let Some(cp) = c_pool {
@@ -4753,6 +4757,10 @@ pub fn interpret_varian_procpar(
                     if seq_low.contains("noesynhsqc")
                         || seq_low.contains("hc_co_nh")
                         || seq_low.contains("hccconh")
+                        || seq_low.contains("hbhacon")
+                        || seq_low.contains("hbha_co_nh")
+                        || seq_low.contains("hncaha")
+                        || seq_low.contains("hn_ca_ha")
                     {
                         (tn.clone(), sfrq)
                     } else {
@@ -5178,11 +5186,7 @@ fn deduce_varian_family(
         }
         return PulprogSequenceFamily::RelaxR1;
     }
-    if seq_low == "ghnha"
-        || seq_low == "hnha"
-        || seq_low.starts_with("hnhagp")
-        || seq_low.contains("caha")
-    {
+    if seq_low == "ghnha" || seq_low == "hnha" || seq_low.starts_with("hnhagp") {
         return PulprogSequenceFamily::Unknown;
     }
     let n_ind_count = evolved_pools
@@ -5202,6 +5206,21 @@ fn deduce_varian_family(
             SpinPoolNode::CCarbonyl | SpinPoolNode::CAlpha | SpinPoolNode::CAliphatic
         )
     });
+    let has_ind_h = evolved_pools
+        .iter()
+        .any(|(_, p)| matches!(*p, SpinPoolNode::HAliphatic | SpinPoolNode::HAmide));
+    if (evolved_pools.len() < 2 || (has_ind_n && has_ind_h && !has_ind_c && tn == "1H"))
+        && (seq_low.contains("hbhacon")
+            || seq_low.contains("hbha_co_nh")
+            || seq_low.contains("hbha_conh"))
+    {
+        return PulprogSequenceFamily::Hbhaconh;
+    }
+    if (evolved_pools.len() < 2 || (has_ind_n && has_ind_h && !has_ind_c && tn == "1H"))
+        && (seq_low.contains("hncaha") || seq_low.contains("hn_ca_ha"))
+    {
+        return PulprogSequenceFamily::Hncaha;
+    }
     let triple_res_axes_ok = evolved_pools.len() < 2 || (has_ind_n && has_ind_c && tn == "1H");
     if triple_res_axes_ok {
         if (seq_low.contains("cbca") && seq_low.contains("co"))
@@ -6245,6 +6264,7 @@ fn classify_c13_regime(exp: &str, ax_z: &AxisPpm) -> C13Regime {
                 C13Regime::Uninformative
             }
         }
+        "HNCAHA" | "HBHACONH" => C13Regime::Uninformative,
         _ => {
             if mid_ppm > 145.0 && sw_ppm >= 7.5 {
                 C13Regime::Carbonyl

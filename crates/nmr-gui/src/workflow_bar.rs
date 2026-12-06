@@ -68,7 +68,7 @@ impl TopMenu {
 /// and Two-Key Keyboard Accelerator engine for clean dispatch in the main GUI shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkbenchAction {
-    // --- 1. File & Ingest (12) ---
+    // --- 1. File & Ingest (14) ---
     OpenIngestMatrix,
     LoadPathOrSpectrum,
     OpenPasteTextModal,
@@ -80,6 +80,8 @@ pub enum WorkbenchAction {
     LoadSessionNef,
     ExportNmrStar,
     ExportPeaksTsv,
+    ExportAssignedPeaksTsv,
+    ExportAssignedSparkyLists,
     ExportQualityReportHtml,
     ResetWorkspace,
 
@@ -223,9 +225,9 @@ pub struct ActionMetadata {
 }
 
 impl WorkbenchAction {
-    /// Complete deterministic registry of all 76 workbench commands (`>= 55` required).
+    /// Complete deterministic registry of all 78 workbench commands (`>= 55` required).
     pub const ALL: &'static [Self] = &[
-        // File (12)
+        // File (14)
         Self::OpenIngestMatrix,
         Self::LoadPathOrSpectrum,
         Self::OpenPasteTextModal,
@@ -237,6 +239,8 @@ impl WorkbenchAction {
         Self::LoadSessionNef,
         Self::ExportNmrStar,
         Self::ExportPeaksTsv,
+        Self::ExportAssignedPeaksTsv,
+        Self::ExportAssignedSparkyLists,
         Self::ExportQualityReportHtml,
         Self::ResetWorkspace,
         // Process (14)
@@ -388,7 +392,7 @@ impl WorkbenchAction {
                 action: self,
                 menu: TopMenu::File,
                 category: "File & Ingest",
-                title: "Load Protein Sequence (.fasta / .str)",
+                title: "Load Protein Sequence (.fasta / .seq / .str)",
                 description: "Import primary amino-acid sequence for backbone and sidechain resonance assignment",
                 modifier_shortcut: None,
                 chord_badge: None,
@@ -460,6 +464,26 @@ impl WorkbenchAction {
                 category: "File & Ingest",
                 title: "Export Picked Peak List (.tsv)",
                 description: "Write picked 2D and 3D cross-peaks with heights and volumes to tab-separated format",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::ExportAssignedPeaksTsv => ActionMetadata {
+                action: self,
+                menu: TopMenu::File,
+                category: "File & Ingest",
+                title: "Export Assigned Peaks (.tsv)",
+                description: "Project backbone assignments onto all 2D/3D peaks and write assigned peaks TSV",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::ExportAssignedSparkyLists => ActionMetadata {
+                action: self,
+                menu: TopMenu::File,
+                category: "File & Ingest",
+                title: "Export Assigned Sparky (.list)",
+                description: "Write per-experiment Sparky .list files with backbone peak assignments",
                 modifier_shortcut: None,
                 chord_badge: None,
                 menu_separator_after: false,
@@ -1818,7 +1842,7 @@ impl WorkspaceReadiness {
     pub fn missing_inputs(&self) -> Vec<String> {
         let mut missing = Vec::new();
         if !self.sequence_loaded {
-            missing.push("Missing sequence (.fasta / .str / .nef)".to_string());
+            missing.push("Missing sequence (.fasta / .seq / .str / .nef)".to_string());
         }
         if !self.has_any_experimental_data() {
             missing.push("Missing spectra, raw FIDs, or peak list (.tsv)".to_string());
@@ -1950,7 +1974,7 @@ impl WorkspaceReadiness {
                 if !self.sequence_loaded {
                     WhatNextRecommendation {
                         stage,
-                        button_label: "What Next: Load Sequence (.fasta)",
+                        button_label: "What Next: Load Sequence (.fasta/.seq)",
                         action: WorkbenchAction::LoadSequenceFasta,
                         rationale: format!(
                             "{} peaks ready, but primary amino-acid sequence is required for assignment.",

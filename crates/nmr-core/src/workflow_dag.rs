@@ -24,7 +24,7 @@ use crate::nef::{read_nef_str, write_nef_str, NefDocument};
 use crate::nmrstar::{read_star_str, Reference};
 use crate::peaks::{read_peaks_str, Peak};
 use crate::picker::{pick_hsqc_2d, PickerConfig};
-use crate::priors::{one_to_three, Priors};
+use crate::priors::Priors;
 use crate::process::process_fid_dir_2d;
 use crate::report::{generate_quality_report_html, predict_csi_dihedrals, ReportInput};
 use crate::simulate::{render_hsqc_2d, simulate, SimConfig, SpectrumRenderConfig};
@@ -2905,28 +2905,7 @@ impl DagRealRuntime {
     }
 
     fn parse_sequence_text(raw: &str) -> Result<(Vec<String>, Vec<i32>), String> {
-        let letters: String = raw
-            .lines()
-            .filter(|l| {
-                let t = l.trim_start();
-                !t.starts_with('>') && !t.starts_with(';') && !t.starts_with('#')
-            })
-            .flat_map(str::chars)
-            .filter(|c| c.is_ascii_alphabetic())
-            .collect();
-        if letters.is_empty() {
-            return Err("sequence contains no amino-acid letters".to_string());
-        }
-        let mut seq = Vec::with_capacity(letters.len());
-        for ch in letters.chars() {
-            let three = one_to_three(ch);
-            if three == "UNK" {
-                return Err(format!("unrecognized amino-acid letter '{ch}'"));
-            }
-            seq.push(three.to_string());
-        }
-        let seq_ids: Vec<i32> = (1..=(seq.len() as i32)).collect();
-        Ok((seq, seq_ids))
+        crate::sequence::parse_sequence_text(raw, 1)
     }
 
     fn resolve_sandboxed_input_path(
@@ -3459,6 +3438,10 @@ impl DagRealRuntime {
                 let runs = opts.max_runs.unwrap_or(8).clamp(1, 64);
                 let steps = opts.max_steps_per_system.unwrap_or(400).clamp(100, 4000);
 
+                let score_cfg = ScoreConfig {
+                    seq_ids: (!self.seq_ids.is_empty()).then(|| self.seq_ids.clone()),
+                    ..ScoreConfig::default()
+                };
                 let (systems, assign_res) = if solver_name == "standard" {
                     let systems = build_spin_systems(&self.peaks, &Tolerances::default(), 3, false)
                         .map_err(|e| DagError::ExecutionFailed {
@@ -3475,7 +3458,7 @@ impl DagRealRuntime {
                         &systems,
                         &self.sequence,
                         &priors,
-                        &ScoreConfig::default(),
+                        &score_cfg,
                         &anneal_cfg,
                     );
                     (systems, res)
@@ -3485,6 +3468,7 @@ impl DagRealRuntime {
                         num_islands: runs.clamp(2, 8),
                         generations: 3,
                         steps_per_system_per_gen: (steps / 2).clamp(100, 800),
+                        score_cfg: score_cfg.clone(),
                         seed: opts.seed,
                         ..EvoGraphConfig::default()
                     };

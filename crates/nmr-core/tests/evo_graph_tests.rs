@@ -817,3 +817,82 @@ fn real_bruker_cisd3_5seed_development_gate() {
         mean(&evo_hcps)
     );
 }
+
+#[test]
+fn evo_graph_gap_breaks_coupling_and_preserves_contiguous_parity() {
+    let priors = Priors::bmrb();
+    let seq = vec![
+        "MET".to_string(),
+        "ALA".to_string(),
+        "SER".to_string(),
+        "VAL".to_string(),
+    ];
+
+    let make_sys = |h: f64, n: f64, ca: f64, cb: f64, ca_m1: f64, cb_m1: f64| {
+        let mut s = nmr_core::spinsystems::SpinSystem::new(h, n);
+        s.cands.insert(("CA".to_string(), 0), vec![(ca, 1)]);
+        s.cands.insert(("CB".to_string(), 0), vec![(cb, 1)]);
+        s.cands.insert(("CA".to_string(), -1), vec![(ca_m1, 1)]);
+        s.cands.insert(("CB".to_string(), -1), vec![(cb_m1, 1)]);
+        s
+    };
+
+    let sys_match = vec![
+        make_sys(8.20, 121.0, 53.2, 19.0, 55.4, 32.9),
+        make_sys(8.35, 116.5, 58.3, 63.8, 53.2, 19.0),
+        make_sys(8.25, 121.5, 62.5, 32.7, 58.3, 63.8),
+    ];
+    let sys_mismatch = vec![
+        make_sys(8.20, 121.0, 53.2, 19.0, 55.4, 32.9),
+        // Wildly mismatched (i-1) peaks on post-gap SER residue
+        make_sys(8.35, 116.5, 58.3, 63.8, 39.0, 41.0),
+        make_sys(8.25, 121.5, 62.5, 32.7, 58.3, 63.8),
+    ];
+
+    let locks = vec![(0, 1), (1, 2), (2, 3)];
+
+    // 1. Contiguous [1,2,3,4] matches None bit-identically
+    let mut cfg_none = EvoGraphConfig {
+        auto_reference: false,
+        locked_assignments: locks.clone(),
+        population_size: 4,
+        num_islands: 1,
+        generations: 1,
+        steps_per_system_per_gen: 50,
+        seed: 3,
+        ..Default::default()
+    };
+    cfg_none.score_cfg.auto_reference = false;
+    let mut cfg_one = cfg_none.clone();
+    cfg_one.score_cfg.seq_ids = Some(vec![1, 2, 3, 4]);
+    let res_none = assign_evo_graph(&sys_match, &seq, &priors, &cfg_none);
+    let res_one = assign_evo_graph(&sys_match, &seq, &priors, &cfg_one);
+    assert_eq!(res_none.position, res_one.position);
+    assert_eq!(res_none.score.to_bits(), res_one.score.to_bits());
+
+    // 2. Across gap [42, 43, 48, 49], mutating s1's (i-1) shifts causes ZERO score change
+    let mut cfg_gap = cfg_none.clone();
+    cfg_gap.score_cfg.seq_ids = Some(vec![42, 43, 48, 49]);
+    let gap_match = assign_evo_graph(&sys_match, &seq, &priors, &cfg_gap);
+    let gap_mismatch = assign_evo_graph(&sys_mismatch, &seq, &priors, &cfg_gap);
+    assert_eq!(gap_match.position, vec![1, 2, 3]);
+    assert_eq!(gap_mismatch.position, vec![1, 2, 3]);
+    assert!(
+        (gap_match.score - gap_mismatch.score).abs() < 1e-12,
+        "evo-graph total score must be invariant to post-gap (i-1) shifts across chain break: {} vs {}",
+        gap_match.score,
+        gap_mismatch.score
+    );
+
+    // 3. With contiguous [42, 43, 44, 45], matching vs mismatching (i-1) lowers score strongly
+    let mut cfg_contig = cfg_none;
+    cfg_contig.score_cfg.seq_ids = Some(vec![42, 43, 44, 45]);
+    let contig_match = assign_evo_graph(&sys_match, &seq, &priors, &cfg_contig);
+    let contig_mismatch = assign_evo_graph(&sys_mismatch, &seq, &priors, &cfg_contig);
+    assert!(
+        contig_match.score > contig_mismatch.score + 1.0,
+        "contiguous seq_ids must score matching (i-1) link higher than mismatch: {} vs {}",
+        contig_match.score,
+        contig_mismatch.score
+    );
+}
