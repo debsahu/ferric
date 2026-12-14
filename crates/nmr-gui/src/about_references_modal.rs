@@ -587,10 +587,10 @@ impl AboutReferencesModal {
 
                 ui.add_space(6.0);
 
-                // 2. Open Data Acknowledgments (BMRB CC0, PDB, AlphaFold DB CC-BY-4.0, NP-MRD CC-BY-4.0)
+                // 2. Open Data Acknowledgments (BMRB CC0, PDB, AlphaFold DB CC-BY-4.0, NP-MRD CC-BY-NC-4.0)
                 egui::CollapsingHeader::new(
                     egui::RichText::new(
-                        "Open Data Acknowledgments (BMRB CC0, PDB, AlphaFold DB CC-BY-4.0, NP-MRD CC-BY-4.0)",
+                        "Open Data Acknowledgments (BMRB CC0, PDB, AlphaFold DB CC-BY-4.0, NP-MRD CC-BY-NC-4.0)",
                     )
                     .size(TYPE_BODY_PX)
                     .strong(),

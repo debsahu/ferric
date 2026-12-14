@@ -2561,7 +2561,7 @@ impl MetabolomicsStudioPanel {
                         npmrd_web_search_url(),
                     )
                     .on_hover_text(
-                        "Open NP-MRD (CC-BY-4.0) web portal at https://np-mrd.org/ in your browser",
+                        "Open NP-MRD (CC-BY-NC-4.0) web portal at https://np-mrd.org/ in your browser",
                     );
 
                     if active_overlay_id.is_some()

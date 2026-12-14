@@ -15,12 +15,12 @@
 //!   `https://api.bmrb.io/v2/entry/<bmse_id>` REST API (accession ID, `Chem_comp.Name`,
 //!   `Formula`, `Chem_comp_SMILES`, `Sample_conditions` pH, and `Assigned_chem_shift` /
 //!   `spectral_peak_1H` chemical shifts).
-//! - **NP-MRD (Natural Products Magnetic Resonance Database, `CC-BY-4.0`)**:
+//! - **NP-MRD (Natural Products Magnetic Resonance Database, `CC-BY-NC-4.0`)**:
 //!   Wishart, D. S., Sayeeda, Z., Budinski, Z., Guo, A., Lee, B. L., Berjanskii, M., Rout, M.,
 //!   Peters, H., Dizon, R., Mah, R., Torres-Calzada, C., Hiebert-Giesbrecht, M., Varshavi, D.,
 //!   Varshavi, D., Oler, E., Allen, D., Cao, X., Gautam, V., Maras, A., Poynton, E. F.,
 //!   Tavangar, P., Yang, V., van Santen, J. A., Linington, R. G. & Hu, X., "NP-MRD: the Natural
-//!   Products Magnetic Resonance Database," *Nucleic Acids Res.* **2022**, 50(D1), D622–D631
+//!   Products Magnetic Resonance Database," *Nucleic Acids Res.* **2022**, 50(D1), D665–D677
 //!   (`10.1093/nar/gkab1052`); <https://np-mrd.org/>. NP-MRD does not expose an unauthenticated
 //!   JSON shift-search API, so FERRIC provides the direct web search URL (`https://np-mrd.org/`)
 //!   instead of calling a nonexistent endpoint.
@@ -197,7 +197,7 @@ pub enum MetaboliteSource {
     BmrbBmseOffline,
     /// Opt-in live desktop query against `BMRB v2` REST API (`https://api.bmrb.io/v2/...`).
     BmrbOnline,
-    /// Reference marker for `NP-MRD` (`https://np-mrd.org/`, `CC-BY-4.0` web portal).
+    /// Reference marker for `NP-MRD` (`https://np-mrd.org/`, `CC-BY-NC-4.0` web portal).
     NpMrdOnline,
 }
 
@@ -206,7 +206,7 @@ impl MetaboliteSource {
         match self {
             Self::BmrbBmseOffline => "BMRB-BMSE (Offline)",
             Self::BmrbOnline => "BMRB v2 (Online)",
-            Self::NpMrdOnline => "NP-MRD (CC-BY-4.0 Web)",
+            Self::NpMrdOnline => "NP-MRD (CC-BY-NC-4.0 Web)",
         }
     }
 }
@@ -2493,7 +2493,7 @@ pub fn build_bmrb_v2_entry_metadata_url(bmse_id: &str) -> Result<String, String>
     Ok(url)
 }
 
-/// Honest `NP-MRD` (`CC-BY-4.0`) web portal URL for manual browser search.
+/// Honest `NP-MRD` (`CC-BY-NC-4.0`) web portal URL for manual browser search.
 ///
 /// NP-MRD does not publish an unauthenticated JSON shift-search REST endpoint, so FERRIC
 /// links directly to the web portal rather than calling a nonexistent API path.
