@@ -4229,3 +4229,155 @@ fn test_v2_tiny_heterogeneous_compact_vn_pytorch_parity() {
         "max PyTorch-vs-Rust parity diff {max_abs_diff:.3e} >= 1e-4 ppm"
     );
 }
+
+#[test]
+fn test_v2_parallel_member_inference_bit_identical_to_serial() {
+    use nmr_core::octet_analyt::nmr_gnn::{
+        try_extract_nmr_graph_features_t25_1_for_model, AtomShiftPrediction, NODE_FEAT_DIM_V2_HBOND,
+    };
+
+    let mut members = Vec::with_capacity(8);
+    for k in 0..4u64 {
+        members.push(build_dummy_v2_t25_member(64, 24, 3, None, 200 + k * 41).unwrap());
+    }
+    for k in 0..4u64 {
+        members.push(build_dummy_v2_t25_member(64, 24, 3, Some(16), 600 + k * 41).unwrap());
+    }
+    let bundle = NmrGnnBundle::new_v2_trained(
+        NmrGnnV2Bundle {
+            shared_dual_head: true,
+            c13: NmrGnnV2Ensemble {
+                hidden_dim: 64,
+                edge_dim: 24,
+                num_layers: 3,
+                node_feat_dim: NODE_FEAT_DIM_V2_HBOND,
+                edge_feat_dim: EDGE_FEAT_DIM_V2,
+                shared_dual_head: true,
+                has_xh_head: true,
+                has_solvent_physics: true,
+                sigma_scale: 1.07,
+                sigma_scale_h1: 1.13,
+                members,
+            },
+            h1: None,
+        },
+        GnnBundleMetadata {
+            sigma_scale_h1_xh: 1.35,
+            ..Default::default()
+        },
+    );
+
+    let cases = [
+        ("CC(=O)Oc1ccccc1C(=O)O", Some("CDCl3")),
+        ("C[C@@H](N)C(=O)O", Some("90% H2O/10% D2O")),
+        (
+            "CC(=O)Nc1ccc(OCC(O)CN2CCN(CC2)C(=O)c2ccccc2)cc1",
+            Some("DMSO-d6"),
+        ),
+    ];
+
+    let assert_bit_eq = |par: &[AtomShiftPrediction], ser: &[AtomShiftPrediction], label: &str| {
+        assert_eq!(par.len(), ser.len(), "{label} len mismatch");
+        for (a, b) in par.iter().zip(ser.iter()) {
+            assert_eq!(a.heavy_idx, b.heavy_idx);
+            assert_eq!(a.mol_atom_idx, b.mol_atom_idx);
+            assert_eq!(a.element, b.element);
+            assert_eq!(a.total_h, b.total_h);
+            assert_eq!(a.mu_ppm.to_bits(), b.mu_ppm.to_bits(), "{label} mu bits");
+            assert_eq!(a.sd_ppm.to_bits(), b.sd_ppm.to_bits(), "{label} sd bits");
+            assert_eq!(
+                a.aleatoric_sd_ppm.to_bits(),
+                b.aleatoric_sd_ppm.to_bits(),
+                "{label} alea bits"
+            );
+            assert_eq!(
+                a.epistemic_sd_ppm.to_bits(),
+                b.epistemic_sd_ppm.to_bits(),
+                "{label} epi bits"
+            );
+            assert_eq!(a.member_mus.len(), b.member_mus.len());
+            for (ma, mb) in a.member_mus.iter().zip(b.member_mus.iter()) {
+                assert_eq!(ma.to_bits(), mb.to_bits(), "{label} member_mu bits");
+            }
+            for (sa, sb) in a.member_sigmas.iter().zip(b.member_sigmas.iter()) {
+                assert_eq!(sa.to_bits(), sb.to_bits(), "{label} member_sigma bits");
+            }
+        }
+    };
+
+    // Build an explicit single-member serial reference ensemble (`k=1` serial per member? No:
+    // test against serial `NmrGnnV2Member::forward_both` + exact same `aggregate` formula).
+    let v2 = bundle.v2.as_ref().unwrap();
+    let feats: Vec<_> = cases
+        .iter()
+        .map(|(smi, solv)| {
+            let mol = AnalytMol::from_smiles(smi).unwrap();
+            try_extract_nmr_graph_features_t25_1_for_model(&mol, *solv, true).unwrap()
+        })
+        .collect();
+
+    for (idx, feat) in feats.iter().enumerate() {
+        let (par_c, par_h) = bundle.forward_both_heavy_atoms(feat, false).unwrap();
+        let single_c = bundle.forward_all_heavy_atoms(feat, true, false).unwrap();
+        let single_h = bundle.forward_all_heavy_atoms(feat, false, false).unwrap();
+        assert_bit_eq(&par_c, &single_c, &format!("case{idx}_both_vs_single_c"));
+        assert_bit_eq(&par_h, &single_h, &format!("case{idx}_both_vs_single_h"));
+
+        // Independent strictly-serial member loop
+        let mut ser_c_outs = Vec::with_capacity(v2.c13.members.len());
+        let mut ser_h_outs = Vec::with_capacity(v2.c13.members.len());
+        for m in &v2.c13.members {
+            let (mc, mh) = m.forward_both(feat).unwrap();
+            ser_c_outs.push(mc);
+            ser_h_outs.push(mh);
+        }
+        let k = v2.c13.members.len() as f64;
+        for i in 0..feat.num_atoms {
+            let mut mus_c = Vec::new();
+            let mut sigs_c = Vec::new();
+            for m in &ser_c_outs {
+                mus_c.push(m[i].0);
+                sigs_c.push(m[i].1 * (v2.c13.sigma_scale as f64));
+            }
+            let mu_c = mus_c.iter().sum::<f64>() / k;
+            let al_c = sigs_c.iter().map(|&s| s * s).sum::<f64>() / k;
+            let ep_c = mus_c.iter().map(|&m| (m - mu_c) * (m - mu_c)).sum::<f64>() / k;
+            let sd_c = (al_c + ep_c).sqrt();
+            assert_eq!(par_c[i].mu_ppm.to_bits(), mu_c.to_bits());
+            assert_eq!(par_c[i].sd_ppm.to_bits(), sd_c.to_bits());
+
+            let mut mus_h = Vec::new();
+            let mut sigs_h = Vec::new();
+            for m in &ser_h_outs {
+                mus_h.push(m[i].0);
+                sigs_h.push(m[i].1 * (v2.c13.sigma_scale_h1 as f64));
+            }
+            let mu_h = mus_h.iter().sum::<f64>() / k;
+            let al_h = sigs_h.iter().map(|&s| s * s).sum::<f64>() / k;
+            let ep_h = mus_h.iter().map(|&m| (m - mu_h) * (m - mu_h)).sum::<f64>() / k;
+            let is_ch = feat.x_node[i * NODE_FEAT_DIM_V2_HBOND] >= 0.5;
+            let xh_mult = if is_ch {
+                1.0
+            } else {
+                bundle.metadata.sigma_scale_h1_xh as f64
+            };
+            let sd_h = (al_h + ep_h).sqrt() * xh_mult;
+            assert_eq!(par_h[i].mu_ppm.to_bits(), mu_h.to_bits());
+            assert_eq!(par_h[i].sd_ppm.to_bits(), sd_h.to_bits());
+        }
+    }
+
+    // Concurrent external molecule callers (exercising oversubscription guard) must also match bit-identically
+    let (ref_c, ref_h) = bundle.forward_both_heavy_atoms(&feats[2], false).unwrap();
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            handles.push(s.spawn(|| bundle.forward_both_heavy_atoms(&feats[2], false).unwrap()));
+        }
+        for h in handles {
+            let (cc, ch) = h.join().unwrap();
+            assert_bit_eq(&cc, &ref_c, "concurrent_c");
+            assert_bit_eq(&ch, &ref_h, "concurrent_h");
+        }
+    });
+}

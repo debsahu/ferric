@@ -5830,6 +5830,159 @@ pub struct NmrGnnBundle {
     pub v2: Option<NmrGnnV2Bundle>,
 }
 
+/// Minimum heavy-atom count before spawning `std::thread::scope` ensemble member workers
+/// (determined by cutoff sweep on 1,000-mol R2_DEV Fold-0: `<=3` stays serial; `>=4` runs parallel).
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_MEMBER_MIN_HEAVY_ATOMS: usize = 4;
+
+#[cfg(not(target_arch = "wasm32"))]
+static ACTIVE_ENSEMBLE_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cached_parallelism() -> usize {
+    static MAX_CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1)
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct EnsembleThreadGuard {
+    reserved: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for EnsembleThreadGuard {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            ACTIVE_ENSEMBLE_THREADS.fetch_sub(self.reserved, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn enter_ensemble_call(max_extra: usize, allow_parallel: bool) -> (EnsembleThreadGuard, usize) {
+    use std::sync::atomic::Ordering;
+    let cap = cached_parallelism();
+    let prev = ACTIVE_ENSEMBLE_THREADS.fetch_add(1, Ordering::AcqRel);
+    let mut reserved_total = 1usize;
+    let mut extra = 0usize;
+    // Only fan out ensemble members when no other concurrent ensemble call is active,
+    // preventing nested oversubscription when external callers parallelize across molecules.
+    if allow_parallel && max_extra > 0 && prev == 0 && cap > 1 {
+        let want = max_extra.min(cap - 1);
+        if ACTIVE_ENSEMBLE_THREADS
+            .compare_exchange(1, 1 + want, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            reserved_total += want;
+            extra = want;
+        }
+    }
+    (
+        EnsembleThreadGuard {
+            reserved: reserved_total,
+        },
+        extra,
+    )
+}
+
+fn eval_v2_members_ordered<T, F>(
+    members: &[NmrGnnV2Member],
+    num_atoms: usize,
+    eval_fn: F,
+) -> Result<Vec<T>, NmrGnnError>
+where
+    T: Send,
+    F: Fn(&NmrGnnV2Member, &mut V2ForwardWorkspace) -> Result<T, NmrGnnError> + Sync,
+{
+    #[cfg(target_arch = "wasm32")]
+    let _ = num_atoms;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let allow_parallel = members.len() > 1 && num_atoms >= PARALLEL_MEMBER_MIN_HEAVY_ATOMS;
+        let (_guard, extra) = enter_ensemble_call(members.len().saturating_sub(1), allow_parallel);
+        if allow_parallel && extra >= members.len() - 1 {
+            return std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(members.len() - 1);
+                for member in &members[1..] {
+                    handles.push(s.spawn(|| {
+                        let mut ws = V2ForwardWorkspace::default();
+                        eval_fn(member, &mut ws)
+                    }));
+                }
+                let mut ws0 = V2ForwardWorkspace::default();
+                let first = eval_fn(&members[0], &mut ws0);
+                let mut out = Vec::with_capacity(members.len());
+                out.push(first?);
+                for h in handles {
+                    out.push(h.join().map_err(|_| {
+                        NmrGnnError::InvalidFormat(
+                            "worker thread panicked during V2 inference".to_string(),
+                        )
+                    })??);
+                }
+                Ok(out)
+            });
+        } else if allow_parallel && extra > 0 {
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let run_worker = || -> Vec<(usize, Result<T, NmrGnnError>)> {
+                let mut ws = V2ForwardWorkspace::default();
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= members.len() {
+                        break;
+                    }
+                    local.push((idx, eval_fn(&members[idx], &mut ws)));
+                }
+                local
+            };
+            let chunks: Vec<Vec<(usize, Result<T, NmrGnnError>)>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(extra);
+                for _ in 0..extra {
+                    handles.push(s.spawn(run_worker));
+                }
+                let mut all = Vec::with_capacity(extra + 1);
+                all.push(run_worker());
+                for h in handles {
+                    all.push(h.join().unwrap_or_else(|_| Vec::new()));
+                }
+                all
+            });
+            let mut slots: Vec<Option<Result<T, NmrGnnError>>> =
+                (0..members.len()).map(|_| None).collect();
+            for chunk in chunks {
+                for (idx, res) in chunk {
+                    slots[idx] = Some(res);
+                }
+            }
+            let mut out = Vec::with_capacity(members.len());
+            for slot in slots {
+                let res = slot.ok_or_else(|| {
+                    NmrGnnError::InvalidFormat(
+                        "worker thread panicked during V2 inference".to_string(),
+                    )
+                })?;
+                out.push(res?);
+            }
+            return Ok(out);
+        }
+    }
+
+    let mut ws = V2ForwardWorkspace::default();
+    let mut out = Vec::with_capacity(members.len());
+    for member in members {
+        out.push(eval_fn(member, &mut ws)?);
+    }
+    Ok(out)
+}
+
 impl NmrGnnBundle {
     /// Construct an untrained V1 bundle (fail-closed during normal inference).
     pub fn new_untrained(c13: GineEnsemble, h1: GineEnsemble, metadata: GnnBundleMetadata) -> Self {
@@ -6036,11 +6189,13 @@ impl NmrGnnBundle {
                     self.metadata.sigma_scale_h1_xh,
                     "GnnBundleMetadata sigma_scale_h1_xh",
                 )?;
-                let mut ws = V2ForwardWorkspace::default();
+                let member_pairs =
+                    eval_v2_members_ordered(&ens.members, features.num_atoms, |member, ws| {
+                        member.forward_both_with_ws(features, ws)
+                    })?;
                 let mut c13_outputs = Vec::with_capacity(ens.members.len());
                 let mut h1_outputs = Vec::with_capacity(ens.members.len());
-                for member in &ens.members {
-                    let (c_out, h_out) = member.forward_both_with_ws(features, &mut ws)?;
+                for (c_out, h_out) in member_pairs {
                     c13_outputs.push(c_out);
                     h1_outputs.push(h_out);
                 }
@@ -6102,11 +6257,10 @@ impl NmrGnnBundle {
                 self.metadata.sigma_scale_h1_xh,
                 "GnnBundleMetadata sigma_scale_h1_xh",
             )?;
-            let mut ws = V2ForwardWorkspace::default();
-            let mut outputs = Vec::with_capacity(ens.members.len());
-            for member in &ens.members {
-                outputs.push(member.forward_with_ws(features, use_h1_head, &mut ws)?);
-            }
+            let outputs =
+                eval_v2_members_ordered(&ens.members, features.num_atoms, |member, ws| {
+                    member.forward_with_ws(features, use_h1_head, ws)
+                })?;
             (ens.members.len(), raw_scale as f64, outputs)
         } else {
             let (ens, nuc_name) = if is_c13 {
