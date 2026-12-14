@@ -120,7 +120,7 @@ fn test_crowded_con_cluster_deconvolution_and_ipap_suppression_500_to_950_mhz() 
 #[test]
 fn test_proline_rich_bmrb_con_root_recovery_gate_above_97_percent() {
     let root = workspace_root();
-    // Both real public CC0 BMRB IDP fixtures have > 21.5% Proline!
+    // Both real Public Domain BMRB IDP fixtures have > 21.5% Proline!
     let fixtures = [
         (
             root.join("data/fixtures/bmr26639_idp_cbp_id4.str"),

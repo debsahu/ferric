@@ -832,7 +832,7 @@ fn test_stocsy_lactate_driver_recovers_411_quartet_and_matches_bmrb_lactate() {
     );
 }
 
-/// [Test 11] Built-in CC0/BMRB human biofluid library completeness (`>= 25` required canonical entries)
+/// [Test 11] Built-in Public Domain `BMRB` human biofluid library completeness (`>= 25` required canonical entries)
 /// and `STOCSY` disambiguation of overlapping `~3.26 ppm` resonances (`TMAO` singlet vs `Taurine` triplets).
 #[test]
 fn test_bmrb_library_completeness_and_tmao_vs_taurine_stocsy_disambiguation() {

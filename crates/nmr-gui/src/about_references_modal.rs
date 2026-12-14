@@ -118,9 +118,9 @@ pub struct OpenDataAcknowledgment {
 pub const OPEN_DATA_ACKNOWLEDGMENTS: &[OpenDataAcknowledgment] = &[
     OpenDataAcknowledgment {
         name: "BMRB (Biological Magnetic Resonance Data Bank)",
-        licence: "CC0 1.0 Public Domain",
+        licence: "Public Domain (free access; citation requested)",
         description: "Reference biomolecular chemical-shift statistics, benchmark NMR-STAR v3 entries, and amino-acid spin-system priors.",
-        citation: "Ulrich, E. L. et al. (2008). Nucleic Acids Res., 36, D402-D408.",
+        citation: "Ulrich, E. L. et al. (2008). Nucleic Acids Res., 36, D402-D408; Hoch, J. C. et al. (2023). Nucleic Acids Res., 51, D368-D376.",
     },
     OpenDataAcknowledgment {
         name: "PDB / wwPDB (Protein Data Bank & Chemical Component Dictionary)",
@@ -136,8 +136,8 @@ pub const OPEN_DATA_ACKNOWLEDGMENTS: &[OpenDataAcknowledgment] = &[
     },
     OpenDataAcknowledgment {
         name: "NP-MRD (Natural Products Magnetic Resonance Database)",
-        licence: "CC-BY-4.0",
-        description: "Open small-molecule and natural-product 1H/13C reference spectra and chemical-shift benchmarks.",
+        licence: "CC-BY-NC-4.0",
+        description: "Web portal reference for small-molecule and natural-product 1H/13C NMR data (no NP-MRD data bundled or used in training).",
         citation: "Wishart, D. S. et al. (2022). Nucleic Acids Res., 50, D665-D677.",
     },
 ];
@@ -587,10 +587,10 @@ impl AboutReferencesModal {
 
                 ui.add_space(6.0);
 
-                // 2. Open Data Acknowledgments (BMRB CC0, PDB, AlphaFold DB CC-BY-4.0, NP-MRD CC-BY-NC-4.0)
+                // 2. Open Data Acknowledgments (BMRB Public Domain, PDB CC0, AlphaFold DB CC-BY-4.0, NP-MRD CC-BY-NC-4.0)
                 egui::CollapsingHeader::new(
                     egui::RichText::new(
-                        "Open Data Acknowledgments (BMRB CC0, PDB, AlphaFold DB CC-BY-4.0, NP-MRD CC-BY-NC-4.0)",
+                        "Open Data Acknowledgments (BMRB Public Domain, PDB CC0, AlphaFold DB CC-BY-4.0, NP-MRD CC-BY-NC-4.0)",
                     )
                     .size(TYPE_BODY_PX)
                     .strong(),

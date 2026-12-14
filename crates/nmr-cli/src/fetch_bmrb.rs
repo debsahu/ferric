@@ -1684,8 +1684,10 @@ pub fn render_provenance_markdown(
          - **Downloader**: `ferric fetch-bmrb` (`User-Agent: {BMRB_USER_AGENT}`, `<= 1 req/s`)\n\
          - **Total Downloaded Size**: `{total_bytes}` bytes ({:.2} MiB)\n\
          - **License / Data Usage Terms**: Biological Magnetic Resonance Data Bank (BMRB) entries \
-           and time-domain archives are distributed in the **public domain / CC0 1.0 Universal** \
-           (`https://bmrb.io/about/usage/`).\n\n\
+           and time-domain archives are distributed in the **Public Domain** (free access, \
+           © UConn Health, citation requested; please cite Ulrich et al., *Nucleic Acids Res.* \
+           2008, 36, D402–D408 & Hoch et al., *Nucleic Acids Res.* 2023, 51, D368–D376; \
+           `https://bmrb.io/`).\n\n\
          ## Downloaded Files & SHA-256 Digests\n\n\
          | File | Bytes | SHA-256 | Source URL |\n\
          |---|---:|---|---|\n",
@@ -2241,7 +2243,8 @@ mod tests {
         assert!(dest.join("bmr99999_3.str").is_file());
         assert!(dest.join("bmr99999_td/1/acqus").is_file());
         let prov = fs::read_to_string(dest.join("PROVENANCE.md")).unwrap();
-        assert!(prov.contains("CC0 1.0 Universal"));
+        assert!(prov.contains("Public Domain"));
+        assert!(!prov.contains("CC0"));
         assert!(prov.contains(&sha256_hex(star_bytes)));
         assert!(prov.contains(&sha256_hex(&td_tar_bytes)));
 

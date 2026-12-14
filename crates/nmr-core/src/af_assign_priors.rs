@@ -5,7 +5,7 @@
 //! # Provenance & Clean-Room Statement
 //! Original clean-room implementation derived strictly from peer-reviewed statistical and
 //! biomolecular NMR literature, consuming 3D shift predictions from `nmr-core::struct_shifts`
-//! (`T21.2`, fitted on-the-fly exclusively to FERRIC's `CC0` `torsion_corpus.tsv` behind the
+//! (`T21.2`, fitted on-the-fly exclusively to FERRIC's firewalled `torsion_corpus.tsv` behind the
 //! 4-layer `max_seq_identity <= 0.25`, `TM-score < 0.50` `HomologFirewall`), with zero external
 //! parameter tables, neural weights, or restricted software artifacts:
 //! - Lange, K. L., Little, R. J. A. & Taylor, J. M. G. (*J. Am. Stat. Assoc.* **1989**, 84,

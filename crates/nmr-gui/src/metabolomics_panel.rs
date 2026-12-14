@@ -6,8 +6,8 @@
 //! `nmr_core::metabolomics` (Savorani et al. *J. Magn. Reson.* 2010; De Meyer et al. *Anal. Chem.*
 //! 2008; Dieterle et al. *Anal. Chem.* 2006; Trygg & Wold *J. Chemom.* 2002; Bylesjö et al.
 //! *J. Chemom.* 2006; Westerhuis et al. *Metabolomics* 2008; Wiklund et al. *Anal. Chem.* 2008;
-//! Cloarec et al. *Anal. Chem.* 2005; `BMRB-BMSE` metabolomics reference library: free access,
-//! © UConn Health, acknowledgement requested).
+//! Cloarec et al. *Anal. Chem.* 2005; `BMRB-BMSE` metabolomics reference library: Public Domain —
+//! free access, © UConn Health, citation requested).
 
 use eframe::egui;
 use nmr_core::metabolite_db::{

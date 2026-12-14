@@ -492,7 +492,7 @@ def render_t14_5_section(records: list[dict[str, Any]]) -> str:
     lines = [
         "### Slice `14.4` (`T14.5`) — Untargeted 1D NMR Metabolomics (`AIB`, `PQN`, `PCA`, `OPLS-DA` & `STOCSY`, Spec `20`)",
         "",
-        "> **Validation Scope (`Synthetic Forward-Model Self-Consistency`)**: Every quantitative `T14.5` gate below evaluates synthetic biofluid cohorts with planted dilution factors, pH jitter, orthogonal within-group drift, and spiked metabolite fold changes against the built-in 28-entry CC0 `BMRB` canonical reference table (`0` deposited public MetaboLights experimental 1D cohorts such as `MTBLS1` evaluated yet — tracked openly as `F17`).",
+        "> **Validation Scope (`Synthetic Forward-Model Self-Consistency`)**: Every quantitative `T14.5` gate below evaluates synthetic biofluid cohorts with planted dilution factors, pH jitter, orthogonal within-group drift, and spiked metabolite fold changes against the built-in 28-entry Public Domain `BMRB` canonical reference table (`0` deposited public MetaboLights experimental 1D cohorts such as `MTBLS1` evaluated yet — tracked openly as `F17`).",
         "",
         "#### Preprocessing (`PQN` Dilution Invariance & `De Meyer 2008` Adaptive Intelligent Binning)",
         "",
@@ -534,7 +534,7 @@ def render_t14_5_section(records: list[dict[str, Any]]) -> str:
 
     if stocsy is not None:
         lines.append(
-            f"| `STOCSY` (`Cloarec 2005`) + CC0 `BMRB` library match | Driver `{stocsy['driver_ppm']:.3f} ppm` (`L-Lactate` `CH3` doublet) | Recovers `{stocsy['quartet_ppm']:.3f} ppm` `CH` quartet (`r = {stocsy['quartet_r']:.4f}`, `r^2 = {stocsy['quartet_r2']:.4f}`, `cov 3H:1H = {stocsy['stoich_ratio_3_to_1']:.2f}:1`), #1 `{stocsy['top_bmrb_id']}` (`score = {stocsy['top_score']:.3f}`) | `r^2 > 0.90`, `#1 = bmse000036` | {fmt_status(bool(stocsy['passed']))} |"
+            f"| `STOCSY` (`Cloarec 2005`) + Public Domain `BMRB` library match | Driver `{stocsy['driver_ppm']:.3f} ppm` (`L-Lactate` `CH3` doublet) | Recovers `{stocsy['quartet_ppm']:.3f} ppm` `CH` quartet (`r = {stocsy['quartet_r']:.4f}`, `r^2 = {stocsy['quartet_r2']:.4f}`, `cov 3H:1H = {stocsy['stoich_ratio_3_to_1']:.2f}:1`), #1 `{stocsy['top_bmrb_id']}` (`score = {stocsy['top_score']:.3f}`) | `r^2 > 0.90`, `#1 = bmse000036` | {fmt_status(bool(stocsy['passed']))} |"
         )
 
     if cli_e2e is not None and cli_null is not None:

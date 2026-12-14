@@ -6,7 +6,7 @@ Thank you for contributing to **FERRIC**! Because this project is built strictly
 
 - **Permitted sources**:
   - Peer-reviewed scientific publications, supplementary tables, and public algorithm descriptions.
-  - Open public-domain scientific repositories: BMRB (<https://bmrb.io/>), wwPDB (<https://www.wwpdb.org/>), and the PDB Chemical Component Dictionary (CC0 1.0).
+  - Open archival scientific repositories: BMRB (<https://bmrb.io/>; Public Domain, free access, citation requested), wwPDB (<https://www.wwpdb.org/>; CC0 1.0), and the PDB Chemical Component Dictionary (CC0 1.0).
   - Open-source code under the permissive allowlist (`MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `ISC`, `Zlib`), credited in `THIRD_PARTY.md` and module headers.
 - **Strictly forbidden**:
   - Reading, copying, decompiling, or translating source code, residue libraries, parameter tables, or output templates from proprietary, academic-only, or GPL/AGPL NMR software (including CYANA, FLYA, ARTINA, NMRtist, Xplor-NIH, ARIA, CcpNmr, DEEP Picker, COMPASS, etc.).

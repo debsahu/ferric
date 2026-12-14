@@ -1539,7 +1539,7 @@ fn test_noncircular_gb1_3gb1_exp_noe_fold_rdc_refine_vs_1pga_xray() {
         xray_rdc_val.overall_q_work
     );
 
-    // 2. Predict non-homologous (phi, psi) torsion restraints from public CC0 solution-NMR BMRB 7280
+    // 2. Predict non-homologous (phi, psi) torsion restraints from Public Domain solution-NMR BMRB 7280
     //    chemical shifts under the 4-layer HomologFirewall (excluding all GB1 / CATH 3.10.20 beta-grasp
     //    templates, with `query_ca_coords: None` so ZERO 1PGA/3GB1 coordinates ever enter folding!).
     let shifts_gb1 = read_star_all_atoms(root.join("data/fixtures/gb1_bmr7280_shifts.str"), None)

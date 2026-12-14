@@ -2,7 +2,7 @@
 # PDB ID: 1E8L (193L)
 # Protein: Gallus gallus (Hen Egg-White) Lysozyme all-atom 1H/13C solution NMR assignment (129 aa; 3 Phe, 3 Tyr, 6 Trp, 1 His)
 # Reference: Grimshaw, Spencer, Buck, Dobson, Redfield & Schwalbe, J. Biomol. NMR 17, 83-84 (2000); Schwalbe et al., Protein Sci. 10, 677-688 (2001)
-# Source: BioMagResBank (https://api.bmrb.io/v2/entry/4562?format=rawnmrstar, public domain / CC0)
+# Source: BioMagResBank (https://api.bmrb.io/v2/entry/4562?format=rawnmrstar, Public Domain — free access, © UConn Health, citation requested)
 
 data_bmr4562_lysozyme_aromatic
 

@@ -3,7 +3,7 @@
 
 Provenance & Literature Citations:
 - Atomic coordinates: Worldwide Protein Data Bank (wwPDB / RCSB PDB, https://www.rcsb.org, CC0 1.0).
-- Experimental chemical shifts: BioMagResBank (BMRB, https://bmrb.io, CC0 1.0).
+- Experimental chemical shifts: BioMagResBank (BMRB, https://bmrb.io, Public Domain — free access, © UConn Health, citation requested).
 - Fold & family identifiers: CATH / PDBe SIFTS & UniProt open scientific metadata.
 - Random-coil reference shifts & nearest-neighbor Pro / oxidized-Cys corrections:
   Wishart, D. S., Bigam, C. G., Holm, A., Hodges, R. S. & Sykes, B. D. (1995).
@@ -42,7 +42,7 @@ EXPECTED_RESIDUE_COUNT = 13647
 EXPECTED_LINE_COUNT = 13781
 
 USER_AGENT = (
-    "nmr-assign-corpus-builder/0.1 (clean-room open-source NMR benchmark; CC0 wwPDB/BMRB)"
+    "nmr-assign-corpus-builder/0.1 (clean-room open-source NMR benchmark; wwPDB CC0 / BMRB Public Domain)"
 )
 
 CORPUS_HEADER_LINES = [
@@ -576,7 +576,7 @@ def load_cached_or_fetch_bmrb(
     rate_limit_sec: float,
     need_delay: bool,
 ) -> Tuple[str, bool]:
-    """Load a BMRB NMR-STAR v3 entry from `bmrb_dir` cache or fetch CC0 STAR from BMRB API."""
+    """Load a BMRB NMR-STAR v3 entry from `bmrb_dir` cache or fetch Public Domain STAR from BMRB API."""
     if bmrb_dir is not None:
         for cand_name in (
             f"bmr{bmrb_id}.str",
@@ -609,7 +609,7 @@ def build_corpus_from_public_archives(
     download_missing: bool = False,
     rate_limit_sec: float = 1.0,
 ) -> None:
-    """Rebuild `torsion_corpus.tsv` from local caches and/or public CC0 wwPDB + BMRB sources."""
+    """Rebuild `torsion_corpus.tsv` from local caches and/or public CC0 1.0 wwPDB + Public Domain BMRB sources."""
     inventory = parse_provenance_inventory(provenance_path)
     if len(inventory) != EXPECTED_CHAIN_COUNT:
         raise ValueError(
@@ -839,7 +839,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--build",
         action="store_true",
-        help="Fetch public CC0 wwPDB + BMRB entries listed in PROVENANCE.md and build torsion_corpus.tsv.",
+        help="Fetch public CC0 1.0 wwPDB + Public Domain BMRB entries listed in PROVENANCE.md and build torsion_corpus.tsv.",
     )
     parser.add_argument(
         "--provenance",

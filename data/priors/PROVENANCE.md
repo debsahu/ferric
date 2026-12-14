@@ -1,8 +1,8 @@
 # Empirical BMRB Chemical Shift Priors — Provenance
 
 ## Source & Licence
-- **Database**: BioMagResBank (BMRB, https://bmrb.io; Ulrich et al., *Nucleic Acids Res.* 2008, 36, D402–D408).
-- **Data licence**: Public domain / CC0 1.0.
+- **Database**: BioMagResBank (BMRB, https://bmrb.io; Ulrich et al., *Nucleic Acids Res.* 2008, 36, D402–D408; Hoch et al., *Nucleic Acids Res.* 2023, 51, D368–D376).
+- **Data licence**: Public Domain (free access; citation requested; hosted at UConn Health, `© UConn Health`, wwPDB core archive partner).
 - **Fallback reference** (used strictly when sample count `N < 5`, which occurs only for `PRO N` where `N = 0` in amide-detected triple-resonance entries): Wishart et al., *J. Biomol. NMR* 1995, 5, 67–81.
 
 ## Strict Train / Benchmark Disjointness

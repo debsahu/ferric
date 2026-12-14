@@ -70,7 +70,7 @@ use nmr_core::struct_shifts::StructureModel;
 use crate::contour_painter::SyncCrosshair;
 use crate::demo_preset::EMBEDDED_UBIQUITIN_1UBQ_PDB;
 
-/// Embedded experimental human ubiquitin backbone/side-chain shifts (BMRB 17769, CC0).
+/// Embedded experimental human ubiquitin backbone/side-chain shifts (BMRB 17769, Public Domain — free access, © UConn Health, citation requested).
 const EMBEDDED_BMR17769_UBIQUITIN_STR: &str =
     include_str!("../../../data/fixtures/bmr17769_ubiquitin_allatom.str");
 /// Embedded experimental ubiquitin RDCs (wwPDB restraint archive 1D3Z; Cornilescu, Marquardt,

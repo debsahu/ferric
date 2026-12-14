@@ -7603,7 +7603,7 @@ fn builtin_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: "predict_structure_shifts".to_string(),
-            description: "Predict 6-nucleus backbone (H, N, CA, CB, C', HA) and optional ILVMAT methyl chemical shifts from a sandboxed 3D structure (.cif/.pdb) using Haigh-Mallion ring currents, H-bonds, peptide anisotropy, and CC0-fitted Fourier torsion surfaces under the mandatory <=25% HomologFirewall (TM-score < 0.50).".to_string(),
+            description: "Predict 6-nucleus backbone (H, N, CA, CB, C', HA) and optional ILVMAT methyl chemical shifts from a sandboxed 3D structure (.cif/.pdb) using Haigh-Mallion ring currents, H-bonds, peptide anisotropy, and firewalled Fourier torsion surfaces under the mandatory <=25% HomologFirewall (TM-score < 0.50).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

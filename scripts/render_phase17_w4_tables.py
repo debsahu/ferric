@@ -676,7 +676,7 @@ def render_f17_section(results_dir: Path) -> str:
             f"Uniform `0.04 ppm` `Q^2 = {unif_opls['q2']:.6f}` (`perm_p = {unif_opls['permutation_p_value_q2']:.6f}`); shuffled-label null `Q^2 = {null_opls['q2']:.6f} < 0.10` (`perm_p = {null_opls['permutation_p_value_q2']:.4f} > 0.10`, `is_validated = {null_opls['is_validated']}`) |"
         ),
         "",
-        "| Salek et al. (2007) Non-Glucose Urinary Marker (Post-Hoc Diagnostic) | Literature `ppm` | Matched `AIB` Bucket | `VIP` Rank (`VIP`) | `p(corr)` / `BH-FDR q` | Built-In CC0 `BMRB` Annotation |",
+        "| Salek et al. (2007) Non-Glucose Urinary Marker (Post-Hoc Diagnostic) | Literature `ppm` | Matched `AIB` Bucket | `VIP` Rank (`VIP`) | `p(corr)` / `BH-FDR q` | Built-In Public Domain `BMRB` Annotation |",
         "| :--- | ---: | :--- | :--- | :--- | :--- |",
         *marker_rows,
     ]

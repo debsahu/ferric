@@ -2,7 +2,7 @@
 
 ## Source & Licence
 - **Database**: Biological Magnetic Resonance Data Bank (BMRB, https://bmrb.io; Hoch et al., *Nucleic Acids Res.* **2023**, 51, D368–D376; Ulrich et al., *Nucleic Acids Res.* **2008**, 36, D402–D408).
-- **Data licence**: Public domain / CC0 1.0 (except `ubiquitin_local`, local 500 MHz Bruker `pdata`/FID acquisition).
+- **Data licence**: Public Domain (free access; citation requested; hosted at UConn Health, `© UConn Health`, wwPDB core archive partner) (except `ubiquitin_local`, local 500 MHz Bruker `pdata`/FID acquisition).
 - **Raw FID storage**: Time-domain archives are fetched reproducibly via `nmrassign fetch-bmrb --id <bmrb_id> --dest <entry_dir>` into git-ignored local storage (`data/real_bmrb/<bmrb_id>` or `NMR_REAL_DATA_DIR`) with per-file FIPS PUB 180-4 SHA-256 verification; multi-megabyte raw FIDs are never committed to git.
 
 ## Frozen Manifest Pre-Registration Digest (`Q1`)

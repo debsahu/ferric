@@ -5,12 +5,13 @@
 //! # Clean-Room Scientific & Open-Data Provenance
 //! Original clean-room implementation built strictly from open scientific archives and
 //! peer-reviewed NMR metabolomics literature:
-//! - **BMRB (Biological Magnetic Resonance Data Bank, `BMRB-BMSE`; free access, © UConn Health,
-//!   acknowledgement requested)**:
+//! - **BMRB (Biological Magnetic Resonance Data Bank, `BMRB-BMSE`; Public Domain — free access,
+//!   © UConn Health, citation requested)**:
 //!   Ulrich, E. L., Akutsu, H., Doreleijers, J. F., Harano, Y., Ioannidis, Y. E., Lin, J.,
 //!   Livny, M., Mading, S., Maziuk, D., Miller, Z., Nakatani, E., Schulte, C. F., Tolmie, D. E.,
 //!   Kent Wenger, R., Yao, H. & Markley, J. L., "BioMagResBank," *Nucleic Acids Res.* **2008**,
-//!   36(Database issue), D402–D408 (`10.1093/nar/gkm957`); <https://bmrb.io/metabolomics/>.
+//!   36(Database issue), D402–D408 (`10.1093/nar/gkm957`); Hoch, J. C. et al., *Nucleic Acids Res.*
+//!   **2023**, 51(D1), D368–D376 (`10.1093/nar/gkac1050`); <https://bmrb.io/metabolomics/>.
 //!   Every entry in `OFFLINE_BMRB_METABOLITES` was verified directly against the live
 //!   `https://api.bmrb.io/v2/entry/<bmse_id>` REST API (accession ID, `Chem_comp.Name`,
 //!   `Formula`, `Chem_comp_SMILES`, `Sample_conditions` pH, and `Assigned_chem_shift` /
@@ -19,11 +20,12 @@
 //!   Wishart, D. S., Sayeeda, Z., Budinski, Z., Guo, A., Lee, B. L., Berjanskii, M., Rout, M.,
 //!   Peters, H., Dizon, R., Mah, R., Torres-Calzada, C., Hiebert-Giesbrecht, M., Varshavi, D.,
 //!   Varshavi, D., Oler, E., Allen, D., Cao, X., Gautam, V., Maras, A., Poynton, E. F.,
-//!   Tavangar, P., Yang, V., van Santen, J. A., Linington, R. G. & Hu, X., "NP-MRD: the Natural
-//!   Products Magnetic Resonance Database," *Nucleic Acids Res.* **2022**, 50(D1), D665–D677
-//!   (`10.1093/nar/gkab1052`); <https://np-mrd.org/>. NP-MRD does not expose an unauthenticated
-//!   JSON shift-search API, so FERRIC provides the direct web search URL (`https://np-mrd.org/`)
-//!   instead of calling a nonexistent endpoint.
+//!   Tavangar, P., Yang, V., van Santen, J. A., Ghosh, R., Sarma, S., Knutson, E., Sullivan, V.,
+//!   Jystad, A. M., Renslow, R., Sumner, L. W., Linington, R. G. & Cort, J. R., "NP-MRD: the
+//!   Natural Products Magnetic Resonance Database," *Nucleic Acids Res.* **2022**, 50(D1),
+//!   D665–D677 (`10.1093/nar/gkab1052`); <https://np-mrd.org/>. NP-MRD does not expose an
+//!   unauthenticated JSON shift-search API, so FERRIC provides the direct web search URL
+//!   (`https://np-mrd.org/`) instead of calling a nonexistent endpoint.
 //! - **STOCSY (Statistical Total Correlation Spectroscopy)**:
 //!   Cloarec, O., Dumas, M.-E., Craig, A., Barton, R. H., Trygg, J., Hudson, J., Blancher, C.,
 //!   Gauguier, D., Lindon, J. C., Holmes, E. & Nicholson, J. K., *Anal. Chem.* **2005**, 77(5),
@@ -193,7 +195,7 @@ pub struct MetaboliteShift13C {
 /// Provenance database source for a metabolite entry or search candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MetaboliteSource {
-    /// Built-in offline `BMRB-BMSE` compact index (free access, © UConn Health, acknowledgement requested).
+    /// Built-in offline `BMRB-BMSE` compact index (Public Domain — free access, © UConn Health, citation requested).
     BmrbBmseOffline,
     /// Opt-in live desktop query against `BMRB v2` REST API (`https://api.bmrb.io/v2/...`).
     BmrbOnline,
@@ -407,7 +409,7 @@ pub fn validate_metabolite_online_url(url: &str) -> Result<OnlineHost, String> {
 // ============================================================================
 // Static Offline BMRB-BMSE Compact Metabolite Index (57 Live-Verified Entries)
 // Every entry verified against https://api.bmrb.io/v2/entry/<bmse_id>
-// (free access, © UConn Health, acknowledgement requested).
+// (Public Domain — free access, © UConn Health, citation requested).
 // ============================================================================
 
 struct StaticPeak1H {

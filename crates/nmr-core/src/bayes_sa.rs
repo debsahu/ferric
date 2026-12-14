@@ -3,7 +3,7 @@
 //!
 //! # Provenance (100% Clean-Room)
 //! Derived strictly from peer-reviewed statistical mechanics and biomolecular NMR publications,
-//! using our CC0 empirical BMRB prior corpus (`data/priors/bmrb_priors.json`):
+//! using our Public Domain empirical BMRB prior corpus (`data/priors/bmrb_priors.json`):
 //! 1. **Bishop, K. P., Torres-Montalvo, G., Kotaru, S., Mimun, L. C. & Wand, A. J.** (2023).
 //!    "Robust automated backbone triple resonance NMR assignments of proteins using
 //!    Bayesian-based simulated annealing." *Nature Communications* **14**, 1556.

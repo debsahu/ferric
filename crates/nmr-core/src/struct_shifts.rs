@@ -4,8 +4,9 @@
 //!
 //! # Provenance & Clean-Room Statement
 //! Original clean-room implementation derived strictly from peer-reviewed biomolecular NMR
-//! physics and fitted exclusively on-the-fly (`< 15 ms`) to FERRIC's public-domain (`CC0 1.0`)
-//! `data/torsion_db/torsion_corpus.tsv` (`129` chains, `13,647` residues) behind the mandatory
+//! physics and fitted exclusively on-the-fly (`< 15 ms`) to FERRIC's composite public-data
+//! `data/torsion_db/torsion_corpus.tsv` (`129` chains, `13,647` residues; `wwPDB` `CC0 1.0`,
+//! `BMRB` `Public Domain`, `UniProt`/`CATH` `CC-BY-4.0`) behind the mandatory
 //! 4-layer `HomologFirewall` (`max_seq_identity <= 0.25`, `TM-score < 0.50`), with zero external
 //! parameter tables, neural weights, or restricted software artifacts:
 //! - Shen, Y. & Bax, A. (*J. Biomol. NMR* **2010**, 48, 13-22) -- additive decomposition of
@@ -377,7 +378,7 @@ pub struct ResidueAtomShiftBreakdown {
     pub struct_ppm: f64,
     /// Sequence-, pH-, and temperature-corrected `ncIDP` random-coil shift `delta^{RC}_{i,a}` (ppm).
     pub rc_ppm: f64,
-    /// CC0-firewalled Fourier torsion & local secondary-structure term `Delta_delta^{tor}_{i,a}` (ppm).
+    /// Firewalled Fourier torsion & local secondary-structure term `Delta_delta^{tor}_{i,a}` (ppm).
     pub delta_torsion_ppm: f64,
     /// Wagner-Pardi-Bax direct hydrogen-bond shift `Delta_delta^{HB}_{i,a}` (ppm).
     pub delta_hbond_ppm: f64,
@@ -2930,7 +2931,7 @@ impl PeptideDipoleAccess for PeptideDipole {
 }
 
 // ============================================================================
-// 5. CC0-Firewalled Trigonometric Fourier Hypersurfaces (`K = 3`, `49` + Neighbor/Chi1/SS Terms)
+// 5. Firewalled Trigonometric Fourier Hypersurfaces (`K = 3`, `49` + Neighbor/Chi1/SS Terms)
 // ============================================================================
 
 /// Feature dimension `D_FEAT` for Fourier torsion hypersurfaces:

@@ -37,7 +37,7 @@ Every `ferric` subcommand (the deprecated `v0.14.x` `nmrassign` compatibility al
 | **Dynamics & Exchange** | `relax` / `modelfree` / `cest` / `cpmg` / `exchange-state` / `csp` | Batched GPU $R_1$/$R_2$/hetNOE, Lipari–Szabo `M1`–`M5` $S^2$, Bloch–McConnell `CEST`, Baldwin `CPMG`, Bayesian `BIC` excited-state classifier, and tight-binding `CSP` $K_d$ |
 | **1D, DOSY & Chemometrics** | `nmr1d` / `dosy` / `metabolomics` / `chem` | Analytical 1D (`process`/`multiplet`/`qnmr`), pseudo-2D `DOSY` (`fit`/`ilt`/`mw`), untargeted 1D `metabolomics` (`bin`/`pca`/`oplsda`/`stocsy`), and `Octet` 2D structure + `GNN`/`HOSE` shift prediction |
 | **Services & AI** | `serve` / `mcp` / `mcp-config` | Self-hosted loopback REST job dashboard (`serve`) and sandboxed JSON-RPC 2.0 `MCP` server & client config generator |
-| **Benchmarks & Data** | `fetch-bmrb` / `priors` / `simulate` / `score` / `benchmark` / `benchmark-suite` / `real-benchmark` / `e2e-benchmark` | Rate-limited CC0 BMRB archive downloader, prior builder, volumetric physics simulator, permutation-invariant scorer, and CI benchmark suites |
+| **Benchmarks & Data** | `fetch-bmrb` / `priors` / `simulate` / `score` / `benchmark` / `benchmark-suite` / `real-benchmark` / `e2e-benchmark` | Rate-limited Public Domain BMRB archive downloader, prior builder, volumetric physics simulator, permutation-invariant scorer, and CI benchmark suites |
 
 ### Core Subcommand Syntax & Examples
 
@@ -249,7 +249,7 @@ ferric mcp --transport http --bind 127.0.0.1:0 --root ./project_dir --mode read-
 NMR_MCP_BEARER_TOKEN="<32+-char-session-token>" ferric mcp-config --client antigravity --bridge-port 54912 --mode read-only
 ferric mcp-config --client antigravity --root ./project_dir --mode read-only
 
-# Rate-limited (<= 1 req/s) CC0 BMRB downloader writing SHA-256 PROVENANCE.md
+# Rate-limited (<= 1 req/s) Public Domain BMRB downloader writing SHA-256 PROVENANCE.md
 ferric fetch-bmrb --id 17769 --dest ./data/private/bmrb/17769
 
 # Recompute amino-acid chemical shift priors JSON & run realistic Bruker 3D physics simulation

@@ -1,11 +1,11 @@
 # Torsion Fragment Corpus Provenance (`data/torsion_db/`)
 
-## Licence & Clean-Room Statement (`CC0 1.0` Coordinates/Shifts + `CC-BY-4.0` Classification Metadata)
+## Licence & Clean-Room Statement (`CC0 1.0` Coordinates + `Public Domain` BMRB Shifts + `CC-BY-4.0` Classification Metadata)
 
 - **Composite Data Licence (`21.W1:P2-4`)**:
   - **wwPDB / RCSB PDB Atomic Coordinates & Dihedrals** (<https://www.wwpdb.org/>): **CC0 1.0 Universal** Public Domain Dedication (`.licenses/pdb_database_LICENSE.txt`).
-  - **Biological Magnetic Resonance Data Bank (BMRB) Chemical Shifts** (<https://bmrb.io/>): **Open Public-Domain Archival Data** (NIH/NIGMS-funded public scientific archive at UConn Health / UW–Madison; factual experimental NMR-STAR v3 chemical-shift tables are distributed openly without copyright restriction).
-  - **UniProtKB, CATH & PDBe SIFTS Classification Metadata**: **Creative Commons Attribution 4.0 International (`CC-BY-4.0`)** — covering `uniprot_id` (The UniProt Consortium, *Nucleic Acids Res.* **2023**, 51, D523–D531; <https://www.uniprot.org/>) and CATH homologous superfamily (`family_id`, `C.A.T.H`) / topology fold (`topology_id`, `C.A.T`) identifiers mapped via PDBe SIFTS (Sillitoe, I. et al., *Nucleic Acids Res.* **2021**, 49, D266–D273, <https://www.cathdb.info/>; Dana, J. M. et al., *Nucleic Acids Res.* **2019**, 47, D482–D489, <https://www.ebi.ac.uk/pdbe/docs/sifts/>). Accordingly, `torsion_corpus.tsv` and `benchmark_refs.tsv` are composite `CC0 1.0` + `CC-BY-4.0` scientific datasets (not pure `CC0` as a whole; note that the `# Provenance:` comment header in `torsion_corpus.tsv` is frozen to preserve the byte-pinned SHA-256 `e34d3001...` verified by `scripts/build_torsion_corpus.py --verify`).
+  - **Biological Magnetic Resonance Data Bank (BMRB) Chemical Shifts** (<https://bmrb.io/>): **Public Domain (free access; citation requested)** (NIH/NIGMS-funded public scientific archive hosted at UConn Health, `© UConn Health`, wwPDB core archive partner; please cite Ulrich et al., *Nucleic Acids Res.* **2008**, 36, D402–D408 / Hoch et al., *Nucleic Acids Res.* **2023**, 51, D368–D376).
+  - **UniProtKB, CATH & PDBe SIFTS Classification Metadata**: **Creative Commons Attribution 4.0 International (`CC-BY-4.0`)** — covering `uniprot_id` (The UniProt Consortium, *Nucleic Acids Res.* **2023**, 51, D523–D531; <https://www.uniprot.org/>) and CATH homologous superfamily (`family_id`, `C.A.T.H`) / topology fold (`topology_id`, `C.A.T`) identifiers mapped via PDBe SIFTS (Sillitoe, I. et al., *Nucleic Acids Res.* **2021**, 49, D266–D273, <https://www.cathdb.info/>; Dana, J. M. et al., *Nucleic Acids Res.* **2019**, 47, D482–D489, <https://www.ebi.ac.uk/pdbe/docs/sifts/>). Accordingly, `torsion_corpus.tsv` and `benchmark_refs.tsv` are composite `CC0 1.0` (wwPDB) + `Public Domain` (BMRB) + `CC-BY-4.0` (UniProt/CATH/SIFTS) scientific datasets (not pure `CC0` as a whole; note that the `# Provenance:` comment header in `torsion_corpus.tsv` is frozen to preserve the byte-pinned SHA-256 `e34d3001...` verified by `scripts/build_torsion_corpus.py --verify`).
 - **Methodological Citations**:
   - Shen, Y., Vernon, R., Baker, D. & Bax, A. (2008). *Proc. Natl. Acad. Sci. U.S.A.* 105(12), 4685-4690.
   - Shen, Y. & Bax, A. (2013). *J. Biomol. NMR* 56(3), 227-241.
@@ -33,7 +33,7 @@
 
 ## Reproducible Extraction & Verification Protocol (`scripts/build_torsion_corpus.py`)
 
-`data/torsion_db/torsion_corpus.tsv` is generated and verified strictly from public CC0 `wwPDB` coordinate files (`https://files.rcsb.org/download/<pdb_id>.pdb.gz`) and public CC0 `BMRB` NMR-STAR v3 files (`https://api.bmrb.io/v2/entry/<bmrb_id>?format=rawnmrstar`) via the Python 3 standard-library script `scripts/build_torsion_corpus.py` (zero third-party Python packages; zero external structural-biology binaries):
+`data/torsion_db/torsion_corpus.tsv` is generated and verified strictly from public `CC0 1.0` `wwPDB` coordinate files (`https://files.rcsb.org/download/<pdb_id>.pdb.gz`) and `Public Domain` `BMRB` NMR-STAR v3 files (`https://api.bmrb.io/v2/entry/<bmrb_id>?format=rawnmrstar`) via the Python 3 standard-library script `scripts/build_torsion_corpus.py` (zero third-party Python packages; zero external structural-biology binaries):
 
 1. **Coordinate Selection & IUPAC Dihedrals**:
    - Reads **Model 1** only (stops at the first `ENDMDL` record for multi-conformer NMR ensembles), `ATOM  ` records on `chain_id`, `altLoc in (' ', 'A')` (retaining the first conformer atom encountered), `iCode == ' '`, and standard 20 amino-acid residues with complete backbone `(N, CA, C)` coordinates.
@@ -54,7 +54,7 @@
      --spot-check-star data/benchmark/bmr5387.str \
      --chain 1UBQ_A
 
-   # Rebuild all 129 chains from local caches and/or public CC0 wwPDB + BMRB archives:
+   # Rebuild all 129 chains from local caches and/or public CC0 1.0 wwPDB + Public Domain BMRB archives:
    python3 scripts/build_torsion_corpus.py \
      --build --provenance data/torsion_db/PROVENANCE.md \
      --pdb-dir /path/to/wwpdb_cache --bmrb-dir /path/to/bmrb_cache \

@@ -417,7 +417,7 @@ FERRIC builds exclusively on peer-reviewed methodology, public-domain and attrib
 
 | Resource / Archive | License | Scope & Role in FERRIC | Official URL |
 | :--- | :--- | :--- | :--- |
-| **BioMagResBank (`BMRB` & `BMRB-BMSE`)** | `CC0 1.0` Public Domain | Empirical backbone/sidechain chemical-shift priors (`data/priors/`), raw-FID protein benchmark cohorts (`data/benchmark/`), and small-molecule metabolomics spectral standards (`bmse*`) | <https://bmrb.io/> |
+| **BioMagResBank (`BMRB` & `BMRB-BMSE`)** | `Public Domain` *(free access; citation requested)* | Empirical backbone/sidechain chemical-shift priors (`data/priors/`), raw-FID protein benchmark cohorts (`data/benchmark/`), and small-molecule metabolomics spectral standards (`bmse*`) | <https://bmrb.io/> |
 | **RCSB PDB / Worldwide Protein Data Bank (`wwPDB` & `CCD`)** | `CC0 1.0` Public Domain | Reference 3D macromolecular coordinates (`1UBQ`, `1D3Z`, `data/torsion_db/`) and standard 20-amino-acid covalent monomer topologies (`CCD`) | <https://www.rcsb.org/> · <https://www.wwpdb.org/> |
 | **AlphaFold Protein Structure Database (`AFDB`)** | `CC-BY-4.0` | Precomputed protein structure models (`mmCIF` `_ma_qa_metric_local` `pLDDT` and `PAE` `JSON`) fetched opt-in with SHA-256 provenance logging | <https://alphafold.ebi.ac.uk/> |
 | **Natural Products Magnetic Resonance Database (`NP-MRD`)** | `CC-BY-NC-4.0` | Public small-molecule and natural-product 1D/2D NMR reference archive and open chemical-shift standards | <https://np-mrd.org/> |

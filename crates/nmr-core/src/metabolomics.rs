@@ -2,10 +2,10 @@
 //! Binning, Probabilistic Quotient Normalization (`PQN`), deterministic PCA / NIPALS `PLS-DA` /
 //! `OPLS-DA` chemometrics with stratified cross-validation & permutation safeguards, `S-plot` /
 //! `VIP` / Benjamini–Hochberg `FDR` Volcano biomarker discovery, and Statistical Total Correlation
-//! Spectroscopy (`STOCSY`) coupled to a public-domain CC0 `BMRB` biofluid metabolite library.
+//! Spectroscopy (`STOCSY`) coupled to a Public Domain `BMRB` biofluid metabolite library.
 //!
 //! Provenance: Original clean-room implementation of `docs/specs/20-metabolomics-chemometrics.md`
-//! (`T14.5`) derived strictly from peer-reviewed literature and CC0 `BMRB` reference data (zero
+//! (`T14.5`) derived strictly from peer-reviewed literature and Public Domain `BMRB` reference data (zero
 //! external source code, proprietary libraries, or copyleft packages consulted):
 //! 1. Interval Fast Fourier cross-correlation local peak alignment:
 //!    Savorani, F., Tomasi, G. & Engelsen, S. B., *J. Magn. Reson.* **2010**, 202, 190–202.
@@ -35,11 +35,13 @@
 //!    Gottfries, J., Moritz, T. & Trygg, J., *Anal. Chem.* **2008**, 80, 115–122;
 //!    Welch, B. L., *Biometrika* **1947**, 34, 28–35;
 //!    Benjamini, Y. & Hochberg, Y., *J. R. Stat. Soc. B* **1995**, 57, 289–300.
-//! 6. Statistical Total Correlation Spectroscopy (`STOCSY`) & CC0 `BMRB` biofluid library:
+//! 6. Statistical Total Correlation Spectroscopy (`STOCSY`) & Public Domain `BMRB` biofluid library:
 //!    Cloarec, O., Dumas, M.-E., Craig, A., Barton, R. H., Trygg, J., Hudson, J., Blancher, C.,
 //!    Gauguier, D., Lindon, J. C., Holmes, E. & Nicholson, J. K.,
 //!    *Anal. Chem.* **2005**, 77, 1282–1289;
-//!    Ulrich, E. L. et al., *Nucleic Acids Res.* **2008**, 36, D402–D408 (`BMRB` CC0 archive).
+//!    Ulrich, E. L. et al., *Nucleic Acids Res.* **2008**, 36, D402–D408; Hoch, J. C. et al.,
+//!    *Nucleic Acids Res.* **2023**, 51(D1), D368–D376 (`BMRB` Public Domain archive — free access,
+//!    © UConn Health, citation requested).
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -642,7 +644,7 @@ pub struct ReferenceMultiplet1H {
     pub shift_tol_ppm: f64,
 }
 
-/// Public-domain CC0 `BMRB` human biofluid metabolite spin-system entry.
+/// Public Domain `BMRB` human biofluid metabolite spin-system entry (free access, © UConn Health, citation requested).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ReferenceMetaboliteEntry {
     /// Common biochemical name (e.g., `"L-Lactate"`).
@@ -710,7 +712,7 @@ pub struct MetabolomicsStudyResult {
 }
 
 // ============================================================================
-// 2. Built-In CC0 / BMRB Human Biofluid Metabolite Reference Library (28 Entries)
+// 2. Built-In Public Domain `BMRB` Human Biofluid Metabolite Reference Library (28 Entries)
 // ============================================================================
 
 const MULT_LACTATE: &[ReferenceMultiplet1H] = &[
@@ -1600,7 +1602,7 @@ const BMRB_BIOFLUID_LIBRARY: &[ReferenceMetaboliteEntry] = &[
     },
 ];
 
-/// Return the built-in CC0 `BMRB` human biofluid ${}^{1}\text{H}$ metabolite reference library (`28` entries).
+/// Return the built-in Public Domain `BMRB` human biofluid ${}^{1}\text{H}$ metabolite reference library (`28` entries).
 pub fn bmrb_biofluid_metabolite_library() -> &'static [ReferenceMetaboliteEntry] {
     BMRB_BIOFLUID_LIBRARY
 }
@@ -4586,7 +4588,7 @@ pub fn fit_opls_da_with_options(
 // ============================================================================
 
 /// Match a `STOCSY` driver profile (`driver_ppm`, bucket covariances & correlations) against the
-/// built-in CC0 `BMRB` human biofluid metabolite library (`bmrb_biofluid_metabolite_library()`).
+/// built-in Public Domain `BMRB` human biofluid metabolite library (`bmrb_biofluid_metabolite_library()`).
 pub fn match_stocsy_to_bmrb_library(
     driver_bucket_idx: usize,
     buckets: &[SpectralBucket],

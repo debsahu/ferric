@@ -1,5 +1,5 @@
 # Experimental solution-NMR backbone chemical shifts for Streptococcal Protein G B1 domain (GB1, 56 aa)
-# Source: Public CC0 1.0 Universal (BMRB Entry 7280, https://bmrb.io/ftp/pub/bmrb/entry_directories/bmr7280/bmr7280_3.str)
+# Source: BMRB Public Domain — free access, © UConn Health, citation requested (BMRB Entry 7280, https://bmrb.io/ftp/pub/bmrb/entry_directories/bmr7280/bmr7280_3.str)
 # Citation: Wilton, D. J., Tunnicliffe, R. B., Kamatari, Y. O., Akasaka, K. & Williamson, M. P. (2008). J. Mol. Biol. 376, 1348-1361.
 # Numbering aligned to canonical 56-residue wild-type GB1 / wwPDB 1PGA & 3GB1 (omitting N-terminal A-M-D cloning overhang at res 2).
 data_7280

@@ -2,7 +2,7 @@
 # PDB ID: 1D3Z
 # Protein: Human Ubiquitin complete 1H/13C/15N solution NMR assignment (76 aa)
 # Reference: Cornilescu, Marquardt, Ottiger & Bax, J. Am. Chem. Soc. 120, 6836-6837 (1998)
-# Source: BioMagResBank (https://api.bmrb.io/v2/entry/17769?format=rawnmrstar, public domain / CC0)
+# Source: BioMagResBank (https://api.bmrb.io/v2/entry/17769?format=rawnmrstar, Public Domain — free access, © UConn Health, citation requested)
 
 data_bmr17769_ubiquitin_allatom
 

@@ -4,7 +4,7 @@ Status: implemented in `crates/nmr-core/src/bayes_sa.rs`, `crates/nmr-gpu/src/ba
 
 ## 1. Provenance and Clean-Room Scope
 
-Every mathematical equation, probability model, Markov proposal, and GPU compute kernel in this solver is derived 100% clean-room from peer-reviewed statistical mechanics and biomolecular NMR publications together with our CC0 empirical BMRB prior corpus (`data/priors/bmrb_priors.json`):
+Every mathematical equation, probability model, Markov proposal, and GPU compute kernel in this solver is derived 100% clean-room from peer-reviewed statistical mechanics and biomolecular NMR publications together with our Public Domain empirical BMRB prior corpus (`data/priors/bmrb_priors.json`):
 
 1. **Bishop, K. P., Torres-Montalvo, G., Kotaru, S., Mimun, L. C. & Wand, A. J.** (2023). "Robust automated backbone triple resonance NMR assignments of proteins using Bayesian-based simulated annealing." *Nature Communications* **14**, 1556. DOI: `10.1038/s41467-023-37219-z` — joint $(i, i-1)$ amino-acid $\times$ secondary-structure Bayesian shift likelihoods, sequential overlap log-Bayes factors normalized against background shift coincidence density, null/dummy spin-system chemical potentials, and specific-heat ($C_v(T)$) adaptive simulated annealing across the cooperative assignment phase transition.
 2. **Kirkpatrick, S., Gelatt, C. D. & Vecchi, M. P.** (1983). "Optimization by Simulated Annealing." *Science* **220**(4598), 671–680 — Metropolis–Hastings Boltzmann sampling, thermal energy variance, and specific-heat phase-transition diagnostics.
@@ -42,7 +42,7 @@ where $E_{\text{unary}}(s, k) = E_{\text{type}}(s, k) + E_{\text{weak}}(s) + \mu
 
 ### 3.1 Reference Offset Registration & Conformer Shift Priors
 
-When `cfg.auto_reference` is enabled, `estimate_reference_offsets_detailed(systems, sequence, priors)` estimates global chemical-shift referencing offsets $(\Delta\delta_{\text{CA}}, \Delta\delta_{\text{CB}}, \Delta\delta_{\text{C'}}, \Delta\delta_{\text{N}}, \Delta\delta_{\text{H}})$ and shifts the CC0 `Priors` table via `priors.with_offsets(applied_offsets)`.
+When `cfg.auto_reference` is enabled, `estimate_reference_offsets_detailed(systems, sequence, priors)` estimates global chemical-shift referencing offsets $(\Delta\delta_{\text{CA}}, \Delta\delta_{\text{CB}}, \Delta\delta_{\text{C'}}, \Delta\delta_{\text{N}}, \Delta\delta_{\text{H}})$ and shifts the Public Domain BMRB `Priors` table via `priors.with_offsets(applied_offsets)`.
 
 Because empirical BMRB distributions represent marginal mixtures across secondary structures, each amino acid $r \in \{0, \dots, 19\}$ and backbone conformation class $c \in \{\alpha\text{-helix}, \beta\text{-strand}, \text{coil}\}$ is parameterized by biophysical secondary-shift displacements $\Delta\mu_{r, c, a}$ (preserving the empirical BMRB mean across amino-acid-specific propensities $P(c \mid r)$ and decomposing total BMRB variance into conformer-mean dispersion plus intra-class thermal variance), augmented at sequence position $k$ by primary-sequence covalent neighbor corrections `delta_covalent(sequence, k)`. Adjacent backbone conformations $(c_k, c_{k-1})$ follow a cooperative first-order Markov persistence transition $P(c_k \mid c_{k-1})$ (`PRO` forced to coil/turn).
 

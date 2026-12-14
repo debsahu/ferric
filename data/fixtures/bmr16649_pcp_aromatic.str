@@ -2,7 +2,7 @@
 # PDB ID: 2KRU
 # Protein: Chlorobium tepidum protochlorophyllide reductase subunit B PCP_red domain (NESG Target CtR69A; 3 Phe, 1 Tyr, 1 Trp, His52 + tag)
 # Reference: Northeast Structural Genomics Consortium (NESG Target CtR69A, PDB 2KRU / BMRB 16649, 2010)
-# Source: BioMagResBank (https://api.bmrb.io/v2/entry/16649?format=rawnmrstar, public domain / CC0)
+# Source: BioMagResBank (https://api.bmrb.io/v2/entry/16649?format=rawnmrstar, Public Domain — free access, © UConn Health, citation requested)
 
 data_bmr16649_pcp_aromatic
 

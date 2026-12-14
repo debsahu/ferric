@@ -1940,7 +1940,7 @@ fn build_real_bmrb_aromatic_peaks_with_drift_dropout_and_noise(
 fn test_p0_2_non_circular_real_bmrb_aromatic_benchmark_cb_drift_dropout_and_noise() {
     // Non-circular real-data BMRB aromatic benchmark (P0-2):
     // - NEVER calls `synthesize_aromatic_reference`!
-    // - Uses real deposited BMRB shifts from public CC0 all-atom entries:
+    // - Uses real deposited BMRB shifts from Public Domain all-atom entries:
     //   1. BMRB 17769 (PDB 1D3Z, human ubiquitin, 76 aa: Phe4, Phe45, Tyr59, His68)
     //   2. BMRB 4562  (PDB 1E8L, hen lysozyme, 129 aa: 3 Phe, 3 Tyr, 6 Trp, 1 His; ring-current Trp28 HZ3 = 6.32 ppm)
     //   3. BMRB 16649 (PDB 2KRU, C. tepidum CtR69A, 63 aa: Trp6 HE1=12.08/NE1=137.53, 3 Phe, Tyr32, Zn(II)-His52 ND1=200.88/NE2=178.27)

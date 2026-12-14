@@ -586,7 +586,7 @@ pub struct TorsionDb {
 static DEFAULT_TORSION_DB: OnceLock<TorsionDb> = OnceLock::new();
 
 impl TorsionDb {
-    /// Return a shared reference to the embedded CC0 `data/torsion_db/torsion_corpus.tsv` database.
+    /// Return a shared reference to the embedded `data/torsion_db/torsion_corpus.tsv` database.
     pub fn embedded() -> &'static TorsionDb {
         DEFAULT_TORSION_DB.get_or_init(|| {
             Self::from_tsv_str(EMBEDDED_TORSION_CORPUS_TSV)

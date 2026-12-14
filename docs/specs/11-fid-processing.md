@@ -229,7 +229,7 @@ Direct `${}^{1}\text{H}$ (`dim 0`) is processed first (steps 1–9 below). When 
 ### 5.1 Fetcher (`ferric fetch-bmrb`)
 - `ferric fetch-bmrb --id <bmrb_id> --dest data/private/bmrb/<id>/`:
   - Queries BMRB REST/HTTP (`https://api.bmrb.io/v2/entry/<id>` and `https://bmrb.io/ftp/pub/bmrb/entry_directories/bmr<id>/` `bmr<id>_3.str` + `timedomain_data/`, with legacy `/biomolecules/` and `/timedomain/` fallbacks), enforcing `User-Agent: nmrassign-fetch` and $\le 1\text{ request/s}$ rate limiting.
-  - Downloads the NMR-STAR entry (`bmr<id>_3.str`) and time-domain archive(s), extracts archives safely (preventing path traversal), and writes `PROVENANCE.md` with source URLs, CC0/BMRB public-domain license notice, UTC download timestamp, byte sizes, and SHA-256 digests of every downloaded file.
+  - Downloads the NMR-STAR entry (`bmr<id>_3.str`) and time-domain archive(s), extracts archives safely (preventing path traversal), and writes `PROVENANCE.md` with source URLs, BMRB Public Domain notice (`free access; citation requested`, `© UConn Health`), UTC download timestamp, byte sizes, and SHA-256 digests of every downloaded file.
 
 ### 5.2 Frozen Manifest (`data/benchmark/real_manifest.tsv`)
 Columns: `bmrb_id`, `protein`, `residues`, `field_mhz`, `vendor`, `experiments`, `split`.
