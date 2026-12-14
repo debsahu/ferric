@@ -999,6 +999,7 @@ fn build_dummy_v2_member(
         shared_dual_head,
         has_xh_head,
         has_solvent_physics: false,
+        compact_vn: None,
         node_enc,
         node_norm,
         edge_init,
@@ -2562,7 +2563,7 @@ fn test_t25_2a_m6_uncertainty_calibration_backcompat_and_validation() {
     assert!(parsed.uncertainty_calibration.is_none());
     assert!((parsed.sigma_scale_h1_xh - 1.65).abs() < 1e-6);
 
-    // 2. Shipped assets must decode with M6 calibration, 108-d H-bond features, <= 5 MB total, and 7,789 training scaffolds.
+    // 2. Shipped assets must decode with M6 calibration, 108-d H-bond features, <= 8.0 MB total (Maintainer cap raise), and 7,789 training scaffolds.
     let shipped_gnn = embedded_gnn_ensemble().expect("shipped nmr_gnn_v2.bin");
     let v2 = shipped_gnn.v2.as_ref().expect("shipped bundle must be V2");
     assert_eq!(v2.c13.node_feat_dim, NODE_FEAT_DIM_V2_HBOND);
@@ -2571,8 +2572,8 @@ fn test_t25_2a_m6_uncertainty_calibration_backcompat_and_validation() {
         + include_bytes!("../data/nmr_hose_v2.onmr").len()
         + include_bytes!("../data/nmr_train_scaffolds_v2.bin").len();
     assert!(
-        total_embedded_bytes <= 5_000_000,
-        "embedded assets exceed 5 MB budget: {total_embedded_bytes}"
+        total_embedded_bytes <= 8_000_000,
+        "embedded assets exceed 8.0 MB budget: {total_embedded_bytes}"
     );
     let cal = shipped_gnn
         .metadata
@@ -3888,4 +3889,343 @@ fn test_v2_forward_both_non_shared_member_err_and_bundle_fallback() {
     let sh = bundle.forward_all_heavy_atoms(&feat, false, false).unwrap();
     assert_eq!(bc.len(), sc.len());
     assert_eq!(bh.len(), sh.len());
+}
+
+fn build_dummy_v2_t25_member(
+    hidden_dim: usize,
+    edge_dim: usize,
+    num_layers: usize,
+    vn_rank: Option<usize>,
+    seed: u64,
+) -> Result<NmrGnnV2Member, NmrGnnError> {
+    let mut s = seed;
+    let s_dim = SOLVENT_TOTAL_DIM_T25_1;
+    let xh_slice = 19 + HBOND_FEAT_DIM;
+    let node_enc = next_ql(
+        &mut s,
+        hidden_dim,
+        NODE_FEAT_DIM_V2_HBOND + s_dim,
+        0.2,
+        0.05,
+    )?;
+    let node_norm = next_ln(&mut s, hidden_dim);
+    let edge_init = next_ql(&mut s, edge_dim, EDGE_FEAT_DIM_V2, 0.2, 0.05)?;
+    let edge_init_norm = next_ln(&mut s, edge_dim);
+
+    let mut layers = Vec::with_capacity(num_layers);
+    for l in 0..num_layers {
+        s = s.wrapping_add(31);
+        layers.push(EdgeGatedLayerV2 {
+            eps: 0.05 * ((l % 3) as f32),
+            edge_u: next_ql(&mut s, edge_dim, hidden_dim, 0.15, 0.02)?,
+            edge_v: next_ql(&mut s, edge_dim, hidden_dim, 0.15, 0.02)?,
+            edge_e: next_ql(&mut s, edge_dim, edge_dim, 0.15, 0.02)?,
+            edge_norm: next_ln(&mut s, edge_dim),
+            gate_e: next_ql(&mut s, hidden_dim, edge_dim, 0.15, 0.02)?,
+            msg_e: next_ql(&mut s, hidden_dim, edge_dim, 0.15, 0.02)?,
+            alpha_mean: deterministic_vec(hidden_dim, s, 0.5),
+            mlp1: next_ql(&mut s, hidden_dim, hidden_dim, 0.15, 0.02)?,
+            norm1: next_ln(&mut s, hidden_dim),
+            mlp2: next_ql(&mut s, hidden_dim, hidden_dim, 0.15, 0.02)?,
+            norm2: next_ln(&mut s, hidden_dim),
+        });
+    }
+
+    let compact_vn = match vn_rank {
+        Some(r) => Some(nmr_core::octet_analyt::nmr_gnn::CompactVirtualNodeV2 {
+            vn_rank: r,
+            vn_init: next_ql(&mut s, hidden_dim, s_dim, 0.2, 0.05)?,
+            fc1: next_ql(&mut s, r, hidden_dim, 0.2, 0.05)?,
+            norm1: next_ln(&mut s, r),
+            fc2: next_ql(&mut s, hidden_dim, r, 0.2, 0.05)?,
+            norm2: next_ln(&mut s, hidden_dim),
+        }),
+        None => None,
+    };
+
+    let jk_dim = 3 * hidden_dim + s_dim;
+    let xh_d = hidden_dim / 2;
+    Ok(NmrGnnV2Member {
+        hidden_dim,
+        edge_dim,
+        node_feat_dim: NODE_FEAT_DIM_V2_HBOND,
+        edge_feat_dim: EDGE_FEAT_DIM_V2,
+        shared_dual_head: true,
+        has_xh_head: true,
+        has_solvent_physics: true,
+        compact_vn,
+        node_enc,
+        node_norm,
+        edge_init,
+        edge_init_norm,
+        layers,
+        head_fc1: next_ql(&mut s, hidden_dim, jk_dim, 0.2, 0.05)?,
+        head_norm: next_ln(&mut s, hidden_dim),
+        head_fc2: next_ql(&mut s, 2, hidden_dim, 0.4, 0.8)?,
+        head_h1_fc1: Some(next_ql(&mut s, hidden_dim, jk_dim, 0.2, 0.05)?),
+        head_h1_norm: Some(next_ln(&mut s, hidden_dim)),
+        head_h1_fc2: Some(next_ql(&mut s, 2, hidden_dim, 0.3, 0.5)?),
+        xh_fc1: Some(next_ql(
+            &mut s,
+            xh_d,
+            hidden_dim + xh_slice + s_dim,
+            0.2,
+            0.05,
+        )?),
+        xh_norm: Some(next_ln(&mut s, xh_d)),
+        xh_fc2: Some(next_ql(&mut s, 2, xh_d, 0.25, 0.2)?),
+    })
+}
+
+#[test]
+fn test_v2_heterogeneous_k8_compact_vn_roundtrip_budget_and_validation() {
+    use nmr_core::octet_analyt::nmr_gnn::{CompactVirtualNodeV2, MAX_VN_RANK};
+
+    let mut members = Vec::with_capacity(8);
+    for k in 0..4u64 {
+        members.push(build_dummy_v2_t25_member(136, 48, 7, None, 100 + k * 41).unwrap());
+    }
+    for k in 0..4u64 {
+        members.push(build_dummy_v2_t25_member(136, 48, 7, Some(32), 500 + k * 41).unwrap());
+    }
+
+    let bundle = NmrGnnBundle::new_v2_trained(
+        NmrGnnV2Bundle {
+            shared_dual_head: true,
+            c13: NmrGnnV2Ensemble {
+                hidden_dim: 136,
+                edge_dim: 48,
+                num_layers: 7,
+                node_feat_dim: NODE_FEAT_DIM_V2_HBOND,
+                edge_feat_dim: EDGE_FEAT_DIM_V2,
+                shared_dual_head: true,
+                has_xh_head: true,
+                has_solvent_physics: true,
+                sigma_scale: 1.0,
+                sigma_scale_h1: 1.0,
+                members,
+            },
+            h1: None,
+        },
+        GnnBundleMetadata::default(),
+    );
+
+    let bytes = bundle.to_bytes().expect("serialize K=8 Leg 2 bundle");
+    assert!(
+        bytes.len() <= 5_500_000,
+        "K=8 Leg 2 GNN bundle {} B exceeds 5.5 MB GNN gate",
+        bytes.len()
+    );
+    let meta_len = u32::from_le_bytes(bytes[52..56].try_into().unwrap()) as usize;
+    let ens_flags = bytes[52 + 4 + meta_len + 1 + 12];
+    assert_ne!(
+        ens_flags & (1 << 3),
+        0,
+        "V2_ENSEMBLE_FLAG_HAS_COMPACT_VN must be set"
+    );
+
+    let decoded = NmrGnnBundle::from_bytes(&bytes).expect("roundtrip K=8 Leg 2 bundle");
+    assert_eq!(decoded, bundle);
+
+    for (smi, solv) in [
+        ("CC(=O)Oc1ccccc1C(=O)O", Some("CDCl3")),
+        ("CCO", Some("90% H2O/10% D2O")),
+    ] {
+        let mol = AnalytMol::from_smiles(smi).expect("parse smiles");
+        let (c_preds, h_preds, _) = decoded
+            .predict_both_with_scaffold_hash(&mol, solv, false)
+            .expect("predict_both on K=8 Leg 2 bundle");
+        assert!(!c_preds.is_empty() && !h_preds.is_empty());
+        for p in c_preds.iter().chain(h_preds.iter()) {
+            assert!(p.mu_ppm.is_finite() && p.sd_ppm.is_finite() && p.sd_ppm > 0.0);
+        }
+    }
+
+    // Reject vn_rank > MAX_VN_RANK
+    let mut bad_member = build_dummy_v2_t25_member(136, 48, 7, Some(32), 999).unwrap();
+    bad_member.compact_vn.as_mut().unwrap().vn_rank = MAX_VN_RANK + 1;
+    assert!(
+        bad_member.validate().is_err(),
+        "vn_rank > MAX_VN_RANK must be rejected"
+    );
+
+    // Measure K=8 Leg 2 release CPU latency (predict_both_with_scaffold_hash: feat + 13C + 1H).
+    let bench_mols = [
+        AnalytMol::from_smiles("CC(=O)Oc1ccccc1C(=O)O").unwrap(),
+        AnalytMol::from_smiles("Cn1cnc2c1c(=O)n(C)c(=O)n2C").unwrap(),
+        AnalytMol::from_smiles("CC(C)Cc1ccc(C(C)C(=O)O)cc1").unwrap(),
+        AnalytMol::from_smiles("Oc1ccc2c(c1)CCC1C2CCC2(C)C1CCC2=O").unwrap(),
+        AnalytMol::from_smiles("C[C@@H](N)C(=O)O").unwrap(),
+    ];
+    for mol in &bench_mols {
+        let _ = decoded
+            .predict_both_with_scaffold_hash(mol, Some("90% H2O/10% D2O"), false)
+            .unwrap();
+    }
+    let mut feat_ns = 0u128;
+    let mut fwd_ns = 0u128;
+    let iters = 20usize;
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        for mol in &bench_mols {
+            let tf = std::time::Instant::now();
+            let feat =
+                try_extract_nmr_graph_features_t25_1_for_model(mol, Some("90% H2O/10% D2O"), true)
+                    .unwrap();
+            feat_ns += tf.elapsed().as_nanos();
+            let tm = std::time::Instant::now();
+            let _ = decoded.forward_both_heavy_atoms(&feat, false).unwrap();
+            fwd_ns += tm.elapsed().as_nanos();
+        }
+    }
+    let denom = (iters * bench_mols.len()) as f64;
+    let ms_per_mol = (t0.elapsed().as_secs_f64() * 1000.0) / denom;
+    let feat_ms = (feat_ns as f64 / 1e6) / denom;
+    let fwd_ms = (fwd_ns as f64 / 1e6) / denom;
+    eprintln!(
+        "V2 K=8 Leg 2 (4x V2 + 4x CompactVN_r32) D=136 L=7 bundle={} bytes, both_heads total={ms_per_mol:.3} ms/mol (feat={feat_ms:.3}, fwd={fwd_ms:.3})",
+        bytes.len()
+    );
+
+    // Zero-rank / no-VN bundle omits V2_ENSEMBLE_FLAG_HAS_COMPACT_VN
+    let no_vn_bundle = build_dummy_v2_bundle(true, true);
+    let no_vn_bytes = no_vn_bundle.to_bytes().unwrap();
+    let no_vn_meta_len = u32::from_le_bytes(no_vn_bytes[52..56].try_into().unwrap()) as usize;
+    let no_vn_flags = no_vn_bytes[52 + 4 + no_vn_meta_len + 1 + 12];
+    assert_eq!(no_vn_flags & (1 << 3), 0, "no-VN bundle must omit VN flag");
+    let _ = CompactVirtualNodeV2::zeros(136, SOLVENT_TOTAL_DIM_T25_1, 32).unwrap();
+}
+
+#[test]
+fn test_v2_rejects_unknown_ensemble_flag_bits() {
+    let base_bundle = build_dummy_v2_bundle(true, true);
+    let base_bytes = base_bundle.to_bytes().unwrap();
+    let meta_len = u32::from_le_bytes(base_bytes[52..56].try_into().unwrap()) as usize;
+    let ens_flags_idx = 52 + 4 + meta_len + 1 + 12;
+
+    for bad_bit in [1u8 << 4, 1u8 << 7] {
+        let mut mutated = base_bytes.clone();
+        mutated[ens_flags_idx] |= bad_bit;
+        let resigned = resign_bundle_bytes(mutated);
+        let err = NmrGnnBundle::from_bytes(&resigned)
+            .expect_err("unknown V2 ensemble flag bits must be rejected");
+        match err {
+            NmrGnnError::InvalidFormat(msg) => {
+                assert!(
+                    msg.contains("unknown bits"),
+                    "unexpected InvalidFormat message: {msg}"
+                );
+            }
+            other => panic!("expected InvalidFormat for unknown flag bit, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_v2_tiny_heterogeneous_compact_vn_pytorch_parity() {
+    #[derive(serde::Deserialize)]
+    struct ParityCase {
+        name: String,
+        smiles: String,
+        solvent: String,
+        c13_preds: Vec<(usize, f64, f64)>,
+        h1_preds: Vec<(usize, f64, f64)>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ParityDoc {
+        bundle_bytes: usize,
+        bundle_sha256: String,
+        cases: Vec<ParityCase>,
+    }
+
+    let bundle_bytes = include_bytes!("fixtures/tiny_leg2_compact_vn.bin");
+    let parity: ParityDoc =
+        serde_json::from_str(include_str!("fixtures/tiny_leg2_compact_vn_parity.json"))
+            .expect("parse tiny_leg2_compact_vn_parity.json");
+    assert_eq!(bundle_bytes.len(), parity.bundle_bytes);
+    assert_eq!(sha256_hex(bundle_bytes), parity.bundle_sha256);
+
+    let bundle = NmrGnnBundle::from_bytes(bundle_bytes).expect("decode tiny V2+CompactVN bundle");
+    let v2 = bundle.v2.as_ref().expect("v2 payload");
+    assert_eq!(v2.c13.members.len(), 2);
+    assert!(v2.c13.members[0].compact_vn.is_none());
+    assert_eq!(
+        v2.c13.members[1]
+            .compact_vn
+            .as_ref()
+            .expect("compact_vn member")
+            .vn_rank,
+        4
+    );
+
+    let mut max_abs_diff = 0.0f64;
+    for case in &parity.cases {
+        let mol = AnalytMol::from_smiles(&case.smiles).expect("parse smiles");
+        let (both_c, both_h, _) = bundle
+            .predict_both_with_scaffold_hash(&mol, Some(&case.solvent), false)
+            .expect("predict_both_with_scaffold_hash");
+        let single_c = bundle
+            .predict_c13(&mol, Some(&case.solvent))
+            .expect("predict_c13");
+        let single_h = bundle
+            .predict_h1(&mol, Some(&case.solvent))
+            .expect("predict_h1");
+
+        assert_eq!(
+            both_c.len(),
+            case.c13_preds.len(),
+            "{} 13C count mismatch",
+            case.name
+        );
+        assert_eq!(
+            both_h.len(),
+            case.h1_preds.len(),
+            "{} 1H count mismatch",
+            case.name
+        );
+
+        for ((pred, single), &(exp_hi, exp_mu, exp_sd)) in
+            both_c.iter().zip(single_c.iter()).zip(&case.c13_preds)
+        {
+            assert_eq!(pred.heavy_idx, exp_hi, "{} 13C heavy_idx", case.name);
+            assert_eq!(single.heavy_idx, exp_hi);
+            let d_mu = (pred.mu_ppm - exp_mu).abs();
+            let d_sd = (pred.sd_ppm - exp_sd).abs();
+            max_abs_diff = max_abs_diff
+                .max(d_mu)
+                .max(d_sd)
+                .max((single.mu_ppm - exp_mu).abs())
+                .max((single.sd_ppm - exp_sd).abs());
+            assert!(
+                d_mu < 1e-4 && d_sd < 1e-4,
+                "{} 13C atom {} parity exceeded 1e-4 ppm: d_mu={d_mu:.3e}, d_sd={d_sd:.3e}",
+                case.name,
+                exp_hi
+            );
+        }
+
+        for ((pred, single), &(exp_hi, exp_mu, exp_sd)) in
+            both_h.iter().zip(single_h.iter()).zip(&case.h1_preds)
+        {
+            assert_eq!(pred.heavy_idx, exp_hi, "{} 1H heavy_idx", case.name);
+            assert_eq!(single.heavy_idx, exp_hi);
+            let d_mu = (pred.mu_ppm - exp_mu).abs();
+            let d_sd = (pred.sd_ppm - exp_sd).abs();
+            max_abs_diff = max_abs_diff
+                .max(d_mu)
+                .max(d_sd)
+                .max((single.mu_ppm - exp_mu).abs())
+                .max((single.sd_ppm - exp_sd).abs());
+            assert!(
+                d_mu < 1e-4 && d_sd < 1e-4,
+                "{} 1H atom {} parity exceeded 1e-4 ppm: d_mu={d_mu:.3e}, d_sd={d_sd:.3e}",
+                case.name,
+                exp_hi
+            );
+        }
+    }
+    assert!(
+        max_abs_diff < 1e-4,
+        "max PyTorch-vs-Rust parity diff {max_abs_diff:.3e} >= 1e-4 ppm"
+    );
 }

@@ -79,6 +79,14 @@ const FLAG_WEIGHTS_TRAINED: u32 = 1;
 const V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD: u8 = 1 << 0;
 const V2_ENSEMBLE_FLAG_HAS_XH_HEAD: u8 = 1 << 1;
 const V2_ENSEMBLE_FLAG_HAS_SOLVENT_PHYSICS: u8 = 1 << 2;
+const V2_ENSEMBLE_FLAG_HAS_COMPACT_VN: u8 = 1 << 3;
+const V2_ENSEMBLE_FLAGS_KNOWN: u8 = V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD
+    | V2_ENSEMBLE_FLAG_HAS_XH_HEAD
+    | V2_ENSEMBLE_FLAG_HAS_SOLVENT_PHYSICS
+    | V2_ENSEMBLE_FLAG_HAS_COMPACT_VN;
+
+/// Maximum bottleneck rank permitted for optional V2 compact VirtualNode readout blocks.
+pub const MAX_VN_RANK: usize = 128;
 
 /// Canonical solvent class names indexed `0..SOLVENT_DIM`.
 pub const SOLVENT_NAMES: [&str; SOLVENT_DIM] = [
@@ -4543,6 +4551,61 @@ impl EdgeGatedLayerV2 {
     }
 }
 
+/// Optional bottleneck VirtualNode global readout block (`CompactVN`) applied between V2 MP layers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactVirtualNodeV2 {
+    pub vn_rank: usize,
+    pub vn_init: QuantLinear,
+    pub fc1: QuantLinear,
+    pub norm1: LayerNormParams,
+    pub fc2: QuantLinear,
+    pub norm2: LayerNormParams,
+}
+
+impl CompactVirtualNodeV2 {
+    /// Construct a zero-initialized `CompactVirtualNodeV2` block with validated dimensions.
+    pub fn zeros(
+        hidden_dim: usize,
+        solvent_dim: usize,
+        vn_rank: usize,
+    ) -> Result<Self, NmrGnnError> {
+        if hidden_dim == 0 || hidden_dim > MAX_HIDDEN_DIM {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "hidden_dim {hidden_dim} out of 1..={MAX_HIDDEN_DIM}"
+            )));
+        }
+        if vn_rank == 0 || vn_rank > MAX_VN_RANK {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "vn_rank {vn_rank} out of 1..={MAX_VN_RANK}"
+            )));
+        }
+        Ok(Self {
+            vn_rank,
+            vn_init: QuantLinear::zeros(hidden_dim, solvent_dim),
+            fc1: QuantLinear::zeros(vn_rank, hidden_dim),
+            norm1: LayerNormParams::identity(vn_rank),
+            fc2: QuantLinear::zeros(hidden_dim, vn_rank),
+            norm2: LayerNormParams::identity(hidden_dim),
+        })
+    }
+
+    /// Validate bottleneck VirtualNode tensor dimensions and parameter finiteness.
+    pub fn validate(&self, hidden_dim: usize, solvent_dim: usize) -> Result<(), NmrGnnError> {
+        if self.vn_rank == 0 || self.vn_rank > MAX_VN_RANK {
+            return Err(NmrGnnError::DimensionMismatch(format!(
+                "vn_rank {} out of 1..={MAX_VN_RANK}",
+                self.vn_rank
+            )));
+        }
+        self.vn_init.validate(hidden_dim, solvent_dim)?;
+        self.fc1.validate(self.vn_rank, hidden_dim)?;
+        self.norm1.validate(self.vn_rank)?;
+        self.fc2.validate(hidden_dim, self.vn_rank)?;
+        self.norm2.validate(hidden_dim)?;
+        Ok(())
+    }
+}
+
 /// V2 Edge-Gated message-passing network with multi-scale JK `[h_0 || h_2 || h_L || solvent]`
 /// and optional shared dual-head (`13C + 1H`) plus dedicated `X-H` residual head.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4555,6 +4618,8 @@ pub struct NmrGnnV2Member {
     pub has_xh_head: bool,
     #[serde(default)]
     pub has_solvent_physics: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_vn: Option<CompactVirtualNodeV2>,
     pub node_enc: QuantLinear,
     pub node_norm: LayerNormParams,
     pub edge_init: QuantLinear,
@@ -4660,6 +4725,7 @@ impl NmrGnnV2Member {
             shared_dual_head,
             has_xh_head,
             has_solvent_physics,
+            compact_vn: None,
             node_enc: QuantLinear::zeros(hidden_dim, node_feat_dim + s_dim),
             node_norm: LayerNormParams::identity(hidden_dim),
             edge_init: QuantLinear::zeros(edge_dim, EDGE_FEAT_DIM_V2),
@@ -4762,6 +4828,9 @@ impl NmrGnnV2Member {
             return Err(NmrGnnError::InvalidFormat(
                 "has_xh_head=false has unexpected xh parameters".to_string(),
             ));
+        }
+        if let Some(vn) = &self.compact_vn {
+            vn.validate(d, s_dim)?;
         }
         Ok(())
     }
@@ -4959,7 +5028,20 @@ impl NmrGnnV2Member {
         ws.z1_all.resize(n * d, 0.0f32);
         ws.z2_all.resize(n * d, 0.0f32);
 
+        if let Some(vn) = &self.compact_vn {
+            ws.vn_state.resize(d, 0.0f32);
+            ws.vn_in.resize(d, 0.0f32);
+            ws.vn_pool_f64.resize(d, 0.0f64);
+            ws.vn_mid.resize(vn.vn_rank, 0.0f32);
+            ws.vn_delta.resize(d, 0.0f32);
+            vn.vn_init.forward_into(solv_slice, &mut ws.vn_state);
+            for v in &mut ws.vn_state {
+                *v = silu(*v);
+            }
+        }
+
         let jk_tap_idx = if self.layers.len() >= 2 { 1 } else { 0 };
+        let n_vn_steps = self.layers.len().saturating_sub(1);
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             ws.agg_sum_f64.fill(0.0);
@@ -5048,6 +5130,32 @@ impl NmrGnnV2Member {
                 let h_row = &mut ws.h[i * d..(i + 1) * d];
                 for c in 0..d {
                     h_row[c] += z2_row[c];
+                }
+            }
+            if layer_idx < n_vn_steps {
+                if let Some(vn) = &self.compact_vn {
+                    ws.vn_pool_f64.fill(0.0);
+                    for h_row in ws.h.chunks_exact(d) {
+                        for (acc, &hv) in ws.vn_pool_f64.iter_mut().zip(h_row.iter()) {
+                            *acc += hv as f64;
+                        }
+                    }
+                    let inv_n = 1.0 / (n as f64);
+                    for c in 0..d {
+                        ws.vn_in[c] = ws.vn_state[c] + (ws.vn_pool_f64[c] * inv_n) as f32;
+                    }
+                    vn.fc1.forward_into(&ws.vn_in, &mut ws.vn_mid);
+                    vn.norm1.forward_inplace_silu(&mut ws.vn_mid);
+                    vn.fc2.forward_into(&ws.vn_mid, &mut ws.vn_delta);
+                    vn.norm2.forward_inplace(&mut ws.vn_delta);
+                    for c in 0..d {
+                        ws.vn_state[c] += ws.vn_delta[c];
+                    }
+                    for h_row in ws.h.chunks_exact_mut(d) {
+                        for (hv, &vv) in h_row.iter_mut().zip(ws.vn_state.iter()) {
+                            *hv += vv;
+                        }
+                    }
                 }
             }
             if layer_idx == jk_tap_idx {
@@ -5178,6 +5286,11 @@ pub(crate) struct V2ForwardWorkspace {
     head_out_all: Vec<f32>,
     xh_in: Vec<f32>,
     xh_h: Vec<f32>,
+    vn_state: Vec<f32>,
+    vn_in: Vec<f32>,
+    vn_pool_f64: Vec<f64>,
+    vn_mid: Vec<f32>,
+    vn_delta: Vec<f32>,
     w_dequant: Vec<f32>,
 }
 
@@ -6591,6 +6704,7 @@ fn write_v2_ensemble(ens: &NmrGnnV2Ensemble, out: &mut Vec<u8>) -> Result<(), Nm
     out.extend_from_slice(&(ens.num_layers as u16).to_le_bytes());
     out.extend_from_slice(&(ens.node_feat_dim as u16).to_le_bytes());
     out.extend_from_slice(&(ens.edge_feat_dim as u16).to_le_bytes());
+    let has_compact_vn = ens.members.iter().any(|m| m.compact_vn.is_some());
     let mut ens_flags = 0u8;
     if ens.shared_dual_head {
         ens_flags |= V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD;
@@ -6601,11 +6715,26 @@ fn write_v2_ensemble(ens: &NmrGnnV2Ensemble, out: &mut Vec<u8>) -> Result<(), Nm
     if ens.has_solvent_physics {
         ens_flags |= V2_ENSEMBLE_FLAG_HAS_SOLVENT_PHYSICS;
     }
+    if has_compact_vn {
+        ens_flags |= V2_ENSEMBLE_FLAG_HAS_COMPACT_VN;
+    }
     out.push(ens_flags);
     out.extend_from_slice(&ens.sigma_scale.to_le_bytes());
     out.extend_from_slice(&ens.sigma_scale_h1.to_le_bytes());
 
     for m in &ens.members {
+        if has_compact_vn {
+            if let Some(vn) = &m.compact_vn {
+                out.extend_from_slice(&(vn.vn_rank as u16).to_le_bytes());
+                write_quant_linear(&vn.vn_init, out)?;
+                write_quant_linear(&vn.fc1, out)?;
+                write_layer_norm(&vn.norm1, out)?;
+                write_quant_linear(&vn.fc2, out)?;
+                write_layer_norm(&vn.norm2, out)?;
+            } else {
+                out.extend_from_slice(&0u16.to_le_bytes());
+            }
+        }
         write_quant_linear(&m.node_enc, out)?;
         write_layer_norm(&m.node_norm, out)?;
         write_quant_linear(&m.edge_init, out)?;
@@ -6651,9 +6780,16 @@ fn read_v2_ensemble(cursor: &mut ByteCursor<'_>) -> Result<NmrGnnV2Ensemble, Nmr
     let node_feat_dim = cursor.read_u16()? as usize;
     let edge_feat_dim = cursor.read_u16()? as usize;
     let ens_flags = cursor.read_u8()?;
+    let unknown_flags = ens_flags & !V2_ENSEMBLE_FLAGS_KNOWN;
+    if unknown_flags != 0 {
+        return Err(NmrGnnError::InvalidFormat(format!(
+            "unsupported V2 ensemble flags 0x{ens_flags:02x}: unknown bits 0x{unknown_flags:02x} (supported mask 0x{V2_ENSEMBLE_FLAGS_KNOWN:02x})"
+        )));
+    }
     let shared_dual_head = (ens_flags & V2_ENSEMBLE_FLAG_SHARED_DUAL_HEAD) != 0;
     let has_xh_head = (ens_flags & V2_ENSEMBLE_FLAG_HAS_XH_HEAD) != 0;
     let has_solvent_physics = (ens_flags & V2_ENSEMBLE_FLAG_HAS_SOLVENT_PHYSICS) != 0;
+    let has_compact_vn = (ens_flags & V2_ENSEMBLE_FLAG_HAS_COMPACT_VN) != 0;
     let sigma_scale = cursor.read_f32()?;
     let sigma_scale_h1 = cursor.read_f32()?;
     check_sigma_scale(sigma_scale, "NmrGnnV2Ensemble sigma_scale")?;
@@ -6707,6 +6843,33 @@ fn read_v2_ensemble(cursor: &mut ByteCursor<'_>) -> Result<NmrGnnV2Ensemble, Nmr
 
     let mut members = Vec::with_capacity(n_members);
     for _ in 0..n_members {
+        let compact_vn = if has_compact_vn {
+            let vn_rank = cursor.read_u16()? as usize;
+            if vn_rank == 0 {
+                None
+            } else {
+                if vn_rank > MAX_VN_RANK {
+                    return Err(NmrGnnError::DimensionMismatch(format!(
+                        "vn_rank {vn_rank} > MAX_VN_RANK ({MAX_VN_RANK})"
+                    )));
+                }
+                let vn_init = read_quant_linear(cursor, hidden_dim, s_dim)?;
+                let fc1 = read_quant_linear(cursor, vn_rank, hidden_dim)?;
+                let norm1 = read_layer_norm(cursor, vn_rank)?;
+                let fc2 = read_quant_linear(cursor, hidden_dim, vn_rank)?;
+                let norm2 = read_layer_norm(cursor, hidden_dim)?;
+                Some(CompactVirtualNodeV2 {
+                    vn_rank,
+                    vn_init,
+                    fc1,
+                    norm1,
+                    fc2,
+                    norm2,
+                })
+            }
+        } else {
+            None
+        };
         let node_enc = read_quant_linear(cursor, hidden_dim, node_feat_dim + s_dim)?;
         let node_norm = read_layer_norm(cursor, hidden_dim)?;
         let edge_init = read_quant_linear(cursor, edge_dim, edge_feat_dim)?;
@@ -6779,6 +6942,7 @@ fn read_v2_ensemble(cursor: &mut ByteCursor<'_>) -> Result<NmrGnnV2Ensemble, Nmr
             shared_dual_head,
             has_xh_head,
             has_solvent_physics,
+            compact_vn,
             node_enc,
             node_norm,
             edge_init,
