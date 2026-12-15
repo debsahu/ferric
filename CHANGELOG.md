@@ -4,29 +4,6 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
-## [0.20.0]: 2026-12-15
-
-### Phase 30: Intuitive Small-Molecule Sketch-to-Predict Workbench, General N-Spin Signed-J QM Multiplet Fitter, Cross-Spectrum Evidence Graph, Region-Lasso MCP Loop & Clickable Assignment Dossier (`T30.1` - `T30.7`, `Spec 24`)
-
-- **General `N`-Spin Signed-`J` Quantum-Mechanical Multiplet Fitter (`T30.1`, `T30.4`)**:
-  - Added pure-Rust, `wasm32`-clean `nmr_core::qm_multiplet` (`MAX_QM_SPINS = 10`) implementing Pople-Schneider-Bernstein Zeeman `M_z`-blocked Hamiltonians diagonalized with deterministic Householder tridiagonalization + implicit QL shifts, area-coherent pseudo-Voigt lineshapes, Golub-Pereyra variable projection of linear scale/baseline, damped Levenberg-Marquardt refinement, and automatic relative-sign inversion search (`try_sign_flips`) that recovers negative geminal (`^2J`, e.g. `-7.76 Hz`, `-12.40 Hz`, `-16.20 Hz`) and long-range (`^4J = -0.30 Hz`) couplings directly from second-order lineshapes even when initialized with wrong positive guesses (`R^2 > 0.999`).
-  - Added `ferric nmr1d qm-fit` CLI (`crates/nmr-cli/src/nmr1d_cmd.rs`) supporting TSV/JSON/`Spectrum1D`/JCAMP/Bruker `pdata` inputs, `QmFitCliReport` JSON/TSV outputs, and a comprehensive second-order signed-`J` benchmark suite (`crates/nmr-core/tests/qm_multiplet_benchmark_tests.rs`: `AB`, `AB2`, `ABX`, `AA'BB'`, 3-spin `ABC`, 4-spin `ABXY`, and `N = 1..=10` scaling).
-- **Effortless 2D Sketch-to-Predict & Unified 3-Zone Small-Molecule Workbench (`T30.2`, `T30.3`)**:
-  - Added single-keystroke heteroatom assignment (`C`, `N`, `O`, `S`, `P`, `F`, `L` -> `Cl`, `B` -> `Br`, `I`, `K`, `H`), quick ring stamps (`benzene`, `cyclohexane`, `cyclopentane`, `pyridine`), functional-group sprouts (`OH`, `OMe`, `NH2`, `CO2H`, `CF3`, `CN`), smooth bond-drag editing, toggleable hotkey legend (`F1`/`?`), one-step SMILES/MOL/CDXML/InChI paste, and `wasm32`-safe debounced live `GNN + HOSE` `1H`/`13C` prediction using `egui` monotonic time (`octet_canvas.rs`, `stack1d_panel.rs`, `main.rs`).
-  - Built the 3-zone small-molecule studio: Zone 1 main 1D canvas (`Measured` / `Fitted trace` / `Residual` overlays + region-lasso drag), Zone 2 interactive 2D structure & 2D HSQC inspector with bidirectional atom <-> 1D peak <-> 2D cross-peak highlight rings, provisional fit diagnostics, and zoomed **Signal detail** card with signed-`J` parameters and 1-click **Refine** (`fit_qm_multiplet`), and Zone 3 synchronized 6-tab drawer (**Signals / Peaks / Integrals / Assignments / Residuals / Simulation**) with inline residual sparklines and zoom-to-signal.
-- **Auditable 3-Layer Cross-Spectrum Evidence Graph (`T30.5`)**:
-  - Added `nmr_core::evidence_graph` separating **Observations** (`Point1D` / `Region1D` / `CrossPeak2D` + `ReferencingAudit`), **Resonance Entities**, and **Molecular Targets** via `Exact`, `Collective`, and `Ambiguous` links plus mutually exclusive `AssignmentAlternativeSet` swap sets (`fail-closed` validation forbidding dangling IDs and `Exact` vs alternative overclaiming, non-cascade deletion guards, `AutoAssign1DResult` bridge, and lossless JSON round-trip).
-- **Interactive Region-Lasso -> `ferric-workbench` MCP Context Loop (`T30.6`)**:
-  - Added 1D/2D region-lasso selection (`UiRegionSelection` <-> `ActiveRegionSelection`) with 1-click **Copy Selection Context** in `nmr-gui` and registered `get_active_selection` (`read_only: true`), `annotate_evidence_region` (`read_only: false`), and `propose_assignment_alternatives` (`read_only: false`) across both `nmr_core::mcp` (`19` total tools: `15` RO / `4` RW) and `nmr_gui::mcp_bridge`, strictly gating read-only vs read-write mutations.
-- **Self-Contained Clickable HTML & Vector PDF Assignment Dossier (`T30.7`)**:
-  - Added `nmr_core::dossier_export` (`render_assignment_dossier_html`) and `fig_pdf::render_assignment_dossier_pdf` exporting zero-CDN interactive HTML5+SVG+JS dossiers and multi-page `%PDF-1.4` reports (embedded 2D structure, zoomable 1D spectrum + residual + transitions, bidirectional atom <-> multiplet <-> 2D correlation highlighting, explicit swap-set badges, referencing audit, and unassigned residual windows), wired into `ferric nmr1d dossier` CLI and `nmr-gui` (`Export -> Dossier HTML/PDF` native & `wasm32`).
-- **Verification & Benchmark Gates (`AGENTS.md` Definition of Done)**:
-  - `cargo fmt --all -- --check`, CI exact `cargo clippy --workspace --all-targets -- -D warnings`, `wasm32-unknown-unknown` (`nmr-core`, `nmr-gui`), `RUSTFLAGS="-D warnings" cargo test --release --workspace` (`1,330 passed, 0 failed, 8 ignored` across `135` targets), `sync_v0190_docs_tables.py --check`, `check_docs_cli_flags.py --self-test` & `--check` (`1,323` flag mentions / `62` constants across `37` docs / `44` subcommands), `build_docs_manual.py --self-test` & `--check`, `verify_p17_preregistration.py --self-test` & `--check`, `package_release.py --self-test` (`8/8`, `FERRIC v0.20.0`), `render_ferric_brand.py --self-test`, and `ferric export-tour --module all` + `build_interactive_tours.py --check` all pass with `0`-byte diff on `docs/specs/03-assignment.md`, `.github/workflows/docs.yml`, and `docs/assets/brand/`.
-  - Ubiquitin 5-seed `--realistic`: `evo-graph` CPU `acc=98.4%, rec=90.8%, HC_prec=98.4% (310/315)`; `standard` CPU `acc=90.0%, rec=72.5%, HC_prec=97.1% (170/175)`; `standard` WebGPU Apple M5 Pro `acc=88.4%, rec=70.2%, HC_prec=95.8% (181/189)`.
-  - `CISD3` (`BMRB 51439`) 5-seed evaluation (`real-benchmark --split dev --seeds 5`): `evo-graph` CPU `acc=64.4%, rec=40.4%, HC_prec=100.0% (59/59)`; `standard` CPU `acc=62.5%, rec=39.2%, HC_prec=92.9% (52/56)`; `standard` WebGPU Apple M5 Pro `acc=58.8%, rec=36.9%, HC_prec=96.6% (57/59)`.
-
----
-
 ## [0.19.4]: 2026-12-15
 
 ### Leg 2 `K=8` `CompactVN_r32` Small-Molecule NMR Predictor (`8/8` Holdout C PASS), Parallel Ensemble Speedup, Licence Compliance & Backbone/NEF/Sparky Upgrades
