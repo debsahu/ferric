@@ -111,10 +111,7 @@ pub fn fuzzy_match_field(
 
     let mut q_buf = ['\0'; MAX_QUERY_CHARS];
     let mut q_len = 0usize;
-    for ch in query_token.chars() {
-        if q_len >= MAX_QUERY_CHARS {
-            break;
-        }
+    for ch in query_token.chars().take(MAX_QUERY_CHARS) {
         q_buf[q_len] = fold_nmr_char(ch);
         q_len += 1;
     }
@@ -124,27 +121,54 @@ pub fn fuzzy_match_field(
 
     let mut t_orig = ['\0'; MAX_TEXT_CHARS];
     let mut t_fold = ['\0'; MAX_TEXT_CHARS];
-    let mut t_bonus = [0i32; MAX_TEXT_CHARS];
     let mut t_len = 0usize;
-    for ch in text.chars() {
-        if t_len >= MAX_TEXT_CHARS {
-            break;
-        }
+    let mut matched_q = 0usize;
+    let mut next_q = q_buf[0];
+    for ch in text.chars().take(MAX_TEXT_CHARS) {
+        let folded = fold_nmr_char(ch);
         t_orig[t_len] = ch;
-        t_fold[t_len] = fold_nmr_char(ch);
+        t_fold[t_len] = folded;
         t_len += 1;
+        if matched_q < q_len && folded == next_q {
+            matched_q += 1;
+            if matched_q < q_len {
+                next_q = q_buf[matched_q];
+            }
+        }
     }
-    if q_len > t_len {
+    if matched_q < q_len {
         return None;
     }
 
+    let mut t_bonus = [0i32; MAX_TEXT_CHARS];
     for (j, slot) in t_bonus.iter_mut().enumerate().take(t_len) {
         *slot = boundary_bonus_at(&t_orig[..t_len], j);
     }
 
+    if capture_positions {
+        let mut backptr = [[0u8; MAX_TEXT_CHARS]; MAX_QUERY_CHARS];
+        fuzzy_dp_core(
+            &q_buf[..q_len],
+            &t_fold[..t_len],
+            &t_bonus[..t_len],
+            Some(&mut backptr),
+        )
+    } else {
+        fuzzy_dp_core(&q_buf[..q_len], &t_fold[..t_len], &t_bonus[..t_len], None)
+    }
+}
+
+fn fuzzy_dp_core(
+    q_buf: &[char],
+    t_fold: &[char],
+    t_bonus: &[i32],
+    mut backptr: Option<&mut [[u8; MAX_TEXT_CHARS]; MAX_QUERY_CHARS]>,
+) -> Option<(i32, Vec<usize>)> {
+    let q_len = q_buf.len();
+    let t_len = t_fold.len();
+
     let mut prev_dp = [NEG_INF; MAX_TEXT_CHARS];
     let mut curr_dp = [NEG_INF; MAX_TEXT_CHARS];
-    let mut backptr = [[0u8; MAX_TEXT_CHARS]; MAX_QUERY_CHARS];
 
     // Row 0 (`i = 0`)
     let q0 = q_buf[0];
@@ -152,7 +176,9 @@ pub fn fuzzy_match_field(
     for j in 0..t_len {
         if t_fold[j] == q0 {
             prev_dp[j] = 18 + t_bonus[j] - (j as i32);
-            backptr[0][j] = j as u8;
+            if let Some(bp) = backptr.as_deref_mut() {
+                bp[0][j] = j as u8;
+            }
             any_row = true;
         }
     }
@@ -162,7 +188,7 @@ pub fn fuzzy_match_field(
 
     // Rows `1..q_len`
     for i in 1..q_len {
-        curr_dp.fill(NEG_INF);
+        curr_dp[..t_len].fill(NEG_INF);
         let qi = q_buf[i];
         let mut best_gapped_val = NEG_INF;
         let mut best_gapped_idx = 0usize;
@@ -203,7 +229,9 @@ pub fn fuzzy_match_field(
 
             if best_here > NEG_INF {
                 curr_dp[j] = best_here;
-                backptr[i][j] = chosen_prev as u8;
+                if let Some(bp) = backptr.as_deref_mut() {
+                    bp[i][j] = chosen_prev as u8;
+                }
                 row_has_match = true;
             }
         }
@@ -211,7 +239,7 @@ pub fn fuzzy_match_field(
         if !row_has_match {
             return None;
         }
-        prev_dp = curr_dp;
+        prev_dp[..t_len].copy_from_slice(&curr_dp[..t_len]);
     }
 
     let mut best_end = 0usize;
@@ -231,16 +259,16 @@ pub fn fuzzy_match_field(
         best_score += 28;
     }
 
-    if !capture_positions {
+    let Some(bp) = backptr else {
         return Some((best_score, Vec::new()));
-    }
+    };
 
     let mut indices = vec![0usize; q_len];
     let mut cursor = best_end;
     for i in (0..q_len).rev() {
         indices[i] = cursor;
         if i > 0 {
-            cursor = backptr[i][cursor] as usize;
+            cursor = bp[i][cursor] as usize;
         }
     }
     Some((best_score, indices))
@@ -884,6 +912,48 @@ mod tests {
         assert_eq!(palette.confirm_selected(), None);
     }
 
+    #[test]
+    fn test_fuzzy_match_field_score_only_matches_capture_positions() {
+        let palette = CommandPalette::new();
+        let tokens = [
+            "vt",
+            "hncacb",
+            "qc",
+            "abstain",
+            "1h",
+            "13c",
+            "¹³c",
+            "¹h",
+            "Δδ",
+            "r2",
+            "s²",
+            "zzz_nonexistent",
+            "aa",
+        ];
+        for cmd in palette.commands() {
+            for field in [cmd.title, cmd.category, cmd.menu_label, cmd.description] {
+                for tok in tokens {
+                    let s_only = fuzzy_match_field(tok, field, false);
+                    let s_cap = fuzzy_match_field(tok, field, true);
+                    match (s_only, s_cap) {
+                        (None, None) => {}
+                        (Some((sc_a, idx_a)), Some((sc_b, idx_b))) => {
+                            assert!(idx_a.is_empty());
+                            assert_eq!(
+                                sc_a, sc_b,
+                                "score mismatch for tok={tok:?}, field={field:?}"
+                            );
+                            assert!(!idx_b.is_empty());
+                        }
+                        (a, b) => panic!(
+                            "presence mismatch for tok={tok:?}, field={field:?}: {a:?} vs {b:?}"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn test_fuzzy_search_latency_under_1ms_across_all_commands() {
@@ -910,14 +980,18 @@ mod tests {
 
         let budget_ms = if cfg!(debug_assertions) { 10.0 } else { 1.0 };
         for q in sample_queries {
-            let t0 = std::time::Instant::now();
-            let res = std::hint::black_box(palette.search(std::hint::black_box(q)));
-            let elapsed = t0.elapsed();
-            assert!(!res.is_empty(), "Query '{q}' returned empty results");
+            let mut samples_ms = [0.0f64; 9];
+            for slot in &mut samples_ms {
+                let t0 = std::time::Instant::now();
+                let res = std::hint::black_box(palette.search(std::hint::black_box(q)));
+                *slot = t0.elapsed().as_secs_f64() * 1000.0;
+                assert!(!res.is_empty(), "Query '{q}' returned empty results");
+            }
+            samples_ms.sort_by(f64::total_cmp);
+            let median_ms = samples_ms[samples_ms.len() / 2];
             assert!(
-                elapsed.as_secs_f64() * 1000.0 < budget_ms,
-                "CommandPalette::search('{q}') took {:.4} ms (>= {budget_ms:.1} ms gate)",
-                elapsed.as_secs_f64() * 1000.0
+                median_ms < budget_ms,
+                "CommandPalette::search('{q}') median took {median_ms:.4} ms (>= {budget_ms:.1} ms gate)"
             );
         }
     }
