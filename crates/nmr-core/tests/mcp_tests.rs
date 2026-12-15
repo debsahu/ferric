@@ -283,7 +283,7 @@ fn test_e2e_stdio_newline_lifecycle_and_all_read_tools() {
 
     // Response 2 (id=3): tools/list
     let tools = lines[2]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 19);
     for t in tools {
         let tname = t["name"].as_str().unwrap();
         let ro = t["annotations"]["readOnlyHint"].as_bool().unwrap();
@@ -291,6 +291,10 @@ fn test_e2e_stdio_newline_lifecycle_and_all_read_tools() {
         if tname == "write_curated_peak_tsv" || tname == "export_nmrstar_shifts" {
             assert!(!ro, "{tname} must mark readOnlyHint=false");
             assert!(destr, "{tname} must mark destructiveHint=true");
+        } else if tname == "annotate_evidence_region" || tname == "propose_assignment_alternatives"
+        {
+            assert!(!ro, "{tname} must mark readOnlyHint=false");
+            assert!(!destr, "{tname} must mark destructiveHint=false");
         } else {
             assert!(ro, "{tname} must mark readOnlyHint=true");
             assert!(!destr, "{tname} must mark destructiveHint=false");
@@ -724,7 +728,7 @@ fn test_read_only_denial_vs_read_write_sandboxed_mutation_success() {
     .unwrap();
     let list_val: Value = serde_json::from_str(&list_raw).unwrap();
     let visible_tools = list_val["result"]["tools"].as_array().unwrap();
-    assert_eq!(visible_tools.len(), 14);
+    assert_eq!(visible_tools.len(), 15);
     assert!(visible_tools
         .iter()
         .all(|t| t["annotations"]["readOnlyHint"] == true));
@@ -3262,7 +3266,7 @@ fn test_fix2_b9_structured_parse_errors_zero_untrusted_substrings_all_tools() {
 }
 
 // ============================================================================
-// FIX3 B9: success-path untrusted-string echo across ALL 16 MCP tools
+// FIX3 B9: success-path untrusted-string echo across ALL 19 MCP tools
 // ============================================================================
 
 /// Prompt-injection canary set placed into every file-content string field and file/directory name.
@@ -3385,7 +3389,7 @@ fn fix3_assert_no_canary(label: &str, raw: &str) {
 }
 
 #[test]
-fn test_fix3_b9_success_path_zero_untrusted_echo_all_16_tools() {
+fn test_fix3_b9_success_path_zero_untrusted_echo_all_19_tools() {
     use nmr_core::cest::{
         simulate_cest_2state_profile, write_cest_profiles_tsv, Cest2StateParams, CestNormalization,
         CestProfileDataset,
@@ -3706,8 +3710,34 @@ fn test_fix3_b9_success_path_zero_untrusted_echo_all_16_tools() {
 
     let ro_policy = McpSecurityPolicy::read_only([&ws]).unwrap();
     let mut ro = McpServer::new(ro_policy);
+    ro.set_active_selection(Some(nmr_core::mcp::ActiveRegionSelection::new(
+        nmr_core::evidence_graph::ExperimentKind::H1,
+        "1H CDCl3",
+        2.30,
+        2.55,
+    )));
     let rw_policy = McpSecurityPolicy::read_write([&ws]).unwrap();
     let mut rw = McpServer::new(rw_policy);
+    let mut seed_graph = nmr_core::evidence_graph::EvidenceGraph::default();
+    seed_graph
+        .targets
+        .push(nmr_core::evidence_graph::MolecularTarget {
+            id: "tgt_fix3_1".to_string(),
+            label: "H-4 pro-R".to_string(),
+            atom_indices: vec![2],
+            sdf_atom_numbers: vec![3],
+            component_label: None,
+        });
+    seed_graph
+        .targets
+        .push(nmr_core::evidence_graph::MolecularTarget {
+            id: "tgt_fix3_2".to_string(),
+            label: "H-4 pro-S".to_string(),
+            atom_indices: vec![2],
+            sdf_atom_numbers: vec![3],
+            component_label: None,
+        });
+    rw.set_evidence_graph(Some(seed_graph));
     let call = |srv: &mut McpServer, name: &str, args: Value| -> String {
         handle_mcp_json_request(
             srv,
@@ -3833,11 +3863,78 @@ fn test_fix3_b9_success_path_zero_untrusted_echo_all_16_tools() {
             json!({ "output_path": format!("out/{bidi}.str"), "source_star_path": "canary_res.str" }),
             false,
         ),
+        ("get_active_selection", json!({}), false),
+        (
+            "annotate_evidence_region",
+            json!({
+                "observation_id": "obs_fix3_b9",
+                "experiment": "1H",
+                "lo_ppm": 2.35,
+                "hi_ppm": 2.55,
+                "notes": "Fix3 B9 clean region annotation",
+                "resonance": {
+                    "id": "res_fix3_a",
+                    "label": "H4a",
+                    "nucleus": "1H",
+                    "shift_ppm": 2.45
+                }
+            }),
+            false,
+        ),
+        (
+            "annotate_evidence_region",
+            json!({
+                "observation_id": "obs_fix3_b9_b",
+                "experiment": "1H",
+                "lo_ppm": 2.30,
+                "hi_ppm": 2.42,
+                "notes": "Second resonance",
+                "resonance": {
+                    "id": "res_fix3_b",
+                    "label": "H4b",
+                    "nucleus": "1H",
+                    "shift_ppm": 2.36
+                }
+            }),
+            false,
+        ),
+        (
+            "propose_assignment_alternatives",
+            json!({
+                "id": "alt_fix3_b9",
+                "label": "Clean swap set",
+                "candidates": [
+                    {
+                        "candidate_id": "cand_1",
+                        "pairings": [
+                            { "resonance_id": "res_fix3_a", "target_id": "tgt_fix3_1" },
+                            { "resonance_id": "res_fix3_b", "target_id": "tgt_fix3_2" }
+                        ],
+                        "posterior_prob": 0.5
+                    },
+                    {
+                        "candidate_id": "cand_2",
+                        "pairings": [
+                            { "resonance_id": "res_fix3_a", "target_id": "tgt_fix3_2" },
+                            { "resonance_id": "res_fix3_b", "target_id": "tgt_fix3_1" }
+                        ],
+                        "posterior_prob": 0.5
+                    }
+                ]
+            }),
+            false,
+        ),
     ];
 
     let mut tools_covered: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for (tname, args, expect_error) in success_cases {
-        let srv = if matches!(tname, "write_curated_peak_tsv" | "export_nmrstar_shifts") {
+        let srv = if matches!(
+            tname,
+            "write_curated_peak_tsv"
+                | "export_nmrstar_shifts"
+                | "annotate_evidence_region"
+                | "propose_assignment_alternatives"
+        ) {
             &mut rw
         } else {
             &mut ro
@@ -3855,8 +3952,8 @@ fn test_fix3_b9_success_path_zero_untrusted_echo_all_16_tools() {
     }
     assert_eq!(
         tools_covered.len(),
-        16,
-        "all 16 MCP tools must be exercised: {tools_covered:?}"
+        19,
+        "all 19 MCP tools must be exercised: {tools_covered:?}"
     );
 
     // Non-conforming PULPROG names are replaced with the static placeholder (not dropped silently).

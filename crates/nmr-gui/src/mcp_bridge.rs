@@ -43,8 +43,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use nmr_core::evidence_graph::EvidenceGraph;
+use nmr_core::mcp::{
+    execute_annotate_evidence_region, execute_get_active_selection,
+    execute_propose_assignment_alternatives, format_selection_context_prompt,
+    region_lasso_tool_descriptors, ActiveRegionSelection, McpAccessMode, McpSecurityPolicy,
+    McpUiSnapshot,
+};
 #[cfg(not(target_arch = "wasm32"))]
-use nmr_core::mcp::{McpAccessMode, McpSecurityError, McpSecurityErrorKind, McpSecurityPolicy};
+use nmr_core::mcp::{McpSecurityError, McpSecurityErrorKind};
 use serde_json::{json, Value};
 
 use crate::contour_painter::SyncCrosshair;
@@ -228,6 +235,10 @@ pub struct WorkbenchSnapshot {
     pub ingest_progress_text: String,
     /// Per-experiment picked peak counts keyed by experiment label.
     pub peaks_by_experiment: BTreeMap<String, usize>,
+    /// Active 1D/2D region-lasso selection from the interactive spectrum canvas (`T30.6`).
+    pub active_selection: Option<ActiveRegionSelection>,
+    /// Auditable 3-layer cross-spectrum evidence graph attached to the small-molecule workbench (`T30.5`, `T30.6`).
+    pub evidence_graph: Option<EvidenceGraph>,
 }
 
 impl Default for WorkbenchSnapshot {
@@ -262,6 +273,8 @@ impl Default for WorkbenchSnapshot {
             view_bounds: [10.5, 6.0, 102.0, 134.0],
             ingest_progress_text: String::new(),
             peaks_by_experiment: BTreeMap::new(),
+            active_selection: None,
+            evidence_graph: None,
         }
     }
 }
@@ -279,6 +292,20 @@ impl WorkbenchSnapshot {
             self.crosshair_ppm.1,
             self.crosshair_ppm.2,
         )
+    }
+
+    /// Project the region-lasso selection and [`EvidenceGraph`] into an [`McpUiSnapshot`].
+    pub fn to_mcp_ui_snapshot(&self) -> McpUiSnapshot {
+        McpUiSnapshot {
+            active_selection: self.active_selection.clone(),
+            evidence_graph: self.evidence_graph.clone(),
+        }
+    }
+
+    /// Synchronize the region-lasso selection and [`EvidenceGraph`] from an [`McpUiSnapshot`].
+    pub fn apply_mcp_ui_snapshot(&mut self, ui: McpUiSnapshot) {
+        self.active_selection = ui.active_selection;
+        self.evidence_graph = ui.evidence_graph;
     }
 
     /// Serialize the full workbench snapshot into a structured JSON value for `get_workbench_state`.
@@ -337,6 +364,8 @@ impl WorkbenchSnapshot {
             "view_bounds": self.view_bounds,
             "ingest_progress_text": self.ingest_progress_text,
             "peaks_by_experiment": self.peaks_by_experiment,
+            "active_selection": self.active_selection,
+            "evidence_graph": self.evidence_graph,
         })
     }
 }
@@ -841,6 +870,11 @@ impl McpUndoLog {
     /// Record a security-sandbox, overwrite, or destructive-action refusal in the live audit trail.
     pub fn record_blocked_security(&mut self, summary: impl Into<String>) {
         self.push_audit(McpAuditOutcome::BlockedSecurity, summary.into());
+    }
+
+    /// Record an applied EvidenceGraph or region-lasso mutation in the live audit trail.
+    pub fn record_applied_note(&mut self, summary: impl Into<String>) {
+        self.push_audit(McpAuditOutcome::Applied, summary.into());
     }
 
     /// Apply `command` to `snapshot`, push an exact inverse record onto the bounded Undo stack,
@@ -2159,6 +2193,7 @@ struct SharedBridgeInner {
     bearer_token_csprng: bool,
     handled_requests: u64,
     repaint_ctx: Option<egui::Context>,
+    pending_evidence_graph: Option<EvidenceGraph>,
 }
 
 impl SharedBridgeInner {
@@ -2197,6 +2232,7 @@ impl SharedBridgeInner {
             bearer_token_csprng,
             handled_requests: 0,
             repaint_ctx: None,
+            pending_evidence_graph: None,
         }
     }
 
@@ -2485,7 +2521,7 @@ impl SharedBridgeInner {
 }
 
 fn mcp_tool_schemas_json() -> Value {
-    json!([
+    let mut tools = match json!([
         {
             "name": "get_workbench_state",
             "description": "Inspect live nmr-gui workbench state (active_residue_seq, crosshair_ppm, active_experiment, strip_candidates, selected_pdb_chain_res, undo_depth, redo_depth, qc_status, assigned_residues, excluded_peaks, highlighted_residues_3d, sequence_len, loaded_spectra, peak_count, spin_system_count, assigned_count, high_conf_count, status_msg, ingest_in_progress, picker_mode, picker_snr, workspace_mode, active_page_index, solver_kind, contour_base, view_bounds, ingest_progress_text, peaks_by_experiment).",
@@ -2685,7 +2721,16 @@ fn mcp_tool_schemas_json() -> Value {
                 "required": ["section"]
             }
         }
-    ])
+    ]) {
+        Value::Array(v) => v,
+        _ => Vec::new(),
+    };
+    for desc in region_lasso_tool_descriptors() {
+        if let Ok(v) = serde_json::to_value(desc) {
+            tools.push(v);
+        }
+    }
+    Value::Array(tools)
 }
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {
@@ -4148,6 +4193,52 @@ fn dispatch_mcp_jsonrpc_object(
                     }
                     Err(msg) => Some(jsonrpc_err(id, -32602, msg)),
                 },
+                "get_active_selection" => {
+                    let args_map = args.as_object().cloned().unwrap_or_default();
+                    let ui_snap = inner.snapshot.to_mcp_ui_snapshot();
+                    let res = execute_get_active_selection(&ui_snap, &args_map);
+                    let val = serde_json::to_value(res).unwrap_or_else(|e| {
+                        mcp_text_result(
+                            json!({ "error": format!("serialization error: {e}") }),
+                            true,
+                        )
+                    });
+                    Some(jsonrpc_ok(id, val))
+                }
+                "annotate_evidence_region" | "propose_assignment_alternatives" => {
+                    let args_map = args.as_object().cloned().unwrap_or_default();
+                    if effective_permission == McpBridgePermission::ReadOnly {
+                        inner.undo_log.record_blocked_readonly(format!(
+                            "{tool_name} blocked in ReadOnly mode"
+                        ));
+                    }
+                    let mode = match effective_permission {
+                        McpBridgePermission::ReadOnly => McpAccessMode::ReadOnly,
+                        McpBridgePermission::ReadWrite => McpAccessMode::ReadWrite,
+                    };
+                    let policy = McpSecurityPolicy::for_access_mode(mode);
+                    let mut ui_snap = inner.snapshot.to_mcp_ui_snapshot();
+                    let res = if tool_name == "annotate_evidence_region" {
+                        execute_annotate_evidence_region(&policy, &mut ui_snap, &args_map)
+                    } else {
+                        execute_propose_assignment_alternatives(&policy, &mut ui_snap, &args_map)
+                    };
+                    if res.is_error != Some(true) {
+                        inner.snapshot.apply_mcp_ui_snapshot(ui_snap);
+                        inner.pending_evidence_graph = inner.snapshot.evidence_graph.clone();
+                        inner
+                            .undo_log
+                            .record_applied_note(format!("{tool_name} updated EvidenceGraph"));
+                        inner.request_ui_repaint();
+                    }
+                    let val = serde_json::to_value(res).unwrap_or_else(|e| {
+                        mcp_text_result(
+                            json!({ "error": format!("serialization error: {e}") }),
+                            true,
+                        )
+                    });
+                    Some(jsonrpc_ok(id, val))
+                }
                 unknown => Some(jsonrpc_err(
                     id,
                     -32602,
@@ -5569,6 +5660,105 @@ impl McpBridgeController {
         }
     }
 
+    /// Clone the current region-lasso and [`EvidenceGraph`] state as an [`McpUiSnapshot`].
+    pub fn ui_snapshot(&self) -> McpUiSnapshot {
+        self.shared
+            .lock()
+            .map(|g| g.snapshot.to_mcp_ui_snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Replace both `active_selection` and `evidence_graph` from an [`McpUiSnapshot`].
+    pub fn set_ui_snapshot(&self, ui: McpUiSnapshot) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.snapshot.apply_mcp_ui_snapshot(ui);
+        }
+    }
+
+    /// Clone the active 1D/2D region-lasso selection (`T30.6`).
+    pub fn active_selection(&self) -> Option<ActiveRegionSelection> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|g| g.snapshot.active_selection.clone())
+    }
+
+    /// Replace the active 1D/2D region-lasso selection (`T30.6`).
+    pub fn set_active_selection(&self, selection: Option<ActiveRegionSelection>) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.snapshot.active_selection = selection;
+        }
+    }
+
+    /// Clone the current [`EvidenceGraph`] attached to the bridge snapshot.
+    pub fn evidence_graph(&self) -> Option<EvidenceGraph> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|g| g.snapshot.evidence_graph.clone())
+    }
+
+    /// Replace the [`EvidenceGraph`] attached to the bridge snapshot.
+    pub fn set_evidence_graph(&self, graph: Option<EvidenceGraph>) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.snapshot.evidence_graph = graph;
+        }
+    }
+
+    /// Synchronize `active_selection` and `evidence_graph` from the UI frame loop.
+    ///
+    /// Preserves any un-drained MCP [`EvidenceGraph`] mutation queued in
+    /// [`Self::take_pending_evidence_graph`] so background MCP edits are never overwritten by a
+    /// concurrent UI frame before the panel ingests them.
+    pub fn sync_region_lasso_and_evidence(
+        &self,
+        selection: Option<ActiveRegionSelection>,
+        evidence_graph: Option<EvidenceGraph>,
+    ) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.snapshot.active_selection = selection;
+            if g.pending_evidence_graph.is_none() {
+                if let Some(graph) = evidence_graph {
+                    g.snapshot.evidence_graph = Some(graph);
+                }
+            }
+        }
+    }
+
+    /// Convenience bridge helper accepting a serialized `UiRegionSelection::to_json_value()` and
+    /// optional [`EvidenceGraph`] directly from `stack1d_panel.rs` / `main.rs`.
+    pub fn sync_region_lasso_json(
+        &self,
+        selection_json: Option<&Value>,
+        evidence_graph: Option<EvidenceGraph>,
+    ) -> Result<(), String> {
+        let selection = match selection_json {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(ActiveRegionSelection::from_json_value(v)?),
+        };
+        self.sync_region_lasso_and_evidence(selection, evidence_graph);
+        Ok(())
+    }
+
+    /// Drain the latest [`EvidenceGraph`] written by an MCP tool (`annotate_evidence_region` or
+    /// `propose_assignment_alternatives`) so the GUI panel can update its live graph state.
+    pub fn take_pending_evidence_graph(&self) -> Option<EvidenceGraph> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|mut g| g.pending_evidence_graph.take())
+    }
+
+    /// Format the deterministic Markdown context prompt for the active region selection, if any.
+    pub fn active_selection_context_prompt(&self) -> Option<String> {
+        let g = self.shared.lock().ok()?;
+        let sel = g.snapshot.active_selection.as_ref()?;
+        Some(format_selection_context_prompt(
+            sel,
+            g.snapshot.evidence_graph.as_ref(),
+        ))
+    }
+
     /// Store the live `egui::Context` so background MCP commands trigger an immediate UI repaint.
     pub fn set_repaint_context(&self, ctx: egui::Context) {
         if let Ok(mut g) = self.shared.lock() {
@@ -6699,7 +6889,10 @@ mod tests {
                 "capture_viewport_png",
                 "run_workbench_workflow",
                 "dispatch_workbench_action",
-                "inspect_workbench_data"
+                "inspect_workbench_data",
+                "get_active_selection",
+                "annotate_evidence_region",
+                "propose_assignment_alternatives",
             ]
         );
 
@@ -8637,5 +8830,206 @@ mod tests {
         }
         let queued = ctrl.drain_pending_ui_commands();
         assert_eq!(queued.len(), 2);
+    }
+
+    #[test]
+    fn test_region_lasso_sync_prompt_and_evidence_bridge_ro_vs_rw() {
+        use nmr_core::evidence_graph::{
+            AssignmentMode, EvidenceNucleus, ExperimentKind, MolecularTarget, ResonanceEntity,
+        };
+        use nmr_core::mcp::{RegionMultipletSummary, RegionPeakSummary};
+
+        let ctrl = McpBridgeController::default();
+
+        // 1. tools/list exposes the 3 region-lasso / EvidenceGraph tools
+        let list_resp = ctrl
+            .handle_jsonrpc_bytes(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .expect("tools/list");
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        for name in [
+            "get_active_selection",
+            "annotate_evidence_region",
+            "propose_assignment_alternatives",
+        ] {
+            assert!(
+                tools.iter().any(|t| t["name"].as_str() == Some(name)),
+                "missing tool {name}"
+            );
+        }
+
+        // 2. Sync selection (via JSON helper matching UiRegionSelection::to_json_value) & EvidenceGraph
+        let mut graph =
+            EvidenceGraph::new(Some("Test Mol".to_string()), Some("CC(=O)O".to_string()));
+        graph.resonances.push(ResonanceEntity {
+            id: "res_h4a".to_string(),
+            label: "H-4a".to_string(),
+            nucleus: EvidenceNucleus::H1,
+            shift_ppm: 2.48,
+            sd_ppm: Some(0.02),
+            observation_ids: vec![],
+        });
+        graph.resonances.push(ResonanceEntity {
+            id: "res_h4b".to_string(),
+            label: "H-4b".to_string(),
+            nucleus: EvidenceNucleus::H1,
+            shift_ppm: 2.39,
+            sd_ppm: Some(0.02),
+            observation_ids: vec![],
+        });
+        graph.targets.push(MolecularTarget {
+            id: "tgt_pro_r".to_string(),
+            label: "H-4 pro-R".to_string(),
+            atom_indices: vec![2],
+            sdf_atom_numbers: vec![3],
+            component_label: None,
+        });
+        graph.targets.push(MolecularTarget {
+            id: "tgt_pro_s".to_string(),
+            label: "H-4 pro-S".to_string(),
+            atom_indices: vec![2],
+            sdf_atom_numbers: vec![3],
+            component_label: None,
+        });
+
+        let mut sel = ActiveRegionSelection::new(ExperimentKind::H1, "1H CDCl3", 2.34, 2.54);
+        sel.point_count = 128;
+        sel.rms_residual = Some(0.0015);
+        sel.max_abs_residual = Some(0.0042);
+        sel.nearby_peaks.push(RegionPeakSummary {
+            ppm: 2.48,
+            f1_ppm: None,
+            intensity: 1.0,
+            snr: Some(120.0),
+            fwhm_hz: Some(0.9),
+            label: "H4a".to_string(),
+        });
+        sel.fitted_multiplets.push(RegionMultipletSummary {
+            label: "A".to_string(),
+            center_ppm: 2.48,
+            multiplicity: "dd".to_string(),
+            couplings_hz: vec![-16.2, 3.8],
+            fwhm_hz: Some(0.9),
+            rms_residual: Some(0.0015),
+            r_squared: Some(0.9994),
+            integral: Some(1.0),
+        });
+        sel.linked_resonance_ids = vec!["res_h4a".to_string(), "res_h4b".to_string()];
+
+        ctrl.sync_region_lasso_json(Some(&sel.to_json_value()), Some(graph))
+            .expect("sync selection JSON");
+        assert!(ctrl
+            .active_selection_context_prompt()
+            .unwrap()
+            .contains("-16.20 Hz"));
+
+        // 3. ReadOnly mode allows get_active_selection and refuses mutating tools
+        let get_resp = ctrl
+            .handle_jsonrpc_bytes(
+                br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_active_selection","arguments":{}}}"#,
+            )
+            .unwrap();
+        assert_eq!(get_resp["result"]["isError"], false);
+        assert_eq!(
+            get_resp["result"]["structuredContent"]["has_selection"],
+            true
+        );
+
+        let ro_annotate = ctrl
+            .handle_jsonrpc_bytes(
+                br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"annotate_evidence_region","arguments":{"observation_id":"obs_1","notes":"blocked"}}}"#,
+            )
+            .unwrap();
+        assert_eq!(ro_annotate["result"]["isError"], true);
+        assert!(ctrl.take_pending_evidence_graph().is_none());
+
+        // 4. ReadWrite mode applies annotate_evidence_region + propose_assignment_alternatives & queues pending graph
+        ctrl.set_permission(McpBridgePermission::ReadWrite);
+        let rw_annotate = ctrl
+            .handle_jsonrpc_bytes(
+                br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"annotate_evidence_region","arguments":{"observation_id":"obs_ch2_1","notes":"Diastereotopic CH2","resonance_ids":["res_h4a","res_h4b"]}}}"#,
+            )
+            .unwrap();
+        assert_eq!(rw_annotate["result"]["isError"], false);
+
+        // Stale UI frame sync must not overwrite un-drained pending_evidence_graph
+        ctrl.sync_region_lasso_and_evidence(Some(sel.clone()), Some(EvidenceGraph::default()));
+        assert_eq!(
+            ctrl.evidence_graph().unwrap().observations.len(),
+            1,
+            "pending MCP graph edit must be preserved before panel drain"
+        );
+        let drained = ctrl
+            .take_pending_evidence_graph()
+            .expect("pending evidence graph update");
+        assert_eq!(drained.observations.len(), 1);
+        assert!(ctrl.take_pending_evidence_graph().is_none());
+
+        let rw_swap = ctrl
+            .handle_jsonrpc_bytes(
+                &serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "propose_assignment_alternatives",
+                        "arguments": {
+                            "id": "alt_ch2",
+                            "label": "Diastereotopic CH2 pair",
+                            "candidates": [
+                                {
+                                    "candidate_id": "c1",
+                                    "pairings": [
+                                        { "resonance_id": "res_h4a", "target_id": "tgt_pro_r" },
+                                        { "resonance_id": "res_h4b", "target_id": "tgt_pro_s" }
+                                    ],
+                                    "posterior_prob": 0.55
+                                },
+                                {
+                                    "candidate_id": "c2",
+                                    "pairings": [
+                                        { "resonance_id": "res_h4a", "target_id": "tgt_pro_s" },
+                                        { "resonance_id": "res_h4b", "target_id": "tgt_pro_r" }
+                                    ],
+                                    "posterior_prob": 0.45
+                                }
+                            ]
+                        }
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(rw_swap["result"]["isError"], false);
+        let swap_drained = ctrl
+            .take_pending_evidence_graph()
+            .expect("pending graph after swap set");
+        assert_eq!(swap_drained.alternative_sets.len(), 1);
+
+        // Exact link on a swap-set resonance must fail closed
+        let conflict_resp = ctrl
+            .handle_jsonrpc_bytes(
+                &serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "annotate_evidence_region",
+                        "arguments": {
+                            "observation_id": "obs_ch2_1",
+                            "assignment_link": {
+                                "id": "lnk_illegal",
+                                "resonance_id": "res_h4a",
+                                "target_id": "tgt_pro_r",
+                                "mode": "exact",
+                                "confidence": 0.99
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(conflict_resp["result"]["isError"], true);
+        let _ = AssignmentMode::Exact;
     }
 }

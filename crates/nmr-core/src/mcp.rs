@@ -77,6 +77,11 @@ use crate::dosy::{
     DosySequenceType, DosySolvent, GradientShape, IltConfig, ModelSelectionCriterion,
     SoluteCompactnessClass, VarianDosyOverrides, ILT_ARTIFACT_CAVEAT,
 };
+use crate::evidence_graph::{
+    AlternativePairing, AssignmentAlternativeCandidate, AssignmentAlternativeSet, AssignmentLink,
+    AssignmentMode, EvidenceGraph, EvidenceGraphError, EvidenceNucleus, ExperimentKind,
+    MultipletFitSummary, ReferencingAudit, ResonanceEntity, SpectralAnchor, SpectralObservation,
+};
 use crate::excited_state::{
     classify_excited_state_with_controls, parse_exchange_observations_tsv_with_meta,
     AltConformerInput, ExcitedStateConfig, MAX_ALT_STRUCTURES,
@@ -105,6 +110,7 @@ use crate::priors::{
 };
 use crate::pulprog::interpret_experiment_dir;
 use crate::qc::{apply_dataset_qc_to_assignments, evaluate_dataset_qc};
+use crate::qm_multiplet::QmFitResult;
 use crate::relax_fit::{decay_inputs_from_series, fit_decay_batch_cpu, ExpFitConfig};
 use crate::relax_io::{parse_relax_series_nef_str, parse_relax_series_tsv_str};
 use crate::solver::{assign, prepare_scoring_priors, AnnealConfig, ScoreConfig};
@@ -528,6 +534,16 @@ impl McpSecurityPolicy {
         Self {
             allowed_roots: Vec::new(),
             access_mode: McpAccessMode::ReadOnly,
+            hide_write_tools_in_read_only: false,
+        }
+    }
+
+    /// Construct an in-memory access policy with zero filesystem roots for `access_mode`
+    /// (`wasm32`-compatible).
+    pub fn for_access_mode(access_mode: McpAccessMode) -> Self {
+        Self {
+            allowed_roots: Vec::new(),
+            access_mode,
             hide_write_tools_in_read_only: false,
         }
     }
@@ -1688,6 +1704,2083 @@ pub struct McpLoopStats {
     pub notifications_handled: usize,
 }
 
+/// Summary of a picked 1D or 2D NMR peak inside an [`ActiveRegionSelection`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RegionPeakSummary {
+    pub ppm: f64,
+    pub f1_ppm: Option<f64>,
+    pub intensity: f64,
+    pub snr: Option<f64>,
+    pub fwhm_hz: Option<f64>,
+    pub label: String,
+}
+
+/// Summary of a signed-$J$ fitted multiplet inside an [`ActiveRegionSelection`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RegionMultipletSummary {
+    pub label: String,
+    pub center_ppm: f64,
+    pub multiplicity: String,
+    pub couplings_hz: Vec<f64>,
+    pub fwhm_hz: Option<f64>,
+    pub rms_residual: Option<f64>,
+    pub r_squared: Option<f64>,
+    pub integral: Option<f64>,
+}
+
+impl RegionMultipletSummary {
+    /// Convert a [`QmFitResult`] from `nmr_core::qm_multiplet` into a concise region summary,
+    /// preserving signed scalar couplings $J_{ij}$ in Hz.
+    pub fn from_qm_fit_result(
+        label: impl Into<String>,
+        multiplicity: impl Into<String>,
+        fit: &QmFitResult,
+    ) -> Self {
+        let active_shifts: Vec<f64> = fit
+            .fitted_system
+            .spins
+            .iter()
+            .filter(|s| s.active)
+            .map(|s| s.shift_ppm)
+            .collect();
+        let center_ppm = if !active_shifts.is_empty() {
+            active_shifts.iter().sum::<f64>() / (active_shifts.len() as f64)
+        } else if !fit.fitted_system.spins.is_empty() {
+            fit.fitted_system
+                .spins
+                .iter()
+                .map(|s| s.shift_ppm)
+                .sum::<f64>()
+                / (fit.fitted_system.spins.len() as f64)
+        } else {
+            0.0
+        };
+        Self {
+            label: label.into(),
+            center_ppm,
+            multiplicity: multiplicity.into(),
+            couplings_hz: fit.fitted_system.couplings.iter().map(|c| c.j_hz).collect(),
+            fwhm_hz: Some(fit.lineshape.fwhm_hz),
+            rms_residual: Some(fit.rms_residual),
+            r_squared: Some(fit.r_squared),
+            integral: None,
+        }
+    }
+
+    /// Convert this region multiplet summary into an [`EvidenceGraph`] [`MultipletFitSummary`].
+    pub fn to_multiplet_fit_summary(&self) -> MultipletFitSummary {
+        MultipletFitSummary {
+            multiplicity: self.multiplicity.clone(),
+            couplings_hz: self.couplings_hz.clone(),
+            fwhm_hz: self.fwhm_hz,
+            rms_residual: self.rms_residual,
+            r_squared: self.r_squared,
+            integral: self.integral,
+        }
+    }
+}
+
+/// Interactive 1D/2D spectral region-lasso selection synchronized between the UI canvas and MCP
+/// tools (`T30.6`, 100% `wasm32-unknown-unknown` compatible).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActiveRegionSelection {
+    pub experiment: ExperimentKind,
+    pub experiment_label: String,
+    pub lo_ppm: f64,
+    pub hi_ppm: f64,
+    pub f1_lo_ppm: Option<f64>,
+    pub f1_hi_ppm: Option<f64>,
+    pub point_count: usize,
+    pub rms_residual: Option<f64>,
+    pub max_abs_residual: Option<f64>,
+    pub nearby_peaks: Vec<RegionPeakSummary>,
+    pub fitted_multiplets: Vec<RegionMultipletSummary>,
+    pub linked_observation_ids: Vec<String>,
+    pub linked_resonance_ids: Vec<String>,
+    pub linked_target_ids: Vec<String>,
+    pub linked_alternative_set_ids: Vec<String>,
+    pub summary_markdown: Option<String>,
+}
+
+impl Default for ActiveRegionSelection {
+    fn default() -> Self {
+        Self {
+            experiment: ExperimentKind::H1,
+            experiment_label: "1H".to_string(),
+            lo_ppm: 0.0,
+            hi_ppm: 0.0,
+            f1_lo_ppm: None,
+            f1_hi_ppm: None,
+            point_count: 0,
+            rms_residual: None,
+            max_abs_residual: None,
+            nearby_peaks: Vec::new(),
+            fitted_multiplets: Vec::new(),
+            linked_observation_ids: Vec::new(),
+            linked_resonance_ids: Vec::new(),
+            linked_target_ids: Vec::new(),
+            linked_alternative_set_ids: Vec::new(),
+            summary_markdown: None,
+        }
+    }
+}
+
+impl ActiveRegionSelection {
+    /// Construct a 1D [`ActiveRegionSelection`] with auto-ordered F2 bounds (`lo_ppm <= hi_ppm`).
+    pub fn new(
+        experiment: ExperimentKind,
+        experiment_label: impl Into<String>,
+        a_ppm: f64,
+        b_ppm: f64,
+    ) -> Self {
+        let (lo_ppm, hi_ppm) = order_ppm_pair(a_ppm, b_ppm);
+        Self {
+            experiment,
+            experiment_label: experiment_label.into(),
+            lo_ppm,
+            hi_ppm,
+            ..Self::default()
+        }
+    }
+
+    /// Return ordered F2 bounds `(lo_ppm, hi_ppm)` with `lo <= hi`.
+    pub fn ordered_f2_bounds(&self) -> (f64, f64) {
+        order_ppm_pair(self.lo_ppm, self.hi_ppm)
+    }
+
+    /// Return ordered optional 2D F1 bounds `(f1_lo_ppm, f1_hi_ppm)` when both are present.
+    pub fn ordered_f1_bounds(&self) -> Option<(f64, f64)> {
+        match (self.f1_lo_ppm, self.f1_hi_ppm) {
+            (Some(a), Some(b)) => Some(order_ppm_pair(a, b)),
+            _ => None,
+        }
+    }
+
+    /// Return `true` when both 2D F1 bounds are populated.
+    pub fn is_2d(&self) -> bool {
+        self.f1_lo_ppm.is_some() && self.f1_hi_ppm.is_some()
+    }
+
+    /// Return a copy with ordered F2 and F1 ppm windows.
+    pub fn canonicalized(mut self) -> Self {
+        let (lo, hi) = self.ordered_f2_bounds();
+        self.lo_ppm = lo;
+        self.hi_ppm = hi;
+        if let Some((f1_lo, f1_hi)) = self.ordered_f1_bounds() {
+            self.f1_lo_ppm = Some(f1_lo);
+            self.f1_hi_ppm = Some(f1_hi);
+        }
+        self
+    }
+
+    /// Fail-closed validation of coordinate finiteness, window ordering, and residual bounds.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.lo_ppm.is_finite() || !self.hi_ppm.is_finite() {
+            return Err("selection F2 ppm bounds must be finite".to_string());
+        }
+        if self.lo_ppm > self.hi_ppm {
+            return Err(format!(
+                "selection lo_ppm ({}) must be <= hi_ppm ({})",
+                self.lo_ppm, self.hi_ppm
+            ));
+        }
+        match (self.f1_lo_ppm, self.f1_hi_ppm) {
+            (Some(a), Some(b)) => {
+                if !a.is_finite() || !b.is_finite() {
+                    return Err("selection F1 ppm bounds must be finite".to_string());
+                }
+                if a > b {
+                    return Err(format!(
+                        "selection f1_lo_ppm ({a}) must be <= f1_hi_ppm ({b})"
+                    ));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "selection f1_lo_ppm and f1_hi_ppm must either both be set or both be None"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(rms) = self.rms_residual {
+            if !rms.is_finite() || rms < 0.0 {
+                return Err("rms_residual must be finite and >= 0".to_string());
+            }
+        }
+        if let Some(max_res) = self.max_abs_residual {
+            if !max_res.is_finite() || max_res < 0.0 {
+                return Err("max_abs_residual must be finite and >= 0".to_string());
+            }
+        }
+        for (idx, pk) in self.nearby_peaks.iter().enumerate() {
+            if !pk.ppm.is_finite()
+                || !pk.intensity.is_finite()
+                || pk.f1_ppm.is_some_and(|v| !v.is_finite())
+                || pk.snr.is_some_and(|v| !v.is_finite() || v < 0.0)
+                || pk.fwhm_hz.is_some_and(|v| !v.is_finite() || v <= 0.0)
+            {
+                return Err(format!(
+                    "nearby_peaks[{idx}] contains invalid numeric values"
+                ));
+            }
+        }
+        for (idx, mult) in self.fitted_multiplets.iter().enumerate() {
+            if !mult.center_ppm.is_finite()
+                || mult.couplings_hz.iter().any(|j| !j.is_finite())
+                || mult.fwhm_hz.is_some_and(|w| !w.is_finite() || w <= 0.0)
+                || mult.rms_residual.is_some_and(|r| !r.is_finite() || r < 0.0)
+                || mult.r_squared.is_some_and(|r| !r.is_finite())
+                || mult.integral.is_some_and(|i| !i.is_finite() || i < 0.0)
+            {
+                return Err(format!(
+                    "fitted_multiplets[{idx}] contains invalid numeric values"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Deserialize an [`ActiveRegionSelection`] from a JSON value.
+    pub fn from_json_value(val: &Value) -> Result<Self, String> {
+        let sel: Self = serde_json::from_value(val.clone())
+            .map_err(|e| sanitize_serde_json_error("invalid ActiveRegionSelection", &e))?;
+        sel.validate()?;
+        Ok(sel)
+    }
+
+    /// Serialize this [`ActiveRegionSelection`] into a JSON value.
+    pub fn to_json_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+/// Live UI region-lasso and cross-spectrum evidence snapshot bridged into MCP (`T30.6`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct McpUiSnapshot {
+    pub active_selection: Option<ActiveRegionSelection>,
+    pub evidence_graph: Option<EvidenceGraph>,
+}
+
+impl McpUiSnapshot {
+    /// Construct an empty [`McpUiSnapshot`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attach an optional [`ActiveRegionSelection`].
+    pub fn with_active_selection(mut self, selection: Option<ActiveRegionSelection>) -> Self {
+        self.active_selection = selection;
+        self
+    }
+
+    /// Attach an optional [`EvidenceGraph`].
+    pub fn with_evidence_graph(mut self, graph: Option<EvidenceGraph>) -> Self {
+        self.evidence_graph = graph;
+        self
+    }
+
+    /// Replace the active region selection.
+    pub fn set_active_selection(&mut self, selection: Option<ActiveRegionSelection>) {
+        self.active_selection = selection;
+    }
+
+    /// Replace the evidence graph.
+    pub fn set_evidence_graph(&mut self, graph: Option<EvidenceGraph>) {
+        self.evidence_graph = graph;
+    }
+
+    /// Ensure an [`EvidenceGraph`] is present and return a mutable reference to it.
+    pub fn ensure_evidence_graph_mut(&mut self) -> &mut EvidenceGraph {
+        self.evidence_graph
+            .get_or_insert_with(EvidenceGraph::default)
+    }
+}
+
+/// Subset of [`EvidenceGraph`] entries overlapping or linked to an [`ActiveRegionSelection`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OverlappingEvidenceEntries {
+    pub observations: Vec<SpectralObservation>,
+    pub resonances: Vec<ResonanceEntity>,
+    pub targets: Vec<MolecularTargetAlias>,
+    pub links: Vec<AssignmentLink>,
+    pub alternative_sets: Vec<AssignmentAlternativeSet>,
+}
+
+type MolecularTargetAlias = crate::evidence_graph::MolecularTarget;
+
+fn order_ppm_pair(a: f64, b: f64) -> (f64, f64) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn sanitize_prompt_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c != '\r' && !is_forbidden_output_char(c))
+        .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn experiment_kind_label(kind: &ExperimentKind) -> String {
+    match kind {
+        ExperimentKind::H1 => "1H".to_string(),
+        ExperimentKind::C13 => "13C".to_string(),
+        ExperimentKind::Hsqc => "HSQC".to_string(),
+        ExperimentKind::Hmbc => "HMBC".to_string(),
+        ExperimentKind::Cosy => "COSY".to_string(),
+        ExperimentKind::Noesy => "NOESY".to_string(),
+        ExperimentKind::Tocsy => "TOCSY".to_string(),
+        ExperimentKind::Dept135 => "DEPT-135".to_string(),
+        ExperimentKind::Other(lbl) => sanitize_prompt_text(lbl),
+    }
+}
+
+fn evidence_nucleus_label(nuc: &EvidenceNucleus) -> String {
+    match nuc {
+        EvidenceNucleus::H1 => "1H".to_string(),
+        EvidenceNucleus::C13 => "13C".to_string(),
+        EvidenceNucleus::N15 => "15N".to_string(),
+        EvidenceNucleus::P31 => "31P".to_string(),
+        EvidenceNucleus::F19 => "19F".to_string(),
+        EvidenceNucleus::Other(lbl) => sanitize_prompt_text(lbl),
+    }
+}
+
+fn is_carbon_1d_experiment(kind: &ExperimentKind) -> bool {
+    matches!(kind, ExperimentKind::C13 | ExperimentKind::Dept135)
+}
+
+fn is_1d_experiment_compatible(sel: &ExperimentKind, obs: &ExperimentKind) -> bool {
+    if sel == obs {
+        return true;
+    }
+    if is_carbon_1d_experiment(sel) && is_carbon_1d_experiment(obs) {
+        return true;
+    }
+    false
+}
+
+fn is_2d_experiment(kind: &ExperimentKind) -> bool {
+    matches!(
+        kind,
+        ExperimentKind::Hsqc
+            | ExperimentKind::Hmbc
+            | ExperimentKind::Cosy
+            | ExperimentKind::Noesy
+            | ExperimentKind::Tocsy
+    )
+}
+
+fn ranges_overlap(a_lo: f64, a_hi: f64, b_lo: f64, b_hi: f64) -> bool {
+    let (alo, ahi) = order_ppm_pair(a_lo, a_hi);
+    let (blo, bhi) = order_ppm_pair(b_lo, b_hi);
+    ahi >= blo && alo <= bhi
+}
+
+fn observation_overlaps_selection(
+    obs: &SpectralObservation,
+    sel: &ActiveRegionSelection,
+    f2_lo: f64,
+    f2_hi: f64,
+    f1_win: Option<(f64, f64)>,
+) -> bool {
+    match obs.anchor {
+        SpectralAnchor::Point1D {
+            ppm,
+            lo_ppm,
+            hi_ppm,
+        } => {
+            if !is_1d_experiment_compatible(&sel.experiment, &obs.experiment)
+                && !is_2d_experiment(&sel.experiment)
+            {
+                return false;
+            }
+            if is_carbon_1d_experiment(&obs.experiment) && sel.experiment == ExperimentKind::H1 {
+                return false;
+            }
+            if obs.experiment == ExperimentKind::H1 && is_carbon_1d_experiment(&sel.experiment) {
+                return false;
+            }
+            (ppm >= f2_lo && ppm <= f2_hi) || ranges_overlap(lo_ppm, hi_ppm, f2_lo, f2_hi)
+        }
+        SpectralAnchor::Region1D { lo_ppm, hi_ppm } => {
+            if !is_1d_experiment_compatible(&sel.experiment, &obs.experiment)
+                && !is_2d_experiment(&sel.experiment)
+            {
+                return false;
+            }
+            ranges_overlap(lo_ppm, hi_ppm, f2_lo, f2_hi)
+        }
+        SpectralAnchor::CrossPeak2D {
+            f2_ppm,
+            f1_ppm,
+            f2_tol_ppm,
+            f1_tol_ppm,
+        } => {
+            let f2_tol = f2_tol_ppm.abs();
+            let f1_tol = f1_tol_ppm.abs();
+            if let Some((f1_lo, f1_hi)) = f1_win {
+                ranges_overlap(f2_ppm - f2_tol, f2_ppm + f2_tol, f2_lo, f2_hi)
+                    && ranges_overlap(f1_ppm - f1_tol, f1_ppm + f1_tol, f1_lo, f1_hi)
+            } else if is_carbon_1d_experiment(&sel.experiment)
+                && matches!(obs.experiment, ExperimentKind::Hsqc | ExperimentKind::Hmbc)
+            {
+                ranges_overlap(f1_ppm - f1_tol, f1_ppm + f1_tol, f2_lo, f2_hi)
+            } else {
+                ranges_overlap(f2_ppm - f2_tol, f2_ppm + f2_tol, f2_lo, f2_hi)
+            }
+        }
+    }
+}
+
+fn resonance_overlaps_selection(
+    res: &ResonanceEntity,
+    sel: &ActiveRegionSelection,
+    f2_lo: f64,
+    f2_hi: f64,
+    f1_win: Option<(f64, f64)>,
+) -> bool {
+    let in_f2 = res.shift_ppm >= f2_lo && res.shift_ppm <= f2_hi;
+    let in_f1 = f1_win.is_some_and(|(lo, hi)| res.shift_ppm >= lo && res.shift_ppm <= hi);
+    match (&sel.experiment, &res.nucleus) {
+        (ExperimentKind::H1, EvidenceNucleus::H1) => in_f2,
+        (ExperimentKind::C13 | ExperimentKind::Dept135, EvidenceNucleus::C13) => in_f2,
+        (ExperimentKind::Hsqc | ExperimentKind::Hmbc, EvidenceNucleus::H1) => in_f2,
+        (ExperimentKind::Hsqc | ExperimentKind::Hmbc, EvidenceNucleus::C13) => in_f1 || in_f2,
+        (
+            ExperimentKind::Cosy | ExperimentKind::Noesy | ExperimentKind::Tocsy,
+            EvidenceNucleus::H1,
+        ) => in_f2 || in_f1,
+        (ExperimentKind::Other(_), _) => in_f2 || in_f1,
+        _ => false,
+    }
+}
+
+/// Query all [`EvidenceGraph`] observations, resonances, targets, links, and swap sets
+/// overlapping or explicitly linked to `selection`.
+pub fn query_overlapping_evidence(
+    selection: &ActiveRegionSelection,
+    graph: &EvidenceGraph,
+    ppm_margin: f64,
+    include_unlinked_observations: bool,
+) -> OverlappingEvidenceEntries {
+    let margin = if ppm_margin.is_finite() && ppm_margin > 0.0 {
+        ppm_margin
+    } else {
+        0.0
+    };
+    let (raw_f2_lo, raw_f2_hi) = selection.ordered_f2_bounds();
+    let (f2_lo, f2_hi) = (raw_f2_lo - margin, raw_f2_hi + margin);
+    let f1_win = selection
+        .ordered_f1_bounds()
+        .map(|(lo, hi)| (lo - margin, hi + margin));
+
+    let linked_obs_set: BTreeSet<&str> = selection
+        .linked_observation_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let linked_res_set: BTreeSet<&str> = selection
+        .linked_resonance_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let linked_tgt_set: BTreeSet<&str> = selection
+        .linked_target_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let linked_alt_set: BTreeSet<&str> = selection
+        .linked_alternative_set_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let mut obs_ids: BTreeSet<String> = BTreeSet::new();
+    let mut observations = Vec::new();
+    for obs in &graph.observations {
+        let explicit = linked_obs_set.contains(obs.id.as_str());
+        let overlaps = observation_overlaps_selection(obs, selection, f2_lo, f2_hi, f1_win);
+        if explicit || overlaps {
+            if !explicit
+                && !include_unlinked_observations
+                && graph.targets_for_observation(&obs.id).is_empty()
+            {
+                continue;
+            }
+            obs_ids.insert(obs.id.clone());
+            observations.push(obs.clone());
+        }
+    }
+
+    let mut res_ids: BTreeSet<String> = BTreeSet::new();
+    for obs in &observations {
+        for rid in &obs.assigned_resonance_ids {
+            res_ids.insert(rid.clone());
+        }
+    }
+    for res in &graph.resonances {
+        if linked_res_set.contains(res.id.as_str())
+            || res.observation_ids.iter().any(|oid| obs_ids.contains(oid))
+            || resonance_overlaps_selection(res, selection, f2_lo, f2_hi, f1_win)
+        {
+            res_ids.insert(res.id.clone());
+        }
+    }
+    let resonances: Vec<ResonanceEntity> = graph
+        .resonances
+        .iter()
+        .filter(|r| res_ids.contains(&r.id))
+        .cloned()
+        .collect();
+
+    let mut tgt_ids: BTreeSet<String> = linked_tgt_set.iter().map(|s| (*s).to_string()).collect();
+    let mut links = Vec::new();
+    for link in &graph.links {
+        if res_ids.contains(&link.resonance_id) || linked_tgt_set.contains(link.target_id.as_str())
+        {
+            tgt_ids.insert(link.target_id.clone());
+            links.push(link.clone());
+        }
+    }
+
+    let mut alternative_sets = Vec::new();
+    for alt in &graph.alternative_sets {
+        let explicit = linked_alt_set.contains(alt.id.as_str());
+        let touches = alt.candidates.iter().any(|cand| {
+            cand.pairings
+                .iter()
+                .any(|p| res_ids.contains(&p.resonance_id) || tgt_ids.contains(&p.target_id))
+        });
+        if explicit || touches {
+            for cand in &alt.candidates {
+                for p in &cand.pairings {
+                    tgt_ids.insert(p.target_id.clone());
+                }
+            }
+            alternative_sets.push(alt.clone());
+        }
+    }
+
+    let targets: Vec<MolecularTargetAlias> = graph
+        .targets
+        .iter()
+        .filter(|t| tgt_ids.contains(&t.id))
+        .cloned()
+        .collect();
+
+    OverlappingEvidenceEntries {
+        observations,
+        resonances,
+        targets,
+        links,
+        alternative_sets,
+    }
+}
+
+/// Format a deterministic, prompt-ready Markdown summary of an [`ActiveRegionSelection`]
+/// enriched with optional [`EvidenceGraph`] context (`T30.6`).
+pub fn format_selection_context_prompt(
+    selection: &ActiveRegionSelection,
+    evidence_graph: Option<&EvidenceGraph>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let (f2_lo, f2_hi) = selection.ordered_f2_bounds();
+    let exp_kind_str = experiment_kind_label(&selection.experiment);
+    let exp_lbl_clean = sanitize_prompt_text(&selection.experiment_label);
+    let exp_display = if exp_lbl_clean.is_empty() || exp_lbl_clean == exp_kind_str {
+        exp_kind_str.clone()
+    } else {
+        format!("{exp_lbl_clean} ({exp_kind_str})")
+    };
+
+    let mut md = String::new();
+    let _ = writeln!(md, "### Active NMR Region Selection");
+    let _ = writeln!(md, "- **Experiment**: {exp_display}");
+    let _ = writeln!(
+        md,
+        "- **F2 Window**: {f2_hi:.4} to {f2_lo:.4} ppm ({} pts)",
+        selection.point_count
+    );
+    if let Some((f1_lo, f1_hi)) = selection.ordered_f1_bounds() {
+        let _ = writeln!(md, "- **F1 Window**: {f1_hi:.3} to {f1_lo:.3} ppm");
+    }
+    if selection.rms_residual.is_some() || selection.max_abs_residual.is_some() {
+        let rms_s = selection
+            .rms_residual
+            .map_or_else(|| "n/a".to_string(), |v| format!("{v:.6}"));
+        let max_s = selection
+            .max_abs_residual
+            .map_or_else(|| "n/a".to_string(), |v| format!("{v:.6}"));
+        let _ = writeln!(
+            md,
+            "- **Residual Diagnostics**: RMS = {rms_s}, Max |res| = {max_s}"
+        );
+    }
+
+    if !selection.nearby_peaks.is_empty() {
+        let mut peaks = selection.nearby_peaks.clone();
+        peaks.sort_by(|a, b| b.ppm.total_cmp(&a.ppm).then_with(|| a.label.cmp(&b.label)));
+        let _ = writeln!(md, "\n#### Nearby Peaks ({})", peaks.len());
+        for pk in &peaks {
+            let lbl = sanitize_prompt_text(&pk.label);
+            let lbl_part = if lbl.is_empty() {
+                String::new()
+            } else {
+                format!(" [{lbl}]")
+            };
+            let f1_part = pk
+                .f1_ppm
+                .map_or_else(String::new, |v| format!(", F1={v:.2} ppm"));
+            let snr_part = pk.snr.map_or_else(String::new, |v| format!(", SNR={v:.1}"));
+            let fwhm_part = pk
+                .fwhm_hz
+                .map_or_else(String::new, |v| format!(", FWHM={v:.2} Hz"));
+            let _ = writeln!(
+                md,
+                "- {:.4} ppm{f1_part}: intensity={:.4}{snr_part}{fwhm_part}{lbl_part}",
+                pk.ppm, pk.intensity
+            );
+        }
+    }
+
+    if !selection.fitted_multiplets.is_empty() {
+        let mut multiplets = selection.fitted_multiplets.clone();
+        multiplets.sort_by(|a, b| {
+            b.center_ppm
+                .total_cmp(&a.center_ppm)
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        let _ = writeln!(
+            md,
+            "\n#### Signed-J Fitted Multiplets ({})",
+            multiplets.len()
+        );
+        for m in &multiplets {
+            let lbl = sanitize_prompt_text(&m.label);
+            let mult = sanitize_prompt_text(&m.multiplicity);
+            let mult_tag = if mult.is_empty() {
+                "m".to_string()
+            } else {
+                mult
+            };
+            let j_str = if m.couplings_hz.is_empty() {
+                "none".to_string()
+            } else {
+                m.couplings_hz
+                    .iter()
+                    .map(|j| format!("{j:+.2} Hz"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut extras = Vec::new();
+            if let Some(fwhm) = m.fwhm_hz {
+                extras.push(format!("FWHM={fwhm:.2} Hz"));
+            }
+            if let Some(r2) = m.r_squared {
+                extras.push(format!("R^2={r2:.5}"));
+            }
+            if let Some(rms) = m.rms_residual {
+                extras.push(format!("RMS={rms:.5}"));
+            }
+            if let Some(integ) = m.integral {
+                extras.push(format!("integral={integ:.2}"));
+            }
+            let extra_str = if extras.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", extras.join(", "))
+            };
+            let _ = writeln!(
+                md,
+                "- **{lbl}** @ {:.4} ppm ({mult_tag}): J = [{j_str}]{extra_str}",
+                m.center_ppm
+            );
+        }
+    }
+
+    if let Some(graph) = evidence_graph {
+        let overlap = query_overlapping_evidence(selection, graph, 0.0, true);
+        let _ = writeln!(md, "\n#### Cross-Spectrum EvidenceGraph Context");
+        if let Some(ref sl) = graph.structure_label {
+            let clean = sanitize_prompt_text(sl);
+            if !clean.is_empty() {
+                let _ = writeln!(md, "- **Structure**: {clean}");
+            }
+        }
+        if let Some(ref smi) = graph.canonical_smiles {
+            let clean = sanitize_prompt_text(smi);
+            if !clean.is_empty() {
+                let _ = writeln!(md, "- **SMILES**: `{clean}`");
+            }
+        }
+        let _ = writeln!(
+            md,
+            "- **Overlapping Entities**: {} observation(s), {} resonance(s), {} target(s), {} link(s), {} swap set(s)",
+            overlap.observations.len(),
+            overlap.resonances.len(),
+            overlap.targets.len(),
+            overlap.links.len(),
+            overlap.alternative_sets.len()
+        );
+        for obs in &overlap.observations {
+            let anchor_str = match obs.anchor {
+                SpectralAnchor::Point1D { ppm, .. } => format!("{ppm:.4} ppm"),
+                SpectralAnchor::Region1D { lo_ppm, hi_ppm } => {
+                    format!("{hi_ppm:.4}..{lo_ppm:.4} ppm")
+                }
+                SpectralAnchor::CrossPeak2D { f2_ppm, f1_ppm, .. } => {
+                    format!("F2={f2_ppm:.3}, F1={f1_ppm:.2} ppm")
+                }
+            };
+            let obs_note = sanitize_prompt_text(&obs.notes);
+            let note_suffix = if obs_note.is_empty() {
+                String::new()
+            } else {
+                format!(" - {obs_note}")
+            };
+            let _ = writeln!(
+                md,
+                "  - Observation `{}` [{}] @ {anchor_str}{note_suffix}",
+                sanitize_prompt_text(&obs.id),
+                experiment_kind_label(&obs.experiment)
+            );
+        }
+        for res in &overlap.resonances {
+            let _ = writeln!(
+                md,
+                "  - Resonance `{}` ({}, {:.4} ppm): {}",
+                sanitize_prompt_text(&res.id),
+                evidence_nucleus_label(&res.nucleus),
+                res.shift_ppm,
+                sanitize_prompt_text(&res.label)
+            );
+        }
+        for link in &overlap.links {
+            let mode_str = match link.mode {
+                AssignmentMode::Exact => "Exact",
+                AssignmentMode::Collective => "Collective",
+                AssignmentMode::Ambiguous => "Ambiguous",
+            };
+            let lock_str = if link.locked { ", locked" } else { "" };
+            let rat = sanitize_prompt_text(&link.rationale);
+            let rat_suffix = if rat.is_empty() {
+                String::new()
+            } else {
+                format!(" ({rat})")
+            };
+            let _ = writeln!(
+                md,
+                "  - Link `{}`: `{}` -> `{}` [{mode_str}, conf={:.2}{lock_str}]{rat_suffix}",
+                sanitize_prompt_text(&link.id),
+                sanitize_prompt_text(&link.resonance_id),
+                sanitize_prompt_text(&link.target_id),
+                link.confidence
+            );
+        }
+        for tgt in &overlap.targets {
+            let _ = writeln!(
+                md,
+                "  - Target `{}` ({}) [SDF atoms {:?}]",
+                sanitize_prompt_text(&tgt.id),
+                sanitize_prompt_text(&tgt.label),
+                tgt.sdf_atom_numbers
+            );
+        }
+        for alt in &overlap.alternative_sets {
+            let _ = writeln!(
+                md,
+                "  - Swap Set `{}` ({}): {} candidates",
+                sanitize_prompt_text(&alt.id),
+                sanitize_prompt_text(&alt.label),
+                alt.candidates.len()
+            );
+            for cand in &alt.candidates {
+                let prob_str = cand
+                    .posterior_prob
+                    .map_or_else(String::new, |p| format!(" p={p:.2}"));
+                let pairs_str = cand
+                    .pairings
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{}->{}",
+                            sanitize_prompt_text(&p.resonance_id),
+                            sanitize_prompt_text(&p.target_id)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(
+                    md,
+                    "    - `{}`{prob_str}: [{pairs_str}]",
+                    sanitize_prompt_text(&cand.candidate_id)
+                );
+            }
+        }
+    } else {
+        let mut all_ids = Vec::new();
+        if !selection.linked_observation_ids.is_empty() {
+            let ids: BTreeSet<&str> = selection
+                .linked_observation_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            all_ids.push(format!(
+                "observations=[{}]",
+                ids.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !selection.linked_resonance_ids.is_empty() {
+            let ids: BTreeSet<&str> = selection
+                .linked_resonance_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            all_ids.push(format!(
+                "resonances=[{}]",
+                ids.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !selection.linked_target_ids.is_empty() {
+            let ids: BTreeSet<&str> = selection
+                .linked_target_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            all_ids.push(format!(
+                "targets=[{}]",
+                ids.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !selection.linked_alternative_set_ids.is_empty() {
+            let ids: BTreeSet<&str> = selection
+                .linked_alternative_set_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            all_ids.push(format!(
+                "swap_sets=[{}]",
+                ids.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !all_ids.is_empty() {
+            let _ = writeln!(md, "\n#### Linked Evidence IDs");
+            let _ = writeln!(md, "- {}", all_ids.join("; "));
+        }
+    }
+
+    md
+}
+
+fn parse_experiment_kind_str(raw: &str) -> Result<ExperimentKind, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(is_forbidden_output_char) {
+        return Err("experiment must be a non-empty printable string".to_string());
+    }
+    let norm: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match norm.as_str() {
+        "h1" | "1h" | "proton" => Ok(ExperimentKind::H1),
+        "c13" | "13c" | "carbon" => Ok(ExperimentKind::C13),
+        "hsqc" | "1h13chsqc" | "hsqced" => Ok(ExperimentKind::Hsqc),
+        "hmbc" | "1h13chmbc" => Ok(ExperimentKind::Hmbc),
+        "cosy" | "1h1hcosy" => Ok(ExperimentKind::Cosy),
+        "noesy" | "roesy" => Ok(ExperimentKind::Noesy),
+        "tocsy" => Ok(ExperimentKind::Tocsy),
+        "dept135" => Ok(ExperimentKind::Dept135),
+        _ => Ok(ExperimentKind::Other(trimmed.to_string())),
+    }
+}
+
+fn parse_evidence_nucleus_str(raw: &str) -> Result<EvidenceNucleus, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(is_forbidden_output_char) {
+        return Err("nucleus must be a non-empty printable string".to_string());
+    }
+    let norm: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match norm.as_str() {
+        "h1" | "1h" => Ok(EvidenceNucleus::H1),
+        "c13" | "13c" => Ok(EvidenceNucleus::C13),
+        "n15" | "15n" => Ok(EvidenceNucleus::N15),
+        "p31" | "31p" => Ok(EvidenceNucleus::P31),
+        "f19" | "19f" => Ok(EvidenceNucleus::F19),
+        _ => Ok(EvidenceNucleus::Other(trimmed.to_string())),
+    }
+}
+
+fn parse_assignment_mode_str(raw: &str) -> Result<AssignmentMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "exact" => Ok(AssignmentMode::Exact),
+        "collective" => Ok(AssignmentMode::Collective),
+        "ambiguous" => Ok(AssignmentMode::Ambiguous),
+        other => Err(format!(
+            "unsupported assignment mode '{other}' (expected 'exact', 'collective', or 'ambiguous')"
+        )),
+    }
+}
+
+fn validate_nonempty_clean_id(raw: &str, field: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("'{field}' must not be empty"));
+    }
+    if trimmed.chars().any(is_forbidden_output_char) {
+        return Err(format!("'{field}' contains forbidden control characters"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn clean_optional_text_field(raw: &str, field: &str) -> Result<String, String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "");
+    if normalized.chars().any(is_forbidden_output_char) {
+        return Err(format!("'{field}' contains forbidden control characters"));
+    }
+    Ok(normalized)
+}
+
+fn evidence_graph_error_to_tool_result(err: &EvidenceGraphError) -> McpCallToolResult {
+    let kind = match err.code.as_str() {
+        "EXACT_VS_ALTERNATIVE_CONFLICT" => "evidence_graph_conflict",
+        "DANGLING_RESONANCE_REF" | "DANGLING_TARGET_REF" | "DANGLING_OBSERVATION_REF" => {
+            "dangling_reference"
+        }
+        _ => "evidence_graph_validation_error",
+    };
+    McpCallToolResult::domain_error(kind, format!("[{}] {}", err.code, err.message))
+}
+
+fn parse_opt_finite_f64_arg(obj: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a finite number")),
+    }
+}
+
+fn parse_referencing_audit(val: &Value) -> Result<ReferencingAudit, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "'referencing' must be a JSON object".to_string())?;
+    let reference_compound = obj
+        .get("reference_compound")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "referencing.reference_compound must be a string".to_string())
+        .and_then(|s| clean_optional_text_field(s, "referencing.reference_compound"))?;
+    let f2_offset_ppm = obj
+        .get("f2_offset_ppm")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| "referencing.f2_offset_ppm must be a finite number".to_string())?;
+    let f1_offset_ppm = parse_opt_finite_f64_arg(obj, "f1_offset_ppm")?;
+    let notes = match obj.get("notes") {
+        None | Some(Value::Null) => String::new(),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| "referencing.notes must be a string".to_string())
+            .and_then(|s| clean_optional_text_field(s, "referencing.notes"))?,
+    };
+    Ok(ReferencingAudit {
+        reference_compound,
+        f2_offset_ppm,
+        f1_offset_ppm,
+        notes,
+    })
+}
+
+fn parse_multiplet_fit_summary(val: &Value) -> Result<MultipletFitSummary, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "'fit_summary' must be a JSON object".to_string())?;
+    let multiplicity = obj
+        .get("multiplicity")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "fit_summary.multiplicity must be a string".to_string())
+        .and_then(|s| clean_optional_text_field(s, "fit_summary.multiplicity"))?;
+    let couplings_hz = match obj.get("couplings_hz") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| "fit_summary.couplings_hz must be an array".to_string())?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let j = item.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                    "fit_summary.couplings_hz elements must be finite".to_string()
+                })?;
+                out.push(j);
+            }
+            out
+        }
+    };
+    let fwhm_hz = parse_opt_finite_f64_arg(obj, "fwhm_hz")?;
+    let rms_residual = parse_opt_finite_f64_arg(obj, "rms_residual")?;
+    let r_squared = parse_opt_finite_f64_arg(obj, "r_squared")?;
+    let integral = parse_opt_finite_f64_arg(obj, "integral")?;
+    Ok(MultipletFitSummary {
+        multiplicity,
+        couplings_hz,
+        fwhm_hz,
+        rms_residual,
+        r_squared,
+        integral,
+    })
+}
+
+fn sync_selection_links_for_observation(
+    sel: &mut ActiveRegionSelection,
+    obs: &SpectralObservation,
+    link_opt: Option<&AssignmentLink>,
+) {
+    let (f2_lo, f2_hi) = sel.ordered_f2_bounds();
+    let f1_win = sel.ordered_f1_bounds();
+    let overlaps = observation_overlaps_selection(obs, sel, f2_lo, f2_hi, f1_win);
+    let already_linked = sel.linked_observation_ids.contains(&obs.id);
+    if !overlaps && !already_linked {
+        return;
+    }
+    if !already_linked {
+        sel.linked_observation_ids.push(obs.id.clone());
+    }
+    for rid in &obs.assigned_resonance_ids {
+        if !sel.linked_resonance_ids.contains(rid) {
+            sel.linked_resonance_ids.push(rid.clone());
+        }
+    }
+    if let Some(link) = link_opt {
+        if !sel.linked_resonance_ids.contains(&link.resonance_id) {
+            sel.linked_resonance_ids.push(link.resonance_id.clone());
+        }
+        if !sel.linked_target_ids.contains(&link.target_id) {
+            sel.linked_target_ids.push(link.target_id.clone());
+        }
+    }
+}
+
+/// Execute the `get_active_selection` read-only MCP tool against `snapshot` (`T30.6`).
+pub fn execute_get_active_selection(
+    snapshot: &McpUiSnapshot,
+    args: &Map<String, Value>,
+) -> McpCallToolResult {
+    let include_unlinked = match args.get("include_unlinked_observations") {
+        None | Some(Value::Null) => true,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "'include_unlinked_observations' must be a boolean",
+                );
+            }
+        },
+    };
+    let ppm_margin = match args.get("ppm_margin") {
+        None | Some(Value::Null) => 0.0,
+        Some(v) => match v.as_f64() {
+            Some(m) if m.is_finite() && m >= 0.0 => m,
+            _ => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "'ppm_margin' must be a finite non-negative number",
+                );
+            }
+        },
+    };
+
+    let Some(ref sel) = snapshot.active_selection else {
+        return McpCallToolResult::ok_json(&json!({
+            "has_selection": false,
+            "active_selection": Value::Null,
+            "prompt_markdown": "No active region selection in the workbench.",
+            "evidence_graph_present": snapshot.evidence_graph.is_some(),
+            "overlapping_observations": [],
+            "overlapping_resonances": [],
+            "linked_targets": [],
+            "linked_links": [],
+            "overlapping_alternative_sets": [],
+        }));
+    };
+
+    if let Err(msg) = sel.validate() {
+        return McpCallToolResult::domain_error("invalid_selection_state", msg);
+    }
+
+    let prompt_markdown = format_selection_context_prompt(sel, snapshot.evidence_graph.as_ref());
+    if let Some(ref graph) = snapshot.evidence_graph {
+        let overlap = query_overlapping_evidence(sel, graph, ppm_margin, include_unlinked);
+        McpCallToolResult::ok_json(&json!({
+            "has_selection": true,
+            "active_selection": sel,
+            "prompt_markdown": prompt_markdown,
+            "evidence_graph_present": true,
+            "overlapping_observations": overlap.observations,
+            "overlapping_resonances": overlap.resonances,
+            "linked_targets": overlap.targets,
+            "linked_links": overlap.links,
+            "overlapping_alternative_sets": overlap.alternative_sets,
+        }))
+    } else {
+        McpCallToolResult::ok_json(&json!({
+            "has_selection": true,
+            "active_selection": sel,
+            "prompt_markdown": prompt_markdown,
+            "evidence_graph_present": false,
+            "overlapping_observations": [],
+            "overlapping_resonances": [],
+            "linked_targets": [],
+            "linked_links": [],
+            "overlapping_alternative_sets": [],
+        }))
+    }
+}
+
+/// Execute the `annotate_evidence_region` read-write MCP tool against `snapshot` (`T30.6`).
+pub fn execute_annotate_evidence_region(
+    policy: &McpSecurityPolicy,
+    snapshot: &mut McpUiSnapshot,
+    args: &Map<String, Value>,
+) -> McpCallToolResult {
+    if let Err(sec) = policy.require_write_access("annotate_evidence_region") {
+        return sec.to_tool_error_result();
+    }
+
+    let Some(raw_obs_id) = args.get("observation_id").and_then(Value::as_str) else {
+        return McpCallToolResult::domain_error(
+            "invalid_arguments",
+            "missing required string argument 'observation_id'",
+        );
+    };
+    let obs_id = match validate_nonempty_clean_id(raw_obs_id, "observation_id") {
+        Ok(id) => id,
+        Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+    };
+
+    let mut graph = snapshot.evidence_graph.clone().unwrap_or_default();
+    let existing_obs = graph.observations.iter().find(|o| o.id == obs_id).cloned();
+
+    let experiment = match args.get("experiment") {
+        Some(v) if !v.is_null() => {
+            let Some(raw) = v.as_str() else {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "'experiment' must be a string",
+                );
+            };
+            match parse_experiment_kind_str(raw) {
+                Ok(kind) => kind,
+                Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+            }
+        }
+        _ => {
+            if let Some(ref existing) = existing_obs {
+                existing.experiment.clone()
+            } else if let Some(ref sel) = snapshot.active_selection {
+                sel.experiment.clone()
+            } else {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "missing 'experiment' (no active_selection or existing observation to inherit from)",
+                );
+            }
+        }
+    };
+
+    let experiment_label = match args.get("experiment_label") {
+        Some(v) if !v.is_null() => {
+            let Some(raw) = v.as_str() else {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "'experiment_label' must be a string",
+                );
+            };
+            match clean_optional_text_field(raw, "experiment_label") {
+                Ok(s) => s,
+                Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+            }
+        }
+        _ => existing_obs
+            .as_ref()
+            .map(|o| o.experiment_label.clone())
+            .or_else(|| {
+                snapshot
+                    .active_selection
+                    .as_ref()
+                    .map(|s| s.experiment_label.clone())
+            })
+            .unwrap_or_else(|| experiment_kind_label(&experiment)),
+    };
+
+    let ppm_arg = match parse_opt_finite_f64_arg(args, "ppm") {
+        Ok(v) => v,
+        Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+    };
+    let lo_arg = match parse_opt_finite_f64_arg(args, "lo_ppm") {
+        Ok(v) => v,
+        Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+    };
+    let hi_arg = match parse_opt_finite_f64_arg(args, "hi_ppm") {
+        Ok(v) => v,
+        Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+    };
+    let f1_ppm_arg = match parse_opt_finite_f64_arg(args, "f1_ppm") {
+        Ok(v) => v,
+        Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+    };
+    let f1_lo_arg = match parse_opt_finite_f64_arg(args, "f1_lo_ppm") {
+        Ok(v) => v,
+        Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+    };
+    let f1_hi_arg = match parse_opt_finite_f64_arg(args, "f1_hi_ppm") {
+        Ok(v) => v,
+        Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+    };
+
+    let has_explicit_coords = ppm_arg.is_some()
+        || lo_arg.is_some()
+        || hi_arg.is_some()
+        || f1_ppm_arg.is_some()
+        || f1_lo_arg.is_some()
+        || f1_hi_arg.is_some();
+
+    let anchor = if !has_explicit_coords {
+        if let Some(ref sel) = snapshot.active_selection {
+            let (lo, hi) = sel.ordered_f2_bounds();
+            if let Some((f1_lo, f1_hi)) = sel.ordered_f1_bounds() {
+                SpectralAnchor::CrossPeak2D {
+                    f2_ppm: 0.5 * (lo + hi),
+                    f1_ppm: 0.5 * (f1_lo + f1_hi),
+                    f2_tol_ppm: 0.5 * (hi - lo),
+                    f1_tol_ppm: 0.5 * (f1_hi - f1_lo),
+                }
+            } else {
+                SpectralAnchor::Region1D {
+                    lo_ppm: lo,
+                    hi_ppm: hi,
+                }
+            }
+        } else if let Some(ref existing) = existing_obs {
+            existing.anchor
+        } else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "annotate_evidence_region requires spectral coordinates ('lo_ppm'/'hi_ppm' or 'ppm') or an active_selection",
+            );
+        }
+    } else {
+        let (fallback_lo, fallback_hi) = snapshot
+            .active_selection
+            .as_ref()
+            .map(ActiveRegionSelection::ordered_f2_bounds)
+            .unwrap_or((f64::NAN, f64::NAN));
+        let (lo_ppm, hi_ppm) = match (lo_arg, hi_arg, ppm_arg) {
+            (Some(lo), Some(hi), _) => (lo, hi),
+            (Some(lo), None, Some(p)) => (lo, p.max(lo)),
+            (None, Some(hi), Some(p)) => (p.min(hi), hi),
+            (None, None, Some(p)) => {
+                let tol = if is_carbon_1d_experiment(&experiment) {
+                    0.25
+                } else {
+                    0.03
+                };
+                (p - tol, p + tol)
+            }
+            (None, None, None) if fallback_lo.is_finite() && fallback_hi.is_finite() => {
+                (fallback_lo, fallback_hi)
+            }
+            _ => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "both 'lo_ppm' and 'hi_ppm' (or 'ppm') are required when specifying F2 bounds",
+                );
+            }
+        };
+        if lo_ppm > hi_ppm {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                format!("lo_ppm ({lo_ppm}) must be <= hi_ppm ({hi_ppm})"),
+            );
+        }
+
+        let has_f1 = f1_ppm_arg.is_some()
+            || f1_lo_arg.is_some()
+            || f1_hi_arg.is_some()
+            || (ppm_arg.is_none()
+                && lo_arg.is_none()
+                && hi_arg.is_none()
+                && snapshot
+                    .active_selection
+                    .as_ref()
+                    .is_some_and(ActiveRegionSelection::is_2d));
+
+        if has_f1 {
+            let (f1_lo, f1_hi) = match (f1_lo_arg, f1_hi_arg, f1_ppm_arg) {
+                (Some(lo), Some(hi), _) => (lo, hi),
+                (None, None, Some(p)) => (p - 0.3, p + 0.3),
+                (Some(lo), None, Some(p)) => (lo, p.max(lo)),
+                (None, Some(hi), Some(p)) => (p.min(hi), hi),
+                (None, None, None) => snapshot
+                    .active_selection
+                    .as_ref()
+                    .and_then(ActiveRegionSelection::ordered_f1_bounds)
+                    .unwrap_or((f64::NAN, f64::NAN)),
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "both 'f1_lo_ppm' and 'f1_hi_ppm' (or 'f1_ppm') are required for 2D anchors",
+                    );
+                }
+            };
+            if !f1_lo.is_finite() || !f1_hi.is_finite() || f1_lo > f1_hi {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "2D F1 bounds must be finite with f1_lo_ppm <= f1_hi_ppm",
+                );
+            }
+            let f2_ppm = ppm_arg.unwrap_or(0.5 * (lo_ppm + hi_ppm));
+            let f1_ppm = f1_ppm_arg.unwrap_or(0.5 * (f1_lo + f1_hi));
+            SpectralAnchor::CrossPeak2D {
+                f2_ppm,
+                f1_ppm,
+                f2_tol_ppm: ((hi_ppm - f2_ppm).abs()).max((f2_ppm - lo_ppm).abs()),
+                f1_tol_ppm: ((f1_hi - f1_ppm).abs()).max((f1_ppm - f1_lo).abs()),
+            }
+        } else if let Some(ppm) = ppm_arg {
+            SpectralAnchor::Point1D {
+                ppm,
+                lo_ppm,
+                hi_ppm,
+            }
+        } else {
+            SpectralAnchor::Region1D { lo_ppm, hi_ppm }
+        }
+    };
+
+    let notes = match args.get("notes").or_else(|| args.get("note")) {
+        Some(v) if !v.is_null() => {
+            let Some(raw) = v.as_str() else {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "'notes' must be a string",
+                );
+            };
+            match clean_optional_text_field(raw, "notes") {
+                Ok(s) => s,
+                Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+            }
+        }
+        _ => existing_obs
+            .as_ref()
+            .map(|o| o.notes.clone())
+            .unwrap_or_default(),
+    };
+
+    let referencing = match args.get("referencing") {
+        Some(v) if !v.is_null() => match parse_referencing_audit(v) {
+            Ok(r) => Some(r),
+            Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+        },
+        Some(Value::Null) => None,
+        None => existing_obs.as_ref().and_then(|o| o.referencing.clone()),
+        _ => None,
+    };
+
+    let fit_summary = match args.get("fit_summary") {
+        Some(v) if !v.is_null() => match parse_multiplet_fit_summary(v) {
+            Ok(fs) => Some(fs),
+            Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+        },
+        Some(Value::Null) => None,
+        None => existing_obs.as_ref().and_then(|o| o.fit_summary.clone()),
+        _ => None,
+    };
+
+    let mut assigned_resonance_ids: Vec<String> = match args.get("resonance_ids") {
+        Some(v) if !v.is_null() => {
+            let Some(arr) = v.as_array() else {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "'resonance_ids' must be an array of strings",
+                );
+            };
+            let mut ids = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'resonance_ids' entries must be strings",
+                    );
+                };
+                let clean = match validate_nonempty_clean_id(s, "resonance_ids[]") {
+                    Ok(c) => c,
+                    Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+                };
+                if !ids.contains(&clean) {
+                    ids.push(clean);
+                }
+            }
+            ids
+        }
+        _ => existing_obs
+            .as_ref()
+            .map(|o| o.assigned_resonance_ids.clone())
+            .unwrap_or_default(),
+    };
+
+    let mut created_or_updated_res: Option<ResonanceEntity> = None;
+    if let Some(res_val) = args.get("resonance").filter(|v| !v.is_null()) {
+        let Some(res_obj) = res_val.as_object() else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "'resonance' must be a JSON object",
+            );
+        };
+        let Some(raw_rid) = res_obj.get("id").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "resonance.id must be a string",
+            );
+        };
+        let rid = match validate_nonempty_clean_id(raw_rid, "resonance.id") {
+            Ok(id) => id,
+            Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+        };
+        let Some(raw_nuc) = res_obj.get("nucleus").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "resonance.nucleus must be a string",
+            );
+        };
+        let nucleus = match parse_evidence_nucleus_str(raw_nuc) {
+            Ok(n) => n,
+            Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+        };
+        let Some(shift_ppm) = res_obj
+            .get("shift_ppm")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+        else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "resonance.shift_ppm must be a finite number",
+            );
+        };
+        let sd_ppm = match parse_opt_finite_f64_arg(res_obj, "sd_ppm") {
+            Ok(v) => v,
+            Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+        };
+        let existing_res = graph.resonances.iter().find(|r| r.id == rid).cloned();
+        let label = match res_obj.get("label") {
+            Some(v) if !v.is_null() => {
+                let Some(s) = v.as_str() else {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "resonance.label must be a string",
+                    );
+                };
+                match clean_optional_text_field(s, "resonance.label") {
+                    Ok(c) => c,
+                    Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+                }
+            }
+            _ => existing_res
+                .as_ref()
+                .map(|r| r.label.clone())
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} @ {:.3} ppm",
+                        evidence_nucleus_label(&nucleus),
+                        shift_ppm
+                    )
+                }),
+        };
+
+        let mut observation_ids = existing_res
+            .as_ref()
+            .map(|r| r.observation_ids.clone())
+            .unwrap_or_default();
+        if !observation_ids.contains(&obs_id) {
+            observation_ids.push(obs_id.clone());
+        }
+        let entity = ResonanceEntity {
+            id: rid.clone(),
+            label,
+            nucleus,
+            shift_ppm,
+            sd_ppm,
+            observation_ids,
+        };
+        if let Some(pos) = graph.resonances.iter().position(|r| r.id == rid) {
+            graph.resonances[pos] = entity.clone();
+        } else {
+            graph.resonances.push(entity.clone());
+        }
+        if !assigned_resonance_ids.contains(&rid) {
+            assigned_resonance_ids.push(rid);
+        }
+        created_or_updated_res = Some(entity);
+    }
+
+    for rid in &assigned_resonance_ids {
+        if let Some(res) = graph.resonances.iter_mut().find(|r| &r.id == rid) {
+            if !res.observation_ids.contains(&obs_id) {
+                res.observation_ids.push(obs_id.clone());
+            }
+        }
+    }
+
+    let obs = SpectralObservation {
+        id: obs_id.clone(),
+        experiment,
+        experiment_label,
+        anchor,
+        referencing,
+        fit_summary,
+        assigned_resonance_ids,
+        notes,
+    };
+
+    let updated_existing = if let Some(pos) = graph.observations.iter().position(|o| o.id == obs_id)
+    {
+        graph.observations[pos] = obs.clone();
+        true
+    } else {
+        graph.observations.push(obs.clone());
+        false
+    };
+
+    let mut created_or_updated_link: Option<AssignmentLink> = None;
+    if let Some(link_val) = args.get("assignment_link").filter(|v| !v.is_null()) {
+        let Some(link_obj) = link_val.as_object() else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "'assignment_link' must be a JSON object",
+            );
+        };
+        let Some(raw_lid) = link_obj.get("id").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "assignment_link.id must be a string",
+            );
+        };
+        let link_id = match validate_nonempty_clean_id(raw_lid, "assignment_link.id") {
+            Ok(id) => id,
+            Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+        };
+        let resonance_id = match link_obj.get("resonance_id").and_then(Value::as_str) {
+            Some(raw) => match validate_nonempty_clean_id(raw, "assignment_link.resonance_id") {
+                Ok(id) => id,
+                Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+            },
+            None => {
+                if let Some(ref res) = created_or_updated_res {
+                    res.id.clone()
+                } else {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "assignment_link.resonance_id is required when 'resonance' is omitted",
+                    );
+                }
+            }
+        };
+        let Some(raw_tid) = link_obj.get("target_id").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "assignment_link.target_id must be a string",
+            );
+        };
+        let target_id = match validate_nonempty_clean_id(raw_tid, "assignment_link.target_id") {
+            Ok(id) => id,
+            Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+        };
+        let Some(raw_mode) = link_obj.get("mode").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "assignment_link.mode must be a string",
+            );
+        };
+        let mode = match parse_assignment_mode_str(raw_mode) {
+            Ok(m) => m,
+            Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+        };
+        let Some(confidence) = link_obj
+            .get("confidence")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+        else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "assignment_link.confidence must be a finite number in [0, 1]",
+            );
+        };
+        let locked = match link_obj.get("locked") {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "assignment_link.locked must be a boolean",
+                    );
+                }
+            },
+        };
+        let rationale = match link_obj.get("rationale") {
+            None | Some(Value::Null) => String::new(),
+            Some(v) => match v.as_str() {
+                Some(s) => match clean_optional_text_field(s, "assignment_link.rationale") {
+                    Ok(c) => c,
+                    Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+                },
+                None => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "assignment_link.rationale must be a string",
+                    );
+                }
+            },
+        };
+        let link = AssignmentLink {
+            id: link_id.clone(),
+            resonance_id,
+            target_id,
+            mode,
+            confidence,
+            locked,
+            rationale,
+        };
+        if let Some(pos) = graph.links.iter().position(|l| l.id == link_id) {
+            graph.links[pos] = link.clone();
+        } else {
+            graph.links.push(link.clone());
+        }
+        created_or_updated_link = Some(link);
+    }
+
+    if let Err(errs) = graph.validate() {
+        return evidence_graph_error_to_tool_result(&errs[0]);
+    }
+
+    let counts = json!({
+        "observations": graph.observations.len(),
+        "resonances": graph.resonances.len(),
+        "targets": graph.targets.len(),
+        "links": graph.links.len(),
+        "alternative_sets": graph.alternative_sets.len(),
+    });
+    snapshot.evidence_graph = Some(graph);
+    if let Some(ref mut sel) = snapshot.active_selection {
+        sync_selection_links_for_observation(sel, &obs, created_or_updated_link.as_ref());
+    }
+
+    McpCallToolResult::ok_json(&json!({
+        "status": if updated_existing { "updated" } else { "added" },
+        "observation": obs,
+        "resonance": created_or_updated_res,
+        "assignment_link": created_or_updated_link,
+        "graph_counts": counts,
+    }))
+}
+
+/// Execute the `propose_assignment_alternatives` read-write MCP tool against `snapshot` (`T30.6`).
+pub fn execute_propose_assignment_alternatives(
+    policy: &McpSecurityPolicy,
+    snapshot: &mut McpUiSnapshot,
+    args: &Map<String, Value>,
+) -> McpCallToolResult {
+    if let Err(sec) = policy.require_write_access("propose_assignment_alternatives") {
+        return sec.to_tool_error_result();
+    }
+
+    let Some(raw_id) = args
+        .get("id")
+        .or_else(|| args.get("alternative_set_id"))
+        .and_then(Value::as_str)
+    else {
+        return McpCallToolResult::domain_error(
+            "invalid_arguments",
+            "missing required string argument 'id'",
+        );
+    };
+    let alt_id = match validate_nonempty_clean_id(raw_id, "id") {
+        Ok(id) => id,
+        Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+    };
+
+    let Some(raw_label) = args.get("label").and_then(Value::as_str) else {
+        return McpCallToolResult::domain_error(
+            "invalid_arguments",
+            "missing required string argument 'label'",
+        );
+    };
+    let label = match validate_nonempty_clean_id(raw_label, "label") {
+        Ok(l) => l,
+        Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+    };
+
+    let Some(raw_cands) = args.get("candidates").and_then(Value::as_array) else {
+        return McpCallToolResult::domain_error(
+            "invalid_arguments",
+            "missing required array argument 'candidates'",
+        );
+    };
+
+    let mut candidates = Vec::with_capacity(raw_cands.len());
+    let mut prob_sum = 0.0f64;
+    for (idx, item) in raw_cands.iter().enumerate() {
+        let Some(cobj) = item.as_object() else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                format!("candidates[{idx}] must be a JSON object"),
+            );
+        };
+        let Some(raw_cid) = cobj.get("candidate_id").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                format!("candidates[{idx}].candidate_id must be a string"),
+            );
+        };
+        let candidate_id =
+            match validate_nonempty_clean_id(raw_cid, &format!("candidates[{idx}].candidate_id")) {
+                Ok(id) => id,
+                Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+            };
+        let Some(raw_pairings) = cobj.get("pairings").and_then(Value::as_array) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                format!("candidates[{idx}].pairings must be an array"),
+            );
+        };
+        let mut pairings = Vec::with_capacity(raw_pairings.len());
+        for (pidx, pval) in raw_pairings.iter().enumerate() {
+            let Some(pobj) = pval.as_object() else {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("candidates[{idx}].pairings[{pidx}] must be an object"),
+                );
+            };
+            let Some(raw_rid) = pobj.get("resonance_id").and_then(Value::as_str) else {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("candidates[{idx}].pairings[{pidx}].resonance_id must be a string"),
+                );
+            };
+            let resonance_id = match validate_nonempty_clean_id(raw_rid, "resonance_id") {
+                Ok(id) => id,
+                Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+            };
+            let Some(raw_tid) = pobj.get("target_id").and_then(Value::as_str) else {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("candidates[{idx}].pairings[{pidx}].target_id must be a string"),
+                );
+            };
+            let target_id = match validate_nonempty_clean_id(raw_tid, "target_id") {
+                Ok(id) => id,
+                Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+            };
+            pairings.push(AlternativePairing {
+                resonance_id,
+                target_id,
+            });
+        }
+        let posterior_prob = match parse_opt_finite_f64_arg(cobj, "posterior_prob") {
+            Ok(p) => p,
+            Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+        };
+        if let Some(p) = posterior_prob {
+            prob_sum += p;
+        }
+        let note = match cobj.get("note") {
+            None | Some(Value::Null) => String::new(),
+            Some(v) => match v.as_str() {
+                Some(s) => match clean_optional_text_field(s, "candidate.note") {
+                    Ok(c) => c,
+                    Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+                },
+                None => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!("candidates[{idx}].note must be a string"),
+                    );
+                }
+            },
+        };
+        candidates.push(AssignmentAlternativeCandidate {
+            candidate_id,
+            pairings,
+            posterior_prob,
+            note,
+        });
+    }
+
+    if prob_sum > 1.0 + 1e-6 {
+        return McpCallToolResult::domain_error(
+            "invalid_posterior_sum",
+            format!("candidate posterior_prob sum ({prob_sum:.4}) must not exceed 1.0"),
+        );
+    }
+
+    let alt_set = AssignmentAlternativeSet {
+        id: alt_id.clone(),
+        label,
+        candidates,
+    };
+
+    let mut graph = snapshot.evidence_graph.clone().unwrap_or_default();
+    let updated_existing =
+        if let Some(pos) = graph.alternative_sets.iter().position(|a| a.id == alt_id) {
+            graph.alternative_sets[pos] = alt_set.clone();
+            true
+        } else {
+            graph.alternative_sets.push(alt_set.clone());
+            false
+        };
+
+    if let Err(errs) = graph.validate() {
+        return evidence_graph_error_to_tool_result(&errs[0]);
+    }
+
+    let counts = json!({
+        "observations": graph.observations.len(),
+        "resonances": graph.resonances.len(),
+        "targets": graph.targets.len(),
+        "links": graph.links.len(),
+        "alternative_sets": graph.alternative_sets.len(),
+    });
+    snapshot.evidence_graph = Some(graph);
+    if let Some(ref mut sel) = snapshot.active_selection {
+        let touches_selection = alt_set.candidates.iter().any(|c| {
+            c.pairings.iter().any(|p| {
+                sel.linked_resonance_ids.contains(&p.resonance_id)
+                    || sel.linked_target_ids.contains(&p.target_id)
+            })
+        });
+        if touches_selection && !sel.linked_alternative_set_ids.contains(&alt_set.id) {
+            sel.linked_alternative_set_ids.push(alt_set.id.clone());
+        }
+    }
+
+    McpCallToolResult::ok_json(&json!({
+        "status": if updated_existing { "updated" } else { "added" },
+        "alternative_set": alt_set,
+        "graph_counts": counts,
+    }))
+}
+
+/// MCP tool descriptors for the Phase 30 interactive region-lasso and `EvidenceGraph` loop
+/// (`get_active_selection`, `annotate_evidence_region`, `propose_assignment_alternatives`).
+pub fn region_lasso_tool_descriptors() -> Vec<McpToolDescriptor> {
+    vec![
+        McpToolDescriptor {
+            name: "get_active_selection".to_string(),
+            description: "Inspect the active 1D/2D lasso region selection, prompt-ready Markdown summary, signed-J fitted multiplets, and overlapping EvidenceGraph entries (ReadOnly-safe).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "include_unlinked_observations": {
+                        "type": "boolean",
+                        "description": "Include overlapping SpectralObservation entries not yet linked to a MolecularTarget (default: true)."
+                    },
+                    "ppm_margin": {
+                        "type": "number",
+                        "description": "Optional non-negative chemical-shift overlap margin in ppm around the active window (default: 0.0)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Get Active Region Lasso Selection & Evidence".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "annotate_evidence_region".to_string(),
+            description: "Validate and add or update a SpectralObservation (plus optional ResonanceEntity, notes, MultipletFitSummary, and AssignmentLink) in EvidenceGraph (requires ReadWrite access mode).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "observation_id": {
+                        "type": "string",
+                        "description": "Unique SpectralObservation identifier to create or update."
+                    },
+                    "experiment": {
+                        "type": "string",
+                        "description": "Experiment kind ('1H', '13C', 'HSQC', 'HMBC', 'COSY', 'NOESY', 'TOCSY', 'DEPT135', or custom). Defaults to active_selection experiment."
+                    },
+                    "experiment_label": {
+                        "type": "string",
+                        "description": "Human-readable experiment label. Defaults to active_selection experiment_label."
+                    },
+                    "ppm": {
+                        "type": "number",
+                        "description": "Optional 1D peak center in ppm (creates Point1D anchor)."
+                    },
+                    "lo_ppm": {
+                        "type": "number",
+                        "description": "Lower F2 window bound in ppm (defaults to active_selection lo_ppm)."
+                    },
+                    "hi_ppm": {
+                        "type": "number",
+                        "description": "Upper F2 window bound in ppm (defaults to active_selection hi_ppm)."
+                    },
+                    "f1_ppm": {
+                        "type": "number",
+                        "description": "Optional 2D F1 peak center in ppm (creates CrossPeak2D anchor)."
+                    },
+                    "f1_lo_ppm": {
+                        "type": "number",
+                        "description": "Optional 2D F1 lower bound in ppm."
+                    },
+                    "f1_hi_ppm": {
+                        "type": "number",
+                        "description": "Optional 2D F1 upper bound in ppm."
+                    },
+                    "notes": {
+                        "type": "string",
+                        "description": "Spectroscopic annotation notes attached to the observation."
+                    },
+                    "referencing": {
+                        "type": "object",
+                        "properties": {
+                            "reference_compound": { "type": "string" },
+                            "f2_offset_ppm": { "type": "number" },
+                            "f1_offset_ppm": { "type": ["number", "null"] },
+                            "notes": { "type": "string" }
+                        },
+                        "required": ["reference_compound", "f2_offset_ppm"],
+                        "additionalProperties": false
+                    },
+                    "fit_summary": {
+                        "type": "object",
+                        "properties": {
+                            "multiplicity": { "type": "string" },
+                            "couplings_hz": { "type": "array", "items": { "type": "number" } },
+                            "fwhm_hz": { "type": ["number", "null"] },
+                            "rms_residual": { "type": ["number", "null"] },
+                            "r_squared": { "type": ["number", "null"] },
+                            "integral": { "type": ["number", "null"] }
+                        },
+                        "required": ["multiplicity"],
+                        "additionalProperties": false
+                    },
+                    "resonance_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Existing ResonanceEntity IDs to attach to this observation."
+                    },
+                    "resonance": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "label": { "type": "string" },
+                            "nucleus": { "type": "string" },
+                            "shift_ppm": { "type": "number" },
+                            "sd_ppm": { "type": ["number", "null"] }
+                        },
+                        "required": ["id", "nucleus", "shift_ppm"],
+                        "additionalProperties": false
+                    },
+                    "assignment_link": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "resonance_id": { "type": "string" },
+                            "target_id": { "type": "string" },
+                            "mode": { "type": "string", "enum": ["exact", "collective", "ambiguous"] },
+                            "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                            "locked": { "type": "boolean" },
+                            "rationale": { "type": "string" }
+                        },
+                        "required": ["id", "target_id", "mode", "confidence"],
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["observation_id"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Annotate EvidenceGraph Region Observation".to_string(),
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "propose_assignment_alternatives".to_string(),
+            description: "Validate and register or update a mutually exclusive AssignmentAlternativeSet swap set in EvidenceGraph, failing closed on dangling IDs or Exact-vs-alternative conflicts (requires ReadWrite access mode).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Unique AssignmentAlternativeSet identifier."
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Human-readable description of the swap set."
+                    },
+                    "candidates": {
+                        "type": "array",
+                        "minItems": 2,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "candidate_id": { "type": "string" },
+                                "pairings": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "resonance_id": { "type": "string" },
+                                            "target_id": { "type": "string" }
+                                        },
+                                        "required": ["resonance_id", "target_id"],
+                                        "additionalProperties": false
+                                    }
+                                },
+                                "posterior_prob": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+                                "note": { "type": "string" }
+                            },
+                            "required": ["candidate_id", "pairings"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["id", "label", "candidates"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Propose Ambiguous Swap-Set Assignment Alternatives".to_string(),
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+    ]
+}
+
 /// Clean-room Model Context Protocol JSON-RPC 2.0 server instance.
 #[derive(Clone, Debug)]
 pub struct McpServer {
@@ -1698,6 +3791,8 @@ pub struct McpServer {
     test_panic_probe_enabled: bool,
     /// Untrusted strings harvested from workspace inputs during the current `tools/call`.
     untrusted_taint: RefCell<UntrustedTaintSet>,
+    /// Live UI region-lasso selection and cross-spectrum evidence graph state (`T30.6`).
+    ui_snapshot: McpUiSnapshot,
 }
 
 impl McpServer {
@@ -1709,7 +3804,43 @@ impl McpServer {
             client_name: None,
             test_panic_probe_enabled: false,
             untrusted_taint: RefCell::new(UntrustedTaintSet::default()),
+            ui_snapshot: McpUiSnapshot::default(),
         }
+    }
+
+    /// Borrow the live [`McpUiSnapshot`] attached to this server.
+    pub fn ui_snapshot(&self) -> &McpUiSnapshot {
+        &self.ui_snapshot
+    }
+
+    /// Mutably borrow the live [`McpUiSnapshot`] attached to this server.
+    pub fn ui_snapshot_mut(&mut self) -> &mut McpUiSnapshot {
+        &mut self.ui_snapshot
+    }
+
+    /// Replace the live [`McpUiSnapshot`] attached to this server.
+    pub fn set_ui_snapshot(&mut self, snapshot: McpUiSnapshot) {
+        self.ui_snapshot = snapshot;
+    }
+
+    /// Update the active 1D/2D region selection on this server.
+    pub fn set_active_selection(&mut self, selection: Option<ActiveRegionSelection>) {
+        self.ui_snapshot.active_selection = selection;
+    }
+
+    /// Borrow the active 1D/2D region selection on this server.
+    pub fn active_selection(&self) -> Option<&ActiveRegionSelection> {
+        self.ui_snapshot.active_selection.as_ref()
+    }
+
+    /// Update the [`EvidenceGraph`] attached to this server.
+    pub fn set_evidence_graph(&mut self, graph: Option<EvidenceGraph>) {
+        self.ui_snapshot.evidence_graph = graph;
+    }
+
+    /// Borrow the [`EvidenceGraph`] attached to this server.
+    pub fn evidence_graph(&self) -> Option<&EvidenceGraph> {
+        self.ui_snapshot.evidence_graph.as_ref()
     }
 
     /// Register one untrusted, file-derived string for success-path output scrubbing.
@@ -2028,6 +4159,9 @@ impl McpServer {
                     | "classify_excited_state"
                     | "write_curated_peak_tsv"
                     | "export_nmrstar_shifts"
+                    | "get_active_selection"
+                    | "annotate_evidence_region"
+                    | "propose_assignment_alternatives"
             )
         {
             return Err(JsonRpcError {
@@ -2055,6 +4189,15 @@ impl McpServer {
             "classify_excited_state" => self.tool_classify_excited_state(&args_map),
             "write_curated_peak_tsv" => self.tool_write_curated_peak_tsv(&args_map),
             "export_nmrstar_shifts" => self.tool_export_nmrstar_shifts(&args_map),
+            "get_active_selection" => execute_get_active_selection(&self.ui_snapshot, &args_map),
+            "annotate_evidence_region" => {
+                execute_annotate_evidence_region(&self.policy, &mut self.ui_snapshot, &args_map)
+            }
+            "propose_assignment_alternatives" => execute_propose_assignment_alternatives(
+                &self.policy,
+                &mut self.ui_snapshot,
+                &args_map,
+            ),
             "__test_panic_probe" => {
                 panic!("simulated internal tool panic for MCP catch_unwind guard verification");
             }
@@ -7063,7 +9206,7 @@ pub fn generate_mcp_client_config_pretty(
 // ============================================================================
 
 fn builtin_tool_descriptors() -> Vec<McpToolDescriptor> {
-    vec![
+    let mut tools = vec![
         McpToolDescriptor {
             name: "inspect_nmr_directory".to_string(),
             description: "Classify a sandboxed NMR workspace folder or archive (Bruker pdata/ser/pulseprogram, Varian procpar, NMRPipe, Sparky .ucsf, FASTA, NMR-STAR, NEF) and decode acquisition physics.".to_string(),
@@ -7923,7 +10066,9 @@ fn builtin_tool_descriptors() -> Vec<McpToolDescriptor> {
                 open_world_hint: false,
             },
         },
-    ]
+    ];
+    tools.extend(region_lasso_tool_descriptors());
+    tools
 }
 
 fn require_params_object(
