@@ -3,7 +3,7 @@
 Beyond macromolecular multidimensional assignment, FERRIC includes a complete clean-room analytical 1D NMR and diffusion studio (`nmr-core::nmr1d`, `multiplet`, `dosy`, `nmr-gpu::dosy_gpu`, `nmr-gui::stack1d_panel`, `dosy_panel`) tightly integrated with the **`Octet` 2D Chemical Structure Studio**.
 
 > [!IMPORTANT] Validation Scope (Synthetic Forward-Model Self-Consistency)
-> Quantitative accuracy numbers in this chapter (Voigt coalesced-shoulder deconvolution, roofed `AB`/`ABX` Hoye `J`-tree recovery, ISO GUM `qNMR` molar purity, and discrete `BIC` / Tikhonov `ILT` `DOSY` diffusivity recovery across `T14.1`–`T14.4`) are **synthetic forward-model self-consistency evaluations** (plus exact $2^N$ quantum spin-$1/2$ Hamiltonian cross-checks). **`0` real deposited raw small-molecule 1D `fid`s, wet-lab certified `qNMR` reference mixtures (`NIST`/`USP` CRMs), or experimental pseudo-2D `DOSY` `ser` datasets have been evaluated end-to-end yet**; external experimental repository validation is tracked openly under follow-ups **`F14`** and **`F16`**.
+> Quantitative accuracy numbers in this chapter (Voigt coalesced-shoulder deconvolution, roofed `AB`/`ABX` Hoye `J`-tree recovery, second-order signed-$J$ QM multiplet lineshape fitting via `nmr-core::qm_multiplet`, ISO GUM `qNMR` molar purity, and discrete `BIC` / Tikhonov `ILT` `DOSY` diffusivity recovery across `T14.1`–`T14.4` and `T30.1`–`T30.7`) are **synthetic forward-model self-consistency evaluations** (plus exact $2^N$ quantum spin-$1/2$ Hamiltonian cross-checks). **`0` real deposited raw small-molecule 1D `fid`s, wet-lab certified `qNMR` reference mixtures (`NIST`/`USP` CRMs), or experimental pseudo-2D `DOSY` `ser` datasets have been evaluated end-to-end yet**; external experimental repository validation is tracked openly under follow-ups **`F14`** and **`F16`**.
 
 > [!TIP] Interactive Tours & HD Video (SYNTHETIC SHOWCASE · `F14`/`F16` Open)
 > Explore **[Module 06: 1D Multiplets, qNMR & Octet](tours/06_nmr1d_multiplet_qnmr_octet.html)** and **[Module 07: DOSY Diffusion & Rh Sizing](tours/07_dosy_diffusion.html)** (`60 fps` live parameter sliders + `1280×720` HD video; synthetic forward-model demonstrations), or browse **[All 8 Module Tours](tours/index.html)**.
@@ -42,6 +42,33 @@ Each integral region supports three baseline modes (`None`, `Explicit { bias, sl
 1. **16 Canonical Multiplet Classes**: Classifies `s`, `br s`, `d`, `t`, `q`, `quint`, `sext`, `sept`, `dd`, `ddd`, `dt`, `td`, `dq`, `qd`, `tt`, and `m` (complex/higher-order fallback).
 2. **Second-Order Roofing ("Leaning") Correction**: When coupled nuclei share nearby chemical shifts ($\Delta\nu / J \sim 2.5\text{–}8.0$), inner lines intensify by $1 + \sin 2\theta$ while outer lines weaken by $1 - \sin 2\theta$ ($\tan 2\theta = J / \Delta\nu$; Pople, Schneider & Bernstein 1959). `analyze_multiplet_peaks` optimizes roofing angle $\theta$, Rayleigh linewidth coalescence, and multi-Lorentzian cross-talk simultaneously, recovering $|J|$ within **`< 0.20 Hz`** even on strongly roofed `AB`, `ABX`, `A2X`, and `A3X` spin systems ($\Delta\nu / J = 2.5..3.2$).
 3. **Closed-Form `AB` Quartet Solver & Exact $2^N$ Quantum Hamiltonian Validator**: Includes `solve_ab_quartet` ($\Delta\nu_{AB} = \sqrt{(\nu_1 - \nu_4)(\nu_2 - \nu_3)}$, $|J_{AB}| = |\nu_1 - \nu_2|$) and an exact $2^N \times 2^N$ secular spin-$1/2$ density-matrix / Hamiltonian eigensolver (`simulate_exact_spin_half_multiplet` for `1..=8` spins) to verify second-order line positions and intensities.
+
+### General $N$-Spin Signed-$J$ Quantum-Mechanical Multiplet Fitter (`nmr-core::qm_multiplet`, `ferric nmr1d qm-fit`)
+
+When strong second-order coupling ($\Delta\nu / |J| \lesssim 4$) splits lines asymmetrically or bends multiplet roofs beyond first-order Hoye trees, `nmr-core::qm_multiplet` (`simulate_qm_transitions`, `evaluate_qm_spectrum`, `fit_qm_multiplet`) fits exact $2^N$ quantum-mechanical lineshapes directly against observed 1D regions for `1..=10` coupled spin-$1/2$ nuclei (`MAX_QM_SPINS = 10`):
+
+1. **$M_z$-Blocked Hamiltonian & Pure-Rust Householder + QL Eigensolver**: Computational basis states partition into spin-up blocks $k = 0 \dots N$ (largest block $\binom{10}{5} = 252$ at $N = 10$), diagonalized deterministically via `symmetric_eigen_householder_ql` (Pople, Schneider & Bernstein 1959; Wilkinson 1965). Transition intensities satisfy $\sum I = N_{\text{active}}$ and support passive unexcited heteronuclei (`"active": false`, e.g. an $X$ spin in `ABX`).
+2. **Golub-Pereyra VarPro + Levenberg-Marquardt & Relative Sign Recovery**: `fit_qm_multiplet` evaluates area-coherent pseudo-Voigt profiles (`fwhm_hz`, Gaussian mixing fraction `gaussian_fraction` $\in [0, 1]$), projects linear `scale`, `baseline_offset`, and `baseline_slope` analytically via $3\times 3$ normal equations, and refines shifts $\delta_i$ and signed couplings $J_{ij}$ via damped Levenberg-Marquardt (Castellano & Bothner-By 1964; Golub & Pereyra 1973). Because an isolated isotropic spin Hamiltonian is invariant under simultaneous inversion of all $J_{ij} \to -J_{ij}$, 1D lineshapes determine **relative** coupling signs; enabling `--try-sign-flips` (default on $N \ge 3$ systems) automatically probes single- and pairwise-coupling sign reversals so negative geminal ${}^2J$ (`-7.76`, `-12.4`, `-16.2 Hz`) and negative long-range ${}^4J$ (`-0.30 Hz`) couplings are recovered relative to positive vicinal ${}^3J > 0$ even when initialized with wrong positive guesses.
+3. **JSON/TSV Inputs & Outputs (`ferric nmr1d qm-fit`)**:
+   - **Spectrum input (`--in`)**: Accepts frequency-domain 1D TSV/CSV (`ppm\treal`, optional `# obs_mhz=<MHz>` header), `Spectrum1D` / `TimeDomain1D` JSON, simplified `{"ppm_grid": [...], "observed": [...], "field_mhz": ...}` JSON (optionally embedding `spin_system`), `JCAMP-DX`, `.jdf`, or Bruker `pdata` (`--region <hi:lo>` crops a multiplet window from a full spectrum).
+   - **Spin-system input (`--spin-system`)**: Accepts a `QmSpinSystem` JSON (`spins`: `[{"label", "shift_ppm", "active"}]`, `couplings`: `[{"spin_i", "spin_j", "j_hz"}]`, optional `field_mhz`) or a bundled JSON object with optional `lineshape`, `fit_config`, and `region`. For out-of-window passive heteronuclei (`"active": false`), pass `--fix-shifts` so LM optimizes signed couplings without perturbing the unobserved heteronuclear shift.
+   - **Outputs**: `--out <fitted.tsv>` writes a 4-column TSV (`ppm`, `observed`, `fitted`, `residual`, where `residual = fitted - observed`) with `#` metadata headers (`r_squared`, `rms_residual`, per-spin shifts + standard errors, and signed `j_hz` + standard errors); `--json-out <fit.json>` writes the complete `QmFitCliReport` JSON (`fitted_system`, `lineshape`, `transitions`, `param_std_errors`, `r_squared`, `rms_residual`, `normalized_rms`, `iterations`, `converged`, `sign_flips_tested`).
+
+```json
+{
+  "spins": [
+    { "label": "Ha", "shift_ppm": 4.185, "active": true },
+    { "label": "Hb", "shift_ppm": 4.107, "active": true },
+    { "label": "Hc", "shift_ppm": 4.040, "active": true }
+  ],
+  "couplings": [
+    { "spin_i": 0, "spin_j": 1, "j_hz": 11.20 },
+    { "spin_i": 0, "spin_j": 2, "j_hz": 7.30 },
+    { "spin_i": 1, "spin_j": 2, "j_hz": 9.60 }
+  ],
+  "field_mhz": 400.0
+}
+```
 
 ---
 
@@ -116,6 +143,18 @@ The interactive **`📚 1D Stack & Kinetics`** panel (`nmr-gui::stack1d_panel`, 
 
 Includes **interval FFT cross-correlation peak alignment** (`align_traces_interval_fft`; Savorani, Tomasi & Engelsen 2010) to remove small pH/temperature peak drift prior to difference or arrayed integral kinetics export (`TSV`, `SVG`, `PNG`).
 
+### Unified 3-Zone Small-Molecule Workbench, Evidence Graph & Clickable Dossier (`v0.20.0`)
+
+For small-molecule structure elucidation in `ferric-gui` (`octet_canvas`, `stack1d_panel`), FERRIC links interactive 2D chemical sketching, live shift prediction, QM multiplet refinement, cross-spectrum evidence auditing, and self-contained reporting into one local workflow (`docs/specs/24-small-molecule-qm-fitting-and-workbench.md`):
+
+1. **Effortless 2D Sketch-to-Predict (`octet_canvas`)**: Assign heteroatoms with single keystrokes (`C`, `N`, `O`, `S`, `P`, `F`, `L` Cl, `B` Br, `I`), drop template rings (benzene, cyclohexane, cyclopentane, pyridine) or functional-group sprouts (`OH`, `OMe`, `NH2`, `CO2H`, `CF3`, `CN`), toggle bonds via pointer dragging, paste `SMILES`/`MOL`/`CDXML`, and trigger `< 10 ms` debounced `GNN + HOSE` ${}^{1}\text{H}$/${}^{13}\text{C}$ predictions (`wasm32`-safe monotonic clock).
+2. **Unified 3-Zone Studio (`stack1d_panel`)**:
+   - **Zone 1 (Main 1D Canvas)**: Overlay `Measured`, `Fitted trace`, and aligned `Residual` difference traces with hover/click selection and 1D/2D region-lasso drag selection.
+   - **Zone 2 (Right Inspector)**: Interactive 2D structure with bidirectional atom <-> 1D peak <-> 2D `HSQC` highlight rings, provisional diagnostics (RMS residual, proton-count discrepancies, unassigned lines), and a zoomed **Signal detail** card showing signed-$J$ couplings with 1-click **Refine** (`fit_qm_multiplet`).
+   - **Zone 3 (Bottom Tabbed Drawer)**: Coordinated **Signals / Peaks / Integrals / Assignments / Residuals / Simulation** tabs with inline residual sparklines and 1-click zoom-to-signal.
+3. **Auditable 3-Layer Cross-Spectrum Evidence Graph (`nmr-core::evidence_graph`)**: Separates anchored **Observations** (`SpectralObservation`: `Point1D`, `Region1D`, `CrossPeak2D`, `ReferencingAudit`, `MultipletFitSummary`), shared **Resonance Entities** (`ResonanceEntity`), and **Molecular Targets** (`MolecularTarget`) connected by explicit `Exact`, `Collective`, or `Ambiguous` `AssignmentLink` edges plus mutually exclusive `AssignmentAlternativeSet` swap sets (for unresolved diastereotopic $\text{CH}_2$ protons, geminal methyls, or competing regioisomers) validated by `EvidenceGraph::validate()`.
+4. **Region-Lasso -> MCP Agent Loop & Zero-CDN Dossiers**: Dragging a 1D or 2D region lasso populates `UiRegionSelection` / `ActiveRegionSelection` (ppm bounds, RMS/max residual, nearby peaks, fitted signed-$J$ multiplets, linked evidence IDs) for 1-click **"Copy Selection Context"** or live MCP collaboration (`get_active_selection`, `annotate_evidence_region`, `propose_assignment_alternatives`; [Chapter 6](06-mcp-and-cli-reference.md)). Complete sessions export as single-file zero-CDN interactive HTML5+SVG dossiers (`dossier_export::render_assignment_dossier_html`) and matching `%PDF-1.4` vector reports (`fig_pdf::render_assignment_dossier_pdf`) with bidirectional atom <-> multiplet <-> 2D highlighting, swap-set badges, referencing audits, and unassigned residual windows.
+
 ![Analytical 1D multiplet J-tree, kinetics stack and qNMR](../assets/04_nmr1d_multiplet_stack.svg)
 *Figure 5.1: Deterministic `ferric export-fig --panel nmr1d-stack` showcase of recursive Hoye `ddd` `J`-coupling splitting trees, a 5-timepoint arrayed reaction stack, and ISO GUM internal-standard `qNMR` purity metrology (synthetic forward-model showcase).*
 
@@ -184,14 +223,19 @@ ferric nmr1d qnmr --in ./out/spec1d.tsv \
   --analyte-mass-mg 12.40 --analyte-mw 180.16 --analyte-region 2.42:2.28:3:Ac \
   --out ./out/qnmr.tsv --json-out ./out/qnmr_report.json
 
-# 4. Discrete BIC Stejskal-Tanner / BPP-LED DOSY fit, opt-in Tikhonov ILT & Stokes-Einstein MW
+# 4. Fit second-order N-spin QM multiplet with automatic signed-J sign recovery & pseudo-Voigt mixing
+ferric nmr1d qm-fit --in ./out/spec1d.tsv --spin-system ./data/abc_init.json \
+  --region 4.30:3.90 --fwhm 1.4 --gaussian-fraction 0.15 --fit-gaussian \
+  --try-sign-flips --max-iters 100 --out ./out/qm_fitted.tsv --json-out ./out/qm_fit.json
+
+# 5. Discrete BIC Stejskal-Tanner / BPP-LED DOSY fit, opt-in Tikhonov ILT & Stokes-Einstein MW
 ferric dosy fit --in ./data/mixture_decay.tsv --exp-dir ./data/mixture_dosy/10 \
   --criterion bic --solvent CDCl3 --temp-k 298.15 --engine auto --out ./out/dosy_bic.tsv
 ferric dosy ilt --in ./data/mixture_decay.tsv --exp-dir ./data/mixture_dosy/10 \
   --strategy gcv --out ./out/dosy_ilt.tsv
 ferric dosy mw --d 7.8e-10 --solvent CDCl3 --temp-k 298.15
 
-# 5. Predict small-molecule 1H/13C shifts with GNN+HOSE+Additivity ensemble & optional local ONMR v2 table
+# 6. Predict small-molecule 1H/13C shifts with GNN+HOSE+Additivity ensemble & optional local ONMR v2 table
 ferric chem --smiles "CN1C=NC2=C1C(=O)N(C(=O)N2C)C" --solvent CDCl3 --mhz 600 --predictor ensemble --details --per-atom-out ./out/caffeine_shifts.tsv
 ferric chem --build-hose --in ./nmrshiftdb2withsignals.sd --out ./out/local_full.onmr
 ferric chem --eval --in ./heldout_exp.sd --predictor ensemble

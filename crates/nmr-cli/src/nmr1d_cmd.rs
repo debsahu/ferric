@@ -1,6 +1,7 @@
-//! CLI subcommands (`ferric nmr1d process`, `ferric nmr1d multiplet`, `ferric nmr1d qnmr`)
-//! for analytical 1D small-molecule & biomolecular NMR digital signal processing, recursive
-//! multiplet `J`-coupling tree analysis, publication journal characterization formatting,
+//! CLI subcommands (`ferric nmr1d process`, `ferric nmr1d multiplet`, `ferric nmr1d qnmr`,
+//! `ferric nmr1d qm-fit`) for analytical 1D small-molecule & biomolecular NMR digital signal
+//! processing, recursive multiplet `J`-coupling tree analysis, general N-spin signed-J
+//! quantum-mechanical multiplet fitting, publication journal characterization formatting,
 //! `Octet` 2D chemical-structure atom-assignment linking, and internal-standard quantitative
 //! NMR (`qNMR`) purity metrology.
 //!
@@ -45,6 +46,9 @@ use nmr_core::nmr1d::{
     VoigtPeak1D, ZeroFill1D,
 };
 use nmr_core::octet_mol::{parse_smiles, read_mol, read_sdf, Molecule};
+use nmr_core::qm_multiplet::{
+    fit_qm_multiplet, QmCoupling, QmFitConfig, QmFitResult, QmLineshapeConfig, QmSpin, QmSpinSystem,
+};
 
 /// Usage text for `ferric nmr1d`.
 pub fn nmr1d_usage() -> &'static str {
@@ -75,7 +79,12 @@ pub fn nmr1d_usage() -> &'static str {
      \x20                           [--analyte-name <name>] [--analyte-mw <g_mol>] [--analyte-mw-sigma 0.0]\n\
      \x20                           [--analyte-mass-mg <mg>] [--analyte-mass-sigma-mg 0.0] [--volume-ml <mL>] [--volume-sigma-ml <mL>]\n\
      \x20                           [--signal <H:integral[:sigma][:label][:t1]> ...] [--d1-s <s>] [--aq-s <s>] [--flip-deg 90.0]\n\
-     \x20                           [--replicates-json <tubes.json>] [--out <qnmr.tsv>] [--json-out <qnmr.json>]\n"
+     \x20                           [--replicates-json <tubes.json>] [--out <qnmr.tsv>] [--json-out <qnmr.json>]\n\
+     \x20 ferric nmr1d qm-fit    --in <spec.tsv|spec.json|spec.jdf|spec.jdx|pdata_dir> [--spin-system <spin.json>]\n\
+     \x20                           [--region <hi:lo>] [--mhz <f64>] [--fwhm <hz>] [--gaussian-fraction <0..1>]\n\
+     \x20                           [--fit-gaussian] [--try-sign-flips | --no-sign-flips] [--max-iters <N>]\n\
+     \x20                           [--j-bound <hz>] [--no-baseline] [--fix-shifts] [--fix-couplings]\n\
+     \x20                           [--out <fitted.tsv>] [--json-out <fit.json>]\n"
 }
 
 /// Top-level dispatcher for `ferric nmr1d <subcommand>`.
@@ -88,6 +97,7 @@ pub fn run_nmr1d_cli(args: &[String]) -> Result<(), String> {
         "process" => run_nmr1d_process(&args[1..]),
         "multiplet" | "multiplets" => run_nmr1d_multiplet(&args[1..]),
         "qnmr" => run_nmr1d_qnmr(&args[1..]),
+        "qm-fit" | "qmfit" => run_nmr1d_qm_fit(&args[1..]),
         other => Err(format!(
             "unknown `nmr1d` subcommand {other:?}\n\n{}",
             nmr1d_usage()
@@ -2026,5 +2036,860 @@ fn run_nmr1d_qnmr(args: &[String]) -> Result<(), String> {
             ""
         }
     );
+    Ok(())
+}
+
+// ============================================================================
+// Subcommand 4: `ferric nmr1d qm-fit`
+// ============================================================================
+
+const MAX_QM_FIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_QM_FIT_POINTS: usize = 2_097_152;
+
+fn default_spin_active() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct QmSpinInputJson {
+    label: String,
+    shift_ppm: f64,
+    #[serde(default = "default_spin_active")]
+    active: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct QmCouplingInputJson {
+    spin_i: usize,
+    spin_j: usize,
+    j_hz: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct QmSpinSystemInputJson {
+    spins: Vec<QmSpinInputJson>,
+    #[serde(default)]
+    couplings: Vec<QmCouplingInputJson>,
+    #[serde(default, alias = "obs_mhz", alias = "mhz")]
+    field_mhz: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct QmLineshapeInputJson {
+    #[serde(default = "default_fwhm_hz")]
+    fwhm_hz: f64,
+    #[serde(default)]
+    gaussian_fraction: f64,
+    #[serde(default = "default_scale")]
+    scale: f64,
+    #[serde(default)]
+    baseline_offset: f64,
+    #[serde(default)]
+    baseline_slope: f64,
+}
+
+fn default_fwhm_hz() -> f64 {
+    1.0
+}
+
+fn default_scale() -> f64 {
+    1.0
+}
+
+impl From<QmLineshapeInputJson> for QmLineshapeConfig {
+    fn from(v: QmLineshapeInputJson) -> Self {
+        Self {
+            fwhm_hz: v.fwhm_hz,
+            gaussian_fraction: v.gaussian_fraction,
+            scale: v.scale,
+            baseline_offset: v.baseline_offset,
+            baseline_slope: v.baseline_slope,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+struct QmFitConfigInputJson {
+    max_iters: usize,
+    lambda_init: f64,
+    tol_cost: f64,
+    tol_step: f64,
+    fit_shifts: bool,
+    fit_couplings: bool,
+    fit_fwhm: bool,
+    fit_gaussian_fraction: bool,
+    fit_baseline: bool,
+    try_sign_flips: bool,
+    shift_bounds_ppm: Option<(f64, f64)>,
+    j_bound_hz: f64,
+}
+
+impl Default for QmFitConfigInputJson {
+    fn default() -> Self {
+        let d = QmFitConfig::default();
+        Self {
+            max_iters: d.max_iters,
+            lambda_init: d.lambda_init,
+            tol_cost: d.tol_cost,
+            tol_step: d.tol_step,
+            fit_shifts: d.fit_shifts,
+            fit_couplings: d.fit_couplings,
+            fit_fwhm: d.fit_fwhm,
+            fit_gaussian_fraction: d.fit_gaussian_fraction,
+            fit_baseline: d.fit_baseline,
+            try_sign_flips: d.try_sign_flips,
+            shift_bounds_ppm: d.shift_bounds_ppm,
+            j_bound_hz: d.j_bound_hz,
+        }
+    }
+}
+
+impl From<QmFitConfigInputJson> for QmFitConfig {
+    fn from(v: QmFitConfigInputJson) -> Self {
+        Self {
+            max_iters: v.max_iters,
+            lambda_init: v.lambda_init,
+            tol_cost: v.tol_cost,
+            tol_step: v.tol_step,
+            fit_shifts: v.fit_shifts,
+            fit_couplings: v.fit_couplings,
+            fit_fwhm: v.fit_fwhm,
+            fit_gaussian_fraction: v.fit_gaussian_fraction,
+            fit_baseline: v.fit_baseline,
+            try_sign_flips: v.try_sign_flips,
+            shift_bounds_ppm: v.shift_bounds_ppm,
+            j_bound_hz: v.j_bound_hz,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct QmSpinBundleJson {
+    #[serde(alias = "initial", alias = "system", alias = "initial_system")]
+    spin_system: Option<QmSpinSystemInputJson>,
+    #[serde(default)]
+    spins: Option<Vec<QmSpinInputJson>>,
+    #[serde(default)]
+    couplings: Vec<QmCouplingInputJson>,
+    #[serde(default, alias = "obs_mhz", alias = "mhz")]
+    field_mhz: Option<f64>,
+    #[serde(default, alias = "initial_lineshape")]
+    lineshape: Option<QmLineshapeInputJson>,
+    #[serde(default, alias = "config")]
+    fit_config: Option<QmFitConfigInputJson>,
+    #[serde(default)]
+    region: Option<(f64, f64)>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct QmSpectrumJson {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(alias = "ppm")]
+    ppm_grid: Vec<f64>,
+    #[serde(alias = "real", alias = "intensity", alias = "intensities")]
+    observed: Vec<f64>,
+    #[serde(default, alias = "obs_mhz", alias = "mhz")]
+    field_mhz: Option<f64>,
+    #[serde(default, alias = "initial", alias = "system", alias = "initial_system")]
+    spin_system: Option<QmSpinSystemInputJson>,
+    #[serde(default)]
+    spins: Option<Vec<QmSpinInputJson>>,
+    #[serde(default)]
+    couplings: Vec<QmCouplingInputJson>,
+    #[serde(default, alias = "initial_lineshape")]
+    lineshape: Option<QmLineshapeInputJson>,
+    #[serde(default, alias = "config")]
+    fit_config: Option<QmFitConfigInputJson>,
+    #[serde(default)]
+    region: Option<(f64, f64)>,
+}
+
+/// Structured JSON report emitted by `ferric nmr1d qm-fit --json-out`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QmFitCliReport {
+    pub spectrum_name: String,
+    pub field_mhz: f64,
+    pub num_points: usize,
+    pub ppm_min: f64,
+    pub ppm_max: f64,
+    pub initial_system: QmSpinSystem,
+    pub fit_config: QmFitConfig,
+    pub fit_result: QmFitResult,
+    pub ppm_grid: Vec<f64>,
+    pub observed_trace: Vec<f64>,
+}
+
+struct LoadedQmSpectrumInput {
+    name: String,
+    ppm_grid: Vec<f64>,
+    observed: Vec<f64>,
+    explicit_mhz: Option<f64>,
+    embedded_bundle: Option<QmSpinBundleJson>,
+}
+
+fn read_bounded_text(path: &Path, label: &str) -> Result<String, String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("failed to stat {label} {}: {e}", path.display()))?;
+    if meta.len() > MAX_QM_FIT_FILE_BYTES {
+        return Err(format!(
+            "{label} {} ({} bytes) exceeds {} bytes limit",
+            path.display(),
+            meta.len(),
+            MAX_QM_FIT_FILE_BYTES
+        ));
+    }
+    fs::read_to_string(path).map_err(|e| format!("failed to read {label} {}: {e}", path.display()))
+}
+
+fn try_parse_freq_tsv(
+    text: &str,
+    fallback_name: &str,
+) -> Result<Option<LoadedQmSpectrumInput>, String> {
+    let mut meta: BTreeMap<String, String> = BTreeMap::new();
+    let mut header_cols: Vec<String> = Vec::new();
+    let mut header_seen = false;
+    let mut ppm_grid = Vec::new();
+    let mut observed = Vec::new();
+
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(comment) = line.strip_prefix('#') {
+            for part in comment.split([';', ',']) {
+                if let Some((k, v)) = part.split_once('=') {
+                    meta.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            continue;
+        }
+        let fields: Vec<&str> = line
+            .split(['\t', ','])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if fields.len() < 2 {
+            return Err(format!(
+                "malformed 1D TSV row at line {} (expected >= 2 columns): {line:?}",
+                line_idx + 1
+            ));
+        }
+        if ppm_grid.is_empty() && !header_seen && fields[0].parse::<f64>().is_err() {
+            header_cols = fields.iter().map(|s| s.to_ascii_lowercase()).collect();
+            header_seen = true;
+            continue;
+        }
+        if ppm_grid.len() >= MAX_QM_FIT_POINTS {
+            return Err(format!(
+                "1D TSV input exceeds {MAX_QM_FIT_POINTS} points limit"
+            ));
+        }
+        let ppm = fields[0].parse::<f64>().map_err(|e| {
+            format!(
+                "invalid ppm value {:?} at line {}: {e}",
+                fields[0],
+                line_idx + 1
+            )
+        })?;
+        let obs = fields[1].parse::<f64>().map_err(|e| {
+            format!(
+                "invalid intensity value {:?} at line {}: {e}",
+                fields[1],
+                line_idx + 1
+            )
+        })?;
+        if !ppm.is_finite() || !obs.is_finite() {
+            return Err(format!("non-finite value at TSV line {}", line_idx + 1));
+        }
+        ppm_grid.push(ppm);
+        observed.push(obs);
+    }
+
+    let first_col = header_cols.first().map(String::as_str).unwrap_or("");
+    let is_fid = meta
+        .get("domain")
+        .is_some_and(|d| d.eq_ignore_ascii_case("time") || d.eq_ignore_ascii_case("fid"))
+        || matches!(first_col, "t" | "t_s" | "time" | "time_s" | "sample");
+    if is_fid {
+        return Ok(None);
+    }
+    if ppm_grid.len() < 5 {
+        return Err("1D TSV spectrum requires at least 5 numeric points".to_string());
+    }
+
+    let explicit_mhz = meta
+        .get("obs_mhz")
+        .or_else(|| meta.get("field_mhz"))
+        .or_else(|| meta.get("mhz"))
+        .map(|s| {
+            s.parse::<f64>()
+                .map_err(|_| format!("invalid obs_mhz metadata {s:?} in TSV header"))
+        })
+        .transpose()?;
+    if let Some(m) = explicit_mhz {
+        if !m.is_finite() || m <= 0.0 {
+            return Err(format!("TSV metadata obs_mhz={m} must be finite and > 0"));
+        }
+    }
+    let name = meta
+        .get("name")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| fallback_name.to_string());
+
+    Ok(Some(LoadedQmSpectrumInput {
+        name,
+        ppm_grid,
+        observed,
+        explicit_mhz,
+        embedded_bundle: None,
+    }))
+}
+
+fn load_qm_spectrum_input(
+    path: &Path,
+    mhz_override: Option<f64>,
+) -> Result<LoadedQmSpectrumInput, String> {
+    let fallback_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("qm_spectrum")
+        .to_string();
+
+    if path.is_file() {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "json" {
+            let txt = read_bounded_text(path, "spectrum JSON")?;
+            let val: serde_json::Value = serde_json::from_str(&txt)
+                .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
+            let obj = val
+                .as_object()
+                .ok_or_else(|| format!("{} must contain a JSON object", path.display()))?;
+            if obj.contains_key("ppm_grid") || obj.contains_key("ppm") {
+                let parsed: QmSpectrumJson = serde_json::from_value(val)
+                    .map_err(|e| format!("invalid QM spectrum JSON {}: {e}", path.display()))?;
+                if parsed.ppm_grid.len() != parsed.observed.len() || parsed.ppm_grid.len() < 5 {
+                    return Err(format!(
+                        "{}: ppm_grid ({}) and observed ({}) must have identical length >= 5",
+                        path.display(),
+                        parsed.ppm_grid.len(),
+                        parsed.observed.len()
+                    ));
+                }
+                if parsed.ppm_grid.len() > MAX_QM_FIT_POINTS {
+                    return Err(format!(
+                        "{} exceeds {MAX_QM_FIT_POINTS} points limit",
+                        path.display()
+                    ));
+                }
+                let has_embedded = parsed.spin_system.is_some() || parsed.spins.is_some();
+                let embedded_bundle = has_embedded.then_some(QmSpinBundleJson {
+                    spin_system: parsed.spin_system,
+                    spins: parsed.spins,
+                    couplings: parsed.couplings,
+                    field_mhz: parsed.field_mhz,
+                    lineshape: parsed.lineshape,
+                    fit_config: parsed.fit_config,
+                    region: parsed.region,
+                });
+                return Ok(LoadedQmSpectrumInput {
+                    name: parsed.name.unwrap_or(fallback_name),
+                    ppm_grid: parsed.ppm_grid,
+                    observed: parsed.observed,
+                    explicit_mhz: parsed.field_mhz,
+                    embedded_bundle,
+                });
+            }
+        } else if matches!(ext.as_str(), "tsv" | "csv" | "txt") {
+            let txt = read_bounded_text(path, "spectrum TSV")?;
+            if let Some(loaded) = try_parse_freq_tsv(&txt, &fallback_name)? {
+                return Ok(loaded);
+            }
+        }
+    }
+
+    let spec = load_processed_spectrum_1d(path, mhz_override)?;
+    let ppm_grid: Vec<f64> = (0..spec.len()).map(|idx| spec.ppm_at(idx)).collect();
+    Ok(LoadedQmSpectrumInput {
+        name: spec.name,
+        ppm_grid,
+        observed: spec.real,
+        explicit_mhz: Some(spec.axis.obs_mhz),
+        embedded_bundle: None,
+    })
+}
+
+fn load_qm_spin_bundle(path: &Path) -> Result<QmSpinBundleJson, String> {
+    let txt = read_bounded_text(path, "spin-system JSON")?;
+    serde_json::from_str::<QmSpinBundleJson>(&txt)
+        .map_err(|e| format!("invalid spin-system JSON {}: {e}", path.display()))
+}
+
+fn build_qm_spin_system(
+    bundle: &QmSpinBundleJson,
+    mhz_override: Option<f64>,
+    spec_mhz: Option<f64>,
+) -> Result<QmSpinSystem, String> {
+    let (spins_in, couplings_in, bundle_mhz) = if let Some(ref sys) = bundle.spin_system {
+        (
+            sys.spins.as_slice(),
+            sys.couplings.as_slice(),
+            sys.field_mhz.or(bundle.field_mhz),
+        )
+    } else if let Some(ref spins) = bundle.spins {
+        (
+            spins.as_slice(),
+            bundle.couplings.as_slice(),
+            bundle.field_mhz,
+        )
+    } else {
+        return Err(
+            "spin-system JSON must contain `spins` or a nested `spin_system` object".to_string(),
+        );
+    };
+
+    let field_mhz = mhz_override.or(bundle_mhz).or(spec_mhz).ok_or(
+        "`nmr1d qm-fit` requires `field_mhz` in JSON, spectrum metadata, or `--mhz <f64>`",
+    )?;
+    if !field_mhz.is_finite() || field_mhz <= 0.0 {
+        return Err(format!("field_mhz must be finite and > 0, got {field_mhz}"));
+    }
+    if mhz_override.is_none() {
+        if let (Some(bm), Some(sm)) = (bundle_mhz, spec_mhz) {
+            if (bm - sm).abs() > 0.05 {
+                eprintln!(
+                    "warning: spin-system field_mhz={bm:.3} MHz differs from spectrum obs_mhz={sm:.3} MHz; using {bm:.3} MHz (pass --mhz to override)"
+                );
+            }
+        }
+    }
+
+    let spins = spins_in
+        .iter()
+        .map(|s| QmSpin {
+            label: s.label.clone(),
+            shift_ppm: s.shift_ppm,
+            active: s.active,
+        })
+        .collect();
+    let couplings = couplings_in
+        .iter()
+        .map(|c| {
+            if c.spin_i <= c.spin_j {
+                QmCoupling {
+                    spin_i: c.spin_i,
+                    spin_j: c.spin_j,
+                    j_hz: c.j_hz,
+                }
+            } else {
+                QmCoupling::new(c.spin_i, c.spin_j, c.j_hz)
+            }
+        })
+        .collect();
+
+    let system = QmSpinSystem {
+        spins,
+        couplings,
+        field_mhz,
+    };
+    system
+        .validate()
+        .map_err(|e| format!("invalid QM spin system: {e}"))?;
+    Ok(system)
+}
+
+fn write_qm_fit_tsv(path: &Path, report: &QmFitCliReport) -> Result<(), String> {
+    let res = &report.fit_result;
+    let ls = &res.lineshape;
+    let mut out = String::with_capacity(report.num_points * 56 + 512);
+    out.push_str(&format!(
+        "# name={}; obs_mhz={:.6}; r_squared={:.6}; rms_residual={:.8e}; normalized_rms={:.6e}; fwhm_hz={:.4}; gaussian_fraction={:.4}; scale={:.8e}; baseline_offset={:.8e}; baseline_slope={:.8e}; iterations={}; converged={}; sign_flips_tested={}\n",
+        report.spectrum_name,
+        report.field_mhz,
+        res.r_squared,
+        res.rms_residual,
+        res.normalized_rms,
+        ls.fwhm_hz,
+        ls.gaussian_fraction,
+        ls.scale,
+        ls.baseline_offset,
+        ls.baseline_slope,
+        res.iterations,
+        res.converged,
+        res.sign_flips_tested
+    ));
+    for (idx, spin) in res.fitted_system.spins.iter().enumerate() {
+        let se = res
+            .param_std_errors
+            .shift_ppm_se
+            .get(idx)
+            .copied()
+            .unwrap_or(0.0);
+        out.push_str(&format!(
+            "# spin[{idx}] label={}; shift_ppm={:.6}; shift_se_ppm={:.6}; active={}\n",
+            spin.label, spin.shift_ppm, se, spin.active
+        ));
+    }
+    for (idx, c) in res.fitted_system.couplings.iter().enumerate() {
+        let se = res
+            .param_std_errors
+            .coupling_hz_se
+            .get(idx)
+            .copied()
+            .unwrap_or(0.0);
+        let li = res
+            .fitted_system
+            .spins
+            .get(c.spin_i)
+            .map(|s| s.label.as_str())
+            .unwrap_or("?");
+        let lj = res
+            .fitted_system
+            .spins
+            .get(c.spin_j)
+            .map(|s| s.label.as_str())
+            .unwrap_or("?");
+        out.push_str(&format!(
+            "# coupling[{idx}] pair={}-{} ({}-{}); j_hz={:+.4}; j_se_hz={:.4}\n",
+            c.spin_i, c.spin_j, li, lj, c.j_hz, se
+        ));
+    }
+    out.push_str("ppm\tobserved\tfitted\tresidual\n");
+    for i in 0..report.num_points {
+        out.push_str(&format!(
+            "{:.6}\t{:.8e}\t{:.8e}\t{:.8e}\n",
+            report.ppm_grid[i],
+            report.observed_trace[i],
+            res.fitted_trace[i],
+            res.residual_trace[i]
+        ));
+    }
+    fs::write(path, out).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+fn run_nmr1d_qm_fit(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{}", nmr1d_usage());
+        return Ok(());
+    }
+
+    let mut in_path: Option<PathBuf> = None;
+    let mut spin_system_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+    let mut region: Option<(f64, f64)> = None;
+    let mut mhz_override: Option<f64> = None;
+    let mut fwhm_override: Option<f64> = None;
+    let mut gauss_override: Option<f64> = None;
+    let mut fit_gaussian_override: Option<bool> = None;
+    let mut sign_flips_override: Option<bool> = None;
+    let mut max_iters_override: Option<usize> = None;
+    let mut j_bound_override: Option<f64> = None;
+    let mut no_baseline = false;
+    let mut fix_shifts = false;
+    let mut fix_couplings = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--in" | "-i" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--in`")?;
+                in_path = Some(PathBuf::from(v));
+            }
+            "--spin-system" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--spin-system`")?;
+                spin_system_path = Some(PathBuf::from(v));
+            }
+            "--out" | "-o" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--out`")?;
+                out_path = Some(PathBuf::from(v));
+            }
+            "--json-out" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--json-out`")?;
+                json_out = Some(PathBuf::from(v));
+            }
+            "--region" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--region`")?;
+                region = Some(parse_ppm_pair(v, "--region")?);
+            }
+            "--mhz" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--mhz`")?;
+                let m = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid `--mhz` {v:?}"))?;
+                if !m.is_finite() || m <= 0.0 {
+                    return Err(format!("`--mhz` must be finite and > 0, got {m}"));
+                }
+                mhz_override = Some(m);
+            }
+            "--fwhm" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--fwhm`")?;
+                let w = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid `--fwhm` {v:?}"))?;
+                if !w.is_finite() || w <= 0.0 {
+                    return Err(format!("`--fwhm` must be finite and > 0, got {w}"));
+                }
+                fwhm_override = Some(w);
+            }
+            "--gaussian-fraction" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("missing value for `--gaussian-fraction`")?;
+                let g = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid `--gaussian-fraction` {v:?}"))?;
+                if !g.is_finite() || !(0.0..=1.0).contains(&g) {
+                    return Err(format!("`--gaussian-fraction` must be in [0, 1], got {g}"));
+                }
+                gauss_override = Some(g);
+            }
+            "--fit-gaussian" => {
+                fit_gaussian_override = Some(true);
+            }
+            "--try-sign-flips" => {
+                sign_flips_override = Some(true);
+            }
+            "--no-sign-flips" => {
+                sign_flips_override = Some(false);
+            }
+            "--max-iters" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--max-iters`")?;
+                let iters = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid `--max-iters` {v:?}"))?;
+                if iters > 10_000 {
+                    return Err(format!("`--max-iters` {iters} exceeds 10000"));
+                }
+                max_iters_override = Some(iters);
+            }
+            "--j-bound" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--j-bound`")?;
+                let jb = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid `--j-bound` {v:?}"))?;
+                if !jb.is_finite() || jb <= 0.0 {
+                    return Err(format!("`--j-bound` must be finite and > 0, got {jb}"));
+                }
+                j_bound_override = Some(jb);
+            }
+            "--no-baseline" => {
+                no_baseline = true;
+            }
+            "--fix-shifts" => {
+                fix_shifts = true;
+            }
+            "--fix-couplings" => {
+                fix_couplings = true;
+            }
+            other => {
+                return Err(format!(
+                    "unknown `nmr1d qm-fit` option {other:?}\n\n{}",
+                    nmr1d_usage()
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let in_path = in_path.ok_or("`nmr1d qm-fit` requires `--in <path>`")?;
+    let loaded_spec = load_qm_spectrum_input(&in_path, mhz_override)?;
+
+    let bundle = if let Some(ref sp_path) = spin_system_path {
+        load_qm_spin_bundle(sp_path)?
+    } else if let Some(emb) = loaded_spec.embedded_bundle {
+        emb
+    } else {
+        return Err(
+            "`nmr1d qm-fit` requires `--spin-system <spin.json>` (or embedded `spin_system` in `--in` JSON)"
+                .to_string(),
+        );
+    };
+
+    let initial_system = build_qm_spin_system(&bundle, mhz_override, loaded_spec.explicit_mhz)?;
+
+    let mut lineshape = bundle
+        .lineshape
+        .map(QmLineshapeConfig::from)
+        .unwrap_or_default();
+    if let Some(w) = fwhm_override {
+        lineshape.fwhm_hz = w;
+    }
+    if let Some(g) = gauss_override {
+        lineshape.gaussian_fraction = g;
+    }
+
+    let mut fit_config = bundle.fit_config.map(QmFitConfig::from).unwrap_or_default();
+    if let Some(fg) = fit_gaussian_override {
+        fit_config.fit_gaussian_fraction = fg;
+    }
+    if let Some(sf) = sign_flips_override {
+        fit_config.try_sign_flips = sf;
+    }
+    if let Some(mi) = max_iters_override {
+        fit_config.max_iters = mi;
+    }
+    if let Some(jb) = j_bound_override {
+        fit_config.j_bound_hz = jb;
+    }
+    if no_baseline {
+        fit_config.fit_baseline = false;
+    }
+    if fix_shifts {
+        fit_config.fit_shifts = false;
+    }
+    if fix_couplings {
+        fit_config.fit_couplings = false;
+    }
+
+    let active_region = region.or(bundle.region).map(|(a, b)| (a.min(b), a.max(b)));
+    let (ppm_grid, observed_trace) = if let Some((lo, hi)) = active_region {
+        let mut p_sub = Vec::new();
+        let mut y_sub = Vec::new();
+        for (&p, &y) in loaded_spec.ppm_grid.iter().zip(loaded_spec.observed.iter()) {
+            if p >= lo && p <= hi {
+                p_sub.push(p);
+                y_sub.push(y);
+            }
+        }
+        if p_sub.len() < 5 {
+            return Err(format!(
+                "selected region [{lo:.4}, {hi:.4}] ppm contains only {} points (need >= 5)",
+                p_sub.len()
+            ));
+        }
+        (p_sub, y_sub)
+    } else {
+        (loaded_spec.ppm_grid, loaded_spec.observed)
+    };
+
+    let ppm_min = ppm_grid.iter().copied().fold(f64::INFINITY, f64::min);
+    let ppm_max = ppm_grid.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if fit_config.shift_bounds_ppm.is_none() {
+        let spin_min = initial_system
+            .spins
+            .iter()
+            .map(|s| s.shift_ppm)
+            .fold(f64::INFINITY, f64::min);
+        let spin_max = initial_system
+            .spins
+            .iter()
+            .map(|s| s.shift_ppm)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if spin_min < ppm_min - 0.5 || spin_max > ppm_max + 0.5 {
+            fit_config.shift_bounds_ppm =
+                Some((ppm_min.min(spin_min) - 0.5, ppm_max.max(spin_max) + 0.5));
+        }
+    }
+
+    let fit_result = fit_qm_multiplet(
+        &ppm_grid,
+        &observed_trace,
+        &initial_system,
+        &lineshape,
+        &fit_config,
+    )
+    .map_err(|e| format!("QM multiplet fitting failed: {e}"))?;
+    let report = QmFitCliReport {
+        spectrum_name: loaded_spec.name,
+        field_mhz: initial_system.field_mhz,
+        num_points: ppm_grid.len(),
+        ppm_min,
+        ppm_max,
+        initial_system,
+        fit_config,
+        fit_result,
+        ppm_grid,
+        observed_trace,
+    };
+
+    if let Some(ref tsv_path) = out_path {
+        ensure_parent_dir(tsv_path)?;
+        write_qm_fit_tsv(tsv_path, &report)?;
+    }
+
+    if let Some(ref js_path) = json_out {
+        ensure_parent_dir(js_path)?;
+        let js = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize QM fit report JSON: {e}"))?;
+        fs::write(js_path, js)
+            .map_err(|e| format!("failed to write {}: {e}", js_path.display()))?;
+    }
+
+    let res = &report.fit_result;
+    println!(
+        "nmr1d qm-fit: {} ({} spins, {} couplings, {:.2} MHz, {} pts, {:.4}..{:.4} ppm) R^2={:.6}, RMS={:.4e}, FWHM={:.3} Hz, eta={:.3}, iters={}, flips_tested={}, converged={}",
+        report.spectrum_name,
+        res.fitted_system.spins.len(),
+        res.fitted_system.couplings.len(),
+        report.field_mhz,
+        report.num_points,
+        report.ppm_min,
+        report.ppm_max,
+        res.r_squared,
+        res.rms_residual,
+        res.lineshape.fwhm_hz,
+        res.lineshape.gaussian_fraction,
+        res.iterations,
+        res.sign_flips_tested,
+        res.converged,
+    );
+    for (idx, sp) in res.fitted_system.spins.iter().enumerate() {
+        let se = res
+            .param_std_errors
+            .shift_ppm_se
+            .get(idx)
+            .copied()
+            .unwrap_or(0.0);
+        println!(
+            "  spin[{idx}] {:<6} = {:>9.5} +/- {:.5} ppm{}",
+            sp.label,
+            sp.shift_ppm,
+            se,
+            if sp.active { "" } else { " (passive)" }
+        );
+    }
+    for (idx, c) in res.fitted_system.couplings.iter().enumerate() {
+        let se = res
+            .param_std_errors
+            .coupling_hz_se
+            .get(idx)
+            .copied()
+            .unwrap_or(0.0);
+        let li = res
+            .fitted_system
+            .spins
+            .get(c.spin_i)
+            .map(|s| s.label.as_str())
+            .unwrap_or("?");
+        let lj = res
+            .fitted_system
+            .spins
+            .get(c.spin_j)
+            .map(|s| s.label.as_str())
+            .unwrap_or("?");
+        println!(
+            "  J({li}, {lj}) [{}-{}] = {:>+8.3} +/- {:.3} Hz",
+            c.spin_i, c.spin_j, c.j_hz, se
+        );
+    }
+
     Ok(())
 }

@@ -35,7 +35,7 @@ Every `ferric` subcommand (the deprecated `v0.14.x` `nmrassign` compatibility al
 | **Interchange & Reports** | `export-fig` | Deterministic publication-ready SVG figure showcase generator across all 8 workbench modalities |
 | **Interchange & Reports** | `nef-import` / `nef-export` | Lossless conversion between `NEF v1.1` (`.nef`), `NMR-STAR v3.2` (`.str`), and 7-column Peak `TSV` |
 | **Dynamics & Exchange** | `relax` / `modelfree` / `cest` / `cpmg` / `exchange-state` / `csp` | Batched GPU $R_1$/$R_2$/hetNOE, Lipari–Szabo `M1`–`M5` $S^2$, Bloch–McConnell `CEST`, Baldwin `CPMG`, Bayesian `BIC` excited-state classifier, and tight-binding `CSP` $K_d$ |
-| **1D, DOSY & Chemometrics** | `nmr1d` / `dosy` / `metabolomics` / `chem` | Analytical 1D (`process`/`multiplet`/`qnmr`), pseudo-2D `DOSY` (`fit`/`ilt`/`mw`), untargeted 1D `metabolomics` (`bin`/`pca`/`oplsda`/`stocsy`), and `Octet` 2D structure + `GNN`/`HOSE` shift prediction |
+| **1D, DOSY & Chemometrics** | `nmr1d` / `dosy` / `metabolomics` / `chem` | Analytical 1D (`process`/`multiplet`/`qnmr`/`qm-fit`), pseudo-2D `DOSY` (`fit`/`ilt`/`mw`), untargeted 1D `metabolomics` (`bin`/`pca`/`oplsda`/`stocsy`), and `Octet` 2D structure + `GNN`/`HOSE` shift prediction |
 | **Services & AI** | `serve` / `mcp` / `mcp-config` | Self-hosted loopback REST job dashboard (`serve`) and sandboxed JSON-RPC 2.0 `MCP` server & client config generator |
 | **Benchmarks & Data** | `fetch-bmrb` / `priors` / `simulate` / `score` / `benchmark` / `benchmark-suite` / `real-benchmark` / `e2e-benchmark` | Rate-limited Public Domain BMRB archive downloader, prior builder, volumetric physics simulator, permutation-invariant scorer, and CI benchmark suites |
 
@@ -200,9 +200,10 @@ ferric csp \
   --protein-um 100.0 --experiment hsqc \
   --out ./out/csp_kd.tsv
 
-# Analytical 1D DSP, Voigt/Hoye J-trees, DEPT-90/135 CHn editing, journal export & NIST-traceable GUM qNMR purity
+# Analytical 1D DSP, Voigt/Hoye J-trees, second-order signed-J QM fitting, DEPT-90/135 CHn editing, journal export & NIST-traceable GUM qNMR purity
 ferric nmr1d process --in ./data/compound_1h/1 --solvent CDCl3 --hsvd --deconvolve [--dept90 ./data/dept90.ft1] --out ./out/spec1d.tsv
 ferric nmr1d multiplet --in ./out/spec1d.tsv --solvent CDCl3 --style acs --out ./out/multiplets.tsv --report-out ./out/multiplets.txt
+ferric nmr1d qm-fit --in ./out/spec1d.tsv --spin-system ./data/abc_init.json --region 4.30:3.90 --fit-gaussian --try-sign-flips --max-iters 100 --out ./out/qm_fitted.tsv --json-out ./out/qm_fit.json
 ferric nmr1d qnmr --in ./out/spec1d.tsv \
   --std-crm DMSO2 --std-mass-mg 5.12 --std-purity 0.9994 --std-region 3.05:2.95 \
   --analyte-mass-mg 12.40 --analyte-mw 180.16 --analyte-region 2.42:2.28:3:Ac \
@@ -368,7 +369,7 @@ Add the following block to your client's `mcpServers` configuration file (for **
 
 Every `MCP` request passes through defense-in-depth security checks (`McpSecurityPolicy`):
 
-1. **Default-Safe `ReadOnly` Mode**: Both the `stdio` server and the `nmr-gui` bridge default to **`McpAccessMode::ReadOnly`**. State-modifying tools (`write_curated_peak_tsv`, `export_nmrstar_shifts`, `navigate_workbench`, `propose_curation_edit`, `undo_last_ai_edit`, `run_workbench_workflow`, `dispatch_workbench_action`) carry MCP safety annotations (`readOnlyHint: false`, `destructiveHint: true`) and are unconditionally rejected (`-32002 ERR_READ_ONLY_DENIED` / `isError: true`) unless the user explicitly enables `ReadWrite`.
+1. **Default-Safe `ReadOnly` Mode**: Both the `stdio` server and the `nmr-gui` bridge default to **`McpAccessMode::ReadOnly`**. State-modifying tools (`write_curated_peak_tsv`, `export_nmrstar_shifts`, `annotate_evidence_region`, `propose_assignment_alternatives`, `navigate_workbench`, `propose_curation_edit`, `undo_last_ai_edit`, `run_workbench_workflow`, `dispatch_workbench_action`) carry `readOnlyHint: false` and are unconditionally rejected (`-32002 ERR_READ_ONLY_DENIED` / `isError: true`) unless the user explicitly enables `ReadWrite`. Non-destructive evidence-graph annotations (`annotate_evidence_region`, `propose_assignment_alternatives`) validate referential integrity fail-closed via `EvidenceGraph::validate()` (`destructiveHint: false`), while file-writing and workspace-mutating tools enforce path sandboxing and explicit confirmation.
 2. **Canonicalized Path Sandbox (`resolve_sandboxed_path`), Pre-Open `symlink_metadata`, Overwrite & Destructive-Action Guards**:
    - Rejects empty paths, embedded null bytes (`\0`), URI schemes (`file://`, `http://`, `nmr://`), and any lexical `..` (`ParentDir`) traversal before touching the filesystem.
    - Blocks access to hidden credential and secret locations (`.ssh`, `.aws`, `.gnupg`, `.env`, `.env.*`, `.netrc`, `.kube`, `id_rsa`, `id_ed25519`).
@@ -406,6 +407,9 @@ Every `MCP` request passes through defense-in-depth security checks (`McpSecurit
 | `classify_excited_state` | `stdio` | `ReadOnly` | Classify `CEST`/`R1rho` (signed) & `CPMG` (folded-$t_5$ unsigned) shift differences across `H0`–`H4` by `BIC` & $2\ln\mathrm{BF}$ |
 | `write_curated_peak_tsv` | `stdio` | `ReadWrite` | Write filtered/curated 7-column peak `TSV` strictly inside `allowed_roots` |
 | `export_nmrstar_shifts` | `stdio` | `ReadWrite` | Write `NMR-STAR v3.2` chemical shifts strictly inside `allowed_roots` |
+| `get_active_selection` | `stdio` / `gui` | `ReadOnly` | Return active 1D/2D region-lasso bounds, residual metrics, fitted signed-$J$ multiplets, prompt summary, and overlapping `EvidenceGraph` entries |
+| `annotate_evidence_region` | `stdio` / `gui` | `ReadWrite` | Validate and add/update a `SpectralObservation` (plus optional `ResonanceEntity` / `AssignmentLink`) in `EvidenceGraph` (`destructiveHint: false`) |
+| `propose_assignment_alternatives` | `stdio` / `gui` | `ReadWrite` | Validate and register an `AssignmentAlternativeSet` swap set in `EvidenceGraph`, failing closed on dangling IDs or `Exact` conflicts (`destructiveHint: false`) |
 | `get_workbench_state` | `gui` | `ReadOnly` | Snapshot active residue, `(1H, 15N, 13C)` crosshair, ranked strip candidates, undo depth & QC |
 | `navigate_workbench` | `gui` | `ReadWrite` | Undo-logged navigation (`action`: `"jump_to_residue"`, `"set_crosshair_ppm"`, or `"highlight_residues_3d"`) |
 | `capture_viewport_png` | `gui` | `ReadOnly` | Encode active 2D contour / 3D strip / 3D ribbon viewport as RFC 2083 `image/png` Base64 |
@@ -432,6 +436,11 @@ Every `MCP` request passes through defense-in-depth security checks (`McpSecurit
 - **`inspect_workbench_data`** (`ReadOnly`):
   - `section`: `"assignments"` \| `"spin_systems"` \| `"peaks"` \| `"unassigned_residues"` \| `"low_confidence"` \| `"qc_report"` \| `"workbook_pages"` \| `"actions"`.
   - Pagination & filters: `limit` (`1..=500`), `offset` (`>= 0`), `experiment` (for `peaks`), `max_confidence` (for `low_confidence`, default `0.8`).
+- **Small-Molecule Region-Lasso & `EvidenceGraph` Tools (`stdio` & `gui`)**:
+  - **`get_active_selection`** (`ReadOnly`): Reads the current `ActiveRegionSelection` (`lo_ppm`, `hi_ppm`, optional `f1_lo_ppm`/`f1_hi_ppm`, `rms_residual`, `max_abs_residual`, nearby peaks, signed-$J$ `fitted_multiplets`, linked observation/resonance/target/swap-set IDs) alongside prompt-ready Markdown (`format_selection_context_prompt`).
+  - **`annotate_evidence_region`** (`ReadWrite`, `destructiveHint: false`): Validates and appends or updates an anchored `SpectralObservation` (with optional `ResonanceEntity`, `ReferencingAudit`, `MultipletFitSummary`, or direct `AssignmentLink`) inside the active `EvidenceGraph`.
+  - **`propose_assignment_alternatives`** (`ReadWrite`, `destructiveHint: false`): Validates and registers mutually exclusive `AssignmentAlternativeSet` swap candidates (e.g., ambiguous diastereotopic `CH2` protons or competing regioisomers), rejecting dangling IDs or conflicts with `Exact` direct links.
+  - **Signed-$J$ CLI Handoff (`ferric nmr1d qm-fit`)**: Regions inspected or exported from the workbench fit directly via `ferric nmr1d qm-fit --in <spec.tsv> --spin-system <spin.json> --region <hi:lo> --fit-gaussian --try-sign-flips --max-iters <N> --out <fitted.tsv> --json-out <fit.json>` (plus `--no-sign-flips`, `--j-bound <hz>`, `--no-baseline`, `--fix-shifts`, `--fix-couplings`, `--fwhm <hz>`, `--gaussian-fraction <0..1>`, `--mhz <f64>`).
 
 #### Built-In `nmr://` Resources & Guided Spectroscopist Prompts
 
