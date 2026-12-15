@@ -35,7 +35,7 @@ Every `ferric` subcommand (the deprecated `v0.14.x` `nmrassign` compatibility al
 | **Interchange & Reports** | `export-fig` | Deterministic publication-ready SVG figure showcase generator across all 8 workbench modalities |
 | **Interchange & Reports** | `nef-import` / `nef-export` | Lossless conversion between `NEF v1.1` (`.nef`), `NMR-STAR v3.2` (`.str`), and 7-column Peak `TSV` |
 | **Dynamics & Exchange** | `relax` / `modelfree` / `cest` / `cpmg` / `exchange-state` / `csp` | Batched GPU $R_1$/$R_2$/hetNOE, Lipari–Szabo `M1`–`M5` $S^2$, Bloch–McConnell `CEST`, Baldwin `CPMG`, Bayesian `BIC` excited-state classifier, and tight-binding `CSP` $K_d$ |
-| **1D, DOSY & Chemometrics** | `nmr1d` / `dosy` / `metabolomics` / `chem` | Analytical 1D (`process`/`multiplet`/`qnmr`/`qm-fit`), pseudo-2D `DOSY` (`fit`/`ilt`/`mw`), untargeted 1D `metabolomics` (`bin`/`pca`/`oplsda`/`stocsy`), and `Octet` 2D structure + `GNN`/`HOSE` shift prediction |
+| **1D, DOSY & Chemometrics** | `nmr1d` / `dosy` / `metabolomics` / `chem` | Analytical 1D (`process`/`multiplet`/`qnmr`/`qm-fit`/`dossier`), pseudo-2D `DOSY` (`fit`/`ilt`/`mw`), untargeted 1D `metabolomics` (`bin`/`pca`/`oplsda`/`stocsy`), and `Octet` 2D structure + `GNN`/`HOSE` shift prediction |
 | **Services & AI** | `serve` / `mcp` / `mcp-config` | Self-hosted loopback REST job dashboard (`serve`) and sandboxed JSON-RPC 2.0 `MCP` server & client config generator |
 | **Benchmarks & Data** | `fetch-bmrb` / `priors` / `simulate` / `score` / `benchmark` / `benchmark-suite` / `real-benchmark` / `e2e-benchmark` | Rate-limited Public Domain BMRB archive downloader, prior builder, volumetric physics simulator, permutation-invariant scorer, and CI benchmark suites |
 
@@ -200,10 +200,11 @@ ferric csp \
   --protein-um 100.0 --experiment hsqc \
   --out ./out/csp_kd.tsv
 
-# Analytical 1D DSP, Voigt/Hoye J-trees, second-order signed-J QM fitting, DEPT-90/135 CHn editing, journal export & NIST-traceable GUM qNMR purity
+# Analytical 1D DSP, Voigt/Hoye J-trees, second-order signed-J QM fitting, HTML/PDF dossier export, DEPT-90/135 CHn editing, journal export & NIST-traceable GUM qNMR purity
 ferric nmr1d process --in ./data/compound_1h/1 --solvent CDCl3 --hsvd --deconvolve [--dept90 ./data/dept90.ft1] --out ./out/spec1d.tsv
 ferric nmr1d multiplet --in ./out/spec1d.tsv --solvent CDCl3 --style acs --out ./out/multiplets.tsv --report-out ./out/multiplets.txt
 ferric nmr1d qm-fit --in ./out/spec1d.tsv --spin-system ./data/abc_init.json --region 4.30:3.90 --fit-gaussian --try-sign-flips --max-iters 100 --out ./out/qm_fitted.tsv --json-out ./out/qm_fit.json
+ferric nmr1d dossier --evidence ./data/evidence_graph.json --spec ./out/qm_fitted.tsv --smiles "CC(CCl)C(=O)O" --multiplets ./out/qm_fit.json --title "Assignment Dossier" --solvent CDCl3 --mhz 400 --html ./out/dossier.html --pdf ./out/dossier.pdf --json-out ./out/dossier.json
 ferric nmr1d qnmr --in ./out/spec1d.tsv \
   --std-crm DMSO2 --std-mass-mg 5.12 --std-purity 0.9994 --std-region 3.05:2.95 \
   --analyte-mass-mg 12.40 --analyte-mw 180.16 --analyte-region 2.42:2.28:3:Ac \
@@ -441,6 +442,7 @@ Every `MCP` request passes through defense-in-depth security checks (`McpSecurit
   - **`annotate_evidence_region`** (`ReadWrite`, `destructiveHint: false`): Validates and appends or updates an anchored `SpectralObservation` (with optional `ResonanceEntity`, `ReferencingAudit`, `MultipletFitSummary`, or direct `AssignmentLink`) inside the active `EvidenceGraph`.
   - **`propose_assignment_alternatives`** (`ReadWrite`, `destructiveHint: false`): Validates and registers mutually exclusive `AssignmentAlternativeSet` swap candidates (e.g., ambiguous diastereotopic `CH2` protons or competing regioisomers), rejecting dangling IDs or conflicts with `Exact` direct links.
   - **Signed-$J$ CLI Handoff (`ferric nmr1d qm-fit`)**: Regions inspected or exported from the workbench fit directly via `ferric nmr1d qm-fit --in <spec.tsv> --spin-system <spin.json> --region <hi:lo> --fit-gaussian --try-sign-flips --max-iters <N> --out <fitted.tsv> --json-out <fit.json>` (plus `--no-sign-flips`, `--j-bound <hz>`, `--no-baseline`, `--fix-shifts`, `--fix-couplings`, `--fwhm <hz>`, `--gaussian-fraction <0..1>`, `--mhz <f64>`).
+  - **Clickable Assignment Dossier CLI (`ferric nmr1d dossier`)**: Export standalone zero-CDN HTML5/SVG and vector `%PDF-1.4` dossiers directly from `EvidenceGraph` or `AssignmentDossierInput` JSON via `ferric nmr1d dossier (--in <dossier_input.json> | --evidence <graph.json>) [--spec <spec.tsv|spec.jdx|spec.json|pdata>] [--mol <file.mol|file.sdf> | --smiles <SMILES>] [--multiplets <fit.json>] [--title <str>] [--solvent <str>] [--mhz <f64>] [--html <out.html>] [--pdf <out.pdf>] [--json-out <dossier.json>]`.
 
 #### Built-In `nmr://` Resources & Guided Spectroscopist Prompts
 

@@ -52,11 +52,18 @@ use crate::vnmrj_rail::{
     RAIL_SLOT_SIZE, RAIL_WIDTH_PX,
 };
 use crate::workbench_mode::TYPE_CAPTION_PX;
-use nmr_core::evidence_graph::{
-    EvidenceGraph, ExperimentKind, MultipletFitSummary, SpectralAnchor,
+use nmr_core::dossier_export::{
+    detect_unassigned_residual_windows, render_assignment_dossier_html,
+    render_assignment_dossier_pdf, AssignmentDossierInput, DossierSpectrum1D, QmMultipletFitResult,
+    UnassignedResidualWindow,
 };
+use nmr_core::evidence_graph::{
+    EvidenceGraph, ExperimentKind, MultipletFitSummary, ReferencingAudit, SpectralAnchor,
+};
+use nmr_core::octet_mol::{write_canonical_smiles, Molecule};
 use nmr_core::qm_multiplet::{
-    fit_qm_multiplet, QmCoupling, QmFitConfig, QmFitResult, QmLineshapeConfig, QmSpin, QmSpinSystem,
+    fit_qm_multiplet, QmCoupling, QmFitConfig, QmFitResult, QmLineshapeConfig, QmParamStdErrors,
+    QmSpin, QmSpinSystem, QmTransition,
 };
 
 /// Primary interactive tool mode on the 1D NMR canvas and left vertical tool rail.
@@ -3445,6 +3452,9 @@ pub struct Stack1dState {
     pub expected_formula_protons: Option<usize>,
     /// Last `OctetDrawPanel::prediction_revision` synchronized into this workbench state.
     pub last_synced_octet_revision: u64,
+    /// Fingerprint of the last `OctetDrawPanel::auto_assign_result` synced into `evidence_graph`
+    /// so external / MCP `EvidenceGraph` updates are not overwritten on subsequent frames.
+    last_synced_octet_assign_sig: Option<u64>,
     /// Probe signed coupling flips ($J_k \to -J_k$) during 1-click QM Refine.
     pub qm_custom_try_sign_flips: bool,
     /// Allow Lorentzian/Gaussian mixing parameter fit during 1-click QM Refine.
@@ -3461,6 +3471,14 @@ pub struct Stack1dState {
     pub active_region_selection: Option<UiRegionSelection>,
     /// Last markdown context copied by 1-click "Copy Selection Context".
     pub last_copied_selection_context: Option<String>,
+    /// Queued assignment dossier HTML export triggered from the 3-zone Small-Molecule Workbench.
+    pub pending_export_dossier_html: bool,
+    /// Queued assignment dossier PDF export triggered from the 3-zone Small-Molecule Workbench.
+    pub pending_export_dossier_pdf: bool,
+    /// Last assignment dossier HTML rendered from the Small-Molecule Workbench.
+    pub last_exported_dossier_html: Option<String>,
+    /// Byte length of the last `%PDF-1.4` assignment dossier rendered from the Small-Molecule Workbench.
+    pub last_exported_dossier_pdf_bytes: usize,
 }
 
 impl std::fmt::Debug for Stack1dState {
@@ -3624,6 +3642,7 @@ impl Default for Stack1dState {
             selected_cross_peak_idx: None,
             expected_formula_protons: None,
             last_synced_octet_revision: 0,
+            last_synced_octet_assign_sig: None,
             qm_custom_try_sign_flips: true,
             qm_custom_fit_gaussian: true,
             active_lasso_drag_start_ppm: None,
@@ -3632,6 +3651,10 @@ impl Default for Stack1dState {
             active_2d_lasso_drag_current: None,
             active_region_selection: None,
             last_copied_selection_context: None,
+            pending_export_dossier_html: false,
+            pending_export_dossier_pdf: false,
+            last_exported_dossier_html: None,
+            last_exported_dossier_pdf_bytes: 0,
         }
     }
 }
@@ -6313,9 +6336,19 @@ impl Stack1dState {
             parse_formula_proton_count(&octet.cached_props.formula_hill);
 
         if let Some(ref assign) = octet.auto_assign_result {
-            if let Ok(graph) = EvidenceGraph::from_octet_assignments(assign, "1H 1D") {
-                self.evidence_graph = Some(graph);
+            let sig = octet_auto_assign_signature(assign);
+            let changed = self
+                .last_synced_octet_assign_sig
+                .is_some_and(|prev| prev != sig);
+            if self.evidence_graph.is_none() || changed {
+                let exp_lbl = format!("{} 1D", assign.nucleus);
+                if let Ok(graph) = EvidenceGraph::from_octet_assignments(assign, &exp_lbl) {
+                    self.evidence_graph = Some(graph);
+                }
             }
+            self.last_synced_octet_assign_sig = Some(sig);
+        } else {
+            self.last_synced_octet_assign_sig = None;
         }
 
         if !external_cross_peaks.is_empty() {
@@ -6547,6 +6580,457 @@ impl Stack1dState {
                 self.selected_signal_idx = Some(sig_i);
             }
         }
+    }
+
+    /// Build a complete, validated [`AssignmentDossierInput`] from the live 3-zone Small-Molecule
+    /// Workbench state (`OctetDrawPanel` 2D scene/molecule + `Stack1dState` 1D traces, fitted
+    /// multiplets, unassigned residual windows, and active [`EvidenceGraph`]).
+    pub fn build_assignment_dossier_input(
+        &self,
+        octet: &OctetDrawPanel,
+        title_override: Option<&str>,
+    ) -> AssignmentDossierInput {
+        let active_sub = octet.active_molecule_subgraph();
+        let scene_opt = if !active_sub.atoms.is_empty() {
+            Some(active_sub)
+        } else if !octet.scene.atoms.is_empty() {
+            Some(octet.scene.clone())
+        } else {
+            None
+        };
+        let molecule_opt = scene_opt.as_ref().map(Molecule::from);
+        let canonical_smiles = molecule_opt
+            .as_ref()
+            .map(write_canonical_smiles)
+            .filter(|s| !s.trim().is_empty());
+
+        let formula_opt = (!octet.cached_props.formula_hill.trim().is_empty()
+            && octet.cached_props.formula_hill != "-")
+            .then(|| octet.cached_props.formula_hill.clone());
+
+        let ref_idx = self.safe_ref_trace_idx();
+        let ref_trace_label = self
+            .traces
+            .get(ref_idx)
+            .map(|t| t.label.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let sample_name = self
+            .evidence_graph
+            .as_ref()
+            .and_then(|g| g.structure_label.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| formula_opt.clone())
+            .or_else(|| ref_trace_label.clone());
+
+        let title = title_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| match &sample_name {
+                Some(s) => format!("FERRIC Assignment Dossier - {s}"),
+                None => "FERRIC Small-Molecule Assignment Dossier".to_string(),
+            });
+
+        let solvent = octet
+            .prediction_solvent_opt()
+            .map(str::to_string)
+            .or_else(|| self.effective_prediction_solvent());
+        let spectrometer_mhz = self.active_measured_obs_mhz().or_else(|| {
+            (octet.spectrometer_mhz.is_finite() && octet.spectrometer_mhz > 0.0)
+                .then_some(octet.spectrometer_mhz)
+        });
+
+        let mut evidence = if let Some(ref g) = self.evidence_graph {
+            g.clone()
+        } else if let Some(ref assign) = octet.auto_assign_result {
+            let exp_lbl = format!("{} 1D", assign.nucleus);
+            EvidenceGraph::from_octet_assignments(assign, &exp_lbl).unwrap_or_else(|_| {
+                EvidenceGraph::new(sample_name.clone(), canonical_smiles.clone())
+            })
+        } else {
+            EvidenceGraph::new(sample_name.clone(), canonical_smiles.clone())
+        };
+        if evidence.structure_label.is_none() {
+            evidence.structure_label = sample_name.clone();
+        }
+        if evidence.canonical_smiles.is_none() {
+            evidence.canonical_smiles = canonical_smiles.clone();
+        }
+
+        let mut dossier = AssignmentDossierInput::new(title, evidence);
+        dossier.sample_name = sample_name;
+        dossier.formula = formula_opt;
+        dossier.solvent = solvent.clone();
+        dossier.spectrometer_mhz = spectrometer_mhz;
+        if let Some(mol) = molecule_opt {
+            dossier = dossier.with_molecule(mol);
+        }
+        if let Some(sc) = scene_opt {
+            dossier = dossier.with_structure_scene(sc);
+        }
+
+        let default_nuc = self.active_nucleus().as_str().to_string();
+        for (idx, tr) in self.traces.iter().enumerate() {
+            if !(tr.visible || idx == ref_idx) || tr.is_empty() {
+                continue;
+            }
+            let ppm: Vec<f64> = (0..tr.len()).map(|i| tr.effective_ppm(i)).collect();
+            let observed: Vec<f64> = (0..tr.len()).map(|i| tr.effective_intensity(i)).collect();
+            let (nucleus, tr_mhz, tr_solv, tr_ref) = if let Some(ref att) = tr.raw_spec {
+                let sp = &att.0;
+                let rf = sp
+                    .applied_reference_shift_ppm
+                    .map(|offset| ReferencingAudit {
+                        reference_compound: sp
+                            .solvent
+                            .as_deref()
+                            .map(|s| format!("{s} solvent lock"))
+                            .unwrap_or_else(|| "Applied axis calibration".to_string()),
+                        f2_offset_ppm: offset,
+                        f1_offset_ppm: None,
+                        notes: format!(
+                            "phase=({:.1}, {:.1})",
+                            sp.phase_applied.0, sp.phase_applied.1
+                        ),
+                    });
+                (
+                    sp.experiment.nucleus().as_str().to_string(),
+                    (sp.axis.obs_mhz.is_finite() && sp.axis.obs_mhz > 0.0)
+                        .then_some(sp.axis.obs_mhz),
+                    sp.solvent.clone().or_else(|| solvent.clone()),
+                    rf,
+                )
+            } else {
+                (default_nuc.clone(), spectrometer_mhz, solvent.clone(), None)
+            };
+
+            let (fitted, residual) = if idx == ref_idx
+                && self.fitted_trace_ppm.len() == ppm.len()
+                && self.fitted_trace_intensities.len() == ppm.len()
+            {
+                let res = if self.residual_trace_intensities.len() == ppm.len() {
+                    self.residual_trace_intensities.clone()
+                } else {
+                    Vec::new()
+                };
+                (self.fitted_trace_intensities.clone(), res)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+            let mut spec_entry = DossierSpectrum1D::new(
+                if tr.id.trim().is_empty() {
+                    format!("spec_1d_{idx}")
+                } else {
+                    tr.id.clone()
+                },
+                if tr.label.trim().is_empty() {
+                    format!("{nucleus} Spectrum {}", idx + 1)
+                } else {
+                    tr.label.clone()
+                },
+                nucleus,
+                ppm,
+                observed,
+            )
+            .with_fitted_and_residual(fitted, residual);
+            spec_entry.spectrometer_mhz = tr_mhz;
+            spec_entry.solvent = tr_solv;
+            spec_entry.referencing = tr_ref;
+            dossier.spectra_1d.push(spec_entry);
+        }
+
+        if dossier.spectra_1d.is_empty() {
+            if let Some(ref pred_spec) = self.predicted_overlay_spectrum {
+                dossier.spectra_1d.push(DossierSpectrum1D::from_spectrum_1d(
+                    "pred_1d", pred_spec, None, None,
+                ));
+            }
+        }
+
+        let obs_mhz = self.active_obs_mhz().max(100.0);
+        let mut seen_mult_ids = std::collections::BTreeSet::new();
+        for (idx, sig) in self.fitted_signals.iter().enumerate() {
+            let mut spins = vec![QmSpin::new(sig.atom_label.clone(), sig.center_ppm)];
+            let mut couplings = Vec::new();
+            for (k, &j) in sig.signed_couplings_hz.iter().enumerate() {
+                if !j.is_finite() {
+                    continue;
+                }
+                let mut partner = QmSpin::new(
+                    format!("J{}", k + 1),
+                    sig.center_ppm + 0.08 * ((k + 1) as f64),
+                );
+                partner.active = false;
+                let p_idx = spins.len();
+                spins.push(partner);
+                couplings.push(QmCoupling::new(0, p_idx, j));
+            }
+            let fitted_system = QmSpinSystem {
+                spins,
+                couplings,
+                field_mhz: obs_mhz,
+            };
+
+            let mut transitions: Vec<QmTransition> = sig
+                .line_centers_ppm
+                .iter()
+                .zip(sig.line_amplitudes.iter())
+                .filter(|(p, a)| p.is_finite() && a.is_finite())
+                .map(|(&shift_ppm, &intensity)| QmTransition {
+                    freq_hz: shift_ppm * obs_mhz,
+                    shift_ppm,
+                    intensity,
+                    lower_block: 0,
+                    upper_block: 1,
+                })
+                .collect();
+            if transitions.is_empty() && sig.center_ppm.is_finite() {
+                transitions.push(QmTransition {
+                    freq_hz: sig.center_ppm * obs_mhz,
+                    shift_ppm: sig.center_ppm,
+                    intensity: sig.integral.max(1.0),
+                    lower_block: 0,
+                    upper_block: 1,
+                });
+            }
+
+            let has_grid = sig.window_ppm.len() == sig.window_fitted.len()
+                && !sig.window_ppm.is_empty()
+                && sig.window_ppm.iter().all(|v| v.is_finite())
+                && sig.window_fitted.iter().all(|v| v.is_finite());
+            let (ppm_grid, fitted_trace) = if has_grid {
+                (sig.window_ppm.clone(), sig.window_fitted.clone())
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+            let (observed_trace, residual_trace) = if !ppm_grid.is_empty() {
+                let lo_g = ppm_grid.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi_g = ppm_grid.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let obs_tr: Vec<f64> =
+                    if let Some((w_ppm, w_obs)) = self.extract_active_trace_window(lo_g, hi_g) {
+                        if w_ppm.len() == ppm_grid.len() {
+                            w_obs
+                        } else {
+                            ppm_grid
+                                .iter()
+                                .map(|&p| interp_ascending_slice(&w_ppm, &w_obs, p))
+                                .collect()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                let res_tr = if obs_tr.len() == fitted_trace.len() {
+                    fitted_trace
+                        .iter()
+                        .zip(obs_tr.iter())
+                        .map(|(&f, &o)| f - o)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (obs_tr, res_tr)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+            let fwhm_hz = if sig.fwhm_hz.is_finite() && sig.fwhm_hz > 0.0 {
+                sig.fwhm_hz
+            } else {
+                1.4
+            };
+            let fit = QmFitResult {
+                fitted_system: fitted_system.clone(),
+                lineshape: QmLineshapeConfig {
+                    fwhm_hz,
+                    ..QmLineshapeConfig::default()
+                },
+                transitions,
+                fitted_trace,
+                residual_trace,
+                rms_residual: if sig.rms_residual.is_finite() {
+                    sig.rms_residual
+                } else {
+                    0.0
+                },
+                normalized_rms: if sig.rms_residual.is_finite() {
+                    sig.rms_residual
+                } else {
+                    0.0
+                },
+                r_squared: if sig.r_squared.is_finite() {
+                    sig.r_squared
+                } else {
+                    0.0
+                },
+                iterations: usize::from(sig.qm_refined),
+                converged: sig.qm_refined,
+                sign_flips_tested: 0,
+                param_std_errors: QmParamStdErrors {
+                    shift_ppm_se: vec![0.0; fitted_system.spins.len()],
+                    coupling_hz_se: vec![0.0; fitted_system.couplings.len()],
+                    fwhm_hz_se: None,
+                },
+            };
+
+            let base_id = if sig.signal_id.trim().is_empty() {
+                format!("mult_{idx}")
+            } else {
+                sig.signal_id.clone()
+            };
+            let mut mult_id = base_id.clone();
+            let mut suffix = 1usize;
+            while !seen_mult_ids.insert(mult_id.clone()) {
+                mult_id = format!("{base_id}_{suffix}");
+                suffix += 1;
+            }
+
+            let mut mult = QmMultipletFitResult::from_qm_fit(
+                mult_id,
+                sig.atom_label.clone(),
+                default_nuc.clone(),
+                ppm_grid,
+                observed_trace,
+                fit,
+            );
+            if sig.lo_ppm.is_finite() && sig.hi_ppm.is_finite() {
+                mult.lo_ppm = sig.lo_ppm.min(sig.hi_ppm);
+                mult.hi_ppm = sig.lo_ppm.max(sig.hi_ppm);
+            }
+            let valid_obs_id = sig
+                .observation_id
+                .as_ref()
+                .filter(|oid| dossier.evidence.observations.iter().any(|o| &o.id == *oid))
+                .cloned();
+            let valid_res_ids = valid_obs_id
+                .as_ref()
+                .and_then(|oid| dossier.evidence.observations.iter().find(|o| &o.id == oid))
+                .map(|o| o.assigned_resonance_ids.clone())
+                .unwrap_or_default();
+            let valid_tgt_ids: Vec<String> = sig
+                .target_id
+                .iter()
+                .filter(|tid| dossier.evidence.targets.iter().any(|t| &t.id == *tid))
+                .cloned()
+                .collect();
+            mult = mult.with_links(
+                valid_obs_id,
+                valid_res_ids,
+                valid_tgt_ids,
+                sig.atom_indices.clone(),
+            );
+            mult.multiplicity = Some(sig.multiplicity.clone());
+            if sig.qm_refined {
+                mult.notes = "QM lineshape refined".to_string();
+            }
+            dossier.multiplets.push(mult);
+        }
+
+        let primary_exp_label = dossier
+            .spectra_1d
+            .first()
+            .map(|s| s.label.clone())
+            .unwrap_or_else(|| format!("{default_nuc} 1D"));
+        if self.fitted_trace_ppm.len() >= 5
+            && self.fitted_trace_ppm.len() == self.residual_trace_intensities.len()
+        {
+            let obs_slice = dossier
+                .spectra_1d
+                .first()
+                .filter(|s| s.observed.len() == self.fitted_trace_ppm.len())
+                .map(|s| s.observed.as_slice())
+                .unwrap_or(&[]);
+            let detected = detect_unassigned_residual_windows(
+                &self.fitted_trace_ppm,
+                &self.residual_trace_intensities,
+                obs_slice,
+                &primary_exp_label,
+                &default_nuc,
+                5.0,
+            );
+            dossier.unassigned_residuals.extend(detected);
+        }
+        for (wi, rw) in self.residual_windows.iter().enumerate() {
+            if rw.unassigned_lines == 0
+                || !rw.lo_ppm.is_finite()
+                || !rw.hi_ppm.is_finite()
+                || !rw.rms_residual.is_finite()
+                || !rw.max_abs_residual.is_finite()
+            {
+                continue;
+            }
+            let (w_lo, w_hi) = (rw.lo_ppm.min(rw.hi_ppm), rw.lo_ppm.max(rw.hi_ppm));
+            let overlaps = dossier
+                .unassigned_residuals
+                .iter()
+                .any(|existing| existing.hi_ppm >= w_lo && existing.lo_ppm <= w_hi);
+            if !overlaps {
+                let mut win = UnassignedResidualWindow::new(
+                    format!("win_unass_{wi}"),
+                    &primary_exp_label,
+                    &default_nuc,
+                    w_lo,
+                    w_hi,
+                    rw.rms_residual,
+                    rw.max_abs_residual,
+                );
+                win.classification = Some("unassigned_lines".to_string());
+                win.notes = format!("{} unassigned peak(s) in window", rw.unassigned_lines);
+                dossier.unassigned_residuals.push(win);
+            }
+        }
+
+        if let Some(ref sel) = self.active_region_selection {
+            dossier.notes.push(format!(
+                "Active region lasso: {} ({:.4}..{:.4} ppm, {} pts)",
+                sel.experiment_label, sel.lo_ppm, sel.hi_ppm, sel.point_count
+            ));
+        }
+
+        dossier
+    }
+
+    /// Build and render a self-contained zero-CDN HTML5/SVG assignment dossier from the active
+    /// small-molecule workbench state, caching the output in [`Self::last_exported_dossier_html`].
+    pub fn export_assignment_dossier_html(
+        &mut self,
+        octet: &OctetDrawPanel,
+        title_override: Option<&str>,
+    ) -> Result<String, String> {
+        let input = self.build_assignment_dossier_input(octet, title_override);
+        if let Err(errs) = input.validate() {
+            return Err(errs.join("; "));
+        }
+        let html = render_assignment_dossier_html(&input);
+        self.last_exported_dossier_html = Some(html.clone());
+        self.status_message = format!(
+            "Rendered assignment dossier HTML ({:.1} KB).",
+            (html.len() as f64) / 1024.0
+        );
+        Ok(html)
+    }
+
+    /// Build and render a multi-page publication vector `%PDF-1.4` assignment dossier from the
+    /// active small-molecule workbench state, caching byte length in
+    /// [`Self::last_exported_dossier_pdf_bytes`].
+    pub fn export_assignment_dossier_pdf(
+        &mut self,
+        octet: &OctetDrawPanel,
+        title_override: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        let input = self.build_assignment_dossier_input(octet, title_override);
+        if let Err(errs) = input.validate() {
+            return Err(errs.join("; "));
+        }
+        let pdf = render_assignment_dossier_pdf(&input);
+        self.last_exported_dossier_pdf_bytes = pdf.len();
+        self.status_message = format!(
+            "Rendered assignment dossier PDF ({:.1} KB).",
+            (pdf.len() as f64) / 1024.0
+        );
+        Ok(pdf)
     }
 
     /// Convert visible traces (`>= 3`) into [`CohortSample1D`] records for one-click Metabolomics handoff.
@@ -10164,6 +10648,43 @@ pub fn render_small_molecule_3zone_workbench(
         {
             octet.show_hotkey_legend = !octet.show_hotkey_legend;
         }
+        ui.menu_button(egui::RichText::new("Export").size(12.0), |ui| {
+            if ui
+                .button(egui::RichText::new("Dossier HTML").size(11.5))
+                .on_hover_text(
+                    "Export self-contained zero-CDN interactive HTML5/SVG assignment dossier",
+                )
+                .clicked()
+            {
+                state.pending_export_dossier_html = true;
+                ui.close();
+            }
+            if ui
+                .button(egui::RichText::new("Dossier PDF").size(11.5))
+                .on_hover_text("Export multi-page publication vector %PDF-1.4 assignment dossier")
+                .clicked()
+            {
+                state.pending_export_dossier_pdf = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .button(egui::RichText::new("1D SVG (Clipboard)").size(11.5))
+                .clicked()
+            {
+                let svg = state.export_current_svg(1200, 640);
+                ui.ctx().copy_text(svg);
+                ui.close();
+            }
+            if ui
+                .button(egui::RichText::new("Copy ACS String").size(11.5))
+                .clicked()
+            {
+                let acs = state.build_acs_journal_string();
+                ui.ctx().copy_text(acs);
+                ui.close();
+            }
+        });
     });
     ui.separator();
 
@@ -12604,6 +13125,30 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
             state.active_integral_popover = None;
         }
     }
+}
+
+fn octet_auto_assign_signature(assign: &nmr_core::octet_assign::AutoAssign1DResult) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(assign.nucleus.as_bytes());
+    mix(&assign.spectrometer_mhz.to_bits().to_le_bytes());
+    mix(assign.solvent.as_bytes());
+    mix(&assign.matched_count.to_le_bytes());
+    mix(&assign.total_cost.to_bits().to_le_bytes());
+    mix(&assign.assignments.len().to_le_bytes());
+    for entry in &assign.assignments {
+        mix(&entry.group_idx.to_le_bytes());
+        mix(&[u8::from(entry.locked)]);
+        let pk_idx = entry.peak_idx.unwrap_or(usize::MAX);
+        mix(&pk_idx.to_le_bytes());
+        mix(&entry.confidence.to_bits().to_le_bytes());
+    }
+    h
 }
 
 #[cfg(test)]

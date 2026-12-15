@@ -153,7 +153,7 @@ For small-molecule structure elucidation in `ferric-gui` (`octet_canvas`, `stack
    - **Zone 2 (Right Inspector)**: Interactive 2D structure with bidirectional atom <-> 1D peak <-> 2D `HSQC` highlight rings, provisional diagnostics (RMS residual, proton-count discrepancies, unassigned lines), and a zoomed **Signal detail** card showing signed-$J$ couplings with 1-click **Refine** (`fit_qm_multiplet`).
    - **Zone 3 (Bottom Tabbed Drawer)**: Coordinated **Signals / Peaks / Integrals / Assignments / Residuals / Simulation** tabs with inline residual sparklines and 1-click zoom-to-signal.
 3. **Auditable 3-Layer Cross-Spectrum Evidence Graph (`nmr-core::evidence_graph`)**: Separates anchored **Observations** (`SpectralObservation`: `Point1D`, `Region1D`, `CrossPeak2D`, `ReferencingAudit`, `MultipletFitSummary`), shared **Resonance Entities** (`ResonanceEntity`), and **Molecular Targets** (`MolecularTarget`) connected by explicit `Exact`, `Collective`, or `Ambiguous` `AssignmentLink` edges plus mutually exclusive `AssignmentAlternativeSet` swap sets (for unresolved diastereotopic $\text{CH}_2$ protons, geminal methyls, or competing regioisomers) validated by `EvidenceGraph::validate()`.
-4. **Region-Lasso -> MCP Agent Loop & Zero-CDN Dossiers**: Dragging a 1D or 2D region lasso populates `UiRegionSelection` / `ActiveRegionSelection` (ppm bounds, RMS/max residual, nearby peaks, fitted signed-$J$ multiplets, linked evidence IDs) for 1-click **"Copy Selection Context"** or live MCP collaboration (`get_active_selection`, `annotate_evidence_region`, `propose_assignment_alternatives`; [Chapter 6](06-mcp-and-cli-reference.md)). Complete sessions export as single-file zero-CDN interactive HTML5+SVG dossiers (`dossier_export::render_assignment_dossier_html`) and matching `%PDF-1.4` vector reports (`fig_pdf::render_assignment_dossier_pdf`) with bidirectional atom <-> multiplet <-> 2D highlighting, swap-set badges, referencing audits, and unassigned residual windows.
+4. **Region-Lasso -> MCP Agent Loop & Zero-CDN Dossiers (`ferric nmr1d dossier`)**: Dragging a 1D or 2D region lasso populates `UiRegionSelection` / `ActiveRegionSelection` (ppm bounds, RMS/max residual, nearby peaks, fitted signed-$J$ multiplets, linked evidence IDs) for 1-click **"Copy Selection Context"** or live MCP collaboration (`get_active_selection`, `annotate_evidence_region`, `propose_assignment_alternatives`; [Chapter 6](06-mcp-and-cli-reference.md)). Complete sessions export via GUI or `ferric nmr1d dossier` (`--in <dossier_input.json>` or `--evidence <graph.json>` plus optional `--spec`, `--mol` / `--smiles`, `--multiplets <fit.json>` from `qm-fit --json-out`, `--title`, `--solvent`, `--mhz`) as single-file zero-CDN interactive HTML5+SVG dossiers (`--html <out.html>`, `dossier_export::render_assignment_dossier_html`), matching `%PDF-1.4` vector reports (`--pdf <out.pdf>`, `fig_pdf::render_assignment_dossier_pdf`), and validated `AssignmentDossierInput` JSON (`--json-out <dossier.json>`) with bidirectional atom <-> multiplet <-> 2D highlighting, swap-set badges, referencing audits, and unassigned residual windows.
 
 ![Analytical 1D multiplet J-tree, kinetics stack and qNMR](../assets/04_nmr1d_multiplet_stack.svg)
 *Figure 5.1: Deterministic `ferric export-fig --panel nmr1d-stack` showcase of recursive Hoye `ddd` `J`-coupling splitting trees, a 5-timepoint arrayed reaction stack, and ISO GUM internal-standard `qNMR` purity metrology (synthetic forward-model showcase).*
@@ -228,14 +228,20 @@ ferric nmr1d qm-fit --in ./out/spec1d.tsv --spin-system ./data/abc_init.json \
   --region 4.30:3.90 --fwhm 1.4 --gaussian-fraction 0.15 --fit-gaussian \
   --try-sign-flips --max-iters 100 --out ./out/qm_fitted.tsv --json-out ./out/qm_fit.json
 
-# 5. Discrete BIC Stejskal-Tanner / BPP-LED DOSY fit, opt-in Tikhonov ILT & Stokes-Einstein MW
+# 5. Export self-contained zero-CDN HTML5/SVG and vector %PDF-1.4 assignment dossier
+ferric nmr1d dossier --evidence ./data/evidence_graph.json --spec ./out/qm_fitted.tsv \
+  --smiles "CC(CCl)C(=O)O" --multiplets ./out/qm_fit.json \
+  --title "Assignment Dossier" --solvent CDCl3 --mhz 400 \
+  --html ./out/dossier.html --pdf ./out/dossier.pdf --json-out ./out/dossier.json
+
+# 6. Discrete BIC Stejskal-Tanner / BPP-LED DOSY fit, opt-in Tikhonov ILT & Stokes-Einstein MW
 ferric dosy fit --in ./data/mixture_decay.tsv --exp-dir ./data/mixture_dosy/10 \
   --criterion bic --solvent CDCl3 --temp-k 298.15 --engine auto --out ./out/dosy_bic.tsv
 ferric dosy ilt --in ./data/mixture_decay.tsv --exp-dir ./data/mixture_dosy/10 \
   --strategy gcv --out ./out/dosy_ilt.tsv
 ferric dosy mw --d 7.8e-10 --solvent CDCl3 --temp-k 298.15
 
-# 6. Predict small-molecule 1H/13C shifts with GNN+HOSE+Additivity ensemble & optional local ONMR v2 table
+# 7. Predict small-molecule 1H/13C shifts with GNN+HOSE+Additivity ensemble & optional local ONMR v2 table
 ferric chem --smiles "CN1C=NC2=C1C(=O)N(C(=O)N2C)C" --solvent CDCl3 --mhz 600 --predictor ensemble --details --per-atom-out ./out/caffeine_shifts.tsv
 ferric chem --build-hose --in ./nmrshiftdb2withsignals.sd --out ./out/local_full.onmr
 ferric chem --eval --in ./heldout_exp.sd --predictor ensemble

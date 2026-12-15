@@ -26,10 +26,11 @@ use nmr_core::qm_multiplet::{
     QmSpin, QmSpinSystem,
 };
 use nmr_core::spectrum::AxisPpm;
+use nmr_gui::mcp_bridge::{McpBridgeController, McpBridgePermission};
 use nmr_gui::octet_canvas::{OctetBackendAdapter, OctetDrawPanel, SignalPredictionMeta};
 use nmr_gui::stack1d_panel::{
     render_small_molecule_3zone_workbench, CrossPeak2dLink, InspectorTab1d, Stack1dState,
-    ToolMode1d, Trace1d,
+    ToolMode1d, Trace1d, UiRegionSelection,
 };
 use nmr_gui::workbench_mode::audit_text_layout;
 
@@ -729,4 +730,300 @@ fn test_t30_2_bond_drag_toggle_and_t30_6_interactive_canvas_lasso_drag() {
         assert!(qm_res.r_squared > 0.5);
         assert!(stack.fitted_signals[0].qm_refined);
     }
+}
+
+#[test]
+fn test_t30_6_and_t30_7_mcp_lasso_evidence_roundtrip_and_gui_dossier_html_pdf() {
+    let (mut stack, true_sys) = synthetic_qm_3spin_trace(400.0, -13.5);
+    let mut octet = OctetDrawPanel::new();
+    octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    octet
+        .paste_structure_auto("CC(CCl)C(=O)O")
+        .expect("3-chloro-2-methylpropanoic acid SMILES");
+    octet.show_unified_workbench = true;
+
+    let ctx = egui::Context::default();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+    let _ = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(vp),
+            time: Some(1.0),
+            ..Default::default()
+        },
+        |ui| render_small_molecule_3zone_workbench(ui, &mut stack, &mut octet),
+    );
+
+    let mut graph = EvidenceGraph::new(
+        Some("3-chloro-2-methylpropanoic acid".to_string()),
+        Some("CC(CCl)C(=O)O".to_string()),
+    );
+    graph.resonances.push(ResonanceEntity {
+        id: "res_ha".to_string(),
+        label: "H3a".to_string(),
+        nucleus: EvidenceNucleus::H1,
+        shift_ppm: 3.62,
+        sd_ppm: Some(0.02),
+        observation_ids: Vec::new(),
+    });
+    graph.resonances.push(ResonanceEntity {
+        id: "res_hb".to_string(),
+        label: "H3b".to_string(),
+        nucleus: EvidenceNucleus::H1,
+        shift_ppm: 3.55,
+        sd_ppm: Some(0.02),
+        observation_ids: Vec::new(),
+    });
+    graph.targets.push(MolecularTarget {
+        id: "tgt_pro_r".to_string(),
+        label: "C3-H(pro-R)".to_string(),
+        atom_indices: vec![2],
+        sdf_atom_numbers: vec![3],
+        component_label: None,
+    });
+    graph.targets.push(MolecularTarget {
+        id: "tgt_pro_s".to_string(),
+        label: "C3-H(pro-S)".to_string(),
+        atom_indices: vec![2],
+        sdf_atom_numbers: vec![3],
+        component_label: None,
+    });
+    stack.set_evidence_graph(graph);
+
+    stack.fitted_signals = vec![nmr_gui::stack1d_panel::FittedSignalRecord {
+        signal_id: "sig_abx".to_string(),
+        multiplet_idx: None,
+        observation_id: None,
+        target_id: None,
+        atom_indices: vec![2],
+        atom_label: "C3-CH2".to_string(),
+        center_ppm: 3.62,
+        lo_ppm: 3.40,
+        hi_ppm: 4.30,
+        multiplicity: "ABX".to_string(),
+        signed_couplings_hz: vec![-12.5, 7.0, 4.0],
+        line_centers_ppm: Vec::new(),
+        line_amplitudes: Vec::new(),
+        fwhm_hz: 1.6,
+        rms_residual: 0.0,
+        r_squared: 0.0,
+        integral: 3.0,
+        qm_refined: false,
+        window_ppm: Vec::new(),
+        window_fitted: Vec::new(),
+        residual_sparkline: Vec::new(),
+    }];
+    let fit_res = stack
+        .fit_qm_spin_system_in_window(
+            0,
+            QmSpinSystem {
+                spins: vec![
+                    QmSpin::new("Ha", 3.615),
+                    QmSpin::new("Hb", 3.555),
+                    QmSpin::new("Hx", 4.175),
+                ],
+                couplings: vec![
+                    QmCoupling::new(0, 1, -13.0),
+                    QmCoupling::new(0, 2, 7.2),
+                    QmCoupling::new(1, 2, 3.8),
+                ],
+                field_mhz: true_sys.field_mhz,
+            },
+            QmLineshapeConfig {
+                fwhm_hz: 1.6,
+                gaussian_fraction: 0.1,
+                scale: 120.0,
+                baseline_offset: 0.0,
+                baseline_slope: 0.0,
+            },
+            QmFitConfig {
+                try_sign_flips: true,
+                fit_gaussian_fraction: true,
+                ..QmFitConfig::default()
+            },
+        )
+        .expect("QM fit converges");
+    assert!(fit_res.r_squared > 0.99);
+    assert!(stack.fitted_signals[0].signed_couplings_hz[0] < -10.0);
+
+    // 1. Stack1dState -> UiRegionSelection -> McpBridgeController::sync_region_lasso_json
+    stack.select_region_window(3.40, 4.30);
+    let sel_json = stack
+        .active_region_selection()
+        .map(UiRegionSelection::to_json_value)
+        .expect("active UiRegionSelection");
+    let ctrl = McpBridgeController::default();
+    ctrl.sync_region_lasso_json(Some(&sel_json), stack.active_evidence_graph().cloned())
+        .expect("sync_region_lasso_json succeeds");
+
+    // 2. get_active_selection works in ReadOnly, mutating tools refuse in ReadOnly
+    let get_resp = ctrl
+        .handle_jsonrpc_bytes(
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_active_selection","arguments":{}}}"#,
+        )
+        .expect("get_active_selection response");
+    assert_eq!(get_resp["result"]["isError"], false);
+    assert_eq!(
+        get_resp["result"]["structuredContent"]["has_selection"],
+        true
+    );
+    let prompt = get_resp["result"]["structuredContent"]["prompt_markdown"]
+        .as_str()
+        .expect("prompt_markdown string");
+    assert!(
+        prompt.contains("-13."),
+        "selection prompt must preserve negative 2J coupling: {prompt}"
+    );
+
+    let ro_denied = ctrl
+        .handle_jsonrpc_bytes(
+            br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"annotate_evidence_region","arguments":{"observation_id":"obs_denied","notes":"blocked"}}}"#,
+        )
+        .expect("ReadOnly refusal");
+    assert_eq!(ro_denied["result"]["isError"], true);
+    assert!(ctrl.take_pending_evidence_graph().is_none());
+
+    // 3. ReadWrite: annotate_evidence_region + propose_assignment_alternatives -> take_pending_evidence_graph
+    ctrl.set_permission(McpBridgePermission::ReadWrite);
+    let rw_ann = ctrl
+        .handle_jsonrpc_bytes(
+            br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"annotate_evidence_region","arguments":{"observation_id":"obs_abx_region","notes":"Strongly coupled ABX CH2","resonance_ids":["res_ha","res_hb"]}}}"#,
+        )
+        .expect("annotate_evidence_region response");
+    assert_eq!(rw_ann["result"]["isError"], false);
+
+    let rw_alt = ctrl
+        .handle_jsonrpc_bytes(
+            &serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "propose_assignment_alternatives",
+                    "arguments": {
+                        "id": "alt_abx_diastereotopic",
+                        "label": "Diastereotopic C3-CH2 swap set",
+                        "candidates": [
+                            {
+                                "candidate_id": "cand_1",
+                                "pairings": [
+                                    {"resonance_id": "res_ha", "target_id": "tgt_pro_r"},
+                                    {"resonance_id": "res_hb", "target_id": "tgt_pro_s"}
+                                ],
+                                "posterior_prob": 0.55
+                            },
+                            {
+                                "candidate_id": "cand_2",
+                                "pairings": [
+                                    {"resonance_id": "res_ha", "target_id": "tgt_pro_s"},
+                                    {"resonance_id": "res_hb", "target_id": "tgt_pro_r"}
+                                ],
+                                "posterior_prob": 0.45
+                            }
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("propose_assignment_alternatives response");
+    assert_eq!(rw_alt["result"]["isError"], false);
+
+    let updated_graph = ctrl
+        .take_pending_evidence_graph()
+        .expect("take_pending_evidence_graph must yield updated EvidenceGraph");
+    assert!(ctrl.take_pending_evidence_graph().is_none());
+    assert_eq!(updated_graph.observations.len(), 1);
+    assert_eq!(updated_graph.observations[0].id, "obs_abx_region");
+    assert_eq!(updated_graph.alternative_sets.len(), 1);
+
+    stack.set_evidence_graph(updated_graph);
+    stack.fitted_signals[0].observation_id = Some("obs_abx_region".to_string());
+
+    // Render 3-zone workbench frame & verify updated EvidenceGraph and QM-refined signal stay intact
+    let out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(vp),
+            time: Some(3.0),
+            ..Default::default()
+        },
+        |ui| render_small_molecule_3zone_workbench(ui, &mut stack, &mut octet),
+    );
+    let audit = audit_text_layout(&out.shapes, vp);
+    assert!(audit.clipped.is_empty(), "clipped: {:?}", audit.clipped);
+    assert!(
+        audit.overlapping.is_empty(),
+        "overlapping: {:?}",
+        audit.overlapping
+    );
+    assert!(
+        audit.texts.iter().any(|t| t.text == "Export"),
+        "3-zone toolbar must render compact Export menu button"
+    );
+    assert_eq!(
+        stack
+            .active_evidence_graph()
+            .map(|g| g.alternative_sets.len()),
+        Some(1)
+    );
+
+    // 4. GUI dossier builder produces valid zero-CDN <!DOCTYPE html> and %PDF-1.4 bytes
+    let dossier_input =
+        stack.build_assignment_dossier_input(&octet, Some("Live ABX Small-Molecule Dossier"));
+    assert!(
+        dossier_input.validate().is_ok(),
+        "validation errors: {:?}",
+        dossier_input.validate().err()
+    );
+    assert!(dossier_input.molecule.is_some());
+    assert!(dossier_input.structure_scene.is_some());
+    assert!(!dossier_input.spectra_1d.is_empty());
+    assert!(!dossier_input.multiplets.is_empty());
+    assert_eq!(dossier_input.evidence.alternative_sets.len(), 1);
+
+    let html = stack
+        .export_assignment_dossier_html(&octet, Some("Live ABX Small-Molecule Dossier"))
+        .expect("render assignment dossier HTML");
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.contains("</html>"));
+    let lower_html = html.to_ascii_lowercase();
+    for forbidden in [
+        "https://",
+        "<script src",
+        "<link ",
+        "@import",
+        "cdn.",
+        "unpkg.com",
+        "jsdelivr",
+        "cdnjs",
+        "fonts.googleapis",
+        "fetch(",
+    ] {
+        assert!(
+            !lower_html.contains(forbidden),
+            "dossier HTML must be zero-CDN (found `{forbidden}`)"
+        );
+    }
+    for (idx, _) in lower_html.match_indices("http://") {
+        assert!(
+            lower_html[idx..].starts_with("http://www.w3.org/2000/svg"),
+            "unexpected external http:// URL in dossier HTML"
+        );
+    }
+    assert!(html.contains("Live ABX Small-Molecule Dossier"));
+    assert!(html.contains("SWAP SET"));
+    assert!(html.contains("-13."));
+    assert_eq!(
+        stack.last_exported_dossier_html.as_deref(),
+        Some(html.as_str())
+    );
+
+    let pdf = stack
+        .export_assignment_dossier_pdf(&octet, Some("Live ABX Small-Molecule Dossier"))
+        .expect("render assignment dossier PDF");
+    assert!(pdf.starts_with(b"%PDF-1.4\n"));
+    assert!(pdf.ends_with(b"%%EOF\n"));
+    let pdf_text = String::from_utf8_lossy(&pdf);
+    assert!(pdf_text.contains("startxref\n"));
+    assert!(pdf_text.contains("xref\n"));
+    assert_eq!(stack.last_exported_dossier_pdf_bytes, pdf.len());
 }

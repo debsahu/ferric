@@ -11343,6 +11343,191 @@ impl NmrWorkbenchApp {
         self.stack1d_panel.set_evidence_graph(graph);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dossier_export_path(export_prefix: &str, ext: &str) -> PathBuf {
+        let prefix = export_prefix.trim();
+        if prefix.is_empty() {
+            PathBuf::from(format!("ferric_assignment_dossier.{ext}"))
+        } else {
+            let stem = Path::new(prefix).with_extension("");
+            PathBuf::from(format!("{}_dossier.{ext}", stem.display()))
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn trigger_browser_download_with_mime(
+        filename: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        use wasm_bindgen::prelude::*;
+
+        #[wasm_bindgen]
+        extern "C" {
+            type DossierClickableAnchor;
+            #[wasm_bindgen(method)]
+            fn click(this: &DossierClickableAnchor);
+        }
+
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+            let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            encoded.push(B64[((triple >> 18) & 0x3F) as usize] as char);
+            encoded.push(B64[((triple >> 12) & 0x3F) as usize] as char);
+            encoded.push(if chunk.len() > 1 {
+                B64[((triple >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            encoded.push(if chunk.len() > 2 {
+                B64[(triple & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+
+        let window = web_sys::window().ok_or_else(|| "no browser Window available".to_string())?;
+        let document = window
+            .document()
+            .ok_or_else(|| "no browser Document available".to_string())?;
+        let anchor = document
+            .create_element("a")
+            .map_err(|e| format!("failed to create download anchor: {e:?}"))?;
+        let data_uri = format!("data:{mime};base64,{encoded}");
+        anchor
+            .set_attribute("href", &data_uri)
+            .map_err(|e| format!("failed to set href attribute: {e:?}"))?;
+        anchor
+            .set_attribute("download", filename)
+            .map_err(|e| format!("failed to set download attribute: {e:?}"))?;
+        anchor
+            .set_attribute("style", "display:none")
+            .map_err(|e| format!("failed to set style attribute: {e:?}"))?;
+        anchor.unchecked_ref::<DossierClickableAnchor>().click();
+        Ok(())
+    }
+
+    fn process_pending_small_mol_dossier_exports(&mut self, ctx: &egui::Context) {
+        let want_html = self.stack1d_panel.pending_export_dossier_html;
+        let want_pdf = self.stack1d_panel.pending_export_dossier_pdf;
+        if !want_html && !want_pdf {
+            return;
+        }
+        self.stack1d_panel.pending_export_dossier_html = false;
+        self.stack1d_panel.pending_export_dossier_pdf = false;
+        let _ = ctx;
+
+        if self.stack1d_panel.traces.is_empty() && !self.octet_app.cached_1h.is_empty() {
+            self.refresh_live_sketch_1d_trace_if_active();
+        }
+        if self.stack1d_panel.fitted_signals.is_empty() && !self.octet_app.scene.atoms.is_empty() {
+            let links_2d = self.collect_2d_cross_peak_links();
+            self.stack1d_panel
+                .sync_from_octet_workbench(&self.octet_app, &links_2d);
+        }
+
+        if want_html {
+            match self
+                .stack1d_panel
+                .export_assignment_dossier_html(&self.octet_app, None)
+            {
+                Ok(html) => {
+                    self.export_text_buf = html.clone();
+                    self.exported_in_session = true;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let out_p = Self::dossier_export_path(&self.export_prefix, "html");
+                        match std::fs::write(&out_p, &html) {
+                            Ok(()) => {
+                                self.status_msg = format!(
+                                    "Exported assignment dossier HTML ({:.1} KB) to {}",
+                                    (html.len() as f64) / 1024.0,
+                                    out_p.display()
+                                );
+                            }
+                            Err(e) => {
+                                self.status_msg = format!("Dossier HTML write error: {e}");
+                            }
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        match Self::trigger_browser_download_with_mime(
+                            "ferric_assignment_dossier.html",
+                            "text/html;charset=utf-8",
+                            html.as_bytes(),
+                        ) {
+                            Ok(()) => {
+                                self.status_msg = format!(
+                                    "Downloaded assignment dossier HTML ({:.1} KB)",
+                                    (html.len() as f64) / 1024.0
+                                );
+                            }
+                            Err(e) => {
+                                self.status_msg = format!("Dossier HTML download error: {e}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.status_msg = format!("Dossier HTML export failed: {e}");
+                }
+            }
+        }
+
+        if want_pdf {
+            match self
+                .stack1d_panel
+                .export_assignment_dossier_pdf(&self.octet_app, None)
+            {
+                Ok(pdf_bytes) => {
+                    self.exported_in_session = true;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let out_p = Self::dossier_export_path(&self.export_prefix, "pdf");
+                        match std::fs::write(&out_p, &pdf_bytes) {
+                            Ok(()) => {
+                                self.status_msg = format!(
+                                    "Exported assignment dossier PDF ({:.1} KB) to {}",
+                                    (pdf_bytes.len() as f64) / 1024.0,
+                                    out_p.display()
+                                );
+                            }
+                            Err(e) => {
+                                self.status_msg = format!("Dossier PDF write error: {e}");
+                            }
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        match Self::trigger_browser_download_with_mime(
+                            "ferric_assignment_dossier.pdf",
+                            "application/pdf",
+                            &pdf_bytes,
+                        ) {
+                            Ok(()) => {
+                                self.status_msg = format!(
+                                    "Downloaded assignment dossier PDF ({:.1} KB)",
+                                    (pdf_bytes.len() as f64) / 1024.0
+                                );
+                            }
+                            Err(e) => {
+                                self.status_msg = format!("Dossier PDF download error: {e}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.status_msg = format!("Dossier PDF export failed: {e}");
+                }
+            }
+        }
+    }
+
     fn collect_2d_cross_peak_links(&self) -> Vec<CrossPeak2dLink> {
         self.peaks
             .iter()
@@ -12110,6 +12295,21 @@ impl NmrWorkbenchApp {
                     {
                         ui.close();
                         self.show_text_io_modal = true;
+                    }
+                    ui.separator();
+                    if ui
+                        .button(egui::RichText::new("Export Assignment Dossier (HTML)...").size(12.0))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.stack1d_panel.pending_export_dossier_html = true;
+                    }
+                    if ui
+                        .button(egui::RichText::new("Export Assignment Dossier (PDF)...").size(12.0))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.stack1d_panel.pending_export_dossier_pdf = true;
                     }
                     ui.separator();
                     if ui
@@ -20498,6 +20698,7 @@ impl eframe::App for NmrWorkbenchApp {
         let _ = render_responsive_workbench(ui, now_ms, &mut shell, self);
         self.responsive_shell = shell;
         self.handle_pending_predict_1d_request();
+        self.process_pending_small_mol_dossier_exports(&ctx);
         self.drain_1d_undo_into_journal();
     }
 }
@@ -21339,6 +21540,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
                 self.stack1d_panel.cross_peaks_2d = links_2d;
             }
             render_small_molecule_3zone_workbench(ui, &mut self.stack1d_panel, &mut self.octet_app);
+            self.process_pending_small_mol_dossier_exports(ui.ctx());
             return (outer, None, None);
         }
         self.octet_app.ui(ui);
@@ -21425,6 +21627,10 @@ impl NmrWorkbenchApp {
 
     fn apply_pending_mcp_bridge_commands_with_ctx(&mut self, ctx_opt: Option<&egui::Context>) {
         self.drain_1d_undo_into_journal();
+        if let Some(graph) = self.mcp_bridge.take_pending_evidence_graph() {
+            self.set_evidence_graph(graph);
+            self.status_msg = "Applied MCP EvidenceGraph update".to_string();
+        }
         let pending = self.mcp_bridge.drain_pending_ui_commands();
         if pending.is_empty() {
             return;
@@ -22398,6 +22604,20 @@ impl NmrWorkbenchApp {
             self.mcp_last_viewport_key = vp_key;
             let (w, h, rgba, label) = self.rasterize_mcp_viewport_rgba(192, 144);
             self.mcp_bridge.update_viewport_rgba(w, h, rgba, label);
+        }
+
+        let active_sel_json = self
+            .active_region_selection()
+            .map(UiRegionSelection::to_json_value);
+        let active_ev_graph = self.active_evidence_graph().cloned();
+        if let Err(err) = self
+            .mcp_bridge
+            .sync_region_lasso_json(active_sel_json.as_ref(), active_ev_graph)
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            eprintln!("MCP region lasso sync warning: {err}");
+            #[cfg(target_arch = "wasm32")]
+            let _ = err;
         }
     }
 
@@ -31156,5 +31376,164 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             vec![1, 3],
             "gapped seq blocks -1->5 cross-gap link"
         );
+    }
+
+    #[test]
+    fn test_t30_mcp_region_lasso_evidence_bridge_and_dossier_export() {
+        use super::*;
+        use eframe::egui;
+        use nmr_core::evidence_graph::{
+            EvidenceGraph, EvidenceNucleus, ExperimentKind, MolecularTarget, ResonanceEntity,
+        };
+        use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
+        use nmr_core::spectrum::AxisPpm;
+        use nmr_gui::mcp_bridge::McpBridgePermission;
+
+        let mut app = make_headless_test_app();
+        assert!(app.octet_app.paste_structure_auto("CCO").is_ok());
+
+        let n = 256usize;
+        let axis = AxisPpm {
+            label: "1H".to_string(),
+            size: n,
+            first_ppm: 5.0,
+            step_ppm: -4.5 / ((n - 1) as f64),
+            obs_mhz: 400.0,
+        };
+        let mut obs = vec![0.0_f64; n];
+        for (i, y) in obs.iter_mut().enumerate() {
+            let p = axis.index_to_ppm(i as f64);
+            let d = (p - 3.65) * 400.0 / 1.5;
+            *y = 100.0 / (1.0 + d * d);
+        }
+        let spec = Spectrum1D::new("Ethanol 1H", Experiment1DKind::Proton1D, axis, obs, None);
+        app.stack1d_panel =
+            Stack1dState::with_traces(vec![Trace1d::from_spectrum1d("eth_1h", 0.0, spec)]);
+        app.stack1d_panel
+            .refresh_active_trace_peaks_and_multiplets();
+        app.stack1d_panel.analyze_active_trace_multiplets();
+
+        let mut graph = EvidenceGraph::new(Some("Ethanol".to_string()), Some("CCO".to_string()));
+        graph.resonances.push(ResonanceEntity {
+            id: "res_ch2".to_string(),
+            label: "CH2".to_string(),
+            nucleus: EvidenceNucleus::H1,
+            shift_ppm: 3.65,
+            sd_ppm: Some(0.02),
+            observation_ids: Vec::new(),
+        });
+        graph.targets.push(MolecularTarget {
+            id: "tgt_ch2_a".to_string(),
+            label: "C1-Ha".to_string(),
+            atom_indices: vec![1],
+            sdf_atom_numbers: vec![2],
+            component_label: None,
+        });
+        graph.targets.push(MolecularTarget {
+            id: "tgt_ch2_b".to_string(),
+            label: "C1-Hb".to_string(),
+            atom_indices: vec![1],
+            sdf_atom_numbers: vec![2],
+            component_label: None,
+        });
+        app.set_evidence_graph(graph);
+        app.stack1d_panel.select_region_window(3.45, 3.85);
+        assert_eq!(
+            app.active_region_selection().map(|s| s.experiment.clone()),
+            Some(ExperimentKind::H1)
+        );
+
+        app.sync_mcp_bridge_snapshot_and_viewport();
+        let sel_resp = app
+            .mcp_bridge
+            .handle_jsonrpc_bytes(
+                br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_active_selection","arguments":{}}}"#,
+            )
+            .expect("get_active_selection response");
+        assert_eq!(sel_resp["result"]["isError"], false);
+        assert_eq!(
+            sel_resp["result"]["structuredContent"]["has_selection"],
+            true
+        );
+
+        app.mcp_bridge
+            .set_permission(McpBridgePermission::ReadWrite);
+        let ann_resp = app
+            .mcp_bridge
+            .handle_jsonrpc_bytes(
+                br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"annotate_evidence_region","arguments":{"observation_id":"obs_ch2_gui","notes":"Ethanol methylene","resonance_ids":["res_ch2"]}}}"#,
+            )
+            .expect("annotate response");
+        assert_eq!(ann_resp["result"]["isError"], false);
+        let alt_resp = app
+            .mcp_bridge
+            .handle_jsonrpc_bytes(
+                &serde_json::to_vec(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "propose_assignment_alternatives",
+                        "arguments": {
+                            "id": "alt_eth_ch2",
+                            "label": "Prochiral CH2 pair",
+                            "candidates": [
+                                {
+                                    "candidate_id": "c1",
+                                    "pairings": [{"resonance_id": "res_ch2", "target_id": "tgt_ch2_a"}],
+                                    "posterior_prob": 0.5
+                                },
+                                {
+                                    "candidate_id": "c2",
+                                    "pairings": [{"resonance_id": "res_ch2", "target_id": "tgt_ch2_b"}],
+                                    "posterior_prob": 0.5
+                                }
+                            ]
+                        }
+                    }
+                }))
+                .unwrap(),
+            )
+            .expect("alt response");
+        assert_eq!(alt_resp["result"]["isError"], false);
+
+        // Drain via apply_pending_mcp_bridge_commands even with zero queued UI commands
+        app.apply_pending_mcp_bridge_commands();
+        let active_g = app
+            .active_evidence_graph()
+            .expect("updated EvidenceGraph in app");
+        assert_eq!(active_g.observations.len(), 1);
+        assert_eq!(active_g.observations[0].id, "obs_ch2_gui");
+        assert_eq!(active_g.alternative_sets.len(), 1);
+
+        // Export both Dossier HTML and PDF from NmrWorkbenchApp into temp prefix
+        let tmp_prefix =
+            std::env::temp_dir().join(format!("ferric_gui_dossier_test_{}", std::process::id()));
+        app.export_prefix = tmp_prefix.display().to_string();
+        app.stack1d_panel.pending_export_dossier_html = true;
+        app.stack1d_panel.pending_export_dossier_pdf = true;
+        let ctx = egui::Context::default();
+        app.process_pending_small_mol_dossier_exports(&ctx);
+
+        let html_path = NmrWorkbenchApp::dossier_export_path(&app.export_prefix, "html");
+        let pdf_path = NmrWorkbenchApp::dossier_export_path(&app.export_prefix, "pdf");
+        let html_text = std::fs::read_to_string(&html_path).expect("written dossier HTML");
+        let pdf_bytes = std::fs::read(&pdf_path).expect("written dossier PDF");
+        assert!(html_text.starts_with("<!DOCTYPE html>"));
+        let lower_html = html_text.to_ascii_lowercase();
+        assert!(!lower_html.contains("https://"));
+        assert!(!lower_html.contains("<script src"));
+        assert!(!lower_html.contains("<link "));
+        for (idx, _) in lower_html.match_indices("http://") {
+            assert!(
+                lower_html[idx..].starts_with("http://www.w3.org/2000/svg"),
+                "unexpected external http:// URL in dossier HTML"
+            );
+        }
+        assert!(html_text.contains("Ethanol"));
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf_bytes.ends_with(b"%%EOF\n"));
+        let _ = std::fs::remove_file(&html_path);
+        let _ = std::fs::remove_file(&pdf_path);
     }
 }

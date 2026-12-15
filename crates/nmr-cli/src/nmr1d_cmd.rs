@@ -1,9 +1,10 @@
 //! CLI subcommands (`ferric nmr1d process`, `ferric nmr1d multiplet`, `ferric nmr1d qnmr`,
-//! `ferric nmr1d qm-fit`) for analytical 1D small-molecule & biomolecular NMR digital signal
-//! processing, recursive multiplet `J`-coupling tree analysis, general N-spin signed-J
-//! quantum-mechanical multiplet fitting, publication journal characterization formatting,
-//! `Octet` 2D chemical-structure atom-assignment linking, and internal-standard quantitative
-//! NMR (`qNMR`) purity metrology.
+//! `ferric nmr1d qm-fit`, `ferric nmr1d dossier`) for analytical 1D small-molecule & biomolecular
+//! NMR digital signal processing, recursive multiplet `J`-coupling tree analysis, general N-spin
+//! signed-J quantum-mechanical multiplet fitting, clickable HTML5/SVG and vector `%PDF-1.4`
+//! assignment dossier export, publication journal characterization formatting, `Octet` 2D
+//! chemical-structure atom-assignment linking, and internal-standard quantitative NMR (`qNMR`)
+//! purity metrology.
 //!
 //! # Clean-Room Provenance
 //! Original CLI driver implementing `docs/specs/17-nmr1d-and-dosy.md` §§1–2 from peer-reviewed
@@ -28,6 +29,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use nmr_core::dossier_export::{
+    detect_unassigned_residual_windows, render_assignment_dossier_html, AssignmentDossierInput,
+    DossierSpectrum1D, QmMultipletFitResult,
+};
+use nmr_core::evidence_graph::EvidenceGraph;
+use nmr_core::fig_pdf::render_assignment_dossier_pdf;
 use nmr_core::multiplet::{
     analyze_multiplet_region, auto_assign_1h_multiplets, calculate_qnmr_purity,
     calculate_qnmr_replicates, format_journal_nmr_report, integrate_regions,
@@ -45,7 +52,7 @@ use nmr_core::nmr1d::{
     Pivot1D, Polarity1D, Process1DOptions, ReferenceStandard, SolventCalibration1D, Spectrum1D,
     VoigtPeak1D, ZeroFill1D,
 };
-use nmr_core::octet_mol::{parse_smiles, read_mol, read_sdf, Molecule};
+use nmr_core::octet_mol::{clean_2d, parse_smiles, read_mol, read_sdf, Molecule};
 use nmr_core::qm_multiplet::{
     fit_qm_multiplet, QmCoupling, QmFitConfig, QmFitResult, QmLineshapeConfig, QmSpin, QmSpinSystem,
 };
@@ -84,7 +91,11 @@ pub fn nmr1d_usage() -> &'static str {
      \x20                           [--region <hi:lo>] [--mhz <f64>] [--fwhm <hz>] [--gaussian-fraction <0..1>]\n\
      \x20                           [--fit-gaussian] [--try-sign-flips | --no-sign-flips] [--max-iters <N>]\n\
      \x20                           [--j-bound <hz>] [--no-baseline] [--fix-shifts] [--fix-couplings]\n\
-     \x20                           [--out <fitted.tsv>] [--json-out <fit.json>]\n"
+     \x20                           [--out <fitted.tsv>] [--json-out <fit.json>]\n\
+     \x20 ferric nmr1d dossier   (--in <dossier_input.json> | --evidence <graph.json>) [--spec <spec.tsv|spec.jdx|spec.json|pdata>]\n\
+     \x20                           [--mol <file.mol|file.sdf> | --smiles <SMILES>] [--multiplets <fit.json>]\n\
+     \x20                           [--title <str>] [--solvent <str>] [--mhz <f64>]\n\
+     \x20                           [--html <out.html>] [--pdf <out.pdf>] [--json-out <dossier.json>]\n"
 }
 
 /// Top-level dispatcher for `ferric nmr1d <subcommand>`.
@@ -98,6 +109,7 @@ pub fn run_nmr1d_cli(args: &[String]) -> Result<(), String> {
         "multiplet" | "multiplets" => run_nmr1d_multiplet(&args[1..]),
         "qnmr" => run_nmr1d_qnmr(&args[1..]),
         "qm-fit" | "qmfit" => run_nmr1d_qm_fit(&args[1..]),
+        "dossier" => run_nmr1d_dossier(&args[1..]),
         other => Err(format!(
             "unknown `nmr1d` subcommand {other:?}\n\n{}",
             nmr1d_usage()
@@ -2243,15 +2255,32 @@ fn read_bounded_text(path: &Path, label: &str) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("failed to read {label} {}: {e}", path.display()))
 }
 
-fn try_parse_freq_tsv(
+struct ParsedFreqTsv {
+    name: String,
+    nucleus: Option<String>,
+    solvent: Option<String>,
+    explicit_mhz: Option<f64>,
+    ppm: Vec<f64>,
+    observed: Vec<f64>,
+    fitted: Vec<f64>,
+    residual: Vec<f64>,
+}
+
+fn try_parse_freq_tsv_columns(
     text: &str,
     fallback_name: &str,
-) -> Result<Option<LoadedQmSpectrumInput>, String> {
+) -> Result<Option<ParsedFreqTsv>, String> {
     let mut meta: BTreeMap<String, String> = BTreeMap::new();
     let mut header_cols: Vec<String> = Vec::new();
     let mut header_seen = false;
+    let mut ppm_col = 0usize;
+    let mut obs_col = 1usize;
+    let mut fit_col: Option<usize> = None;
+    let mut res_col: Option<usize> = None;
     let mut ppm_grid = Vec::new();
     let mut observed = Vec::new();
+    let mut fitted = Vec::new();
+    let mut residual = Vec::new();
 
     for (line_idx, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
@@ -2280,6 +2309,20 @@ fn try_parse_freq_tsv(
         if ppm_grid.is_empty() && !header_seen && fields[0].parse::<f64>().is_err() {
             header_cols = fields.iter().map(|s| s.to_ascii_lowercase()).collect();
             header_seen = true;
+            ppm_col = header_cols
+                .iter()
+                .position(|c| matches!(c.as_str(), "ppm" | "shift" | "shift_ppm"))
+                .unwrap_or(0);
+            obs_col = header_cols
+                .iter()
+                .position(|c| matches!(c.as_str(), "real" | "observed" | "obs" | "intensity"))
+                .unwrap_or(1);
+            fit_col = header_cols
+                .iter()
+                .position(|c| matches!(c.as_str(), "fitted" | "fit"));
+            res_col = header_cols
+                .iter()
+                .position(|c| matches!(c.as_str(), "residual" | "res"));
             continue;
         }
         if ppm_grid.len() >= MAX_QM_FIT_POINTS {
@@ -2287,22 +2330,41 @@ fn try_parse_freq_tsv(
                 "1D TSV input exceeds {MAX_QM_FIT_POINTS} points limit"
             ));
         }
-        let ppm = fields[0].parse::<f64>().map_err(|e| {
-            format!(
-                "invalid ppm value {:?} at line {}: {e}",
-                fields[0],
+        let required_cols = [Some(ppm_col), Some(obs_col), fit_col, res_col]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(1)
+            + 1;
+        if fields.len() < required_cols {
+            return Err(format!(
+                "malformed 1D TSV row at line {} (expected >= {required_cols} columns): {line:?}",
                 line_idx + 1
-            )
-        })?;
-        let obs = fields[1].parse::<f64>().map_err(|e| {
-            format!(
-                "invalid intensity value {:?} at line {}: {e}",
-                fields[1],
-                line_idx + 1
-            )
-        })?;
-        if !ppm.is_finite() || !obs.is_finite() {
-            return Err(format!("non-finite value at TSV line {}", line_idx + 1));
+            ));
+        }
+        let parse_finite_col = |col: usize, col_name: &str| -> Result<f64, String> {
+            let val = fields[col].parse::<f64>().map_err(|e| {
+                format!(
+                    "invalid {col_name} value {:?} at line {}: {e}",
+                    fields[col],
+                    line_idx + 1
+                )
+            })?;
+            if !val.is_finite() {
+                return Err(format!(
+                    "non-finite {col_name} value at TSV line {}",
+                    line_idx + 1
+                ));
+            }
+            Ok(val)
+        };
+        let ppm = parse_finite_col(ppm_col, "ppm")?;
+        let obs = parse_finite_col(obs_col, "intensity")?;
+        if let Some(fc) = fit_col {
+            fitted.push(parse_finite_col(fc, "fitted")?);
+        }
+        if let Some(rc) = res_col {
+            residual.push(parse_finite_col(rc, "residual")?);
         }
         ppm_grid.push(ppm);
         observed.push(obs);
@@ -2339,14 +2401,37 @@ fn try_parse_freq_tsv(
         .filter(|s| !s.is_empty())
         .cloned()
         .unwrap_or_else(|| fallback_name.to_string());
+    let nucleus = meta.get("nucleus").filter(|s| !s.is_empty()).cloned();
+    let solvent = meta
+        .get("solvent")
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        .cloned();
 
-    Ok(Some(LoadedQmSpectrumInput {
+    Ok(Some(ParsedFreqTsv {
         name,
-        ppm_grid,
-        observed,
+        nucleus,
+        solvent,
         explicit_mhz,
-        embedded_bundle: None,
+        ppm: ppm_grid,
+        observed,
+        fitted,
+        residual,
     }))
+}
+
+fn try_parse_freq_tsv(
+    text: &str,
+    fallback_name: &str,
+) -> Result<Option<LoadedQmSpectrumInput>, String> {
+    Ok(
+        try_parse_freq_tsv_columns(text, fallback_name)?.map(|parsed| LoadedQmSpectrumInput {
+            name: parsed.name,
+            ppm_grid: parsed.ppm,
+            observed: parsed.observed,
+            explicit_mhz: parsed.explicit_mhz,
+            embedded_bundle: None,
+        }),
+    )
 }
 
 fn load_qm_spectrum_input(
@@ -2627,13 +2712,7 @@ fn run_nmr1d_qm_fit(args: &[String]) -> Result<(), String> {
             "--mhz" => {
                 i += 1;
                 let v = args.get(i).ok_or("missing value for `--mhz`")?;
-                let m = v
-                    .parse::<f64>()
-                    .map_err(|_| format!("invalid `--mhz` {v:?}"))?;
-                if !m.is_finite() || m <= 0.0 {
-                    return Err(format!("`--mhz` must be finite and > 0, got {m}"));
-                }
-                mhz_override = Some(m);
+                mhz_override = Some(parse_positive_mhz(v)?);
             }
             "--fwhm" => {
                 i += 1;
@@ -2891,5 +2970,561 @@ fn run_nmr1d_qm_fit(args: &[String]) -> Result<(), String> {
         );
     }
 
+    Ok(())
+}
+
+// ============================================================================
+// Subcommand 5: `ferric nmr1d dossier`
+// ============================================================================
+
+fn parse_positive_mhz(v: &str) -> Result<f64, String> {
+    let m = v
+        .parse::<f64>()
+        .map_err(|_| format!("invalid `--mhz` {v:?}"))?;
+    if !m.is_finite() || m <= 0.0 {
+        return Err(format!("`--mhz` must be finite and > 0, got {m}"));
+    }
+    Ok(m)
+}
+
+fn ensure_unique_id(base: &str, used: &[String], fallback_prefix: &str, index: usize) -> String {
+    let trimmed = base.trim();
+    let candidate = if trimmed.is_empty() {
+        format!("{fallback_prefix}_{index}")
+    } else {
+        trimmed.to_string()
+    };
+    if !used.contains(&candidate) {
+        return candidate;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let next = format!("{candidate}_{suffix}");
+        if !used.contains(&next) {
+            return next;
+        }
+        suffix += 1;
+    }
+}
+
+fn load_dossier_spectrum_arg(
+    path: &Path,
+    mhz_override: Option<f64>,
+    solvent_override: Option<&str>,
+    existing_ids: &[String],
+) -> Result<DossierSpectrum1D, String> {
+    let fallback_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("spec_1d")
+        .to_string();
+    let next_idx = existing_ids.len() + 1;
+
+    if path.is_file() {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "json" {
+            let txt = read_bounded_text(path, "dossier spectrum JSON")?;
+            let val: serde_json::Value = serde_json::from_str(&txt)
+                .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
+            let obj = val
+                .as_object()
+                .ok_or_else(|| format!("{} must contain a JSON object", path.display()))?;
+
+            if obj.contains_key("ppm")
+                && obj.contains_key("observed")
+                && obj.contains_key("id")
+                && obj.contains_key("label")
+                && obj.contains_key("nucleus")
+            {
+                let mut spec: DossierSpectrum1D = serde_json::from_value(val).map_err(|e| {
+                    format!("invalid DossierSpectrum1D JSON {}: {e}", path.display())
+                })?;
+                if spec.ppm.is_empty() || spec.ppm.len() > MAX_QM_FIT_POINTS {
+                    return Err(format!(
+                        "{}: spectrum point count {} must be in 1..={MAX_QM_FIT_POINTS}",
+                        path.display(),
+                        spec.ppm.len()
+                    ));
+                }
+                spec.id = ensure_unique_id(&spec.id, existing_ids, "spec", next_idx);
+                if let Some(m) = mhz_override {
+                    spec.spectrometer_mhz = Some(m);
+                }
+                if let Some(s) = solvent_override {
+                    spec.solvent = Some(s.to_string());
+                }
+                return Ok(spec);
+            }
+
+            if obj.contains_key("fit_result")
+                && obj.contains_key("ppm_grid")
+                && obj.contains_key("observed_trace")
+            {
+                let rep: QmFitCliReport = serde_json::from_value(val)
+                    .map_err(|e| format!("invalid QmFitCliReport JSON {}: {e}", path.display()))?;
+                if rep.ppm_grid.len() != rep.observed_trace.len() || rep.ppm_grid.len() < 5 {
+                    return Err(format!(
+                        "{}: ppm_grid and observed_trace must have identical length >= 5",
+                        path.display()
+                    ));
+                }
+                let id = ensure_unique_id(&fallback_name, existing_ids, "spec", next_idx);
+                let mut spec = DossierSpectrum1D::new(
+                    id,
+                    rep.spectrum_name,
+                    "1H",
+                    rep.ppm_grid,
+                    rep.observed_trace,
+                )
+                .with_fitted_and_residual(
+                    rep.fit_result.fitted_trace,
+                    rep.fit_result.residual_trace,
+                );
+                spec.spectrometer_mhz = mhz_override.or(Some(rep.field_mhz));
+                spec.solvent = solvent_override.map(str::to_string);
+                return Ok(spec);
+            }
+
+            if obj.contains_key("ppm_grid") || obj.contains_key("ppm") {
+                let parsed: QmSpectrumJson = serde_json::from_value(val)
+                    .map_err(|e| format!("invalid spectrum JSON {}: {e}", path.display()))?;
+                if parsed.ppm_grid.len() != parsed.observed.len() || parsed.ppm_grid.len() < 5 {
+                    return Err(format!(
+                        "{}: ppm_grid ({}) and observed ({}) must have identical length >= 5",
+                        path.display(),
+                        parsed.ppm_grid.len(),
+                        parsed.observed.len()
+                    ));
+                }
+                if parsed.ppm_grid.len() > MAX_QM_FIT_POINTS {
+                    return Err(format!(
+                        "{} exceeds {MAX_QM_FIT_POINTS} points limit",
+                        path.display()
+                    ));
+                }
+                let label = parsed.name.unwrap_or_else(|| fallback_name.clone());
+                let id = ensure_unique_id(&fallback_name, existing_ids, "spec", next_idx);
+                let mut spec =
+                    DossierSpectrum1D::new(id, label, "1H", parsed.ppm_grid, parsed.observed);
+                spec.spectrometer_mhz = mhz_override.or(parsed.field_mhz);
+                spec.solvent = solvent_override.map(str::to_string);
+                return Ok(spec);
+            }
+        } else if matches!(ext.as_str(), "tsv" | "csv" | "txt") {
+            let txt = read_bounded_text(path, "dossier spectrum TSV")?;
+            if let Some(parsed) = try_parse_freq_tsv_columns(&txt, &fallback_name)? {
+                let id = ensure_unique_id(&fallback_name, existing_ids, "spec", next_idx);
+                let mut spec = DossierSpectrum1D::new(
+                    id,
+                    parsed.name,
+                    parsed.nucleus.unwrap_or_else(|| "1H".to_string()),
+                    parsed.ppm,
+                    parsed.observed,
+                );
+                if !parsed.fitted.is_empty() || !parsed.residual.is_empty() {
+                    spec = spec.with_fitted_and_residual(parsed.fitted, parsed.residual);
+                }
+                spec.spectrometer_mhz = mhz_override.or(parsed.explicit_mhz);
+                spec.solvent = solvent_override.map(str::to_string).or(parsed.solvent);
+                return Ok(spec);
+            }
+        }
+    }
+
+    let mut loaded = load_processed_spectrum_1d(path, mhz_override)?;
+    if let Some(s) = solvent_override {
+        loaded.solvent = Some(s.to_string());
+    }
+    let id = ensure_unique_id(&fallback_name, existing_ids, "spec", next_idx);
+    Ok(DossierSpectrum1D::from_spectrum_1d(id, &loaded, None, None))
+}
+
+fn convert_multiplet_json_value(
+    val: serde_json::Value,
+    fallback_idx: usize,
+    fallback_label: &str,
+    path: &Path,
+) -> Result<QmMultipletFitResult, String> {
+    let obj = val.as_object().ok_or_else(|| {
+        format!(
+            "multiplet entry in {} must be a JSON object",
+            path.display()
+        )
+    })?;
+    if obj.contains_key("fit") && obj.contains_key("lo_ppm") && obj.contains_key("hi_ppm") {
+        return serde_json::from_value::<QmMultipletFitResult>(val)
+            .map_err(|e| format!("invalid QmMultipletFitResult in {}: {e}", path.display()));
+    }
+    if obj.contains_key("fit_result") && obj.contains_key("spectrum_name") {
+        let rep: QmFitCliReport = serde_json::from_value(val)
+            .map_err(|e| format!("invalid QmFitCliReport in {}: {e}", path.display()))?;
+        let id = format!("qm_mult_{fallback_idx}");
+        return Ok(QmMultipletFitResult::from_qm_fit(
+            id,
+            rep.spectrum_name,
+            "1H",
+            rep.ppm_grid,
+            rep.observed_trace,
+            rep.fit_result,
+        ));
+    }
+    if obj.contains_key("fitted_system") && obj.contains_key("transitions") {
+        let fit: QmFitResult = serde_json::from_value(val)
+            .map_err(|e| format!("invalid QmFitResult in {}: {e}", path.display()))?;
+        let id = format!("qm_mult_{fallback_idx}");
+        return Ok(QmMultipletFitResult::from_qm_fit(
+            id,
+            fallback_label.to_string(),
+            "1H",
+            Vec::new(),
+            Vec::new(),
+            fit,
+        ));
+    }
+    Err(format!(
+        "unsupported multiplet JSON schema in {} (expected QmFitCliReport, QmMultipletFitResult, or QmFitResult)",
+        path.display()
+    ))
+}
+
+fn load_dossier_multiplets_arg(
+    path: &Path,
+    start_idx: usize,
+) -> Result<Vec<QmMultipletFitResult>, String> {
+    let txt = read_bounded_text(path, "multiplets JSON")?;
+    let val: serde_json::Value = serde_json::from_str(&txt)
+        .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
+    let fallback_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("multiplet");
+
+    let items = match val {
+        serde_json::Value::Array(arr) => arr,
+        serde_json::Value::Object(mut map) => {
+            if let Some(arr_val) = map.remove("multiplets") {
+                match arr_val {
+                    serde_json::Value::Array(arr) => arr,
+                    _ => {
+                        return Err(format!(
+                            "`multiplets` field in {} must be a JSON array",
+                            path.display()
+                        ));
+                    }
+                }
+            } else {
+                vec![serde_json::Value::Object(map)]
+            }
+        }
+        _ => {
+            return Err(format!(
+                "{} must contain a JSON object or array",
+                path.display()
+            ));
+        }
+    };
+
+    let mut out = Vec::with_capacity(items.len());
+    for (offset, item) in items.into_iter().enumerate() {
+        let idx = start_idx + offset + 1;
+        let label = format!("{fallback_stem}_{idx}");
+        out.push(convert_multiplet_json_value(item, idx, &label, path)?);
+    }
+    Ok(out)
+}
+
+fn molecule_needs_2d_layout(mol: &Molecule) -> bool {
+    if mol.atoms.len() <= 1 {
+        return false;
+    }
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for a in &mol.atoms {
+        if a.x.is_finite() && a.y.is_finite() {
+            min_x = min_x.min(a.x);
+            max_x = max_x.max(a.x);
+            min_y = min_y.min(a.y);
+            max_y = max_y.max(a.y);
+        }
+    }
+    let span = (max_x - min_x).abs().max((max_y - min_y).abs());
+    !span.is_finite() || span < 1e-6
+}
+
+fn run_nmr1d_dossier(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{}", nmr1d_usage());
+        return Ok(());
+    }
+
+    let mut in_path: Option<PathBuf> = None;
+    let mut evidence_path: Option<PathBuf> = None;
+    let mut spec_paths: Vec<PathBuf> = Vec::new();
+    let mut mol_path: Option<PathBuf> = None;
+    let mut smiles_arg: Option<String> = None;
+    let mut multiplet_paths: Vec<PathBuf> = Vec::new();
+    let mut title_override: Option<String> = None;
+    let mut solvent_override: Option<String> = None;
+    let mut mhz_override: Option<f64> = None;
+    let mut html_out: Option<PathBuf> = None;
+    let mut pdf_out: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--in" | "-i" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--in`")?;
+                in_path = Some(PathBuf::from(v));
+            }
+            "--evidence" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--evidence`")?;
+                evidence_path = Some(PathBuf::from(v));
+            }
+            "--spec" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--spec`")?;
+                spec_paths.push(PathBuf::from(v));
+            }
+            "--mol" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--mol`")?;
+                mol_path = Some(PathBuf::from(v));
+            }
+            "--smiles" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--smiles`")?;
+                smiles_arg = Some(v.clone());
+            }
+            "--multiplets" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--multiplets`")?;
+                multiplet_paths.push(PathBuf::from(v));
+            }
+            "--title" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--title`")?;
+                if v.trim().is_empty() {
+                    return Err("`--title` must not be empty".to_string());
+                }
+                title_override = Some(v.clone());
+            }
+            "--solvent" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--solvent`")?;
+                if v.trim().is_empty() {
+                    return Err("`--solvent` must not be empty".to_string());
+                }
+                solvent_override = Some(v.clone());
+            }
+            "--mhz" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--mhz`")?;
+                mhz_override = Some(parse_positive_mhz(v)?);
+            }
+            "--html" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--html`")?;
+                html_out = Some(PathBuf::from(v));
+            }
+            "--pdf" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--pdf`")?;
+                pdf_out = Some(PathBuf::from(v));
+            }
+            "--json-out" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing value for `--json-out`")?;
+                json_out = Some(PathBuf::from(v));
+            }
+            other => {
+                return Err(format!(
+                    "unknown `nmr1d dossier` option {other:?}\n\n{}",
+                    nmr1d_usage()
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    if in_path.is_some() && evidence_path.is_some() {
+        return Err(
+            "`nmr1d dossier` accepts either `--in <dossier_input.json>` or `--evidence <graph.json>`, not both"
+                .to_string(),
+        );
+    }
+    if in_path.is_none() && evidence_path.is_none() {
+        return Err(
+            "`nmr1d dossier` requires `--in <dossier_input.json>` or `--evidence <graph.json>`"
+                .to_string(),
+        );
+    }
+    if mol_path.is_some() && smiles_arg.is_some() {
+        return Err(
+            "`nmr1d dossier` accepts either `--mol <file>` or `--smiles <SMILES>`, not both"
+                .to_string(),
+        );
+    }
+    if html_out.is_none() && pdf_out.is_none() && json_out.is_none() {
+        return Err(
+            "`nmr1d dossier` requires at least one output: `--html <out.html>`, `--pdf <out.pdf>`, or `--json-out <dossier.json>`"
+                .to_string(),
+        );
+    }
+
+    let from_evidence = evidence_path.is_some();
+    let mut dossier = if let Some(ref inp) = in_path {
+        let raw = read_bounded_text(inp, "dossier input JSON")?;
+        AssignmentDossierInput::from_json_str(&raw)
+            .map_err(|e| format!("invalid dossier input JSON {}: {e}", inp.display()))?
+    } else if let Some(ref evp) = evidence_path {
+        let raw = read_bounded_text(evp, "evidence graph JSON")?;
+        let evidence = EvidenceGraph::from_json_str(&raw)
+            .map_err(|e| format!("invalid evidence graph JSON {}: {e}", evp.display()))?;
+        let default_title = evidence
+            .structure_label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("Assignment Dossier: {s}"))
+            .unwrap_or_else(|| "NMR Assignment Dossier".to_string());
+        AssignmentDossierInput::new(default_title, evidence)
+    } else {
+        unreachable!();
+    };
+
+    if let Some(title) = title_override {
+        dossier.title = title;
+    }
+    if let Some(ref solv) = solvent_override {
+        dossier.solvent = Some(solv.clone());
+    }
+    if let Some(mhz) = mhz_override {
+        dossier.spectrometer_mhz = Some(mhz);
+    }
+    if let Some(mut mol) = load_octet_molecule_arg(mol_path.as_deref(), smiles_arg.as_deref())? {
+        if molecule_needs_2d_layout(&mol) {
+            clean_2d(&mut mol);
+        }
+        dossier.molecule = Some(mol);
+    }
+
+    for sp_path in &spec_paths {
+        let used_ids: Vec<String> = dossier.spectra_1d.iter().map(|s| s.id.clone()).collect();
+        let spec_1d = load_dossier_spectrum_arg(
+            sp_path,
+            mhz_override,
+            solvent_override.as_deref(),
+            &used_ids,
+        )?;
+        if dossier.spectrometer_mhz.is_none() {
+            dossier.spectrometer_mhz = spec_1d.spectrometer_mhz;
+        }
+        if dossier.solvent.is_none() {
+            dossier.solvent = spec_1d.solvent.clone();
+        }
+        if from_evidence {
+            let derived_res;
+            let res_opt: Option<&[f64]> =
+                if spec_1d.residual.len() == spec_1d.ppm.len() && !spec_1d.residual.is_empty() {
+                    Some(&spec_1d.residual)
+                } else if spec_1d.fitted.len() == spec_1d.ppm.len() && !spec_1d.fitted.is_empty() {
+                    derived_res = spec_1d
+                        .fitted
+                        .iter()
+                        .zip(spec_1d.observed.iter())
+                        .map(|(&f, &o)| f - o)
+                        .collect::<Vec<f64>>();
+                    Some(&derived_res)
+                } else {
+                    None
+                };
+            if let Some(res_slice) = res_opt {
+                let mut wins = detect_unassigned_residual_windows(
+                    &spec_1d.ppm,
+                    res_slice,
+                    &spec_1d.observed,
+                    &spec_1d.label,
+                    &spec_1d.nucleus,
+                    5.0,
+                );
+                for win in &mut wins {
+                    win.id = format!("res_win_{}", dossier.unassigned_residuals.len() + 1);
+                    dossier.unassigned_residuals.push(win.clone());
+                }
+            }
+        }
+        dossier.spectra_1d.push(spec_1d);
+    }
+
+    for mp_path in &multiplet_paths {
+        let mut loaded_mults = load_dossier_multiplets_arg(mp_path, dossier.multiplets.len())?;
+        let mut used_ids: Vec<String> = dossier.multiplets.iter().map(|m| m.id.clone()).collect();
+        for (offset, mult) in loaded_mults.iter_mut().enumerate() {
+            let unique_id =
+                ensure_unique_id(&mult.id, &used_ids, "qm_mult", used_ids.len() + offset + 1);
+            mult.id = unique_id.clone();
+            used_ids.push(unique_id);
+            if dossier.spectrometer_mhz.is_none()
+                && mult.fit.fitted_system.field_mhz.is_finite()
+                && mult.fit.fitted_system.field_mhz > 0.0
+            {
+                dossier.spectrometer_mhz = Some(mult.fit.fitted_system.field_mhz);
+            }
+        }
+        dossier.multiplets.extend(loaded_mults);
+    }
+
+    if let Err(errs) = dossier.validate() {
+        return Err(format!(
+            "invalid assignment dossier input: {}",
+            errs.join("; ")
+        ));
+    }
+
+    let mut emitted: Vec<String> = Vec::new();
+    if let Some(ref hp) = html_out {
+        ensure_parent_dir(hp)?;
+        let html = render_assignment_dossier_html(&dossier);
+        fs::write(hp, &html).map_err(|e| format!("failed to write {}: {e}", hp.display()))?;
+        emitted.push(format!("html={} ({} B)", hp.display(), html.len()));
+    }
+    if let Some(ref pp) = pdf_out {
+        ensure_parent_dir(pp)?;
+        let pdf = render_assignment_dossier_pdf(&dossier);
+        fs::write(pp, &pdf).map_err(|e| format!("failed to write {}: {e}", pp.display()))?;
+        emitted.push(format!("pdf={} ({} B)", pp.display(), pdf.len()));
+    }
+    if let Some(ref jp) = json_out {
+        ensure_parent_dir(jp)?;
+        let js = dossier
+            .to_json_pretty()
+            .map_err(|e| format!("failed to serialize AssignmentDossierInput JSON: {e}"))?;
+        fs::write(jp, &js).map_err(|e| format!("failed to write {}: {e}", jp.display()))?;
+        emitted.push(format!("json={} ({} B)", jp.display(), js.len()));
+    }
+
+    println!(
+        "nmr1d dossier: {:?} (obs={}, res={}, targets={}, links={}, swap_sets={}, spectra_1d={}, multiplets={}, residuals={}) -> {}",
+        dossier.title,
+        dossier.evidence.observations.len(),
+        dossier.evidence.resonances.len(),
+        dossier.evidence.targets.len(),
+        dossier.evidence.links.len(),
+        dossier.evidence.alternative_sets.len(),
+        dossier.spectra_1d.len(),
+        dossier.multiplets.len(),
+        dossier.unassigned_residuals.len(),
+        emitted.join(", ")
+    );
     Ok(())
 }
