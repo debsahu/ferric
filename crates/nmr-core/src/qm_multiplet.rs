@@ -1162,14 +1162,14 @@ fn run_lm_from_start(
         let mut best_step_norm = 0.0_f64;
         let mut best_cost_drop = 0.0_f64;
 
-        for _sub in 0..8 {
+        for _sub in 0..16 {
             let mut damped = jtj.clone();
             for i in 0..p {
                 let diag_i = damped[i * p + i].max(1e-6);
-                damped[i * p + i] += lambda * diag_i;
+                damped[i * p + i] += lambda * (diag_i + 1e-3);
             }
             let Some(mut step) = solve_linear_system(&damped, &neg_jtr, p) else {
-                lambda = (lambda * 10.0).min(1e10);
+                lambda = (lambda * 8.0).clamp(1e-6, 1e10);
                 continue;
             };
 
@@ -1225,11 +1225,11 @@ fn run_lm_from_start(
                 cur_sys = cur.system.clone();
                 cur_fwhm = cur.lineshape.fwhm_hz;
                 cur_gauss = cur.lineshape.gaussian_fraction;
-                lambda = (lambda * 0.35).max(1e-7);
+                lambda = (lambda * 0.35).max(1e-4);
                 accepted = true;
                 break;
             } else {
-                lambda = (lambda * 5.0).min(1e10);
+                lambda = (lambda * 8.0).clamp(1e-4, 1e10);
             }
         }
 
@@ -1248,6 +1248,34 @@ fn run_lm_from_start(
         iterations,
         converged,
     })
+}
+
+fn best_global_sign_orientation(
+    initial: &[QmCoupling],
+    fitted: &[QmCoupling],
+) -> (bool, usize, f64) {
+    let score = |negate: bool| -> (usize, f64) {
+        let sign = if negate { -1.0 } else { 1.0 };
+        let mut flips = 0usize;
+        let mut flipped_w = 0.0_f64;
+        for (init_c, fit_c) in initial.iter().zip(fitted.iter()) {
+            if init_c.j_hz.abs() >= 1e-3
+                && fit_c.j_hz.abs() >= 1e-3
+                && (init_c.j_hz * (sign * fit_c.j_hz) < 0.0)
+            {
+                flips += 1;
+                flipped_w += fit_c.j_hz.abs();
+            }
+        }
+        (flips, flipped_w)
+    };
+    let (flips_pos, w_pos) = score(false);
+    let (flips_neg, w_neg) = score(true);
+    if (flips_neg < flips_pos) || (flips_neg == flips_pos && w_neg + 1e-6 < w_pos) {
+        (true, flips_neg, w_neg)
+    } else {
+        (false, flips_pos, w_pos)
+    }
 }
 
 /// Fit an N-spin quantum-mechanical multiplet (`QmSpinSystem`) and pseudo-Voigt lineshape
@@ -1316,7 +1344,7 @@ pub fn fit_qm_multiplet(
         j_bound: config.j_bound_hz.abs(),
     };
 
-    let mut best_run = run_lm_from_start(
+    let best_run = run_lm_from_start(
         &ctx,
         initial,
         initial_lineshape.fwhm_hz,
@@ -1352,15 +1380,16 @@ pub fn fit_qm_multiplet(
 
     // For N >= 3 strongly coupled systems, wrong J signs trap LM in distinct local minima.
     // Probe relative-sign flips warm-started from BOTH the primary optimum and the user's initial shifts.
+    let mut candidate_runs = vec![best_run];
     if config.try_sign_flips
         && n_spins >= 3
         && config.fit_couplings
         && n_coupl >= 2
         && (initial_r2 < 0.9995 || initial_nrms > 0.005)
     {
-        let anchor_sys = best_run.best.system.clone();
-        let anchor_fwhm = best_run.best.lineshape.fwhm_hz;
-        let anchor_gauss = best_run.best.lineshape.gaussian_fraction;
+        let anchor_sys = candidate_runs[0].best.system.clone();
+        let anchor_fwhm = candidate_runs[0].best.lineshape.fwhm_hz;
+        let anchor_gauss = candidate_runs[0].best.lineshape.gaussian_fraction;
         let probe_iters = (config.max_iters / 2).clamp(20, 40);
 
         // 1. Flip individual couplings (relative to remaining signs).
@@ -1377,55 +1406,100 @@ pub fn fit_qm_multiplet(
                 -initial.couplings[idx].j_hz
             };
             sign_flips_tested += 1;
-            let cand = run_lm_from_start(&ctx, &flipped, anchor_fwhm, anchor_gauss, probe_iters)?;
-            if cand.best.cost < best_run.best.cost {
-                best_run = cand;
-            }
+            candidate_runs.push(run_lm_from_start(
+                &ctx,
+                &flipped,
+                anchor_fwhm,
+                anchor_gauss,
+                probe_iters,
+            )?);
         }
 
         // 2. Also probe flipping coupling `idx` directly from `initial` (preserving initial shift guesses
-        // in case the wrong-sign primary fit dragged shifts far away), plus pairs when `n_coupl <= 4`.
+        // in case the wrong-sign primary fit dragged shifts far away), plus pairs when `3 <= n_coupl <= 4`.
         for idx in 0..n_coupl {
             let mut flipped = initial.clone();
             flipped.couplings[idx].j_hz = -flipped.couplings[idx].j_hz;
             sign_flips_tested += 1;
-            let cand = run_lm_from_start(
+            candidate_runs.push(run_lm_from_start(
                 &ctx,
                 &flipped,
                 initial_lineshape.fwhm_hz,
                 initial_lineshape.gaussian_fraction,
                 config.max_iters,
-            )?;
-            if cand.best.cost < best_run.best.cost {
-                best_run = cand;
-            }
+            )?);
         }
 
+        let min_cost_so_far = candidate_runs
+            .iter()
+            .map(|r| r.best.cost)
+            .fold(f64::INFINITY, f64::min);
         let cur_r2 = if sst > 1e-18 {
-            1.0 - (2.0 * best_run.best.cost / sst)
+            1.0 - (2.0 * min_cost_so_far / sst)
         } else {
             1.0
         };
-        if n_coupl <= 4 && cur_r2 < 0.999 {
+        if (3..=4).contains(&n_coupl) && cur_r2 < 0.999 {
             for a in 0..n_coupl {
                 for b in (a + 1)..n_coupl {
                     let mut flipped = initial.clone();
                     flipped.couplings[a].j_hz = -flipped.couplings[a].j_hz;
                     flipped.couplings[b].j_hz = -flipped.couplings[b].j_hz;
                     sign_flips_tested += 1;
-                    let cand = run_lm_from_start(
+                    candidate_runs.push(run_lm_from_start(
                         &ctx,
                         &flipped,
                         initial_lineshape.fwhm_hz,
                         initial_lineshape.gaussian_fraction,
                         probe_iters,
-                    )?;
-                    if cand.best.cost < best_run.best.cost {
-                        best_run = cand;
-                    }
+                    )?);
                 }
             }
         }
+    }
+
+    // Among global-minimum fit candidates (within tight cost equivalence), resolve exact symmetry
+    // degeneracies (e.g., global J -> -J or passive m_X -> -m_X sign inversions) by preferring
+    // the candidate & global sign orientation requiring fewest/smallest coupling sign reversals
+    // relative to the user's initial model.
+    let min_cost = candidate_runs
+        .iter()
+        .map(|r| r.best.cost)
+        .fold(f64::INFINITY, f64::min);
+    let tie_tol = min_cost * 1e-5 + 1e-12;
+    let mut chosen_idx = 0usize;
+    let mut chosen_negate = false;
+    let mut chosen_key: Option<(usize, f64, f64)> = None;
+    for (idx, run) in candidate_runs.iter().enumerate() {
+        if run.best.cost > min_cost + tie_tol {
+            continue;
+        }
+        let (negate, flips, flipped_w) = if config.fit_couplings && !initial.couplings.is_empty() {
+            best_global_sign_orientation(&initial.couplings, &run.best.system.couplings)
+        } else {
+            (false, 0usize, 0.0_f64)
+        };
+        let key = (flips, flipped_w, run.best.cost);
+        let better = match chosen_key {
+            None => true,
+            Some((bf, bw, bc)) => {
+                key.0 < bf
+                    || (key.0 == bf
+                        && (key.1 + 1e-4 < bw || ((key.1 - bw).abs() <= 1e-4 && key.2 < bc)))
+            }
+        };
+        if better {
+            chosen_key = Some(key);
+            chosen_idx = idx;
+            chosen_negate = negate;
+        }
+    }
+    let mut best_run = candidate_runs.swap_remove(chosen_idx);
+    if chosen_negate {
+        for c in &mut best_run.best.system.couplings {
+            c.j_hz = -c.j_hz;
+        }
+        best_run.best.transitions = simulate_qm_transitions(&best_run.best.system, 1e-6)?;
     }
 
     let sse = 2.0 * best_run.best.cost;

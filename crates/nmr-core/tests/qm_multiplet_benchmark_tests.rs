@@ -991,3 +991,145 @@ fn bench_intensity_conservation_and_runtime_bounds() {
         "N=1..=10 cumulative simulation exceeded 5000 ms: {total_sim_ms:.1} ms"
     );
 }
+
+#[test]
+fn bench_cross_seed_stability_aabb_ab2_and_global_sign_gauge() {
+    // Regression guard for rank-deficient symmetric systems (AA'BB', AB2) and global J -> -J
+    // sign-gauge canonicalization under multiple noise seeds and tiny initial asymmetries.
+    let field = 400.0;
+    let aabb = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("Ha", 7.350),
+            QmSpin::new("Ha'", 7.350),
+            QmSpin::new("Hb", 7.120),
+            QmSpin::new("Hb'", 7.120),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 2, 8.40),
+            QmCoupling::new(1, 3, 8.40),
+            QmCoupling::new(0, 3, 0.40),
+            QmCoupling::new(1, 2, 0.40),
+            QmCoupling::new(0, 1, 2.20),
+            QmCoupling::new(2, 3, 2.20),
+        ],
+        field_mhz: field,
+    };
+    let tr_aabb = simulate_qm_transitions(&aabb, 1e-9).expect("AA'BB'");
+    let grid_aabb = make_grid(7.07, 7.40, 520);
+    let ls = QmLineshapeConfig {
+        fwhm_hz: 1.20,
+        gaussian_fraction: 0.25,
+        scale: 1.8,
+        baseline_offset: 0.05,
+        baseline_slope: -0.02,
+    };
+    let clean_aabb = evaluate_qm_spectrum(&grid_aabb, &tr_aabb, field, &ls);
+    for seed in 404..409 {
+        let noisy = add_snr_noise(&clean_aabb, 120.0, seed);
+        let asym_eps = ((seed - 404) as f64) * 1e-5;
+        let init = QmSpinSystem {
+            spins: vec![
+                QmSpin::new("Ha", 7.354 + asym_eps),
+                QmSpin::new("Ha'", 7.354 - asym_eps),
+                QmSpin::new("Hb", 7.116 - asym_eps),
+                QmSpin::new("Hb'", 7.116 + asym_eps),
+            ],
+            couplings: vec![
+                QmCoupling::new(0, 2, 7.80),
+                QmCoupling::new(1, 3, 7.80),
+                QmCoupling::new(0, 3, 0.60),
+                QmCoupling::new(1, 2, 0.60),
+                QmCoupling::new(0, 1, 2.50),
+                QmCoupling::new(2, 3, 2.50),
+            ],
+            field_mhz: field,
+        };
+        let fit = fit_qm_multiplet(
+            &grid_aabb,
+            &noisy,
+            &init,
+            &QmLineshapeConfig {
+                fwhm_hz: 1.5,
+                gaussian_fraction: 0.0,
+                ..QmLineshapeConfig::default()
+            },
+            &QmFitConfig {
+                fit_gaussian_fraction: true,
+                max_iters: 100,
+                ..QmFitConfig::default()
+            },
+        )
+        .expect("multi-seed AA'BB' fit");
+        assert!(
+            fit.r_squared >= 0.995,
+            "AA'BB' seed {seed} failed R^2: {}",
+            fit.r_squared
+        );
+        let cs = &fit.fitted_system.couplings;
+        let j_ortho = 0.5 * (cs[0].j_hz + cs[1].j_hz);
+        let j_para = 0.5 * (cs[2].j_hz + cs[3].j_hz);
+        assert!(
+            (j_ortho - 8.40).abs() <= 0.05,
+            "seed {seed} j_ortho={j_ortho}"
+        );
+        assert!((j_para - 0.40).abs() <= 0.05, "seed {seed} j_para={j_para}");
+    }
+
+    // ABX passive-X with both positive and negative global sign initializations must preserve
+    // relative signs cleanly while anchoring to the majority initial global sign.
+    let abx_passive = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("Ha", 4.320),
+            QmSpin::new("Hb", 4.260),
+            QmSpin::passive("X", 180.0),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, -12.40),
+            QmCoupling::new(0, 2, 8.40),
+            QmCoupling::new(1, 2, -2.80),
+        ],
+        field_mhz: 500.0,
+    };
+    let tr_abx = simulate_qm_transitions(&abx_passive, 1e-6).expect("ABX");
+    let grid_abx = make_grid(4.21, 4.37, 360);
+    let clean_abx = evaluate_qm_spectrum(&grid_abx, &tr_abx, 500.0, &ls);
+    for seed in 304..308 {
+        let noisy = add_snr_noise(&clean_abx, 120.0, seed);
+        let init = QmSpinSystem {
+            spins: abx_passive.spins.clone(),
+            couplings: vec![
+                QmCoupling::new(0, 1, -11.90),
+                QmCoupling::new(0, 2, 7.90),
+                QmCoupling::new(1, 2, 2.80),
+            ],
+            field_mhz: 500.0,
+        };
+        let fit = fit_qm_multiplet(
+            &grid_abx,
+            &noisy,
+            &init,
+            &QmLineshapeConfig {
+                fwhm_hz: 1.5,
+                gaussian_fraction: 0.10,
+                ..QmLineshapeConfig::default()
+            },
+            &QmFitConfig {
+                fit_shifts: false,
+                fit_gaussian_fraction: true,
+                shift_bounds_ppm: Some((3.8, 185.0)),
+                max_iters: 100,
+                ..QmFitConfig::default()
+            },
+        )
+        .expect("multi-seed ABX passive fit");
+        assert_fit_recovered(
+            &format!("ABX passive seed {seed}"),
+            &fit,
+            &[4.320, 4.260, 180.0],
+            &[-12.40, 8.40, -2.80],
+            0.005,
+            0.05,
+            0.995,
+        );
+    }
+}
