@@ -5,8 +5,9 @@
 //! # Clean-Room Scientific & Open-Data Provenance
 //! Original clean-room implementation built strictly from open scientific archives and
 //! peer-reviewed NMR metabolomics literature:
-//! - **BMRB (Biological Magnetic Resonance Data Bank, `BMRB-BMSE`; Public Domain — free access,
-//!   © UConn Health, citation requested)**:
+//! - **BMRB (Biological Magnetic Resonance Data Bank, `BMRB-BMSE`; *"worldwide in the public domain"*
+//!   per `https://bmrb.io/bmrb/mission_statement.shtml` and shared wwPDB `CC0 1.0` policy per
+//!   `https://bmrb.io/bmrb/distribution.shtml`, accessed `2026-12-14`; website `© UConn Health`)**:
 //!   Ulrich, E. L., Akutsu, H., Doreleijers, J. F., Harano, Y., Ioannidis, Y. E., Lin, J.,
 //!   Livny, M., Mading, S., Maziuk, D., Miller, Z., Nakatani, E., Schulte, C. F., Tolmie, D. E.,
 //!   Kent Wenger, R., Yao, H. & Markley, J. L., "BioMagResBank," *Nucleic Acids Res.* **2008**,
@@ -195,7 +196,7 @@ pub struct MetaboliteShift13C {
 /// Provenance database source for a metabolite entry or search candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MetaboliteSource {
-    /// Built-in offline `BMRB-BMSE` compact index (Public Domain — free access, © UConn Health, citation requested).
+    /// Built-in offline `BMRB-BMSE` compact index (*"worldwide in the public domain"* / shared wwPDB `CC0 1.0` data policy; website `© UConn Health`, citation requested).
     BmrbBmseOffline,
     /// Opt-in live desktop query against `BMRB v2` REST API (`https://api.bmrb.io/v2/...`).
     BmrbOnline,
@@ -409,7 +410,7 @@ pub fn validate_metabolite_online_url(url: &str) -> Result<OnlineHost, String> {
 // ============================================================================
 // Static Offline BMRB-BMSE Compact Metabolite Index (57 Live-Verified Entries)
 // Every entry verified against https://api.bmrb.io/v2/entry/<bmse_id>
-// (Public Domain — free access, © UConn Health, citation requested).
+// ("worldwide in the public domain" / shared wwPDB CC0 1.0 data policy; website © UConn Health).
 // ============================================================================
 
 struct StaticPeak1H {
