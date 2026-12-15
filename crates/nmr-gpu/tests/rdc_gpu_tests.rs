@@ -9,6 +9,8 @@
 //! - Parsons, J. et al. (*J. Comput. Chem.* 2005, 26, 1063–1068 — `NeRF`).
 //! - Abe, H., Braun, W., Noguti, T. & Go, N. (*Comput. Chem.* 1984, 8, 239–247).
 
+mod common;
+
 use std::f64::consts::PI;
 use std::path::PathBuf;
 
@@ -182,6 +184,7 @@ fn build_all5_medium(chain: &PdbChain, medium_id: &str, s_mat: &[[f64; 3]; 3]) -
 
 #[test]
 fn test_rdc_gpu_vs_cpu_batch_energy_and_gradient_parity_and_default_limits() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some(engine) = require_headless_gpu(Some(wgpu::Limits::default())) else {
         return;
     };
@@ -288,6 +291,7 @@ fn test_rdc_gpu_vs_cpu_batch_energy_and_gradient_parity_and_default_limits() {
 
 #[test]
 fn test_rdc_gpu_ensemble_refinement_ubiquitin_1d3z() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some(engine) = require_headless_gpu(None) else {
         return;
     };
@@ -433,6 +437,7 @@ fn test_rdc_gpu_ensemble_refinement_ubiquitin_1d3z() {
 
 #[test]
 fn test_rdc_gpu_all_8_buffer_limits_and_oversize_err_without_panic() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     // 1. Unit-level verification across all 8 GPU buffers (`params_buf`, `flags_buf`, `torsions_buf`,
     //    `saupe_buf`, `terms_buf`, `scratch_buf`, `energies_buf`, `grads_buf`) + dispatch workgroups
     let base = wgpu::Limits::default();
@@ -570,6 +575,7 @@ fn test_rdc_gpu_all_8_buffer_limits_and_oversize_err_without_panic() {
 
 #[test]
 fn test_rdc_gpu_tdr_multi_chunk_batching_signed_dmax_and_plane_free_parity() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some(engine) = require_headless_gpu(Some(wgpu::Limits::default())) else {
         return;
     };
@@ -690,6 +696,7 @@ fn test_rdc_gpu_tdr_multi_chunk_batching_signed_dmax_and_plane_free_parity() {
 #[test]
 #[ignore]
 fn test_five_seed_gpu_1d3z_rdc_refinement_sweep() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let engine = require_headless_gpu(None)
         .expect("F9 5-seed WebGPU 1D3Z sweep requires an active headless WebGPU adapter");
 
@@ -906,6 +913,7 @@ fn test_five_seed_gpu_1d3z_rdc_refinement_sweep() {
 #[test]
 #[ignore]
 fn test_f8_cold_holdout_rdc_refinement_cpu_and_gpu() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     use std::sync::Mutex;
 
     let engine = require_headless_gpu(None)

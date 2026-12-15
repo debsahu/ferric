@@ -9,6 +9,8 @@
 //! - Tamiola, Acar & Mulder (*J. Am. Chem. Soc.* 2010, 132, 18000–18003 — `ncIDP` library).
 //! - Kjaergaard & Poulsen (*Prog. Nucl. Magn. Reson. Spectrosc.* 2011, 59, 43–57).
 
+mod common;
+
 use std::path::PathBuf;
 
 use nmr_core::c13_detected::{
@@ -290,6 +292,7 @@ fn simulate_mismatched_bmrb_picked_dataset(
 
 #[test]
 fn test_idp_gpu_unary_and_pair_matrix_parity_and_browser_limits() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let engine = GpuEngine::new_headless().expect("WebGPU adapter required for idp_gpu_tests");
     let baseline_engine = GpuEngine::new_headless_with_limits(wgpu::Limits::default())
         .expect("baseline wgpu::Limits::default() device must initialize cleanly");
@@ -358,6 +361,7 @@ fn test_idp_gpu_unary_and_pair_matrix_parity_and_browser_limits() {
 
 #[test]
 fn test_idp_gpu_non_circular_real_bmrb_benchmarks_through_prolines() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let engine = GpuEngine::new_headless_with_limits(wgpu::Limits::default())
         .expect("baseline wgpu::Limits::default() device must initialize cleanly");
     let root = repo_root();
@@ -522,6 +526,7 @@ fn test_idp_gpu_non_circular_real_bmrb_benchmarks_through_prolines() {
 
 #[test]
 fn test_idp_gpu_1024_sram_kernel_dispatch() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let engine = GpuEngine::new_headless_with_limits(wgpu::Limits::default())
         .expect("baseline wgpu::Limits::default() device must initialize cleanly");
     let root = repo_root();
@@ -556,6 +561,7 @@ fn test_idp_gpu_1024_sram_kernel_dispatch() {
 
 #[test]
 fn test_idp_gpu_matrix_size_cap_and_multiplicity_parity_under_3x_noise() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let engine = GpuEngine::new_headless_with_limits(wgpu::Limits::default())
         .expect("baseline wgpu::Limits::default() device must initialize cleanly");
 

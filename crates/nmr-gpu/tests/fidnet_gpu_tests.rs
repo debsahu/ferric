@@ -5,6 +5,8 @@
 //! Note: tests exercise the untrained architecture with deterministic random weights (no bundled
 //! pretrained weights).
 
+mod common;
+
 use nmr_core::fid::Complex64;
 use nmr_core::fidnet::{
     generate_synthetic_fid, train_fidnet_step, FidNetAdamConfig, FidNetAdamState, FidNetConfig,
@@ -20,6 +22,7 @@ use nmr_gpu::GpuEngine;
 /// `residual_channels != skip_channels`, and `input_residual_skip = true/false`).
 #[test]
 fn test_fidnet_cpu_vs_webgpu_batched_parity() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let engine = match GpuEngine::new_headless() {
         Ok(e) => e,
         Err(err) => {
@@ -199,6 +202,7 @@ fn test_fidnet_cpu_vs_webgpu_batched_parity() {
 /// (no panics, no zero-sized WebGPU buffer creation).
 #[test]
 fn test_fidnet_gpu_limits_and_hostile_input_guards() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let cfg = FidNetConfig::nus_default(16, 16);
 
     // 1. Validate dispatch limits reject buffers exceeding baseline WebGPU 128 MiB limit

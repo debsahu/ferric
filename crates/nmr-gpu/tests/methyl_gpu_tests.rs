@@ -10,6 +10,8 @@
 //! - Chao, Shi, Masterson & Veglia (*J. Magn. Reson.* 2012, 214, 103–110)
 //! - Pritišanac et al. (*J. Am. Chem. Soc.* 2017, 139, 9523–9533)
 
+mod common;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -49,6 +51,7 @@ fn repo_root() -> PathBuf {
 
 #[test]
 fn methyl_gpu_objective_parity_and_baseline_browser_limits() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let engine = GpuEngine::new_headless().expect("WebGPU adapter required for methyl_gpu_tests");
     let baseline_engine = GpuEngine::new_headless_with_limits(wgpu::Limits::default())
         .expect("baseline wgpu::Limits::default() device must initialize cleanly");
@@ -137,6 +140,7 @@ fn methyl_gpu_objective_parity_and_baseline_browser_limits() {
 
 #[test]
 fn t10_5_webgpu_ubiquitin_and_mbp_1ezp_accuracy_hc_precision_and_walltime() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let engine = GpuEngine::new_headless().expect("WebGPU adapter required for methyl_gpu_tests");
     // Pre-compile solver pipelines once so per-protein wall-clock measures GPU problem upload + annealing + consensus
     let solver = MethylGpuSolver::new(&engine);
@@ -571,6 +575,7 @@ fn compute_gpu_tvd(exact: &BTreeMap<Vec<i32>, f64>, samples: &[Vec<i32>]) -> f64
 
 #[test]
 fn p1_10_webgpu_bounds_guard_tdr_chunking_and_stationary_boltzmann_tvd() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     // 1. TDR chunk size invariant (`<= 4,096` across all kernel regimes)
     assert_eq!(MAX_CHUNK_STEPS, 4_096);
     for dim in [1usize, 32, 255, 256, 376, 1024, 1025, 1500, 4096] {
@@ -628,6 +633,7 @@ fn p1_10_webgpu_bounds_guard_tdr_chunking_and_stationary_boltzmann_tvd() {
 
 #[test]
 fn p1_6_webgpu_variable_cardinality_multi_seed_per_move_and_combined_boltzmann_tvd() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let engine = GpuEngine::new_headless().expect("WebGPU adapter required");
     let solver = MethylGpuSolver::new(&engine);
     let temp = 2.6;
@@ -764,6 +770,7 @@ fn p1_6_webgpu_variable_cardinality_multi_seed_per_move_and_combined_boltzmann_t
 
 #[test]
 fn p1_6_webgpu_10000_steps_chunked_4096_vs_unchunked_bit_exact_trajectory_and_async_wait() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let engine = GpuEngine::new_headless().expect("WebGPU adapter required");
     let solver = MethylGpuSolver::new(&engine);
     let root = repo_root();
@@ -937,6 +944,7 @@ fn subset_monomer_sites_with_shifts(
 
 #[test]
 fn p1_10_anneal_methyl_1024_mbp_c2_homodimer_376_sites_and_symmetry_abstention() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let engine = GpuEngine::new_headless().expect("WebGPU adapter required");
     let solver = MethylGpuSolver::new(&engine);
     let root = repo_root();
@@ -1087,6 +1095,7 @@ fn p1_10_anneal_methyl_1024_mbp_c2_homodimer_376_sites_and_symmetry_abstention()
 
 #[test]
 fn p1_10_anneal_methyl_global_over_1024_sites_parity_and_solve() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let engine = GpuEngine::new_headless().expect("WebGPU adapter required");
     let solver = MethylGpuSolver::new(&engine);
     let root = repo_root();
@@ -1397,6 +1406,7 @@ fn build_non_circular_cross_structure_dataset(
 
 #[test]
 fn p0_2_non_circular_xray_vs_nmr_cross_structure_methyl_benchmarks() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let engine = GpuEngine::new_headless().expect("WebGPU adapter required");
     let solver = MethylGpuSolver::new(&engine);
     let root = repo_root();

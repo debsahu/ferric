@@ -11,6 +11,8 @@
 //! 1982a,b), Clore et al. (*JACS* 1990), Mandel, Akke & Palmer (*J. Mol. Biol.* 1995), Woessner
 //! (*J. Chem. Phys.* 1962), and d'Auvergne & Gooley (*J. Biomol. NMR* 2003).
 
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
@@ -87,6 +89,7 @@ fn require_gpu_or_allow_skip() -> Option<(GpuEngine, bool)> {
 
 #[test]
 fn gpu_150_residues_x_1000_mc_completes_under_100ms_with_1e5_cpu_parity_and_3pct_crlb() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some((engine, is_software_cpu)) = require_gpu_or_allow_skip() else {
         return;
     };
@@ -216,6 +219,7 @@ fn gpu_150_residues_x_1000_mc_completes_under_100ms_with_1e5_cpu_parity_and_3pct
 
 #[test]
 fn gpu_three_param_aic_gate_and_tdr_multi_chunk_dispatch_match_cpu() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some((engine, _)) = require_gpu_or_allow_skip() else {
         return;
     };
@@ -320,6 +324,7 @@ fn gpu_three_param_aic_gate_and_tdr_multi_chunk_dispatch_match_cpu() {
 
 #[test]
 fn gpu_two_param_kahan_centered_varpro_maintains_sub_1e5_parity_across_extreme_regimes() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some((engine, _)) = require_gpu_or_allow_skip() else {
         return;
     };

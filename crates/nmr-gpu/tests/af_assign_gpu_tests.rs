@@ -2,6 +2,8 @@
 //! pre-check, and multi-replica GPU annealing tests for opt-in `T21.4` Student-`t(nu = 4)` 3D priors
 //! (`docs/specs/21-alphafold-integrative-nmr.md` sections 4.2, 4.4, and 8).
 
+mod common;
+
 use std::path::PathBuf;
 
 use nmr_core::af_assign_priors::{AfAssignConfig, AfAssignPriors};
@@ -71,6 +73,7 @@ fn shift_spin_systems(
 
 #[test]
 fn test_scoring_wgsl_dawn_tint_portability_and_zero_bitcast() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let wgsl_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/shaders/scoring.wgsl");
     let wgsl_src = std::fs::read_to_string(&wgsl_path).expect("read scoring.wgsl");
 
@@ -112,6 +115,7 @@ fn test_scoring_wgsl_dawn_tint_portability_and_zero_bitcast() {
 
 #[test]
 fn test_gpu_af_buffer_limits_precheck() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let gpu = GpuEngine::new_headless().expect("headless WebGPU adapter");
     gpu.validate_af_scoring_gpu_limits(76, 76, 8, true)
         .expect("normal Ubiquitin dimensions fit comfortably within WebGPU limits");
@@ -130,6 +134,7 @@ fn test_gpu_af_buffer_limits_precheck() {
 
 #[test]
 fn test_gpu_af_priors_none_is_bit_identical_zero_diff() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let root = workspace_root();
     let ref_data = read_star(root.join("data/fixtures/synthetic_ubiquitin.str"), None).unwrap();
     let (peaks, _truth) = simulate(
@@ -189,6 +194,7 @@ fn read_f32_le_bin(path: &std::path::Path) -> Vec<f32> {
 
 #[test]
 fn test_gpu_sequence_only_matches_5c4e87d_golden_snapshots_exact_zero_diff() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let root = workspace_root();
     let fix_dir = root.join("crates/nmr-gpu/tests/fixtures");
     let manifest = std::fs::read_to_string(fix_dir.join("MANIFEST.tsv"))
@@ -385,6 +391,7 @@ fn verify_golden_gpu_f32_slice(
 
 #[test]
 fn test_b16_golden_snapshot_length_and_ulp_portability_gate() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     // 1. Truncated snapshots must fail loudly instead of silently passing via `.zip(...)`.
     assert!(verify_golden_cpu_f64_slice("trunc_cpu", &[1.0, 2.0], &[1.0]).is_err());
     assert!(verify_golden_gpu_f32_slice("trunc_gpu", &[1.0, 2.0], &[1.0_f32], true).is_err());
@@ -416,6 +423,7 @@ fn test_b16_golden_snapshot_length_and_ulp_portability_gate() {
 
 #[test]
 fn test_gpu_u_matrix_parity_with_student_t4_af_priors_and_clamping() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let root = workspace_root();
     // Use real experimental Human Ubiquitin BMRB 17769 shifts paired with 1D3Z structure
     let ref_data = read_star(root.join("data/benchmark/bmr17769.str"), None).unwrap();

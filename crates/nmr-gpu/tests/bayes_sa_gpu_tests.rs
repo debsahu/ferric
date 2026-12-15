@@ -12,6 +12,8 @@
 //! 3. **Wishart, D. S., Bigam, C. G., Holm, A., Hodges, R. S. & Sykes, B. D.** (1995).
 //!    *J. Biomol. NMR* **5**, 67–81 & **6**, 135–140 (primary-sequence covalent neighbor shifts).
 
+mod common;
+
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -145,6 +147,7 @@ fn build_synthetic_protein_reference(length: usize, seed: u64) -> Reference {
 
 #[test]
 fn cpu_vs_webgpu_pseudo_energy_parity_under_1e_4() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some(gpu) = require_gpu_solver() else {
         return;
     };
@@ -368,6 +371,7 @@ fn cpu_vs_webgpu_pseudo_energy_parity_under_1e_4() {
 
 #[test]
 fn tdr_chunking_bit_equivalence_global_kernel_and_device_buffer_limits() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some(gpu) = require_gpu_solver() else {
         return;
     };
@@ -489,6 +493,7 @@ fn tdr_chunking_bit_equivalence_global_kernel_and_device_buffer_limits() {
 
 #[test]
 fn ubiquitin_realistic_bruker_5_seeds_webgpu_accuracy_gate() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some(gpu) = require_gpu_solver() else {
         return;
     };
@@ -582,6 +587,7 @@ fn ubiquitin_realistic_bruker_5_seeds_webgpu_accuracy_gate() {
 
 #[test]
 fn gpu_buffer_limit_guard_returns_clean_err_without_panicking() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some(_gpu) = require_gpu_solver() else {
         return;
     };
@@ -652,6 +658,7 @@ fn gpu_buffer_limit_guard_returns_clean_err_without_panicking() {
 
 #[test]
 fn tier_1024_and_above_1024_automatic_dispatch_bijection_and_energy_parity() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some(gpu) = require_gpu_solver() else {
         return;
     };
@@ -836,6 +843,7 @@ fn tier_1024_and_above_1024_automatic_dispatch_bijection_and_energy_parity() {
 
 #[test]
 fn large_480aa_protein_webgpu_accuracy_and_under_5s_gate() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some(gpu) = require_gpu_solver() else {
         return;
     };
@@ -949,6 +957,7 @@ fn large_480aa_protein_webgpu_accuracy_and_under_5s_gate() {
 
 #[test]
 fn test_f27_bayes_sa_wgsl_dawn_tint_const_eval_portability_and_parity() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let wgsl_src = include_str!("../src/shaders/bayes_sa.wgsl");
     assert!(
         !wgsl_src.contains("bitcast<f32>"),
@@ -1008,6 +1017,7 @@ fn test_f27_bayes_sa_wgsl_dawn_tint_const_eval_portability_and_parity() {
 
 #[test]
 fn test_bayes_sa_gpu_gap_break_cpu_parity() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some(gpu) = require_gpu_solver() else {
         return;
     };

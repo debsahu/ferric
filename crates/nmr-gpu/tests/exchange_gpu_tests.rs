@@ -16,6 +16,8 @@
 //! (*SIAM J. Matrix Anal. Appl.* 2005), Carver & Richards (*JMR* 1972), Luz & Meiboom
 //! (*J. Chem. Phys.* 1963), Baldwin (*JMR* 2014), and Trott & Palmer (*JMR* 2002).
 
+mod common;
+
 use std::f64::consts::TAU;
 use std::time::Instant;
 
@@ -105,6 +107,7 @@ fn require_gpu_engine() -> Option<(GpuEngine, bool)> {
 
 #[test]
 fn test_webgpu_pade66_expm_and_2state_3state_cest_dest_parity_under_1e5() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some((engine, _is_sw_cpu)) = require_gpu_engine() else {
         return;
     };
@@ -293,6 +296,7 @@ fn test_webgpu_pade66_expm_and_2state_3state_cest_dest_parity_under_1e5() {
 
 #[test]
 fn test_webgpu_dual_b1_15hz_30hz_global_cest_fit_done_gate_under_1p5s() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some((engine, is_sw_cpu)) = require_gpu_engine() else {
         return;
     };
@@ -419,6 +423,7 @@ fn test_webgpu_dual_b1_15hz_30hz_global_cest_fit_done_gate_under_1p5s() {
 
 #[test]
 fn test_webgpu_multifield_600_800_cpmg_global_fit_under_2pct_and_0p5s() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some((engine, is_sw_cpu)) = require_gpu_engine() else {
         return;
     };
@@ -633,6 +638,7 @@ fn test_webgpu_multifield_600_800_cpmg_global_fit_under_2pct_and_0p5s() {
 
 #[test]
 fn test_baseline_webgpu_limits_and_oversized_buffer_guards() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     if std::env::var("NMR_ALLOW_NO_GPU").as_deref() == Ok("1") && GpuEngine::new_headless().is_err()
     {
         return;

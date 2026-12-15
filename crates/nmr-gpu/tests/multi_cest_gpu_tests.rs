@@ -8,6 +8,8 @@
 //! Bouvignies (*J. Phys. Chem. Lett.* 2018, 9, 2501–2507), Vallurupalli, Bouvignies & Kay
 //! (*JACS* 2012, 134, 8148–8161), and Higham (*SIAM J. Matrix Anal. Appl.* 2005, 26, 1179–1193).
 
+mod common;
+
 use std::time::Instant;
 
 use nmr_core::cest::CestNormalization;
@@ -43,6 +45,7 @@ fn require_gpu_engine() -> Option<GpuEngine> {
 /// all 3 reference normalizations).
 #[test]
 fn test_webgpu_dante_cest_cpu_parity_under_2e4() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some(engine) = require_gpu_engine() else {
         return;
     };
@@ -129,6 +132,7 @@ fn test_webgpu_dante_cest_cpu_parity_under_2e4() {
 /// odd & even Trotter steps, and Gauss–Hermite `B1` inhomogeneity).
 #[test]
 fn test_webgpu_cos_cest_cpu_parity_under_2e4() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some(engine) = require_gpu_engine() else {
         return;
     };
@@ -216,6 +220,7 @@ fn test_webgpu_cos_cest_cpu_parity_under_2e4() {
 /// baseline `wgpu::Limits::default()` compatibility, storage-limit guards, and hostile-input rejection.
 #[test]
 fn test_webgpu_multi_cest_default_limits_and_hostile_input_guards() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let engine = match GpuEngine::new_headless_with_limits(wgpu::Limits::default()) {
         Ok(eng) => eng,
         Err(e) => {

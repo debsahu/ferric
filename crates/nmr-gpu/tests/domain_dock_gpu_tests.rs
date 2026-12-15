@@ -12,6 +12,8 @@
 //! 4. End-to-end `ferric structure --pae-domains` CLI verification (`.cif`, `.pdb`, `.json`, `.tsv`,
 //!    and `F8` single-medium cone-degeneracy candor).
 
+mod common;
+
 use std::f64::consts::PI;
 use std::fs;
 use std::path::PathBuf;
@@ -441,6 +443,7 @@ fn simulate_rdc_medium(
 
 #[test]
 fn test_validate_domain_dock_gpu_limits_adversarial_guards() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let lim = wgpu::Limits::default();
     assert!(
         validate_domain_dock_gpu_limits_raw(&lim, 256, 150, 2, 1, 2, 400, 1, 80, 1, 40, 20).is_ok()
@@ -516,6 +519,7 @@ fn test_validate_domain_dock_gpu_limits_adversarial_guards() {
 
 #[test]
 fn test_webgpu_domain_dock_batch_energy_and_gradient_parity_lt_1e5() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     // Initialize under baseline browser `wgpu::Limits::default()` to prove portable WebGPU compliance!
     let Some(engine) = require_headless_gpu(Some(wgpu::Limits::default())) else {
         return;
@@ -838,6 +842,7 @@ fn test_webgpu_domain_dock_batch_energy_and_gradient_parity_lt_1e5() {
 
 #[test]
 fn test_webgpu_60deg_8a_two_domain_docking_gate_under_2s() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some(engine) = require_headless_gpu(None) else {
         return;
     };
@@ -1016,6 +1021,7 @@ fn test_webgpu_60deg_8a_two_domain_docking_gate_under_2s() {
 
 #[test]
 fn test_cli_ferric_structure_pae_domains_end_to_end_cif_pdb_and_candor() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let root = workspace_root();
     let (native_model, pae, part) = build_two_domain_fixture();
     let native_kin = DomainLinkerKinematics::from_af_model(&native_model, &part).unwrap();
@@ -1231,6 +1237,7 @@ fn test_cli_ferric_structure_pae_domains_end_to_end_cif_pdb_and_candor() {
 
 #[test]
 fn test_webgpu_p0_4_discontinuous_insertion_domain_parity_and_zero_drift() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let Some(engine) = require_headless_gpu(Some(wgpu::Limits::default())) else {
         return;
     };
@@ -1415,6 +1422,7 @@ fn test_webgpu_p0_4_discontinuous_insertion_domain_parity_and_zero_drift() {
 
 #[test]
 fn test_21f_b4_gd3_spin_7_2_preserves_per_site_k_pre_gpu() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     // Regression test for `21F:B4` on WebGPU: `prepare_domain_dock_pipeline` must preserve
     // per-site Gd3+ `S=7/2` `k_pre_a6_s1` (21x nitroxide) all the way into `evaluate_domain_dock_batch_gpu`!
     // Fails at `f8408b9` where `*k_pre_a6_s1 < 1.0e12` overwrote Gd3+ K with S=1/2 nitroxide.
@@ -1494,6 +1502,7 @@ fn test_21f_b4_gd3_spin_7_2_preserves_per_site_k_pre_gpu() {
 
 #[test]
 fn test_fix3_n2_gpu_replica_bookkeeping_uses_one_objective() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     // `21F:N2`: per-replica best-energy bookkeeping must compare like with like. At `b5e87a3` the
     // seeds were scored with the host objective (always-on re-entry closure, k >= 500) and then
     // compared against GPU energies whose closure is `k_loop = 25 * w_rama` (= 0 at w_rama = 0),

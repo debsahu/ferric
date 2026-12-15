@@ -3,6 +3,8 @@
 //!
 //! All tests in this file are `[synthetic self-consistency]` numerical parity validations.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -46,6 +48,7 @@ fn mat_vec(m: &[[f64; 3]; 3], p: [f64; 3]) -> [f64; 3] {
 
 #[test]
 fn test_legolas_gpu_aev_and_ensemble_mlp_parity_all_activations() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     // [synthetic self-consistency] CPU f64 vs WebGPU f32 (< 1e-4) parity on real 1UBQ protein
     // coordinates across all 6 backbone nuclei and CELU / GELU / SiLU activations.
     let engine = match GpuEngine::new_headless() {
@@ -197,6 +200,7 @@ fn test_legolas_gpu_aev_and_ensemble_mlp_parity_all_activations() {
 
 #[test]
 fn test_legolas_gpu_se3_large_translation_and_rotation_parity() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     // [synthetic self-consistency] Verify WebGPU centroid-recentering preserves < 1e-4 parity
     // with CPU f64 even under a 50,000 A translation + arbitrary SO(3) rotation.
     let engine = match GpuEngine::new_headless() {
@@ -286,6 +290,7 @@ fn test_legolas_gpu_se3_large_translation_and_rotation_parity() {
 
 #[test]
 fn test_legolas_gpu_trained_bundle_and_heterogeneous_ensemble_parity() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     // [synthetic self-consistency] Verify trained ensemble after LEGOLAS-V1 bundle roundtrip
     // and heterogeneous member architectures match CPU f64 to < 1e-4 on WebGPU.
     let engine = match GpuEngine::new_headless() {
@@ -386,6 +391,7 @@ fn test_legolas_gpu_trained_bundle_and_heterogeneous_ensemble_parity() {
 
 #[test]
 fn test_legolas_gpu_torchani_acos095_parity_and_neighbor_cap() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     // [synthetic self-consistency] Verify WebGPU parity (< 1e-4) for TorchANI's
     // acos(0.95 * cos(theta)) angular convention AND fail-closed neighbor/cell DoS caps (22.12:P2-2).
     let engine = match GpuEngine::new_headless() {

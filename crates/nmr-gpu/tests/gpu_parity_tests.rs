@@ -1,6 +1,8 @@
 //! Parity, multi-axis 3D CNN tiling (`<= 64 MiB` cap), and `>256` / `>1024` GPU annealer tests
 //! between `nmr-core` (`f64` reference) and `nmr-gpu` (`wgpu` WGSL compute shaders).
 
+mod common;
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -150,6 +152,7 @@ fn pad_with_decoy_spin_systems(
 
 #[test]
 fn test_gpu_scoring_and_annealing_parity() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let star_path = workspace_root().join("data/fixtures/synthetic_ubiquitin.str");
     let ref_data = read_star(star_path, None).unwrap();
     let (peaks, truth) = simulate(
@@ -280,6 +283,7 @@ fn test_gpu_scoring_and_annealing_parity() {
 
 #[test]
 fn test_conv3d_multi_axis_tiling_parity_and_64mib_cap() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let strict_gpu = match GpuEngine::new_headless_with_limits(wgpu::Limits::default()) {
         Ok(g) => g,
         Err(err) => {
@@ -587,6 +591,7 @@ fn test_conv3d_multi_axis_tiling_parity_and_64mib_cap() {
 
 #[test]
 fn test_gpu_annealer_above_256_and_above_1024_spin_systems() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let strict_gpu = match GpuEngine::new_headless_with_limits(wgpu::Limits::default()) {
         Ok(g) => g,
         Err(err) => {
@@ -738,6 +743,7 @@ fn test_gpu_annealer_above_256_and_above_1024_spin_systems() {
 
 #[test]
 fn test_gpu_covalent_pre_proline_unary_parity() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let seq: Vec<String> = [
         "MET", "ALA", "GLU", "PRO", "SER", "GLY", "PRO", "VAL", "PRO", "PRO", "ASP", "LYS",
     ]
@@ -798,6 +804,7 @@ fn test_gpu_covalent_pre_proline_unary_parity() {
 
 #[test]
 fn test_gpu_standard_confidence_calibration_and_lock_pinning() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let gpu = match GpuEngine::new_headless() {
         Ok(g) => g,
         Err(err) => {
@@ -1019,6 +1026,7 @@ fn test_gpu_standard_confidence_calibration_and_lock_pinning() {
 
 #[test]
 fn test_read_buffer_vec_async_nonblocking_and_edge_cases() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -3,6 +3,8 @@
 pub use nmr_core::*;
 pub use nmr_gpu::*;
 
+mod common;
+
 use nmr_core::neural_picker::{
     generate_synthetic_spectrum_3d, normalize_spectrum_data_with_nx, NeuralPicker,
     NeuralPickerConfig, SyntheticGenConfig3D, CONV3D_OUT_CH, PRETRAINED_WEIGHTS_3D,
@@ -14,6 +16,7 @@ use nmr_gpu::neural_gpu::{
 
 #[test]
 fn test_conv3d_cpu_vs_webgpu_forward_and_nms_parity() {
+    let _gpu_lock = common::acquire_gpu_test_lock();
     let engine = match GpuEngine::new_headless() {
         Ok(e) => e,
         Err(err) => {
