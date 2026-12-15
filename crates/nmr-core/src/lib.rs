@@ -27,6 +27,7 @@ pub mod csp;
 pub mod deconv_nd;
 pub mod dihedrals;
 pub mod domain_dock;
+pub mod dossier_export;
 pub mod dosy;
 pub mod dynamics_detectors;
 pub mod evaluate;

@@ -1,6 +1,6 @@
 //! Pure-Rust vector `%PDF-1.4` publication figure exporter and PyMOL `.pml` script formatter
 //! for 2D NMR contour overlays, titration zoom-strip grids, per-residue CSP / attenuation bars,
-//! and `1:1` tight-binding $K_d$ isotherms (`T28.6`).
+//! `1:1` tight-binding $K_d$ isotherms (`T28.6`), and small-molecule assignment dossiers (`T30.7`).
 //!
 //! # Provenance & Clean-Room Rules
 //! Original clean-room implementation matching FERRIC's zero-dependency `%PDF-1.4` writer
@@ -18,7 +18,16 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::csp::quadratic_bound_fraction;
-use crate::octet_render::{text_advance_pt, PageSetup, RgbaColor};
+use crate::dossier_export::{
+    decimate_samples_peak_preserving, experiment_short_name, resolve_dossier_context,
+    AssignmentDossierInput, DossierAssignmentBadge, NormalizedSpectrum1D, ResolvedDossierContext,
+    ResolvedMultiplet, ResolvedObs2D,
+};
+use crate::evidence_graph::ExperimentKind;
+use crate::octet_render::{
+    compile_scene_primitives, text_advance_pt, DocumentStyle, JournalStyle, PageSetup, PathCmd,
+    RenderScene, RgbaColor, VectorPrimitive,
+};
 use crate::spectrum::Spectrum2D;
 
 /// Default landscape US-Letter page geometry (`11 x 8.5 in`, `38 pt` margin) for multi-panel figures.
@@ -1440,6 +1449,120 @@ impl PdfCanvas {
             color,
             None,
         );
+    }
+
+    fn draw_polygon(
+        &mut self,
+        pts: &[[f64; 2]],
+        fill: Option<RgbaColor>,
+        stroke: Option<(f64, RgbaColor)>,
+    ) {
+        if pts.len() < 3 || pts.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+            return;
+        }
+        self.stream.extend_from_slice(b"[] 0 d\n");
+        if let Some(fc) = fill {
+            let [r, g, b] = fc.to_pdf_rgb();
+            let _ = writeln!(self.stream, "{r:.4} {g:.4} {b:.4} rg");
+        }
+        if let Some((sw, sc)) = stroke {
+            let [r, g, b] = sc.to_pdf_rgb();
+            let _ = writeln!(self.stream, "{r:.4} {g:.4} {b:.4} RG\n{:.3} w", sw.max(0.1));
+        }
+        let _ = writeln!(self.stream, "{:.2} {:.2} m", pts[0][0], self.py(pts[0][1]));
+        for &pt in &pts[1..] {
+            let _ = writeln!(self.stream, "{:.2} {:.2} l", pt[0], self.py(pt[1]));
+        }
+        match (fill.is_some(), stroke.is_some()) {
+            (true, true) => self.stream.extend_from_slice(b"h B\n"),
+            (true, false) => self.stream.extend_from_slice(b"h f\n"),
+            (false, true) => self.stream.extend_from_slice(b"h S\n"),
+            (false, false) => self.stream.extend_from_slice(b"n\n"),
+        }
+    }
+
+    fn draw_path_cmds(
+        &mut self,
+        cmds: &[PathCmd],
+        ox: f64,
+        oy: f64,
+        scale: f64,
+        fill: Option<RgbaColor>,
+        stroke: Option<(f64, RgbaColor)>,
+        dash: Option<[f64; 2]>,
+    ) {
+        if cmds.is_empty() {
+            return;
+        }
+        self.write_dash(dash);
+        if let Some(fc) = fill {
+            let [r, g, b] = fc.to_pdf_rgb();
+            let _ = writeln!(self.stream, "{r:.4} {g:.4} {b:.4} rg");
+        }
+        if let Some((sw, sc)) = stroke {
+            let [r, g, b] = sc.to_pdf_rgb();
+            let _ = writeln!(
+                self.stream,
+                "{r:.4} {g:.4} {b:.4} RG\n{:.3} w",
+                (sw * scale).max(0.15)
+            );
+        }
+        let mut closed = false;
+        for cmd in cmds {
+            match *cmd {
+                PathCmd::MoveTo(x, y) => {
+                    let _ = writeln!(
+                        self.stream,
+                        "{:.2} {:.2} m",
+                        ox + x * scale,
+                        self.py(oy + y * scale)
+                    );
+                }
+                PathCmd::LineTo(x, y) => {
+                    let _ = writeln!(
+                        self.stream,
+                        "{:.2} {:.2} l",
+                        ox + x * scale,
+                        self.py(oy + y * scale)
+                    );
+                }
+                PathCmd::CubicTo(x1, y1, x2, y2, x, y) => {
+                    let _ = writeln!(
+                        self.stream,
+                        "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c",
+                        ox + x1 * scale,
+                        self.py(oy + y1 * scale),
+                        ox + x2 * scale,
+                        self.py(oy + y2 * scale),
+                        ox + x * scale,
+                        self.py(oy + y * scale)
+                    );
+                }
+                PathCmd::Close => {
+                    self.stream.extend_from_slice(b"h\n");
+                    closed = true;
+                }
+            }
+        }
+        let op = match (fill.is_some(), stroke.is_some(), closed) {
+            (true, true, _) => b"B\n".as_slice(),
+            (true, false, _) => b"f\n".as_slice(),
+            (false, true, _) => b"S\n".as_slice(),
+            (false, false, _) => b"n\n".as_slice(),
+        };
+        self.stream.extend_from_slice(op);
+    }
+
+    fn draw_circle_styled(
+        &mut self,
+        center: [f64; 2],
+        radius_pt: f64,
+        fill: Option<RgbaColor>,
+        stroke: Option<(f64, RgbaColor)>,
+        dash: Option<[f64; 2]>,
+    ) {
+        self.write_dash(dash);
+        self.draw_circle(center, radius_pt, fill, stroke);
     }
 
     fn draw_text(
@@ -3302,6 +3425,1808 @@ fn draw_single_kd_panel(
         INK_MUTED,
     );
     canvas.draw_text_rotated_90_ccw(x + 10.5, py0 + 0.5 * ph, y_lbl, 6.8, true, INK_MUTED);
+}
+
+// ============================================================================
+// 8b. Assignment Dossier Vector PDF Exporter (`render_assignment_dossier_pdf`)
+// ============================================================================
+
+/// Configuration options for [`render_assignment_dossier_pdf_with_options`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssignmentDossierPdfOptions {
+    pub page_setup: PageSetup,
+    pub background: RgbaColor,
+    pub show_atom_numbers: bool,
+    pub max_multiplet_insets: usize,
+}
+
+impl Default for AssignmentDossierPdfOptions {
+    fn default() -> Self {
+        Self {
+            page_setup: LANDSCAPE_LETTER,
+            background: RgbaColor::WHITE,
+            show_atom_numbers: true,
+            max_multiplet_insets: 6,
+        }
+    }
+}
+
+/// Render a multi-section publication vector `%PDF-1.4` assignment dossier from
+/// [`AssignmentDossierInput`] using default landscape US-Letter layout.
+pub fn render_assignment_dossier_pdf(input: &AssignmentDossierInput) -> Vec<u8> {
+    render_assignment_dossier_pdf_with_options(input, &AssignmentDossierPdfOptions::default())
+}
+
+/// Render a multi-section publication vector `%PDF-1.4` assignment dossier with custom page setup
+/// and layout options.
+pub fn render_assignment_dossier_pdf_with_options(
+    input: &AssignmentDossierInput,
+    options: &AssignmentDossierPdfOptions,
+) -> Vec<u8> {
+    let ctx = resolve_dossier_context(input);
+    let pages = render_assignment_dossier_pages(input, &ctx, options);
+    assemble_multi_page_pdf(&pages)
+}
+
+fn render_assignment_dossier_pages(
+    input: &AssignmentDossierInput,
+    ctx: &ResolvedDossierContext,
+    options: &AssignmentDossierPdfOptions,
+) -> Vec<PdfPageContent> {
+    let w = options.page_setup.width_pt.max(320.0);
+    let h = options.page_setup.height_pt.max(240.0);
+    let margin = options.page_setup.margin_pt.clamp(18.0, 64.0);
+    let content_w = w - 2.0 * margin;
+
+    let mut pages = Vec::with_capacity(4);
+
+    // --- Page 1: Title, Referencing Metadata, Vector Structure & Primary 1D Spectrum/Residual ---
+    {
+        let mut canvas = PdfCanvas::new(w, h, options.background);
+        let mut top_y = draw_dossier_page1_header(&mut canvas, input, ctx, margin, content_w);
+
+        let body_h = (h - margin - top_y - 12.0).max(160.0);
+        let gap = 12.0;
+        let struct_w = (content_w * 0.36).max(160.0);
+        let spec_w = (content_w - struct_w - gap).max(200.0);
+
+        draw_dossier_structure_card(
+            &mut canvas,
+            input,
+            ctx,
+            margin,
+            top_y,
+            struct_w,
+            body_h,
+            options.show_atom_numbers,
+        );
+        draw_dossier_spectrum1d_card(
+            &mut canvas,
+            input,
+            ctx.spectra_1d.first(),
+            &ctx.multiplets,
+            margin + struct_w + gap,
+            top_y,
+            spec_w,
+            body_h,
+        );
+
+        top_y += body_h + 10.0;
+        let _ = top_y;
+        canvas.draw_text(
+            margin,
+            h - margin + 10.0,
+            &format!(
+                "FERRIC v{} · Assignment Dossier ({}) · Page 1",
+                crate::VERSION,
+                input.schema_version
+            ),
+            7.0,
+            false,
+            false,
+            INK_MUTED,
+        );
+        pages.push(canvas.finish());
+    }
+
+    // --- Optional extra 1D spectra pages (e.g. 13C) ---
+    for extra_spec in ctx.spectra_1d.iter().skip(1) {
+        let mut canvas = PdfCanvas::new(w, h, options.background);
+        canvas.draw_text(
+            margin,
+            margin + 11.0,
+            &format!(
+                "{} — Additional 1D Spectrum ({})",
+                input.title, extra_spec.label
+            ),
+            12.0,
+            true,
+            false,
+            INK_PRIMARY,
+        );
+        let plot_y = margin + 22.0;
+        let plot_h = (h - margin - plot_y - 14.0).max(180.0);
+        draw_dossier_spectrum1d_card(
+            &mut canvas,
+            input,
+            Some(extra_spec),
+            &ctx.multiplets,
+            margin,
+            plot_y,
+            content_w,
+            plot_h,
+        );
+        pages.push(canvas.finish());
+    }
+
+    // --- Page 2 (when 2D correlations or zoomed multiplet fit insets exist) ---
+    let inset_mults: Vec<&ResolvedMultiplet> = ctx
+        .multiplets
+        .iter()
+        .filter(|m| {
+            !m.data.ppm_grid.is_empty() && m.data.ppm_grid.len() == m.data.fit.fitted_trace.len()
+        })
+        .take(options.max_multiplet_insets)
+        .collect();
+    if !ctx.obs_2d.is_empty() || !inset_mults.is_empty() {
+        let mut canvas = PdfCanvas::new(w, h, options.background);
+        let mut top_y = margin;
+        canvas.draw_text(
+            margin,
+            top_y + 11.0,
+            &format!(
+                "{} — 2D Correlations & Zoomed QM Multiplet Fits",
+                input.title
+            ),
+            12.0,
+            true,
+            false,
+            INK_PRIMARY,
+        );
+        top_y += 20.0;
+        let avail_h = (h - margin - top_y - 10.0).max(160.0);
+
+        match (!ctx.obs_2d.is_empty(), !inset_mults.is_empty()) {
+            (true, true) => {
+                let top_h = avail_h * 0.48;
+                draw_dossier_corr2d_section(
+                    &mut canvas,
+                    &ctx.obs_2d,
+                    margin,
+                    top_y,
+                    content_w,
+                    top_h,
+                );
+                let bot_y = top_y + top_h + 10.0;
+                let bot_h = (avail_h - top_h - 10.0).max(80.0);
+                draw_dossier_multiplet_insets_grid(
+                    &mut canvas,
+                    &inset_mults,
+                    margin,
+                    bot_y,
+                    content_w,
+                    bot_h,
+                );
+            }
+            (true, false) => {
+                draw_dossier_corr2d_section(
+                    &mut canvas,
+                    &ctx.obs_2d,
+                    margin,
+                    top_y,
+                    content_w,
+                    avail_h,
+                );
+            }
+            (false, true) => {
+                draw_dossier_multiplet_insets_grid(
+                    &mut canvas,
+                    &inset_mults,
+                    margin,
+                    top_y,
+                    content_w,
+                    avail_h,
+                );
+            }
+            (false, false) => {}
+        }
+        pages.push(canvas.finish());
+    }
+
+    // --- Paginated Vector Tables & Audit Warnings (Signed-J, Evidence Links, Swap Sets, Referencing, Residuals) ---
+    let mut tb = DossierTableFlow::new(w, h, margin, options.background, &input.title);
+    draw_dossier_tables_and_warnings(&mut tb, input, ctx);
+    pages.extend(tb.finish());
+
+    pages
+}
+
+fn draw_dossier_page1_header(
+    canvas: &mut PdfCanvas,
+    input: &AssignmentDossierInput,
+    ctx: &ResolvedDossierContext,
+    margin: f64,
+    content_w: f64,
+) -> f64 {
+    let mut y = margin;
+    let title_fit = truncate_to_width(&input.title, content_w - 220.0, 13.5);
+    canvas.draw_text(margin, y + 11.5, &title_fit, 13.5, true, false, INK_PRIMARY);
+
+    // Status pills on top-right
+    let mut pill_x = margin + content_w;
+    let draw_pill =
+        |canvas: &mut PdfCanvas, right_x: &mut f64, txt: &str, bg: RgbaColor, fg: RgbaColor| {
+            let pw = text_advance_pt(txt, 7.2) + 12.0;
+            let px = *right_x - pw;
+            canvas.fill_and_stroke_rect(px, y, pw, 14.0, 0.5, bg, fg);
+            canvas.draw_text_centered(px + 0.5 * pw, y + 10.0, txt, 7.2, true, false, fg);
+            *right_x = px - 6.0;
+        };
+
+    if !input.unassigned_residuals.is_empty() {
+        draw_pill(
+            canvas,
+            &mut pill_x,
+            &format!("RESIDUAL WARN: {}", input.unassigned_residuals.len()),
+            RgbaColor::rgb(0xFE, 0xF3, 0xC7),
+            RgbaColor::rgb(0x92, 0x40, 0x0E),
+        );
+    }
+    if !input.evidence.alternative_sets.is_empty() {
+        draw_pill(
+            canvas,
+            &mut pill_x,
+            &format!("SWAP SETS: {}", input.evidence.alternative_sets.len()),
+            RgbaColor::rgb(0xED, 0xE9, 0xFE),
+            RgbaColor::rgb(0x5B, 0x21, 0xB6),
+        );
+    }
+    if ctx.validation_errors.is_empty() {
+        draw_pill(
+            canvas,
+            &mut pill_x,
+            "GRAPH VALIDATED",
+            RgbaColor::rgb(0xD1, 0xFA, 0xE5),
+            RgbaColor::rgb(0x06, 0x5F, 0x46),
+        );
+    } else {
+        draw_pill(
+            canvas,
+            &mut pill_x,
+            &format!("GRAPH ERRORS: {}", ctx.validation_errors.len()),
+            RgbaColor::rgb(0xFE, 0xE2, 0xE2),
+            RgbaColor::rgb(0x99, 0x1B, 0x1B),
+        );
+    }
+
+    y += 18.0;
+
+    // Metadata line
+    let mut meta_parts = Vec::new();
+    if let Some(ref s) = input.sample_name {
+        if !s.trim().is_empty() {
+            meta_parts.push(format!("Sample: {}", s.trim()));
+        }
+    }
+    if let Some(f) = input.formula.as_ref().or(ctx.computed_formula.as_ref()) {
+        meta_parts.push(format!("Formula: {f}"));
+    }
+    if let Some(mw) = ctx.computed_mw {
+        meta_parts.push(format!("MW: {mw:.2}"));
+    }
+    if let Some(ref solv) = input.solvent {
+        if !solv.trim().is_empty() {
+            meta_parts.push(format!("Solvent: {}", solv.trim()));
+        }
+    }
+    if let Some(mhz) = input.spectrometer_mhz {
+        meta_parts.push(format!("Field: {mhz:.1} MHz"));
+    }
+    if let Some(ref smi) = ctx.canonical_smiles {
+        if !smi.trim().is_empty() {
+            meta_parts.push(format!("SMILES: {}", smi.trim()));
+        }
+    }
+    if !meta_parts.is_empty() {
+        let meta_line = truncate_to_width(&meta_parts.join("  ·  "), content_w, 8.2);
+        canvas.draw_text(margin, y + 7.5, &meta_line, 8.2, false, false, INK_MUTED);
+        y += 12.0;
+    }
+
+    // Referencing summary line
+    let ref_line = if let Some(first_ref) = ctx.referencing.first() {
+        format!(
+            "Referencing: {} ({}) · Ref={} · ΔF2={:+.4} ppm{}",
+            first_ref.spectrum_label,
+            first_ref.nucleus,
+            first_ref.reference_compound,
+            first_ref.f2_offset_ppm,
+            if ctx.referencing.len() > 1 {
+                format!(" (+{} more)", ctx.referencing.len() - 1)
+            } else {
+                String::new()
+            }
+        )
+    } else {
+        "Referencing: No explicit chemical-shift referencing audit record provided".to_string()
+    };
+    let ref_col = if ctx.referencing.is_empty() {
+        RgbaColor::rgb(0xB4, 0x53, 0x09)
+    } else {
+        INK_MUTED
+    };
+    canvas.draw_text(
+        margin,
+        y + 7.5,
+        &truncate_to_width(&ref_line, content_w, 7.8),
+        7.8,
+        false,
+        false,
+        ref_col,
+    );
+    y += 13.0;
+
+    // Alert bar if swap sets or unassigned residuals present
+    if !input.evidence.alternative_sets.is_empty() || !input.unassigned_residuals.is_empty() {
+        let mut warns = Vec::new();
+        if !input.evidence.alternative_sets.is_empty() {
+            warns.push(format!(
+                "{} mutually exclusive swap-set alternative(s) active (non-overclaimed stereochemistry/regiochemistry)",
+                input.evidence.alternative_sets.len()
+            ));
+        }
+        if !input.unassigned_residuals.is_empty() {
+            warns.push(format!(
+                "{} unassigned residual window(s) flagged",
+                input.unassigned_residuals.len()
+            ));
+        }
+        canvas.fill_and_stroke_rect(
+            margin,
+            y,
+            content_w,
+            16.0,
+            0.6,
+            RgbaColor::rgb(0xFF, 0xFB, 0xEB),
+            RgbaColor::rgb(0xD9, 0x77, 0x06),
+        );
+        let wtxt = truncate_to_width(&warns.join("  |  "), content_w - 14.0, 7.6);
+        canvas.draw_text(
+            margin + 7.0,
+            y + 10.5,
+            &wtxt,
+            7.6,
+            true,
+            false,
+            RgbaColor::rgb(0x92, 0x40, 0x0E),
+        );
+        y += 20.0;
+    }
+
+    y + 4.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dossier_structure_card(
+    canvas: &mut PdfCanvas,
+    input: &AssignmentDossierInput,
+    ctx: &ResolvedDossierContext,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    show_atom_numbers: bool,
+) {
+    canvas.fill_and_stroke_rect(
+        x,
+        y,
+        w,
+        h,
+        0.65,
+        RgbaColor::WHITE,
+        RgbaColor::rgb(0xCB, 0xD5, 0xE1),
+    );
+    canvas.draw_text(
+        x + 10.0,
+        y + 14.0,
+        "2D Structure & Assignment Status",
+        9.4,
+        true,
+        false,
+        INK_PRIMARY,
+    );
+
+    let inner_x = x + 8.0;
+    let inner_y = y + 20.0;
+    let inner_w = (w - 16.0).max(40.0);
+    let inner_h = (h - 46.0).max(40.0);
+
+    if let Some(ref scene) = ctx.scene {
+        draw_compiled_structure_in_box(
+            canvas,
+            scene,
+            ctx,
+            inner_x,
+            inner_y,
+            inner_w,
+            inner_h,
+            show_atom_numbers,
+        );
+    } else if input.structure_svg.is_some() {
+        canvas.draw_text_centered(
+            x + 0.5 * w,
+            y + 0.5 * h,
+            "Custom SVG provided (vector RenderScene unavailable for PDF)",
+            8.0,
+            false,
+            true,
+            INK_MUTED,
+        );
+    } else {
+        canvas.draw_text_centered(
+            x + 0.5 * w,
+            y + 0.5 * h,
+            "No 2D molecular structure supplied",
+            8.5,
+            false,
+            true,
+            INK_MUTED,
+        );
+    }
+
+    // Bottom status legend
+    let legend_items = [
+        (DossierAssignmentBadge::ExactLocked, "Exact/Lock"),
+        (DossierAssignmentBadge::Exact, "Exact"),
+        (DossierAssignmentBadge::Collective, "Collect."),
+        (DossierAssignmentBadge::Ambiguous, "Ambig."),
+        (DossierAssignmentBadge::SwapSet, "Swap"),
+    ];
+    let mut lx = x + 10.0;
+    let ly = y + h - 10.0;
+    for (badge, lbl) in legend_items {
+        let col = badge.color_rgb();
+        canvas.draw_circle([lx + 3.5, ly - 2.5], 3.0, Some(col), None);
+        canvas.draw_text(lx + 9.0, ly, lbl, 6.6, false, false, INK_MUTED);
+        lx += 9.0 + text_advance_pt(lbl, 6.6) + 7.0;
+        if lx > x + w - 20.0 {
+            break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_compiled_structure_in_box(
+    canvas: &mut PdfCanvas,
+    scene: &RenderScene,
+    ctx: &ResolvedDossierContext,
+    box_x: f64,
+    box_y: f64,
+    box_w: f64,
+    box_h: f64,
+    show_atom_numbers: bool,
+) {
+    let mut style = DocumentStyle::from_preset(JournalStyle::Acs1996);
+    style.color_by_element = true;
+    style.background = None;
+    style.export_padding_pt = 16.0;
+    let compiled = compile_scene_primitives(scene, &style);
+    let pad = 8.0;
+    let avail_w = (box_w - 2.0 * pad).max(16.0);
+    let avail_h = (box_h - 2.0 * pad).max(16.0);
+    let scale = (avail_w / compiled.width_pt.max(1.0))
+        .min(avail_h / compiled.height_pt.max(1.0))
+        .min(1.6);
+    let ox = box_x + 0.5 * (box_w - compiled.width_pt * scale);
+    let oy = box_y + 0.5 * (box_h - compiled.height_pt * scale);
+    let bl = style.bond_length_pt.max(2.0);
+
+    canvas.push_clip_rect(box_x, box_y, box_w, box_h);
+
+    // 1. Atom status rings behind structure primitives
+    for (ai, atom) in scene.atoms.iter().enumerate() {
+        if atom.is_multi_center() {
+            continue;
+        }
+        if let Some(meta) = ctx.atom_meta.get(&ai) {
+            if meta.badge != DossierAssignmentBadge::Unassigned {
+                let ax = ox + (atom.x * bl + compiled.shift_x_pt) * scale;
+                let ay = oy + (-atom.y * bl + compiled.shift_y_pt) * scale;
+                let col = meta.badge.color_rgb();
+                let dash = matches!(
+                    meta.badge,
+                    DossierAssignmentBadge::Ambiguous | DossierAssignmentBadge::SwapSet
+                )
+                .then_some([2.0, 1.5]);
+                let fill = RgbaColor::rgb(
+                    ((col.r as u16 + 255 * 4) / 5) as u8,
+                    ((col.g as u16 + 255 * 4) / 5) as u8,
+                    ((col.b as u16 + 255 * 4) / 5) as u8,
+                );
+                canvas.draw_circle_styled(
+                    [ax, ay],
+                    (6.5 * scale).clamp(4.0, 9.5),
+                    Some(fill),
+                    Some(((1.0 * scale).max(0.6), col)),
+                    dash,
+                );
+            }
+        }
+    }
+
+    // 2. Vector chemical primitives
+    for pr in &compiled.primitives {
+        match pr {
+            VectorPrimitive::Line {
+                p1,
+                p2,
+                width_pt,
+                color,
+                dash_pt,
+            } => {
+                canvas.draw_line(
+                    [ox + p1[0] * scale, oy + p1[1] * scale],
+                    [ox + p2[0] * scale, oy + p2[1] * scale],
+                    (width_pt * scale).max(0.25),
+                    *color,
+                    *dash_pt,
+                );
+            }
+            VectorPrimitive::Polygon {
+                points,
+                fill,
+                stroke,
+            } => {
+                let mapped: Vec<[f64; 2]> = points
+                    .iter()
+                    .map(|p| [ox + p[0] * scale, oy + p[1] * scale])
+                    .collect();
+                let st = stroke.map(|(w, c)| ((w * scale).max(0.25), c));
+                canvas.draw_polygon(&mapped, *fill, st);
+            }
+            VectorPrimitive::Path {
+                cmds,
+                fill,
+                stroke,
+                dash_pt,
+            } => {
+                canvas.draw_path_cmds(cmds, ox, oy, scale, *fill, *stroke, *dash_pt);
+            }
+            VectorPrimitive::Circle {
+                center,
+                radius_pt,
+                fill,
+                stroke,
+                dash_pt,
+            } => {
+                let st = stroke.map(|(w, c)| ((w * scale).max(0.25), c));
+                canvas.draw_circle_styled(
+                    [ox + center[0] * scale, oy + center[1] * scale],
+                    (radius_pt * scale).max(0.3),
+                    *fill,
+                    st,
+                    *dash_pt,
+                );
+            }
+            VectorPrimitive::Text {
+                pos,
+                text,
+                font_size_pt,
+                bold,
+                italic,
+                color,
+            } => {
+                canvas.draw_text(
+                    ox + pos[0] * scale,
+                    oy + pos[1] * scale,
+                    text,
+                    (font_size_pt * scale).max(4.5),
+                    *bold,
+                    *italic,
+                    *color,
+                );
+            }
+        }
+    }
+
+    // 3. Optional atom numbers
+    if show_atom_numbers {
+        let num_sz = (5.8 * scale).clamp(4.8, 7.2);
+        for (ai, atom) in scene.atoms.iter().enumerate() {
+            if atom.is_multi_center() {
+                continue;
+            }
+            let ax = ox + (atom.x * bl + compiled.shift_x_pt) * scale;
+            let ay = oy + (-atom.y * bl + compiled.shift_y_pt) * scale;
+            canvas.draw_text_centered(
+                ax + (6.0 * scale).clamp(4.0, 8.0),
+                ay - (4.5 * scale).clamp(3.0, 6.5),
+                &format!("{}", ai + 1),
+                num_sz,
+                true,
+                false,
+                INK_MUTED,
+            );
+        }
+    }
+
+    canvas.pop_state();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dossier_spectrum1d_card(
+    canvas: &mut PdfCanvas,
+    input: &AssignmentDossierInput,
+    spec_opt: Option<&NormalizedSpectrum1D>,
+    multiplets: &[ResolvedMultiplet],
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) {
+    canvas.fill_and_stroke_rect(
+        x,
+        y,
+        w,
+        h,
+        0.65,
+        RgbaColor::WHITE,
+        RgbaColor::rgb(0xCB, 0xD5, 0xE1),
+    );
+
+    let title = match spec_opt {
+        Some(sp) => format!(
+            "1D {} Spectrum ({}) — Observed / Fitted / Residual",
+            sp.nucleus, sp.label
+        ),
+        None => "1D NMR Spectrum & Residual".to_string(),
+    };
+    canvas.draw_text(
+        x + 10.0,
+        y + 14.0,
+        &truncate_to_width(&title, w - 180.0, 9.2),
+        9.2,
+        true,
+        false,
+        INK_PRIMARY,
+    );
+
+    // Legend top-right
+    let leg = [
+        ("Obs", INK_PRIMARY),
+        ("Fit", RgbaColor::rgb(0x02, 0x84, 0xC7)),
+        ("Res", RgbaColor::rgb(0xDC, 0x26, 0x26)),
+    ];
+    let mut lx = x + w - 12.0;
+    for &(lbl, col) in leg.iter().rev() {
+        let tw = text_advance_pt(lbl, 7.0);
+        lx -= tw;
+        canvas.draw_text(lx, y + 13.5, lbl, 7.0, true, false, col);
+        lx -= 12.0;
+        canvas.draw_line([lx, y + 11.0], [lx + 9.0, y + 11.0], 1.3, col, None);
+        lx -= 8.0;
+    }
+
+    let Some(sp) = spec_opt else {
+        canvas.draw_text_centered(
+            x + 0.5 * w,
+            y + 0.5 * h,
+            "No 1D observed/fitted/residual spectrum arrays supplied",
+            8.5,
+            false,
+            true,
+            INK_MUTED,
+        );
+        return;
+    };
+
+    let dec = decimate_samples_peak_preserving(&sp.samples, 2200);
+    let px0 = x + 44.0;
+    let px1 = (x + w - 14.0).max(px0 + 60.0);
+    let pw = px1 - px0;
+    let total_top = y + 24.0;
+    let total_bot = (y + h - 26.0).max(total_top + 60.0);
+    let total_h = total_bot - total_top;
+    let main_y0 = total_top;
+    let main_y1 = total_top + total_h * 0.68;
+    let res_y0 = main_y1 + 10.0;
+    let res_y1 = total_bot;
+
+    let hi = sp.ppm_hi;
+    let lo = sp.ppm_lo;
+    let span = (hi - lo).max(1e-6);
+    let map_x = |ppm: f64| -> f64 { px0 + ((hi - ppm) / span).clamp(0.0, 1.0) * pw };
+
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+    let mut res_max = 1e-9_f64;
+    for s in &dec {
+        y_min = y_min.min(s.obs);
+        y_max = y_max.max(s.obs);
+        if let Some(f) = s.fit {
+            y_min = y_min.min(f);
+            y_max = y_max.max(f);
+        }
+        if let Some(r) = s.res {
+            res_max = res_max.max(r.abs());
+        }
+    }
+    if !y_min.is_finite() || !y_max.is_finite() || (y_max - y_min).abs() < 1e-12 {
+        y_min = -0.1;
+        y_max = 1.0;
+    }
+    let y_pad = 0.08 * (y_max - y_min).max(1e-6);
+    let y_lo = y_min - 0.5 * y_pad;
+    let y_hi = y_max + y_pad;
+    let map_main_y = |v: f64| -> f64 {
+        let t = ((v - y_lo) / (y_hi - y_lo).max(1e-12)).clamp(0.0, 1.0);
+        main_y1 - t * (main_y1 - main_y0)
+    };
+    let res_lim = (res_max * 1.15).max(1e-6);
+    let map_res_y = |v: f64| -> f64 {
+        let mid = 0.5 * (res_y0 + res_y1);
+        let half = 0.5 * (res_y1 - res_y0);
+        mid - (v / res_lim).clamp(-1.0, 1.0) * half
+    };
+
+    canvas.fill_rect(px0, main_y0, pw, main_y1 - main_y0, PLOT_BG);
+    canvas.fill_rect(
+        px0,
+        res_y0,
+        pw,
+        res_y1 - res_y0,
+        RgbaColor::rgb(0xFF, 0xFA, 0xFA),
+    );
+
+    let (x_ticks, x_dec) = nice_ticks(lo, hi, 8);
+    for &xt in &x_ticks {
+        let xx = map_x(xt);
+        canvas.draw_line([xx, main_y0], [xx, main_y1], 0.4, GRID_LINE, None);
+        canvas.draw_line([xx, res_y0], [xx, res_y1], 0.4, GRID_LINE, None);
+        canvas.draw_line([xx, res_y1], [xx, res_y1 + 3.5], 0.7, BORDER_INK, None);
+        canvas.draw_text_centered(
+            xx,
+            res_y1 + 11.5,
+            &format_tick(xt, x_dec),
+            7.2,
+            false,
+            false,
+            INK_MUTED,
+        );
+    }
+
+    canvas.push_clip_rect(px0, main_y0, pw, res_y1 - main_y0);
+    // Unassigned residual bands
+    for win in &input.unassigned_residuals {
+        if win.hi_ppm < lo || win.lo_ppm > hi {
+            continue;
+        }
+        let x0 = map_x(win.hi_ppm.min(hi));
+        let x1 = map_x(win.lo_ppm.max(lo));
+        let bw = (x1 - x0).max(4.0);
+        canvas.fill_rect(
+            x0,
+            main_y0,
+            bw,
+            res_y1 - main_y0,
+            RgbaColor::rgb(0xFE, 0xF3, 0xC7),
+        );
+        canvas.stroke_rect(
+            x0,
+            main_y0,
+            bw,
+            res_y1 - main_y0,
+            0.55,
+            RgbaColor::rgb(0xD9, 0x77, 0x06),
+            Some([2.4, 1.8]),
+        );
+    }
+    // Multiplet bands
+    for m in multiplets {
+        if m.data.hi_ppm < lo || m.data.lo_ppm > hi {
+            continue;
+        }
+        let x0 = map_x(m.data.hi_ppm.min(hi));
+        let x1 = map_x(m.data.lo_ppm.max(lo));
+        let bw = (x1 - x0).max(4.0);
+        canvas.stroke_rect(
+            x0,
+            main_y0 + 1.0,
+            bw,
+            main_y1 - main_y0 - 2.0,
+            0.6,
+            m.badge.color_rgb(),
+            Some([1.8, 1.5]),
+        );
+    }
+
+    let obs_pts: Vec<[f64; 2]> = dec
+        .iter()
+        .map(|s| [map_x(s.ppm), map_main_y(s.obs)])
+        .collect();
+    canvas.draw_polyline(&obs_pts, false, 0.85, INK_PRIMARY, None);
+
+    if sp.has_fit {
+        let fit_pts: Vec<[f64; 2]> = dec
+            .iter()
+            .filter_map(|s| s.fit.map(|f| [map_x(s.ppm), map_main_y(f)]))
+            .collect();
+        canvas.draw_polyline(
+            &fit_pts,
+            false,
+            0.85,
+            RgbaColor::rgb(0x02, 0x84, 0xC7),
+            None,
+        );
+    }
+
+    let res_zero = 0.5 * (res_y0 + res_y1);
+    canvas.draw_line(
+        [px0, res_zero],
+        [px1, res_zero],
+        0.5,
+        INK_SUBTLE,
+        Some([2.4, 1.8]),
+    );
+    if sp.has_res {
+        let res_pts: Vec<[f64; 2]> = dec
+            .iter()
+            .filter_map(|s| s.res.map(|r| [map_x(s.ppm), map_res_y(r)]))
+            .collect();
+        canvas.draw_polyline(
+            &res_pts,
+            false,
+            0.75,
+            RgbaColor::rgb(0xDC, 0x26, 0x26),
+            None,
+        );
+    }
+    canvas.pop_state();
+
+    canvas.stroke_rect(px0, main_y0, pw, main_y1 - main_y0, 0.75, BORDER_INK, None);
+    canvas.stroke_rect(px0, res_y0, pw, res_y1 - res_y0, 0.75, BORDER_INK, None);
+
+    canvas.draw_text_rotated_90_ccw(
+        x + 12.0,
+        0.5 * (main_y0 + main_y1),
+        "Intensity",
+        7.5,
+        true,
+        INK_PRIMARY,
+    );
+    canvas.draw_text_rotated_90_ccw(
+        x + 12.0,
+        0.5 * (res_y0 + res_y1),
+        "Residual",
+        7.2,
+        true,
+        RgbaColor::rgb(0xB9, 0x1C, 0x1C),
+    );
+    canvas.draw_text_centered(
+        px0 + 0.5 * pw,
+        y + h - 5.0,
+        &format!("{} δ (ppm)", sp.nucleus),
+        8.0,
+        true,
+        false,
+        INK_PRIMARY,
+    );
+}
+
+fn draw_dossier_corr2d_section(
+    canvas: &mut PdfCanvas,
+    obs_2d: &[ResolvedObs2D],
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) {
+    let hetero: Vec<&ResolvedObs2D> = obs_2d.iter().filter(|o| !o.is_homonuclear).collect();
+    let homo: Vec<&ResolvedObs2D> = obs_2d.iter().filter(|o| o.is_homonuclear).collect();
+    match (!hetero.is_empty(), !homo.is_empty()) {
+        (true, true) => {
+            let sub_w = 0.5 * (w - 12.0);
+            draw_dossier_corr2d_card(
+                canvas,
+                "Heteronuclear 2D (HSQC / HMBC)",
+                "F2 1H (ppm)",
+                "F1 X (ppm)",
+                &hetero,
+                false,
+                x,
+                y,
+                sub_w,
+                h,
+            );
+            draw_dossier_corr2d_card(
+                canvas,
+                "Homonuclear 2D (COSY / NOESY / TOCSY)",
+                "F2 1H (ppm)",
+                "F1 1H (ppm)",
+                &homo,
+                true,
+                x + sub_w + 12.0,
+                y,
+                sub_w,
+                h,
+            );
+        }
+        (true, false) => {
+            draw_dossier_corr2d_card(
+                canvas,
+                "Cross-Spectrum 2D Correlations (HSQC / HMBC)",
+                "F2 1H (ppm)",
+                "F1 X (ppm)",
+                &hetero,
+                false,
+                x,
+                y,
+                w,
+                h,
+            );
+        }
+        (false, true) => {
+            draw_dossier_corr2d_card(
+                canvas,
+                "Cross-Spectrum 2D Correlations (COSY / NOESY / TOCSY)",
+                "F2 1H (ppm)",
+                "F1 1H (ppm)",
+                &homo,
+                true,
+                x,
+                y,
+                w,
+                h,
+            );
+        }
+        (false, false) => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dossier_corr2d_card(
+    canvas: &mut PdfCanvas,
+    title: &str,
+    x_lbl: &str,
+    y_lbl: &str,
+    peaks: &[&ResolvedObs2D],
+    diagonal: bool,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) {
+    canvas.fill_and_stroke_rect(
+        x,
+        y,
+        w,
+        h,
+        0.65,
+        RgbaColor::WHITE,
+        RgbaColor::rgb(0xCB, 0xD5, 0xE1),
+    );
+    canvas.draw_text(x + 10.0, y + 13.0, title, 8.8, true, false, INK_PRIMARY);
+
+    let px0 = x + 44.0;
+    let px1 = (x + w - 14.0).max(px0 + 40.0);
+    let py0 = y + 22.0;
+    let py1 = (y + h - 24.0).max(py0 + 40.0);
+    let pw = px1 - px0;
+    let ph = py1 - py0;
+
+    let mut f2_min = f64::INFINITY;
+    let mut f2_max = f64::NEG_INFINITY;
+    let mut f1_min = f64::INFINITY;
+    let mut f1_max = f64::NEG_INFINITY;
+    for p in peaks {
+        f2_min = f2_min.min(p.f2_ppm - p.f2_tol_ppm);
+        f2_max = f2_max.max(p.f2_ppm + p.f2_tol_ppm);
+        f1_min = f1_min.min(p.f1_ppm - p.f1_tol_ppm);
+        f1_max = f1_max.max(p.f1_ppm + p.f1_tol_ppm);
+    }
+    if diagonal {
+        let lo = f2_min.min(f1_min);
+        let hi = f2_max.max(f1_max);
+        f2_min = lo;
+        f1_min = lo;
+        f2_max = hi;
+        f1_max = hi;
+    }
+    let f2_pad = ((f2_max - f2_min) * 0.14).max(0.4);
+    let f1_pad = ((f1_max - f1_min) * 0.14).max(if diagonal { 0.4 } else { 5.0 });
+    let x_lo = f2_min - f2_pad;
+    let x_hi = f2_max + f2_pad;
+    let y_lo = f1_min - f1_pad;
+    let y_hi = f1_max + f1_pad;
+
+    let map_x = |f2: f64| -> f64 { px0 + ((x_hi - f2) / (x_hi - x_lo).max(1e-6)) * pw };
+    let map_y = |f1: f64| -> f64 { py0 + ((y_hi - f1) / (y_hi - y_lo).max(1e-6)) * ph };
+
+    canvas.fill_rect(px0, py0, pw, ph, PLOT_BG);
+    let (xt, xdec) = nice_ticks(x_lo, x_hi, 6);
+    for v in xt {
+        let px = map_x(v);
+        canvas.draw_line([px, py0], [px, py1], 0.4, GRID_LINE, None);
+        canvas.draw_text_centered(
+            px,
+            py1 + 9.5,
+            &format_tick(v, xdec),
+            6.8,
+            false,
+            false,
+            INK_MUTED,
+        );
+    }
+    let (yt, ydec) = nice_ticks(y_lo, y_hi, 5);
+    for v in yt {
+        let py = map_y(v);
+        canvas.draw_line([px0, py], [px1, py], 0.4, GRID_LINE, None);
+        canvas.draw_text_right(
+            px0 - 4.0,
+            py + 2.2,
+            &format_tick(v, ydec),
+            6.8,
+            false,
+            false,
+            INK_MUTED,
+        );
+    }
+
+    canvas.push_clip_rect(px0, py0, pw, ph);
+    if diagonal {
+        canvas.draw_line(
+            [map_x(x_hi), map_y(y_hi)],
+            [map_x(x_lo), map_y(y_lo)],
+            0.6,
+            INK_SUBTLE,
+            Some([2.4, 2.0]),
+        );
+    }
+    for p in peaks {
+        let cx = map_x(p.f2_ppm);
+        let cy = map_y(p.f1_ppm);
+        let col = match p.experiment {
+            ExperimentKind::Hsqc => RgbaColor::rgb(0x02, 0x84, 0xC7),
+            ExperimentKind::Hmbc => RgbaColor::rgb(0x7C, 0x3A, 0xED),
+            ExperimentKind::Cosy => RgbaColor::rgb(0x05, 0x96, 0x69),
+            ExperimentKind::Noesy => RgbaColor::rgb(0xDC, 0x26, 0x26),
+            ExperimentKind::Tocsy => RgbaColor::rgb(0xD9, 0x77, 0x06),
+            _ => BORDER_INK,
+        };
+        canvas.draw_circle([cx, cy], 2.8, Some(col), Some((0.5, RgbaColor::WHITE)));
+        let lbl = if p.atom_indices.is_empty() {
+            experiment_short_name(&p.experiment)
+        } else {
+            format!(
+                "{} #{}",
+                experiment_short_name(&p.experiment),
+                p.atom_indices
+                    .iter()
+                    .map(|a| (a + 1).to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        canvas.draw_text(cx + 4.0, cy - 2.5, &lbl, 6.4, true, false, col);
+    }
+    canvas.pop_state();
+
+    canvas.stroke_rect(px0, py0, pw, ph, 0.75, BORDER_INK, None);
+    canvas.draw_text_centered(
+        px0 + 0.5 * pw,
+        y + h - 4.0,
+        x_lbl,
+        7.2,
+        true,
+        false,
+        INK_PRIMARY,
+    );
+    canvas.draw_text_rotated_90_ccw(x + 11.0, py0 + 0.5 * ph, y_lbl, 7.2, true, INK_PRIMARY);
+}
+
+fn draw_dossier_multiplet_insets_grid(
+    canvas: &mut PdfCanvas,
+    multiplets: &[&ResolvedMultiplet],
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) {
+    canvas.fill_and_stroke_rect(
+        x,
+        y,
+        w,
+        h,
+        0.65,
+        RgbaColor::WHITE,
+        RgbaColor::rgb(0xCB, 0xD5, 0xE1),
+    );
+    canvas.draw_text(
+        x + 10.0,
+        y + 13.0,
+        "Zoomed Signed-J QM Multiplet Fit Insets (Observed vs Fitted + Residual)",
+        8.8,
+        true,
+        false,
+        INK_PRIMARY,
+    );
+
+    let n = multiplets.len();
+    if n == 0 {
+        return;
+    }
+    let cols = match n {
+        1 => 1,
+        2 | 4 => 2,
+        _ => 3,
+    };
+    let rows = n.div_ceil(cols);
+    let pad = 10.0;
+    let gap_x = 10.0;
+    let gap_y = 8.0;
+    let cell_w = ((w - 2.0 * pad - gap_x * ((cols - 1) as f64)) / (cols as f64)).max(70.0);
+    let cell_h = ((h - 24.0 - pad - gap_y * ((rows - 1) as f64)) / (rows as f64)).max(46.0);
+
+    for (idx, m) in multiplets.iter().enumerate() {
+        let r_i = idx / cols;
+        let c_i = idx % cols;
+        let cx0 = x + pad + (c_i as f64) * (cell_w + gap_x);
+        let cy0 = y + 20.0 + (r_i as f64) * (cell_h + gap_y);
+        draw_single_multiplet_inset(canvas, m, cx0, cy0, cell_w, cell_h);
+    }
+}
+
+fn draw_single_multiplet_inset(
+    canvas: &mut PdfCanvas,
+    m: &ResolvedMultiplet,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) {
+    canvas.fill_and_stroke_rect(x, y, w, h, 0.5, PLOT_BG, RgbaColor::rgb(0xE2, 0xE8, 0xF0));
+    let hdr = truncate_to_width(&m.data.label, w * 0.55, 7.2);
+    canvas.draw_text(x + 6.0, y + 10.0, &hdr, 7.2, true, false, INK_PRIMARY);
+    canvas.draw_text_right(
+        x + w - 6.0,
+        y + 10.0,
+        &format!("R²={:.4}", m.data.fit.r_squared),
+        6.8,
+        true,
+        false,
+        m.badge.color_rgb(),
+    );
+
+    let px0 = x + 6.0;
+    let px1 = x + w - 6.0;
+    let main_y0 = y + 14.0;
+    let main_y1 = (y + h - 22.0).max(main_y0 + 18.0);
+    let res_y0 = main_y1 + 3.0;
+    let res_y1 = (y + h - 10.0).max(res_y0 + 8.0);
+
+    let mut pts = Vec::with_capacity(m.data.ppm_grid.len());
+    let has_obs = m.data.observed_trace.len() == m.data.ppm_grid.len();
+    let has_res = m.data.fit.residual_trace.len() == m.data.ppm_grid.len();
+    for i in 0..m.data.ppm_grid.len() {
+        let p = m.data.ppm_grid[i];
+        let f = m.data.fit.fitted_trace[i];
+        let o = if has_obs { m.data.observed_trace[i] } else { f };
+        let r = if has_res {
+            m.data.fit.residual_trace[i]
+        } else {
+            f - o
+        };
+        if p.is_finite() && f.is_finite() && o.is_finite() && r.is_finite() {
+            pts.push((p, o, f, r));
+        }
+    }
+    if pts.len() < 2 {
+        return;
+    }
+    pts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let hi = pts[0].0;
+    let lo = pts[pts.len() - 1].0;
+    let span = (hi - lo).max(1e-6);
+    let mut ymin = f64::INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    let mut rmax = 1e-9_f64;
+    for &(_, o, f, r) in &pts {
+        ymin = ymin.min(o).min(f);
+        ymax = ymax.max(o).max(f);
+        rmax = rmax.max(r.abs());
+    }
+    let ypad = 0.08 * (ymax - ymin).max(1e-6);
+    let ylo = ymin - 0.5 * ypad;
+    let yhi = ymax + ypad;
+    let pw = px1 - px0;
+    let map_x = |p: f64| px0 + ((hi - p) / span) * pw;
+    let map_y = |v: f64| main_y1 - ((v - ylo) / (yhi - ylo).max(1e-12)) * (main_y1 - main_y0);
+    let map_r = |v: f64| {
+        0.5 * (res_y0 + res_y1)
+            - (v / (rmax * 1.15).max(1e-6)).clamp(-1.0, 1.0) * 0.5 * (res_y1 - res_y0)
+    };
+
+    canvas.fill_rect(px0, main_y0, pw, main_y1 - main_y0, RgbaColor::WHITE);
+    canvas.fill_rect(
+        px0,
+        res_y0,
+        pw,
+        res_y1 - res_y0,
+        RgbaColor::rgb(0xFF, 0xFA, 0xFA),
+    );
+    canvas.push_clip_rect(px0, main_y0, pw, res_y1 - main_y0);
+    let obs_p: Vec<[f64; 2]> = pts
+        .iter()
+        .map(|&(p, o, _, _)| [map_x(p), map_y(o)])
+        .collect();
+    let fit_p: Vec<[f64; 2]> = pts
+        .iter()
+        .map(|&(p, _, f, _)| [map_x(p), map_y(f)])
+        .collect();
+    let res_p: Vec<[f64; 2]> = pts
+        .iter()
+        .map(|&(p, _, _, r)| [map_x(p), map_r(r)])
+        .collect();
+    canvas.draw_polyline(&obs_p, false, 0.75, INK_PRIMARY, None);
+    canvas.draw_polyline(&fit_p, false, 0.75, RgbaColor::rgb(0x02, 0x84, 0xC7), None);
+    canvas.draw_polyline(&res_p, false, 0.65, RgbaColor::rgb(0xDC, 0x26, 0x26), None);
+    canvas.pop_state();
+
+    canvas.stroke_rect(px0, main_y0, pw, main_y1 - main_y0, 0.5, BORDER_INK, None);
+    canvas.stroke_rect(px0, res_y0, pw, res_y1 - res_y0, 0.5, BORDER_INK, None);
+    let j_summary: Vec<String> = m
+        .data
+        .fit
+        .fitted_system
+        .couplings
+        .iter()
+        .map(|c| format!("{:+.2}", c.j_hz))
+        .collect();
+    let foot = if j_summary.is_empty() {
+        format!("{:.3}..{:.3} ppm", lo, hi)
+    } else {
+        format!("{:.3}..{:.3} ppm · J=[{}] Hz", lo, hi, j_summary.join(", "))
+    };
+    canvas.draw_text(
+        px0,
+        y + h - 2.5,
+        &truncate_to_width(&foot, pw, 6.2),
+        6.2,
+        false,
+        false,
+        INK_MUTED,
+    );
+}
+
+struct DossierTableFlow {
+    w: f64,
+    h: f64,
+    margin: f64,
+    bg: RgbaColor,
+    title: String,
+    pages: Vec<PdfPageContent>,
+    canvas: PdfCanvas,
+    cursor_y: f64,
+    page_num: usize,
+}
+
+impl DossierTableFlow {
+    fn new(w: f64, h: f64, margin: f64, bg: RgbaColor, title: &str) -> Self {
+        let mut canvas = PdfCanvas::new(w, h, bg);
+        let cursor_y = Self::draw_page_header(&mut canvas, w, margin, title, 1);
+        Self {
+            w,
+            h,
+            margin,
+            bg,
+            title: title.to_string(),
+            pages: Vec::new(),
+            canvas,
+            cursor_y,
+            page_num: 1,
+        }
+    }
+
+    fn draw_page_header(
+        canvas: &mut PdfCanvas,
+        w: f64,
+        margin: f64,
+        title: &str,
+        subpage: usize,
+    ) -> f64 {
+        let hdr = format!("{title} — Evidence, Signed-J & Audit Tables (Section {subpage})");
+        canvas.draw_text(
+            margin,
+            margin + 11.0,
+            &truncate_to_width(&hdr, w - 2.0 * margin, 11.5),
+            11.5,
+            true,
+            false,
+            INK_PRIMARY,
+        );
+        margin + 22.0
+    }
+
+    fn content_w(&self) -> f64 {
+        self.w - 2.0 * self.margin
+    }
+
+    fn ensure_space(&mut self, needed_h: f64) {
+        if self.cursor_y + needed_h > self.h - self.margin - 12.0 {
+            let old = std::mem::replace(&mut self.canvas, PdfCanvas::new(self.w, self.h, self.bg));
+            self.pages.push(old.finish());
+            self.page_num += 1;
+            self.cursor_y = Self::draw_page_header(
+                &mut self.canvas,
+                self.w,
+                self.margin,
+                &self.title,
+                self.page_num,
+            );
+        }
+    }
+
+    fn section_title(&mut self, heading: &str, accent: RgbaColor) {
+        self.ensure_space(28.0);
+        self.canvas
+            .fill_rect(self.margin, self.cursor_y, 3.5, 13.0, accent);
+        self.canvas.draw_text(
+            self.margin + 8.0,
+            self.cursor_y + 10.5,
+            heading,
+            9.5,
+            true,
+            false,
+            INK_PRIMARY,
+        );
+        self.cursor_y += 17.0;
+    }
+
+    fn draw_table_header(&mut self, cols: &[(&str, f64)]) {
+        self.ensure_space(16.0);
+        let cw = self.content_w();
+        self.canvas.fill_rect(
+            self.margin,
+            self.cursor_y,
+            cw,
+            14.0,
+            RgbaColor::rgb(0xF1, 0xF5, 0xF9),
+        );
+        self.canvas.draw_line(
+            [self.margin, self.cursor_y + 14.0],
+            [self.margin + cw, self.cursor_y + 14.0],
+            0.65,
+            BORDER_INK,
+            None,
+        );
+        let mut cx = self.margin + 4.0;
+        for &(hdr, col_w) in cols {
+            self.canvas.draw_text(
+                cx,
+                self.cursor_y + 10.0,
+                &truncate_to_width(hdr, col_w - 6.0, 7.0),
+                7.0,
+                true,
+                false,
+                INK_MUTED,
+            );
+            cx += col_w;
+        }
+        self.cursor_y += 15.0;
+    }
+
+    fn draw_table_row(
+        &mut self,
+        cols: &[(&str, f64)],
+        cells: &[(&str, RgbaColor, bool)],
+        repeat_hdr: Option<&[(&str, f64)]>,
+    ) {
+        if self.cursor_y + 14.0 > self.h - self.margin - 12.0 {
+            self.ensure_space(28.0);
+            if let Some(hdr) = repeat_hdr {
+                self.draw_table_header(hdr);
+            }
+        }
+        let cw = self.content_w();
+        let mut cx = self.margin + 4.0;
+        for (idx, &(_, col_w)) in cols.iter().enumerate() {
+            if let Some(&(txt, col, bold)) = cells.get(idx) {
+                let fit = truncate_to_width(txt, col_w - 6.0, 7.1);
+                self.canvas
+                    .draw_text(cx, self.cursor_y + 10.0, &fit, 7.1, bold, false, col);
+            }
+            cx += col_w;
+        }
+        self.canvas.draw_line(
+            [self.margin, self.cursor_y + 13.0],
+            [self.margin + cw, self.cursor_y + 13.0],
+            0.35,
+            GRID_LINE,
+            None,
+        );
+        self.cursor_y += 13.5;
+    }
+
+    fn finish(mut self) -> Vec<PdfPageContent> {
+        self.pages.push(self.canvas.finish());
+        self.pages
+    }
+}
+
+fn draw_dossier_tables_and_warnings(
+    tb: &mut DossierTableFlow,
+    input: &AssignmentDossierInput,
+    ctx: &ResolvedDossierContext,
+) {
+    let cw = tb.content_w();
+
+    // 1. Signed-J QM Multiplet Fits
+    tb.section_title(
+        "1. Signed-J Quantum-Mechanical Multiplet Fits",
+        RgbaColor::rgb(0x02, 0x84, 0xC7),
+    );
+    if ctx.multiplets.is_empty() {
+        tb.ensure_space(16.0);
+        tb.canvas.draw_text(
+            tb.margin + 8.0,
+            tb.cursor_y + 10.0,
+            "No QM multiplet fits supplied.",
+            7.8,
+            false,
+            true,
+            INK_MUTED,
+        );
+        tb.cursor_y += 18.0;
+    } else {
+        let cols = [
+            ("Multiplet", cw * 0.16),
+            ("Window (ppm)", cw * 0.11),
+            ("Spins (ppm)", cw * 0.20),
+            ("Signed J Couplings (Hz)", cw * 0.24),
+            ("R² / RMS", cw * 0.12),
+            ("Atoms", cw * 0.08),
+            ("Status", cw * 0.09),
+        ];
+        tb.draw_table_header(&cols);
+        for m in &ctx.multiplets {
+            let win_s = format!("{:.3}-{:.3}", m.data.lo_ppm, m.data.hi_ppm);
+            let spins_s = m
+                .data
+                .fit
+                .fitted_system
+                .spins
+                .iter()
+                .map(|s| format!("{}:{:.3}", s.label, s.shift_ppm))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let has_neg_j = m
+                .data
+                .fit
+                .fitted_system
+                .couplings
+                .iter()
+                .any(|c| c.j_hz < 0.0);
+            let j_s = if m.data.fit.fitted_system.couplings.is_empty() {
+                "-".to_string()
+            } else {
+                m.data
+                    .fit
+                    .fitted_system
+                    .couplings
+                    .iter()
+                    .enumerate()
+                    .map(|(k, c)| {
+                        let se = m
+                            .data
+                            .fit
+                            .param_std_errors
+                            .coupling_hz_se
+                            .get(k)
+                            .copied()
+                            .unwrap_or(0.0);
+                        format!("{:+.2}±{:.2}", c.j_hz, se)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let qual_s = format!(
+                "{:.4} / {:.1e}",
+                m.data.fit.r_squared, m.data.fit.rms_residual
+            );
+            let atom_s = if m.atom_indices.is_empty() {
+                "-".to_string()
+            } else {
+                m.atom_indices
+                    .iter()
+                    .map(|a| format!("#{}", a + 1))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let j_col = if has_neg_j {
+                RgbaColor::rgb(0xB9, 0x1C, 0x1C)
+            } else {
+                INK_PRIMARY
+            };
+            tb.draw_table_row(
+                &cols,
+                &[
+                    (&m.data.label, INK_PRIMARY, true),
+                    (&win_s, INK_MUTED, false),
+                    (&spins_s, INK_PRIMARY, false),
+                    (&j_s, j_col, has_neg_j),
+                    (&qual_s, INK_MUTED, false),
+                    (&atom_s, INK_PRIMARY, false),
+                    (m.badge.label(), m.badge.color_rgb(), true),
+                ],
+                Some(&cols),
+            );
+        }
+        tb.cursor_y += 6.0;
+    }
+
+    // 2. Evidence Links Table
+    tb.section_title(
+        "2. Cross-Spectrum Evidence Links",
+        RgbaColor::rgb(0x05, 0x96, 0x69),
+    );
+    if ctx.link_meta.is_empty() {
+        tb.ensure_space(16.0);
+        tb.canvas.draw_text(
+            tb.margin + 8.0,
+            tb.cursor_y + 10.0,
+            "No direct EvidenceGraph assignment links present.",
+            7.8,
+            false,
+            true,
+            INK_MUTED,
+        );
+        tb.cursor_y += 18.0;
+    } else {
+        let cols = [
+            ("Link ID", cw * 0.14),
+            ("Resonance", cw * 0.19),
+            ("Shift", cw * 0.08),
+            ("Target (Atoms)", cw * 0.21),
+            ("Status", cw * 0.12),
+            ("Conf", cw * 0.06),
+            ("Rationale", cw * 0.20),
+        ];
+        tb.draw_table_header(&cols);
+        for l in &ctx.link_meta {
+            let sh = l
+                .shift_ppm
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "-".to_string());
+            let tgt = if l.atom_indices.is_empty() {
+                l.target_label.clone()
+            } else {
+                format!(
+                    "{} ({})",
+                    l.target_label,
+                    l.atom_indices
+                        .iter()
+                        .map(|a| format!("#{}", a + 1))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            };
+            let conf = format!("{:.0}%", l.confidence * 100.0);
+            tb.draw_table_row(
+                &cols,
+                &[
+                    (&l.id, INK_MUTED, false),
+                    (&l.resonance_label, INK_PRIMARY, false),
+                    (&sh, INK_PRIMARY, false),
+                    (&tgt, INK_PRIMARY, true),
+                    (l.badge.label(), l.badge.color_rgb(), true),
+                    (&conf, INK_MUTED, false),
+                    (&l.rationale, INK_MUTED, false),
+                ],
+                Some(&cols),
+            );
+        }
+        tb.cursor_y += 6.0;
+    }
+
+    // 3. Swap-Set Alternatives Warning Section
+    tb.section_title(
+        "3. Ambiguous & Mutually Exclusive Swap-Set Alternatives",
+        RgbaColor::rgb(0x7C, 0x3A, 0xED),
+    );
+    if input.evidence.alternative_sets.is_empty() {
+        tb.ensure_space(16.0);
+        tb.canvas.draw_text(
+            tb.margin + 8.0,
+            tb.cursor_y + 10.0,
+            "No mutually exclusive swap-set alternatives active.",
+            7.8,
+            false,
+            true,
+            INK_MUTED,
+        );
+        tb.cursor_y += 18.0;
+    } else {
+        for alt in &input.evidence.alternative_sets {
+            let card_h = 18.0 + (alt.candidates.len() as f64) * 13.0 + 4.0;
+            tb.ensure_space(card_h + 6.0);
+            tb.canvas.fill_and_stroke_rect(
+                tb.margin,
+                tb.cursor_y,
+                cw,
+                card_h,
+                0.6,
+                RgbaColor::rgb(0xFA, 0xF5, 0xFF),
+                RgbaColor::rgb(0x7C, 0x3A, 0xED),
+            );
+            tb.canvas.draw_text(
+                tb.margin + 8.0,
+                tb.cursor_y + 11.5,
+                &truncate_to_width(
+                    &format!("[SWAP SET] {} ({})", alt.label, alt.id),
+                    cw - 16.0,
+                    8.0,
+                ),
+                8.0,
+                true,
+                false,
+                RgbaColor::rgb(0x5B, 0x21, 0xB6),
+            );
+            let mut cy = tb.cursor_y + 23.0;
+            for cand in &alt.candidates {
+                let ptxt: Vec<String> = cand
+                    .pairings
+                    .iter()
+                    .map(|p| format!("{}<->{}", p.resonance_id, p.target_id))
+                    .collect();
+                let prob = cand
+                    .posterior_prob
+                    .map(|p| format!(" p={:.1}%", p * 100.0))
+                    .unwrap_or_default();
+                let line = format!(
+                    "  * {}{}: {}  ({})",
+                    cand.candidate_id,
+                    prob,
+                    ptxt.join(", "),
+                    cand.note
+                );
+                tb.canvas.draw_text(
+                    tb.margin + 8.0,
+                    cy,
+                    &truncate_to_width(&line, cw - 16.0, 7.2),
+                    7.2,
+                    false,
+                    false,
+                    INK_PRIMARY,
+                );
+                cy += 13.0;
+            }
+            tb.cursor_y += card_h + 6.0;
+        }
+    }
+
+    // 4. Referencing Audit
+    tb.section_title(
+        "4. Chemical-Shift Referencing Audit",
+        RgbaColor::rgb(0x33, 0x41, 0x55),
+    );
+    if ctx.referencing.is_empty() {
+        tb.ensure_space(16.0);
+        tb.canvas.draw_text(
+            tb.margin + 8.0,
+            tb.cursor_y + 10.0,
+            "No chemical-shift referencing audit records provided.",
+            7.8,
+            false,
+            true,
+            RgbaColor::rgb(0xB4, 0x53, 0x09),
+        );
+        tb.cursor_y += 18.0;
+    } else {
+        let cols = [
+            ("Spectrum / Obs", cw * 0.24),
+            ("Nucleus", cw * 0.10),
+            ("Reference Compound", cw * 0.22),
+            ("F2 Offset", cw * 0.10),
+            ("F1 Offset", cw * 0.10),
+            ("Status", cw * 0.10),
+            ("Notes", cw * 0.14),
+        ];
+        tb.draw_table_header(&cols);
+        for rf in &ctx.referencing {
+            let f2 = format!("{:+.4}", rf.f2_offset_ppm);
+            let f1 = rf
+                .f1_offset_ppm
+                .map(|v| format!("{v:+.4}"))
+                .unwrap_or_else(|| "-".to_string());
+            let (st, st_col) = if rf.verified {
+                ("VERIFIED", RgbaColor::rgb(0x05, 0x96, 0x69))
+            } else {
+                ("UNVERIFIED", RgbaColor::rgb(0xD9, 0x77, 0x06))
+            };
+            tb.draw_table_row(
+                &cols,
+                &[
+                    (&rf.spectrum_label, INK_PRIMARY, true),
+                    (&rf.nucleus, INK_MUTED, false),
+                    (&rf.reference_compound, INK_PRIMARY, false),
+                    (&f2, INK_PRIMARY, false),
+                    (&f1, INK_MUTED, false),
+                    (st, st_col, true),
+                    (&rf.notes, INK_MUTED, false),
+                ],
+                Some(&cols),
+            );
+        }
+        tb.cursor_y += 6.0;
+    }
+
+    // 5. Unassigned Residual Warnings & Unassigned Observations
+    tb.section_title(
+        "5. Unassigned Residual Windows & Unassigned Observations",
+        RgbaColor::rgb(0xDC, 0x26, 0x26),
+    );
+    if input.unassigned_residuals.is_empty() && ctx.unassigned_obs_ids.is_empty() {
+        tb.ensure_space(16.0);
+        tb.canvas.draw_text(
+            tb.margin + 8.0,
+            tb.cursor_y + 10.0,
+            "Zero unassigned residual windows or unassigned EvidenceGraph observations.",
+            7.8,
+            false,
+            true,
+            RgbaColor::rgb(0x05, 0x96, 0x69),
+        );
+        tb.cursor_y += 16.0;
+    } else {
+        if !input.unassigned_residuals.is_empty() {
+            let cols = [
+                ("Window ID", cw * 0.14),
+                ("Experiment", cw * 0.16),
+                ("Range (ppm)", cw * 0.14),
+                ("RMS", cw * 0.10),
+                ("Max |Res|", cw * 0.10),
+                ("Class", cw * 0.14),
+                ("Notes", cw * 0.22),
+            ];
+            tb.draw_table_header(&cols);
+            for win in &input.unassigned_residuals {
+                let rng_s = format!("{:.3}-{:.3}", win.lo_ppm, win.hi_ppm);
+                let rms_s = format!("{:.2e}", win.rms_residual);
+                let max_s = format!("{:.2e}", win.max_abs_residual);
+                let cls_s = win.classification.as_deref().unwrap_or("unassigned");
+                tb.draw_table_row(
+                    &cols,
+                    &[
+                        (&win.id, RgbaColor::rgb(0xB4, 0x53, 0x09), true),
+                        (&win.experiment_label, INK_PRIMARY, false),
+                        (&rng_s, INK_PRIMARY, false),
+                        (&rms_s, INK_MUTED, false),
+                        (&max_s, RgbaColor::rgb(0xDC, 0x26, 0x26), true),
+                        (cls_s, RgbaColor::rgb(0xD9, 0x77, 0x06), true),
+                        (&win.notes, INK_MUTED, false),
+                    ],
+                    Some(&cols),
+                );
+            }
+        }
+        if !ctx.unassigned_obs_ids.is_empty() {
+            tb.ensure_space(18.0);
+            let msg = format!(
+                "Unassigned EvidenceGraph Observations: {}",
+                ctx.unassigned_obs_ids.join(", ")
+            );
+            tb.canvas.draw_text(
+                tb.margin + 4.0,
+                tb.cursor_y + 11.0,
+                &truncate_to_width(&msg, cw - 8.0, 7.5),
+                7.5,
+                true,
+                false,
+                RgbaColor::rgb(0xB4, 0x53, 0x09),
+            );
+            tb.cursor_y += 15.0;
+        }
+    }
 }
 
 // ============================================================================
