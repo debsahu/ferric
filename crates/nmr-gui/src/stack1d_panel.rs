@@ -45,12 +45,19 @@ use crate::interaction_grammar::{gain_after, SignalDirection};
 use crate::label_layout::{
     band_offsets_below, default_offsets_above, place_labels, LabelCandidate,
 };
+use crate::octet_canvas::{HoverTarget, OctetDrawPanel};
 use crate::undo_journal::{KeyedSnapshotStack, SpectrumKey};
 use crate::vnmrj_rail::{
     draw_folder_tab_themed, paint_rail_backdrop, paint_rail_slot, RailColorGroup, RAIL_SLOT_GAP_PX,
     RAIL_SLOT_SIZE, RAIL_WIDTH_PX,
 };
 use crate::workbench_mode::TYPE_CAPTION_PX;
+use nmr_core::evidence_graph::{
+    EvidenceGraph, ExperimentKind, MultipletFitSummary, SpectralAnchor,
+};
+use nmr_core::qm_multiplet::{
+    fit_qm_multiplet, QmCoupling, QmFitConfig, QmFitResult, QmLineshapeConfig, QmSpin, QmSpinSystem,
+};
 
 /// Primary interactive tool mode on the 1D NMR canvas and left vertical tool rail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -70,10 +77,12 @@ pub enum ToolMode1d {
     Multiplet,
     /// Draggable SNR threshold bar + click-to-add/remove peak picking (`K`).
     PeakPick,
+    /// 1D horizontal ppm window / 2D box context lasso (`L`).
+    RegionLasso,
 }
 
 impl ToolMode1d {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Zoom,
         Self::Pan,
         Self::Phase,
@@ -81,6 +90,7 @@ impl ToolMode1d {
         Self::IntegrateRoi,
         Self::Multiplet,
         Self::PeakPick,
+        Self::RegionLasso,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -92,6 +102,7 @@ impl ToolMode1d {
             Self::IntegrateRoi => "Integrate (pi)",
             Self::Multiplet => "Multiplet (mp)",
             Self::PeakPick => "Peaks (kr)",
+            Self::RegionLasso => "Lasso (rl)",
         }
     }
 
@@ -104,6 +115,7 @@ impl ToolMode1d {
             Self::IntegrateRoi => "pi",
             Self::Multiplet => "mp",
             Self::PeakPick => "kr",
+            Self::RegionLasso => "rl",
         }
     }
 
@@ -116,6 +128,7 @@ impl ToolMode1d {
             Self::IntegrateRoi => Icon1d::Integrate,
             Self::Multiplet => Icon1d::Multiplet,
             Self::PeakPick => Icon1d::PeakPick,
+            Self::RegionLasso => Icon1d::RegionLasso,
         }
     }
 
@@ -123,7 +136,7 @@ impl ToolMode1d {
     pub const fn color_group(self) -> RailColorGroup {
         match self {
             Self::Zoom | Self::Pan => RailColorGroup::Navigation,
-            Self::Reference => RailColorGroup::MeasureReference,
+            Self::Reference | Self::RegionLasso => RailColorGroup::MeasureReference,
             Self::PeakPick | Self::IntegrateRoi | Self::Multiplet => RailColorGroup::PickQuantify,
             Self::Phase => RailColorGroup::ProcessingScale,
         }
@@ -152,11 +165,14 @@ impl ToolMode1d {
             Self::PeakPick => {
                 "Peak Pick & Threshold [K]: Drag the horizontal SNR threshold line, click spectrum to add a manual peak, or click x on a peak flag to remove"
             }
+            Self::RegionLasso => {
+                "Region Lasso [L]: Drag a 1D ppm window (or 2D HSQC box) to capture peaks, multiplets, residuals, and EvidenceGraph context"
+            }
         }
     }
 }
 
-/// Active analytical tab in the 5-tab 1D workstation bottom table.
+/// Active analytical tab in the 1D workstation / unified 3-zone bottom drawer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum InspectorTab1d {
     #[default]
@@ -165,6 +181,299 @@ pub enum InspectorTab1d {
     Integrals,
     PhaseBaseline,
     MultiTraceStack,
+    Signals,
+    Assignments,
+    Residuals,
+    Simulation,
+}
+
+impl InspectorTab1d {
+    /// Coordinated 6-tab small-molecule QM workbench drawer (`Spec 24 T30.3 Zone 3`).
+    pub const SMALL_MOL_TABS: [Self; 6] = [
+        Self::Signals,
+        Self::Peaks,
+        Self::Integrals,
+        Self::Assignments,
+        Self::Residuals,
+        Self::Simulation,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Peaks => "Peaks",
+            Self::Multiplets => "Multiplets",
+            Self::Integrals => "Integrals",
+            Self::PhaseBaseline => "Processing",
+            Self::MultiTraceStack => "Stack",
+            Self::Signals => "Signals",
+            Self::Assignments => "Assignments",
+            Self::Residuals => "Residuals",
+            Self::Simulation => "Simulation",
+        }
+    }
+}
+
+/// Summary of a picked 1D or 2D peak inside a UI region lasso (`Spec 24 T30.6`).
+/// Original workbench UI projection built over `nmr_core::evidence_graph`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiRegionPeakSummary {
+    pub ppm: f64,
+    pub f1_ppm: Option<f64>,
+    pub intensity: f64,
+    pub snr: Option<f64>,
+    pub fwhm_hz: Option<f64>,
+    pub label: String,
+}
+
+/// Summary of a fitted multiplet inside a UI region lasso (`Spec 24 T30.6`).
+/// Original workbench UI projection carrying signed couplings from `nmr_core::qm_multiplet`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiRegionMultipletSummary {
+    pub label: String,
+    pub center_ppm: f64,
+    pub multiplicity: String,
+    pub couplings_hz: Vec<f64>,
+    pub fwhm_hz: Option<f64>,
+    pub rms_residual: Option<f64>,
+    pub r_squared: Option<f64>,
+    pub integral: Option<f64>,
+}
+
+/// Interactive 1D horizontal ppm-window or 2D box selection exported to clipboard / MCP (`T30.6`).
+/// Mirrors `mcp_bridge::ActiveRegionSelection` field-for-field for zero-copy adapter wiring.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiRegionSelection {
+    pub experiment: ExperimentKind,
+    pub experiment_label: String,
+    pub lo_ppm: f64,
+    pub hi_ppm: f64,
+    pub f1_lo_ppm: Option<f64>,
+    pub f1_hi_ppm: Option<f64>,
+    pub point_count: usize,
+    pub rms_residual: Option<f64>,
+    pub max_abs_residual: Option<f64>,
+    pub nearby_peaks: Vec<UiRegionPeakSummary>,
+    pub fitted_multiplets: Vec<UiRegionMultipletSummary>,
+    pub linked_observation_ids: Vec<String>,
+    pub linked_resonance_ids: Vec<String>,
+    pub linked_target_ids: Vec<String>,
+    pub linked_alternative_set_ids: Vec<String>,
+    pub summary_markdown: Option<String>,
+}
+
+impl UiRegionSelection {
+    /// Format a structured markdown context digest suitable for clipboard copy (`ctx.copy_text`)
+    /// or MCP region inspection.
+    pub fn build_context_markdown(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "## NMR Region Selection ({})", self.experiment_label);
+        if let (Some(f1_lo), Some(f1_hi)) = (self.f1_lo_ppm, self.f1_hi_ppm) {
+            let _ = writeln!(
+                out,
+                "- Window: F2 `{:.4}..{:.4} ppm`, F1 `{:.2}..{:.2} ppm` ({} pts)",
+                self.lo_ppm, self.hi_ppm, f1_lo, f1_hi, self.point_count
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "- Window: F2 `{:.4}..{:.4} ppm` ({} pts)",
+                self.lo_ppm, self.hi_ppm, self.point_count
+            );
+        }
+        if let Some(rms) = self.rms_residual {
+            let max_r = self.max_abs_residual.unwrap_or(rms);
+            let _ = writeln!(
+                out,
+                "- Fit Residual: RMS `{:.4e}`, max |res| `{:.4e}`",
+                rms, max_r
+            );
+        }
+        if !self.nearby_peaks.is_empty() {
+            let _ = writeln!(out, "- Nearby Peaks ({}):", self.nearby_peaks.len());
+            for pk in &self.nearby_peaks {
+                if let Some(f1) = pk.f1_ppm {
+                    let _ = writeln!(
+                        out,
+                        "  - `{:.4}` / `{:.2}` ppm (I={:.3}) {}",
+                        pk.ppm, f1, pk.intensity, pk.label
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  - `{:.4} ppm` (I={:.3}) {}",
+                        pk.ppm, pk.intensity, pk.label
+                    );
+                }
+            }
+        }
+        if !self.fitted_multiplets.is_empty() {
+            let _ = writeln!(
+                out,
+                "- Fitted Multiplets ({}):",
+                self.fitted_multiplets.len()
+            );
+            for m in &self.fitted_multiplets {
+                let js: Vec<String> = m
+                    .couplings_hz
+                    .iter()
+                    .map(|j| format!("{j:+.2} Hz"))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "  - {} @ `{:.4} ppm` ({}) J=[{}] RMS={}",
+                    m.label,
+                    m.center_ppm,
+                    m.multiplicity,
+                    js.join(", "),
+                    m.rms_residual
+                        .map(|v| format!("{v:.4e}"))
+                        .unwrap_or_else(|| "-".to_string())
+                );
+            }
+        }
+        if !self.linked_target_ids.is_empty() || !self.linked_observation_ids.is_empty() {
+            let _ = writeln!(
+                out,
+                "- Evidence Graph: obs={:?}, res={:?}, targets={:?}, alts={:?}",
+                self.linked_observation_ids,
+                self.linked_resonance_ids,
+                self.linked_target_ids,
+                self.linked_alternative_set_ids
+            );
+        }
+        out
+    }
+
+    /// Serialize to a deterministic `serde_json::Value` mirroring `ActiveRegionSelection`.
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "experiment": format!("{:?}", self.experiment),
+            "experiment_label": self.experiment_label,
+            "lo_ppm": self.lo_ppm,
+            "hi_ppm": self.hi_ppm,
+            "f1_lo_ppm": self.f1_lo_ppm,
+            "f1_hi_ppm": self.f1_hi_ppm,
+            "point_count": self.point_count,
+            "rms_residual": self.rms_residual,
+            "max_abs_residual": self.max_abs_residual,
+            "nearby_peaks": self.nearby_peaks.iter().map(|p| serde_json::json!({
+                "ppm": p.ppm,
+                "f1_ppm": p.f1_ppm,
+                "intensity": p.intensity,
+                "snr": p.snr,
+                "fwhm_hz": p.fwhm_hz,
+                "label": p.label,
+            })).collect::<Vec<_>>(),
+            "fitted_multiplets": self.fitted_multiplets.iter().map(|m| serde_json::json!({
+                "label": m.label,
+                "center_ppm": m.center_ppm,
+                "multiplicity": m.multiplicity,
+                "couplings_hz": m.couplings_hz,
+                "fwhm_hz": m.fwhm_hz,
+                "rms_residual": m.rms_residual,
+                "r_squared": m.r_squared,
+                "integral": m.integral,
+            })).collect::<Vec<_>>(),
+            "linked_observation_ids": self.linked_observation_ids,
+            "linked_resonance_ids": self.linked_resonance_ids,
+            "linked_target_ids": self.linked_target_ids,
+            "linked_alternative_set_ids": self.linked_alternative_set_ids,
+            "summary_markdown": self.summary_markdown,
+        })
+    }
+}
+
+/// Fitted small-molecule signal card record linking 1D QM multiplet parameters, residual
+/// diagnostics, and structure atom / EvidenceGraph targets (`Spec 24 T30.3`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FittedSignalRecord {
+    pub signal_id: String,
+    pub multiplet_idx: Option<usize>,
+    pub observation_id: Option<String>,
+    pub target_id: Option<String>,
+    pub atom_indices: Vec<usize>,
+    pub atom_label: String,
+    pub center_ppm: f64,
+    pub lo_ppm: f64,
+    pub hi_ppm: f64,
+    pub multiplicity: String,
+    /// Explicitly signed scalar couplings (Hz), e.g. `-12.4 Hz` geminal `2J` and `+7.1 Hz` `3J`.
+    pub signed_couplings_hz: Vec<f64>,
+    pub line_centers_ppm: Vec<f64>,
+    pub line_amplitudes: Vec<f64>,
+    pub fwhm_hz: f64,
+    pub rms_residual: f64,
+    pub r_squared: f64,
+    pub integral: f64,
+    pub qm_refined: bool,
+    pub window_ppm: Vec<f64>,
+    pub window_fitted: Vec<f64>,
+    pub residual_sparkline: Vec<f64>,
+}
+
+/// Per-window residual diagnostic summary for the Zone 3 Residuals tab (`Spec 24 T30.3`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResidualWindowSummary {
+    pub label: String,
+    pub lo_ppm: f64,
+    pub hi_ppm: f64,
+    pub rms_residual: f64,
+    pub max_abs_residual: f64,
+    pub r_squared: f64,
+    pub sparkline: Vec<f64>,
+    pub unassigned_lines: usize,
+}
+
+/// Synchronized 2D cross-peak record (`1H-13C` HSQC / HMBC) linked to 2D atoms and 1D signals.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CrossPeak2dLink {
+    pub id: String,
+    pub experiment: ExperimentKind,
+    pub f2_ppm: f64,
+    pub f1_ppm: f64,
+    pub intensity: f64,
+    pub atom_indices: Vec<usize>,
+    pub observation_id: Option<String>,
+    pub target_id: Option<String>,
+    pub label: String,
+}
+
+/// Parse total hydrogen count from a Hill molecular formula string (e.g. `"C9H8O4"` -> `Some(8)`).
+pub fn parse_formula_proton_count(formula: &str) -> Option<usize> {
+    let trimmed = formula.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut total_h = 0usize;
+    let mut saw_element = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_uppercase() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_lowercase() {
+                i += 1;
+            }
+            let sym = &trimmed[start..i];
+            saw_element = true;
+            let count_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let cnt: usize = if i > count_start {
+                trimmed[count_start..i].parse().unwrap_or(1)
+            } else {
+                1
+            };
+            if sym == "H" {
+                total_h = total_h.saturating_add(cnt);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    saw_element.then_some(total_h)
 }
 
 /// Floating popover state opened beside a clicked peak in [`ToolMode1d::Reference`].
@@ -192,6 +501,7 @@ pub enum Icon1d {
     WaterSuppress,
     DeletePeak,
     ThemeToggle,
+    RegionLasso,
 }
 
 /// Draw a crisp `15x15` geometric vector icon inside `rect` with `egui::Painter`.
@@ -420,6 +730,24 @@ pub fn paint_1d_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon1d, co
                 r * 0.34,
                 col,
             ));
+        }
+        Icon1d::RegionLasso => {
+            // Dashed-corner marquee box representing 1D/2D region context selection
+            let b = r * 0.78;
+            let seg = r * 0.44;
+            for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = egui::pos2(c.x + sx * b, c.y + sy * b);
+                painter.line_segment([corner, egui::pos2(corner.x - sx * seg, corner.y)], sw);
+                painter.line_segment([corner, egui::pos2(corner.x, corner.y - sy * seg)], sw);
+            }
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - r * 0.34, c.y),
+                    egui::pos2(c.x + r * 0.34, c.y),
+                ],
+                sw_thin,
+            );
+            painter.add(egui::Shape::circle_filled(c, 1.6, col));
         }
     }
 }
@@ -3075,6 +3403,64 @@ pub struct Stack1dState {
     pub last_rail_rect: Option<egui::Rect>,
     /// Per-mode icon slot rectangles on the 1D left VnmrJ vertical rail from the most recent frame.
     pub last_tool_rail_rects: Vec<(ToolMode1d, egui::Rect)>,
+
+    // ---- Spec 24 T30.3 / T30.6: Unified 3-Zone Small-Molecule QM & Region Lasso State ----
+    /// Show the measured 1D spectrum polyline on Zone 1 canvas (`true` by default).
+    pub show_measured_trace: bool,
+    /// Show the QM / multiplet fitted model trace overlay (`true` by default when populated).
+    pub show_fitted_trace: bool,
+    /// Show the aligned `fitted - observed` difference residual curve (`true` by default when populated).
+    pub show_residual_trace: bool,
+    /// Descending ppm axis matching `fitted_trace_intensities` & `residual_trace_intensities`.
+    pub fitted_trace_ppm: Vec<f64>,
+    /// Model / QM fitted trace samples aligned to `fitted_trace_ppm`.
+    pub fitted_trace_intensities: Vec<f64>,
+    /// Signed difference residual `fitted[i] - observed[i]` aligned to `fitted_trace_ppm`.
+    pub residual_trace_intensities: Vec<f64>,
+    /// Global RMS residual across fitted windows (`None` when no fit trace active).
+    pub global_fit_rms_residual: Option<f64>,
+    /// Global coefficient of determination $R^2$ for the fitted overlay.
+    pub global_fit_r_squared: Option<f64>,
+    /// Enable the unified 3-zone small-molecule inspector & 6-tab drawer view.
+    pub small_mol_3zone_mode: bool,
+    /// Show/hide the Zone 2 right inspector inside unified 3-zone mode.
+    pub show_right_small_mol_inspector: bool,
+    /// Fitted signal records displayed in Zone 2 detail card and Zone 3 Signals tab.
+    pub fitted_signals: Vec<FittedSignalRecord>,
+    /// Active signal selected across Zone 1, Zone 2, and Zone 3.
+    pub selected_signal_idx: Option<usize>,
+    /// Per-window residual diagnostic rows for the Zone 3 Residuals tab.
+    pub residual_windows: Vec<ResidualWindowSummary>,
+    /// Linked assignment evidence graph (observations <-> resonances <-> molecular targets).
+    pub evidence_graph: Option<EvidenceGraph>,
+    /// Synchronized 2D cross-peaks (HSQC / HMBC) linked to atoms and 1D signals.
+    pub cross_peaks_2d: Vec<CrossPeak2dLink>,
+    /// Heavy atom indices currently highlighted across 2D structure, 1D peaks, and 2D cross-peaks.
+    pub highlighted_atom_indices: Vec<usize>,
+    /// Currently hovered 2D cross-peak index in `cross_peaks_2d`.
+    pub hovered_cross_peak_idx: Option<usize>,
+    /// Currently selected 2D cross-peak index in `cross_peaks_2d`.
+    pub selected_cross_peak_idx: Option<usize>,
+    /// Expected proton count derived from the sketched molecule's formula.
+    pub expected_formula_protons: Option<usize>,
+    /// Last `OctetDrawPanel::prediction_revision` synchronized into this workbench state.
+    pub last_synced_octet_revision: u64,
+    /// Probe signed coupling flips ($J_k \to -J_k$) during 1-click QM Refine.
+    pub qm_custom_try_sign_flips: bool,
+    /// Allow Lorentzian/Gaussian mixing parameter fit during 1-click QM Refine.
+    pub qm_custom_fit_gaussian: bool,
+    /// Active 1D horizontal lasso drag anchor in ppm.
+    pub active_lasso_drag_start_ppm: Option<f64>,
+    /// Active 1D horizontal lasso live pointer position in ppm.
+    pub active_lasso_drag_current_ppm: Option<f64>,
+    /// Active 2D box lasso anchor `[f2_ppm, f1_ppm]` inside Zone 2 HSQC mini-canvas.
+    pub active_2d_lasso_drag_start: Option<[f64; 2]>,
+    /// Active 2D box lasso live cursor `[f2_ppm, f1_ppm]`.
+    pub active_2d_lasso_drag_current: Option<[f64; 2]>,
+    /// Latest committed 1D or 2D region selection (`T30.6`).
+    pub active_region_selection: Option<UiRegionSelection>,
+    /// Last markdown context copied by 1-click "Copy Selection Context".
+    pub last_copied_selection_context: Option<String>,
 }
 
 impl std::fmt::Debug for Stack1dState {
@@ -3086,6 +3472,10 @@ impl std::fmt::Debug for Stack1dState {
             .field("view_ppm_max", &self.view_ppm_max)
             .field("n_rois", &self.roi_regions.len())
             .field("n_peaks", &self.picked_peaks.len())
+            .field(
+                "has_region_selection",
+                &self.active_region_selection.is_some(),
+            )
             .finish()
     }
 }
@@ -3214,6 +3604,34 @@ impl Default for Stack1dState {
             last_copied_acs_report: None,
             last_rail_rect: None,
             last_tool_rail_rects: Vec::new(),
+            show_measured_trace: true,
+            show_fitted_trace: true,
+            show_residual_trace: true,
+            fitted_trace_ppm: Vec::new(),
+            fitted_trace_intensities: Vec::new(),
+            residual_trace_intensities: Vec::new(),
+            global_fit_rms_residual: None,
+            global_fit_r_squared: None,
+            small_mol_3zone_mode: false,
+            show_right_small_mol_inspector: true,
+            fitted_signals: Vec::new(),
+            selected_signal_idx: None,
+            residual_windows: Vec::new(),
+            evidence_graph: None,
+            cross_peaks_2d: Vec::new(),
+            highlighted_atom_indices: Vec::new(),
+            hovered_cross_peak_idx: None,
+            selected_cross_peak_idx: None,
+            expected_formula_protons: None,
+            last_synced_octet_revision: 0,
+            qm_custom_try_sign_flips: true,
+            qm_custom_fit_gaussian: true,
+            active_lasso_drag_start_ppm: None,
+            active_lasso_drag_current_ppm: None,
+            active_2d_lasso_drag_start: None,
+            active_2d_lasso_drag_current: None,
+            active_region_selection: None,
+            last_copied_selection_context: None,
         }
     }
 }
@@ -3551,6 +3969,10 @@ impl Stack1dState {
         if mode != ToolMode1d::Reference {
             self.active_ref_popover = None;
         }
+        if mode != ToolMode1d::RegionLasso {
+            self.active_lasso_drag_start_ppm = None;
+            self.active_lasso_drag_current_ppm = None;
+        }
         if mode == ToolMode1d::Phase {
             self.phase_pivot_mode = PivotMode1d::AtPpm;
             // Default pivot to tallest picked peak when entering Phase mode if current pivot is out of bounds
@@ -3577,7 +3999,7 @@ impl Stack1dState {
         }
     }
 
-    /// Dispatch a single-letter 1D tool key (`h`/`p`/`r`/`i`/`m`/`k`, case-insensitive) from
+    /// Dispatch a single-letter 1D tool key (`h`/`p`/`r`/`i`/`m`/`k`/`l`, case-insensitive) from
     /// `ChordDispatcher` when no two-letter chord is pending (`UI-C1`). Returns `false` if no
     /// traces are loaded or `key` does not map to a 1D tool.
     pub fn apply_single_key_tool(&mut self, key: char) -> bool {
@@ -3591,6 +4013,7 @@ impl Stack1dState {
             'i' => ToolMode1d::IntegrateRoi,
             'm' => ToolMode1d::Multiplet,
             'k' => ToolMode1d::PeakPick,
+            'l' => ToolMode1d::RegionLasso,
             _ => return false,
         };
         self.select_tool_mode(mode);
@@ -5121,6 +5544,1011 @@ impl Stack1dState {
             .find_map(|&(m, r)| (m == mode).then_some(r))
     }
 
+    // ========================================================================
+    // Spec 24 T30.3 / T30.6: Region Lasso, EvidenceGraph, Bidirectional Links & QM Refine
+    // ========================================================================
+
+    /// Clean accessor exposing the latest committed region lasso (`Spec 24 T30.6`).
+    pub fn active_region_selection(&self) -> Option<&UiRegionSelection> {
+        self.active_region_selection.as_ref()
+    }
+
+    /// Install an explicit [`UiRegionSelection`] snapshot on the workbench state.
+    pub fn set_region_selection(&mut self, mut sel: UiRegionSelection) {
+        if sel.summary_markdown.is_none() {
+            sel.summary_markdown = Some(sel.build_context_markdown());
+        }
+        self.active_region_selection = Some(sel);
+    }
+
+    /// Clear any active 1D / 2D region lasso selection.
+    pub fn clear_region_selection(&mut self) {
+        self.active_region_selection = None;
+        self.active_lasso_drag_start_ppm = None;
+        self.active_lasso_drag_current_ppm = None;
+        self.active_2d_lasso_drag_start = None;
+        self.active_2d_lasso_drag_current = None;
+    }
+
+    /// Clean accessor exposing the active [`EvidenceGraph`] for coordinator / MCP inspection.
+    pub fn active_evidence_graph(&self) -> Option<&EvidenceGraph> {
+        self.evidence_graph.as_ref()
+    }
+
+    /// Replace the active [`EvidenceGraph`] and refresh residual / cross-link diagnostics.
+    pub fn set_evidence_graph(&mut self, graph: EvidenceGraph) {
+        self.evidence_graph = Some(graph);
+        self.rebuild_residual_windows();
+    }
+
+    /// Copy and cache the active region selection's markdown summary (`T30.6`).
+    pub fn copy_selection_context_markdown(&mut self) -> Option<String> {
+        let md = self.active_region_selection.as_ref().map(|sel| {
+            sel.summary_markdown
+                .clone()
+                .unwrap_or_else(|| sel.build_context_markdown())
+        })?;
+        self.last_copied_selection_context = Some(md.clone());
+        self.status_message = "Copied region selection context to clipboard.".to_string();
+        Some(md)
+    }
+
+    /// Select a 1D horizontal ppm window `[ppm_a, ppm_b]`, computing residual stats, nearby peaks,
+    /// fitted multiplets, and linked [`EvidenceGraph`] IDs (`T30.6`).
+    pub fn select_region_window(&mut self, ppm_a: f64, ppm_b: f64) -> &UiRegionSelection {
+        self.select_region_window_internal(ppm_a, ppm_b, None, None, None)
+    }
+
+    /// Select a 2D HSQC/HMBC rectangular box `[f2_a, f2_b] x [f1_a, f1_b]` (`T30.6`).
+    pub fn select_region_window_2d(
+        &mut self,
+        f2_a: f64,
+        f2_b: f64,
+        f1_a: f64,
+        f1_b: f64,
+        experiment: Option<ExperimentKind>,
+    ) -> &UiRegionSelection {
+        self.select_region_window_internal(f2_a, f2_b, Some(f1_a), Some(f1_b), experiment)
+    }
+
+    fn select_region_window_internal(
+        &mut self,
+        ppm_a: f64,
+        ppm_b: f64,
+        f1_a: Option<f64>,
+        f1_b: Option<f64>,
+        exp_override: Option<ExperimentKind>,
+    ) -> &UiRegionSelection {
+        let (lo_raw, hi_raw) = (ppm_a.min(ppm_b), ppm_a.max(ppm_b));
+        let (lo_ppm, hi_ppm) = if (hi_raw - lo_raw).abs() < 1e-4 {
+            (lo_raw - 0.05, hi_raw + 0.05)
+        } else {
+            (lo_raw, hi_raw)
+        };
+        let (f1_lo_ppm, f1_hi_ppm) = match (f1_a, f1_b) {
+            (Some(a), Some(b)) => {
+                let (l, h) = (a.min(b), a.max(b));
+                if (h - l).abs() < 0.05 {
+                    (Some(l - 1.0), Some(h + 1.0))
+                } else {
+                    (Some(l), Some(h))
+                }
+            }
+            _ => (None, None),
+        };
+
+        let is_c13 = matches!(self.active_nucleus(), Nucleus1D::C13);
+        let experiment = exp_override.unwrap_or(if f1_lo_ppm.is_some() {
+            ExperimentKind::Hsqc
+        } else if is_c13 {
+            ExperimentKind::C13
+        } else {
+            ExperimentKind::H1
+        });
+        let ref_idx = self.safe_ref_trace_idx();
+        let experiment_label = self
+            .traces
+            .get(ref_idx)
+            .map(|t| t.label.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{:?}", experiment));
+
+        let mut point_count = 0usize;
+        if let Some(tr) = self.traces.get(ref_idx) {
+            for idx in 0..tr.len() {
+                let p = tr.effective_ppm(idx);
+                if p >= lo_ppm && p <= hi_ppm {
+                    point_count += 1;
+                }
+            }
+        }
+        let mut res_sq_sum = 0.0_f64;
+        let mut res_n = 0usize;
+        let mut max_abs_res = 0.0_f64;
+        for (&p, &r) in self
+            .fitted_trace_ppm
+            .iter()
+            .zip(self.residual_trace_intensities.iter())
+        {
+            if p >= lo_ppm && p <= hi_ppm && r.is_finite() {
+                res_sq_sum += r * r;
+                max_abs_res = max_abs_res.max(r.abs());
+                res_n += 1;
+            }
+        }
+        if point_count == 0 {
+            point_count = res_n;
+        }
+        let (rms_residual, max_abs_residual) = if res_n > 0 {
+            (
+                Some((res_sq_sum / (res_n as f64)).sqrt()),
+                Some(max_abs_res),
+            )
+        } else {
+            (None, None)
+        };
+
+        let mut nearby_peaks: Vec<UiRegionPeakSummary> = self
+            .picked_peaks
+            .iter()
+            .filter(|pk| pk.ppm >= lo_ppm - 0.03 && pk.ppm <= hi_ppm + 0.03)
+            .map(|pk| UiRegionPeakSummary {
+                ppm: pk.ppm,
+                f1_ppm: None,
+                intensity: pk.height,
+                snr: Some(pk.snr),
+                fwhm_hz: Some(pk.fwhm_hz),
+                label: pk.note.clone(),
+            })
+            .collect();
+        for cp in &self.cross_peaks_2d {
+            let in_f2 = cp.f2_ppm >= lo_ppm - 0.04 && cp.f2_ppm <= hi_ppm + 0.04;
+            let in_f1 = match (f1_lo_ppm, f1_hi_ppm) {
+                (Some(f1_lo), Some(f1_hi)) => cp.f1_ppm >= f1_lo - 1.5 && cp.f1_ppm <= f1_hi + 1.5,
+                _ => true,
+            };
+            if in_f2 && in_f1 && (f1_lo_ppm.is_some() || nearby_peaks.is_empty()) {
+                nearby_peaks.push(UiRegionPeakSummary {
+                    ppm: cp.f2_ppm,
+                    f1_ppm: Some(cp.f1_ppm),
+                    intensity: cp.intensity,
+                    snr: None,
+                    fwhm_hz: None,
+                    label: cp.label.clone(),
+                });
+            }
+        }
+
+        let mut fitted_multiplets: Vec<UiRegionMultipletSummary> = Vec::new();
+        for sig in &self.fitted_signals {
+            if sig.hi_ppm >= lo_ppm - 0.05 && sig.lo_ppm <= hi_ppm + 0.05 {
+                fitted_multiplets.push(UiRegionMultipletSummary {
+                    label: sig.atom_label.clone(),
+                    center_ppm: sig.center_ppm,
+                    multiplicity: sig.multiplicity.clone(),
+                    couplings_hz: sig.signed_couplings_hz.clone(),
+                    fwhm_hz: Some(sig.fwhm_hz),
+                    rms_residual: Some(sig.rms_residual),
+                    r_squared: Some(sig.r_squared),
+                    integral: Some(sig.integral),
+                });
+            }
+        }
+        if fitted_multiplets.is_empty() {
+            for (mi, m) in self.detected_multiplets.iter().enumerate() {
+                let m_lo = m.range_ppm.0.min(m.range_ppm.1);
+                let m_hi = m.range_ppm.0.max(m.range_ppm.1);
+                if m_hi >= lo_ppm - 0.05 && m_lo <= hi_ppm + 0.05 {
+                    fitted_multiplets.push(UiRegionMultipletSummary {
+                        label: multiplet_letter_id(mi),
+                        center_ppm: m.center_ppm,
+                        multiplicity: m.label.clone(),
+                        couplings_hz: m.j_values_hz(),
+                        fwhm_hz: m.peaks.first().and_then(|p| p.fwhm_hz).filter(|&w| w > 0.0),
+                        rms_residual: None,
+                        r_squared: None,
+                        integral: self.detected_multiplet_integrals.get(mi).copied(),
+                    });
+                }
+            }
+        }
+
+        let mut obs_ids = Vec::new();
+        let mut res_ids = Vec::new();
+        let mut tgt_ids = Vec::new();
+        let mut alt_ids = Vec::new();
+        if let Some(ref g) = self.evidence_graph {
+            for obs in &g.observations {
+                let matches_obs = match &obs.anchor {
+                    SpectralAnchor::Point1D {
+                        ppm,
+                        lo_ppm: o_lo,
+                        hi_ppm: o_hi,
+                    } => {
+                        (*ppm >= lo_ppm - 0.05 && *ppm <= hi_ppm + 0.05)
+                            || (*o_hi >= lo_ppm && *o_lo <= hi_ppm)
+                    }
+                    SpectralAnchor::Region1D {
+                        lo_ppm: o_lo,
+                        hi_ppm: o_hi,
+                    } => *o_hi >= lo_ppm && *o_lo <= hi_ppm,
+                    SpectralAnchor::CrossPeak2D {
+                        f2_ppm,
+                        f1_ppm,
+                        f2_tol_ppm,
+                        f1_tol_ppm,
+                    } => {
+                        let f2_hit =
+                            *f2_ppm + *f2_tol_ppm >= lo_ppm && *f2_ppm - *f2_tol_ppm <= hi_ppm;
+                        let f1_hit = match (f1_lo_ppm, f1_hi_ppm) {
+                            (Some(fl), Some(fh)) => {
+                                *f1_ppm + *f1_tol_ppm >= fl && *f1_ppm - *f1_tol_ppm <= fh
+                            }
+                            _ => true,
+                        };
+                        f2_hit && f1_hit
+                    }
+                };
+                if matches_obs {
+                    obs_ids.push(obs.id.clone());
+                    for rid in &obs.assigned_resonance_ids {
+                        if !res_ids.contains(rid) {
+                            res_ids.push(rid.clone());
+                        }
+                    }
+                    for r in &g.resonances {
+                        if r.observation_ids.contains(&obs.id) && !res_ids.contains(&r.id) {
+                            res_ids.push(r.id.clone());
+                        }
+                    }
+                    for (tgt, _) in g.targets_for_observation(&obs.id) {
+                        if !tgt_ids.contains(&tgt.id) {
+                            tgt_ids.push(tgt.id.clone());
+                        }
+                    }
+                }
+            }
+            for alt in &g.alternative_sets {
+                let hits = alt.candidates.iter().any(|c| {
+                    c.pairings.iter().any(|p| {
+                        res_ids.contains(&p.resonance_id) || tgt_ids.contains(&p.target_id)
+                    })
+                });
+                if hits && !alt_ids.contains(&alt.id) {
+                    alt_ids.push(alt.id.clone());
+                }
+            }
+        }
+
+        let mut sel = UiRegionSelection {
+            experiment,
+            experiment_label,
+            lo_ppm,
+            hi_ppm,
+            f1_lo_ppm,
+            f1_hi_ppm,
+            point_count,
+            rms_residual,
+            max_abs_residual,
+            nearby_peaks,
+            fitted_multiplets,
+            linked_observation_ids: obs_ids,
+            linked_resonance_ids: res_ids,
+            linked_target_ids: tgt_ids,
+            linked_alternative_set_ids: alt_ids,
+            summary_markdown: None,
+        };
+        sel.summary_markdown = Some(sel.build_context_markdown());
+        self.status_message = if let (Some(fl), Some(fh)) = (sel.f1_lo_ppm, sel.f1_hi_ppm) {
+            format!(
+                "Lassoed 2D box F2 {:.3}..{:.3} / F1 {:.1}..{:.1} ppm ({} peaks)",
+                sel.lo_ppm,
+                sel.hi_ppm,
+                fl,
+                fh,
+                sel.nearby_peaks.len()
+            )
+        } else {
+            format!(
+                "Lassoed 1D region {:.3}..{:.3} ppm ({} peaks, {} multiplets)",
+                sel.lo_ppm,
+                sel.hi_ppm,
+                sel.nearby_peaks.len(),
+                sel.fitted_multiplets.len()
+            )
+        };
+        self.active_region_selection = Some(sel);
+        self.active_region_selection.as_ref().unwrap()
+    }
+
+    /// Zoom both X-view and Y-scale cleanly onto fitted signal `sig_idx`.
+    pub fn zoom_to_signal(&mut self, sig_idx: usize) {
+        self.selected_signal_idx = Some(sig_idx);
+        let Some(sig) = self.fitted_signals.get(sig_idx).cloned() else {
+            return;
+        };
+        let span = (sig.hi_ppm - sig.lo_ppm).abs().max(0.05);
+        let pad = (span * 0.22).clamp(0.03, 0.12);
+        let (mut z_lo, mut z_hi) = (sig.lo_ppm - pad, sig.hi_ppm + pad);
+        if let Some((g_lo, g_hi)) = self.global_ppm_bounds() {
+            z_lo = z_lo.max(g_lo);
+            z_hi = z_hi.min(g_hi);
+        }
+        self.push_zoom_window(z_lo, z_hi);
+        self.fit_y_to_region(sig.lo_ppm - 0.5 * pad, sig.hi_ppm + 0.5 * pad);
+        if !sig.atom_indices.is_empty() {
+            self.highlighted_atom_indices = sig.atom_indices.clone();
+        }
+        self.status_message = format!(
+            "Zoomed to signal {} @ {:.3} ppm ({})",
+            sig.atom_label, sig.center_ppm, sig.multiplicity
+        );
+    }
+
+    /// Extract ascending `(ppm_grid, observed)` slice inside `[lo_ppm, hi_ppm]`
+    /// from the active 1D trace for quantum-mechanical lineshape fitting.
+    pub fn extract_active_trace_window(
+        &self,
+        lo_ppm: f64,
+        hi_ppm: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        let ref_idx = self.safe_ref_trace_idx();
+        let tr = self.traces.get(ref_idx)?;
+        let (a, b) = (lo_ppm.min(hi_ppm), lo_ppm.max(hi_ppm));
+        let mut pts: Vec<(f64, f64)> = (0..tr.len())
+            .filter_map(|idx| {
+                let p = tr.effective_ppm(idx);
+                (p >= a && p <= b).then_some((p, tr.effective_intensity(idx)))
+            })
+            .collect();
+        if pts.len() < 5 {
+            return None;
+        }
+        pts.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let ppm: Vec<f64> = pts.iter().map(|&(p, _)| p).collect();
+        let obs: Vec<f64> = pts.iter().map(|&(_, y)| y).collect();
+        Some((ppm, obs))
+    }
+
+    /// 1-click quantum-mechanical multiplet refinement (`nmr_core::qm_multiplet::fit_qm_multiplet`)
+    /// for signal `sig_idx`. Updates signed couplings ($J$), fitted overlay trace, residual trace,
+    /// inline residual sparkline, and matching [`EvidenceGraph`] observation fit summary.
+    pub fn refine_signal_with_qm(&mut self, sig_idx: usize) -> Result<QmFitResult, String> {
+        let Some(sig) = self.fitted_signals.get(sig_idx).cloned() else {
+            return Err(format!("Signal index {sig_idx} out of bounds"));
+        };
+        let obs_mhz = self.active_obs_mhz().max(100.0);
+        let center = sig.center_ppm;
+        let j_abs_sum: f64 = sig.signed_couplings_hz.iter().map(|j| j.abs()).sum();
+        let half_span = ((sig.hi_ppm - sig.lo_ppm) * 0.65)
+            .max((j_abs_sum + 18.0) / obs_mhz)
+            .max(0.05);
+        let lo = sig.lo_ppm.min(center - half_span);
+        let hi = sig.hi_ppm.max(center + half_span);
+
+        let mut spins = vec![QmSpin::new(sig.atom_label.clone(), center)];
+        let mut couplings = Vec::new();
+        for (k, &j) in sig.signed_couplings_hz.iter().take(4).enumerate() {
+            let partner_ppm = center + 0.08 * ((k + 1) as f64);
+            let mut p = QmSpin::new(format!("P{}", k + 1), partner_ppm);
+            p.active = false;
+            let p_idx = spins.len();
+            spins.push(p);
+            couplings.push(QmCoupling::new(0, p_idx, j));
+        }
+        if spins.len() >= 3 && couplings.len() >= 2 && self.qm_custom_try_sign_flips {
+            couplings.push(QmCoupling::new(1, 2, 1.5));
+        }
+        let initial_system = QmSpinSystem {
+            spins,
+            couplings,
+            field_mhz: obs_mhz,
+        };
+        let lineshape = QmLineshapeConfig {
+            fwhm_hz: sig.fwhm_hz.clamp(0.4, 25.0),
+            gaussian_fraction: if self.qm_custom_fit_gaussian {
+                0.1
+            } else {
+                0.0
+            },
+            scale: 1.0,
+            baseline_offset: 0.0,
+            baseline_slope: 0.0,
+        };
+        let mut cfg = QmFitConfig {
+            fit_shifts: true,
+            fit_couplings: true,
+            fit_fwhm: true,
+            fit_gaussian_fraction: self.qm_custom_fit_gaussian,
+            fit_baseline: true,
+            try_sign_flips: self.qm_custom_try_sign_flips,
+            shift_bounds_ppm: Some((lo, hi)),
+            ..QmFitConfig::default()
+        };
+        if initial_system.spins.len() == 1 {
+            cfg.fit_couplings = false;
+        }
+        self.fit_qm_spin_system_in_window(sig_idx, initial_system, lineshape, cfg)
+    }
+
+    /// Fit an explicit N-spin [`QmSpinSystem`] against the active trace inside signal `sig_idx`'s
+    /// spectral window using `nmr_core::qm_multiplet::fit_qm_multiplet`.
+    pub fn fit_qm_spin_system_in_window(
+        &mut self,
+        sig_idx: usize,
+        initial_system: QmSpinSystem,
+        initial_lineshape: QmLineshapeConfig,
+        config: QmFitConfig,
+    ) -> Result<QmFitResult, String> {
+        let Some(sig) = self.fitted_signals.get(sig_idx).cloned() else {
+            return Err(format!("Signal index {sig_idx} out of bounds"));
+        };
+        let pad = 0.03;
+        let lo = sig.lo_ppm.min(sig.center_ppm - pad);
+        let hi = sig.hi_ppm.max(sig.center_ppm + pad);
+        let (win_ppm, win_obs) = self
+            .extract_active_trace_window(lo, hi)
+            .ok_or_else(|| "Insufficient 1D samples in signal window for QM fit".to_string())?;
+
+        let res = fit_qm_multiplet(
+            &win_ppm,
+            &win_obs,
+            &initial_system,
+            &initial_lineshape,
+            &config,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let fitted_couplings: Vec<f64> =
+            res.fitted_system.couplings.iter().map(|c| c.j_hz).collect();
+        let line_centers_ppm: Vec<f64> = res.transitions.iter().map(|t| t.shift_ppm).collect();
+        let line_amplitudes: Vec<f64> = res.transitions.iter().map(|t| t.intensity).collect();
+        let spark = sample_residual_sparkline(&res.residual_trace, 40);
+
+        if let Some(target_sig) = self.fitted_signals.get_mut(sig_idx) {
+            if let Some(first_active) = res.fitted_system.spins.iter().find(|s| s.active) {
+                target_sig.center_ppm = first_active.shift_ppm;
+            }
+            if !fitted_couplings.is_empty() {
+                target_sig.signed_couplings_hz = fitted_couplings.clone();
+            }
+            target_sig.fwhm_hz = res.lineshape.fwhm_hz;
+            target_sig.rms_residual = res.rms_residual;
+            target_sig.r_squared = res.r_squared;
+            target_sig.line_centers_ppm = line_centers_ppm;
+            target_sig.line_amplitudes = line_amplitudes;
+            target_sig.qm_refined = true;
+            target_sig.window_ppm = win_ppm.clone();
+            target_sig.window_fitted = res.fitted_trace.clone();
+            target_sig.residual_sparkline = spark;
+            target_sig.lo_ppm = target_sig.lo_ppm.min(lo);
+            target_sig.hi_ppm = target_sig.hi_ppm.max(hi);
+        }
+
+        let obs_id_opt = self
+            .fitted_signals
+            .get(sig_idx)
+            .and_then(|s| s.observation_id.clone());
+        if let (Some(ref mut graph), Some(obs_id)) = (&mut self.evidence_graph, obs_id_opt) {
+            if let Some(obs) = graph.observations.iter_mut().find(|o| o.id == obs_id) {
+                obs.fit_summary = Some(MultipletFitSummary {
+                    multiplicity: sig.multiplicity.clone(),
+                    couplings_hz: fitted_couplings.clone(),
+                    fwhm_hz: Some(res.lineshape.fwhm_hz),
+                    rms_residual: Some(res.rms_residual),
+                    r_squared: Some(res.r_squared),
+                    integral: Some(sig.integral),
+                });
+            }
+        }
+
+        self.rebuild_global_fitted_and_residual_traces();
+        self.rebuild_residual_windows();
+        self.status_message = format!(
+            "QM refined {} ({} iters, RMS {:.4e}, R2 {:.4})",
+            sig.atom_label, res.iterations, res.rms_residual, res.r_squared
+        );
+        Ok(res)
+    }
+
+    /// Reconstruct the canvas-wide `fitted_trace_*` and aligned `residual_trace_*` (`fitted - observed`)
+    /// arrays over the active trace from all `fitted_signals`.
+    pub fn rebuild_global_fitted_and_residual_traces(&mut self) {
+        let ref_idx = self.safe_ref_trace_idx();
+        let Some(tr) = self.traces.get(ref_idx) else {
+            return;
+        };
+        if tr.is_empty() || self.fitted_signals.is_empty() {
+            self.fitted_trace_ppm.clear();
+            self.fitted_trace_intensities.clear();
+            self.residual_trace_intensities.clear();
+            self.global_fit_rms_residual = None;
+            self.global_fit_r_squared = None;
+            return;
+        }
+        let n = tr.len();
+        let mut ppm_axis = Vec::with_capacity(n);
+        let mut obs = Vec::with_capacity(n);
+        for i in 0..n {
+            ppm_axis.push(tr.effective_ppm(i));
+            obs.push(tr.effective_intensity(i));
+        }
+        let mut fitted = vec![0.0_f64; n];
+        for sig in &self.fitted_signals {
+            if sig.window_ppm.len() >= 2 && sig.window_fitted.len() == sig.window_ppm.len() {
+                let w_lo = sig.window_ppm[0];
+                let w_hi = sig.window_ppm[sig.window_ppm.len() - 1];
+                for (i, &p) in ppm_axis.iter().enumerate() {
+                    if p >= w_lo && p <= w_hi {
+                        let y_val = interp_ascending_slice(&sig.window_ppm, &sig.window_fitted, p);
+                        fitted[i] += y_val;
+                    }
+                }
+            }
+        }
+
+        let mut residual = Vec::with_capacity(n);
+        let mut sse = 0.0_f64;
+        let mut sum_y = 0.0_f64;
+        for i in 0..n {
+            let r = fitted[i] - obs[i];
+            residual.push(r);
+            sse += r * r;
+            sum_y += obs[i];
+        }
+        let mean_y = sum_y / (n.max(1) as f64);
+        let sst: f64 = obs.iter().map(|&y| (y - mean_y) * (y - mean_y)).sum();
+        self.fitted_trace_ppm = ppm_axis;
+        self.fitted_trace_intensities = fitted;
+        self.residual_trace_intensities = residual;
+        self.global_fit_rms_residual = Some((sse / (n.max(1) as f64)).sqrt());
+        self.global_fit_r_squared = if sst > 1e-18 {
+            Some((1.0 - sse / sst).clamp(-1.0, 1.0))
+        } else {
+            None
+        };
+    }
+
+    /// Recompute per-signal residual windows for Zone 3 `Residuals` tab and sparklines.
+    pub fn rebuild_residual_windows(&mut self) {
+        let mut windows = Vec::with_capacity(self.fitted_signals.len());
+        for sig in &self.fitted_signals {
+            let mut max_abs = 0.0_f64;
+            let mut sq_sum = 0.0_f64;
+            let mut count = 0usize;
+            let mut raw_res = Vec::new();
+            for (&p, &r) in self
+                .fitted_trace_ppm
+                .iter()
+                .zip(self.residual_trace_intensities.iter())
+            {
+                if p >= sig.lo_ppm && p <= sig.hi_ppm {
+                    sq_sum += r * r;
+                    max_abs = max_abs.max(r.abs());
+                    raw_res.push(r);
+                    count += 1;
+                }
+            }
+            let rms = if count > 0 {
+                (sq_sum / (count as f64)).sqrt()
+            } else {
+                sig.rms_residual
+            };
+            let spark = if !raw_res.is_empty() {
+                sample_residual_sparkline(&raw_res, 36)
+            } else {
+                sig.residual_sparkline.clone()
+            };
+            let unassigned = self
+                .picked_peaks
+                .iter()
+                .filter(|pk| {
+                    !pk.is_solvent_or_impurity
+                        && pk.ppm >= sig.lo_ppm
+                        && pk.ppm <= sig.hi_ppm
+                        && sig.target_id.is_none()
+                })
+                .count();
+            windows.push(ResidualWindowSummary {
+                label: sig.atom_label.clone(),
+                lo_ppm: sig.lo_ppm,
+                hi_ppm: sig.hi_ppm,
+                rms_residual: rms,
+                max_abs_residual: max_abs,
+                r_squared: sig.r_squared,
+                sparkline: spark,
+                unassigned_lines: unassigned,
+            });
+        }
+        self.residual_windows = windows;
+    }
+
+    /// Compute compact provisional fit diagnostics:
+    /// `(rms_residual, measured_total_h, h_discrepancy, unassigned_line_count)`.
+    pub fn provisional_fit_diagnostics(&self) -> (Option<f64>, Option<f64>, Option<f64>, usize) {
+        let rms = self.global_fit_rms_residual.or_else(|| {
+            if self.fitted_signals.is_empty() {
+                None
+            } else {
+                let sum: f64 = self.fitted_signals.iter().map(|s| s.rms_residual).sum();
+                Some(sum / (self.fitted_signals.len() as f64))
+            }
+        });
+
+        let measured_h = if !self.roi_regions.is_empty() {
+            Some(
+                (0..self.roi_regions.len())
+                    .map(|idx| self.normalized_roi_integral(idx))
+                    .sum(),
+            )
+        } else if !self.detected_multiplet_integrals.is_empty() {
+            Some(self.detected_multiplet_integrals.iter().sum())
+        } else if !self.fitted_signals.is_empty() {
+            Some(self.fitted_signals.iter().map(|s| s.integral).sum())
+        } else {
+            None
+        };
+
+        let h_discrepancy = match (measured_h, self.expected_formula_protons) {
+            (Some(m), Some(exp)) => Some(m - (exp as f64)),
+            _ => None,
+        };
+
+        let unassigned_lines = if let Some(ref g) = self.evidence_graph {
+            g.unassigned_observations().len()
+        } else {
+            self.picked_peaks
+                .iter()
+                .filter(|pk| {
+                    !pk.is_solvent_or_impurity
+                        && !self.fitted_signals.iter().any(|s| {
+                            pk.ppm >= s.lo_ppm && pk.ppm <= s.hi_ppm && s.target_id.is_some()
+                        })
+                })
+                .count()
+        };
+
+        (rms, measured_h, h_discrepancy, unassigned_lines)
+    }
+
+    /// Select signal `sig_idx` and propagate bidirectional highlight across 1D peaks,
+    /// 2D cross-peaks, and 2D structure atoms.
+    pub fn select_signal_and_cross_highlight(
+        &mut self,
+        sig_idx: usize,
+        octet: &mut OctetDrawPanel,
+    ) {
+        self.selected_signal_idx = Some(sig_idx);
+        let Some(sig) = self.fitted_signals.get(sig_idx).cloned() else {
+            return;
+        };
+        self.highlighted_atom_indices = sig.atom_indices.clone();
+        octet.highlighted_nmr_atoms = sig.atom_indices.iter().copied().collect();
+        if let Some(&first_atom) = sig.atom_indices.first() {
+            octet.hovered_atom_idx = Some(first_atom);
+        }
+        self.selected_peak_idx = self
+            .picked_peaks
+            .iter()
+            .enumerate()
+            .filter(|(_, pk)| !pk.is_solvent_or_impurity)
+            .min_by(|(_, a), (_, b)| {
+                (a.ppm - sig.center_ppm)
+                    .abs()
+                    .total_cmp(&(b.ppm - sig.center_ppm).abs())
+            })
+            .filter(|(_, pk)| (pk.ppm - sig.center_ppm).abs() <= 0.15)
+            .map(|(idx, _)| idx);
+        octet.hovered_peak_idx = self.selected_peak_idx;
+        self.selected_cross_peak_idx = self.cross_peaks_2d.iter().position(|cp| {
+            cp.atom_indices.iter().any(|a| sig.atom_indices.contains(a))
+                || (cp.f2_ppm - sig.center_ppm).abs() <= 0.12
+        });
+    }
+
+    /// Bidirectional link: given a 2D atom index, highlight matching 1D peaks, fitted signals,
+    /// and 2D cross-peaks.
+    pub fn highlight_from_atom(&mut self, atom_idx: usize, octet: &mut OctetDrawPanel) {
+        self.highlighted_atom_indices = vec![atom_idx];
+        octet.hovered_atom_idx = Some(atom_idx);
+        octet.highlighted_nmr_atoms.clear();
+        octet.highlighted_nmr_atoms.insert(atom_idx);
+        if let Some(sig_idx) = self
+            .fitted_signals
+            .iter()
+            .position(|s| s.atom_indices.contains(&atom_idx))
+        {
+            self.selected_signal_idx = Some(sig_idx);
+            let center = self.fitted_signals[sig_idx].center_ppm;
+            self.selected_peak_idx = self
+                .picked_peaks
+                .iter()
+                .position(|pk| (pk.ppm - center).abs() <= 0.15);
+            octet.hovered_peak_idx = self.selected_peak_idx;
+        }
+        self.selected_cross_peak_idx = self
+            .cross_peaks_2d
+            .iter()
+            .position(|cp| cp.atom_indices.contains(&atom_idx));
+    }
+
+    /// Bidirectional link: given a 2D HSQC cross-peak index, highlight its 2D atoms, 1D peaks,
+    /// and fitted signal.
+    pub fn highlight_from_cross_peak(&mut self, cp_idx: usize, octet: &mut OctetDrawPanel) {
+        self.selected_cross_peak_idx = Some(cp_idx);
+        let Some(cp) = self.cross_peaks_2d.get(cp_idx).cloned() else {
+            return;
+        };
+        self.highlighted_atom_indices = cp.atom_indices.clone();
+        octet.highlighted_nmr_atoms = cp.atom_indices.iter().copied().collect();
+        octet.hovered_atom_idx = cp.atom_indices.first().copied();
+        self.selected_peak_idx = self
+            .picked_peaks
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (a.ppm - cp.f2_ppm)
+                    .abs()
+                    .total_cmp(&(b.ppm - cp.f2_ppm).abs())
+            })
+            .filter(|(_, pk)| (pk.ppm - cp.f2_ppm).abs() <= 0.15)
+            .map(|(idx, _)| idx);
+        octet.hovered_peak_idx = self.selected_peak_idx;
+        if let Some(sig_idx) = self.fitted_signals.iter().position(|s| {
+            s.atom_indices.iter().any(|a| cp.atom_indices.contains(a))
+                || (s.center_ppm - cp.f2_ppm).abs() <= 0.12
+        }) {
+            self.selected_signal_idx = Some(sig_idx);
+        }
+    }
+
+    /// Synchronize 2D structure predictions, expected proton count, EvidenceGraph,
+    /// provisional signals, and 2D cross-peaks from [`OctetDrawPanel`].
+    pub fn sync_from_octet_workbench(
+        &mut self,
+        octet: &OctetDrawPanel,
+        external_cross_peaks: &[CrossPeak2dLink],
+    ) {
+        self.expected_formula_protons =
+            parse_formula_proton_count(&octet.cached_props.formula_hill);
+
+        if let Some(ref assign) = octet.auto_assign_result {
+            if let Ok(graph) = EvidenceGraph::from_octet_assignments(assign, "1H 1D") {
+                self.evidence_graph = Some(graph);
+            }
+        }
+
+        if !external_cross_peaks.is_empty() {
+            self.cross_peaks_2d = external_cross_peaks.to_vec();
+        } else if self.last_synced_octet_revision != octet.prediction_revision
+            || self.cross_peaks_2d.is_empty()
+        {
+            let mut hsqc = Vec::new();
+            for (hi, hs) in octet.cached_1h.iter().enumerate() {
+                if let Some(cs) = octet
+                    .cached_13c
+                    .iter()
+                    .find(|c| c.atom_indices.iter().any(|a| hs.atom_indices.contains(a)))
+                {
+                    let label = hs
+                        .atom_indices
+                        .first()
+                        .and_then(|&ai| octet.scene.atoms.get(ai))
+                        .map(|a| format!("{}{}:CH", a.label, hs.atom_indices[0] + 1))
+                        .unwrap_or_else(|| format!("HSQC-{}", hi + 1));
+                    hsqc.push(CrossPeak2dLink {
+                        id: format!("hsqc_{}", hi),
+                        experiment: ExperimentKind::Hsqc,
+                        f2_ppm: hs.ppm,
+                        f1_ppm: cs.ppm,
+                        intensity: hs.integral.max(1.0),
+                        atom_indices: hs.atom_indices.clone(),
+                        observation_id: None,
+                        target_id: None,
+                        label,
+                    });
+                }
+            }
+            self.cross_peaks_2d = hsqc;
+        }
+
+        let need_signal_rebuild = self.fitted_signals.is_empty()
+            || self.last_synced_octet_revision != octet.prediction_revision;
+        if need_signal_rebuild {
+            let mut next_sigs = Vec::new();
+            if !self.detected_multiplets.is_empty() {
+                for (mi, m) in self.detected_multiplets.iter().enumerate() {
+                    let m_lo = m.range_ppm.0.min(m.range_ppm.1) - 0.02;
+                    let m_hi = m.range_ppm.0.max(m.range_ppm.1) + 0.02;
+                    let matched_assign = octet.auto_assign_result.as_ref().and_then(|a| {
+                        a.assignments.iter().find(|entry| {
+                            entry
+                                .experimental_ppm
+                                .is_some_and(|p| (p - m.center_ppm).abs() <= 0.12)
+                        })
+                    });
+                    let atom_indices = matched_assign
+                        .map(|a| a.atom_indices.clone())
+                        .or_else(|| {
+                            octet
+                                .cached_1h
+                                .iter()
+                                .min_by(|a, b| {
+                                    (a.ppm - m.center_ppm)
+                                        .abs()
+                                        .total_cmp(&(b.ppm - m.center_ppm).abs())
+                                })
+                                .filter(|s| (s.ppm - m.center_ppm).abs() <= 0.4)
+                                .map(|s| s.atom_indices.clone())
+                        })
+                        .unwrap_or_default();
+                    let atom_label = matched_assign
+                        .map(|a| a.label.clone())
+                        .unwrap_or_else(|| format!("Sig-{}", multiplet_letter_id(mi)));
+                    let integral = self
+                        .detected_multiplet_integrals
+                        .get(mi)
+                        .copied()
+                        .unwrap_or(1.0);
+                    let fwhm = m
+                        .peaks
+                        .first()
+                        .and_then(|p| p.fwhm_hz)
+                        .filter(|&w| w > 0.0)
+                        .unwrap_or(1.4);
+                    let mut sig = FittedSignalRecord {
+                        signal_id: format!("sig_{mi}"),
+                        multiplet_idx: Some(mi),
+                        observation_id: None,
+                        target_id: matched_assign.map(|a| format!("tgt_grp_{}", a.group_idx)),
+                        atom_indices,
+                        atom_label,
+                        center_ppm: m.center_ppm,
+                        lo_ppm: m_lo,
+                        hi_ppm: m_hi,
+                        multiplicity: m.label.clone(),
+                        signed_couplings_hz: m.j_values_hz(),
+                        line_centers_ppm: m.peaks.iter().map(|p| p.ppm).collect(),
+                        line_amplitudes: m.peaks.iter().map(|p| p.intensity).collect(),
+                        fwhm_hz: fwhm,
+                        rms_residual: m.intensity_rmsd,
+                        r_squared: (1.0 - m.intensity_rmsd).clamp(0.0, 1.0),
+                        integral,
+                        qm_refined: false,
+                        window_ppm: Vec::new(),
+                        window_fitted: Vec::new(),
+                        residual_sparkline: Vec::new(),
+                    };
+                    if let Some((w_ppm, w_obs)) = self.extract_active_trace_window(m_lo, m_hi) {
+                        let obs_mhz = self.active_obs_mhz().max(100.0);
+                        let half_w_ppm = (fwhm * 0.5) / obs_mhz;
+                        let mut fit_y = vec![0.0_f64; w_ppm.len()];
+                        for (c_ppm, amp) in m.peaks.iter().map(|p| (p.ppm, p.intensity)) {
+                            for (k, &p) in w_ppm.iter().enumerate() {
+                                let dx = (p - c_ppm) / half_w_ppm.max(1e-6);
+                                fit_y[k] += amp / (1.0 + dx * dx);
+                            }
+                        }
+                        let raw_res: Vec<f64> = fit_y
+                            .iter()
+                            .zip(w_obs.iter())
+                            .map(|(&f, &o)| f - o)
+                            .collect();
+                        let sse: f64 = raw_res.iter().map(|r| r * r).sum();
+                        sig.rms_residual = (sse / (raw_res.len().max(1) as f64)).sqrt();
+                        sig.window_ppm = w_ppm;
+                        sig.window_fitted = fit_y;
+                        sig.residual_sparkline = sample_residual_sparkline(&raw_res, 36);
+                    }
+                    next_sigs.push(sig);
+                }
+            } else {
+                for (hi, hs) in octet.cached_1h.iter().enumerate() {
+                    let span = (hs.couplings_hz.iter().map(|j| j.abs()).sum::<f64>() + 12.0)
+                        / octet.spectrometer_mhz.max(100.0);
+                    let lo = hs.ppm - span.max(0.04);
+                    let hi_b = hs.ppm + span.max(0.04);
+                    let atom_label = hs
+                        .atom_indices
+                        .first()
+                        .and_then(|&ai| octet.scene.atoms.get(ai))
+                        .map(|a| format!("{}{}", a.label, hs.atom_indices[0] + 1))
+                        .unwrap_or_else(|| format!("H-{}", hi + 1));
+                    let mut sig = FittedSignalRecord {
+                        signal_id: format!("pred_sig_{hi}"),
+                        multiplet_idx: None,
+                        observation_id: None,
+                        target_id: Some(format!("tgt_grp_{hi}")),
+                        atom_indices: hs.atom_indices.clone(),
+                        atom_label,
+                        center_ppm: hs.ppm,
+                        lo_ppm: lo,
+                        hi_ppm: hi_b,
+                        multiplicity: hs.multiplicity.as_str().to_string(),
+                        signed_couplings_hz: hs.couplings_hz.clone(),
+                        line_centers_ppm: vec![hs.ppm],
+                        line_amplitudes: vec![hs.integral.max(1.0)],
+                        fwhm_hz: 1.5,
+                        rms_residual: 0.0,
+                        r_squared: 1.0,
+                        integral: hs.integral,
+                        qm_refined: false,
+                        window_ppm: Vec::new(),
+                        window_fitted: Vec::new(),
+                        residual_sparkline: Vec::new(),
+                    };
+                    if let Some((w_ppm, w_obs)) = self.extract_active_trace_window(lo, hi_b) {
+                        let obs_mhz = self.active_obs_mhz().max(100.0);
+                        let lines = nmr_core::octet_render::expand_multiplet_lines_hz(
+                            hs.multiplicity.as_str(),
+                            &hs.couplings_hz,
+                        );
+                        let half_w = 0.75 / obs_mhz;
+                        let obs_max = w_obs
+                            .iter()
+                            .fold(0.0_f64, |acc, &v| acc.max(v.abs()))
+                            .max(1e-6);
+                        let mut fit_y = vec![0.0_f64; w_ppm.len()];
+                        for (off_hz, rel_amp) in lines {
+                            let lp = hs.ppm + off_hz / obs_mhz;
+                            let la = rel_amp * hs.integral.max(1.0);
+                            for (k, &p) in w_ppm.iter().enumerate() {
+                                let dx = (p - lp) / half_w.max(1e-6);
+                                fit_y[k] += la / (1.0 + dx * dx);
+                            }
+                        }
+                        let fit_max = fit_y
+                            .iter()
+                            .fold(0.0_f64, |acc, &v| acc.max(v.abs()))
+                            .max(1e-6);
+                        let scale = obs_max / fit_max;
+                        for y in &mut fit_y {
+                            *y *= scale;
+                        }
+                        let raw_res: Vec<f64> = fit_y
+                            .iter()
+                            .zip(w_obs.iter())
+                            .map(|(&f, &o)| f - o)
+                            .collect();
+                        let sse: f64 = raw_res.iter().map(|r| r * r).sum();
+                        sig.rms_residual = (sse / (raw_res.len().max(1) as f64)).sqrt();
+                        sig.window_ppm = w_ppm;
+                        sig.window_fitted = fit_y;
+                        sig.residual_sparkline = sample_residual_sparkline(&raw_res, 36);
+                    }
+                    next_sigs.push(sig);
+                }
+            }
+            self.fitted_signals = next_sigs;
+            if self.selected_signal_idx.is_none() && !self.fitted_signals.is_empty() {
+                self.selected_signal_idx = Some(0);
+            }
+            self.rebuild_global_fitted_and_residual_traces();
+            self.rebuild_residual_windows();
+            self.last_synced_octet_revision = octet.prediction_revision;
+        }
+
+        if let Some(ai) = octet.hovered_atom_idx {
+            if !self.highlighted_atom_indices.contains(&ai) {
+                self.highlighted_atom_indices = vec![ai];
+            }
+            if let Some(cp_i) = self
+                .cross_peaks_2d
+                .iter()
+                .position(|cp| cp.atom_indices.contains(&ai))
+            {
+                self.hovered_cross_peak_idx = Some(cp_i);
+            }
+            if let Some(sig_i) = self
+                .fitted_signals
+                .iter()
+                .position(|s| s.atom_indices.contains(&ai))
+            {
+                self.selected_signal_idx = Some(sig_i);
+            }
+        }
+    }
+
     /// Convert visible traces (`>= 3`) into [`CohortSample1D`] records for one-click Metabolomics handoff.
     pub fn build_metabolomics_cohort_samples(&self) -> Vec<CohortSample1D> {
         let vis: Vec<&Trace1d> = self.traces.iter().filter(|t| t.visible).collect();
@@ -5859,6 +7287,22 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
             ui.ctx().copy_text(acs);
         }
 
+        if !state.fitted_trace_intensities.is_empty() || state.small_mol_3zone_mode {
+            ui.separator();
+            ui.checkbox(
+                &mut state.show_measured_trace,
+                egui::RichText::new("Measured").size(11.5),
+            );
+            ui.checkbox(
+                &mut state.show_fitted_trace,
+                egui::RichText::new("Fitted").size(11.5),
+            );
+            ui.checkbox(
+                &mut state.show_residual_trace,
+                egui::RichText::new("Residual").size(11.5),
+            );
+        }
+
         let insp_summary = if !state.show_1d_analysis_drawer {
             format!("Table ({} pk)", state.picked_peaks.len())
         } else {
@@ -5874,6 +7318,14 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
                 InspectorTab1d::MultiTraceStack => {
                     format!("Table: Stack ({})", state.traces.len())
                 }
+                InspectorTab1d::Signals => {
+                    format!("Table: Signals ({})", state.fitted_signals.len())
+                }
+                InspectorTab1d::Assignments => "Table: Assignments".to_string(),
+                InspectorTab1d::Residuals => {
+                    format!("Table: Residuals ({})", state.residual_windows.len())
+                }
+                InspectorTab1d::Simulation => "Table: Simulation".to_string(),
             }
         };
         egui::ComboBox::from_id_salt("stack1d_inspector_combo")
@@ -5891,13 +7343,24 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
                 let mp_lbl = format!("Multiplets ({})", state.detected_multiplets.len());
                 let in_lbl = format!("Integrals ({})", state.roi_regions.len());
                 let st_lbl = format!("Stack ({})", state.traces.len());
-                for (tab, label) in [
+                let sg_lbl = format!("Signals ({})", state.fitted_signals.len());
+                let rs_lbl = format!("Residuals ({})", state.residual_windows.len());
+                let mut entries = vec![
                     (InspectorTab1d::Peaks, pk_lbl.as_str()),
                     (InspectorTab1d::Multiplets, mp_lbl.as_str()),
                     (InspectorTab1d::Integrals, in_lbl.as_str()),
                     (InspectorTab1d::PhaseBaseline, "Processing"),
                     (InspectorTab1d::MultiTraceStack, st_lbl.as_str()),
-                ] {
+                ];
+                if state.small_mol_3zone_mode || !state.fitted_signals.is_empty() {
+                    entries.extend([
+                        (InspectorTab1d::Signals, sg_lbl.as_str()),
+                        (InspectorTab1d::Assignments, "Assignments"),
+                        (InspectorTab1d::Residuals, rs_lbl.as_str()),
+                        (InspectorTab1d::Simulation, "Simulation"),
+                    ]);
+                }
+                for (tab, label) in entries {
                     if ui
                         .selectable_label(
                             state.show_1d_analysis_drawer && state.selected_inspector_tab == tab,
@@ -6160,6 +7623,34 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
                 }
             });
         }
+        ToolMode1d::RegionLasso => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Region Lasso [L]: Drag a 1D ppm window on canvas to capture peaks, fitted multiplets, residuals & EvidenceGraph links.",
+                    )
+                    .size(11.0)
+                    .weak(),
+                );
+                if state.active_region_selection.is_some()
+                    && ui
+                        .button(egui::RichText::new("Copy Selection Context").size(11.5))
+                        .clicked()
+                {
+                    if let Some(md) = state.copy_selection_context_markdown() {
+                        ui.ctx().copy_text(md);
+                    }
+                }
+                if state.active_region_selection.is_some()
+                    && ui.button(egui::RichText::new("Clear").size(11.5)).clicked()
+                {
+                    state.clear_region_selection();
+                }
+                if ui.small_button("Done").clicked() {
+                    state.select_tool_mode(ToolMode1d::Zoom);
+                }
+            });
+        }
         _ => {}
     }
 
@@ -6182,13 +7673,27 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
         let mp_lbl = format!("Multiplets ({})", state.detected_multiplets.len());
         let in_lbl = format!("Integrals ({})", state.roi_regions.len());
         let st_lbl = format!("Stack ({})", state.traces.len());
-        for (tab, label) in [
-            (InspectorTab1d::Peaks, pk_lbl.as_str()),
-            (InspectorTab1d::Multiplets, mp_lbl.as_str()),
-            (InspectorTab1d::Integrals, in_lbl.as_str()),
-            (InspectorTab1d::PhaseBaseline, "Processing"),
-            (InspectorTab1d::MultiTraceStack, st_lbl.as_str()),
-        ] {
+        let sg_lbl = format!("Signals ({})", state.fitted_signals.len());
+        let rs_lbl = format!("Residuals ({})", state.residual_windows.len());
+        let tabs: Vec<(InspectorTab1d, &str)> = if state.small_mol_3zone_mode {
+            vec![
+                (InspectorTab1d::Signals, sg_lbl.as_str()),
+                (InspectorTab1d::Peaks, pk_lbl.as_str()),
+                (InspectorTab1d::Integrals, in_lbl.as_str()),
+                (InspectorTab1d::Assignments, "Assignments"),
+                (InspectorTab1d::Residuals, rs_lbl.as_str()),
+                (InspectorTab1d::Simulation, "Simulation"),
+            ]
+        } else {
+            vec![
+                (InspectorTab1d::Peaks, pk_lbl.as_str()),
+                (InspectorTab1d::Multiplets, mp_lbl.as_str()),
+                (InspectorTab1d::Integrals, in_lbl.as_str()),
+                (InspectorTab1d::PhaseBaseline, "Processing"),
+                (InspectorTab1d::MultiTraceStack, st_lbl.as_str()),
+            ]
+        };
+        for (tab, label) in tabs {
             if draw_folder_tab_themed(ui, label, state.selected_inspector_tab == tab, paper_white)
                 .clicked()
             {
@@ -6217,6 +7722,10 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
             InspectorTab1d::Integrals => render_integrals_inspector_tab(ui, state),
             InspectorTab1d::PhaseBaseline => render_phase_baseline_inspector_tab(ui, state),
             InspectorTab1d::MultiTraceStack => render_multitrace_stack_inspector_tab(ui, state),
+            InspectorTab1d::Signals => render_signals_inspector_tab(ui, state, None),
+            InspectorTab1d::Assignments => render_assignments_inspector_tab(ui, state, None),
+            InspectorTab1d::Residuals => render_residuals_inspector_tab(ui, state),
+            InspectorTab1d::Simulation => render_simulation_inspector_tab(ui, state, None),
         });
 }
 
@@ -6269,14 +7778,14 @@ fn render_peaks_inspector_tab(ui: &mut egui::Ui, state: &mut Stack1dState) {
                 state.picked_peaks.len()
             );
         }
-        ui.label(
-            egui::RichText::new(
-                "Click/drag peak flags on plot to select/move · Right-click plot to add · Edit δ/Note inline",
-            )
-            .weak()
-            .size(11.0),
-        );
     });
+    ui.label(
+        egui::RichText::new(
+            "Click/drag peak flags on plot to select/move · Right-click plot to add · Edit δ/Note inline",
+        )
+        .weak()
+        .size(11.0),
+    );
 
     if let Some(sel_idx) = state.selected_peak_idx {
         if let Some(sel_pk) = state.picked_peaks.get(sel_idx).cloned() {
@@ -6367,9 +7876,52 @@ fn render_peaks_inspector_tab(ui: &mut egui::Ui, state: &mut Stack1dState) {
     let mut zoom_req: Option<usize> = None;
     let mut delete_req: Option<usize> = None;
     let mut move_req: Option<(usize, f64)> = None;
+    let total_peaks = state.picked_peaks.len();
+    let page_size = 6usize;
+    let mut page_start = if state.small_mol_3zone_mode && total_peaks > page_size {
+        let id = egui::Id::unique("zone3_peaks_page_offset");
+        let saved = ui.ctx().data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+        saved.min(total_peaks.saturating_sub(page_size))
+    } else {
+        0
+    };
+    if state.small_mol_3zone_mode && total_peaks > page_size {
+        ui.horizontal(|ui| {
+            let end = (page_start + page_size).min(total_peaks);
+            ui.label(
+                egui::RichText::new(format!(
+                    "Peaks {}-{} of {}",
+                    page_start + 1,
+                    end,
+                    total_peaks
+                ))
+                .size(11.0)
+                .weak(),
+            );
+            if page_start > 0 && ui.button(egui::RichText::new("Prev").size(11.0)).clicked() {
+                page_start = page_start.saturating_sub(page_size);
+            }
+            if end < total_peaks && ui.button(egui::RichText::new("Next").size(11.0)).clicked() {
+                page_start = (page_start + page_size).min(total_peaks.saturating_sub(1));
+            }
+        });
+        ui.ctx().data_mut(|d| {
+            d.insert_temp::<usize>(egui::Id::unique("zone3_peaks_page_offset"), page_start);
+        });
+    }
+    let page_end = if state.small_mol_3zone_mode && total_peaks > page_size {
+        (page_start + page_size).min(total_peaks)
+    } else {
+        total_peaks
+    };
+    let scroll_h = if state.small_mol_3zone_mode {
+        260.0
+    } else {
+        145.0
+    };
     egui::ScrollArea::vertical()
         .id_salt("stack1d_peaks_table_scroll")
-        .max_height(145.0)
+        .max_height(scroll_h)
         .show(ui, |ui| {
             egui::Grid::new("stack1d_peaks_grid")
                 .striped(true)
@@ -6385,7 +7937,7 @@ fn render_peaks_inspector_tab(ui: &mut egui::Ui, state: &mut Stack1dState) {
                     ui.strong("");
                     ui.end_row();
 
-                    for i in 0..state.picked_peaks.len() {
+                    for i in page_start..page_end {
                         let is_sel = state.selected_peak_idx == Some(i);
                         let (mut ppm_edit, hz_val, height_val, snr_val, fwhm_val, is_solv) = {
                             let pk = &state.picked_peaks[i];
@@ -7375,11 +8927,1338 @@ fn compute_1d_peak_flag_layout(
     out
 }
 
+/// Downsample a raw residual slice while preserving signed extremal deviations (`fitted - observed`).
+fn sample_residual_sparkline(raw: &[f64], max_bins: usize) -> Vec<f64> {
+    if raw.is_empty() || max_bins == 0 {
+        return Vec::new();
+    }
+    if raw.len() <= max_bins {
+        return raw.to_vec();
+    }
+    let mut out = Vec::with_capacity(max_bins);
+    for b in 0..max_bins {
+        let i0 = (b * raw.len()) / max_bins;
+        let i1 = (((b + 1) * raw.len()) / max_bins)
+            .max(i0 + 1)
+            .min(raw.len());
+        let mut best = 0.0_f64;
+        for &v in &raw[i0..i1] {
+            if v.is_finite() && v.abs() >= best.abs() {
+                best = v;
+            }
+        }
+        out.push(best);
+    }
+    out
+}
+
+/// Linearly interpolate an ascending `(xs, ys)` slice at `x`.
+fn interp_ascending_slice(xs: &[f64], ys: &[f64], x: f64) -> f64 {
+    if xs.is_empty() || xs.len() != ys.len() {
+        return 0.0;
+    }
+    let idx = xs.partition_point(|&v| v < x);
+    if idx == 0 {
+        ys[0]
+    } else if idx >= xs.len() {
+        ys[xs.len() - 1]
+    } else {
+        let x0 = xs[idx - 1];
+        let x1 = xs[idx];
+        let dx = (x1 - x0).abs();
+        if dx < 1e-12 {
+            ys[idx]
+        } else {
+            let t = ((x - x0) / dx).clamp(0.0, 1.0);
+            ys[idx - 1] * (1.0 - t) + ys[idx] * t
+        }
+    }
+}
+
+/// Paint an inline `egui::Painter` residual sparkline with horizontal zero baseline.
+fn paint_residual_sparkline(ui: &mut egui::Ui, spark: &[f64], size: egui::Vec2, paper_white: bool) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let bg = if paper_white {
+        egui::Color32::from_rgb(248, 250, 252)
+    } else {
+        egui::Color32::from_rgb(15, 23, 42)
+    };
+    let border = if paper_white {
+        egui::Color32::from_rgb(203, 213, 225)
+    } else {
+        egui::Color32::from_rgb(51, 65, 85)
+    };
+    painter.rect(
+        rect,
+        2.0,
+        bg,
+        egui::Stroke::new(0.8, border),
+        egui::StrokeKind::Inside,
+    );
+    let mid_y = rect.center().y;
+    painter.line_segment(
+        [
+            egui::pos2(rect.left() + 2.0, mid_y),
+            egui::pos2(rect.right() - 2.0, mid_y),
+        ],
+        egui::Stroke::new(0.7, border),
+    );
+    if spark.len() >= 2 {
+        let max_abs = spark
+            .iter()
+            .fold(0.0_f64, |acc, &v| acc.max(v.abs()))
+            .max(1e-9);
+        let half_h = (rect.height() * 0.42).max(2.0);
+        let pts: Vec<egui::Pos2> = spark
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| {
+                let t = k as f32 / (spark.len() - 1) as f32;
+                let x = rect.left() + 2.0 + t * (rect.width() - 4.0).max(1.0);
+                let y = mid_y - ((v / max_abs) as f32) * half_h;
+                egui::pos2(x, y)
+            })
+            .collect();
+        let line_col = if paper_white {
+            egui::Color32::from_rgb(147, 51, 234)
+        } else {
+            egui::Color32::from_rgb(217, 70, 239)
+        };
+        painter.add(egui::Shape::line(pts, egui::Stroke::new(1.25, line_col)));
+    }
+}
+
+fn resolve_paper_white(state: &Stack1dState, ctx: &egui::Context) -> bool {
+    let (wb_paper_white, _) = ctx
+        .data(|d| d.get_temp::<(bool, bool)>(egui::Id::unique("ferric_wb_cfg")))
+        .unwrap_or((false, false));
+    state.paper_white_override.unwrap_or(wb_paper_white)
+}
+
+fn render_signals_inspector_tab(
+    ui: &mut egui::Ui,
+    state: &mut Stack1dState,
+    mut octet_opt: Option<&mut OctetDrawPanel>,
+) {
+    let paper_white = resolve_paper_white(state, ui.ctx());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Fitted Signals:").size(12.0).strong());
+        if ui
+            .button(egui::RichText::new("Refine All (QM)").size(11.5))
+            .on_hover_text("Run quantum-mechanical fit_qm_multiplet over every listed signal")
+            .clicked()
+        {
+            for i in 0..state.fitted_signals.len() {
+                let _ = state.refine_signal_with_qm(i);
+            }
+        }
+        if state.selected_signal_idx.is_some()
+            && ui
+                .button(egui::RichText::new("Zoom Selected").size(11.5))
+                .clicked()
+        {
+            if let Some(si) = state.selected_signal_idx {
+                state.zoom_to_signal(si);
+            }
+        }
+    });
+    if state.fitted_signals.is_empty() {
+        ui.label(
+            egui::RichText::new("No fitted signals yet. Analyze multiplets or sketch a molecule.")
+                .size(11.5)
+                .weak(),
+        );
+        return;
+    }
+
+    let mut zoom_idx: Option<usize> = None;
+    let mut refine_idx: Option<usize> = None;
+    let mut select_idx: Option<usize> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("stack1d_signals_tab_scroll")
+        .max_height(190.0)
+        .show(ui, |ui| {
+            egui::Grid::new("stack1d_signals_tab_grid")
+                .num_columns(8)
+                .striped(true)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    for hdr in [
+                        "Signal",
+                        "Shift (ppm)",
+                        "Mult",
+                        "Signed J (Hz)",
+                        "FWHM",
+                        "RMS",
+                        "Residual",
+                        "Actions",
+                    ] {
+                        ui.label(egui::RichText::new(hdr).size(11.5).strong());
+                    }
+                    ui.end_row();
+                    for (i, sig) in state.fitted_signals.iter().enumerate() {
+                        let sel = state.selected_signal_idx == Some(i);
+                        let lbl = if sig.qm_refined {
+                            format!("{} [QM]", sig.atom_label)
+                        } else {
+                            sig.atom_label.clone()
+                        };
+                        if ui
+                            .selectable_label(sel, egui::RichText::new(lbl).size(11.5))
+                            .clicked()
+                        {
+                            select_idx = Some(i);
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{:.4}", sig.center_ppm))
+                                .size(11.5)
+                                .monospace(),
+                        );
+                        ui.label(egui::RichText::new(&sig.multiplicity).size(11.5));
+                        let js = if sig.signed_couplings_hz.is_empty() {
+                            "-".to_string()
+                        } else {
+                            sig.signed_couplings_hz
+                                .iter()
+                                .map(|j| format!("{j:+.2}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        ui.label(egui::RichText::new(js).size(11.5).monospace());
+                        ui.label(
+                            egui::RichText::new(format!("{:.2} Hz", sig.fwhm_hz))
+                                .size(11.5)
+                                .monospace(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{:.3e}", sig.rms_residual))
+                                .size(11.5)
+                                .monospace(),
+                        );
+                        paint_residual_sparkline(
+                            ui,
+                            &sig.residual_sparkline,
+                            egui::vec2(78.0, 20.0),
+                            paper_white,
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button(egui::RichText::new("Zoom").size(11.5)).clicked() {
+                                zoom_idx = Some(i);
+                            }
+                            if ui
+                                .button(egui::RichText::new("Refine").size(11.5))
+                                .clicked()
+                            {
+                                refine_idx = Some(i);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+        });
+
+    if let Some(i) = select_idx {
+        if let Some(octet) = octet_opt.as_deref_mut() {
+            state.select_signal_and_cross_highlight(i, octet);
+        } else {
+            state.selected_signal_idx = Some(i);
+            if let Some(sig) = state.fitted_signals.get(i) {
+                state.highlighted_atom_indices = sig.atom_indices.clone();
+            }
+        }
+    }
+    if let Some(i) = zoom_idx {
+        state.zoom_to_signal(i);
+        if let Some(octet) = octet_opt {
+            state.select_signal_and_cross_highlight(i, octet);
+        }
+    }
+    if let Some(i) = refine_idx {
+        let _ = state.refine_signal_with_qm(i);
+    }
+}
+
+fn render_residuals_inspector_tab(ui: &mut egui::Ui, state: &mut Stack1dState) {
+    let paper_white = resolve_paper_white(state, ui.ctx());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Residual Windows:").size(12.0).strong());
+        if let Some(rms) = state.global_fit_rms_residual {
+            ui.label(
+                egui::RichText::new(format!("Global RMS: {rms:.4e}"))
+                    .size(11.5)
+                    .monospace(),
+            );
+        }
+        if let Some(r2) = state.global_fit_r_squared {
+            ui.label(
+                egui::RichText::new(format!("R2: {r2:.4}"))
+                    .size(11.5)
+                    .monospace(),
+            );
+        }
+        if ui
+            .button(egui::RichText::new("Recompute").size(11.5))
+            .clicked()
+        {
+            state.rebuild_global_fitted_and_residual_traces();
+            state.rebuild_residual_windows();
+        }
+    });
+    if state.residual_windows.is_empty() {
+        ui.label(
+            egui::RichText::new("No residual windows computed yet.")
+                .size(11.5)
+                .weak(),
+        );
+        return;
+    }
+
+    let mut zoom_target: Option<(usize, f64, f64)> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("stack1d_residuals_tab_scroll")
+        .max_height(190.0)
+        .show(ui, |ui| {
+            egui::Grid::new("stack1d_residuals_tab_grid")
+                .num_columns(7)
+                .striped(true)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    for hdr in [
+                        "Window",
+                        "Range (ppm)",
+                        "RMS",
+                        "Max |Res|",
+                        "Unassigned",
+                        "Sparkline",
+                        "Zoom",
+                    ] {
+                        ui.label(egui::RichText::new(hdr).size(11.5).strong());
+                    }
+                    ui.end_row();
+                    for (i, rw) in state.residual_windows.iter().enumerate() {
+                        ui.label(egui::RichText::new(&rw.label).size(11.5).strong());
+                        ui.label(
+                            egui::RichText::new(format!("{:.3}..{:.3}", rw.lo_ppm, rw.hi_ppm))
+                                .size(11.5)
+                                .monospace(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{:.3e}", rw.rms_residual))
+                                .size(11.5)
+                                .monospace(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{:.3e}", rw.max_abs_residual))
+                                .size(11.5)
+                                .monospace(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{}", rw.unassigned_lines))
+                                .size(11.5)
+                                .monospace(),
+                        );
+                        paint_residual_sparkline(
+                            ui,
+                            &rw.sparkline,
+                            egui::vec2(86.0, 20.0),
+                            paper_white,
+                        );
+                        if ui.button(egui::RichText::new("Zoom").size(11.5)).clicked() {
+                            zoom_target = Some((i, rw.lo_ppm, rw.hi_ppm));
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+
+    if let Some((idx, lo_w, hi_w)) = zoom_target {
+        if idx < state.fitted_signals.len() {
+            state.zoom_to_signal(idx);
+        } else {
+            state.push_zoom_window(lo_w - 0.04, hi_w + 0.04);
+            state.fit_y_to_region(lo_w - 0.02, hi_w + 0.02);
+        }
+    }
+}
+
+fn render_assignments_inspector_tab(
+    ui: &mut egui::Ui,
+    state: &mut Stack1dState,
+    octet_opt: Option<&mut OctetDrawPanel>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new("EvidenceGraph Links:")
+                .size(12.0)
+                .strong(),
+        );
+        if let Some(ref g) = state.evidence_graph {
+            let unass = g.unassigned_observations().len();
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} obs | {} targets | {} unassigned | {} alt sets",
+                    g.observations.len(),
+                    g.targets.len(),
+                    unass,
+                    g.alternative_sets.len()
+                ))
+                .size(11.5),
+            );
+        } else {
+            ui.label(
+                egui::RichText::new("No EvidenceGraph attached yet.")
+                    .size(11.5)
+                    .weak(),
+            );
+        }
+    });
+
+    let Some(ref g) = state.evidence_graph else {
+        return;
+    };
+    let mut highlight_atoms: Option<Vec<usize>> = None;
+    let mut zoom_ppm: Option<f64> = None;
+
+    egui::ScrollArea::vertical()
+        .id_salt("stack1d_assignments_tab_scroll")
+        .max_height(190.0)
+        .show(ui, |ui| {
+            egui::Grid::new("stack1d_assignments_tab_grid")
+                .num_columns(5)
+                .striped(true)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    for hdr in ["Observation", "Shift", "Linked Targets", "Fit", "Zoom"] {
+                        ui.label(egui::RichText::new(hdr).size(11.5).strong());
+                    }
+                    ui.end_row();
+                    for obs in &g.observations {
+                        let tgts = g.targets_for_observation(&obs.id);
+                        let tgt_lbl = if tgts.is_empty() {
+                            "Unassigned".to_string()
+                        } else {
+                            tgts.iter()
+                                .map(|(t, mode)| format!("{} ({:?})", t.label, mode))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        let atom_list: Vec<usize> = tgts
+                            .iter()
+                            .flat_map(|(t, _)| t.atom_indices.iter().copied())
+                            .collect();
+                        if ui
+                            .selectable_label(false, egui::RichText::new(&obs.id).size(11.5))
+                            .clicked()
+                        {
+                            highlight_atoms = Some(atom_list.clone());
+                        }
+                        let shift_txt = match &obs.anchor {
+                            SpectralAnchor::Point1D { ppm, .. } => format!("{ppm:.4} ppm"),
+                            SpectralAnchor::Region1D { lo_ppm, hi_ppm } => {
+                                format!("{lo_ppm:.3}..{hi_ppm:.3}")
+                            }
+                            SpectralAnchor::CrossPeak2D { f2_ppm, f1_ppm, .. } => {
+                                format!("{f2_ppm:.3}/{f1_ppm:.1}")
+                            }
+                        };
+                        ui.label(egui::RichText::new(shift_txt).size(11.5).monospace());
+                        ui.label(egui::RichText::new(tgt_lbl).size(11.5));
+                        let fit_txt = obs
+                            .fit_summary
+                            .as_ref()
+                            .map(|f| format!("{} ({} J)", f.multiplicity, f.couplings_hz.len()))
+                            .unwrap_or_else(|| "-".to_string());
+                        ui.label(egui::RichText::new(fit_txt).size(11.5));
+                        if ui.button(egui::RichText::new("Zoom").size(11.5)).clicked() {
+                            highlight_atoms = Some(atom_list);
+                            zoom_ppm = match &obs.anchor {
+                                SpectralAnchor::Point1D { ppm, .. } => Some(*ppm),
+                                SpectralAnchor::Region1D { lo_ppm, hi_ppm } => {
+                                    Some(0.5 * (lo_ppm + hi_ppm))
+                                }
+                                SpectralAnchor::CrossPeak2D { f2_ppm, .. } => Some(*f2_ppm),
+                            };
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+
+    if let Some(atoms) = highlight_atoms {
+        state.highlighted_atom_indices = atoms.clone();
+        if let Some(octet) = octet_opt {
+            octet.highlighted_nmr_atoms = atoms.iter().copied().collect();
+            octet.hovered_atom_idx = atoms.first().copied();
+        }
+    }
+    if let Some(p) = zoom_ppm {
+        state.push_zoom_window(p - 0.12, p + 0.12);
+        state.fit_y_to_region(p - 0.08, p + 0.08);
+    }
+}
+
+fn render_simulation_inspector_tab(
+    ui: &mut egui::Ui,
+    state: &mut Stack1dState,
+    octet_opt: Option<&mut OctetDrawPanel>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new("Live GNN + HOSE 1D Simulation:")
+                .size(12.0)
+                .strong(),
+        );
+        if let Some(ref octet) = octet_opt {
+            let status_txt = if octet.is_prediction_debounce_pending() {
+                "Debouncing..."
+            } else {
+                "Synced"
+            };
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} | Solvent: {} | {:.1} MHz | Rev {}",
+                    status_txt,
+                    octet.prediction_solvent_opt().unwrap_or("Unreported"),
+                    octet.spectrometer_mhz,
+                    octet.prediction_revision
+                ))
+                .size(11.5),
+            );
+        }
+    });
+
+    if let Some(octet) = octet_opt {
+        if ui
+            .button(egui::RichText::new("Recompute Now").size(11.5))
+            .clicked()
+        {
+            octet.recompute_live_analytics();
+            state.last_synced_octet_revision = 0;
+        }
+        let mut click_atom: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("stack1d_sim_tab_scroll")
+            .max_height(175.0)
+            .show(ui, |ui| {
+                egui::Grid::new("stack1d_sim_tab_grid")
+                    .num_columns(5)
+                    .striped(true)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        for hdr in ["Nucleus", "Atoms", "Shift (ppm)", "Mult", "J (Hz)"] {
+                            ui.label(egui::RichText::new(hdr).size(11.5).strong());
+                        }
+                        ui.end_row();
+                        for (nuc, list) in [("1H", &octet.cached_1h), ("13C", &octet.cached_13c)] {
+                            for s in list {
+                                let at_lbl = s
+                                    .atom_indices
+                                    .iter()
+                                    .map(|&ai| {
+                                        octet
+                                            .scene
+                                            .atoms
+                                            .get(ai)
+                                            .map(|a| format!("{}{}", a.label, ai + 1))
+                                            .unwrap_or_else(|| format!("#{}", ai + 1))
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                if ui
+                                    .selectable_label(
+                                        s.atom_indices
+                                            .iter()
+                                            .any(|a| state.highlighted_atom_indices.contains(a)),
+                                        egui::RichText::new(nuc).size(11.5),
+                                    )
+                                    .clicked()
+                                {
+                                    click_atom = s.atom_indices.first().copied();
+                                }
+                                ui.label(egui::RichText::new(at_lbl).size(11.5));
+                                ui.label(
+                                    egui::RichText::new(format!("{:.3}", s.ppm))
+                                        .size(11.5)
+                                        .monospace(),
+                                );
+                                ui.label(egui::RichText::new(s.multiplicity.as_str()).size(11.5));
+                                let js = if s.couplings_hz.is_empty() {
+                                    "-".to_string()
+                                } else {
+                                    s.couplings_hz
+                                        .iter()
+                                        .map(|j| format!("{j:.1}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
+                                ui.label(egui::RichText::new(js).size(11.5).monospace());
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+        if let Some(ai) = click_atom {
+            state.highlight_from_atom(ai, octet);
+        }
+    } else if !state.fitted_signals.is_empty() {
+        ui.label(
+            egui::RichText::new(format!(
+                "{} fitted/simulated signals synchronized.",
+                state.fitted_signals.len()
+            ))
+            .size(11.5),
+        );
+    }
+}
+
+/// Draw the compact interactive 2D chemical structure inside Zone 2 Inspector with bidirectional
+/// highlight rings (`atom <-> 1D peak <-> 2D cross-peak`) and single-keystroke heteroatom hotkeys.
+fn draw_2d_structure_mini_panel(
+    ui: &mut egui::Ui,
+    state: &mut Stack1dState,
+    octet: &mut OctetDrawPanel,
+    paper_white: bool,
+) {
+    let w = ui.available_width().max(220.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 146.0), egui::Sense::click());
+    let painter = ui.painter_at(rect);
+    let bg = if paper_white {
+        egui::Color32::from_rgb(255, 255, 255)
+    } else {
+        egui::Color32::from_rgb(12, 18, 30)
+    };
+    let border = if paper_white {
+        egui::Color32::from_rgb(203, 213, 225)
+    } else {
+        egui::Color32::from_rgb(51, 65, 85)
+    };
+    painter.rect(
+        rect,
+        4.0,
+        bg,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    if octet.scene.atoms.is_empty() {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "No structure sketched",
+            egui::FontId::proportional(11.5),
+            egui::Color32::GRAY,
+        );
+        return;
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for a in &octet.scene.atoms {
+        if a.is_multi_center() {
+            continue;
+        }
+        min_x = min_x.min(a.x);
+        max_x = max_x.max(a.x);
+        min_y = min_y.min(a.y);
+        max_y = max_y.max(a.y);
+    }
+    let span_x = (max_x - min_x).max(2.0);
+    let span_y = (max_y - min_y).max(2.0);
+    let pad = 20.0_f32;
+    let scale = (((rect.width() - pad * 2.0) / span_x as f32)
+        .min((rect.height() - pad * 2.0) / span_y as f32))
+    .clamp(8.0, 34.0);
+    let cx_mol = 0.5 * (min_x + max_x);
+    let cy_mol = 0.5 * (min_y + max_y);
+    let to_scr = |xm: f64, ym: f64| -> egui::Pos2 {
+        egui::pos2(
+            rect.center().x + ((xm - cx_mol) as f32) * scale,
+            rect.center().y - ((ym - cy_mol) as f32) * scale,
+        )
+    };
+
+    let bond_col = if paper_white {
+        egui::Color32::from_rgb(15, 23, 42)
+    } else {
+        egui::Color32::from_rgb(226, 232, 240)
+    };
+    for b in &octet.scene.bonds {
+        let (Some(a1), Some(a2)) = (octet.scene.atoms.get(b.a), octet.scene.atoms.get(b.b)) else {
+            continue;
+        };
+        let p1 = to_scr(a1.x, a1.y);
+        let p2 = to_scr(a2.x, a2.y);
+        let d = p2 - p1;
+        let l = d.length().max(1.0);
+        let perp = egui::vec2(-d.y / l, d.x / l);
+        match b.order {
+            nmr_core::octet_render::BondOrder::Double => {
+                let off = perp * 2.0;
+                painter.line_segment([p1 + off, p2 + off], egui::Stroke::new(1.3, bond_col));
+                painter.line_segment([p1 - off, p2 - off], egui::Stroke::new(1.3, bond_col));
+            }
+            nmr_core::octet_render::BondOrder::Triple => {
+                let off = perp * 2.6;
+                painter.line_segment([p1, p2], egui::Stroke::new(1.3, bond_col));
+                painter.line_segment([p1 + off, p2 + off], egui::Stroke::new(1.2, bond_col));
+                painter.line_segment([p1 - off, p2 - off], egui::Stroke::new(1.2, bond_col));
+            }
+            nmr_core::octet_render::BondOrder::Aromatic => {
+                painter.line_segment([p1, p2], egui::Stroke::new(1.4, bond_col));
+                let off = perp * 2.2;
+                painter.line_segment(
+                    [p1 + off * 0.8 + d * 0.15, p2 + off * 0.8 - d * 0.15],
+                    egui::Stroke::new(1.0, bond_col),
+                );
+            }
+            _ => {
+                painter.line_segment([p1, p2], egui::Stroke::new(1.4, bond_col));
+            }
+        }
+    }
+
+    let mut hovered_ai: Option<usize> = None;
+    if let Some(hp) = resp.hover_pos() {
+        let mut best_d = 14.0_f32;
+        for (i, a) in octet.scene.atoms.iter().enumerate() {
+            if a.is_multi_center() {
+                continue;
+            }
+            let dist = to_scr(a.x, a.y).distance(hp);
+            if dist < best_d {
+                best_d = dist;
+                hovered_ai = Some(i);
+            }
+        }
+        if let Some(ai) = hovered_ai {
+            octet.hovered_atom_idx = Some(ai);
+            octet.hover_target = Some(HoverTarget::Atom(ai));
+        }
+    }
+
+    for (i, a) in octet.scene.atoms.iter().enumerate() {
+        if a.is_multi_center() {
+            continue;
+        }
+        let p = to_scr(a.x, a.y);
+        let is_hl = state.highlighted_atom_indices.contains(&i)
+            || octet.highlighted_nmr_atoms.contains(&i)
+            || octet.hovered_atom_idx == Some(i)
+            || octet.selected_atoms.contains(&i);
+        if is_hl {
+            let ring_col = if octet.hovered_atom_idx == Some(i) {
+                egui::Color32::from_rgb(245, 158, 11)
+            } else {
+                egui::Color32::from_rgb(56, 189, 248)
+            };
+            painter.circle_filled(
+                p,
+                9.5,
+                egui::Color32::from_rgba_unmultiplied(ring_col.r(), ring_col.g(), ring_col.b(), 44),
+            );
+            painter.circle_stroke(p, 9.5, egui::Stroke::new(1.8, ring_col));
+        }
+        if a.label != "C" || a.show_carbon || a.text.is_some() {
+            let txt = a.text.as_deref().unwrap_or(a.label.as_str());
+            let txt_col = match a.label.as_str() {
+                "N" => egui::Color32::from_rgb(59, 130, 246),
+                "O" => egui::Color32::from_rgb(239, 68, 68),
+                "S" => egui::Color32::from_rgb(202, 138, 4),
+                "F" | "Cl" => egui::Color32::from_rgb(22, 163, 74),
+                "Br" => egui::Color32::from_rgb(153, 27, 27),
+                "I" => egui::Color32::from_rgb(126, 34, 206),
+                _ => bond_col,
+            };
+            painter.circle_filled(p, 6.5, bg);
+            painter.text(
+                p,
+                egui::Align2::CENTER_CENTER,
+                txt,
+                egui::FontId::proportional(11.0),
+                txt_col,
+            );
+        }
+    }
+
+    if resp.clicked() {
+        if let Some(ai) = hovered_ai {
+            state.highlight_from_atom(ai, octet);
+        }
+    }
+
+    if resp.hovered() && !ui.ctx().egui_wants_keyboard_input() {
+        if let Some(ai) = hovered_ai.or(octet.hovered_atom_idx) {
+            let now_s = ui.input(|i| i.time);
+            let sym_opt = ui.input(|i| {
+                if i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt {
+                    return None;
+                }
+                if i.key_pressed(egui::Key::L) {
+                    Some("Cl")
+                } else if i.key_pressed(egui::Key::B) {
+                    Some(if i.modifiers.shift { "B" } else { "Br" })
+                } else {
+                    [
+                        (egui::Key::C, "C"),
+                        (egui::Key::N, "N"),
+                        (egui::Key::O, "O"),
+                        (egui::Key::S, "S"),
+                        (egui::Key::P, "P"),
+                        (egui::Key::F, "F"),
+                        (egui::Key::I, "I"),
+                    ]
+                    .into_iter()
+                    .find_map(|(k, s)| i.key_pressed(k).then_some(s))
+                }
+            });
+            if let Some(sym) = sym_opt {
+                if let Some(a) = octet.scene.atoms.get_mut(ai) {
+                    a.label = sym.to_string();
+                    a.text = None;
+                    a.show_carbon = sym == "C";
+                    octet.mark_structure_or_solvent_edited(now_s);
+                    state.last_synced_octet_revision = 0;
+                }
+            }
+        }
+    }
+}
+
+/// Draw the 2D HSQC cross-peak correlation mini-plot with bidirectional highlight rings and
+/// interactive 2D box lasso selection (`Spec 24 T30.3 + T30.6`).
+fn draw_2d_hsqc_mini_panel(
+    ui: &mut egui::Ui,
+    state: &mut Stack1dState,
+    octet: &mut OctetDrawPanel,
+    paper_white: bool,
+) {
+    let w = ui.available_width().max(220.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 122.0), egui::Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    let bg = if paper_white {
+        egui::Color32::from_rgb(248, 250, 252)
+    } else {
+        egui::Color32::from_rgb(10, 15, 26)
+    };
+    let border = if paper_white {
+        egui::Color32::from_rgb(148, 163, 184)
+    } else {
+        egui::Color32::from_rgb(51, 65, 85)
+    };
+    painter.rect(
+        rect,
+        4.0,
+        bg,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let plot = rect.shrink2(egui::vec2(26.0, 16.0));
+    let (f2_lo, f2_hi) = (0.0_f64, 10.5_f64);
+    let (f1_lo, f1_hi) = (0.0_f64, 175.0_f64);
+    let to_scr = |f2: f64, f1: f64| -> egui::Pos2 {
+        let tx = ((f2_hi - f2) / (f2_hi - f2_lo)).clamp(0.0, 1.0) as f32;
+        let ty = ((f1 - f1_lo) / (f1_hi - f1_lo)).clamp(0.0, 1.0) as f32;
+        egui::pos2(
+            plot.left() + tx * plot.width(),
+            plot.top() + ty * plot.height(),
+        )
+    };
+    let to_ppm = |pos: egui::Pos2| -> [f64; 2] {
+        let tx = ((pos.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0) as f64;
+        let ty = ((pos.y - plot.top()) / plot.height().max(1.0)).clamp(0.0, 1.0) as f64;
+        [f2_hi - tx * (f2_hi - f2_lo), f1_lo + ty * (f1_hi - f1_lo)]
+    };
+
+    painter.rect_stroke(
+        plot,
+        0.0,
+        egui::Stroke::new(0.8, border),
+        egui::StrokeKind::Inside,
+    );
+    let txt_col = if paper_white {
+        egui::Color32::from_rgb(51, 65, 85)
+    } else {
+        egui::Color32::from_rgb(148, 163, 184)
+    };
+    painter.text(
+        egui::pos2(plot.left() + 3.0, plot.top() + 2.0),
+        egui::Align2::LEFT_TOP,
+        "2D HSQC (drag box lasso)",
+        egui::FontId::proportional(11.0),
+        txt_col,
+    );
+    painter.text(
+        egui::pos2(rect.left() + 3.0, plot.center().y),
+        egui::Align2::LEFT_CENTER,
+        "13C",
+        egui::FontId::monospace(11.0),
+        txt_col,
+    );
+
+    let mut hovered_cp: Option<usize> = None;
+    if let Some(hp) = resp.hover_pos() {
+        let mut best_d = 12.0_f32;
+        for (i, cp) in state.cross_peaks_2d.iter().enumerate() {
+            let d = to_scr(cp.f2_ppm, cp.f1_ppm).distance(hp);
+            if d < best_d {
+                best_d = d;
+                hovered_cp = Some(i);
+            }
+        }
+        state.hovered_cross_peak_idx = hovered_cp;
+    }
+
+    for (i, cp) in state.cross_peaks_2d.iter().enumerate() {
+        let p = to_scr(cp.f2_ppm, cp.f1_ppm);
+        let atom_hl = cp
+            .atom_indices
+            .iter()
+            .any(|a| state.highlighted_atom_indices.contains(a));
+        let is_hl = atom_hl
+            || state.selected_cross_peak_idx == Some(i)
+            || state.hovered_cross_peak_idx == Some(i);
+        let dot_col = if is_hl {
+            egui::Color32::from_rgb(245, 158, 11)
+        } else {
+            egui::Color32::from_rgb(14, 165, 233)
+        };
+        painter.circle_filled(p, 3.8, dot_col);
+        if is_hl {
+            painter.circle_stroke(
+                p,
+                8.5,
+                egui::Stroke::new(1.6, egui::Color32::from_rgb(56, 189, 248)),
+            );
+        }
+    }
+
+    if let Some(sel) = &state.active_region_selection {
+        if let (Some(f1_lo_s), Some(f1_hi_s)) = (sel.f1_lo_ppm, sel.f1_hi_ppm) {
+            let r =
+                egui::Rect::from_two_pos(to_scr(sel.hi_ppm, f1_lo_s), to_scr(sel.lo_ppm, f1_hi_s));
+            painter.rect(
+                r,
+                2.0,
+                egui::Color32::from_rgba_unmultiplied(14, 165, 233, 38),
+                egui::Stroke::new(1.4, egui::Color32::from_rgb(14, 165, 233)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+    if let (Some(a), Some(b)) = (
+        state.active_2d_lasso_drag_start,
+        state.active_2d_lasso_drag_current,
+    ) {
+        let r = egui::Rect::from_two_pos(to_scr(a[0], a[1]), to_scr(b[0], b[1]));
+        painter.rect(
+            r,
+            2.0,
+            egui::Color32::from_rgba_unmultiplied(56, 189, 248, 45),
+            egui::Stroke::new(1.5, egui::Color32::from_rgb(56, 189, 248)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    if resp.drag_started() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let pt = to_ppm(p);
+            state.active_2d_lasso_drag_start = Some(pt);
+            state.active_2d_lasso_drag_current = Some(pt);
+        }
+    }
+    if resp.dragged() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            state.active_2d_lasso_drag_current = Some(to_ppm(p));
+        }
+    }
+    if resp.drag_stopped() {
+        if let (Some(a), Some(b)) = (
+            state.active_2d_lasso_drag_start.take(),
+            state.active_2d_lasso_drag_current.take(),
+        ) {
+            state.select_region_window_2d(a[0], b[0], a[1], b[1], Some(ExperimentKind::Hsqc));
+        }
+    } else if resp.clicked() {
+        if let Some(cp_i) = hovered_cp {
+            state.highlight_from_cross_peak(cp_i, octet);
+        }
+    }
+}
+
+/// Zone 2 Right Inspector: interactive 2D structure + 2D HSQC cross-peak plot, provisional fit
+/// diagnostics (RMS residual, H-count discrepancies, unassigned lines), and zoomed Signal detail
+/// card with signed couplings and 1-click QM Refine.
+fn draw_small_molecule_zone2_inspector(
+    ui: &mut egui::Ui,
+    state: &mut Stack1dState,
+    octet: &mut OctetDrawPanel,
+    paper_white: bool,
+) {
+    egui::ScrollArea::vertical()
+        .id_salt("small_mol_zone2_scroll")
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new("2D Structure & Cross-Links")
+                    .size(12.5)
+                    .strong(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for (lbl, tid) in [
+                    ("Ph", "benzene"),
+                    ("Cy", "cyclohexane"),
+                    ("C5", "cyclopentane"),
+                    ("Py", "pyridine"),
+                ] {
+                    if ui.button(egui::RichText::new(lbl).size(11.0)).clicked() {
+                        octet.stamp_quick_ring(tid);
+                        state.last_synced_octet_revision = 0;
+                    }
+                }
+                for grp in ["OH", "OMe", "NH2", "CO2H", "CF3", "CN"] {
+                    if ui
+                        .button(egui::RichText::new(format!("+{grp}")).size(11.0))
+                        .clicked()
+                    {
+                        octet.sprout_functional_group(grp);
+                        state.last_synced_octet_revision = 0;
+                    }
+                }
+            });
+
+            draw_2d_structure_mini_panel(ui, state, octet, paper_white);
+            ui.add_space(4.0);
+            draw_2d_hsqc_mini_panel(ui, state, octet, paper_white);
+            ui.add_space(6.0);
+
+            let (rms_opt, meas_h_opt, h_disc_opt, unassigned_cnt) =
+                state.provisional_fit_diagnostics();
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new("Fit Diagnostics").size(12.0).strong());
+                egui::Grid::new("small_mol_diag_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 2.0])
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("RMS Residual:").size(11.5));
+                        ui.label(
+                            egui::RichText::new(
+                                rms_opt
+                                    .map(|r| format!("{r:.4e}"))
+                                    .unwrap_or_else(|| "-".to_string()),
+                            )
+                            .size(11.5)
+                            .monospace(),
+                        );
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("H Count (Exp/Meas):").size(11.5));
+                        let exp_txt = state
+                            .expected_formula_protons
+                            .map(|h| format!("{h}H"))
+                            .unwrap_or_else(|| "-".to_string());
+                        let meas_txt = meas_h_opt
+                            .map(|h| format!("{h:.2}H"))
+                            .unwrap_or_else(|| "-".to_string());
+                        let diff_txt = h_disc_opt
+                            .map(|d| format!(" ({d:+.2}H)"))
+                            .unwrap_or_default();
+                        let h_col = if h_disc_opt.is_some_and(|d| d.abs() > 0.45) {
+                            egui::Color32::from_rgb(234, 88, 12)
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("{exp_txt} / {meas_txt}{diff_txt}"))
+                                .size(11.5)
+                                .monospace()
+                                .color(h_col),
+                        );
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Unassigned Lines:").size(11.5));
+                        ui.label(
+                            egui::RichText::new(format!("{unassigned_cnt}"))
+                                .size(11.5)
+                                .monospace(),
+                        );
+                        ui.end_row();
+                    });
+            });
+            ui.add_space(6.0);
+
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new("Signal Detail").size(12.0).strong());
+                if let Some(sig_idx) = state.selected_signal_idx {
+                    if let Some(sig) = state.fitted_signals.get(sig_idx).cloned() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} @ {:.4} ppm ({})",
+                                sig.atom_label, sig.center_ppm, sig.multiplicity
+                            ))
+                            .size(11.5)
+                            .strong(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "FWHM {:.2} Hz | RMS {:.3e} | R2 {:.4}{}",
+                                sig.fwhm_hz,
+                                sig.rms_residual,
+                                sig.r_squared,
+                                if sig.qm_refined { " [QM Refined]" } else { "" }
+                            ))
+                            .size(11.0)
+                            .monospace(),
+                        );
+                        ui.label(
+                            egui::RichText::new("Signed Scalar Couplings:")
+                                .size(11.0)
+                                .weak(),
+                        );
+                        if sig.signed_couplings_hz.is_empty() {
+                            ui.label(
+                                egui::RichText::new("Singlet (no resolved J)")
+                                    .size(11.0)
+                                    .weak(),
+                            );
+                        } else {
+                            for (k, &j) in sig.signed_couplings_hz.iter().enumerate() {
+                                ui.label(
+                                    egui::RichText::new(format!("J{} = {:+.2} Hz", k + 1, j))
+                                        .size(11.5)
+                                        .monospace(),
+                                );
+                            }
+                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(egui::RichText::new("Refine (QM)").size(11.5))
+                                .on_hover_text("Run quantum-mechanical fit_qm_multiplet in window")
+                                .clicked()
+                            {
+                                let _ = state.refine_signal_with_qm(sig_idx);
+                            }
+                            if ui.button(egui::RichText::new("Zoom").size(11.5)).clicked() {
+                                state.zoom_to_signal(sig_idx);
+                            }
+                        });
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new("Select any 1D signal, peak, or atom to inspect.")
+                            .size(11.5)
+                            .weak(),
+                    );
+                }
+            });
+        });
+}
+
+/// Render the Unified 3-Zone Small-Molecule QM Workbench (`Spec 24 T30.3 + T30.6`):
+/// - Zone 1 (Left Upper): Main 1D Canvas (`Measured`, `Fitted`, `Residual` overlays + Region Lasso)
+/// - Zone 2 (Right): Interactive 2D Structure, 2D HSQC cross-peaks, Diagnostics, Signal Detail
+/// - Zone 3 (Left Lower): Coordinated 6-tab Drawer (`Signals / Peaks / Integrals / Assignments / Residuals / Simulation`)
+pub fn render_small_molecule_3zone_workbench(
+    ui: &mut egui::Ui,
+    state: &mut Stack1dState,
+    octet: &mut OctetDrawPanel,
+) {
+    state.small_mol_3zone_mode = true;
+    if !matches!(
+        state.selected_inspector_tab,
+        InspectorTab1d::Signals
+            | InspectorTab1d::Peaks
+            | InspectorTab1d::Integrals
+            | InspectorTab1d::Assignments
+            | InspectorTab1d::Residuals
+            | InspectorTab1d::Simulation
+    ) {
+        state.selected_inspector_tab = InspectorTab1d::Signals;
+    }
+    state.sync_from_octet_workbench(octet, &[]);
+    let paper_white = resolve_paper_white(state, ui.ctx());
+
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button(egui::RichText::new("Sketch View").size(12.0))
+            .on_hover_text("Return to the full 2D Octet drawing canvas")
+            .clicked()
+        {
+            octet.show_unified_workbench = false;
+            state.small_mol_3zone_mode = false;
+        }
+        ui.separator();
+        ui.checkbox(
+            &mut state.show_measured_trace,
+            egui::RichText::new("Measured").size(12.0),
+        );
+        ui.checkbox(
+            &mut state.show_fitted_trace,
+            egui::RichText::new("Fitted").size(12.0),
+        );
+        ui.checkbox(
+            &mut state.show_residual_trace,
+            egui::RichText::new("Residual").size(12.0),
+        );
+        ui.separator();
+        let lasso_active = state.tool_mode == ToolMode1d::RegionLasso;
+        if ui
+            .selectable_label(lasso_active, egui::RichText::new("Lasso [L]").size(12.0))
+            .clicked()
+        {
+            state.select_tool_mode(if lasso_active {
+                ToolMode1d::Zoom
+            } else {
+                ToolMode1d::RegionLasso
+            });
+        }
+        if ui
+            .add_enabled(
+                state.active_region_selection.is_some(),
+                egui::Button::new(egui::RichText::new("Copy Selection Context").size(12.0)),
+            )
+            .on_hover_text("Copy active 1D/2D region lasso markdown summary to clipboard")
+            .clicked()
+        {
+            if let Some(md) = state.copy_selection_context_markdown() {
+                ui.ctx().copy_text(md);
+            }
+        }
+        ui.separator();
+        let cur_solv = octet.prediction_solvent_opt().unwrap_or("Unreported");
+        let mut next_solv: Option<String> = None;
+        egui::ComboBox::from_id_salt("workbench3zone_solvent_combo")
+            .selected_text(egui::RichText::new(cur_solv).size(11.5))
+            .width(92.0)
+            .show_ui(ui, |ui| {
+                for (val, lbl) in [
+                    ("CDCl3", "CDCl3"),
+                    ("DMSO-d6", "DMSO-d6"),
+                    ("D2O", "D2O"),
+                    ("CD3OD", "CD3OD"),
+                    ("Acetone-d6", "Acetone-d6"),
+                    ("CD3CN", "CD3CN"),
+                    ("C6D6", "C6D6"),
+                ] {
+                    if ui
+                        .selectable_label(cur_solv == val, egui::RichText::new(lbl).size(11.5))
+                        .clicked()
+                    {
+                        next_solv = Some(val.to_string());
+                    }
+                }
+            });
+        if let Some(s) = next_solv {
+            let now_s = ui.input(|i| i.time);
+            octet.set_prediction_solvent_debounced(s, now_s);
+        }
+        if ui
+            .selectable_label(
+                octet.show_hotkey_legend,
+                egui::RichText::new("Hotkeys (?)").size(11.5),
+            )
+            .clicked()
+        {
+            octet.show_hotkey_legend = !octet.show_hotkey_legend;
+        }
+    });
+    ui.separator();
+
+    let avail = ui.available_size();
+    let right_w = if state.show_right_small_mol_inspector {
+        (avail.x * 0.34).clamp(285.0, 410.0)
+    } else {
+        0.0
+    };
+    let left_w = (avail.x - right_w - 8.0).max(320.0);
+
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(left_w, avail.y.max(320.0)),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                let saved_drawer = state.show_1d_analysis_drawer;
+                state.show_1d_analysis_drawer = true;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    render_left_vnmrj_rail_1d(ui, state, paper_white);
+                    paint_interactive_1d_canvas(ui, state, paper_white);
+                });
+                state.show_1d_analysis_drawer = saved_drawer;
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let sg_lbl = format!("Signals ({})", state.fitted_signals.len());
+                    let pk_lbl = format!("Peaks ({})", state.picked_peaks.len());
+                    let in_lbl = format!("Integrals ({})", state.roi_regions.len());
+                    let rs_lbl = format!("Residuals ({})", state.residual_windows.len());
+                    for tab in InspectorTab1d::SMALL_MOL_TABS {
+                        let lbl = match tab {
+                            InspectorTab1d::Signals => sg_lbl.as_str(),
+                            InspectorTab1d::Peaks => pk_lbl.as_str(),
+                            InspectorTab1d::Integrals => in_lbl.as_str(),
+                            InspectorTab1d::Residuals => rs_lbl.as_str(),
+                            other => other.label(),
+                        };
+                        if draw_folder_tab_themed(
+                            ui,
+                            lbl,
+                            state.selected_inspector_tab == tab,
+                            paper_white,
+                        )
+                        .clicked()
+                        {
+                            state.selected_inspector_tab = tab;
+                        }
+                    }
+                });
+                egui::Frame::group(ui.style()).show(ui, |ui| match state.selected_inspector_tab {
+                    InspectorTab1d::Signals => {
+                        render_signals_inspector_tab(ui, state, Some(octet));
+                    }
+                    InspectorTab1d::Peaks => render_peaks_inspector_tab(ui, state),
+                    InspectorTab1d::Integrals => render_integrals_inspector_tab(ui, state),
+                    InspectorTab1d::Assignments => {
+                        render_assignments_inspector_tab(ui, state, Some(octet));
+                    }
+                    InspectorTab1d::Residuals => render_residuals_inspector_tab(ui, state),
+                    InspectorTab1d::Simulation => {
+                        render_simulation_inspector_tab(ui, state, Some(octet));
+                    }
+                    InspectorTab1d::Multiplets => render_multiplets_inspector_tab(ui, state),
+                    InspectorTab1d::PhaseBaseline => {
+                        render_phase_baseline_inspector_tab(ui, state);
+                    }
+                    InspectorTab1d::MultiTraceStack => {
+                        render_multitrace_stack_inspector_tab(ui, state);
+                    }
+                });
+            },
+        );
+
+        if state.show_right_small_mol_inspector {
+            ui.separator();
+            ui.allocate_ui_with_layout(
+                egui::vec2(right_w, avail.y.max(320.0)),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    draw_small_molecule_zone2_inspector(ui, state, octet, paper_white);
+                },
+            );
+        }
+    });
+}
+
 fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, paper_white: bool) {
     state.last_label_rects.clear();
     let theme = CanvasTheme1d::new(paper_white);
     let avail_w = ui.available_width().max(280.0);
-    let canvas_h = if state.show_1d_analysis_drawer {
+    let canvas_h = if state.small_mol_3zone_mode {
+        (ui.available_height() * 0.50).clamp(240.0, 420.0)
+    } else if state.show_1d_analysis_drawer {
         (ui.available_height() * 0.64).clamp(360.0, 720.0)
     } else {
         (ui.available_height() - 4.0).clamp(360.0, 1600.0)
@@ -7490,6 +10369,8 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
             state.active_ref_popover = None;
             state.active_integral_popover = None;
             state.active_multiplet_drag_start_ppm = None;
+            state.active_lasso_drag_start_ppm = None;
+            state.active_lasso_drag_current_ppm = None;
             state.dragging_peak_idx = None;
             state.selected_peak_idx = None;
         }
@@ -8091,6 +10972,9 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                                 pre_snap.map(|s| (ui.input(|i| i.time), pos, s));
                         }
                         state.selected_inspector_tab = InspectorTab1d::Peaks;
+                    } else if state.tool_mode == ToolMode1d::RegionLasso && !shift_held && !sec_down
+                    {
+                        state.select_region_window(click_ppm - 0.08, click_ppm + 0.08);
                     } else if state.tool_mode == ToolMode1d::Zoom
                         && !shift_held
                         && !space_held
@@ -8151,6 +11035,21 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                             && !sec_down
                         {
                             state.active_roi_drag_start_ppm = Some(screen_x_to_ppm(pos.x, lo, hi));
+                            state.active_zoom_drag_start_ppm = None;
+                            state.active_zoom_drag_start_pos = None;
+                        } else if state.tool_mode == ToolMode1d::RegionLasso
+                            && !pan_drag_wanted
+                            && !sec_down
+                        {
+                            let start_x = ui
+                                .input(|i| i.pointer.press_origin())
+                                .map(|o| o.x)
+                                .unwrap_or(pos.x);
+                            let p0 = screen_x_to_ppm(start_x, lo, hi);
+                            let p1 = screen_x_to_ppm(pos.x, lo, hi);
+                            state.active_lasso_drag_start_ppm = Some(p0);
+                            state.active_lasso_drag_current_ppm = Some(p1);
+                            state.active_roi_drag_start_ppm = None;
                             state.active_zoom_drag_start_ppm = None;
                             state.active_zoom_drag_start_pos = None;
                         } else if !pan_drag_wanted
@@ -8219,6 +11118,11 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                     .clamp(0.12, 0.94);
                 }
             }
+            if state.active_lasso_drag_start_ppm.is_some() {
+                if let Some(pos) = ptr_pos {
+                    state.active_lasso_drag_current_ppm = Some(screen_x_to_ppm(pos.x, lo, hi));
+                }
+            }
         }
 
         // Drag completion
@@ -8241,6 +11145,13 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
             {
                 let end_ppm = screen_x_to_ppm(end_pos.x, lo, hi);
                 state.add_integral_region_drag(start_ppm, end_ppm);
+            }
+            if let (Some(start_ppm), Some(end_pos)) =
+                (state.active_lasso_drag_start_ppm.take(), ptr_pos)
+            {
+                state.active_lasso_drag_current_ppm = None;
+                let end_ppm = screen_x_to_ppm(end_pos.x, lo, hi);
+                state.select_region_window(start_ppm, end_ppm);
             }
             if let (Some(start_ppm), Some(s_pos), Some(end_pos)) = (
                 state.active_zoom_drag_start_ppm.take(),
@@ -8419,82 +11330,88 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
             let v_off_px = -(tr.vertical_offset as f32) * plot_rect.height() * 0.5;
             let color = theme.trace_color(t_idx, tr.color_rgba);
 
-            if state.view_mode == Stack1dViewMode::DifferenceSpectrum {
-                let diff = compute_difference_trace(
-                    tr,
-                    &state.traces[ref_idx],
-                    state.diff_alpha_mode,
-                    state.manual_alpha,
-                );
-                if state.show_scaled_ref_overlay && t_idx != ref_idx {
-                    let mut scaled_ref = state.traces[ref_idx].clone();
-                    scaled_ref.scale *= diff.alpha;
-                    let ref_pts = scaled_ref.decimate_for_viewport(lo, hi, max_cols);
-                    if ref_pts.len() >= 2 {
-                        let screen_ref: Vec<egui::Pos2> = ref_pts
+            if state.show_measured_trace {
+                if state.view_mode == Stack1dViewMode::DifferenceSpectrum {
+                    let diff = compute_difference_trace(
+                        tr,
+                        &state.traces[ref_idx],
+                        state.diff_alpha_mode,
+                        state.manual_alpha,
+                    );
+                    if state.show_scaled_ref_overlay && t_idx != ref_idx {
+                        let mut scaled_ref = state.traces[ref_idx].clone();
+                        scaled_ref.scale *= diff.alpha;
+                        let ref_pts = scaled_ref.decimate_for_viewport(lo, hi, max_cols);
+                        if ref_pts.len() >= 2 {
+                            let screen_ref: Vec<egui::Pos2> = ref_pts
+                                .into_iter()
+                                .map(|(p, val)| {
+                                    egui::pos2(
+                                        ppm_to_screen_x(p),
+                                        y_base + v_off_px
+                                            - ((val + diff.beta) * y_px_per_unit) as f32,
+                                    )
+                                })
+                                .collect();
+                            plot_painter.add(egui::Shape::line(
+                                screen_ref,
+                                egui::Stroke::new(
+                                    1.0,
+                                    egui::Color32::from_rgba_unmultiplied(148, 163, 184, 120),
+                                ),
+                            ));
+                        }
+                    }
+                    let diff_tr = Trace1d::new(
+                        tr.id.clone(),
+                        tr.label.clone(),
+                        tr.covariate,
+                        diff.ppm,
+                        diff.diff_intensities,
+                    );
+                    let pts = diff_tr.decimate_for_viewport(lo, hi, max_cols);
+                    if pts.len() >= 2 {
+                        let screen_pts: Vec<egui::Pos2> = pts
                             .into_iter()
                             .map(|(p, val)| {
                                 egui::pos2(
                                     ppm_to_screen_x(p),
-                                    y_base + v_off_px - ((val + diff.beta) * y_px_per_unit) as f32,
+                                    y_base + v_off_px - (val * y_px_per_unit) as f32,
                                 )
                             })
                             .collect();
-                        plot_painter.add(egui::Shape::line(
-                            screen_ref,
-                            egui::Stroke::new(
-                                1.0,
-                                egui::Color32::from_rgba_unmultiplied(148, 163, 184, 120),
-                            ),
-                        ));
+                        plot_painter
+                            .add(egui::Shape::line(screen_pts, egui::Stroke::new(1.3, color)));
                     }
-                }
-                let diff_tr = Trace1d::new(
-                    tr.id.clone(),
-                    tr.label.clone(),
-                    tr.covariate,
-                    diff.ppm,
-                    diff.diff_intensities,
-                );
-                let pts = diff_tr.decimate_for_viewport(lo, hi, max_cols);
-                if pts.len() >= 2 {
-                    let screen_pts: Vec<egui::Pos2> = pts
-                        .into_iter()
-                        .map(|(p, val)| {
+                } else {
+                    let pts = tr.decimate_for_viewport(lo, hi, max_cols);
+                    if pts.len() >= 2 {
+                        let screen_pts: Vec<egui::Pos2> = pts
+                            .into_iter()
+                            .map(|(p, val)| {
+                                egui::pos2(
+                                    ppm_to_screen_x(p) + dx_px,
+                                    y_base + dy_px + v_off_px - (val * y_px_per_unit) as f32,
+                                )
+                            })
+                            .collect();
+                        plot_painter
+                            .add(egui::Shape::line(screen_pts, egui::Stroke::new(1.3, color)));
+                    }
+                    if state.view_mode == Stack1dViewMode::StackedOffset {
+                        plot_painter.text(
                             egui::pos2(
-                                ppm_to_screen_x(p),
-                                y_base + v_off_px - (val * y_px_per_unit) as f32,
-                            )
-                        })
-                        .collect();
-                    plot_painter.add(egui::Shape::line(screen_pts, egui::Stroke::new(1.3, color)));
-                }
-            } else {
-                let pts = tr.decimate_for_viewport(lo, hi, max_cols);
-                if pts.len() >= 2 {
-                    let screen_pts: Vec<egui::Pos2> = pts
-                        .into_iter()
-                        .map(|(p, val)| {
-                            egui::pos2(
-                                ppm_to_screen_x(p) + dx_px,
-                                y_base + dy_px + v_off_px - (val * y_px_per_unit) as f32,
-                            )
-                        })
-                        .collect();
-                    plot_painter.add(egui::Shape::line(screen_pts, egui::Stroke::new(1.3, color)));
-                }
-                if state.view_mode == Stack1dViewMode::StackedOffset {
-                    plot_painter.text(
-                        egui::pos2(
-                            (plot_rect.right() - 8.0 + dx_px.min(0.0)).min(plot_rect.right() - 4.0),
-                            (y_base + dy_px + v_off_px - 2.0)
-                                .clamp(plot_rect.top() + 8.0, plot_rect.bottom() - 4.0),
-                        ),
-                        egui::Align2::RIGHT_BOTTOM,
-                        &tr.label,
-                        egui::FontId::monospace(TYPE_CAPTION_PX),
-                        color,
-                    );
+                                (plot_rect.right() - 8.0 + dx_px.min(0.0))
+                                    .min(plot_rect.right() - 4.0),
+                                (y_base + dy_px + v_off_px - 2.0)
+                                    .clamp(plot_rect.top() + 8.0, plot_rect.bottom() - 4.0),
+                            ),
+                            egui::Align2::RIGHT_BOTTOM,
+                            &tr.label,
+                            egui::FontId::monospace(TYPE_CAPTION_PX),
+                            color,
+                        );
+                    }
                 }
             }
         }
@@ -8549,6 +11466,80 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                     egui::FontId::monospace(TYPE_CAPTION_PX),
                     pred_col,
                 );
+            }
+        }
+
+        // Zone 1 Model Fitted Trace & Aligned Residual Difference Overlays (`Spec 24 T30.3`)
+        if !state.fitted_trace_ppm.is_empty()
+            && state.fitted_trace_ppm.len() == state.fitted_trace_intensities.len()
+        {
+            let fit_samples: Vec<(f64, f64)> = state
+                .fitted_trace_ppm
+                .iter()
+                .zip(state.fitted_trace_intensities.iter())
+                .filter(|(&p, _)| p >= lo && p <= hi)
+                .map(|(&p, &v)| (p, v))
+                .collect();
+            if state.show_fitted_trace && fit_samples.len() >= 2 {
+                let fit_col = if paper_white {
+                    egui::Color32::from_rgb(234, 88, 12)
+                } else {
+                    egui::Color32::from_rgb(251, 146, 60)
+                };
+                let fit_pts: Vec<egui::Pos2> = fit_samples
+                    .iter()
+                    .map(|&(p, v)| {
+                        egui::pos2(ppm_to_screen_x(p), y_base - (v * y_px_per_unit) as f32)
+                    })
+                    .collect();
+                plot_painter.add(egui::Shape::line(fit_pts, egui::Stroke::new(1.5, fit_col)));
+            }
+            if state.show_residual_trace
+                && state.residual_trace_intensities.len() == state.fitted_trace_ppm.len()
+            {
+                let res_samples: Vec<(f64, f64)> = state
+                    .fitted_trace_ppm
+                    .iter()
+                    .zip(state.residual_trace_intensities.iter())
+                    .filter(|(&p, _)| p >= lo && p <= hi)
+                    .map(|(&p, &r)| (p, r))
+                    .collect();
+                if res_samples.len() >= 2 {
+                    let res_base_y = if (plot_rect.bottom() - y_base) >= 34.0 {
+                        0.5 * (y_base + plot_rect.bottom())
+                    } else {
+                        (plot_rect.top() + 26.0).min(y_base - 18.0)
+                    };
+                    let res_col = if paper_white {
+                        egui::Color32::from_rgb(147, 51, 234)
+                    } else {
+                        egui::Color32::from_rgb(217, 70, 239)
+                    };
+                    plot_painter.line_segment(
+                        [
+                            egui::pos2(plot_rect.left(), res_base_y),
+                            egui::pos2(plot_rect.right(), res_base_y),
+                        ],
+                        egui::Stroke::new(
+                            0.7,
+                            egui::Color32::from_rgba_unmultiplied(148, 163, 184, 120),
+                        ),
+                    );
+                    let res_pts: Vec<egui::Pos2> = res_samples
+                        .iter()
+                        .map(|&(p, r)| {
+                            egui::pos2(ppm_to_screen_x(p), res_base_y - (r * y_px_per_unit) as f32)
+                        })
+                        .collect();
+                    plot_painter.add(egui::Shape::line(res_pts, egui::Stroke::new(1.25, res_col)));
+                    plot_painter.text(
+                        egui::pos2(plot_rect.left() + 6.0, res_base_y - 2.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        "Residual",
+                        egui::FontId::monospace(TYPE_CAPTION_PX),
+                        res_col,
+                    );
+                }
             }
         }
     }
@@ -8960,12 +11951,16 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         }
     }
 
-    // Active drag rubber-band preview for Integrate [I] or Multiplet [M]
+    // Active drag rubber-band preview for Integrate [I], Multiplet [M], or Region Lasso [L]
     for (drag_start, band_col) in [
         (state.active_roi_drag_start_ppm, theme.integral_curve),
         (
             state.active_multiplet_drag_start_ppm,
             theme.multiplet_border,
+        ),
+        (
+            state.active_lasso_drag_start_ppm,
+            egui::Color32::from_rgb(14, 165, 233),
         ),
     ] {
         if let (Some(start_ppm), Some(cur_pos)) = (drag_start, resp.interact_pointer_pos()) {
@@ -8983,6 +11978,32 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                 egui::Color32::from_rgba_unmultiplied(band_col.r(), band_col.g(), band_col.b(), 32),
                 egui::Stroke::new(1.4, band_col),
                 egui::StrokeKind::Inside,
+            );
+        }
+    }
+
+    // Committed T30.6 UI region lasso overlay band
+    if let Some(ref sel) = state.active_region_selection {
+        let sx0 = ppm_to_screen_x(sel.hi_ppm).clamp(plot_rect.left(), plot_rect.right());
+        let sx1 = ppm_to_screen_x(sel.lo_ppm).clamp(plot_rect.left(), plot_rect.right());
+        if (sx1 - sx0) >= 2.0 && sel.hi_ppm >= lo && sel.lo_ppm <= hi {
+            let lasso_col = egui::Color32::from_rgb(14, 165, 233);
+            plot_painter.rect(
+                egui::Rect::from_min_max(
+                    egui::pos2(sx0, plot_rect.top()),
+                    egui::pos2(sx1, plot_rect.bottom()),
+                ),
+                2.0,
+                egui::Color32::from_rgba_unmultiplied(14, 165, 233, 24),
+                egui::Stroke::new(1.2, lasso_col),
+                egui::StrokeKind::Inside,
+            );
+            plot_painter.text(
+                egui::pos2(sx0 + 4.0, plot_rect.top() + 4.0),
+                egui::Align2::LEFT_TOP,
+                format!("Lasso {:.2}..{:.2}", sel.lo_ppm, sel.hi_ppm),
+                egui::FontId::monospace(TYPE_CAPTION_PX),
+                lasso_col,
             );
         }
     }

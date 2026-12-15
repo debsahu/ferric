@@ -51,6 +51,7 @@ use nmr_core::csp::{
     LigandSeriesCondition, LigandSeriesConfig, ResidueCspTrajectory, SparkyPeakRecord,
 };
 use nmr_core::evaluate::{score, to_reference, Metrics};
+use nmr_core::evidence_graph::{EvidenceGraph, ExperimentKind};
 use nmr_core::evo_graph::{assign_evo_graph_from_peaks, EvoGraphConfig};
 use nmr_core::fid::read_bruker_fid_2d_from_bytes;
 use nmr_core::fid::read_bruker_fid_3d_from_bytes;
@@ -202,8 +203,9 @@ use nmr_gui::{
     },
     ss_ribbon_widget::{SsRibbonPanel, SsRibbonState, SsRibbonWorkspaceInput},
     stack1d_panel::{
-        build_kinetics_demo_traces, render_stack1d_panel, AttachedSpectrum1d, InspectorTab1d,
-        Stack1dState, Stack1dUndoSnapshot, Stack1dViewMode, ToolMode1d, Trace1d,
+        build_kinetics_demo_traces, render_small_molecule_3zone_workbench, render_stack1d_panel,
+        AttachedSpectrum1d, CrossPeak2dLink, InspectorTab1d, Stack1dState, Stack1dUndoSnapshot,
+        Stack1dViewMode, ToolMode1d, Trace1d, UiRegionSelection,
     },
     strip_tiler::{
         compute_nice_strip_ticks, strip_vertical_axis_metadata, CaCbSourceMode, StripSpectra3D,
@@ -11322,6 +11324,82 @@ impl NmrWorkbenchApp {
         }
     }
 
+    /// Clean accessor exposing the latest committed 1D / 2D UI region lasso (`Spec 24 T30.6`)
+    /// so `mcp_bridge` can serialize `ActiveRegionSelection` without copying GUI internals.
+    #[allow(dead_code)]
+    pub fn active_region_selection(&self) -> Option<&UiRegionSelection> {
+        self.stack1d_panel.active_region_selection()
+    }
+
+    /// Clean accessor exposing the active small-molecule [`EvidenceGraph`] (`Spec 24 T30.3 / T30.6`).
+    #[allow(dead_code)]
+    pub fn active_evidence_graph(&self) -> Option<&EvidenceGraph> {
+        self.stack1d_panel.active_evidence_graph()
+    }
+
+    /// Replace the active small-molecule [`EvidenceGraph`] on the 1D workbench state.
+    #[allow(dead_code)]
+    pub fn set_evidence_graph(&mut self, graph: EvidenceGraph) {
+        self.stack1d_panel.set_evidence_graph(graph);
+    }
+
+    fn collect_2d_cross_peak_links(&self) -> Vec<CrossPeak2dLink> {
+        self.peaks
+            .iter()
+            .enumerate()
+            .filter(|(_, pk)| pk.c.is_none())
+            .map(|(idx, pk)| CrossPeak2dLink {
+                id: format!("pk2d_{idx}"),
+                experiment: ExperimentKind::Hsqc,
+                f2_ppm: pk.h,
+                f1_ppm: pk.n,
+                intensity: 1.0,
+                atom_indices: Vec::new(),
+                observation_id: None,
+                target_id: None,
+                label: format!("H{:.2}/X{:.1}", pk.h, pk.n),
+            })
+            .collect()
+    }
+
+    fn refresh_live_sketch_1d_trace_if_active(&mut self) {
+        let should_sync_live = self.stack1d_panel.traces.is_empty()
+            || self
+                .stack1d_panel
+                .traces
+                .iter()
+                .any(|t| t.id == "octet_live_1h");
+        if !should_sync_live || self.octet_app.cached_1h.is_empty() {
+            return;
+        }
+        let mhz = self.octet_app.spectrometer_mhz.max(100.0);
+        let solv_owned = self.octet_app.prediction_solvent_opt().map(str::to_string);
+        if let Ok((spec1d, _lbl)) = self.octet_app.predict_1d_from_current_scene_with_solvent(
+            false,
+            mhz,
+            solv_owned.as_deref(),
+        ) {
+            let mut tr = Trace1d::from_spectrum1d("octet_live_1h", 0.0, spec1d).with_demo(true);
+            tr.label = "Live 1H (Predicted)".to_string();
+            if let Some(pos) = self
+                .stack1d_panel
+                .traces
+                .iter()
+                .position(|t| t.id == "octet_live_1h")
+            {
+                self.stack1d_panel.traces[pos] = tr;
+                self.stack1d_panel.ref_trace_idx = pos;
+            } else {
+                self.stack1d_panel.add_trace(tr);
+                self.stack1d_panel.fit_full_ppm_bounds();
+            }
+            self.stack1d_panel
+                .refresh_active_trace_peaks_and_multiplets();
+            self.stack1d_panel.analyze_active_trace_multiplets();
+            self.stack1d_panel.last_synced_octet_revision = 0;
+        }
+    }
+
     fn apply_drop_outcome(&mut self, outcome: IngestDropOutcome) {
         self.bare_bruker_hint = None;
         self.picker_wakeup_until_ms = 0;
@@ -13278,6 +13356,13 @@ impl NmrWorkbenchApp {
                         let (h0, n0) = screen_to_ppm_cur(egui::pos2(x0, y0), cur_v);
                         let (h1, n1) = screen_to_ppm_cur(egui::pos2(x1, y1), cur_v);
                         let _ = self.box_pick_2d_region(h0, h1, n0, n1);
+                        let _ = self.stack1d_panel.select_region_window_2d(
+                            h0,
+                            h1,
+                            n0,
+                            n1,
+                            Some(ExperimentKind::Hsqc),
+                        );
                     }
                 }
             }
@@ -20402,6 +20487,13 @@ impl eframe::App for NmrWorkbenchApp {
         self.draw_integrative_af_window(&ctx);
 
         // 5. Responsive Workbench Shell (`CompactMobile < 680`, `TabletSplit 680..1024`, `DesktopFull >= 1024`)
+        let now_s = ui.input(|i| i.time);
+        if self.octet_app.tick_debounced_prediction(now_s) {
+            self.stack1d_panel.last_synced_octet_revision = 0;
+            if self.octet_app.show_unified_workbench {
+                self.refresh_live_sketch_1d_trace_if_active();
+            }
+        }
         let mut shell = std::mem::take(&mut self.responsive_shell);
         let _ = render_responsive_workbench(ui, now_ms, &mut shell, self);
         self.responsive_shell = shell;
@@ -21233,6 +21325,22 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
             self.octet_app.show_right_drawer = false;
         }
         let outer = ui.available_rect_before_wrap();
+        if self.octet_app.show_unified_workbench {
+            let now_s = ui.input(|i| i.time);
+            if self.octet_app.tick_debounced_prediction(now_s) {
+                self.stack1d_panel.last_synced_octet_revision = 0;
+                self.refresh_live_sketch_1d_trace_if_active();
+            } else if self.stack1d_panel.traces.is_empty() && !self.octet_app.cached_1h.is_empty() {
+                self.refresh_live_sketch_1d_trace_if_active();
+            }
+            self.octet_app.draw_hotkey_legend_window(ui.ctx());
+            let links_2d = self.collect_2d_cross_peak_links();
+            if !links_2d.is_empty() {
+                self.stack1d_panel.cross_peaks_2d = links_2d;
+            }
+            render_small_molecule_3zone_workbench(ui, &mut self.stack1d_panel, &mut self.octet_app);
+            return (outer, None, None);
+        }
         self.octet_app.ui(ui);
         let left_w = 110.0_f32.min(outer.width() * 0.30);
         let left_rect =

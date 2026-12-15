@@ -23,7 +23,10 @@ use nmr_core::octet_assign::{
     format_acs_with_atom_labels, is_carbon_nucleus, predicted_groups_from_signals,
     swap_or_lock_assignment, AutoAssign1DResult,
 };
-use nmr_core::octet_mol::{expand_abbreviations, parse_smiles};
+use nmr_core::octet_mol::{
+    clean_2d, expand_abbreviations, parse_inchi, parse_smiles, read_cdxml, read_mol, read_sdf,
+    BondKind, Molecule,
+};
 use nmr_core::octet_render::{
     build_peptide_scene, chair_sprout_vectors, compile_scene_primitives, expand_multiplet_lines_hz,
     flatten_path_commands, fuse_polygon_on_bond, implicit_hydrogens, parse_peptide_sequence,
@@ -466,6 +469,23 @@ pub struct OctetDrawPanel {
     /// Pending source predicted group index during click-to-swap manual override.
     swap_source_group: Option<usize>,
     scene_dirty: bool,
+    /// Toggleable floating hotkey legend window for rapid 2D sketching.
+    pub show_hotkey_legend: bool,
+    /// One-step SMILES / MOL / CDXML / InChI quick-paste input buffer.
+    pub quick_paste_buffer: String,
+    /// Toggle between classic sketcher drawers and the unified 3-zone small-molecule workbench.
+    pub show_unified_workbench: bool,
+    /// Enable debounced live 1D `nmr_predict` updates on structure or solvent edits.
+    pub live_auto_predict_1d: bool,
+    /// Monotonic debounce window in seconds (`ctx.input(|i| i.time)`).
+    pub prediction_debounce_secs: f64,
+    pending_live_predict: bool,
+    last_edit_time_s: Option<f64>,
+    /// Monotonic timestamp (`egui` seconds) of the most recently completed live prediction.
+    pub last_prediction_time_s: Option<f64>,
+    /// Monotonically incremented whenever live NMR predictions refresh.
+    pub prediction_revision: u64,
+    current_frame_time_s: f64,
 
     /// Status message displayed in the studio footer/header.
     pub status_msg: String,
@@ -551,6 +571,16 @@ impl OctetDrawPanel {
             hovered_peak_idx: None,
             swap_source_group: None,
             scene_dirty: true,
+            show_hotkey_legend: false,
+            quick_paste_buffer: String::new(),
+            show_unified_workbench: false,
+            live_auto_predict_1d: true,
+            prediction_debounce_secs: 0.08,
+            pending_live_predict: false,
+            last_edit_time_s: None,
+            last_prediction_time_s: None,
+            prediction_revision: 0,
+            current_frame_time_s: 0.0,
             status_msg: "Octet Chemical Studio ready - click/drag to draw bonds, right-click for canvas menu, V to select, 1/2/3/W/H for bond styles.".to_string(),
             backend: None,
         };
@@ -1446,6 +1476,332 @@ impl OctetDrawPanel {
         }
         self.cached_stoich = compute_builtin_stoichiometry(&self.scene, self.ref_scale_mmol);
         self.scene_dirty = false;
+        self.pending_live_predict = false;
+        self.prediction_revision = self.prediction_revision.saturating_add(1);
+    }
+
+    /// Recompute instantaneous molecular properties and stoichiometry without running NMR prediction.
+    fn recompute_props_and_stoich_fast(&mut self) {
+        let sel_u32: BTreeSet<u32> = self.selected_atoms.iter().map(|&i| i as u32).collect();
+        let (sub, resolved_idx, total_mols, _parent_map) =
+            extract_active_molecule_subgraph_with_map(
+                &self.scene,
+                &sel_u32,
+                self.active_molecule_index,
+            );
+        self.active_molecule_index = resolved_idx;
+        self.total_molecules = total_mols;
+        self.cached_props = if let Some(ad) = &self.backend {
+            ad.compute_properties(&sub)
+                .unwrap_or_else(|| compute_builtin_properties(&sub))
+        } else {
+            compute_builtin_properties(&sub)
+        };
+        self.cached_stoich = compute_builtin_stoichiometry(&self.scene, self.ref_scale_mmol);
+    }
+
+    /// Record an interactive structure or solvent edit for debounced `nmr_predict` evaluation
+    /// using `egui` monotonic time (`ctx.input(|i| i.time)`, zero `std::time::Instant`).
+    pub fn mark_structure_or_solvent_edited(&mut self, now_s: f64) {
+        self.clear_stale_assignment_and_hover_state();
+        self.scene_dirty = true;
+        self.pending_live_predict = true;
+        self.last_edit_time_s = Some(now_s);
+        self.recompute_props_and_stoich_fast();
+    }
+
+    /// True while a live structure/solvent edit is waiting on the monotonic debounce window.
+    pub fn is_prediction_debounce_pending(&self) -> bool {
+        self.pending_live_predict
+    }
+
+    /// Update prediction solvent and schedule debounced live prediction using monotonic `now_s`.
+    pub fn set_prediction_solvent_debounced(&mut self, solvent: impl AsRef<str>, now_s: f64) {
+        let next = normalize_prediction_solvent_string(solvent.as_ref());
+        if next != self.prediction_solvent {
+            self.prediction_solvent = next;
+            if self.live_auto_predict_1d && now_s > 0.0 {
+                self.mark_structure_or_solvent_edited(now_s);
+            } else {
+                self.auto_assign_result = None;
+                self.swap_source_group = None;
+                self.scene_dirty = true;
+                self.recompute_live_analytics();
+            }
+        }
+    }
+
+    /// Advance the debounced prediction timer using `egui` monotonic time (`now_s`).
+    /// Returns `true` when `recompute_live_analytics()` ran on this tick.
+    pub fn tick_debounced_prediction(&mut self, now_s: f64) -> bool {
+        self.current_frame_time_s = now_s;
+        if !self.pending_live_predict {
+            return false;
+        }
+        let elapsed = self
+            .last_edit_time_s
+            .map(|t| (now_s - t).max(0.0))
+            .unwrap_or(self.prediction_debounce_secs);
+        if elapsed >= self.prediction_debounce_secs {
+            self.pending_live_predict = false;
+            self.recompute_live_analytics();
+            self.last_prediction_time_s = Some(now_s);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Schedule debounced prediction during live GUI interaction, or recompute synchronously
+    /// when called headlessly without a monotonic frame clock.
+    fn schedule_interactive_analytics(&mut self) {
+        if self.live_auto_predict_1d && self.current_frame_time_s > 0.0 {
+            self.mark_structure_or_solvent_edited(self.current_frame_time_s);
+        } else {
+            self.recompute_live_analytics();
+        }
+    }
+
+    /// One-click stamp, sprout, or ring-fuse for quick rings
+    /// (`"benzene"`, `"cyclohexane"`, `"cyclopentane"`, `"pyridine"`).
+    pub fn stamp_quick_ring(&mut self, template_id: &str) {
+        let hit = if let Some(ai) = self.target_atom_indices().first().copied() {
+            Some(HoverTarget::Atom(ai))
+        } else if let Some(HoverTarget::Bond(bi)) = self.hover_target {
+            Some(HoverTarget::Bond(bi))
+        } else {
+            None
+        };
+        let center = if let Some(HoverTarget::Atom(ai)) = hit {
+            [self.scene.atoms[ai].x, self.scene.atoms[ai].y]
+        } else if self.scene.atoms.is_empty() {
+            self.cam_center_mol
+        } else {
+            let [cx, cy] = self.scene.atom_centroid();
+            [cx + 3.2, cy]
+        };
+        self.stamp_or_fuse_template(template_id, center, hit);
+        if self.scene.atoms.len() <= 16 {
+            self.fit_camera_to_scene();
+        }
+    }
+
+    /// Sprout an explicit connected functional group (`"OH"`, `"OMe"`, `"NH2"`, `"CO2H"`,
+    /// `"CF3"`, `"CN"`) onto the hovered/selected atom with standard bond angles.
+    pub fn sprout_functional_group(&mut self, group: &str) -> bool {
+        let norm = group.trim();
+        let anchor = self
+            .target_atom_indices()
+            .first()
+            .copied()
+            .or_else(|| (!self.scene.atoms.is_empty()).then_some(0));
+
+        self.push_undo();
+        let ai = match anchor {
+            Some(idx) if idx < self.scene.atoms.len() => idx,
+            _ => {
+                // Start cleanly with a methyl anchor if canvas is empty.
+                let a = self.scene.add_atom(SceneAtom::carbon(
+                    self.cam_center_mol[0],
+                    self.cam_center_mol[1],
+                ));
+                self.selected_atoms.insert(a);
+                a
+            }
+        };
+
+        let d = self.next_sprout_direction(ai);
+        let base_pos = [self.scene.atoms[ai].x, self.scene.atoms[ai].y];
+        let rot = |v: [f64; 2], deg: f64| -> [f64; 2] {
+            let r = deg.to_radians();
+            [
+                v[0] * r.cos() - v[1] * r.sin(),
+                v[0] * r.sin() + v[1] * r.cos(),
+            ]
+        };
+
+        let terminal_atom = match norm {
+            "OH" => {
+                let o = self.scene.add_atom(SceneAtom::new(
+                    "O",
+                    base_pos[0] + d[0],
+                    base_pos[1] + d[1],
+                ));
+                self.scene.add_bond(SceneBond::single(ai, o));
+                Some(o)
+            }
+            "OMe" => {
+                let o_pos = [base_pos[0] + d[0], base_pos[1] + d[1]];
+                let o = self.scene.add_atom(SceneAtom::new("O", o_pos[0], o_pos[1]));
+                self.scene.add_bond(SceneBond::single(ai, o));
+                let d_me = rot(d, 60.0);
+                let c = self
+                    .scene
+                    .add_atom(SceneAtom::carbon(o_pos[0] + d_me[0], o_pos[1] + d_me[1]));
+                self.scene.add_bond(SceneBond::single(o, c));
+                Some(c)
+            }
+            "NH2" => {
+                let n = self.scene.add_atom(SceneAtom::new(
+                    "N",
+                    base_pos[0] + d[0],
+                    base_pos[1] + d[1],
+                ));
+                self.scene.add_bond(SceneBond::single(ai, n));
+                Some(n)
+            }
+            "CO2H" | "COOH" => {
+                let c_pos = [base_pos[0] + d[0], base_pos[1] + d[1]];
+                let c = self.scene.add_atom(SceneAtom::carbon(c_pos[0], c_pos[1]));
+                self.scene.add_bond(SceneBond::single(ai, c));
+                let d1 = rot(d, 60.0);
+                let d2 = rot(d, -60.0);
+                let o1 =
+                    self.scene
+                        .add_atom(SceneAtom::new("O", c_pos[0] + d1[0], c_pos[1] + d1[1]));
+                let o2 =
+                    self.scene
+                        .add_atom(SceneAtom::new("O", c_pos[0] + d2[0], c_pos[1] + d2[1]));
+                self.scene
+                    .add_bond(SceneBond::new(c, o1, BondOrder::Double));
+                self.scene.add_bond(SceneBond::single(c, o2));
+                Some(c)
+            }
+            "CF3" => {
+                let c_pos = [base_pos[0] + d[0], base_pos[1] + d[1]];
+                let c = self.scene.add_atom(SceneAtom::carbon(c_pos[0], c_pos[1]));
+                self.scene.add_bond(SceneBond::single(ai, c));
+                for ang in [-55.0, 0.0, 55.0] {
+                    let df = rot(d, ang);
+                    let f = self.scene.add_atom(SceneAtom::new(
+                        "F",
+                        c_pos[0] + df[0] * 0.85,
+                        c_pos[1] + df[1] * 0.85,
+                    ));
+                    self.scene.add_bond(SceneBond::single(c, f));
+                }
+                Some(c)
+            }
+            "CN" => {
+                let c_pos = [base_pos[0] + d[0], base_pos[1] + d[1]];
+                let c = self.scene.add_atom(SceneAtom::carbon(c_pos[0], c_pos[1]));
+                self.scene.add_bond(SceneBond::single(ai, c));
+                let n = self
+                    .scene
+                    .add_atom(SceneAtom::new("N", c_pos[0] + d[0], c_pos[1] + d[1]));
+                self.scene.add_bond(SceneBond::new(c, n, BondOrder::Triple));
+                Some(c)
+            }
+            _ => None,
+        };
+
+        let Some(new_idx) = terminal_atom else {
+            self.undo_stack.pop();
+            return false;
+        };
+        self.selected_atoms.clear();
+        self.selected_atoms.insert(new_idx);
+        self.schedule_interactive_analytics();
+        self.status_msg = format!("Sprouted -{norm} on atom #{ai}");
+        true
+    }
+
+    /// One-step auto-detecting import for SMILES, MOL V2000/V3000, SDF, CDXML, CDX hex,
+    /// InChI, OCT JSON, or JCAMP-DX pasted text.
+    pub fn paste_structure_auto(&mut self, raw: &str) -> Result<String, String> {
+        let buf = raw.trim();
+        if buf.is_empty() {
+            return Err("Paste SMILES, MOL, CDXML, or InChI text first".to_string());
+        }
+        let upper = buf.to_ascii_uppercase();
+        let fmt = if buf.contains("<CDXML") || buf.contains("<cdxml") {
+            IoFormat::Cdxml
+        } else if buf.contains("$$$$") && buf.contains("V2000") {
+            IoFormat::Sdf
+        } else if upper.contains("V2000") || upper.contains("V3000") || upper.contains("M  END") {
+            IoFormat::MolV2000
+        } else if buf.starts_with("VjCD0100") || buf.starts_with("56 6a 43 44") {
+            IoFormat::CdxHex
+        } else if buf.starts_with("InChI=") {
+            IoFormat::InChI
+        } else if buf.starts_with('{') {
+            IoFormat::OctJson
+        } else if upper.contains("##TITLE=") || upper.contains("##JCAMP-DX=") {
+            IoFormat::JcampDx
+        } else {
+            IoFormat::Smiles
+        };
+
+        if let Some(ad) = &self.backend {
+            if let Some(Ok(sc)) = ad.import_custom(fmt, buf) {
+                self.set_scene(sc);
+                self.status_msg =
+                    format!("Pasted {} ({} atoms)", fmt.label(), self.scene.atoms.len());
+                return Ok(fmt.label().to_string());
+            }
+        }
+
+        let imported = match fmt {
+            IoFormat::OctJson => serde_json::from_str::<RenderScene>(buf)
+                .map_err(|e| format!("OCT JSON parse error: {e}")),
+            IoFormat::Cdxml => read_cdxml(buf)
+                .map(|doc| molecule_to_render_scene(&doc.merged_molecule()))
+                .or_else(|_| import_builtin_cdxml(buf)),
+            IoFormat::Sdf => read_sdf(buf)
+                .and_then(|mut recs| {
+                    recs.drain(..)
+                        .next()
+                        .map(|r| molecule_to_render_scene(&r.molecule))
+                        .ok_or_else(|| nmr_core::octet_mol::ChemError::new("Empty SDF"))
+                })
+                .map_err(|e| e.message)
+                .or_else(|_| import_builtin_mol_v2000(buf)),
+            IoFormat::MolV2000 => read_mol(buf)
+                .map(|m| molecule_to_render_scene(&m))
+                .map_err(|e| e.message)
+                .or_else(|_| import_builtin_mol_v2000(buf)),
+            IoFormat::InChI => parse_inchi(buf)
+                .map(|m| molecule_to_render_scene(&m))
+                .map_err(|e| e.message),
+            IoFormat::CdxHex => import_builtin_cdx_hex(buf),
+            IoFormat::JcampDx => import_builtin_jcamp_dx(buf, &self.scene),
+            IoFormat::Smiles => parse_smiles(buf)
+                .map(|mut m| {
+                    clean_2d(&mut m);
+                    molecule_to_render_scene(&m)
+                })
+                .map_err(|e| e.message)
+                .or_else(|_| builtin_name_or_smiles_to_scene(buf, &self.library)),
+            _ => Err("Unsupported paste format".to_string()),
+        };
+
+        match imported {
+            Ok(sc) => {
+                if fmt == IoFormat::JcampDx {
+                    if let Some(last_spec) = sc.spectra_1d.last().cloned() {
+                        let jcamp_solv = parse_jcamp_solvent(buf);
+                        self.experimental_spectra.push(last_spec);
+                        self.experimental_spectra_solvents.push(jcamp_solv.clone());
+                        self.selected_experimental_idx =
+                            Some(self.experimental_spectra.len().saturating_sub(1));
+                        self.experimental_solvent = jcamp_solv.clone();
+                        if let Some(solv) = jcamp_solv {
+                            self.set_prediction_solvent(solv);
+                        }
+                        self.show_bottom_nmr_panel = true;
+                        self.auto_assign_result = None;
+                    }
+                }
+                self.set_scene(sc);
+                self.status_msg =
+                    format!("Pasted {} ({} atoms)", fmt.label(), self.scene.atoms.len());
+                Ok(fmt.label().to_string())
+            }
+            Err(e) => {
+                self.status_msg = format!("Paste error ({}): {e}", fmt.label());
+                Err(e)
+            }
+        }
     }
 
     /// Generate export payload into `self.io_text_buffer` for the selected [`IoFormat`].
@@ -1600,13 +1956,31 @@ impl OctetDrawPanel {
 
     /// Render the complete interactive Octet Chemical Draw & 1D NMR Studio inside `ui`.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
-        if self.scene_dirty {
+        let now_s = ui.input(|i| i.time);
+        self.current_frame_time_s = now_s;
+        if self.live_auto_predict_1d {
+            if self.pending_live_predict {
+                if !self.tick_debounced_prediction(now_s) {
+                    let elapsed = self
+                        .last_edit_time_s
+                        .map(|t| (now_s - t).max(0.0))
+                        .unwrap_or(0.0);
+                    let rem = (self.prediction_debounce_secs - elapsed).clamp(0.01, 0.25);
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_secs_f64(rem));
+                }
+            } else if self.scene_dirty {
+                self.recompute_live_analytics();
+                self.last_prediction_time_s = Some(now_s);
+            }
+        } else if self.scene_dirty {
             self.recompute_live_analytics();
         }
 
         let ctx = ui.ctx().clone();
         self.draw_template_gallery_window(&ctx);
         self.draw_io_modal_window(&ctx);
+        self.draw_hotkey_legend_window(&ctx);
 
         egui::Panel::top("octet_top_workflow_bar").show(ui, |ui| {
             self.draw_top_workflow_bar(ui);
@@ -1723,6 +2097,14 @@ impl OctetDrawPanel {
                 &mut self.show_bottom_nmr_panel,
                 egui::RichText::new("1D NMR").size(12.5),
             );
+            ui.checkbox(
+                &mut self.show_unified_workbench,
+                egui::RichText::new("3-Zone NMR").size(12.5),
+            )
+            .on_hover_text("Unified 3-Zone small-molecule QM workbench (1D + Inspector + Tabs)");
+            ui.menu_button(egui::RichText::new("Quick Sketch").size(12.5), |ui| {
+                self.draw_quick_sketch_menu_contents(ui);
+            });
             if ui
                 .button(egui::RichText::new("Import / Export").size(12.5))
                 .on_hover_text(
@@ -1734,6 +2116,108 @@ impl OctetDrawPanel {
                 self.show_io_modal = !self.show_io_modal;
             }
         });
+    }
+
+    fn draw_quick_sketch_menu_contents(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(290.0);
+        ui.label(egui::RichText::new("Quick Rings").size(11.5).strong());
+        ui.horizontal_wrapped(|ui| {
+            for (lbl, tid) in [
+                ("Benzene", "benzene"),
+                ("Cyclohexane", "cyclohexane"),
+                ("Cyclopentane", "cyclopentane"),
+                ("Pyridine", "pyridine"),
+            ] {
+                if ui.button(egui::RichText::new(lbl).size(11.5)).clicked() {
+                    self.stamp_quick_ring(tid);
+                    ui.close();
+                }
+            }
+        });
+        ui.separator();
+        ui.label(
+            egui::RichText::new("Sprout Functional Group")
+                .size(11.5)
+                .strong(),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for grp in ["OH", "OMe", "NH2", "CO2H", "CF3", "CN"] {
+                if ui.button(egui::RichText::new(grp).size(11.5)).clicked() {
+                    self.sprout_functional_group(grp);
+                    ui.close();
+                }
+            }
+        });
+        ui.separator();
+        ui.label(
+            egui::RichText::new("Paste SMILES / MOL / CDXML")
+                .size(11.5)
+                .strong(),
+        );
+        ui.horizontal(|ui| {
+            let te = ui.add(
+                egui::TextEdit::singleline(&mut self.quick_paste_buffer)
+                    .hint_text("SMILES, V2000 MOL, or CDXML")
+                    .desired_width(210.0),
+            );
+            let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button(egui::RichText::new("Apply").size(11.5)).clicked() || enter {
+                let raw = self.quick_paste_buffer.clone();
+                if self.paste_structure_auto(&raw).is_ok() {
+                    ui.close();
+                }
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut self.show_hotkey_legend,
+                egui::RichText::new("Hotkey Legend (?)").size(11.5),
+            );
+            ui.checkbox(
+                &mut self.live_auto_predict_1d,
+                egui::RichText::new("Live 1D Predict").size(11.5),
+            );
+        });
+    }
+
+    /// Draw the compact toggleable floating sketch hotkey legend window.
+    pub fn draw_hotkey_legend_window(&mut self, ctx: &egui::Context) {
+        if !self.show_hotkey_legend {
+            return;
+        }
+        let mut open = self.show_hotkey_legend;
+        egui::Window::new("Sketch Hotkeys")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(310.0)
+            .show(ctx, |ui| {
+                egui::Grid::new("octet_hotkey_legend_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (keys, desc) in [
+                            ("C N O S P F", "Assign hovered/selected atom"),
+                            ("L / B / Shift+B / I", "Cl / Br / B / I atom"),
+                            (
+                                "1 / 2 / 3 / W / H",
+                                "Single / Double / Triple / Wedge / Hash",
+                            ),
+                            (
+                                "A / 6 / 5 / Y",
+                                "Benzene / Cyclohexane / Cyclopentane / Pyridine",
+                            ),
+                            ("V / T / Esc", "Select box / Text / Clear selection"),
+                            ("Ctrl+V / Del", "Paste SMILES/MOL/CDXML / Delete"),
+                            ("? or F1", "Toggle this hotkey legend"),
+                        ] {
+                            ui.label(egui::RichText::new(keys).size(11.5).monospace().strong());
+                            ui.label(egui::RichText::new(desc).size(11.5));
+                            ui.end_row();
+                        }
+                    });
+            });
+        self.show_hotkey_legend = open;
     }
 
     /// ChemDraw-style left vertical vector icon rail (~40 px wide, 16 tools, pure `egui::Painter`
@@ -2077,6 +2561,49 @@ impl OctetDrawPanel {
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(egui::RichText::new("Sprouts & Rings:").size(11.0).weak());
+            for (lbl, tid) in [
+                ("Benzene", "benzene"),
+                ("CyHex", "cyclohexane"),
+                ("CyPent", "cyclopentane"),
+                ("Pyridine", "pyridine"),
+            ] {
+                if ui.button(egui::RichText::new(lbl).size(11.5)).clicked() {
+                    self.stamp_quick_ring(tid);
+                }
+            }
+            ui.separator();
+            for grp in ["OH", "OMe", "NH2", "CO2H", "CF3", "CN"] {
+                if ui.button(egui::RichText::new(grp).size(11.5)).clicked() {
+                    self.sprout_functional_group(grp);
+                }
+            }
+            ui.separator();
+            ui.add(
+                egui::TextEdit::singleline(&mut self.quick_paste_buffer)
+                    .hint_text("SMILES / MOL / CDXML")
+                    .desired_width(145.0),
+            );
+            if ui
+                .button(egui::RichText::new("Paste Apply").size(11.5))
+                .clicked()
+            {
+                let raw = self.quick_paste_buffer.clone();
+                let _ = self.paste_structure_auto(&raw);
+            }
+            if ui
+                .selectable_label(
+                    self.show_hotkey_legend,
+                    egui::RichText::new("Hotkeys (?)").size(11.5),
+                )
+                .clicked()
+            {
+                self.show_hotkey_legend = !self.show_hotkey_legend;
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(egui::RichText::new("Extra Stamps:").size(11.0).weak());
             for (lbl, tid) in [
                 ("3-Ring", "cyclopropane"),
@@ -2237,7 +2764,7 @@ impl OctetDrawPanel {
             self.scene.atoms[i].text = group_text.map(str::to_string);
             self.scene.atoms[i].show_carbon = element == "C" && group_text.is_none();
         }
-        self.recompute_live_analytics();
+        self.schedule_interactive_analytics();
     }
 
     fn adjust_atom_charge(&mut self, delta: i8) {
@@ -2249,7 +2776,7 @@ impl OctetDrawPanel {
         for i in targets {
             self.scene.atoms[i].charge = (self.scene.atoms[i].charge + delta).clamp(-4, 4);
         }
-        self.recompute_live_analytics();
+        self.schedule_interactive_analytics();
     }
 
     fn toggle_cip_badge(&mut self) {
@@ -2265,7 +2792,7 @@ impl OctetDrawPanel {
                 _ => None,
             };
         }
-        self.recompute_live_analytics();
+        self.schedule_interactive_analytics();
     }
 
     fn toggle_selection_highlight(&mut self) {
@@ -2426,6 +2953,22 @@ impl OctetDrawPanel {
             return;
         }
 
+        let pasted = ui.input(|i| {
+            i.events.iter().find_map(|ev| {
+                if let egui::Event::Paste(text) = ev {
+                    Some(text.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(raw) = pasted {
+            if !raw.trim().is_empty() {
+                let _ = self.paste_structure_auto(&raw);
+                return;
+            }
+        }
+
         if !canvas_hovered {
             return;
         }
@@ -2437,6 +2980,13 @@ impl OctetDrawPanel {
             if i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt {
                 return;
             }
+            if i.key_pressed(egui::Key::F1)
+                || (i.key_pressed(egui::Key::Slash) && i.modifiers.shift)
+                || i.key_pressed(egui::Key::Questionmark)
+            {
+                self.show_hotkey_legend = !self.show_hotkey_legend;
+                return;
+            }
             // Tool shortcuts when no atom is hovered, or universal tool keys `V`, `1`, `2`, `3`
             if i.key_pressed(egui::Key::V) {
                 self.active_tool = DrawTool::SelectBox;
@@ -2445,7 +2995,7 @@ impl OctetDrawPanel {
                     self.push_undo();
                     self.scene.bonds[bi].order = BondOrder::Single;
                     self.scene.bonds[bi].stereo = BondStereo::None;
-                    self.recompute_live_analytics();
+                    self.schedule_interactive_analytics();
                 } else {
                     self.active_tool = DrawTool::Bond {
                         order: BondOrder::Single,
@@ -2457,7 +3007,7 @@ impl OctetDrawPanel {
                     self.push_undo();
                     self.scene.bonds[bi].order = BondOrder::Double;
                     self.scene.bonds[bi].stereo = BondStereo::None;
-                    self.recompute_live_analytics();
+                    self.schedule_interactive_analytics();
                 } else {
                     self.active_tool = DrawTool::Bond {
                         order: BondOrder::Double,
@@ -2469,7 +3019,7 @@ impl OctetDrawPanel {
                     self.push_undo();
                     self.scene.bonds[bi].order = BondOrder::Triple;
                     self.scene.bonds[bi].stereo = BondStereo::None;
-                    self.recompute_live_analytics();
+                    self.schedule_interactive_analytics();
                 } else {
                     self.active_tool = DrawTool::Bond {
                         order: BondOrder::Triple,
@@ -2485,7 +3035,7 @@ impl OctetDrawPanel {
                         self.scene.bonds[bi].order = BondOrder::Single;
                         self.scene.bonds[bi].stereo = BondStereo::UpWedge;
                     }
-                    self.recompute_live_analytics();
+                    self.schedule_interactive_analytics();
                 } else {
                     self.active_tool = DrawTool::Bond {
                         order: BondOrder::Single,
@@ -2501,7 +3051,7 @@ impl OctetDrawPanel {
                         self.scene.bonds[bi].order = BondOrder::Single;
                         self.scene.bonds[bi].stereo = BondStereo::DownHash;
                     }
-                    self.recompute_live_analytics();
+                    self.schedule_interactive_analytics();
                 } else {
                     self.active_tool = DrawTool::Bond {
                         order: BondOrder::Single,
@@ -2514,6 +3064,10 @@ impl OctetDrawPanel {
                 self.active_tool = DrawTool::Lasso;
             } else if !atom_targeted && i.key_pressed(egui::Key::T) {
                 self.active_tool = DrawTool::TextLabel;
+            } else if !atom_targeted && i.key_pressed(egui::Key::Num4) {
+                self.active_tool = DrawTool::RingStamp {
+                    template_id: "cyclobutane".to_string(),
+                };
             } else if !atom_targeted && i.key_pressed(egui::Key::Num5) {
                 self.active_tool = DrawTool::RingStamp {
                     template_id: "cyclopentane".to_string(),
@@ -2522,23 +3076,50 @@ impl OctetDrawPanel {
                 self.active_tool = DrawTool::RingStamp {
                     template_id: "cyclohexane".to_string(),
                 };
+            } else if !atom_targeted && i.key_pressed(egui::Key::A) {
+                self.active_tool = DrawTool::RingStamp {
+                    template_id: "benzene".to_string(),
+                };
+            } else if !atom_targeted && i.key_pressed(egui::Key::Y) {
+                self.active_tool = DrawTool::RingStamp {
+                    template_id: "pyridine".to_string(),
+                };
             } else if atom_targeted {
-                // ChemDraw Atom Hotkeys on hovered / selected atom (`C, N, O, S, P, F, I, B, K, H`)!
-                for (key, sym) in [
-                    (egui::Key::C, "C"),
-                    (egui::Key::N, "N"),
-                    (egui::Key::O, "O"),
-                    (egui::Key::S, "S"),
-                    (egui::Key::P, "P"),
-                    (egui::Key::F, "F"),
-                    (egui::Key::I, "I"),
-                    (egui::Key::B, "B"),
-                    (egui::Key::K, "K"),
-                    (egui::Key::H, "H"),
-                ] {
-                    if i.key_pressed(key) {
-                        self.apply_atom_element_or_group(sym, None);
-                        break;
+                // Single-keystroke heteroatom assignment on hovered / selected atom:
+                // `C, N, O, S, P, F, L(Cl), B(Br; Shift+B=B), I, K, H`.
+                let shift = i.modifiers.shift
+                    || i.events.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            egui::Event::Key {
+                                key: egui::Key::B,
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } if modifiers.shift
+                        )
+                    });
+                if i.key_pressed(egui::Key::L) {
+                    self.apply_atom_element_or_group("Cl", None);
+                } else if i.key_pressed(egui::Key::B) {
+                    let sym = if shift { "B" } else { "Br" };
+                    self.apply_atom_element_or_group(sym, None);
+                } else {
+                    for (key, sym) in [
+                        (egui::Key::C, "C"),
+                        (egui::Key::N, "N"),
+                        (egui::Key::O, "O"),
+                        (egui::Key::S, "S"),
+                        (egui::Key::P, "P"),
+                        (egui::Key::F, "F"),
+                        (egui::Key::I, "I"),
+                        (egui::Key::K, "K"),
+                        (egui::Key::H, "H"),
+                    ] {
+                        if i.key_pressed(key) {
+                            self.apply_atom_element_or_group(sym, None);
+                            break;
+                        }
                     }
                 }
                 if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
@@ -3059,7 +3640,7 @@ impl OctetDrawPanel {
                             self.scene.add_bond(sb);
                         }
                     }
-                    self.recompute_live_analytics();
+                    self.schedule_interactive_analytics();
                 }
                 DrawTool::Chain => {
                     self.push_undo();
@@ -3127,7 +3708,12 @@ impl OctetDrawPanel {
         // 2. Drag Start / Drag Update / Drag Release
         if response.drag_started_by(egui::PointerButton::Primary) {
             if let Some(pos) = response.interact_pointer_pos() {
-                let pm = screen_to_mol(pos, cur_cam, cur_ppb);
+                let start_pos = response
+                    .ctx
+                    .input(|i| i.pointer.press_origin())
+                    .unwrap_or(pos);
+                let pm = screen_to_mol(start_pos, cur_cam, cur_ppb);
+                let cur_pm = screen_to_mol(pos, cur_cam, cur_ppb);
                 let hit = self.hit_test_scene(pm);
                 self.active_drag = match &self.active_tool {
                     DrawTool::SelectBox => {
@@ -3137,13 +3723,13 @@ impl OctetDrawPanel {
                                 self.selected_atoms.insert(ai);
                             }
                             Some(ActiveDrag::MoveSelection {
-                                last_mol: pm,
+                                last_mol: cur_pm,
                                 pushed_undo: false,
                             })
                         } else {
                             Some(ActiveDrag::BoxSelect {
                                 start_mol: pm,
-                                cur_mol: pm,
+                                cur_mol: cur_pm,
                             })
                         }
                     }
@@ -3159,7 +3745,7 @@ impl OctetDrawPanel {
                         Some(ActiveDrag::DrawBond {
                             from_atom,
                             start_mol,
-                            cur_mol: pm,
+                            cur_mol: cur_pm,
                             order: *order,
                             stereo: *stereo,
                         })
@@ -3309,7 +3895,7 @@ impl OctetDrawPanel {
                     if u != v {
                         self.add_bond_if_missing(u, v, order, stereo);
                     }
-                    self.recompute_live_analytics();
+                    self.schedule_interactive_analytics();
                 }
             }
             ActiveDrag::DrawChain {
@@ -3442,12 +4028,57 @@ impl OctetDrawPanel {
                 from_atom,
                 start_mol,
                 cur_mol,
-                ..
+                order,
+                stereo,
             } => {
-                let (snapped_end, _) = self.snap_bond_endpoint(*start_mol, *cur_mol, *from_atom);
+                let (snapped_end, target_atom) =
+                    self.snap_bond_endpoint(*start_mol, *cur_mol, *from_atom);
                 let p1 = mol_to_screen(start_mol[0], start_mol[1], cam, ppb);
                 let p2 = mol_to_screen(snapped_end[0], snapped_end[1], cam, ppb);
-                painter.line_segment([p1, p2], preview_stroke);
+                let d = p2 - p1;
+                let len = d.length().max(1.0);
+                let perp = egui::vec2(-d.y / len, d.x / len);
+                match stereo {
+                    BondStereo::UpWedge => {
+                        let hw = 4.2;
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![p1, p2 + perp * hw, p2 - perp * hw],
+                            egui::Color32::from_rgba_unmultiplied(37, 99, 235, 160),
+                            preview_stroke,
+                        ));
+                    }
+                    BondStereo::DownHash => {
+                        for k in 1..=6 {
+                            let t = k as f32 / 6.0;
+                            let c = p1 + d * t;
+                            let w = 4.5 * t;
+                            painter.line_segment([c - perp * w, c + perp * w], preview_stroke);
+                        }
+                    }
+                    _ => match order {
+                        BondOrder::Double => {
+                            let off = perp * 2.6;
+                            painter.line_segment([p1 + off, p2 + off], preview_stroke);
+                            painter.line_segment([p1 - off, p2 - off], preview_stroke);
+                        }
+                        BondOrder::Triple => {
+                            let off = perp * 3.4;
+                            painter.line_segment([p1, p2], preview_stroke);
+                            painter.line_segment([p1 + off, p2 + off], preview_stroke);
+                            painter.line_segment([p1 - off, p2 - off], preview_stroke);
+                        }
+                        _ => {
+                            painter.line_segment([p1, p2], preview_stroke);
+                        }
+                    },
+                }
+                if target_atom.is_some() {
+                    painter.circle_stroke(
+                        p2,
+                        8.0,
+                        egui::Stroke::new(1.5, egui::Color32::from_rgb(16, 185, 129)),
+                    );
+                }
             }
             ActiveDrag::DrawChain {
                 start_mol, cur_mol, ..
@@ -3509,6 +4140,9 @@ impl OctetDrawPanel {
                 BondOrder::Double if order == BondOrder::Single && stereo == BondStereo::None => {
                     BondOrder::Triple
                 }
+                BondOrder::Triple if order == BondOrder::Single && stereo == BondStereo::None => {
+                    BondOrder::Single
+                }
                 _ => order,
             };
             existing.stereo = stereo;
@@ -3540,7 +4174,7 @@ impl OctetDrawPanel {
         if let (Some((m, arom)), Some(HoverTarget::Bond(bi))) = (ring_fusion_spec, hit) {
             self.push_undo();
             fuse_polygon_on_bond(&mut self.scene, bi, m, arom);
-            self.recompute_live_analytics();
+            self.schedule_interactive_analytics();
             self.status_msg = format!("Fused {m}-membered ring onto bond #{bi}");
             return;
         }
@@ -3563,7 +4197,7 @@ impl OctetDrawPanel {
                 let shift_y = attach_pos[1] - tpl.scene.atoms[0].y;
                 let base = self.scene.merge_at(&tpl.scene, shift_x, shift_y);
                 self.scene.add_bond(SceneBond::single(ai, base));
-                self.recompute_live_analytics();
+                self.schedule_interactive_analytics();
                 self.status_msg = format!("Sprouted {} from atom #{}", tpl.name, ai);
                 return;
             }
@@ -3571,7 +4205,7 @@ impl OctetDrawPanel {
 
         let [cx, cy] = tpl.scene.atom_centroid();
         self.scene.merge_at(&tpl.scene, pm[0] - cx, pm[1] - cy);
-        self.recompute_live_analytics();
+        self.schedule_interactive_analytics();
         self.status_msg = format!("Stamped {}", tpl.name);
     }
 
@@ -3910,7 +4544,8 @@ impl OctetDrawPanel {
                     }
                 });
             if let Some(solv) = next_solvent {
-                self.set_prediction_solvent(solv);
+                let t = self.current_frame_time_s;
+                self.set_prediction_solvent_debounced(solv, t);
             }
 
             if ui
@@ -7385,6 +8020,69 @@ fn import_builtin_cdxml(xml: &str) -> Result<RenderScene, String> {
     let [cx, cy] = scene.atom_centroid();
     scene.translate(-cx, -cy);
     Ok(scene)
+}
+
+/// Convert an `octet_mol::Molecule` (Ångström coordinates, bond length ~1.54 Å) into a
+/// normalized `octet_render::RenderScene` (bond length 1.0, centered around origin).
+fn molecule_to_render_scene(mol: &Molecule) -> RenderScene {
+    let mut scene = RenderScene::new();
+    let avg_bond_len = if mol.bonds.is_empty() {
+        1.54
+    } else {
+        let mut sum = 0.0;
+        let mut cnt = 0usize;
+        for b in &mol.bonds {
+            if let (Some(a), Some(c)) = (mol.atoms.get(b.a), mol.atoms.get(b.b)) {
+                let d = (a.x - c.x).hypot(a.y - c.y);
+                if d > 1e-4 {
+                    sum += d;
+                    cnt += 1;
+                }
+            }
+        }
+        if cnt > 0 {
+            sum / cnt as f64
+        } else {
+            1.54
+        }
+    };
+    let scale = if avg_bond_len > 1e-3 {
+        1.0 / avg_bond_len
+    } else {
+        1.0 / 1.54
+    };
+    for a in &mol.atoms {
+        let mut sa = SceneAtom::new(&a.symbol, a.x * scale, a.y * scale);
+        sa.charge = a.formal_charge;
+        sa.text = a.superatom_label.clone();
+        sa.z = a.z_coord.unwrap_or(0.0) * scale;
+        scene.add_atom(sa);
+    }
+    for b in &mol.bonds {
+        let ord = match b.kind {
+            BondKind::Double => BondOrder::Double,
+            BondKind::Triple => BondOrder::Triple,
+            BondKind::Aromatic => BondOrder::Aromatic,
+            BondKind::Hydrogen => BondOrder::HydrogenBond,
+            BondKind::Dative | BondKind::Ionic => BondOrder::Single,
+            _ => BondOrder::Single,
+        };
+        let mut sb = SceneBond::new(b.a, b.b, ord);
+        sb.stereo = match b.kind {
+            BondKind::WedgeUp => BondStereo::UpWedge,
+            BondKind::HashDown => BondStereo::DownHash,
+            BondKind::HollowWedge => BondStereo::UpHollow,
+            BondKind::Wavy => BondStereo::Wavy,
+            BondKind::Dative => BondStereo::Dative,
+            BondKind::Bold => BondStereo::Bold,
+            BondKind::Dashed => BondStereo::Dashed,
+            _ => BondStereo::None,
+        };
+        scene.add_bond(sb);
+    }
+    let [cx, cy] = scene.atom_centroid();
+    scene.translate(-cx, -cy);
+    scene
 }
 
 fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
