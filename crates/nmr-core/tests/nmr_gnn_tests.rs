@@ -2563,12 +2563,35 @@ fn test_t25_2a_m6_uncertainty_calibration_backcompat_and_validation() {
     assert!(parsed.uncertainty_calibration.is_none());
     assert!((parsed.sigma_scale_h1_xh - 1.65).abs() < 1e-6);
 
-    // 2. Shipped assets must decode with M6 calibration, 108-d H-bond features, <= 8.0 MB total (Maintainer cap raise), and 7,789 training scaffolds.
+    // 2. Shipped v0.19.4 Leg 2 K=8 assets must decode with M6 calibration, 108-d H-bond features,
+    // has_solvent_physics=true, 4 Arm 2 + 4 CompactVN_r32 members, <= 5.5 MB GNN / <= 8.0 MB total,
+    // and 7,482 training scaffolds.
     let shipped_gnn = embedded_gnn_ensemble().expect("shipped nmr_gnn_v2.bin");
     let v2 = shipped_gnn.v2.as_ref().expect("shipped bundle must be V2");
     assert_eq!(v2.c13.node_feat_dim, NODE_FEAT_DIM_V2_HBOND);
-    assert!(!v2.c13.has_solvent_physics);
-    let total_embedded_bytes = include_bytes!("../data/nmr_gnn_v2.bin").len()
+    assert!(v2.c13.has_solvent_physics);
+    assert!(v2.shared_dual_head);
+    assert_eq!(v2.c13.members.len(), 8);
+    let plain_members = v2
+        .c13
+        .members
+        .iter()
+        .filter(|m| m.compact_vn.is_none())
+        .count();
+    let vn32_members = v2
+        .c13
+        .members
+        .iter()
+        .filter(|m| m.compact_vn.as_ref().map(|v| v.vn_rank) == Some(32))
+        .count();
+    assert_eq!(plain_members, 4);
+    assert_eq!(vn32_members, 4);
+    let gnn_bytes = include_bytes!("../data/nmr_gnn_v2.bin").len();
+    assert!(
+        gnn_bytes <= 5_500_000,
+        "nmr_gnn_v2.bin exceeds 5.5 MB budget: {gnn_bytes}"
+    );
+    let total_embedded_bytes = gnn_bytes
         + include_bytes!("../data/nmr_hose_v2.onmr").len()
         + include_bytes!("../data/nmr_train_scaffolds_v2.bin").len();
     assert!(
@@ -2585,7 +2608,7 @@ fn test_t25_2a_m6_uncertainty_calibration_backcompat_and_validation() {
     assert!((cal.c13_gnn_sd_scale - 1.0).abs() < 1e-12);
     assert!((cal.h1_gnn_sd_scale - 1.0).abs() < 1e-12);
     let shipped_scaf = try_embedded_train_scaffolds().expect("shipped nmr_train_scaffolds_v2.bin");
-    assert_eq!(shipped_scaf.len(), 7789);
+    assert_eq!(shipped_scaf.len(), 7482);
 
     // 3. Invalid calibration values must be rejected on to_bytes / from_bytes.
     let mut bad_bundle = build_dummy_v2_bundle(true, true);
@@ -3502,25 +3525,24 @@ fn test_p1_1_v0192_legacy_bundle_h2o_d2o_gating() {
     assert_eq!(f_v0193.solvent_onehot[6], 1.0);
     assert!(!f_v0193.solvent_missing);
 
-    // 2. Real shipped v0.19.2 bundle (`has_solvent_physics == false`) must keep exact index 3
+    // 2. Legacy v0.19.2-style bundle (`has_solvent_physics == false`) must keep exact index 3
     // mapping for "90% H2O/10% D2O", matching "D2O" predictions bit-for-bit and differing from s6.
-    let v2_shipped =
-        NmrGnnBundle::from_bytes(include_bytes!("../data/nmr_gnn_v2.bin")).expect("decode v0.19.2");
+    let v2_legacy = build_dummy_v2_bundle(true, true);
     assert!(
-        !v2_shipped.uses_solvent_physics(),
-        "shipped v0.19.2 bundle must report uses_solvent_physics=false"
+        !v2_legacy.uses_solvent_physics(),
+        "legacy bundle must report uses_solvent_physics=false"
     );
 
-    let c13_h2o_d2o = v2_shipped
+    let c13_h2o_d2o = v2_legacy
         .predict_c13(&mol, Some("90% H2O/10% D2O"))
         .unwrap();
-    let c13_d2o = v2_shipped.predict_c13(&mol, Some("D2O")).unwrap();
-    let c13_unrep = v2_shipped.predict_c13(&mol, Some("Unreported")).unwrap();
+    let c13_d2o = v2_legacy.predict_c13(&mol, Some("D2O")).unwrap();
+    let c13_unrep = v2_legacy.predict_c13(&mol, Some("Unreported")).unwrap();
     assert_eq!(c13_h2o_d2o.len(), c13_d2o.len());
     for (a, b) in c13_h2o_d2o.iter().zip(c13_d2o.iter()) {
         assert_eq!(
             a.mu_ppm, b.mu_ppm,
-            "v0.19.2 bundle must give bit-identical 13C prediction for 90% H2O/10% D2O vs D2O"
+            "legacy bundle must give bit-identical 13C prediction for 90% H2O/10% D2O vs D2O"
         );
     }
     assert!(
@@ -3528,19 +3550,46 @@ fn test_p1_1_v0192_legacy_bundle_h2o_d2o_gating() {
             .iter()
             .zip(c13_unrep.iter())
             .any(|(a, b)| (a.mu_ppm - b.mu_ppm).abs() > 1e-5),
-        "v0.19.2 bundle must route 90% H2O/10% D2O to legacy s3 (not s6 Unreported)"
+        "legacy bundle must route 90% H2O/10% D2O to legacy s3 (not s6 Unreported)"
     );
 
-    let h1_h2o_d2o = v2_shipped
-        .predict_h1(&mol, Some("90% H2O/10% D2O"))
-        .unwrap();
-    let h1_d2o = v2_shipped.predict_h1(&mol, Some("D2O")).unwrap();
+    let h1_h2o_d2o = v2_legacy.predict_h1(&mol, Some("90% H2O/10% D2O")).unwrap();
+    let h1_d2o = v2_legacy.predict_h1(&mol, Some("D2O")).unwrap();
     for (a, b) in h1_h2o_d2o.iter().zip(h1_d2o.iter()) {
         assert_eq!(
             a.mu_ppm, b.mu_ppm,
-            "v0.19.2 bundle must give bit-identical 1H prediction for 90% H2O/10% D2O vs D2O"
+            "legacy bundle must give bit-identical 1H prediction for 90% H2O/10% D2O vs D2O"
         );
     }
+
+    // 3. Shipped v0.19.4 bundle (`has_solvent_physics == true`) must enable solvent physics and
+    // distinguish "90% H2O/10% D2O" (s6 + aqueous physics) from both "Unreported" and "D2O" (s3).
+    let v2_shipped =
+        NmrGnnBundle::from_bytes(include_bytes!("../data/nmr_gnn_v2.bin")).expect("decode v0.19.4");
+    assert!(
+        v2_shipped.uses_solvent_physics(),
+        "shipped v0.19.4 bundle must report uses_solvent_physics=true"
+    );
+    let s_c13_h2o_d2o = v2_shipped
+        .predict_c13(&mol, Some("90% H2O/10% D2O"))
+        .unwrap();
+    let s_c13_d2o = v2_shipped.predict_c13(&mol, Some("D2O")).unwrap();
+    let s_c13_unrep = v2_shipped.predict_c13(&mol, Some("Unreported")).unwrap();
+    assert!(s_c13_h2o_d2o.iter().all(|p| p.mu_ppm.is_finite()));
+    assert!(
+        s_c13_h2o_d2o
+            .iter()
+            .zip(s_c13_unrep.iter())
+            .any(|(a, b)| (a.mu_ppm - b.mu_ppm).abs() > 1e-5),
+        "shipped v0.19.4 bundle must distinguish 90% H2O/10% D2O from Unreported"
+    );
+    assert!(
+        s_c13_h2o_d2o
+            .iter()
+            .zip(s_c13_d2o.iter())
+            .any(|(a, b)| (a.mu_ppm - b.mu_ppm).abs() > 1e-5),
+        "shipped v0.19.4 bundle must distinguish 90% H2O/10% D2O (s6) from D2O (s3)"
+    );
 }
 
 #[test]
