@@ -9005,6 +9005,14 @@ mod tests {
             .expect("pending graph after swap set");
         assert_eq!(swap_drained.alternative_sets.len(), 1);
 
+        // Default create-only refuses duplicate observation_id unless overwrite=true
+        let dup_blocked = ctrl
+            .handle_jsonrpc_bytes(
+                br#"{"jsonrpc":"2.0","id":60,"method":"tools/call","params":{"name":"annotate_evidence_region","arguments":{"observation_id":"obs_ch2_1","notes":"Should be refused"}}}"#,
+            )
+            .unwrap();
+        assert_eq!(dup_blocked["result"]["isError"], true);
+
         // Exact link on a swap-set resonance must fail closed
         let conflict_resp = ctrl
             .handle_jsonrpc_bytes(
@@ -9015,7 +9023,7 @@ mod tests {
                     "params": {
                         "name": "annotate_evidence_region",
                         "arguments": {
-                            "observation_id": "obs_ch2_1",
+                            "observation_id": "obs_ch2_conflict",
                             "assignment_link": {
                                 "id": "lnk_illegal",
                                 "resonance_id": "res_h4a",

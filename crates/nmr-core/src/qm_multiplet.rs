@@ -28,14 +28,19 @@ use crate::multiplet::MultipletError;
 pub const MAX_QM_SPINS: usize = 10;
 
 /// Single spin-1/2 nucleus in a quantum-mechanical spin system.
+///
+/// Note on `active`:
+/// `active = false` denotes a passive heteronuclear (different-isotope) spin coupled only via the
+/// secular $I_z S_z$ term and excluded from both the observe-nucleus frequency axis and chemical-shift
+/// optimization. Any homonuclear spin inside or near the spectral window must set `active = true`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QmSpin {
     /// Human-readable nucleus/atom label (e.g., `"H-4a"`, `"Ha"`).
     pub label: String,
     /// Isotropic chemical shift $\delta_i$ in ppm.
     pub shift_ppm: f64,
-    /// Whether this spin participates in the observed RF excitation operator $I_-$.
-    /// Set `false` for passive coupled heteronuclei (e.g., an unexcited $X$ spin in $ABX$).
+    /// Whether this spin is an observed same-isotope spin (`true`) or a passive heteronucleus (`false`).
+    /// Homonuclear spins must leave this `true`; passive heteronuclei keep purely secular $\pm J/4$ couplings.
     pub active: bool,
 }
 
@@ -49,7 +54,8 @@ impl QmSpin {
         }
     }
 
-    /// Construct a passive coupled spin-1/2 nucleus (contributes $J$ couplings without direct RF signal).
+    /// Construct a passive heteronuclear (different-isotope) spin-1/2 nucleus (`active = false`).
+    /// Contributes purely secular $\pm J/4$ splittings with zero flip-flop mixing or observe-axis shift.
     pub fn passive(label: impl Into<String>, shift_ppm: f64) -> Self {
         Self {
             label: label.into(),
@@ -220,6 +226,33 @@ impl QmLineshapeConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Statistical identifiability status of an individual scalar coupling sign $J_k$.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CouplingSignStatus {
+    /// Sign is uniquely fixed without global $J \to -J$ ambiguity (e.g. externally constrained).
+    Determined,
+    /// Sign is statistically identified ($\Delta\chi^2 \ge 4$) up to the global $J \to -J$ gauge convention.
+    GaugeRelative,
+    /// Inverting this coupling's sign does not measurably degrade the fit ($\Delta\chi^2 < 4$); only $|J|$ is known.
+    Undetermined,
+}
+
+impl CouplingSignStatus {
+    /// Compact badge label for GUI cards, dossiers, and tables.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Determined => "det",
+            Self::GaugeRelative => "rel",
+            Self::Undetermined => "|J| only",
+        }
+    }
+}
+
 /// Configuration for Levenberg-Marquardt signed-$J$ nonlinear multiplet lineshape optimization.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QmFitConfig {
@@ -234,6 +267,9 @@ pub struct QmFitConfig {
     pub fit_baseline: bool,
     /// Probe relative-sign flips $J_k \to -J_k$ for systems with $N \ge 3$ and $\ge 2$ couplings.
     pub try_sign_flips: bool,
+    /// Assess per-coupling sign identifiability via sign-flipped refit $\Delta\chi^2$ test (`default: true`).
+    #[serde(default = "default_true")]
+    pub assess_sign_identifiability: bool,
     /// Optional `(min_ppm, max_ppm)` clamp for chemical shifts during fitting.
     pub shift_bounds_ppm: Option<(f64, f64)>,
     /// Symmetric absolute bound `[-j_bound_hz, +j_bound_hz]` for scalar couplings.
@@ -253,6 +289,7 @@ impl Default for QmFitConfig {
             fit_gaussian_fraction: false,
             fit_baseline: true,
             try_sign_flips: true,
+            assess_sign_identifiability: true,
             shift_bounds_ppm: None,
             j_bound_hz: 30.0,
         }
@@ -282,6 +319,15 @@ pub struct QmFitResult {
     pub converged: bool,
     pub sign_flips_tested: usize,
     pub param_std_errors: QmParamStdErrors,
+    /// Per-coupling sign identifiability status aligned with `fitted_system.couplings`.
+    #[serde(default)]
+    pub coupling_sign_status: Vec<CouplingSignStatus>,
+    /// Per-coupling sign-flip $\Delta\chi^2 = (\text{SSE}_{\text{flip}} - \text{SSE}_{\text{best}}) / s^2$.
+    #[serde(default)]
+    pub coupling_sign_delta_chi2: Vec<f64>,
+    /// Explicit global sign convention or `|J|`-only identifiability statement.
+    #[serde(default)]
+    pub sign_convention_note: String,
 }
 
 // ============================================================================
@@ -536,13 +582,34 @@ pub fn simulate_qm_transitions(
     let n = system.spins.len();
     let n_states = 1usize << n;
 
-    // Subtract mean shift before diagonalizing so M_z eigenvalues stay small O(J, delta_diff),
-    // maximizing numerical accuracy while shifting delta_M_z = +1 differences back cleanly.
-    let shift_ref_ppm = system.spins.iter().map(|s| s.shift_ppm).sum::<f64>() / (n as f64);
+    let active_indices: Vec<usize> = system
+        .spins
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.active.then_some(i))
+        .collect();
+
+    // Subtract mean shift of active observe spins only; passive heteronuclei (`active = false`)
+    // couple solely via the secular I_z S_z term (`nu_rel_hz = 0`, zero flip-flop term).
+    let shift_ref_ppm = if active_indices.is_empty() {
+        0.0
+    } else {
+        active_indices
+            .iter()
+            .map(|&i| system.spins[i].shift_ppm)
+            .sum::<f64>()
+            / (active_indices.len() as f64)
+    };
     let nu_rel_hz: Vec<f64> = system
         .spins
         .iter()
-        .map(|s| (s.shift_ppm - shift_ref_ppm) * system.field_mhz)
+        .map(|s| {
+            if s.active {
+                (s.shift_ppm - shift_ref_ppm) * system.field_mhz
+            } else {
+                0.0
+            }
+        })
         .collect();
     let center_hz = shift_ref_ppm * system.field_mhz;
 
@@ -576,9 +643,12 @@ pub fn simulate_qm_transitions(
                     diag += 0.25 * c.j_hz;
                 } else {
                     diag -= 0.25 * c.j_hz;
-                    let sb = sa ^ (1 << c.spin_i) ^ (1 << c.spin_j);
-                    let b = state_pos[sb];
-                    h[a * dim + b] += 0.5 * c.j_hz;
+                    // Only homonuclear active-active pairs undergo secular flip-flop mixing.
+                    if system.spins[c.spin_i].active && system.spins[c.spin_j].active {
+                        let sb = sa ^ (1 << c.spin_i) ^ (1 << c.spin_j);
+                        let b = state_pos[sb];
+                        h[a * dim + b] += 0.5 * c.j_hz;
+                    }
                 }
             }
             h[a * dim + a] = diag;
@@ -588,12 +658,6 @@ pub fn simulate_qm_transitions(
         solved_blocks.push(EigenBlock { evals, evecs });
     }
 
-    let active_indices: Vec<usize> = system
-        .spins
-        .iter()
-        .enumerate()
-        .filter_map(|(i, s)| s.active.then_some(i))
-        .collect();
     let norm = 1.0 / (2.0_f64.powi((n as i32) - 1));
     let mut transitions = Vec::new();
 
@@ -923,6 +987,19 @@ struct FitContext<'a> {
     shift_min: f64,
     shift_max: f64,
     j_bound: f64,
+    sign_locks: Option<&'a [i8]>,
+}
+
+fn j_bounds_for_coupling(ctx: &FitContext<'_>, idx: usize) -> (f64, f64) {
+    match ctx
+        .sign_locks
+        .and_then(|s| s.get(idx).copied())
+        .unwrap_or(0)
+    {
+        lock if lock > 0 => (0.0, ctx.j_bound),
+        lock if lock < 0 => (-ctx.j_bound, 0.0),
+        _ => (-ctx.j_bound, ctx.j_bound),
+    }
 }
 
 fn evaluate_candidate(
@@ -972,8 +1049,11 @@ fn evaluate_candidate(
 fn build_param_spec(system: &QmSpinSystem, config: &QmFitConfig) -> Vec<ParamKind> {
     let mut kinds = Vec::new();
     if config.fit_shifts {
-        for i in 0..system.spins.len() {
-            kinds.push(ParamKind::Shift(i));
+        for (i, spin) in system.spins.iter().enumerate() {
+            // Passive heteronuclei (`active = false`) do not lie on the observe-nucleus shift axis.
+            if spin.active {
+                kinds.push(ParamKind::Shift(i));
+            }
         }
     }
     if config.fit_couplings {
@@ -1003,7 +1083,8 @@ fn clamp_and_apply(
                 system.spins[i].shift_ppm = val.clamp(ctx.shift_min, ctx.shift_max);
             }
             ParamKind::Coupling(k) => {
-                system.couplings[k].j_hz = val.clamp(-ctx.j_bound, ctx.j_bound);
+                let (j_lo, j_hi) = j_bounds_for_coupling(ctx, k);
+                system.couplings[k].j_hz = val.clamp(j_lo, j_hi);
             }
             ParamKind::Fwhm => {
                 *fwhm_hz = val.clamp(0.05, 50.0);
@@ -1093,9 +1174,9 @@ fn run_lm_from_start(
                         - th_m[col].clamp(ctx.shift_min, ctx.shift_max);
                     (None, if dp.abs() > 1e-12 { 1.0 / dp } else { 0.0 })
                 }
-                ParamKind::Coupling(_) => {
-                    let jb = ctx.j_bound;
-                    let dj = th_p[col].clamp(-jb, jb) - th_m[col].clamp(-jb, jb);
+                ParamKind::Coupling(k) => {
+                    let (j_lo, j_hi) = j_bounds_for_coupling(ctx, k);
+                    let dj = th_p[col].clamp(j_lo, j_hi) - th_m[col].clamp(j_lo, j_hi);
                     (None, if dj.abs() > 1e-12 { 1.0 / dj } else { 0.0 })
                 }
                 ParamKind::Fwhm => {
@@ -1342,6 +1423,7 @@ pub fn fit_qm_multiplet(
         shift_min,
         shift_max,
         j_bound: config.j_bound_hz.abs(),
+        sign_locks: None,
     };
 
     let best_run = run_lm_from_start(
@@ -1533,6 +1615,9 @@ pub fn fit_qm_multiplet(
         }
     }
 
+    let (coupling_sign_status, coupling_sign_delta_chi2, sign_convention_note) =
+        assess_coupling_sign_identifiability(&ctx, &best_run.best, sse, sst, s_sq)?;
+
     Ok(QmFitResult {
         fitted_system: best_run.best.system,
         lineshape: best_run.best.lineshape,
@@ -1550,5 +1635,136 @@ pub fn fit_qm_multiplet(
             coupling_hz_se,
             fwhm_hz_se,
         },
+        coupling_sign_status,
+        coupling_sign_delta_chi2,
+        sign_convention_note,
     })
+}
+
+/// Assess per-coupling sign identifiability by refitting under a sign-inverted orthant constraint
+/// for coupling `k` and comparing the resulting $\Delta\chi^2 = (\text{SSE}_{\text{flip}} - \text{SSE}_{\text{best}}) / s^2$.
+///
+/// Global negation $J \to -J$ leaves every 1D spin-1/2 NMR lineshape invariant, so identifiable
+/// couplings are classified as [`CouplingSignStatus::GaugeRelative`] (with global sign stated
+/// explicitly as a convention) unless `fit_couplings == false`, while couplings whose sign inversion
+/// degrades the fit by $\Delta\chi^2 < 4$ are marked [`CouplingSignStatus::Undetermined`].
+fn assess_coupling_sign_identifiability(
+    base_ctx: &FitContext<'_>,
+    best: &EvaluatedCandidate,
+    sse_best: f64,
+    sst: f64,
+    s_sq: f64,
+) -> Result<(Vec<CouplingSignStatus>, Vec<f64>, String), MultipletError> {
+    let n_coupl = best.system.couplings.len();
+    if n_coupl == 0 {
+        return Ok((Vec::new(), Vec::new(), "no couplings".to_string()));
+    }
+    if !base_ctx.config.fit_couplings {
+        return Ok((
+            vec![CouplingSignStatus::Undetermined; n_coupl],
+            vec![0.0; n_coupl],
+            "couplings held fixed during fit; signs not tested".to_string(),
+        ));
+    }
+    if !base_ctx.config.assess_sign_identifiability {
+        return Ok((
+            vec![CouplingSignStatus::Undetermined; n_coupl],
+            vec![0.0; n_coupl],
+            "sign identifiability assessment disabled".to_string(),
+        ));
+    }
+
+    let sse_floor = 1e-10 * sst.max(1e-12);
+    let noise_var = s_sq.max(1e-18);
+    let probe_iters = (base_ctx.config.max_iters / 2).clamp(20, 35);
+    let mut statuses = Vec::with_capacity(n_coupl);
+    let mut delta_chi2s = Vec::with_capacity(n_coupl);
+
+    for k in 0..n_coupl {
+        let j_opt = best.system.couplings[k].j_hz;
+        if j_opt.abs() < 1e-3 {
+            statuses.push(CouplingSignStatus::Undetermined);
+            delta_chi2s.push(0.0);
+            continue;
+        }
+        let mut probe_sys = best.system.clone();
+        probe_sys.couplings[k].j_hz = -j_opt;
+
+        let mut locks = vec![0i8; n_coupl];
+        locks[k] = if probe_sys.couplings[k].j_hz >= 0.0 {
+            1
+        } else {
+            -1
+        };
+        for (idx, c) in best.system.couplings.iter().enumerate() {
+            if idx != k && c.j_hz.abs() >= 1e-3 {
+                locks[idx] = if c.j_hz >= 0.0 { 1 } else { -1 };
+            }
+        }
+
+        let probe_ctx = FitContext {
+            sign_locks: Some(&locks),
+            ..*base_ctx
+        };
+        let flip_run = run_lm_from_start(
+            &probe_ctx,
+            &probe_sys,
+            best.lineshape.fwhm_hz,
+            best.lineshape.gaussian_fraction,
+            probe_iters,
+        )?;
+        let sse_flip = 2.0 * flip_run.best.cost;
+        let delta_sse = (sse_flip - sse_best).max(0.0);
+        let dchi2 = if delta_sse > sse_floor {
+            delta_sse / noise_var
+        } else {
+            0.0
+        };
+        let status = if dchi2 >= 4.0 {
+            CouplingSignStatus::GaugeRelative
+        } else {
+            CouplingSignStatus::Undetermined
+        };
+        statuses.push(status);
+        delta_chi2s.push(dchi2);
+    }
+
+    let pos_ref = statuses
+        .iter()
+        .enumerate()
+        .filter(|&(idx, &st)| {
+            matches!(st, CouplingSignStatus::GaugeRelative) && best.system.couplings[idx].j_hz > 0.0
+        })
+        .max_by(|&(ia, _), &(ib, _)| {
+            best.system.couplings[ia]
+                .j_hz
+                .abs()
+                .total_cmp(&best.system.couplings[ib].j_hz.abs())
+        })
+        .map(|(idx, _)| idx);
+    let any_ref = pos_ref.or_else(|| {
+        statuses
+            .iter()
+            .enumerate()
+            .filter(|&(_, &st)| matches!(st, CouplingSignStatus::GaugeRelative))
+            .max_by(|&(ia, _), &(ib, _)| {
+                best.system.couplings[ia]
+                    .j_hz
+                    .abs()
+                    .total_cmp(&best.system.couplings[ib].j_hz.abs())
+            })
+            .map(|(idx, _)| idx)
+    });
+
+    let note = if let Some(ref_idx) = any_ref {
+        let c = &best.system.couplings[ref_idx];
+        let s1 = &best.system.spins[c.spin_i].label;
+        let s2 = &best.system.spins[c.spin_j].label;
+        let cmp = if c.j_hz >= 0.0 { "> 0" } else { "< 0" };
+        format!("relative signs; global sign fixed so that {s1}-{s2} {cmp}")
+    } else {
+        "only |J| identifiable (coupling signs undetermined from 1D lineshape)".to_string()
+    };
+
+    Ok((statuses, delta_chi2s, note))
 }

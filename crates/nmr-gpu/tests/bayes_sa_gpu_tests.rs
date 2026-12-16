@@ -948,9 +948,10 @@ fn large_480aa_protein_webgpu_accuracy_and_under_5s_gate() {
             m.hc_assigned,
             100.0 * m.hc_precision()
         );
+        let max_elapsed_s = if cfg!(debug_assertions) { 30.0 } else { 5.0 };
         assert!(
-            elapsed_s < 5.0,
-            "WebGPU 480aa runtime {elapsed_s:.3}s exceeded 5.0s gate"
+            elapsed_s < max_elapsed_s,
+            "WebGPU 480aa runtime {elapsed_s:.3}s exceeded {max_elapsed_s:.1}s gate"
         );
     }
 }

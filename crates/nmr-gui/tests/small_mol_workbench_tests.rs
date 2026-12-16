@@ -36,6 +36,18 @@ use nmr_gui::workbench_mode::audit_text_layout;
 
 struct TestOctetAnalytBackend;
 
+/// Execute a headless `egui` test pass and clear `textures_delta` immediately so debug builds do
+/// not trip `epaint`'s unapplied `TexturesDelta::drop` assertion (`B4`).
+fn run_ui_clean(
+    ctx: &egui::Context,
+    raw: egui::RawInput,
+    run_ui: impl FnMut(&mut egui::Ui),
+) -> egui::FullOutput {
+    let mut out = ctx.run_ui(raw, run_ui);
+    out.textures_delta.clear();
+    out
+}
+
 impl OctetBackendAdapter for TestOctetAnalytBackend {
     fn predict_nmr_1h_13c_with_meta(
         &self,
@@ -167,7 +179,8 @@ fn test_t30_2_single_keystroke_heteroatoms_rings_sprouts_paste_and_legend() {
     // 1. Single-keystroke heteroatom assignment (`C, N, O, S, P, F, L -> Cl, B -> Br, I`) via egui keys
     let ctx = egui::Context::default();
     let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
-    let _ = ctx.run_ui(
+    let _ = run_ui_clean(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(vp),
             time: Some(1.0),
@@ -206,7 +219,8 @@ fn test_t30_2_single_keystroke_heteroatoms_rings_sprouts_paste_and_legend() {
                 modifiers: mods,
             },
         ];
-        let _ = ctx.run_ui(
+        let _ = run_ui_clean(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(vp),
                 time: Some(1.2 + (idx as f64) * 0.2),
@@ -223,7 +237,8 @@ fn test_t30_2_single_keystroke_heteroatoms_rings_sprouts_paste_and_legend() {
     }
 
     // 2. Toggle hotkey legend via F1 and verify zero overlap & >= 11px font
-    let legend_out = ctx.run_ui(
+    let legend_out = run_ui_clean(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(vp),
             time: Some(4.0),
@@ -299,7 +314,8 @@ fn test_t30_2_single_keystroke_heteroatoms_rings_sprouts_paste_and_legend() {
 
     // Canvas Event::Paste directly populates scene
     panel.set_scene(RenderScene::new());
-    let _ = ctx.run_ui(
+    let _ = run_ui_clean(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(vp),
             time: Some(5.0),
@@ -328,7 +344,8 @@ fn test_t30_2_debounced_live_prediction_via_egui_monotonic_time() {
     let ctx = egui::Context::default();
     let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
     // Frame at t = 1.04 s (< 0.08 s): still debouncing
-    let _ = ctx.run_ui(
+    let _ = run_ui_clean(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(vp),
             time: Some(1.04),
@@ -340,7 +357,8 @@ fn test_t30_2_debounced_live_prediction_via_egui_monotonic_time() {
     assert_eq!(panel.prediction_revision, rev0);
 
     // Frame at t = 1.12 s (>= 0.08 s): debounce expires cleanly and fires live nmr_predict
-    let _ = ctx.run_ui(
+    let _ = run_ui_clean(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(vp),
             time: Some(1.12),
@@ -443,6 +461,8 @@ fn test_t30_3_3zone_workbench_overlays_bidirectional_links_and_qm_refine_signed_
         hi_ppm: 4.30,
         multiplicity: "ddd".to_string(),
         signed_couplings_hz: vec![-12.5, 7.0, 4.0],
+        coupling_sign_status: Vec::new(),
+        sign_convention_note: String::new(),
         line_centers_ppm: Vec::new(),
         line_amplitudes: Vec::new(),
         fwhm_hz: 1.8,
@@ -518,12 +538,13 @@ fn test_t30_3_3zone_workbench_overlays_bidirectional_links_and_qm_refine_signed_
     assert!(zoomed_span < full_span);
 
     // Render all 6 Zone 3 tabs inside the 3-zone workbench at 1280x800 and 1440x900
-    let ctx = egui::Context::default();
     for (w, h) in [(1280.0_f32, 800.0_f32), (1440.0, 900.0)] {
         let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
         for &tab in &InspectorTab1d::SMALL_MOL_TABS {
+            let ctx = egui::Context::default();
             stack.selected_inspector_tab = tab;
-            let out = ctx.run_ui(
+            let out = run_ui_clean(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(vp),
                     time: Some(2.0),
@@ -602,7 +623,8 @@ fn test_t30_2_bond_drag_toggle_and_t30_6_interactive_canvas_lasso_drag() {
     panel.set_scene(RenderScene::new());
     let ctx = egui::Context::default();
     let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
-    let _ = ctx.run_ui(
+    let _ = run_ui_clean(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(vp),
             time: Some(1.0),
@@ -639,7 +661,8 @@ fn test_t30_2_bond_drag_toggle_and_t30_6_interactive_canvas_lasso_drag() {
                 }],
             ),
         ] {
-            let _ = ctx.run_ui(
+            let _ = run_ui_clean(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(vp),
                     time: Some(t_base + dt),
@@ -671,7 +694,8 @@ fn test_t30_2_bond_drag_toggle_and_t30_6_interactive_canvas_lasso_drag() {
     octet.show_unified_workbench = true;
     stack.select_tool_mode(ToolMode1d::RegionLasso);
     let wb_ctx = egui::Context::default();
-    let _ = wb_ctx.run_ui(
+    let _ = run_ui_clean(
+        &wb_ctx,
         egui::RawInput {
             screen_rect: Some(vp),
             time: Some(1.0),
@@ -706,7 +730,8 @@ fn test_t30_2_bond_drag_toggle_and_t30_6_interactive_canvas_lasso_drag() {
             }],
         ),
     ] {
-        let _ = wb_ctx.run_ui(
+        let _ = run_ui_clean(
+            &wb_ctx,
             egui::RawInput {
                 screen_rect: Some(vp),
                 time: Some(2.0 + dt),
@@ -744,7 +769,8 @@ fn test_t30_6_and_t30_7_mcp_lasso_evidence_roundtrip_and_gui_dossier_html_pdf() 
 
     let ctx = egui::Context::default();
     let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
-    let _ = ctx.run_ui(
+    let _ = run_ui_clean(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(vp),
             time: Some(1.0),
@@ -801,6 +827,8 @@ fn test_t30_6_and_t30_7_mcp_lasso_evidence_roundtrip_and_gui_dossier_html_pdf() 
         hi_ppm: 4.30,
         multiplicity: "ABX".to_string(),
         signed_couplings_hz: vec![-12.5, 7.0, 4.0],
+        coupling_sign_status: Vec::new(),
+        sign_convention_note: String::new(),
         line_centers_ppm: Vec::new(),
         line_amplitudes: Vec::new(),
         fwhm_hz: 1.6,
@@ -940,7 +968,8 @@ fn test_t30_6_and_t30_7_mcp_lasso_evidence_roundtrip_and_gui_dossier_html_pdf() 
     stack.fitted_signals[0].observation_id = Some("obs_abx_region".to_string());
 
     // Render 3-zone workbench frame & verify updated EvidenceGraph and QM-refined signal stay intact
-    let out = ctx.run_ui(
+    let out = run_ui_clean(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(vp),
             time: Some(3.0),

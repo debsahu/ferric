@@ -2871,8 +2871,27 @@ pub fn execute_annotate_evidence_region(
         Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
     };
 
+    let overwrite = match args.get("overwrite") {
+        None | Some(Value::Null) => false,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "'overwrite' must be a boolean",
+                );
+            }
+        },
+    };
+
     let mut graph = snapshot.evidence_graph.clone().unwrap_or_default();
     let existing_obs = graph.observations.iter().find(|o| o.id == obs_id).cloned();
+    if existing_obs.is_some() && !overwrite {
+        return McpCallToolResult::domain_error(
+            "already_exists",
+            format!("observation '{obs_id}' already exists; pass overwrite=true to replace it"),
+        );
+    }
 
     let experiment = match args.get("experiment") {
         Some(v) if !v.is_null() => {
@@ -3185,6 +3204,12 @@ pub fn execute_annotate_evidence_region(
             Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
         };
         let existing_res = graph.resonances.iter().find(|r| r.id == rid).cloned();
+        if existing_res.is_some() && !overwrite {
+            return McpCallToolResult::domain_error(
+                "already_exists",
+                format!("resonance '{rid}' already exists; pass overwrite=true to replace it"),
+            );
+        }
         let label = match res_obj.get("label") {
             Some(v) if !v.is_null() => {
                 let Some(s) = v.as_str() else {
@@ -3365,6 +3390,12 @@ pub fn execute_annotate_evidence_region(
             rationale,
         };
         if let Some(pos) = graph.links.iter().position(|l| l.id == link_id) {
+            if !overwrite {
+                return McpCallToolResult::domain_error(
+                    "already_exists",
+                    format!("assignment_link '{link_id}' already exists; pass overwrite=true to replace it"),
+                );
+            }
             graph.links[pos] = link.clone();
         } else {
             graph.links.push(link.clone());
@@ -3542,15 +3573,34 @@ pub fn execute_propose_assignment_alternatives(
         candidates,
     };
 
+    let overwrite = match args.get("overwrite") {
+        None | Some(Value::Null) => false,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "'overwrite' must be a boolean",
+                );
+            }
+        },
+    };
+
     let mut graph = snapshot.evidence_graph.clone().unwrap_or_default();
-    let updated_existing =
-        if let Some(pos) = graph.alternative_sets.iter().position(|a| a.id == alt_id) {
-            graph.alternative_sets[pos] = alt_set.clone();
-            true
-        } else {
-            graph.alternative_sets.push(alt_set.clone());
-            false
-        };
+    let existing_pos = graph.alternative_sets.iter().position(|a| a.id == alt_id);
+    let updated_existing = if let Some(pos) = existing_pos {
+        if !overwrite {
+            let msg = format!(
+                "alternative_set '{alt_id}' already exists; pass overwrite=true to replace it"
+            );
+            return McpCallToolResult::domain_error("already_exists", msg);
+        }
+        graph.alternative_sets[pos] = alt_set.clone();
+        true
+    } else {
+        graph.alternative_sets.push(alt_set.clone());
+        false
+    };
 
     if let Err(errs) = graph.validate() {
         return evidence_graph_error_to_tool_result(&errs[0]);
@@ -3712,6 +3762,11 @@ pub fn region_lasso_tool_descriptors() -> Vec<McpToolDescriptor> {
                         },
                         "required": ["id", "target_id", "mode", "confidence"],
                         "additionalProperties": false
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly allow replacing an existing observation, resonance, or assignment_link with the same ID (default: false; create-only)."
                     }
                 },
                 "required": ["observation_id"],
@@ -3765,6 +3820,11 @@ pub fn region_lasso_tool_descriptors() -> Vec<McpToolDescriptor> {
                             "required": ["candidate_id", "pairings"],
                             "additionalProperties": false
                         }
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly allow replacing an existing AssignmentAlternativeSet with the same ID (default: false; create-only)."
                     }
                 },
                 "required": ["id", "label", "candidates"],

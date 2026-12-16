@@ -667,13 +667,50 @@ fn test_custom_structure_svg_sanitization_and_pdf_fallback() {
 
     let html = render_assignment_dossier_html(&input);
     assert!(html.contains("id=\"custom-structure-svg-wrap\""));
-    assert!(html.contains("<circle cx=\"60\" cy=\"40\" r=\"24\""));
-    assert!(!html.contains("<script>alert('bad')</script>"));
-    assert!(!html.contains("onload=\"alert(1)\""));
+    assert!(html.contains("src=\"data:image/svg+xml;base64,"));
+    assert!(!html.contains("<circle cx=\"60\" cy=\"40\" r=\"24\""));
+    assert!(!html.contains("alert('bad')"));
+    assert!(!html.contains("alert(1)"));
+    assert!(!html.contains("onload="));
 
     let pdf = render_assignment_dossier_pdf(&input);
     verify_pdf_14_bytes(&pdf);
     assert!(String::from_utf8_lossy(&pdf).contains("Custom SVG provided"));
+}
+
+#[test]
+fn test_custom_structure_svg_xss_bypass_payloads_never_execute_inline() {
+    let payloads = [
+        "<svg/onload=alert(1)>",
+        "<svg><scr<script></script>ipt>alert(2)</script></svg>",
+        "<svg><a href=\"jaVascript:alert(3)\"><rect width=\"10\" height=\"10\"/></a></svg>",
+        "<svg><a href=\"javascript&#58;alert(4)\"><rect width=\"10\" height=\"10\"/></a></svg>",
+    ];
+    for payload in payloads {
+        let input = AssignmentDossierInput::new("XSS Payload Probe", EvidenceGraph::default())
+            .with_structure_svg(payload);
+        let html = render_assignment_dossier_html(&input);
+        assert!(
+            html.contains("<img class=\"custom-structure-img\" alt=\"2D molecular structure\" src=\"data:image/svg+xml;base64,"),
+            "payload must render exclusively inside base64 <img> data URI: {payload}"
+        );
+        assert!(
+            !html.contains("alert("),
+            "raw alert( must not survive outside inert base64 data URI for payload: {payload}"
+        );
+        assert!(
+            !html.contains("onload="),
+            "raw onload= must not survive for payload: {payload}"
+        );
+        assert!(
+            !html.contains("jaVascript:"),
+            "raw jaVascript: must not survive for payload: {payload}"
+        );
+        assert!(
+            !html.contains("javascript&#58;"),
+            "raw javascript&#58; must not survive for payload: {payload}"
+        );
+    }
 }
 
 #[test]

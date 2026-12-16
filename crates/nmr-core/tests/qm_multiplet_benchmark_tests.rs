@@ -12,8 +12,8 @@
 use std::time::Instant;
 
 use nmr_core::qm_multiplet::{
-    evaluate_qm_spectrum, fit_qm_multiplet, simulate_qm_transitions, QmCoupling, QmFitConfig,
-    QmFitResult, QmLineshapeConfig, QmSpin, QmSpinSystem, MAX_QM_SPINS,
+    evaluate_qm_spectrum, fit_qm_multiplet, simulate_qm_transitions, CouplingSignStatus,
+    QmCoupling, QmFitConfig, QmFitResult, QmLineshapeConfig, QmSpin, QmSpinSystem, MAX_QM_SPINS,
 };
 
 struct SplitMix64(u64);
@@ -495,22 +495,33 @@ fn bench_analytical_abx_and_signed_relative_j_fit() {
         &QmFitConfig {
             fit_shifts: false,
             fit_gaussian_fraction: true,
-            shift_bounds_ppm: Some((3.8, 185.0)),
             max_iters: 100,
             ..QmFitConfig::default()
         },
     )
     .expect("fit passive-X ABX");
     assert!(abx_p_fit.sign_flips_tested > 0);
-    assert_fit_recovered(
-        "ABX passive-X signed-J Voigt",
-        &abx_p_fit,
-        &[da, db, dx],
-        &[j_ab, j_ax, j_bx],
-        0.005,
-        0.05,
-        0.995,
+    // In passive-X ABX, J_AB sign is unobservable from the AB sub-spectrum (only |J_AB| is known ->
+    // CouplingSignStatus::Undetermined), whereas relative sign between J_AX and J_BX IS strongly
+    // identifiable up to global gauge (CouplingSignStatus::GaugeRelative, J_AX * J_BX < 0).
+    assert!(abx_p_fit.r_squared >= 0.995);
+    assert!(
+        (abx_p_fit.fitted_system.couplings[0].j_hz.abs() - j_ab.abs()).abs() <= 0.05,
+        "ABX passive-X |J_AB|={:.4} vs {:.4}",
+        abx_p_fit.fitted_system.couplings[0].j_hz.abs(),
+        j_ab.abs()
     );
+    assert_eq!(
+        abx_p_fit.coupling_sign_status,
+        vec![
+            CouplingSignStatus::Undetermined,
+            CouplingSignStatus::GaugeRelative,
+            CouplingSignStatus::GaugeRelative
+        ]
+    );
+    assert!((abx_p_fit.fitted_system.couplings[1].j_hz - j_ax).abs() <= 0.05);
+    assert!((abx_p_fit.fitted_system.couplings[2].j_hz - j_bx).abs() <= 0.05);
+    assert!(abx_p_fit.sign_convention_note.contains("relative signs"));
 }
 
 #[test]
@@ -1116,20 +1127,30 @@ fn bench_cross_seed_stability_aabb_ab2_and_global_sign_gauge() {
             &QmFitConfig {
                 fit_shifts: false,
                 fit_gaussian_fraction: true,
-                shift_bounds_ppm: Some((3.8, 185.0)),
                 max_iters: 100,
                 ..QmFitConfig::default()
             },
         )
         .expect("multi-seed ABX passive fit");
-        assert_fit_recovered(
-            &format!("ABX passive seed {seed}"),
-            &fit,
-            &[4.320, 4.260, 180.0],
-            &[-12.40, 8.40, -2.80],
-            0.005,
-            0.05,
-            0.995,
+        assert!(fit.r_squared >= 0.995, "seed {seed} R2={}", fit.r_squared);
+        assert!(
+            (fit.fitted_system.couplings[0].j_hz.abs() - 12.40).abs() <= 0.05,
+            "seed {seed} |J_AB|={:.4}",
+            fit.fitted_system.couplings[0].j_hz.abs()
         );
+        assert_eq!(
+            fit.coupling_sign_status[0],
+            CouplingSignStatus::Undetermined,
+            "seed {seed} J_AB sign must be Undetermined in passive ABX"
+        );
+        assert_eq!(
+            fit.coupling_sign_status[1..=2],
+            [
+                CouplingSignStatus::GaugeRelative,
+                CouplingSignStatus::GaugeRelative
+            ]
+        );
+        assert!((fit.fitted_system.couplings[1].j_hz - 8.40).abs() <= 0.05);
+        assert!((fit.fitted_system.couplings[2].j_hz - (-2.80)).abs() <= 0.05);
     }
 }

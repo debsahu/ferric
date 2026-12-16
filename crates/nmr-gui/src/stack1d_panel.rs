@@ -406,6 +406,8 @@ pub struct FittedSignalRecord {
     pub multiplicity: String,
     /// Explicitly signed scalar couplings (Hz), e.g. `-12.4 Hz` geminal `2J` and `+7.1 Hz` `3J`.
     pub signed_couplings_hz: Vec<f64>,
+    pub coupling_sign_status: Vec<nmr_core::qm_multiplet::CouplingSignStatus>,
+    pub sign_convention_note: String,
     pub line_centers_ppm: Vec<f64>,
     pub line_amplitudes: Vec<f64>,
     pub fwhm_hz: f64,
@@ -6035,6 +6037,8 @@ impl Stack1dState {
             if !fitted_couplings.is_empty() {
                 target_sig.signed_couplings_hz = fitted_couplings.clone();
             }
+            target_sig.coupling_sign_status = res.coupling_sign_status.clone();
+            target_sig.sign_convention_note = res.sign_convention_note.clone();
             target_sig.fwhm_hz = res.lineshape.fwhm_hz;
             target_sig.rms_residual = res.rms_residual;
             target_sig.r_squared = res.r_squared;
@@ -6441,6 +6445,8 @@ impl Stack1dState {
                         hi_ppm: m_hi,
                         multiplicity: m.label.clone(),
                         signed_couplings_hz: m.j_values_hz(),
+                        coupling_sign_status: Vec::new(),
+                        sign_convention_note: String::new(),
                         line_centers_ppm: m.peaks.iter().map(|p| p.ppm).collect(),
                         line_amplitudes: m.peaks.iter().map(|p| p.intensity).collect(),
                         fwhm_hz: fwhm,
@@ -6499,6 +6505,8 @@ impl Stack1dState {
                         hi_ppm: hi_b,
                         multiplicity: hs.multiplicity.as_str().to_string(),
                         signed_couplings_hz: hs.couplings_hz.clone(),
+                        coupling_sign_status: Vec::new(),
+                        sign_convention_note: String::new(),
                         line_centers_ppm: vec![hs.ppm],
                         line_amplitudes: vec![hs.integral.max(1.0)],
                         fwhm_hz: 1.5,
@@ -6873,6 +6881,9 @@ impl Stack1dState {
                     coupling_hz_se: vec![0.0; fitted_system.couplings.len()],
                     fwhm_hz_se: None,
                 },
+                coupling_sign_status: sig.coupling_sign_status.clone(),
+                coupling_sign_delta_chi2: vec![0.0; sig.coupling_sign_status.len()],
+                sign_convention_note: sig.sign_convention_note.clone(),
             };
 
             let base_id = if sig.signal_id.trim().is_empty() {
@@ -10510,10 +10521,26 @@ fn draw_small_molecule_zone2_inspector(
                             );
                         } else {
                             for (k, &j) in sig.signed_couplings_hz.iter().enumerate() {
+                                let status_tag = sig
+                                    .coupling_sign_status
+                                    .get(k)
+                                    .map(|s| format!(" [{}]", s.short_label()))
+                                    .unwrap_or_default();
                                 ui.label(
-                                    egui::RichText::new(format!("J{} = {:+.2} Hz", k + 1, j))
-                                        .size(11.5)
-                                        .monospace(),
+                                    egui::RichText::new(format!(
+                                        "J{} = {:+.2} Hz{status_tag}",
+                                        k + 1,
+                                        j
+                                    ))
+                                    .size(11.5)
+                                    .monospace(),
+                                );
+                            }
+                            if !sig.sign_convention_note.trim().is_empty() {
+                                ui.label(
+                                    egui::RichText::new(&sig.sign_convention_note)
+                                        .size(10.5)
+                                        .weak(),
                                 );
                             }
                         }

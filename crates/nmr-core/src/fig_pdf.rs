@@ -4680,12 +4680,27 @@ fn draw_single_multiplet_inset(
         .fitted_system
         .couplings
         .iter()
-        .map(|c| format!("{:+.2}", c.j_hz))
+        .enumerate()
+        .map(|(k, c)| {
+            if let Some(st) = m.data.fit.coupling_sign_status.get(k) {
+                format!("{:+.2}[{}]", c.j_hz, st.short_label())
+            } else {
+                format!("{:+.2}", c.j_hz)
+            }
+        })
         .collect();
     let foot = if j_summary.is_empty() {
         format!("{:.3}..{:.3} ppm", lo, hi)
-    } else {
+    } else if m.data.fit.sign_convention_note.trim().is_empty() {
         format!("{:.3}..{:.3} ppm · J=[{}] Hz", lo, hi, j_summary.join(", "))
+    } else {
+        format!(
+            "{:.3}..{:.3} ppm · J=[{}] Hz ({})",
+            lo,
+            hi,
+            j_summary.join(", "),
+            m.data.fit.sign_convention_note
+        )
     };
     canvas.draw_text(
         px0,
@@ -4906,7 +4921,7 @@ fn draw_dossier_tables_and_warnings(
                 .couplings
                 .iter()
                 .any(|c| c.j_hz < 0.0);
-            let j_s = if m.data.fit.fitted_system.couplings.is_empty() {
+            let j_list = if m.data.fit.fitted_system.couplings.is_empty() {
                 "-".to_string()
             } else {
                 m.data
@@ -4924,10 +4939,19 @@ fn draw_dossier_tables_and_warnings(
                             .get(k)
                             .copied()
                             .unwrap_or(0.0);
-                        format!("{:+.2}±{:.2}", c.j_hz, se)
+                        if let Some(st) = m.data.fit.coupling_sign_status.get(k) {
+                            format!("{:+.2}±{:.2} ({})", c.j_hz, se, st.short_label())
+                        } else {
+                            format!("{:+.2}±{:.2}", c.j_hz, se)
+                        }
                     })
                     .collect::<Vec<_>>()
                     .join(" ")
+            };
+            let j_s = if m.data.fit.sign_convention_note.trim().is_empty() {
+                j_list
+            } else {
+                format!("{j_list}; {}", m.data.fit.sign_convention_note)
             };
             let qual_s = format!(
                 "{:.4} / {:.1e}",

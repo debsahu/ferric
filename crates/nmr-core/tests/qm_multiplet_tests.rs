@@ -7,8 +7,8 @@
 
 use nmr_core::qm_multiplet::{
     evaluate_qm_spectrum, fit_qm_multiplet, simulate_qm_transitions,
-    symmetric_eigen_householder_ql, QmCoupling, QmFitConfig, QmLineshapeConfig, QmSpin,
-    QmSpinSystem, MAX_QM_SPINS,
+    symmetric_eigen_householder_ql, CouplingSignStatus, QmCoupling, QmFitConfig, QmLineshapeConfig,
+    QmSpin, QmSpinSystem, MAX_QM_SPINS,
 };
 
 #[test]
@@ -419,4 +419,90 @@ fn test_qm_multiplet_fail_closed_validation() {
         &QmFitConfig::default()
     )
     .is_err());
+}
+
+#[test]
+fn test_passive_heteronucleus_secular_only_doublet_and_sign_identifiability_status() {
+    // B2: Active 1H at 4.30 ppm coupled to passive heteronucleus X with J = 20.0 Hz @ 400 MHz
+    // must produce an exact 1:1 doublet at 4.30 ppm +/- 10.0 Hz regardless of passive X ppm
+    // (including inside the observe window: 4.30, 4.34, 4.40, 180.0, -50.0 ppm).
+    let field = 400.0;
+    let nu0 = 4.30 * field;
+    for x_ppm in [4.30, 4.34, 4.40, 180.0, -50.0] {
+        let sys = QmSpinSystem {
+            spins: vec![QmSpin::new("Ha", 4.30), QmSpin::passive("X", x_ppm)],
+            couplings: vec![QmCoupling::new(0, 1, 20.0)],
+            field_mhz: field,
+        };
+        let tr = simulate_qm_transitions(&sys, 1e-9).expect("passive doublet transitions");
+        assert_eq!(tr.len(), 2, "x_ppm={x_ppm}: expected clean 2-line doublet");
+        assert!(
+            (tr[0].freq_hz - (nu0 + 10.0)).abs() < 1e-6,
+            "x_ppm={x_ppm}: high freq {} vs {}",
+            tr[0].freq_hz,
+            nu0 + 10.0
+        );
+        assert!(
+            (tr[1].freq_hz - (nu0 - 10.0)).abs() < 1e-6,
+            "x_ppm={x_ppm}: low freq {} vs {}",
+            tr[1].freq_hz,
+            nu0 - 10.0
+        );
+        assert!((tr[0].intensity - 0.5).abs() < 1e-6);
+        assert!((tr[1].intensity - 0.5).abs() < 1e-6);
+    }
+
+    // Passive spin X at 180.0 ppm is excluded from shift optimization even when fit_shifts = true
+    // and shift_bounds_ppm defaults to around the 1H window (no --fix-shifts workaround required).
+    let sys_fit = QmSpinSystem {
+        spins: vec![QmSpin::new("Ha", 4.30), QmSpin::passive("P31", 180.0)],
+        couplings: vec![QmCoupling::new(0, 1, 20.0)],
+        field_mhz: field,
+    };
+    let grid: Vec<f64> = (0..201).map(|i| 4.20 + (i as f64) * 0.001).collect();
+    let tr_ref = simulate_qm_transitions(&sys_fit, 1e-9).unwrap();
+    let obs = evaluate_qm_spectrum(&grid, &tr_ref, field, &QmLineshapeConfig::default());
+    let init = QmSpinSystem {
+        spins: vec![QmSpin::new("Ha", 4.305), QmSpin::passive("P31", 180.0)],
+        couplings: vec![QmCoupling::new(0, 1, 18.0)],
+        field_mhz: field,
+    };
+    let fit = fit_qm_multiplet(
+        &grid,
+        &obs,
+        &init,
+        &QmLineshapeConfig::default(),
+        &QmFitConfig::default(),
+    )
+    .expect("passive doublet fit without overriding shift_bounds_ppm");
+    assert!((fit.fitted_system.spins[0].shift_ppm - 4.30).abs() < 1e-3);
+    assert!((fit.fitted_system.spins[1].shift_ppm - 180.0).abs() < 1e-12);
+    assert!((fit.fitted_system.couplings[0].j_hz.abs() - 20.0).abs() < 0.05);
+    assert_eq!(
+        fit.coupling_sign_status,
+        vec![CouplingSignStatus::Undetermined]
+    );
+    assert!(fit.sign_convention_note.contains("|J|"));
+
+    // B3: Two-spin AB also has a single coupling -> sign Undetermined (`|J|` only).
+    let ab = QmSpinSystem {
+        spins: vec![QmSpin::new("Ha", 4.25), QmSpin::new("Hb", 4.20)],
+        couplings: vec![QmCoupling::new(0, 1, 11.2)],
+        field_mhz: 400.0,
+    };
+    let ab_grid: Vec<f64> = (0..220).map(|i| 4.14 + (i as f64) * 0.0008).collect();
+    let ab_tr = simulate_qm_transitions(&ab, 1e-9).unwrap();
+    let ab_obs = evaluate_qm_spectrum(&ab_grid, &ab_tr, 400.0, &QmLineshapeConfig::default());
+    let ab_fit = fit_qm_multiplet(
+        &ab_grid,
+        &ab_obs,
+        &ab,
+        &QmLineshapeConfig::default(),
+        &QmFitConfig::default(),
+    )
+    .expect("AB fit");
+    assert_eq!(
+        ab_fit.coupling_sign_status,
+        vec![CouplingSignStatus::Undetermined]
+    );
 }

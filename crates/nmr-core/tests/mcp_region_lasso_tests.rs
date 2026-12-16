@@ -464,6 +464,32 @@ fn test_readonly_refusal_vs_readwrite_acceptance_for_evidence_tools() {
     rw_srv.set_active_selection(Some(sample_selection_1d()));
     rw_srv.set_evidence_graph(Some(sample_evidence_graph_with_swap_targets()));
 
+    // 2a. S1: Attempting to upsert an already-existing resonance ('res_h4b') without overwrite=true returns already_exists
+    let rw_res_conflict = call_tool(
+        &mut rw_srv,
+        30,
+        "annotate_evidence_region",
+        json!({
+            "observation_id": "obs_h1_4b_conflict_probe",
+            "ppm": 2.39,
+            "lo_ppm": 2.35,
+            "hi_ppm": 2.43,
+            "resonance": {
+                "id": "res_h4b",
+                "label": "H-4b (2.39)",
+                "nucleus": "1H",
+                "shift_ppm": 2.39,
+                "sd_ppm": 0.02
+            }
+        }),
+    );
+    assert_eq!(rw_res_conflict["result"]["isError"], true);
+    assert_eq!(
+        rw_res_conflict["result"]["structuredContent"]["error"]["kind"],
+        "already_exists"
+    );
+
+    // 2b. Attach obs_h1_4b to existing res_h4b via assigned_resonance_ids and explicit link resonance_id
     let rw_ann = call_tool(
         &mut rw_srv,
         3,
@@ -482,15 +508,10 @@ fn test_readonly_refusal_vs_readwrite_acceptance_for_evidence_tools() {
                 "r_squared": 0.9993,
                 "integral": 1.0
             },
-            "resonance": {
-                "id": "res_h4b",
-                "label": "H-4b (2.39)",
-                "nucleus": "1H",
-                "shift_ppm": 2.39,
-                "sd_ppm": 0.02
-            },
+            "resonance_ids": ["res_h4b"],
             "assignment_link": {
                 "id": "lnk_h4b_amb",
+                "resonance_id": "res_h4b",
                 "target_id": "tgt_h4_pro_s",
                 "mode": "ambiguous",
                 "confidence": 0.50,
@@ -515,13 +536,41 @@ fn test_readonly_refusal_vs_readwrite_acceptance_for_evidence_tools() {
         .observation_ids
         .contains(&"obs_h1_4b".to_string()));
 
-    // Updating the same observation_id updates in place
+    // S1: Create-only default refuses duplicate observation_id without overwrite=true
+    let rw_dup_refused = call_tool(
+        &mut rw_srv,
+        40,
+        "annotate_evidence_region",
+        json!({
+            "observation_id": "obs_h1_4b",
+            "notes": "Silent overwrite attempt"
+        }),
+    );
+    assert_eq!(rw_dup_refused["result"]["isError"], true);
+    assert_eq!(
+        rw_dup_refused["result"]["structuredContent"]["error"]["kind"],
+        "already_exists"
+    );
+    assert_eq!(
+        rw_srv
+            .evidence_graph()
+            .unwrap()
+            .observations
+            .iter()
+            .find(|o| o.id == "obs_h1_4b")
+            .unwrap()
+            .notes,
+        "Upfield CH2 proton H-4b"
+    );
+
+    // Updating the same observation_id succeeds only with explicit overwrite=true
     let rw_upd = call_tool(
         &mut rw_srv,
         4,
         "annotate_evidence_region",
         json!({
             "observation_id": "obs_h1_4b",
+            "overwrite": true,
             "notes": "Updated CH2 H-4b note"
         }),
     );
@@ -561,6 +610,68 @@ fn test_readonly_refusal_vs_readwrite_acceptance_for_evidence_tools() {
     assert_eq!(rw_swap["result"]["isError"], false, "rw_swap={rw_swap}");
     assert_eq!(rw_swap["result"]["structuredContent"]["status"], "added");
     rw_srv.evidence_graph().unwrap().validate().unwrap();
+
+    // S1: Create-only default refuses duplicate alternative_set id unless overwrite=true
+    let rw_swap_dup = call_tool(
+        &mut rw_srv,
+        50,
+        "propose_assignment_alternatives",
+        json!({
+            "id": "alt_ch2_c4",
+            "label": "Accidental overwrite",
+            "candidates": [
+                {
+                    "candidate_id": "cand_1",
+                    "pairings": [{ "resonance_id": "res_h4a", "target_id": "tgt_h4_pro_r" }]
+                },
+                {
+                    "candidate_id": "cand_2",
+                    "pairings": [{ "resonance_id": "res_h4b", "target_id": "tgt_h4_pro_r" }]
+                }
+            ]
+        }),
+    );
+    assert_eq!(rw_swap_dup["result"]["isError"], true);
+    assert_eq!(
+        rw_swap_dup["result"]["structuredContent"]["error"]["kind"],
+        "already_exists"
+    );
+    assert_eq!(
+        rw_srv.evidence_graph().unwrap().alternative_sets[0].label,
+        "C-4 CH2 diastereotopic swap set"
+    );
+
+    let rw_swap_upd = call_tool(
+        &mut rw_srv,
+        51,
+        "propose_assignment_alternatives",
+        json!({
+            "id": "alt_ch2_c4",
+            "overwrite": true,
+            "label": "Updated CH2 swap set",
+            "candidates": [
+                {
+                    "candidate_id": "cand_1",
+                    "pairings": [
+                        { "resonance_id": "res_h4a", "target_id": "tgt_h4_pro_r" },
+                        { "resonance_id": "res_h4b", "target_id": "tgt_h4_pro_s" }
+                    ]
+                },
+                {
+                    "candidate_id": "cand_2",
+                    "pairings": [
+                        { "resonance_id": "res_h4a", "target_id": "tgt_h4_pro_s" },
+                        { "resonance_id": "res_h4b", "target_id": "tgt_h4_pro_r" }
+                    ]
+                }
+            ]
+        }),
+    );
+    assert_eq!(rw_swap_upd["result"]["isError"], false);
+    assert_eq!(
+        rw_swap_upd["result"]["structuredContent"]["status"],
+        "updated"
+    );
 
     let sel_after = call_tool(&mut rw_srv, 6, "get_active_selection", json!({}));
     assert_eq!(
@@ -731,6 +842,7 @@ fn test_evidence_graph_referential_integrity_dangling_and_conflict_refusals() {
         "annotate_evidence_region",
         json!({
             "observation_id": "obs_h1_4a",
+            "overwrite": true,
             "assignment_link": {
                 "id": "lnk_overclaim",
                 "resonance_id": "res_h4a",

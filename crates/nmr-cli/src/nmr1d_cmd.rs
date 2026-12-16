@@ -2133,6 +2133,7 @@ struct QmFitConfigInputJson {
     fit_gaussian_fraction: bool,
     fit_baseline: bool,
     try_sign_flips: bool,
+    assess_sign_identifiability: bool,
     shift_bounds_ppm: Option<(f64, f64)>,
     j_bound_hz: f64,
 }
@@ -2151,6 +2152,7 @@ impl Default for QmFitConfigInputJson {
             fit_gaussian_fraction: d.fit_gaussian_fraction,
             fit_baseline: d.fit_baseline,
             try_sign_flips: d.try_sign_flips,
+            assess_sign_identifiability: d.assess_sign_identifiability,
             shift_bounds_ppm: d.shift_bounds_ppm,
             j_bound_hz: d.j_bound_hz,
         }
@@ -2170,6 +2172,7 @@ impl From<QmFitConfigInputJson> for QmFitConfig {
             fit_gaussian_fraction: v.fit_gaussian_fraction,
             fit_baseline: v.fit_baseline,
             try_sign_flips: v.try_sign_flips,
+            assess_sign_identifiability: v.assess_sign_identifiability,
             shift_bounds_ppm: v.shift_bounds_ppm,
             j_bound_hz: v.j_bound_hz,
         }
@@ -2641,10 +2644,23 @@ fn write_qm_fit_tsv(path: &Path, report: &QmFitCliReport) -> Result<(), String> 
             .get(c.spin_j)
             .map(|s| s.label.as_str())
             .unwrap_or("?");
+        let sign_status = res
+            .coupling_sign_status
+            .get(idx)
+            .map(|s| s.short_label())
+            .unwrap_or("untested");
+        let dchi2 = res
+            .coupling_sign_delta_chi2
+            .get(idx)
+            .copied()
+            .unwrap_or(0.0);
         out.push_str(&format!(
-            "# coupling[{idx}] pair={}-{} ({}-{}); j_hz={:+.4}; j_se_hz={:.4}\n",
+            "# coupling[{idx}] pair={}-{} ({}-{}); j_hz={:+.4}; j_se_hz={:.4}; sign_status={sign_status}; delta_chi2={dchi2:.3}\n",
             c.spin_i, c.spin_j, li, lj, c.j_hz, se
         ));
+    }
+    if !res.sign_convention_note.trim().is_empty() {
+        out.push_str(&format!("# sign_convention={}\n", res.sign_convention_note));
     }
     out.push_str("ppm\tobserved\tfitted\tresidual\n");
     for i in 0..report.num_points {
@@ -2964,10 +2980,23 @@ fn run_nmr1d_qm_fit(args: &[String]) -> Result<(), String> {
             .get(c.spin_j)
             .map(|s| s.label.as_str())
             .unwrap_or("?");
+        let sign_status = res
+            .coupling_sign_status
+            .get(idx)
+            .map(|s| s.short_label())
+            .unwrap_or("untested");
+        let dchi2 = res
+            .coupling_sign_delta_chi2
+            .get(idx)
+            .copied()
+            .unwrap_or(0.0);
         println!(
-            "  J({li}, {lj}) [{}-{}] = {:>+8.3} +/- {:.3} Hz",
+            "  J({li}, {lj}) [{}-{}] = {:>+8.3} +/- {:.3} Hz [{sign_status}, dchi2={dchi2:.2}]",
             c.spin_i, c.spin_j, c.j_hz, se
         );
+    }
+    if !res.sign_convention_note.trim().is_empty() {
+        println!("  sign_convention: {}", res.sign_convention_note);
     }
 
     Ok(())

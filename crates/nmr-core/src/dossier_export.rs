@@ -659,112 +659,16 @@ fn escape_json_for_script(json: &str) -> String {
     out
 }
 
-/// Sanitize caller-supplied inline SVG markup by stripping active script/foreignObject elements
-/// and inline `on*` event attributes while preserving static vector geometry.
-fn sanitize_inline_svg(raw: &str) -> Option<String> {
+/// Extract a caller-supplied SVG payload if it contains `<svg` (case-insensitive) for inert
+/// `<img src="data:image/svg+xml;base64,...">` embedding.
+fn extract_custom_svg_for_data_uri(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
     let svg_start = lower.find("<svg")?;
-    let candidate = &trimmed[svg_start..];
-    let mut clean = strip_tag_block(candidate, "script");
-    clean = strip_tag_block(&clean, "foreignobject");
-    clean = strip_tag_block(&clean, "iframe");
-    clean = strip_inline_event_handlers(&clean);
-    clean = clean
-        .replace("javascript:", "")
-        .replace("JAVASCRIPT:", "")
-        .replace("Javascript:", "");
-    Some(clean)
-}
-
-fn strip_tag_block(input: &str, tag: &str) -> String {
-    let open_pat = format!("<{tag}");
-    let close_pat = format!("</{tag}>");
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let Some(pos) = lower.find(&open_pat) else {
-            out.push_str(rest);
-            break;
-        };
-        let after_open = &rest[pos + open_pat.len()..];
-        let boundary_ok = after_open
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/');
-        if !boundary_ok {
-            out.push_str(&rest[..pos + open_pat.len()]);
-            rest = after_open;
-            continue;
-        }
-        out.push_str(&rest[..pos]);
-        let lower_after = rest[pos..].to_ascii_lowercase();
-        if let Some(end_rel) = lower_after.find(&close_pat) {
-            rest = &rest[pos + end_rel + close_pat.len()..];
-        } else if let Some(self_end) = lower_after.find('>') {
-            rest = &rest[pos + self_end + 1..];
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn strip_inline_event_handlers(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 3 < bytes.len()
-            && (bytes[i] as char).is_whitespace()
-            && (bytes[i + 1] == b'o' || bytes[i + 1] == b'O')
-            && (bytes[i + 2] == b'n' || bytes[i + 2] == b'N')
-            && (bytes[i + 3] as char).is_ascii_alphabetic()
-        {
-            let mut j = i + 3;
-            while j < bytes.len() && (bytes[j] as char).is_ascii_alphanumeric() {
-                j += 1;
-            }
-            while j < bytes.len() && (bytes[j] as char).is_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'=' {
-                j += 1;
-                while j < bytes.len() && (bytes[j] as char).is_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                    let q = bytes[j];
-                    j += 1;
-                    while j < bytes.len() && bytes[j] != q {
-                        j += 1;
-                    }
-                    if j < bytes.len() {
-                        j += 1;
-                    }
-                } else {
-                    while j < bytes.len() && !(bytes[j] as char).is_whitespace() && bytes[j] != b'>'
-                    {
-                        j += 1;
-                    }
-                }
-                out.push(' ');
-                i = j;
-                continue;
-            }
-        }
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
+    Some(&trimmed[svg_start..])
 }
 
 /// Detect contiguous unassigned residual windows from `(ppm, residual)` using robust MAD noise
@@ -2049,9 +1953,12 @@ fn render_html_structure_panel(
 
     html.push_str("<div class=\"structure-stage\">\n");
     if let Some(ref custom_svg) = input.structure_svg {
-        if let Some(sanitized) = sanitize_inline_svg(custom_svg) {
+        if let Some(svg_payload) = extract_custom_svg_for_data_uri(custom_svg) {
+            let b64 = crate::mcp::encode_base64(svg_payload.as_bytes());
             html.push_str("<div class=\"svg-wrap\" id=\"custom-structure-svg-wrap\">");
-            html.push_str(&sanitized);
+            html.push_str(&format!(
+                "<img class=\"custom-structure-img\" alt=\"2D molecular structure\" src=\"data:image/svg+xml;base64,{b64}\" style=\"max-width:100%;height:auto;display:block;margin:0 auto;\">"
+            ));
             html.push_str("</div>\n");
         } else {
             html.push_str(
@@ -2887,7 +2794,7 @@ fn render_corr2d_svg(
 fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext) {
     html.push_str("<section class=\"panel\" id=\"panel-multiplets\">\n");
     html.push_str("<h2>4. Signed-J Quantum-Mechanical Multiplet Fits</h2>\n");
-    html.push_str("<p class=\"panel-caption\">Second-order Zeeman Hamiltonian fits showing explicitly signed couplings (e.g., negative geminal <sup>2</sup>J), parameter standard errors, and residual sparklines.</p>\n");
+    html.push_str("<p class=\"panel-caption\">Second-order Zeeman Hamiltonian fits showing scalar couplings, parameter standard errors, per-coupling sign identifiability (&Delta;&chi;&sup2; relative-sign status vs |J|-only), explicit global sign convention, and residual sparklines.</p>\n");
 
     if ctx.multiplets.is_empty() {
         html.push_str(
@@ -2962,8 +2869,27 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
                 } else {
                     ""
                 };
+                let status_pill = m
+                    .data
+                    .fit
+                    .coupling_sign_status
+                    .get(k)
+                    .map(|st| {
+                        let dchi2 = m
+                            .data
+                            .fit
+                            .coupling_sign_delta_chi2
+                            .get(k)
+                            .copied()
+                            .unwrap_or(0.0);
+                        format!(
+                            " <span class=\"badge badge-collective\" title=\"delta_chi2={dchi2:.2}\">{}</span>",
+                            escape_html(st.short_label())
+                        )
+                    })
+                    .unwrap_or_default();
                 format!(
-                    "<div><code>{}-{}</code>: <strong>{:+.2}</strong> &plusmn; {:.2} Hz{sign_badge}</div>",
+                    "<div><code>{}-{}</code>: <strong>{:+.2}</strong> &plusmn; {:.2} Hz{sign_badge}{status_pill}</div>",
                     escape_html(s_i),
                     escape_html(s_j),
                     c.j_hz,
@@ -2971,6 +2897,14 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
                 )
             })
             .collect();
+        let convention_html = if m.data.fit.sign_convention_note.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<div class=\"muted\" style=\"margin-top:4px;\">{}</div>",
+                escape_html(&m.data.fit.sign_convention_note)
+            )
+        };
 
         let fwhm_se = m
             .data
@@ -2994,7 +2928,7 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
              <td><strong>{}</strong><div class=\"muted\"><code>{}</code> &bull; {}</div></td>\
              <td>{:.3}&ndash;{:.3}</td>\
              <td>{}</td>\
-             <td>{}</td>\
+             <td>{}{}</td>\
              <td>{:.2}{fwhm_se} Hz<div class=\"muted\">&eta;={:.2}</div></td>\
              <td>R&sup2;={:.4}<div class=\"muted\">RMS={:.2e} &bull; flips={}</div></td>\
              <td>{}</td>\
@@ -3008,6 +2942,7 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
             m.data.hi_ppm,
             if spins_html.is_empty() { "&mdash;".to_string() } else { spins_html.join("<br>") },
             if couplings_html.is_empty() { "&mdash;".to_string() } else { couplings_html.join("") },
+            convention_html,
             m.data.fit.lineshape.fwhm_hz,
             m.data.fit.lineshape.gaussian_fraction,
             m.data.fit.r_squared,
