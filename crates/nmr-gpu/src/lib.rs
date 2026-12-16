@@ -24,6 +24,7 @@ pub mod legolas_gpu;
 pub mod methyl_gpu;
 pub mod multi_cest_gpu;
 pub mod neural_gpu;
+pub mod qm_sparse_gpu;
 pub mod rdc_gpu;
 pub mod relax_gpu;
 
