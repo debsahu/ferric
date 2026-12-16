@@ -70,6 +70,7 @@ pub mod process;
 pub mod pulprog;
 pub mod qc;
 pub mod qm_multiplet;
+pub mod qm_whole_mol;
 pub mod rdc;
 pub mod relax_fit;
 pub mod relax_io;

@@ -14,6 +14,7 @@ pub mod mol_sdf;
 pub mod sequences;
 pub mod smiles_inchi;
 pub mod stereo;
+pub mod symmetry;
 
 pub use abbreviations::*;
 pub use cdxml_cdx::*;
@@ -23,3 +24,4 @@ pub use mol_sdf::*;
 pub use sequences::*;
 pub use smiles_inchi::*;
 pub use stereo::*;
+pub use symmetry::*;
