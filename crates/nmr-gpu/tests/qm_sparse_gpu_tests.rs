@@ -12,7 +12,8 @@ use std::time::Instant;
 
 use nmr_core::qm_irrep::{
     build_sparse_sector_hamiltonian, evaluate_chebyshev_fid_spectrum,
-    simulate_sparse_chebyshev_fid, sparse_sector_matvec, ChebyshevSimConfig,
+    evaluate_exact_mz_block_spectrum, simulate_sparse_chebyshev_fid, sparse_sector_matvec,
+    ChebyshevSimConfig, DEFAULT_STOCHASTIC_PROBES,
 };
 use nmr_core::qm_multiplet::{QmCoupling, QmLineshapeConfig, QmSpin, QmSpinSystem};
 use nmr_gpu::qm_sparse_gpu::validate_qm_sparse_gpu_limits;
@@ -32,6 +33,76 @@ fn compute_r2(y_true: &[f64], y_pred: &[f64]) -> f64 {
     } else {
         1.0 - sse / sst
     }
+}
+
+fn spectral_rel_l2(y_true: &[f64], y_pred: &[f64]) -> f64 {
+    assert_eq!(y_true.len(), y_pred.len());
+    let num: f64 = y_true
+        .iter()
+        .zip(y_pred.iter())
+        .map(|(&a, &b)| (a - b) * (a - b))
+        .sum();
+    let den: f64 = y_true.iter().map(|&a| a * a).sum();
+    if den <= 1e-30 {
+        0.0
+    } else {
+        (num / den).sqrt()
+    }
+}
+
+fn find_prominent_peaks(grid: &[f64], spec: &[f64], min_rel_height: f64) -> Vec<(f64, f64)> {
+    let max_val = spec.iter().copied().fold(0.0_f64, f64::max);
+    let thresh = max_val * min_rel_height;
+    let mut peaks = Vec::new();
+    for i in 1..spec.len().saturating_sub(1) {
+        let y0 = spec[i - 1];
+        let y1 = spec[i];
+        let y2 = spec[i + 1];
+        if y1 >= y0 && y1 > y2 && y1 >= thresh {
+            let denom = y0 - 2.0 * y1 + y2;
+            let delta = if denom.abs() > 1e-18 {
+                (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
+            let step = grid[i + 1] - grid[i];
+            let ppm = grid[i] + delta * step;
+            let height = y1 - 0.25 * (y0 - y2) * delta;
+            peaks.push((ppm, height));
+        }
+    }
+    peaks
+}
+
+fn compare_peak_positions_and_intensities(
+    grid: &[f64],
+    exact_spec: &[f64],
+    test_spec: &[f64],
+    field_mhz: f64,
+    min_rel_height: f64,
+    match_window_ppm: f64,
+) -> (usize, f64, f64) {
+    let exact_peaks = find_prominent_peaks(grid, exact_spec, min_rel_height);
+    let test_peaks = find_prominent_peaks(grid, test_spec, min_rel_height * 0.5);
+    assert!(
+        !exact_peaks.is_empty(),
+        "reference spectrum yielded 0 prominent peaks"
+    );
+    let max_exact_h = exact_peaks.iter().map(|p| p.1).fold(0.0_f64, f64::max);
+    let mut max_pos_err_hz = 0.0_f64;
+    let mut max_rel_int_err = 0.0_f64;
+
+    for &(ep, eh) in &exact_peaks {
+        let best = test_peaks
+            .iter()
+            .filter(|&&(tp, _)| (tp - ep).abs() <= match_window_ppm)
+            .min_by(|a, b| (a.0 - ep).abs().total_cmp(&(b.0 - ep).abs()));
+        let &(tp, th) = best
+            .unwrap_or_else(|| panic!("missing matched peak near {ep:.4} ppm (height {eh:.4})"));
+        max_pos_err_hz = max_pos_err_hz.max((tp - ep).abs() * field_mhz);
+        max_rel_int_err = max_rel_int_err.max((th - eh).abs() / max_exact_h);
+    }
+    (exact_peaks.len(), max_pos_err_hz, max_rel_int_err)
 }
 
 fn build_6spin_system() -> QmSpinSystem {
@@ -330,7 +401,7 @@ fn test_qm_sparse_chebyshev_12spin_irreducible_gpu_vs_cpu_parity_and_timing() {
     let ham12 = build_sparse_sector_hamiltonian(&sys12).expect("12-spin ham");
     let cfg12 = ChebyshevSimConfig {
         sw_hz: Some(1200.0),
-        n_fid_points: Some(256),
+        n_fid_points: Some(512),
         zero_fill_factor: 4,
         lineshape: QmLineshapeConfig {
             fwhm_hz: 4.5,
@@ -340,14 +411,15 @@ fn test_qm_sparse_chebyshev_12spin_irreducible_gpu_vs_cpu_parity_and_timing() {
             baseline_slope: 0.0,
         },
         cheb_tol: 1e-12,
-        n_probes: Some(8),
+        n_probes: None, // auto -> DEFAULT_STOCHASTIC_PROBES (32)
         seed: 20261216,
-        carrier_ppm: None,
+        ..ChebyshevSimConfig::default()
     };
 
     let t_cpu0 = Instant::now();
     let fid12_cpu = simulate_sparse_chebyshev_fid(&ham12, &cfg12).expect("cpu 12-spin fid");
     let cpu_ms = t_cpu0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(fid12_cpu.n_probes_used, DEFAULT_STOCHASTIC_PROBES);
 
     let t_gpu0 = Instant::now();
     let fid12_gpu = engine
@@ -379,7 +451,9 @@ fn test_qm_sparse_chebyshev_12spin_irreducible_gpu_vs_cpu_parity_and_timing() {
         "12-spin GPU FID relative L2 error {fid12_rel_err} >= 1e-4"
     );
 
-    let grid12: Vec<f64> = (0..600).map(|i| 1.15 + 2.40 * (i as f64) / 599.0).collect();
+    let grid12: Vec<f64> = (0..1200)
+        .map(|i| 1.15 + 2.40 * (i as f64) / 1199.0)
+        .collect();
     let spec12_cpu = evaluate_chebyshev_fid_spectrum(
         &fid12_cpu,
         &grid12,
@@ -394,16 +468,76 @@ fn test_qm_sparse_chebyshev_12spin_irreducible_gpu_vs_cpu_parity_and_timing() {
         cfg12.zero_fill_factor,
     )
     .expect("spec12 gpu");
-    let r2_12 = compute_r2(&spec12_cpu, &spec12_gpu);
-    assert!(r2_12 >= 0.9999, "12-spin GPU spectrum R^2 = {r2_12:.8}");
+    let r2_gpu_cpu = compute_r2(&spec12_cpu, &spec12_gpu);
+    assert!(
+        r2_gpu_cpu >= 0.9999,
+        "12-spin GPU vs CPU spectrum R^2 = {r2_gpu_cpu:.8}"
+    );
+
+    // Independent exact Mz-block reference comparison (Householder+QL on all Mz blocks)
+    let t_exact0 = Instant::now();
+    let exact_spec12 = evaluate_exact_mz_block_spectrum(&sys12, &grid12, &cfg12.lineshape, 1e-9)
+        .expect("exact 12-spin Mz");
+    let exact_ms = t_exact0.elapsed().as_secs_f64() * 1000.0;
+
+    let r2_cpu_exact = compute_r2(&exact_spec12, &spec12_cpu);
+    let rel_l2_cpu_exact = spectral_rel_l2(&exact_spec12, &spec12_cpu);
+    let (n_peaks, cpu_pos_hz, cpu_int_err) = compare_peak_positions_and_intensities(
+        &grid12,
+        &exact_spec12,
+        &spec12_cpu,
+        sys12.field_mhz,
+        0.15,
+        0.015,
+    );
+
+    let r2_gpu_exact = compute_r2(&exact_spec12, &spec12_gpu);
+    let rel_l2_gpu_exact = spectral_rel_l2(&exact_spec12, &spec12_gpu);
+    let (_, gpu_pos_hz, gpu_int_err) = compare_peak_positions_and_intensities(
+        &grid12,
+        &exact_spec12,
+        &spec12_gpu,
+        sys12.field_mhz,
+        0.15,
+        0.015,
+    );
+
+    assert!(
+        r2_cpu_exact >= 0.999,
+        "CPU vs exact R^2 = {r2_cpu_exact:.6}"
+    );
+    assert!(
+        rel_l2_cpu_exact < 0.03,
+        "CPU vs exact rel_L2 = {rel_l2_cpu_exact:.4}"
+    );
+    assert!(cpu_pos_hz < 0.5, "CPU peak pos err = {cpu_pos_hz:.4} Hz");
+    assert!(cpu_int_err < 0.03, "CPU peak int err = {cpu_int_err:.4}");
+
+    assert!(
+        r2_gpu_exact >= 0.999,
+        "GPU vs exact R^2 = {r2_gpu_exact:.6}"
+    );
+    assert!(
+        rel_l2_gpu_exact < 0.03,
+        "GPU vs exact rel_L2 = {rel_l2_gpu_exact:.4}"
+    );
+    assert!(gpu_pos_hz < 0.5, "GPU peak pos err = {gpu_pos_hz:.4} Hz");
+    assert!(gpu_int_err < 0.03, "GPU peak int err = {gpu_int_err:.4}");
 
     eprintln!(
-        "[qm_sparse_gpu_tests] 12-spin irreducible ({}, {}): cpu_ms={:.3}, gpu_ms={:.3}, fid_rel_err={:.3e}, R2={:.8}",
+        "[qm_sparse_gpu_tests] 12-spin irreducible ({}, {}, P={}, steps=512): cpu_ms={:.3}, gpu_ms={:.3}, exact_mz_ms={:.3}, gpu_cpu_fid_rel_err={:.3e}, gpu_cpu_R2={:.8}, gpu_exact_R2={:.6}, gpu_exact_rel_L2={:.5}, peaks={}, gpu_pos_err_hz={:.4}, gpu_rel_int_err={:.4}",
         engine.adapter_name,
         engine.backend_name,
+        fid12_gpu.n_probes_used,
         cpu_ms,
         gpu_ms,
+        exact_ms,
         fid12_rel_err,
-        r2_12
+        r2_gpu_cpu,
+        r2_gpu_exact,
+        rel_l2_gpu_exact,
+        n_peaks,
+        gpu_pos_hz,
+        gpu_int_err
     );
 }

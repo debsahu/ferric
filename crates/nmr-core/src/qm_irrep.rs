@@ -36,13 +36,18 @@ use crate::qm_multiplet::{
 /// Maximum spin count supported by the sparse $M_z$-sector CSR Chebyshev simulator.
 pub const MAX_SPARSE_QM_SPINS: usize = 16;
 
-/// Default maximum full-Hilbert basis dimension (`2^N`) for which exact full-basis trace
-/// is selected automatically when `ChebyshevSimConfig::n_probes` is `None`.
-pub const DEFAULT_EXACT_TRACE_MAX_STATES: usize = 256;
+/// Maximum spin count supported by the independent exact $M_z$-block Householder+QL reference
+/// solver (`C(12, 6) = 924`).
+pub const MAX_EXACT_MZ_SPINS: usize = 12;
 
-/// Default number of deterministic random-phase probe pairs used when `2^N > 256` and
-/// `ChebyshevSimConfig::n_probes` is `None`.
-pub const DEFAULT_STOCHASTIC_PROBES: usize = 8;
+/// Default maximum $M_z$-sector dimension (`max_k dim(H_k)`) for which `ChebyshevSimConfig`
+/// automatically selects exact deterministic basis trace (`256` covers up to $N = 10$ spins,
+/// where $\binom{10}{5} = 252 \le 256$).
+pub const DEFAULT_EXACT_TRACE_MAX_SECTOR_DIM: usize = 256;
+
+/// Default number of deterministic random-phase probe pairs used when the largest $M_z$ sector
+/// exceeds `max_exact_sector_dim` and `ChebyshevSimConfig::n_probes` is `None`.
+pub const DEFAULT_STOCHASTIC_PROBES: usize = 32;
 
 /// Maximum product-state dimension allowed for a single irrep sector in Part A before
 /// failing closed and directing the caller to the Part B sparse Chebyshev engine.
@@ -1076,6 +1081,17 @@ pub fn chebyshev_expansion_coeffs(alpha: f64, tol: f64) -> Vec<Complex64> {
 }
 
 /// Configuration for sparse $M_z$-sector Chebyshev time-domain NMR simulation.
+///
+/// Supports two trace-evaluation modes:
+/// 1. **Exact deterministic sector-basis trace** (`exact_trace = true`): propagates every active
+///    computational basis state `(e_r, A e_r)` in its conserved $M_z$ sector with zero stochastic
+///    variance. Selected automatically whenever `n_probes` is `None` and the largest $M_z$ block
+///    dimension `max_k C(N, k) <= max_exact_sector_dim` (default `256`, covering $N \le 10$), or
+///    when `n_probes == Some(0)`.
+/// 2. **Deterministic random-phase quantum typicality** (`exact_trace = false`): averages over
+///    `p` seeded unit-modulus random-phase probe pairs `(phi_p, A phi_p)` (`O(1 / sqrt(p * 2^N))`
+///    convergence to the exact ensemble FID) for large `11..=16` spin networks. Selected when
+///    `max_sector_dim > max_exact_sector_dim` (`DEFAULT_STOCHASTIC_PROBES = 32`) or `n_probes == Some(p)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChebyshevSimConfig {
     /// Spectral width in Hz (`None` = auto-selected from active spin shifts, couplings, and lineshape).
@@ -1090,8 +1106,13 @@ pub struct ChebyshevSimConfig {
     pub lineshape: QmLineshapeConfig,
     /// Chebyshev truncation tolerance for Bessel expansion (default `1e-12`).
     pub cheb_tol: f64,
-    /// Number of deterministic random-phase probe pairs when $2^N > 256$; `None` automatically
-    /// uses exact full-basis trace for $2^N \le 256$ ($N \le 8$) and `8` probes for larger $N$.
+    /// Maximum $M_z$-sector dimension (`max_k dim(H_k)`) for automatic exact basis trace when
+    /// `n_probes` is `None` (default `256`, covering all $N \le 10$ spin systems).
+    pub max_exact_sector_dim: usize,
+    /// Optional override for trace evaluation:
+    /// - `None`: exact basis trace if `max_sector_dim <= max_exact_sector_dim`, else `DEFAULT_STOCHASTIC_PROBES`.
+    /// - `Some(0)`: force exact basis trace regardless of sector dimension.
+    /// - `Some(p)` (`p >= 1`): use `p` deterministic random-phase probe pairs.
     pub n_probes: Option<usize>,
     /// Deterministic PRNG seed for stochastic probe generation.
     pub seed: u64,
@@ -1106,6 +1127,7 @@ impl Default for ChebyshevSimConfig {
             zero_fill_factor: 4,
             lineshape: QmLineshapeConfig::default(),
             cheb_tol: 1e-12,
+            max_exact_sector_dim: DEFAULT_EXACT_TRACE_MAX_SECTOR_DIM,
             n_probes: None,
             seed: 0x51A9_2026_u64,
         }
@@ -1232,23 +1254,25 @@ pub fn generate_sparse_chebyshev_probes(
 ) -> Result<SparseProbeBatch, MultipletError> {
     let n_states = ham.n_states;
     let norm_denom = 2.0_f64.powi((ham.n_spins as i32) - 1);
+    let max_sector_dim = ham
+        .sector_offsets
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .max()
+        .unwrap_or(0);
 
-    // Determine whether to run exact full-basis trace or deterministic random-phase probes.
+    // Determine whether to run exact sector-basis trace or deterministic random-phase probes.
     let (exact_trace, n_pairs) = match cfg.n_probes {
-        None if n_states <= DEFAULT_EXACT_TRACE_MAX_STATES => {
-            // Skip states in the top sector `k = n_spins` (or any row with zero raising image).
+        None if max_sector_dim <= cfg.max_exact_sector_dim => {
             let active_count = n_states.saturating_sub(1);
             (true, active_count.max(1))
         }
         None => (false, DEFAULT_STOCHASTIC_PROBES),
-        Some(p) => {
-            if p == 0 {
-                return Err(MultipletError::InvalidParameter(
-                    "n_probes must be >= 1".to_string(),
-                ));
-            }
-            (false, p)
+        Some(0) => {
+            let active_count = n_states.saturating_sub(1);
+            (true, active_count.max(1))
         }
+        Some(p) => (false, p),
     };
 
     let len = n_states.checked_mul(n_pairs).ok_or_else(|| {
@@ -1797,4 +1821,223 @@ pub fn simulate_sparse_chebyshev_spectrum(
 ) -> Result<Vec<f64>, MultipletError> {
     let (spec, _) = simulate_sparse_chebyshev_fid_and_spectrum(system, ppm_grid, cfg)?;
     Ok(spec)
+}
+
+// ============================================================================
+// Independent Exact Mz-Block Householder+QL Reference Solver (up to 12 Spins)
+// ============================================================================
+
+/// Compute exact single-quantum NMR transitions for up to `MAX_EXACT_MZ_SPINS` (`12`) spins
+/// by building each conserved-$M_z$ block independently and diagonalizing via
+/// [`symmetric_eigen_householder_ql`] (parallelized across $M_z$ blocks on native targets).
+///
+/// Serves as an exact symmetry-free reference for verifying sparse Chebyshev (11–12 spins)
+/// and composite-irrep solvers without `MAX_QM_SPINS = 10` truncation.
+pub fn simulate_exact_mz_block_transitions(
+    system: &QmSpinSystem,
+    min_rel_intensity: f64,
+) -> Result<Vec<QmTransition>, MultipletError> {
+    validate_sparse_spin_system(system)?;
+    let n = system.spins.len();
+    if n > MAX_EXACT_MZ_SPINS {
+        return Err(MultipletError::InvalidParameter(format!(
+            "exact Mz-block reference supports up to {MAX_EXACT_MZ_SPINS} spins, got {n}"
+        )));
+    }
+    if !min_rel_intensity.is_finite() || min_rel_intensity < 0.0 {
+        return Err(MultipletError::InvalidParameter(format!(
+            "min_rel_intensity must be finite and >= 0, got {min_rel_intensity}"
+        )));
+    }
+
+    let n_states = 1usize << n;
+    let active_indices: Vec<usize> = system
+        .spins
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.active.then_some(i))
+        .collect();
+    let shift_ref_ppm = active_indices
+        .iter()
+        .map(|&i| system.spins[i].shift_ppm)
+        .sum::<f64>()
+        / (active_indices.len() as f64);
+    let nu_rel_hz: Vec<f64> = system
+        .spins
+        .iter()
+        .map(|s| {
+            if s.active {
+                (s.shift_ppm - shift_ref_ppm) * system.field_mhz
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let center_hz = shift_ref_ppm * system.field_mhz;
+
+    let mut blocks: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    let mut state_pos = vec![0usize; n_states];
+    for (s, pos) in state_pos.iter_mut().enumerate() {
+        let k = s.count_ones() as usize;
+        *pos = blocks[k].len();
+        blocks[k].push(s);
+    }
+
+    struct ExactEigenBlock {
+        evals: Vec<f64>,
+        evecs: Vec<f64>,
+    }
+
+    let solve_one_block = |states: &[usize]| -> Result<ExactEigenBlock, MultipletError> {
+        let dim = states.len();
+        let mut h = vec![0.0_f64; dim * dim];
+        for (a, &sa) in states.iter().enumerate() {
+            let mut diag = 0.0_f64;
+            for (i, &nu_i) in nu_rel_hz.iter().enumerate() {
+                let m_i = if ((sa >> i) & 1) != 0 { 0.5 } else { -0.5 };
+                diag += nu_i * m_i;
+            }
+            for c in &system.couplings {
+                let bi = (sa >> c.spin_i) & 1;
+                let bj = (sa >> c.spin_j) & 1;
+                if bi == bj {
+                    diag += 0.25 * c.j_hz;
+                } else {
+                    diag -= 0.25 * c.j_hz;
+                    if system.spins[c.spin_i].active && system.spins[c.spin_j].active {
+                        let sb = sa ^ (1 << c.spin_i) ^ (1 << c.spin_j);
+                        let b = state_pos[sb];
+                        h[a * dim + b] += 0.5 * c.j_hz;
+                    }
+                }
+            }
+            h[a * dim + a] = diag;
+        }
+        let (evals, evecs) = symmetric_eigen_householder_ql(&h, dim)?;
+        Ok(ExactEigenBlock { evals, evecs })
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let solved_blocks: Vec<ExactEigenBlock> = {
+        let results: Vec<Result<ExactEigenBlock, MultipletError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = blocks
+                .iter()
+                .map(|blk| scope.spawn(|| solve_one_block(blk)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("exact Mz block worker panicked"))
+                .collect()
+        });
+        let mut out = Vec::with_capacity(n + 1);
+        for res in results {
+            out.push(res?);
+        }
+        out
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    let solved_blocks: Vec<ExactEigenBlock> = {
+        let mut out = Vec::with_capacity(n + 1);
+        for blk in &blocks {
+            out.push(solve_one_block(blk)?);
+        }
+        out
+    };
+
+    let norm = 2.0_f64.powi(1 - (n as i32));
+    let solve_pair_transitions = |k: usize| -> Vec<QmTransition> {
+        let states_k = &blocks[k];
+        let d0 = states_k.len();
+        let d1 = blocks[k + 1].len();
+        let blk0 = &solved_blocks[k];
+        let blk1 = &solved_blocks[k + 1];
+
+        let mut w = vec![0.0_f64; d0 * d1];
+        for (a, &sa) in states_k.iter().enumerate() {
+            let w_row = &mut w[a * d1..(a + 1) * d1];
+            for &i in &active_indices {
+                if ((sa >> i) & 1) == 0 {
+                    let sb = sa | (1 << i);
+                    let b = state_pos[sb];
+                    let v1_row = &blk1.evecs[b * d1..(b + 1) * d1];
+                    for (dst, &src) in w_row.iter_mut().zip(v1_row.iter()) {
+                        *dst += src;
+                    }
+                }
+            }
+        }
+
+        let mut t_mat = vec![0.0_f64; d0 * d1];
+        for a in 0..d0 {
+            let v0_row = &blk0.evecs[a * d0..(a + 1) * d0];
+            let w_row = &w[a * d1..(a + 1) * d1];
+            for p in 0..d0 {
+                let vp = v0_row[p];
+                let t_row = &mut t_mat[p * d1..(p + 1) * d1];
+                for q in 0..d1 {
+                    t_row[q] += vp * w_row[q];
+                }
+            }
+        }
+
+        let mut local = Vec::new();
+        for p in 0..d0 {
+            let e0 = blk0.evals[p];
+            let t_row = &t_mat[p * d1..(p + 1) * d1];
+            for (q, &amp) in t_row.iter().enumerate() {
+                let intensity = amp * amp * norm;
+                if intensity >= min_rel_intensity {
+                    let freq_hz = (blk1.evals[q] - e0) + center_hz;
+                    local.push(QmTransition {
+                        freq_hz,
+                        shift_ppm: freq_hz / system.field_mhz,
+                        intensity,
+                        lower_block: k,
+                        upper_block: k + 1,
+                    });
+                }
+            }
+        }
+        local
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut transitions: Vec<QmTransition> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..n)
+            .map(|k| scope.spawn(move || solve_pair_transitions(k)))
+            .collect();
+        let mut all = Vec::new();
+        for h in handles {
+            all.extend(h.join().expect("exact Mz transition worker panicked"));
+        }
+        all
+    });
+
+    #[cfg(target_arch = "wasm32")]
+    let mut transitions: Vec<QmTransition> = (0..n).flat_map(solve_pair_transitions).collect();
+
+    transitions.sort_by(|a, b| {
+        b.shift_ppm
+            .total_cmp(&a.shift_ppm)
+            .then_with(|| b.intensity.total_cmp(&a.intensity))
+    });
+    Ok(transitions)
+}
+
+/// Evaluate an exact $M_z$-block reference 1D pseudo-Voigt spectrum for up to 12 spins.
+pub fn evaluate_exact_mz_block_spectrum(
+    system: &QmSpinSystem,
+    ppm_grid: &[f64],
+    lineshape: &QmLineshapeConfig,
+    min_rel_intensity: f64,
+) -> Result<Vec<f64>, MultipletError> {
+    lineshape.validate()?;
+    let tr = simulate_exact_mz_block_transitions(system, min_rel_intensity)?;
+    Ok(evaluate_qm_spectrum(
+        ppm_grid,
+        &tr,
+        system.field_mhz,
+        lineshape,
+    ))
 }

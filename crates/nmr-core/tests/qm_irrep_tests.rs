@@ -16,9 +16,11 @@ use std::time::Instant;
 use nmr_core::qm_irrep::{
     bessel_j_series, build_sparse_sector_hamiltonian, chebyshev_expansion_coeffs,
     chebyshev_propagate_state, coalesce_transitions, composite_irrep_components,
-    evaluate_composite_irrep_spectrum, irrep_multiplicity, simulate_composite_irrep_transitions,
+    evaluate_composite_irrep_spectrum, evaluate_exact_mz_block_spectrum, irrep_multiplicity,
+    simulate_composite_irrep_transitions, simulate_exact_mz_block_transitions,
     simulate_sparse_chebyshev_fid_and_spectrum, sparse_sector_matvec, ChebyshevSimConfig,
     CompositeSpinSystem, EquivalentSpinGroup, InterGroupCoupling,
+    DEFAULT_EXACT_TRACE_MAX_SECTOR_DIM, DEFAULT_STOCHASTIC_PROBES,
 };
 use nmr_core::qm_multiplet::{
     evaluate_qm_spectrum, simulate_qm_transitions, QmCoupling, QmLineshapeConfig, QmSpin,
@@ -39,6 +41,76 @@ fn compute_r2(y_true: &[f64], y_pred: &[f64]) -> f64 {
     } else {
         1.0 - sse / sst
     }
+}
+
+fn spectral_rel_l2(y_true: &[f64], y_pred: &[f64]) -> f64 {
+    assert_eq!(y_true.len(), y_pred.len());
+    let num: f64 = y_true
+        .iter()
+        .zip(y_pred.iter())
+        .map(|(&a, &b)| (a - b) * (a - b))
+        .sum();
+    let den: f64 = y_true.iter().map(|&a| a * a).sum();
+    if den <= 1e-30 {
+        0.0
+    } else {
+        (num / den).sqrt()
+    }
+}
+
+fn find_prominent_peaks(grid: &[f64], spec: &[f64], min_rel_height: f64) -> Vec<(f64, f64)> {
+    let max_val = spec.iter().copied().fold(0.0_f64, f64::max);
+    let thresh = max_val * min_rel_height;
+    let mut peaks = Vec::new();
+    for i in 1..spec.len().saturating_sub(1) {
+        let y0 = spec[i - 1];
+        let y1 = spec[i];
+        let y2 = spec[i + 1];
+        if y1 >= y0 && y1 > y2 && y1 >= thresh {
+            let denom = y0 - 2.0 * y1 + y2;
+            let delta = if denom.abs() > 1e-18 {
+                (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
+            let step = grid[i + 1] - grid[i];
+            let ppm = grid[i] + delta * step;
+            let height = y1 - 0.25 * (y0 - y2) * delta;
+            peaks.push((ppm, height));
+        }
+    }
+    peaks
+}
+
+fn compare_peak_positions_and_intensities(
+    grid: &[f64],
+    exact_spec: &[f64],
+    test_spec: &[f64],
+    field_mhz: f64,
+    min_rel_height: f64,
+    match_window_ppm: f64,
+) -> (usize, f64, f64) {
+    let exact_peaks = find_prominent_peaks(grid, exact_spec, min_rel_height);
+    let test_peaks = find_prominent_peaks(grid, test_spec, min_rel_height * 0.5);
+    assert!(
+        !exact_peaks.is_empty(),
+        "reference spectrum yielded 0 prominent peaks"
+    );
+    let max_exact_h = exact_peaks.iter().map(|p| p.1).fold(0.0_f64, f64::max);
+    let mut max_pos_err_hz = 0.0_f64;
+    let mut max_rel_int_err = 0.0_f64;
+
+    for &(ep, eh) in &exact_peaks {
+        let best = test_peaks
+            .iter()
+            .filter(|&&(tp, _)| (tp - ep).abs() <= match_window_ppm)
+            .min_by(|a, b| (a.0 - ep).abs().total_cmp(&(b.0 - ep).abs()));
+        let &(tp, th) = best
+            .unwrap_or_else(|| panic!("missing matched peak near {ep:.4} ppm (height {eh:.4})"));
+        max_pos_err_hz = max_pos_err_hz.max((tp - ep).abs() * field_mhz);
+        max_rel_int_err = max_rel_int_err.max((th - eh).abs() / max_exact_h);
+    }
+    (exact_peaks.len(), max_pos_err_hz, max_rel_int_err)
 }
 
 #[test]
@@ -452,9 +524,7 @@ fn test_sparse_chebyshev_4spin_and_6spin_parity_vs_exact_qm_spectrum() {
     assert!(r2_6 >= 0.999, "6-spin Chebyshev R^2 = {r2_6:.6} < 0.999");
 }
 
-#[test]
-fn test_sparse_chebyshev_12spin_irreducible_network_and_timing() {
-    // 12 completely distinct non-equivalent coupled protons (0 equivalent symmetries)
+fn build_12spin_irreducible_system() -> QmSpinSystem {
     let shifts = [
         1.42, 1.56, 1.71, 1.88, 2.04, 2.19, 2.37, 2.54, 2.72, 2.89, 3.08, 3.26,
     ];
@@ -483,64 +553,330 @@ fn test_sparse_chebyshev_12spin_irreducible_network_and_timing() {
         QmCoupling::new(9, 11, 5.8),
         QmCoupling::new(10, 11, 7.3),
     ];
-    let sys12 = QmSpinSystem {
+    QmSpinSystem {
         spins,
         couplings,
         field_mhz: 400.0,
-    };
+    }
+}
 
+#[test]
+fn test_sparse_chebyshev_12spin_irreducible_network_and_timing() {
+    // 12 completely distinct non-equivalent coupled protons (0 equivalent symmetries)
+    let sys12 = build_12spin_irreducible_system();
+    let ls12 = QmLineshapeConfig {
+        fwhm_hz: 4.5,
+        gaussian_fraction: 0.0,
+        scale: 1.0,
+        baseline_offset: 0.0,
+        baseline_slope: 0.0,
+    };
     let cfg12 = ChebyshevSimConfig {
         sw_hz: Some(1200.0),
-        n_fid_points: Some(256),
+        n_fid_points: Some(512),
         zero_fill_factor: 4,
-        lineshape: QmLineshapeConfig {
-            fwhm_hz: 4.5,
-            gaussian_fraction: 0.0,
-            scale: 1.0,
-            baseline_offset: 0.0,
-            baseline_slope: 0.0,
-        },
+        lineshape: ls12,
         cheb_tol: 1e-12,
-        n_probes: Some(8),
+        n_probes: None, // auto -> DEFAULT_STOCHASTIC_PROBES (32) since C(12,6)=924 > 256
         seed: 20261216,
-        carrier_ppm: None,
+        ..ChebyshevSimConfig::default()
     };
 
-    let grid12: Vec<f64> = (0..600).map(|i| 1.15 + 2.40 * (i as f64) / 599.0).collect();
+    let grid12: Vec<f64> = (0..1200)
+        .map(|i| 1.15 + 2.40 * (i as f64) / 1199.0)
+        .collect();
 
     let t0 = Instant::now();
     let (spec12, fid12) =
         simulate_sparse_chebyshev_fid_and_spectrum(&sys12, &grid12, &cfg12).expect("12-spin cheb");
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let cheb_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     assert!(!fid12.exact_trace);
-    assert_eq!(fid12.n_probes_used, 8);
-    assert_eq!(fid12.fid.len(), 256);
+    assert_eq!(fid12.n_probes_used, DEFAULT_STOCHASTIC_PROBES);
+    assert_eq!(fid12.fid.len(), 512);
     assert!(
         fid12.max_norm_drift < 1e-10,
         "12-spin norm drift {} >= 1e-10",
         fid12.max_norm_drift
     );
-    // Stochastic diagonal trace at t=0 has exact mean 12.0 and small off-diag variance (< 5%)
+
+    let t_exact0 = Instant::now();
+    let exact_tr12 = simulate_exact_mz_block_transitions(&sys12, 1e-9).expect("exact 12-spin Mz");
+    let exact_sum12: f64 = exact_tr12.iter().map(|t| t.intensity).sum();
     assert!(
-        (fid12.fid[0][0] - 12.0).abs() < 0.6,
-        "12-spin FID(0) real = {}, expected ~12.0",
-        fid12.fid[0][0]
+        (exact_sum12 - 12.0).abs() < 1e-4,
+        "12-spin exact Mz transition sum {exact_sum12} != 12.0"
     );
-    assert!(spec12.iter().all(|v| v.is_finite()));
-    let peak_max = spec12.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    assert!(
-        peak_max > 0.1,
-        "expected positive 12-spin peaks, got {peak_max}"
+    let exact_spec12 = evaluate_qm_spectrum(&grid12, &exact_tr12, sys12.field_mhz, &ls12);
+    let exact_ms = t_exact0.elapsed().as_secs_f64() * 1000.0;
+
+    let r2 = compute_r2(&exact_spec12, &spec12);
+    let rel_l2 = spectral_rel_l2(&exact_spec12, &spec12);
+    let (n_peaks, max_pos_hz, max_int_err) = compare_peak_positions_and_intensities(
+        &grid12,
+        &exact_spec12,
+        &spec12,
+        sys12.field_mhz,
+        0.15,
+        0.015,
     );
 
     eprintln!(
-        "[qm_irrep_tests] 12-spin irreducible CPU sparse Chebyshev (n_states=4096, probes=8, steps=256, cheb_K={}): time_ms={:.3}, fid0_re={:.4}, max_norm_drift={:.3e}",
+        "[qm_irrep_tests] 12-spin exact Mz-block vs CPU sparse Chebyshev (probes={}, steps=512, cheb_K={}): cheb_ms={:.3}, exact_mz_ms={:.3}, R2={:.6}, rel_L2={:.4}, peaks={}, max_pos_err_hz={:.4}, max_rel_int_err={:.4}, norm_drift={:.3e}",
+        fid12.n_probes_used,
         fid12.cheb_order_per_step,
-        elapsed_ms,
-        fid12.fid[0][0],
+        cheb_ms,
+        exact_ms,
+        r2,
+        rel_l2,
+        n_peaks,
+        max_pos_hz,
+        max_int_err,
         fid12.max_norm_drift
     );
+
+    assert!(r2 >= 0.999, "12-spin Chebyshev R^2 = {r2:.6} < 0.999");
+    assert!(
+        rel_l2 < 0.03,
+        "12-spin Chebyshev rel_L2 = {rel_l2:.4} >= 0.03"
+    );
+    assert!(
+        max_pos_hz < 0.5,
+        "12-spin Chebyshev max peak pos err = {max_pos_hz:.4} Hz >= 0.5 Hz"
+    );
+    assert!(
+        max_int_err < 0.03,
+        "12-spin Chebyshev max peak rel int err = {max_int_err:.4} >= 0.03"
+    );
+}
+
+#[test]
+fn test_sparse_chebyshev_probe_count_error_curve_vs_exact_mz_12spin() {
+    let sys12 = build_12spin_irreducible_system();
+    let ls12 = QmLineshapeConfig {
+        fwhm_hz: 4.5,
+        ..QmLineshapeConfig::default()
+    };
+    let grid12: Vec<f64> = (0..1200)
+        .map(|i| 1.15 + 2.40 * (i as f64) / 1199.0)
+        .collect();
+    let exact_spec =
+        evaluate_exact_mz_block_spectrum(&sys12, &grid12, &ls12, 1e-9).expect("exact 12-spin");
+
+    let mut errors = Vec::new();
+    for &p in &[4usize, 8, 16, 32] {
+        let cfg = ChebyshevSimConfig {
+            sw_hz: Some(1200.0),
+            n_fid_points: Some(512),
+            zero_fill_factor: 4,
+            lineshape: ls12,
+            cheb_tol: 1e-12,
+            n_probes: Some(p),
+            seed: 20261216,
+            ..ChebyshevSimConfig::default()
+        };
+        let (spec, fid) =
+            simulate_sparse_chebyshev_fid_and_spectrum(&sys12, &grid12, &cfg).expect("cheb curve");
+        let r2 = compute_r2(&exact_spec, &spec);
+        let rel_l2 = spectral_rel_l2(&exact_spec, &spec);
+        let (n_peaks, max_pos_hz, max_int_err) = compare_peak_positions_and_intensities(
+            &grid12,
+            &exact_spec,
+            &spec,
+            sys12.field_mhz,
+            0.15,
+            0.015,
+        );
+        eprintln!(
+            "[qm_irrep_tests] 12-spin probe curve P={p:2}: rel_L2={rel_l2:.5}, R2={r2:.6}, peaks={n_peaks}, max_pos_err_hz={max_pos_hz:.4}, max_rel_int_err={max_int_err:.4}, norm_drift={:.3e}",
+            fid.max_norm_drift
+        );
+        errors.push((p, rel_l2, r2));
+    }
+
+    assert!(
+        errors.last().unwrap().1 < errors.first().unwrap().1,
+        "expected P=32 rel_L2 ({:.5}) < P=4 rel_L2 ({:.5})",
+        errors.last().unwrap().1,
+        errors.first().unwrap().1
+    );
+    assert!(errors.last().unwrap().2 >= 0.99);
+}
+
+#[test]
+fn test_chebyshev_default_exact_trace_up_to_sector_limit() {
+    assert_eq!(DEFAULT_EXACT_TRACE_MAX_SECTOR_DIM, 256);
+    // 8-spin system: C(8,4) = 70 <= 256 -> default auto-selects exact basis trace
+    let sys8 = QmSpinSystem {
+        spins: (0..8)
+            .map(|i| QmSpin::new(format!("H{i}"), 1.0 + 0.1 * (i as f64)))
+            .collect(),
+        couplings: vec![QmCoupling::new(0, 1, 7.0), QmCoupling::new(2, 3, 6.5)],
+        field_mhz: 400.0,
+    };
+    let ham8 = build_sparse_sector_hamiltonian(&sys8).expect("8-spin ham");
+    let cfg_def = ChebyshevSimConfig::default();
+    let probes8 =
+        nmr_core::qm_irrep::generate_sparse_chebyshev_probes(&ham8, &cfg_def).expect("probes8");
+    assert!(probes8.exact_trace);
+
+    // 11-spin system: C(11,5) = 462 > 256 -> default auto-selects stochastic probes
+    let sys11 = QmSpinSystem {
+        spins: (0..11)
+            .map(|i| QmSpin::new(format!("H{i}"), 1.0 + 0.1 * (i as f64)))
+            .collect(),
+        couplings: vec![QmCoupling::new(0, 1, 7.0)],
+        field_mhz: 400.0,
+    };
+    let ham11 = build_sparse_sector_hamiltonian(&sys11).expect("11-spin ham");
+    let probes11 =
+        nmr_core::qm_irrep::generate_sparse_chebyshev_probes(&ham11, &cfg_def).expect("probes11");
+    assert!(!probes11.exact_trace);
+    assert_eq!(probes11.n_pairs, DEFAULT_STOCHASTIC_PROBES);
+}
+
+#[test]
+fn test_composite_irrep_14spin_independent_verification() {
+    // 1. Exact decoupled 14-spin reference: tBu (9) + CH2-CH3 (5) solved independently via
+    //    full 2^9 and 2^5 exact simulate_qm_transitions -> < 1e-10 line-by-line parity.
+    let decoupled14 = CompositeSpinSystem {
+        groups: vec![
+            EquivalentSpinGroup::new("tBu", 9, 1.05, 0.0),
+            EquivalentSpinGroup::new("CH2", 2, 1.48, -12.4),
+            EquivalentSpinGroup::new("CH3", 3, 0.92, 0.0),
+        ],
+        couplings: vec![InterGroupCoupling::new(1, 2, 7.2)],
+        field_mhz: 400.0,
+    };
+    let tr_irrep14 =
+        simulate_composite_irrep_transitions(&decoupled14, 1e-12).expect("decoupled 14 irrep");
+
+    let tbu_sys = CompositeSpinSystem {
+        groups: vec![EquivalentSpinGroup::new("tBu", 9, 1.05, 0.0)],
+        couplings: Vec::new(),
+        field_mhz: 400.0,
+    }
+    .to_full_qm_spin_system()
+    .expect("9-spin tBu");
+    let et_sys = CompositeSpinSystem {
+        groups: vec![
+            EquivalentSpinGroup::new("CH2", 2, 1.48, -12.4),
+            EquivalentSpinGroup::new("CH3", 3, 0.92, 0.0),
+        ],
+        couplings: vec![InterGroupCoupling::new(0, 1, 7.2)],
+        field_mhz: 400.0,
+    }
+    .to_full_qm_spin_system()
+    .expect("5-spin CH2-CH3");
+
+    let mut tr_ref_union = simulate_qm_transitions(&tbu_sys, 1e-13).expect("exact 9-spin");
+    tr_ref_union.extend(simulate_qm_transitions(&et_sys, 1e-13).expect("exact 5-spin"));
+    let tr_ref_coal = coalesce_transitions(&tr_ref_union, 1e-9);
+    assert_eq!(tr_irrep14.len(), tr_ref_coal.len());
+    for (a, b) in tr_irrep14.iter().zip(tr_ref_coal.iter()) {
+        assert!((a.freq_hz - b.freq_hz).abs() < 1e-10);
+        assert!((a.intensity - b.intensity).abs() < 1e-10);
+    }
+
+    // 2. Coupled 10-spin tBu-H (all 5 irreps of n=9 coupled to H) vs exact 2^10 simulate_qm_transitions
+    let tbu_h = CompositeSpinSystem {
+        groups: vec![
+            EquivalentSpinGroup::new("tBu", 9, 1.05, 0.0),
+            EquivalentSpinGroup::new("H", 1, 1.28, 0.0),
+        ],
+        couplings: vec![InterGroupCoupling::new(0, 1, 1.8)],
+        field_mhz: 100.0,
+    };
+    assert_composite_matches_full_2n(&tbu_h, "tBuH_10spin_100MHz");
+
+    // 3. Coupled 14-spin tBu-CH2-CH3 vs symmetry-free 2^14 = 16,384 sparse Chebyshev spectrum
+    let coupled14 = CompositeSpinSystem {
+        groups: vec![
+            EquivalentSpinGroup::new("tBu", 9, 1.05, 0.0),
+            EquivalentSpinGroup::new("CH2", 2, 1.48, -12.4),
+            EquivalentSpinGroup::new("CH3", 3, 0.92, 0.0),
+        ],
+        couplings: vec![
+            InterGroupCoupling::new(0, 1, 1.1),
+            InterGroupCoupling::new(1, 2, 7.2),
+            InterGroupCoupling::new(0, 2, -0.25),
+        ],
+        field_mhz: 400.0,
+    };
+    let mut flat_spins = Vec::with_capacity(14);
+    let mut offsets = Vec::new();
+    for g in &coupled14.groups {
+        offsets.push(flat_spins.len());
+        for k in 0..g.n_spins {
+            flat_spins.push(QmSpin::new(format!("{}_{}", g.label, k + 1), g.shift_ppm));
+        }
+    }
+    let mut flat_couplings = Vec::new();
+    for (gi, g) in coupled14.groups.iter().enumerate() {
+        if g.j_intra_hz != 0.0 {
+            for a in 0..g.n_spins {
+                for b in (a + 1)..g.n_spins {
+                    flat_couplings.push(QmCoupling::new(
+                        offsets[gi] + a,
+                        offsets[gi] + b,
+                        g.j_intra_hz,
+                    ));
+                }
+            }
+        }
+    }
+    for c in &coupled14.couplings {
+        for ia in 0..coupled14.groups[c.group_a].n_spins {
+            for ib in 0..coupled14.groups[c.group_b].n_spins {
+                flat_couplings.push(QmCoupling::new(
+                    offsets[c.group_a] + ia,
+                    offsets[c.group_b] + ib,
+                    c.j_hz,
+                ));
+            }
+        }
+    }
+    let sys14_flat = QmSpinSystem {
+        spins: flat_spins,
+        couplings: flat_couplings,
+        field_mhz: coupled14.field_mhz,
+    };
+    let ls14 = QmLineshapeConfig {
+        fwhm_hz: 3.5,
+        ..QmLineshapeConfig::default()
+    };
+    let grid14: Vec<f64> = (0..1024).map(|i| 0.6 + 1.2 * (i as f64) / 1023.0).collect();
+    let irrep_spec14 =
+        evaluate_composite_irrep_spectrum(&coupled14, &grid14, &ls14, 1e-12).expect("irrep 14");
+
+    let cfg14_sparse = ChebyshevSimConfig {
+        sw_hz: Some(800.0),
+        n_fid_points: Some(512),
+        zero_fill_factor: 4,
+        lineshape: ls14,
+        cheb_tol: 1e-12,
+        n_probes: Some(16),
+        seed: 987654321,
+        ..ChebyshevSimConfig::default()
+    };
+    let (sparse_spec14, _) =
+        simulate_sparse_chebyshev_fid_and_spectrum(&sys14_flat, &grid14, &cfg14_sparse)
+            .expect("symmetry-free 14-spin sparse cheb");
+    let r2_14 = compute_r2(&irrep_spec14, &sparse_spec14);
+    let (_, max_pos_hz, max_int_err) = compare_peak_positions_and_intensities(
+        &grid14,
+        &irrep_spec14,
+        &sparse_spec14,
+        400.0,
+        0.10,
+        0.015,
+    );
+    eprintln!(
+        "[qm_irrep_tests] 14-spin coupled irrep vs 2^14 symmetry-free sparse: R2={r2_14:.6}, max_pos_err_hz={max_pos_hz:.4}, max_rel_int_err={max_int_err:.4}"
+    );
+    assert!(r2_14 >= 0.99, "14-spin parity R2={r2_14:.6} < 0.99");
+    assert!(max_pos_hz < 1.5);
+    assert!(max_int_err < 0.10);
 }
 
 #[test]
