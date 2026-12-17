@@ -42,6 +42,9 @@ pub struct QmSpin {
     /// Whether this spin is an observed same-isotope spin (`true`) or a passive heteronucleus (`false`).
     /// Homonuclear spins must leave this `true`; passive heteronuclei keep purely secular $\pm J/4$ couplings.
     pub active: bool,
+    /// Hold chemical shift fixed during fitting (`true` for known off-window coupled partners).
+    #[serde(default)]
+    pub fixed_shift: bool,
 }
 
 impl QmSpin {
@@ -51,6 +54,18 @@ impl QmSpin {
             label: label.into(),
             shift_ppm,
             active: true,
+            fixed_shift: false,
+        }
+    }
+
+    /// Construct an active homonuclear spin whose chemical shift is held fixed during fitting
+    /// (e.g., a known coupled ¹H partner located outside the zoomed local fit window).
+    pub fn fixed_active(label: impl Into<String>, shift_ppm: f64) -> Self {
+        Self {
+            label: label.into(),
+            shift_ppm,
+            active: true,
+            fixed_shift: true,
         }
     }
 
@@ -61,6 +76,7 @@ impl QmSpin {
             label: label.into(),
             shift_ppm,
             active: false,
+            fixed_shift: false,
         }
     }
 }
@@ -72,6 +88,9 @@ pub struct QmCoupling {
     pub spin_j: usize,
     /// Scalar coupling constant in Hz (explicitly signed, e.g. `-12.5` Hz for geminal ${}^2J$).
     pub j_hz: f64,
+    /// Optional magnetic-equivalence coupling group ID so equivalent partner bonds share one parameter.
+    #[serde(default)]
+    pub coupling_group: Option<usize>,
 }
 
 impl QmCoupling {
@@ -82,14 +101,22 @@ impl QmCoupling {
                 spin_i: a,
                 spin_j: b,
                 j_hz,
+                coupling_group: None,
             }
         } else {
             Self {
                 spin_i: b,
                 spin_j: a,
                 j_hz,
+                coupling_group: None,
             }
         }
+    }
+
+    /// Tie this coupling to a magnetic-equivalence group ID so equivalent protons share one $J$.
+    pub fn with_group(mut self, group_id: usize) -> Self {
+        self.coupling_group = Some(group_id);
+        self
     }
 }
 
@@ -296,18 +323,165 @@ impl Default for QmFitConfig {
     }
 }
 
-/// Asymptotic parameter standard errors derived from $(J^T J)^{-1} s^2$.
+/// Lineshape fitting physical model used to extract multiplet parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultipletFitModel {
+    /// Full second-order quantum-mechanical spin-Hamiltonian fit from molecular H-H topology.
+    #[default]
+    Qm,
+    /// Explicit structure-free first-order Pascal splitting fit (`|J|` magnitudes only).
+    FirstOrder,
+}
+
+impl MultipletFitModel {
+    /// Human-readable status badge for GUI cards, dossiers, and MCP payloads.
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::Qm => "QM Refined",
+            Self::FirstOrder => "First-order",
+        }
+    }
+}
+
+/// Fitted coupling group from explicit first-order multiplet refinement (no active structure).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FirstOrderCouplingResult {
+    pub label: String,
+    pub n_equivalent: usize,
+    /// Fitted unsigned magnitude `|J|` in Hz (`>= 0`).
+    pub j_hz: f64,
+    pub j_se_hz: f64,
+    pub identifiable: bool,
+}
+
+/// Asymptotic parameter standard errors derived from eigendecomposition of $(J^T J)^{-1} s^2$.
+/// Parameters aligned with zero or near-null eigendirections are marked `identifiable = false` (`"n.i."`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QmParamStdErrors {
     pub shift_ppm_se: Vec<f64>,
     pub coupling_hz_se: Vec<f64>,
     pub fwhm_hz_se: Option<f64>,
+    #[serde(default)]
+    pub shift_ppm_identifiable: Vec<bool>,
+    #[serde(default)]
+    pub coupling_hz_identifiable: Vec<bool>,
+    #[serde(default)]
+    pub fwhm_identifiable: bool,
 }
 
-/// Complete output of signed-$J$ quantum-mechanical multiplet fitting.
+impl QmParamStdErrors {
+    /// Identifiable shift SE in ppm (`None` -> `"n.i."`).
+    pub fn shift_se(&self, idx: usize) -> Option<f64> {
+        let se = self
+            .shift_ppm_se
+            .get(idx)
+            .copied()
+            .filter(|v| v.is_finite())?;
+        if self.shift_ppm_identifiable.is_empty() {
+            Some(se)
+        } else {
+            (*self.shift_ppm_identifiable.get(idx)?).then_some(se)
+        }
+    }
+
+    /// Identifiable coupling SE in Hz (`None` -> `"n.i."`).
+    pub fn coupling_se(&self, idx: usize) -> Option<f64> {
+        let se = self
+            .coupling_hz_se
+            .get(idx)
+            .copied()
+            .filter(|v| v.is_finite())?;
+        if self.coupling_hz_identifiable.is_empty() {
+            Some(se)
+        } else {
+            (*self.coupling_hz_identifiable.get(idx)?).then_some(se)
+        }
+    }
+
+    /// Identifiable linewidth SE in Hz (`None` -> `"n.i."`).
+    pub fn fwhm_se(&self) -> Option<f64> {
+        let se = self.fwhm_hz_se.filter(|v| v.is_finite())?;
+        if self.shift_ppm_identifiable.is_empty() && self.coupling_hz_identifiable.is_empty() {
+            Some(se)
+        } else {
+            self.fwhm_identifiable.then_some(se)
+        }
+    }
+}
+
+/// Format a parameter standard error (`shift_ppm`, `j_hz`, or `fwhm_hz`) to 2 significant figures,
+/// returning `"n.i."` when `!se.is_finite() || se <= 0.0`.
+///
+/// Exact formatting rules:
+/// - Non-finite or `<= 0.0`: `"n.i."`
+/// - Rounded value `< 1e-4` or `>= 1e5`: 2-sig-fig scientific notation via `{:.1e}` (e.g. `1.4e-5`, `1.9e-6`, `4.3e-7`)
+/// - Rounded value in `[1e-4, 1e5)`: fixed decimal places `(1 - floor(log10(rounded))).max(0)`
+///   preserving 2 significant figures (e.g. `0.012` -> `"0.012"`, `0.0031` -> `"0.0031"`, `0.00010` -> `"0.00010"`,
+///   `1.2` -> `"1.2"`, `12` -> `"12"`), never collapsing positive errors to `"0.00"` or `"0.00000"`.
+pub fn format_se_sigfigs(se: f64) -> String {
+    if !se.is_finite() || se <= 0.0 {
+        return "n.i.".to_string();
+    }
+    let exp = se.log10().floor() as i32;
+    let scale = 10.0_f64.powi(1 - exp);
+    let rounded = (se * scale).round() / scale;
+    if !rounded.is_finite() || rounded <= 0.0 {
+        return format!("{se:.1e}");
+    }
+    if !(1e-4..1e5).contains(&rounded) {
+        return format!("{rounded:.1e}");
+    }
+    let exp_r = rounded.log10().floor() as i32;
+    let decimals = (1 - exp_r).max(0) as usize;
+    format!("{rounded:.decimals$}")
+}
+
+/// Format a statistical linewidth/coupling standard error (Hz) for human display (`N1`),
+/// clamping sub-0.01 Hz statistical floors to `"< 0.01"` while keeping `"n.i."` untouched.
+pub fn format_se_display_hz(se: f64) -> String {
+    if !se.is_finite() || se <= 0.0 {
+        return "n.i.".to_string();
+    }
+    if se < 0.01 {
+        return "< 0.01".to_string();
+    }
+    format_se_sigfigs(se)
+}
+
+/// Format a statistical chemical-shift standard error (ppm) for human display (`N1`),
+/// clamping sub-0.0005 ppm statistical floors to `"< 0.0005"` while keeping `"n.i."` untouched.
+pub fn format_se_display_ppm(se: f64) -> String {
+    if !se.is_finite() || se <= 0.0 {
+        return "n.i.".to_string();
+    }
+    if se < 5e-4 {
+        return "< 0.0005".to_string();
+    }
+    format_se_sigfigs(se)
+}
+
+/// Reason why the Levenberg-Marquardt multiplet optimizer terminated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QmStopReason {
+    /// Convergence criterion (`tol_cost`, `tol_step`, or stationary exact minimum / zero-parameter fit) met.
+    #[default]
+    Converged,
+    /// Levenberg-Marquardt damping/trust-region loop stalled before reaching `max_iters`.
+    Stalled,
+    /// Optimizer ran the full `max_iters` budget without meeting convergence criteria.
+    MaxIterations,
+}
+
+/// Complete output of signed-$J$ quantum-mechanical or explicit first-order multiplet fitting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QmFitResult {
+    #[serde(default)]
+    pub fit_model: MultipletFitModel,
     pub fitted_system: QmSpinSystem,
+    #[serde(default)]
+    pub first_order_couplings: Vec<FirstOrderCouplingResult>,
     pub lineshape: QmLineshapeConfig,
     pub transitions: Vec<QmTransition>,
     pub fitted_trace: Vec<f64>,
@@ -316,7 +490,11 @@ pub struct QmFitResult {
     pub normalized_rms: f64,
     pub r_squared: f64,
     pub iterations: usize,
+    #[serde(default)]
+    pub total_iterations_all_hypotheses: usize,
     pub converged: bool,
+    #[serde(default)]
+    pub stop_reason: QmStopReason,
     pub sign_flips_tested: usize,
     pub param_std_errors: QmParamStdErrors,
     /// Per-coupling sign identifiability status aligned with `fitted_system.couplings`.
@@ -328,6 +506,106 @@ pub struct QmFitResult {
     /// Explicit global sign convention or `|J|`-only identifiability statement.
     #[serde(default)]
     pub sign_convention_note: String,
+}
+
+/// Deduplicated reporting entry for either a grouped QM coupling or a first-order splitting group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReportedCouplingGroup {
+    pub label: String,
+    pub n_equivalent: usize,
+    pub j_hz: f64,
+    pub se_hz: Option<f64>,
+    pub sign_status: CouplingSignStatus,
+    pub delta_chi2: f64,
+    pub is_first_order: bool,
+    pub is_provisional: bool,
+}
+
+impl QmFitResult {
+    /// Group magnetically equivalent QM couplings into distinct observable splitting parameters,
+    /// or expose explicit first-order couplings when `fit_model == MultipletFitModel::FirstOrder`.
+    pub fn grouped_couplings(&self) -> Vec<ReportedCouplingGroup> {
+        let is_provisional = self.iterations == 0 && !self.converged;
+        if self.fit_model == MultipletFitModel::FirstOrder || !self.first_order_couplings.is_empty()
+        {
+            return self
+                .first_order_couplings
+                .iter()
+                .enumerate()
+                .map(|(k, fo)| ReportedCouplingGroup {
+                    label: fo.label.clone(),
+                    n_equivalent: fo.n_equivalent.max(1),
+                    j_hz: fo.j_hz.abs(),
+                    se_hz: fo
+                        .identifiable
+                        .then_some(fo.j_se_hz)
+                        .filter(|v| v.is_finite()),
+                    sign_status: self
+                        .coupling_sign_status
+                        .get(k)
+                        .copied()
+                        .unwrap_or(CouplingSignStatus::Undetermined),
+                    delta_chi2: self.coupling_sign_delta_chi2.get(k).copied().unwrap_or(0.0),
+                    is_first_order: true,
+                    is_provisional,
+                })
+                .collect();
+        }
+
+        let groups = collect_coupling_groups(&self.fitted_system);
+        groups
+            .into_iter()
+            .map(|indices| {
+                let k0 = indices[0];
+                let c0 = &self.fitted_system.couplings[k0];
+                let s_i = self
+                    .fitted_system
+                    .spins
+                    .get(c0.spin_i)
+                    .map(|s| s.label.as_str())
+                    .unwrap_or("?");
+                let label = if indices.len() == 1 {
+                    let s_j = self
+                        .fitted_system
+                        .spins
+                        .get(c0.spin_j)
+                        .map(|s| s.label.as_str())
+                        .unwrap_or("?");
+                    format!("{s_i}-{s_j}")
+                } else {
+                    let partners: Vec<&str> = indices
+                        .iter()
+                        .filter_map(|&k| {
+                            let c = &self.fitted_system.couplings[k];
+                            self.fitted_system
+                                .spins
+                                .get(c.spin_j)
+                                .map(|s| s.label.as_str())
+                        })
+                        .collect();
+                    format!("{s_i}-{} (x{})", partners.join("/"), indices.len())
+                };
+                ReportedCouplingGroup {
+                    label,
+                    n_equivalent: indices.len(),
+                    j_hz: c0.j_hz,
+                    se_hz: self.param_std_errors.coupling_se(k0),
+                    sign_status: self
+                        .coupling_sign_status
+                        .get(k0)
+                        .copied()
+                        .unwrap_or(CouplingSignStatus::Undetermined),
+                    delta_chi2: self
+                        .coupling_sign_delta_chi2
+                        .get(k0)
+                        .copied()
+                        .unwrap_or(0.0),
+                    is_first_order: false,
+                    is_provisional,
+                }
+            })
+            .collect()
+    }
 }
 
 // ============================================================================
@@ -615,9 +893,9 @@ pub fn simulate_qm_transitions(
 
     let mut blocks: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
     let mut state_pos = vec![0usize; n_states];
-    for s in 0..n_states {
+    for (s, pos) in state_pos.iter_mut().enumerate() {
         let k = s.count_ones() as usize;
-        state_pos[s] = blocks[k].len();
+        *pos = blocks[k].len();
         blocks[k].push(s);
     }
 
@@ -860,30 +1138,105 @@ fn solve_linear_system(a_in: &[f64], b_in: &[f64], dim: usize) -> Option<Vec<f64
 #[derive(Clone, Copy)]
 enum ParamKind {
     Shift(usize),
-    Coupling(usize),
+    CouplingGroup(usize),
     Fwhm,
     GaussianFraction,
 }
 
-fn invert_spd_or_ridge(jtj: &[f64], dim: usize) -> Option<Vec<f64>> {
-    if dim == 0 {
-        return Some(Vec::new());
-    }
-    let mut reg = jtj.to_vec();
-    for i in 0..dim {
-        reg[i * dim + i] += 1e-12;
-    }
-    let mut inv = vec![0.0_f64; dim * dim];
-    let mut rhs = vec![0.0_f64; dim];
-    for col in 0..dim {
-        rhs.fill(0.0);
-        rhs[col] = 1.0;
-        let x = solve_linear_system(&reg, &rhs, dim)?;
-        for r in 0..dim {
-            inv[r * dim + col] = x[r];
+/// Group couplings sharing the same `Some(group_id)` so magnetically equivalent partner bonds share
+/// a single fitted $J$ scalar without collinearity; ungrouped (`None`) couplings keep 1-element groups.
+fn collect_coupling_groups(system: &QmSpinSystem) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut gid_map: Vec<(usize, usize)> = Vec::new();
+    for (idx, c) in system.couplings.iter().enumerate() {
+        if let Some(gid) = c.coupling_group {
+            if let Some(&(_, pos)) = gid_map.iter().find(|&&(g, _)| g == gid) {
+                groups[pos].push(idx);
+            } else {
+                let pos = groups.len();
+                gid_map.push((gid, pos));
+                groups.push(vec![idx]);
+            }
+        } else {
+            groups.push(vec![idx]);
         }
     }
-    Some(inv)
+    groups
+}
+
+/// Compute asymptotic parameter SEs and rank-deficiency flags via correlation-normalized
+/// eigendecomposition (`symmetric_eigen_householder_ql`). Parameters with zero/tiny diagonal Fisher
+/// information or substantial projection ($\sum v_{r,i}^2 > 10^{-3}$) onto near-null eigendirections
+/// ($\lambda_r < 10^{-6}$) are flagged `identifiable = false` (`"n.i."`).
+fn compute_identifiable_param_std_errors(
+    jtj: &[f64],
+    dim: usize,
+    s_sq: f64,
+) -> (Vec<f64>, Vec<bool>) {
+    if dim == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut se = vec![0.0_f64; dim];
+    let mut ident = vec![false; dim];
+    if !s_sq.is_finite() || s_sq < 0.0 || jtj.len() != dim * dim {
+        return (se, ident);
+    }
+
+    let max_diag = (0..dim)
+        .map(|i| jtj[i * dim + i].max(0.0))
+        .fold(0.0_f64, f64::max);
+    if !max_diag.is_finite() || max_diag <= 1e-18 {
+        return (se, ident);
+    }
+
+    let diag_floor = (1e-12 * max_diag).max(1e-14);
+    let active_cols: Vec<usize> = (0..dim)
+        .filter(|&i| jtj[i * dim + i].is_finite() && jtj[i * dim + i] > diag_floor)
+        .collect();
+    if active_cols.is_empty() {
+        return (se, ident);
+    }
+
+    let q = active_cols.len();
+    let scales: Vec<f64> = active_cols
+        .iter()
+        .map(|&col| 1.0 / jtj[col * dim + col].sqrt())
+        .collect();
+    let mut corr = vec![0.0_f64; q * q];
+    for a in 0..q {
+        for b in 0..q {
+            corr[a * q + b] = scales[a] * scales[b] * jtj[active_cols[a] * dim + active_cols[b]];
+        }
+    }
+
+    let Ok((evals, evecs)) = symmetric_eigen_householder_ql(&corr, q) else {
+        return (se, ident);
+    };
+
+    const EIG_TOL: f64 = 1e-6;
+    const NULL_WEIGHT_TOL: f64 = 1e-3;
+    for (a, &col) in active_cols.iter().enumerate() {
+        let mut null_weight = 0.0_f64;
+        let mut inv_corr_aa = 0.0_f64;
+        for (r, &lam) in evals.iter().enumerate() {
+            let v = evecs[a * q + r];
+            let v2 = v * v;
+            if lam < EIG_TOL {
+                null_weight += v2;
+            } else {
+                inv_corr_aa += v2 / lam;
+            }
+        }
+        if null_weight > NULL_WEIGHT_TOL || !inv_corr_aa.is_finite() || inv_corr_aa <= 0.0 {
+            continue;
+        }
+        let var = (scales[a] * scales[a] * inv_corr_aa * s_sq).max(0.0);
+        if var.is_finite() {
+            se[col] = var.sqrt();
+            ident[col] = true;
+        }
+    }
+    (se, ident)
 }
 
 /// Golub-Pereyra variable projection of `(scale, baseline_offset, baseline_slope)`
@@ -982,6 +1335,7 @@ struct FitContext<'a> {
     observed: &'a [f64],
     config: &'a QmFitConfig,
     kinds: &'a [ParamKind],
+    coupling_groups: &'a [Vec<usize>],
     ppm_mid: f64,
     half_span: f64,
     shift_min: f64,
@@ -990,10 +1344,15 @@ struct FitContext<'a> {
     sign_locks: Option<&'a [i8]>,
 }
 
-fn j_bounds_for_coupling(ctx: &FitContext<'_>, idx: usize) -> (f64, f64) {
+fn j_bounds_for_coupling_group(ctx: &FitContext<'_>, group_idx: usize) -> (f64, f64) {
+    let first_k = ctx
+        .coupling_groups
+        .get(group_idx)
+        .and_then(|g| g.first().copied())
+        .unwrap_or(group_idx);
     match ctx
         .sign_locks
-        .and_then(|s| s.get(idx).copied())
+        .and_then(|s| s.get(first_k).copied())
         .unwrap_or(0)
     {
         lock if lock > 0 => (0.0, ctx.j_bound),
@@ -1046,19 +1405,23 @@ fn evaluate_candidate(
     })
 }
 
-fn build_param_spec(system: &QmSpinSystem, config: &QmFitConfig) -> Vec<ParamKind> {
+fn build_param_spec(
+    system: &QmSpinSystem,
+    coupling_groups: &[Vec<usize>],
+    config: &QmFitConfig,
+) -> Vec<ParamKind> {
     let mut kinds = Vec::new();
     if config.fit_shifts {
         for (i, spin) in system.spins.iter().enumerate() {
-            // Passive heteronuclei (`active = false`) do not lie on the observe-nucleus shift axis.
-            if spin.active {
+            // Passive heteronuclei (`active = false`) and fixed partner shifts do not float.
+            if spin.active && !spin.fixed_shift {
                 kinds.push(ParamKind::Shift(i));
             }
         }
     }
     if config.fit_couplings {
-        for k in 0..system.couplings.len() {
-            kinds.push(ParamKind::Coupling(k));
+        for g in 0..coupling_groups.len() {
+            kinds.push(ParamKind::CouplingGroup(g));
         }
     }
     if config.fit_fwhm {
@@ -1082,9 +1445,12 @@ fn clamp_and_apply(
             ParamKind::Shift(i) => {
                 system.spins[i].shift_ppm = val.clamp(ctx.shift_min, ctx.shift_max);
             }
-            ParamKind::Coupling(k) => {
-                let (j_lo, j_hi) = j_bounds_for_coupling(ctx, k);
-                system.couplings[k].j_hz = val.clamp(j_lo, j_hi);
+            ParamKind::CouplingGroup(g) => {
+                let (j_lo, j_hi) = j_bounds_for_coupling_group(ctx, g);
+                let j_clamped = val.clamp(j_lo, j_hi);
+                for &k in &ctx.coupling_groups[g] {
+                    system.couplings[k].j_hz = j_clamped;
+                }
             }
             ParamKind::Fwhm => {
                 *fwhm_hz = val.clamp(0.05, 50.0);
@@ -1098,6 +1464,7 @@ fn clamp_and_apply(
 
 fn extract_theta(
     system: &QmSpinSystem,
+    coupling_groups: &[Vec<usize>],
     fwhm_hz: f64,
     gaussian_fraction: f64,
     kinds: &[ParamKind],
@@ -1106,18 +1473,119 @@ fn extract_theta(
         .iter()
         .map(|k| match *k {
             ParamKind::Shift(i) => system.spins[i].shift_ppm,
-            ParamKind::Coupling(idx) => system.couplings[idx].j_hz,
+            ParamKind::CouplingGroup(g) => system.couplings[coupling_groups[g][0]].j_hz,
             ParamKind::Fwhm => fwhm_hz,
             ParamKind::GaussianFraction => gaussian_fraction,
         })
         .collect()
 }
 
+type JacobianNormalEquations = (Vec<f64>, Vec<f64>, Vec<f64>);
+
+fn compute_jacobian_and_jtj(
+    ctx: &FitContext<'_>,
+    cur: &EvaluatedCandidate,
+) -> Result<JacobianNormalEquations, MultipletError> {
+    let m = ctx.ppm_grid.len();
+    let p = ctx.kinds.len();
+    let cur_sys = &cur.system;
+    let cur_fwhm = cur.lineshape.fwhm_hz;
+    let cur_gauss = cur.lineshape.gaussian_fraction;
+    let theta = extract_theta(cur_sys, ctx.coupling_groups, cur_fwhm, cur_gauss, ctx.kinds);
+
+    let mut jac = vec![0.0_f64; p * m];
+    for (col, kind) in ctx.kinds.iter().enumerate() {
+        let eps = match *kind {
+            ParamKind::Shift(_) => (1.0 / cur_sys.field_mhz).clamp(1e-6, 1e-4),
+            ParamKind::CouplingGroup(_) => 1e-3,
+            ParamKind::Fwhm => (cur_fwhm * 1e-3).clamp(1e-4, 2e-2),
+            ParamKind::GaussianFraction => 1e-3,
+        };
+
+        let mut th_p = theta.clone();
+        let mut th_m = theta.clone();
+        th_p[col] += eps;
+        th_m[col] -= eps;
+
+        let (reuse_tr, inv_2h) = match *kind {
+            ParamKind::Shift(_) => {
+                let dp = th_p[col].clamp(ctx.shift_min, ctx.shift_max)
+                    - th_m[col].clamp(ctx.shift_min, ctx.shift_max);
+                (None, if dp.abs() > 1e-12 { 1.0 / dp } else { 0.0 })
+            }
+            ParamKind::CouplingGroup(g) => {
+                let (j_lo, j_hi) = j_bounds_for_coupling_group(ctx, g);
+                let dj = th_p[col].clamp(j_lo, j_hi) - th_m[col].clamp(j_lo, j_hi);
+                (None, if dj.abs() > 1e-12 { 1.0 / dj } else { 0.0 })
+            }
+            ParamKind::Fwhm => {
+                let df = th_p[col].clamp(0.05, 50.0) - th_m[col].clamp(0.05, 50.0);
+                (
+                    Some(cur.transitions.as_slice()),
+                    if df.abs() > 1e-12 { 1.0 / df } else { 0.0 },
+                )
+            }
+            ParamKind::GaussianFraction => {
+                let dg = th_p[col].clamp(0.0, 1.0) - th_m[col].clamp(0.0, 1.0);
+                (
+                    Some(cur.transitions.as_slice()),
+                    if dg.abs() > 1e-12 { 1.0 / dg } else { 0.0 },
+                )
+            }
+        };
+
+        if inv_2h == 0.0 {
+            continue;
+        }
+
+        let mut sys_p = cur_sys.clone();
+        let mut fwhm_p = cur_fwhm;
+        let mut gauss_p = cur_gauss;
+        clamp_and_apply(ctx, &mut sys_p, &mut fwhm_p, &mut gauss_p, &th_p);
+        let eval_p = evaluate_candidate(ctx, &sys_p, fwhm_p, gauss_p, reuse_tr)?;
+
+        let mut sys_m = cur_sys.clone();
+        let mut fwhm_m = cur_fwhm;
+        let mut gauss_m = cur_gauss;
+        clamp_and_apply(ctx, &mut sys_m, &mut fwhm_m, &mut gauss_m, &th_m);
+        let eval_m = evaluate_candidate(ctx, &sys_m, fwhm_m, gauss_m, reuse_tr)?;
+
+        let dst_col = &mut jac[col * m..(col + 1) * m];
+        for (dst, (&rp, &rm)) in dst_col.iter_mut().zip(
+            eval_p
+                .residual_trace
+                .iter()
+                .zip(eval_m.residual_trace.iter()),
+        ) {
+            *dst = (rp - rm) * inv_2h;
+        }
+    }
+
+    let mut jtj = vec![0.0_f64; p * p];
+    let mut neg_jtr = vec![0.0_f64; p];
+    for c1 in 0..p {
+        let col1 = &jac[c1 * m..(c1 + 1) * m];
+        let g: f64 = col1
+            .iter()
+            .zip(cur.residual_trace.iter())
+            .map(|(&c, &r)| c * r)
+            .sum();
+        neg_jtr[c1] = -g;
+        for c2 in c1..p {
+            let col2 = &jac[c2 * m..(c2 + 1) * m];
+            let dot: f64 = col1.iter().zip(col2.iter()).map(|(&a, &b)| a * b).sum();
+            jtj[c1 * p + c2] = dot;
+            jtj[c2 * p + c1] = dot;
+        }
+    }
+    Ok((theta, jtj, neg_jtr))
+}
+
 struct LmRun {
     best: EvaluatedCandidate,
-    jtj: Vec<f64>,
     iterations: usize,
     converged: bool,
+    stop_reason: QmStopReason,
 }
 
 fn run_lm_from_start(
@@ -1127,7 +1595,6 @@ fn run_lm_from_start(
     start_gauss: f64,
     max_iters: usize,
 ) -> Result<LmRun, MultipletError> {
-    let m = ctx.ppm_grid.len();
     let p = ctx.kinds.len();
     let mut cur_sys = start_system.clone();
     let mut cur_fwhm = start_fwhm.clamp(0.05, 50.0);
@@ -1135,113 +1602,37 @@ fn run_lm_from_start(
 
     let mut cur = evaluate_candidate(ctx, &cur_sys, cur_fwhm, cur_gauss, None)?;
 
-    if p == 0 || max_iters == 0 {
+    if p == 0 {
         return Ok(LmRun {
             best: cur,
-            jtj: vec![0.0; p * p],
             iterations: 0,
             converged: true,
+            stop_reason: QmStopReason::Converged,
+        });
+    }
+    if max_iters == 0 {
+        return Ok(LmRun {
+            best: cur,
+            iterations: 0,
+            converged: false,
+            stop_reason: QmStopReason::MaxIterations,
         });
     }
 
     let mut lambda = ctx.config.lambda_init.max(1e-6);
     let mut iterations = 0usize;
     let mut converged = false;
-    let mut final_jtj = vec![0.0_f64; p * p];
+    let mut stop_reason = QmStopReason::MaxIterations;
 
     for iter in 0..max_iters {
         iterations = iter + 1;
-        let theta = extract_theta(&cur_sys, cur_fwhm, cur_gauss, ctx.kinds);
-
-        // Compute central-difference Jacobian `m x p` (column-major `jac[col * m + row]`).
-        let mut jac = vec![0.0_f64; p * m];
-        for (col, kind) in ctx.kinds.iter().enumerate() {
-            let eps = match *kind {
-                ParamKind::Shift(_) => (1.0 / cur_sys.field_mhz).clamp(1e-6, 1e-4),
-                ParamKind::Coupling(_) => 1e-3,
-                ParamKind::Fwhm => (cur_fwhm * 1e-3).clamp(1e-4, 2e-2),
-                ParamKind::GaussianFraction => 1e-3,
-            };
-
-            let mut th_p = theta.clone();
-            let mut th_m = theta.clone();
-            th_p[col] += eps;
-            th_m[col] -= eps;
-
-            let (reuse_tr, inv_2h) = match *kind {
-                ParamKind::Shift(_) => {
-                    let dp = th_p[col].clamp(ctx.shift_min, ctx.shift_max)
-                        - th_m[col].clamp(ctx.shift_min, ctx.shift_max);
-                    (None, if dp.abs() > 1e-12 { 1.0 / dp } else { 0.0 })
-                }
-                ParamKind::Coupling(k) => {
-                    let (j_lo, j_hi) = j_bounds_for_coupling(ctx, k);
-                    let dj = th_p[col].clamp(j_lo, j_hi) - th_m[col].clamp(j_lo, j_hi);
-                    (None, if dj.abs() > 1e-12 { 1.0 / dj } else { 0.0 })
-                }
-                ParamKind::Fwhm => {
-                    let df = th_p[col].clamp(0.05, 50.0) - th_m[col].clamp(0.05, 50.0);
-                    (
-                        Some(cur.transitions.as_slice()),
-                        if df.abs() > 1e-12 { 1.0 / df } else { 0.0 },
-                    )
-                }
-                ParamKind::GaussianFraction => {
-                    let dg = th_p[col].clamp(0.0, 1.0) - th_m[col].clamp(0.0, 1.0);
-                    (
-                        Some(cur.transitions.as_slice()),
-                        if dg.abs() > 1e-12 { 1.0 / dg } else { 0.0 },
-                    )
-                }
-            };
-
-            if inv_2h == 0.0 {
-                continue;
-            }
-
-            let mut sys_p = cur_sys.clone();
-            let mut fwhm_p = cur_fwhm;
-            let mut gauss_p = cur_gauss;
-            clamp_and_apply(ctx, &mut sys_p, &mut fwhm_p, &mut gauss_p, &th_p);
-            let eval_p = evaluate_candidate(ctx, &sys_p, fwhm_p, gauss_p, reuse_tr)?;
-
-            let mut sys_m = cur_sys.clone();
-            let mut fwhm_m = cur_fwhm;
-            let mut gauss_m = cur_gauss;
-            clamp_and_apply(ctx, &mut sys_m, &mut fwhm_m, &mut gauss_m, &th_m);
-            let eval_m = evaluate_candidate(ctx, &sys_m, fwhm_m, gauss_m, reuse_tr)?;
-
-            let dst_col = &mut jac[col * m..(col + 1) * m];
-            for row in 0..m {
-                dst_col[row] = (eval_p.residual_trace[row] - eval_m.residual_trace[row]) * inv_2h;
-            }
-        }
-
-        // Form `J^T J` and `J^T r`.
-        let mut jtj = vec![0.0_f64; p * p];
-        let mut neg_jtr = vec![0.0_f64; p];
-        for c1 in 0..p {
-            let col1 = &jac[c1 * m..(c1 + 1) * m];
-            let mut g = 0.0_f64;
-            for r in 0..m {
-                g += col1[r] * cur.residual_trace[r];
-            }
-            neg_jtr[c1] = -g;
-            for c2 in c1..p {
-                let col2 = &jac[c2 * m..(c2 + 1) * m];
-                let mut dot = 0.0_f64;
-                for r in 0..m {
-                    dot += col1[r] * col2[r];
-                }
-                jtj[c1 * p + c2] = dot;
-                jtj[c2 * p + c1] = dot;
-            }
-        }
-        final_jtj = jtj.clone();
+        let (theta, jtj, neg_jtr) = compute_jacobian_and_jtj(ctx, &cur)?;
+        let grad_max = neg_jtr.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
 
         let mut accepted = false;
         let mut best_step_norm = 0.0_f64;
         let mut best_cost_drop = 0.0_f64;
+        let mut first_step_norm: Option<f64> = None;
 
         for _sub in 0..16 {
             let mut damped = jtj.clone();
@@ -1260,7 +1651,7 @@ fn run_lm_from_start(
             for (k_idx, kind) in ctx.kinds.iter().enumerate() {
                 let cap = match *kind {
                     ParamKind::Shift(_) => 15.0 / cur_sys.field_mhz,
-                    ParamKind::Coupling(_) => 4.0,
+                    ParamKind::CouplingGroup(_) => 4.0,
                     ParamKind::Fwhm => 2.5,
                     ParamKind::GaussianFraction => 0.25,
                 };
@@ -1273,6 +1664,17 @@ fn run_lm_from_start(
                 for s in &mut step {
                     *s *= inv;
                 }
+            }
+            if first_step_norm.is_none() {
+                let sn = step
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| match ctx.kinds[i] {
+                        ParamKind::Shift(_) => s.abs() * cur_sys.field_mhz,
+                        _ => s.abs(),
+                    })
+                    .fold(0.0_f64, f64::max);
+                first_step_norm = Some(sn);
             }
 
             let mut trial_theta = theta.clone();
@@ -1314,20 +1716,37 @@ fn run_lm_from_start(
             }
         }
 
-        if !accepted
-            || best_cost_drop <= ctx.config.tol_cost
-            || best_step_norm <= ctx.config.tol_step
+        if accepted {
+            if best_cost_drop <= ctx.config.tol_cost || best_step_norm <= ctx.config.tol_step {
+                if cur.lineshape.scale <= 2e-9 && cur.cost > 1e-12 {
+                    converged = false;
+                    stop_reason = QmStopReason::Stalled;
+                } else {
+                    converged = true;
+                    stop_reason = QmStopReason::Converged;
+                }
+                break;
+            }
+        } else if cur.cost <= 1e-18
+            || (cur.lineshape.scale > 2e-9
+                && (grad_max <= 1e-12
+                    || first_step_norm.is_some_and(|sn| sn <= ctx.config.tol_step)))
         {
             converged = true;
+            stop_reason = QmStopReason::Converged;
+            break;
+        } else {
+            converged = false;
+            stop_reason = QmStopReason::Stalled;
             break;
         }
     }
 
     Ok(LmRun {
         best: cur,
-        jtj: final_jtj,
         iterations,
         converged,
+        stop_reason,
     })
 }
 
@@ -1412,23 +1831,39 @@ pub fn fit_qm_multiplet(
         )));
     }
 
-    let kinds = build_param_spec(initial, config);
+    // Clamp initial J values symmetrically across equivalence groups so starting guesses honor config bounds.
+    let j_bound = config.j_bound_hz.abs();
+    let mut start_system = initial.clone();
+    for c in &mut start_system.couplings {
+        c.j_hz = c.j_hz.clamp(-j_bound, j_bound);
+    }
+    let coupling_groups = collect_coupling_groups(&start_system);
+    // Synchronize all couplings inside each equivalence group to the group representative initial J.
+    for grp in &coupling_groups {
+        let j_rep = start_system.couplings[grp[0]].j_hz;
+        for &k in grp {
+            start_system.couplings[k].j_hz = j_rep;
+        }
+    }
+
+    let kinds = build_param_spec(&start_system, &coupling_groups, config);
     let ctx = FitContext {
         ppm_grid,
         observed,
         config,
         kinds: &kinds,
+        coupling_groups: &coupling_groups,
         ppm_mid,
         half_span,
         shift_min,
         shift_max,
-        j_bound: config.j_bound_hz.abs(),
+        j_bound,
         sign_locks: None,
     };
 
     let best_run = run_lm_from_start(
         &ctx,
-        initial,
+        &start_system,
         initial_lineshape.fwhm_hz,
         initial_lineshape.gaussian_fraction,
         config.max_iters,
@@ -1450,8 +1885,9 @@ pub fn fit_qm_multiplet(
     };
 
     let mut sign_flips_tested = 0usize;
-    let n_spins = initial.spins.len();
-    let n_coupl = initial.couplings.len();
+    let n_spins = start_system.spins.len();
+    let n_coupl = start_system.couplings.len();
+    let n_groups = coupling_groups.len();
     let initial_rms = (2.0 * best_run.best.cost / (m as f64)).sqrt();
     let initial_nrms = initial_rms / y_range;
     let initial_r2 = if sst > 1e-18 {
@@ -1461,32 +1897,36 @@ pub fn fit_qm_multiplet(
     };
 
     // For N >= 3 strongly coupled systems, wrong J signs trap LM in distinct local minima.
-    // Probe relative-sign flips warm-started from BOTH the primary optimum and the user's initial shifts.
+    // Probe relative-sign flips warm-started from BOTH the primary optimum and initial guesses.
     let mut candidate_runs = vec![best_run];
     if config.try_sign_flips
         && n_spins >= 3
         && config.fit_couplings
-        && n_coupl >= 2
+        && n_groups >= 2
         && (initial_r2 < 0.9995 || initial_nrms > 0.005)
     {
         let anchor_sys = candidate_runs[0].best.system.clone();
         let anchor_fwhm = candidate_runs[0].best.lineshape.fwhm_hz;
         let anchor_gauss = candidate_runs[0].best.lineshape.gaussian_fraction;
-        let probe_iters = (config.max_iters / 2).clamp(20, 40);
+        let probe_iters =
+            (config.max_iters / 2).clamp(config.max_iters.min(20), config.max_iters.min(40));
 
-        // 1. Flip individual couplings (relative to remaining signs).
-        for idx in 0..n_coupl {
-            if anchor_sys.couplings[idx].j_hz.abs() < 1e-3
-                && initial.couplings[idx].j_hz.abs() < 1e-3
+        for grp in &coupling_groups {
+            let k0 = grp[0];
+            if anchor_sys.couplings[k0].j_hz.abs() < 1e-3
+                && start_system.couplings[k0].j_hz.abs() < 1e-3
             {
                 continue;
             }
             let mut flipped = anchor_sys.clone();
-            flipped.couplings[idx].j_hz = if anchor_sys.couplings[idx].j_hz.abs() >= 0.05 {
-                -anchor_sys.couplings[idx].j_hz
+            let j_new = if anchor_sys.couplings[k0].j_hz.abs() >= 0.05 {
+                -anchor_sys.couplings[k0].j_hz
             } else {
-                -initial.couplings[idx].j_hz
+                -start_system.couplings[k0].j_hz
             };
+            for &k in grp {
+                flipped.couplings[k].j_hz = j_new;
+            }
             sign_flips_tested += 1;
             candidate_runs.push(run_lm_from_start(
                 &ctx,
@@ -1497,11 +1937,11 @@ pub fn fit_qm_multiplet(
             )?);
         }
 
-        // 2. Also probe flipping coupling `idx` directly from `initial` (preserving initial shift guesses
-        // in case the wrong-sign primary fit dragged shifts far away), plus pairs when `3 <= n_coupl <= 4`.
-        for idx in 0..n_coupl {
-            let mut flipped = initial.clone();
-            flipped.couplings[idx].j_hz = -flipped.couplings[idx].j_hz;
+        for grp in &coupling_groups {
+            let mut flipped = start_system.clone();
+            for &k in grp {
+                flipped.couplings[k].j_hz = -flipped.couplings[k].j_hz;
+            }
             sign_flips_tested += 1;
             candidate_runs.push(run_lm_from_start(
                 &ctx,
@@ -1521,12 +1961,16 @@ pub fn fit_qm_multiplet(
         } else {
             1.0
         };
-        if (3..=4).contains(&n_coupl) && cur_r2 < 0.999 {
-            for a in 0..n_coupl {
-                for b in (a + 1)..n_coupl {
-                    let mut flipped = initial.clone();
-                    flipped.couplings[a].j_hz = -flipped.couplings[a].j_hz;
-                    flipped.couplings[b].j_hz = -flipped.couplings[b].j_hz;
+        if (3..=4).contains(&n_groups) && cur_r2 < 0.999 {
+            for a in 0..n_groups {
+                for b in (a + 1)..n_groups {
+                    let mut flipped = start_system.clone();
+                    for &k in &coupling_groups[a] {
+                        flipped.couplings[k].j_hz = -flipped.couplings[k].j_hz;
+                    }
+                    for &k in &coupling_groups[b] {
+                        flipped.couplings[k].j_hz = -flipped.couplings[k].j_hz;
+                    }
                     sign_flips_tested += 1;
                     candidate_runs.push(run_lm_from_start(
                         &ctx,
@@ -1540,10 +1984,6 @@ pub fn fit_qm_multiplet(
         }
     }
 
-    // Among global-minimum fit candidates (within tight cost equivalence), resolve exact symmetry
-    // degeneracies (e.g., global J -> -J or passive m_X -> -m_X sign inversions) by preferring
-    // the candidate & global sign orientation requiring fewest/smallest coupling sign reversals
-    // relative to the user's initial model.
     let min_cost = candidate_runs
         .iter()
         .map(|r| r.best.cost)
@@ -1556,11 +1996,12 @@ pub fn fit_qm_multiplet(
         if run.best.cost > min_cost + tie_tol {
             continue;
         }
-        let (negate, flips, flipped_w) = if config.fit_couplings && !initial.couplings.is_empty() {
-            best_global_sign_orientation(&initial.couplings, &run.best.system.couplings)
-        } else {
-            (false, 0usize, 0.0_f64)
-        };
+        let (negate, flips, flipped_w) =
+            if config.fit_couplings && !start_system.couplings.is_empty() {
+                best_global_sign_orientation(&start_system.couplings, &run.best.system.couplings)
+            } else {
+                (false, 0usize, 0.0_f64)
+            };
         let key = (flips, flipped_w, run.best.cost);
         let better = match chosen_key {
             None => true,
@@ -1576,7 +2017,29 @@ pub fn fit_qm_multiplet(
             chosen_negate = negate;
         }
     }
+    let mut total_iterations_all_hypotheses: usize =
+        candidate_runs.iter().map(|r| r.iterations).sum();
     let mut best_run = candidate_runs.swap_remove(chosen_idx);
+    if !best_run.converged
+        && best_run.stop_reason == QmStopReason::MaxIterations
+        && best_run.iterations < config.max_iters
+    {
+        let extra = run_lm_from_start(
+            &ctx,
+            &best_run.best.system,
+            best_run.best.lineshape.fwhm_hz,
+            best_run.best.lineshape.gaussian_fraction,
+            config.max_iters - best_run.iterations,
+        )?;
+        total_iterations_all_hypotheses += extra.iterations;
+        let total_iters = best_run.iterations + extra.iterations;
+        best_run = LmRun {
+            best: extra.best,
+            iterations: total_iters,
+            converged: extra.converged,
+            stop_reason: extra.stop_reason,
+        };
+    }
     if chosen_negate {
         for c in &mut best_run.best.system.couplings {
             c.j_hz = -c.j_hz;
@@ -1593,33 +2056,60 @@ pub fn fit_qm_multiplet(
         1.0
     };
 
-    // Estimate parameter standard errors from diagonal of `(J^T J + eps I)^-1 * (sse / dof)`.
+    // Recompute J^T J strictly at the final accepted optimum (S3) and use eigendecomposition
+    // so rank-deficient / unidentifiable parameters report `identifiable = false` (`"n.i."`).
     let p = kinds.len();
     let n_lin = if config.fit_baseline { 3 } else { 1 };
     let dof = m.saturating_sub(p + n_lin).max(1) as f64;
     let s_sq = sse / dof;
-    let mut shift_ppm_se = vec![0.0_f64; n_spins];
-    let mut coupling_hz_se = vec![0.0_f64; n_coupl];
-    let mut fwhm_hz_se = None;
+    let (_, final_jtj, _) = compute_jacobian_and_jtj(&ctx, &best_run.best)?;
+    let (param_se, param_ident) = compute_identifiable_param_std_errors(&final_jtj, p, s_sq);
 
-    if let Some(cov_base) = invert_spd_or_ridge(&best_run.jtj, p) {
-        for (col, kind) in kinds.iter().enumerate() {
-            let var = (cov_base[col * p + col] * s_sq).max(0.0);
-            let se = var.sqrt();
-            match *kind {
-                ParamKind::Shift(i) => shift_ppm_se[i] = se,
-                ParamKind::Coupling(k) => coupling_hz_se[k] = se,
-                ParamKind::Fwhm => fwhm_hz_se = Some(se),
-                ParamKind::GaussianFraction => {}
+    let mut shift_ppm_se = vec![0.0_f64; n_spins];
+    let mut shift_ppm_identifiable = vec![false; n_spins];
+    let mut coupling_hz_se = vec![0.0_f64; n_coupl];
+    let mut coupling_hz_identifiable = vec![false; n_coupl];
+    let mut fwhm_hz_se = None;
+    let mut fwhm_identifiable = false;
+
+    for (col, kind) in kinds.iter().enumerate() {
+        let se = param_se[col];
+        let ident = param_ident[col];
+        match *kind {
+            ParamKind::Shift(i) => {
+                shift_ppm_se[i] = se;
+                shift_ppm_identifiable[i] = ident;
             }
+            ParamKind::CouplingGroup(g) => {
+                for &k in &coupling_groups[g] {
+                    coupling_hz_se[k] = se;
+                    coupling_hz_identifiable[k] = ident;
+                }
+            }
+            ParamKind::Fwhm => {
+                fwhm_identifiable = ident;
+                fwhm_hz_se = if ident { Some(se) } else { None };
+            }
+            ParamKind::GaussianFraction => {}
         }
     }
 
     let (coupling_sign_status, coupling_sign_delta_chi2, sign_convention_note) =
         assess_coupling_sign_identifiability(&ctx, &best_run.best, sse, sst, s_sq)?;
 
+    let final_converged = best_run.converged && (p == 0 || best_run.iterations > 0);
+    let final_stop_reason = if final_converged {
+        QmStopReason::Converged
+    } else if p > 0 && config.max_iters == 0 {
+        QmStopReason::MaxIterations
+    } else {
+        best_run.stop_reason
+    };
+
     Ok(QmFitResult {
+        fit_model: MultipletFitModel::Qm,
         fitted_system: best_run.best.system,
+        first_order_couplings: Vec::new(),
         lineshape: best_run.best.lineshape,
         transitions: best_run.best.transitions,
         fitted_trace: best_run.best.fitted_trace,
@@ -1628,12 +2118,17 @@ pub fn fit_qm_multiplet(
         normalized_rms,
         r_squared,
         iterations: best_run.iterations,
-        converged: best_run.converged,
+        total_iterations_all_hypotheses,
+        converged: final_converged,
+        stop_reason: final_stop_reason,
         sign_flips_tested,
         param_std_errors: QmParamStdErrors {
             shift_ppm_se,
             coupling_hz_se,
             fwhm_hz_se,
+            shift_ppm_identifiable,
+            coupling_hz_identifiable,
+            fwhm_identifiable,
         },
         coupling_sign_status,
         coupling_sign_delta_chi2,
@@ -1642,7 +2137,7 @@ pub fn fit_qm_multiplet(
 }
 
 /// Assess per-coupling sign identifiability by refitting under a sign-inverted orthant constraint
-/// for coupling `k` and comparing the resulting $\Delta\chi^2 = (\text{SSE}_{\text{flip}} - \text{SSE}_{\text{best}}) / s^2$.
+/// for coupling group `g` and comparing $\Delta\chi^2 = (\text{SSE}_{\text{flip}} - \text{SSE}_{\text{best}}) / s^2$.
 ///
 /// Global negation $J \to -J$ leaves every 1D spin-1/2 NMR lineshape invariant, so identifiable
 /// couplings are classified as [`CouplingSignStatus::GaugeRelative`] (with global sign stated
@@ -1677,27 +2172,23 @@ fn assess_coupling_sign_identifiability(
     let sse_floor = 1e-10 * sst.max(1e-12);
     let noise_var = s_sq.max(1e-18);
     let probe_iters = (base_ctx.config.max_iters / 2).clamp(20, 35);
-    let mut statuses = Vec::with_capacity(n_coupl);
-    let mut delta_chi2s = Vec::with_capacity(n_coupl);
+    let mut statuses = vec![CouplingSignStatus::Undetermined; n_coupl];
+    let mut delta_chi2s = vec![0.0_f64; n_coupl];
 
-    for k in 0..n_coupl {
-        let j_opt = best.system.couplings[k].j_hz;
+    for grp in base_ctx.coupling_groups {
+        let k0 = grp[0];
+        let j_opt = best.system.couplings[k0].j_hz;
         if j_opt.abs() < 1e-3 {
-            statuses.push(CouplingSignStatus::Undetermined);
-            delta_chi2s.push(0.0);
             continue;
         }
         let mut probe_sys = best.system.clone();
-        probe_sys.couplings[k].j_hz = -j_opt;
-
         let mut locks = vec![0i8; n_coupl];
-        locks[k] = if probe_sys.couplings[k].j_hz >= 0.0 {
-            1
-        } else {
-            -1
-        };
+        let flip_lock = if -j_opt >= 0.0 { 1 } else { -1 };
         for (idx, c) in best.system.couplings.iter().enumerate() {
-            if idx != k && c.j_hz.abs() >= 1e-3 {
+            if grp.contains(&idx) {
+                probe_sys.couplings[idx].j_hz = -c.j_hz;
+                locks[idx] = flip_lock;
+            } else if c.j_hz.abs() >= 1e-3 {
                 locks[idx] = if c.j_hz >= 0.0 { 1 } else { -1 };
             }
         }
@@ -1725,8 +2216,10 @@ fn assess_coupling_sign_identifiability(
         } else {
             CouplingSignStatus::Undetermined
         };
-        statuses.push(status);
-        delta_chi2s.push(dchi2);
+        for &k in grp {
+            statuses[k] = status;
+            delta_chi2s[k] = dchi2;
+        }
     }
 
     let pos_ref = statuses
@@ -1767,4 +2260,525 @@ fn assess_coupling_sign_identifiability(
     };
 
     Ok((statuses, delta_chi2s, note))
+}
+
+fn parse_first_order_coupling_groups(
+    multiplicity: &str,
+    initial_couplings_hz: &[f64],
+    j_bound_hz: f64,
+) -> Vec<usize> {
+    let m = multiplicity.trim().to_ascii_lowercase();
+    let tok = m.split_whitespace().next().unwrap_or(m.as_str());
+    match tok {
+        "s" | "br" | "brs" => Vec::new(),
+        "d" => vec![1],
+        "t" => vec![2],
+        "q" => vec![3],
+        "quint" | "p" | "pent" => vec![4],
+        "sext" => vec![5],
+        "sept" | "hept" => vec![6],
+        "dd" => vec![1, 1],
+        "dt" => vec![1, 2],
+        "td" => vec![2, 1],
+        "tt" => vec![2, 2],
+        "dq" => vec![1, 3],
+        "qd" => vec![3, 1],
+        "ddd" => vec![1, 1, 1],
+        "ddt" => vec![1, 1, 2],
+        "dtd" => vec![1, 2, 1],
+        "tdd" => vec![2, 1, 1],
+        _ => {
+            let n = initial_couplings_hz
+                .iter()
+                .filter(|j| j.is_finite() && j.abs() <= j_bound_hz && j.abs() > 0.0)
+                .count()
+                .min(4);
+            vec![1; n]
+        }
+    }
+}
+
+fn simulate_first_order_transitions(
+    center_ppm: f64,
+    field_mhz: f64,
+    counts: &[usize],
+    j_abs: &[f64],
+) -> Vec<QmTransition> {
+    let mut lines = vec![(center_ppm * field_mhz, 1.0_f64)];
+    for (&n_eq, &j_hz) in counts.iter().zip(j_abs.iter()) {
+        for _ in 0..n_eq {
+            let mut next = Vec::with_capacity(lines.len() * 2);
+            for &(freq_hz, amp) in &lines {
+                next.push((freq_hz - 0.5 * j_hz, 0.5 * amp));
+                next.push((freq_hz + 0.5 * j_hz, 0.5 * amp));
+            }
+            lines = next;
+        }
+    }
+    lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut coalesced: Vec<QmTransition> = Vec::with_capacity(lines.len());
+    for (freq_hz, amp) in lines {
+        if let Some(prev) = coalesced.last_mut() {
+            if (prev.freq_hz - freq_hz).abs() < 1e-3 {
+                let tot = prev.intensity + amp;
+                if tot > 0.0 {
+                    prev.freq_hz = (prev.freq_hz * prev.intensity + freq_hz * amp) / tot;
+                    prev.shift_ppm = prev.freq_hz / field_mhz;
+                }
+                prev.intensity = tot;
+                continue;
+            }
+        }
+        coalesced.push(QmTransition {
+            freq_hz,
+            shift_ppm: freq_hz / field_mhz,
+            intensity: amp,
+            lower_block: 0,
+            upper_block: 1,
+        });
+    }
+    coalesced
+}
+
+/// Fit an explicit first-order Pascal-tree multiplet (`|J|` magnitudes only, zero fabricated spins)
+/// against an observed 1D NMR window when no active molecular spin topology is available.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_first_order_multiplet(
+    ppm_grid: &[f64],
+    observed: &[f64],
+    field_mhz: f64,
+    label: impl Into<String>,
+    center_ppm: f64,
+    multiplicity: &str,
+    initial_couplings_hz: &[f64],
+    initial_lineshape: &QmLineshapeConfig,
+    config: &QmFitConfig,
+) -> Result<QmFitResult, MultipletError> {
+    let label = label.into();
+    if !field_mhz.is_finite() || field_mhz <= 0.0 {
+        return Err(MultipletError::InvalidParameter(format!(
+            "field_mhz must be finite and > 0, got {field_mhz}"
+        )));
+    }
+    if !center_ppm.is_finite() {
+        return Err(MultipletError::InvalidParameter(
+            "center_ppm must be finite".to_string(),
+        ));
+    }
+    initial_lineshape.validate()?;
+    if ppm_grid.len() != observed.len() || ppm_grid.len() < 5 {
+        return Err(MultipletError::EmptyOrInvalidSpectrum(format!(
+            "ppm_grid ({}) and observed ({}) must have identical length >= 5",
+            ppm_grid.len(),
+            observed.len()
+        )));
+    }
+    if ppm_grid.iter().any(|x| !x.is_finite()) || observed.iter().any(|y| !y.is_finite()) {
+        return Err(MultipletError::EmptyOrInvalidSpectrum(
+            "ppm_grid and observed must contain only finite values".to_string(),
+        ));
+    }
+    if !config.j_bound_hz.is_finite() || config.j_bound_hz <= 0.0 {
+        return Err(MultipletError::InvalidParameter(format!(
+            "j_bound_hz must be finite and > 0, got {}",
+            config.j_bound_hz
+        )));
+    }
+
+    let ppm_min = ppm_grid.iter().copied().fold(f64::INFINITY, f64::min);
+    let ppm_max = ppm_grid.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let half_span = 0.5 * (ppm_max - ppm_min);
+    if half_span <= 1e-12 {
+        return Err(MultipletError::EmptyOrInvalidSpectrum(
+            "ppm_grid must span a non-zero width".to_string(),
+        ));
+    }
+    let ppm_mid = 0.5 * (ppm_min + ppm_max);
+    let (shift_min, shift_max) = config
+        .shift_bounds_ppm
+        .unwrap_or((ppm_min - 0.5, ppm_max + 0.5));
+    if !shift_min.is_finite() || !shift_max.is_finite() || shift_min >= shift_max {
+        return Err(MultipletError::InvalidParameter(format!(
+            "invalid shift_bounds_ppm ({shift_min}, {shift_max})"
+        )));
+    }
+    let j_bound = config.j_bound_hz.abs();
+
+    let counts = parse_first_order_coupling_groups(multiplicity, initial_couplings_hz, j_bound);
+    let k = counts.len();
+    let mut cur_center = center_ppm.clamp(shift_min, shift_max);
+    let mut cur_j: Vec<f64> = (0..k)
+        .map(|idx| {
+            initial_couplings_hz
+                .get(idx)
+                .copied()
+                .unwrap_or(7.0)
+                .abs()
+                .clamp(0.0, j_bound)
+        })
+        .collect();
+    let mut cur_fwhm = initial_lineshape.fwhm_hz.clamp(0.05, 50.0);
+    let mut cur_gauss = initial_lineshape.gaussian_fraction.clamp(0.0, 1.0);
+
+    #[derive(Clone, Copy)]
+    enum FoKind {
+        Shift,
+        J(usize),
+        Fwhm,
+        Gauss,
+    }
+    let mut kinds = Vec::new();
+    if config.fit_shifts {
+        kinds.push(FoKind::Shift);
+    }
+    if config.fit_couplings {
+        for idx in 0..k {
+            kinds.push(FoKind::J(idx));
+        }
+    }
+    if config.fit_fwhm {
+        kinds.push(FoKind::Fwhm);
+    }
+    if config.fit_gaussian_fraction {
+        kinds.push(FoKind::Gauss);
+    }
+
+    let eval_fo = |c_ppm: f64, j_vec: &[f64], fwhm: f64, gauss: f64| {
+        let tr = simulate_first_order_transitions(c_ppm, field_mhz, &counts, j_vec);
+        let basis = evaluate_unit_basis(ppm_grid, &tr, field_mhz, fwhm, gauss);
+        let (scale, baseline_offset, baseline_slope, fitted_trace, residual_trace) =
+            project_linear_scale_baseline(
+                ppm_grid,
+                observed,
+                &basis,
+                config.fit_baseline,
+                ppm_mid,
+                half_span,
+            );
+        let cost = 0.5 * residual_trace.iter().map(|r| r * r).sum::<f64>();
+        (
+            tr,
+            fitted_trace,
+            residual_trace,
+            cost,
+            QmLineshapeConfig {
+                fwhm_hz: fwhm,
+                gaussian_fraction: gauss,
+                scale,
+                baseline_offset,
+                baseline_slope,
+            },
+        )
+    };
+
+    let m = observed.len();
+    let p = kinds.len();
+    let mut cur = eval_fo(cur_center, &cur_j, cur_fwhm, cur_gauss);
+    let mut iterations = 0usize;
+    let mut converged = p == 0;
+    let mut lambda = config.lambda_init.max(1e-6);
+
+    let extract_fo = |c_ppm: f64, j_vec: &[f64], fwhm: f64, gauss: f64| -> Vec<f64> {
+        kinds
+            .iter()
+            .map(|kd| match *kd {
+                FoKind::Shift => c_ppm,
+                FoKind::J(idx) => j_vec[idx],
+                FoKind::Fwhm => fwhm,
+                FoKind::Gauss => gauss,
+            })
+            .collect()
+    };
+    let apply_fo = |base_c: f64,
+                    base_j: &[f64],
+                    base_w: f64,
+                    base_g: f64,
+                    th: &[f64]|
+     -> (f64, Vec<f64>, f64, f64) {
+        let mut c = base_c;
+        let mut jv = base_j.to_vec();
+        let mut w = base_w;
+        let mut g = base_g;
+        for (kd, &v) in kinds.iter().zip(th.iter()) {
+            match *kd {
+                FoKind::Shift => c = v.clamp(shift_min, shift_max),
+                FoKind::J(idx) => jv[idx] = v.clamp(0.0, j_bound),
+                FoKind::Fwhm => w = v.clamp(0.05, 50.0),
+                FoKind::Gauss => g = v.clamp(0.0, 1.0),
+            }
+        }
+        (c, jv, w, g)
+    };
+    let fo_jac = |c_ppm: f64,
+                  j_vec: &[f64],
+                  fwhm: f64,
+                  gauss: f64,
+                  cur_res: &[f64]|
+     -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let th = extract_fo(c_ppm, j_vec, fwhm, gauss);
+        let mut jac = vec![0.0_f64; p * m];
+        for (col, kd) in kinds.iter().enumerate() {
+            let eps = match *kd {
+                FoKind::Shift => (1.0 / field_mhz).clamp(1e-6, 1e-4),
+                FoKind::J(_) => 1e-3,
+                FoKind::Fwhm => (fwhm * 1e-3).clamp(1e-4, 2e-2),
+                FoKind::Gauss => 1e-3,
+            };
+            let mut th_p = th.clone();
+            let mut th_m = th.clone();
+            th_p[col] += eps;
+            th_m[col] -= eps;
+            let span = match *kd {
+                FoKind::Shift => {
+                    th_p[col].clamp(shift_min, shift_max) - th_m[col].clamp(shift_min, shift_max)
+                }
+                FoKind::J(_) => th_p[col].clamp(0.0, j_bound) - th_m[col].clamp(0.0, j_bound),
+                FoKind::Fwhm => th_p[col].clamp(0.05, 50.0) - th_m[col].clamp(0.05, 50.0),
+                FoKind::Gauss => th_p[col].clamp(0.0, 1.0) - th_m[col].clamp(0.0, 1.0),
+            };
+            if span.abs() <= 1e-12 {
+                continue;
+            }
+            let (cp, jp, wp, gp) = apply_fo(c_ppm, j_vec, fwhm, gauss, &th_p);
+            let rp = eval_fo(cp, &jp, wp, gp).2;
+            let (cm, jm, wm, gm) = apply_fo(c_ppm, j_vec, fwhm, gauss, &th_m);
+            let rm = eval_fo(cm, &jm, wm, gm).2;
+            let inv_2h = 1.0 / span;
+            let dst = &mut jac[col * m..(col + 1) * m];
+            for (d, (&r_p, &r_m)) in dst.iter_mut().zip(rp.iter().zip(rm.iter())) {
+                *d = (r_p - r_m) * inv_2h;
+            }
+        }
+        let mut jtj = vec![0.0_f64; p * p];
+        let mut neg_jtr = vec![0.0_f64; p];
+        for c1 in 0..p {
+            let col1 = &jac[c1 * m..(c1 + 1) * m];
+            let g: f64 = col1.iter().zip(cur_res.iter()).map(|(&c, &r)| c * r).sum();
+            neg_jtr[c1] = -g;
+            for c2 in c1..p {
+                let col2 = &jac[c2 * m..(c2 + 1) * m];
+                let dot: f64 = col1.iter().zip(col2.iter()).map(|(&a, &b)| a * b).sum();
+                jtj[c1 * p + c2] = dot;
+                jtj[c2 * p + c1] = dot;
+            }
+        }
+        (th, jtj, neg_jtr)
+    };
+
+    let mut stop_reason = if p == 0 {
+        QmStopReason::Converged
+    } else {
+        QmStopReason::MaxIterations
+    };
+    if p > 0 {
+        for iter in 0..config.max_iters {
+            iterations = iter + 1;
+            let (th, jtj, neg_jtr) = fo_jac(cur_center, &cur_j, cur_fwhm, cur_gauss, &cur.2);
+            let grad_max = neg_jtr.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            let mut accepted = false;
+            let mut best_cost_drop = 0.0_f64;
+            let mut best_step_norm = 0.0_f64;
+            let mut first_step_norm: Option<f64> = None;
+            for _sub in 0..16 {
+                let mut damped = jtj.clone();
+                for i in 0..p {
+                    let diag_i = damped[i * p + i].max(1e-6);
+                    damped[i * p + i] += lambda * (diag_i + 1e-3);
+                }
+                let Some(mut step) = solve_linear_system(&damped, &neg_jtr, p) else {
+                    lambda = (lambda * 8.0).clamp(1e-6, 1e10);
+                    continue;
+                };
+                let mut max_ratio = 1.0_f64;
+                for (i, kd) in kinds.iter().enumerate() {
+                    let cap = match *kd {
+                        FoKind::Shift => 15.0 / field_mhz,
+                        FoKind::J(_) => 4.0,
+                        FoKind::Fwhm => 2.5,
+                        FoKind::Gauss => 0.25,
+                    };
+                    if cap > 0.0 {
+                        max_ratio = max_ratio.max(step[i].abs() / cap);
+                    }
+                }
+                if max_ratio > 1.0 {
+                    let inv = 1.0 / max_ratio;
+                    for s in &mut step {
+                        *s *= inv;
+                    }
+                }
+                if first_step_norm.is_none() {
+                    let sn = step
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| match kinds[i] {
+                            FoKind::Shift => s.abs() * field_mhz,
+                            _ => s.abs(),
+                        })
+                        .fold(0.0_f64, f64::max);
+                    first_step_norm = Some(sn);
+                }
+                let mut tr_th = th.clone();
+                for i in 0..p {
+                    tr_th[i] += step[i];
+                }
+                let (tc, tj, tw, tg) = apply_fo(cur_center, &cur_j, cur_fwhm, cur_gauss, &tr_th);
+                let cand = eval_fo(tc, &tj, tw, tg);
+                if cand.3 < cur.3 {
+                    best_cost_drop = (cur.3 - cand.3) / cur.3.max(1e-18);
+                    best_step_norm = step
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| match kinds[i] {
+                            FoKind::Shift => s.abs() * field_mhz,
+                            _ => s.abs(),
+                        })
+                        .fold(0.0_f64, f64::max);
+                    cur_center = tc;
+                    cur_j = tj;
+                    cur_fwhm = tw;
+                    cur_gauss = tg;
+                    cur = cand;
+                    lambda = (lambda * 0.35).max(1e-4);
+                    accepted = true;
+                    break;
+                } else {
+                    lambda = (lambda * 8.0).clamp(1e-4, 1e10);
+                }
+            }
+            if accepted {
+                if best_cost_drop <= config.tol_cost || best_step_norm <= config.tol_step {
+                    if cur.4.scale <= 2e-9 && cur.3 > 1e-12 {
+                        converged = false;
+                        stop_reason = QmStopReason::Stalled;
+                    } else {
+                        converged = true;
+                        stop_reason = QmStopReason::Converged;
+                    }
+                    break;
+                }
+            } else if cur.3 <= 1e-18
+                || (cur.4.scale > 2e-9
+                    && (grad_max <= 1e-12
+                        || first_step_norm.is_some_and(|sn| sn <= config.tol_step)))
+            {
+                converged = true;
+                stop_reason = QmStopReason::Converged;
+                break;
+            } else {
+                converged = false;
+                stop_reason = QmStopReason::Stalled;
+                break;
+            }
+        }
+    }
+
+    let sse = 2.0 * cur.3;
+    let y_mean = observed.iter().sum::<f64>() / (m as f64);
+    let sst: f64 = observed.iter().map(|y| (y - y_mean) * (y - y_mean)).sum();
+    let y_range = {
+        let ymin = observed.iter().copied().fold(f64::INFINITY, f64::min);
+        let ymax = observed.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (ymax - ymin).max(1e-12)
+    };
+    let rms_residual = (sse / (m as f64)).sqrt();
+    let normalized_rms = rms_residual / y_range;
+    let r_squared = if sst > 1e-18 {
+        (1.0 - sse / sst).clamp(-1.0, 1.0)
+    } else {
+        1.0
+    };
+    let n_lin = if config.fit_baseline { 3 } else { 1 };
+    let dof = m.saturating_sub(p + n_lin).max(1) as f64;
+    let s_sq = sse / dof;
+    let (_, final_jtj, _) = fo_jac(cur_center, &cur_j, cur_fwhm, cur_gauss, &cur.2);
+    let (param_se, param_ident) = compute_identifiable_param_std_errors(&final_jtj, p, s_sq);
+
+    let mut shift_ppm_se = vec![0.0_f64; 1];
+    let mut shift_ppm_identifiable = vec![false; 1];
+    let mut coupling_hz_se = vec![0.0_f64; k];
+    let mut coupling_hz_identifiable = vec![false; k];
+    let mut fwhm_hz_se = None;
+    let mut fwhm_identifiable = false;
+    for (col, kd) in kinds.iter().enumerate() {
+        match *kd {
+            FoKind::Shift => {
+                shift_ppm_se[0] = param_se[col];
+                shift_ppm_identifiable[0] = param_ident[col];
+            }
+            FoKind::J(idx) => {
+                coupling_hz_se[idx] = param_se[col];
+                coupling_hz_identifiable[idx] = param_ident[col];
+            }
+            FoKind::Fwhm => {
+                fwhm_identifiable = param_ident[col];
+                fwhm_hz_se = if param_ident[col] {
+                    Some(param_se[col])
+                } else {
+                    None
+                };
+            }
+            FoKind::Gauss => {}
+        }
+    }
+
+    let first_order_couplings: Vec<FirstOrderCouplingResult> = (0..k)
+        .map(|idx| FirstOrderCouplingResult {
+            label: if counts[idx] > 1 {
+                format!("|J{}| (x{})", idx + 1, counts[idx])
+            } else {
+                format!("|J{}|", idx + 1)
+            },
+            n_equivalent: counts[idx],
+            j_hz: cur_j[idx].abs(),
+            j_se_hz: coupling_hz_se[idx],
+            identifiable: coupling_hz_identifiable[idx],
+        })
+        .collect();
+
+    let final_fo_converged = converged && (p == 0 || iterations > 0);
+    let final_fo_stop_reason = if final_fo_converged {
+        QmStopReason::Converged
+    } else if p > 0 && config.max_iters == 0 {
+        QmStopReason::MaxIterations
+    } else {
+        stop_reason
+    };
+
+    Ok(QmFitResult {
+        fit_model: MultipletFitModel::FirstOrder,
+        fitted_system: QmSpinSystem {
+            spins: vec![QmSpin::new(label, cur_center)],
+            couplings: Vec::new(),
+            field_mhz,
+        },
+        first_order_couplings,
+        lineshape: cur.4,
+        transitions: cur.0,
+        fitted_trace: cur.1,
+        residual_trace: cur.2,
+        rms_residual,
+        normalized_rms,
+        r_squared,
+        iterations,
+        total_iterations_all_hypotheses: iterations,
+        converged: final_fo_converged,
+        stop_reason: final_fo_stop_reason,
+        sign_flips_tested: 0,
+        param_std_errors: QmParamStdErrors {
+            shift_ppm_se,
+            coupling_hz_se,
+            fwhm_hz_se,
+            shift_ppm_identifiable,
+            coupling_hz_identifiable,
+            fwhm_identifiable,
+        },
+        coupling_sign_status: vec![CouplingSignStatus::Undetermined; k],
+        coupling_sign_delta_chi2: vec![0.0; k],
+        sign_convention_note: if k == 0 {
+            "first-order singlet (no structure)".to_string()
+        } else {
+            "first-order multiplet fit (no active structure): only |J| measurable".to_string()
+        },
+    })
 }

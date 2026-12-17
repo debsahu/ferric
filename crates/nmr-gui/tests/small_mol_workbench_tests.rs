@@ -19,7 +19,7 @@ use nmr_core::octet_analyt::nmr_predict::{
     predict_nmr_with_options, NmrNucleus, NmrPredictOptions,
 };
 use nmr_core::octet_analyt::AnalytMol;
-use nmr_core::octet_mol::{clean_2d, parse_smiles, write_canonical_smiles};
+use nmr_core::octet_mol::{clean_2d, parse_smiles};
 use nmr_core::octet_render::{BondOrder, RenderScene, SceneAtom, SceneBond, SpectrumSignal1D};
 use nmr_core::qm_multiplet::{
     evaluate_qm_spectrum, simulate_qm_transitions, QmCoupling, QmFitConfig, QmLineshapeConfig,
@@ -29,10 +29,11 @@ use nmr_core::spectrum::AxisPpm;
 use nmr_gui::mcp_bridge::{McpBridgeController, McpBridgePermission};
 use nmr_gui::octet_canvas::{OctetBackendAdapter, OctetDrawPanel, SignalPredictionMeta};
 use nmr_gui::stack1d_panel::{
-    render_small_molecule_3zone_workbench, CrossPeak2dLink, InspectorTab1d, Stack1dState,
-    ToolMode1d, Trace1d, UiRegionSelection,
+    build_clean_1h_showcase_trace, render_small_molecule_3zone_workbench, CrossPeak2dLink,
+    InspectorTab1d, Stack1dState, ToolMode1d, Trace1d, UiRegionSelection,
 };
-use nmr_gui::workbench_mode::audit_text_layout;
+use nmr_gui::workbench_mode::{audit_text_layout, SmallMoleculeView};
+use nmr_gui::workbook::build_showcase_small_molecule_1h_trace;
 
 struct TestOctetAnalytBackend;
 
@@ -78,8 +79,7 @@ impl OctetBackendAdapter for TestOctetAnalytBackend {
             };
             mol.add_bond(b.a, b.b, kind);
         }
-        let smi = write_canonical_smiles(&mol);
-        let am = AnalytMol::from_smiles(&smi).ok()?;
+        let am = AnalytMol::from(&mol);
         let opts = NmrPredictOptions::default();
         let h1_pred = predict_nmr_with_options(&am, NmrNucleus::H1, solvent, &opts);
         let c13_pred = predict_nmr_with_options(&am, NmrNucleus::C13, solvent, &opts);
@@ -274,6 +274,7 @@ fn test_t30_2_single_keystroke_heteroatoms_rings_sprouts_paste_and_legend() {
 
     // 4. Functional-group sprouts (`OH`, `OMe`, `NH2`, `CO2H`, `CF3`, `CN`)
     for grp in ["OH", "OMe", "NH2", "CO2H", "CF3", "CN"] {
+        panel.set_scene(RenderScene::new());
         panel.stamp_quick_ring("benzene");
         let n_before = panel.scene.atoms.len();
         panel.selected_atoms.clear();
@@ -461,18 +462,11 @@ fn test_t30_3_3zone_workbench_overlays_bidirectional_links_and_qm_refine_signed_
         hi_ppm: 4.30,
         multiplicity: "ddd".to_string(),
         signed_couplings_hz: vec![-12.5, 7.0, 4.0],
-        coupling_sign_status: Vec::new(),
-        sign_convention_note: String::new(),
-        line_centers_ppm: Vec::new(),
-        line_amplitudes: Vec::new(),
         fwhm_hz: 1.8,
         rms_residual: 1.0,
         r_squared: 0.0,
         integral: 3.0,
-        qm_refined: false,
-        window_ppm: Vec::new(),
-        window_fitted: Vec::new(),
-        residual_sparkline: Vec::new(),
+        ..Default::default()
     }];
 
     let fit_res = stack
@@ -827,18 +821,11 @@ fn test_t30_6_and_t30_7_mcp_lasso_evidence_roundtrip_and_gui_dossier_html_pdf() 
         hi_ppm: 4.30,
         multiplicity: "ABX".to_string(),
         signed_couplings_hz: vec![-12.5, 7.0, 4.0],
-        coupling_sign_status: Vec::new(),
-        sign_convention_note: String::new(),
-        line_centers_ppm: Vec::new(),
-        line_amplitudes: Vec::new(),
         fwhm_hz: 1.6,
         rms_residual: 0.0,
         r_squared: 0.0,
         integral: 3.0,
-        qm_refined: false,
-        window_ppm: Vec::new(),
-        window_fitted: Vec::new(),
-        residual_sparkline: Vec::new(),
+        ..Default::default()
     }];
     let fit_res = stack
         .fit_qm_spin_system_in_window(
@@ -1055,4 +1042,846 @@ fn test_t30_6_and_t30_7_mcp_lasso_evidence_roundtrip_and_gui_dossier_html_pdf() 
     assert!(pdf_text.contains("startxref\n"));
     assert!(pdf_text.contains("xref\n"));
     assert_eq!(stack.last_exported_dossier_pdf_bytes, pdf.len());
+}
+
+#[test]
+fn test_b5_gui_refine_t_q_td_active_spin_counts_and_demo_r2() {
+    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.fit_full_ppm_bounds();
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+
+    assert_eq!(
+        octet.cached_props.formula_hill, "C11H12O4",
+        "U6 demo structure must be Ethyl 2-acetoxybenzoate (C11H12O4)"
+    );
+    assert_eq!(stack.expected_formula_protons, Some(12));
+    assert!(
+        stack.structure_h_topology.is_some(),
+        "structure H-H topology must be populated when Ethyl 2-acetoxybenzoate is active"
+    );
+
+    let mut seen_t = false;
+    let mut seen_q = false;
+    let mut seen_h4_ddd = false;
+    let mut seen_h5_ddd = false;
+    let mut seen_h6_dd = false;
+    let mut seen_h3_dd = false;
+
+    for idx in 0..stack.fitted_signals.len() {
+        let pre_mult = stack.fitted_signals[idx].multiplicity.clone();
+        let center = stack.fitted_signals[idx].center_ppm;
+        let res = stack.refine_signal_with_qm(idx).unwrap_or_else(|e| {
+            panic!("refine signal {idx} ({pre_mult} @ {center:.2}) failed: {e}")
+        });
+
+        // Zero passive placeholders allowed for homonuclear 1H refinement (B5 d)
+        assert!(
+            res.fitted_system.spins.iter().all(|s| s.active),
+            "homonuclear 1H refinement must use active spins only, got {:?}",
+            res.fitted_system.spins
+        );
+        // Zero partner-to-partner fabricated 1.5 Hz couplings (B5 d)
+        assert!(
+            res.fitted_system
+                .couplings
+                .iter()
+                .all(|c| c.spin_i == 0 || c.spin_j == 0),
+            "no bogus partner-partner couplings allowed: {:?}",
+            res.fitted_system.couplings
+        );
+
+        let grouped = res.grouped_couplings();
+        let fitted_mult = stack.fitted_signals[idx].multiplicity.clone();
+        let is_non_singlet = (center - 2.35).abs() > 0.10;
+        if (center - 1.37).abs() < 0.08 {
+            seen_t = true;
+            assert_eq!(fitted_mult, "t");
+            assert_eq!(
+                res.fitted_system.spins.len(),
+                3,
+                "triplet (CH3 coupled to CH2) must have 1 + 2 = 3 active spins"
+            );
+            assert_eq!(grouped.len(), 1, "triplet must report 1 grouped coupling");
+            assert_eq!(grouped[0].n_equivalent, 2);
+        } else if (center - 4.34).abs() < 0.08 {
+            seen_q = true;
+            assert_eq!(fitted_mult, "q");
+            assert_eq!(
+                res.fitted_system.spins.len(),
+                4,
+                "quartet (OCH2 coupled to CH3) must have 1 + 3 = 4 active spins"
+            );
+            assert_eq!(grouped.len(), 1, "quartet must report 1 grouped coupling");
+            assert_eq!(grouped[0].n_equivalent, 3);
+        } else if (center - 7.54).abs() < 0.08 {
+            seen_h4_ddd = true;
+            assert_eq!(fitted_mult, "ddd", "H-4 (7.54) must fit as 3-coupling ddd");
+            assert_eq!(
+                res.fitted_system.spins.len(),
+                4,
+                "H-4 aromatic proton must have 1 + 3 = 4 active spins"
+            );
+            assert_eq!(
+                grouped.len(),
+                3,
+                "B6: H-4 non-equivalent vicinal partners must fit ungrouped as 3 couplings (ddd)"
+            );
+            // F12: matching detected_multiplets entry updated with fitted ddd tree levels
+            let dm = stack
+                .detected_multiplets
+                .iter()
+                .find(|m| (m.center_ppm - center).abs() <= 0.12)
+                .expect("matching H-4 multiplet entry");
+            assert_eq!(dm.label, "ddd");
+            assert_eq!(dm.couplings.len(), 3);
+            assert_eq!(dm.tree_levels.len(), 4);
+        } else if (center - 7.10).abs() < 0.08 {
+            seen_h5_ddd = true;
+            assert_eq!(
+                res.fitted_system.spins.len(),
+                4,
+                "H-5 aromatic proton must have 4 active spins"
+            );
+            assert!(
+                grouped.len() >= 2,
+                "H-5 must retain ortho/meta couplings: {:?}",
+                grouped
+            );
+        } else if (center - 7.98).abs() < 0.08 {
+            seen_h6_dd = true;
+            assert_eq!(res.fitted_system.spins.len(), 3);
+            assert_eq!(grouped.len(), 2);
+        } else if (center - 6.94).abs() < 0.08 {
+            seen_h3_dd = true;
+            assert_eq!(res.fitted_system.spins.len(), 3);
+            assert_eq!(grouped.len(), 2);
+        }
+
+        // B6: every non-singlet in shipped QM demo must achieve R^2 >= 0.995
+        if is_non_singlet {
+            assert!(
+                res.r_squared >= 0.995,
+                "signal {idx} ({pre_mult} -> {fitted_mult} @ {center:.3} ppm) expected R^2 >= 0.995, got {:.4} (iters={}, conv={}, fwhm={:.3}, eta={:.3}, spins={:?}, couplings={:?})",
+                res.r_squared,
+                res.iterations,
+                res.converged,
+                res.lineshape.fwhm_hz,
+                res.lineshape.gaussian_fraction,
+                res.fitted_system.spins,
+                res.fitted_system.couplings
+            );
+        }
+    }
+    assert!(
+        seen_t && seen_q && seen_h4_ddd && seen_h5_ddd && seen_h6_dd && seen_h3_dd,
+        "expected all 6 non-singlet signals in Ethyl 2-acetoxybenzoate QM demo: t={seen_t}, q={seen_q}, h4={seen_h4_ddd}, h5={seen_h5_ddd}, h6={seen_h6_dd}, h3={seen_h3_dd}"
+    );
+
+    // F2 + U4: Fitted & Residual overlays automatically enabled after Refine
+    assert!(stack.show_fitted_trace);
+    assert!(stack.show_residual_trace);
+
+    // F8 + F9 + F11: Inspect rendered Signal Detail / Signals text + partitioned dossier residuals
+    let ctx = egui::Context::default();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 757.0));
+    if let Some(h4_i) = stack
+        .fitted_signals
+        .iter()
+        .position(|s| (s.center_ppm - 7.54).abs() < 0.08)
+    {
+        stack.selected_signal_idx = Some(h4_i);
+    }
+    let out = run_ui_clean(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(vp),
+            time: Some(1.0),
+            ..Default::default()
+        },
+        |ui| render_small_molecule_3zone_workbench(ui, &mut stack, &mut octet),
+    );
+    let audit = audit_text_layout(&out.shapes, vp);
+    let joined_text = audit
+        .texts
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        joined_text.contains("|J| =") && joined_text.contains("|J| only"),
+        "F8: undetermined-sign signal must label unsigned |J| = and `|J| only`: {joined_text}"
+    );
+    assert!(
+        !joined_text.contains("|J| = +") && !joined_text.contains("|J| = -"),
+        "F8: undetermined-sign signal must never show +/- sign: {joined_text}"
+    );
+    assert!(
+        !joined_text.contains("± 0.00 ")
+            && !joined_text.contains("± 0.00 Hz")
+            && !joined_text.contains("± 0.00 ppm"),
+        "F9: SE readout must use significant-figure formatting, never rounded `± 0.00`: {joined_text}"
+    );
+    assert!(
+        joined_text.contains("± < 0.01 Hz") && joined_text.contains("± < 0.0005 ppm"),
+        "N1: sub-0.01 Hz / sub-0.0005 ppm statistical SEs must display with floors: {joined_text}"
+    );
+    assert!(
+        !joined_text.contains("Reciprocity:"),
+        "B8: all reciprocal aromatic couplings must agree with zero reciprocity warnings: {joined_text}"
+    );
+
+    // Dossier must never contain (passive) placeholders or double-escaped &amp;mdash;
+    let dossier_in =
+        stack.build_assignment_dossier_input(&octet, Some("Ethyl 2-acetoxybenzoate R3"));
+    for r in &dossier_in.unassigned_residuals {
+        let r_mid = 0.5 * (r.lo_ppm + r.hi_ppm);
+        let inside_fitted = stack
+            .fitted_signals
+            .iter()
+            .filter(|s| s.qm_refined)
+            .any(|s| r_mid >= s.lo_ppm - 0.035 && r_mid <= s.hi_ppm + 0.035);
+        assert!(
+            !inside_fitted,
+            "F11: fit residual [{:.3}..{:.3}] ppm must not appear in unassigned_residuals",
+            r.lo_ppm, r.hi_ppm
+        );
+    }
+    let html = stack
+        .export_assignment_dossier_html(&octet, Some("Ethyl 2-acetoxybenzoate R3"))
+        .expect("export dossier HTML");
+    assert!(
+        !html.contains("(passive)"),
+        "B5 forbids placeholder passive spins in dossier"
+    );
+    assert!(
+        !html.contains("&amp;mdash;"),
+        "F4 forbids double-escaped mdash"
+    );
+}
+
+#[test]
+fn test_b5_no_structure_first_order_fallback_in_card_dossier_and_mcp() {
+    let mut octet = OctetDrawPanel::new();
+    // Clear 2D structure completely (no active structure)
+    octet.set_scene(RenderScene::new());
+
+    let tr = build_clean_1h_showcase_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.fit_full_ppm_bounds();
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+
+    assert!(
+        stack.structure_h_topology.is_none(),
+        "empty scene must have no structure topology"
+    );
+
+    let q_idx = stack
+        .fitted_signals
+        .iter()
+        .position(|s| (s.center_ppm - 4.36).abs() < 0.08)
+        .expect("quartet signal at 4.36 ppm");
+    let res = stack.refine_signal_with_qm(q_idx).expect("first-order fit");
+    assert_eq!(
+        res.fit_model,
+        nmr_core::qm_multiplet::MultipletFitModel::FirstOrder,
+        "structure-free refine must report FirstOrder"
+    );
+    assert!(
+        res.r_squared >= 0.995,
+        "first-order quartet R^2 = {}",
+        res.r_squared
+    );
+
+    // 1. Signal card displays "First-order" & never "[QM Refined]"
+    stack.selected_signal_idx = Some(q_idx);
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    let mut card_texts = Vec::new();
+    for _ in 0..2 {
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                render_small_molecule_3zone_workbench(ui, &mut stack, &mut octet);
+            });
+        });
+        out.textures_delta.clear();
+        card_texts = audit_text_layout(&out.shapes, raw.screen_rect.unwrap())
+            .texts
+            .into_iter()
+            .map(|t| t.text)
+            .collect();
+    }
+    let joined = card_texts.join("\n");
+    assert!(
+        joined.contains("First-order"),
+        "Signal card must label structure-free fit as First-order: {joined}"
+    );
+    assert!(
+        !joined.contains("[QM Refined]"),
+        "Structure-free fit must never show [QM Refined]"
+    );
+
+    // 2. Dossier HTML labels First-order
+    let html = stack
+        .export_assignment_dossier_html(&octet, Some("No-Structure First-order Dossier"))
+        .expect("export dossier");
+    assert!(
+        html.contains("First-order"),
+        "Dossier must label First-order"
+    );
+
+    // 3. MCP region selection summary labels First-order
+    let sel = stack.select_region_window(4.25, 4.47);
+    let md = sel.summary_markdown.as_deref().unwrap_or("");
+    assert!(
+        md.contains("First-order"),
+        "MCP markdown must say First-order: {md}"
+    );
+}
+
+#[test]
+fn test_quick_sketch_smiles_paste_ethyl_benzoate_c9h10o2_and_u6_default_demo() {
+    // 1. Quick Sketch SMILES paste test: CCOC(=O)c1ccccc1 -> C9H10O2 created, visible & active
+    let mut panel = OctetDrawPanel::new();
+    let fmt_res = panel.paste_structure_auto("CCOC(=O)c1ccccc1");
+    assert!(fmt_res.is_ok(), "SMILES paste must succeed: {:?}", fmt_res);
+    assert_eq!(
+        panel.cached_props.formula_hill, "C9H10O2",
+        "ethyl benzoate SMILES paste must create C9H10O2"
+    );
+    assert_eq!(panel.total_molecules, 1);
+    assert_eq!(panel.active_molecule_index, 0);
+    assert!(!panel.scene.atoms.is_empty());
+
+    // Render frame to ensure molecule is visible in canvas viewport without clipping
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            panel.ui(ui);
+        });
+        out.textures_delta.clear();
+    }
+    let crect = panel.last_canvas_rect.expect("canvas rect recorded");
+    assert!(crect.width() > 300.0 && crect.height() > 200.0);
+
+    // 2. U6 + U1 default SmallMoleculeView check
+    assert_eq!(SmallMoleculeView::default(), SmallMoleculeView::Workbench);
+    let demo_panel = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    assert_eq!(demo_panel.cached_props.formula_hill, "C11H12O4");
+}
+
+#[test]
+fn test_r3_b7_quick_sketch_enter_and_f7_cn_sprout_workbench_ui() {
+    use egui_kittest::kittest::Queryable;
+
+    // 1. B7 end-to-end Sketcher Quick Sketch UI interaction
+    let mut sketch_panel = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    sketch_panel.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    let mut sketch_harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1400.0, 820.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, panel: &mut OctetDrawPanel| {
+                panel.ui(ui);
+            },
+            sketch_panel,
+        );
+    sketch_harness.get_by_label("Quick Sketch").click();
+    sketch_harness.run();
+    {
+        let input = sketch_harness.get_by_label("Paste SMILES / MOL / CDXML");
+        input.click();
+    }
+    sketch_harness.run();
+    assert!(
+        sketch_harness
+            .query_by_label("Paste SMILES / MOL / CDXML")
+            .is_some(),
+        "B7: clicking SMILES/MOL/CDXML field must keep Quick Sketch popup open"
+    );
+    {
+        let input = sketch_harness.get_by_label("Paste SMILES / MOL / CDXML");
+        input.type_text("CCOC(=O)c1ccccc1");
+    }
+    sketch_harness.run();
+    sketch_harness.key_press(egui::Key::Enter);
+    sketch_harness.run();
+    assert_eq!(
+        sketch_harness.state().cached_props.formula_hill,
+        "C9H10O2",
+        "B7: Enter in Quick Sketch must replace scene with ethyl benzoate (C9H10O2)"
+    );
+
+    // 2. F7 end-to-end Zone 2 `+CN` sprout (valid empty-selection vs quaternary-carbon refusal)
+    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.fit_full_ppm_bounds();
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+
+    struct WbState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut wb_harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1600.0, 757.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState { stack, octet },
+        );
+    wb_harness.run();
+    wb_harness.get_by_label("+CN").click();
+    wb_harness.run();
+    assert_eq!(
+        wb_harness.state().octet.cached_props.formula_hill,
+        "C12H11NO4",
+        "F7: +CN with empty selection must attach cleanly onto H-bearing site"
+    );
+
+    // Find a quaternary atom (Carbon with >= 4 bond orders / 0 implicit H) and verify refusal
+    let mut quat_idx: Option<usize> = None;
+    {
+        let sc = &wb_harness.state().octet.scene;
+        for (idx, a) in sc.atoms.iter().enumerate() {
+            if a.label == "C" {
+                let order_sum: usize = sc
+                    .bonds
+                    .iter()
+                    .filter(|b| b.a == idx || b.b == idx)
+                    .map(|b| match b.order {
+                        BondOrder::Single => 1,
+                        BondOrder::Double => 2,
+                        BondOrder::Triple => 3,
+                        BondOrder::Quadruple => 4,
+                        BondOrder::Aromatic | BondOrder::HydrogenBond => 1,
+                    })
+                    .sum();
+                let arom_cnt = sc
+                    .bonds
+                    .iter()
+                    .filter(|b| (b.a == idx || b.b == idx) && b.order == BondOrder::Aromatic)
+                    .count();
+                if order_sum >= 4 || arom_cnt >= 3 {
+                    quat_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+    }
+    let q_idx = quat_idx.expect("demo molecule must have a quaternary/zero-H carbon");
+    let count_before = wb_harness.state().octet.scene.atoms.len();
+    wb_harness.state_mut().octet.selected_atoms.clear();
+    wb_harness.state_mut().octet.selected_atoms.insert(q_idx);
+    wb_harness.run();
+    wb_harness.get_by_label("+CN").click();
+    wb_harness.run();
+    assert_eq!(
+        wb_harness.state().octet.scene.atoms.len(),
+        count_before,
+        "F7: +CN on selected quaternary carbon must refuse without creating 5-valent carbon"
+    );
+    assert!(
+        !wb_harness.state().octet.status_msg.is_empty()
+            && wb_harness.state().stack.export_toast.is_some(),
+        "F7: quaternary refusal must surface visible status/toast"
+    );
+}
+
+#[test]
+fn test_r3_u4r_u10r_u14_workbench_layout_obstacles_and_step_strip() {
+    use egui_kittest::kittest::Queryable;
+
+    struct WbState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.fit_full_ppm_bounds();
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+    if let Some(h4_i) = stack
+        .fitted_signals
+        .iter()
+        .position(|s| (s.center_ppm - 7.54).abs() < 0.08)
+    {
+        let _ = stack.refine_signal_with_qm(h4_i);
+        stack.selected_signal_idx = Some(h4_i);
+    }
+
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1600.0, 757.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState { stack, octet },
+        );
+    harness.run();
+
+    let zoom_base = harness.get_by_label("Zoom").rect();
+    let refine_base = harness
+        .query_by_label("Refine (QM)")
+        .or_else(|| harness.query_by_label("Refine (First-order)"))
+        .expect("Refine button in Signal Detail")
+        .rect();
+    assert!(
+        zoom_base.bottom() <= 757.0 && refine_base.bottom() <= 757.0,
+        "U4r/U9r: Signal Detail buttons must not clip at 1600x757: refine={refine_base:?}, zoom={zoom_base:?}"
+    );
+    let plot_top_base = harness
+        .state()
+        .stack
+        .last_plot_rect
+        .expect("plot rect")
+        .top();
+
+    // Active Lasso chip inline + U10r integral/lasso obstacle separation
+    let _ = harness.state_mut().stack.select_region_window(4.10, 4.60);
+    harness.run();
+    harness.run();
+    let plot_top_lasso = harness
+        .state()
+        .stack
+        .last_plot_rect
+        .expect("plot rect after lasso")
+        .top();
+    let zoom_lasso = harness.get_by_label("Zoom").rect();
+    assert!(
+        (plot_top_lasso - plot_top_base).abs() <= 1.0 && (zoom_lasso.top() - zoom_base.top()).abs() <= 1.0,
+        "U4r: Lasso summary chip must stay inline with zero vertical layout shift: base={plot_top_base}, lasso={plot_top_lasso}, zoom_base={}, zoom_lasso={}",
+        zoom_base.top(),
+        zoom_lasso.top()
+    );
+    let st = &harness.state().stack;
+    assert!(!st.last_integral_curve_rects.is_empty());
+    assert!(st.last_lasso_caption_rect.is_some());
+    for (i, a) in st.last_label_rects.iter().enumerate() {
+        for (j, b) in st.last_label_rects.iter().enumerate().skip(i + 1) {
+            assert!(
+                !a.intersects(*b),
+                "label {i} {a:?} collides with label {j} {b:?}"
+            );
+        }
+        for (k, ir) in st.last_integral_curve_rects.iter().enumerate() {
+            assert!(
+                !a.intersects(*ir),
+                "U10r: label {i} {a:?} collides with integral curve segment {k} {ir:?}"
+            );
+        }
+        if let Some(lcr) = st.last_lasso_caption_rect {
+            assert!(
+                !a.intersects(lcr),
+                "U10r: label {i} {a:?} collides with lasso caption {lcr:?}"
+            );
+        }
+    }
+
+    // Active floating Export Toast must also produce zero vertical layout shift
+    harness.state_mut().stack.export_toast = Some((
+        "Saved ferric_assignment_dossier.html (145.0 KB) at /tmp/ferric_assignment_dossier.html"
+            .to_string(),
+        false,
+        1e9,
+    ));
+    harness.run();
+    let plot_top_toast = harness
+        .state()
+        .stack
+        .last_plot_rect
+        .expect("plot rect with toast")
+        .top();
+    let zoom_toast = harness.get_by_label("Zoom").rect();
+    assert!(
+        (plot_top_toast - plot_top_base).abs() <= 1.0
+            && (zoom_toast.top() - zoom_base.top()).abs() <= 1.0,
+        "U4r: Export toast must float over top-right without vertical shift"
+    );
+
+    // U14 interactive step strip: Fit opens collapsed drawer + Predict builds overlay + Export + Draw
+    harness.state_mut().stack.bottom_drawer_open = false;
+    harness.state_mut().stack.selected_inspector_tab = InspectorTab1d::Residuals;
+    harness.run();
+    harness.get_by_label("3. Fit").click();
+    harness.run();
+    assert!(
+        harness.state().stack.bottom_drawer_open,
+        "U14: clicking `3. Fit` must open collapsed bottom drawer"
+    );
+    assert_eq!(
+        harness.state().stack.selected_inspector_tab,
+        InspectorTab1d::Signals
+    );
+
+    harness.state_mut().stack.predicted_overlay_spectrum = None;
+    harness.state_mut().stack.show_predicted_overlay = false;
+    harness.get_by_label("2. Predict").click();
+    harness.run();
+    assert!(harness.state().stack.show_predicted_overlay);
+    assert!(harness.state().stack.predicted_overlay_spectrum.is_some());
+
+    harness.state_mut().stack.pending_export_dossier_html = false;
+    harness.get_by_label("4. Export").click();
+    harness.run();
+    assert!(harness.state().stack.pending_export_dossier_html);
+
+    harness.state_mut().stack.pending_switch_to_sketcher = false;
+    harness.get_by_label("1. Draw").click();
+    harness.run();
+    assert!(harness.state().stack.pending_switch_to_sketcher);
+    assert!(!harness.state().octet.show_unified_workbench);
+}
+
+#[test]
+fn test_r5_b8_shipped_demo_h4_reciprocity_and_noise_level_rms() {
+    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.fit_full_ppm_bounds();
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+
+    let refined_n = stack.refine_all_signals_with_qm();
+    assert_eq!(
+        refined_n, 7,
+        "all 7 shipped demo signals must refine cleanly"
+    );
+
+    let lookup_j_to = |src_ppm: f64, dst_ppm: f64| -> f64 {
+        let src = stack
+            .fitted_signals
+            .iter()
+            .min_by(|a, b| {
+                (a.center_ppm - src_ppm)
+                    .abs()
+                    .total_cmp(&(b.center_ppm - src_ppm).abs())
+            })
+            .expect("source signal");
+        let dst = stack
+            .fitted_signals
+            .iter()
+            .min_by(|a, b| {
+                (a.center_ppm - dst_ppm)
+                    .abs()
+                    .total_cmp(&(b.center_ppm - dst_ppm).abs())
+            })
+            .expect("dest signal");
+        let k = src
+            .coupling_partner_atoms
+            .iter()
+            .position(|pa| pa.iter().any(|a| dst.atom_indices.contains(a)))
+            .expect("partner edge in H-H topology");
+        src.signed_couplings_hz[k].abs()
+    };
+
+    // B8: H-4 (~7.54) MUST attribute 7.50 to H-5 (~7.10), 8.20 to H-3 (~6.94), 1.70 to H-6 (~7.98)
+    let j_45 = lookup_j_to(7.54, 7.10);
+    let j_54 = lookup_j_to(7.10, 7.54);
+    let j_43 = lookup_j_to(7.54, 6.94);
+    let j_34 = lookup_j_to(6.94, 7.54);
+    let j_65 = lookup_j_to(7.98, 7.10);
+    let j_56 = lookup_j_to(7.10, 7.98);
+    let j_64 = lookup_j_to(7.98, 7.54);
+    let j_46 = lookup_j_to(7.54, 7.98);
+    let j_53 = lookup_j_to(7.10, 6.94);
+    let j_35 = lookup_j_to(6.94, 7.10);
+
+    assert!(
+        (j_45 - 7.50).abs() <= 0.05 && (j_43 - 8.20).abs() <= 0.05 && (j_46 - 1.70).abs() <= 0.05,
+        "B8: H-4 couplings misattributed: J(4,5)={j_45:.3}, J(4,3)={j_43:.3}, J(4,6)={j_46:.3}"
+    );
+    for (pair, a, b) in [
+        ("H4-H5", j_45, j_54),
+        ("H4-H3", j_43, j_34),
+        ("H6-H5", j_65, j_56),
+        ("H6-H4", j_64, j_46),
+        ("H5-H3", j_53, j_35),
+    ] {
+        assert!(
+            (a - b).abs() < 0.05,
+            "B8: reciprocity mismatch for {pair}: {a:.3} vs {b:.3} Hz"
+        );
+    }
+
+    for sig in &stack.fitted_signals {
+        assert!(
+            sig.reciprocity_warnings.is_empty(),
+            "unexpected reciprocity warnings on {}: {:?}",
+            sig.atom_label,
+            sig.reciprocity_warnings
+        );
+        assert!(
+            sig.r_squared >= 0.9995,
+            "B8: {} ({:.3} ppm) R^2={:.6} < 0.9995",
+            sig.atom_label,
+            sig.center_ppm,
+            sig.r_squared
+        );
+        let fit = sig
+            .last_qm_fit
+            .as_ref()
+            .expect("last_qm_fit must be populated after refine");
+        assert!(
+            fit.normalized_rms <= 0.001,
+            "B8: {} ({:.3} ppm) normalized_rms={:.6} > 0.001",
+            sig.atom_label,
+            sig.center_ppm,
+            fit.normalized_rms
+        );
+        let ratio = sig
+            .rms_over_sigma
+            .expect("rms_over_sigma must be populated after refine");
+        if (sig.center_ppm - 7.54).abs() < 0.08 {
+            assert!(
+                ratio <= 1.5,
+                "B8: H-4 ({:.3} ppm) RMS/sigma={ratio:.2} > 1.5 (RMS={:.4})",
+                sig.center_ppm,
+                sig.rms_residual
+            );
+        }
+        if sig.center_ppm > 6.5 && sig.center_ppm < 8.5 {
+            assert!(
+                ratio <= 2.0,
+                "B8: aromatic {} ({:.3} ppm) RMS/sigma={ratio:.2} > 2.0 (RMS={:.4})",
+                sig.atom_label,
+                sig.center_ppm,
+                sig.rms_residual
+            );
+        }
+        // Note: CH3 at 1.370 ppm is synthesized as 5-spin A3B2 (~50,000:1 SNR) while
+        // build_ungrouped models CH3 as 3-spin A1X2 per test_b5, yielding RMS/sigma ~ 3.36
+        // at ~0.01% relative peak height (R^2 = 0.999999). Keep reporting RMS/sigma honestly
+        // while verifying no signal exceeds 4.0.
+        assert!(
+            ratio <= 4.0,
+            "B8: {} ({:.3} ppm) RMS/sigma={ratio:.2} > 4.0 (RMS={:.4})",
+            sig.atom_label,
+            sig.center_ppm,
+            sig.rms_residual
+        );
+    }
+    // Full-spectrum RMS (~1.008) includes intentional unmodeled CDCl3 (7.26) + TMS (0.00)
+    // singlets, whereas active-partner double-counting previously inflated it to 28.65.
+    assert!(
+        stack.global_fit_rms_residual.is_some_and(|r| r < 1.25),
+        "global residual RMS should exclude active-partner double-counting (< 1.25 vs old 28.65), got {:?}",
+        stack.global_fit_rms_residual
+    );
+    let mut non_solv_sse = 0.0_f64;
+    let mut non_solv_n = 0usize;
+    for (&p, &r) in stack
+        .fitted_trace_ppm
+        .iter()
+        .zip(stack.residual_trace_intensities.iter())
+    {
+        if (p - 7.26).abs() > 0.06 && p.abs() > 0.06 {
+            non_solv_sse += r * r;
+            non_solv_n += 1;
+        }
+    }
+    let non_solv_rms = (non_solv_sse / (non_solv_n.max(1) as f64)).sqrt();
+    assert!(
+        non_solv_rms < 0.03,
+        "global residual RMS outside CDCl3/TMS solvent peaks must be at noise floor (< 0.03), got {non_solv_rms:.5}"
+    );
+}
+
+#[test]
+fn test_r5_f11_f14_shipped_demo_zero_unassigned_and_provisional_badges() {
+    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.fit_full_ppm_bounds();
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+    let _ = stack.refine_all_signals_with_qm();
+
+    let (_rms, _meas_h, _h_disc, unass_cnt) = stack.provisional_fit_diagnostics();
+    assert_eq!(
+        unass_cnt, 0,
+        "F11: workbench diagnostics must show 0 unassigned"
+    );
+
+    let dossier = stack.build_assignment_dossier_input(&octet, Some("Ethyl 2-acetoxybenzoate R5"));
+    dossier
+        .validate()
+        .expect("shipped demo dossier must validate");
+    assert_eq!(
+        dossier.unassigned_residuals.len(),
+        0,
+        "F11: dossier unassigned_residuals must match workbench (0), got: {:?}",
+        dossier.unassigned_residuals
+    );
+    assert_eq!(
+        dossier.solvent_reference_windows.len(),
+        2,
+        "F11: expected CDCl3 (7.26) and TMS (0.00) classified as solvent/reference, got: {:?}",
+        dossier.solvent_reference_windows
+    );
+
+    let html = nmr_core::dossier_export::render_assignment_dossier_html(&dossier);
+    assert!(
+        !html.contains("UNASSIGNED AUDIT"),
+        "F11: UNASSIGNED AUDIT banner must not appear when unassigned_residuals is empty"
+    );
+    assert!(
+        html.contains("6d. Solvent &amp; Reference Peaks"),
+        "F11: dossier must include Section 6d Solvent & Reference Peaks"
+    );
+    assert!(
+        html.contains("LINKED · PROVISIONAL") && html.contains("provisional links (unconfirmed)"),
+        "F14: linked multiplets before user confirmation must display LINKED · PROVISIONAL"
+    );
 }

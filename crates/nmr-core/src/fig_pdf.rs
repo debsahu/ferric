@@ -28,6 +28,7 @@ use crate::octet_render::{
     compile_scene_primitives, text_advance_pt, DocumentStyle, JournalStyle, PageSetup, PathCmd,
     RenderScene, RgbaColor, VectorPrimitive,
 };
+use crate::qm_multiplet::{format_se_display_hz, format_se_display_ppm, CouplingSignStatus};
 use crate::spectrum::Spectrum2D;
 
 /// Default landscape US-Letter page geometry (`11 x 8.5 in`, `38 pt` margin) for multi-panel figures.
@@ -3682,13 +3683,39 @@ fn draw_dossier_page1_header(
         );
     }
     if ctx.validation_errors.is_empty() {
-        draw_pill(
-            canvas,
-            &mut pill_x,
-            "GRAPH VALIDATED",
-            RgbaColor::rgb(0xD1, 0xFA, 0xE5),
-            RgbaColor::rgb(0x06, 0x5F, 0x46),
-        );
+        let has_assignments =
+            !input.evidence.observations.is_empty() || !input.evidence.links.is_empty();
+        let n_provisional = ctx
+            .multiplets
+            .iter()
+            .filter(|m| m.badge == DossierAssignmentBadge::Provisional)
+            .count();
+        if has_assignments {
+            draw_pill(
+                canvas,
+                &mut pill_x,
+                "GRAPH VALIDATED",
+                RgbaColor::rgb(0xD1, 0xFA, 0xE5),
+                RgbaColor::rgb(0x06, 0x5F, 0x46),
+            );
+        } else if n_provisional > 0 {
+            let link_noun = if n_provisional == 1 { "link" } else { "links" };
+            draw_pill(
+                canvas,
+                &mut pill_x,
+                &format!("Graph valid - {n_provisional} provisional {link_noun} (unconfirmed)"),
+                RgbaColor::rgb(0xE0, 0xF2, 0xFE),
+                RgbaColor::rgb(0x03, 0x69, 0xA1),
+            );
+        } else {
+            draw_pill(
+                canvas,
+                &mut pill_x,
+                "Graph valid - 0 assignments",
+                RgbaColor::rgb(0xE2, 0xE8, 0xF0),
+                RgbaColor::rgb(0x33, 0x41, 0x55),
+            );
+        }
     } else {
         draw_pill(
             canvas,
@@ -3881,6 +3908,7 @@ fn draw_dossier_structure_card(
         (DossierAssignmentBadge::Collective, "Collect."),
         (DossierAssignmentBadge::Ambiguous, "Ambig."),
         (DossierAssignmentBadge::SwapSet, "Swap"),
+        (DossierAssignmentBadge::Provisional, "Prov."),
     ];
     let mut lx = x + 10.0;
     let ly = y + h - 10.0;
@@ -4683,9 +4711,13 @@ fn draw_single_multiplet_inset(
         .enumerate()
         .map(|(k, c)| {
             if let Some(st) = m.data.fit.coupling_sign_status.get(k) {
-                format!("{:+.2}[{}]", c.j_hz, st.short_label())
+                if *st == CouplingSignStatus::Undetermined {
+                    format!("|J|={:.2}[{}]", c.j_hz.abs(), st.short_label())
+                } else {
+                    format!("{:+.2}[{}]", c.j_hz, st.short_label())
+                }
             } else {
-                format!("{:+.2}", c.j_hz)
+                format!("|J|={:.2}", c.j_hz.abs())
             }
         })
         .collect();
@@ -4875,9 +4907,9 @@ fn draw_dossier_tables_and_warnings(
 ) {
     let cw = tb.content_w();
 
-    // 1. Signed-J QM Multiplet Fits
+    // 1. Multiplet Fits (QM & First-Order)
     tb.section_title(
-        "1. Signed-J Quantum-Mechanical Multiplet Fits",
+        "1. Multiplet Fits (QM & First-Order)",
         RgbaColor::rgb(0x02, 0x84, 0xC7),
     );
     if ctx.multiplets.is_empty() {
@@ -4885,7 +4917,7 @@ fn draw_dossier_tables_and_warnings(
         tb.canvas.draw_text(
             tb.margin + 8.0,
             tb.cursor_y + 10.0,
-            "No QM multiplet fits supplied.",
+            "No multiplet fits supplied.",
             7.8,
             false,
             true,
@@ -4894,69 +4926,100 @@ fn draw_dossier_tables_and_warnings(
         tb.cursor_y += 18.0;
     } else {
         let cols = [
-            ("Multiplet", cw * 0.16),
+            ("Multiplet", cw * 0.15),
             ("Window (ppm)", cw * 0.11),
-            ("Spins (ppm)", cw * 0.20),
-            ("Signed J Couplings (Hz)", cw * 0.24),
-            ("R² / RMS", cw * 0.12),
+            ("Spins (ppm)", cw * 0.19),
+            ("J Couplings (Hz)", cw * 0.23),
+            ("R² / RMS", cw * 0.15),
             ("Atoms", cw * 0.08),
             ("Status", cw * 0.09),
         ];
         tb.draw_table_header(&cols);
         for m in &ctx.multiplets {
+            let fit = &m.data.fit;
             let win_s = format!("{:.3}-{:.3}", m.data.lo_ppm, m.data.hi_ppm);
-            let spins_s = m
-                .data
-                .fit
+            let spins_s = fit
                 .fitted_system
                 .spins
                 .iter()
-                .map(|s| format!("{}:{:.3}", s.label, s.shift_ppm))
+                .enumerate()
+                .map(|(i, s)| {
+                    if !s.active || s.fixed_shift {
+                        format!("{}:{:.3}(fix)", s.label, s.shift_ppm)
+                    } else if let Some(se) = fit.param_std_errors.shift_se(i) {
+                        let se_fmt = format_se_display_ppm(se);
+                        if se_fmt == "n.i." {
+                            format!("{}:{:.3}(n.i.)", s.label, s.shift_ppm)
+                        } else {
+                            format!("{}:{:.3}+/-{se_fmt}", s.label, s.shift_ppm)
+                        }
+                    } else {
+                        format!("{}:{:.3}(n.i.)", s.label, s.shift_ppm)
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(" ");
-            let has_neg_j = m
-                .data
-                .fit
-                .fitted_system
-                .couplings
-                .iter()
-                .any(|c| c.j_hz < 0.0);
-            let j_list = if m.data.fit.fitted_system.couplings.is_empty() {
+            let grouped_c = fit.grouped_couplings();
+            let has_neg_j = grouped_c.iter().any(|gc| {
+                !gc.is_provisional
+                    && !gc.is_first_order
+                    && gc.sign_status != CouplingSignStatus::Undetermined
+                    && gc.j_hz < 0.0
+            });
+            let j_list = if grouped_c.is_empty() {
                 "-".to_string()
             } else {
-                m.data
-                    .fit
-                    .fitted_system
-                    .couplings
+                grouped_c
                     .iter()
                     .enumerate()
-                    .map(|(k, c)| {
-                        let se = m
-                            .data
-                            .fit
-                            .param_std_errors
-                            .coupling_hz_se
-                            .get(k)
-                            .copied()
-                            .unwrap_or(0.0);
-                        if let Some(st) = m.data.fit.coupling_sign_status.get(k) {
-                            format!("{:+.2}±{:.2} ({})", c.j_hz, se, st.short_label())
+                    .map(|(idx, gc)| {
+                        if gc.is_provisional {
+                            format!("|J{}|={:.2} (prov.)", idx + 1, gc.j_hz.abs())
                         } else {
-                            format!("{:+.2}±{:.2}", c.j_hz, se)
+                            let se_str = gc
+                                .se_hz
+                                .map(format_se_display_hz)
+                                .unwrap_or_else(|| "n.i.".to_string());
+                            if gc.is_first_order {
+                                format!(
+                                    "|J{}|=|J| = {:.2}+/-{se_str} [1st]",
+                                    idx + 1,
+                                    gc.j_hz.abs()
+                                )
+                            } else if gc.sign_status == CouplingSignStatus::Undetermined {
+                                format!(
+                                    "|J| = {:.2}+/-{se_str} ({})",
+                                    gc.j_hz.abs(),
+                                    gc.sign_status.short_label()
+                                )
+                            } else {
+                                format!(
+                                    "{:+.2}+/-{se_str} ({})",
+                                    gc.j_hz,
+                                    gc.sign_status.short_label()
+                                )
+                            }
                         }
                     })
                     .collect::<Vec<_>>()
                     .join(" ")
             };
-            let j_s = if m.data.fit.sign_convention_note.trim().is_empty() {
+            let mut j_s = if fit.sign_convention_note.trim().is_empty() {
                 j_list
             } else {
-                format!("{j_list}; {}", m.data.fit.sign_convention_note)
+                format!("{j_list}; {}", fit.sign_convention_note)
             };
-            let qual_s = format!(
-                "{:.4} / {:.1e}",
-                m.data.fit.r_squared, m.data.fit.rms_residual
-            );
+            if !m.data.reciprocity_warnings.is_empty() {
+                j_s.push_str(&format!(
+                    "; Reciprocity mismatch: {}",
+                    m.data.reciprocity_warnings.join("; ")
+                ));
+            }
+            let qual_s = if let Some(r) = m.data.rms_over_sigma {
+                format!("{:.3} {:.1e} ({r:.2}x)", fit.r_squared, fit.rms_residual)
+            } else {
+                format!("{:.4} / {:.1e}", fit.r_squared, fit.rms_residual)
+            };
             let atom_s = if m.atom_indices.is_empty() {
                 "-".to_string()
             } else {
@@ -5249,6 +5312,79 @@ fn draw_dossier_tables_and_warnings(
                 RgbaColor::rgb(0xB4, 0x53, 0x09),
             );
             tb.cursor_y += 15.0;
+        }
+    }
+
+    if !input.fit_residual_windows.is_empty() {
+        tb.cursor_y += 6.0;
+        tb.section_title(
+            "6. Fit-Residual Windows (Fit-Quality Diagnostics)",
+            RgbaColor::rgb(0x02, 0x84, 0xC7),
+        );
+        let cols = [
+            ("Window ID", cw * 0.14),
+            ("Experiment", cw * 0.16),
+            ("Range (ppm)", cw * 0.14),
+            ("RMS", cw * 0.10),
+            ("Max |Res|", cw * 0.10),
+            ("Class", cw * 0.14),
+            ("Notes", cw * 0.22),
+        ];
+        tb.draw_table_header(&cols);
+        for win in &input.fit_residual_windows {
+            let rng_s = format!("{:.3}-{:.3}", win.lo_ppm, win.hi_ppm);
+            let rms_s = format!("{:.2e}", win.rms_residual);
+            let max_s = format!("{:.2e}", win.max_abs_residual);
+            let cls_s = win.classification.as_deref().unwrap_or("fit_residual");
+            tb.draw_table_row(
+                &cols,
+                &[
+                    (&win.id, RgbaColor::rgb(0x02, 0x84, 0xC7), true),
+                    (&win.experiment_label, INK_PRIMARY, false),
+                    (&rng_s, INK_PRIMARY, false),
+                    (&rms_s, INK_MUTED, false),
+                    (&max_s, INK_PRIMARY, false),
+                    (cls_s, RgbaColor::rgb(0x02, 0x84, 0xC7), true),
+                    (&win.notes, INK_MUTED, false),
+                ],
+                Some(&cols),
+            );
+        }
+    }
+    if !input.solvent_reference_windows.is_empty() {
+        tb.cursor_y += 6.0;
+        tb.section_title(
+            "6b. Solvent & Reference Peaks",
+            RgbaColor::rgb(0x47, 0x55, 0x69),
+        );
+        let cols = [
+            ("Window ID", cw * 0.14),
+            ("Experiment", cw * 0.16),
+            ("Range (ppm)", cw * 0.14),
+            ("RMS", cw * 0.10),
+            ("Max |Res|", cw * 0.10),
+            ("Class", cw * 0.14),
+            ("Notes", cw * 0.22),
+        ];
+        tb.draw_table_header(&cols);
+        for win in &input.solvent_reference_windows {
+            let rng_s = format!("{:.3}-{:.3}", win.lo_ppm, win.hi_ppm);
+            let rms_s = format!("{:.2e}", win.rms_residual);
+            let max_s = format!("{:.2e}", win.max_abs_residual);
+            let cls_s = win.classification.as_deref().unwrap_or("solvent_reference");
+            tb.draw_table_row(
+                &cols,
+                &[
+                    (&win.id, INK_PRIMARY, true),
+                    (&win.experiment_label, INK_PRIMARY, false),
+                    (&rng_s, INK_PRIMARY, false),
+                    (&rms_s, INK_MUTED, false),
+                    (&max_s, INK_PRIMARY, false),
+                    (cls_s, INK_MUTED, true),
+                    (&win.notes, INK_MUTED, false),
+                ],
+                Some(&cols),
+            );
         }
     }
 }

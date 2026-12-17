@@ -419,16 +419,22 @@ pub fn render_dosy_panel(ui: &mut egui::Ui, state: &mut DosyPanelState) -> Vec<D
 
     // ---- Top Control Bar (<= 8 visible primary interactive controls) ----
     ui.horizontal_wrapped(|ui| {
-        ui.label(
-            egui::RichText::new("2D DOSY Diffusion Studio")
-                .size(15.0)
-                .strong(),
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new("2D DOSY Diffusion Studio")
+                    .size(15.0)
+                    .strong(),
+            )
+            .selectable(false),
         );
         ui.separator();
-        ui.label(
-            egui::RichText::new(&state.dataset_title)
-                .size(12.5)
-                .strong(),
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(&state.dataset_title)
+                    .size(12.5)
+                    .strong(),
+            )
+            .selectable(false),
         );
 
         if ui.button("Fit Stejskal-Tanner").clicked() {
@@ -465,7 +471,7 @@ pub fn render_dosy_panel(ui: &mut egui::Ui, state: &mut DosyPanelState) -> Vec<D
         }
 
         ui.separator();
-        ui.label(egui::RichText::new("Solvent:").size(12.5));
+        ui.add(egui::Label::new(egui::RichText::new("Solvent:").size(12.5)).selectable(false));
         egui::ComboBox::from_id_salt("dosy_solvent_combo")
             .selected_text(state.solvent.label())
             .show_ui(ui, |ui| {

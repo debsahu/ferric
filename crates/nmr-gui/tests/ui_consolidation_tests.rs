@@ -28,14 +28,20 @@ use nmr_gui::metabolomics_panel::MetabolomicsStudioPanel;
 use nmr_gui::mol3d_viewer::Mol3dViewerPanel;
 use nmr_gui::octet_canvas::{extract_active_molecule_subgraph, OctetDrawPanel};
 use nmr_gui::ss_ribbon_widget::{SsRibbonPanel, SsRibbonState, SsRibbonWorkspaceInput};
-use nmr_gui::stack1d_panel::{render_stack1d_panel, Stack1dState, Trace1d};
+use nmr_gui::stack1d_panel::{
+    build_clean_1h_showcase_trace, render_small_molecule_3zone_workbench, render_stack1d_panel,
+    Stack1dState, Trace1d,
+};
 use nmr_gui::strip_tiler::{StripSpectra3D, StripTilerContext, StripTilerPanel};
 use nmr_gui::workbench_mode::{
     apply_type_scale, audit_text_layout, draw_mode_switcher, draw_mode_switcher_with_rect,
     draw_sub_view_selector, primary_controls, SmallMoleculeView, WorkbenchMode,
     MAX_PRIMARY_CONTROLS_PER_MODE, MIN_CANVAS_AREA_FRACTION, MIN_FONT_PX,
 };
-use nmr_gui::workbook::{render_workbook_sidebar, ActiveWorkbookSelection, WorkbookState};
+use nmr_gui::workbook::{
+    build_showcase_small_molecule_1h_trace, render_workbook_sidebar, ActiveWorkbookSelection,
+    WorkbookState,
+};
 
 const SYNTH_UBQ_STR: &str = include_str!("../../../data/fixtures/synthetic_ubiquitin.str");
 const UBQ_1UBQ_PDB: &str = include_str!("../../../data/fixtures/ubiquitin_1ubq_xray.pdb");
@@ -386,10 +392,12 @@ fn test_primary_control_budget_le_12_and_canvas_area_ge_65_percent_at_1440x900()
         }
     }
 
-    // 4. Small molecule mode (Sketcher & DOSY) — counts `Sketcher | DOSY` pills honestly!
+    // 4. Small molecule mode (Workbench, 2D Sketcher & DOSY) — counts pills honestly!
     for view in SmallMoleculeView::ALL {
         let ctx = egui::Context::default();
         let mut switcher_r = egui::Rect::ZERO;
+        let mut wb_rect = egui::Rect::ZERO;
+        let mut wb_stack = Stack1dState::with_traces(vec![build_clean_1h_showcase_trace()]);
         let mut sv = view;
         let _ = run_two_passes(&ctx, 1440.0, 900.0, |ui| {
             egui::Panel::top("hdr_sm").show(ui, |ui| {
@@ -399,13 +407,20 @@ fn test_primary_control_budget_le_12_and_canvas_area_ge_65_percent_at_1440x900()
                         ui,
                         &mut sv,
                         &[
-                            (SmallMoleculeView::Sketcher, "Sketcher"),
+                            (SmallMoleculeView::Workbench, "Workbench"),
+                            (SmallMoleculeView::Sketcher, "2D Sketcher"),
                             (SmallMoleculeView::Dosy, "DOSY"),
                         ],
                     );
                 });
             });
             match sv {
+                SmallMoleculeView::Workbench => {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        wb_rect = ui.available_rect_before_wrap();
+                        render_small_molecule_3zone_workbench(ui, &mut wb_stack, &mut octet);
+                    });
+                }
                 SmallMoleculeView::Sketcher => {
                     octet.show(ui);
                 }
@@ -417,6 +432,7 @@ fn test_primary_control_budget_le_12_and_canvas_area_ge_65_percent_at_1440x900()
             }
         });
         let canvas_r = match view {
+            SmallMoleculeView::Workbench => wb_rect,
             SmallMoleculeView::Sketcher => octet.last_canvas_rect.expect("octet canvas rect"),
             SmallMoleculeView::Dosy => dosy.last_canvas_rect.expect("dosy canvas rect"),
         };
@@ -1228,4 +1244,129 @@ fn test_strip_dock_top_k_lists_competing_candidates_and_swaps_side_strip() {
         tiler.last_column_spin_systems[0], ranked.predecessors[1].spin_system_idx,
         "i-1 strip must now show the rank-2 competing candidate"
     );
+}
+
+#[test]
+fn test_r3_small_molecule_1600x757_drawer_fit_and_u10r_obstacle_separation() {
+    use nmr_gui::stack1d_panel::InspectorTab1d;
+
+    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.fit_full_ppm_bounds();
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+    assert_eq!(
+        stack.fitted_signals.len(),
+        7,
+        "QM showcase must yield 7 distinct 1H signals"
+    );
+    let _ = stack.select_region_window(4.10, 4.60);
+    // Refine all signals and install a predicted mirror trace to verify U10r obstacle separation
+    let _ = stack.refine_all_signals_with_qm();
+    stack.predicted_overlay_spectrum = Some(
+        nmr_gui::workbook::build_showcase_small_molecule_1h_trace()
+            .0
+            .raw_spec
+            .as_ref()
+            .unwrap()
+            .0
+            .clone(),
+    );
+    stack.predicted_overlay_label = "Predicted 1H".to_string();
+    stack.show_predicted_overlay = true;
+    stack.predicted_overlay_mirror = true;
+
+    let ctx = egui::Context::default();
+    for &(vp_w, vp_h) in &[(1600.0_f32, 757.0_f32), (1600.0_f32, 900.0_f32)] {
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(vp_w, vp_h));
+        for tab in [InspectorTab1d::Signals, InspectorTab1d::Peaks] {
+            stack.selected_inspector_tab = tab;
+            stack.bottom_drawer_open = true;
+            let out = run_two_passes(&ctx, vp_w, vp_h, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_small_molecule_3zone_workbench(ui, &mut stack, &mut octet);
+                });
+            });
+            let audit = audit_text_layout(&out.shapes, vp);
+            assert!(
+                audit.clipped.is_empty(),
+                "U7r/U9r: {vp_w}x{vp_h} tab {tab:?} clipped text: {:?}",
+                audit.clipped
+            );
+            assert!(
+                audit.overlapping.is_empty(),
+                "U7r/U9r: {vp_w}x{vp_h} tab {tab:?} overlapping text: {:?}",
+                audit.overlapping
+            );
+            assert!(
+                audit
+                    .texts
+                    .iter()
+                    .all(|t| t.min_font_px >= MIN_FONT_PX - 0.1),
+                "{vp_w}x{vp_h} tab {tab:?} violated MIN_FONT_PX ({MIN_FONT_PX})"
+            );
+            assert!(!stack.last_integral_curve_rects.is_empty());
+            assert!(!stack.last_spectrum_ink_rects.is_empty());
+            assert!(!stack.last_integral_label_rects.is_empty());
+            assert!(!stack.last_predicted_mirror_rects.is_empty());
+            assert!(stack.last_lasso_caption_rect.is_some());
+            assert_eq!(count_collisions(&stack.last_label_rects), 0);
+
+            for (i, lr) in stack.last_label_rects.iter().enumerate() {
+                let is_int = stack.last_integral_label_rects.contains(lr);
+                for (k, ir) in stack.last_integral_curve_rects.iter().enumerate() {
+                    assert!(
+                        !lr.intersects(*ir),
+                        "U10r ({vp_w}x{vp_h}): label {i} overlaps integral S-curve segment {k}"
+                    );
+                }
+                if !is_int {
+                    for (k, sr) in stack.last_spectrum_ink_rects.iter().enumerate() {
+                        assert!(
+                            !lr.intersects(*sr),
+                            "U10r ({vp_w}x{vp_h}): peak label {i} {lr:?} overlaps spectrum/stem ink {k} {sr:?}"
+                        );
+                    }
+                }
+                if let Some(lcr) = stack.last_lasso_caption_rect {
+                    assert!(
+                        !lr.intersects(lcr),
+                        "U10r ({vp_w}x{vp_h}): label {i} overlaps Lasso caption {lcr:?}"
+                    );
+                }
+            }
+            for (i, ilr) in stack.last_integral_label_rects.iter().enumerate() {
+                for (k, mr) in stack.last_predicted_mirror_rects.iter().enumerate() {
+                    assert!(
+                        !ilr.intersects(*mr),
+                        "U10r ({vp_w}x{vp_h}): integral label {i} {ilr:?} overlaps downward mirror trace {k} {mr:?}"
+                    );
+                }
+                for (k, sr) in stack.last_spectrum_ink_rects.iter().enumerate() {
+                    assert!(
+                        !ilr.intersects(*sr),
+                        "U10r ({vp_w}x{vp_h}): integral label {i} {ilr:?} overlaps spectrum/stem ink {k} {sr:?}"
+                    );
+                }
+            }
+            // U16: 2D structure bounding box must occupy >= 55% of Zone 2 card height
+            let card_r = stack
+                .last_structure_card_rect
+                .expect("Zone 2 structure card rect recorded");
+            let bbox_r = stack
+                .last_structure_bbox_rect
+                .expect("Zone 2 structure bbox rect recorded");
+            assert!(
+                bbox_r.height() >= 0.55 * card_r.height(),
+                "U16 ({vp_w}x{vp_h}): structure bbox height {:.1} < 55% of card height {:.1}",
+                bbox_r.height(),
+                card_r.height()
+            );
+        }
+    }
 }

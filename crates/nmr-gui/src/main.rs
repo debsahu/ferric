@@ -3170,8 +3170,9 @@ impl Default for NmrWorkbenchApp {
         #[cfg(target_arch = "wasm32")]
         let default_replicas = 16;
 
-        let mut octet_app = OctetDrawPanel::new();
+        let mut octet_app = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
         octet_app.set_backend_adapter(Box::new(CoreOctetBackendAdapter));
+        octet_app.show_unified_workbench = true;
 
         let ingest_panel = IngestPanelState {
             open: false,
@@ -3181,7 +3182,7 @@ impl Default for NmrWorkbenchApp {
         Self {
             workspace_mode: WorkspaceMode::ProteinNmr,
             workbench_mode: WorkbenchMode::Process,
-            small_molecule_view: SmallMoleculeView::Sketcher,
+            small_molecule_view: SmallMoleculeView::Workbench,
             dynamics_view: DynamicsView::Relaxation,
             structure_show_pae_view: false,
             developer_benchmark_mode: false,
@@ -3872,13 +3873,32 @@ impl NmrWorkbenchApp {
                 self.show_mol3d_viewport = false;
                 self.show_strips_dock = false;
                 match self.small_molecule_view {
+                    SmallMoleculeView::Workbench => {
+                        self.workspace_mode = WorkspaceMode::OctetChem;
+                        self.octet_app.show_unified_workbench = true;
+                        self.octet_app.show_right_drawer = false;
+                        self.stack1d_panel.small_mol_3zone_mode = true;
+                        self.stack1d_panel.show_predicted_overlay = true;
+                        if self.stack1d_panel.traces.is_empty()
+                            && !self.octet_app.cached_1h.is_empty()
+                        {
+                            self.refresh_live_sketch_1d_trace_if_active();
+                        }
+                        self.stack1d_panel
+                            .sync_from_octet_workbench(&self.octet_app, &[]);
+                        self.status_msg = "Small molecule mode — 3-zone QM workbench".to_string();
+                    }
                     SmallMoleculeView::Sketcher => {
                         self.workspace_mode = WorkspaceMode::OctetChem;
+                        self.octet_app.show_unified_workbench = false;
                         self.octet_app.show_right_drawer = false;
+                        self.stack1d_panel.small_mol_3zone_mode = false;
                         self.status_msg = "Small molecule mode — 2D chemical sketcher".to_string();
                     }
                     SmallMoleculeView::Dosy => {
                         self.workspace_mode = WorkspaceMode::Dosy;
+                        self.octet_app.show_unified_workbench = false;
+                        self.stack1d_panel.small_mol_3zone_mode = false;
                         self.status_msg = if self.dosy_panel.peaks.is_empty() {
                             "Small molecule mode — DOSY (empty workspace)".to_string()
                         } else {
@@ -4005,6 +4025,20 @@ impl NmrWorkbenchApp {
 
     fn undo_unified(&mut self) {
         self.drain_1d_undo_into_journal();
+        if (self.workbench_mode == WorkbenchMode::SmallMolecule
+            || self.workspace_mode == WorkspaceMode::OctetChem)
+            && self.octet_app.undo_len() > 0
+        {
+            let before = self.octet_app.undo_len();
+            self.octet_app.undo();
+            if self.octet_app.undo_len() < before {
+                self.stack1d_panel.last_synced_octet_revision = 0;
+                self.stack1d_panel
+                    .sync_from_octet_workbench(&self.octet_app, &[]);
+                self.status_msg = self.octet_app.status_msg.clone();
+                return;
+            }
+        }
         if let Some(mut entry) = self.undo_journal.pop_undo() {
             match entry.payload.clone() {
                 AppUndoPayload::McpCommand => {
@@ -4148,6 +4182,20 @@ impl NmrWorkbenchApp {
     }
 
     fn redo_unified(&mut self) {
+        if (self.workbench_mode == WorkbenchMode::SmallMolecule
+            || self.workspace_mode == WorkspaceMode::OctetChem)
+            && self.octet_app.redo_len() > 0
+        {
+            let before = self.octet_app.redo_len();
+            self.octet_app.redo();
+            if self.octet_app.redo_len() < before {
+                self.stack1d_panel.last_synced_octet_revision = 0;
+                self.stack1d_panel
+                    .sync_from_octet_workbench(&self.octet_app, &[]);
+                self.status_msg = self.octet_app.status_msg.clone();
+                return;
+            }
+        }
         if let Some(mut entry) = self.undo_journal.pop_redo() {
             match entry.payload.clone() {
                 AppUndoPayload::McpCommand => {
@@ -7112,7 +7160,8 @@ impl NmrWorkbenchApp {
                 self.mol3d_panel = suite.mol3d_panel;
                 self.loaded_pdb_text = Some(suite.pdb_text.to_string());
 
-                // Prepend clean small-molecule 1D 1H (Page 1) & 1D 13C (Page 2) for calm default launch
+                // Match active 2D Octet structure (`Ethyl 2-acetoxybenzoate`, C11H12O4, 12H) with the 1D 1H demo trace (`U6`)
+                self.octet_app.load_ethyl_2_acetoxybenzoate_demo();
                 let (tr_1h, rois_1h) = build_showcase_small_molecule_1h_trace();
                 let mut tr_13c = build_showcase_small_molecule_13c_trace();
                 tr_13c.visible = false;
@@ -7123,9 +7172,34 @@ impl NmrWorkbenchApp {
                 stack.target_total_protons = 12.0;
                 stack.fit_full_ppm_bounds();
                 stack.refresh_active_trace_peaks_and_multiplets();
+                stack.analyze_active_trace_multiplets();
+                let sum_raw_roi: f64 = stack
+                    .roi_regions
+                    .iter()
+                    .map(|roi| {
+                        let (lo_r, hi_r) = roi.ordered_bounds();
+                        let tr = &stack.traces[0];
+                        let n_s = 120usize;
+                        let step = (hi_r - lo_r) / (n_s as f64);
+                        (0..n_s)
+                            .map(|k| tr.sample_at_ppm(lo_r + (k as f64 + 0.5) * step).abs() * step)
+                            .sum::<f64>()
+                    })
+                    .sum();
+                if sum_raw_roi > 1e-12 {
+                    stack.integral_norm_scale = 12.0 / sum_raw_roi;
+                }
                 if !stack.detected_multiplet_integrals.is_empty() {
                     stack.normalize_multiplet_integral_to(0, 1.0);
                 }
+                if let Ok((pred_spec, pred_lbl)) = self
+                    .octet_app
+                    .predict_1d_from_current_scene_with_solvent(false, 600.13, Some("CDCl3"))
+                {
+                    stack.set_predicted_overlay(pred_spec, pred_lbl);
+                }
+                stack.show_predicted_overlay = true;
+                stack.sync_from_octet_workbench(&self.octet_app, &[]);
                 self.stack1d_panel = stack;
 
                 self.dosy_panel = suite.dosy_panel;
@@ -11430,6 +11504,7 @@ impl NmrWorkbenchApp {
                 .sync_from_octet_workbench(&self.octet_app, &links_2d);
         }
 
+        let now_s = ctx.input(|i| i.time);
         if want_html {
             match self
                 .stack1d_panel
@@ -11443,14 +11518,22 @@ impl NmrWorkbenchApp {
                         let out_p = Self::dossier_export_path(&self.export_prefix, "html");
                         match std::fs::write(&out_p, &html) {
                             Ok(()) => {
-                                self.status_msg = format!(
-                                    "Exported assignment dossier HTML ({:.1} KB) to {}",
+                                let fname = out_p
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| out_p.display().to_string());
+                                let msg = format!(
+                                    "Saved {fname} ({:.1} KB) at {}",
                                     (html.len() as f64) / 1024.0,
                                     out_p.display()
                                 );
+                                self.status_msg = msg.clone();
+                                self.stack1d_panel.export_toast = Some((msg, false, now_s + 4.0));
                             }
                             Err(e) => {
-                                self.status_msg = format!("Dossier HTML write error: {e}");
+                                let msg = format!("Dossier HTML write error: {e}");
+                                self.status_msg = msg.clone();
+                                self.stack1d_panel.export_toast = Some((msg, true, now_s + 4.0));
                             }
                         }
                     }
@@ -11462,19 +11545,25 @@ impl NmrWorkbenchApp {
                             html.as_bytes(),
                         ) {
                             Ok(()) => {
-                                self.status_msg = format!(
-                                    "Downloaded assignment dossier HTML ({:.1} KB)",
+                                let msg = format!(
+                                    "Exported ferric_assignment_dossier.html ({:.1} KB)",
                                     (html.len() as f64) / 1024.0
                                 );
+                                self.status_msg = msg.clone();
+                                self.stack1d_panel.export_toast = Some((msg, false, now_s + 4.0));
                             }
                             Err(e) => {
-                                self.status_msg = format!("Dossier HTML download error: {e}");
+                                let msg = format!("Dossier HTML download error: {e}");
+                                self.status_msg = msg.clone();
+                                self.stack1d_panel.export_toast = Some((msg, true, now_s + 4.0));
                             }
                         }
                     }
                 }
                 Err(e) => {
-                    self.status_msg = format!("Dossier HTML export failed: {e}");
+                    let msg = format!("Dossier HTML export failed: {e}");
+                    self.status_msg = msg.clone();
+                    self.stack1d_panel.export_toast = Some((msg, true, now_s + 4.0));
                 }
             }
         }
@@ -11491,14 +11580,22 @@ impl NmrWorkbenchApp {
                         let out_p = Self::dossier_export_path(&self.export_prefix, "pdf");
                         match std::fs::write(&out_p, &pdf_bytes) {
                             Ok(()) => {
-                                self.status_msg = format!(
-                                    "Exported assignment dossier PDF ({:.1} KB) to {}",
+                                let fname = out_p
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| out_p.display().to_string());
+                                let msg = format!(
+                                    "Saved {fname} ({:.1} KB) at {}",
                                     (pdf_bytes.len() as f64) / 1024.0,
                                     out_p.display()
                                 );
+                                self.status_msg = msg.clone();
+                                self.stack1d_panel.export_toast = Some((msg, false, now_s + 4.0));
                             }
                             Err(e) => {
-                                self.status_msg = format!("Dossier PDF write error: {e}");
+                                let msg = format!("Dossier PDF write error: {e}");
+                                self.status_msg = msg.clone();
+                                self.stack1d_panel.export_toast = Some((msg, true, now_s + 4.0));
                             }
                         }
                     }
@@ -11510,19 +11607,25 @@ impl NmrWorkbenchApp {
                             &pdf_bytes,
                         ) {
                             Ok(()) => {
-                                self.status_msg = format!(
-                                    "Downloaded assignment dossier PDF ({:.1} KB)",
+                                let msg = format!(
+                                    "Exported ferric_assignment_dossier.pdf ({:.1} KB)",
                                     (pdf_bytes.len() as f64) / 1024.0
                                 );
+                                self.status_msg = msg.clone();
+                                self.stack1d_panel.export_toast = Some((msg, false, now_s + 4.0));
                             }
                             Err(e) => {
-                                self.status_msg = format!("Dossier PDF download error: {e}");
+                                let msg = format!("Dossier PDF download error: {e}");
+                                self.status_msg = msg.clone();
+                                self.stack1d_panel.export_toast = Some((msg, true, now_s + 4.0));
                             }
                         }
                     }
                 }
                 Err(e) => {
-                    self.status_msg = format!("Dossier PDF export failed: {e}");
+                    let msg = format!("Dossier PDF export failed: {e}");
+                    self.status_msg = msg.clone();
+                    self.stack1d_panel.export_toast = Some((msg, true, now_s + 4.0));
                 }
             }
         }
@@ -12198,7 +12301,8 @@ impl NmrWorkbenchApp {
                         ui,
                         &mut self.small_molecule_view,
                         &[
-                            (SmallMoleculeView::Sketcher, "Sketcher"),
+                            (SmallMoleculeView::Workbench, "Workbench"),
+                            (SmallMoleculeView::Sketcher, "2D Sketcher"),
                             (SmallMoleculeView::Dosy, "DOSY"),
                         ],
                     ) {
@@ -20356,15 +20460,20 @@ impl NmrWorkbenchApp {
                     }
                 }
                 WorkbenchMode::SmallMolecule => match self.small_molecule_view {
-                    SmallMoleculeView::Sketcher => {
+                    SmallMoleculeView::Workbench | SmallMoleculeView::Sketcher => {
                         let sub_scene = self.octet_app.active_molecule_subgraph();
+                        let prefix = if self.small_molecule_view == SmallMoleculeView::Workbench {
+                            "Workbench"
+                        } else {
+                            "2D Sketcher"
+                        };
                         if let Some(props) = CoreOctetBackendAdapter.compute_properties(&sub_scene) {
                             format!(
-                                "Sketcher | {} ({:.2} g/mol)",
+                                "{prefix} | {} ({:.2} g/mol)",
                                 props.formula_hill, props.molecular_weight
                             )
                         } else {
-                            "Sketcher | empty canvas".to_string()
+                            format!("{prefix} | empty canvas")
                         }
                     }
                     SmallMoleculeView::Dosy => {
@@ -20451,15 +20560,24 @@ impl NmrWorkbenchApp {
             }
 
             ui.separator();
+            let (undo_len, redo_len) = if self.workbench_mode == WorkbenchMode::SmallMolecule
+                && matches!(
+                    self.small_molecule_view,
+                    SmallMoleculeView::Workbench | SmallMoleculeView::Sketcher
+                )
+            {
+                (
+                    self.undo_journal.undo_len() + self.octet_app.undo_len(),
+                    self.undo_journal.redo_len() + self.octet_app.redo_len(),
+                )
+            } else {
+                (self.undo_journal.undo_len(), self.undo_journal.redo_len())
+            };
             ui.label(
-                egui::RichText::new(format!(
-                    "Undo: {} | Redo: {}",
-                    self.undo_journal.undo_len(),
-                    self.undo_journal.redo_len(),
-                ))
-                .size(11.0)
-                .monospace()
-                .weak(),
+                egui::RichText::new(format!("Undo: {undo_len} | Redo: {redo_len}"))
+                    .size(11.0)
+                    .monospace()
+                    .weak(),
             );
 
             // Reserve space on the right for the shortcuts hint (and desktop-only MCP status pill)
@@ -21213,7 +21331,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
                 );
             }
             WorkbenchMode::SmallMolecule => match self.small_molecule_view {
-                SmallMoleculeView::Sketcher => {
+                SmallMoleculeView::Workbench | SmallMoleculeView::Sketcher => {
                     ui.label(egui::RichText::new("Molecules").size(12.5).strong());
                     ui.separator();
                     let (_, _, total_mols) =
@@ -21526,7 +21644,15 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
             self.octet_app.show_right_drawer = false;
         }
         let outer = ui.available_rect_before_wrap();
-        if self.octet_app.show_unified_workbench {
+        if self.small_molecule_view == SmallMoleculeView::Workbench
+            || self.octet_app.show_unified_workbench
+        {
+            self.octet_app.show_unified_workbench = true;
+            if ui.input(|i| {
+                !i.modifiers.command && !i.modifiers.ctrl && i.key_pressed(egui::Key::F1)
+            }) {
+                self.octet_app.show_hotkey_legend = !self.octet_app.show_hotkey_legend;
+            }
             let now_s = ui.input(|i| i.time);
             if self.octet_app.tick_debounced_prediction(now_s) {
                 self.stack1d_panel.last_synced_octet_revision = 0;
@@ -21534,12 +21660,28 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
             } else if self.stack1d_panel.traces.is_empty() && !self.octet_app.cached_1h.is_empty() {
                 self.refresh_live_sketch_1d_trace_if_active();
             }
-            self.octet_app.draw_hotkey_legend_window(ui.ctx());
-            let links_2d = self.collect_2d_cross_peak_links();
+            let anchor_rect = self.stack1d_panel.last_plot_rect.unwrap_or(outer);
+            self.octet_app
+                .draw_hotkey_legend_window_in_rect(ui.ctx(), anchor_rect);
+            let links_2d =
+                if self.octet_app.cached_1h.is_empty() || self.octet_app.cached_13c.is_empty() {
+                    self.collect_2d_cross_peak_links()
+                } else {
+                    Vec::new()
+                };
             if !links_2d.is_empty() {
                 self.stack1d_panel.cross_peaks_2d = links_2d;
             }
             render_small_molecule_3zone_workbench(ui, &mut self.stack1d_panel, &mut self.octet_app);
+            if self.stack1d_panel.pending_switch_to_sketcher
+                || !self.octet_app.show_unified_workbench
+            {
+                self.stack1d_panel.pending_switch_to_sketcher = false;
+                self.octet_app.show_unified_workbench = false;
+                self.small_molecule_view = SmallMoleculeView::Sketcher;
+                self.set_workbench_mode(WorkbenchMode::SmallMolecule);
+                ui.ctx().request_repaint();
+            }
             self.process_pending_small_mol_dossier_exports(ui.ctx());
             return (outer, None, None);
         }
@@ -25672,6 +25814,15 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                 WorkbenchMode::Dynamics,
                 None,
                 Some(DynamicsView::Exchange),
+                None,
+                false,
+                false,
+            ),
+            (
+                "SmallMol (Workbench)",
+                WorkbenchMode::SmallMolecule,
+                Some(SmallMoleculeView::Workbench),
+                None,
                 None,
                 false,
                 false,
@@ -31535,5 +31686,82 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         assert!(pdf_bytes.ends_with(b"%%EOF\n"));
         let _ = std::fs::remove_file(&html_path);
         let _ = std::fs::remove_file(&pdf_path);
+    }
+
+    #[test]
+    fn test_r3_u14_u15_app_workbench_1_draw_switch_and_unified_undo_redo_status_bar() {
+        use super::*;
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = make_headless_test_app();
+        app.load_builtin_demo_suite();
+        app.set_workbench_mode(WorkbenchMode::SmallMolecule);
+        assert_eq!(app.small_molecule_view, SmallMoleculeView::Workbench);
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1600.0, 820.0))
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, app: &mut NmrWorkbenchApp| {
+                    let mut shell = std::mem::take(&mut app.responsive_shell);
+                    let _ = render_responsive_workbench(ui, 250, &mut shell, app);
+                    app.responsive_shell = shell;
+                },
+                app,
+            );
+        harness.run();
+
+        // U15: initial status bar reads Undo: 0 | Redo: 0; mutate octet_app -> Undo: 1 | Redo: 0
+        assert!(harness.query_by_label("Undo: 0 | Redo: 0").is_some());
+        assert!(harness.state_mut().octet_app.sprout_functional_group("CN"));
+        harness.run();
+        assert_eq!(harness.state().octet_app.undo_len(), 1);
+        assert!(
+            harness.query_by_label("Undo: 1 | Redo: 0").is_some(),
+            "U15: Workbench status bar must reflect octet_app.undo_len()"
+        );
+
+        // U15: Cmd+Z inside Workbench decrements Undo and increments Redo live in status bar
+        harness.key_press_modifiers(
+            egui::Modifiers {
+                command: true,
+                ..Default::default()
+            },
+            egui::Key::Z,
+        );
+        harness.run();
+        assert_eq!(harness.state().octet_app.undo_len(), 0);
+        assert_eq!(harness.state().octet_app.redo_len(), 1);
+        assert!(
+            harness.query_by_label("Undo: 0 | Redo: 1").is_some(),
+            "U15: Cmd+Z in Workbench must undo octet_app and update status bar"
+        );
+
+        // Cmd+Shift+Z restores Redo -> Undo: 1 | Redo: 0
+        harness.key_press_modifiers(
+            egui::Modifiers {
+                command: true,
+                shift: true,
+                ..Default::default()
+            },
+            egui::Key::Z,
+        );
+        harness.run();
+        assert_eq!(harness.state().octet_app.undo_len(), 1);
+        assert!(harness.query_by_label("Undo: 1 | Redo: 0").is_some());
+
+        // U14: clicking `1. Draw` switches NmrWorkbenchApp directly to SmallMoleculeView::Sketcher
+        harness.get_by_label("1. Draw").click();
+        harness.run();
+        assert_eq!(
+            harness.state().small_molecule_view,
+            SmallMoleculeView::Sketcher,
+            "U14: clicking 1. Draw must transition app to Sketcher view"
+        );
+        assert!(
+            harness.query_by_label("Undo: 1 | Redo: 0").is_some(),
+            "U15: Sketcher status bar must also show octet_app Undo/Redo counts"
+        );
     }
 }

@@ -456,7 +456,7 @@ fn test_stack1d_vnmrj_rail_predicted_overlay_and_one_click_exports() {
         );
     }
 
-    // Also verify upright predicted overlay mode & SVG export embedding amber predicted trace
+    // Also verify upright predicted overlay mode & SVG export embedding dashed teal predicted trace
     state.predicted_overlay_mirror = false;
     t += 0.2;
     let out_upright = run_frame(&ctx, 1280.0, 800.0, t, Vec::new(), |ui| {
@@ -476,8 +476,8 @@ fn test_stack1d_vnmrj_rail_predicted_overlay_and_one_click_exports() {
     let svg = export_stack1d_svg(&state, 1200, 640);
     assert!(svg.starts_with("<svg ") && svg.contains("</svg>"));
     assert!(
-        svg.contains("stroke=\"#f59e0b\""),
-        "exported SVG must include amber predicted overlay path when active"
+        svg.contains("stroke=\"#0d9488\"") && svg.contains("stroke-dasharray=\"5,3\""),
+        "exported SVG must include dashed teal predicted overlay path when active"
     );
 
     // 1-Click Export helpers & toolbar button presence
@@ -510,10 +510,10 @@ fn test_stack1d_vnmrj_rail_predicted_overlay_and_one_click_exports() {
     let audit_drawer = audit_text_layout(&out_drawer.shapes, vp);
     assert!(audit_drawer.min_font_px >= MIN_FONT_PX - 1e-3);
 
-    // Clear predicted overlay removes amber SVG path
+    // Clear predicted overlay removes dashed teal SVG path
     state.clear_predicted_overlay();
     let svg_no_pred = export_stack1d_svg(&state, 1200, 640);
-    assert!(!svg_no_pred.contains("stroke=\"#f59e0b\""));
+    assert!(!svg_no_pred.contains("stroke=\"#0d9488\""));
     let _ = Trace1d::new("t", "t", 0.0, vec![1.0, 0.0], vec![0.0, 1.0]);
 }
 

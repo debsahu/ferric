@@ -38,7 +38,10 @@ use crate::octet_render::{
     compile_scene_primitives, DocumentStyle, JournalStyle, PathCmd, RenderScene, RgbaColor,
     VectorPrimitive,
 };
-use crate::qm_multiplet::QmFitResult;
+use crate::qm_multiplet::{
+    format_se_display_hz, format_se_display_ppm, format_se_sigfigs, CouplingSignStatus,
+    MultipletFitModel, QmFitResult,
+};
 
 /// Canonical JSON schema version emitted by [`AssignmentDossierInput`].
 pub const DOSSIER_SCHEMA_VERSION: &str = "ferric.assignment_dossier.v1";
@@ -55,6 +58,7 @@ pub enum DossierAssignmentBadge {
     Collective,
     Ambiguous,
     SwapSet,
+    Provisional,
     Unassigned,
 }
 
@@ -67,6 +71,7 @@ impl DossierAssignmentBadge {
             Self::Collective => "COLLECTIVE",
             Self::Ambiguous => "AMBIGUOUS",
             Self::SwapSet => "SWAP SET",
+            Self::Provisional => "LINKED · PROVISIONAL",
             Self::Unassigned => "UNASSIGNED",
         }
     }
@@ -79,6 +84,7 @@ impl DossierAssignmentBadge {
             Self::Collective => "collective",
             Self::Ambiguous => "ambiguous",
             Self::SwapSet => "swap-set",
+            Self::Provisional => "provisional",
             Self::Unassigned => "unassigned",
         }
     }
@@ -91,6 +97,7 @@ impl DossierAssignmentBadge {
             Self::Collective => RgbaColor::rgb(0x0D, 0x94, 0x88),  // Teal
             Self::Ambiguous => RgbaColor::rgb(0xD9, 0x77, 0x06),   // Amber
             Self::SwapSet => RgbaColor::rgb(0x7C, 0x3A, 0xED),     // Violet
+            Self::Provisional => RgbaColor::rgb(0x03, 0x69, 0xA1), // Sky
             Self::Unassigned => RgbaColor::rgb(0x64, 0x74, 0x8B),  // Slate
         }
     }
@@ -103,6 +110,7 @@ impl DossierAssignmentBadge {
             Self::Collective => "#0d9488",
             Self::Ambiguous => "#d97706",
             Self::SwapSet => "#7c3aed",
+            Self::Provisional => "#0369a1",
             Self::Unassigned => "#64748b",
         }
     }
@@ -116,6 +124,7 @@ impl DossierAssignmentBadge {
             (B::Collective, _) | (_, B::Collective) => B::Collective,
             (B::ExactLocked, _) | (_, B::ExactLocked) => B::ExactLocked,
             (B::Exact, _) | (_, B::Exact) => B::Exact,
+            (B::Provisional, _) | (_, B::Provisional) => B::Provisional,
             (B::Unassigned, B::Unassigned) => B::Unassigned,
         }
     }
@@ -252,6 +261,10 @@ pub struct QmMultipletFitResult {
     pub multiplicity: Option<String>,
     #[serde(default)]
     pub notes: String,
+    #[serde(default)]
+    pub rms_over_sigma: Option<f64>,
+    #[serde(default)]
+    pub reciprocity_warnings: Vec<String>,
 }
 
 impl QmMultipletFitResult {
@@ -280,7 +293,23 @@ impl QmMultipletFitResult {
             atom_indices: Vec::new(),
             multiplicity: None,
             notes: String::new(),
+            rms_over_sigma: None,
+            reciprocity_warnings: Vec::new(),
         }
+    }
+
+    /// Attach fit residual / baseline noise `RMS / sigma` ratio for dossier quality badges.
+    pub fn with_rms_over_sigma(mut self, rms_over_sigma: f64) -> Self {
+        if rms_over_sigma.is_finite() && rms_over_sigma >= 0.0 {
+            self.rms_over_sigma = Some(rms_over_sigma);
+        }
+        self
+    }
+
+    /// Attach cross-signal J-coupling reciprocity warnings for dossier visibility.
+    pub fn with_reciprocity_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.reciprocity_warnings = warnings;
+        self
     }
 
     /// Attach explicit observation, resonance, target, and atom links (chainable builder).
@@ -418,6 +447,12 @@ pub struct AssignmentDossierInput {
     pub multiplets: Vec<QmMultipletFitResult>,
     #[serde(default)]
     pub unassigned_residuals: Vec<UnassignedResidualWindow>,
+    /// Residual excursion windows falling inside already-fitted multiplet windows (fit-quality diagnostics, not unassigned signals).
+    #[serde(default)]
+    pub fit_residual_windows: Vec<UnassignedResidualWindow>,
+    /// Recognized solvent residual and internal chemical-shift reference peaks (excluded from unassigned audit).
+    #[serde(default)]
+    pub solvent_reference_windows: Vec<UnassignedResidualWindow>,
     #[serde(default)]
     pub referencing_audits: Vec<DossierReferencingRecord>,
     #[serde(default)]
@@ -443,6 +478,8 @@ impl AssignmentDossierInput {
             spectra_1d: Vec::new(),
             multiplets: Vec::new(),
             unassigned_residuals: Vec::new(),
+            fit_residual_windows: Vec::new(),
+            solvent_reference_windows: Vec::new(),
             referencing_audits: Vec::new(),
             notes: Vec::new(),
         }
@@ -475,6 +512,16 @@ impl AssignmentDossierInput {
 
     pub fn with_unassigned_residual(mut self, window: UnassignedResidualWindow) -> Self {
         self.unassigned_residuals.push(window);
+        self
+    }
+
+    pub fn with_fit_residual(mut self, window: UnassignedResidualWindow) -> Self {
+        self.fit_residual_windows.push(window);
+        self
+    }
+
+    pub fn with_solvent_reference(mut self, window: UnassignedResidualWindow) -> Self {
+        self.solvent_reference_windows.push(window);
         self
     }
 
@@ -570,6 +617,30 @@ impl AssignmentDossierInput {
             {
                 errors.push(format!(
                     "unassigned residual window '{}' contains non-finite numbers",
+                    win.id
+                ));
+            }
+        }
+        for win in &self.fit_residual_windows {
+            if !win.lo_ppm.is_finite()
+                || !win.hi_ppm.is_finite()
+                || !win.rms_residual.is_finite()
+                || !win.max_abs_residual.is_finite()
+            {
+                errors.push(format!(
+                    "fit residual window '{}' contains non-finite numbers",
+                    win.id
+                ));
+            }
+        }
+        for win in &self.solvent_reference_windows {
+            if !win.lo_ppm.is_finite()
+                || !win.hi_ppm.is_finite()
+                || !win.rms_residual.is_finite()
+                || !win.max_abs_residual.is_finite()
+            {
+                errors.push(format!(
+                    "solvent/reference window '{}' contains non-finite numbers",
                     win.id
                 ));
             }
@@ -671,19 +742,45 @@ fn extract_custom_svg_for_data_uri(raw: &str) -> Option<&str> {
     Some(&trimmed[svg_start..])
 }
 
-/// Detect contiguous unassigned residual windows from `(ppm, residual)` using robust MAD noise
-/// (`1.4826 * median(|r - median|)`) above `min_snr_sigma` standard deviations.
-pub fn detect_unassigned_residual_windows(
+/// Robust MAD-based 1D baseline noise standard deviation (`sigma ≈ 1.4826 * MAD`)
+/// computed over finite samples of a 1D residual or baseline trace.
+pub fn estimate_robust_noise_sigma_1d(values: &[f64]) -> f64 {
+    let mut finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        return 1e-12;
+    }
+    finite.sort_by(f64::total_cmp);
+    let med = finite[finite.len() / 2];
+    let mut devs: Vec<f64> = finite.iter().map(|v| (v - med).abs()).collect();
+    devs.sort_by(f64::total_cmp);
+    let mad = devs[devs.len() / 2];
+    let max_abs_dev = devs.last().copied().unwrap_or(0.0);
+    if max_abs_dev <= 1e-12 {
+        return 1e-12;
+    }
+    (1.4826 * mad).max(max_abs_dev * 1e-4).max(1e-12)
+}
+
+/// Result of the unified 1D residual audit shared across the workbench UI and exported dossier.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResidualAudit1D {
+    pub noise_sigma: f64,
+    pub unassigned_windows: Vec<UnassignedResidualWindow>,
+    pub fit_residual_windows: Vec<UnassignedResidualWindow>,
+    pub solvent_reference_windows: Vec<UnassignedResidualWindow>,
+}
+
+fn detect_residual_windows_with_sigma(
     ppm: &[f64],
     residual: &[f64],
     observed: &[f64],
     experiment_label: &str,
     nucleus: &str,
     min_snr_sigma: f64,
-) -> Vec<UnassignedResidualWindow> {
+) -> (f64, Vec<UnassignedResidualWindow>) {
     let n = ppm.len().min(residual.len());
     if n < 5 {
-        return Vec::new();
+        return (1e-12, Vec::new());
     }
     let has_obs = observed.len() == ppm.len();
     let mut pts: Vec<(f64, f64, f64)> = Vec::with_capacity(n);
@@ -700,21 +797,17 @@ pub fn detect_unassigned_residual_windows(
         }
     }
     if pts.len() < 5 {
-        return Vec::new();
+        return (1e-12, Vec::new());
     }
     pts.sort_by(|a, b| b.0.total_cmp(&a.0));
 
     let mut sorted_r: Vec<f64> = pts.iter().map(|t| t.1).collect();
     sorted_r.sort_by(f64::total_cmp);
     let med = sorted_r[sorted_r.len() / 2];
-    let mut devs: Vec<f64> = sorted_r.iter().map(|v| (v - med).abs()).collect();
-    devs.sort_by(f64::total_cmp);
-    let mad = devs[devs.len() / 2];
-    let max_abs_r = devs.last().copied().unwrap_or(0.0);
-    if max_abs_r <= 1e-12 {
-        return Vec::new();
+    let sigma = estimate_robust_noise_sigma_1d(&sorted_r);
+    if sigma <= 1e-12 && sorted_r.iter().all(|&r| (r - med).abs() <= 1e-12) {
+        return (1e-12, Vec::new());
     }
-    let sigma = (1.4826 * mad).max(max_abs_r * 1e-4).max(1e-12);
     let snr_gate = if min_snr_sigma.is_finite() && min_snr_sigma >= 2.0 {
         min_snr_sigma
     } else {
@@ -732,24 +825,35 @@ pub fn detect_unassigned_residual_windows(
     let mut cur_start: Option<usize> = None;
     let mut cur_end = 0usize;
     let mut gap = 0usize;
+    let mut above_pts = 0usize;
+    let mut max_run_abs = 0.0_f64;
     for (idx, &(_, r, _)) in pts.iter().enumerate() {
-        if (r - med).abs() > thr {
+        let dev = (r - med).abs();
+        if dev > thr {
             if cur_start.is_none() {
                 cur_start = Some(idx);
+                above_pts = 0;
+                max_run_abs = 0.0;
             }
             cur_end = idx;
             gap = 0;
+            above_pts += 1;
+            max_run_abs = max_run_abs.max(dev);
         } else if cur_start.is_some() {
             gap += 1;
             if gap > 3 {
                 if let Some(s) = cur_start.take() {
-                    raw_runs.push((s, cur_end));
+                    if above_pts >= 2 || max_run_abs >= 6.5 * sigma {
+                        raw_runs.push((s, cur_end));
+                    }
                 }
             }
         }
     }
     if let Some(s) = cur_start {
-        raw_runs.push((s, cur_end));
+        if above_pts >= 2 || max_run_abs >= 6.5 * sigma {
+            raw_runs.push((s, cur_end));
+        }
     }
 
     let mut windows = Vec::with_capacity(raw_runs.len());
@@ -783,17 +887,160 @@ pub fn detect_unassigned_residual_windows(
             rms,
             max_abs,
         );
-        win.peak_ppm = Some(peak_ppm);
+        let clean_peak_ppm = if peak_ppm.abs() < 5e-4 { 0.0 } else { peak_ppm };
+        win.peak_ppm = Some(clean_peak_ppm);
         win.area_fraction = area_frac;
         win.classification = Some("unmodeled_residual".to_string());
         win.notes = format!(
             "peak {:.3} ppm ({:.1} sigma above MAD baseline)",
-            peak_ppm,
+            clean_peak_ppm,
             max_abs / sigma
         );
         windows.push(win);
     }
-    windows
+    (sigma, windows)
+}
+
+/// Detect contiguous unassigned residual windows from `(ppm, residual)` using robust MAD noise
+/// (`1.4826 * median(|r - median|)`) above `min_snr_sigma` standard deviations.
+pub fn detect_unassigned_residual_windows(
+    ppm: &[f64],
+    residual: &[f64],
+    observed: &[f64],
+    experiment_label: &str,
+    nucleus: &str,
+    min_snr_sigma: f64,
+) -> Vec<UnassignedResidualWindow> {
+    detect_residual_windows_with_sigma(
+        ppm,
+        residual,
+        observed,
+        experiment_label,
+        nucleus,
+        min_snr_sigma,
+    )
+    .1
+}
+
+fn window_matches_range(win: &UnassignedResidualWindow, a: f64, b: f64) -> bool {
+    if !a.is_finite() || !b.is_finite() {
+        return false;
+    }
+    let pk = win.peak_ppm.unwrap_or(0.5 * (win.lo_ppm + win.hi_ppm));
+    let span = (win.hi_ppm - win.lo_ppm).max(1e-9);
+    let r_lo = a.min(b);
+    let r_hi = a.max(b);
+    if (pk >= r_lo && pk <= r_hi) || (win.lo_ppm >= r_lo && win.hi_ppm <= r_hi) {
+        return true;
+    }
+    let overlap = (win.hi_ppm.min(r_hi) - win.lo_ppm.max(r_lo)).max(0.0);
+    overlap > 0.5 * span
+}
+
+/// Unified 1D residual audit partitioning residual windows into:
+/// - `fit_residual_windows` inside `fitted_ranges`,
+/// - `solvent_reference_windows` matching `solvent_reference_hints` (`(lo, hi, label)`),
+/// - `unassigned_windows` (unmodeled candidate resonances).
+#[allow(clippy::too_many_arguments)]
+pub fn audit_1d_residuals(
+    ppm: &[f64],
+    residual: &[f64],
+    observed: &[f64],
+    fitted_ranges: &[(f64, f64)],
+    solvent_reference_hints: &[(f64, f64, &str)],
+    experiment_label: &str,
+    nucleus: &str,
+    min_snr_sigma: f64,
+) -> ResidualAudit1D {
+    let (noise_sigma, raw) = detect_residual_windows_with_sigma(
+        ppm,
+        residual,
+        observed,
+        experiment_label,
+        nucleus,
+        min_snr_sigma,
+    );
+    let mut unassigned_windows: Vec<UnassignedResidualWindow> = Vec::new();
+    let mut fit_residual_windows: Vec<UnassignedResidualWindow> = Vec::new();
+    let mut solvent_reference_windows: Vec<UnassignedResidualWindow> = Vec::new();
+
+    let mut hint_slot: Vec<Option<usize>> = vec![None; solvent_reference_hints.len()];
+
+    for mut win in raw {
+        if fitted_ranges
+            .iter()
+            .any(|&(a, b)| window_matches_range(&win, a, b))
+        {
+            win.id = format!("fit_res_win_{}", fit_residual_windows.len() + 1);
+            win.classification = Some("fit_residual".to_string());
+            fit_residual_windows.push(win);
+        } else if let Some((hi_idx, &(_, _, label))) = solvent_reference_hints
+            .iter()
+            .enumerate()
+            .find(|(_, &(a, b, _))| window_matches_range(&win, a, b))
+        {
+            if let Some(prev_idx) = hint_slot[hi_idx] {
+                let prev = &mut solvent_reference_windows[prev_idx];
+                prev.lo_ppm = prev.lo_ppm.min(win.lo_ppm);
+                prev.hi_ppm = prev.hi_ppm.max(win.hi_ppm);
+                prev.area_fraction = match (prev.area_fraction, win.area_fraction) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    (a, b) => a.or(b),
+                };
+                if win.max_abs_residual > prev.max_abs_residual {
+                    prev.max_abs_residual = win.max_abs_residual;
+                    prev.rms_residual = win.rms_residual;
+                    prev.peak_ppm = win.peak_ppm;
+                    prev.notes = format!("{label}; {}", win.notes);
+                }
+            } else {
+                let slot = solvent_reference_windows.len();
+                hint_slot[hi_idx] = Some(slot);
+                win.id = format!("solv_ref_win_{}", slot + 1);
+                win.classification = Some("solvent_reference".to_string());
+                win.notes = format!("{label}; {}", win.notes);
+                solvent_reference_windows.push(win);
+            }
+        } else {
+            win.id = format!("res_win_{}", unassigned_windows.len() + 1);
+            win.classification = Some("unmodeled_residual".to_string());
+            unassigned_windows.push(win);
+        }
+    }
+
+    ResidualAudit1D {
+        noise_sigma,
+        unassigned_windows,
+        fit_residual_windows,
+        solvent_reference_windows,
+    }
+}
+
+/// Partition detected residual windows into `(unassigned_windows, fit_residual_windows)`.
+///
+/// Any residual window whose peak or majority span falls inside one of `fitted_ranges` is
+/// classified as `"fit_residual"` (`fit_residual_windows`, a fit-quality diagnostic) rather than
+/// an unassigned signal (`unassigned_windows`, `"unmodeled_residual"`).
+pub fn detect_residual_windows_partitioned(
+    ppm: &[f64],
+    residual: &[f64],
+    observed: &[f64],
+    fitted_ranges: &[(f64, f64)],
+    experiment_label: &str,
+    nucleus: &str,
+    min_snr_sigma: f64,
+) -> (Vec<UnassignedResidualWindow>, Vec<UnassignedResidualWindow>) {
+    let audit = audit_1d_residuals(
+        ppm,
+        residual,
+        observed,
+        fitted_ranges,
+        &[],
+        experiment_label,
+        nucleus,
+        min_snr_sigma,
+    );
+    (audit.unassigned_windows, audit.fit_residual_windows)
 }
 
 // ============================================================================
@@ -992,8 +1239,8 @@ pub(crate) fn decimate_samples_peak_preserving(
         let mut max_idx = start;
         let mut min_val = samples[start].obs;
         let mut max_val = samples[start].obs;
-        for idx in start..end {
-            let v = samples[idx].obs;
+        for (idx, s) in samples.iter().enumerate().take(end).skip(start) {
+            let v = s.obs;
             if v < min_val {
                 min_val = v;
                 min_idx = idx;
@@ -1261,6 +1508,9 @@ pub(crate) fn resolve_dossier_context(input: &AssignmentDossierInput) -> Resolve
                 };
             }
         }
+        if badge == DossierAssignmentBadge::Unassigned && !atom_idxs.is_empty() {
+            badge = DossierAssignmentBadge::Provisional;
+        }
 
         for oid in &obs_ids {
             obs_to_mults
@@ -1411,6 +1661,9 @@ pub(crate) fn resolve_dossier_context(input: &AssignmentDossierInput) -> Resolve
                     badge.combine(b)
                 };
             }
+        }
+        if badge == DossierAssignmentBadge::Unassigned && !mset.is_empty() {
+            badge = DossierAssignmentBadge::Provisional;
         }
         let target_labels: Vec<String> = tids
             .iter()
@@ -1775,8 +2028,28 @@ fn render_html_header(
         }
     }
     html.push_str("</div>\n<div class=\"header-status\">\n");
+    let has_assignments =
+        !input.evidence.observations.is_empty() || !input.evidence.links.is_empty();
+    let n_provisional = ctx
+        .multiplets
+        .iter()
+        .filter(|m| m.badge == DossierAssignmentBadge::Provisional)
+        .count();
     if ctx.validation_errors.is_empty() {
-        html.push_str("<span class=\"status-pill status-ok\">GRAPH INTEGRITY: VALIDATED</span>\n");
+        if has_assignments {
+            html.push_str(
+                "<span class=\"status-pill status-ok\">GRAPH INTEGRITY: VALIDATED</span>\n",
+            );
+        } else if n_provisional > 0 {
+            let link_noun = if n_provisional == 1 { "link" } else { "links" };
+            html.push_str(&format!(
+                "<span class=\"status-pill status-provisional\">Graph valid &mdash; {n_provisional} provisional {link_noun} (unconfirmed)</span>\n"
+            ));
+        } else {
+            html.push_str(
+                "<span class=\"status-pill status-neutral\">Graph valid &mdash; 0 assignments</span>\n",
+            );
+        }
     } else {
         html.push_str(&format!(
             "<span class=\"status-pill status-warn\">INTEGRITY WARNINGS: {}</span>\n",
@@ -1966,7 +2239,7 @@ fn render_html_structure_panel(
             );
         }
     } else if let Some(ref scene) = ctx.scene {
-        html.push_str("<div class=\"svg-wrap\">");
+        html.push_str("<div class=\"svg-wrap structure-svg-wrap\">");
         html.push_str(&render_interactive_structure_svg(scene, ctx));
         html.push_str("</div>\n");
     } else {
@@ -1983,6 +2256,7 @@ fn render_html_structure_panel(
         DossierAssignmentBadge::Collective,
         DossierAssignmentBadge::Ambiguous,
         DossierAssignmentBadge::SwapSet,
+        DossierAssignmentBadge::Provisional,
         DossierAssignmentBadge::Unassigned,
     ] {
         html.push_str(&format!(
@@ -2096,15 +2370,49 @@ fn render_interactive_structure_svg(scene: &RenderScene, ctx: &ResolvedDossierCo
     }
     svg.push_str("  </g>\n");
 
-    // 4. Optional atom numbers (`#1, #2...` SDF numbering)
+    // 4. Optional atom numbers (`#1, #2...` SDF numbering placed radially outward away from bonds)
     svg.push_str("  <g id=\"structure-atom-labels\">\n");
     for &(ai, pt) in &atom_coords {
+        let a_ref = &scene.atoms[ai];
+        let mut sx = 0.0_f64;
+        let mut sy = 0.0_f64;
+        let mut deg = 0usize;
+        for bond in &scene.bonds {
+            let nb = if bond.a == ai {
+                Some(bond.b)
+            } else if bond.b == ai {
+                Some(bond.a)
+            } else {
+                None
+            };
+            if let Some(ni) = nb {
+                if let Some(na) = scene.atoms.get(ni) {
+                    if !na.is_multi_center() {
+                        let dx = na.x - a_ref.x;
+                        let dy = -(na.y - a_ref.y);
+                        let len = (dx * dx + dy * dy).sqrt();
+                        if len > 1e-6 {
+                            sx += dx / len;
+                            sy += dy / len;
+                            deg += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let (ux, uy) = if deg > 0 && (sx * sx + sy * sy) > 1e-4 {
+            let norm = (sx * sx + sy * sy).sqrt();
+            (-sx / norm, -sy / norm)
+        } else {
+            (0.65, -0.76)
+        };
+        let off_dist = if deg >= 2 { 8.4 } else { 7.4 };
         let lbl = format!("{}", ai + 1);
         let _ = writeln!(
             svg,
-            "    <text class=\"atom-num-lbl\" x=\"{:.2}\" y=\"{:.2}\" font-family=\"Helvetica, Arial, sans-serif\" font-size=\"5.6\" font-weight=\"700\" fill=\"#475569\" text-anchor=\"middle\" pointer-events=\"none\">{lbl}</text>",
-            pt[0] + 6.4,
-            pt[1] - 5.4
+            "    <text class=\"atom-num-lbl\" x=\"{:.2}\" y=\"{:.2}\" font-family=\"Helvetica, Arial, sans-serif\" font-size=\"4.4\" font-weight=\"700\" fill=\"#475569\" paint-order=\"stroke\" stroke=\"#ffffff\" stroke-width=\"1.4\" dominant-baseline=\"middle\" text-anchor=\"middle\" pointer-events=\"none\">{lbl}</text>",
+            pt[0] + ux * off_dist,
+            pt[1] + uy * off_dist
         );
     }
     svg.push_str("  </g>\n");
@@ -2314,12 +2622,28 @@ fn render_html_spectrum1d_panel(
 
     html.push_str("<div class=\"spec-readout\" id=\"spec1d-readout\">Hover spectrum to inspect &delta; (ppm) &bull; Observed / Fitted / Residual</div>\n");
 
+    let has_any_assignment = !input.evidence.links.is_empty()
+        || input
+            .evidence
+            .observations
+            .iter()
+            .any(|o| !o.assigned_resonance_ids.is_empty());
+    let suppress_per_peak_unassigned =
+        !has_any_assignment && !input.unassigned_residuals.is_empty();
+    if suppress_per_peak_unassigned {
+        html.push_str(&format!(
+            "<div class=\"audit-banner banner-warn\" style=\"margin-bottom:8px;\"><strong>Unassigned Spectrum ({} unresolved signal windows):</strong> Per-peak yellow overlays are collapsed until at least one resonance assignment is linked.</div>\n",
+            input.unassigned_residuals.len()
+        ));
+    }
+
     if let Some(first_spec) = ctx.spectra_1d.first() {
         html.push_str("<div class=\"svg-wrap\">");
         html.push_str(&render_initial_spectrum1d_svg(
             first_spec,
             &ctx.multiplets,
             &input.unassigned_residuals,
+            suppress_per_peak_unassigned,
         ));
         html.push_str("</div>\n");
     } else {
@@ -2332,6 +2656,7 @@ fn render_initial_spectrum1d_svg(
     spec: &NormalizedSpectrum1D,
     multiplets: &[ResolvedMultiplet],
     residuals: &[UnassignedResidualWindow],
+    suppress_per_peak_unassigned: bool,
 ) -> String {
     let w = 820.0_f64;
     let h = 340.0_f64;
@@ -2412,25 +2737,27 @@ fn render_initial_spectrum1d_svg(
         pad_l + plot_w
     );
 
-    // Unassigned residual bands
+    // Unassigned residual bands (suppressed into a single banner when nothing is assigned yet)
     svg.push_str("  <g id=\"spec1d-unassigned-bands\">\n");
-    for win in residuals {
-        if win.hi_ppm < lo_ppm || win.lo_ppm > hi_ppm {
-            continue;
+    if !suppress_per_peak_unassigned {
+        for win in residuals {
+            if win.hi_ppm < lo_ppm || win.lo_ppm > hi_ppm {
+                continue;
+            }
+            let x0 = map_x(win.hi_ppm.min(hi_ppm));
+            let x1 = map_x(win.lo_ppm.max(lo_ppm));
+            let bw = (x1 - x0).max(4.0);
+            let _ = writeln!(
+                svg,
+                "    <rect class=\"residual-band\" data-residual-id=\"{}\" x=\"{x0:.2}\" y=\"{main_y0:.1}\" width=\"{bw:.2}\" height=\"{:.1}\" fill=\"#fef3c7\" fill-opacity=\"0.6\" stroke=\"#d97706\" stroke-width=\"1\" stroke-dasharray=\"3,2\"><title>{}: {:.3}-{:.3} ppm (max |res|={:.3e})</title></rect>",
+                escape_html(&win.id),
+                res_y1 - main_y0,
+                escape_html(&win.id),
+                win.lo_ppm,
+                win.hi_ppm,
+                win.max_abs_residual
+            );
         }
-        let x0 = map_x(win.hi_ppm.min(hi_ppm));
-        let x1 = map_x(win.lo_ppm.max(lo_ppm));
-        let bw = (x1 - x0).max(4.0);
-        let _ = writeln!(
-            svg,
-            "    <rect class=\"residual-band\" data-residual-id=\"{}\" x=\"{x0:.2}\" y=\"{main_y0:.1}\" width=\"{bw:.2}\" height=\"{:.1}\" fill=\"#fef3c7\" fill-opacity=\"0.6\" stroke=\"#d97706\" stroke-width=\"1\" stroke-dasharray=\"3,2\"><title>{}: {:.3}-{:.3} ppm (max |res|={:.3e})</title></rect>",
-            escape_html(&win.id),
-            res_y1 - main_y0,
-            escape_html(&win.id),
-            win.lo_ppm,
-            win.hi_ppm,
-            win.max_abs_residual
-        );
     }
     svg.push_str("  </g>\n");
 
@@ -2617,7 +2944,7 @@ fn render_html_correlations_2d_panel(html: &mut String, ctx: &ResolvedDossierCon
     for o in &ctx.obs_2d {
         let exp_name = experiment_short_name(&o.experiment);
         let atom_str = if o.atom_indices.is_empty() {
-            "&mdash;".to_string()
+            "\u{2014}".to_string()
         } else {
             o.atom_indices
                 .iter()
@@ -2793,128 +3120,186 @@ fn render_corr2d_svg(
 
 fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext) {
     html.push_str("<section class=\"panel\" id=\"panel-multiplets\">\n");
-    html.push_str("<h2>4. Signed-J Quantum-Mechanical Multiplet Fits</h2>\n");
-    html.push_str("<p class=\"panel-caption\">Second-order Zeeman Hamiltonian fits showing scalar couplings, parameter standard errors, per-coupling sign identifiability (&Delta;&chi;&sup2; relative-sign status vs |J|-only), explicit global sign convention, and residual sparklines.</p>\n");
+    html.push_str("<h2>4. Multiplet Fits (QM Spin-Hamiltonian &amp; First-Order)</h2>\n");
+    html.push_str("<p class=\"panel-caption\">Quantum-mechanical spin-Hamiltonian fits from H-H topology and structure-free first-order fits, reporting eigendecomposition standard errors (or n.i. when unidentifiable), per-coupling sign status (&Delta;&chi;&sup2;), and residual sparklines.</p>\n");
 
     if ctx.multiplets.is_empty() {
         html.push_str(
-            "<div class=\"empty-box\">No QM multiplet fit results included.</div>\n</section>\n",
+            "<div class=\"empty-box\">No multiplet fit results included.</div>\n</section>\n",
         );
         return;
     }
 
-    html.push_str("<div class=\"table-scroll\">\n<table class=\"dossier-table\">\n<thead><tr><th>Multiplet</th><th>Window (ppm)</th><th>Spins (&delta; &plusmn; SE)</th><th>Signed J Couplings (Hz &plusmn; SE)</th><th>FWHM / &eta;</th><th>Fit Quality</th><th>Linked Atoms</th><th>Status</th><th>Actions</th></tr></thead>\n<tbody>\n");
+    fn format_se_html(se: f64, is_ppm: bool) -> String {
+        let exact = format_se_sigfigs(se);
+        if exact == "n.i." {
+            "<span title=\"Not identifiable from fit covariance (zero or near-null eigendirection)\">n.i.</span>".to_string()
+        } else {
+            let disp = if is_ppm {
+                format_se_display_ppm(se)
+            } else {
+                format_se_display_hz(se)
+            };
+            format!(
+                "<span title=\"Statistical SE (covariance): {}\">{}</span>",
+                escape_html(&exact),
+                escape_html(&disp)
+            )
+        }
+    }
+
+    html.push_str("<div class=\"table-scroll\">\n<table class=\"dossier-table\">\n<thead><tr><th>Multiplet</th><th>Window (ppm)</th><th>Spins (&delta; &plusmn; SE)</th><th>J Couplings (Hz &plusmn; SE)</th><th>FWHM / &eta;</th><th>Fit Quality</th><th>Linked Atoms</th><th>Status</th><th>Actions</th></tr></thead>\n<tbody>\n");
     for m in &ctx.multiplets {
-        let spins_html: Vec<String> = m
-            .data
-            .fit
+        let fit = &m.data.fit;
+        let is_provisional = fit.iterations == 0 && !fit.converged;
+        let is_first_order = fit.fit_model == MultipletFitModel::FirstOrder;
+        let spins_html: Vec<String> = fit
             .fitted_system
             .spins
             .iter()
             .enumerate()
             .map(|(i, sp)| {
-                let se = m
-                    .data
-                    .fit
-                    .param_std_errors
-                    .shift_ppm_se
-                    .get(i)
-                    .copied()
-                    .unwrap_or(0.0);
-                let act = if sp.active { "" } else { " (passive)" };
-                format!(
-                    "<code>{}</code>: {:.4} &plusmn; {:.4}{}",
-                    escape_html(&sp.label),
-                    sp.shift_ppm,
-                    se,
-                    act
-                )
+                if !sp.active {
+                    format!(
+                        "<code>{}</code>: {:.4} ppm <span class=\"muted\" title=\"Coupled partner spin held fixed\">(fixed)</span>",
+                        escape_html(&sp.label),
+                        sp.shift_ppm
+                    )
+                } else if sp.fixed_shift {
+                    format!(
+                        "<code>{}</code>: {:.4} ppm <span class=\"muted\" title=\"Partner shift held fixed outside local fit window\">(fixed partner)</span>",
+                        escape_html(&sp.label),
+                        sp.shift_ppm
+                    )
+                } else if is_provisional {
+                    format!(
+                        "<code>{}</code>: {:.4} <span class=\"muted\" title=\"Provisional peak pick; refine to compute SE\">&plusmn; n.i.</span>",
+                        escape_html(&sp.label),
+                        sp.shift_ppm
+                    )
+                } else if let Some(se) = fit.param_std_errors.shift_se(i) {
+                    format!(
+                        "<code>{}</code>: {:.4} &plusmn; {}",
+                        escape_html(&sp.label),
+                        sp.shift_ppm,
+                        format_se_html(se, true),
+                    )
+                } else {
+                    format!(
+                        "<code>{}</code>: {:.4} &plusmn; <span title=\"Not identifiable from fit covariance (zero or near-null eigendirection)\">n.i.</span>",
+                        escape_html(&sp.label),
+                        sp.shift_ppm
+                    )
+                }
             })
             .collect();
 
-        let couplings_html: Vec<String> = m
-            .data
-            .fit
-            .fitted_system
-            .couplings
+        let grouped_c = fit.grouped_couplings();
+        let mut couplings_html: Vec<String> = grouped_c
             .iter()
             .enumerate()
-            .map(|(k, c)| {
-                let se = m
-                    .data
-                    .fit
-                    .param_std_errors
-                    .coupling_hz_se
-                    .get(k)
-                    .copied()
-                    .unwrap_or(0.0);
-                let s_i = m
-                    .data
-                    .fit
-                    .fitted_system
-                    .spins
-                    .get(c.spin_i)
-                    .map(|s| s.label.as_str())
-                    .unwrap_or("?");
-                let s_j = m
-                    .data
-                    .fit
-                    .fitted_system
-                    .spins
-                    .get(c.spin_j)
-                    .map(|s| s.label.as_str())
-                    .unwrap_or("?");
-                let sign_badge = if c.j_hz < 0.0 {
-                    " <span class=\"j-neg-pill\">J&lt;0</span>"
+            .map(|(k, gc)| {
+                if gc.is_provisional {
+                    format!(
+                        "<div><code>|J{}|</code>: <strong>|J| = {:.2}</strong> Hz <span class=\"badge\" title=\"Provisional splitting before refinement; sign untested\">provisional</span></div>",
+                        k + 1,
+                        gc.j_hz.abs()
+                    )
+                } else if gc.is_first_order {
+                    let se_html = gc
+                        .se_hz
+                        .map(|se| format_se_html(se, false))
+                        .unwrap_or_else(|| "<span title=\"Not identifiable from fit covariance\">n.i.</span>".to_string());
+                    format!(
+                        "<div><code>{}</code>: <strong>|J| = {:.2}</strong> &plusmn; {se_html} Hz <span class=\"badge\" title=\"Structure-free first-order Pascal fit: only magnitude |J| is measurable\">First-order</span></div>",
+                        escape_html(&gc.label),
+                        gc.j_hz.abs()
+                    )
                 } else {
-                    ""
-                };
-                let status_pill = m
-                    .data
-                    .fit
-                    .coupling_sign_status
-                    .get(k)
-                    .map(|st| {
-                        let dchi2 = m
-                            .data
-                            .fit
-                            .coupling_sign_delta_chi2
-                            .get(k)
-                            .copied()
-                            .unwrap_or(0.0);
+                    let se_html = gc
+                        .se_hz
+                        .map(|se| format_se_html(se, false))
+                        .unwrap_or_else(|| "<span title=\"Not identifiable from fit covariance (rank-deficient direction)\">n.i.</span>".to_string());
+                    let tip = match gc.sign_status {
+                        CouplingSignStatus::GaugeRelative => format!(
+                            "Sign measured relative to convention (global J -> -J is invariant in 1D); delta_chi2={:.2}",
+                            gc.delta_chi2
+                        ),
+                        CouplingSignStatus::Undetermined => format!(
+                            "Only magnitude |J| is measurable from this 1D spectrum (delta_chi2={:.2})",
+                            gc.delta_chi2
+                        ),
+                        CouplingSignStatus::Determined => format!(
+                            "Sign determined (delta_chi2={:.2})",
+                            gc.delta_chi2
+                        ),
+                    };
+                    let status_pill = format!(
+                        " <span class=\"badge badge-collective\" title=\"{}\">{}</span>",
+                        escape_html(&tip),
+                        escape_html(gc.sign_status.short_label())
+                    );
+                    if gc.sign_status == CouplingSignStatus::Undetermined {
                         format!(
-                            " <span class=\"badge badge-collective\" title=\"delta_chi2={dchi2:.2}\">{}</span>",
-                            escape_html(st.short_label())
+                            "<div><code>{}</code>: <strong>|J| = {:.2}</strong> &plusmn; {se_html} Hz{status_pill}</div>",
+                            escape_html(&gc.label),
+                            gc.j_hz.abs()
                         )
-                    })
-                    .unwrap_or_default();
-                format!(
-                    "<div><code>{}-{}</code>: <strong>{:+.2}</strong> &plusmn; {:.2} Hz{sign_badge}{status_pill}</div>",
-                    escape_html(s_i),
-                    escape_html(s_j),
-                    c.j_hz,
-                    se
-                )
+                    } else {
+                        let sign_badge = if gc.j_hz < 0.0 {
+                            " <span class=\"j-neg-pill\">J&lt;0</span>"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "<div><code>{}</code>: <strong>{:+.2}</strong> &plusmn; {se_html} Hz{sign_badge}{status_pill}</div>",
+                            escape_html(&gc.label),
+                            gc.j_hz
+                        )
+                    }
+                }
             })
             .collect();
-        let convention_html = if m.data.fit.sign_convention_note.trim().is_empty() {
+        for warn in &m.data.reciprocity_warnings {
+            couplings_html.push(format!(
+                "<div class=\"badge badge-ambiguous\" style=\"margin-top:3px;\" title=\"Coupled partner signals disagree by > 0.05 Hz\">&Delta;J reciprocity: {}</div>",
+                escape_html(warn)
+            ));
+        }
+        let convention_html = if fit.sign_convention_note.trim().is_empty() {
             String::new()
         } else {
             format!(
                 "<div class=\"muted\" style=\"margin-top:4px;\">{}</div>",
-                escape_html(&m.data.fit.sign_convention_note)
+                escape_html(&fit.sign_convention_note)
             )
         };
 
-        let fwhm_se = m
-            .data
-            .fit
-            .param_std_errors
-            .fwhm_hz_se
-            .map(|se| format!(" &plusmn; {se:.2}"))
-            .unwrap_or_default();
+        let model_tag = if is_provisional {
+            " <span class=\"badge\">provisional</span>"
+        } else if is_first_order {
+            " <span class=\"badge\" title=\"Explicit first-order fit (no active structure)\">First-order</span>"
+        } else {
+            " <span class=\"badge badge-exact\" title=\"Second-order QM spin-Hamiltonian fit\">QM</span>"
+        };
+        let fwhm_se = if is_provisional {
+            String::new()
+        } else if let Some(se) = fit.param_std_errors.fwhm_se() {
+            format!(" &plusmn; {}", format_se_html(se, false))
+        } else {
+            " &plusmn; <span title=\"Linewidth SE not identifiable\">n.i.</span>".to_string()
+        };
+        let rms_sigma_html = match m.data.rms_over_sigma {
+            Some(r) if r > 2.0 => format!(
+                " &bull; <span class=\"badge badge-ambiguous\" title=\"Fit residual RMS exceeds 2x baseline noise sigma; check J-partner assignment or lineshape\">RMS/&sigma;={r:.2}</span>"
+            ),
+            Some(r) => format!(
+                " &bull; <span title=\"Fit residual RMS relative to baseline MAD noise sigma\">RMS/&sigma;={r:.2}</span>"
+            ),
+            None => String::new(),
+        };
         let atoms_str = if m.atom_indices.is_empty() {
-            "&mdash;".to_string()
+            "\u{2014}".to_string()
         } else {
             m.atom_indices
                 .iter()
@@ -2925,12 +3310,12 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
 
         html.push_str(&format!(
             "<tr class=\"multiplet-row\" data-multiplet-id=\"{}\" style=\"cursor:pointer\">\
-             <td><strong>{}</strong><div class=\"muted\"><code>{}</code> &bull; {}</div></td>\
+             <td><strong>{}</strong>{model_tag}<div class=\"muted\"><code>{}</code> &bull; {}</div></td>\
              <td>{:.3}&ndash;{:.3}</td>\
              <td>{}</td>\
              <td>{}{}</td>\
-             <td>{:.2}{fwhm_se} Hz<div class=\"muted\">&eta;={:.2}</div></td>\
-             <td>R&sup2;={:.4}<div class=\"muted\">RMS={:.2e} &bull; flips={}</div></td>\
+             <td>{:.2}{fwhm_se} Hz<div class=\"muted\" title=\"Pseudo-Voigt Gaussian mixing fraction eta (0 = Lorentzian)\">&eta;={:.2}</div></td>\
+             <td>R&sup2;={:.4}<div class=\"muted\" title=\"Sign-flip local minima probed during fitting\">RMS={:.2e}{rms_sigma_html} &bull; flips={}</div></td>\
              <td>{}</td>\
              <td><span class=\"badge badge-{}\">{}</span></td>\
              <td><button type=\"button\" class=\"btn-mini btn-zoom-multiplet\" data-lo=\"{:.6}\" data-hi=\"{:.6}\" data-multiplet-id=\"{}\">Zoom</button></td></tr>\n",
@@ -2940,14 +3325,14 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
             escape_html(m.data.multiplicity.as_deref().unwrap_or(&m.data.nucleus)),
             m.data.lo_ppm,
             m.data.hi_ppm,
-            if spins_html.is_empty() { "&mdash;".to_string() } else { spins_html.join("<br>") },
-            if couplings_html.is_empty() { "&mdash;".to_string() } else { couplings_html.join("") },
+            if spins_html.is_empty() { "\u{2014}".to_string() } else { spins_html.join("<br>") },
+            if couplings_html.is_empty() { "\u{2014}".to_string() } else { couplings_html.join("") },
             convention_html,
-            m.data.fit.lineshape.fwhm_hz,
-            m.data.fit.lineshape.gaussian_fraction,
-            m.data.fit.r_squared,
-            m.data.fit.rms_residual,
-            m.data.fit.sign_flips_tested,
+            fit.lineshape.fwhm_hz,
+            fit.lineshape.gaussian_fraction,
+            fit.r_squared,
+            fit.rms_residual,
+            fit.sign_flips_tested,
             escape_html(&atoms_str),
             m.badge.css_class(),
             escape_html(m.badge.label()),
@@ -3088,7 +3473,7 @@ fn render_html_evidence_and_alternatives_panel(
             let shift_str = l
                 .shift_ppm
                 .map(|s| format!("{s:.3}"))
-                .unwrap_or_else(|| "&mdash;".to_string());
+                .unwrap_or_else(|| "\u{2014}".to_string());
             let atoms_str = if l.atom_indices.is_empty() {
                 String::new()
             } else {
@@ -3197,7 +3582,7 @@ fn render_html_referencing_and_residuals_panel(
             let f1_str = rf
                 .f1_offset_ppm
                 .map(|v| format!("{v:+.4}"))
-                .unwrap_or_else(|| "&mdash;".to_string());
+                .unwrap_or_else(|| "\u{2014}".to_string());
             let (status_cls, status_lbl) = if rf.verified {
                 ("exact-locked", "VERIFIED")
             } else {
@@ -3256,6 +3641,55 @@ fn render_html_referencing_and_residuals_panel(
         }
     }
     html.push_str("</section>\n</div>\n");
+
+    if !input.fit_residual_windows.is_empty() {
+        html.push_str("<section class=\"panel\" id=\"panel-fit-residuals\">\n");
+        html.push_str("<h2>6c. Fit-Residual Windows (Fit-Quality Diagnostics)</h2>\n");
+        html.push_str("<p class=\"panel-caption\">Residual excursions located inside already-fitted multiplet windows (lineshape/model discrepancy diagnostics, not unassigned peaks).</p>\n");
+        html.push_str("<div class=\"table-scroll\">\n<table class=\"dossier-table\">\n<thead><tr><th>Window</th><th>Range (ppm)</th><th>RMS / Max |Res|</th><th>Class</th><th>Notes</th><th>Zoom</th></tr></thead>\n<tbody>\n");
+        for win in &input.fit_residual_windows {
+            html.push_str(&format!(
+                "<tr class=\"fit-residual-row\" data-residual-id=\"{}\"><td><strong>{}</strong><div class=\"muted\">{} ({})</div></td><td>{:.3}&ndash;{:.3}</td><td>{:.2e} / {:.2e}</td><td><span class=\"badge badge-exact\">{}</span></td><td>{}</td><td><button type=\"button\" class=\"btn-mini btn-zoom-multiplet\" data-lo=\"{:.6}\" data-hi=\"{:.6}\">Zoom</button></td></tr>\n",
+                escape_html(&win.id),
+                escape_html(&win.id),
+                escape_html(&win.experiment_label),
+                escape_html(&win.nucleus),
+                win.lo_ppm,
+                win.hi_ppm,
+                win.rms_residual,
+                win.max_abs_residual,
+                escape_html(win.classification.as_deref().unwrap_or("fit_residual")),
+                escape_html(&win.notes),
+                win.lo_ppm,
+                win.hi_ppm
+            ));
+        }
+        html.push_str("</tbody>\n</table>\n</div>\n</section>\n");
+    }
+    if !input.solvent_reference_windows.is_empty() {
+        html.push_str("<section class=\"panel\" id=\"panel-solvent-ref\">\n");
+        html.push_str("<h2>6d. Solvent &amp; Reference Peaks</h2>\n");
+        html.push_str("<p class=\"panel-caption\">Identified solvent residual and chemical-shift reference signals (excluded from the unassigned-signal audit).</p>\n");
+        html.push_str("<div class=\"table-scroll\">\n<table class=\"dossier-table\">\n<thead><tr><th>Window</th><th>Range (ppm)</th><th>RMS / Max |Res|</th><th>Class</th><th>Notes</th><th>Zoom</th></tr></thead>\n<tbody>\n");
+        for win in &input.solvent_reference_windows {
+            html.push_str(&format!(
+                "<tr class=\"solvent-ref-row\" data-residual-id=\"{}\"><td><strong>{}</strong><div class=\"muted\">{} ({})</div></td><td>{:.3}&ndash;{:.3}</td><td>{:.2e} / {:.2e}</td><td><span class=\"badge badge-unassigned\">{}</span></td><td>{}</td><td><button type=\"button\" class=\"btn-mini btn-zoom-multiplet\" data-lo=\"{:.6}\" data-hi=\"{:.6}\">Zoom</button></td></tr>\n",
+                escape_html(&win.id),
+                escape_html(&win.id),
+                escape_html(&win.experiment_label),
+                escape_html(&win.nucleus),
+                win.lo_ppm,
+                win.hi_ppm,
+                win.rms_residual,
+                win.max_abs_residual,
+                escape_html(win.classification.as_deref().unwrap_or("solvent_reference")),
+                escape_html(&win.notes),
+                win.lo_ppm,
+                win.hi_ppm
+            ));
+        }
+        html.push_str("</tbody>\n</table>\n</div>\n</section>\n");
+    }
 }
 
 #[derive(Serialize)]
@@ -3489,6 +3923,8 @@ fn render_html_embedded_json_and_js(
         })
         .collect();
 
+    let has_assignments =
+        !input.evidence.observations.is_empty() || !input.evidence.links.is_empty();
     let payload = JsPayload {
         spectra,
         multiplets,
@@ -3496,7 +3932,11 @@ fn render_html_embedded_json_and_js(
         atoms,
         targets,
         resonances,
-        residuals: &input.unassigned_residuals,
+        residuals: if has_assignments {
+            &input.unassigned_residuals
+        } else {
+            &[]
+        },
     };
     let json_raw = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
     let json_safe = escape_json_for_script(&json_raw);
@@ -3596,6 +4036,8 @@ code {
   letter-spacing: 0.04em;
 }
 .status-ok { background: #065f46; color: #d1fae5; }
+.status-provisional { background: #0369a1; color: #e0f2fe; border: 1px solid #38bdf8; }
+.status-neutral { background: #334155; color: #e2e8f0; border: 1px solid #64748b; }
 .status-warn { background: #991b1b; color: #fee2e2; }
 .status-swap { background: #5b21b6; color: #ede9fe; }
 .status-res { background: #92400e; color: #fef3c7; }
@@ -3726,6 +4168,17 @@ code {
   border-radius: 6px;
   background: #fff;
 }
+.structure-svg-wrap {
+  max-width: 440px;
+  max-height: 290px;
+  margin: 0 auto;
+}
+.structure-svg-wrap svg {
+  max-height: 286px;
+  width: 100%;
+  height: auto;
+  display: block;
+}
 .empty-box {
   padding: 20px;
   text-align: center;
@@ -3766,6 +4219,7 @@ code {
 .badge-collective { background: #ccfbf1; color: #115e59; }
 .badge-ambiguous { background: #fef3c7; color: #92400e; }
 .badge-swap-set { background: #ede9fe; color: #5b21b6; }
+.badge-provisional { background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; }
 .badge-unassigned { background: #e2e8f0; color: #475569; }
 .j-neg-pill {
   display: inline-block;

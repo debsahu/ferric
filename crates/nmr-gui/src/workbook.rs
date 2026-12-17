@@ -27,6 +27,7 @@ use nmr_core::picker::{
     estimate_noise_mad, pick_cube_3d_plane_ridge_safe, pick_cube_3d_ridge_safe,
     sample_cube_3d_trilinear, snap_cube_3d_extremum, Cube3dPickerConfig, CubePeak3D,
 };
+use nmr_core::qm_multiplet::{simulate_qm_transitions, QmCoupling, QmSpin, QmSpinSystem};
 use nmr_core::spectrum::{AxisPpm, Spectrum2D, Spectrum3D};
 use nmr_core::water::{suppress_water_3d, WaterSuppressionConfig, WaterSuppressionOutcome};
 
@@ -716,42 +717,51 @@ fn add_complex_lorentzian(
     let gamma_ppm = (0.5 * fwhm_hz / mhz).max(1e-6);
     let g2 = gamma_ppm * gamma_ppm;
     let inv_pi = 1.0 / PI;
-    for i in 0..axis.size.min(real.len()).min(imag.len()) {
+    for (i, (r_slot, im_slot)) in real
+        .iter_mut()
+        .zip(imag.iter_mut())
+        .take(axis.size)
+        .enumerate()
+    {
         let dp = axis.index_to_ppm(i as f64) - center_ppm;
         let denom = dp * dp + g2;
-        real[i] += integral_area * inv_pi * gamma_ppm / denom;
-        imag[i] += integral_area * inv_pi * (-dp) / denom;
+        *r_slot += integral_area * inv_pi * gamma_ppm / denom;
+        *im_slot += integral_area * inv_pi * (-dp) / denom;
     }
 }
 
-fn add_coupled_multiplet(
+fn add_qm_spin_system_complex(
     real: &mut [f64],
     imag: &mut [f64],
     axis: &AxisPpm,
-    center_ppm: f64,
-    couplings_hz: &[f64],
+    system: &QmSpinSystem,
     fwhm_hz: f64,
-    protons: f64,
 ) {
-    let mhz = axis.obs_mhz.max(60.0);
-    let mut lines: Vec<(f64, f64)> = vec![(center_ppm, protons)];
-    for &j_hz in couplings_hz {
-        let half_j_ppm = 0.5 * j_hz / mhz;
-        let mut next = Vec::with_capacity(lines.len() * 2);
-        for (pos, amp) in lines {
-            next.push((pos + half_j_ppm, 0.5 * amp));
-            next.push((pos - half_j_ppm, 0.5 * amp));
+    let transitions =
+        simulate_qm_transitions(system, 1e-6).expect("showcase QM spin system must validate");
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(transitions.len());
+    for tr in transitions {
+        if let Some((last_ppm, last_amp)) = merged.last_mut() {
+            if (*last_ppm - tr.shift_ppm).abs() <= 1e-7 {
+                let total = *last_amp + tr.intensity;
+                if total > 0.0 {
+                    *last_ppm = (*last_ppm * *last_amp + tr.shift_ppm * tr.intensity) / total;
+                    *last_amp = total;
+                }
+                continue;
+            }
         }
-        lines = next;
+        merged.push((tr.shift_ppm, tr.intensity));
     }
-    for (pos_ppm, amp) in lines {
-        add_complex_lorentzian(real, imag, axis, pos_ppm, fwhm_hz, amp);
+    for (shift_ppm, intensity) in merged {
+        add_complex_lorentzian(real, imag, axis, shift_ppm, fwhm_hz, intensity);
     }
 }
 
 /// Build a textbook `600.13 MHz` `CDCl3` `1D ¹H` small-molecule showcase spectrum
-/// (*Ethyl 2-acetoxybenzoate*, `C11H12O4`, `12 H`) backed by full complex `(real, imag)` data
-/// and pre-normalized multiplet ROI brackets.
+/// (*Ethyl 2-acetoxybenzoate*, `C11H12O4`, `12 H`) simulated from exact reciprocal
+/// quantum-mechanical spin systems (`simulate_qm_transitions`) with causal dispersive `imag`
+/// data for live phasing and pre-normalized multiplet ROI brackets.
 pub fn build_showcase_small_molecule_1h_trace() -> (Trace1d, Vec<RoiRegion1d>) {
     let n_pts = 32_768usize;
     let obs_mhz = 600.13_f64;
@@ -759,42 +769,56 @@ pub fn build_showcase_small_molecule_1h_trace() -> (Trace1d, Vec<RoiRegion1d>) {
     let mut real = vec![0.0_f64; n_pts];
     let mut imag = vec![0.0_f64; n_pts];
 
-    // Aromatic ortho-substituted benzoate spin system (H6 dd, H4 ddd, H5 td, H3 dd)
-    add_coupled_multiplet(&mut real, &mut imag, &axis, 7.98, &[7.9, 1.7], 1.15, 1.0);
-    add_coupled_multiplet(
-        &mut real,
-        &mut imag,
-        &axis,
-        7.54,
-        &[8.2, 7.5, 1.7],
-        1.15,
-        1.0,
-    );
-    add_coupled_multiplet(
-        &mut real,
-        &mut imag,
-        &axis,
-        7.10,
-        &[7.6, 7.6, 1.1],
-        1.15,
-        1.0,
-    );
-    add_coupled_multiplet(&mut real, &mut imag, &axis, 6.94, &[8.2, 1.1], 1.15, 1.0);
+    // 1. Aromatic 4-spin reciprocal system (H-6 7.980, H-4 7.540, H-5 7.100, H-3 6.940)
+    let aromatic_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H-6", 7.980),
+            QmSpin::new("H-4", 7.540),
+            QmSpin::new("H-5", 7.100),
+            QmSpin::new("H-3", 6.940),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 2, 7.90), // J(H-6, H-5)
+            QmCoupling::new(2, 1, 7.50), // J(H-5, H-4)
+            QmCoupling::new(1, 3, 8.20), // J(H-4, H-3)
+            QmCoupling::new(0, 1, 1.70), // J(H-6, H-4)
+            QmCoupling::new(2, 3, 1.10), // J(H-5, H-3)
+        ],
+        field_mhz: obs_mhz,
+    };
+    add_qm_spin_system_complex(&mut real, &mut imag, &axis, &aromatic_sys, 1.15);
 
-    // Ethyl ester (-OCH2CH3: quartet 2H at 4.34 ppm + triplet 3H at 1.37 ppm, J = 7.1 Hz)
-    add_coupled_multiplet(
-        &mut real,
-        &mut imag,
-        &axis,
-        4.34,
-        &[7.1, 7.1, 7.1],
-        1.10,
-        2.0,
-    );
-    add_coupled_multiplet(&mut real, &mut imag, &axis, 1.37, &[7.1, 7.1], 1.10, 3.0);
+    // 2. Ethyl 5-spin reciprocal system (H-10 CH2 @ 4.340, H-11 CH3 @ 1.370, J = 7.10 Hz)
+    let mut ethyl_couplings = Vec::with_capacity(6);
+    for ch2_idx in 0..2 {
+        for ch3_idx in 2..5 {
+            ethyl_couplings.push(QmCoupling::new(ch2_idx, ch3_idx, 7.10));
+        }
+    }
+    let ethyl_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H-10a", 4.340),
+            QmSpin::new("H-10b", 4.340),
+            QmSpin::new("H-11a", 1.370),
+            QmSpin::new("H-11b", 1.370),
+            QmSpin::new("H-11c", 1.370),
+        ],
+        couplings: ethyl_couplings,
+        field_mhz: obs_mhz,
+    };
+    add_qm_spin_system_complex(&mut real, &mut imag, &axis, &ethyl_sys, 1.10);
 
-    // Acetyl methyl (-OCOCH3: singlet 3H at 2.35 ppm)
-    add_coupled_multiplet(&mut real, &mut imag, &axis, 2.35, &[], 1.05, 3.0);
+    // 3. Acetyl methyl singlet (H-15, 3 spins @ 2.350 ppm)
+    let acetyl_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H-15a", 2.350),
+            QmSpin::new("H-15b", 2.350),
+            QmSpin::new("H-15c", 2.350),
+        ],
+        couplings: Vec::new(),
+        field_mhz: obs_mhz,
+    };
+    add_qm_spin_system_complex(&mut real, &mut imag, &axis, &acetyl_sys, 1.05);
 
     // Residual CHCl3 in CDCl3 (7.260 ppm) + internal TMS standard (0.000 ppm)
     add_complex_lorentzian(&mut real, &mut imag, &axis, 7.260, 1.05, 0.14);

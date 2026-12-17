@@ -473,6 +473,8 @@ pub struct OctetDrawPanel {
     pub show_hotkey_legend: bool,
     /// One-step SMILES / MOL / CDXML / InChI quick-paste input buffer.
     pub quick_paste_buffer: String,
+    /// Validation or parse error from the Quick Sketch paste bar (kept open on error).
+    quick_paste_error: Option<String>,
     /// Toggle between classic sketcher drawers and the unified 3-zone small-molecule workbench.
     pub show_unified_workbench: bool,
     /// Enable debounced live 1D `nmr_predict` updates on structure or solvent edits.
@@ -489,6 +491,8 @@ pub struct OctetDrawPanel {
 
     /// Status message displayed in the studio footer/header.
     pub status_msg: String,
+    /// Floating toast notification on sketcher refusal or action (`(message, is_error, expiry_s)`) (`U17`).
+    pub sprout_toast: Option<(String, bool, f64)>,
     /// Optional pluggable hook to `octet_mol` + `octet_analyt`.
     backend: Option<Box<dyn OctetBackendAdapter>>,
 }
@@ -529,9 +533,9 @@ impl OctetDrawPanel {
             loaded_protein_sequence: Vec::new(),
             protein_import_max_res: 8,
             name_or_smiles_input: "aspirin".to_string(),
-            active_text_caption: "NaOH, H2O".to_string(),
-            arrow_above_input: "NaOH, H2O".to_string(),
-            arrow_below_input: "25 C, 95%".to_string(),
+            active_text_caption: "NaOH, H₂O".to_string(),
+            arrow_above_input: "NaOH, H₂O".to_string(),
+            arrow_below_input: "25 °C, 95%".to_string(),
             bracket_sub_input: "n".to_string(),
             show_template_gallery: false,
             template_category_filter: TemplateCategory::Rings,
@@ -573,6 +577,7 @@ impl OctetDrawPanel {
             scene_dirty: true,
             show_hotkey_legend: false,
             quick_paste_buffer: String::new(),
+            quick_paste_error: None,
             show_unified_workbench: false,
             live_auto_predict_1d: true,
             prediction_debounce_secs: 0.08,
@@ -582,11 +587,35 @@ impl OctetDrawPanel {
             prediction_revision: 0,
             current_frame_time_s: 0.0,
             status_msg: "Octet Chemical Studio ready - click/drag to draw bonds, right-click for canvas menu, V to select, 1/2/3/W/H for bond styles.".to_string(),
+            sprout_toast: None,
             backend: None,
         };
         panel.fit_camera_to_scene();
         panel.recompute_live_analytics();
         panel
+    }
+
+    /// Create an Octet studio initialized with **Ethyl 2-acetoxybenzoate** (`C11H12O4`, `12 H`),
+    /// matching the default 600 MHz ¹H workbench demo spectrum (`U6`).
+    pub fn new_ethyl_2_acetoxybenzoate_demo() -> Self {
+        let mut panel = Self::new();
+        panel.load_ethyl_2_acetoxybenzoate_demo();
+        panel
+    }
+
+    /// Replace the active scene with **Ethyl 2-acetoxybenzoate** (`C11H12O4`, `12 H`) without
+    /// altering undo/redo test semantics of [`Self::new`].
+    pub fn load_ethyl_2_acetoxybenzoate_demo(&mut self) {
+        self.scene = build_ethyl_2_acetoxybenzoate_scene(&self.library);
+        self.selected_atoms.clear();
+        self.clear_stale_assignment_and_hover_state();
+        self.active_molecule_index = 0;
+        self.prediction_solvent = "CDCl3".to_string();
+        self.spectrometer_mhz = 600.13;
+        self.name_or_smiles_input = "ethyl 2-acetoxybenzoate".to_string();
+        self.scene_dirty = true;
+        self.fit_camera_to_scene();
+        self.recompute_live_analytics();
     }
 
     /// Connect an [`OctetBackendAdapter`] bridging `octet_mol` and `octet_analyt`.
@@ -683,6 +712,7 @@ impl OctetDrawPanel {
     pub fn set_scene(&mut self, new_scene: RenderScene) {
         self.push_undo();
         self.scene = new_scene;
+        self.quick_paste_error = None;
         self.selected_atoms.clear();
         self.clear_stale_assignment_and_hover_state();
         self.active_molecule_index = 0;
@@ -729,6 +759,16 @@ impl OctetDrawPanel {
         }
     }
 
+    /// Number of undo snapshots currently stored on the sketcher undo stack.
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// Number of redo snapshots currently stored on the sketcher redo stack.
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
+    }
+
     pub fn fit_camera_to_scene(&mut self) {
         if self.scene.atoms.is_empty() {
             self.cam_center_mol = [0.0, 0.0];
@@ -761,20 +801,25 @@ impl OctetDrawPanel {
     // ========================================================================
 
     /// Compute optimal ChemDraw / Octet-Draw next bond direction `(dx, dy)` in molecular y-up space
-    /// from `atom_idx` (including automatic chair axial -> equatorial sprouting!).
+    /// from `atom_idx` (including automatic chair axial -> equatorial sprouting, and always pointing
+    /// outward away from attached ring centroids and neighbor vectors).
     pub fn next_sprout_direction(&self, atom_idx: usize) -> [f64; 2] {
+        if atom_idx >= self.scene.atoms.len() {
+            let a = 30.0_f64.to_radians();
+            return [a.cos(), a.sin()];
+        }
         if let Some(chair_sv) = chair_sprout_vectors(&self.scene, atom_idx) {
             return chair_sv.next_recommended;
         }
         let here = [self.scene.atoms[atom_idx].x, self.scene.atoms[atom_idx].y];
         let mut nbrs: Vec<(usize, BondOrder)> = Vec::new();
         for b in &self.scene.bonds {
-            if b.order == BondOrder::HydrogenBond {
+            if b.order == BondOrder::HydrogenBond || b.a == b.b {
                 continue;
             }
-            if b.a == atom_idx {
+            if b.a == atom_idx && b.b < self.scene.atoms.len() {
                 nbrs.push((b.b, b.order));
-            } else if b.b == atom_idx {
+            } else if b.b == atom_idx && b.a < self.scene.atoms.len() {
                 nbrs.push((b.a, b.order));
             }
         }
@@ -810,6 +855,9 @@ impl OctetDrawPanel {
                 .bonds
                 .iter()
                 .filter_map(|b| {
+                    if b.order == BondOrder::HydrogenBond {
+                        return None;
+                    }
                     if b.a == j && b.b != atom_idx {
                         Some(b.b)
                     } else if b.b == j && b.a != atom_idx {
@@ -842,19 +890,130 @@ impl OctetDrawPanel {
                 cand_b
             };
         }
+
+        // Gather attached ring interior arcs and outward vectors so sprouting never enters a ring.
+        let rings = perceive_small_rings(self.scene.atoms.len(), &self.scene.bonds);
+        struct RingSector {
+            start_ccw: f64,
+            span_ccw: f64,
+            out_unit: [f64; 2],
+        }
+        let wrap_2pi = |ang: f64| -> f64 { ang.rem_euclid(2.0 * PI) };
+        let mut ring_sectors: Vec<RingSector> = Vec::new();
+        for ring in &rings {
+            let Some(pos) = ring.iter().position(|&idx| idx == atom_idx) else {
+                continue;
+            };
+            let len = ring.len();
+            if len < 3 {
+                continue;
+            }
+            let cx = ring.iter().map(|&idx| self.scene.atoms[idx].x).sum::<f64>() / (len as f64);
+            let cy = ring.iter().map(|&idx| self.scene.atoms[idx].y).sum::<f64>() / (len as f64);
+            let ox = here[0] - cx;
+            let oy = here[1] - cy;
+            let ol = ox.hypot(oy);
+            if ol < 1e-6 {
+                continue;
+            }
+            let out_unit = [ox / ol, oy / ol];
+            let n1 = ring[(pos + len - 1) % len];
+            let n2 = ring[(pos + 1) % len];
+            let d1 = unit_to(n1);
+            let d2 = unit_to(n2);
+            let a1 = wrap_2pi(d1[1].atan2(d1[0]));
+            let a2 = wrap_2pi(d2[1].atan2(d2[0]));
+            let ccw_12 = wrap_2pi(a2 - a1);
+            let a_in = wrap_2pi((-oy).atan2(-ox));
+            let in_12 = wrap_2pi(a_in - a1) < ccw_12;
+            let (start_ccw, span_ccw) = if in_12 {
+                (a1, ccw_12)
+            } else {
+                (a2, wrap_2pi(a1 - a2))
+            };
+            ring_sectors.push(RingSector {
+                start_ccw,
+                span_ccw,
+                out_unit,
+            });
+        }
+
+        let is_inside_any_ring = |dir: [f64; 2]| -> bool {
+            let ang = wrap_2pi(dir[1].atan2(dir[0]));
+            ring_sectors.iter().any(|rs| {
+                let off = wrap_2pi(ang - rs.start_ccw);
+                off > 1e-4 && off + 1e-4 < rs.span_ccw
+            })
+        };
+
+        let mut out_ring_sum = [0.0_f64; 2];
+        for rs in &ring_sectors {
+            out_ring_sum[0] += rs.out_unit[0];
+            out_ring_sum[1] += rs.out_unit[1];
+        }
+        let out_ring_len = out_ring_sum[0].hypot(out_ring_sum[1]);
+        let out_ring_dir = (out_ring_len > 1e-5).then(|| {
+            [
+                out_ring_sum[0] / out_ring_len,
+                out_ring_sum[1] / out_ring_len,
+            ]
+        });
+
+        let mut nbr_sum = [0.0_f64; 2];
+        for &(j, _) in &nbrs {
+            let d = unit_to(j);
+            nbr_sum[0] += d[0];
+            nbr_sum[1] += d[1];
+        }
+        let mol_centroid = self.scene.atom_centroid();
+        let away_mol = [here[0] - mol_centroid[0], here[1] - mol_centroid[1]];
+        let away_mol_len = away_mol[0].hypot(away_mol[1]);
+        let away_mol_dir =
+            (away_mol_len > 1e-5).then(|| [away_mol[0] / away_mol_len, away_mol[1] / away_mol_len]);
+
         if nbrs.len() == 2 {
             let d0 = unit_to(nbrs[0].0);
             let d1 = unit_to(nbrs[1].0);
             let sx = d0[0] + d1[0];
             let sy = d0[1] + d1[1];
             let sl = sx.hypot(sy);
-            return if sl < 1e-4 {
-                [-d0[1], d0[0]]
+            let (cand1, cand2) = if sl < 1e-4 {
+                ([-d0[1], d0[0]], [d0[1], -d0[0]])
             } else {
-                [-sx / sl, -sy / sl]
+                ([-sx / sl, -sy / sl], [sx / sl, sy / sl])
             };
+            if !ring_sectors.is_empty() {
+                let in1 = is_inside_any_ring(cand1);
+                let in2 = is_inside_any_ring(cand2);
+                if in1 && !in2 {
+                    return cand2;
+                }
+                if !in1 && in2 {
+                    return cand1;
+                }
+                if let Some(od) = out_ring_dir {
+                    let dot1 = cand1[0] * od[0] + cand1[1] * od[1];
+                    let dot2 = cand2[0] * od[0] + cand2[1] * od[1];
+                    if dot2 > dot1 + 1e-5 {
+                        return cand2;
+                    }
+                    if dot1 > dot2 + 1e-5 {
+                        return cand1;
+                    }
+                    return od;
+                }
+            } else if sl < 1e-4 {
+                if let Some(am) = away_mol_dir {
+                    let dot1 = cand1[0] * am[0] + cand1[1] * am[1];
+                    let dot2 = cand2[0] * am[0] + cand2[1] * am[1];
+                    return if dot2 > dot1 { cand2 } else { cand1 };
+                }
+            }
+            return cand1;
         }
-        // Widest angular sector gap
+
+        // >= 3 neighbors: pick widest angular sector gap outside all attached rings,
+        // preferring outward alignment away from ring centroids and crowded atoms.
         let mut angs: Vec<f64> = nbrs
             .iter()
             .map(|&(j, _)| {
@@ -863,8 +1022,31 @@ impl OctetDrawPanel {
             })
             .collect();
         angs.sort_by(|a, b| a.total_cmp(b));
-        let mut best_gap = -1.0;
-        let mut best_mid = 0.0;
+
+        let crowding_score = |dir: [f64; 2]| -> f64 {
+            let probe = [here[0] + dir[0], here[1] + dir[1]];
+            let mut pen = 0.0_f64;
+            for (idx, a) in self.scene.atoms.iter().enumerate() {
+                if idx == atom_idx || a.is_multi_center() {
+                    continue;
+                }
+                let d2 = (a.x - probe[0]).powi(2) + (a.y - probe[1]).powi(2);
+                if d2 < 4.0 {
+                    pen += 1.0 / d2.max(0.05);
+                }
+            }
+            pen
+        };
+
+        struct SectorCand {
+            dir: [f64; 2],
+            outside_rings: bool,
+            outward_dot: f64,
+            gap: f64,
+            neg_crowding: f64,
+        }
+
+        let mut cands: Vec<SectorCand> = Vec::with_capacity(angs.len());
         for k in 0..angs.len() {
             let a = angs[k];
             let b = if k + 1 < angs.len() {
@@ -872,12 +1054,58 @@ impl OctetDrawPanel {
             } else {
                 angs[0] + 2.0 * PI
             };
-            if b - a > best_gap {
-                best_gap = b - a;
-                best_mid = a + 0.5 * (b - a);
+            let gap = b - a;
+            if gap < 1e-4 {
+                continue;
             }
+            let mid = a + 0.5 * gap;
+            let dir = [mid.cos(), mid.sin()];
+            let outside_rings = !is_inside_any_ring(dir);
+            let outward_dot = if let Some(od) = out_ring_dir {
+                dir[0] * od[0] + dir[1] * od[1]
+            } else if let Some(am) = away_mol_dir {
+                let n_len = nbr_sum[0].hypot(nbr_sum[1]);
+                if n_len > 1e-4 {
+                    -(dir[0] * nbr_sum[0] + dir[1] * nbr_sum[1]) / n_len
+                } else {
+                    dir[0] * am[0] + dir[1] * am[1]
+                }
+            } else {
+                0.0
+            };
+            cands.push(SectorCand {
+                dir,
+                outside_rings,
+                outward_dot,
+                gap,
+                neg_crowding: -crowding_score(dir),
+            });
         }
-        [best_mid.cos(), best_mid.sin()]
+
+        if let Some(best) = cands.into_iter().max_by(|x, y| {
+            x.outside_rings
+                .cmp(&y.outside_rings)
+                .then_with(|| {
+                    if !ring_sectors.is_empty() {
+                        (x.outward_dot > 0.0).cmp(&(y.outward_dot > 0.0))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| {
+                    if (x.gap - y.gap).abs() > 1e-2 {
+                        x.gap.total_cmp(&y.gap)
+                    } else {
+                        x.outward_dot
+                            .total_cmp(&y.outward_dot)
+                            .then_with(|| x.neg_crowding.total_cmp(&y.neg_crowding))
+                    }
+                })
+        }) {
+            best.dir
+        } else {
+            out_ring_dir.unwrap_or([1.0, 0.0])
+        }
     }
 
     /// Snap a dragged bond endpoint `raw_mol` from `start_mol` to nearby atoms or 30° fixed angles.
@@ -1586,15 +1814,94 @@ impl OctetDrawPanel {
         }
     }
 
+    /// Compute implicit hydrogen count for `atom_idx` in `self.scene`
+    /// (aromatic bonds = 1.5, standard valences C=4, N=3, O=2, S=2, P=3, halogens=1,
+    /// accounting for formal charge, bond-order sum, and radicals).
+    pub fn implicit_h_count(&self, atom_idx: usize) -> usize {
+        let Some(a) = self.scene.atoms.get(atom_idx) else {
+            return 0;
+        };
+        if a.is_multi_center() || a.text.is_some() {
+            return 0;
+        }
+        if let Some(eh) = a.explicit_h {
+            return eh as usize;
+        }
+        let n = self.scene.atoms.len();
+        let bond_sum: f64 = self
+            .scene
+            .bonds
+            .iter()
+            .filter(|b| {
+                b.a < n
+                    && b.b < n
+                    && b.a != b.b
+                    && b.order != BondOrder::HydrogenBond
+                    && !self.scene.atoms[b.a].is_multi_center()
+                    && !self.scene.atoms[b.b].is_multi_center()
+                    && (b.a == atom_idx || b.b == atom_idx)
+            })
+            .map(|b| b.order.valence_order())
+            .sum();
+        implicit_hydrogens(&a.label, a.charge, bond_sum, a.radical) as usize
+    }
+
     /// Sprout an explicit connected functional group (`"OH"`, `"OMe"`, `"NH2"`, `"CO2H"`,
     /// `"CF3"`, `"CN"`) onto the hovered/selected atom with standard bond angles.
     pub fn sprout_functional_group(&mut self, group: &str) -> bool {
         let norm = group.trim();
-        let anchor = self
-            .target_atom_indices()
-            .first()
-            .copied()
-            .or_else(|| (!self.scene.atoms.is_empty()).then_some(0));
+        if !matches!(norm, "OH" | "OMe" | "NH2" | "CO2H" | "COOH" | "CF3" | "CN") {
+            return false;
+        }
+
+        let explicit_target = self.target_atom_indices().first().copied();
+        let anchor = if let Some(ai) = explicit_target {
+            if self.implicit_h_count(ai) == 0 {
+                self.status_msg = format!(
+                    "Cannot attach +{norm} on atom #{}: valence satisfied (0 implicit H).",
+                    ai + 1
+                );
+                self.sprout_toast = Some((
+                    self.status_msg.clone(),
+                    true,
+                    self.current_frame_time_s + 4.5,
+                ));
+                return false;
+            }
+            Some(ai)
+        } else if self.scene.atoms.is_empty() {
+            None
+        } else {
+            let sel_u32 = BTreeSet::new();
+            let (_sub, _resolved_idx, _total_mols, parent_map) =
+                extract_active_molecule_subgraph_with_map(
+                    &self.scene,
+                    &sel_u32,
+                    self.active_molecule_index,
+                );
+            let picked = parent_map
+                .iter()
+                .copied()
+                .find(|&ai| self.scene.atoms[ai].label == "C" && self.implicit_h_count(ai) >= 1)
+                .or_else(|| {
+                    parent_map
+                        .iter()
+                        .copied()
+                        .find(|&ai| self.implicit_h_count(ai) >= 1)
+                });
+            let Some(ai) = picked else {
+                self.status_msg = format!(
+                    "Cannot attach +{norm}: no atom in the active molecule has an available implicit H."
+                );
+                self.sprout_toast = Some((
+                    self.status_msg.clone(),
+                    true,
+                    self.current_frame_time_s + 4.5,
+                ));
+                return false;
+            };
+            Some(ai)
+        };
 
         self.push_undo();
         let ai = match anchor {
@@ -1703,6 +2010,7 @@ impl OctetDrawPanel {
         self.selected_atoms.insert(new_idx);
         self.schedule_interactive_analytics();
         self.status_msg = format!("Sprouted -{norm} on atom #{ai}");
+        self.sprout_toast = None;
         true
     }
 
@@ -1958,6 +2266,12 @@ impl OctetDrawPanel {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let now_s = ui.input(|i| i.time);
         self.current_frame_time_s = now_s;
+        if let Some((_, _, exp_t)) = self.sprout_toast {
+            if exp_t.is_finite() && now_s > exp_t {
+                self.sprout_toast = None;
+            }
+        }
+        let toast_anchor = ui.max_rect();
         if self.live_auto_predict_1d {
             if self.pending_live_predict {
                 if !self.tick_debounced_prediction(now_s) {
@@ -2042,6 +2356,65 @@ impl OctetDrawPanel {
         egui::CentralPanel::default().show(ui, |ui| {
             self.draw_interactive_canvas(ui);
         });
+
+        // U17: floating top-right toast overlay on sprout refusal / action feedback
+        if let Some((toast_msg, is_err, _)) = self.sprout_toast.clone() {
+            let mut dismiss = false;
+            let (fill, txt_col, stroke_col) = if is_err {
+                (
+                    egui::Color32::from_rgb(127, 29, 29),
+                    egui::Color32::from_rgb(254, 226, 226),
+                    egui::Color32::from_rgb(239, 68, 68),
+                )
+            } else if dark_mode {
+                (
+                    egui::Color32::from_rgb(6, 78, 59),
+                    egui::Color32::from_rgb(209, 250, 229),
+                    egui::Color32::from_rgb(16, 185, 129),
+                )
+            } else {
+                (
+                    egui::Color32::from_rgb(209, 250, 229),
+                    egui::Color32::from_rgb(6, 78, 59),
+                    egui::Color32::from_rgb(16, 185, 129),
+                )
+            };
+            let toast_w = 460.0_f32.min((toast_anchor.width() * 0.45).max(220.0));
+            egui::Area::new(egui::Id::unique("octet_sketcher_toast_overlay"))
+                .order(egui::Order::Foreground)
+                .pivot(egui::Align2::RIGHT_TOP)
+                .fixed_pos(egui::pos2(
+                    toast_anchor.right() - 12.0,
+                    toast_anchor.top() + 36.0,
+                ))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(fill)
+                        .corner_radius(5.0)
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .stroke(egui::Stroke::new(1.25, stroke_col))
+                        .show(ui, |ui| {
+                            ui.set_max_width(toast_w);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&toast_msg)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(txt_col),
+                                    )
+                                    .wrap(),
+                                );
+                                if ui.small_button("×").clicked() {
+                                    dismiss = true;
+                                }
+                            });
+                        });
+                });
+            if dismiss {
+                self.sprout_toast = None;
+            }
+        }
     }
 
     fn draw_top_workflow_bar(&mut self, ui: &mut egui::Ui) {
@@ -2089,22 +2462,14 @@ impl OctetDrawPanel {
 
             ui.separator();
 
-            ui.checkbox(
-                &mut self.show_right_drawer,
-                egui::RichText::new("Inspector").size(12.5),
-            );
-            ui.checkbox(
-                &mut self.show_bottom_nmr_panel,
-                egui::RichText::new("1D NMR").size(12.5),
-            );
-            ui.checkbox(
-                &mut self.show_unified_workbench,
-                egui::RichText::new("3-Zone NMR").size(12.5),
-            )
-            .on_hover_text("Unified 3-Zone small-molecule QM workbench (1D + Inspector + Tabs)");
-            ui.menu_button(egui::RichText::new("Quick Sketch").size(12.5), |ui| {
-                self.draw_quick_sketch_menu_contents(ui);
-            });
+            egui::containers::menu::MenuButton::new(egui::RichText::new("Quick Sketch").size(12.5))
+                .config(
+                    egui::containers::menu::MenuConfig::new()
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                )
+                .ui(ui, |ui| {
+                    self.draw_quick_sketch_menu_contents(ui);
+                });
             if ui
                 .button(egui::RichText::new("Import / Export").size(12.5))
                 .on_hover_text(
@@ -2149,25 +2514,43 @@ impl OctetDrawPanel {
             }
         });
         ui.separator();
-        ui.label(
+        let paste_lbl = ui.label(
             egui::RichText::new("Paste SMILES / MOL / CDXML")
                 .size(11.5)
                 .strong(),
         );
         ui.horizontal(|ui| {
-            let te = ui.add(
-                egui::TextEdit::singleline(&mut self.quick_paste_buffer)
-                    .hint_text("SMILES, V2000 MOL, or CDXML")
-                    .desired_width(210.0),
-            );
-            let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let te = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.quick_paste_buffer)
+                        .hint_text("SMILES, V2000 MOL, or CDXML")
+                        .desired_width(210.0),
+                )
+                .labelled_by(paste_lbl.id);
+            if te.changed() {
+                self.quick_paste_error = None;
+            }
+            let enter = (te.lost_focus() || te.has_focus())
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.button(egui::RichText::new("Apply").size(11.5)).clicked() || enter {
                 let raw = self.quick_paste_buffer.clone();
-                if self.paste_structure_auto(&raw).is_ok() {
-                    ui.close();
+                match self.paste_structure_auto(&raw) {
+                    Ok(_) => {
+                        self.quick_paste_error = None;
+                        ui.close();
+                    }
+                    Err(err) => {
+                        self.quick_paste_error = Some(err);
+                    }
                 }
             }
         });
+        if let Some(err) = &self.quick_paste_error {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                egui::RichText::new(err).size(11.0),
+            );
+        }
         ui.separator();
         ui.horizontal(|ui| {
             ui.checkbox(
@@ -2181,16 +2564,43 @@ impl OctetDrawPanel {
         });
     }
 
-    /// Draw the compact toggleable floating sketch hotkey legend window.
+    /// Draw the compact toggleable floating sketch hotkey legend window anchored inside the canvas.
     pub fn draw_hotkey_legend_window(&mut self, ctx: &egui::Context) {
+        let canvas_bounds = self.last_canvas_rect.unwrap_or_else(|| {
+            egui::Rect::from_min_size(egui::pos2(16.0, 96.0), egui::vec2(1200.0, 720.0))
+        });
+        self.draw_hotkey_legend_window_in_rect(ctx, canvas_bounds);
+    }
+
+    /// Draw the compact toggleable hotkey legend anchored cleanly inside `bounds_rect` (`U12`).
+    pub fn draw_hotkey_legend_window_in_rect(
+        &mut self,
+        ctx: &egui::Context,
+        bounds_rect: egui::Rect,
+    ) {
         if !self.show_hotkey_legend {
             return;
         }
         let mut open = self.show_hotkey_legend;
+        let anchor_pos = egui::pos2(
+            bounds_rect.left() + 14.0,
+            bounds_rect.top().max(86.0) + 12.0,
+        );
+        let constrain = egui::Rect::from_min_max(
+            egui::pos2(bounds_rect.left() + 4.0, bounds_rect.top().max(80.0)),
+            egui::pos2(
+                bounds_rect.right().max(bounds_rect.left() + 340.0),
+                bounds_rect
+                    .bottom()
+                    .max(bounds_rect.top().max(80.0) + 260.0),
+            ),
+        );
         egui::Window::new("Sketch Hotkeys")
             .open(&mut open)
             .resizable(false)
             .default_width(310.0)
+            .default_pos(anchor_pos)
+            .constrain_to(constrain)
             .show(ctx, |ui| {
                 egui::Grid::new("octet_hotkey_legend_grid")
                     .num_columns(2)
@@ -6635,11 +7045,11 @@ fn build_default_showcase_scene(lib: &TemplateLibrary) -> RenderScene {
         scene.add_bond(SceneBond::double(c_ac, o_ac));
         scene.add_bond(SceneBond::single(c_ac, me_ac));
 
-        // Curved carbonyl pi-bond electron-pushing arrow tucked cleanly to the right of C=O
+        // Curved carbonyl pi-bond electron-pushing arrow positioned clear of both C=O and O glyph
         scene.curved_arrows.push(SceneCurvedArrow::from_chord(
-            [scene.atoms[c_ac].x + 0.22, scene.atoms[c_ac].y - 0.26],
-            [scene.atoms[o_ac].x + 0.26, scene.atoms[o_ac].y + 0.06],
-            0.32,
+            [scene.atoms[c_ac].x + 0.14, scene.atoms[c_ac].y - 0.42],
+            [scene.atoms[o_ac].x + 0.36, scene.atoms[o_ac].y + 0.20],
+            0.28,
             PushingArrowKind::FullTwoElectron,
         ));
 
@@ -6648,8 +7058,8 @@ fn build_default_showcase_scene(lib: &TemplateLibrary) -> RenderScene {
             from: [0.0, 0.3],
             to: [2.6, 0.3],
             kind: ArrowKind::Solid,
-            above_text: Some("NaOH, H2O".to_string()),
-            below_text: Some("25 C, 95%".to_string()),
+            above_text: Some("NaOH, H₂O".to_string()),
+            below_text: Some("25 °C, 95%".to_string()),
             color: None,
         });
 
@@ -6668,6 +7078,68 @@ fn build_default_showcase_scene(lib: &TemplateLibrary) -> RenderScene {
         ));
         scene.add_bond(SceneBond::single(p_base, pc));
         scene.add_bond(SceneBond::single(p_base + 1, poh));
+    }
+    scene
+}
+
+/// Construct a clean, single-species 2D scene for **Ethyl 2-acetoxybenzoate**
+/// (`CCOC(=O)c1ccccc1OC(=O)C`, `C11H12O4`, `12 H`) matching the default 600 MHz ¹H workbench trace.
+pub fn build_ethyl_2_acetoxybenzoate_scene(lib: &TemplateLibrary) -> RenderScene {
+    let mut scene = RenderScene::new();
+    if let Some(bz) = lib.get("benzene") {
+        let base = scene.merge_at(&bz.scene, 0.0, 0.0);
+        // Carboethoxy (-CO2Et) on top vertex (base + 0)
+        let c_est1 = scene.add_atom(SceneAtom::carbon(
+            scene.atoms[base].x,
+            scene.atoms[base].y + 1.0,
+        ));
+        let o_dbl1 = scene.add_atom(SceneAtom::new(
+            "O",
+            scene.atoms[c_est1].x - 0.866,
+            scene.atoms[c_est1].y + 0.5,
+        ));
+        let o_eth = scene.add_atom(SceneAtom::new(
+            "O",
+            scene.atoms[c_est1].x + 0.866,
+            scene.atoms[c_est1].y + 0.5,
+        ));
+        let c_ch2 = scene.add_atom(SceneAtom::carbon(
+            scene.atoms[o_eth].x,
+            scene.atoms[o_eth].y + 1.0,
+        ));
+        let c_ch3 = scene.add_atom(SceneAtom::carbon(
+            scene.atoms[c_ch2].x + 0.866,
+            scene.atoms[c_ch2].y + 0.5,
+        ));
+        scene.add_bond(SceneBond::single(base, c_est1));
+        scene.add_bond(SceneBond::double(c_est1, o_dbl1));
+        scene.add_bond(SceneBond::single(c_est1, o_eth));
+        scene.add_bond(SceneBond::single(o_eth, c_ch2));
+        scene.add_bond(SceneBond::single(c_ch2, c_ch3));
+
+        // Ortho OAc (-OC(=O)CH3) on top-right vertex (base + 1)
+        let o_est = scene.add_atom(SceneAtom::new(
+            "O",
+            scene.atoms[base + 1].x + 0.866,
+            scene.atoms[base + 1].y + 0.5,
+        ));
+        let c_ac = scene.add_atom(SceneAtom::carbon(
+            scene.atoms[o_est].x + 0.866,
+            scene.atoms[o_est].y - 0.5,
+        ));
+        let o_ac = scene.add_atom(SceneAtom::new(
+            "O",
+            scene.atoms[c_ac].x,
+            scene.atoms[c_ac].y - 1.0,
+        ));
+        let me_ac = scene.add_atom(SceneAtom::carbon(
+            scene.atoms[c_ac].x + 0.866,
+            scene.atoms[c_ac].y + 0.5,
+        ));
+        scene.add_bond(SceneBond::single(base + 1, o_est));
+        scene.add_bond(SceneBond::single(o_est, c_ac));
+        scene.add_bond(SceneBond::double(c_ac, o_ac));
+        scene.add_bond(SceneBond::single(c_ac, me_ac));
     }
     scene
 }
@@ -7296,8 +7768,52 @@ pub fn predict_builtin_nmr_1h_13c(
             let h_ppm = if has_carbonyl_o {
                 9.75 // Aldehyde CHO
             } else if is_arom {
-                7.26 + 0.45 * (if adj_to_carbonyl { 1.0 } else { 0.0 }) - 0.32 * (n_oxy as f64)
-                    + 0.07 * ((i % 4) as f64)
+                let mut ortho_co = 0.0_f64;
+                let mut ortho_oxy = 0.0_f64;
+                let mut para_co = 0.0_f64;
+                for &(nb, _) in &adj[i] {
+                    if !arom_atoms.contains(&nb) {
+                        continue;
+                    }
+                    for &(nb2, _) in &adj[nb] {
+                        if nb2 == i || arom_atoms.contains(&nb2) {
+                            continue;
+                        }
+                        if scene.atoms[nb2].label == "O" || scene.atoms[nb2].label == "N" {
+                            ortho_oxy += 1.0;
+                        } else if adj[nb2].iter().any(|&(o, ord)| {
+                            ord == BondOrder::Double && scene.atoms[o].label == "O"
+                        }) {
+                            ortho_co += 1.0;
+                        }
+                    }
+                    // Check para position (3 bonds across 6-ring from i)
+                    for &(nb2, _) in &adj[nb] {
+                        if nb2 == i || !arom_atoms.contains(&nb2) {
+                            continue;
+                        }
+                        for &(p_nb, _) in &adj[nb2] {
+                            if p_nb != nb
+                                && arom_atoms.contains(&p_nb)
+                                && !adj[i].iter().any(|&(a_nb, _)| a_nb == p_nb)
+                            {
+                                for &(ext, _) in &adj[p_nb] {
+                                    if !arom_atoms.contains(&ext)
+                                        && adj[ext].iter().any(|&(o, ord)| {
+                                            ord == BondOrder::Double && scene.atoms[o].label == "O"
+                                        })
+                                    {
+                                        para_co += 1.0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                7.26 + 0.52 * ortho_co - 0.28 * ortho_oxy
+                    + 0.20 * para_co
+                    + 0.45 * (if adj_to_carbonyl { 1.0 } else { 0.0 })
+                    - 0.32 * (n_oxy as f64)
             } else if adj[i].iter().any(|&(_, ord)| ord == BondOrder::Double) {
                 5.55 + 0.65 * (n_oxy as f64)
             } else if adj[i].iter().any(|&(_, ord)| ord == BondOrder::Triple) {
@@ -8366,9 +8882,9 @@ mod tests {
     #[test]
     fn showcase_labels_coherent_and_curved_arrow_has_zero_aabb_overlap() {
         let panel = OctetDrawPanel::new();
-        assert_eq!(panel.arrow_above_input, "NaOH, H2O");
-        assert_eq!(panel.arrow_below_input, "25 C, 95%");
-        assert_eq!(panel.active_text_caption, "NaOH, H2O");
+        assert_eq!(panel.arrow_above_input, "NaOH, H₂O");
+        assert_eq!(panel.arrow_below_input, "25 °C, 95%");
+        assert_eq!(panel.active_text_caption, "NaOH, H₂O");
         assert!(!panel.active_text_caption.contains("Pd"));
 
         let arr = panel
@@ -8376,8 +8892,8 @@ mod tests {
             .reaction_arrows
             .first()
             .expect("showcase reaction arrow");
-        assert_eq!(arr.above_text.as_deref(), Some("NaOH, H2O"));
-        assert_eq!(arr.below_text.as_deref(), Some("25 C, 95%"));
+        assert_eq!(arr.above_text.as_deref(), Some("NaOH, H₂O"));
+        assert_eq!(arr.below_text.as_deref(), Some("25 °C, 95%"));
 
         // Compile curved-arrow-only vs ester-bonds-and-text scenes in raw mol->pt space to verify zero AABB overlap
         let bl = panel.style.bond_length_pt;
@@ -9163,5 +9679,407 @@ mod tests {
         panel.import_from_buffer();
         assert_eq!(panel.experimental_solvent.as_deref(), Some("DMSO-d6"));
         assert_eq!(panel.prediction_solvent_opt(), Some("DMSO-d6"));
+    }
+
+    #[test]
+    fn f7_sprout_without_selection_on_ethyl_2_acetoxybenzoate_picks_valid_ch_outward() {
+        let mut panel = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+        assert_eq!(panel.cached_props.formula_hill, "C11H12O4");
+        assert_eq!(panel.implicit_h_count(0), 0);
+        assert_eq!(panel.implicit_h_count(1), 0);
+        assert_eq!(panel.implicit_h_count(2), 1);
+        assert_eq!(panel.undo_len(), 0);
+        assert_eq!(panel.redo_len(), 0);
+
+        // Benzene ring centroid (atoms 0..6)
+        let ring_cx = (0..6).map(|i| panel.scene.atoms[i].x).sum::<f64>() / 6.0;
+        let ring_cy = (0..6).map(|i| panel.scene.atoms[i].y).sum::<f64>() / 6.0;
+
+        // No selection/hover -> must pick valid CH (never quaternary atom #0) and yield C12H11NO4
+        assert!(panel.sprout_functional_group("CN"));
+        assert_eq!(panel.cached_props.formula_hill, "C12H11NO4");
+        assert_eq!(panel.undo_len(), 1);
+        assert_eq!(panel.redo_len(), 0);
+
+        // Verify no carbon has valence > 4 (bond_order_sum <= 4.0)
+        for ai in 0..panel.scene.atoms.len() {
+            if panel.scene.atoms[ai].label == "C" {
+                let bond_sum: f64 = panel
+                    .scene
+                    .bonds
+                    .iter()
+                    .filter(|b| b.a == ai || b.b == ai)
+                    .map(|b| b.order.valence_order())
+                    .sum();
+                assert!(
+                    bond_sum <= 4.0 + 1e-6,
+                    "Carbon #{ai} has invalid bond-order sum {bond_sum}"
+                );
+            }
+        }
+
+        // Verify newly sprouted C and N lie strictly outward away from ring centroid (dot > 0)
+        let c_idx = panel.scene.atoms.len() - 2;
+        let n_idx = panel.scene.atoms.len() - 1;
+        assert_eq!(panel.scene.atoms[c_idx].label, "C");
+        assert_eq!(panel.scene.atoms[n_idx].label, "N");
+        // Find anchor atom attached to c_idx (other than n_idx)
+        let anchor_idx = panel
+            .scene
+            .bonds
+            .iter()
+            .find_map(|b| {
+                if b.a == c_idx && b.b != n_idx {
+                    Some(b.b)
+                } else if b.b == c_idx && b.a != n_idx {
+                    Some(b.a)
+                } else {
+                    None
+                }
+            })
+            .expect("CN carbon bonded to ring anchor");
+        let anchor = &panel.scene.atoms[anchor_idx];
+        let out_vec = [anchor.x - ring_cx, anchor.y - ring_cy];
+        for new_idx in [c_idx, n_idx] {
+            let na = &panel.scene.atoms[new_idx];
+            let disp = [na.x - anchor.x, na.y - anchor.y];
+            let dot = disp[0] * out_vec[0] + disp[1] * out_vec[1];
+            assert!(
+                dot > 0.0,
+                "Expected outward placement (dot > 0) for atom #{new_idx}, got dot={dot}"
+            );
+            let r_anchor = (anchor.x - ring_cx).hypot(anchor.y - ring_cy);
+            let r_new = (na.x - ring_cx).hypot(na.y - ring_cy);
+            assert!(
+                r_new > r_anchor,
+                "New atom #{new_idx} must lie outside ring radius ({r_new} > {r_anchor})"
+            );
+        }
+    }
+
+    #[test]
+    fn f7_explicit_quaternary_atom_selection_and_hover_refuse_cleanly() {
+        let mut panel = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+        let atoms_before = panel.scene.atoms.len();
+        let bonds_before = panel.scene.bonds.len();
+
+        // Explicit selection on quaternary atom #0 (C1 ester ipso, 0 implicit H)
+        panel.selected_atoms.clear();
+        panel.selected_atoms.insert(0);
+        assert!(!panel.sprout_functional_group("CN"));
+        assert_eq!(panel.scene.atoms.len(), atoms_before);
+        assert_eq!(panel.scene.bonds.len(), bonds_before);
+        assert_eq!(panel.undo_len(), 0);
+        assert_eq!(panel.cached_props.formula_hill, "C11H12O4");
+        assert_eq!(
+            panel.status_msg,
+            "Cannot attach +CN on atom #1: valence satisfied (0 implicit H)."
+        );
+
+        // Hover on quaternary atom #0 without selection also refuses cleanly
+        panel.selected_atoms.clear();
+        panel.hover_target = Some(HoverTarget::Atom(0));
+        assert!(!panel.sprout_functional_group("OH"));
+        assert_eq!(panel.scene.atoms.len(), atoms_before);
+        assert_eq!(panel.scene.bonds.len(), bonds_before);
+        assert_eq!(panel.undo_len(), 0);
+        assert_eq!(
+            panel.status_msg,
+            "Cannot attach +OH on atom #1: valence satisfied (0 implicit H)."
+        );
+    }
+
+    #[test]
+    fn f7_all_six_functional_groups_sprout_outward_and_multi_neighbor_ring_points_outward() {
+        for grp in ["OH", "OMe", "NH2", "CO2H", "CF3", "CN"] {
+            let mut panel = OctetDrawPanel::new();
+            panel.set_scene(RenderScene::new());
+            panel.stamp_quick_ring("benzene");
+            let n_before = panel.scene.atoms.len();
+            let ring_cx = (0..6).map(|i| panel.scene.atoms[i].x).sum::<f64>() / 6.0;
+            let ring_cy = (0..6).map(|i| panel.scene.atoms[i].y).sum::<f64>() / 6.0;
+            panel.selected_atoms.clear();
+            panel.selected_atoms.insert(2);
+            let anchor_pos = [panel.scene.atoms[2].x, panel.scene.atoms[2].y];
+            let out_vec = [anchor_pos[0] - ring_cx, anchor_pos[1] - ring_cy];
+            assert!(panel.sprout_functional_group(grp), "failed to sprout {grp}");
+            for new_idx in n_before..panel.scene.atoms.len() {
+                let na = &panel.scene.atoms[new_idx];
+                let disp = [na.x - anchor_pos[0], na.y - anchor_pos[1]];
+                let dot = disp[0] * out_vec[0] + disp[1] * out_vec[1];
+                assert!(
+                    dot > 0.0,
+                    "Group {grp} atom #{new_idx} pointed inward (dot={dot})"
+                );
+            }
+        }
+
+        // Verify next_sprout_direction on a 3-neighbor ring atom (atom #0 of ethyl 2-acetoxybenzoate
+        // and substituted cyclooctane where interior angle 135° > exterior 112.5°) points outward.
+        let panel = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+        let ring_cx = (0..6).map(|i| panel.scene.atoms[i].x).sum::<f64>() / 6.0;
+        let ring_cy = (0..6).map(|i| panel.scene.atoms[i].y).sum::<f64>() / 6.0;
+        let d0 = panel.next_sprout_direction(0);
+        let out0 = [
+            panel.scene.atoms[0].x - ring_cx,
+            panel.scene.atoms[0].y - ring_cy,
+        ];
+        let dot0 = d0[0] * out0[0] + d0[1] * out0[1];
+        assert!(
+            dot0 > 0.0,
+            "3-neighbor benzene atom #0 sprout direction must point outward, got dot={dot0} ({d0:?})"
+        );
+
+        let mut oct_panel = OctetDrawPanel::new();
+        let mut oct = regular_polygon_scene(8, 0.0, 0.0, 0.5 * PI, false);
+        let sub = oct.add_atom(SceneAtom::carbon(oct.atoms[0].x, oct.atoms[0].y + 1.0));
+        oct.add_bond(SceneBond::single(0, sub));
+        oct_panel.set_scene(oct);
+        let d_oct = oct_panel.next_sprout_direction(0);
+        let out_oct = [oct_panel.scene.atoms[0].x, oct_panel.scene.atoms[0].y];
+        let dot_oct = d_oct[0] * out_oct[0] + d_oct[1] * out_oct[1];
+        assert!(
+            dot_oct > 0.0,
+            "3-neighbor cyclooctane atom #0 must point outward, got dot={dot_oct} ({d_oct:?})"
+        );
+    }
+
+    #[test]
+    fn f7_implicit_h_count_aromatic_heteroatoms_charges_and_preference() {
+        let mut panel = OctetDrawPanel::new();
+        // Aromatic benzene ring with BondOrder::Aromatic (1.5 each) + one methyl substituent on atom 0
+        let mut bz = regular_polygon_scene(6, 0.0, 0.0, 0.5 * PI, false);
+        for b in &mut bz.bonds {
+            b.order = BondOrder::Aromatic;
+        }
+        let me = bz.add_atom(SceneAtom::carbon(bz.atoms[0].x, bz.atoms[0].y + 1.0));
+        bz.add_bond(SceneBond::single(0, me));
+        // Add heteroatom N with +1 charge (NH4+ style: 1 bond to atom 3 -> 3 implicit H)
+        let n_plus = bz.add_atom(SceneAtom {
+            charge: 1,
+            ..SceneAtom::new("N", bz.atoms[3].x, bz.atoms[3].y - 1.0)
+        });
+        bz.add_bond(SceneBond::single(3, n_plus));
+        panel.set_scene(bz);
+
+        assert_eq!(panel.implicit_h_count(0), 0); // 1.5 + 1.5 + 1.0 = 4.0
+        assert_eq!(panel.implicit_h_count(1), 1); // 1.5 + 1.5 = 3.0
+        assert_eq!(panel.implicit_h_count(me), 3); // 1.0 -> 3 H
+        assert_eq!(panel.implicit_h_count(n_plus), 3); // N+ with 1 bond -> 3 H
+
+        // No-selection preference: OCC (O at index 0, C at indices 1 & 2) prefers C over O!
+        let sc_occ = parse_simple_smiles("OCC").expect("OCC");
+        assert_eq!(sc_occ.atoms[0].label, "O");
+        assert_eq!(sc_occ.atoms[1].label, "C");
+        panel.set_scene(sc_occ);
+        assert!(panel.sprout_functional_group("CN"));
+        // If sprouted onto C (not O), O still has 1 H and no O-C bond to nitrile was made
+        assert_eq!(panel.implicit_h_count(0), 1);
+
+        // Fully saturated molecule with 0 implicit H (CCl4) refuses cleanly
+        let sc_ccl4 = builtin_name_or_smiles_to_scene("C(Cl)(Cl)(Cl)Cl", &panel.library)
+            .or_else(|_| {
+                let mut s = RenderScene::new();
+                let c = s.add_atom(SceneAtom::carbon(0.0, 0.0));
+                for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    let cl = s.add_atom(SceneAtom::new("Cl", dx, dy));
+                    s.add_bond(SceneBond::single(c, cl));
+                }
+                Ok::<_, String>(s)
+            })
+            .expect("CCl4");
+        panel.set_scene(sc_ccl4);
+        let undo_before = panel.undo_len();
+        assert!(!panel.sprout_functional_group("OH"));
+        assert_eq!(panel.undo_len(), undo_before);
+    }
+
+    #[test]
+    fn u15_undo_len_and_redo_len_track_sketcher_history() {
+        let mut panel = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+        assert_eq!(panel.undo_len(), 0);
+        assert_eq!(panel.redo_len(), 0);
+
+        assert!(panel.sprout_functional_group("CN"));
+        assert_eq!(panel.undo_len(), 1);
+        assert_eq!(panel.redo_len(), 0);
+
+        assert!(panel.paste_structure_auto("CCO").is_ok());
+        assert_eq!(panel.undo_len(), 2);
+        assert_eq!(panel.redo_len(), 0);
+
+        panel.undo();
+        assert_eq!(panel.undo_len(), 1);
+        assert_eq!(panel.redo_len(), 1);
+        assert_eq!(panel.cached_props.formula_hill, "C12H11NO4");
+
+        panel.redo();
+        assert_eq!(panel.undo_len(), 2);
+        assert_eq!(panel.redo_len(), 0);
+        assert_eq!(panel.cached_props.formula_hill, "C2H6O");
+    }
+
+    #[test]
+    fn b7_quick_sketch_popup_stays_open_on_text_click_and_applies_on_enter() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, panel: &mut OctetDrawPanel| {
+                    panel.ui(ui);
+                },
+                OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo(),
+            );
+
+        let atoms_initial = harness.state().scene.atoms.len();
+        assert_eq!(harness.state().cached_props.formula_hill, "C11H12O4");
+
+        // 1. Open Quick Sketch popup
+        harness.get_by_label("Quick Sketch").click();
+        harness.run();
+
+        // 2. Click inside SMILES input: popup must stay open and canvas must not gain stray atoms
+        {
+            let input = harness.get_by_label("Paste SMILES / MOL / CDXML");
+            input.click();
+        }
+        harness.run();
+        assert_eq!(
+            harness.state().scene.atoms.len(),
+            atoms_initial,
+            "Clicking inside Quick Sketch TextEdit must not leak clicks onto canvas"
+        );
+        assert!(
+            harness
+                .query_by_label("Paste SMILES / MOL / CDXML")
+                .is_some(),
+            "Popup must remain open after clicking inside TextEdit"
+        );
+
+        // 3. Invalid input via Apply keeps popup open and shows an error
+        {
+            let input = harness.get_by_label("Paste SMILES / MOL / CDXML");
+            input.type_text("   ");
+        }
+        harness.get_by_label("Apply").click();
+        harness.run();
+        assert!(
+            harness
+                .query_by_label("Paste SMILES / MOL / CDXML")
+                .is_some(),
+            "Popup must remain open on paste error"
+        );
+        assert!(
+            harness.state().quick_paste_error.is_some(),
+            "Paste error must be captured and displayed"
+        );
+
+        // 4. Invalid input via Enter also keeps popup open and displays the error
+        {
+            let input = harness.get_by_label("Paste SMILES / MOL / CDXML");
+            input.click();
+            input.type_text("???");
+        }
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert!(
+            harness
+                .query_by_label("Paste SMILES / MOL / CDXML")
+                .is_some(),
+            "Popup must remain open when Enter fails"
+        );
+        assert!(harness.state().quick_paste_error.is_some());
+
+        // 5. Valid SMILES + Enter applies structure and closes popup
+        harness.state_mut().quick_paste_buffer.clear();
+        {
+            let input = harness.get_by_label("Paste SMILES / MOL / CDXML");
+            input.click();
+            input.type_text("CCOC(=O)c1ccccc1");
+        }
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+
+        assert_eq!(harness.state().cached_props.formula_hill, "C9H10O2");
+        assert_eq!(harness.state().undo_len(), 1);
+        assert!(harness.state().quick_paste_error.is_none());
+        assert!(
+            harness
+                .query_by_label("Paste SMILES / MOL / CDXML")
+                .is_none(),
+            "Popup must close after successful Enter apply"
+        );
+
+        // 6. Quick Rings and Sprout Functional Group buttons close popup on click
+        harness.get_by_label("Quick Sketch").click();
+        harness.run();
+        harness.get_by_label("Benzene").click();
+        harness.run();
+        assert!(
+            harness
+                .query_by_label("Paste SMILES / MOL / CDXML")
+                .is_none(),
+            "Quick Rings button must close Quick Sketch popup"
+        );
+
+        harness.get_by_label("Quick Sketch").click();
+        harness.run();
+        harness.get_by_label("CN").click();
+        harness.run();
+        assert!(
+            harness
+                .query_by_label("Paste SMILES / MOL / CDXML")
+                .is_none(),
+            "Sprout Functional Group button must close Quick Sketch popup"
+        );
+    }
+
+    #[test]
+    fn u17_quaternary_sprout_refusal_sets_and_renders_floating_toast() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut panel = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+        panel.selected_atoms.clear();
+        panel.selected_atoms.insert(0);
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, p: &mut OctetDrawPanel| {
+                    p.ui(ui);
+                },
+                panel,
+            );
+
+        harness.get_by_label("Quick Sketch").click();
+        harness.run();
+        harness.get_by_label("CN").click();
+        harness.run();
+
+        let (msg, is_err, _) = harness
+            .state()
+            .sprout_toast
+            .as_ref()
+            .expect("refusal must populate sprout_toast")
+            .clone();
+        assert!(is_err);
+        assert!(msg.contains("Cannot attach +CN on atom #1"));
+        assert!(
+            harness
+                .query_by_label_contains("Cannot attach +CN on atom #1")
+                .is_some(),
+            "floating toast must visibly render the refusal message"
+        );
+
+        harness.get_by_label("×").click();
+        harness.run();
+        assert!(harness.state().sprout_toast.is_none());
     }
 }

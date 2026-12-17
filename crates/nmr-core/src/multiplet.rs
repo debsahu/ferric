@@ -1363,11 +1363,32 @@ pub fn analyze_multiplet_peaks(
         }
     }
 
+    if obs_hz.len() == 6 {
+        if let Some(ddd_env) =
+            fit_coalesced_ddd_envelope_6(&obs_hz, &obs_norm, &merged, eta_max, config)
+        {
+            let replace = match &best_fit {
+                None => true,
+                Some(prev) => ddd_env.selection_loss < prev.selection_loss,
+            };
+            if replace {
+                best_fit = Some(ddd_env);
+            }
+        }
+    }
+
     if let Some(fit) = best_fit {
         let center_ppm = fit.center_hz / spectrometer_mhz;
         let ab_zeeman_ppm = compute_ab_zeeman_ppm(fit.center_hz, &fit.couplings, spectrometer_mhz);
         let tree_levels = build_tree_levels(fit.center_hz, &fit.couplings, fit.linear_beta);
-        let hoye_peeled_j_hz = if !best_hoye_peeled.is_empty() {
+        let hoye_peeled_j_hz = if !best_hoye_peeled.is_empty()
+            && best_hoye_peeled.len()
+                == fit
+                    .couplings
+                    .iter()
+                    .map(|c| c.equivalent_partners)
+                    .sum::<usize>()
+        {
             best_hoye_peeled
         } else {
             expand_elementary_js(&fit.couplings)
@@ -2252,12 +2273,16 @@ fn generate_initial_j_seeds(
         }
         3 => {
             // `ddd`: mults == [1, 1, 1]. In every `ddd` (`J_1 > J_2 > J_3`),
-            // `obs_hz[0] - obs_hz[1] == J_3` and `obs_hz[0] - obs_hz[2] == J_2`!
+            // `obs_hz[0] - obs_hz[1] == J_3` and `obs_hz[0] - obs_hz[2] == J_2` (or mirrored upfield).
             if k >= 4 {
                 let j3 = 0.5 * ((obs_hz[0] - obs_hz[1]) + (obs_hz[k - 2] - obs_hz[k - 1]));
                 let j2 = 0.5 * ((obs_hz[0] - obs_hz[2]) + (obs_hz[k - 3] - obs_hz[k - 1]));
                 let j1 = span - j2 - j3;
                 push_seed(&mut seeds, vec![j1, j2, j3]);
+                for j2_side in [obs_hz[0] - obs_hz[2], obs_hz[k - 3] - obs_hz[k - 1]] {
+                    let j1_side = span - j2_side - j3;
+                    push_seed(&mut seeds, vec![j1_side, j2_side, j3]);
+                }
             }
             for i2 in 2..k.min(5) {
                 let j3 = obs_hz[0] - obs_hz[1];
@@ -2576,7 +2601,33 @@ fn fit_multiplet_hypothesis(
         return None;
     }
 
-    // Build `CouplingConstant` entries & `LeaningSummary`
+    Some(build_evaluated_tree_fit(
+        cls,
+        center_hz,
+        &js,
+        &etas,
+        linear_beta,
+        freq_rmsd_hz,
+        intensity_rmsd,
+        eta_max,
+        config,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_evaluated_tree_fit(
+    cls: MultipletClass,
+    center_hz: f64,
+    js: &[f64],
+    etas: &[f64],
+    linear_beta: f64,
+    freq_rmsd_hz: f64,
+    intensity_rmsd: f64,
+    eta_max: f64,
+    config: &MultipletConfig,
+) -> EvaluatedTreeFit {
+    let mults = cls.coupling_multiplicities();
+    let g = mults.len();
     let mut couplings = Vec::with_capacity(g);
     let mut strongest_abs_eta = 0.0_f64;
     let mut strongest_signed_eta = 0.0_f64;
@@ -2637,12 +2688,12 @@ fn fit_multiplet_hypothesis(
         None
     };
 
-    // Occam parsimony penalty (`0.008 * g`) prefers e.g. `t` (1 J) over `dd` (2 Js) when J1 ~= J2
+    // Occam parsimony penalty (`0.015 * g`) prefers e.g. `t` (1 J) over `dd` (2 Js) when J1 ~= J2
     let selection_loss = (freq_rmsd_hz / config.freq_tol_hz.max(0.05)).powi(2)
         + (intensity_rmsd / config.intensity_rmsd_tol.max(0.02)).powi(2)
         + 0.015 * (g as f64);
 
-    Some(EvaluatedTreeFit {
+    EvaluatedTreeFit {
         class: cls,
         center_hz,
         couplings,
@@ -2657,7 +2708,263 @@ fn fit_multiplet_hypothesis(
             linear_roofing_slope_per_hz: linear_beta,
         },
         selection_loss,
-    })
+    }
+}
+
+/// Evaluate a coalesced 6-maximum `ddd` (`J_1 > J_2 > J_3`) Lorentzian lineshape hypothesis where
+/// the inner doublet-of-doublets pair (`|J_1 - J_2| > equal_j_tol_hz`) partially coalesces at
+/// realistic NMR linewidths (`FWHM ~ 1.0..1.4 Hz`), producing an inner splitting narrower than
+/// the outer doublet and attenuated central peak heights that `td` (`J_1 == J_2`) cannot fit.
+fn fit_coalesced_ddd_envelope_6(
+    obs_hz: &[f64],
+    obs_norm: &[f64],
+    peaks: &[MultipletSubPeak],
+    eta_max: f64,
+    config: &MultipletConfig,
+) -> Option<EvaluatedTreeFit> {
+    if obs_hz.len() != 6 || obs_norm.len() != 6 || peaks.len() != 6 {
+        return None;
+    }
+    let span = obs_hz[0] - obs_hz[5];
+    let j_out = 0.5 * ((obs_hz[0] - obs_hz[1]) + (obs_hz[4] - obs_hz[5]));
+    if j_out < config.min_j_hz || span <= 2.0 * j_out + 2.0 * config.min_j_hz {
+        return None;
+    }
+
+    let mut outer_fwhms: Vec<f64> = [0usize, 1, 4, 5]
+        .iter()
+        .filter_map(|&i| peaks[i].fwhm_hz)
+        .filter(|&w| w.is_finite() && w > 0.25 && w < 8.0)
+        .collect();
+    outer_fwhms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let w_cands: Vec<f64> = if outer_fwhms.is_empty() {
+        vec![1.00, 1.15, 1.35]
+    } else {
+        let w0 = outer_fwhms[outer_fwhms.len() / 2];
+        vec![
+            (0.92 * w0).clamp(0.4, 5.0),
+            w0.clamp(0.4, 5.0),
+            (1.08 * w0).clamp(0.4, 5.0),
+        ]
+    };
+
+    let i_hi = (obs_norm[0] + obs_norm[1]).max(1e-9);
+    let i_lo = (obs_norm[4] + obs_norm[5]).max(1e-9);
+    let r_out = (i_hi / i_lo).clamp(0.25, 4.0);
+    let eta_est = ((r_out.sqrt() - 1.0) / (r_out.sqrt() + 1.0)).clamp(-eta_max, eta_max);
+    let eta_cands: Vec<(f64, f64)> = if eta_est.abs() < 0.05 {
+        vec![(0.0, 0.0)]
+    } else {
+        vec![
+            (0.0, 0.0),
+            (eta_est, 0.0),
+            (eta_est, -0.5 * eta_est),
+            (eta_est, eta_est),
+        ]
+    };
+
+    let d_min = (config.equal_j_tol_hz + 0.02).max(0.37);
+    let center_0 = 0.5 * (obs_hz[0] + obs_hz[5]);
+    let grid_hi = obs_hz[0] + 0.6;
+    let grid_lo = obs_hz[5] - 0.6;
+
+    let eval_6 = |center_hz: f64,
+                  js: [f64; 3],
+                  etas: [f64; 3],
+                  fwhm_hz: f64|
+     -> Option<(f64, f64, f64, f64)> {
+        let mut lines = [(0.0_f64, 0.0_f64); 8];
+        let mut idx = 0usize;
+        for s1 in [-0.5_f64, 0.5] {
+            let w1 = if s1 > 0.0 {
+                0.5 * (1.0 + etas[0])
+            } else {
+                0.5 * (1.0 - etas[0])
+            };
+            for s2 in [-0.5_f64, 0.5] {
+                let w2 = w1
+                    * if s2 > 0.0 {
+                        0.5 * (1.0 + etas[1])
+                    } else {
+                        0.5 * (1.0 - etas[1])
+                    };
+                for s3 in [-0.5_f64, 0.5] {
+                    let w3 = w2
+                        * if s3 > 0.0 {
+                            0.5 * (1.0 + etas[2])
+                        } else {
+                            0.5 * (1.0 - etas[2])
+                        };
+                    lines[idx] = (center_hz + s1 * js[0] + s2 * js[1] + s3 * js[2], w3);
+                    idx += 1;
+                }
+            }
+        }
+        let hwhm = 0.5 * fwhm_hz;
+        let h2 = hwhm * hwhm;
+        let step = 0.04_f64;
+        let n_grid = (((grid_hi - grid_lo) / step).ceil() as usize).clamp(32, 1200);
+        let dx = (grid_hi - grid_lo) / ((n_grid - 1) as f64);
+        let mut ys = Vec::with_capacity(n_grid);
+        for gi in 0..n_grid {
+            let x = grid_hi - (gi as f64) * dx;
+            let mut sum = 0.0;
+            for &(nu, w) in &lines {
+                let d = x - nu;
+                sum += w * h2 / (d * d + h2);
+            }
+            ys.push(sum);
+        }
+        let mut pks = [(0.0_f64, 0.0_f64); 6];
+        let mut pk_count = 0usize;
+        for gi in 1..(n_grid - 1) {
+            let y0 = ys[gi];
+            if y0 >= ys[gi - 1] && y0 > ys[gi + 1] {
+                if pk_count >= 6 {
+                    return None;
+                }
+                let denom = ys[gi - 1] - 2.0 * y0 + ys[gi + 1];
+                let sub = if denom.abs() > 1e-18 {
+                    (0.5 * (ys[gi - 1] - ys[gi + 1]) / denom).clamp(-0.5, 0.5)
+                } else {
+                    0.0
+                };
+                // Grid descends in frequency: +gi moves by -dx
+                let x = grid_hi - ((gi as f64) + sub) * dx;
+                let h = y0 - 0.25 * (ys[gi - 1] - ys[gi + 1]) * sub;
+                pks[pk_count] = (x, h.max(y0));
+                pk_count += 1;
+            }
+        }
+        if pk_count != 6 {
+            return None;
+        }
+        let sum_h: f64 = pks.iter().map(|p| p.1).sum::<f64>().max(1e-30);
+        let mut sum_f2 = 0.0;
+        let mut max_f = 0.0_f64;
+        let mut sum_i2 = 0.0;
+        for ((&(pred_x, pred_h), &obs_x), &obs_w) in
+            pks.iter().zip(obs_hz.iter()).zip(obs_norm.iter())
+        {
+            let df = obs_x - pred_x;
+            max_f = max_f.max(df.abs());
+            sum_f2 += df * df;
+            let di = (pred_h / sum_h) - obs_w;
+            sum_i2 += di * di;
+        }
+        let freq_rmsd = (sum_f2 / 6.0).sqrt();
+        let int_rmsd = (sum_i2 / 6.0).sqrt();
+        let loss = (freq_rmsd / config.freq_tol_hz.max(0.05)).powi(2)
+            + (int_rmsd / config.intensity_rmsd_tol.max(0.02)).powi(2);
+        Some((loss, freq_rmsd, int_rmsd, max_f))
+    };
+
+    struct BestEnv {
+        loss: f64,
+        center: f64,
+        d: f64,
+        j3: f64,
+        etas: [f64; 3],
+        w: f64,
+        freq_rmsd: f64,
+        int_rmsd: f64,
+        max_f: f64,
+    }
+    let mut best: Option<BestEnv> = None;
+
+    for &w in &w_cands {
+        for &d in &[0.40_f64, 0.55, 0.70, 0.85, 1.05, 1.30] {
+            if d < d_min {
+                continue;
+            }
+            for &j3_off in &[-0.15_f64, 0.0, 0.08, 0.18] {
+                let j3 = (j_out + j3_off).max(config.min_j_hz);
+                let j1 = 0.5 * (span - j3 + d);
+                let j2 = 0.5 * (span - j3 - d);
+                if j2 < j3 + config.equal_j_tol_hz || j1 > config.max_j_hz {
+                    continue;
+                }
+                for &(e1, e2) in &eta_cands {
+                    let etas = [e1, e2, 0.0];
+                    if let Some((loss, f_rmsd, i_rmsd, max_f)) =
+                        eval_6(center_0, [j1, j2, j3], etas, w)
+                    {
+                        if best.as_ref().is_none_or(|b| loss < b.loss) {
+                            best = Some(BestEnv {
+                                loss,
+                                center: center_0,
+                                d,
+                                j3,
+                                etas,
+                                w,
+                                freq_rmsd: f_rmsd,
+                                int_rmsd: i_rmsd,
+                                max_f,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cur = best?;
+    // Local coordinate polish on (d, j3, center)
+    for step in [0.08_f64, 0.03] {
+        for _ in 0..2 {
+            for (dd, dj3, dc) in [
+                (step, 0.0, 0.0),
+                (-step, 0.0, 0.0),
+                (0.0, step, 0.0),
+                (0.0, -step, 0.0),
+                (0.0, 0.0, step),
+                (0.0, 0.0, -step),
+            ] {
+                let nd = (cur.d + dd).max(d_min);
+                let nj3 = (cur.j3 + dj3).max(config.min_j_hz);
+                let nc = cur.center + dc;
+                let j1 = 0.5 * (span - nj3 + nd);
+                let j2 = 0.5 * (span - nj3 - nd);
+                if j2 < nj3 + config.equal_j_tol_hz || j1 > config.max_j_hz {
+                    continue;
+                }
+                if let Some((loss, f_rmsd, i_rmsd, max_f)) =
+                    eval_6(nc, [j1, j2, nj3], cur.etas, cur.w)
+                {
+                    if loss < cur.loss {
+                        cur.loss = loss;
+                        cur.center = nc;
+                        cur.d = nd;
+                        cur.j3 = nj3;
+                        cur.freq_rmsd = f_rmsd;
+                        cur.int_rmsd = i_rmsd;
+                        cur.max_f = max_f;
+                    }
+                }
+            }
+        }
+    }
+
+    if cur.freq_rmsd > config.freq_tol_hz
+        || cur.max_f > 1.75 * config.freq_tol_hz
+        || cur.int_rmsd > config.intensity_rmsd_tol
+    {
+        return None;
+    }
+
+    let j1 = 0.5 * (span - cur.j3 + cur.d);
+    let j2 = 0.5 * (span - cur.j3 - cur.d);
+    Some(build_evaluated_tree_fit(
+        MultipletClass::DoubletOfDoubletOfDoublets,
+        cur.center,
+        &[j1, j2, cur.j3],
+        &cur.etas,
+        0.0,
+        cur.freq_rmsd,
+        cur.int_rmsd,
+        eta_max,
+        config,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2713,7 +3020,9 @@ fn compute_ab_zeeman_ppm(
     shift_hz / spectrometer_mhz
 }
 
-fn build_tree_levels(
+/// Build top-down recursive splitting tree levels from `center_hz`, descending `couplings`, and
+/// linear roofing envelope slope `linear_beta`.
+pub fn build_tree_levels(
     center_hz: f64,
     couplings: &[CouplingConstant],
     linear_beta: f64,
@@ -5018,4 +5327,75 @@ pub fn auto_assign_1h_multiplets(
     }
 
     table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b6_ddd_82_75_17_not_collapsed_to_td_while_symmetric_76_76_11_stays_td() {
+        let cfg = MultipletConfig::default();
+        let mhz = 600.13;
+
+        // 1. Ideal 8-line sub-peaks for `ddd` (J = 8.2, 7.5, 1.7 Hz) -> "ddd"
+        let peaks_ddd = synthesize_multiplet_peaks(
+            7.54,
+            mhz,
+            &[(1, 8.2, None), (1, 7.5, None), (1, 1.7, None)],
+            1.15,
+        );
+        let ana_ddd_peaks = analyze_multiplet_peaks(&peaks_ddd, mhz, &cfg).expect("ddd peaks");
+        assert_eq!(
+            ana_ddd_peaks.class,
+            MultipletClass::DoubletOfDoubletOfDoublets
+        );
+        assert_eq!(ana_ddd_peaks.label, "ddd");
+
+        // 2. Continuous 1D spectrum at realistic 1.15 Hz FWHM (6 local maxima due to inner coalescence) -> still "ddd"!
+        let n_pts = 4001usize;
+        let grid: Vec<f64> = (0..n_pts)
+            .map(|i| 7.62 - 0.16 * (i as f64) / ((n_pts - 1) as f64))
+            .collect();
+        let trace_ddd = synthesize_multiplet_spectrum(&grid, &peaks_ddd, mhz, 1.15, 0.0);
+        let ana_ddd_cont =
+            analyze_multiplet_region(&grid, &trace_ddd, 7.60, 7.48, mhz, &cfg).expect("ddd region");
+        assert_eq!(
+            ana_ddd_cont.class,
+            MultipletClass::DoubletOfDoubletOfDoublets,
+            "continuous 1.15 Hz FWHM ddd [8.2, 7.5, 1.7] must emit ddd, got {} ({:?})",
+            ana_ddd_cont.label,
+            ana_ddd_cont.j_values_hz()
+        );
+        let js_ddd = ana_ddd_cont.j_values_hz();
+        assert_eq!(js_ddd.len(), 3);
+        assert!((js_ddd[0] - 8.2).abs() < 0.15, "J1={}", js_ddd[0]);
+        assert!((js_ddd[1] - 7.5).abs() < 0.15, "J2={}", js_ddd[1]);
+        assert!((js_ddd[2] - 1.7).abs() < 0.15, "J3={}", js_ddd[2]);
+
+        // Public build_tree_levels rebuilds 4 levels (root + 3 couplings)
+        let levels = build_tree_levels(7.54 * mhz, &ana_ddd_cont.couplings, 0.0);
+        assert_eq!(levels.len(), 4);
+
+        // 3. Symmetric [7.6, 7.6, 1.1] Hz at both ideal peaks & continuous 1.15 Hz FWHM -> "td"
+        let peaks_td =
+            synthesize_multiplet_peaks(7.10, mhz, &[(2, 7.6, None), (1, 1.1, None)], 1.15);
+        let ana_td_peaks = analyze_multiplet_peaks(&peaks_td, mhz, &cfg).expect("td peaks");
+        assert_eq!(ana_td_peaks.class, MultipletClass::TripletOfDoublets);
+        assert_eq!(ana_td_peaks.label, "td");
+
+        let grid_td: Vec<f64> = (0..n_pts)
+            .map(|i| 7.18 - 0.16 * (i as f64) / ((n_pts - 1) as f64))
+            .collect();
+        let trace_td = synthesize_multiplet_spectrum(&grid_td, &peaks_td, mhz, 1.15, 0.0);
+        let ana_td_cont = analyze_multiplet_region(&grid_td, &trace_td, 7.16, 7.04, mhz, &cfg)
+            .expect("td region");
+        assert_eq!(
+            ana_td_cont.class,
+            MultipletClass::TripletOfDoublets,
+            "symmetric [7.6, 7.6, 1.1] must emit td, got {} ({:?})",
+            ana_td_cont.label,
+            ana_td_cont.j_values_hz()
+        );
+    }
 }

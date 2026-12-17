@@ -547,3 +547,316 @@ fn cli_nmr1d_qm_fit_help_and_fail_closed_validation() {
         .expect("run missing spin-system");
     assert!(!missing_sys.status.success());
 }
+
+#[test]
+fn cli_nmr1d_qm_fit_f6_scoped_help_only() {
+    let qm_help = Command::new(ferric_bin())
+        .args(["nmr1d", "qm-fit", "--help"])
+        .output()
+        .expect("run nmr1d qm-fit --help");
+    assert!(qm_help.status.success());
+    let txt = String::from_utf8_lossy(&qm_help.stdout);
+    assert!(
+        txt.contains("ferric nmr1d qm-fit"),
+        "missing qm-fit header: {txt}"
+    );
+    assert!(txt.contains("--strict"), "missing --strict option: {txt}");
+    assert!(txt.contains("--try-sign-flips"));
+    assert!(
+        !txt.contains("ferric nmr1d process"),
+        "F6 leaked process help"
+    );
+    assert!(
+        !txt.contains("ferric nmr1d multiplet"),
+        "F6 leaked multiplet help"
+    );
+    assert!(!txt.contains("ferric nmr1d qnmr"), "F6 leaked qnmr help");
+    assert!(
+        !txt.contains("ferric nmr1d dossier"),
+        "F6 leaked dossier help"
+    );
+}
+
+#[test]
+fn cli_nmr1d_qm_fit_f1_ni_f5_clamped_warnings_unreliable_and_strict_exit() {
+    let tmp = ScopedTempDir::new("f1_f5_warnings");
+    let field_mhz = 500.0;
+    let true_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("Ha", 4.310),
+            QmSpin::new("Hb", 4.265),
+            QmSpin::passive("X", 112.0),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, -12.40),
+            QmCoupling::new(0, 2, 8.60),
+            QmCoupling::new(1, 2, -2.60),
+        ],
+        field_mhz,
+    };
+    let ls = QmLineshapeConfig::default();
+    let tr = simulate_qm_transitions(&true_sys, 1e-7).expect("simulate");
+    let ppm_grid: Vec<f64> = (0..220)
+        .map(|i| 4.18 + (0.22 * (i as f64)) / 219.0)
+        .collect();
+    let mut obs = evaluate_qm_spectrum(&ppm_grid, &tr, field_mhz, &ls);
+    for (idx, y) in obs.iter_mut().enumerate() {
+        *y += (((idx * 73 + 17) % 100) as f64 - 50.0) * 1e-4;
+    }
+
+    // F10 / F9: Passive/fixed spins must render "(fixed)" (never "+/- n.i. ppm (passive)"),
+    // while an active rank-deficient parameter (unobservable passive-passive J(P1, P2)) must
+    // render "+/- n.i." in stdout and "j_se_hz=n.i." in TSV, and finite SEs use 2 sig figs.
+    let passive_json = tmp.path.join("passive_se.json");
+    let passive_tsv = tmp.path.join("passive_se.tsv");
+    let ok_in = json!({
+        "name": "abx_passive_ni",
+        "field_mhz": field_mhz,
+        "ppm_grid": ppm_grid,
+        "observed": obs,
+        "spin_system": {
+            "spins": [
+                {"label": "Ha", "shift_ppm": 4.310, "active": true},
+                {"label": "Hb", "shift_ppm": 4.265, "active": true},
+                {"label": "P1", "shift_ppm": 112.0, "active": false},
+                {"label": "P2", "shift_ppm": 118.0, "active": false}
+            ],
+            "couplings": [
+                {"spin_i": 0, "spin_j": 1, "j_hz": -12.0},
+                {"spin_i": 0, "spin_j": 2, "j_hz": 8.4},
+                {"spin_i": 1, "spin_j": 2, "j_hz": -2.5},
+                {"spin_i": 2, "spin_j": 3, "j_hz": 5.0}
+            ]
+        }
+    });
+    fs::write(&passive_json, serde_json::to_string(&ok_in).unwrap()).unwrap();
+    let ni_out = Command::new(ferric_bin())
+        .args([
+            "nmr1d",
+            "qm-fit",
+            "--in",
+            passive_json.to_str().unwrap(),
+            "--out",
+            passive_tsv.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run passive fixed + rank-deficient n.i. check");
+    assert!(ni_out.status.success());
+    let ni_stdout = String::from_utf8_lossy(&ni_out.stdout);
+    assert!(
+        ni_stdout.contains("ppm (fixed)"),
+        "expected (fixed) on passive spin: {ni_stdout}"
+    );
+    assert!(
+        !ni_stdout.contains("(passive)"),
+        "must not print (passive) anymore: {ni_stdout}"
+    );
+    assert!(
+        ni_stdout.contains("+/- n.i. Hz"),
+        "expected n.i. on rank-deficient active coupling J(P1, P2): {ni_stdout}"
+    );
+    assert!(
+        !ni_stdout.contains("+/- 0.00000") && !ni_stdout.contains("+/- 0.000 "),
+        "must never print collapsed zero SEs: {ni_stdout}"
+    );
+    let tsv_txt = fs::read_to_string(&passive_tsv).unwrap();
+    assert!(
+        tsv_txt.contains("shift_se_ppm=fixed"),
+        "expected shift_se_ppm=fixed on passive spin in TSV: {tsv_txt}"
+    );
+    assert!(
+        tsv_txt.contains("j_se_hz=n.i."),
+        "expected j_se_hz=n.i. on rank-deficient coupling in TSV: {tsv_txt}"
+    );
+
+    // F8: Two-spin AB coupling has Undetermined sign -> CLI stdout must print `|J| = ...` without +/- sign
+    let ab_only_json = tmp.path.join("ab_undet.json");
+    let ab_sys = QmSpinSystem {
+        spins: vec![QmSpin::new("Ha", 4.25), QmSpin::new("Hb", 4.20)],
+        couplings: vec![QmCoupling::new(0, 1, -11.2)],
+        field_mhz: 400.0,
+    };
+    let ab_grid: Vec<f64> = (0..220).map(|i| 4.14 + (i as f64) * 0.0008).collect();
+    let ab_tr = simulate_qm_transitions(&ab_sys, 1e-9).unwrap();
+    let ab_obs = evaluate_qm_spectrum(&ab_grid, &ab_tr, 400.0, &QmLineshapeConfig::default());
+    let ab_in = json!({
+        "name": "ab_undet",
+        "field_mhz": 400.0,
+        "ppm_grid": ab_grid,
+        "observed": ab_obs,
+        "spin_system": {
+            "spins": [
+                {"label": "Ha", "shift_ppm": 4.25, "active": true},
+                {"label": "Hb", "shift_ppm": 4.20, "active": true}
+            ],
+            "couplings": [
+                {"spin_i": 0, "spin_j": 1, "j_hz": -11.2}
+            ]
+        }
+    });
+    fs::write(&ab_only_json, serde_json::to_string(&ab_in).unwrap()).unwrap();
+    let ab_out = Command::new(ferric_bin())
+        .args(["nmr1d", "qm-fit", "--in", ab_only_json.to_str().unwrap()])
+        .output()
+        .expect("run AB undetermined sign check");
+    assert!(ab_out.status.success());
+    let ab_stdout = String::from_utf8_lossy(&ab_out.stdout);
+    assert!(
+        ab_stdout.contains("|J| = 11.20"),
+        "Undetermined sign coupling must render unsigned |J| = 11.20: {ab_stdout}"
+    );
+    assert!(
+        !ab_stdout.contains("-11.20") && !ab_stdout.contains("+11.20"),
+        "Undetermined sign coupling must not show +/- sign: {ab_stdout}"
+    );
+
+    // Bad / clamped input: J=1e9 silently clamped -> WARNING, wrong shifts far from spectrum -> R^2 < 0.9, --max-iters 1 -> non-converged
+    let bad_json = tmp.path.join("bad_clamped.json");
+    let bad_report = tmp.path.join("bad_report.json");
+    let bad_in = json!({
+        "name": "bad_clamped_test",
+        "field_mhz": field_mhz,
+        "ppm_grid": ppm_grid,
+        "observed": vec![0.0; ppm_grid.len()],
+        "spin_system": {
+            "spins": [
+                {"label": "Ha", "shift_ppm": 4.310, "active": true},
+                {"label": "Hb", "shift_ppm": 4.265, "active": true}
+            ],
+            "couplings": [
+                {"spin_i": 0, "spin_j": 1, "j_hz": 1.0e9}
+            ]
+        }
+    });
+    fs::write(&bad_json, serde_json::to_string(&bad_in).unwrap()).unwrap();
+
+    // Non-strict run: exits 0, warns on stderr, populates warnings & sign_statuses_reliable=false in JSON
+    let warn_out = Command::new(ferric_bin())
+        .args([
+            "nmr1d",
+            "qm-fit",
+            "--in",
+            bad_json.to_str().unwrap(),
+            "--j-bound",
+            "29.5",
+            "--max-iters",
+            "0",
+            "--json-out",
+            bad_report.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run non-strict bad fit");
+    assert!(
+        warn_out.status.success(),
+        "default non-strict policy should warn and exit 0"
+    );
+    let stderr = String::from_utf8_lossy(&warn_out.stderr);
+    assert!(
+        stderr.contains("WARNING:"),
+        "expected WARNING on stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("clamped"),
+        "expected clamped-J warning on stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("did not converge"),
+        "expected non-convergence warning on stderr, got: {stderr}"
+    );
+    let rep: Value = serde_json::from_str(&fs::read_to_string(&bad_report).unwrap()).unwrap();
+    assert_eq!(rep["sign_statuses_reliable"], json!(false));
+    assert_eq!(rep["stop_reason"], json!("max_iterations"));
+    assert_eq!(rep["fit_result"]["stop_reason"], json!("max_iterations"));
+    assert!(!rep["warnings"].as_array().unwrap().is_empty());
+
+    // N2: --max-iters 2 with try_sign_flips=true must keep iterations <= 2 and report total_iterations_all_hypotheses
+    let cap_json = tmp.path.join("cap_3spin.json");
+    let cap_report = tmp.path.join("capped_iters_report.json");
+    let cap_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("Ha", 4.10),
+            QmSpin::new("Hb", 4.30),
+            QmSpin::new("Hc", 4.55),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, 7.2),
+            QmCoupling::new(1, 2, -5.8),
+            QmCoupling::new(0, 2, 1.4),
+        ],
+        field_mhz: 500.0,
+    };
+    let cap_grid: Vec<f64> = (0..500).map(|i| 3.92 + (i as f64) * 0.0016).collect();
+    let cap_tr = simulate_qm_transitions(&cap_sys, 1e-6).unwrap();
+    let cap_obs = evaluate_qm_spectrum(&cap_grid, &cap_tr, 500.0, &QmLineshapeConfig::default());
+    let cap_in = json!({
+        "name": "cap_3spin",
+        "field_mhz": 500.0,
+        "ppm_grid": cap_grid,
+        "observed": cap_obs,
+        "spin_system": {
+            "spins": [
+                {"label": "Ha", "shift_ppm": 4.104, "active": true},
+                {"label": "Hb", "shift_ppm": 4.304, "active": true},
+                {"label": "Hc", "shift_ppm": 4.554, "active": true}
+            ],
+            "couplings": [
+                {"spin_i": 0, "spin_j": 1, "j_hz": 7.6},
+                {"spin_i": 1, "spin_j": 2, "j_hz": 6.2},
+                {"spin_i": 0, "spin_j": 2, "j_hz": 1.9}
+            ]
+        }
+    });
+    fs::write(&cap_json, serde_json::to_string(&cap_in).unwrap()).unwrap();
+    let cap_out = Command::new(ferric_bin())
+        .args([
+            "nmr1d",
+            "qm-fit",
+            "--in",
+            cap_json.to_str().unwrap(),
+            "--try-sign-flips",
+            "--max-iters",
+            "2",
+            "--json-out",
+            cap_report.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run max-iters 2 capped fit");
+    let cap_stdout = String::from_utf8_lossy(&cap_out.stdout);
+    assert!(
+        cap_stdout.contains("budget=2/hyp, total="),
+        "expected per-hypothesis budget + total iteration count in stdout: {cap_stdout}"
+    );
+    let cap_rep: Value = serde_json::from_str(&fs::read_to_string(&cap_report).unwrap()).unwrap();
+    let got_iters = cap_rep["fit_result"]["iterations"].as_u64().unwrap();
+    let got_total = cap_rep["fit_result"]["total_iterations_all_hypotheses"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        got_iters <= 2,
+        "CLI iterations ({got_iters}) exceeded --max-iters 2"
+    );
+    assert!(
+        got_total >= got_iters,
+        "total_iterations_all_hypotheses ({got_total}) < iterations ({got_iters})"
+    );
+
+    // Strict run: must exit non-zero
+    let strict_out = Command::new(ferric_bin())
+        .args([
+            "nmr1d",
+            "qm-fit",
+            "--in",
+            bad_json.to_str().unwrap(),
+            "--j-bound",
+            "29.5",
+            "--max-iters",
+            "0",
+            "--strict",
+        ])
+        .output()
+        .expect("run strict bad fit");
+    assert!(
+        !strict_out.status.success(),
+        "--strict must exit non-zero on non-converged / poor / bound-hit fit"
+    );
+}

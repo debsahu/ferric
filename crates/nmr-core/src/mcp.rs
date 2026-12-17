@@ -1715,12 +1715,14 @@ pub struct RegionPeakSummary {
     pub label: String,
 }
 
-/// Summary of a signed-$J$ fitted multiplet inside an [`ActiveRegionSelection`].
+/// Summary of a fitted multiplet inside an [`ActiveRegionSelection`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RegionMultipletSummary {
     pub label: String,
     pub center_ppm: f64,
     pub multiplicity: String,
+    #[serde(default)]
+    pub fit_model: Option<crate::qm_multiplet::MultipletFitModel>,
     pub couplings_hz: Vec<f64>,
     pub fwhm_hz: Option<f64>,
     pub rms_residual: Option<f64>,
@@ -1730,7 +1732,7 @@ pub struct RegionMultipletSummary {
 
 impl RegionMultipletSummary {
     /// Convert a [`QmFitResult`] from `nmr_core::qm_multiplet` into a concise region summary,
-    /// preserving signed scalar couplings $J_{ij}$ in Hz.
+    /// preserving `fit_model` (`"qm"` vs `"first_order"`) and grouped/signed scalar couplings.
     pub fn from_qm_fit_result(
         label: impl Into<String>,
         multiplicity: impl Into<String>,
@@ -1740,7 +1742,7 @@ impl RegionMultipletSummary {
             .fitted_system
             .spins
             .iter()
-            .filter(|s| s.active)
+            .filter(|s| s.active && !s.fixed_shift)
             .map(|s| s.shift_ppm)
             .collect();
         let center_ppm = if !active_shifts.is_empty() {
@@ -1755,11 +1757,23 @@ impl RegionMultipletSummary {
         } else {
             0.0
         };
+        let couplings_hz = fit
+            .grouped_couplings()
+            .into_iter()
+            .map(|g| {
+                if g.is_first_order {
+                    g.j_hz.abs()
+                } else {
+                    g.j_hz
+                }
+            })
+            .collect();
         Self {
             label: label.into(),
             center_ppm,
             multiplicity: multiplicity.into(),
-            couplings_hz: fit.fitted_system.couplings.iter().map(|c| c.j_hz).collect(),
+            fit_model: Some(fit.fit_model),
+            couplings_hz,
             fwhm_hz: Some(fit.lineshape.fwhm_hz),
             rms_residual: Some(fit.rms_residual),
             r_squared: Some(fit.r_squared),
@@ -1769,8 +1783,19 @@ impl RegionMultipletSummary {
 
     /// Convert this region multiplet summary into an [`EvidenceGraph`] [`MultipletFitSummary`].
     pub fn to_multiplet_fit_summary(&self) -> MultipletFitSummary {
+        let multiplicity = match self.fit_model {
+            Some(crate::qm_multiplet::MultipletFitModel::FirstOrder)
+                if !self
+                    .multiplicity
+                    .to_ascii_lowercase()
+                    .contains("first-order") =>
+            {
+                format!("First-order {}", self.multiplicity)
+            }
+            _ => self.multiplicity.clone(),
+        };
         MultipletFitSummary {
-            multiplicity: self.multiplicity.clone(),
+            multiplicity,
             couplings_hz: self.couplings_hz.clone(),
             fwhm_hz: self.fwhm_hz,
             rms_residual: self.rms_residual,
@@ -3775,6 +3800,8 @@ pub fn region_lasso_tool_descriptors() -> Vec<McpToolDescriptor> {
             annotations: McpToolAnnotations {
                 title: "Annotate EvidenceGraph Region Observation".to_string(),
                 read_only_hint: false,
+                // Create-only by default (`overwrite: false` fails closed on duplicate IDs) and
+                // mutates only in-memory EvidenceGraph state rather than overwriting files on disk.
                 destructive_hint: false,
                 idempotent_hint: true,
                 open_world_hint: false,
@@ -3833,6 +3860,8 @@ pub fn region_lasso_tool_descriptors() -> Vec<McpToolDescriptor> {
             annotations: McpToolAnnotations {
                 title: "Propose Ambiguous Swap-Set Assignment Alternatives".to_string(),
                 read_only_hint: false,
+                // Create-only by default (`overwrite: false` fails closed on duplicate IDs) and
+                // mutates only in-memory EvidenceGraph state rather than overwriting files on disk.
                 destructive_hint: false,
                 idempotent_hint: true,
                 open_world_hint: false,

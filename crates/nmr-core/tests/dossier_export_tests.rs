@@ -1,7 +1,8 @@
 //! Integration tests for `nmr_core::dossier_export` and `fig_pdf::render_assignment_dossier_pdf` (`T30.7`).
 
 use nmr_core::dossier_export::{
-    detect_unassigned_residual_windows, escape_html, render_assignment_dossier_html,
+    audit_1d_residuals, detect_residual_windows_partitioned, detect_unassigned_residual_windows,
+    escape_html, estimate_robust_noise_sigma_1d, render_assignment_dossier_html,
     render_assignment_dossier_pdf as dossier_pdf_wrapper, AssignmentDossierInput,
     DossierReferencingRecord, DossierSpectrum1D, QmMultipletFitResult, UnassignedResidualWindow,
     DOSSIER_SCHEMA_VERSION,
@@ -19,8 +20,9 @@ use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
 use nmr_core::octet_mol::{clean_2d, parse_smiles};
 use nmr_core::octet_render::PageSetup;
 use nmr_core::qm_multiplet::{
-    evaluate_qm_spectrum, fit_qm_multiplet, simulate_qm_transitions, QmCoupling, QmFitConfig,
-    QmLineshapeConfig, QmSpin, QmSpinSystem,
+    evaluate_qm_spectrum, fit_qm_multiplet, simulate_qm_transitions, CouplingSignStatus,
+    MultipletFitModel, QmCoupling, QmFitConfig, QmFitResult, QmLineshapeConfig, QmParamStdErrors,
+    QmSpin, QmSpinSystem,
 };
 use nmr_core::spectrum::AxisPpm;
 
@@ -803,4 +805,477 @@ fn test_empty_dossier_input_json_roundtrip_and_validation() {
     // Unassigned window constructor normalizes inverted bounds
     let w = UnassignedResidualWindow::new("w1", "1H", "1H", 4.5, 4.2, 0.1, 0.3);
     assert!(w.lo_ppm < w.hi_ppm);
+}
+
+#[test]
+fn test_f1_f2_f3_f4_and_u13_dossier_regressions() {
+    use nmr_core::qm_multiplet::{
+        fit_first_order_multiplet, simulate_qm_transitions, FirstOrderCouplingResult,
+        MultipletFitModel, QmFitResult, QmParamStdErrors, QmStopReason,
+    };
+
+    // F3: empty EvidenceGraph must show neutral "Graph valid — 0 assignments" pill, never green VALIDATED
+    let mut mol = parse_smiles("CCO").expect("ethanol");
+    clean_2d(&mut mol);
+
+    // Build a first-order quartet fit (F2: [First-order], unsigned |J|) and a rank-deficient QM fit (F1: n.i.)
+    let field = 500.0;
+    let q_grid: Vec<f64> = (0..201).map(|i| 3.60 + (i as f64) * 0.001).collect();
+    let q_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("CH2", 3.70),
+            QmSpin::fixed_active("Me1", 1.20),
+            QmSpin::fixed_active("Me2", 1.20),
+            QmSpin::fixed_active("Me3", 1.20),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, 7.1).with_group(0),
+            QmCoupling::new(0, 2, 7.1).with_group(0),
+            QmCoupling::new(0, 3, 7.1).with_group(0),
+        ],
+        field_mhz: field,
+    };
+    let q_tr = simulate_qm_transitions(&q_sys, 1e-8).unwrap();
+    let mut q_obs = evaluate_qm_spectrum(&q_grid, &q_tr, field, &QmLineshapeConfig::default());
+    for (i, y) in q_obs.iter_mut().enumerate() {
+        *y += (((i * 29 + 3) % 40) as f64 - 20.0) * 1e-4;
+    }
+    let fo_fit = fit_first_order_multiplet(
+        &q_grid,
+        &q_obs,
+        field,
+        "H-CH2",
+        3.70,
+        "q",
+        &[7.1],
+        &QmLineshapeConfig::default(),
+        &QmFitConfig::default(),
+    )
+    .expect("first-order fit");
+    assert_eq!(fo_fit.fit_model, MultipletFitModel::FirstOrder);
+
+    // Provisional un-refined entry (F2: shows |J| and provisional, no sign badge)
+    let prov_fit = QmFitResult {
+        fit_model: MultipletFitModel::FirstOrder,
+        fitted_system: QmSpinSystem {
+            spins: vec![QmSpin::new("Sig-Prov", 7.50)],
+            couplings: Vec::new(),
+            field_mhz: field,
+        },
+        first_order_couplings: vec![FirstOrderCouplingResult {
+            label: "|J1|".to_string(),
+            n_equivalent: 1,
+            j_hz: 7.85,
+            j_se_hz: 0.0,
+            identifiable: false,
+        }],
+        lineshape: QmLineshapeConfig::default(),
+        transitions: Vec::new(),
+        fitted_trace: Vec::new(),
+        residual_trace: Vec::new(),
+        rms_residual: 0.0,
+        normalized_rms: 0.0,
+        r_squared: 0.99,
+        iterations: 0,
+        total_iterations_all_hypotheses: 0,
+        converged: false,
+        stop_reason: QmStopReason::Converged,
+        sign_flips_tested: 0,
+        param_std_errors: QmParamStdErrors {
+            shift_ppm_se: vec![0.0],
+            coupling_hz_se: vec![0.0],
+            fwhm_hz_se: None,
+            shift_ppm_identifiable: vec![false],
+            coupling_hz_identifiable: vec![false],
+            fwhm_identifiable: false,
+        },
+        coupling_sign_status: Vec::new(),
+        coupling_sign_delta_chi2: Vec::new(),
+        sign_convention_note: String::new(),
+    };
+
+    // Unidentifiable coupling SE entry (F1: shows n.i. when identifiable == false)
+    let mut ni_fit = fo_fit.clone();
+    ni_fit.fit_model = MultipletFitModel::Qm;
+    ni_fit.first_order_couplings.clear();
+    ni_fit.fitted_system = QmSpinSystem {
+        spins: vec![QmSpin::new("Ha", 3.70), QmSpin::fixed_active("Hx", 1.20)],
+        couplings: vec![QmCoupling::new(0, 1, 7.1)],
+        field_mhz: field,
+    };
+    ni_fit.param_std_errors = QmParamStdErrors {
+        shift_ppm_se: vec![0.001, 0.0],
+        coupling_hz_se: vec![0.0],
+        fwhm_hz_se: None,
+        shift_ppm_identifiable: vec![true, false],
+        coupling_hz_identifiable: vec![false],
+        fwhm_identifiable: false,
+    };
+    ni_fit.coupling_sign_status = vec![nmr_core::qm_multiplet::CouplingSignStatus::Undetermined];
+    ni_fit.coupling_sign_delta_chi2 = vec![0.0];
+
+    let mut input = AssignmentDossierInput::new("Empty Graph Dossier", EvidenceGraph::default())
+        .with_molecule(mol)
+        .with_spectrum_1d(DossierSpectrum1D::new(
+            "s1",
+            "1H",
+            "1H",
+            q_grid.clone(),
+            q_obs.clone(),
+        ))
+        .with_unassigned_residual(UnassignedResidualWindow::new(
+            "res_0", "1H", "1H", 3.80, 3.60, 0.01, 0.05,
+        ));
+    input.multiplets.push(QmMultipletFitResult::from_qm_fit(
+        "m_fo",
+        "CH2",
+        "1H",
+        q_grid.clone(),
+        q_obs.clone(),
+        fo_fit,
+    ));
+    input.multiplets.push(QmMultipletFitResult::from_qm_fit(
+        "m_prov",
+        "Sig-Prov",
+        "1H",
+        Vec::new(),
+        Vec::new(),
+        prov_fit,
+    ));
+    input.multiplets.push(QmMultipletFitResult::from_qm_fit(
+        "m_ni",
+        "Ha",
+        "1H",
+        q_grid.clone(),
+        q_obs.clone(),
+        ni_fit,
+    ));
+    input
+        .validate()
+        .expect("empty-graph dossier regression fixture must validate");
+
+    let html = render_assignment_dossier_html(&input);
+    // F3
+    assert!(
+        html.contains("Graph valid &mdash; 0 assignments"),
+        "empty graph must display neutral 0 assignments status"
+    );
+    assert!(
+        !html.contains("GRAPH INTEGRITY: VALIDATED"),
+        "empty graph must not show green GRAPH INTEGRITY: VALIDATED"
+    );
+    // F4: never double-escape em-dash into &amp;mdash;
+    assert!(
+        !html.contains("&amp;mdash;"),
+        "double-escaped &amp;mdash; must never appear in HTML"
+    );
+    assert!(
+        html.contains("<td>\u{2014}</td>"),
+        "empty Linked Atoms cell must render literal em-dash cleanly"
+    );
+    // F1 + F2
+    assert!(html.contains(">n.i.<"), "rank-deficient SE must show n.i.");
+    assert!(
+        html.contains("First-order"),
+        "first-order fit must be labeled First-order"
+    );
+    assert!(
+        html.contains("|J1|"),
+        "provisional / first-order couplings must show |J|"
+    );
+    assert!(
+        !html.contains("(passive)"),
+        "no fabricated passive placeholders allowed"
+    );
+    // U13: small atom font size + white halo + single unassigned banner (zero yellow rect bands when 0 assignments)
+    assert!(html.contains("structure-svg-wrap"));
+    assert!(html.contains("font-size=\"4.4\""));
+    assert!(html.contains("Per-peak yellow overlays are collapsed"));
+    let html_before_script = html.split("<script>").next().unwrap_or(&html);
+    assert!(!html_before_script.contains("class=\"residual-band\""));
+    assert!(html.contains("\"residuals\":[]"));
+
+    let pdf = render_assignment_dossier_pdf(&input);
+    verify_pdf_14_bytes(&pdf);
+    let pdf_txt = String::from_utf8_lossy(&pdf);
+    assert!(pdf_txt.contains("Graph valid - 0 assignments"));
+    assert!(pdf_txt.contains("n.i."));
+}
+
+#[test]
+fn test_f8_f9_f11_dossier_sign_se_sigfigs_and_partitioned_residuals() {
+    use nmr_core::qm_multiplet::{
+        CouplingSignStatus, MultipletFitModel, QmFitResult, QmParamStdErrors, QmStopReason,
+    };
+
+    // F11: Partition residuals into fit_residual_windows (inside fitted ranges) vs unassigned_residuals (outside)
+    let n = 1000usize;
+    let ppm: Vec<f64> = (0..n)
+        .map(|i| 8.5 - (i as f64 / (n - 1) as f64) * 7.5)
+        .collect();
+    let mut residual = vec![0.0_f64; n];
+    let mut observed = vec![0.0_f64; n];
+    for (i, &p) in ppm.iter().enumerate() {
+        let d_fit = (p - 7.54) / 0.006;
+        let fit_bump = 25.0 * d_fit / (1.0 + d_fit * d_fit).powi(2); // derivative-shaped fit residual inside H-4
+        let d_un = (p - 2.10) / 0.005;
+        let un_peak = 35.0 / (1.0 + d_un * d_un); // unassigned impurity outside fitted windows
+        residual[i] = fit_bump - un_peak;
+        observed[i] = 100.0 / (1.0 + d_fit * d_fit) + un_peak;
+    }
+    let fitted_ranges = vec![(7.48, 7.60)];
+    let (unasg, fit_res) = detect_residual_windows_partitioned(
+        &ppm,
+        &residual,
+        &observed,
+        &fitted_ranges,
+        "1H 600 MHz",
+        "1H",
+        5.0,
+    );
+    assert_eq!(unasg.len(), 1, "expected 1 outside unassigned window");
+    assert!((unasg[0].peak_ppm.unwrap() - 2.10).abs() < 0.03);
+    assert_eq!(
+        unasg[0].classification.as_deref(),
+        Some("unmodeled_residual")
+    );
+    assert_eq!(fit_res.len(), 1, "expected 1 inside fit-residual window");
+    assert!((fit_res[0].peak_ppm.unwrap() - 7.54).abs() < 0.03);
+    assert_eq!(fit_res[0].classification.as_deref(), Some("fit_residual"));
+
+    // Build a dossier with ZERO unassigned residuals and ONLY fit_residual_windows,
+    // plus an Undetermined multiplet with negative internal j_hz and small 2-sig-fig SEs.
+    let field = 600.0;
+    let fit_undet = QmFitResult {
+        fit_model: MultipletFitModel::Qm,
+        fitted_system: QmSpinSystem {
+            spins: vec![QmSpin::new("H4", 7.540), QmSpin::fixed_active("H5", 7.100)],
+            couplings: vec![QmCoupling::new(0, 1, -7.85)],
+            field_mhz: field,
+        },
+        first_order_couplings: Vec::new(),
+        lineshape: QmLineshapeConfig {
+            fwhm_hz: 1.15,
+            ..QmLineshapeConfig::default()
+        },
+        transitions: Vec::new(),
+        fitted_trace: Vec::new(),
+        residual_trace: Vec::new(),
+        rms_residual: 1e-3,
+        normalized_rms: 1e-3,
+        r_squared: 0.996,
+        iterations: 12,
+        total_iterations_all_hypotheses: 12,
+        converged: true,
+        stop_reason: QmStopReason::Converged,
+        sign_flips_tested: 1,
+        param_std_errors: QmParamStdErrors {
+            shift_ppm_se: vec![1.9e-6, 0.0],
+            coupling_hz_se: vec![0.0031],
+            fwhm_hz_se: Some(0.012),
+            shift_ppm_identifiable: vec![true, false],
+            coupling_hz_identifiable: vec![true],
+            fwhm_identifiable: true,
+        },
+        coupling_sign_status: vec![CouplingSignStatus::Undetermined],
+        coupling_sign_delta_chi2: vec![0.0],
+        sign_convention_note: "Only |J| measurable".to_string(),
+    };
+
+    let mut mol = parse_smiles("c1ccccc1").unwrap();
+    clean_2d(&mut mol);
+    let mut dossier = AssignmentDossierInput::new("F8 F9 F11 Audit", EvidenceGraph::default())
+        .with_molecule(mol)
+        .with_spectrum_1d(DossierSpectrum1D::new("s1", "1H", "1H", ppm, observed))
+        .with_multiplet(QmMultipletFitResult::from_qm_fit(
+            "m_h4",
+            "H4",
+            "1H",
+            Vec::new(),
+            Vec::new(),
+            fit_undet,
+        ));
+    dossier.fit_residual_windows = fit_res;
+    dossier
+        .validate()
+        .expect("dossier with fit_residual_windows validates");
+
+    let html = render_assignment_dossier_html(&dossier);
+    // F11: UNASSIGNED AUDIT pill and orange unassigned warning banner must NOT appear when unassigned_residuals is empty
+    assert!(
+        !html.contains("UNASSIGNED AUDIT:"),
+        "fit-residual windows must not trigger UNASSIGNED AUDIT pill"
+    );
+    assert!(
+        !html.contains("id=\"banner-unassigned-residuals\""),
+        "fit-residual windows must not trigger orange unassigned warning banner"
+    );
+    assert!(html.contains("6c. Fit-Residual Windows"));
+    assert!(html.contains("fit_res_win_1"));
+
+    // F8: Undetermined sign must display `|J| = 7.85` without `-7.85` or `J<0` pill
+    assert!(html.contains("|J| = 7.85"), "missing |J| = 7.85 in HTML");
+    assert!(
+        !html.contains("-7.85"),
+        "Undetermined sign leaked -7.85 in HTML"
+    );
+    assert!(
+        !html.contains("J&lt;0"),
+        "Undetermined sign leaked J<0 badge"
+    );
+
+    // N1: HTML/PDF clamp tiny statistical SEs (< 0.01 Hz / < 0.0005 ppm) while JSON & HTML title keep exact values
+    assert!(
+        html.contains("&lt; 0.0005"),
+        "expected clamped shift SE display (< 0.0005) in HTML"
+    );
+    assert!(
+        html.contains("&lt; 0.01"),
+        "expected clamped J SE display (< 0.01) in HTML"
+    );
+    assert!(
+        html.contains("Statistical SE (covariance): 1.9e-6"),
+        "expected statistical SE hover tooltip in HTML"
+    );
+    assert!(html.contains("0.012"), "expected 0.012 FWHM SE in HTML");
+    assert!(!html.contains("&plusmn; 0.00<"), "must never print ± 0.00");
+
+    let json_raw = dossier.to_json_pretty().expect("serialize dossier JSON");
+    let roundtrip = AssignmentDossierInput::from_json_str(&json_raw).expect("roundtrip dossier");
+    assert!(
+        (roundtrip.multiplets[0].fit.param_std_errors.coupling_hz_se[0] - 0.0031).abs() < 1e-12,
+        "JSON must preserve full numerical SE precision"
+    );
+
+    let pdf = render_assignment_dossier_pdf(&dossier);
+    verify_pdf_14_bytes(&pdf);
+    let pdf_txt = String::from_utf8_lossy(&pdf);
+    assert!(
+        !pdf_txt.contains("RESIDUAL WARN:"),
+        "fit-residual windows must not trigger PDF RESIDUAL WARN"
+    );
+    assert!(pdf_txt.contains("Zero unassigned residual windows"));
+    assert!(pdf_txt.contains("Fit-Residual Windows"));
+    assert!(pdf_txt.contains("|J| = 7.85"));
+    assert!(
+        !pdf_txt.contains("-7.85"),
+        "Undetermined sign leaked -7.85 in PDF"
+    );
+    assert!(
+        pdf_txt.contains("< 0.0005"),
+        "expected < 0.0005 shift SE in PDF"
+    );
+    assert!(pdf_txt.contains("< 0.01"), "expected < 0.01 J SE in PDF");
+}
+
+#[test]
+fn test_r5_f11_f14_b8_provisional_badges_solvent_audit_and_reciprocity() {
+    let n = 3000;
+    let ppm: Vec<f64> = (0..n).map(|i| -0.2 + (i as f64) * 0.003).collect();
+    let mut observed = vec![0.0_f64; n];
+    let mut residual = vec![0.0_f64; n];
+    for (i, &p) in ppm.iter().enumerate() {
+        // Simulated residual with: (a) 1-pt noise blip, (b) CDCl3 7.26 ppm, (c) TMS 0.00 ppm,
+        // and (d) fit residual inside fitted [7.50, 7.62]
+        let blip = if i == 1200 { 5.2e-4 } else { 0.0 };
+        let cdcl3 = 0.25 / (1.0 + ((p - 7.26) / 0.003).powi(2));
+        let tms = 0.30 / (1.0 + ((p - 0.0) / 0.003).powi(2));
+        let in_fit = 0.08 / (1.0 + ((p - 7.56) / 0.003).powi(2));
+        let noise = ((i as f64) * 1.37).sin() * 1e-4;
+        residual[i] = noise + blip + cdcl3 + tms + in_fit;
+        observed[i] = residual[i] + 1.0 / (1.0 + ((p - 7.56) / 0.005).powi(2));
+    }
+
+    let sigma = estimate_robust_noise_sigma_1d(&residual);
+    assert!(
+        sigma > 5e-5 && sigma < 5e-4,
+        "unexpected noise sigma {sigma}"
+    );
+
+    let audit = audit_1d_residuals(
+        &ppm,
+        &residual,
+        &observed,
+        &[(7.50, 7.62)],
+        &[
+            (7.21, 7.31, "CDCl3 solvent (7.26 ppm)"),
+            (-0.06, 0.06, "TMS reference (0.00 ppm)"),
+        ],
+        "1H",
+        "1H",
+        5.0,
+    );
+    assert_eq!(
+        audit.unassigned_windows.len(),
+        0,
+        "CDCl3, TMS, 1-pt blip, and in-fit residual must yield 0 unassigned windows, got: {:?}",
+        audit.unassigned_windows
+    );
+    assert_eq!(audit.fit_residual_windows.len(), 1);
+    assert_eq!(audit.solvent_reference_windows.len(), 2);
+
+    // F14 + B8: multiplet linked to atom #1 without EvidenceGraph links gets LINKED · PROVISIONAL
+    let fit = QmFitResult {
+        fit_model: MultipletFitModel::Qm,
+        fitted_system: QmSpinSystem {
+            spins: vec![QmSpin::new("H-4", 7.56), QmSpin::new("H-5", 7.09)],
+            couplings: vec![QmCoupling::new(0, 1, 7.50)],
+            field_mhz: 600.0,
+        },
+        first_order_couplings: Vec::new(),
+        lineshape: QmLineshapeConfig::default(),
+        transitions: Vec::new(),
+        fitted_trace: Vec::new(),
+        residual_trace: Vec::new(),
+        rms_residual: 0.045,
+        normalized_rms: 0.04,
+        r_squared: 0.99999,
+        iterations: 8,
+        total_iterations_all_hypotheses: 16,
+        converged: true,
+        stop_reason: nmr_core::qm_multiplet::QmStopReason::Converged,
+        sign_flips_tested: 1,
+        param_std_errors: QmParamStdErrors {
+            shift_ppm_se: vec![0.0001, 0.0002],
+            coupling_hz_se: vec![0.02],
+            fwhm_hz_se: Some(0.015),
+            shift_ppm_identifiable: vec![true, true],
+            coupling_hz_identifiable: vec![true],
+            fwhm_identifiable: true,
+        },
+        coupling_sign_status: vec![CouplingSignStatus::GaugeRelative],
+        coupling_sign_delta_chi2: vec![18.0],
+        sign_convention_note: String::new(),
+    };
+    let mult =
+        QmMultipletFitResult::from_qm_fit("sig_h4", "H-4", "1H", Vec::new(), Vec::new(), fit)
+            .with_links(None, Vec::new(), Vec::new(), vec![0])
+            .with_rms_over_sigma(3.40)
+            .with_reciprocity_warnings(vec!["J(H-4,H-5)=8.20 vs J(H-5,H-4)=7.50 Hz".to_string()]);
+
+    let mut mol = parse_smiles("c1ccccc1").unwrap();
+    clean_2d(&mut mol);
+    let mut dossier =
+        AssignmentDossierInput::new("R5 Provisional + Solvent Test", EvidenceGraph::default())
+            .with_molecule(mol)
+            .with_multiplet(mult);
+    dossier.unassigned_residuals = audit.unassigned_windows;
+    dossier.fit_residual_windows = audit.fit_residual_windows;
+    dossier.solvent_reference_windows = audit.solvent_reference_windows;
+    dossier.validate().expect("R5 dossier must validate");
+
+    let html = render_assignment_dossier_html(&dossier);
+    assert!(html.contains("badge-provisional\">LINKED · PROVISIONAL"));
+    assert!(html.contains("Graph valid &mdash; 1 provisional link (unconfirmed)"));
+    assert!(!html.contains("UNASSIGNED AUDIT"));
+    assert!(html.contains("6d. Solvent &amp; Reference Peaks"));
+    assert!(html.contains("RMS/&sigma;=3.40"));
+    assert!(html.contains("J(H-4,H-5)=8.20"));
+
+    let pdf = render_assignment_dossier_pdf(&dossier);
+    verify_pdf_14_bytes(&pdf);
+    let pdf_txt = String::from_utf8_lossy(&pdf);
+    assert!(pdf_txt.contains("Graph valid - 1 provisional link \\(unconfirmed\\)"));
+    assert!(pdf_txt.contains("6b. Solvent & Reference Peaks"));
+    assert!(pdf_txt.contains("3.40x"));
 }

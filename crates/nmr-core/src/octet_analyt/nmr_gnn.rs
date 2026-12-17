@@ -1268,10 +1268,14 @@ pub fn count_p1_6_ring_feature_diffs(mol: &AnalytMol) -> usize {
     };
 
     let mut changed = 0usize;
-    for i in 0..n {
-        let leg_fused = legacy_sizes[i].iter().filter(|&&l| l <= 7).count() >= 2;
-        let b_leg = encode_ring_bits(&legacy_sizes[i], leg_fused);
-        let b_inv = encode_ring_bits(&inv.atom_ring_sizes[i], inv.atom_ring_fused[i]);
+    for (leg_sz, (ring_sz, &ring_fused)) in legacy_sizes
+        .iter()
+        .zip(inv.atom_ring_sizes.iter().zip(inv.atom_ring_fused.iter()))
+        .take(n)
+    {
+        let leg_fused = leg_sz.iter().filter(|&&l| l <= 7).count() >= 2;
+        let b_leg = encode_ring_bits(leg_sz, leg_fused);
+        let b_inv = encode_ring_bits(ring_sz, ring_fused);
         if b_leg != b_inv {
             changed += 1;
         }

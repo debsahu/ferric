@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use nmr_core::dossier_export::{
-    detect_unassigned_residual_windows, render_assignment_dossier_html, AssignmentDossierInput,
+    detect_residual_windows_partitioned, render_assignment_dossier_html, AssignmentDossierInput,
     DossierSpectrum1D, QmMultipletFitResult,
 };
 use nmr_core::evidence_graph::EvidenceGraph;
@@ -54,7 +54,8 @@ use nmr_core::nmr1d::{
 };
 use nmr_core::octet_mol::{clean_2d, parse_smiles, read_mol, read_sdf, Molecule};
 use nmr_core::qm_multiplet::{
-    fit_qm_multiplet, QmCoupling, QmFitConfig, QmFitResult, QmLineshapeConfig, QmSpin, QmSpinSystem,
+    fit_qm_multiplet, format_se_sigfigs, CouplingSignStatus, QmCoupling, QmFitConfig, QmFitResult,
+    QmLineshapeConfig, QmSpin, QmSpinSystem, QmStopReason,
 };
 
 /// Usage text for `ferric nmr1d`.
@@ -91,7 +92,7 @@ pub fn nmr1d_usage() -> &'static str {
      \x20                           [--region <hi:lo>] [--mhz <f64>] [--fwhm <hz>] [--gaussian-fraction <0..1>]\n\
      \x20                           [--fit-gaussian] [--try-sign-flips | --no-sign-flips] [--max-iters <N>]\n\
      \x20                           [--j-bound <hz>] [--no-baseline] [--fix-shifts] [--fix-couplings]\n\
-     \x20                           [--out <fitted.tsv>] [--json-out <fit.json>]\n\
+     \x20                           [--strict] [--out <fitted.tsv>] [--json-out <fit.json>]\n\
      \x20 ferric nmr1d dossier   (--in <dossier_input.json> | --evidence <graph.json>) [--spec <spec.tsv|spec.jdx|spec.json|pdata>]\n\
      \x20                           [--mol <file.mol|file.sdf> | --smiles <SMILES>] [--multiplets <fit.json>]\n\
      \x20                           [--title <str>] [--solvent <str>] [--mhz <f64>]\n\
@@ -2221,6 +2222,10 @@ struct QmSpectrumJson {
     region: Option<(f64, f64)>,
 }
 
+fn default_true_cli() -> bool {
+    true
+}
+
 /// Structured JSON report emitted by `ferric nmr1d qm-fit --json-out`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QmFitCliReport {
@@ -2232,6 +2237,12 @@ pub struct QmFitCliReport {
     pub initial_system: QmSpinSystem,
     pub fit_config: QmFitConfig,
     pub fit_result: QmFitResult,
+    #[serde(default)]
+    pub stop_reason: QmStopReason,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default = "default_true_cli")]
+    pub sign_statuses_reliable: bool,
     pub ppm_grid: Vec<f64>,
     pub observed_trace: Vec<f64>,
 }
@@ -2565,6 +2576,7 @@ fn build_qm_spin_system(
             label: s.label.clone(),
             shift_ppm: s.shift_ppm,
             active: s.active,
+            fixed_shift: false,
         })
         .collect();
     let couplings = couplings_in
@@ -2575,6 +2587,7 @@ fn build_qm_spin_system(
                     spin_i: c.spin_i,
                     spin_j: c.spin_j,
                     j_hz: c.j_hz,
+                    coupling_group: None,
                 }
             } else {
                 QmCoupling::new(c.spin_i, c.spin_j, c.j_hz)
@@ -2593,12 +2606,20 @@ fn build_qm_spin_system(
     Ok(system)
 }
 
+fn stop_reason_label(r: QmStopReason) -> &'static str {
+    match r {
+        QmStopReason::Converged => "converged",
+        QmStopReason::Stalled => "stalled",
+        QmStopReason::MaxIterations => "max_iterations",
+    }
+}
+
 fn write_qm_fit_tsv(path: &Path, report: &QmFitCliReport) -> Result<(), String> {
     let res = &report.fit_result;
     let ls = &res.lineshape;
     let mut out = String::with_capacity(report.num_points * 56 + 512);
     out.push_str(&format!(
-        "# name={}; obs_mhz={:.6}; r_squared={:.6}; rms_residual={:.8e}; normalized_rms={:.6e}; fwhm_hz={:.4}; gaussian_fraction={:.4}; scale={:.8e}; baseline_offset={:.8e}; baseline_slope={:.8e}; iterations={}; converged={}; sign_flips_tested={}\n",
+        "# name={}; obs_mhz={:.6}; r_squared={:.6}; rms_residual={:.8e}; normalized_rms={:.6e}; fwhm_hz={:.4}; gaussian_fraction={:.4}; scale={:.8e}; baseline_offset={:.8e}; baseline_slope={:.8e}; iterations={}; total_iterations_all_hypotheses={}; converged={}; stop_reason={}; sign_flips_tested={}\n",
         report.spectrum_name,
         report.field_mhz,
         res.r_squared,
@@ -2610,28 +2631,34 @@ fn write_qm_fit_tsv(path: &Path, report: &QmFitCliReport) -> Result<(), String> 
         ls.baseline_offset,
         ls.baseline_slope,
         res.iterations,
+        res.total_iterations_all_hypotheses,
         res.converged,
+        stop_reason_label(res.stop_reason),
         res.sign_flips_tested
     ));
     for (idx, spin) in res.fitted_system.spins.iter().enumerate() {
-        let se = res
-            .param_std_errors
-            .shift_ppm_se
-            .get(idx)
-            .copied()
-            .unwrap_or(0.0);
+        let se_str = if !spin.active || spin.fixed_shift || !report.fit_config.fit_shifts {
+            "fixed".to_string()
+        } else {
+            match res.param_std_errors.shift_se(idx) {
+                Some(v) => format_se_sigfigs(v),
+                None => "n.i.".to_string(),
+            }
+        };
         out.push_str(&format!(
-            "# spin[{idx}] label={}; shift_ppm={:.6}; shift_se_ppm={:.6}; active={}\n",
-            spin.label, spin.shift_ppm, se, spin.active
+            "# spin[{idx}] label={}; shift_ppm={:.6}; shift_se_ppm={se_str}; active={}\n",
+            spin.label, spin.shift_ppm, spin.active
         ));
     }
     for (idx, c) in res.fitted_system.couplings.iter().enumerate() {
-        let se = res
-            .param_std_errors
-            .coupling_hz_se
-            .get(idx)
-            .copied()
-            .unwrap_or(0.0);
+        let se_str = if !report.fit_config.fit_couplings {
+            "fixed".to_string()
+        } else {
+            match res.param_std_errors.coupling_se(idx) {
+                Some(v) => format_se_sigfigs(v),
+                None => "n.i.".to_string(),
+            }
+        };
         let li = res
             .fitted_system
             .spins
@@ -2644,19 +2671,32 @@ fn write_qm_fit_tsv(path: &Path, report: &QmFitCliReport) -> Result<(), String> 
             .get(c.spin_j)
             .map(|s| s.label.as_str())
             .unwrap_or("?");
+        let sign_enum = res
+            .coupling_sign_status
+            .get(idx)
+            .copied()
+            .unwrap_or(CouplingSignStatus::Undetermined);
         let sign_status = res
             .coupling_sign_status
             .get(idx)
             .map(|s| s.short_label())
             .unwrap_or("untested");
+        let j_tsv = if matches!(
+            sign_enum,
+            CouplingSignStatus::GaugeRelative | CouplingSignStatus::Determined
+        ) {
+            format!("{:+.4}", c.j_hz)
+        } else {
+            format!("{:.4}", c.j_hz.abs())
+        };
         let dchi2 = res
             .coupling_sign_delta_chi2
             .get(idx)
             .copied()
             .unwrap_or(0.0);
         out.push_str(&format!(
-            "# coupling[{idx}] pair={}-{} ({}-{}); j_hz={:+.4}; j_se_hz={:.4}; sign_status={sign_status}; delta_chi2={dchi2:.3}\n",
-            c.spin_i, c.spin_j, li, lj, c.j_hz, se
+            "# coupling[{idx}] pair={}-{} ({}-{}); j_hz={j_tsv}; j_se_hz={se_str}; sign_status={sign_status}; delta_chi2={dchi2:.3}\n",
+            c.spin_i, c.spin_j, li, lj
         ));
     }
     if !res.sign_convention_note.trim().is_empty() {
@@ -2675,9 +2715,36 @@ fn write_qm_fit_tsv(path: &Path, report: &QmFitCliReport) -> Result<(), String> 
     fs::write(path, out).map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
+fn nmr1d_qm_fit_usage() -> &'static str {
+    "Usage:\n\
+     \x20 ferric nmr1d qm-fit --in <spec.tsv|spec.json|spec.jdf|spec.jdx|pdata_dir> [OPTIONS]\n\n\
+     Full quantum-mechanical Liouville/eigenstate multiplet lineshape fitter.\n\n\
+     Options:\n\
+     \x20 --in, -i <path>            Spectrum TSV, JSON, JEOL (.jdf), JCAMP-DX (.jdx), or Bruker pdata dir\n\
+     \x20 --spin-system <spin.json>  Spin system JSON (or embedded spin_system inside --in JSON)\n\
+     \x20 --region <hi:lo>           Chemical shift window in ppm to extract and fit\n\
+     \x20 --mhz <f64>                Spectrometer proton frequency in MHz (overrides metadata)\n\
+     \x20 --fwhm <hz>                Initial pseudo-Voigt FWHM linewidth in Hz\n\
+     \x20 --gaussian-fraction <0..1> Initial Gaussian mixing fraction eta in [0, 1]\n\
+     \x20 --fit-gaussian             Allow optimizer to adjust eta alongside FWHM\n\
+     \x20 --try-sign-flips           Probe opposite relative J-coupling sign hypotheses (default)\n\
+     \x20 --no-sign-flips            Keep initial coupling signs fixed\n\
+     \x20 --max-iters <N>            Maximum Levenberg-Marquardt iterations per hypothesis (<= 10000)\n\
+     \x20 --j-bound <hz>             Symmetric bound [-j_bound, +j_bound] Hz for couplings (default 30)\n\
+     \x20 --no-baseline              Disable linear baseline offset/slope terms\n\
+     \x20 --fix-shifts               Hold spin chemical shifts fixed at starting values\n\
+     \x20 --fix-couplings            Hold scalar J couplings fixed at starting values\n\
+     \x20 --strict                   Exit non-zero if fit fails to converge, R^2 < 0.9, or hits j-bound\n\
+     \x20 --out, -o <fitted.tsv>     Write fitted/residual 1D trace and header summary to TSV\n\
+     \x20 --json-out <fit.json>      Write structured JSON report (includes warnings & SE identifiability)\n\n\
+     Exit-code policy:\n\
+     \x20 Default prints WARNING lines to stderr (and JSON `warnings`) on clamped inputs,\n\
+     \x20 non-convergence, R^2 < 0.9, or j_bound hits and exits 0; pass --strict to fail closed.\n"
+}
+
 fn run_nmr1d_qm_fit(args: &[String]) -> Result<(), String> {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        print!("{}", nmr1d_usage());
+        print!("{}", nmr1d_qm_fit_usage());
         return Ok(());
     }
 
@@ -2696,6 +2763,7 @@ fn run_nmr1d_qm_fit(args: &[String]) -> Result<(), String> {
     let mut no_baseline = false;
     let mut fix_shifts = false;
     let mut fix_couplings = false;
+    let mut strict = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -2794,10 +2862,13 @@ fn run_nmr1d_qm_fit(args: &[String]) -> Result<(), String> {
             "--fix-couplings" => {
                 fix_couplings = true;
             }
+            "--strict" => {
+                strict = true;
+            }
             other => {
                 return Err(format!(
                     "unknown `nmr1d qm-fit` option {other:?}\n\n{}",
-                    nmr1d_usage()
+                    nmr1d_qm_fit_usage()
                 ));
             }
         }
@@ -2894,6 +2965,51 @@ fn run_nmr1d_qm_fit(args: &[String]) -> Result<(), String> {
         }
     }
 
+    let mut warnings: Vec<String> = Vec::new();
+    let j_bound = fit_config.j_bound_hz.abs();
+    for (idx, c) in initial_system.couplings.iter().enumerate() {
+        if c.j_hz.abs() > j_bound {
+            let li = initial_system
+                .spins
+                .get(c.spin_i)
+                .map(|s| s.label.as_str())
+                .unwrap_or("?");
+            let lj = initial_system
+                .spins
+                .get(c.spin_j)
+                .map(|s| s.label.as_str())
+                .unwrap_or("?");
+            warnings.push(format!(
+                "WARNING: initial coupling J[{idx}] ({li}-{lj}) = {:.3e} Hz exceeded j_bound +/-{:.3} Hz and was clamped to {:+.3} Hz",
+                c.j_hz,
+                j_bound,
+                c.j_hz.clamp(-j_bound, j_bound)
+            ));
+        }
+    }
+    let (shift_lo, shift_hi) = fit_config
+        .shift_bounds_ppm
+        .unwrap_or((ppm_min - 0.5, ppm_max + 0.5));
+    for (idx, s) in initial_system.spins.iter().enumerate() {
+        if fit_config.fit_shifts
+            && s.active
+            && !s.fixed_shift
+            && (s.shift_ppm < shift_lo || s.shift_ppm > shift_hi)
+        {
+            warnings.push(format!(
+                "WARNING: initial spin[{idx}] {} shift {:.4} ppm exceeded bounds [{:.4}, {:.4}] ppm and was clamped",
+                s.label, s.shift_ppm, shift_lo, shift_hi
+            ));
+        }
+    }
+    if fit_config.fit_fwhm && (lineshape.fwhm_hz < 0.05 || lineshape.fwhm_hz > 50.0) {
+        warnings.push(format!(
+            "WARNING: initial FWHM {:.3} Hz exceeded optimizer bounds [0.05, 50.0] Hz and was clamped to {:.3} Hz",
+            lineshape.fwhm_hz,
+            lineshape.fwhm_hz.clamp(0.05, 50.0)
+        ));
+    }
+
     let fit_result = fit_qm_multiplet(
         &ppm_grid,
         &observed_trace,
@@ -2902,6 +3018,58 @@ fn run_nmr1d_qm_fit(args: &[String]) -> Result<(), String> {
         &fit_config,
     )
     .map_err(|e| format!("QM multiplet fitting failed: {e}"))?;
+
+    let sign_statuses_reliable = fit_result.converged;
+    if !fit_result.converged {
+        let warn_msg = match fit_result.stop_reason {
+            QmStopReason::Stalled => format!(
+                "WARNING: QM fit stalled after {} iterations (max_iters={}) (R^2={:.6}, RMS={:.4e}); reported coupling sign statuses are unreliable",
+                fit_result.iterations, fit_config.max_iters, fit_result.r_squared, fit_result.rms_residual
+            ),
+            QmStopReason::MaxIterations => format!(
+                "WARNING: QM fit did not converge within max_iters={} (iterations={}, R^2={:.6}, RMS={:.4e}); reported coupling sign statuses are unreliable",
+                fit_config.max_iters, fit_result.iterations, fit_result.r_squared, fit_result.rms_residual
+            ),
+            QmStopReason::Converged => format!(
+                "WARNING: QM fit did not converge (iterations={}, max_iters={}, R^2={:.6}, RMS={:.4e}); reported coupling sign statuses are unreliable",
+                fit_result.iterations, fit_config.max_iters, fit_result.r_squared, fit_result.rms_residual
+            ),
+        };
+        warnings.push(warn_msg);
+    }
+    if fit_result.r_squared < 0.9 {
+        warnings.push(format!(
+            "WARNING: low fit quality R^2={:.6} < 0.900 (RMS={:.4e}); check spin system, shifts, or region bounds",
+            fit_result.r_squared, fit_result.rms_residual
+        ));
+    }
+    let mut hit_j_bound = false;
+    for (idx, c) in fit_result.fitted_system.couplings.iter().enumerate() {
+        if fit_config.fit_couplings && c.j_hz.abs() >= j_bound - 1e-3 {
+            hit_j_bound = true;
+            let li = fit_result
+                .fitted_system
+                .spins
+                .get(c.spin_i)
+                .map(|s| s.label.as_str())
+                .unwrap_or("?");
+            let lj = fit_result
+                .fitted_system
+                .spins
+                .get(c.spin_j)
+                .map(|s| s.label.as_str())
+                .unwrap_or("?");
+            warnings.push(format!(
+                "WARNING: fitted coupling J[{idx}] ({li}-{lj}) = {:+.3} Hz reached j_bound +/-{:.3} Hz",
+                c.j_hz, j_bound
+            ));
+        }
+    }
+    for w in &warnings {
+        eprintln!("{w}");
+    }
+
+    let stop_reason = fit_result.stop_reason;
     let report = QmFitCliReport {
         spectrum_name: loaded_spec.name,
         field_mhz: initial_system.field_mhz,
@@ -2911,6 +3079,9 @@ fn run_nmr1d_qm_fit(args: &[String]) -> Result<(), String> {
         initial_system,
         fit_config,
         fit_result,
+        stop_reason,
+        warnings: warnings.clone(),
+        sign_statuses_reliable,
         ppm_grid,
         observed_trace,
     };
@@ -2929,8 +3100,16 @@ fn run_nmr1d_qm_fit(args: &[String]) -> Result<(), String> {
     }
 
     let res = &report.fit_result;
+    let fwhm_se_str = if !report.fit_config.fit_fwhm {
+        "fixed".to_string()
+    } else {
+        match res.param_std_errors.fwhm_se() {
+            Some(v) => format_se_sigfigs(v),
+            None => "n.i.".to_string(),
+        }
+    };
     println!(
-        "nmr1d qm-fit: {} ({} spins, {} couplings, {:.2} MHz, {} pts, {:.4}..{:.4} ppm) R^2={:.6}, RMS={:.4e}, FWHM={:.3} Hz, eta={:.3}, iters={}, flips_tested={}, converged={}",
+        "nmr1d qm-fit: {} ({} spins, {} couplings, {:.2} MHz, {} pts, {:.4}..{:.4} ppm) R^2={:.6}, RMS={:.4e}, FWHM={:.3} +/- {fwhm_se_str} Hz, eta={:.3}, iters={} (budget={}/hyp, total={}), flips_tested={}, converged={}, stop_reason={}",
         report.spectrum_name,
         res.fitted_system.spins.len(),
         res.fitted_system.couplings.len(),
@@ -2943,31 +3122,38 @@ fn run_nmr1d_qm_fit(args: &[String]) -> Result<(), String> {
         res.lineshape.fwhm_hz,
         res.lineshape.gaussian_fraction,
         res.iterations,
+        report.fit_config.max_iters,
+        res.total_iterations_all_hypotheses,
         res.sign_flips_tested,
         res.converged,
+        stop_reason_label(res.stop_reason),
     );
     for (idx, sp) in res.fitted_system.spins.iter().enumerate() {
-        let se = res
-            .param_std_errors
-            .shift_ppm_se
-            .get(idx)
-            .copied()
-            .unwrap_or(0.0);
-        println!(
-            "  spin[{idx}] {:<6} = {:>9.5} +/- {:.5} ppm{}",
-            sp.label,
-            sp.shift_ppm,
-            se,
-            if sp.active { "" } else { " (passive)" }
-        );
+        if !sp.active || sp.fixed_shift || !report.fit_config.fit_shifts {
+            println!(
+                "  spin[{idx}] {:<6} = {:>9.5} ppm (fixed)",
+                sp.label, sp.shift_ppm
+            );
+        } else {
+            let se_str = match res.param_std_errors.shift_se(idx) {
+                Some(v) => format_se_sigfigs(v),
+                None => "n.i.".to_string(),
+            };
+            println!(
+                "  spin[{idx}] {:<6} = {:>9.5} +/- {se_str} ppm",
+                sp.label, sp.shift_ppm
+            );
+        }
     }
     for (idx, c) in res.fitted_system.couplings.iter().enumerate() {
-        let se = res
-            .param_std_errors
-            .coupling_hz_se
-            .get(idx)
-            .copied()
-            .unwrap_or(0.0);
+        let se_str = if !report.fit_config.fit_couplings {
+            "fixed".to_string()
+        } else {
+            match res.param_std_errors.coupling_se(idx) {
+                Some(v) => format_se_sigfigs(v),
+                None => "n.i.".to_string(),
+            }
+        };
         let li = res
             .fitted_system
             .spins
@@ -2980,23 +3166,48 @@ fn run_nmr1d_qm_fit(args: &[String]) -> Result<(), String> {
             .get(c.spin_j)
             .map(|s| s.label.as_str())
             .unwrap_or("?");
+        let sign_enum = res
+            .coupling_sign_status
+            .get(idx)
+            .copied()
+            .unwrap_or(CouplingSignStatus::Undetermined);
         let sign_status = res
             .coupling_sign_status
             .get(idx)
             .map(|s| s.short_label())
             .unwrap_or("untested");
+        let reliability = if report.sign_statuses_reliable {
+            ""
+        } else {
+            ", unreliable: non-converged"
+        };
         let dchi2 = res
             .coupling_sign_delta_chi2
             .get(idx)
             .copied()
             .unwrap_or(0.0);
+        let j_disp = if matches!(
+            sign_enum,
+            CouplingSignStatus::GaugeRelative | CouplingSignStatus::Determined
+        ) {
+            format!("= {:>+8.2}", c.j_hz)
+        } else {
+            format!("|J| = {:.2}", c.j_hz.abs())
+        };
         println!(
-            "  J({li}, {lj}) [{}-{}] = {:>+8.3} +/- {:.3} Hz [{sign_status}, dchi2={dchi2:.2}]",
-            c.spin_i, c.spin_j, c.j_hz, se
+            "  J({li}, {lj}) [{}-{}] {j_disp} +/- {se_str} Hz [{sign_status}{reliability}, dchi2={dchi2:.2}]",
+            c.spin_i, c.spin_j
         );
     }
     if !res.sign_convention_note.trim().is_empty() {
         println!("  sign_convention: {}", res.sign_convention_note);
+    }
+
+    if strict && (!res.converged || res.r_squared < 0.9 || hit_j_bound) {
+        return Err(format!(
+            "`nmr1d qm-fit --strict` failed: {}",
+            warnings.join(" | ")
+        ));
     }
 
     Ok(())
@@ -3447,6 +3658,30 @@ fn run_nmr1d_dossier(args: &[String]) -> Result<(), String> {
         dossier.molecule = Some(mol);
     }
 
+    for mp_path in &multiplet_paths {
+        let mut loaded_mults = load_dossier_multiplets_arg(mp_path, dossier.multiplets.len())?;
+        let mut used_ids: Vec<String> = dossier.multiplets.iter().map(|m| m.id.clone()).collect();
+        for (offset, mult) in loaded_mults.iter_mut().enumerate() {
+            let unique_id =
+                ensure_unique_id(&mult.id, &used_ids, "qm_mult", used_ids.len() + offset + 1);
+            mult.id = unique_id.clone();
+            used_ids.push(unique_id);
+            if dossier.spectrometer_mhz.is_none()
+                && mult.fit.fitted_system.field_mhz.is_finite()
+                && mult.fit.fitted_system.field_mhz > 0.0
+            {
+                dossier.spectrometer_mhz = Some(mult.fit.fitted_system.field_mhz);
+            }
+        }
+        dossier.multiplets.extend(loaded_mults);
+    }
+
+    let fitted_ranges: Vec<(f64, f64)> = dossier
+        .multiplets
+        .iter()
+        .map(|m| (m.lo_ppm, m.hi_ppm))
+        .collect();
+
     for sp_path in &spec_paths {
         let used_ids: Vec<String> = dossier.spectra_1d.iter().map(|s| s.id.clone()).collect();
         let spec_1d = load_dossier_spectrum_arg(
@@ -3478,39 +3713,26 @@ fn run_nmr1d_dossier(args: &[String]) -> Result<(), String> {
                     None
                 };
             if let Some(res_slice) = res_opt {
-                let mut wins = detect_unassigned_residual_windows(
+                let (mut unasg_wins, mut fit_wins) = detect_residual_windows_partitioned(
                     &spec_1d.ppm,
                     res_slice,
                     &spec_1d.observed,
+                    &fitted_ranges,
                     &spec_1d.label,
                     &spec_1d.nucleus,
                     5.0,
                 );
-                for win in &mut wins {
+                for win in &mut unasg_wins {
                     win.id = format!("res_win_{}", dossier.unassigned_residuals.len() + 1);
                     dossier.unassigned_residuals.push(win.clone());
+                }
+                for win in &mut fit_wins {
+                    win.id = format!("fit_res_win_{}", dossier.fit_residual_windows.len() + 1);
+                    dossier.fit_residual_windows.push(win.clone());
                 }
             }
         }
         dossier.spectra_1d.push(spec_1d);
-    }
-
-    for mp_path in &multiplet_paths {
-        let mut loaded_mults = load_dossier_multiplets_arg(mp_path, dossier.multiplets.len())?;
-        let mut used_ids: Vec<String> = dossier.multiplets.iter().map(|m| m.id.clone()).collect();
-        for (offset, mult) in loaded_mults.iter_mut().enumerate() {
-            let unique_id =
-                ensure_unique_id(&mult.id, &used_ids, "qm_mult", used_ids.len() + offset + 1);
-            mult.id = unique_id.clone();
-            used_ids.push(unique_id);
-            if dossier.spectrometer_mhz.is_none()
-                && mult.fit.fitted_system.field_mhz.is_finite()
-                && mult.fit.fitted_system.field_mhz > 0.0
-            {
-                dossier.spectrometer_mhz = Some(mult.fit.fitted_system.field_mhz);
-            }
-        }
-        dossier.multiplets.extend(loaded_mults);
     }
 
     if let Err(errs) = dossier.validate() {

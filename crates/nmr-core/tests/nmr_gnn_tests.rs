@@ -326,8 +326,7 @@ fn test_permutation_invariance_and_explicit_h_mapping() {
 
     // Check bidirectional index mapping on permuted molecule with explicit H at atom 0.
     assert_eq!(feat_perm.to_heavy[0], None, "atom 0 is explicit protium H");
-    for old_i in 0..n_base {
-        let new_mol_i = old_to_new_mol_idx[old_i];
+    for &new_mol_i in old_to_new_mol_idx.iter().take(n_base) {
         let perm_heavy_i = feat_perm.to_heavy[new_mol_i].expect("heavy atom mapped");
         assert_eq!(feat_perm.from_mol[perm_heavy_i], new_mol_i);
     }
@@ -3254,11 +3253,10 @@ fn test_macrocycles_80_to_120_heavy_atoms_108d_invariance_and_gnn_inference() {
             let f_perm = try_extract_nmr_graph_features_t25_1(&perm_mol, Some("DMSO-d6")).unwrap();
             assert_eq!(f_perm.num_atoms, feat.num_atoms);
             assert_eq!(compute_murcko_scaffold_hash(&f_perm), base_scaf);
-            for old_mol_idx in 0..mol.atoms.len() {
-                if let (Some(old_hi), Some(new_hi)) = (
-                    feat.to_heavy[old_mol_idx],
-                    f_perm.to_heavy[perm_map[old_mol_idx]],
-                ) {
+            for (old_mol_idx, &new_mol_idx) in perm_map.iter().enumerate().take(mol.atoms.len()) {
+                if let (Some(old_hi), Some(new_hi)) =
+                    (feat.to_heavy[old_mol_idx], f_perm.to_heavy[new_mol_idx])
+                {
                     let a = &feat.x_node
                         [old_hi * NODE_FEAT_DIM_V2_HBOND..(old_hi + 1) * NODE_FEAT_DIM_V2_HBOND];
                     let b = &f_perm.x_node
@@ -3740,10 +3738,11 @@ fn test_quant_linear_neon_vs_scalar_arbitrary_shapes() {
             let mut single = vec![0.0f32; out_dim];
             ql.forward_into(x, &mut single);
             for r in 0..out_dim {
-                let mut ref_dot = 0.0f64;
-                for c in 0..in_dim {
-                    ref_dot += (ql.weights_i8[r * in_dim + c] as f64) * (x[c] as f64);
-                }
+                let ref_dot: f64 = ql.weights_i8[r * in_dim..(r + 1) * in_dim]
+                    .iter()
+                    .zip(x.iter().take(in_dim))
+                    .map(|(&w, &xv)| (w as f64) * (xv as f64))
+                    .sum();
                 let ref_val = (ref_dot * (ql.scales[r] as f64) + (ql.bias[r] as f64)) as f32;
                 let db = (out_batch[b * out_dim + r] - ref_val).abs();
                 let ds = (single[r] - ref_val).abs();

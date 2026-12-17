@@ -92,7 +92,9 @@ impl WorkbenchMode {
                 HostWorkspaceMode::ProteinNmr
             }
             Self::SmallMolecule => match small_molecule_view {
-                SmallMoleculeView::Sketcher => HostWorkspaceMode::OctetChem,
+                SmallMoleculeView::Workbench | SmallMoleculeView::Sketcher => {
+                    HostWorkspaceMode::OctetChem
+                }
                 SmallMoleculeView::Dosy => HostWorkspaceMode::Dosy,
             },
             Self::Metabolomics => HostWorkspaceMode::Metabolomics,
@@ -124,16 +126,18 @@ impl WorkbenchMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SmallMoleculeView {
     #[default]
+    Workbench,
     Sketcher,
     Dosy,
 }
 
 impl SmallMoleculeView {
-    pub const ALL: [Self; 2] = [Self::Sketcher, Self::Dosy];
+    pub const ALL: [Self; 3] = [Self::Workbench, Self::Sketcher, Self::Dosy];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Sketcher => "Sketcher",
+            Self::Workbench => "Workbench",
+            Self::Sketcher => "2D Sketcher",
             Self::Dosy => "DOSY",
         }
     }

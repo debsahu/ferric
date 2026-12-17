@@ -1801,7 +1801,7 @@ fn refine_joint_offsets_post_pass1(
             // 9-residue rolling-window medians `m_k` (half-window 4, >= 5 valid residues)
             let mut win_med: Vec<Option<f64>> = vec![None; k_len];
             let mut valid_meds: Vec<f64> = Vec::with_capacity(k_len);
-            for k in 0..k_len {
+            for (k, win_slot) in win_med.iter_mut().enumerate().take(k_len) {
                 let lo = k.saturating_sub(4);
                 let hi = (k + 4).min(k_len - 1);
                 let mut buf: Vec<f64> = (lo..=hi).filter_map(|j| d_per_k[j]).collect();
@@ -1812,7 +1812,7 @@ fn refine_joint_offsets_post_pass1(
                     } else {
                         0.5 * (buf[buf.len() / 2 - 1] + buf[buf.len() / 2])
                     };
-                    win_med[k] = Some(med);
+                    *win_slot = Some(med);
                     valid_meds.push(med);
                 }
             }

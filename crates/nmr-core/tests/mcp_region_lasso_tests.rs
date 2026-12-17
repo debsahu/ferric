@@ -214,6 +214,7 @@ fn sample_selection_1d() -> ActiveRegionSelection {
         label: "H4a".to_string(),
         center_ppm: 2.48,
         multiplicity: "dd".to_string(),
+        fit_model: None,
         couplings_hz: vec![-16.2, 3.8],
         fwhm_hz: Some(0.95),
         rms_residual: Some(0.0018),

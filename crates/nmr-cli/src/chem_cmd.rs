@@ -951,11 +951,11 @@ fn run_build_hose(
 
         for &(hi, shift) in &rec.c13_targets {
             if let Some(codes) = atom_hose_codes.get(hi) {
-                for level in min_sphere..codes.len().min(7) {
-                    let h_base = fnv1a_code_hash(NmrNucleus::C13, &codes[level]);
+                for code in codes.iter().take(7).skip(min_sphere) {
+                    let h_base = fnv1a_code_hash(NmrNucleus::C13, code);
                     c13_map.entry(h_base).or_default().add(shift);
                     if known_solvent {
-                        let skey = format!("{}|{}", rec.solvent_name, codes[level]);
+                        let skey = format!("{}|{code}", rec.solvent_name);
                         let h_solv = fnv1a_code_hash(NmrNucleus::C13, &skey);
                         solv_c13_map.entry(h_solv).or_default().add(shift);
                     }
@@ -965,11 +965,11 @@ fn run_build_hose(
 
         for &(hi, shift) in &rec.h1_targets {
             if let Some(codes) = atom_hose_codes.get(hi) {
-                for level in min_sphere..codes.len().min(7) {
-                    let h_base = fnv1a_code_hash(NmrNucleus::H1, &codes[level]);
+                for code in codes.iter().take(7).skip(min_sphere) {
+                    let h_base = fnv1a_code_hash(NmrNucleus::H1, code);
                     h1_map.entry(h_base).or_default().add(shift);
                     if known_solvent {
-                        let skey = format!("{}|{}", rec.solvent_name, codes[level]);
+                        let skey = format!("{}|{code}", rec.solvent_name);
                         let h_solv = fnv1a_code_hash(NmrNucleus::H1, &skey);
                         solv_h1_map.entry(h_solv).or_default().add(shift);
                     }

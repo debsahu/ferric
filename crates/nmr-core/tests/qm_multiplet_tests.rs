@@ -6,9 +6,9 @@
 //! scaling to N = 10 spins, and fail-closed validation guards.
 
 use nmr_core::qm_multiplet::{
-    evaluate_qm_spectrum, fit_qm_multiplet, simulate_qm_transitions,
-    symmetric_eigen_householder_ql, CouplingSignStatus, QmCoupling, QmFitConfig, QmLineshapeConfig,
-    QmSpin, QmSpinSystem, MAX_QM_SPINS,
+    evaluate_qm_spectrum, fit_qm_multiplet, format_se_display_hz, format_se_display_ppm,
+    format_se_sigfigs, simulate_qm_transitions, symmetric_eigen_householder_ql, CouplingSignStatus,
+    QmCoupling, QmFitConfig, QmLineshapeConfig, QmSpin, QmSpinSystem, QmStopReason, MAX_QM_SPINS,
 };
 
 #[test]
@@ -504,5 +504,345 @@ fn test_passive_heteronucleus_secular_only_doublet_and_sign_identifiability_stat
     assert_eq!(
         ab_fit.coupling_sign_status,
         vec![CouplingSignStatus::Undetermined]
+    );
+}
+
+#[test]
+fn test_f1_rank_deficient_coupling_reports_ni_while_identifiable_has_finite_se() {
+    // F1 / S2: An active spin Ha at 4.30 ppm coupled to two passive spins P1, P2 (J_01=7.5 Hz, J_02=3.0 Hz)
+    // plus an unobservable passive-passive coupling J(1, 2) = 5.0 Hz that cannot change the spectrum:
+    // J(0, 1) and J(0, 2) must yield finite positive SEs on noisy data, while J(1, 2) MUST be marked
+    // unidentifiable (`coupling_se(2) == None`, rendered as "n.i.") instead of masked by a ridge.
+    let field = 400.0;
+    let grid: Vec<f64> = (0..301).map(|i| 4.22 + (i as f64) * 0.0005).collect();
+    let true_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("Ha", 4.30),
+            QmSpin::passive("P1", 1.50),
+            QmSpin::passive("P2", 2.10),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, 7.5),
+            QmCoupling::new(0, 2, 3.0),
+            QmCoupling::new(1, 2, 5.0),
+        ],
+        field_mhz: field,
+    };
+    let tr = simulate_qm_transitions(&true_sys, 1e-9).unwrap();
+    let mut obs = evaluate_qm_spectrum(&grid, &tr, field, &QmLineshapeConfig::default());
+    for (idx, y) in obs.iter_mut().enumerate() {
+        *y += (((idx * 73 + 17) % 100) as f64 - 50.0) * 1e-4;
+    }
+
+    let fit = fit_qm_multiplet(
+        &grid,
+        &obs,
+        &true_sys,
+        &QmLineshapeConfig::default(),
+        &QmFitConfig {
+            try_sign_flips: false,
+            assess_sign_identifiability: false,
+            ..QmFitConfig::default()
+        },
+    )
+    .expect("fit with unidentifiable passive-passive coupling");
+
+    assert!(
+        fit.param_std_errors
+            .shift_se(0)
+            .is_some_and(|se| se.is_finite() && se > 0.0),
+        "active Ha shift SE should be finite > 0, got {:?}",
+        fit.param_std_errors
+    );
+    assert!(
+        fit.param_std_errors
+            .coupling_se(0)
+            .is_some_and(|se| se.is_finite() && se > 0.0),
+        "J(0,1) SE should be finite > 0, got {:?}",
+        fit.param_std_errors
+    );
+    assert!(
+        fit.param_std_errors
+            .coupling_se(1)
+            .is_some_and(|se| se.is_finite() && se > 0.0),
+        "J(0,2) SE should be finite > 0, got {:?}",
+        fit.param_std_errors
+    );
+    assert_eq!(
+        fit.param_std_errors.coupling_se(2),
+        None,
+        "passive-passive coupling J(1,2) has zero sensitivity and MUST report None (n.i.), got {:?}",
+        fit.param_std_errors
+    );
+    assert_eq!(fit.param_std_errors.shift_se(1), None);
+    assert_eq!(fit.param_std_errors.shift_se(2), None);
+}
+
+#[test]
+fn test_equivalence_grouped_td_and_first_order_fallback() {
+    use nmr_core::qm_multiplet::{fit_first_order_multiplet, MultipletFitModel};
+
+    // Synthesize an aromatic 600 MHz `td` (2 ortho J=7.7 Hz + 1 meta J=1.7 Hz) with active partners
+    let field = 600.0;
+    let grid: Vec<f64> = (0..401).map(|i| 7.45 + (i as f64) * 0.0005).collect();
+    let true_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H4", 7.55),
+            QmSpin::fixed_active("H5", 7.10),
+            QmSpin::fixed_active("H3", 6.94),
+            QmSpin::fixed_active("H6", 7.98),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, 7.7).with_group(0),
+            QmCoupling::new(0, 2, 7.7).with_group(0),
+            QmCoupling::new(0, 3, 1.7).with_group(1),
+        ],
+        field_mhz: field,
+    };
+    let tr = simulate_qm_transitions(&true_sys, 1e-8).unwrap();
+    let obs = evaluate_qm_spectrum(
+        &grid,
+        &tr,
+        field,
+        &QmLineshapeConfig {
+            fwhm_hz: 1.15,
+            ..QmLineshapeConfig::default()
+        },
+    );
+
+    let init = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H4", 7.552),
+            QmSpin::fixed_active("H5", 7.10),
+            QmSpin::fixed_active("H3", 6.94),
+            QmSpin::fixed_active("H6", 7.98),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, 7.4).with_group(0),
+            QmCoupling::new(0, 2, 7.4).with_group(0),
+            QmCoupling::new(0, 3, 1.5).with_group(1),
+        ],
+        field_mhz: field,
+    };
+    let qm_fit = fit_qm_multiplet(
+        &grid,
+        &obs,
+        &init,
+        &QmLineshapeConfig {
+            fwhm_hz: 1.3,
+            ..QmLineshapeConfig::default()
+        },
+        &QmFitConfig::default(),
+    )
+    .expect("equivalence-grouped td QM fit");
+    assert_eq!(qm_fit.fit_model, MultipletFitModel::Qm);
+    assert!(qm_fit.r_squared >= 0.999, "R2={}", qm_fit.r_squared);
+    assert!((qm_fit.fitted_system.couplings[0].j_hz - 7.7).abs() < 0.05);
+    assert!((qm_fit.fitted_system.couplings[1].j_hz - 7.7).abs() < 0.05);
+    assert!((qm_fit.fitted_system.couplings[2].j_hz - 1.7).abs() < 0.05);
+
+    // Explicit first-order fallback (zero structure)
+    let fo_fit = fit_first_order_multiplet(
+        &grid,
+        &obs,
+        field,
+        "Sig-B",
+        7.552,
+        "td",
+        &[7.4, 1.5],
+        &QmLineshapeConfig {
+            fwhm_hz: 1.3,
+            ..QmLineshapeConfig::default()
+        },
+        &QmFitConfig::default(),
+    )
+    .expect("first-order td fallback fit");
+    assert_eq!(fo_fit.fit_model, MultipletFitModel::FirstOrder);
+    assert_eq!(fo_fit.fitted_system.spins.len(), 1);
+    assert!(fo_fit.fitted_system.couplings.is_empty());
+    assert_eq!(fo_fit.first_order_couplings.len(), 2);
+    assert!(fo_fit.r_squared >= 0.999, "fo R2={}", fo_fit.r_squared);
+    assert!((fo_fit.first_order_couplings[0].j_hz - 7.7).abs() < 0.05);
+    assert!((fo_fit.first_order_couplings[1].j_hz - 1.7).abs() < 0.05);
+}
+
+#[test]
+fn test_f9_format_se_sigfigs_and_f10_stop_reason() {
+    assert_eq!(format_se_sigfigs(0.0), "n.i.");
+    assert_eq!(format_se_sigfigs(-1e-3), "n.i.");
+    assert_eq!(format_se_sigfigs(f64::NAN), "n.i.");
+    assert_eq!(format_se_sigfigs(f64::INFINITY), "n.i.");
+    assert_eq!(format_se_sigfigs(0.012), "0.012");
+    assert_eq!(format_se_sigfigs(0.0031), "0.0031");
+    assert_eq!(format_se_sigfigs(0.00996), "0.010");
+    assert_eq!(format_se_sigfigs(0.00010), "0.00010");
+    assert_eq!(format_se_sigfigs(0.000014), "1.4e-5");
+    assert_eq!(format_se_sigfigs(1.9e-6), "1.9e-6");
+    assert_eq!(format_se_sigfigs(4.3e-7), "4.3e-7");
+    assert_eq!(format_se_sigfigs(1.24), "1.2");
+    assert_eq!(format_se_sigfigs(12.4), "12");
+
+    // Verify QmStopReason serialization and fit_qm_multiplet stop_reason reporting
+    assert_eq!(
+        serde_json::to_string(&QmStopReason::MaxIterations).unwrap(),
+        "\"max_iterations\""
+    );
+    assert_eq!(
+        serde_json::to_string(&QmStopReason::Stalled).unwrap(),
+        "\"stalled\""
+    );
+    assert_eq!(
+        serde_json::to_string(&QmStopReason::Converged).unwrap(),
+        "\"converged\""
+    );
+
+    let field = 500.0;
+    let grid: Vec<f64> = (0..201).map(|i| 4.20 + (i as f64) * 0.001).collect();
+    let true_sys = QmSpinSystem {
+        spins: vec![QmSpin::new("Ha", 4.30), QmSpin::passive("X", 110.0)],
+        couplings: vec![QmCoupling::new(0, 1, 7.5)],
+        field_mhz: field,
+    };
+    let tr = simulate_qm_transitions(&true_sys, 1e-8).unwrap();
+    let obs = evaluate_qm_spectrum(&grid, &tr, field, &QmLineshapeConfig::default());
+    let init_near = QmSpinSystem {
+        spins: vec![QmSpin::new("Ha", 4.308), QmSpin::passive("X", 110.0)],
+        couplings: vec![QmCoupling::new(0, 1, 11.0)],
+        field_mhz: field,
+    };
+    let fit_max_iter = fit_qm_multiplet(
+        &grid,
+        &obs,
+        &init_near,
+        &QmLineshapeConfig::default(),
+        &QmFitConfig {
+            max_iters: 1,
+            try_sign_flips: false,
+            assess_sign_identifiability: false,
+            ..QmFitConfig::default()
+        },
+    )
+    .expect("1-iter run");
+    assert!(
+        !fit_max_iter.converged,
+        "expected non-converged on max_iters=1: iters={}, converged={}, stop_reason={:?}, r2={}",
+        fit_max_iter.iterations,
+        fit_max_iter.converged,
+        fit_max_iter.stop_reason,
+        fit_max_iter.r_squared
+    );
+    assert_eq!(fit_max_iter.stop_reason, QmStopReason::MaxIterations);
+
+    // Far initial guess where scale hits the zero floor stalls early before max_iters=80
+    let init_far = QmSpinSystem {
+        spins: vec![QmSpin::new("Ha", 4.34), QmSpin::passive("X", 110.0)],
+        couplings: vec![QmCoupling::new(0, 1, 14.0)],
+        field_mhz: field,
+    };
+    let fit_stalled = fit_qm_multiplet(
+        &grid,
+        &obs,
+        &init_far,
+        &QmLineshapeConfig::default(),
+        &QmFitConfig {
+            max_iters: 80,
+            try_sign_flips: false,
+            assess_sign_identifiability: false,
+            ..QmFitConfig::default()
+        },
+    )
+    .expect("stalled run");
+    assert!(!fit_stalled.converged);
+    assert_eq!(fit_stalled.stop_reason, QmStopReason::Stalled);
+    assert!(fit_stalled.iterations < 80);
+
+    let fit_conv = fit_qm_multiplet(
+        &grid,
+        &obs,
+        &init_near,
+        &QmLineshapeConfig::default(),
+        &QmFitConfig {
+            max_iters: 80,
+            try_sign_flips: false,
+            assess_sign_identifiability: false,
+            ..QmFitConfig::default()
+        },
+    )
+    .expect("converged run");
+    assert!(fit_conv.converged);
+    assert_eq!(fit_conv.stop_reason, QmStopReason::Converged);
+}
+
+#[test]
+fn test_n1_display_se_floors_and_n2_max_iters_cap() {
+    // N1: human-friendly UI/dossier floors hide unrealistically sub-0.01 Hz / sub-0.0005 ppm precision
+    assert_eq!(format_se_display_hz(0.0), "n.i.");
+    assert_eq!(format_se_display_hz(f64::NAN), "n.i.");
+    assert_eq!(format_se_display_hz(0.0031), "< 0.01");
+    assert_eq!(format_se_display_hz(0.0099), "< 0.01");
+    assert_eq!(format_se_display_hz(0.010), "0.010");
+    assert_eq!(format_se_display_hz(0.012), "0.012");
+
+    assert_eq!(format_se_display_ppm(0.0), "n.i.");
+    assert_eq!(format_se_display_ppm(1.9e-6), "< 0.0005");
+    assert_eq!(format_se_display_ppm(0.00049), "< 0.0005");
+    assert_eq!(format_se_display_ppm(0.0005), "0.00050");
+    assert_eq!(format_se_display_ppm(0.0031), "0.0031");
+
+    // N2: with try_sign_flips=true and max_iters=2, winning hypothesis iterations MUST never exceed max_iters=2
+    let field = 500.0;
+    let truth = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("Ha", 4.10),
+            QmSpin::new("Hb", 4.30),
+            QmSpin::new("Hc", 4.55),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, 7.2),
+            QmCoupling::new(1, 2, -5.8),
+            QmCoupling::new(0, 2, 1.4),
+        ],
+        field_mhz: field,
+    };
+    let grid: Vec<f64> = (0..600).map(|i| 3.90 + (i as f64) * 0.0014).collect();
+    let ls = QmLineshapeConfig::default();
+    let transitions = simulate_qm_transitions(&truth, 1e-6).expect("transitions");
+    let obs = evaluate_qm_spectrum(&grid, &transitions, field, &ls);
+    let init = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("Ha", 4.104),
+            QmSpin::new("Hb", 4.304),
+            QmSpin::new("Hc", 4.554),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, 7.6),
+            QmCoupling::new(1, 2, 6.2),
+            QmCoupling::new(0, 2, 1.9),
+        ],
+        field_mhz: field,
+    };
+    let res = fit_qm_multiplet(
+        &grid,
+        &obs,
+        &init,
+        &ls,
+        &QmFitConfig {
+            max_iters: 2,
+            try_sign_flips: true,
+            assess_sign_identifiability: false,
+            ..QmFitConfig::default()
+        },
+    )
+    .expect("2-iter capped fit");
+    assert!(
+        res.iterations <= 2,
+        "winning hypothesis iterations ({}) exceeded max_iters budget (2)",
+        res.iterations
+    );
+    assert!(
+        res.total_iterations_all_hypotheses >= res.iterations,
+        "total iterations ({}) should be >= winning iterations ({})",
+        res.total_iterations_all_hypotheses,
+        res.iterations
     );
 }

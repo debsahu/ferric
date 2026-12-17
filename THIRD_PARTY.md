@@ -20,6 +20,7 @@
 | `wasm-bindgen` | `0.2.130` | `MIT OR Apache-2.0` | `nmr-gui` (`wasm32`) | Rust/WebAssembly JavaScript interop bindings |
 | `wasm-bindgen-futures` | `0.4.80` | `MIT OR Apache-2.0` | `nmr-gui` (`wasm32`) | Async Rust `Future` to JavaScript `Promise` bridge |
 | `web-sys` | `0.3.107` | `MIT OR Apache-2.0` | `nmr-gui` (`wasm32`) | Browser DOM, `<canvas>`, and `Performance.now()` Web APIs |
+| `egui_kittest` | `0.37.0` | `MIT OR Apache-2.0` | `nmr-gui` (`dev-dependencies`) | Automated headless `egui` pointer/keyboard interaction UI testing (`kittest` / AccessKit) |
 
 ---
 

@@ -8907,6 +8907,7 @@ mod tests {
             label: "A".to_string(),
             center_ppm: 2.48,
             multiplicity: "dd".to_string(),
+            fit_model: None,
             couplings_hz: vec![-16.2, 3.8],
             fwhm_hz: Some(0.9),
             rms_residual: Some(0.0015),
