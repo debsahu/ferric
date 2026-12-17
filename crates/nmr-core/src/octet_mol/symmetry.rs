@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use super::graph::{BondKind, ChemDocument, ChemError, Molecule, TetrahedralParity};
 use super::stereo::{
-    find_kekule_variable_bonds, perceive_aromaticity, perceive_cip, CipAtomDescriptor,
-    CipBondDescriptor, CipResult,
+    find_kekule_variable_bonds, perceive_aromaticity, perceive_cip, perceive_sssr,
+    CipAtomDescriptor, CipBondDescriptor, CipResult,
 };
 
 /// Tuple returned by molecule symmetry-graph builders:
@@ -744,64 +744,225 @@ fn extract_component_submolecule(
     (sub, old_to_new)
 }
 
-fn component_has_constitutional_stereocenter(
-    comp_mol: &Molecule,
+/// Return `true` if ring atom `v` in `R` is an un-annotated tetrahedral stereogenic ring site
+/// with two non-equivalent exocyclic substituents `(e1 != e2)` (e.g. `CH(Me)` in methylcyclohexane
+/// or `CH(CH2OH)` in 1,3-dioxolane-4-methanol) breaking ring-plane symmetry.
+fn ring_atom_has_inequivalent_exocyclic_faces(
+    mol: &Molecule,
     heavy_graph: &WeightedSymmetryGraph,
-    heavy_orbits: &GraphSymmetryOrbits,
     m2g: &[Option<usize>],
+    ring_atoms: &[usize],
+    v: usize,
 ) -> bool {
-    for u in 0..comp_mol.atoms.len() {
-        let a = &comp_mol.atoms[u];
-        if !matches!(a.z, 6 | 14 | 15 | 16) || a.aromatic {
+    let a = &mol.atoms[v];
+    if a.aromatic || !matches!(a.z, 6 | 14 | 15 | 16) {
+        return false;
+    }
+    if a.parity.is_some()
+        || mol.bonds.iter().any(|b| {
+            (b.a == v || b.b == v) && b.kind.is_stereo_display() && b.kind != BondKind::Wavy
+        })
+    {
+        return false;
+    }
+    let Some(gv) = m2g[v] else {
+        return false;
+    };
+
+    let mut ring_single_count = 0usize;
+    let mut exp_prot = 0usize;
+    let mut exo_heavy: Vec<(usize, u8)> = Vec::new();
+    for (nb, bi) in mol.covalent_neighbors(v) {
+        let ord = mol.bonds[bi].kind.order_u8();
+        if ord != 1 {
+            return false;
+        }
+        if ring_atoms.contains(&nb) {
+            ring_single_count += 1;
             continue;
         }
-        let mut exp_prot = 0usize;
-        let mut heavy_nbs: Vec<(usize, u8)> = Vec::new();
-        for (nb, bi) in comp_mol.covalent_neighbors(u) {
-            let na = &comp_mol.atoms[nb];
-            if na.z == 1 && na.isotope.is_none() {
-                exp_prot += 1;
-            } else {
-                heavy_nbs.push((nb, comp_mol.bonds[bi].kind.order_u8()));
+        let na = &mol.atoms[nb];
+        if na.z == 1 && na.isotope.is_none() {
+            exp_prot += 1;
+        } else {
+            exo_heavy.push((nb, ord));
+        }
+    }
+    if ring_single_count != 2 {
+        return false;
+    }
+    let tot_prot = exp_prot + (mol.implicit_hydrogens(v) as usize);
+    let tot_exo = exo_heavy.len() + tot_prot;
+    if tot_exo != 2 {
+        return false;
+    }
+    if exo_heavy.len() == 1 && tot_prot == 1 {
+        return true;
+    }
+    if exo_heavy.len() == 2 && tot_prot == 0 {
+        let mut pinned = heavy_graph.clone();
+        pinned.node_labels[gv] = hash_mix_u64(pinned.node_labels[gv], 0x3c6e_f372_fe94_f82b);
+        if let Ok(p_orb) = compute_graph_symmetry_orbits(&pinned) {
+            if let (Some(g1), Some(g2)) = (m2g[exo_heavy[0].0], m2g[exo_heavy[1].0]) {
+                return p_orb.node_orbit(g1) != p_orb.node_orbit(g2);
             }
         }
-        let total_prot = exp_prot + (comp_mol.implicit_hydrogens(u) as usize);
-        if total_prot > 1 || heavy_nbs.iter().any(|&(_, ord)| ord != 1) {
+        return true;
+    }
+    false
+}
+
+/// Detect whether CH2 carbon `c` sits in a ring whose un-annotated exocyclic substituents
+/// (`e1 != e2`, e.g. `C4` vs `C1(CH-Me)` in methylcyclohexane or `C2/C5` in 1,3-dioxolane-4-methanol)
+/// break ring-face equivalence so `H_cis` and `H_trans` on `c` are diastereotopic.
+fn ring_cis_trans_breaks_ch2_equivalence(
+    mol: &Molecule,
+    heavy_graph: &WeightedSymmetryGraph,
+    m2g: &[Option<usize>],
+    sssr: &[Vec<usize>],
+    c: usize,
+) -> bool {
+    let Some(gc) = m2g[c] else {
+        return false;
+    };
+    let mut pinned_c = heavy_graph.clone();
+    pinned_c.node_labels[gc] = hash_mix_u64(pinned_c.node_labels[gc], 0x9e37_79b9_7f4a_7c15);
+    let Ok(orbs_c) = compute_graph_symmetry_orbits(&pinned_c) else {
+        return false;
+    };
+    for ring in sssr {
+        if !ring.contains(&c) {
+            continue;
+        }
+        for &v in ring {
+            if v == c {
+                continue;
+            }
+            if ring_atom_has_inequivalent_exocyclic_faces(mol, heavy_graph, m2g, ring, v) {
+                if let Some(gv) = m2g[v] {
+                    // Any odd-size orbit on `R` under the stabilizer of `c` contains a vertex
+                    // fixed by any candidate C_2 axis through `c`, which would flip `(e1, e2)`
+                    // into `(e2, e1)` (`e1 != e2`) -> impossible! Even for off-axis un-annotated
+                    // substituents without explicit `trans` spec, cis/trans faces differ.
+                    if orbs_c.node_peers(gv).len() % 2 == 1 || orbs_c.node_peers(gv).len() >= 2 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Populate fixed physical tetrahedral parities on every un-annotated `sp3` atom `u != c`
+/// that becomes stereogenic (4 distinct symmetry-orbit ligands) once `h_a -> D` is introduced,
+/// ensuring prochiral centers (glycerol, citric acid) and substituted ring centers
+/// (methylcyclopropane, methylcyclohexane, 1,3-dioxolane-4-methanol) keep constant 3D geometry
+/// across `mol_a` (`h_a -> D`) and `mol_b` (`h_b -> D`).
+fn attach_latent_stereocenter_parities(
+    mol_a: &mut Molecule,
+    mol_b: &mut Molecule,
+    c: usize,
+) -> Result<(), ChemError> {
+    let empty_cip = CipResult::default();
+    let (g_a_base, _g2m, m2g_a) =
+        build_mol_symmetry_graph_raw(mol_a, true, &empty_cip, false, None)?;
+    let n = mol_a.atoms.len();
+    for u in 0..n {
+        if u == c || mol_a.atoms[u].parity.is_some() {
+            continue;
+        }
+        let atom = &mol_a.atoms[u];
+        if atom.aromatic || !matches!(atom.z, 6 | 14 | 15 | 16) {
+            continue;
+        }
+        if mol_a
+            .bonds
+            .iter()
+            .any(|b| (b.a == u || b.b == u) && b.kind.is_stereo_display())
+        {
+            continue;
+        }
+        let Some(gu) = m2g_a[u] else {
+            continue;
+        };
+
+        let mut exp_prot = Vec::new();
+        let mut heavy_nbs = Vec::new();
+        let mut bad_order = false;
+        for (nb, bi) in mol_a.covalent_neighbors(u) {
+            if mol_a.bonds[bi].kind.order_u8() != 1 {
+                bad_order = true;
+                break;
+            }
+            let na = &mol_a.atoms[nb];
+            if na.z == 1 && na.isotope.is_none() {
+                exp_prot.push(nb);
+            } else {
+                heavy_nbs.push(nb);
+            }
+        }
+        if bad_order {
+            continue;
+        }
+        let impl_h = mol_a.implicit_hydrogens(u) as usize;
+        let total_prot = exp_prot.len() + impl_h;
+        if total_prot > 1 {
             continue;
         }
         let total_ligs = heavy_nbs.len() + usize::from(total_prot > 0);
-        if a.z == 6 && total_ligs != 4 {
+        if atom.z == 6 && total_ligs != 4 {
             continue;
         }
-        if a.z != 6 && total_ligs < 3 {
+        if atom.z != 6 && total_ligs < 3 {
             continue;
         }
-        // If all heavy neighbors of `u` fall in strictly distinct symmetry orbits when fixing `u`,
-        // `u` is constitutionally chiral (even without `@`/`@@` SMILES annotation).
-        let Some(gu) = m2g[u] else {
-            continue;
-        };
-        let mut pinned = heavy_graph.clone();
+
+        // Check in `mol_a` (with `u` pinned) whether all non-protium neighbors of `u` lie in
+        // strictly distinct symmetry orbits -> `u` is stereogenic in `mol_a` (`H_a -> D`)!
+        let mut pinned = g_a_base.clone();
         pinned.node_labels[gu] = hash_mix_u64(pinned.node_labels[gu], 0x243f_6a88_85a3_08d3);
         let Ok(p_orb) = compute_graph_symmetry_orbits(&pinned) else {
             continue;
         };
         let mut lig_classes: Vec<usize> = heavy_nbs
             .iter()
-            .filter_map(|&(nb, _)| m2g[nb].and_then(|g| p_orb.node_orbit(g)))
+            .filter_map(|&nb| m2g_a[nb].and_then(|gn| p_orb.node_orbit(gn)))
             .collect();
         lig_classes.sort_unstable();
         lig_classes.dedup();
-        if lig_classes.len() == heavy_nbs.len() && heavy_orbits.num_nodes > 0 {
-            return true;
+        if lig_classes.len() != heavy_nbs.len() {
+            continue;
+        }
+
+        // Fix a consistent 4-neighbor pyramid `[n0, n1, n2, n3_or_H]` across BOTH `mol_a` and `mol_b`.
+        let mut nbs4 = heavy_nbs;
+        if total_prot == 1 {
+            if let Some(&eh) = exp_prot.first() {
+                nbs4.push(eh);
+            } else {
+                nbs4.push(usize::MAX);
+            }
+        }
+        if nbs4.len() == 4 {
+            nbs4.sort_unstable();
+            let parity = TetrahedralParity {
+                neighbors: [nbs4[0], nbs4[1], nbs4[2], nbs4[3]],
+                clockwise: true,
+            };
+            mol_a.atoms[u].z_coord = None;
+            mol_b.atoms[u].z_coord = None;
+            mol_a.atoms[u].parity = Some(parity);
+            mol_b.atoms[u].parity = Some(parity);
         }
     }
-    false
+    Ok(())
 }
 
 /// Perceive per-atom geminal proton NMR equivalence (homotopic/enantiotopic = `true`,
-/// diastereotopic or asymmetric `=CH2` = `false`) via exact Mislow-Raban isotopic substitution
-/// (`H_a -> D` vs `H_b -> D` under proper rotation `Aut^+(M)` and global reflection).
+/// diastereotopic or asymmetric `=CH2` = `false`) via unconditional Mislow-Raban isotopic
+/// substitution (`H_a -> D` vs `H_b -> D` under proper rotation `Aut^+(M)` and global
+/// reflection), including latent prochiral centers and ring `cis/trans` face asymmetry.
 fn perceive_geminal_proton_equivalence(
     mol: &Molecule,
     cip: &CipResult,
@@ -814,16 +975,15 @@ fn perceive_geminal_proton_equivalence(
 
     let comps = mol.connected_components();
     for comp_atoms in comps {
-        let (comp_mol, old_to_new, comp_cip);
+        let (comp_mol, _old_to_new, comp_cip);
         let (cmol, ccip, map_back): (&Molecule, &CipResult, Vec<usize>) =
             if comp_atoms.len() == n_mol {
                 (mol, cip, (0..n_mol).collect())
             } else {
                 let (sub, o2n) = extract_component_submolecule(mol, &comp_atoms);
                 comp_mol = sub;
-                old_to_new = o2n;
+                _old_to_new = o2n;
                 comp_cip = perceive_cip(&comp_mol);
-                let _ = &old_to_new;
                 (&comp_mol, &comp_cip, comp_atoms.clone())
             };
 
@@ -848,8 +1008,7 @@ fn perceive_component_geminal_equivalence(
 
     let (heavy_graph, _g2m, m2g) = build_mol_symmetry_graph_raw(mol, true, cip, false, None)?;
     let heavy_orbits = compute_graph_symmetry_orbits(&heavy_graph)?;
-    let has_const_chiral =
-        component_has_constitutional_stereocenter(mol, &heavy_graph, &heavy_orbits, &m2g);
+    let sssr = perceive_sssr(mol);
 
     let arom = perceive_aromaticity(mol);
     let cov_edges_kv: Vec<(usize, usize, usize)> = mol
@@ -953,26 +1112,11 @@ fn perceive_component_geminal_equivalence(
                 .iter()
                 .all(|&(_, bi)| mol.bonds[bi].kind.order_u8() == 1)
         {
-            // Check first whether `n1` and `n2` are distinct when `c` is fixed while the component
-            // contains a constitutional chiral center (even without `@`/`@@`).
-            let constitutional_asym = if has_const_chiral {
-                if let (Some(gn1), Some(gn2)) = (m2g[other_nbs[0].0], m2g[other_nbs[1].0]) {
-                    let mut pinned = heavy_graph.clone();
-                    pinned.node_labels[gc] =
-                        hash_mix_u64(pinned.node_labels[gc], 0x9e37_79b9_7f4a_7c15);
-                    let p_orb = compute_graph_symmetry_orbits(&pinned)?;
-                    p_orb.node_orbit(gn1) != p_orb.node_orbit(gn2)
-                } else {
-                    true
-                }
-            } else {
-                false
-            };
-
-            if constitutional_asym {
+            if ring_cis_trans_breaks_ch2_equivalence(mol, &heavy_graph, &m2g, &sssr, c) {
                 false
             } else {
-                // Tetrahedral `-CH2-`: Mislow-Raban isotopic probe (`h_a -> D` vs `h_b -> D`).
+                // Unconditional Mislow-Raban isotopic probe (`h_a -> D` vs `h_b -> D`):
+                // test every `-CH2-` whether or not explicit/constitutional stereocenters exist.
                 let mut mol_probe = mol.clone();
                 let (h_a, h_b) = if explicit_protiums.len() == 2 {
                     (explicit_protiums[0].0, explicit_protiums[1].0)
@@ -1012,6 +1156,11 @@ fn perceive_component_geminal_equivalence(
                 mol_a.atoms[h_a].isotope = Some(tag_iso);
                 let mut mol_b = mol_probe;
                 mol_b.atoms[h_b].isotope = Some(tag_iso);
+
+                // Attach fixed physical tetrahedral parities to any un-annotated sp3 centers
+                // `u != c` that become 4-distinct-ligand stereogenic under `h_a -> D` (prochiral
+                // glycerol / citric acid, racemic centers, substituted cycloalkanes).
+                attach_latent_stereocenter_parities(&mut mol_a, &mut mol_b, c)?;
 
                 let cip_a = perceive_cip(&mol_a);
                 let cip_b = perceive_cip(&mol_b);
@@ -1752,5 +1901,68 @@ mod tests {
             sym_pr_all.shift_group_for_atom(pr_ch2_hs[1]),
             "achiral propane CH2 protons must stay tied"
         );
+    }
+
+    #[test]
+    fn test_w1r_prochiral_ring_cis_trans_and_enantiotopic_edge_cases() {
+        let check_ch2_equiv = |smiles: &str, expected_eq: bool| {
+            let mol = parse_smiles(smiles).expect(smiles);
+            let sym_h = build_symmetry_constraint_map(&mol).expect(smiles);
+            let mol_all = expand_all_explicit_hs(&mol);
+            let sym_a = build_all_atom_symmetry_constraint_map(&mol_all).expect(smiles);
+            let mut ch2_count = 0usize;
+            for c in 0..mol.atoms.len() {
+                if mol.atoms[c].z != 6 || mol.total_hydrogens(c) != 2 {
+                    continue;
+                }
+                ch2_count += 1;
+                assert_eq!(
+                    sym_h.has_equivalent_geminal_protons(c),
+                    expected_eq,
+                    "heavy-atom CH2 equivalence mismatch on {smiles} atom {c}"
+                );
+                let hs: Vec<usize> = mol_all
+                    .covalent_neighbors(c)
+                    .into_iter()
+                    .filter_map(|(nb, _)| (mol_all.atoms[nb].z == 1).then_some(nb))
+                    .collect();
+                assert_eq!(hs.len(), 2);
+                if expected_eq {
+                    assert_eq!(
+                        sym_a.shift_group_for_atom(hs[0]),
+                        sym_a.shift_group_for_atom(hs[1]),
+                        "{smiles} atom {c} CH2 must be tied in all-atom orbits"
+                    );
+                } else {
+                    assert_ne!(
+                        sym_a.shift_group_for_atom(hs[0]),
+                        sym_a.shift_group_for_atom(hs[1]),
+                        "{smiles} atom {c} CH2 must be split in all-atom orbits"
+                    );
+                }
+            }
+            assert!(ch2_count > 0, "expected >= 1 CH2 in {smiles}");
+        };
+
+        // Required diastereotopic cases (W1r verdict §5):
+        check_ch2_equiv("OCC(O)CO", false); // glycerol (prochiral C2)
+        check_ch2_equiv("CC1CC1", false); // methylcyclopropane ring CH2
+        check_ch2_equiv("CC1CCCCC1", false); // methylcyclohexane ring CH2 (C2/C6, C3/C5, C4)
+        check_ch2_equiv("OC(=O)CC(O)(CC(=O)O)C(=O)O", false); // citric acid CH2
+        check_ch2_equiv("OCC1COCO1", false); // 1,3-dioxolane-4-methanol (exo + C2 + C5)
+        check_ch2_equiv("CC[C@H](O)C", false); // (S)-2-butanol
+        check_ch2_equiv("CCC(O)C", false); // racemic 2-butanol without @
+        check_ch2_equiv("N[C@@H](Cc1ccccc1)C(=O)O", false); // (L)-Phe
+        check_ch2_equiv("NC(Cc1ccccc1)C(=O)O", false); // racemic Phe without @
+        check_ch2_equiv("C[C@@H](O)C[C@@H](O)C", false); // meso-(2R,4S)-pentane-2,4-diol
+
+        // Required equivalent (homotopic / enantiotopic) cases:
+        check_ch2_equiv("CCO", true); // ethanol
+        check_ch2_equiv("CCC", true); // propane
+        check_ch2_equiv("CCOCC", true); // diethyl ether
+        check_ch2_equiv("CCC(C)C", true); // isopentane
+        check_ch2_equiv("C1CCCCC1", true); // cyclohexane
+        check_ch2_equiv("CC1(C)CCCCC1", true); // 1,1-dimethylcyclohexane
+        check_ch2_equiv("C[C@@H](O)C[C@H](O)C", true); // C2-symmetric (2R,4R)-pentane-2,4-diol
     }
 }

@@ -23,11 +23,12 @@
 //!   - $r < 12$: strong AB roofing ($\ge 9\%$ intensity distortion, $\approx 46\%$ at $r=3$);
 //!     spin pairs must stay inside the same exact QM cluster unless `max_cluster_spins = 10` forces
 //!     fallback weak-link cuts.
-//!   - $r \ge 15$: line-position error $\le 0.17$ Hz and relative intensity error $\le 7.2\%$ at
-//!     $J = 10$ Hz ($R^2 \ge 0.955$ at FWHM $= 1.2$ Hz).
-//!   - $r \ge 20$ (default `strong_coupling_threshold = 20.0`): line-position error $\le 0.125$ Hz,
-//!     intensity error $\le 5.3\%$, spectral $R^2 \ge 0.975$ ($R^2 \ge 0.985$ at $r=25$,
-//!     $R^2 \ge 0.990$ at $r=30$).
+//!   - $r \in [15, 25]$: transitional regime ($\delta\nu_{\max} \approx 0.167 \to 0.100$ Hz,
+//!     $\delta I_{\text{rel}} \approx 7.1\% \to 4.2\%$, $R^2 \approx 0.958 \to 0.985$ at $J=10$ Hz).
+//!   - $r \ge 30$ (default `strong_coupling_threshold = 30.0`): line-position error
+//!     $\delta\nu_{\max} \le 0.0833$ Hz ($< 0.10$ Hz $J$ precision target), intensity error
+//!     $\le 3.45\%$, spectral $R^2 \ge 0.989$. Every fit report surfaces exact cut-edge bounds via
+//!     [`PartitionErrorBound`].
 //!
 //! # Clean-Room Provenance & Literature Citations
 //! Original pure-Rust implementation derived strictly from peer-reviewed literature:
@@ -2835,19 +2836,19 @@ pub fn fit_qm_continuation(
 ///   where $r = |\Delta\nu / J|$
 /// - Relative transition intensity ("roofing") error: $\delta I_{\text{rel}} \approx \frac{1}{\sqrt{1 + r^2}}$
 ///
-/// Cut-off regime guidance across $r \in [3.0, 30.0]$ (benchmarked at $J = 10$ Hz, FWHM $= 1.2$ Hz):
+/// Cut-off regime guidance across $r \in [3.0, 32.0]$ (benchmarked at $J = 10$ Hz, FWHM $= 1.2$ Hz):
 /// - $r < 12.0$: strong second-order AB roofing ($\ge 9\%$ relative intensity distortion, $\approx 46\%$
 ///   at $r = 3.0$); spin pairs below this cutoff should remain in the same exact QM block unless
 ///   [`Self::max_cluster_spins`] forces fallback cutting of the weakest link.
 /// - $r = 15.0$: $\delta\nu_{\max} \approx 0.167$ Hz, $\delta I_{\text{rel}} \approx 7.1\%$, $R^2 \approx 0.958$.
-/// - $r \ge 20.0$ (default): bounded weak-coupling error ($\delta\nu_{\max} \le 0.125$ Hz,
-///   $\delta I_{\text{rel}} \le 5.3\%$, $R^2 \ge 0.975$).
-/// - $r \ge 25.0\text{--}30.0$: high-precision regime ($\delta\nu_{\max} \le 0.083\text{--}0.100$ Hz,
-///   $\delta I_{\text{rel}} \le 3.4\text{--}4.2\%$, $R^2 \ge 0.985\text{--}0.990$).
+/// - $r = 20.0$: $\delta\nu_{\max} \approx 0.125$ Hz, $\delta I_{\text{rel}} \approx 5.3\%$, $R^2 \approx 0.976$.
+/// - $r = 25.0$: $\delta\nu_{\max} \approx 0.100$ Hz, $\delta I_{\text{rel}} \approx 4.2\%$, $R^2 \approx 0.985$.
+/// - $r \ge 30.0$ (default): guarantees $\delta\nu_{\max} \le 0.0833$ Hz ($< 0.10$ Hz precision target),
+///   $\delta I_{\text{rel}} \le 3.45\%$, and $R^2 \ge 0.989$.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WholeMolPartitionConfig {
-    /// Maximum `|Δν_ij / J_ij|` ratio classified as strongly coupled (default `20.0`; set to
-    /// `25.0`–`30.0` when `< 4%` second-order roofing fidelity is required).
+    /// Maximum `|Δν_ij / J_ij|` ratio classified as strongly coupled (default `30.0`, keeping
+    /// cross-cluster second-order frequency errors strictly below `0.10` Hz at `|J| <= 10` Hz).
     pub strong_coupling_threshold: f64,
     /// Hard cap on active spins per QM cluster (`<= MAX_QM_SPINS = 10`).
     pub max_cluster_spins: usize,
@@ -2863,7 +2864,7 @@ pub struct WholeMolPartitionConfig {
 impl Default for WholeMolPartitionConfig {
     fn default() -> Self {
         Self {
-            strong_coupling_threshold: 20.0,
+            strong_coupling_threshold: 30.0,
             max_cluster_spins: MAX_QM_SPINS,
             min_coupling_hz: 1e-6,
             max_exact_passive_configs: 256,
@@ -2908,6 +2909,74 @@ pub struct SpinNetworkPartition {
     /// Maps each global spin index -> `(cluster_id, local_spin_index)`.
     pub spin_to_cluster: Vec<(usize, usize)>,
     pub inter_cluster_couplings: Vec<InterClusterCoupling>,
+}
+
+/// Analytical Pople–Schneider–Bernstein second-order weak-coupling partition error bounds across all
+/// cut inter-cluster couplings in a [`SpinNetworkPartition`] (`T30.10` / `W4`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartitionErrorBound {
+    /// Smallest `|Δν / J|` ratio across all cut inter-cluster edges (`f64::INFINITY` if none).
+    pub min_delta_nu_over_j: f64,
+    /// Worst-case neglected second-order line-position shift `0.5 * (sqrt(Δν^2 + J^2) - |Δν|)` (Hz).
+    pub max_position_error_hz: f64,
+    /// Worst-case neglected relative line-intensity ("roofing") error `1 / (sqrt(1 + r^2) - 1)`.
+    pub max_relative_intensity_error: f64,
+    /// Number of active inter-cluster scalar couplings cut across cluster boundaries.
+    pub num_inter_cluster_edges: usize,
+    /// `true` when `max_position_error_hz <= 0.10` Hz across all cut inter-cluster bridges.
+    pub within_precision_target: bool,
+}
+
+/// Compute analytical Pople–Schneider–Bernstein weak-coupling error bounds for `partition`.
+pub fn estimate_partition_error_bound(partition: &SpinNetworkPartition) -> PartitionErrorBound {
+    let mut min_ratio = f64::INFINITY;
+    let mut max_pos_err = 0.0_f64;
+    let mut max_int_err = 0.0_f64;
+    let mut count = 0usize;
+    let field = partition.system.field_mhz;
+
+    for ic in &partition.inter_cluster_couplings {
+        let j_hz = partition
+            .system
+            .couplings
+            .get(ic.coupling_index)
+            .map(|c| c.j_hz)
+            .unwrap_or(ic.j_hz);
+        let j_abs = j_hz.abs();
+        if j_abs <= 1e-12 {
+            continue;
+        }
+        count += 1;
+        let dnu_hz = (partition.system.spins[ic.global_spin_a].shift_ppm
+            - partition.system.spins[ic.global_spin_b].shift_ppm)
+            .abs()
+            * field;
+        let ratio = dnu_hz / j_abs;
+        min_ratio = min_ratio.min(ratio);
+        let pos_err = 0.5 * ((dnu_hz * dnu_hz + j_abs * j_abs).sqrt() - dnu_hz);
+        max_pos_err = max_pos_err.max(pos_err);
+        let int_err = if ratio > 1e-6 {
+            1.0 / ((1.0 + ratio * ratio).sqrt() - 1.0)
+        } else {
+            1.0
+        };
+        max_int_err = max_int_err.max(int_err);
+    }
+
+    PartitionErrorBound {
+        min_delta_nu_over_j: min_ratio,
+        max_position_error_hz: max_pos_err,
+        max_relative_intensity_error: max_int_err,
+        num_inter_cluster_edges: count,
+        within_precision_target: max_pos_err <= 0.10,
+    }
+}
+
+impl SpinNetworkPartition {
+    /// Compute analytical Pople–Schneider–Bernstein weak-coupling error bounds across cut bridges.
+    pub fn error_bound(&self) -> PartitionErrorBound {
+        estimate_partition_error_bound(self)
+    }
 }
 
 struct PartitionDsu {
@@ -3528,6 +3597,8 @@ impl Default for WholeMolFitConfig {
 pub struct WholeMolFitReport {
     pub fitted_system: QmSpinSystem,
     pub partition: SpinNetworkPartition,
+    /// Analytical weak-coupling second-order approximation error bounds across cut inter-cluster edges.
+    pub partition_error_bound: PartitionErrorBound,
     pub lineshape: QmLineshapeConfig,
     pub fitted_trace: Vec<f64>,
     pub residual_trace: Vec<f64>,
@@ -4454,9 +4525,12 @@ pub fn fit_whole_molecule_1d(
         });
     }
 
+    let partition_error_bound = estimate_partition_error_bound(&final_partition);
+
     Ok(WholeMolFitReport {
         fitted_system: cur_sys,
         partition: final_partition,
+        partition_error_bound,
         lineshape: final_ls,
         fitted_trace,
         residual_trace,

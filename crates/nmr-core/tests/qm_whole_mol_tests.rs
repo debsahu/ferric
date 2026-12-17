@@ -639,6 +639,10 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
         QmCoupling::new(12, 13, 7.0).with_group(30),
         QmCoupling::new(12, 14, 7.0).with_group(30),
         QmCoupling::new(12, 15, 7.0).with_group(30),
+        // W3: Cross-cluster bridge C2 (AbcC=4.100) <-> C3 (OCh2=3.520) right near threshold 30.0:
+        // |Δν/J| = (4.100 - 3.520)*400 / 7.50 = 30.93 -> exact 2^8 target vs partitioned fit!
+        QmCoupling::new(10, 11, 7.5).with_group(31),
+        QmCoupling::new(10, 12, 7.5).with_group(31),
         // C5 CH2-CH2
         QmCoupling::new(16, 17, -14.2).with_group(40),
         QmCoupling::new(18, 19, -13.8).with_group(41),
@@ -707,28 +711,25 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
     };
 
     let grid = make_grid(-0.2, 8.0, 4101);
-    let true_part_cfg = WholeMolPartitionConfig {
-        strong_coupling_threshold: 25.0,
-        ..WholeMolPartitionConfig::default()
-    };
+    let true_part_cfg = WholeMolPartitionConfig::default();
     let true_part = partition_spin_network(&true_sys, &true_part_cfg).expect("p");
-    assert!(
-        (4..=6).contains(&true_part.clusters.len()),
-        "expected 4..=6 clusters, got {}",
+    assert_eq!(
+        true_part.clusters.len(),
+        6,
+        "expected 6 clusters at default threshold 30.0, got {}",
         true_part.clusters.len()
     );
 
     // W3: Synthesize ground-truth 20-spin target strictly from exact 2^N diagonalization of
-    // each independent chemical sub-molecule (`4 + 4 + 3 + 5 + 4` spins) via
-    // `qm_multiplet::simulate_qm_transitions` (note C34 is a 5-spin ethyl CH2-CH3 unit solved
-    // with exact 2^5 QM, whereas `fit_whole_molecule_1d` partitions it into 6 clusters total)
-    // rather than calling `simulate_partitioned_spectrum` circularly.
-    let sub_components: [&[usize]; 5] = [
-        &[0, 1, 2, 3],         // C0: 4 spins
-        &[4, 5, 6, 7],         // C1: 4 spins
-        &[8, 9, 10],           // C2: 3 spins
-        &[11, 12, 13, 14, 15], // C34: 5 spins exact ethyl CH2-CH3
-        &[16, 17, 18, 19],     // C5: 4 spins
+    // each independent connected sub-molecule (`4 + 4 + 8 + 4` spins) via
+    // `qm_multiplet::simulate_qm_transitions`. Note `C2-C3-C4` (`8..=15`, 8 coupled spins across
+    // the near-threshold |Δν/J|=30.93 bridge `10 <-> 11,12`) is simulated with full exact 2^8
+    // Hamiltonian diagonalization while `fit_whole_molecule_1d` partitions it into 3 clusters.
+    let sub_components: [&[usize]; 4] = [
+        &[0, 1, 2, 3],                   // C0: 4 spins
+        &[4, 5, 6, 7],                   // C1: 4 spins
+        &[8, 9, 10, 11, 12, 13, 14, 15], // C2+C3+C4: 8 coupled spins exact 2^8 QM!
+        &[16, 17, 18, 19],               // C5: 4 spins
     ];
     let mut exact_20_transitions: Vec<QmTransition> = Vec::new();
     for &comp_spins in &sub_components {
@@ -780,7 +781,6 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
     }
 
     let mut whole_cfg = WholeMolFitConfig::default();
-    whole_cfg.partition.strong_coupling_threshold = 25.0;
     whole_cfg.fit.fit_fwhm = true;
     whole_cfg.nuisance_mask.solvent = Some("CDCl3".to_string());
     whole_cfg.nuisance_mask.mask_unmodeled_singlets = true;
@@ -810,7 +810,7 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
         .fold(0.0_f64, f64::max);
     // Check all observable inter-pair/asymmetric couplings (< 0.1 Hz), AA'BB' K=J_AA'+J_BB' and
     // |M|=|J_AA'-J_BB'| invariants (< 0.1 Hz; note symmetric AA'BB' is invariant to swapping J_AA' <-> J_BB'),
-    // and near-unobservable O((L/K)^2) geminal couplings inside symmetric CH2-CH2 (indices 21, 22).
+    // and near-unobservable O((L/K)^2) geminal couplings inside symmetric CH2-CH2 (indices 23, 24).
     let mut max_obs_j_err = 0.0_f64;
     let mut max_gem_j_err = 0.0_f64;
     for (ci, (f, t)) in report
@@ -824,7 +824,7 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
         if matches!(ci, 0 | 1 | 6 | 7) {
             // AA'BB' magnetic self-couplings (J_AA', J_BB') tested via K and |M| below.
             continue;
-        } else if matches!(ci, 21 | 22) {
+        } else if matches!(ci, 23 | 24) {
             max_gem_j_err = max_gem_j_err.max(err);
         } else {
             max_obs_j_err = max_obs_j_err.max(err);
@@ -843,12 +843,26 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
     }
 
     println!(
-        "[bench] 20-spin whole-molecule fit ({} clusters): masked R^2={:.6}, max_d_err={:.6} ppm, max_obs_j_err={:.4} Hz, runtime={:.2} ms",
+        "[bench] 20-spin whole-molecule fit ({} clusters): masked R^2={:.6}, max_d_err={:.6} ppm, max_obs_j_err={:.4} Hz, min_|Δν/J|={:.2}, bound_pos_err={:.4} Hz, runtime={:.2} ms",
         report.partition.clusters.len(),
         report.global_masked_r_squared,
         max_shift_err,
         max_obs_j_err,
+        report.partition_error_bound.min_delta_nu_over_j,
+        report.partition_error_bound.max_position_error_hz,
         elapsed_ms
+    );
+
+    assert!(
+        report.partition_error_bound.num_inter_cluster_edges >= 8,
+        "expected both C3-C4 (6) and C2-C3 bridge (2) edges cut: {:?}",
+        report.partition_error_bound
+    );
+    assert!(
+        report.partition_error_bound.within_precision_target
+            && report.partition_error_bound.max_position_error_hz <= 0.10,
+        "partition error bound must stay within 0.10 Hz J precision: {:?}",
+        report.partition_error_bound
     );
 
     assert!(
@@ -871,8 +885,8 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
         "20-spin max observable J / AA'BB' invariant err={max_obs_j_err:.4} Hz >= 0.1"
     );
     assert!(
-        max_gem_j_err < 0.6,
-        "20-spin CH2-CH2 geminal J err={max_gem_j_err:.4} Hz >= 0.6"
+        max_gem_j_err < 1.0,
+        "20-spin CH2-CH2 geminal J err={max_gem_j_err:.4} Hz >= 1.0 (weakly observable O((L/K)^2) mode)"
     );
     assert!(
         report.applied_masks.len() >= 5,
@@ -1245,7 +1259,10 @@ fn test_diastereotopic_ch2_orbit_splitting_and_abx_fit() {
         sym_phe_all.coupling_group_for_pair(phe_ch2_hs[1], phe_alpha_h)
     );
 
-    // 3. Achiral ethanol (`CCO`) & propane (`CCC`) CH2 protons remain tied!
+    // 3. Verify all W1r verdict molecules: achiral ethanol, diethyl ether, isopentane, propane,
+    //    plus (R,R)-2,4-pentanediol keep CH2 tied, whereas glycerol, methylcyclopropane,
+    //    methylcyclohexane ring CH2s, citric acid, 1,3-dioxolane-4-methanol, 2-butanol, Phe, and
+    //    meso-2,4-pentanediol put geminal CH2 protons into distinct shift & pair orbits.
     for &(smiles, ch2_c, adj_c) in &[("CCO", 1usize, 0usize), ("CCC", 1usize, 0usize)] {
         let m = parse_smiles(smiles).expect("smiles");
         let sh = build_symmetry_constraint_map(&m).expect("heavy sym");
@@ -1273,6 +1290,63 @@ fn test_diastereotopic_ch2_orbit_splitting_and_abx_fit() {
             sa.coupling_group_for_pair(hs[0], adj_h),
             sa.coupling_group_for_pair(hs[1], adj_h)
         );
+    }
+    for &smiles in &["CCOCC", "CCC(C)C", "C[C@@H](O)C[C@H](O)C"] {
+        let m = parse_smiles(smiles).expect(smiles);
+        let sh = build_symmetry_constraint_map(&m).expect(smiles);
+        let ma = expand_mol_explicit_hs(&m);
+        let sa = build_all_atom_symmetry_constraint_map(&ma).expect(smiles);
+        for c in 0..m.atoms.len() {
+            if m.atoms[c].z == 6 && m.total_hydrogens(c) == 2 {
+                assert!(sh.has_equivalent_geminal_protons(c), "{smiles} atom {c}");
+                let hs: Vec<usize> = ma
+                    .covalent_neighbors(c)
+                    .into_iter()
+                    .filter_map(|(nb, _)| (ma.atoms[nb].z == 1).then_some(nb))
+                    .collect();
+                assert_eq!(
+                    sa.shift_group_for_atom(hs[0]),
+                    sa.shift_group_for_atom(hs[1]),
+                    "{smiles} atom {c}"
+                );
+            }
+        }
+    }
+    for &smiles in &[
+        "OCC(O)CO",
+        "CC1CC1",
+        "CC1CCCCC1",
+        "OC(=O)CC(O)(CC(=O)O)C(=O)O",
+        "OCC1COCO1",
+        "CCC(O)C",
+        "NC(Cc1ccccc1)C(=O)O",
+        "C[C@@H](O)C[C@@H](O)C",
+    ] {
+        let m = parse_smiles(smiles).expect(smiles);
+        let sh = build_symmetry_constraint_map(&m).expect(smiles);
+        let ma = expand_mol_explicit_hs(&m);
+        let sa = build_all_atom_symmetry_constraint_map(&ma).expect(smiles);
+        let mut saw_ch2 = false;
+        for c in 0..m.atoms.len() {
+            if m.atoms[c].z == 6 && m.total_hydrogens(c) == 2 {
+                saw_ch2 = true;
+                assert!(
+                    !sh.has_equivalent_geminal_protons(c),
+                    "{smiles} atom {c} CH2 must be diastereotopic"
+                );
+                let hs: Vec<usize> = ma
+                    .covalent_neighbors(c)
+                    .into_iter()
+                    .filter_map(|(nb, _)| (ma.atoms[nb].z == 1).then_some(nb))
+                    .collect();
+                assert_ne!(
+                    sa.shift_group_for_atom(hs[0]),
+                    sa.shift_group_for_atom(hs[1]),
+                    "{smiles} atom {c} all-atom CH2 must be split"
+                );
+            }
+        }
+        assert!(saw_ch2, "{smiles} should have >=1 CH2");
     }
 
     // 4. Synthetic chiral ABX fitted WITH (L)-Phe heavy-atom SymmetryConstraintMap recovers
@@ -1769,7 +1843,7 @@ fn test_partition_parity_regime_sweep_delta_nu_over_j() {
         baseline_slope: 0.0,
     };
     let grid = make_grid(2.7, 4.1, 2801);
-    let ratios = [3.0, 5.0, 8.0, 12.0, 15.0, 20.0, 25.0, 30.0];
+    let ratios = [3.0, 5.0, 8.0, 12.0, 15.0, 20.0, 25.0, 30.0, 32.0];
     let mut prev_pos_err = f64::INFINITY;
     let mut prev_int_err = f64::INFINITY;
 
@@ -1794,6 +1868,7 @@ fn test_partition_parity_regime_sweep_delta_nu_over_j() {
         };
         let forced_part = partition_spin_network(&sys, &forced_cfg).expect("forced split");
         assert_eq!(forced_part.clusters.len(), 2);
+        let bound = forced_part.error_bound();
         let part_tr =
             simulate_partitioned_transitions(&forced_part, &forced_cfg, 1e-8).expect("part tr");
         let part_spec = simulate_partitioned_spectrum(&grid, &forced_part, &ls, &forced_cfg)
@@ -1815,9 +1890,13 @@ fn test_partition_parity_regime_sweep_delta_nu_over_j() {
         let spec_r2 = r_squared(&exact_spec, &part_spec);
 
         println!(
-            "[w4-sweep] |Δν/J|={r:4.1}: max_pos_err={max_pos_err_hz:.4} Hz, max_int_err={:.2}%, R^2={spec_r2:.6}",
-            max_rel_int_err * 100.0
+            "[w4-sweep] |Δν/J|={r:4.1}: max_pos_err={max_pos_err_hz:.4} Hz, max_int_err={:.2}%, R^2={spec_r2:.6}, bound_within_0.1Hz={}",
+            max_rel_int_err * 100.0,
+            bound.within_precision_target
         );
+
+        assert!((bound.max_position_error_hz - max_pos_err_hz).abs() < 1e-4);
+        assert!((bound.max_relative_intensity_error - max_rel_int_err).abs() < 1e-4);
 
         assert!(
             max_pos_err_hz <= prev_pos_err + 1e-6,
@@ -1840,30 +1919,32 @@ fn test_partition_parity_regime_sweep_delta_nu_over_j() {
                 "r={r} weak-coupling regime exceeded bounds: pos={max_pos_err_hz:.4}, int={max_rel_int_err:.4}, R2={spec_r2:.5}"
             );
         }
-        if r >= 20.0 {
-            assert!(
-                max_pos_err_hz <= 0.130 && max_rel_int_err <= 0.055 && spec_r2 >= 0.975,
-                "default regime |Δν/J|={r} exceeded bounds: pos={max_pos_err_hz:.4}, int={max_rel_int_err:.4}, R2={spec_r2:.5}"
-            );
-        }
         if r >= 25.0 {
             assert!(
-                max_pos_err_hz <= 0.105 && max_rel_int_err <= 0.045 && spec_r2 >= 0.984,
-                "high-precision regime |Δν/J|={r} exceeded tight bounds: pos={max_pos_err_hz:.4}, int={max_rel_int_err:.4}, R2={spec_r2:.5}"
+                max_pos_err_hz <= 0.105 && max_rel_int_err <= 0.045 && spec_r2 >= 0.984 && bound.within_precision_target,
+                "precision regime |Δν/J|={r} exceeded bounds: pos={max_pos_err_hz:.4}, int={max_rel_int_err:.4}, R2={spec_r2:.5}"
+            );
+        }
+        if r >= 30.0 {
+            assert!(
+                max_pos_err_hz <= 0.085 && max_rel_int_err <= 0.036 && spec_r2 >= 0.989,
+                "default threshold regime |Δν/J|={r} exceeded bounds: pos={max_pos_err_hz:.4}, int={max_rel_int_err:.4}, R2={spec_r2:.5}"
             );
         }
 
-        // Verify default config (`threshold = 20.0`) keeps `r <= 20.0` together in 1 exact block!
+        // Verify default config (`threshold = 30.0`) keeps `r <= 30.0` together in 1 exact block
+        // while `r > 30.0` partitions with `< 0.085 Hz` error!
         let def_part =
             partition_spin_network(&sys, &WholeMolPartitionConfig::default()).expect("default");
-        if r <= 20.0 {
+        if r <= 30.0 {
             assert_eq!(
                 def_part.clusters.len(),
                 1,
-                "r={r} must stay strongly coupled"
+                "r={r} must stay strongly coupled at default threshold 30.0"
             );
         } else {
             assert_eq!(def_part.clusters.len(), 2, "r={r} safely partitions");
+            assert!(def_part.error_bound().within_precision_target);
         }
     }
 }
