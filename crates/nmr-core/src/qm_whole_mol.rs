@@ -1,18 +1,33 @@
 //! Whole-Molecule 1D Quantum-Mechanical NMR Fitting (`T30.9` / `T30.10`).
 //!
 //! Combines:
-//! - **T30.9a Nuisance-Singlet Masking**: automated identification and zero-weighting of common
-//!   deuterated residual solvents (`CDCl3` 7.26, `TMS` 0.00, `H2O` 1.56 / 4.79, `DMSO` 2.50,
-//!   `CH2Cl2` 5.30, `MeOD` 3.31, `Acetone` 2.05) and sharp unmodeled isolated impurity singlets
-//!   outside active spin windows.
+//! - **T30.9a Nuisance-Singlet Masking & Overlapping Solvent Modeling**: automated detection of
+//!   common deuterated residual solvents (`CDCl3` 7.26, `TMS` 0.00, `H2O` 1.56 / 4.79, `DMSO` 2.50,
+//!   `CH2Cl2` 5.30, `MeOD` 3.31, `Acetone` 2.05) and optional sharp unmodeled impurity singlets
+//!   (`mask_unmodeled_singlets: false` by default). Distant solvent singlets are zero-weighted,
+//!   whereas known solvent lines overlapping active analyte multiplets are modeled jointly as
+//!   non-negative Lorentzian nuisance basis terms so overlapping analyte lines keep their data.
 //! - **T30.9b Broadened-to-Sharp Continuation + Symmetry-Tied Optimization**: homotopy
 //!   continuation schedule (`[15.0, 5.0, 1.5]` -> `0.0` Hz native FWHM) applying matched
 //!   broadening (`convolve_spectrum_with_fwhm`) to both target and simulated spectra while tying
-//!   equivalent shift and coupling parameters via [`crate::octet_mol::SymmetryConstraintMap`].
+//!   equivalent shift and coupling parameters via [`crate::octet_mol::SymmetryConstraintMap`],
+//!   automatically decoupling diastereotopic geminal `CH2` protons.
 //! - **T30.10 Weak-Coupling Whole-Molecule Partitioning & Fitting**: decomposition of 15–30+
 //!   proton spin networks into strongly coupled clusters (`|Δν_ij / J_ij| <= threshold`, capped at
 //!   [`MAX_QM_SPINS`] = 10) linked by secular `J I_z S_z` sub-spectra, optimized via alternating
-//!   Gauss-Seidel sweeps with continuation, symmetry tying, and nuisance masking.
+//!   Gauss-Seidel sweeps with continuation, symmetry tying, and nuisance handling.
+//!   **Valid weak-coupling cutoff regime** (Pople–Schneider–Bernstein secular expansion):
+//!   for a split coupling with ratio $r = |\Delta\nu / J|$, neglected second-order mixing induces
+//!   line-position error $\delta\nu_{\max} \approx \frac{|J|}{2r}$ and relative roofing intensity
+//!   error $\delta I_{\text{rel}} \approx \frac{1}{\sqrt{1 + r^2}}$.
+//!   - $r < 12$: strong AB roofing ($\ge 9\%$ intensity distortion, $\approx 46\%$ at $r=3$);
+//!     spin pairs must stay inside the same exact QM cluster unless `max_cluster_spins = 10` forces
+//!     fallback weak-link cuts.
+//!   - $r \ge 15$: line-position error $\le 0.17$ Hz and relative intensity error $\le 7.2\%$ at
+//!     $J = 10$ Hz ($R^2 \ge 0.955$ at FWHM $= 1.2$ Hz).
+//!   - $r \ge 20$ (default `strong_coupling_threshold = 20.0`): line-position error $\le 0.125$ Hz,
+//!     intensity error $\le 5.3\%$, spectral $R^2 \ge 0.975$ ($R^2 \ge 0.985$ at $r=25$,
+//!     $R^2 \ge 0.990$ at $r=30$).
 //!
 //! # Clean-Room Provenance & Literature Citations
 //! Original pure-Rust implementation derived strictly from peer-reviewed literature:
@@ -411,8 +426,16 @@ pub struct NuisanceMaskConfig {
     pub solvent: Option<String>,
     /// Enable masking of known solvent/reference/moisture singlets.
     pub mask_known_solvents: bool,
-    /// Enable masking of sharp unmodeled isolated singlets outside active spin windows.
+    /// Enable masking of sharp unmodeled isolated singlets outside active spin windows (default `false`).
     pub mask_unmodeled_singlets: bool,
+    /// Fit known solvent lines near/overlapping active analyte spins jointly as non-negative
+    /// Lorentzian nuisance terms rather than zero-weighting spectral points (default `true`).
+    #[serde(default = "default_true_flag")]
+    pub fit_overlapping_known_solvents: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
 }
 
 impl Default for NuisanceMaskConfig {
@@ -430,12 +453,24 @@ impl Default for NuisanceMaskConfig {
             max_half_width_ppm: 0.140,
             solvent: None,
             mask_known_solvents: true,
-            mask_unmodeled_singlets: true,
+            mask_unmodeled_singlets: false,
+            fit_overlapping_known_solvents: true,
         }
     }
 }
 
-/// Detected nuisance-singlet exclusion interval `[min_ppm, max_ppm]`.
+/// How an identified nuisance singlet window was handled during fitting (`T30.9a` / `W6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NuisanceHandlingMode {
+    /// Spectral bins inside `[min_ppm, max_ppm]` were zero-weighted (`weights[i] = 0.0`).
+    #[default]
+    ZeroWeightMask,
+    /// Known solvent peak overlapping active analyte resonances was fitted jointly as a
+    /// non-negative nuisance Lorentzian term so all analyte bins retained full weight (`1.0`).
+    FittedLorentzian,
+}
+
+/// Detected nuisance-singlet exclusion interval or jointly fitted solvent nuisance term.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NuisanceMaskWindow {
     pub center_ppm: f64,
@@ -445,6 +480,8 @@ pub struct NuisanceMaskWindow {
     pub is_known_solvent: bool,
     pub peak_amplitude: f64,
     pub estimated_fwhm_hz: f64,
+    #[serde(default)]
+    pub handling: NuisanceHandlingMode,
 }
 
 /// Output of [`detect_nuisance_singlet_masks`], providing per-bin weights (`0.0` masked, `1.0` active)
@@ -669,7 +706,12 @@ pub fn detect_nuisance_singlet_masks(
                 } else {
                     config.max_singlet_fwhm_hz.max(20.0)
                 };
-                if pk.fwhm_hz <= max_w && dist_active > config.known_solvent_active_tol_ppm {
+                let allow_zero_weight = if config.fit_overlapping_known_solvents {
+                    dist_active > config.active_spin_exclusion_ppm
+                } else {
+                    dist_active > config.known_solvent_active_tol_ppm
+                };
+                if pk.fwhm_hz <= max_w && allow_zero_weight {
                     // Reject multiplet peaks (companion lines 4..24 Hz away of >=35% height) so
                     // real solute multiplets near e.g. 2.50 ppm are never misclassified as DMSO.
                     let multiplet_split = peaks.iter().any(|other| {
@@ -738,6 +780,7 @@ pub fn detect_nuisance_singlet_masks(
             is_known_solvent: is_known,
             peak_amplitude: pk.prominence,
             estimated_fwhm_hz: pk.fwhm_hz,
+            handling: NuisanceHandlingMode::ZeroWeightMask,
         });
     }
 
@@ -1137,6 +1180,21 @@ fn build_symmetry_param_orbits(
         }
     }
 
+    // Track intra-atom spin slot indices for atoms carrying diastereotopic / non-equivalent
+    // geminal protons (`!sym.has_equivalent_geminal_protons(a)`), so `H_a` and `H_b` on the
+    // same `CH2` NEVER get tied into one shift orbit or shared coupling orbit.
+    let mut geminal_slot = vec![0usize; system.spins.len()];
+    if let (Some(sym), Some(s2a)) = (symmetry, spin_to_mol_atom) {
+        let mut per_atom_counts: BTreeMap<usize, usize> = BTreeMap::new();
+        for (i, &a) in s2a.iter().enumerate() {
+            if !sym.has_equivalent_geminal_protons(a) {
+                let slot = per_atom_counts.entry(a).or_insert(0);
+                geminal_slot[i] = *slot;
+                *slot += 1;
+            }
+        }
+    }
+
     // 1. Chemical-shift orbits across active non-fixed spins.
     let mut shift_groups: BTreeMap<(u8, usize), Vec<usize>> = BTreeMap::new();
     for (i, sp) in system.spins.iter().enumerate() {
@@ -1144,7 +1202,10 @@ fn build_symmetry_param_orbits(
             continue;
         }
         let key = if let (Some(sym), Some(s2a)) = (symmetry, spin_to_mol_atom) {
-            if let Some(oid) = sym.shift_group_for_atom(s2a[i]) {
+            let a = s2a[i];
+            if !sym.has_equivalent_geminal_protons(a) {
+                (1, i)
+            } else if let Some(oid) = sym.shift_group_for_atom(a) {
                 (0, oid)
             } else {
                 (1, i)
@@ -1157,23 +1218,43 @@ fn build_symmetry_param_orbits(
     let shift_orbits: Vec<Vec<usize>> = shift_groups.into_values().collect();
 
     // 2. Coupling orbits across system couplings (honoring explicit QmCoupling::coupling_group first).
-    let mut coupling_groups: BTreeMap<(u8, usize), Vec<usize>> = BTreeMap::new();
+    type EndpointSymKey = (u8, usize, usize);
+    type CouplingOrbitKey = (u8, usize, EndpointSymKey, EndpointSymKey);
+    let mut coupling_groups: BTreeMap<CouplingOrbitKey, Vec<usize>> = BTreeMap::new();
+    let endpoint_tag =
+        |sym: &SymmetryConstraintMap, spin: usize, atom: usize| -> (u8, usize, usize) {
+            let orb = sym.shift_group_for_atom(atom).unwrap_or(atom);
+            if sym.has_equivalent_geminal_protons(atom) {
+                (0, orb, 0)
+            } else if sym.shift_peers_for_atom(atom).len() <= 1 {
+                (1, orb, geminal_slot[spin])
+            } else {
+                (2, spin, spin)
+            }
+        };
     for (k, c) in system.couplings.iter().enumerate() {
         let key = if let Some(gid) = c.coupling_group {
-            (0, gid)
+            (0, gid, (0, 0, 0), (0, 0, 0))
         } else if let (Some(sym), Some(s2a)) = (symmetry, spin_to_mol_atom) {
             let a = s2a[c.spin_i];
             let b = s2a[c.spin_j];
             if a == b {
-                let g = sym.shift_group_for_atom(a).unwrap_or(a);
-                (2, g)
+                if sym.has_equivalent_geminal_protons(a) {
+                    let g = sym.shift_group_for_atom(a).unwrap_or(a);
+                    (2, g, (0, 0, 0), (0, 0, 0))
+                } else {
+                    (3, k, (0, 0, 0), (0, 0, 0))
+                }
             } else if let Some(pid) = sym.coupling_group_for_pair(a, b) {
-                (1, pid)
+                let ta = endpoint_tag(sym, c.spin_i, a);
+                let tb = endpoint_tag(sym, c.spin_j, b);
+                let (t_lo, t_hi) = if ta <= tb { (ta, tb) } else { (tb, ta) };
+                (1, pid, t_lo, t_hi)
             } else {
-                (3, k)
+                (3, k, (0, 0, 0), (0, 0, 0))
             }
         } else {
-            (3, k)
+            (3, k, (0, 0, 0), (0, 0, 0))
         };
         coupling_groups.entry(key).or_default().push(k);
     }
@@ -1212,36 +1293,228 @@ enum TiedParam {
     CouplingOrbit(usize),
     Fwhm,
     GaussianFraction,
+    SolvShift(usize),
+    SolvFwhm(usize),
+}
+
+#[derive(Clone, Debug)]
+struct OverlappingSolventTerm {
+    label: String,
+    ref_ppm: f64,
+    center_ppm: f64,
+    fwhm_hz: f64,
+    max_fwhm_hz: f64,
+}
+
+fn evaluate_solvent_bases(
+    ppm_grid: &[f64],
+    terms: &[OverlappingSolventTerm],
+    field_mhz: f64,
+    extra_fwhm_hz: f64,
+    kernel_gaussian_fraction: f64,
+) -> Vec<Vec<f64>> {
+    terms
+        .iter()
+        .map(|t| {
+            let eff_fwhm = t.fwhm_hz + extra_fwhm_hz;
+            let eff_gauss = if extra_fwhm_hz <= 1e-9 {
+                0.0
+            } else {
+                let w_nat = t.fwhm_hz / eff_fwhm.max(1e-9);
+                ((1.0 - w_nat) * kernel_gaussian_fraction).clamp(0.0, 1.0)
+            };
+            let tr = [QmTransition {
+                freq_hz: t.center_ppm * field_mhz,
+                shift_ppm: t.center_ppm,
+                intensity: 1.0,
+                lower_block: 0,
+                upper_block: 1,
+            }];
+            evaluate_unit_basis_on_grid(ppm_grid, &tr, field_mhz, eff_fwhm, eff_gauss)
+        })
+        .collect()
+}
+
+fn collect_overlapping_solvent_terms(
+    ppm_grid: &[f64],
+    observed: &[f64],
+    system: &QmSpinSystem,
+    nuisance_mask: &NuisanceMaskResult,
+    config: &NuisanceMaskConfig,
+    init_fwhm_hz: f64,
+) -> Vec<OverlappingSolventTerm> {
+    if !config.mask_known_solvents || !config.fit_overlapping_known_solvents {
+        return Vec::new();
+    }
+    let m = ppm_grid.len();
+    if m < 5 {
+        return Vec::new();
+    }
+    let ppm_min = ppm_grid.iter().copied().fold(f64::INFINITY, f64::min);
+    let ppm_max = ppm_grid.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+
+    let mut known_refs: Vec<(&'static str, f64)> = Vec::new();
+    if let Some(solv) = config.solvent.as_deref() {
+        let extras = solvent_specific_extras(solv);
+        if !extras.is_empty() {
+            known_refs.extend_from_slice(extras);
+        } else {
+            known_refs.extend_from_slice(known_solvent_singlet_shifts());
+        }
+    } else {
+        known_refs.extend_from_slice(known_solvent_singlet_shifts());
+    }
+
+    let n_active_spins = system.spins.iter().filter(|s| s.active).count();
+    let mut j_sums = vec![0.0_f64; system.spins.len()];
+    for c in &system.couplings {
+        j_sums[c.spin_i] += c.j_hz.abs();
+        j_sums[c.spin_j] += c.j_hz.abs();
+    }
+
+    let y_range = {
+        let ymin = observed.iter().copied().fold(f64::INFINITY, f64::min);
+        let ymax = observed.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (ymax - ymin).max(1e-12)
+    };
+    let noise_floor = nuisance_mask.noise_sigma.max(1e-9 * y_range);
+
+    let mut out = Vec::new();
+    for (lbl, ref_ppm) in known_refs {
+        if ref_ppm < ppm_min - 0.01 || ref_ppm > ppm_max + 0.01 {
+            continue;
+        }
+        // Skip solvents already cleanly handled by a ZeroWeightMask window.
+        let already_masked = nuisance_mask.windows.iter().any(|w| {
+            (ref_ppm >= w.min_ppm && ref_ppm <= w.max_ppm)
+                || (w.center_ppm - ref_ppm).abs() <= config.known_shift_tol_ppm
+        });
+        if already_masked {
+            continue;
+        }
+
+        let overlaps_active = system.spins.iter().enumerate().any(|(si, sp)| {
+            if !sp.active {
+                return false;
+            }
+            let j_half_ppm = 0.5 * j_sums[si] / system.field_mhz;
+            let radius = (j_half_ppm + 0.035).max(config.active_spin_exclusion_ppm + 0.015);
+            (ref_ppm - sp.shift_ppm).abs() <= radius
+        });
+        if !overlaps_active {
+            continue;
+        }
+
+        // Scan observed spectrum around `ref_ppm` for local peak center/prominence.
+        let search_tol = config.known_shift_tol_ppm.clamp(0.012, 0.025);
+        let mut best_idx = None;
+        let mut best_y = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        for (i, (&ppm, &y)) in ppm_grid.iter().zip(observed.iter()).enumerate() {
+            if (ppm - ref_ppm).abs() <= search_tol {
+                min_y = min_y.min(y);
+                if y > best_y {
+                    best_y = y;
+                    best_idx = Some(i);
+                }
+            }
+        }
+        let local_prom = if best_y.is_finite() && min_y.is_finite() {
+            best_y - min_y
+        } else {
+            0.0
+        };
+        if config.solvent.is_none() && (n_active_spins < 2 || local_prom < 3.0 * noise_floor) {
+            continue;
+        }
+        let center_ppm = best_idx
+            .map(|idx| ppm_grid[idx].clamp(ref_ppm - 0.015, ref_ppm + 0.015))
+            .unwrap_or(ref_ppm);
+        let is_h2o = lbl.contains("H2O") || lbl.contains("D2O");
+        let max_fwhm_hz = if is_h2o {
+            config.max_h2o_fwhm_hz
+        } else {
+            config.max_singlet_fwhm_hz.max(12.0)
+        };
+        out.push(OverlappingSolventTerm {
+            label: lbl.to_string(),
+            ref_ppm,
+            center_ppm,
+            fwhm_hz: init_fwhm_hz.clamp(0.4, 2.5),
+            max_fwhm_hz,
+        });
+        if out.len() >= 6 {
+            break;
+        }
+    }
+    out.sort_by(|a, b| a.ref_ppm.total_cmp(&b.ref_ppm));
+    out
+}
+
+fn build_applied_masks_summary(
+    nuisance_mask: &NuisanceMaskResult,
+    solv_terms: &[OverlappingSolventTerm],
+    solv_amps: &[f64],
+    field_mhz: f64,
+    y_range: f64,
+) -> Vec<NuisanceMaskWindow> {
+    let mut applied = nuisance_mask.windows.clone();
+    let amp_thresh = (1e-6 * y_range).max(1e-9);
+    for (t, &amp) in solv_terms.iter().zip(solv_amps.iter()) {
+        if amp > amp_thresh {
+            let hw = ((2.5 * t.fwhm_hz) / field_mhz).max(0.005);
+            applied.push(NuisanceMaskWindow {
+                center_ppm: t.center_ppm,
+                min_ppm: t.center_ppm - hw,
+                max_ppm: t.center_ppm + hw,
+                label: t.label.clone(),
+                is_known_solvent: true,
+                peak_amplitude: amp,
+                estimated_fwhm_hz: t.fwhm_hz,
+                handling: NuisanceHandlingMode::FittedLorentzian,
+            });
+        }
+    }
+    applied.sort_by(|a, b| a.center_ppm.total_cmp(&b.center_ppm));
+    applied
 }
 
 #[derive(Clone)]
 struct VarProOutsideStats {
-    ata: [f64; 9],
-    aty: [f64; 3],
+    dim: usize,
+    ata: Vec<f64>,
+    aty: Vec<f64>,
     yy: f64,
 }
 
 impl VarProOutsideStats {
-    fn zero() -> Self {
+    fn zero(solv_count: usize) -> Self {
+        let dim = 3 + solv_count;
         Self {
-            ata: [0.0; 9],
-            aty: [0.0; 3],
+            dim,
+            ata: vec![0.0; dim * dim],
+            aty: vec![0.0; dim],
             yy: 0.0,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_outside_bins(
         ppm_grid: &[f64],
         target: &[f64],
         weights: &[f64],
         b_other: &[f64],
+        solv_cols: &[Vec<f64>],
         active_mask: &[bool],
         ppm_mid: f64,
         inv_span: f64,
     ) -> Self {
-        let mut ata = [0.0_f64; 9];
-        let mut aty = [0.0_f64; 3];
+        let k_solv = solv_cols.len();
+        let dim = 3 + k_solv;
+        let mut ata = vec![0.0_f64; dim * dim];
+        let mut aty = vec![0.0_f64; dim];
         let mut yy = 0.0_f64;
+        let mut cols = vec![0.0_f64; dim];
         for i in 0..ppm_grid.len() {
             if active_mask[i] {
                 continue;
@@ -1250,21 +1523,32 @@ impl VarProOutsideStats {
             if w <= 0.0 {
                 continue;
             }
-            let x0 = b_other[i];
-            let x1 = 1.0_f64;
-            let x2 = (ppm_grid[i] - ppm_mid) * inv_span;
+            cols[0] = b_other[i];
+            cols[1] = 1.0_f64;
+            cols[2] = (ppm_grid[i] - ppm_mid) * inv_span;
+            for (ks, sc) in solv_cols.iter().enumerate() {
+                cols[3 + ks] = sc[i];
+            }
             let y = target[i];
-            let cols = [x0, x1, x2];
             yy += w * y * y;
-            for r in 0..3 {
+            for r in 0..dim {
                 aty[r] += w * cols[r] * y;
-                for c in 0..3 {
-                    ata[r * 3 + c] += w * cols[r] * cols[c];
+                for c in 0..dim {
+                    ata[r * dim + c] += w * cols[r] * cols[c];
                 }
             }
         }
-        Self { ata, aty, yy }
+        Self { dim, ata, aty, yy }
     }
+}
+
+struct VarProProjection {
+    scale: f64,
+    offset: f64,
+    slope: f64,
+    solv_amps: Vec<f64>,
+    res_w: Vec<f64>,
+    cost: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1275,96 +1559,247 @@ fn project_weighted_varpro_active(
     active_indices: &[usize],
     basis_active: &[f64],
     b_other_active: &[f64],
+    solv_cols: &[Vec<f64>],
     outside: &VarProOutsideStats,
     fit_baseline: bool,
     ppm_mid: f64,
     half_span: f64,
     scale_floor: f64,
-) -> (f64, f64, f64, Vec<f64>, f64) {
+) -> VarProProjection {
     let inv_span = if half_span > 1e-12 {
         1.0 / half_span
     } else {
         1.0
     };
     let s_floor = scale_floor.max(1e-9);
+    let k_solv = solv_cols.len();
 
-    if !fit_baseline {
-        let mut bb = outside.ata[0];
-        let mut by = outside.aty[0];
+    // Fast allocation-free 3x3 path when no overlapping solvent columns are present.
+    if k_solv == 0 {
+        if !fit_baseline {
+            let mut bb = outside.ata[0];
+            let mut by = outside.aty[0];
+            let mut yy = outside.yy;
+            for (pos, &idx) in active_indices.iter().enumerate() {
+                let w = weights[idx];
+                if w <= 0.0 {
+                    continue;
+                }
+                let b = basis_active[pos] + b_other_active[pos];
+                let y = target[idx];
+                bb += w * b * b;
+                by += w * b * y;
+                yy += w * y * y;
+            }
+            let scale = if bb > 1e-18 {
+                (by / bb).max(s_floor)
+            } else {
+                s_floor.max(1.0)
+            };
+            let mut res_w = Vec::with_capacity(active_indices.len());
+            for (pos, &idx) in active_indices.iter().enumerate() {
+                let sw = weights[idx].max(0.0).sqrt();
+                let p = scale * (basis_active[pos] + b_other_active[pos]);
+                res_w.push(sw * (p - target[idx]));
+            }
+            let sse_total = (scale * scale * bb - 2.0 * scale * by + yy).max(0.0);
+            return VarProProjection {
+                scale,
+                offset: 0.0,
+                slope: 0.0,
+                solv_amps: Vec::new(),
+                res_w,
+                cost: 0.5 * sse_total,
+            };
+        }
+
+        let mut ata = [
+            outside.ata[0],
+            outside.ata[1],
+            outside.ata[2],
+            outside.ata[3],
+            outside.ata[4],
+            outside.ata[5],
+            outside.ata[6],
+            outside.ata[7],
+            outside.ata[8],
+        ];
+        let mut aty = [outside.aty[0], outside.aty[1], outside.aty[2]];
         let mut yy = outside.yy;
         for (pos, &idx) in active_indices.iter().enumerate() {
             let w = weights[idx];
             if w <= 0.0 {
                 continue;
             }
-            let b = basis_active[pos] + b_other_active[pos];
+            let x0 = basis_active[pos] + b_other_active[pos];
+            let x1 = 1.0_f64;
+            let x2 = (ppm_grid[idx] - ppm_mid) * inv_span;
             let y = target[idx];
-            bb += w * b * b;
-            by += w * b * y;
+            let cols = [x0, x1, x2];
             yy += w * y * y;
+            for r in 0..3 {
+                aty[r] += w * cols[r] * y;
+                for c in 0..3 {
+                    ata[r * 3 + c] += w * cols[r] * cols[c];
+                }
+            }
         }
-        let scale = if bb > 1e-18 {
-            (by / bb).max(s_floor)
-        } else {
-            s_floor.max(1.0)
-        };
+        ata[0] += 1e-12;
+        ata[4] += 1e-12;
+        ata[8] += 1e-12;
+
+        let coeffs = solve_linear_system(&ata, &aty, 3).unwrap_or_else(|| vec![1.0, 0.0, 0.0]);
+        let mut scale = coeffs[0];
+        let mut offset = coeffs[1];
+        let mut slope_norm = coeffs[2];
+
+        if scale < s_floor {
+            scale = s_floor;
+            let b2 = [ata[4], ata[5], ata[7], ata[8]];
+            let y2 = [aty[1] - scale * ata[1], aty[2] - scale * ata[2]];
+            if let Some(c2) = solve_linear_system(&b2, &y2, 2) {
+                offset = c2[0];
+                slope_norm = c2[1];
+            }
+        }
+
+        let slope = slope_norm * inv_span;
+        let cvec = [scale, offset, slope_norm];
+        let mut sse_total = yy;
+        for r in 0..3 {
+            sse_total -= 2.0 * cvec[r] * aty[r];
+            for c in 0..3 {
+                sse_total += cvec[r] * cvec[c] * ata[r * 3 + c];
+            }
+        }
+        sse_total = sse_total.max(0.0);
+
         let mut res_w = Vec::with_capacity(active_indices.len());
         for (pos, &idx) in active_indices.iter().enumerate() {
             let sw = weights[idx].max(0.0).sqrt();
-            let p = scale * (basis_active[pos] + b_other_active[pos]);
+            let b = basis_active[pos] + b_other_active[pos];
+            let p = scale * b + offset + slope * (ppm_grid[idx] - ppm_mid);
             res_w.push(sw * (p - target[idx]));
         }
-        let sse_total = (scale * scale * bb - 2.0 * scale * by + yy).max(0.0);
-        return (scale, 0.0, 0.0, res_w, 0.5 * sse_total);
+        return VarProProjection {
+            scale,
+            offset,
+            slope,
+            solv_amps: Vec::new(),
+            res_w,
+            cost: 0.5 * sse_total,
+        };
     }
 
-    let mut ata = outside.ata;
-    let mut aty = outside.aty;
+    // General `(3 + k_solv)` VarPro path with active-set non-negativity (`solv_amp_k >= 0`).
+    let dim = 3 + k_solv;
+    debug_assert_eq!(outside.dim, dim);
+    let mut ata = outside.ata.clone();
+    let mut aty = outside.aty.clone();
     let mut yy = outside.yy;
+    let mut cols = vec![0.0_f64; dim];
     for (pos, &idx) in active_indices.iter().enumerate() {
         let w = weights[idx];
         if w <= 0.0 {
             continue;
         }
-        let x0 = basis_active[pos] + b_other_active[pos];
-        let x1 = 1.0_f64;
-        let x2 = (ppm_grid[idx] - ppm_mid) * inv_span;
+        cols[0] = basis_active[pos] + b_other_active[pos];
+        cols[1] = 1.0_f64;
+        cols[2] = (ppm_grid[idx] - ppm_mid) * inv_span;
+        for (ks, sc) in solv_cols.iter().enumerate() {
+            cols[3 + ks] = sc[idx];
+        }
         let y = target[idx];
-        let cols = [x0, x1, x2];
         yy += w * y * y;
-        for r in 0..3 {
+        for r in 0..dim {
             aty[r] += w * cols[r] * y;
-            for c in 0..3 {
-                ata[r * 3 + c] += w * cols[r] * cols[c];
+            for c in 0..dim {
+                ata[r * dim + c] += w * cols[r] * cols[c];
             }
         }
     }
-    ata[0] += 1e-12;
-    ata[4] += 1e-12;
-    ata[8] += 1e-12;
-
-    let coeffs = solve_linear_system(&ata, &aty, 3).unwrap_or_else(|| vec![1.0, 0.0, 0.0]);
-    let mut scale = coeffs[0];
-    let mut offset = coeffs[1];
-    let mut slope_norm = coeffs[2];
-
-    if scale < s_floor {
-        scale = s_floor;
-        let b2 = [ata[4], ata[5], ata[7], ata[8]];
-        let y2 = [aty[1] - scale * ata[1], aty[2] - scale * ata[2]];
-        if let Some(c2) = solve_linear_system(&b2, &y2, 2) {
-            offset = c2[0];
-            slope_norm = c2[1];
-        }
+    for d in 0..dim {
+        ata[d * dim + d] += 1e-12;
     }
 
+    let mut scale_fixed = false;
+    let mut solv_active = vec![true; k_solv];
+    let mut cvec = vec![0.0_f64; dim];
+
+    for _ in 0..(k_solv + 3) {
+        let mut active_cols = Vec::with_capacity(dim);
+        if !scale_fixed {
+            active_cols.push(0usize);
+        }
+        if fit_baseline {
+            active_cols.push(1usize);
+            active_cols.push(2usize);
+        }
+        for (ks, &act) in solv_active.iter().enumerate() {
+            if act {
+                active_cols.push(3 + ks);
+            }
+        }
+
+        cvec.fill(0.0);
+        if scale_fixed {
+            cvec[0] = s_floor;
+        }
+        let ad = active_cols.len();
+        if ad > 0 {
+            let mut sub_a = vec![0.0_f64; ad * ad];
+            let mut sub_b = vec![0.0_f64; ad];
+            for (ir, &r) in active_cols.iter().enumerate() {
+                let rhs = if scale_fixed {
+                    aty[r] - s_floor * ata[r * dim]
+                } else {
+                    aty[r]
+                };
+                sub_b[ir] = rhs;
+                for (ic, &c) in active_cols.iter().enumerate() {
+                    sub_a[ir * ad + ic] = ata[r * dim + c];
+                }
+            }
+            if let Some(sol) = solve_linear_system(&sub_a, &sub_b, ad) {
+                for (&orig, &val) in active_cols.iter().zip(sol.iter()) {
+                    cvec[orig] = val;
+                }
+            } else if !scale_fixed {
+                cvec[0] = s_floor;
+            }
+        }
+
+        if !scale_fixed && cvec[0] < s_floor {
+            scale_fixed = true;
+            continue;
+        }
+        let mut worst_neg: Option<(usize, f64)> = None;
+        for (ks, &act) in solv_active.iter().enumerate() {
+            if act && cvec[3 + ks] < 0.0 {
+                let val = cvec[3 + ks];
+                if worst_neg.is_none_or(|(_, bv)| val < bv) {
+                    worst_neg = Some((ks, val));
+                }
+            }
+        }
+        if let Some((ks, _)) = worst_neg {
+            solv_active[ks] = false;
+            continue;
+        }
+        break;
+    }
+
+    let scale = cvec[0];
+    let offset = if fit_baseline { cvec[1] } else { 0.0 };
+    let slope_norm = if fit_baseline { cvec[2] } else { 0.0 };
     let slope = slope_norm * inv_span;
-    let cvec = [scale, offset, slope_norm];
+    let solv_amps: Vec<f64> = (0..k_solv).map(|ks| cvec[3 + ks].max(0.0)).collect();
+
     let mut sse_total = yy;
-    for r in 0..3 {
+    for r in 0..dim {
         sse_total -= 2.0 * cvec[r] * aty[r];
-        for c in 0..3 {
-            sse_total += cvec[r] * cvec[c] * ata[r * 3 + c];
+        for c in 0..dim {
+            sse_total += cvec[r] * cvec[c] * ata[r * dim + c];
         }
     }
     sse_total = sse_total.max(0.0);
@@ -1373,10 +1808,20 @@ fn project_weighted_varpro_active(
     for (pos, &idx) in active_indices.iter().enumerate() {
         let sw = weights[idx].max(0.0).sqrt();
         let b = basis_active[pos] + b_other_active[pos];
-        let p = scale * b + offset + slope * (ppm_grid[idx] - ppm_mid);
+        let mut p = scale * b + offset + slope * (ppm_grid[idx] - ppm_mid);
+        for (ks, sc) in solv_cols.iter().enumerate() {
+            p += solv_amps[ks] * sc[idx];
+        }
         res_w.push(sw * (p - target[idx]));
     }
-    (scale, offset, slope, res_w, 0.5 * sse_total)
+    VarProProjection {
+        scale,
+        offset,
+        slope,
+        solv_amps,
+        res_w,
+        cost: 0.5 * sse_total,
+    }
 }
 
 #[derive(Clone)]
@@ -1387,6 +1832,8 @@ struct TiedEvalCandidate {
     scale: f64,
     baseline_offset: f64,
     baseline_slope: f64,
+    solv_terms: Vec<OverlappingSolventTerm>,
+    solv_amps: Vec<f64>,
     transitions: Vec<QmTransition>,
     res_active_w: Vec<f64>,
     cost: f64,
@@ -1441,6 +1888,7 @@ struct TiedLmCtx<'a, P: TransitionProvider> {
     active_indices: &'a [usize],
     b_other_active: &'a [f64],
     outside: &'a VarProOutsideStats,
+    solv_cols_cached: &'a [Vec<f64>],
     shift_orbits: &'a [Vec<usize>],
     coupling_orbits: &'a [Vec<usize>],
     params: &'a [TiedParam],
@@ -1470,7 +1918,13 @@ impl<'a, P: TransitionProvider> TiedLmCtx<'a, P> {
         }
     }
 
-    fn extract_theta(&self, sys: &QmSpinSystem, fwhm: f64, gauss: f64) -> Vec<f64> {
+    fn extract_theta(
+        &self,
+        sys: &QmSpinSystem,
+        fwhm: f64,
+        gauss: f64,
+        solv_terms: &[OverlappingSolventTerm],
+    ) -> Vec<f64> {
         self.params
             .iter()
             .map(|p| match *p {
@@ -1478,11 +1932,21 @@ impl<'a, P: TransitionProvider> TiedLmCtx<'a, P> {
                 TiedParam::CouplingOrbit(o) => sys.couplings[self.coupling_orbits[o][0]].j_hz,
                 TiedParam::Fwhm => fwhm,
                 TiedParam::GaussianFraction => gauss,
+                TiedParam::SolvShift(k) => solv_terms[k].center_ppm,
+                TiedParam::SolvFwhm(k) => solv_terms[k].fwhm_hz,
             })
             .collect()
     }
 
-    fn apply_theta(&self, sys: &mut QmSpinSystem, fwhm: &mut f64, gauss: &mut f64, theta: &[f64]) {
+    fn apply_theta(
+        &self,
+        sys: &mut QmSpinSystem,
+        fwhm: &mut f64,
+        gauss: &mut f64,
+        solv_terms: &mut [OverlappingSolventTerm],
+        theta: &[f64],
+    ) -> bool {
+        let mut solv_changed = false;
         for (p, &val) in self.params.iter().zip(theta.iter()) {
             match *p {
                 TiedParam::ShiftOrbit(o) => {
@@ -1504,15 +1968,34 @@ impl<'a, P: TransitionProvider> TiedLmCtx<'a, P> {
                 TiedParam::GaussianFraction => {
                     *gauss = val.clamp(0.0, 1.0);
                 }
+                TiedParam::SolvShift(k) => {
+                    let r = solv_terms[k].ref_ppm;
+                    let nv = val.clamp(r - 0.015, r + 0.015);
+                    if (nv - solv_terms[k].center_ppm).abs() > 0.0 {
+                        solv_terms[k].center_ppm = nv;
+                        solv_changed = true;
+                    }
+                }
+                TiedParam::SolvFwhm(k) => {
+                    let nv = val.clamp(0.15, solv_terms[k].max_fwhm_hz);
+                    if (nv - solv_terms[k].fwhm_hz).abs() > 0.0 {
+                        solv_terms[k].fwhm_hz = nv;
+                        solv_changed = true;
+                    }
+                }
             }
         }
+        solv_changed
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate(
         &self,
         sys: &QmSpinSystem,
         native_fwhm: f64,
         native_gauss: f64,
+        solv_terms: &[OverlappingSolventTerm],
+        reuse_solv_cols: bool,
         cached_tr: Option<&[QmTransition]>,
     ) -> Result<TiedEvalCandidate, MultipletError> {
         let transitions = match cached_tr {
@@ -1528,40 +2011,62 @@ impl<'a, P: TransitionProvider> TiedLmCtx<'a, P> {
             eff_fwhm,
             eff_gauss,
         );
-        let (scale, baseline_offset, baseline_slope, res_active_w, cost) =
-            project_weighted_varpro_active(
-                self.ppm_grid,
-                self.target,
-                self.weights,
-                self.active_indices,
-                &basis_active,
-                self.b_other_active,
-                self.outside,
-                self.fit_baseline,
-                self.ppm_mid,
-                self.half_span,
-                self.scale_floor,
-            );
+        let dynamic_solv: Vec<Vec<f64>>;
+        let solv_cols: &[Vec<f64>] =
+            if reuse_solv_cols && self.solv_cols_cached.len() == solv_terms.len() {
+                self.solv_cols_cached
+            } else {
+                dynamic_solv = evaluate_solvent_bases(
+                    self.ppm_grid,
+                    solv_terms,
+                    sys.field_mhz,
+                    self.extra_fwhm_hz,
+                    self.kernel_gaussian_fraction,
+                );
+                &dynamic_solv
+            };
+        let proj = project_weighted_varpro_active(
+            self.ppm_grid,
+            self.target,
+            self.weights,
+            self.active_indices,
+            &basis_active,
+            self.b_other_active,
+            solv_cols,
+            self.outside,
+            self.fit_baseline,
+            self.ppm_mid,
+            self.half_span,
+            self.scale_floor,
+        );
         Ok(TiedEvalCandidate {
             system: sys.clone(),
             native_fwhm_hz: native_fwhm,
             gaussian_fraction: native_gauss,
-            scale,
-            baseline_offset,
-            baseline_slope,
+            scale: proj.scale,
+            baseline_offset: proj.offset,
+            baseline_slope: proj.slope,
+            solv_terms: solv_terms.to_vec(),
+            solv_amps: proj.solv_amps,
             transitions,
-            res_active_w,
-            cost,
+            res_active_w: proj.res_w,
+            cost: proj.cost,
         })
     }
 
     fn compute_normal_eqs(
         &self,
         cur: &TiedEvalCandidate,
+        reuse_solv_base_for_analyte: bool,
     ) -> Result<NormalEquations, MultipletError> {
         let m_act = self.active_indices.len();
         let p = self.params.len();
-        let theta = self.extract_theta(&cur.system, cur.native_fwhm_hz, cur.gaussian_fraction);
+        let theta = self.extract_theta(
+            &cur.system,
+            cur.native_fwhm_hz,
+            cur.gaussian_fraction,
+            &cur.solv_terms,
+        );
         let (eff_fwhm, _) = self.effective_lineshape(cur.native_fwhm_hz, cur.gaussian_fraction);
 
         let mut jac = vec![0.0_f64; p * m_act];
@@ -1573,6 +2078,10 @@ impl<'a, P: TransitionProvider> TiedLmCtx<'a, P> {
                 TiedParam::CouplingOrbit(_) => 1e-3,
                 TiedParam::Fwhm => (cur.native_fwhm_hz * 1e-3).clamp(1e-4, 2e-2),
                 TiedParam::GaussianFraction => 1e-3,
+                TiedParam::SolvShift(_) => {
+                    (1e-4 * eff_fwhm / cur.system.field_mhz).clamp(1e-6, 1e-3)
+                }
+                TiedParam::SolvFwhm(k) => (cur.solv_terms[k].fwhm_hz * 1e-3).clamp(1e-4, 2e-2),
             };
 
             let mut th_p = theta.clone();
@@ -1580,24 +2089,48 @@ impl<'a, P: TransitionProvider> TiedLmCtx<'a, P> {
             th_p[col] += eps;
             th_m[col] -= eps;
 
-            let (reuse_tr, span) = match *param {
+            let (reuse_tr, reuse_solv, span) = match *param {
                 TiedParam::ShiftOrbit(o) => {
                     let (lo, hi) = self.shift_bounds[o];
-                    (None, th_p[col].clamp(lo, hi) - th_m[col].clamp(lo, hi))
+                    (
+                        None,
+                        reuse_solv_base_for_analyte,
+                        th_p[col].clamp(lo, hi) - th_m[col].clamp(lo, hi),
+                    )
                 }
                 TiedParam::CouplingOrbit(_) => (
                     None,
+                    reuse_solv_base_for_analyte,
                     th_p[col].clamp(-self.j_bound, self.j_bound)
                         - th_m[col].clamp(-self.j_bound, self.j_bound),
                 ),
                 TiedParam::Fwhm => (
                     Some(cur.transitions.as_slice()),
+                    reuse_solv_base_for_analyte,
                     th_p[col].clamp(0.05, 50.0) - th_m[col].clamp(0.05, 50.0),
                 ),
                 TiedParam::GaussianFraction => (
                     Some(cur.transitions.as_slice()),
+                    reuse_solv_base_for_analyte,
                     th_p[col].clamp(0.0, 1.0) - th_m[col].clamp(0.0, 1.0),
                 ),
+                TiedParam::SolvShift(k) => {
+                    let r = cur.solv_terms[k].ref_ppm;
+                    (
+                        Some(cur.transitions.as_slice()),
+                        false,
+                        th_p[col].clamp(r - 0.015, r + 0.015)
+                            - th_m[col].clamp(r - 0.015, r + 0.015),
+                    )
+                }
+                TiedParam::SolvFwhm(k) => {
+                    let mx = cur.solv_terms[k].max_fwhm_hz;
+                    (
+                        Some(cur.transitions.as_slice()),
+                        false,
+                        th_p[col].clamp(0.15, mx) - th_m[col].clamp(0.15, mx),
+                    )
+                }
             };
             if span.abs() <= 1e-12 {
                 continue;
@@ -1607,14 +2140,16 @@ impl<'a, P: TransitionProvider> TiedLmCtx<'a, P> {
             let mut sys_p = cur.system.clone();
             let mut fw_p = cur.native_fwhm_hz;
             let mut ga_p = cur.gaussian_fraction;
-            self.apply_theta(&mut sys_p, &mut fw_p, &mut ga_p, &th_p);
-            let eval_p = self.evaluate(&sys_p, fw_p, ga_p, reuse_tr)?;
+            let mut st_p = cur.solv_terms.clone();
+            self.apply_theta(&mut sys_p, &mut fw_p, &mut ga_p, &mut st_p, &th_p);
+            let eval_p = self.evaluate(&sys_p, fw_p, ga_p, &st_p, reuse_solv, reuse_tr)?;
 
             let mut sys_m = cur.system.clone();
             let mut fw_m = cur.native_fwhm_hz;
             let mut ga_m = cur.gaussian_fraction;
-            self.apply_theta(&mut sys_m, &mut fw_m, &mut ga_m, &th_m);
-            let eval_m = self.evaluate(&sys_m, fw_m, ga_m, reuse_tr)?;
+            let mut st_m = cur.solv_terms.clone();
+            self.apply_theta(&mut sys_m, &mut fw_m, &mut ga_m, &mut st_m, &th_m);
+            let eval_m = self.evaluate(&sys_m, fw_m, ga_m, &st_m, reuse_solv, reuse_tr)?;
 
             let dst = &mut jac[col * m_act..(col + 1) * m_act];
             for (d, (&rp, &rm)) in dst
@@ -1653,11 +2188,13 @@ struct TiedLmOutput {
     stop_reason: QmStopReason,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_tied_lm<P: TransitionProvider>(
     ctx: &TiedLmCtx<'_, P>,
     start_sys: &QmSpinSystem,
     start_fwhm: f64,
     start_gauss: f64,
+    start_solv_terms: &[OverlappingSolventTerm],
     max_iters: usize,
     tol_cost: f64,
     tol_step: f64,
@@ -1666,7 +2203,16 @@ fn run_tied_lm<P: TransitionProvider>(
     let mut cur_sys = start_sys.clone();
     let mut cur_fwhm = start_fwhm.clamp(0.05, 50.0);
     let mut cur_gauss = start_gauss.clamp(0.0, 1.0);
-    let mut cur = ctx.evaluate(&cur_sys, cur_fwhm, cur_gauss, None)?;
+    let mut cur_solv = start_solv_terms.to_vec();
+    let mut reuse_solv_cols = ctx.solv_cols_cached.len() == cur_solv.len();
+    let mut cur = ctx.evaluate(
+        &cur_sys,
+        cur_fwhm,
+        cur_gauss,
+        &cur_solv,
+        reuse_solv_cols,
+        None,
+    )?;
 
     if p == 0 {
         return Ok(TiedLmOutput {
@@ -1694,7 +2240,7 @@ fn run_tied_lm<P: TransitionProvider>(
 
     for iter in 0..max_iters {
         iterations = iter + 1;
-        let (theta, jtj, neg_jtr) = ctx.compute_normal_eqs(&cur)?;
+        let (theta, jtj, neg_jtr) = ctx.compute_normal_eqs(&cur, reuse_solv_cols)?;
         let grad_max = neg_jtr.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         let max_diag = (0..p)
             .map(|i| jtj[i * p + i].max(0.0))
@@ -1722,8 +2268,9 @@ fn run_tied_lm<P: TransitionProvider>(
                 let cap = match *param {
                     TiedParam::ShiftOrbit(_) => shift_cap_ppm,
                     TiedParam::CouplingOrbit(_) => 4.0,
-                    TiedParam::Fwhm => 2.5,
+                    TiedParam::Fwhm | TiedParam::SolvFwhm(_) => 2.5,
                     TiedParam::GaussianFraction => 0.25,
+                    TiedParam::SolvShift(_) => 0.012,
                 };
                 if cap > 0.0 {
                     max_ratio = max_ratio.max(step[k_idx].abs() / cap);
@@ -1741,7 +2288,9 @@ fn run_tied_lm<P: TransitionProvider>(
                     .iter()
                     .enumerate()
                     .map(|(i, s)| match ctx.params[i] {
-                        TiedParam::ShiftOrbit(_) => s.abs() * cur_sys.field_mhz,
+                        TiedParam::ShiftOrbit(_) | TiedParam::SolvShift(_) => {
+                            s.abs() * cur_sys.field_mhz
+                        }
                         _ => s.abs(),
                     })
                     .fold(0.0_f64, f64::max);
@@ -1755,13 +2304,22 @@ fn run_tied_lm<P: TransitionProvider>(
             let mut trial_sys = cur_sys.clone();
             let mut trial_fwhm = cur_fwhm;
             let mut trial_gauss = cur_gauss;
-            ctx.apply_theta(
+            let mut trial_solv = cur_solv.clone();
+            let solv_changed = ctx.apply_theta(
                 &mut trial_sys,
                 &mut trial_fwhm,
                 &mut trial_gauss,
+                &mut trial_solv,
                 &trial_theta,
             );
-            let cand = ctx.evaluate(&trial_sys, trial_fwhm, trial_gauss, None)?;
+            let cand = ctx.evaluate(
+                &trial_sys,
+                trial_fwhm,
+                trial_gauss,
+                &trial_solv,
+                reuse_solv_cols && !solv_changed,
+                None,
+            )?;
 
             if cand.cost < cur.cost {
                 best_cost_drop = (cur.cost - cand.cost) / cur.cost.max(1e-18);
@@ -1769,7 +2327,9 @@ fn run_tied_lm<P: TransitionProvider>(
                     .iter()
                     .enumerate()
                     .map(|(i, s)| match ctx.params[i] {
-                        TiedParam::ShiftOrbit(_) => s.abs() * cur_sys.field_mhz,
+                        TiedParam::ShiftOrbit(_) | TiedParam::SolvShift(_) => {
+                            s.abs() * cur_sys.field_mhz
+                        }
                         _ => s.abs(),
                     })
                     .fold(0.0_f64, f64::max);
@@ -1777,6 +2337,10 @@ fn run_tied_lm<P: TransitionProvider>(
                 cur_sys = cur.system.clone();
                 cur_fwhm = cur.native_fwhm_hz;
                 cur_gauss = cur.gaussian_fraction;
+                cur_solv = cur.solv_terms.clone();
+                if solv_changed {
+                    reuse_solv_cols = false;
+                }
                 lambda = (lambda * 0.35).max(1e-6);
                 accepted = true;
                 break;
@@ -1832,11 +2396,14 @@ pub struct ContinuationFitReport {
     pub masked_rms_residual: f64,
     pub stage_masked_r_squared: Vec<f64>,
     pub nuisance_mask: Option<NuisanceMaskResult>,
+    /// Applied nuisance mask windows and jointly fitted overlapping solvent Lorentzians.
+    pub applied_masks: Vec<NuisanceMaskWindow>,
 }
 
 /// Fit a single quantum-mechanical spin system (`<= MAX_QM_SPINS`) using broadened-to-sharp
 /// homotopy continuation (`ContinuationSchedule`), optional `SymmetryConstraintMap` shift &
-/// coupling orbit tying, and optional nuisance-singlet masking (`T30.9a` + `T30.9b`).
+/// coupling orbit tying, and optional nuisance-singlet masking / overlapping solvent Lorentzian
+/// decomposition (`T30.9a` + `T30.9b`).
 pub fn fit_qm_continuation(
     ppm_grid: &[f64],
     observed: &[f64],
@@ -1887,7 +2454,7 @@ pub fn fit_qm_continuation(
     }
     let shift_bounds = vec![(shift_min, shift_max); orbits.shift_orbits.len()];
 
-    // Compute nuisance-singlet mask if requested.
+    // Compute nuisance-singlet mask & any overlapping known-solvent Lorentzian terms if requested.
     let active_shifts: Vec<f64> = cur_sys
         .spins
         .iter()
@@ -1904,6 +2471,19 @@ pub fn fit_qm_continuation(
         )?)
     } else {
         None
+    };
+
+    let mut cur_solv = if let Some(ref nm) = nuisance_mask {
+        collect_overlapping_solvent_terms(
+            ppm_grid,
+            observed,
+            &cur_sys,
+            nm,
+            &config.nuisance_mask,
+            initial_lineshape.fwhm_hz,
+        )
+    } else {
+        Vec::new()
     };
 
     let mut weights = vec![1.0_f64; m];
@@ -1925,7 +2505,6 @@ pub fn fit_qm_continuation(
 
     let active_indices: Vec<usize> = (0..m).filter(|&i| weights[i] > 0.0).collect();
     let b_other_active = vec![0.0_f64; active_indices.len()];
-    let outside = VarProOutsideStats::zero();
     let provider = DirectClusterProvider;
 
     let mut cur_fwhm = initial_lineshape.fwhm_hz.clamp(0.05, 50.0);
@@ -1974,6 +2553,12 @@ pub fn fit_qm_continuation(
         if is_native && config.fit.fit_gaussian_fraction {
             params.push(TiedParam::GaussianFraction);
         }
+        if extra_fwhm < 4.0 {
+            for ks in 0..cur_solv.len() {
+                params.push(TiedParam::SolvShift(ks));
+                params.push(TiedParam::SolvFwhm(ks));
+            }
+        }
 
         let max_it = if is_native {
             config.fit.max_iters
@@ -1981,6 +2566,14 @@ pub fn fit_qm_continuation(
             config.continuation.max_iters_per_stage
         };
 
+        let outside = VarProOutsideStats::zero(cur_solv.len());
+        let solv_cols = evaluate_solvent_bases(
+            ppm_grid,
+            &cur_solv,
+            cur_sys.field_mhz,
+            extra_fwhm,
+            config.continuation.kernel_gaussian_fraction,
+        );
         let ctx = TiedLmCtx {
             ppm_grid,
             target: &target,
@@ -1988,6 +2581,7 @@ pub fn fit_qm_continuation(
             active_indices: &active_indices,
             b_other_active: &b_other_active,
             outside: &outside,
+            solv_cols_cached: &solv_cols,
             shift_orbits: &orbits.shift_orbits,
             coupling_orbits: &orbits.coupling_orbits,
             params: &params,
@@ -2007,6 +2601,7 @@ pub fn fit_qm_continuation(
             &cur_sys,
             cur_fwhm,
             cur_gauss,
+            &cur_solv,
             max_it,
             config.fit.tol_cost,
             config.fit.tol_step,
@@ -2014,12 +2609,21 @@ pub fn fit_qm_continuation(
         cur_sys = run.best.system;
         cur_fwhm = run.best.native_fwhm_hz;
         cur_gauss = run.best.gaussian_fraction;
+        cur_solv = run.best.solv_terms;
+        let mut best_amps = run.best.solv_amps;
         total_iters += run.iterations;
         last_converged = run.converged;
         last_stop = run.stop_reason;
 
         // Probe relative J sign inversions at native stage when R^2 < 0.999.
         let mut best_cost = run.best.cost;
+        let stage_solv_cols = evaluate_solvent_bases(
+            ppm_grid,
+            &cur_solv,
+            cur_sys.field_mhz,
+            extra_fwhm,
+            config.continuation.kernel_gaussian_fraction,
+        );
         let mut stage_pred = {
             let (ef, eg) = ctx.effective_lineshape(cur_fwhm, cur_gauss);
             let ls = QmLineshapeConfig {
@@ -2029,7 +2633,15 @@ pub fn fit_qm_continuation(
                 baseline_offset: run.best.baseline_offset,
                 baseline_slope: run.best.baseline_slope,
             };
-            evaluate_qm_spectrum(ppm_grid, &run.best.transitions, cur_sys.field_mhz, &ls)
+            let mut pred =
+                evaluate_qm_spectrum(ppm_grid, &run.best.transitions, cur_sys.field_mhz, &ls);
+            for (ks, sc) in stage_solv_cols.iter().enumerate() {
+                let amp = best_amps.get(ks).copied().unwrap_or(0.0);
+                for (dst, &sv) in pred.iter_mut().zip(sc.iter()) {
+                    *dst += amp * sv;
+                }
+            }
+            pred
         };
         let (mut r2_stage, _) = compute_masked_r_squared(&target, &stage_pred, &weights);
 
@@ -2053,6 +2665,7 @@ pub fn fit_qm_continuation(
                     &flipped,
                     cur_fwhm,
                     cur_gauss,
+                    &cur_solv,
                     (max_it / 2).clamp(20, 40),
                     config.fit.tol_cost,
                     config.fit.tol_step,
@@ -2063,6 +2676,8 @@ pub fn fit_qm_continuation(
                     cur_sys = flip_run.best.system;
                     cur_fwhm = flip_run.best.native_fwhm_hz;
                     cur_gauss = flip_run.best.gaussian_fraction;
+                    cur_solv = flip_run.best.solv_terms;
+                    best_amps = flip_run.best.solv_amps;
                     last_converged = flip_run.converged;
                     last_stop = flip_run.stop_reason;
                     let ls = QmLineshapeConfig {
@@ -2078,6 +2693,19 @@ pub fn fit_qm_continuation(
                         cur_sys.field_mhz,
                         &ls,
                     );
+                    let flip_sc = evaluate_solvent_bases(
+                        ppm_grid,
+                        &cur_solv,
+                        cur_sys.field_mhz,
+                        extra_fwhm,
+                        config.continuation.kernel_gaussian_fraction,
+                    );
+                    for (ks, sc) in flip_sc.iter().enumerate() {
+                        let amp = best_amps.get(ks).copied().unwrap_or(0.0);
+                        for (dst, &sv) in stage_pred.iter_mut().zip(sc.iter()) {
+                            *dst += amp * sv;
+                        }
+                    }
                     r2_stage = compute_masked_r_squared(&target, &stage_pred, &weights).0;
                 }
             }
@@ -2095,14 +2723,23 @@ pub fn fit_qm_continuation(
         cur_fwhm,
         cur_gauss,
     );
-    let (scale, baseline_offset, baseline_slope, _, _) = project_weighted_varpro_active(
+    let final_solv_cols = evaluate_solvent_bases(
+        ppm_grid,
+        &cur_solv,
+        cur_sys.field_mhz,
+        0.0,
+        config.continuation.kernel_gaussian_fraction,
+    );
+    let final_outside = VarProOutsideStats::zero(cur_solv.len());
+    let final_proj = project_weighted_varpro_active(
         ppm_grid,
         observed,
         &weights,
         &active_indices,
         &final_basis_act,
         &b_other_active,
-        &outside,
+        &final_solv_cols,
+        &final_outside,
         config.fit.fit_baseline,
         ppm_mid,
         half_span,
@@ -2111,11 +2748,17 @@ pub fn fit_qm_continuation(
     let final_ls = QmLineshapeConfig {
         fwhm_hz: cur_fwhm,
         gaussian_fraction: cur_gauss,
-        scale,
-        baseline_offset,
-        baseline_slope,
+        scale: final_proj.scale,
+        baseline_offset: final_proj.offset,
+        baseline_slope: final_proj.slope,
     };
-    let fitted_trace = evaluate_qm_spectrum(ppm_grid, &final_tr, cur_sys.field_mhz, &final_ls);
+    let mut fitted_trace = evaluate_qm_spectrum(ppm_grid, &final_tr, cur_sys.field_mhz, &final_ls);
+    for (ks, sc) in final_solv_cols.iter().enumerate() {
+        let amp = final_proj.solv_amps.get(ks).copied().unwrap_or(0.0);
+        for (dst, &sv) in fitted_trace.iter_mut().zip(sc.iter()) {
+            *dst += amp * sv;
+        }
+    }
     let residual_trace: Vec<f64> = fitted_trace
         .iter()
         .zip(observed.iter())
@@ -2127,6 +2770,16 @@ pub fn fit_qm_continuation(
         let ymin = observed.iter().copied().fold(f64::INFINITY, f64::min);
         let ymax = observed.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         (ymax - ymin).max(1e-12)
+    };
+    let applied_masks = match nuisance_mask.as_ref() {
+        Some(nm) => build_applied_masks_summary(
+            nm,
+            &cur_solv,
+            &final_proj.solv_amps,
+            cur_sys.field_mhz,
+            y_range,
+        ),
+        None => Vec::new(),
     };
 
     let n_spins = cur_sys.spins.len();
@@ -2165,6 +2818,7 @@ pub fn fit_qm_continuation(
         masked_rms_residual: masked_rms,
         stage_masked_r_squared: stage_r2,
         nuisance_mask,
+        applied_masks,
     })
 }
 
@@ -2173,9 +2827,27 @@ pub fn fit_qm_continuation(
 // ============================================================================
 
 /// Configuration for decomposing a 15–30+ spin network into strongly coupled QM clusters (`T30.10`).
+///
+/// # Valid Weak-Coupling Partition Cutoff Regime
+/// When an edge with coupling $J$ (Hz) and shift separation $\Delta\nu$ (Hz) is cut across
+/// clusters with secular $J I_z S_z$ splitting, Pople–Schneider–Bernstein perturbation theory gives:
+/// - Maximum line-position error: $\delta\nu_{\max} \approx \frac{J^2}{2\Delta\nu} = \frac{|J|}{2r}$
+///   where $r = |\Delta\nu / J|$
+/// - Relative transition intensity ("roofing") error: $\delta I_{\text{rel}} \approx \frac{1}{\sqrt{1 + r^2}}$
+///
+/// Cut-off regime guidance across $r \in [3.0, 30.0]$ (benchmarked at $J = 10$ Hz, FWHM $= 1.2$ Hz):
+/// - $r < 12.0$: strong second-order AB roofing ($\ge 9\%$ relative intensity distortion, $\approx 46\%$
+///   at $r = 3.0$); spin pairs below this cutoff should remain in the same exact QM block unless
+///   [`Self::max_cluster_spins`] forces fallback cutting of the weakest link.
+/// - $r = 15.0$: $\delta\nu_{\max} \approx 0.167$ Hz, $\delta I_{\text{rel}} \approx 7.1\%$, $R^2 \approx 0.958$.
+/// - $r \ge 20.0$ (default): bounded weak-coupling error ($\delta\nu_{\max} \le 0.125$ Hz,
+///   $\delta I_{\text{rel}} \le 5.3\%$, $R^2 \ge 0.975$).
+/// - $r \ge 25.0\text{--}30.0$: high-precision regime ($\delta\nu_{\max} \le 0.083\text{--}0.100$ Hz,
+///   $\delta I_{\text{rel}} \le 3.4\text{--}4.2\%$, $R^2 \ge 0.985\text{--}0.990$).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WholeMolPartitionConfig {
-    /// Maximum `|Δν_ij / J_ij|` ratio classified as strongly coupled (default `15.0`).
+    /// Maximum `|Δν_ij / J_ij|` ratio classified as strongly coupled (default `20.0`; set to
+    /// `25.0`–`30.0` when `< 4%` second-order roofing fidelity is required).
     pub strong_coupling_threshold: f64,
     /// Hard cap on active spins per QM cluster (`<= MAX_QM_SPINS = 10`).
     pub max_cluster_spins: usize,
@@ -2191,7 +2863,7 @@ pub struct WholeMolPartitionConfig {
 impl Default for WholeMolPartitionConfig {
     fn default() -> Self {
         Self {
-            strong_coupling_threshold: 15.0,
+            strong_coupling_threshold: 20.0,
             max_cluster_spins: MAX_QM_SPINS,
             min_coupling_hz: 1e-6,
             max_exact_passive_configs: 256,
@@ -2860,6 +3532,8 @@ pub struct WholeMolFitReport {
     pub fitted_trace: Vec<f64>,
     pub residual_trace: Vec<f64>,
     pub nuisance_mask: NuisanceMaskResult,
+    /// Every nuisance mask window and jointly fitted overlapping solvent term applied during fitting.
+    pub applied_masks: Vec<NuisanceMaskWindow>,
     pub cluster_reports: Vec<ClusterFitReport>,
     pub global_r_squared: f64,
     pub global_masked_r_squared: f64,
@@ -2978,8 +3652,9 @@ pub fn fit_whole_molecule_1d(
         shift_bounds.push((lo, hi));
     }
 
-    // Nuisance-singlet mask: for known solvents, let coupled spins with perturbed initial guesses
-    // not accidentally block detection of sharp solvent singlets (`CDCl3` 7.26, `TMS` 0.00, etc.).
+    // Nuisance-singlet mask: distant known solvents become zero-weight windows while known
+    // solvents overlapping active multiplets are modeled via joint non-negative Lorentzian terms
+    // so analyte points near e.g. `CDCl3` 7.26 keep full weight.
     let mut coupled_flag = vec![false; cur_sys.spins.len()];
     for c in &cur_sys.couplings {
         if c.j_hz.abs() >= config.partition.min_coupling_hz {
@@ -3003,16 +3678,12 @@ pub fn fit_whole_molecule_1d(
                 .filter(|s| s.active)
                 .map(|s| s.shift_ppm)
                 .collect();
-            let mut nm_cfg = config.nuisance_mask.clone();
-            if active_shifts.len() > 2 && coupled_flag.iter().all(|&f| f) {
-                nm_cfg.known_solvent_active_tol_ppm = 0.0;
-            }
             let mut nm = detect_nuisance_singlet_masks(
                 ppm_grid,
                 observed,
                 &active_shifts,
                 sys.field_mhz,
-                &nm_cfg,
+                &config.nuisance_mask,
             )?;
             // Before coarse alignment completes, do not mask isolated singlets near uncoupled
             // modeled singlet spins whose initial shifts may be perturbed by +-0.15 ppm.
@@ -3054,9 +3725,22 @@ pub fn fit_whole_molecule_1d(
         ));
     }
 
-    let mut y_clean = interpolate_masked_bins(ppm_grid, observed, &nuisance_mask.weights);
     let mut cur_fwhm = initial_lineshape.fwhm_hz.clamp(0.05, 50.0);
     let mut cur_gauss = initial_lineshape.gaussian_fraction.clamp(0.0, 1.0);
+    let mut cur_solv = if config.apply_nuisance_mask {
+        collect_overlapping_solvent_terms(
+            ppm_grid,
+            observed,
+            &cur_sys,
+            &nuisance_mask,
+            &config.nuisance_mask,
+            cur_fwhm,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let mut y_clean = interpolate_masked_bins(ppm_grid, observed, &nuisance_mask.weights);
     let stages = config.continuation.normalized_stages();
     let mut stage_r2 = Vec::with_capacity(stages.len());
     let mut total_iters = 0usize;
@@ -3064,13 +3748,22 @@ pub fn fit_whole_molecule_1d(
 
     for (stage_idx, &extra_fwhm) in stages.iter().enumerate() {
         let is_native = extra_fwhm <= 1e-9;
-        // Refresh nuisance mask once spins have aligned under wide continuation (>= 5 Hz) so
-        // adjacent sharp impurity singlets next to previously-perturbed multiplets are excised cleanly.
-        if stage_idx >= 2 && config.apply_nuisance_mask {
+        // Refresh nuisance mask & overlapping solvent list once spins have aligned under wide
+        // continuation (>= 5 Hz) so separated solvents convert cleanly to ZeroWeightMask while
+        // genuinely overlapping solvents remain FittedLorentzian.
+        if stage_idx == 2 && config.apply_nuisance_mask {
             let refreshed = build_nuisance_mask(&cur_sys, true)?;
             if refreshed.weights.iter().any(|&w| w > 0.0) {
                 nuisance_mask = refreshed;
                 y_clean = interpolate_masked_bins(ppm_grid, observed, &nuisance_mask.weights);
+                cur_solv = collect_overlapping_solvent_terms(
+                    ppm_grid,
+                    observed,
+                    &cur_sys,
+                    &nuisance_mask,
+                    &config.nuisance_mask,
+                    cur_fwhm,
+                );
             }
         }
         let weights = &nuisance_mask.weights;
@@ -3085,6 +3778,14 @@ pub fn fit_whole_molecule_1d(
                 config.continuation.kernel_gaussian_fraction,
             )?
         };
+
+        let mut solv_cols = evaluate_solvent_bases(
+            ppm_grid,
+            &cur_solv,
+            cur_sys.field_mhz,
+            extra_fwhm,
+            config.continuation.kernel_gaussian_fraction,
+        );
 
         let eff_fwhm = cur_fwhm + extra_fwhm;
         let eff_gauss = if is_native {
@@ -3155,14 +3856,15 @@ pub fn fit_whole_molecule_1d(
             let initial_global_pred = {
                 let all_idx: Vec<usize> = (0..m).collect();
                 let zero_other = vec![0.0_f64; m];
-                let (sc, off, slp, _, _) = project_weighted_varpro_active(
+                let proj = project_weighted_varpro_active(
                     ppm_grid,
                     &target,
                     weights,
                     &all_idx,
                     &b_total,
                     &zero_other,
-                    &VarProOutsideStats::zero(),
+                    &solv_cols,
+                    &VarProOutsideStats::zero(cur_solv.len()),
                     config.fit.fit_baseline,
                     ppm_mid,
                     half_span,
@@ -3170,8 +3872,15 @@ pub fn fit_whole_molecule_1d(
                 );
                 ppm_grid
                     .iter()
-                    .zip(b_total.iter())
-                    .map(|(&x, &b)| sc * b + off + slp * (x - ppm_mid))
+                    .enumerate()
+                    .map(|(i, &x)| {
+                        let mut p =
+                            proj.scale * b_total[i] + proj.offset + proj.slope * (x - ppm_mid);
+                        for (ks, sc) in solv_cols.iter().enumerate() {
+                            p += proj.solv_amps.get(ks).copied().unwrap_or(0.0) * sc[i];
+                        }
+                        p
+                    })
                     .collect::<Vec<f64>>()
             };
             let initial_r2_now = compute_masked_r_squared(&target, &initial_global_pred, weights).0;
@@ -3208,13 +3917,14 @@ pub fn fit_whole_molecule_1d(
                 }
                 let b_other_active: Vec<f64> = active_indices.iter().map(|&i| b_other[i]).collect();
                 let outside = if isolate_local {
-                    VarProOutsideStats::zero()
+                    VarProOutsideStats::zero(cur_solv.len())
                 } else {
                     VarProOutsideStats::from_outside_bins(
                         ppm_grid,
                         &target,
                         weights,
                         &b_other,
+                        &solv_cols,
                         &active_mask,
                         ppm_mid,
                         inv_span,
@@ -3276,6 +3986,7 @@ pub fn fit_whole_molecule_1d(
                     active_indices: &active_indices,
                     b_other_active: &b_other_active,
                     outside: &outside,
+                    solv_cols_cached: &solv_cols,
                     shift_orbits: &orbits.shift_orbits,
                     coupling_orbits: &orbits.coupling_orbits,
                     params: &params,
@@ -3295,6 +4006,7 @@ pub fn fit_whole_molecule_1d(
                     &cur_sys,
                     cur_fwhm,
                     cur_gauss,
+                    &cur_solv,
                     max_it,
                     config.fit.tol_cost,
                     config.fit.tol_step,
@@ -3321,9 +4033,12 @@ pub fn fit_whole_molecule_1d(
                     let mut max_sig = 0.0_f64;
                     for (pos, &idx) in active_indices.iter().enumerate() {
                         let y = target[idx];
-                        let p = run.best.scale * (bc_chk[pos] + b_other_active[pos])
+                        let mut p = run.best.scale * (bc_chk[pos] + b_other_active[pos])
                             + run.best.baseline_offset
                             + run.best.baseline_slope * (ppm_grid[idx] - ppm_mid);
+                        for (ks, sc) in solv_cols.iter().enumerate() {
+                            p += run.best.solv_amps.get(ks).copied().unwrap_or(0.0) * sc[idx];
+                        }
                         loc_obs.push(y);
                         loc_pred.push(p);
                         loc_w.push(weights[idx]);
@@ -3335,9 +4050,26 @@ pub fn fit_whole_molecule_1d(
                         }
                     }
                     let loc_r2 = compute_masked_r_squared(&loc_obs, &loc_pred, &loc_w).0;
-                    if loc_r2 < 0.90 && max_pos_res > 0.25 * max_sig.max(1e-6) {
+                    if loc_r2 < 0.975 && max_pos_res > 0.25 * max_sig.max(1e-6) {
                         if let Some(pk_ppm) = best_res_ppm {
-                            for &reloc_oid in &shift_orbit_ids {
+                            // Try relocating collapsed orbits ordered by proximity to `pk_ppm` in
+                            // initial shift assignment so equal-cost fits never invert spin order.
+                            let mut cand_oids = shift_orbit_ids.clone();
+                            cand_oids.sort_by(|&oa, &ob| {
+                                let ia = orbits.shift_orbits[oa]
+                                    .iter()
+                                    .map(|&si| initial.spins[si].shift_ppm)
+                                    .sum::<f64>()
+                                    / (orbits.shift_orbits[oa].len() as f64);
+                                let ib = orbits.shift_orbits[ob]
+                                    .iter()
+                                    .map(|&si| initial.spins[si].shift_ppm)
+                                    .sum::<f64>()
+                                    / (orbits.shift_orbits[ob].len() as f64);
+                                (ia - pk_ppm).abs().total_cmp(&(ib - pk_ppm).abs())
+                            });
+                            let base_cost = run.best.cost;
+                            for &reloc_oid in &cand_oids {
                                 let (lo, hi) = shift_bounds[reloc_oid];
                                 if pk_ppm < lo || pk_ppm > hi {
                                     continue;
@@ -3351,11 +4083,16 @@ pub fn fit_whole_molecule_1d(
                                     &cand_sys,
                                     cur_fwhm,
                                     cur_gauss,
+                                    &cur_solv,
                                     max_it,
                                     config.fit.tol_cost,
                                     config.fit.tol_step,
                                 ) {
-                                    if reloc_run.best.cost + 1e-12 < run.best.cost {
+                                    if reloc_run.best.cost + 1e-4 * base_cost.max(1.0)
+                                        < run.best.cost
+                                        || (reloc_run.best.cost + 1e-12 < base_cost
+                                            && run.best.cost == base_cost)
+                                    {
                                         run = reloc_run;
                                     }
                                 }
@@ -3420,10 +4157,12 @@ pub fn fit_whole_molecule_1d(
                 }
             }
 
-            // Global lineshape (FWHM / Gaussian fraction) optimization at <= 1.5 Hz stage & native
-            // linewidth with fixed cached transitions (zero extra eigensolves).
+            // Global lineshape & overlapping solvent refinement at <= 1.5 Hz stage & native linewidth
+            // with cached analyte transitions (zero extra eigensolves).
             if extra_fwhm < 4.0
-                && (config.fit.fit_fwhm || (is_native && config.fit.fit_gaussian_fraction))
+                && (config.fit.fit_fwhm
+                    || (is_native && config.fit.fit_gaussian_fraction)
+                    || !cur_solv.is_empty())
             {
                 let mut all_tr = Vec::new();
                 for cid in 0..n_clusters {
@@ -3445,6 +4184,10 @@ pub fn fit_whole_molecule_1d(
                 if is_native && config.fit.fit_gaussian_fraction {
                     ls_params.push(TiedParam::GaussianFraction);
                 }
+                for ks in 0..cur_solv.len() {
+                    ls_params.push(TiedParam::SolvShift(ks));
+                    ls_params.push(TiedParam::SolvFwhm(ks));
+                }
                 struct CachedAllProvider<'b> {
                     tr: &'b [QmTransition],
                 }
@@ -3458,40 +4201,62 @@ pub fn fit_whole_molecule_1d(
                     }
                 }
                 let cached_prov = CachedAllProvider { tr: &all_tr };
-                let ls_ctx = TiedLmCtx {
-                    ppm_grid,
-                    target: &target,
-                    weights,
-                    active_indices: &all_idx,
-                    b_other_active: &zeros,
-                    outside: &VarProOutsideStats::zero(),
-                    shift_orbits: &orbits.shift_orbits,
-                    coupling_orbits: &orbits.coupling_orbits,
-                    params: &ls_params,
-                    shift_bounds: &shift_bounds,
-                    j_bound,
-                    fit_baseline: config.fit.fit_baseline,
-                    ppm_mid,
-                    half_span,
-                    extra_fwhm_hz: extra_fwhm,
-                    kernel_gaussian_fraction: config.continuation.kernel_gaussian_fraction,
-                    scale_floor: if is_native { 1e-9 } else { scale_floor },
-                    provider: &cached_prov,
+                let ls_outside = VarProOutsideStats::zero(cur_solv.len());
+                let ls_run = {
+                    let ls_ctx = TiedLmCtx {
+                        ppm_grid,
+                        target: &target,
+                        weights,
+                        active_indices: &all_idx,
+                        b_other_active: &zeros,
+                        outside: &ls_outside,
+                        solv_cols_cached: &solv_cols,
+                        shift_orbits: &orbits.shift_orbits,
+                        coupling_orbits: &orbits.coupling_orbits,
+                        params: &ls_params,
+                        shift_bounds: &shift_bounds,
+                        j_bound,
+                        fit_baseline: config.fit.fit_baseline,
+                        ppm_mid,
+                        half_span,
+                        extra_fwhm_hz: extra_fwhm,
+                        kernel_gaussian_fraction: config.continuation.kernel_gaussian_fraction,
+                        scale_floor: if is_native { 1e-9 } else { scale_floor },
+                        provider: &cached_prov,
+                    };
+                    run_tied_lm(
+                        &ls_ctx,
+                        &cur_sys,
+                        cur_fwhm,
+                        cur_gauss,
+                        &cur_solv,
+                        12,
+                        config.fit.tol_cost,
+                        config.fit.tol_step,
+                    )?
                 };
-                let ls_run = run_tied_lm(
-                    &ls_ctx,
-                    &cur_sys,
-                    cur_fwhm,
-                    cur_gauss,
-                    12,
-                    config.fit.tol_cost,
-                    config.fit.tol_step,
-                )?;
                 cur_fwhm = ls_run.best.native_fwhm_hz;
                 cur_gauss = ls_run.best.gaussian_fraction;
+                cur_solv = ls_run.best.solv_terms;
+                solv_cols = evaluate_solvent_bases(
+                    ppm_grid,
+                    &cur_solv,
+                    cur_sys.field_mhz,
+                    extra_fwhm,
+                    config.continuation.kernel_gaussian_fraction,
+                );
                 total_iters += ls_run.iterations;
                 // Refresh per-cluster bases at updated global lineshape.
-                let (new_ef, new_eg) = ls_ctx.effective_lineshape(cur_fwhm, cur_gauss);
+                let (new_ef, new_eg) = if extra_fwhm <= 1e-9 {
+                    (cur_fwhm, cur_gauss)
+                } else {
+                    let ef = cur_fwhm + extra_fwhm;
+                    let w_nat = cur_fwhm / ef.max(1e-9);
+                    let eg = (w_nat * cur_gauss
+                        + (1.0 - w_nat) * config.continuation.kernel_gaussian_fraction)
+                        .clamp(0.0, 1.0);
+                    (ef, eg)
+                };
                 b_total.fill(0.0);
                 for (cid, bslot) in basis_clusters.iter_mut().enumerate() {
                     let tr = simulate_cluster_transitions_with_system(
@@ -3541,14 +4306,15 @@ pub fn fit_whole_molecule_1d(
         }
         let all_idx: Vec<usize> = (0..m).collect();
         let zeros = vec![0.0_f64; m];
-        let (sc, off, slp, _, _) = project_weighted_varpro_active(
+        let st_proj = project_weighted_varpro_active(
             ppm_grid,
             &target,
             weights,
             &all_idx,
             &stage_b,
             &zeros,
-            &VarProOutsideStats::zero(),
+            &solv_cols,
+            &VarProOutsideStats::zero(cur_solv.len()),
             config.fit.fit_baseline,
             ppm_mid,
             half_span,
@@ -3556,8 +4322,15 @@ pub fn fit_whole_molecule_1d(
         );
         let pred: Vec<f64> = ppm_grid
             .iter()
-            .zip(stage_b.iter())
-            .map(|(&x, &b)| sc * b + off + slp * (x - ppm_mid))
+            .enumerate()
+            .map(|(i, &x)| {
+                let mut p =
+                    st_proj.scale * stage_b[i] + st_proj.offset + st_proj.slope * (x - ppm_mid);
+                for (ks, sc) in solv_cols.iter().enumerate() {
+                    p += st_proj.solv_amps.get(ks).copied().unwrap_or(0.0) * sc[i];
+                }
+                p
+            })
             .collect();
         stage_r2.push(compute_masked_r_squared(&target, &pred, weights).0);
     }
@@ -3580,16 +4353,24 @@ pub fn fit_whole_molecule_1d(
             *dst += src;
         }
     }
+    let final_solv_cols = evaluate_solvent_bases(
+        ppm_grid,
+        &cur_solv,
+        cur_sys.field_mhz,
+        0.0,
+        config.continuation.kernel_gaussian_fraction,
+    );
     let all_idx: Vec<usize> = (0..m).collect();
     let zeros = vec![0.0_f64; m];
-    let (cur_scale, cur_offset, cur_slope, _, _) = project_weighted_varpro_active(
+    let final_proj = project_weighted_varpro_active(
         ppm_grid,
         observed,
         weights,
         &all_idx,
         &total_basis,
         &zeros,
-        &VarProOutsideStats::zero(),
+        &final_solv_cols,
+        &VarProOutsideStats::zero(cur_solv.len()),
         config.fit.fit_baseline,
         ppm_mid,
         half_span,
@@ -3599,15 +4380,21 @@ pub fn fit_whole_molecule_1d(
     let final_ls = QmLineshapeConfig {
         fwhm_hz: cur_fwhm,
         gaussian_fraction: cur_gauss,
-        scale: cur_scale,
-        baseline_offset: cur_offset,
-        baseline_slope: cur_slope,
+        scale: final_proj.scale,
+        baseline_offset: final_proj.offset,
+        baseline_slope: final_proj.slope,
     };
     let fitted_trace: Vec<f64> = ppm_grid
         .iter()
-        .zip(total_basis.iter())
-        .map(|(&x, &b)| {
-            final_ls.scale * b + final_ls.baseline_offset + final_ls.baseline_slope * (x - ppm_mid)
+        .enumerate()
+        .map(|(i, &x)| {
+            let mut p = final_ls.scale * total_basis[i]
+                + final_ls.baseline_offset
+                + final_ls.baseline_slope * (x - ppm_mid);
+            for (ks, sc) in final_solv_cols.iter().enumerate() {
+                p += final_proj.solv_amps.get(ks).copied().unwrap_or(0.0) * sc[i];
+            }
+            p
         })
         .collect();
     let residual_trace: Vec<f64> = fitted_trace
@@ -3617,6 +4404,18 @@ pub fn fit_whole_molecule_1d(
         .collect();
     let (global_masked_r2, masked_rms) = compute_masked_r_squared(observed, &fitted_trace, weights);
     let (global_r2, _) = compute_masked_r_squared(observed, &fitted_trace, &vec![1.0; m]);
+    let y_range = {
+        let ymin = observed.iter().copied().fold(f64::INFINITY, f64::min);
+        let ymax = observed.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (ymax - ymin).max(1e-12)
+    };
+    let applied_masks = build_applied_masks_summary(
+        &nuisance_mask,
+        &cur_solv,
+        &final_proj.solv_amps,
+        cur_sys.field_mhz,
+        y_range,
+    );
 
     let mut cluster_reports = Vec::with_capacity(n_clusters);
     for (cid, cluster) in final_partition.clusters.iter().enumerate() {
@@ -3662,6 +4461,7 @@ pub fn fit_whole_molecule_1d(
         fitted_trace,
         residual_trace,
         nuisance_mask,
+        applied_masks,
         cluster_reports,
         global_r_squared: global_r2,
         global_masked_r_squared: global_masked_r2,

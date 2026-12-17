@@ -21,9 +21,10 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use super::graph::{BondKind, ChemDocument, ChemError, Molecule};
+use super::graph::{BondKind, ChemDocument, ChemError, Molecule, TetrahedralParity};
 use super::stereo::{
-    find_kekule_variable_bonds, perceive_aromaticity, perceive_cip, CipBondDescriptor,
+    find_kekule_variable_bonds, perceive_aromaticity, perceive_cip, CipAtomDescriptor,
+    CipBondDescriptor, CipResult,
 };
 
 /// Tuple returned by molecule symmetry-graph builders:
@@ -90,19 +91,25 @@ impl WeightedSymmetryGraph {
     /// returning `(graph, graph_to_mol_atom, mol_to_graph_node)`.
     ///
     /// Aromaticity (`perceive_aromaticity`), Kekulé resonance equivalence (`find_kekule_variable_bonds`),
-    /// and `(E)/(Z)` double-bond stereochemistry (`perceive_cip`) are canonicalized into node/edge labels
-    /// so arbitrary Kekulé resonance drawings produce identical exact symmetries.
+    /// tetrahedral chirality (`R`/`S`/`r`/`s`), and `(E)/(Z)` double-bond stereochemistry (`perceive_cip`)
+    /// are canonicalized into node/edge labels so arbitrary Kekulé resonance drawings produce
+    /// identical exact symmetries while preserving stereochemical handedness.
     pub fn from_molecule_heavy_atoms(
         mol: &Molecule,
     ) -> Result<MoleculeSymmetryGraphBuild, ChemError> {
-        build_mol_symmetry_graph(mol, true)
+        let (resolved, cip) = resolve_cip_with_explicit_hs(mol);
+        build_mol_symmetry_graph_raw(&resolved, true, &cip, false, None)
     }
 
     /// Build a symmetry graph over all explicit atoms in `mol` (including explicit `Z == 1` hydrogens).
+    /// Diastereotopic geminal protons on `CH2` / `(E)/(Z)` `=CH2` carbons receive distinct tags so they
+    /// are never falsely tied into a single NMR chemical-shift or coupling orbit.
     pub fn from_molecule_all_atoms(
         mol: &Molecule,
     ) -> Result<MoleculeSymmetryGraphBuild, ChemError> {
-        build_mol_symmetry_graph(mol, false)
+        let (resolved, cip) = resolve_cip_with_explicit_hs(mol);
+        let equiv = perceive_geminal_proton_equivalence(&resolved, &cip)?;
+        build_mol_symmetry_graph_raw(&resolved, false, &cip, false, Some(&equiv))
     }
 }
 
@@ -176,6 +183,9 @@ pub struct SymmetryConstraintMap {
     pub shift_orbits: Vec<Vec<usize>>,
     /// Unordered atom-pair coupling equivalence orbits expressed in source `Molecule` atom indices.
     pub coupling_pair_orbits: Vec<Vec<(usize, usize)>>,
+    /// Per-atom flag (`0..num_mol_atoms`): `true` if geminal protons on this atom are NMR-equivalent
+    /// (homotopic or enantiotopic); `false` if they are diastereotopic or alkene-cis/trans distinct.
+    pub equivalent_geminal_protons: Vec<bool>,
 }
 
 impl SymmetryConstraintMap {
@@ -222,6 +232,15 @@ impl SymmetryConstraintMap {
             .cloned()
             .unwrap_or_default()
     }
+
+    /// True if geminal protons attached to `mol_atom` are chemically equivalent
+    /// (homotopic or enantiotopic); `false` when they are diastereotopic or `(E)/(Z)`-distinct `=CH2`.
+    pub fn has_equivalent_geminal_protons(&self, mol_atom: usize) -> bool {
+        self.equivalent_geminal_protons
+            .get(mol_atom)
+            .copied()
+            .unwrap_or(true)
+    }
 }
 
 /// Canonical index into upper-triangular pair storage for `0 <= min(u, v) < max(u, v) < n`.
@@ -233,13 +252,16 @@ pub fn pair_index(n: usize, u: usize, v: usize) -> usize {
 
 /// Compute heavy-atom chemical-shift and unordered-pair coupling symmetry orbits for a [`Molecule`].
 pub fn build_symmetry_constraint_map(mol: &Molecule) -> Result<SymmetryConstraintMap, ChemError> {
+    let (resolved, cip) = resolve_cip_with_explicit_hs(mol);
+    let equiv = perceive_geminal_proton_equivalence(&resolved, &cip)?;
     let (graph, graph_to_mol_atom, mol_to_graph_node) =
-        WeightedSymmetryGraph::from_molecule_heavy_atoms(mol)?;
+        build_mol_symmetry_graph_raw(&resolved, true, &cip, false, Some(&equiv))?;
     constraint_map_from_graph(
         mol.atoms.len(),
         &graph,
         graph_to_mol_atom,
         mol_to_graph_node,
+        equiv,
     )
 }
 
@@ -247,13 +269,16 @@ pub fn build_symmetry_constraint_map(mol: &Molecule) -> Result<SymmetryConstrain
 pub fn build_all_atom_symmetry_constraint_map(
     mol: &Molecule,
 ) -> Result<SymmetryConstraintMap, ChemError> {
+    let (resolved, cip) = resolve_cip_with_explicit_hs(mol);
+    let equiv = perceive_geminal_proton_equivalence(&resolved, &cip)?;
     let (graph, graph_to_mol_atom, mol_to_graph_node) =
-        WeightedSymmetryGraph::from_molecule_all_atoms(mol)?;
+        build_mol_symmetry_graph_raw(&resolved, false, &cip, false, Some(&equiv))?;
     constraint_map_from_graph(
         mol.atoms.len(),
         &graph,
         graph_to_mol_atom,
         mol_to_graph_node,
+        equiv,
     )
 }
 
@@ -270,6 +295,7 @@ fn constraint_map_from_graph(
     graph: &WeightedSymmetryGraph,
     graph_to_mol_atom: Vec<usize>,
     mol_to_graph_node: Vec<Option<usize>>,
+    equivalent_geminal_protons: Vec<bool>,
 ) -> Result<SymmetryConstraintMap, ChemError> {
     let orbits = compute_graph_symmetry_orbits(graph)?;
 
@@ -319,6 +345,7 @@ fn constraint_map_from_graph(
         atom_shift_orbit,
         shift_orbits,
         coupling_pair_orbits,
+        equivalent_geminal_protons,
     })
 }
 
@@ -338,9 +365,66 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     h
 }
 
-fn build_mol_symmetry_graph(
+fn resolve_cip_with_explicit_hs(mol: &Molecule) -> (Molecule, CipResult) {
+    let mut needs_fix = false;
+    for (i, a) in mol.atoms.iter().enumerate() {
+        if let Some(p) = a.parity {
+            if p.neighbors.contains(&usize::MAX) {
+                let has_unmapped_explicit_h = mol.covalent_neighbors(i).iter().any(|&(nb, _)| {
+                    mol.atoms[nb].z == 1
+                        && mol.atoms[nb].isotope.is_none()
+                        && !p.neighbors.contains(&nb)
+                });
+                if has_unmapped_explicit_h {
+                    needs_fix = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !needs_fix {
+        let cip = perceive_cip(mol);
+        return (mol.clone(), cip);
+    }
+
+    let mut working = mol.clone();
+    for i in 0..working.atoms.len() {
+        if let Some(mut p) = working.atoms[i].parity {
+            if p.neighbors.contains(&usize::MAX) {
+                let extra_hs: Vec<usize> = working
+                    .covalent_neighbors(i)
+                    .into_iter()
+                    .map(|(nb, _)| nb)
+                    .filter(|&nb| {
+                        working.atoms[nb].z == 1
+                            && working.atoms[nb].isotope.is_none()
+                            && !p.neighbors.contains(&nb)
+                    })
+                    .collect();
+                if extra_hs.len() == 1 {
+                    for slot in &mut p.neighbors {
+                        if *slot == usize::MAX {
+                            *slot = extra_hs[0];
+                        }
+                    }
+                    working.atoms[i].parity = Some(p);
+                    if working.atoms[i].explicit_hydrogens == Some(1) {
+                        working.atoms[i].explicit_hydrogens = Some(0);
+                    }
+                }
+            }
+        }
+    }
+    let cip = perceive_cip(&working);
+    (working, cip)
+}
+
+fn build_mol_symmetry_graph_raw(
     mol: &Molecule,
     heavy_only: bool,
+    cip: &CipResult,
+    invert_enantiomer: bool,
+    geminal_equiv: Option<&[bool]>,
 ) -> Result<MoleculeSymmetryGraphBuild, ChemError> {
     let n_mol = mol.atoms.len();
     if n_mol == 0 {
@@ -352,7 +436,6 @@ fn build_mol_symmetry_graph(
     }
 
     let arom = perceive_aromaticity(mol);
-    let cip = perceive_cip(mol);
 
     // Detect Kekulé-variable bonds on non-aromatic alternating resonance rings so Kekulé
     // single/double bond choices never break symmetry.
@@ -393,15 +476,31 @@ fn build_mol_symmetry_graph(
         )));
     }
 
+    // For all-atom graphs (`!use_heavy`), collect explicit protium indices attached to any
+    // carbon whose geminal protons are diastereotopic / non-equivalent so they receive distinct
+    // vertex invariants and never collapse into one symmetry orbit.
+    let mut geminal_h_tag: Vec<Option<(usize, usize)>> = vec![None; n_mol];
+    if !use_heavy {
+        if let Some(eq_flags) = geminal_equiv {
+            for (c_idx, &is_eq) in eq_flags.iter().enumerate().take(n_mol) {
+                if is_eq {
+                    continue;
+                }
+                let mut slot = 0usize;
+                for (nb, _) in mol.covalent_neighbors(c_idx) {
+                    if mol.atoms[nb].z == 1 && mol.atoms[nb].isotope.is_none() {
+                        geminal_h_tag[nb] = Some((c_idx, slot));
+                        slot += 1;
+                    }
+                }
+            }
+        }
+    }
+
     let mut node_labels = Vec::with_capacity(graph_to_mol_atom.len());
     for &mol_idx in &graph_to_mol_atom {
         let atom = &mol.atoms[mol_idx];
-        let mut protium_h = if use_heavy {
-            mol.implicit_hydrogens(mol_idx)
-        } else {
-            // When explicit H are nodes themselves, only count remaining implicit Hs on atom.
-            mol.implicit_hydrogens(mol_idx)
-        };
+        let mut protium_h = mol.implicit_hydrogens(mol_idx);
         let mut explicit_d = 0u8;
         let mut explicit_t = 0u8;
         if use_heavy {
@@ -424,6 +523,16 @@ fn build_mol_symmetry_graph(
             super::graph::Radical::Doublet => 2,
             super::graph::Radical::Triplet => 3,
         };
+        let cip_code: u64 = match (cip.atoms.get(&mol_idx), invert_enantiomer) {
+            (None, _) => 0,
+            (Some(CipAtomDescriptor::R), false) => 1,
+            (Some(CipAtomDescriptor::S), false) => 2,
+            (Some(CipAtomDescriptor::R), true) => 2,
+            (Some(CipAtomDescriptor::S), true) => 1,
+            // Pseudoasymmetric (r)/(s) descriptors stay invariant under global reflection.
+            (Some(CipAtomDescriptor::PseudoR), _) => 3,
+            (Some(CipAtomDescriptor::PseudoS), _) => 4,
+        };
         let mut h = 0xcbf2_9ce4_8422_2325_u64;
         h = hash_mix_u64(h, atom.z as u64);
         h = hash_mix_u64(h, atom.isotope.unwrap_or(0) as u64);
@@ -433,6 +542,14 @@ fn build_mol_symmetry_graph(
         h = hash_mix_u64(h, protium_h as u64);
         h = hash_mix_u64(h, explicit_d as u64);
         h = hash_mix_u64(h, explicit_t as u64);
+        h = hash_mix_u64(h, cip_code);
+        if let Some((parent_c, slot)) = geminal_h_tag[mol_idx] {
+            h = hash_mix_u64(h, 0x517c_c1b7_2722_0a95);
+            h = hash_mix_u64(h, parent_c as u64);
+            h = hash_mix_u64(h, slot as u64);
+        } else {
+            h = hash_mix_u64(h, 0);
+        }
         if let Some(lbl) = &atom.superatom_label {
             h = hash_mix_u64(h, 1);
             h = hash_mix_u64(h, hash_bytes(lbl.as_bytes()));
@@ -483,6 +600,436 @@ fn build_mol_symmetry_graph(
 
     let graph = WeightedSymmetryGraph::new(node_labels, edges)?;
     Ok((graph, graph_to_mol_atom, mol_to_graph_node))
+}
+
+fn are_graphs_isomorphic(g_a: &WeightedSymmetryGraph, g_b: &WeightedSymmetryGraph) -> bool {
+    let n = g_a.num_nodes;
+    if n != g_b.num_nodes || g_a.edges.len() != g_b.edges.len() {
+        return false;
+    }
+    if n == 0 {
+        return true;
+    }
+    let mut labels_a = g_a.node_labels.clone();
+    let mut labels_b = g_b.node_labels.clone();
+    labels_a.sort_unstable();
+    labels_b.sort_unstable();
+    if labels_a != labels_b {
+        return false;
+    }
+    let mut ew_a: Vec<u64> = g_a.edges.iter().map(|e| e.2).collect();
+    let mut ew_b: Vec<u64> = g_b.edges.iter().map(|e| e.2).collect();
+    ew_a.sort_unstable();
+    ew_b.sort_unstable();
+    if ew_a != ew_b {
+        return false;
+    }
+
+    let mut combined_labels = Vec::with_capacity(2 * n);
+    combined_labels.extend_from_slice(&g_a.node_labels);
+    combined_labels.extend_from_slice(&g_b.node_labels);
+    let mut combined_edges = Vec::with_capacity(g_a.edges.len() + g_b.edges.len());
+    combined_edges.extend_from_slice(&g_a.edges);
+    for &(u, v, w) in &g_b.edges {
+        combined_edges.push((u + n, v + n, w));
+    }
+    combined_edges.sort_unstable();
+    let combined = WeightedSymmetryGraph {
+        num_nodes: 2 * n,
+        node_labels: combined_labels,
+        edges: combined_edges,
+    };
+    let Ok(orbits) =
+        compute_graph_symmetry_orbits_with_limit(&combined, MAX_SYMMETRY_ATOMS * 2 + 4)
+    else {
+        return false;
+    };
+    for orb in &orbits.node_orbits {
+        let count_a = orb.iter().filter(|&&v| v < n).count();
+        let count_b = orb.len() - count_a;
+        if count_a != count_b {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extract the induced sub-molecule containing connected component `comp_atoms` so geminal
+/// topicity perception is strictly per-molecule even on multi-component `ChemDocument` graphs.
+fn extract_component_submolecule(
+    mol: &Molecule,
+    comp_atoms: &[usize],
+) -> (Molecule, Vec<Option<usize>>) {
+    let n_mol = mol.atoms.len();
+    let mut old_to_new = vec![None; n_mol];
+    let mut sub = Molecule::new();
+    for (new_idx, &old_idx) in comp_atoms.iter().enumerate() {
+        old_to_new[old_idx] = Some(new_idx);
+        let mut atom = mol.atoms[old_idx].clone();
+        if let Some(mut p) = atom.parity {
+            let mut valid = true;
+            for slot in &mut p.neighbors {
+                if *slot != usize::MAX {
+                    if let Some(mapped) = old_to_new.get(*slot).and_then(|&x| x) {
+                        *slot = mapped;
+                    } else if comp_atoms.contains(slot) {
+                        // Remapped below in second pass.
+                    } else {
+                        valid = false;
+                    }
+                }
+            }
+            if !valid {
+                atom.parity = None;
+            }
+        }
+        atom.multi_center_atoms.clear();
+        sub.add_atom(atom);
+    }
+    // Second pass to remap `parity.neighbors` completely once `old_to_new` is full.
+    for &old_idx in comp_atoms {
+        let new_idx = old_to_new[old_idx].unwrap();
+        if let Some(mut p) = mol.atoms[old_idx].parity {
+            let mut valid = true;
+            for slot in &mut p.neighbors {
+                if *slot != usize::MAX {
+                    if let Some(mapped) = old_to_new[*slot] {
+                        *slot = mapped;
+                    } else {
+                        valid = false;
+                    }
+                }
+            }
+            sub.atoms[new_idx].parity = if valid { Some(p) } else { None };
+        }
+    }
+    for b in &mol.bonds {
+        if let (Some(na), Some(nb)) = (
+            old_to_new.get(b.a).and_then(|&x| x),
+            old_to_new.get(b.b).and_then(|&x| x),
+        ) {
+            let mut nbond = b.clone();
+            nbond.a = na;
+            nbond.b = nb;
+            nbond.double_geometry = match b.double_geometry {
+                super::graph::DoubleBondGeometry::Cis { ref_a, ref_b } => {
+                    match (
+                        old_to_new.get(ref_a).and_then(|&x| x),
+                        old_to_new.get(ref_b).and_then(|&x| x),
+                    ) {
+                        (Some(ra), Some(rb)) => super::graph::DoubleBondGeometry::Cis {
+                            ref_a: ra,
+                            ref_b: rb,
+                        },
+                        _ => super::graph::DoubleBondGeometry::Auto,
+                    }
+                }
+                super::graph::DoubleBondGeometry::Trans { ref_a, ref_b } => {
+                    match (
+                        old_to_new.get(ref_a).and_then(|&x| x),
+                        old_to_new.get(ref_b).and_then(|&x| x),
+                    ) {
+                        (Some(ra), Some(rb)) => super::graph::DoubleBondGeometry::Trans {
+                            ref_a: ra,
+                            ref_b: rb,
+                        },
+                        _ => super::graph::DoubleBondGeometry::Auto,
+                    }
+                }
+                other => other,
+            };
+            sub.bonds.push(nbond);
+        }
+    }
+    (sub, old_to_new)
+}
+
+fn component_has_constitutional_stereocenter(
+    comp_mol: &Molecule,
+    heavy_graph: &WeightedSymmetryGraph,
+    heavy_orbits: &GraphSymmetryOrbits,
+    m2g: &[Option<usize>],
+) -> bool {
+    for u in 0..comp_mol.atoms.len() {
+        let a = &comp_mol.atoms[u];
+        if !matches!(a.z, 6 | 14 | 15 | 16) || a.aromatic {
+            continue;
+        }
+        let mut exp_prot = 0usize;
+        let mut heavy_nbs: Vec<(usize, u8)> = Vec::new();
+        for (nb, bi) in comp_mol.covalent_neighbors(u) {
+            let na = &comp_mol.atoms[nb];
+            if na.z == 1 && na.isotope.is_none() {
+                exp_prot += 1;
+            } else {
+                heavy_nbs.push((nb, comp_mol.bonds[bi].kind.order_u8()));
+            }
+        }
+        let total_prot = exp_prot + (comp_mol.implicit_hydrogens(u) as usize);
+        if total_prot > 1 || heavy_nbs.iter().any(|&(_, ord)| ord != 1) {
+            continue;
+        }
+        let total_ligs = heavy_nbs.len() + usize::from(total_prot > 0);
+        if a.z == 6 && total_ligs != 4 {
+            continue;
+        }
+        if a.z != 6 && total_ligs < 3 {
+            continue;
+        }
+        // If all heavy neighbors of `u` fall in strictly distinct symmetry orbits when fixing `u`,
+        // `u` is constitutionally chiral (even without `@`/`@@` SMILES annotation).
+        let Some(gu) = m2g[u] else {
+            continue;
+        };
+        let mut pinned = heavy_graph.clone();
+        pinned.node_labels[gu] = hash_mix_u64(pinned.node_labels[gu], 0x243f_6a88_85a3_08d3);
+        let Ok(p_orb) = compute_graph_symmetry_orbits(&pinned) else {
+            continue;
+        };
+        let mut lig_classes: Vec<usize> = heavy_nbs
+            .iter()
+            .filter_map(|&(nb, _)| m2g[nb].and_then(|g| p_orb.node_orbit(g)))
+            .collect();
+        lig_classes.sort_unstable();
+        lig_classes.dedup();
+        if lig_classes.len() == heavy_nbs.len() && heavy_orbits.num_nodes > 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Perceive per-atom geminal proton NMR equivalence (homotopic/enantiotopic = `true`,
+/// diastereotopic or asymmetric `=CH2` = `false`) via exact Mislow-Raban isotopic substitution
+/// (`H_a -> D` vs `H_b -> D` under proper rotation `Aut^+(M)` and global reflection).
+fn perceive_geminal_proton_equivalence(
+    mol: &Molecule,
+    cip: &CipResult,
+) -> Result<Vec<bool>, ChemError> {
+    let n_mol = mol.atoms.len();
+    let mut equiv = vec![true; n_mol];
+    if n_mol == 0 {
+        return Ok(equiv);
+    }
+
+    let comps = mol.connected_components();
+    for comp_atoms in comps {
+        let (comp_mol, old_to_new, comp_cip);
+        let (cmol, ccip, map_back): (&Molecule, &CipResult, Vec<usize>) =
+            if comp_atoms.len() == n_mol {
+                (mol, cip, (0..n_mol).collect())
+            } else {
+                let (sub, o2n) = extract_component_submolecule(mol, &comp_atoms);
+                comp_mol = sub;
+                old_to_new = o2n;
+                comp_cip = perceive_cip(&comp_mol);
+                let _ = &old_to_new;
+                (&comp_mol, &comp_cip, comp_atoms.clone())
+            };
+
+        let comp_eq = perceive_component_geminal_equivalence(cmol, ccip)?;
+        for (local_i, &orig_i) in map_back.iter().enumerate() {
+            equiv[orig_i] = comp_eq[local_i];
+        }
+    }
+
+    Ok(equiv)
+}
+
+fn perceive_component_geminal_equivalence(
+    mol: &Molecule,
+    cip: &CipResult,
+) -> Result<Vec<bool>, ChemError> {
+    let n_mol = mol.atoms.len();
+    let mut equiv = vec![true; n_mol];
+    if n_mol == 0 {
+        return Ok(equiv);
+    }
+
+    let (heavy_graph, _g2m, m2g) = build_mol_symmetry_graph_raw(mol, true, cip, false, None)?;
+    let heavy_orbits = compute_graph_symmetry_orbits(&heavy_graph)?;
+    let has_const_chiral =
+        component_has_constitutional_stereocenter(mol, &heavy_graph, &heavy_orbits, &m2g);
+
+    let arom = perceive_aromaticity(mol);
+    let cov_edges_kv: Vec<(usize, usize, usize)> = mol
+        .bonds
+        .iter()
+        .enumerate()
+        .filter_map(|(bi, b)| {
+            let cov = !matches!(
+                b.kind,
+                BondKind::Dative | BondKind::Hydrogen | BondKind::Ionic
+            );
+            (cov && b.a < n_mol && b.b < n_mol && b.a != b.b).then_some((b.a, b.b, bi))
+        })
+        .collect();
+    let bond_orders_kv: Vec<u8> = mol.bonds.iter().map(|b| b.kind.order_u8()).collect();
+    let kekule_var = find_kekule_variable_bonds(n_mol, &cov_edges_kv, &bond_orders_kv);
+
+    let tag_iso: u16 = if mol.atoms.iter().any(|a| a.z == 1 && a.isotope == Some(2)) {
+        3
+    } else {
+        2
+    };
+
+    let mut orbit_cache: BTreeMap<usize, bool> = BTreeMap::new();
+
+    for c in 0..n_mol {
+        if mol.atoms[c].z != 6 {
+            continue;
+        }
+        let Some(gc) = m2g[c] else {
+            continue;
+        };
+        let heavy_oid = heavy_orbits.node_orbit_ids[gc];
+
+        let mut explicit_protiums = Vec::new();
+        let mut other_nbs = Vec::new();
+        for (nb, bi) in mol.covalent_neighbors(c) {
+            let na = &mol.atoms[nb];
+            if na.z == 1 && na.isotope.is_none() {
+                explicit_protiums.push((nb, bi));
+            } else {
+                other_nbs.push((nb, bi));
+            }
+        }
+        let total_protiums = explicit_protiums.len() + (mol.implicit_hydrogens(c) as usize);
+        if total_protiums != 2 {
+            continue;
+        }
+        if let Some(&cached) = orbit_cache.get(&heavy_oid) {
+            equiv[c] = cached;
+            continue;
+        }
+
+        let is_eq = if other_nbs.len() == 1 {
+            // Terminal alkene `=CH2`.
+            let (x, bi_cx) = other_nbs[0];
+            let is_dbl = mol.bonds[bi_cx].kind == BondKind::Double
+                && !arom.aromatic_bonds.get(bi_cx).copied().unwrap_or(false)
+                && !kekule_var.get(bi_cx).copied().unwrap_or(false);
+            if !is_dbl {
+                true
+            } else {
+                let mut x_protiums = mol.implicit_hydrogens(x) as usize;
+                let mut x_other = Vec::new();
+                for (nb, bi_xn) in mol.covalent_neighbors(x) {
+                    if nb == c {
+                        continue;
+                    }
+                    let na = &mol.atoms[nb];
+                    if na.z == 1 && na.isotope.is_none() {
+                        x_protiums += 1;
+                    } else {
+                        x_other.push((nb, bi_xn));
+                    }
+                }
+                if x_other.is_empty() && x_protiums == 2 {
+                    true
+                } else if x_other.len() == 2 && x_protiums == 0 {
+                    if let (Some(gx), Some(gy1), Some(gy2)) =
+                        (m2g[x], m2g[x_other[0].0], m2g[x_other[1].0])
+                    {
+                        let mut pinned = heavy_graph.clone();
+                        pinned.node_labels[gc] =
+                            hash_mix_u64(pinned.node_labels[gc], 0x9e37_79b9_7f4a_7c15);
+                        pinned.node_labels[gx] =
+                            hash_mix_u64(pinned.node_labels[gx], 0xbf58_476d_1ce4_e5b9);
+                        let p_orb = compute_graph_symmetry_orbits(&pinned)?;
+                        let bw1 = mol.bonds[x_other[0].1].kind.order_u8();
+                        let bw2 = mol.bonds[x_other[1].1].kind.order_u8();
+                        bw1 == bw2 && p_orb.node_orbit(gy1) == p_orb.node_orbit(gy2)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        } else if other_nbs.len() == 2
+            && !mol.atoms[c].aromatic
+            && other_nbs
+                .iter()
+                .all(|&(_, bi)| mol.bonds[bi].kind.order_u8() == 1)
+        {
+            // Check first whether `n1` and `n2` are distinct when `c` is fixed while the component
+            // contains a constitutional chiral center (even without `@`/`@@`).
+            let constitutional_asym = if has_const_chiral {
+                if let (Some(gn1), Some(gn2)) = (m2g[other_nbs[0].0], m2g[other_nbs[1].0]) {
+                    let mut pinned = heavy_graph.clone();
+                    pinned.node_labels[gc] =
+                        hash_mix_u64(pinned.node_labels[gc], 0x9e37_79b9_7f4a_7c15);
+                    let p_orb = compute_graph_symmetry_orbits(&pinned)?;
+                    p_orb.node_orbit(gn1) != p_orb.node_orbit(gn2)
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+
+            if constitutional_asym {
+                false
+            } else {
+                // Tetrahedral `-CH2-`: Mislow-Raban isotopic probe (`h_a -> D` vs `h_b -> D`).
+                let mut mol_probe = mol.clone();
+                let (h_a, h_b) = if explicit_protiums.len() == 2 {
+                    (explicit_protiums[0].0, explicit_protiums[1].0)
+                } else if explicit_protiums.len() == 1 {
+                    let ha = explicit_protiums[0].0;
+                    let mut h_atom = super::graph::Atom::new("H");
+                    h_atom.explicit_hydrogens = Some(0);
+                    let hb = mol_probe.add_atom(h_atom);
+                    mol_probe.add_bond(c, hb, BondKind::Single);
+                    (ha, hb)
+                } else {
+                    let mut h1 = super::graph::Atom::new("H");
+                    h1.explicit_hydrogens = Some(0);
+                    let mut h2 = super::graph::Atom::new("H");
+                    h2.explicit_hydrogens = Some(0);
+                    let ha = mol_probe.add_atom(h1);
+                    let hb = mol_probe.add_atom(h2);
+                    mol_probe.add_bond(c, ha, BondKind::Single);
+                    mol_probe.add_bond(c, hb, BondKind::Single);
+                    (ha, hb)
+                };
+                mol_probe.atoms[c].explicit_hydrogens = Some(0);
+                mol_probe.atoms[c].z_coord = None;
+                mol_probe.atoms[h_a].explicit_hydrogens = Some(0);
+                mol_probe.atoms[h_b].explicit_hydrogens = Some(0);
+                for b in &mut mol_probe.bonds {
+                    if (b.a == c || b.b == c) && b.kind.is_stereo_display() {
+                        b.kind = BondKind::Single;
+                    }
+                }
+                mol_probe.atoms[c].parity = Some(TetrahedralParity {
+                    neighbors: [other_nbs[0].0, other_nbs[1].0, h_a, h_b],
+                    clockwise: true,
+                });
+
+                let mut mol_a = mol_probe.clone();
+                mol_a.atoms[h_a].isotope = Some(tag_iso);
+                let mut mol_b = mol_probe;
+                mol_b.atoms[h_b].isotope = Some(tag_iso);
+
+                let cip_a = perceive_cip(&mol_a);
+                let cip_b = perceive_cip(&mol_b);
+
+                let (g_a, _, _) = build_mol_symmetry_graph_raw(&mol_a, true, &cip_a, false, None)?;
+                let (g_bp, _, _) = build_mol_symmetry_graph_raw(&mol_b, true, &cip_b, false, None)?;
+                let (g_be, _, _) = build_mol_symmetry_graph_raw(&mol_b, true, &cip_b, true, None)?;
+                are_graphs_isomorphic(&g_a, &g_bp) || are_graphs_isomorphic(&g_a, &g_be)
+            }
+        } else {
+            true
+        };
+
+        equiv[c] = is_eq;
+        orbit_cache.insert(heavy_oid, is_eq);
+    }
+
+    Ok(equiv)
 }
 
 // ============================================================================
@@ -767,10 +1314,17 @@ impl Dsu {
 pub fn compute_graph_symmetry_orbits(
     graph: &WeightedSymmetryGraph,
 ) -> Result<GraphSymmetryOrbits, ChemError> {
+    compute_graph_symmetry_orbits_with_limit(graph, MAX_SYMMETRY_ATOMS)
+}
+
+fn compute_graph_symmetry_orbits_with_limit(
+    graph: &WeightedSymmetryGraph,
+    max_nodes: usize,
+) -> Result<GraphSymmetryOrbits, ChemError> {
     let n = graph.num_nodes;
-    if n > MAX_SYMMETRY_ATOMS {
+    if n > max_nodes {
         return Err(ChemError::new(format!(
-            "symmetry graph exceeds MAX_SYMMETRY_ATOMS ({MAX_SYMMETRY_ATOMS}): got {n}"
+            "symmetry graph exceeds max nodes ({max_nodes}): got {n}"
         )));
     }
     if graph.node_labels.len() != n {
@@ -1081,5 +1635,122 @@ mod tests {
         let doc = ChemDocument::from_molecule(m_ee);
         let sym_doc = build_chem_doc_symmetry_constraint_map(&doc).expect("doc sym");
         assert_eq!(sym_doc.shift_orbits, sym_ee.shift_orbits);
+    }
+
+    fn expand_all_explicit_hs(mol: &Molecule) -> Molecule {
+        let mut out = mol.clone();
+        for c in 0..mol.atoms.len() {
+            let nh = mol.implicit_hydrogens(c);
+            for _ in 0..nh {
+                let mut h = crate::octet_mol::Atom::new("H");
+                h.explicit_hydrogens = Some(0);
+                let hi = out.add_atom(h);
+                out.add_bond(c, hi, BondKind::Single);
+            }
+            if out.atoms[c].explicit_hydrogens.is_some() {
+                out.atoms[c].explicit_hydrogens = Some(0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_geminal_topicity_diastereotopic_chiral_vs_achiral_ch2() {
+        // 1. (S)-2-butanol: `CC[C@H](O)C` (atom 1 is CH2) -> diastereotopic!
+        let mol_but = parse_smiles("CC[C@H](O)C").expect("2-butanol");
+        let sym_but_h = build_symmetry_constraint_map(&mol_but).expect("heavy 2-butanol");
+        assert!(
+            !sym_but_h.has_equivalent_geminal_protons(1),
+            "(S)-2-butanol CH2 (atom 1) must be marked diastereotopic"
+        );
+        let mol_but_all = expand_all_explicit_hs(&mol_but);
+        let sym_but_all =
+            build_all_atom_symmetry_constraint_map(&mol_but_all).expect("all-atom 2-butanol");
+        let but_ch2_hs: Vec<usize> = mol_but_all
+            .covalent_neighbors(1)
+            .into_iter()
+            .filter_map(|(nb, _)| (mol_but_all.atoms[nb].z == 1).then_some(nb))
+            .collect();
+        assert_eq!(but_ch2_hs.len(), 2);
+        assert_ne!(
+            sym_but_all.shift_group_for_atom(but_ch2_hs[0]),
+            sym_but_all.shift_group_for_atom(but_ch2_hs[1]),
+            "(S)-2-butanol CH2 explicit protons must be in distinct shift orbits"
+        );
+        let h_chiral = mol_but_all
+            .covalent_neighbors(2)
+            .into_iter()
+            .find_map(|(nb, _)| (mol_but_all.atoms[nb].z == 1).then_some(nb))
+            .expect("C2 methine H");
+        assert_ne!(
+            sym_but_all.coupling_group_for_pair(but_ch2_hs[0], h_chiral),
+            sym_but_all.coupling_group_for_pair(but_ch2_hs[1], h_chiral),
+            "(S)-2-butanol CH2-CH couplings must be in distinct pair orbits"
+        );
+
+        // 2. (L)-Phenylalanine: `N[C@@H](Cc1ccccc1)C(=O)O` (atom 2 is beta-CH2) -> diastereotopic!
+        let mol_phe = parse_smiles("N[C@@H](Cc1ccccc1)C(=O)O").expect("L-Phe");
+        let sym_phe_h = build_symmetry_constraint_map(&mol_phe).expect("heavy L-Phe");
+        assert!(
+            !sym_phe_h.has_equivalent_geminal_protons(2),
+            "(L)-Phe beta-CH2 (atom 2) must be marked diastereotopic"
+        );
+        let mol_phe_all = expand_all_explicit_hs(&mol_phe);
+        let sym_phe_all =
+            build_all_atom_symmetry_constraint_map(&mol_phe_all).expect("all-atom L-Phe");
+        let phe_ch2_hs: Vec<usize> = mol_phe_all
+            .covalent_neighbors(2)
+            .into_iter()
+            .filter_map(|(nb, _)| (mol_phe_all.atoms[nb].z == 1).then_some(nb))
+            .collect();
+        assert_eq!(phe_ch2_hs.len(), 2);
+        let phe_alpha_h = mol_phe_all
+            .covalent_neighbors(1)
+            .into_iter()
+            .find_map(|(nb, _)| (mol_phe_all.atoms[nb].z == 1).then_some(nb))
+            .expect("alpha H");
+        assert_ne!(
+            sym_phe_all.shift_group_for_atom(phe_ch2_hs[0]),
+            sym_phe_all.shift_group_for_atom(phe_ch2_hs[1]),
+        );
+        assert_ne!(
+            sym_phe_all.coupling_group_for_pair(phe_ch2_hs[0], phe_alpha_h),
+            sym_phe_all.coupling_group_for_pair(phe_ch2_hs[1], phe_alpha_h),
+        );
+
+        // 3. Achiral ethanol (`CCO`, atom 1) & propane (`CCC`, atom 1): CH2 protons STAY TIED!
+        let mol_et = parse_smiles("CCO").expect("ethanol");
+        let sym_et = build_symmetry_constraint_map(&mol_et).expect("heavy ethanol");
+        assert!(sym_et.has_equivalent_geminal_protons(1));
+        let mol_et_all = expand_all_explicit_hs(&mol_et);
+        let sym_et_all = build_all_atom_symmetry_constraint_map(&mol_et_all).expect("all ethanol");
+        let et_ch2_hs: Vec<usize> = mol_et_all
+            .covalent_neighbors(1)
+            .into_iter()
+            .filter_map(|(nb, _)| (mol_et_all.atoms[nb].z == 1).then_some(nb))
+            .collect();
+        assert_eq!(et_ch2_hs.len(), 2);
+        assert_eq!(
+            sym_et_all.shift_group_for_atom(et_ch2_hs[0]),
+            sym_et_all.shift_group_for_atom(et_ch2_hs[1]),
+            "achiral ethanol CH2 protons must stay tied"
+        );
+
+        let mol_pr = parse_smiles("CCC").expect("propane");
+        let sym_pr = build_symmetry_constraint_map(&mol_pr).expect("heavy propane");
+        assert!(sym_pr.has_equivalent_geminal_protons(1));
+        let mol_pr_all = expand_all_explicit_hs(&mol_pr);
+        let sym_pr_all = build_all_atom_symmetry_constraint_map(&mol_pr_all).expect("all propane");
+        let pr_ch2_hs: Vec<usize> = mol_pr_all
+            .covalent_neighbors(1)
+            .into_iter()
+            .filter_map(|(nb, _)| (mol_pr_all.atoms[nb].z == 1).then_some(nb))
+            .collect();
+        assert_eq!(pr_ch2_hs.len(), 2);
+        assert_eq!(
+            sym_pr_all.shift_group_for_atom(pr_ch2_hs[0]),
+            sym_pr_all.shift_group_for_atom(pr_ch2_hs[1]),
+            "achiral propane CH2 protons must stay tied"
+        );
     }
 }

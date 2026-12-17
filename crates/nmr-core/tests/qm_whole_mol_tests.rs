@@ -1,11 +1,12 @@
 //! Integration & Benchmark Suite for `octet_mol::symmetry` and `qm_whole_mol` (`T30.9` / `T30.10`).
 //!
-//! # BMRB & Literature Fixtures
-//! - BMRB ID `bmse000778` (1,4-cyclohexadiene scaffold benchmark; note public BMRB `bmse000778`
-//!   records gamma-terpinene 1-isopropyl-4-methyl-1,4-cyclohexadiene in CDCl3, and this suite
-//!   benchmarks the parent 8-spin `AA'AA''BB'BB''` 1,4-cyclohexadiene homoallylic `3J`/`4J`/`5J`
-//!   ring Hamiltonian following Garbisch & Griffith, *J. Am. Chem. Soc.* **1968**, 90, 3590).
+//! # Literature & Synthetic Fixtures
+//! - Synthetic 1,4-cyclohexadiene `AA'AA''BB'BB''` homoallylic `3J`/`4J`/`5J` ring Hamiltonian
+//!   derived from Garbisch & Griffith (*J. Am. Chem. Soc.* **1968**, 90, 3590); synthetic only
+//!   (note public BMRB entry `bmse000778` contains gamma-terpinene, not unsubstituted 1,4-cyclohexadiene).
 //! - Weisfeiler & Leman (1968); McKay & Piperno (2014) (`nauty`/`Traces` automorphism orbits).
+//! - Mislow & Raban (*Top. Stereochem.* **1967**, 1, 1–38) enantiotopic vs diastereotopic topicity.
+//! - Pople, Schneider & Bernstein (1959) weak-coupling secular perturbation theory.
 //! - Fulmer et al. (*Organometallics* **2010**, 29, 2176) solvent/water/TMS shifts.
 
 use std::time::Instant;
@@ -16,13 +17,13 @@ use nmr_core::octet_mol::{
 };
 use nmr_core::qm_multiplet::{
     evaluate_qm_spectrum, fit_qm_multiplet, simulate_qm_transitions, QmCoupling, QmFitConfig,
-    QmLineshapeConfig, QmSpin, QmSpinSystem, MAX_QM_SPINS,
+    QmLineshapeConfig, QmSpin, QmSpinSystem, QmTransition, MAX_QM_SPINS,
 };
 use nmr_core::qm_whole_mol::{
     convolve_spectrum_with_fwhm, detect_nuisance_singlet_masks, fit_qm_continuation,
     fit_whole_molecule_1d, partition_spin_network, simulate_partitioned_spectrum,
-    ContinuationSchedule, NuisanceMaskConfig, SymmetryTiedFitConfig, WholeMolFitConfig,
-    WholeMolPartitionConfig,
+    simulate_partitioned_transitions, ContinuationSchedule, NuisanceHandlingMode,
+    NuisanceMaskConfig, SymmetryTiedFitConfig, WholeMolFitConfig, WholeMolPartitionConfig,
 };
 
 struct SplitMix64(u64);
@@ -379,14 +380,32 @@ fn test_nuisance_singlet_masking_cdcl3_h2o_and_adjacent_impurity() {
     let obs = spec;
 
     let active_shifts = [7.185, 7.145];
-    let mask = detect_nuisance_singlet_masks(
+    // Default config disables aggressive unmodeled-singlet masking while retaining known solvents.
+    assert!(!NuisanceMaskConfig::default().mask_unmodeled_singlets);
+    let default_mask = detect_nuisance_singlet_masks(
         &grid,
         &obs,
         &active_shifts,
         field,
         &NuisanceMaskConfig::default(),
     )
-    .expect("nuisance mask");
+    .expect("default nuisance mask");
+    assert!(
+        default_mask
+            .windows
+            .iter()
+            .all(|w| (w.center_ppm - 7.05).abs() >= 0.02),
+        "default config must NOT mask unmodeled singlet at 7.05: {:?}",
+        default_mask.windows
+    );
+
+    // Explicit opt-in for sharp unmodeled impurity masking.
+    let mask_cfg = NuisanceMaskConfig {
+        mask_unmodeled_singlets: true,
+        ..NuisanceMaskConfig::default()
+    };
+    let mask = detect_nuisance_singlet_masks(&grid, &obs, &active_shifts, field, &mask_cfg)
+        .expect("nuisance mask");
 
     assert!(
         mask.windows
@@ -440,6 +459,7 @@ fn test_nuisance_singlet_masking_cdcl3_h2o_and_adjacent_impurity() {
             extra_fwhm_stages_hz: vec![5.0, 1.5, 0.0],
             ..ContinuationSchedule::default()
         },
+        nuisance_mask: mask_cfg,
         apply_nuisance_mask: true,
         ..SymmetryTiedFitConfig::default()
     };
@@ -697,8 +717,41 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
         "expected 4..=6 clusters, got {}",
         true_part.clusters.len()
     );
-    let clean_target = simulate_partitioned_spectrum(&grid, &true_part, &true_ls, &true_part_cfg)
-        .expect("sim 20-spin");
+
+    // W3: Synthesize ground-truth 20-spin target strictly from exact 2^N diagonalization of
+    // each independent chemical sub-molecule (`4 + 4 + 3 + 5 + 4` spins) via
+    // `qm_multiplet::simulate_qm_transitions` (note C34 is a 5-spin ethyl CH2-CH3 unit solved
+    // with exact 2^5 QM, whereas `fit_whole_molecule_1d` partitions it into 6 clusters total)
+    // rather than calling `simulate_partitioned_spectrum` circularly.
+    let sub_components: [&[usize]; 5] = [
+        &[0, 1, 2, 3],         // C0: 4 spins
+        &[4, 5, 6, 7],         // C1: 4 spins
+        &[8, 9, 10],           // C2: 3 spins
+        &[11, 12, 13, 14, 15], // C34: 5 spins exact ethyl CH2-CH3
+        &[16, 17, 18, 19],     // C5: 4 spins
+    ];
+    let mut exact_20_transitions: Vec<QmTransition> = Vec::new();
+    for &comp_spins in &sub_components {
+        let mut g2l = std::collections::BTreeMap::new();
+        let mut sub_s = Vec::with_capacity(comp_spins.len());
+        for (li, &gi) in comp_spins.iter().enumerate() {
+            g2l.insert(gi, li);
+            sub_s.push(true_sys.spins[gi].clone());
+        }
+        let mut sub_c = Vec::new();
+        for c in &true_sys.couplings {
+            if let (Some(&la), Some(&lb)) = (g2l.get(&c.spin_i), g2l.get(&c.spin_j)) {
+                sub_c.push(QmCoupling::new(la, lb, c.j_hz));
+            }
+        }
+        let sub_sys = QmSpinSystem {
+            spins: sub_s,
+            couplings: sub_c,
+            field_mhz: field,
+        };
+        exact_20_transitions.extend(simulate_qm_transitions(&sub_sys, 1e-7).expect("exact sub"));
+    }
+    let clean_target = evaluate_qm_spectrum(&grid, &exact_20_transitions, field, &true_ls);
     let mut spec = add_snr_noise(&clean_target, 450.0, 2020);
 
     // Inject nuisance singlets: TMS (0.00), H2O (1.56), CH2Cl2 (5.30), CDCl3 (7.26), plus unmodeled impurity @ 3.15.
@@ -730,6 +783,7 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
     whole_cfg.partition.strong_coupling_threshold = 25.0;
     whole_cfg.fit.fit_fwhm = true;
     whole_cfg.nuisance_mask.solvent = Some("CDCl3".to_string());
+    whole_cfg.nuisance_mask.mask_unmodeled_singlets = true;
 
     let t0 = Instant::now();
     let report = fit_whole_molecule_1d(
@@ -746,10 +800,54 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
     )
     .expect("20-spin whole mol fit");
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let max_shift_err = report
+        .fitted_system
+        .spins
+        .iter()
+        .zip(true_sys.spins.iter())
+        .map(|(f, t)| (f.shift_ppm - t.shift_ppm).abs())
+        .fold(0.0_f64, f64::max);
+    // Check all observable inter-pair/asymmetric couplings (< 0.1 Hz), AA'BB' K=J_AA'+J_BB' and
+    // |M|=|J_AA'-J_BB'| invariants (< 0.1 Hz; note symmetric AA'BB' is invariant to swapping J_AA' <-> J_BB'),
+    // and near-unobservable O((L/K)^2) geminal couplings inside symmetric CH2-CH2 (indices 21, 22).
+    let mut max_obs_j_err = 0.0_f64;
+    let mut max_gem_j_err = 0.0_f64;
+    for (ci, (f, t)) in report
+        .fitted_system
+        .couplings
+        .iter()
+        .zip(true_sys.couplings.iter())
+        .enumerate()
+    {
+        let err = (f.j_hz - t.j_hz).abs();
+        if matches!(ci, 0 | 1 | 6 | 7) {
+            // AA'BB' magnetic self-couplings (J_AA', J_BB') tested via K and |M| below.
+            continue;
+        } else if matches!(ci, 21 | 22) {
+            max_gem_j_err = max_gem_j_err.max(err);
+        } else {
+            max_obs_j_err = max_obs_j_err.max(err);
+        }
+    }
+    let fitted_c = &report.fitted_system.couplings;
+    let true_c = &true_sys.couplings;
+    for &(ia, ib) in &[(0usize, 1usize), (6usize, 7usize)] {
+        let k_fit = fitted_c[ia].j_hz + fitted_c[ib].j_hz;
+        let k_true = true_c[ia].j_hz + true_c[ib].j_hz;
+        let m_fit = (fitted_c[ia].j_hz - fitted_c[ib].j_hz).abs();
+        let m_true = (true_c[ia].j_hz - true_c[ib].j_hz).abs();
+        max_obs_j_err = max_obs_j_err
+            .max((k_fit - k_true).abs())
+            .max((m_fit - m_true).abs());
+    }
+
     println!(
-        "[bench] 20-spin whole-molecule fit ({} clusters): masked R^2={:.6}, runtime={:.2} ms",
+        "[bench] 20-spin whole-molecule fit ({} clusters): masked R^2={:.6}, max_d_err={:.6} ppm, max_obs_j_err={:.4} Hz, runtime={:.2} ms",
         report.partition.clusters.len(),
         report.global_masked_r_squared,
+        max_shift_err,
+        max_obs_j_err,
         elapsed_ms
     );
 
@@ -764,6 +862,23 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
         report.global_masked_r_squared,
         report.stage_masked_r_squared
     );
+    assert!(
+        max_shift_err < 0.002,
+        "20-spin max shift err={max_shift_err:.6} ppm >= 0.002"
+    );
+    assert!(
+        max_obs_j_err < 0.1,
+        "20-spin max observable J / AA'BB' invariant err={max_obs_j_err:.4} Hz >= 0.1"
+    );
+    assert!(
+        max_gem_j_err < 0.6,
+        "20-spin CH2-CH2 geminal J err={max_gem_j_err:.4} Hz >= 0.6"
+    );
+    assert!(
+        report.applied_masks.len() >= 5,
+        "expected >= 5 applied nuisance masks recorded in WholeMolFitReport, got {:?}",
+        report.applied_masks
+    );
     for (idx, cr) in report.cluster_reports.iter().enumerate() {
         assert!(
             cr.local_masked_r_squared >= 0.985,
@@ -775,12 +890,13 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
 }
 
 // ============================================================================
-// Test 6: BMRB bmse000778 (1,4-Cyclohexadiene AA'AA''BB'BB'' 3J/4J/5J Fit)
+// Test 6: Synthetic 1,4-Cyclohexadiene AA'AA''BB'BB'' 3J/4J/5J Ring Fit
 // ============================================================================
 
 #[test]
-fn test_bmrb_bmse000778_14_cyclohexadiene_homoallylic_5j_fit() {
-    // BMRB ID: bmse000778 (1,4-cyclohexadiene scaffold benchmark; Garbisch & Griffith 1968).
+fn test_synthetic_14_cyclohexadiene_homoallylic_5j_fit() {
+    // Synthetic 1,4-cyclohexadiene benchmark (Garbisch & Griffith 1968 parameters; zero BMRB
+    // claim — note BMRB entry `bmse000778` contains gamma-terpinene, not 1,4-cyclohexadiene).
     // 8-spin AA'AA''BB'BB'' ring:
     // Vinyl CH: H1(0), H2(1), H4(2), H5(3) @ 5.710 ppm
     // Allylic CH2: H3a(4), H3b(5) on C3 and H6a(6), H6b(7) on C6 @ 2.680 ppm
@@ -875,9 +991,7 @@ fn test_bmrb_bmse000778_14_cyclohexadiene_homoallylic_5j_fit() {
         field_mhz: field,
     };
 
-    // Because 1,4-cyclohexadiene is an 8-spin AA'AA''BB'BB'' ring (<= MAX_QM_SPINS=10)
-    // with identical shifts across strongly coupled pairs (3J_vv=10.30, 5J_aa=8.05), fit the
-    // full symmetry-tied 8-spin ring Hamiltonian with continuation (`fit_qm_continuation`).
+    // Fit full symmetry-tied 8-spin ring Hamiltonian with continuation (`fit_qm_continuation`).
     let cfg = SymmetryTiedFitConfig {
         fit: QmFitConfig {
             fit_fwhm: true,
@@ -906,15 +1020,16 @@ fn test_bmrb_bmse000778_14_cyclohexadiene_homoallylic_5j_fit() {
         Some(&spin_to_atom),
         &cfg,
     )
-    .expect("bmse000778 fit");
+    .expect("synthetic 1,4-chd fit");
 
     assert!(
         rep.masked_r_squared >= 0.995,
-        "bmse000778 R^2={:.6} < 0.995 (stages={:?})",
+        "synthetic 1,4-chd R^2={:.6} < 0.995 (stages={:?})",
         rep.masked_r_squared,
         rep.stage_masked_r_squared
     );
-    // Verify symmetry tying kept all 4 vinyls identical and all 4 allylics identical.
+    // Verify symmetry tying kept all 4 vinyls identical and all 4 allylics identical, and
+    // verify recovered chemical shifts + ALL 3J/4J/5J couplings against ground truth.
     let fit_sys = &rep.fit_result.fitted_system;
     let v0 = fit_sys.spins[0].shift_ppm;
     for si in 1..4 {
@@ -924,17 +1039,43 @@ fn test_bmrb_bmse000778_14_cyclohexadiene_homoallylic_5j_fit() {
     for si in 5..8 {
         assert!((fit_sys.spins[si].shift_ppm - a0).abs() < 1e-12);
     }
-    // Check 5J homoallylic coupling recovery (< 0.05 Hz)!
-    let fitted_5j = fit_sys
-        .couplings
-        .iter()
-        .find(|c| c.spin_i == 4 && c.spin_j == 6)
-        .expect("5J edge")
-        .j_hz;
-    let err_5j = (fitted_5j.abs() - j5_aa.abs()).abs();
+    assert!(
+        (v0 - delta_vinyl).abs() < 0.001,
+        "vinyl shift {v0:.5} vs {delta_vinyl:.5}"
+    );
+    assert!(
+        (a0 - delta_allyl).abs() < 0.001,
+        "allyl shift {a0:.5} vs {delta_allyl:.5}"
+    );
+
+    let find_j = |a: usize, b: usize| {
+        fit_sys
+            .couplings
+            .iter()
+            .find(|c| (c.spin_i == a && c.spin_j == b) || (c.spin_i == b && c.spin_j == a))
+            .expect("coupling")
+            .j_hz
+    };
+    let fitted_3jvv = find_j(0, 1);
+    let fitted_3jva = find_j(1, 4);
+    let fitted_4jva = find_j(0, 4);
+    let fitted_5jaa = find_j(4, 6);
+    assert!(
+        (fitted_3jvv - j3_vv).abs() < 0.05,
+        "3Jvv={fitted_3jvv:.4} vs {j3_vv:.4}"
+    );
+    assert!(
+        (fitted_3jva - j3_va).abs() < 0.05,
+        "3Jva={fitted_3jva:.4} vs {j3_va:.4}"
+    );
+    assert!(
+        (fitted_4jva - j4_va).abs() < 0.05,
+        "4Jva={fitted_4jva:.4} vs {j4_va:.4}"
+    );
+    let err_5j = (fitted_5jaa - j5_aa).abs();
     assert!(
         err_5j < 0.05,
-        "bmse000778 5J={fitted_5j:.4} Hz vs {j5_aa:.4} Hz (err={err_5j:.4} >= 0.05 Hz)"
+        "synthetic 1,4-chd 5J={fitted_5jaa:.4} Hz vs {j5_aa:.4} Hz (err={err_5j:.4} >= 0.05 Hz)"
     );
 }
 
@@ -1025,4 +1166,890 @@ fn test_detect_nuisance_singlet_masks_covers_all_canonical_solvents() {
             "missing canonical solvent {name} at {ppm} ppm"
         );
     }
+}
+
+// ============================================================================
+// Test 9 (W1): Diastereotopic CH2 Topicity & Chiral ABX Parameter Recovery
+// ============================================================================
+
+fn expand_mol_explicit_hs(mol: &nmr_core::octet_mol::Molecule) -> nmr_core::octet_mol::Molecule {
+    let mut out = mol.clone();
+    for c in 0..mol.atoms.len() {
+        let nh = mol.implicit_hydrogens(c);
+        for _ in 0..nh {
+            let mut h = Atom::new("H");
+            h.explicit_hydrogens = Some(0);
+            let hi = out.add_atom(h);
+            out.add_bond(c, hi, BondKind::Single);
+        }
+        if out.atoms[c].explicit_hydrogens.is_some() {
+            out.atoms[c].explicit_hydrogens = Some(0);
+        }
+    }
+    out
+}
+
+#[test]
+fn test_diastereotopic_ch2_orbit_splitting_and_abx_fit() {
+    // 1. (S)-2-butanol (`CC[C@H](O)C`): C1(atom 1) is diastereotopic CH2.
+    let butanol = parse_smiles("CC[C@H](O)C").expect("2-butanol");
+    let but_all = expand_mol_explicit_hs(&butanol);
+    let sym_but_all = build_all_atom_symmetry_constraint_map(&but_all).expect("all-atom 2-butanol");
+    let but_ch2_hs: Vec<usize> = but_all
+        .covalent_neighbors(1)
+        .into_iter()
+        .filter_map(|(nb, _)| (but_all.atoms[nb].z == 1).then_some(nb))
+        .collect();
+    let but_c2_h = but_all
+        .covalent_neighbors(2)
+        .into_iter()
+        .find_map(|(nb, _)| (but_all.atoms[nb].z == 1).then_some(nb))
+        .expect("methine H");
+    assert_eq!(but_ch2_hs.len(), 2);
+    assert_ne!(
+        sym_but_all.shift_group_for_atom(but_ch2_hs[0]),
+        sym_but_all.shift_group_for_atom(but_ch2_hs[1]),
+        "(S)-2-butanol CH2 protons must be in distinct shift orbits"
+    );
+    assert_ne!(
+        sym_but_all.coupling_group_for_pair(but_ch2_hs[0], but_c2_h),
+        sym_but_all.coupling_group_for_pair(but_ch2_hs[1], but_c2_h),
+        "(S)-2-butanol CH2-CH couplings must be in distinct pair orbits"
+    );
+
+    // 2. (L)-Phenylalanine (`N[C@@H](Cc1ccccc1)C(=O)O`): atom 2 is beta-CH2, atom 1 is alpha-CH.
+    let l_phe = parse_smiles("N[C@@H](Cc1ccccc1)C(=O)O").expect("L-Phe");
+    let sym_phe_heavy = build_symmetry_constraint_map(&l_phe).expect("heavy L-Phe");
+    assert!(
+        !sym_phe_heavy.has_equivalent_geminal_protons(2),
+        "(L)-Phe beta-CH2 must be flagged diastereotopic in heavy-atom map"
+    );
+    let phe_all = expand_mol_explicit_hs(&l_phe);
+    let sym_phe_all = build_all_atom_symmetry_constraint_map(&phe_all).expect("all-atom L-Phe");
+    let phe_ch2_hs: Vec<usize> = phe_all
+        .covalent_neighbors(2)
+        .into_iter()
+        .filter_map(|(nb, _)| (phe_all.atoms[nb].z == 1).then_some(nb))
+        .collect();
+    let phe_alpha_h = phe_all
+        .covalent_neighbors(1)
+        .into_iter()
+        .find_map(|(nb, _)| (phe_all.atoms[nb].z == 1).then_some(nb))
+        .expect("alpha H");
+    assert_ne!(
+        sym_phe_all.shift_group_for_atom(phe_ch2_hs[0]),
+        sym_phe_all.shift_group_for_atom(phe_ch2_hs[1])
+    );
+    assert_ne!(
+        sym_phe_all.coupling_group_for_pair(phe_ch2_hs[0], phe_alpha_h),
+        sym_phe_all.coupling_group_for_pair(phe_ch2_hs[1], phe_alpha_h)
+    );
+
+    // 3. Achiral ethanol (`CCO`) & propane (`CCC`) CH2 protons remain tied!
+    for &(smiles, ch2_c, adj_c) in &[("CCO", 1usize, 0usize), ("CCC", 1usize, 0usize)] {
+        let m = parse_smiles(smiles).expect("smiles");
+        let sh = build_symmetry_constraint_map(&m).expect("heavy sym");
+        assert!(
+            sh.has_equivalent_geminal_protons(ch2_c),
+            "{smiles} CH2 must stay equivalent"
+        );
+        let ma = expand_mol_explicit_hs(&m);
+        let sa = build_all_atom_symmetry_constraint_map(&ma).expect("all sym");
+        let hs: Vec<usize> = ma
+            .covalent_neighbors(ch2_c)
+            .into_iter()
+            .filter_map(|(nb, _)| (ma.atoms[nb].z == 1).then_some(nb))
+            .collect();
+        let adj_h = ma
+            .covalent_neighbors(adj_c)
+            .into_iter()
+            .find_map(|(nb, _)| (ma.atoms[nb].z == 1).then_some(nb))
+            .expect("adj H");
+        assert_eq!(
+            sa.shift_group_for_atom(hs[0]),
+            sa.shift_group_for_atom(hs[1])
+        );
+        assert_eq!(
+            sa.coupling_group_for_pair(hs[0], adj_h),
+            sa.coupling_group_for_pair(hs[1], adj_h)
+        );
+    }
+
+    // 4. Synthetic chiral ABX fitted WITH (L)-Phe heavy-atom SymmetryConstraintMap recovers
+    //    distinct delta_A != delta_B and J_AX != J_BX within 0.05 Hz!
+    let field = 500.0;
+    let true_abx = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("Hb_proR", 3.160),
+            QmSpin::new("Hb_proS", 2.940),
+            QmSpin::new("Ha_x", 4.210),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, -14.20),
+            QmCoupling::new(0, 2, 5.10),
+            QmCoupling::new(1, 2, 8.60),
+        ],
+        field_mhz: field,
+    };
+    let true_ls = QmLineshapeConfig {
+        fwhm_hz: 1.0,
+        gaussian_fraction: 0.0,
+        scale: 1.5,
+        baseline_offset: 0.01,
+        baseline_slope: 0.0,
+    };
+    let grid = make_grid(2.70, 4.45, 3501);
+    let tr = simulate_qm_transitions(&true_abx, 1e-7).expect("abx tr");
+    let obs = add_snr_noise(
+        &evaluate_qm_spectrum(&grid, &tr, field, &true_ls),
+        450.0,
+        909,
+    );
+
+    let init_abx = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("Hb_proR", 3.200),
+            QmSpin::new("Hb_proS", 2.900),
+            QmSpin::new("Ha_x", 4.260),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, -13.00),
+            QmCoupling::new(0, 2, 6.20),
+            QmCoupling::new(1, 2, 7.20),
+        ],
+        field_mhz: field,
+    };
+    let spin_to_phe_heavy = [2usize, 2, 1];
+    let cfg = SymmetryTiedFitConfig {
+        fit: QmFitConfig {
+            fit_fwhm: true,
+            assess_sign_identifiability: false,
+            ..QmFitConfig::default()
+        },
+        continuation: ContinuationSchedule {
+            extra_fwhm_stages_hz: vec![5.0, 1.5, 0.0],
+            ..ContinuationSchedule::default()
+        },
+        apply_nuisance_mask: false,
+        ..SymmetryTiedFitConfig::default()
+    };
+    let rep = fit_qm_continuation(
+        &grid,
+        &obs,
+        &init_abx,
+        &QmLineshapeConfig {
+            fwhm_hz: 1.2,
+            ..QmLineshapeConfig::default()
+        },
+        Some(&sym_phe_heavy),
+        Some(&spin_to_phe_heavy),
+        &cfg,
+    )
+    .expect("abx fit with L-Phe symmetry");
+    assert!(rep.masked_r_squared >= 0.995);
+    let fit = &rep.fit_result.fitted_system;
+    for si in 0..3 {
+        let serr = (fit.spins[si].shift_ppm - true_abx.spins[si].shift_ppm).abs();
+        assert!(serr < 0.0005, "ABX spin {si} shift err={serr:.6}");
+    }
+    for ci in 0..3 {
+        let jerr = (fit.couplings[ci].j_hz - true_abx.couplings[ci].j_hz).abs();
+        assert!(
+            jerr < 0.05,
+            "ABX coupling {ci} fitted {:.4} vs {:.4} (err={jerr:.4} >= 0.05)",
+            fit.couplings[ci].j_hz,
+            true_abx.couplings[ci].j_hz
+        );
+    }
+}
+
+// ============================================================================
+// Test 10 (W3): Independent Exact M_z-Block 11-Spin Diagonalization Test
+// ============================================================================
+
+fn symmetric_tridiagonal_householder_ql(mut mat: Vec<f64>, n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut d = vec![0.0_f64; n];
+    let mut e = vec![0.0_f64; n];
+    if n == 0 {
+        return (d, mat);
+    }
+    if n == 1 {
+        d[0] = mat[0];
+        mat[0] = 1.0;
+        return (d, mat);
+    }
+
+    for i in (1..n).rev() {
+        let l = i - 1;
+        let mut h = 0.0_f64;
+        let mut scale = 0.0_f64;
+        if l > 0 {
+            for k in 0..=l {
+                scale += mat[i * n + k].abs();
+            }
+            if scale == 0.0 {
+                e[i] = mat[i * n + l];
+            } else {
+                let inv_s = 1.0 / scale;
+                for k in 0..=l {
+                    mat[i * n + k] *= inv_s;
+                    h += mat[i * n + k] * mat[i * n + k];
+                }
+                let f = mat[i * n + l];
+                let g = if f >= 0.0 { -h.sqrt() } else { h.sqrt() };
+                e[i] = scale * g;
+                h -= f * g;
+                mat[i * n + l] = f - g;
+                let mut f_acc = 0.0_f64;
+                for j in 0..=l {
+                    mat[j * n + i] = mat[i * n + j] / h;
+                    let mut g_acc = 0.0_f64;
+                    for k in 0..=j {
+                        g_acc += mat[j * n + k] * mat[i * n + k];
+                    }
+                    for k in (j + 1)..=l {
+                        g_acc += mat[k * n + j] * mat[i * n + k];
+                    }
+                    e[j] = g_acc / h;
+                    f_acc += e[j] * mat[i * n + j];
+                }
+                let hh = f_acc / (h + h);
+                for j in 0..=l {
+                    let f_j = mat[i * n + j];
+                    let g_j = e[j] - hh * f_j;
+                    e[j] = g_j;
+                    for k in 0..=j {
+                        mat[j * n + k] -= f_j * e[k] + g_j * mat[i * n + k];
+                    }
+                }
+            }
+        } else {
+            e[i] = mat[i * n + l];
+        }
+        d[i] = h;
+    }
+    d[0] = 0.0;
+    e[0] = 0.0;
+    for i in 0..n {
+        if d[i] != 0.0 {
+            for j in 0..i {
+                let mut g = 0.0_f64;
+                for k in 0..i {
+                    g += mat[i * n + k] * mat[k * n + j];
+                }
+                for k in 0..i {
+                    mat[k * n + j] -= g * mat[k * n + i];
+                }
+            }
+        }
+        d[i] = mat[i * n + i];
+        mat[i * n + i] = 1.0;
+        for j in 0..i {
+            mat[j * n + i] = 0.0;
+            mat[i * n + j] = 0.0;
+        }
+    }
+
+    // Shift e[0..n-1] left for QL (`tqli` convention).
+    for i in 1..n {
+        e[i - 1] = e[i];
+    }
+    e[n - 1] = 0.0;
+
+    for l in 0..n {
+        for _iter in 0..80 {
+            let mut m = l;
+            while m + 1 < n {
+                let dd = d[m].abs() + d[m + 1].abs();
+                if e[m].abs() <= 1e-13 * dd + 1e-30 {
+                    break;
+                }
+                m += 1;
+            }
+            if m == l {
+                break;
+            }
+            let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
+            let r = g.hypot(1.0);
+            g = d[m] - d[l] + e[l] / (g + if g >= 0.0 { r } else { -r });
+            let mut s = 1.0_f64;
+            let mut c = 1.0_f64;
+            let mut p = 0.0_f64;
+            for i in (l..m).rev() {
+                let f = s * e[i];
+                let b = c * e[i];
+                let r_i = f.hypot(g);
+                e[i + 1] = r_i;
+                if r_i == 0.0 {
+                    d[i + 1] -= p;
+                    e[m] = 0.0;
+                    break;
+                }
+                s = f / r_i;
+                c = g / r_i;
+                g = d[i + 1] - p;
+                let r2 = (d[i] - g) * s + 2.0 * c * b;
+                p = s * r2;
+                d[i + 1] = g + p;
+                g = c * r2 - b;
+                for k in 0..n {
+                    let f_k = mat[k * n + i + 1];
+                    mat[k * n + i + 1] = s * mat[k * n + i] + c * f_k;
+                    mat[k * n + i] = c * mat[k * n + i] - s * f_k;
+                }
+            }
+            if !(e[l] == 0.0 && l != m) {
+                d[l] -= p;
+                e[l] = g;
+                e[m] = 0.0;
+            }
+        }
+    }
+    (d, mat)
+}
+
+fn simulate_exact_mz_block_transitions(
+    system: &QmSpinSystem,
+    min_rel_intensity: f64,
+) -> Vec<QmTransition> {
+    let n = system.spins.len();
+    assert!((1..=14).contains(&n));
+    let mut blocks: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    for s in 0..(1usize << n) {
+        blocks[s.count_ones() as usize].push(s);
+    }
+
+    let freqs_hz: Vec<f64> = system
+        .spins
+        .iter()
+        .map(|sp| sp.shift_ppm * system.field_mhz)
+        .collect();
+    let norm = 1.0 / 2.0_f64.powi((n - 1) as i32);
+
+    let mut evals: Vec<Vec<f64>> = Vec::with_capacity(n + 1);
+    let mut evecs: Vec<Vec<f64>> = Vec::with_capacity(n + 1);
+    for blk in &blocks {
+        let dim = blk.len();
+        let mut h = vec![0.0_f64; dim * dim];
+        for (a, &s) in blk.iter().enumerate() {
+            let mut diag = 0.0_f64;
+            for (i, &f_i) in freqs_hz.iter().enumerate() {
+                let m_i = if ((s >> i) & 1) == 1 { 0.5 } else { -0.5 };
+                diag += m_i * f_i;
+            }
+            for c in &system.couplings {
+                let b_i = ((s >> c.spin_i) & 1) == 1;
+                let b_j = ((s >> c.spin_j) & 1) == 1;
+                let m_i = if b_i { 0.5 } else { -0.5 };
+                let m_j = if b_j { 0.5 } else { -0.5 };
+                diag += c.j_hz * m_i * m_j;
+                if b_i != b_j {
+                    let s2 = s ^ ((1usize << c.spin_i) | (1usize << c.spin_j));
+                    if let Ok(b) = blk.binary_search(&s2) {
+                        h[a * dim + b] += 0.5 * c.j_hz;
+                    }
+                }
+            }
+            h[a * dim + a] += diag;
+        }
+        let (d, z) = symmetric_tridiagonal_householder_ql(h, dim);
+        evals.push(d);
+        evecs.push(z);
+    }
+
+    let mut trs = Vec::new();
+    for k in 0..n {
+        let b0 = &blocks[k];
+        let b1 = &blocks[k + 1];
+        let d0 = b0.len();
+        let d1 = b1.len();
+        let mut raised = vec![0.0_f64; d1 * d0];
+        for (row0, &s0) in b0.iter().enumerate() {
+            for (i, sp) in system.spins.iter().enumerate() {
+                if !sp.active || ((s0 >> i) & 1) != 0 {
+                    continue;
+                }
+                let s1 = s0 | (1usize << i);
+                if let Ok(row1) = b1.binary_search(&s1) {
+                    for eig0 in 0..d0 {
+                        raised[row1 * d0 + eig0] += evecs[k][row0 * d0 + eig0];
+                    }
+                }
+            }
+        }
+        for eig1 in 0..d1 {
+            for eig0 in 0..d0 {
+                let mut amp = 0.0_f64;
+                for row1 in 0..d1 {
+                    amp += evecs[k + 1][row1 * d1 + eig1] * raised[row1 * d0 + eig0];
+                }
+                let intensity = amp * amp * norm;
+                if intensity >= min_rel_intensity {
+                    let freq_hz = evals[k + 1][eig1] - evals[k][eig0];
+                    trs.push(QmTransition {
+                        freq_hz,
+                        shift_ppm: freq_hz / system.field_mhz,
+                        intensity,
+                        lower_block: k,
+                        upper_block: k + 1,
+                    });
+                }
+            }
+        }
+    }
+    trs
+}
+
+#[test]
+fn test_independent_exact_mz_block_11_spin_recovery() {
+    // First cross-check our independent M_z-block diagonalizer against `simulate_qm_transitions` on 6 spins.
+    let field = 500.0;
+    let check_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("S0", 4.12),
+            QmSpin::new("S1", 4.05),
+            QmSpin::new("S2", 3.92),
+            QmSpin::new("S3", 2.35),
+            QmSpin::new("S4", 2.28),
+            QmSpin::new("S5", 1.15),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, -13.5),
+            QmCoupling::new(0, 2, 7.2),
+            QmCoupling::new(1, 2, 4.6),
+            QmCoupling::new(2, 3, 6.4),
+            QmCoupling::new(3, 4, -14.8),
+            QmCoupling::new(3, 5, 7.1),
+            QmCoupling::new(4, 5, 7.1),
+        ],
+        field_mhz: field,
+    };
+    let ref_ls = QmLineshapeConfig::default();
+    let ref_grid = make_grid(0.9, 4.4, 1751);
+    let mz_tr = simulate_exact_mz_block_transitions(&check_sys, 1e-7);
+    let ref_tr = simulate_qm_transitions(&check_sys, 1e-7).expect("6-spin ref");
+    let mz_spec = evaluate_qm_spectrum(&ref_grid, &mz_tr, field, &ref_ls);
+    let ref_spec = evaluate_qm_spectrum(&ref_grid, &ref_tr, field, &ref_ls);
+    let mz_parity = r_squared(&ref_spec, &mz_spec);
+    assert!(
+        mz_parity >= 0.9999999,
+        "6-spin M_z-block parity={mz_parity}"
+    );
+
+    // Now construct an 11-spin connected molecule (> MAX_QM_SPINS=10) with 3 strongly-coupled blocks:
+    // Cluster 0 (4 spins: 6.34, 6.26, 6.17, 6.08) <-> Cluster 1 (4 spins: 4.18, 4.10, 4.01, 3.92)
+    // <-> Cluster 2 (3 spins: 2.28, 2.19, 2.09), linked end-to-end by weak J=6.6 & J=5.8 Hz.
+    let true_11 = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H1", 6.340),
+            QmSpin::new("H2", 6.260),
+            QmSpin::new("H3", 6.170),
+            QmSpin::new("H4", 6.080),
+            QmSpin::new("H5", 4.180),
+            QmSpin::new("H6", 4.100),
+            QmSpin::new("H7", 4.010),
+            QmSpin::new("H8", 3.920),
+            QmSpin::new("H9", 2.280),
+            QmSpin::new("H10", 2.190),
+            QmSpin::new("H11", 2.090),
+        ],
+        couplings: vec![
+            // Block 0 (4 spins)
+            QmCoupling::new(0, 1, 9.20),
+            QmCoupling::new(1, 2, -13.40),
+            QmCoupling::new(2, 3, 6.80),
+            QmCoupling::new(0, 3, 2.80),
+            // Inter-cluster 0 <-> 1
+            QmCoupling::new(3, 4, 6.60),
+            // Block 1 (4 spins)
+            QmCoupling::new(4, 5, -14.60),
+            QmCoupling::new(5, 6, 7.80),
+            QmCoupling::new(6, 7, 6.20),
+            QmCoupling::new(4, 7, 2.10),
+            // Inter-cluster 1 <-> 2
+            QmCoupling::new(7, 8, 5.80),
+            // Block 2 (3 spins)
+            QmCoupling::new(8, 9, -12.90),
+            QmCoupling::new(8, 10, 7.40),
+            QmCoupling::new(9, 10, 6.40),
+        ],
+        field_mhz: field,
+    };
+    assert!(
+        simulate_qm_transitions(&true_11, 1e-6).is_err(),
+        "11 > MAX_QM_SPINS=10"
+    );
+
+    let true_ls = QmLineshapeConfig {
+        fwhm_hz: 1.1,
+        gaussian_fraction: 0.0,
+        scale: 1.4,
+        baseline_offset: 0.01,
+        baseline_slope: 0.0,
+    };
+    let grid = make_grid(1.70, 6.70, 5001);
+    let exact_11_tr = simulate_exact_mz_block_transitions(&true_11, 1e-7);
+    let clean_11 = evaluate_qm_spectrum(&grid, &exact_11_tr, field, &true_ls);
+    let obs_11 = add_snr_noise(&clean_11, 500.0, 1111);
+
+    let mut init_11 = true_11.clone();
+    // Perturb shifts within half the intra-cluster spacing (0.04..0.05 ppm = 20..25 Hz) while
+    // shifting whole blocks cleanly, keeping intra-cluster connectivity & spin order unambiguous.
+    let d_blk = [
+        0.042, 0.038, 0.045, 0.040, // Block 0 (+~0.042 ppm)
+        -0.040, -0.045, -0.038, -0.042, // Block 1 (-~0.042 ppm)
+        0.042, 0.038, 0.045, // Block 2 (+~0.042 ppm)
+    ];
+    for (sp, &d) in init_11.spins.iter_mut().zip(d_blk.iter()) {
+        sp.shift_ppm += d;
+    }
+    for (ci, c) in init_11.couplings.iter_mut().enumerate() {
+        c.j_hz += if ci % 2 == 0 { 0.8 } else { -0.8 };
+    }
+
+    let mut cfg = WholeMolFitConfig::default();
+    cfg.partition.strong_coupling_threshold = 20.0;
+    cfg.fit.fit_fwhm = true;
+    cfg.apply_nuisance_mask = false;
+
+    let rep = fit_whole_molecule_1d(
+        &grid,
+        &obs_11,
+        &init_11,
+        &QmLineshapeConfig {
+            fwhm_hz: 1.3,
+            ..QmLineshapeConfig::default()
+        },
+        None,
+        None,
+        &cfg,
+    )
+    .expect("11-spin fit");
+
+    let max_shift_err = rep
+        .fitted_system
+        .spins
+        .iter()
+        .zip(true_11.spins.iter())
+        .map(|(f, t)| (f.shift_ppm - t.shift_ppm).abs())
+        .fold(0.0_f64, f64::max);
+    let max_j_err = rep
+        .fitted_system
+        .couplings
+        .iter()
+        .zip(true_11.couplings.iter())
+        .map(|(f, t)| (f.j_hz - t.j_hz).abs())
+        .fold(0.0_f64, f64::max);
+    println!(
+        "[w3] 11-spin independent exact M_z-block recovery ({} clusters): R^2={:.6}, max_d_err={:.6} ppm, max_j_err={:.4} Hz",
+        rep.partition.clusters.len(),
+        rep.global_masked_r_squared,
+        max_shift_err,
+        max_j_err
+    );
+    assert_eq!(rep.partition.clusters.len(), 3);
+    assert!(rep.global_masked_r_squared >= 0.995);
+    assert!(max_shift_err <= 0.002, "max_shift_err={max_shift_err:.6}");
+    assert!(max_j_err <= 0.1, "max_j_err={max_j_err:.4}");
+}
+
+// ============================================================================
+// Test 11 (W4): Weak-Coupling Partition Parity Regime Sweep (|Δν / J| 3..30)
+// ============================================================================
+
+#[test]
+fn test_partition_parity_regime_sweep_delta_nu_over_j() {
+    let field = 400.0;
+    let j_hz = 10.0;
+    let ls = QmLineshapeConfig {
+        fwhm_hz: 1.2,
+        gaussian_fraction: 0.0,
+        scale: 1.0,
+        baseline_offset: 0.0,
+        baseline_slope: 0.0,
+    };
+    let grid = make_grid(2.7, 4.1, 2801);
+    let ratios = [3.0, 5.0, 8.0, 12.0, 15.0, 20.0, 25.0, 30.0];
+    let mut prev_pos_err = f64::INFINITY;
+    let mut prev_int_err = f64::INFINITY;
+
+    for &r in &ratios {
+        let dnu_hz = r * j_hz;
+        let sys = QmSpinSystem {
+            spins: vec![
+                QmSpin::new("HA", 3.000 + dnu_hz / field),
+                QmSpin::new("HB", 3.000),
+            ],
+            couplings: vec![QmCoupling::new(0, 1, j_hz)],
+            field_mhz: field,
+        };
+        let exact_tr = simulate_qm_transitions(&sys, 1e-8).expect("exact 2-spin");
+        let exact_spec = evaluate_qm_spectrum(&grid, &exact_tr, field, &ls);
+
+        // Force secular split at `r` to measure exact secular error across every regime.
+        let forced_cfg = WholeMolPartitionConfig {
+            strong_coupling_threshold: (r - 0.5).max(0.5),
+            max_cluster_spins: MAX_QM_SPINS,
+            ..WholeMolPartitionConfig::default()
+        };
+        let forced_part = partition_spin_network(&sys, &forced_cfg).expect("forced split");
+        assert_eq!(forced_part.clusters.len(), 2);
+        let part_tr =
+            simulate_partitioned_transitions(&forced_part, &forced_cfg, 1e-8).expect("part tr");
+        let part_spec = simulate_partitioned_spectrum(&grid, &forced_part, &ls, &forced_cfg)
+            .expect("part spec");
+        assert_eq!(exact_tr.len(), 4);
+        assert_eq!(part_tr.len(), 4);
+
+        // Exact & first-order transitions are sorted descending in `shift_ppm`.
+        let max_pos_err_hz = exact_tr
+            .iter()
+            .zip(part_tr.iter())
+            .map(|(a, b)| (a.freq_hz - b.freq_hz).abs())
+            .fold(0.0_f64, f64::max);
+        let max_rel_int_err = exact_tr
+            .iter()
+            .zip(part_tr.iter())
+            .map(|(a, b)| ((a.intensity - b.intensity).abs()) / a.intensity.max(1e-9))
+            .fold(0.0_f64, f64::max);
+        let spec_r2 = r_squared(&exact_spec, &part_spec);
+
+        println!(
+            "[w4-sweep] |Δν/J|={r:4.1}: max_pos_err={max_pos_err_hz:.4} Hz, max_int_err={:.2}%, R^2={spec_r2:.6}",
+            max_rel_int_err * 100.0
+        );
+
+        assert!(
+            max_pos_err_hz <= prev_pos_err + 1e-6,
+            "position error must monotonically decrease with |Δν/J|"
+        );
+        assert!(
+            max_rel_int_err <= prev_int_err + 1e-6,
+            "intensity error must monotonically decrease with |Δν/J|"
+        );
+        prev_pos_err = max_pos_err_hz;
+        prev_int_err = max_rel_int_err;
+
+        // Analytical Pople-Schneider-Bernstein position bound: ~0.5*(sqrt(dnu^2 + J^2) - dnu).
+        let expected_shift = 0.5 * ((dnu_hz * dnu_hz + j_hz * j_hz).sqrt() - dnu_hz);
+        assert!((max_pos_err_hz - expected_shift).abs() < 1e-4);
+
+        if r >= 15.0 {
+            assert!(
+                max_pos_err_hz <= 0.175 && max_rel_int_err <= 0.075 && spec_r2 >= 0.955,
+                "r={r} weak-coupling regime exceeded bounds: pos={max_pos_err_hz:.4}, int={max_rel_int_err:.4}, R2={spec_r2:.5}"
+            );
+        }
+        if r >= 20.0 {
+            assert!(
+                max_pos_err_hz <= 0.130 && max_rel_int_err <= 0.055 && spec_r2 >= 0.975,
+                "default regime |Δν/J|={r} exceeded bounds: pos={max_pos_err_hz:.4}, int={max_rel_int_err:.4}, R2={spec_r2:.5}"
+            );
+        }
+        if r >= 25.0 {
+            assert!(
+                max_pos_err_hz <= 0.105 && max_rel_int_err <= 0.045 && spec_r2 >= 0.984,
+                "high-precision regime |Δν/J|={r} exceeded tight bounds: pos={max_pos_err_hz:.4}, int={max_rel_int_err:.4}, R2={spec_r2:.5}"
+            );
+        }
+
+        // Verify default config (`threshold = 20.0`) keeps `r <= 20.0` together in 1 exact block!
+        let def_part =
+            partition_spin_network(&sys, &WholeMolPartitionConfig::default()).expect("default");
+        if r <= 20.0 {
+            assert_eq!(
+                def_part.clusters.len(),
+                1,
+                "r={r} must stay strongly coupled"
+            );
+        } else {
+            assert_eq!(def_part.clusters.len(), 2, "r={r} safely partitions");
+        }
+    }
+}
+
+// ============================================================================
+// Test 12 (W6): Overlapping CDCl3 @ 7.26 ppm Joint Solvent Lorentzian Fitting
+// ============================================================================
+
+#[test]
+fn test_overlapping_cdcl3_fitted_jointly_preserving_analyte_at_726_ppm() {
+    let field = 400.0;
+    // Analyte A2X aromatic multiplet where `Ha` (`7.260 ppm`) triplet center sits DIRECTLY on
+    // top of the `CDCl3` residual solvent singlet (`7.260 ppm`), coupled with `J = 7.80 Hz` to `Hb1, Hb2`.
+    let true_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("Ar_Ha", 7.260),
+            QmSpin::new("Ar_Hb1", 7.185),
+            QmSpin::new("Ar_Hb2", 7.185),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, 7.80).with_group(1),
+            QmCoupling::new(0, 2, 7.80).with_group(1),
+        ],
+        field_mhz: field,
+    };
+    let true_ls = QmLineshapeConfig {
+        fwhm_hz: 1.15,
+        gaussian_fraction: 0.0,
+        scale: 1.8,
+        baseline_offset: 0.02,
+        baseline_slope: 0.0,
+    };
+    let grid = make_grid(7.00, 7.45, 2251);
+    let tr = simulate_qm_transitions(&true_sys, 1e-7).expect("tr");
+    let clean = evaluate_qm_spectrum(&grid, &tr, field, &true_ls);
+    let mut spec = add_snr_noise(&clean, 450.0, 7260);
+    // Inject strong overlapping CDCl3 singlet directly at 7.260 ppm (taller than analyte peak!).
+    add_lorentzian_singlet(&grid, &mut spec, 7.260, field, 0.95, 2.4);
+
+    let init_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("Ar_Ha", 7.285),
+            QmSpin::new("Ar_Hb1", 7.160),
+            QmSpin::new("Ar_Hb2", 7.160),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, 6.60).with_group(1),
+            QmCoupling::new(0, 2, 6.60).with_group(1),
+        ],
+        field_mhz: field,
+    };
+    let mut cont_cfg = SymmetryTiedFitConfig {
+        fit: QmFitConfig {
+            fit_fwhm: true,
+            assess_sign_identifiability: false,
+            ..QmFitConfig::default()
+        },
+        continuation: ContinuationSchedule {
+            extra_fwhm_stages_hz: vec![5.0, 1.5, 0.0],
+            ..ContinuationSchedule::default()
+        },
+        apply_nuisance_mask: true,
+        ..SymmetryTiedFitConfig::default()
+    };
+    cont_cfg.nuisance_mask.solvent = Some("CDCl3".to_string());
+
+    let rep = fit_qm_continuation(
+        &grid,
+        &spec,
+        &init_sys,
+        &QmLineshapeConfig {
+            fwhm_hz: 1.3,
+            ..QmLineshapeConfig::default()
+        },
+        None,
+        None,
+        &cont_cfg,
+    )
+    .expect("joint overlapping CDCl3 continuation fit");
+
+    // Points directly at 7.260 ppm MUST keep weight == 1.0 (NOT zero-weighted!).
+    let idx_726 = grid
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - 7.260).abs().total_cmp(&(*b - 7.260).abs()))
+        .unwrap()
+        .0;
+    let nm = rep.nuisance_mask.as_ref().expect("nuisance mask");
+    assert_eq!(
+        nm.weights[idx_726], 1.0,
+        "overlapping analyte region at 7.26 ppm must keep weight 1.0"
+    );
+    assert!(
+        rep.applied_masks.iter().any(|w| {
+            w.handling == NuisanceHandlingMode::FittedLorentzian
+                && (w.center_ppm - 7.260).abs() < 0.003
+                && w.peak_amplitude > 1.5
+        }),
+        "expected FittedLorentzian CDCl3 record in applied_masks, got {:?}",
+        rep.applied_masks
+    );
+    assert!(
+        rep.masked_r_squared >= 0.995,
+        "R^2={}",
+        rep.masked_r_squared
+    );
+
+    let fit = &rep.fit_result.fitted_system;
+    assert!(
+        (fit.spins[0].shift_ppm - 7.260).abs() < 0.001,
+        "Ha={:.5} vs 7.260",
+        fit.spins[0].shift_ppm
+    );
+    assert!(
+        (fit.spins[1].shift_ppm - 7.185).abs() < 0.001,
+        "Hb={:.5} vs 7.185",
+        fit.spins[1].shift_ppm
+    );
+    assert!(
+        (fit.couplings[0].j_hz - 7.80).abs() < 0.05,
+        "J={:.4} vs 7.80",
+        fit.couplings[0].j_hz
+    );
+
+    // Also verify end-to-end inside `fit_whole_molecule_1d` with TMS (0.00) zero-weight masked AND
+    // CDCl3 (7.26) fitted jointly over a multi-cluster spectrum.
+    let full_grid = make_grid(-0.2, 7.6, 3901);
+    let mut sys_6 = true_sys.clone();
+    sys_6.spins.extend([
+        QmSpin::new("Al_H1", 3.620),
+        QmSpin::new("Al_H2", 1.240),
+        QmSpin::new("Al_H3", 1.240),
+    ]);
+    sys_6.couplings.extend([
+        QmCoupling::new(3, 4, 7.10).with_group(2),
+        QmCoupling::new(3, 5, 7.10).with_group(2),
+    ]);
+    let tr_6 = simulate_qm_transitions(&sys_6, 1e-7).expect("6-spin exact");
+    let mut spec_6 = add_snr_noise(
+        &evaluate_qm_spectrum(&full_grid, &tr_6, field, &true_ls),
+        450.0,
+        7261,
+    );
+    add_lorentzian_singlet(&full_grid, &mut spec_6, 0.00, field, 1.0, 1.8);
+    add_lorentzian_singlet(&full_grid, &mut spec_6, 7.260, field, 0.95, 2.4);
+
+    let mut init_6 = sys_6.clone();
+    init_6.spins[0].shift_ppm += 0.03;
+    init_6.spins[1].shift_ppm -= 0.03;
+    init_6.spins[2].shift_ppm -= 0.03;
+    init_6.spins[3].shift_ppm += 0.08;
+    init_6.spins[4].shift_ppm -= 0.08;
+    init_6.spins[5].shift_ppm -= 0.08;
+    let mut whole_cfg = WholeMolFitConfig::default();
+    whole_cfg.fit.fit_fwhm = true;
+    whole_cfg.nuisance_mask.solvent = Some("CDCl3".to_string());
+    let wrep = fit_whole_molecule_1d(
+        &full_grid,
+        &spec_6,
+        &init_6,
+        &QmLineshapeConfig {
+            fwhm_hz: 1.3,
+            ..QmLineshapeConfig::default()
+        },
+        None,
+        None,
+        &whole_cfg,
+    )
+    .expect("whole mol overlapping CDCl3");
+    let idx_f726 = full_grid
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - 7.260).abs().total_cmp(&(*b - 7.260).abs()))
+        .unwrap()
+        .0;
+    assert_eq!(wrep.nuisance_mask.weights[idx_f726], 1.0);
+    assert!(wrep.global_masked_r_squared >= 0.995);
+    assert!(
+        wrep.applied_masks
+            .iter()
+            .any(|w| w.handling == NuisanceHandlingMode::ZeroWeightMask
+                && (w.center_ppm).abs() < 0.02)
+    );
+    assert!(wrep.applied_masks.iter().any(|w| {
+        w.handling == NuisanceHandlingMode::FittedLorentzian && (w.center_ppm - 7.260).abs() < 0.01
+    }));
+    assert!((wrep.fitted_system.spins[0].shift_ppm - 7.260).abs() < 0.001);
+    assert!((wrep.fitted_system.couplings[0].j_hz - 7.80).abs() < 0.05);
 }
