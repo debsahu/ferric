@@ -1979,3 +1979,114 @@ fn test_r5_f11_f14_shipped_demo_zero_unassigned_and_provisional_badges() {
         audit.fit_residual_windows
     );
 }
+
+#[test]
+fn test_r8_b1_refused_sprout_preserves_all_refined_qm_fits() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.fit_full_ppm_bounds();
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+    let _ = stack.refine_all_signals_with_qm();
+
+    assert_eq!(stack.fitted_signals.len(), 7);
+    assert!(
+        stack
+            .fitted_signals
+            .iter()
+            .all(|s| s.qm_refined && s.last_qm_fit.is_some()),
+        "precondition: all 7 demo signals must start QM-refined"
+    );
+    let js_before: Vec<Vec<f64>> = stack
+        .fitted_signals
+        .iter()
+        .map(|s| s.signed_couplings_hz.clone())
+        .collect();
+    let rms_before: Vec<f64> = stack
+        .fitted_signals
+        .iter()
+        .map(|s| s.rms_residual)
+        .collect();
+    let atoms_before = octet.scene.atoms.len();
+    let undo_before = octet.undo_len();
+
+    let quat_idx = octet
+        .scene
+        .atoms
+        .iter()
+        .enumerate()
+        .find_map(|(idx, a)| (a.label == "C" && octet.implicit_h_count(idx) == 0).then_some(idx))
+        .expect("demo molecule must have a quaternary/carbonyl carbon with 0 implicit H");
+    octet.selected_atoms.clear();
+    octet.selected_atoms.insert(quat_idx);
+
+    struct WbState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut wb = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1600.0, 900.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState { stack, octet },
+        );
+    wb.run();
+    wb.get_by_label("+CN").click();
+    // Run multiple frames so any accidental last_synced_octet_revision=0 resync would trigger.
+    for _ in 0..3 {
+        wb.run();
+    }
+
+    let st = wb.state();
+    assert_eq!(st.octet.scene.atoms.len(), atoms_before);
+    assert_eq!(st.octet.undo_len(), undo_before);
+    assert!(
+        st.octet.status_msg.contains("Cannot attach +CN")
+            && st
+                .stack
+                .export_toast
+                .as_ref()
+                .is_some_and(|(m, is_err, _)| *is_err && m.contains("Cannot attach +CN")),
+        "R7-B1: refused +CN must surface refusal status and error toast; status={:?}, toast={:?}",
+        st.octet.status_msg,
+        st.stack.export_toast
+    );
+    assert_eq!(st.stack.fitted_signals.len(), 7);
+    for (idx, ((sig, &prev_rms), prev_js)) in st
+        .stack
+        .fitted_signals
+        .iter()
+        .zip(rms_before.iter())
+        .zip(js_before.iter())
+        .enumerate()
+    {
+        assert!(
+            sig.qm_refined && sig.last_qm_fit.is_some(),
+            "R7-B1: refused +CN wiped refined QM fit on signal {idx} ({})",
+            sig.atom_label
+        );
+        assert!(
+            (sig.rms_residual - prev_rms).abs() < 1e-12,
+            "R7-B1: signal {idx} RMS changed from {prev_rms} to {}",
+            sig.rms_residual
+        );
+        assert_eq!(
+            &sig.signed_couplings_hz, prev_js,
+            "R7-B1: signal {idx} fitted couplings changed after refused +CN"
+        );
+    }
+    let (_, _, _, unass_cnt) = st.stack.provisional_fit_diagnostics();
+    assert_eq!(unass_cnt, 0, "R7-B1: unassigned count must stay 0");
+}

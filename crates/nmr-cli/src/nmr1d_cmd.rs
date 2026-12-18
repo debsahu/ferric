@@ -2681,6 +2681,13 @@ fn write_qm_fit_tsv(path: &Path, report: &QmFitCliReport) -> Result<(), String> 
             .get(idx)
             .copied()
             .unwrap_or(CouplingSignStatus::Undetermined);
+        if c.fixed {
+            out.push_str(&format!(
+                "# coupling[{idx}] pair={}-{} ({}-{}); j_hz={:+.4}; j_se_hz=fixed; sign_status=fixed\n",
+                c.spin_i, c.spin_j, li, lj, c.j_hz
+            ));
+            continue;
+        }
         let sign_status = res
             .coupling_sign_status
             .get(idx)
@@ -3171,6 +3178,13 @@ fn run_nmr1d_qm_fit(args: &[String]) -> Result<(), String> {
             .get(c.spin_j)
             .map(|s| s.label.as_str())
             .unwrap_or("?");
+        if c.fixed {
+            println!(
+                "  J({li}, {lj}) [{}-{}] = {:>+8.2} Hz (fixed)",
+                c.spin_i, c.spin_j, c.j_hz
+            );
+            continue;
+        }
         let sign_enum = res
             .coupling_sign_status
             .get(idx)

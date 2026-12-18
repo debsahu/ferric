@@ -1345,7 +1345,7 @@ fn test_r7_f16_s1_s2_n8_n9_n10_n11_dossier_fixes() {
             CouplingSignStatus::Undetermined,
         ],
         coupling_sign_delta_chi2: vec![29.0, 24.5, 11.2, 0.0],
-        sign_convention_note: "signs relative to fixed background J (assumed > 0)".to_string(),
+        sign_convention_note: "signs relative to fixed background J (as listed)".to_string(),
     };
 
     let fit_h6 = QmFitResult {
@@ -1568,7 +1568,7 @@ fn test_r7_f16_s1_s2_n8_n9_n10_n11_dossier_fixes() {
     // S1: conditional disclosure + fixed background J line
     assert!(html.contains("conditional on held-fixed partner shifts and fixed background J values"));
     assert!(html.contains("Fixed background J (not fitted): J(H-4,H-3) = +9.47 Hz"));
-    assert!(html.contains("signs relative to fixed background J (assumed &gt; 0)"));
+    assert!(html.contains("signs relative to fixed background J (as listed)"));
 
     // S2: H-6 J(H-6,H-5) reconciled to H-5's stronger GaugeRelative evidence
     assert!(
@@ -1614,6 +1614,21 @@ fn test_r7_f16_s1_s2_n8_n9_n10_n11_dossier_fixes() {
     assert!(pdf_txt.contains("J\\(H-4,H-3\\) = +9.47 Hz"));
     assert!(pdf_txt.contains("rel from H-5 delta-chi2=29.0"));
 
-    // N10 in PDF: 6a when fit_residual_windows is empty
-    assert!(pdf_txt.contains("6a. Solvent & Reference Peaks"));
+    // N10 in PDF: "6. Solvent & Reference Peaks" (not lone "6a.") when fit_residual_windows is empty
+    assert!(pdf_txt.contains("6. Solvent & Reference Peaks"));
+    assert!(!pdf_txt.contains("6a. Solvent & Reference Peaks"));
+
+    // R8 PDF S2 inset nit: H-6 inset caption uses reconciled [rel] and never leaves "|J|=7.90[|J| only]"
+    let h6_inset_line = pdf_txt
+        .lines()
+        .find(|l| l.contains("7.040..7.159 ppm") && l.contains("J=[+7.90"))
+        .unwrap_or("");
+    assert!(
+        !pdf_txt.contains("|J|=7.90[|J| only]"),
+        "R8 S2 PDF inset nit: H-6 inset must reconcile J(H-6,H-5) instead of printing |J|=7.90[|J| only]: {h6_inset_line}"
+    );
+    assert!(
+        pdf_txt.contains("J=[+7.90[rel]]"),
+        "R8 S2 PDF inset nit: H-6 inset caption must show reconciled +7.90[rel]"
+    );
 }

@@ -1421,3 +1421,104 @@ fn test_r3_small_molecule_1600x757_drawer_fit_and_u10r_obstacle_separation() {
         }
     }
 }
+
+#[test]
+fn test_r8_n4r_small_molecule_1600x900_and_810_all_7_labels_launch_and_refined() {
+    use nmr_gui::stack1d_panel::InspectorTab1d;
+
+    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.fit_full_ppm_bounds();
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+    // Mirror the exact initial launch state of Small Molecule mode (predicted mirror ON, no lasso, drawer open)
+    stack.predicted_overlay_spectrum = Some(
+        nmr_gui::workbook::build_showcase_small_molecule_1h_trace()
+            .0
+            .raw_spec
+            .as_ref()
+            .unwrap()
+            .0
+            .clone(),
+    );
+    stack.predicted_overlay_label = "Predicted 1H".to_string();
+    stack.show_predicted_overlay = true;
+    stack.predicted_overlay_mirror = true;
+    stack.selected_inspector_tab = InspectorTab1d::Signals;
+    stack.bottom_drawer_open = true;
+
+    let ctx = egui::Context::default();
+    let req_centers = [
+        "7.980", "7.540", "7.100", "6.940", "4.340", "2.350", "1.370",
+    ];
+    for phase in ["launch", "refined"] {
+        if phase == "refined" {
+            let _ = stack.refine_all_signals_with_qm();
+            stack.selected_signal_idx = stack
+                .fitted_signals
+                .iter()
+                .position(|s| (s.center_ppm - 7.540).abs() < 0.05);
+        }
+        // Check 1600x757, 1600x820 (actual CentralPanel height inside 1600x900 chrome), and 1600x900
+        for &(vp_w, vp_h) in &[
+            (1600.0_f32, 757.0_f32),
+            (1600.0_f32, 820.0_f32),
+            (1600.0_f32, 900.0_f32),
+        ] {
+            let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(vp_w, vp_h));
+            let out = run_two_passes(&ctx, vp_w, vp_h, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_small_molecule_3zone_workbench(ui, &mut stack, &mut octet);
+                });
+            });
+            let audit = audit_text_layout(&out.shapes, vp);
+            assert!(
+                audit.clipped.is_empty(),
+                "R7-B2 ({phase} {vp_w}x{vp_h}): clipped {:?}",
+                audit.clipped
+            );
+            assert!(
+                audit.overlapping.is_empty(),
+                "R7-B2 ({phase} {vp_w}x{vp_h}): overlapping {:?}",
+                audit.overlapping
+            );
+            for center_lbl in req_centers {
+                assert!(
+                    audit.texts.iter().any(|t| t.text.trim() == center_lbl),
+                    "R7-B2/N4r ({phase} {vp_w}x{vp_h}): missing analyte center label {center_lbl:?} in {:?}",
+                    audit
+                        .texts
+                        .iter()
+                        .map(|t| t.text.as_str())
+                        .collect::<Vec<_>>()
+                );
+            }
+            assert_eq!(
+                stack.last_integral_label_rects.len(),
+                7,
+                "R7-B2 ({phase} {vp_w}x{vp_h}): expected 7 integral labels"
+            );
+            for (i, lr) in stack.last_label_rects.iter().enumerate() {
+                for (k, ir) in stack.last_integral_curve_rects.iter().enumerate() {
+                    assert!(
+                        !lr.intersects(*ir),
+                        "R7-B2 ({phase} {vp_w}x{vp_h}): label {i} overlaps integral segment {k}"
+                    );
+                }
+                if !stack.last_integral_label_rects.contains(lr) {
+                    for (k, sr) in stack.last_spectrum_ink_rects.iter().enumerate() {
+                        assert!(
+                            !lr.intersects(*sr),
+                            "R7-B2 ({phase} {vp_w}x{vp_h}): label {i} overlaps spectrum/stem ink {k}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

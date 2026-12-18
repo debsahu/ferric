@@ -1012,8 +1012,68 @@ fn test_f15_fixed_partner_partner_coupling_in_hamiltonian_excluded_from_fit_and_
     {
         assert_eq!(
             res.sign_convention_note,
-            "signs relative to fixed background J (assumed > 0)",
+            "signs relative to fixed background J (as listed)",
             "S1: fixed background coupling must disclose fixed-background sign convention rather than global gauge"
+        );
+    }
+}
+
+#[test]
+fn test_r8_f17_negative_fixed_background_coupling_preserves_sign_and_note() {
+    let grid: Vec<f64> = (0..320).map(|i| 7.02 + (i as f64) * 0.0005).collect();
+    let field = 600.13;
+    let truth = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("Ha", 7.100),
+            QmSpin::fixed_active("Hb", 7.160),
+            QmSpin::fixed_active("P", 7.950),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, 8.20),
+            QmCoupling::new(0, 2, -2.40),
+            QmCoupling::new(1, 2, -2.80).with_fixed(true),
+        ],
+        field_mhz: field,
+    };
+    let ls = QmLineshapeConfig {
+        fwhm_hz: 1.10,
+        gaussian_fraction: 0.0,
+        scale: 1.0,
+        baseline_offset: 0.0,
+        baseline_slope: 0.0,
+    };
+    let tr = simulate_qm_transitions(&truth, 1e-6).expect("simulate neg fixed truth");
+    let obs = evaluate_qm_spectrum(&grid, &tr, field, &ls);
+    let res = fit_qm_multiplet(
+        &grid,
+        &obs,
+        &QmSpinSystem {
+            spins: truth.spins.clone(),
+            couplings: vec![
+                QmCoupling::new(0, 1, 8.00),
+                QmCoupling::new(0, 2, 2.20),
+                QmCoupling::new(1, 2, -2.80).with_fixed(true),
+            ],
+            field_mhz: field,
+        },
+        &ls,
+        &QmFitConfig {
+            shift_bounds_ppm: Some((7.04, 7.16)),
+            try_sign_flips: true,
+            ..QmFitConfig::default()
+        },
+    )
+    .expect("fit with negative fixed coupling");
+
+    assert!(res.converged);
+    assert!((res.fitted_system.couplings[2].j_hz - (-2.80)).abs() < 1e-12);
+    assert!(!res.sign_convention_note.contains("assumed > 0"));
+    if res.coupling_sign_status[0] == CouplingSignStatus::GaugeRelative
+        || res.coupling_sign_status[1] == CouplingSignStatus::GaugeRelative
+    {
+        assert_eq!(
+            res.sign_convention_note,
+            "signs relative to fixed background J (as listed)"
         );
     }
 }

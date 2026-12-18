@@ -2470,7 +2470,7 @@ fn assess_coupling_sign_identifiability(
 
     let note = if let Some(ref_idx) = any_ref {
         if best.system.couplings.iter().any(|c| c.fixed) {
-            "signs relative to fixed background J (assumed > 0)".to_string()
+            "signs relative to fixed background J (as listed)".to_string()
         } else {
             let c = &best.system.couplings[ref_idx];
             let s1 = &best.system.spins[c.spin_i].label;

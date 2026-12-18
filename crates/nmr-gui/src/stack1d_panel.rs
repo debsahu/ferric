@@ -11030,6 +11030,24 @@ fn accumulate_polyline_ink_bins(
     }
 }
 
+fn push_stem_aabbs(p_bot: egui::Pos2, p_top: egui::Pos2, out: &mut Vec<egui::Rect>) {
+    let n_segs = if (p_bot.x - p_top.x).abs() > 2.0 {
+        (((p_bot.y - p_top.y).abs() / 3.0).ceil() as usize).clamp(8, 28)
+    } else {
+        1
+    };
+    for si in 0..n_segs {
+        let t0 = (si as f32) / (n_segs as f32);
+        let t1 = ((si + 1) as f32) / (n_segs as f32);
+        let a = p_bot.lerp(p_top, t0);
+        let b = p_bot.lerp(p_top, t1);
+        out.push(egui::Rect::from_min_max(
+            egui::pos2(a.x.min(b.x) - 0.5, a.y.min(b.y)),
+            egui::pos2(a.x.max(b.x) + 0.5, a.y.max(b.y)),
+        ));
+    }
+}
+
 fn segment_intersects_rect(a: egui::Pos2, b: egui::Pos2, r: egui::Rect) -> bool {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
@@ -11235,30 +11253,58 @@ fn compute_1d_peak_flag_layout(
             egui::vec2(0.6 * step + 8.0, -8.0 - 2.0 * step),
             egui::vec2(-side_x, -8.0 - 1.5 * step),
             egui::vec2(side_x, -8.0 - 1.5 * step),
+            egui::vec2(-1.5 * side_x, -8.0 - 1.5 * step),
+            egui::vec2(1.5 * side_x, -8.0 - 1.5 * step),
             egui::vec2(0.0, -8.0 - 4.0 * step),
             egui::vec2(-0.6 * step - 8.0, -8.0 - 3.0 * step),
             egui::vec2(0.6 * step + 8.0, -8.0 - 3.0 * step),
             egui::vec2(-side_x, -8.0 - 2.5 * step),
             egui::vec2(side_x, -8.0 - 2.5 * step),
-            egui::vec2(0.0, -8.0 - 5.0 * step),
-            egui::vec2(0.0, -8.0 - 6.0 * step),
-            egui::vec2(0.0, -8.0 - 7.0 * step),
-            egui::vec2(0.0, -8.0 - 8.0 * step),
-            egui::vec2(0.0, -8.0 - 9.0 * step),
-            egui::vec2(0.0, -8.0 - 10.0 * step),
-            egui::vec2(-side_x, -8.0 - 3.0 * step),
-            egui::vec2(side_x, -8.0 - 3.0 * step),
-            egui::vec2(-side_x * 1.4, -8.0 - 4.0 * step),
-            egui::vec2(side_x * 1.4, -8.0 - 4.0 * step),
-            egui::vec2(-side_x * 1.4, -8.0 - 2.0 * step),
-            egui::vec2(side_x * 1.4, -8.0 - 2.0 * step),
-            egui::vec2(-side_x, -8.0 - 6.0 * step),
-            egui::vec2(side_x, -8.0 - 6.0 * step),
-            egui::vec2(-side_x, -8.0 - 8.0 * step),
-            egui::vec2(side_x, -8.0 - 8.0 * step),
-            egui::vec2(-side_x, -8.0 - 10.0 * step),
-            egui::vec2(side_x, -8.0 - 10.0 * step),
         ]);
+
+        let x_shifts = [
+            0.0_f32,
+            -0.5 * side_x,
+            0.5 * side_x,
+            -side_x,
+            side_x,
+            -1.5 * side_x,
+            1.5 * side_x,
+            -2.0 * side_x,
+            2.0 * side_x,
+            -2.5 * side_x,
+            2.5 * side_x,
+            -3.0 * side_x,
+            3.0 * side_x,
+        ];
+        // R7-B2 / N4r: Explicitly probe just above the tallest obstacle (e.g. integral S-curve)
+        // overlapping this peak's column, plus sweep vertically all the way to `peak_bounds.top()`.
+        let highest_col_obstacle_top = obstacles
+            .iter()
+            .filter(|ob| {
+                ob.right() >= sx - size.x * 0.55
+                    && ob.left() <= sx + size.x * 0.55
+                    && ob.bottom() <= apex_y + 4.0
+            })
+            .fold(f32::INFINITY, |acc, ob| acc.min(ob.top()));
+        if highest_col_obstacle_top.is_finite() {
+            let above_dy = (highest_col_obstacle_top - size.y * 0.5 - 5.0) - apex_y;
+            if above_dy < -8.0 {
+                for extra_rows in [0.0_f32, 1.0, 2.0] {
+                    let dy = above_dy - extra_rows * step;
+                    for &dx in &x_shifts {
+                        offsets.push(egui::vec2(dx, dy));
+                    }
+                }
+            }
+        }
+        let max_k = (((apex_y - peak_bounds.top()) / step).ceil() as usize).clamp(12, 42);
+        for k in 3..=max_k {
+            let dy = -8.0 - (k as f32) * step;
+            for &dx in &x_shifts {
+                offsets.push(egui::vec2(dx, dy));
+            }
+        }
         let anchor = egui::pos2(sx, apex_y);
         let mut chosen_r: Option<egui::Rect> = None;
         for off in offsets {
@@ -11281,13 +11327,15 @@ fn compute_1d_peak_flag_layout(
                 continue;
             }
             let stem_top_x = sx.clamp(r.left() + 3.0, r.right() - 3.0);
-            if apex_y - 2.0 > r.bottom() + 2.0 {
+            if apex_y - 2.0 > r.bottom() + 1.0 {
                 let p_bot = egui::pos2(sx, apex_y - 2.0);
-                let p_top = egui::pos2(stem_top_x, r.bottom() + 2.0);
-                if placed_rects
-                    .iter()
-                    .any(|pr| segment_intersects_rect(p_bot, p_top, pr.expand(0.5)))
-                {
+                let p_top = egui::pos2(stem_top_x, r.bottom() + 1.0);
+                let mut stem_aabbs = Vec::new();
+                push_stem_aabbs(p_bot, p_top, &mut stem_aabbs);
+                if placed_rects.iter().any(|pr| {
+                    segment_intersects_rect(p_bot, p_top, pr.expand(0.5))
+                        || stem_aabbs.iter().any(|sb| pr.intersects(*sb))
+                }) {
                     continue;
                 }
             }
@@ -11298,11 +11346,10 @@ fn compute_1d_peak_flag_layout(
             placed_rects.push(rect);
             obstacles.push(rect.expand(2.0));
             let stem_top_x = sx.clamp(rect.left() + 3.0, rect.right() - 3.0);
-            if apex_y - 2.0 > rect.bottom() + 2.0 {
-                obstacles.push(egui::Rect::from_min_max(
-                    egui::pos2(sx.min(stem_top_x) - 1.0, rect.bottom() + 2.0),
-                    egui::pos2(sx.max(stem_top_x) + 1.0, apex_y - 2.0),
-                ));
+            if apex_y - 2.0 > rect.bottom() + 1.0 {
+                let p_bot = egui::pos2(sx, apex_y - 2.0);
+                let p_top = egui::pos2(stem_top_x, rect.bottom() + 1.0);
+                push_stem_aabbs(p_bot, p_top, &mut obstacles);
             }
             let del_r = (state.tool_mode == ToolMode1d::PeakPick).then(|| {
                 egui::Rect::from_min_max(
@@ -12562,8 +12609,16 @@ fn draw_small_molecule_zone2_inspector(
                         ("Py", "pyridine"),
                     ] {
                         if ui.button(egui::RichText::new(lbl).size(11.0)).clicked() {
+                            let prev_atoms = octet.scene.atoms.len();
+                            let prev_bonds = octet.scene.bonds.len();
+                            let prev_rev = octet.prediction_revision;
                             octet.stamp_quick_ring(tid);
-                            state.last_synced_octet_revision = 0;
+                            if octet.scene.atoms.len() != prev_atoms
+                                || octet.scene.bonds.len() != prev_bonds
+                                || octet.prediction_revision != prev_rev
+                            {
+                                state.last_synced_octet_revision = 0;
+                            }
                         }
                     }
                     for grp in ["OH", "OMe", "NH2", "CO2H", "CF3", "CN"] {
@@ -12571,12 +12626,13 @@ fn draw_small_molecule_zone2_inspector(
                             .button(egui::RichText::new(format!("+{grp}")).size(11.0))
                             .clicked()
                         {
-                            if !octet.sprout_functional_group(grp) && !octet.status_msg.is_empty() {
+                            if octet.sprout_functional_group(grp) {
+                                state.last_synced_octet_revision = 0;
+                            } else if !octet.status_msg.is_empty() {
                                 state.status_message = octet.status_msg.clone();
                                 state.export_toast =
                                     Some((octet.status_msg.clone(), true, now_s + 4.0));
                             }
-                            state.last_synced_octet_revision = 0;
                         }
                     }
                 });
@@ -14570,16 +14626,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
     );
     let peak_flag_hits: Vec<(usize, egui::Rect, Option<egui::Rect>)> = pre_peak_layout
         .iter()
-        .map(|&(p_idx, _, sx, apex_y, r, del_r)| {
-            let hit_r = egui::Rect::from_min_max(
-                egui::pos2(r.left() - 2.0, r.top() - 2.0),
-                egui::pos2(
-                    r.right().max(sx + 4.0) + 2.0,
-                    (apex_y + 4.0).max(r.bottom() + 2.0),
-                ),
-            );
-            (p_idx, hit_r, del_r)
-        })
+        .map(|&(p_idx, _, _sx, _apex_y, r, del_r)| (p_idx, r.expand(2.0), del_r))
         .collect();
 
     let (shift_held, alt_held, ctrl_or_cmd_held, space_held, sec_down, mid_down) = ui.input(|i| {
@@ -14749,15 +14796,21 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                         state.dragging_threshold_bar = false;
                     } else {
                         let drag_flag_hit = (!pan_drag_wanted
-                            && state.tool_mode != ToolMode1d::Phase
-                            && state.tool_mode != ToolMode1d::Reference)
-                            .then(|| {
-                                peak_flag_hits
-                                    .iter()
-                                    .find(|(_, hr, _)| hr.contains(pos))
-                                    .map(|(pi, _, _)| *pi)
-                            })
-                            .flatten();
+                            && !matches!(
+                                state.tool_mode,
+                                ToolMode1d::Phase
+                                    | ToolMode1d::Reference
+                                    | ToolMode1d::RegionLasso
+                                    | ToolMode1d::IntegrateRoi
+                                    | ToolMode1d::Multiplet
+                            ))
+                        .then(|| {
+                            peak_flag_hits
+                                .iter()
+                                .find(|(_, hr, _)| hr.contains(pos))
+                                .map(|(pi, _, _)| *pi)
+                        })
+                        .flatten();
                         if let Some(pi) = drag_flag_hit {
                             state.push_undo_snapshot("Move 1D peak");
                             state.dragging_peak_idx = Some(pi);
@@ -15543,17 +15596,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                 [p_bot, p_top],
                 egui::Stroke::new(if is_sel { 1.5 } else { 1.0 }, tick_col),
             );
-            let n_segs = if (*sx - stem_top_x).abs() > 2.0 { 6 } else { 1 };
-            for si in 0..n_segs {
-                let t0 = (si as f32) / (n_segs as f32);
-                let t1 = ((si + 1) as f32) / (n_segs as f32);
-                let a = p_bot.lerp(p_top, t0);
-                let b = p_bot.lerp(p_top, t1);
-                state.last_spectrum_ink_rects.push(egui::Rect::from_min_max(
-                    egui::pos2(a.x.min(b.x) - 0.5, a.y.min(b.y)),
-                    egui::pos2(a.x.max(b.x) + 0.5, a.y.max(b.y)),
-                ));
-            }
+            push_stem_aabbs(p_bot, p_top, &mut state.last_spectrum_ink_rects);
         }
         plot_painter.text(
             rect.center(),

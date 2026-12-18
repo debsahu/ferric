@@ -21,8 +21,8 @@ use crate::csp::quadratic_bound_fraction;
 use crate::dossier_export::{
     decimate_samples_peak_preserving, experiment_short_name, format_fixed_background_couplings,
     reconcile_multiplet_coupling_signs, resolve_dossier_context, AssignmentDossierInput,
-    DossierAssignmentBadge, NormalizedSpectrum1D, ResolvedDossierContext, ResolvedMultiplet,
-    ResolvedObs2D,
+    DossierAssignmentBadge, NormalizedSpectrum1D, ReconciledSignInfo, ResolvedDossierContext,
+    ResolvedMultiplet, ResolvedObs2D,
 };
 use crate::evidence_graph::ExperimentKind;
 use crate::octet_render::{
@@ -3604,14 +3604,17 @@ fn render_assignment_dossier_pages(
     }
 
     // --- Page 2 (when 2D correlations or zoomed multiplet fit insets exist) ---
-    let all_with_grids: Vec<&ResolvedMultiplet> = ctx
+    let all_reconciled = reconcile_multiplet_coupling_signs(&ctx.multiplets);
+    let all_with_grids: Vec<(&ResolvedMultiplet, &[Option<ReconciledSignInfo>])> = ctx
         .multiplets
         .iter()
-        .filter(|m| {
+        .enumerate()
+        .filter(|(_, m)| {
             !m.data.ppm_grid.is_empty() && m.data.ppm_grid.len() == m.data.fit.fitted_trace.len()
         })
+        .map(|(idx, m)| (m, all_reconciled.get(idx).map(Vec::as_slice).unwrap_or(&[])))
         .collect();
-    let inset_mults: Vec<&ResolvedMultiplet> = all_with_grids
+    let inset_mults: Vec<(&ResolvedMultiplet, &[Option<ReconciledSignInfo>])> = all_with_grids
         .iter()
         .copied()
         .take(options.max_multiplet_insets)
@@ -3635,7 +3638,7 @@ fn render_assignment_dossier_pages(
         top_y += 20.0;
         let avail_h = (h - margin - top_y - 10.0).max(160.0);
 
-        let mut remaining_insets: &[&ResolvedMultiplet] = &[];
+        let mut remaining_insets: &[(&ResolvedMultiplet, &[Option<ReconciledSignInfo>])] = &[];
         match (!ctx.obs_2d.is_empty(), !inset_mults.is_empty()) {
             (true, true) => {
                 let top_h = avail_h * 0.48;
@@ -4655,7 +4658,7 @@ fn draw_dossier_corr2d_card(
 
 fn draw_dossier_multiplet_insets_grid(
     canvas: &mut PdfCanvas,
-    multiplets: &[&ResolvedMultiplet],
+    multiplets: &[(&ResolvedMultiplet, &[Option<ReconciledSignInfo>])],
     extra_unshown: usize,
     x: f64,
     y: f64,
@@ -4696,18 +4699,19 @@ fn draw_dossier_multiplet_insets_grid(
     let cell_w = ((w - 2.0 * pad - gap_x * ((cols - 1) as f64)) / (cols as f64)).max(70.0);
     let cell_h = ((h - 24.0 - pad - gap_y * ((rows - 1) as f64)) / (rows as f64)).max(46.0);
 
-    for (idx, m) in multiplets.iter().enumerate() {
+    for (idx, &(m, rec_row)) in multiplets.iter().enumerate() {
         let r_i = idx / cols;
         let c_i = idx % cols;
         let cx0 = x + pad + (c_i as f64) * (cell_w + gap_x);
         let cy0 = y + 20.0 + (r_i as f64) * (cell_h + gap_y);
-        draw_single_multiplet_inset(canvas, m, cx0, cy0, cell_w, cell_h);
+        draw_single_multiplet_inset(canvas, m, rec_row, cx0, cy0, cell_w, cell_h);
     }
 }
 
 fn draw_single_multiplet_inset(
     canvas: &mut PdfCanvas,
     m: &ResolvedMultiplet,
+    reconciled_row: &[Option<ReconciledSignInfo>],
     x: f64,
     y: f64,
     w: f64,
@@ -4803,12 +4807,14 @@ fn draw_single_multiplet_inset(
 
     canvas.stroke_rect(px0, main_y0, pw, main_y1 - main_y0, 0.5, BORDER_INK, None);
     canvas.stroke_rect(px0, res_y0, pw, res_y1 - res_y0, 0.5, BORDER_INK, None);
+    let mut any_reconciled = false;
     let j_summary: Vec<String> = m
         .data
         .fit
         .grouped_couplings()
         .into_iter()
-        .map(|gc| {
+        .enumerate()
+        .map(|(gc_idx, gc)| {
             let eq = if gc.n_equivalent > 1 {
                 format!("(x{})", gc.n_equivalent)
             } else {
@@ -4818,20 +4824,36 @@ fn draw_single_multiplet_inset(
                 format!("|J|={:.2}{eq}", gc.j_hz.abs())
             } else if gc.is_first_order {
                 format!("|J|={:.2}{eq}[1st]", gc.j_hz.abs())
-            } else if gc.sign_status == CouplingSignStatus::Undetermined {
-                format!(
-                    "|J|={:.2}{eq}[{}]",
-                    gc.j_hz.abs(),
-                    gc.sign_status.short_label()
-                )
             } else {
-                format!("{:+.2}{eq}[{}]", gc.j_hz, gc.sign_status.short_label())
+                let rec_opt = reconciled_row.get(gc_idx).and_then(|x| x.as_ref());
+                let (eff_st, eff_j) = if let Some(rec) = rec_opt {
+                    any_reconciled = true;
+                    (rec.status, gc.j_hz.abs().copysign(rec.effective_j_hz))
+                } else {
+                    (gc.sign_status, gc.j_hz)
+                };
+                if eff_st == CouplingSignStatus::Undetermined {
+                    format!("|J|={:.2}{eq}[{}]", eff_j.abs(), eff_st.short_label())
+                } else {
+                    format!("{:+.2}{eq}[{}]", eff_j, eff_st.short_label())
+                }
             }
         })
         .collect();
+    let conv_note = if any_reconciled
+        && m.data
+            .fit
+            .sign_convention_note
+            .to_ascii_lowercase()
+            .contains("undetermined")
+    {
+        "sign reconciled from reciprocal fit"
+    } else {
+        m.data.fit.sign_convention_note.as_str()
+    };
     let foot = if j_summary.is_empty() {
         format!("{:.3}..{:.3} ppm", lo, hi)
-    } else if m.data.fit.sign_convention_note.trim().is_empty() {
+    } else if conv_note.trim().is_empty() {
         format!("{:.3}..{:.3} ppm · J=[{}] Hz", lo, hi, j_summary.join(", "))
     } else {
         format!(
@@ -4839,7 +4861,7 @@ fn draw_single_multiplet_inset(
             lo,
             hi,
             j_summary.join(", "),
-            m.data.fit.sign_convention_note
+            conv_note
         )
     };
     canvas.draw_text(
@@ -5588,15 +5610,16 @@ fn draw_dossier_tables_and_warnings(
         }
     }
 
-    let mut next_sub = b'a';
+    let has_both_6 =
+        !input.fit_residual_windows.is_empty() && !input.solvent_reference_windows.is_empty();
     if !input.fit_residual_windows.is_empty() {
-        let sub_lbl = next_sub as char;
-        next_sub += 1;
+        let title_6a = if has_both_6 {
+            "6a. Fit-Residual Windows (Fit-Quality Diagnostics)"
+        } else {
+            "6. Fit-Residual Windows (Fit-Quality Diagnostics)"
+        };
         tb.cursor_y += 6.0;
-        tb.section_title(
-            &format!("6{sub_lbl}. Fit-Residual Windows (Fit-Quality Diagnostics)"),
-            RgbaColor::rgb(0x02, 0x84, 0xC7),
-        );
+        tb.section_title(title_6a, RgbaColor::rgb(0x02, 0x84, 0xC7));
         let cols = [
             ("Window ID", cw * 0.14),
             ("Experiment", cw * 0.16),
@@ -5628,12 +5651,13 @@ fn draw_dossier_tables_and_warnings(
         }
     }
     if !input.solvent_reference_windows.is_empty() {
-        let sub_lbl = next_sub as char;
+        let title_6b = if has_both_6 {
+            "6b. Solvent & Reference Peaks"
+        } else {
+            "6. Solvent & Reference Peaks"
+        };
         tb.cursor_y += 6.0;
-        tb.section_title(
-            &format!("6{sub_lbl}. Solvent & Reference Peaks"),
-            RgbaColor::rgb(0x47, 0x55, 0x69),
-        );
+        tb.section_title(title_6b, RgbaColor::rgb(0x47, 0x55, 0x69));
         let cols = [
             ("Window ID", cw * 0.14),
             ("Experiment", cw * 0.16),

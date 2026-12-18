@@ -954,8 +954,10 @@ fn cli_nmr1d_qm_fit_c1_spin_system_new_fields_roundtrip_and_deny_unknown() {
     );
     let tsv = fs::read_to_string(&out_tsv).unwrap();
     assert!(
-        tsv.contains("coupling[4] pair=2-3 (H-11#1-H-11#2); j_hz=12.5000; j_se_hz=fixed"),
-        "expected fixed coupling SE reported as fixed in TSV: {tsv}"
+        tsv.contains(
+            "coupling[4] pair=2-3 (H-11#1-H-11#2); j_hz=+12.5000; j_se_hz=fixed; sign_status=fixed"
+        ),
+        "expected fixed coupling SE and signed j_hz reported as fixed in TSV: {tsv}"
     );
 
     // Fail-closed rejection on unknown JSON keys on QmSpinInputJson and QmCouplingInputJson
@@ -1000,6 +1002,106 @@ fn cli_nmr1d_qm_fit_c1_spin_system_new_fields_roundtrip_and_deny_unknown() {
     let bad_coupl_err = String::from_utf8_lossy(&bad_coupl_out.stderr);
     assert!(
         bad_coupl_err.contains("unknown field"),
-        "expected serde unknown field diagnostic on coupling JSON, got: {bad_coupl_err}"
+        "expected serde unknown field diagnostic on coupling JSON must fail closed, got: {bad_coupl_err}"
     );
+}
+
+#[test]
+fn test_r8_f17_cli_negative_fixed_coupling_sign_and_tsv() {
+    let tmp = ScopedTempDir::new("r8_f17_neg_fixed");
+    let grid: Vec<f64> = (0..320).map(|i| 7.02 + (i as f64) * 0.0005).collect();
+    let truth = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("Ha", 7.100),
+            QmSpin::fixed_active("Hb", 7.160),
+            QmSpin::fixed_active("P", 7.950),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, 8.20),
+            QmCoupling::new(0, 2, -2.40),
+            QmCoupling::new(1, 2, -2.80).with_fixed(true),
+        ],
+        field_mhz: 600.13,
+    };
+    let ls = QmLineshapeConfig {
+        fwhm_hz: 1.10,
+        gaussian_fraction: 0.0,
+        scale: 1.0,
+        baseline_offset: 0.0,
+        baseline_slope: 0.0,
+    };
+    let tr = simulate_qm_transitions(&truth, 1e-6).expect("simulate neg fixed truth");
+    let trace = evaluate_qm_spectrum(&grid, &tr, truth.field_mhz, &ls);
+
+    let in_json = tmp.path.join("neg_fixed_input.json");
+    let out_json = tmp.path.join("neg_fixed_out.json");
+    let out_tsv = tmp.path.join("neg_fixed_out.tsv");
+    let payload = json!({
+        "name": "neg_fixed_abc",
+        "field_mhz": 600.13,
+        "ppm_grid": grid,
+        "observed": trace,
+        "spin_system": {
+            "spins": [
+                {"label": "Ha", "shift_ppm": 7.100, "active": true},
+                {"label": "Hb", "shift_ppm": 7.160, "active": true, "fixed_shift": true},
+                {"label": "P", "shift_ppm": 7.950, "active": true, "fixed_shift": true}
+            ],
+            "couplings": [
+                {"spin_i": 0, "spin_j": 1, "j_hz": 8.00},
+                {"spin_i": 0, "spin_j": 2, "j_hz": 2.20},
+                {"spin_i": 1, "spin_j": 2, "j_hz": -2.80, "fixed": true}
+            ]
+        }
+    });
+    fs::write(&in_json, serde_json::to_string(&payload).unwrap()).unwrap();
+
+    let run = Command::new(ferric_bin())
+        .args([
+            "nmr1d",
+            "qm-fit",
+            "--in",
+            in_json.to_str().unwrap(),
+            "--json-out",
+            out_json.to_str().unwrap(),
+            "--out",
+            out_tsv.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run qm-fit neg fixed");
+    assert!(
+        run.status.success(),
+        "F17 CLI negative fixed coupling failed:\nstderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("-2.80 Hz (fixed)"),
+        "F17: expected signed fixed coupling line `= -2.80 Hz (fixed)` in stdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("assumed > 0"),
+        "F17: stdout must never claim `assumed > 0`:\n{stdout}"
+    );
+    let fixed_line = stdout
+        .lines()
+        .find(|l| l.contains("J(Hb, P)"))
+        .expect("J(Hb, P) line");
+    assert!(
+        !fixed_line.contains("|J|")
+            && !fixed_line.contains("+/- fixed")
+            && !fixed_line.contains("|J| only"),
+        "F17: fixed coupling line must not strip sign or print +/- fixed / |J| only: {fixed_line}"
+    );
+    assert!(
+        stdout.contains("signs relative to fixed background J (as listed)"),
+        "F17: expected honest `(as listed)` sign convention note:\n{stdout}"
+    );
+
+    let tsv = fs::read_to_string(&out_tsv).unwrap();
+    assert!(
+        tsv.contains("j_hz=-2.8000; j_se_hz=fixed; sign_status=fixed"),
+        "F17: expected signed TSV fixed coupling row:\n{tsv}"
+    );
+    assert!(!tsv.contains("assumed > 0"));
 }
