@@ -1317,6 +1317,29 @@ fn test_r3_small_molecule_1600x757_drawer_fit_and_u10r_obstacle_separation() {
             assert!(stack.last_lasso_caption_rect.is_some());
             assert_eq!(count_collisions(&stack.last_label_rects), 0);
 
+            // N4r: all 7 analyte multiplet centers and all 7 integral labels must remain placed
+            // at both 1600x757 and 1600x900 without being displaced by CHCl3 (7.260) or TMS (0.000).
+            if tab == InspectorTab1d::Signals {
+                for center_lbl in [
+                    "7.980", "7.540", "7.100", "6.940", "4.340", "2.350", "1.370",
+                ] {
+                    assert!(
+                        audit.texts.iter().any(|t| t.text.trim() == center_lbl),
+                        "N4r ({vp_w}x{vp_h}): missing analyte multiplet center label {center_lbl:?} in {:?}",
+                        audit
+                            .texts
+                            .iter()
+                            .map(|t| t.text.as_str())
+                            .collect::<Vec<_>>()
+                    );
+                }
+                assert_eq!(
+                    stack.last_integral_label_rects.len(),
+                    7,
+                    "N4r ({vp_w}x{vp_h}): expected all 7 integral labels placed (no dropped 1.00 under H-5/H-3)"
+                );
+            }
+
             for (i, lr) in stack.last_label_rects.iter().enumerate() {
                 let is_int = stack.last_integral_label_rects.contains(lr);
                 for (k, ir) in stack.last_integral_curve_rects.iter().enumerate() {

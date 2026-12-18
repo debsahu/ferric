@@ -40,7 +40,7 @@ use crate::octet_render::{
 };
 use crate::qm_multiplet::{
     format_se_display_hz, format_se_display_ppm, format_se_sigfigs, CouplingSignStatus,
-    MultipletFitModel, QmFitResult,
+    MultipletFitModel, QmFitResult, QmSpinSystem,
 };
 
 /// Canonical JSON schema version emitted by [`AssignmentDossierInput`].
@@ -2143,24 +2143,55 @@ fn render_html_kpi_and_selection_bar(
         (!vals.is_empty()).then(|| vals.iter().sum::<f64>() / (vals.len() as f64))
     };
 
+    let n_provisional = ctx
+        .multiplets
+        .iter()
+        .filter(|m| m.badge == DossierAssignmentBadge::Provisional)
+        .count();
+    let n_1d_traces = ctx.spectra_1d.len();
+    let n_locked = ev.links.iter().filter(|l| l.locked).count();
+
     html.push_str("<section class=\"kpi-grid\" id=\"section-kpis\">\n");
-    push_kpi(
-        html,
-        "Observations",
-        &format!(
-            "{} ({} 1D / {} 2D)",
-            ev.observations.len(),
-            n_obs_1d,
-            n_obs_2d
-        ),
-        &format!("{} resonances", ev.resonances.len()),
-    );
-    push_kpi(
-        html,
-        "Targets & Links",
-        &format!("{} targets / {} links", ev.targets.len(), ev.links.len()),
-        &format!("{n_exact} exact, {n_ambig} collective/ambig."),
-    );
+    if ev.observations.is_empty() && (n_1d_traces > 0 || !ctx.multiplets.is_empty()) {
+        push_kpi(
+            html,
+            "Observations / Traces",
+            &format!("{n_1d_traces} 1D / {n_obs_2d} 2D"),
+            &format!(
+                "{} multiplet signal(s), {} graph obs",
+                ctx.multiplets.len(),
+                ev.observations.len()
+            ),
+        );
+    } else {
+        push_kpi(
+            html,
+            "Observations",
+            &format!(
+                "{} ({} 1D / {} 2D)",
+                ev.observations.len(),
+                n_obs_1d,
+                n_obs_2d
+            ),
+            &format!("{} resonances", ev.resonances.len()),
+        );
+    }
+    if ev.links.is_empty() && ev.targets.is_empty() && n_provisional > 0 {
+        let link_noun = if n_provisional == 1 { "link" } else { "links" };
+        push_kpi(
+            html,
+            "Provisional Links",
+            &format!("{n_provisional} signal {link_noun} ({n_locked} locked)"),
+            &format!("{n_provisional} unconfirmed atom {link_noun}"),
+        );
+    } else {
+        push_kpi(
+            html,
+            "Targets & Links",
+            &format!("{} targets / {} links", ev.targets.len(), ev.links.len()),
+            &format!("{n_exact} exact, {n_ambig} collective/ambig."),
+        );
+    }
     push_kpi(
         html,
         "QM Multiplet Fits",
@@ -3118,10 +3149,149 @@ fn render_corr2d_svg(
     svg
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ReconciledSignInfo {
+    pub status: CouplingSignStatus,
+    pub effective_j_hz: f64,
+    pub source_label: String,
+    pub source_delta_chi2: f64,
+}
+
+pub(crate) fn reconcile_multiplet_coupling_signs(
+    multiplets: &[ResolvedMultiplet],
+) -> Vec<Vec<Option<ReconciledSignInfo>>> {
+    let status_rank = |st: CouplingSignStatus| -> u8 {
+        match st {
+            CouplingSignStatus::Determined => 2,
+            CouplingSignStatus::GaugeRelative => 1,
+            CouplingSignStatus::Undetermined => 0,
+        }
+    };
+    let canon_pair = |a: &str, b: &str| -> (String, String) {
+        if a <= b {
+            (a.to_string(), b.to_string())
+        } else {
+            (b.to_string(), a.to_string())
+        }
+    };
+
+    struct ReciprocalSignCandidate {
+        m_idx: usize,
+        label: String,
+        status: CouplingSignStatus,
+        delta_chi2: f64,
+        j_hz: f64,
+    }
+
+    let mut best_by_pair: BTreeMap<(String, String), ReciprocalSignCandidate> = BTreeMap::new();
+    for (m_idx, m) in multiplets.iter().enumerate() {
+        let fit = &m.data.fit;
+        let is_provisional = fit.iterations == 0 && !fit.converged;
+        if is_provisional || fit.fit_model == MultipletFitModel::FirstOrder {
+            continue;
+        }
+        let grouped = fit.grouped_couplings();
+        let endpoints = fit.grouped_coupling_endpoints();
+        for (gc, ep_opt) in grouped.iter().zip(endpoints.iter()) {
+            if gc.sign_status == CouplingSignStatus::Undetermined {
+                continue;
+            }
+            if let Some((a, b)) = ep_opt {
+                let key = canon_pair(a, b);
+                let replace = match best_by_pair.get(&key) {
+                    None => true,
+                    Some(prev) => {
+                        let r_new = status_rank(gc.sign_status);
+                        let r_old = status_rank(prev.status);
+                        r_new > r_old
+                            || (r_new == r_old && gc.delta_chi2.total_cmp(&prev.delta_chi2).is_gt())
+                    }
+                };
+                if replace {
+                    best_by_pair.insert(
+                        key,
+                        ReciprocalSignCandidate {
+                            m_idx,
+                            label: m.data.label.clone(),
+                            status: gc.sign_status,
+                            delta_chi2: gc.delta_chi2,
+                            j_hz: gc.j_hz,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    multiplets
+        .iter()
+        .enumerate()
+        .map(|(m_idx, m)| {
+            let fit = &m.data.fit;
+            let is_provisional = fit.iterations == 0 && !fit.converged;
+            let grouped = fit.grouped_couplings();
+            if is_provisional || fit.fit_model == MultipletFitModel::FirstOrder {
+                return vec![None; grouped.len()];
+            }
+            let endpoints = fit.grouped_coupling_endpoints();
+            grouped
+                .iter()
+                .zip(endpoints.iter())
+                .map(|(gc, ep_opt)| {
+                    if gc.sign_status != CouplingSignStatus::Undetermined {
+                        return None;
+                    }
+                    let (a, b) = ep_opt.as_ref()?;
+                    let key = canon_pair(a, b);
+                    let src = best_by_pair.get(&key)?;
+                    if src.m_idx == m_idx || (src.j_hz.abs() - gc.j_hz.abs()).abs() > 0.5 {
+                        return None;
+                    }
+                    Some(ReconciledSignInfo {
+                        status: src.status,
+                        effective_j_hz: gc.j_hz.abs().copysign(src.j_hz),
+                        source_label: src.label.clone(),
+                        source_delta_chi2: src.delta_chi2,
+                    })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+pub(crate) fn format_fixed_background_couplings(system: &QmSpinSystem) -> Option<String> {
+    let items: Vec<String> = system
+        .couplings
+        .iter()
+        .filter(|c| c.fixed)
+        .map(|c| {
+            let s1 = system
+                .spins
+                .get(c.spin_i)
+                .map(|s| s.label.as_str())
+                .unwrap_or("?");
+            let s2 = system
+                .spins
+                .get(c.spin_j)
+                .map(|s| s.label.as_str())
+                .unwrap_or("?");
+            format!("J({s1},{s2}) = {:+.2} Hz", c.j_hz)
+        })
+        .collect();
+    if items.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Fixed background J (not fitted): {}",
+            items.join(", ")
+        ))
+    }
+}
+
 fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext) {
     html.push_str("<section class=\"panel\" id=\"panel-multiplets\">\n");
     html.push_str("<h2>4. Multiplet Fits (QM Spin-Hamiltonian &amp; First-Order)</h2>\n");
-    html.push_str("<p class=\"panel-caption\">Quantum-mechanical spin-Hamiltonian fits from H-H topology and structure-free first-order fits, reporting eigendecomposition standard errors (or n.i. when unidentifiable), per-coupling sign status (&Delta;&chi;&sup2;), and residual sparklines.</p>\n");
+    html.push_str("<p class=\"panel-caption\">Quantum-mechanical spin-Hamiltonian fits from H-H topology and structure-free first-order fits, reporting eigendecomposition standard errors (or n.i. when unidentifiable), per-coupling sign status (&Delta;&chi;&sup2;), and residual sparklines. Reported SEs and &Delta;&chi;&sup2; values are conditional on held-fixed partner shifts and fixed background J values.</p>\n");
 
     if ctx.multiplets.is_empty() {
         html.push_str(
@@ -3179,8 +3349,9 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
         lbl
     }
 
+    let reconciled = reconcile_multiplet_coupling_signs(&ctx.multiplets);
     html.push_str("<div class=\"table-scroll\">\n<table class=\"dossier-table\">\n<thead><tr><th>Multiplet</th><th>Window (ppm)</th><th>Spins (&delta; &plusmn; SE)</th><th>J Couplings (Hz &plusmn; SE)</th><th>FWHM / &eta;</th><th>Fit Quality</th><th>Linked Atoms</th><th>Status</th><th>Actions</th></tr></thead>\n<tbody>\n");
-    for m in &ctx.multiplets {
+    for (m_idx, m) in ctx.multiplets.iter().enumerate() {
         let fit = &m.data.fit;
         let is_provisional = fit.iterations == 0 && !fit.converged;
         let is_first_order = fit.fit_model == MultipletFitModel::FirstOrder;
@@ -3255,6 +3426,8 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
         }
 
         let grouped_c = fit.grouped_couplings();
+        let rec_row = reconciled.get(m_idx);
+        let mut any_reconciled = false;
         let mut couplings_html: Vec<String> = grouped_c
             .iter()
             .enumerate()
@@ -3273,39 +3446,64 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
                         escape_html(&gc.label),
                     )
                 } else {
-                    let tip = match gc.sign_status {
-                        CouplingSignStatus::GaugeRelative => format!(
-                            "Sign measured relative to convention (global J -> -J is invariant in 1D); delta_chi2={:.2}",
-                            gc.delta_chi2
-                        ),
-                        CouplingSignStatus::Undetermined => format!(
-                            "Only magnitude |J| is measurable from this 1D spectrum (delta_chi2={:.2})",
-                            gc.delta_chi2
-                        ),
-                        CouplingSignStatus::Determined => format!(
-                            "Sign determined (delta_chi2={:.2})",
-                            gc.delta_chi2
-                        ),
+                    let rec_opt = rec_row.and_then(|r| r.get(k)).and_then(|x| x.as_ref());
+                    let (eff_status, eff_j, badge_text, tip) = if let Some(rec) = rec_opt {
+                        any_reconciled = true;
+                        (
+                            rec.status,
+                            rec.effective_j_hz,
+                            format!(
+                                "{} · from {} Δχ²={:.1}",
+                                rec.status.short_label(),
+                                rec.source_label,
+                                rec.source_delta_chi2
+                            ),
+                            format!(
+                                "Sign reconciled from reciprocal fit of {} (Δχ²={:.2}); local fit Δχ²={:.2} was below threshold",
+                                rec.source_label, rec.source_delta_chi2, gc.delta_chi2
+                            ),
+                        )
+                    } else {
+                        let tip = match gc.sign_status {
+                            CouplingSignStatus::GaugeRelative => format!(
+                                "Sign measured relative to convention (global J -> -J is invariant in 1D); delta_chi2={:.2}",
+                                gc.delta_chi2
+                            ),
+                            CouplingSignStatus::Undetermined => format!(
+                                "Only magnitude |J| is measurable from this 1D spectrum (delta_chi2={:.2})",
+                                gc.delta_chi2
+                            ),
+                            CouplingSignStatus::Determined => format!(
+                                "Sign determined (delta_chi2={:.2})",
+                                gc.delta_chi2
+                            ),
+                        };
+                        (
+                            gc.sign_status,
+                            gc.j_hz,
+                            gc.sign_status.short_label().to_string(),
+                            tip,
+                        )
                     };
                     let status_pill = format!(
                         " <span class=\"badge badge-collective\" title=\"{}\">{}</span>",
                         escape_html(&tip),
-                        escape_html(gc.sign_status.short_label())
+                        escape_html(&badge_text)
                     );
-                    if gc.sign_status == CouplingSignStatus::Undetermined {
-                        let j_part = format!("<strong>|J| = {:.2}</strong>", gc.j_hz.abs());
+                    if eff_status == CouplingSignStatus::Undetermined {
+                        let j_part = format!("<strong>|J| = {:.2}</strong>", eff_j.abs());
                         let j_se = format_val_and_se_html(&j_part, "Hz", gc.se_hz, false);
                         format!(
                             "<div><code>{}</code>: {j_se}{status_pill}</div>",
                             escape_html(&gc.label),
                         )
                     } else {
-                        let sign_badge = if gc.j_hz < 0.0 {
+                        let sign_badge = if eff_j < 0.0 {
                             " <span class=\"j-neg-pill\">J&lt;0</span>"
                         } else {
                             ""
                         };
-                        let j_part = format!("<strong>{:+.2}</strong>", gc.j_hz);
+                        let j_part = format!("<strong>{:+.2}</strong>", eff_j);
                         let j_se = format_val_and_se_html(&j_part, "Hz", gc.se_hz, false);
                         format!(
                             "<div><code>{}</code>: {j_se}{sign_badge}{status_pill}</div>",
@@ -3315,18 +3513,34 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
                 }
             })
             .collect();
+        if let Some(fixed_line) = format_fixed_background_couplings(&fit.fitted_system) {
+            couplings_html.push(format!(
+                "<div class=\"muted\" style=\"margin-top:3px;\">{}</div>",
+                escape_html(&fixed_line)
+            ));
+        }
         for warn in &m.data.reciprocity_warnings {
             couplings_html.push(format!(
                 "<div class=\"badge badge-ambiguous\" style=\"margin-top:3px;\" title=\"Coupled partner signals disagree by > 0.05 Hz\">&Delta;J reciprocity: {}</div>",
                 escape_html(warn)
             ));
         }
-        let convention_html = if fit.sign_convention_note.trim().is_empty() {
+        let convention_note_effective = if any_reconciled
+            && fit
+                .sign_convention_note
+                .to_ascii_lowercase()
+                .contains("undetermined")
+        {
+            "Local fit |J| only; sign reconciled from reciprocal multiplet fit"
+        } else {
+            fit.sign_convention_note.as_str()
+        };
+        let convention_html = if convention_note_effective.trim().is_empty() {
             String::new()
         } else {
             format!(
                 "<div class=\"muted\" style=\"margin-top:4px;\">{}</div>",
-                escape_html(&fit.sign_convention_note)
+                escape_html(convention_note_effective)
             )
         };
 
@@ -3695,9 +3909,14 @@ fn render_html_referencing_and_residuals_panel(
     }
     html.push_str("</section>\n</div>\n");
 
+    let mut next_sub = b'c';
     if !input.fit_residual_windows.is_empty() {
+        let sub_lbl = next_sub as char;
+        next_sub += 1;
         html.push_str("<section class=\"panel\" id=\"panel-fit-residuals\">\n");
-        html.push_str("<h2>6c. Fit-Residual Windows (Fit-Quality Diagnostics)</h2>\n");
+        html.push_str(&format!(
+            "<h2>6{sub_lbl}. Fit-Residual Windows (Fit-Quality Diagnostics)</h2>\n"
+        ));
         html.push_str("<p class=\"panel-caption\">Residual excursions located inside already-fitted multiplet windows (lineshape/model discrepancy diagnostics, not unassigned peaks).</p>\n");
         html.push_str("<div class=\"table-scroll\">\n<table class=\"dossier-table\">\n<thead><tr><th>Window</th><th>Range (ppm)</th><th>RMS / Max |Res|</th><th>Class</th><th>Notes</th><th>Zoom</th></tr></thead>\n<tbody>\n");
         for win in &input.fit_residual_windows {
@@ -3720,8 +3939,11 @@ fn render_html_referencing_and_residuals_panel(
         html.push_str("</tbody>\n</table>\n</div>\n</section>\n");
     }
     if !input.solvent_reference_windows.is_empty() {
+        let sub_lbl = next_sub as char;
         html.push_str("<section class=\"panel\" id=\"panel-solvent-ref\">\n");
-        html.push_str("<h2>6d. Solvent &amp; Reference Peaks</h2>\n");
+        html.push_str(&format!(
+            "<h2>6{sub_lbl}. Solvent &amp; Reference Peaks</h2>\n"
+        ));
         html.push_str("<p class=\"panel-caption\">Identified solvent residual and chemical-shift reference signals (excluded from the unassigned-signal audit).</p>\n");
         html.push_str("<div class=\"table-scroll\">\n<table class=\"dossier-table\">\n<thead><tr><th>Window</th><th>Range (ppm)</th><th>RMS / Max |Res|</th><th>Class</th><th>Notes</th><th>Zoom</th></tr></thead>\n<tbody>\n");
         for win in &input.solvent_reference_windows {

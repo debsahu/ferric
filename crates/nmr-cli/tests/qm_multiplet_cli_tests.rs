@@ -860,3 +860,146 @@ fn cli_nmr1d_qm_fit_f1_ni_f5_clamped_warnings_unreliable_and_strict_exit() {
         "--strict must exit non-zero on non-converged / poor / bound-hit fit"
     );
 }
+
+#[test]
+fn cli_nmr1d_qm_fit_c1_spin_system_new_fields_roundtrip_and_deny_unknown() {
+    let tmp = ScopedTempDir::new("c1_fields_and_deny_unknown");
+    let field_mhz = 600.13;
+    let truth = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H-10#1", 4.340).with_shift_group(0),
+            QmSpin::new("H-10#2", 4.340).with_shift_group(0),
+            QmSpin::fixed_active("H-11#1", 1.370),
+            QmSpin::fixed_active("H-11#2", 1.370),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 2, 7.10).with_group(0),
+            QmCoupling::new(0, 3, 7.10).with_group(0),
+            QmCoupling::new(1, 2, 7.10).with_group(0),
+            QmCoupling::new(1, 3, 7.10).with_group(0),
+            QmCoupling::new(2, 3, 12.50).with_fixed(true),
+        ],
+        field_mhz,
+    };
+    let grid: Vec<f64> = (0..300).map(|i| 4.26 + (i as f64) * 0.0005).collect();
+    let tr = simulate_qm_transitions(&truth, 1e-7).unwrap();
+    let obs = evaluate_qm_spectrum(&grid, &tr, field_mhz, &QmLineshapeConfig::default());
+
+    let in_path = tmp.path.join("c1_roundtrip.json");
+    let out_json = tmp.path.join("c1_report.json");
+    let out_tsv = tmp.path.join("c1_report.tsv");
+    let payload = json!({
+        "name": "c1_roundtrip",
+        "field_mhz": field_mhz,
+        "ppm_grid": grid,
+        "observed": obs,
+        "spin_system": {
+            "spins": [
+                {"label": "H-10#1", "shift_ppm": 4.342, "active": true, "fixed_shift": false, "shift_group": 0},
+                {"label": "H-10#2", "shift_ppm": 4.342, "active": true, "fixed_shift": false, "shift_group": 0},
+                {"label": "H-11#1", "shift_ppm": 1.370, "active": true, "fixed_shift": true},
+                {"label": "H-11#2", "shift_ppm": 1.370, "active": true, "fixed_shift": true}
+            ],
+            "couplings": [
+                {"spin_i": 0, "spin_j": 2, "j_hz": 6.95, "coupling_group": 0, "fixed": false},
+                {"spin_i": 0, "spin_j": 3, "j_hz": 6.95, "coupling_group": 0},
+                {"spin_i": 1, "spin_j": 2, "j_hz": 6.95, "coupling_group": 0},
+                {"spin_i": 3, "spin_j": 1, "j_hz": 6.95, "coupling_group": 0},
+                {"spin_i": 2, "spin_j": 3, "j_hz": 12.50, "fixed": true}
+            ]
+        }
+    });
+    fs::write(&in_path, serde_json::to_string(&payload).unwrap()).unwrap();
+    let run = Command::new(ferric_bin())
+        .args([
+            "nmr1d",
+            "qm-fit",
+            "--in",
+            in_path.to_str().unwrap(),
+            "--json-out",
+            out_json.to_str().unwrap(),
+            "--out",
+            out_tsv.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run qm-fit c1 roundtrip");
+    assert!(
+        run.status.success(),
+        "C1 roundtrip failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let rep: Value = serde_json::from_str(&fs::read_to_string(&out_json).unwrap()).unwrap();
+    let spins = rep["fit_result"]["fitted_system"]["spins"]
+        .as_array()
+        .unwrap();
+    assert_eq!(spins[0]["fixed_shift"], false);
+    assert_eq!(spins[0]["shift_group"], 0);
+    assert_eq!(spins[1]["shift_group"], 0);
+    assert_eq!(spins[2]["fixed_shift"], true);
+    assert!(
+        (spins[2]["shift_ppm"].as_f64().unwrap() - 1.370).abs() < 1e-12,
+        "fixed_shift=true spin must remain locked at 1.370 ppm"
+    );
+    let couplings = rep["fit_result"]["fitted_system"]["couplings"]
+        .as_array()
+        .unwrap();
+    assert_eq!(couplings[0]["coupling_group"], 0);
+    assert_eq!(couplings[0]["fixed"], false);
+    // Reversed spin_i > spin_j input still preserves coupling_group=0
+    assert_eq!(couplings[3]["coupling_group"], 0);
+    assert_eq!(couplings[4]["fixed"], true);
+    assert!(
+        (couplings[4]["j_hz"].as_f64().unwrap() - 12.50).abs() < 1e-12,
+        "fixed=true coupling must remain locked at 12.50 Hz"
+    );
+    let tsv = fs::read_to_string(&out_tsv).unwrap();
+    assert!(
+        tsv.contains("coupling[4] pair=2-3 (H-11#1-H-11#2); j_hz=12.5000; j_se_hz=fixed"),
+        "expected fixed coupling SE reported as fixed in TSV: {tsv}"
+    );
+
+    // Fail-closed rejection on unknown JSON keys on QmSpinInputJson and QmCouplingInputJson
+    let bad_spin_path = tmp.path.join("c1_bad_spin.json");
+    let mut bad_spin_payload = payload.clone();
+    bad_spin_payload["spin_system"]["spins"][0]["unexpected_spin_key"] = json!(true);
+    fs::write(
+        &bad_spin_path,
+        serde_json::to_string(&bad_spin_payload).unwrap(),
+    )
+    .unwrap();
+    let bad_spin_out = Command::new(ferric_bin())
+        .args(["nmr1d", "qm-fit", "--in", bad_spin_path.to_str().unwrap()])
+        .output()
+        .expect("run unknown spin key");
+    assert!(
+        !bad_spin_out.status.success(),
+        "unknown field on spin JSON must fail closed"
+    );
+    let bad_spin_err = String::from_utf8_lossy(&bad_spin_out.stderr);
+    assert!(
+        bad_spin_err.contains("unknown field"),
+        "expected serde unknown field diagnostic on spin JSON, got: {bad_spin_err}"
+    );
+
+    let bad_coupl_path = tmp.path.join("c1_bad_coupling.json");
+    let mut bad_coupl_payload = payload;
+    bad_coupl_payload["spin_system"]["couplings"][0]["unexpected_coupling_key"] = json!(123);
+    fs::write(
+        &bad_coupl_path,
+        serde_json::to_string(&bad_coupl_payload).unwrap(),
+    )
+    .unwrap();
+    let bad_coupl_out = Command::new(ferric_bin())
+        .args(["nmr1d", "qm-fit", "--in", bad_coupl_path.to_str().unwrap()])
+        .output()
+        .expect("run unknown coupling key");
+    assert!(
+        !bad_coupl_out.status.success(),
+        "unknown field on coupling JSON must fail closed"
+    );
+    let bad_coupl_err = String::from_utf8_lossy(&bad_coupl_out.stderr);
+    assert!(
+        bad_coupl_err.contains("unknown field"),
+        "expected serde unknown field diagnostic on coupling JSON, got: {bad_coupl_err}"
+    );
+}

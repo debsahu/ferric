@@ -824,14 +824,14 @@ pub fn build_showcase_small_molecule_1h_trace() -> (Trace1d, Vec<RoiRegion1d>) {
     add_complex_lorentzian(&mut real, &mut imag, &axis, 7.260, 1.05, 0.14);
     add_complex_lorentzian(&mut real, &mut imag, &axis, 0.000, 1.00, 0.18);
 
-    // Deterministic low-amplitude thermal baseline noise (~2800:1 SNR)
+    // Deterministic symmetric zero-mean thermal baseline noise (sigma ~ 0.0065)
     let mut seed_state = 0x5EED_1D01_u64;
     for r in &mut real {
         seed_state = seed_state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        let u = ((seed_state >> 33) as f64 / (u32::MAX as f64)) - 0.5;
-        *r += u * 0.045;
+        let u = ((seed_state >> 32) as f64 / (u32::MAX as f64)) - 0.5;
+        *r += u * 0.0225;
     }
 
     let mut spec = Spectrum1D::new(
@@ -897,8 +897,8 @@ pub fn build_showcase_small_molecule_13c_trace() -> Trace1d {
         seed_state = seed_state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        let u = ((seed_state >> 33) as f64 / (u32::MAX as f64)) - 0.5;
-        *r += u * 0.025;
+        let u = ((seed_state >> 32) as f64 / (u32::MAX as f64)) - 0.5;
+        *r += u * 0.0125;
     }
 
     let mut spec = Spectrum1D::new(
@@ -974,14 +974,14 @@ pub fn build_showcase_small_molecule_cosy_2d() -> Spectrum2D {
         add_peak_2d(pb, pa, amp, 0.020, 0.026);
     }
 
-    // Deterministic subtle noise floor so MAD contour estimator locks cleanly
+    // Deterministic subtle symmetric zero-mean noise floor so MAD contour estimator locks cleanly
     let mut seed_state = 0xC051_2D03_u64;
     for v in &mut data {
         seed_state = seed_state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        let u = ((seed_state >> 33) as f32 / (u32::MAX as f32)) - 0.5;
-        *v += u * 1.4;
+        let u = ((seed_state >> 32) as f32 / (u32::MAX as f32)) - 0.5;
+        *v += u * 0.7;
     }
 
     Spectrum2D {

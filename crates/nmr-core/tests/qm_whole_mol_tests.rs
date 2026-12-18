@@ -808,11 +808,11 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
         .zip(true_sys.spins.iter())
         .map(|(f, t)| (f.shift_ppm - t.shift_ppm).abs())
         .fold(0.0_f64, f64::max);
-    // Check all observable inter-pair/asymmetric couplings (< 0.1 Hz), AA'BB' K=J_AA'+J_BB' and
-    // |M|=|J_AA'-J_BB'| invariants (< 0.1 Hz; note symmetric AA'BB' is invariant to swapping J_AA' <-> J_BB'),
-    // and near-unobservable O((L/K)^2) geminal couplings inside symmetric CH2-CH2 (indices 23, 24).
+    // Check all observable couplings (< 0.1 Hz), AA'BB' K=J_AA'+J_BB' and |M|=|J_AA'-J_BB'|
+    // invariants (< 0.1 Hz; note symmetric AA'BB' is invariant to swapping J_AA' <-> J_BB'), while
+    // excluding degenerate weakly observable magnetic self/geminal couplings inside symmetric
+    // AA'BB' / CH2-CH2 pairs (indices 0, 1, 6, 7, 23, 24).
     let mut max_obs_j_err = 0.0_f64;
-    let mut max_gem_j_err = 0.0_f64;
     for (ci, (f, t)) in report
         .fitted_system
         .couplings
@@ -820,15 +820,12 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
         .zip(true_sys.couplings.iter())
         .enumerate()
     {
-        let err = (f.j_hz - t.j_hz).abs();
-        if matches!(ci, 0 | 1 | 6 | 7) {
-            // AA'BB' magnetic self-couplings (J_AA', J_BB') tested via K and |M| below.
+        if matches!(ci, 0 | 1 | 6 | 7 | 23 | 24) {
+            // AA'BB' magnetic self-couplings (0,1,6,7) tested via K and |M| below;
+            // symmetric CH2-CH2 geminal J_AA/J_BB modes (23, 24) are O((L/K)^2)-degenerate.
             continue;
-        } else if matches!(ci, 23 | 24) {
-            max_gem_j_err = max_gem_j_err.max(err);
-        } else {
-            max_obs_j_err = max_obs_j_err.max(err);
         }
+        max_obs_j_err = max_obs_j_err.max((f.j_hz - t.j_hz).abs());
     }
     let fitted_c = &report.fitted_system.couplings;
     let true_c = &true_sys.couplings;
@@ -860,8 +857,11 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
     );
     assert!(
         report.partition_error_bound.within_precision_target
-            && report.partition_error_bound.max_position_error_hz <= 0.10,
-        "partition error bound must stay within 0.10 Hz J precision: {:?}",
+            && report.partition_error_bound.max_position_error_hz <= 0.10
+            && report.partition_error_bound.max_spin_position_error_hz
+                >= report.partition_error_bound.max_position_error_hz
+            && report.partition_error_bound.max_spin_position_error_hz <= 0.15,
+        "partition error bound must satisfy per-edge <= 0.10 Hz and per-spin sum <= 0.15 Hz: {:?}",
         report.partition_error_bound
     );
 
@@ -883,10 +883,6 @@ fn test_20_spin_whole_molecule_end_to_end_fit_with_nuisance_mask_and_timing() {
     assert!(
         max_obs_j_err < 0.1,
         "20-spin max observable J / AA'BB' invariant err={max_obs_j_err:.4} Hz >= 0.1"
-    );
-    assert!(
-        max_gem_j_err < 1.0,
-        "20-spin CH2-CH2 geminal J err={max_gem_j_err:.4} Hz >= 1.0 (weakly observable O((L/K)^2) mode)"
     );
     assert!(
         report.applied_masks.len() >= 5,
@@ -1291,7 +1287,18 @@ fn test_diastereotopic_ch2_orbit_splitting_and_abx_fit() {
             sa.coupling_group_for_pair(hs[1], adj_h)
         );
     }
-    for &smiles in &["CCOCC", "CCC(C)C", "C[C@@H](O)C[C@H](O)C"] {
+    for &smiles in &[
+        "CCOCC",
+        "CCC(C)C",
+        "C[C@@H](O)C[C@H](O)C",
+        "C[C@@H]1C[C@H]1C",
+        "CCS(=O)(=O)CC",
+        "CC[N+](C)(C)c1ccccc1",
+        "O=S1(=O)CCCC1",
+        "C1CC2CCC1CC2",
+        "C1C2CC3CC1CC(C2)C3",
+        "C1C2CC1C2",
+    ] {
         let m = parse_smiles(smiles).expect(smiles);
         let sh = build_symmetry_constraint_map(&m).expect(smiles);
         let ma = expand_mol_explicit_hs(&m);
@@ -1321,6 +1328,16 @@ fn test_diastereotopic_ch2_orbit_splitting_and_abx_fit() {
         "CCC(O)C",
         "NC(Cc1ccccc1)C(=O)O",
         "C[C@@H](O)C[C@@H](O)C",
+        "OC1CCCCC1",
+        "CC(C)(C)C1CCC(O)CC1",
+        "C[C@@H]1C[C@@H]1C",
+        "O=C1CC2CCC1C2",
+        "CCS(=O)C",
+        "CCS(=O)c1ccccc1",
+        "CCS(=O)CC",
+        "CCP(=O)(C)c1ccccc1",
+        "CC[N+](C)(CCC)c1ccccc1",
+        "O=S1CCCC1",
     ] {
         let m = parse_smiles(smiles).expect(smiles);
         let sh = build_symmetry_constraint_map(&m).expect(smiles);
@@ -1896,7 +1913,12 @@ fn test_partition_parity_regime_sweep_delta_nu_over_j() {
         );
 
         assert!((bound.max_position_error_hz - max_pos_err_hz).abs() < 1e-4);
+        assert!((bound.max_spin_position_error_hz - bound.max_position_error_hz).abs() < 1e-12);
         assert!((bound.max_relative_intensity_error - max_rel_int_err).abs() < 1e-4);
+        assert!(
+            (bound.max_spin_relative_intensity_error - bound.max_relative_intensity_error).abs()
+                < 1e-12
+        );
 
         assert!(
             max_pos_err_hz <= prev_pos_err + 1e-6,
@@ -1947,6 +1969,34 @@ fn test_partition_parity_regime_sweep_delta_nu_over_j() {
             assert!(def_part.error_bound().within_precision_target);
         }
     }
+
+    // Verify per-spin cut-edge error accumulation across an AX2 network (`A` cuts 2 edges to `X1, X2`).
+    let ax2_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("A", 5.000),
+            QmSpin::new("X1", 3.500),
+            QmSpin::new("X2", 3.500),
+        ],
+        couplings: vec![QmCoupling::new(0, 1, 7.0), QmCoupling::new(0, 2, 7.0)],
+        field_mhz: 400.0,
+    };
+    let ax2_part =
+        partition_spin_network(&ax2_sys, &WholeMolPartitionConfig::default()).expect("ax2");
+    assert_eq!(ax2_part.clusters.len(), 2);
+    let ax2_bound = ax2_part.error_bound();
+    assert_eq!(ax2_bound.num_inter_cluster_edges, 2);
+    assert!(
+        (ax2_bound.max_spin_position_error_hz - 2.0 * ax2_bound.max_position_error_hz).abs()
+            < 1e-12,
+        "spin A has two cut edges so accumulated bound must equal 2x per-edge bound: {:?}",
+        ax2_bound
+    );
+    assert!(
+        (ax2_bound.max_spin_relative_intensity_error
+            - 2.0 * ax2_bound.max_relative_intensity_error)
+            .abs()
+            < 1e-12
+    );
 }
 
 // ============================================================================

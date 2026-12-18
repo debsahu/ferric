@@ -2064,18 +2064,28 @@ fn default_spin_active() -> bool {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QmSpinInputJson {
     label: String,
     shift_ppm: f64,
     #[serde(default = "default_spin_active")]
     active: bool,
+    #[serde(default)]
+    fixed_shift: bool,
+    #[serde(default)]
+    shift_group: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QmCouplingInputJson {
     spin_i: usize,
     spin_j: usize,
     j_hz: f64,
+    #[serde(default)]
+    fixed: bool,
+    #[serde(default)]
+    coupling_group: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2576,24 +2586,17 @@ fn build_qm_spin_system(
             label: s.label.clone(),
             shift_ppm: s.shift_ppm,
             active: s.active,
-            fixed_shift: false,
-            shift_group: None,
+            fixed_shift: s.fixed_shift,
+            shift_group: s.shift_group,
         })
         .collect();
     let couplings = couplings_in
         .iter()
         .map(|c| {
-            if c.spin_i <= c.spin_j {
-                QmCoupling {
-                    spin_i: c.spin_i,
-                    spin_j: c.spin_j,
-                    j_hz: c.j_hz,
-                    coupling_group: None,
-                    fixed: false,
-                }
-            } else {
-                QmCoupling::new(c.spin_i, c.spin_j, c.j_hz)
-            }
+            let mut q = QmCoupling::new(c.spin_i, c.spin_j, c.j_hz);
+            q.coupling_group = c.coupling_group;
+            q.fixed = c.fixed;
+            q
         })
         .collect();
 
@@ -2653,7 +2656,7 @@ fn write_qm_fit_tsv(path: &Path, report: &QmFitCliReport) -> Result<(), String> 
         ));
     }
     for (idx, c) in res.fitted_system.couplings.iter().enumerate() {
-        let se_str = if !report.fit_config.fit_couplings {
+        let se_str = if !report.fit_config.fit_couplings || c.fixed {
             "fixed".to_string()
         } else {
             match res.param_std_errors.coupling_se(idx) {
@@ -3148,7 +3151,7 @@ fn run_nmr1d_qm_fit(args: &[String]) -> Result<(), String> {
         }
     }
     for (idx, c) in res.fitted_system.couplings.iter().enumerate() {
-        let se_str = if !report.fit_config.fit_couplings {
+        let se_str = if !report.fit_config.fit_couplings || c.fixed {
             "fixed".to_string()
         } else {
             match res.param_std_errors.coupling_se(idx) {

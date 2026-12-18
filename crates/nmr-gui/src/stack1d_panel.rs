@@ -11030,6 +11030,43 @@ fn accumulate_polyline_ink_bins(
     }
 }
 
+fn segment_intersects_rect(a: egui::Pos2, b: egui::Pos2, r: egui::Rect) -> bool {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+    for (p, q) in [
+        (-dx, a.x - r.left()),
+        (dx, r.right() - a.x),
+        (-dy, a.y - r.top()),
+        (dy, r.bottom() - a.y),
+    ] {
+        if p.abs() <= 1e-6 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > t1 {
+                    return false;
+                }
+                if t > t0 {
+                    t0 = t;
+                }
+            } else {
+                if t < t0 {
+                    return false;
+                }
+                if t < t1 {
+                    t1 = t;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
 fn compute_1d_peak_flag_layout(
     painter: &egui::Painter,
     state: &Stack1dState,
@@ -11130,6 +11167,8 @@ fn compute_1d_peak_flag_layout(
             .size();
         let priority = if is_sel {
             1.0e30
+        } else if !pk.is_solvent_or_impurity {
+            1.0e6 + (pk.height.abs() as f32).max(1e-6)
         } else {
             (pk.height.abs() as f32).max(1e-6)
         };
@@ -11207,8 +11246,18 @@ fn compute_1d_peak_flag_layout(
             egui::vec2(0.0, -8.0 - 8.0 * step),
             egui::vec2(0.0, -8.0 - 9.0 * step),
             egui::vec2(0.0, -8.0 - 10.0 * step),
+            egui::vec2(-side_x, -8.0 - 3.0 * step),
+            egui::vec2(side_x, -8.0 - 3.0 * step),
             egui::vec2(-side_x * 1.4, -8.0 - 4.0 * step),
             egui::vec2(side_x * 1.4, -8.0 - 4.0 * step),
+            egui::vec2(-side_x * 1.4, -8.0 - 2.0 * step),
+            egui::vec2(side_x * 1.4, -8.0 - 2.0 * step),
+            egui::vec2(-side_x, -8.0 - 6.0 * step),
+            egui::vec2(side_x, -8.0 - 6.0 * step),
+            egui::vec2(-side_x, -8.0 - 8.0 * step),
+            egui::vec2(side_x, -8.0 - 8.0 * step),
+            egui::vec2(-side_x, -8.0 - 10.0 * step),
+            egui::vec2(side_x, -8.0 - 10.0 * step),
         ]);
         let anchor = egui::pos2(sx, apex_y);
         let mut chosen_r: Option<egui::Rect> = None;
@@ -11233,11 +11282,12 @@ fn compute_1d_peak_flag_layout(
             }
             let stem_top_x = sx.clamp(r.left() + 3.0, r.right() - 3.0);
             if apex_y - 2.0 > r.bottom() + 2.0 {
-                let stem_chk = egui::Rect::from_min_max(
-                    egui::pos2(sx.min(stem_top_x) - 1.5, r.bottom() + 2.0),
-                    egui::pos2(sx.max(stem_top_x) + 1.5, apex_y - 2.0),
-                );
-                if placed_rects.iter().any(|pr| pr.intersects(stem_chk)) {
+                let p_bot = egui::pos2(sx, apex_y - 2.0);
+                let p_top = egui::pos2(stem_top_x, r.bottom() + 2.0);
+                if placed_rects
+                    .iter()
+                    .any(|pr| segment_intersects_rect(p_bot, p_top, pr.expand(0.5)))
+                {
                     continue;
                 }
             }
@@ -12936,37 +12986,69 @@ fn draw_small_molecule_zone2_inspector(
                                                     .weak(),
                                                 );
                                             }
-                                            if let Some(status_ref) = sig.coupling_sign_status.get(k) {
-                                                let sl = status_ref.short_label();
-                                                let s_tip = match status_ref {
-                                                    CouplingSignStatus::Determined => {
-                                                        "Sign determined directly by second-order asymmetry (Δχ² test)."
-                                                    }
-                                                    CouplingSignStatus::GaugeRelative => {
-                                                        "Sign measured relative to the reference coupling; the global sign is a convention."
-                                                    }
-                                                    CouplingSignStatus::Undetermined => {
-                                                        "Only the magnitude can be measured from this 1D spectrum."
-                                                    }
-                                                };
-                                                ui.label(
-                                                    egui::RichText::new(format!("[{sl}]"))
-                                                        .size(11.0)
-                                                        .monospace()
-                                                        .strong(),
+                                            let fmt_dc2 = |v: f64| -> String {
+                                                if v >= 1000.0 {
+                                                    format!("{v:.1e}")
+                                                } else {
+                                                    format!("{v:.1}")
+                                                }
+                                            };
+                                            let status_ref = sig.coupling_sign_status.get(k);
+                                            let dc2_opt = dchi2_vec.get(k).copied();
+                                            let (badge_txt, badge_tip) = match (status_ref, dc2_opt) {
+                                                (Some(st_r), Some(dc2)) => {
+                                                    let sl = st_r.short_label();
+                                                    let s_tip = match st_r {
+                                                        CouplingSignStatus::Determined => {
+                                                            "Sign determined directly by second-order asymmetry (Δχ² test)."
+                                                        }
+                                                        CouplingSignStatus::GaugeRelative => {
+                                                            "Sign measured relative to the reference coupling; the global sign is a convention."
+                                                        }
+                                                        CouplingSignStatus::Undetermined => {
+                                                            "Only the magnitude can be measured from this 1D spectrum."
+                                                        }
+                                                    };
+                                                    (
+                                                        Some(format!("[{sl}] Δχ²={}", fmt_dc2(dc2))),
+                                                        format!(
+                                                            "{s_tip}\nΔχ²: change in weighted chi-squared when flipping this coupling's sign."
+                                                        ),
+                                                    )
+                                                }
+                                                (Some(st_r), None) => {
+                                                    let sl = st_r.short_label();
+                                                    let s_tip = match st_r {
+                                                        CouplingSignStatus::Determined => {
+                                                            "Sign determined directly by second-order asymmetry (Δχ² test)."
+                                                        }
+                                                        CouplingSignStatus::GaugeRelative => {
+                                                            "Sign measured relative to the reference coupling; the global sign is a convention."
+                                                        }
+                                                        CouplingSignStatus::Undetermined => {
+                                                            "Only the magnitude can be measured from this 1D spectrum."
+                                                        }
+                                                    };
+                                                    (Some(format!("[{sl}]")), s_tip.to_string())
+                                                }
+                                                (None, Some(dc2)) => (
+                                                    Some(format!("Δχ²={}", fmt_dc2(dc2))),
+                                                    "Change in weighted chi-squared when flipping this coupling's sign."
+                                                        .to_string(),
+                                                ),
+                                                (None, None) => (None, String::new()),
+                                            };
+                                            if let Some(b_txt) = badge_txt {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(b_txt)
+                                                            .size(11.0)
+                                                            .monospace()
+                                                            .strong(),
+                                                    )
+                                                    .wrap_mode(egui::TextWrapMode::Extend),
                                                 )
-                                                .on_hover_text(s_tip);
-                                            }
-                                            if let Some(dc2) = dchi2_vec.get(k).copied() {
-                                                ui.label(
-                                                    egui::RichText::new(format!("Δχ²={dc2:.1}"))
-                                                        .size(11.0)
-                                                        .monospace()
-                                                        .weak(),
-                                                )
-                                                .on_hover_text(
-                                                    "Change in weighted chi-squared when flipping this coupling's sign.",
-                                                );
+                                                .on_hover_text(badge_tip);
                                             }
                                         }
                                     });
@@ -13495,7 +13577,7 @@ pub fn render_small_molecule_3zone_workbench(
         } else {
             egui::Color32::from_rgb(16, 185, 129)
         };
-        let toast_w = 420.0_f32.min((wb_anchor.width() * 0.42).max(200.0));
+        let toast_w = (wb_anchor.width() - 24.0).clamp(220.0, 600.0);
         egui::Area::new(egui::Id::unique("sm_workbench_export_toast_overlay"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::RIGHT_TOP)
@@ -13504,20 +13586,25 @@ pub fn render_small_molecule_3zone_workbench(
                 egui::Frame::new()
                     .fill(fill)
                     .corner_radius(4.0)
-                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
                     .stroke(egui::Stroke::new(1.0, stroke_col))
                     .show(ui, |ui| {
                         ui.set_max_width(toast_w);
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&toast_msg)
-                                        .size(11.5)
-                                        .strong()
-                                        .color(txt_col),
+                            let label_max_w = (toast_w - 28.0).max(150.0);
+                            ui.vertical(|ui| {
+                                ui.set_max_width(label_max_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&toast_msg)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(txt_col),
+                                    )
+                                    .wrap(),
                                 )
-                                .truncate(),
-                            );
+                                .on_hover_text(&toast_msg);
+                            });
                             if ui.small_button("×").clicked() {
                                 dismiss = true;
                             }
@@ -14959,6 +15046,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         state.last_lasso_caption_rect = Some(*cap_rect);
     }
 
+    let mut residual_ink_rects: Vec<egui::Rect> = Vec::new();
     // Render Mode Body
     if state.view_mode == Stack1dViewMode::Pseudo2dHeatmap {
         let tex_w = (plot_rect.width().round() as usize).clamp(64, 2048);
@@ -15021,6 +15109,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         let n_ink_bins = ((plot_rect.width() / 4.0).ceil() as usize).clamp(1, 512);
         let mut ink_bins = vec![(f32::INFINITY, f32::NEG_INFINITY); n_ink_bins];
         let mut mirror_bins = vec![(f32::INFINITY, f32::NEG_INFINITY); n_ink_bins];
+        let mut residual_bins = vec![(f32::INFINITY, f32::NEG_INFINITY); n_ink_bins];
 
         for (stack_ord, &t_idx) in vis_indices.iter().enumerate() {
             let tr = &state.traces[t_idx];
@@ -15269,6 +15358,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                             egui::pos2(ppm_to_screen_x(p), res_base_y - (r * y_px_per_unit) as f32)
                         })
                         .collect();
+                    accumulate_polyline_ink_bins(&res_pts, plot_rect, 4.0, &mut residual_bins);
                     plot_painter.add(egui::Shape::line(res_pts, egui::Stroke::new(1.25, res_col)));
                     let (res_pos, res_align) = if plot_rect.bottom() - res_base_y >= 16.0 {
                         (
@@ -15316,6 +15406,16 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                         egui::pos2(bx0, (ymin - 1.5).max(plot_rect.top())),
                         egui::pos2(bx1, (ymax + 1.5).min(plot_rect.bottom())),
                     ));
+            }
+        }
+        for (bi, &(ymin, ymax)) in residual_bins.iter().enumerate() {
+            if ymin.is_finite() && ymax.is_finite() && ymax >= ymin {
+                let bx0 = plot_rect.left() + (bi as f32) * 4.0;
+                let bx1 = (bx0 + 4.0).min(plot_rect.right());
+                residual_ink_rects.push(egui::Rect::from_min_max(
+                    egui::pos2(bx0, (ymin - 1.5).max(plot_rect.top())),
+                    egui::pos2(bx1, (ymax + 1.5).min(plot_rect.bottom())),
+                ));
             }
         }
     }
@@ -15437,17 +15537,23 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         };
         let stem_top_x = sx.clamp(rect.left() + 3.0, rect.right() - 3.0);
         if *apex_y - 2.0 > rect.bottom() + 1.0 {
+            let p_bot = egui::pos2(*sx, *apex_y - 2.0);
+            let p_top = egui::pos2(stem_top_x, rect.bottom() + 1.0);
             plot_painter.line_segment(
-                [
-                    egui::pos2(*sx, *apex_y - 2.0),
-                    egui::pos2(stem_top_x, rect.bottom() + 1.0),
-                ],
+                [p_bot, p_top],
                 egui::Stroke::new(if is_sel { 1.5 } else { 1.0 }, tick_col),
             );
-            state.last_spectrum_ink_rects.push(egui::Rect::from_min_max(
-                egui::pos2(sx.min(stem_top_x) - 0.5, rect.bottom() + 1.0),
-                egui::pos2(sx.max(stem_top_x) + 0.5, *apex_y - 2.0),
-            ));
+            let n_segs = if (*sx - stem_top_x).abs() > 2.0 { 6 } else { 1 };
+            for si in 0..n_segs {
+                let t0 = (si as f32) / (n_segs as f32);
+                let t1 = ((si + 1) as f32) / (n_segs as f32);
+                let a = p_bot.lerp(p_top, t0);
+                let b = p_bot.lerp(p_top, t1);
+                state.last_spectrum_ink_rects.push(egui::Rect::from_min_max(
+                    egui::pos2(a.x.min(b.x) - 0.5, a.y.min(b.y)),
+                    egui::pos2(a.x.max(b.x) + 0.5, a.y.max(b.y)),
+                ));
+            }
         }
         plot_painter.text(
             rect.center(),
@@ -15607,7 +15713,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                         [egui::pos2(x1, ped_y - 3.0), egui::pos2(x1, ped_y)],
                         egui::Stroke::new(1.1, theme.integral_label),
                     );
-                    if (x1 - x0) >= 20.0 {
+                    if (x1 - x0) >= 12.0 {
                         pending_integral_labels.push((
                             0.5 * (x0 + x1),
                             format!("{h_val:.2}"),
@@ -15686,16 +15792,29 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                 )
                 .size();
             let anchor = egui::pos2(*cx, band_start_y);
+            let mut offsets = band_offsets_below(anchor, band_start_y, 0.0, g_size.y, 2);
+            let row0_y = offsets[0].y;
+            let dx_sm = 0.55 * g_size.x + 3.0;
+            let dx_lg = 0.95 * g_size.x + 4.0;
+            offsets.push(egui::vec2(-dx_sm, row0_y));
+            offsets.push(egui::vec2(dx_sm, row0_y));
+            if let Some(row1_off) = offsets.get(1).copied() {
+                offsets.push(egui::vec2(-dx_sm, row1_off.y));
+                offsets.push(egui::vec2(dx_sm, row1_off.y));
+            }
+            offsets.push(egui::vec2(-dx_lg, row0_y));
+            offsets.push(egui::vec2(dx_lg, row0_y));
             int_candidates.push(LabelCandidate {
                 anchor,
                 size: g_size,
                 priority: *prio,
-                offsets: band_offsets_below(anchor, band_start_y, 0.0, g_size.y, 1),
+                offsets,
             });
         }
         let mut int_obstacles = state.last_label_rects.clone();
         int_obstacles.extend(draw_obstacles.iter().copied());
         int_obstacles.extend(state.last_predicted_mirror_rects.iter().copied());
+        int_obstacles.extend(residual_ink_rects.iter().copied());
         let int_bounds = egui::Rect::from_min_max(
             egui::pos2(plot_rect.left() + 2.0, band_start_y),
             egui::pos2(plot_rect.right() - 2.0, plot_rect.bottom()),

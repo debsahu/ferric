@@ -615,47 +615,14 @@ impl QmFitResult {
         }
 
         let groups = collect_coupling_groups(&self.fitted_system);
-        let strip_equiv_suffix = |lbl: &str| -> String {
-            if let Some(pos) = lbl.rfind('#') {
-                if pos > 0 && lbl[pos + 1..].chars().all(|ch| ch.is_ascii_digit()) {
-                    return lbl[..pos].to_string();
-                }
-            }
-            lbl.to_string()
-        };
+        let strip_equiv_suffix = strip_equiv_hash_suffix;
         groups
             .into_iter()
             .map(|indices| {
                 let k0 = indices[0];
                 let c0 = &self.fitted_system.couplings[k0];
-                let mut distinct_i: Vec<usize> = Vec::new();
-                let mut distinct_j: Vec<usize> = Vec::new();
-                for &k in &indices {
-                    let c = &self.fitted_system.couplings[k];
-                    if !distinct_i.contains(&c.spin_i) {
-                        distinct_i.push(c.spin_i);
-                    }
-                    if !distinct_j.contains(&c.spin_j) {
-                        distinct_j.push(c.spin_j);
-                    }
-                }
-                let all_i_fixed = distinct_i.iter().all(|&idx| {
-                    self.fitted_system
-                        .spins
-                        .get(idx)
-                        .is_some_and(|s| s.fixed_shift)
-                });
-                let any_j_free = distinct_j.iter().any(|&idx| {
-                    self.fitted_system
-                        .spins
-                        .get(idx)
-                        .is_some_and(|s| !s.fixed_shift)
-                });
-                let (target_spins, partner_spins) = if all_i_fixed && any_j_free {
-                    (distinct_j, distinct_i)
-                } else {
-                    (distinct_i, distinct_j)
-                };
+                let (target_spins, partner_spins) =
+                    resolve_group_target_and_partner_spins(&self.fitted_system, &indices);
                 let s_i_raw = self
                     .fitted_system
                     .spins
@@ -706,6 +673,100 @@ impl QmFitResult {
             })
             .collect()
     }
+
+    /// Return canonical normalized `(target_base, partner_base)` spin-label pairs aligned 1:1 with
+    /// [`Self::grouped_couplings`], when both sides represent a single spin group label (e.g. `H-6` and `H-5`,
+    /// or `H-11` and `H-10` across `H-10_1/H-10_2`). Returns `None` for first-order entries or multi-site groups.
+    pub fn grouped_coupling_endpoints(&self) -> Vec<Option<(String, String)>> {
+        if self.fit_model == MultipletFitModel::FirstOrder || !self.first_order_couplings.is_empty()
+        {
+            return vec![None; self.first_order_couplings.len()];
+        }
+        let groups = collect_coupling_groups(&self.fitted_system);
+        groups
+            .into_iter()
+            .map(|indices| {
+                let (target_spins, partner_spins) =
+                    resolve_group_target_and_partner_spins(&self.fitted_system, &indices);
+                let target_bases: Vec<String> = target_spins
+                    .iter()
+                    .filter_map(|&idx| {
+                        self.fitted_system
+                            .spins
+                            .get(idx)
+                            .map(|s| strip_equiv_any_suffix(&s.label))
+                    })
+                    .collect();
+                let partner_bases: Vec<String> = partner_spins
+                    .iter()
+                    .filter_map(|&idx| {
+                        self.fitted_system
+                            .spins
+                            .get(idx)
+                            .map(|s| strip_equiv_any_suffix(&s.label))
+                    })
+                    .collect();
+                let t0 = target_bases.first()?.clone();
+                let p0 = partner_bases.first()?.clone();
+                if t0.is_empty()
+                    || p0.is_empty()
+                    || target_bases.iter().any(|x| x != &t0)
+                    || partner_bases.iter().any(|x| x != &p0)
+                {
+                    None
+                } else {
+                    Some((t0, p0))
+                }
+            })
+            .collect()
+    }
+}
+
+fn resolve_group_target_and_partner_spins(
+    system: &QmSpinSystem,
+    indices: &[usize],
+) -> (Vec<usize>, Vec<usize>) {
+    let mut distinct_i: Vec<usize> = Vec::new();
+    let mut distinct_j: Vec<usize> = Vec::new();
+    for &k in indices {
+        let c = &system.couplings[k];
+        if !distinct_i.contains(&c.spin_i) {
+            distinct_i.push(c.spin_i);
+        }
+        if !distinct_j.contains(&c.spin_j) {
+            distinct_j.push(c.spin_j);
+        }
+    }
+    let all_i_fixed = distinct_i
+        .iter()
+        .all(|&idx| system.spins.get(idx).is_some_and(|s| s.fixed_shift));
+    let any_j_free = distinct_j
+        .iter()
+        .any(|&idx| system.spins.get(idx).is_some_and(|s| !s.fixed_shift));
+    if all_i_fixed && any_j_free {
+        (distinct_j, distinct_i)
+    } else {
+        (distinct_i, distinct_j)
+    }
+}
+
+fn strip_equiv_hash_suffix(lbl: &str) -> String {
+    if let Some(pos) = lbl.rfind('#') {
+        if pos > 0 && lbl[pos + 1..].chars().all(|ch| ch.is_ascii_digit()) {
+            return lbl[..pos].to_string();
+        }
+    }
+    lbl.to_string()
+}
+
+fn strip_equiv_any_suffix(lbl: &str) -> String {
+    let trimmed = lbl.trim();
+    if let Some(pos) = trimmed.rfind('#').or_else(|| trimmed.rfind('_')) {
+        if pos > 0 && trimmed[pos + 1..].chars().all(|ch| ch.is_ascii_digit()) {
+            return trimmed[..pos].trim().to_string();
+        }
+    }
+    trimmed.to_string()
 }
 
 // ============================================================================
@@ -2408,11 +2469,15 @@ fn assess_coupling_sign_identifiability(
     });
 
     let note = if let Some(ref_idx) = any_ref {
-        let c = &best.system.couplings[ref_idx];
-        let s1 = &best.system.spins[c.spin_i].label;
-        let s2 = &best.system.spins[c.spin_j].label;
-        let cmp = if c.j_hz >= 0.0 { "> 0" } else { "< 0" };
-        format!("relative signs; global sign fixed so that {s1}-{s2} {cmp}")
+        if best.system.couplings.iter().any(|c| c.fixed) {
+            "signs relative to fixed background J (assumed > 0)".to_string()
+        } else {
+            let c = &best.system.couplings[ref_idx];
+            let s1 = &best.system.spins[c.spin_i].label;
+            let s2 = &best.system.spins[c.spin_j].label;
+            let cmp = if c.j_hz >= 0.0 { "> 0" } else { "< 0" };
+            format!("relative signs; global sign fixed so that {s1}-{s2} {cmp}")
+        }
     } else {
         "only |J| identifiable (coupling signs undetermined from 1D lineshape)".to_string()
     };

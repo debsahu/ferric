@@ -2797,6 +2797,7 @@ pub fn fit_qm_continuation(
         normalized_rms: full_rms / y_range,
         r_squared: full_r2,
         iterations: total_iters,
+        total_iterations_all_hypotheses: total_iters,
         converged: last_converged,
         stop_reason: last_stop,
         sign_flips_tested: 0,
@@ -2913,25 +2914,39 @@ pub struct SpinNetworkPartition {
 
 /// Analytical Pople–Schneider–Bernstein second-order weak-coupling partition error bounds across all
 /// cut inter-cluster couplings in a [`SpinNetworkPartition`] (`T30.10` / `W4`).
+///
+/// Reports both per-edge worst-case bounds (`max_position_error_hz`,
+/// `max_relative_intensity_error`) and per-spin accumulated bounds summed across all cut
+/// inter-cluster edges incident on each global spin (`max_spin_position_error_hz`,
+/// `max_spin_relative_intensity_error`). For a spin crossing a cluster boundary along a single edge
+/// both values coincide; for a spin coupled across a boundary to multiple partners (e.g. a methine
+/// adjacent to a partitioned `CH2`), the per-spin accumulated bound sums every incident edge.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PartitionErrorBound {
     /// Smallest `|Δν / J|` ratio across all cut inter-cluster edges (`f64::INFINITY` if none).
     pub min_delta_nu_over_j: f64,
-    /// Worst-case neglected second-order line-position shift `0.5 * (sqrt(Δν^2 + J^2) - |Δν|)` (Hz).
+    /// Worst-case single cut-edge neglected second-order line-position shift `0.5 * (sqrt(Δν^2 + J^2) - |Δν|)` (Hz).
     pub max_position_error_hz: f64,
-    /// Worst-case neglected relative line-intensity ("roofing") error `1 / (sqrt(1 + r^2) - 1)`.
+    /// Worst-case per-spin accumulated second-order line-position shift summed over all cut edges incident on a spin (Hz).
+    pub max_spin_position_error_hz: f64,
+    /// Worst-case single cut-edge neglected relative line-intensity ("roofing") error `1 / (sqrt(1 + r^2) - 1)`.
     pub max_relative_intensity_error: f64,
+    /// Worst-case per-spin accumulated relative intensity ("roofing") error summed over all cut edges incident on a spin.
+    pub max_spin_relative_intensity_error: f64,
     /// Number of active inter-cluster scalar couplings cut across cluster boundaries.
     pub num_inter_cluster_edges: usize,
-    /// `true` when `max_position_error_hz <= 0.10` Hz across all cut inter-cluster bridges.
+    /// `true` when every cut inter-cluster edge satisfies `max_position_error_hz <= 0.10` Hz.
     pub within_precision_target: bool,
 }
 
 /// Compute analytical Pople–Schneider–Bernstein weak-coupling error bounds for `partition`.
 pub fn estimate_partition_error_bound(partition: &SpinNetworkPartition) -> PartitionErrorBound {
+    let n_spins = partition.system.spins.len();
     let mut min_ratio = f64::INFINITY;
     let mut max_pos_err = 0.0_f64;
     let mut max_int_err = 0.0_f64;
+    let mut spin_pos_err = vec![0.0_f64; n_spins];
+    let mut spin_int_err = vec![0.0_f64; n_spins];
     let mut count = 0usize;
     let field = partition.system.field_mhz;
 
@@ -2961,12 +2976,24 @@ pub fn estimate_partition_error_bound(partition: &SpinNetworkPartition) -> Parti
             1.0
         };
         max_int_err = max_int_err.max(int_err);
+        if ic.global_spin_a < n_spins {
+            spin_pos_err[ic.global_spin_a] += pos_err;
+            spin_int_err[ic.global_spin_a] += int_err;
+        }
+        if ic.global_spin_b < n_spins {
+            spin_pos_err[ic.global_spin_b] += pos_err;
+            spin_int_err[ic.global_spin_b] += int_err;
+        }
     }
+    let max_spin_pos_err = spin_pos_err.into_iter().fold(0.0_f64, f64::max);
+    let max_spin_int_err = spin_int_err.into_iter().fold(0.0_f64, f64::max);
 
     PartitionErrorBound {
         min_delta_nu_over_j: min_ratio,
         max_position_error_hz: max_pos_err,
+        max_spin_position_error_hz: max_spin_pos_err,
         max_relative_intensity_error: max_int_err,
+        max_spin_relative_intensity_error: max_spin_int_err,
         num_inter_cluster_edges: count,
         within_precision_target: max_pos_err <= 0.10,
     }

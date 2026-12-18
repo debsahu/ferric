@@ -744,20 +744,90 @@ fn extract_component_submolecule(
     (sub, old_to_new)
 }
 
-/// Return `true` if ring atom `v` in `R` is an un-annotated tetrahedral stereogenic ring site
-/// with two non-equivalent exocyclic substituents `(e1 != e2)` (e.g. `CH(Me)` in methylcyclohexane
-/// or `CH(CH2OH)` in 1,3-dioxolane-4-methanol) breaking ring-plane symmetry.
+/// Return `(explicit_protiums, heavy_neighbors, implicit_protiums, has_lone_pair_fourth)` if
+/// atom `u` matches `stereo::perceive_center_pyramid`'s tetrahedral, sulfoxide/sulfonium, or
+/// phosphine stereocenter table (excluding aromatic atoms and atoms with triple/aromatic bonds).
+fn stereocenter_ligand_partition(
+    mol: &Molecule,
+    u: usize,
+) -> Option<(Vec<usize>, Vec<usize>, usize, bool)> {
+    let a = &mol.atoms[u];
+    if a.aromatic || !matches!(a.z, 5 | 6 | 7 | 14 | 15 | 16) {
+        return None;
+    }
+    let cov = mol.covalent_neighbors(u);
+    if !(3..=4).contains(&cov.len()) {
+        return None;
+    }
+    let mut double_count = 0usize;
+    let mut exp_prot = Vec::new();
+    let mut heavy_nbs = Vec::new();
+    for (nb, bi) in cov {
+        match mol.bonds[bi].kind {
+            BondKind::Triple | BondKind::Aromatic => return None,
+            BondKind::Double => double_count += 1,
+            _ => {}
+        }
+        let na = &mol.atoms[nb];
+        if na.z == 1 && na.isotope.is_none() {
+            exp_prot.push(nb);
+        } else {
+            heavy_nbs.push(nb);
+        }
+    }
+    let ih = mol.implicit_hydrogens(u);
+    let total_cov = exp_prot.len() + heavy_nbs.len();
+    let has_lone_pair_fourth = match (a.z, a.formal_charge, total_cov, double_count, ih) {
+        (6, 0, 4, 0, 0) | (6, 0, 3, 0, 1) => false,
+        (14, 0, 4, 0, 0) | (14, 0, 3, 0, 1) => false,
+        (7, 1, 4, 0, 0) | (7, 1, 3, 0, 1) => false,
+        (7, 0, 4, 1, 0) => false,
+        (5, -1, 4, 0, 0) => false,
+        (15, 1, 4, 0, 0) | (15, 0, 4, 1, 0) => false,
+        (15, 0, 3, 0, 0) => true,
+        (16, 0, 4, 2, 0) | (16, 1, 4, 1, 0) => false,
+        (16, 0, 3, 1, 0) | (16, 1, 3, 0, 0) => true,
+        _ => return None,
+    };
+    Some((exp_prot, heavy_nbs, ih as usize, has_lone_pair_fourth))
+}
+
+/// Return `true` if covalent bond `skip_bi` between `u` and `w` lies on at least one cycle.
+fn is_cycle_bond(mol: &Molecule, u: usize, w: usize, skip_bi: usize) -> bool {
+    let n = mol.atoms.len();
+    let mut visited = vec![false; n];
+    let mut queue = std::collections::VecDeque::new();
+    visited[u] = true;
+    queue.push_back(u);
+    while let Some(cur) = queue.pop_front() {
+        if cur == w {
+            return true;
+        }
+        for (nb, bi) in mol.covalent_neighbors(cur) {
+            if bi == skip_bi || visited[nb] {
+                continue;
+            }
+            visited[nb] = true;
+            queue.push_back(nb);
+        }
+    }
+    false
+}
+
+/// Return `true` if ring atom `v` in `R` is an un-annotated tetrahedral/pyramidal stereogenic ring
+/// site with two non-equivalent exocyclic substituents `(e1 != e2)` (e.g. `CH(Me)` in
+/// methylcyclohexane, `CH(CH2OH)` in 1,3-dioxolane-4-methanol, or ring `S(=O)`/`P(R)`/`[N+](R1)(R2)`)
+/// breaking ring-plane symmetry, while preserving symmetric bridged cage bridgeheads (norbornane C7,
+/// bicyclo[2.2.2]octane, bicyclo[1.1.1]pentane, adamantane).
 fn ring_atom_has_inequivalent_exocyclic_faces(
     mol: &Molecule,
     heavy_graph: &WeightedSymmetryGraph,
     m2g: &[Option<usize>],
+    orbs_c: &GraphSymmetryOrbits,
     ring_atoms: &[usize],
     v: usize,
 ) -> bool {
     let a = &mol.atoms[v];
-    if a.aromatic || !matches!(a.z, 6 | 14 | 15 | 16) {
-        return false;
-    }
     if a.parity.is_some()
         || mol.bonds.iter().any(|b| {
             (b.a == v || b.b == v) && b.kind.is_stereo_display() && b.kind != BondKind::Wavy
@@ -768,38 +838,74 @@ fn ring_atom_has_inequivalent_exocyclic_faces(
     let Some(gv) = m2g[v] else {
         return false;
     };
+    let Some((exp_prot, _heavy_nbs, impl_h, has_lone_pair_fourth)) =
+        stereocenter_ligand_partition(mol, v)
+    else {
+        return false;
+    };
 
-    let mut ring_single_count = 0usize;
-    let mut exp_prot = 0usize;
-    let mut exo_heavy: Vec<(usize, u8)> = Vec::new();
+    let mut ring_nbs: Vec<usize> = Vec::with_capacity(2);
+    let mut exo_heavy: Vec<(usize, usize, u8)> = Vec::new();
     for (nb, bi) in mol.covalent_neighbors(v) {
         let ord = mol.bonds[bi].kind.order_u8();
-        if ord != 1 {
-            return false;
-        }
         if ring_atoms.contains(&nb) {
-            ring_single_count += 1;
+            if ord != 1 {
+                return false;
+            }
+            ring_nbs.push(nb);
             continue;
         }
         let na = &mol.atoms[nb];
-        if na.z == 1 && na.isotope.is_none() {
-            exp_prot += 1;
-        } else {
-            exo_heavy.push((nb, ord));
+        if !(na.z == 1 && na.isotope.is_none()) {
+            exo_heavy.push((nb, bi, ord));
         }
     }
-    if ring_single_count != 2 {
+    if ring_nbs.len() != 2 {
         return false;
     }
-    let tot_prot = exp_prot + (mol.implicit_hydrogens(v) as usize);
-    let tot_exo = exo_heavy.len() + tot_prot;
+    let tot_prot = exp_prot.len() + impl_h;
+    let tot_exo = exo_heavy.len() + tot_prot + usize::from(has_lone_pair_fourth);
     if tot_exo != 2 {
         return false;
     }
-    if exo_heavy.len() == 1 && tot_prot == 1 {
+    if (exo_heavy.len() == 1 && has_lone_pair_fourth && tot_prot == 0)
+        || (exo_heavy.is_empty() && tot_prot == 1 && has_lone_pair_fourth)
+    {
+        // Ring sulfoxide `S(=O)` (=O vs lone pair), ring sulfonium `[S+](R)`, or ring phosphine
+        // `P(R)`/`P(H)` has topologically distinct exocyclic faces.
         return true;
     }
-    if exo_heavy.len() == 2 && tot_prot == 0 {
+    if exo_heavy.len() == 1 && tot_prot == 1 && !has_lone_pair_fourth {
+        let (exo, bi_exo, _ord) = exo_heavy[0];
+        if let (Some(g_exo), Some(g_r1), Some(g_r2)) =
+            (m2g[exo], m2g[ring_nbs[0]], m2g[ring_nbs[1]])
+        {
+            let o_exo = orbs_c.node_orbit(g_exo);
+            let o_r1 = orbs_c.node_orbit(g_r1);
+            let o_r2 = orbs_c.node_orbit(g_r2);
+            // Symmetric bridged polycyclic junction (e.g. norbornane C7, bicyclo[2.2.2]octane,
+            // bicyclo[1.1.1]pentane): the exocyclic ring bridge lies in the same `orbs_c` orbit
+            // as one of `v`'s arms in `R`.
+            if o_exo.is_some() && (o_exo == o_r1 || o_exo == o_r2) {
+                return false;
+            }
+            // Symmetric distant bridgehead in a bridged cage (e.g. adamantane `C_2`/`C_s` mirror):
+            // `(v, exo)` is itself a cycle bond (no acyclic substituent), `v`'s two ring arms in `R`
+            // share an `orbs_c` orbit, and `v` sits in an even bridgehead orbit swapped across `R`.
+            if is_cycle_bond(mol, v, exo, bi_exo)
+                && o_r1.is_some()
+                && o_r1 == o_r2
+                && orbs_c.node_peers(gv).len().is_multiple_of(2)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if exo_heavy.len() == 2 && tot_prot == 0 && !has_lone_pair_fourth {
+        if exo_heavy[0].2 != exo_heavy[1].2 {
+            return true;
+        }
         let mut pinned = heavy_graph.clone();
         pinned.node_labels[gv] = hash_mix_u64(pinned.node_labels[gv], 0x3c6e_f372_fe94_f82b);
         if let Ok(p_orb) = compute_graph_symmetry_orbits(&pinned) {
@@ -838,27 +944,19 @@ fn ring_cis_trans_breaks_ch2_equivalence(
             if v == c {
                 continue;
             }
-            if ring_atom_has_inequivalent_exocyclic_faces(mol, heavy_graph, m2g, ring, v) {
-                if let Some(gv) = m2g[v] {
-                    // Any odd-size orbit on `R` under the stabilizer of `c` contains a vertex
-                    // fixed by any candidate C_2 axis through `c`, which would flip `(e1, e2)`
-                    // into `(e2, e1)` (`e1 != e2`) -> impossible! Even for off-axis un-annotated
-                    // substituents without explicit `trans` spec, cis/trans faces differ.
-                    if orbs_c.node_peers(gv).len() % 2 == 1 || orbs_c.node_peers(gv).len() >= 2 {
-                        return true;
-                    }
-                }
+            if ring_atom_has_inequivalent_exocyclic_faces(mol, heavy_graph, m2g, &orbs_c, ring, v) {
+                return true;
             }
         }
     }
     false
 }
 
-/// Populate fixed physical tetrahedral parities on every un-annotated `sp3` atom `u != c`
-/// that becomes stereogenic (4 distinct symmetry-orbit ligands) once `h_a -> D` is introduced,
-/// ensuring prochiral centers (glycerol, citric acid) and substituted ring centers
-/// (methylcyclopropane, methylcyclohexane, 1,3-dioxolane-4-methanol) keep constant 3D geometry
-/// across `mol_a` (`h_a -> D`) and `mol_b` (`h_b -> D`).
+/// Populate fixed physical tetrahedral parities on every un-annotated `sp3` / pyramidal atom
+/// `u != c` (including `N+`, `B-`, `P=O`, phosphine `P`, sulfoxide `S=O`, sulfonium `S+`) that
+/// becomes stereogenic (all ligands in distinct symmetry orbits) once `h_a -> D` is introduced,
+/// ensuring prochiral centers (diethyl sulfoxide, glycerol, citric acid) and chiral/ring centers
+/// keep constant 3D geometry across `mol_a` (`h_a -> D`) and `mol_b` (`h_b -> D`).
 fn attach_latent_stereocenter_parities(
     mol_a: &mut Molecule,
     mol_b: &mut Molecule,
@@ -872,10 +970,6 @@ fn attach_latent_stereocenter_parities(
         if u == c || mol_a.atoms[u].parity.is_some() {
             continue;
         }
-        let atom = &mol_a.atoms[u];
-        if atom.aromatic || !matches!(atom.z, 6 | 14 | 15 | 16) {
-            continue;
-        }
         if mol_a
             .bonds
             .iter()
@@ -886,35 +980,13 @@ fn attach_latent_stereocenter_parities(
         let Some(gu) = m2g_a[u] else {
             continue;
         };
-
-        let mut exp_prot = Vec::new();
-        let mut heavy_nbs = Vec::new();
-        let mut bad_order = false;
-        for (nb, bi) in mol_a.covalent_neighbors(u) {
-            if mol_a.bonds[bi].kind.order_u8() != 1 {
-                bad_order = true;
-                break;
-            }
-            let na = &mol_a.atoms[nb];
-            if na.z == 1 && na.isotope.is_none() {
-                exp_prot.push(nb);
-            } else {
-                heavy_nbs.push(nb);
-            }
-        }
-        if bad_order {
+        let Some((exp_prot, heavy_nbs, impl_h, has_lone_pair_fourth)) =
+            stereocenter_ligand_partition(mol_a, u)
+        else {
             continue;
-        }
-        let impl_h = mol_a.implicit_hydrogens(u) as usize;
+        };
         let total_prot = exp_prot.len() + impl_h;
         if total_prot > 1 {
-            continue;
-        }
-        let total_ligs = heavy_nbs.len() + usize::from(total_prot > 0);
-        if atom.z == 6 && total_ligs != 4 {
-            continue;
-        }
-        if atom.z != 6 && total_ligs < 3 {
             continue;
         }
 
@@ -935,7 +1007,7 @@ fn attach_latent_stereocenter_parities(
             continue;
         }
 
-        // Fix a consistent 4-neighbor pyramid `[n0, n1, n2, n3_or_H]` across BOTH `mol_a` and `mol_b`.
+        // Fix a consistent 4-neighbor pyramid `[n0, n1, n2, n3_or_H_or_lp]` across BOTH `mol_a` and `mol_b`.
         let mut nbs4 = heavy_nbs;
         if total_prot == 1 {
             if let Some(&eh) = exp_prot.first() {
@@ -943,6 +1015,9 @@ fn attach_latent_stereocenter_parities(
             } else {
                 nbs4.push(usize::MAX);
             }
+        }
+        if has_lone_pair_fourth {
+            nbs4.push(usize::MAX - 1);
         }
         if nbs4.len() == 4 {
             nbs4.sort_unstable();
@@ -1955,8 +2030,20 @@ mod tests {
         check_ch2_equiv("N[C@@H](Cc1ccccc1)C(=O)O", false); // (L)-Phe
         check_ch2_equiv("NC(Cc1ccccc1)C(=O)O", false); // racemic Phe without @
         check_ch2_equiv("C[C@@H](O)C[C@@H](O)C", false); // meso-(2R,4S)-pentane-2,4-diol
+        check_ch2_equiv("OC1CCCCC1", false); // cyclohexanol
+        check_ch2_equiv("CC(C)(C)C1CCC(O)CC1", false); // 4-tBu-cyclohexanol
+        check_ch2_equiv("C[C@@H]1C[C@@H]1C", false); // cis-1,2-dimethylcyclopropane
 
-        // Required equivalent (homotopic / enantiotopic) cases:
+        // W1h heteroatom stereocenters & prochiral sulfoxides (R6 release blocker):
+        check_ch2_equiv("CCS(=O)C", false); // ethyl methyl sulfoxide
+        check_ch2_equiv("CCS(=O)c1ccccc1", false); // ethyl phenyl sulfoxide
+        check_ch2_equiv("CCS(=O)CC", false); // diethyl sulfoxide (prochiral S)
+        check_ch2_equiv("CCP(=O)(C)c1ccccc1", false); // ethyl(methyl)phenylphosphine oxide
+        check_ch2_equiv("CC[N+](C)(CCC)c1ccccc1", false); // chiral quaternary ammonium
+        check_ch2_equiv("CC[S+]([O-])C", false); // zwitterionic ethyl methyl sulfoxide
+        check_ch2_equiv("O=S1CCCC1", false); // thiolane-1-oxide ring CH2 syn/anti to S=O
+
+        // Required equivalent (homotopic / enantiotopic) cases & W1h achiral controls:
         check_ch2_equiv("CCO", true); // ethanol
         check_ch2_equiv("CCC", true); // propane
         check_ch2_equiv("CCOCC", true); // diethyl ether
@@ -1964,5 +2051,107 @@ mod tests {
         check_ch2_equiv("C1CCCCC1", true); // cyclohexane
         check_ch2_equiv("CC1(C)CCCCC1", true); // 1,1-dimethylcyclohexane
         check_ch2_equiv("C[C@@H](O)C[C@H](O)C", true); // C2-symmetric (2R,4R)-pentane-2,4-diol
+        check_ch2_equiv("C[C@@H]1C[C@H]1C", true); // trans-1,2-dimethylcyclopropane
+        check_ch2_equiv("CCS(=O)(=O)CC", true); // diethyl sulfone (achiral)
+        check_ch2_equiv("CC[N+](C)(C)c1ccccc1", true); // achiral quaternary ammonium
+        check_ch2_equiv("O=S1(=O)CCCC1", true); // sulfolane (achiral ring sulfone)
+    }
+
+    #[test]
+    fn test_w1b_bridged_polycyclics_vs_asymmetric_cages() {
+        let check_all_ch2 = |smiles: &str, expected_eq: bool| {
+            let mol = parse_smiles(smiles).expect(smiles);
+            let sym_h = build_symmetry_constraint_map(&mol).expect(smiles);
+            let mol_all = expand_all_explicit_hs(&mol);
+            let sym_a = build_all_atom_symmetry_constraint_map(&mol_all).expect(smiles);
+            let mut ch2_count = 0usize;
+            for c in 0..mol.atoms.len() {
+                if mol.atoms[c].z != 6 || mol.total_hydrogens(c) != 2 {
+                    continue;
+                }
+                ch2_count += 1;
+                assert_eq!(
+                    sym_h.has_equivalent_geminal_protons(c),
+                    expected_eq,
+                    "{smiles} atom {c} CH2 equivalence mismatch"
+                );
+                let hs: Vec<usize> = mol_all
+                    .covalent_neighbors(c)
+                    .into_iter()
+                    .filter_map(|(nb, _)| (mol_all.atoms[nb].z == 1).then_some(nb))
+                    .collect();
+                assert_eq!(hs.len(), 2);
+                if expected_eq {
+                    assert_eq!(
+                        sym_a.shift_group_for_atom(hs[0]),
+                        sym_a.shift_group_for_atom(hs[1]),
+                        "{smiles} atom {c} must be tied"
+                    );
+                } else {
+                    assert_ne!(
+                        sym_a.shift_group_for_atom(hs[0]),
+                        sym_a.shift_group_for_atom(hs[1]),
+                        "{smiles} atom {c} must be split"
+                    );
+                }
+            }
+            assert!(ch2_count > 0, "expected CH2 carbons in {smiles}");
+        };
+
+        // W1b symmetric bridged polycyclics: every CH2 in these cages has homotopic/enantiotopic H's.
+        check_all_ch2("C1CC2CCC1CC2", true); // bicyclo[2.2.2]octane (all 6 CH2)
+        check_all_ch2("C1C2CC3CC1CC(C2)C3", true); // adamantane (all 6 CH2)
+        check_all_ch2("C1C2CC1C2", true); // bicyclo[1.1.1]pentane (all 3 CH2)
+
+        // Norcamphor: asymmetric cage -> ALL CH2s including C7 are diastereotopic!
+        check_all_ch2("O=C1CC2CCC1C2", false);
+
+        // Norbornane: C7 (1-carbon bridge) has homotopic protons, whereas all 4 ethano CH2s (C2/C3/C5/C6) are diastereotopic!
+        let norb = parse_smiles("C1CC2CCC1C2").expect("norbornane");
+        let sym_norb_h = build_symmetry_constraint_map(&norb).expect("norb heavy");
+        let norb_all = expand_all_explicit_hs(&norb);
+        let sym_norb_a = build_all_atom_symmetry_constraint_map(&norb_all).expect("norb all");
+        let mut c7_count = 0usize;
+        let mut ethano_count = 0usize;
+        for c in 0..norb.atoms.len() {
+            if norb.atoms[c].z != 6 || norb.total_hydrogens(c) != 2 {
+                continue;
+            }
+            let heavy_deg3_nbs = norb
+                .covalent_neighbors(c)
+                .into_iter()
+                .filter(|&(nb, _)| norb.atoms[nb].z == 6 && norb.total_hydrogens(nb) == 1)
+                .count();
+            let hs: Vec<usize> = norb_all
+                .covalent_neighbors(c)
+                .into_iter()
+                .filter_map(|(nb, _)| (norb_all.atoms[nb].z == 1).then_some(nb))
+                .collect();
+            assert_eq!(hs.len(), 2);
+            if heavy_deg3_nbs == 2 {
+                // C7 sits directly between both bridgeheads.
+                c7_count += 1;
+                assert!(
+                    sym_norb_h.has_equivalent_geminal_protons(c),
+                    "norbornane C7 atom {c} must be equivalent"
+                );
+                assert_eq!(
+                    sym_norb_a.shift_group_for_atom(hs[0]),
+                    sym_norb_a.shift_group_for_atom(hs[1])
+                );
+            } else {
+                ethano_count += 1;
+                assert!(
+                    !sym_norb_h.has_equivalent_geminal_protons(c),
+                    "norbornane ethano CH2 atom {c} (exo/endo) must be diastereotopic"
+                );
+                assert_ne!(
+                    sym_norb_a.shift_group_for_atom(hs[0]),
+                    sym_norb_a.shift_group_for_atom(hs[1])
+                );
+            }
+        }
+        assert_eq!(c7_count, 1);
+        assert_eq!(ethano_count, 4);
     }
 }

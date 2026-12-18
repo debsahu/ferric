@@ -19,9 +19,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::csp::quadratic_bound_fraction;
 use crate::dossier_export::{
-    decimate_samples_peak_preserving, experiment_short_name, resolve_dossier_context,
-    AssignmentDossierInput, DossierAssignmentBadge, NormalizedSpectrum1D, ResolvedDossierContext,
-    ResolvedMultiplet, ResolvedObs2D,
+    decimate_samples_peak_preserving, experiment_short_name, format_fixed_background_couplings,
+    reconcile_multiplet_coupling_signs, resolve_dossier_context, AssignmentDossierInput,
+    DossierAssignmentBadge, NormalizedSpectrum1D, ResolvedDossierContext, ResolvedMultiplet,
+    ResolvedObs2D,
 };
 use crate::evidence_graph::ExperimentKind;
 use crate::octet_render::{
@@ -1895,6 +1896,48 @@ fn wrap_two_lines(s: &str, max_width_pt: f64, font_size_pt: f64) -> Vec<String> 
     }
 }
 
+fn wrap_all_lines(s: &str, max_width_pt: f64, font_size_pt: f64) -> Vec<String> {
+    let mut lines = Vec::new();
+    for para in s.lines() {
+        let clean = normalize_single_line(para);
+        if clean.is_empty() {
+            continue;
+        }
+        if text_advance_pt(&clean, font_size_pt) <= max_width_pt {
+            lines.push(clean);
+            continue;
+        }
+        let mut cur = String::new();
+        for word in clean.split_whitespace() {
+            let cand = if cur.is_empty() {
+                word.to_string()
+            } else {
+                format!("{cur} {word}")
+            };
+            if text_advance_pt(&cand, font_size_pt) <= max_width_pt {
+                cur = cand;
+            } else {
+                if !cur.is_empty() {
+                    lines.push(cur);
+                }
+                if text_advance_pt(word, font_size_pt) <= max_width_pt {
+                    cur = word.to_string();
+                } else {
+                    lines.push(truncate_to_width(word, max_width_pt, font_size_pt));
+                    cur = String::new();
+                }
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
 fn nice_ticks(start: f64, end: f64, target_count: usize) -> (Vec<f64>, usize) {
     if !start.is_finite() || !end.is_finite() {
         return (Vec::new(), 1);
@@ -3447,7 +3490,7 @@ impl Default for AssignmentDossierPdfOptions {
             page_setup: LANDSCAPE_LETTER,
             background: RgbaColor::WHITE,
             show_atom_numbers: true,
-            max_multiplet_insets: 6,
+            max_multiplet_insets: 12,
         }
     }
 }
@@ -3561,14 +3604,19 @@ fn render_assignment_dossier_pages(
     }
 
     // --- Page 2 (when 2D correlations or zoomed multiplet fit insets exist) ---
-    let inset_mults: Vec<&ResolvedMultiplet> = ctx
+    let all_with_grids: Vec<&ResolvedMultiplet> = ctx
         .multiplets
         .iter()
         .filter(|m| {
             !m.data.ppm_grid.is_empty() && m.data.ppm_grid.len() == m.data.fit.fitted_trace.len()
         })
+        .collect();
+    let inset_mults: Vec<&ResolvedMultiplet> = all_with_grids
+        .iter()
+        .copied()
         .take(options.max_multiplet_insets)
         .collect();
+    let extra_unshown = all_with_grids.len().saturating_sub(inset_mults.len());
     if !ctx.obs_2d.is_empty() || !inset_mults.is_empty() {
         let mut canvas = PdfCanvas::new(w, h, options.background);
         let mut top_y = margin;
@@ -3587,6 +3635,7 @@ fn render_assignment_dossier_pages(
         top_y += 20.0;
         let avail_h = (h - margin - top_y - 10.0).max(160.0);
 
+        let mut remaining_insets: &[&ResolvedMultiplet] = &[];
         match (!ctx.obs_2d.is_empty(), !inset_mults.is_empty()) {
             (true, true) => {
                 let top_h = avail_h * 0.48;
@@ -3600,9 +3649,18 @@ fn render_assignment_dossier_pages(
                 );
                 let bot_y = top_y + top_h + 10.0;
                 let bot_h = (avail_h - top_h - 10.0).max(80.0);
+                let page2_cap = 9usize.min(inset_mults.len());
+                let (page2_slice, rest) = inset_mults.split_at(page2_cap);
+                remaining_insets = rest;
+                let tail_extra = if remaining_insets.is_empty() {
+                    extra_unshown
+                } else {
+                    0
+                };
                 draw_dossier_multiplet_insets_grid(
                     &mut canvas,
-                    &inset_mults,
+                    page2_slice,
+                    tail_extra,
                     margin,
                     bot_y,
                     content_w,
@@ -3620,9 +3678,18 @@ fn render_assignment_dossier_pages(
                 );
             }
             (false, true) => {
+                let page2_cap = 12usize.min(inset_mults.len());
+                let (page2_slice, rest) = inset_mults.split_at(page2_cap);
+                remaining_insets = rest;
+                let tail_extra = if remaining_insets.is_empty() {
+                    extra_unshown
+                } else {
+                    0
+                };
                 draw_dossier_multiplet_insets_grid(
                     &mut canvas,
-                    &inset_mults,
+                    page2_slice,
+                    tail_extra,
                     margin,
                     top_y,
                     content_w,
@@ -3632,6 +3699,40 @@ fn render_assignment_dossier_pages(
             (false, false) => {}
         }
         pages.push(canvas.finish());
+
+        while !remaining_insets.is_empty() {
+            let chunk_len = 12usize.min(remaining_insets.len());
+            let (chunk, rest) = remaining_insets.split_at(chunk_len);
+            remaining_insets = rest;
+            let tail_extra = if remaining_insets.is_empty() {
+                extra_unshown
+            } else {
+                0
+            };
+            let mut cont_canvas = PdfCanvas::new(w, h, options.background);
+            let cont_top = margin;
+            cont_canvas.draw_text(
+                margin,
+                cont_top + 11.0,
+                &format!("{} — Zoomed QM Multiplet Fits (Continued)", input.title),
+                12.0,
+                true,
+                false,
+                INK_PRIMARY,
+            );
+            let grid_y = cont_top + 20.0;
+            let grid_h = (h - margin - grid_y - 10.0).max(160.0);
+            draw_dossier_multiplet_insets_grid(
+                &mut cont_canvas,
+                chunk,
+                tail_extra,
+                margin,
+                grid_y,
+                content_w,
+                grid_h,
+            );
+            pages.push(cont_canvas.finish());
+        }
     }
 
     // --- Paginated Vector Tables & Audit Warnings (Signed-J, Evidence Links, Swap Sets, Referencing, Residuals) ---
@@ -4555,6 +4656,7 @@ fn draw_dossier_corr2d_card(
 fn draw_dossier_multiplet_insets_grid(
     canvas: &mut PdfCanvas,
     multiplets: &[&ResolvedMultiplet],
+    extra_unshown: usize,
     x: f64,
     y: f64,
     w: f64,
@@ -4569,15 +4671,14 @@ fn draw_dossier_multiplet_insets_grid(
         RgbaColor::WHITE,
         RgbaColor::rgb(0xCB, 0xD5, 0xE1),
     );
-    canvas.draw_text(
-        x + 10.0,
-        y + 13.0,
-        "Zoomed Signed-J QM Multiplet Fit Insets (Observed vs Fitted + Residual)",
-        8.8,
-        true,
-        false,
-        INK_PRIMARY,
-    );
+    let hdr_txt = if extra_unshown > 0 {
+        format!(
+            "Zoomed Signed-J QM Multiplet Fit Insets (Observed vs Fitted + Residual; +{extra_unshown} more)"
+        )
+    } else {
+        "Zoomed Signed-J QM Multiplet Fit Insets (Observed vs Fitted + Residual)".to_string()
+    };
+    canvas.draw_text(x + 10.0, y + 13.0, &hdr_txt, 8.8, true, false, INK_PRIMARY);
 
     let n = multiplets.len();
     if n == 0 {
@@ -4705,19 +4806,26 @@ fn draw_single_multiplet_inset(
     let j_summary: Vec<String> = m
         .data
         .fit
-        .fitted_system
-        .couplings
-        .iter()
-        .enumerate()
-        .map(|(k, c)| {
-            if let Some(st) = m.data.fit.coupling_sign_status.get(k) {
-                if *st == CouplingSignStatus::Undetermined {
-                    format!("|J|={:.2}[{}]", c.j_hz.abs(), st.short_label())
-                } else {
-                    format!("{:+.2}[{}]", c.j_hz, st.short_label())
-                }
+        .grouped_couplings()
+        .into_iter()
+        .map(|gc| {
+            let eq = if gc.n_equivalent > 1 {
+                format!("(x{})", gc.n_equivalent)
             } else {
-                format!("|J|={:.2}", c.j_hz.abs())
+                String::new()
+            };
+            if gc.is_provisional {
+                format!("|J|={:.2}{eq}", gc.j_hz.abs())
+            } else if gc.is_first_order {
+                format!("|J|={:.2}{eq}[1st]", gc.j_hz.abs())
+            } else if gc.sign_status == CouplingSignStatus::Undetermined {
+                format!(
+                    "|J|={:.2}{eq}[{}]",
+                    gc.j_hz.abs(),
+                    gc.sign_status.short_label()
+                )
+            } else {
+                format!("{:+.2}{eq}[{}]", gc.j_hz, gc.sign_status.short_label())
             }
         })
         .collect();
@@ -4894,6 +5002,71 @@ impl DossierTableFlow {
         self.cursor_y += 13.5;
     }
 
+    fn draw_multiline_table_row(
+        &mut self,
+        cols: &[(&str, f64)],
+        cells: &[(&str, RgbaColor, bool)],
+        repeat_hdr: Option<&[(&str, f64)]>,
+    ) {
+        let font_sz = 6.9;
+        let line_h = 9.5;
+        let wrapped_cells: Vec<Vec<String>> = cols
+            .iter()
+            .enumerate()
+            .map(|(idx, &(_, col_w))| {
+                if let Some(&(txt, _, _)) = cells.get(idx) {
+                    wrap_all_lines(txt, (col_w - 6.0).max(16.0), font_sz)
+                } else {
+                    vec![String::new()]
+                }
+            })
+            .collect();
+        let max_lines = wrapped_cells
+            .iter()
+            .map(|v| v.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let row_h = (max_lines as f64) * line_h + 4.5;
+        if self.cursor_y + row_h > self.h - self.margin - 12.0 {
+            self.ensure_space((row_h + 16.0).min(self.h - 2.0 * self.margin - 32.0));
+            if let Some(hdr) = repeat_hdr {
+                self.draw_table_header(hdr);
+            }
+        }
+        let cw = self.content_w();
+        let mut cx = self.margin + 4.0;
+        for (idx, &(_, col_w)) in cols.iter().enumerate() {
+            if let Some(&(_, col, bold)) = cells.get(idx) {
+                if let Some(lines) = wrapped_cells.get(idx) {
+                    for (li, line) in lines.iter().enumerate() {
+                        if !line.is_empty() {
+                            self.canvas.draw_text(
+                                cx,
+                                self.cursor_y + 9.5 + (li as f64) * line_h,
+                                line,
+                                font_sz,
+                                bold,
+                                false,
+                                col,
+                            );
+                        }
+                    }
+                }
+            }
+            cx += col_w;
+        }
+        let rule_y = self.cursor_y + row_h - 0.8;
+        self.canvas.draw_line(
+            [self.margin, rule_y],
+            [self.margin + cw, rule_y],
+            0.35,
+            GRID_LINE,
+            None,
+        );
+        self.cursor_y += row_h;
+    }
+
     fn finish(mut self) -> Vec<PdfPageContent> {
         self.pages.push(self.canvas.finish());
         self.pages
@@ -4912,6 +5085,17 @@ fn draw_dossier_tables_and_warnings(
         "1. Multiplet Fits (QM & First-Order)",
         RgbaColor::rgb(0x02, 0x84, 0xC7),
     );
+    tb.ensure_space(12.0);
+    tb.canvas.draw_text(
+        tb.margin + 8.0,
+        tb.cursor_y + 8.0,
+        "Note: Reported SEs and delta-chi2 values are conditional on held-fixed partner shifts and fixed background J values.",
+        7.0,
+        false,
+        true,
+        INK_MUTED,
+    );
+    tb.cursor_y += 12.0;
     if ctx.multiplets.is_empty() {
         tb.ensure_space(16.0);
         tb.canvas.draw_text(
@@ -4926,16 +5110,17 @@ fn draw_dossier_tables_and_warnings(
         tb.cursor_y += 18.0;
     } else {
         let cols = [
-            ("Multiplet", cw * 0.15),
-            ("Window (ppm)", cw * 0.11),
-            ("Spins (ppm)", cw * 0.19),
-            ("J Couplings (Hz)", cw * 0.23),
-            ("R² / RMS", cw * 0.15),
-            ("Atoms", cw * 0.08),
+            ("Multiplet", cw * 0.14),
+            ("Window (ppm)", cw * 0.10),
+            ("Spins (ppm)", cw * 0.20),
+            ("J Couplings (Hz)", cw * 0.26),
+            ("R² / RMS", cw * 0.14),
+            ("Atoms", cw * 0.07),
             ("Status", cw * 0.09),
         ];
         tb.draw_table_header(&cols);
-        for m in &ctx.multiplets {
+        let reconciled = reconcile_multiplet_coupling_signs(&ctx.multiplets);
+        for (m_idx, m) in ctx.multiplets.iter().enumerate() {
             let fit = &m.data.fit;
             let win_s = format!("{:.3}-{:.3}", m.data.lo_ppm, m.data.hi_ppm);
             let mut seen_sg: Vec<usize> = Vec::new();
@@ -4998,14 +5183,11 @@ fn draw_dossier_tables_and_warnings(
                 };
                 spin_parts.push(entry);
             }
-            let spins_s = spin_parts.join(" ");
+            let spins_s = spin_parts.join("\n");
             let grouped_c = fit.grouped_couplings();
-            let has_neg_j = grouped_c.iter().any(|gc| {
-                !gc.is_provisional
-                    && !gc.is_first_order
-                    && gc.sign_status != CouplingSignStatus::Undetermined
-                    && gc.j_hz < 0.0
-            });
+            let rec_row = reconciled.get(m_idx);
+            let mut any_reconciled = false;
+            let mut has_neg_j = false;
             let j_list = if grouped_c.is_empty() {
                 "-".to_string()
             } else {
@@ -5014,7 +5196,7 @@ fn draw_dossier_tables_and_warnings(
                     .enumerate()
                     .map(|(idx, gc)| {
                         if gc.is_provisional {
-                            format!("|J{}|={:.2} (prov.)", idx + 1, gc.j_hz.abs())
+                            format!("|J{}| = {:.2} (prov.)", idx + 1, gc.j_hz.abs())
                         } else {
                             let se_str = gc
                                 .se_hz
@@ -5032,32 +5214,77 @@ fn draw_dossier_tables_and_warnings(
                                     "{} [1st]",
                                     fmt_j(format!("|J{}|=|J| = {:.2}", idx + 1, gc.j_hz.abs()))
                                 )
-                            } else if gc.sign_status == CouplingSignStatus::Undetermined {
-                                format!(
-                                    "{} ({})",
-                                    fmt_j(format!("|J| = {:.2}", gc.j_hz.abs())),
-                                    gc.sign_status.short_label()
-                                )
                             } else {
-                                format!(
-                                    "{} ({})",
-                                    fmt_j(format!("{:+.2}", gc.j_hz)),
-                                    gc.sign_status.short_label()
-                                )
+                                let rec_opt =
+                                    rec_row.and_then(|r| r.get(idx)).and_then(|x| x.as_ref());
+                                let (eff_st, eff_j, st_suffix) = if let Some(rec) = rec_opt {
+                                    any_reconciled = true;
+                                    (
+                                        rec.status,
+                                        gc.j_hz.abs().copysign(rec.effective_j_hz),
+                                        format!(
+                                            "\n[{} from {} delta-chi2={:.1}]",
+                                            rec.status.short_label(),
+                                            rec.source_label,
+                                            rec.source_delta_chi2
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        gc.sign_status,
+                                        gc.j_hz,
+                                        format!(" ({})", gc.sign_status.short_label()),
+                                    )
+                                };
+                                if eff_st == CouplingSignStatus::Undetermined {
+                                    format!(
+                                        "{}: {}{st_suffix}",
+                                        gc.label,
+                                        fmt_j(format!("|J| = {:.2}", eff_j.abs())),
+                                    )
+                                } else {
+                                    if eff_j < 0.0 {
+                                        has_neg_j = true;
+                                    }
+                                    format!(
+                                        "{}: {}{st_suffix}",
+                                        gc.label,
+                                        fmt_j(format!("{:+.2}", eff_j)),
+                                    )
+                                }
                             }
                         }
                     })
                     .collect::<Vec<_>>()
-                    .join(" ")
+                    .join("\n")
             };
-            let mut j_s = if fit.sign_convention_note.trim().is_empty() {
+            let conv_note = if any_reconciled
+                && fit
+                    .sign_convention_note
+                    .to_ascii_lowercase()
+                    .contains("undetermined")
+            {
+                "Local fit |J| only; sign reconciled from reciprocal multiplet fit"
+            } else {
+                fit.sign_convention_note.as_str()
+            };
+            let mut j_s = if conv_note.trim().is_empty() {
                 j_list
             } else {
-                format!("{j_list}; {}", fit.sign_convention_note)
+                format!("{j_list}\n{conv_note}")
             };
+            if let Some(fixed_line) = format_fixed_background_couplings(&fit.fitted_system) {
+                j_s.push('\n');
+                if let Some(rest) = fixed_line.strip_prefix("Fixed background J (not fitted): ") {
+                    j_s.push_str("Fixed background J (not fitted):\n");
+                    j_s.push_str(rest);
+                } else {
+                    j_s.push_str(&fixed_line);
+                }
+            }
             if !m.data.reciprocity_warnings.is_empty() {
                 j_s.push_str(&format!(
-                    "; Reciprocity mismatch: {}",
+                    "\nReciprocity mismatch: {}",
                     m.data.reciprocity_warnings.join("; ")
                 ));
             }
@@ -5080,7 +5307,7 @@ fn draw_dossier_tables_and_warnings(
             } else {
                 INK_PRIMARY
             };
-            tb.draw_table_row(
+            tb.draw_multiline_table_row(
                 &cols,
                 &[
                     (&m.data.label, INK_PRIMARY, true),
@@ -5361,10 +5588,13 @@ fn draw_dossier_tables_and_warnings(
         }
     }
 
+    let mut next_sub = b'a';
     if !input.fit_residual_windows.is_empty() {
+        let sub_lbl = next_sub as char;
+        next_sub += 1;
         tb.cursor_y += 6.0;
         tb.section_title(
-            "6. Fit-Residual Windows (Fit-Quality Diagnostics)",
+            &format!("6{sub_lbl}. Fit-Residual Windows (Fit-Quality Diagnostics)"),
             RgbaColor::rgb(0x02, 0x84, 0xC7),
         );
         let cols = [
@@ -5398,9 +5628,10 @@ fn draw_dossier_tables_and_warnings(
         }
     }
     if !input.solvent_reference_windows.is_empty() {
+        let sub_lbl = next_sub as char;
         tb.cursor_y += 6.0;
         tb.section_title(
-            "6b. Solvent & Reference Peaks",
+            &format!("6{sub_lbl}. Solvent & Reference Peaks"),
             RgbaColor::rgb(0x47, 0x55, 0x69),
         );
         let cols = [

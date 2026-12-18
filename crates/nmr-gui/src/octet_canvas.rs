@@ -2479,7 +2479,7 @@ impl OctetDrawPanel {
                     egui::Color32::from_rgb(16, 185, 129),
                 )
             };
-            let toast_w = 460.0_f32.min((toast_anchor.width() * 0.45).max(220.0));
+            let toast_w = (toast_anchor.width() - 24.0).clamp(240.0, 640.0);
             egui::Area::new(egui::Id::unique("octet_sketcher_toast_overlay"))
                 .order(egui::Order::Foreground)
                 .pivot(egui::Align2::RIGHT_TOP)
@@ -2496,15 +2496,20 @@ impl OctetDrawPanel {
                         .show(ui, |ui| {
                             ui.set_max_width(toast_w);
                             ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&toast_msg)
-                                            .size(12.0)
-                                            .strong()
-                                            .color(txt_col),
+                                let label_max_w = (toast_w - 28.0).max(160.0);
+                                ui.vertical(|ui| {
+                                    ui.set_max_width(label_max_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&toast_msg)
+                                                .size(12.0)
+                                                .strong()
+                                                .color(txt_col),
+                                        )
+                                        .wrap(),
                                     )
-                                    .wrap(),
-                                );
+                                    .on_hover_text(&toast_msg);
+                                });
                                 if ui.small_button("×").clicked() {
                                     dismiss = true;
                                 }
@@ -10179,6 +10184,12 @@ mod tests {
                 .query_by_label_contains("Cannot attach +CN on selected aromatic C (quaternary)")
                 .is_some(),
             "floating toast must visibly render the refusal message"
+        );
+        assert!(
+            harness
+                .query_by_label_contains("valence satisfied (0 implicit H).")
+                .is_some(),
+            "N5: floating toast must wrap cleanly without truncating with ellipsis"
         );
 
         harness.get_by_label("×").click();

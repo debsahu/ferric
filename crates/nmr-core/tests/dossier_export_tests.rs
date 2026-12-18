@@ -1290,3 +1290,330 @@ fn test_r5_f11_f14_b8_provisional_badges_solvent_audit_and_reciprocity() {
     assert!(pdf_txt.contains("6b. Solvent & Reference Peaks"));
     assert!(pdf_txt.contains("3.40x"));
 }
+
+#[test]
+fn test_r7_f16_s1_s2_n8_n9_n10_n11_dossier_fixes() {
+    let field = 600.13;
+    let grid: Vec<f64> = (0..120).map(|i| 7.04 + (i as f64) * 0.001).collect();
+    let trace = vec![1.0_f64; 120];
+    let res_trace = vec![0.0_f64; 120];
+
+    // H-5 with 3 fitted couplings + equivalent CH3 group + 1 fixed partner-partner coupling (9.47 Hz)
+    // H-6 with Undetermined J(H-6, H-5) (delta_chi2 = 3.3) while H-5 has GaugeRelative J(H-5, H-6) (delta_chi2 = 29.0)
+    let fit_h5 = QmFitResult {
+        fit_model: MultipletFitModel::Qm,
+        fitted_system: QmSpinSystem {
+            spins: vec![
+                QmSpin::new("H-5", 7.100),
+                QmSpin::fixed_active("H-6", 7.980),
+                QmSpin::fixed_active("H-4", 7.540),
+                QmSpin::fixed_active("H-3", 6.940),
+            ],
+            couplings: vec![
+                QmCoupling::new(0, 1, 7.90),
+                QmCoupling::new(0, 2, 7.50),
+                QmCoupling::new(0, 3, 1.10),
+                QmCoupling::new(2, 3, 9.47).with_fixed(true),
+            ],
+            field_mhz: field,
+        },
+        first_order_couplings: Vec::new(),
+        lineshape: QmLineshapeConfig::default(),
+        transitions: Vec::new(),
+        fitted_trace: trace.clone(),
+        residual_trace: res_trace.clone(),
+        rms_residual: 0.005,
+        normalized_rms: 0.005,
+        r_squared: 0.9997,
+        iterations: 6,
+        total_iterations_all_hypotheses: 6,
+        converged: true,
+        stop_reason: nmr_core::qm_multiplet::QmStopReason::Converged,
+        sign_flips_tested: 1,
+        param_std_errors: QmParamStdErrors {
+            shift_ppm_se: vec![0.0002, 0.0, 0.0, 0.0],
+            coupling_hz_se: vec![0.015, 0.018, 0.021, 0.0],
+            fwhm_hz_se: Some(0.012),
+            shift_ppm_identifiable: vec![true, false, false, false],
+            coupling_hz_identifiable: vec![true, true, true, false],
+            fwhm_identifiable: true,
+        },
+        coupling_sign_status: vec![
+            CouplingSignStatus::GaugeRelative,
+            CouplingSignStatus::GaugeRelative,
+            CouplingSignStatus::GaugeRelative,
+            CouplingSignStatus::Undetermined,
+        ],
+        coupling_sign_delta_chi2: vec![29.0, 24.5, 11.2, 0.0],
+        sign_convention_note: "signs relative to fixed background J (assumed > 0)".to_string(),
+    };
+
+    let fit_h6 = QmFitResult {
+        fit_model: MultipletFitModel::Qm,
+        fitted_system: QmSpinSystem {
+            spins: vec![
+                QmSpin::new("H-6", 7.980),
+                QmSpin::fixed_active("H-5", 7.100),
+            ],
+            couplings: vec![QmCoupling::new(0, 1, 7.90)],
+            field_mhz: field,
+        },
+        first_order_couplings: Vec::new(),
+        lineshape: QmLineshapeConfig::default(),
+        transitions: Vec::new(),
+        fitted_trace: trace.clone(),
+        residual_trace: res_trace.clone(),
+        rms_residual: 0.004,
+        normalized_rms: 0.004,
+        r_squared: 0.9998,
+        iterations: 4,
+        total_iterations_all_hypotheses: 4,
+        converged: true,
+        stop_reason: nmr_core::qm_multiplet::QmStopReason::Converged,
+        sign_flips_tested: 1,
+        param_std_errors: QmParamStdErrors {
+            shift_ppm_se: vec![0.0002, 0.0],
+            coupling_hz_se: vec![0.02],
+            fwhm_hz_se: Some(0.012),
+            shift_ppm_identifiable: vec![true, false],
+            coupling_hz_identifiable: vec![true],
+            fwhm_identifiable: true,
+        },
+        coupling_sign_status: vec![CouplingSignStatus::Undetermined],
+        coupling_sign_delta_chi2: vec![3.3],
+        sign_convention_note:
+            "only |J| identifiable (coupling signs undetermined from 1D lineshape)".to_string(),
+    };
+
+    // Equivalent CH3/CH2 multiplet plus 4 extra multiplets (total 7) so N8 shows H-11 on PDF page 2
+    let fit_h10 = QmFitResult {
+        fit_model: MultipletFitModel::Qm,
+        fitted_system: QmSpinSystem {
+            spins: vec![
+                QmSpin::new("H-10#1", 4.340).with_shift_group(0),
+                QmSpin::new("H-10#2", 4.340).with_shift_group(0),
+                QmSpin::fixed_active("H-11_1", 1.370),
+                QmSpin::fixed_active("H-11_2", 1.370),
+                QmSpin::fixed_active("H-11_3", 1.370),
+            ],
+            couplings: (0..2usize)
+                .flat_map(|a| (2..5usize).map(move |b| QmCoupling::new(a, b, 7.10).with_group(0)))
+                .collect(),
+            field_mhz: field,
+        },
+        first_order_couplings: Vec::new(),
+        lineshape: QmLineshapeConfig::default(),
+        transitions: Vec::new(),
+        fitted_trace: trace.clone(),
+        residual_trace: res_trace.clone(),
+        rms_residual: 0.004,
+        normalized_rms: 0.004,
+        r_squared: 0.9999,
+        iterations: 5,
+        total_iterations_all_hypotheses: 5,
+        converged: true,
+        stop_reason: nmr_core::qm_multiplet::QmStopReason::Converged,
+        sign_flips_tested: 0,
+        param_std_errors: QmParamStdErrors {
+            shift_ppm_se: vec![0.0001, 0.0001, 0.0, 0.0, 0.0],
+            coupling_hz_se: vec![0.015; 6],
+            fwhm_hz_se: Some(0.012),
+            shift_ppm_identifiable: vec![true, true, false, false, false],
+            coupling_hz_identifiable: vec![true; 6],
+            fwhm_identifiable: true,
+        },
+        coupling_sign_status: vec![CouplingSignStatus::Undetermined; 6],
+        coupling_sign_delta_chi2: vec![0.0; 6],
+        sign_convention_note: "only |J| identifiable".to_string(),
+    };
+
+    let make_simple_fit = |lbl: &str, shift: f64| QmFitResult {
+        fit_model: MultipletFitModel::Qm,
+        fitted_system: QmSpinSystem {
+            spins: vec![QmSpin::new(lbl, shift)],
+            couplings: Vec::new(),
+            field_mhz: field,
+        },
+        first_order_couplings: Vec::new(),
+        lineshape: QmLineshapeConfig::default(),
+        transitions: Vec::new(),
+        fitted_trace: trace.clone(),
+        residual_trace: res_trace.clone(),
+        rms_residual: 0.003,
+        normalized_rms: 0.003,
+        r_squared: 0.9999,
+        iterations: 3,
+        total_iterations_all_hypotheses: 3,
+        converged: true,
+        stop_reason: nmr_core::qm_multiplet::QmStopReason::Converged,
+        sign_flips_tested: 0,
+        param_std_errors: QmParamStdErrors {
+            shift_ppm_se: vec![0.0001],
+            coupling_hz_se: Vec::new(),
+            fwhm_hz_se: Some(0.01),
+            shift_ppm_identifiable: vec![true],
+            coupling_hz_identifiable: Vec::new(),
+            fwhm_identifiable: true,
+        },
+        coupling_sign_status: Vec::new(),
+        coupling_sign_delta_chi2: Vec::new(),
+        sign_convention_note: String::new(),
+    };
+
+    let mut mol = parse_smiles("c1ccccc1").unwrap();
+    clean_2d(&mut mol);
+    let mut dossier = AssignmentDossierInput::new("R7 Dossier Audit", EvidenceGraph::default())
+        .with_molecule(mol)
+        .with_spectrum_1d(DossierSpectrum1D::new(
+            "s1",
+            "1H",
+            "1H",
+            grid.clone(),
+            trace.clone(),
+        ))
+        .with_multiplet(
+            QmMultipletFitResult::from_qm_fit(
+                "m_h6",
+                "H-6",
+                "1H",
+                grid.clone(),
+                trace.clone(),
+                fit_h6,
+            )
+            .with_links(None, Vec::new(), Vec::new(), vec![0]),
+        )
+        .with_multiplet(
+            QmMultipletFitResult::from_qm_fit(
+                "m_h5",
+                "H-5",
+                "1H",
+                grid.clone(),
+                trace.clone(),
+                fit_h5,
+            )
+            .with_links(None, Vec::new(), Vec::new(), vec![1]),
+        )
+        .with_multiplet(
+            QmMultipletFitResult::from_qm_fit(
+                "m_h10",
+                "H-10",
+                "1H",
+                grid.clone(),
+                trace.clone(),
+                fit_h10,
+            )
+            .with_links(None, Vec::new(), Vec::new(), vec![2]),
+        )
+        .with_multiplet(
+            QmMultipletFitResult::from_qm_fit(
+                "m_h4",
+                "H-4",
+                "1H",
+                grid.clone(),
+                trace.clone(),
+                make_simple_fit("H-4", 7.540),
+            )
+            .with_links(None, Vec::new(), Vec::new(), vec![3]),
+        )
+        .with_multiplet(
+            QmMultipletFitResult::from_qm_fit(
+                "m_h3",
+                "H-3",
+                "1H",
+                grid.clone(),
+                trace.clone(),
+                make_simple_fit("H-3", 6.940),
+            )
+            .with_links(None, Vec::new(), Vec::new(), vec![4]),
+        )
+        .with_multiplet(
+            QmMultipletFitResult::from_qm_fit(
+                "m_h15",
+                "H-15",
+                "1H",
+                grid.clone(),
+                trace.clone(),
+                make_simple_fit("H-15", 2.350),
+            )
+            .with_links(None, Vec::new(), Vec::new(), vec![5]),
+        )
+        .with_multiplet(
+            QmMultipletFitResult::from_qm_fit(
+                "m_h11",
+                "H-11",
+                "1H",
+                grid.clone(),
+                trace.clone(),
+                make_simple_fit("H-11", 1.370),
+            )
+            .with_links(None, Vec::new(), Vec::new(), vec![5]),
+        );
+
+    // N10: leave fit_residual_windows empty and attach solvent_reference_windows only
+    let mut solv_win =
+        UnassignedResidualWindow::new("solv_cdcl3", "1H", "1H", 7.22, 7.30, 0.005, 0.14);
+    solv_win.classification = Some("solvent_reference".to_string());
+    solv_win.peak_ppm = Some(7.26);
+    solv_win.notes = "Residual CHCl3".to_string();
+    dossier.solvent_reference_windows.push(solv_win);
+    dossier.validate().expect("R7 dossier must validate");
+
+    let html = render_assignment_dossier_html(&dossier);
+    // N11: no confusing "0 (0 1D / 0 2D)" or "0 targets / 0 links" next to provisional links
+    assert!(!html.contains("0 (0 1D / 0 2D)"));
+    assert!(!html.contains("0 targets / 0 links"));
+    assert!(html.contains("Provisional Links"));
+    assert!(html.contains("7 signal links (0 locked)"));
+
+    // S1: conditional disclosure + fixed background J line
+    assert!(html.contains("conditional on held-fixed partner shifts and fixed background J values"));
+    assert!(html.contains("Fixed background J (not fitted): J(H-4,H-3) = +9.47 Hz"));
+    assert!(html.contains("signs relative to fixed background J (assumed &gt; 0)"));
+
+    // S2: H-6 J(H-6,H-5) reconciled to H-5's stronger GaugeRelative evidence
+    assert!(
+        html.contains("rel · from H-5 Δχ²=29.0"),
+        "S2: H-6 row must reconcile J(H-6,H-5) with reciprocal provenance from H-5"
+    );
+    assert!(
+        !html.contains("only |J| identifiable (coupling signs undetermined from 1D lineshape)"),
+        "S2: H-6 row must not leave contradicting undetermined note when reconciled"
+    );
+
+    // N10: HTML §6 must jump cleanly to 6c when fit_residual_windows is empty
+    assert!(html.contains("<h2>6c. Solvent &amp; Reference Peaks</h2>"));
+    assert!(!html.contains("6d. Solvent &amp; Reference Peaks"));
+
+    let pdf = render_assignment_dossier_pdf(&dossier);
+    verify_pdf_14_bytes(&pdf);
+    let pdf_txt = String::from_utf8_lossy(&pdf);
+
+    // N8: all 7 multiplets including H-11 appear on PDF page 2
+    assert!(
+        pdf_txt.contains("(H-11)"),
+        "N8: default max_multiplet_insets=12 must include 7th multiplet H-11 on PDF page 2"
+    );
+
+    // F16: PDF inset caption J=[...] uses grouped_couplings(), shows (x3) for H-10, and never leaks fixed 9.47
+    assert!(
+        pdf_txt.contains("|J|=7.10\\(x3\\)"),
+        "F16: H-10 inset caption must show grouped (x3) coupling"
+    );
+    for inset_line in pdf_txt.lines().filter(|l| l.contains("J=[")) {
+        assert!(
+            !inset_line.contains("9.47"),
+            "F16: fixed background coupling 9.47 leaked into PDF inset caption: {inset_line}"
+        );
+    }
+
+    // N9: all 3 H-5 couplings appear in PDF §1 multiplet table without truncation
+    assert!(pdf_txt.contains("+7.90") && pdf_txt.contains("+7.50") && pdf_txt.contains("+1.10"));
+
+    // S1 & S2 in PDF (line-wrapped inside table cell)
+    assert!(pdf_txt.contains("Fixed background J \\(not fitted\\):"));
+    assert!(pdf_txt.contains("J\\(H-4,H-3\\) = +9.47 Hz"));
+    assert!(pdf_txt.contains("rel from H-5 delta-chi2=29.0"));
+
+    // N10 in PDF: 6a when fit_residual_windows is empty
+    assert!(pdf_txt.contains("6a. Solvent & Reference Peaks"));
+}

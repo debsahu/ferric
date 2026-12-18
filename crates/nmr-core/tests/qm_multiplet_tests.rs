@@ -1004,4 +1004,16 @@ fn test_f15_fixed_partner_partner_coupling_in_hamiltonian_excluded_from_fit_and_
         "fixed background couplings must not appear in grouped_couplings(): {:?}",
         grouped
     );
+    if res
+        .coupling_sign_status
+        .iter()
+        .take(3)
+        .any(|s| *s == CouplingSignStatus::GaugeRelative)
+    {
+        assert_eq!(
+            res.sign_convention_note,
+            "signs relative to fixed background J (assumed > 0)",
+            "S1: fixed background coupling must disclose fixed-background sign convention rather than global gauge"
+        );
+    }
 }

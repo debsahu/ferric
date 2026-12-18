@@ -1298,6 +1298,19 @@ fn test_b5_gui_refine_t_q_td_active_spin_counts_and_demo_r2() {
         "F8: undetermined-sign signal H-11 must label unsigned |J| = and `|J| only`: {joined_h11}"
     );
     assert!(
+        audit_h11
+            .texts
+            .iter()
+            .any(|t| t.text.contains("[|J| only]") && t.text.contains("Δχ²=")),
+        "N12: `[|J| only]` and `Δχ²=` must render in one non-wrapping label at 1600x757: {:?}",
+        audit_h11.texts
+    );
+    assert!(
+        audit_h11.clipped.is_empty(),
+        "N12: Signal Detail at 1600x757 must not clip: {:?}",
+        audit_h11.clipped
+    );
+    assert!(
         !joined_h11.contains("|J| = +") && !joined_h11.contains("|J| = -"),
         "F8: undetermined-sign signal H-11 must never show +/- sign: {joined_h11}"
     );
@@ -1937,9 +1950,14 @@ fn test_r5_f11_f14_shipped_demo_zero_unassigned_and_provisional_badges() {
         !html.contains("UNASSIGNED AUDIT"),
         "F11: UNASSIGNED AUDIT banner must not appear when unassigned_residuals is empty"
     );
+    let expected_solv_sec = if dossier.fit_residual_windows.is_empty() {
+        "6c. Solvent &amp; Reference Peaks"
+    } else {
+        "6d. Solvent &amp; Reference Peaks"
+    };
     assert!(
-        html.contains("6d. Solvent &amp; Reference Peaks"),
-        "F11: dossier must include Section 6d Solvent & Reference Peaks"
+        html.contains(expected_solv_sec),
+        "N10: dossier must include sequential Section {expected_solv_sec}"
     );
     assert!(
         html.contains("LINKED · PROVISIONAL") && html.contains("provisional links (unconfirmed)"),
