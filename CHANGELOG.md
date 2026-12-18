@@ -4,6 +4,35 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [0.20.0]: 2026-12-18
+
+### Phase 30: Small-Molecule Sketch-to-Predict Workbench, General N-Spin & Whole-Molecule Signed-J QM Fitting, Evidence Graph, Region-Lasso MCP Loop, Assignment Dossier & WebGL2 Compatibility Mode (`T30.1` - `T30.11`, `Spec 24`)
+
+- **General `N`-Spin Signed-`J` Quantum-Mechanical Multiplet Fitter (`T30.1`, `T30.4`, `T30.8`)**:
+  - Added pure-Rust, `wasm32`-clean `nmr_core::qm_multiplet` implementing Pople-Schneider-Bernstein Zeeman `M_z`-blocked Hamiltonians diagonalized deterministically with pseudo-Voigt lineshapes, Golub-Pereyra variable projection of linear scale/baseline, damped Levenberg-Marquardt refinement, and automatic relative-sign inversion search (`try_sign_flips`) recovering negative geminal (`^2J`) and long-range (`^4J`) couplings from second-order lineshapes.
+  - Added per-coupling sign identifiability (`Determined`, `GaugeRelative`, `Undetermined`, `Fixed`) with signed negative fixed-coupling handling, heteronuclear secular passive-spin modeling, honest rank-deficient `n.i.` standard-error reporting, multi-spin `CH3`/`CH2` and fixed background partner couplings, and reciprocal coupling verification across partner ends.
+  - Added `ferric nmr1d qm-fit` CLI with convergence, `R^2`, bound, and clamped-seed warnings plus strict exit-code policy, single-subcommand `--help`, and synthetic/experimental second-order benchmark suites (`AB`, `AB2`, `ABX`, `AA'BB'`, `ABC`, `ABXY`, and `N = 1..=10` scaling).
+- **Whole-Molecule `>10`-Spin QM Engine (`T30.9` - `T30.11`)**:
+  - Added multi-resolution broadened-to-sharp continuation, stereochemical/Mislow-Raban/heteroatom/ring topicity and graph-automorphism symmetry ties, nuisance-singlet solvent/reference handling, and weak-coupling cluster partitioning (`|Delta_nu / J|`) with verified error bounds against exact `2^N` calculations (`nmr_core::qm_whole_mol`).
+  - Added composite-spin symmetry irrep block decomposition (`CH3`, equivalent `CH2`) and sparse CSR Chebyshev CPU/WebGPU propagators (`nmr-gpu`).
+- **Unified 3-Zone Small-Molecule Sketch-to-Predict Workbench (`T30.2`, `T30.3`, `T30.8`)**:
+  - Added single-keystroke heteroatom assignment, quick ring stamps, valence-safe outward functional-group sprouting, Quick Sketch SMILES/MOL/CDXML/InChI paste popup, hotkey legend (`F1`/`?`), and `wasm32`-safe debounced live `GNN + HOSE` `1H`/`13C` chemical-shift prediction.
+  - Organized the small-molecule studio with a clickable 4-step workflow strip (`Draw -> Predict -> Fit -> Export`), Zone 1 1D canvas (`Measured` / `Fitted` / `Residual` / `Predicted` overlays, region-lasso summary chip, collision-free labels), Zone 2 interactive 2D structure and HSQC inspector with bidirectional highlighting and zoomed **Signal detail** card (1-click **Refine**, `|J|` before QM fit, significant-figure SEs, hover tooltips, `RMS/sigma`), and Zone 3 resizable bottom tabbed drawer (`Signals / Peaks / Integrals / Assignments / Residuals / Simulation`), covered by `egui_kittest` UI tests.
+- **3-Layer Cross-Spectrum Evidence Graph, Region-Lasso MCP Loop & Assignment Dossier (`T30.5` - `T30.7`)**:
+  - Added `nmr_core::evidence_graph` separating observations, resonance entities, and molecular targets via `Exact`, `Collective`, and `Ambiguous` links plus mutually exclusive swap sets with fail-closed validation.
+  - Added interactive 1D/2D region-lasso selection with `get_active_selection`, `annotate_evidence_region`, and `propose_assignment_alternatives` MCP tools (create-only overwrite protection unless `overwrite: true`).
+  - Added XSS-hardened zero-CDN interactive HTML5+SVG+JS and multi-page `%PDF-1.4` assignment dossiers (`ferric nmr1d dossier` and GUI Export) with unified residual and solvent/reference audit.
+- **Browser WebGL2 Compatibility Mode (`d8e85ef`)**:
+  - Updated `docs/demo/index.html`, `scripts/build_web_demo.sh`, `crates/nmr-gui/src/main.rs`, and `crates/nmr-gui/src/mol3d_viewer.rs` so Linux and non-WebGPU browsers boot FERRIC WASM cleanly into `WebGL2 Mode` with `downlevel_webgl2_defaults()`, keeping 1D Processing, Small Molecule QM Refine, Dynamics, Metabolomics, Assign peaks/3D strips/solver, and Structure `PAE & Co-Fold` active while gracefully disabling only the WebGPU-only 2D storage-buffer contour shader and 3D ribbon viewer (preserving native desktop OpenGL storage-buffer support and fixing stale `'Load Ubiquitin AF Demo'` hints in `integrative_af_panel.rs`).
+- **Verification & Benchmark Gates (`AGENTS.md` Definition of Done)**:
+  - `cargo fmt --all -- --check`, plain `cargo clippy --workspace --all-targets -- -D warnings`, `wasm32-unknown-unknown` (`nmr-gui`), `RUSTFLAGS="-D warnings"` release test suites (`138` suites: `1,401 passed, 0 failed, 8 ignored` across `nmr-core`/`nmr-gui`/`nmr-cli` `1,333/0/6` + `nmr-gpu` `68/0/2`), `af_assign_gpu_tests` (`6/6`), `spectrum_hostile_tests` debug (`12/12`) & release (`12/12`), `render_ferric_brand.py --self-test`, `render_ferric_brand_concepts.py --self-test`, `package_release.py --self-test` (`8/8`, `FERRIC v0.20.0`), `verify_p17_preregistration.py` (`8/8`), `build_docs_manual.py` (`7/7` self-test; `11` pages / `178` indexed sections / `419` links), `check_docs_cli_flags.py` (`1,328` flag mentions / `62` constants across `37` docs / `44` subcommands), `build_interactive_tours.py` (`11/11` self-test + live `ferric export-tour --module all`), and `build_web_demo.sh --check-only` all pass with `0`-byte diff on `docs/specs/03-assignment.md`, `.github/workflows/docs.yml`, and `docs/assets/brand/`.
+  - Ubiquitin 5-seed `--realistic`: `evo-graph` CPU `acc=98.4%, rec=90.8%, HC_prec=98.4% (310/315)` (`solver time: 0.946 s`); `standard` CPU `acc=90.0%, rec=72.5%, HC_prec=97.1% (170/175)` (`solver time: 0.512 s`).
+  - `CISD3` (`BMRB 51439`) 5-seed evaluation (`real-benchmark --split dev --seeds 5`): `evo-graph` CPU `acc=64.4%, rec=40.4%, HC_prec=100.0% (59/59)` (13-protein dev macro mean `acc=67.7%, rec=60.0%, HC_prec=96.8%`); `standard` CPU `acc=62.5%, rec=39.2%, HC_prec=92.9% (52/56)` (13-protein dev macro mean `acc=53.4%, rec=40.9%, HC_prec=95.4%`).
+- **Known Non-Blocking `v0.20.x` Follow-Ups**:
+  - Bridgehead-substituted cage over-splitting in `symmetry.rs`, displaying reconciled `[rel]` partner signs directly in the GUI Signal detail card, and peak-label dragging in Zoom mode.
+
+---
+
 ## [0.19.4]: 2026-12-15
 
 ### Leg 2 `K=8` `CompactVN_r32` Small-Molecule NMR Predictor (`8/8` Holdout C PASS), Parallel Ensemble Speedup, Licence Compliance & Backbone/NEF/Sparky Upgrades
