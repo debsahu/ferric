@@ -431,25 +431,38 @@ render_demo_shell_html() {
 
     async function bootDemo() {
       const caps = await detectCapabilities();
-      if (!caps.webgpu) {
-        const glNote = caps.webgl2
-          ? "Your browser supports <code>WebGL2</code>, whereas <code>FERRIC</code>'s zero-install GPU contour and 3D ribbon shaders use <code>WebGPU</code> (<code>navigator.gpu</code>)."
-          : "Neither <code>WebGPU</code> (<code>navigator.gpu</code>) nor <code>WebGL2</code> could be initialized in this browser context.";
+      if (!caps.webgpu && !caps.webgl2) {
+        const glNote =
+          "Neither <code>WebGPU</code> (<code>navigator.gpu</code>) nor <code>WebGL2</code> could be initialized in this browser context.";
         showBanner(
-          "WebGPU Adapter Required for Live Browser Workbench",
+          "WebGPU or WebGL2 Adapter Required for Browser Workbench",
           "<p>" + glNote + "</p>" +
           '<p class="hint-line"><strong>iOS / iPadOS 18+ Safari:</strong> Settings &rarr; Apps &rarr; Safari &rarr; Advanced &rarr; Feature Flags &rarr; enable <code>WebGPU</code>.</p>' +
           '<p class="hint-line"><strong>Android 12+ Chrome 121+:</strong> Enabled by default on supported GPUs (or toggle <code>chrome://flags/#enable-unsafe-webgpu</code>).</p>' +
-          '<p class="hint-line"><strong>Desktop:</strong> Chrome / Edge 113+, Safari 18+, or Firefox 130+ with hardware acceleration, or run <code>cargo run --release -p nmr-gui --bin ferric-gui</code>.</p>',
+          '<p class="hint-line"><strong>Desktop / Linux:</strong> Chrome / Edge 113+, Safari 18+, or Firefox with WebGL2/WebGPU enabled, or run <code>cargo run --release -p nmr-gui --bin ferric-gui</code>.</p>',
           caps.detail,
-          caps.webgl2 ? "warn" : "err"
+          "err"
         );
         return;
       }
 
-      if (badgeEl) {
-        badgeEl.textContent = "WebGPU Ready";
-        badgeEl.className = "cap-badge ok";
+      const statusBoxEl = document.getElementById("nmr_status_box");
+      if (caps.webgpu) {
+        if (badgeEl) {
+          badgeEl.textContent = "WebGPU Ready";
+          badgeEl.className = "cap-badge ok";
+        }
+      } else {
+        if (badgeEl) {
+          badgeEl.textContent = "WebGL2 Mode";
+          badgeEl.className = "cap-badge warn";
+          badgeEl.title =
+            "WebGL2 compatibility mode: 1D processing, Small Molecule, Dynamics, Metabolomics & tables active; WebGPU-only 2D GPU contour and 3D ribbon shaders disabled";
+        }
+        if (statusBoxEl) {
+          statusBoxEl.innerHTML =
+            "Initializing <strong>FERRIC</strong> WebAssembly (WebGL2 Compatibility Mode)&hellip;";
+        }
       }
 
       const bundlePath = "./ferric" + "_gui.js";
@@ -462,11 +475,11 @@ render_demo_shell_html() {
         const msg = err && err.message ? String(err.message) : String(err);
         showBanner(
           "WebAssembly Demo Bundle Not Found or Failed to Load",
-          "<p>WebGPU is available in your browser, but <code>ferric_gui.js</code> / <code>ferric_gui_bg.wasm</code> has not been built into this directory yet.</p>" +
+          "<p>A compatible GPU context was detected, but <code>ferric_gui.js</code> / <code>ferric_gui_bg.wasm</code> failed to load or is not built into this directory yet.</p>" +
           "<p>Build the release <code>wasm32-unknown-unknown</code> bundle locally with:</p>" +
           "<p><code>bash scripts/build_web_demo.sh --out target/manual/demo</code></p>" +
           "<p style=\"font-size:12px\">Detail: <code>" + msg.replace(/[<>&]/g, "") + "</code></p>",
-          "Bundle Missing",
+          "Bundle Error",
           "warn"
         );
       }

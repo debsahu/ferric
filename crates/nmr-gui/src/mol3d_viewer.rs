@@ -6424,22 +6424,67 @@ impl Mol3dViewerPanel {
             }
         }
 
-        let ppp = ui.ctx().pixels_per_point().max(1.0);
-        let vp_w = ((rect.width() * ppp).round() as u32).clamp(2, 4096);
-        let vp_h = ((rect.height() * ppp).round() as u32).clamp(2, 4096);
-        let uniforms = self
-            .camera
-            .to_gpu_uniforms(vp_w as f32, vp_h as f32, DEFAULT_BG_RGBA);
+        let has_mol3d_gpu = wgpu_render_state.is_none_or(|rs| {
+            rs.renderer
+                .read()
+                .callback_resources
+                .contains::<Mol3dPipelineResource>()
+        });
+        if has_mol3d_gpu {
+            let ppp = ui.ctx().pixels_per_point().max(1.0);
+            let vp_w = ((rect.width() * ppp).round() as u32).clamp(2, 4096);
+            let vp_h = ((rect.height() * ppp).round() as u32).clamp(2, 4096);
+            let uniforms = self
+                .camera
+                .to_gpu_uniforms(vp_w as f32, vp_h as f32, DEFAULT_BG_RGBA);
 
-        ui.painter().add(egui_wgpu::Callback::new_paint_callback(
-            rect,
-            Mol3dPaintCallback {
-                width_px: vp_w,
-                height_px: vp_h,
-                uniforms,
-                scene: Arc::clone(&self.scene),
-            },
-        ));
+            ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+                rect,
+                Mol3dPaintCallback {
+                    width_px: vp_w,
+                    height_px: vp_h,
+                    uniforms,
+                    scene: Arc::clone(&self.scene),
+                },
+            ));
+        } else {
+            let p = ui.painter().with_clip_rect(rect);
+            p.rect_filled(rect, 4.0, egui::Color32::from_rgb(15, 20, 30));
+            let card_w = (rect.width() - 32.0).clamp(220.0, 520.0);
+            let card = egui::Rect::from_center_size(rect.center(), egui::vec2(card_w, 96.0));
+            p.rect(
+                card,
+                6.0,
+                egui::Color32::from_rgb(24, 32, 46),
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(245, 158, 11)),
+                egui::StrokeKind::Inside,
+            );
+            p.text(
+                egui::pos2(card.center().x, card.top() + 26.0),
+                egui::Align2::CENTER_CENTER,
+                if cfg!(target_arch = "wasm32") {
+                    "3D WebGPU Ribbon Viewer Unavailable in WebGL2 Mode"
+                } else {
+                    "3D Ribbon Viewer Unavailable in GL Compatibility Mode"
+                },
+                egui::FontId::proportional(13.0),
+                egui::Color32::from_rgb(252, 211, 77),
+            );
+            p.text(
+                egui::pos2(card.center().x, card.top() + 54.0),
+                egui::Align2::CENTER_CENTER,
+                "Use PAE & Co-Fold, 1D Processing, Small Molecule, Dynamics, or Metabolomics.",
+                egui::FontId::proportional(11.5),
+                egui::Color32::from_rgb(203, 213, 225),
+            );
+            p.text(
+                egui::pos2(card.center().x, card.top() + 74.0),
+                egui::Align2::CENTER_CENTER,
+                "For hardware 3D ribbons, enable WebGPU or run native ferric-gui.",
+                egui::FontId::proportional(11.0),
+                egui::Color32::from_rgb(148, 163, 184),
+            );
+        }
 
         ui.painter().rect_stroke(
             rect,

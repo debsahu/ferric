@@ -530,7 +530,7 @@ impl IntegrativeAfPanel {
             s2_tsv_buf: String::new(),
             rdc_tsv_buf: String::new(),
             status_message:
-                "Load an AlphaFold .cif / .pdb + PAE JSON or click 'Load 2-Domain AF Demo' to start."
+                "Load an AlphaFold .cif / .pdb + PAE JSON or click 'Load Ubiquitin AF Demo' to start."
                     .to_string(),
             last_error: None,
             af_model: None,
@@ -1411,7 +1411,7 @@ impl IntegrativeAfPanel {
         let Some(ref rep) = self.concordance_report else {
             ui.label(
                 egui::RichText::new(
-                    "No AlphaFold / 3D structure model evaluated yet. Click 'Load 2-Domain AF Demo' or paste a .cif + PAE JSON above.",
+                    "No AlphaFold / 3D structure model evaluated yet. Click 'Load Ubiquitin AF Demo' or paste a .cif + PAE JSON above.",
                 )
                 .color(theme.text_muted),
             );
@@ -2313,7 +2313,7 @@ impl IntegrativeAfPanel {
         if self.excited_bars.is_empty() {
             ui.label(
                 egui::RichText::new(
-                    "No excited-state CEST / CPMG differential shifts classified yet. Click 'Load 2-Domain AF Demo' to explore BIC / Bayes-factor hypothesis ranking.",
+                    "No excited-state CEST / CPMG differential shifts classified yet. Click 'Load Ubiquitin AF Demo' to explore BIC / Bayes-factor hypothesis ranking.",
                 )
                 .color(theme.text_muted),
             );

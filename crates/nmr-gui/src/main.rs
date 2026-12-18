@@ -17,7 +17,7 @@ use std::sync::{mpsc, Arc};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
-use eframe::{egui, egui_wgpu};
+use eframe::{egui, egui_wgpu, wgpu};
 use nmr_core::aromatic::{
     assign_aromatic_rings, estimate_unlabelled_yamazaki_cb_offset,
     merge_aromatic_assignments_preserving_existing, AromaticRingCluster, AromaticSolverConfig,
@@ -1994,12 +1994,46 @@ struct NmrWorkbenchApp {
     export_text_buf: String,
     responsive_shell: ResponsiveShellState,
     wgpu_render_state: Option<egui_wgpu::RenderState>,
+    supports_gpu_contours: bool,
+    supports_gpu_mol3d: bool,
     suppress_hsqc_pan_until_release: bool,
     suppress_octet_pan_until_release: bool,
     #[cfg(not(target_arch = "wasm32"))]
     background_ingest: Option<BackgroundIngestJob>,
     #[cfg(target_arch = "wasm32")]
     pending_drop_outcome: Arc<std::sync::Mutex<Option<Result<IngestDropOutcome, String>>>>,
+}
+
+/// Determine whether the active `wgpu` backend/limits support ferric's WebGPU-only shaders
+/// (2D storage-buffer contours and 4x MSAA Depth32Float 3D biomolecular ribbons).
+/// On `wasm32` `wgpu::Backend::Gl` (WebGL2 fallback on browsers without WebGPU) or any backend
+/// without shader storage buffers (`max_storage_buffers_per_stage == 0`), both return `false`
+/// so CPU/`egui::Painter` modules (1D processing, Small Molecule, Dynamics, Metabolomics,
+/// Assign strips/solver, and Structure PAE & Co-Fold) remain active without shader errors.
+fn gpu_shader_capabilities(
+    backend: wgpu::Backend,
+    max_storage_buffers_per_stage: u32,
+    is_wasm: bool,
+) -> (bool, bool) {
+    let webgl2_downlevel = is_wasm && backend == wgpu::Backend::Gl;
+    let has_webgpu_shaders = !webgl2_downlevel && max_storage_buffers_per_stage >= 1;
+    (has_webgpu_shaders, has_webgpu_shaders)
+}
+
+const fn gpu_compat_mode_short_label() -> &'static str {
+    if cfg!(target_arch = "wasm32") {
+        "WebGL2 Mode"
+    } else {
+        "GL Compat Mode"
+    }
+}
+
+const fn gpu_compat_mode_name() -> &'static str {
+    if cfg!(target_arch = "wasm32") {
+        "WebGL2"
+    } else {
+        "GL"
+    }
 }
 
 /// Detect whether a filesystem path resides inside a cloud-synced directory
@@ -3359,6 +3393,8 @@ impl Default for NmrWorkbenchApp {
             export_text_buf: String::new(),
             responsive_shell: ResponsiveShellState::new(),
             wgpu_render_state: None,
+            supports_gpu_contours: true,
+            supports_gpu_mol3d: true,
             suppress_hsqc_pan_until_release: false,
             suppress_octet_pan_until_release: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -3530,22 +3566,47 @@ impl NmrWorkbenchApp {
         let mut bayes_gpu_solver = None;
         let mut adapter_label = None;
 
+        let mut supports_gpu_contours = true;
+        let mut supports_gpu_mol3d = true;
         if let Some(rs) = &cc.wgpu_render_state {
-            let contour_res = ContourPipelineResource::new(&rs.device, rs.target_format);
-            let mol3d_res = Mol3dPipelineResource::new(&rs.device, Some(rs.target_format));
+            let info = rs.adapter.get_info();
+            let (contours_ok, mol3d_ok) = gpu_shader_capabilities(
+                info.backend,
+                rs.device.limits().max_storage_buffers_per_shader_stage,
+                cfg!(target_arch = "wasm32"),
+            );
+            supports_gpu_contours = contours_ok;
+            supports_gpu_mol3d = mol3d_ok;
             {
                 let mut rend = rs.renderer.write();
-                rend.callback_resources.insert(contour_res);
-                rend.callback_resources.insert(mol3d_res);
+                if contours_ok {
+                    let contour_res = ContourPipelineResource::new(&rs.device, rs.target_format);
+                    rend.callback_resources.insert(contour_res);
+                }
+                if mol3d_ok {
+                    let mol3d_res = Mol3dPipelineResource::new(&rs.device, Some(rs.target_format));
+                    rend.callback_resources.insert(mol3d_res);
+                }
             }
 
-            let info = rs.adapter.get_info();
             let name = if info.name.trim().is_empty() {
-                "WebGPU Adapter".to_string()
+                if info.backend == wgpu::Backend::Gl {
+                    if cfg!(target_arch = "wasm32") {
+                        "WebGL2 Adapter".to_string()
+                    } else {
+                        "OpenGL Adapter".to_string()
+                    }
+                } else {
+                    "WebGPU Adapter".to_string()
+                }
             } else {
                 info.name.clone()
             };
-            adapter_label = Some(format!("{} ({:?})", name, info.backend));
+            adapter_label = Some(if !contours_ok || !mol3d_ok {
+                format!("{} ({} compatibility mode)", name, gpu_compat_mode_name())
+            } else {
+                format!("{} ({:?})", name, info.backend)
+            });
 
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -3577,6 +3638,9 @@ impl NmrWorkbenchApp {
             bayes_gpu_solver,
             adapter_label,
             wgpu_render_state: cc.wgpu_render_state.clone(),
+            supports_gpu_contours,
+            supports_gpu_mol3d,
+            structure_show_pae_view: !supports_gpu_mol3d,
             ..Self::default()
         };
 
@@ -5395,7 +5459,7 @@ impl NmrWorkbenchApp {
                 }
                 self.loaded_pdb_text = Some(text.to_string());
                 self.integrative_af_panel.concordance_report = None;
-                self.show_mol3d_viewport = true;
+                self.show_mol3d_viewport = self.supports_gpu_mol3d;
                 self.has_structure_or_dynamics = true;
                 self.workspace_mode = WorkspaceMode::ProteinNmr;
                 self.sync_mol3d_from_app();
@@ -5446,7 +5510,7 @@ impl NmrWorkbenchApp {
                     self.mol3d_panel.track_data.rex_max_s_inv = rex_max_s_inv;
                     self.mol3d_panel.track_data.active_track = track;
                     self.mol3d_panel.track_data.putty_enabled = true;
-                    self.show_mol3d_viewport = true;
+                    self.show_mol3d_viewport = self.supports_gpu_mol3d;
                     self.has_structure_or_dynamics = true;
                     self.sync_ss_ribbon_and_concordance();
                     self.mol3d_panel.rebuild_for_test();
@@ -5455,8 +5519,13 @@ impl NmrWorkbenchApp {
                         QuantitativeTrack::ChemicalExchangeRex => "Chemical Exchange R_ex",
                         _ => "Quantitative Track",
                     };
+                    let gpu_note = if self.supports_gpu_mol3d {
+                        ""
+                    } else {
+                        " (3D view requires WebGPU)"
+                    };
                     self.status_msg = format!(
-                        "Mapped {track_label} ({count} residues) onto 3D PDB B-factor putty"
+                        "Mapped {track_label} ({count} residues) onto 3D PDB B-factor putty{gpu_note}"
                     );
                 }
                 RelaxPanelAction::StatusMessage(msg) => {
@@ -6376,7 +6445,7 @@ impl NmrWorkbenchApp {
             proj.apply_to(&mut self.mol3d_panel.track_data, &effective_ids);
             self.mol3d_panel.track_data.putty_enabled = proj.putty_enabled;
             self.mol3d_panel.track_data.colormap = proj.colormap;
-            self.show_mol3d_viewport = true;
+            self.show_mol3d_viewport = self.supports_gpu_mol3d;
             self.has_structure_or_dynamics = true;
             self.sync_ss_ribbon_and_concordance();
             self.mol3d_panel.rebuild_for_test();
@@ -6392,8 +6461,14 @@ impl NmrWorkbenchApp {
             } else {
                 String::new()
             };
-            self.status_msg =
-                format!("Mapped {track_label} ({count} residues{offset_note}) onto 3D structure");
+            let gpu_note = if self.supports_gpu_mol3d {
+                ""
+            } else {
+                " (3D view requires WebGPU)"
+            };
+            self.status_msg = format!(
+                "Mapped {track_label} ({count} residues{offset_note}) onto 3D structure{gpu_note}"
+            );
         }
     }
 
@@ -11331,7 +11406,18 @@ impl NmrWorkbenchApp {
                                 self.show_stack1d_panel = false;
                             }
                         }
-                        self.show_mol3d_viewport = !self.show_mol3d_viewport;
+                        if self.supports_gpu_mol3d {
+                            self.show_mol3d_viewport = !self.show_mol3d_viewport;
+                        } else {
+                            self.show_mol3d_viewport = false;
+                            self.workbench_mode = WorkbenchMode::Structure;
+                            self.structure_show_pae_view = true;
+                            self.status_msg = if cfg!(target_arch = "wasm32") {
+                                "3D WebGPU ribbon viewer disabled in WebGL2 mode — switched to PAE & Co-Fold".to_string()
+                            } else {
+                                "3D ribbon viewer disabled in GL compatibility mode — switched to PAE & Co-Fold".to_string()
+                            };
+                        }
                     }
                     WorkbookStudioKind::RelaxationDynamics => {
                         self.workspace_mode = WorkspaceMode::ProteinNmr;
@@ -12276,11 +12362,29 @@ impl NmrWorkbenchApp {
                 }
                 WorkbenchMode::Structure => {
                     ui.separator();
-                    let _ = draw_sub_view_selector(
-                        ui,
-                        &mut self.structure_show_pae_view,
-                        &[(false, "3D Model"), (true, "PAE & Co-Fold")],
-                    );
+                    if self.supports_gpu_mol3d {
+                        let _ = draw_sub_view_selector(
+                            ui,
+                            &mut self.structure_show_pae_view,
+                            &[(false, "3D Model"), (true, "PAE & Co-Fold")],
+                        );
+                    } else {
+                        self.structure_show_pae_view = true;
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(egui::RichText::new("3D Model (WebGPU)").size(12.0)),
+                        )
+                        .on_disabled_hover_text(if cfg!(target_arch = "wasm32") {
+                            "3D WebGPU ribbon viewer is disabled in WebGL2 compatibility mode. Use PAE & Co-Fold, enable WebGPU, or run native ferric-gui."
+                        } else {
+                            "3D ribbon viewer is disabled in GL compatibility mode. Use PAE & Co-Fold, or switch to a Vulkan/Metal/DX12 backend."
+                        });
+                        ui.selectable_value(
+                            &mut self.structure_show_pae_view,
+                            true,
+                            egui::RichText::new("PAE & Co-Fold").size(12.0).strong(),
+                        );
+                    }
                 }
                 WorkbenchMode::Dynamics => {
                     ui.separator();
@@ -14312,21 +14416,59 @@ impl NmrWorkbenchApp {
             }
         }
 
-        if !base_gpu_layers.is_empty() {
-            let cb = egui_wgpu::Callback::new_paint_callback(
-                rect,
-                MultiContourCallback::new(view_ppm, [rect.width(), rect.height()], base_gpu_layers)
+        let mut webgl2_notice_rect: Option<egui::Rect> = None;
+        if self.supports_gpu_contours {
+            if !base_gpu_layers.is_empty() {
+                let cb = egui_wgpu::Callback::new_paint_callback(
+                    rect,
+                    MultiContourCallback::new(
+                        view_ppm,
+                        [rect.width(), rect.height()],
+                        base_gpu_layers,
+                    )
                     .with_opaque_background(!self.paper_white_canvas),
+                );
+                painter.add(cb);
+            }
+            for (eff_v, layer) in custom_view_layers {
+                let cb = egui_wgpu::Callback::new_paint_callback(
+                    rect,
+                    MultiContourCallback::new(eff_v, [rect.width(), rect.height()], vec![layer])
+                        .with_opaque_background(false),
+                );
+                painter.add(cb);
+            }
+        } else {
+            let notice = if cfg!(target_arch = "wasm32") {
+                "WebGL2 mode: 2D GPU contours require WebGPU (1D projections, peaks & tables active)"
+            } else {
+                "GL compatibility mode: 2D GPU contours require storage buffers (1D projections, peaks & tables active)"
+            };
+            let font_id = egui::FontId::proportional(11.5);
+            let galley = painter.layout_no_wrap(
+                notice.to_string(),
+                font_id,
+                egui::Color32::from_rgb(252, 211, 77),
             );
-            painter.add(cb);
-        }
-        for (eff_v, layer) in custom_view_layers {
-            let cb = egui_wgpu::Callback::new_paint_callback(
-                rect,
-                MultiContourCallback::new(eff_v, [rect.width(), rect.height()], vec![layer])
-                    .with_opaque_background(false),
-            );
-            painter.add(cb);
+            let pad = egui::vec2(10.0, 5.0);
+            let pill_size = galley.size() + pad * 2.0;
+            let pill_pos = egui::pos2(rect.left() + 10.0, rect.bottom() - pill_size.y - 10.0);
+            let pill_rect = egui::Rect::from_min_size(pill_pos, pill_size);
+            if rect.contains_rect(pill_rect) {
+                painter.rect(
+                    pill_rect,
+                    4.0,
+                    egui::Color32::from_rgba_unmultiplied(24, 32, 46, 228),
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(245, 158, 11)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(
+                    pill_pos + pad,
+                    galley,
+                    egui::Color32::from_rgb(252, 211, 77),
+                );
+                webgl2_notice_rect = Some(pill_rect);
+            }
         }
 
         let ppm_to_screen = |h: f64, n: f64| -> egui::Pos2 {
@@ -14510,6 +14652,9 @@ impl NmrWorkbenchApp {
         }
         if let Some(hud_r) = canvas_hud_rect {
             label_obstacles.push(hud_r.expand(4.0));
+        }
+        if let Some(nr) = webgl2_notice_rect {
+            label_obstacles.push(nr.expand(4.0));
         }
 
         let push_2d_label_candidate = |items: &mut Vec<(
@@ -20585,7 +20730,11 @@ impl NmrWorkbenchApp {
             #[cfg(not(target_arch = "wasm32"))]
             let right_reserve = 380.0_f32;
             #[cfg(target_arch = "wasm32")]
-            let right_reserve = 228.0_f32;
+            let right_reserve = if !self.supports_gpu_contours || !self.supports_gpu_mol3d {
+                336.0_f32
+            } else {
+                228.0_f32
+            };
             let status_max_w = (ui.available_width() - right_reserve).max(0.0);
             if status_max_w >= 80.0 && !self.status_msg.is_empty() {
                 ui.separator();
@@ -20607,6 +20756,43 @@ impl NmrWorkbenchApp {
                         .monospace()
                         .weak(),
                 );
+                if !self.supports_gpu_contours || !self.supports_gpu_mol3d {
+                    ui.separator();
+                    let dark_mode = ui.visuals().dark_mode;
+                    let (fg, bg, border) = if dark_mode {
+                        (
+                            egui::Color32::from_rgb(252, 211, 77),
+                            egui::Color32::from_rgba_unmultiplied(120, 53, 15, 110),
+                            egui::Color32::from_rgb(245, 158, 11),
+                        )
+                    } else {
+                        (
+                            egui::Color32::from_rgb(146, 64, 14),
+                            egui::Color32::from_rgb(254, 243, 199),
+                            egui::Color32::from_rgb(217, 119, 6),
+                        )
+                    };
+                    egui::Frame::NONE
+                        .fill(bg)
+                        .stroke(egui::Stroke::new(1.0, border))
+                        .corner_radius(3.0)
+                        .inner_margin(egui::Margin::symmetric(6, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(gpu_compat_mode_short_label())
+                                    .size(11.0)
+                                    .monospace()
+                                    .strong()
+                                    .color(fg),
+                            );
+                        })
+                        .response
+                        .on_hover_text(if cfg!(target_arch = "wasm32") {
+                            "WebGL2 compatibility mode: 1D Processing, Small Molecule, Dynamics, Metabolomics, Assign strips/solver & PAE/Co-Fold active. 2D GPU contours & 3D WebGPU ribbons require WebGPU or native ferric-gui."
+                        } else {
+                            "GL compatibility mode: 1D Processing, Small Molecule, Dynamics, Metabolomics, Assign strips/solver & PAE/Co-Fold active. 2D GPU contours & 3D ribbons require a backend with storage buffers (Vulkan/Metal/DX12)."
+                        });
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     ui.separator();
@@ -21230,6 +21416,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
 
     fn show_mol3d_dock(&self) -> bool {
         self.show_mol3d_viewport
+            && self.supports_gpu_mol3d
             && self.is_protein_2d_context()
             && self.workbench_mode != WorkbenchMode::Structure
     }
@@ -21273,7 +21460,9 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
                 let has_3d = self.has_any_3d_spectrum();
                 let has_pdb = self.loaded_pdb_text.is_some() || self.mol3d_panel.ensemble.is_some();
                 let show_strips = self.show_strips_dock && self.is_protein_2d_context();
-                let show_mol3d = self.show_mol3d_viewport && self.is_protein_2d_context();
+                let show_mol3d = self.show_mol3d_viewport
+                    && self.supports_gpu_mol3d
+                    && self.is_protein_2d_context();
                 let actions = render_workbook_sidebar(
                     ui,
                     &mut self.workbook,
@@ -23786,7 +23975,27 @@ fn main() {
             return;
         };
 
-        let web_options = eframe::WebOptions::default();
+        let mut web_options = eframe::WebOptions::default();
+        if let egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) =
+            web_options.wgpu_options.wgpu_setup
+        {
+            create_new.device_descriptor = Arc::new(|adapter| {
+                let adapter_limits = adapter.limits();
+                let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+                    wgpu::Limits::downlevel_webgl2_defaults()
+                } else {
+                    wgpu::Limits::default()
+                };
+                wgpu::DeviceDescriptor {
+                    label: Some("ferric egui wgpu device"),
+                    required_limits: wgpu::Limits {
+                        max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d.min(8192),
+                        ..base_limits
+                    },
+                    ..Default::default()
+                }
+            });
+        }
         let start_result = eframe::WebRunner::new()
             .start(
                 canvas,
@@ -23805,8 +24014,8 @@ fn main() {
                 Ok(()) => loading.remove(),
                 Err(e) => {
                     loading.set_inner_html(&format!(
-                        "<p style=\"color:#ff7b7b;max-width:520px;text-align:center\">Failed to start WebGPU workbench: {:?}<br>\
-                         Ensure WebGPU is enabled in your browser (Chrome/Edge 113+, Safari 18+, Firefox Nightly).</p>",
+                        "<p style=\"color:#ff7b7b;max-width:520px;text-align:center\">Failed to start browser workbench (WebGPU / WebGL2): {:?}<br>\
+                         Ensure hardware acceleration (WebGL2 or WebGPU) is enabled in your browser, or run native <code>ferric-gui</code>.</p>",
                         e
                     ));
                 }
@@ -31763,5 +31972,129 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             harness.query_by_label("Undo: 1 | Redo: 0").is_some(),
             "U15: Sketcher status bar must also show octet_app Undo/Redo counts"
         );
+    }
+
+    #[test]
+    fn test_webgl2_compatibility_mode_disables_webgpu_shaders_and_keeps_1d_and_small_mol_active() {
+        use super::*;
+        use egui_kittest::kittest::Queryable;
+
+        assert_eq!(
+            gpu_shader_capabilities(wgpu::Backend::Gl, 0, true),
+            (false, false)
+        );
+        assert_eq!(
+            gpu_shader_capabilities(wgpu::Backend::Gl, 8, true),
+            (false, false)
+        );
+        assert_eq!(
+            gpu_shader_capabilities(wgpu::Backend::Gl, 8, false),
+            (true, true)
+        );
+        assert_eq!(
+            gpu_shader_capabilities(wgpu::Backend::Gl, 0, false),
+            (false, false)
+        );
+        assert_eq!(
+            gpu_shader_capabilities(wgpu::Backend::BrowserWebGpu, 8, true),
+            (true, true)
+        );
+        assert_eq!(
+            gpu_shader_capabilities(wgpu::Backend::BrowserWebGpu, 0, true),
+            (false, false)
+        );
+
+        let mut app = make_headless_test_app();
+        app.load_builtin_demo_suite();
+        app.supports_gpu_contours = false;
+        app.supports_gpu_mol3d = false;
+        app.structure_show_pae_view = true;
+        app.adapter_label = Some(format!(
+            "Mesa/{} ({} compatibility mode)",
+            gpu_compat_mode_name(),
+            gpu_compat_mode_name()
+        ));
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, app: &mut NmrWorkbenchApp| {
+                    let mut shell = std::mem::take(&mut app.responsive_shell);
+                    let _ = render_responsive_workbench(ui, 250, &mut shell, app);
+                    app.responsive_shell = shell;
+                },
+                app,
+            );
+
+        // 1. Process (2D canvas without WebGPU contour shader) renders safely with compat badge
+        harness
+            .state_mut()
+            .set_workbench_mode(WorkbenchMode::Process);
+        harness.state_mut().show_stack1d_panel = false;
+        harness.run();
+        assert!(
+            harness
+                .query_by_label(gpu_compat_mode_short_label())
+                .is_some(),
+            "status bar must advertise GPU compatibility mode"
+        );
+
+        // 2. Structure stays on PAE & Co-Fold and disables 3D Model (WebGPU)
+        harness
+            .state_mut()
+            .set_workbench_mode(WorkbenchMode::Structure);
+        harness.run();
+        assert!(harness.state().structure_show_pae_view);
+        assert!(harness.query_by_label("3D Model (WebGPU)").is_some());
+
+        // 3. Small Molecule Workbench + QM refinement remains fully operational
+        harness
+            .state_mut()
+            .set_workbench_mode(WorkbenchMode::SmallMolecule);
+        harness.run();
+        let refined_n = harness
+            .state_mut()
+            .stack1d_panel
+            .refine_all_signals_with_qm();
+        assert_eq!(
+            refined_n, 7,
+            "Small Molecule QM refinement must work in compatibility mode"
+        );
+        assert!(harness
+            .state()
+            .stack1d_panel
+            .fitted_signals
+            .iter()
+            .all(|s| s.qm_refined && s.r_squared >= 0.995));
+
+        // 4. Dynamics & Metabolomics modes render without panic; 3D Putty status clarifies GPU requirement
+        harness
+            .state_mut()
+            .set_workbench_mode(WorkbenchMode::Dynamics);
+        harness.run();
+        let mut s2_map = std::collections::BTreeMap::new();
+        s2_map.insert(0usize, 0.85);
+        harness
+            .state_mut()
+            .apply_relax_panel_actions(vec![RelaxPanelAction::ExportTo3dTrack {
+                track: QuantitativeTrack::LipariSzaboS2,
+                s2_by_seq_idx: s2_map,
+                rex_by_seq_idx: std::collections::BTreeMap::new(),
+                rex_max_s_inv: 0.0,
+            }]);
+        assert!(
+            harness
+                .state()
+                .status_msg
+                .contains("(3D view requires WebGPU)"),
+            "expected WebGPU note in status_msg, got: {}",
+            harness.state().status_msg
+        );
+        harness
+            .state_mut()
+            .set_workbench_mode(WorkbenchMode::Metabolomics);
+        harness.run();
     }
 }
