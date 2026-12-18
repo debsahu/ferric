@@ -4938,27 +4938,67 @@ fn draw_dossier_tables_and_warnings(
         for m in &ctx.multiplets {
             let fit = &m.data.fit;
             let win_s = format!("{:.3}-{:.3}", m.data.lo_ppm, m.data.hi_ppm);
-            let spins_s = fit
-                .fitted_system
-                .spins
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    if !s.active || s.fixed_shift {
-                        format!("{}:{:.3}(fix)", s.label, s.shift_ppm)
-                    } else if let Some(se) = fit.param_std_errors.shift_se(i) {
-                        let se_fmt = format_se_display_ppm(se);
-                        if se_fmt == "n.i." {
-                            format!("{}:{:.3}(n.i.)", s.label, s.shift_ppm)
-                        } else {
-                            format!("{}:{:.3}+/-{se_fmt}", s.label, s.shift_ppm)
+            let mut seen_sg: Vec<usize> = Vec::new();
+            let mut spin_parts: Vec<String> = Vec::new();
+            for (i, s) in fit.fitted_system.spins.iter().enumerate() {
+                if s.active && !s.fixed_shift {
+                    if let Some(sg) = s.shift_group {
+                        if seen_sg.contains(&sg) {
+                            continue;
                         }
-                    } else {
-                        format!("{}:{:.3}(n.i.)", s.label, s.shift_ppm)
+                        seen_sg.push(sg);
+                        let sg_cnt = fit
+                            .fitted_system
+                            .spins
+                            .iter()
+                            .filter(|sp| sp.active && !sp.fixed_shift && sp.shift_group == Some(sg))
+                            .count();
+                        let base = s
+                            .label
+                            .rfind('#')
+                            .filter(|&p| {
+                                p > 0 && s.label[p + 1..].chars().all(|c| c.is_ascii_digit())
+                            })
+                            .map(|p| &s.label[..p])
+                            .unwrap_or(&s.label);
+                        let tag = if sg_cnt > 1 {
+                            format!("{base}(x{sg_cnt})")
+                        } else {
+                            base.to_string()
+                        };
+                        let se_part = if let Some(se) = fit.param_std_errors.shift_se(i) {
+                            let se_fmt = format_se_display_ppm(se);
+                            if se_fmt.starts_with("< ") {
+                                format!("(SE {se_fmt})")
+                            } else if se_fmt == "n.i." {
+                                "(n.i.)".to_string()
+                            } else {
+                                format!("+/-{se_fmt}")
+                            }
+                        } else {
+                            "(n.i.)".to_string()
+                        };
+                        spin_parts.push(format!("{tag}:{:.3}{se_part}", s.shift_ppm));
+                        continue;
                     }
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
+                }
+                let entry = if !s.active || s.fixed_shift {
+                    format!("{}:{:.3}(fix)", s.label, s.shift_ppm)
+                } else if let Some(se) = fit.param_std_errors.shift_se(i) {
+                    let se_fmt = format_se_display_ppm(se);
+                    if se_fmt.starts_with("< ") {
+                        format!("{}:{:.3}(SE {se_fmt})", s.label, s.shift_ppm)
+                    } else if se_fmt == "n.i." {
+                        format!("{}:{:.3}(n.i.)", s.label, s.shift_ppm)
+                    } else {
+                        format!("{}:{:.3}+/-{se_fmt}", s.label, s.shift_ppm)
+                    }
+                } else {
+                    format!("{}:{:.3}(n.i.)", s.label, s.shift_ppm)
+                };
+                spin_parts.push(entry);
+            }
+            let spins_s = spin_parts.join(" ");
             let grouped_c = fit.grouped_couplings();
             let has_neg_j = grouped_c.iter().any(|gc| {
                 !gc.is_provisional
@@ -4980,22 +5020,28 @@ fn draw_dossier_tables_and_warnings(
                                 .se_hz
                                 .map(format_se_display_hz)
                                 .unwrap_or_else(|| "n.i.".to_string());
+                            let fmt_j = |core: String| -> String {
+                                if se_str.starts_with("< ") {
+                                    format!("{core} Hz (SE {se_str})")
+                                } else {
+                                    format!("{core}+/-{se_str}")
+                                }
+                            };
                             if gc.is_first_order {
                                 format!(
-                                    "|J{}|=|J| = {:.2}+/-{se_str} [1st]",
-                                    idx + 1,
-                                    gc.j_hz.abs()
+                                    "{} [1st]",
+                                    fmt_j(format!("|J{}|=|J| = {:.2}", idx + 1, gc.j_hz.abs()))
                                 )
                             } else if gc.sign_status == CouplingSignStatus::Undetermined {
                                 format!(
-                                    "|J| = {:.2}+/-{se_str} ({})",
-                                    gc.j_hz.abs(),
+                                    "{} ({})",
+                                    fmt_j(format!("|J| = {:.2}", gc.j_hz.abs())),
                                     gc.sign_status.short_label()
                                 )
                             } else {
                                 format!(
-                                    "{:+.2}+/-{se_str} ({})",
-                                    gc.j_hz,
+                                    "{} ({})",
+                                    fmt_j(format!("{:+.2}", gc.j_hz)),
                                     gc.sign_status.short_label()
                                 )
                             }

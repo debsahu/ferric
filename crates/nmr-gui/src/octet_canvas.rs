@@ -1846,6 +1846,107 @@ impl OctetDrawPanel {
         implicit_hydrogens(&a.label, a.charge, bond_sum, a.radical) as usize
     }
 
+    fn describe_atom_for_refusal(&self, ai: usize) -> String {
+        let Some(atom) = self.scene.atoms.get(ai) else {
+            return format!("atom #{}", ai + 1);
+        };
+        let label = atom.label.trim();
+        let mut has_arom_bond = false;
+        let mut has_carbonyl_o = false;
+        let mut nbr_double_c = false;
+        let mut deg = 0usize;
+        for b in &self.scene.bonds {
+            if b.order == BondOrder::HydrogenBond || b.a == b.b {
+                continue;
+            }
+            let other = if b.a == ai {
+                b.b
+            } else if b.b == ai {
+                b.a
+            } else {
+                continue;
+            };
+            deg += 1;
+            if b.order == BondOrder::Aromatic {
+                has_arom_bond = true;
+            } else if b.order == BondOrder::Double {
+                if let Some(nbr) = self.scene.atoms.get(other) {
+                    if nbr.label.eq_ignore_ascii_case("O") {
+                        has_carbonyl_o = true;
+                    } else if nbr.label.eq_ignore_ascii_case("C") {
+                        nbr_double_c = true;
+                    }
+                }
+            }
+        }
+        if label.eq_ignore_ascii_case("C") {
+            let in_6_ring = |start: usize| -> bool {
+                let adj = |u: usize| -> Vec<usize> {
+                    self.scene
+                        .bonds
+                        .iter()
+                        .filter(|b| b.order != BondOrder::HydrogenBond && b.a != b.b)
+                        .filter_map(|b| {
+                            if b.a == u {
+                                Some(b.b)
+                            } else if b.b == u {
+                                Some(b.a)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                };
+                for n1 in adj(start) {
+                    for n2 in adj(n1) {
+                        if n2 == start {
+                            continue;
+                        }
+                        for n3 in adj(n2) {
+                            if n3 == n1 || n3 == start {
+                                continue;
+                            }
+                            for n4 in adj(n3) {
+                                if n4 == n2 || n4 == n1 || n4 == start {
+                                    continue;
+                                }
+                                for n5 in adj(n4) {
+                                    if n5 != n3
+                                        && n5 != n2
+                                        && n5 != n1
+                                        && n5 != start
+                                        && adj(n5).contains(&start)
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            };
+            if has_carbonyl_o {
+                return "selected carbonyl C (quaternary)".to_string();
+            }
+            if has_arom_bond || (nbr_double_c && in_6_ring(ai)) {
+                return "selected aromatic C (quaternary)".to_string();
+            }
+            if deg >= 3 {
+                return "selected quaternary C".to_string();
+            }
+        }
+        if let Some(txt) = atom
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("selected {txt} atom");
+        }
+        format!("selected {label} atom (#{})", ai + 1)
+    }
+
     /// Sprout an explicit connected functional group (`"OH"`, `"OMe"`, `"NH2"`, `"CO2H"`,
     /// `"CF3"`, `"CN"`) onto the hovered/selected atom with standard bond angles.
     pub fn sprout_functional_group(&mut self, group: &str) -> bool {
@@ -1857,10 +1958,9 @@ impl OctetDrawPanel {
         let explicit_target = self.target_atom_indices().first().copied();
         let anchor = if let Some(ai) = explicit_target {
             if self.implicit_h_count(ai) == 0 {
-                self.status_msg = format!(
-                    "Cannot attach +{norm} on atom #{}: valence satisfied (0 implicit H).",
-                    ai + 1
-                );
+                let desc = self.describe_atom_for_refusal(ai);
+                self.status_msg =
+                    format!("Cannot attach +{norm} on {desc}: valence satisfied (0 implicit H).");
                 self.sprout_toast = Some((
                     self.status_msg.clone(),
                     true,
@@ -9773,7 +9873,7 @@ mod tests {
         assert_eq!(panel.cached_props.formula_hill, "C11H12O4");
         assert_eq!(
             panel.status_msg,
-            "Cannot attach +CN on atom #1: valence satisfied (0 implicit H)."
+            "Cannot attach +CN on selected aromatic C (quaternary): valence satisfied (0 implicit H)."
         );
 
         // Hover on quaternary atom #0 without selection also refuses cleanly
@@ -9785,7 +9885,7 @@ mod tests {
         assert_eq!(panel.undo_len(), 0);
         assert_eq!(
             panel.status_msg,
-            "Cannot attach +OH on atom #1: valence satisfied (0 implicit H)."
+            "Cannot attach +OH on selected aromatic C (quaternary): valence satisfied (0 implicit H)."
         );
     }
 
@@ -10070,10 +10170,13 @@ mod tests {
             .expect("refusal must populate sprout_toast")
             .clone();
         assert!(is_err);
-        assert!(msg.contains("Cannot attach +CN on atom #1"));
+        assert!(
+            msg.contains("Cannot attach +CN on selected aromatic C (quaternary)"),
+            "unexpected N5 refusal text: {msg}"
+        );
         assert!(
             harness
-                .query_by_label_contains("Cannot attach +CN on atom #1")
+                .query_by_label_contains("Cannot attach +CN on selected aromatic C (quaternary)")
                 .is_some(),
             "floating toast must visibly render the refusal message"
         );

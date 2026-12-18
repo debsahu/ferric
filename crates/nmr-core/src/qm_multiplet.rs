@@ -45,6 +45,9 @@ pub struct QmSpin {
     /// Hold chemical shift fixed during fitting (`true` for known off-window coupled partners).
     #[serde(default)]
     pub fixed_shift: bool,
+    /// Optional magnetic-equivalence shift group ID so equivalent protons share one fitted chemical shift.
+    #[serde(default)]
+    pub shift_group: Option<usize>,
 }
 
 impl QmSpin {
@@ -55,6 +58,7 @@ impl QmSpin {
             shift_ppm,
             active: true,
             fixed_shift: false,
+            shift_group: None,
         }
     }
 
@@ -66,6 +70,7 @@ impl QmSpin {
             shift_ppm,
             active: true,
             fixed_shift: true,
+            shift_group: None,
         }
     }
 
@@ -77,7 +82,14 @@ impl QmSpin {
             shift_ppm,
             active: false,
             fixed_shift: false,
+            shift_group: None,
         }
+    }
+
+    /// Tie this spin to a chemical-shift equivalence group ID so equivalent protons share one fitted $\delta$.
+    pub fn with_shift_group(mut self, group_id: usize) -> Self {
+        self.shift_group = Some(group_id);
+        self
     }
 }
 
@@ -91,6 +103,10 @@ pub struct QmCoupling {
     /// Optional magnetic-equivalence coupling group ID so equivalent partner bonds share one parameter.
     #[serde(default)]
     pub coupling_group: Option<usize>,
+    /// When `true`, include this $J$ in exact Hamiltonian simulation while holding it fixed
+    /// (excluded from optimization parameters, $J^T J$ / SEs, sign flips, and `grouped_couplings()`).
+    #[serde(default)]
+    pub fixed: bool,
 }
 
 impl QmCoupling {
@@ -102,6 +118,7 @@ impl QmCoupling {
                 spin_j: b,
                 j_hz,
                 coupling_group: None,
+                fixed: false,
             }
         } else {
             Self {
@@ -109,6 +126,7 @@ impl QmCoupling {
                 spin_j: a,
                 j_hz,
                 coupling_group: None,
+                fixed: false,
             }
         }
     }
@@ -116,6 +134,12 @@ impl QmCoupling {
     /// Tie this coupling to a magnetic-equivalence group ID so equivalent protons share one $J$.
     pub fn with_group(mut self, group_id: usize) -> Self {
         self.coupling_group = Some(group_id);
+        self
+    }
+
+    /// Mark this coupling as fixed background topology (simulated in $H$, excluded from fitting/reporting).
+    pub fn with_fixed(mut self, fixed: bool) -> Self {
+        self.fixed = fixed;
         self
     }
 }
@@ -461,6 +485,44 @@ pub fn format_se_display_ppm(se: f64) -> String {
     format_se_sigfigs(se)
 }
 
+/// Format a value in ppm with its statistical SE for human-readable UI/reports (`N1` + `N6`),
+/// rendering sub-floor precision cleanly as `"7.5400 ppm (SE < 0.0005)"`.
+pub fn format_value_with_se_ppm(val_ppm: f64, decimals: usize, se: Option<f64>) -> String {
+    match se {
+        Some(s) if s.is_finite() && s > 0.0 && s < 5e-4 => {
+            format!("{val_ppm:.decimals$} ppm (SE < 0.0005)")
+        }
+        Some(s) if s.is_finite() && s > 0.0 => {
+            format!("{val_ppm:.decimals$} ± {} ppm", format_se_display_ppm(s))
+        }
+        _ => format!("{val_ppm:.decimals$} ppm (SE n.i.)"),
+    }
+}
+
+/// Format a coupling or linewidth in Hz with its statistical SE (`N1` + `N6`),
+/// rendering sub-floor precision cleanly as `"7.50 Hz (SE < 0.01)"`.
+pub fn format_value_with_se_hz(
+    val_hz: f64,
+    decimals: usize,
+    se: Option<f64>,
+    signed: bool,
+) -> String {
+    let val_str = if signed {
+        format!("{val_hz:+.decimals$}")
+    } else {
+        format!("{val_hz:.decimals$}")
+    };
+    match se {
+        Some(s) if s.is_finite() && s > 0.0 && s < 0.01 => {
+            format!("{val_str} Hz (SE < 0.01)")
+        }
+        Some(s) if s.is_finite() && s > 0.0 => {
+            format!("{val_str} ± {} Hz", format_se_display_hz(s))
+        }
+        _ => format!("{val_str} Hz (SE n.i.)"),
+    }
+}
+
 /// Reason why the Levenberg-Marquardt multiplet optimizer terminated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -553,41 +615,79 @@ impl QmFitResult {
         }
 
         let groups = collect_coupling_groups(&self.fitted_system);
+        let strip_equiv_suffix = |lbl: &str| -> String {
+            if let Some(pos) = lbl.rfind('#') {
+                if pos > 0 && lbl[pos + 1..].chars().all(|ch| ch.is_ascii_digit()) {
+                    return lbl[..pos].to_string();
+                }
+            }
+            lbl.to_string()
+        };
         groups
             .into_iter()
             .map(|indices| {
                 let k0 = indices[0];
                 let c0 = &self.fitted_system.couplings[k0];
-                let s_i = self
+                let mut distinct_i: Vec<usize> = Vec::new();
+                let mut distinct_j: Vec<usize> = Vec::new();
+                for &k in &indices {
+                    let c = &self.fitted_system.couplings[k];
+                    if !distinct_i.contains(&c.spin_i) {
+                        distinct_i.push(c.spin_i);
+                    }
+                    if !distinct_j.contains(&c.spin_j) {
+                        distinct_j.push(c.spin_j);
+                    }
+                }
+                let all_i_fixed = distinct_i.iter().all(|&idx| {
+                    self.fitted_system
+                        .spins
+                        .get(idx)
+                        .is_some_and(|s| s.fixed_shift)
+                });
+                let any_j_free = distinct_j.iter().any(|&idx| {
+                    self.fitted_system
+                        .spins
+                        .get(idx)
+                        .is_some_and(|s| !s.fixed_shift)
+                });
+                let (target_spins, partner_spins) = if all_i_fixed && any_j_free {
+                    (distinct_j, distinct_i)
+                } else {
+                    (distinct_i, distinct_j)
+                };
+                let s_i_raw = self
                     .fitted_system
                     .spins
-                    .get(c0.spin_i)
+                    .get(target_spins[0])
                     .map(|s| s.label.as_str())
                     .unwrap_or("?");
-                let label = if indices.len() == 1 {
+                let s_i = if target_spins.len() > 1 {
+                    strip_equiv_suffix(s_i_raw)
+                } else {
+                    s_i_raw.to_string()
+                };
+                let n_eq = partner_spins.len().max(1);
+                let label = if n_eq == 1 {
                     let s_j = self
                         .fitted_system
                         .spins
-                        .get(c0.spin_j)
+                        .get(partner_spins[0])
                         .map(|s| s.label.as_str())
                         .unwrap_or("?");
                     format!("{s_i}-{s_j}")
                 } else {
-                    let partners: Vec<&str> = indices
+                    let partners: Vec<&str> = partner_spins
                         .iter()
-                        .filter_map(|&k| {
-                            let c = &self.fitted_system.couplings[k];
-                            self.fitted_system
-                                .spins
-                                .get(c.spin_j)
-                                .map(|s| s.label.as_str())
+                        .filter_map(|&idx| {
+                            self.fitted_system.spins.get(idx).map(|s| s.label.as_str())
                         })
                         .collect();
-                    format!("{s_i}-{} (x{})", partners.join("/"), indices.len())
+                    format!("{s_i}-{} (x{n_eq})", partners.join("/"))
                 };
                 ReportedCouplingGroup {
                     label,
-                    n_equivalent: indices.len(),
+                    n_equivalent: n_eq,
                     j_hz: c0.j_hz,
                     se_hz: self.param_std_errors.coupling_se(k0),
                     sign_status: self
@@ -1137,10 +1237,34 @@ fn solve_linear_system(a_in: &[f64], b_in: &[f64], dim: usize) -> Option<Vec<f64
 
 #[derive(Clone, Copy)]
 enum ParamKind {
-    Shift(usize),
+    ShiftGroup(usize),
     CouplingGroup(usize),
     Fwhm,
     GaussianFraction,
+}
+
+/// Group free active spins sharing the same `Some(shift_group)` so equivalent target nuclei
+/// share one fitted $\delta$ parameter without rank deficiency; ungrouped (`None`) spins stay 1-element.
+fn collect_shift_groups(system: &QmSpinSystem) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut gid_map: Vec<(usize, usize)> = Vec::new();
+    for (idx, sp) in system.spins.iter().enumerate() {
+        if !sp.active || sp.fixed_shift {
+            continue;
+        }
+        if let Some(gid) = sp.shift_group {
+            if let Some(&(_, pos)) = gid_map.iter().find(|&&(g, _)| g == gid) {
+                groups[pos].push(idx);
+            } else {
+                let pos = groups.len();
+                gid_map.push((gid, pos));
+                groups.push(vec![idx]);
+            }
+        } else {
+            groups.push(vec![idx]);
+        }
+    }
+    groups
 }
 
 /// Group couplings sharing the same `Some(group_id)` so magnetically equivalent partner bonds share
@@ -1149,6 +1273,9 @@ fn collect_coupling_groups(system: &QmSpinSystem) -> Vec<Vec<usize>> {
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut gid_map: Vec<(usize, usize)> = Vec::new();
     for (idx, c) in system.couplings.iter().enumerate() {
+        if c.fixed {
+            continue;
+        }
         if let Some(gid) = c.coupling_group {
             if let Some(&(_, pos)) = gid_map.iter().find(|&&(g, _)| g == gid) {
                 groups[pos].push(idx);
@@ -1335,6 +1462,7 @@ struct FitContext<'a> {
     observed: &'a [f64],
     config: &'a QmFitConfig,
     kinds: &'a [ParamKind],
+    shift_groups: &'a [Vec<usize>],
     coupling_groups: &'a [Vec<usize>],
     ppm_mid: f64,
     half_span: f64,
@@ -1406,17 +1534,14 @@ fn evaluate_candidate(
 }
 
 fn build_param_spec(
-    system: &QmSpinSystem,
+    shift_groups: &[Vec<usize>],
     coupling_groups: &[Vec<usize>],
     config: &QmFitConfig,
 ) -> Vec<ParamKind> {
     let mut kinds = Vec::new();
     if config.fit_shifts {
-        for (i, spin) in system.spins.iter().enumerate() {
-            // Passive heteronuclei (`active = false`) and fixed partner shifts do not float.
-            if spin.active && !spin.fixed_shift {
-                kinds.push(ParamKind::Shift(i));
-            }
+        for sg in 0..shift_groups.len() {
+            kinds.push(ParamKind::ShiftGroup(sg));
         }
     }
     if config.fit_couplings {
@@ -1442,8 +1567,11 @@ fn clamp_and_apply(
 ) {
     for (kind, &val) in ctx.kinds.iter().zip(theta.iter()) {
         match *kind {
-            ParamKind::Shift(i) => {
-                system.spins[i].shift_ppm = val.clamp(ctx.shift_min, ctx.shift_max);
+            ParamKind::ShiftGroup(sg) => {
+                let d_clamped = val.clamp(ctx.shift_min, ctx.shift_max);
+                for &i in &ctx.shift_groups[sg] {
+                    system.spins[i].shift_ppm = d_clamped;
+                }
             }
             ParamKind::CouplingGroup(g) => {
                 let (j_lo, j_hi) = j_bounds_for_coupling_group(ctx, g);
@@ -1464,6 +1592,7 @@ fn clamp_and_apply(
 
 fn extract_theta(
     system: &QmSpinSystem,
+    shift_groups: &[Vec<usize>],
     coupling_groups: &[Vec<usize>],
     fwhm_hz: f64,
     gaussian_fraction: f64,
@@ -1472,7 +1601,7 @@ fn extract_theta(
     kinds
         .iter()
         .map(|k| match *k {
-            ParamKind::Shift(i) => system.spins[i].shift_ppm,
+            ParamKind::ShiftGroup(sg) => system.spins[shift_groups[sg][0]].shift_ppm,
             ParamKind::CouplingGroup(g) => system.couplings[coupling_groups[g][0]].j_hz,
             ParamKind::Fwhm => fwhm_hz,
             ParamKind::GaussianFraction => gaussian_fraction,
@@ -1491,12 +1620,19 @@ fn compute_jacobian_and_jtj(
     let cur_sys = &cur.system;
     let cur_fwhm = cur.lineshape.fwhm_hz;
     let cur_gauss = cur.lineshape.gaussian_fraction;
-    let theta = extract_theta(cur_sys, ctx.coupling_groups, cur_fwhm, cur_gauss, ctx.kinds);
+    let theta = extract_theta(
+        cur_sys,
+        ctx.shift_groups,
+        ctx.coupling_groups,
+        cur_fwhm,
+        cur_gauss,
+        ctx.kinds,
+    );
 
     let mut jac = vec![0.0_f64; p * m];
     for (col, kind) in ctx.kinds.iter().enumerate() {
         let eps = match *kind {
-            ParamKind::Shift(_) => (1.0 / cur_sys.field_mhz).clamp(1e-6, 1e-4),
+            ParamKind::ShiftGroup(_) => (1.0 / cur_sys.field_mhz).clamp(1e-6, 1e-4),
             ParamKind::CouplingGroup(_) => 1e-3,
             ParamKind::Fwhm => (cur_fwhm * 1e-3).clamp(1e-4, 2e-2),
             ParamKind::GaussianFraction => 1e-3,
@@ -1508,7 +1644,7 @@ fn compute_jacobian_and_jtj(
         th_m[col] -= eps;
 
         let (reuse_tr, inv_2h) = match *kind {
-            ParamKind::Shift(_) => {
+            ParamKind::ShiftGroup(_) => {
                 let dp = th_p[col].clamp(ctx.shift_min, ctx.shift_max)
                     - th_m[col].clamp(ctx.shift_min, ctx.shift_max);
                 (None, if dp.abs() > 1e-12 { 1.0 / dp } else { 0.0 })
@@ -1650,7 +1786,7 @@ fn run_lm_from_start(
             let mut max_ratio = 1.0_f64;
             for (k_idx, kind) in ctx.kinds.iter().enumerate() {
                 let cap = match *kind {
-                    ParamKind::Shift(_) => 15.0 / cur_sys.field_mhz,
+                    ParamKind::ShiftGroup(_) => 15.0 / cur_sys.field_mhz,
                     ParamKind::CouplingGroup(_) => 4.0,
                     ParamKind::Fwhm => 2.5,
                     ParamKind::GaussianFraction => 0.25,
@@ -1670,7 +1806,7 @@ fn run_lm_from_start(
                     .iter()
                     .enumerate()
                     .map(|(i, s)| match ctx.kinds[i] {
-                        ParamKind::Shift(_) => s.abs() * cur_sys.field_mhz,
+                        ParamKind::ShiftGroup(_) => s.abs() * cur_sys.field_mhz,
                         _ => s.abs(),
                     })
                     .fold(0.0_f64, f64::max);
@@ -1700,7 +1836,7 @@ fn run_lm_from_start(
                     .iter()
                     .enumerate()
                     .map(|(i, s)| match ctx.kinds[i] {
-                        ParamKind::Shift(_) => s.abs() * cur_sys.field_mhz,
+                        ParamKind::ShiftGroup(_) => s.abs() * cur_sys.field_mhz,
                         _ => s.abs(),
                     })
                     .fold(0.0_f64, f64::max);
@@ -1753,12 +1889,16 @@ fn run_lm_from_start(
 fn best_global_sign_orientation(
     initial: &[QmCoupling],
     fitted: &[QmCoupling],
+    allow_global_negate: bool,
 ) -> (bool, usize, f64) {
     let score = |negate: bool| -> (usize, f64) {
         let sign = if negate { -1.0 } else { 1.0 };
         let mut flips = 0usize;
         let mut flipped_w = 0.0_f64;
         for (init_c, fit_c) in initial.iter().zip(fitted.iter()) {
+            if init_c.fixed || fit_c.fixed {
+                continue;
+            }
             if init_c.j_hz.abs() >= 1e-3
                 && fit_c.j_hz.abs() >= 1e-3
                 && (init_c.j_hz * (sign * fit_c.j_hz) < 0.0)
@@ -1770,6 +1910,9 @@ fn best_global_sign_orientation(
         (flips, flipped_w)
     };
     let (flips_pos, w_pos) = score(false);
+    if !allow_global_negate {
+        return (false, flips_pos, w_pos);
+    }
     let (flips_neg, w_neg) = score(true);
     if (flips_neg < flips_pos) || (flips_neg == flips_pos && w_neg + 1e-6 < w_pos) {
         (true, flips_neg, w_neg)
@@ -1837,6 +1980,13 @@ pub fn fit_qm_multiplet(
     for c in &mut start_system.couplings {
         c.j_hz = c.j_hz.clamp(-j_bound, j_bound);
     }
+    let shift_groups = collect_shift_groups(&start_system);
+    for sg in &shift_groups {
+        let d_rep = start_system.spins[sg[0]].shift_ppm;
+        for &i in sg {
+            start_system.spins[i].shift_ppm = d_rep;
+        }
+    }
     let coupling_groups = collect_coupling_groups(&start_system);
     // Synchronize all couplings inside each equivalence group to the group representative initial J.
     for grp in &coupling_groups {
@@ -1846,12 +1996,13 @@ pub fn fit_qm_multiplet(
         }
     }
 
-    let kinds = build_param_spec(&start_system, &coupling_groups, config);
+    let kinds = build_param_spec(&shift_groups, &coupling_groups, config);
     let ctx = FitContext {
         ppm_grid,
         observed,
         config,
         kinds: &kinds,
+        shift_groups: &shift_groups,
         coupling_groups: &coupling_groups,
         ppm_mid,
         half_span,
@@ -1984,6 +2135,7 @@ pub fn fit_qm_multiplet(
         }
     }
 
+    let has_fixed_couplings = start_system.couplings.iter().any(|c| c.fixed);
     let min_cost = candidate_runs
         .iter()
         .map(|r| r.best.cost)
@@ -1998,7 +2150,11 @@ pub fn fit_qm_multiplet(
         }
         let (negate, flips, flipped_w) =
             if config.fit_couplings && !start_system.couplings.is_empty() {
-                best_global_sign_orientation(&start_system.couplings, &run.best.system.couplings)
+                best_global_sign_orientation(
+                    &start_system.couplings,
+                    &run.best.system.couplings,
+                    !has_fixed_couplings,
+                )
             } else {
                 (false, 0usize, 0.0_f64)
             };
@@ -2040,7 +2196,7 @@ pub fn fit_qm_multiplet(
             stop_reason: extra.stop_reason,
         };
     }
-    if chosen_negate {
+    if chosen_negate && !has_fixed_couplings {
         for c in &mut best_run.best.system.couplings {
             c.j_hz = -c.j_hz;
         }
@@ -2076,9 +2232,11 @@ pub fn fit_qm_multiplet(
         let se = param_se[col];
         let ident = param_ident[col];
         match *kind {
-            ParamKind::Shift(i) => {
-                shift_ppm_se[i] = se;
-                shift_ppm_identifiable[i] = ident;
+            ParamKind::ShiftGroup(sg) => {
+                for &i in &shift_groups[sg] {
+                    shift_ppm_se[i] = se;
+                    shift_ppm_identifiable[i] = ident;
+                }
             }
             ParamKind::CouplingGroup(g) => {
                 for &k in &coupling_groups[g] {
@@ -2188,7 +2346,7 @@ fn assess_coupling_sign_identifiability(
             if grp.contains(&idx) {
                 probe_sys.couplings[idx].j_hz = -c.j_hz;
                 locks[idx] = flip_lock;
-            } else if c.j_hz.abs() >= 1e-3 {
+            } else if !c.fixed && c.j_hz.abs() >= 1e-3 {
                 locks[idx] = if c.j_hz >= 0.0 { 1 } else { -1 };
             }
         }

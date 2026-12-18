@@ -63,10 +63,10 @@ use nmr_core::evidence_graph::{
 use nmr_core::octet_mol::{write_canonical_smiles, Molecule};
 use nmr_core::octet_render::{BondOrder, RenderScene, SpectrumSignal1D};
 use nmr_core::qm_multiplet::{
-    evaluate_qm_spectrum, fit_first_order_multiplet, fit_qm_multiplet, format_se_display_hz,
-    format_se_display_ppm, format_se_sigfigs, CouplingSignStatus, MultipletFitModel, QmCoupling,
-    QmFitConfig, QmFitResult, QmLineshapeConfig, QmParamStdErrors, QmSpin, QmSpinSystem,
-    QmStopReason, QmTransition,
+    evaluate_qm_spectrum, fit_first_order_multiplet, fit_qm_multiplet, format_se_sigfigs,
+    format_value_with_se_hz, format_value_with_se_ppm, CouplingSignStatus, MultipletFitModel,
+    QmCoupling, QmFitConfig, QmFitResult, QmLineshapeConfig, QmParamStdErrors, QmSpin,
+    QmSpinSystem, QmStopReason, QmTransition, MAX_QM_SPINS,
 };
 
 /// Primary interactive tool mode on the 1D NMR canvas and left vertical tool rail.
@@ -3675,6 +3675,10 @@ pub struct Stack1dState {
     /// Last rendered Zone 2 `"2D Structure & Cross-Links"` card and drawn molecule bounding rects (`U16`).
     pub last_structure_card_rect: Option<egui::Rect>,
     pub last_structure_bbox_rect: Option<egui::Rect>,
+    /// Last rendered Zone 2 HSQC mini-plot inner plot rect, marker rects, and rendered 13C ticks (`U18`).
+    pub last_hsqc_plot_rect: Option<egui::Rect>,
+    pub last_hsqc_marker_rects: Vec<egui::Rect>,
+    pub last_hsqc_c13_ticks: Vec<f64>,
     /// Strict inner 1D plot canvas rectangle from the most recent frame (`UI-B6`).
     pub last_plot_rect: Option<egui::Rect>,
     /// Compact "Go to ppm" input buffer in the cursor readout bar (`UI-C11`).
@@ -3924,6 +3928,9 @@ impl Default for Stack1dState {
             last_lasso_caption_rect: None,
             last_structure_card_rect: None,
             last_structure_bbox_rect: None,
+            last_hsqc_plot_rect: None,
+            last_hsqc_marker_rects: Vec::new(),
+            last_hsqc_c13_ticks: Vec::new(),
             last_plot_rect: None,
             goto_ppm_input: String::new(),
             last_peak_pick_click: None,
@@ -6380,83 +6387,158 @@ impl Stack1dState {
                             && p0.is_aromatic == p1.is_aromatic
                     };
 
-                    let build_grouped_vicinal =
-                        || -> (QmSpinSystem, Vec<String>, Vec<usize>, Vec<Vec<usize>>) {
-                            let mut spins = vec![QmSpin::new(sig.atom_label.clone(), center)];
-                            let mut couplings = Vec::new();
-                            let mut group_labels = Vec::new();
-                            let mut group_counts = Vec::new();
-                            let mut group_atoms = Vec::new();
-
-                            let j_t = init_js
-                                .first()
-                                .copied()
-                                .unwrap_or(vicinal_single[0].est_j_hz);
-                            let p0 = &topo.groups[vicinal_single[0].partner_group];
-                            let p1 = &topo.groups[vicinal_single[1].partner_group];
-                            let inside0 = p0.shift_ppm >= sig.lo_ppm - 0.01
-                                && p0.shift_ppm <= sig.hi_ppm + 0.01;
-                            let inside1 = p1.shift_ppm >= sig.lo_ppm - 0.01
-                                && p1.shift_ppm <= sig.hi_ppm + 0.01;
-                            let idx0 = spins.len();
-                            spins.push(if inside0 {
-                                QmSpin::new(p0.label.clone(), p0.shift_ppm)
+                    let target_n_raw = topo.groups[gid].n_protons.clamp(1, 6);
+                    let push_target_spins = |spins: &mut Vec<QmSpin>, n_t: usize| {
+                        for t_sub in 0..n_t {
+                            if n_t == 1 {
+                                spins.push(QmSpin::new(sig.atom_label.clone(), center));
                             } else {
-                                QmSpin::fixed_active(p0.label.clone(), p0.shift_ppm)
-                            });
-                            let idx1 = spins.len();
-                            spins.push(if inside1 {
-                                QmSpin::new(p1.label.clone(), p1.shift_ppm)
-                            } else {
-                                QmSpin::fixed_active(p1.label.clone(), p1.shift_ppm)
-                            });
-                            couplings.push(QmCoupling::new(0, idx0, j_t).with_group(0));
-                            couplings.push(QmCoupling::new(0, idx1, j_t).with_group(0));
-                            group_labels.push(format!("{}/{}", p0.label, p1.label));
-                            group_counts.push(2usize);
-                            let mut combined_atoms = p0.atom_indices.clone();
-                            combined_atoms.extend_from_slice(&p1.atom_indices);
-                            group_atoms.push(combined_atoms);
-
-                            if let Some(m_edge) = meta_single.first() {
-                                let pm = &topo.groups[m_edge.partner_group];
-                                let j_d = init_js
-                                    .iter()
-                                    .copied()
-                                    .find(|j| j.abs() < 4.0)
-                                    .unwrap_or(m_edge.est_j_hz);
-                                let inside_m = pm.shift_ppm >= sig.lo_ppm - 0.01
-                                    && pm.shift_ppm <= sig.hi_ppm + 0.01;
-                                let idx_m = spins.len();
-                                spins.push(if inside_m {
-                                    QmSpin::new(pm.label.clone(), pm.shift_ppm)
-                                } else {
-                                    QmSpin::fixed_active(pm.label.clone(), pm.shift_ppm)
-                                });
-                                couplings.push(QmCoupling::new(0, idx_m, j_d).with_group(1));
-                                group_labels.push(pm.label.clone());
-                                group_counts.push(1usize);
-                                group_atoms.push(pm.atom_indices.clone());
+                                spins.push(
+                                    QmSpin::new(
+                                        format!("{}#{}", sig.atom_label, t_sub + 1),
+                                        center,
+                                    )
+                                    .with_shift_group(0),
+                                );
                             }
-                            (
-                                QmSpinSystem {
-                                    spins,
-                                    couplings,
-                                    field_mhz: obs_mhz,
-                                },
-                                group_labels,
-                                group_counts,
-                                group_atoms,
-                            )
+                        }
+                    };
+
+                    let push_partner_partner_fixed =
+                        |partner_slots: &[(usize, usize, usize)],
+                         couplings: &mut Vec<QmCoupling>| {
+                            for (i, &(ga, start_a, n_a)) in partner_slots.iter().enumerate() {
+                                for &(gb, start_b, n_b) in partner_slots.iter().skip(i + 1) {
+                                    if ga == gb {
+                                        continue;
+                                    }
+                                    if let Some(edge) = topo
+                                        .edges
+                                        .iter()
+                                        .find(|e| e.target_group == ga && e.partner_group == gb)
+                                    {
+                                        let j_pp = self
+                                            .lookup_pair_j(
+                                                &topo.groups[ga].atom_indices,
+                                                &topo.groups[gb].atom_indices,
+                                            )
+                                            .unwrap_or(edge.est_j_hz);
+                                        if j_pp.is_finite() && j_pp.abs() > 0.05 {
+                                            for sa in start_a..(start_a + n_a) {
+                                                for sb in start_b..(start_b + n_b) {
+                                                    couplings.push(
+                                                        QmCoupling::new(sa, sb, j_pp)
+                                                            .with_fixed(true),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         };
 
-                    let build_ungrouped = |vic_js: &[f64]| -> (
-                        QmSpinSystem,
-                        Vec<String>,
-                        Vec<usize>,
-                        Vec<Vec<usize>>,
-                    ) {
-                        let mut spins = vec![QmSpin::new(sig.atom_label.clone(), center)];
+                    let build_grouped_vicinal = || -> SpinSystemSeed {
+                        let n_partners_g = 2usize + usize::from(!meta_single.is_empty());
+                        let n_t = if target_n_raw + n_partners_g <= MAX_QM_SPINS {
+                            target_n_raw
+                        } else {
+                            1
+                        };
+                        let mut spins = Vec::with_capacity(n_t + n_partners_g);
+                        push_target_spins(&mut spins, n_t);
+                        let mut couplings = Vec::new();
+                        let mut group_labels = Vec::new();
+                        let mut group_counts = Vec::new();
+                        let mut group_atoms = Vec::new();
+
+                        let j_t = init_js
+                            .first()
+                            .copied()
+                            .unwrap_or(vicinal_single[0].est_j_hz);
+                        let p0 = &topo.groups[vicinal_single[0].partner_group];
+                        let p1 = &topo.groups[vicinal_single[1].partner_group];
+                        let inside0 =
+                            p0.shift_ppm >= sig.lo_ppm - 0.01 && p0.shift_ppm <= sig.hi_ppm + 0.01;
+                        let inside1 =
+                            p1.shift_ppm >= sig.lo_ppm - 0.01 && p1.shift_ppm <= sig.hi_ppm + 0.01;
+                        let idx0 = spins.len();
+                        spins.push(if inside0 {
+                            QmSpin::new(p0.label.clone(), p0.shift_ppm)
+                        } else {
+                            QmSpin::fixed_active(p0.label.clone(), p0.shift_ppm)
+                        });
+                        let idx1 = spins.len();
+                        spins.push(if inside1 {
+                            QmSpin::new(p1.label.clone(), p1.shift_ppm)
+                        } else {
+                            QmSpin::fixed_active(p1.label.clone(), p1.shift_ppm)
+                        });
+                        for t_idx in 0..n_t {
+                            couplings.push(QmCoupling::new(t_idx, idx0, j_t).with_group(0));
+                            couplings.push(QmCoupling::new(t_idx, idx1, j_t).with_group(0));
+                        }
+                        group_labels.push(format!("{}/{}", p0.label, p1.label));
+                        group_counts.push(2usize);
+                        let mut combined_atoms = p0.atom_indices.clone();
+                        combined_atoms.extend_from_slice(&p1.atom_indices);
+                        group_atoms.push(combined_atoms);
+
+                        let mut partner_slots = vec![
+                            (vicinal_single[0].partner_group, idx0, 1usize),
+                            (vicinal_single[1].partner_group, idx1, 1usize),
+                        ];
+
+                        if let Some(m_edge) = meta_single.first() {
+                            let pm = &topo.groups[m_edge.partner_group];
+                            let j_d = init_js
+                                .iter()
+                                .copied()
+                                .find(|j| j.abs() < 4.0)
+                                .unwrap_or(m_edge.est_j_hz);
+                            let inside_m = pm.shift_ppm >= sig.lo_ppm - 0.01
+                                && pm.shift_ppm <= sig.hi_ppm + 0.01;
+                            let idx_m = spins.len();
+                            spins.push(if inside_m {
+                                QmSpin::new(pm.label.clone(), pm.shift_ppm)
+                            } else {
+                                QmSpin::fixed_active(pm.label.clone(), pm.shift_ppm)
+                            });
+                            for t_idx in 0..n_t {
+                                couplings.push(QmCoupling::new(t_idx, idx_m, j_d).with_group(1));
+                            }
+                            group_labels.push(pm.label.clone());
+                            group_counts.push(1usize);
+                            group_atoms.push(pm.atom_indices.clone());
+                            partner_slots.push((m_edge.partner_group, idx_m, 1usize));
+                        }
+                        push_partner_partner_fixed(&partner_slots, &mut couplings);
+                        (
+                            QmSpinSystem {
+                                spins,
+                                couplings,
+                                field_mhz: obs_mhz,
+                            },
+                            group_labels,
+                            group_counts,
+                            group_atoms,
+                        )
+                    };
+
+                    let build_ungrouped = |vic_js: &[f64]| -> SpinSystemSeed {
+                        let first_partner_n = edges
+                            .first()
+                            .map(|e| topo.groups[e.partner_group].n_protons)
+                            .unwrap_or(0);
+                        let n_t =
+                            if target_n_raw > 1 && target_n_raw + first_partner_n <= MAX_QM_SPINS {
+                                target_n_raw
+                            } else {
+                                1
+                            };
+                        let spin_cap = if n_t > 1 { MAX_QM_SPINS } else { 8 };
+                        let mut spins = Vec::with_capacity(n_t + 4);
+                        push_target_spins(&mut spins, n_t);
                         let mut couplings = Vec::new();
                         let mut group_labels = Vec::new();
                         let mut group_counts = Vec::new();
@@ -6467,10 +6549,11 @@ impl Stack1dState {
                         let mut vic_cursor = 0usize;
                         let mut other_ortho_cursor = vicinal_single.len();
                         let mut meta_cursor = 0usize;
+                        let mut partner_slots: Vec<(usize, usize, usize)> = Vec::new();
 
                         for edge in &edges {
                             let partner = &topo.groups[edge.partner_group];
-                            if spins.len() + partner.n_protons > 8 {
+                            if spins.len() + partner.n_protons > spin_cap {
                                 continue;
                             }
                             let grp_id = group_labels.len();
@@ -6496,6 +6579,7 @@ impl Stack1dState {
                             };
                             let inside_win = partner.shift_ppm >= sig.lo_ppm - 0.01
                                 && partner.shift_ppm <= sig.hi_ppm + 0.01;
+                            let p_start = spins.len();
                             for p_sub in 0..partner.n_protons {
                                 let p_lbl = if partner.n_protons == 1 {
                                     partner.label.clone()
@@ -6509,13 +6593,18 @@ impl Stack1dState {
                                 };
                                 let p_idx = spins.len();
                                 spins.push(p_spin);
-                                couplings
-                                    .push(QmCoupling::new(0, p_idx, j_guess).with_group(grp_id));
+                                for t_idx in 0..n_t {
+                                    couplings.push(
+                                        QmCoupling::new(t_idx, p_idx, j_guess).with_group(grp_id),
+                                    );
+                                }
                             }
+                            partner_slots.push((edge.partner_group, p_start, partner.n_protons));
                             group_labels.push(partner.label.clone());
                             group_counts.push(partner.n_protons);
                             group_atoms.push(partner.atom_indices.clone());
                         }
+                        push_partner_partner_fixed(&partner_slots, &mut couplings);
                         (
                             QmSpinSystem {
                                 spins,
@@ -6662,6 +6751,9 @@ impl Stack1dState {
                 let mut grp_ids = std::collections::BTreeSet::new();
                 let mut ungrouped_c = 0usize;
                 for c in &sys.couplings {
+                    if c.fixed {
+                        continue;
+                    }
                     if let Some(g) = c.coupling_group {
                         grp_ids.insert(g);
                     } else {
@@ -6754,7 +6846,106 @@ impl Stack1dState {
             }
         }
         self.check_and_resolve_coupling_reciprocity();
+
+        // Pass 2: if any signal uses fixed partner-partner background couplings whose initial
+        // estimate differed from the now-refined mutual coupling (or left RMS/sigma > 1.5),
+        // re-refine it once so results are independent of signal ordering (`F15`).
+        let to_refit: Vec<usize> = (0..self.fitted_signals.len())
+            .filter(|&i| {
+                let sig = &self.fitted_signals[i];
+                let Some(ref fit) = sig.last_qm_fit else {
+                    return false;
+                };
+                let fixed_couplings: Vec<QmCoupling> = fit
+                    .fitted_system
+                    .couplings
+                    .iter()
+                    .copied()
+                    .filter(|c| c.fixed)
+                    .collect();
+                if fixed_couplings.is_empty() {
+                    return false;
+                }
+                if sig.rms_over_sigma.is_some_and(|r| r > 1.5) {
+                    return true;
+                }
+                let find_atoms_near = |ppm: f64| -> Option<&[usize]> {
+                    self.fitted_signals
+                        .iter()
+                        .filter(|s| !s.atom_indices.is_empty())
+                        .min_by(|a, b| {
+                            (a.center_ppm - ppm)
+                                .abs()
+                                .total_cmp(&(b.center_ppm - ppm).abs())
+                        })
+                        .filter(|s| (s.center_ppm - ppm).abs() <= 0.10)
+                        .map(|s| s.atom_indices.as_slice())
+                };
+                fixed_couplings.iter().any(|c| {
+                    let Some(sa) = fit.fitted_system.spins.get(c.spin_i) else {
+                        return false;
+                    };
+                    let Some(sb) = fit.fitted_system.spins.get(c.spin_j) else {
+                        return false;
+                    };
+                    let (Some(aa), Some(ab)) =
+                        (find_atoms_near(sa.shift_ppm), find_atoms_near(sb.shift_ppm))
+                    else {
+                        return false;
+                    };
+                    self.lookup_pair_j(aa, ab)
+                        .is_some_and(|j_now| (j_now.abs() - c.j_hz.abs()).abs() > 0.05)
+                })
+            })
+            .collect();
+        let any_refit = !to_refit.is_empty();
+        for i in to_refit {
+            let _ = self.refine_signal_with_qm(i);
+        }
+        if any_refit {
+            self.check_and_resolve_coupling_reciprocity();
+        }
         ok_count
+    }
+
+    fn lookup_pair_j(&self, atoms_a: &[usize], atoms_b: &[usize]) -> Option<f64> {
+        if atoms_a.is_empty() || atoms_b.is_empty() {
+            return None;
+        }
+        let find_directed = |src_atoms: &[usize], dst_atoms: &[usize]| -> Option<(f64, f64)> {
+            let mut best: Option<(f64, f64)> = None;
+            for ps in &self.fitted_signals {
+                if !ps.qm_refined || !ps.atom_indices.iter().any(|a| src_atoms.contains(a)) {
+                    continue;
+                }
+                for (k, pa) in ps.coupling_partner_atoms.iter().enumerate() {
+                    let lbl_ok = ps.coupling_labels.get(k).is_some_and(|l| !l.contains('/'));
+                    if lbl_ok && pa.iter().any(|a| dst_atoms.contains(a)) {
+                        if let Some(&j_val) = ps.signed_couplings_hz.get(k) {
+                            if j_val.is_finite() {
+                                let rms = if ps.rms_residual.is_finite() {
+                                    ps.rms_residual
+                                } else {
+                                    f64::INFINITY
+                                };
+                                if best.is_none_or(|(_, br)| rms < br) {
+                                    best = Some((j_val, rms));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            best
+        };
+        match (
+            find_directed(atoms_a, atoms_b),
+            find_directed(atoms_b, atoms_a),
+        ) {
+            (Some((ja, ra)), Some((jb, rb))) => Some(if ra <= rb { ja } else { jb }),
+            (Some((j, _)), None) | (None, Some((j, _))) => Some(j),
+            (None, None) => None,
+        }
     }
 
     fn lookup_reciprocal_j(
@@ -6884,6 +7075,9 @@ impl Stack1dState {
                 let mut gid_to_slot: std::collections::BTreeMap<usize, usize> =
                     std::collections::BTreeMap::new();
                 for (ci, c) in seed_sys.couplings.iter().enumerate() {
+                    if c.fixed {
+                        continue;
+                    }
                     if let Some(g) = c.coupling_group {
                         if let Some(&s_idx) = gid_to_slot.get(&g) {
                             slots[s_idx].push(ci);
@@ -10885,12 +11079,32 @@ fn compute_1d_peak_flag_layout(
             egui::pos2(sx + 2.5, y_base.max(apex_y + 2.0)),
         ));
 
+        // N4: on wide sweeps (> 2.0 ppm), label the fitted/multiplet center δ instead of an outer sub-peak
+        let matched_sig =
+            if cur_span > 2.0 && !pk.is_solvent_or_impurity && !state.peak_labels_in_hz {
+                state
+                    .fitted_signals
+                    .iter()
+                    .filter(|sig| {
+                        sig.center_ppm.is_finite()
+                            && pk.ppm >= sig.lo_ppm.min(sig.hi_ppm) - 0.015
+                            && pk.ppm <= sig.lo_ppm.max(sig.hi_ppm) + 0.015
+                    })
+                    .min_by(|a, b| {
+                        (a.center_ppm - pk.ppm)
+                            .abs()
+                            .total_cmp(&(b.center_ppm - pk.ppm).abs())
+                    })
+            } else {
+                None
+            };
+        let label_ppm = matched_sig.map(|s| s.center_ppm).unwrap_or(pk.ppm);
         let txt = if state.peak_labels_in_hz {
             format!("{:.1}", clean_zero(pk.hz, 0.05))
         } else if cur_span <= 1.5 {
             format!("{:.4}", clean_zero(pk.ppm, 5e-5))
         } else {
-            format!("{:.3}", clean_zero(pk.ppm, 5e-4))
+            format!("{:.3}", clean_zero(label_ppm, 5e-4))
         };
         let full_lbl = if pk.is_solvent_or_impurity && !pk.note.is_empty() && cur_span <= 4.0 {
             let short_solv = pk.note.split_whitespace().next().unwrap_or(&pk.note);
@@ -10921,7 +11135,7 @@ fn compute_1d_peak_flag_layout(
         };
         raw_items.push(RawPeakLabelCandidate {
             p_idx,
-            ppm: pk.ppm,
+            ppm: label_ppm,
             full_lbl,
             sx,
             apex_y,
@@ -11976,11 +12190,14 @@ fn draw_2d_hsqc_mini_panel(
     );
 
     let plot = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 40.0, rect.top() + 20.0),
-        egui::pos2(rect.right() - 22.0, rect.bottom() - 26.0),
+        egui::pos2(rect.left() + 40.0, rect.top() + 16.0),
+        egui::pos2(rect.right() - 18.0, rect.bottom() - 20.0),
     );
+    state.last_hsqc_plot_rect = Some(plot);
+    state.last_hsqc_marker_rects.clear();
+    state.last_hsqc_c13_ticks.clear();
     let (f2_lo, f2_hi, f1_lo, f1_hi) = if state.cross_peaks_2d.is_empty() {
-        (0.0_f64, 10.5_f64, 0.0_f64, 175.0_f64)
+        (-0.5_f64, 10.5_f64, -10.0_f64, 175.0_f64)
     } else {
         let mut h_min = f64::INFINITY;
         let mut h_max = f64::NEG_INFINITY;
@@ -12006,13 +12223,19 @@ fn draw_2d_hsqc_mini_panel(
         } else {
             10.5
         };
-        let f1_lo = if c_min.is_finite() {
-            (c_min - 12.0).max(-5.0)
+        let c_span_raw = if c_min.is_finite() && c_max.is_finite() {
+            (c_max - c_min).max(20.0)
         } else {
-            0.0
+            160.0
+        };
+        let c_pad = (c_span_raw * 0.16).max(20.0);
+        let f1_lo = if c_min.is_finite() {
+            (c_min - c_pad).clamp(-10.0, 0.0)
+        } else {
+            -10.0
         };
         let f1_hi = if c_max.is_finite() {
-            (c_max + 12.0).max(f1_lo + 25.0)
+            (c_max + c_pad).max(168.0)
         } else {
             175.0
         };
@@ -12090,7 +12313,11 @@ fn draw_2d_hsqc_mini_panel(
     }
 
     let c_span = (f1_hi - f1_lo).max(1e-6);
-    let c_step = nice_nmr_tick_step(c_span, 3);
+    let c_step = if (110.0..=220.0).contains(&c_span) {
+        50.0
+    } else {
+        nice_nmr_tick_step(c_span, 3)
+    };
     let c_first = (f1_lo / c_step).ceil() as i64;
     let c_last = (f1_hi / c_step).floor() as i64;
     let c_decimals = if c_step >= 1.0 - 1e-9 { 0 } else { 1 };
@@ -12099,7 +12326,7 @@ fn draw_2d_hsqc_mini_panel(
         let c_val = clean_zero((k as f64) * c_step, 1e-6);
         let t = ((c_val - f1_lo) / c_span).clamp(0.0, 1.0);
         let sy = plot.top() + (t as f32) * plot.height();
-        if sy < plot.top() + 4.0 || sy > plot.bottom() - 4.0 {
+        if sy < plot.top() + 3.0 || sy > plot.bottom() - 3.0 {
             continue;
         }
         painter.line_segment(
@@ -12113,8 +12340,9 @@ fn draw_2d_hsqc_mini_panel(
             ],
             egui::Stroke::new(1.0, border),
         );
-        if prev_cy.is_none_or(|py| (sy - py).abs() >= 14.0) {
+        if prev_cy.is_none_or(|py| (sy - py).abs() >= 11.0) {
             prev_cy = Some(sy);
+            state.last_hsqc_c13_ticks.push(c_val);
             painter.text(
                 egui::pos2(plot.left() - 5.0, sy),
                 egui::Align2::RIGHT_CENTER,
@@ -12151,8 +12379,12 @@ fn draw_2d_hsqc_mini_panel(
         state.hovered_cross_peak_idx = hovered_cp;
     }
 
+    let marker_painter = painter.with_clip_rect(plot);
     for (i, cp) in state.cross_peaks_2d.iter().enumerate() {
         let p = to_scr(cp.f2_ppm, cp.f1_ppm);
+        state
+            .last_hsqc_marker_rects
+            .push(egui::Rect::from_center_size(p, egui::vec2(10.0, 10.0)));
         let atom_hl = cp
             .atom_indices
             .iter()
@@ -12165,10 +12397,10 @@ fn draw_2d_hsqc_mini_panel(
         } else {
             egui::Color32::from_rgb(14, 165, 233)
         };
-        painter.circle_filled(p, if is_hl { 6.0 } else { 5.0 }, dot_col);
-        painter.circle_stroke(
+        marker_painter.circle_filled(p, if is_hl { 5.5 } else { 4.5 }, dot_col);
+        marker_painter.circle_stroke(
             p,
-            if is_hl { 9.5 } else { 5.2 },
+            if is_hl { 8.5 } else { 4.8 },
             egui::Stroke::new(
                 if is_hl { 1.6 } else { 0.8 },
                 if is_hl {
@@ -12252,11 +12484,11 @@ fn draw_small_molecule_zone2_inspector(
 ) {
     let avail_h = ui.available_height();
     let (struct_h, hsqc_h) = if avail_h < 640.0 {
-        (126.0, 84.0)
+        (132.0, 114.0)
     } else if avail_h < 700.0 {
-        (176.0, 112.0)
+        (168.0, 122.0)
     } else {
-        (210.0, 148.0)
+        (204.0, 148.0)
     };
     let now_s = ui.input(|i| i.time);
     egui::ScrollArea::vertical()
@@ -12377,19 +12609,59 @@ fn draw_small_molecule_zone2_inspector(
             ui.add_space(6.0);
 
             egui::Frame::group(ui.style())
-                .inner_margin(egui::Margin::same(10))
+                .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     ui.set_max_width((content_max_w - 22.0).max(160.0));
-                    ui.label(egui::RichText::new("Signal Detail").size(12.0).strong());
                     if let Some(sig_idx) = state.selected_signal_idx {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Signal Detail").size(12.0).strong());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button(egui::RichText::new("Zoom").size(11.5)).clicked() {
+                                        state.zoom_to_signal(sig_idx);
+                                    }
+                                    let has_struct = state.structure_h_topology.is_some();
+                                    let btn_lbl = if has_struct {
+                                        "Refine (QM)"
+                                    } else {
+                                        "Refine (First-order)"
+                                    };
+                                    let btn_tip = if has_struct {
+                                        "Fit active-spin QM spin system from 2D H-H coupling topology"
+                                    } else {
+                                        "Fit explicit structure-free first-order Pascal multiplet in window"
+                                    };
+                                    if ui
+                                        .button(egui::RichText::new(btn_lbl).size(11.5))
+                                        .on_hover_text(btn_tip)
+                                        .clicked()
+                                    {
+                                        let _ = state.refine_signal_with_qm(sig_idx);
+                                    }
+                                },
+                            );
+                        });
                         if let Some(sig) = state.fitted_signals.get(sig_idx).cloned() {
                             ui.horizontal_wrapped(|ui| {
-                                let se_txt = match sig.shift_se_ppm {
-                                    Some(se) if se.is_finite() && se > 0.0 => {
-                                        format!(" ± {}", format_se_display_ppm(se))
-                                    }
-                                    _ if sig.qm_refined => " ± n.i.".to_string(),
-                                    _ => String::new(),
+                                let shift_disp = if sig.qm_refined {
+                                    format!(
+                                        "{} @ {} ({})",
+                                        sig.atom_label,
+                                        format_value_with_se_ppm(
+                                            clean_zero(sig.center_ppm, 1e-6),
+                                            4,
+                                            sig.shift_se_ppm,
+                                        ),
+                                        sig.multiplicity
+                                    )
+                                } else {
+                                    format!(
+                                        "{} @ {:.4} ppm ({})",
+                                        sig.atom_label,
+                                        clean_zero(sig.center_ppm, 1e-6),
+                                        sig.multiplicity
+                                    )
                                 };
                                 let shift_hover = match sig.shift_se_ppm {
                                     Some(se) if se.is_finite() && se > 0.0 => format!(
@@ -12399,17 +12671,8 @@ fn draw_small_molecule_zone2_inspector(
                                     _ => "Detected 1H signal cluster; click to inspect or refine."
                                         .to_string(),
                                 };
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} @ {:.4}{se_txt} ppm ({})",
-                                        sig.atom_label,
-                                        clean_zero(sig.center_ppm, 1e-6),
-                                        sig.multiplicity
-                                    ))
-                                    .size(11.5)
-                                    .strong(),
-                                )
-                                .on_hover_text(shift_hover);
+                                ui.label(egui::RichText::new(shift_disp).size(11.5).strong())
+                                    .on_hover_text(shift_hover);
 
                                 let (badge_txt, badge_col, badge_tip) = if !sig.qm_refined {
                                     (
@@ -12438,9 +12701,6 @@ fn draw_small_molecule_zone2_inspector(
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 let (fwhm_txt, fwhm_tip) = if let Some(ref fit) = sig.last_qm_fit {
                                     let fse_opt = fit.param_std_errors.fwhm_se();
-                                    let fse = fse_opt
-                                        .map(format_se_display_hz)
-                                        .unwrap_or_else(|| "n.i.".to_string());
                                     let tip = fse_opt
                                         .filter(|se| se.is_finite() && *se > 0.0)
                                         .map(|se| {
@@ -12450,29 +12710,44 @@ fn draw_small_molecule_zone2_inspector(
                                             )
                                         })
                                         .unwrap_or_else(|| "Linewidth fit parameter".to_string());
-                                    (format!("FWHM {:.2} ± {fse} Hz", sig.fwhm_hz), tip)
+                                    (
+                                        format!(
+                                            "FWHM {}",
+                                            format_value_with_se_hz(sig.fwhm_hz, 2, fse_opt, false)
+                                        ),
+                                        tip,
+                                    )
                                 } else {
                                     (
                                         format!("FWHM {:.2} Hz", sig.fwhm_hz),
                                         "Estimated FWHM linewidth (Hz)".to_string(),
                                     )
                                 };
-                                ui.label(egui::RichText::new(fwhm_txt).size(11.0).monospace())
-                                    .on_hover_text(fwhm_tip);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(fwhm_txt).size(11.0).monospace(),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                )
+                                .on_hover_text(fwhm_tip);
                                 let rms_fmt = if sig.rms_residual >= 1e-4 {
                                     format!("RMS {:.4}", sig.rms_residual)
                                 } else {
                                     format!("RMS {:.2e}", sig.rms_residual)
                                 };
-                                ui.label(
-                                    egui::RichText::new(rms_fmt)
-                                        .size(11.0)
-                                        .monospace(),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(rms_fmt).size(11.0).monospace(),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
                                 );
-                                ui.label(
-                                    egui::RichText::new(format!("R2 {:.4}", sig.r_squared))
-                                        .size(11.0)
-                                        .monospace(),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("R2 {:.4}", sig.r_squared))
+                                            .size(11.0)
+                                            .monospace(),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
                                 );
                                 if let Some(ratio) = sig.rms_over_sigma {
                                     let r_col = if ratio > 2.0 {
@@ -12480,36 +12755,45 @@ fn draw_small_molecule_zone2_inspector(
                                     } else {
                                         ui.visuals().text_color()
                                     };
-                                    ui.label(
-                                        egui::RichText::new(format!("RMS/σ {ratio:.2}"))
-                                            .size(11.0)
-                                            .monospace()
-                                            .color(r_col),
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!("RMS/σ {ratio:.2}"))
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(r_col),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
                                     )
                                     .on_hover_text(
                                         "Residual RMS divided by robust MAD baseline noise sigma (~1.0 = noise floor; >2.0 suggests swap/model discrepancy).",
                                     );
                                 }
                                 if let Some(ref fit) = sig.last_qm_fit {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "η={:.2}",
-                                            fit.lineshape.gaussian_fraction
-                                        ))
-                                        .size(11.0)
-                                        .monospace(),
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "η={:.2}",
+                                                fit.lineshape.gaussian_fraction
+                                            ))
+                                            .size(11.0)
+                                            .monospace(),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
                                     )
                                     .on_hover_text(
                                         "Voigt Gaussian mixing fraction (0 = pure Lorentzian, 1 = pure Gaussian).",
                                     );
                                     if sig.fit_model == MultipletFitModel::Qm {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "flips={}",
-                                                fit.sign_flips_tested
-                                            ))
-                                            .size(11.0)
-                                            .monospace(),
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!(
+                                                    "flips={}",
+                                                    fit.sign_flips_tested
+                                                ))
+                                                .size(11.0)
+                                                .monospace(),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
                                         )
                                         .on_hover_text(
                                             "Number of coupling sign-flip hypotheses tested during QM refinement.",
@@ -12575,42 +12859,30 @@ fn draw_small_molecule_zone2_inspector(
                                         } else if sig.fit_model == MultipletFitModel::FirstOrder {
                                             let se_opt =
                                                 sig.coupling_se_hz.get(k).copied().flatten();
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "|J{}|{mult_hint} = {:.2} ±",
-                                                    k + 1,
-                                                    j.abs()
-                                                ))
-                                                .size(11.5)
-                                                .monospace(),
+                                            let j_txt = format!(
+                                                "|J{}|{mult_hint} = {}",
+                                                k + 1,
+                                                format_value_with_se_hz(
+                                                    j.abs(),
+                                                    2,
+                                                    se_opt,
+                                                    false,
+                                                )
                                             );
-                                            match se_opt {
-                                                Some(se) if se.is_finite() && se > 0.0 => {
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "{} Hz",
-                                                            format_se_display_hz(se)
-                                                        ))
-                                                        .size(11.5)
-                                                        .monospace(),
-                                                    )
-                                                    .on_hover_text(format!(
-                                                        "Statistical SE (covariance): {} Hz",
-                                                        format_se_sigfigs(se)
-                                                    ));
-                                                }
-                                                _ => {
-                                                    ui.label(
-                                                        egui::RichText::new("n.i. Hz")
-                                                            .size(11.5)
-                                                            .monospace()
-                                                            .weak(),
-                                                    )
-                                                    .on_hover_text(
-                                                        "Not identifiable from fit covariance (zero or near-null JᵀJ eigendirection).",
-                                                    );
-                                                }
-                                            }
+                                            let tip = match se_opt {
+                                                Some(se) if se.is_finite() && se > 0.0 => format!(
+                                                    "Statistical SE (covariance): {} Hz",
+                                                    format_se_sigfigs(se)
+                                                ),
+                                                _ => "Not identifiable from fit covariance (zero or near-null JᵀJ eigendirection)."
+                                                    .to_string(),
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(j_txt)
+                                                    .size(11.5)
+                                                    .monospace(),
+                                            )
+                                            .on_hover_text(tip);
                                         } else {
                                             let se_opt =
                                                 sig.coupling_se_hz.get(k).copied().flatten();
@@ -12624,43 +12896,36 @@ fn draw_small_molecule_zone2_inspector(
                                                 CouplingSignStatus::Determined
                                                     | CouplingSignStatus::GaugeRelative
                                             );
-                                            let prefix_txt = if is_signed {
-                                                format!("J({j_lbl}){mult_hint} = {j:+.2} ±")
+                                            let j_txt = if is_signed {
+                                                format!(
+                                                    "J({j_lbl}){mult_hint} = {}",
+                                                    format_value_with_se_hz(j, 2, se_opt, true)
+                                                )
                                             } else {
-                                                format!("|J| = {:.2} ±", j.abs())
+                                                format!(
+                                                    "|J| = {}",
+                                                    format_value_with_se_hz(
+                                                        j.abs(),
+                                                        2,
+                                                        se_opt,
+                                                        false,
+                                                    )
+                                                )
+                                            };
+                                            let tip = match se_opt {
+                                                Some(se) if se.is_finite() && se > 0.0 => format!(
+                                                    "Statistical SE (covariance): {} Hz",
+                                                    format_se_sigfigs(se)
+                                                ),
+                                                _ => "Not identifiable from fit covariance (zero or near-null JᵀJ eigendirection)."
+                                                    .to_string(),
                                             };
                                             ui.label(
-                                                egui::RichText::new(prefix_txt)
+                                                egui::RichText::new(j_txt)
                                                     .size(11.5)
                                                     .monospace(),
-                                            );
-                                            match se_opt {
-                                                Some(se) if se.is_finite() && se > 0.0 => {
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "{} Hz",
-                                                            format_se_display_hz(se)
-                                                        ))
-                                                        .size(11.5)
-                                                        .monospace(),
-                                                    )
-                                                    .on_hover_text(format!(
-                                                        "Statistical SE (covariance): {} Hz",
-                                                        format_se_sigfigs(se)
-                                                    ));
-                                                }
-                                                _ => {
-                                                    ui.label(
-                                                        egui::RichText::new("n.i. Hz")
-                                                            .size(11.5)
-                                                            .monospace()
-                                                            .weak(),
-                                                    )
-                                                    .on_hover_text(
-                                                        "Not identifiable from fit covariance (zero or near-null JᵀJ eigendirection).",
-                                                    );
-                                                }
-                                            }
+                                            )
+                                            .on_hover_text(tip);
                                             if !is_signed {
                                                 ui.label(
                                                     egui::RichText::new(format!(
@@ -12734,32 +12999,9 @@ fn draw_small_molecule_zone2_inspector(
                                     );
                                 }
                             }
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                let has_struct = state.structure_h_topology.is_some();
-                                let btn_lbl = if has_struct {
-                                    "Refine (QM)"
-                                } else {
-                                    "Refine (First-order)"
-                                };
-                                let btn_tip = if has_struct {
-                                    "Fit active-spin QM spin system from 2D H-H coupling topology"
-                                } else {
-                                    "Fit explicit structure-free first-order Pascal multiplet in window"
-                                };
-                                if ui
-                                    .button(egui::RichText::new(btn_lbl).size(11.5))
-                                    .on_hover_text(btn_tip)
-                                    .clicked()
-                                {
-                                    let _ = state.refine_signal_with_qm(sig_idx);
-                                }
-                                if ui.button(egui::RichText::new("Zoom").size(11.5)).clicked() {
-                                    state.zoom_to_signal(sig_idx);
-                                }
-                            });
                         }
                     } else {
+                        ui.label(egui::RichText::new("Signal Detail").size(12.0).strong());
                         ui.label(
                             egui::RichText::new("Select any 1D signal, peak, or atom to inspect.")
                                 .size(11.5)

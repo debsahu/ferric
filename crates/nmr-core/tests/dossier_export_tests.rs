@@ -1124,14 +1124,16 @@ fn test_f8_f9_f11_dossier_sign_se_sigfigs_and_partitioned_residuals() {
         "Undetermined sign leaked J<0 badge"
     );
 
-    // N1: HTML/PDF clamp tiny statistical SEs (< 0.01 Hz / < 0.0005 ppm) while JSON & HTML title keep exact values
+    // N1 + N6: HTML/PDF clamp tiny statistical SEs as cleanly phrased `(SE < ...)` while keeping exact tooltip/JSON
     assert!(
-        html.contains("&lt; 0.0005"),
-        "expected clamped shift SE display (< 0.0005) in HTML"
+        html.contains("7.5400 ppm (SE <span title=\"Statistical SE (covariance): 1.9e-6\">&lt; 0.0005</span>)"),
+        "expected N6 shift `(SE < 0.0005)` in HTML"
     );
     assert!(
-        html.contains("&lt; 0.01"),
-        "expected clamped J SE display (< 0.01) in HTML"
+        html.contains(
+            "Hz (SE <span title=\"Statistical SE (covariance): 0.0031\">&lt; 0.01</span>)"
+        ),
+        "expected N6 J `(SE < 0.01)` in HTML"
     );
     assert!(
         html.contains("Statistical SE (covariance): 1.9e-6"),
@@ -1139,6 +1141,12 @@ fn test_f8_f9_f11_dossier_sign_se_sigfigs_and_partitioned_residuals() {
     );
     assert!(html.contains("0.012"), "expected 0.012 FWHM SE in HTML");
     assert!(!html.contains("&plusmn; 0.00<"), "must never print ± 0.00");
+    assert!(
+        !html.contains("&plusmn; <span title=\"Statistical SE (covariance): 1.9e-6\">&lt;")
+            && !html.contains("&plusmn; <span title=\"Statistical SE (covariance): 0.0031\">&lt;")
+            && !html.contains("&plusmn; &lt;"),
+        "N6: sub-floor SEs must use (SE < ...) rather than `± < ...`"
+    );
 
     let json_raw = dossier.to_json_pretty().expect("serialize dossier JSON");
     let roundtrip = AssignmentDossierInput::from_json_str(&json_raw).expect("roundtrip dossier");
@@ -1162,10 +1170,13 @@ fn test_f8_f9_f11_dossier_sign_se_sigfigs_and_partitioned_residuals() {
         "Undetermined sign leaked -7.85 in PDF"
     );
     assert!(
-        pdf_txt.contains("< 0.0005"),
-        "expected < 0.0005 shift SE in PDF"
+        pdf_txt.contains("\\(SE < 0.0005\\)"),
+        "expected N6 `(SE < 0.0005)` shift SE in PDF"
     );
-    assert!(pdf_txt.contains("< 0.01"), "expected < 0.01 J SE in PDF");
+    assert!(
+        pdf_txt.contains("Hz \\(SE < 0.01\\)"),
+        "expected N6 `Hz (SE < 0.01)` J SE in PDF"
+    );
 }
 
 #[test]

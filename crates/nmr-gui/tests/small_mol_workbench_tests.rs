@@ -1089,16 +1089,50 @@ fn test_b5_gui_refine_t_q_td_active_spin_counts_and_demo_r2() {
             res.fitted_system.spins
         );
         // Zero partner-to-partner fabricated 1.5 Hz couplings (B5 d)
+        let n_target = res
+            .fitted_system
+            .spins
+            .iter()
+            .filter(|s| s.active && !s.fixed_shift)
+            .count()
+            .max(1);
         assert!(
             res.fitted_system
                 .couplings
                 .iter()
-                .all(|c| c.spin_i == 0 || c.spin_j == 0),
-            "no bogus partner-partner couplings allowed: {:?}",
+                .filter(|c| !c.fixed)
+                .all(|c| c.spin_i < n_target && c.spin_j >= n_target),
+            "no bogus partner-partner or target-target fitted couplings allowed: {:?}",
+            res.fitted_system.couplings
+        );
+        assert!(
+            res.fitted_system
+                .couplings
+                .iter()
+                .filter(|c| c.fixed)
+                .all(|c| c.spin_i >= n_target && c.spin_j >= n_target && c.spin_i != c.spin_j),
+            "fixed background couplings must only connect distinct partner spins: {:?}",
             res.fitted_system.couplings
         );
 
         let grouped = res.grouped_couplings();
+        let unfixed_group_count = {
+            let mut gids = std::collections::BTreeSet::new();
+            let mut singles = 0usize;
+            for c in res.fitted_system.couplings.iter().filter(|c| !c.fixed) {
+                if let Some(g) = c.coupling_group {
+                    gids.insert(g);
+                } else {
+                    singles += 1;
+                }
+            }
+            gids.len() + singles
+        };
+        assert_eq!(
+            grouped.len(),
+            unfixed_group_count,
+            "fixed background couplings must be excluded from grouped_couplings()"
+        );
         let fitted_mult = stack.fitted_signals[idx].multiplicity.clone();
         let is_non_singlet = (center - 2.35).abs() > 0.10;
         if (center - 1.37).abs() < 0.08 {
@@ -1106,8 +1140,8 @@ fn test_b5_gui_refine_t_q_td_active_spin_counts_and_demo_r2() {
             assert_eq!(fitted_mult, "t");
             assert_eq!(
                 res.fitted_system.spins.len(),
-                3,
-                "triplet (CH3 coupled to CH2) must have 1 + 2 = 3 active spins"
+                5,
+                "F15: triplet (CH3 coupled to CH2) must have 3 target + 2 partner = 5 active spins"
             );
             assert_eq!(grouped.len(), 1, "triplet must report 1 grouped coupling");
             assert_eq!(grouped[0].n_equivalent, 2);
@@ -1116,8 +1150,8 @@ fn test_b5_gui_refine_t_q_td_active_spin_counts_and_demo_r2() {
             assert_eq!(fitted_mult, "q");
             assert_eq!(
                 res.fitted_system.spins.len(),
-                4,
-                "quartet (OCH2 coupled to CH3) must have 1 + 3 = 4 active spins"
+                5,
+                "F15: quartet (OCH2 coupled to CH3) must have 2 target + 3 partner = 5 active spins"
             );
             assert_eq!(grouped.len(), 1, "quartet must report 1 grouped coupling");
             assert_eq!(grouped[0].n_equivalent, 3);
@@ -1216,12 +1250,8 @@ fn test_b5_gui_refine_t_q_td_active_spin_counts_and_demo_r2() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(
-        joined_text.contains("|J| =") && joined_text.contains("|J| only"),
-        "F8: undetermined-sign signal must label unsigned |J| = and `|J| only`: {joined_text}"
-    );
-    assert!(
-        !joined_text.contains("|J| = +") && !joined_text.contains("|J| = -"),
-        "F8: undetermined-sign signal must never show +/- sign: {joined_text}"
+        joined_text.contains("[rel]") && joined_text.contains("Δχ²="),
+        "H-4 cyclic aromatic spin system with fixed partner-partner J must identify relative coupling signs `[rel]`: {joined_text}"
     );
     assert!(
         !joined_text.contains("± 0.00 ")
@@ -1230,12 +1260,46 @@ fn test_b5_gui_refine_t_q_td_active_spin_counts_and_demo_r2() {
         "F9: SE readout must use significant-figure formatting, never rounded `± 0.00`: {joined_text}"
     );
     assert!(
-        joined_text.contains("± < 0.01 Hz") && joined_text.contains("± < 0.0005 ppm"),
-        "N1: sub-0.01 Hz / sub-0.0005 ppm statistical SEs must display with floors: {joined_text}"
+        joined_text.contains("Hz (SE < 0.01)")
+            && joined_text.contains("ppm (SE < 0.0005)")
+            && !joined_text.contains("± <"),
+        "N6: sub-0.01 Hz / sub-0.0005 ppm statistical SEs must display cleanly as `(SE < ...)`: {joined_text}"
     );
     assert!(
         !joined_text.contains("Reciprocity:"),
         "B8: all reciprocal aromatic couplings must agree with zero reciprocity warnings: {joined_text}"
+    );
+
+    // F8: bipartite A3B2 H-11 (1.370 ppm) has no coupling loops, so sign stays Undetermined (`|J| only`)
+    let h11_i = stack
+        .fitted_signals
+        .iter()
+        .position(|s| (s.center_ppm - 1.37).abs() < 0.08)
+        .expect("H-11 CH3 triplet signal at 1.370 ppm");
+    stack.selected_signal_idx = Some(h11_i);
+    let out_h11 = run_ui_clean(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(vp),
+            time: Some(2.0),
+            ..Default::default()
+        },
+        |ui| render_small_molecule_3zone_workbench(ui, &mut stack, &mut octet),
+    );
+    let audit_h11 = audit_text_layout(&out_h11.shapes, vp);
+    let joined_h11 = audit_h11
+        .texts
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        joined_h11.contains("|J| =") && joined_h11.contains("|J| only"),
+        "F8: undetermined-sign signal H-11 must label unsigned |J| = and `|J| only`: {joined_h11}"
+    );
+    assert!(
+        !joined_h11.contains("|J| = +") && !joined_h11.contains("|J| = -"),
+        "F8: undetermined-sign signal H-11 must never show +/- sign: {joined_h11}"
     );
 
     // Dossier must never contain (passive) placeholders or double-escaped &amp;mdash;
@@ -1795,13 +1859,10 @@ fn test_r5_b8_shipped_demo_h4_reciprocity_and_noise_level_rms() {
                 sig.rms_residual
             );
         }
-        // Note: CH3 at 1.370 ppm is synthesized as 5-spin A3B2 (~50,000:1 SNR) while
-        // build_ungrouped models CH3 as 3-spin A1X2 per test_b5, yielding RMS/sigma ~ 3.36
-        // at ~0.01% relative peak height (R^2 = 0.999999). Keep reporting RMS/sigma honestly
-        // while verifying no signal exceeds 4.0.
+        // F15: every multiplet (including 5-spin A3B2 CH3 & OCH2 and aromatic H-5) fits to noise floor
         assert!(
-            ratio <= 4.0,
-            "B8: {} ({:.3} ppm) RMS/sigma={ratio:.2} > 4.0 (RMS={:.4})",
+            ratio <= 1.5,
+            "F15: {} ({:.3} ppm) RMS/sigma={ratio:.2} > 1.5 (RMS={:.4})",
             sig.atom_label,
             sig.center_ppm,
             sig.rms_residual
@@ -1883,5 +1944,20 @@ fn test_r5_f11_f14_shipped_demo_zero_unassigned_and_provisional_badges() {
     assert!(
         html.contains("LINKED · PROVISIONAL") && html.contains("provisional links (unconfirmed)"),
         "F14: linked multiplets before user confirmation must display LINKED · PROVISIONAL"
+    );
+
+    let audit = stack
+        .last_residual_audit
+        .as_ref()
+        .expect("residual audit must be populated after refine_all");
+    let residual_limit = 6.0 * audit.noise_sigma;
+    assert!(
+        audit
+            .fit_residual_windows
+            .iter()
+            .all(|w| w.max_abs_residual <= residual_limit),
+        "F15: zero fit_residual_windows may exceed 6*sigma ({:.5}): {:?}",
+        residual_limit,
+        audit.fit_residual_windows
     );
 }

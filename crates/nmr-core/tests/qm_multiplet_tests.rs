@@ -846,3 +846,162 @@ fn test_n1_display_se_floors_and_n2_max_iters_cap() {
         res.iterations
     );
 }
+
+#[test]
+fn test_f15_a3b2_grouped_shift_and_partner_dedup_with_noise_level_rms() {
+    let field = 600.13;
+    let truth = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H-10a", 4.340),
+            QmSpin::new("H-10b", 4.340),
+            QmSpin::new("H-11a", 1.370),
+            QmSpin::new("H-11b", 1.370),
+            QmSpin::new("H-11c", 1.370),
+        ],
+        couplings: (0..2usize)
+            .flat_map(|a| (2..5usize).map(move |b| QmCoupling::new(a, b, 7.10)))
+            .collect(),
+        field_mhz: field,
+    };
+    let tr = simulate_qm_transitions(&truth, 1e-6).expect("ethyl transitions");
+    let grid: Vec<f64> = (0..420).map(|i| 1.31 + (i as f64) * 0.0003).collect();
+    let ls_true = QmLineshapeConfig {
+        fwhm_hz: 1.10,
+        gaussian_fraction: 0.0,
+        scale: 1.0,
+        baseline_offset: 0.0,
+        baseline_slope: 0.0,
+    };
+    let mut obs = evaluate_qm_spectrum(&grid, &tr, field, &ls_true);
+    let sigma = 0.01299_f64;
+    let mut s = 0x5EED_1D01_u64;
+    for v in &mut obs {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *v += (((s >> 33) as f64 / (u32::MAX as f64)) - 0.5) * 0.045;
+    }
+
+    // F15: 3 equivalent target CH3 spins share shift_group=Some(0), coupled to 2 fixed H-10 partners
+    let init = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H-11#1", 1.368).with_shift_group(0),
+            QmSpin::new("H-11#2", 1.368).with_shift_group(0),
+            QmSpin::new("H-11#3", 1.368).with_shift_group(0),
+            QmSpin::fixed_active("H-10_1", 4.340),
+            QmSpin::fixed_active("H-10_2", 4.340),
+        ],
+        couplings: (0..3usize)
+            .flat_map(|t| (3..5usize).map(move |p| QmCoupling::new(t, p, 7.00).with_group(0)))
+            .collect(),
+        field_mhz: field,
+    };
+    let res = fit_qm_multiplet(
+        &grid,
+        &obs,
+        &init,
+        &ls_true,
+        &QmFitConfig {
+            shift_bounds_ppm: Some((1.31, 1.43)),
+            ..QmFitConfig::default()
+        },
+    )
+    .expect("A3B2 triplet fit");
+
+    assert!(res.converged);
+    assert!(
+        res.rms_residual / sigma < 1.2,
+        "A3B2 fit must reach noise floor, got RMS/sigma={:.2}",
+        res.rms_residual / sigma
+    );
+    for i in 0..3 {
+        assert!((res.fitted_system.spins[i].shift_ppm - 1.370).abs() < 5e-4);
+        assert!(res.param_std_errors.shift_se(i).is_some());
+    }
+    assert!(res.param_std_errors.coupling_se(0).is_some());
+
+    let grouped = res.grouped_couplings();
+    assert_eq!(grouped.len(), 1);
+    assert_eq!(
+        grouped[0].n_equivalent, 2,
+        "6 target-partner couplings must deduplicate to 2 equivalent partners (triplet)"
+    );
+    assert_eq!(grouped[0].label, "H-11-H-10_1/H-10_2 (x2)");
+    assert!((grouped[0].j_hz.abs() - 7.10).abs() < 0.02);
+}
+
+#[test]
+fn test_f15_fixed_partner_partner_coupling_in_hamiltonian_excluded_from_fit_and_groups() {
+    let field = 600.13;
+    // Simulate a 4-spin aromatic H-5 system where partner-partner J(H-4, H-3) = 8.20 Hz
+    // and J(H-6, H-4) = 1.70 Hz perturb the antiparallel H-5 outer multiplet lines.
+    let truth = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H-5", 7.100),
+            QmSpin::fixed_active("H-6", 7.980),
+            QmSpin::fixed_active("H-4", 7.540),
+            QmSpin::fixed_active("H-3", 6.940),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, 7.90),
+            QmCoupling::new(0, 2, 7.50),
+            QmCoupling::new(0, 3, 1.10),
+            QmCoupling::new(2, 3, 8.20).with_fixed(true),
+            QmCoupling::new(1, 2, 1.70).with_fixed(true),
+        ],
+        field_mhz: field,
+    };
+    let grid: Vec<f64> = (0..410)
+        .map(|i| 7.04 + (i as f64) * (0.12 / 409.0))
+        .collect();
+    let ls = QmLineshapeConfig {
+        fwhm_hz: 1.15,
+        gaussian_fraction: 0.0,
+        scale: 1.0,
+        baseline_offset: 0.0,
+        baseline_slope: 0.0,
+    };
+    let tr = simulate_qm_transitions(&truth, 1e-6).expect("4-spin transitions");
+    let obs = evaluate_qm_spectrum(&grid, &tr, field, &ls);
+
+    let init = QmSpinSystem {
+        spins: truth.spins.clone(),
+        couplings: vec![
+            QmCoupling::new(0, 1, 7.70),
+            QmCoupling::new(0, 2, 7.70),
+            QmCoupling::new(0, 3, 1.60),
+            QmCoupling::new(2, 3, 8.20).with_fixed(true),
+            QmCoupling::new(1, 2, 1.70).with_fixed(true),
+        ],
+        field_mhz: field,
+    };
+    let res = fit_qm_multiplet(
+        &grid,
+        &obs,
+        &init,
+        &ls,
+        &QmFitConfig {
+            shift_bounds_ppm: Some((7.04, 7.16)),
+            ..QmFitConfig::default()
+        },
+    )
+    .expect("fixed partner-partner fit");
+
+    assert!(res.converged);
+    assert!(
+        res.rms_residual < 1e-3,
+        "expected sub-1e-3 residual with fixed partner-partner couplings, got {}",
+        res.rms_residual
+    );
+    assert!((res.fitted_system.couplings[3].j_hz - 8.20).abs() < 1e-12);
+    assert!((res.fitted_system.couplings[4].j_hz - 1.70).abs() < 1e-12);
+    assert!(!res.param_std_errors.coupling_hz_identifiable[3]);
+    assert!(!res.param_std_errors.coupling_hz_identifiable[4]);
+    let grouped = res.grouped_couplings();
+    assert_eq!(
+        grouped.len(),
+        3,
+        "fixed background couplings must not appear in grouped_couplings(): {:?}",
+        grouped
+    );
+}

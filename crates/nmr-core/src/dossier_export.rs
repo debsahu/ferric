@@ -3130,22 +3130,53 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
         return;
     }
 
-    fn format_se_html(se: f64, is_ppm: bool) -> String {
+    fn format_se_span(se: f64, is_ppm: bool) -> (bool, String) {
         let exact = format_se_sigfigs(se);
         if exact == "n.i." {
-            "<span title=\"Not identifiable from fit covariance (zero or near-null eigendirection)\">n.i.</span>".to_string()
+            (
+                false,
+                "<span title=\"Not identifiable from fit covariance (zero or near-null eigendirection)\">n.i.</span>"
+                    .to_string(),
+            )
         } else {
             let disp = if is_ppm {
                 format_se_display_ppm(se)
             } else {
                 format_se_display_hz(se)
             };
-            format!(
+            let is_floor = disp.starts_with("< ");
+            let span = format!(
                 "<span title=\"Statistical SE (covariance): {}\">{}</span>",
                 escape_html(&exact),
                 escape_html(&disp)
-            )
+            );
+            (is_floor, span)
         }
+    }
+
+    fn format_val_and_se_html(val_html: &str, unit: &str, se: Option<f64>, is_ppm: bool) -> String {
+        match se {
+            Some(s) if s.is_finite() && s > 0.0 => {
+                let (is_floor, span) = format_se_span(s, is_ppm);
+                if is_floor {
+                    format!("{val_html} {unit} (SE {span})")
+                } else {
+                    format!("{val_html} &plusmn; {span} {unit}")
+                }
+            }
+            _ => format!(
+                "{val_html} {unit} (<span title=\"Not identifiable from fit covariance (zero or near-null eigendirection)\">n.i.</span>)"
+            ),
+        }
+    }
+
+    fn strip_equiv_hash(lbl: &str) -> &str {
+        if let Some(pos) = lbl.rfind('#') {
+            if pos > 0 && lbl[pos + 1..].chars().all(|ch| ch.is_ascii_digit()) {
+                return &lbl[..pos];
+            }
+        }
+        lbl
     }
 
     html.push_str("<div class=\"table-scroll\">\n<table class=\"dossier-table\">\n<thead><tr><th>Multiplet</th><th>Window (ppm)</th><th>Spins (&delta; &plusmn; SE)</th><th>J Couplings (Hz &plusmn; SE)</th><th>FWHM / &eta;</th><th>Fit Quality</th><th>Linked Atoms</th><th>Status</th><th>Actions</th></tr></thead>\n<tbody>\n");
@@ -3153,46 +3184,75 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
         let fit = &m.data.fit;
         let is_provisional = fit.iterations == 0 && !fit.converged;
         let is_first_order = fit.fit_model == MultipletFitModel::FirstOrder;
-        let spins_html: Vec<String> = fit
-            .fitted_system
-            .spins
-            .iter()
-            .enumerate()
-            .map(|(i, sp)| {
-                if !sp.active {
-                    format!(
-                        "<code>{}</code>: {:.4} ppm <span class=\"muted\" title=\"Coupled partner spin held fixed\">(fixed)</span>",
-                        escape_html(&sp.label),
-                        sp.shift_ppm
-                    )
-                } else if sp.fixed_shift {
-                    format!(
-                        "<code>{}</code>: {:.4} ppm <span class=\"muted\" title=\"Partner shift held fixed outside local fit window\">(fixed partner)</span>",
-                        escape_html(&sp.label),
-                        sp.shift_ppm
-                    )
-                } else if is_provisional {
-                    format!(
-                        "<code>{}</code>: {:.4} <span class=\"muted\" title=\"Provisional peak pick; refine to compute SE\">&plusmn; n.i.</span>",
-                        escape_html(&sp.label),
-                        sp.shift_ppm
-                    )
-                } else if let Some(se) = fit.param_std_errors.shift_se(i) {
-                    format!(
-                        "<code>{}</code>: {:.4} &plusmn; {}",
-                        escape_html(&sp.label),
-                        sp.shift_ppm,
-                        format_se_html(se, true),
-                    )
-                } else {
-                    format!(
-                        "<code>{}</code>: {:.4} &plusmn; <span title=\"Not identifiable from fit covariance (zero or near-null eigendirection)\">n.i.</span>",
-                        escape_html(&sp.label),
-                        sp.shift_ppm
-                    )
+        let mut seen_sg: Vec<usize> = Vec::new();
+        let mut spins_html: Vec<String> = Vec::new();
+        for (i, sp) in fit.fitted_system.spins.iter().enumerate() {
+            if sp.active && !sp.fixed_shift {
+                if let Some(sg) = sp.shift_group {
+                    if seen_sg.contains(&sg) {
+                        continue;
+                    }
+                    seen_sg.push(sg);
+                    let sg_cnt = fit
+                        .fitted_system
+                        .spins
+                        .iter()
+                        .filter(|s| s.active && !s.fixed_shift && s.shift_group == Some(sg))
+                        .count();
+                    let base_lbl = strip_equiv_hash(&sp.label);
+                    let mult_tag = if sg_cnt > 1 {
+                        format!(" (&times;{sg_cnt})")
+                    } else {
+                        String::new()
+                    };
+                    let entry = if is_provisional {
+                        format!(
+                            "<code>{}</code>{mult_tag}: {:.4} ppm <span class=\"muted\" title=\"Provisional peak pick; refine to compute SE\">(provisional)</span>",
+                            escape_html(base_lbl),
+                            sp.shift_ppm
+                        )
+                    } else {
+                        let se_opt = fit.param_std_errors.shift_se(i);
+                        let val_s = format!("{:.4}", sp.shift_ppm);
+                        format!(
+                            "<code>{}</code>{mult_tag}: {}",
+                            escape_html(base_lbl),
+                            format_val_and_se_html(&val_s, "ppm", se_opt, true)
+                        )
+                    };
+                    spins_html.push(entry);
+                    continue;
                 }
-            })
-            .collect();
+            }
+            let entry = if !sp.active {
+                format!(
+                    "<code>{}</code>: {:.4} ppm <span class=\"muted\" title=\"Coupled partner spin held fixed\">(fixed)</span>",
+                    escape_html(&sp.label),
+                    sp.shift_ppm
+                )
+            } else if sp.fixed_shift {
+                format!(
+                    "<code>{}</code>: {:.4} ppm <span class=\"muted\" title=\"Partner shift held fixed outside local fit window\">(fixed partner)</span>",
+                    escape_html(&sp.label),
+                    sp.shift_ppm
+                )
+            } else if is_provisional {
+                format!(
+                    "<code>{}</code>: {:.4} ppm <span class=\"muted\" title=\"Provisional peak pick; refine to compute SE\">(provisional)</span>",
+                    escape_html(&sp.label),
+                    sp.shift_ppm
+                )
+            } else {
+                let se_opt = fit.param_std_errors.shift_se(i);
+                let val_s = format!("{:.4}", sp.shift_ppm);
+                format!(
+                    "<code>{}</code>: {}",
+                    escape_html(&sp.label),
+                    format_val_and_se_html(&val_s, "ppm", se_opt, true)
+                )
+            };
+            spins_html.push(entry);
+        }
 
         let grouped_c = fit.grouped_couplings();
         let mut couplings_html: Vec<String> = grouped_c
@@ -3206,20 +3266,13 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
                         gc.j_hz.abs()
                     )
                 } else if gc.is_first_order {
-                    let se_html = gc
-                        .se_hz
-                        .map(|se| format_se_html(se, false))
-                        .unwrap_or_else(|| "<span title=\"Not identifiable from fit covariance\">n.i.</span>".to_string());
+                    let j_part = format!("<strong>|J| = {:.2}</strong>", gc.j_hz.abs());
+                    let j_se = format_val_and_se_html(&j_part, "Hz", gc.se_hz, false);
                     format!(
-                        "<div><code>{}</code>: <strong>|J| = {:.2}</strong> &plusmn; {se_html} Hz <span class=\"badge\" title=\"Structure-free first-order Pascal fit: only magnitude |J| is measurable\">First-order</span></div>",
+                        "<div><code>{}</code>: {j_se} <span class=\"badge\" title=\"Structure-free first-order Pascal fit: only magnitude |J| is measurable\">First-order</span></div>",
                         escape_html(&gc.label),
-                        gc.j_hz.abs()
                     )
                 } else {
-                    let se_html = gc
-                        .se_hz
-                        .map(|se| format_se_html(se, false))
-                        .unwrap_or_else(|| "<span title=\"Not identifiable from fit covariance (rank-deficient direction)\">n.i.</span>".to_string());
                     let tip = match gc.sign_status {
                         CouplingSignStatus::GaugeRelative => format!(
                             "Sign measured relative to convention (global J -> -J is invariant in 1D); delta_chi2={:.2}",
@@ -3240,10 +3293,11 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
                         escape_html(gc.sign_status.short_label())
                     );
                     if gc.sign_status == CouplingSignStatus::Undetermined {
+                        let j_part = format!("<strong>|J| = {:.2}</strong>", gc.j_hz.abs());
+                        let j_se = format_val_and_se_html(&j_part, "Hz", gc.se_hz, false);
                         format!(
-                            "<div><code>{}</code>: <strong>|J| = {:.2}</strong> &plusmn; {se_html} Hz{status_pill}</div>",
+                            "<div><code>{}</code>: {j_se}{status_pill}</div>",
                             escape_html(&gc.label),
-                            gc.j_hz.abs()
                         )
                     } else {
                         let sign_badge = if gc.j_hz < 0.0 {
@@ -3251,10 +3305,11 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
                         } else {
                             ""
                         };
+                        let j_part = format!("<strong>{:+.2}</strong>", gc.j_hz);
+                        let j_se = format_val_and_se_html(&j_part, "Hz", gc.se_hz, false);
                         format!(
-                            "<div><code>{}</code>: <strong>{:+.2}</strong> &plusmn; {se_html} Hz{sign_badge}{status_pill}</div>",
+                            "<div><code>{}</code>: {j_se}{sign_badge}{status_pill}</div>",
                             escape_html(&gc.label),
-                            gc.j_hz
                         )
                     }
                 }
@@ -3282,12 +3337,11 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
         } else {
             " <span class=\"badge badge-exact\" title=\"Second-order QM spin-Hamiltonian fit\">QM</span>"
         };
-        let fwhm_se = if is_provisional {
-            String::new()
-        } else if let Some(se) = fit.param_std_errors.fwhm_se() {
-            format!(" &plusmn; {}", format_se_html(se, false))
+        let fwhm_display = if is_provisional {
+            format!("{:.2} Hz", fit.lineshape.fwhm_hz)
         } else {
-            " &plusmn; <span title=\"Linewidth SE not identifiable\">n.i.</span>".to_string()
+            let v = format!("{:.2}", fit.lineshape.fwhm_hz);
+            format_val_and_se_html(&v, "Hz", fit.param_std_errors.fwhm_se(), false)
         };
         let rms_sigma_html = match m.data.rms_over_sigma {
             Some(r) if r > 2.0 => format!(
@@ -3314,7 +3368,7 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
              <td>{:.3}&ndash;{:.3}</td>\
              <td>{}</td>\
              <td>{}{}</td>\
-             <td>{:.2}{fwhm_se} Hz<div class=\"muted\" title=\"Pseudo-Voigt Gaussian mixing fraction eta (0 = Lorentzian)\">&eta;={:.2}</div></td>\
+             <td>{fwhm_display}<div class=\"muted\" title=\"Pseudo-Voigt Gaussian mixing fraction eta (0 = Lorentzian)\">&eta;={:.2}</div></td>\
              <td>R&sup2;={:.4}<div class=\"muted\" title=\"Sign-flip local minima probed during fitting\">RMS={:.2e}{rms_sigma_html} &bull; flips={}</div></td>\
              <td>{}</td>\
              <td><span class=\"badge badge-{}\">{}</span></td>\
@@ -3328,7 +3382,6 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
             if spins_html.is_empty() { "\u{2014}".to_string() } else { spins_html.join("<br>") },
             if couplings_html.is_empty() { "\u{2014}".to_string() } else { couplings_html.join("") },
             convention_html,
-            fit.lineshape.fwhm_hz,
             fit.lineshape.gaussian_fraction,
             fit.r_squared,
             fit.rms_residual,

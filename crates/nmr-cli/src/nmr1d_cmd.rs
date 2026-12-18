@@ -2577,6 +2577,7 @@ fn build_qm_spin_system(
             shift_ppm: s.shift_ppm,
             active: s.active,
             fixed_shift: false,
+            shift_group: None,
         })
         .collect();
     let couplings = couplings_in
@@ -2588,6 +2589,7 @@ fn build_qm_spin_system(
                     spin_j: c.spin_j,
                     j_hz: c.j_hz,
                     coupling_group: None,
+                    fixed: false,
                 }
             } else {
                 QmCoupling::new(c.spin_i, c.spin_j, c.j_hz)

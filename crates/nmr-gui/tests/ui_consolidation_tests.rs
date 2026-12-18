@@ -1367,6 +1367,34 @@ fn test_r3_small_molecule_1600x757_drawer_fit_and_u10r_obstacle_separation() {
                 bbox_r.height(),
                 card_r.height()
             );
+
+            // U18: HSQC mini-plot height >= 70px, all markers contained inside plot, 50/100/150 ticks present
+            let hsqc_plot = stack.last_hsqc_plot_rect.expect("HSQC plot rect recorded");
+            assert!(
+                hsqc_plot.height() >= 70.0,
+                "U18 ({vp_w}x{vp_h}): HSQC plot height {:.1} < 70.0",
+                hsqc_plot.height()
+            );
+            assert!(
+                !stack.last_hsqc_marker_rects.is_empty(),
+                "U18 ({vp_w}x{vp_h}): expected HSQC markers to be recorded"
+            );
+            for (mi, mr) in stack.last_hsqc_marker_rects.iter().enumerate() {
+                assert!(
+                    hsqc_plot.contains_rect(*mr),
+                    "U18 ({vp_w}x{vp_h}): HSQC marker {mi} {mr:?} overflows {hsqc_plot:?}"
+                );
+            }
+            for req_c in [50.0_f64, 100.0, 150.0] {
+                assert!(
+                    stack
+                        .last_hsqc_c13_ticks
+                        .iter()
+                        .any(|&t| (t - req_c).abs() < 1e-6),
+                    "U18 ({vp_w}x{vp_h}): missing {req_c} 13C tick in {:?}",
+                    stack.last_hsqc_c13_ticks
+                );
+            }
         }
     }
 }
