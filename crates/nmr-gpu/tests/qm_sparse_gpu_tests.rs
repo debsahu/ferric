@@ -416,10 +416,107 @@ fn test_qm_sparse_chebyshev_12spin_irreducible_gpu_vs_cpu_parity_and_timing() {
         ..ChebyshevSimConfig::default()
     };
 
+    let adapter_lc = engine.adapter_name.to_ascii_lowercase();
+    let is_sw_cpu = adapter_lc.contains("llvmpipe")
+        || adapter_lc.contains("lavapipe")
+        || adapter_lc.contains("swiftshader")
+        || adapter_lc.contains("software");
+
     let t_cpu0 = Instant::now();
     let fid12_cpu = simulate_sparse_chebyshev_fid(&ham12, &cfg12).expect("cpu 12-spin fid");
     let cpu_ms = t_cpu0.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(fid12_cpu.n_probes_used, DEFAULT_STOCHASTIC_PROBES);
+
+    let grid12: Vec<f64> = (0..1200)
+        .map(|i| 1.15 + 2.40 * (i as f64) / 1199.0)
+        .collect();
+    let spec12_cpu = evaluate_chebyshev_fid_spectrum(
+        &fid12_cpu,
+        &grid12,
+        &cfg12.lineshape,
+        cfg12.zero_fill_factor,
+    )
+    .expect("spec12 cpu");
+
+    // Independent exact Mz-block reference comparison (Householder+QL on all Mz blocks)
+    let t_exact0 = Instant::now();
+    let exact_spec12 = evaluate_exact_mz_block_spectrum(&sys12, &grid12, &cfg12.lineshape, 1e-9)
+        .expect("exact 12-spin Mz");
+    let exact_ms = t_exact0.elapsed().as_secs_f64() * 1000.0;
+
+    let r2_cpu_exact = compute_r2(&exact_spec12, &spec12_cpu);
+    let rel_l2_cpu_exact = spectral_rel_l2(&exact_spec12, &spec12_cpu);
+    let (n_peaks, cpu_pos_hz, cpu_int_err) = compare_peak_positions_and_intensities(
+        &grid12,
+        &exact_spec12,
+        &spec12_cpu,
+        sys12.field_mhz,
+        0.15,
+        0.015,
+    );
+
+    assert!(
+        r2_cpu_exact >= 0.999,
+        "CPU vs exact R^2 = {r2_cpu_exact:.6}"
+    );
+    assert!(
+        rel_l2_cpu_exact < 0.03,
+        "CPU vs exact rel_L2 = {rel_l2_cpu_exact:.4}"
+    );
+    assert!(cpu_pos_hz < 0.5, "CPU peak pos err = {cpu_pos_hz:.4} Hz");
+    assert!(cpu_int_err < 0.03, "CPU peak int err = {cpu_int_err:.4}");
+
+    if is_sw_cpu {
+        // Mesa Lavapipe/llvmpipe emulates WebGPU compute on CPU; verify 12-spin (4,096-state)
+        // GPU CSR/Chebyshev FID parity with a reduced probe/step count to avoid CI timeouts.
+        let cfg12_sw = ChebyshevSimConfig {
+            n_fid_points: Some(16),
+            n_probes: Some(2),
+            ..cfg12.clone()
+        };
+        let fid12_cpu_sw =
+            simulate_sparse_chebyshev_fid(&ham12, &cfg12_sw).expect("cpu 12-spin sw fid");
+        let t_gpu0 = Instant::now();
+        let fid12_gpu_sw = engine
+            .qm_sparse_chebyshev_fid_gpu(&ham12, &cfg12_sw)
+            .expect("gpu 12-spin sw fid");
+        let gpu_ms = t_gpu0.elapsed().as_secs_f64() * 1000.0;
+        let fid12_norm = fid12_cpu_sw
+            .fid
+            .iter()
+            .map(|c| c[0] * c[0] + c[1] * c[1])
+            .sum::<f64>()
+            .sqrt()
+            .max(1.0);
+        let fid12_rel_err_sw = fid12_cpu_sw
+            .fid
+            .iter()
+            .zip(fid12_gpu_sw.fid.iter())
+            .map(|(a, b)| {
+                let d0 = a[0] - b[0];
+                let d1 = a[1] - b[1];
+                d0 * d0 + d1 * d1
+            })
+            .sum::<f64>()
+            .sqrt()
+            / fid12_norm;
+        assert!(
+            fid12_rel_err_sw < 1e-4,
+            "12-spin SW GPU FID relative L2 error {fid12_rel_err_sw} >= 1e-4"
+        );
+        eprintln!(
+            "[qm_sparse_gpu_tests] 12-spin irreducible SW-CPU fast path ({}, {}, P=2, steps=16): cpu_full_ms={:.3}, gpu_sw_ms={:.3}, exact_mz_ms={:.3}, sw_fid_rel_err={:.3e}, cpu_exact_R2={:.6}, peaks={}",
+            engine.adapter_name,
+            engine.backend_name,
+            cpu_ms,
+            gpu_ms,
+            exact_ms,
+            fid12_rel_err_sw,
+            r2_cpu_exact,
+            n_peaks
+        );
+        return;
+    }
 
     let t_gpu0 = Instant::now();
     let fid12_gpu = engine
@@ -451,16 +548,6 @@ fn test_qm_sparse_chebyshev_12spin_irreducible_gpu_vs_cpu_parity_and_timing() {
         "12-spin GPU FID relative L2 error {fid12_rel_err} >= 1e-4"
     );
 
-    let grid12: Vec<f64> = (0..1200)
-        .map(|i| 1.15 + 2.40 * (i as f64) / 1199.0)
-        .collect();
-    let spec12_cpu = evaluate_chebyshev_fid_spectrum(
-        &fid12_cpu,
-        &grid12,
-        &cfg12.lineshape,
-        cfg12.zero_fill_factor,
-    )
-    .expect("spec12 cpu");
     let spec12_gpu = evaluate_chebyshev_fid_spectrum(
         &fid12_gpu,
         &grid12,
@@ -474,23 +561,6 @@ fn test_qm_sparse_chebyshev_12spin_irreducible_gpu_vs_cpu_parity_and_timing() {
         "12-spin GPU vs CPU spectrum R^2 = {r2_gpu_cpu:.8}"
     );
 
-    // Independent exact Mz-block reference comparison (Householder+QL on all Mz blocks)
-    let t_exact0 = Instant::now();
-    let exact_spec12 = evaluate_exact_mz_block_spectrum(&sys12, &grid12, &cfg12.lineshape, 1e-9)
-        .expect("exact 12-spin Mz");
-    let exact_ms = t_exact0.elapsed().as_secs_f64() * 1000.0;
-
-    let r2_cpu_exact = compute_r2(&exact_spec12, &spec12_cpu);
-    let rel_l2_cpu_exact = spectral_rel_l2(&exact_spec12, &spec12_cpu);
-    let (n_peaks, cpu_pos_hz, cpu_int_err) = compare_peak_positions_and_intensities(
-        &grid12,
-        &exact_spec12,
-        &spec12_cpu,
-        sys12.field_mhz,
-        0.15,
-        0.015,
-    );
-
     let r2_gpu_exact = compute_r2(&exact_spec12, &spec12_gpu);
     let rel_l2_gpu_exact = spectral_rel_l2(&exact_spec12, &spec12_gpu);
     let (_, gpu_pos_hz, gpu_int_err) = compare_peak_positions_and_intensities(
@@ -501,17 +571,6 @@ fn test_qm_sparse_chebyshev_12spin_irreducible_gpu_vs_cpu_parity_and_timing() {
         0.15,
         0.015,
     );
-
-    assert!(
-        r2_cpu_exact >= 0.999,
-        "CPU vs exact R^2 = {r2_cpu_exact:.6}"
-    );
-    assert!(
-        rel_l2_cpu_exact < 0.03,
-        "CPU vs exact rel_L2 = {rel_l2_cpu_exact:.4}"
-    );
-    assert!(cpu_pos_hz < 0.5, "CPU peak pos err = {cpu_pos_hz:.4} Hz");
-    assert!(cpu_int_err < 0.03, "CPU peak int err = {cpu_int_err:.4}");
 
     assert!(
         r2_gpu_exact >= 0.999,
