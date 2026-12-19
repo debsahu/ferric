@@ -32419,7 +32419,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         shape_check_app.supports_gpu_contours = false;
         shape_check_app.supports_gpu_mol3d = false;
         let shape_ctx = egui::Context::default();
-        let shape_out = shape_ctx.run_ui(
+        let mut shape_out = shape_ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -32433,6 +32433,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                 });
             },
         );
+        shape_out.textures_delta.clear();
         fn collect_shape_stats(
             shape: &egui::Shape,
             expected_notice: &str,
