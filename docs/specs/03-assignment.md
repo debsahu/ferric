@@ -1,7 +1,8 @@
 # 03. Backbone assignment (v0.2 working)
 
 Status: draft for maintainer review. Sections 3 and 4 are owned by the
-maintainer; numbers marked PROVISIONAL are placeholders.
+maintainer; all previously `PROVISIONAL` constants in Sections 3 and 4 were
+signed off by the maintainer on `2026-12-19`.
 
 ## 1. Inputs and outputs
 
@@ -103,10 +104,16 @@ NMR* 1995, 6, 135–140; Schwarzinger et al., *J. Am. Chem. Soc.* 2001, 123,
   because folded-protein `(phi, psi)` and hydrogen-bond dispersion dominate and
   invert those random-coil shifts.
 
-floor = -12 (PROVISIONAL).
-`assign_cost` = 0.0 (PROVISIONAL, configurable via `--assign-cost`) is an
-optional per-placement threshold relative to leaving a spin system unassigned.
-A CB observed for a glycine position contributes log(0.02) (PROVISIONAL).
+floor = -12.0 (maintainer sign-off 2026-12-19).
+`assign_cost` = 0.0 (maintainer sign-off 2026-12-19, configurable via
+`--assign-cost`) is an optional per-placement threshold relative to leaving a
+spin system unassigned. In `--solver evo-graph`, `effective_assign_cost` is
+additionally floored at `min_assign_cost` (`1.5` when
+`systems.len() > assignable_slots`, `0.75` otherwise) unless `--assign-cost`
+exceeds that floor.
+A CB observed for a glycine position contributes `log(0.02)` (maintainer
+sign-off 2026-12-19; in `priors.rs`, `!has(res, atom)` returns `log(0.02)` for
+any missing residue/atom entry, including Gly `HB` in `llr_ha_hb`).
 Residue k is forbidden if it is proline or the N-terminal residue. Spin
 systems with zero observed carbon candidates (for example Asn/Gln sidechain
 NH2 roots or 2D HSQC noise peaks) are forbidden from all backbone positions.
@@ -122,8 +129,9 @@ Connectivity score for s at k and t at k+1:
              max( log N(d | 0, sigma_X) + log R_X, -8 )
 
 d = shift_X(i) of s minus shift_X(i-1) of t; R_X is the plausible shift range.
-sigma: CA 0.12, CB 0.20, C 0.12 ppm (PROVISIONAL, tune to digital
-resolution). R: 30 ppm (PROVISIONAL).
+sigma: CA 0.12, CB 0.20, C 0.12 ppm (maintainer sign-off 2026-12-19;
+digital-resolution auto-tuning remains a future option). R: 30 ppm
+(maintainer sign-off 2026-12-19).
 
 Total score = sum of U over assigned spin systems + sum of P over adjacent
 assigned pairs. Unassigned spin systems contribute 0.
@@ -147,7 +155,8 @@ NMR-STAR files (BMRB).
 
 CBCACONH peaks take their atom type from the HNCACB peak they match.
 A carbon in an "i and i-1" experiment that matches an i-1 reference within
-tolerance (CA 0.25, CB 0.35, C 0.25 ppm, PROVISIONAL) is i-1; otherwise i.
+tolerance (CA 0.25, CB 0.35, C 0.25 ppm; maintainer sign-off 2026-12-19) is
+i-1; otherwise i.
 When no i-1-only reference exists for an atom, two well-centered peaks
 (`hn_dist <= 0.72`) in `HNCA`, `HNCACB`, or `HNCACO` with height ratio `>= 1.60`
 resolve the stronger (`1J`) peak as `i` and the weaker (`2J`) peak as `i-1`.
@@ -180,8 +189,13 @@ shift is `>= 1.65 * median_height(experiment, sign_class)`, the value is also
 offered as residue `i` with `support = 0` (connectivity only, never typing),
 discriminating coincident `i + i-1` peaks from missing `i` peaks.
 
+Resolved decisions
+- Secondary-structure-dependent priors (maintainer sign-off `2026-11-15`):
+  retain marginal BMRB + covalent sequence-neighbor priors in default
+  `standard`/`evo-graph` solvers; joint `(AA x SS)` Student-t posteriors are
+  provided in opt-in `bayes-sa` (`docs/specs/19-bayesian-sa-solver.md`).
+
 Open questions for the maintainer
-- Secondary-structure-dependent priors (helix vs strand CA/CB offsets)?
 - Deuteration isotope shift corrections for CA/CB?
 
 ## 5. Evaluation

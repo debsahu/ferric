@@ -18,8 +18,8 @@ Specs: `docs/specs/`. Agent rules: `AGENTS.md`.
 - [x] (A) Scoring (typing LLR + connectivity) and simulated annealing (`crates/nmr-core`)
 - [x] (A) Simulator, benchmark command, regression tests (`crates/nmr-core`, `crates/nmr-cli`)
 - [x] (M) Run benchmark on the completed assignment (`data/private/`) *(maintainer sign-off 2026-11-15: `CISD3` `BMRB 51439` 5-seed `standard` + `evo-graph` release gate in `AGENTS.md`)*
-- [ ] (M) Review and set PROVISIONAL constants in `specs/03` sections 3 and 4
-- [x] (A) Rebuild priors from 36 public BMRB entries (`nmrassign priors`, `data/priors/bmrb_priors.json`, `data/priors/PROVENANCE.md`)
+- [x] (M) Review and set PROVISIONAL constants in `specs/03` sections 3 and 4 *(maintainer sign-off 2026-12-19)*
+- [x] (A) Rebuild priors from 21 DSS-referenced public BMRB entries (`nmrassign priors`, `data/priors/bmrb_priors.json`, `data/priors/PROVENANCE.md`)
 - [x] (A) Assemble public benchmark set: 12 BMRB entries across alpha, beta, alpha/beta & IDP folds (`data/benchmark/manifest.tsv`, `nmrassign benchmark-suite`)
 - [x] (M) Decide: secondary-structure-dependent priors? *(maintainer sign-off 2026-11-15: retain marginal BMRB + covalent sequence-neighbor priors in `docs/specs/03-assignment.md` default `standard`/`evo-graph` solvers; joint `(AA × SS)` Student-$t$ posteriors provided in opt-in `T13.0b` `bayes-sa`, `docs/specs/19-bayesian-sa-solver.md`)*
 - [x] (A) Intensity columns (`height`, `volume`) in peak TSV; intensity-aware `i` / `i-1` candidate disambiguation
