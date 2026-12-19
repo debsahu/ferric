@@ -60,13 +60,20 @@ use nmr_core::dossier_export::{
 use nmr_core::evidence_graph::{
     EvidenceGraph, ExperimentKind, MultipletFitSummary, ReferencingAudit, SpectralAnchor,
 };
-use nmr_core::octet_mol::{write_canonical_smiles, Molecule};
+use nmr_core::octet_mol::{
+    build_symmetry_constraint_map, parse_smiles, write_canonical_smiles, Molecule,
+    SymmetryConstraintMap,
+};
 use nmr_core::octet_render::{BondOrder, RenderScene, SpectrumSignal1D};
 use nmr_core::qm_multiplet::{
     evaluate_qm_spectrum, fit_first_order_multiplet, fit_qm_multiplet, format_se_sigfigs,
     format_value_with_se_hz, format_value_with_se_ppm, CouplingSignStatus, MultipletFitModel,
     QmCoupling, QmFitConfig, QmFitResult, QmLineshapeConfig, QmParamStdErrors, QmSpin,
     QmSpinSystem, QmStopReason, QmTransition, MAX_QM_SPINS,
+};
+use nmr_core::qm_whole_mol::{
+    fit_whole_molecule_1d, simulate_partitioned_transitions, ContinuationSchedule,
+    NuisanceMaskConfig, WholeMolFitConfig, WholeMolPartitionConfig,
 };
 
 /// Primary interactive tool mode on the 1D NMR canvas and left vertical tool rail.
@@ -614,6 +621,222 @@ impl StructureHTopology {
 
 fn ai_plus1(indices: &[usize]) -> usize {
     indices.first().map(|i| i + 1).unwrap_or(1)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PeakFlagLayoutKey {
+    plot_min_x_bits: u32,
+    plot_min_y_bits: u32,
+    plot_max_x_bits: u32,
+    plot_max_y_bits: u32,
+    lo_bits: u64,
+    hi_bits: u64,
+    y_base_bits: u32,
+    y_px_per_unit_bits: u64,
+    ref_trace_idx: usize,
+    selected_peak_idx: Option<usize>,
+    show_peak_labels: bool,
+    peak_labels_in_hz: bool,
+    show_multiplet_boxes: bool,
+    show_integral_curves: bool,
+    peak_pick_mode: bool,
+    n_peaks: usize,
+    peaks_hash: u64,
+}
+
+fn compute_peak_flag_layout_key(
+    state: &Stack1dState,
+    plot_rect: egui::Rect,
+    lo: f64,
+    hi: f64,
+    y_base: f32,
+    y_px_per_unit: f64,
+) -> PeakFlagLayoutKey {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let mix = |hash: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *hash ^= b as u64;
+            *hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for pk in &state.picked_peaks {
+        mix(&mut h, &pk.ppm.to_bits().to_le_bytes());
+        mix(&mut h, &pk.height.to_bits().to_le_bytes());
+        mix(&mut h, &[u8::from(pk.is_solvent_or_impurity)]);
+    }
+    PeakFlagLayoutKey {
+        plot_min_x_bits: plot_rect.min.x.to_bits(),
+        plot_min_y_bits: plot_rect.min.y.to_bits(),
+        plot_max_x_bits: plot_rect.max.x.to_bits(),
+        plot_max_y_bits: plot_rect.max.y.to_bits(),
+        lo_bits: lo.to_bits(),
+        hi_bits: hi.to_bits(),
+        y_base_bits: y_base.to_bits(),
+        y_px_per_unit_bits: y_px_per_unit.to_bits(),
+        ref_trace_idx: state.safe_ref_trace_idx(),
+        selected_peak_idx: state.selected_peak_idx,
+        show_peak_labels: state.show_peak_labels,
+        peak_labels_in_hz: state.peak_labels_in_hz,
+        show_multiplet_boxes: state.show_multiplet_boxes,
+        show_integral_curves: state.show_integral_curves,
+        peak_pick_mode: state.tool_mode == ToolMode1d::PeakPick,
+        n_peaks: state.picked_peaks.len(),
+        peaks_hash: h,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ReconciledSignalSignInfo {
+    status: CouplingSignStatus,
+    effective_j_hz: f64,
+    source_label: String,
+    source_delta_chi2: f64,
+}
+
+/// Mirror `nmr_core::dossier_export::reconcile_multiplet_coupling_signs` so the GUI Signal Detail
+/// card reconciles `Undetermined` couplings with stronger reciprocal partner fits
+/// (`[rel · H-5]` / `[det · H-5]`), matching the HTML/PDF dossier export.
+fn reconcile_signal_coupling_signs(
+    signals: &[FittedSignalRecord],
+    target_idx: usize,
+) -> Vec<Option<ReconciledSignalSignInfo>> {
+    let status_rank = |st: CouplingSignStatus| -> u8 {
+        match st {
+            CouplingSignStatus::Determined => 2,
+            CouplingSignStatus::GaugeRelative => 1,
+            CouplingSignStatus::Undetermined => 0,
+        }
+    };
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum ReciprocalPairKey {
+        Atoms(Vec<usize>, Vec<usize>),
+        Labels(String, String),
+    }
+    let build_pair_key = |sig: &FittedSignalRecord,
+                          k: usize,
+                          ep_opt: Option<&(String, String)>|
+     -> Option<ReciprocalPairKey> {
+        let lbl_ok = sig.coupling_labels.get(k).is_none_or(|l| !l.contains('/'));
+        if lbl_ok && !sig.atom_indices.is_empty() {
+            if let Some(pa) = sig.coupling_partner_atoms.get(k).filter(|p| !p.is_empty()) {
+                let mut a_ids = sig.atom_indices.clone();
+                let mut b_ids = pa.clone();
+                a_ids.sort_unstable();
+                a_ids.dedup();
+                b_ids.sort_unstable();
+                b_ids.dedup();
+                if a_ids != b_ids {
+                    let (lo, hi) = if a_ids <= b_ids {
+                        (a_ids, b_ids)
+                    } else {
+                        (b_ids, a_ids)
+                    };
+                    return Some(ReciprocalPairKey::Atoms(lo, hi));
+                }
+            }
+        }
+        let (a, b) = ep_opt?;
+        if a == b {
+            return None;
+        }
+        if a <= b {
+            Some(ReciprocalPairKey::Labels(a.clone(), b.clone()))
+        } else {
+            Some(ReciprocalPairKey::Labels(b.clone(), a.clone()))
+        }
+    };
+
+    struct ReciprocalSignCandidate {
+        s_idx: usize,
+        label: String,
+        status: CouplingSignStatus,
+        delta_chi2: f64,
+        j_hz: f64,
+    }
+
+    let mut best_by_pair: std::collections::BTreeMap<ReciprocalPairKey, ReciprocalSignCandidate> =
+        std::collections::BTreeMap::new();
+    for (s_idx, sig) in signals.iter().enumerate() {
+        let Some(ref fit) = sig.last_qm_fit else {
+            continue;
+        };
+        let is_provisional = fit.iterations == 0 && !fit.converged;
+        if is_provisional || fit.fit_model == MultipletFitModel::FirstOrder {
+            continue;
+        }
+        let grouped = fit.grouped_couplings();
+        let endpoints = fit.grouped_coupling_endpoints();
+        for (k, (gc, ep_opt)) in grouped.iter().zip(endpoints.iter()).enumerate() {
+            if gc.sign_status == CouplingSignStatus::Undetermined {
+                continue;
+            }
+            if let Some(key) = build_pair_key(sig, k, ep_opt.as_ref()) {
+                let replace = match best_by_pair.get(&key) {
+                    None => true,
+                    Some(prev) => {
+                        let r_new = status_rank(gc.sign_status);
+                        let r_old = status_rank(prev.status);
+                        r_new > r_old
+                            || (r_new == r_old && gc.delta_chi2.total_cmp(&prev.delta_chi2).is_gt())
+                    }
+                };
+                if replace {
+                    let src_label = if sig.atom_label.trim().is_empty() {
+                        ep_opt
+                            .as_ref()
+                            .map(|(a, _)| a.clone())
+                            .unwrap_or_else(|| "partner".to_string())
+                    } else {
+                        sig.atom_label.clone()
+                    };
+                    best_by_pair.insert(
+                        key,
+                        ReciprocalSignCandidate {
+                            s_idx,
+                            label: src_label,
+                            status: gc.sign_status,
+                            delta_chi2: gc.delta_chi2,
+                            j_hz: gc.j_hz,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let Some(target) = signals.get(target_idx) else {
+        return Vec::new();
+    };
+    let Some(ref fit) = target.last_qm_fit else {
+        return vec![None; target.signed_couplings_hz.len()];
+    };
+    let is_provisional = fit.iterations == 0 && !fit.converged;
+    let grouped = fit.grouped_couplings();
+    if is_provisional || fit.fit_model == MultipletFitModel::FirstOrder {
+        return vec![None; grouped.len()];
+    }
+    let endpoints = fit.grouped_coupling_endpoints();
+    grouped
+        .iter()
+        .zip(endpoints.iter())
+        .enumerate()
+        .map(|(k, (gc, ep_opt))| {
+            if gc.sign_status != CouplingSignStatus::Undetermined {
+                return None;
+            }
+            let key = build_pair_key(target, k, ep_opt.as_ref())?;
+            let src = best_by_pair.get(&key)?;
+            if src.s_idx == target_idx || (src.j_hz.abs() - gc.j_hz.abs()).abs() > 0.5 {
+                return None;
+            }
+            Some(ReconciledSignalSignInfo {
+                status: src.status,
+                effective_j_hz: gc.j_hz.abs().copysign(src.j_hz),
+                source_label: src.label.clone(),
+                source_delta_chi2: src.delta_chi2,
+            })
+        })
+        .collect()
 }
 
 /// Fitted small-molecule signal card record linking 1D QM multiplet parameters, residual
@@ -3778,6 +4001,13 @@ pub struct Stack1dState {
     pub last_copied_selection_context: Option<String>,
     /// Synchronized homonuclear 1H coupling topology extracted from the active 2D structure (`B5`).
     pub structure_h_topology: Option<StructureHTopology>,
+    /// Cached molecular graph (`Molecule`) synchronized from `OctetDrawPanel` for whole-molecule
+    /// symmetry-constrained QM fitting (`fit_whole_molecule_1d`).
+    active_structure_molecule: Option<Molecule>,
+    /// Cached hit rectangles from the most recent rendered peak-flag layout (`placed_peaks`),
+    /// ensuring click/drag hit testing matches exact drawn positions after obstacle avoidance.
+    last_peak_flag_hits: Vec<(usize, egui::Rect, Option<egui::Rect>)>,
+    last_peak_flag_key: Option<PeakFlagLayoutKey>,
     /// Recently refined `(signal_idx, event_time_s)` for brief highlight flash feedback (`U4`).
     pub recently_refined_signal: Option<(usize, f64)>,
     /// Active dossier export notification banner `(message, is_error, expiry_time_s)` (`U4`).
@@ -3979,6 +4209,9 @@ impl Default for Stack1dState {
             active_region_selection: None,
             last_copied_selection_context: None,
             structure_h_topology: None,
+            active_structure_molecule: None,
+            last_peak_flag_hits: Vec::new(),
+            last_peak_flag_key: None,
             recently_refined_signal: None,
             export_toast: None,
             bottom_drawer_open: true,
@@ -6908,6 +7141,643 @@ impl Stack1dState {
         ok_count
     }
 
+    /// Fit the entire active molecule's coupled 1H spin network (`>10` spins supported) using
+    /// `nmr_core::qm_whole_mol::fit_whole_molecule_1d` with weak-coupling cluster partitioning,
+    /// molecular symmetry constraints, and solvent nuisance handling.
+    ///
+    /// Updates the global fitted/residual traces, per-signal fitted shifts/couplings/R^2/RMS/sigma,
+    /// residual audit, and surfaces cluster count & overall masked `R^2` in status/toast.
+    /// Returns the number of `fitted_signals` updated.
+    pub fn refine_whole_molecule_with_qm(&mut self) -> Result<usize, String> {
+        let ref_idx = self.safe_ref_trace_idx();
+        let Some(tr) = self.traces.get(ref_idx) else {
+            return Err("No active 1D trace loaded for whole-molecule QM fit".to_string());
+        };
+        if tr.len() < 5 {
+            return Err("Active 1D trace must contain at least 5 samples".to_string());
+        }
+        let topo = self.structure_h_topology.clone().ok_or_else(|| {
+            "Whole-molecule QM fit requires an active molecular structure with 1H topology"
+                .to_string()
+        })?;
+        if topo.groups.is_empty() {
+            return Err("Active molecular structure has no proton spin groups".to_string());
+        }
+
+        let obs_mhz = self.active_obs_mhz().max(100.0);
+        let (_, _, _, solv_opt) = self.active_report_metadata();
+
+        // Extract finite spectrum bins sorted strictly ascending for `fit_whole_molecule_1d`.
+        let raw_len = tr.len();
+        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(raw_len);
+        for i in 0..raw_len {
+            let p = tr.effective_ppm(i);
+            let y = tr.effective_intensity(i);
+            if p.is_finite() && y.is_finite() {
+                pairs.push((p, y));
+            }
+        }
+        if pairs.len() < 5 {
+            return Err("Active 1D trace has fewer than 5 finite samples".to_string());
+        }
+        let orig_descending = pairs
+            .first()
+            .is_some_and(|a| pairs.last().is_some_and(|b| a.0 > b.0));
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut ppm_asc: Vec<f64> = Vec::with_capacity(pairs.len());
+        let mut obs_asc: Vec<f64> = Vec::with_capacity(pairs.len());
+        for (p, y) in pairs {
+            if ppm_asc.last().is_none_or(|&prev| p > prev + 1e-12) {
+                ppm_asc.push(p);
+                obs_asc.push(y);
+            }
+        }
+        if ppm_asc.len() < 5 {
+            return Err("Active 1D trace ppm axis has fewer than 5 unique points".to_string());
+        }
+
+        // Match each topology group to an existing signal (if any) to seed shifts/couplings.
+        let match_group_for_sig = |sig: &FittedSignalRecord| -> Option<usize> {
+            topo.groups
+                .iter()
+                .find(|g| {
+                    !sig.atom_indices.is_empty()
+                        && g.atom_indices.iter().any(|a| sig.atom_indices.contains(a))
+                })
+                .or_else(|| {
+                    topo.groups
+                        .iter()
+                        .min_by(|a, b| {
+                            (a.shift_ppm - sig.center_ppm)
+                                .abs()
+                                .total_cmp(&(b.shift_ppm - sig.center_ppm).abs())
+                        })
+                        .filter(|g| (g.shift_ppm - sig.center_ppm).abs() <= 0.45)
+                })
+                .map(|g| g.group_id)
+        };
+        let mut group_to_sig: Vec<Option<usize>> = vec![None; topo.groups.len()];
+        for (si, sig) in self.fitted_signals.iter().enumerate() {
+            if let Some(gid) = match_group_for_sig(sig) {
+                if gid < group_to_sig.len() && group_to_sig[gid].is_none() {
+                    group_to_sig[gid] = Some(si);
+                }
+            }
+        }
+
+        // Resolve optional molecular `SymmetryConstraintMap` for orbit tying and geminal topicity.
+        let fallback_mol: Option<Molecule> = if self.active_structure_molecule.is_none() {
+            self.active_octet_smiles_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| parse_smiles(s).ok())
+        } else {
+            None
+        };
+        let sym_map: Option<SymmetryConstraintMap> = self
+            .active_structure_molecule
+            .as_ref()
+            .or(fallback_mol.as_ref())
+            .and_then(|mol| build_symmetry_constraint_map(mol).ok());
+
+        // Expand proton groups into individual spin-1/2 nuclei and track spin -> mol atom map.
+        let mut spins: Vec<QmSpin> = Vec::new();
+        let mut spin_to_mol_atom: Vec<usize> = Vec::new();
+        let mut group_spin_indices: Vec<Vec<usize>> = vec![Vec::new(); topo.groups.len()];
+        let mut spin_to_group: Vec<usize> = Vec::new();
+        let mut has_full_atom_map = sym_map.is_some();
+
+        for (gid, grp) in topo.groups.iter().enumerate() {
+            let n_h = grp.n_protons.clamp(1, 9);
+            let init_shift = group_to_sig
+                .get(gid)
+                .and_then(|&o| o)
+                .and_then(|si| self.fitted_signals.get(si))
+                .map(|s| s.center_ppm)
+                .filter(|v| v.is_finite())
+                .unwrap_or(grp.shift_ppm);
+            if !init_shift.is_finite() {
+                continue;
+            }
+            for sub in 0..n_h {
+                let lbl = if n_h == 1 {
+                    grp.label.clone()
+                } else {
+                    format!("{}#{}", grp.label, sub + 1)
+                };
+                let mut sp = QmSpin::new(lbl, init_shift);
+                if n_h > 1 {
+                    sp = sp.with_shift_group(gid);
+                }
+                let si = spins.len();
+                spins.push(sp);
+                group_spin_indices[gid].push(si);
+                spin_to_group.push(gid);
+
+                if let Some(ref sym) = sym_map {
+                    if grp.atom_indices.is_empty() {
+                        has_full_atom_map = false;
+                    } else {
+                        let a_idx = if grp.atom_indices.len() == n_h {
+                            grp.atom_indices[sub]
+                        } else if n_h % grp.atom_indices.len() == 0 {
+                            let per_atom = n_h / grp.atom_indices.len();
+                            grp.atom_indices[sub / per_atom]
+                        } else {
+                            grp.atom_indices[sub % grp.atom_indices.len()]
+                        };
+                        if a_idx < sym.num_mol_atoms {
+                            spin_to_mol_atom.push(a_idx);
+                        } else {
+                            has_full_atom_map = false;
+                        }
+                    }
+                }
+            }
+        }
+        if spins.is_empty() {
+            return Err("No valid finite-shift spins found in active structure".to_string());
+        }
+        let use_sym = sym_map
+            .as_ref()
+            .filter(|_| has_full_atom_map && spin_to_mol_atom.len() == spins.len());
+        let use_s2a = use_sym.map(|_| spin_to_mol_atom.as_slice());
+
+        // Build unique inter-group scalar couplings from topology edges + existing fit seeds.
+        let mut couplings: Vec<QmCoupling> = Vec::new();
+        let mut seen_group_pairs: std::collections::BTreeSet<(usize, usize)> =
+            std::collections::BTreeSet::new();
+        let mut seen_spin_pairs: std::collections::BTreeSet<(usize, usize)> =
+            std::collections::BTreeSet::new();
+        let mut next_coup_grp = 0usize;
+        for edge in &topo.edges {
+            if edge.target_group >= topo.groups.len() || edge.partner_group >= topo.groups.len() {
+                continue;
+            }
+            let (ga, gb) = if edge.target_group < edge.partner_group {
+                (edge.target_group, edge.partner_group)
+            } else {
+                (edge.partner_group, edge.target_group)
+            };
+            if ga == gb || !seen_group_pairs.insert((ga, gb)) {
+                continue;
+            }
+            let g_a = &topo.groups[ga];
+            let g_b = &topo.groups[gb];
+            let j_seed = self
+                .lookup_pair_j(&g_a.atom_indices, &g_b.atom_indices)
+                .filter(|j| j.is_finite() && j.abs() > 0.05)
+                .unwrap_or(edge.est_j_hz);
+            if !j_seed.is_finite() || j_seed.abs() <= 0.05 {
+                continue;
+            }
+            let grp_id = next_coup_grp;
+            next_coup_grp += 1;
+            for &sa in &group_spin_indices[ga] {
+                for &sb in &group_spin_indices[gb] {
+                    let (i_lo, i_hi) = if sa < sb { (sa, sb) } else { (sb, sa) };
+                    if i_lo != i_hi && seen_spin_pairs.insert((i_lo, i_hi)) {
+                        let mut c = QmCoupling::new(i_lo, i_hi, j_seed);
+                        // Let `SymmetryConstraintMap` govern coupling orbits when available so
+                        // diastereotopic geminal protons remain untied; tie by group otherwise.
+                        if use_sym.is_none() {
+                            c = c.with_group(grp_id);
+                        }
+                        couplings.push(c);
+                    }
+                }
+            }
+        }
+
+        let initial_sys = QmSpinSystem {
+            spins,
+            couplings,
+            field_mhz: obs_mhz,
+        };
+        let mut fwhms: Vec<f64> = self
+            .fitted_signals
+            .iter()
+            .map(|s| s.fwhm_hz)
+            .filter(|w| w.is_finite() && *w > 0.1)
+            .collect();
+        fwhms.sort_by(|a, b| a.total_cmp(b));
+        let init_fwhm = fwhms
+            .get(fwhms.len() / 2)
+            .copied()
+            .unwrap_or(1.2)
+            .clamp(0.4, 10.0);
+        let init_ls = QmLineshapeConfig {
+            fwhm_hz: init_fwhm,
+            gaussian_fraction: 0.0,
+            scale: 1.0,
+            baseline_offset: 0.0,
+            baseline_slope: 0.0,
+        };
+
+        let mut cfg = WholeMolFitConfig {
+            partition: WholeMolPartitionConfig::default(),
+            continuation: ContinuationSchedule::default(),
+            nuisance_mask: NuisanceMaskConfig {
+                solvent: solv_opt,
+                mask_known_solvents: true,
+                fit_overlapping_known_solvents: true,
+                mask_unmodeled_singlets: false,
+                ..NuisanceMaskConfig::default()
+            },
+            apply_nuisance_mask: true,
+            ..WholeMolFitConfig::default()
+        };
+        cfg.fit.fit_fwhm = true;
+        cfg.fit.fit_baseline = true;
+        cfg.fit.fit_gaussian_fraction = self.qm_custom_fit_gaussian;
+        cfg.fit.try_sign_flips = self.qm_custom_try_sign_flips;
+        cfg.fit.assess_sign_identifiability = false;
+
+        let report = fit_whole_molecule_1d(
+            &ppm_asc,
+            &obs_asc,
+            &initial_sys,
+            &init_ls,
+            use_sym,
+            use_s2a,
+            &cfg,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let all_transitions =
+            simulate_partitioned_transitions(&report.partition, &cfg.partition, 1e-6)
+                .unwrap_or_default();
+
+        // Store full-trace fitted & residual overlays aligned with the active trace order.
+        if orig_descending {
+            let mut p = ppm_asc.clone();
+            let mut f = report.fitted_trace.clone();
+            let mut r = report.residual_trace.clone();
+            p.reverse();
+            f.reverse();
+            r.reverse();
+            self.fitted_trace_ppm = p;
+            self.fitted_trace_intensities = f;
+            self.residual_trace_intensities = r;
+        } else {
+            self.fitted_trace_ppm = ppm_asc.clone();
+            self.fitted_trace_intensities = report.fitted_trace.clone();
+            self.residual_trace_intensities = report.residual_trace.clone();
+        }
+        self.global_fit_rms_residual = Some(report.masked_rms_residual);
+        self.global_fit_r_squared = Some(report.global_masked_r_squared);
+        self.show_fitted_trace = true;
+        self.show_residual_trace = true;
+
+        // Compute masked (r2, rms) helper for local signal windows.
+        let masked_stats = |obs_s: &[f64], fit_s: &[f64], w_s: &[f64]| -> (f64, f64) {
+            let mut w_sum = 0.0_f64;
+            let mut wy_sum = 0.0_f64;
+            for (&y, &w) in obs_s.iter().zip(w_s.iter()) {
+                if w > 0.0 {
+                    w_sum += w;
+                    wy_sum += w * y;
+                }
+            }
+            if w_sum <= 1e-18 {
+                return (1.0, 0.0);
+            }
+            let mean = wy_sum / w_sum;
+            let mut sst = 0.0_f64;
+            let mut sse = 0.0_f64;
+            for ((&y, &p), &w) in obs_s.iter().zip(fit_s.iter()).zip(w_s.iter()) {
+                if w > 0.0 {
+                    let dy = y - mean;
+                    let dr = p - y;
+                    sst += w * dy * dy;
+                    sse += w * dr * dr;
+                }
+            }
+            let rms = (sse / w_sum).sqrt();
+            let r2 = if sst > 1e-18 {
+                (1.0 - sse / sst).clamp(-1.0, 1.0)
+            } else {
+                1.0
+            };
+            (r2, rms)
+        };
+
+        let n_clusters = report.partition.clusters.len();
+        let n_spins = report.fitted_system.spins.len();
+        let conv_note = format!(
+            "Whole-molecule partitioned QM fit ({n_spins} spins, {n_clusters} clusters; per-signal sign Δχ² not tested)"
+        );
+        let fallback_sigma = report.nuisance_mask.noise_sigma;
+        let mut updated_count = 0usize;
+
+        for sig_idx in 0..self.fitted_signals.len() {
+            let sig_snap = self.fitted_signals[sig_idx].clone();
+            let Some(gid) = match_group_for_sig(&sig_snap) else {
+                continue;
+            };
+            if gid >= group_spin_indices.len() || group_spin_indices[gid].is_empty() {
+                continue;
+            }
+            let t_spins = &group_spin_indices[gid];
+            let new_center_ppm = t_spins
+                .iter()
+                .map(|&si| report.fitted_system.spins[si].shift_ppm)
+                .sum::<f64>()
+                / (t_spins.len() as f64);
+
+            // Group fitted couplings touching `t_spins` by partner group ID.
+            let mut partner_map: std::collections::BTreeMap<usize, Vec<f64>> =
+                std::collections::BTreeMap::new();
+            let mut partner_set_order: Vec<usize> = Vec::new();
+            for c in &report.fitted_system.couplings {
+                let ga = spin_to_group[c.spin_i];
+                let gb = spin_to_group[c.spin_j];
+                let partner_g = if ga == gid && gb != gid {
+                    Some(gb)
+                } else if gb == gid && ga != gid {
+                    Some(ga)
+                } else {
+                    None
+                };
+                if let Some(pg) = partner_g {
+                    partner_map.entry(pg).or_default().push(c.j_hz);
+                    if !partner_set_order.contains(&pg) {
+                        partner_set_order.push(pg);
+                    }
+                }
+            }
+            let mut grouped_entries: Vec<(usize, f64, usize, String, Vec<usize>)> =
+                partner_set_order
+                    .into_iter()
+                    .filter_map(|pg| {
+                        let js = partner_map.get(&pg)?;
+                        if js.is_empty() {
+                            return None;
+                        }
+                        let avg_j = js.iter().sum::<f64>() / (js.len() as f64);
+                        if !avg_j.is_finite() || avg_j.abs() <= 0.05 {
+                            return None;
+                        }
+                        let p_grp = &topo.groups[pg];
+                        let n_eq = group_spin_indices[pg].len().max(1);
+                        Some((
+                            pg,
+                            avg_j,
+                            n_eq,
+                            p_grp.label.clone(),
+                            p_grp.atom_indices.clone(),
+                        ))
+                    })
+                    .collect();
+            grouped_entries.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+
+            // Build compact local `QmSpinSystem` snapshot for dossier/UI inspection.
+            let mut local_spins = Vec::new();
+            let mut global_to_local: std::collections::BTreeMap<usize, usize> =
+                std::collections::BTreeMap::new();
+            for (sub, &gi) in t_spins.iter().enumerate() {
+                let sp = &report.fitted_system.spins[gi];
+                let mut lsp = QmSpin::new(sp.label.clone(), sp.shift_ppm);
+                if t_spins.len() > 1 {
+                    lsp = lsp.with_shift_group(0);
+                }
+                let _ = sub;
+                global_to_local.insert(gi, local_spins.len());
+                local_spins.push(lsp);
+            }
+            for &(pg, _, _, _, _) in &grouped_entries {
+                for &gi in &group_spin_indices[pg] {
+                    let sp = &report.fitted_system.spins[gi];
+                    global_to_local.insert(gi, local_spins.len());
+                    local_spins.push(QmSpin::fixed_active(sp.label.clone(), sp.shift_ppm));
+                }
+            }
+            let mut local_couplings = Vec::new();
+            for (cg_idx, &(pg, avg_j, _, _, _)) in grouped_entries.iter().enumerate() {
+                for &gt in t_spins {
+                    for &gp in &group_spin_indices[pg] {
+                        let (la, lb) = (global_to_local[&gt], global_to_local[&gp]);
+                        let (i_lo, i_hi) = if la < lb { (la, lb) } else { (lb, la) };
+                        local_couplings.push(QmCoupling::new(i_lo, i_hi, avg_j).with_group(cg_idx));
+                    }
+                }
+            }
+            for c in &report.fitted_system.couplings {
+                let ga = spin_to_group[c.spin_i];
+                let gb = spin_to_group[c.spin_j];
+                if ga != gid && gb != gid {
+                    if let (Some(&la), Some(&lb)) = (
+                        global_to_local.get(&c.spin_i),
+                        global_to_local.get(&c.spin_j),
+                    ) {
+                        let (i_lo, i_hi) = if la < lb { (la, lb) } else { (lb, la) };
+                        local_couplings.push(QmCoupling::new(i_lo, i_hi, c.j_hz).with_fixed(true));
+                    }
+                }
+            }
+
+            let w_lo = sig_snap.lo_ppm.min(new_center_ppm - 0.03);
+            let w_hi = sig_snap.hi_ppm.max(new_center_ppm + 0.03);
+            let mut win_ppm = Vec::new();
+            let mut win_obs = Vec::new();
+            let mut win_fit = Vec::new();
+            let mut win_res = Vec::new();
+            let mut win_w = Vec::new();
+            for i in 0..ppm_asc.len() {
+                let p = ppm_asc[i];
+                if p >= w_lo && p <= w_hi {
+                    win_ppm.push(p);
+                    win_obs.push(obs_asc[i]);
+                    win_fit.push(report.fitted_trace[i]);
+                    win_res.push(report.residual_trace[i]);
+                    win_w.push(report.nuisance_mask.weights.get(i).copied().unwrap_or(1.0));
+                }
+            }
+            let cluster_rep = report
+                .cluster_reports
+                .iter()
+                .find(|cr| cr.spin_indices.contains(&t_spins[0]));
+            let (loc_r2, loc_rms) = if win_w.iter().filter(|&&w| w > 0.0).count() >= 3 {
+                masked_stats(&win_obs, &win_fit, &win_w)
+            } else if let Some(cr) = cluster_rep {
+                (cr.local_masked_r_squared, cr.local_rms_residual)
+            } else {
+                (report.global_masked_r_squared, report.masked_rms_residual)
+            };
+            let y_span = {
+                let ymin = win_obs.iter().copied().fold(f64::INFINITY, f64::min);
+                let ymax = win_obs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                (ymax - ymin).max(1e-12)
+            };
+            let local_tr: Vec<QmTransition> = all_transitions
+                .iter()
+                .filter(|t| t.shift_ppm >= w_lo && t.shift_ppm <= w_hi)
+                .cloned()
+                .collect();
+            let n_ls_spins = local_spins.len();
+            let n_ls_coupl = local_couplings.len();
+            let local_sys = QmSpinSystem {
+                spins: local_spins,
+                couplings: local_couplings,
+                field_mhz: obs_mhz,
+            };
+            let local_fit = QmFitResult {
+                fit_model: MultipletFitModel::Qm,
+                fitted_system: local_sys,
+                first_order_couplings: Vec::new(),
+                lineshape: report.lineshape,
+                transitions: local_tr.clone(),
+                fitted_trace: win_fit.clone(),
+                residual_trace: win_res.clone(),
+                rms_residual: loc_rms,
+                normalized_rms: loc_rms / y_span,
+                r_squared: loc_r2,
+                iterations: cluster_rep
+                    .map(|c| c.iterations)
+                    .unwrap_or(report.total_iterations),
+                total_iterations_all_hypotheses: report.total_iterations,
+                converged: report.converged,
+                stop_reason: if report.converged {
+                    QmStopReason::Converged
+                } else {
+                    QmStopReason::MaxIterations
+                },
+                sign_flips_tested: usize::from(cfg.fit.try_sign_flips),
+                param_std_errors: QmParamStdErrors {
+                    shift_ppm_se: vec![f64::NAN; n_ls_spins],
+                    coupling_hz_se: vec![f64::NAN; n_ls_coupl],
+                    fwhm_hz_se: None,
+                    shift_ppm_identifiable: vec![false; n_ls_spins],
+                    coupling_hz_identifiable: vec![false; n_ls_coupl],
+                    fwhm_identifiable: false,
+                },
+                coupling_sign_status: vec![CouplingSignStatus::Undetermined; n_ls_coupl],
+                coupling_sign_delta_chi2: vec![0.0; n_ls_coupl],
+                sign_convention_note: conv_note.clone(),
+            };
+
+            let fitted_couplings: Vec<f64> = grouped_entries.iter().map(|e| e.1).collect();
+            let coupling_mults: Vec<usize> = grouped_entries.iter().map(|e| e.2).collect();
+            let coupling_labels: Vec<String> =
+                grouped_entries.iter().map(|e| e.3.clone()).collect();
+            let coupling_atoms: Vec<Vec<usize>> =
+                grouped_entries.iter().map(|e| e.4.clone()).collect();
+            let rebuilt_couplings: Vec<CouplingConstant> = grouped_entries
+                .iter()
+                .map(|e| CouplingConstant {
+                    j_hz: e.1.abs(),
+                    equivalent_partners: e.2.max(1),
+                    leaning_sin2theta: 0.0,
+                    estimated_delta_nu_over_j: None,
+                    leaning_direction: LeaningDirection::None,
+                })
+                .collect();
+            let rebuilt_class = MultipletClass::from_coupling_multiplicities(&coupling_mults);
+            let updated_mult_label = if rebuilt_class != MultipletClass::Multiplet
+                && !sig_snap.multiplicity.eq_ignore_ascii_case("abx")
+            {
+                rebuilt_class.as_str().to_string()
+            } else {
+                sig_snap.multiplicity.clone()
+            };
+            let line_centers_ppm: Vec<f64> = local_tr.iter().map(|t| t.shift_ppm).collect();
+            let line_amplitudes: Vec<f64> = local_tr.iter().map(|t| t.intensity).collect();
+            let spark = sample_residual_sparkline(&win_res, 40);
+            let n_grp = grouped_entries.len();
+
+            if let Some(target_sig) = self.fitted_signals.get_mut(sig_idx) {
+                target_sig.center_ppm = new_center_ppm;
+                target_sig.multiplicity = updated_mult_label.clone();
+                target_sig.signed_couplings_hz = fitted_couplings.clone();
+                target_sig.coupling_sign_status = vec![CouplingSignStatus::Undetermined; n_grp];
+                target_sig.coupling_se_hz = vec![None; n_grp];
+                target_sig.coupling_labels = coupling_labels;
+                target_sig.coupling_multiplicity_n = coupling_mults;
+                target_sig.coupling_partner_atoms = coupling_atoms;
+                target_sig.shift_se_ppm = None;
+                target_sig.fit_model = MultipletFitModel::Qm;
+                target_sig.last_qm_fit = Some(local_fit);
+                target_sig.sign_convention_note = conv_note.clone();
+                target_sig.fwhm_hz = report.lineshape.fwhm_hz;
+                target_sig.rms_residual = loc_rms;
+                target_sig.r_squared = loc_r2;
+                target_sig.line_centers_ppm = line_centers_ppm;
+                target_sig.line_amplitudes = line_amplitudes;
+                target_sig.qm_refined = true;
+                target_sig.window_ppm = win_ppm;
+                target_sig.window_fitted = win_fit;
+                target_sig.residual_sparkline = spark;
+                target_sig.lo_ppm = target_sig.lo_ppm.min(w_lo);
+                target_sig.hi_ppm = target_sig.hi_ppm.max(w_hi);
+            }
+
+            let matched_mult_idx = sig_snap
+                .multiplet_idx
+                .filter(|&mi| mi < self.detected_multiplets.len())
+                .or_else(|| {
+                    self.detected_multiplets
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| {
+                            (a.center_ppm - new_center_ppm)
+                                .abs()
+                                .total_cmp(&(b.center_ppm - new_center_ppm).abs())
+                        })
+                        .filter(|(_, m)| {
+                            let m_lo = m.range_ppm.0.min(m.range_ppm.1);
+                            let m_hi = m.range_ppm.0.max(m.range_ppm.1);
+                            (m.center_ppm - new_center_ppm).abs() <= 0.08
+                                || (m_hi >= w_lo && m_lo <= w_hi)
+                        })
+                        .map(|(mi, _)| mi)
+                });
+            if let Some(mi) = matched_mult_idx {
+                if let Some(m) = self.detected_multiplets.get_mut(mi) {
+                    let mhz = m.spectrometer_mhz.max(obs_mhz).max(60.0);
+                    m.center_ppm = new_center_ppm;
+                    m.class = rebuilt_class;
+                    m.label = rebuilt_class.as_str().to_string();
+                    m.couplings = rebuilt_couplings.clone();
+                    m.hoye_peeled_j_hz = rebuilt_couplings
+                        .iter()
+                        .flat_map(|c| std::iter::repeat_n(c.j_hz, c.equivalent_partners))
+                        .collect();
+                    m.tree_levels = build_tree_levels(new_center_ppm * mhz, &m.couplings, 0.0);
+                }
+                self.reformat_journal_report();
+            }
+
+            if let (Some(ref mut graph), Some(obs_id)) =
+                (&mut self.evidence_graph, sig_snap.observation_id.clone())
+            {
+                if let Some(obs) = graph.observations.iter_mut().find(|o| o.id == obs_id) {
+                    obs.fit_summary = Some(MultipletFitSummary {
+                        multiplicity: updated_mult_label,
+                        couplings_hz: fitted_couplings,
+                        fwhm_hz: Some(report.lineshape.fwhm_hz),
+                        rms_residual: Some(loc_rms),
+                        r_squared: Some(loc_r2),
+                        integral: Some(sig_snap.integral),
+                    });
+                }
+            }
+            updated_count += 1;
+        }
+
+        self.refresh_residual_audit_from_global(Some(fallback_sigma));
+        self.rebuild_residual_windows();
+        self.refresh_coupling_reciprocity_warnings();
+
+        let msg = format!(
+            "Whole-Mol QM ({n_spins} spins, {n_clusters} clusters): R² {:.4}, RMS {:.4e} ({updated_count} signals)",
+            report.global_masked_r_squared, report.masked_rms_residual
+        );
+        self.status_message = msg.clone();
+        self.export_toast = Some((msg, false, f64::INFINITY));
+        Ok(updated_count)
+    }
+
     fn lookup_pair_j(&self, atoms_a: &[usize], atoms_b: &[usize]) -> Option<f64> {
         if atoms_a.is_empty() || atoms_b.is_empty() {
             return None;
@@ -7568,6 +8438,27 @@ impl Stack1dState {
             None
         };
 
+        self.refresh_residual_audit_from_global(None);
+    }
+
+    fn refresh_residual_audit_from_global(&mut self, fallback_sigma: Option<f64>) {
+        let ref_idx = self.safe_ref_trace_idx();
+        let Some(tr) = self.traces.get(ref_idx) else {
+            return;
+        };
+        if self.fitted_trace_ppm.is_empty()
+            || self.residual_trace_intensities.len() != self.fitted_trace_ppm.len()
+        {
+            return;
+        }
+        let obs: Vec<f64> = if tr.len() == self.fitted_trace_ppm.len() {
+            (0..tr.len()).map(|i| tr.effective_intensity(i)).collect()
+        } else {
+            self.fitted_trace_ppm
+                .iter()
+                .map(|&p| tr.sample_at_ppm(p))
+                .collect()
+        };
         let (nuc_lbl, exp_lbl) = {
             let rn = match self.active_nucleus() {
                 Nucleus1D::H1 => "1H".to_string(),
@@ -7609,7 +8500,13 @@ impl Stack1dState {
             &nuc_lbl,
             5.0,
         );
-        let noise_sigma = audit.noise_sigma.max(1e-12);
+        let noise_sigma = if audit.noise_sigma.is_finite() && audit.noise_sigma > 1e-12 {
+            audit.noise_sigma
+        } else {
+            fallback_sigma
+                .filter(|s| s.is_finite() && *s > 1e-12)
+                .unwrap_or(1e-12)
+        };
         for sig in &mut self.fitted_signals {
             if sig.rms_residual.is_finite() {
                 sig.rms_over_sigma = Some(sig.rms_residual / noise_sigma);
@@ -8127,6 +9024,8 @@ impl Stack1dState {
             &octet.cached_1h,
             &self.fitted_signals,
         );
+        self.active_structure_molecule =
+            (!octet.scene.atoms.is_empty()).then(|| Molecule::from(&octet.scene));
 
         if let Some(ai) = octet.hovered_atom_idx {
             if !self.highlighted_atom_indices.contains(&ai) {
@@ -11497,6 +12396,34 @@ fn render_signals_inspector_tab(
         {
             let _ = state.refine_all_signals_with_qm();
         }
+        let whole_mol_enabled = state.structure_h_topology.is_some() && !state.traces.is_empty();
+        let whole_mol_tip = if whole_mol_enabled {
+            "Fit the entire coupled proton spin network (>10 spins via weak-coupling partitioning, symmetry tying, and solvent nuisance handling)"
+        } else {
+            "Load a 1D trace and sketch a molecular structure to run whole-molecule QM refinement"
+        };
+        if ui
+            .add_enabled(
+                whole_mol_enabled,
+                egui::Button::new(egui::RichText::new("Whole-Mol QM").size(11.5)),
+            )
+            .on_hover_text(whole_mol_tip)
+            .clicked()
+        {
+            let now_s = ui.input(|i| i.time);
+            match state.refine_whole_molecule_with_qm() {
+                Ok(_) => {
+                    if let Some((_, _, ref mut exp_t)) = state.export_toast {
+                        *exp_t = now_s + 8.0;
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("Whole-Mol QM failed: {err}");
+                    state.status_message = msg.clone();
+                    state.export_toast = Some((msg, true, now_s + 8.0));
+                }
+            }
+        }
         if state.selected_signal_idx.is_some()
             && ui
                 .button(egui::RichText::new("Zoom Selected").size(11.5))
@@ -12933,6 +13860,13 @@ fn draw_small_molecule_zone2_inspector(
                                             .collect::<Vec<_>>()
                                     })
                                     .unwrap_or_default();
+                                let endpoints_vec = sig
+                                    .last_qm_fit
+                                    .as_ref()
+                                    .map(|f| f.grouped_coupling_endpoints())
+                                    .unwrap_or_default();
+                                let rec_row =
+                                    reconcile_signal_coupling_signs(&state.fitted_signals, sig_idx);
                                 for (k, &j) in sig.signed_couplings_hz.iter().enumerate() {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -12992,26 +13926,42 @@ fn draw_small_molecule_zone2_inspector(
                                         } else {
                                             let se_opt =
                                                 sig.coupling_se_hz.get(k).copied().flatten();
-                                            let status = sig
+                                            let rec_opt = rec_row
+                                                .get(k)
+                                                .and_then(|x| x.as_ref());
+                                            let ep_opt = endpoints_vec
+                                                .get(k)
+                                                .and_then(|x| x.as_ref());
+                                            let local_status = sig
                                                 .coupling_sign_status
                                                 .get(k)
                                                 .copied()
                                                 .unwrap_or(CouplingSignStatus::Undetermined);
+                                            let (eff_status, eff_j) = if let Some(rec) = rec_opt {
+                                                (rec.status, rec.effective_j_hz)
+                                            } else {
+                                                (local_status, j)
+                                            };
                                             let is_signed = matches!(
-                                                status,
+                                                eff_status,
                                                 CouplingSignStatus::Determined
                                                     | CouplingSignStatus::GaugeRelative
                                             );
+                                            let j_pair_lbl = if let Some((a, b)) = ep_opt {
+                                                format!("{a},{b}")
+                                            } else {
+                                                j_lbl.clone()
+                                            };
                                             let j_txt = if is_signed {
                                                 format!(
-                                                    "J({j_lbl}){mult_hint} = {}",
-                                                    format_value_with_se_hz(j, 2, se_opt, true)
+                                                    "J({j_pair_lbl}){mult_hint} = {}",
+                                                    format_value_with_se_hz(eff_j, 2, se_opt, true)
                                                 )
                                             } else {
                                                 format!(
                                                     "|J| = {}",
                                                     format_value_with_se_hz(
-                                                        j.abs(),
+                                                        eff_j.abs(),
                                                         2,
                                                         se_opt,
                                                         false,
@@ -13051,48 +14001,73 @@ fn draw_small_molecule_zone2_inspector(
                                             };
                                             let status_ref = sig.coupling_sign_status.get(k);
                                             let dc2_opt = dchi2_vec.get(k).copied();
-                                            let (badge_txt, badge_tip) = match (status_ref, dc2_opt) {
-                                                (Some(st_r), Some(dc2)) => {
-                                                    let sl = st_r.short_label();
-                                                    let s_tip = match st_r {
-                                                        CouplingSignStatus::Determined => {
-                                                            "Sign determined directly by second-order asymmetry (Δχ² test)."
-                                                        }
-                                                        CouplingSignStatus::GaugeRelative => {
-                                                            "Sign measured relative to the reference coupling; the global sign is a convention."
-                                                        }
-                                                        CouplingSignStatus::Undetermined => {
-                                                            "Only the magnitude can be measured from this 1D spectrum."
-                                                        }
-                                                    };
-                                                    (
-                                                        Some(format!("[{sl}] Δχ²={}", fmt_dc2(dc2))),
-                                                        format!(
-                                                            "{s_tip}\nΔχ²: change in weighted chi-squared when flipping this coupling's sign."
-                                                        ),
-                                                    )
+                                            let (badge_txt, badge_tip) = if let Some(rec) = rec_opt
+                                            {
+                                                let sl = rec.status.short_label();
+                                                let r_tip = match dc2_opt {
+                                                    Some(dc2) => format!(
+                                                        "Sign reconciled from reciprocal fit of {} (Δχ²={:.2}); local fit Δχ²={:.2} was below threshold.",
+                                                        rec.source_label, rec.source_delta_chi2, dc2
+                                                    ),
+                                                    None => format!(
+                                                        "Sign reconciled from reciprocal fit of {} (Δχ²={:.2}).",
+                                                        rec.source_label, rec.source_delta_chi2
+                                                    ),
+                                                };
+                                                (
+                                                    Some(format!(
+                                                        "[{sl} · {}]",
+                                                        rec.source_label
+                                                    )),
+                                                    r_tip,
+                                                )
+                                            } else {
+                                                match (status_ref, dc2_opt) {
+                                                    (Some(st_r), Some(dc2)) => {
+                                                        let sl = st_r.short_label();
+                                                        let s_tip = match st_r {
+                                                            CouplingSignStatus::Determined => {
+                                                                "Sign determined directly by second-order asymmetry (Δχ² test)."
+                                                            }
+                                                            CouplingSignStatus::GaugeRelative => {
+                                                                "Sign measured relative to the reference coupling; the global sign is a convention."
+                                                            }
+                                                            CouplingSignStatus::Undetermined => {
+                                                                "Only the magnitude can be measured from this 1D spectrum."
+                                                            }
+                                                        };
+                                                        (
+                                                            Some(format!(
+                                                                "[{sl}] Δχ²={}",
+                                                                fmt_dc2(dc2)
+                                                            )),
+                                                            format!(
+                                                                "{s_tip}\nΔχ²: change in weighted chi-squared when flipping this coupling's sign."
+                                                            ),
+                                                        )
+                                                    }
+                                                    (Some(st_r), None) => {
+                                                        let sl = st_r.short_label();
+                                                        let s_tip = match st_r {
+                                                            CouplingSignStatus::Determined => {
+                                                                "Sign determined directly by second-order asymmetry (Δχ² test)."
+                                                            }
+                                                            CouplingSignStatus::GaugeRelative => {
+                                                                "Sign measured relative to the reference coupling; the global sign is a convention."
+                                                            }
+                                                            CouplingSignStatus::Undetermined => {
+                                                                "Only the magnitude can be measured from this 1D spectrum."
+                                                            }
+                                                        };
+                                                        (Some(format!("[{sl}]")), s_tip.to_string())
+                                                    }
+                                                    (None, Some(dc2)) => (
+                                                        Some(format!("Δχ²={}", fmt_dc2(dc2))),
+                                                        "Change in weighted chi-squared when flipping this coupling's sign."
+                                                            .to_string(),
+                                                    ),
+                                                    (None, None) => (None, String::new()),
                                                 }
-                                                (Some(st_r), None) => {
-                                                    let sl = st_r.short_label();
-                                                    let s_tip = match st_r {
-                                                        CouplingSignStatus::Determined => {
-                                                            "Sign determined directly by second-order asymmetry (Δχ² test)."
-                                                        }
-                                                        CouplingSignStatus::GaugeRelative => {
-                                                            "Sign measured relative to the reference coupling; the global sign is a convention."
-                                                        }
-                                                        CouplingSignStatus::Undetermined => {
-                                                            "Only the magnitude can be measured from this 1D spectrum."
-                                                        }
-                                                    };
-                                                    (Some(format!("[{sl}]")), s_tip.to_string())
-                                                }
-                                                (None, Some(dc2)) => (
-                                                    Some(format!("Δχ²={}", fmt_dc2(dc2))),
-                                                    "Change in weighted chi-squared when flipping this coupling's sign."
-                                                        .to_string(),
-                                                ),
-                                                (None, None) => (None, String::new()),
                                             };
                                             if let Some(b_txt) = badge_txt {
                                                 ui.add(
@@ -14616,18 +15591,25 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
             }
         }
     }
-    let pre_peak_layout = compute_1d_peak_flag_layout(
-        ui.painter(),
-        state,
-        plot_rect,
-        (lo, hi),
-        (y_base, y_px_per_unit, top_flag_ceil),
-        &pre_obstacles,
-    );
-    let peak_flag_hits: Vec<(usize, egui::Rect, Option<egui::Rect>)> = pre_peak_layout
-        .iter()
-        .map(|&(p_idx, _, _sx, _apex_y, r, del_r)| (p_idx, r.expand(2.0), del_r))
-        .collect();
+    let peak_flag_key =
+        compute_peak_flag_layout_key(state, plot_rect, lo, hi, y_base, y_px_per_unit);
+    let peak_flag_hits: Vec<(usize, egui::Rect, Option<egui::Rect>)> =
+        if state.last_peak_flag_key == Some(peak_flag_key) {
+            state.last_peak_flag_hits.clone()
+        } else {
+            let pre_peak_layout = compute_1d_peak_flag_layout(
+                ui.painter(),
+                state,
+                plot_rect,
+                (lo, hi),
+                (y_base, y_px_per_unit, top_flag_ceil),
+                &pre_obstacles,
+            );
+            pre_peak_layout
+                .iter()
+                .map(|&(p_idx, _, _sx, _apex_y, r, del_r)| (p_idx, r.expand(4.0), del_r))
+                .collect()
+        };
 
     let (shift_held, alt_held, ctrl_or_cmd_held, space_held, sec_down, mid_down) = ui.input(|i| {
         (
@@ -14726,7 +15708,12 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                     let click_ppm = screen_x_to_ppm(pos.x, lo, hi);
                     let flag_hit = peak_flag_hits
                         .iter()
-                        .find(|(_, hr, _)| hr.contains(pos))
+                        .filter(|(_, hr, _)| hr.contains(pos))
+                        .min_by(|(_, ra, _), (_, rb, _)| {
+                            ra.center()
+                                .distance_sq(pos)
+                                .total_cmp(&rb.center().distance_sq(pos))
+                        })
                         .copied();
                     if state.phase_pivot_pick_armed || state.tool_mode == ToolMode1d::Phase {
                         let piv_ppm =
@@ -14786,10 +15773,17 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         // Drag start inside `plot_rect` (`Shift+drag` ALWAYS = zoom box in every tool mode, `UI-C7`)
         if resp.drag_started() {
             if let Some(pos) = ptr_pos {
-                if plot_rect.contains(pos) && !in_overlay_card {
+                let press_pos = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+                let drag_origin = if plot_rect.contains(press_pos) {
+                    press_pos
+                } else {
+                    pos
+                };
+                if plot_rect.contains(drag_origin) && !in_overlay_card {
                     if shift_held && !mid_down && !sec_down {
-                        state.active_zoom_drag_start_ppm = Some(screen_x_to_ppm(pos.x, lo, hi));
-                        state.active_zoom_drag_start_pos = Some(pos);
+                        state.active_zoom_drag_start_ppm =
+                            Some(screen_x_to_ppm(drag_origin.x, lo, hi));
+                        state.active_zoom_drag_start_pos = Some(drag_origin);
                         state.active_roi_drag_start_ppm = None;
                         state.active_multiplet_drag_start_ppm = None;
                         state.dragging_peak_idx = None;
@@ -14807,7 +15801,12 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                         .then(|| {
                             peak_flag_hits
                                 .iter()
-                                .find(|(_, hr, _)| hr.contains(pos))
+                                .filter(|(_, hr, _)| hr.contains(drag_origin))
+                                .min_by(|(_, ra, _), (_, rb, _)| {
+                                    ra.center()
+                                        .distance_sq(drag_origin)
+                                        .total_cmp(&rb.center().distance_sq(drag_origin))
+                                })
                                 .map(|(pi, _, _)| *pi)
                         })
                         .flatten();
@@ -14815,6 +15814,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                             state.push_undo_snapshot("Move 1D peak");
                             state.dragging_peak_idx = Some(pi);
                             state.selected_peak_idx = Some(pi);
+                            state.zoom_anchor_ppm = None;
                             state.dragging_threshold_bar = false;
                             state.active_roi_drag_start_ppm = None;
                             state.active_zoom_drag_start_ppm = None;
@@ -15576,7 +16576,8 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         (y_base, y_px_per_unit, top_flag_ceil),
         &draw_obstacles,
     );
-    for (p_idx, full_lbl, sx, apex_y, rect, _) in &placed_peaks {
+    state.last_peak_flag_hits.clear();
+    for (p_idx, full_lbl, sx, apex_y, rect, del_r) in &placed_peaks {
         let Some(pk) = state.picked_peaks.get(*p_idx) else {
             continue;
         };
@@ -15606,7 +16607,18 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
             txt_col,
         );
         state.last_label_rects.push(*rect);
+        state
+            .last_peak_flag_hits
+            .push((*p_idx, rect.expand(4.0), *del_r));
     }
+    state.last_peak_flag_key = Some(compute_peak_flag_layout_key(
+        state,
+        plot_rect,
+        lo,
+        hi,
+        y_base,
+        y_px_per_unit,
+    ));
 
     // Collect integral value labels to place in a dedicated band BELOW the baseline via `band_offsets_below` (`UI-B4`)
     let mut pending_integral_labels: Vec<(f32, String, egui::Color32, f32)> = Vec::new();

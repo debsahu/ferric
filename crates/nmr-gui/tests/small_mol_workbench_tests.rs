@@ -2090,3 +2090,384 @@ fn test_r8_b1_refused_sprout_preserves_all_refined_qm_fits() {
     let (_, _, _, unass_cnt) = st.stack.provisional_fit_diagnostics();
     assert_eq!(unass_cnt, 0, "R7-B1: unassigned count must stay 0");
 }
+
+#[test]
+fn test_whole_mol_qm_button_refines_12spin_demo_and_updates_overlays() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.fit_full_ppm_bounds();
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+    stack.bottom_drawer_open = true;
+    stack.selected_inspector_tab = InspectorTab1d::Signals;
+
+    struct WbState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut wb = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1600.0, 900.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState { stack, octet },
+        );
+    wb.run();
+    wb.get_by_label("Whole-Mol QM").click();
+    wb.run();
+
+    let st = &wb.state().stack;
+    assert_eq!(st.fitted_signals.len(), 7);
+    assert!(
+        st.status_message.contains("Whole-Mol QM")
+            && st.status_message.contains("12 spins")
+            && st.status_message.contains("clusters")
+            && st.status_message.contains("R²"),
+        "unexpected Whole-Mol QM status_message: {:?}",
+        st.status_message
+    );
+    assert!(
+        st.export_toast.as_ref().is_some_and(|(m, is_err, _)| {
+            !*is_err && m.contains("Whole-Mol QM") && m.contains("clusters") && m.contains("R²")
+        }),
+        "Whole-Mol QM must surface cluster count & R² in toast: {:?}",
+        st.export_toast
+    );
+    assert!(
+        !st.fitted_trace_intensities.is_empty()
+            && st.residual_trace_intensities.len() == st.fitted_trace_intensities.len()
+            && st.fitted_trace_ppm.len() == st.fitted_trace_intensities.len(),
+        "fitted and residual traces must be populated and aligned"
+    );
+    assert!(
+        st.global_fit_r_squared.is_some_and(|r2| r2 >= 0.90),
+        "expected strong global masked R², got {:?}",
+        st.global_fit_r_squared
+    );
+    assert!(
+        st.global_fit_rms_residual.is_some_and(|r| r.is_finite()),
+        "expected finite global masked RMS, got {:?}",
+        st.global_fit_rms_residual
+    );
+    for sig in &st.fitted_signals {
+        assert!(
+            sig.qm_refined && sig.last_qm_fit.is_some(),
+            "signal {} must be marked QM-refined after Whole-Mol QM",
+            sig.atom_label
+        );
+        assert!(
+            sig.r_squared.is_finite()
+                && sig.rms_residual.is_finite()
+                && sig.rms_over_sigma.is_some(),
+            "signal {} missing fit diagnostics: R2={} RMS={} sigma={:?}",
+            sig.atom_label,
+            sig.r_squared,
+            sig.rms_residual,
+            sig.rms_over_sigma
+        );
+        assert!(
+            (sig.r_squared >= 0.90),
+            "signal {} ({:.3} ppm) local R²={} too low",
+            sig.atom_label,
+            sig.center_ppm,
+            sig.r_squared
+        );
+    }
+    let h6 = st
+        .fitted_signals
+        .iter()
+        .min_by(|a, b| {
+            (a.center_ppm - 7.98)
+                .abs()
+                .total_cmp(&(b.center_ppm - 7.98).abs())
+        })
+        .expect("H-6 signal");
+    assert!(
+        !h6.signed_couplings_hz.is_empty() && (h6.signed_couplings_hz[0].abs() - 7.90).abs() < 0.25,
+        "expected H-6 ortho J ~ 7.90 Hz after Whole-Mol QM, got {:?}",
+        h6.signed_couplings_hz
+    );
+}
+
+#[test]
+fn test_signal_detail_card_reconciles_rel_partner_sign_on_h6() {
+    struct LabeledAromaticBackend;
+    impl OctetBackendAdapter for LabeledAromaticBackend {
+        fn predict_nmr_1h_13c_with_meta(
+            &self,
+            scene: &RenderScene,
+            mhz: f64,
+            solvent: Option<&str>,
+        ) -> Option<(
+            Vec<(SpectrumSignal1D, SignalPredictionMeta)>,
+            Vec<(SpectrumSignal1D, SignalPredictionMeta)>,
+        )> {
+            let (mut h1, c13) =
+                TestOctetAnalytBackend.predict_nmr_1h_13c_with_meta(scene, mhz, solvent)?;
+            let mut aro_indices: Vec<usize> = h1
+                .iter()
+                .enumerate()
+                .filter(|(_, (s, _))| s.ppm >= 6.5 && s.ppm <= 8.5)
+                .map(|(i, _)| i)
+                .collect();
+            aro_indices.sort_by(|&a, &b| h1[b].0.ppm.total_cmp(&h1[a].0.ppm));
+            for (rank, idx) in aro_indices.into_iter().enumerate() {
+                let lbl = match rank {
+                    0 => "H-6",
+                    1 => "H-4",
+                    2 => "H-5",
+                    3 => "H-3",
+                    _ => "H-ar",
+                };
+                h1[idx].0.assignment_label = Some(lbl.to_string());
+            }
+            Some((h1, c13))
+        }
+    }
+
+    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    octet.set_backend_adapter(Box::new(LabeledAromaticBackend));
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.fit_full_ppm_bounds();
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+    let refined_n = stack.refine_all_signals_with_qm();
+    assert_eq!(refined_n, 7);
+
+    let h6_idx = stack
+        .fitted_signals
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (a.center_ppm - 7.98)
+                .abs()
+                .total_cmp(&(b.center_ppm - 7.98).abs())
+        })
+        .map(|(i, _)| i)
+        .expect("H-6 signal");
+    let h6_fit = stack.fitted_signals[h6_idx]
+        .last_qm_fit
+        .as_ref()
+        .expect("H-6 fit");
+    let h6_eps = h6_fit.grouped_coupling_endpoints();
+    let h6_gcs = h6_fit.grouped_couplings();
+    let k_h6_h5 = h6_eps
+        .iter()
+        .position(|ep| {
+            ep.as_ref()
+                .is_some_and(|(a, b)| (a == "H-6" && b == "H-5") || (a == "H-5" && b == "H-6"))
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "H-6/H-5 coupling endpoint not found; atom_label={}, eps={:?}, gcs={:?}",
+                stack.fitted_signals[h6_idx].atom_label, h6_eps, h6_gcs
+            )
+        });
+    assert_eq!(
+        h6_gcs[k_h6_h5].sign_status,
+        nmr_core::qm_multiplet::CouplingSignStatus::Undetermined,
+        "precondition: H-6 local fit should have Undetermined sign on J(H-6,H-5)"
+    );
+
+    stack.selected_signal_idx = Some(h6_idx);
+    let dossier = stack.build_assignment_dossier_input(&octet, Some("Reconcile Check"));
+    let html = nmr_core::dossier_export::render_assignment_dossier_html(&dossier);
+    assert!(
+        html.contains("rel · from H-5"),
+        "precondition: HTML dossier must reconcile J(H-6,H-5) from H-5"
+    );
+
+    struct WbState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut wb = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1600.0, 900.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState { stack, octet },
+        );
+    wb.run();
+
+    let ctx = wb.ctx.clone();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
+    let out = run_ui_clean(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(vp),
+            time: Some(2.0),
+            ..Default::default()
+        },
+        |ui| {
+            let st = wb.state_mut();
+            render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+        },
+    );
+    let audit = audit_text_layout(&out.shapes, vp);
+    assert!(audit.min_font_px >= 11.0, "min font {}", audit.min_font_px);
+    assert!(audit.clipped.is_empty(), "clipped: {:?}", audit.clipped);
+    assert!(
+        audit.overlapping.is_empty(),
+        "overlapping: {:?}",
+        audit.overlapping
+    );
+    let joined: String = audit
+        .texts
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        joined.contains("J(H-6,H-5) = +7.90") && joined.contains("[rel · H-5]"),
+        "Signal detail card must display signed J(H-6,H-5) = +7.90 ... [rel · H-5], got: {joined}"
+    );
+    assert!(
+        !joined.contains("|J| = 7.90") && !joined.contains("[|J| only]"),
+        "H-6 Signal detail card must not fall back to unsigned |J| = 7.90 / [|J| only] after reconciliation: {joined}"
+    );
+}
+
+#[test]
+fn test_peak_label_drag_in_zoom_mode_moves_peak_without_zooming() {
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.view_ppm_min = 2.0;
+    stack.view_ppm_max = 2.7;
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.select_tool_mode(ToolMode1d::Zoom);
+    stack.show_peak_labels = true;
+
+    let init_lo = stack.view_ppm_min;
+    let init_hi = stack.view_ppm_max;
+    let pk_idx = stack
+        .picked_peaks
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (a.ppm - 2.35).abs().total_cmp(&(b.ppm - 2.35).abs()))
+        .map(|(i, _)| i)
+        .expect("Ac-CH3 peak near 2.35 ppm");
+    let init_ppm = stack.picked_peaks[pk_idx].ppm;
+
+    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    octet.show_unified_workbench = true;
+
+    let ctx = egui::Context::default();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
+    // Warm up two frames so `last_peak_flag_hits` matches rendered `last_label_rects`.
+    for i in 0..2 {
+        let _ = run_ui_clean(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(vp),
+                time: Some(1.0 + i as f64 * 0.05),
+                ..Default::default()
+            },
+            |ui| render_small_molecule_3zone_workbench(ui, &mut stack, &mut octet),
+        );
+    }
+
+    let plot_r = stack.last_plot_rect.expect("plot rect");
+    let span = (init_hi - init_lo).abs();
+    let pk_screen_x = plot_r.left() + (((init_hi - init_ppm) / span) as f32) * plot_r.width();
+    let label_rect = stack
+        .last_label_rects
+        .iter()
+        .copied()
+        .filter(|r| r.center().y < plot_r.bottom() - 30.0)
+        .min_by(|a, b| {
+            (a.center().x - pk_screen_x)
+                .abs()
+                .total_cmp(&(b.center().x - pk_screen_x).abs())
+        })
+        .expect("rendered peak label rect");
+    let start_pos = label_rect.center();
+    let end_pos = egui::pos2((start_pos.x + 60.0).min(plot_r.right() - 10.0), start_pos.y);
+
+    for (dt, evs) in [
+        (
+            0.0,
+            vec![
+                egui::Event::PointerMoved(start_pos),
+                egui::Event::PointerButton {
+                    pos: start_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        ),
+        (
+            0.02,
+            vec![egui::Event::PointerMoved(egui::pos2(
+                start_pos.x + 15.0,
+                start_pos.y,
+            ))],
+        ),
+        (0.04, vec![egui::Event::PointerMoved(end_pos)]),
+        (
+            0.06,
+            vec![egui::Event::PointerButton {
+                pos: end_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        ),
+    ] {
+        let _ = run_ui_clean(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(vp),
+                time: Some(2.0 + dt),
+                events: evs,
+                ..Default::default()
+            },
+            |ui| render_small_molecule_3zone_workbench(ui, &mut stack, &mut octet),
+        );
+    }
+
+    assert_eq!(stack.tool_mode, ToolMode1d::Zoom);
+    assert!(
+        (stack.view_ppm_min - init_lo).abs() < 1e-9 && (stack.view_ppm_max - init_hi).abs() < 1e-9,
+        "dragging peak label in Zoom mode must NOT change X-zoom range: ({}, {}) vs ({init_lo}, {init_hi})",
+        stack.view_ppm_min,
+        stack.view_ppm_max
+    );
+    assert!(
+        stack.zoom_anchor_ppm.is_none() && stack.active_zoom_drag_start_ppm.is_none(),
+        "dragging peak label must not leave zoom anchor/drag state active"
+    );
+    let moved_ppm = stack
+        .selected_peak_idx
+        .and_then(|idx| stack.picked_peaks.get(idx))
+        .map(|p| p.ppm)
+        .expect("dragged peak must stay selected");
+    assert!(
+        moved_ppm < init_ppm - 0.02,
+        "dragging peak label right (+60 px on inverted NMR axis) should move peak to lower ppm: init={init_ppm:.4}, moved={moved_ppm:.4}"
+    );
+}
