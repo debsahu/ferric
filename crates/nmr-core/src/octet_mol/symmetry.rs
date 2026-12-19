@@ -814,17 +814,60 @@ fn is_cycle_bond(mol: &Molecule, u: usize, w: usize, skip_bi: usize) -> bool {
     false
 }
 
+/// Return `true` if there is an even-orbit graph automorphism fixing `c` and both of `c`'s
+/// heavy neighbors (corresponding to a mirror plane `sigma_v` containing the `n1-c-n2` plane)
+/// that maps rigid bridgehead `v` to a distinct mirror-image partner `g(v) != v` in another ring.
+fn is_swapped_across_c_plane(
+    mol: &Molecule,
+    heavy_graph: &WeightedSymmetryGraph,
+    m2g: &[Option<usize>],
+    orbs_c: Option<&GraphSymmetryOrbits>,
+    c: usize,
+    v: usize,
+) -> bool {
+    let (Some(gc), Some(gv)) = (m2g[c], m2g[v]) else {
+        return false;
+    };
+    if let Some(oc) = orbs_c {
+        if !oc.node_peers(gv).len().is_multiple_of(2) {
+            return false;
+        }
+    }
+    let heavy_nbs: Vec<usize> = mol
+        .covalent_neighbors(c)
+        .into_iter()
+        .filter_map(|(nb, _)| (mol.atoms[nb].z != 1).then_some(nb))
+        .collect();
+    if heavy_nbs.len() != 2 {
+        return false;
+    }
+    let (Some(gn1), Some(gn2)) = (m2g[heavy_nbs[0]], m2g[heavy_nbs[1]]) else {
+        return false;
+    };
+    let mut pinned = heavy_graph.clone();
+    pinned.node_labels[gc] = hash_mix_u64(pinned.node_labels[gc], 0x9e37_79b9_7f4a_7c15);
+    pinned.node_labels[gn1] = hash_mix_u64(pinned.node_labels[gn1], 0xbf58_476d_1ce4_e5b9);
+    pinned.node_labels[gn2] = hash_mix_u64(pinned.node_labels[gn2], 0x94d0_49bb_1331_11eb);
+    let Ok(orbs_plane) = compute_graph_symmetry_orbits(&pinned) else {
+        return false;
+    };
+    let peers = orbs_plane.node_peers(gv).len();
+    peers >= 2 && peers.is_multiple_of(2)
+}
+
 /// Return `true` if ring atom `v` in `R` is an un-annotated tetrahedral/pyramidal stereogenic ring
 /// site with two non-equivalent exocyclic substituents `(e1 != e2)` (e.g. `CH(Me)` in
 /// methylcyclohexane, `CH(CH2OH)` in 1,3-dioxolane-4-methanol, or ring `S(=O)`/`P(R)`/`[N+](R1)(R2)`)
 /// breaking ring-plane symmetry, while preserving symmetric bridged cage bridgeheads (norbornane C7,
-/// bicyclo[2.2.2]octane, bicyclo[1.1.1]pentane, adamantane).
+/// bicyclo[2.2.2]octane, bicyclo[1.1.1]pentane, adamantane, and bridgehead-substituted symmetric
+/// cages such as 1-methylnorbornane C7, bicyclo[2.2.2]octan-1-ol, and adamantan-1-ol proximal CH2).
 fn ring_atom_has_inequivalent_exocyclic_faces(
     mol: &Molecule,
     heavy_graph: &WeightedSymmetryGraph,
     m2g: &[Option<usize>],
     orbs_c: &GraphSymmetryOrbits,
     ring_atoms: &[usize],
+    c: usize,
     v: usize,
 ) -> bool {
     let a = &mol.atoms[v];
@@ -889,13 +932,15 @@ fn ring_atom_has_inequivalent_exocyclic_faces(
             if o_exo.is_some() && (o_exo == o_r1 || o_exo == o_r2) {
                 return false;
             }
-            // Symmetric distant bridgehead in a bridged cage (e.g. adamantane `C_2`/`C_s` mirror):
-            // `(v, exo)` is itself a cycle bond (no acyclic substituent), `v`'s two ring arms in `R`
-            // share an `orbs_c` orbit, and `v` sits in an even bridgehead orbit swapped across `R`.
+            // Symmetric distant bridgehead in a bridged cage (e.g. adamantane `C_2`/`C_s` mirror,
+            // or adamantan-1-ol C7/C5 swapped across the `sigma_v` plane containing `n1-c-n2`):
+            // `(v, exo)` is itself a cycle bond (no acyclic substituent) and `v` sits in an even
+            // bridgehead orbit swapped across `R`.
             if is_cycle_bond(mol, v, exo, bi_exo)
-                && o_r1.is_some()
-                && o_r1 == o_r2
-                && orbs_c.node_peers(gv).len().is_multiple_of(2)
+                && ((o_r1.is_some()
+                    && o_r1 == o_r2
+                    && orbs_c.node_peers(gv).len().is_multiple_of(2))
+                    || is_swapped_across_c_plane(mol, heavy_graph, m2g, Some(orbs_c), c, v))
             {
                 return false;
             }
@@ -906,10 +951,35 @@ fn ring_atom_has_inequivalent_exocyclic_faces(
         if exo_heavy[0].2 != exo_heavy[1].2 {
             return true;
         }
+        let (e1, bi1, _ord1) = exo_heavy[0];
+        let (e2, bi2, _ord2) = exo_heavy[1];
+        let cyc1 = is_cycle_bond(mol, v, e1, bi1);
+        let cyc2 = is_cycle_bond(mol, v, e2, bi2);
+        if cyc1 != cyc2 {
+            // Bridgehead-substituted cage site (1 cyclic cage bridge + 1 acyclic substituent,
+            // e.g. 1-methylnorbornane C7, 1,4-dimethylnorbornane C7, norbornan-1-ol C7,
+            // bicyclo[2.2.2]octan-1-ol CH2, adamantan-1-ol proximal CH2, adamantane-1,3-diol C6):
+            // the acyclic substituent lies on the cage's radial symmetry direction and does not
+            // break face equivalence when the cyclic bridge shares an `orbs_c` orbit with one of
+            // `v`'s arms in `R`, or when `v` is swapped across the `n1-c-n2` mirror plane.
+            let exo_cyc = if cyc1 { e1 } else { e2 };
+            if let (Some(g_exo), Some(g_r1), Some(g_r2)) =
+                (m2g[exo_cyc], m2g[ring_nbs[0]], m2g[ring_nbs[1]])
+            {
+                let o_exo = orbs_c.node_orbit(g_exo);
+                let o_r1 = orbs_c.node_orbit(g_r1);
+                let o_r2 = orbs_c.node_orbit(g_r2);
+                if (o_exo.is_some() && (o_exo == o_r1 || o_exo == o_r2))
+                    || is_swapped_across_c_plane(mol, heavy_graph, m2g, Some(orbs_c), c, v)
+                {
+                    return false;
+                }
+            }
+        }
         let mut pinned = heavy_graph.clone();
         pinned.node_labels[gv] = hash_mix_u64(pinned.node_labels[gv], 0x3c6e_f372_fe94_f82b);
         if let Ok(p_orb) = compute_graph_symmetry_orbits(&pinned) {
-            if let (Some(g1), Some(g2)) = (m2g[exo_heavy[0].0], m2g[exo_heavy[1].0]) {
+            if let (Some(g1), Some(g2)) = (m2g[e1], m2g[e2]) {
                 return p_orb.node_orbit(g1) != p_orb.node_orbit(g2);
             }
         }
@@ -944,7 +1014,15 @@ fn ring_cis_trans_breaks_ch2_equivalence(
             if v == c {
                 continue;
             }
-            if ring_atom_has_inequivalent_exocyclic_faces(mol, heavy_graph, m2g, &orbs_c, ring, v) {
+            if ring_atom_has_inequivalent_exocyclic_faces(
+                mol,
+                heavy_graph,
+                m2g,
+                &orbs_c,
+                ring,
+                c,
+                v,
+            ) {
                 return true;
             }
         }
@@ -1004,6 +1082,19 @@ fn attach_latent_stereocenter_parities(
         lig_classes.sort_unstable();
         lig_classes.dedup();
         if lig_classes.len() != heavy_nbs.len() {
+            continue;
+        }
+        // Rigid cage bridgeheads (3+ cycle bonds, e.g. C5/C7 in adamantan-1-ol or C1/C3 in
+        // adamantane-1,3-diol) paired across the `sigma_v` plane containing `n1-c-n2` are locked
+        // mirror images `(R, S)`. Assigning arbitrary numbering-dependent `clockwise: true`
+        // parities to both breaks atom-order invariance and falsely splits enantiotopic `CH2`.
+        let cycle_heavy_count = mol_a
+            .covalent_neighbors(u)
+            .into_iter()
+            .filter(|&(nb, bi)| mol_a.atoms[nb].z != 1 && is_cycle_bond(mol_a, u, nb, bi))
+            .count();
+        if cycle_heavy_count >= 3 && is_swapped_across_c_plane(mol_a, &g_a_base, &m2g_a, None, c, u)
+        {
             continue;
         }
 
@@ -2153,5 +2244,425 @@ mod tests {
         }
         assert_eq!(c7_count, 1);
         assert_eq!(ethano_count, 4);
+    }
+
+    #[test]
+    fn test_r7_topicity_edge_cases() {
+        // All cases from R7 topicity edge-case suite: (smiles, CH2 atom indices, expected_equivalent, name)
+        let cases: &[(&str, &[usize], bool, &str)] = &[
+            ("OCC(O)CO", &[1, 4], false, "glycerol CH2 (prochiral C2)"),
+            ("C1CC1C", &[0, 1], false, "methylcyclopropane ring CH2"),
+            ("CC1CCCCC1", &[2, 6], false, "methylcyclohexane C2/C6"),
+            ("CC1CCCCC1", &[3, 5], false, "methylcyclohexane C3/C5"),
+            ("CC1CCCCC1", &[4], false, "methylcyclohexane C4"),
+            (
+                "OC(=O)CC(O)(CC(=O)O)C(=O)O",
+                &[3, 6],
+                false,
+                "citric acid CH2",
+            ),
+            (
+                "OCC1COCO1",
+                &[1],
+                false,
+                "dioxolane-4-methanol exocyclic CH2",
+            ),
+            ("OCC1COCO1", &[3], false, "dioxolane-4-methanol ring C5 CH2"),
+            (
+                "OCC1COCO1",
+                &[5],
+                false,
+                "dioxolane-4-methanol O-CH2-O (C2)",
+            ),
+            (
+                "C[C@@H](O)C[C@@H](O)C",
+                &[3],
+                false,
+                "meso-2,4-pentanediol CH2",
+            ),
+            (
+                "C[C@@H](O)C[C@H](O)C",
+                &[3],
+                true,
+                "(2R,4R)-2,4-pentanediol CH2 (C2 axis)",
+            ),
+            ("CCO", &[1], true, "ethanol"),
+            ("CCOCC", &[1, 3], true, "diethyl ether"),
+            ("CC(C)CC", &[3], true, "isopentane CH2"),
+            ("C1CCCCC1", &[0, 1, 2], true, "cyclohexane"),
+            (
+                "CCC(O)CC",
+                &[1, 4],
+                false,
+                "3-pentanol CH2 (prochiral C3, no stereocentre)",
+            ),
+            (
+                "CCC(C)CC",
+                &[1, 4],
+                false,
+                "3-methylpentane CH2 (prochiral C3)",
+            ),
+            (
+                "CC(OCC)OCC",
+                &[3, 6],
+                false,
+                "acetaldehyde diethyl acetal OCH2 (textbook, no stereocentre)",
+            ),
+            (
+                "CCS(C)=O",
+                &[1],
+                false,
+                "ethyl methyl sulfoxide CH2 (S stereocentre)",
+            ),
+            (
+                "CC1(C)CC1",
+                &[3, 4],
+                true,
+                "1,1-dimethylcyclopropane ring CH2",
+            ),
+            ("OCC1CC1", &[1], true, "cyclopropylmethanol exocyclic CH2"),
+            (
+                "OCC1CC1",
+                &[3, 4],
+                false,
+                "cyclopropylmethanol ring CH2 (cis/trans to CH2OH)",
+            ),
+            ("OC1CCCCC1", &[2, 3, 4], false, "cyclohexanol ring CH2"),
+            (
+                "CC1CCCO1",
+                &[2, 3, 4],
+                false,
+                "2-methyltetrahydrofuran ring CH2",
+            ),
+            ("C1CCOC1", &[0, 1], true, "THF"),
+            ("O=C1CCCC1", &[2, 3], true, "cyclopentanone"),
+            ("C1CC2CCC1C2", &[6], true, "norbornane C7 bridge CH2"),
+            (
+                "C1CC2CCC1C2",
+                &[0, 1, 3, 4],
+                false,
+                "norbornane C2/C3 (exo/endo)",
+            ),
+            ("OCc1ccccc1", &[1], true, "benzyl alcohol"),
+            ("CCC(C)=O", &[1], true, "2-butanone"),
+            ("C1COCCO1", &[0], true, "1,4-dioxane"),
+            (
+                "CC(C)(C)C1CCC(O)CC1",
+                &[5, 6, 9, 10],
+                false,
+                "4-tBu-cyclohexanol C2 (cis/trans OH)",
+            ),
+            (
+                "C[S@@](=O)CC",
+                &[3],
+                false,
+                "(R/S)-ethyl methyl sulfoxide, annotated",
+            ),
+            ("CCS(=O)c1ccccc1", &[1], false, "ethyl phenyl sulfoxide CH2"),
+            (
+                "CCP(C)(=O)c1ccccc1",
+                &[1],
+                false,
+                "ethyl(methyl)phenylphosphine oxide CH2 (P stereocentre)",
+            ),
+            (
+                "CC[N+](C)(Cc1ccccc1)c1ccccc1",
+                &[1, 4],
+                false,
+                "chiral quaternary ammonium CH2",
+            ),
+            (
+                "CCS(=O)CC",
+                &[1, 4],
+                false,
+                "diethyl sulfoxide CH2 (prochiral S: diastereotopic)",
+            ),
+            (
+                "C1CC2CCC1CC2",
+                &[0, 1, 3, 4, 6, 7],
+                true,
+                "bicyclo[2.2.2]octane CH2",
+            ),
+            (
+                "C1C2CC3CC1CC(C2)C3",
+                &[0, 2, 4, 6, 8, 9],
+                true,
+                "adamantane CH2",
+            ),
+            ("C1C2CC1C2", &[0, 2, 4], true, "bicyclo[1.1.1]pentane CH2"),
+            (
+                "C1CC2CC1C2",
+                &[5],
+                false,
+                "bicyclo[2.1.1]hexane one-C bridge (syn/anti to C2 vs C3 bridge differ)",
+            ),
+            (
+                "O=C1CC2CCC1C2",
+                &[7],
+                false,
+                "norcamphor C7 (bridges now differ)",
+            ),
+            (
+                "C[C@H]1C[C@@H]1C",
+                &[2],
+                true,
+                "trans-1,2-dimethylcyclopropane (C2 axis)",
+            ),
+            (
+                "C[C@H]1C[C@H]1C",
+                &[2],
+                false,
+                "cis-1,2-dimethylcyclopropane",
+            ),
+            (
+                "CC1CC1C",
+                &[2],
+                false,
+                "1,2-dimethylcyclopropane, no stereo (cis/trans unknown)",
+            ),
+            (
+                "CCP(CC)c1ccccc1",
+                &[1, 3],
+                false,
+                "diethylphenylphosphine CH2 (prochiral pyramidal P)",
+            ),
+            (
+                "CCP(C)c1ccccc1",
+                &[1],
+                false,
+                "ethylmethylphenylphosphine CH2 (P stereocentre)",
+            ),
+            ("CCP(CC)CC", &[1, 3, 5], true, "triethylphosphine (achiral)"),
+            (
+                "CCP(=O)(CC)CC",
+                &[1, 4, 6],
+                true,
+                "triethylphosphine oxide (achiral)",
+            ),
+            ("CCNCC", &[1, 3], true, "diethylamine (N inverts)"),
+            (
+                "CCN(C)c1ccccc1",
+                &[1],
+                true,
+                "N-ethyl-N-methylaniline (amine N inverts)",
+            ),
+            ("CCN(CC)CC", &[1, 3, 5], true, "triethylamine"),
+            (
+                "CC[S+](C)c1ccccc1",
+                &[1],
+                false,
+                "ethylmethylphenylsulfonium CH2",
+            ),
+            (
+                "CS(=O)OCC",
+                &[4],
+                false,
+                "ethyl methanesulfinate OCH2 (S stereocentre)",
+            ),
+            ("CCS(=O)(=O)CC", &[1, 5], true, "diethyl sulfone"),
+            ("O=S1(=O)CCCC1", &[3, 4], true, "sulfolane"),
+            ("O=S1CCCC1", &[2, 3], false, "thiolane 1-oxide ring CH2"),
+            (
+                "O=S1CCCCC1",
+                &[2, 3, 4],
+                false,
+                "thiane 1-oxide ring CH2 incl. C4",
+            ),
+            (
+                "CC[N+](C)(C)c1ccccc1",
+                &[1],
+                true,
+                "achiral quaternary ammonium",
+            ),
+            ("CC[N+](CC)(CC)CC", &[1], true, "tetraethylammonium"),
+            (
+                "CC(O)C(=O)OCC",
+                &[6],
+                false,
+                "ethyl lactate OCH2 (remote stereocentre)",
+            ),
+            ("CCOC(C)=O", &[1], true, "ethyl acetate"),
+            ("CCOC(=O)CC(=O)OCC", &[1, 5, 9], true, "diethyl malonate"),
+            ("C1CCC12CCC2", &[0, 1, 2], true, "spiro[3.3]heptane"),
+            ("C1CC2CCCC(C1)C2", &[8], true, "bicyclo[3.3.1]nonane C9"),
+            (
+                "C1CC2CCCC(C1)C2",
+                &[0, 1, 3, 4, 5, 7],
+                false,
+                "bicyclo[3.3.1]nonane 3-C bridge CH2",
+            ),
+            (
+                "C[C@H]1CCC[C@@H](C)C1",
+                &[2, 7],
+                false,
+                "cis-1,3-dimethylcyclohexane C2 (meso)",
+            ),
+            (
+                "CC12CCC(CC1)C2",
+                &[2, 3, 5, 6],
+                false,
+                "1-methylnorbornane ethano CH2 (exo/endo)",
+            ),
+            ("CC12CCC(CC1)C2", &[7], true, "1-methylnorbornane C7"),
+            ("CC1CC2CCC1C2", &[7], false, "2-methylnorbornane C7"),
+            (
+                "CC12CCC(C)(CC1)C2",
+                &[8],
+                true,
+                "1,4-dimethylnorbornane C7 (C2v)",
+            ),
+            ("OC12CCC(CC1)C2", &[7], true, "norbornan-1-ol C7 (Cs)"),
+            (
+                "OC12CCC(CC2)CC1",
+                &[2, 3, 5, 6, 7, 8],
+                true,
+                "bicyclo[2.2.2]octan-1-ol CH2 (C3v)",
+            ),
+            (
+                "OC12CC3CC(CC(C3)C1)C2",
+                &[2, 9, 10],
+                true,
+                "adamantan-1-ol proximal CH2 (on sigma_v C-C-C plane)",
+            ),
+            (
+                "OC12CC3CC(CC(C3)C1)C2",
+                &[4, 6, 8],
+                false,
+                "adamantan-1-ol distal CH2 (AB in lit.)",
+            ),
+            ("CC1(C)C2CCC1(C)C(=O)C2", &[4, 5, 10], false, "camphor CH2"),
+        ];
+
+        let mut misses = Vec::new();
+        for &(smi, ats, exp, name) in cases {
+            let mol = parse_smiles(smi).unwrap_or_else(|e| panic!("parse {name} ({smi}): {e:?}"));
+            let sym = build_symmetry_constraint_map(&mol)
+                .unwrap_or_else(|e| panic!("sym {name} ({smi}): {e:?}"));
+            for &at in ats {
+                let got = sym.has_equivalent_geminal_protons(at);
+                if got != exp {
+                    misses.push(format!(
+                        "{name} ({smi}) atom {at} (H={}): got={got}, expected={exp}",
+                        mol.total_hydrogens(at)
+                    ));
+                }
+            }
+        }
+        assert!(
+            misses.is_empty(),
+            "expected 0 misses across {} entries, got {}:\n{}",
+            cases.len(),
+            misses.len(),
+            misses.join("\n")
+        );
+    }
+
+    #[test]
+    fn test_w1br_extra_cage_invariance_and_stereocontrols() {
+        // 1. Atom-ordering permutation invariance on adamantan-1-ol (proximal true, distal false).
+        let base = parse_smiles("OC12CC3CC(CC(C3)C1)C2").expect("adamantan-1-ol");
+        let n = base.atoms.len();
+        let perm_rev: Vec<usize> = (0..n).rev().collect();
+        let mut perm_swap_dist = (0..n).collect::<Vec<_>>();
+        perm_swap_dist.swap(8, 9); // odd relative swap of distal vs proximal indices
+        for perm in [perm_rev, perm_swap_dist] {
+            let mut reindexed = Molecule::new();
+            let mut new_atoms = vec![crate::octet_mol::Atom::new("C"); n];
+            for (old_i, atom) in base.atoms.iter().enumerate() {
+                new_atoms[perm[old_i]] = atom.clone();
+            }
+            for a in new_atoms {
+                reindexed.add_atom(a);
+            }
+            for b in &base.bonds {
+                reindexed.add_bond(perm[b.a], perm[b.b], b.kind);
+            }
+            let sym = build_symmetry_constraint_map(&reindexed).expect("permuted adamantan-1-ol");
+            for &old_p in &[2usize, 9, 10] {
+                assert!(
+                    sym.has_equivalent_geminal_protons(perm[old_p]),
+                    "permuted adamantan-1-ol proximal CH2 {old_p} must remain equivalent"
+                );
+            }
+            for &old_d in &[4usize, 6, 8] {
+                assert!(
+                    !sym.has_equivalent_geminal_protons(perm[old_d]),
+                    "permuted adamantan-1-ol distal CH2 {old_d} must remain diastereotopic"
+                );
+            }
+        }
+
+        // 2. Asymmetric substituted cages must remain diastereotopic on C7.
+        for smi in ["CC12CCC(C(=O)C1)C2", "C[C@H](Cl)C12CCC(CC1)C2"] {
+            let mol = parse_smiles(smi).expect(smi);
+            let sym = build_symmetry_constraint_map(&mol).expect(smi);
+            let c7 = (0..mol.atoms.len())
+                .find(|&c| {
+                    mol.atoms[c].z == 6
+                        && mol.total_hydrogens(c) == 2
+                        && mol
+                            .covalent_neighbors(c)
+                            .iter()
+                            .filter(|&&(nb, _)| {
+                                mol.atoms[nb].z == 6
+                                    && mol
+                                        .covalent_neighbors(nb)
+                                        .iter()
+                                        .filter(|&&(x, _)| mol.atoms[x].z != 1)
+                                        .count()
+                                        >= 3
+                            })
+                            .count()
+                            == 2
+                })
+                .expect("C7 bridge CH2");
+            assert!(
+                !sym.has_equivalent_geminal_protons(c7),
+                "{smi} C7 (atom {c7}) must be diastereotopic"
+            );
+        }
+
+        // 3. Adamantane-1,3-diol: C2 (between two C-OH) and C6 (between two C-H) are equivalent;
+        //    the 4 cross-bridges (between C-OH and C-H) are diastereotopic.
+        let adiol = parse_smiles("OC12CC3(O)CC(CC(C3)C1)C2").expect("adamantane-1,3-diol");
+        let sym_adiol = build_symmetry_constraint_map(&adiol).expect("adiol sym");
+        let mut c_oo = 0usize;
+        let mut c_hh = 0usize;
+        let mut c_oh = 0usize;
+        for c in 0..adiol.atoms.len() {
+            if adiol.atoms[c].z != 6 || adiol.total_hydrogens(c) != 2 {
+                continue;
+            }
+            let oh_nbs = adiol
+                .covalent_neighbors(c)
+                .into_iter()
+                .filter(|&(nb, _)| {
+                    adiol
+                        .covalent_neighbors(nb)
+                        .iter()
+                        .any(|&(x, _)| adiol.atoms[x].z == 8)
+                })
+                .count();
+            let got = sym_adiol.has_equivalent_geminal_protons(c);
+            match oh_nbs {
+                2 => {
+                    c_oo += 1;
+                    assert!(got, "adamantane-1,3-diol C2 atom {c} must be equivalent");
+                }
+                0 => {
+                    c_hh += 1;
+                    assert!(got, "adamantane-1,3-diol C6 atom {c} must be equivalent");
+                }
+                1 => {
+                    c_oh += 1;
+                    assert!(
+                        !got,
+                        "adamantane-1,3-diol cross CH2 atom {c} must be diastereotopic"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!((c_oo, c_hh, c_oh), (1, 1, 4));
     }
 }

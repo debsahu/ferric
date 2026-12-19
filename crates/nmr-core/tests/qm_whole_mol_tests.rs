@@ -1368,6 +1368,57 @@ fn test_diastereotopic_ch2_orbit_splitting_and_abx_fit() {
         assert!(saw_ch2, "{smiles} should have >=1 CH2");
     }
 
+    // 3b. Bridgehead-substituted symmetric cages (W1b-r): preserve enantiotopic/homotopic CH2s
+    //     on bridgehead symmetry planes while keeping distal / ethano / ring-substituted CH2s split.
+    for &(smiles, equiv_atoms, split_atoms) in &[
+        ("CC12CCC(CC1)C2", &[7usize][..], &[2usize, 3, 5, 6][..]), // 1-methylnorbornane
+        ("CC12CCC(C)(CC1)C2", &[8], &[2, 3, 6, 7]),                // 1,4-dimethylnorbornane
+        ("OC12CCC(CC1)C2", &[7], &[2, 3, 5, 6]),                   // norbornan-1-ol
+        ("OC12CCC(CC2)CC1", &[2, 3, 5, 6, 7, 8], &[]),             // bicyclo[2.2.2]octan-1-ol
+        ("OC12CC3CC(CC(C3)C1)C2", &[2, 9, 10], &[4, 6, 8]),        // adamantan-1-ol
+        ("CC1CC2CCC1C2", &[], &[7]),                               // 2-methylnorbornane C7
+        ("CC1(C)C2CCC1(C)C(=O)C2", &[], &[4, 5, 10]),              // camphor
+    ] {
+        let m = parse_smiles(smiles).expect(smiles);
+        let sh = build_symmetry_constraint_map(&m).expect(smiles);
+        let ma = expand_mol_explicit_hs(&m);
+        let sa = build_all_atom_symmetry_constraint_map(&ma).expect(smiles);
+        for &c in equiv_atoms {
+            assert!(
+                sh.has_equivalent_geminal_protons(c),
+                "{smiles} atom {c} must be equivalent"
+            );
+            let hs: Vec<usize> = ma
+                .covalent_neighbors(c)
+                .into_iter()
+                .filter_map(|(nb, _)| (ma.atoms[nb].z == 1).then_some(nb))
+                .collect();
+            assert_eq!(hs.len(), 2);
+            assert_eq!(
+                sa.shift_group_for_atom(hs[0]),
+                sa.shift_group_for_atom(hs[1]),
+                "{smiles} atom {c} all-atom CH2 must stay tied"
+            );
+        }
+        for &c in split_atoms {
+            assert!(
+                !sh.has_equivalent_geminal_protons(c),
+                "{smiles} atom {c} must be diastereotopic"
+            );
+            let hs: Vec<usize> = ma
+                .covalent_neighbors(c)
+                .into_iter()
+                .filter_map(|(nb, _)| (ma.atoms[nb].z == 1).then_some(nb))
+                .collect();
+            assert_eq!(hs.len(), 2);
+            assert_ne!(
+                sa.shift_group_for_atom(hs[0]),
+                sa.shift_group_for_atom(hs[1]),
+                "{smiles} atom {c} all-atom CH2 must be split"
+            );
+        }
+    }
+
     // 4. Synthetic chiral ABX fitted WITH (L)-Phe heavy-atom SymmetryConstraintMap recovers
     //    distinct delta_A != delta_B and J_AX != J_BX within 0.05 Hz!
     let field = 500.0;
