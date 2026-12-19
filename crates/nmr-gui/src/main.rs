@@ -56,9 +56,10 @@ use nmr_core::evo_graph::{assign_evo_graph_from_peaks, EvoGraphConfig};
 use nmr_core::fid::read_bruker_fid_2d_from_bytes;
 use nmr_core::fid::read_bruker_fid_3d_from_bytes;
 use nmr_core::fig_pdf::{
-    default_publication_palette, render_multi_page_pdf, ContourViewBox, IsothermCurveSeries,
-    OverlayLayerPdf, OverlayPdfSpec, PdfFigurePage, PeakAnnotation2D, ResidueBarDatum,
-    SummaryFigurePdfSpec, ThresholdLineSpec, ZoomConditionLayer, ZoomGridPdfSpec, ZoomPanelSpec,
+    default_publication_palette, extract_contour_polylines, render_multi_page_pdf, ContourLevelSet,
+    ContourViewBox, IsothermCurveSeries, OverlayLayerPdf, OverlayPdfSpec, PdfFigurePage,
+    PeakAnnotation2D, ResidueBarDatum, SummaryFigurePdfSpec, ThresholdLineSpec, ZoomConditionLayer,
+    ZoomGridPdfSpec, ZoomPanelSpec,
 };
 use nmr_core::idp_propensity::{PropensityConfig, PropensityReport};
 use nmr_core::idp_solver::{
@@ -1996,6 +1997,7 @@ struct NmrWorkbenchApp {
     wgpu_render_state: Option<egui_wgpu::RenderState>,
     supports_gpu_contours: bool,
     supports_gpu_mol3d: bool,
+    cpu_contour_cache: CpuContourCache,
     suppress_hsqc_pan_until_release: bool,
     suppress_octet_pan_until_release: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -2033,6 +2035,362 @@ const fn gpu_compat_mode_name() -> &'static str {
         "WebGL2"
     } else {
         "GL"
+    }
+}
+
+const MAX_CPU_CONTOUR_CELLS: usize = 256;
+const MAX_CPU_CONTOUR_CACHE_ENTRIES: usize = 16;
+
+#[inline]
+fn f32_cache_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else if v.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[inline]
+fn rgba_f32_to_color32(rgba: [f32; 4], alpha_scale: f32) -> egui::Color32 {
+    let r = (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let a = ((rgba[3] * alpha_scale).clamp(0.0, 1.0) * 255.0).round() as u8;
+    egui::Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CpuContourLayerKey {
+    layer_id: u64,
+    spec_gen: u64,
+    data_ptr: usize,
+    spec_len: usize,
+    dims: [u32; 2],
+    view_bits: [u32; 4],
+    axis_bits: [u32; 4],
+    nudge_bits: [u32; 2],
+    base_bits: u32,
+    factor_bits: u32,
+    num_levels: u32,
+    show_negative: bool,
+}
+
+impl CpuContourLayerKey {
+    fn from_layer(view_ppm: [f32; 4], layer: &OverlayLayerSpec) -> Self {
+        Self {
+            layer_id: layer.layer_id,
+            spec_gen: layer.spec_gen,
+            data_ptr: Arc::as_ptr(&layer.spec_data) as usize,
+            spec_len: layer.spec_data.len(),
+            dims: layer.dims,
+            view_bits: view_ppm.map(f32_cache_bits),
+            axis_bits: layer.axis_ppm.map(f32_cache_bits),
+            nudge_bits: layer.ppm_nudge.map(f32_cache_bits),
+            base_bits: f32_cache_bits(layer.base_level),
+            factor_bits: f32_cache_bits(layer.level_factor),
+            num_levels: layer.num_levels,
+            show_negative: layer.show_negative,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CpuContourTier {
+    alpha_scale: f32,
+    stroke_width: f32,
+    polylines: Vec<Vec<[f64; 2]>>,
+}
+
+#[derive(Clone, Debug)]
+struct CpuContourLayerEntry {
+    pos_tiers: Vec<CpuContourTier>,
+    neg_tiers: Vec<CpuContourTier>,
+    last_used_tick: u64,
+}
+
+#[derive(Default)]
+struct CpuContourCache {
+    entries: BTreeMap<CpuContourLayerKey, CpuContourLayerEntry>,
+    tick: u64,
+    extractions: u64,
+    cache_hits: u64,
+}
+
+fn compute_cpu_contour_axis_stride(
+    lo: usize,
+    hi: usize,
+    n: usize,
+    max_cells: usize,
+) -> (usize, usize, usize) {
+    let span = hi - lo;
+    let mut stride = span.div_ceil(max_cells).max(1);
+    loop {
+        let start = (lo / stride) * stride;
+        let needed_cells = (hi - start).div_ceil(stride);
+        if needed_cells <= max_cells {
+            let max_cells_in_bounds = (n - 1 - start) / stride;
+            let cells = needed_cells.min(max_cells_in_bounds);
+            return (start, stride, cells + 1);
+        }
+        stride += 1;
+    }
+}
+
+/// Extract a grid-aligned, strided `Spectrum2D` covering the visible `view_ppm` window with at
+/// most `MAX_CPU_CONTOUR_CELLS` (`256`) cells per axis so CPU marching-squares pan/zoom stays
+/// fast even on `1024x1024+` spectra.
+fn build_strided_visible_slice(layer: &OverlayLayerSpec, view_ppm: [f32; 4]) -> Option<Spectrum2D> {
+    let nx = layer.dims[0] as usize;
+    let ny = layer.dims[1] as usize;
+    let total = nx.checked_mul(ny)?;
+    if nx < 2 || ny < 2 || layer.spec_data.len() < total {
+        return None;
+    }
+
+    let first_x = layer.axis_ppm[0] as f64;
+    let step_x = layer.axis_ppm[1] as f64;
+    let first_y = layer.axis_ppm[2] as f64;
+    let step_y = layer.axis_ppm[3] as f64;
+    let nudge_x = layer.ppm_nudge[0] as f64;
+    let nudge_y = layer.ppm_nudge[1] as f64;
+    if !first_x.is_finite()
+        || !step_x.is_finite()
+        || !first_y.is_finite()
+        || !step_y.is_finite()
+        || !nudge_x.is_finite()
+        || !nudge_y.is_finite()
+        || !view_ppm.iter().all(|v| v.is_finite())
+        || step_x.abs() < 1e-15
+        || step_y.abs() < 1e-15
+    {
+        return None;
+    }
+
+    let view = ContourViewBox::new(
+        view_ppm[0] as f64,
+        view_ppm[1] as f64,
+        view_ppm[2] as f64,
+        view_ppm[3] as f64,
+    );
+    let raw_x_min = view.x_min() - nudge_x;
+    let raw_x_max = view.x_max() - nudge_x;
+    let raw_y_min = view.y_min() - nudge_y;
+    let raw_y_max = view.y_max() - nudge_y;
+
+    let fx0 = (raw_x_min - first_x) / step_x;
+    let fx1 = (raw_x_max - first_x) / step_x;
+    let fy0 = (raw_y_min - first_y) / step_y;
+    let fy1 = (raw_y_max - first_y) / step_y;
+
+    let fx_lo = fx0.min(fx1);
+    let fx_hi = fx0.max(fx1);
+    let fy_lo = fy0.min(fy1);
+    let fy_hi = fy0.max(fy1);
+
+    let max_ix = (nx - 1) as f64;
+    let max_iy = (ny - 1) as f64;
+    if fx_hi < 0.0 || fx_lo > max_ix || fy_hi < 0.0 || fy_lo > max_iy {
+        return None;
+    }
+
+    let ix_lo = (fx_lo.floor().clamp(0.0, max_ix) as usize).saturating_sub(1);
+    let ix_hi = (fx_hi.ceil().clamp(0.0, max_ix) as usize)
+        .saturating_add(1)
+        .min(nx - 1);
+    let iy_lo = (fy_lo.floor().clamp(0.0, max_iy) as usize).saturating_sub(1);
+    let iy_hi = (fy_hi.ceil().clamp(0.0, max_iy) as usize)
+        .saturating_add(1)
+        .min(ny - 1);
+    if ix_hi <= ix_lo || iy_hi <= iy_lo {
+        return None;
+    }
+
+    let (start_x, stride_x, out_nx) =
+        compute_cpu_contour_axis_stride(ix_lo, ix_hi, nx, MAX_CPU_CONTOUR_CELLS);
+    let (start_y, stride_y, out_ny) =
+        compute_cpu_contour_axis_stride(iy_lo, iy_hi, ny, MAX_CPU_CONTOUR_CELLS);
+    if out_nx < 2 || out_ny < 2 {
+        return None;
+    }
+
+    let mut data = Vec::with_capacity(out_nx * out_ny);
+    for oy in 0..out_ny {
+        let sy = start_y + oy * stride_y;
+        let row_off = sy * nx;
+        for ox in 0..out_nx {
+            let sx = start_x + ox * stride_x;
+            data.push(layer.spec_data[row_off + sx]);
+        }
+    }
+
+    Some(Spectrum2D {
+        name: String::new(),
+        axis_x: nmr_core::spectrum::AxisPpm {
+            label: String::new(),
+            size: out_nx,
+            first_ppm: first_x + (start_x as f64) * step_x,
+            step_ppm: step_x * (stride_x as f64),
+            obs_mhz: 0.0,
+        },
+        axis_y: nmr_core::spectrum::AxisPpm {
+            label: String::new(),
+            size: out_ny,
+            first_ppm: first_y + (start_y as f64) * step_y,
+            step_ppm: step_y * (stride_y as f64),
+            obs_mhz: 0.0,
+        },
+        data,
+    })
+}
+
+impl CpuContourCache {
+    fn get_or_extract(
+        &mut self,
+        view_ppm: [f32; 4],
+        layer: &OverlayLayerSpec,
+    ) -> &CpuContourLayerEntry {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let key = CpuContourLayerKey::from_layer(view_ppm, layer);
+        if self.entries.contains_key(&key) {
+            self.cache_hits = self.cache_hits.wrapping_add(1);
+            let entry = self.entries.get_mut(&key).expect("checked contains_key");
+            entry.last_used_tick = tick;
+            return entry;
+        }
+
+        self.extractions = self.extractions.wrapping_add(1);
+        let mut pos_tiers = Vec::new();
+        let mut neg_tiers = Vec::new();
+
+        if layer.base_level.is_finite() && layer.base_level > 0.0 && layer.num_levels > 0 {
+            if let Some(slice) = build_strided_visible_slice(layer, view_ppm) {
+                let view = ContourViewBox::new(
+                    view_ppm[0] as f64,
+                    view_ppm[1] as f64,
+                    view_ppm[2] as f64,
+                    view_ppm[3] as f64,
+                );
+                let nudge = [layer.ppm_nudge[0] as f64, layer.ppm_nudge[1] as f64];
+                let levels = ContourLevelSet::geometric(
+                    layer.base_level as f64,
+                    layer.level_factor as f64,
+                    (layer.num_levels as usize).min(32),
+                    layer.show_negative,
+                );
+
+                let n_pos = levels.positive_levels.len();
+                pos_tiers.reserve(n_pos);
+                for (i, &lvl) in levels.positive_levels.iter().enumerate() {
+                    let polylines = extract_contour_polylines(&slice, view, lvl, nudge);
+                    if !polylines.is_empty() {
+                        let t = if n_pos > 1 {
+                            (i as f32) / ((n_pos - 1) as f32)
+                        } else {
+                            1.0
+                        };
+                        let alpha_scale = 0.68 + 0.32 * t;
+                        let stroke_width = if n_pos > 1 { 0.9 + 0.35 * t } else { 1.1 };
+                        pos_tiers.push(CpuContourTier {
+                            alpha_scale,
+                            stroke_width,
+                            polylines,
+                        });
+                    }
+                }
+
+                let n_neg = levels.negative_levels.len();
+                neg_tiers.reserve(n_neg);
+                for (i, &lvl) in levels.negative_levels.iter().enumerate() {
+                    let polylines = extract_contour_polylines(&slice, view, lvl, nudge);
+                    if !polylines.is_empty() {
+                        let t = if n_neg > 1 {
+                            (i as f32) / ((n_neg - 1) as f32)
+                        } else {
+                            1.0
+                        };
+                        let alpha_scale = 0.68 + 0.32 * t;
+                        let stroke_width = if n_neg > 1 { 0.9 + 0.35 * t } else { 1.1 };
+                        neg_tiers.push(CpuContourTier {
+                            alpha_scale,
+                            stroke_width,
+                            polylines,
+                        });
+                    }
+                }
+            }
+        }
+
+        if self.entries.len() >= MAX_CPU_CONTOUR_CACHE_ENTRIES {
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used_tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict_key);
+            }
+        }
+
+        self.entries.insert(
+            key.clone(),
+            CpuContourLayerEntry {
+                pos_tiers,
+                neg_tiers,
+                last_used_tick: tick,
+            },
+        );
+        self.entries.get(&key).expect("just inserted")
+    }
+
+    fn draw_layer(
+        &mut self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        view_ppm: [f32; 4],
+        layer: &OverlayLayerSpec,
+    ) {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let pos_rgba = layer.pos_rgba;
+        let neg_rgba = layer.neg_rgba;
+        let entry = self.get_or_extract(view_ppm, layer);
+
+        for tier in &entry.pos_tiers {
+            let stroke = egui::Stroke::new(
+                tier.stroke_width,
+                rgba_f32_to_color32(pos_rgba, tier.alpha_scale),
+            );
+            for poly in &tier.polylines {
+                if poly.len() < 2 {
+                    continue;
+                }
+                let pts: Vec<egui::Pos2> = poly
+                    .iter()
+                    .map(|p| SyncCrosshair::ppm_to_screen_2d(view_ppm, rect, p[0], p[1]))
+                    .collect();
+                painter.add(egui::Shape::line(pts, stroke));
+            }
+        }
+        for tier in &entry.neg_tiers {
+            let stroke = egui::Stroke::new(
+                tier.stroke_width,
+                rgba_f32_to_color32(neg_rgba, tier.alpha_scale),
+            );
+            for poly in &tier.polylines {
+                if poly.len() < 2 {
+                    continue;
+                }
+                let pts: Vec<egui::Pos2> = poly
+                    .iter()
+                    .map(|p| SyncCrosshair::ppm_to_screen_2d(view_ppm, rect, p[0], p[1]))
+                    .collect();
+                painter.add(egui::Shape::line(pts, stroke));
+            }
+        }
     }
 }
 
@@ -3395,6 +3753,7 @@ impl Default for NmrWorkbenchApp {
             wgpu_render_state: None,
             supports_gpu_contours: true,
             supports_gpu_mol3d: true,
+            cpu_contour_cache: CpuContourCache::default(),
             suppress_hsqc_pan_until_release: false,
             suppress_octet_pan_until_release: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -14439,10 +14798,19 @@ impl NmrWorkbenchApp {
                 painter.add(cb);
             }
         } else {
+            for layer in &base_gpu_layers {
+                self.cpu_contour_cache
+                    .draw_layer(&painter, rect, view_ppm, layer);
+            }
+            for (eff_v, layer) in &custom_view_layers {
+                self.cpu_contour_cache
+                    .draw_layer(&painter, rect, *eff_v, layer);
+            }
+
             let notice = if cfg!(target_arch = "wasm32") {
-                "WebGL2 mode: 2D GPU contours require WebGPU (1D projections, peaks & tables active)"
+                "WebGL2 mode: CPU 2D contours active (3D ribbon requires WebGPU)"
             } else {
-                "GL compatibility mode: 2D GPU contours require storage buffers (1D projections, peaks & tables active)"
+                "GL compatibility mode: CPU 2D contours active (3D ribbon requires storage buffers)"
             };
             let font_id = egui::FontId::proportional(11.5);
             let galley = painter.layout_no_wrap(
@@ -32028,7 +32396,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                 app,
             );
 
-        // 1. Process (2D canvas without WebGPU contour shader) renders safely with compat badge
+        // 1. Process (2D canvas with cached CPU marching-squares contours) renders safely with compat badge
         harness
             .state_mut()
             .set_workbench_mode(WorkbenchMode::Process);
@@ -32039,6 +32407,197 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                 .query_by_label(gpu_compat_mode_short_label())
                 .is_some(),
             "status bar must advertise GPU compatibility mode"
+        );
+        let expected_notice = if cfg!(target_arch = "wasm32") {
+            "WebGL2 mode: CPU 2D contours active (3D ribbon requires WebGPU)"
+        } else {
+            "GL compatibility mode: CPU 2D contours active (3D ribbon requires storage buffers)"
+        };
+
+        let mut shape_check_app = make_headless_test_app();
+        shape_check_app.load_builtin_demo_suite();
+        shape_check_app.supports_gpu_contours = false;
+        shape_check_app.supports_gpu_mol3d = false;
+        let shape_ctx = egui::Context::default();
+        let shape_out = shape_ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = shape_check_app.draw_hsqc_canvas(ui);
+                });
+            },
+        );
+        fn collect_shape_stats(
+            shape: &egui::Shape,
+            expected_notice: &str,
+            found_notice: &mut bool,
+            contour_path_count: &mut usize,
+        ) {
+            match shape {
+                egui::Shape::Text(ts) => {
+                    if ts.galley.job.text == expected_notice {
+                        *found_notice = true;
+                    }
+                }
+                egui::Shape::Path(ps) if !ps.closed && ps.points.len() >= 2 => {
+                    *contour_path_count += 1;
+                }
+                egui::Shape::Vec(vs) => {
+                    for s in vs {
+                        collect_shape_stats(s, expected_notice, found_notice, contour_path_count);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found_notice = false;
+        let mut contour_path_count = 0usize;
+        for clipped in &shape_out.shapes {
+            collect_shape_stats(
+                &clipped.shape,
+                expected_notice,
+                &mut found_notice,
+                &mut contour_path_count,
+            );
+        }
+        assert!(
+            found_notice,
+            "2D canvas must paint updated CPU contour compatibility notice: {expected_notice}"
+        );
+        assert!(
+            contour_path_count > 0,
+            "2D canvas must emit non-empty CPU 2D contour Path shapes in compatibility mode"
+        );
+
+        let extractions_after_first = harness.state().cpu_contour_cache.extractions;
+        assert!(
+            extractions_after_first >= 1,
+            "CPU contour cache must extract primary 2D spectrum contours in compat mode"
+        );
+        let pos_poly_count: usize = harness
+            .state()
+            .cpu_contour_cache
+            .entries
+            .values()
+            .flat_map(|e| e.pos_tiers.iter())
+            .map(|tier| tier.polylines.len())
+            .sum();
+        assert!(
+            pos_poly_count > 0,
+            "expected non-empty positive CPU 2D contour polylines in compat mode"
+        );
+
+        // Idle frame must hit the cache with zero additional contour extraction
+        harness.run();
+        assert_eq!(
+            harness.state().cpu_contour_cache.extractions,
+            extractions_after_first,
+            "idle frame must not re-extract CPU 2D contours"
+        );
+        assert!(
+            harness.state().cpu_contour_cache.cache_hits >= 1,
+            "idle frame must record a CPU contour cache hit"
+        );
+
+        // Viewport pan/zoom invalidates the cache and re-extracts
+        harness.state_mut().view_h_left -= 0.15;
+        harness.run();
+        assert!(
+            harness.state().cpu_contour_cache.extractions > extractions_after_first,
+            "viewport change must re-extract CPU 2D contours"
+        );
+
+        // Visible 2D overlay with positive and negative peaks renders both signs without panics
+        let ov_nx = 64usize;
+        let ov_ny = 64usize;
+        let ov_ax_x = nmr_core::spectrum::AxisPpm::from_bounds("1H", ov_nx, 10.5, 6.0, 600.13);
+        let ov_ax_y = nmr_core::spectrum::AxisPpm::from_bounds("15N", ov_ny, 134.0, 104.0, 60.81);
+        let mut ov_data = vec![0.0_f32; ov_nx * ov_ny];
+        for iy in 0..ov_ny {
+            let y = ov_ax_y.index_to_ppm(iy as f64);
+            for ix in 0..ov_nx {
+                let x = ov_ax_x.index_to_ppm(ix as f64);
+                let pos_g = (-((x - 8.2).powi(2) / 0.04 + (y - 120.0).powi(2) / 1.8)).exp() * 100.0;
+                let neg_g = (-((x - 7.6).powi(2) / 0.04 + (y - 114.0).powi(2) / 1.8)).exp() * 90.0;
+                ov_data[iy * ov_nx + ix] = (pos_g - neg_g) as f32;
+            }
+        }
+        let ov_spec = Spectrum2D {
+            name: "compat-overlay".to_string(),
+            axis_x: ov_ax_x,
+            axis_y: ov_ax_y,
+            data: ov_data,
+        };
+        let ov_arc = Arc::new(ov_spec.data.clone());
+        let mut ov_layer = OverlayLayerSpec::from_spectrum_2d(9001, 1, &ov_spec, ov_arc, 15.0, 1);
+        ov_layer.show_negative = true;
+        ov_layer.visible = true;
+        let ov_view = [10.5_f32, 6.0, 104.0, 134.0];
+        let st = harness.state_mut();
+        st.view_h_left = ov_view[0];
+        st.view_h_right = ov_view[1];
+        st.view_n_top = ov_view[2];
+        st.view_n_bottom = ov_view[3];
+        st.overlay_layers
+            .push(("compat-overlay".to_string(), ov_layer.clone()));
+        harness.run();
+        let ov_key = CpuContourLayerKey::from_layer(ov_view, &ov_layer);
+        let ov_entry = harness
+            .state()
+            .cpu_contour_cache
+            .entries
+            .get(&ov_key)
+            .expect("visible 2D overlay must be extracted into CPU contour cache");
+        assert!(
+            !ov_entry.pos_tiers.is_empty() && !ov_entry.neg_tiers.is_empty(),
+            "overlay must extract both positive and negative contour tiers"
+        );
+
+        // Large 1024x1024 spectrum downsamples cleanly to <= 256x256 visible cells
+        let big_n = 1024usize;
+        let big_ax_x = nmr_core::spectrum::AxisPpm::from_bounds("1H", big_n, 10.5, 6.0, 600.13);
+        let big_ax_y = nmr_core::spectrum::AxisPpm::from_bounds("15N", big_n, 134.0, 104.0, 60.81);
+        let mut big_data = vec![0.0_f32; big_n * big_n];
+        for iy in 0..big_n {
+            let y = big_ax_y.index_to_ppm(iy as f64);
+            if (y - 120.0).abs() > 2.5 && (y - 115.0).abs() > 2.5 {
+                continue;
+            }
+            for ix in 0..big_n {
+                let x = big_ax_x.index_to_ppm(ix as f64);
+                let pos_g = (-((x - 8.2).powi(2) / 0.02 + (y - 120.0).powi(2) / 0.8)).exp() * 120.0;
+                let neg_g = (-((x - 7.5).powi(2) / 0.02 + (y - 115.0).powi(2) / 0.8)).exp() * 110.0;
+                big_data[iy * big_n + ix] = (pos_g - neg_g) as f32;
+            }
+        }
+        let big_spec = Spectrum2D {
+            name: "compat-1024".to_string(),
+            axis_x: big_ax_x,
+            axis_y: big_ax_y,
+            data: big_data,
+        };
+        let big_arc = Arc::new(big_spec.data.clone());
+        let big_layer = OverlayLayerSpec::from_spectrum_2d(9002, 1, &big_spec, big_arc, 15.0, 2);
+        let big_slice = build_strided_visible_slice(&big_layer, ov_view)
+            .expect("1024x1024 visible slice must succeed");
+        assert!(
+            big_slice.nx() - 1 <= MAX_CPU_CONTOUR_CELLS
+                && big_slice.ny() - 1 <= MAX_CPU_CONTOUR_CELLS,
+            "1024x1024 visible slice must have <= 256x256 cells, got {}x{}",
+            big_slice.nx() - 1,
+            big_slice.ny() - 1
+        );
+        let mut big_cache = CpuContourCache::default();
+        let big_entry = big_cache.get_or_extract(ov_view, &big_layer);
+        assert!(
+            !big_entry.pos_tiers.is_empty() && !big_entry.neg_tiers.is_empty(),
+            "1024x1024 downsampled slice must preserve both positive and negative contours"
         );
 
         // 2. Structure stays on PAE & Co-Fold and disables 3D Model (WebGPU)
