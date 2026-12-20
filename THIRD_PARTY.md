@@ -13,6 +13,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `serde` | `1.0.229` | `MIT OR Apache-2.0` | `nmr-core` | Serialization traits for chemical shift prior tables |
 | `serde_json` | `1.0.154` | `MIT OR Apache-2.0` | `nmr-core`, `nmr-gui` | JSON reader/writer for BMRB prior tables and Octet `.oct` scenes |
+| `flate2` | `1.1.11` | `MIT OR Apache-2.0` | `nmr-core` | Pure-Rust Deflate/CRC-32 (`rust_backend`, `wasm32`-compatible) for `.ferric` archives and `#p=v1:` URL fragments |
 | `bytemuck` | `1.25.2` | `Zlib OR Apache-2.0 OR MIT` | `nmr-gpu`, `nmr-gui` | Zero-copy POD struct casting for GPU uniform & storage buffers |
 | `pollster` | `0.4.0` | `Apache-2.0 OR MIT` | `nmr-gpu` | Minimal single-threaded executor for headless `wgpu` initialization |
 | `wgpu` | `30.0.1` | `MIT OR Apache-2.0` | `nmr-gpu`, `nmr-gui` | Cross-platform WebGPU / Metal / Vulkan / DX12 compute & rendering |
@@ -37,6 +38,7 @@ All 333 resolved packages (329 external crates) in `Cargo.lock` were audited via
 | `js-sys`, `web-time` | `0.3.107` / `1.1.0` | `MIT OR Apache-2.0` | WebAssembly JS standard objects and browser time bindings |
 | `parking_lot`, `lock_api`, `smallvec`, `hashbrown`, `indexmap` | `0.12` / `0.4` / `1.16` / `0.17` / `2.14` | `MIT OR Apache-2.0` | Synchronization primitives and compact data structures |
 | `bytemuck_derive`, `objc2-*`, `dispatch2`, `foldhash`, `slotmap`, `zlib-rs` | various | `Zlib` / `Zlib OR Apache-2.0 OR MIT` | macOS Metal Objective-C bindings, fast hashing, and arena maps |
+| `miniz_oxide`, `crc32fast` | `0.9.1` / `1.5.5` | `MIT OR Zlib OR Apache-2.0` / `MIT OR Apache-2.0` | Pure-Rust Deflate codec and CRC-32 backend used by `flate2` (`rust_backend`) |
 | `zerocopy`, `moxcms`, `pxfm`, `num_enum` | `0.8` / `0.1` / `0.7` | `BSD-2-Clause` / `BSD-3-Clause` (with `MIT`/`Apache-2.0`) | Safe byte transmutation and color/math helpers |
 | `libloading` | `0.8.9` | `ISC` | Dynamic shared library loader for Vulkan/windowing backends |
 
