@@ -22,6 +22,7 @@ pub mod metabolomics_cmd;
 pub mod methyl_cmd;
 pub mod nmr1d_cmd;
 pub mod predict_shifts_cmd;
+pub mod project_cmd;
 pub mod relax_cmd;
 
 use std::collections::BTreeMap;
@@ -250,6 +251,7 @@ fn usage() -> String {
        ferric serve           [--bind 127.0.0.1:8080] [--storage ./jobs]\n\
        ferric mcp             [--transport stdio|http] [--root <dir> ...] [--mode read-only|read-write] [--bind 127.0.0.1:<port>] [--token <bearer>]\n\
        ferric mcp-config      --client antigravity|claude-desktop|cursor [--root <dir> ...] [--mode read-only|read-write] [--bridge-port <port>] [-o <out.json>]\n\
+       ferric project         (inspect | init | starters | pack | sanitize | diff | relink | share-link) [options]  (see `ferric project --help`)\n\
        ferric dosy            fit|ilt|mw [--in <decay.tsv|json> | --exp-dir <bruker_or_varian_dir> | --demo] [--engine cpu|gpu|auto] [--criterion bic|aic] [--max-components 3] [-o <out.tsv|json>]\n\
        ferric metabolomics    bin|pca|oplsda|stocsy [--in <study.json|buckets.csv> | --cohort <json> | --manifest <tsv> | --demo] [-o <out>]\n\
        ferric dag             preset|validate|compile|run [--in <dag_or_manifest.json>] [-o <out.json>] [--out-dir <dir>] [--star <ref.str>] [--peaks <peaks.tsv>] [--nef <proj.nef>] [--cache <cache.json>] [--dry-run] [--demo]\n\
@@ -9859,6 +9861,7 @@ fn main() {
         "serve" => cmd_serve(&args[1..]),
         "mcp" => mcp_cmd::run_mcp_cli(&args[1..]),
         "mcp-config" => mcp_cmd::run_mcp_config_cli(&args[1..]),
+        "project" => project_cmd::run_project_cli(&args[1..]),
         "dosy" => dosy_cmd::run_dosy_cli(&args[1..]),
         "metabolomics" | "metab" => metabolomics_cmd::run_metabolomics_cli(&args[1..]),
         "dag" => dag_cmd::run_dag_cli(&args[1..]),

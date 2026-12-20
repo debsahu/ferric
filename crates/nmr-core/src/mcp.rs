@@ -108,6 +108,12 @@ use crate::peaks::{
 use crate::priors::{
     estimate_reference_offsets_detailed, sync_detailed_reference_offsets, Priors, ATOMS,
 };
+use crate::project::{
+    builtin_starting_points, diff_projects, encode_share_fragment, inspect_project_bytes,
+    load_builtin_starting_point, load_project_bytes, save_project_bytes, AssetStorage,
+    FerricProject, ProjectError, ProjectKind, ProvenanceEvent, SanitizeOptions, StorageMode,
+    DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES, SHARE_FRAGMENT_MAX_BYTES, SHARE_FRAGMENT_WARN_BYTES,
+};
 use crate::pulprog::interpret_experiment_dir;
 use crate::qc::{apply_dataset_qc_to_assignments, evaluate_dataset_qc};
 use crate::qm_multiplet::QmFitResult;
@@ -143,6 +149,9 @@ pub const MAX_MCP_PHASE21_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Maximum 3D structure file size (`64 MiB`, `.cif`/`.pdb`) read by Phase 21 MCP tools.
 pub const MAX_MCP_STRUCTURE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum `.ferric` / `.ferric-template` archive file size (`64 MiB`) read by Phase 31 MCP tools.
+pub const MAX_MCP_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum number of candidate co-fold complex poses evaluated in one `score_cofold_poses` call (`32`).
 pub const MAX_MCP_COFOLD_POSES: usize = 32;
@@ -4251,6 +4260,12 @@ impl McpServer {
                     | "get_active_selection"
                     | "annotate_evidence_region"
                     | "propose_assignment_alternatives"
+                    | "project_inspect"
+                    | "project_list_starters"
+                    | "project_diff"
+                    | "project_export_share_link"
+                    | "project_create"
+                    | "project_sanitize"
             )
         {
             return Err(JsonRpcError {
@@ -4287,6 +4302,12 @@ impl McpServer {
                 &mut self.ui_snapshot,
                 &args_map,
             ),
+            "project_inspect" => self.tool_project_inspect(&args_map),
+            "project_list_starters" => self.tool_project_list_starters(&args_map),
+            "project_diff" => self.tool_project_diff(&args_map),
+            "project_export_share_link" => self.tool_project_export_share_link(&args_map),
+            "project_create" => self.tool_project_create(&args_map),
+            "project_sanitize" => self.tool_project_sanitize(&args_map),
             "__test_panic_probe" => {
                 panic!("simulated internal tool panic for MCP catch_unwind guard verification");
             }
@@ -5388,6 +5409,574 @@ impl McpServer {
             "written_peaks": curated.len(),
             "excluded_peaks": total_before.saturating_sub(curated.len()),
             "sha256": sha256_hex(&written_bytes),
+        }))
+    }
+
+    fn tool_project_inspect(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        let Some(raw_path) = args.get("path").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "missing required string argument 'path'",
+            );
+        };
+        let resolved = match self.policy.resolve_sandboxed_path(raw_path) {
+            Ok(p) => p,
+            Err(sec) => return sec.to_tool_error_result(),
+        };
+        let lbl = self.policy.relativize_display_path(&resolved);
+        let bytes = match read_bounded_regular_file_bytes(&resolved, &lbl, MAX_MCP_PROJECT_BYTES) {
+            Ok(b) => b,
+            Err(err_res) => return err_res,
+        };
+        let manifest = match inspect_project_bytes(&bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "project_error",
+                    sanitize_mcp_error_message(&e.to_string()),
+                );
+            }
+        };
+        let spectra_json: Vec<Value> = manifest
+            .spectra
+            .iter()
+            .map(|s| {
+                let (storage_kind, byte_len, relative_path, recipe_kind) = match &s.storage {
+                    AssetStorage::Embedded { byte_len, .. } => {
+                        ("embedded", Some(*byte_len), None, None)
+                    }
+                    AssetStorage::Linked { relative_path, .. } => (
+                        "linked",
+                        None,
+                        Some(sanitize_untrusted_path_label(relative_path)),
+                        None,
+                    ),
+                    AssetStorage::RegenerateFromRecipe { recipe } => (
+                        "recipe",
+                        None,
+                        None,
+                        Some(strip_forbidden_project_text(&recipe.kind, 128)),
+                    ),
+                };
+                json!({
+                    "id": strip_forbidden_project_text(&s.id, 128),
+                    "title": strip_forbidden_project_text(&s.title, 256),
+                    "experiment": strip_forbidden_project_text(&s.experiment, 64),
+                    "dims": s.dims,
+                    "sha256": s.sha256,
+                    "storage_kind": storage_kind,
+                    "byte_len": byte_len,
+                    "relative_path": relative_path,
+                    "recipe_kind": recipe_kind,
+                })
+            })
+            .collect();
+        let authors: Vec<String> = manifest
+            .authors
+            .iter()
+            .map(|a| strip_forbidden_project_text(a, 128))
+            .collect();
+        let tags: Vec<String> = manifest
+            .tags
+            .iter()
+            .map(|t| strip_forbidden_project_text(t, 64))
+            .collect();
+
+        McpCallToolResult::ok_json(&json!({
+            "path": lbl,
+            "sha256": sha256_hex(&bytes),
+            "schema_version": manifest.schema_version,
+            "project_id": strip_forbidden_project_text(&manifest.project_id, 128),
+            "title": strip_forbidden_project_text(&manifest.title, 256),
+            "description": strip_forbidden_project_text(&manifest.description, 1024),
+            "authors": authors,
+            "tags": tags,
+            "created_utc": strip_forbidden_project_text(&manifest.created_utc, 64),
+            "updated_utc": strip_forbidden_project_text(&manifest.updated_utc, 64),
+            "ferric_version": strip_forbidden_project_text(&manifest.ferric_version, 64),
+            "kind": manifest.kind,
+            "storage_mode": manifest.storage_mode,
+            "spectra_count": manifest.spectra_count,
+            "total_embedded_bytes": manifest.total_embedded_bytes,
+            "has_small_molecule": manifest.has_small_molecule,
+            "sequence_len": manifest.sequence_len,
+            "peak_count": manifest.peak_count,
+            "assignment_count": manifest.assignment_count,
+            "provenance_count": manifest.provenance.len(),
+            "spectra": spectra_json,
+        }))
+    }
+
+    fn tool_project_list_starters(&self, _args: &Map<String, Value>) -> McpCallToolResult {
+        let starters = builtin_starting_points();
+        McpCallToolResult::ok_json(&json!({
+            "count": starters.len(),
+            "starters": starters,
+        }))
+    }
+
+    fn tool_project_diff(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        let Some(raw_a) = args.get("path_a").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "missing required string argument 'path_a'",
+            );
+        };
+        let Some(raw_b) = args.get("path_b").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "missing required string argument 'path_b'",
+            );
+        };
+        let resolved_a = match self.policy.resolve_sandboxed_path(raw_a) {
+            Ok(p) => p,
+            Err(sec) => return sec.to_tool_error_result(),
+        };
+        let resolved_b = match self.policy.resolve_sandboxed_path(raw_b) {
+            Ok(p) => p,
+            Err(sec) => return sec.to_tool_error_result(),
+        };
+        let lbl_a = self.policy.relativize_display_path(&resolved_a);
+        let lbl_b = self.policy.relativize_display_path(&resolved_b);
+        let bytes_a =
+            match read_bounded_regular_file_bytes(&resolved_a, &lbl_a, MAX_MCP_PROJECT_BYTES) {
+                Ok(b) => b,
+                Err(err_res) => return err_res,
+            };
+        let bytes_b =
+            match read_bounded_regular_file_bytes(&resolved_b, &lbl_b, MAX_MCP_PROJECT_BYTES) {
+                Ok(b) => b,
+                Err(err_res) => return err_res,
+            };
+        let proj_a = match load_project_bytes(&bytes_a) {
+            Ok(p) => p,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "project_error",
+                    sanitize_mcp_error_message(&e.to_string()),
+                );
+            }
+        };
+        let proj_b = match load_project_bytes(&bytes_b) {
+            Ok(p) => p,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "project_error",
+                    sanitize_mcp_error_message(&e.to_string()),
+                );
+            }
+        };
+        let diff = diff_projects(&proj_a, &proj_b);
+        let metadata_changes: Vec<Value> = diff
+            .metadata_changes
+            .iter()
+            .map(|c| {
+                json!({
+                    "field": c.field,
+                    "before": strip_forbidden_project_text(&c.before, 256),
+                    "after": strip_forbidden_project_text(&c.after, 256),
+                })
+            })
+            .collect();
+        let spectra_modified: Vec<Value> = diff
+            .spectra_modified
+            .iter()
+            .map(|s| {
+                let changes: Vec<String> = s
+                    .changes
+                    .iter()
+                    .map(|c| strip_forbidden_project_text(c, 256))
+                    .collect();
+                json!({
+                    "id": strip_forbidden_project_text(&s.id, 128),
+                    "changes": changes,
+                })
+            })
+            .collect();
+        let spectra_added: Vec<String> = diff
+            .spectra_added
+            .iter()
+            .map(|id| strip_forbidden_project_text(id, 128))
+            .collect();
+        let spectra_removed: Vec<String> = diff
+            .spectra_removed
+            .iter()
+            .map(|id| strip_forbidden_project_text(id, 128))
+            .collect();
+        let session_summary: Vec<String> = diff
+            .session_summary
+            .iter()
+            .map(|s| strip_forbidden_project_text(s, 256))
+            .collect();
+
+        McpCallToolResult::ok_json(&json!({
+            "path_a": lbl_a,
+            "path_b": lbl_b,
+            "is_empty": diff.is_empty(),
+            "metadata_changes": metadata_changes,
+            "spectra_added": spectra_added,
+            "spectra_removed": spectra_removed,
+            "spectra_modified": spectra_modified,
+            "session_changed": diff.session_changed,
+            "session_summary": session_summary,
+            "molecule_changed": diff.molecule_changed,
+            "provenance_added": diff.provenance_added,
+            "provenance_removed": diff.provenance_removed,
+        }))
+    }
+
+    fn tool_project_export_share_link(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        let Some(raw_path) = args.get("path").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "missing required string argument 'path'",
+            );
+        };
+        let base_url = match args.get("base_url") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                let allowed_scheme = lower.starts_with("https://") || lower.starts_with("http://");
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed
+                    .bytes()
+                    .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
+                    || !allowed_scheme
+                {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "invalid 'base_url': must be an http:// or https:// URL without whitespace or control characters",
+                    );
+                } else {
+                    Some(trimmed.split('#').next().unwrap_or(trimmed).to_string())
+                }
+            }
+            Some(_) => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "'base_url' must be a string",
+                );
+            }
+        };
+
+        let resolved = match self.policy.resolve_sandboxed_path(raw_path) {
+            Ok(p) => p,
+            Err(sec) => return sec.to_tool_error_result(),
+        };
+        let lbl = self.policy.relativize_display_path(&resolved);
+        let bytes = match read_bounded_regular_file_bytes(&resolved, &lbl, MAX_MCP_PROJECT_BYTES) {
+            Ok(b) => b,
+            Err(err_res) => return err_res,
+        };
+        let project = match load_project_bytes(&bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "project_error",
+                    sanitize_mcp_error_message(&e.to_string()),
+                );
+            }
+        };
+        let encoded = match encode_share_fragment(&project) {
+            Ok(enc) => enc,
+            Err(ProjectError::ShareFragmentTooLarge { len, max }) => {
+                return McpCallToolResult::domain_error(
+                    "share_fragment_too_large",
+                    format!("share fragment is {len} bytes, exceeding hard limit of {max} bytes"),
+                );
+            }
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "project_error",
+                    sanitize_mcp_error_message(&e.to_string()),
+                );
+            }
+        };
+        let url = match base_url {
+            Some(base) => format!("{base}{}", encoded.fragment),
+            None => encoded.fragment.clone(),
+        };
+        McpCallToolResult::ok_json(&json!({
+            "path": lbl,
+            "fragment": encoded.fragment,
+            "url": url,
+            "byte_len": encoded.byte_len,
+            "exceeds_warn_threshold": encoded.exceeds_warn_threshold,
+            "warn_threshold_bytes": SHARE_FRAGMENT_WARN_BYTES,
+            "max_bytes": SHARE_FRAGMENT_MAX_BYTES,
+        }))
+    }
+
+    fn tool_project_create(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        if let Err(sec) = self.policy.require_write_access("project_create") {
+            return sec.to_tool_error_result();
+        }
+        let Some(raw_out) = args.get("output_path").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "missing required string argument 'output_path'",
+            );
+        };
+        let overwrite = match parse_mcp_overwrite_flag(args) {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+        let resolved_out = match self
+            .policy
+            .resolve_sandboxed_write_path(raw_out, "project_create")
+        {
+            Ok(p) => p,
+            Err(sec) => return sec.to_tool_error_result(),
+        };
+        let existed = fs::symlink_metadata(&resolved_out).is_ok();
+        if existed && !overwrite {
+            return McpCallToolResult::domain_error(
+                "already_exists",
+                "output file already exists; pass overwrite=true to replace it",
+            );
+        }
+
+        let is_template = match args.get("template") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "'template' must be a boolean",
+                );
+            }
+        };
+        let mode = match args.get("mode") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => match parse_mcp_storage_mode(s) {
+                Ok(m) => Some(m),
+                Err(msg) => return McpCallToolResult::domain_error("invalid_arguments", msg),
+            },
+            Some(_) => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "'mode' must be a string",
+                );
+            }
+        };
+        let title_opt = match args.get("title") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(strip_forbidden_project_text(s.trim(), 256)),
+            Some(_) => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "'title' must be a string",
+                );
+            }
+        };
+        let starter_opt = match args.get("starter_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.trim().to_string()),
+            Some(_) => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "'starter_id' must be a string",
+                );
+            }
+        };
+
+        let stem = resolved_out
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("project");
+        let project_id = sanitize_mcp_project_id(stem);
+        let mut project = if let Some(starter_id) = starter_opt.as_deref() {
+            let mut p = match load_builtin_starting_point(starter_id) {
+                Ok(p) => p,
+                Err(e) => {
+                    return McpCallToolResult::domain_error(
+                        "project_error",
+                        sanitize_mcp_error_message(&e.to_string()),
+                    );
+                }
+            };
+            p.project_id = project_id;
+            p.provenance.push(ProvenanceEvent {
+                timestamp_utc: String::new(),
+                actor: None,
+                action: "project_create_from_starter".to_string(),
+                input_sha256: Vec::new(),
+                output_sha256: None,
+                tool_version: crate::VERSION.to_string(),
+                note: Some(format!(
+                    "created via MCP from starter '{}'",
+                    sanitize_untrusted_label(starter_id)
+                )),
+            });
+            p
+        } else {
+            let default_title = title_opt.as_deref().unwrap_or(stem);
+            let mut p = FerricProject::new(
+                project_id,
+                default_title,
+                crate::session::WorkbenchSessionState::default(),
+            );
+            p.provenance.push(ProvenanceEvent {
+                timestamp_utc: String::new(),
+                actor: None,
+                action: "project_create".to_string(),
+                input_sha256: Vec::new(),
+                output_sha256: None,
+                tool_version: crate::VERSION.to_string(),
+                note: Some("created empty project via MCP".to_string()),
+            });
+            p
+        };
+        project.kind = if is_template {
+            ProjectKind::Template
+        } else {
+            ProjectKind::Project
+        };
+        if let Some(t) = title_opt {
+            if !t.is_empty() {
+                project.title = t;
+            }
+        }
+        if let Some(m) = mode {
+            project.storage_mode = m;
+        }
+        project.sync_manifest();
+
+        let bytes = match save_project_bytes(&project) {
+            Ok(b) => b,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "project_error",
+                    sanitize_mcp_error_message(&e.to_string()),
+                );
+            }
+        };
+        if let Err(err_res) = write_project_atomic_mcp(&resolved_out, &bytes, overwrite) {
+            return err_res;
+        }
+        McpCallToolResult::ok_json(&json!({
+            "output_path": self.policy.relativize_display_path(&resolved_out),
+            "project_id": project.project_id,
+            "title": project.title,
+            "kind": project.kind,
+            "storage_mode": project.storage_mode,
+            "byte_len": bytes.len(),
+            "sha256": sha256_hex(&bytes),
+            "overwritten": existed && overwrite,
+        }))
+    }
+
+    fn tool_project_sanitize(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        if let Err(sec) = self.policy.require_write_access("project_sanitize") {
+            return sec.to_tool_error_result();
+        }
+        let Some(raw_in) = args.get("input_path").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "missing required string argument 'input_path'",
+            );
+        };
+        let Some(raw_out) = args.get("output_path").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "missing required string argument 'output_path'",
+            );
+        };
+        let overwrite = match parse_mcp_overwrite_flag(args) {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+        let blind_review = match parse_optional_bool_arg(args, "blind_review", false) {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+        let strip_absolute_paths = match parse_optional_bool_arg(args, "strip_absolute_paths", true)
+        {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+        let strip_private_notes = match parse_optional_bool_arg(args, "strip_private_notes", true) {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+        let strip_authors = match parse_optional_bool_arg(args, "strip_authors", blind_review) {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+        let strip_timestamps = match parse_optional_bool_arg(args, "strip_timestamps", blind_review)
+        {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+
+        let resolved_in = match self.policy.resolve_sandboxed_path(raw_in) {
+            Ok(p) => p,
+            Err(sec) => return sec.to_tool_error_result(),
+        };
+        let resolved_out = match self
+            .policy
+            .resolve_sandboxed_write_path(raw_out, "project_sanitize")
+        {
+            Ok(p) => p,
+            Err(sec) => return sec.to_tool_error_result(),
+        };
+        let existed = fs::symlink_metadata(&resolved_out).is_ok();
+        if existed && !overwrite {
+            return McpCallToolResult::domain_error(
+                "already_exists",
+                "output file already exists; pass overwrite=true to replace it",
+            );
+        }
+
+        let in_lbl = self.policy.relativize_display_path(&resolved_in);
+        let in_bytes =
+            match read_bounded_regular_file_bytes(&resolved_in, &in_lbl, MAX_MCP_PROJECT_BYTES) {
+                Ok(b) => b,
+                Err(err_res) => return err_res,
+            };
+        let project = match load_project_bytes(&in_bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "project_error",
+                    sanitize_mcp_error_message(&e.to_string()),
+                );
+            }
+        };
+        let opts = SanitizeOptions {
+            strip_absolute_paths,
+            strip_authors,
+            strip_timestamps,
+            strip_private_notes,
+        };
+        let sanitized = project.sanitize_for_sharing(opts);
+        let out_bytes = match save_project_bytes(&sanitized) {
+            Ok(b) => b,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "project_error",
+                    sanitize_mcp_error_message(&e.to_string()),
+                );
+            }
+        };
+        if let Err(err_res) = write_project_atomic_mcp(&resolved_out, &out_bytes, overwrite) {
+            return err_res;
+        }
+        McpCallToolResult::ok_json(&json!({
+            "input_path": in_lbl,
+            "output_path": self.policy.relativize_display_path(&resolved_out),
+            "blind_review": blind_review,
+            "options": {
+                "strip_absolute_paths": strip_absolute_paths,
+                "strip_authors": strip_authors,
+                "strip_timestamps": strip_timestamps,
+                "strip_private_notes": strip_private_notes,
+            },
+            "byte_len": out_bytes.len(),
+            "sha256": sha256_hex(&out_bytes),
+            "overwritten": existed && overwrite,
         }))
     }
 
@@ -10157,7 +10746,322 @@ fn builtin_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
     ];
     tools.extend(region_lasso_tool_descriptors());
+    tools.extend(project_tool_descriptors());
     tools
+}
+
+fn strip_forbidden_project_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|ch| !is_forbidden_output_char(*ch))
+        .take(max_chars)
+        .collect()
+}
+
+fn sanitize_mcp_project_id(raw: &str) -> String {
+    let mut id = String::with_capacity(raw.len().max(1));
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            id.push(ch.to_ascii_lowercase());
+        } else {
+            id.push('-');
+        }
+    }
+    let trimmed = id.trim_matches('-');
+    if trimmed.is_empty() {
+        "project".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_optional_bool_arg(
+    args: &Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> Result<bool, McpCallToolResult> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(McpCallToolResult::domain_error(
+            "invalid_arguments",
+            format!("'{key}' must be a boolean"),
+        )),
+    }
+}
+
+fn parse_mcp_overwrite_flag(args: &Map<String, Value>) -> Result<bool, McpCallToolResult> {
+    parse_optional_bool_arg(args, "overwrite", false)
+}
+
+fn parse_mcp_storage_mode(raw: &str) -> Result<StorageMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto-hybrid" | "auto_hybrid" | "hybrid" => Ok(StorageMode::AutoHybrid {
+            max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+        }),
+        "embedded" | "embed" => Ok(StorageMode::Embedded),
+        "linked" | "link" => Ok(StorageMode::Linked),
+        "compact" => Ok(StorageMode::Compact),
+        other => Err(format!(
+            "unknown storage mode {other:?}; expected auto-hybrid, embedded, linked, or compact"
+        )),
+    }
+}
+
+fn write_project_atomic_mcp(
+    path: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<(), McpCallToolResult> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MCP_TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                return Err(McpCallToolResult::domain_error(
+                    "io_error",
+                    structured_parse_error("io_error", &e.to_string()),
+                ));
+            }
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project.ferric");
+    let seq = MCP_TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> Result<(), io::Error> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        if overwrite {
+            fs::rename(&tmp_path, path)?;
+        } else {
+            fs::hard_link(&tmp_path, path)?;
+            let _ = fs::remove_file(&tmp_path);
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        if !overwrite && err.kind() == io::ErrorKind::AlreadyExists {
+            return Err(McpCallToolResult::domain_error(
+                "already_exists",
+                "output file already exists; pass overwrite=true to replace it",
+            ));
+        }
+        return Err(McpCallToolResult::domain_error(
+            "io_error",
+            structured_parse_error("io_error", &err.to_string()),
+        ));
+    }
+    Ok(())
+}
+
+/// Phase 31 tool descriptors for `.ferric` / `.ferric-template` project workflows.
+pub fn project_tool_descriptors() -> Vec<McpToolDescriptor> {
+    vec![
+        McpToolDescriptor {
+            name: "project_inspect".to_string(),
+            description: "Inspect a sandboxed .ferric or .ferric-template project manifest, storage policy, spectrum inventory, and provenance count without decompressing bulk spectrum arrays.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Sandboxed path to the .ferric or .ferric-template archive."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Inspect FERRIC Project Manifest".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "project_list_starters".to_string(),
+            description: "List all 8 built-in synthetic/open starting points with IDs, categories, descriptions, and tags.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "List Built-In Starting Points".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "project_diff".to_string(),
+            description: "Compute a semantic diff (metadata, spectrum SHA-256 digests, session, molecule, provenance) between two sandboxed .ferric or .ferric-template archives.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path_a": {
+                        "type": "string",
+                        "description": "Sandboxed path to the baseline project archive."
+                    },
+                    "path_b": {
+                        "type": "string",
+                        "description": "Sandboxed path to the comparison project archive."
+                    }
+                },
+                "required": ["path_a", "path_b"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Diff Two FERRIC Projects".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "project_export_share_link".to_string(),
+            description: "Encode a sandboxed .ferric project snapshot as a zero-server #p=v1: URL fragment (never fetches base_url; rejects fragments > 64 KiB).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Sandboxed path to the .ferric or .ferric-template archive."
+                    },
+                    "base_url": {
+                        "type": "string",
+                        "description": "Optional base URL prefix to prepend before the #p=v1: fragment (never fetched)."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Export Zero-Server Share Link".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "project_create".to_string(),
+            description: "Create a new sandboxed .ferric or .ferric-template project file, optionally seeded from a built-in starting point (requires ReadWrite mode; create-only unless overwrite=true).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "output_path": {
+                        "type": "string",
+                        "description": "Sandboxed destination path for the new project archive."
+                    },
+                    "starter_id": {
+                        "type": "string",
+                        "description": "Optional built-in starting-point ID from project_list_starters."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Optional human-readable project title."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["auto-hybrid", "embedded", "linked", "compact"],
+                        "description": "Optional project storage mode override."
+                    },
+                    "template": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Create a .ferric-template archive instead of a regular project."
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly allow replacing an existing file at output_path (default: false; create-only)."
+                    }
+                },
+                "required": ["output_path"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Create FERRIC Project Archive".to_string(),
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "project_sanitize".to_string(),
+            description: "Write a sanitized copy of a sandboxed .ferric archive for public deposit or double-blind peer review (requires ReadWrite mode; create-only unless overwrite=true).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "input_path": {
+                        "type": "string",
+                        "description": "Sandboxed source .ferric or .ferric-template path."
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Sandboxed destination path for the sanitized copy."
+                    },
+                    "blind_review": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, defaults strip_authors and strip_timestamps to true in addition to paths and private notes."
+                    },
+                    "strip_absolute_paths": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Scrub host absolute directory paths from hints, descriptions, and provenance."
+                    },
+                    "strip_private_notes": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Remove private notes, warnings, and free-text comments."
+                    },
+                    "strip_authors": {
+                        "type": "boolean",
+                        "description": "Clear author names and provenance actor fields (defaults to blind_review)."
+                    },
+                    "strip_timestamps": {
+                        "type": "boolean",
+                        "description": "Clear creation, update, and provenance timestamps (defaults to blind_review)."
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly allow replacing an existing file at output_path (default: false; create-only)."
+                    }
+                },
+                "required": ["input_path", "output_path"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Sanitize FERRIC Project Archive".to_string(),
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+    ]
 }
 
 fn require_params_object(

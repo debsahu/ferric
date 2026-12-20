@@ -283,12 +283,16 @@ fn test_e2e_stdio_newline_lifecycle_and_all_read_tools() {
 
     // Response 2 (id=3): tools/list
     let tools = lines[2]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 19);
+    assert_eq!(tools.len(), 25);
     for t in tools {
         let tname = t["name"].as_str().unwrap();
         let ro = t["annotations"]["readOnlyHint"].as_bool().unwrap();
         let destr = t["annotations"]["destructiveHint"].as_bool().unwrap();
-        if tname == "write_curated_peak_tsv" || tname == "export_nmrstar_shifts" {
+        if tname == "write_curated_peak_tsv"
+            || tname == "export_nmrstar_shifts"
+            || tname == "project_create"
+            || tname == "project_sanitize"
+        {
             assert!(!ro, "{tname} must mark readOnlyHint=false");
             assert!(destr, "{tname} must mark destructiveHint=true");
         } else if tname == "annotate_evidence_region" || tname == "propose_assignment_alternatives"
@@ -728,7 +732,7 @@ fn test_read_only_denial_vs_read_write_sandboxed_mutation_success() {
     .unwrap();
     let list_val: Value = serde_json::from_str(&list_raw).unwrap();
     let visible_tools = list_val["result"]["tools"].as_array().unwrap();
-    assert_eq!(visible_tools.len(), 15);
+    assert_eq!(visible_tools.len(), 19);
     assert!(visible_tools
         .iter()
         .all(|t| t["annotations"]["readOnlyHint"] == true));
@@ -3750,6 +3754,15 @@ fn test_fix3_b9_success_path_zero_untrusted_echo_all_19_tools() {
         .unwrap()
     };
 
+    // ---- 11. Synthetic .ferric project files for Phase 31 project_* tools ----
+    let fix3_proj_a =
+        nmr_core::project::load_builtin_starting_point("small-mol-aspirin-1h-13c").unwrap();
+    nmr_core::project::save_project_file(&ws.join("fix3_a.ferric"), &fix3_proj_a).unwrap();
+    let mut fix3_proj_b = fix3_proj_a.clone();
+    fix3_proj_b.title = "Aspirin Modified".to_string();
+    fix3_proj_b.sync_manifest();
+    nmr_core::project::save_project_file(&ws.join("fix3_b.ferric"), &fix3_proj_b).unwrap();
+
     let fw = json!(["1UBQ", "1D3Z"]);
     let success_cases: Vec<(&str, Value, bool)> = vec![
         ("inspect_nmr_directory", json!({ "path": "inspect" }), false),
@@ -3924,6 +3937,36 @@ fn test_fix3_b9_success_path_zero_untrusted_echo_all_19_tools() {
             }),
             false,
         ),
+        ("project_inspect", json!({ "path": "fix3_a.ferric" }), false),
+        ("project_list_starters", json!({}), false),
+        (
+            "project_diff",
+            json!({ "path_a": "fix3_a.ferric", "path_b": "fix3_b.ferric" }),
+            false,
+        ),
+        (
+            "project_export_share_link",
+            json!({ "path": "fix3_a.ferric", "base_url": "https://example.org/demo/" }),
+            false,
+        ),
+        (
+            "project_create",
+            json!({
+                "output_path": "fix3_created.ferric",
+                "starter_id": "blank-small-molecule",
+                "title": "Fix3 Created"
+            }),
+            false,
+        ),
+        (
+            "project_sanitize",
+            json!({
+                "input_path": "fix3_a.ferric",
+                "output_path": "fix3_sanitized.ferric",
+                "blind_review": true
+            }),
+            false,
+        ),
     ];
 
     let mut tools_covered: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
@@ -3934,6 +3977,8 @@ fn test_fix3_b9_success_path_zero_untrusted_echo_all_19_tools() {
                 | "export_nmrstar_shifts"
                 | "annotate_evidence_region"
                 | "propose_assignment_alternatives"
+                | "project_create"
+                | "project_sanitize"
         ) {
             &mut rw
         } else {
@@ -3952,8 +3997,8 @@ fn test_fix3_b9_success_path_zero_untrusted_echo_all_19_tools() {
     }
     assert_eq!(
         tools_covered.len(),
-        19,
-        "all 19 MCP tools must be exercised: {tools_covered:?}"
+        25,
+        "all 25 MCP tools must be exercised: {tools_covered:?}"
     );
 
     // Non-conforming PULPROG names are replaced with the static placeholder (not dropped silently).
