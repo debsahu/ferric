@@ -62,6 +62,13 @@ BUNDLE_ID = "io.github.debsahu.ferric"
 PROJECT_URL = "https://github.com/debsahu/ferric"
 DEB_MAINTAINER = "Debashish Sahu <debashish.sahu@gmail.com>"
 MACOS_MIN_SYSTEM_VERSION = "13.0"
+PROJECT_EXT = "ferric"
+TEMPLATE_EXT = "ferric-template"
+PROJECT_MIME = "application/vnd.ferric.project+zip"
+TEMPLATE_MIME = "application/vnd.ferric.template+zip"
+PROJECT_UTI = "io.github.debsahu.ferric.project"
+TEMPLATE_UTI = "io.github.debsahu.ferric.template"
+SHARED_MIME_FILENAME = f"{APP_SLUG}.xml"
 DETERMINISTIC_MTIME = 1700000000  # 2023-11-14T22:13:20Z
 DETERMINISTIC_ZIP_DT = (2026, 1, 1, 0, 0, 0)
 
@@ -700,15 +707,51 @@ def build_macos_info_plist_bytes(version: str) -> bytes:
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": version,
         "CFBundleVersion": version,
+        "CFBundleDocumentTypes": [
+            {
+                "CFBundleTypeIconFile": f"{APP_NAME}.icns",
+                "CFBundleTypeName": "FERRIC Project",
+                "CFBundleTypeRole": "Editor",
+                "LSHandlerRank": "Owner",
+                "LSItemContentTypes": [PROJECT_UTI],
+            },
+            {
+                "CFBundleTypeIconFile": f"{APP_NAME}.icns",
+                "CFBundleTypeName": "FERRIC Project Template",
+                "CFBundleTypeRole": "Editor",
+                "LSHandlerRank": "Owner",
+                "LSItemContentTypes": [TEMPLATE_UTI],
+            },
+        ],
         "LSMinimumSystemVersion": MACOS_MIN_SYSTEM_VERSION,
         "NSHighResolutionCapable": True,
         "NSSupportsAutomaticGraphicsSwitching": True,
+        "UTExportedTypeDeclarations": [
+            {
+                "UTTypeConformsTo": ["public.zip-archive", "public.data"],
+                "UTTypeDescription": "FERRIC Project",
+                "UTTypeIdentifier": PROJECT_UTI,
+                "UTTypeTagSpecification": {
+                    "public.filename-extension": [PROJECT_EXT],
+                    "public.mime-type": [PROJECT_MIME],
+                },
+            },
+            {
+                "UTTypeConformsTo": ["public.zip-archive", "public.data"],
+                "UTTypeDescription": "FERRIC Project Template",
+                "UTTypeIdentifier": TEMPLATE_UTI,
+                "UTTypeTagSpecification": {
+                    "public.filename-extension": [TEMPLATE_EXT],
+                    "public.mime-type": [TEMPLATE_MIME],
+                },
+            },
+        ],
     }
     return plistlib.dumps(info, fmt=plistlib.FMT_XML, sort_keys=True)
 
 
 def validate_info_plist(plist_path: Path, expected_version: str) -> None:
-    """Validate ``Info.plist`` required keys and run ``plutil -lint`` on macOS."""
+    """Validate ``Info.plist`` required keys, document associations, and run ``plutil -lint`` on macOS."""
     data = plistlib.loads(plist_path.read_bytes())
     expected_pairs = {
         "CFBundleName": APP_NAME,
@@ -724,6 +767,32 @@ def validate_info_plist(plist_path: Path, expected_version: str) -> None:
     for key, exp_val in expected_pairs.items():
         if data.get(key) != exp_val:
             raise ValueError(f"Info.plist key {key}={data.get(key)!r} != expected {exp_val!r}")
+    doc_types = data.get("CFBundleDocumentTypes") or []
+    doc_utis = {
+        uti
+        for item in doc_types
+        if isinstance(item, dict)
+        for uti in (item.get("LSItemContentTypes") or [])
+    }
+    for req_uti in (PROJECT_UTI, TEMPLATE_UTI):
+        if req_uti not in doc_utis:
+            raise ValueError(f"Info.plist CFBundleDocumentTypes missing UTI {req_uti!r}")
+    exported = {
+        item.get("UTTypeIdentifier"): item.get("UTTypeTagSpecification") or {}
+        for item in (data.get("UTExportedTypeDeclarations") or [])
+        if isinstance(item, dict)
+    }
+    for uti, ext, mime in (
+        (PROJECT_UTI, PROJECT_EXT, PROJECT_MIME),
+        (TEMPLATE_UTI, TEMPLATE_EXT, TEMPLATE_MIME),
+    ):
+        tags = exported.get(uti)
+        if not isinstance(tags, dict):
+            raise ValueError(f"Info.plist UTExportedTypeDeclarations missing {uti!r}")
+        if ext not in (tags.get("public.filename-extension") or []):
+            raise ValueError(f"Info.plist UTI {uti!r} missing extension {ext!r}")
+        if mime not in (tags.get("public.mime-type") or []):
+            raise ValueError(f"Info.plist UTI {uti!r} missing MIME type {mime!r}")
     if sys.platform == "darwin" and shutil.which("plutil"):
         subprocess.run(
             ["plutil", "-lint", str(plist_path)],
@@ -806,13 +875,49 @@ Icon={APP_SLUG}
 Terminal=false
 Categories=Science;Chemistry;Biology;DataVisualization;
 Keywords=NMR;Spectroscopy;Protein;ChemicalShift;Metabolomics;DOSY;WebGPU;
+MimeType={PROJECT_MIME};{TEMPLATE_MIME};
 StartupWMClass={GUI_BIN}
 StartupNotify=true
 """
 
 
+def render_linux_mime_xml() -> str:
+    """Render FreeDesktop ``shared-mime-info`` XML for ``.ferric`` and ``.ferric-template`` files."""
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="{PROJECT_MIME}">
+    <comment>FERRIC NMR Project</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.{PROJECT_EXT}"/>
+  </mime-type>
+  <mime-type type="{TEMPLATE_MIME}">
+    <comment>FERRIC NMR Project Template</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.{TEMPLATE_EXT}"/>
+  </mime-type>
+</mime-info>
+"""
+
+
+def validate_linux_mime_xml(xml_text: str) -> None:
+    """Validate FreeDesktop ``shared-mime-info`` XML registers both project and template globs."""
+    ns = {"m": "http://www.freedesktop.org/standards/shared-mime-info"}
+    root = ET.fromstring(xml_text)
+    found: Dict[str, List[str]] = {}
+    for mt in root.findall("m:mime-type", ns):
+        mime_type = mt.attrib.get("type", "")
+        globs = [g.attrib.get("pattern", "") for g in mt.findall("m:glob", ns)]
+        found[mime_type] = globs
+    for mime_type, pattern in (
+        (PROJECT_MIME, f"*.{PROJECT_EXT}"),
+        (TEMPLATE_MIME, f"*.{TEMPLATE_EXT}"),
+    ):
+        if pattern not in found.get(mime_type, []):
+            raise ValueError(f"shared-mime-info XML missing {mime_type!r} -> {pattern!r}")
+
+
 def validate_desktop_entry(desktop_text: str) -> None:
-    """Validate required FreeDesktop ``.desktop`` keys and category formatting."""
+    """Validate required FreeDesktop ``.desktop`` keys, MIME types, and category formatting."""
     lines = [ln.strip() for ln in desktop_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     if not lines or lines[0] != "[Desktop Entry]":
         raise ValueError("Desktop entry must start with [Desktop Entry]")
@@ -836,6 +941,13 @@ def validate_desktop_entry(desktop_text: str) -> None:
     cats = kv.get("Categories", "")
     if not cats.endswith(";") or "Science;" not in cats:
         raise ValueError(f"Invalid FreeDesktop Categories value: {cats!r}")
+    mime_types = kv.get("MimeType", "")
+    if (
+        not mime_types.endswith(";")
+        or f"{PROJECT_MIME};" not in mime_types
+        or f"{TEMPLATE_MIME};" not in mime_types
+    ):
+        raise ValueError(f"Invalid FreeDesktop MimeType value: {mime_types!r}")
 
 
 def render_linux_install_desktop_sh() -> str:
@@ -875,14 +987,19 @@ if [[ "${PREFIX_DIR}" != "${HOME}/.local" ]]; then
 fi
 
 APP_DIR="${DATA_DIR}/applications"
+MIME_DIR="${DATA_DIR}/mime/packages"
 ICON_SVG_DIR="${DATA_DIR}/icons/hicolor/scalable/apps"
 ICON_PNG_DIR="${DATA_DIR}/icons/hicolor/256x256/apps"
 
 if [[ "${UNINSTALL}" -eq 1 ]]; then
   rm -f "${BIN_DIR}/ferric-gui" "${BIN_DIR}/ferric" "${BIN_DIR}/nmrassign" "${BIN_DIR}/nmrassign-gui"
   rm -f "${APP_DIR}/ferric.desktop" "${APP_DIR}/nmr-assign.desktop"
+  rm -f "${MIME_DIR}/ferric.xml"
   rm -f "${ICON_SVG_DIR}/ferric.svg" "${ICON_SVG_DIR}/nmr-assign.svg"
   rm -f "${ICON_PNG_DIR}/ferric.png" "${DATA_DIR}"/icons/hicolor/*/apps/nmr-assign.png
+  if command -v update-mime-database >/dev/null 2>&1 && [[ -d "${DATA_DIR}/mime" ]]; then
+    update-mime-database "${DATA_DIR}/mime" >/dev/null 2>&1 || true
+  fi
   echo "Uninstalled FERRIC from ${PREFIX_DIR}"
   exit 0
 fi
@@ -893,9 +1010,10 @@ rm -f "${APP_DIR}/nmr-assign.desktop"
 rm -f "${ICON_SVG_DIR}/nmr-assign.svg"
 rm -f "${DATA_DIR}"/icons/hicolor/*/apps/nmr-assign.png
 
-mkdir -p "${BIN_DIR}" "${APP_DIR}" "${ICON_SVG_DIR}" "${ICON_PNG_DIR}"
+mkdir -p "${BIN_DIR}" "${APP_DIR}" "${MIME_DIR}" "${ICON_SVG_DIR}" "${ICON_PNG_DIR}"
 install -m 0755 "${SCRIPT_DIR}/bin/ferric-gui" "${BIN_DIR}/ferric-gui"
 install -m 0755 "${SCRIPT_DIR}/bin/ferric" "${BIN_DIR}/ferric"
+install -m 0644 "${SCRIPT_DIR}/share/mime/packages/ferric.xml" "${MIME_DIR}/ferric.xml"
 install -m 0644 "${SCRIPT_DIR}/share/icons/hicolor/scalable/apps/ferric.svg" "${ICON_SVG_DIR}/ferric.svg"
 install -m 0644 "${SCRIPT_DIR}/share/icons/hicolor/256x256/apps/ferric.png" "${ICON_PNG_DIR}/ferric.png"
 
@@ -905,6 +1023,9 @@ sed \\
   "${SCRIPT_DIR}/share/applications/ferric.desktop" > "${APP_DIR}/ferric.desktop"
 chmod 0644 "${APP_DIR}/ferric.desktop"
 
+if command -v update-mime-database >/dev/null 2>&1; then
+  update-mime-database "${DATA_DIR}/mime" >/dev/null 2>&1 || true
+fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
 fi
@@ -1445,6 +1566,7 @@ def render_rpm_spec(
                 f"%attr(0755,root,root) /usr/bin/{CLI_BIN}",
                 f"%attr(0755,root,root) /usr/bin/{GUI_BIN}",
                 f"%attr(0644,root,root) /usr/share/applications/{APP_SLUG}.desktop",
+                f"%attr(0644,root,root) /usr/share/mime/packages/{SHARED_MIME_FILENAME}",
                 f"%attr(0644,root,root) /usr/share/icons/hicolor/256x256/apps/{APP_SLUG}.png",
                 f"%attr(0644,root,root) /usr/share/icons/hicolor/scalable/apps/{APP_SLUG}.svg",
                 f"%dir /usr/share/doc/{APP_SLUG}",
@@ -1544,6 +1666,7 @@ def validate_rpm_spec(spec_text: str, include_gui: bool) -> None:
         for gui_entry in (
             f"%attr(0755,root,root) /usr/bin/{GUI_BIN}",
             f"%attr(0644,root,root) /usr/share/applications/{APP_SLUG}.desktop",
+            f"%attr(0644,root,root) /usr/share/mime/packages/{SHARED_MIME_FILENAME}",
             f"%attr(0644,root,root) /usr/share/icons/hicolor/256x256/apps/{APP_SLUG}.png",
         ):
             if gui_entry not in spec_text:
@@ -1553,8 +1676,12 @@ def validate_rpm_spec(spec_text: str, include_gui: bool) -> None:
             raise ValueError("Static i686 CLI RPM spec must set AutoReqProv: no")
         if reqs or recs:
             raise ValueError(f"CLI-only RPM spec must not declare GUI Requires/Recommends: {reqs!r} / {recs!r}")
-        if GUI_BIN in spec_text or f"{APP_SLUG}.desktop" in spec_text:
-            raise ValueError("CLI-only RPM spec must not reference ferric-gui or ferric.desktop")
+        if (
+            GUI_BIN in spec_text
+            or f"{APP_SLUG}.desktop" in spec_text
+            or SHARED_MIME_FILENAME in spec_text
+        ):
+            raise ValueError("CLI-only RPM spec must not reference ferric-gui, ferric.desktop, or ferric.xml")
 
 
 def _stage_linux_sysroot(
@@ -1565,6 +1692,7 @@ def _stage_linux_sysroot(
     license_src: Path,
     gui_src: Optional[Path] = None,
     desktop_text: Optional[str] = None,
+    mime_xml: Optional[str] = None,
     png_256: Optional[bytes] = None,
     svg_text: Optional[str] = None,
 ) -> None:
@@ -1581,18 +1709,24 @@ def _stage_linux_sysroot(
     if gui_src is not None:
         if desktop_text is None or png_256 is None or svg_text is None:
             raise ValueError("Desktop assets (desktop_text, png_256, svg_text) are required when gui_src is set")
+        if mime_xml is None:
+            mime_xml = render_linux_mime_xml()
+        validate_linux_mime_xml(mime_xml)
         app_dir = sysroot_dir / "usr" / "share" / "applications"
+        mime_dir = sysroot_dir / "usr" / "share" / "mime" / "packages"
         png_dir = sysroot_dir / "usr" / "share" / "icons" / "hicolor" / "256x256" / "apps"
         svg_dir = sysroot_dir / "usr" / "share" / "icons" / "hicolor" / "scalable" / "apps"
-        for d in (app_dir, png_dir, svg_dir):
+        for d in (app_dir, mime_dir, png_dir, svg_dir):
             d.mkdir(parents=True, exist_ok=True)
 
         shutil.copyfile(gui_src, bin_dir / GUI_BIN)
         os.chmod(bin_dir / GUI_BIN, 0o755)
         _write_text_lf(app_dir / f"{APP_SLUG}.desktop", desktop_text)
+        _write_text_lf(mime_dir / SHARED_MIME_FILENAME, mime_xml)
         (png_dir / f"{APP_SLUG}.png").write_bytes(png_256)
         _write_text_lf(svg_dir / f"{APP_SLUG}.svg", svg_text)
         os.chmod(app_dir / f"{APP_SLUG}.desktop", 0o644)
+        os.chmod(mime_dir / SHARED_MIME_FILENAME, 0o644)
         os.chmod(png_dir / f"{APP_SLUG}.png", 0o644)
         os.chmod(svg_dir / f"{APP_SLUG}.svg", 0o644)
 
@@ -1768,6 +1902,8 @@ def package_linux_x86_64(
     validate_svg_text(svg_text)
     desktop_text = render_linux_desktop_entry()
     validate_desktop_entry(desktop_text)
+    mime_xml = render_linux_mime_xml()
+    validate_linux_mime_xml(mime_xml)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     prefix = f"{APP_SLUG}-v{version}-linux-x86_64"
@@ -1779,9 +1915,10 @@ def package_linux_x86_64(
         stage = tmp_path / prefix
         bin_stage = stage / "bin"
         app_stage = stage / "share" / "applications"
+        mime_stage = stage / "share" / "mime" / "packages"
         svg_stage = stage / "share" / "icons" / "hicolor" / "scalable" / "apps"
         png_stage = stage / "share" / "icons" / "hicolor" / "256x256" / "apps"
-        for d in (bin_stage, app_stage, svg_stage, png_stage):
+        for d in (bin_stage, app_stage, mime_stage, svg_stage, png_stage):
             d.mkdir(parents=True, exist_ok=True)
 
         shutil.copyfile(gui_src, bin_stage / GUI_BIN)
@@ -1790,6 +1927,7 @@ def package_linux_x86_64(
         os.chmod(bin_stage / CLI_BIN, 0o755)
 
         _write_text_lf(app_stage / f"{APP_SLUG}.desktop", desktop_text)
+        _write_text_lf(mime_stage / SHARED_MIME_FILENAME, mime_xml)
         _write_text_lf(svg_stage / f"{APP_SLUG}.svg", svg_text)
         (png_stage / f"{APP_SLUG}.png").write_bytes(png_256)
 
@@ -1822,6 +1960,7 @@ def package_linux_x86_64(
             license_src=license_src,
             gui_src=gui_src,
             desktop_text=desktop_text,
+            mime_xml=mime_xml,
             png_256=png_256,
             svg_text=svg_text,
         )
@@ -2132,6 +2271,20 @@ class PackageReleaseUnitTests(unittest.TestCase):
             _write_text_lf(p, "alpha\nbeta\n")
             self.assertEqual(p.read_bytes(), b"alpha\nbeta\n")
 
+    def test_file_associations_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plist_path = Path(tmp) / "Info.plist"
+            plist_path.write_bytes(build_macos_info_plist_bytes(self.version))
+            validate_info_plist(plist_path, self.version)
+        desktop_text = render_linux_desktop_entry()
+        validate_desktop_entry(desktop_text)
+        mime_xml = render_linux_mime_xml()
+        validate_linux_mime_xml(mime_xml)
+        with self.assertRaises(ValueError):
+            validate_desktop_entry(desktop_text.replace(f"{TEMPLATE_MIME};", ""))
+        with self.assertRaises(ValueError):
+            validate_linux_mime_xml(mime_xml.replace(f"*.{PROJECT_EXT}", "*.wrong"))
+
     def test_rpm_spec_gui_requires_and_recommends(self) -> None:
         spec = render_rpm_spec(
             version=self.version,
@@ -2360,6 +2513,7 @@ def run_self_test(repo_root: Path) -> int:
                 raise AssertionError("Deprecated nmrassign alias must not ship in Linux archive")
             for req_file in (
                 f"{lin_prefix}/share/applications/{APP_SLUG}.desktop",
+                f"{lin_prefix}/share/mime/packages/{SHARED_MIME_FILENAME}",
                 f"{lin_prefix}/share/icons/hicolor/scalable/apps/{APP_SLUG}.svg",
                 f"{lin_prefix}/share/icons/hicolor/256x256/apps/{APP_SLUG}.png",
                 f"{lin_prefix}/README.md",
@@ -2375,6 +2529,9 @@ def run_self_test(repo_root: Path) -> int:
             desktop_member = tf.extractfile(members[f"{lin_prefix}/share/applications/{APP_SLUG}.desktop"])
             assert desktop_member is not None
             validate_desktop_entry(desktop_member.read().decode("utf-8"))
+            mime_member = tf.extractfile(members[f"{lin_prefix}/share/mime/packages/{SHARED_MIME_FILENAME}"])
+            assert mime_member is not None
+            validate_linux_mime_xml(mime_member.read().decode("utf-8"))
 
             if shutil.which("bash") and os.name != "nt":
                 extract_dir = tmp_path / "lin_extract"
@@ -2403,10 +2560,12 @@ def run_self_test(repo_root: Path) -> int:
                     if lp.exists():
                         raise AssertionError(f"Legacy file not removed on upgrade: {lp}")
                 installed_desktop = xdg_prefix / "share" / "applications" / f"{APP_SLUG}.desktop"
+                installed_mime = xdg_prefix / "share" / "mime" / "packages" / SHARED_MIME_FILENAME
                 if (
                     not (xdg_prefix / "bin" / GUI_BIN).is_file()
                     or not (xdg_prefix / "bin" / CLI_BIN).is_file()
                     or not installed_desktop.is_file()
+                    or not installed_mime.is_file()
                 ):
                     raise AssertionError("install-desktop.sh failed to populate XDG prefix")
 
@@ -2423,6 +2582,7 @@ def run_self_test(repo_root: Path) -> int:
                 "./usr/bin/ferric",
                 "./usr/bin/ferric-gui",
                 "./usr/share/applications/ferric.desktop",
+                f"./usr/share/mime/packages/{SHARED_MIME_FILENAME}",
                 "./usr/share/icons/hicolor/256x256/apps/ferric.png",
                 f"./usr/share/doc/{APP_SLUG}/LICENSE",
                 f"./usr/share/doc/{APP_SLUG}/copyright",
@@ -2445,6 +2605,7 @@ def run_self_test(repo_root: Path) -> int:
                 "/usr/bin/ferric",
                 "/usr/bin/ferric-gui",
                 "/usr/share/applications/ferric.desktop",
+                f"/usr/share/mime/packages/{SHARED_MIME_FILENAME}",
                 "/usr/share/icons/hicolor/256x256/apps/ferric.png",
                 f"/usr/share/doc/{APP_SLUG}/LICENSE",
             ):
