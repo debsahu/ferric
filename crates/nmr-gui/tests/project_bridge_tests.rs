@@ -1,0 +1,533 @@
+//! Integration tests for `nmr_gui::project_bridge` (`.ferric` workbench state bridge,
+//! starting-point hydration, `#p=v1:` URL share links, and drag-and-drop archive sniffing).
+
+use nmr_core::archive_io::{ArrayCodec, ZipWriter};
+use nmr_core::project::{
+    load_project_bytes, save_project_bytes, AssetStorage, ProjectKind, SanitizeOptions,
+    StorageMode, BUILTIN_STARTING_POINT_IDS, SHARE_FRAGMENT_WARN_BYTES,
+};
+use nmr_core::session::WorkbenchSessionState;
+use nmr_gui::octet_canvas::OctetDrawPanel;
+use nmr_gui::project_bridge::{
+    apply_project_to_workbench, capture_project_from_workbench, create_share_link_from_workbench,
+    hydrate_builtin_starting_point, is_ferric_project_drop, project_from_share_fragment,
+    WorkbenchCaptureOptions,
+};
+use nmr_gui::stack1d_panel::{InspectorTab1d, Stack1dState, ToolMode1d};
+use nmr_gui::workbook::build_showcase_small_molecule_1h_trace;
+
+fn build_ethyl_2_acetoxybenzoate_workbench() -> (WorkbenchSessionState, Stack1dState, OctetDrawPanel)
+{
+    let session = WorkbenchSessionState {
+        protein_name: "Ethyl 2-acetoxybenzoate".to_string(),
+        ..WorkbenchSessionState::default()
+    };
+    let octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.solvent_choice = "CDCl3".to_string();
+    stack.small_mol_3zone_mode = true;
+    stack.tool_mode = ToolMode1d::Multiplet;
+    stack.selected_inspector_tab = InspectorTab1d::Signals;
+    stack.show_j_trees = false;
+    stack.show_multiplet_boxes = true;
+    stack.peak_labels_in_hz = true;
+    stack.show_residual_trace = true;
+    stack.fit_full_ppm_bounds();
+    stack.view_ppm_min = 0.8;
+    stack.view_ppm_max = 8.4;
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+    if !stack.fitted_signals.is_empty() {
+        let _ = stack.refine_signal_with_qm(0);
+    }
+    (session, stack, octet)
+}
+
+fn assert_f64_close(got: f64, exp: f64, label: &str) {
+    let scale = exp.abs().max(1.0);
+    assert!(
+        (got - exp).abs() <= 1e-12 * scale,
+        "{label} mismatch: got {got}, expected {exp}"
+    );
+}
+
+fn assert_peaks_close(
+    got: &[nmr_gui::stack1d_panel::Peak1dEntry],
+    exp: &[nmr_gui::stack1d_panel::Peak1dEntry],
+) {
+    assert_eq!(got.len(), exp.len());
+    for (i, (g, e)) in got.iter().zip(exp.iter()).enumerate() {
+        assert_f64_close(g.ppm, e.ppm, &format!("peak[{i}].ppm"));
+        assert_f64_close(g.hz, e.hz, &format!("peak[{i}].hz"));
+        assert_f64_close(g.height, e.height, &format!("peak[{i}].height"));
+        assert_f64_close(g.snr, e.snr, &format!("peak[{i}].snr"));
+        assert_f64_close(g.fwhm_hz, e.fwhm_hz, &format!("peak[{i}].fwhm_hz"));
+        assert_eq!(g.note, e.note, "peak[{i}].note");
+        assert_eq!(
+            g.is_solvent_or_impurity, e.is_solvent_or_impurity,
+            "peak[{i}].is_solvent_or_impurity"
+        );
+    }
+}
+
+#[test]
+fn ethyl_2_acetoxybenzoate_lossless_and_bit_groomed_round_trip() {
+    let (session, stack, octet) = build_ethyl_2_acetoxybenzoate_workbench();
+    assert!(octet.scene.atoms.len() >= 15);
+    assert!(octet.scene.bonds.len() >= 15);
+    assert!(!stack.picked_peaks.is_empty());
+    assert_eq!(stack.roi_regions.len(), 7);
+    assert!(!stack.fitted_signals.is_empty());
+
+    let orig_tr = &stack.traces[0];
+    let orig_raw_y = orig_tr.raw_intensities().to_vec();
+    let orig_work_y = orig_tr.intensities().to_vec();
+    let orig_imag = orig_tr
+        .raw_spec
+        .as_ref()
+        .and_then(|a| a.0.imag.clone())
+        .expect("demo 1H trace carries imaginary channel");
+
+    // 1. Lossless round-trip (`ShuffleDeltaDeflateF64`, bit-exact IEEE-754 f64).
+    let opts = WorkbenchCaptureOptions {
+        project_id: "ethyl-ester-rt",
+        title: "Ethyl 2-acetoxybenzoate Round-Trip",
+        description: "12-spin QM demo state snapshot",
+        authors: vec!["NMR Lab".to_string()],
+        tags: vec!["small-molecule".to_string(), "1h".to_string()],
+        kind: ProjectKind::Project,
+        storage_mode: StorageMode::Embedded,
+        bit_groom_bits: None,
+        created_utc: "2026-12-20T00:00:00Z",
+        updated_utc: "2026-12-20T01:00:00Z",
+        sanitize: None,
+        private_notes: Some("Internal check note".to_string()),
+    };
+    let captured = capture_project_from_workbench(&session, &stack, &octet, &opts)
+        .expect("capture lossless project");
+    let lossless_bytes = save_project_bytes(&captured).expect("save lossless .ferric bytes");
+    let loaded = load_project_bytes(&lossless_bytes).expect("load lossless .ferric bytes");
+
+    assert!(loaded.spectra.iter().any(|s| {
+        matches!(
+            s.storage,
+            AssetStorage::Embedded {
+                codec: ArrayCodec::ShuffleDeltaDeflateF64,
+                ..
+            }
+        )
+    }));
+
+    let mut dst_session = WorkbenchSessionState::default();
+    let mut dst_stack = Stack1dState::default();
+    let mut dst_octet = OctetDrawPanel::new();
+    let summary =
+        apply_project_to_workbench(&loaded, &mut dst_session, &mut dst_stack, &mut dst_octet)
+            .expect("apply lossless project");
+
+    assert!(!summary.opened_as_untitled_copy);
+    assert!(summary.restored_small_molecule);
+    assert_eq!(summary.restored_traces, 1);
+    assert_eq!(summary.restored_peaks, stack.picked_peaks.len());
+    assert_eq!(summary.restored_rois, stack.roi_regions.len());
+    assert_eq!(summary.restored_fitted_signals, stack.fitted_signals.len());
+    assert_eq!(summary.restored_atoms, octet.scene.atoms.len());
+    assert_eq!(summary.restored_bonds, octet.scene.bonds.len());
+    assert!(summary.missing_or_linked_spectra.is_empty());
+
+    // Molecule atoms & bonds exact match.
+    assert_eq!(dst_octet.scene.atoms.len(), octet.scene.atoms.len());
+    for (a, b) in dst_octet.scene.atoms.iter().zip(octet.scene.atoms.iter()) {
+        assert_eq!(a.label, b.label);
+        assert_eq!(a.x.to_bits(), b.x.to_bits());
+        assert_eq!(a.y.to_bits(), b.y.to_bits());
+    }
+    assert_eq!(dst_octet.scene.bonds.len(), octet.scene.bonds.len());
+    for (a, b) in dst_octet.scene.bonds.iter().zip(octet.scene.bonds.iter()) {
+        assert_eq!((a.a, a.b, a.order, a.stereo), (b.a, b.b, b.order, b.stereo));
+    }
+    assert_eq!(dst_octet.prediction_solvent, "CDCl3");
+    assert!((dst_octet.spectrometer_mhz - 600.13).abs() < 1e-9);
+
+    // Peaks, ROIs, fits, view bounds, tool mode, and overlay toggles preserved.
+    assert_peaks_close(&dst_stack.picked_peaks, &stack.picked_peaks);
+    assert_eq!(dst_stack.roi_regions, stack.roi_regions);
+    assert_eq!(dst_stack.fitted_signals.len(), stack.fitted_signals.len());
+    for (idx, (dst_s, src_s)) in dst_stack
+        .fitted_signals
+        .iter()
+        .zip(stack.fitted_signals.iter())
+        .enumerate()
+    {
+        assert_eq!(dst_s.signal_id, src_s.signal_id);
+        assert_eq!(dst_s.multiplicity, src_s.multiplicity);
+        assert_eq!(
+            dst_s.signed_couplings_hz.len(),
+            src_s.signed_couplings_hz.len()
+        );
+        for (j, (&gj, &ej)) in dst_s
+            .signed_couplings_hz
+            .iter()
+            .zip(src_s.signed_couplings_hz.iter())
+            .enumerate()
+        {
+            assert_f64_close(gj, ej, &format!("signal[{idx}].coupling[{j}]"));
+        }
+        assert_eq!(dst_s.qm_refined, src_s.qm_refined);
+        assert_eq!(dst_s.last_qm_fit.is_some(), src_s.last_qm_fit.is_some());
+    }
+    assert_eq!(dst_stack.tool_mode, ToolMode1d::Multiplet);
+    assert_eq!(dst_stack.selected_inspector_tab, InspectorTab1d::Signals);
+    assert_eq!(dst_stack.view_ppm_min.to_bits(), 0.8_f64.to_bits());
+    assert_eq!(dst_stack.view_ppm_max.to_bits(), 8.4_f64.to_bits());
+    assert!(!dst_stack.show_j_trees);
+    assert!(dst_stack.show_multiplet_boxes);
+    assert!(dst_stack.peak_labels_in_hz);
+    assert!(dst_stack.show_residual_trace);
+    assert!(dst_stack.small_mol_3zone_mode);
+    assert!(dst_stack.structure_h_topology.is_some());
+
+    // Bit-exact lossless trace intensities (`raw_y`, `intensities`, and `imag`).
+    let dst_tr = &dst_stack.traces[0];
+    assert_eq!(dst_tr.raw_intensities().len(), orig_raw_y.len());
+    for (i, (&got, &exp)) in dst_tr
+        .raw_intensities()
+        .iter()
+        .zip(orig_raw_y.iter())
+        .enumerate()
+    {
+        assert_eq!(
+            got.to_bits(),
+            exp.to_bits(),
+            "raw_y mismatch at sample {i}: {got} vs {exp}"
+        );
+    }
+    for (i, (&got, &exp)) in dst_tr
+        .intensities()
+        .iter()
+        .zip(orig_work_y.iter())
+        .enumerate()
+    {
+        assert_eq!(
+            got.to_bits(),
+            exp.to_bits(),
+            "working_y mismatch at sample {i}: {got} vs {exp}"
+        );
+    }
+    let dst_imag = dst_tr
+        .raw_spec
+        .as_ref()
+        .and_then(|a| a.0.imag.as_ref())
+        .expect("restored imaginary channel");
+    for (i, (&got, &exp)) in dst_imag.iter().zip(orig_imag.iter()).enumerate() {
+        assert_eq!(
+            got.to_bits(),
+            exp.to_bits(),
+            "imag mismatch at sample {i}: {got} vs {exp}"
+        );
+    }
+
+    // 2. Opt-in Zender 12-bit bit-grooming round-trip (< 1e-3 relative RMS).
+    let bg_opts = WorkbenchCaptureOptions {
+        bit_groom_bits: Some(12),
+        ..opts.clone()
+    };
+    let bg_captured = capture_project_from_workbench(&session, &stack, &octet, &bg_opts)
+        .expect("capture bit-groomed project");
+    let bg_bytes = save_project_bytes(&bg_captured).expect("save bit-groomed .ferric bytes");
+    assert!(
+        bg_bytes.len() < lossless_bytes.len(),
+        "expected bit-groomed archive ({} B) smaller than lossless ({} B)",
+        bg_bytes.len(),
+        lossless_bytes.len()
+    );
+    let bg_loaded = load_project_bytes(&bg_bytes).expect("load bit-groomed .ferric bytes");
+    assert!(bg_loaded.spectra.iter().any(|s| {
+        matches!(
+            s.storage,
+            AssetStorage::Embedded {
+                codec: ArrayCodec::BitGroomedShuffleDeltaDeflateF32 {
+                    keep_mantissa_bits: 12
+                },
+                ..
+            }
+        )
+    }));
+    let mut bg_session = WorkbenchSessionState::default();
+    let mut bg_stack = Stack1dState::default();
+    let mut bg_octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&bg_loaded, &mut bg_session, &mut bg_stack, &mut bg_octet)
+        .expect("apply bit-groomed project");
+
+    let bg_y = bg_stack.traces[0].raw_intensities();
+    assert_eq!(bg_y.len(), orig_raw_y.len());
+    let mut sq_err = 0.0_f64;
+    let mut sq_ref = 0.0_f64;
+    for (&got, &exp) in bg_y.iter().zip(orig_raw_y.iter()) {
+        let d = got - exp;
+        sq_err += d * d;
+        sq_ref += exp * exp;
+    }
+    let rel_rms = (sq_err / sq_ref.max(1e-30)).sqrt();
+    eprintln!(
+        "archive sizes: lossless={} B, bit_groom_12={} B, rel_rms={rel_rms:.3e}",
+        lossless_bytes.len(),
+        bg_bytes.len()
+    );
+    assert!(
+        rel_rms < 1e-3,
+        "bit-groomed 12-bit rel RMS {rel_rms:.3e} exceeded 1e-3"
+    );
+
+    // Invalid bit_groom_bits rejected cleanly.
+    let bad0 = WorkbenchCaptureOptions {
+        bit_groom_bits: Some(0),
+        ..opts.clone()
+    };
+    assert!(capture_project_from_workbench(&session, &stack, &octet, &bad0).is_err());
+    let bad24 = WorkbenchCaptureOptions {
+        bit_groom_bits: Some(24),
+        ..opts
+    };
+    assert!(capture_project_from_workbench(&session, &stack, &octet, &bad24).is_err());
+}
+
+#[test]
+fn storage_modes_and_sanitization_work_end_to_end() {
+    let (session, stack, octet) = build_ethyl_2_acetoxybenzoate_workbench();
+
+    for mode in [
+        StorageMode::Embedded,
+        StorageMode::AutoHybrid {
+            max_embed_bytes: 25_000_000,
+        },
+        StorageMode::Linked,
+        StorageMode::Compact,
+    ] {
+        let opts = WorkbenchCaptureOptions {
+            project_id: "mode-test",
+            title: "Mode Check",
+            description: "Loaded from /Users/example/data/run.fid",
+            authors: vec!["Alice".to_string()],
+            tags: vec!["test".to_string()],
+            kind: ProjectKind::Project,
+            storage_mode: mode,
+            bit_groom_bits: None,
+            created_utc: "2026-12-20T00:00:00Z",
+            updated_utc: "2026-12-20T00:00:00Z",
+            sanitize: Some(SanitizeOptions::default()),
+            private_notes: Some("secret lab note".to_string()),
+        };
+        let proj = capture_project_from_workbench(&session, &stack, &octet, &opts)
+            .expect("capture project for storage mode");
+        assert!(proj.authors.is_empty());
+        assert!(proj.created_utc.is_empty());
+        assert!(proj.updated_utc.is_empty());
+        assert!(proj.private_notes.is_none());
+        assert!(!proj.description.contains("/Users/"));
+
+        let bytes = save_project_bytes(&proj).expect("save bytes");
+        let loaded = load_project_bytes(&bytes).expect("load bytes");
+        let mut s = WorkbenchSessionState::default();
+        let mut st = Stack1dState::default();
+        let mut oc = OctetDrawPanel::new();
+        let summary =
+            apply_project_to_workbench(&loaded, &mut s, &mut st, &mut oc).expect("apply bytes");
+        assert!(summary.restored_small_molecule);
+        assert_eq!(summary.restored_atoms, octet.scene.atoms.len());
+        match mode {
+            StorageMode::Embedded | StorageMode::AutoHybrid { .. } => {
+                assert_eq!(summary.restored_traces, 1);
+                assert!(summary.missing_or_linked_spectra.is_empty());
+            }
+            StorageMode::Linked | StorageMode::Compact => {
+                assert_eq!(summary.restored_traces, 0);
+                assert!(!summary.missing_or_linked_spectra.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn all_eight_starting_points_hydrate_and_apply_cleanly() {
+    for starter_id in BUILTIN_STARTING_POINT_IDS {
+        let proj = hydrate_builtin_starting_point(starter_id)
+            .unwrap_or_else(|e| panic!("hydrate {starter_id} failed: {e}"));
+        assert_eq!(proj.kind, ProjectKind::StartingPoint);
+
+        let bytes =
+            save_project_bytes(&proj).unwrap_or_else(|e| panic!("save {starter_id} failed: {e}"));
+        let loaded =
+            load_project_bytes(&bytes).unwrap_or_else(|e| panic!("load {starter_id} failed: {e}"));
+
+        // Start from a populated workbench so blank starter must actively clear it.
+        let (mut session, mut stack, mut octet) = build_ethyl_2_acetoxybenzoate_workbench();
+        let summary = apply_project_to_workbench(&loaded, &mut session, &mut stack, &mut octet)
+            .unwrap_or_else(|e| panic!("apply {starter_id} failed: {e}"));
+        assert!(
+            summary.opened_as_untitled_copy,
+            "{starter_id} must open as an untitled copy"
+        );
+
+        match starter_id {
+            "small-mol-ethyl-2-acetoxybenzoate" => {
+                assert!(summary.restored_small_molecule);
+                assert!(summary.restored_atoms >= 15);
+                assert!(summary.restored_bonds >= 15);
+                assert_eq!(summary.restored_traces, 1);
+                assert_eq!(stack.traces[0].len(), 32_768);
+                assert_eq!(summary.restored_rois, 7);
+            }
+            "small-mol-aspirin-1h-13c" | "small-mol-ibuprofen-chiral" => {
+                assert!(summary.restored_small_molecule);
+                assert!(summary.restored_atoms >= 10);
+                assert!(summary.restored_bonds >= 10);
+                assert_eq!(summary.restored_traces, 1);
+                assert_eq!(stack.traces[0].len(), 4_096);
+            }
+            "blank-small-molecule" => {
+                assert!(summary.restored_small_molecule);
+                assert_eq!(octet.scene.atoms.len(), 0);
+                assert_eq!(octet.scene.bonds.len(), 0);
+                assert!(stack.traces.is_empty());
+                assert!(stack.picked_peaks.is_empty());
+                assert!(stack.roi_regions.is_empty());
+            }
+            _ => {
+                assert!(!loaded.spectra.is_empty());
+            }
+        }
+    }
+
+    assert!(hydrate_builtin_starting_point("does-not-exist").is_err());
+}
+
+#[test]
+fn template_load_marks_opened_as_untitled_copy() {
+    let (session, stack, octet) = build_ethyl_2_acetoxybenzoate_workbench();
+    let opts = WorkbenchCaptureOptions {
+        project_id: "lab-template-1h",
+        title: "Lab 1H SOP Template",
+        kind: ProjectKind::Template,
+        storage_mode: StorageMode::Compact,
+        ..WorkbenchCaptureOptions::default()
+    };
+    let template =
+        capture_project_from_workbench(&session, &stack, &octet, &opts).expect("capture template");
+    let bytes = save_project_bytes(&template).expect("save .ferric-template bytes");
+    let loaded = load_project_bytes(&bytes).expect("load .ferric-template bytes");
+    assert_eq!(loaded.kind, ProjectKind::Template);
+
+    let mut dst_session = WorkbenchSessionState::default();
+    let mut dst_stack = Stack1dState::default();
+    let mut dst_octet = OctetDrawPanel::new();
+    let summary =
+        apply_project_to_workbench(&loaded, &mut dst_session, &mut dst_stack, &mut dst_octet)
+            .expect("apply template");
+    assert!(summary.opened_as_untitled_copy);
+    assert_eq!(summary.kind, ProjectKind::Template);
+    assert_eq!(summary.restored_atoms, octet.scene.atoms.len());
+}
+
+#[test]
+fn share_link_round_trips_and_stays_under_8kib() {
+    let (session, stack, octet) = build_ethyl_2_acetoxybenzoate_workbench();
+    let link = create_share_link_from_workbench(
+        "https://ferric.nmr.example/",
+        &session,
+        &stack,
+        &octet,
+        "Ethyl 2-acetoxybenzoate Share",
+        true,
+    )
+    .expect("create share link");
+
+    assert!(link.fragment.starts_with("#p=v1:"));
+    assert!(link.url.starts_with("https://ferric.nmr.example/#p=v1:"));
+    assert_eq!(link.byte_len, link.fragment.len());
+    assert!(
+        link.byte_len < SHARE_FRAGMENT_WARN_BYTES,
+        "expected share fragment < 8 KiB, got {} B",
+        link.byte_len
+    );
+    eprintln!("share_link byte_len = {} B", link.byte_len);
+    assert!(!link.exceeds_warn_threshold);
+    assert!(link.warning.is_none());
+
+    let decoded = project_from_share_fragment(&link.fragment).expect("decode share fragment");
+    let mut dst_session = WorkbenchSessionState::default();
+    let mut dst_stack = Stack1dState::default();
+    let mut dst_octet = OctetDrawPanel::new();
+    let summary =
+        apply_project_to_workbench(&decoded, &mut dst_session, &mut dst_stack, &mut dst_octet)
+            .expect("apply share link project");
+
+    assert!(summary.opened_as_untitled_copy);
+    assert!(summary.restored_small_molecule);
+    assert_eq!(dst_octet.scene.atoms.len(), octet.scene.atoms.len());
+    assert_eq!(dst_octet.scene.bonds.len(), octet.scene.bonds.len());
+    assert_eq!(dst_octet.prediction_solvent, "CDCl3");
+    assert_eq!(dst_stack.roi_regions, stack.roi_regions);
+    assert_peaks_close(&dst_stack.picked_peaks, &stack.picked_peaks);
+    assert_eq!(dst_stack.tool_mode, ToolMode1d::Multiplet);
+    assert_eq!(dst_stack.view_ppm_min, stack.view_ppm_min);
+    assert_eq!(dst_stack.view_ppm_max, stack.view_ppm_max);
+
+    assert!(project_from_share_fragment("#unrelated").is_err());
+    assert!(project_from_share_fragment("").is_err());
+}
+
+#[test]
+fn is_ferric_project_drop_detects_valid_archives_and_rejects_unrelated_files() {
+    let (session, stack, octet) = build_ethyl_2_acetoxybenzoate_workbench();
+
+    let proj = capture_project_from_workbench(
+        &session,
+        &stack,
+        &octet,
+        &WorkbenchCaptureOptions {
+            storage_mode: StorageMode::Compact,
+            ..WorkbenchCaptureOptions::default()
+        },
+    )
+    .expect("capture project");
+    let proj_bytes = save_project_bytes(&proj).expect("save project bytes");
+
+    let tpl = capture_project_from_workbench(
+        &session,
+        &stack,
+        &octet,
+        &WorkbenchCaptureOptions {
+            kind: ProjectKind::Template,
+            storage_mode: StorageMode::Compact,
+            ..WorkbenchCaptureOptions::default()
+        },
+    )
+    .expect("capture template");
+    let tpl_bytes = save_project_bytes(&tpl).expect("save template bytes");
+
+    // Extension matching.
+    assert!(is_ferric_project_drop("sample.ferric", &[]));
+    assert!(is_ferric_project_drop("SOP.FERRIC-TEMPLATE", &[]));
+    // Magic-byte sniffing even when renamed.
+    assert!(is_ferric_project_drop("renamed.zip", &proj_bytes));
+    assert!(is_ferric_project_drop("blob.bin", &tpl_bytes));
+
+    // Reject unrelated files and generic/wrong-mimetype ZIP archives.
+    assert!(!is_ferric_project_drop("spectrum.ucsf", b"SPARKY_DATA"));
+    assert!(!is_ferric_project_drop("notes.txt", b"hello world"));
+    assert!(!is_ferric_project_drop("short.zip", b"PK\x03\x04"));
+
+    let mut wrong_zip = ZipWriter::with_mimetype("application/vnd.oasis.opendocument.text")
+        .expect("create unrelated zip");
+    wrong_zip
+        .add_deflated("content.xml", b"<doc/>", 6)
+        .expect("add entry");
+    let wrong_zip_bytes = wrong_zip.finish().expect("finish unrelated zip");
+    assert!(!is_ferric_project_drop("paper.odt", &wrong_zip_bytes));
+}

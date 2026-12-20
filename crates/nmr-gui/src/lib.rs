@@ -28,6 +28,7 @@ pub mod mol3d_overlay;
 pub mod mol3d_viewer;
 pub mod octet_canvas;
 pub mod p22_tools_panel;
+pub mod project_bridge;
 pub mod project_io;
 pub mod relax_panel;
 pub mod session_io;
