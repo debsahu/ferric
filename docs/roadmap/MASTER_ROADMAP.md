@@ -27,6 +27,8 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 | **Phase 24** | `T24.1`–`T24.5` | Pure-Rust `FERRIC_NMRGNN_V2` (`e3c_shared_dual`) + `prefer_solv` HOSE + additivity ensemble, line-order canonicalization & GUI solvent (`v0.19.0`; `T24.1`/`T24.3` open) | `nmr-core`, `nmr-cli`, `nmr-gui`, `docs/` | `InChIKey-14` `13C 1.0781/2.1536` PASS; `All-1H 0.1853/0.4223` & `Add 3.7827` CI/`2024` MISS (`v0.19.0`-only exception) |
 | **Phase 25** | `T25.0`, `T25.2a`, `T25.1`–`T25.3` | `v0.19.1` foundation (`T25.0` Kekule fix & retrain, `T25.2a` sealed Holdouts A/B, `M6` calibration, dev HOSE vs GNN) `[x]`; `v0.19.2` solvent/H-bond, data & DFT pilot `[ ]` | `nmr-core`, `scripts/`, `docs/` | `0` multi-Kekule failures across `29,975` mols; `4.69 MB` (`3.62 ms/mol`); `M6` `< 0.7%` seen/novel gap; Holdouts A (`225`) & B (`224`) sealed |
 | **Phase 26** | `T26.1`–`T26.3` | `v0.20.0` leakage-free 3D conformer teacher, gated 3D-to-2D student distillation & optional pure-Rust 3D mode -> single-shot Holdout B `[ ]` | `nmr-core`, `nmr-cli`, `scripts/`, `docs/` | Gated on `T26.1` `>= 0.025 ppm` `1H C-H` CV gain & runtime/energy-cost gate (`<= 50 ms/mol`) before Holdout B scoring |
+| **Phase 32** | `T32.1`–`T32.5` | `v0.20.3` full clean-room replacement of adapted 2D structure editor, cheminformatics & vector renderer (open specs only; full detachment from Octet-Draw) `[ ]` | `nmr-core`, `nmr-gui`, `docs/` | Zero remaining adapted code or `Octet-Draw` entry in `THIRD_PARTY.md`; `0` regressions on GNN/HOSE/QM/dossier/project suites; `wasm32` green |
+| **Phase 33** | `T33.1`–`T33.6` | `v0.20.4` reaction monitoring, automatic cross-acquisition reacting-mixture drift detector, `MCR-ALS`/`VTNA` kinetics, multi-modality evidence slots & GUI studio `[ ]` | `nmr-core`, `nmr-gui`, `nmr-cli`, `docs/` | `< 1%` rate-constant bias on synthetic 5-component reacting mixture; `0` false-positive drift flags on stationary controls; `100%` intermediate detection; `wasm32` green |
 
 ---
 
@@ -659,5 +661,90 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 - **Clean-Room Literature Citations**: Pure-Rust `%PDF-1.4` vector graphics (`crates/nmr-core/src/fig_pdf.rs`) and self-contained HTML5/SVG publication archival standards; ACS/RSC supporting-information NMR reporting guidelines.
 - **User/CLI/GUI Contract**: Generate a portable, single-file offline interactive HTML assignment dossier (embedded 2D molecular SVG with numbered/highlighted atoms, interactive 1D/2D spectral panels, bidirectional atom <-> signal <-> 2D correlation highlighting, explicit `exact`/`collective`/`ambiguous` and swap-set badges, and an unassigned residual/impurity audit table) plus a matching multi-page publication vector PDF (`ferric nmr1d dossier --html <out.html> --pdf <out.pdf>` and GUI export buttons) sharing the same coordinate/highlight data model.
 - **Quantitative Done Gate**: Export tests verify offline self-containment (zero external CDN/network URLs in generated HTML), valid SVG/HTML structure and `%PDF-1.4` header/EOF + non-empty vector streams, accurate reproduction of all evidence links/alternatives/unassigned residuals, and clean `wasm32` + CLI/manual doc checks. `[x]`
+
+---
+
+## Phase 32: Clean-Room 2D Structure Editor, Cheminformatics & Vector Renderer Replacement (`v0.20.3`, `specs/26`)
+
+### T32.1: Clean-Room Molecular Graph, Layout, Stereochemistry & Open Format I/O (`v0.20.3`) `[ ]`
+- **Task ID**: `T32.1`
+- **Owned Files/Modules**: `crates/nmr-core/src/chem_mol/`, `crates/nmr-core/tests/chem_mol_tests.rs`
+- **Clean-Room Literature Citations**: OpenSMILES Specification; IUPAC Recommendations 2013 P-92 CIP Rules; IUPAC InChI Technical Manual; public CTfile V2000/V3000 specification; Horton (1997) / Hanser et al. (1996) SSSR cycle perception; Hueckel aromaticity rules. Strictly zero consultation of any local or external third-party 2D editor source repository.
+- **User/CLI/GUI Contract**: Replace adapted `octet_mol` code (`graph`, `layout`, `stereo`, `abbreviations`, `sequences`, `mol_sdf`, `smiles_inchi`) with an original pure-Rust `chem_mol` engine supporting open formats only (`SMILES`, `InChI`/`InChIKey`, `MOL` V2000/V3000, `SDF`), preserving FERRIC's original `symmetry.rs`.
+- **Quantitative Done Gate**: OpenSMILES, CIP `(R)/(S)` & `(E)/(Z)`, Kekule/aromaticity, and CTfile V2000/V3000 round-trip test suites pass cleanly on native and `wasm32-unknown-unknown` with zero regressions on GNN/HOSE inputs. `[ ]`
+
+### T32.2: Clean-Room 2D Chemical Vector/Raster Renderer & Template Gallery (`v0.20.3`, depends on `T32.1`) `[ ]`
+- **Task ID**: `T32.2`
+- **Owned Files/Modules**: `crates/nmr-core/src/chem_render/`, `crates/nmr-core/tests/chem_render_tests.rs`
+- **Clean-Room Literature Citations**: W3C SVG 1.1 specification; ISO 32000-1 / `%PDF-1.4` vector graphics; standard ACS/RSC/JOC/Nature publication typography tables.
+- **User/CLI/GUI Contract**: Replace adapted `octet_render` code (`styles`, `svg_pdf`, `templates`) with an original pure-Rust vector scene compiler exporting `SVG`, `%PDF-1.4`, and anti-aliased `PNG`/`PPM` plus built-in ring, heterocycle, chair, amino-acid, and functional-group templates.
+- **Quantitative Done Gate**: SVG/PDF/PNG snapshot and structural validity tests pass on native and `wasm32` with zero external fonts or network fetches. `[ ]`
+
+### T32.3: Clean-Room Analytical Helpers (`v0.20.3`, depends on `T32.1`) `[ ]`
+- **Task ID**: `T32.3`
+- **Owned Files/Modules**: `crates/nmr-core/src/chem_analyt/`, `crates/nmr-core/tests/chem_analyt_tests.rs`
+- **Clean-Room Literature Citations**: Grant & Paul (1964), Lindeman & Adams (1971), Dorman et al. (1971), Pascual et al. (1966), Pretsch et al. (2009); IUPAC 2013 Blue Book; IUPAC JCAMP-DX v5.0 specification.
+- **User/CLI/GUI Contract**: Replace adapted non-GNN `octet_analyt` helpers (`nmr_predict`, `iupac_naming`, `jcamp_spec1d`, `mass_props`, `stoichiometry`) while keeping FERRIC's original `nmr_gnn.rs`, NMRShiftDB2-trained weights, `chem_assign.rs`, and QM multiplet fitters untouched.
+- **Quantitative Done Gate**: `JCAMP-DX`, exact-mass/isotope, IUPAC naming, and ensemble/additivity prediction parity suites pass with zero regression against `v0.19.4` benchmarks. `[ ]`
+
+### T32.4: Clean-Room `egui` 2D Structure Canvas (`v0.20.3`, depends on `T32.1`-`T32.3`) `[ ]`
+- **Task ID**: `T32.4`
+- **Owned Files/Modules**: `crates/nmr-gui/src/chem_canvas.rs`, `crates/nmr-gui/src/{main,stack1d_panel,project_bridge}.rs`, `crates/nmr-gui/tests/`
+- **Clean-Room Literature Citations**: Original immediate-mode `egui` / `eframe` canvas interaction design.
+- **User/CLI/GUI Contract**: Replace `octet_canvas.rs` with an original native/`wasm32` 2D drawing canvas (bond/ring/atom tools, hit-testing, snapping, undo/redo history, live SMILES/MOL paste, bidirectional NMR highlight hooks) and migrate `.ferric` project snapshots cleanly without losing user data.
+- **Quantitative Done Gate**: Headless `egui_kittest` UI tests cover drawing, undo/redo, SMILES paste, live prediction, and `.ferric` round-trip on native and `wasm32`. `[ ]`
+
+### T32.5: Full Attribution Detachment, Spec 26 & Parity Verification (`v0.20.3`, depends on `T32.1`-`T32.4`) `[ ]`
+- **Task ID**: `T32.5`
+- **Owned Files/Modules**: `THIRD_PARTY.md`, `docs/specs/26-clean-room-2d-chem-engine.md`, `docs/manual/`
+- **Clean-Room Literature Citations**: Clean-room provenance rules (`AGENTS.md`); all citations from `T32.1`-`T32.4`.
+- **User/CLI/GUI Contract**: Remove the `Octet-Draw` entry from `THIRD_PARTY.md` and rename all remaining `octet_*` module/file/key names once zero adapted code remains; document clean-room provenance in Spec 26 and verify zero regressions across the entire workspace.
+- **Quantitative Done Gate**: Zero `Octet` / `SamChemMan` / `Sam Ellis` references remain in active source/docs (except historical changelog entries if retained), full debug/release/`wasm32`/clippy/docs gates pass, and `0`-byte diff on `docs/specs/03-assignment.md`. `[ ]`
+
+---
+
+## Phase 33: Reaction Monitoring, Kinetic Modeling & Cross-Acquisition Drift Detection (`v0.20.4`, `specs/27`)
+
+### T33.1: Time-Resolved 1D / Pseudo-2D Ingest, Timestamps & Intensity Normalization (`v0.20.4`) `[ ]`
+- **Task ID**: `T33.1`
+- **Owned Files/Modules**: `crates/nmr-core/src/reaction_monitor.rs`, `crates/nmr-core/src/fid.rs`, `crates/nmr-core/src/spectrum.rs`, `crates/nmr-core/tests/`
+- **Clean-Room Literature Citations**: Public Bruker JCAMP-DX v5.0 (`DATE`, `DATE_START`, `RG`, `NC_proc`, `vdlist`) and Varian/Agilent VnmrJ arrayed parameter (`pad`) format specifications; standard `qNMR` internal-reference scaling conventions (Malz & Jancke, *J. Pharm. Biomed. Anal.* 2005).
+- **User/CLI/GUI Contract**: Load ordered sequences of 1D spectra or pseudo-2D time-series directories with deterministic timestamp extraction (`vdlist`, Bruker `DATE`/`DATE_START`, Varian arrayed `pad`, stacked `.jdx`/`.csv`), explicit acquisition-order fallback when wall-clock stamps are missing, internal-reference chemical-shift alignment, and receiver-gain / `NC_proc` intensity normalization.
+- **Quantitative Done Gate**: Unit tests verify monotonic timestamp parsing across Bruker/Varian/JCAMP fixtures, fallback ordering stability, exact `RG`/`NC_proc` scaling invariance, internal-reference shift alignment within `<= 0.5` bin, and clean `wasm32-unknown-unknown` compilation. `[ ]`
+
+### T33.2: Automatic Cross-Acquisition Reacting-Mixture Drift Detector (`v0.20.4`, depends on `T33.1`) `[ ]`
+- **Task ID**: `T33.2`
+- **Owned Files/Modules**: `crates/nmr-core/src/reaction_monitor.rs`, `crates/nmr-core/tests/`
+- **Clean-Room Literature Citations**: Mann (1945) & Kendall (1975) nonparametric monotonic-trend test; Benjamini & Hochberg (*J. R. Stat. Soc. B* 1995) false-discovery-rate (FDR) control; clean-room sliding-window extrema detection for transient intermediates.
+- **User/CLI/GUI Contract**: Automatically scan sequential 1D / pseudo-2D acquisitions comparing normalized ROI integrals, peak heights, and reference-corrected chemical shifts across acquisition order; classify features as `Growing`, `Decaying`, `RiseThenDecay` (transient intermediate), `Shifting` (pH/ionic/complexation drift), or `Stationary`; emit structured `EvidenceGraph` kinetic-drift observations carrying slope-to-noise ratio, BH-adjusted `q`-value, time span, and peak/multiplet anchors.
+- **Quantitative Done Gate**: Benchmark tests on stationary noisy controls produce `0` false-positive drift flags across synthetic replicate suites, while synthetic reacting mixtures detect `100%` of growing, decaying, shifting, and transient intermediate peaks above configured SNR/FDR thresholds. `[ ]`
+
+### T33.3: Quantitative Concentration Trajectories, MCR-ALS & Kinetic Rate Fitting (`v0.20.4`, depends on `T33.1`) `[ ]`
+- **Task ID**: `T33.3`
+- **Owned Files/Modules**: `crates/nmr-core/src/reaction_monitor.rs`, `crates/nmr-core/tests/`
+- **Clean-Room Literature Citations**: Tauler (*Chemom. Intell. Lab. Syst.* 1995, multivariate curve resolution alternating least squares, MCR-ALS); Bures (*Angew. Chem. Int. Ed.* 2016, variable time normalization analysis, VTNA); Dormand & Prince (1980, adaptive RK45 ODE integration); Burnham & Anderson (2002, `AICc`/`BIC` model selection); Eyring (1935) & Arrhenius (1889) activation-parameter equations.
+- **User/CLI/GUI Contract**: Convert ROI integrals and shared-shape Voigt / QM-multiplet deconvolved areas (for overlapped peaks) into absolute/relative concentration trajectories using internal-standard `qNMR` factors and proton counts; provide SVD rank estimation plus clean-room `MCR-ALS` with non-negativity and unimodality constraints; fit analytical and ODE kinetic models (0th-order, 1st-order, reversible 1st-order, consecutive `A -> B -> C`, 2nd-order, and catalytic `VTNA`) with `AICc`/`BIC` selection, parameter 95% confidence intervals, mass-balance audit, and multi-temperature Eyring/Arrhenius activation parameters.
+- **Quantitative Done Gate**: Synthetic multi-species kinetic benchmarks achieve `< 1%` rate-constant bias across 0th/1st/reversible/consecutive/2nd-order models, `MCR-ALS` recovers overlapping component profiles within `< 2%` normalized RMSE, and `VTNA` identifies catalyst/substrate reaction orders accurately across variable initial concentrations. `[ ]`
+
+### T33.4: Interactive Reaction Monitoring Studio (`v0.20.4`, depends on `T33.2` & `T33.3`) `[ ]`
+- **Task ID**: `T33.4`
+- **Owned Files/Modules**: `crates/nmr-gui/src/reaction_panel.rs`, `crates/nmr-gui/src/stack1d_panel.rs`, `crates/nmr-gui/src/main.rs`, `crates/nmr-gui/tests/`
+- **Clean-Room Literature Citations**: Clean-room interactive analytical time-series visualization workflows built on `egui` / `eframe` and `nmr-core::reaction_monitor`.
+- **User/CLI/GUI Contract**: Provide a dedicated Reaction Monitoring workspace view featuring stacked time-vs-ppm waterfall and heatmap views, interactive species tagging (`Reactant`, `Intermediate`, `Product`, `Internal Standard`, `Solvent`), synchronized concentration-vs-time plots with fitted kinetic curves and residuals, live conversion and mass-balance table, an automatic reacting-sample alert chip on multi-run 1D loads, `.ferric` project persistence, and export to publication vector PDF and interactive HTML dossiers.
+- **Quantitative Done Gate**: Headless `egui_kittest` UI tests verify alert chip triggering on drifting runs, species tagging and trajectory updates, kinetic model selection refreshing residuals and conversion readouts, `.ferric` save/restore round-trip, and clean native + `wasm32` compilation. `[ ]`
+
+### T33.5: Kinetic `EvidenceGraph` Links, Optional Multi-Modality Slots & `ferric reaction` CLI / MCP (`v0.20.4`, depends on `T33.2` & `T33.3`) `[ ]`
+- **Task ID**: `T33.5`
+- **Owned Files/Modules**: `crates/nmr-core/src/evidence_graph.rs`, `crates/nmr-core/src/mcp.rs`, `crates/nmr-cli/src/reaction_cmd.rs`, `crates/nmr-cli/src/main.rs`, `crates/nmr-core/tests/`, `crates/nmr-cli/tests/`
+- **Clean-Room Literature Citations**: Standard IUPAC/NMR-STAR provenance conventions and open Model Context Protocol (MCP) JSON-RPC 2.0 specifications.
+- **User/CLI/GUI Contract**: Extend `EvidenceGraph` with kinetic-trajectory observation links tying growing/decaying/intermediate resonances to species hypotheses while preserving fail-closed referential integrity; add optional clean-room multi-modality evidence slots (`MS/HRMS` exact mass and isotope envelope, `IR` diagnostic bands, `LC/UV` retention peaks) for complementary confirmation; expose headless `ferric reaction` CLI subcommands and sandboxed `reaction_*` MCP tools (read-only vs read-write authorization enforced).
+- **Quantitative Done Gate**: Core, CLI, and MCP tests verify dangling-link rejection, JSON round-trip of multi-modality evidence records, read-only enforcement on mutating `reaction_*` tools, deterministic JSON CLI output, and `python3 scripts/check_docs_cli_flags.py --check` exit `0`. `[ ]`
+
+### T33.6: Spec 27, Reacting-Mixture Benchmark Suite & Manual Docs (`v0.20.4`, depends on `T33.1`-`T33.5`) `[ ]`
+- **Task ID**: `T33.6`
+- **Owned Files/Modules**: `docs/specs/27-reaction-monitoring-and-kinetics.md`, `crates/nmr-core/tests/`, `docs/manual/`
+- **Clean-Room Literature Citations**: All peer-reviewed citations from `T33.1`-`T33.5`; open-license BMRB/public reaction-monitoring spectra with recorded data terms where used.
+- **User/CLI/GUI Contract**: Author clean-room Spec 27 covering time-series ingest, drift detection, `MCR-ALS` / `VTNA` / ODE kinetics, GUI studio, multi-modality `EvidenceGraph` slots, CLI/MCP contracts, and numerical tolerances; build a reproducible synthetic 5-component reacting-mixture benchmark (including overlapped peaks and a transient intermediate) plus stationary controls; add a user-facing manual chapter explaining setup, drift alerts, fitting, and dossier export.
+- **Quantitative Done Gate**: Synthetic 5-component reacting-mixture benchmark passes `< 1%` rate-constant bias, `0` stationary false positives, and `100%` intermediate detection; `build_docs_manual.py --check`, `check_docs_cli_flags.py --check`, native + `wasm32` `clippy`, and workspace test suites pass with `0`-byte diff on `docs/specs/03-assignment.md`. `[ ]`
 
 
