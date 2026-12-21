@@ -10862,12 +10862,14 @@ fn write_project_atomic_mcp(
                     ) =>
                 {
                     let _ = fs::remove_file(&tmp_path);
-                    let mut dst = fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(path)?;
-                    if let Err(werr) = dst.write_all(bytes).and_then(|()| dst.sync_all()) {
-                        drop(dst);
+                    let write_dst = {
+                        let mut dst = fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(path)?;
+                        dst.write_all(bytes).and_then(|()| dst.sync_all())
+                    };
+                    if let Err(werr) = write_dst {
                         let _ = fs::remove_file(path);
                         return Err(werr);
                     }
