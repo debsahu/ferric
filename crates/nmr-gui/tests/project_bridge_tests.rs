@@ -380,7 +380,8 @@ fn all_eight_starting_points_hydrate_and_apply_cleanly() {
                 assert!(summary.restored_small_molecule);
                 assert!(summary.restored_atoms >= 15);
                 assert!(summary.restored_bonds >= 15);
-                assert_eq!(summary.restored_traces, 1);
+                // 1H (~600.13 MHz) + predicted 13C (~150.90 MHz) synthesized from recipe (N3b).
+                assert_eq!(summary.restored_traces, 2);
                 assert_eq!(stack.traces[0].len(), 32_768);
                 assert_eq!(summary.restored_rois, 7);
             }
@@ -388,7 +389,8 @@ fn all_eight_starting_points_hydrate_and_apply_cleanly() {
                 assert!(summary.restored_small_molecule);
                 assert!(summary.restored_atoms >= 10);
                 assert!(summary.restored_bonds >= 10);
-                assert_eq!(summary.restored_traces, 1);
+                // 1H (400 MHz) + predicted 13C (~100.58 MHz) synthesized from recipe (N3b).
+                assert_eq!(summary.restored_traces, 2);
                 assert_eq!(stack.traces[0].len(), 32_768);
                 let expected_h = if starter_id == "small-mol-aspirin-1h-13c" {
                     8.0

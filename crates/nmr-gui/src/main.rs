@@ -34292,7 +34292,8 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             assert!(app.active_project_path.is_none());
             assert!(!app.active_project_title.is_empty());
             assert!(!app.octet_app.scene.atoms.is_empty());
-            assert_eq!(app.stack1d_panel.traces.len(), 1);
+            // 1H (~600.13 MHz) + predicted 13C (~150.90 MHz) trace (N3b).
+            assert_eq!(app.stack1d_panel.traces.len(), 2);
             assert_eq!(app.workspace_mode, WorkspaceMode::OctetChem);
             assert_eq!(app.recent_projects.len(), 1);
         }
@@ -34319,7 +34320,8 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             app.apply_drop_outcome(outcome);
             assert_eq!(app.active_project_title, "Dropped Ethyl Salicylate");
             assert!(!app.octet_app.scene.atoms.is_empty());
-            assert_eq!(app.stack1d_panel.traces.len(), 1);
+            // 1H + predicted 13C trace (N3b).
+            assert_eq!(app.stack1d_panel.traces.len(), 2);
             assert_eq!(app.recent_projects.len(), 1);
 
             // Renamed .zip payload still detected via ZIP entry #0 mimetype magic header
@@ -34357,7 +34359,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             );
             let orig_atoms = app.octet_app.scene.atoms.len();
             let orig_traces = app.stack1d_panel.traces.len();
-            assert!(orig_atoms > 0 && orig_traces == 1);
+            assert!(orig_atoms > 0 && orig_traces == 2);
 
             app.save_target_override = Some(dest.clone());
             let req = SaveProjectRequest {
@@ -34538,7 +34540,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             assert_eq!(app.active_project_title, "Unsaved Crash Work");
             assert!(app.active_project_dirty);
             assert!(!app.octet_app.scene.atoms.is_empty());
-            assert_eq!(app.stack1d_panel.traces.len(), 1);
+            assert_eq!(app.stack1d_panel.traces.len(), 2);
 
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -34557,7 +34559,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             assert_eq!(app.workbench_mode, WorkbenchMode::SmallMolecule);
             assert_eq!(app.workspace_mode, WorkspaceMode::OctetChem);
             assert!(app.hsqc_spec.is_none());
-            assert_eq!(app.stack1d_panel.traces.len(), 1);
+            assert_eq!(app.stack1d_panel.traces.len(), 2);
             assert_eq!(app.stack1d_panel.target_total_protons, 12.0);
             assert!(app
                 .desired_window_title()
@@ -34569,7 +34571,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                 ProjectHubUiCommand::OpenStarter("small-mol-aspirin-1h-13c".to_string()),
             );
             assert_eq!(app.workbench_mode, WorkbenchMode::SmallMolecule);
-            assert_eq!(app.stack1d_panel.traces.len(), 1);
+            assert_eq!(app.stack1d_panel.traces.len(), 2);
             assert!((app.stack1d_panel.target_total_protons - 8.0).abs() < 1e-6);
 
             // 3. Ibuprofen
@@ -34578,7 +34580,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                 ProjectHubUiCommand::OpenStarter("small-mol-ibuprofen-chiral".to_string()),
             );
             assert_eq!(app.workbench_mode, WorkbenchMode::SmallMolecule);
-            assert_eq!(app.stack1d_panel.traces.len(), 1);
+            assert_eq!(app.stack1d_panel.traces.len(), 2);
             assert!((app.stack1d_panel.target_total_protons - 18.0).abs() < 1e-6);
 
             // 4. Ubiquitin Backbone (76 aa) — contour floor cleanly above noise

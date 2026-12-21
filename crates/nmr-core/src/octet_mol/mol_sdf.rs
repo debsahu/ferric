@@ -944,13 +944,29 @@ pub fn read_sdf(sdf_text: &str) -> Result<Vec<SdfRecord>, ChemError> {
     let normalized = sdf_text.replace("\r\n", "\n").replace('\r', "\n");
     let mut records = Vec::new();
 
-    for raw_block in normalized.split("$$$$") {
+    for (block_idx, raw_block) in normalized.split("$$$$").enumerate() {
         let trimmed_check = raw_block.trim();
         if trimmed_check.is_empty() {
             continue;
         }
-        // Strip leading newline left over after previous `$$$$\n` without trimming line 1's leading molecule name!
-        let block = raw_block.strip_prefix('\n').unwrap_or(raw_block);
+        // Strip a leading newline left over after a previous `$$$$\n` (including chunked callers
+        // that pass a single post-delimiter record as `block_idx == 0`), while preserving a genuine
+        // blank CTfile Line 1 molecule name when the counts line is already at line index 3.
+        let block = if block_idx > 0 {
+            raw_block.strip_prefix('\n').unwrap_or(raw_block)
+        } else if let Some(stripped) = raw_block.strip_prefix('\n') {
+            let line3_is_ctab = raw_block
+                .lines()
+                .nth(3)
+                .is_some_and(|l| l.contains("V2000") || l.contains("V3000"));
+            if line3_is_ctab {
+                raw_block
+            } else {
+                stripped
+            }
+        } else {
+            raw_block
+        };
 
         // Split at `M  END` into MOL CTAB block + SDF data items block
         let (mol_part, props_part) = if let Some(m_end_pos) = block.find("M  END") {
