@@ -434,7 +434,8 @@ fn test_project_mcp_end_to_end_and_create_only_overwrite() {
     assert!(frag.len() <= SHARE_FRAGMENT_MAX_BYTES);
     assert!(url.starts_with("https://example.org/ferric/demo/#p=v1:"));
     let decoded = decode_share_fragment(frag).unwrap();
-    assert_eq!(decoded.title, "Aspirin Replaced");
+    assert_eq!(decoded.title, "[redacted-title]");
+    assert!(decoded.authors.is_empty());
 
     let bad_scheme = call_tool(
         &mut rw,
@@ -446,4 +447,66 @@ fn test_project_mcp_end_to_end_and_create_only_overwrite() {
         }),
     );
     assert_eq!(bad_scheme["result"]["isError"], true);
+}
+
+#[test]
+fn test_project_export_share_link_sanitizes_private_data_in_read_only() {
+    use flate2::read::DeflateDecoder;
+    use nmr_core::archive_io::base64url_decode;
+    use std::io::Read;
+
+    let sb = TempSandbox::new("share_sanitize");
+    let mut dirty = load_builtin_starting_point("small-mol-aspirin-1h-13c").unwrap();
+    dirty.title = "Confidential Project Alpha".into();
+    dirty.authors = vec!["Dr. Jane Doe".into()];
+    dirty.private_notes = Some("SECRET_MCP_NOTE_99".into());
+    dirty.description =
+        "line1 /Users/Jane Doe/foo\nline2 ~/secret and \\\\host\\share and /data/exp".into();
+    dirty.small_molecule = Some(json!({
+        "/Users/Jane Doe/secret_key": "val",
+        "private_notes": "SECRET_MOL_KEY_VAL",
+        "note": "/data/exp/raw.fid",
+        "smiles": "CC(=O)Oc1ccccc1C(=O)O"
+    }));
+    dirty.sync_manifest();
+    save_project_file(&sb.workspace.join("dirty.ferric"), &dirty).unwrap();
+
+    // ReadOnly mode still allows `project_export_share_link` and emits a strictly sanitized link.
+    let ro_policy = McpSecurityPolicy::read_only([&sb.workspace]).unwrap();
+    let mut ro = McpServer::new(ro_policy);
+    let share = call_tool(
+        &mut ro,
+        1,
+        "project_export_share_link",
+        json!({ "path": "dirty.ferric" }),
+    );
+    assert_eq!(share["result"]["isError"], false);
+    let frag = share["result"]["structuredContent"]["fragment"]
+        .as_str()
+        .unwrap();
+    let comp = base64url_decode(frag.strip_prefix(SHARE_FRAGMENT_PREFIX).unwrap()).unwrap();
+    let mut dec = DeflateDecoder::new(&comp[..]);
+    let mut raw_json = String::new();
+    dec.read_to_string(&mut raw_json).unwrap();
+    let parsed: Value = serde_json::from_str(&raw_json).unwrap();
+    assert!(parsed.get("manifest").is_none());
+    for forbidden in [
+        "Confidential Project Alpha",
+        "Dr. Jane Doe",
+        "SECRET_MCP_NOTE_99",
+        "SECRET_MOL_KEY_VAL",
+        "/Users/Jane Doe",
+        "~/secret",
+        "\\\\host\\share",
+        "/data/exp",
+        "secret_key",
+    ] {
+        assert!(
+            !raw_json.contains(forbidden),
+            "MCP share link leaked {forbidden:?}: {raw_json}"
+        );
+    }
+    let decoded = decode_share_fragment(frag).unwrap();
+    assert_eq!(decoded.title, "[redacted-title]");
+    assert!(decoded.description.contains('\n'));
 }

@@ -159,6 +159,73 @@ fn sanitize_project_id(raw: &str) -> String {
     }
 }
 
+fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        if ch == '\x1b' {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                // CSI: ESC [ params intermediates final
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() && (0x30..=0x3F).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    while i < bytes.len() && (0x20..=0x2F).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                }
+                // OSC: ESC ] ... (BEL or ESC \)
+                b']' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    let next_len = raw[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                    i += next_len;
+                }
+            }
+            continue;
+        }
+        let is_bidi_or_fmt = matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+        );
+        if !ch.is_control() && !is_bidi_or_fmt {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn short_sha(hex: &str) -> &str {
     if hex.len() > 12 {
         &hex[..12]
@@ -207,8 +274,28 @@ fn write_project_atomic(
         if overwrite {
             fs::rename(&tmp_path, path)?;
         } else {
-            fs::hard_link(&tmp_path, path)?;
-            let _ = fs::remove_file(&tmp_path);
+            match fs::hard_link(&tmp_path, path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Unsupported
+                            | std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    let _ = fs::remove_file(&tmp_path);
+                    let mut dst = OpenOptions::new().write(true).create_new(true).open(path)?;
+                    if let Err(werr) = dst.write_all(&bytes).and_then(|()| dst.sync_all()) {
+                        drop(dst);
+                        let _ = fs::remove_file(path);
+                        return Err(werr);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     })();
@@ -262,17 +349,30 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("failed to serialize manifest JSON: {e}"))?;
         println!("{s}");
     } else {
-        println!("Title: {} ({})", manifest.title, manifest.project_id);
+        println!("Title: {}", sanitize_terminal_text(&manifest.title));
+        println!("ID: {}", sanitize_terminal_text(&manifest.project_id));
         println!(
             "Kind: {:?}  |  Schema: v{}  |  FERRIC: {}",
-            manifest.kind, manifest.schema_version, manifest.ferric_version
+            manifest.kind,
+            manifest.schema_version,
+            sanitize_terminal_text(&manifest.ferric_version)
         );
         println!("Storage: {}", storage_mode_label(manifest.storage_mode));
         if !manifest.authors.is_empty() {
-            println!("Authors: {}", manifest.authors.join(", "));
+            let safe_authors: Vec<String> = manifest
+                .authors
+                .iter()
+                .map(|a| sanitize_terminal_text(a))
+                .collect();
+            println!("Authors: {}", safe_authors.join(", "));
         }
         if !manifest.tags.is_empty() {
-            println!("Tags: {}", manifest.tags.join(", "));
+            let safe_tags: Vec<String> = manifest
+                .tags
+                .iter()
+                .map(|t| sanitize_terminal_text(t))
+                .collect();
+            println!("Tags: {}", safe_tags.join(", "));
         }
         println!(
             "Summary: {} spectra ({} embedded bytes), seq_len={}, peaks={}, assignments={}, small_molecule={}, provenance={}",
@@ -290,19 +390,19 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
                     codec, byte_len, ..
                 } => format!("embedded ({codec:?}, {byte_len} B)"),
                 AssetStorage::Linked { relative_path, .. } => {
-                    format!("linked ({relative_path})")
+                    format!("linked ({})", sanitize_terminal_text(relative_path))
                 }
                 AssetStorage::RegenerateFromRecipe { recipe } => {
-                    format!("recipe ({})", recipe.kind)
+                    format!("recipe ({})", sanitize_terminal_text(&recipe.kind))
                 }
             };
             println!(
                 "  - {} [{}] dims={:?} {} sha256={}",
-                spec.id,
-                spec.experiment,
+                sanitize_terminal_text(&spec.id),
+                sanitize_terminal_text(&spec.experiment),
                 spec.dims,
                 backing,
-                short_sha(&spec.sha256)
+                sanitize_terminal_text(short_sha(&spec.sha256))
             );
         }
     }
@@ -374,7 +474,6 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
 
     let mut project = if let Some(starter_id) = from_starter.as_deref() {
         let mut p = load_builtin_starting_point(starter_id).map_err(|e| e.to_string())?;
-        p.project_id = sanitize_project_id(stem);
         p.kind = if is_template {
             ProjectKind::Template
         } else {
@@ -419,6 +518,19 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     }
     if let Some(m) = mode {
         project.storage_mode = m;
+    }
+
+    // In linked mode, preserve recipes verbatim and reject embedded spectra lacking a backing file path on disk.
+    for spec in &project.spectra {
+        let eff_mode = spec.storage_override.unwrap_or(project.storage_mode);
+        if matches!(eff_mode, StorageMode::Linked)
+            && matches!(spec.storage, AssetStorage::Embedded { .. })
+        {
+            return Err(format!(
+                "spectrum '{}' is embedded without a backing file path on disk and cannot be packed with --mode linked; use --mode embedded or --mode auto-hybrid instead",
+                sanitize_terminal_text(&spec.id)
+            ));
+        }
     }
     project.sync_manifest();
 
@@ -524,6 +636,19 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         project.storage_mode = m;
     }
 
+    // In linked mode, preserve recipes verbatim and reject embedded spectra lacking a backing file path on disk.
+    for spec in &project.spectra {
+        let eff_mode = spec.storage_override.unwrap_or(project.storage_mode);
+        if matches!(eff_mode, StorageMode::Linked)
+            && matches!(spec.storage, AssetStorage::Embedded { .. })
+        {
+            return Err(format!(
+                "spectrum '{}' is embedded without a backing file path on disk and cannot be packed with --mode linked; use --mode embedded or --mode auto-hybrid instead",
+                sanitize_terminal_text(&spec.id)
+            ));
+        }
+    }
+
     let mut groomed_count = 0usize;
     let mut skipped_f64_count = 0usize;
     if let Some(bits) = bit_groom_bits {
@@ -615,6 +740,7 @@ fn cmd_sanitize(args: &[String]) -> Result<(), String> {
             strip_authors: false,
             strip_timestamps: false,
             strip_private_notes: true,
+            strip_title: false,
         }
     };
     let sanitized = project.sanitize_for_sharing(opts);
@@ -674,23 +800,52 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
         if !diff.metadata_changes.is_empty() {
             println!("Metadata changes:");
             for ch in &diff.metadata_changes {
-                println!("  * {}: {} -> {}", ch.field, ch.before, ch.after);
+                println!(
+                    "  * {}: {} -> {}",
+                    sanitize_terminal_text(&ch.field),
+                    sanitize_terminal_text(&ch.before),
+                    sanitize_terminal_text(&ch.after)
+                );
             }
         }
         if !diff.spectra_added.is_empty() {
-            println!("Spectra added: {}", diff.spectra_added.join(", "));
+            let safe: Vec<String> = diff
+                .spectra_added
+                .iter()
+                .map(|s| sanitize_terminal_text(s))
+                .collect();
+            println!("Spectra added: {}", safe.join(", "));
         }
         if !diff.spectra_removed.is_empty() {
-            println!("Spectra removed: {}", diff.spectra_removed.join(", "));
+            let safe: Vec<String> = diff
+                .spectra_removed
+                .iter()
+                .map(|s| sanitize_terminal_text(s))
+                .collect();
+            println!("Spectra removed: {}", safe.join(", "));
         }
         if !diff.spectra_modified.is_empty() {
             println!("Spectra modified:");
             for sm in &diff.spectra_modified {
-                println!("  * {}: {}", sm.id, sm.changes.join("; "));
+                let safe_changes: Vec<String> = sm
+                    .changes
+                    .iter()
+                    .map(|c| sanitize_terminal_text(c))
+                    .collect();
+                println!(
+                    "  * {}: {}",
+                    sanitize_terminal_text(&sm.id),
+                    safe_changes.join("; ")
+                );
             }
         }
         if diff.session_changed {
-            println!("Session changes: {}", diff.session_summary.join("; "));
+            let safe_summary: Vec<String> = diff
+                .session_summary
+                .iter()
+                .map(|s| sanitize_terminal_text(s))
+                .collect();
+            println!("Session changes: {}", safe_summary.join("; "));
         }
         if diff.molecule_changed {
             println!("Small-molecule payload changed.");
@@ -780,22 +935,22 @@ fn cmd_relink(args: &[String]) -> Result<(), String> {
     for item in &report.relinked {
         println!(
             "  [ok] {} -> {} ({})",
-            item.spectrum_id,
-            item.new_relative_path,
-            item.matched_path.display()
+            sanitize_terminal_text(&item.spectrum_id),
+            sanitize_terminal_text(&item.new_relative_path),
+            sanitize_terminal_text(&item.matched_path.display().to_string())
         );
     }
     for mm in &report.hash_mismatches {
         println!(
             "  [rejected hash mismatch] {} at {} (expected {}, got {})",
-            mm.spectrum_id,
-            mm.candidate_path.display(),
-            short_sha(&mm.expected_sha256),
-            short_sha(&mm.actual_sha256)
+            sanitize_terminal_text(&mm.spectrum_id),
+            sanitize_terminal_text(&mm.candidate_path.display().to_string()),
+            sanitize_terminal_text(short_sha(&mm.expected_sha256)),
+            sanitize_terminal_text(short_sha(&mm.actual_sha256))
         );
     }
     for miss in &report.missing {
-        println!("  [missing] {miss}");
+        println!("  [missing] {}", sanitize_terminal_text(miss));
     }
     Ok(())
 }

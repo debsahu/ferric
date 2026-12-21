@@ -19,10 +19,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::archive_io::DEFAULT_MAX_ENTRY_BYTES;
 use crate::archive_io::{
-    base64url_decode, base64url_encode, decode_f32_array, decode_f64_array, deflate_bytes,
-    encode_f32_array, encode_f64_array, inflate_bytes_bounded, ArchiveError, ArrayCodec,
-    ZipArchive, ZipCompression, ZipLimits, ZipWriter, FERRIC_PROJECT_MIME, FERRIC_TEMPLATE_MIME,
+    base64url_decode, base64url_encode, decode_f32_array, decode_f32_array_with_limits,
+    decode_f64_array_with_limits, deflate_bytes, encode_f32_array, encode_f64_array,
+    fold_archive_entry_key, inflate_bytes_bounded, validate_zip_entry_path, ArchiveError,
+    ArrayCodec, ZipArchive, ZipCompression, ZipLimits, ZipWriter, FERRIC_PROJECT_MIME,
+    FERRIC_TEMPLATE_MIME,
 };
 use crate::peaks::Peak;
 use crate::session::{ResidueAssignmentState, SessionContourParams, WorkbenchSessionState};
@@ -463,32 +467,82 @@ impl FerricProject {
     pub fn sanitize_for_sharing(&self, opts: SanitizeOptions) -> Self {
         let mut out = self.clone();
         if opts.strip_absolute_paths {
+            out.project_id = scrub_path_tokens(&out.project_id);
+            out.title = scrub_path_tokens(&out.title);
             out.description = scrub_path_tokens(&out.description);
+            out.authors = out.authors.iter().map(|a| scrub_path_tokens(a)).collect();
+            out.tags = out.tags.iter().map(|t| scrub_path_tokens(t)).collect();
+            out.session.protein_name = scrub_path_tokens(&out.session.protein_name);
+            out.session.chain_code = scrub_path_tokens(&out.session.chain_code);
             out.session.load_warnings = out
                 .session
                 .load_warnings
                 .iter()
                 .map(|w| scrub_path_tokens(w))
                 .collect();
-            if let Some(ref mut mol) = out.small_molecule {
-                scrub_json_paths(mol);
+            let old_recipes = std::mem::take(&mut out.session.processing_recipes);
+            for (k, mut recipe) in old_recipes {
+                let mut clean_k = scrub_path_tokens(&k);
+                if clean_k != k {
+                    let base = clean_k.clone();
+                    let mut n = 2usize;
+                    while out.session.processing_recipes.contains_key(&clean_k) {
+                        clean_k = format!("{base}#{n}");
+                        n += 1;
+                    }
+                }
+                if let Some(ref mut audit) = recipe.axis_rescue_audit {
+                    audit.experiment = scrub_path_tokens(&audit.experiment);
+                }
+                if let Some(ref mut warn) = recipe.truncated_fid_warning {
+                    *warn = scrub_path_tokens(warn);
+                }
+                out.session.processing_recipes.insert(clean_k, recipe);
             }
-            for spec in &mut out.spectra {
-                if let AssetStorage::Linked {
-                    ref mut relative_path,
-                    ref mut original_path_hint,
-                    ..
-                } = spec.storage
-                {
-                    *original_path_hint = None;
-                    *relative_path = sanitize_relative_path(relative_path);
+            if let Some(ref mut mol) = out.small_molecule {
+                scrub_json_paths(mol, opts.strip_private_notes);
+            }
+            if let Some(ref mut pnotes) = out.private_notes {
+                *pnotes = scrub_path_tokens(pnotes);
+            }
+            for (idx, spec) in out.spectra.iter_mut().enumerate() {
+                if contains_path_or_private_tag(&spec.id) {
+                    spec.id = format!("spectrum_{idx}");
+                }
+                let scrubbed_title = scrub_path_tokens(&spec.title);
+                spec.title = if has_private_marker(&scrubbed_title) {
+                    "[redacted-title]".to_string()
+                } else {
+                    scrubbed_title
+                };
+                spec.experiment = scrub_path_tokens(&spec.experiment);
+                match spec.storage {
+                    AssetStorage::Linked {
+                        ref mut relative_path,
+                        ref mut original_path_hint,
+                        ..
+                    } => {
+                        *original_path_hint = None;
+                        *relative_path = sanitize_relative_path(relative_path);
+                    }
+                    AssetStorage::RegenerateFromRecipe { ref mut recipe } => {
+                        if let Some(ref mut src) = recipe.source_ref {
+                            *src = scrub_path_tokens(src);
+                        }
+                        scrub_json_paths(&mut recipe.params, opts.strip_private_notes);
+                    }
+                    AssetStorage::Embedded { .. } => {}
                 }
                 if let Some(ref mut notes) = spec.notes {
                     *notes = scrub_path_tokens(notes);
                 }
             }
             for ev in &mut out.provenance {
+                if let Some(ref mut actor) = ev.actor {
+                    *actor = scrub_path_tokens(actor);
+                }
                 ev.action = scrub_path_tokens(&ev.action);
+                ev.tool_version = scrub_path_tokens(&ev.tool_version);
                 if let Some(ref mut note) = ev.note {
                     *note = scrub_path_tokens(note);
                 }
@@ -498,6 +552,10 @@ impl FerricProject {
             out.authors.clear();
             for ev in &mut out.provenance {
                 ev.actor = None;
+                ev.action = scrub_host_user_tokens(&ev.action);
+                if let Some(ref mut note) = ev.note {
+                    *note = scrub_host_user_tokens(note);
+                }
             }
         }
         if opts.strip_timestamps {
@@ -510,11 +568,48 @@ impl FerricProject {
         if opts.strip_private_notes {
             out.private_notes = None;
             out.session.load_warnings.clear();
+            out.tags.retain(|t| !has_private_marker(t));
+            for recipe in out.session.processing_recipes.values_mut() {
+                recipe.truncated_fid_warning = None;
+            }
+            if !opts.strip_absolute_paths {
+                if let Some(ref mut mol) = out.small_molecule {
+                    scrub_json_paths(mol, true);
+                }
+            }
             for spec in &mut out.spectra {
                 spec.notes = None;
+                if let AssetStorage::RegenerateFromRecipe { ref mut recipe } = spec.storage {
+                    if !opts.strip_absolute_paths {
+                        scrub_json_paths(&mut recipe.params, true);
+                    }
+                    if let Some(ref src) = recipe.source_ref {
+                        if has_private_marker(src) {
+                            recipe.source_ref = None;
+                        }
+                    }
+                }
             }
             for ev in &mut out.provenance {
                 ev.note = None;
+            }
+        }
+        if opts.strip_title {
+            out.project_id = "sanitized-project".to_string();
+            out.title = "[redacted-title]".to_string();
+            out.session.protein_name = "[redacted]".to_string();
+            for (idx, spec) in out.spectra.iter_mut().enumerate() {
+                if contains_path_or_private_tag(&spec.id) {
+                    spec.id = format!("spectrum_{idx}");
+                }
+                spec.title = "[redacted-title]".to_string();
+                if let AssetStorage::RegenerateFromRecipe { ref mut recipe } = spec.storage {
+                    if let Some(ref src) = recipe.source_ref {
+                        if !src.starts_with("synthetic://") {
+                            recipe.source_ref = None;
+                        }
+                    }
+                }
             }
         }
         out.sync_manifest();
@@ -529,6 +624,7 @@ pub struct SanitizeOptions {
     pub strip_authors: bool,
     pub strip_timestamps: bool,
     pub strip_private_notes: bool,
+    pub strip_title: bool,
 }
 
 impl Default for SanitizeOptions {
@@ -538,6 +634,7 @@ impl Default for SanitizeOptions {
             strip_authors: true,
             strip_timestamps: true,
             strip_private_notes: true,
+            strip_title: true,
         }
     }
 }
@@ -595,23 +692,45 @@ pub fn save_project_bytes(project: &FerricProject) -> Result<Vec<u8>, ProjectErr
                     };
                 }
             }
-            (StorageMode::Linked, maybe_data) => {
-                let digest = if let Some(data) = maybe_data {
-                    if spec.dims.is_empty() {
-                        spec.dims = vec![data.len()];
+            (StorageMode::Linked, maybe_data) => match &spec.storage {
+                AssetStorage::RegenerateFromRecipe { .. } => {
+                    if let Some(data) = maybe_data {
+                        spec.sha256 = data.sha256_hex();
+                        if spec.dims.is_empty() {
+                            spec.dims = vec![data.len()];
+                        }
                     }
-                    data.sha256_hex()
-                } else {
-                    spec.sha256.clone()
-                };
-                spec.sha256 = digest.clone();
-                let (rel, hint) = existing_link_fields(&spec.storage, &safe_id);
-                spec.storage = AssetStorage::Linked {
-                    relative_path: rel,
-                    original_path_hint: hint,
-                    expected_sha256: digest,
-                };
-            }
+                    // Preserve recipe spectra verbatim in Linked mode (same as Compact).
+                }
+                AssetStorage::Linked {
+                    relative_path,
+                    original_path_hint,
+                    ..
+                } => {
+                    let rel = relative_path.clone();
+                    let hint = original_path_hint.clone();
+                    let digest = if let Some(data) = maybe_data {
+                        if spec.dims.is_empty() {
+                            spec.dims = vec![data.len()];
+                        }
+                        data.sha256_hex()
+                    } else {
+                        spec.sha256.clone()
+                    };
+                    spec.sha256 = digest.clone();
+                    spec.storage = AssetStorage::Linked {
+                        relative_path: rel,
+                        original_path_hint: hint,
+                        expected_sha256: digest,
+                    };
+                }
+                AssetStorage::Embedded { .. } => {
+                    return Err(ProjectError::Io(format!(
+                        "spectrum {:?} is embedded without a backing file path on disk and cannot be packed in linked mode; use --mode embedded or --mode auto-hybrid",
+                        spec.id
+                    )));
+                }
+            },
             (StorageMode::Embedded, Some(data)) => {
                 let entry_path = format!("spectra/{idx:03}_{safe_id}.bin");
                 embed_spectrum_data(&mut writer, &mut spec, &entry_path, &data)?;
@@ -727,7 +846,12 @@ pub fn load_project_bytes_with_limits(
     };
 
     let mut spectra = manifest.spectra.clone();
-    for spec in &mut spectra {
+
+    // Reject duplicate archive_path entries (folded) and validate dimensions before decoding any array.
+    let mut seen_archive_paths: BTreeSet<String> = BTreeSet::new();
+    let mut embedded_exact_names: BTreeSet<String> = BTreeSet::new();
+    let mut planned_bytes: Vec<Option<(usize, u64)>> = Vec::with_capacity(spectra.len());
+    for spec in &spectra {
         if let AssetStorage::Embedded {
             ref archive_path,
             codec,
@@ -735,30 +859,105 @@ pub fn load_project_bytes_with_limits(
             byte_len,
         } = spec.storage
         {
+            validate_zip_entry_path(archive_path)?;
+            let folded = fold_archive_entry_key(archive_path);
+            if !seen_archive_paths.insert(folded) {
+                return Err(ProjectError::Archive(ArchiveError::DuplicateEntry(
+                    archive_path.clone(),
+                )));
+            }
+            embedded_exact_names.insert(archive_path.clone());
             let expected_elems =
                 checked_dims_product(dims).ok_or_else(|| ProjectError::InvalidDimensions {
                     spectrum_id: spec.id.clone(),
                     dims: dims.clone(),
                     actual_len: 0,
                 })?;
+            let expected_bytes = (expected_elems as u64)
+                .checked_mul(codec.element_bytes() as u64)
+                .ok_or_else(|| ProjectError::InvalidDimensions {
+                    spectrum_id: spec.id.clone(),
+                    dims: dims.clone(),
+                    actual_len: expected_elems,
+                })?;
+            if expected_bytes > limits.max_entry_bytes {
+                return Err(ProjectError::Archive(ArchiveError::EntryTooLarge {
+                    name: archive_path.clone(),
+                    size: expected_bytes,
+                    limit: limits.max_entry_bytes,
+                }));
+            }
+            if expected_bytes != byte_len {
+                return Err(ProjectError::Archive(ArchiveError::SizeMismatch {
+                    name: archive_path.clone(),
+                    expected: byte_len,
+                    actual: expected_bytes,
+                }));
+            }
+            planned_bytes.push(Some((expected_elems, expected_bytes)));
+        } else {
+            planned_bytes.push(None);
+        }
+    }
+
+    // Shared total decoded-byte budget across ALL ZIP entries + decoded spectrum arrays combined.
+    let mut decoded_total: u64 = 0;
+    let charge_budget = |total: &mut u64, amount: u64| -> Result<(), ProjectError> {
+        let next = total.checked_add(amount).ok_or(ProjectError::Archive(
+            ArchiveError::TotalTooLarge {
+                size: u64::MAX,
+                limit: limits.max_total_bytes,
+            },
+        ))?;
+        if next > limits.max_total_bytes {
+            return Err(ProjectError::Archive(ArchiveError::TotalTooLarge {
+                size: next,
+                limit: limits.max_total_bytes,
+            }));
+        }
+        *total = next;
+        Ok(())
+    };
+    charge_budget(&mut decoded_total, manifest_bytes.len() as u64)?;
+    charge_budget(&mut decoded_total, session_bytes.len() as u64)?;
+    for entry in archive.entries() {
+        if entry.name == MANIFEST_ENTRY_PATH
+            || entry.name == SESSION_ENTRY_PATH
+            || embedded_exact_names.contains(&entry.name)
+        {
+            continue;
+        }
+        charge_budget(&mut decoded_total, entry.uncompressed_size)?;
+    }
+
+    for (spec, plan) in spectra.iter_mut().zip(planned_bytes) {
+        if let (
+            AssetStorage::Embedded {
+                ref archive_path,
+                codec,
+                ..
+            },
+            Some((expected_elems, expected_bytes)),
+        ) = (&spec.storage, plan)
+        {
+            let meta = archive
+                .entry_meta(archive_path)
+                .ok_or_else(|| ArchiveError::EntryNotFound(archive_path.clone()))?;
+            charge_budget(
+                &mut decoded_total,
+                meta.uncompressed_size.max(expected_bytes),
+            )?;
             let encoded = archive.read_entry(archive_path)?;
             let data = match codec {
                 ArrayCodec::RawF32Le
                 | ArrayCodec::ShuffleDeltaDeflateF32
-                | ArrayCodec::BitGroomedShuffleDeltaDeflateF32 { .. } => {
-                    ArrayData::F32(decode_f32_array(&encoded, codec, expected_elems)?)
-                }
-                ArrayCodec::RawF64Le | ArrayCodec::ShuffleDeltaDeflateF64 => {
-                    ArrayData::F64(decode_f64_array(&encoded, codec, expected_elems)?)
-                }
+                | ArrayCodec::BitGroomedShuffleDeltaDeflateF32 { .. } => ArrayData::F32(
+                    decode_f32_array_with_limits(&encoded, *codec, expected_elems, &limits)?,
+                ),
+                ArrayCodec::RawF64Le | ArrayCodec::ShuffleDeltaDeflateF64 => ArrayData::F64(
+                    decode_f64_array_with_limits(&encoded, *codec, expected_elems, &limits)?,
+                ),
             };
-            if data.byte_len() != byte_len {
-                return Err(ProjectError::Archive(ArchiveError::SizeMismatch {
-                    name: archive_path.clone(),
-                    expected: byte_len,
-                    actual: data.byte_len(),
-                }));
-            }
             let actual_sha = data.sha256_hex();
             if !spec.sha256.eq_ignore_ascii_case(&actual_sha) {
                 return Err(ProjectError::IntegrityMismatch {
@@ -930,87 +1129,360 @@ fn sanitize_relative_path(path: &str) -> String {
     }
     let is_abs = trimmed.starts_with('/')
         || trimmed.starts_with('\\')
-        || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':');
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("~\\")
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':');
     if is_abs || trimmed.contains("..") || trimmed.contains('\\') {
         let base = trimmed
             .rsplit(['/', '\\'])
-            .find(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+            .find(|seg| !seg.is_empty() && *seg != "." && *seg != ".." && *seg != "~")
             .unwrap_or("spectrum.bin");
-        return base.to_string();
+        return scrub_path_tokens(base);
     }
-    trimmed.to_string()
+    let scrubbed = scrub_path_tokens(trimmed);
+    if scrubbed == "[redacted-path]" {
+        let base = trimmed
+            .rsplit(['/', '\\'])
+            .find(|seg| !seg.is_empty() && *seg != "." && *seg != ".." && *seg != "~")
+            .unwrap_or("spectrum.bin");
+        base.to_string()
+    } else {
+        scrubbed
+    }
 }
 
-fn scrub_json_paths(value: &mut Value) {
+fn has_private_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "private",
+        "secret",
+        "confidential",
+        "unpublished",
+        "embargo",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_private_json_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    lower == "private_notes"
+        || lower == "private_note"
+        || lower.starts_with("private_")
+        || lower.starts_with("secret")
+        || lower.starts_with("confidential")
+}
+
+fn contains_path_or_private_tag(text: &str) -> bool {
+    text.contains('/')
+        || text.contains('\\')
+        || text.contains('~')
+        || has_private_marker(text)
+        || scrub_path_tokens(text) != text
+}
+
+fn scrub_json_paths(value: &mut Value, strip_private_keys: bool) {
     match value {
         Value::String(s) => {
             *s = scrub_path_tokens(s);
         }
         Value::Array(arr) => {
             for item in arr {
-                scrub_json_paths(item);
+                scrub_json_paths(item, strip_private_keys);
             }
         }
         Value::Object(map) => {
-            for v in map.values_mut() {
-                scrub_json_paths(v);
+            let old = std::mem::take(map);
+            for (k, mut v) in old {
+                if strip_private_keys && is_private_json_key(&k) {
+                    continue;
+                }
+                scrub_json_paths(&mut v, strip_private_keys);
+                let mut clean_k = scrub_path_tokens(&k);
+                if clean_k != k {
+                    let base = clean_k.clone();
+                    let mut n = 2usize;
+                    while map.contains_key(&clean_k) {
+                        clean_k = format!("{base}#{n}");
+                        n += 1;
+                    }
+                }
+                map.insert(clean_k, v);
             }
         }
         _ => {}
     }
 }
 
+fn scrub_host_user_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(['\r', '\n']) {
+        let line = &rest[..pos];
+        out.push_str(&scrub_host_user_line(line));
+        if rest[pos..].starts_with("\r\n") {
+            out.push_str("\r\n");
+            rest = &rest[pos + 2..];
+        } else {
+            let ch_len = rest[pos..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&rest[pos..pos + ch_len]);
+            rest = &rest[pos + ch_len..];
+        }
+    }
+    out.push_str(&scrub_host_user_line(rest));
+    out
+}
+
+fn scrub_host_user_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let bytes = line.as_bytes();
+    while i < bytes.len() {
+        let rem = &line[i..];
+        let lower_rem = rem.to_ascii_lowercase();
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if prev_ok {
+            if let Some(kw_len) = ["hostname=", "host=", "username=", "user="]
+                .iter()
+                .find(|kw| lower_rem.starts_with(*kw))
+                .map(|kw| kw.len())
+            {
+                let val_start = i + kw_len;
+                let val_end = line[val_start..]
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, ')' | ']' | '}' | '"' | '\'' | ',' | ';')
+                    })
+                    .map(|off| val_start + off)
+                    .unwrap_or(line.len());
+                out.push_str(&line[i..val_start]);
+                out.push_str("[redacted]");
+                i = val_end;
+                continue;
+            }
+        }
+        // Redact bare `user@host` tokens (never touch email-free prose or spaces).
+        if bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_' | b'-') {
+            let tok_end = line[i..]
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';'
+                        )
+                })
+                .map(|off| i + off)
+                .unwrap_or(line.len());
+            let tok = &line[i..tok_end];
+            if let Some((u, h)) = tok.split_once('@') {
+                if !u.is_empty() && !h.is_empty() && !h.contains('@') && !tok.contains("://") {
+                    out.push_str("[redacted-user]");
+                    i = tok_end;
+                    continue;
+                }
+            }
+            out.push_str(tok);
+            i = tok_end;
+            continue;
+        }
+        let ch_len = rem.chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&line[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 fn scrub_path_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(['\r', '\n']) {
+        let line = &rest[..pos];
+        out.push_str(&scrub_path_line(line));
+        if rest[pos..].starts_with("\r\n") {
+            out.push_str("\r\n");
+            rest = &rest[pos + 2..];
+        } else {
+            let ch_len = rest[pos..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&rest[pos..pos + ch_len]);
+            rest = &rest[pos + ch_len..];
+        }
+    }
+    out.push_str(&scrub_path_line(rest));
+    out
+}
+
+#[inline]
+fn starts_with_ascii_ignore_case(s: &str, prefix: &[u8]) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn scrub_path_line(line: &str) -> String {
     const UNIX_PREFIXES: &[&str] = &[
         "/Users/",
+        "/Volumes/",
         "/home/",
+        "/data/",
+        "/scratch/",
+        "/work/",
         "/tmp/",
         "/var/",
         "/private/",
         "/opt/",
         "/root/",
         "/mnt/",
-        "/Volumes/",
         "/etc/",
+        "/media/",
+        "/srv/",
     ];
-    let mut out_parts = Vec::new();
-    for token in text.split_whitespace() {
-        let leading_len = token
-            .find(|c: char| !matches!(c, '(' | '[' | '"' | '\''))
-            .unwrap_or(token.len());
-        let trailing_start = token
-            .rfind(|c: char| !matches!(c, ')' | ']' | '"' | '\'' | ',' | ';'))
-            .map(|i| i + token[i..].chars().next().map(char::len_utf8).unwrap_or(0))
-            .unwrap_or(leading_len);
-        let (lead, core, trail) = if leading_len <= trailing_start {
-            (
-                &token[..leading_len],
-                &token[leading_len..trailing_start],
-                &token[trailing_start..],
-            )
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rem = &line[i..];
+        let prev = if i == 0 {
+            None
         } else {
-            ("", token, "")
+            line[..i].chars().next_back()
         };
-        let lower = core.to_ascii_lowercase();
-        let is_unix_path = UNIX_PREFIXES.iter().any(|p| core.starts_with(p));
-        let is_win_path = core.len() >= 3
-            && core.as_bytes()[0].is_ascii_alphabetic()
-            && core.as_bytes()[1] == b':'
-            && (core.as_bytes()[2] == b'\\' || core.as_bytes()[2] == b'/');
-        let is_file_url = lower.starts_with("file://");
-        if is_unix_path || is_win_path || is_file_url {
-            out_parts.push(format!("{lead}[redacted-path]{trail}"));
-        } else {
-            out_parts.push(token.to_string());
+        let prev_is_alnum = prev.is_some_and(|c| c.is_ascii_alphanumeric());
+        let prev_quote = prev.filter(|c| matches!(c, '"' | '\''));
+
+        // Skip `http://` and `https://` URLs so `/data/` inside remote links is not corrupted.
+        if !prev_is_alnum
+            && (starts_with_ascii_ignore_case(rem, b"https://")
+                || starts_with_ascii_ignore_case(rem, b"http://"))
+        {
+            let url_end = rem
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, ')' | ']' | '}' | '"' | '\'' | ',' | ';' | '>' | '<')
+                })
+                .map(|off| i + off)
+                .unwrap_or(line.len());
+            out.push_str(&line[i..url_end]);
+            i = url_end;
+            continue;
         }
+
+        let is_file_url = !prev_is_alnum && starts_with_ascii_ignore_case(rem, b"file://");
+        let is_win_drive = !prev_is_alnum
+            && rem.len() >= 3
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/');
+        let is_unc = prev != Some('\\')
+            && rem.starts_with("\\\\")
+            && rem.len() >= 4
+            && !matches!(bytes[i + 2], b'\\' | b' ' | b'\t')
+            && rem[2..].contains('\\');
+        let is_tilde = !prev_is_alnum
+            && (rem.starts_with("~/") || rem.starts_with("~\\"))
+            && prev != Some('/')
+            && prev != Some('\\');
+        let is_unix_root =
+            !prev_is_alnum && prev != Some('.') && UNIX_PREFIXES.iter().any(|p| rem.starts_with(p));
+
+        if is_file_url || is_win_drive || is_unc || is_tilde || is_unix_root {
+            let sep = if is_win_drive && bytes[i + 2] == b'\\' || is_unc || rem.starts_with("~\\") {
+                '\\'
+            } else {
+                '/'
+            };
+            let end = scan_path_end(line, i, sep, prev_quote);
+            out.push_str("[redacted-path]");
+            i = end;
+            continue;
+        }
+
+        let ch_len = rem.chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&line[i..i + ch_len]);
+        i += ch_len;
     }
-    if text.contains(char::is_whitespace) {
-        out_parts.join(" ")
-    } else if out_parts.len() == 1 {
-        out_parts.into_iter().next().unwrap_or_default()
-    } else {
-        text.to_string()
+    out
+}
+
+fn scan_path_end(
+    line: &str,
+    start: usize,
+    primary_sep: char,
+    opening_quote: Option<char>,
+) -> usize {
+    const PROSE_CONNECTORS: &[&str] = &[
+        " and ", " or ", " with ", " to ", " from ", " for ", " at ", " in ", " on ", " is ",
+        " was ", " as ", " by ", " -> ", " | ",
+    ];
+    let mut i = start;
+    let bytes = line.as_bytes();
+    while i < bytes.len() {
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        if let Some(q) = opening_quote {
+            if ch == q {
+                return i;
+            }
+            if matches!(ch, '\r' | '\n') {
+                return i;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if matches!(
+            ch,
+            ')' | ']' | '}' | '"' | '\'' | ',' | ';' | '>' | '<' | '\r' | '\n'
+        ) {
+            return i;
+        }
+        if ch == ' ' || ch == '\t' {
+            let tail = &line[i..];
+            let lower_tail = tail.to_ascii_lowercase();
+            if PROSE_CONNECTORS
+                .iter()
+                .any(|conn| lower_tail.starts_with(conn))
+            {
+                return i;
+            }
+            // Look ahead before the next hard delimiter/connector: continue only if another
+            // path separator appears (handles spaces inside folder/user names like `/Users/Jane Doe/foo`).
+            let next_stop = tail
+                .find(|c: char| {
+                    matches!(
+                        c,
+                        ')' | ']' | '}' | '"' | '\'' | ',' | ';' | '>' | '<' | '\r' | '\n'
+                    )
+                })
+                .unwrap_or(tail.len());
+            let mut seg = &tail[..next_stop];
+            let lower_seg = seg.to_ascii_lowercase();
+            for conn in PROSE_CONNECTORS {
+                if let Some(pos) = lower_seg.find(conn) {
+                    seg = &seg[..pos.min(seg.len())];
+                }
+            }
+            let after_ws = seg.trim_start();
+            // Do not swallow a separate path starting right after whitespace (e.g. `~/a ~/b`).
+            if after_ws.starts_with("~/")
+                || after_ws.starts_with("~\\")
+                || after_ws.starts_with("\\\\")
+                || after_ws.starts_with('/')
+                || (after_ws.len() >= 3
+                    && after_ws.as_bytes()[0].is_ascii_alphabetic()
+                    && after_ws.as_bytes()[1] == b':'
+                    && (after_ws.as_bytes()[2] == b'\\' || after_ws.as_bytes()[2] == b'/'))
+                || starts_with_ascii_ignore_case(after_ws, b"file://")
+            {
+                return i;
+            }
+            if seg.contains(primary_sep) || seg.contains('/') || seg.contains('\\') {
+                i += ch.len_utf8();
+                continue;
+            }
+            return i;
+        }
+        i += ch.len_utf8();
     }
+    i
 }
 
 // ============================================================================
@@ -1331,6 +1803,162 @@ pub struct RelinkReport {
     pub missing: Vec<String>,
 }
 
+/// Pure-Rust streaming FIPS 180-4 SHA-256 hasher for bounded file hashing without buffering whole files.
+#[cfg(not(target_arch = "wasm32"))]
+struct StreamingSha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StreamingSha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress_block(h: &mut [u32; 8], chunk: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for (&ki, &wi) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(ki)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress_block(&mut self.h, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().expect("64-byte slice");
+            Self::compress_block(&mut self.h, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..].fill(0);
+            Self::compress_block(&mut self.h, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress_block(&mut self.h, &self.buf);
+
+        let mut hex = String::with_capacity(64);
+        for word in self.h {
+            hex.push_str(&format!("{word:08x}"));
+        }
+        hex
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stream_sha256_file(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    let mut hasher = StreamingSha256::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        total = total.checked_add(n as u64)?;
+        if total > max_bytes {
+            return None;
+        }
+        hasher.update(&chunk[..n]);
+    }
+    Some(hasher.finalize_hex())
+}
+
 /// Attempt to locate missing linked spectra under `search_dirs` by filename + SHA-256 match.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn relink_missing_spectra(
@@ -1338,6 +1966,10 @@ pub fn relink_missing_spectra(
     search_dirs: &[PathBuf],
 ) -> RelinkReport {
     let mut report = RelinkReport::default();
+    let canon_dirs: Vec<PathBuf> = search_dirs
+        .iter()
+        .filter_map(|d| fs::canonicalize(d).ok().filter(|p| p.is_dir()))
+        .collect();
 
     for spec in &mut project.spectra {
         let AssetStorage::Linked {
@@ -1349,60 +1981,69 @@ pub fn relink_missing_spectra(
             continue;
         };
 
-        let target_name = Path::new(relative_path.as_str())
-            .file_name()
-            .or_else(|| {
-                original_path_hint
-                    .as_deref()
-                    .and_then(|h| Path::new(h).file_name())
-            })
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
-
-        if target_name.is_empty() {
+        // Strictly reject unsafe relative paths (`..`, absolute, drive prefixes, backslashes).
+        if Path::new(relative_path.as_str()).is_absolute()
+            || validate_zip_entry_path(relative_path.as_str()).is_err()
+        {
             report.missing.push(spec.id.clone());
             continue;
         }
 
-        let mut candidates = Vec::new();
-        for dir in search_dirs {
-            let direct = dir.join(relative_path.as_str());
-            if direct.is_file() {
-                candidates.push((dir.as_path(), direct));
-            }
-            collect_matching_files(dir, &target_name, 0, 3, &mut candidates);
+        let target_name = Path::new(relative_path.as_str())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+
+        if target_name.is_empty() || target_name == "." || target_name == ".." {
+            report.missing.push(spec.id.clone());
+            continue;
         }
 
-        // Deduplicate candidate paths preserving search-dir order.
+        let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for dir_canon in &canon_dirs {
+            let direct = dir_canon.join(relative_path.as_str());
+            if let Ok(cand_canon) = fs::canonicalize(&direct) {
+                if cand_canon.starts_with(dir_canon) && cand_canon.is_file() {
+                    candidates.push((dir_canon.clone(), cand_canon));
+                }
+            }
+            collect_matching_files(dir_canon, &target_name, 0, 3, &mut candidates);
+        }
+
+        // Deduplicate canonical candidate paths preserving search-dir order.
         let mut seen = BTreeSet::new();
         candidates.retain(|(_, p)| seen.insert(p.clone()));
 
         let mut matched = false;
-        for (root_dir, cand) in candidates {
-            let Ok(bytes) = fs::read(&cand) else {
+        for (dir_canon, cand_canon) in candidates {
+            if !cand_canon.starts_with(&dir_canon) {
+                continue;
+            }
+            let Some(actual_sha) = stream_sha256_file(&cand_canon, DEFAULT_MAX_ENTRY_BYTES) else {
                 continue;
             };
-            let actual_sha = sha256_hex(&bytes);
             if actual_sha.eq_ignore_ascii_case(expected_sha256) {
-                let rel = cand
-                    .strip_prefix(root_dir)
+                let rel = cand_canon
+                    .strip_prefix(&dir_canon)
                     .ok()
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| target_name.clone());
-                *relative_path = rel.clone();
-                *original_path_hint = Some(cand.to_string_lossy().to_string());
+                let safe_rel = sanitize_relative_path(&rel);
+                *relative_path = safe_rel.clone();
+                *original_path_hint = Some(safe_rel.clone());
                 report.relinked.push(RelinkedSpectrum {
                     spectrum_id: spec.id.clone(),
-                    matched_path: cand,
-                    new_relative_path: rel,
+                    matched_path: cand_canon,
+                    new_relative_path: safe_rel,
                 });
                 matched = true;
                 break;
             } else {
                 report.hash_mismatches.push(RelinkHashMismatch {
                     spectrum_id: spec.id.clone(),
-                    candidate_path: cand,
+                    candidate_path: cand_canon,
                     expected_sha256: expected_sha256.clone(),
                     actual_sha256: actual_sha,
                 });
@@ -1419,14 +2060,14 @@ pub fn relink_missing_spectra(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn collect_matching_files<'a>(
-    dir: &'a Path,
+fn collect_matching_files(
+    dir_canon: &Path,
     file_name: &str,
     depth: usize,
     max_depth: usize,
-    out: &mut Vec<(&'a Path, PathBuf)>,
+    out: &mut Vec<(PathBuf, PathBuf)>,
 ) {
-    let mut stack = vec![(dir.to_path_buf(), depth)];
+    let mut stack = vec![(dir_canon.to_path_buf(), depth)];
     while let Some((cur, d)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&cur) else {
             continue;
@@ -1436,12 +2077,23 @@ fn collect_matching_files<'a>(
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
+            if ft.is_symlink() {
+                continue;
+            }
             if ft.is_file() {
                 if path.file_name().and_then(|n| n.to_str()) == Some(file_name) {
-                    out.push((dir, path));
+                    if let Ok(cand_canon) = fs::canonicalize(&path) {
+                        if cand_canon.starts_with(dir_canon) && cand_canon.is_file() {
+                            out.push((dir_canon.to_path_buf(), cand_canon));
+                        }
+                    }
                 }
             } else if ft.is_dir() && d < max_depth {
-                stack.push((path, d + 1));
+                if let Ok(sub_canon) = fs::canonicalize(&path) {
+                    if sub_canon.starts_with(dir_canon) {
+                        stack.push((sub_canon, d + 1));
+                    }
+                }
             }
         }
     }
@@ -1931,7 +2583,61 @@ pub struct ShareFragmentEncoded {
     pub exceeds_warn_threshold: bool,
 }
 
-/// Encode a project snapshot (metadata, session, molecule, recipes) as a `#p=v1:` URL fragment.
+#[derive(Serialize)]
+struct CompactShareProject<'a> {
+    schema_version: u32,
+    project_id: &'a str,
+    title: &'a str,
+    description: &'a str,
+    authors: &'a [String],
+    tags: &'a [String],
+    created_utc: &'a str,
+    updated_utc: &'a str,
+    ferric_version: &'a str,
+    kind: ProjectKind,
+    storage_mode: StorageMode,
+    session: &'a WorkbenchSessionState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    small_molecule: &'a Option<Value>,
+    spectra: &'a [SpectrumAsset],
+    provenance: &'a [ProvenanceEvent],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    private_notes: &'a Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CompactShareProjectOwned {
+    schema_version: u32,
+    project_id: String,
+    title: String,
+    description: String,
+    #[serde(default)]
+    authors: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    created_utc: String,
+    #[serde(default)]
+    updated_utc: String,
+    ferric_version: String,
+    kind: ProjectKind,
+    storage_mode: StorageMode,
+    // Accept legacy `#p=v1:` fragments carrying a redundant `manifest` object or null; rebuilt deterministically.
+    #[serde(default)]
+    #[allow(dead_code)]
+    manifest: Option<Value>,
+    session: WorkbenchSessionState,
+    #[serde(default)]
+    small_molecule: Option<Value>,
+    #[serde(default)]
+    spectra: Vec<SpectrumAsset>,
+    #[serde(default)]
+    provenance: Vec<ProvenanceEvent>,
+    #[serde(default)]
+    private_notes: Option<String>,
+}
+
+/// Encode a sanitized blind-review project snapshot (omitting redundant `manifest`) as a `#p=v1:` URL fragment.
 pub fn encode_share_fragment(
     project: &FerricProject,
 ) -> Result<ShareFragmentEncoded, ProjectError> {
@@ -1944,13 +2650,30 @@ pub fn encode_share_fragment(
         .session
         .validate_invariants()
         .map_err(ProjectError::InvalidSession)?;
-    let mut compact = project.clone();
+    let mut compact = project.sanitize_for_sharing(SanitizeOptions::default());
     for spec in &mut compact.spectra {
         spec.inline_data = None;
     }
-    compact.sync_manifest();
+    let wire = CompactShareProject {
+        schema_version: compact.schema_version,
+        project_id: &compact.project_id,
+        title: &compact.title,
+        description: &compact.description,
+        authors: &compact.authors,
+        tags: &compact.tags,
+        created_utc: &compact.created_utc,
+        updated_utc: &compact.updated_utc,
+        ferric_version: &compact.ferric_version,
+        kind: compact.kind,
+        storage_mode: compact.storage_mode,
+        session: &compact.session,
+        small_molecule: &compact.small_molecule,
+        spectra: &compact.spectra,
+        provenance: &compact.provenance,
+        private_notes: &compact.private_notes,
+    };
 
-    let json_bytes = serde_json::to_vec(&compact).map_err(|e| ProjectError::Json(e.to_string()))?;
+    let json_bytes = serde_json::to_vec(&wire).map_err(|e| ProjectError::Json(e.to_string()))?;
     let compressed = deflate_bytes(&json_bytes, 9)?;
     let fragment = format!("{SHARE_FRAGMENT_PREFIX}{}", base64url_encode(&compressed));
     let byte_len = fragment.len();
@@ -1990,7 +2713,18 @@ pub fn decode_share_fragment(fragment: &str) -> Result<FerricProject, ProjectErr
     }
     let compressed = base64url_decode(payload_b64)
         .map_err(|e| ProjectError::ShareFragmentInvalid(e.to_string()))?;
-    let (json_bytes, exceeded) = inflate_bytes_bounded(&compressed, SHARE_FRAGMENT_MAX_JSON_BYTES)?;
+    let (json_bytes, exceeded) = inflate_bytes_bounded(&compressed, SHARE_FRAGMENT_MAX_JSON_BYTES)
+        .map_err(|e| match e {
+            ArchiveError::CompressionBomb {
+                compressed,
+                uncompressed,
+                ..
+            } => ProjectError::ShareFragmentBomb {
+                compressed: compressed as usize,
+                uncompressed: uncompressed as usize,
+            },
+            other => ProjectError::Archive(other),
+        })?;
     if exceeded {
         return Err(ProjectError::ShareFragmentBomb {
             compressed: compressed.len(),
@@ -2006,17 +2740,28 @@ pub fn decode_share_fragment(fragment: &str) -> Result<FerricProject, ProjectErr
             });
         }
     }
-    let mut project: FerricProject =
+    let wire: CompactShareProjectOwned =
         serde_json::from_slice(&json_bytes).map_err(|e| ProjectError::Json(e.to_string()))?;
-    if project.schema_version != PROJECT_SCHEMA_VERSION {
-        return Err(ProjectError::UnsupportedSchemaVersion(
-            project.schema_version,
-        ));
+    if wire.schema_version != PROJECT_SCHEMA_VERSION {
+        return Err(ProjectError::UnsupportedSchemaVersion(wire.schema_version));
     }
-    project
-        .session
+    wire.session
         .validate_invariants()
         .map_err(ProjectError::InvalidSession)?;
+    let mut project = FerricProject::new(wire.project_id, wire.title, wire.session);
+    project.schema_version = wire.schema_version;
+    project.description = wire.description;
+    project.authors = wire.authors;
+    project.tags = wire.tags;
+    project.created_utc = wire.created_utc;
+    project.updated_utc = wire.updated_utc;
+    project.ferric_version = wire.ferric_version;
+    project.kind = wire.kind;
+    project.storage_mode = wire.storage_mode;
+    project.small_molecule = wire.small_molecule;
+    project.spectra = wire.spectra;
+    project.provenance = wire.provenance;
+    project.private_notes = wire.private_notes;
     project.sync_manifest();
     Ok(project)
 }
@@ -2048,7 +2793,7 @@ pub fn validate_remote_project_url(raw: &str) -> Result<ValidatedRemoteUrl, Proj
             "URL contains whitespace, control characters, or backslashes".into(),
         ));
     }
-    if trimmed.len() < 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+    if !starts_with_ascii_ignore_case(trimmed, b"https://") {
         return Err(ProjectError::InvalidRemoteUrl(
             "only https:// URLs are permitted".into(),
         ));
@@ -2174,18 +2919,26 @@ fn parse_port(port_str: &str) -> Result<u16, ProjectError> {
     Ok(port)
 }
 
+fn is_numeric_ipv4_label(p: &str) -> bool {
+    if p.is_empty() {
+        return false;
+    }
+    if p.starts_with("0x") || p.starts_with("0X") {
+        // Reject bare `0x` as well as `0x` followed by hex digits (`^0[xX][0-9a-fA-F]*$`).
+        return p[2..].bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if p.len() > 1 && p.starts_with('0') && p[1..].bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return true;
+    }
+    p.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_ambiguous_numeric_ipv4(host: &str) -> bool {
     let parts: Vec<&str> = host.split('.').collect();
     if parts.is_empty() || parts.len() > 4 {
         return false;
     }
-    parts.iter().all(|p| {
-        !p.is_empty()
-            && (p.bytes().all(|b| b.is_ascii_digit())
-                || (p.starts_with("0x")
-                    && p.len() > 2
-                    && p[2..].bytes().all(|b| b.is_ascii_hexdigit())))
-    })
+    parts.iter().all(|p| is_numeric_ipv4_label(p))
 }
 
 fn validate_hostname(host: &str) -> Result<(), ProjectError> {
@@ -2238,10 +2991,13 @@ fn reject_non_public_ipv4(ip: Ipv4Addr) -> Result<(), ProjectError> {
 }
 
 fn reject_non_public_ipv6(ip: Ipv6Addr) -> Result<(), ProjectError> {
-    if let Some(mapped_v4) = ip.to_ipv4_mapped() {
-        return reject_non_public_ipv4(mapped_v4);
+    if ip.to_ipv4_mapped().is_some() {
+        return Err(ProjectError::InvalidRemoteUrl(format!(
+            "IPv4-mapped IPv6 address [{ip}] is forbidden"
+        )));
     }
     let segs = ip.segments();
+    let is_ipv4_translated = segs[0..6] == [0, 0, 0, 0, 0xffff, 0];
     let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
     let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
     let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
@@ -2252,6 +3008,7 @@ fn reject_non_public_ipv6(ip: Ipv6Addr) -> Result<(), ProjectError> {
     if ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
+        || is_ipv4_translated
         || is_unique_local
         || is_link_local
         || is_site_local

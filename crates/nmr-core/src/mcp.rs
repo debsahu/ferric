@@ -5950,6 +5950,7 @@ impl McpServer {
             strip_authors,
             strip_timestamps,
             strip_private_notes,
+            strip_title: blind_review,
         };
         let sanitized = project.sanitize_for_sharing(opts);
         let out_bytes = match save_project_bytes(&sanitized) {
@@ -10848,8 +10849,31 @@ fn write_project_atomic_mcp(
         if overwrite {
             fs::rename(&tmp_path, path)?;
         } else {
-            fs::hard_link(&tmp_path, path)?;
-            let _ = fs::remove_file(&tmp_path);
+            match fs::hard_link(&tmp_path, path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Unsupported
+                            | io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    let _ = fs::remove_file(&tmp_path);
+                    let mut dst = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)?;
+                    if let Err(werr) = dst.write_all(bytes).and_then(|()| dst.sync_all()) {
+                        drop(dst);
+                        let _ = fs::remove_file(path);
+                        return Err(werr);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     })();
@@ -10939,7 +10963,7 @@ pub fn project_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: "project_export_share_link".to_string(),
-            description: "Encode a sandboxed .ferric project snapshot as a zero-server #p=v1: URL fragment (never fetches base_url; rejects fragments > 64 KiB).".to_string(),
+            description: "Encode a sanitized blind-review snapshot of a sandboxed .ferric project as a zero-server #p=v1: URL fragment (never fetches base_url; rejects fragments > 64 KiB).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

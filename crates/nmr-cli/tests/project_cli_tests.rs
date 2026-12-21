@@ -442,7 +442,8 @@ fn test_relink_verifies_sha256_and_rejects_mismatches() {
             ..
         } => {
             assert_eq!(relative_path, "hsqc.bin");
-            assert!(original_path_hint.as_deref().unwrap().contains("good_root"));
+            assert_eq!(original_path_hint.as_deref(), Some("hsqc.bin"));
+            assert!(!original_path_hint.as_deref().unwrap().contains("good_root"));
         }
         other => panic!("expected Linked storage, got {other:?}"),
     }
@@ -472,7 +473,7 @@ fn test_share_link_ok_warn_and_hard_cap() {
     assert!(frag.starts_with(SHARE_FRAGMENT_PREFIX));
     assert_eq!(val["exceeds_warn_threshold"], false);
     let decoded = decode_share_fragment(frag).unwrap();
-    assert_eq!(decoded.title, small_proj.title);
+    assert_eq!(decoded.title, "[redacted-title]");
 
     // 2. Medium high-entropy project: > 8 KiB warning on stderr, still exits 0
     let medium = tmp.join("medium.ferric");
@@ -512,4 +513,160 @@ fn test_share_link_ok_warn_and_hard_cap() {
         "stderr: {}",
         String::from_utf8_lossy(&r_huge.stderr)
     );
+}
+
+#[test]
+fn test_pack_linked_preserves_dynamics_recipes_and_rejects_embedded() {
+    let tmp = TempDir::new("b4_linked");
+    let init_path = tmp.join("a.ferric");
+    let linked_path = tmp.join("linked.ferric");
+
+    let init_out = run_ferric(&[
+        "project",
+        "init",
+        init_path.to_str().unwrap(),
+        "--from-starter",
+        "dynamics-t1-t2-hetnoe",
+    ]);
+    assert!(
+        init_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    // Inspect must NOT append " (a)" filename stem to starter title.
+    let insp = run_ferric(&["project", "inspect", init_path.to_str().unwrap()]);
+    assert!(insp.status.success());
+    let insp_stdout = String::from_utf8_lossy(&insp.stdout);
+    assert!(
+        insp_stdout.contains("Title: Dynamics T1 / T2 / hetNOE\n"),
+        "unexpected inspect output: {insp_stdout}"
+    );
+    assert!(!insp_stdout.contains(" (a)"));
+    let init_proj = load_project_file(&init_path).unwrap();
+    assert_eq!(init_proj.project_id, "dynamics-t1-t2-hetnoe");
+
+    // Pack --mode linked preserves all 5 recipes intact and round-trips.
+    let pack_out = run_ferric(&[
+        "project",
+        "pack",
+        init_path.to_str().unwrap(),
+        linked_path.to_str().unwrap(),
+        "--mode",
+        "linked",
+    ]);
+    assert!(
+        pack_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    let packed = load_project_file(&linked_path).unwrap();
+    assert_eq!(packed.spectra.len(), 5);
+    for spec in &packed.spectra {
+        assert!(
+            matches!(spec.storage, AssetStorage::RegenerateFromRecipe { .. }),
+            "expected recipe preserved for {}, got {:?}",
+            spec.id,
+            spec.storage
+        );
+    }
+
+    // Packing an embedded spectrum without a backing file path into --mode linked must fail clearly.
+    let emb_path = tmp.join("emb.ferric");
+    let bad_linked = tmp.join("bad_linked.ferric");
+    create_embedded_f32_project(&emb_path, 64);
+    let bad_out = run_ferric(&[
+        "project",
+        "pack",
+        emb_path.to_str().unwrap(),
+        bad_linked.to_str().unwrap(),
+        "--mode",
+        "linked",
+    ]);
+    assert!(!bad_out.status.success());
+    let stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        stderr.contains("--mode embedded") && stderr.contains("--mode auto-hybrid"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(!bad_linked.exists());
+}
+
+#[test]
+fn test_share_link_sanitizes_private_data_and_cli_strips_ansi() {
+    use serde_json::json;
+
+    let tmp = TempDir::new("b5_ansi");
+    let dirty_path = tmp.join("dirty.ferric");
+    let clean_path = tmp.join("clean.ferric");
+
+    let mut dirty = load_builtin_starting_point("blank-small-molecule").unwrap();
+    dirty.title = "Secret\x1b[31mRed\x1b]0;Evil\x07\u{202e}Project".into();
+    dirty.authors = vec!["Dr. Jane Doe\u{009b}31m".into()];
+    dirty.tags = vec!["tag\x1b[1m".into()];
+    dirty.private_notes = Some("CLI_PRIVATE_NOTE_TOKEN".into());
+    dirty.description =
+        "line1 /Users/Jane Doe/foo\nline2 ~/secret and \\\\host\\share and /data/exp".into();
+    dirty.small_molecule = Some(json!({
+        "/Users/Jane Doe/secret_key": "val",
+        "private_notes": "CLI_MOL_PRIVATE",
+        "smiles": "CCO"
+    }));
+    dirty.sync_manifest();
+    save_project_file(&dirty_path, &dirty).unwrap();
+
+    // CLI share-link emits strictly sanitized fragment (no private data leakage).
+    let share_out = run_ferric(&["project", "share-link", dirty_path.to_str().unwrap()]);
+    assert!(
+        share_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&share_out.stderr)
+    );
+    let frag = String::from_utf8_lossy(&share_out.stdout)
+        .trim()
+        .to_string();
+    let decoded = decode_share_fragment(&frag).expect("decode CLI share link");
+    assert_eq!(decoded.title, "[redacted-title]");
+    assert!(decoded.description.contains('\n'));
+    let raw_json = serde_json::to_string(&decoded).expect("serialize decoded");
+    for forbidden in [
+        "Dr. Jane Doe",
+        "CLI_PRIVATE_NOTE_TOKEN",
+        "CLI_MOL_PRIVATE",
+        "/Users/Jane Doe",
+        "~/secret",
+        "\\\\host\\share",
+        "/data/exp",
+        "secret_key",
+    ] {
+        assert!(
+            !raw_json.contains(forbidden),
+            "CLI share-link leaked {forbidden:?}: {raw_json}"
+        );
+    }
+
+    // CLI inspect & diff strip ANSI CSI/OSC, C1, and bidi characters.
+    let insp = run_ferric(&["project", "inspect", dirty_path.to_str().unwrap()]);
+    assert!(insp.status.success());
+    let insp_txt = String::from_utf8_lossy(&insp.stdout);
+    for bad in ["\x1b", "\x07", "\u{009b}", "\u{202e}"] {
+        assert!(
+            !insp_txt.contains(bad),
+            "inspect leaked control char {bad:?}"
+        );
+    }
+
+    let clean = load_builtin_starting_point("blank-small-molecule").unwrap();
+    save_project_file(&clean_path, &clean).unwrap();
+    let diff = run_ferric(&[
+        "project",
+        "diff",
+        dirty_path.to_str().unwrap(),
+        clean_path.to_str().unwrap(),
+    ]);
+    assert!(diff.status.success());
+    let diff_txt = String::from_utf8_lossy(&diff.stdout);
+    for bad in ["\x1b", "\x07", "\u{009b}", "\u{202e}"] {
+        assert!(!diff_txt.contains(bad), "diff leaked control char {bad:?}");
+    }
 }

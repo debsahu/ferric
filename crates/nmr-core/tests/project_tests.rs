@@ -792,9 +792,10 @@ fn all_eight_builtin_starting_points_round_trip() {
             frag.byte_len
         );
         let from_frag = decode_share_fragment(&frag.fragment).expect("decode fragment");
+        let expected_sanitized = proj.sanitize_for_sharing(SanitizeOptions::default());
         assert!(
-            diff_projects(&proj, &from_frag).is_empty(),
-            "starting point {id} changed on URL fragment round-trip"
+            diff_projects(&expected_sanitized, &from_frag).is_empty(),
+            "starting point {id} changed beyond blind-review sanitization on URL fragment round-trip"
         );
     }
     assert!(matches!(
@@ -902,7 +903,14 @@ fn validate_remote_project_url_ssrf_matrix() {
         "https://100.64.0.1/a.ferric",
         "https://224.0.0.1/a.ferric",
         "https://2130706433/a.ferric",
+        "https://2130706433/",
         "https://0x7f000001/a.ferric",
+        "https://0x7f000001/",
+        "https://127.0x.0x.1/",
+        "https://0x/",
+        "https://0X/",
+        "https://10.0x.0x.1/",
+        "https://192.168.0x.1/",
         "https://0177.0.0.1/a.ferric",
         "https://[::1]/a.ferric",
         "https://[::]/a.ferric",
@@ -911,6 +919,9 @@ fn validate_remote_project_url_ssrf_matrix() {
         "https://[fe80::1]/a.ferric",
         "https://[ff02::1]/a.ferric",
         "https://[::ffff:127.0.0.1]/a.ferric",
+        "https://[::ffff:127.0.0.1]/",
+        "https://[::ffff:7f00:1]/",
+        "https://[::ffff:93.184.216.34]/",
         "https://[::ffff:10.0.0.1]/a.ferric",
         "https://[2001:db8::1]/a.ferric",
         "https://zenodo.org\\evil/a.ferric",
@@ -925,4 +936,562 @@ fn validate_remote_project_url_ssrf_matrix() {
             "expected InvalidRemoteUrl for {url:?}"
         );
     }
+}
+
+#[test]
+fn b3_codec_bomb_shared_budget_duplicate_path_and_local_header_checks() {
+    use flate2::read::DeflateDecoder;
+    use std::io::Read;
+
+    // 1. Direct codec ratio bomb (> 100x with >= 64 KiB floor) rejected fast for f32 and f64.
+    let zeros_f32 = vec![0.0f32; 4 * 1024 * 1024]; // 16 MiB raw
+    let bomb_f32 =
+        encode_f32_array(&zeros_f32, ArrayCodec::ShuffleDeltaDeflateF32).expect("encode bomb f32");
+    assert!(bomb_f32.len() < 32 * 1024);
+    assert!(matches!(
+        decode_f32_array(
+            &bomb_f32,
+            ArrayCodec::ShuffleDeltaDeflateF32,
+            zeros_f32.len()
+        ),
+        Err(ArchiveError::CompressionBomb { .. })
+    ));
+
+    let zeros_f64 = vec![0.0f64; 2 * 1024 * 1024]; // 16 MiB raw
+    let bomb_f64 =
+        encode_f64_array(&zeros_f64, ArrayCodec::ShuffleDeltaDeflateF64).expect("encode bomb f64");
+    assert!(matches!(
+        decode_f64_array(
+            &bomb_f64,
+            ArrayCodec::ShuffleDeltaDeflateF64,
+            zeros_f64.len()
+        ),
+        Err(ArchiveError::CompressionBomb { .. })
+    ));
+
+    // 2. Small repetitive buffers (< 64 KiB floor) do NOT false-positive (spectrum + molecule.json).
+    let small_zeros = vec![0.0f32; 4096]; // 16 KiB < 64 KiB floor
+    let enc_small =
+        encode_f32_array(&small_zeros, ArrayCodec::ShuffleDeltaDeflateF32).expect("encode small");
+    let dec_small = decode_f32_array(
+        &enc_small,
+        ArrayCodec::ShuffleDeltaDeflateF32,
+        small_zeros.len(),
+    )
+    .expect("small repetitive spectrum must succeed");
+    assert_eq!(dec_small.len(), small_zeros.len());
+
+    let mut rep_proj =
+        FerricProject::new("rep", "Repetitive Mol", WorkbenchSessionState::default());
+    rep_proj.small_molecule = Some(json!({ "pad": "a".repeat(20_000) })); // ~20 KiB < 64 KiB floor
+    rep_proj.sync_manifest();
+    let rep_bytes = save_project_bytes(&rep_proj).expect("save repetitive molecule project");
+    let rep_loaded = load_project_bytes(&rep_bytes).expect("molecule.json under 64 KiB must load");
+    assert!(rep_loaded.small_molecule.is_some());
+
+    // 3. ~256 KB multi-spectrum codec bomb (17 x 16 MiB zeros -> 272 MiB > 256 MiB) rejected fast.
+    let mut bomb_proj = FerricProject::new("bomb", "Codec Bomb", WorkbenchSessionState::default());
+    let bomb_sha = sha256_hex(&vec![0u8; zeros_f32.len() * 4]);
+    let mut bomb_entries: Vec<(String, u16, Vec<u8>)> = Vec::new();
+    for i in 0..17 {
+        let entry_path = format!("spectra/{i:03}_z.bin");
+        bomb_proj.spectra.push(SpectrumAsset {
+            id: format!("s{i}"),
+            title: format!("S{i}"),
+            experiment: "1H".into(),
+            dims: vec![zeros_f32.len()],
+            sha256: bomb_sha.clone(),
+            storage: AssetStorage::Embedded {
+                archive_path: entry_path.clone(),
+                codec: ArrayCodec::ShuffleDeltaDeflateF32,
+                dims: vec![zeros_f32.len()],
+                byte_len: (zeros_f32.len() * 4) as u64,
+            },
+            storage_override: None,
+            codec_override: None,
+            notes: None,
+            inline_data: None,
+        });
+        bomb_entries.push((entry_path, 0, bomb_f32.clone()));
+    }
+    bomb_proj.sync_manifest();
+    let manifest_json = serde_json::to_vec(&bomb_proj.manifest).expect("manifest json");
+    let session_json = serde_json::to_vec(&bomb_proj.session).expect("session json");
+    let mut raw_entries: Vec<RawZipEntry<'_>> = vec![
+        ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+        ("manifest.json", 8, &manifest_json, None, None),
+        ("session.json", 8, &session_json, None, None),
+    ];
+    for (p, m, b) in &bomb_entries {
+        raw_entries.push((p.as_str(), *m, b.as_slice(), None, None));
+    }
+    let bomb_zip = build_raw_zip(&raw_entries);
+    assert!(
+        bomb_zip.len() < 512 * 1024,
+        "expected compact ~256 KB bomb archive, got {} bytes",
+        bomb_zip.len()
+    );
+    assert!(matches!(
+        load_project_bytes(&bomb_zip),
+        Err(ProjectError::Archive(ArchiveError::CompressionBomb { .. }))
+            | Err(ProjectError::Archive(ArchiveError::TotalTooLarge { .. }))
+    ));
+
+    // 4. Duplicate archive_path across manifest.spectra rejected before decoding.
+    let mut dup_proj = FerricProject::new("dup", "Dup Path", WorkbenchSessionState::default());
+    for i in 0..2 {
+        dup_proj.spectra.push(SpectrumAsset {
+            id: format!("dup_{i}"),
+            title: format!("Dup {i}"),
+            experiment: "1H".into(),
+            dims: vec![zeros_f32.len()],
+            sha256: bomb_sha.clone(),
+            storage: AssetStorage::Embedded {
+                archive_path: if i == 0 {
+                    "spectra/shared.bin".into()
+                } else {
+                    "SPECTRA/SHARED.BIN".into()
+                },
+                codec: ArrayCodec::ShuffleDeltaDeflateF32,
+                dims: vec![zeros_f32.len()],
+                byte_len: (zeros_f32.len() * 4) as u64,
+            },
+            storage_override: None,
+            codec_override: None,
+            notes: None,
+            inline_data: None,
+        });
+    }
+    dup_proj.sync_manifest();
+    let dup_manifest = serde_json::to_vec(&dup_proj.manifest).expect("dup manifest");
+    let dup_session = serde_json::to_vec(&dup_proj.session).expect("dup session");
+    let dup_zip = build_raw_zip(&[
+        ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+        ("manifest.json", 8, &dup_manifest, None, None),
+        ("session.json", 8, &dup_session, None, None),
+        ("spectra/shared.bin", 0, &bomb_f32, None, None),
+    ]);
+    assert!(matches!(
+        load_project_bytes(&dup_zip),
+        Err(ProjectError::Archive(ArchiveError::DuplicateEntry(_)))
+    ));
+
+    // 5. Shared total decoded-byte budget across ZIP entries + decoded arrays (each < max_entry_bytes and < 100x).
+    let mut noisy_vals = Vec::with_capacity(65_536); // 256 KiB raw f32
+    let mut rng: u64 = 0x1234_5678_9abc_def0;
+    for _ in 0..65_536 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        noisy_vals.push(((rng & 0xffff) as f32) * 0.001);
+    }
+    let noisy_enc =
+        encode_f32_array(&noisy_vals, ArrayCodec::ShuffleDeltaDeflateF32).expect("encode noisy");
+    let noisy_raw_len = (noisy_vals.len() * 4) as u64;
+    let noisy_sha = ArrayData::F32(noisy_vals.clone()).sha256_hex();
+    let mut budget_proj = FerricProject::new("budget", "Budget", WorkbenchSessionState::default());
+    for i in 0..3 {
+        budget_proj.spectra.push(SpectrumAsset {
+            id: format!("b{i}"),
+            title: format!("B{i}"),
+            experiment: "1H".into(),
+            dims: vec![noisy_vals.len()],
+            sha256: noisy_sha.clone(),
+            storage: AssetStorage::Embedded {
+                archive_path: format!("spectra/{i:03}_b.bin"),
+                codec: ArrayCodec::ShuffleDeltaDeflateF32,
+                dims: vec![noisy_vals.len()],
+                byte_len: noisy_raw_len,
+            },
+            storage_override: None,
+            codec_override: None,
+            notes: None,
+            inline_data: None,
+        });
+    }
+    budget_proj.sync_manifest();
+    let bm_json = serde_json::to_vec(&budget_proj.manifest).expect("bm");
+    let bs_json = serde_json::to_vec(&budget_proj.session).expect("bs");
+    let budget_zip = build_raw_zip(&[
+        ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+        ("manifest.json", 8, &bm_json, None, None),
+        ("session.json", 8, &bs_json, None, None),
+        ("spectra/000_b.bin", 0, &noisy_enc, None, None),
+        ("spectra/001_b.bin", 0, &noisy_enc, None, None),
+        ("spectra/002_b.bin", 0, &noisy_enc, None, None),
+    ]);
+    let tight_limits = ZipLimits {
+        max_entry_bytes: 512 * 1024,
+        max_total_bytes: 600 * 1024, // < 3 * 256 KiB (768 KiB)
+        max_compression_ratio: 100.0,
+        min_bomb_check_bytes: 64 * 1024,
+        ..ZipLimits::default()
+    };
+    assert!(matches!(
+        nmr_core::project::load_project_bytes_with_limits(&budget_zip, tight_limits),
+        Err(ProjectError::Archive(ArchiveError::TotalTooLarge { .. }))
+    ));
+
+    // 6. Local-header vs central-directory mismatch rejected (CRC, comp_size, uncomp_size).
+    let base_zip = build_raw_zip(&[("data.bin", 0, b"hello world", None, None)]);
+    // Flip local header CRC-32 (offset 14)
+    let mut bad_lh_crc = base_zip.clone();
+    bad_lh_crc[14] ^= 0x01;
+    assert!(matches!(
+        ZipArchive::open(&bad_lh_crc),
+        Err(ArchiveError::InvalidZip(_))
+    ));
+    // Flip local header compressed size (offset 18)
+    let mut bad_lh_comp = base_zip.clone();
+    bad_lh_comp[18] ^= 0x01;
+    assert!(matches!(
+        ZipArchive::open(&bad_lh_comp),
+        Err(ArchiveError::InvalidZip(_))
+    ));
+    // Flip local header uncompressed size (offset 22)
+    let mut bad_lh_uncomp = base_zip;
+    bad_lh_uncomp[22] ^= 0x01;
+    assert!(matches!(
+        ZipArchive::open(&bad_lh_uncomp),
+        Err(ArchiveError::InvalidZip(_))
+    ));
+
+    // 7. Unicode NFC/NFD, zero-width, and bidi duplicate folding.
+    let dup_nfd = build_raw_zip(&[
+        ("caf\u{00e9}.bin", 0, b"1", None, None),
+        ("cafe\u{0301}.bin", 0, b"2", None, None),
+    ]);
+    assert!(matches!(
+        ZipArchive::open(&dup_nfd),
+        Err(ArchiveError::DuplicateEntry(_))
+    ));
+    let dup_zw = build_raw_zip(&[
+        ("manifest.json", 0, b"{}", None, None),
+        ("mani\u{200b}fest.json", 0, b"{}", None, None),
+    ]);
+    assert!(matches!(
+        ZipArchive::open(&dup_zw),
+        Err(ArchiveError::DuplicateEntry(_))
+    ));
+    let dup_bidi = build_raw_zip(&[
+        ("manifest.json", 0, b"{}", None, None),
+        ("mani\u{202e}fest.json", 0, b"{}", None, None),
+    ]);
+    assert!(matches!(
+        ZipArchive::open(&dup_bidi),
+        Err(ArchiveError::DuplicateEntry(_))
+    ));
+
+    // Sanity check we can inflate a normal share fragment cleanly (smoke test).
+    let mut dec = DeflateDecoder::new(&enc_small[..]);
+    let mut raw = Vec::new();
+    let _ = dec.read_to_end(&mut raw).expect("inflate small");
+}
+
+#[test]
+fn b4_linked_mode_preserves_recipes_and_rejects_embedded_without_backing_path() {
+    let mut dyn_proj = load_builtin_starting_point("dynamics-t1-t2-hetnoe").expect("starter");
+    assert_eq!(dyn_proj.spectra.len(), 5);
+    dyn_proj.storage_mode = StorageMode::Linked;
+    let packed = save_project_bytes(&dyn_proj).expect("pack dynamics in linked mode");
+    let loaded = load_project_bytes(&packed).expect("reload linked dynamics");
+    assert_eq!(loaded.spectra.len(), 5);
+    for spec in &loaded.spectra {
+        assert!(
+            matches!(spec.storage, AssetStorage::RegenerateFromRecipe { .. }),
+            "expected recipe preserved for {}, got {:?}",
+            spec.id,
+            spec.storage
+        );
+    }
+
+    // Embedded spectrum with no backing link path must fail instead of inventing `<id>.bin`.
+    let mut emb = FerricProject::new("emb", "Embedded", WorkbenchSessionState::default());
+    emb.storage_mode = StorageMode::Embedded;
+    emb.spectra.push(SpectrumAsset {
+        id: "inmem".into(),
+        title: "InMem".into(),
+        experiment: "1H".into(),
+        dims: vec![4],
+        sha256: String::new(),
+        storage: AssetStorage::Linked {
+            relative_path: "inmem.bin".into(),
+            original_path_hint: None,
+            expected_sha256: String::new(),
+        },
+        storage_override: None,
+        codec_override: None,
+        notes: None,
+        inline_data: Some(ArrayData::F32(vec![1.0, 2.0, 3.0, 4.0])),
+    });
+    let emb_bytes = save_project_bytes(&emb).expect("save embedded");
+    let mut reloaded = load_project_bytes(&emb_bytes).expect("reload embedded");
+    reloaded.storage_mode = StorageMode::Linked;
+    let err = save_project_bytes(&reloaded).expect_err("linked mode must reject embedded");
+    let msg = err.to_string();
+    assert!(msg.contains("--mode embedded") && msg.contains("--mode auto-hybrid"));
+}
+
+#[test]
+fn b5_sanitize_hardening_and_compact_share_fragment_no_double_manifest() {
+    use flate2::read::DeflateDecoder;
+    use std::io::Read;
+
+    let mut session = WorkbenchSessionState::new("SecretProteinName", vec!["ALA".into()]);
+    session
+        .load_warnings
+        .push("loaded from /Users/Jane Doe/foo and ~/secret".into());
+    let mut proj = FerricProject::new("secret-id", "Top Secret Compound X", session);
+    proj.description =
+        "Line 1: /Users/Jane Doe/foo\nLine 2: path=/home/Jane Doe/bar and C:\\Users\\Jane Doe\\baz\r\nLine 3: ~/secret and \\\\host\\share\\exp\nLine 4: file=/data/exp and /scratch/run1\nLine 5: https://zenodo.org/data/123"
+            .into();
+    proj.authors = vec!["Dr. Jane Doe".into()];
+    proj.tags = vec!["public".into(), "unpublished-batch".into()];
+    proj.created_utc = "2026-12-01T10:00:00Z".into();
+    proj.updated_utc = "2026-12-02T10:00:00Z".into();
+    proj.private_notes = Some("ULTRA_PRIVATE_NOTE_TOKEN".into());
+    proj.small_molecule = Some(json!({
+        "/Users/Jane Doe/secret_key": "value_under_key",
+        "private_notes": "hidden_mol_note",
+        "secret_compound": "hidden_secret_compound",
+        "path_field": "file=\\\\host\\share\\raw.dx",
+        "home_field": "~/secret/mol.sdf",
+        "smiles": "CCO"
+    }));
+    proj.spectra.push(SpectrumAsset {
+        id: "private_run_1".into(),
+        title: "Confidential Title /Users/Jane Doe/foo".into(),
+        experiment: "1H_1D".into(),
+        dims: vec![16],
+        sha256: "deadbeef".into(),
+        storage: AssetStorage::RegenerateFromRecipe {
+            recipe: RegenerateRecipe {
+                kind: "analytical".into(),
+                source_ref: Some("/data/exp/private_run".into()),
+                params: json!({
+                    "/Users/Jane Doe/param_key": "val",
+                    "private_token": "MUST_NOT_LEAK",
+                    "dir": "/scratch/run1/sub"
+                }),
+            },
+        },
+        storage_override: None,
+        codec_override: None,
+        notes: Some("SPECTRUM_PRIVATE_NOTE".into()),
+        inline_data: None,
+    });
+    proj.provenance.push(ProvenanceEvent {
+        timestamp_utc: "2026-12-02T10:00:00Z".into(),
+        actor: Some("Dr. Jane Doe".into()),
+        action: "import by jdoe@labhost.local host=labbox user=jdoe from /Users/Jane Doe/foo"
+            .into(),
+        input_sha256: vec![],
+        output_sha256: None,
+        tool_version: "0.20.1".into(),
+        note: Some("PROVENANCE_PRIVATE_NOTE".into()),
+    });
+    proj.sync_manifest();
+
+    // 1. Direct sanitize_for_sharing(SanitizeOptions::default()).
+    let clean = proj.sanitize_for_sharing(SanitizeOptions::default());
+    assert!(
+        clean.description.contains('\n'),
+        "must preserve LF newlines"
+    );
+    assert!(
+        clean.description.contains("\r\n"),
+        "must preserve CRLF newlines"
+    );
+    assert!(
+        clean.description.contains("https://zenodo.org/data/123"),
+        "must preserve public https URL"
+    );
+    let clean_json = serde_json::to_string(&clean).expect("serialize sanitized");
+    for forbidden in [
+        "Top Secret Compound X",
+        "SecretProteinName",
+        "Dr. Jane Doe",
+        "ULTRA_PRIVATE_NOTE_TOKEN",
+        "SPECTRUM_PRIVATE_NOTE",
+        "PROVENANCE_PRIVATE_NOTE",
+        "hidden_mol_note",
+        "hidden_secret_compound",
+        "MUST_NOT_LEAK",
+        "unpublished-batch",
+        "private_run_1",
+        "Confidential Title",
+        "/Users/Jane Doe",
+        "Jane Doe",
+        "/home/Jane",
+        "C:\\Users\\",
+        "~/secret",
+        "\\\\host\\share",
+        "/data/exp",
+        "/scratch/run1",
+        "secret_key",
+        "param_key",
+        "jdoe@labhost.local",
+        "labbox",
+        "user=jdoe",
+    ] {
+        assert!(
+            !clean_json.contains(forbidden),
+            "sanitized output leaked {forbidden:?}:\n{clean_json}"
+        );
+    }
+
+    // 2. encode_share_fragment MUST auto-sanitize AND omit redundant `manifest`.
+    let encoded = encode_share_fragment(&proj).expect("encode share fragment");
+    let compressed = base64url_decode(encoded.fragment.strip_prefix("#p=v1:").expect("prefix"))
+        .expect("b64 decode");
+    let mut dec = DeflateDecoder::new(&compressed[..]);
+    let mut frag_json_bytes = Vec::new();
+    dec.read_to_end(&mut frag_json_bytes).expect("inflate");
+    let frag_json_str = String::from_utf8(frag_json_bytes).expect("utf8");
+    let frag_val: serde_json::Value = serde_json::from_str(&frag_json_str).expect("json");
+    assert!(
+        frag_val.get("manifest").is_none(),
+        "share fragment must omit redundant manifest field"
+    );
+    for forbidden in [
+        "Top Secret Compound X",
+        "Dr. Jane Doe",
+        "ULTRA_PRIVATE_NOTE_TOKEN",
+        "/Users/Jane Doe",
+        "~/secret",
+        "\\\\host\\share",
+        "/data/exp",
+        "secret_key",
+        "hidden_mol_note",
+    ] {
+        assert!(
+            !frag_json_str.contains(forbidden),
+            "share fragment leaked {forbidden:?}"
+        );
+    }
+    let decoded = decode_share_fragment(&encoded.fragment).expect("decode fragment");
+    assert_eq!(decoded.manifest.spectra_count, 1);
+
+    // 3. Size comparison vs legacy double-manifest JSON on a multi-spectrum starter.
+    let starter = load_builtin_starting_point("dynamics-t1-t2-hetnoe").expect("starter");
+    let starter_frag = encode_share_fragment(&starter).expect("encode starter");
+    let starter_comp =
+        base64url_decode(starter_frag.fragment.strip_prefix("#p=v1:").unwrap()).unwrap();
+    let mut sdec = DeflateDecoder::new(&starter_comp[..]);
+    let mut compact_json = Vec::new();
+    sdec.read_to_end(&mut compact_json).unwrap();
+    let sanitized_starter = starter.sanitize_for_sharing(SanitizeOptions::default());
+    let legacy_json = serde_json::to_vec(&sanitized_starter).expect("legacy json");
+    let manifest_json = serde_json::to_vec(&sanitized_starter.manifest).expect("manifest json");
+    assert!(
+        legacy_json.len() - compact_json.len() >= manifest_json.len(),
+        "compact share JSON must drop the entire redundant manifest (compact={} B, legacy={} B, manifest={} B)",
+        compact_json.len(),
+        legacy_json.len(),
+        manifest_json.len()
+    );
+    assert!(
+        compact_json.len() * 10 < legacy_json.len() * 7,
+        "expected significantly smaller JSON without double manifest (compact={} B vs legacy={} B)",
+        compact_json.len(),
+        legacy_json.len()
+    );
+    // Legacy fragment WITH redundant manifest still decodes cleanly!
+    let mut legacy_enc = DeflateEncoder::new(Vec::new(), Compression::best());
+    legacy_enc.write_all(&legacy_json).unwrap();
+    let legacy_frag = format!("#p=v1:{}", base64url_encode(&legacy_enc.finish().unwrap()));
+    let legacy_dec = decode_share_fragment(&legacy_frag).expect("decode legacy fragment");
+    assert_eq!(legacy_dec.spectra.len(), 5);
+}
+
+#[test]
+fn m4_relink_rejects_traversal_absolute_drive_and_symlink_escape() {
+    let tmp = temp_test_dir("m4_relink");
+    let search_dir = tmp.join("search");
+    let outside_dir = tmp.join("outside");
+    fs::create_dir_all(&search_dir).expect("mkdir search");
+    fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+    // Multi-chunk (> 128 KiB) file verifies streaming SHA-256 parity with `sha256_hex`.
+    let big_bytes: Vec<u8> = (0..150_000usize)
+        .map(|i| ((i * 31 + 7) & 0xff) as u8)
+        .collect();
+    let big_sha = sha256_hex(&big_bytes);
+    fs::write(search_dir.join("big.bin"), &big_bytes).expect("write big");
+
+    let secret_bytes = b"outside-secret-payload";
+    let secret_sha = sha256_hex(secret_bytes);
+    let outside_file = outside_dir.join("secret.bin");
+    fs::write(&outside_file, secret_bytes).expect("write outside");
+
+    let hosts_sha = fs::read("/etc/hosts")
+        .map(|b| sha256_hex(&b))
+        .unwrap_or_else(|_| "aa".repeat(32));
+    // Even if a matching basename `hosts` exists inside search_dir, `/etc/hosts` and `../../../etc/hosts` MUST be rejected.
+    if let Ok(hosts_bytes) = fs::read("/etc/hosts") {
+        let _ = fs::write(search_dir.join("hosts"), &hosts_bytes);
+    }
+
+    let mut proj = FerricProject::new("m4", "M4 Relink", WorkbenchSessionState::default());
+    let mk_linked = |id: &str, rel: &str, sha: &str| SpectrumAsset {
+        id: id.into(),
+        title: id.into(),
+        experiment: "1H".into(),
+        dims: vec![1],
+        sha256: sha.into(),
+        storage: AssetStorage::Linked {
+            relative_path: rel.into(),
+            original_path_hint: Some("/etc/hosts".into()),
+            expected_sha256: sha.into(),
+        },
+        storage_override: None,
+        codec_override: None,
+        notes: None,
+        inline_data: None,
+    };
+    proj.spectra
+        .push(mk_linked("abs_hosts", "/etc/hosts", &hosts_sha));
+    proj.spectra
+        .push(mk_linked("trav_hosts", "../../../etc/hosts", &hosts_sha));
+    proj.spectra
+        .push(mk_linked("drive_path", "C:\\Windows\\win.ini", &secret_sha));
+    proj.spectra.push(mk_linked("ok_big", "big.bin", &big_sha));
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_file, search_dir.join("escape.bin"))
+            .expect("create symlink");
+        proj.spectra
+            .push(mk_linked("sym_escape", "escape.bin", &secret_sha));
+    }
+
+    let report = relink_missing_spectra(&mut proj, std::slice::from_ref(&search_dir));
+    assert_eq!(report.relinked.len(), 1);
+    assert_eq!(report.relinked[0].spectrum_id, "ok_big");
+    assert!(report.missing.contains(&"abs_hosts".to_string()));
+    assert!(report.missing.contains(&"trav_hosts".to_string()));
+    assert!(report.missing.contains(&"drive_path".to_string()));
+    #[cfg(unix)]
+    assert!(report.missing.contains(&"sym_escape".to_string()));
+    assert!(report.hash_mismatches.is_empty());
+
+    // Never persist absolute host path in original_path_hint.
+    let ok_spec = proj.spectra.iter().find(|s| s.id == "ok_big").unwrap();
+    match &ok_spec.storage {
+        AssetStorage::Linked {
+            relative_path,
+            original_path_hint,
+            ..
+        } => {
+            assert_eq!(relative_path, "big.bin");
+            assert_eq!(original_path_hint.as_deref(), Some("big.bin"));
+            assert!(!original_path_hint
+                .as_deref()
+                .unwrap()
+                .contains(&tmp.to_string_lossy().to_string()));
+        }
+        other => panic!("expected Linked storage, got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
 }

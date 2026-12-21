@@ -208,6 +208,114 @@ pub fn crc32(data: &[u8]) -> u32 {
     crc.sum()
 }
 
+/// Fold Unicode normalization (Latin-1 NFC->NFD and fullwidth ASCII), case, control, and
+/// bidi/format characters so equivalent archive entry names collide in duplicate checks.
+pub(crate) fn fold_archive_entry_key(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if is_archive_ignorable_char(ch) {
+            continue;
+        }
+        // Fold fullwidth ASCII forms (U+FF01..=U+FF5E) to their ASCII equivalents.
+        if ('\u{FF01}'..='\u{FF5E}').contains(&ch) {
+            if let Some(ascii) = char::from_u32(ch as u32 - 0xFEE0) {
+                for lc in ascii.to_lowercase() {
+                    out.push(lc);
+                }
+                continue;
+            }
+        }
+        // Decompose common Latin-1 precomposed characters (e.g. NFC 'é' -> NFD "e\u{0301}").
+        if let Some(decomp) = decompose_latin1_nfd(ch) {
+            for d in decomp.chars() {
+                for lc in d.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+            continue;
+        }
+        for lc in ch.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out
+}
+
+fn is_archive_ignorable_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+        )
+}
+
+fn decompose_latin1_nfd(ch: char) -> Option<&'static str> {
+    match ch {
+        '\u{00C0}' => Some("A\u{0300}"),
+        '\u{00C1}' => Some("A\u{0301}"),
+        '\u{00C2}' => Some("A\u{0302}"),
+        '\u{00C3}' => Some("A\u{0303}"),
+        '\u{00C4}' => Some("A\u{0308}"),
+        '\u{00C5}' => Some("A\u{030A}"),
+        '\u{00C7}' => Some("C\u{0327}"),
+        '\u{00C8}' => Some("E\u{0300}"),
+        '\u{00C9}' => Some("E\u{0301}"),
+        '\u{00CA}' => Some("E\u{0302}"),
+        '\u{00CB}' => Some("E\u{0308}"),
+        '\u{00CC}' => Some("I\u{0300}"),
+        '\u{00CD}' => Some("I\u{0301}"),
+        '\u{00CE}' => Some("I\u{0302}"),
+        '\u{00CF}' => Some("I\u{0308}"),
+        '\u{00D1}' => Some("N\u{0303}"),
+        '\u{00D2}' => Some("O\u{0300}"),
+        '\u{00D3}' => Some("O\u{0301}"),
+        '\u{00D4}' => Some("O\u{0302}"),
+        '\u{00D5}' => Some("O\u{0303}"),
+        '\u{00D6}' => Some("O\u{0308}"),
+        '\u{00D9}' => Some("U\u{0300}"),
+        '\u{00DA}' => Some("U\u{0301}"),
+        '\u{00DB}' => Some("U\u{0302}"),
+        '\u{00DC}' => Some("U\u{0308}"),
+        '\u{00DD}' => Some("Y\u{0301}"),
+        '\u{00E0}' => Some("a\u{0300}"),
+        '\u{00E1}' => Some("a\u{0301}"),
+        '\u{00E2}' => Some("a\u{0302}"),
+        '\u{00E3}' => Some("a\u{0303}"),
+        '\u{00E4}' => Some("a\u{0308}"),
+        '\u{00E5}' => Some("a\u{030A}"),
+        '\u{00E7}' => Some("c\u{0327}"),
+        '\u{00E8}' => Some("e\u{0300}"),
+        '\u{00E9}' => Some("e\u{0301}"),
+        '\u{00EA}' => Some("e\u{0302}"),
+        '\u{00EB}' => Some("e\u{0308}"),
+        '\u{00EC}' => Some("i\u{0300}"),
+        '\u{00ED}' => Some("i\u{0301}"),
+        '\u{00EE}' => Some("i\u{0302}"),
+        '\u{00EF}' => Some("i\u{0308}"),
+        '\u{00F1}' => Some("n\u{0303}"),
+        '\u{00F2}' => Some("o\u{0300}"),
+        '\u{00F3}' => Some("o\u{0301}"),
+        '\u{00F4}' => Some("o\u{0302}"),
+        '\u{00F5}' => Some("o\u{0303}"),
+        '\u{00F6}' => Some("o\u{0308}"),
+        '\u{00F9}' => Some("u\u{0300}"),
+        '\u{00FA}' => Some("u\u{0301}"),
+        '\u{00FB}' => Some("u\u{0302}"),
+        '\u{00FC}' => Some("u\u{0308}"),
+        '\u{00FD}' => Some("y\u{0301}"),
+        '\u{00FF}' => Some("y\u{0308}"),
+        _ => None,
+    }
+}
+
 /// Validate a ZIP entry path against zip-slip, Windows drive prefixes, backslashes, and NULs.
 pub fn validate_zip_entry_path(path: &str) -> Result<(), ArchiveError> {
     if path.is_empty() {
@@ -325,7 +433,7 @@ impl ZipWriter {
                 max: self.max_entries,
             });
         }
-        let lower = name.to_ascii_lowercase();
+        let lower = fold_archive_entry_key(name);
         if !self.seen_lower.insert(lower) {
             return Err(ArchiveError::DuplicateEntry(name.to_string()));
         }
@@ -609,7 +717,7 @@ impl<'a> ZipArchive<'a> {
             if method != ZIP_METHOD_STORED && method != ZIP_METHOD_DEFLATE {
                 return Err(ArchiveError::UnsupportedMethod { name, method });
             }
-            let lower = name.to_ascii_lowercase();
+            let lower = fold_archive_entry_key(&name);
             if !seen_lower.insert(lower) {
                 return Err(ArchiveError::DuplicateEntry(name));
             }
@@ -659,6 +767,24 @@ impl<'a> ZipArchive<'a> {
             if lh_method != method {
                 return Err(ArchiveError::InvalidZip(format!(
                     "local/central method mismatch for {name:?}"
+                )));
+            }
+            let lh_crc = read_u32_le(data, local_offset + 14)?;
+            let lh_comp_size = read_u32_le(data, local_offset + 18)? as u64;
+            let lh_uncomp_size = read_u32_le(data, local_offset + 22)? as u64;
+            if lh_crc != expected_crc {
+                return Err(ArchiveError::InvalidZip(format!(
+                    "local/central CRC-32 mismatch for {name:?}"
+                )));
+            }
+            if lh_comp_size != comp_size {
+                return Err(ArchiveError::InvalidZip(format!(
+                    "local/central compressed size mismatch for {name:?}"
+                )));
+            }
+            if lh_uncomp_size != uncomp_size {
+                return Err(ArchiveError::InvalidZip(format!(
+                    "local/central uncompressed size mismatch for {name:?}"
                 )));
             }
             let lh_name_len = read_u16_le(data, local_offset + 26)? as usize;
@@ -864,12 +990,15 @@ fn check_bomb_ratio(
     } else {
         (uncompressed as f64) / (compressed as f64)
     };
-    if ratio > limits.max_compression_ratio {
+    if !limits.max_compression_ratio.is_finite()
+        || limits.max_compression_ratio <= 0.0
+        || ratio > limits.max_compression_ratio
+    {
         return Err(ArchiveError::CompressionBomb {
             name: name.to_string(),
             compressed,
             uncompressed,
-            max_ratio_x100: (limits.max_compression_ratio * 100.0).round() as u64,
+            max_ratio_x100: (limits.max_compression_ratio.max(0.0) * 100.0).round() as u64,
         });
     }
     Ok(())
@@ -1050,14 +1179,23 @@ pub fn decode_f32_array(
     codec: ArrayCodec,
     expected_len: usize,
 ) -> Result<Vec<f32>, ArchiveError> {
+    decode_f32_array_with_limits(encoded, codec, expected_len, &ZipLimits::default())
+}
+
+pub(crate) fn decode_f32_array_with_limits(
+    encoded: &[u8],
+    codec: ArrayCodec,
+    expected_len: usize,
+    limits: &ZipLimits,
+) -> Result<Vec<f32>, ArchiveError> {
     let expected_bytes = expected_len
         .checked_mul(4)
         .ok_or_else(|| ArchiveError::Codec("f32 byte length overflow".into()))?;
-    if expected_bytes as u64 > DEFAULT_MAX_ENTRY_BYTES {
+    if expected_bytes as u64 > limits.max_entry_bytes {
         return Err(ArchiveError::EntryTooLarge {
             name: "<array:f32>".into(),
             size: expected_bytes as u64,
-            limit: DEFAULT_MAX_ENTRY_BYTES,
+            limit: limits.max_entry_bytes,
         });
     }
     let out = match codec {
@@ -1084,7 +1222,8 @@ pub fn decode_f32_array(
                     )));
                 }
             }
-            let shuffled = inflate_bytes_exact(encoded, expected_bytes, "<array:f32>")?;
+            let shuffled =
+                inflate_bytes_exact_with_limits(encoded, expected_bytes, "<array:f32>", limits)?;
             let xor_bytes = unshuffle_bytes(&shuffled, 4);
             let mut vals = Vec::with_capacity(expected_len);
             let mut prev = 0u32;
@@ -1142,14 +1281,23 @@ pub fn decode_f64_array(
     codec: ArrayCodec,
     expected_len: usize,
 ) -> Result<Vec<f64>, ArchiveError> {
+    decode_f64_array_with_limits(encoded, codec, expected_len, &ZipLimits::default())
+}
+
+pub(crate) fn decode_f64_array_with_limits(
+    encoded: &[u8],
+    codec: ArrayCodec,
+    expected_len: usize,
+    limits: &ZipLimits,
+) -> Result<Vec<f64>, ArchiveError> {
     let expected_bytes = expected_len
         .checked_mul(8)
         .ok_or_else(|| ArchiveError::Codec("f64 byte length overflow".into()))?;
-    if expected_bytes as u64 > DEFAULT_MAX_ENTRY_BYTES {
+    if expected_bytes as u64 > limits.max_entry_bytes {
         return Err(ArchiveError::EntryTooLarge {
             name: "<array:f64>".into(),
             size: expected_bytes as u64,
-            limit: DEFAULT_MAX_ENTRY_BYTES,
+            limit: limits.max_entry_bytes,
         });
     }
     let out = match codec {
@@ -1170,7 +1318,8 @@ pub fn decode_f64_array(
             vals
         }
         ArrayCodec::ShuffleDeltaDeflateF64 => {
-            let shuffled = inflate_bytes_exact(encoded, expected_bytes, "<array:f64>")?;
+            let shuffled =
+                inflate_bytes_exact_with_limits(encoded, expected_bytes, "<array:f64>", limits)?;
             let xor_bytes = unshuffle_bytes(&shuffled, 8);
             let mut vals = Vec::with_capacity(expected_len);
             let mut prev = 0u64;
@@ -1207,10 +1356,18 @@ pub(crate) fn deflate_bytes(data: &[u8], level: u32) -> Result<Vec<u8>, ArchiveE
         .map_err(|e| ArchiveError::Io(e.to_string()))
 }
 
-/// Raw RFC 1951 Inflate helper enforcing a strict upper bound `max_bytes`.
+/// Raw RFC 1951 Inflate helper enforcing a strict upper bound `max_bytes` and compression ratio.
 pub(crate) fn inflate_bytes_bounded(
     compressed: &[u8],
     max_bytes: usize,
+) -> Result<(Vec<u8>, bool), ArchiveError> {
+    inflate_bytes_bounded_with_limits(compressed, max_bytes, &ZipLimits::default())
+}
+
+pub(crate) fn inflate_bytes_bounded_with_limits(
+    compressed: &[u8],
+    max_bytes: usize,
+    limits: &ZipLimits,
 ) -> Result<(Vec<u8>, bool), ArchiveError> {
     let limit = (max_bytes as u64).saturating_add(1);
     let mut decoder = DeflateDecoder::new(compressed).take(limit);
@@ -1218,16 +1375,29 @@ pub(crate) fn inflate_bytes_bounded(
     decoder
         .read_to_end(&mut buf)
         .map_err(|e| ArchiveError::Codec(format!("deflate decode failed: {e}")))?;
+    check_bomb_ratio(
+        "<deflate>",
+        compressed.len() as u64,
+        buf.len() as u64,
+        limits,
+    )?;
     let exceeded = buf.len() > max_bytes;
     Ok((buf, exceeded))
 }
 
-fn inflate_bytes_exact(
+fn inflate_bytes_exact_with_limits(
     compressed: &[u8],
     expected_bytes: usize,
     label: &str,
+    limits: &ZipLimits,
 ) -> Result<Vec<u8>, ArchiveError> {
-    let (buf, exceeded) = inflate_bytes_bounded(compressed, expected_bytes)?;
+    check_bomb_ratio(
+        label,
+        compressed.len() as u64,
+        expected_bytes as u64,
+        limits,
+    )?;
+    let (buf, exceeded) = inflate_bytes_bounded_with_limits(compressed, expected_bytes, limits)?;
     if exceeded || buf.len() != expected_bytes {
         return Err(ArchiveError::SizeMismatch {
             name: label.to_string(),
@@ -1235,6 +1405,7 @@ fn inflate_bytes_exact(
             actual: buf.len() as u64,
         });
     }
+    check_bomb_ratio(label, compressed.len() as u64, buf.len() as u64, limits)?;
     Ok(buf)
 }
 
