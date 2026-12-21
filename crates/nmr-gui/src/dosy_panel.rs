@@ -299,6 +299,249 @@ impl DosyPanelState {
         state
     }
 
+    /// Synthesize a DOSY dataset strictly from a project's `dosy_synthetic_mixture` recipe
+    /// parameters and `small_molecule` mixture metadata (never falling back to the 3-species demo).
+    pub fn from_recipe_and_metadata(
+        title: &str,
+        small_molecule: Option<&serde_json::Value>,
+        recipe_params: Option<&serde_json::Value>,
+    ) -> Self {
+        let mut state = Self::new_empty();
+
+        let gradient_steps = recipe_params
+            .and_then(|p| p.get("gradient_steps"))
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| (n as usize).clamp(4, 64))
+            .unwrap_or(16);
+        let g_min = recipe_params
+            .and_then(|p| p.get("g_min_g_cm"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(2.0);
+        let g_max = recipe_params
+            .and_then(|p| p.get("g_max_g_cm"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v > g_min)
+            .unwrap_or(48.0);
+        let big_delta_s = recipe_params
+            .and_then(|p| p.get("big_delta_ms"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(100.0)
+            * 1.0e-3;
+        let little_delta_s = recipe_params
+            .and_then(|p| p.get("little_delta_ms"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(2.0)
+            * 1.0e-3;
+
+        let solvent_str = small_molecule
+            .and_then(|v| v.get("solvent"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("D2O");
+        state.solvent = match solvent_str.to_ascii_uppercase().as_str() {
+            "H2O" | "H2O/D2O" => DosySolvent::H2O,
+            "CDCL3" => DosySolvent::CDCl3,
+            "DMSO" | "DMSO-D6" => DosySolvent::DmsoD6,
+            "CD3OD" | "MEOD" => DosySolvent::CD3OD,
+            "CD3CN" => DosySolvent::CD3CN,
+            _ => DosySolvent::D2O,
+        };
+        if let Some(temp_k) = small_molecule
+            .and_then(|v| v.get("temperature_k"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 100.0 && *v < 500.0)
+        {
+            state.temperature_k = temp_k;
+        }
+
+        let grads: Vec<f64> = (0..gradient_steps)
+            .map(|i| {
+                let denom = (gradient_steps - 1).max(1) as f64;
+                g_min + (i as f64) * ((g_max - g_min) / denom)
+            })
+            .collect();
+        let b_vals = compute_b_values_s_m2(
+            &grads,
+            DosyNucleus::H1,
+            DosySequenceType::BppLed,
+            GradientShape::SineBell,
+            big_delta_s,
+            little_delta_s,
+            0.0002,
+        )
+        .unwrap_or_default();
+
+        // Parse component specifications (name, d_m2_s, list of (peak_label, ppm, rel_amp, fwhm_ppm)).
+        let mut specs: Vec<(String, f64, f64, f64, f64)> = Vec::new();
+        if let Some(comps) = small_molecule
+            .and_then(|v| v.get("components"))
+            .and_then(serde_json::Value::as_array)
+        {
+            for (ci, comp) in comps.iter().enumerate() {
+                let name = comp
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Component");
+                let d_m2_s = comp
+                    .get("d_m2_s")
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 1.0e-13 && *v < 1.0e-7)
+                    .unwrap_or(1.0e-9);
+                let lower = name.to_ascii_lowercase();
+                if let Some(explicit_peaks) =
+                    comp.get("peaks_ppm").and_then(serde_json::Value::as_array)
+                {
+                    for (pi, pv) in explicit_peaks.iter().enumerate() {
+                        if let Some(ppm) = pv.as_f64().filter(|x| x.is_finite()) {
+                            specs.push((
+                                format!("{name} peak {} ({ppm:.2} ppm)", pi + 1),
+                                ppm,
+                                0.035,
+                                1.0,
+                                d_m2_s,
+                            ));
+                        }
+                    }
+                } else if let Some(ppm) = comp
+                    .get("shift_ppm")
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|x| x.is_finite())
+                {
+                    specs.push((format!("{name} ({ppm:.2} ppm)"), ppm, 0.035, 1.0, d_m2_s));
+                } else if lower == "ethanol" {
+                    specs.push((
+                        "Ethanol CH2 (3.65 ppm)".to_string(),
+                        3.65,
+                        0.040,
+                        0.67,
+                        d_m2_s,
+                    ));
+                    specs.push((
+                        "Ethanol CH3 (1.17 ppm)".to_string(),
+                        1.17,
+                        0.038,
+                        1.00,
+                        d_m2_s,
+                    ));
+                } else if lower == "dss" {
+                    specs.push(("DSS Ref (0.00 ppm)".to_string(), 0.00, 0.032, 1.00, d_m2_s));
+                } else {
+                    let frac = (ci as f64 + 0.5) / (comps.len().max(1) as f64);
+                    let ppm = 0.8 + frac * 6.5;
+                    specs.push((format!("{name} ({ppm:.2} ppm)"), ppm, 0.040, 1.00, d_m2_s));
+                }
+            }
+        }
+
+        if specs.is_empty() {
+            // Default 2-component ethanol + DSS mixture matching `dosy-mixture-2comp` recipe.
+            specs = vec![
+                (
+                    "Ethanol CH2 (3.65 ppm)".to_string(),
+                    3.65,
+                    0.040,
+                    0.67,
+                    1.24e-9,
+                ),
+                (
+                    "Ethanol CH3 (1.17 ppm)".to_string(),
+                    1.17,
+                    0.038,
+                    1.00,
+                    1.24e-9,
+                ),
+                (
+                    "DSS Ref (0.00 ppm)".to_string(),
+                    0.00,
+                    0.032,
+                    1.00,
+                    7.45e-10,
+                ),
+            ];
+        }
+
+        let mut min_ppm = f64::INFINITY;
+        let mut max_ppm = f64::NEG_INFINITY;
+        let mut min_ld = f64::INFINITY;
+        let mut max_ld = f64::NEG_INFINITY;
+        for &(_, ppm, _, _, d) in &specs {
+            min_ppm = min_ppm.min(ppm);
+            max_ppm = max_ppm.max(ppm);
+            let ld = d.log10();
+            min_ld = min_ld.min(ld);
+            max_ld = max_ld.max(ld);
+        }
+        let ppm_lo = (min_ppm - 0.5).min(-0.5);
+        let ppm_hi = (max_ppm + 0.8).max(4.8);
+        let n_ppm = 512usize;
+        let ppm_axis: Vec<f64> = (0..n_ppm)
+            .map(|i| ppm_lo + (i as f64) * ((ppm_hi - ppm_lo) / ((n_ppm - 1) as f64)))
+            .collect();
+
+        let fit_cfg = DosyFitConfig {
+            bootstrap_samples: 80,
+            rng_seed: 0xD057_2C0C,
+            ..DosyFitConfig::default()
+        };
+
+        let mut top_1d = vec![0.0_f64; n_ppm];
+        let mut peaks = Vec::with_capacity(specs.len());
+        for (p_idx, (label, center_ppm, fwhm_ppm, rel_amp, d_m2_s)) in specs.into_iter().enumerate()
+        {
+            let mut rng = nmr_core::rng::Rng::new(20_261 + p_idx as u64);
+            let intensities: Vec<f64> = b_vals
+                .iter()
+                .map(|&b| {
+                    let clean = 100.0 * rel_amp * (-b * d_m2_s).exp();
+                    clean + rng.normal(0.0, 0.15)
+                })
+                .collect();
+
+            let hwhm = 0.5 * fwhm_ppm;
+            let b0_amp = intensities.first().copied().unwrap_or(100.0 * rel_amp);
+            for (ci, &ppm) in ppm_axis.iter().enumerate() {
+                let dx = (ppm - center_ppm) / hwhm;
+                top_1d[ci] += b0_amp / (1.0 + dx * dx);
+            }
+
+            if let Ok(multi_exp) = fit_stejskal_tanner_multi(&b_vals, &intensities, &fit_cfg) {
+                peaks.push(DosyPeakEntry {
+                    label,
+                    center_ppm,
+                    fwhm_ppm,
+                    intensities,
+                    multi_exp,
+                    ilt: None,
+                });
+            }
+        }
+
+        state.dataset_title = if title.trim().is_empty() {
+            format!("DOSY Mixture ({solvent_str}, {:.1} K)", state.temperature_k)
+        } else {
+            format!("{title} ({solvent_str}, {:.1} K)", state.temperature_k)
+        };
+        state.b_values_s_m2 = b_vals;
+        state.ppm_axis = ppm_axis;
+        state.top_spectrum_1d = top_1d;
+        state.peaks = peaks;
+        state.selected_peak_idx = 0;
+        state.grid_cfg.log10_d_max = state.grid_cfg.log10_d_max.max(max_ld + 0.35);
+        state.grid_cfg.log10_d_min = state.grid_cfg.log10_d_min.min(min_ld - 0.55);
+        state.reset_viewport();
+        state.rebuild_2d_grid();
+        state.status_line = format!(
+            "Loaded {} DOSY peaks ({} gradient steps, Δ={:.0} ms, δ={:.1} ms).",
+            state.peaks.len(),
+            state.b_values_s_m2.len(),
+            big_delta_s * 1.0e3,
+            little_delta_s * 1.0e3,
+        );
+        state
+    }
+
     /// Reset viewport zoom to span the full loaded `ppm_axis` and `grid_cfg` $\log_{10} D$ range.
     pub fn reset_viewport(&mut self) {
         if let (Some(&first), Some(&last)) = (self.ppm_axis.first(), self.ppm_axis.last()) {

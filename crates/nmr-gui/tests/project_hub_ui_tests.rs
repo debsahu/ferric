@@ -484,10 +484,16 @@ fn test_share_link_modal_budget_green_warning_and_over_cap_states() {
     harness.run();
     assert_eq!(
         harness.state().cmds,
-        vec![ProjectHubUiCommand::CopyShareLink {
-            base_url: "https://ferric.app/".to_string(),
-            sanitize: false,
-        }]
+        vec![
+            ProjectHubUiCommand::RefreshSharePreview {
+                base_url: "https://ferric.app/".to_string(),
+                sanitize: false,
+            },
+            ProjectHubUiCommand::CopyShareLink {
+                base_url: "https://ferric.app/".to_string(),
+                sanitize: false,
+            },
+        ]
     );
 
     // 2. Amber warning (8-64 KiB)
@@ -787,5 +793,103 @@ fn test_crash_recovery_modal_caps_to_3_restore_latest_individual_and_discard() {
     assert_eq!(
         harness3.state().cmds,
         vec![ProjectHubUiCommand::DiscardCrashRecovery]
+    );
+}
+
+#[test]
+fn test_share_modal_sanitize_toggle_live_refreshes_preview_and_badge() {
+    struct State {
+        modal: ShareLinkModalState,
+        cmds: Vec<ProjectHubUiCommand>,
+    }
+
+    let mut modal = ShareLinkModalState::new();
+    modal.open_with_fragment(
+        "https://ferric.app/",
+        "#p=v1:sanitized_short",
+        Some(21),
+        true,
+    );
+    let mut harness = build_harness(
+        State {
+            modal,
+            cmds: Vec::new(),
+        },
+        |ctx, st| {
+            let emitted = st.modal.show(ctx);
+            for cmd in emitted {
+                if let ProjectHubUiCommand::RefreshSharePreview {
+                    ref base_url,
+                    sanitize,
+                } = cmd
+                {
+                    if !sanitize {
+                        let larger =
+                            format!("#p=v1:{}", "B".repeat(SHARE_FRAGMENT_WARN_BYTES + 64));
+                        st.modal.open_with_fragment(
+                            base_url.clone(),
+                            larger.clone(),
+                            Some(larger.len()),
+                            false,
+                        );
+                    }
+                }
+                st.cmds.push(cmd);
+            }
+        },
+    );
+    harness.run();
+    assert!(harness
+        .query_by_label("Compact Share Link (< 8 KiB)")
+        .is_some());
+
+    harness
+        .get_by_label(
+            "Sanitize before sharing (strip absolute paths, authors, timestamps, private notes)",
+        )
+        .click();
+    harness.run();
+    harness.run();
+    assert_eq!(
+        harness.state().cmds,
+        vec![ProjectHubUiCommand::RefreshSharePreview {
+            base_url: "https://ferric.app/".to_string(),
+            sanitize: false,
+        }]
+    );
+    assert!(harness
+        .query_by_label("Large Share Link (8-64 KiB Warning)")
+        .is_some());
+}
+
+#[test]
+fn test_remote_import_blocked_modal_closes_on_escape() {
+    struct State {
+        modal: RemoteImportConfirmModal,
+        cmds: Vec<ProjectHubUiCommand>,
+    }
+
+    let mut modal = RemoteImportConfirmModal::new();
+    modal.open_for_url("http://127.0.0.1/blocked.ferric");
+    let mut harness = build_harness(
+        State {
+            modal,
+            cmds: Vec::new(),
+        },
+        |ctx, st| {
+            let emitted = st.modal.show(ctx);
+            st.cmds.extend(emitted);
+        },
+    );
+    harness.run();
+    assert!(harness
+        .query_by_label("Refused Unsafe Remote URL")
+        .is_some());
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert!(!harness.state().modal.open);
+    assert_eq!(
+        harness.state().cmds,
+        vec![ProjectHubUiCommand::CancelRemoteFetch]
     );
 }

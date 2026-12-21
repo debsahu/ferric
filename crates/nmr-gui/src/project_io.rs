@@ -1701,6 +1701,14 @@ fn parse_js_fetch_error(tag: &str) -> RemoteFetchError {
     if let Some(rest) = tag.strip_prefix("err:host:") {
         return RemoteFetchError::DisallowedHost(rest.to_string());
     }
+    if let Some(rest) = tag.strip_prefix("err:redirect:") {
+        let detail = if rest.trim().is_empty() {
+            "redirect blocked before following".to_string()
+        } else {
+            format!("redirect blocked before following ({rest})")
+        };
+        return RemoteFetchError::CorsOrNetwork(detail);
+    }
     let msg = tag.strip_prefix("err:network:").unwrap_or(tag);
     RemoteFetchError::CorsOrNetwork(msg.to_string())
 }
@@ -1822,10 +1830,30 @@ fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
     if v6.to_ipv4_mapped().is_some() {
         return true;
     }
-    let seg0 = v6.segments()[0];
-    let is_ula = (seg0 & 0xfe00) == 0xfc00;
-    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-    v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+    let segs = v6.segments();
+    let is_ipv4_translated = segs[0..6] == [0, 0, 0, 0, 0xffff, 0];
+    let is_ipv4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0];
+    let is_nat64_well_known = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
+    let is_nat64_local_use = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+    let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+    let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    let is_6to4 = segs[0] == 0x2002;
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || is_ipv4_translated
+        || is_ipv4_compat
+        || is_nat64_well_known
+        || is_nat64_local_use
+        || is_discard
+        || is_doc
+        || is_6to4
+        || is_ula
+        || is_link_local
+        || is_site_local
 }
 
 // ---------------------------------------------------------------------------
@@ -2032,6 +2060,77 @@ function isDisallowedIpv4Octets(a, b, c) {
   return false;
 }
 
+function parseIpv6SegmentsJs(rawV6) {
+  let s = String(rawV6 || "").toLowerCase();
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const parsePart = (part) => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const out = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const octs = tok.split(".");
+        if (octs.length !== 4 || !octs.every((o) => /^(0|[1-9][0-9]*)$/.test(o))) return null;
+        const nums = octs.map((o) => Number(o));
+        if (!nums.every((n) => n >= 0 && n <= 255)) return null;
+        out.push((nums[0] << 8) | nums[1]);
+        out.push((nums[2] << 8) | nums[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        out.push(parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+  if (halves.length === 1) {
+    const segs = parsePart(halves[0]);
+    return segs && segs.length === 8 ? segs : null;
+  }
+  const left = parsePart(halves[0]);
+  const right = parsePart(halves[1]);
+  if (!left || !right || left.length + right.length >= 8) return null;
+  const zeros = new Array(8 - left.length - right.length).fill(0);
+  return left.concat(zeros, right);
+}
+
+function isDisallowedIpv6Js(v6) {
+  const segs = parseIpv6SegmentsJs(v6);
+  if (!segs) return true;
+  const allZero = segs.every((x) => x === 0);
+  const isLoopback = segs.slice(0, 7).every((x) => x === 0) && segs[7] === 1;
+  const isIpv4Mapped = segs.slice(0, 5).every((x) => x === 0) && segs[5] === 0xffff;
+  const isIpv4Translated = segs.slice(0, 4).every((x) => x === 0) && segs[4] === 0xffff && segs[5] === 0;
+  const isIpv4Compat = segs.slice(0, 6).every((x) => x === 0);
+  const isNat64WellKnown = segs[0] === 0x0064 && segs[1] === 0xff9b && segs[2] === 0 && segs[3] === 0 && segs[4] === 0 && segs[5] === 0;
+  const isNat64LocalUse = segs[0] === 0x0064 && segs[1] === 0xff9b && segs[2] === 0x0001;
+  const isDiscard = segs[0] === 0x0100 && segs[1] === 0 && segs[2] === 0 && segs[3] === 0;
+  const isDoc = segs[0] === 0x2001 && segs[1] === 0x0db8;
+  const is6to4 = segs[0] === 0x2002;
+  const isUla = (segs[0] & 0xfe00) === 0xfc00;
+  const isLinkLocal = (segs[0] & 0xffc0) === 0xfe80;
+  const isSiteLocal = (segs[0] & 0xffc0) === 0xfec0;
+  const isMulticast = (segs[0] & 0xff00) === 0xff00;
+  return (
+    allZero ||
+    isLoopback ||
+    isIpv4Mapped ||
+    isIpv4Translated ||
+    isIpv4Compat ||
+    isNat64WellKnown ||
+    isNat64LocalUse ||
+    isDiscard ||
+    isDoc ||
+    is6to4 ||
+    isUla ||
+    isLinkLocal ||
+    isSiteLocal ||
+    isMulticast
+  );
+}
+
 function validateSafeRemoteUrlJs(rawUrl) {
   let u;
   try {
@@ -2051,18 +2150,7 @@ function validateSafeRemoteUrlJs(rawUrl) {
   }
   if (rawHost.startsWith("[") && rawHost.endsWith("]")) {
     const v6 = rawHost.slice(1, -1);
-    if (
-      v6 === "::" ||
-      v6 === "::1" ||
-      v6.includes("::ffff:") ||
-      v6.startsWith("fc") ||
-      v6.startsWith("fd") ||
-      v6.startsWith("fe8") ||
-      v6.startsWith("fe9") ||
-      v6.startsWith("fea") ||
-      v6.startsWith("feb") ||
-      v6.startsWith("ff")
-    ) {
+    if (isDisallowedIpv6Js(v6)) {
       return `err:host:${rawHost}`;
     }
     return null;
@@ -2114,10 +2202,17 @@ export async function js_fetch_https_bytes(url, maxBytes) {
       method: "GET",
       mode: "cors",
       credentials: "omit",
-      redirect: "follow",
+      redirect: "error",
     });
   } catch (err) {
-    return `err:network:${err && err.message ? err.message : String(err)}`;
+    const msg = err && err.message ? String(err.message) : String(err);
+    if (msg.toLowerCase().includes("redirect")) {
+      return "err:redirect:blocked";
+    }
+    return `err:network:${msg}`;
+  }
+  if (response.type === "opaqueredirect" || response.redirected) {
+    return "err:redirect:blocked";
   }
   if (response.url) {
     const redirectCheck = validateSafeRemoteUrlJs(response.url);
@@ -2738,6 +2833,13 @@ mod tests {
             "https://[::1]/a.ferric",
             "https://[::ffff:127.0.0.1]/a.ferric",
             "https://[::ffff:7f00:1]/a.ferric",
+            "https://[64:ff9b::127.0.0.1]/a.ferric",
+            "https://[64:ff9b::8.8.8.8]/a.ferric",
+            "https://[64:ff9b:1::1]/a.ferric",
+            "https://[64:ff9b:1:abcd::1]/a.ferric",
+            "https://[::127.0.0.1]/a.ferric",
+            "https://[2001:db8::1]/a.ferric",
+            "https://[2002:7f00:1::]/a.ferric",
             "https://[fe80::1]/a.ferric",
             "https://[fd00::1]/a.ferric",
         ] {
@@ -2765,6 +2867,10 @@ mod tests {
         assert!(matches!(
             parse_js_fetch_error("err:network:Failed to fetch"),
             RemoteFetchError::CorsOrNetwork(_)
+        ));
+        assert!(matches!(
+            parse_js_fetch_error("err:redirect:blocked"),
+            RemoteFetchError::CorsOrNetwork(ref msg) if msg.contains("redirect")
         ));
         assert_eq!(
             parse_js_fetch_error("err:host:127.0x.0x.1"),

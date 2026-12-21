@@ -1241,6 +1241,58 @@ impl SmallMolSnapshot {
 // Public workbench bridge API
 // ---------------------------------------------------------------------------
 
+/// Collect all [`SpectrumAsset`] entries from `project` that are NOT owned by the live
+/// `SmallMolSnapshot` 1D trace arrays (e.g., `spec_13c`, `dosy_2comp`, `r1_series`, `r2_series`,
+/// `hetnoe_pair`, or secondary/linked spectra) so they survive GUI save/reopen cycles.
+pub fn collect_non_snapshot_assets(project: &FerricProject) -> Vec<SpectrumAsset> {
+    let Some(ref sm_val) = project.small_molecule else {
+        return project.spectra.clone();
+    };
+    if !SmallMolSnapshot::is_snapshot_value(sm_val) {
+        return project.spectra.clone();
+    }
+    let Ok(snap) = SmallMolSnapshot::from_json_value(sm_val) else {
+        return project.spectra.clone();
+    };
+    let mut live_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for tr in &snap.traces {
+        live_ids.insert(tr.raw_y_asset_id.clone());
+        if let Some(ref id) = tr.working_y_asset_id {
+            live_ids.insert(id.clone());
+        }
+        if let Some(ref id) = tr.imag_asset_id {
+            live_ids.insert(id.clone());
+        }
+        if let Some(ref id) = tr.ppm_asset_id {
+            live_ids.insert(id.clone());
+        }
+    }
+    project
+        .spectra
+        .iter()
+        .filter(|asset| !live_ids.contains(&asset.id))
+        .cloned()
+        .collect()
+}
+
+/// Return `true` when `project` carries a `dosy_synthetic_mixture` recipe or DOSY mixture metadata.
+pub fn is_dosy_project(project: &FerricProject) -> bool {
+    let has_recipe = project.spectra.iter().any(|s| {
+        matches!(
+            &s.storage,
+            AssetStorage::RegenerateFromRecipe { recipe }
+                if recipe.kind == "dosy_synthetic_mixture"
+        )
+    });
+    if has_recipe {
+        return true;
+    }
+    project.small_molecule.as_ref().is_some_and(|v| {
+        v.get("kind").and_then(Value::as_str) == Some("mixture")
+            && v.get("components").and_then(Value::as_array).is_some()
+    })
+}
+
 /// Capture live protein + small-molecule workbench state into a [`FerricProject`] v1 container.
 ///
 /// Supports all four [`StorageMode`] variants and opt-in Zender (2016) bit-grooming for 1D trace
@@ -1252,6 +1304,20 @@ pub fn capture_project_from_workbench(
     stack1d: &Stack1dState,
     octet: &OctetDrawPanel,
     opts: &WorkbenchCaptureOptions<'_>,
+) -> Result<FerricProject, String> {
+    capture_project_from_workbench_with_retained(session, stack1d, octet, opts, &[], None)
+}
+
+/// Capture live workbench state into a [`FerricProject`] v1 container while preserving any
+/// retained secondary/recipe [`SpectrumAsset`] entries (e.g., `spec_13c`, `dosy_2comp`, relaxation
+/// recipes) and non-snapshot `small_molecule` metadata (e.g., DOSY component definitions).
+pub fn capture_project_from_workbench_with_retained(
+    session: &WorkbenchSessionState,
+    stack1d: &Stack1dState,
+    octet: &OctetDrawPanel,
+    opts: &WorkbenchCaptureOptions<'_>,
+    retained_spectra: &[SpectrumAsset],
+    retained_small_mol_meta: Option<&Value>,
 ) -> Result<FerricProject, String> {
     session
         .validate_invariants()
@@ -1279,6 +1345,14 @@ pub fn capture_project_from_workbench(
         let (snap, assets) = SmallMolSnapshot::capture(stack1d, octet, opts.bit_groom_bits)?;
         project.small_molecule = Some(snap.to_json_value()?);
         project.spectra = assets;
+    } else if let Some(meta) = retained_small_mol_meta {
+        project.small_molecule = Some(meta.clone());
+    }
+
+    for retained in retained_spectra {
+        if !project.spectra.iter().any(|a| a.id == retained.id) {
+            project.spectra.push(retained.clone());
+        }
     }
 
     let action = match opts.bit_groom_bits {

@@ -201,9 +201,10 @@ use nmr_gui::{
     octet_canvas,
     p22_tools_panel::{P22ToolTab, P22ToolsPanel},
     project_bridge::{
-        apply_project_to_workbench, capture_project_from_workbench,
-        create_share_link_from_workbench, hydrate_builtin_starting_point,
-        project_from_share_fragment, WorkbenchCaptureOptions,
+        apply_project_to_workbench, capture_project_from_workbench_with_retained,
+        collect_non_snapshot_assets, create_share_link_from_workbench,
+        hydrate_builtin_starting_point, is_dosy_project, project_from_share_fragment,
+        WorkbenchCaptureOptions,
     },
     project_hub_modal::{
         validate_remote_url_pair, CrashRecoveryModal, ProjectHubModalState, ProjectHubTab,
@@ -1979,6 +1980,8 @@ struct NmrWorkbenchApp {
     active_project_storage_mode: StorageMode,
     active_project_created_utc: String,
     active_project_dirty: bool,
+    retained_project_spectra: Vec<nmr_core::project::SpectrumAsset>,
+    retained_small_mol_meta: Option<serde_json::Value>,
     save_target_override: Option<PathBuf>,
     persist_project_stores: bool,
     recent_projects: RecentProjectsStore,
@@ -3801,6 +3804,8 @@ impl Default for NmrWorkbenchApp {
             },
             active_project_created_utc: String::new(),
             active_project_dirty: false,
+            retained_project_spectra: Vec::new(),
+            retained_small_mol_meta: None,
             save_target_override: None,
             persist_project_stores: false,
             recent_projects: RecentProjectsStore::new(),
@@ -5681,8 +5686,12 @@ impl NmrWorkbenchApp {
             .set_single_2d_page("15N-HSQC", hsqc.clone(), true);
         self.hsqc_spec = Some(hsqc);
         self.clear_named_3d_slots();
-        self.hncacb_3d = Some(Arc::new(render_triple_3d("HNCACB", &self.peaks, &rcfg)));
-        self.hnco_3d = Some(Arc::new(render_triple_3d("HNCO", &self.peaks, &rcfg)));
+        if self.peaks.iter().any(|p| p.exp == "HNCACB") {
+            self.hncacb_3d = Some(Arc::new(render_triple_3d("HNCACB", &self.peaks, &rcfg)));
+        }
+        if self.peaks.iter().any(|p| p.exp == "HNCO") {
+            self.hnco_3d = Some(Arc::new(render_triple_3d("HNCO", &self.peaks, &rcfg)));
+        }
         self.extra_3d_count = 0;
         self.overlay_layers.clear();
         self.primary_2d_label = "15N-HSQC".to_string();
@@ -7822,6 +7831,10 @@ impl NmrWorkbenchApp {
                     .dynamics_panel
                     .ensure_demo_exchange_and_csp(&self.sequence, &self.seq_ids);
                 self.has_structure_or_dynamics = true;
+                self.active_project_id = "untitled-project".to_string();
+                self.active_project_title = "Untitled Project".to_string();
+                self.retained_project_spectra.clear();
+                self.retained_small_mol_meta = None;
 
                 self.sync_session_from_app_fresh("Ubiquitin");
                 self.rebuild_systems_and_matrices();
@@ -21669,6 +21682,17 @@ impl NmrWorkbenchApp {
         }
     }
 
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn desired_header_strip_label(&self) -> String {
+        let title = self.active_project_title.trim();
+        if title.is_empty() || title == "Untitled Project" {
+            "Synthetic Ubiquitin Demo Suite · In-Memory Synthetic 2D/3D, 1D, DOSY & Metabolomics"
+                .to_string()
+        } else {
+            title.to_string()
+        }
+    }
+
     fn sync_window_title_if_changed(&mut self, ctx: &egui::Context) {
         let desired = self.desired_window_title();
         if desired == self.last_synced_window_title {
@@ -21679,6 +21703,9 @@ impl NmrWorkbenchApp {
         #[cfg(target_arch = "wasm32")]
         if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
             doc.set_title(&desired);
+            if let Ok(Some(el)) = doc.query_selector(".preset-note") {
+                el.set_text_content(Some(&self.desired_header_strip_label()));
+            }
         }
     }
 
@@ -21689,6 +21716,11 @@ impl NmrWorkbenchApp {
         self.reference = None;
         self.c13_picked_dataset = None;
         self.peaks.clear();
+        self.systems.clear();
+        self.selected_ss = None;
+        self.u_mat = None;
+        self.p_mat = None;
+        self.propensity_report = None;
         self.truth = None;
         self.assign_res = None;
         self.pred_ref = None;
@@ -21699,9 +21731,11 @@ impl NmrWorkbenchApp {
         self.hsqc_spec = None;
         self.hsqc_arc = Arc::new(Vec::new());
         self.hsqc_gen = self.hsqc_gen.wrapping_add(1);
+        self.water_undo_2d = None;
         self.clear_named_3d_slots();
         self.extra_3d_count = 0;
         self.overlay_layers.clear();
+        self.active_overlay_idx = 0;
         self.primary_2d_label.clear();
         self.primary_2d_visible = false;
         self.cubes_3d.clear();
@@ -21712,6 +21746,13 @@ impl NmrWorkbenchApp {
         self.mol3d_panel = Mol3dViewerPanel::new();
         self.loaded_pdb_text = None;
         self.has_structure_or_dynamics = false;
+        self.relax_panel = RelaxPanelState::new();
+        self.dynamics_panel = DynamicsStudioPanel::new();
+        self.dosy_panel = DosyPanelState::new_empty();
+        self.relax_peaks_sync_key = (usize::MAX, usize::MAX, 0);
+        let saved_ph = self.sidechain_ribbon_state.sample_ph;
+        self.sidechain_ribbon_state = SequenceRibbonState::new();
+        self.sidechain_ribbon_state.set_sample_ph(saved_ph);
         self.octet_app.set_loaded_protein_sequence(Vec::new());
     }
 
@@ -21834,13 +21875,21 @@ impl NmrWorkbenchApp {
                     if recipe.kind == "relaxation_series" || recipe.kind == "hetnoe_pair"
             )
         });
-        let has_dosy_recipe = project.spectra.iter().any(|s| {
-            matches!(
-                &s.storage,
-                nmr_core::project::AssetStorage::RegenerateFromRecipe { recipe }
-                    if recipe.kind == "dosy_synthetic_mixture"
-            )
+        let dosy_recipe_params = project.spectra.iter().find_map(|s| match &s.storage {
+            nmr_core::project::AssetStorage::RegenerateFromRecipe { recipe }
+                if recipe.kind == "dosy_synthetic_mixture" =>
+            {
+                Some(&recipe.params)
+            }
+            _ => None,
         });
+        let has_dosy_recipe = dosy_recipe_params.is_some() || is_dosy_project(project);
+        let retained_spectra = collect_non_snapshot_assets(project);
+        let retained_small_mol_meta = project
+            .small_molecule
+            .as_ref()
+            .filter(|v| !nmr_gui::project_bridge::SmallMolSnapshot::is_snapshot_value(v))
+            .cloned();
         let effective_title = if project.project_id == "protein-gb1-idp-hn" {
             "GB1 Backbone (56 aa)".to_string()
         } else {
@@ -21893,13 +21942,72 @@ impl NmrWorkbenchApp {
             self.clear_stale_protein_and_2d_state();
             self.sequence = relax_seq;
             self.seq_ids = relax_ids;
+            self.octet_app
+                .set_loaded_protein_sequence(self.sequence.clone());
             self.stack1d_panel = Stack1dState::default();
             self.octet_app.scene = RenderScene::new();
             self.dosy_panel = DosyPanelState::new_empty();
-            let _ = self.relax_panel.load_demo_dynamics(
+
+            let mut r1_delays_sec: Vec<f64> = Vec::new();
+            let mut r2_delays_sec: Vec<f64> = Vec::new();
+            let mut hetnoe_sat_time_s = 5.0_f64;
+            let mut field_mhz = 600.0_f64;
+            for spec in &project.spectra {
+                if let nmr_core::project::AssetStorage::RegenerateFromRecipe { recipe } =
+                    &spec.storage
+                {
+                    if let Some(f) = recipe
+                        .params
+                        .get("field_mhz")
+                        .and_then(serde_json::Value::as_f64)
+                    {
+                        if f.is_finite() && f > 50.0 {
+                            field_mhz = f;
+                        }
+                    }
+                    let exp_up = spec.experiment.to_ascii_uppercase();
+                    if recipe.kind == "relaxation_series" {
+                        let delays: Vec<f64> = recipe
+                            .params
+                            .get("delays_ms")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(serde_json::Value::as_f64)
+                                    .filter(|v| v.is_finite() && *v >= 0.0)
+                                    .map(|ms| ms * 1.0e-3)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if exp_up.contains("T1") || spec.id.contains("r1") {
+                            r1_delays_sec = delays;
+                        } else if exp_up.contains("T2") || spec.id.contains("r2") {
+                            r2_delays_sec = delays;
+                        }
+                    } else if recipe.kind == "hetnoe_pair" {
+                        if let Some(s) = recipe
+                            .params
+                            .get("sat_time_s")
+                            .and_then(serde_json::Value::as_f64)
+                        {
+                            if s.is_finite() && s > 0.0 {
+                                hetnoe_sat_time_s = s;
+                            }
+                        }
+                    }
+                }
+            }
+            let pdb_opt = (project.project_id == "dynamics-t1-t2-hetnoe"
+                && self.sequence.len() == 76)
+                .then_some(DEMO_UBIQUITIN_1UBQ_PDB);
+            let _ = self.relax_panel.load_from_recipe(
                 &self.sequence,
                 &self.seq_ids,
-                Some(DEMO_UBIQUITIN_1UBQ_PDB),
+                &r1_delays_sec,
+                &r2_delays_sec,
+                hetnoe_sat_time_s,
+                field_mhz,
+                pdb_opt,
             );
             self.has_structure_or_dynamics = true;
             self.workbench_mode = WorkbenchMode::Dynamics;
@@ -21914,7 +22022,11 @@ impl NmrWorkbenchApp {
             self.clear_stale_protein_and_2d_state();
             self.stack1d_panel = Stack1dState::default();
             self.octet_app.scene = RenderScene::new();
-            self.dosy_panel = DosyPanelState::with_synthetic_demo();
+            self.dosy_panel = DosyPanelState::from_recipe_and_metadata(
+                &effective_title,
+                project.small_molecule.as_ref(),
+                dosy_recipe_params,
+            );
             self.workbench_mode = WorkbenchMode::SmallMolecule;
             self.small_molecule_view = SmallMoleculeView::Dosy;
             self.workspace_mode = WorkspaceMode::Dosy;
@@ -21971,6 +22083,10 @@ impl NmrWorkbenchApp {
         self.active_project_tags = project.tags.clone();
         self.active_project_storage_mode = project.storage_mode;
         self.active_project_created_utc = project.created_utc.clone();
+        self.retained_project_spectra = retained_spectra;
+        self.retained_small_mol_meta = retained_small_mol_meta;
+        self.remote_import_modal.open = false;
+        self.remote_import_modal.last_error = None;
         self.active_project_path = if summary.opened_as_untitled_copy {
             None
         } else {
@@ -22018,8 +22134,13 @@ impl NmrWorkbenchApp {
                 summary.missing_or_linked_spectra.len()
             )
         };
+        let no_co_note = if project.project_id == "protein-gb1-idp-hn" && self.hnco_3d.is_none() {
+            " — BMRB 7280 has no backbone C' shifts (synthetic HNCO omitted)"
+        } else {
+            ""
+        };
         self.status_msg = format!(
-            "Opened project '{}'{copy_note}{missing_note}",
+            "Opened project '{}'{copy_note}{missing_note}{no_co_note}",
             summary.title
         );
         Ok(summary)
@@ -22262,11 +22383,13 @@ impl NmrWorkbenchApp {
                     sanitize: req.sanitize_options(),
                     private_notes: None,
                 };
-                let project = match capture_project_from_workbench(
+                let project = match capture_project_from_workbench_with_retained(
                     &self.session.state,
                     &self.stack1d_panel,
                     &self.octet_app,
                     &opts,
+                    &self.retained_project_spectra,
+                    self.retained_small_mol_meta.as_ref(),
                 ) {
                     Ok(p) => p,
                     Err(e) => {
@@ -22351,6 +22474,7 @@ impl NmrWorkbenchApp {
                     );
                 }
 
+                let saved_retained = collect_non_snapshot_assets(&project);
                 self.active_project_id = project.project_id;
                 self.active_project_title = project.title;
                 self.active_project_description = project.description;
@@ -22358,10 +22482,43 @@ impl NmrWorkbenchApp {
                 self.active_project_tags = project.tags;
                 self.active_project_storage_mode = project.storage_mode;
                 self.active_project_created_utc = project.created_utc;
+                self.retained_project_spectra = saved_retained;
                 self.last_project_dirty_fingerprint = self.project_dirty_fingerprint();
                 self.active_project_dirty = false;
                 self.exported_in_session = true;
                 self.persist_recent_projects();
+            }
+            ProjectHubUiCommand::RefreshSharePreview { base_url, sanitize } => {
+                self.sync_session_state_from_workbench();
+                match create_share_link_from_workbench(
+                    &base_url,
+                    &self.session.state,
+                    &self.stack1d_panel,
+                    &self.octet_app,
+                    &self.active_project_title,
+                    sanitize,
+                ) {
+                    Ok(out) => {
+                        self.share_link_modal.open_with_fragment(
+                            base_url,
+                            out.fragment,
+                            Some(out.byte_len),
+                            sanitize,
+                        );
+                        if let Some(warn) = out.warning {
+                            self.share_link_modal.status_message = Some(warn);
+                        }
+                    }
+                    Err(e) => {
+                        let attempted_bytes = extract_share_byte_len_from_error(&e);
+                        self.share_link_modal.open_with_error(
+                            base_url,
+                            e,
+                            attempted_bytes,
+                            sanitize,
+                        );
+                    }
+                }
             }
             ProjectHubUiCommand::CopyShareLink { base_url, sanitize } => {
                 self.sync_session_state_from_workbench();
@@ -22582,11 +22739,13 @@ impl NmrWorkbenchApp {
             sanitize: None,
             private_notes: None,
         };
-        let Ok(project) = capture_project_from_workbench(
+        let Ok(project) = capture_project_from_workbench_with_retained(
             &self.session.state,
             &self.stack1d_panel,
             &self.octet_app,
             &opts,
+            &self.retained_project_spectra,
+            self.retained_small_mol_meta.as_ref(),
         ) else {
             return;
         };
@@ -22616,7 +22775,9 @@ impl NmrWorkbenchApp {
     fn draw_project_modals(&mut self, ctx: &egui::Context) {
         self.sync_window_title_if_changed(ctx);
         let mut cmds = Vec::new();
-        cmds.extend(self.project_hub_modal.show(ctx, &self.recent_projects));
+        if !self.remote_import_modal.open {
+            cmds.extend(self.project_hub_modal.show(ctx, &self.recent_projects));
+        }
         cmds.extend(self.save_project_modal.show(ctx));
         cmds.extend(self.share_link_modal.show(ctx));
         cmds.extend(self.remote_import_modal.show(ctx));
@@ -22653,10 +22814,10 @@ impl eframe::App for NmrWorkbenchApp {
         let octet_active = self.workspace_mode == WorkspaceMode::OctetChem;
         let mod_actions = poll_global_modifier_shortcuts(&ctx, octet_active);
         for act in mod_actions {
-            let mapped = if act == WorkbenchAction::SaveSessionNef {
-                WorkbenchAction::SaveProject
-            } else {
-                act
+            let mapped = match act {
+                WorkbenchAction::SaveSessionNef => WorkbenchAction::SaveProject,
+                WorkbenchAction::SaveSessionNefAs => WorkbenchAction::SaveProjectAs,
+                other => other,
             };
             self.dispatch_workbench_action(&ctx, mapped);
         }
@@ -34570,6 +34731,285 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                 "default demo share link must be < 8 KiB, got {} B",
                 app.share_link_modal.fragment_byte_len()
             );
+        }
+
+        #[test]
+        fn test_project_e2e_dosy_starter_honors_2comp_recipe_and_roundtrips() {
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+            let unique = format!(
+                "ferric_dosy_rt_{}_{}.ferric",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let out_path = std::env::temp_dir().join(unique);
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("dosy-mixture-2comp".to_string()),
+            );
+            assert_eq!(app.dosy_panel.peaks.len(), 3);
+            assert_eq!(app.dosy_panel.b_values_s_m2.len(), 16);
+            assert!(app
+                .dosy_panel
+                .peaks
+                .iter()
+                .any(|p| p.label.contains("Ethanol") && (p.center_ppm - 3.65).abs() < 0.01));
+            assert!(app
+                .dosy_panel
+                .peaks
+                .iter()
+                .any(|p| p.label.contains("DSS") && p.center_ppm.abs() < 0.01));
+            // Must NOT be the generic 3-species 7.45 / 3.68 / 1.22 demo!
+            assert!(!app
+                .dosy_panel
+                .peaks
+                .iter()
+                .any(|p| (p.center_ppm - 7.45).abs() < 0.01));
+            let eth_d = app
+                .dosy_panel
+                .peaks
+                .iter()
+                .find(|p| p.label.contains("Ethanol CH2"))
+                .expect("ethanol CH2 peak")
+                .multi_exp
+                .best_fit
+                .components[0]
+                .d_m2_s;
+            let dss_d = app
+                .dosy_panel
+                .peaks
+                .iter()
+                .find(|p| p.label.contains("DSS"))
+                .expect("DSS peak")
+                .multi_exp
+                .best_fit
+                .components[0]
+                .d_m2_s;
+            assert!(
+                (eth_d - 1.24e-9).abs() / 1.24e-9 < 0.12,
+                "expected ethanol D ~ 1.24e-9, got {eth_d:.3e}"
+            );
+            assert!(
+                (dss_d - 7.45e-10).abs() / 7.45e-10 < 0.12,
+                "expected DSS D ~ 7.45e-10, got {dss_d:.3e}"
+            );
+
+            // Save to .ferric and reopen into a fresh app — exact 2-component recipe preserved.
+            app.save_target_override = Some(out_path.clone());
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::SaveNow(SaveProjectRequest {
+                    title: "My Ethanol DSS Run".to_string(),
+                    description: "roundtrip".to_string(),
+                    authors: vec!["Tester".to_string()],
+                    tags: vec!["dosy".to_string()],
+                    kind: ProjectKind::Project,
+                    storage_mode: StorageMode::Compact,
+                    lossy_bit_grooming: false,
+                    keep_mantissa_bits: 12,
+                    sanitize_for_blind_review: false,
+                    suggested_filename: "my_ethanol_dss.ferric".to_string(),
+                }),
+            );
+            let bytes = std::fs::read(&out_path).expect("read saved dosy project");
+            let _ = std::fs::remove_file(&out_path);
+            let reopened = load_project_bytes(&bytes).expect("decode saved dosy project");
+            assert!(reopened.spectra.iter().any(|s| s.id == "dosy_2comp"));
+            let mut app2 = NmrWorkbenchApp::default();
+            app2.apply_loaded_ferric_project(&reopened, None, false)
+                .expect("reopen dosy project");
+            assert_eq!(app2.dosy_panel.b_values_s_m2.len(), 16);
+            assert!(app2
+                .dosy_panel
+                .peaks
+                .iter()
+                .any(|p| p.label.contains("Ethanol")));
+            assert!(app2
+                .dosy_panel
+                .peaks
+                .iter()
+                .any(|p| p.label.contains("DSS")));
+            assert!(!app2
+                .dosy_panel
+                .peaks
+                .iter()
+                .any(|p| (p.center_ppm - 7.45).abs() < 0.01));
+        }
+
+        #[test]
+        fn test_project_e2e_ethyl_save_preserves_spec_13c_asset() {
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+            let unique = format!(
+                "ferric_ethyl_13c_{}_{}.ferric",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let out_path = std::env::temp_dir().join(unique);
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("small-mol-ethyl-2-acetoxybenzoate".to_string()),
+            );
+            app.save_target_override = Some(out_path.clone());
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::SaveNow(SaveProjectRequest {
+                    title: "Ethyl Save Check".to_string(),
+                    description: String::new(),
+                    authors: Vec::new(),
+                    tags: vec!["13c".to_string()],
+                    kind: ProjectKind::Project,
+                    storage_mode: StorageMode::AutoHybrid {
+                        max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+                    },
+                    lossy_bit_grooming: false,
+                    keep_mantissa_bits: 12,
+                    sanitize_for_blind_review: false,
+                    suggested_filename: "ethyl_save_check.ferric".to_string(),
+                }),
+            );
+            let bytes = std::fs::read(&out_path).expect("read saved ethyl project");
+            let _ = std::fs::remove_file(&out_path);
+            let reopened = load_project_bytes(&bytes).expect("decode saved ethyl project");
+            assert!(
+                reopened.spectra.iter().any(|s| s.id == "spec_13c"),
+                "saved ethyl project must retain spec_13c asset"
+            );
+            assert_eq!(reopened.manifest.spectra_count, reopened.spectra.len());
+            let mut app2 = NmrWorkbenchApp::default();
+            app2.apply_loaded_ferric_project(&reopened, None, false)
+                .expect("reopen ethyl project");
+            assert!(app2
+                .retained_project_spectra
+                .iter()
+                .any(|s| s.id == "spec_13c"));
+        }
+
+        #[test]
+        fn test_project_e2e_blank_clears_all_stale_state_and_dynamics_uses_recipe() {
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+            app.load_builtin_demo_suite();
+            assert!(!app.peaks.is_empty());
+            assert!(!app.systems.is_empty());
+            assert!(app.relax_panel.has_fitted_rates());
+            assert!(!app.dosy_panel.peaks.is_empty());
+
+            // Blank starter clears EVERYTHING stale (N7) and dismisses remote modal (N11).
+            app.remote_import_modal
+                .open_for_url("http://127.0.0.1/blocked.ferric");
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("blank-small-molecule".to_string()),
+            );
+            assert!(!app.remote_import_modal.open);
+            assert!(app.peaks.is_empty());
+            assert!(app.systems.is_empty());
+            assert!(app.u_mat.is_none());
+            assert!(app.p_mat.is_none());
+            assert!(app.overlay_layers.is_empty());
+            assert!(app.primary_2d_label.is_empty());
+            assert!(!app.relax_panel.has_fitted_rates());
+            assert!(app.dosy_panel.peaks.is_empty());
+            assert_eq!(
+                app.desired_header_strip_label(),
+                "Blank Small-Molecule Workspace"
+            );
+
+            // Custom dynamics project honors its own recipe & sequence (N8).
+            let custom_sess = WorkbenchSessionState::from_fasta_sequence("MiniPep", "MQIFVKTL");
+            let mut custom_dyn = nmr_core::project::FerricProject::new(
+                "custom-dyn",
+                "MiniPep Dynamics",
+                custom_sess,
+            );
+            custom_dyn.spectra.push(nmr_core::project::SpectrumAsset {
+                id: "r1_series".into(),
+                title: "15N R1".into(),
+                experiment: "T1_15N".into(),
+                dims: vec![128, 64, 5],
+                sha256: String::new(),
+                storage: nmr_core::project::AssetStorage::RegenerateFromRecipe {
+                    recipe: nmr_core::project::RegenerateRecipe {
+                        kind: "relaxation_series".into(),
+                        source_ref: None,
+                        params: serde_json::json!({
+                            "delays_ms": [20.0, 80.0, 160.0, 320.0, 640.0],
+                            "field_mhz": 700.0
+                        }),
+                    },
+                },
+                storage_override: None,
+                codec_override: None,
+                notes: None,
+                inline_data: None,
+            });
+            custom_dyn.spectra.push(nmr_core::project::SpectrumAsset {
+                id: "r2_series".into(),
+                title: "15N R2".into(),
+                experiment: "T2_15N".into(),
+                dims: vec![128, 64, 5],
+                sha256: String::new(),
+                storage: nmr_core::project::AssetStorage::RegenerateFromRecipe {
+                    recipe: nmr_core::project::RegenerateRecipe {
+                        kind: "relaxation_series".into(),
+                        source_ref: None,
+                        params: serde_json::json!({
+                            "delays_ms": [16.0, 32.0, 64.0, 96.0, 128.0],
+                            "field_mhz": 700.0
+                        }),
+                    },
+                },
+                storage_override: None,
+                codec_override: None,
+                notes: None,
+                inline_data: None,
+            });
+            custom_dyn.spectra.push(nmr_core::project::SpectrumAsset {
+                id: "hetnoe_pair".into(),
+                title: "hetNOE".into(),
+                experiment: "HETNOE_15N".into(),
+                dims: vec![128, 64, 2],
+                sha256: String::new(),
+                storage: nmr_core::project::AssetStorage::RegenerateFromRecipe {
+                    recipe: nmr_core::project::RegenerateRecipe {
+                        kind: "hetnoe_pair".into(),
+                        source_ref: None,
+                        params: serde_json::json!({ "sat_time_s": 4.0, "field_mhz": 700.0 }),
+                    },
+                },
+                storage_override: None,
+                codec_override: None,
+                notes: None,
+                inline_data: None,
+            });
+            custom_dyn.sync_manifest();
+            app.apply_loaded_ferric_project(&custom_dyn, None, false)
+                .expect("apply custom dynamics project");
+            assert_eq!(app.sequence.len(), 8);
+            assert_eq!(app.relax_panel.r1_fits.len(), 8);
+            assert!((app.relax_panel.primary_field_mhz - 700.0).abs() < 1e-6);
+            assert_eq!(app.relax_panel.r1_curves[&1].times_sec.len(), 5);
+            assert_eq!(app.relax_panel.r2_curves[&1].times_sec.len(), 5);
+            assert_eq!(app.desired_header_strip_label(), "MiniPep Dynamics");
+
+            // GB1 starter omits pure-noise synthetic HNCO when BMRB 7280 lacks C' shifts (N13).
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("protein-gb1-idp-hn".to_string()),
+            );
+            assert!(app.hncacb_3d.is_some());
+            assert!(
+                app.hnco_3d.is_none(),
+                "BMRB 7280 has no backbone C' shifts so pure-noise hnco_3d must be omitted"
+            );
+            assert_eq!(app.desired_header_strip_label(), "GB1 Backbone (56 aa)");
         }
     }
 }

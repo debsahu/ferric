@@ -591,3 +591,63 @@ fn is_ferric_project_drop_detects_valid_archives_and_rejects_unrelated_files() {
     let wrong_zip_bytes = wrong_zip.finish().expect("finish unrelated zip");
     assert!(!is_ferric_project_drop("paper.odt", &wrong_zip_bytes));
 }
+
+#[test]
+fn retained_assets_preserve_spec_13c_and_dosy_recipe_across_save() {
+    use nmr_gui::project_bridge::{
+        capture_project_from_workbench_with_retained, collect_non_snapshot_assets,
+        hydrate_builtin_starting_point, is_dosy_project,
+    };
+
+    // Ethyl starter keeps spec_13c when recaptured with retained non-snapshot assets.
+    let ethyl = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+        .expect("hydrate ethyl starter");
+    let retained_ethyl = collect_non_snapshot_assets(&ethyl);
+    assert!(
+        retained_ethyl.iter().any(|a| a.id == "spec_13c"),
+        "spec_13c must be classified as retained non-snapshot asset"
+    );
+    let mut sess = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&ethyl, &mut sess, &mut stack, &mut octet).expect("apply ethyl");
+    let resaved = capture_project_from_workbench_with_retained(
+        &sess,
+        &stack,
+        &octet,
+        &WorkbenchCaptureOptions {
+            project_id: "ethyl-resaved",
+            title: "Ethyl Resaved",
+            ..WorkbenchCaptureOptions::default()
+        },
+        &retained_ethyl,
+        None,
+    )
+    .expect("resave ethyl");
+    assert!(resaved.spectra.iter().any(|a| a.id == "spec_13c"));
+    assert!(resaved.manifest.spectra_count == resaved.spectra.len());
+
+    // DOSY starter retains mixture metadata and dosy_synthetic_mixture recipe.
+    let dosy = hydrate_builtin_starting_point("dosy-mixture-2comp").expect("hydrate dosy starter");
+    assert!(is_dosy_project(&dosy));
+    let retained_dosy = collect_non_snapshot_assets(&dosy);
+    let mut dsess = WorkbenchSessionState::default();
+    let mut dstack = Stack1dState::default();
+    let mut doctet = OctetDrawPanel::new();
+    apply_project_to_workbench(&dosy, &mut dsess, &mut dstack, &mut doctet).expect("apply dosy");
+    let dosy_resaved = capture_project_from_workbench_with_retained(
+        &dsess,
+        &dstack,
+        &doctet,
+        &WorkbenchCaptureOptions {
+            project_id: "dosy-resaved",
+            title: "DOSY Resaved",
+            ..WorkbenchCaptureOptions::default()
+        },
+        &retained_dosy,
+        dosy.small_molecule.as_ref(),
+    )
+    .expect("resave dosy");
+    assert!(is_dosy_project(&dosy_resaved));
+    assert!(dosy_resaved.spectra.iter().any(|a| a.id == "dosy_2comp"));
+}

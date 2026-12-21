@@ -631,13 +631,13 @@ pub const GLOBAL_MODIFIER_SHORTCUTS: &[(&str, &str, &str, WorkbenchAction)] = &[
     (
         "Cmd/Ctrl+S",
         "File & Session",
-        "Save lossless NEF v1.1 workbench session",
+        "Save Project (.ferric)",
         WorkbenchAction::SaveSessionNef,
     ),
     (
         "Cmd/Ctrl+Shift+S",
         "File & Session",
-        "Save lossless NEF v1.1 session to new path",
+        "Save Project As (.ferric)",
         WorkbenchAction::SaveSessionNefAs,
     ),
     (
@@ -1407,15 +1407,14 @@ pub fn extract_egui_chord_inputs(events: &[egui::Event]) -> Vec<KeyChordInput> {
 }
 
 /// Optional helper polling global modifier shortcuts (`Cmd/Ctrl+Z`, `Cmd/Ctrl+Shift+Z`,
-/// `Cmd/Ctrl+S`, `Cmd/Ctrl+Shift+S`, `Cmd/Ctrl+O`, `Cmd/Ctrl+E`, `Cmd/Ctrl+Enter`) when the
-/// Octet editor does not own focus.
+/// `Cmd/Ctrl+S`, `Cmd/Ctrl+Shift+S`, `Cmd/Ctrl+O`, `Cmd/Ctrl+E`, `Cmd/Ctrl+Enter`).
+///
+/// When `octet_editor_active` is `true`, only `Cmd/Ctrl+S` and `Cmd/Ctrl+Shift+S` pass through so
+/// chemical-sketcher undo/redo/editing shortcuts keep ownership of all other modifier keys.
 pub fn poll_global_modifier_shortcuts(
     ctx: &egui::Context,
     octet_editor_active: bool,
 ) -> Vec<WorkbenchAction> {
-    if octet_editor_active {
-        return Vec::new();
-    }
     let text_focused = ctx.text_edit_focused();
 
     ctx.input_mut(|i| {
@@ -1424,6 +1423,17 @@ pub fn poll_global_modifier_shortcuts(
             return Vec::new();
         }
         let mut out = Vec::new();
+
+        if i.key_pressed(egui::Key::S) {
+            if i.modifiers.shift {
+                out.push(WorkbenchAction::SaveSessionNefAs);
+            } else {
+                out.push(WorkbenchAction::SaveSessionNef);
+            }
+        }
+        if octet_editor_active {
+            return out;
+        }
 
         // Allow Save / Open / Export / Run Assignment even if a path box has focus,
         // while leaving Cmd/Ctrl+Z to text widgets when a TextEdit holds focus.
@@ -1436,13 +1446,6 @@ pub fn poll_global_modifier_shortcuts(
         }
         if !text_focused && !i.modifiers.shift && i.key_pressed(egui::Key::Y) {
             out.push(WorkbenchAction::RedoLastCommand);
-        }
-        if i.key_pressed(egui::Key::S) {
-            if i.modifiers.shift {
-                out.push(WorkbenchAction::SaveSessionNefAs);
-            } else {
-                out.push(WorkbenchAction::SaveSessionNef);
-            }
         }
         if !i.modifiers.shift && i.key_pressed(egui::Key::O) {
             out.push(WorkbenchAction::OpenIngestMatrix);

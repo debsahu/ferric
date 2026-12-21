@@ -78,6 +78,7 @@ pub enum ProjectHubUiCommand {
     ImportShareFragment(String),
     RequestRemoteUrl(String),
     SaveNow(SaveProjectRequest),
+    RefreshSharePreview { base_url: String, sanitize: bool },
     CopyShareLink { base_url: String, sanitize: bool },
     ConfirmRemoteFetch(UserFetchConfirmation),
     CancelRemoteFetch,
@@ -1480,10 +1481,18 @@ impl ShareLinkModalState {
                 );
                 ui.add_space(4.0);
 
-                ui.checkbox(
-                    &mut self.sanitize,
-                    "Sanitize before sharing (strip absolute paths, authors, timestamps, private notes)",
-                );
+                if ui
+                    .checkbox(
+                        &mut self.sanitize,
+                        "Sanitize before sharing (strip absolute paths, authors, timestamps, private notes)",
+                    )
+                    .changed()
+                {
+                    cmds.push(ProjectHubUiCommand::RefreshSharePreview {
+                        base_url: self.base_url.clone(),
+                        sanitize: self.sanitize,
+                    });
+                }
 
                 ui.add_space(8.0);
                 // Live byte-budget bar
@@ -1661,6 +1670,11 @@ impl RemoteImportConfirmModal {
 
         let mut is_open = self.open;
         let mut action_taken = false;
+        let esc_pressed =
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if esc_pressed {
+            is_open = false;
+        }
         let validation = self.validate();
 
         egui::Window::new("Confirm Remote Project Download")
