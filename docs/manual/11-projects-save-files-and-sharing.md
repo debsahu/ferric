@@ -2,9 +2,6 @@
 
 FERRIC separates **open interchange formats** (`NMR-STAR v3.2`, `NEF v1.1`, `JCAMP-DX`, `PDB`/`mmCIF`) from **portable workbench project files** (`.ferric`) and **reusable lab templates** (`.ferric-template`). Use open formats whenever exporting shifts, peaks, or restraints to external archives; use `.ferric` whenever you want to save an entire working session, provenance log, contour styling, molecule sketch, evidence graph, and (optionally) compressed spectra in one validated file.
 
-> [!NOTE] Implementation Status (`v0.20.2` Roadmap)
-> Phase 31 delivers the `.ferric` / `.ferric-template` container specification, pure-Rust archive and compression engine, persistence/recovery helpers, and OS file associations in Wave A, followed by integrated desktop/browser menus, `ferric project` CLI commands, and `project_*` MCP tools in Waves B and C. See `docs/specs/25-projects-save-files-and-shareable-starting-points.md` for the complete technical contract.
-
 ---
 
 ## Saving & Opening `.ferric` Projects
@@ -48,10 +45,10 @@ Select a project-wide default policy (and override individual spectra whenever a
 | :--- | :--- | :--- |
 | **`AutoHybrid`** *(default, `25 MB` threshold)* | Embeds spectra up to `25 MB` decimal; links larger files via relative path + SHA-256 | Daily work combining portable 1D/2D data with large 3D/4D cubes |
 | **`Embedded`** | Embeds every spectrum payload inside the archive | Self-contained handoffs, long-term archival, moving between labs |
-| **`Linked`** | Stores only relative path, original path hint, and expected SHA-256 digest | Shared lab storage or version-controlled project directories |
+| **`Linked`** *(desktop-only)* | Stores relative path, original path hint, and expected SHA-256 digest while preserving `RegenerateFromRecipe` spectra verbatim; disabled on web (`wasm32`) | Shared desktop lab storage or version-controlled project directories |
 | **`Compact`** | Drops bulk spectral arrays; keeps metadata, peaks, shifts, assignments, fits, and `RegenerateFromRecipe` recipes | Lab templates, lightweight diffs, email, and `#p=v1:` URL links |
 
-If a `Linked` spectrum moves to a new drive or folder, use **Relink Missing Spectra** (`RelinkReport`). FERRIC searches your chosen directories by filename and **refuses** any candidate whose SHA-256 digest does not match `expected_sha256`, preventing an accidental swap with a different acquisition.
+If a `Linked` spectrum moves to a new drive or folder, use **Relink Missing Spectra** (`RelinkReport` / `ferric project relink`). FERRIC confines lookups strictly inside your chosen `--search-dir` (rejecting absolute paths, `..`, backslashes, and escaping symlinks), never records absolute host paths, and **refuses** any candidate whose SHA-256 digest does not match `expected_sha256`, preventing an accidental swap with a different acquisition.
 
 ### Pure-Rust Array Compression
 
@@ -60,11 +57,11 @@ All scientific compression runs purely in Rust via `flate2` (`rust_backend` / `m
 | Codec | Precision | Typical Behavior |
 | :--- | :--- | :--- |
 | **`ShuffleDeltaDeflateF32` / `ShuffleDeltaDeflateF64`** *(default)* | **Lossless, bit-exact** | Applies IEEE-754 bit XOR/delta differencing and byte-plane shuffling before Deflate level 6; every single bit pattern round-trips identically |
-| **`BitGroomedShuffleDeltaDeflateF32`** *(opt-in)* | **Lossy, precision-preserving** (default `keep_mantissa_bits: 12`) | Implements Zender (2016) alternating bit-grooming (alternating zeroing and setting trailing mantissa bits to cancel mean/integral bias) plus shuffle/delta and Deflate level 9 |
+| **`BitGroomedShuffleDeltaDeflateF32`** *(opt-in)* | **Lossy, up to `2^-12` (`≈ 2.44e-4`) max relative error** (mean bias `~1e-8`, default `keep_mantissa_bits: 12`) | Implements Zender (2016) alternating bit-grooming (truncating `11` trailing mantissa bits alternately to `0` and `1` to cancel mean/integral bias) plus shuffle/delta and Deflate level 9 |
 | **`RawF32Le` / `RawF64Le`** | **Lossless, uncompressed** | Little-endian IEEE-754 arrays for minimal CPU overhead or debugging |
 
 > [!TIP] When to Opt Into Bit-Grooming
-> Leave the default lossless codec enabled for active quantification (`qNMR`, relaxation decay fitting, weak-peak rescue). Opt into `BitGroomedShuffleDeltaDeflateF32` (`keep_mantissa_bits: 12`, roughly 3.6 to 4 significant decimal digits) only when shrinking large archival or teaching spectral bundles where smaller file size outweighs bit-exactness. FERRIC always records the exact codec and mantissa bit count inside the archive manifest and provenance log.
+> Leave the default lossless codec enabled for active quantification (`qNMR`, relaxation decay fitting, weak-peak rescue). Opt into `BitGroomedShuffleDeltaDeflateF32` (`keep_mantissa_bits: 12`, truncating `11` mantissa bits via alternating Zender 2016 bit-grooming for up to `2^-12` `≈ 2.44e-4` maximum relative error and `~1e-8` mean bias) only when shrinking large archival or teaching spectral bundles where smaller file size outweighs bit-exactness. FERRIC always records the exact codec and mantissa bit count inside the archive manifest and provenance log.
 
 ---
 
@@ -87,7 +84,7 @@ FERRIC bundles 8 zero-I/O, synthetic/reference starting points (`ProjectKind::St
 | `small-mol-aspirin-1h-13c` | Small molecule (`1H`/`13C`) | Combined proton and carbon assignment verification |
 | `small-mol-ibuprofen-chiral` | Small molecule (chiral) | Stereocenter awareness and ambiguous swap-set assignments |
 | `protein-ubiquitin-backbone` | Protein backbone | Folded globular sequential strip walks and `evo-graph` assignment |
-| `protein-gb1-idp-hn` | Protein (`GB1` / IDP `HN`) | Compact and amide-detected disordered backbone workflows |
+| `protein-gb1-idp-hn` | GB1 Backbone (56 aa) | Folded 56-residue GB1 `1H`-`15N` backbone starter workspace (ID `protein-gb1-idp-hn` retained for backwards compatibility) |
 | `dynamics-t1-t2-hetnoe` | Protein dynamics | Pseudo-3D `T1`/`T2`/`hetNOE` relaxation layout and reporting |
 | `dosy-mixture-2comp` | Mixture (`DOSY`) | Two-component Stejskal-Tanner diffusion separation |
 | `blank-small-molecule` | Blank template | Clean empty small-molecule canvas ready for sketching or drop-in data |
@@ -123,6 +120,7 @@ https://debsahu.github.io/ferric/demo/#p=v1:<base64url(deflate9(compact_json))>
 ```
 
 - **Zero server upload**: everything after `#` stays inside the browser and is never sent in HTTP requests.
+- **Sanitized by default (blind-review safe)**: `share-link` and `project_export_share_link` sanitize projects by default using strict blind-review settings (stripping authors, timestamps, private notes, host paths, and identifying keys).
 - **Size guardrails**: links larger than **8 KiB** (`8,192` bytes) show a truncation warning (some messaging apps trim long URLs). Links larger than **64 KiB** (`65,536` bytes) are rejected outright.
 - **Decompression protection**: incoming fragments enforce a strict decompression bomb guard before JSON parsing.
 
@@ -135,17 +133,21 @@ https://debsahu.github.io/ferric/demo/?from=https://example.org/studies/ubq_star
 ```
 
 > [!WARNING] Built-In HTTPS Confirmation & SSRF Protections
-> Opening a `?from=` link **never** downloads data automatically. FERRIC always displays a confirmation modal showing the exact destination host and path before sending any request. It accepts **`https://` only**, rejects `http://`, `file://`, `data:`, `javascript:`, embedded credentials (`user:pass@host`), `localhost`, loopback, private (`10/8`, `172.16/12`, `192.168/16`), link-local (`169.254/16`, `fe80::/10`), and unique-local IPv6 addresses, caps responses at **`25 MiB`**, reports CORS/HTTP errors clearly, and runs the full hardened ZIP validator on the downloaded bytes.
+> Opening a `?from=` link **never** downloads data automatically. FERRIC always displays a confirmation modal showing the exact destination host and path before sending any request. It accepts **`https://` only**, rejects `http://`, `file://`, `data:`, `javascript:`, embedded credentials (`user:pass@host`), `localhost`, loopback, private (`10/8`, `172.16/12`, `192.168/16`), link-local (`169.254/16`, `fe80::/10`), unique-local IPv6, **IPv4-mapped IPv6 (`::ffff:...`)**, and **`0x`/octal/numeric IPv4 shorthands** (`127.0x.0x.1`, bare `0x`, `10.0x.0x.1`, `192.168.0x.1`, `0x7f000001`, `2130706433`). On the web (`wasm32`), it also re-validates the post-redirect **`response.url`** before reading bytes, caps responses at **`25 MiB`**, reports CORS/HTTP errors clearly, and runs the full hardened ZIP validator on the downloaded bytes. **Note**: DNS-resolved private hosts (e.g., wildcard DNS resolving to RFC 1918 or loopback addresses) cannot be checked in browser client-side code and can only be stopped by browser CORS / Private Network Access (PNA) policies.
 
 ---
 
-## Planned CLI & MCP Workflows (`v0.20.2` Waves B/C)
+## CLI & MCP Workflows (`v0.20.2`)
 
-Once Waves B and C wire `crates/nmr-cli` and `crates/nmr-core/src/mcp.rs` to the Wave A libraries, headless automation and AI assistants will use these planned commands and tools (exact CLI flag spellings are finalized in Wave B/C):
+Headless automation and AI assistants use the shipped `ferric project` CLI (`crates/nmr-cli/src/project_cmd.rs`) and sandboxed `project_*` MCP tools (`crates/nmr-core/src/mcp.rs`):
 
-- **Planned `ferric project` subcommands**: `pack`, `unpack`, `inspect`, `sanitize`, `diff`, `relink`, `template`, `starting-point`, and `share-link`.
-- **Planned read-only MCP tools**: `project_inspect`, `project_diff`, `project_list_starting_points`, and `project_verify_links`.
-- **Planned read-write MCP tools**: `project_save`, `project_open`, `project_sanitize`, `project_relink`, and `project_load_starting_point` (all enforcing workspace sandboxing and never auto-fetching unconfirmed remote URLs).
+- **`ferric project` subcommands (8)**: `inspect`, `init`, `starters`, `pack`, `sanitize`, `diff`, `relink`, and `share-link`.
+  - Writing subcommands are create-only unless `--overwrite` is passed.
+  - `pack --mode linked` preserves `RegenerateFromRecipe` spectra verbatim and is desktop-only (disabled on web).
+  - `relink` confines lookups strictly inside `--search-dir` and never records absolute host paths.
+  - `share-link` sanitizes by default (blind-review safe).
+- **Read-only MCP tools (4)**: `project_inspect`, `project_list_starters`, `project_diff`, and `project_export_share_link` (sanitizes by default; never fetches `base_url`).
+- **Read-write MCP tools (2)**: `project_create` and `project_sanitize` (require `ReadWrite` mode, enforce workspace sandboxing, default to create-only unless `overwrite: true`, and never implicitly fetch remote `?from=` URLs).
 
 ---
 

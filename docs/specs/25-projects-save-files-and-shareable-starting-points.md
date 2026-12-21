@@ -17,7 +17,7 @@ Original clean-room architectural specification grounded in open file-container 
 2. Preserve complete analytical reproducibility across protein NMR, dynamics, DOSY, small-molecule 1D/2D QM fitting, evidence graphs, and `Octet` chemical sketches using deterministic JSON manifests, SHA-256 provenance events, and lossless default compression.
 3. Provide flexible storage policies (`AutoHybrid`, `Embedded`, `Linked`, `Compact`, and per-spectrum overrides) plus safe `RelinkReport` recovery for linked bulk cubes/FIDs.
 4. Enable blind-review / public-deposit sanitization, semantic project diffs, 8 curated synthetic/open built-in starting points, zero-server `#p=v1:` URL fragment sharing, and SSRF-hardened `?from=https://...` remote starting points with explicit user confirmation.
-5. Specify atomic writes, recent-project pinning/eviction, crash recovery with `wasm32` quota degradation, OS file associations, and planned `ferric project` CLI / `project_*` MCP surfaces.
+5. Specify atomic writes, recent-project pinning/eviction, crash recovery with `wasm32` quota degradation, OS file associations, and `ferric project` CLI / `project_*` MCP surfaces.
 
 **Non-Goals**:
 - Modifying backbone assignment scoring semantics in `docs/specs/03-assignment.md`.
@@ -77,8 +77,10 @@ Every `.ferric` and `.ferric-template` archive, local or remote, passes through 
 | **Zip-slip / path traversal** | Reject `..` path components, leading `/`, any backslash, Windows drive-letter prefixes (e.g., `C:`), control characters, NUL bytes (`\0`), and empty names | Hard error before extracting or indexing entry |
 | **Duplicate entries** | Reject duplicate normalized entry names inside the central directory | Hard error (prevents shadowing `manifest.json` or `mimetype`) |
 | **Entry count cap** | Maximum `1024` entries per archive | Hard error |
-| **Uncompressed byte limits** | Configurable per-entry and total uncompressed limits; default total limit `256 MiB` (`268_435_456` bytes) | Hard error enforced via bounded streaming decompression (not trusting central-directory sizes alone) |
-| **Zip-bomb ratio guard** | Reject Deflate entries whose `uncompressed_len / max(compressed_len, 1)` exceeds the configured maximum ratio limit | Hard error during streaming decode |
+| **Uncompressed byte limits** | Configurable per-entry and total uncompressed limits; default total limit `256 MiB` (`268_435_456` bytes) across all ZIP entries and decoded spectrum arrays combined | Hard error enforced via bounded streaming decompression (not trusting central-directory sizes alone) |
+| **Zip-bomb ratio guard** | Reject Deflate entries and decoded spectrum arrays whose `uncompressed_len / max(compressed_len, 1)` exceeds `100.0x` (with a `64 KiB` small-buffer floor so benign small/repetitive JSON and spectra never false-positive) | Hard error during streaming decode |
+| **Duplicate `archive_path` guard** | Reject duplicate `archive_path` references across `project.spectra` before decoding | Hard error |
+| **Header cross-check** | Cross-check ZIP local-header CRC-32 and compressed/uncompressed sizes against central directory entries | Hard error on mismatch |
 | **CRC-32 verification** | Recompute CRC-32 via `flate2::Crc` (`crc32fast`) over decoded bytes and compare against header metadata | Hard error on any bit mismatch |
 | **Method allowlist** | Accept only `Stored` (`0`) and `Deflate` (`8`) | Hard error on encrypted or unsupported compression methods |
 | **Entry #0 check** | `mimetype` must be entry #0, Stored (`0`), matching an allowed FERRIC MIME type | Hard error |
@@ -96,11 +98,11 @@ Every `.ferric` and `.ferric-template` archive, local or remote, passes through 
 | `RawF64Le` | Lossless, bit-exact | Contiguous IEEE-754 little-endian `f64` bytes | Reference `f64` fixtures without compression |
 | `ShuffleDeltaDeflateF32` *(default for `f32`)* | Lossless, bit-exact (`to_bits()` identical) | IEEE-754 bit XOR/delta preconditioning across neighbors + 4-plane byte shuffle + Deflate level `6` | General 1D/2D/3D NMR spectra (`f32`) |
 | `ShuffleDeltaDeflateF64` *(default for `f64`)* | Lossless, bit-exact (`to_bits()` identical) | IEEE-754 bit XOR/delta preconditioning across neighbors + 8-plane byte shuffle + Deflate level `6` | High-precision `f64` traces, relaxation curves, covariance arrays |
-| `BitGroomedShuffleDeltaDeflateF32 { keep_mantissa_bits }` *(opt-in)* | Lossy, bounded relative error (default `keep_mantissa_bits = 12`) | Zender (2016) alternating bit-grooming (masking trailing mantissa bits alternately to `0` and `1` to cancel mean/integral bias) + bit XOR/delta + 4-plane byte shuffle + Deflate level `9` | Large archival/teaching spectral archives where user explicitly opts in |
+| `BitGroomedShuffleDeltaDeflateF32 { keep_mantissa_bits }` *(opt-in)* | Lossy, up to `2^-12` (`≈ 2.44e-4`) maximum relative error at default `keep_mantissa_bits = 12` (mean bias `~1e-8`) | Zender (2016) alternating bit-grooming (truncating `11` trailing IEEE-754 `f32` mantissa bits alternately to `0` and `1` to cancel mean/integral bias) + bit XOR/delta + 4-plane byte shuffle + Deflate level `9` | Large archival/teaching spectral archives where user explicitly opts in |
 
 Key scientific invariants:
 1. **Bit-exact lossless default**: Saving a project without explicitly selecting bit-grooming MUST preserve every IEEE-754 bit pattern identically across save and reload.
-2. **Zender (2016) alternating rounding**: Bit-grooming operates on the 23-bit IEEE-754 `f32` mantissa, retaining `keep_mantissa_bits` most-significant mantissa bits (default `12`, approximately 3.6 to 4 significant decimal digits) and alternating bit-shaving (`& mask`) on even elements with bit-setting (`| ~mask`) on odd elements for non-zero finite values so additive noise does not introduce systematic DC bias into peak integrals.
+2. **Zender (2016) alternating rounding**: Bit-grooming operates on the 23-bit IEEE-754 `f32` mantissa, retaining `keep_mantissa_bits` most-significant mantissa bits (default `12`, truncating `11` trailing mantissa bits) for **up to `2^-12` (`≈ 2.44e-4`) maximum relative error** (mean bias `~1e-8`), and alternating bit-shaving (`& mask`) on even elements with bit-setting (`| ~mask`) on odd elements for non-zero finite values so additive noise does not introduce systematic DC bias into peak integrals.
 3. **Explicit provenance**: When `BitGroomedShuffleDeltaDeflateF32` is selected, `AssetStorage::Embedded` persists the exact `codec` and `keep_mantissa_bits` value, and a `ProvenanceEvent` notes that precision-preserving quantization was applied. Readers reject out-of-range `keep_mantissa_bits` values cleanly.
 4. **Finite-value validation**: Both encoding and decoding validate IEEE-754 finiteness via the dedicated non-finite validation helper so corrupted payloads or upstream solver `NaN`/`Inf` values are caught immediately.
 
@@ -135,7 +137,7 @@ Implemented in `crates/nmr-core/src/project.rs`:
 | :--- | :--- | :--- |
 | `AutoHybrid { max_embed_bytes }` *(default)* | Embed spectra `<= max_embed_bytes` (`25_000_000` bytes = `25 MB` decimal default); link larger cubes/FIDs by relative path + SHA-256 | Everyday work: embeds 1D traces, 2D HSQC/CON maps, and peak tables while keeping multi-hundred-MB 3D/4D cubes fast and external |
 | `Embedded` | Embed every spectrum asset inside the archive | Self-contained archival snapshots, collaborator handoff, offline reproducibility |
-| `Linked` | Store only `relative_path`, `original_path_hint`, and `expected_sha256` for every spectrum | Git-tracked or shared-NAS lab directories with large raw acquisitions |
+| `Linked` *(desktop-only)* | Store only `relative_path`, `original_path_hint`, and `expected_sha256` for linked binary spectra while preserving `RegenerateFromRecipe` spectra verbatim; disabled on web (`wasm32`) | Git-tracked or shared-NAS desktop lab directories with large raw acquisitions |
 | `Compact` | Omit bulk spectral arrays; keep metadata, peaks, assignments, fits, evidence graph, small molecule, and `RegenerateFromRecipe` recipes | Lab templates (`.ferric-template`), fast diffs, email attachments, `#p=v1:` URL sharing |
 
 Per-spectrum override: each `SpectrumAsset` carries an optional per-spectrum storage override that supersedes the project-level `StorageMode`. For example, a researcher can set project-wide `Linked` mode while pinning a 2 MB `1H-15N HSQC` plane as `Embedded` or storing a synthetic/derived spectrum as `RegenerateFromRecipe`.
@@ -181,6 +183,7 @@ Scientific reproducibility metadata (`schema_version`, `ferric_version`, spectru
 
 `relink_missing_spectra(&mut self, search_dirs: &[PathBuf]) -> RelinkReport` restores broken `Linked` references after moving a project folder across machines or drives:
 - Scans `search_dirs` for candidate files matching the missing asset's filename.
+- **Directory confinement & safe hints**: `relink` confines all lookups strictly inside `--search-dir` (rejecting `relative_path` values containing `..`, absolute paths, Windows drive prefixes, backslashes, or symlinks whose canonical path escapes `--search-dir`), enforces a `256 MiB` size cap using streamed SHA-256 hashing, and **never records absolute host paths** back into `original_path_hint` (retaining only a sanitized relative path or filename).
 - Computes each candidate's SHA-256 digest via `crate::torsion_db::sha256_hex` and compares against `expected_sha256`.
 - **Strict verification policy**: a candidate is relinked ONLY when its SHA-256 matches `expected_sha256`. Same-name files with mismatched hashes are reported explicitly as hash-mismatch rejections so a wrong acquisition is never silently attached. Ambiguous multi-match hits and still-missing assets are enumerated separately in `RelinkReport`.
 
@@ -196,7 +199,7 @@ Scientific reproducibility metadata (`schema_version`, `ferric_version`, spectru
 | `small-mol-aspirin-1h-13c` | Small molecule (`1H`/`13C`) | Aspirin (2-acetoxybenzoic acid) scaffold with dual `1H`/`13C` chemical-shift starter state | Comparing predicted vs experimental `1H` and `13C` shift assignments |
 | `small-mol-ibuprofen-chiral` | Small molecule (chiral) | Chiral ibuprofen scaffold highlighting stereocenter and diastereotopic proton handling | Practicing swap-set ambiguity and stereochemical non-overclaiming |
 | `protein-ubiquitin-backbone` | Protein backbone | Synthetic Ubiquitin sequence, HSQC/triple-resonance peak starter, session defaults | Testing sequential strip walk, `evo-graph` assignment, and undo/redo |
-| `protein-gb1-idp-hn` | Protein (`GB1` / IDP `HN`) | Compact `GB1`-scale / IDP amide-detected starter workspace | Exploring narrow-dispersion backbone visualization and offset handling |
+| `protein-gb1-idp-hn` | GB1 Backbone (56 aa) | Folded 56-residue GB1 `1H`-`15N` 2D HSQC backbone starter workspace (ID `protein-gb1-idp-hn` retained for backwards compatibility) | Exploring compact folded backbone visualization, sequential strip walks, and offset handling |
 | `dynamics-t1-t2-hetnoe` | Protein dynamics | Pseudo-3D `T1`/`T2`/`hetNOE` relaxation study starter metadata and session layout | Prototyping relaxation integration and Model-Free workflows |
 | `dosy-mixture-2comp` | Mixture (`DOSY`) | Two-component diffusion-ordered mixture starter state | Exploring Stejskal-Tanner fitting and hydrodynamic radius sizing |
 | `blank-small-molecule` | Blank template | Clean empty small-molecule workbench ready for sketching or drag-and-drop | Starting a new compound assignment from scratch |
@@ -214,6 +217,7 @@ https://debsahu.github.io/ferric/demo/#p=v1:<base64url(deflate9(compact_json))>
 ```
 
 Encoding and decoding contract (`encode_share_fragment` / `decode_share_fragment`):
+- **Sanitized by default (blind-review safe)**: `share-link`, `encode_share_fragment`, and `project_export_share_link` sanitize projects by default using strict blind-review settings (stripping authors, timestamps, private notes, host paths, and identifying keys) and omit redundant duplicate `manifest` fields in the encoded JSON (reconstructed deterministically on decode).
 - Serializes a compact JSON payload, compresses with Deflate level `9` (`flate2` `rust_backend`), and encodes with unpadded RFC 4648 `base64url` (`-` and `_`, no `=`).
 - **Soft warning threshold**: fragment byte length `> 8_192` bytes (`8 KiB`) returns a warning flag alerting the user that chat clients or mail gateways may truncate long URLs.
 - **Hard cap**: fragment byte length `> 65_536` bytes (`64 KiB`) fails closed with an error on both encode and decode.
@@ -232,7 +236,7 @@ Security and SSRF contract (`validate_remote_project_url` + `nmr-gui::project_io
 1. **Explicit user confirmation modal**: opening a `?from=` URL NEVER initiates a network fetch automatically. The validator returns a structured `(host, path)` summary shown inside a confirmation dialog, and the async fetch API requires an explicit caller confirmation token/flag so unconfirmed fetches are rejected by contract.
 2. **Scheme allowlist**: `https://` ONLY. Rejects `http://`, `file://`, `data:`, `javascript:`, `ftp:`, and any unknown scheme.
 3. **Credential rejection**: rejects any URL embedding `userinfo` (`user:pass@host` or `user@host`).
-4. **SSRF / local-network blocking**: rejects `localhost` (case-insensitive, including trailing dot), loopback IPv4 (`127.0.0.0/8`) and IPv6 (`::1`), RFC 1918 private IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local IPv4 (`169.254.0.0/16`) and IPv6 (`fe80::/10`), unique local IPv6 (`fc00::/7`), unspecified addresses (`0.0.0.0`, `::`), and IPv4-mapped IPv6 forms thereof.
+4. **SSRF / local-network blocking & post-redirect check**: rejects `localhost` (case-insensitive, including trailing dot), loopback IPv4 (`127.0.0.0/8`) and IPv6 (`::1`), RFC 1918 private IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local IPv4 (`169.254.0.0/16`) and IPv6 (`fe80::/10`), unique local IPv6 (`fc00::/7`), unspecified addresses (`0.0.0.0`, `::`), **IPv4-mapped IPv6 (`::ffff:...`, hex or dotted)**, and **`0x`/octal/numeric IPv4 shorthands** (any host label matching `0x[0-9a-fA-F]*` including bare `0x`, octal `0[0-7]+`, all-digit labels, and 1-to-4-part WHATWG numeric IPv4 forms such as `127.0x.0x.1`, `10.0x.0x.1`, `192.168.0x.1`, `0x7f000001`, and `2130706433`). On `wasm32`, the fetch helper also re-validates the final post-redirect **`response.url`** against these same rules before reading response bytes. **Limitation**: DNS-resolved private hosts (for example, a hostname or wildcard DNS domain resolving to RFC 1918 or loopback addresses) cannot be resolved by client-side browser code and can only be stopped by browser CORS / Private Network Access (PNA) policies.
 5. **Size cap & error clarity**: enforces a `25 MiB` (`26_214_400` bytes) response body limit with distinct diagnostics for CORS refusal, non-2xx HTTP status, oversized payload, and network failure.
 6. **Untrusted-input validation**: fetched bytes pass through the exact same hardened `ZipArchive` validator (Section 3) before loading.
 
@@ -265,39 +269,37 @@ Desktop and browser persistence live in `crates/nmr-gui/src/project_io.rs` (kept
 
 ---
 
-## 10. Planned CLI & MCP Surfaces (Wave B/C, `v0.20.2`)
+## 10. CLI & MCP Surfaces (`v0.20.2`)
 
-The following interfaces are **planned** for Wave B/C after Wave A core and persistence crates land. Exact CLI flag spellings will be finalized in `crates/nmr-cli/src/project_cmd.rs` and added to the automated CLI docs validator once implemented.
+Implemented in `crates/nmr-cli/src/project_cmd.rs` and `crates/nmr-core/src/mcp.rs` (validated automatically by `scripts/check_docs_cli_flags.py --check`).
 
-### 10.1 Planned `ferric project` Subcommands
+### 10.1 `ferric project` Subcommands
 
-| Planned Subcommand | Purpose | Planned Option Parameters |
+All writing subcommands refuse to overwrite an existing file unless `--overwrite` is passed (atomic create-only write by default).
+
+| Subcommand | Purpose | Options |
 | :--- | :--- | :--- |
-| `ferric project pack` | Bundle session, spectra, recipes, and provenance into `.ferric` | `out`, `storage` (`auto-hybrid`, `embedded`, `linked`, `compact`), `max-embed-bytes`, `codec` (`lossless`, `bitgroom-f32`), `keep-mantissa-bits`, `title` |
-| `ferric project unpack` | Extract and validate a `.ferric` / `.ferric-template` archive into a directory | `in`, `out-dir`, `strict` |
-| `ferric project inspect` | Print manifest, storage summary, digests, and provenance without decompressing bulk arrays | `in`, `json` |
-| `ferric project sanitize` | Produce a blind-review or public-sharing copy scrubbing identifying metadata | `in`, `out`, `strip-authors`, `strip-paths`, `strip-timestamps`, `strip-notes` |
-| `ferric project diff` | Emit a semantic diff (`ProjectDiff`) between two projects | `a`, `b`, `json` |
-| `ferric project relink` | Relink missing `Linked` assets by filename + SHA-256 verification | `in`, `out`, `search-dir`, `json` |
-| `ferric project template` | Convert a project into a clean reusable `.ferric-template` | `in`, `out`, `strip-sample-data` |
-| `ferric project starting-point` | List or materialize one of the 8 built-in starting points | `list`, `id`, `out` |
-| `ferric project share-link` | Generate or decode a zero-server `#p=v1:` URL fragment | `in`, `encode`, `decode`, `base-url`, `json` |
+| `ferric project inspect <path>` | Print manifest, storage summary, digests, and provenance without decompressing bulk arrays | `--json` |
+| `ferric project init <out.ferric>` | Create a new `.ferric` project (or `.ferric-template`), optionally seeded from one of the 8 built-in starting points | `--from-starter <id>`, `--title <t>`, `--mode auto-hybrid\|embedded\|linked\|compact`, `--template`, `--overwrite` |
+| `ferric project starters` | List all 8 curated built-in starting points with IDs, categories, and tags | `--json` |
+| `ferric project pack <in.ferric> <out.ferric>` | Repack an existing `.ferric` archive with an updated storage mode and optional opt-in Zender (2016) `f32` bit-grooming (`1..=23` kept mantissa bits; lossless by default; `linked` preserves `RegenerateFromRecipe` spectra and is desktop-only) | `--mode embedded\|linked\|compact\|auto-hybrid`, `--bit-groom <bits>`, `--overwrite` |
+| `ferric project sanitize <in.ferric> <out.ferric>` | Produce a copy suitable for public deposit or double-blind peer review (default strips host paths and private notes; `--blind-review` also strips authors and timestamps) | `--blind-review`, `--overwrite` |
+| `ferric project diff <a.ferric> <b.ferric>` | Emit a semantic diff (`ProjectDiff`) between two projects | `--json` |
+| `ferric project relink <in.ferric> <out.ferric>` | Relink missing `Linked` assets by filename + SHA-256 verification; confines lookups strictly inside `--search-dir` and never records absolute host paths | `--search-dir <dir>...`, `--overwrite` |
+| `ferric project share-link <in.ferric>` | Encode a sanitized (blind-review safe by default) compact snapshot as a zero-server `#p=v1:` URL fragment (`> 8 KiB` warn, `> 64 KiB` error) | `--base-url <url>`, `--json` |
 
-### 10.2 Planned `ferric-workbench` MCP Tools
+### 10.2 `ferric-workbench` MCP Tools
 
-Planned tools will honor the existing `ReadOnly` vs `ReadWrite` authorization policy and workspace root sandbox in `crates/nmr-core/src/mcp.rs`:
+All 6 shipped `project_*` tools honor the existing `ReadOnly` vs `ReadWrite` authorization policy and workspace root sandbox in `crates/nmr-core/src/mcp.rs`:
 
-| Planned MCP Tool | Access Mode | Role |
+| MCP Tool | Access Mode | Role |
 | :--- | :--- | :--- |
-| `project_inspect` | Read-only | Return manifest, storage mode, spectrum asset digests, and provenance summary |
-| `project_diff` | Read-only | Compare two `.ferric` files semantically and report metadata/hash/assignment deltas |
-| `project_list_starting_points` | Read-only | Enumerate the 8 curated built-in starting points with IDs and domains |
-| `project_verify_links` | Read-only | Check `Linked` spectra existence and SHA-256 integrity without modifying the file |
-| `project_save` | Read-write | Save current workbench session atomically as `.ferric` or `.ferric-template` |
-| `project_open` | Read-write | Open and validate a local `.ferric` archive inside the sandboxed workspace root |
-| `project_sanitize` | Read-write | Write a sanitized copy for blind peer review or public archive deposit |
-| `project_relink` | Read-write | Relink missing `Linked` assets strictly by SHA-256 match and return `RelinkReport` |
-| `project_load_starting_point` | Read-write | Load one of the 8 curated starting points into the active workbench |
+| `project_inspect` | Read-only | Return manifest, storage mode, spectrum asset digests, and provenance count without decompressing bulk arrays |
+| `project_list_starters` | Read-only | Enumerate the 8 curated built-in starting points with IDs, categories, descriptions, and tags |
+| `project_diff` | Read-only | Compare two sandboxed `.ferric` files semantically and report metadata/hash/assignment deltas |
+| `project_export_share_link` | Read-only | Encode a sandboxed project as a **sanitized (blind-review safe by default)** zero-server `#p=v1:` URL fragment (never fetches `base_url`; rejects `> 64 KiB`) |
+| `project_create` | Read-write | Create a new sandboxed `.ferric` or `.ferric-template` archive (optionally from `starter_id`; create-only unless `overwrite: true`) |
+| `project_sanitize` | Read-write | Write a sanitized copy of a sandboxed archive for public deposit or double-blind peer review (create-only unless `overwrite: true`) |
 
 MCP safety invariant: remote `?from=` URL fetching is **never** performed implicitly by an MCP tool call; users must explicitly fetch or confirm external URLs inside the GUI or supply a local verified file inside the sandboxed workspace root.
 
@@ -307,11 +309,11 @@ MCP safety invariant: remote `?from=` URL fetching is **never** performed implic
 
 | Task | Wave | Scope & Primary Files | Quantitative Done Gate |
 | :--- | :--- | :--- | :--- |
-| `T31.1` | Wave A | Hardened `ZipWriter`/`ZipArchive`, `ArrayCodec` (lossless shuffle-delta + opt-in Zender 2016 bit-grooming), RFC 4648 `base64url` (`crates/nmr-core/src/archive_io.rs`, `THIRD_PARTY.md`) | Rejects zip-slip, duplicates, `> 1024` entries, `> 256 MiB`, zip bombs, bad CRC, and `NaN`/`Inf`; bit-exact lossless `f32`/`f64` round-trip; Zender bit-grooming compresses synthetic NMR traces tighter with bounded error; `wasm32` clean |
-| `T31.2` | Wave A | `FerricProject` v1 model, 4 storage modes + per-spectrum override, provenance, sanitize, diff, relink, 8 starting points, `#p=v1:`, `?from=` validator (`crates/nmr-core/src/project.rs`, `tests/project_tests.rs`) | All 4 storage modes + `25 MB` `AutoHybrid` boundary; `8/8` starting points round-trip; `#p=v1:` `8 KiB` warn / `64 KiB` cap / bomb guard; full HTTPS/SSRF rejection matrix; `clippy -D warnings` + `wasm32` clean |
-| `T31.3` | Wave A | `RecentProjectsStore`, `write_atomic_bytes`, `CrashRecoveryStore`, `wasm32` sharing/fetch helpers, OS file associations (`crates/nmr-gui/src/project_io.rs`, `scripts/package_release.py`) | 20-entry pin/eviction, 3-slot crash recovery + clean-exit sentinel + `QuotaExceededError` handling, unconfirmed fetch refusal, validated `Info.plist`/`.desktop`/shared-mime-info entries; native + `wasm32` `clippy` clean |
+| `T31.1` | Wave A | Hardened `ZipWriter`/`ZipArchive`, `ArrayCodec` (lossless shuffle-delta + opt-in Zender 2016 bit-grooming: `11` truncated mantissa bits, up to `2^-12` `≈ 2.44e-4` max relative error / `~1e-8` mean bias), RFC 4648 `base64url` (`crates/nmr-core/src/archive_io.rs`, `THIRD_PARTY.md`) | Rejects zip-slip, duplicates, `> 1024` entries, `> 256 MiB`, zip bombs, bad CRC, and `NaN`/`Inf`; bit-exact lossless `f32`/`f64` round-trip; Zender bit-grooming compresses synthetic NMR traces tighter with bounded error; `wasm32` clean |
+| `T31.2` | Wave A | `FerricProject` v1 model, 4 storage modes (`Linked` preserves recipes, desktop-only) + per-spectrum override, provenance, sanitize, diff, confined `relink` (strictly inside `--search-dir`, no host paths), 8 starting points (`protein-gb1-idp-hn` displayed as `GB1 Backbone (56 aa)`), blind-review-safe `#p=v1:`, `?from=` validator (`0x`/octal/numeric IPv4, IPv4-mapped IPv6) (`crates/nmr-core/src/project.rs`, `tests/project_tests.rs`) | All 4 storage modes + `25 MB` `AutoHybrid` boundary; `8/8` starting points round-trip; `#p=v1:` `8 KiB` warn / `64 KiB` cap / bomb guard; full HTTPS/SSRF rejection matrix; `clippy -D warnings` + `wasm32` clean |
+| `T31.3` | Wave A | `RecentProjectsStore`, `write_atomic_bytes`, `CrashRecoveryStore`, `wasm32` sharing/fetch helpers (with post-redirect `response.url` validation), OS file associations (`crates/nmr-gui/src/project_io.rs`, `scripts/package_release.py`) | 20-entry pin/eviction, 3-slot crash recovery + clean-exit sentinel + `QuotaExceededError` handling, unconfirmed fetch refusal, validated `Info.plist`/`.desktop`/shared-mime-info entries; native + `wasm32` `clippy` clean |
 | `T31.4` | Wave A | Spec 25, Phase 31 roadmap/`TODO`, and Manual Chapter 11 (`docs/specs/25-*.md`, `TODO.md`, `docs/roadmap/MASTER_ROADMAP.md`, `docs/manual/`) | `build_docs_manual.py --check`, `check_docs_cli_flags.py --check`, zero forbidden vendor tokens, zero `Cargo.toml` version bump |
-| `T31.5` | Wave B | Wire `nmr_core::project` and `nmr_gui::project_io` into desktop/browser workbench UI (File menu, Start screen with 8 starting points, Recent Projects, Storage/Codec picker, Relink dialog, Crash-Recovery banner, `?from=` confirmation modal) | End-to-end GUI save/open/recover/relink tests + `egui_kittest` checks for `?from=` confirmation modal and starting-point launcher; native + `wasm32` clean |
-| `T31.6` | Wave B | CLI `ferric project` subcommands (`crates/nmr-cli/src/project_cmd.rs`) + integration tests + CLI docs update | All 9 subcommands pass JSON/exit-code round-trip tests; `check_docs_cli_flags.py --check` green |
-| `T31.7` | Wave C | MCP `project_*` tools & live workbench bridge wiring (`crates/nmr-core/src/mcp.rs`, `crates/nmr-gui/src/mcp_bridge.rs`) | Read-only vs read-write authorization, path sandbox rejection, zero implicit remote fetches, full JSON-RPC tests |
-| `T31.8` | Wave C | Cross-platform round-trip verification, benchmark/size audit, `v0.20.2` release prep & final docs sync | All CI checks green, `AGENTS.md` protein benchmark gates unregressed (`0`-byte diff on `docs/specs/03-assignment.md`), release notes & manual updated |
+| `T31.5` | Wave B | Wire `nmr_core::project` and `nmr_gui::project_io` into desktop/browser workbench UI (File menu, Start screen with 8 starting points, Recent Projects, Storage/Codec picker with `Linked` disabled on web, Relink dialog, Crash-Recovery banner, `?from=` confirmation modal) | End-to-end GUI save/open/recover/relink tests + `egui_kittest` checks for `?from=` confirmation modal and starting-point launcher; native + `wasm32` clean |
+| `T31.6` | Wave B | CLI `ferric project` subcommands (`crates/nmr-cli/src/project_cmd.rs`) + integration tests + CLI docs update | All 8 shipped subcommands (`inspect`, `init`, `starters`, `pack`, `sanitize`, `diff`, `relink`, `share-link`) pass JSON/exit-code round-trip tests; `check_docs_cli_flags.py --check` green |
+| `T31.7` | Wave C | MCP `project_*` tools & live workbench bridge wiring (`crates/nmr-core/src/mcp.rs`, `crates/nmr-gui/src/mcp_bridge.rs`) | All 6 shipped tools (`project_inspect`, `project_list_starters`, `project_diff`, `project_export_share_link`, `project_create`, `project_sanitize`) enforce read-only vs read-write authorization, path sandbox rejection, zero implicit remote fetches, and full JSON-RPC tests |
+| `T31.8` | Wave C | Cross-platform round-trip verification, benchmark/size audit, `v0.20.2` release prep & final docs sync *(open)* | All CI checks green, `AGENTS.md` protein benchmark gates unregressed (`0`-byte diff on `docs/specs/03-assignment.md`), release notes & manual updated |

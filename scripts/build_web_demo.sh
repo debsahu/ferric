@@ -11,7 +11,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_DIR="$REPO_ROOT/target/web-demo"
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+OUT_DIR="$TARGET_DIR/web-demo"
 INSTALL_CLI=0
 CHECK_ONLY=0
 
@@ -38,7 +39,7 @@ while [[ $# -gt 0 ]]; do
 Usage: bash scripts/build_web_demo.sh [--out <dir>] [--install-cli] [--check-only]
 
 Options:
-  --out <dir>      Destination folder for index.html + ferric_gui.{js,wasm} (default: target/web-demo)
+  --out <dir>      Destination folder for index.html + ferric_gui.{js,wasm} (default: ${CARGO_TARGET_DIR:-target}/web-demo)
   --install-cli    Install matching wasm-bindgen-cli version from Cargo.lock if missing/mismatched
   --check-only     Run cargo check for wasm32-unknown-unknown and validate docs/demo/index.html
 EOF
@@ -621,9 +622,9 @@ ensure_wasm_bindgen_cli
 echo "[web-demo] Building nmr-gui (release, wasm32-unknown-unknown)..."
 cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release -p nmr-gui --target wasm32-unknown-unknown
 
-WASM_BIN="$REPO_ROOT/target/wasm32-unknown-unknown/release/ferric-gui.wasm"
+WASM_BIN="$TARGET_DIR/wasm32-unknown-unknown/release/ferric-gui.wasm"
 if [[ ! -f "$WASM_BIN" ]]; then
-  WASM_BIN="$REPO_ROOT/target/wasm32-unknown-unknown/release/nmrassign-gui.wasm"
+  WASM_BIN="$TARGET_DIR/wasm32-unknown-unknown/release/nmrassign-gui.wasm"
 fi
 if [[ ! -f "$WASM_BIN" ]]; then
   echo "error: expected compiled WASM binary at ferric-gui.wasm (or fallback nmrassign-gui.wasm)" >&2
