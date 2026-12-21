@@ -23,7 +23,7 @@ use nmr_core::cofold_bridge::{
 };
 use nmr_core::csp::amide_alpha_n;
 use nmr_core::noesy::{v_add, v_cross, v_dist, v_dot, v_scale, v_sub, v_unit, Vec3};
-use nmr_core::octet_mol::{write_mol_v2000, write_oct, ChemDocument};
+use nmr_core::octet_mol::{write_mol_v2000, write_sdf, SdfRecord};
 use nmr_core::paramagnetic::{predict_pcs_spherical_ppm, DeltaChiTensor};
 use nmr_core::rdc::{calc_rdc_from_unit_vec, saupe_matrix_from_pas, RdcBondType, DMAX_NH_HZ};
 use nmr_core::rng::Rng;
@@ -241,24 +241,24 @@ ACGTACGT
     let mut entities = parse_cofold_fasta_str(fasta).expect("parse multi-chain FASTA");
     assert_eq!(entities.len(), 3);
 
-    // Verify `Octet` SMILES -> MOL V2000 & `.oct` round-trip ingestion into `CofoldLigandSpec`
+    // Verify SMILES -> MOL V2000 & SDF round-trip ingestion into `CofoldLigandSpec`
     let (_, orig_mol) =
         ligand_spec_from_octet_str(INDOLE_AMIDE_SMILES, Some("smi")).expect("parse SMILES");
     let mol_v2000 = write_mol_v2000(&orig_mol).expect("write MOL V2000");
     let (mol_spec, _) = ligand_spec_from_octet_str(&mol_v2000, Some("mol")).expect("read MOL");
-    let mut doc = ChemDocument::new();
-    doc.molecules.push(orig_mol.clone());
-    let oct_text = write_oct(&doc).expect("write .oct");
-    let (oct_spec, oct_mol) =
-        ligand_spec_from_octet_str(&oct_text, Some("oct")).expect("read .oct");
-    assert_eq!(mol_spec, oct_spec);
+    let sdf_text = write_sdf(&[SdfRecord {
+        molecule: orig_mol.clone(),
+        properties: BTreeMap::new(),
+    }]);
+    let (sdf_spec, sdf_mol) = ligand_spec_from_octet_str(&sdf_text, Some("sdf")).expect("read SDF");
+    assert_eq!(mol_spec, sdf_spec);
 
     let mut lig_map = BTreeMap::new();
-    lig_map.insert("L".to_string(), oct_mol);
+    lig_map.insert("L".to_string(), sdf_mol);
 
     entities.push(CofoldEntitySpec::Ligand {
         chain_id: "L".to_string(),
-        spec: oct_spec,
+        spec: sdf_spec,
     });
     entities.push(CofoldEntitySpec::Ligand {
         chain_id: "M".to_string(),

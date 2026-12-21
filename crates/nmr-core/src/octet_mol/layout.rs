@@ -16,10 +16,10 @@ use std::f64::consts::PI;
 /// Standard C–C single bond length in Ångströms used across `Molecule` 2D coordinates (MOL/SDF native scale).
 pub const ACS_BOND_LENGTH_ANGSTROM: f64 = 1.54;
 
-/// Standard ACS Document 1996 bond length in typographic points (`14.4 pt`), used in CDXML/CDX serialization.
+/// Standard ACS Document 1996 bond length in typographic points (`14.4 pt`).
 pub const ACS_BOND_LENGTH_PT: f64 = 14.4;
 
-/// Conversion factor from Ångströms to ChemDraw / ACS points (`14.4 / 1.54`).
+/// Conversion factor from Ångströms to ACS typographic points (`14.4 / 1.54`).
 pub const ANGSTROM_TO_PT: f64 = ACS_BOND_LENGTH_PT / ACS_BOND_LENGTH_ANGSTROM;
 
 /// Generate clean 2D coordinates (`1.54` Å standard bond length, 120° zig-zag chains, regular polygons,

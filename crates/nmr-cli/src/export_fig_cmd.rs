@@ -3389,9 +3389,9 @@ fn render_08_octet_svg(_seed: u64) -> Result<String, String> {
     let compiled = compile_scene_primitives(&scene, &style);
 
     let mut svg = svg_open_header(
-        "Octet 2D Chemical Structure Linked to 1H & 13C NMR Shift-Multiplet Table",
+        "2D Chemical Structure Linked to 1H & 13C NMR Shift-Multiplet Table",
         "(S)-Ibuprofen (C13H18O2, CDCl3, 400 MHz) · GNN + 6-sphere HOSE shift prediction & CIP (S)-stereocenter",
-        "Octet-Draw · 1H/13C",
+        "2D Structure · 1H/13C",
     );
 
     // Left panel: 2D skeletal structure with color-coded atom halos & callout badges
@@ -3678,7 +3678,7 @@ fn render_08_octet_svg(_seed: u64) -> Result<String, String> {
     }
     let _ = writeln!(
         svg,
-        r##"  <text class="muted mono" x="480" y="496" font-size="9.2" fill="#475569">Bidirectional 0-based Octet &lt;-&gt; 1-based MOL/SDF atom map verified</text>"##
+        r##"  <text class="muted mono" x="480" y="496" font-size="9.2" fill="#475569">Bidirectional 0-based 2D editor &lt;-&gt; 1-based MOL/SDF atom map verified</text>"##
     );
 
     svg.push_str("</svg>\n");

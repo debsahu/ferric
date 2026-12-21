@@ -1,6 +1,6 @@
 //! Integration tests for Phase 30 small-molecule workbench features (`Spec 24`):
 //! - T30.2: Single-keystroke heteroatoms, quick rings, functional sprouts, bond cycling, hotkey legend,
-//!   one-step SMILES/MOL/CDXML paste, and monotonic `egui` time debounced `nmr_predict`.
+//!   one-step SMILES/MOL/SDF paste, and monotonic `egui` time debounced `nmr_predict`.
 //! - T30.3: Unified 3-zone workbench (Zone 1 Measured/Fitted/Residual overlays, Zone 2 interactive
 //!   structure <-> 1D peak <-> 2D cross-peak highlight rings + diagnostics + Signal Detail QM Refine,
 //!   Zone 3 coordinated 6 tabs + residual sparklines + 1-click zoom-to-signal).
@@ -286,7 +286,7 @@ fn test_t30_2_single_keystroke_heteroatoms_rings_sprouts_paste_and_legend() {
         );
     }
 
-    // 5. One-step paste of SMILES, V2000 MOL, and CDXML (plus egui::Event::Paste)
+    // 5. One-step paste of SMILES, V2000 MOL, and SDF (plus egui::Event::Paste)
     assert!(panel
         .paste_structure_auto("CC(=O)Oc1ccccc1C(=O)O")
         .expect("SMILES paste")
@@ -303,14 +303,14 @@ fn test_t30_2_single_keystroke_heteroatoms_rings_sprouts_paste_and_legend() {
         .starts_with("MOL"));
     assert_eq!(panel.scene.atoms.len(), 13);
 
-    panel.selected_io_format = nmr_gui::octet_canvas::IoFormat::Cdxml;
+    panel.selected_io_format = nmr_gui::octet_canvas::IoFormat::Sdf;
     panel.refresh_export_buffer();
-    let cdxml_txt = panel.io_text_buffer.clone();
+    let sdf_txt = panel.io_text_buffer.clone();
     panel.set_scene(RenderScene::new());
     assert!(panel
-        .paste_structure_auto(&cdxml_txt)
-        .expect("CDXML paste")
-        .starts_with("CDXML"));
+        .paste_structure_auto(&sdf_txt)
+        .expect("SDF paste")
+        .starts_with("SDF"));
     assert_eq!(panel.scene.atoms.len(), 13);
 
     // Canvas Event::Paste directly populates scene
@@ -1490,18 +1490,18 @@ fn test_r3_b7_quick_sketch_enter_and_f7_cn_sprout_workbench_ui() {
     sketch_harness.get_by_label("Quick Sketch").click();
     sketch_harness.run();
     {
-        let input = sketch_harness.get_by_label("Paste SMILES / MOL / CDXML");
+        let input = sketch_harness.get_by_label("Paste SMILES / MOL / SDF");
         input.click();
     }
     sketch_harness.run();
     assert!(
         sketch_harness
-            .query_by_label("Paste SMILES / MOL / CDXML")
+            .query_by_label("Paste SMILES / MOL / SDF")
             .is_some(),
-        "B7: clicking SMILES/MOL/CDXML field must keep Quick Sketch popup open"
+        "B7: clicking SMILES/MOL/SDF field must keep Quick Sketch popup open"
     );
     {
-        let input = sketch_harness.get_by_label("Paste SMILES / MOL / CDXML");
+        let input = sketch_harness.get_by_label("Paste SMILES / MOL / SDF");
         input.type_text("CCOC(=O)c1ccccc1");
     }
     sketch_harness.run();

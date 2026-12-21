@@ -2695,7 +2695,7 @@ impl MetabolomicsStudioPanel {
                                                 ),
                                             )
                                             .on_hover_text(
-                                                "Queue metabolite SMILES to open in the Octet-Draw 2D structure editor",
+                                                "Queue metabolite SMILES to open in the 2D structure editor",
                                             )
                                             .clicked()
                                         {
@@ -2725,7 +2725,7 @@ impl MetabolomicsStudioPanel {
         }
         if let Some((name, smiles)) = selected_octet_smiles {
             self.pending_send_smiles_to_octet = Some(smiles);
-            self.status_banner = format!("Queued {name} SMILES for Octet-Draw workbench.");
+            self.status_banner = format!("Queued {name} SMILES for Small Molecule Studio.");
         }
     }
 }

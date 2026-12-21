@@ -51,7 +51,7 @@ FERRIC is distributed under the **MIT License** (`LICENSE`). All `327` transitiv
 
 | Direct Dependency | SPDX License | Role in Workspace |
 | :--- | :--- | :--- |
-| `serde`, `serde_json` | `MIT OR Apache-2.0` | JSON serialization for priors, `ProcessingRecipe`, `.oct`, and `MCP` JSON-RPC 2.0 |
+| `serde`, `serde_json` | `MIT OR Apache-2.0` | JSON serialization for priors, `ProcessingRecipe`, project metadata, and `MCP` JSON-RPC 2.0 |
 | `bytemuck` | `Zlib OR Apache-2.0 OR MIT` | Safe zero-copy POD struct casting for GPU uniform & storage buffers |
 | `pollster` | `Apache-2.0 OR MIT` | Minimal single-threaded executor for headless `wgpu` initialization |
 | `wgpu` | `MIT OR Apache-2.0` | Cross-platform WebGPU / Metal / Vulkan / DX12 compute & 3D rendering |
@@ -59,7 +59,7 @@ FERRIC is distributed under the **MIT License** (`LICENSE`). All `327` transitiv
 | `wasm-bindgen`, `wasm-bindgen-futures`, `web-sys` | `MIT OR Apache-2.0` | Browser WebAssembly & WebGPU DOM bindings (`wasm32-unknown-unknown`) |
 
 **Adapted Open-Source Attribution**:
-- **Octet-Draw** (`https://github.com/SamChemMan/Octet-Draw`, Copyright (c) 2026 Sam Ellis, **`Apache-2.0`**): 2D chemical graph/stereochemistry layout (`octet_mol`), HOSE ¹H/¹³C NMR & exact-mass/IUPAC analytical chemistry (`octet_analyt`), publication-grade `ACS`/`RSC`/`JOC`/`Angewandte` vector/raster rendering (`octet_render`), and interactive `egui` drawing workflows are adapted in pure Rust under Apache License 2.0 (`THIRD_PARTY.md`).
+- **Octet-Draw** (`https://github.com/SamChemMan/Octet-Draw`, Copyright (c) 2026 Sam Ellis, **`Apache-2.0`**): 2D chemical graph/stereochemistry layout (`octet_mol`), non-GNN ¹H/¹³C NMR & exact-mass/IUPAC analytical helpers (`octet_analyt`), publication-grade `ACS`/`RSC`/`JOC`/`Angewandte` vector/raster rendering (`octet_render`), and interactive `egui` drawing workflows are adapted in pure Rust under Apache License 2.0 (`THIRD_PARTY.md`). Proprietary third-party 2D editor file format codecs were removed in `v0.20.2` Option 1; full clean-room replacement is scheduled for Phase 32 (`v0.20.3`).
 
 ---
 

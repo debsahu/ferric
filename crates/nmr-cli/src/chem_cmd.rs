@@ -1,4 +1,4 @@
-//! CLI handler for `ferric chem` — 2D chemical rendering, IUPAC/SMILES/InChI/CDX/MOL/SDF/OCT
+//! CLI handler for `ferric chem` — 2D chemical rendering, IUPAC/SMILES/InChI/MOL/SDF
 //! interchange, 1D ¹H/¹³C NMR shift prediction (`GNN + HOSE + Additivity` ensemble),
 //! local `ONMR v2` HOSE table construction (`--build-hose`), and experimental SDF evaluation (`--eval`).
 //!
@@ -34,10 +34,9 @@ use nmr_core::octet_analyt::nmr_predict::{
 use nmr_core::octet_analyt::{is_metal_element, AnalytMol};
 use nmr_core::octet_mol::{
     atomic_number_from_symbol, build_peptide_2d, clean_2d, expand_abbreviations, kekulize,
-    parse_condensed_formula, parse_inchi, parse_smiles, perceive_cip, read_cdx, read_cdxml,
-    read_mol, read_oct, read_sdf, write_canonical_smiles, write_cdx, write_cdxml, write_inchi,
-    write_inchikey, write_mol_v2000, write_oct, write_sdf, ChemDocument, Molecule, Radical,
-    SdfRecord,
+    parse_condensed_formula, parse_inchi, parse_smiles, perceive_cip, read_mol, read_sdf,
+    write_canonical_smiles, write_inchi, write_inchikey, write_mol_v2000, write_sdf, ChemDocument,
+    Molecule, Radical, SdfRecord,
 };
 use nmr_core::octet_render::{
     render_scene_pdf, render_scene_png, render_scene_svg, DocumentStyle, JournalStyle, RenderScene,
@@ -56,7 +55,7 @@ const CALC_PROP_KEYS: [&str; 6] = [
 fn chem_usage() -> &'static str {
     "Usage:\n\
        ferric chem [info] (--smiles <smi> | --name <name> | --inchi <inchi> | --peptide <seq> | --input <file>)\n\
-         [--out <file.{cdxml,cdx,oct,mol,sdf,smi,inchi,svg,pdf,png,jdx}>] [--solvent CDCl3] [--mhz 400]\n\
+         [--out <file.{mol,sdf,smi,inchi,svg,pdf,png,jdx}>] [--solvent CDCl3] [--mhz 400]\n\
          [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--scaffolds-table <path.bin>] [--details]\n\
        ferric chem --build-hose | build-hose\n\
          --in <nmrshiftdb2.sd> --out <table.onmr> [--min-sphere 0..6] [--min-count <u16>] [--limit <n>]\n\
@@ -471,7 +470,6 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
         );
     }
 
-    let mut doc_opt: Option<ChemDocument> = None;
     let mut mol: Molecule = if let Some(smi) = smiles_in {
         let mut m = parse_smiles(&smi).map_err(|e| format!("SMILES error: {e}"))?;
         clean_2d(&mut m);
@@ -501,29 +499,6 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
             .unwrap_or("")
             .to_ascii_lowercase();
         match ext.as_str() {
-            "cdx" => {
-                let bytes = fs::read(inp).map_err(|e| format!("read {}: {e}", inp.display()))?;
-                let doc = read_cdx(&bytes).map_err(|e| format!("CDX error: {e}"))?;
-                let first = doc.molecules.first().cloned().unwrap_or_default();
-                doc_opt = Some(doc);
-                first
-            }
-            "cdxml" => {
-                let txt =
-                    fs::read_to_string(inp).map_err(|e| format!("read {}: {e}", inp.display()))?;
-                let doc = read_cdxml(&txt).map_err(|e| format!("CDXML error: {e}"))?;
-                let first = doc.molecules.first().cloned().unwrap_or_default();
-                doc_opt = Some(doc);
-                first
-            }
-            "oct" => {
-                let txt =
-                    fs::read_to_string(inp).map_err(|e| format!("read {}: {e}", inp.display()))?;
-                let doc = read_oct(&txt).map_err(|e| format!("OCT error: {e}"))?;
-                let first = doc.molecules.first().cloned().unwrap_or_default();
-                doc_opt = Some(doc);
-                first
-            }
             "mol" => {
                 let txt =
                     fs::read_to_string(inp).map_err(|e| format!("read {}: {e}", inp.display()))?;
@@ -678,18 +653,9 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let doc = doc_opt.unwrap_or_else(|| {
-            let mut d = ChemDocument::new();
-            d.molecules.push(mol.clone());
-            d
-        });
+        let mut doc = ChemDocument::new();
+        doc.molecules.push(mol.clone());
         match ext.as_str() {
-            "cdxml" => fs::write(&out_p, write_cdxml(&doc)).map_err(|e| format!("{e}"))?,
-            "cdx" => fs::write(&out_p, write_cdx(&doc)).map_err(|e| format!("{e}"))?,
-            "oct" => {
-                let s = write_oct(&doc).map_err(|e| format!("{e}"))?;
-                fs::write(&out_p, s).map_err(|e| format!("{e}"))?;
-            }
             "mol" => {
                 let s = write_mol_v2000(&mol).map_err(|e| format!("{e}"))?;
                 fs::write(&out_p, s).map_err(|e| format!("{e}"))?;
@@ -737,7 +703,7 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
             }
             other => {
                 return Err(format!(
-                    "unsupported --out extension .{other} (expected .cdxml, .cdx, .oct, .mol, .sdf, .smi, .inchi, .jdx, .svg, .pdf, .png)"
+                    "unsupported --out extension .{other} (expected .mol, .sdf, .smi, .inchi, .jdx, .svg, .pdf, .png)"
                 ))
             }
         }

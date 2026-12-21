@@ -2,7 +2,7 @@
 //!
 //! Ported/adapted from Octet-Draw by Sam Ellis (https://github.com/SamChemMan/Octet-Draw, Apache-2.0)
 //! and open cheminformatics specifications (IUPAC Periodic Table, OpenSMILES valence model,
-//! and ChemDraw page object model).
+//! and 2D chemical page object model).
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -863,7 +863,7 @@ impl Molecule {
 }
 
 // ============================================================================
-// Canvas Page Objects for Rich Reaction Schemes & Figures (CDXML / CDX / OCT)
+// Canvas Page Objects for Rich Reaction Schemes & Figures
 // ============================================================================
 
 /// Reaction arrow style on a chemical drawing page.
@@ -1094,8 +1094,7 @@ pub struct CanvasShape {
     pub filled: bool,
 }
 
-/// Complete Chemical Drawing Document (`ChemDocument`) capable of lossless round-tripping
-/// across `.oct`, `.cdxml`, and binary `.cdx` (`VjCD0100`), including molecules, reaction schemes,
+/// Complete Chemical Drawing Document (`ChemDocument`), including molecules, reaction schemes,
 /// electron-pushing mechanisms, polymer brackets, orbitals, TLC plates, and rich text captions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ChemDocument {

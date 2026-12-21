@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540" role="img">
-  <title>Octet 2D Chemical Structure Linked to 1H &amp; 13C NMR Shift-Multiplet Table</title>
+  <title>2D Chemical Structure Linked to 1H &amp; 13C NMR Shift-Multiplet Table</title>
   <desc>(S)-Ibuprofen (C13H18O2, CDCl3, 400 MHz) · GNN + 6-sphere HOSE shift prediction &amp; CIP (S)-stereocenter</desc>
   <defs>
     <style>
@@ -58,10 +58,10 @@
   </defs>
   <rect class="bg" x="0" y="0" width="960" height="540" rx="12" fill="#f8fafc"/>
   <rect class="card" x="12" y="12" width="936" height="516" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
-  <text class="ink" x="28" y="38" font-size="16.5" font-weight="700" fill="#0f172a">Octet 2D Chemical Structure Linked to 1H &amp; 13C NMR Shift-Multiplet Table</text>
+  <text class="ink" x="28" y="38" font-size="16.5" font-weight="700" fill="#0f172a">2D Chemical Structure Linked to 1H &amp; 13C NMR Shift-Multiplet Table</text>
   <text class="muted" x="28" y="55" font-size="11.2" fill="#475569">(S)-Ibuprofen (C13H18O2, CDCl3, 400 MHz) · GNN + 6-sphere HOSE shift prediction &amp; CIP (S)-stereocenter</text>
-  <rect class="badge-rect" x="788.4" y="22" width="143.6" height="24" rx="12" fill="#e0f2fe" stroke="#0284c7"/>
-  <text class="badge-txt mono" x="860.2" y="38" font-size="10.5" text-anchor="middle" fill="#0369a1">Octet-Draw · 1H/13C</text>
+  <rect class="badge-rect" x="775.6" y="22" width="156.4" height="24" rx="12" fill="#e0f2fe" stroke="#0284c7"/>
+  <text class="badge-txt mono" x="853.8" y="38" font-size="10.5" text-anchor="middle" fill="#0369a1">2D Structure · 1H/13C</text>
   <rect class="card-alt" x="28.0" y="72.0" width="420.0" height="440.0" rx="8" fill="#f1f5f9" stroke="#cbd5e1"/>
   <text class="ink" x="42.0" y="96" font-size="12.2" font-weight="700" fill="#0f172a">2D ACS Skeletal Depiction &amp; Equivalence Halos</text>
   <text class="muted mono" x="42.0" y="112" font-size="9.2" fill="#475569">SMILES: CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)O</text>
@@ -188,5 +188,5 @@
   <text class="ink mono" x="704.0" y="404.0" font-size="9.4" fill="#0f172a">  45.3 ppm · CH2 (C4)</text>
   <text class="ink mono" x="480.0" y="427.0" font-size="9.4" fill="#0f172a">  44.9 ppm · CH (C11)</text>
   <text class="ink mono" x="704.0" y="427.0" font-size="9.4" fill="#0f172a">  30.3 ppm · CH (C2)</text>
-  <text class="muted mono" x="480" y="496" font-size="9.2" fill="#475569">Bidirectional 0-based Octet &lt;-&gt; 1-based MOL/SDF atom map verified</text>
+  <text class="muted mono" x="480" y="496" font-size="9.2" fill="#475569">Bidirectional 0-based 2D editor &lt;-&gt; 1-based MOL/SDF atom map verified</text>
 </svg>

@@ -3100,7 +3100,7 @@ pub fn chair_sprout_vectors(
         let mx = -(vp[0] + vn[0]);
         let my = -(vp[1] + vn[1]);
         // Axial axis is perpendicular to the mean plane / aligned with the flap V-tip bisector's normal:
-        // Wait: in standard ChemDraw chair:
+        // Wait: in standard chair projection:
         // Ring vertices: 0=(top-left), 1=(mid-top), 2=(right-top flap), 3=(bottom-right), 4=(mid-bottom), 5=(left-bottom flap)
         // Notice at the middle vertices (1 and 4), `-(vp + vn)` is strictly VERTICAL (`+Y` at top-middle, `-Y` at bottom-middle)!
         // Let's check! At middle vertex `1` (where one bond goes down-left and one goes down-right at obtuse ~120°),

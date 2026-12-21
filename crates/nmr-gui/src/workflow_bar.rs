@@ -1403,7 +1403,7 @@ impl WorkbenchAction {
                 menu_separator_after: false,
             },
 
-            // --- Chemistry (Octet Studio) ---
+            // --- Chemistry (Small Molecule Studio) ---
             Self::SwitchToOctetChemStudio => ActionMetadata {
                 action: self,
                 menu: TopMenu::Chemistry,
@@ -1429,7 +1429,7 @@ impl WorkbenchAction {
                 menu: TopMenu::Chemistry,
                 category: "Octet Chemical Studio",
                 title: "Clean 2D Coordinates & CIP Stereochemistry",
-                description: "Standardize bond lengths/angles and perceive (R)/(S) and (E)/(Z) descriptors in Octet Studio",
+                description: "Standardize bond lengths/angles and perceive (R)/(S) and (E)/(Z) descriptors in Small Molecule Studio",
                 modifier_shortcut: None,
                 chord_badge: None,
                 menu_separator_after: false,
@@ -1448,8 +1448,8 @@ impl WorkbenchAction {
                 action: self,
                 menu: TopMenu::Chemistry,
                 category: "Octet Chemical Studio",
-                title: "Export Chemical Structure (.svg / .cdxml)",
-                description: "Render publication-grade ACS/RSC/Nature vector graphics or lossless CDXML document",
+                title: "Export Chemical Structure (.svg / .mol)",
+                description: "Render publication-grade ACS/RSC/Nature vector graphics or open MOL/SDF structure file",
                 modifier_shortcut: None,
                 chord_badge: None,
                 menu_separator_after: false,

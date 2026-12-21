@@ -84,9 +84,8 @@ use nmr_core::octet_analyt::AnalytMol;
 use nmr_core::octet_mol::{
     build_peptide_2d, clean_2d, expand_abbreviations, kekulize, parse_biopolymer_sequence,
     parse_condensed_formula, parse_inchi, parse_reaction_smiles, parse_smiles, perceive_sssr,
-    read_cdx, read_cdxml, read_mol, read_oct, read_sdf, write_canonical_smiles, write_cdx,
-    write_cdxml, write_inchi, write_inchikey, write_mol_v2000, write_oct, write_reaction_smiles,
-    write_sdf, ChemDocument, Molecule, SdfRecord,
+    read_mol, read_sdf, write_canonical_smiles, write_inchi, write_inchikey, write_mol_v2000,
+    write_reaction_smiles, write_sdf, ChemDocument, Molecule, SdfRecord,
 };
 use nmr_core::octet_render::{
     compile_scene_primitives, flatten_path_commands, render_scene_svg, BondOrder, BondStereo,
@@ -1234,52 +1233,6 @@ fn merge_gui_aromatic_with_ph(
 struct CoreOctetBackendAdapter;
 
 impl CoreOctetBackendAdapter {
-    fn encode_hex_pretty(bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(bytes.len() * 3 + 64);
-        out.push_str("# Binary ChemDraw CDX (VjCD0100) hex stream\n");
-        for (i, b) in bytes.iter().enumerate() {
-            if i > 0 {
-                if i % 24 == 0 {
-                    out.push('\n');
-                } else {
-                    out.push(' ');
-                }
-            }
-            out.push_str(&format!("{b:02X}"));
-        }
-        out
-    }
-
-    fn decode_hex_bytes(input: &str) -> Result<Vec<u8>, String> {
-        let mut hex_chars = Vec::new();
-        for line in input.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('#') || trimmed.starts_with("//") {
-                continue;
-            }
-            for ch in trimmed.chars() {
-                if ch.is_ascii_hexdigit() {
-                    hex_chars.push(ch);
-                } else if !ch.is_whitespace() && ch != ',' && ch != ':' && ch != '-' {
-                    return Err(format!(
-                        "Unexpected non-hex character '{ch}' in CDX hex buffer"
-                    ));
-                }
-            }
-        }
-        if hex_chars.len() % 2 != 0 {
-            return Err("CDX hex stream must have an even number of hex digits".to_string());
-        }
-        let mut bytes = Vec::with_capacity(hex_chars.len() / 2);
-        for pair in hex_chars.chunks_exact(2) {
-            let s: String = pair.iter().collect();
-            let v =
-                u8::from_str_radix(&s, 16).map_err(|e| format!("Invalid hex byte '{s}': {e}"))?;
-            bytes.push(v);
-        }
-        Ok(bytes)
-    }
-
     fn mol_with_cip_to_scene(mut mol: Molecule) -> RenderScene {
         let _ = kekulize(&mut mol);
         let mut scene = RenderScene::from(&mol);
@@ -1571,19 +1524,6 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
         solvent: Option<&str>,
     ) -> Option<Result<String, String>> {
         match format {
-            IoFormat::Cdxml => {
-                let doc = ChemDocument::from(scene);
-                Some(Ok(write_cdxml(&doc)))
-            }
-            IoFormat::CdxHex => {
-                let doc = ChemDocument::from(scene);
-                let bytes = write_cdx(&doc);
-                Some(Ok(Self::encode_hex_pretty(&bytes)))
-            }
-            IoFormat::OctJson => {
-                let doc = ChemDocument::from(scene);
-                Some(write_oct(&doc).map_err(|e| format!("OCT JSON export error: {e}")))
-            }
             IoFormat::MolV2000 => {
                 let mut mol = Molecule::from(scene);
                 let _ = expand_abbreviations(&mut mol);
@@ -1654,38 +1594,6 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
             return Some(Err("Input buffer is empty".to_string()));
         }
         match format {
-            IoFormat::Cdxml => Some(
-                read_cdxml(trimmed)
-                    .map(|doc| {
-                        let mut sc = RenderScene::from(&doc);
-                        let [cx, cy] = sc.atom_centroid();
-                        sc.translate(-cx, -cy);
-                        sc
-                    })
-                    .map_err(|e| format!("CDXML import error: {e}")),
-            ),
-            IoFormat::CdxHex => Some(
-                Self::decode_hex_bytes(trimmed)
-                    .and_then(|bytes| {
-                        read_cdx(&bytes).map_err(|e| format!("CDX binary error: {e}"))
-                    })
-                    .map(|doc| {
-                        let mut sc = RenderScene::from(&doc);
-                        let [cx, cy] = sc.atom_centroid();
-                        sc.translate(-cx, -cy);
-                        sc
-                    }),
-            ),
-            IoFormat::OctJson => Some(
-                read_oct(trimmed)
-                    .map(|doc| {
-                        let mut sc = RenderScene::from(&doc);
-                        let [cx, cy] = sc.atom_centroid();
-                        sc.translate(-cx, -cy);
-                        sc
-                    })
-                    .map_err(|e| format!("OCT JSON import error: {e}")),
-            ),
             IoFormat::MolV2000 => Some(
                 read_mol(trimmed)
                     .map(Self::mol_with_cip_to_scene)
@@ -9161,7 +9069,7 @@ impl NmrWorkbenchApp {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             self.status_msg =
-                "Paste NMR-STAR (.str), NEF (.nef), Peak TSV (.tsv), CDXML, MOL, or SMILES first"
+                "Paste NMR-STAR (.str), NEF (.nef), Peak TSV (.tsv), MOL, SDF, or SMILES first"
                     .to_string();
             return;
         }
@@ -9182,22 +9090,15 @@ impl NmrWorkbenchApp {
             return;
         }
 
-        // Check chemical structure formats first (`CDXML`, `OCT`, `MOL`/`SDF`, `InChI`, `.smi`)
-        if trimmed.contains("<CDXML")
-            || lower_label.ends_with(".cdxml")
-            || lower_label.ends_with(".oct")
-            || lower_label.ends_with(".mol")
+        // Check chemical structure formats first (`MOL`/`SDF`, `InChI`, `.smi`)
+        if lower_label.ends_with(".mol")
             || lower_label.ends_with(".sdf")
             || lower_label.ends_with(".smi")
             || trimmed.contains("V2000")
             || trimmed.contains("V3000")
             || trimmed.starts_with("InChI=")
         {
-            let fmt = if trimmed.contains("<CDXML") || lower_label.ends_with(".cdxml") {
-                IoFormat::Cdxml
-            } else if lower_label.ends_with(".oct") || trimmed.starts_with('{') {
-                IoFormat::OctJson
-            } else if lower_label.ends_with(".sdf") || trimmed.contains("$$$$") {
+            let fmt = if lower_label.ends_with(".sdf") || trimmed.contains("$$$$") {
                 IoFormat::Sdf
             } else if trimmed.starts_with("InChI=") {
                 IoFormat::InChI
@@ -9216,7 +9117,8 @@ impl NmrWorkbenchApp {
                         self.workspace_mode = WorkspaceMode::OctetChem;
                         self.octet_app.status_msg =
                             format!("Loaded {} from {source_label}", fmt.label());
-                        self.status_msg = format!("Loaded {} into Octet Studio", fmt.label());
+                        self.status_msg =
+                            format!("Loaded {} into Small Molecule Studio", fmt.label());
                     }
                     Err(e) => self.status_msg = format!("Chemical file parse error: {e}"),
                 }
@@ -10194,49 +10096,29 @@ impl NmrWorkbenchApp {
                 }
                 Err(e) => self.status_msg = format!("NMRPipe 3D load error: {e}"),
             },
-            "cdx" => match std::fs::read(p) {
-                Ok(bytes) => match read_cdx(&bytes) {
-                    Ok(doc) => {
-                        let mut sc = RenderScene::from(&doc);
-                        let [cx, cy] = sc.atom_centroid();
-                        sc.translate(-cx, -cy);
-                        self.octet_app.set_scene(sc);
-                        self.workspace_mode = WorkspaceMode::OctetChem;
-                        self.octet_app.status_msg =
-                            format!("Loaded binary ChemDraw CDX {}", p.display());
-                        self.status_msg = format!("Loaded binary CDX {}", p.display());
-                    }
-                    Err(e) => self.status_msg = format!("CDX parse error: {e}"),
-                },
-                Err(e) => self.status_msg = format!("CDX read error: {e}"),
-            },
-            "cdxml" | "oct" | "mol" | "sdf" | "smi" | "jdx" | "dx" => {
-                match std::fs::read_to_string(p) {
-                    Ok(txt) => {
-                        let fmt = match ext.as_str() {
-                            "cdxml" => IoFormat::Cdxml,
-                            "oct" => IoFormat::OctJson,
-                            "mol" => IoFormat::MolV2000,
-                            "sdf" => IoFormat::Sdf,
-                            "jdx" | "dx" => IoFormat::JcampDx,
-                            _ => IoFormat::Smiles,
-                        };
-                        if let Some(res) = CoreOctetBackendAdapter.import_custom(fmt, &txt) {
-                            match res {
-                                Ok(sc) => {
-                                    self.octet_app.set_scene(sc);
-                                    self.workspace_mode = WorkspaceMode::OctetChem;
-                                    self.octet_app.status_msg =
-                                        format!("Loaded {} from {}", fmt.label(), p.display());
-                                    self.status_msg = format!("Loaded {}", p.display());
-                                }
-                                Err(e) => self.status_msg = format!("Import error: {e}"),
+            "mol" | "sdf" | "smi" | "jdx" | "dx" => match std::fs::read_to_string(p) {
+                Ok(txt) => {
+                    let fmt = match ext.as_str() {
+                        "mol" => IoFormat::MolV2000,
+                        "sdf" => IoFormat::Sdf,
+                        "jdx" | "dx" => IoFormat::JcampDx,
+                        _ => IoFormat::Smiles,
+                    };
+                    if let Some(res) = CoreOctetBackendAdapter.import_custom(fmt, &txt) {
+                        match res {
+                            Ok(sc) => {
+                                self.octet_app.set_scene(sc);
+                                self.workspace_mode = WorkspaceMode::OctetChem;
+                                self.octet_app.status_msg =
+                                    format!("Loaded {} from {}", fmt.label(), p.display());
+                                self.status_msg = format!("Loaded {}", p.display());
                             }
+                            Err(e) => self.status_msg = format!("Import error: {e}"),
                         }
                     }
-                    Err(e) => self.status_msg = format!("File read error: {e}"),
                 }
-            }
+                Err(e) => self.status_msg = format!("File read error: {e}"),
+            },
             _ => {
                 if let Ok(bytes) = std::fs::read(p) {
                     if bytes.len() >= 180 && &bytes[0..8] == b"UCSF NMR" {
