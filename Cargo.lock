@@ -1356,7 +1356,7 @@ dependencies = [
 
 [[package]]
 name = "nmr-cli"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "nmr-core",
  "nmr-gpu",
@@ -1366,7 +1366,7 @@ dependencies = [
 
 [[package]]
 name = "nmr-core"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1374,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "nmr-gpu"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "bytemuck",
  "nmr-core",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "nmr-gui"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "bytemuck",
  "eframe",

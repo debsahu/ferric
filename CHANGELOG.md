@@ -4,6 +4,37 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [0.20.1]: 2026-12-20
+
+### Wave 1: Whole-Molecule QM Multi-FWHM, Cage Topicity, Cached WebGL2 CPU Contours, Mirror-Layout Hit-Testing & Sharded CI
+
+- **Whole-Molecule QM Multi-FWHM & Exact Small Components (`af73287`)**:
+  - Added `WholeMolPartitionConfig::keep_connected_components_up_to` (default `0`; GUI uses `6`) and `WholeMolFitConfig::fit_per_cluster_fwhm` (default `false`; GUI uses `true`) with area-normalized Lorentzian+Gaussian basis functions and per-cluster `fwhm_hz` / `peak_height_scale` reporting in `nmr_core::qm_whole_mol`.
+  - Added `test_12spin_multi_fwhm_exact_small_components_and_per_cluster_linewidth` verifying exact small-component fits across 3 FWHMs (all 6 `J` and 3 FWHMs within `0.02 Hz`, `masked RMS/sigma <= 1.5`).
+  - Wired **Whole-Mol QM** refinement (`85b5477`, `af73287`) with undo snapshot, Stage B local `fit_qm_multiplet` sign-identifiability polish (with `<= 1.15x` acceptance and `<= 1.05x` no-overwrite guard), reconciled `[rel]` partner signs, and toast reporting `R^2`, `max RMS/sigma`, updated count, and kept-better count.
+- **Bridgehead-Substituted Cage Topicity (`c3f2626`)**:
+  - Fixed `symmetry.rs` (`W1b-r`) so symmetric bridgehead-substituted cages preserve equivalent CH2/proton topicity ties.
+- **WebGL2 / GL Compatibility Mode Cached CPU 2D Contours (`20729b1`, `075a1da`, `af73287`)**:
+  - Added cached CPU 2D marching-squares contour rendering for WebGL2/GL compatibility mode, clearing `textures_delta` cleanly in the debug test.
+  - Updated `build_strided_visible_slice` (`N2`) to use Voronoi signed extrema pooling (`max |v|`, tie-break toward positive) so narrow off-stride peaks stay visible when zoomed out; added `test_cpu_contour_extrema_pooling_preserves_narrow_offstride_peaks`.
+- **Mirror-Layout Label Hit-Testing & Honest `delta_chi2=n/t` (`af73287`)**:
+  - Unified `y_base` and `y_px_per_unit` via `compute_y_layout` in `stack1d_panel.rs` so hit-testing shares `pred_mirror_active` (`0.56` / `0.46`) with painting, fixing Zoom-mode multiplet-label drag when the mirrored predicted overlay is active (covered by a 4-frame `egui_kittest` drag test).
+  - Updated `dossier_export.rs` and the GUI Signal Detail card (`N1`) to display `delta_chi2=n/t` (instead of `0.0`) whenever sign-flip testing did not run.
+- **Backbone Assignment Gate & Docs (`d58dead`, `6a7d246`, `af73287`)**:
+  - Gated `surplus_roots` in `evo_graph.rs` (`N4`) on `cfg.score_cfg.forbid_ca_less_excess_roots && s_len > assignable_slots` with unit test coverage.
+  - Signed off `docs/specs/03-assignment.md` sections 3-4 constants, reconciled `TODO.md`, and added the `T21.4` item 7 sparse `HSQC+HNCA` `FORBID` audit test.
+- **Sharded CI Pipeline (`761fd47`)**:
+  - Sharded CI release and debug jobs into parallel crate-focused jobs with `rust-cache`, cutting wall clock from `1h38m57s` (`5937s`, `v0.20.0`) to `42m59s` (`2579s`, `8/8` passing, `2.30x` faster).
+- **Verification & Benchmark Gates (`AGENTS.md` Definition of Done)**:
+  - Frozen reviewed diff `8cca2333`: debug `cargo test --workspace` `1,414 passed, 0 failed, 8 ignored`; release `cargo test --workspace` `1,414 passed, 0 failed, 8 ignored`; `cargo fmt --all -- --check`, workspace & `wasm32` `clippy -D warnings`, and `scripts/build_web_demo.sh` all exit `0`.
+  - Ubiquitin 5-seed `--realistic` (`WebGPU`): `acc=88.4%`, `rec=70.2%`, `HC_prec=95.8% (181/189)`, `hc_rec=52.3%`, `8.339 s`.
+  - `CISD3` (`BMRB 51439`) 5-seed evaluation: `standard` CPU mean `acc=53.33%` (`[66.67, 52.78, 50.00, 44.44, 52.78]`); `evo-graph` mean `acc=55.43%`, `rec=38.04%`, `HC_prec=100.00%`.
+- **Known Non-Blocking `v0.20.2` Follow-Ups**:
+  - `U1`: Dragging a multiplet label currently moves one constituent peak instead of a label offset (also verify browser Undo behavior).
+  - Stage B local polish accepts up to `1.15x` Stage A RMS, and the status toast `R^2` comes from Stage A while signal cards show Stage B values.
+
+---
+
 ## [0.20.0]: 2026-12-18
 
 ### Phase 30: Small-Molecule Sketch-to-Predict Workbench, General N-Spin & Whole-Molecule Signed-J QM Fitting, Evidence Graph, Region-Lasso MCP Loop, Assignment Dossier & WebGL2 Compatibility Mode (`T30.1` - `T30.11`, `Spec 24`)
