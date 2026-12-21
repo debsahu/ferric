@@ -1832,6 +1832,8 @@ struct NmrWorkbenchApp {
     drag_peak_pre_snapshot: Option<Peaks2dDragSnapshot>,
     drag_peak3d_pre_snapshot: Option<(usize, Vec<CubePeak3D>)>,
     undo_journal: UndoJournal<AppUndoPayload>,
+    octet_undo_seqs: Vec<u64>,
+    octet_redo_seqs: Vec<u64>,
     water_undo_stack_2d: KeyedSnapshotStack<Spectrum2D>,
     water_undo_stack_3d: KeyedSnapshotStack<Arc<Spectrum3D>>,
     octet_app: OctetDrawPanel,
@@ -3662,6 +3664,8 @@ impl Default for NmrWorkbenchApp {
             drag_peak_pre_snapshot: None,
             drag_peak3d_pre_snapshot: None,
             undo_journal: UndoJournal::default(),
+            octet_undo_seqs: Vec::new(),
+            octet_redo_seqs: Vec::new(),
             water_undo_stack_2d: KeyedSnapshotStack::default(),
             water_undo_stack_3d: KeyedSnapshotStack::default(),
             octet_app,
@@ -4486,7 +4490,50 @@ impl NmrWorkbenchApp {
         let _ = self.undo_journal.record(UndoOrigin::User, label, snap);
     }
 
+    fn sync_octet_undo_seqs(&mut self) {
+        let u_len = self.octet_app.undo_len();
+        let r_len = self.octet_app.redo_len();
+        if u_len < self.octet_undo_seqs.len() {
+            let moved = self.octet_undo_seqs.len() - u_len;
+            if r_len > self.octet_redo_seqs.len() {
+                let take = moved.min(r_len - self.octet_redo_seqs.len());
+                for _ in 0..take {
+                    if let Some(seq) = self.octet_undo_seqs.pop() {
+                        self.octet_redo_seqs.push(seq);
+                    }
+                }
+            }
+            self.octet_undo_seqs.truncate(u_len);
+        } else if u_len > self.octet_undo_seqs.len() {
+            let grew = u_len - self.octet_undo_seqs.len();
+            if r_len < self.octet_redo_seqs.len() {
+                let take = grew.min(self.octet_redo_seqs.len() - r_len);
+                for _ in 0..take {
+                    if let Some(seq) = self.octet_redo_seqs.pop() {
+                        self.octet_undo_seqs.push(seq);
+                    }
+                }
+            }
+            if u_len > self.octet_undo_seqs.len() {
+                self.octet_redo_seqs.clear();
+                while self.octet_undo_seqs.len() < u_len {
+                    let seq = self.undo_journal.stamp();
+                    self.octet_undo_seqs.push(seq);
+                }
+            }
+        }
+        if r_len < self.octet_redo_seqs.len() {
+            self.octet_redo_seqs.truncate(r_len);
+        } else {
+            while self.octet_redo_seqs.len() < r_len {
+                let seq = self.undo_journal.stamp();
+                self.octet_redo_seqs.push(seq);
+            }
+        }
+    }
+
     fn drain_1d_undo_into_journal(&mut self) {
+        self.sync_octet_undo_seqs();
         for snap in self.stack1d_panel.drain_pending_undo() {
             let lbl = snap.label.clone();
             let _ = self.undo_journal.record(
@@ -4554,13 +4601,21 @@ impl NmrWorkbenchApp {
 
     fn undo_unified(&mut self) {
         self.drain_1d_undo_into_journal();
-        if (self.workbench_mode == WorkbenchMode::SmallMolecule
-            || self.workspace_mode == WorkspaceMode::OctetChem)
+        let small_mol_active = self.workbench_mode == WorkbenchMode::SmallMolecule
+            || self.workspace_mode == WorkspaceMode::OctetChem;
+        let octet_top_seq = self.octet_undo_seqs.last().copied();
+        let journal_top_seq = self.undo_journal.peek_undo().map(|e| e.seq);
+        if small_mol_active
             && self.octet_app.undo_len() > 0
+            && octet_top_seq.unwrap_or(0) >= journal_top_seq.unwrap_or(0)
         {
             let before = self.octet_app.undo_len();
             self.octet_app.undo();
             if self.octet_app.undo_len() < before {
+                if let Some(seq) = self.octet_undo_seqs.pop() {
+                    self.octet_redo_seqs.push(seq);
+                }
+                self.sync_octet_undo_seqs();
                 self.stack1d_panel.last_synced_octet_revision = 0;
                 self.stack1d_panel
                     .sync_from_octet_workbench(&self.octet_app, &[]);
@@ -4711,13 +4766,22 @@ impl NmrWorkbenchApp {
     }
 
     fn redo_unified(&mut self) {
-        if (self.workbench_mode == WorkbenchMode::SmallMolecule
-            || self.workspace_mode == WorkspaceMode::OctetChem)
+        self.sync_octet_undo_seqs();
+        let small_mol_active = self.workbench_mode == WorkbenchMode::SmallMolecule
+            || self.workspace_mode == WorkspaceMode::OctetChem;
+        let octet_redo_top = self.octet_redo_seqs.last().copied();
+        let journal_redo_top = self.undo_journal.peek_redo().map(|e| e.seq);
+        if small_mol_active
             && self.octet_app.redo_len() > 0
+            && octet_redo_top.is_some_and(|os| journal_redo_top.is_none_or(|js| os < js))
         {
             let before = self.octet_app.redo_len();
             self.octet_app.redo();
             if self.octet_app.redo_len() < before {
+                if let Some(seq) = self.octet_redo_seqs.pop() {
+                    self.octet_undo_seqs.push(seq);
+                }
+                self.sync_octet_undo_seqs();
                 self.stack1d_panel.last_synced_octet_revision = 0;
                 self.stack1d_panel
                     .sync_from_octet_workbench(&self.octet_app, &[]);
@@ -7740,6 +7804,7 @@ impl NmrWorkbenchApp {
                 }
                 stack.show_predicted_overlay = true;
                 stack.sync_from_octet_workbench(&self.octet_app, &[]);
+                stack.pending_undo.clear();
                 self.stack1d_panel = stack;
 
                 self.dosy_panel = suite.dosy_panel;
@@ -23334,7 +23399,19 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
             if !links_2d.is_empty() {
                 self.stack1d_panel.cross_peaks_2d = links_2d;
             }
+            self.drain_1d_undo_into_journal();
+            self.stack1d_panel.host_manages_undo = true;
+            self.stack1d_panel.host_can_undo =
+                self.undo_journal.undo_len() > 0 || self.octet_app.undo_len() > 0;
+            self.stack1d_panel.host_can_redo =
+                self.undo_journal.redo_len() > 0 || self.octet_app.redo_len() > 0;
             render_small_molecule_3zone_workbench(ui, &mut self.stack1d_panel, &mut self.octet_app);
+            self.drain_1d_undo_into_journal();
+            if std::mem::take(&mut self.stack1d_panel.pending_edit_undo) {
+                self.undo_unified();
+            } else if std::mem::take(&mut self.stack1d_panel.pending_edit_redo) {
+                self.redo_unified();
+            }
             if self.stack1d_panel.pending_switch_to_sketcher
                 || !self.octet_app.show_unified_workbench
             {
@@ -33476,6 +33553,103 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             harness.query_by_label("Undo: 1 | Redo: 0").is_some(),
             "U15: Sketcher status bar must also show octet_app Undo/Redo counts"
         );
+    }
+
+    #[test]
+    fn test_small_mol_peak_move_undo_interleaves_after_octet_edit() {
+        use super::*;
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = NmrWorkbenchApp::default();
+        app.set_workbench_mode(WorkbenchMode::SmallMolecule);
+        app.small_molecule_view = SmallMoleculeView::Workbench;
+        app.octet_app.show_unified_workbench = true;
+        let (tr, rois) = nmr_gui::workbook::build_showcase_small_molecule_1h_trace();
+        app.stack1d_panel.traces = vec![tr];
+        app.stack1d_panel.roi_regions = rois;
+        app.stack1d_panel.ref_trace_idx = 0;
+        app.stack1d_panel.target_total_protons = 12.0;
+        app.stack1d_panel.fit_full_ppm_bounds();
+        app.stack1d_panel
+            .refresh_active_trace_peaks_and_multiplets();
+        app.stack1d_panel.analyze_active_trace_multiplets();
+        app.stack1d_panel
+            .sync_from_octet_workbench(&app.octet_app, &[]);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1600.0, 820.0))
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, app: &mut NmrWorkbenchApp| {
+                    let mut shell = std::mem::take(&mut app.responsive_shell);
+                    let _ = render_responsive_workbench(ui, 250, &mut shell, app);
+                    app.responsive_shell = shell;
+                },
+                app,
+            );
+        harness.run();
+
+        // 1. Structure edit first (seq 1)
+        assert!(harness.state_mut().octet_app.sprout_functional_group("CN"));
+        harness.run();
+        assert_eq!(harness.state().octet_app.undo_len(), 1);
+        assert!(harness.query_by_label("Undo: 1 | Redo: 0").is_some());
+
+        // 2. 1D peak move second (seq 2)
+        let orig_ppms: Vec<f64> = harness
+            .state()
+            .stack1d_panel
+            .picked_peaks
+            .iter()
+            .map(|p| p.ppm)
+            .collect();
+        let moved = harness
+            .state_mut()
+            .stack1d_panel
+            .move_picked_peak_to_ppm(0, orig_ppms[0] - 0.05);
+        assert!(moved.is_some());
+        harness.run();
+        let moved_ppms: Vec<f64> = harness
+            .state()
+            .stack1d_panel
+            .picked_peaks
+            .iter()
+            .map(|p| p.ppm)
+            .collect();
+        assert_ne!(moved_ppms, orig_ppms);
+        assert!(harness.query_by_label("Undo: 2 | Redo: 0").is_some());
+
+        // 3. First Cmd+Z must revert the more recent 1D peak move, keeping the structure edit intact.
+        harness.key_press_modifiers(
+            egui::Modifiers {
+                command: true,
+                ..Default::default()
+            },
+            egui::Key::Z,
+        );
+        harness.run();
+        let after_first_undo: Vec<f64> = harness
+            .state()
+            .stack1d_panel
+            .picked_peaks
+            .iter()
+            .map(|p| p.ppm)
+            .collect();
+        assert_eq!(after_first_undo, orig_ppms);
+        assert_eq!(harness.state().octet_app.undo_len(), 1);
+        assert!(harness.query_by_label("Undo: 1 | Redo: 1").is_some());
+
+        // 4. Second Cmd+Z reverts the earlier structure edit.
+        harness.key_press_modifiers(
+            egui::Modifiers {
+                command: true,
+                ..Default::default()
+            },
+            egui::Key::Z,
+        );
+        harness.run();
+        assert_eq!(harness.state().octet_app.undo_len(), 0);
+        assert!(harness.query_by_label("Undo: 0 | Redo: 2").is_some());
     }
 
     #[test]

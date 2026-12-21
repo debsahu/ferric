@@ -667,6 +667,11 @@ fn compute_peak_flag_layout_key(
     for sig in &state.fitted_signals {
         mix(&mut h, &sig.center_ppm.to_bits().to_le_bytes());
     }
+    for (&sig_idx, &off) in &state.multiplet_label_offsets {
+        mix(&mut h, &sig_idx.to_le_bytes());
+        mix(&mut h, &off.x.to_bits().to_le_bytes());
+        mix(&mut h, &off.y.to_bits().to_le_bytes());
+    }
     PeakFlagLayoutKey {
         plot_min_x_bits: plot_rect.min.x.to_bits(),
         plot_min_y_bits: plot_rect.min.y.to_bits(),
@@ -3880,12 +3885,26 @@ pub struct Stack1dState {
     pub active_integral_popover: Option<usize>,
     pub active_multiplet_drag_start_ppm: Option<f64>,
     pub dragging_peak_idx: Option<usize>,
+    /// Per-signal (multiplet) label drag offsets in screen pixels (wide-sweep center labels, `U1`).
+    pub multiplet_label_offsets: std::collections::BTreeMap<usize, egui::Vec2>,
+    /// Active fitted-signal index whose wide-sweep multiplet label is currently being dragged.
+    pub dragging_multiplet_label_idx: Option<usize>,
+    dragging_multiplet_label_start_pos: Option<egui::Pos2>,
+    dragging_multiplet_label_start_offset: egui::Vec2,
     pub context_menu_ppm: Option<f64>,
     pub pending_water_suppress_1d: bool,
     /// Multi-level ID-keyed water-suppression snapshot stack (`v0150:P1-6`).
     pub water_undo: KeyedSnapshotStack<Spectrum1D>,
     /// Pre-mutation undo snapshots queued for `main.rs` unified `UndoJournal` (`UI-C2`).
     pub pending_undo: Vec<Stack1dUndoSnapshot>,
+    /// Standalone redo stack used when `render_small_molecule_3zone_workbench` runs without a host journal.
+    standalone_redo: Vec<Stack1dUndoSnapshot>,
+    /// Host workbench undo coordination flags (set by `NmrWorkbenchApp::draw_small_molecule_view`).
+    pub host_manages_undo: bool,
+    pub host_can_undo: bool,
+    pub host_can_redo: bool,
+    pub pending_edit_undo: bool,
+    pub pending_edit_redo: bool,
     /// Label rects (peak + integral) placed during the last rendered frame (`UI-B4`).
     pub last_label_rects: Vec<egui::Rect>,
     /// Integral value text rects placed below baseline during the last frame (`U10r`).
@@ -4008,8 +4027,9 @@ pub struct Stack1dState {
     /// symmetry-constrained QM fitting (`fit_whole_molecule_1d`).
     active_structure_molecule: Option<Molecule>,
     /// Cached hit rectangles from the most recent rendered peak-flag layout (`placed_peaks`),
+    /// `(peak_idx, matched_multiplet_sig_idx, label_hit_rect, delete_btn_rect)`,
     /// ensuring click/drag hit testing matches exact drawn positions after obstacle avoidance.
-    last_peak_flag_hits: Vec<(usize, egui::Rect, Option<egui::Rect>)>,
+    last_peak_flag_hits: Vec<(usize, Option<usize>, egui::Rect, Option<egui::Rect>)>,
     last_peak_flag_key: Option<PeakFlagLayoutKey>,
     /// Recently refined `(signal_idx, event_time_s)` for brief highlight flash feedback (`U4`).
     pub recently_refined_signal: Option<(usize, f64)>,
@@ -4149,10 +4169,20 @@ impl Default for Stack1dState {
             active_integral_popover: None,
             active_multiplet_drag_start_ppm: None,
             dragging_peak_idx: None,
+            multiplet_label_offsets: std::collections::BTreeMap::new(),
+            dragging_multiplet_label_idx: None,
+            dragging_multiplet_label_start_pos: None,
+            dragging_multiplet_label_start_offset: egui::Vec2::ZERO,
             context_menu_ppm: None,
             pending_water_suppress_1d: false,
             water_undo: KeyedSnapshotStack::default(),
             pending_undo: Vec::new(),
+            standalone_redo: Vec::new(),
+            host_manages_undo: false,
+            host_can_undo: false,
+            host_can_redo: false,
+            pending_edit_undo: false,
+            pending_edit_redo: false,
             last_label_rects: Vec::new(),
             last_integral_label_rects: Vec::new(),
             last_spectrum_ink_rects: Vec::new(),
@@ -4661,6 +4691,7 @@ impl Stack1dState {
     fn push_undo_snapshot(&mut self, label: &str) {
         if let Some(snap) = self.capture_undo_snapshot(label) {
             self.pending_undo.push(snap);
+            self.standalone_redo.clear();
         }
     }
 
@@ -7685,7 +7716,7 @@ impl Stack1dState {
             let use_stage_b = stage_b_res.filter(|b| {
                 b.rms_residual.is_finite()
                     && b.r_squared.is_finite()
-                    && (!loc_rms.is_finite() || b.rms_residual <= loc_rms * 1.15)
+                    && (!loc_rms.is_finite() || b.rms_residual <= loc_rms * 1.005)
             });
 
             let cand_rms = use_stage_b
@@ -7845,9 +7876,13 @@ impl Stack1dState {
         } else {
             String::new()
         };
+        let display_r2 = self
+            .global_fit_r_squared
+            .filter(|v| v.is_finite())
+            .unwrap_or(report.global_masked_r_squared);
         let msg = format!(
             "Whole-Mol QM ({n_spins} spins, {n_clusters} clusters): R² {:.4}, max RMS/σ {:.2} ({updated_count} updated{kept_suffix})",
-            report.global_masked_r_squared, max_rms_over_sigma
+            display_r2, max_rms_over_sigma
         );
         self.status_message = msg.clone();
         self.export_toast = Some((msg, false, f64::INFINITY));
@@ -9849,6 +9884,7 @@ impl Stack1dState {
         self.y_gain = 1.0;
         self.baseline_y_frac = 0.82;
         self.zoom_anchor_ppm = None;
+        self.multiplet_label_offsets.clear();
     }
 
     /// Interactive view reset (double-click, rail Full View, context-menu "Reset Full View (zf)"):
@@ -9860,6 +9896,7 @@ impl Stack1dState {
         self.y_gain = 1.0;
         self.baseline_y_frac = 0.82;
         self.zoom_anchor_ppm = None;
+        self.multiplet_label_offsets.clear();
     }
 
     /// Fit the raw full acquisition sweep across all loaded traces (used by `zf` / "Full Sweep"),
@@ -9872,6 +9909,7 @@ impl Stack1dState {
         self.y_gain = 1.0;
         self.baseline_y_frac = 0.82;
         self.zoom_anchor_ppm = None;
+        self.multiplet_label_offsets.clear();
     }
 
     #[inline]
@@ -12060,6 +12098,16 @@ fn segment_intersects_rect(a: egui::Pos2, b: egui::Pos2, r: egui::Rect) -> bool 
     t0 <= t1
 }
 
+struct PlacedPeakFlag {
+    p_idx: usize,
+    multiplet_sig_idx: Option<usize>,
+    full_lbl: String,
+    sx: f32,
+    apex_y: f32,
+    rect: egui::Rect,
+    del_r: Option<egui::Rect>,
+}
+
 fn compute_1d_peak_flag_layout(
     painter: &egui::Painter,
     state: &Stack1dState,
@@ -12067,7 +12115,7 @@ fn compute_1d_peak_flag_layout(
     (lo, hi): (f64, f64),
     (y_base, y_px_per_unit, top_flag_ceil): (f32, f64, f32),
     extra_obstacles: &[egui::Rect],
-) -> Vec<(usize, String, f32, f32, egui::Rect, Option<egui::Rect>)> {
+) -> Vec<PlacedPeakFlag> {
     if !state.show_peak_labels
         || state.view_mode == Stack1dViewMode::Pseudo2dHeatmap
         || state.traces.is_empty()
@@ -12080,6 +12128,7 @@ fn compute_1d_peak_flag_layout(
 
     struct RawPeakLabelCandidate {
         p_idx: usize,
+        multiplet_sig_idx: Option<usize>,
         ppm: f64,
         full_lbl: String,
         sx: f32,
@@ -12115,12 +12164,13 @@ fn compute_1d_peak_flag_layout(
                 state
                     .fitted_signals
                     .iter()
-                    .filter(|sig| {
+                    .enumerate()
+                    .filter(|(_, sig)| {
                         sig.center_ppm.is_finite()
                             && pk.ppm >= sig.lo_ppm.min(sig.hi_ppm) - 0.015
                             && pk.ppm <= sig.lo_ppm.max(sig.hi_ppm) + 0.015
                     })
-                    .min_by(|a, b| {
+                    .min_by(|(_, a), (_, b)| {
                         (a.center_ppm - pk.ppm)
                             .abs()
                             .total_cmp(&(b.center_ppm - pk.ppm).abs())
@@ -12128,7 +12178,8 @@ fn compute_1d_peak_flag_layout(
             } else {
                 None
             };
-        let label_ppm = matched_sig.map(|s| s.center_ppm).unwrap_or(pk.ppm);
+        let multiplet_sig_idx = matched_sig.map(|(si, _)| si);
+        let label_ppm = matched_sig.map(|(_, s)| s.center_ppm).unwrap_or(pk.ppm);
         let txt = if state.peak_labels_in_hz {
             format!("{:.1}", clean_zero(pk.hz, 0.05))
         } else if cur_span <= 1.5 {
@@ -12167,6 +12218,7 @@ fn compute_1d_peak_flag_layout(
         };
         raw_items.push(RawPeakLabelCandidate {
             p_idx,
+            multiplet_sig_idx,
             ppm: label_ppm,
             full_lbl,
             sx,
@@ -12184,7 +12236,7 @@ fn compute_1d_peak_flag_layout(
 
     // U10r: On wide sweeps (> 2.0 ppm), emit one representative label per multiplet cluster so sub-peaks never crowd
     raw_items.sort_by(|a, b| b.priority.total_cmp(&a.priority));
-    let mut items: Vec<(usize, String, f32, f32, egui::Vec2, f32)> = Vec::new();
+    let mut items: Vec<RawPeakLabelCandidate> = Vec::new();
     let mut kept_ppms: Vec<(f64, bool)> = Vec::new();
     for cand in raw_items {
         if cur_span > 2.0 && !cand.is_sel {
@@ -12197,14 +12249,7 @@ fn compute_1d_peak_flag_layout(
             }
         }
         kept_ppms.push((cand.ppm, cand.is_solv));
-        items.push((
-            cand.p_idx,
-            cand.full_lbl,
-            cand.sx,
-            cand.apex_y,
-            cand.g_size,
-            cand.priority,
-        ));
+        items.push(cand);
     }
 
     let peak_bounds = egui::Rect::from_min_max(
@@ -12219,7 +12264,16 @@ fn compute_1d_peak_flag_layout(
     // intersects already-placed labels, stems, spectrum ink, integral curves, or lasso caption.
     let mut placed_rects: Vec<egui::Rect> = Vec::new();
     let mut out = Vec::with_capacity(items.len());
-    for (p_idx, full_lbl, sx, apex_y, size, _priority) in items {
+    for RawPeakLabelCandidate {
+        p_idx,
+        multiplet_sig_idx,
+        full_lbl,
+        sx,
+        apex_y,
+        g_size: size,
+        ..
+    } in items
+    {
         let step = size.y + 2.5;
         let side_x = size.x * 0.6 + 8.0;
         let mut offsets = default_offsets_above(8.0, size.y);
@@ -12317,7 +12371,17 @@ fn compute_1d_peak_flag_layout(
             chosen_r = Some(r);
             break;
         }
-        if let Some(rect) = chosen_r {
+        if let Some(mut rect) = chosen_r {
+            if let Some(sig_idx) = multiplet_sig_idx {
+                if let Some(&user_off) = state.multiplet_label_offsets.get(&sig_idx) {
+                    rect = rect.translate(user_off);
+                    let dx = (peak_bounds.left() - rect.left()).max(0.0)
+                        - (rect.right() - peak_bounds.right()).max(0.0);
+                    let dy = (peak_bounds.top() - rect.top()).max(0.0)
+                        - (rect.bottom() - peak_bounds.bottom()).max(0.0);
+                    rect = rect.translate(egui::vec2(dx, dy));
+                }
+            }
             placed_rects.push(rect);
             obstacles.push(rect.expand(2.0));
             let stem_top_x = sx.clamp(rect.left() + 3.0, rect.right() - 3.0);
@@ -12332,7 +12396,15 @@ fn compute_1d_peak_flag_layout(
                     egui::pos2(rect.right() + 4.0, rect.bottom() + 2.0),
                 )
             });
-            out.push((p_idx, full_lbl, sx, apex_y, rect, del_r));
+            out.push(PlacedPeakFlag {
+                p_idx,
+                multiplet_sig_idx,
+                full_lbl,
+                sx,
+                apex_y,
+                rect,
+                del_r,
+            });
         }
     }
     out
@@ -14247,6 +14319,8 @@ pub fn render_small_molecule_3zone_workbench(
     let now_s = ui.input(|i| i.time);
 
     // U15: Unified Cmd/Ctrl+Z & Cmd/Ctrl+Shift+Z / Cmd+Y Undo/Redo inside 3-Zone Workbench
+    let mut trigger_undo = false;
+    let mut trigger_redo = false;
     if !ui.ctx().egui_wants_keyboard_input() {
         let (do_undo, do_redo) = ui.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
@@ -14258,15 +14332,8 @@ pub fn render_small_molecule_3zone_workbench(
                     && ((cmd && i.modifiers.shift && z) || (cmd && !i.modifiers.shift && y)),
             )
         });
-        if do_undo && octet.undo_len() > 0 {
-            octet.undo();
-            state.last_synced_octet_revision = 0;
-            state.sync_from_octet_workbench(octet, &[]);
-        } else if do_redo && octet.redo_len() > 0 {
-            octet.redo();
-            state.last_synced_octet_revision = 0;
-            state.sync_from_octet_workbench(octet, &[]);
-        }
+        trigger_undo |= do_undo;
+        trigger_redo |= do_redo;
     }
 
     // U7: load remembered drawer state from egui memory if persisted previously
@@ -14481,6 +14548,32 @@ pub fn render_small_molecule_3zone_workbench(
         }
 
         ui.separator();
+        let can_undo =
+            state.host_can_undo || !state.pending_undo.is_empty() || octet.undo_len() > 0;
+        let can_redo =
+            state.host_can_redo || !state.standalone_redo.is_empty() || octet.redo_len() > 0;
+        if ui
+            .add_enabled(
+                can_undo,
+                egui::Button::new(egui::RichText::new("Undo").size(12.0)),
+            )
+            .on_hover_text("Undo last edit (Cmd/Ctrl+Z)")
+            .clicked()
+        {
+            trigger_undo = true;
+        }
+        if ui
+            .add_enabled(
+                can_redo,
+                egui::Button::new(egui::RichText::new("Redo").size(12.0)),
+            )
+            .on_hover_text("Redo last undone edit (Cmd/Ctrl+Shift+Z)")
+            .clicked()
+        {
+            trigger_redo = true;
+        }
+
+        ui.separator();
         ui.menu_button(egui::RichText::new("Export").size(12.0), |ui| {
             if ui
                 .button(egui::RichText::new("Dossier HTML").size(11.5))
@@ -14674,6 +14767,33 @@ pub fn render_small_molecule_3zone_workbench(
     }
     if clear_lasso {
         state.clear_region_selection();
+    }
+    if trigger_undo {
+        if state.host_manages_undo {
+            state.pending_edit_undo = true;
+        } else if let Some(snap) = state.pending_undo.pop() {
+            if let Some(redo_snap) = state.restore_undo_snapshot(snap) {
+                state.standalone_redo.push(redo_snap);
+                state.status_message = "Undo: restored previous 1D state.".to_string();
+            }
+        } else if octet.undo_len() > 0 {
+            octet.undo();
+            state.last_synced_octet_revision = 0;
+            state.sync_from_octet_workbench(octet, &[]);
+        }
+    } else if trigger_redo {
+        if state.host_manages_undo {
+            state.pending_edit_redo = true;
+        } else if let Some(redo_snap) = state.standalone_redo.pop() {
+            if let Some(undo_snap) = state.restore_undo_snapshot(redo_snap) {
+                state.pending_undo.push(undo_snap);
+                state.status_message = "Redo: re-applied 1D state.".to_string();
+            }
+        } else if octet.redo_len() > 0 {
+            octet.redo();
+            state.last_synced_octet_revision = 0;
+            state.sync_from_octet_workbench(octet, &[]);
+        }
     }
 
     // U4r: Floating top-right toast overlay (zero vertical layout shift)
@@ -15330,25 +15450,46 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         }
     });
 
-    // Double-click inside plot resets full NMR view (pushes zoom history; never adds a peak in PeakPick mode)
+    // Double-click on a dragged multiplet label resets that label's offset;
+    // double-click elsewhere inside plot resets full NMR view (pushes zoom history; never adds a peak in PeakPick mode)
     if resp.double_clicked()
         && resp
             .interact_pointer_pos()
             .is_none_or(|p| plot_rect.contains(p))
     {
-        if let Some((t0, p0, snap)) = state.last_peak_pick_click.take() {
-            let now = ui.input(|i| i.time);
-            let close_pos = resp
-                .interact_pointer_pos()
-                .is_none_or(|p| p.distance(p0) <= 8.0);
-            if (now - t0).abs() <= 0.6 && close_pos {
-                let _ = state.restore_undo_snapshot(snap);
-                let _ = state.pending_undo.pop();
+        let reset_label_sig = resp.interact_pointer_pos().and_then(|pos| {
+            state
+                .last_peak_flag_hits
+                .iter()
+                .filter(|(_, sig_opt, hr, _)| {
+                    sig_opt.is_some_and(|si| state.multiplet_label_offsets.contains_key(&si))
+                        && hr.contains(pos)
+                })
+                .min_by(|(_, _, ra, _), (_, _, rb, _)| {
+                    ra.center()
+                        .distance_sq(pos)
+                        .total_cmp(&rb.center().distance_sq(pos))
+                })
+                .and_then(|(_, sig_opt, _, _)| *sig_opt)
+        });
+        if let Some(sig_idx) = reset_label_sig {
+            state.multiplet_label_offsets.remove(&sig_idx);
+            state.status_message = "Reset multiplet label position.".to_string();
+        } else {
+            if let Some((t0, p0, snap)) = state.last_peak_pick_click.take() {
+                let now = ui.input(|i| i.time);
+                let close_pos = resp
+                    .interact_pointer_pos()
+                    .is_none_or(|p| p.distance(p0) <= 8.0);
+                if (now - t0).abs() <= 0.6 && close_pos {
+                    let _ = state.restore_undo_snapshot(snap);
+                    let _ = state.pending_undo.pop();
+                }
             }
+            state.reset_full_view();
+            lo = state.view_ppm_min.min(state.view_ppm_max);
+            hi = state.view_ppm_min.max(state.view_ppm_max);
         }
-        state.reset_full_view();
-        lo = state.view_ppm_min.min(state.view_ppm_max);
-        hi = state.view_ppm_min.max(state.view_ppm_max);
     }
 
     // Hover & Wheel: plain vertical scroll scales `y_gain` (`0.001..=100_000x`), Shift+Scroll shifts baseline,
@@ -15712,9 +15853,12 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
             && k.hi_bits == peak_flag_key.hi_bits
             && k.y_base_bits == peak_flag_key.y_base_bits
             && k.y_px_per_unit_bits == peak_flag_key.y_px_per_unit_bits
+            && k.selected_peak_idx == peak_flag_key.selected_peak_idx
             && k.show_peak_labels == peak_flag_key.show_peak_labels
+            && k.n_peaks == peak_flag_key.n_peaks
+            && k.peaks_hash == peak_flag_key.peaks_hash
     });
-    let peak_flag_hits: Vec<(usize, egui::Rect, Option<egui::Rect>)> =
+    let peak_flag_hits: Vec<(usize, Option<usize>, egui::Rect, Option<egui::Rect>)> =
         if !state.last_peak_flag_hits.is_empty() && hits_geom_match {
             state.last_peak_flag_hits.clone()
         } else {
@@ -15728,7 +15872,14 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
             );
             pre_peak_layout
                 .iter()
-                .map(|&(p_idx, _, _sx, _apex_y, r, del_r)| (p_idx, r.expand(6.0), del_r))
+                .map(|flag| {
+                    (
+                        flag.p_idx,
+                        flag.multiplet_sig_idx,
+                        flag.rect.expand(6.0),
+                        flag.del_r,
+                    )
+                })
                 .collect()
         };
 
@@ -15829,8 +15980,8 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                     let click_ppm = screen_x_to_ppm(pos.x, lo, hi);
                     let flag_hit = peak_flag_hits
                         .iter()
-                        .filter(|(_, hr, _)| hr.contains(pos))
-                        .min_by(|(_, ra, _), (_, rb, _)| {
+                        .filter(|(_, _, hr, _)| hr.contains(pos))
+                        .min_by(|(_, _, ra, _), (_, _, rb, _)| {
                             ra.center()
                                 .distance_sq(pos)
                                 .total_cmp(&rb.center().distance_sq(pos))
@@ -15852,7 +16003,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                             observed_ppm: obs,
                             target_ppm: obs,
                         });
-                    } else if let Some((hit_pi, _, del_r)) = flag_hit {
+                    } else if let Some((hit_pi, _, _, del_r)) = flag_hit {
                         if del_r.is_some_and(|dr| dr.contains(pos)) {
                             let _ = state.delete_picked_peak(hit_pi);
                         } else {
@@ -15908,6 +16059,8 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                         state.active_roi_drag_start_ppm = None;
                         state.active_multiplet_drag_start_ppm = None;
                         state.dragging_peak_idx = None;
+                        state.dragging_multiplet_label_idx = None;
+                        state.dragging_multiplet_label_start_pos = None;
                         state.dragging_threshold_bar = false;
                     } else {
                         let drag_flag_hit = (!pan_drag_wanted
@@ -15922,19 +16075,35 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                         .then(|| {
                             peak_flag_hits
                                 .iter()
-                                .filter(|(_, hr, _)| hr.contains(drag_origin))
-                                .min_by(|(_, ra, _), (_, rb, _)| {
+                                .filter(|(_, _, hr, _)| hr.contains(drag_origin))
+                                .min_by(|(_, _, ra, _), (_, _, rb, _)| {
                                     ra.center()
                                         .distance_sq(drag_origin)
                                         .total_cmp(&rb.center().distance_sq(drag_origin))
                                 })
-                                .map(|(pi, _, _)| *pi)
+                                .map(|&(pi, sig_opt, _, _)| (pi, sig_opt))
                         })
                         .flatten();
-                        if let Some(pi) = drag_flag_hit {
-                            state.push_undo_snapshot("Move 1D peak");
-                            state.dragging_peak_idx = Some(pi);
-                            state.selected_peak_idx = Some(pi);
+                        if let Some((pi, sig_opt)) = drag_flag_hit {
+                            if let Some(sig_idx) = sig_opt {
+                                // Wide-sweep multiplet center label: drag moves ONLY the label offset.
+                                let start_off = state
+                                    .multiplet_label_offsets
+                                    .get(&sig_idx)
+                                    .copied()
+                                    .unwrap_or(egui::Vec2::ZERO);
+                                state.dragging_multiplet_label_idx = Some(sig_idx);
+                                state.dragging_multiplet_label_start_pos = Some(drag_origin);
+                                state.dragging_multiplet_label_start_offset = start_off;
+                                state.dragging_peak_idx = None;
+                            } else {
+                                // Individual non-multiplet picked-peak flag: drag moves peak with undo snapshot.
+                                state.push_undo_snapshot("Move 1D peak");
+                                state.dragging_peak_idx = Some(pi);
+                                state.selected_peak_idx = Some(pi);
+                                state.dragging_multiplet_label_idx = None;
+                                state.dragging_multiplet_label_start_pos = None;
+                            }
                             state.zoom_anchor_ppm = None;
                             state.dragging_threshold_bar = false;
                             state.active_roi_drag_start_ppm = None;
@@ -15993,7 +16162,14 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
 
         // Active drag motion
         if resp.dragged() {
-            if let Some(drag_pi) = state.dragging_peak_idx {
+            if let Some(sig_idx) = state.dragging_multiplet_label_idx {
+                if let (Some(start_pos), Some(pos)) =
+                    (state.dragging_multiplet_label_start_pos, ptr_pos)
+                {
+                    let next_off = state.dragging_multiplet_label_start_offset + (pos - start_pos);
+                    state.multiplet_label_offsets.insert(sig_idx, next_off);
+                }
+            } else if let Some(drag_pi) = state.dragging_peak_idx {
                 if let Some(pos) = ptr_pos {
                     let target_ppm =
                         screen_x_to_ppm(pos.x.clamp(plot_rect.left(), plot_rect.right()), lo, hi);
@@ -16054,6 +16230,13 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         // Drag completion
         if resp.drag_stopped() {
             state.dragging_threshold_bar = false;
+            if state.dragging_multiplet_label_idx.take().is_some() {
+                state.dragging_multiplet_label_start_pos = None;
+                state.dragging_multiplet_label_start_offset = egui::Vec2::ZERO;
+                state.status_message =
+                    "Moved multiplet label (double-click label or Reset View to restore)."
+                        .to_string();
+            }
             if let Some(done_pi) = state.dragging_peak_idx.take() {
                 if let Some(pk) = state.picked_peaks.get(done_pi) {
                     state.status_message =
@@ -16688,11 +16871,11 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         &draw_obstacles,
     );
     state.last_peak_flag_hits.clear();
-    for (p_idx, full_lbl, sx, apex_y, rect, del_r) in &placed_peaks {
-        let Some(pk) = state.picked_peaks.get(*p_idx) else {
+    for flag in &placed_peaks {
+        let Some(pk) = state.picked_peaks.get(flag.p_idx) else {
             continue;
         };
-        let is_sel = state.selected_peak_idx == Some(*p_idx);
+        let is_sel = state.selected_peak_idx == Some(flag.p_idx);
         let (tick_col, txt_col) = if is_sel {
             (theme.selected_accent, theme.selected_accent)
         } else if pk.is_solvent_or_impurity {
@@ -16700,10 +16883,19 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         } else {
             (theme.peak_tick, theme.peak_text)
         };
-        let stem_top_x = sx.clamp(rect.left() + 3.0, rect.right() - 3.0);
-        if *apex_y - 2.0 > rect.bottom() + 1.0 {
-            let p_bot = egui::pos2(*sx, *apex_y - 2.0);
+        let rect = flag.rect;
+        let stem_top_x = flag.sx.clamp(rect.left() + 3.0, rect.right() - 3.0);
+        if flag.apex_y - 2.0 > rect.bottom() + 1.0 {
+            let p_bot = egui::pos2(flag.sx, flag.apex_y - 2.0);
             let p_top = egui::pos2(stem_top_x, rect.bottom() + 1.0);
+            plot_painter.line_segment(
+                [p_bot, p_top],
+                egui::Stroke::new(if is_sel { 1.5 } else { 1.0 }, tick_col),
+            );
+            push_stem_aabbs(p_bot, p_top, &mut state.last_spectrum_ink_rects);
+        } else if rect.top() - 1.0 > flag.apex_y + 2.0 {
+            let p_bot = egui::pos2(flag.sx, flag.apex_y + 2.0);
+            let p_top = egui::pos2(stem_top_x, rect.top() - 1.0);
             plot_painter.line_segment(
                 [p_bot, p_top],
                 egui::Stroke::new(if is_sel { 1.5 } else { 1.0 }, tick_col),
@@ -16713,14 +16905,17 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         plot_painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            full_lbl,
+            &flag.full_lbl,
             egui::FontId::monospace(if is_sel { 11.5 } else { TYPE_CAPTION_PX }),
             txt_col,
         );
-        state.last_label_rects.push(*rect);
-        state
-            .last_peak_flag_hits
-            .push((*p_idx, rect.expand(6.0), *del_r));
+        state.last_label_rects.push(rect);
+        state.last_peak_flag_hits.push((
+            flag.p_idx,
+            flag.multiplet_sig_idx,
+            rect.expand(6.0),
+            flag.del_r,
+        ));
     }
     state.last_peak_flag_key = Some(compute_peak_flag_layout_key(
         state,

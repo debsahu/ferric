@@ -2138,15 +2138,19 @@ fn test_whole_mol_qm_button_refines_12spin_demo_and_updates_overlays() {
         "unexpected Whole-Mol QM status_message: {:?}",
         st.status_message
     );
+    let expected_r2_str = format!(
+        "R² {:.4}",
+        st.global_fit_r_squared.expect("global_fit_r_squared")
+    );
     assert!(
         st.export_toast.as_ref().is_some_and(|(m, is_err, _)| {
             !*is_err
                 && m.contains("Whole-Mol QM")
                 && m.contains("clusters")
-                && m.contains("R²")
+                && m.contains(&expected_r2_str)
                 && m.contains("RMS/σ")
         }),
-        "Whole-Mol QM must surface cluster count, R² & RMS/σ in toast: {:?}",
+        "Whole-Mol QM must surface cluster count, global R² ({expected_r2_str}) & RMS/σ in toast: {:?}",
         st.export_toast
     );
     assert!(
@@ -2194,6 +2198,17 @@ fn test_whole_mol_qm_button_refines_12spin_demo_and_updates_overlays() {
         );
     }
 
+    let max_rms_over_sigma = st
+        .fitted_signals
+        .iter()
+        .filter_map(|s| s.rms_over_sigma)
+        .filter(|v| v.is_finite())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_rms_over_sigma <= 0.77,
+        "expected ethyl 2-acetoxybenzoate max RMS/σ <= 0.77 after Stage B 1.005 guard, got {max_rms_over_sigma:.4} (toast: {:?})",
+        st.export_toast
+    );
     let check_js = |ppm: f64, expected: &[f64], label: &str| {
         let s = sig_near(ppm);
         let mut got: Vec<f64> = s.signed_couplings_hz.iter().map(|j| j.abs()).collect();
@@ -2769,6 +2784,7 @@ fn test_wide_sweep_multiplet_label_4340_drag_in_zoom_mode_moves_without_zooming(
 
     let init_lo = stack.view_ppm_min;
     let init_hi = stack.view_ppm_max;
+    let init_peak_ppms: Vec<f64> = stack.picked_peaks.iter().map(|p| p.ppm).collect();
     let ctx = egui::Context::default();
     let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
     let mut label_rect = None;
@@ -2791,9 +2807,11 @@ fn test_wide_sweep_multiplet_label_4340_drag_in_zoom_mode_moves_without_zooming(
                 .map(|t| t.rect);
         }
     }
-    let start_pos = label_rect.expect("rendered 4.340 multiplet label").center();
+    let before_rect = label_rect.expect("rendered 4.340 multiplet label");
+    let start_pos = before_rect.center();
     let plot_r = stack.last_plot_rect.expect("plot rect");
     let end_pos = egui::pos2((start_pos.x + 50.0).min(plot_r.right() - 10.0), start_pos.y);
+    let expected_dx = end_pos.x - start_pos.x;
 
     for (dt, evs) in [
         (
@@ -2838,6 +2856,28 @@ fn test_wide_sweep_multiplet_label_4340_drag_in_zoom_mode_moves_without_zooming(
         );
     }
 
+    let mut after_rect = None;
+    for i in 0..2 {
+        let out = run_ui_clean(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(vp),
+                time: Some(2.2 + i as f64 * 0.05),
+                ..Default::default()
+            },
+            |ui| render_small_molecule_3zone_workbench(ui, &mut stack, &mut octet),
+        );
+        if i == 1 {
+            let audit = audit_text_layout(&out.shapes, vp);
+            after_rect = audit
+                .texts
+                .iter()
+                .find(|t| t.text.trim() == "4.340")
+                .map(|t| t.rect);
+        }
+    }
+    let after_rect = after_rect.expect("rendered 4.340 multiplet label after drag");
+
     assert_eq!(stack.tool_mode, ToolMode1d::Zoom);
     assert!(
         (stack.view_ppm_min - init_lo).abs() < 1e-9 && (stack.view_ppm_max - init_hi).abs() < 1e-9,
@@ -2845,13 +2885,282 @@ fn test_wide_sweep_multiplet_label_4340_drag_in_zoom_mode_moves_without_zooming(
         stack.view_ppm_min,
         stack.view_ppm_max
     );
-    let moved_ppm = stack
-        .selected_peak_idx
-        .and_then(|idx| stack.picked_peaks.get(idx))
-        .map(|p| p.ppm)
-        .expect("dragged 4.340 peak must stay selected");
+    let actual_dx = after_rect.center().x - before_rect.center().x;
+    let actual_dy = after_rect.center().y - before_rect.center().y;
     assert!(
-        moved_ppm < 4.30,
-        "dragging 4.340 label right should move peak lower in ppm, got {moved_ppm:.4}"
+        (actual_dx - expected_dx).abs() <= 2.0 && actual_dy.abs() <= 2.0,
+        "4.340 label should move by ({expected_dx:.1}, 0.0), got ({actual_dx:.1}, {actual_dy:.1})"
+    );
+    assert!(
+        !stack.multiplet_label_offsets.is_empty(),
+        "dragging 4.340 label must record a per-multiplet label offset"
+    );
+    let after_peak_ppms: Vec<f64> = stack.picked_peaks.iter().map(|p| p.ppm).collect();
+    assert_eq!(
+        after_peak_ppms, init_peak_ppms,
+        "dragging a wide-sweep multiplet center label must NOT move any picked peak"
+    );
+    assert!(
+        stack.pending_undo.is_empty(),
+        "dragging a multiplet label offset must NOT push a peak-mutation undo snapshot"
+    );
+
+    // Double-clicking the moved 4.340 label clears only its offset without resetting view zoom.
+    let dbl_pos = after_rect.center();
+    for (dt, evs) in [
+        (
+            0.0,
+            vec![
+                egui::Event::PointerMoved(dbl_pos),
+                egui::Event::PointerButton {
+                    pos: dbl_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        ),
+        (
+            0.02,
+            vec![egui::Event::PointerButton {
+                pos: dbl_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        ),
+        (
+            0.06,
+            vec![egui::Event::PointerButton {
+                pos: dbl_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+        ),
+        (
+            0.08,
+            vec![egui::Event::PointerButton {
+                pos: dbl_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        ),
+    ] {
+        let _ = run_ui_clean(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(vp),
+                time: Some(3.0 + dt),
+                events: evs,
+                ..Default::default()
+            },
+            |ui| render_small_molecule_3zone_workbench(ui, &mut stack, &mut octet),
+        );
+    }
+    assert!(
+        stack.multiplet_label_offsets.is_empty(),
+        "double-clicking moved 4.340 label must clear its offset"
+    );
+    assert!(
+        (stack.view_ppm_min - init_lo).abs() < 1e-9 && (stack.view_ppm_max - init_hi).abs() < 1e-9,
+        "double-clicking moved multiplet label must NOT reset view bounds"
+    );
+}
+
+#[test]
+fn test_individual_peak_flag_drag_and_undo_button_and_cmd_z() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.fit_full_ppm_bounds();
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+    // Zoom into narrow window (<= 2.0 ppm) so individual peak flags are draggable non-multiplet peaks.
+    stack.push_zoom_window(4.15, 4.55);
+    stack.select_tool_mode(ToolMode1d::Zoom);
+    stack.show_peak_labels = true;
+
+    struct WbState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut wb = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1600.0, 900.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState { stack, octet },
+        );
+    for _ in 0..3 {
+        wb.run();
+    }
+
+    // Undo button starts disabled with clean history.
+    assert!(
+        wb.get_by_label("Undo").accesskit_node().is_disabled(),
+        "Undo toolbar button must start disabled before any edit"
+    );
+
+    let init_peak_ppms: Vec<f64> = wb
+        .state()
+        .stack
+        .picked_peaks
+        .iter()
+        .map(|p| p.ppm)
+        .collect();
+    // Locate a rendered 4-decimal peak flag inside the zoomed quartet window (4.15..4.55 ppm).
+    let ctx = wb.ctx.clone();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
+    let target_label_rect = {
+        let mut found = None;
+        let out = run_ui_clean(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(vp),
+                time: Some(0.5),
+                ..Default::default()
+            },
+            |ui| {
+                let st = wb.state_mut();
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+        );
+        let audit = audit_text_layout(&out.shapes, vp);
+        for t in &audit.texts {
+            let s = t.text.trim();
+            if s.starts_with("4.") && s.len() == 6 {
+                found = Some((s.to_string(), t.rect));
+                break;
+            }
+        }
+        found.expect("rendered individual 4-decimal peak flag in zoomed 4.15..4.55 window")
+    };
+    let (target_lbl, start_rect) = target_label_rect;
+    let start_pos = start_rect.center();
+    let drag_end = egui::pos2(start_pos.x + 60.0, start_pos.y);
+
+    let drag_peak = |wb: &mut egui_kittest::Harness<'_, WbState>| {
+        wb.event(egui::Event::PointerMoved(start_pos));
+        wb.event(egui::Event::PointerButton {
+            pos: start_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+        wb.run();
+        wb.event(egui::Event::PointerMoved(egui::pos2(
+            start_pos.x + 20.0,
+            start_pos.y,
+        )));
+        wb.run();
+        wb.event(egui::Event::PointerMoved(drag_end));
+        wb.run();
+        wb.event(egui::Event::PointerButton {
+            pos: drag_end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        wb.run();
+    };
+
+    // 1. Drag individual peak flag -> peak ppm changes and Undo button becomes enabled.
+    drag_peak(&mut wb);
+    let moved_ppms: Vec<f64> = wb
+        .state()
+        .stack
+        .picked_peaks
+        .iter()
+        .map(|p| p.ppm)
+        .collect();
+    assert_ne!(
+        moved_ppms, init_peak_ppms,
+        "dragging individual peak flag {target_lbl} must move the peak"
+    );
+    assert!(
+        !wb.get_by_label("Undo").accesskit_node().is_disabled(),
+        "Undo toolbar button must be enabled after moving a picked peak"
+    );
+
+    // 2. Clicking toolbar Undo restores original peak ppm and disables Undo again.
+    wb.get_by_label("Undo").click();
+    wb.run();
+    let after_btn_undo: Vec<f64> = wb
+        .state()
+        .stack
+        .picked_peaks
+        .iter()
+        .map(|p| p.ppm)
+        .collect();
+    assert_eq!(
+        after_btn_undo, init_peak_ppms,
+        "clicking Undo button must restore moved peak to its original ppm"
+    );
+    assert!(wb.get_by_label("Undo").accesskit_node().is_disabled());
+
+    // 3. Re-locate same peak label, drag again, and press Cmd+Z to restore.
+    let re_start_pos = start_pos;
+    wb.event(egui::Event::PointerMoved(re_start_pos));
+    wb.event(egui::Event::PointerButton {
+        pos: re_start_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::default(),
+    });
+    wb.run();
+    wb.event(egui::Event::PointerMoved(egui::pos2(
+        re_start_pos.x + 20.0,
+        re_start_pos.y,
+    )));
+    wb.run();
+    wb.event(egui::Event::PointerMoved(drag_end));
+    wb.run();
+    wb.event(egui::Event::PointerButton {
+        pos: drag_end,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::default(),
+    });
+    wb.run();
+    assert_ne!(
+        wb.state()
+            .stack
+            .picked_peaks
+            .iter()
+            .map(|p| p.ppm)
+            .collect::<Vec<_>>(),
+        init_peak_ppms
+    );
+
+    wb.key_press_modifiers(
+        egui::Modifiers {
+            command: true,
+            ..Default::default()
+        },
+        egui::Key::Z,
+    );
+    wb.run();
+    let after_cmd_z: Vec<f64> = wb
+        .state()
+        .stack
+        .picked_peaks
+        .iter()
+        .map(|p| p.ppm)
+        .collect();
+    assert_eq!(
+        after_cmd_z, init_peak_ppms,
+        "Cmd/Ctrl+Z must restore moved peak to its original ppm"
     );
 }
