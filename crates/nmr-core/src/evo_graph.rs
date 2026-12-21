@@ -2714,7 +2714,7 @@ fn build_evo_unary_matrix(
                 .is_some_and(|c| c.iter().any(|x| x.1 > 0))
     });
     let assignable_slots = (1..k_len).filter(|&k| seq[k] != "PRO").count();
-    let surplus_roots = s_len > assignable_slots;
+    let surplus_roots = cfg.score_cfg.forbid_ca_less_excess_roots && s_len > assignable_slots;
 
     let seq_ids_opt = cfg.score_cfg.seq_ids.as_deref();
     for k in 1..k_len {
@@ -4733,4 +4733,59 @@ pub fn assign_evo_graph_from_peaks_with_minor_damping(
     apply_locked_result_overrides(&mut result, norm_seq.len(), &remapped_locks);
     report.qc_report = qc;
     (systems, result, report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_evo_unary_respects_forbid_ca_less_excess_roots_flag() {
+        let mut ss0 = SpinSystem::new(8.10, 120.0);
+        ss0.cands.insert(("CA".to_string(), 0), vec![(52.5, 2)]);
+        let mut ss1 = SpinSystem::new(8.20, 121.0);
+        ss1.cands.insert(("C".to_string(), 0), vec![(175.0, 2)]);
+        let systems = vec![ss0, ss1];
+        let seq = vec!["MET".to_string(), "ALA".to_string()];
+        let priors = Priors::default();
+        let offsets = ReferenceOffsets::default();
+
+        let mut cfg_true = EvoGraphConfig::default();
+        cfg_true.score_cfg.forbid_ca_less_excess_roots = true;
+        let u_true = build_evo_unary_matrix(
+            &systems,
+            &seq,
+            &priors,
+            &offsets,
+            &cfg_true,
+            0.0,
+            &[],
+            None,
+            false,
+        );
+        assert!(
+            u_true.get(1, 1) <= FORBID * 0.5,
+            "CA-less excess root must be FORBID when forbid_ca_less_excess_roots=true, got {}",
+            u_true.get(1, 1)
+        );
+
+        let mut cfg_false = EvoGraphConfig::default();
+        cfg_false.score_cfg.forbid_ca_less_excess_roots = false;
+        let u_false = build_evo_unary_matrix(
+            &systems,
+            &seq,
+            &priors,
+            &offsets,
+            &cfg_false,
+            0.0,
+            &[],
+            None,
+            false,
+        );
+        assert!(
+            u_false.get(1, 1) > FORBID * 0.5,
+            "CA-less excess root must NOT be FORBID when forbid_ca_less_excess_roots=false, got {}",
+            u_false.get(1, 1)
+        );
+    }
 }

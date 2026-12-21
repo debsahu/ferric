@@ -664,6 +664,9 @@ fn compute_peak_flag_layout_key(
         mix(&mut h, &pk.height.to_bits().to_le_bytes());
         mix(&mut h, &[u8::from(pk.is_solvent_or_impurity)]);
     }
+    for sig in &state.fitted_signals {
+        mix(&mut h, &sig.center_ppm.to_bits().to_le_bytes());
+    }
     PeakFlagLayoutKey {
         plot_min_x_bits: plot_rect.min.x.to_bits(),
         plot_min_y_bits: plot_rect.min.y.to_bits(),
@@ -7376,7 +7379,10 @@ impl Stack1dState {
         };
 
         let mut cfg = WholeMolFitConfig {
-            partition: WholeMolPartitionConfig::default(),
+            partition: WholeMolPartitionConfig {
+                keep_connected_components_up_to: 6,
+                ..WholeMolPartitionConfig::default()
+            },
             continuation: ContinuationSchedule::default(),
             nuisance_mask: NuisanceMaskConfig {
                 solvent: solv_opt,
@@ -7386,6 +7392,7 @@ impl Stack1dState {
                 ..NuisanceMaskConfig::default()
             },
             apply_nuisance_mask: true,
+            fit_per_cluster_fwhm: true,
             ..WholeMolFitConfig::default()
         };
         cfg.fit.fit_fwhm = true;
@@ -7409,24 +7416,7 @@ impl Stack1dState {
             simulate_partitioned_transitions(&report.partition, &cfg.partition, 1e-6)
                 .unwrap_or_default();
 
-        // Store full-trace fitted & residual overlays aligned with the active trace order.
-        if orig_descending {
-            let mut p = ppm_asc.clone();
-            let mut f = report.fitted_trace.clone();
-            let mut r = report.residual_trace.clone();
-            p.reverse();
-            f.reverse();
-            r.reverse();
-            self.fitted_trace_ppm = p;
-            self.fitted_trace_intensities = f;
-            self.residual_trace_intensities = r;
-        } else {
-            self.fitted_trace_ppm = ppm_asc.clone();
-            self.fitted_trace_intensities = report.fitted_trace.clone();
-            self.residual_trace_intensities = report.residual_trace.clone();
-        }
-        self.global_fit_rms_residual = Some(report.masked_rms_residual);
-        self.global_fit_r_squared = Some(report.global_masked_r_squared);
+        self.push_undo_snapshot("Whole-Mol QM fit");
         self.show_fitted_trace = true;
         self.show_residual_trace = true;
 
@@ -7468,8 +7458,8 @@ impl Stack1dState {
         let conv_note = format!(
             "Whole-molecule partitioned QM fit ({n_spins} spins, {n_clusters} clusters; per-signal sign Δχ² not tested)"
         );
-        let fallback_sigma = report.nuisance_mask.noise_sigma;
         let mut updated_count = 0usize;
+        let mut kept_better_count = 0usize;
 
         for sig_idx in 0..self.fitted_signals.len() {
             let sig_snap = self.fitted_signals[sig_idx].clone();
@@ -7532,17 +7522,16 @@ impl Stack1dState {
                     .collect();
             grouped_entries.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
 
-            // Build compact local `QmSpinSystem` snapshot for dossier/UI inspection.
+            // Build compact local `QmSpinSystem` snapshot for dossier/UI inspection & Stage B polish.
             let mut local_spins = Vec::new();
             let mut global_to_local: std::collections::BTreeMap<usize, usize> =
                 std::collections::BTreeMap::new();
-            for (sub, &gi) in t_spins.iter().enumerate() {
+            for &gi in t_spins {
                 let sp = &report.fitted_system.spins[gi];
                 let mut lsp = QmSpin::new(sp.label.clone(), sp.shift_ppm);
                 if t_spins.len() > 1 {
                     lsp = lsp.with_shift_group(0);
                 }
-                let _ = sub;
                 global_to_local.insert(gi, local_spins.len());
                 local_spins.push(lsp);
             }
@@ -7598,6 +7587,14 @@ impl Stack1dState {
                 .cluster_reports
                 .iter()
                 .find(|cr| cr.spin_indices.contains(&t_spins[0]));
+            let cluster_fwhm = cluster_rep
+                .map(|c| c.fwhm_hz)
+                .filter(|v| v.is_finite() && *v > 0.05)
+                .unwrap_or(report.lineshape.fwhm_hz);
+            let stage_a_scale = cluster_rep
+                .map(|c| c.peak_height_scale)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(report.lineshape.scale);
             let (loc_r2, loc_rms) = if win_w.iter().filter(|&&w| w > 0.0).count() >= 3 {
                 masked_stats(&win_obs, &win_fit, &win_w)
             } else if let Some(cr) = cluster_rep {
@@ -7622,11 +7619,16 @@ impl Stack1dState {
                 couplings: local_couplings,
                 field_mhz: obs_mhz,
             };
-            let local_fit = QmFitResult {
+            let stage_a_ls = QmLineshapeConfig {
+                fwhm_hz: cluster_fwhm,
+                scale: stage_a_scale,
+                ..report.lineshape
+            };
+            let stage_a_local_fit = QmFitResult {
                 fit_model: MultipletFitModel::Qm,
-                fitted_system: local_sys,
+                fitted_system: local_sys.clone(),
                 first_order_couplings: Vec::new(),
-                lineshape: report.lineshape,
+                lineshape: stage_a_ls,
                 transitions: local_tr.clone(),
                 fitted_trace: win_fit.clone(),
                 residual_trace: win_res.clone(),
@@ -7653,9 +7655,71 @@ impl Stack1dState {
                     fwhm_identifiable: false,
                 },
                 coupling_sign_status: vec![CouplingSignStatus::Undetermined; n_ls_coupl],
-                coupling_sign_delta_chi2: vec![0.0; n_ls_coupl],
+                coupling_sign_delta_chi2: Vec::new(),
                 sign_convention_note: conv_note.clone(),
             };
+
+            // Stage B: local QM polish & Δχ² sign-identifiability pass seeded from Stage A.
+            let stage_b_res = if win_ppm.len() >= 5 {
+                let b_ls = QmLineshapeConfig {
+                    fwhm_hz: cluster_fwhm,
+                    gaussian_fraction: report.lineshape.gaussian_fraction,
+                    scale: stage_a_scale,
+                    baseline_offset: 0.0,
+                    baseline_slope: 0.0,
+                };
+                let b_cfg = QmFitConfig {
+                    fit_couplings: local_sys.couplings.iter().any(|c| !c.fixed),
+                    fit_fwhm: true,
+                    fit_baseline: true,
+                    fit_gaussian_fraction: self.qm_custom_fit_gaussian,
+                    try_sign_flips: self.qm_custom_try_sign_flips,
+                    assess_sign_identifiability: true,
+                    max_iters: 40,
+                    ..QmFitConfig::default()
+                };
+                fit_qm_multiplet(&win_ppm, &win_obs, &local_sys, &b_ls, &b_cfg).ok()
+            } else {
+                None
+            };
+            let use_stage_b = stage_b_res.filter(|b| {
+                b.rms_residual.is_finite()
+                    && b.r_squared.is_finite()
+                    && (!loc_rms.is_finite() || b.rms_residual <= loc_rms * 1.15)
+            });
+
+            let cand_rms = use_stage_b
+                .as_ref()
+                .map(|b| b.rms_residual)
+                .unwrap_or(loc_rms);
+            if sig_snap.qm_refined
+                && sig_snap.last_qm_fit.is_some()
+                && sig_snap.rms_residual.is_finite()
+                && sig_snap.rms_residual > 0.0
+                && cand_rms > sig_snap.rms_residual * 1.05
+            {
+                kept_better_count += 1;
+                continue;
+            }
+
+            if let Some(b_res) = use_stage_b {
+                let b_labels: Vec<String> = grouped_entries.iter().map(|e| e.3.clone()).collect();
+                let b_counts: Vec<usize> = grouped_entries.iter().map(|e| e.2).collect();
+                let b_atoms: Vec<Vec<usize>> =
+                    grouped_entries.iter().map(|e| e.4.clone()).collect();
+                self.apply_fit_result_to_signal(sig_idx, &sig_snap, w_lo, w_hi, &win_ppm, &b_res);
+                if let Some(target_sig) = self.fitted_signals.get_mut(sig_idx) {
+                    if !b_labels.is_empty()
+                        && b_labels.len() == target_sig.signed_couplings_hz.len()
+                    {
+                        target_sig.coupling_labels = b_labels;
+                        target_sig.coupling_multiplicity_n = b_counts;
+                        target_sig.coupling_partner_atoms = b_atoms;
+                    }
+                }
+                updated_count += 1;
+                continue;
+            }
 
             let fitted_couplings: Vec<f64> = grouped_entries.iter().map(|e| e.1).collect();
             let coupling_mults: Vec<usize> = grouped_entries.iter().map(|e| e.2).collect();
@@ -7697,9 +7761,9 @@ impl Stack1dState {
                 target_sig.coupling_partner_atoms = coupling_atoms;
                 target_sig.shift_se_ppm = None;
                 target_sig.fit_model = MultipletFitModel::Qm;
-                target_sig.last_qm_fit = Some(local_fit);
+                target_sig.last_qm_fit = Some(stage_a_local_fit);
                 target_sig.sign_convention_note = conv_note.clone();
-                target_sig.fwhm_hz = report.lineshape.fwhm_hz;
+                target_sig.fwhm_hz = cluster_fwhm;
                 target_sig.rms_residual = loc_rms;
                 target_sig.r_squared = loc_r2;
                 target_sig.line_centers_ppm = line_centers_ppm;
@@ -7755,7 +7819,7 @@ impl Stack1dState {
                     obs.fit_summary = Some(MultipletFitSummary {
                         multiplicity: updated_mult_label,
                         couplings_hz: fitted_couplings,
-                        fwhm_hz: Some(report.lineshape.fwhm_hz),
+                        fwhm_hz: Some(cluster_fwhm),
                         rms_residual: Some(loc_rms),
                         r_squared: Some(loc_r2),
                         integral: Some(sig_snap.integral),
@@ -7765,13 +7829,25 @@ impl Stack1dState {
             updated_count += 1;
         }
 
-        self.refresh_residual_audit_from_global(Some(fallback_sigma));
+        let _ = orig_descending;
+        self.rebuild_global_fitted_and_residual_traces();
         self.rebuild_residual_windows();
         self.refresh_coupling_reciprocity_warnings();
 
+        let max_rms_over_sigma = self
+            .fitted_signals
+            .iter()
+            .filter_map(|s| s.rms_over_sigma)
+            .filter(|v| v.is_finite())
+            .fold(0.0_f64, f64::max);
+        let kept_suffix = if kept_better_count > 0 {
+            format!(", {kept_better_count} kept better")
+        } else {
+            String::new()
+        };
         let msg = format!(
-            "Whole-Mol QM ({n_spins} spins, {n_clusters} clusters): R² {:.4}, RMS {:.4e} ({updated_count} signals)",
-            report.global_masked_r_squared, report.masked_rms_residual
+            "Whole-Mol QM ({n_spins} spins, {n_clusters} clusters): R² {:.4}, max RMS/σ {:.2} ({updated_count} updated{kept_suffix})",
+            report.global_masked_r_squared, max_rms_over_sigma
         );
         self.status_message = msg.clone();
         self.export_toast = Some((msg, false, f64::INFINITY));
@@ -13850,16 +13926,24 @@ fn draw_small_molecule_zone2_inspector(
                                         .weak(),
                                 );
                             } else {
-                                let dchi2_vec = sig
-                                    .last_qm_fit
-                                    .as_ref()
-                                    .map(|f| {
-                                        f.grouped_couplings()
-                                            .into_iter()
-                                            .map(|g| g.delta_chi2)
-                                            .collect::<Vec<_>>()
-                                    })
-                                    .unwrap_or_default();
+                                let sign_tested = sig.last_qm_fit.as_ref().is_some_and(|f| {
+                                    !f.coupling_sign_delta_chi2.is_empty()
+                                        && !f.sign_convention_note.contains("not tested")
+                                        && !f.sign_convention_note.contains("disabled")
+                                });
+                                let dchi2_vec = if sign_tested {
+                                    sig.last_qm_fit
+                                        .as_ref()
+                                        .map(|f| {
+                                            f.grouped_couplings()
+                                                .into_iter()
+                                                .map(|g| g.delta_chi2)
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .unwrap_or_default()
+                                } else {
+                                    Vec::new()
+                                };
                                 let endpoints_vec = sig
                                     .last_qm_fit
                                     .as_ref()
@@ -14059,7 +14143,16 @@ fn draw_small_molecule_zone2_inspector(
                                                                 "Only the magnitude can be measured from this 1D spectrum."
                                                             }
                                                         };
-                                                        (Some(format!("[{sl}]")), s_tip.to_string())
+                                                        if !sign_tested {
+                                                            (
+                                                                Some(format!("[{sl}] Δχ²=n/t")),
+                                                                format!(
+                                                                    "{s_tip}\nΔχ²=n/t: sign-flip test was not run for this fit."
+                                                                ),
+                                                            )
+                                                        } else {
+                                                            (Some(format!("[{sl}]")), s_tip.to_string())
+                                                        }
                                                     }
                                                     (None, Some(dc2)) => (
                                                         Some(format!("Δχ²={}", fmt_dc2(dc2))),
@@ -15349,8 +15442,24 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
     }
 
     let max_int = state.reference_intensity_ceiling();
-    let y_base = plot_rect.top() + plot_rect.height() * state.baseline_y_frac;
-    let y_px_per_unit = ((plot_rect.height() as f64) * 0.70 * state.y_gain) / max_int;
+    let pred_mirror_active = state.show_predicted_overlay
+        && state.predicted_overlay_spectrum.is_some()
+        && state.predicted_overlay_mirror
+        && state.view_mode != Stack1dViewMode::Pseudo2dHeatmap;
+    let compute_y_layout = |baseline_y_frac: f32, y_gain: f64| -> (f32, f64) {
+        if pred_mirror_active {
+            (
+                plot_rect.top() + plot_rect.height() * 0.56,
+                ((plot_rect.height() as f64) * 0.46 * y_gain) / max_int,
+            )
+        } else {
+            (
+                plot_rect.top() + plot_rect.height() * baseline_y_frac,
+                ((plot_rect.height() as f64) * 0.70 * y_gain) / max_int,
+            )
+        }
+    };
+    let (y_base, y_px_per_unit) = compute_y_layout(state.baseline_y_frac, state.y_gain);
     let thr_show = state.show_threshold_bar || state.tool_mode == ToolMode1d::PeakPick;
     let thr_int = state.picker_min_snr * state.estimated_noise_sigma;
     let thr_y = (y_base - (thr_int * y_px_per_unit) as f32)
@@ -15547,6 +15656,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
     };
     let mut pre_obstacles = overlay_block_rects.clone();
     pre_obstacles.extend(multiplet_pill_rects.iter().map(|(_, r)| *r));
+    pre_obstacles.extend(state.last_spectrum_ink_rects.iter().copied());
     if let Some((_, _, _, cap_r)) =
         compute_lasso_caption_layout(ui.painter(), state, plot_rect, lo, hi)
     {
@@ -15593,8 +15703,19 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
     }
     let peak_flag_key =
         compute_peak_flag_layout_key(state, plot_rect, lo, hi, y_base, y_px_per_unit);
+    let hits_geom_match = state.last_peak_flag_key.is_some_and(|k| {
+        k.plot_min_x_bits == peak_flag_key.plot_min_x_bits
+            && k.plot_min_y_bits == peak_flag_key.plot_min_y_bits
+            && k.plot_max_x_bits == peak_flag_key.plot_max_x_bits
+            && k.plot_max_y_bits == peak_flag_key.plot_max_y_bits
+            && k.lo_bits == peak_flag_key.lo_bits
+            && k.hi_bits == peak_flag_key.hi_bits
+            && k.y_base_bits == peak_flag_key.y_base_bits
+            && k.y_px_per_unit_bits == peak_flag_key.y_px_per_unit_bits
+            && k.show_peak_labels == peak_flag_key.show_peak_labels
+    });
     let peak_flag_hits: Vec<(usize, egui::Rect, Option<egui::Rect>)> =
-        if state.last_peak_flag_key == Some(peak_flag_key) {
+        if !state.last_peak_flag_hits.is_empty() && hits_geom_match {
             state.last_peak_flag_hits.clone()
         } else {
             let pre_peak_layout = compute_1d_peak_flag_layout(
@@ -15607,7 +15728,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
             );
             pre_peak_layout
                 .iter()
-                .map(|&(p_idx, _, _sx, _apex_y, r, del_r)| (p_idx, r.expand(4.0), del_r))
+                .map(|&(p_idx, _, _sx, _apex_y, r, del_r)| (p_idx, r.expand(6.0), del_r))
                 .collect()
         };
 
@@ -15857,6 +15978,9 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                         } else if !pan_drag_wanted
                             && state.tool_mode == ToolMode1d::Zoom
                             && !sec_down
+                            && !multiplet_pill_rects
+                                .iter()
+                                .any(|(_, r)| r.contains(drag_origin))
                         {
                             state.active_zoom_drag_start_ppm = Some(screen_x_to_ppm(pos.x, lo, hi));
                             state.active_zoom_drag_start_pos = Some(pos);
@@ -16038,20 +16162,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
     }
 
     let ref_idx = state.safe_ref_trace_idx();
-    let pred_mirror_active = state.show_predicted_overlay
-        && state.predicted_overlay_spectrum.is_some()
-        && state.predicted_overlay_mirror
-        && state.view_mode != Stack1dViewMode::Pseudo2dHeatmap;
-    let y_base = if pred_mirror_active {
-        plot_rect.top() + plot_rect.height() * 0.56
-    } else {
-        plot_rect.top() + plot_rect.height() * state.baseline_y_frac
-    };
-    let y_px_per_unit = if pred_mirror_active {
-        ((plot_rect.height() as f64) * 0.46 * state.y_gain) / max_int
-    } else {
-        ((plot_rect.height() as f64) * 0.70 * state.y_gain) / max_int
-    };
+    let (y_base, y_px_per_unit) = compute_y_layout(state.baseline_y_frac, state.y_gain);
 
     // U10r: Precompute exact integral S-curve obstacle rects & Lasso caption rect BEFORE peak placement
     let mut precomputed_mult_integrals: Vec<(usize, Vec<egui::Pos2>)> = Vec::new();
@@ -16609,7 +16720,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         state.last_label_rects.push(*rect);
         state
             .last_peak_flag_hits
-            .push((*p_idx, rect.expand(4.0), *del_r));
+            .push((*p_idx, rect.expand(6.0), *del_r));
     }
     state.last_peak_flag_key = Some(compute_peak_flag_layout_key(
         state,

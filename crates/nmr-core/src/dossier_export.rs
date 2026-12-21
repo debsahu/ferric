@@ -3426,6 +3426,9 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
         }
 
         let grouped_c = fit.grouped_couplings();
+        let sign_tested = !fit.coupling_sign_delta_chi2.is_empty()
+            && !fit.sign_convention_note.contains("not tested")
+            && !fit.sign_convention_note.contains("disabled");
         let rec_row = reconciled.get(m_idx);
         let mut any_reconciled = false;
         let mut couplings_html: Vec<String> = grouped_c
@@ -3446,6 +3449,11 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
                         escape_html(&gc.label),
                     )
                 } else {
+                    let dc2_str = if sign_tested {
+                        format!("{:.2}", gc.delta_chi2)
+                    } else {
+                        "n/t".to_string()
+                    };
                     let rec_opt = rec_row.and_then(|r| r.get(k)).and_then(|x| x.as_ref());
                     let (eff_status, eff_j, badge_text, tip) = if let Some(rec) = rec_opt {
                         any_reconciled = true;
@@ -3458,24 +3466,28 @@ fn render_html_multiplets_panel(html: &mut String, ctx: &ResolvedDossierContext)
                                 rec.source_label,
                                 rec.source_delta_chi2
                             ),
-                            format!(
-                                "Sign reconciled from reciprocal fit of {} (Δχ²={:.2}); local fit Δχ²={:.2} was below threshold",
-                                rec.source_label, rec.source_delta_chi2, gc.delta_chi2
-                            ),
+                            if sign_tested {
+                                format!(
+                                    "Sign reconciled from reciprocal fit of {} (Δχ²={:.2}); local fit Δχ²={dc2_str} was below threshold",
+                                    rec.source_label, rec.source_delta_chi2
+                                )
+                            } else {
+                                format!(
+                                    "Sign reconciled from reciprocal fit of {} (Δχ²={:.2}); local sign-flip test was not run (Δχ²=n/t)",
+                                    rec.source_label, rec.source_delta_chi2
+                                )
+                            },
                         )
                     } else {
                         let tip = match gc.sign_status {
                             CouplingSignStatus::GaugeRelative => format!(
-                                "Sign measured relative to convention (global J -> -J is invariant in 1D); delta_chi2={:.2}",
-                                gc.delta_chi2
+                                "Sign measured relative to convention (global J -> -J is invariant in 1D); delta_chi2={dc2_str}"
                             ),
                             CouplingSignStatus::Undetermined => format!(
-                                "Only magnitude |J| is measurable from this 1D spectrum (delta_chi2={:.2})",
-                                gc.delta_chi2
+                                "Only magnitude |J| is measurable from this 1D spectrum (delta_chi2={dc2_str})"
                             ),
                             CouplingSignStatus::Determined => format!(
-                                "Sign determined (delta_chi2={:.2})",
-                                gc.delta_chi2
+                                "Sign determined (delta_chi2={dc2_str})"
                             ),
                         };
                         (

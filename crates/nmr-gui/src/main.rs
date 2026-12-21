@@ -2216,12 +2216,43 @@ fn build_strided_visible_slice(layer: &OverlayLayerSpec, view_ppm: [f32; 4]) -> 
     }
 
     let mut data = Vec::with_capacity(out_nx * out_ny);
-    for oy in 0..out_ny {
-        let sy = start_y + oy * stride_y;
-        let row_off = sy * nx;
-        for ox in 0..out_nx {
-            let sx = start_x + ox * stride_x;
-            data.push(layer.spec_data[row_off + sx]);
+    if stride_x == 1 && stride_y == 1 {
+        for oy in 0..out_ny {
+            let sy = start_y + oy;
+            let row_off = sy * nx;
+            for ox in 0..out_nx {
+                let sx = start_x + ox;
+                data.push(layer.spec_data[row_off + sx]);
+            }
+        }
+    } else {
+        let half_x = stride_x / 2;
+        let rem_x = (stride_x - 1) / 2;
+        let half_y = stride_y / 2;
+        let rem_y = (stride_y - 1) / 2;
+        for oy in 0..out_ny {
+            let sy = start_y + oy * stride_y;
+            let y_lo = sy.saturating_sub(half_y);
+            let y_hi = (sy + rem_y).min(ny - 1);
+            for ox in 0..out_nx {
+                let sx = start_x + ox * stride_x;
+                let x_lo = sx.saturating_sub(half_x);
+                let x_hi = (sx + rem_x).min(nx - 1);
+                let mut best = layer.spec_data[sy * nx + sx];
+                let mut best_abs = if best.is_finite() { best.abs() } else { -1.0 };
+                for y in y_lo..=y_hi {
+                    let row_off = y * nx;
+                    for x in x_lo..=x_hi {
+                        let v = layer.spec_data[row_off + x];
+                        let av = if v.is_finite() { v.abs() } else { -1.0 };
+                        if av > best_abs || (av == best_abs && v > best) {
+                            best = v;
+                            best_abs = av;
+                        }
+                    }
+                }
+                data.push(best);
+            }
         }
     }
 
@@ -32656,5 +32687,51 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             .state_mut()
             .set_workbench_mode(WorkbenchMode::Metabolomics);
         harness.run();
+    }
+
+    #[test]
+    fn test_cpu_contour_extrema_pooling_preserves_narrow_offstride_peaks() {
+        use super::*;
+
+        let n = 1024usize;
+        let mut data = vec![0.0_f32; n * n];
+        // Off-stride 1-pixel positive & negative spikes for stride = 4
+        let pos_val = 250.0_f32;
+        let neg_val = -220.0_f32;
+        data[503 * n + 501] = pos_val;
+        data[705 * n + 703] = neg_val;
+        let spec = Spectrum2D {
+            name: "spike_1024".to_string(),
+            axis_x: nmr_core::spectrum::AxisPpm::from_bounds("1H", n, 10.0, 0.0, 600.0),
+            axis_y: nmr_core::spectrum::AxisPpm::from_bounds("15N", n, 130.0, 100.0, 60.0),
+            data: data.clone(),
+        };
+        let mut layer = OverlayLayerSpec::from_spectrum_2d(9101, 0, &spec, Arc::new(data), 10.0, 4);
+        layer.show_negative = true;
+        layer.visible = true;
+        let view = [0.0_f32, 10.0, 100.0, 130.0];
+        let slice = build_strided_visible_slice(&layer, view).expect("1024x1024 pooled slice");
+        assert!(slice.nx() - 1 <= MAX_CPU_CONTOUR_CELLS);
+        assert!(slice.ny() - 1 <= MAX_CPU_CONTOUR_CELLS);
+        let s_max = slice.data.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let s_min = slice.data.iter().copied().fold(f32::INFINITY, f32::min);
+        assert_eq!(
+            s_max, pos_val,
+            "signed extrema pooling must preserve 1-pixel positive peak magnitude"
+        );
+        assert_eq!(
+            s_min, neg_val,
+            "signed extrema pooling must preserve 1-pixel negative peak magnitude"
+        );
+        let mut cache = CpuContourCache::default();
+        let entry = cache.get_or_extract(view, &layer);
+        assert!(
+            !entry.pos_tiers.is_empty(),
+            "positive contour polylines must be generated from pooled 1-pixel spike"
+        );
+        assert!(
+            !entry.neg_tiers.is_empty(),
+            "negative contour polylines must be generated from pooled 1-pixel spike"
+        );
     }
 }

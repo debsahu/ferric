@@ -2237,3 +2237,184 @@ fn test_overlapping_cdcl3_fitted_jointly_preserving_analyte_at_726_ppm() {
     assert!((wrep.fitted_system.spins[0].shift_ppm - 7.260).abs() < 0.001);
     assert!((wrep.fitted_system.couplings[0].j_hz - 7.80).abs() < 0.05);
 }
+
+#[test]
+fn test_12spin_multi_fwhm_exact_small_components_and_per_cluster_linewidth() {
+    let field = 600.13_f64;
+    let grid = make_grid(-0.40, 9.20, 32_768);
+    let add_area_lor = |trace: &mut [f64], center_ppm: f64, fwhm_hz: f64, area: f64| {
+        let gamma_ppm = (0.5 * fwhm_hz / field).max(1e-6);
+        let g2 = gamma_ppm * gamma_ppm;
+        let inv_pi = 1.0 / std::f64::consts::PI;
+        for (dst, &ppm) in trace.iter_mut().zip(grid.iter()) {
+            let dp = ppm - center_ppm;
+            *dst += area * inv_pi * gamma_ppm / (dp * dp + g2);
+        }
+    };
+    let add_sys = |trace: &mut [f64], sys: &QmSpinSystem, fwhm_hz: f64| {
+        let trs = simulate_qm_transitions(sys, 1e-6).expect("sim");
+        for t in trs {
+            add_area_lor(trace, t.shift_ppm, fwhm_hz, t.intensity);
+        }
+    };
+
+    let arom_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H-6", 7.980),
+            QmSpin::new("H-4", 7.540),
+            QmSpin::new("H-5", 7.100),
+            QmSpin::new("H-3", 6.940),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 2, 7.90),
+            QmCoupling::new(2, 1, 7.50),
+            QmCoupling::new(1, 3, 8.20),
+            QmCoupling::new(0, 1, 1.70),
+            QmCoupling::new(2, 3, 1.10),
+        ],
+        field_mhz: field,
+    };
+    let mut ethyl_c = Vec::new();
+    for a in 0..2 {
+        for b in 2..5 {
+            ethyl_c.push(QmCoupling::new(a, b, 7.10));
+        }
+    }
+    let ethyl_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H-10a", 4.340),
+            QmSpin::new("H-10b", 4.340),
+            QmSpin::new("H-11a", 1.370),
+            QmSpin::new("H-11b", 1.370),
+            QmSpin::new("H-11c", 1.370),
+        ],
+        couplings: ethyl_c,
+        field_mhz: field,
+    };
+    let acetyl_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H-15a", 2.350),
+            QmSpin::new("H-15b", 2.350),
+            QmSpin::new("H-15c", 2.350),
+        ],
+        couplings: Vec::new(),
+        field_mhz: field,
+    };
+
+    let mut obs = vec![0.0_f64; grid.len()];
+    add_sys(&mut obs, &arom_sys, 1.15);
+    add_sys(&mut obs, &ethyl_sys, 1.10);
+    add_sys(&mut obs, &acetyl_sys, 1.05);
+    add_area_lor(&mut obs, 7.260, 1.05, 0.14);
+    add_area_lor(&mut obs, 0.000, 1.00, 0.18);
+
+    // Zero-mean uniform thermal noise matching the showcase demo (`sigma ~ 0.0065`).
+    let mut seed_state = 0x5EED_1D01_u64;
+    for r in &mut obs {
+        seed_state = seed_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((seed_state >> 32) as f64 / (u32::MAX as f64)) - 0.5;
+        *r += u * 0.0225;
+    }
+
+    let mut init_couplings = vec![
+        QmCoupling::new(0, 2, 7.80),
+        QmCoupling::new(2, 1, 7.60),
+        QmCoupling::new(1, 3, 8.10),
+        QmCoupling::new(0, 1, 1.60),
+        QmCoupling::new(2, 3, 1.20),
+    ];
+    for a in 4..6 {
+        for b in 6..9 {
+            init_couplings.push(QmCoupling::new(a, b, 7.00).with_group(99));
+        }
+    }
+    let init_sys = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H-6", 7.982),
+            QmSpin::new("H-4", 7.538),
+            QmSpin::new("H-5", 7.102),
+            QmSpin::new("H-3", 6.938),
+            QmSpin::new("H-10a", 4.342).with_shift_group(10),
+            QmSpin::new("H-10b", 4.342).with_shift_group(10),
+            QmSpin::new("H-11a", 1.368).with_shift_group(11),
+            QmSpin::new("H-11b", 1.368).with_shift_group(11),
+            QmSpin::new("H-11c", 1.368).with_shift_group(11),
+            QmSpin::new("H-15a", 2.352).with_shift_group(15),
+            QmSpin::new("H-15b", 2.352).with_shift_group(15),
+            QmSpin::new("H-15c", 2.352).with_shift_group(15),
+        ],
+        couplings: init_couplings,
+        field_mhz: field,
+    };
+
+    let mut cfg = WholeMolFitConfig {
+        partition: WholeMolPartitionConfig {
+            keep_connected_components_up_to: 6,
+            ..WholeMolPartitionConfig::default()
+        },
+        nuisance_mask: NuisanceMaskConfig {
+            solvent: Some("CDCl3".to_string()),
+            mask_known_solvents: true,
+            fit_overlapping_known_solvents: true,
+            mask_unmodeled_singlets: false,
+            ..NuisanceMaskConfig::default()
+        },
+        apply_nuisance_mask: true,
+        fit_per_cluster_fwhm: true,
+        ..WholeMolFitConfig::default()
+    };
+    cfg.fit.fit_fwhm = true;
+    cfg.fit.fit_baseline = true;
+    let init_ls = QmLineshapeConfig {
+        fwhm_hz: 1.07,
+        gaussian_fraction: 0.0,
+        scale: 1.0,
+        baseline_offset: 0.0,
+        baseline_slope: 0.0,
+    };
+    let rep = fit_whole_molecule_1d(&grid, &obs, &init_sys, &init_ls, None, None, &cfg)
+        .expect("12-spin multi-FWHM fit");
+    assert_eq!(
+        rep.partition.clusters.len(),
+        3,
+        "expected exact 3 connected components (arom 4, ethyl 5, acetyl 3)"
+    );
+    let expected_j = [
+        (0, 2, 7.90),
+        (1, 2, 7.50),
+        (1, 3, 8.20),
+        (0, 1, 1.70),
+        (2, 3, 1.10),
+        (4, 6, 7.10),
+    ];
+    for (si, sj, j_true) in expected_j {
+        let j_fit = rep
+            .fitted_system
+            .couplings
+            .iter()
+            .find(|c| (c.spin_i == si && c.spin_j == sj) || (c.spin_i == sj && c.spin_j == si))
+            .expect("coupling present")
+            .j_hz;
+        assert!(
+            (j_fit - j_true).abs() <= 0.02,
+            "J({si},{sj}) = {j_fit:.4} Hz vs true {j_true:.4} Hz"
+        );
+    }
+    let expected_fwhm = [1.15, 1.10, 1.05];
+    for (cid, &f_true) in expected_fwhm.iter().enumerate() {
+        let f_fit = rep.cluster_fwhm_hz[cid];
+        assert!(
+            (f_fit - f_true).abs() <= 0.02,
+            "cluster {cid} FWHM = {f_fit:.4} Hz vs true {f_true:.4} Hz"
+        );
+    }
+    let rms_over_sigma = rep.masked_rms_residual / rep.nuisance_mask.noise_sigma.max(1e-12);
+    assert!(
+        rms_over_sigma <= 1.5,
+        "expected masked RMS/sigma <= 1.5, got {rms_over_sigma:.3} (rms={}, sigma={})",
+        rep.masked_rms_residual,
+        rep.nuisance_mask.noise_sigma
+    );
+}

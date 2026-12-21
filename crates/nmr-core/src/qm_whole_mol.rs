@@ -223,11 +223,40 @@ fn evaluate_unit_basis_on_grid(
     fwhm_hz: f64,
     gaussian_fraction: f64,
 ) -> Vec<f64> {
-    let gamma = (0.5 * fwhm_hz).max(1e-6);
+    evaluate_unit_basis_on_grid_mode(
+        ppm_grid,
+        transitions,
+        field_mhz,
+        fwhm_hz,
+        gaussian_fraction,
+        false,
+    )
+}
+
+fn evaluate_unit_basis_on_grid_mode(
+    ppm_grid: &[f64],
+    transitions: &[QmTransition],
+    field_mhz: f64,
+    fwhm_hz: f64,
+    gaussian_fraction: f64,
+    area_normalize: bool,
+) -> Vec<f64> {
+    let f_safe = fwhm_hz.max(1e-6);
+    let gamma = (0.5 * f_safe).max(1e-6);
     let inv_gamma_sq = 1.0 / (gamma * gamma);
-    let gauss_k = 4.0 * std::f64::consts::LN_2 / (fwhm_hz * fwhm_hz).max(1e-12);
+    let gauss_k = 4.0 * std::f64::consts::LN_2 / (f_safe * f_safe);
     let eta = gaussian_fraction.clamp(0.0, 1.0);
     let w_lor = 1.0 - eta;
+    let lor_norm = if area_normalize {
+        1.0 / (PI * gamma)
+    } else {
+        1.0
+    };
+    let gau_norm = if area_normalize {
+        (4.0 * std::f64::consts::LN_2 / PI).sqrt() / f_safe
+    } else {
+        1.0
+    };
 
     let mut out = vec![0.0_f64; ppm_grid.len()];
     for (dst, &ppm) in out.iter_mut().zip(ppm_grid.iter()) {
@@ -236,12 +265,62 @@ fn evaluate_unit_basis_on_grid(
             let df_hz = (ppm - tr.shift_ppm) * field_mhz;
             let df2 = df_hz * df_hz;
             let lor = if w_lor > 0.0 {
-                w_lor / (1.0 + df2 * inv_gamma_sq)
+                w_lor * lor_norm / (1.0 + df2 * inv_gamma_sq)
             } else {
                 0.0
             };
             let gau = if eta > 0.0 {
-                eta * (-gauss_k * df2).exp()
+                eta * gau_norm * (-gauss_k * df2).exp()
+            } else {
+                0.0
+            };
+            acc += tr.intensity * (lor + gau);
+        }
+        *dst = acc;
+    }
+    out
+}
+
+fn evaluate_unit_basis_subset_mode(
+    ppm_grid: &[f64],
+    indices: &[usize],
+    transitions: &[QmTransition],
+    field_mhz: f64,
+    fwhm_hz: f64,
+    gaussian_fraction: f64,
+    area_normalize: bool,
+) -> Vec<f64> {
+    let f_safe = fwhm_hz.max(1e-6);
+    let gamma = (0.5 * f_safe).max(1e-6);
+    let inv_gamma_sq = 1.0 / (gamma * gamma);
+    let gauss_k = 4.0 * std::f64::consts::LN_2 / (f_safe * f_safe);
+    let eta = gaussian_fraction.clamp(0.0, 1.0);
+    let w_lor = 1.0 - eta;
+    let lor_norm = if area_normalize {
+        1.0 / (PI * gamma)
+    } else {
+        1.0
+    };
+    let gau_norm = if area_normalize {
+        (4.0 * std::f64::consts::LN_2 / PI).sqrt() / f_safe
+    } else {
+        1.0
+    };
+
+    let mut out = vec![0.0_f64; indices.len()];
+    for (dst, &idx) in out.iter_mut().zip(indices.iter()) {
+        let ppm = ppm_grid[idx];
+        let mut acc = 0.0_f64;
+        for tr in transitions {
+            let df_hz = (ppm - tr.shift_ppm) * field_mhz;
+            let df2 = df_hz * df_hz;
+            let lor = if w_lor > 0.0 {
+                w_lor * lor_norm / (1.0 + df2 * inv_gamma_sq)
+            } else {
+                0.0
+            };
+            let gau = if eta > 0.0 {
+                eta * gau_norm * (-gauss_k * df2).exp()
             } else {
                 0.0
             };
@@ -260,34 +339,15 @@ fn evaluate_unit_basis_subset(
     fwhm_hz: f64,
     gaussian_fraction: f64,
 ) -> Vec<f64> {
-    let gamma = (0.5 * fwhm_hz).max(1e-6);
-    let inv_gamma_sq = 1.0 / (gamma * gamma);
-    let gauss_k = 4.0 * std::f64::consts::LN_2 / (fwhm_hz * fwhm_hz).max(1e-12);
-    let eta = gaussian_fraction.clamp(0.0, 1.0);
-    let w_lor = 1.0 - eta;
-
-    let mut out = vec![0.0_f64; indices.len()];
-    for (dst, &idx) in out.iter_mut().zip(indices.iter()) {
-        let ppm = ppm_grid[idx];
-        let mut acc = 0.0_f64;
-        for tr in transitions {
-            let df_hz = (ppm - tr.shift_ppm) * field_mhz;
-            let df2 = df_hz * df_hz;
-            let lor = if w_lor > 0.0 {
-                w_lor / (1.0 + df2 * inv_gamma_sq)
-            } else {
-                0.0
-            };
-            let gau = if eta > 0.0 {
-                eta * (-gauss_k * df2).exp()
-            } else {
-                0.0
-            };
-            acc += tr.intensity * (lor + gau);
-        }
-        *dst = acc;
-    }
-    out
+    evaluate_unit_basis_subset_mode(
+        ppm_grid,
+        indices,
+        transitions,
+        field_mhz,
+        fwhm_hz,
+        gaussian_fraction,
+        false,
+    )
 }
 
 fn coalesce_transitions(mut transitions: Vec<QmTransition>, field_mhz: f64) -> Vec<QmTransition> {
@@ -1901,6 +1961,7 @@ struct TiedLmCtx<'a, P: TransitionProvider> {
     extra_fwhm_hz: f64,
     kernel_gaussian_fraction: f64,
     scale_floor: f64,
+    area_normalize: bool,
     provider: &'a P,
 }
 
@@ -2004,13 +2065,14 @@ impl<'a, P: TransitionProvider> TiedLmCtx<'a, P> {
             None => self.provider.simulate(sys, 1e-6)?,
         };
         let (eff_fwhm, eff_gauss) = self.effective_lineshape(native_fwhm, native_gauss);
-        let basis_active = evaluate_unit_basis_subset(
+        let basis_active = evaluate_unit_basis_subset_mode(
             self.ppm_grid,
             self.active_indices,
             &transitions,
             sys.field_mhz,
             eff_fwhm,
             eff_gauss,
+            self.area_normalize,
         );
         let dynamic_solv: Vec<Vec<f64>>;
         let solv_cols: &[Vec<f64>] =
@@ -2594,6 +2656,7 @@ pub fn fit_qm_continuation(
             extra_fwhm_hz: extra_fwhm,
             kernel_gaussian_fraction: config.continuation.kernel_gaussian_fraction,
             scale_floor: 1e-9,
+            area_normalize: false,
             provider: &provider,
         };
 
@@ -2860,6 +2923,11 @@ pub struct WholeMolPartitionConfig {
     /// Merge uncoupled equivalent spins sharing identical shift (`|Δν| <= 0.05 Hz`) and identical
     /// external coupling vectors into a single cluster when `combined_size <= max_cluster_spins`.
     pub merge_equivalent_uncoupled_groups: bool,
+    /// Keep entire connected spin components exact (ignoring `strong_coupling_threshold`) whenever
+    /// their spin count is `<= keep_connected_components_up_to.min(max_cluster_spins)`.
+    /// Defaults to `0` (disabled) so legacy partitioning tests remain unchanged.
+    #[serde(default)]
+    pub keep_connected_components_up_to: usize,
 }
 
 impl Default for WholeMolPartitionConfig {
@@ -2870,6 +2938,7 @@ impl Default for WholeMolPartitionConfig {
             min_coupling_hz: 1e-6,
             max_exact_passive_configs: 256,
             merge_equivalent_uncoupled_groups: true,
+            keep_connected_components_up_to: 0,
         }
     }
 }
@@ -3182,6 +3251,62 @@ pub fn partition_spin_network(
     let n = system.spins.len();
 
     let mut dsu = PartitionDsu::new(n);
+    let keep_cap = config.keep_connected_components_up_to.min(max_cap);
+    if keep_cap > 0 {
+        let mut comp_dsu = PartitionDsu::new(n);
+        for c in &system.couplings {
+            let si = &system.spins[c.spin_i];
+            let sj = &system.spins[c.spin_j];
+            if !si.active || !sj.active || c.j_hz.abs() < config.min_coupling_hz {
+                continue;
+            }
+            comp_dsu.union(c.spin_i, c.spin_j);
+        }
+        if config.merge_equivalent_uncoupled_groups {
+            let mut adj_sig: Vec<Vec<(usize, i64)>> = vec![Vec::new(); n];
+            for c in &system.couplings {
+                if c.j_hz.abs() < config.min_coupling_hz {
+                    continue;
+                }
+                let qj = (c.j_hz * 1000.0).round() as i64;
+                adj_sig[c.spin_i].push((c.spin_j, qj));
+                adj_sig[c.spin_j].push((c.spin_i, qj));
+            }
+            for s in &mut adj_sig {
+                s.sort_unstable();
+            }
+            for i in 0..n {
+                if !system.spins[i].active {
+                    continue;
+                }
+                for j in (i + 1)..n {
+                    if !system.spins[j].active {
+                        continue;
+                    }
+                    let dnu_hz = ((system.spins[i].shift_ppm - system.spins[j].shift_ppm)
+                        * system.field_mhz)
+                        .abs();
+                    if dnu_hz <= 0.05 && adj_sig[i] == adj_sig[j] {
+                        comp_dsu.union(i, j);
+                    }
+                }
+            }
+        }
+        let mut comps: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for i in 0..n {
+            if system.spins[i].active {
+                comps.entry(comp_dsu.find(i)).or_default().push(i);
+            }
+        }
+        for members in comps.into_values() {
+            if members.len() > 1 && members.len() <= keep_cap {
+                let first = members[0];
+                for &m_idx in &members[1..] {
+                    dsu.union(first, m_idx);
+                }
+            }
+        }
+    }
     for c in &system.couplings {
         let si = &system.spins[c.spin_i];
         let sj = &system.spins[c.spin_j];
@@ -3580,6 +3705,12 @@ pub struct ClusterFitReport {
     pub local_rms_residual: f64,
     pub active_bins: usize,
     pub iterations: usize,
+    /// Fitted native FWHM (Hz) for this cluster (equals global FWHM when `fit_per_cluster_fwhm=false`).
+    #[serde(default)]
+    pub fwhm_hz: f64,
+    /// Equivalent peak-height-normalized scale factor for `evaluate_qm_spectrum` on this cluster.
+    #[serde(default)]
+    pub peak_height_scale: f64,
 }
 
 /// Configuration for whole-molecule 1D QM fitting (`fit_whole_molecule_1d`).
@@ -3597,6 +3728,10 @@ pub struct WholeMolFitConfig {
     /// Maximum per-spin drift allowed from `initial.shift_ppm` (prevents disconnected clusters from
     /// colliding onto unrelated peaks when `fit.shift_bounds_ppm` is `None`).
     pub max_shift_drift_ppm: Option<f64>,
+    /// Fit an independent native FWHM (Hz) per cluster while area-normalizing lineshapes so one
+    /// global VarPro scale preserves proton stoichiometry across clusters.
+    #[serde(default)]
+    pub fit_per_cluster_fwhm: bool,
 }
 
 impl Default for WholeMolFitConfig {
@@ -3615,6 +3750,7 @@ impl Default for WholeMolFitConfig {
             gauss_seidel_sweeps: 2,
             cluster_window_pad_ppm: 0.25,
             max_shift_drift_ppm: Some(0.35),
+            fit_per_cluster_fwhm: false,
         }
     }
 }
@@ -3627,6 +3763,9 @@ pub struct WholeMolFitReport {
     /// Analytical weak-coupling second-order approximation error bounds across cut inter-cluster edges.
     pub partition_error_bound: PartitionErrorBound,
     pub lineshape: QmLineshapeConfig,
+    /// Fitted native FWHM (Hz) per cluster in `partition.clusters` order.
+    #[serde(default)]
+    pub cluster_fwhm_hz: Vec<f64>,
     pub fitted_trace: Vec<f64>,
     pub residual_trace: Vec<f64>,
     pub nuisance_mask: NuisanceMaskResult,
@@ -3823,8 +3962,22 @@ pub fn fit_whole_molecule_1d(
         ));
     }
 
+    let area_norm = config.fit_per_cluster_fwhm;
     let mut cur_fwhm = initial_lineshape.fwhm_hz.clamp(0.05, 50.0);
+    let mut cluster_fwhm = vec![cur_fwhm; n_clusters];
     let mut cur_gauss = initial_lineshape.gaussian_fraction.clamp(0.0, 1.0);
+    let eff_ls_for = |nat_fwhm: f64, nat_gauss: f64, extra: f64, k_gauss: f64| -> (f64, f64) {
+        if extra <= 1e-9 {
+            (nat_fwhm, nat_gauss)
+        } else {
+            let ef = nat_fwhm + extra;
+            let w_nat = nat_fwhm / ef.max(1e-9);
+            (
+                ef,
+                (w_nat * nat_gauss + (1.0 - w_nat) * k_gauss).clamp(0.0, 1.0),
+            )
+        }
+    };
     let mut cur_solv = if config.apply_nuisance_mask {
         collect_overlapping_solvent_terms(
             ppm_grid,
@@ -3885,20 +4038,11 @@ pub fn fit_whole_molecule_1d(
             config.continuation.kernel_gaussian_fraction,
         );
 
-        let eff_fwhm = cur_fwhm + extra_fwhm;
-        let eff_gauss = if is_native {
-            cur_gauss
-        } else {
-            let w_nat = cur_fwhm / eff_fwhm.max(1e-9);
-            (w_nat * cur_gauss + (1.0 - w_nat) * config.continuation.kernel_gaussian_fraction)
-                .clamp(0.0, 1.0)
-        };
-
         // Estimate physical area-conserving scale floor from masked target energy so Stage 1 VarPro
         // never collapses to zero when multiple clusters start far from their true peaks.
         let mut basis_clusters: Vec<Vec<f64>> = Vec::with_capacity(n_clusters);
         let mut b_total = vec![0.0_f64; m];
-        for cid in 0..n_clusters {
+        for (cid, &c_fwhm) in cluster_fwhm.iter().enumerate().take(n_clusters) {
             let tr = simulate_cluster_transitions_with_system(
                 &cur_sys,
                 &partition,
@@ -3906,8 +4050,20 @@ pub fn fit_whole_molecule_1d(
                 &config.partition,
                 1e-6,
             )?;
-            let bc =
-                evaluate_unit_basis_on_grid(ppm_grid, &tr, cur_sys.field_mhz, eff_fwhm, eff_gauss);
+            let (ef_c, eg_c) = eff_ls_for(
+                c_fwhm,
+                cur_gauss,
+                extra_fwhm,
+                config.continuation.kernel_gaussian_fraction,
+            );
+            let bc = evaluate_unit_basis_on_grid_mode(
+                ppm_grid,
+                &tr,
+                cur_sys.field_mhz,
+                ef_c,
+                eg_c,
+                area_norm,
+            );
             for (dst, &src) in b_total.iter_mut().zip(bc.iter()) {
                 *dst += src;
             }
@@ -3989,7 +4145,7 @@ pub fn fit_whole_molecule_1d(
                 let (w_lo, w_hi) = compute_cluster_window(
                     &cur_sys,
                     cluster,
-                    eff_fwhm,
+                    cluster_fwhm[cid] + extra_fwhm,
                     config.cluster_window_pad_ppm,
                 );
                 let mut active_mask = vec![false; m];
@@ -4062,6 +4218,9 @@ pub fn fit_whole_molecule_1d(
                 for &oid in &coupl_orbit_ids {
                     params.push(TiedParam::CouplingOrbit(oid));
                 }
+                if config.fit_per_cluster_fwhm && config.fit.fit_fwhm && extra_fwhm < 4.0 {
+                    params.push(TiedParam::Fwhm);
+                }
 
                 if params.is_empty() {
                     continue;
@@ -4096,13 +4255,14 @@ pub fn fit_whole_molecule_1d(
                     extra_fwhm_hz: extra_fwhm,
                     kernel_gaussian_fraction: config.continuation.kernel_gaussian_fraction,
                     scale_floor,
+                    area_normalize: area_norm,
                     provider: &provider,
                 };
 
                 let mut run = run_tied_lm(
                     &ctx,
                     &cur_sys,
-                    cur_fwhm,
+                    cluster_fwhm[cid],
                     cur_gauss,
                     &cur_solv,
                     max_it,
@@ -4114,14 +4274,15 @@ pub fn fit_whole_molecule_1d(
                 // while leaving a large positive unexplained residual peak inside its window,
                 // relocate the most redundant orbit onto the unexplained peak and refit.
                 if stage_idx <= 1 && shift_orbit_ids.len() >= 2 && shift_orbit_ids.len() <= 5 {
-                    let (ef_chk, eg_chk) = ctx.effective_lineshape(cur_fwhm, cur_gauss);
-                    let bc_chk = evaluate_unit_basis_subset(
+                    let (ef_chk, eg_chk) = ctx.effective_lineshape(cluster_fwhm[cid], cur_gauss);
+                    let bc_chk = evaluate_unit_basis_subset_mode(
                         ppm_grid,
                         &active_indices,
                         &run.best.transitions,
                         cur_sys.field_mhz,
                         ef_chk,
                         eg_chk,
+                        area_norm,
                     );
                     let mut loc_obs = Vec::with_capacity(active_indices.len());
                     let mut loc_pred = Vec::with_capacity(active_indices.len());
@@ -4179,7 +4340,7 @@ pub fn fit_whole_molecule_1d(
                                 if let Ok(reloc_run) = run_tied_lm(
                                     &ctx,
                                     &cand_sys,
-                                    cur_fwhm,
+                                    cluster_fwhm[cid],
                                     cur_gauss,
                                     &cur_solv,
                                     max_it,
@@ -4200,17 +4361,21 @@ pub fn fit_whole_molecule_1d(
                 }
 
                 cur_sys = run.best.system;
+                if config.fit_per_cluster_fwhm && config.fit.fit_fwhm && extra_fwhm < 4.0 {
+                    cluster_fwhm[cid] = run.best.native_fwhm_hz;
+                }
                 total_iters += run.iterations;
                 last_converged = run.converged;
 
                 // Refresh this cluster's basis in `b_total` AND any peer clusters sharing modified orbits.
-                let (new_ef, new_eg) = ctx.effective_lineshape(cur_fwhm, cur_gauss);
-                let new_bc = evaluate_unit_basis_on_grid(
+                let (new_ef, new_eg) = ctx.effective_lineshape(cluster_fwhm[cid], cur_gauss);
+                let new_bc = evaluate_unit_basis_on_grid_mode(
                     ppm_grid,
                     &run.best.transitions,
                     cur_sys.field_mhz,
                     new_ef,
                     new_eg,
+                    area_norm,
                 );
                 for i in 0..m {
                     b_total[i] = b_total[i] - basis_clusters[cid][i] + new_bc[i];
@@ -4240,12 +4405,15 @@ pub fn fit_whole_molecule_1d(
                             &config.partition,
                             1e-6,
                         )?;
-                        let obc = evaluate_unit_basis_on_grid(
+                        let (oef, oeg) =
+                            ctx.effective_lineshape(cluster_fwhm[other_cid], cur_gauss);
+                        let obc = evaluate_unit_basis_on_grid_mode(
                             ppm_grid,
                             &otr,
                             cur_sys.field_mhz,
-                            new_ef,
-                            new_eg,
+                            oef,
+                            oeg,
+                            area_norm,
                         );
                         for i in 0..m {
                             b_total[i] = b_total[i] - other_basis[i] + obc[i];
@@ -4257,11 +4425,14 @@ pub fn fit_whole_molecule_1d(
 
             // Global lineshape & overlapping solvent refinement at <= 1.5 Hz stage & native linewidth
             // with cached analyte transitions (zero extra eigensolves).
-            if extra_fwhm < 4.0
-                && (config.fit.fit_fwhm
+            let run_global_ls = if config.fit_per_cluster_fwhm {
+                (is_native && config.fit.fit_gaussian_fraction) || !cur_solv.is_empty()
+            } else {
+                config.fit.fit_fwhm
                     || (is_native && config.fit.fit_gaussian_fraction)
-                    || !cur_solv.is_empty())
-            {
+                    || !cur_solv.is_empty()
+            };
+            if extra_fwhm < 4.0 && run_global_ls {
                 let mut all_tr = Vec::new();
                 for cid in 0..n_clusters {
                     all_tr.extend(simulate_cluster_transitions_with_system(
@@ -4276,7 +4447,7 @@ pub fn fit_whole_molecule_1d(
                 let all_idx: Vec<usize> = (0..m).collect();
                 let zeros = vec![0.0_f64; m];
                 let mut ls_params = Vec::new();
-                if config.fit.fit_fwhm {
+                if !config.fit_per_cluster_fwhm && config.fit.fit_fwhm {
                     ls_params.push(TiedParam::Fwhm);
                 }
                 if is_native && config.fit.fit_gaussian_fraction {
@@ -4320,6 +4491,7 @@ pub fn fit_whole_molecule_1d(
                         extra_fwhm_hz: extra_fwhm,
                         kernel_gaussian_fraction: config.continuation.kernel_gaussian_fraction,
                         scale_floor: if is_native { 1e-9 } else { scale_floor },
+                        area_normalize: area_norm,
                         provider: &cached_prov,
                     };
                     run_tied_lm(
@@ -4333,7 +4505,10 @@ pub fn fit_whole_molecule_1d(
                         config.fit.tol_step,
                     )?
                 };
-                cur_fwhm = ls_run.best.native_fwhm_hz;
+                if !config.fit_per_cluster_fwhm {
+                    cur_fwhm = ls_run.best.native_fwhm_hz;
+                    cluster_fwhm.fill(cur_fwhm);
+                }
                 cur_gauss = ls_run.best.gaussian_fraction;
                 cur_solv = ls_run.best.solv_terms;
                 solv_cols = evaluate_solvent_bases(
@@ -4344,17 +4519,7 @@ pub fn fit_whole_molecule_1d(
                     config.continuation.kernel_gaussian_fraction,
                 );
                 total_iters += ls_run.iterations;
-                // Refresh per-cluster bases at updated global lineshape.
-                let (new_ef, new_eg) = if extra_fwhm <= 1e-9 {
-                    (cur_fwhm, cur_gauss)
-                } else {
-                    let ef = cur_fwhm + extra_fwhm;
-                    let w_nat = cur_fwhm / ef.max(1e-9);
-                    let eg = (w_nat * cur_gauss
-                        + (1.0 - w_nat) * config.continuation.kernel_gaussian_fraction)
-                        .clamp(0.0, 1.0);
-                    (ef, eg)
-                };
+                // Refresh per-cluster bases at updated lineshape.
                 b_total.fill(0.0);
                 for (cid, bslot) in basis_clusters.iter_mut().enumerate() {
                     let tr = simulate_cluster_transitions_with_system(
@@ -4364,12 +4529,19 @@ pub fn fit_whole_molecule_1d(
                         &config.partition,
                         1e-6,
                     )?;
-                    let bc = evaluate_unit_basis_on_grid(
+                    let (new_ef, new_eg) = eff_ls_for(
+                        cluster_fwhm[cid],
+                        cur_gauss,
+                        extra_fwhm,
+                        config.continuation.kernel_gaussian_fraction,
+                    );
+                    let bc = evaluate_unit_basis_on_grid_mode(
                         ppm_grid,
                         &tr,
                         cur_sys.field_mhz,
                         new_ef,
                         new_eg,
+                        area_norm,
                     );
                     for (dst, &src) in b_total.iter_mut().zip(bc.iter()) {
                         *dst += src;
@@ -4381,15 +4553,7 @@ pub fn fit_whole_molecule_1d(
 
         // Recompute full stage R^2 after Gauss-Seidel sweeps.
         let mut stage_b = vec![0.0_f64; m];
-        let eff_f = cur_fwhm + extra_fwhm;
-        let eff_g = if is_native {
-            cur_gauss
-        } else {
-            let w_nat = cur_fwhm / eff_f.max(1e-9);
-            (w_nat * cur_gauss + (1.0 - w_nat) * config.continuation.kernel_gaussian_fraction)
-                .clamp(0.0, 1.0)
-        };
-        for cid in 0..n_clusters {
+        for (cid, &c_fwhm) in cluster_fwhm.iter().enumerate().take(n_clusters) {
             let tr = simulate_cluster_transitions_with_system(
                 &cur_sys,
                 &partition,
@@ -4397,7 +4561,20 @@ pub fn fit_whole_molecule_1d(
                 &config.partition,
                 1e-6,
             )?;
-            let bc = evaluate_unit_basis_on_grid(ppm_grid, &tr, cur_sys.field_mhz, eff_f, eff_g);
+            let (eff_f, eff_g) = eff_ls_for(
+                c_fwhm,
+                cur_gauss,
+                extra_fwhm,
+                config.continuation.kernel_gaussian_fraction,
+            );
+            let bc = evaluate_unit_basis_on_grid_mode(
+                ppm_grid,
+                &tr,
+                cur_sys.field_mhz,
+                eff_f,
+                eff_g,
+                area_norm,
+            );
             for (dst, &src) in stage_b.iter_mut().zip(bc.iter()) {
                 *dst += src;
             }
@@ -4438,7 +4615,7 @@ pub fn fit_whole_molecule_1d(
     let mut final_partition = partition;
     final_partition.system = cur_sys.clone();
     let mut total_basis = vec![0.0_f64; m];
-    for cid in 0..n_clusters {
+    for (cid, &c_fwhm) in cluster_fwhm.iter().enumerate().take(n_clusters) {
         let tr = simulate_cluster_transitions_with_system(
             &cur_sys,
             &final_partition,
@@ -4446,7 +4623,14 @@ pub fn fit_whole_molecule_1d(
             &config.partition,
             1e-6,
         )?;
-        let bc = evaluate_unit_basis_on_grid(ppm_grid, &tr, cur_sys.field_mhz, cur_fwhm, cur_gauss);
+        let bc = evaluate_unit_basis_on_grid_mode(
+            ppm_grid,
+            &tr,
+            cur_sys.field_mhz,
+            c_fwhm,
+            cur_gauss,
+            area_norm,
+        );
         for (dst, &src) in total_basis.iter_mut().zip(bc.iter()) {
             *dst += src;
         }
@@ -4475,8 +4659,24 @@ pub fn fit_whole_molecule_1d(
         1e-9,
     );
 
+    let final_fwhm = if config.fit_per_cluster_fwhm {
+        let mut num = 0.0_f64;
+        let mut den = 0usize;
+        for (cid, cluster) in final_partition.clusters.iter().enumerate() {
+            let w = cluster.spin_indices.len();
+            num += cluster_fwhm[cid] * (w as f64);
+            den += w;
+        }
+        if den > 0 {
+            num / (den as f64)
+        } else {
+            cur_fwhm
+        }
+    } else {
+        cur_fwhm
+    };
     let final_ls = QmLineshapeConfig {
-        fwhm_hz: cur_fwhm,
+        fwhm_hz: final_fwhm,
         gaussian_fraction: cur_gauss,
         scale: final_proj.scale,
         baseline_offset: final_proj.offset,
@@ -4517,8 +4717,12 @@ pub fn fit_whole_molecule_1d(
 
     let mut cluster_reports = Vec::with_capacity(n_clusters);
     for (cid, cluster) in final_partition.clusters.iter().enumerate() {
-        let win =
-            compute_cluster_window(&cur_sys, cluster, cur_fwhm, config.cluster_window_pad_ppm);
+        let win = compute_cluster_window(
+            &cur_sys,
+            cluster,
+            cluster_fwhm[cid],
+            config.cluster_window_pad_ppm,
+        );
         let mut w_obs = Vec::new();
         let mut w_fit = Vec::new();
         let mut w_mask = Vec::new();
@@ -4539,6 +4743,14 @@ pub fn fit_whole_molecule_1d(
             .iter()
             .map(|&si| cur_sys.spins[si].label.clone())
             .collect();
+        let peak_height_scale = if area_norm {
+            let f = cluster_fwhm[cid].max(1e-6);
+            final_proj.scale
+                * ((1.0 - cur_gauss) / (PI * 0.5 * f)
+                    + cur_gauss * (4.0 * std::f64::consts::LN_2 / PI).sqrt() / f)
+        } else {
+            final_proj.scale
+        };
         cluster_reports.push(ClusterFitReport {
             cluster_id: cid,
             spin_indices: cluster.spin_indices.clone(),
@@ -4549,6 +4761,8 @@ pub fn fit_whole_molecule_1d(
             local_rms_residual: loc_rms,
             active_bins,
             iterations: total_iters,
+            fwhm_hz: cluster_fwhm[cid],
+            peak_height_scale,
         });
     }
 
@@ -4559,6 +4773,7 @@ pub fn fit_whole_molecule_1d(
         partition: final_partition,
         partition_error_bound,
         lineshape: final_ls,
+        cluster_fwhm_hz: cluster_fwhm,
         fitted_trace,
         residual_trace,
         nuisance_mask,

@@ -2133,15 +2133,20 @@ fn test_whole_mol_qm_button_refines_12spin_demo_and_updates_overlays() {
         st.status_message.contains("Whole-Mol QM")
             && st.status_message.contains("12 spins")
             && st.status_message.contains("clusters")
-            && st.status_message.contains("R²"),
+            && st.status_message.contains("R²")
+            && st.status_message.contains("RMS/σ"),
         "unexpected Whole-Mol QM status_message: {:?}",
         st.status_message
     );
     assert!(
         st.export_toast.as_ref().is_some_and(|(m, is_err, _)| {
-            !*is_err && m.contains("Whole-Mol QM") && m.contains("clusters") && m.contains("R²")
+            !*is_err
+                && m.contains("Whole-Mol QM")
+                && m.contains("clusters")
+                && m.contains("R²")
+                && m.contains("RMS/σ")
         }),
-        "Whole-Mol QM must surface cluster count & R² in toast: {:?}",
+        "Whole-Mol QM must surface cluster count, R² & RMS/σ in toast: {:?}",
         st.export_toast
     );
     assert!(
@@ -2151,15 +2156,25 @@ fn test_whole_mol_qm_button_refines_12spin_demo_and_updates_overlays() {
         "fitted and residual traces must be populated and aligned"
     );
     assert!(
-        st.global_fit_r_squared.is_some_and(|r2| r2 >= 0.90),
-        "expected strong global masked R², got {:?}",
+        st.global_fit_r_squared.is_some_and(|r2| r2 >= 0.995),
+        "expected strong global R², got {:?}",
         st.global_fit_r_squared
     );
     assert!(
         st.global_fit_rms_residual.is_some_and(|r| r.is_finite()),
-        "expected finite global masked RMS, got {:?}",
+        "expected finite global RMS, got {:?}",
         st.global_fit_rms_residual
     );
+    let sig_near = |ppm: f64| {
+        st.fitted_signals
+            .iter()
+            .min_by(|a, b| {
+                (a.center_ppm - ppm)
+                    .abs()
+                    .total_cmp(&(b.center_ppm - ppm).abs())
+            })
+            .expect("signal near ppm")
+    };
     for sig in &st.fitted_signals {
         assert!(
             sig.qm_refined && sig.last_qm_fit.is_some(),
@@ -2167,36 +2182,111 @@ fn test_whole_mol_qm_button_refines_12spin_demo_and_updates_overlays() {
             sig.atom_label
         );
         assert!(
-            sig.r_squared.is_finite()
+            sig.r_squared >= 0.995
                 && sig.rms_residual.is_finite()
-                && sig.rms_over_sigma.is_some(),
-            "signal {} missing fit diagnostics: R2={} RMS={} sigma={:?}",
+                && sig.rms_over_sigma.is_some_and(|r| r <= 2.0),
+            "signal {} ({:.3} ppm) fit quality regression: R2={} RMS={} RMS/σ={:?}",
             sig.atom_label,
+            sig.center_ppm,
             sig.r_squared,
             sig.rms_residual,
             sig.rms_over_sigma
         );
+    }
+
+    let check_js = |ppm: f64, expected: &[f64], label: &str| {
+        let s = sig_near(ppm);
+        let mut got: Vec<f64> = s.signed_couplings_hz.iter().map(|j| j.abs()).collect();
+        got.sort_by(|a, b| b.total_cmp(a));
+        let mut exp = expected.to_vec();
+        exp.sort_by(|a, b| b.total_cmp(a));
+        assert_eq!(
+            got.len(),
+            exp.len(),
+            "{label} coupling count mismatch: got {got:?}, expected {exp:?}"
+        );
+        for (g, e) in got.iter().zip(exp.iter()) {
+            assert!(
+                (g - e).abs() <= 0.05,
+                "{label} |J| = {g:.3} Hz vs expected {e:.3} Hz (all={got:?})"
+            );
+        }
+    };
+    check_js(7.98, &[7.90, 1.70], "H-6");
+    check_js(7.54, &[8.20, 7.50, 1.70], "H-4");
+    check_js(7.10, &[7.90, 7.50, 1.10], "H-5");
+    check_js(6.94, &[8.20, 1.10], "H-3");
+    check_js(4.34, &[7.10], "H-10");
+    check_js(1.37, &[7.10], "H-11");
+
+    // Distinct per-signal linewidths recovered within 0.05 Hz of truth (1.15 / 1.10 / 1.05 Hz).
+    for ppm in [7.98, 7.54, 7.10, 6.94] {
+        let fw = sig_near(ppm).fwhm_hz;
         assert!(
-            (sig.r_squared >= 0.90),
-            "signal {} ({:.3} ppm) local R²={} too low",
-            sig.atom_label,
-            sig.center_ppm,
-            sig.r_squared
+            (fw - 1.15).abs() <= 0.05,
+            "aromatic {ppm:.2} FWHM={fw:.3} vs expected 1.15 Hz"
         );
     }
-    let h6 = st
+    for ppm in [4.34, 1.37] {
+        let fw = sig_near(ppm).fwhm_hz;
+        assert!(
+            (fw - 1.10).abs() <= 0.05,
+            "ethyl {ppm:.2} FWHM={fw:.3} vs expected 1.10 Hz"
+        );
+    }
+    let fw_ac = sig_near(2.35).fwhm_hz;
+    assert!(
+        (fw_ac - 1.05).abs() <= 0.05,
+        "acetyl 2.35 FWHM={fw_ac:.3} vs expected 1.05 Hz"
+    );
+
+    // Relative signs preserved on H-4, H-5, H-3 and reconciled on H-6 card.
+    for (ppm, name) in [(7.54, "H-4"), (7.10, "H-5"), (6.94, "H-3")] {
+        let s = sig_near(ppm);
+        assert!(
+            s.coupling_sign_status
+                .iter()
+                .all(|st| *st == nmr_core::qm_multiplet::CouplingSignStatus::GaugeRelative),
+            "{name} must preserve GaugeRelative ([rel]) sign status, got {:?}",
+            s.coupling_sign_status
+        );
+    }
+    let h6_idx = st
         .fitted_signals
         .iter()
-        .min_by(|a, b| {
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
             (a.center_ppm - 7.98)
                 .abs()
                 .total_cmp(&(b.center_ppm - 7.98).abs())
         })
-        .expect("H-6 signal");
+        .map(|(i, _)| i)
+        .expect("H-6 idx");
+    wb.state_mut().stack.selected_signal_idx = Some(h6_idx);
+    let ctx = wb.ctx.clone();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
+    let next_time = ctx.input(|i| i.time) + 0.05;
+    let out = run_ui_clean(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(vp),
+            time: Some(next_time),
+            ..Default::default()
+        },
+        |ui| {
+            let s = wb.state_mut();
+            render_small_molecule_3zone_workbench(ui, &mut s.stack, &mut s.octet);
+        },
+    );
+    let joined = audit_text_layout(&out.shapes, vp)
+        .texts
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" | ");
     assert!(
-        !h6.signed_couplings_hz.is_empty() && (h6.signed_couplings_hz[0].abs() - 7.90).abs() < 0.25,
-        "expected H-6 ortho J ~ 7.90 Hz after Whole-Mol QM, got {:?}",
-        h6.signed_couplings_hz
+        joined.contains("[rel · "),
+        "H-6 Signal Detail card must reconcile [rel · partner], got: {joined}"
     );
 }
 
@@ -2311,11 +2401,12 @@ fn test_signal_detail_card_reconciles_rel_partner_sign_on_h6() {
 
     let ctx = wb.ctx.clone();
     let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
+    let next_time = ctx.input(|i| i.time) + 0.05;
     let out = run_ui_clean(
         &ctx,
         egui::RawInput {
             screen_rect: Some(vp),
-            time: Some(2.0),
+            time: Some(next_time),
             ..Default::default()
         },
         |ui| {
@@ -2469,5 +2560,298 @@ fn test_peak_label_drag_in_zoom_mode_moves_peak_without_zooming() {
     assert!(
         moved_ppm < init_ppm - 0.02,
         "dragging peak label right (+60 px on inverted NMR axis) should move peak to lower ppm: init={init_ppm:.4}, moved={moved_ppm:.4}"
+    );
+}
+
+#[test]
+fn test_whole_mol_qm_preserves_refine_all_and_refuses_to_overwrite_better_fit() {
+    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.fit_full_ppm_bounds();
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+
+    assert_eq!(stack.refine_all_signals_with_qm(), 7);
+    type CouplingSnapMap =
+        std::collections::BTreeMap<Vec<usize>, (f64, nmr_core::qm_multiplet::CouplingSignStatus)>;
+    let snap_before: Vec<(f64, CouplingSnapMap)> = stack
+        .fitted_signals
+        .iter()
+        .map(|s| {
+            let mut m = std::collections::BTreeMap::new();
+            for (k, &j) in s.signed_couplings_hz.iter().enumerate() {
+                let mut key = s
+                    .coupling_partner_atoms
+                    .get(k)
+                    .cloned()
+                    .unwrap_or_else(|| vec![k]);
+                key.sort_unstable();
+                let st = s
+                    .coupling_sign_status
+                    .get(k)
+                    .copied()
+                    .unwrap_or(nmr_core::qm_multiplet::CouplingSignStatus::Undetermined);
+                m.insert(key, (j, st));
+            }
+            (s.rms_over_sigma.unwrap_or(f64::INFINITY), m)
+        })
+        .collect();
+
+    let _ = stack
+        .refine_whole_molecule_with_qm()
+        .expect("Whole-Mol QM after Refine All");
+    for (i, (rms_b, map_b)) in snap_before.iter().enumerate() {
+        let s = &stack.fitted_signals[i];
+        let rms_a = s.rms_over_sigma.unwrap_or(f64::INFINITY);
+        assert!(
+            rms_a <= rms_b * 1.06,
+            "Whole-Mol QM degraded signal {} RMS/σ: {rms_b:.3} -> {rms_a:.3}",
+            s.atom_label
+        );
+        assert_eq!(s.signed_couplings_hz.len(), map_b.len());
+        for (k, &ja) in s.signed_couplings_hz.iter().enumerate() {
+            let mut key = s
+                .coupling_partner_atoms
+                .get(k)
+                .cloned()
+                .unwrap_or_else(|| vec![k]);
+            key.sort_unstable();
+            let &(jb, stb) = map_b
+                .get(&key)
+                .unwrap_or_else(|| panic!("partner {key:?} missing on {}", s.atom_label));
+            assert!(
+                (ja - jb).abs() <= 0.05,
+                "signal {} partner {key:?} J shifted: {jb:.3} -> {ja:.3}",
+                s.atom_label
+            );
+            let sta = s
+                .coupling_sign_status
+                .get(k)
+                .copied()
+                .unwrap_or(nmr_core::qm_multiplet::CouplingSignStatus::Undetermined);
+            assert_eq!(
+                sta, stb,
+                "signal {} partner {key:?} sign status changed",
+                s.atom_label
+            );
+        }
+    }
+
+    // Synthetic ultra-low RMS existing fit MUST be preserved untouched.
+    stack.fitted_signals[0].rms_residual = 1e-5;
+    let orig_fwhm = stack.fitted_signals[0].fwhm_hz;
+    let _ = stack
+        .refine_whole_molecule_with_qm()
+        .expect("Whole-Mol QM guard check");
+    assert!(
+        stack.status_message.contains("1 kept better"),
+        "expected no-overwrite guard message, got: {}",
+        stack.status_message
+    );
+    assert_eq!(stack.fitted_signals[0].rms_residual, 1e-5);
+    assert_eq!(stack.fitted_signals[0].fwhm_hz, orig_fwhm);
+}
+
+#[test]
+fn test_signal_detail_card_shows_nt_when_delta_chi2_untested() {
+    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.fit_full_ppm_bounds();
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+    let mhz = stack
+        .active_measured_obs_mhz()
+        .unwrap_or_else(|| octet.spectrometer_mhz.max(60.0));
+    let solv = octet.prediction_solvent_opt().map(str::to_string);
+    let (pred_spec, pred_lbl) = octet
+        .predict_1d_from_current_scene_with_solvent(false, mhz, solv.as_deref())
+        .expect("predicted 1H overlay for mirror workbench mode");
+    stack.set_predicted_overlay(pred_spec, pred_lbl);
+    stack.show_predicted_overlay = true;
+    stack.predicted_overlay_mirror = true;
+    assert!(
+        stack.predicted_overlay_spectrum.is_some()
+            && stack.show_predicted_overlay
+            && stack.predicted_overlay_mirror
+    );
+    assert_eq!(stack.refine_all_signals_with_qm(), 7);
+
+    let h4_idx = stack
+        .fitted_signals
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (a.center_ppm - 7.54)
+                .abs()
+                .total_cmp(&(b.center_ppm - 7.54).abs())
+        })
+        .map(|(i, _)| i)
+        .expect("H-4 signal");
+    // Simulate an untested Δχ² fit (empty delta_chi2 vector + disabled/not tested note).
+    if let Some(ref mut fit) = stack.fitted_signals[h4_idx].last_qm_fit {
+        fit.coupling_sign_delta_chi2.clear();
+        fit.sign_convention_note = "sign identifiability assessment disabled".to_string();
+    }
+    stack.fitted_signals[h4_idx].coupling_sign_status =
+        vec![nmr_core::qm_multiplet::CouplingSignStatus::Undetermined; 3];
+    stack.selected_signal_idx = Some(h4_idx);
+
+    let ctx = egui::Context::default();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
+    let out = run_ui_clean(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(vp),
+            time: Some(1.0),
+            ..Default::default()
+        },
+        |ui| render_small_molecule_3zone_workbench(ui, &mut stack, &mut octet),
+    );
+    let joined = audit_text_layout(&out.shapes, vp)
+        .texts
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        joined.contains("Δχ²=n/t"),
+        "untested sign-flip fit must display Δχ²=n/t, got: {joined}"
+    );
+    assert!(
+        !joined.contains("Δχ²=0.0"),
+        "untested sign-flip fit must NEVER display Δχ²=0.0, got: {joined}"
+    );
+}
+
+#[test]
+fn test_wide_sweep_multiplet_label_4340_drag_in_zoom_mode_moves_without_zooming() {
+    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    let (tr, rois) = build_showcase_small_molecule_1h_trace();
+    let mut stack = Stack1dState::with_traces(vec![tr]);
+    stack.ref_trace_idx = 0;
+    stack.roi_regions = rois;
+    stack.target_total_protons = 12.0;
+    stack.fit_full_ppm_bounds();
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+    let mhz = stack
+        .active_measured_obs_mhz()
+        .unwrap_or_else(|| octet.spectrometer_mhz.max(60.0));
+    let solv = octet.prediction_solvent_opt().map(str::to_string);
+    let (pred_spec, pred_lbl) = octet
+        .predict_1d_from_current_scene_with_solvent(false, mhz, solv.as_deref())
+        .expect("predicted 1H overlay for mirror workbench mode");
+    stack.set_predicted_overlay(pred_spec, pred_lbl);
+    stack.show_predicted_overlay = true;
+    stack.predicted_overlay_mirror = true;
+    assert!(
+        stack.predicted_overlay_spectrum.is_some()
+            && stack.show_predicted_overlay
+            && stack.predicted_overlay_mirror
+    );
+    assert_eq!(stack.refine_all_signals_with_qm(), 7);
+    stack.select_tool_mode(ToolMode1d::Zoom);
+    stack.show_peak_labels = true;
+
+    let init_lo = stack.view_ppm_min;
+    let init_hi = stack.view_ppm_max;
+    let ctx = egui::Context::default();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
+    let mut label_rect = None;
+    for i in 0..3 {
+        let out = run_ui_clean(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(vp),
+                time: Some(1.0 + i as f64 * 0.05),
+                ..Default::default()
+            },
+            |ui| render_small_molecule_3zone_workbench(ui, &mut stack, &mut octet),
+        );
+        if i == 2 {
+            let audit = audit_text_layout(&out.shapes, vp);
+            label_rect = audit
+                .texts
+                .iter()
+                .find(|t| t.text.trim() == "4.340")
+                .map(|t| t.rect);
+        }
+    }
+    let start_pos = label_rect.expect("rendered 4.340 multiplet label").center();
+    let plot_r = stack.last_plot_rect.expect("plot rect");
+    let end_pos = egui::pos2((start_pos.x + 50.0).min(plot_r.right() - 10.0), start_pos.y);
+
+    for (dt, evs) in [
+        (
+            0.0,
+            vec![
+                egui::Event::PointerMoved(start_pos),
+                egui::Event::PointerButton {
+                    pos: start_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        ),
+        (
+            0.02,
+            vec![egui::Event::PointerMoved(egui::pos2(
+                start_pos.x + 15.0,
+                start_pos.y,
+            ))],
+        ),
+        (0.04, vec![egui::Event::PointerMoved(end_pos)]),
+        (
+            0.06,
+            vec![egui::Event::PointerButton {
+                pos: end_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        ),
+    ] {
+        let _ = run_ui_clean(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(vp),
+                time: Some(2.0 + dt),
+                events: evs,
+                ..Default::default()
+            },
+            |ui| render_small_molecule_3zone_workbench(ui, &mut stack, &mut octet),
+        );
+    }
+
+    assert_eq!(stack.tool_mode, ToolMode1d::Zoom);
+    assert!(
+        (stack.view_ppm_min - init_lo).abs() < 1e-9 && (stack.view_ppm_max - init_hi).abs() < 1e-9,
+        "dragging 4.340 label in Zoom mode must NOT zoom: ({}, {}) vs ({init_lo}, {init_hi})",
+        stack.view_ppm_min,
+        stack.view_ppm_max
+    );
+    let moved_ppm = stack
+        .selected_peak_idx
+        .and_then(|idx| stack.picked_peaks.get(idx))
+        .map(|p| p.ppm)
+        .expect("dragged 4.340 peak must stay selected");
+    assert!(
+        moved_ppm < 4.30,
+        "dragging 4.340 label right should move peak lower in ppm, got {moved_ppm:.4}"
     );
 }
