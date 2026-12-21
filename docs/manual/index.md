@@ -14,9 +14,9 @@ Every algorithm in FERRIC is implemented first as an audited `f64` reference eng
 
 | Workspace Crate | Primary Responsibility | Targets |
 | :--- | :--- | :--- |
-| `crates/nmr-core` | Deterministic `f64` reference DSP, `pulseprogram` physics interpreter, hypercomplex `IST`/`FISTA` NUS, classical & 3D CNN peak pickers, multi-regime backbone/sidechain/methyl solvers, `DatasetQcReport` isotonic calibration, 3D NOESY/torsion/`RDC` folding, $R_1$/$R_2$/Model-Free/`CEST`/`CPMG`/`CSP` kinetics, 1D Voigt/Hoye/`qNMR`/`DOSY`, untargeted 1D `metabolomics` (`AI-Binning`/`PQN`/`PCA`/`OPLS-DA`/`STOCSY`), `Octet` 2D cheminformatics, and JSON-RPC 2.0 `MCP` engine | Native (`x86_64`, `aarch64`) & `wasm32` |
+| `crates/nmr-core` | Deterministic `f64` reference DSP, `pulseprogram` physics interpreter, hypercomplex `IST`/`FISTA` NUS, classical & 3D CNN peak pickers, multi-regime backbone/sidechain/methyl solvers, `DatasetQcReport` isotonic calibration, 3D NOESY/torsion/`RDC` folding, $R_1$/$R_2$/Model-Free/`CEST`/`CPMG`/`CSP` kinetics, 1D Voigt/Hoye/`qNMR`/`DOSY`, untargeted 1D `metabolomics` (`AI-Binning`/`PQN`/`PCA`/`OPLS-DA`/`STOCSY`), 2D cheminformatics, and JSON-RPC 2.0 `MCP` engine | Native (`x86_64`, `aarch64`) & `wasm32` |
 | `crates/nmr-gpu` | Portable `@group(0)` `WGSL` compute shaders (`16 KiB` workgroup-SRAM multi-replica simulated annealing, `Q27.36` fixed-point energy parity, 3D separable CNN inference, Saupe `RDC` gradient batches, Monte Carlo relaxation, Bloch–McConnell `CEST`, `CPMG`, and `DOSY` VarPro+LM) with upfront `wgpu::Limits` & TDR chunking guards | Native GPU & Browser WebGPU |
-| `crates/nmr-gui` | Immediate-mode `eframe` / `egui` + `wgpu` scientific workbench: 60+ fps GPU 2D contour overlays, synchronized 3D strip walks, sequence ribbon & 2D covalent sidechain graph, 1300+ fps 3D cartoon ribbon / putty / restraint-cylinder viewer, Dynamics Studio, 4-mode 1D Stack, 2D `DOSY` & 4-quadrant `Metabolomics` studios, `Octet` Chemical Studio, built-in zero-I/O Demo Suite, and loopback `MCP` bridge | Desktop App & Zero-Install Browser WASM |
+| `crates/nmr-gui` | Immediate-mode `eframe` / `egui` + `wgpu` scientific workbench: 60+ fps GPU 2D contour overlays, synchronized 3D strip walks, sequence ribbon & 2D covalent sidechain graph, 1300+ fps 3D cartoon ribbon / putty / restraint-cylinder viewer, Dynamics Studio, 4-mode 1D Stack, 2D `DOSY` & 4-quadrant `Metabolomics` studios, 2D Chemical Structure Studio, built-in zero-I/O Demo Suite, and loopback `MCP` bridge | Desktop App & Zero-Install Browser WASM |
 | `crates/nmr-cli` | Unified `ferric` command-line binary (the `nmrassign` alias was removed in `v0.15.0`) exposing headless processing, assignment, structure folding, dynamics, 1D/`DOSY`/`metabolomics`, self-hosted REST job server (`serve`), `MCP` server (`mcp` / `mcp-config`), deterministic publication SVG figure export (`export-fig`), interactive tour export (`export-tour`), and reproducible BMRB benchmark suites | Native CLI (`macOS`, `Linux`, `Windows`) |
 
 ---
@@ -73,7 +73,7 @@ Launch the **[Interactive Showcase Cinema Gallery](tours/index.html)** (`60 fps`
 | **03** | **[3D Structure, NOE & RDC](tours/03_structure_noe_rdc.html)** | **Cold Holdout Disclosed (`F8`)**: unseen `1KHM -> 1ZZK` (`1.86–4.14 Å`, `0/5 < 1.80 Å`) |
 | **04** | **[Relaxation & Lipari-Szabo](tours/04_relax_modelfree.html)** | `SYNTHETIC FORWARD-MODEL SHOWCASE` (`F10`/`F11` open) |
 | **05** | **[CEST, CPMG & Tight-Binding CSP](tours/05_exchange_cest_cpmg_csp.html)** | `SYNTHETIC FORWARD-MODEL SHOWCASE` (`F13` open) |
-| **06** | **[1D Multiplets, qNMR & Octet](tours/06_nmr1d_multiplet_qnmr_octet.html)** | `SYNTHETIC FORWARD-MODEL SHOWCASE` (`F14` open) |
+| **06** | **[1D Multiplets, qNMR & 2D Structures](tours/06_nmr1d_multiplet_qnmr_octet.html)** | `SYNTHETIC FORWARD-MODEL SHOWCASE` (`F14` open) |
 | **07** | **[DOSY Diffusion & Rh Sizing](tours/07_dosy_diffusion.html)** | `SYNTHETIC FORWARD-MODEL SHOWCASE` (`F16` open) |
 | **08** | **[Metabolomics, STOCSY & MCP](tours/08_metabolomics_mcp.html)** | `SYNTHETIC & PROTOCOL SHOWCASE` (`F17`/`F18` open) |
 

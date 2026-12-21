@@ -423,7 +423,7 @@ FERRIC builds exclusively on peer-reviewed methodology, public-domain and attrib
 | **Natural Products Magnetic Resonance Database (`NP-MRD`)** | `CC-BY-NC-4.0` | Public small-molecule and natural-product 1D/2D NMR reference archive and open chemical-shift standards | <https://np-mrd.org/> |
 | **UniProtKB, CATH & PDBe SIFTS** | `CC-BY-4.0` | Protein accession mappings (`uniprot_id`), homologous superfamily (`C.A.T.H`), and fold-topology (`C.A.T`) identifiers enforcing FERRIC's 4-layer `HomologFirewall` (`data/torsion_db/PROVENANCE.md`) | <https://www.uniprot.org/> · <https://www.cathdb.info/> · <https://www.ebi.ac.uk/pdbe/docs/sifts/> |
 | **NMR Exchange Format (`NEF v1.1`)** | Open Standard (`wwPDB` / `CC0`) | Lossless restraint, chemical-shift, and workbench session interchange | <https://github.com/NMRExchangeFormat/NEF> |
-| **`Octet-Draw` (Sam Ellis)** | `Apache-2.0` | Adapted pure-Rust 2D chemical structure depiction (`octet_mol`, `octet_analyt`, `octet_render`) and interactive `egui` chemical studio (`THIRD_PARTY.md`) | <https://github.com/SamChemMan/Octet-Draw> |
+| **`Octet-Draw` (Sam Ellis)** | `Apache-2.0` (`LICENSES/Apache-2.0.txt`) | Copyright (c) 2026 Sam Ellis — adapted pure-Rust 2D chemical structure depiction (`octet_mol`, `octet_analyt`, `octet_render`) and interactive `egui` chemical studio (`THIRD_PARTY.md`) | <https://github.com/SamChemMan/Octet-Draw> |
 | **`FID-Net` & `LEGOLAS` Upstream Reference Architectures** | `MIT` | Architectural references for FERRIC's clean-room Rust/WebGPU `FID-Net` and `LEGOLAS` engines (no pretrained weights bundled) | <https://github.com/gogulan-k/FID-Net> · <https://github.com/roitberg-group/legolas> |
 
 ### Human-in-the-Loop Governance & Compute Acknowledgments

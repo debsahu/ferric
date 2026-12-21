@@ -1155,7 +1155,7 @@ impl ChordDispatcher {
 
                 ui.label(
                     egui::RichText::new(format!(
-                        "Two-key chords complete within {} ms (Esc cancels pending prefix; suppressed automatically in text fields and Octet editor).",
+                        "Two-key chords complete within {} ms (Esc cancels pending prefix; suppressed automatically in text fields and 2D structure editor).",
                         self.timeout_ms
                     ))
                     .small()

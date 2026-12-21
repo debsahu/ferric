@@ -1902,6 +1902,8 @@ pub struct Trace1d {
     pub locked: bool,
     /// True when populated by a built-in synthetic demo so real user drops replace demo traces cleanly.
     pub is_demo: bool,
+    /// True when this trace is a predicted/synthesized spectrum rather than measured experimental data.
+    pub is_predicted: bool,
     /// Optional underlying [`Spectrum1D`] enabling live interactive `PHC0`/`PHC1` phasing & multiplet analysis.
     pub raw_spec: Option<AttachedSpectrum1d>,
     /// Per-page saved peak/ROI/phase/water-undo/view state for multi-page workbook switching.
@@ -1969,6 +1971,7 @@ impl Trace1d {
             overlay_pinned: false,
             locked: false,
             is_demo: false,
+            is_predicted: false,
             raw_spec: None,
             curation: SavedTraceCuration1d::default(),
             generation: 1,
@@ -1991,6 +1994,13 @@ impl Trace1d {
     #[inline]
     pub fn with_demo(mut self, is_demo: bool) -> Self {
         self.is_demo = is_demo;
+        self
+    }
+
+    /// Mark whether this trace is a predicted/synthesized spectrum rather than measured experimental data.
+    #[inline]
+    pub fn with_predicted(mut self, is_predicted: bool) -> Self {
+        self.is_predicted = is_predicted;
         self
     }
 
@@ -4292,6 +4302,22 @@ impl Stack1dState {
             .unwrap_or(Nucleus1D::H1)
     }
 
+    /// True when the active reference trace is a ¹³C spectrum (used to hide ¹H-only fit/residual/multiplet overlays).
+    pub fn active_trace_is_13c(&self) -> bool {
+        let Some(tr) = self.traces.get(self.safe_ref_trace_idx()) else {
+            return false;
+        };
+        crate::workbook::trace_1d_nucleus(tr) == "13C"
+    }
+
+    /// True when the active reference trace is a predicted/synthesized spectrum rather than measured experimental data.
+    pub fn active_trace_is_predicted(&self) -> bool {
+        let Some(tr) = self.traces.get(self.safe_ref_trace_idx()) else {
+            return false;
+        };
+        tr.is_predicted || tr.label.to_ascii_lowercase().contains("predicted")
+    }
+
     /// Resolve `(ReportNucleus, proton_decoupled, measured_obs_mhz, solvent_opt)` from the active
     /// 1D trace without fabricating unknown frequency or forcing `1H` on heteronuclear traces.
     fn active_report_metadata(&self) -> (ReportNucleus, bool, Option<f64>, Option<String>) {
@@ -6003,7 +6029,7 @@ impl Stack1dState {
         let s = smiles.into().trim().to_string();
         let nuc = if is_13c { "13C" } else { "1H" };
         if s.is_empty() {
-            self.status_message = format!("Requested {nuc} prediction from active Octet molecule.");
+            self.status_message = format!("Requested {nuc} prediction from active 2D molecule.");
             self.last_predicted_overlay_source = Some((s.clone(), is_13c));
             self.pending_predict_1d_request = Some((s, is_13c));
             return;
@@ -6055,7 +6081,7 @@ impl Stack1dState {
         } else {
             self.pending_predict_1d_request = Some((String::new(), is_13c));
             self.status_message =
-                "Cleared stale predicted overlay; refreshing Octet 1D prediction.".to_string();
+                "Cleared stale predicted overlay; refreshing 2D structure prediction.".to_string();
         }
     }
 
@@ -10299,7 +10325,7 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
         ui.menu_button(egui::RichText::new("Predict 1H/13C").size(12.5), |ui| {
             ui.set_min_width(275.0);
             ui.label(
-                egui::RichText::new("Predict 1D Spectrum (SMILES or Active Octet)")
+                egui::RichText::new("Predict 1D Spectrum (SMILES or 2D Editor)")
                     .size(12.5)
                     .strong(),
             );
@@ -10309,7 +10335,7 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.predict_smiles_input)
                         .id_salt("stack1d_predict_smiles_input")
-                        .hint_text("e.g. CC(=O)Oc1ccccc1C(=O)O (blank = Octet)")
+                        .hint_text("e.g. CC(=O)Oc1ccccc1C(=O)O (blank = 2D Editor)")
                         .desired_width(205.0),
                 );
             });
@@ -10388,16 +10414,16 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
             ui.horizontal(|ui| {
                 let octet_smiles = state.active_octet_smiles_hint.clone().unwrap_or_default();
                 if ui
-                    .button(egui::RichText::new("Use Octet (1H)").size(TYPE_CAPTION_PX))
-                    .on_hover_text("Pull active molecule from Octet Sketcher and predict 1H")
+                    .button(egui::RichText::new("Use Structure (1H)").size(TYPE_CAPTION_PX))
+                    .on_hover_text("Pull active molecule from the 2D Structure Studio and predict 1H")
                     .clicked()
                 {
                     state.request_predict_1d(octet_smiles.clone(), false);
                     ui.close();
                 }
                 if ui
-                    .button(egui::RichText::new("Use Octet (13C)").size(TYPE_CAPTION_PX))
-                    .on_hover_text("Pull active molecule from Octet Sketcher and predict 13C")
+                    .button(egui::RichText::new("Use Structure (13C)").size(TYPE_CAPTION_PX))
+                    .on_hover_text("Pull active molecule from the 2D Structure Studio and predict 13C")
                     .clicked()
                 {
                     state.request_predict_1d(octet_smiles, true);
@@ -10575,9 +10601,21 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
             ui.checkbox(&mut state.show_journal_card, "Journal Multiplet Card");
             if !state.fitted_trace_intensities.is_empty() || state.small_mol_3zone_mode {
                 ui.separator();
-                ui.checkbox(&mut state.show_measured_trace, "Measured");
-                ui.checkbox(&mut state.show_fitted_trace, "Fitted");
-                ui.checkbox(&mut state.show_residual_trace, "Residual");
+                let is_13c = state.active_trace_is_13c();
+                let primary_lbl = if state.active_trace_is_predicted() {
+                    if is_13c {
+                        "Predicted 13C"
+                    } else {
+                        "Predicted"
+                    }
+                } else {
+                    "Measured"
+                };
+                ui.checkbox(&mut state.show_measured_trace, primary_lbl);
+                if !is_13c {
+                    ui.checkbox(&mut state.show_fitted_trace, "Fitted");
+                    ui.checkbox(&mut state.show_residual_trace, "Residual");
+                }
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -14519,39 +14557,84 @@ pub fn render_small_molecule_3zone_workbench(
     ui.horizontal_wrapped(|ui| {
         ui.set_min_height(24.0);
         ui.spacing_mut().item_spacing.x = 6.0;
+        let first_1h = state
+            .traces
+            .iter()
+            .position(|t| crate::workbook::trace_1d_nucleus(t) == "1H");
+        let first_13c = state
+            .traces
+            .iter()
+            .position(|t| crate::workbook::trace_1d_nucleus(t) == "13C");
+        if let (Some(idx_1h), Some(idx_13c)) = (first_1h, first_13c) {
+            let cur_is_13c = state.active_trace_is_13c();
+            if ui
+                .selectable_label(!cur_is_13c, egui::RichText::new("1H").size(12.0).strong())
+                .on_hover_text("Switch Workbench to the 1H trace")
+                .clicked()
+                && cur_is_13c
+            {
+                state.ref_trace_idx = idx_1h;
+                state.fit_full_ppm_bounds();
+                octet.nmr_tab = crate::octet_canvas::NmrViewTab::Proton1H;
+            }
+            if ui
+                .selectable_label(cur_is_13c, egui::RichText::new("13C").size(12.0).strong())
+                .on_hover_text("Switch Workbench to the 13C trace")
+                .clicked()
+                && !cur_is_13c
+            {
+                state.ref_trace_idx = idx_13c;
+                state.fit_full_ppm_bounds();
+                octet.nmr_tab = crate::octet_canvas::NmrViewTab::Carbon13C;
+            }
+            ui.separator();
+        }
+        let active_is_13c = state.active_trace_is_13c();
+        let active_is_pred = state.active_trace_is_predicted();
+        let primary_lbl = if active_is_pred {
+            if active_is_13c {
+                "Predicted 13C"
+            } else {
+                "Predicted"
+            }
+        } else {
+            "Measured"
+        };
         ui.label(egui::RichText::new("View").size(11.5).weak());
         ui.checkbox(
             &mut state.show_measured_trace,
-            egui::RichText::new("Measured").size(12.0),
+            egui::RichText::new(primary_lbl).size(12.0),
         );
-        ui.checkbox(
-            &mut state.show_fitted_trace,
-            egui::RichText::new("Fitted").size(12.0),
-        );
-        ui.checkbox(
-            &mut state.show_residual_trace,
-            egui::RichText::new("Residual").size(12.0),
-        );
-        if ui
-            .checkbox(
-                &mut state.show_predicted_overlay,
-                egui::RichText::new("Predicted").size(12.0),
-            )
-            .on_hover_text(
-                "Toggle simulated 1H NMR spectrum predicted from the active 2D structure",
-            )
-            .changed()
-            && state.show_predicted_overlay
-            && state.predicted_overlay_spectrum.is_none()
-        {
-            let mhz = state
-                .active_measured_obs_mhz()
-                .unwrap_or_else(|| octet.spectrometer_mhz.max(60.0));
-            let solv = octet.prediction_solvent_opt().map(str::to_string);
-            if let Ok((spec, lbl)) =
-                octet.predict_1d_from_current_scene_with_solvent(false, mhz, solv.as_deref())
+        if !active_is_13c {
+            ui.checkbox(
+                &mut state.show_fitted_trace,
+                egui::RichText::new("Fitted").size(12.0),
+            );
+            ui.checkbox(
+                &mut state.show_residual_trace,
+                egui::RichText::new("Residual").size(12.0),
+            );
+            if ui
+                .checkbox(
+                    &mut state.show_predicted_overlay,
+                    egui::RichText::new("Predicted").size(12.0),
+                )
+                .on_hover_text(
+                    "Toggle simulated 1H NMR spectrum predicted from the active 2D structure",
+                )
+                .changed()
+                && state.show_predicted_overlay
+                && state.predicted_overlay_spectrum.is_none()
             {
-                state.set_predicted_overlay(spec, lbl);
+                let mhz = state
+                    .active_measured_obs_mhz()
+                    .unwrap_or_else(|| octet.spectrometer_mhz.max(60.0));
+                let solv = octet.prediction_solvent_opt().map(str::to_string);
+                if let Ok((spec, lbl)) =
+                    octet.predict_1d_from_current_scene_with_solvent(false, mhz, solv.as_deref())
+                {
+                    state.set_predicted_overlay(spec, lbl);
+                }
             }
         }
 
@@ -15645,7 +15728,10 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
     }
 
     let max_int = state.reference_intensity_ceiling();
-    let pred_mirror_active = state.show_predicted_overlay
+    let active_is_13c = state.active_trace_is_13c();
+    let active_is_pred = state.active_trace_is_predicted();
+    let pred_mirror_active = !active_is_13c
+        && state.show_predicted_overlay
         && state.predicted_overlay_spectrum.is_some()
         && state.predicted_overlay_mirror
         && state.view_mode != Stack1dViewMode::Pseudo2dHeatmap;
@@ -15759,8 +15845,8 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         && plot_rect.width() >= 340.0
         && plot_rect.height() >= 150.0
     {
-        let leg_w = 114.0_f32;
-        let leg_h = 72.0_f32;
+        let leg_w = if active_is_13c { 126.0_f32 } else { 114.0_f32 };
+        let leg_h = if active_is_13c { 26.0_f32 } else { 72.0_f32 };
         let leg_y = if let Some((pr, true)) = params_card_rect {
             pr.bottom() + 6.0
         } else {
@@ -15789,7 +15875,10 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
             plot_rect.top() + 30.0
         };
     let mut multiplet_pill_rects: Vec<(usize, egui::Rect)> = Vec::new();
-    if state.show_multiplet_boxes && state.view_mode != Stack1dViewMode::Pseudo2dHeatmap {
+    if !active_is_13c
+        && state.show_multiplet_boxes
+        && state.view_mode != Stack1dViewMode::Pseudo2dHeatmap
+    {
         let mut last_pill_right = plot_rect.left() - 10.0;
         for (mi, m) in state.detected_multiplets.iter().enumerate() {
             let m_lo = m.range_ppm.0.min(m.range_ppm.1);
@@ -15865,7 +15954,10 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
     {
         pre_obstacles.push(cap_r);
     }
-    if state.show_integral_curves && state.view_mode != Stack1dViewMode::Pseudo2dHeatmap {
+    if !active_is_13c
+        && state.show_integral_curves
+        && state.view_mode != Stack1dViewMode::Pseudo2dHeatmap
+    {
         if let Some(ref_tr_pre) = state.traces.get(state.safe_ref_trace_idx()) {
             let pre_span = (hi - lo).max(1e-6);
             let to_x_pre = |ppm: f64| -> f32 {
@@ -16415,7 +16507,10 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
     // U10r: Precompute exact integral S-curve obstacle rects & Lasso caption rect BEFORE peak placement
     let mut precomputed_mult_integrals: Vec<(usize, Vec<egui::Pos2>)> = Vec::new();
     let mut precomputed_roi_integrals: Vec<(usize, Vec<egui::Pos2>)> = Vec::new();
-    if state.show_integral_curves && state.view_mode != Stack1dViewMode::Pseudo2dHeatmap {
+    if !active_is_13c
+        && state.show_integral_curves
+        && state.view_mode != Stack1dViewMode::Pseudo2dHeatmap
+    {
         if let Some(ref_tr) = state.traces.get(ref_idx) {
             if !state.roi_regions.is_empty() {
                 for (j, roi) in state.roi_regions.iter().enumerate() {
@@ -16640,8 +16735,8 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
             }
         }
 
-        // Optional predicted 1H / 13C Spectrum1D overlay in amber/mirror mode on the same ppm scale
-        if state.show_predicted_overlay {
+        // Optional predicted 1H Spectrum1D overlay in amber/mirror mode on the same ppm scale
+        if !active_is_13c && state.show_predicted_overlay {
             if let Some(ref pred_spec) = state.predicted_overlay_spectrum {
                 let pred_pts = sample_spectrum1d_for_viewport(pred_spec, lo, hi, max_cols);
                 let pred_max = pred_spec
@@ -16709,7 +16804,8 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         }
 
         // Zone 1 Model Fitted Trace & Aligned Residual Difference Overlays (`Spec 24 T30.3`)
-        if !state.fitted_trace_ppm.is_empty()
+        if !active_is_13c
+            && !state.fitted_trace_ppm.is_empty()
             && state.fitted_trace_ppm.len() == state.fitted_trace_intensities.len()
         {
             let fit_samples: Vec<(f64, f64)> = state
@@ -16999,7 +17095,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
     let mut pending_integral_labels: Vec<(f32, String, egui::Color32, f32)> = Vec::new();
 
     // On-Canvas Multiplet Header Pills, Recursive J-Splitting Trees & Pedestal S-Curve Integrals
-    if state.view_mode != Stack1dViewMode::Pseudo2dHeatmap {
+    if !active_is_13c && state.view_mode != Stack1dViewMode::Pseudo2dHeatmap {
         for &(mi, pill_rect) in &multiplet_pill_rects {
             let Some(m) = state.detected_multiplets.get(mi) else {
                 continue;
@@ -17513,30 +17609,51 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         } else {
             egui::Color32::from_rgb(45, 212, 191)
         };
-        let entries = [
-            (
-                "Measured",
+        let primary_lbl = if active_is_pred {
+            if active_is_13c {
+                "Predicted 13C"
+            } else {
+                "Predicted"
+            }
+        } else if active_is_13c {
+            "Measured 13C"
+        } else {
+            "Measured"
+        };
+        let entries: Vec<(&str, egui::Color32, bool, bool, f32)> = if active_is_13c {
+            vec![(
+                primary_lbl,
                 meas_col,
                 state.show_measured_trace,
                 false,
                 2.0_f32,
-            ),
-            ("Fitted", fit_col, state.show_fitted_trace, false, 1.3_f32),
-            (
-                "Residual",
-                res_col,
-                state.show_residual_trace,
-                false,
-                1.6_f32,
-            ),
-            (
-                "Predicted",
-                pred_col,
-                state.show_predicted_overlay,
-                true,
-                1.6_f32,
-            ),
-        ];
+            )]
+        } else {
+            vec![
+                (
+                    primary_lbl,
+                    meas_col,
+                    state.show_measured_trace,
+                    false,
+                    2.0_f32,
+                ),
+                ("Fitted", fit_col, state.show_fitted_trace, false, 1.3_f32),
+                (
+                    "Residual",
+                    res_col,
+                    state.show_residual_trace,
+                    false,
+                    1.6_f32,
+                ),
+                (
+                    "Predicted",
+                    pred_col,
+                    state.show_predicted_overlay,
+                    true,
+                    1.6_f32,
+                ),
+            ]
+        };
         for (idx, (lbl, col, active, is_dashed, sw_w)) in entries.into_iter().enumerate() {
             let cy = lr.top() + 12.0 + (idx as f32) * 15.5;
             let sw_col = if active {

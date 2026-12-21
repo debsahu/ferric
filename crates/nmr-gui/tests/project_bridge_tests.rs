@@ -805,3 +805,428 @@ fn retained_assets_preserve_spec_13c_and_dosy_recipe_across_save() {
     assert!(is_dosy_project(&dosy_resaved));
     assert!(dosy_resaved.spectra.iter().any(|a| a.id == "dosy_2comp"));
 }
+
+fn count_json_nodes(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Array(a) => 1 + a.iter().map(count_json_nodes).sum::<usize>(),
+        serde_json::Value::Object(m) => 1 + m.values().map(count_json_nodes).sum::<usize>(),
+        _ => 1,
+    }
+}
+
+#[test]
+fn b1_100_mirrored_traces_roundtrip_without_molecule_json_bloat() {
+    use nmr_core::octet_render::SceneSpectrum1D;
+    use nmr_core::project::{load_project_bytes, save_project_bytes};
+    use nmr_gui::stack1d_panel::Trace1d;
+
+    let sess = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+
+    for i in 0..100usize {
+        let label = format!("Mirror Trace {i:03}");
+        let ppm: Vec<f64> = (0..1024).map(|k| 10.0 - (k as f64) * 0.01).collect();
+        let vals: Vec<f64> = (0..1024)
+            .map(|k| ((k as f64 + i as f64) * 0.05).sin().abs())
+            .collect();
+        let custom_trace: Vec<[f64; 2]> =
+            ppm.iter().zip(vals.iter()).map(|(&p, &v)| [p, v]).collect();
+        stack.traces.push(Trace1d::new(
+            format!("trace_{i:03}"),
+            label.clone(),
+            i as f64,
+            ppm,
+            vals,
+        ));
+        octet.experimental_spectra.push(SceneSpectrum1D {
+            origin: [0.0, 0.0],
+            width_mol: 10.0,
+            height_mol: 3.0,
+            nucleus: "1H".to_string(),
+            spectrometer_mhz: 600.0,
+            ppm_min: -0.24,
+            ppm_max: 10.0,
+            linewidth_hz: 1.5,
+            show_integrals: false,
+            show_peak_labels: false,
+            title: Some(label),
+            signals: Vec::new(),
+            custom_trace,
+        });
+        octet.experimental_spectra_solvents.push(None);
+    }
+
+    let proj = capture_project_from_workbench(
+        &sess,
+        &stack,
+        &octet,
+        &WorkbenchCaptureOptions {
+            project_id: "b1-100-mirrored",
+            title: "B1 100 Mirrored Traces",
+            ..WorkbenchCaptureOptions::default()
+        },
+    )
+    .expect("capture 100 mirrored traces");
+
+    let sm_val = proj.small_molecule.as_ref().expect("small_molecule JSON");
+    let sm_bytes = serde_json::to_vec(sm_val).expect("serialize molecule.json");
+    let node_count = count_json_nodes(sm_val);
+    assert!(
+        sm_bytes.len() < 250_000,
+        "molecule.json bloated to {} bytes (expected < 250 KiB)",
+        sm_bytes.len()
+    );
+    assert!(
+        node_count < 15_000,
+        "molecule.json node count bloated to {node_count} (expected < 15,000)"
+    );
+    let exp_arr = sm_val["octet"]["experimental_spectra"]
+        .as_array()
+        .expect("experimental_spectra array");
+    assert_eq!(exp_arr.len(), 100);
+    for entry in exp_arr {
+        assert!(
+            entry["custom_trace"]
+                .as_array()
+                .is_some_and(|a| a.is_empty()),
+            "mirrored custom_trace must be cleared in molecule.json"
+        );
+    }
+
+    let bytes = save_project_bytes(&proj).expect("save 100-trace .ferric");
+    let loaded = load_project_bytes(&bytes).expect("load 100-trace .ferric");
+
+    let mut r_sess = WorkbenchSessionState::default();
+    let mut r_stack = Stack1dState::default();
+    let mut r_octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&loaded, &mut r_sess, &mut r_stack, &mut r_octet)
+        .expect("apply 100-trace .ferric");
+
+    assert_eq!(r_stack.traces.len(), 100);
+    assert_eq!(r_octet.experimental_spectra.len(), 100);
+    for (i, sp) in r_octet.experimental_spectra.iter().enumerate() {
+        assert_eq!(
+            sp.custom_trace.len(),
+            1024,
+            "restored mirrored custom_trace[{i}] should rebuild all 1024 points"
+        );
+    }
+}
+
+#[test]
+fn b1_direct_pasted_editor_spectrum_uses_binary_asset() {
+    use nmr_core::octet_render::SceneSpectrum1D;
+    use nmr_core::project::{load_project_bytes, save_project_bytes};
+    use nmr_gui::project_bridge::collect_non_snapshot_assets;
+
+    let sess = WorkbenchSessionState::default();
+    let stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    let pasted_trace: Vec<[f64; 2]> = (0..512)
+        .map(|k| [12.0 - k as f64 * 0.02, ((k as f64) * 0.1).cos()])
+        .collect();
+    octet.experimental_spectra.push(SceneSpectrum1D {
+        origin: [0.0, 0.0],
+        width_mol: 10.0,
+        height_mol: 3.0,
+        nucleus: "1H".to_string(),
+        spectrometer_mhz: 500.0,
+        ppm_min: 1.78,
+        ppm_max: 12.0,
+        linewidth_hz: 1.5,
+        show_integrals: false,
+        show_peak_labels: false,
+        title: Some("Pasted JCAMP".to_string()),
+        signals: Vec::new(),
+        custom_trace: pasted_trace.clone(),
+    });
+    octet
+        .experimental_spectra_solvents
+        .push(Some("CDCl3".to_string()));
+
+    let proj = capture_project_from_workbench(
+        &sess,
+        &stack,
+        &octet,
+        &WorkbenchCaptureOptions {
+            project_id: "b1-editor-only",
+            title: "B1 Editor Only Spectrum",
+            ..WorkbenchCaptureOptions::default()
+        },
+    )
+    .expect("capture editor-only spectrum");
+
+    let sm_val = proj.small_molecule.as_ref().expect("small_molecule JSON");
+    assert!(sm_val["octet"]["experimental_spectra"][0]["custom_trace"]
+        .as_array()
+        .is_some_and(|a| a.is_empty()));
+    let asset = proj
+        .spectra
+        .iter()
+        .find(|a| a.id == "editor_exp_000")
+        .expect("editor_exp_000 binary asset");
+    assert_eq!(asset.dims, vec![512, 2]);
+    assert!(
+        collect_non_snapshot_assets(&proj)
+            .iter()
+            .all(|a| a.id != "editor_exp_000"),
+        "editor_exp_000 must be owned by snapshot so re-save never duplicates it"
+    );
+
+    let bytes = save_project_bytes(&proj).expect("save editor-only .ferric");
+    let loaded = load_project_bytes(&bytes).expect("load editor-only .ferric");
+
+    let mut r_sess = WorkbenchSessionState::default();
+    let mut r_stack = Stack1dState::default();
+    let mut r_octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&loaded, &mut r_sess, &mut r_stack, &mut r_octet)
+        .expect("apply editor-only .ferric");
+
+    assert_eq!(r_octet.experimental_spectra.len(), 1);
+    assert_eq!(r_octet.experimental_spectra[0].custom_trace, pasted_trace);
+}
+
+#[test]
+fn m5_recipe_13c_field_mhz_at_1ghz_and_explicit_h1_field() {
+    use nmr_core::project::{AssetStorage, RegenerateRecipe, SpectrumAsset, StorageMode};
+
+    let mut proj = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+        .expect("hydrate ethyl starter");
+    let spec_13c = proj
+        .spectra
+        .iter_mut()
+        .find(|a| a.id == "spec_13c")
+        .expect("spec_13c asset");
+    spec_13c.title = "1 GHz Carbon-13".to_string();
+    spec_13c.storage = AssetStorage::RegenerateFromRecipe {
+        recipe: RegenerateRecipe {
+            kind: "small_mol_13c_analytical".to_string(),
+            source_ref: None,
+            params: serde_json::json!({
+                "smiles": "CCOC(=O)c1ccccc1OC(=O)C",
+                "solvent": "CDCl3",
+                "nucleus": "13C",
+                "field_mhz": 251.44
+            }),
+        },
+    };
+    spec_13c.storage_override = Some(StorageMode::Compact);
+
+    let mut sess = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&proj, &mut sess, &mut stack, &mut octet)
+        .expect("apply 1 GHz 13C recipe");
+
+    let tr_13c = stack
+        .traces
+        .iter()
+        .find(|t| t.id == "spec_13c")
+        .expect("synthesized 13C trace");
+    assert!(
+        tr_13c.is_predicted,
+        "recipe 13C trace must be marked predicted"
+    );
+    assert!(
+        tr_13c.label.contains("Predicted 13C"),
+        "recipe 13C label must contain 'Predicted 13C', got {:?}",
+        tr_13c.label
+    );
+    let obs_mhz = tr_13c.raw_spec.as_ref().expect("raw_spec").0.axis.obs_mhz;
+    assert!(
+        (obs_mhz - 251.44).abs() < 1.5,
+        "1 GHz 13C recipe (field_mhz=251.44, nucleus=13C) must stay ~251.44 MHz 13C, got {obs_mhz}"
+    );
+
+    // Explicit `h1_field_mhz` takes precedence over `field_mhz`.
+    let mut proj2 = proj.clone();
+    if let Some(a) = proj2.spectra.iter_mut().find(|a| a.id == "spec_13c") {
+        let mut r = SpectrumAsset {
+            id: a.id.clone(),
+            title: "Predicted 13C (800 MHz)".to_string(),
+            experiment: a.experiment.clone(),
+            dims: a.dims.clone(),
+            sha256: a.sha256.clone(),
+            storage: AssetStorage::RegenerateFromRecipe {
+                recipe: RegenerateRecipe {
+                    kind: "small_mol_13c_analytical".to_string(),
+                    source_ref: None,
+                    params: serde_json::json!({
+                        "smiles": "CCOC(=O)c1ccccc1OC(=O)C",
+                        "h1_field_mhz": 800.0,
+                        "field_mhz": 150.9,
+                        "nucleus": "13C"
+                    }),
+                },
+            },
+            storage_override: a.storage_override,
+            codec_override: a.codec_override,
+            notes: None,
+            inline_data: None,
+        };
+        r.inline_data = None;
+        *a = r;
+    }
+    let mut stack2 = Stack1dState::default();
+    let mut octet2 = OctetDrawPanel::new();
+    apply_project_to_workbench(&proj2, &mut sess, &mut stack2, &mut octet2)
+        .expect("apply explicit h1_field_mhz recipe");
+    let tr_800 = stack2
+        .traces
+        .iter()
+        .find(|t| t.id == "spec_13c")
+        .expect("800 MHz 13C trace");
+    let obs_800 = tr_800.raw_spec.as_ref().expect("raw_spec").0.axis.obs_mhz;
+    let expected_800 = nmr_core::octet_assign::c13_frequency_mhz(800.0);
+    assert!(
+        (obs_800 - expected_800).abs() < 1.0,
+        "explicit h1_field_mhz=800 must produce ~{expected_800:.2} MHz 13C, got {obs_800}"
+    );
+}
+
+#[test]
+fn b3_user_facing_strings_free_of_octet_and_clipware() {
+    use std::path::{Path, PathBuf};
+
+    fn walk_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    walk_ext(&p, ext, out);
+                } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    fn extract_quoted_literals(line: &str) -> Vec<&str> {
+        let bytes = line.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        out.push(&line[start..i]);
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+
+    // Internal IDs, egui salts, JSON serialization keys, IPC tags, and MIME test fixtures
+    // (scheduled for full internal identifier rename in Phase 32).
+    let allowed_literals = [
+        "octet",
+        "OCTET_1D",
+        "octet_live_1h",
+        "octet_atoms_0based",
+        "active_octet_smiles_hint",
+        "SmallMolSnapshot missing 'octet' object",
+        "SmallMolSnapshot.octet missing 'scene'",
+        "data:application/octet-stream;base64,AA==",
+    ];
+
+    let mut rs_files = Vec::new();
+    walk_ext(&repo_root.join("crates/nmr-gui/src"), "rs", &mut rs_files);
+    rs_files.push(repo_root.join("crates/nmr-core/src/multiplet.rs"));
+    // Note: `crates/nmr-cli/src/` is cleaned by `p31-r5-core` and should be added to `rs_files`
+    // once both branches merge in `p31-r5-final`.
+
+    let mut violations = Vec::new();
+    for path in rs_files {
+        let text = std::fs::read_to_string(&path).expect("read rs file");
+        let mut in_test_mod = false;
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed == "#[cfg(test)]" {
+                in_test_mod = true;
+            }
+            if in_test_mod || trimmed.starts_with("//") {
+                continue;
+            }
+            for lit in extract_quoted_literals(line) {
+                let low = lit.to_ascii_lowercase();
+                if !(low.contains("octet") || low.contains("clipware")) {
+                    continue;
+                }
+                let is_egui_id = trimmed.contains("id_salt(")
+                    || trimmed.contains("from_id_salt(")
+                    || trimmed.contains("egui::Grid::new(")
+                    || trimmed.contains("egui::Panel::")
+                    || trimmed.contains("egui::Id::unique(");
+                if is_egui_id || allowed_literals.contains(&lit) {
+                    continue;
+                }
+                violations.push(format!(
+                    "{}:{}: {:?}",
+                    path.strip_prefix(repo_root).unwrap_or(&path).display(),
+                    idx + 1,
+                    lit
+                ));
+            }
+        }
+    }
+
+    let mut md_files = Vec::new();
+    walk_ext(&repo_root.join("docs/manual"), "md", &mut md_files);
+    for path in md_files {
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        // Preserve required Apache-2.0 §4(c) attribution in references & clean-room provenance docs.
+        if fname == "10-references-and-acknowledgments.md" || fname == "07-clean-room-provenance.md"
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("read md file");
+        for (idx, line) in text.lines().enumerate() {
+            // Strip inline backticked identifiers/flags and `.html`/`.svg` asset paths before scanning prose.
+            let mut stripped = String::with_capacity(line.len());
+            let mut in_code = false;
+            for ch in line.chars() {
+                if ch == '`' {
+                    in_code = !in_code;
+                } else if !in_code {
+                    stripped.push(ch);
+                }
+            }
+            let sanitized = stripped
+                .replace("tours/06_nmr1d_multiplet_qnmr_octet.html", "")
+                .replace("../assets/08_octet_structure_link.svg", "")
+                .replace("exchange|octet]", "exchange]");
+            let low = sanitized.to_ascii_lowercase();
+            if low.contains("octet") || low.contains("clipware") {
+                violations.push(format!(
+                    "{}:{}: {}",
+                    path.strip_prefix(repo_root).unwrap_or(&path).display(),
+                    idx + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "found forbidden user-facing 'octet'/'clipware' strings:\n{}",
+        violations.join("\n")
+    );
+}

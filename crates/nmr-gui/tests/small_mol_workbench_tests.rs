@@ -3208,3 +3208,63 @@ fn test_blank_small_molecule_starter_renders_3_frames_without_panic() {
     }
     assert!(harness.state().stack.traces.is_empty());
 }
+
+#[test]
+fn m1_m3_workbench_1h_13c_switcher_and_predicted_13c_label() {
+    use egui_kittest::kittest::Queryable;
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{apply_project_to_workbench, hydrate_builtin_starting_point};
+
+    let proj = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+        .expect("hydrate ethyl starter");
+    let mut session = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
+        .expect("apply ethyl starter");
+
+    assert!(
+        stack.traces.len() >= 2,
+        "ethyl starter must have both 1H and 13C traces"
+    );
+
+    struct WbState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 760.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState { stack, octet },
+        );
+    harness.run();
+
+    // Both [1H] and [13C] pills must be present in the Workbench toolbar.
+    harness.get_by_label("1H");
+    let btn_13c = harness.get_by_label("13C");
+    btn_13c.click();
+    harness.run();
+
+    assert!(
+        harness.state().stack.active_trace_is_13c(),
+        "clicking [13C] must activate the 13C trace"
+    );
+    assert!(
+        harness.state().stack.active_trace_is_predicted(),
+        "ethyl starter 13C trace must be marked predicted"
+    );
+    harness.get_by_label("Predicted 13C");
+    assert!(
+        harness.query_by_label("Fitted").is_none(),
+        "1H 'Fitted' checkbox must be hidden on 13C"
+    );
+    assert!(
+        harness.query_by_label("Residual").is_none(),
+        "1H 'Residual' checkbox must be hidden on 13C"
+    );
+}

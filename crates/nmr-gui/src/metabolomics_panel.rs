@@ -2691,7 +2691,8 @@ impl MetabolomicsStudioPanel {
                                             .add_enabled(
                                                 has_smiles,
                                                 egui::Button::new(
-                                                    egui::RichText::new("Send to Octet").size(11.0),
+                                                    egui::RichText::new("Send to 2D Editor")
+                                                        .size(11.0),
                                                 ),
                                             )
                                             .on_hover_text(

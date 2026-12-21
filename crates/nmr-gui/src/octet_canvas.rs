@@ -570,7 +570,7 @@ impl OctetDrawPanel {
             last_prediction_time_s: None,
             prediction_revision: 0,
             current_frame_time_s: 0.0,
-            status_msg: "Octet Chemical Studio ready - click/drag to draw bonds, right-click for canvas menu, V to select, 1/2/3/W/H for bond styles.".to_string(),
+            status_msg: "2D Chemical Structure Studio ready - click/drag to draw bonds, right-click for canvas menu, V to select, 1/2/3/W/H for bond styles.".to_string(),
             sprout_toast: None,
             backend: None,
         };
@@ -1176,7 +1176,7 @@ impl OctetDrawPanel {
             if let Some(cleaned) = ad.clean_2d(&self.scene) {
                 self.scene = cleaned;
                 self.recompute_live_analytics();
-                self.status_msg = "Cleaned 2D coordinates (octet_mol)".to_string();
+                self.status_msg = "Cleaned 2D coordinates".to_string();
                 return;
             }
         }
@@ -5838,7 +5838,7 @@ impl OctetDrawPanel {
         let mut open = self.show_template_gallery;
         let mut chosen_id: Option<String> = None;
 
-        egui::Window::new("Octet Structure & Clipware Template Gallery")
+        egui::Window::new("Structure & Template Gallery")
             .open(&mut open)
             .default_width(540.0)
             .resizable(true)
@@ -6629,7 +6629,7 @@ impl OctetDrawPanel {
             let sub = self.active_molecule_subgraph();
             if sub.atoms.is_empty() {
                 return Err(format!(
-                    "No {} NMR signals predicted for the current Octet canvas structure",
+                    "No {} NMR signals predicted for the current 2D canvas structure",
                     if is_13c { "13C" } else { "1H" }
                 ));
             }
@@ -6656,7 +6656,7 @@ impl OctetDrawPanel {
         };
         if signals.is_empty() {
             return Err(format!(
-                "No {} NMR signals predicted for the current Octet canvas structure",
+                "No {} NMR signals predicted for the current 2D canvas structure",
                 if is_13c { "13C" } else { "1H" }
             ));
         }
@@ -6700,7 +6700,7 @@ impl OctetDrawPanel {
             }
         }
         if sublines.is_empty() {
-            return Err("Current Octet structure has no finite predicted signals".to_string());
+            return Err("Current 2D structure has no finite predicted signals".to_string());
         }
 
         let mut data = vec![0.0_f64; n_pts];
@@ -6717,9 +6717,9 @@ impl OctetDrawPanel {
         }
 
         let label = if let Some(sv) = solv_opt {
-            format!("Predicted {nuc_str} (Octet, {:.0} MHz, {sv})", obs_mhz)
+            format!("Predicted {nuc_str} (FERRIC, {:.0} MHz, {sv})", obs_mhz)
         } else {
-            format!("Predicted {nuc_str} (Octet, {:.0} MHz)", obs_mhz)
+            format!("Predicted {nuc_str} (FERRIC, {:.0} MHz)", obs_mhz)
         };
         let axis =
             nmr_core::spectrum::AxisPpm::from_bounds(nuc_str, n_pts, ppm_hi, ppm_lo, obs_mhz);

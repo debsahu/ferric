@@ -1407,8 +1407,8 @@ impl WorkbenchAction {
             Self::SwitchToOctetChemStudio => ActionMetadata {
                 action: self,
                 menu: TopMenu::Chemistry,
-                category: "Octet Chemical Studio",
-                title: "Open Octet 2D Chemical Draw & 1D NMR Studio",
+                category: "2D Structure Studio",
+                title: "Open 2D Chemical Draw & 1D NMR Studio",
                 description: "Switch workspace to 2D molecular structure drawing, reaction schemes, and 1D NMR synthesis",
                 modifier_shortcut: None,
                 chord_badge: None,
@@ -1417,8 +1417,8 @@ impl WorkbenchAction {
             Self::ImportLoadedProteinToOctet => ActionMetadata {
                 action: self,
                 menu: TopMenu::Chemistry,
-                category: "Octet Chemical Studio",
-                title: "Build Peptide in Octet from Protein Sequence",
+                category: "2D Structure Studio",
+                title: "Build Peptide from Protein Sequence",
                 description: "Convert the loaded protein sequence or selected segment into an explicit 2D chemical graph",
                 modifier_shortcut: None,
                 chord_badge: None,
@@ -1427,7 +1427,7 @@ impl WorkbenchAction {
             Self::Clean2dMolecularLayout => ActionMetadata {
                 action: self,
                 menu: TopMenu::Chemistry,
-                category: "Octet Chemical Studio",
+                category: "2D Structure Studio",
                 title: "Clean 2D Coordinates & CIP Stereochemistry",
                 description: "Standardize bond lengths/angles and perceive (R)/(S) and (E)/(Z) descriptors in Small Molecule Studio",
                 modifier_shortcut: None,
@@ -1437,7 +1437,7 @@ impl WorkbenchAction {
             Self::Predict1dProtonCarbonNmr => ActionMetadata {
                 action: self,
                 menu: TopMenu::Chemistry,
-                category: "Octet Chemical Studio",
+                category: "2D Structure Studio",
                 title: "Predict 1H & 13C 1D NMR Spectrum",
                 description: "Synthesize HOSE-code + additivity 1D 1H/13C chemical shifts and first-order J multiplets",
                 modifier_shortcut: None,
@@ -1447,7 +1447,7 @@ impl WorkbenchAction {
             Self::ExportChemicalPublicationSvg => ActionMetadata {
                 action: self,
                 menu: TopMenu::Chemistry,
-                category: "Octet Chemical Studio",
+                category: "2D Structure Studio",
                 title: "Export Chemical Structure (.svg / .mol)",
                 description: "Render publication-grade ACS/RSC/Nature vector graphics or open MOL/SDF structure file",
                 modifier_shortcut: None,

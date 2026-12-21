@@ -2143,7 +2143,7 @@ impl StripTilerPanel {
                     let note = self
                         .co_empty_note
                         .as_deref()
-                        .unwrap_or("No HNCO data (0 C' shifts)");
+                        .unwrap_or("No HNCO (0 C' shifts)");
                     let co_span_rect = egui::Rect::from_min_max(
                         egui::pos2(canvas_rect.left() + left_axis_w, co_top),
                         egui::pos2(canvas_rect.right(), co_bot),
@@ -2151,16 +2151,16 @@ impl StripTilerPanel {
                     if co_span_rect.width() > 60.0 && co_span_rect.height() > 22.0 {
                         let co_note_painter = painter.with_clip_rect(co_span_rect);
                         let font = egui::FontId::proportional(11.5);
-                        let galley = co_note_painter.layout_no_wrap(
-                            note.to_string(),
-                            font,
-                            egui::Color32::from_rgb(190, 206, 226),
-                        );
+                        let text_col = egui::Color32::from_rgb(190, 206, 226);
                         let pad = egui::vec2(10.0, 5.0);
-                        let pill = egui::Rect::from_center_size(
-                            co_span_rect.center(),
-                            galley.size() + pad * 2.0,
+                        let max_wrap_w = (co_span_rect.width() - 24.0).max(60.0);
+                        let galley =
+                            co_note_painter.layout(note.to_string(), font, text_col, max_wrap_w);
+                        let pill_size = egui::vec2(
+                            (galley.size().x + pad.x * 2.0).min(co_span_rect.width() - 4.0),
+                            (galley.size().y + pad.y * 2.0).min(co_span_rect.height() - 2.0),
                         );
+                        let pill = egui::Rect::from_center_size(co_span_rect.center(), pill_size);
                         co_note_painter.rect_filled(
                             pill,
                             4.0,
@@ -2175,7 +2175,7 @@ impl StripTilerPanel {
                         co_note_painter.galley(
                             pill.center() - 0.5 * galley.size(),
                             galley,
-                            egui::Color32::from_rgb(190, 206, 226),
+                            text_col,
                         );
                     }
                 }

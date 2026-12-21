@@ -10,7 +10,7 @@ A `.ferric` project is a standard, hardened ZIP container whose very first uncom
 
 - **`manifest.json`** (`schema_version: 1`) with project ID, title, description, authors, tags, UTC timestamps, FERRIC version, `ProjectKind`, storage policy, and SHA-256 spectrum inventory.
 - **`session.json`** capturing your sequence, peak lists, assignments, user locks, confirmed sequential links, contour overlay settings, viewport bounds, reference offsets, `ProcessingRecipe` entries, and QC verdict.
-- **`molecule.json`** (optional) storing your 2D `Octet` sketch, solvent, chemical-shift predictions, QM multiplet fits, and `EvidenceGraph`.
+- **`molecule.json`** (optional) storing your 2D chemical sketch, solvent, chemical-shift predictions, QM multiplet fits, and `EvidenceGraph`.
 - **`provenance.json`** maintaining an append-only list of `ProvenanceEvent` records with SHA-256 content digests (`FIPS 180-4`).
 - **`spectra/<asset_id>/`** holding embedded binary arrays (when embedded by your storage policy) or **`recipes/<asset_id>.json`** for recipe-regenerable assets.
 

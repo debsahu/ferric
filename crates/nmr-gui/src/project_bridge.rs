@@ -183,6 +183,10 @@ pub struct OctetSnapshot {
     pub pixels_per_bond: f32,
     pub experimental_spectra: Vec<SceneSpectrum1D>,
     pub experimental_spectra_solvents: Vec<Option<String>>,
+    /// Binary `SpectrumAsset` IDs holding flattened `[x, y]` pairs for editor-only experimental spectra.
+    pub experimental_trace_asset_ids: Vec<Option<String>>,
+    /// Indices into `traces` for experimental spectra mirrored from `Stack1dState::traces` (rebuilt on load).
+    pub experimental_mirrored_trace_indices: Vec<Option<usize>>,
     pub selected_experimental_idx: Option<usize>,
     pub auto_assign_result: Option<AutoAssign1DResult>,
     pub peptide_seq_input: String,
@@ -273,6 +277,7 @@ pub struct Trace1dSnapshot {
     pub overlay_pinned: bool,
     pub locked: bool,
     pub is_demo: bool,
+    pub is_predicted: bool,
     pub raw_spec_meta: Option<Spectrum1dMetaSnapshot>,
     pub curation: TraceCurationSnapshot,
 }
@@ -625,6 +630,7 @@ impl SmallMolSnapshot {
                 overlay_pinned: tr.overlay_pinned,
                 locked: tr.locked,
                 is_demo: tr.is_demo,
+                is_predicted: tr.is_predicted,
                 raw_spec_meta,
                 curation: TraceCurationSnapshot {
                     initialized: tr.curation.initialized,
@@ -649,7 +655,69 @@ impl SmallMolSnapshot {
             });
         }
 
-        let snapshot = Self::build_snapshot_metadata(stack1d, octet, traces);
+        let mut snapshot = Self::build_snapshot_metadata(stack1d, octet, traces);
+        // Strip bulk `custom_trace` arrays out of `molecule.json` (B1):
+        // - Mirrored `Stack1dState` traces store only their trace index and rebuild on load.
+        // - Direct-pasted editor spectra store flattened `[x, y]` pairs in a compressed binary asset.
+        let mut exp_trace_asset_ids: Vec<Option<String>> =
+            Vec::with_capacity(octet.experimental_spectra.len());
+        let mut exp_mirrored_indices: Vec<Option<usize>> =
+            Vec::with_capacity(octet.experimental_spectra.len());
+        for (i, (spec, snap_spec)) in octet
+            .experimental_spectra
+            .iter()
+            .zip(snapshot.octet.experimental_spectra.iter_mut())
+            .enumerate()
+        {
+            if spec.custom_trace.is_empty() {
+                exp_trace_asset_ids.push(None);
+                exp_mirrored_indices.push(None);
+                continue;
+            }
+            let mirrored_ti = if stack1d.traces.len() == octet.experimental_spectra.len()
+                && stack1d
+                    .traces
+                    .get(i)
+                    .is_some_and(|tr| spec.title.as_deref() == Some(tr.label.as_str()))
+            {
+                Some(i)
+            } else {
+                stack1d
+                    .traces
+                    .iter()
+                    .position(|tr| spec.title.as_deref() == Some(tr.label.as_str()))
+            };
+            if let Some(ti) = mirrored_ti {
+                snap_spec.custom_trace.clear();
+                exp_trace_asset_ids.push(None);
+                exp_mirrored_indices.push(Some(ti));
+            } else {
+                let mut flat = Vec::with_capacity(spec.custom_trace.len() * 2);
+                for &[x, y] in &spec.custom_trace {
+                    flat.push(x);
+                    flat.push(y);
+                }
+                let asset_id = format!("editor_exp_{i:03}");
+                let title = spec
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| format!("Editor Spectrum {i}"));
+                let mut asset = build_trace_array_asset(
+                    &asset_id,
+                    &title,
+                    &spec.nucleus,
+                    &flat,
+                    bit_groom_codec,
+                );
+                asset.dims = vec![spec.custom_trace.len(), 2];
+                assets.push(asset);
+                snap_spec.custom_trace.clear();
+                exp_trace_asset_ids.push(Some(asset_id));
+                exp_mirrored_indices.push(None);
+            }
+        }
+        snapshot.octet.experimental_trace_asset_ids = exp_trace_asset_ids;
+        snapshot.octet.experimental_mirrored_trace_indices = exp_mirrored_indices;
         Ok((snapshot, assets))
     }
 
@@ -663,6 +731,8 @@ impl SmallMolSnapshot {
         snap.octet.style = None;
         snap.octet.experimental_spectra.clear();
         snap.octet.experimental_spectra_solvents.clear();
+        snap.octet.experimental_trace_asset_ids.clear();
+        snap.octet.experimental_mirrored_trace_indices.clear();
         snap.octet.selected_experimental_idx = None;
         snap.octet.auto_assign_result = None;
         snap.octet.peptide_seq_input.clear();
@@ -845,6 +915,8 @@ impl SmallMolSnapshot {
                 pixels_per_bond: octet.pixels_per_bond,
                 experimental_spectra: octet.experimental_spectra.clone(),
                 experimental_spectra_solvents: octet.experimental_spectra_solvents.clone(),
+                experimental_trace_asset_ids: Vec::new(),
+                experimental_mirrored_trace_indices: Vec::new(),
                 selected_experimental_idx: octet.selected_experimental_idx,
                 auto_assign_result: octet.auto_assign_result.clone(),
                 peptide_seq_input: octet.peptide_seq_input.clone(),
@@ -974,6 +1046,8 @@ impl SmallMolSnapshot {
             "pixels_per_bond": self.octet.pixels_per_bond,
             "experimental_spectra": serde_json::to_value(&self.octet.experimental_spectra).map_err(|e| e.to_string())?,
             "experimental_spectra_solvents": self.octet.experimental_spectra_solvents,
+            "experimental_trace_asset_ids": self.octet.experimental_trace_asset_ids,
+            "experimental_mirrored_trace_indices": self.octet.experimental_mirrored_trace_indices,
             "selected_experimental_idx": self.octet.selected_experimental_idx,
             "auto_assign_result": opt_to_value!(&self.octet.auto_assign_result),
             "peptide_seq_input": self.octet.peptide_seq_input,
@@ -1073,6 +1147,16 @@ impl SmallMolSnapshot {
             .and_then(Value::as_array)
             .map(|arr| arr.iter().map(|v| v.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
+        let experimental_trace_asset_ids: Vec<Option<String>> = octet_obj
+            .get("experimental_trace_asset_ids")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let experimental_mirrored_trace_indices: Vec<Option<usize>> = octet_obj
+            .get("experimental_mirrored_trace_indices")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().map(|v| v.as_u64().map(|n| n as usize)).collect())
+            .unwrap_or_default();
         let auto_assign_result: Option<AutoAssign1DResult> =
             opt_from_field!(octet_obj, "auto_assign_result");
         let cam_center_mol = octet_obj
@@ -1103,6 +1187,8 @@ impl SmallMolSnapshot {
             pixels_per_bond: get_f64(octet_obj, "pixels_per_bond").unwrap_or(38.0) as f32,
             experimental_spectra,
             experimental_spectra_solvents,
+            experimental_trace_asset_ids,
+            experimental_mirrored_trace_indices,
             selected_experimental_idx: get_usize(octet_obj, "selected_experimental_idx"),
             auto_assign_result,
             peptide_seq_input: get_string(octet_obj, "peptide_seq_input"),
@@ -1267,6 +1353,9 @@ pub fn collect_non_snapshot_assets(project: &FerricProject) -> Vec<SpectrumAsset
         if let Some(ref id) = tr.ppm_asset_id {
             live_ids.insert(id.clone());
         }
+    }
+    for aid in snap.octet.experimental_trace_asset_ids.iter().flatten() {
+        live_ids.insert(aid.clone());
     }
     project
         .spectra
@@ -1578,6 +1667,7 @@ pub fn apply_project_to_workbench(
         trace.overlay_pinned = ts.overlay_pinned;
         trace.locked = ts.locked;
         trace.is_demo = ts.is_demo;
+        trace.is_predicted = ts.is_predicted;
         trace.curation = SavedTraceCuration1d {
             initialized: ts.curation.initialized,
             picked_peaks: ts
@@ -1614,6 +1704,47 @@ pub fn apply_project_to_workbench(
     }
 
     next_stack.traces = restored_traces;
+    // Restore stripped `custom_trace` curves (B1) from binary assets or mirrored 1D traces;
+    // keep inline `custom_trace` intact for backward compatibility with older `.ferric` files.
+    for (i, spec) in octet.experimental_spectra.iter_mut().enumerate() {
+        if !spec.custom_trace.is_empty() {
+            continue;
+        }
+        if let Some(Some(aid)) = snap.octet.experimental_trace_asset_ids.get(i) {
+            if let Some(flat) = lookup_asset_f64(&project.spectra, aid) {
+                spec.custom_trace = flat
+                    .chunks_exact(2)
+                    .map(|pair| [pair[0], pair[1]])
+                    .collect();
+            } else if !summary.missing_or_linked_spectra.contains(aid) {
+                summary.missing_or_linked_spectra.push(aid.clone());
+            }
+            continue;
+        }
+        let mirrored_tr = snap
+            .octet
+            .experimental_mirrored_trace_indices
+            .get(i)
+            .and_then(|o| *o)
+            .and_then(|ti| next_stack.traces.get(ti))
+            .or_else(|| {
+                let title = spec.title.as_deref()?;
+                next_stack.traces.iter().find(|tr| tr.label == title)
+            });
+        if let Some(tr) = mirrored_tr {
+            let ppms = tr.raw_ppm();
+            let vals = tr.intensities();
+            let max_y = vals
+                .iter()
+                .copied()
+                .map(f64::abs)
+                .fold(0.0f64, f64::max)
+                .max(1e-12);
+            let norm_vals: Vec<f64> = vals.iter().map(|&y| (y / max_y).clamp(-0.2, 1.0)).collect();
+            spec.custom_trace =
+                nmr_core::octet_assign::decimate_trace_peak_preserving(ppms, &norm_vals, 1024);
+        }
+    }
     next_stack.roi_regions = snap.rois.iter().map(RoiRegion1d::from).collect();
     next_stack.picked_peaks = snap.picked_peaks.iter().map(Peak1dEntry::from).collect();
     next_stack.selected_peak_idx = snap
@@ -1781,33 +1912,57 @@ fn attach_predicted_13c_from_recipe(
             let s = octet.prediction_solvent.trim();
             (!s.is_empty()).then_some(s)
         });
-    let raw_mhz = recipe
+    // M5: Prefer explicit `h1_field_mhz`, then interpret `field_mhz` according to `nucleus`
+    // (always dividing ¹³C Larmor frequency by the gyromagnetic ratio even at 1 GHz = 251.44 MHz);
+    // fall back to the >250 MHz heuristic only for legacy recipes lacking both fields.
+    let proton_mhz = if let Some(h1_mhz) = recipe
+        .params
+        .get("h1_field_mhz")
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite() && *f > 0.0)
+    {
+        h1_mhz
+    } else if let Some(raw_mhz) = recipe
         .params
         .get("field_mhz")
         .and_then(Value::as_f64)
         .filter(|f| f.is_finite() && *f > 0.0)
-        .unwrap_or_else(|| {
-            nmr_core::octet_assign::c13_frequency_mhz(octet.spectrometer_mhz.max(200.0))
-        });
-    // Recipe `field_mhz` stores the ¹³C Larmor frequency (e.g. ~150.9 MHz for 600 MHz ¹H);
-    // accept legacy ¹H-scale values (>250 MHz) cleanly without double-scaling.
-    let proton_mhz = if raw_mhz > 250.0 {
-        raw_mhz
+    {
+        match recipe
+            .params
+            .get("nucleus")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .as_deref()
+        {
+            Some("13C") | Some("C13") => raw_mhz / nmr_core::octet_assign::C13_TO_H1_LARMOR_RATIO,
+            Some("1H") | Some("H1") => raw_mhz,
+            _ if raw_mhz > 250.0 => raw_mhz,
+            _ => raw_mhz / nmr_core::octet_assign::C13_TO_H1_LARMOR_RATIO,
+        }
     } else {
-        raw_mhz / nmr_core::octet_assign::C13_TO_H1_LARMOR_RATIO
+        octet.spectrometer_mhz.max(200.0)
     };
     match OctetDrawPanel::predict_1d_from_smiles_standalone_with_solvent(
         &smiles, true, proton_mhz, solvent,
     ) {
         Ok((mut spec_13c, _label)) => {
-            spec_13c.name = spec_asset.title.clone();
+            let base_title = spec_asset.title.trim();
+            spec_13c.name = if base_title.to_ascii_lowercase().contains("predicted") {
+                base_title.to_string()
+            } else if base_title.is_empty() {
+                "Predicted 13C".to_string()
+            } else {
+                format!("Predicted 13C — {base_title}")
+            };
             if spec_13c.solvent.is_none() {
                 spec_13c.solvent = solvent.map(str::to_string);
             }
             let color = default_trace_color(stack1d.traces.len());
             let trace = Trace1d::from_spectrum1d(spec_asset.id.clone(), 0.0, spec_13c)
                 .with_color(color)
-                .with_demo(true);
+                .with_demo(true)
+                .with_predicted(true);
             stack1d.traces.push(trace);
         }
         Err(e) => {
@@ -2647,6 +2802,7 @@ fn trace_snapshot_to_value(t: &Trace1dSnapshot) -> Result<Value, String> {
         "overlay_pinned": t.overlay_pinned,
         "locked": t.locked,
         "is_demo": t.is_demo,
+        "is_predicted": t.is_predicted,
         "raw_spec_meta": raw_spec_meta,
         "curation": {
             "initialized": t.curation.initialized,
@@ -2797,6 +2953,7 @@ fn trace_snapshot_from_value(v: &Value) -> Result<Trace1dSnapshot, String> {
         overlay_pinned: get_bool(obj, "overlay_pinned", false),
         locked: get_bool(obj, "locked", false),
         is_demo: get_bool(obj, "is_demo", false),
+        is_predicted: get_bool(obj, "is_predicted", false),
         raw_spec_meta,
         curation,
     })

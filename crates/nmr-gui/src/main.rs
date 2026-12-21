@@ -20802,7 +20802,7 @@ impl NmrWorkbenchApp {
                         ui.monospace(format!("GPU Adapter: {gpu_lbl}"));
                     }
                     ui.label(
-                        "Clean-room open-source WebGPU protein NMR resonance assignment, raw FID/NUS DSP, and Octet 2D chemical studio (MIT License).",
+                        "Clean-room open-source WebGPU protein NMR resonance assignment, raw FID/NUS DSP, and 2D Chemical Structure Studio (MIT / Apache-2.0).",
                     );
                 });
             self.show_about_modal = open;
@@ -21557,7 +21557,7 @@ impl NmrWorkbenchApp {
         let title = self.active_project_title.trim();
         if title.is_empty() || title == "Untitled Project" {
             format!(
-                "FERRIC v{} — WebGPU Protein NMR & Octet Chemical Studio",
+                "FERRIC v{} — WebGPU Protein NMR & 2D Chemical Studio",
                 nmr_core::VERSION
             )
         } else {
@@ -22019,8 +22019,7 @@ impl NmrWorkbenchApp {
             )
         };
         let no_co_note = if project.project_id == "protein-gb1-idp-hn" && self.hnco_3d.is_none() {
-            self.strip_tiler.co_empty_note =
-                Some("No HNCO data (0 C' shifts in BMRB 7280)".to_string());
+            self.strip_tiler.co_empty_note = Some("No HNCO (0 C' in BMRB 7280)".to_string());
             " — BMRB 7280 has no backbone C' shifts (synthetic HNCO omitted)"
         } else {
             self.strip_tiler.co_empty_note = None;
@@ -25624,7 +25623,8 @@ impl NmrWorkbenchApp {
                     self.octet_app.set_scene(sc);
                     self.small_molecule_view = SmallMoleculeView::Sketcher;
                     self.set_workbench_mode(WorkbenchMode::SmallMolecule);
-                    self.status_msg = format!("Loaded metabolite ({smiles}) into Octet Sketcher");
+                    self.status_msg =
+                        format!("Loaded metabolite ({smiles}) into 2D Structure Studio");
                 }
                 Err(e) => {
                     self.status_msg = format!("Could not parse metabolite SMILES '{smiles}': {e}");
@@ -25777,7 +25777,7 @@ fn main() -> eframe::Result {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!(
-                "FERRIC v{} — WebGPU Protein NMR & Octet Chemical Studio",
+                "FERRIC v{} — WebGPU Protein NMR & 2D Chemical Studio",
                 nmr_core::VERSION
             ))
             .with_icon(Arc::new(nmr_gui::brand_icon::build_ferric_window_icon()))

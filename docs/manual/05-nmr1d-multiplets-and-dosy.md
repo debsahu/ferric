@@ -1,12 +1,12 @@
 # Chapter 5: Analytical 1D Multiplets, Hoye J-Trees, qNMR & Pseudo-2D DOSY
 
-Beyond macromolecular multidimensional assignment, FERRIC includes a complete clean-room analytical 1D NMR and diffusion studio (`nmr-core::nmr1d`, `multiplet`, `dosy`, `nmr-gpu::dosy_gpu`, `nmr-gui::stack1d_panel`, `dosy_panel`) tightly integrated with the **`Octet` 2D Chemical Structure Studio**.
+Beyond macromolecular multidimensional assignment, FERRIC includes a complete clean-room analytical 1D NMR and diffusion studio (`nmr-core::nmr1d`, `multiplet`, `dosy`, `nmr-gpu::dosy_gpu`, `nmr-gui::stack1d_panel`, `dosy_panel`) tightly integrated with the **2D Chemical Structure Studio**.
 
 > [!IMPORTANT] Validation Scope (Synthetic Forward-Model Self-Consistency)
 > Quantitative accuracy numbers in this chapter (Voigt coalesced-shoulder deconvolution, roofed `AB`/`ABX` Hoye `J`-tree recovery, second-order signed-$J$ QM multiplet lineshape fitting via `nmr-core::qm_multiplet`, ISO GUM `qNMR` molar purity, and discrete `BIC` / Tikhonov `ILT` `DOSY` diffusivity recovery across `T14.1`–`T14.4` and `T30.1`–`T30.7`) are **synthetic forward-model self-consistency evaluations** (plus exact $2^N$ quantum spin-$1/2$ Hamiltonian cross-checks). **`0` real deposited raw small-molecule 1D `fid`s, wet-lab certified `qNMR` reference mixtures (`NIST`/`USP` CRMs), or experimental pseudo-2D `DOSY` `ser` datasets have been evaluated end-to-end yet**; external experimental repository validation is tracked openly under follow-ups **`F14`** and **`F16`**.
 
 > [!TIP] Interactive Tours & HD Video (SYNTHETIC SHOWCASE · `F14`/`F16` Open)
-> Explore **[Module 06: 1D Multiplets, qNMR & Octet](tours/06_nmr1d_multiplet_qnmr_octet.html)** and **[Module 07: DOSY Diffusion & Rh Sizing](tours/07_dosy_diffusion.html)** (`60 fps` live parameter sliders + `1280×720` HD video; synthetic forward-model demonstrations), or browse **[All 8 Module Tours](tours/index.html)**.
+> Explore **[Module 06: 1D Multiplets, qNMR & 2D Structures](tours/06_nmr1d_multiplet_qnmr_octet.html)** and **[Module 07: DOSY Diffusion & Rh Sizing](tours/07_dosy_diffusion.html)** (`60 fps` live parameter sliders + `1280×720` HD video; synthetic forward-model demonstrations), or browse **[All 8 Module Tours](tours/index.html)**.
 
 ---
 
@@ -72,7 +72,7 @@ When strong second-order coupling ($\Delta\nu / |J| \lesssim 4$) splits lines as
 
 ---
 
-## Publication Journal Export & `Octet` 2D Structure Linking
+## Publication Journal Export & 2D Structure Linking
 
 ### Lossless `ACS`, `JOC`, `RSC` & `Nature` Formatter & Parser
 
@@ -82,17 +82,17 @@ When strong second-order coupling ($\Delta\nu / |J| \lesssim 4$) splits lines as
 ¹H NMR (600 MHz, CDCl₃) δ 7.98 (dd, J = 7.9, 1.7 Hz, 1H), 7.56 (ddd, J = 8.1, 7.4, 1.7 Hz, 1H), 7.31 (td, J = 7.6, 1.2 Hz, 1H), 7.12 (dd, J = 8.1, 1.2 Hz, 1H), 2.35 (s, 3H).
 ```
 
-### Bidirectional `Octet` 2D Structure ↔ Multiplet Assignment
+### Bidirectional 2D Structure ↔ Multiplet Assignment
 
-Multiplet regions link directly to 0-based `Octet` atom indices, 1-based `MOL`/`SDF` V2000 atom numbers, and `SMILES` `[atom:map]` tags (`MultipletAssignmentTable`, `auto_assign_1h_multiplets`, `octet_assign`):
-- Hovering a multiplet in `ferric-gui` illuminates matching symmetry-equivalent atoms with color-coded `RenderScene` halos on the 2D `Octet` chemical drawing (and vice versa).
-- Both the `Octet` Chemical Studio (`octet_prediction_solvent_combo`) and the 1D Stack (`stack1d_predict_solvent_combo`) expose explicit solvent selectors (`CDCl3`, `DMSO-d6`, `CD3OD`, `D2O`, `Acetone-d6`, `C6D6`, `Unreported`); changing the solvent clears stale assignments, refreshes live predictions, and propagates into `JCAMP-DX` export.
+Multiplet regions link directly to 0-based internal atom indices, 1-based `MOL`/`SDF` V2000 atom numbers, and `SMILES` `[atom:map]` tags (`MultipletAssignmentTable`, `auto_assign_1h_multiplets`, `octet_assign`):
+- Hovering a multiplet in `ferric-gui` illuminates matching symmetry-equivalent atoms with color-coded `RenderScene` halos on the 2D chemical drawing (and vice versa).
+- Both the 2D Chemical Structure Studio (`octet_prediction_solvent_combo`) and the 1D Stack (`stack1d_predict_solvent_combo`) expose explicit solvent selectors (`CDCl3`, `DMSO-d6`, `CD3OD`, `D2O`, `Acetone-d6`, `C6D6`, `Unreported`); changing the solvent clears stale assignments, refreshes live predictions, and propagates into `JCAMP-DX` export.
 - `octet_assign` passes calibrated per-signal `sd_ppm` into a heteroscedastic Student-$t$ ($\nu = 5$) matching cost with `2 * ln(sigma / sigma_floor)` normalization so uncertain peaks never undercut tightly predicted resonances.
 - Round-trips cleanly via `SDF` `<NMR_ASSIGNMENT>` property tags and structured `TSV`.
 
 ### Small-Molecule ${}^{1}\text{H}$/${}^{13}\text{C}$ Shift Prediction (`FERRIC_NMRGNN_V2 + HOSE + Additivity`, Atom-/Bond-Line Order-Invariant Round 3)
 
-For `Octet-Draw` 1D spectrum synthesis and atom-assignment (`nmr-core::octet_analyt::nmr_predict`, `nmr_gnn`, `docs/specs/22-small-molecule-nmr-prediction.md`), FERRIC combines three clean-room shift engines (`NmrPredictorMode::Ensemble`, selectable via `ferric chem --predictor ensemble|gnn|hose|additivity`) and records exact provenance on every `NmrSignal` via `ShiftSource`:
+For 2D structure 1D spectrum synthesis and atom-assignment (`nmr-core::octet_analyt::nmr_predict`, `nmr_gnn`, `docs/specs/22-small-molecule-nmr-prediction.md`), FERRIC combines three clean-room shift engines (`NmrPredictorMode::Ensemble`, selectable via `ferric chem --predictor ensemble|gnn|hose|additivity`) and records exact provenance on every `NmrSignal` via `ShiftSource`:
 
 1. **Atom-/Bond-Line Order-Invariant Quantized Edge-Gated `FERRIC_NMRGNN_V2` Ensemble (`nmr_gnn_v2.bin`, `2,663,532 B`, SHA-256 `e511c2c5...`)**: `e3c_shared_dual` runs `K = 4` members with `L = 7` residual edge-gated layers (`hidden_dim D = 136`, `edge_dim E = 48`), `92`-dim node features (canonical aromaticity, CIP `(E)/(Z)` geometry, all-shortest-cycles ring flags, 11 `X-H`/`C-H` sub-classes, BFS intramolecular H-bond chelate motifs, and topological distances), `18`-dim directed edge features, `7`-dim canonical solvent one-hot conditioning (`CDCl3`, `DMSO-d6`, `CD3OD`, `D2O`, `Acetone-d6`, `C6D6`, `Other`), multi-scale Jumping Knowledge `[h_0 || h_2 || h_7 || solvent]`, shared dual heads, and a dedicated `X-H` residual head, trained with Huber + Student-$t(\nu = 5)$ QAT (`8.392e-5 ppm` ${}^{13}\text{C}$ / `3.815e-6 ppm` ${}^{1}\text{H}$ max Rust-vs-Python parity diff; `4.73 ms/mol` CPU, `27.89 MB` peak RSS; `0` molecules with delta `> 1e-6 ppm` across `4,278` atom-/bond-line shuffled Molfile tests at fixed Kekule form, with Kekule changes remaining on `6/4,278` `ik14` & `16/4,319` `scaffold` conjugated macrocycles and `Se+`/`Te+` rings, deferred to `v0.19.1` `T25.0`).
 2. **Embedded Pruned `ONMR v2` HOSE Table (`nmr_hose_v2.onmr`, `1,952,954 B`, SHA-256 `b7ae0fcf...`) vs Local Full Tables**: Embedded default covers train-only high-specificity spheres `4..=6` with `count >= 2` (`126,780` ${}^{13}\text{C}$, `41,653` ${}^{1}\text{H}$, `19,835` solvent ${}^{13}\text{C}$, `7,025` solvent ${}^{1}\text{H}$ entries, `195,293` total; combined embedded footprint `4,616,486 B` = `4.40 MiB` / `4.62 MB`, `< 5 MB`), canonicalizing input solvents before lookup. Users with a local experimental SDF can build an optional full `spheres 0..=6` `ONMR v2` table via `ferric chem --build-hose` and supply it with `--hose-table`.
@@ -134,7 +134,7 @@ $$P_x = \frac{I_x}{I_{\text{std}}} \cdot \frac{N_{\text{std}}}{N_x} \cdot \frac{
 
 ## 4-Mode Multi-Spectrum 1D Comparison & Kinetics Studio
 
-The interactive **`📚 1D Stack & Kinetics`** panel (`nmr-gui::stack1d_panel`, native desktop & `wasm32`) compares $N$ 1D spectra (`1H`/`13C`/`DEPT-90`/`DEPT-135` editing suites, reaction-kinetics time courses, pH/temperature arrays, ligand `STD`/`WaterLOGSY` screens, batch QC, or experimental vs `Octet`-predicted 1D) at `>= 60 fps` (`32 × 64k` points via min/max level-of-detail decimation):
+The interactive **`📚 1D Stack & Kinetics`** panel (`nmr-gui::stack1d_panel`, native desktop & `wasm32`) compares $N$ 1D spectra (`1H`/`13C`/`DEPT-90`/`DEPT-135` editing suites, reaction-kinetics time courses, pH/temperature arrays, ligand `STD`/`WaterLOGSY` screens, batch QC, or experimental vs structure-predicted 1D) at `>= 60 fps` (`32 × 64k` points via min/max level-of-detail decimation):
 
 1. **Superimposed Overlay**: Direct pixel-aligned comparison with per-trace color, vertical scale, and opacity controls.
 2. **Tilted / Vertical Stack**: Publication staggered stacks with continuous vertical offset and horizontal oblique shear angle.
