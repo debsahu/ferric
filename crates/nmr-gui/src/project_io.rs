@@ -613,8 +613,8 @@ impl RecentProjectsStore {
             if let Some(idx) = self.entries.iter().rposition(|e| !e.pinned) {
                 self.entries.remove(idx);
             } else {
-                // Never silently drop user-pinned entries.
-                break;
+                // Enforce the hard MAX_RECENT_PROJECTS cap even when all entries are pinned.
+                self.entries.pop();
             }
         }
     }
@@ -809,6 +809,84 @@ enum RecoveryBackend {
     },
 }
 
+/// Return the current wall-clock timestamp formatted as RFC-3339 / ISO-8601 UTC
+/// (`YYYY-MM-DDTHH:MM:SSZ` on native, `new Date().toISOString()` on `wasm32`).
+pub fn current_utc_iso8601() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format_unix_secs_iso8601(secs)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_project_bridge::now_iso8601()
+    }
+}
+
+/// Format Unix epoch seconds as `YYYY-MM-DDTHH:MM:SSZ` using Howard Hinnant's civil-from-days algorithm.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub fn format_unix_secs_iso8601(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Mark persisted recovery metadata JSON as cleanly exited (used by browser `beforeunload`/`pagehide`
+/// handlers and unit tests simulating web unload).
+pub fn apply_clean_exit_to_meta_json(meta_json: &str, exited_utc: &str) -> Option<String> {
+    let mut meta = RecoveryStateMetadata::from_json_str(meta_json).ok()?;
+    meta.session_active = false;
+    meta.clean_exit_utc = Some(if exited_utc.trim().is_empty() {
+        current_utc_iso8601()
+    } else {
+        exited_utc.to_string()
+    });
+    meta.to_json_string().ok()
+}
+
+/// Register idempotent `beforeunload` / `pagehide` handlers on `wasm32` so normal page reloads
+/// clear the unclean-exit sentinel instead of falsely prompting crash recovery.
+pub fn register_browser_clean_exit_handlers() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_project_bridge::register_clean_exit_handlers(
+            RECOVERY_SENTINEL_STORAGE_KEY,
+            RECOVERY_META_STORAGE_KEY,
+        );
+    }
+}
+
+/// Return `true` if `s` is a valid non-empty RFC-3339 / ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS...Z`).
+pub fn is_valid_iso8601_utc(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 20 || !s.ends_with('Z') {
+        return false;
+    }
+    let digits = |idxs: &[usize]| idxs.iter().all(|&i| b[i].is_ascii_digit());
+    digits(&[0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18])
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+}
+
 /// Manages debounced autosave metadata, up to [`MAX_RECOVERY_SNAPSHOTS`] (`3`) rotating
 /// `.ferric` snapshots, and a clean-exit sentinel marker.
 #[derive(Clone, Debug)]
@@ -848,6 +926,7 @@ impl CrashRecoveryStore {
     /// Open a recovery store backed by browser `localStorage` (`wasm32`).
     #[cfg(target_arch = "wasm32")]
     pub fn open_browser() -> Self {
+        register_browser_clean_exit_handlers();
         let meta = wasm_project_bridge::local_storage_get(RECOVERY_META_STORAGE_KEY)
             .and_then(|s| RecoveryStateMetadata::from_json_str(&s).ok())
             .unwrap_or_default();
@@ -949,6 +1028,11 @@ impl CrashRecoveryStore {
         }
 
         let prev_meta = self.meta.clone();
+        let effective_utc = if saved_utc.trim().is_empty() {
+            current_utc_iso8601()
+        } else {
+            saved_utc.to_string()
+        };
         self.meta.next_seq = seq.saturating_add(1);
         self.meta.last_autosave_ms = Some(now_ms);
         self.meta.snapshots.retain(|s| s.slot != slot);
@@ -958,7 +1042,7 @@ impl CrashRecoveryStore {
             filename,
             title: title.to_string(),
             source_path: source_path.map(ToOwned::to_owned),
-            saved_utc: saved_utc.to_string(),
+            saved_utc: effective_utc,
             byte_len: bytes.len(),
         });
         self.meta
@@ -1614,6 +1698,9 @@ fn parse_js_fetch_error(tag: &str) -> RemoteFetchError {
     if let Some(rest) = tag.strip_prefix("err:scheme:") {
         return RemoteFetchError::DisallowedScheme(rest.to_string());
     }
+    if let Some(rest) = tag.strip_prefix("err:host:") {
+        return RemoteFetchError::DisallowedHost(rest.to_string());
+    }
     let msg = tag.strip_prefix("err:network:").unwrap_or(tag);
     RemoteFetchError::CorsOrNetwork(msg.to_string())
 }
@@ -1643,15 +1730,61 @@ fn extract_authority_host(authority: &str) -> Result<&str, RemoteFetchError> {
 
 fn is_disallowed_host(host: &str) -> bool {
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower == "localhost"
+    if lower.is_empty()
+        || lower.contains('%')
+        || lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
+        || lower == "internal"
+        || lower.ends_with(".internal")
         || lower == "metadata.google.internal"
     {
         return true;
     }
+    if lower.starts_with("::ffff:") || lower.contains("::ffff:") {
+        return true;
+    }
+    if is_ambiguous_numeric_ipv4(&lower) {
+        return true;
+    }
     if let Ok(ip) = lower.parse::<IpAddr>() {
         return is_disallowed_ip(ip);
+    }
+    false
+}
+
+/// Reject WHATWG 1-to-4-part numeric IPv4 shorthands (`0x`, `127.0x.0x.1`, `10.0x.0x.1`,
+/// `192.168.0x.1`, `0x7f000001`, `2130706433`, `0177.0.0.1`, all-digit labels).
+fn is_ambiguous_numeric_ipv4(host_lower: &str) -> bool {
+    let parts: Vec<&str> = host_lower.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return false;
+    }
+    let all_numeric = parts.iter().all(|part| {
+        if part.is_empty() {
+            return false;
+        }
+        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            return hex.bytes().all(|b| b.is_ascii_hexdigit());
+        }
+        if part.len() > 1 && part.starts_with('0') && part.bytes().all(|b| matches!(b, b'0'..=b'7'))
+        {
+            return true;
+        }
+        part.bytes().all(|b| b.is_ascii_digit())
+    });
+    if all_numeric {
+        return true;
+    }
+    // Also reject any single label shaped like `^0[xX][0-9a-fA-F]*$` or all-digit label anywhere
+    // that could trigger legacy resolver ambiguities in the final position.
+    if let Some(last) = parts.last() {
+        if last.starts_with("0x") || last.starts_with("0X") {
+            let hex = &last[2..];
+            if hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return true;
+            }
+        }
     }
     false
 }
@@ -1664,17 +1797,30 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
 }
 
 fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, c, _] = v4.octets();
+    let is_cgnat = a == 100 && (64..=127).contains(&b);
+    let is_this_net = a == 0;
+    let is_doc = (a == 192 && b == 0 && c == 2)
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113);
+    let is_benchmark = a == 198 && (b == 18 || b == 19);
+    let is_reserved = a >= 240;
     v4.is_loopback()
         || v4.is_private()
         || v4.is_link_local()
         || v4.is_unspecified()
         || v4.is_broadcast()
         || v4.is_multicast()
+        || is_cgnat
+        || is_this_net
+        || is_doc
+        || is_benchmark
+        || is_reserved
 }
 
 fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return is_disallowed_ipv4(v4);
+    if v6.to_ipv4_mapped().is_some() {
+        return true;
     }
     let seg0 = v6.segments()[0];
     let is_ula = (seg0 & 0xfe00) == 0xfc00;
@@ -1835,10 +1981,132 @@ export function js_take_fetched_bytes() {
   return out;
 }
 
+export function js_now_iso8601() {
+  try {
+    return new Date().toISOString();
+  } catch (_) {
+    return "";
+  }
+}
+
+export function js_register_clean_exit_handlers(sentinelKey, metaKey) {
+  try {
+    if (typeof window === "undefined") return;
+    if (window.__ferric_clean_exit_registered) return;
+    window.__ferric_clean_exit_registered = true;
+    const markClean = () => {
+      try {
+        if (window.sessionStorage) {
+          window.sessionStorage.setItem("ferric.tab_clean_exit.v1", "1");
+        }
+      } catch (_) {}
+      try {
+        if (!window.localStorage) return;
+        window.localStorage.removeItem(sentinelKey);
+        const raw = window.localStorage.getItem(metaKey);
+        if (raw) {
+          const meta = JSON.parse(raw);
+          if (meta && typeof meta === "object") {
+            meta.session_active = false;
+            meta.clean_exit_utc = new Date().toISOString();
+            window.localStorage.setItem(metaKey, JSON.stringify(meta));
+          }
+        }
+      } catch (_) {}
+    };
+    window.addEventListener("beforeunload", markClean);
+    window.addEventListener("pagehide", markClean);
+  } catch (_) {}
+}
+
+function isDisallowedIpv4Octets(a, b, c) {
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && c === 2) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  return false;
+}
+
+function validateSafeRemoteUrlJs(rawUrl) {
+  let u;
+  try {
+    u = new URL(String(rawUrl));
+  } catch (_) {
+    return "err:network:invalid URL";
+  }
+  if (u.protocol !== "https:") {
+    return "err:scheme:redirect-downgrade";
+  }
+  if (u.username || u.password) {
+    return "err:network:credentials not allowed in remote URL";
+  }
+  const rawHost = String(u.hostname || "").toLowerCase().replace(/\.+$/, "");
+  if (!rawHost || rawHost.includes("%")) {
+    return "err:host:invalid";
+  }
+  if (rawHost.startsWith("[") && rawHost.endsWith("]")) {
+    const v6 = rawHost.slice(1, -1);
+    if (
+      v6 === "::" ||
+      v6 === "::1" ||
+      v6.includes("::ffff:") ||
+      v6.startsWith("fc") ||
+      v6.startsWith("fd") ||
+      v6.startsWith("fe8") ||
+      v6.startsWith("fe9") ||
+      v6.startsWith("fea") ||
+      v6.startsWith("feb") ||
+      v6.startsWith("ff")
+    ) {
+      return `err:host:${rawHost}`;
+    }
+    return null;
+  }
+  if (
+    rawHost === "localhost" ||
+    rawHost.endsWith(".localhost") ||
+    rawHost.endsWith(".local") ||
+    rawHost === "internal" ||
+    rawHost.endsWith(".internal")
+  ) {
+    return `err:host:${rawHost}`;
+  }
+  const parts = rawHost.split(".");
+  if (parts.length >= 1 && parts.length <= 4) {
+    const allNum = parts.every(
+      (p) => p.length > 0 && (/^0[xX][0-9a-fA-F]*$/.test(p) || /^0[0-7]+$/.test(p) || /^[0-9]+$/.test(p))
+    );
+    if (allNum) {
+      if (parts.length === 4 && parts.every((p) => /^(0|[1-9][0-9]*)$/.test(p))) {
+        const oct = parts.map((p) => Number(p));
+        if (oct.every((n) => n >= 0 && n <= 255) && isDisallowedIpv4Octets(oct[0], oct[1], oct[2])) {
+          return `err:host:${rawHost}`;
+        }
+        return null;
+      }
+      return `err:host:${rawHost}`;
+    }
+  }
+  const last = parts[parts.length - 1] || "";
+  if (/^0[xX][0-9a-fA-F]*$/.test(last)) {
+    return `err:host:${rawHost}`;
+  }
+  // Note: DNS-resolved private hosts rely on browser CORS / Private Network Access (PNA).
+  return null;
+}
+
 export async function js_fetch_https_bytes(url, maxBytes) {
   LAST_FETCH_BYTES = new Uint8Array(0);
-  if (!String(url).toLowerCase().startsWith("https://")) {
-    return "err:scheme:non-https";
+  const initialCheck = validateSafeRemoteUrlJs(url);
+  if (initialCheck !== null) {
+    return initialCheck === "err:scheme:redirect-downgrade"
+      ? "err:scheme:non-https"
+      : initialCheck;
   }
   let response;
   try {
@@ -1851,8 +2119,11 @@ export async function js_fetch_https_bytes(url, maxBytes) {
   } catch (err) {
     return `err:network:${err && err.message ? err.message : String(err)}`;
   }
-  if (response.url && !String(response.url).toLowerCase().startsWith("https://")) {
-    return "err:scheme:redirect-downgrade";
+  if (response.url) {
+    const redirectCheck = validateSafeRemoteUrlJs(response.url);
+    if (redirectCheck !== null) {
+      return redirectCheck;
+    }
   }
   if (!response.ok) {
     return `err:http:${response.status}:${response.statusText || ""}`;
@@ -1905,6 +2176,8 @@ export async function js_fetch_https_bytes(url, maxBytes) {
         fn js_local_storage_get(key: &str) -> Option<String>;
         fn js_local_storage_set(key: &str, value: &str) -> String;
         fn js_local_storage_remove(key: &str);
+        fn js_now_iso8601() -> String;
+        fn js_register_clean_exit_handlers(sentinel_key: &str, meta_key: &str);
         #[wasm_bindgen(catch)]
         pub fn js_download_blob(filename: &str, mime: &str, bytes: &[u8]) -> Result<(), JsValue>;
         pub fn js_get_location_hash() -> String;
@@ -1940,6 +2213,14 @@ export async function js_fetch_https_bytes(url, maxBytes) {
 
     pub fn local_storage_remove(key: &str) {
         js_local_storage_remove(key);
+    }
+
+    pub fn now_iso8601() -> String {
+        js_now_iso8601()
+    }
+
+    pub fn register_clean_exit_handlers(sentinel_key: &str, meta_key: &str) {
+        js_register_clean_exit_handlers(sentinel_key, meta_key);
     }
 }
 
@@ -2444,8 +2725,19 @@ mod tests {
             "https://172.16.1.2/a.ferric",
             "https://192.168.1.10/a.ferric",
             "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/a.ferric",
+            "https://127.0x.0x.1/a.ferric",
+            "https://0x/a.ferric",
+            "https://0X/a.ferric",
+            "https://10.0x.0x.1/a.ferric",
+            "https://192.168.0x.1/a.ferric",
+            "https://0x7f000001/a.ferric",
+            "https://2130706433/a.ferric",
+            "https://0177.0.0.1/a.ferric",
+            "https://metadata.internal/latest",
             "https://[::1]/a.ferric",
             "https://[::ffff:127.0.0.1]/a.ferric",
+            "https://[::ffff:7f00:1]/a.ferric",
             "https://[fe80::1]/a.ferric",
             "https://[fd00::1]/a.ferric",
         ] {
@@ -2474,5 +2766,67 @@ mod tests {
             parse_js_fetch_error("err:network:Failed to fetch"),
             RemoteFetchError::CorsOrNetwork(_)
         ));
+        assert_eq!(
+            parse_js_fetch_error("err:host:127.0x.0x.1"),
+            RemoteFetchError::DisallowedHost("127.0x.0x.1".to_string())
+        );
+    }
+
+    #[test]
+    fn test_recent_projects_caps_pinned_entries_at_20() {
+        let mut store = RecentProjectsStore::new();
+        for i in 0..25 {
+            store.add_or_touch(make_entry(
+                &format!("/pin/{i:02}.ferric"),
+                &format!("Pinned {i}"),
+                "2026-12-20T00:00:00Z",
+                true,
+            ));
+        }
+        assert_eq!(store.len(), MAX_RECENT_PROJECTS);
+        assert!(store.entries().iter().all(|e| e.pinned));
+        assert_eq!(store.entries()[0].path_or_id, "/pin/24.ferric");
+        assert_eq!(
+            store.entries()[MAX_RECENT_PROJECTS - 1].path_or_id,
+            "/pin/05.ferric"
+        );
+    }
+
+    #[test]
+    fn test_recovery_timestamps_and_simulated_pagehide_clean_exit() {
+        let now = current_utc_iso8601();
+        assert!(
+            is_valid_iso8601_utc(&now),
+            "expected valid RFC-3339 UTC timestamp, got {now:?}"
+        );
+        assert_eq!(format_unix_secs_iso8601(0), "1970-01-01T00:00:00Z");
+
+        // Passing an empty saved_utc auto-populates a real ISO-8601 UTC timestamp.
+        let mut mem = CrashRecoveryStore::new_in_memory(None);
+        mem.mark_session_active(&now).expect("mark active");
+        assert!(mem.has_unclean_exit());
+        mem.save_recovery_snapshot("Untitled", None, "", 1_000, true, b"payload")
+            .expect("save snapshot");
+        let saved_utc = &mem.list_recovery_snapshots()[0].saved_utc;
+        assert!(
+            is_valid_iso8601_utc(saved_utc),
+            "empty saved_utc must be filled with valid ISO-8601 UTC, got {saved_utc:?}"
+        );
+
+        // Simulate web beforeunload/pagehide clean-exit metadata transition.
+        let active_meta_json = mem.metadata().to_json_string().expect("serialize meta");
+        let cleaned_json = apply_clean_exit_to_meta_json(&active_meta_json, "2026-12-20T12:34:56Z")
+            .expect("apply clean exit");
+        let cleaned = RecoveryStateMetadata::from_json_str(&cleaned_json).expect("parse meta");
+        assert!(!cleaned.session_active);
+        assert_eq!(
+            cleaned.clean_exit_utc.as_deref(),
+            Some("2026-12-20T12:34:56Z")
+        );
+
+        // Mark clean exit also removes the sentinel so reload shows no false recovery prompt.
+        mem.mark_clean_exit("2026-12-20T12:34:56Z")
+            .expect("mark clean exit");
+        assert!(!mem.has_unclean_exit());
     }
 }

@@ -755,12 +755,34 @@ impl ProjectHubModalState {
     }
 }
 
+fn starter_display_title(sp: &StartingPointInfo) -> &str {
+    if sp.id == "protein-gb1-idp-hn" {
+        "GB1 Backbone (56 aa)"
+    } else {
+        sp.title.as_str()
+    }
+}
+
+fn starter_display_tags(sp: &StartingPointInfo) -> Vec<&str> {
+    if sp.id == "protein-gb1-idp-hn" {
+        sp.tags
+            .iter()
+            .filter(|t| t.as_str() != "idp")
+            .map(String::as_str)
+            .collect()
+    } else {
+        sp.tags.iter().map(String::as_str).collect()
+    }
+}
+
 fn draw_starter_card(
     ui: &mut egui::Ui,
     pal: &ModalPalette,
     sp: &StartingPointInfo,
     cmds: &mut Vec<ProjectHubUiCommand>,
 ) {
+    let title = starter_display_title(sp);
+    let tags = starter_display_tags(sp);
     ui.push_id(sp.id.as_str(), |ui| {
         egui::Frame::group(ui.style())
             .fill(pal.card_fill)
@@ -769,34 +791,42 @@ fn draw_starter_card(
             .inner_margin(egui::Margin::symmetric(8, 5))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(egui::RichText::new(&sp.title).size(TYPE_BODY_PX).strong());
-                ui.label(
-                    egui::RichText::new(&sp.description)
-                        .size(TYPE_CAPTION_PX)
-                        .weak(),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
-                    for tag in &sp.tags {
-                        draw_badge(ui, tag, pal.badge_fill, pal.badge_fg);
-                    }
-                });
-                ui.label(
-                    egui::RichText::new(&sp.id)
-                        .size(TYPE_CAPTION_PX)
-                        .monospace()
-                        .weak(),
-                );
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(format!("Launch {}", sp.title))
-                            .on_hover_text(format!("Open starting point {}", sp.id))
-                            .clicked()
-                        {
-                            cmds.push(ProjectHubUiCommand::OpenStarter(sp.id.clone()));
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(title).size(TYPE_BODY_PX).strong())
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&sp.description)
+                                .size(TYPE_CAPTION_PX)
+                                .weak(),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                        for tag in tags {
+                            draw_badge(ui, tag, pal.badge_fill, pal.badge_fg);
                         }
+                    });
+                    ui.label(
+                        egui::RichText::new(&sp.id)
+                            .size(TYPE_CAPTION_PX)
+                            .monospace()
+                            .weak(),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(format!("Launch {title}"))
+                                .on_hover_text(format!("Open starting point {}", sp.id))
+                                .clicked()
+                            {
+                                cmds.push(ProjectHubUiCommand::OpenStarter(sp.id.clone()));
+                            }
+                        });
                     });
                 });
             });
@@ -808,6 +838,9 @@ fn starter_matches_query(sp: &StartingPointInfo, query_lower: &str) -> bool {
         return true;
     }
     sp.id.to_ascii_lowercase().contains(query_lower)
+        || starter_display_title(sp)
+            .to_ascii_lowercase()
+            .contains(query_lower)
         || sp.title.to_ascii_lowercase().contains(query_lower)
         || sp.category.to_ascii_lowercase().contains(query_lower)
         || sp.description.to_ascii_lowercase().contains(query_lower)
@@ -901,6 +934,11 @@ pub struct SaveProjectModalState {
     pub lossy_bit_grooming: bool,
     pub keep_mantissa_bits: u8,
     pub sanitize_for_blind_review: bool,
+    /// When `true` (always on `wasm32`), disables `StorageMode::Linked`.
+    pub linked_mode_disabled: bool,
+    /// On desktop, set when live in-memory spectra lack a backing file path on disk so `Linked`
+    /// mode emits a prominent data-loss warning.
+    pub has_unbacked_spectra_for_link: bool,
     pub validation_error: Option<String>,
 }
 
@@ -919,6 +957,8 @@ impl Default for SaveProjectModalState {
             lossy_bit_grooming: false,
             keep_mantissa_bits: DEFAULT_BIT_GROOM_KEEP_MANTISSA_BITS,
             sanitize_for_blind_review: false,
+            linked_mode_disabled: cfg!(target_arch = "wasm32"),
+            has_unbacked_spectra_for_link: false,
             validation_error: None,
         }
     }
@@ -948,7 +988,14 @@ impl SaveProjectModalState {
             ProjectKind::Template => ProjectKind::Template,
             ProjectKind::Project | ProjectKind::StartingPoint => ProjectKind::Project,
         };
-        self.storage_mode = storage_mode;
+        self.storage_mode =
+            if self.linked_mode_disabled && matches!(storage_mode, StorageMode::Linked) {
+                StorageMode::AutoHybrid {
+                    max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+                }
+            } else {
+                storage_mode
+            };
         self.validation_error = None;
         self.open = true;
     }
@@ -957,6 +1004,14 @@ impl SaveProjectModalState {
     pub fn build_request(&self) -> SaveProjectRequest {
         let title = self.title.trim().to_string();
         let is_template = matches!(self.kind, ProjectKind::Template);
+        let storage_mode =
+            if self.linked_mode_disabled && matches!(self.storage_mode, StorageMode::Linked) {
+                StorageMode::AutoHybrid {
+                    max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+                }
+            } else {
+                self.storage_mode
+            };
         SaveProjectRequest {
             suggested_filename: sanitize_download_filename(&title, is_template),
             title,
@@ -964,7 +1019,7 @@ impl SaveProjectModalState {
             authors: parse_csv_list(&self.authors_text),
             tags: parse_csv_list(&self.tags_text),
             kind: self.kind,
-            storage_mode: self.storage_mode,
+            storage_mode,
             lossy_bit_grooming: self.lossy_bit_grooming,
             keep_mantissa_bits: self.keep_mantissa_bits,
             sanitize_for_blind_review: self.sanitize_for_blind_review,
@@ -1103,13 +1158,27 @@ impl SaveProjectModalState {
                             {
                                 self.storage_mode = StorageMode::Embedded;
                             }
-                            if ui
-                                .radio(matches!(self.storage_mode, StorageMode::Linked), "Linked")
-                                .on_hover_text(
-                                    "Store relative links and SHA-256 digests only (smallest archive)",
-                                )
-                                .clicked()
+                            if self.linked_mode_disabled
+                                && matches!(self.storage_mode, StorageMode::Linked)
                             {
+                                self.storage_mode = StorageMode::AutoHybrid {
+                                    max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+                                };
+                            }
+                            let linked_btn = ui
+                                .add_enabled(
+                                    !self.linked_mode_disabled,
+                                    egui::RadioButton::new(
+                                        matches!(self.storage_mode, StorageMode::Linked),
+                                        "Linked",
+                                    ),
+                                )
+                                .on_hover_text(if self.linked_mode_disabled {
+                                    "Linked mode requires desktop filesystem paths and is disabled in the browser"
+                                } else {
+                                    "Store relative links and SHA-256 digests only (smallest archive)"
+                                });
+                            if !self.linked_mode_disabled && linked_btn.clicked() {
                                 self.storage_mode = StorageMode::Linked;
                             }
                             if ui
@@ -1125,6 +1194,27 @@ impl SaveProjectModalState {
                                 self.storage_mode = StorageMode::Compact;
                             }
                         });
+                        if self.linked_mode_disabled {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Linked mode requires desktop filesystem paths and is disabled in the browser. Use Auto-Hybrid, Embedded, or Compact.",
+                                )
+                                .size(TYPE_CAPTION_PX)
+                                .weak(),
+                            );
+                        } else if matches!(self.storage_mode, StorageMode::Linked)
+                            && self.has_unbacked_spectra_for_link
+                        {
+                            ui.add_space(4.0);
+                            draw_notice_banner(
+                                ui,
+                                "Warning — In-Memory Spectra Have No Backing Path on Disk",
+                                "One or more loaded spectra do not have a backing file on disk. Saving in Linked mode will not embed raw arrays (recipe spectra are preserved). Use Embedded or Auto-Hybrid to keep all spectrum data.",
+                                pal.warn_bg,
+                                pal.warn_fg,
+                            );
+                        }
 
                         ui.add_space(8.0);
 
@@ -1160,7 +1250,7 @@ impl SaveProjectModalState {
                             draw_notice_banner(
                                 ui,
                                 "Lossy Quantization Disclosure (Zender, 2016)",
-                                "Retains 12 of 23 IEEE-754 f32 mantissa bits (~3.6 decimal digits; relative error up to ~1.2e-4) using alternating bit-shaving/setting before XOR-shuffle Deflate. Not bit-exact; avoid for archival quantitative integration.",
+                                "Retains 12 of 23 IEEE-754 f32 mantissa bits (~3.6 decimal digits; up to 2^-12 (≈ 2.44e-4) max relative error (mean bias ~1e-8)) using alternating bit-shaving/setting before XOR-shuffle Deflate. Not bit-exact; avoid for archival quantitative integration.",
                                 pal.warn_bg,
                                 pal.warn_fg,
                             );
@@ -1246,6 +1336,8 @@ pub struct ShareLinkModalState {
     /// Optional encoded byte length reported by `encode_share_fragment` when the fragment exceeds
     /// the 64 KiB cap and is not held verbatim in `fragment`.
     pub reported_fragment_bytes: Option<usize>,
+    /// Non-empty when share-link encoding failed (prevents showing a misleading green badge).
+    pub encode_error: Option<String>,
     pub status_message: Option<String>,
 }
 
@@ -1257,6 +1349,7 @@ impl Default for ShareLinkModalState {
             fragment: String::new(),
             sanitize: true,
             reported_fragment_bytes: None,
+            encode_error: None,
             status_message: None,
         }
     }
@@ -1279,8 +1372,27 @@ impl ShareLinkModalState {
         self.base_url = base_url.into();
         self.fragment = fragment.into();
         self.reported_fragment_bytes = reported_bytes;
+        self.encode_error = None;
         self.sanitize = sanitize;
         self.status_message = None;
+        self.open = true;
+    }
+
+    /// Open the modal in an explicit error / over-limit state with the attempted byte count when known.
+    pub fn open_with_error(
+        &mut self,
+        base_url: impl Into<String>,
+        error_msg: impl Into<String>,
+        attempted_bytes: Option<usize>,
+        sanitize: bool,
+    ) {
+        self.base_url = base_url.into();
+        self.fragment.clear();
+        self.reported_fragment_bytes = attempted_bytes;
+        let msg = error_msg.into();
+        self.encode_error = Some(msg.clone());
+        self.sanitize = sanitize;
+        self.status_message = Some(msg);
         self.open = true;
     }
 
@@ -1326,26 +1438,39 @@ impl ShareLinkModalState {
                 let pal = ModalPalette::from_visuals(ui.visuals());
                 let byte_len = self.fragment_byte_len();
                 let level = classify_share_budget(byte_len);
+                let has_encode_error = self.encode_error.is_some();
 
-                let (bar_bg, bar_fg, status_title, status_body) = match level {
-                    ShareBudgetLevel::Ok => (
-                        pal.ok_bg,
-                        pal.ok_fg,
-                        "Compact Share Link (< 8 KiB)",
-                        "Safe to paste into browsers, email, and messaging apps with no server upload.",
-                    ),
-                    ShareBudgetLevel::Warning => (
-                        pal.warn_bg,
-                        pal.warn_fg,
-                        "Large Share Link (8-64 KiB Warning)",
-                        "Some browsers or chat apps may truncate long URL fragments. Consider downloading a .ferric file for reliable sharing.",
-                    ),
-                    ShareBudgetLevel::OverCap => (
+                let (bar_bg, bar_fg, status_title, status_body) = if level == ShareBudgetLevel::OverCap
+                {
+                    (
                         pal.err_bg,
                         pal.err_fg,
                         "Over 64 KiB Cap - Download .ferric Instead",
                         "This project exceeds the 64 KiB #p=v1: URL fragment limit. Download a .ferric project file to share it cleanly.",
-                    ),
+                    )
+                } else if let Some(ref err) = self.encode_error {
+                    (
+                        pal.err_bg,
+                        pal.err_fg,
+                        "Share Link Encoding Failed",
+                        err.as_str(),
+                    )
+                } else {
+                    match level {
+                        ShareBudgetLevel::Ok => (
+                            pal.ok_bg,
+                            pal.ok_fg,
+                            "Compact Share Link (< 8 KiB)",
+                            "Safe to paste into browsers, email, and messaging apps with no server upload.",
+                        ),
+                        ShareBudgetLevel::Warning => (
+                            pal.warn_bg,
+                            pal.warn_fg,
+                            "Large Share Link (8-64 KiB Warning)",
+                            "Some browsers or chat apps may truncate long URL fragments. Consider downloading a .ferric file for reliable sharing.",
+                        ),
+                        ShareBudgetLevel::OverCap => unreachable!(),
+                    }
                 };
 
                 ui.label(
@@ -1403,6 +1528,9 @@ impl ShareLinkModalState {
                 ui.label(egui::RichText::new("URL Preview:").size(TYPE_BODY_PX));
                 let preview = if level == ShareBudgetLevel::OverCap {
                     "(fragment exceeds 64 KiB hard limit - download a .ferric file instead)".to_string()
+                } else if has_encode_error {
+                    "(share link unavailable — resolve the error above or download a .ferric file)"
+                        .to_string()
                 } else {
                     let mut text = self.full_url_preview();
                     if text.len() > 280 {
@@ -1464,8 +1592,9 @@ impl ShareLinkModalState {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let can_copy =
-                            level != ShareBudgetLevel::OverCap && !self.fragment.is_empty();
+                        let can_copy = !has_encode_error
+                            && level != ShareBudgetLevel::OverCap
+                            && !self.fragment.is_empty();
                         if ui
                             .add_enabled(can_copy, egui::Button::new("Copy Share Link"))
                             .clicked()

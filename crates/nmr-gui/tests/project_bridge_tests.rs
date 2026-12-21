@@ -388,7 +388,41 @@ fn all_eight_starting_points_hydrate_and_apply_cleanly() {
                 assert!(summary.restored_atoms >= 10);
                 assert!(summary.restored_bonds >= 10);
                 assert_eq!(summary.restored_traces, 1);
-                assert_eq!(stack.traces[0].len(), 4_096);
+                assert_eq!(stack.traces[0].len(), 32_768);
+                let expected_h = if starter_id == "small-mol-aspirin-1h-13c" {
+                    8.0
+                } else {
+                    18.0
+                };
+                assert!(
+                    (stack.target_total_protons - expected_h).abs() < 1e-6,
+                    "{starter_id} expected target_total_protons={expected_h}, got {}",
+                    stack.target_total_protons
+                );
+                let sum_h: f64 = (0..stack.roi_regions.len())
+                    .map(|i| stack.normalized_roi_integral(i))
+                    .sum();
+                assert!(
+                    (sum_h - expected_h).abs() <= 0.5,
+                    "{starter_id} expected calibrated ROI sum ~{expected_h}H (±0.5H), got {sum_h:.3}H"
+                );
+                let has_nonzero_arom_j = stack.detected_multiplets.iter().any(|m| {
+                    (6.8..=8.4).contains(&m.center_ppm) && m.j_values_hz().iter().any(|&j| j > 1.0)
+                });
+                assert!(
+                    has_nonzero_arom_j,
+                    "{starter_id} must exhibit non-zero aromatic J couplings, got multiplets: {:?}",
+                    stack
+                        .detected_multiplets
+                        .iter()
+                        .map(|m| (m.center_ppm, m.j_values_hz()))
+                        .collect::<Vec<_>>()
+                );
+            }
+            "protein-gb1-idp-hn" => {
+                assert_eq!(loaded.title, "GB1 Backbone (56 aa)");
+                assert!(!loaded.tags.iter().any(|t| t == "idp"));
+                assert!(!loaded.spectra.is_empty());
             }
             "blank-small-molecule" => {
                 assert!(summary.restored_small_molecule);
@@ -480,6 +514,32 @@ fn share_link_round_trips_and_stays_under_8kib() {
 
     assert!(project_from_share_fragment("#unrelated").is_err());
     assert!(project_from_share_fragment("").is_err());
+}
+
+#[test]
+fn share_link_from_populated_protein_and_small_mol_demo_stays_under_8kib() {
+    let (mut session, stack, octet) = build_ethyl_2_acetoxybenzoate_workbench();
+    // Simulate default demo session carrying 700+ unrelated Ubiquitin protein peaks.
+    for i in 0..700 {
+        session.peaks.push(nmr_core::peaks::Peak::hsqc(
+            6.5 + (i % 40) as f64 * 0.08,
+            105.0 + (i % 30) as f64 * 0.9,
+        ));
+    }
+    let link = create_share_link_from_workbench(
+        "https://ferric.nmr.example/",
+        &session,
+        &stack,
+        &octet,
+        "Default Demo Share",
+        true,
+    )
+    .expect("create share link from populated default demo");
+    assert!(
+        link.byte_len < SHARE_FRAGMENT_WARN_BYTES,
+        "default demo share link must stay < 8 KiB, got {} B",
+        link.byte_len
+    );
 }
 
 #[test]

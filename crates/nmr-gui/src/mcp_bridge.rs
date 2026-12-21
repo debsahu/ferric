@@ -3979,7 +3979,7 @@ fn dispatch_mcp_jsonrpc_object(
                         || wb_action == WorkbenchAction::OpenProjectFile
                     {
                         let reason = if wb_action == WorkbenchAction::OpenProjectFile {
-                            "Use the project_open MCP tool to load sandboxed .ferric projects"
+                            "Open .ferric projects from the GUI (File -> Open / Project Hub), or use shipped MCP tools project_inspect / project_create"
                                 .to_string()
                         } else {
                             "Use run_workbench_workflow(action='load_study_folder', path=..., confirm=true) to load sandboxed datasets via MCP".to_string()

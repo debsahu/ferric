@@ -5,7 +5,7 @@
 //! (`docs/specs/25-projects-save-files-and-shareable-starting-points.md`, zero emojis).
 
 use eframe::egui;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use nmr_core::archive_io::{ArrayCodec, DEFAULT_BIT_GROOM_KEEP_MANTISSA_BITS};
 use nmr_core::project::{
     builtin_starting_points, ProjectKind, SanitizeOptions, StorageMode, BUILTIN_STARTING_POINT_IDS,
@@ -85,7 +85,12 @@ fn test_project_hub_all_8_starters_launch_and_filter() {
             st.cmds.extend(emitted);
         });
         harness.run();
-        let btn_label = format!("Launch {}", sp.title);
+        let expected_title = if sp.id == "protein-gb1-idp-hn" {
+            "GB1 Backbone (56 aa)"
+        } else {
+            sp.title.as_str()
+        };
+        let btn_label = format!("Launch {expected_title}");
         harness.get_by_label(&btn_label).click();
         harness.run();
         assert_eq!(
@@ -381,6 +386,67 @@ fn test_save_project_modal_flags_codec_disclosure_and_validation() {
     assert!(req.sanitize_for_blind_review);
     assert_eq!(req.sanitize_options(), Some(SanitizeOptions::default()));
     assert_eq!(req.suggested_filename, "Lab_Backbone_SOP.ferric-template");
+
+    // Verify 2^-12 (≈ 2.44e-4) bit-grooming disclosure and B4-gui Linked warnings/disabling.
+    let mut web_modal = SaveProjectModalState::new();
+    web_modal.linked_mode_disabled = true;
+    web_modal.open_with_defaults(
+        "Web Save",
+        "",
+        &[],
+        &[],
+        ProjectKind::Project,
+        StorageMode::Linked,
+    );
+    assert!(
+        !matches!(web_modal.storage_mode, StorageMode::Linked),
+        "linked_mode_disabled must clamp Linked away when opening modal"
+    );
+    let mut web_h = build_harness(
+        State {
+            modal: web_modal,
+            cmds: Vec::new(),
+        },
+        |ctx, st| {
+            st.cmds.extend(st.modal.show(ctx));
+        },
+    );
+    web_h.run();
+    assert!(web_h
+        .query_by_label("Linked")
+        .expect("Linked radio rendered")
+        .accesskit_node()
+        .is_disabled());
+    assert!(web_h
+        .query_by_label(
+            "Linked mode requires desktop filesystem paths and is disabled in the browser. Use Auto-Hybrid, Embedded, or Compact."
+        )
+        .is_some());
+
+    let mut desk_modal = SaveProjectModalState::new();
+    desk_modal.linked_mode_disabled = false;
+    desk_modal.has_unbacked_spectra_for_link = true;
+    desk_modal.open_with_defaults(
+        "Desktop Save",
+        "",
+        &[],
+        &[],
+        ProjectKind::Project,
+        StorageMode::Linked,
+    );
+    let mut desk_h = build_harness(
+        State {
+            modal: desk_modal,
+            cmds: Vec::new(),
+        },
+        |ctx, st| {
+            st.cmds.extend(st.modal.show(ctx));
+        },
+    );
+    desk_h.run();
+    assert!(desk_h
+        .query_by_label("Warning — In-Memory Spectra Have No Backing Path on Disk")
+        .is_some());
 }
 
 #[test]
@@ -476,6 +542,57 @@ fn test_share_link_modal_budget_green_warning_and_over_cap_states() {
         over_harness.state().cmds.is_empty(),
         "over-cap Copy Share Link must be disabled and emit no command"
     );
+
+    // 4. Error state with attempted byte count (e.g. 76,184 B) shows actual count + red Over-Cap
+    //    badge and NEVER shows 0 B or green "Compact Share Link (< 8 KiB)".
+    let mut err_modal = ShareLinkModalState::new();
+    err_modal.open_with_error(
+        "https://ferric.app/",
+        "share fragment length 76184 bytes exceeds hard limit 65536 bytes",
+        Some(76_184),
+        true,
+    );
+    let mut err_harness = build_harness(
+        State {
+            modal: err_modal,
+            cmds: Vec::new(),
+        },
+        |ctx, st| {
+            let emitted = st.modal.show(ctx);
+            st.cmds.extend(emitted);
+        },
+    );
+    err_harness.run();
+    assert!(err_harness
+        .query_by_label("Over 64 KiB Cap - Download .ferric Instead")
+        .is_some());
+    assert!(err_harness
+        .query_by_label("Compact Share Link (< 8 KiB)")
+        .is_none());
+    assert!(err_harness
+        .query_by_label("Link size: 74.4 KiB (76184 B) / 64.0 KiB (65536 B)")
+        .is_some());
+
+    // 5. Generic encode error without byte count must also never show green "safe to paste".
+    let mut gen_err_modal = ShareLinkModalState::new();
+    gen_err_modal.open_with_error("https://ferric.app/", "serialization failed", None, true);
+    let mut gen_err_harness = build_harness(
+        State {
+            modal: gen_err_modal,
+            cmds: Vec::new(),
+        },
+        |ctx, st| {
+            let emitted = st.modal.show(ctx);
+            st.cmds.extend(emitted);
+        },
+    );
+    gen_err_harness.run();
+    assert!(gen_err_harness
+        .query_by_label("Share Link Encoding Failed")
+        .is_some());
+    assert!(gen_err_harness
+        .query_by_label("Compact Share Link (< 8 KiB)")
+        .is_none());
 }
 
 #[test]
@@ -527,6 +644,11 @@ fn test_remote_import_confirm_modal_valid_confirm_and_ssrf_refusal() {
         "https://10.0.0.5/ubq.ferric",
         "https://192.168.1.20/ubq.ferric",
         "https://169.254.169.254/latest/meta-data",
+        "https://127.0x.0x.1/",
+        "https://0x/",
+        "https://10.0x.0x.1/",
+        "https://192.168.0x.1/",
+        "https://[::ffff:127.0.0.1]/",
         "https://2130706433/ubq.ferric",
         "https://0x7f000001/ubq.ferric",
         "https://user:pass@example.org/ubq.ferric",

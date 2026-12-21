@@ -3163,4 +3163,48 @@ fn test_individual_peak_flag_drag_and_undo_button_and_cmd_z() {
         after_cmd_z, init_peak_ppms,
         "Cmd/Ctrl+Z must restore moved peak to its original ppm"
     );
+    if let Some(sel) = wb.state().stack.selected_peak_idx {
+        let sel_ppm = wb.state().stack.picked_peaks[sel].ppm;
+        assert!(
+            (wb.state().stack.custom_ref_target_ppm - sel_ppm).abs() < 1e-6,
+            "Target δ must refresh after undoing peak move (got {}, expected {})",
+            wb.state().stack.custom_ref_target_ppm,
+            sel_ppm
+        );
+    }
+}
+
+#[test]
+fn test_blank_small_molecule_starter_renders_3_frames_without_panic() {
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{apply_project_to_workbench, hydrate_builtin_starting_point};
+
+    let proj = hydrate_builtin_starting_point("blank-small-molecule")
+        .expect("hydrate blank-small-molecule starter");
+    let mut session = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    let summary = apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
+        .expect("apply blank-small-molecule starter");
+    assert!(summary.restored_small_molecule);
+    assert!(stack.traces.is_empty());
+
+    struct BlankState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 760.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut BlankState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            BlankState { stack, octet },
+        );
+    for _ in 0..3 {
+        harness.run();
+    }
+    assert!(harness.state().stack.traces.is_empty());
 }

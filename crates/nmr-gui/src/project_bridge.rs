@@ -19,7 +19,7 @@ use nmr_core::archive_io::{ArrayCodec, FERRIC_PROJECT_MIME, FERRIC_TEMPLATE_MIME
 use nmr_core::dossier_export::ResidualAudit1D;
 use nmr_core::evidence_graph::{EvidenceGraph, ExperimentKind};
 use nmr_core::multiplet::{MultipletAnalysis, PublicationStyle};
-use nmr_core::nmr1d::{fft_1d, synthesize_fid_1d, Experiment1DKind, Spectrum1D, SyntheticLine1D};
+use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
 use nmr_core::octet_assign::AutoAssign1DResult;
 use nmr_core::octet_mol::{clean_2d, parse_smiles, BondKind, Molecule};
 use nmr_core::octet_render::{
@@ -31,7 +31,10 @@ use nmr_core::project::{
     AssetStorage, FerricProject, ProjectKind, ProvenanceEvent, RegenerateRecipe, SanitizeOptions,
     SpectrumAsset, StorageMode, DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES, PROJECT_SCHEMA_VERSION,
 };
-use nmr_core::qm_multiplet::{CouplingSignStatus, MultipletFitModel, QmFitResult};
+use nmr_core::qm_multiplet::{
+    simulate_qm_transitions, CouplingSignStatus, MultipletFitModel, QmCoupling, QmFitResult,
+    QmSpin, QmSpinSystem,
+};
 use nmr_core::session::WorkbenchSessionState;
 use nmr_core::spectrum::AxisPpm;
 use nmr_core::torsion_db::sha256_hex;
@@ -43,10 +46,10 @@ use crate::project_io::{
     parse_project_hash_fragment, URL_FRAGMENT_PREFIX,
 };
 use crate::stack1d_panel::{
-    default_trace_color, AlignmentInterval, AlignmentScope, BaselineModelChoice1d, CovariateKind,
-    CrossPeak2dLink, DifferenceAlphaMode, FittedSignalRecord, InspectorTab1d, Peak1dEntry,
-    PivotMode1d, ResidualWindowSummary, RoiRatioFormula, RoiRegion1d, SavedTraceCuration1d,
-    Stack1dState, Stack1dViewMode, StructureHTopology, ToolMode1d, Trace1d,
+    default_trace_color, integrate_trace_region_f64, AlignmentInterval, AlignmentScope,
+    BaselineModelChoice1d, CovariateKind, CrossPeak2dLink, DifferenceAlphaMode, FittedSignalRecord,
+    InspectorTab1d, Peak1dEntry, PivotMode1d, ResidualWindowSummary, RoiRatioFormula, RoiRegion1d,
+    SavedTraceCuration1d, Stack1dState, Stack1dViewMode, StructureHTopology, ToolMode1d, Trace1d,
 };
 use crate::workbook::build_showcase_small_molecule_1h_trace;
 
@@ -1666,6 +1669,7 @@ pub fn hydrate_builtin_starting_point(starter_id: &str) -> Result<FerricProject,
             stack1d.target_total_protons = 12.0;
             stack1d.solvent_choice = "CDCl3".to_string();
             stack1d.small_mol_3zone_mode = true;
+            calibrate_stack1d_roi_scale(&mut stack1d, 12.0);
             stack1d.fit_full_ppm_bounds();
             stack1d.refresh_active_trace_peaks_and_multiplets();
             stack1d.analyze_active_trace_multiplets();
@@ -1707,20 +1711,6 @@ pub fn hydrate_builtin_starting_point(starter_id: &str) -> Result<FerricProject,
                 .and_then(|v| v.get("field_mhz"))
                 .and_then(Value::as_f64)
                 .unwrap_or(400.0);
-            let seed_peaks: Vec<(f64, f64)> = base
-                .small_molecule
-                .as_ref()
-                .and_then(|v| v.get("seed_1h_peaks"))
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| {
-                            let pair = p.as_array()?;
-                            Some((pair.first()?.as_f64()?, pair.get(1)?.as_f64()?))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
 
             let mut mol = parse_smiles(&smiles)
                 .map_err(|e| format!("failed to parse starter SMILES {smiles:?}: {e}"))?;
@@ -1736,26 +1726,21 @@ pub fn hydrate_builtin_starting_point(starter_id: &str) -> Result<FerricProject,
             octet.fit_camera_to_scene();
             octet.recompute_live_analytics();
 
-            let trace = synthesize_starter_1h_trace(
-                &format!("{starter_id}_1h"),
-                &format!("{} ¹H", base.title),
-                field_mhz,
-                &solvent,
-                &seed_peaks,
-            );
+            let (trace, rois, target_h) = if starter_id == "small-mol-aspirin-1h-13c" {
+                build_aspirin_starter_1h_trace(&base.title, field_mhz, &solvent)
+            } else {
+                build_ibuprofen_starter_1h_trace(&base.title, field_mhz, &solvent)
+            };
             let mut stack1d = Stack1dState::with_traces(vec![trace]);
+            stack1d.ref_trace_idx = 0;
             stack1d.solvent_choice = solvent;
             stack1d.small_mol_3zone_mode = true;
-            stack1d.target_total_protons = seed_peaks.iter().map(|(_, area)| area).sum();
-            stack1d.roi_regions = seed_peaks
-                .iter()
-                .enumerate()
-                .map(|(i, &(ppm, area))| {
-                    RoiRegion1d::new(format!("H{} ({area:.0}H)", i + 1), ppm - 0.08, ppm + 0.08)
-                })
-                .collect();
+            stack1d.target_total_protons = target_h;
+            stack1d.roi_regions = rois;
+            calibrate_stack1d_roi_scale(&mut stack1d, target_h);
             stack1d.fit_full_ppm_bounds();
             stack1d.refresh_active_trace_peaks_and_multiplets();
+            stack1d.analyze_active_trace_multiplets();
             stack1d.sync_from_octet_workbench(&octet, &[]);
 
             let (snap, mut assets) = SmallMolSnapshot::capture(&stack1d, &octet, None)?;
@@ -1769,6 +1754,14 @@ pub fn hydrate_builtin_starting_point(starter_id: &str) -> Result<FerricProject,
             base.storage_mode = StorageMode::AutoHybrid {
                 max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
             };
+            base.sync_manifest();
+            Ok(base)
+        }
+        "protein-gb1-idp-hn" => {
+            // GB1 is a folded beta-grasp domain, not an IDP; keep the legacy ID for compatibility.
+            base.title = "GB1 Backbone (56 aa)".to_string();
+            base.session.protein_name = "GB1".to_string();
+            base.tags.retain(|t| t != "idp");
             base.sync_manifest();
             Ok(base)
         }
@@ -1812,7 +1805,21 @@ pub fn create_share_link_from_workbench(
         .validate_invariants()
         .map_err(|e| format!("invalid workbench session state: {e}"))?;
 
-    let mut project = FerricProject::new("share-snapshot", title, session.clone());
+    let is_small_mol_share = !octet.scene.is_empty()
+        || !stack1d.traces.is_empty()
+        || !stack1d.picked_peaks.is_empty()
+        || !stack1d.roi_regions.is_empty();
+    let share_session = if is_small_mol_share {
+        // Strip unrelated protein peak/assignment tables so default small-molecule demo links stay < 8 KiB.
+        WorkbenchSessionState {
+            protein_name: session.protein_name.clone(),
+            chain_code: session.chain_code.clone(),
+            ..WorkbenchSessionState::default()
+        }
+    } else {
+        session.clone()
+    };
+    let mut project = FerricProject::new("share-snapshot", title, share_session);
     project.kind = ProjectKind::StartingPoint;
     project.storage_mode = StorageMode::Compact;
 
@@ -2063,39 +2070,239 @@ fn molecule_to_render_scene(mol: &Molecule) -> RenderScene {
     scene
 }
 
-fn synthesize_starter_1h_trace(
-    id: &str,
-    label: &str,
+fn add_complex_lorentzian(
+    real: &mut [f64],
+    imag: &mut [f64],
+    axis: &AxisPpm,
+    center_ppm: f64,
+    fwhm_hz: f64,
+    integral_area: f64,
+) {
+    let mhz = axis.obs_mhz.max(60.0);
+    let gamma_ppm = (0.5 * fwhm_hz / mhz).max(1e-6);
+    let g2 = gamma_ppm * gamma_ppm;
+    let inv_pi = 1.0 / std::f64::consts::PI;
+    for (i, (r_slot, im_slot)) in real
+        .iter_mut()
+        .zip(imag.iter_mut())
+        .take(axis.size)
+        .enumerate()
+    {
+        let dp = axis.index_to_ppm(i as f64) - center_ppm;
+        let denom = dp * dp + g2;
+        *r_slot += integral_area * inv_pi * gamma_ppm / denom;
+        *im_slot += integral_area * inv_pi * (-dp) / denom;
+    }
+}
+
+fn add_qm_spin_system_complex(
+    real: &mut [f64],
+    imag: &mut [f64],
+    axis: &AxisPpm,
+    system: &QmSpinSystem,
+    fwhm_hz: f64,
+) {
+    let transitions =
+        simulate_qm_transitions(system, 1e-6).expect("starter QM spin system must validate");
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(transitions.len());
+    for tr in transitions {
+        if let Some((last_ppm, last_amp)) = merged.last_mut() {
+            if (*last_ppm - tr.shift_ppm).abs() <= 1e-7 {
+                let total = *last_amp + tr.intensity;
+                if total > 0.0 {
+                    *last_ppm = (*last_ppm * *last_amp + tr.shift_ppm * tr.intensity) / total;
+                    *last_amp = total;
+                }
+                continue;
+            }
+        }
+        merged.push((tr.shift_ppm, tr.intensity));
+    }
+    for (shift_ppm, intensity) in merged {
+        add_complex_lorentzian(real, imag, axis, shift_ppm, fwhm_hz, intensity);
+    }
+}
+
+fn add_deterministic_1h_noise(real: &mut [f64], seed: u64, scale: f64) {
+    let mut s = seed;
+    for r in real {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((s >> 32) as f64 / (u32::MAX as f64)) - 0.5;
+        *r += u * scale;
+    }
+}
+
+fn calibrate_stack1d_roi_scale(stack: &mut Stack1dState, target_protons: f64) {
+    if target_protons <= 0.0 || stack.traces.is_empty() || stack.roi_regions.is_empty() {
+        return;
+    }
+    let tr = &stack.traces[stack.safe_ref_trace_idx()];
+    let raw_sum: f64 = stack
+        .roi_regions
+        .iter()
+        .map(|roi| {
+            let (lo, hi) = roi.ordered_bounds();
+            integrate_trace_region_f64(tr, lo, hi, roi.edge_baseline_correction).max(0.0)
+        })
+        .sum();
+    if raw_sum > 1e-12 {
+        stack.integral_norm_scale = target_protons / raw_sum;
+    }
+}
+
+fn build_aspirin_starter_1h_trace(
+    title: &str,
     field_mhz: f64,
     solvent: &str,
-    peaks: &[(f64, f64)],
-) -> Trace1d {
-    let lines: Vec<SyntheticLine1D> = peaks
-        .iter()
-        .map(|&(ppm, area)| SyntheticLine1D {
-            ppm,
-            amplitude: area,
-            fwhm_hz: 1.5,
-            gauss_fwhm_hz: 0.0,
-            phase_deg: 0.0,
-        })
-        .collect();
-    let sw_hz = 12.0 * field_mhz;
-    let fid = synthesize_fid_1d(
-        label,
+) -> (Trace1d, Vec<RoiRegion1d>, f64) {
+    let n_pts = 32_768usize;
+    let obs_mhz = field_mhz.max(200.0);
+    let axis = AxisPpm::from_bounds("1H", n_pts, 12.20, -0.40, obs_mhz);
+    let mut real = vec![0.0_f64; n_pts];
+    let mut imag = vec![0.0_f64; n_pts];
+
+    // 1. Aromatic ABCD 4-spin system (H-6 dd 8.12, H-4 td 7.62, H-5 td 7.35, H-3 dd 7.14).
+    let aromatic = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H-6", 8.120),
+            QmSpin::new("H-4", 7.620),
+            QmSpin::new("H-5", 7.350),
+            QmSpin::new("H-3", 7.140),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 2, 7.80), // J(H-6, H-5)
+            QmCoupling::new(2, 1, 7.50), // J(H-5, H-4)
+            QmCoupling::new(1, 3, 8.10), // J(H-4, H-3)
+            QmCoupling::new(0, 1, 1.70), // J(H-6, H-4)
+            QmCoupling::new(2, 3, 1.20), // J(H-5, H-3)
+        ],
+        field_mhz: obs_mhz,
+    };
+    add_qm_spin_system_complex(&mut real, &mut imag, &axis, &aromatic, 1.05);
+
+    // 2. Acetyl methyl singlet (3H @ 2.350 ppm) and carboxylic acid broad singlet (1H @ 11.150 ppm).
+    add_complex_lorentzian(&mut real, &mut imag, &axis, 2.350, 1.05, 3.0);
+    add_complex_lorentzian(&mut real, &mut imag, &axis, 11.150, 6.00, 1.0);
+
+    // Residual CHCl3 (7.260 ppm) and TMS reference (0.000 ppm), outside calibrated ROIs.
+    add_complex_lorentzian(&mut real, &mut imag, &axis, 7.260, 0.95, 0.14);
+    add_complex_lorentzian(&mut real, &mut imag, &axis, 0.000, 1.00, 0.16);
+    add_deterministic_1h_noise(&mut real, 0xA591_1001_u64, 0.012);
+
+    let mut spec = Spectrum1D::new(
+        format!("{title} ¹H"),
         Experiment1DKind::Proton1D,
-        4096,
-        sw_hz,
-        field_mhz,
-        5.0,
-        &lines,
+        axis,
+        real,
+        Some(imag),
     );
-    let mut spec = fft_1d(&fid);
-    spec.name = label.to_string();
     spec.solvent = Some(solvent.to_string());
-    Trace1d::from_spectrum1d(id, 0.0, spec)
+    let trace = Trace1d::from_spectrum1d("small-mol-aspirin-1h-13c_1h", 0.0, spec)
         .with_color(default_trace_color(0))
-        .with_demo(true)
+        .with_demo(true);
+
+    let rois = vec![
+        RoiRegion1d::new("COOH (1H)", 10.90, 11.40),
+        RoiRegion1d::new("Ar-H6 (1H)", 8.04, 8.20),
+        RoiRegion1d::new("Ar-H4 (1H)", 7.54, 7.70),
+        RoiRegion1d::new("Ar-H5 (1H)", 7.29, 7.42),
+        RoiRegion1d::new("Ar-H3 (1H)", 7.06, 7.21),
+        RoiRegion1d::new("COCH3 (3H)", 2.29, 2.41),
+    ];
+    (trace, rois, 8.0)
+}
+
+fn build_ibuprofen_starter_1h_trace(
+    title: &str,
+    field_mhz: f64,
+    solvent: &str,
+) -> (Trace1d, Vec<RoiRegion1d>, f64) {
+    let n_pts = 32_768usize;
+    let obs_mhz = field_mhz.max(200.0);
+    let axis = AxisPpm::from_bounds("1H", n_pts, 12.20, -0.40, obs_mhz);
+    let mut real = vec![0.0_f64; n_pts];
+    let mut imag = vec![0.0_f64; n_pts];
+
+    // 1. Aromatic AA'BB' doublets (2H @ 7.220, 2H @ 7.100, J = 8.1 Hz).
+    let aromatic = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("H-2", 7.220),
+            QmSpin::new("H-6", 7.220),
+            QmSpin::new("H-3", 7.100),
+            QmSpin::new("H-5", 7.100),
+        ],
+        couplings: vec![QmCoupling::new(0, 2, 8.10), QmCoupling::new(1, 3, 8.10)],
+        field_mhz: obs_mhz,
+    };
+    add_qm_spin_system_complex(&mut real, &mut imag, &axis, &aromatic, 1.05);
+
+    // 2. Chiral benzylic CH quartet (1H @ 3.720) coupled to alpha-CH3 doublet (3H @ 1.500, J = 7.2 Hz).
+    let chiral = QmSpinSystem {
+        spins: vec![
+            QmSpin::new("CH", 3.720),
+            QmSpin::new("Me-a", 1.500),
+            QmSpin::new("Me-b", 1.500),
+            QmSpin::new("Me-c", 1.500),
+        ],
+        couplings: vec![
+            QmCoupling::new(0, 1, 7.20),
+            QmCoupling::new(0, 2, 7.20),
+            QmCoupling::new(0, 3, 7.20),
+        ],
+        field_mhz: obs_mhz,
+    };
+    add_qm_spin_system_complex(&mut real, &mut imag, &axis, &chiral, 1.05);
+
+    // 3. Isobutyl CH2 doublet (2H @ 2.450, J = 7.2 Hz).
+    let j_ch2 = 7.20 / obs_mhz;
+    for sgn in [-0.5_f64, 0.5] {
+        add_complex_lorentzian(&mut real, &mut imag, &axis, 2.450 + sgn * j_ch2, 1.05, 1.0);
+    }
+
+    // 4. Isobutyl CH nonet multiplet (1H @ 1.850, J ~ 6.8 Hz; binomial 1:8:28:56:70:56:28:8:1 / 256).
+    let j_ch = 6.80 / obs_mhz;
+    let nonet = [1.0_f64, 8.0, 28.0, 56.0, 70.0, 56.0, 28.0, 8.0, 1.0];
+    for (k, &w) in nonet.iter().enumerate() {
+        let offset = (k as f64 - 4.0) * j_ch;
+        add_complex_lorentzian(&mut real, &mut imag, &axis, 1.850 + offset, 1.05, w / 256.0);
+    }
+
+    // 5. Isobutyl 2xCH3 doublet (6H @ 0.900, J = 6.6 Hz).
+    let j_ime = 6.60 / obs_mhz;
+    for sgn in [-0.5_f64, 0.5] {
+        add_complex_lorentzian(&mut real, &mut imag, &axis, 0.900 + sgn * j_ime, 1.05, 3.0);
+    }
+
+    // 6. Carboxylic acid broad singlet (1H @ 11.100 ppm) + TMS (0.000 ppm).
+    add_complex_lorentzian(&mut real, &mut imag, &axis, 11.100, 6.00, 1.0);
+    add_complex_lorentzian(&mut real, &mut imag, &axis, 0.000, 1.00, 0.20);
+    add_deterministic_1h_noise(&mut real, 0x1B09_2002_u64, 0.012);
+
+    let mut spec = Spectrum1D::new(
+        format!("{title} ¹H"),
+        Experiment1DKind::Proton1D,
+        axis,
+        real,
+        Some(imag),
+    );
+    spec.solvent = Some(solvent.to_string());
+    let trace = Trace1d::from_spectrum1d("small-mol-ibuprofen-chiral_1h", 0.0, spec)
+        .with_color(default_trace_color(0))
+        .with_demo(true);
+
+    let rois = vec![
+        RoiRegion1d::new("COOH (1H)", 10.85, 11.35),
+        RoiRegion1d::new("Ar-H2,6 (2H)", 7.16, 7.28),
+        RoiRegion1d::new("Ar-H3,5 (2H)", 7.04, 7.155),
+        RoiRegion1d::new("CH (1H)", 3.65, 3.79),
+        RoiRegion1d::new("iBu-CH2 (2H)", 2.39, 2.51),
+        RoiRegion1d::new("iBu-CH (1H)", 1.75, 1.95),
+        RoiRegion1d::new("a-CH3 (3H)", 1.44, 1.56),
+        RoiRegion1d::new("iBu-2xCH3 (6H)", 0.84, 0.96),
+    ];
+    (trace, rois, 18.0)
 }
 
 fn apply_view_snapshot(stack: &mut Stack1dState, v: &Stack1dViewSnapshot) {

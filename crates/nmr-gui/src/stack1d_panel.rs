@@ -3617,7 +3617,9 @@ pub fn export_stack1d_svg(state: &Stack1dState, width: u32, height: u32) -> Stri
     let ref_idx = state.safe_ref_trace_idx();
 
     for (stack_ord, &t_idx) in vis_indices.iter().enumerate() {
-        let tr = &state.traces[t_idx];
+        let Some(tr) = state.traces.get(t_idx) else {
+            continue;
+        };
         if state.view_mode == Stack1dViewMode::DifferenceSpectrum
             && state.hide_ref_in_difference
             && t_idx == ref_idx
@@ -4677,6 +4679,11 @@ impl Stack1dState {
         {
             self.selected_peak_idx = None;
         }
+        if let Some(sel) = self.selected_peak_idx {
+            self.custom_ref_target_ppm = self.picked_peaks[sel].ppm;
+        } else {
+            self.custom_ref_target_ppm = self.picked_peaks.first().map(|p| p.ppm).unwrap_or(0.0);
+        }
         self.active_integral_popover = None;
         self.phc0_deg = 0.0;
         self.phc1_deg = 0.0;
@@ -4972,6 +4979,11 @@ impl Stack1dState {
         right.edge_baseline_correction = orig.edge_baseline_correction;
         self.roi_regions[roi_idx] = left;
         self.roi_regions.insert(roi_idx + 1, right);
+        if let Some(sel) = self.selected_peak_idx {
+            self.custom_ref_target_ppm = self.picked_peaks[sel].ppm;
+        } else {
+            self.custom_ref_target_ppm = self.picked_peaks.first().map(|p| p.ppm).unwrap_or(0.0);
+        }
         self.active_integral_popover = None;
         true
     }
@@ -5095,7 +5107,11 @@ impl Stack1dState {
         }
         self.push_undo_snapshot("Add 1D peak");
         let ref_i = self.safe_ref_trace_idx();
-        let height = self.traces[ref_i].sample_at_ppm(apex_ppm);
+        let height = self
+            .traces
+            .get(ref_i)
+            .map(|tr| tr.sample_at_ppm(apex_ppm))
+            .unwrap_or(0.0);
         let mhz = self.active_obs_mhz();
         let snr = (height.abs() / self.estimated_noise_sigma.max(1e-12)).min(99_999.0);
         let entry = Peak1dEntry {
@@ -5127,7 +5143,11 @@ impl Stack1dState {
         let clamped_ppm = new_ppm.clamp(lo - 1.0, hi + 1.0);
         let ref_i = self.safe_ref_trace_idx();
         let mhz = self.active_obs_mhz();
-        let height = self.traces[ref_i].sample_at_ppm(clamped_ppm);
+        let height = self
+            .traces
+            .get(ref_i)
+            .map(|tr| tr.sample_at_ppm(clamped_ppm))
+            .unwrap_or(0.0);
         let snr = (height.abs() / self.estimated_noise_sigma.max(1e-12)).min(99_999.0);
         let mut entry = self.picked_peaks.remove(idx);
         entry.ppm = clamped_ppm;
@@ -10674,19 +10694,20 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
         });
 
         if let Some(c_ppm) = state.cursor_ppm {
-            let ref_i = state.safe_ref_trace_idx();
-            let obs_mhz = state.active_obs_mhz();
-            let val = state.traces[ref_i].sample_at_ppm(c_ppm);
-            let snr = val.abs() / state.estimated_noise_sigma.max(1e-12);
-            ui.separator();
-            ui.label(
-                egui::RichText::new(format!(
-                    "δ {c_ppm:.4} ppm | {:.1} Hz | I {val:.2e} | S/N {snr:.1}",
-                    c_ppm * obs_mhz
-                ))
-                .monospace()
-                .size(TYPE_CAPTION_PX),
-            );
+            if let Some(ref_tr) = state.traces.get(state.safe_ref_trace_idx()) {
+                let obs_mhz = state.active_obs_mhz();
+                let val = ref_tr.sample_at_ppm(c_ppm);
+                let snr = val.abs() / state.estimated_noise_sigma.max(1e-12);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "δ {c_ppm:.4} ppm | {:.1} Hz | I {val:.2e} | S/N {snr:.1}",
+                        c_ppm * obs_mhz
+                    ))
+                    .monospace()
+                    .size(TYPE_CAPTION_PX),
+                );
+            }
         }
     });
 
@@ -11412,13 +11433,15 @@ fn render_integrals_inspector_tab(ui: &mut egui::Ui, state: &mut Stack1dState) {
                     ui.strong("Actions");
                     ui.end_row();
 
-                    let ref_i = state.safe_ref_trace_idx();
+                    let ref_tr_opt = state.traces.get(state.safe_ref_trace_idx());
                     let norm_scale = state.integral_norm_scale;
                     for j in 0..state.roi_regions.len() {
                         let (lo, hi) = state.roi_regions[j].ordered_bounds();
                         let slope = state.roi_regions[j].edge_baseline_correction;
                         let lbl_str = state.roi_regions[j].label.clone();
-                        let raw_a = integrate_trace_region_f64(&state.traces[ref_i], lo, hi, slope);
+                        let raw_a = ref_tr_opt
+                            .map(|tr| integrate_trace_region_f64(tr, lo, hi, slope))
+                            .unwrap_or(0.0);
                         let norm_a = if norm_scale > 0.0 {
                             raw_a * norm_scale
                         } else {
@@ -15206,6 +15229,45 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         egui::pos2(plot_rect.right(), canvas_rect.bottom() - 4.0),
     );
 
+    if state.traces.is_empty() {
+        let painter = ui.painter_at(canvas_rect);
+        painter.rect_filled(canvas_rect, 4.0, theme.outer_bg);
+        painter.rect_filled(plot_rect, 3.0, theme.plot_bg);
+        painter.rect_stroke(
+            plot_rect,
+            3.0,
+            egui::Stroke::new(1.0, theme.plot_border),
+            egui::StrokeKind::Inside,
+        );
+        let cx = plot_rect.center().x;
+        let cy = plot_rect.center().y;
+        painter.text(
+            egui::pos2(cx, cy - 12.0),
+            egui::Align2::CENTER_CENTER,
+            "No 1D spectrum loaded",
+            egui::FontId::proportional(14.0),
+            theme.card_title,
+        );
+        painter.text(
+            egui::pos2(cx, cy + 12.0),
+            egui::Align2::CENTER_CENTER,
+            "Draw a structure, load a starting point, or drop a vendor FID / JCAMP-DX / processed spectrum.",
+            egui::FontId::proportional(11.5),
+            theme.card_muted,
+        );
+        painter.rect_filled(minimap_rect, 2.0, theme.minimap_bg);
+        painter.rect_stroke(
+            minimap_rect,
+            2.0,
+            egui::Stroke::new(1.0, theme.plot_border),
+            egui::StrokeKind::Inside,
+        );
+        state.cursor_ppm = None;
+        state.last_peak_flag_hits.clear();
+        state.last_peak_flag_key = None;
+        return;
+    }
+
     let (g_lo_raw, g_hi_raw) = state.global_ppm_bounds().unwrap_or((0.0, 10.0));
     let g_pad = 0.015 * (g_hi_raw - g_lo_raw).max(0.1);
     let g_lo = g_lo_raw - g_pad;
@@ -15804,40 +15866,43 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         pre_obstacles.push(cap_r);
     }
     if state.show_integral_curves && state.view_mode != Stack1dViewMode::Pseudo2dHeatmap {
-        let ref_tr_pre = &state.traces[state.safe_ref_trace_idx()];
-        let pre_span = (hi - lo).max(1e-6);
-        let to_x_pre = |ppm: f64| -> f32 {
-            plot_rect.left() + (((hi - ppm) / pre_span) as f32) * plot_rect.width()
-        };
-        if !state.roi_regions.is_empty() {
-            for roi in &state.roi_regions {
-                let (r_lo, r_hi) = roi.ordered_bounds();
-                if r_hi < lo || r_lo > hi {
-                    continue;
+        if let Some(ref_tr_pre) = state.traces.get(state.safe_ref_trace_idx()) {
+            let pre_span = (hi - lo).max(1e-6);
+            let to_x_pre = |ppm: f64| -> f32 {
+                plot_rect.left() + (((hi - ppm) / pre_span) as f32) * plot_rect.width()
+            };
+            if !state.roi_regions.is_empty() {
+                for roi in &state.roi_regions {
+                    let (r_lo, r_hi) = roi.ordered_bounds();
+                    if r_hi < lo || r_lo > hi {
+                        continue;
+                    }
+                    let rx0 = to_x_pre(r_hi).clamp(plot_rect.left(), plot_rect.right());
+                    let rx1 = to_x_pre(r_lo).clamp(plot_rect.left(), plot_rect.right());
+                    if (rx1 - rx0) >= 6.0 {
+                        let (_, rects) = build_integral_s_curve_with_rects(
+                            ref_tr_pre, r_lo, r_hi, rx0, rx1, plot_rect, lo, hi, y_base, 0.20,
+                            72.0, 48,
+                        );
+                        pre_obstacles.extend(rects);
+                    }
                 }
-                let rx0 = to_x_pre(r_hi).clamp(plot_rect.left(), plot_rect.right());
-                let rx1 = to_x_pre(r_lo).clamp(plot_rect.left(), plot_rect.right());
-                if (rx1 - rx0) >= 6.0 {
-                    let (_, rects) = build_integral_s_curve_with_rects(
-                        ref_tr_pre, r_lo, r_hi, rx0, rx1, plot_rect, lo, hi, y_base, 0.20, 72.0, 48,
-                    );
-                    pre_obstacles.extend(rects);
-                }
-            }
-        } else {
-            for m in &state.detected_multiplets {
-                let m_lo = m.range_ppm.0.min(m.range_ppm.1) - 0.012;
-                let m_hi = m.range_ppm.0.max(m.range_ppm.1) + 0.012;
-                if m_hi < lo || m_lo > hi {
-                    continue;
-                }
-                let mx0 = to_x_pre(m_hi).clamp(plot_rect.left(), plot_rect.right());
-                let mx1 = to_x_pre(m_lo).clamp(plot_rect.left(), plot_rect.right());
-                if (mx1 - mx0) >= 8.0 {
-                    let (_, rects) = build_integral_s_curve_with_rects(
-                        ref_tr_pre, m_lo, m_hi, mx0, mx1, plot_rect, lo, hi, y_base, 0.18, 64.0, 48,
-                    );
-                    pre_obstacles.extend(rects);
+            } else {
+                for m in &state.detected_multiplets {
+                    let m_lo = m.range_ppm.0.min(m.range_ppm.1) - 0.012;
+                    let m_hi = m.range_ppm.0.max(m.range_ppm.1) + 0.012;
+                    if m_hi < lo || m_lo > hi {
+                        continue;
+                    }
+                    let mx0 = to_x_pre(m_hi).clamp(plot_rect.left(), plot_rect.right());
+                    let mx1 = to_x_pre(m_lo).clamp(plot_rect.left(), plot_rect.right());
+                    if (mx1 - mx0) >= 8.0 {
+                        let (_, rects) = build_integral_s_curve_with_rects(
+                            ref_tr_pre, m_lo, m_hi, mx0, mx1, plot_rect, lo, hi, y_base, 0.18,
+                            64.0, 48,
+                        );
+                        pre_obstacles.extend(rects);
+                    }
                 }
             }
         }
@@ -16351,38 +16416,39 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
     let mut precomputed_mult_integrals: Vec<(usize, Vec<egui::Pos2>)> = Vec::new();
     let mut precomputed_roi_integrals: Vec<(usize, Vec<egui::Pos2>)> = Vec::new();
     if state.show_integral_curves && state.view_mode != Stack1dViewMode::Pseudo2dHeatmap {
-        let ref_tr = &state.traces[ref_idx];
-        if !state.roi_regions.is_empty() {
-            for (j, roi) in state.roi_regions.iter().enumerate() {
-                let (r_lo, r_hi) = roi.ordered_bounds();
-                if r_hi < lo || r_lo > hi {
-                    continue;
+        if let Some(ref_tr) = state.traces.get(ref_idx) {
+            if !state.roi_regions.is_empty() {
+                for (j, roi) in state.roi_regions.iter().enumerate() {
+                    let (r_lo, r_hi) = roi.ordered_bounds();
+                    if r_hi < lo || r_lo > hi {
+                        continue;
+                    }
+                    let x0 = ppm_to_screen_x(r_hi).clamp(plot_rect.left(), plot_rect.right());
+                    let x1 = ppm_to_screen_x(r_lo).clamp(plot_rect.left(), plot_rect.right());
+                    if (x1 - x0) >= 6.0 {
+                        let (pts, rects) = build_integral_s_curve_with_rects(
+                            ref_tr, r_lo, r_hi, x0, x1, plot_rect, lo, hi, y_base, 0.20, 72.0, 84,
+                        );
+                        state.last_integral_curve_rects.extend(rects);
+                        precomputed_roi_integrals.push((j, pts));
+                    }
                 }
-                let x0 = ppm_to_screen_x(r_hi).clamp(plot_rect.left(), plot_rect.right());
-                let x1 = ppm_to_screen_x(r_lo).clamp(plot_rect.left(), plot_rect.right());
-                if (x1 - x0) >= 6.0 {
-                    let (pts, rects) = build_integral_s_curve_with_rects(
-                        ref_tr, r_lo, r_hi, x0, x1, plot_rect, lo, hi, y_base, 0.20, 72.0, 84,
-                    );
-                    state.last_integral_curve_rects.extend(rects);
-                    precomputed_roi_integrals.push((j, pts));
-                }
-            }
-        } else {
-            for (mi, m) in state.detected_multiplets.iter().enumerate() {
-                let m_lo = m.range_ppm.0.min(m.range_ppm.1) - 0.012;
-                let m_hi = m.range_ppm.0.max(m.range_ppm.1) + 0.012;
-                if m_hi < lo || m_lo > hi {
-                    continue;
-                }
-                let x0 = ppm_to_screen_x(m_hi).clamp(plot_rect.left(), plot_rect.right());
-                let x1 = ppm_to_screen_x(m_lo).clamp(plot_rect.left(), plot_rect.right());
-                if (x1 - x0) >= 8.0 {
-                    let (pts, rects) = build_integral_s_curve_with_rects(
-                        ref_tr, m_lo, m_hi, x0, x1, plot_rect, lo, hi, y_base, 0.18, 64.0, 72,
-                    );
-                    state.last_integral_curve_rects.extend(rects);
-                    precomputed_mult_integrals.push((mi, pts));
+            } else {
+                for (mi, m) in state.detected_multiplets.iter().enumerate() {
+                    let m_lo = m.range_ppm.0.min(m.range_ppm.1) - 0.012;
+                    let m_hi = m.range_ppm.0.max(m.range_ppm.1) + 0.012;
+                    if m_hi < lo || m_lo > hi {
+                        continue;
+                    }
+                    let x0 = ppm_to_screen_x(m_hi).clamp(plot_rect.left(), plot_rect.right());
+                    let x1 = ppm_to_screen_x(m_lo).clamp(plot_rect.left(), plot_rect.right());
+                    if (x1 - x0) >= 8.0 {
+                        let (pts, rects) = build_integral_s_curve_with_rects(
+                            ref_tr, m_lo, m_hi, x0, x1, plot_rect, lo, hi, y_base, 0.18, 64.0, 72,
+                        );
+                        state.last_integral_curve_rects.extend(rects);
+                        precomputed_mult_integrals.push((mi, pts));
+                    }
                 }
             }
         }
@@ -16459,7 +16525,9 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         let mut residual_bins = vec![(f32::INFINITY, f32::NEG_INFINITY); n_ink_bins];
 
         for (stack_ord, &t_idx) in vis_indices.iter().enumerate() {
-            let tr = &state.traces[t_idx];
+            let Some(tr) = state.traces.get(t_idx) else {
+                continue;
+            };
             if state.view_mode == Stack1dViewMode::DifferenceSpectrum
                 && state.hide_ref_in_difference
                 && t_idx == ref_idx
@@ -16840,16 +16908,17 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
     // Reference mode hover target reticle on nearest peak
     if state.tool_mode == ToolMode1d::Reference {
         if let Some(c_ppm) = state.cursor_ppm {
-            let near_ppm = state.nearest_peak_or_apex_ppm(c_ppm, (span * 0.04).max(0.03));
-            let rx = ppm_to_screen_x(near_ppm);
-            let ry = (y_base
-                - (state.traces[ref_idx].sample_at_ppm(near_ppm) * y_px_per_unit) as f32)
-                .clamp(plot_rect.top() + 18.0, y_base);
-            plot_painter.circle_stroke(
-                egui::pos2(rx, ry),
-                6.5,
-                egui::Stroke::new(1.6, theme.selected_accent),
-            );
+            if let Some(ref_tr) = state.traces.get(ref_idx) {
+                let near_ppm = state.nearest_peak_or_apex_ppm(c_ppm, (span * 0.04).max(0.03));
+                let rx = ppm_to_screen_x(near_ppm);
+                let ry = (y_base - (ref_tr.sample_at_ppm(near_ppm) * y_px_per_unit) as f32)
+                    .clamp(plot_rect.top() + 18.0, y_base);
+                plot_painter.circle_stroke(
+                    egui::pos2(rx, ry),
+                    6.5,
+                    egui::Stroke::new(1.6, theme.selected_accent),
+                );
+            }
         }
     }
 
@@ -17382,7 +17451,11 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                 egui::Stroke::new(1.0, theme.crosshair_line),
             );
             let obs_mhz = state.active_obs_mhz();
-            let val = state.traces[ref_idx].sample_at_ppm(c_ppm);
+            let val = state
+                .traces
+                .get(ref_idx)
+                .map(|tr| tr.sample_at_ppm(c_ppm))
+                .unwrap_or(0.0);
             let snr = val.abs() / state.estimated_noise_sigma.max(1e-12);
             let c_clean = clean_zero(c_ppm, 5e-5);
             let hud = format!(
@@ -17520,7 +17593,9 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
             egui::StrokeKind::Inside,
         );
         if is_open {
-            let ref_tr = &state.traces[ref_idx];
+            let Some(ref_tr) = state.traces.get(ref_idx) else {
+                return;
+            };
             let mhz = state.active_obs_mhz();
             let nuc_str = state.active_nucleus().as_str().to_string();
             let solv = ref_tr
@@ -17789,26 +17864,28 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
         egui::Stroke::new(1.0, theme.plot_border),
         egui::StrokeKind::Inside,
     );
-    let ref_tr = &state.traces[ref_idx];
-    let mm_cols = (minimap_rect.width().ceil() as usize).clamp(48, 512);
-    let mm_pts = ref_tr.decimate_for_viewport(g_lo, g_hi, mm_cols);
-    let mm_ceil = ref_tr.max_abs_effective().max(1e-12);
-    if mm_pts.len() >= 2 {
-        let mm_base = minimap_rect.top() + minimap_rect.height() * 0.84;
-        let mm_scale = (minimap_rect.height() as f64 * 0.72) / mm_ceil;
-        let line_pts: Vec<egui::Pos2> = mm_pts
-            .into_iter()
-            .map(|(p, v)| {
-                let x = minimap_rect.left() + (((g_hi - p) / g_span) as f32) * minimap_rect.width();
-                let y = (mm_base - (v * mm_scale) as f32)
-                    .clamp(minimap_rect.top() + 2.0, minimap_rect.bottom() - 2.0);
-                egui::pos2(x, y)
-            })
-            .collect();
-        mm_painter.add(egui::Shape::line(
-            line_pts,
-            egui::Stroke::new(1.0, theme.minimap_trace),
-        ));
+    if let Some(ref_tr) = state.traces.get(ref_idx) {
+        let mm_cols = (minimap_rect.width().ceil() as usize).clamp(48, 512);
+        let mm_pts = ref_tr.decimate_for_viewport(g_lo, g_hi, mm_cols);
+        let mm_ceil = ref_tr.max_abs_effective().max(1e-12);
+        if mm_pts.len() >= 2 {
+            let mm_base = minimap_rect.top() + minimap_rect.height() * 0.84;
+            let mm_scale = (minimap_rect.height() as f64 * 0.72) / mm_ceil;
+            let line_pts: Vec<egui::Pos2> = mm_pts
+                .into_iter()
+                .map(|(p, v)| {
+                    let x =
+                        minimap_rect.left() + (((g_hi - p) / g_span) as f32) * minimap_rect.width();
+                    let y = (mm_base - (v * mm_scale) as f32)
+                        .clamp(minimap_rect.top() + 2.0, minimap_rect.bottom() - 2.0);
+                    egui::pos2(x, y)
+                })
+                .collect();
+            mm_painter.add(egui::Shape::line(
+                line_pts,
+                egui::Stroke::new(1.0, theme.minimap_trace),
+            ));
+        }
     }
 
     let vx0 = (minimap_rect.left() + (((g_hi - hi) / g_span) as f32) * minimap_rect.width())

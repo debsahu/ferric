@@ -268,6 +268,8 @@ const SYNTHETIC_UBIQUITIN_STR: &str =
 const DEMO_UBIQUITIN_1UBQ_PDB: &str =
     include_str!("../../../data/fixtures/ubiquitin_1ubq_xray.pdb");
 
+const GB1_BMR7280_STR: &str = include_str!("../../../data/fixtures/gb1_bmr7280_shifts.str");
+
 struct PerfTimer {
     #[cfg(not(target_arch = "wasm32"))]
     start: Instant,
@@ -1988,6 +1990,7 @@ struct NmrWorkbenchApp {
     crash_recovery_modal: CrashRecoveryModal,
     last_project_dirty_fingerprint: u64,
     autosave_last_attempt_ms: Option<u64>,
+    last_synced_window_title: String,
     #[cfg(target_arch = "wasm32")]
     pending_remote_project: PendingRemoteProjectSlot,
     #[cfg(target_arch = "wasm32")]
@@ -3809,6 +3812,7 @@ impl Default for NmrWorkbenchApp {
             crash_recovery_modal: CrashRecoveryModal::new(),
             last_project_dirty_fingerprint: 0,
             autosave_last_attempt_ms: None,
+            last_synced_window_title: String::new(),
             #[cfg(target_arch = "wasm32")]
             pending_remote_project: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(target_arch = "wasm32")]
@@ -19046,6 +19050,8 @@ impl NmrWorkbenchApp {
                     };
                     self.handle_project_hub_command(ctx, ProjectHubUiCommand::SaveNow(req));
                 } else {
+                    self.save_project_modal.has_unbacked_spectra_for_link =
+                        self.has_unbacked_spectra_for_link();
                     self.save_project_modal.open_with_defaults(
                         self.active_project_title.clone(),
                         self.active_project_description.clone(),
@@ -19058,6 +19064,8 @@ impl NmrWorkbenchApp {
             }
             WorkbenchAction::SaveProjectAs => {
                 self.save_target_override = None;
+                self.save_project_modal.has_unbacked_spectra_for_link =
+                    self.has_unbacked_spectra_for_link();
                 self.save_project_modal.open_with_defaults(
                     self.active_project_title.clone(),
                     self.active_project_description.clone(),
@@ -19069,6 +19077,8 @@ impl NmrWorkbenchApp {
             }
             WorkbenchAction::SaveAsTemplate => {
                 self.save_target_override = None;
+                self.save_project_modal.has_unbacked_spectra_for_link =
+                    self.has_unbacked_spectra_for_link();
                 self.save_project_modal.open_with_defaults(
                     self.active_project_title.clone(),
                     self.active_project_description.clone(),
@@ -21547,34 +21557,25 @@ impl NmrWorkbenchApp {
 }
 
 fn current_utc_iso8601() -> String {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let days = (secs / 86_400) as i64;
-        let rem = secs % 86_400;
-        let hour = rem / 3_600;
-        let min = (rem % 3_600) / 60;
-        let sec = rem % 60;
-        // Howard Hinnant's public-domain civil_from_days algorithm.
-        let z = days + 719_468;
-        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = (z - era * 146_097) as u64;
-        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-        let y = (yoe as i64) + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let year = if m <= 2 { y + 1 } else { y };
-        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+    nmr_gui::project_io::current_utc_iso8601()
+}
+
+fn extract_share_byte_len_from_error(err: &str) -> Option<usize> {
+    if let Some(rest) = err.split("share fragment length ").nth(1) {
+        if let Some(tok) = rest.split_whitespace().next() {
+            if let Ok(n) = tok.parse::<usize>() {
+                return Some(n);
+            }
+        }
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        String::new()
+    if let Some(rest) = err.split("project hash fragment (").nth(1) {
+        if let Some(tok) = rest.split_whitespace().next() {
+            if let Ok(n) = tok.parse::<usize>() {
+                return Some(n);
+            }
+        }
     }
+    None
 }
 
 fn default_project_slug(title: &str) -> String {
@@ -21649,6 +21650,71 @@ impl NmrWorkbenchApp {
         false
     }
 
+    fn has_unbacked_spectra_for_link(&self) -> bool {
+        !self.stack1d_panel.traces.is_empty()
+            || self.hsqc_spec.is_some()
+            || !self.workbook.pages_2d.is_empty()
+            || !self.dosy_panel.peaks.is_empty()
+    }
+
+    fn desired_window_title(&self) -> String {
+        let title = self.active_project_title.trim();
+        if title.is_empty() || title == "Untitled Project" {
+            format!(
+                "FERRIC v{} — WebGPU Protein NMR & Octet Chemical Studio",
+                nmr_core::VERSION
+            )
+        } else {
+            format!("{title} — FERRIC v{}", nmr_core::VERSION)
+        }
+    }
+
+    fn sync_window_title_if_changed(&mut self, ctx: &egui::Context) {
+        let desired = self.desired_window_title();
+        if desired == self.last_synced_window_title {
+            return;
+        }
+        self.last_synced_window_title = desired.clone();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired.clone()));
+        #[cfg(target_arch = "wasm32")]
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            doc.set_title(&desired);
+        }
+    }
+
+    fn clear_stale_protein_and_2d_state(&mut self) {
+        self.clear_joint_route_state();
+        self.sequence.clear();
+        self.seq_ids.clear();
+        self.reference = None;
+        self.c13_picked_dataset = None;
+        self.peaks.clear();
+        self.truth = None;
+        self.assign_res = None;
+        self.pred_ref = None;
+        self.pred_conf.clear();
+        self.pred_ambiguity_codes.clear();
+        self.metrics = None;
+        self.qc_report = None;
+        self.hsqc_spec = None;
+        self.hsqc_arc = Arc::new(Vec::new());
+        self.hsqc_gen = self.hsqc_gen.wrapping_add(1);
+        self.clear_named_3d_slots();
+        self.extra_3d_count = 0;
+        self.overlay_layers.clear();
+        self.primary_2d_label.clear();
+        self.primary_2d_visible = false;
+        self.cubes_3d.clear();
+        self.active_cube_idx = None;
+        self.peaks_3d.clear();
+        self.water_undo_3d = None;
+        self.workbook.clear_2d_pages();
+        self.mol3d_panel = Mol3dViewerPanel::new();
+        self.loaded_pdb_text = None;
+        self.has_structure_or_dynamics = false;
+        self.octet_app.set_loaded_protein_sequence(Vec::new());
+    }
+
     fn run_project_startup_hooks(&mut self) -> bool {
         self.persist_project_stores = true;
         #[cfg(not(target_arch = "wasm32"))]
@@ -21672,11 +21738,6 @@ impl NmrWorkbenchApp {
             store.set_debounce_secs(DEFAULT_AUTOSAVE_DEBOUNCE_SECS);
             self.crash_recovery = store;
         }
-
-        let _ = self.check_crash_recovery_on_startup();
-        let _ = self
-            .crash_recovery
-            .mark_session_active(&current_utc_iso8601());
 
         let mut loaded_project = false;
 
@@ -21740,6 +21801,14 @@ impl NmrWorkbenchApp {
             }
         }
 
+        // Do not stack CrashRecoveryModal on top of active #p=v1: or ?from= startup modals.
+        if !loaded_project && !self.remote_import_modal.open {
+            let _ = self.check_crash_recovery_on_startup();
+        }
+        let _ = self
+            .crash_recovery
+            .mark_session_active(&current_utc_iso8601());
+
         self.last_project_dirty_fingerprint = self.project_dirty_fingerprint();
         self.active_project_dirty = false;
         loaded_project
@@ -21758,44 +21827,145 @@ impl NmrWorkbenchApp {
             &mut self.octet_app,
         )?;
 
-        self.sequence = self.session.state.sequence.clone();
-        self.seq_ids = self.session.state.seq_ids.clone();
-        self.peaks = self.session.state.peaks.clone();
-        if let Some([hl, hr, nt, nb]) = self.session.state.view_bounds_ppm {
-            self.view_h_left = hl as f32;
-            self.view_h_right = hr as f32;
-            self.view_n_top = nt as f32;
-            self.view_n_bottom = nb as f32;
-        }
-        if let Some(layer) = self.session.state.contour_layers.first() {
-            self.contour_base = layer.base_level;
-            self.contour_factor = layer.level_factor;
-            self.contour_levels = layer.num_levels;
-            self.show_negative = layer.show_negative;
-            self.primary_ppm_nudge = layer.ppm_nudge;
-        }
+        let has_relax_recipe = project.spectra.iter().any(|s| {
+            matches!(
+                &s.storage,
+                nmr_core::project::AssetStorage::RegenerateFromRecipe { recipe }
+                    if recipe.kind == "relaxation_series" || recipe.kind == "hetnoe_pair"
+            )
+        });
+        let has_dosy_recipe = project.spectra.iter().any(|s| {
+            matches!(
+                &s.storage,
+                nmr_core::project::AssetStorage::RegenerateFromRecipe { recipe }
+                    if recipe.kind == "dosy_synthetic_mixture"
+            )
+        });
+        let effective_title = if project.project_id == "protein-gb1-idp-hn" {
+            "GB1 Backbone (56 aa)".to_string()
+        } else {
+            project.title.clone()
+        };
 
-        if summary.restored_small_molecule {
+        if project.project_id == "protein-ubiquitin-backbone" {
+            let ref_data = build_synthetic_ubiquitin();
+            self.clear_stale_protein_and_2d_state();
+            self.load_from_reference(ref_data);
+            let _ = self.mol3d_panel.load_structure_text(
+                DEMO_UBIQUITIN_1UBQ_PDB,
+                &self.sequence,
+                &self.seq_ids,
+            );
+            self.loaded_pdb_text = Some(DEMO_UBIQUITIN_1UBQ_PDB.to_string());
+            self.has_structure_or_dynamics = true;
+            self.primary_2d_label = "Ubiquitin 2D ¹H–¹⁵N HSQC".to_string();
+            self.stack1d_panel = Stack1dState::default();
+            self.octet_app.scene = RenderScene::new();
+            self.dosy_panel = DosyPanelState::new_empty();
+            self.workbench_mode = WorkbenchMode::Assign;
+            self.workspace_mode = WorkspaceMode::ProteinNmr;
+            self.show_stack1d_panel = false;
+            self.show_relax_panel = false;
+            self.show_dynamics_panel = false;
+            self.show_mol3d_viewport = false;
+            self.show_strips_dock = true;
+            self.sync_session_from_app_fresh("Ubiquitin");
+        } else if project.project_id == "protein-gb1-idp-hn" {
+            self.clear_stale_protein_and_2d_state();
+            let gb1_ref = read_star_str(GB1_BMR7280_STR, None)
+                .map_err(|e| format!("failed to parse embedded GB1 BMRB 7280 fixture: {e}"))?;
+            self.load_from_reference(gb1_ref);
+            self.primary_2d_label = "GB1 2D ¹H–¹⁵N HSQC".to_string();
+            self.stack1d_panel = Stack1dState::default();
+            self.octet_app.scene = RenderScene::new();
+            self.dosy_panel = DosyPanelState::new_empty();
+            self.workbench_mode = WorkbenchMode::Assign;
+            self.workspace_mode = WorkspaceMode::ProteinNmr;
+            self.show_stack1d_panel = false;
+            self.show_relax_panel = false;
+            self.show_dynamics_panel = false;
+            self.show_mol3d_viewport = false;
+            self.show_strips_dock = true;
+            self.sync_session_from_app_fresh("GB1");
+        } else if project.project_id == "dynamics-t1-t2-hetnoe" || has_relax_recipe {
+            let relax_seq = self.session.state.sequence.clone();
+            let relax_ids = self.session.state.seq_ids.clone();
+            self.clear_stale_protein_and_2d_state();
+            self.sequence = relax_seq;
+            self.seq_ids = relax_ids;
+            self.stack1d_panel = Stack1dState::default();
+            self.octet_app.scene = RenderScene::new();
+            self.dosy_panel = DosyPanelState::new_empty();
+            let _ = self.relax_panel.load_demo_dynamics(
+                &self.sequence,
+                &self.seq_ids,
+                Some(DEMO_UBIQUITIN_1UBQ_PDB),
+            );
+            self.has_structure_or_dynamics = true;
+            self.workbench_mode = WorkbenchMode::Dynamics;
+            self.dynamics_view = DynamicsView::Relaxation;
+            self.workspace_mode = WorkspaceMode::ProteinNmr;
+            self.show_relax_panel = true;
+            self.show_dynamics_panel = false;
+            self.show_stack1d_panel = false;
+            self.show_mol3d_viewport = false;
+            self.show_strips_dock = false;
+        } else if project.project_id == "dosy-mixture-2comp" || has_dosy_recipe {
+            self.clear_stale_protein_and_2d_state();
+            self.stack1d_panel = Stack1dState::default();
+            self.octet_app.scene = RenderScene::new();
+            self.dosy_panel = DosyPanelState::with_synthetic_demo();
+            self.workbench_mode = WorkbenchMode::SmallMolecule;
+            self.small_molecule_view = SmallMoleculeView::Dosy;
+            self.workspace_mode = WorkspaceMode::Dosy;
+            self.show_stack1d_panel = false;
+            self.show_relax_panel = false;
+            self.show_dynamics_panel = false;
+            self.show_mol3d_viewport = false;
+            self.show_strips_dock = false;
+        } else if summary.restored_small_molecule {
+            self.clear_stale_protein_and_2d_state();
+            self.dosy_panel = DosyPanelState::new_empty();
             self.workbench_mode = WorkbenchMode::SmallMolecule;
             self.small_molecule_view = SmallMoleculeView::Workbench;
             self.workspace_mode = WorkspaceMode::OctetChem;
             self.show_stack1d_panel = false;
+            self.show_relax_panel = false;
+            self.show_dynamics_panel = false;
             self.show_mol3d_viewport = false;
             self.show_strips_dock = false;
             self.octet_app.show_unified_workbench = true;
             self.octet_app.show_right_drawer = false;
             self.stack1d_panel.small_mol_3zone_mode = true;
-        } else if !self.sequence.is_empty() || !self.peaks.is_empty() {
-            self.workbench_mode = WorkbenchMode::Assign;
-            self.workspace_mode = WorkspaceMode::ProteinNmr;
-            self.show_stack1d_panel = false;
-            if !self.peaks.is_empty() {
-                self.rebuild_systems_and_matrices();
+        } else {
+            self.sequence = self.session.state.sequence.clone();
+            self.seq_ids = self.session.state.seq_ids.clone();
+            self.peaks = self.session.state.peaks.clone();
+            if let Some([hl, hr, nt, nb]) = self.session.state.view_bounds_ppm {
+                self.view_h_left = hl as f32;
+                self.view_h_right = hr as f32;
+                self.view_n_top = nt as f32;
+                self.view_n_bottom = nb as f32;
+            }
+            if let Some(layer) = self.session.state.contour_layers.first() {
+                self.contour_base = layer.base_level;
+                self.contour_factor = layer.level_factor;
+                self.contour_levels = layer.num_levels;
+                self.show_negative = layer.show_negative;
+                self.primary_ppm_nudge = layer.ppm_nudge;
+            }
+            if !self.sequence.is_empty() || !self.peaks.is_empty() {
+                self.workbench_mode = WorkbenchMode::Assign;
+                self.workspace_mode = WorkspaceMode::ProteinNmr;
+                self.show_stack1d_panel = false;
+                if !self.peaks.is_empty() {
+                    self.rebuild_systems_and_matrices();
+                }
             }
         }
 
         self.active_project_id = project.project_id.clone();
-        self.active_project_title = project.title.clone();
+        self.active_project_title = effective_title.clone();
         self.active_project_description = project.description.clone();
         self.active_project_authors = project.authors.clone();
         self.active_project_tags = project.tags.clone();
@@ -21908,10 +22078,13 @@ impl NmrWorkbenchApp {
                 }
             }
             Err(err) => {
-                self.share_link_modal.fragment.clear();
-                self.share_link_modal.reported_fragment_bytes = None;
-                self.share_link_modal.status_message = Some(err.clone());
-                self.share_link_modal.open = true;
+                let attempted_bytes = extract_share_byte_len_from_error(&err);
+                self.share_link_modal.open_with_error(
+                    base_url,
+                    err.clone(),
+                    attempted_bytes,
+                    sanitize,
+                );
                 self.status_msg = format!("Share link error: {err}");
             }
         }
@@ -22052,6 +22225,14 @@ impl NmrWorkbenchApp {
                 }
             }
             ProjectHubUiCommand::SaveNow(req) => {
+                #[cfg(target_arch = "wasm32")]
+                if matches!(req.storage_mode, StorageMode::Linked) {
+                    self.status_msg = "Linked mode is disabled in the browser because it requires desktop filesystem paths. Choose Auto-Hybrid, Embedded, or Compact.".to_string();
+                    return;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                let linked_unbacked_warning = matches!(req.storage_mode, StorageMode::Linked)
+                    && self.has_unbacked_spectra_for_link();
                 self.sync_session_state_from_workbench();
                 let now_utc = current_utc_iso8601();
                 let created_utc = if self.active_project_created_utc.is_empty() {
@@ -22126,8 +22307,13 @@ impl NmrWorkbenchApp {
                         spectra_count: project.spectra.len(),
                         pinned: false,
                     });
+                    let warn_suffix = if linked_unbacked_warning {
+                        " — WARNING: in-memory spectra have no backing path on disk; Embedded/Auto-Hybrid is recommended to avoid data loss"
+                    } else {
+                        ""
+                    };
                     self.status_msg = format!(
-                        "Saved {} '{}' ({} bytes) to {}",
+                        "Saved {} '{}' ({} bytes) to {}{warn_suffix}",
                         if is_template { "template" } else { "project" },
                         project.title,
                         bytes.len(),
@@ -22204,7 +22390,13 @@ impl NmrWorkbenchApp {
                         self.status_msg = msg;
                     }
                     Err(e) => {
-                        self.share_link_modal.status_message = Some(e.clone());
+                        let attempted_bytes = extract_share_byte_len_from_error(&e);
+                        self.share_link_modal.open_with_error(
+                            base_url,
+                            e.clone(),
+                            attempted_bytes,
+                            sanitize,
+                        );
                         self.status_msg = format!("Share link error: {e}");
                     }
                 }
@@ -22422,6 +22614,7 @@ impl NmrWorkbenchApp {
     }
 
     fn draw_project_modals(&mut self, ctx: &egui::Context) {
+        self.sync_window_title_if_changed(ctx);
         let mut cmds = Vec::new();
         cmds.extend(self.project_hub_modal.show(ctx, &self.recent_projects));
         cmds.extend(self.save_project_modal.show(ctx));
@@ -22456,11 +22649,16 @@ impl eframe::App for NmrWorkbenchApp {
             self.command_palette.toggle();
         }
 
-        // 2. Global modifier shortcuts (Cmd/Ctrl+Z, Cmd/Ctrl+Shift+Z, Cmd/Ctrl+S, Cmd/Ctrl+O, ...)
+        // 2. Global modifier shortcuts (Cmd/Ctrl+Z, Cmd/Ctrl+Shift+Z, Cmd/Ctrl+S -> SaveProject, ...)
         let octet_active = self.workspace_mode == WorkspaceMode::OctetChem;
         let mod_actions = poll_global_modifier_shortcuts(&ctx, octet_active);
         for act in mod_actions {
-            self.dispatch_workbench_action(&ctx, act);
+            let mapped = if act == WorkbenchAction::SaveSessionNef {
+                WorkbenchAction::SaveProject
+            } else {
+                act
+            };
+            self.dispatch_workbench_action(&ctx, mapped);
         }
 
         // 3. Modal Two-Key NMR Chord Dispatcher + single-letter 1D tool routing (`UI-C1`)
@@ -24003,7 +24201,8 @@ impl NmrWorkbenchApp {
         }
         if action == WorkbenchAction::OpenProjectFile {
             self.status_msg =
-                "Use the project_open MCP tool to load sandboxed .ferric projects".to_string();
+                "Open .ferric projects from the GUI (File -> Open / Project Hub), or use shipped MCP tools project_inspect / project_create"
+                    .to_string();
             return;
         }
         if nmr_gui::mcp_bridge::workbench_action_is_destructive(action)
@@ -34245,6 +34444,132 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             assert_eq!(app.stack1d_panel.traces.len(), 1);
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn test_project_e2e_all_8_starters_load_distinct_modes_and_data() {
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+            app.load_builtin_demo_suite();
+
+            // 1. Ethyl 2-acetoxybenzoate
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("small-mol-ethyl-2-acetoxybenzoate".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::SmallMolecule);
+            assert_eq!(app.workspace_mode, WorkspaceMode::OctetChem);
+            assert!(app.hsqc_spec.is_none());
+            assert_eq!(app.stack1d_panel.traces.len(), 1);
+            assert_eq!(app.stack1d_panel.target_total_protons, 12.0);
+            assert!(app
+                .desired_window_title()
+                .contains("Ethyl 2-acetoxybenzoate"));
+
+            // 2. Aspirin
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("small-mol-aspirin-1h-13c".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::SmallMolecule);
+            assert_eq!(app.stack1d_panel.traces.len(), 1);
+            assert!((app.stack1d_panel.target_total_protons - 8.0).abs() < 1e-6);
+
+            // 3. Ibuprofen
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("small-mol-ibuprofen-chiral".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::SmallMolecule);
+            assert_eq!(app.stack1d_panel.traces.len(), 1);
+            assert!((app.stack1d_panel.target_total_protons - 18.0).abs() < 1e-6);
+
+            // 4. Ubiquitin Backbone (76 aa) — contour floor cleanly above noise
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("protein-ubiquitin-backbone".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::Assign);
+            assert_eq!(app.sequence.len(), 76);
+            assert!(app.hsqc_spec.is_some());
+            assert!(
+                app.contour_base > 3.5 * app.contour_noise_ref.max(1e-12),
+                "Ubiquitin contour base ({}) must sit cleanly above noise ref ({})",
+                app.contour_base,
+                app.contour_noise_ref
+            );
+
+            // 5. GB1 Backbone (56 aa) — real GB1 HSQC, renamed title, clears Ubiquitin
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("protein-gb1-idp-hn".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::Assign);
+            assert_eq!(app.active_project_title, "GB1 Backbone (56 aa)");
+            assert_eq!(app.sequence.len(), 56);
+            assert!(app.hsqc_spec.is_some());
+            assert!(app.primary_2d_label.contains("GB1"));
+            assert_eq!(app.workbook.pages_2d.len(), 1);
+
+            // 6. Dynamics T1/T2/hetNOE — clears stale HSQC, enters Relaxation view with data
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("dynamics-t1-t2-hetnoe".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::Dynamics);
+            assert_eq!(app.dynamics_view, DynamicsView::Relaxation);
+            assert!(app.show_relax_panel);
+            assert!(app.hsqc_spec.is_none());
+            assert!(app.workbook.pages_2d.is_empty());
+
+            // 7. DOSY 2-Component Mixture — clears stale HSQC, enters DOSY with playable peaks
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("dosy-mixture-2comp".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::SmallMolecule);
+            assert_eq!(app.small_molecule_view, SmallMoleculeView::Dosy);
+            assert_eq!(app.workspace_mode, WorkspaceMode::Dosy);
+            assert!(app.hsqc_spec.is_none());
+            assert!(!app.dosy_panel.peaks.is_empty());
+            assert!(app.dosy_panel.grid_2d.is_some());
+
+            // 8. Blank Small-Molecule Workspace — zero stale spectra
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("blank-small-molecule".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::SmallMolecule);
+            assert_eq!(app.workspace_mode, WorkspaceMode::OctetChem);
+            assert!(app.stack1d_panel.traces.is_empty());
+            assert!(app.octet_app.scene.atoms.is_empty());
+            assert!(app.hsqc_spec.is_none());
+            assert!(app.workbook.pages_2d.is_empty());
+            assert!(app.dosy_panel.peaks.is_empty());
+        }
+
+        #[test]
+        fn test_project_e2e_share_link_from_default_demo_suite_under_8kib() {
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+            app.load_builtin_demo_suite();
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::CopyShareLink {
+                    base_url: "https://ferric.app/".to_string(),
+                    sanitize: true,
+                },
+            );
+            assert!(
+                app.share_link_modal.encode_error.is_none(),
+                "default demo share link must encode cleanly: {:?}",
+                app.share_link_modal.encode_error
+            );
+            assert!(
+                app.share_link_modal.fragment_byte_len() < 8 * 1024,
+                "default demo share link must be < 8 KiB, got {} B",
+                app.share_link_modal.fragment_byte_len()
+            );
         }
     }
 }
