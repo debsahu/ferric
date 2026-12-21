@@ -857,6 +857,12 @@ pub enum IngestAction {
 /// Result of inspecting one or more dropped files/folders/archives.
 #[derive(Clone, Debug)]
 pub enum IngestDropOutcome {
+    /// A `.ferric` project or `.ferric-template` lab template archive was dropped.
+    FerricProject {
+        path: Option<PathBuf>,
+        filename: String,
+        bytes: Vec<u8>,
+    },
     /// A `.nef` workbench session file was dropped and should be restored directly.
     NefSession {
         source_name: String,
@@ -1448,6 +1454,18 @@ pub fn ingest_dropped_payloads(payloads: &[DroppedPayload]) -> Result<IngestDrop
     if payloads.len() == 1 {
         let p = &payloads[0];
         let lower = p.name.trim().to_ascii_lowercase();
+        if crate::project_bridge::is_ferric_project_drop(&p.name, &p.bytes) {
+            let filename = Path::new(&p.name)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&p.name)
+                .to_string();
+            return Ok(IngestDropOutcome::FerricProject {
+                path: None,
+                filename,
+                bytes: p.bytes.clone(),
+            });
+        }
         if looks_like_nef_bytes(&p.name, &p.bytes) {
             return Ok(IngestDropOutcome::NefSession {
                 source_name: p.name.clone(),
@@ -1765,6 +1783,24 @@ pub fn load_native_path_1d_or_workspace(path: &Path) -> Result<IngestDropOutcome
         .to_ascii_lowercase();
 
     if path.is_file()
+        && (crate::project_io::is_project_filename(&p_str)
+            || crate::project_io::is_template_filename(&p_str))
+    {
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&p_str)
+            .to_string();
+        return Ok(IngestDropOutcome::FerricProject {
+            path: Some(path.to_path_buf()),
+            filename,
+            bytes,
+        });
+    }
+
+    if path.is_file()
         && !is_archive_name_lower(&lower)
         && (lower.ends_with(".str")
             || lower.ends_with(".star")
@@ -1896,7 +1932,14 @@ pub fn load_native_path_1d_or_workspace(path: &Path) -> Result<IngestDropOutcome
         if is_archive_name_lower(&lower) {
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-            return ingest_dropped_payloads(&[DroppedPayload::new(p_str, bytes)]);
+            let mut outcome = ingest_dropped_payloads(&[DroppedPayload::new(p_str, bytes)])?;
+            if let IngestDropOutcome::FerricProject {
+                path: ref mut fp, ..
+            } = outcome
+            {
+                *fp = Some(path.to_path_buf());
+            }
+            return Ok(outcome);
         }
     }
 
@@ -1981,6 +2024,28 @@ pub fn ingest_dropped_files_native(
         let p = resolved_p.as_deref().unwrap_or(raw_p);
         let p_str = p.display().to_string();
         let lower = p_str.to_ascii_lowercase();
+
+        if crate::project_io::is_project_filename(&p_str)
+            || crate::project_io::is_template_filename(&p_str)
+        {
+            let bytes = if p.exists() {
+                std::fs::read(p).map_err(|e| {
+                    format!("failed to read dropped project file {}: {e}", p.display())
+                })?
+            } else {
+                f.bytes()?
+            };
+            let filename = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&p_str)
+                .to_string();
+            return Ok(IngestDropOutcome::FerricProject {
+                path: p.exists().then(|| p.to_path_buf()),
+                filename,
+                bytes,
+            });
+        }
 
         if lower.ends_with(".nef") {
             let nef_bytes = if p.exists() {

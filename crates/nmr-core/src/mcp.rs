@@ -10837,13 +10837,14 @@ fn write_project_atomic_mcp(
     let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
 
     let write_res = (|| -> Result<(), io::Error> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
+        {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+        }
         if overwrite {
             fs::rename(&tmp_path, path)?;
         } else {

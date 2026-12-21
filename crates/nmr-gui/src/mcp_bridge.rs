@@ -438,6 +438,7 @@ pub const fn workbench_action_is_destructive(action: WorkbenchAction) -> bool {
             | WorkbenchAction::LoadUbiquitinDemo
             | WorkbenchAction::LoadDemoSuite
             | WorkbenchAction::LoadSessionNef
+            | WorkbenchAction::OpenProjectFile
             | WorkbenchAction::LoadPathOrSpectrum
             | WorkbenchAction::ReSimulateSyntheticNoise
             | WorkbenchAction::ProcessAllRawFids
@@ -3353,7 +3354,8 @@ fn execute_inspect_workbench_data(
                         "description": meta.description,
                         "chord_badge": meta.chord_badge,
                         "destructive": workbench_action_is_destructive(act),
-                        "blocked_via_mcp": act == WorkbenchAction::LoadPathOrSpectrum,
+                        "blocked_via_mcp": act == WorkbenchAction::LoadPathOrSpectrum
+                            || act == WorkbenchAction::OpenProjectFile,
                     })
                 })
                 .collect();
@@ -3973,8 +3975,15 @@ fn dispatch_mcp_jsonrpc_object(
                         } => (*action, *overwrite, *confirm),
                         _ => unreachable!(),
                     };
-                    if wb_action == WorkbenchAction::LoadPathOrSpectrum {
-                        let reason = "Use run_workbench_workflow(action='load_study_folder', path=..., confirm=true) to load sandboxed datasets via MCP".to_string();
+                    if wb_action == WorkbenchAction::LoadPathOrSpectrum
+                        || wb_action == WorkbenchAction::OpenProjectFile
+                    {
+                        let reason = if wb_action == WorkbenchAction::OpenProjectFile {
+                            "Use the project_open MCP tool to load sandboxed .ferric projects"
+                                .to_string()
+                        } else {
+                            "Use run_workbench_workflow(action='load_study_folder', path=..., confirm=true) to load sandboxed datasets via MCP".to_string()
+                        };
                         inner.undo_log.record_blocked_security(format!(
                             "dispatch_workbench_action: {reason}"
                         ));

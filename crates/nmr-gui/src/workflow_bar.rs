@@ -68,7 +68,13 @@ impl TopMenu {
 /// and Two-Key Keyboard Accelerator engine for clean dispatch in the main GUI shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkbenchAction {
-    // --- 1. File & Ingest (14) ---
+    // --- 1. File & Ingest (20) ---
+    OpenProjectHub,
+    OpenProjectFile,
+    SaveProject,
+    SaveProjectAs,
+    SaveAsTemplate,
+    ShareProjectLink,
     OpenIngestMatrix,
     LoadPathOrSpectrum,
     OpenPasteTextModal,
@@ -225,9 +231,15 @@ pub struct ActionMetadata {
 }
 
 impl WorkbenchAction {
-    /// Complete deterministic registry of all 78 workbench commands (`>= 55` required).
+    /// Complete deterministic registry of all workbench commands (`>= 55` required).
     pub const ALL: &'static [Self] = &[
-        // File (14)
+        // File (21)
+        Self::OpenProjectHub,
+        Self::OpenProjectFile,
+        Self::SaveProject,
+        Self::SaveProjectAs,
+        Self::SaveAsTemplate,
+        Self::ShareProjectLink,
         Self::OpenIngestMatrix,
         Self::LoadPathOrSpectrum,
         Self::OpenPasteTextModal,
@@ -358,6 +370,66 @@ impl WorkbenchAction {
     pub const fn metadata(self) -> ActionMetadata {
         match self {
             // --- File ---
+            Self::OpenProjectHub => ActionMetadata {
+                action: self,
+                menu: TopMenu::File,
+                category: "Projects & Sharing",
+                title: "Project Hub / Starting Points…",
+                description: "Browse curated NMR starting points, recent .ferric projects, or import a share link / HTTPS URL",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::OpenProjectFile => ActionMetadata {
+                action: self,
+                menu: TopMenu::File,
+                category: "Projects & Sharing",
+                title: "Open Project (.ferric)…",
+                description: "Open a portable .ferric project archive or .ferric-template lab template",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::SaveProject => ActionMetadata {
+                action: self,
+                menu: TopMenu::File,
+                category: "Projects & Sharing",
+                title: "Save Project (.ferric)",
+                description: "Save the active workspace to its current .ferric project archive (or open Save Options if untitled)",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::SaveProjectAs => ActionMetadata {
+                action: self,
+                menu: TopMenu::File,
+                category: "Projects & Sharing",
+                title: "Save Project As…",
+                description: "Save the workspace to a new .ferric archive with storage mode, compression, and blind-review options",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::SaveAsTemplate => ActionMetadata {
+                action: self,
+                menu: TopMenu::File,
+                category: "Projects & Sharing",
+                title: "Save as Lab Template (.ferric-template)…",
+                description: "Save a reusable .ferric-template archive that always opens as a fresh untitled copy",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::ShareProjectLink => ActionMetadata {
+                action: self,
+                menu: TopMenu::File,
+                category: "Projects & Sharing",
+                title: "Share Link (#p=v1:)…",
+                description: "Create a zero-server #p=v1: URL fragment link with byte-budget meter and blind-review sanitization",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: true,
+            },
             Self::OpenIngestMatrix => ActionMetadata {
                 action: self,
                 menu: TopMenu::File,

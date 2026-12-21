@@ -10,7 +10,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -112,6 +111,10 @@ use nmr_core::process::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use nmr_core::process::{process_fid_dir_2d, process_fid_dir_3d};
+use nmr_core::project::{
+    builtin_starting_points, load_project_bytes, save_project_bytes, ProjectKind, StorageMode,
+    DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+};
 use nmr_core::qc::{evaluate_dataset_qc, DatasetQcReport, DatasetQcVerdict};
 use nmr_core::report::{generate_quality_report_html, predict_csi_dihedrals, ReportInput};
 use nmr_core::rng::Rng;
@@ -197,6 +200,21 @@ use nmr_gui::{
     mol3d_viewer::{Mol3dPipelineResource, Mol3dViewerPanel},
     octet_canvas,
     p22_tools_panel::{P22ToolTab, P22ToolsPanel},
+    project_bridge::{
+        apply_project_to_workbench, capture_project_from_workbench,
+        create_share_link_from_workbench, hydrate_builtin_starting_point,
+        project_from_share_fragment, WorkbenchCaptureOptions,
+    },
+    project_hub_modal::{
+        validate_remote_url_pair, CrashRecoveryModal, ProjectHubModalState, ProjectHubTab,
+        ProjectHubUiCommand, RemoteImportConfirmModal, SaveProjectModalState, SaveProjectRequest,
+        ShareLinkModalState,
+    },
+    project_io::{
+        CrashRecoveryStore, RecentProjectEntry, RecentProjectsStore, StorageWriteStatus,
+        DEFAULT_AUTOSAVE_DEBOUNCE_SECS, KIND_PROJECT, KIND_STARTING_POINT, KIND_TEMPLATE,
+        URL_FRAGMENT_PREFIX,
+    },
     relax_panel::{RelaxPanelAction, RelaxPanelState},
     session_io::WorkbenchSessionController,
     sidechain_widget::{
@@ -1797,6 +1815,9 @@ enum AppUndoPayload {
     },
 }
 
+#[cfg(target_arch = "wasm32")]
+type PendingRemoteProjectSlot = Arc<std::sync::Mutex<Option<Result<(String, Vec<u8>), String>>>>;
+
 struct NmrWorkbenchApp {
     workspace_mode: WorkspaceMode,
     workbench_mode: WorkbenchMode,
@@ -1944,6 +1965,31 @@ struct NmrWorkbenchApp {
     background_joint_idp: Option<mpsc::Receiver<(Result<JointIdpAssignResult, String>, f64)>>,
     about_references_modal: AboutReferencesModal,
     p22_tools_panel: P22ToolsPanel,
+    // Phase 31 (v0.20.2): Portable .ferric Projects, Starting Points, Share Links & Crash Recovery
+    active_project_path: Option<PathBuf>,
+    active_project_id: String,
+    active_project_title: String,
+    active_project_description: String,
+    active_project_authors: Vec<String>,
+    active_project_tags: Vec<String>,
+    active_project_storage_mode: StorageMode,
+    active_project_created_utc: String,
+    active_project_dirty: bool,
+    save_target_override: Option<PathBuf>,
+    persist_project_stores: bool,
+    recent_projects: RecentProjectsStore,
+    crash_recovery: CrashRecoveryStore,
+    project_hub_modal: ProjectHubModalState,
+    save_project_modal: SaveProjectModalState,
+    share_link_modal: ShareLinkModalState,
+    remote_import_modal: RemoteImportConfirmModal,
+    crash_recovery_modal: CrashRecoveryModal,
+    last_project_dirty_fingerprint: u64,
+    autosave_last_attempt_ms: Option<u64>,
+    #[cfg(target_arch = "wasm32")]
+    pending_remote_project: PendingRemoteProjectSlot,
+    #[cfg(target_arch = "wasm32")]
+    remote_fetch_in_flight: bool,
     octet_exp_sync_key: (usize, usize, u64),
     relax_peaks_sync_key: (usize, usize, u64),
     mcp_last_viewport_key: (u64, i32, i32, i32),
@@ -3737,6 +3783,32 @@ impl Default for NmrWorkbenchApp {
             background_joint_idp: None,
             about_references_modal: AboutReferencesModal::new(),
             p22_tools_panel: P22ToolsPanel::new(),
+            active_project_path: None,
+            active_project_id: "untitled-project".to_string(),
+            active_project_title: "Untitled Project".to_string(),
+            active_project_description: String::new(),
+            active_project_authors: Vec::new(),
+            active_project_tags: Vec::new(),
+            active_project_storage_mode: StorageMode::AutoHybrid {
+                max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+            },
+            active_project_created_utc: String::new(),
+            active_project_dirty: false,
+            save_target_override: None,
+            persist_project_stores: false,
+            recent_projects: RecentProjectsStore::new(),
+            crash_recovery: CrashRecoveryStore::new_in_memory(None),
+            project_hub_modal: ProjectHubModalState::new(),
+            save_project_modal: SaveProjectModalState::new(),
+            share_link_modal: ShareLinkModalState::new(),
+            remote_import_modal: RemoteImportConfirmModal::new(),
+            crash_recovery_modal: CrashRecoveryModal::new(),
+            last_project_dirty_fingerprint: 0,
+            autosave_last_attempt_ms: None,
+            #[cfg(target_arch = "wasm32")]
+            pending_remote_project: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_arch = "wasm32")]
+            remote_fetch_in_flight: false,
             octet_exp_sync_key: (0, usize::MAX, 0),
             relax_peaks_sync_key: (0, 0, u64::MAX),
             mcp_last_viewport_key: (0, 0, 0, -1),
@@ -4034,8 +4106,11 @@ impl NmrWorkbenchApp {
             ..Self::default()
         };
 
-        if opts.load_demo {
+        let loaded_startup_project = app.run_project_startup_hooks();
+        if opts.load_demo && !loaded_startup_project {
             app.load_builtin_demo_suite();
+            app.last_project_dirty_fingerprint = app.project_dirty_fingerprint();
+            app.active_project_dirty = false;
         }
         app
     }
@@ -9831,6 +9906,8 @@ impl NmrWorkbenchApp {
             .unwrap_or("")
             .to_ascii_lowercase();
         if p.is_dir()
+            || nmr_gui::project_io::is_project_filename(&lower_full)
+            || nmr_gui::project_io::is_template_filename(&lower_full)
             || lower_full.ends_with(".zip")
             || lower_full.ends_with(".tar")
             || lower_full.ends_with(".tar.gz")
@@ -12168,6 +12245,18 @@ impl NmrWorkbenchApp {
         self.bare_bruker_hint = None;
         self.picker_wakeup_until_ms = 0;
         match outcome {
+            IngestDropOutcome::FerricProject {
+                path,
+                filename,
+                bytes,
+            } => match load_project_bytes(&bytes) {
+                Ok(project) => {
+                    let _ = self.apply_loaded_ferric_project(&project, path, true);
+                }
+                Err(e) => {
+                    self.status_msg = format!("Failed to open project '{filename}': {e}");
+                }
+            },
             IngestDropOutcome::NefSession {
                 source_name,
                 nef_bytes,
@@ -17775,7 +17864,7 @@ impl NmrWorkbenchApp {
         }
     }
 
-    fn save_session_nef_action(&mut self, ctx: &egui::Context) {
+    fn sync_session_state_from_workbench(&mut self) {
         self.session.state.sequence = self.sequence.clone();
         self.session.state.seq_ids = self.seq_ids.clone();
         self.session.state.peaks = self.peaks.clone();
@@ -17792,6 +17881,10 @@ impl NmrWorkbenchApp {
         hsqc_params.show_negative = self.show_negative;
         hsqc_params.ppm_nudge = self.primary_ppm_nudge;
         self.session.state.contour_layers = vec![hsqc_params];
+    }
+
+    fn save_session_nef_action(&mut self, ctx: &egui::Context) {
+        self.sync_session_state_from_workbench();
 
         let nef_text = self.format_session_nef_with_joint_qc();
         self.export_text_buf = nef_text.clone();
@@ -18845,6 +18938,84 @@ impl NmrWorkbenchApp {
     fn dispatch_workbench_action(&mut self, ctx: &egui::Context, action: WorkbenchAction) {
         match action {
             // --- 1. File & Ingest ---
+            WorkbenchAction::OpenProjectHub => {
+                self.project_hub_modal
+                    .open_tab(ProjectHubTab::StartingPoints);
+                self.status_msg = "Project Hub opened".to_string();
+            }
+            WorkbenchAction::OpenProjectFile => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.arm_browser_picker_wakeup();
+                    trigger_browser_files_picker();
+                    self.status_msg =
+                        "Select a .ferric project or .ferric-template file to open".to_string();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.show_native_global_open_bar = true;
+                    self.status_msg =
+                        "Enter or drag-drop a .ferric project or .ferric-template file path"
+                            .to_string();
+                }
+            }
+            WorkbenchAction::SaveProject => {
+                let can_save_direct =
+                    cfg!(not(target_arch = "wasm32")) && self.active_project_path.is_some();
+                if can_save_direct {
+                    let req = SaveProjectRequest {
+                        title: self.active_project_title.clone(),
+                        description: self.active_project_description.clone(),
+                        authors: self.active_project_authors.clone(),
+                        tags: self.active_project_tags.clone(),
+                        kind: ProjectKind::Project,
+                        storage_mode: self.active_project_storage_mode,
+                        lossy_bit_grooming: false,
+                        keep_mantissa_bits:
+                            nmr_core::archive_io::DEFAULT_BIT_GROOM_KEEP_MANTISSA_BITS,
+                        sanitize_for_blind_review: false,
+                        suggested_filename: nmr_gui::project_io::sanitize_download_filename(
+                            &self.active_project_title,
+                            false,
+                        ),
+                    };
+                    self.handle_project_hub_command(ctx, ProjectHubUiCommand::SaveNow(req));
+                } else {
+                    self.save_project_modal.open_with_defaults(
+                        self.active_project_title.clone(),
+                        self.active_project_description.clone(),
+                        &self.active_project_authors,
+                        &self.active_project_tags,
+                        ProjectKind::Project,
+                        self.active_project_storage_mode,
+                    );
+                }
+            }
+            WorkbenchAction::SaveProjectAs => {
+                self.save_target_override = None;
+                self.save_project_modal.open_with_defaults(
+                    self.active_project_title.clone(),
+                    self.active_project_description.clone(),
+                    &self.active_project_authors,
+                    &self.active_project_tags,
+                    ProjectKind::Project,
+                    self.active_project_storage_mode,
+                );
+            }
+            WorkbenchAction::SaveAsTemplate => {
+                self.save_target_override = None;
+                self.save_project_modal.open_with_defaults(
+                    self.active_project_title.clone(),
+                    self.active_project_description.clone(),
+                    &self.active_project_authors,
+                    &self.active_project_tags,
+                    ProjectKind::Template,
+                    self.active_project_storage_mode,
+                );
+            }
+            WorkbenchAction::ShareProjectLink => {
+                self.open_share_link_modal();
+            }
             WorkbenchAction::OpenIngestMatrix | WorkbenchAction::LoadSequenceFasta => {
                 self.ingest_panel.open = true;
             }
@@ -21310,6 +21481,894 @@ impl NmrWorkbenchApp {
     }
 }
 
+fn current_utc_iso8601() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let days = (secs / 86_400) as i64;
+        let rem = secs % 86_400;
+        let hour = rem / 3_600;
+        let min = (rem % 3_600) / 60;
+        let sec = rem % 60;
+        // Howard Hinnant's public-domain civil_from_days algorithm.
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if m <= 2 { y + 1 } else { y };
+        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        String::new()
+    }
+}
+
+fn default_project_slug(title: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in title.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "untitled-project".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+impl NmrWorkbenchApp {
+    fn project_dirty_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            for b in v.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(self.sequence.len() as u64);
+        mix(self.peaks.len() as u64);
+        mix(self.session.state.locked_residues.len() as u64);
+        mix(self.stack1d_panel.traces.len() as u64);
+        mix(self.stack1d_panel.picked_peaks.len() as u64);
+        mix(self.stack1d_panel.roi_regions.len() as u64);
+        mix(self.stack1d_panel.fitted_signals.len() as u64);
+        mix(self.octet_app.scene.atoms.len() as u64);
+        mix(self.octet_app.scene.bonds.len() as u64);
+        mix(self.octet_app.prediction_revision);
+        mix(u64::from(self.contour_base.to_bits()));
+        mix(u64::from(self.view_h_left.to_bits()));
+        mix(u64::from(self.view_h_right.to_bits()));
+        mix(u64::from(self.view_n_top.to_bits()));
+        mix(u64::from(self.view_n_bottom.to_bits()));
+        h
+    }
+
+    fn persist_recent_projects(&self) {
+        if !self.persist_project_stores {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = self.recent_projects.save_default();
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = self.recent_projects.save_to_local_storage();
+        }
+    }
+
+    fn check_crash_recovery_on_startup(&mut self) -> bool {
+        if self.crash_recovery.has_unclean_exit() {
+            let snaps = self.crash_recovery.list_recovery_snapshots();
+            if !snaps.is_empty() {
+                self.crash_recovery_modal.open_with_snapshots(snaps);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn run_project_startup_hooks(&mut self) -> bool {
+        self.persist_project_stores = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Ok(store) = RecentProjectsStore::load_default() {
+                self.recent_projects = store;
+            }
+            if let Some(dir) = CrashRecoveryStore::default_recovery_dir() {
+                if let Ok(mut store) = CrashRecoveryStore::open_dir(dir) {
+                    store.set_debounce_secs(DEFAULT_AUTOSAVE_DEBOUNCE_SECS);
+                    self.crash_recovery = store;
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Ok(store) = RecentProjectsStore::load_from_local_storage() {
+                self.recent_projects = store;
+            }
+            let mut store = CrashRecoveryStore::open_browser();
+            store.set_debounce_secs(DEFAULT_AUTOSAVE_DEBOUNCE_SECS);
+            self.crash_recovery = store;
+        }
+
+        let _ = self.check_crash_recovery_on_startup();
+        let _ = self
+            .crash_recovery
+            .mark_session_active(&current_utc_iso8601());
+
+        let mut loaded_project = false;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(arg_path) =
+            nmr_gui::project_io::extract_startup_project_arg(std::env::args().skip(1))
+        {
+            let p = PathBuf::from(&arg_path);
+            if p.is_file() {
+                match std::fs::read(&p)
+                    .map_err(|e| format!("failed to read startup project {}: {e}", p.display()))
+                    .and_then(|bytes| {
+                        load_project_bytes(&bytes)
+                            .map_err(|e| format!("invalid startup project: {e}"))
+                    }) {
+                    Ok(project) => {
+                        loaded_project = self
+                            .apply_loaded_ferric_project(&project, Some(p), true)
+                            .is_ok();
+                    }
+                    Err(e) => self.status_msg = e,
+                }
+            } else {
+                self.status_msg = format!("Startup project not found: {}", p.display());
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            match nmr_gui::project_io::read_browser_hash_fragment() {
+                Ok(Some(payload)) => {
+                    let full = format!("{URL_FRAGMENT_PREFIX}{payload}");
+                    match project_from_share_fragment(&full) {
+                        Ok(project) => {
+                            loaded_project = self
+                                .apply_loaded_ferric_project(&project, None, true)
+                                .is_ok();
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Invalid #p=v1: share link: {e}");
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.status_msg = format!("Invalid share fragment: {e}");
+                }
+            }
+
+            match nmr_gui::project_io::read_browser_from_query_param() {
+                Ok(Some(raw_url)) => {
+                    let target_url = validate_remote_url_pair(&raw_url)
+                        .map(|v| v.normalized_url)
+                        .unwrap_or(raw_url);
+                    self.remote_import_modal.open_for_url(target_url);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.status_msg = format!("Invalid ?from= query parameter: {e}");
+                }
+            }
+        }
+
+        self.last_project_dirty_fingerprint = self.project_dirty_fingerprint();
+        self.active_project_dirty = false;
+        loaded_project
+    }
+
+    fn apply_loaded_ferric_project(
+        &mut self,
+        project: &nmr_core::project::FerricProject,
+        source_path: Option<PathBuf>,
+        record_recent: bool,
+    ) -> Result<nmr_gui::project_bridge::ProjectLoadSummary, String> {
+        let summary = apply_project_to_workbench(
+            project,
+            &mut self.session.state,
+            &mut self.stack1d_panel,
+            &mut self.octet_app,
+        )?;
+
+        self.sequence = self.session.state.sequence.clone();
+        self.seq_ids = self.session.state.seq_ids.clone();
+        self.peaks = self.session.state.peaks.clone();
+        if let Some([hl, hr, nt, nb]) = self.session.state.view_bounds_ppm {
+            self.view_h_left = hl as f32;
+            self.view_h_right = hr as f32;
+            self.view_n_top = nt as f32;
+            self.view_n_bottom = nb as f32;
+        }
+        if let Some(layer) = self.session.state.contour_layers.first() {
+            self.contour_base = layer.base_level;
+            self.contour_factor = layer.level_factor;
+            self.contour_levels = layer.num_levels;
+            self.show_negative = layer.show_negative;
+            self.primary_ppm_nudge = layer.ppm_nudge;
+        }
+
+        if summary.restored_small_molecule {
+            self.workbench_mode = WorkbenchMode::SmallMolecule;
+            self.small_molecule_view = SmallMoleculeView::Workbench;
+            self.workspace_mode = WorkspaceMode::OctetChem;
+            self.show_stack1d_panel = false;
+            self.show_mol3d_viewport = false;
+            self.show_strips_dock = false;
+            self.octet_app.show_unified_workbench = true;
+            self.octet_app.show_right_drawer = false;
+            self.stack1d_panel.small_mol_3zone_mode = true;
+        } else if !self.sequence.is_empty() || !self.peaks.is_empty() {
+            self.workbench_mode = WorkbenchMode::Assign;
+            self.workspace_mode = WorkspaceMode::ProteinNmr;
+            self.show_stack1d_panel = false;
+            if !self.peaks.is_empty() {
+                self.rebuild_systems_and_matrices();
+            }
+        }
+
+        self.active_project_id = project.project_id.clone();
+        self.active_project_title = project.title.clone();
+        self.active_project_description = project.description.clone();
+        self.active_project_authors = project.authors.clone();
+        self.active_project_tags = project.tags.clone();
+        self.active_project_storage_mode = project.storage_mode;
+        self.active_project_created_utc = project.created_utc.clone();
+        self.active_project_path = if summary.opened_as_untitled_copy {
+            None
+        } else {
+            source_path.clone()
+        };
+        self.project_hub_modal.missing_spectra_count = summary.missing_or_linked_spectra.len();
+        self.last_project_dirty_fingerprint = self.project_dirty_fingerprint();
+        self.active_project_dirty = false;
+
+        if record_recent {
+            let kind_str = match project.kind {
+                ProjectKind::Project => KIND_PROJECT,
+                ProjectKind::Template => KIND_TEMPLATE,
+                ProjectKind::StartingPoint => KIND_STARTING_POINT,
+            };
+            let path_or_id = source_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| project.project_id.clone());
+            self.recent_projects.add_or_touch(RecentProjectEntry {
+                path_or_id,
+                title: project.title.clone(),
+                kind: kind_str.to_string(),
+                updated_utc: if project.updated_utc.is_empty() {
+                    current_utc_iso8601()
+                } else {
+                    project.updated_utc.clone()
+                },
+                spectra_count: project.spectra.len(),
+                pinned: false,
+            });
+            self.persist_recent_projects();
+        }
+
+        let copy_note = if summary.opened_as_untitled_copy {
+            " (opened as untitled copy)"
+        } else {
+            ""
+        };
+        let missing_note = if summary.missing_or_linked_spectra.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " — {} linked/missing spectra",
+                summary.missing_or_linked_spectra.len()
+            )
+        };
+        self.status_msg = format!(
+            "Opened project '{}'{copy_note}{missing_note}",
+            summary.title
+        );
+        Ok(summary)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn resolve_project_save_path(&self, req: &SaveProjectRequest) -> PathBuf {
+        if let Some(ref ov) = self.save_target_override {
+            return ov.clone();
+        }
+        let is_template = matches!(req.kind, ProjectKind::Template);
+        if !is_template {
+            if let Some(ref active) = self.active_project_path {
+                if req.title == self.active_project_title
+                    && !nmr_gui::project_io::is_template_filename(&active.to_string_lossy())
+                {
+                    return active.clone();
+                }
+                if let Some(parent) = active.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    return parent.join(&req.suggested_filename);
+                }
+            }
+        }
+        let base_parent = Path::new(self.export_prefix.trim())
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        base_parent.join(&req.suggested_filename)
+    }
+
+    fn open_share_link_modal(&mut self) {
+        self.sync_session_state_from_workbench();
+        let base_url = self.share_link_modal.base_url.clone();
+        let sanitize = self.share_link_modal.sanitize;
+        match create_share_link_from_workbench(
+            &base_url,
+            &self.session.state,
+            &self.stack1d_panel,
+            &self.octet_app,
+            &self.active_project_title,
+            sanitize,
+        ) {
+            Ok(out) => {
+                self.share_link_modal.open_with_fragment(
+                    base_url,
+                    out.fragment,
+                    Some(out.byte_len),
+                    sanitize,
+                );
+                if let Some(warn) = out.warning {
+                    self.share_link_modal.status_message = Some(warn.clone());
+                    self.status_msg = warn;
+                } else {
+                    self.status_msg =
+                        format!("Generated #p=v1: share link ({} bytes)", out.byte_len);
+                }
+            }
+            Err(err) => {
+                self.share_link_modal.fragment.clear();
+                self.share_link_modal.reported_fragment_bytes = None;
+                self.share_link_modal.status_message = Some(err.clone());
+                self.share_link_modal.open = true;
+                self.status_msg = format!("Share link error: {err}");
+            }
+        }
+    }
+
+    fn handle_project_hub_commands(
+        &mut self,
+        ctx: &egui::Context,
+        commands: Vec<ProjectHubUiCommand>,
+    ) {
+        for cmd in commands {
+            self.handle_project_hub_command(ctx, cmd);
+        }
+    }
+
+    fn handle_project_hub_command(&mut self, ctx: &egui::Context, cmd: ProjectHubUiCommand) {
+        match cmd {
+            ProjectHubUiCommand::OpenStarter(starter_id) => {
+                match hydrate_builtin_starting_point(&starter_id) {
+                    Ok(project) => match self.apply_loaded_ferric_project(&project, None, true) {
+                        Ok(_) => {
+                            self.project_hub_modal.import_error = None;
+                            self.project_hub_modal.open = false;
+                        }
+                        Err(e) => {
+                            self.project_hub_modal.import_error = Some(e.clone());
+                            self.status_msg = format!("Starter open failed: {e}");
+                        }
+                    },
+                    Err(e) => {
+                        self.project_hub_modal.import_error = Some(e.clone());
+                        self.status_msg = format!("Starter hydration failed: {e}");
+                    }
+                }
+            }
+            ProjectHubUiCommand::OpenRecent(path_or_id) => {
+                let is_starter = builtin_starting_points().iter().any(|s| s.id == path_or_id);
+                if is_starter {
+                    self.handle_project_hub_command(
+                        ctx,
+                        ProjectHubUiCommand::OpenStarter(path_or_id),
+                    );
+                } else if path_or_id.starts_with(URL_FRAGMENT_PREFIX) {
+                    self.handle_project_hub_command(
+                        ctx,
+                        ProjectHubUiCommand::ImportShareFragment(path_or_id),
+                    );
+                } else {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let p = PathBuf::from(&path_or_id);
+                        match std::fs::read(&p)
+                            .map_err(|e| format!("failed to read {}: {e}", p.display()))
+                            .and_then(|bytes| {
+                                load_project_bytes(&bytes)
+                                    .map_err(|e| format!("invalid project archive: {e}"))
+                            }) {
+                            Ok(project) => {
+                                match self.apply_loaded_ferric_project(&project, Some(p), true) {
+                                    Ok(_) => {
+                                        self.project_hub_modal.import_error = None;
+                                        self.project_hub_modal.open = false;
+                                    }
+                                    Err(e) => {
+                                        self.project_hub_modal.import_error = Some(e.clone());
+                                        self.status_msg = e;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                self.project_hub_modal.import_error = Some(e.clone());
+                                self.status_msg = format!("Open recent failed: {e}");
+                            }
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let msg = "Browser security requires re-dropping or selecting local .ferric files.".to_string();
+                        self.project_hub_modal.import_error = Some(msg.clone());
+                        self.status_msg = msg;
+                    }
+                }
+            }
+            ProjectHubUiCommand::TogglePinRecent(path_or_id) => {
+                let _ = self.recent_projects.toggle_pin(&path_or_id);
+                self.persist_recent_projects();
+            }
+            ProjectHubUiCommand::RemoveRecent(path_or_id) => {
+                let _ = self.recent_projects.remove(&path_or_id);
+                self.persist_recent_projects();
+            }
+            ProjectHubUiCommand::OpenFilePicker => {
+                self.project_hub_modal.open = false;
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.arm_browser_picker_wakeup();
+                    trigger_browser_files_picker();
+                    self.status_msg =
+                        "Select a .ferric project or .ferric-template file to open".to_string();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.show_native_global_open_bar = true;
+                    self.status_msg =
+                        "Enter or drag-drop a .ferric project or .ferric-template file path"
+                            .to_string();
+                }
+            }
+            ProjectHubUiCommand::ImportShareFragment(fragment) => {
+                match project_from_share_fragment(&fragment) {
+                    Ok(project) => match self.apply_loaded_ferric_project(&project, None, true) {
+                        Ok(_) => {
+                            self.project_hub_modal.import_error = None;
+                            self.project_hub_modal.open = false;
+                        }
+                        Err(e) => {
+                            self.project_hub_modal.import_error = Some(e.clone());
+                            self.status_msg = e;
+                        }
+                    },
+                    Err(e) => {
+                        self.project_hub_modal.import_error = Some(e.clone());
+                        self.status_msg = format!("Share link import failed: {e}");
+                    }
+                }
+            }
+            ProjectHubUiCommand::RequestRemoteUrl(raw_url) => {
+                match validate_remote_url_pair(&raw_url) {
+                    Ok(validated) => {
+                        self.project_hub_modal.import_error = None;
+                        self.remote_import_modal
+                            .open_for_url(validated.normalized_url);
+                    }
+                    Err(err) => {
+                        self.project_hub_modal.import_error = Some(err.clone());
+                        self.status_msg = format!("Remote URL blocked: {err}");
+                    }
+                }
+            }
+            ProjectHubUiCommand::SaveNow(req) => {
+                self.sync_session_state_from_workbench();
+                let now_utc = current_utc_iso8601();
+                let created_utc = if self.active_project_created_utc.is_empty() {
+                    now_utc.clone()
+                } else {
+                    self.active_project_created_utc.clone()
+                };
+                let project_id = if self.active_project_id.trim().is_empty()
+                    || self.active_project_id == "untitled-project"
+                {
+                    default_project_slug(&req.title)
+                } else {
+                    self.active_project_id.clone()
+                };
+                let bit_groom_bits = req.lossy_bit_grooming.then_some(req.keep_mantissa_bits);
+                let opts = WorkbenchCaptureOptions {
+                    project_id: &project_id,
+                    title: &req.title,
+                    description: &req.description,
+                    authors: req.authors.clone(),
+                    tags: req.tags.clone(),
+                    kind: req.kind,
+                    storage_mode: req.storage_mode,
+                    bit_groom_bits,
+                    created_utc: &created_utc,
+                    updated_utc: &now_utc,
+                    sanitize: req.sanitize_options(),
+                    private_notes: None,
+                };
+                let project = match capture_project_from_workbench(
+                    &self.session.state,
+                    &self.stack1d_panel,
+                    &self.octet_app,
+                    &opts,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.status_msg = format!("Project save failed: {e}");
+                        return;
+                    }
+                };
+                let bytes = match save_project_bytes(&project) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.status_msg = format!("Project archive encoding failed: {e}");
+                        return;
+                    }
+                };
+                let is_template = matches!(req.kind, ProjectKind::Template);
+
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let dest = self.resolve_project_save_path(&req);
+                    if let Err(e) = nmr_gui::project_io::write_atomic_bytes(&dest, &bytes) {
+                        self.status_msg = format!("Project save failed ({}): {e}", dest.display());
+                        return;
+                    }
+                    let path_str = dest.display().to_string();
+                    if !is_template {
+                        self.active_project_path = Some(dest.clone());
+                    }
+                    self.recent_projects.add_or_touch(RecentProjectEntry {
+                        path_or_id: path_str.clone(),
+                        title: project.title.clone(),
+                        kind: if is_template {
+                            KIND_TEMPLATE
+                        } else {
+                            KIND_PROJECT
+                        }
+                        .to_string(),
+                        updated_utc: now_utc,
+                        spectra_count: project.spectra.len(),
+                        pinned: false,
+                    });
+                    self.status_msg = format!(
+                        "Saved {} '{}' ({} bytes) to {}",
+                        if is_template { "template" } else { "project" },
+                        project.title,
+                        bytes.len(),
+                        path_str
+                    );
+                }
+
+                #[cfg(target_arch = "wasm32")]
+                {
+                    if let Err(e) = nmr_gui::project_io::trigger_browser_project_download(
+                        &req.suggested_filename,
+                        &bytes,
+                        is_template,
+                    ) {
+                        self.status_msg = format!("Browser project download failed: {e}");
+                        return;
+                    }
+                    self.recent_projects.add_or_touch(RecentProjectEntry {
+                        path_or_id: req.suggested_filename.clone(),
+                        title: project.title.clone(),
+                        kind: if is_template {
+                            KIND_TEMPLATE
+                        } else {
+                            KIND_PROJECT
+                        }
+                        .to_string(),
+                        updated_utc: now_utc,
+                        spectra_count: project.spectra.len(),
+                        pinned: false,
+                    });
+                    self.status_msg = format!(
+                        "Downloaded '{}' ({} bytes)",
+                        req.suggested_filename,
+                        bytes.len()
+                    );
+                }
+
+                self.active_project_id = project.project_id;
+                self.active_project_title = project.title;
+                self.active_project_description = project.description;
+                self.active_project_authors = project.authors;
+                self.active_project_tags = project.tags;
+                self.active_project_storage_mode = project.storage_mode;
+                self.active_project_created_utc = project.created_utc;
+                self.last_project_dirty_fingerprint = self.project_dirty_fingerprint();
+                self.active_project_dirty = false;
+                self.exported_in_session = true;
+                self.persist_recent_projects();
+            }
+            ProjectHubUiCommand::CopyShareLink { base_url, sanitize } => {
+                self.sync_session_state_from_workbench();
+                match create_share_link_from_workbench(
+                    &base_url,
+                    &self.session.state,
+                    &self.stack1d_panel,
+                    &self.octet_app,
+                    &self.active_project_title,
+                    sanitize,
+                ) {
+                    Ok(out) => {
+                        ctx.copy_text(out.url.clone());
+                        self.share_link_modal.open_with_fragment(
+                            base_url,
+                            out.fragment,
+                            Some(out.byte_len),
+                            sanitize,
+                        );
+                        let msg = if let Some(warn) = out.warning {
+                            format!("Copied share link ({} bytes) — {warn}", out.byte_len)
+                        } else {
+                            format!("Copied share link ({} bytes) to clipboard.", out.byte_len)
+                        };
+                        self.share_link_modal.status_message = Some(msg.clone());
+                        self.status_msg = msg;
+                    }
+                    Err(e) => {
+                        self.share_link_modal.status_message = Some(e.clone());
+                        self.status_msg = format!("Share link error: {e}");
+                    }
+                }
+            }
+            ProjectHubUiCommand::ConfirmRemoteFetch(token) => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    if self.remote_fetch_in_flight {
+                        self.status_msg = "Remote project download already in progress".to_string();
+                        return;
+                    }
+                    let approved_url = token.approved_url().to_string();
+                    let slot = Arc::clone(&self.pending_remote_project);
+                    let egui_ctx = ctx.clone();
+                    self.remote_fetch_in_flight = true;
+                    self.status_msg = format!("Downloading remote project from {approved_url}…");
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let res = nmr_gui::project_io::fetch_remote_project_bytes(
+                            &approved_url,
+                            Some(&token),
+                        )
+                        .await
+                        .map(|bytes| (approved_url, bytes))
+                        .map_err(|e| e.to_string());
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(res);
+                        }
+                        egui_ctx.request_repaint();
+                    });
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.status_msg = format!(
+                        "Remote HTTPS fetch is only available in the browser build; download {} locally and drop it onto FERRIC.",
+                        token.approved_url()
+                    );
+                }
+            }
+            ProjectHubUiCommand::CancelRemoteFetch => {
+                self.remote_import_modal.open = false;
+                self.remote_import_modal.last_error = None;
+                self.status_msg = "Cancelled remote project import".to_string();
+            }
+            ProjectHubUiCommand::RecoverCrashSnapshot(filename) => {
+                let maybe_meta = self
+                    .crash_recovery
+                    .list_recovery_snapshots()
+                    .into_iter()
+                    .find(|s| s.filename == filename);
+                let Some(meta) = maybe_meta else {
+                    self.status_msg = format!("Recovery snapshot '{filename}' not found");
+                    return;
+                };
+                match self
+                    .crash_recovery
+                    .load_recovery_snapshot(meta.slot)
+                    .and_then(|opt| {
+                        opt.ok_or_else(|| format!("Recovery slot {} is empty", meta.slot))
+                    })
+                    .and_then(|bytes| {
+                        load_project_bytes(&bytes)
+                            .map_err(|e| format!("Invalid recovery archive: {e}"))
+                    }) {
+                    Ok(project) => {
+                        let src_path = meta.source_path.map(PathBuf::from);
+                        match self.apply_loaded_ferric_project(&project, src_path, false) {
+                            Ok(_) => {
+                                self.active_project_title = meta.title.clone();
+                                self.active_project_dirty = true;
+                                self.crash_recovery_modal.open = false;
+                                self.status_msg =
+                                    format!("Recovered autosave snapshot '{}'", meta.title);
+                            }
+                            Err(e) => {
+                                self.status_msg = format!("Failed applying recovery snapshot: {e}");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("Crash recovery failed: {e}");
+                    }
+                }
+            }
+            ProjectHubUiCommand::DiscardCrashRecovery => {
+                if let Err(e) = self.crash_recovery.clear_recovery() {
+                    self.status_msg = format!("Failed to clear recovery snapshots: {e}");
+                    return;
+                }
+                if self.persist_project_stores {
+                    let _ = self
+                        .crash_recovery
+                        .mark_session_active(&current_utc_iso8601());
+                }
+                self.crash_recovery_modal.open = false;
+                self.status_msg = "Discarded crash-recovery snapshots".to_string();
+            }
+            ProjectHubUiCommand::RelinkSpectra => {
+                self.project_hub_modal.open = false;
+                self.ingest_panel.open = true;
+                self.status_msg =
+                    "Drop or select the missing spectrum folder to relink this project".to_string();
+            }
+        }
+    }
+
+    fn poll_pending_remote_project(&mut self, _ctx: &egui::Context) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ready = self
+                .pending_remote_project
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(res) = ready {
+                self.remote_fetch_in_flight = false;
+                match res {
+                    Ok((url, bytes)) => match load_project_bytes(&bytes) {
+                        Ok(project) => {
+                            if self
+                                .apply_loaded_ferric_project(&project, None, false)
+                                .is_ok()
+                            {
+                                self.recent_projects.add_or_touch(RecentProjectEntry {
+                                    path_or_id: url,
+                                    title: project.title.clone(),
+                                    kind: nmr_gui::project_io::KIND_URL_IMPORT.to_string(),
+                                    updated_utc: current_utc_iso8601(),
+                                    spectra_count: project.spectra.len(),
+                                    pinned: false,
+                                });
+                                self.persist_recent_projects();
+                                self.project_hub_modal.open = false;
+                            }
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Downloaded project is invalid: {e}");
+                        }
+                    },
+                    Err(e) => {
+                        self.status_msg = format!("Remote project download failed: {e}");
+                    }
+                }
+                _ctx.request_repaint();
+            }
+        }
+    }
+
+    fn maybe_run_debounced_project_autosave(&mut self, now_ms: u64) {
+        let fp = self.project_dirty_fingerprint();
+        if self.last_project_dirty_fingerprint == 0 {
+            self.last_project_dirty_fingerprint = fp;
+        } else if fp != self.last_project_dirty_fingerprint {
+            self.last_project_dirty_fingerprint = fp;
+            self.active_project_dirty = true;
+        }
+
+        if !self.active_project_dirty || !self.persist_project_stores {
+            return;
+        }
+        if !self.crash_recovery.should_autosave(now_ms) {
+            return;
+        }
+        if let Some(last) = self.autosave_last_attempt_ms {
+            if now_ms.saturating_sub(last) < DEFAULT_AUTOSAVE_DEBOUNCE_SECS.saturating_mul(1_000) {
+                return;
+            }
+        }
+        self.autosave_last_attempt_ms = Some(now_ms);
+
+        self.sync_session_state_from_workbench();
+        let now_utc = current_utc_iso8601();
+        let opts = WorkbenchCaptureOptions {
+            project_id: &self.active_project_id,
+            title: &self.active_project_title,
+            description: &self.active_project_description,
+            authors: self.active_project_authors.clone(),
+            tags: self.active_project_tags.clone(),
+            kind: ProjectKind::Project,
+            storage_mode: self.active_project_storage_mode,
+            bit_groom_bits: None,
+            created_utc: &self.active_project_created_utc,
+            updated_utc: &now_utc,
+            sanitize: None,
+            private_notes: None,
+        };
+        let Ok(project) = capture_project_from_workbench(
+            &self.session.state,
+            &self.stack1d_panel,
+            &self.octet_app,
+            &opts,
+        ) else {
+            return;
+        };
+        let Ok(bytes) = save_project_bytes(&project) else {
+            return;
+        };
+        let src_str = self
+            .active_project_path
+            .as_ref()
+            .map(|p| p.display().to_string());
+        if let Ok(StorageWriteStatus::QuotaExceeded { .. }) =
+            self.crash_recovery.save_recovery_snapshot(
+                &self.active_project_title,
+                src_str.as_deref(),
+                &now_utc,
+                now_ms,
+                false,
+                &bytes,
+            )
+        {
+            self.status_msg =
+                "Autosave skipped: browser storage quota exceeded (save a .ferric file manually)"
+                    .to_string();
+        }
+    }
+
+    fn draw_project_modals(&mut self, ctx: &egui::Context) {
+        let mut cmds = Vec::new();
+        cmds.extend(self.project_hub_modal.show(ctx, &self.recent_projects));
+        cmds.extend(self.save_project_modal.show(ctx));
+        cmds.extend(self.share_link_modal.show(ctx));
+        cmds.extend(self.remote_import_modal.show(ctx));
+        cmds.extend(self.crash_recovery_modal.show(ctx));
+        if !cmds.is_empty() {
+            self.handle_project_hub_commands(ctx, cmds);
+        }
+    }
+}
+
 impl eframe::App for NmrWorkbenchApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -21348,7 +22407,12 @@ impl eframe::App for NmrWorkbenchApp {
             || self.show_assign_popover
             || self.show_contour_modal
             || self.show_mcp_bridge_window
-            || self.show_workflow_dag_window;
+            || self.show_workflow_dag_window
+            || self.project_hub_modal.open
+            || self.save_project_modal.open
+            || self.share_link_modal.open
+            || self.remote_import_modal.open
+            || self.crash_recovery_modal.open;
         let chord_actions = self
             .chord_dispatcher
             .handle_egui_input(&ctx, suppress_chords);
@@ -21381,9 +22445,11 @@ impl eframe::App for NmrWorkbenchApp {
         self.mcp_bridge.set_repaint_context(ctx.clone());
         self.apply_pending_mcp_bridge_commands_with_ctx(Some(&ctx));
         self.sync_mcp_bridge_snapshot_and_viewport();
+        self.poll_pending_remote_project(&ctx);
         self.handle_dropped_files(&ctx);
         self.draw_text_io_window(&ctx);
         self.draw_phase9_modals(&ctx);
+        self.draw_project_modals(&ctx);
         self.draw_mcp_bridge_window(&ctx);
         self.draw_workflow_dag_window(&ctx);
         self.draw_v0171_windows_and_bridges(&ctx);
@@ -21403,6 +22469,14 @@ impl eframe::App for NmrWorkbenchApp {
         self.handle_pending_predict_1d_request();
         self.process_pending_small_mol_dossier_exports(&ctx);
         self.drain_1d_undo_into_journal();
+        self.maybe_run_debounced_project_autosave(now_ms);
+    }
+
+    fn on_exit(&mut self) {
+        if self.persist_project_stores {
+            let now_utc = current_utc_iso8601();
+            let _ = self.crash_recovery.mark_clean_exit(&now_utc);
+        }
     }
 }
 
@@ -22850,6 +23924,11 @@ impl NmrWorkbenchApp {
                     .to_string();
             return;
         }
+        if action == WorkbenchAction::OpenProjectFile {
+            self.status_msg =
+                "Use the project_open MCP tool to load sandboxed .ferric projects".to_string();
+            return;
+        }
         if nmr_gui::mcp_bridge::workbench_action_is_destructive(action)
             && (!self.mcp_bridge.destructive_actions_allowed() || !confirm)
         {
@@ -22947,6 +24026,32 @@ impl NmrWorkbenchApp {
                     }
                     Err(e) => {
                         self.status_msg = format!("MCP ExportQualityReportHtml denied: {e}");
+                        return;
+                    }
+                }
+            }
+            WorkbenchAction::SaveProject => {
+                if let Some(ref p) = self.active_project_path {
+                    let ext = if nmr_gui::project_io::is_template_filename(&p.to_string_lossy()) {
+                        "ferric-template"
+                    } else {
+                        "ferric"
+                    };
+                    let stem = if ext == "ferric-template" {
+                        p.to_string_lossy()
+                            .strip_suffix(".ferric-template")
+                            .map(str::to_string)
+                            .unwrap_or_else(|| p.with_extension("").display().to_string())
+                    } else {
+                        p.with_extension("").display().to_string()
+                    };
+                    if let Err(e) = self.mcp_bridge.resolve_sandboxed_export_targets(
+                        &stem,
+                        &[ext],
+                        overwrite,
+                        true,
+                    ) {
+                        self.status_msg = format!("MCP SaveProject denied: {e}");
                         return;
                     }
                 }
@@ -32733,5 +33838,239 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             !entry.neg_tiers.is_empty(),
             "negative contour polylines must be generated from pooled 1-pixel spike"
         );
+    }
+
+    mod project_e2e_tests {
+        use super::super::*;
+
+        #[test]
+        fn test_project_e2e_open_hub_and_load_ethyl_2_acetoxybenzoate_starter() {
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+
+            app.dispatch_workbench_action(&ctx, WorkbenchAction::OpenProjectHub);
+            assert!(app.project_hub_modal.open);
+
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("small-mol-ethyl-2-acetoxybenzoate".to_string()),
+            );
+            assert!(!app.project_hub_modal.open);
+            assert!(app.active_project_path.is_none());
+            assert!(!app.active_project_title.is_empty());
+            assert!(!app.octet_app.scene.atoms.is_empty());
+            assert_eq!(app.stack1d_panel.traces.len(), 1);
+            assert_eq!(app.workspace_mode, WorkspaceMode::OctetChem);
+            assert_eq!(app.recent_projects.len(), 1);
+        }
+
+        #[test]
+        fn test_project_e2e_drag_drop_ferric_archive_restores_state() {
+            let mut starter = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+                .expect("hydrate starter");
+            starter.title = "Dropped Ethyl Salicylate".to_string();
+            starter.kind = ProjectKind::Project;
+            let bytes = save_project_bytes(&starter).expect("save project bytes");
+
+            // Native dropped file handle with .ferric extension
+            let outcome = ingest_dropped_files_native(&[
+                nmr_gui::ingest_panel::InMemoryDroppedFile::into_handle(
+                    "custom_sample.ferric",
+                    bytes.clone(),
+                ),
+            ])
+            .expect("ingest .ferric drop");
+            assert!(matches!(outcome, IngestDropOutcome::FerricProject { .. }));
+
+            let mut app = NmrWorkbenchApp::default();
+            app.apply_drop_outcome(outcome);
+            assert_eq!(app.active_project_title, "Dropped Ethyl Salicylate");
+            assert!(!app.octet_app.scene.atoms.is_empty());
+            assert_eq!(app.stack1d_panel.traces.len(), 1);
+            assert_eq!(app.recent_projects.len(), 1);
+
+            // Renamed .zip payload still detected via ZIP entry #0 mimetype magic header
+            let outcome_magic =
+                ingest_dropped_payloads(&[nmr_gui::ingest_panel::DroppedPayload::new(
+                    "renamed.zip",
+                    bytes,
+                )])
+                .expect("ingest renamed magic .ferric drop");
+            assert!(matches!(
+                outcome_magic,
+                IngestDropOutcome::FerricProject { .. }
+            ));
+        }
+
+        #[test]
+        fn test_project_e2e_save_now_atomic_write_and_open_recent_roundtrip() {
+            let unique = format!(
+                "ferric_gui_e2e_save_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            );
+            let dir = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            let dest = dir.join("roundtrip_aspen.ferric");
+
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("small-mol-ethyl-2-acetoxybenzoate".to_string()),
+            );
+            let orig_atoms = app.octet_app.scene.atoms.len();
+            let orig_traces = app.stack1d_panel.traces.len();
+            assert!(orig_atoms > 0 && orig_traces == 1);
+
+            app.save_target_override = Some(dest.clone());
+            let req = SaveProjectRequest {
+                title: "Roundtrip Aspen Test".to_string(),
+                description: "E2E atomic save test".to_string(),
+                authors: vec!["NMR Tester".to_string()],
+                tags: vec!["e2e".to_string()],
+                kind: ProjectKind::Project,
+                storage_mode: StorageMode::AutoHybrid {
+                    max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+                },
+                lossy_bit_grooming: false,
+                keep_mantissa_bits: nmr_core::archive_io::DEFAULT_BIT_GROOM_KEEP_MANTISSA_BITS,
+                sanitize_for_blind_review: false,
+                suggested_filename: "Roundtrip_Aspen_Test.ferric".to_string(),
+            };
+            app.handle_project_hub_command(&ctx, ProjectHubUiCommand::SaveNow(req));
+            assert!(dest.is_file(), "SaveNow must write .ferric archive to disk");
+            assert_eq!(app.active_project_path.as_deref(), Some(dest.as_path()));
+            let saved_bytes = std::fs::read(&dest).expect("read saved .ferric");
+            let parsed = load_project_bytes(&saved_bytes).expect("parse saved .ferric");
+            assert_eq!(parsed.title, "Roundtrip Aspen Test");
+
+            let path_key = dest.display().to_string();
+            assert!(app
+                .recent_projects
+                .entries()
+                .iter()
+                .any(|e| e.path_or_id == path_key));
+
+            // Clear workspace and round-trip back through OpenRecent
+            app.dispatch_workbench_action(&ctx, WorkbenchAction::ResetWorkspace);
+            app.octet_app.scene = nmr_core::octet_render::RenderScene::new();
+            app.stack1d_panel.traces.clear();
+            assert!(app.octet_app.scene.atoms.is_empty());
+
+            app.handle_project_hub_command(&ctx, ProjectHubUiCommand::OpenRecent(path_key));
+            assert_eq!(app.active_project_title, "Roundtrip Aspen Test");
+            assert_eq!(app.octet_app.scene.atoms.len(), orig_atoms);
+            assert_eq!(app.stack1d_panel.traces.len(), orig_traces);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn test_project_e2e_copy_share_link_under_8kib() {
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("small-mol-ethyl-2-acetoxybenzoate".to_string()),
+            );
+            let orig_atoms = app.octet_app.scene.atoms.len();
+
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::CopyShareLink {
+                    base_url: "https://ferric.app/".to_string(),
+                    sanitize: true,
+                },
+            );
+            assert!(app.share_link_modal.open);
+            assert!(app
+                .share_link_modal
+                .fragment
+                .starts_with(URL_FRAGMENT_PREFIX));
+            assert!(app
+                .share_link_modal
+                .full_url_preview()
+                .starts_with("https://ferric.app/#p=v1:"));
+            assert!(
+                app.share_link_modal.fragment_byte_len() < 8 * 1024,
+                "expected share fragment < 8 KiB, got {} bytes",
+                app.share_link_modal.fragment_byte_len()
+            );
+            let decoded = project_from_share_fragment(&app.share_link_modal.fragment)
+                .expect("decode generated share fragment");
+            let mut tmp_session = app.session.state.clone();
+            let mut tmp_stack = nmr_gui::stack1d_panel::Stack1dState::default();
+            let mut tmp_octet = nmr_gui::octet_canvas::OctetDrawPanel::new();
+            let summary = apply_project_to_workbench(
+                &decoded,
+                &mut tmp_session,
+                &mut tmp_stack,
+                &mut tmp_octet,
+            )
+            .expect("apply decoded share link");
+            assert_eq!(summary.restored_atoms, orig_atoms);
+        }
+
+        #[test]
+        fn test_project_e2e_crash_recovery_unclean_exit_opens_modal_and_restores() {
+            let unique = format!(
+                "ferric_gui_e2e_recovery_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            );
+            let dir = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&dir).expect("create recovery temp dir");
+
+            // Simulate a dirty session with an autosave snapshot and unclean exit (no mark_clean_exit)
+            let mut prev_store = CrashRecoveryStore::open_dir(&dir).expect("open recovery dir");
+            prev_store
+                .mark_session_active("2026-12-20T03:00:00Z")
+                .expect("mark active");
+            let mut proj = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+                .expect("hydrate starter");
+            proj.title = "Unsaved Crash Work".to_string();
+            proj.kind = ProjectKind::Project;
+            let bytes = save_project_bytes(&proj).expect("encode recovery archive");
+            prev_store
+                .save_recovery_snapshot(
+                    "Unsaved Crash Work",
+                    None,
+                    "2026-12-20T03:01:00Z",
+                    60_000,
+                    true,
+                    &bytes,
+                )
+                .expect("save recovery snapshot");
+            drop(prev_store);
+
+            let mut app = NmrWorkbenchApp {
+                crash_recovery: CrashRecoveryStore::open_dir(&dir).expect("reopen recovery dir"),
+                ..Default::default()
+            };
+            assert!(app.check_crash_recovery_on_startup());
+            assert!(app.crash_recovery_modal.open);
+            assert_eq!(app.crash_recovery_modal.snapshots.len(), 1);
+
+            let snap_name = app.crash_recovery_modal.snapshots[0].filename.clone();
+            let ctx = egui::Context::default();
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::RecoverCrashSnapshot(snap_name),
+            );
+            assert!(!app.crash_recovery_modal.open);
+            assert_eq!(app.active_project_title, "Unsaved Crash Work");
+            assert!(app.active_project_dirty);
+            assert!(!app.octet_app.scene.atoms.is_empty());
+            assert_eq!(app.stack1d_panel.traces.len(), 1);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
