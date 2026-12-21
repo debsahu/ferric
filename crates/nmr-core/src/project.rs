@@ -2150,11 +2150,11 @@ pub fn builtin_starting_points() -> Vec<StartingPointInfo> {
         },
         StartingPointInfo {
             id: "protein-gb1-idp-hn".into(),
-            title: "GB1 / IDP HN Backbone (56 aa)".into(),
+            title: "GB1 Backbone (56 aa)".into(),
             category: "Protein Backbone".into(),
             description: "56-residue GB1 domain starter oriented around amide HN/N dispersion, contour presets, and backbone walk inspection."
                 .into(),
-            tags: vec!["protein".into(), "gb1".into(), "idp".into(), "hn".into()],
+            tags: vec!["protein".into(), "gb1".into(), "hn".into()],
         },
         StartingPointInfo {
             id: "dynamics-t1-t2-hetnoe".into(),
@@ -2243,12 +2243,12 @@ pub fn load_builtin_starting_point(id: &str) -> Result<FerricProject, ProjectErr
         )),
         "protein-gb1-idp-hn" => Ok(build_protein_starter(
             id,
-            "GB1 / IDP HN Backbone (56 aa)",
+            "GB1 Backbone (56 aa)",
             "56-residue GB1 domain starter oriented around amide HN/N dispersion, contour presets, and backbone walk inspection.",
             "GB1",
             "MQYKLILNGKTLKGETTTEAVDAATAEKVFKQYANDNGVDGEWTYDDATKTFTVTE",
             "data/fixtures/gb1_bmr7280_shifts.str",
-            vec!["protein", "gb1", "idp", "hn"],
+            vec!["protein", "gb1", "hn"],
         )),
         "dynamics-t1-t2-hetnoe" => {
             let mut proj = build_protein_starter(
