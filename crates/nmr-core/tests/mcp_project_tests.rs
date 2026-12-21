@@ -510,3 +510,226 @@ fn test_project_export_share_link_sanitizes_private_data_in_read_only() {
     assert_eq!(decoded.title, "[redacted-title]");
     assert!(decoded.description.contains('\n'));
 }
+
+type RawZipEntry<'a> = (&'a str, u16, &'a [u8], Option<u32>, Option<u32>);
+
+fn build_raw_zip_mcp(entries: &[RawZipEntry<'_>]) -> Vec<u8> {
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+    use nmr_core::archive_io::crc32;
+    use std::io::Write;
+
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for &(name, method, raw_data, override_crc, override_uncomp) in entries {
+        let offset = out.len() as u32;
+        let payload = if method == 8 {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+            enc.write_all(raw_data).expect("deflate write");
+            enc.finish().expect("deflate finish")
+        } else {
+            raw_data.to_vec()
+        };
+        let checksum = override_crc.unwrap_or_else(|| crc32(raw_data));
+        let uncomp = override_uncomp.unwrap_or(raw_data.len() as u32);
+        let name_b = name.as_bytes();
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&checksum.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&uncomp.to_le_bytes());
+        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_b);
+        out.extend_from_slice(&payload);
+
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&method.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&checksum.to_le_bytes());
+        cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&uncomp.to_le_bytes());
+        cd.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&offset.to_le_bytes());
+        cd.extend_from_slice(name_b);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+    let count = entries.len() as u16;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn test_project_export_share_link_n1_json_guards_and_n4_secret_keys() {
+    use flate2::read::DeflateDecoder;
+    use nmr_core::archive_io::{
+        base64url_decode, DEFAULT_MAX_JSON_ENTRY_BYTES, FERRIC_PROJECT_MIME,
+    };
+    use nmr_core::project::FerricProject;
+    use nmr_core::session::WorkbenchSessionState;
+    use std::io::Read;
+
+    let sb = TempSandbox::new("n1_n4");
+    let ro_policy = McpSecurityPolicy::read_only([&sb.workspace]).unwrap();
+    let mut ro = McpServer::new(ro_policy);
+
+    let proj = FerricProject::new("n1", "N1", WorkbenchSessionState::default());
+    let manifest_json = serde_json::to_vec(&proj.manifest).unwrap();
+    let session_json = serde_json::to_vec(&proj.session).unwrap();
+
+    // (a) molecule.json > 8 MiB of small objects (Deflate ratio < 100x).
+    let mut big_mol = Vec::with_capacity(DEFAULT_MAX_JSON_ENTRY_BYTES + 128 * 1024);
+    big_mol.push(b'[');
+    let mut rng: u64 = 0x1234_abcd_5678_ef01;
+    let mut idx = 0u64;
+    while big_mol.len() < DEFAULT_MAX_JSON_ENTRY_BYTES + 64 * 1024 {
+        if idx > 0 {
+            big_mol.push(b',');
+        }
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        big_mol.extend_from_slice(format!(r#"{{"k":{:x}}}"#, rng & 0xffff_ffff).as_bytes());
+        idx += 1;
+    }
+    big_mol.push(b']');
+    let big_zip = build_raw_zip_mcp(&[
+        ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+        ("manifest.json", 8, &manifest_json, None, None),
+        ("session.json", 8, &session_json, None, None),
+        ("molecule.json", 8, &big_mol, None, None),
+    ]);
+    fs::write(sb.workspace.join("big_mol.ferric"), &big_zip).unwrap();
+    let res_big = call_tool(
+        &mut ro,
+        1,
+        "project_export_share_link",
+        json!({ "path": "big_mol.ferric" }),
+    );
+    assert_eq!(res_big["result"]["isError"], true);
+
+    // (b) < 8 MiB JSON node bomb (> 250,000 tiny objects).
+    let mut node_bomb = String::with_capacity(260_000 * 3 + 2);
+    node_bomb.push('[');
+    for i in 0..255_000 {
+        if i > 0 {
+            node_bomb.push(',');
+        }
+        node_bomb.push_str("{}");
+    }
+    node_bomb.push(']');
+    let node_zip = build_raw_zip_mcp(&[
+        ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+        ("manifest.json", 8, &manifest_json, None, None),
+        ("session.json", 8, &session_json, None, None),
+        ("molecule.json", 0, node_bomb.as_bytes(), None, None),
+    ]);
+    fs::write(sb.workspace.join("node_bomb.ferric"), &node_zip).unwrap();
+    let res_node = call_tool(
+        &mut ro,
+        2,
+        "project_export_share_link",
+        json!({ "path": "node_bomb.ferric" }),
+    );
+    assert_eq!(res_node["result"]["isError"], true);
+
+    // (c) Nesting depth bomb (> 64).
+    let depth_bad = format!("{}{}", "[".repeat(65), "]".repeat(65));
+    let depth_zip = build_raw_zip_mcp(&[
+        ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+        ("manifest.json", 8, &manifest_json, None, None),
+        ("session.json", 8, &session_json, None, None),
+        ("molecule.json", 8, depth_bad.as_bytes(), None, None),
+    ]);
+    fs::write(sb.workspace.join("depth_bomb.ferric"), &depth_zip).unwrap();
+    let res_depth = call_tool(
+        &mut ro,
+        3,
+        "project_export_share_link",
+        json!({ "path": "depth_bomb.ferric" }),
+    );
+    assert_eq!(res_depth["result"]["isError"], true);
+
+    // (d) N4 secret-key deny-list scrubs credentials while preserving inchi_key & smiles.
+    let mut secret_proj = load_builtin_starting_point("small-mol-aspirin-1h-13c").unwrap();
+    secret_proj.private_notes = Some("MCP_N4_PRIV_NOTE".into());
+    secret_proj.small_molecule = Some(json!({
+        "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+        "inchi_key": "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
+        "api_key": "LEAK_API_KEY",
+        "token": "LEAK_TOKEN",
+        "password": "LEAK_PASSWORD",
+        "access_key": "LEAK_ACCESS_KEY",
+        "auth_header": "LEAK_AUTH_HEADER",
+        "credential_id": "LEAK_CRED_ID",
+        "Authorization": "LEAK_AUTHORIZATION",
+        "private_notes": "LEAK_MOL_PRIVATE"
+    }));
+    secret_proj.sync_manifest();
+    save_project_file(&sb.workspace.join("n4.ferric"), &secret_proj).unwrap();
+    let res_n4 = call_tool(
+        &mut ro,
+        4,
+        "project_export_share_link",
+        json!({ "path": "n4.ferric" }),
+    );
+    assert_eq!(res_n4["result"]["isError"], false);
+    let frag = res_n4["result"]["structuredContent"]["fragment"]
+        .as_str()
+        .unwrap();
+    let comp = base64url_decode(frag.strip_prefix(SHARE_FRAGMENT_PREFIX).unwrap()).unwrap();
+    let mut raw_json = String::new();
+    DeflateDecoder::new(&comp[..])
+        .read_to_string(&mut raw_json)
+        .unwrap();
+    for forbidden in [
+        "api_key",
+        "token",
+        "password",
+        "access_key",
+        "auth_header",
+        "credential_id",
+        "Authorization",
+        "private_notes",
+        "LEAK_API_KEY",
+        "LEAK_TOKEN",
+        "LEAK_PASSWORD",
+        "LEAK_ACCESS_KEY",
+        "LEAK_AUTH_HEADER",
+        "LEAK_CRED_ID",
+        "LEAK_AUTHORIZATION",
+        "LEAK_MOL_PRIVATE",
+        "MCP_N4_PRIV_NOTE",
+    ] {
+        assert!(
+            !raw_json.contains(forbidden),
+            "MCP share link leaked {forbidden:?}: {raw_json}"
+        );
+    }
+    let decoded = decode_share_fragment(frag).unwrap();
+    let mol = decoded.small_molecule.unwrap();
+    assert_eq!(mol["inchi_key"], "BSYNRYMUTXBXSQ-UHFFFAOYSA-N");
+    assert_eq!(mol["smiles"], "CC(=O)Oc1ccccc1C(=O)O");
+}

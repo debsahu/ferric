@@ -259,7 +259,7 @@ fn test_pack_with_mode_and_bit_groom_and_overwrite_guard() {
     ]);
     assert!(!refuse.status.success());
 
-    // Repack compact
+    // Repack compact (N6: explicit stderr Warning naming dropped non-recipe spectra + clean metadata marker)
     let pack_compact = run_ferric(&[
         "project",
         "pack",
@@ -273,9 +273,21 @@ fn test_pack_with_mode_and_bit_groom_and_overwrite_guard() {
         "stderr: {}",
         String::from_utf8_lossy(&pack_compact.stderr)
     );
+    let compact_stderr = String::from_utf8_lossy(&pack_compact.stderr);
+    assert!(
+        compact_stderr.contains("Warning:") && compact_stderr.contains("trace_1d"),
+        "expected explicit compact-mode drop warning naming trace_1d on stderr, got: {compact_stderr}"
+    );
     let mc = inspect_project_file(&compact).unwrap();
     assert_eq!(mc.total_embedded_bytes, 0);
     assert!(matches!(mc.spectra[0].storage, AssetStorage::Linked { .. }));
+    assert!(mc.spectra[0]
+        .notes
+        .as_deref()
+        .is_some_and(|n| n.contains("stripped in compact mode")));
+    let insp_compact = run_ferric(&["project", "inspect", compact.to_str().unwrap()]);
+    assert!(insp_compact.status.success());
+    assert!(String::from_utf8_lossy(&insp_compact.stdout).contains("array stripped"));
 
     // Invalid bit-groom value rejected
     let bad = run_ferric(&[
@@ -669,4 +681,209 @@ fn test_share_link_sanitizes_private_data_and_cli_strips_ansi() {
     for bad in ["\x1b", "\x07", "\u{009b}", "\u{202e}"] {
         assert!(!diff_txt.contains(bad), "diff leaked control char {bad:?}");
     }
+}
+
+type RawZipEntry<'a> = (&'a str, u16, &'a [u8], Option<u32>, Option<u32>);
+
+fn build_raw_zip_cli_stored(entries: &[RawZipEntry<'_>]) -> Vec<u8> {
+    use nmr_core::archive_io::crc32;
+
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for &(name, method, raw_data, override_crc, override_uncomp) in entries {
+        assert_eq!(method, 0, "CLI test helper writes stored ZIP entries only");
+        let offset = out.len() as u32;
+        let payload = raw_data;
+        let checksum = override_crc.unwrap_or_else(|| crc32(raw_data));
+        let uncomp = override_uncomp.unwrap_or(raw_data.len() as u32);
+        let name_b = name.as_bytes();
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&checksum.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&uncomp.to_le_bytes());
+        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_b);
+        out.extend_from_slice(payload);
+
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&method.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&checksum.to_le_bytes());
+        cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&uncomp.to_le_bytes());
+        cd.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&offset.to_le_bytes());
+        cd.extend_from_slice(name_b);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+    let count = entries.len() as u16;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn test_share_link_n1_json_guards_and_n4_secret_keys() {
+    use nmr_core::archive_io::{DEFAULT_MAX_JSON_ENTRY_BYTES, FERRIC_PROJECT_MIME};
+    use serde_json::json;
+
+    let tmp = TempDir::new("n1_n4");
+    let proj = FerricProject::new("n1", "N1", WorkbenchSessionState::default());
+    let manifest_json = serde_json::to_vec(&proj.manifest).unwrap();
+    let session_json = serde_json::to_vec(&proj.session).unwrap();
+
+    // (a) > 8 MiB molecule.json rejected fast by `ferric project share-link`.
+    let mut big_mol = Vec::with_capacity(DEFAULT_MAX_JSON_ENTRY_BYTES + 128 * 1024);
+    big_mol.push(b'[');
+    let mut rng: u64 = 0xabcd_ef01_2345_6789;
+    let mut idx = 0u64;
+    while big_mol.len() < DEFAULT_MAX_JSON_ENTRY_BYTES + 64 * 1024 {
+        if idx > 0 {
+            big_mol.push(b',');
+        }
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        big_mol.extend_from_slice(format!(r#"{{"k":{:x}}}"#, rng & 0xffff_ffff).as_bytes());
+        idx += 1;
+    }
+    big_mol.push(b']');
+    let big_path = tmp.join("big_mol.ferric");
+    fs::write(
+        &big_path,
+        build_raw_zip_cli_stored(&[
+            ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+            ("manifest.json", 0, &manifest_json, None, None),
+            ("session.json", 0, &session_json, None, None),
+            ("molecule.json", 0, &big_mol, None, None),
+        ]),
+    )
+    .unwrap();
+    let out_big = run_ferric(&["project", "share-link", big_path.to_str().unwrap()]);
+    assert!(!out_big.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_big.stderr).contains("8388608"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_big.stderr)
+    );
+
+    // (b) < 8 MiB JSON node bomb (> 250,000 tiny objects).
+    let mut node_bomb = String::with_capacity(260_000 * 3 + 2);
+    node_bomb.push('[');
+    for i in 0..255_000 {
+        if i > 0 {
+            node_bomb.push(',');
+        }
+        node_bomb.push_str("{}");
+    }
+    node_bomb.push(']');
+    let node_path = tmp.join("node_bomb.ferric");
+    fs::write(
+        &node_path,
+        build_raw_zip_cli_stored(&[
+            ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+            ("manifest.json", 0, &manifest_json, None, None),
+            ("session.json", 0, &session_json, None, None),
+            ("molecule.json", 0, node_bomb.as_bytes(), None, None),
+        ]),
+    )
+    .unwrap();
+    let out_node = run_ferric(&["project", "share-link", node_path.to_str().unwrap()]);
+    assert!(!out_node.status.success());
+    assert!(String::from_utf8_lossy(&out_node.stderr).contains("node count"));
+
+    // (c) Nesting depth bomb (> 64).
+    let depth_bad = format!("{}{}", "[".repeat(65), "]".repeat(65));
+    let depth_path = tmp.join("depth_bomb.ferric");
+    fs::write(
+        &depth_path,
+        build_raw_zip_cli_stored(&[
+            ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+            ("manifest.json", 0, &manifest_json, None, None),
+            ("session.json", 0, &session_json, None, None),
+            ("molecule.json", 0, depth_bad.as_bytes(), None, None),
+        ]),
+    )
+    .unwrap();
+    let out_depth = run_ferric(&["project", "share-link", depth_path.to_str().unwrap()]);
+    assert!(!out_depth.status.success());
+    assert!(String::from_utf8_lossy(&out_depth.stderr).contains("nesting depth"));
+
+    // (d) N4 secret-key deny-list scrubs credentials while keeping inchi_key & smiles.
+    let mut secret_proj = load_builtin_starting_point("small-mol-aspirin-1h-13c").unwrap();
+    secret_proj.private_notes = Some("CLI_N4_PRIV_NOTE".into());
+    secret_proj.small_molecule = Some(json!({
+        "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+        "inchi_key": "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
+        "api_key": "LEAK_API_KEY",
+        "token": "LEAK_TOKEN",
+        "password": "LEAK_PASSWORD",
+        "access_key": "LEAK_ACCESS_KEY",
+        "auth_header": "LEAK_AUTH_HEADER",
+        "credential_id": "LEAK_CRED_ID",
+        "Authorization": "LEAK_AUTHORIZATION",
+        "private_notes": "LEAK_MOL_PRIVATE"
+    }));
+    secret_proj.sync_manifest();
+    let n4_path = tmp.join("n4.ferric");
+    save_project_file(&n4_path, &secret_proj).unwrap();
+    let out_n4 = run_ferric(&["project", "share-link", n4_path.to_str().unwrap()]);
+    assert!(
+        out_n4.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_n4.stderr)
+    );
+    let frag = String::from_utf8_lossy(&out_n4.stdout).trim().to_string();
+    let decoded = decode_share_fragment(&frag).unwrap();
+    let raw_json = serde_json::to_string(&decoded).unwrap();
+    for forbidden in [
+        "api_key",
+        "token",
+        "password",
+        "access_key",
+        "auth_header",
+        "credential_id",
+        "Authorization",
+        "LEAK_API_KEY",
+        "LEAK_TOKEN",
+        "LEAK_PASSWORD",
+        "LEAK_ACCESS_KEY",
+        "LEAK_AUTH_HEADER",
+        "LEAK_CRED_ID",
+        "LEAK_AUTHORIZATION",
+        "LEAK_MOL_PRIVATE",
+        "CLI_N4_PRIV_NOTE",
+    ] {
+        assert!(
+            !raw_json.contains(forbidden),
+            "CLI share-link leaked {forbidden:?}: {raw_json}"
+        );
+    }
+    let mol = decoded.small_molecule.unwrap();
+    assert!(mol.get("private_notes").is_none());
+    assert_eq!(mol["inchi_key"], "BSYNRYMUTXBXSQ-UHFFFAOYSA-N");
+    assert_eq!(mol["smiles"], "CC(=O)Oc1ccccc1C(=O)O");
 }

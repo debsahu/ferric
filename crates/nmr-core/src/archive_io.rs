@@ -35,6 +35,9 @@ pub const DEFAULT_MAX_ENTRY_COUNT: usize = 1024;
 /// Default maximum uncompressed size for any single ZIP entry (256 MiB).
 pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Default maximum decoded size for any JSON metadata entry in a `.ferric` archive (8 MiB).
+pub const DEFAULT_MAX_JSON_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+
 /// Default maximum total uncompressed size across all ZIP entries (256 MiB).
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -893,11 +896,29 @@ impl<'a> ZipArchive<'a> {
 
     /// Read, decompress (if Deflate), bound-check, and CRC-32 verify an entry by exact path.
     pub fn read_entry(&self, name: &str) -> Result<Vec<u8>, ArchiveError> {
+        self.read_entry_with_limit(name, self.limits.max_entry_bytes)
+    }
+
+    /// Read, decompress (if Deflate), bound-check against `min(self.limits.max_entry_bytes, max_entry_bytes)`,
+    /// and CRC-32 verify an entry by exact path before allocating or inflating.
+    pub fn read_entry_with_limit(
+        &self,
+        name: &str,
+        max_entry_bytes: u64,
+    ) -> Result<Vec<u8>, ArchiveError> {
         let &idx = self
             .by_name
             .get(name)
             .ok_or_else(|| ArchiveError::EntryNotFound(name.to_string()))?;
         let meta = &self.entries[idx];
+        let effective_limit = self.limits.max_entry_bytes.min(max_entry_bytes);
+        if meta.uncompressed_size > effective_limit {
+            return Err(ArchiveError::EntryTooLarge {
+                name: meta.name.clone(),
+                size: meta.uncompressed_size,
+                limit: effective_limit,
+            });
+        }
         let start = meta.data_offset as usize;
         let end = start + meta.compressed_size as usize;
         let raw = &self.data[start..end];
@@ -914,18 +935,18 @@ impl<'a> ZipArchive<'a> {
                 raw.to_vec()
             }
             ZIP_METHOD_DEFLATE => {
-                let cap = meta.uncompressed_size.min(self.limits.max_entry_bytes);
+                let cap = meta.uncompressed_size.min(effective_limit);
                 let mut decoder = DeflateDecoder::new(raw).take(cap.saturating_add(1));
                 let mut buf = Vec::with_capacity(cap.min(1024 * 1024) as usize);
                 decoder.read_to_end(&mut buf).map_err(|e| {
                     ArchiveError::InvalidZip(format!("deflate error in {name:?}: {e}"))
                 })?;
                 let actual = buf.len() as u64;
-                if actual > self.limits.max_entry_bytes {
+                if actual > effective_limit {
                     return Err(ArchiveError::EntryTooLarge {
                         name: meta.name.clone(),
                         size: actual,
-                        limit: self.limits.max_entry_bytes,
+                        limit: effective_limit,
                     });
                 }
                 check_bomb_ratio(&meta.name, meta.compressed_size, actual, &self.limits)?;
@@ -1117,18 +1138,6 @@ fn shuffle_bytes(input: &[u8], elem_size: usize) -> Vec<u8> {
     out
 }
 
-fn unshuffle_bytes(input: &[u8], elem_size: usize) -> Vec<u8> {
-    let count = input.len() / elem_size;
-    let mut out = vec![0u8; input.len()];
-    for i in 0..count {
-        let base = i * elem_size;
-        for b in 0..elem_size {
-            out[base + b] = input[b * count + i];
-        }
-    }
-    out
-}
-
 /// Encode a finite `f32` array with the selected [`ArrayCodec`].
 pub fn encode_f32_array(values: &[f32], codec: ArrayCodec) -> Result<Vec<u8>, ArchiveError> {
     validate_finite_f32(values)?;
@@ -1224,15 +1233,20 @@ pub(crate) fn decode_f32_array_with_limits(
             }
             let shuffled =
                 inflate_bytes_exact_with_limits(encoded, expected_bytes, "<array:f32>", limits)?;
-            let xor_bytes = unshuffle_bytes(&shuffled, 4);
             let mut vals = Vec::with_capacity(expected_len);
             let mut prev = 0u32;
-            for chunk in xor_bytes.chunks_exact(4) {
-                let delta = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            for i in 0..expected_len {
+                let delta = u32::from_le_bytes([
+                    shuffled[i],
+                    shuffled[expected_len + i],
+                    shuffled[2 * expected_len + i],
+                    shuffled[3 * expected_len + i],
+                ]);
                 let cur = delta ^ prev;
                 prev = cur;
                 vals.push(f32::from_bits(cur));
             }
+            drop(shuffled);
             vals
         }
         ArrayCodec::RawF64Le | ArrayCodec::ShuffleDeltaDeflateF64 => {
@@ -1320,17 +1334,24 @@ pub(crate) fn decode_f64_array_with_limits(
         ArrayCodec::ShuffleDeltaDeflateF64 => {
             let shuffled =
                 inflate_bytes_exact_with_limits(encoded, expected_bytes, "<array:f64>", limits)?;
-            let xor_bytes = unshuffle_bytes(&shuffled, 8);
             let mut vals = Vec::with_capacity(expected_len);
             let mut prev = 0u64;
-            for chunk in xor_bytes.chunks_exact(8) {
+            for i in 0..expected_len {
                 let delta = u64::from_le_bytes([
-                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                    shuffled[i],
+                    shuffled[expected_len + i],
+                    shuffled[2 * expected_len + i],
+                    shuffled[3 * expected_len + i],
+                    shuffled[4 * expected_len + i],
+                    shuffled[5 * expected_len + i],
+                    shuffled[6 * expected_len + i],
+                    shuffled[7 * expected_len + i],
                 ]);
                 let cur = delta ^ prev;
                 prev = cur;
                 vals.push(f64::from_bits(cur));
             }
+            drop(shuffled);
             vals
         }
         ArrayCodec::RawF32Le

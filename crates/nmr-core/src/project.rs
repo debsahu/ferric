@@ -16,11 +16,13 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::archive_io::DEFAULT_MAX_ENTRY_BYTES;
+pub use crate::archive_io::DEFAULT_MAX_JSON_ENTRY_BYTES;
 use crate::archive_io::{
     base64url_decode, base64url_encode, decode_f32_array, decode_f32_array_with_limits,
     decode_f64_array_with_limits, deflate_bytes, encode_f32_array, encode_f64_array,
@@ -50,11 +52,288 @@ pub const SHARE_FRAGMENT_MAX_BYTES: usize = 65_536;
 /// Hard maximum decompressed JSON size allowed when decoding a `#p=v1:` fragment (2 MiB).
 pub const SHARE_FRAGMENT_MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
 
+/// Default maximum total JSON nodes accepted by [`BoundedJsonValue`] (250,000 nodes).
+pub const DEFAULT_MAX_JSON_NODES: usize = 250_000;
+
+/// Default maximum nesting depth accepted by [`BoundedJsonValue`] (64 levels).
+pub const DEFAULT_MAX_JSON_DEPTH: usize = 64;
+
+/// Default maximum single JSON string byte length accepted by [`BoundedJsonValue`] (2 MiB).
+pub const DEFAULT_MAX_JSON_STRING_BYTES: usize = 2 * 1024 * 1024;
+
 /// Maximum decompressed-to-compressed ratio allowed when decoding a `#p=v1:` fragment >= 64 KiB.
 pub const SHARE_FRAGMENT_MAX_RATIO: f64 = 100.0;
 
 /// Minimum decompressed JSON size before enforcing [`SHARE_FRAGMENT_MAX_RATIO`].
 const SHARE_FRAGMENT_MIN_BOMB_CHECK_BYTES: usize = 64 * 1024;
+
+const COMPACT_STRIPPED_NOTE: &str =
+    "raw binary array stripped in compact mode; relink required to restore spectral data";
+
+/// Structural bounds enforced during streaming JSON deserialization by [`BoundedJsonValue`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JsonParseLimits {
+    pub max_nodes: usize,
+    pub max_depth: usize,
+    pub max_string_bytes: usize,
+}
+
+impl Default for JsonParseLimits {
+    fn default() -> Self {
+        Self {
+            max_nodes: DEFAULT_MAX_JSON_NODES,
+            max_depth: DEFAULT_MAX_JSON_DEPTH,
+            max_string_bytes: DEFAULT_MAX_JSON_STRING_BYTES,
+        }
+    }
+}
+
+struct JsonParseState {
+    limits: JsonParseLimits,
+    nodes: usize,
+    depth: usize,
+}
+
+impl JsonParseState {
+    fn new(limits: JsonParseLimits) -> Self {
+        Self {
+            limits,
+            nodes: 0,
+            depth: 0,
+        }
+    }
+
+    fn charge_node<E: de::Error>(&mut self) -> Result<(), E> {
+        self.nodes = self.nodes.saturating_add(1);
+        if self.nodes > self.limits.max_nodes {
+            return Err(E::custom(format!(
+                "JSON node count exceeds limit ({})",
+                self.limits.max_nodes
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_string_len<E: de::Error>(&self, len: usize) -> Result<(), E> {
+        if len > self.limits.max_string_bytes {
+            return Err(E::custom(format!(
+                "JSON string length exceeds limit ({} bytes)",
+                self.limits.max_string_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    fn enter_depth<E: de::Error>(&mut self) -> Result<(), E> {
+        self.depth = self.depth.saturating_add(1);
+        if self.depth > self.limits.max_depth {
+            return Err(E::custom(format!(
+                "JSON nesting depth exceeds limit ({})",
+                self.limits.max_depth
+            )));
+        }
+        Ok(())
+    }
+
+    fn exit_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+}
+
+/// Streaming bounded `DeserializeSeed` constructing a `serde_json::Value` while enforcing
+/// node-count, nesting-depth, and single-string-byte limits during deserialization.
+pub struct BoundedJsonValue<'a> {
+    state: &'a mut JsonParseState,
+}
+
+struct BoundedJsonKey<'a> {
+    state: &'a mut JsonParseState,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedJsonKey<'_> {
+    type Value = String;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct KeyVisitor<'a>(&'a mut JsonParseState);
+
+        impl Visitor<'_> for KeyVisitor<'_> {
+            type Value = String;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object key string")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                self.0.charge_node()?;
+                self.0.check_string_len(v.len())?;
+                Ok(v.to_owned())
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                self.0.charge_node()?;
+                self.0.check_string_len(v.len())?;
+                Ok(v)
+            }
+        }
+
+        deserializer.deserialize_string(KeyVisitor(self.state))
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedJsonValue<'_> {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for BoundedJsonValue<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any valid bounded JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.charge_node()?;
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.charge_node()?;
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.charge_node()?;
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.charge_node()?;
+        serde_json::Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.charge_node()?;
+        self.state.check_string_len(v.len())?;
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.charge_node()?;
+        self.state.check_string_len(v.len())?;
+        Ok(Value::String(v))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.charge_node()?;
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.state.charge_node()?;
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        self.state.charge_node()?;
+        self.state.enter_depth()?;
+        let mut out = Vec::new();
+        while let Some(elem) = seq.next_element_seed(BoundedJsonValue {
+            state: &mut *self.state,
+        })? {
+            out.push(elem);
+        }
+        self.state.exit_depth();
+        Ok(Value::Array(out))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        self.state.charge_node()?;
+        self.state.enter_depth()?;
+        let mut out = serde_json::Map::new();
+        while let Some(key) = map.next_key_seed(BoundedJsonKey {
+            state: &mut *self.state,
+        })? {
+            let val = map.next_value_seed(BoundedJsonValue {
+                state: &mut *self.state,
+            })?;
+            out.insert(key, val);
+        }
+        self.state.exit_depth();
+        Ok(Value::Object(out))
+    }
+}
+
+/// Parse a JSON byte slice into a `serde_json::Value` using streaming [`BoundedJsonValue`] guards.
+pub fn parse_bounded_json_value(
+    bytes: &[u8],
+    limits: JsonParseLimits,
+) -> Result<Value, ProjectError> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let mut state = JsonParseState::new(limits);
+    let value = BoundedJsonValue { state: &mut state }
+        .deserialize(&mut deserializer)
+        .map_err(|e| ProjectError::Json(e.to_string()))?;
+    deserializer
+        .end()
+        .map_err(|e| ProjectError::Json(e.to_string()))?;
+    Ok(value)
+}
+
+fn deserialize_bounded_json_value<'de, D>(deserializer: D) -> Result<Value, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let mut state = JsonParseState::new(JsonParseLimits::default());
+    BoundedJsonValue { state: &mut state }.deserialize(deserializer)
+}
 
 /// Canonical 8 built-in starting-point identifiers in curated gallery order.
 pub const BUILTIN_STARTING_POINT_IDS: [&str; 8] = [
@@ -71,6 +350,7 @@ pub const BUILTIN_STARTING_POINT_IDS: [&str; 8] = [
 const MANIFEST_ENTRY_PATH: &str = "manifest.json";
 const SESSION_ENTRY_PATH: &str = "session.json";
 const MOLECULE_ENTRY_PATH: &str = "molecule.json";
+const PROVENANCE_ENTRY_PATH: &str = "provenance.json";
 
 /// Error returned by project serialization, inspection, sharing, and validation operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,22 +508,31 @@ impl ArrayData {
 
     /// Compute canonical FIPS 180-4 SHA-256 hex digest of the raw little-endian bytes.
     pub fn sha256_hex(&self) -> String {
+        let mut hasher = StreamingSha256::new();
+        let mut buf = [0u8; 1024];
         match self {
             Self::F32(v) => {
-                let mut bytes = Vec::with_capacity(v.len() * 4);
-                for &x in v {
-                    bytes.extend_from_slice(&x.to_le_bytes());
+                for chunk in v.chunks(buf.len() / 4) {
+                    let mut off = 0;
+                    for &x in chunk {
+                        buf[off..off + 4].copy_from_slice(&x.to_le_bytes());
+                        off += 4;
+                    }
+                    hasher.update(&buf[..off]);
                 }
-                sha256_hex(&bytes)
             }
             Self::F64(v) => {
-                let mut bytes = Vec::with_capacity(v.len() * 8);
-                for &x in v {
-                    bytes.extend_from_slice(&x.to_le_bytes());
+                for chunk in v.chunks(buf.len() / 8) {
+                    let mut off = 0;
+                    for &x in chunk {
+                        buf[off..off + 8].copy_from_slice(&x.to_le_bytes());
+                        off += 8;
+                    }
+                    hasher.update(&buf[..off]);
                 }
-                sha256_hex(&bytes)
             }
         }
+        hasher.finalize_hex()
     }
 
     fn default_codec(&self) -> ArrayCodec {
@@ -260,6 +549,7 @@ pub struct RegenerateRecipe {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_ref: Option<String>,
+    #[serde(deserialize_with = "deserialize_bounded_json_value")]
     pub params: Value,
 }
 
@@ -550,6 +840,11 @@ impl FerricProject {
         }
         if opts.strip_authors {
             out.authors.clear();
+            out.title = scrub_host_user_tokens(&out.title);
+            out.session.protein_name = scrub_host_user_tokens(&out.session.protein_name);
+            for spec in &mut out.spectra {
+                spec.title = scrub_host_user_tokens(&spec.title);
+            }
             for ev in &mut out.provenance {
                 ev.actor = None;
                 ev.action = scrub_host_user_tokens(&ev.action);
@@ -669,6 +964,7 @@ pub fn save_project_bytes(project: &FerricProject) -> Result<Vec<u8>, ProjectErr
 
         match (eff_mode, spec.inline_data.take()) {
             (StorageMode::Compact, maybe_data) => {
+                let was_embedded = matches!(spec.storage, AssetStorage::Embedded { .. });
                 if let Some(data) = maybe_data {
                     let digest = data.sha256_hex();
                     spec.sha256 = digest.clone();
@@ -682,14 +978,18 @@ pub fn save_project_bytes(project: &FerricProject) -> Result<Vec<u8>, ProjectErr
                             original_path_hint: hint,
                             expected_sha256: digest,
                         };
+                        if was_embedded {
+                            mark_compact_stripped_note(&mut spec.notes);
+                        }
                     }
-                } else if let AssetStorage::Embedded { .. } = spec.storage {
+                } else if was_embedded {
                     let (rel, hint) = existing_link_fields(&spec.storage, &safe_id);
                     spec.storage = AssetStorage::Linked {
                         relative_path: rel,
                         original_path_hint: hint,
                         expected_sha256: spec.sha256.clone(),
                     };
+                    mark_compact_stripped_note(&mut spec.notes);
                 }
             }
             (StorageMode::Linked, maybe_data) => match &spec.storage {
@@ -792,6 +1092,26 @@ pub fn inspect_project_bytes(bytes: &[u8]) -> Result<ProjectManifest, ProjectErr
     inspect_project_bytes_with_limits(bytes, ZipLimits::default())
 }
 
+fn is_json_archive_entry(name: &str) -> bool {
+    fold_archive_entry_key(name).ends_with(".json")
+}
+
+fn check_json_entries_declared_cap(
+    archive: &ZipArchive<'_>,
+    json_limit: u64,
+) -> Result<(), ProjectError> {
+    for entry in archive.entries() {
+        if is_json_archive_entry(&entry.name) && entry.uncompressed_size > json_limit {
+            return Err(ProjectError::Archive(ArchiveError::EntryTooLarge {
+                name: entry.name.clone(),
+                size: entry.uncompressed_size,
+                limit: json_limit,
+            }));
+        }
+    }
+    Ok(())
+}
+
 /// Read only `manifest.json` using explicit [`ZipLimits`].
 pub fn inspect_project_bytes_with_limits(
     bytes: &[u8],
@@ -799,9 +1119,14 @@ pub fn inspect_project_bytes_with_limits(
 ) -> Result<ProjectManifest, ProjectError> {
     let archive = ZipArchive::open_with_limits(bytes, limits)?;
     archive.verify_mimetype_first_any(&[FERRIC_PROJECT_MIME, FERRIC_TEMPLATE_MIME])?;
-    let manifest_bytes = archive.read_entry(MANIFEST_ENTRY_PATH)?;
+    let json_limit = limits
+        .max_entry_bytes
+        .min(DEFAULT_MAX_JSON_ENTRY_BYTES as u64);
+    check_json_entries_declared_cap(&archive, json_limit)?;
+    let manifest_bytes = archive.read_entry_with_limit(MANIFEST_ENTRY_PATH, json_limit)?;
     let manifest: ProjectManifest =
         serde_json::from_slice(&manifest_bytes).map_err(|e| ProjectError::Json(e.to_string()))?;
+    drop(manifest_bytes);
     if manifest.schema_version != PROJECT_SCHEMA_VERSION {
         return Err(ProjectError::UnsupportedSchemaVersion(
             manifest.schema_version,
@@ -822,28 +1147,65 @@ pub fn load_project_bytes_with_limits(
 ) -> Result<FerricProject, ProjectError> {
     let archive = ZipArchive::open_with_limits(bytes, limits)?;
     archive.verify_mimetype_first_any(&[FERRIC_PROJECT_MIME, FERRIC_TEMPLATE_MIME])?;
-    let manifest_bytes = archive.read_entry(MANIFEST_ENTRY_PATH)?;
+    let json_limit = limits
+        .max_entry_bytes
+        .min(DEFAULT_MAX_JSON_ENTRY_BYTES as u64);
+    check_json_entries_declared_cap(&archive, json_limit)?;
+
+    // Shared total decoded-byte budget across ALL ZIP entries + decoded spectrum arrays combined.
+    let mut decoded_total: u64 = 0;
+    let charge_budget = |total: &mut u64, amount: u64| -> Result<(), ProjectError> {
+        let next = total.checked_add(amount).ok_or(ProjectError::Archive(
+            ArchiveError::TotalTooLarge {
+                size: u64::MAX,
+                limit: limits.max_total_bytes,
+            },
+        ))?;
+        if next > limits.max_total_bytes {
+            return Err(ProjectError::Archive(ArchiveError::TotalTooLarge {
+                size: next,
+                limit: limits.max_total_bytes,
+            }));
+        }
+        *total = next;
+        Ok(())
+    };
+
+    let manifest_bytes = archive.read_entry_with_limit(MANIFEST_ENTRY_PATH, json_limit)?;
+    charge_budget(&mut decoded_total, manifest_bytes.len() as u64)?;
     let manifest: ProjectManifest =
         serde_json::from_slice(&manifest_bytes).map_err(|e| ProjectError::Json(e.to_string()))?;
+    drop(manifest_bytes);
     if manifest.schema_version != PROJECT_SCHEMA_VERSION {
         return Err(ProjectError::UnsupportedSchemaVersion(
             manifest.schema_version,
         ));
     }
 
-    let session_bytes = archive.read_entry(SESSION_ENTRY_PATH)?;
+    let session_bytes = archive.read_entry_with_limit(SESSION_ENTRY_PATH, json_limit)?;
+    charge_budget(&mut decoded_total, session_bytes.len() as u64)?;
     let session: WorkbenchSessionState =
         serde_json::from_slice(&session_bytes).map_err(|e| ProjectError::Json(e.to_string()))?;
+    drop(session_bytes);
     session
         .validate_invariants()
         .map_err(ProjectError::InvalidSession)?;
 
     let small_molecule = if archive.contains(MOLECULE_ENTRY_PATH) {
-        let mol_bytes = archive.read_entry(MOLECULE_ENTRY_PATH)?;
-        Some(serde_json::from_slice(&mol_bytes).map_err(|e| ProjectError::Json(e.to_string()))?)
+        let mol_bytes = archive.read_entry_with_limit(MOLECULE_ENTRY_PATH, json_limit)?;
+        charge_budget(&mut decoded_total, mol_bytes.len() as u64)?;
+        let mol = parse_bounded_json_value(&mol_bytes, JsonParseLimits::default())?;
+        drop(mol_bytes);
+        Some(mol)
     } else {
         None
     };
+
+    if archive.contains(PROVENANCE_ENTRY_PATH) {
+        let prov_bytes = archive.read_entry_with_limit(PROVENANCE_ENTRY_PATH, json_limit)?;
+        charge_budget(&mut decoded_total, prov_bytes.len() as u64)?;
+        drop(prov_bytes);
+    }
 
     let mut spectra = manifest.spectra.clone();
 
@@ -900,29 +1262,11 @@ pub fn load_project_bytes_with_limits(
         }
     }
 
-    // Shared total decoded-byte budget across ALL ZIP entries + decoded spectrum arrays combined.
-    let mut decoded_total: u64 = 0;
-    let charge_budget = |total: &mut u64, amount: u64| -> Result<(), ProjectError> {
-        let next = total.checked_add(amount).ok_or(ProjectError::Archive(
-            ArchiveError::TotalTooLarge {
-                size: u64::MAX,
-                limit: limits.max_total_bytes,
-            },
-        ))?;
-        if next > limits.max_total_bytes {
-            return Err(ProjectError::Archive(ArchiveError::TotalTooLarge {
-                size: next,
-                limit: limits.max_total_bytes,
-            }));
-        }
-        *total = next;
-        Ok(())
-    };
-    charge_budget(&mut decoded_total, manifest_bytes.len() as u64)?;
-    charge_budget(&mut decoded_total, session_bytes.len() as u64)?;
     for entry in archive.entries() {
         if entry.name == MANIFEST_ENTRY_PATH
             || entry.name == SESSION_ENTRY_PATH
+            || entry.name == MOLECULE_ENTRY_PATH
+            || entry.name == PROVENANCE_ENTRY_PATH
             || embedded_exact_names.contains(&entry.name)
         {
             continue;
@@ -943,21 +1287,42 @@ pub fn load_project_bytes_with_limits(
             let meta = archive
                 .entry_meta(archive_path)
                 .ok_or_else(|| ArchiveError::EntryNotFound(archive_path.clone()))?;
-            charge_budget(
-                &mut decoded_total,
-                meta.uncompressed_size.max(expected_bytes),
-            )?;
-            let encoded = archive.read_entry(archive_path)?;
-            let data = match codec {
-                ArrayCodec::RawF32Le
-                | ArrayCodec::ShuffleDeltaDeflateF32
-                | ArrayCodec::BitGroomedShuffleDeltaDeflateF32 { .. } => ArrayData::F32(
-                    decode_f32_array_with_limits(&encoded, *codec, expected_elems, &limits)?,
-                ),
-                ArrayCodec::RawF64Le | ArrayCodec::ShuffleDeltaDeflateF64 => ArrayData::F64(
-                    decode_f64_array_with_limits(&encoded, *codec, expected_elems, &limits)?,
-                ),
+            let remaining_budget = limits.max_total_bytes.saturating_sub(decoded_total);
+            let spec_charge = meta.uncompressed_size.max(expected_bytes);
+            if spec_charge > remaining_budget {
+                return Err(ProjectError::Archive(ArchiveError::TotalTooLarge {
+                    size: decoded_total.saturating_add(spec_charge),
+                    limit: limits.max_total_bytes,
+                }));
+            }
+            let decode_limits = ZipLimits {
+                max_entry_bytes: limits.max_entry_bytes.min(remaining_budget),
+                ..limits
             };
+            let data = {
+                let encoded = archive.read_entry_with_limit(archive_path, remaining_budget)?;
+                match codec {
+                    ArrayCodec::RawF32Le
+                    | ArrayCodec::ShuffleDeltaDeflateF32
+                    | ArrayCodec::BitGroomedShuffleDeltaDeflateF32 { .. } => {
+                        ArrayData::F32(decode_f32_array_with_limits(
+                            &encoded,
+                            *codec,
+                            expected_elems,
+                            &decode_limits,
+                        )?)
+                    }
+                    ArrayCodec::RawF64Le | ArrayCodec::ShuffleDeltaDeflateF64 => {
+                        ArrayData::F64(decode_f64_array_with_limits(
+                            &encoded,
+                            *codec,
+                            expected_elems,
+                            &decode_limits,
+                        )?)
+                    }
+                }
+            };
+            charge_budget(&mut decoded_total, spec_charge)?;
             let actual_sha = data.sha256_hex();
             if !spec.sha256.eq_ignore_ascii_case(&actual_sha) {
                 return Err(ProjectError::IntegrityMismatch {
@@ -1095,6 +1460,19 @@ fn checked_dims_product(dims: &[usize]) -> Option<usize> {
     Some(acc)
 }
 
+fn mark_compact_stripped_note(notes: &mut Option<String>) {
+    match notes {
+        Some(existing) if existing.contains(COMPACT_STRIPPED_NOTE) => {}
+        Some(existing) if !existing.trim().is_empty() => {
+            existing.push_str("; ");
+            existing.push_str(COMPACT_STRIPPED_NOTE);
+        }
+        _ => {
+            *notes = Some(COMPACT_STRIPPED_NOTE.to_string());
+        }
+    }
+}
+
 fn existing_link_fields(storage: &AssetStorage, safe_id: &str) -> (String, Option<String>) {
     match storage {
         AssetStorage::Linked {
@@ -1167,12 +1545,34 @@ fn has_private_marker(text: &str) -> bool {
 }
 
 fn is_private_json_key(key: &str) -> bool {
+    const SAFE_KEY_ALLOWLIST: &[&str] = &[
+        "inchikey",
+        "inchi_key",
+        "hotkey",
+        "layout_key",
+        "cache_key",
+        "sort_key",
+        "color_key",
+    ];
     let lower = key.trim().to_ascii_lowercase();
-    lower == "private_notes"
-        || lower == "private_note"
+    if lower.is_empty() || SAFE_KEY_ALLOWLIST.contains(&lower.as_str()) {
+        return false;
+    }
+    lower.contains("key")
+        || lower.contains("token")
+        || lower.contains("pass")
+        || lower.starts_with("auth")
+        || lower.contains("credential")
+        || lower.starts_with("bearer")
+        || lower.starts_with("cookie")
         || lower.starts_with("private_")
+        || lower == "private"
         || lower.starts_with("secret")
         || lower.starts_with("confidential")
+        || lower == "jwt"
+        || lower == "oauth"
+        || lower == "session_id"
+        || lower == "sessionid"
 }
 
 fn contains_path_or_private_tag(text: &str) -> bool {
@@ -1803,8 +2203,7 @@ pub struct RelinkReport {
     pub missing: Vec<String>,
 }
 
-/// Pure-Rust streaming FIPS 180-4 SHA-256 hasher for bounded file hashing without buffering whole files.
-#[cfg(not(target_arch = "wasm32"))]
+/// Pure-Rust streaming FIPS 180-4 SHA-256 hasher for bounded hashing without buffering whole payloads.
 struct StreamingSha256 {
     h: [u32; 8],
     buf: [u8; 64],
@@ -1812,7 +2211,6 @@ struct StreamingSha256 {
     total_len: u64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl StreamingSha256 {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -2641,6 +3039,17 @@ struct CompactShareProjectOwned {
 pub fn encode_share_fragment(
     project: &FerricProject,
 ) -> Result<ShareFragmentEncoded, ProjectError> {
+    encode_share_fragment_with_title_mode(project, true)
+}
+
+/// Encode a sanitized project snapshot (omitting redundant `manifest`) as a `#p=v1:` URL fragment.
+///
+/// Both modes unconditionally scrub absolute paths, authors, timestamps, private notes, and
+/// secret-matching JSON keys; `strip_title` toggles blind-review title/ID/protein-name redaction.
+pub fn encode_share_fragment_with_title_mode(
+    project: &FerricProject,
+    strip_title: bool,
+) -> Result<ShareFragmentEncoded, ProjectError> {
     if project.schema_version != PROJECT_SCHEMA_VERSION {
         return Err(ProjectError::UnsupportedSchemaVersion(
             project.schema_version,
@@ -2650,7 +3059,14 @@ pub fn encode_share_fragment(
         .session
         .validate_invariants()
         .map_err(ProjectError::InvalidSession)?;
-    let mut compact = project.sanitize_for_sharing(SanitizeOptions::default());
+    let opts = SanitizeOptions {
+        strip_absolute_paths: true,
+        strip_authors: true,
+        strip_timestamps: true,
+        strip_private_notes: true,
+        strip_title,
+    };
+    let mut compact = project.sanitize_for_sharing(opts);
     for spec in &mut compact.spectra {
         spec.inline_data = None;
     }
@@ -2740,8 +3156,10 @@ pub fn decode_share_fragment(fragment: &str) -> Result<FerricProject, ProjectErr
             });
         }
     }
+    let root_val = parse_bounded_json_value(&json_bytes, JsonParseLimits::default())?;
+    drop(json_bytes);
     let wire: CompactShareProjectOwned =
-        serde_json::from_slice(&json_bytes).map_err(|e| ProjectError::Json(e.to_string()))?;
+        serde_json::from_value(root_val).map_err(|e| ProjectError::Json(e.to_string()))?;
     if wire.schema_version != PROJECT_SCHEMA_VERSION {
         return Err(ProjectError::UnsupportedSchemaVersion(wire.schema_version));
     }
@@ -2998,6 +3416,9 @@ fn reject_non_public_ipv6(ip: Ipv6Addr) -> Result<(), ProjectError> {
     }
     let segs = ip.segments();
     let is_ipv4_translated = segs[0..6] == [0, 0, 0, 0, 0xffff, 0];
+    // RFC 6052 well-known NAT64 prefix (64:ff9b::/96) and RFC 8215 local-use prefix (64:ff9b:1::/48).
+    let is_nat64_well_known = segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0];
+    let is_nat64_local_use = segs[0..3] == [0x0064, 0xff9b, 0x0001];
     let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
     let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
     let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
@@ -3009,6 +3430,8 @@ fn reject_non_public_ipv6(ip: Ipv6Addr) -> Result<(), ProjectError> {
         || ip.is_unspecified()
         || ip.is_multicast()
         || is_ipv4_translated
+        || is_nat64_well_known
+        || is_nat64_local_use
         || is_unique_local
         || is_link_local
         || is_site_local

@@ -10,7 +10,7 @@ A `.ferric` project is a standard, hardened ZIP container whose very first uncom
 
 - **`manifest.json`** (`schema_version: 1`) with project ID, title, description, authors, tags, UTC timestamps, FERRIC version, `ProjectKind`, storage policy, and SHA-256 spectrum inventory.
 - **`session.json`** capturing your sequence, peak lists, assignments, user locks, confirmed sequential links, contour overlay settings, viewport bounds, reference offsets, `ProcessingRecipe` entries, and QC verdict.
-- **`small_molecule.json`** (optional) storing your 2D `Octet` sketch, solvent, chemical-shift predictions, QM multiplet fits, and `EvidenceGraph`.
+- **`molecule.json`** (optional) storing your 2D `Octet` sketch, solvent, chemical-shift predictions, QM multiplet fits, and `EvidenceGraph`.
 - **`provenance.json`** maintaining an append-only list of `ProvenanceEvent` records with SHA-256 content digests (`FIPS 180-4`).
 - **`spectra/<asset_id>/`** holding embedded binary arrays (when embedded by your storage policy) or **`recipes/<asset_id>.json`** for recipe-regenerable assets.
 
@@ -30,7 +30,8 @@ Every local or remote `.ferric` / `.ferric-template` archive is verified strictl
 | **Entry #0 `mimetype`** | Must be stored uncompressed (`method 0`) with exact FERRIC MIME type | Rejects disguised or truncated files immediately |
 | **Path traversal (zip-slip)** | Rejects `..`, leading `/`, backslashes, drive prefixes (`C:`), and NUL bytes | Prevents archive entries from escaping memory or directories |
 | **Duplicates & entry cap** | Rejects duplicate entry names and archives exceeding `1024` entries | Prevents manifest shadowing and index exhaustion |
-| **Byte limit & bomb guard** | Default `256 MiB` uncompressed cap (configurable) + Deflate compression-ratio guard | Prevents tiny malicious archives from exhausting RAM |
+| **Byte limit & bomb guard** | Default `256 MiB` uncompressed total cap (remaining budget checked before allocating spectrum arrays, compressed buffers dropped right after decode) + `100.0x` Deflate compression-ratio guard (`64 KiB` floor) | Prevents tiny malicious archives from exhausting RAM |
+| **JSON entry & streaming AST guard** | Strict `8 MiB` (`DEFAULT_MAX_JSON_ENTRY_BYTES`) cap per JSON entry (`manifest.json`, `session.json`, `molecule.json`, `provenance.json`, any `*.json`) before parsing + streaming `BoundedJsonValue` guard (`250,000` nodes, nesting depth `64`, `2 MiB` single string cap) on `molecule.json`, `#p=v1:` decoded JSON, and `RegenerateRecipe.params` | Stops JSON decompression and node/depth amplification immediately |
 | **CRC-32 & finiteness** | Checks CRC-32 on every entry and checks scientific float arrays for `NaN`/`Inf` | Catches silent bit flips, truncation, and corrupted intensities |
 
 ---
@@ -120,9 +121,9 @@ https://debsahu.github.io/ferric/demo/#p=v1:<base64url(deflate9(compact_json))>
 ```
 
 - **Zero server upload**: everything after `#` stays inside the browser and is never sent in HTTP requests.
-- **Sanitized by default (blind-review safe)**: `share-link` and `project_export_share_link` sanitize projects by default using strict blind-review settings (stripping authors, timestamps, private notes, host paths, and identifying keys).
+- **Sanitized by default (blind-review safe)**: `share-link` and `project_export_share_link` sanitize projects by default using strict blind-review settings (stripping authors, timestamps, private notes, host paths, and secret-matching JSON keys case-insensitively: `*key*` except explicit safe allowlist `inchikey`, `inchi_key`, `hotkey`, `layout_key`, `cache_key`, `sort_key`, `color_key`; `*token*`, `*pass*`, `auth*`, `*credential*`, `bearer*`, `cookie*`, `private_*`, `secret*`, `confidential*`, `jwt`, `oauth`, `session_id`, and `sessionid`).
 - **Size guardrails**: links larger than **8 KiB** (`8,192` bytes) show a truncation warning (some messaging apps trim long URLs). Links larger than **64 KiB** (`65,536` bytes) are rejected outright.
-- **Decompression protection**: incoming fragments enforce a strict decompression bomb guard before JSON parsing.
+- **Decompression & streaming JSON protection**: incoming fragments enforce a strict `2 MiB` / `100.0x` decompression bomb guard (`64 KiB` floor) and streaming `BoundedJsonValue` limits (`250,000` nodes, nesting depth `64`, `2 MiB` single string length) during JSON deserialization.
 
 ### Option 2: Remote HTTPS Starting Points (`?from=https://...`)
 
@@ -133,7 +134,7 @@ https://debsahu.github.io/ferric/demo/?from=https://example.org/studies/ubq_star
 ```
 
 > [!WARNING] Built-In HTTPS Confirmation & SSRF Protections
-> Opening a `?from=` link **never** downloads data automatically. FERRIC always displays a confirmation modal showing the exact destination host and path before sending any request. It accepts **`https://` only**, rejects `http://`, `file://`, `data:`, `javascript:`, embedded credentials (`user:pass@host`), `localhost`, loopback, private (`10/8`, `172.16/12`, `192.168/16`), link-local (`169.254/16`, `fe80::/10`), unique-local IPv6, **IPv4-mapped IPv6 (`::ffff:...`)**, and **`0x`/octal/numeric IPv4 shorthands** (`127.0x.0x.1`, bare `0x`, `10.0x.0x.1`, `192.168.0x.1`, `0x7f000001`, `2130706433`). On the web (`wasm32`), it also re-validates the post-redirect **`response.url`** before reading bytes, caps responses at **`25 MiB`**, reports CORS/HTTP errors clearly, and runs the full hardened ZIP validator on the downloaded bytes. **Note**: DNS-resolved private hosts (e.g., wildcard DNS resolving to RFC 1918 or loopback addresses) cannot be checked in browser client-side code and can only be stopped by browser CORS / Private Network Access (PNA) policies.
+> Opening a `?from=` link **never** downloads data automatically. FERRIC always displays a confirmation modal showing the exact destination host and path before sending any request. It accepts **`https://` only**, rejects `http://`, `file://`, `data:`, `javascript:`, embedded credentials (`user:pass@host`), `localhost`, loopback, private (`10/8`, `172.16/12`, `192.168/16`), link-local (`169.254/16`, `fe80::/10`), unique-local IPv6, **IPv4-mapped IPv6 (`::ffff:...`)**, **NAT64 IPv6 prefixes (`64:ff9b::/96` and `64:ff9b:1::/48`)**, and **`0x`/octal/numeric IPv4 shorthands** (`127.0x.0x.1`, bare `0x`, `10.0x.0x.1`, `192.168.0x.1`, `0x7f000001`, `2130706433`). On the web (`wasm32`), fetches set **`redirect: "error"`** to refuse HTTP redirects and also re-validate the final **`response.url`** before reading bytes, cap responses at **`25 MiB`**, report CORS/HTTP errors clearly, and run the full hardened ZIP validator on the downloaded bytes. **Inherent browser limitation (DNS rebinding)**: DNS-resolved private hosts and DNS-rebinding attacks (e.g., wildcard DNS resolving to RFC 1918 or loopback addresses) cannot be inspected in browser client-side code and can only be stopped by browser CORS / Private Network Access (PNA) policies.
 
 ---
 
@@ -144,6 +145,7 @@ Headless automation and AI assistants use the shipped `ferric project` CLI (`cra
 - **`ferric project` subcommands (8)**: `inspect`, `init`, `starters`, `pack`, `sanitize`, `diff`, `relink`, and `share-link`.
   - Writing subcommands are create-only unless `--overwrite` is passed.
   - `pack --mode linked` preserves `RegenerateFromRecipe` spectra verbatim and is desktop-only (disabled on web).
+  - `pack --mode compact` preserves `RegenerateFromRecipe` assets untouched, prints an explicit `Warning:` line on stderr listing dropped non-recipe spectrum IDs, and notes in manifest metadata that those stripped assets require relinking.
   - `relink` confines lookups strictly inside `--search-dir` and never records absolute host paths.
   - `share-link` sanitizes by default (blind-review safe).
 - **Read-only MCP tools (4)**: `project_inspect`, `project_list_starters`, `project_diff`, and `project_export_share_link` (sanitizes by default; never fetches `base_url`).

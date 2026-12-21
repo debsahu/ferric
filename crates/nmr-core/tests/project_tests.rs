@@ -16,11 +16,14 @@ use nmr_core::archive_io::{
 };
 use nmr_core::project::{
     builtin_starting_points, decode_share_fragment, diff_projects, encode_share_fragment,
-    inspect_project_bytes, load_builtin_starting_point, load_project_bytes, load_project_file,
-    relink_missing_spectra, save_project_bytes, save_project_file, validate_remote_project_url,
-    ArrayData, AssetStorage, FerricProject, ProjectError, ProjectKind, ProvenanceEvent,
-    RegenerateRecipe, SanitizeOptions, SpectrumAsset, StorageMode, BUILTIN_STARTING_POINT_IDS,
-    DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES, SHARE_FRAGMENT_MAX_BYTES, SHARE_FRAGMENT_WARN_BYTES,
+    encode_share_fragment_with_title_mode, inspect_project_bytes, load_builtin_starting_point,
+    load_project_bytes, load_project_file, parse_bounded_json_value, relink_missing_spectra,
+    save_project_bytes, save_project_file, validate_remote_project_url, ArrayData, AssetStorage,
+    FerricProject, JsonParseLimits, ProjectError, ProjectKind, ProvenanceEvent, RegenerateRecipe,
+    SanitizeOptions, SpectrumAsset, StorageMode, BUILTIN_STARTING_POINT_IDS,
+    DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES, DEFAULT_MAX_JSON_DEPTH, DEFAULT_MAX_JSON_ENTRY_BYTES,
+    DEFAULT_MAX_JSON_NODES, DEFAULT_MAX_JSON_STRING_BYTES, SHARE_FRAGMENT_MAX_BYTES,
+    SHARE_FRAGMENT_WARN_BYTES,
 };
 use nmr_core::session::WorkbenchSessionState;
 use nmr_core::torsion_db::sha256_hex;
@@ -923,6 +926,12 @@ fn validate_remote_project_url_ssrf_matrix() {
         "https://[::ffff:7f00:1]/",
         "https://[::ffff:93.184.216.34]/",
         "https://[::ffff:10.0.0.1]/a.ferric",
+        "https://[64:ff9b::127.0.0.1]/a.ferric",
+        "https://[64:ff9b::7f00:1]/a.ferric",
+        "https://[64:ff9b::169.254.169.254]/latest/meta-data/",
+        "https://[64:ff9b::93.184.216.34]/a.ferric",
+        "https://[64:ff9b:1::127.0.0.1]/a.ferric",
+        "https://[64:ff9b:1:abcd::10.0.0.1]/a.ferric",
         "https://[2001:db8::1]/a.ferric",
         "https://zenodo.org\\evil/a.ferric",
         "https://zenodo.org/has space.ferric",
@@ -1494,4 +1503,329 @@ fn m4_relink_rejects_traversal_absolute_drive_and_symlink_escape() {
     }
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+fn minimal_manifest_and_session() -> (Vec<u8>, Vec<u8>) {
+    let proj = FerricProject::new("n1", "N1 Test", WorkbenchSessionState::default());
+    let manifest_json = serde_json::to_vec(&proj.manifest).expect("manifest json");
+    let session_json = serde_json::to_vec(&proj.session).expect("session json");
+    (manifest_json, session_json)
+}
+
+#[test]
+fn n1_molecule_json_entry_cap_node_bomb_depth_bomb_and_string_cap() {
+    assert_eq!(DEFAULT_MAX_JSON_ENTRY_BYTES, 8 * 1024 * 1024);
+    assert_eq!(DEFAULT_MAX_JSON_NODES, 250_000);
+    assert_eq!(DEFAULT_MAX_JSON_DEPTH, 64);
+    assert_eq!(DEFAULT_MAX_JSON_STRING_BYTES, 2 * 1024 * 1024);
+
+    let (manifest_json, session_json) = minimal_manifest_and_session();
+
+    // (a) Crafted molecule.json inflating beyond 8 MiB of small objects (Deflate ratio < 100x so it hits the 8 MiB cap).
+    let mut big_mol = Vec::with_capacity(DEFAULT_MAX_JSON_ENTRY_BYTES + 128 * 1024);
+    big_mol.push(b'[');
+    let mut rng: u64 = 0xfeed_face_cafe_beef;
+    let mut idx = 0u64;
+    while big_mol.len() < DEFAULT_MAX_JSON_ENTRY_BYTES + 64 * 1024 {
+        if idx > 0 {
+            big_mol.push(b',');
+        }
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let tok = format!(r#"{{"k":{:x}}}"#, rng & 0xffff_ffff);
+        big_mol.extend_from_slice(tok.as_bytes());
+        idx += 1;
+    }
+    big_mol.push(b']');
+    let big_zip = build_raw_zip(&[
+        ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+        ("manifest.json", 8, &manifest_json, None, None),
+        ("session.json", 8, &session_json, None, None),
+        ("molecule.json", 8, &big_mol, None, None),
+    ]);
+    assert!(matches!(
+        load_project_bytes(&big_zip),
+        Err(ProjectError::Archive(ArchiveError::EntryTooLarge { ref name, limit, .. }))
+            if name == "molecule.json" && limit == DEFAULT_MAX_JSON_ENTRY_BYTES as u64
+    ));
+    assert!(matches!(
+        inspect_project_bytes(&big_zip),
+        Err(ProjectError::Archive(ArchiveError::EntryTooLarge { ref name, limit, .. }))
+            if name == "molecule.json" && limit == DEFAULT_MAX_JSON_ENTRY_BYTES as u64
+    ));
+
+    // (a2) Forged smaller declared uncompressed size on molecule.json caught during bounded inflate.
+    let forged_mol_zip = build_raw_zip(&[
+        ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+        ("manifest.json", 8, &manifest_json, None, None),
+        ("session.json", 8, &session_json, None, None),
+        ("molecule.json", 8, &big_mol, None, Some(1024)),
+    ]);
+    assert!(matches!(
+        load_project_bytes(&forged_mol_zip),
+        Err(ProjectError::Archive(ArchiveError::SizeMismatch { .. }))
+            | Err(ProjectError::Archive(ArchiveError::CompressionBomb { .. }))
+            | Err(ProjectError::Archive(ArchiveError::EntryTooLarge { .. }))
+    ));
+
+    // (a3) provenance.json > 8 MiB also rejected by both inspect and load.
+    let prov_big = vec![b' '; DEFAULT_MAX_JSON_ENTRY_BYTES + 16];
+    let prov_zip = build_raw_zip(&[
+        ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+        ("manifest.json", 8, &manifest_json, None, None),
+        ("session.json", 8, &session_json, None, None),
+        ("provenance.json", 0, &prov_big, None, None),
+    ]);
+    assert!(matches!(
+        inspect_project_bytes(&prov_zip),
+        Err(ProjectError::Archive(ArchiveError::EntryTooLarge { ref name, .. }))
+            if name == "provenance.json"
+    ));
+    assert!(matches!(
+        load_project_bytes(&prov_zip),
+        Err(ProjectError::Archive(ArchiveError::EntryTooLarge { ref name, .. }))
+            if name == "provenance.json"
+    ));
+
+    // (b) < 8 MiB JSON node bomb (> 250,000 tiny objects).
+    let mut node_bomb = String::with_capacity(260_000 * 3 + 2);
+    node_bomb.push('[');
+    for i in 0..255_000 {
+        if i > 0 {
+            node_bomb.push(',');
+        }
+        node_bomb.push_str("{}");
+    }
+    node_bomb.push(']');
+    assert!(node_bomb.len() < DEFAULT_MAX_JSON_ENTRY_BYTES);
+    let node_zip = build_raw_zip(&[
+        ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+        ("manifest.json", 8, &manifest_json, None, None),
+        ("session.json", 8, &session_json, None, None),
+        ("molecule.json", 0, node_bomb.as_bytes(), None, None),
+    ]);
+    match load_project_bytes(&node_zip) {
+        Err(ProjectError::Json(msg)) => assert!(msg.contains("node count"), "got: {msg}"),
+        other => panic!("expected node count JSON error, got {other:?}"),
+    }
+
+    // (c) Nesting depth bomb (> 64) in molecule.json and in #p=v1: fragment and in recipe.params.
+    let depth_ok = format!("{}{}", "[".repeat(64), "]".repeat(64));
+    let depth_bad = format!("{}{}", "[".repeat(65), "]".repeat(65));
+    assert!(parse_bounded_json_value(depth_ok.as_bytes(), JsonParseLimits::default()).is_ok());
+    let depth_zip = build_raw_zip(&[
+        ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+        ("manifest.json", 8, &manifest_json, None, None),
+        ("session.json", 8, &session_json, None, None),
+        ("molecule.json", 8, depth_bad.as_bytes(), None, None),
+    ]);
+    match load_project_bytes(&depth_zip) {
+        Err(ProjectError::Json(msg)) => assert!(msg.contains("nesting depth"), "got: {msg}"),
+        other => panic!("expected nesting depth JSON error, got {other:?}"),
+    }
+
+    let mut frag_enc = DeflateEncoder::new(Vec::new(), Compression::best());
+    frag_enc.write_all(depth_bad.as_bytes()).expect("write");
+    let depth_frag = format!("#p=v1:{}", base64url_encode(&frag_enc.finish().unwrap()));
+    match decode_share_fragment(&depth_frag) {
+        Err(ProjectError::Json(msg)) => assert!(msg.contains("nesting depth"), "got: {msg}"),
+        other => panic!("expected share fragment depth error, got {other:?}"),
+    }
+
+    // (c2) Nesting depth bomb inside manifest.json recipe.params caught by DeserializeSeed.
+    let mut bad_recipe_proj = FerricProject::new("rcp", "Rcp", WorkbenchSessionState::default());
+    bad_recipe_proj.spectra.push(SpectrumAsset {
+        id: "r0".into(),
+        title: "R0".into(),
+        experiment: "1H".into(),
+        dims: vec![1],
+        sha256: "abc".into(),
+        storage: AssetStorage::RegenerateFromRecipe {
+            recipe: RegenerateRecipe {
+                kind: "syn".into(),
+                source_ref: None,
+                params: json!("PLACEHOLDER"),
+            },
+        },
+        storage_override: None,
+        codec_override: None,
+        notes: None,
+        inline_data: None,
+    });
+    bad_recipe_proj.sync_manifest();
+    let bad_manifest = serde_json::to_string(&bad_recipe_proj.manifest)
+        .unwrap()
+        .replace("\"PLACEHOLDER\"", &depth_bad);
+    let recipe_zip = build_raw_zip(&[
+        ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+        ("manifest.json", 8, bad_manifest.as_bytes(), None, None),
+        ("session.json", 8, &session_json, None, None),
+    ]);
+    match inspect_project_bytes(&recipe_zip) {
+        Err(ProjectError::Json(msg)) => assert!(msg.contains("nesting depth"), "got: {msg}"),
+        other => panic!("expected recipe.params depth error, got {other:?}"),
+    }
+
+    // (d) Single string > 2 MiB inside < 8 MiB molecule.json rejected during deserialization.
+    let big_str = format!(
+        r#"{{"blob":"{}"}}"#,
+        "a".repeat(DEFAULT_MAX_JSON_STRING_BYTES + 1)
+    );
+    assert!(big_str.len() < DEFAULT_MAX_JSON_ENTRY_BYTES);
+    let str_zip = build_raw_zip(&[
+        ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+        ("manifest.json", 8, &manifest_json, None, None),
+        ("session.json", 8, &session_json, None, None),
+        ("molecule.json", 0, big_str.as_bytes(), None, None),
+    ]);
+    match load_project_bytes(&str_zip) {
+        Err(ProjectError::Json(msg)) => assert!(msg.contains("string length"), "got: {msg}"),
+        other => panic!("expected string length JSON error, got {other:?}"),
+    }
+
+    // (e) Trailing garbage rejected by parse_bounded_json_value.
+    assert!(parse_bounded_json_value(br#"{} trailing"#, JsonParseLimits::default()).is_err());
+
+    // (f) Compact mode marks stripped Embedded spectra clearly in notes while remaining valid Linked metadata.
+    let mut emb = FerricProject::new("cmp", "Compact Note", WorkbenchSessionState::default());
+    emb.storage_mode = StorageMode::Embedded;
+    emb.spectra.push(SpectrumAsset {
+        id: "s0".into(),
+        title: "S0".into(),
+        experiment: "1H".into(),
+        dims: vec![4],
+        sha256: String::new(),
+        storage: AssetStorage::Linked {
+            relative_path: "s0.bin".into(),
+            original_path_hint: None,
+            expected_sha256: String::new(),
+        },
+        storage_override: None,
+        codec_override: None,
+        notes: None,
+        inline_data: Some(ArrayData::F32(vec![1.0, 2.0, 3.0, 4.0])),
+    });
+    let emb_bytes = save_project_bytes(&emb).unwrap();
+    let mut reloaded_emb = load_project_bytes(&emb_bytes).unwrap();
+    reloaded_emb.storage_mode = StorageMode::Compact;
+    let compact_bytes = save_project_bytes(&reloaded_emb).unwrap();
+    let compact_loaded = load_project_bytes(&compact_bytes).unwrap();
+    assert!(matches!(
+        compact_loaded.spectra[0].storage,
+        AssetStorage::Linked { .. }
+    ));
+    assert!(compact_loaded.spectra[0]
+        .notes
+        .as_deref()
+        .is_some_and(|n| n.contains("stripped in compact mode")));
+}
+
+#[test]
+fn n4_share_link_secret_key_denylist_allowlist_and_title_mode() {
+    use flate2::read::DeflateDecoder;
+    use std::io::Read;
+
+    let mut proj = FerricProject::new(
+        "n4-id",
+        "Aspirin Benchmark Title",
+        WorkbenchSessionState::default(),
+    );
+    proj.authors = vec!["Dr. Jane Doe".into()];
+    proj.created_utc = "2026-12-01T10:00:00Z".into();
+    proj.private_notes = Some("SECRET_TOP_LEVEL_NOTE".into());
+    proj.description = "Path /Users/alice/secret/sample.fid".into();
+    proj.small_molecule = Some(json!({
+        "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+        "inchi_key": "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
+        "inchikey": "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
+        "hotkey": "Ctrl+S",
+        "layout_key": "grid_2x2",
+        "cache_key": "v1_aspirin",
+        "sort_key": "ppm_desc",
+        "color_key": "teal",
+        "api_key": "sk-LEAK-API-KEY",
+        "token": "tok-LEAK-TOKEN",
+        "password": "pw-LEAK-PASSWORD",
+        "access_key": "AKIA-LEAK-ACCESS",
+        "auth_header": "Bearer LEAK-AUTH-HDR",
+        "credential_id": "cred-LEAK-ID",
+        "Authorization": "Basic LEAK-BASIC",
+        "bearer_val": "LEAK-BEARER",
+        "cookie_jar": "LEAK-COOKIE",
+        "jwt": "eyJ-LEAK-JWT",
+        "oauth": "LEAK-OAUTH",
+        "session_id": "LEAK-SID-1",
+        "sessionid": "LEAK-SID-2",
+        "private_notes": "LEAK-MOL-PRIV",
+        "secret_meta": "LEAK-SECRET-META",
+        "confidential_batch": "LEAK-CONF-BATCH"
+    }));
+    proj.sync_manifest();
+
+    for strip_title in [true, false] {
+        let enc = encode_share_fragment_with_title_mode(&proj, strip_title)
+            .expect("encode share fragment");
+        let comp = base64url_decode(enc.fragment.strip_prefix("#p=v1:").unwrap()).unwrap();
+        let mut raw_str = String::new();
+        DeflateDecoder::new(&comp[..])
+            .read_to_string(&mut raw_str)
+            .unwrap();
+
+        for forbidden in [
+            "Dr. Jane Doe",
+            "2026-12-01T10:00:00Z",
+            "SECRET_TOP_LEVEL_NOTE",
+            "/Users/alice/secret",
+            "sk-LEAK-API-KEY",
+            "tok-LEAK-TOKEN",
+            "pw-LEAK-PASSWORD",
+            "AKIA-LEAK-ACCESS",
+            "LEAK-AUTH-HDR",
+            "cred-LEAK-ID",
+            "LEAK-BASIC",
+            "LEAK-BEARER",
+            "LEAK-COOKIE",
+            "eyJ-LEAK-JWT",
+            "LEAK-OAUTH",
+            "LEAK-SID-1",
+            "LEAK-SID-2",
+            "LEAK-MOL-PRIV",
+            "LEAK-SECRET-META",
+            "LEAK-CONF-BATCH",
+            "api_key",
+            "access_key",
+            "auth_header",
+            "credential_id",
+            "Authorization",
+            "private_notes",
+        ] {
+            assert!(
+                !raw_str.contains(forbidden),
+                "share link (strip_title={strip_title}) leaked {forbidden:?}: {raw_str}"
+            );
+        }
+        let decoded = decode_share_fragment(&enc.fragment).expect("decode fragment");
+        let mol = decoded.small_molecule.expect("small_molecule preserved");
+        assert_eq!(mol["smiles"], "CC(=O)Oc1ccccc1C(=O)O");
+        assert_eq!(mol["inchi_key"], "BSYNRYMUTXBXSQ-UHFFFAOYSA-N");
+        assert_eq!(mol["inchikey"], "BSYNRYMUTXBXSQ-UHFFFAOYSA-N");
+        assert_eq!(mol["hotkey"], "Ctrl+S");
+        assert_eq!(mol["layout_key"], "grid_2x2");
+        assert_eq!(mol["cache_key"], "v1_aspirin");
+        assert_eq!(mol["sort_key"], "ppm_desc");
+        assert_eq!(mol["color_key"], "teal");
+        if strip_title {
+            assert_eq!(decoded.title, "[redacted-title]");
+            assert_eq!(decoded.project_id, "sanitized-project");
+        } else {
+            assert_eq!(decoded.title, "Aspirin Benchmark Title");
+            assert_eq!(decoded.project_id, "n4-id");
+        }
+    }
+
+    // Default `encode_share_fragment` keeps `strip_title = true`.
+    let default_enc = encode_share_fragment(&proj).unwrap();
+    let default_dec = decode_share_fragment(&default_enc.fragment).unwrap();
+    assert_eq!(default_dec.title, "[redacted-title]");
 }

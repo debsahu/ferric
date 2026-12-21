@@ -390,7 +390,18 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
                     codec, byte_len, ..
                 } => format!("embedded ({codec:?}, {byte_len} B)"),
                 AssetStorage::Linked { relative_path, .. } => {
-                    format!("linked ({})", sanitize_terminal_text(relative_path))
+                    let stripped = spec
+                        .notes
+                        .as_deref()
+                        .is_some_and(|n| n.contains("stripped in compact mode"));
+                    if stripped {
+                        format!(
+                            "linked ({}, array stripped — relink required)",
+                            sanitize_terminal_text(relative_path)
+                        )
+                    } else {
+                        format!("linked ({})", sanitize_terminal_text(relative_path))
+                    }
                 }
                 AssetStorage::RegenerateFromRecipe { recipe } => {
                     format!("recipe ({})", sanitize_terminal_text(&recipe.kind))
@@ -673,13 +684,30 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let note = match bit_groom_bits {
+    let mut dropped_compact_ids: Vec<String> = Vec::new();
+    for spec in &project.spectra {
+        let eff_mode = spec.storage_override.unwrap_or(project.storage_mode);
+        if matches!(eff_mode, StorageMode::Compact)
+            && !matches!(spec.storage, AssetStorage::RegenerateFromRecipe { .. })
+            && (spec.inline_data.is_some() || matches!(spec.storage, AssetStorage::Embedded { .. }))
+        {
+            dropped_compact_ids.push(sanitize_terminal_text(&spec.id));
+        }
+    }
+
+    let mut note = match bit_groom_bits {
         Some(bits) => format!(
             "repacked with mode={}, bit_groom_keep_mantissa_bits={bits} ({groomed_count} f32 spectrum asset(s))",
             storage_mode_label(project.storage_mode)
         ),
         None => format!("repacked with mode={}", storage_mode_label(project.storage_mode)),
     };
+    if !dropped_compact_ids.is_empty() {
+        note.push_str(&format!(
+            "; dropped raw binary arrays for {} spectrum asset(s)",
+            dropped_compact_ids.len()
+        ));
+    }
     project.provenance.push(ProvenanceEvent {
         timestamp_utc: String::new(),
         actor: None,
@@ -692,6 +720,13 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     project.sync_manifest();
 
     write_project_atomic(out_path, &project, overwrite)?;
+    if !dropped_compact_ids.is_empty() {
+        eprintln!(
+            "Warning: compact mode dropped raw binary arrays for {} spectrum asset(s) ({}); non-recipe spectra now require relinking to restore spectral data (RegenerateFromRecipe assets were preserved untouched)",
+            dropped_compact_ids.len(),
+            dropped_compact_ids.join(", ")
+        );
+    }
     println!(
         "Packed {} -> {} ({})",
         in_path.display(),
