@@ -298,6 +298,11 @@ impl ProjectHubModalState {
         }
 
         let mut is_open = self.open;
+        let esc_pressed =
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if esc_pressed {
+            is_open = false;
+        }
         egui::Window::new("Project Hub")
             .id(egui::Id::unique("project_hub_modal_window"))
             .open(&mut is_open)
@@ -1484,7 +1489,7 @@ impl ShareLinkModalState {
                 if ui
                     .checkbox(
                         &mut self.sanitize,
-                        "Sanitize before sharing (strip absolute paths, authors, timestamps, private notes)",
+                        "Blind review: redact title & project ID",
                     )
                     .changed()
                 {
@@ -1493,6 +1498,13 @@ impl ShareLinkModalState {
                         sanitize: self.sanitize,
                     });
                 }
+                ui.label(
+                    egui::RichText::new(
+                        "Paths, authors, timestamps, private notes & secret keys are always stripped.",
+                    )
+                    .size(TYPE_CAPTION_PX)
+                    .weak(),
+                );
 
                 ui.add_space(8.0);
                 // Live byte-budget bar
@@ -1676,8 +1688,13 @@ impl RemoteImportConfirmModal {
             is_open = false;
         }
         let validation = self.validate();
+        let window_title = if validation.is_ok() {
+            "Confirm Remote Project Download"
+        } else {
+            "Remote URL Blocked"
+        };
 
-        egui::Window::new("Confirm Remote Project Download")
+        egui::Window::new(window_title)
             .id(egui::Id::unique("remote_import_confirm_modal_window"))
             .open(&mut is_open)
             .collapsible(false)

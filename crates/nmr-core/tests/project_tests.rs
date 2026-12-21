@@ -1829,3 +1829,214 @@ fn n4_share_link_secret_key_denylist_allowlist_and_title_mode() {
     let default_dec = decode_share_fragment(&default_enc.fragment).unwrap();
     assert_eq!(default_dec.title, "[redacted-title]");
 }
+
+#[test]
+fn test_n1b_manifest_recipe_params_shared_node_budget() {
+    use nmr_core::archive_io::{ZipWriter, FERRIC_PROJECT_MIME};
+    use nmr_core::project::{
+        inspect_project_bytes, load_builtin_starting_point, load_project_bytes,
+    };
+
+    let mut base = load_builtin_starting_point("dynamics-t1-t2-hetnoe").unwrap();
+    let r0 = base
+        .spectra
+        .iter()
+        .find(|s| {
+            matches!(
+                s.storage,
+                nmr_core::project::AssetStorage::RegenerateFromRecipe { .. }
+            )
+        })
+        .unwrap()
+        .clone();
+    // 12 recipes x 82,000 one-key objects (each ~246k nodes < 250k individually; combined > 2.9M).
+    // Use deterministic pseudo-random keys/digits so deflate ratio stays well below the 100x bomb cap.
+    let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut recipes = Vec::with_capacity(12);
+    for i in 0..12 {
+        let mut s = r0.clone();
+        s.id = format!("x{i}");
+        let mut one_key_arr = String::with_capacity(82_000 * 8 + 2);
+        one_key_arr.push('[');
+        for j in 0..82_000usize {
+            if j > 0 {
+                one_key_arr.push(',');
+            }
+            let r = next_u64();
+            let k = (b'a' + (r % 26) as u8) as char;
+            let d = (r >> 8) % 10;
+            one_key_arr.push_str(&format!(r#"{{"{k}":{d}}}"#));
+        }
+        one_key_arr.push(']');
+        let arr_val: serde_json::Value = serde_json::from_str(&one_key_arr).unwrap();
+        if let nmr_core::project::AssetStorage::RegenerateFromRecipe { ref mut recipe } = s.storage
+        {
+            recipe.params = json!({ "a": arr_val });
+        }
+        recipes.push(s);
+    }
+    base.spectra = recipes;
+    base.sync_manifest();
+
+    let manifest_bytes = serde_json::to_vec(&base.manifest).unwrap();
+    let session_bytes = serde_json::to_vec(&base.session).unwrap();
+    assert!(
+        manifest_bytes.len() < 8 * 1024 * 1024,
+        "manifest must be under 8 MiB entry cap (was {} B)",
+        manifest_bytes.len()
+    );
+
+    let mut zw = ZipWriter::new();
+    zw.add_stored("mimetype", FERRIC_PROJECT_MIME.as_bytes())
+        .unwrap();
+    zw.add_deflated("manifest.json", &manifest_bytes, 6)
+        .unwrap();
+    zw.add_deflated("session.json", &session_bytes, 6).unwrap();
+    let zip_bytes = zw.finish().unwrap();
+
+    let err_inspect = inspect_project_bytes(&zip_bytes).unwrap_err().to_string();
+    assert!(
+        err_inspect.contains("JSON node count exceeds limit"),
+        "expected shared node budget rejection on inspect, got: {err_inspect}"
+    );
+    let err_load = load_project_bytes(&zip_bytes).unwrap_err().to_string();
+    assert!(
+        err_load.contains("JSON node count exceeds limit"),
+        "expected shared node budget rejection on load, got: {err_load}"
+    );
+}
+
+#[test]
+fn test_n1b_cross_entry_shared_json_node_budget() {
+    use nmr_core::archive_io::{ZipWriter, FERRIC_PROJECT_MIME};
+    use nmr_core::project::{inspect_project_bytes, load_project_bytes};
+
+    // Put ~140k nodes in manifest.json and ~140k nodes in molecule.json:
+    // each is well under 250k alone, so inspect passes, while load rejects combined > 250k.
+    let mut base = FerricProject::new("n1b-cross", "Cross", WorkbenchSessionState::default());
+    let mut half_arr = Vec::with_capacity(46_000);
+    for i in 0..46_000usize {
+        half_arr.push(json!({ "k": i % 10 }));
+    }
+    base.spectra.push(SpectrumAsset {
+        id: "r0".into(),
+        title: "R0".into(),
+        experiment: "T1_15N".into(),
+        dims: vec![16],
+        sha256: "0".repeat(64),
+        storage: AssetStorage::RegenerateFromRecipe {
+            recipe: RegenerateRecipe {
+                kind: "relaxation_series".into(),
+                source_ref: None,
+                params: json!({ "a": half_arr }),
+            },
+        },
+        storage_override: None,
+        codec_override: None,
+        notes: None,
+        inline_data: None,
+    });
+    base.sync_manifest();
+
+    let manifest_bytes = serde_json::to_vec(&base.manifest).unwrap();
+    let session_bytes = serde_json::to_vec(&base.session).unwrap();
+    let mol_bytes = serde_json::to_vec(&json!({ "a": half_arr })).unwrap();
+
+    let mut zw = ZipWriter::new();
+    zw.add_stored("mimetype", FERRIC_PROJECT_MIME.as_bytes())
+        .unwrap();
+    zw.add_stored("manifest.json", &manifest_bytes).unwrap();
+    zw.add_stored("session.json", &session_bytes).unwrap();
+    zw.add_stored("molecule.json", &mol_bytes).unwrap();
+    let zip_bytes = zw.finish().unwrap();
+
+    assert!(inspect_project_bytes(&zip_bytes).is_ok());
+    let err_load = load_project_bytes(&zip_bytes).unwrap_err().to_string();
+    assert!(
+        err_load.contains("JSON node count exceeds limit"),
+        "expected cross-entry shared node budget rejection, got: {err_load}"
+    );
+}
+
+#[test]
+fn test_n4b_token_boundary_secret_key_scrubbing() {
+    let mut proj = FerricProject::new("n4b", "N4b", WorkbenchSessionState::default());
+    proj.small_molecule = Some(json!({
+        "smiles": "CCO",
+        "pwd": "LEAK_PWD",
+        "db_pwd": "LEAK_DB_PWD",
+        "client_secret": "LEAK_CLIENT_SECRET",
+        "clientSecret": "LEAK_CLIENT_SECRET_CAMEL",
+        "api_key": "LEAK_API_KEY",
+        "accessToken": "LEAK_ACCESS_TOKEN",
+        "keywords": ["ethanol", "nmr"],
+        "monkey": "patch-value",
+        "inchikey": "LFQSCWFLJHTTHZ-UHFFFAOYSA-N",
+        "inchi_key": "LFQSCWFLJHTTHZ-UHFFFAOYSA-N",
+        "hotkey": "Cmd+S",
+        "layout_key": "compact",
+        "cache_key": "v2",
+        "sort_key": "shift",
+        "color_key": "blue",
+        "note": "keep me"
+    }));
+    proj.sync_manifest();
+
+    let clean = proj.sanitize_for_sharing(SanitizeOptions::default());
+    let raw = serde_json::to_string(&clean).unwrap();
+    for secret in [
+        "LEAK_PWD",
+        "LEAK_DB_PWD",
+        "LEAK_CLIENT_SECRET",
+        "LEAK_CLIENT_SECRET_CAMEL",
+        "LEAK_API_KEY",
+        "LEAK_ACCESS_TOKEN",
+    ] {
+        assert!(!raw.contains(secret), "secret {secret} leaked: {raw}");
+    }
+    let mol = clean.small_molecule.expect("small_molecule kept");
+    assert_eq!(mol["keywords"], json!(["ethanol", "nmr"]));
+    assert_eq!(mol["monkey"], "patch-value");
+    assert_eq!(mol["inchikey"], "LFQSCWFLJHTTHZ-UHFFFAOYSA-N");
+    assert_eq!(mol["inchi_key"], "LFQSCWFLJHTTHZ-UHFFFAOYSA-N");
+    assert_eq!(mol["hotkey"], "Cmd+S");
+    assert_eq!(mol["layout_key"], "compact");
+    assert_eq!(mol["cache_key"], "v2");
+    assert_eq!(mol["sort_key"], "shift");
+    assert_eq!(mol["color_key"], "blue");
+    assert_eq!(mol["note"], "keep me");
+}
+
+#[test]
+fn test_n3b_small_mol_starters_use_c13_larmor_frequency() {
+    use nmr_core::octet_assign::c13_frequency_mhz;
+    use nmr_core::project::load_builtin_starting_point;
+
+    for (id, expected_h1) in [
+        ("small-mol-ethyl-2-acetoxybenzoate", 600.13),
+        ("small-mol-aspirin-1h-13c", 400.0),
+        ("small-mol-ibuprofen-chiral", 400.0),
+    ] {
+        let proj = load_builtin_starting_point(id).unwrap();
+        let spec_13c = proj
+            .spectra
+            .iter()
+            .find(|s| s.id == "spec_13c")
+            .expect("spec_13c asset");
+        let AssetStorage::RegenerateFromRecipe { ref recipe } = spec_13c.storage else {
+            panic!("expected recipe storage for spec_13c");
+        };
+        let got = recipe.params["field_mhz"].as_f64().unwrap();
+        let expected_c13 = c13_frequency_mhz(expected_h1);
+        assert!(
+            (got - expected_c13).abs() < 1e-6,
+            "{id}: expected 13C field {expected_c13:.4} MHz, got {got:.4} MHz"
+        );
+    }
+}

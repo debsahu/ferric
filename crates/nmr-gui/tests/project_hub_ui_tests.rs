@@ -475,9 +475,7 @@ fn test_share_link_modal_budget_green_warning_and_over_cap_states() {
         .query_by_label("Compact Share Link (< 8 KiB)")
         .is_some());
     harness
-        .get_by_label(
-            "Sanitize before sharing (strip absolute paths, authors, timestamps, private notes)",
-        )
+        .get_by_label("Blind review: redact title & project ID")
         .click();
     harness.run();
     harness.get_by_label("Copy Share Link").click();
@@ -844,9 +842,7 @@ fn test_share_modal_sanitize_toggle_live_refreshes_preview_and_badge() {
         .is_some());
 
     harness
-        .get_by_label(
-            "Sanitize before sharing (strip absolute paths, authors, timestamps, private notes)",
-        )
+        .get_by_label("Blind review: redact title & project ID")
         .click();
     harness.run();
     harness.run();
@@ -885,6 +881,9 @@ fn test_remote_import_blocked_modal_closes_on_escape() {
     assert!(harness
         .query_by_label("Refused Unsafe Remote URL")
         .is_some());
+    assert!(harness
+        .query_by_role_and_label(egui::accesskit::Role::Window, "Remote URL Blocked")
+        .is_some());
     harness.key_press(egui::Key::Escape);
     harness.run();
     assert!(!harness.state().modal.open);
@@ -892,4 +891,29 @@ fn test_remote_import_blocked_modal_closes_on_escape() {
         harness.state().cmds,
         vec![ProjectHubUiCommand::CancelRemoteFetch]
     );
+}
+
+#[test]
+fn test_project_hub_modal_closes_on_escape() {
+    struct State {
+        hub: ProjectHubModalState,
+        recent: RecentProjectsStore,
+    }
+
+    let mut hub = ProjectHubModalState::new();
+    hub.open_tab(ProjectHubTab::StartingPoints);
+    let mut harness = build_harness(
+        State {
+            hub,
+            recent: RecentProjectsStore::default(),
+        },
+        |ctx, st| {
+            let _ = st.hub.show(ctx, &st.recent);
+        },
+    );
+    harness.run();
+    assert!(harness.query_by_label("FERRIC Project Hub").is_some());
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert!(!harness.state().hub.open);
 }

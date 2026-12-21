@@ -528,8 +528,8 @@ impl DosyPanelState {
         state.top_spectrum_1d = top_1d;
         state.peaks = peaks;
         state.selected_peak_idx = 0;
-        state.grid_cfg.log10_d_max = state.grid_cfg.log10_d_max.max(max_ld + 0.35);
-        state.grid_cfg.log10_d_min = state.grid_cfg.log10_d_min.min(min_ld - 0.55);
+        state.grid_cfg.log10_d_max = max_ld + 0.6;
+        state.grid_cfg.log10_d_min = min_ld - 0.6;
         state.reset_viewport();
         state.rebuild_2d_grid();
         state.status_line = format!(

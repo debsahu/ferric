@@ -311,14 +311,14 @@ impl<'de> Visitor<'de> for BoundedJsonValue<'_> {
     }
 }
 
-/// Parse a JSON byte slice into a `serde_json::Value` using streaming [`BoundedJsonValue`] guards.
-pub fn parse_bounded_json_value(
+/// Parse a JSON byte slice into a `serde_json::Value` using streaming [`BoundedJsonValue`] guards
+/// bound to an existing shared [`JsonParseState`] budget.
+fn parse_bounded_json_value_with_state(
     bytes: &[u8],
-    limits: JsonParseLimits,
+    state: &mut JsonParseState,
 ) -> Result<Value, ProjectError> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let mut state = JsonParseState::new(limits);
-    let value = BoundedJsonValue { state: &mut state }
+    let value = BoundedJsonValue { state }
         .deserialize(&mut deserializer)
         .map_err(|e| ProjectError::Json(e.to_string()))?;
     deserializer
@@ -327,12 +327,13 @@ pub fn parse_bounded_json_value(
     Ok(value)
 }
 
-fn deserialize_bounded_json_value<'de, D>(deserializer: D) -> Result<Value, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let mut state = JsonParseState::new(JsonParseLimits::default());
-    BoundedJsonValue { state: &mut state }.deserialize(deserializer)
+/// Parse a JSON byte slice into a `serde_json::Value` using streaming [`BoundedJsonValue`] guards.
+pub fn parse_bounded_json_value(
+    bytes: &[u8],
+    limits: JsonParseLimits,
+) -> Result<Value, ProjectError> {
+    let mut state = JsonParseState::new(limits);
+    parse_bounded_json_value_with_state(bytes, &mut state)
 }
 
 /// Canonical 8 built-in starting-point identifiers in curated gallery order.
@@ -549,7 +550,6 @@ pub struct RegenerateRecipe {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_ref: Option<String>,
-    #[serde(deserialize_with = "deserialize_bounded_json_value")]
     pub params: Value,
 }
 
@@ -1123,10 +1123,12 @@ pub fn inspect_project_bytes_with_limits(
         .max_entry_bytes
         .min(DEFAULT_MAX_JSON_ENTRY_BYTES as u64);
     check_json_entries_declared_cap(&archive, json_limit)?;
+    let mut json_state = JsonParseState::new(JsonParseLimits::default());
     let manifest_bytes = archive.read_entry_with_limit(MANIFEST_ENTRY_PATH, json_limit)?;
-    let manifest: ProjectManifest =
-        serde_json::from_slice(&manifest_bytes).map_err(|e| ProjectError::Json(e.to_string()))?;
+    let manifest_val = parse_bounded_json_value_with_state(&manifest_bytes, &mut json_state)?;
     drop(manifest_bytes);
+    let manifest: ProjectManifest =
+        serde_json::from_value(manifest_val).map_err(|e| ProjectError::Json(e.to_string()))?;
     if manifest.schema_version != PROJECT_SCHEMA_VERSION {
         return Err(ProjectError::UnsupportedSchemaVersion(
             manifest.schema_version,
@@ -1171,11 +1173,15 @@ pub fn load_project_bytes_with_limits(
         Ok(())
     };
 
+    // One shared JSON node/depth/string budget across ALL JSON archive entries combined.
+    let mut json_state = JsonParseState::new(JsonParseLimits::default());
+
     let manifest_bytes = archive.read_entry_with_limit(MANIFEST_ENTRY_PATH, json_limit)?;
     charge_budget(&mut decoded_total, manifest_bytes.len() as u64)?;
-    let manifest: ProjectManifest =
-        serde_json::from_slice(&manifest_bytes).map_err(|e| ProjectError::Json(e.to_string()))?;
+    let manifest_val = parse_bounded_json_value_with_state(&manifest_bytes, &mut json_state)?;
     drop(manifest_bytes);
+    let manifest: ProjectManifest =
+        serde_json::from_value(manifest_val).map_err(|e| ProjectError::Json(e.to_string()))?;
     if manifest.schema_version != PROJECT_SCHEMA_VERSION {
         return Err(ProjectError::UnsupportedSchemaVersion(
             manifest.schema_version,
@@ -1184,9 +1190,10 @@ pub fn load_project_bytes_with_limits(
 
     let session_bytes = archive.read_entry_with_limit(SESSION_ENTRY_PATH, json_limit)?;
     charge_budget(&mut decoded_total, session_bytes.len() as u64)?;
-    let session: WorkbenchSessionState =
-        serde_json::from_slice(&session_bytes).map_err(|e| ProjectError::Json(e.to_string()))?;
+    let session_val = parse_bounded_json_value_with_state(&session_bytes, &mut json_state)?;
     drop(session_bytes);
+    let session: WorkbenchSessionState =
+        serde_json::from_value(session_val).map_err(|e| ProjectError::Json(e.to_string()))?;
     session
         .validate_invariants()
         .map_err(ProjectError::InvalidSession)?;
@@ -1194,7 +1201,7 @@ pub fn load_project_bytes_with_limits(
     let small_molecule = if archive.contains(MOLECULE_ENTRY_PATH) {
         let mol_bytes = archive.read_entry_with_limit(MOLECULE_ENTRY_PATH, json_limit)?;
         charge_budget(&mut decoded_total, mol_bytes.len() as u64)?;
-        let mol = parse_bounded_json_value(&mol_bytes, JsonParseLimits::default())?;
+        let mol = parse_bounded_json_value_with_state(&mol_bytes, &mut json_state)?;
         drop(mol_bytes);
         Some(mol)
     } else {
@@ -1204,6 +1211,7 @@ pub fn load_project_bytes_with_limits(
     if archive.contains(PROVENANCE_ENTRY_PATH) {
         let prov_bytes = archive.read_entry_with_limit(PROVENANCE_ENTRY_PATH, json_limit)?;
         charge_budget(&mut decoded_total, prov_bytes.len() as u64)?;
+        let _prov = parse_bounded_json_value_with_state(&prov_bytes, &mut json_state)?;
         drop(prov_bytes);
     }
 
@@ -1544,35 +1552,89 @@ fn has_private_marker(text: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
+fn tokenize_json_key(key: &str) -> Vec<String> {
+    let chars: Vec<char> = key.trim().chars().collect();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let push_cur = |tokens: &mut Vec<String>, cur: &mut String| {
+        if !cur.is_empty() {
+            tokens.push(std::mem::take(cur));
+        }
+    };
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if !c.is_ascii_alphanumeric() {
+            push_cur(&mut tokens, &mut cur);
+            continue;
+        }
+        if c.is_ascii_uppercase() && !cur.is_empty() {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_is_lower)
+            {
+                push_cur(&mut tokens, &mut cur);
+            }
+        }
+        cur.push(c.to_ascii_lowercase());
+    }
+    push_cur(&mut tokens, &mut cur);
+    tokens
+}
+
 fn is_private_json_key(key: &str) -> bool {
-    const SAFE_KEY_ALLOWLIST: &[&str] = &[
-        "inchikey",
-        "inchi_key",
-        "hotkey",
-        "layout_key",
-        "cache_key",
-        "sort_key",
-        "color_key",
+    const SECRET_TOKENS: &[&str] = &[
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "passphrase",
+        "token",
+        "credential",
+        "credentials",
+        "bearer",
+        "cookie",
+        "jwt",
+        "oauth",
+        "private",
+        "confidential",
+        "auth",
+        "authorization",
+        "apikey",
+        "accesskey",
+        "sessionid",
     ];
-    let lower = key.trim().to_ascii_lowercase();
-    if lower.is_empty() || SAFE_KEY_ALLOWLIST.contains(&lower.as_str()) {
+    const SAFE_KEY_PREFIXES: &[&str] = &["inchi", "layout", "cache", "sort", "color"];
+
+    let tokens = tokenize_json_key(key);
+    if tokens.is_empty() {
         return false;
     }
-    lower.contains("key")
-        || lower.contains("token")
-        || lower.contains("pass")
-        || lower.starts_with("auth")
-        || lower.contains("credential")
-        || lower.starts_with("bearer")
-        || lower.starts_with("cookie")
-        || lower.starts_with("private_")
-        || lower == "private"
-        || lower.starts_with("secret")
-        || lower.starts_with("confidential")
-        || lower == "jwt"
-        || lower == "oauth"
-        || lower == "session_id"
-        || lower == "sessionid"
+    for tok in &tokens {
+        if SECRET_TOKENS.contains(&tok.as_str()) {
+            return true;
+        }
+    }
+    for pair in tokens.windows(2) {
+        let a = pair[0].as_str();
+        let b = pair[1].as_str();
+        if (a == "api" && b == "key")
+            || (a == "access" && b == "key")
+            || (a == "session" && b == "id")
+        {
+            return true;
+        }
+    }
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok == "key" {
+            let is_safe = i > 0 && SAFE_KEY_PREFIXES.contains(&tokens[i - 1].as_str());
+            if !is_safe {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn contains_path_or_private_tag(text: &str) -> bool {
@@ -2590,7 +2652,7 @@ pub fn load_builtin_starting_point(id: &str) -> Result<FerricProject, ProjectErr
             "Synthetic ethyl ester derivative of aspirin with aromatic ABCD spin system, ethyl quartet/triplet, and acetyl methyl.",
             "CCOC(=O)c1ccccc1OC(C)=O",
             "CDCl3",
-            500.0,
+            600.13,
             vec!["small-molecule", "1h", "13c", "ester"],
             vec![
                 (8.02, 1.0),
@@ -2849,7 +2911,7 @@ fn build_small_mol_starter(
             params: json!({
                 "smiles": smiles,
                 "solvent": solvent,
-                "field_mhz": field_mhz / 4.0,
+                "field_mhz": crate::octet_assign::c13_frequency_mhz(field_mhz),
                 "n_points": 16384
             }),
         },

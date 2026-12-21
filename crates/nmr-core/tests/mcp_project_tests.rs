@@ -733,3 +733,76 @@ fn test_project_export_share_link_n1_json_guards_and_n4_secret_keys() {
     assert_eq!(mol["inchi_key"], "BSYNRYMUTXBXSQ-UHFFFAOYSA-N");
     assert_eq!(mol["smiles"], "CC(=O)Oc1ccccc1C(=O)O");
 }
+
+#[test]
+fn test_n1b_mcp_read_only_rejects_manifest_recipe_params_node_bomb() {
+    use nmr_core::archive_io::{ZipWriter, FERRIC_PROJECT_MIME};
+    use nmr_core::project::{load_builtin_starting_point, AssetStorage};
+
+    let sb = TempSandbox::new("n1b_mcp");
+    let ro_policy = McpSecurityPolicy::read_only([&sb.workspace]).unwrap();
+    let mut ro = McpServer::new(ro_policy);
+
+    let mut base = load_builtin_starting_point("dynamics-t1-t2-hetnoe").unwrap();
+    let r0 = base
+        .spectra
+        .iter()
+        .find(|s| matches!(s.storage, AssetStorage::RegenerateFromRecipe { .. }))
+        .unwrap()
+        .clone();
+    // Use deterministic pseudo-random keys/digits so deflate ratio stays well below the 100x bomb cap.
+    let mut rng: u64 = 0xd1b5_4a32_d192_ed03;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    base.spectra = (0..12)
+        .map(|i| {
+            let mut s = r0.clone();
+            s.id = format!("x{i}");
+            let mut one_key_arr = String::with_capacity(82_000 * 8 + 2);
+            one_key_arr.push('[');
+            for j in 0..82_000usize {
+                if j > 0 {
+                    one_key_arr.push(',');
+                }
+                let r = next_u64();
+                let k = (b'a' + (r % 26) as u8) as char;
+                let d = (r >> 8) % 10;
+                one_key_arr.push_str(&format!(r#"{{"{k}":{d}}}"#));
+            }
+            one_key_arr.push(']');
+            let arr_val: serde_json::Value = serde_json::from_str(&one_key_arr).unwrap();
+            if let AssetStorage::RegenerateFromRecipe { ref mut recipe } = s.storage {
+                recipe.params = json!({ "a": arr_val });
+            }
+            s
+        })
+        .collect();
+    base.sync_manifest();
+
+    let manifest_bytes = serde_json::to_vec(&base.manifest).unwrap();
+    let session_bytes = serde_json::to_vec(&base.session).unwrap();
+    let mut zw = ZipWriter::new();
+    zw.add_stored("mimetype", FERRIC_PROJECT_MIME.as_bytes())
+        .unwrap();
+    zw.add_deflated("manifest.json", &manifest_bytes, 6)
+        .unwrap();
+    zw.add_deflated("session.json", &session_bytes, 6).unwrap();
+    fs::write(sb.workspace.join("manobjs.ferric"), zw.finish().unwrap()).unwrap();
+
+    for tool in ["project_inspect", "project_export_share_link"] {
+        let res = call_tool(&mut ro, 10, tool, json!({ "path": "manobjs.ferric" }));
+        assert_eq!(
+            res["result"]["isError"], true,
+            "{tool} must reject manobjs.ferric"
+        );
+        let msg = res["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("JSON node count exceeds limit"),
+            "{tool} error should mention JSON node count limit, got: {msg}"
+        );
+    }
+}

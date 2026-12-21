@@ -1716,6 +1716,9 @@ pub fn apply_project_to_workbench(
     );
     next_stack.last_synced_octet_revision = octet.prediction_revision;
 
+    // Consume `small_mol_13c_analytical` recipe assets when no 13C trace is already loaded (`N3b`).
+    attach_predicted_13c_from_recipe(project, &mut next_stack, octet, &mut summary);
+
     summary.restored_small_molecule = true;
     summary.restored_traces = next_stack.traces.len();
     summary.restored_peaks = next_stack.picked_peaks.len();
@@ -1726,6 +1729,94 @@ pub fn apply_project_to_workbench(
 
     *stack1d = next_stack;
     Ok(summary)
+}
+
+/// Generate and attach a predicted ¹³C spectrum when the project carries a
+/// `small_mol_13c_analytical` recipe and `stack1d` has no ¹³C trace yet (`N3b`).
+fn attach_predicted_13c_from_recipe(
+    project: &FerricProject,
+    stack1d: &mut Stack1dState,
+    octet: &OctetDrawPanel,
+    summary: &mut ProjectLoadSummary,
+) {
+    let has_13c = stack1d.traces.iter().any(|tr| {
+        tr.raw_spec.as_ref().is_some_and(|att| {
+            att.0.experiment == Experiment1DKind::Carbon13Decoupled
+                || att.0.axis.label.eq_ignore_ascii_case("13C")
+        })
+    });
+    if has_13c {
+        return;
+    }
+    let Some(spec_asset) = project.spectra.iter().find(|s| {
+        matches!(
+            &s.storage,
+            AssetStorage::RegenerateFromRecipe { recipe }
+                if recipe.kind == "small_mol_13c_analytical"
+        )
+    }) else {
+        return;
+    };
+    let AssetStorage::RegenerateFromRecipe { ref recipe } = spec_asset.storage else {
+        return;
+    };
+    let smiles = recipe
+        .params
+        .get("smiles")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| octet.name_or_smiles_input.trim().to_string());
+    if smiles.is_empty() {
+        return;
+    }
+    let solvent = recipe
+        .params
+        .get("solvent")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = octet.prediction_solvent.trim();
+            (!s.is_empty()).then_some(s)
+        });
+    let raw_mhz = recipe
+        .params
+        .get("field_mhz")
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .unwrap_or_else(|| {
+            nmr_core::octet_assign::c13_frequency_mhz(octet.spectrometer_mhz.max(200.0))
+        });
+    // Recipe `field_mhz` stores the ¹³C Larmor frequency (e.g. ~150.9 MHz for 600 MHz ¹H);
+    // accept legacy ¹H-scale values (>250 MHz) cleanly without double-scaling.
+    let proton_mhz = if raw_mhz > 250.0 {
+        raw_mhz
+    } else {
+        raw_mhz / nmr_core::octet_assign::C13_TO_H1_LARMOR_RATIO
+    };
+    match OctetDrawPanel::predict_1d_from_smiles_standalone_with_solvent(
+        &smiles, true, proton_mhz, solvent,
+    ) {
+        Ok((mut spec_13c, _label)) => {
+            spec_13c.name = spec_asset.title.clone();
+            if spec_13c.solvent.is_none() {
+                spec_13c.solvent = solvent.map(str::to_string);
+            }
+            let color = default_trace_color(stack1d.traces.len());
+            let trace = Trace1d::from_spectrum1d(spec_asset.id.clone(), 0.0, spec_13c)
+                .with_color(color)
+                .with_demo(true);
+            stack1d.traces.push(trace);
+        }
+        Err(e) => {
+            summary.warnings.push(format!(
+                "could not synthesize 13C spectrum from recipe '{}': {e}",
+                spec_asset.id
+            ));
+        }
+    }
 }
 
 /// Hydrate one of the 8 built-in starting points from [`load_builtin_starting_point`] into a

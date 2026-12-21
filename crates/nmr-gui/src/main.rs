@@ -5141,6 +5141,7 @@ impl NmrWorkbenchApp {
         if !keep_sequence {
             self.sequence.clear();
             self.seq_ids.clear();
+            self.strip_tiler.co_empty_note = None;
             self.octet_app.set_loaded_protein_sequence(Vec::new());
             let saved_ph = self.sidechain_ribbon_state.sample_ph;
             self.sidechain_ribbon_state = SequenceRibbonState::new();
@@ -21753,6 +21754,7 @@ impl NmrWorkbenchApp {
         let saved_ph = self.sidechain_ribbon_state.sample_ph;
         self.sidechain_ribbon_state = SequenceRibbonState::new();
         self.sidechain_ribbon_state.set_sample_ph(saved_ph);
+        self.strip_tiler.co_empty_note = None;
         self.octet_app.set_loaded_protein_sequence(Vec::new());
     }
 
@@ -22135,8 +22137,11 @@ impl NmrWorkbenchApp {
             )
         };
         let no_co_note = if project.project_id == "protein-gb1-idp-hn" && self.hnco_3d.is_none() {
+            self.strip_tiler.co_empty_note =
+                Some("No HNCO data (0 C' shifts in BMRB 7280)".to_string());
             " — BMRB 7280 has no backbone C' shifts (synthetic HNCO omitted)"
         } else {
+            self.strip_tiler.co_empty_note = None;
             ""
         };
         self.status_msg = format!(
@@ -23444,10 +23449,22 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
                 SmallMoleculeView::Dosy => {
                     ui.label(egui::RichText::new("DOSY Peaks").size(12.5).strong());
                     ui.separator();
+                    let n_peaks = self.dosy_panel.peaks.len();
+                    let mut species_reps: Vec<f64> = Vec::new();
+                    for pk in &self.dosy_panel.peaks {
+                        let (_, fit) = self.dosy_panel.active_fit_for_peak(pk);
+                        for comp in &fit.components {
+                            let ld = comp.d_m2_s.max(1.0e-20).log10();
+                            if !species_reps.iter().any(|&r| (r - ld).abs() <= 0.08) {
+                                species_reps.push(ld);
+                            }
+                        }
+                    }
+                    let n_species = species_reps.len();
+                    let peak_word = if n_peaks == 1 { "peak" } else { "peaks" };
                     ui.label(
                         egui::RichText::new(format!(
-                            "{} fitted components",
-                            self.dosy_panel.peaks.len()
+                            "{n_peaks} fitted {peak_word} ({n_species} species)"
                         ))
                         .size(11.0),
                     );
@@ -34893,6 +34910,35 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                 &ctx,
                 ProjectHubUiCommand::OpenStarter("small-mol-ethyl-2-acetoxybenzoate".to_string()),
             );
+            // Both 1H (~600.13 MHz) and 13C (~150.90 MHz) traces must be present on launch (N3b).
+            let assert_1h_and_13c = |app: &NmrWorkbenchApp, phase: &str| {
+                let mut saw_1h = None;
+                let mut saw_13c = None;
+                for tr in &app.stack1d_panel.traces {
+                    if let Some(att) = tr.raw_spec.as_ref() {
+                        if att.0.experiment == nmr_core::nmr1d::Experiment1DKind::Proton1D {
+                            saw_1h = Some(att.0.axis.obs_mhz);
+                        } else if att.0.experiment
+                            == nmr_core::nmr1d::Experiment1DKind::Carbon13Decoupled
+                        {
+                            saw_13c = Some(att.0.axis.obs_mhz);
+                        }
+                    }
+                }
+                let h_mhz = saw_1h.unwrap_or_else(|| panic!("{phase}: missing 1H trace"));
+                let c_mhz = saw_13c.unwrap_or_else(|| panic!("{phase}: missing 13C trace"));
+                assert!(
+                    (h_mhz - 600.13).abs() < 0.5,
+                    "{phase}: expected ~600.13 MHz 1H, got {h_mhz}"
+                );
+                let expected_c = nmr_core::octet_assign::c13_frequency_mhz(600.13);
+                assert!(
+                    (c_mhz - expected_c).abs() < 0.5,
+                    "{phase}: expected ~{expected_c:.2} MHz 13C, got {c_mhz}"
+                );
+            };
+            assert_1h_and_13c(&app, "launch");
+
             app.save_target_override = Some(out_path.clone());
             app.handle_project_hub_command(
                 &ctx,
@@ -34926,6 +34972,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                 .retained_project_spectra
                 .iter()
                 .any(|s| s.id == "spec_13c"));
+            assert_1h_and_13c(&app2, "reopen");
         }
 
         #[test]
