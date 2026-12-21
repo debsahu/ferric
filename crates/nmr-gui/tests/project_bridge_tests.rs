@@ -3,8 +3,9 @@
 
 use nmr_core::archive_io::{ArrayCodec, ZipWriter};
 use nmr_core::project::{
-    load_project_bytes, save_project_bytes, AssetStorage, ProjectKind, SanitizeOptions,
-    StorageMode, BUILTIN_STARTING_POINT_IDS, SHARE_FRAGMENT_WARN_BYTES,
+    encode_share_fragment_with_title_mode, load_project_bytes, save_project_bytes, AssetStorage,
+    ProjectKind, SanitizeOptions, StorageMode, BUILTIN_STARTING_POINT_IDS,
+    SHARE_FRAGMENT_WARN_BYTES,
 };
 use nmr_core::session::WorkbenchSessionState;
 use nmr_gui::octet_canvas::OctetDrawPanel;
@@ -489,11 +490,44 @@ fn share_link_round_trips_and_stays_under_8kib() {
         "expected share fragment < 8 KiB, got {} B",
         link.byte_len
     );
-    eprintln!("share_link byte_len = {} B", link.byte_len);
+    eprintln!("share_link byte_len (sanitize=true) = {} B", link.byte_len);
     assert!(!link.exceeds_warn_threshold);
     assert!(link.warning.is_none());
 
+    let link_keep_title = create_share_link_from_workbench(
+        "https://ferric.nmr.example/",
+        &session,
+        &stack,
+        &octet,
+        "Ethyl 2-acetoxybenzoate Share",
+        false,
+    )
+    .expect("create share link keeping safe title");
+    assert!(link_keep_title.fragment.starts_with("#p=v1:"));
+    assert!(
+        link_keep_title.byte_len < SHARE_FRAGMENT_WARN_BYTES,
+        "expected unsanitized-title share fragment < 8 KiB, got {} B",
+        link_keep_title.byte_len
+    );
+    eprintln!(
+        "share_link byte_len (sanitize=false) = {} B",
+        link_keep_title.byte_len
+    );
+    assert_ne!(
+        link.fragment, link_keep_title.fragment,
+        "toggling sanitize must produce distinct refreshed share fragments"
+    );
+
     let decoded = project_from_share_fragment(&link.fragment).expect("decode share fragment");
+    assert_eq!(decoded.title, "[redacted-title]");
+    assert_eq!(decoded.project_id, "sanitized-project");
+    assert_eq!(decoded.session.protein_name, "[redacted]");
+
+    let decoded_keep =
+        project_from_share_fragment(&link_keep_title.fragment).expect("decode keep-title fragment");
+    assert_eq!(decoded_keep.title, "Ethyl 2-acetoxybenzoate Share");
+    assert_eq!(decoded_keep.project_id, "share-snapshot");
+    assert_eq!(decoded_keep.session.protein_name, "Ethyl 2-acetoxybenzoate");
     let mut dst_session = WorkbenchSessionState::default();
     let mut dst_stack = Stack1dState::default();
     let mut dst_octet = OctetDrawPanel::new();
@@ -514,6 +548,124 @@ fn share_link_round_trips_and_stays_under_8kib() {
 
     assert!(project_from_share_fragment("#unrelated").is_err());
     assert!(project_from_share_fragment("").is_err());
+}
+
+#[test]
+fn share_link_both_modes_scrub_secrets_and_host_paths() {
+    let (mut session, mut stack, octet) = build_ethyl_2_acetoxybenzoate_workbench();
+    session.protein_name = "Ethyl /Users/alice/private/prot.str".to_string();
+    session
+        .load_warnings
+        .push("Loaded /Users/alice/secret/sample.fid".to_string());
+    if let Some(pk) = stack.picked_peaks.first_mut() {
+        pk.note = "Peak from /Users/alice/data/1h.ucsf".to_string();
+    }
+
+    let link_true = create_share_link_from_workbench(
+        "https://ferric.nmr.example/",
+        &session,
+        &stack,
+        &octet,
+        "Safe Ethyl Study /Users/alice/secret/run.fid",
+        true,
+    )
+    .expect("create sanitized share link");
+    let link_false = create_share_link_from_workbench(
+        "https://ferric.nmr.example/",
+        &session,
+        &stack,
+        &octet,
+        "Safe Ethyl Study /Users/alice/secret/run.fid",
+        false,
+    )
+    .expect("create title-retained share link");
+
+    assert_ne!(link_true.fragment, link_false.fragment);
+
+    let dec_true = project_from_share_fragment(&link_true.fragment).expect("decode true");
+    let dec_false = project_from_share_fragment(&link_false.fragment).expect("decode false");
+    assert_eq!(dec_true.title, "[redacted-title]");
+    assert_eq!(dec_true.session.protein_name, "[redacted]");
+    assert!(dec_false.title.contains("Safe Ethyl Study"));
+
+    for (mode, dec) in [(true, &dec_true), (false, &dec_false)] {
+        let json_str = serde_json::to_string(dec).expect("serialize decoded share project");
+        assert!(dec.session.load_warnings.is_empty());
+        for forbidden in [
+            "/Users/alice",
+            "sample.fid",
+            "run.fid",
+            "prot.str",
+            "1h.ucsf",
+        ] {
+            assert!(
+                !json_str.contains(forbidden),
+                "workbench share link (sanitize={mode}) leaked {forbidden:?}"
+            );
+        }
+    }
+
+    // Verify encode_share_fragment_with_title_mode (used by create_share_link_from_workbench)
+    // unconditionally scrubs N4 secret keys and host paths for both sanitize=true and sanitize=false.
+    let mut secret_proj = nmr_core::project::FerricProject::new(
+        "ethyl-n4-id",
+        "Ethyl Safe Title",
+        WorkbenchSessionState {
+            protein_name: "Ethyl /Users/alice/private/prot.str".to_string(),
+            load_warnings: vec!["Loaded /Users/alice/secret/sample.fid".to_string()],
+            ..WorkbenchSessionState::default()
+        },
+    );
+    secret_proj.description = "Path /Users/alice/secret/run.fid".to_string();
+    secret_proj.authors = vec!["Dr. Secret".to_string()];
+    secret_proj.created_utc = "2026-12-01T10:00:00Z".to_string();
+    secret_proj.updated_utc = "2026-12-01T11:00:00Z".to_string();
+    secret_proj.private_notes = Some("SECRET_LAB_NOTE".to_string());
+    secret_proj.storage_mode = StorageMode::Compact;
+    secret_proj.small_molecule = Some(serde_json::json!({
+        "smiles": "CC(=O)Oc1ccccc1C(=O)OCC",
+        "inchikey": "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
+        "api_key": "sk-LEAK-API-KEY",
+        "token": "tok-LEAK-TOKEN",
+        "password": "pw-LEAK-PASSWORD",
+    }));
+    secret_proj.sync_manifest();
+
+    let enc_true = encode_share_fragment_with_title_mode(&secret_proj, true).expect("encode true");
+    let enc_false =
+        encode_share_fragment_with_title_mode(&secret_proj, false).expect("encode false");
+    assert_ne!(enc_true.fragment, enc_false.fragment);
+
+    let sec_true = project_from_share_fragment(&enc_true.fragment).expect("decode sec true");
+    let sec_false = project_from_share_fragment(&enc_false.fragment).expect("decode sec false");
+    assert_eq!(sec_true.title, "[redacted-title]");
+    assert_eq!(sec_false.title, "Ethyl Safe Title");
+
+    for (mode, dec) in [(true, &sec_true), (false, &sec_false)] {
+        let json_str = serde_json::to_string(dec).expect("serialize decoded secret test");
+        assert!(dec.session.load_warnings.is_empty());
+        assert_eq!(
+            dec.small_molecule.as_ref().unwrap()["smiles"],
+            "CC(=O)Oc1ccccc1C(=O)OCC"
+        );
+        for forbidden in [
+            "api_key",
+            "token",
+            "password",
+            "sk-LEAK-API-KEY",
+            "tok-LEAK-TOKEN",
+            "pw-LEAK-PASSWORD",
+            "/Users/alice",
+            "Dr. Secret",
+            "2026-12-01T10:00:00Z",
+            "SECRET_LAB_NOTE",
+        ] {
+            assert!(
+                !json_str.contains(forbidden),
+                "encoded share link (sanitize={mode}) leaked {forbidden:?}"
+            );
+        }
+    }
 }
 
 #[test]

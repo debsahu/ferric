@@ -34547,6 +34547,43 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             )
             .expect("apply decoded share link");
             assert_eq!(summary.restored_atoms, orig_atoms);
+            assert_eq!(decoded.title, "[redacted-title]");
+
+            app.active_project_title = "Ethyl Preview Safe Title".to_string();
+            app.session
+                .state
+                .load_warnings
+                .push("Loaded /Users/alice/secret/sample.fid".to_string());
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::RefreshSharePreview {
+                    base_url: "https://ferric.app/".to_string(),
+                    sanitize: true,
+                },
+            );
+            let frag_sanitized = app.share_link_modal.fragment.clone();
+            let dec_sanitized =
+                project_from_share_fragment(&frag_sanitized).expect("decode sanitized preview");
+            assert_eq!(dec_sanitized.title, "[redacted-title]");
+            assert!(dec_sanitized.session.load_warnings.is_empty());
+
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::RefreshSharePreview {
+                    base_url: "https://ferric.app/".to_string(),
+                    sanitize: false,
+                },
+            );
+            let frag_with_title = app.share_link_modal.fragment.clone();
+            let dec_with_title =
+                project_from_share_fragment(&frag_with_title).expect("decode title preview");
+            assert_ne!(frag_sanitized, frag_with_title);
+            assert_eq!(dec_with_title.title, "Ethyl Preview Safe Title");
+            assert!(dec_with_title.session.load_warnings.is_empty());
+            assert!(app.share_link_modal.fragment_byte_len() < 8 * 1024);
+            let raw_preview_json =
+                serde_json::to_string(&dec_with_title).expect("serialize preview project");
+            assert!(!raw_preview_json.contains("/Users/alice"));
         }
 
         #[test]

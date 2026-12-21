@@ -27,9 +27,10 @@ use nmr_core::octet_render::{
     SceneSpectrum1D,
 };
 use nmr_core::project::{
-    decode_share_fragment, encode_share_fragment, load_builtin_starting_point, ArrayData,
-    AssetStorage, FerricProject, ProjectKind, ProvenanceEvent, RegenerateRecipe, SanitizeOptions,
-    SpectrumAsset, StorageMode, DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES, PROJECT_SCHEMA_VERSION,
+    decode_share_fragment, encode_share_fragment_with_title_mode, load_builtin_starting_point,
+    ArrayData, AssetStorage, FerricProject, ProjectKind, ProvenanceEvent, RegenerateRecipe,
+    SanitizeOptions, SpectrumAsset, StorageMode, DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+    PROJECT_SCHEMA_VERSION,
 };
 use nmr_core::qm_multiplet::{
     simulate_qm_transitions, CouplingSignStatus, MultipletFitModel, QmCoupling, QmFitResult,
@@ -1867,6 +1868,10 @@ pub fn hydrate_builtin_starting_point(starter_id: &str) -> Result<FerricProject,
 }
 
 /// Build a compact recipe/structure-only `#p=v1:` share link from live workbench state.
+///
+/// Paths, authors, timestamps, private notes, and secret-matching JSON keys are always scrubbed
+/// by [`encode_share_fragment_with_title_mode`]; `sanitize` toggles blind-review redaction of the
+/// project title, ID, protein name, and spectrum titles.
 pub fn create_share_link_from_workbench(
     base_url: &str,
     session: &WorkbenchSessionState,
@@ -1904,11 +1909,8 @@ pub fn create_share_link_from_workbench(
     project.spectra = recipe_assets;
     project.sync_manifest();
 
-    if sanitize {
-        project = project.sanitize_for_sharing(SanitizeOptions::default());
-    }
-
-    let encoded = encode_share_fragment(&project).map_err(|e| e.to_string())?;
+    let encoded =
+        encode_share_fragment_with_title_mode(&project, sanitize).map_err(|e| e.to_string())?;
     let raw_payload = encoded
         .fragment
         .strip_prefix(URL_FRAGMENT_PREFIX)
