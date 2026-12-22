@@ -12645,7 +12645,7 @@ fn render_signals_inspector_tab(
     mut octet_opt: Option<&mut OctetDrawPanel>,
 ) {
     let paper_white = resolve_paper_white(state, ui.ctx());
-    let active_is_13c = state.active_trace_is_13c();
+    let active_is_non_1h = state.active_trace_is_non_1h();
     let qm_1h_only_tip = "QM multiplet refinement is available for 1H spectra only; switch to 1H.";
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("Fitted Signals:").size(12.0).strong());
@@ -12661,7 +12661,7 @@ fn render_signals_inspector_tab(
         };
         if ui
             .add_enabled(
-                !active_is_13c,
+                !active_is_non_1h,
                 egui::Button::new(egui::RichText::new(refine_all_lbl).size(11.5)),
             )
             .on_hover_text(refine_all_tip)
@@ -12671,8 +12671,8 @@ fn render_signals_inspector_tab(
             let _ = state.refine_all_signals_with_qm();
         }
         let whole_mol_enabled =
-            !active_is_13c && state.structure_h_topology.is_some() && !state.traces.is_empty();
-        let whole_mol_tip = if active_is_13c {
+            !active_is_non_1h && state.structure_h_topology.is_some() && !state.traces.is_empty();
+        let whole_mol_tip = if active_is_non_1h {
             qm_1h_only_tip
         } else if whole_mol_enabled {
             "Fit the entire coupled proton spin network (>10 spins via weak-coupling partitioning, symmetry tying, and solvent nuisance handling)"
@@ -13969,7 +13969,7 @@ fn draw_small_molecule_zone2_inspector(
                                     };
                                     if ui
                                         .add_enabled(
-                                            !active_is_13c,
+                                            !state.active_trace_is_non_1h(),
                                             egui::Button::new(
                                                 egui::RichText::new(btn_lbl).size(11.5),
                                             ),
@@ -14720,27 +14720,35 @@ pub fn render_small_molecule_3zone_workbench(
                 egui::RichText::new("Residual").size(12.0),
             );
         }
-        if (!active_is_13c || pred_matches_active)
-            && ui
+        if !active_is_13c || pred_matches_active {
+            let mut show_pred_active = state.show_predicted_overlay && pred_matches_active;
+            if ui
                 .checkbox(
-                    &mut state.show_predicted_overlay,
+                    &mut show_pred_active,
                     egui::RichText::new("Predicted").size(12.0),
                 )
                 .on_hover_text("Toggle simulated spectrum predicted from the active 2D structure")
                 .changed()
-            && state.show_predicted_overlay
-            && !pred_matches_active
-        {
-            let mhz = state
-                .active_measured_obs_mhz()
-                .unwrap_or_else(|| octet.spectrometer_mhz.max(60.0));
-            let solv = octet.prediction_solvent_opt().map(str::to_string);
-            if let Ok((spec, lbl)) = octet.predict_1d_from_current_scene_with_solvent(
-                active_is_13c,
-                mhz,
-                solv.as_deref(),
-            ) {
-                state.set_predicted_overlay(spec, lbl);
+            {
+                if show_pred_active {
+                    if !pred_matches_active {
+                        let mhz = state
+                            .active_measured_obs_mhz()
+                            .unwrap_or_else(|| octet.spectrometer_mhz.max(60.0));
+                        let solv = octet.prediction_solvent_opt().map(str::to_string);
+                        if let Ok((spec, lbl)) = octet.predict_1d_from_current_scene_with_solvent(
+                            active_is_13c,
+                            mhz,
+                            solv.as_deref(),
+                        ) {
+                            state.set_predicted_overlay(spec, lbl);
+                        }
+                    } else {
+                        state.show_predicted_overlay = true;
+                    }
+                } else {
+                    state.show_predicted_overlay = false;
+                }
             }
         }
 

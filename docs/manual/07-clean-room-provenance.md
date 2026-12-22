@@ -1,6 +1,6 @@
 # Chapter 7: Clean-Room Provenance, Open Data Policy & Bibliography
 
-FERRIC is engineered from the ground up as a **100% clean-room, permissively licensed (`MIT`) scientific platform**. Every mathematical model, binary spectrometer reader, statistical calibrator, GPU shader, and graphical studio traces directly to peer-reviewed literature, public open specifications, and public-domain archival data (BMRB `Public Domain`; wwPDB `CC0 1.0`).
+FERRIC's biomolecular NMR assignment, DSP, QM fitting, and GNN engines are **clean-room, permissively licensed (`MIT`)** implementations tracing directly to peer-reviewed literature, public open specifications, and public-domain archival data (BMRB `Public Domain`; wwPDB `CC0 1.0`). The 2D Chemical Structure Studio and selected analytical/rendering helpers are **temporarily adapted from Octet-Draw** (Copyright (c) 2026 Sam Ellis, `Apache-2.0`; see `THIRD_PARTY.md` and `LICENSES/Apache-2.0.txt`), with full clean-room replacement scheduled for Phase 32 (`v0.20.3`).
 
 > [!TIP] Interactive Tour & HD Video Showcase
 > Every panel in the **[Interactive Showcase Cinema Gallery](tours/index.html)** is generated deterministically from clean-room `nmr-core` outputs (`ferric export-tour`, zero external CDN dependencies) with explicit per-module validation scope badges.
@@ -47,7 +47,7 @@ To prevent data leakage, circular self-validation, or inflated accuracy claims, 
 
 ## Permissive Licensing (`MIT` & `Apache-2.0`)
 
-FERRIC is distributed under the **MIT License** (`LICENSE`). All `327` transitive packages in `Cargo.lock` are audited via `cargo metadata` against the workspace allowlist (`MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `ISC`, `Zlib`; zero `GPL` or `AGPL` crates):
+FERRIC's core NMR engines are distributed under the **MIT License** (`LICENSE`), alongside temporarily adapted **Apache-2.0** 2D Chemical Structure Studio modules (`LICENSES/Apache-2.0.txt`; full attribution below and in `THIRD_PARTY.md`). All `327` transitive packages in `Cargo.lock` are audited via `cargo metadata` against the workspace allowlist (`MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `ISC`, `Zlib`; zero `GPL` or `AGPL` crates):
 
 | Direct Dependency | SPDX License | Role in Workspace |
 | :--- | :--- | :--- |
