@@ -61,6 +61,12 @@ pub const DEFAULT_MAX_JSON_DEPTH: usize = 64;
 /// Default maximum single JSON string byte length accepted by [`BoundedJsonValue`] (2 MiB).
 pub const DEFAULT_MAX_JSON_STRING_BYTES: usize = 2 * 1024 * 1024;
 
+/// Default maximum decoded size for typed `session.json` in a `.ferric` archive (16 MiB).
+///
+/// Untyped JSON entries (`manifest.json`, `molecule.json`, `provenance.json`) remain capped at
+/// [`DEFAULT_MAX_JSON_ENTRY_BYTES`] (8 MiB).
+pub const DEFAULT_MAX_SESSION_JSON_BYTES: usize = 16 * 1024 * 1024;
+
 /// Maximum decompressed-to-compressed ratio allowed when decoding a `#p=v1:` fragment >= 64 KiB.
 pub const SHARE_FRAGMENT_MAX_RATIO: f64 = 100.0;
 
@@ -950,6 +956,43 @@ pub fn save_project_bytes(project: &FerricProject) -> Result<Vec<u8>, ProjectErr
         .validate_invariants()
         .map_err(ProjectError::InvalidSession)?;
 
+    let zip_limits = ZipLimits::default();
+    let json_limit = zip_limits
+        .max_entry_bytes
+        .min(DEFAULT_MAX_JSON_ENTRY_BYTES as u64);
+    let session_json_limit = zip_limits
+        .max_entry_bytes
+        .min(DEFAULT_MAX_SESSION_JSON_BYTES as u64);
+    let mut entry_count: usize = 1; // mimetype
+    let mut total_uncompressed: u64 = match project.kind {
+        ProjectKind::Template => FERRIC_TEMPLATE_MIME.len() as u64,
+        ProjectKind::Project | ProjectKind::StartingPoint => FERRIC_PROJECT_MIME.len() as u64,
+    };
+    let charge_save_budget =
+        |entries: &mut usize, total: &mut u64, amount: u64| -> Result<(), ProjectError> {
+            *entries = entries.saturating_add(1);
+            if *entries > zip_limits.max_entries {
+                return Err(ProjectError::Archive(ArchiveError::TooManyEntries {
+                    count: *entries,
+                    max: zip_limits.max_entries,
+                }));
+            }
+            let next = total.checked_add(amount).ok_or(ProjectError::Archive(
+                ArchiveError::TotalTooLarge {
+                    size: u64::MAX,
+                    limit: zip_limits.max_total_bytes,
+                },
+            ))?;
+            if next > zip_limits.max_total_bytes {
+                return Err(ProjectError::Archive(ArchiveError::TotalTooLarge {
+                    size: next,
+                    limit: zip_limits.max_total_bytes,
+                }));
+            }
+            *total = next;
+            Ok(())
+        };
+
     let mut writer = match project.kind {
         ProjectKind::Template => ZipWriter::new_ferric_template()?,
         ProjectKind::Project | ProjectKind::StartingPoint => ZipWriter::new_ferric_project()?,
@@ -1034,6 +1077,7 @@ pub fn save_project_bytes(project: &FerricProject) -> Result<Vec<u8>, ProjectErr
             (StorageMode::Embedded, Some(data)) => {
                 let entry_path = format!("spectra/{idx:03}_{safe_id}.bin");
                 embed_spectrum_data(&mut writer, &mut spec, &entry_path, &data)?;
+                charge_save_budget(&mut entry_count, &mut total_uncompressed, data.byte_len())?;
             }
             (StorageMode::Embedded, None) => {
                 if matches!(spec.storage, AssetStorage::RegenerateFromRecipe { .. }) {
@@ -1047,6 +1091,7 @@ pub fn save_project_bytes(project: &FerricProject) -> Result<Vec<u8>, ProjectErr
                 if raw_len <= max_embed_bytes {
                     let entry_path = format!("spectra/{idx:03}_{safe_id}.bin");
                     embed_spectrum_data(&mut writer, &mut spec, &entry_path, &data)?;
+                    charge_save_budget(&mut entry_count, &mut total_uncompressed, raw_len)?;
                 } else {
                     let digest = data.sha256_hex();
                     spec.sha256 = digest.clone();
@@ -1074,14 +1119,64 @@ pub fn save_project_bytes(project: &FerricProject) -> Result<Vec<u8>, ProjectErr
     packed.sync_manifest();
     let manifest_json =
         serde_json::to_vec(&packed.manifest).map_err(|e| ProjectError::Json(e.to_string()))?;
+    if manifest_json.len() as u64 > json_limit {
+        return Err(ProjectError::Archive(ArchiveError::EntryTooLarge {
+            name: MANIFEST_ENTRY_PATH.to_string(),
+            size: manifest_json.len() as u64,
+            limit: json_limit,
+        }));
+    }
+    charge_save_budget(
+        &mut entry_count,
+        &mut total_uncompressed,
+        manifest_json.len() as u64,
+    )?;
+
     let session_json =
         serde_json::to_vec(&packed.session).map_err(|e| ProjectError::Json(e.to_string()))?;
+    if session_json.len() as u64 > session_json_limit {
+        return Err(ProjectError::Archive(ArchiveError::EntryTooLarge {
+            name: SESSION_ENTRY_PATH.to_string(),
+            size: session_json.len() as u64,
+            limit: session_json_limit,
+        }));
+    }
+    charge_save_budget(
+        &mut entry_count,
+        &mut total_uncompressed,
+        session_json.len() as u64,
+    )?;
+
+    let mol_json = if let Some(ref mol) = packed.small_molecule {
+        let bytes = serde_json::to_vec(mol).map_err(|e| ProjectError::Json(e.to_string()))?;
+        if bytes.len() as u64 > json_limit {
+            return Err(ProjectError::Archive(ArchiveError::EntryTooLarge {
+                name: MOLECULE_ENTRY_PATH.to_string(),
+                size: bytes.len() as u64,
+                limit: json_limit,
+            }));
+        }
+        charge_save_budget(
+            &mut entry_count,
+            &mut total_uncompressed,
+            bytes.len() as u64,
+        )?;
+        Some(bytes)
+    } else {
+        None
+    };
+
+    // Enforce the exact same shared untyped JSON node/depth/string budget as load_project_bytes.
+    let mut json_state = JsonParseState::new(JsonParseLimits::default());
+    let _ = parse_bounded_json_value_with_state(&manifest_json, &mut json_state)?;
+    if let Some(ref bytes) = mol_json {
+        let _ = parse_bounded_json_value_with_state(bytes, &mut json_state)?;
+    }
 
     writer.add_deflated(MANIFEST_ENTRY_PATH, &manifest_json, 6)?;
     writer.add_deflated(SESSION_ENTRY_PATH, &session_json, 6)?;
-    if let Some(ref mol) = packed.small_molecule {
-        let mol_json = serde_json::to_vec(mol).map_err(|e| ProjectError::Json(e.to_string()))?;
-        writer.add_deflated(MOLECULE_ENTRY_PATH, &mol_json, 6)?;
+    if let Some(ref bytes) = mol_json {
+        writer.add_deflated(MOLECULE_ENTRY_PATH, bytes, 6)?;
     }
 
     Ok(writer.finish()?)
@@ -1099,14 +1194,22 @@ fn is_json_archive_entry(name: &str) -> bool {
 fn check_json_entries_declared_cap(
     archive: &ZipArchive<'_>,
     json_limit: u64,
+    session_json_limit: u64,
 ) -> Result<(), ProjectError> {
     for entry in archive.entries() {
-        if is_json_archive_entry(&entry.name) && entry.uncompressed_size > json_limit {
-            return Err(ProjectError::Archive(ArchiveError::EntryTooLarge {
-                name: entry.name.clone(),
-                size: entry.uncompressed_size,
-                limit: json_limit,
-            }));
+        if is_json_archive_entry(&entry.name) {
+            let cap = if entry.name == SESSION_ENTRY_PATH {
+                session_json_limit
+            } else {
+                json_limit
+            };
+            if entry.uncompressed_size > cap {
+                return Err(ProjectError::Archive(ArchiveError::EntryTooLarge {
+                    name: entry.name.clone(),
+                    size: entry.uncompressed_size,
+                    limit: cap,
+                }));
+            }
         }
     }
     Ok(())
@@ -1122,7 +1225,10 @@ pub fn inspect_project_bytes_with_limits(
     let json_limit = limits
         .max_entry_bytes
         .min(DEFAULT_MAX_JSON_ENTRY_BYTES as u64);
-    check_json_entries_declared_cap(&archive, json_limit)?;
+    let session_json_limit = limits
+        .max_entry_bytes
+        .min(DEFAULT_MAX_SESSION_JSON_BYTES as u64);
+    check_json_entries_declared_cap(&archive, json_limit, session_json_limit)?;
     let mut json_state = JsonParseState::new(JsonParseLimits::default());
     let manifest_bytes = archive.read_entry_with_limit(MANIFEST_ENTRY_PATH, json_limit)?;
     let manifest_val = parse_bounded_json_value_with_state(&manifest_bytes, &mut json_state)?;
@@ -1152,7 +1258,10 @@ pub fn load_project_bytes_with_limits(
     let json_limit = limits
         .max_entry_bytes
         .min(DEFAULT_MAX_JSON_ENTRY_BYTES as u64);
-    check_json_entries_declared_cap(&archive, json_limit)?;
+    let session_json_limit = limits
+        .max_entry_bytes
+        .min(DEFAULT_MAX_SESSION_JSON_BYTES as u64);
+    check_json_entries_declared_cap(&archive, json_limit, session_json_limit)?;
 
     // Shared total decoded-byte budget across ALL ZIP entries + decoded spectrum arrays combined.
     let mut decoded_total: u64 = 0;
@@ -1173,7 +1282,7 @@ pub fn load_project_bytes_with_limits(
         Ok(())
     };
 
-    // One shared JSON node/depth/string budget across ALL JSON archive entries combined.
+    // One shared JSON node/depth/string budget across ALL untyped JSON archive entries combined.
     let mut json_state = JsonParseState::new(JsonParseLimits::default());
 
     let manifest_bytes = archive.read_entry_with_limit(MANIFEST_ENTRY_PATH, json_limit)?;
@@ -1188,12 +1297,13 @@ pub fn load_project_bytes_with_limits(
         ));
     }
 
-    let session_bytes = archive.read_entry_with_limit(SESSION_ENTRY_PATH, json_limit)?;
+    // Deserialize `session.json` directly into typed `WorkbenchSessionState` so large typed
+    // peak lists do not consume the untyped JSON node budget; enforce structural caps afterwards.
+    let session_bytes = archive.read_entry_with_limit(SESSION_ENTRY_PATH, session_json_limit)?;
     charge_budget(&mut decoded_total, session_bytes.len() as u64)?;
-    let session_val = parse_bounded_json_value_with_state(&session_bytes, &mut json_state)?;
-    drop(session_bytes);
     let session: WorkbenchSessionState =
-        serde_json::from_value(session_val).map_err(|e| ProjectError::Json(e.to_string()))?;
+        serde_json::from_slice(&session_bytes).map_err(|e| ProjectError::Json(e.to_string()))?;
+    drop(session_bytes);
     session
         .validate_invariants()
         .map_err(ProjectError::InvalidSession)?;
@@ -1584,17 +1694,39 @@ fn tokenize_json_key(key: &str) -> Vec<String> {
 }
 
 fn is_private_json_key(key: &str) -> bool {
+    const SAFE_COMPACT_ALLOWLIST: &[&str] = &[
+        "inchikey",
+        "keywords",
+        "keyword",
+        "monkey",
+        "hotkey",
+        "hotkeys",
+        "layoutkey",
+        "cachekey",
+        "sortkey",
+        "colorkey",
+        "primarykey",
+        "foreignkey",
+    ];
     const SECRET_TOKENS: &[&str] = &[
         "secret",
+        "secrets",
         "password",
+        "passwords",
         "passwd",
         "pwd",
         "passphrase",
+        "passphrases",
+        "passcode",
+        "passcodes",
+        "pass",
         "token",
+        "tokens",
         "credential",
         "credentials",
         "bearer",
         "cookie",
+        "cookies",
         "jwt",
         "oauth",
         "private",
@@ -1602,15 +1734,61 @@ fn is_private_json_key(key: &str) -> bool {
         "auth",
         "authorization",
         "apikey",
+        "apikeys",
         "accesskey",
+        "accesskeys",
         "sessionid",
+        "privatekey",
+        "secretkey",
+        "encryptionkey",
+        "sshkey",
     ];
-    const SAFE_KEY_PREFIXES: &[&str] = &["inchi", "layout", "cache", "sort", "color"];
+    const SECRET_COMPACT_SUFFIXES: &[&str] = &[
+        "token",
+        "tokens",
+        "secret",
+        "secrets",
+        "password",
+        "passwords",
+        "passwd",
+        "passphrase",
+        "passcode",
+        "apikey",
+        "apikeys",
+        "accesskey",
+        "accesskeys",
+        "privatekey",
+        "privatekeys",
+        "secretkey",
+        "secretkeys",
+        "encryptionkey",
+        "encryptionkeys",
+        "sshkey",
+        "sshkeys",
+        "credential",
+        "credentials",
+        "sessionid",
+        "userpass",
+        "dbpass",
+        "authpass",
+    ];
+    const SAFE_KEY_PREFIXES: &[&str] = &[
+        "inchi", "layout", "cache", "sort", "color", "hot", "primary", "foreign",
+    ];
 
-    let tokens = tokenize_json_key(key);
-    if tokens.is_empty() {
+    let compact: String = key
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if compact.is_empty() {
         return false;
     }
+    if SAFE_COMPACT_ALLOWLIST.contains(&compact.as_str()) {
+        return false;
+    }
+
+    let tokens = tokenize_json_key(key);
     for tok in &tokens {
         if SECRET_TOKENS.contains(&tok.as_str()) {
             return true;
@@ -1619,20 +1797,30 @@ fn is_private_json_key(key: &str) -> bool {
     for pair in tokens.windows(2) {
         let a = pair[0].as_str();
         let b = pair[1].as_str();
-        if (a == "api" && b == "key")
-            || (a == "access" && b == "key")
-            || (a == "session" && b == "id")
+        if (matches!(
+            a,
+            "api" | "access" | "private" | "secret" | "encryption" | "ssh"
+        ) && matches!(b, "key" | "keys"))
+            || (a == "session" && matches!(b, "id" | "ids"))
+            || (a == "client" && matches!(b, "secret" | "secrets"))
         {
             return true;
         }
     }
     for (i, tok) in tokens.iter().enumerate() {
-        if tok == "key" {
+        if matches!(tok.as_str(), "key" | "keys") {
             let is_safe = i > 0 && SAFE_KEY_PREFIXES.contains(&tokens[i - 1].as_str());
             if !is_safe {
                 return true;
             }
         }
+    }
+    if matches!(compact.as_str(), "pass" | "pwd")
+        || SECRET_COMPACT_SUFFIXES
+            .iter()
+            .any(|suffix| compact.ends_with(suffix))
+    {
+        return true;
     }
     false
 }
@@ -2909,6 +3097,8 @@ fn build_small_mol_starter(
             kind: "small_mol_13c_analytical".into(),
             source_ref: None,
             params: json!({
+                "nucleus": "13C",
+                "h1_field_mhz": field_mhz,
                 "smiles": smiles,
                 "solvent": solvent,
                 "field_mhz": crate::octet_assign::c13_frequency_mhz(field_mhz),

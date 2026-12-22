@@ -21,7 +21,7 @@ body:
         - "Macromolecular Assignment Solvers (evo-graph / standard / bayes-sa / IDP / Methyl-TROSY)"
         - "Spin Relaxation & Chemical Exchange (R1/R2/hetNOE, S^2, CEST, CPMG, CSP)"
         - "Analytical 1D NMR, Multiplets, qNMR, DOSY & Metabolomics"
-        - "3D Structure Viewer, Torsions, RDCs & Octet 2D Depiction"
+        - "3D Structure Viewer, Torsions, RDCs & 2D Chemical Depiction"
         - "MCP Server & Live Workbench Bridge"
         - "Documentation / Build / CI"
     validations:

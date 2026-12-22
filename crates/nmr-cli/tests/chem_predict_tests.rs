@@ -1527,3 +1527,47 @@ fn test_chem_scaffolds_table_cli_flag_load_scaling_and_rejection() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_m4_chem_rejects_unsupported_structure_extensions() {
+    let dir = env::temp_dir().join(format!("ferric_chem_m4_{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    for name in ["foo.cdxml", "foo.cdx", "foo.oct", "foo.unknown"] {
+        let path = dir.join(name);
+        fs::write(&path, "CCO\n").unwrap();
+        let out = Command::new(ferric_bin())
+            .args(["chem", "--input", path.to_str().unwrap()])
+            .output()
+            .expect("run ferric chem --input");
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for unsupported extension {name}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unsupported structure file format"),
+            "expected unsupported format error for {name}, got stderr: {stderr}"
+        );
+    }
+
+    let smi_path = dir.join("ethanol.smi");
+    fs::write(&smi_path, "CCO\n").unwrap();
+    let ok_out = Command::new(ferric_bin())
+        .args(["chem", "--input", smi_path.to_str().unwrap()])
+        .output()
+        .expect("run ferric chem --input ethanol.smi");
+    assert!(
+        ok_out.status.success(),
+        "expected .smi input to succeed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(
+        stdout.contains("=== FERRIC Chemical Structure & 1D NMR Report ==="),
+        "expected updated FERRIC report header, got:\n{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

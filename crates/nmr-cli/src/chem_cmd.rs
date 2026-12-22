@@ -520,13 +520,23 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
                 clean_2d(&mut m);
                 m
             }
-            _ => {
+            "smi" | "smiles" => {
                 let txt =
                     fs::read_to_string(inp).map_err(|e| format!("read {}: {e}", inp.display()))?;
                 let tok = txt.split_whitespace().next().unwrap_or("");
                 let mut m = parse_smiles(tok).map_err(|e| format!("SMILES error: {e}"))?;
                 clean_2d(&mut m);
                 m
+            }
+            other => {
+                let shown = if other.is_empty() {
+                    "<none>".to_string()
+                } else {
+                    format!(".{other}")
+                };
+                return Err(format!(
+                    "unsupported structure file format '{shown}' (supported: .mol, .sdf, .sd, .inchi, .smi, .smiles)"
+                ));
             }
         }
     } else {
@@ -562,7 +572,7 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
     let (h1_fb, h1_fb_labels) = collect_fallback_signals(&h1, predictor_mode);
     let (c13_fb, c13_fb_labels) = collect_fallback_signals(&c13, predictor_mode);
 
-    println!("=== Octet Chemical Structure & 1D NMR Report ===");
+    println!("=== FERRIC Chemical Structure & 1D NMR Report ===");
     if h1_fb > 0 || c13_fb > 0 {
         println!(
             "Predictor:        {} [fallback: additivity on {}/{} 1H, {}/{} 13C signals]",

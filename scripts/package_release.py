@@ -1204,7 +1204,9 @@ def _package_macos_bundle(
     gui_src = _require_binary(bin_dir, GUI_BIN)
     cli_src = _require_binary(bin_dir, CLI_BIN)
     readme_src = repo_root / "README.md"
+    license_src = repo_root / "LICENSE"
     third_party_src = repo_root / "THIRD_PARTY.md"
+    apache_license_src = repo_root / "LICENSES" / "Apache-2.0.txt"
 
     out_dir.mkdir(parents=True, exist_ok=True)
     pngs = generate_icon_pngs(PNG_SIZES)
@@ -1229,6 +1231,8 @@ def _package_macos_bundle(
 
         (app_dir / "Contents" / "PkgInfo").write_bytes(b"APPL????")
         (res_dir / f"{APP_NAME}.icns").write_bytes(icns_bytes)
+        (res_dir / "LICENSES").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(apache_license_src, res_dir / "LICENSES" / "Apache-2.0.txt")
 
         gui_dst = macos_dir / GUI_BIN
         cli_dst = macos_dir / CLI_BIN
@@ -1254,7 +1258,10 @@ def _package_macos_bundle(
         _codesign_macos_binary(top_cli)
 
         shutil.copyfile(readme_src, tar_stage / "README.md")
+        shutil.copyfile(license_src, tar_stage / "LICENSE")
         shutil.copyfile(third_party_src, tar_stage / "THIRD_PARTY.md")
+        (tar_stage / "LICENSES").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(apache_license_src, tar_stage / "LICENSES" / "Apache-2.0.txt")
 
         tar_gz_path = out_dir / f"{prefix}.tar.gz"
         _write_deterministic_tar_gz(
@@ -1279,6 +1286,10 @@ def _package_macos_bundle(
             shutil.copytree(app_dir, dmg_stage / f"{APP_NAME}.app", symlinks=True)
             os.symlink("/Applications", dmg_stage / "Applications")
             shutil.copyfile(readme_src, dmg_stage / "README.md")
+            shutil.copyfile(license_src, dmg_stage / "LICENSE")
+            shutil.copyfile(third_party_src, dmg_stage / "THIRD_PARTY.md")
+            (dmg_stage / "LICENSES").mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(apache_license_src, dmg_stage / "LICENSES" / "Apache-2.0.txt")
             _write_text_lf(
                 dmg_stage / "CLI_AND_MCP_QUICKSTART.txt",
                 render_cli_and_mcp_quickstart(version, arch_title=arch_title),
@@ -1338,7 +1349,9 @@ def package_windows_x86_64(
     gui_src = _require_binary(bin_dir, f"{GUI_BIN}.exe")
     cli_src = _require_binary(bin_dir, f"{CLI_BIN}.exe")
     readme_src = repo_root / "README.md"
+    license_src = repo_root / "LICENSE"
     third_party_src = repo_root / "THIRD_PARTY.md"
+    apache_license_src = repo_root / "LICENSES" / "Apache-2.0.txt"
 
     pngs = generate_icon_pngs(ICO_SIZES)
     ico_bytes = build_ico(pngs, ICO_SIZES)
@@ -1355,7 +1368,10 @@ def package_windows_x86_64(
         (stage / f"{APP_SLUG}.ico").write_bytes(ico_bytes)
         (stage / "Launch-NMR-Workbench.bat").write_bytes(render_windows_launcher_bat())
         shutil.copyfile(readme_src, stage / "README.md")
+        shutil.copyfile(license_src, stage / "LICENSE")
         shutil.copyfile(third_party_src, stage / "THIRD_PARTY.md")
+        (stage / "LICENSES").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(apache_license_src, stage / "LICENSES" / "Apache-2.0.txt")
 
         _write_deterministic_zip(
             staging_root=stage,
@@ -1508,6 +1524,8 @@ def render_deb_copyright(license_text: str) -> str:
             *body_lines,
             "Comment: Third-party crate licenses and open scientific data attributions are",
             f" documented in /usr/share/doc/{APP_SLUG}/THIRD_PARTY.md.",
+            " Full Apache License 2.0 text (adapted Octet-Draw modules) is provided at",
+            f" /usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt.",
         ]
     ) + "\n"
 
@@ -1573,6 +1591,8 @@ def render_rpm_spec(
                 f"%doc /usr/share/doc/{APP_SLUG}/README.md",
                 f"%license /usr/share/doc/{APP_SLUG}/LICENSE",
                 f"%license /usr/share/doc/{APP_SLUG}/THIRD_PARTY.md",
+                f"%dir /usr/share/doc/{APP_SLUG}/LICENSES",
+                f"%license /usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt",
             ]
         )
     else:
@@ -1590,6 +1610,8 @@ def render_rpm_spec(
                 f"%doc /usr/share/doc/{APP_SLUG}/README.md",
                 f"%license /usr/share/doc/{APP_SLUG}/LICENSE",
                 f"%license /usr/share/doc/{APP_SLUG}/THIRD_PARTY.md",
+                f"%dir /usr/share/doc/{APP_SLUG}/LICENSES",
+                f"%license /usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt",
             ]
         )
 
@@ -1637,6 +1659,7 @@ def _parse_rpm_header_list(spec_text: str, prefix: str) -> List[str]:
 
 def validate_rpm_spec(spec_text: str, include_gui: bool) -> None:
     """Validate RPM ``.spec`` directives, payload compression, and file ownership rules."""
+    spec_lines = set(spec_text.splitlines())
     for req_directive in (
         "%global debug_package %{nil}",
         "%define _build_id_links none",
@@ -1648,8 +1671,10 @@ def validate_rpm_spec(spec_text: str, include_gui: bool) -> None:
         f"%doc /usr/share/doc/{APP_SLUG}/README.md",
         f"%license /usr/share/doc/{APP_SLUG}/LICENSE",
         f"%license /usr/share/doc/{APP_SLUG}/THIRD_PARTY.md",
+        f"%dir /usr/share/doc/{APP_SLUG}/LICENSES",
+        f"%license /usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt",
     ):
-        if req_directive not in spec_text:
+        if req_directive not in spec_lines:
             raise ValueError(f"RPM spec missing required directive: {req_directive!r}")
     for forbidden_dir in ("%dir /usr\n", "%dir /usr/bin\n", "%dir /usr/share/applications\n"):
         if forbidden_dir in spec_text:
@@ -1690,6 +1715,7 @@ def _stage_linux_sysroot(
     readme_src: Path,
     third_party_src: Path,
     license_src: Path,
+    apache_license_src: Path,
     gui_src: Optional[Path] = None,
     desktop_text: Optional[str] = None,
     mime_xml: Optional[str] = None,
@@ -1733,9 +1759,13 @@ def _stage_linux_sysroot(
     shutil.copyfile(readme_src, doc_dir / "README.md")
     shutil.copyfile(license_src, doc_dir / "LICENSE")
     shutil.copyfile(third_party_src, doc_dir / "THIRD_PARTY.md")
+    licenses_doc_dir = doc_dir / "LICENSES"
+    licenses_doc_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(apache_license_src, licenses_doc_dir / "Apache-2.0.txt")
     os.chmod(doc_dir / "README.md", 0o644)
     os.chmod(doc_dir / "LICENSE", 0o644)
     os.chmod(doc_dir / "THIRD_PARTY.md", 0o644)
+    os.chmod(licenses_doc_dir / "Apache-2.0.txt", 0o644)
 
     os.chmod(sysroot_dir, 0o755)
     for item in sorted(sysroot_dir.rglob("*"), key=lambda p: p.as_posix(), reverse=True):
@@ -1895,6 +1925,7 @@ def package_linux_x86_64(
     readme_src = repo_root / "README.md"
     license_src = repo_root / "LICENSE"
     third_party_src = repo_root / "THIRD_PARTY.md"
+    apache_license_src = repo_root / "LICENSES" / "Apache-2.0.txt"
 
     png_256 = generate_icon_pngs((256,))[256]
     validate_png_bytes(png_256, 256)
@@ -1938,6 +1969,8 @@ def package_linux_x86_64(
         shutil.copyfile(readme_src, stage / "README.md")
         shutil.copyfile(license_src, stage / "LICENSE")
         shutil.copyfile(third_party_src, stage / "THIRD_PARTY.md")
+        (stage / "LICENSES").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(apache_license_src, stage / "LICENSES" / "Apache-2.0.txt")
 
         _write_deterministic_tar_gz(
             staging_root=stage,
@@ -1958,6 +1991,7 @@ def package_linux_x86_64(
             readme_src=readme_src,
             third_party_src=third_party_src,
             license_src=license_src,
+            apache_license_src=apache_license_src,
             gui_src=gui_src,
             desktop_text=desktop_text,
             mime_xml=mime_xml,
@@ -2010,6 +2044,7 @@ def package_linux_i686_cli(
     readme_src = repo_root / "README.md"
     license_src = repo_root / "LICENSE"
     third_party_src = repo_root / "THIRD_PARTY.md"
+    apache_license_src = repo_root / "LICENSES" / "Apache-2.0.txt"
 
     out_dir.mkdir(parents=True, exist_ok=True)
     prefix = f"{APP_SLUG}-v{version}-linux-i686-cli"
@@ -2027,6 +2062,8 @@ def package_linux_i686_cli(
         shutil.copyfile(readme_src, stage / "README.md")
         shutil.copyfile(license_src, stage / "LICENSE")
         shutil.copyfile(third_party_src, stage / "THIRD_PARTY.md")
+        (stage / "LICENSES").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(apache_license_src, stage / "LICENSES" / "Apache-2.0.txt")
 
         _write_deterministic_tar_gz(
             staging_root=stage,
@@ -2043,6 +2080,7 @@ def package_linux_i686_cli(
             readme_src=readme_src,
             third_party_src=third_party_src,
             license_src=license_src,
+            apache_license_src=apache_license_src,
             gui_src=None,
         )
         deb_stage = tmp_path / "deb_i686"
@@ -2227,8 +2265,11 @@ def _verify_macos_self_test_bundle(
             f"{mac_prefix}/{APP_NAME}.app/Contents/Info.plist",
             f"{mac_prefix}/{APP_NAME}.app/Contents/PkgInfo",
             f"{mac_prefix}/{APP_NAME}.app/Contents/Resources/{APP_NAME}.icns",
+            f"{mac_prefix}/{APP_NAME}.app/Contents/Resources/LICENSES/Apache-2.0.txt",
             f"{mac_prefix}/README.md",
+            f"{mac_prefix}/LICENSE",
             f"{mac_prefix}/THIRD_PARTY.md",
+            f"{mac_prefix}/LICENSES/Apache-2.0.txt",
         ):
             if req_doc not in members:
                 raise AssertionError(f"Missing {req_doc} in {platform_slug} .tar.gz")
@@ -2300,6 +2341,7 @@ class PackageReleaseUnitTests(unittest.TestCase):
             self.assertIn(pkg, recs)
         self.assertIn(f"%license /usr/share/doc/{APP_SLUG}/LICENSE", spec)
         self.assertIn(f"%license /usr/share/doc/{APP_SLUG}/THIRD_PARTY.md", spec)
+        self.assertIn(f"%license /usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt", spec)
         with self.assertRaises(ValueError):
             validate_rpm_spec(spec.replace("vulkan-loader, ", ""), include_gui=True)
         with self.assertRaises(ValueError):
@@ -2318,6 +2360,7 @@ class PackageReleaseUnitTests(unittest.TestCase):
         self.assertEqual(_parse_rpm_header_list(spec, "Requires:"), [])
         self.assertEqual(_parse_rpm_header_list(spec, "Recommends:"), [])
         self.assertIn(f"%license /usr/share/doc/{APP_SLUG}/LICENSE", spec)
+        self.assertIn(f"%license /usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt", spec)
 
     def test_deb_control_gui_depends_and_recommends(self) -> None:
         ctrl = render_deb_control(
@@ -2367,6 +2410,7 @@ class PackageReleaseUnitTests(unittest.TestCase):
                 readme_src=self.repo_root / "README.md",
                 third_party_src=self.repo_root / "THIRD_PARTY.md",
                 license_src=self.repo_root / "LICENSE",
+                apache_license_src=self.repo_root / "LICENSES" / "Apache-2.0.txt",
                 gui_src=None,
             )
             _prepare_deb_tree(
@@ -2377,13 +2421,20 @@ class PackageReleaseUnitTests(unittest.TestCase):
                 include_gui=False,
             )
             staged_license = deb_stage / "usr" / "share" / "doc" / APP_SLUG / "LICENSE"
+            staged_apache = deb_stage / "usr" / "share" / "doc" / APP_SLUG / "LICENSES" / "Apache-2.0.txt"
             staged_copyright = deb_stage / "usr" / "share" / "doc" / APP_SLUG / "copyright"
             self.assertTrue(staged_license.is_file())
+            self.assertTrue(staged_apache.is_file())
             self.assertTrue(staged_copyright.is_file())
             self.assertEqual(staged_license.read_bytes(), (self.repo_root / "LICENSE").read_bytes())
+            self.assertEqual(
+                staged_apache.read_bytes(),
+                (self.repo_root / "LICENSES" / "Apache-2.0.txt").read_bytes(),
+            )
             validate_deb_copyright(staged_copyright.read_text(encoding="utf-8"))
             md5sums = (deb_stage / "DEBIAN" / "md5sums").read_text(encoding="utf-8")
             self.assertIn(f"usr/share/doc/{APP_SLUG}/LICENSE", md5sums)
+            self.assertIn(f"usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt", md5sums)
             self.assertIn(f"usr/share/doc/{APP_SLUG}/copyright", md5sums)
 
 
@@ -2474,7 +2525,9 @@ def run_self_test(repo_root: Path) -> int:
                 f"{win_prefix}/{APP_SLUG}.ico",
                 f"{win_prefix}/Launch-NMR-Workbench.bat",
                 f"{win_prefix}/README.md",
+                f"{win_prefix}/LICENSE",
                 f"{win_prefix}/THIRD_PARTY.md",
+                f"{win_prefix}/LICENSES/Apache-2.0.txt",
             ):
                 if req_win not in names:
                     raise AssertionError(f"Missing {req_win} in Windows .zip")
@@ -2519,6 +2572,7 @@ def run_self_test(repo_root: Path) -> int:
                 f"{lin_prefix}/README.md",
                 f"{lin_prefix}/LICENSE",
                 f"{lin_prefix}/THIRD_PARTY.md",
+                f"{lin_prefix}/LICENSES/Apache-2.0.txt",
             ):
                 if req_file not in members:
                     raise AssertionError(f"Missing {req_file} in Linux .tar.gz")
@@ -2585,6 +2639,8 @@ def run_self_test(repo_root: Path) -> int:
                 f"./usr/share/mime/packages/{SHARED_MIME_FILENAME}",
                 "./usr/share/icons/hicolor/256x256/apps/ferric.png",
                 f"./usr/share/doc/{APP_SLUG}/LICENSE",
+                f"./usr/share/doc/{APP_SLUG}/THIRD_PARTY.md",
+                f"./usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt",
                 f"./usr/share/doc/{APP_SLUG}/copyright",
             ):
                 if req_deb_path not in contents_out:
@@ -2608,6 +2664,8 @@ def run_self_test(repo_root: Path) -> int:
                 f"/usr/share/mime/packages/{SHARED_MIME_FILENAME}",
                 "/usr/share/icons/hicolor/256x256/apps/ferric.png",
                 f"/usr/share/doc/{APP_SLUG}/LICENSE",
+                f"/usr/share/doc/{APP_SLUG}/THIRD_PARTY.md",
+                f"/usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt",
             ):
                 if req_rpm_path not in rpm_out:
                     raise AssertionError(f"Missing {req_rpm_path} in linux-x86_64 .rpm")
@@ -2649,7 +2707,12 @@ def run_self_test(repo_root: Path) -> int:
             ):
                 if forbidden in members:
                     raise AssertionError(f"CLI-only i686 archive must not include {forbidden}")
-            for req_doc in (f"{i686_prefix}/README.md", f"{i686_prefix}/LICENSE", f"{i686_prefix}/THIRD_PARTY.md"):
+            for req_doc in (
+                f"{i686_prefix}/README.md",
+                f"{i686_prefix}/LICENSE",
+                f"{i686_prefix}/THIRD_PARTY.md",
+                f"{i686_prefix}/LICENSES/Apache-2.0.txt",
+            ):
                 if req_doc not in members:
                     raise AssertionError(f"Missing {req_doc} in linux-i686-cli .tar.gz")
 
@@ -2659,7 +2722,12 @@ def run_self_test(repo_root: Path) -> int:
             contents_out = subprocess.check_output(["dpkg-deb", "--contents", str(i686_deb)], text=True)
             if "Architecture: i386" not in info_out:
                 raise AssertionError(f"Expected Architecture: i386 in i686 .deb: {info_out}")
-            for req_deb_doc in (f"./usr/share/doc/{APP_SLUG}/LICENSE", f"./usr/share/doc/{APP_SLUG}/copyright"):
+            for req_deb_doc in (
+                f"./usr/share/doc/{APP_SLUG}/LICENSE",
+                f"./usr/share/doc/{APP_SLUG}/THIRD_PARTY.md",
+                f"./usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt",
+                f"./usr/share/doc/{APP_SLUG}/copyright",
+            ):
                 if req_deb_doc not in contents_out:
                     raise AssertionError(f"Missing {req_deb_doc} in i686 CLI .deb: {contents_out}")
             if "./usr/bin/ferric" not in contents_out or "ferric-gui" in contents_out:
@@ -2668,7 +2736,12 @@ def run_self_test(repo_root: Path) -> int:
         if has_rpmbuild and shutil.which("rpm"):
             i686_rpm = dist_dir / f"{i686_prefix}.rpm"
             rpm_out = subprocess.check_output(["rpm", "-qp", "--info", "--list", str(i686_rpm)], text=True)
-            if "/usr/bin/ferric" not in rpm_out or f"/usr/share/doc/{APP_SLUG}/LICENSE" not in rpm_out or "ferric-gui" in rpm_out:
+            if (
+                "/usr/bin/ferric" not in rpm_out
+                or f"/usr/share/doc/{APP_SLUG}/LICENSE" not in rpm_out
+                or f"/usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt" not in rpm_out
+                or "ferric-gui" in rpm_out
+            ):
                 raise AssertionError(f"Unexpected contents in i686 CLI .rpm: {rpm_out}")
 
         i686_repeat_dir = tmp_path / "i686_repeat"
@@ -2693,7 +2766,9 @@ def run_self_test(repo_root: Path) -> int:
                 'test -f "$4/DEBIAN/control"\n'
                 'test -f "$4/DEBIAN/md5sums"\n'
                 f'test -f "$4/usr/share/doc/{APP_SLUG}/LICENSE"\n'
+                f'test -f "$4/usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt"\n'
                 f'test -f "$4/usr/share/doc/{APP_SLUG}/copyright"\n'
+                f'grep -q "usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt" "$4/DEBIAN/md5sums"\n'
                 f'grep -q "usr/share/doc/{APP_SLUG}/copyright" "$4/DEBIAN/md5sums"\n'
                 'printf "!<arch>\\ndebian-binary   mock\\n" > "$5"\n',
             )
@@ -2710,6 +2785,7 @@ def run_self_test(repo_root: Path) -> int:
                 'TOPDIR="${5#_topdir }"\n'
                 'test -f "$6"\n'
                 f'grep -q "/usr/share/doc/{APP_SLUG}/LICENSE" "$6"\n'
+                f'grep -q "/usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt" "$6"\n'
                 'mkdir -p "${TOPDIR}/RPMS/${ARCH}"\n'
                 'printf "\\xed\\xab\\xee\\xdbmock-rpm" > "${TOPDIR}/RPMS/${ARCH}/ferric-mock.${ARCH}.rpm"\n',
             )

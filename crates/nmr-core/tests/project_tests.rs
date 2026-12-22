@@ -2038,5 +2038,176 @@ fn test_n3b_small_mol_starters_use_c13_larmor_frequency() {
             (got - expected_c13).abs() < 1e-6,
             "{id}: expected 13C field {expected_c13:.4} MHz, got {got:.4} MHz"
         );
+        assert_eq!(recipe.params["nucleus"], "13C");
+        assert!(
+            (recipe.params["h1_field_mhz"].as_f64().unwrap() - expected_h1).abs() < 1e-9,
+            "{id}: expected h1_field_mhz={expected_h1}"
+        );
     }
+}
+
+#[test]
+fn test_b2_r5_secret_key_scrubbing_and_allowlist() {
+    let mut proj = FerricProject::new("b2-r5", "B2 R5", WorkbenchSessionState::default());
+    proj.small_molecule = Some(json!({
+        "smiles": "CCO",
+        // All 21 keys that must be scrubbed:
+        "pwd": "LEAK_01",
+        "client_secret": "LEAK_02",
+        "clientSecret": "LEAK_03",
+        "clientsecret": "LEAK_04",
+        "accesstoken": "LEAK_05",
+        "authtoken": "LEAK_06",
+        "refreshtoken": "LEAK_07",
+        "tokens": "LEAK_08",
+        "api_keys": "LEAK_09",
+        "apiKeys": "LEAK_10",
+        "secrets": "LEAK_11",
+        "passwords": "LEAK_12",
+        "passcode": "LEAK_13",
+        "pass": "LEAK_14",
+        "db_pass": "LEAK_15",
+        "userpass": "LEAK_16",
+        "userpassword": "LEAK_17",
+        "privatekey": "LEAK_18",
+        "secretkey": "LEAK_19",
+        "encryptionkey": "LEAK_20",
+        "sshkey": "LEAK_21",
+        // All 5 keys from R4 repro that must be kept + extra benign keys:
+        "keywords": ["ethanol", "nmr"],
+        "monkey": "patch-value",
+        "inchikey": "LFQSCWFLJHTTHZ-UHFFFAOYSA-N",
+        "inchi_key": "LFQSCWFLJHTTHZ-UHFFFAOYSA-N",
+        "InChIKey": "LFQSCWFLJHTTHZ-UHFFFAOYSA-N",
+        "bypass": true,
+        "compass": "north",
+        "lowpass": 500,
+        "bandpass": [100, 1000],
+        "hotkey": "Cmd+S",
+        "layout_key": "compact",
+        "cache_key": "v2",
+        "sort_key": "shift",
+        "color_key": "blue",
+    }));
+    proj.sync_manifest();
+
+    let clean = proj.sanitize_for_sharing(SanitizeOptions::default());
+    let raw = serde_json::to_string(&clean).unwrap();
+    for idx in 1..=21 {
+        let sentinel = format!("LEAK_{idx:02}");
+        assert!(
+            !raw.contains(&sentinel),
+            "secret sentinel {sentinel} leaked in sanitized JSON: {raw}"
+        );
+    }
+
+    let mol = clean.small_molecule.expect("small_molecule preserved");
+    assert_eq!(mol["keywords"], json!(["ethanol", "nmr"]));
+    assert_eq!(mol["monkey"], "patch-value");
+    assert_eq!(mol["inchikey"], "LFQSCWFLJHTTHZ-UHFFFAOYSA-N");
+    assert_eq!(mol["inchi_key"], "LFQSCWFLJHTTHZ-UHFFFAOYSA-N");
+    assert_eq!(mol["InChIKey"], "LFQSCWFLJHTTHZ-UHFFFAOYSA-N");
+    assert_eq!(mol["bypass"], true);
+    assert_eq!(mol["compass"], "north");
+    assert_eq!(mol["lowpass"], 500);
+    assert_eq!(mol["bandpass"], json!([100, 1000]));
+    assert_eq!(mol["hotkey"], "Cmd+S");
+    assert_eq!(mol["layout_key"], "compact");
+    assert_eq!(mol["cache_key"], "v2");
+    assert_eq!(mol["sort_key"], "shift");
+    assert_eq!(mol["color_key"], "blue");
+}
+
+#[test]
+fn test_b1_60k_peak_session_roundtrip_and_save_limits() {
+    use nmr_core::archive_io::{ZipArchive, DEFAULT_MAX_JSON_ENTRY_BYTES};
+    use nmr_core::peaks::Peak;
+    use nmr_core::project::DEFAULT_MAX_SESSION_JSON_BYTES;
+    use nmr_core::session::MAX_SESSION_PEAKS;
+
+    // 1. 60,000 realistic triple-resonance peaks must save and reload cleanly.
+    let mut session = WorkbenchSessionState::new("HugePeakList", vec!["ALA".into()]);
+    session.peaks = (0..60_000usize)
+        .map(|i| Peak {
+            exp: "HNCACB".to_string(),
+            h: 7.0 + (i as f64) * 0.000123456789,
+            n: 110.0 + (i as f64) * 0.00123456789,
+            c: Some(45.0 + (i as f64) * 0.0023456789),
+            sign: if i % 2 == 0 { 1 } else { -1 },
+            height: Some(10000.0 + (i as f64) * 1.37),
+            volume: Some(50000.0 + (i as f64) * 2.71),
+            h2: Some(4.1 + (i as f64) * 0.0000123),
+        })
+        .collect();
+    let session_json_len = serde_json::to_vec(&session).unwrap().len();
+    assert!(
+        session_json_len <= DEFAULT_MAX_SESSION_JSON_BYTES,
+        "60k peak session.json ({session_json_len} B) exceeds DEFAULT_MAX_SESSION_JSON_BYTES ({DEFAULT_MAX_SESSION_JSON_BYTES} B)"
+    );
+    let proj = FerricProject::new("b1-60k", "60k Peaks", session);
+    let zip_bytes = save_project_bytes(&proj).expect("60k peak session must save");
+    let archive = ZipArchive::open(&zip_bytes).expect("open saved archive");
+    let session_meta = archive.entry_meta("session.json").expect("session.json");
+    assert_eq!(session_meta.uncompressed_size as usize, session_json_len);
+    println!(
+        "B1_60K_SESSION_JSON_BYTES={session_json_len} (exceeds_8mib={})",
+        session_json_len > DEFAULT_MAX_JSON_ENTRY_BYTES
+    );
+
+    let loaded = load_project_bytes(&zip_bytes).expect("60k peak session must reload");
+    assert_eq!(loaded.session.peaks.len(), 60_000);
+    assert_eq!(loaded.session.peaks[59_999], proj.session.peaks[59_999]);
+
+    // 2. Over-250k-node small_molecule must fail at save_project_bytes.
+    let mut node_proj = FerricProject::new("b1-nodes", "Nodes", WorkbenchSessionState::default());
+    let mut arr = Vec::with_capacity(255_000);
+    for _ in 0..255_000 {
+        arr.push(json!({}));
+    }
+    node_proj.small_molecule = Some(serde_json::Value::Array(arr));
+    match save_project_bytes(&node_proj) {
+        Err(ProjectError::Json(msg)) => assert!(
+            msg.contains("node count"),
+            "expected node count error on save, got: {msg}"
+        ),
+        other => panic!("expected ProjectError::Json node count on save, got: {other:?}"),
+    }
+
+    // 3. Over-8-MiB small_molecule JSON must fail at save_project_bytes.
+    let mut big_proj = FerricProject::new("b1-bigmol", "BigMol", WorkbenchSessionState::default());
+    let chunk = "x".repeat(1_000_000);
+    big_proj.small_molecule = Some(json!({
+        "c0": chunk, "c1": chunk, "c2": chunk, "c3": chunk,
+        "c4": chunk, "c5": chunk, "c6": chunk, "c7": chunk,
+        "c8": chunk,
+    }));
+    assert!(matches!(
+        save_project_bytes(&big_proj),
+        Err(ProjectError::Archive(ArchiveError::EntryTooLarge { ref name, limit, .. }))
+            if name == "molecule.json" && limit == DEFAULT_MAX_JSON_ENTRY_BYTES as u64
+    ));
+
+    // 4. Over-MAX_SESSION_PEAKS must fail at save_project_bytes via validate_invariants.
+    let mut over_peaks_session = WorkbenchSessionState::new("TooManyPeaks", vec!["ALA".into()]);
+    over_peaks_session.peaks = vec![Peak::hsqc(8.0, 120.0); MAX_SESSION_PEAKS + 1];
+    let over_peaks_proj = FerricProject::new("b1-overpeaks", "TooMany", over_peaks_session);
+    assert!(matches!(
+        save_project_bytes(&over_peaks_proj),
+        Err(ProjectError::InvalidSession(ref msg)) if msg.contains("peaks length")
+    ));
+
+    // 5. Over-DEFAULT_MAX_SESSION_JSON_BYTES session.json must fail at load_project_bytes.
+    let small_proj = FerricProject::new("b1-bigsess", "BigSess", WorkbenchSessionState::default());
+    let manifest_bytes = serde_json::to_vec(&small_proj.manifest).unwrap();
+    let oversession = vec![b' '; DEFAULT_MAX_SESSION_JSON_BYTES + 16];
+    let oversession_zip = build_raw_zip(&[
+        ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+        ("manifest.json", 8, &manifest_bytes, None, None),
+        ("session.json", 0, &oversession, None, None),
+    ]);
+    assert!(matches!(
+        load_project_bytes(&oversession_zip),
+        Err(ProjectError::Archive(ArchiveError::EntryTooLarge { ref name, limit, .. }))
+            if name == "session.json" && limit == DEFAULT_MAX_SESSION_JSON_BYTES as u64
+    ));
 }

@@ -86,7 +86,7 @@ pub fn write_mol_v2000(mol: &Molecule) -> Result<String, ChemError> {
     out.push_str(mol.name.lines().next().unwrap_or(""));
     out.push('\n');
     // Line 2: Program / timestamp / dimension code (`2D` or `3D` at cols 20..22)
-    out.push_str(&format!("  OctetMol          {}\n", dim_code));
+    out.push_str(&format!("  FERRIC            {}\n", dim_code));
     // Line 3: Comment
     out.push_str(mol.comment.lines().next().unwrap_or(""));
     out.push('\n');
@@ -238,7 +238,7 @@ pub fn write_mol_v3000(mol: &Molecule) -> String {
 
     out.push_str(mol.name.lines().next().unwrap_or(""));
     out.push('\n');
-    out.push_str(&format!("  OctetMol          {}\n", dim_code));
+    out.push_str(&format!("  FERRIC            {}\n", dim_code));
     out.push_str(mol.comment.lines().next().unwrap_or(""));
     out.push('\n');
     out.push_str("  0  0  0     0  0            999 V3000\n");
