@@ -149,6 +149,8 @@ pub struct SmallMolSnapshot {
     pub detected_multiplet_integrals: Vec<f64>,
     pub formatted_journal_report: String,
     pub fitted_signals: Vec<FittedSignalSnapshot>,
+    pub fitted_signals_trace_id: Option<String>,
+    pub signals_sync_stale: bool,
     pub selected_signal_idx: Option<usize>,
     pub residual_windows: Vec<ResidualWindowSnapshot>,
     pub last_residual_audit: Option<ResidualAudit1D>,
@@ -925,6 +927,9 @@ impl SmallMolSnapshot {
             })
             .collect();
 
+        let signals_sync_stale = !stack1d.fitted_signals.is_empty()
+            && (stack1d.last_synced_octet_revision != octet.prediction_revision
+                || octet.is_prediction_stale());
         Self {
             snapshot_version: SMALL_MOL_SNAPSHOT_VERSION,
             octet: OctetSnapshot {
@@ -979,6 +984,8 @@ impl SmallMolSnapshot {
             detected_multiplet_integrals: stack1d.detected_multiplet_integrals.clone(),
             formatted_journal_report: stack1d.formatted_journal_report.clone(),
             fitted_signals,
+            fitted_signals_trace_id: stack1d.fitted_signals_trace_id.clone(),
+            signals_sync_stale,
             selected_signal_idx: stack1d.selected_signal_idx,
             residual_windows,
             last_residual_audit: stack1d.last_residual_audit.clone(),
@@ -1135,6 +1142,8 @@ impl SmallMolSnapshot {
             "detected_multiplet_integrals": self.detected_multiplet_integrals,
             "formatted_journal_report": self.formatted_journal_report,
             "fitted_signals": fitted_val,
+            "fitted_signals_trace_id": self.fitted_signals_trace_id,
+            "signals_sync_stale": self.signals_sync_stale,
             "selected_signal_idx": self.selected_signal_idx,
             "residual_windows": res_win_val,
             "last_residual_audit": opt_to_value!(&self.last_residual_audit),
@@ -1342,6 +1351,8 @@ impl SmallMolSnapshot {
             detected_multiplet_integrals,
             formatted_journal_report: get_string(obj, "formatted_journal_report"),
             fitted_signals,
+            fitted_signals_trace_id: get_opt_string(obj, "fitted_signals_trace_id"),
+            signals_sync_stale: get_bool(obj, "signals_sync_stale", false),
             selected_signal_idx: get_usize(obj, "selected_signal_idx"),
             residual_windows,
             last_residual_audit,
@@ -1903,7 +1914,22 @@ pub fn apply_project_to_workbench(
     }
 
     // 3. Rebuild derived overlays and structure H-H coupling topology.
-    if !next_stack.traces.is_empty() && !next_stack.fitted_signals.is_empty() {
+    next_stack.fitted_signals_trace_id = snap.fitted_signals_trace_id.clone().or_else(|| {
+        (!next_stack.fitted_signals.is_empty())
+            .then(|| {
+                next_stack
+                    .traces
+                    .iter()
+                    .find(|t| crate::workbook::trace_1d_nucleus(t) == "1H")
+                    .or_else(|| next_stack.traces.get(next_stack.ref_trace_idx))
+                    .map(|t| t.id.clone())
+            })
+            .flatten()
+    });
+    if !next_stack.traces.is_empty()
+        && !next_stack.fitted_signals.is_empty()
+        && !(snap.signals_sync_stale && !next_stack.active_trace_is_non_1h())
+    {
         next_stack.rebuild_global_fitted_and_residual_traces();
         next_stack.rebuild_residual_windows();
     }
@@ -1912,7 +1938,11 @@ pub fn apply_project_to_workbench(
         &octet.cached_1h,
         &next_stack.fitted_signals,
     );
-    next_stack.last_synced_octet_revision = octet.prediction_revision;
+    next_stack.last_synced_octet_revision = if snap.signals_sync_stale {
+        0
+    } else {
+        octet.prediction_revision
+    };
 
     // Consume `small_mol_13c_analytical` recipe assets when no 13C trace is already loaded (`N3b`).
     attach_predicted_13c_from_recipe(project, &mut next_stack, octet, &mut summary);

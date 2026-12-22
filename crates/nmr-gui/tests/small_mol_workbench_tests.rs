@@ -4245,3 +4245,444 @@ fn g1_r8_predict_button_recomputes_immediately_when_debounce_pending() {
         "2. Predict must recompute fresh predictions instead of serving stale pre-edit cache"
     );
 }
+
+fn synthetic_six_peak_ibu_1h() -> Spectrum1D {
+    let n = 4096usize;
+    let first_ppm = 10.0_f64;
+    let step_ppm = -10.5 / (n as f64 - 1.0);
+    let peaks = [
+        (7.20, 1.0),
+        (7.10, 1.0),
+        (3.70, 0.8),
+        (2.45, 0.9),
+        (1.85, 0.6),
+        (0.90, 1.4),
+    ];
+    let gamma = 0.008_f64;
+    let real: Vec<f64> = (0..n)
+        .map(|i| {
+            let p = first_ppm + (i as f64) * step_ppm;
+            peaks
+                .iter()
+                .map(|&(center, amp)| {
+                    let dx = (p - center) / gamma;
+                    100.0 * amp / (1.0 + dx * dx)
+                })
+                .sum()
+        })
+        .collect();
+    Spectrum1D::new(
+        "ibu_1h",
+        Experiment1DKind::Proton1D,
+        AxisPpm {
+            label: "1H".to_string(),
+            size: n,
+            first_ppm,
+            step_ppm,
+            obs_mhz: 500.0,
+        },
+        real,
+        None,
+    )
+}
+
+#[test]
+fn h1_r9_fresh_launch_load_user_1h_replaces_stale_signals_and_dossier() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut octet = OctetDrawPanel::new();
+    octet.recompute_live_analytics();
+    let mut stack = Stack1dState::default();
+    stack.load_user_spectra(vec![synthetic_six_peak_ibu_1h()]);
+    let expected_id = stack
+        .active_trace_id()
+        .expect("active user trace")
+        .to_string();
+
+    // Sync immediately after loading onto fresh launch state.
+    stack.sync_from_octet_workbench(&octet, &[]);
+    assert_eq!(
+        stack.fitted_signals_trace_id.as_deref(),
+        Some(expected_id.as_str())
+    );
+    let expected_peaks = [7.20, 7.10, 3.70, 2.45, 1.85, 0.90];
+    assert_eq!(
+        stack.fitted_signals.len(),
+        expected_peaks.len(),
+        "expected 6 loaded 1H signals, got {:?}",
+        stack
+            .fitted_signals
+            .iter()
+            .map(|s| s.center_ppm)
+            .collect::<Vec<_>>()
+    );
+    for &p in &expected_peaks {
+        assert!(
+            stack
+                .fitted_signals
+                .iter()
+                .any(|s| (s.center_ppm - p).abs() <= 0.04),
+            "missing expected loaded peak near {p:.2} ppm in {:?}",
+            stack
+                .fitted_signals
+                .iter()
+                .map(|s| s.center_ppm)
+                .collect::<Vec<_>>()
+        );
+    }
+    assert!(
+        stack
+            .fitted_signals
+            .iter()
+            .all(|s| (s.center_ppm - 7.98).abs() > 0.08 && (s.center_ppm - 4.34).abs() > 0.08),
+        "stale ethyl starter peaks (7.98/4.34) must not appear after loading ibu_1h"
+    );
+
+    // Verify through 2. Predict UI button as well.
+    struct WbState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 760.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState { stack, octet },
+        );
+    harness.run();
+    harness.get_by_label("2. Predict").click();
+    harness.run();
+
+    let st = harness.state();
+    assert_eq!(st.stack.fitted_signals.len(), 6);
+    assert_eq!(
+        st.stack.fitted_signals_trace_id.as_deref(),
+        Some(expected_id.as_str())
+    );
+    assert!(st
+        .stack
+        .fitted_signals
+        .iter()
+        .all(|s| (s.center_ppm - 7.98).abs() > 0.08 && (s.center_ppm - 4.34).abs() > 0.08));
+
+    let st_mut = harness.state_mut();
+    let dossier = st_mut
+        .stack
+        .build_assignment_dossier_input(&st_mut.octet, Some("H1 R9 Fresh ibu_1h"));
+    assert_eq!(dossier.multiplets.len(), 6);
+    for &p in &expected_peaks {
+        assert!(
+            dossier
+                .multiplets
+                .iter()
+                .any(|m| (m.center_ppm() - p).abs() <= 0.04),
+            "dossier missing expected peak near {p:.2} ppm"
+        );
+    }
+    assert!(
+        dossier
+            .multiplets
+            .iter()
+            .all(|m| (m.center_ppm() - 7.98).abs() > 0.08 && (m.center_ppm() - 4.34).abs() > 0.08),
+        "dossier multiplets must not contain 7.98 or 4.34 ppm"
+    );
+    let html = st_mut
+        .stack
+        .export_assignment_dossier_html(&st_mut.octet, Some("H1 R9 Fresh ibu_1h"))
+        .expect("export dossier HTML");
+    assert!(html.contains("3.70"), "dossier must contain 3.70 ppm");
+    assert!(html.contains("1.85"), "dossier must contain 1.85 ppm");
+    assert!(
+        !html.contains(">7.98") && !html.contains("7.98 ppm") && !html.contains("7.980"),
+        "dossier HTML must not report a 7.98 ppm signal"
+    );
+    assert!(
+        !html.contains(">4.34") && !html.contains("4.34 ppm") && !html.contains("4.340"),
+        "dossier HTML must not report a 4.34 ppm signal"
+    );
+}
+
+#[test]
+fn h1_r9_ethyl_starter_load_user_1h_replaces_starter_signals_and_dossier() {
+    use egui_kittest::kittest::Queryable;
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{apply_project_to_workbench, hydrate_builtin_starting_point};
+
+    let proj = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+        .expect("hydrate ethyl starter");
+    let mut session = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
+        .expect("apply ethyl starter");
+    let old_id = stack
+        .fitted_signals_trace_id
+        .clone()
+        .expect("ethyl starter trace ownership inferred");
+    assert!(
+        stack
+            .fitted_signals
+            .iter()
+            .any(|s| (s.center_ppm - 7.98).abs() <= 0.05),
+        "precondition: ethyl starter has 7.98 ppm signal"
+    );
+
+    stack.load_user_spectra(vec![synthetic_six_peak_ibu_1h()]);
+    let new_id = stack.active_trace_id().expect("new ibu_1h id").to_string();
+    assert_ne!(old_id, new_id);
+
+    // Before sync, demo signals must already be cleared if all starter traces were demo.
+    if stack.traces.len() == 1 {
+        assert!(stack.fitted_signals.is_empty());
+        assert!(stack.fitted_signals_trace_id.is_none());
+    }
+
+    stack.sync_from_octet_workbench(&octet, &[]);
+    assert_eq!(
+        stack.fitted_signals_trace_id.as_deref(),
+        Some(new_id.as_str())
+    );
+    let expected_peaks = [7.20, 7.10, 3.70, 2.45, 1.85, 0.90];
+    assert_eq!(stack.fitted_signals.len(), expected_peaks.len());
+    for &p in &expected_peaks {
+        assert!(stack
+            .fitted_signals
+            .iter()
+            .any(|s| (s.center_ppm - p).abs() <= 0.04));
+    }
+    assert!(stack
+        .fitted_signals
+        .iter()
+        .all(|s| (s.center_ppm - 7.98).abs() > 0.08 && (s.center_ppm - 4.34).abs() > 0.08));
+
+    struct WbState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 760.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState { stack, octet },
+        );
+    harness.run();
+    harness.get_by_label("2. Predict").click();
+    harness.run();
+
+    let st_mut = harness.state_mut();
+    assert_eq!(st_mut.stack.fitted_signals.len(), 6);
+    assert!(st_mut
+        .stack
+        .fitted_signals
+        .iter()
+        .all(|s| (s.center_ppm - 7.98).abs() > 0.08 && (s.center_ppm - 4.34).abs() > 0.08));
+    let dossier = st_mut
+        .stack
+        .build_assignment_dossier_input(&st_mut.octet, Some("H1 R9 Ethyl->ibu_1h"));
+    assert_eq!(dossier.multiplets.len(), 6);
+    for &p in &expected_peaks {
+        assert!(
+            dossier
+                .multiplets
+                .iter()
+                .any(|m| (m.center_ppm() - p).abs() <= 0.04),
+            "dossier missing expected peak near {p:.2} ppm"
+        );
+    }
+    assert!(
+        dossier
+            .multiplets
+            .iter()
+            .all(|m| (m.center_ppm() - 7.98).abs() > 0.08 && (m.center_ppm() - 4.34).abs() > 0.08),
+        "dossier multiplets must not contain 7.98 or 4.34 ppm"
+    );
+    let html = st_mut
+        .stack
+        .export_assignment_dossier_html(&st_mut.octet, Some("H1 R9 Ethyl->ibu_1h"))
+        .expect("export dossier HTML");
+    assert!(html.contains("3.70"), "dossier must contain 3.70 ppm");
+    assert!(html.contains("1.85"), "dossier must contain 1.85 ppm");
+    assert!(
+        !html.contains(">7.98") && !html.contains("7.98 ppm") && !html.contains("7.980"),
+        "dossier HTML must not report a 7.98 ppm signal"
+    );
+    assert!(
+        !html.contains(">4.34") && !html.contains("4.34 ppm") && !html.contains("4.340"),
+        "dossier HTML must not report a 4.34 ppm signal"
+    );
+}
+
+#[test]
+fn h1_r9_c13_first_then_load_1h_clears_168_88_and_rebuilds_1h_signals() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut octet = OctetDrawPanel::new();
+    octet.load_ethyl_2_acetoxybenzoate_demo();
+    octet.recompute_live_analytics();
+
+    let n = 512usize;
+    let first_ppm = 220.0_f64;
+    let step_ppm = -220.0 / (n as f64 - 1.0);
+    let real_c13: Vec<f64> = (0..n)
+        .map(|i| {
+            let p = first_ppm + (i as f64) * step_ppm;
+            let p1 = 100.0 * (-0.5 * ((p - 168.88) / 0.25).powi(2)).exp();
+            let p2 = 80.0 * (-0.5 * ((p - 129.50) / 0.25).powi(2)).exp();
+            p1 + p2
+        })
+        .collect();
+    let spec_13c = Spectrum1D::new(
+        "c13_first",
+        Experiment1DKind::Carbon13Decoupled,
+        AxisPpm {
+            label: "13C".to_string(),
+            size: n,
+            first_ppm,
+            step_ppm,
+            obs_mhz: 125.7,
+        },
+        real_c13,
+        None,
+    );
+
+    let mut stack = Stack1dState::default();
+    stack.load_user_spectra(vec![spec_13c]);
+    let c13_id = stack.active_trace_id().expect("c13 id").to_string();
+    stack.sync_from_octet_workbench(&octet, &[]);
+    assert_eq!(
+        stack.fitted_signals_trace_id.as_deref(),
+        Some(c13_id.as_str())
+    );
+    assert!(
+        stack
+            .fitted_signals
+            .iter()
+            .any(|s| (s.center_ppm - 168.88).abs() <= 0.5),
+        "precondition: 13C-only session must contain 168.88 ppm"
+    );
+
+    // Load 1H spectrum onto the 13C-only session.
+    stack.load_user_spectra(vec![synthetic_six_peak_ibu_1h()]);
+    let h1_id = stack.active_trace_id().expect("h1 id").to_string();
+    assert_ne!(c13_id, h1_id);
+    stack.sync_from_octet_workbench(&octet, &[]);
+    assert_eq!(
+        stack.fitted_signals_trace_id.as_deref(),
+        Some(h1_id.as_str())
+    );
+    assert_eq!(stack.fitted_signals.len(), 6);
+    assert!(
+        stack.fitted_signals.iter().all(|s| s.center_ppm < 20.0),
+        "13C 168.88 ppm must be cleared after loading 1H"
+    );
+
+    struct WbState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 760.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState { stack, octet },
+        );
+    harness.run();
+    harness.get_by_label("2. Predict").click();
+    harness.run();
+
+    let st = harness.state();
+    assert_eq!(st.stack.fitted_signals.len(), 6);
+    assert!(st.stack.fitted_signals.iter().all(|s| s.center_ppm < 20.0));
+}
+
+#[test]
+fn h2_r9_dossier_from_13c_after_structure_edit_rebuilds_against_edited_structure() {
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{apply_project_to_workbench, hydrate_builtin_starting_point};
+
+    let proj = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+        .expect("hydrate ethyl starter");
+    let mut session = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
+        .expect("apply ethyl starter");
+    octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    octet.recompute_live_analytics();
+    stack.sync_from_octet_workbench(&octet, &[]);
+    let refined = stack.refine_all_signals_with_qm();
+    assert!(refined > 0);
+    assert!(stack.fitted_signals.iter().any(|s| s.qm_refined));
+    let old_formula = octet.cached_props.formula_hill.clone();
+
+    let idx_13c = stack
+        .traces
+        .iter()
+        .position(|t| nmr_gui::workbook::trace_1d_nucleus(t) == "13C")
+        .expect("13C trace");
+    stack.activate_trace_page(idx_13c);
+    assert!(stack.active_trace_is_13c());
+
+    let sprouted = (0..octet.scene.atoms.len()).any(|ai| {
+        octet.selected_atoms.clear();
+        octet.selected_atoms.insert(ai);
+        octet.sprout_functional_group("OH")
+    });
+    assert!(sprouted, "expected at least one atom to accept +OH sprout");
+    octet.recompute_live_analytics();
+    assert_ne!(octet.cached_props.formula_hill, old_formula);
+    stack.sync_from_octet_workbench(&octet, &[]);
+    // Live stack on 13C still holds pre-edit QM fits until returning to 1H.
+    assert!(stack.fitted_signals.iter().any(|s| s.qm_refined));
+
+    // Export dossier directly from 13C: must rebuild against edited structure (NOT stale old QM fits).
+    let dossier = stack.build_assignment_dossier_input(&octet, Some("H2 R9 13C Edited Dossier"));
+    assert_eq!(
+        dossier.formula.as_deref(),
+        Some(octet.cached_props.formula_hill.as_str())
+    );
+    assert!(
+        dossier
+            .multiplets
+            .iter()
+            .all(|m| !m.notes.contains("QM lineshape refined")),
+        "dossier exported from 13C after structure edit must not ship stale pre-edit QM fits"
+    );
+    assert!(
+        dossier.spectra_1d.iter().any(|s| s.nucleus == "1H"),
+        "dossier from 13C when a 1H trace exists must use the 1H trace"
+    );
+    // And live state on 13C remains untouched.
+    assert!(stack.active_trace_is_13c());
+    assert!(stack.fitted_signals.iter().any(|s| s.qm_refined));
+
+    // Also verify debounced/stale edit (recompute NOT yet called) refreshes dossier read-only.
+    let prev_formula_2 = octet.cached_props.formula_hill.clone();
+    let sprouted2 = (0..octet.scene.atoms.len()).any(|ai| {
+        octet.selected_atoms.clear();
+        octet.selected_atoms.insert(ai);
+        octet.sprout_functional_group("OH")
+    });
+    assert!(sprouted2, "expected second +OH sprout");
+    octet.mark_structure_or_solvent_edited(2.0);
+    assert!(octet.is_prediction_stale());
+    let dossier_stale =
+        stack.build_assignment_dossier_input(&octet, Some("H2 R9 13C Debounced Dossier"));
+    assert_ne!(
+        dossier_stale.formula.as_deref(),
+        Some(prev_formula_2.as_str())
+    );
+    assert!(octet.is_prediction_stale(), "export must not mutate octet");
+}

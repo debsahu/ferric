@@ -3996,6 +3996,8 @@ pub struct Stack1dState {
     pub show_right_small_mol_inspector: bool,
     /// Fitted signal records displayed in Zone 2 detail card and Zone 3 Signals tab.
     pub fitted_signals: Vec<FittedSignalRecord>,
+    /// Trace `id` that currently owns `fitted_signals` (`None` if unowned or empty).
+    pub fitted_signals_trace_id: Option<String>,
     /// Active signal selected across Zone 1, Zone 2, and Zone 3.
     pub selected_signal_idx: Option<usize>,
     /// Per-window residual diagnostic rows for the Zone 3 Residuals tab.
@@ -4237,6 +4239,7 @@ impl Default for Stack1dState {
             small_mol_3zone_mode: false,
             show_right_small_mol_inspector: true,
             fitted_signals: Vec::new(),
+            fitted_signals_trace_id: None,
             selected_signal_idx: None,
             residual_windows: Vec::new(),
             last_residual_audit: None,
@@ -4303,6 +4306,26 @@ impl Stack1dState {
             .and_then(|t| t.raw_spec.as_ref())
             .map(|att| att.0.experiment.nucleus())
             .unwrap_or(Nucleus1D::H1)
+    }
+
+    /// Return the `id` of the currently active reference 1D trace, if any.
+    pub fn active_trace_id(&self) -> Option<&str> {
+        self.traces.get(self.ref_trace_idx).map(|t| t.id.as_str())
+    }
+
+    /// Clear `fitted_signals`, trace ownership, and all derived fit/residual overlays.
+    pub fn clear_fitted_signals_and_overlays(&mut self) {
+        self.fitted_signals.clear();
+        self.fitted_signals_trace_id = None;
+        self.selected_signal_idx = None;
+        self.fitted_trace_ppm.clear();
+        self.fitted_trace_intensities.clear();
+        self.residual_trace_intensities.clear();
+        self.fitted_trace_is_13c = false;
+        self.residual_windows.clear();
+        self.last_residual_audit = None;
+        self.global_fit_rms_residual = None;
+        self.global_fit_r_squared = None;
     }
 
     /// True when the active reference trace is a ¹³C spectrum (used to hide ¹H-only fit/residual/multiplet overlays).
@@ -5427,6 +5450,7 @@ impl Stack1dState {
                 self.picked_peaks.clear();
                 self.water_undo.clear();
                 self.integral_norm_scale = 0.0;
+                self.clear_fitted_signals_and_overlays();
             } else if self.ref_trace_idx >= self.traces.len() {
                 self.ref_trace_idx = self.traces.len() - 1;
             }
@@ -5448,6 +5472,7 @@ impl Stack1dState {
             self.picked_peaks.clear();
             self.water_undo.clear();
             self.integral_norm_scale = 0.0;
+            self.clear_fitted_signals_and_overlays();
         } else {
             self.save_active_trace_curation_state();
         }
@@ -9003,9 +9028,12 @@ impl Stack1dState {
             self.cross_peaks_2d = hsqc;
         }
 
+        let active_id = self.active_trace_id().map(str::to_string);
+        let trace_changed = self.fitted_signals_trace_id != active_id;
         let need_signal_rebuild = !protect_1h_on_non_1h
             && (self.fitted_signals.is_empty()
-                || self.last_synced_octet_revision != octet.prediction_revision);
+                || self.last_synced_octet_revision != octet.prediction_revision
+                || trace_changed);
         if need_signal_rebuild {
             let mut one_to_one_pred_map: Vec<Option<usize>> =
                 vec![None; self.detected_multiplets.len()];
@@ -9241,7 +9269,14 @@ impl Stack1dState {
                 }
             }
             self.fitted_signals = next_sigs;
-            if self.selected_signal_idx.is_none() && !self.fitted_signals.is_empty() {
+            self.fitted_signals_trace_id = active_id;
+            if self.fitted_signals.is_empty() {
+                self.selected_signal_idx = None;
+            } else if trace_changed
+                || self
+                    .selected_signal_idx
+                    .is_none_or(|i| i >= self.fitted_signals.len())
+            {
                 self.selected_signal_idx = Some(0);
             }
             self.rebuild_global_fitted_and_residual_traces();
@@ -9289,6 +9324,51 @@ impl Stack1dState {
     /// Workbench state (`OctetDrawPanel` 2D scene/molecule + `Stack1dState` 1D traces, fitted
     /// multiplets, unassigned residual windows, and active [`EvidenceGraph`]).
     pub fn build_assignment_dossier_input(
+        &self,
+        octet: &OctetDrawPanel,
+        title_override: Option<&str>,
+    ) -> AssignmentDossierInput {
+        let octet_is_stale = octet.is_prediction_stale();
+        let fresh_octet;
+        let octet_ref: &OctetDrawPanel = if octet_is_stale {
+            fresh_octet = octet.fresh_readonly_snapshot();
+            &fresh_octet
+        } else {
+            octet
+        };
+        let active_is_non_1h = self.active_trace_is_non_1h();
+        let h1_idx_opt = if active_is_non_1h {
+            self.traces
+                .iter()
+                .position(|t| crate::workbook::trace_1d_nucleus(t) == "1H")
+        } else {
+            None
+        };
+        if let Some(h1_idx) = h1_idx_opt {
+            let mut tmp = self.clone();
+            tmp.activate_trace_page(h1_idx);
+            if tmp.last_synced_octet_revision != octet_ref.prediction_revision
+                || tmp.fitted_signals_trace_id.as_deref() != tmp.active_trace_id()
+                || tmp.fitted_signals.is_empty()
+                || octet_is_stale
+            {
+                tmp.sync_from_octet_workbench(octet_ref, &[]);
+            }
+            return tmp.build_assignment_dossier_input_inner(octet_ref, title_override);
+        }
+        if !active_is_non_1h
+            && (self.fitted_signals_trace_id.as_deref() != self.active_trace_id()
+                || self.last_synced_octet_revision != octet_ref.prediction_revision
+                || octet_is_stale)
+        {
+            let mut tmp = self.clone();
+            tmp.sync_from_octet_workbench(octet_ref, &[]);
+            return tmp.build_assignment_dossier_input_inner(octet_ref, title_override);
+        }
+        self.build_assignment_dossier_input_inner(octet_ref, title_override)
+    }
+
+    fn build_assignment_dossier_input_inner(
         &self,
         octet: &OctetDrawPanel,
         title_override: Option<&str>,
@@ -14648,8 +14728,10 @@ pub fn render_small_molecule_3zone_workbench(
                         {
                             octet.recompute_live_analytics();
                         }
+                        let active_id = state.active_trace_id();
                         if state.fitted_signals.is_empty()
                             || state.last_synced_octet_revision != octet.prediction_revision
+                            || state.fitted_signals_trace_id.as_deref() != active_id
                         {
                             state.sync_from_octet_workbench(octet, &[]);
                         }

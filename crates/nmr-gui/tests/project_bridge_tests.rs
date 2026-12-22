@@ -1526,3 +1526,157 @@ fn d2_experimental_spectra_mirrored_match_checks_nucleus_and_ppm_bounds() {
         "expected bit-exact 13C experimental curve round-trip"
     );
 }
+
+#[test]
+fn h2_r9_save_reload_on_13c_after_structure_edit_rebuilds_1h_on_return() {
+    use nmr_core::project::{load_project_bytes, save_project_bytes};
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{
+        apply_project_to_workbench, capture_project_from_workbench, hydrate_builtin_starting_point,
+        SmallMolSnapshot, WorkbenchCaptureOptions,
+    };
+
+    let proj = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+        .expect("hydrate ethyl starter");
+    let mut session = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
+        .expect("apply ethyl starter");
+
+    let refined = stack.refine_all_signals_with_qm();
+    assert!(refined > 0);
+    assert!(stack.fitted_signals.iter().any(|s| s.qm_refined));
+    let idx_1h = stack
+        .traces
+        .iter()
+        .position(|t| nmr_gui::workbook::trace_1d_nucleus(t) == "1H")
+        .expect("1H trace");
+    let idx_13c = stack
+        .traces
+        .iter()
+        .position(|t| nmr_gui::workbook::trace_1d_nucleus(t) == "13C")
+        .expect("13C trace");
+
+    stack.activate_trace_page(idx_13c);
+    assert!(stack.active_trace_is_13c());
+    let prev_rev = octet.prediction_revision;
+    let sprouted = (0..octet.scene.atoms.len()).any(|ai| {
+        octet.selected_atoms.clear();
+        octet.selected_atoms.insert(ai);
+        octet.sprout_functional_group("OH")
+    });
+    assert!(sprouted, "expected at least one atom to accept +OH sprout");
+    octet.recompute_live_analytics();
+    assert_ne!(octet.prediction_revision, prev_rev);
+
+    // Syncing on 13C leaves 1H signals unsynced.
+    stack.sync_from_octet_workbench(&octet, &[]);
+    assert_ne!(stack.last_synced_octet_revision, octet.prediction_revision);
+
+    let captured = capture_project_from_workbench(
+        &session,
+        &stack,
+        &octet,
+        &WorkbenchCaptureOptions::default(),
+    )
+    .expect("capture project on 13C after edit");
+    let sm_val = captured
+        .small_molecule
+        .as_ref()
+        .expect("small_molecule payload");
+    let snap = SmallMolSnapshot::from_json_value(sm_val).expect("parse snapshot");
+    assert!(snap.signals_sync_stale);
+    assert!(snap.fitted_signals_trace_id.is_some());
+
+    let bytes = save_project_bytes(&captured).expect("save bytes");
+    let reloaded = load_project_bytes(&bytes).expect("load bytes");
+
+    let mut session2 = WorkbenchSessionState::default();
+    let mut stack2 = Stack1dState::default();
+    let mut octet2 = OctetDrawPanel::new();
+    apply_project_to_workbench(&reloaded, &mut session2, &mut stack2, &mut octet2)
+        .expect("apply reloaded project");
+    assert!(stack2.active_trace_is_13c());
+    assert_eq!(
+        stack2.last_synced_octet_revision, 0,
+        "stale sync state must be preserved as last_synced_octet_revision == 0 after reload"
+    );
+
+    // Returning to 1H and syncing must rebuild signals against edited structure (not stale QM fits).
+    stack2.activate_trace_page(idx_1h);
+    stack2.sync_from_octet_workbench(&octet2, &[]);
+    assert_eq!(
+        stack2.last_synced_octet_revision,
+        octet2.prediction_revision
+    );
+    assert!(!stack2.fitted_signals.is_empty());
+    assert!(
+        stack2.fitted_signals.iter().all(|s| !s.qm_refined),
+        "returning to 1H after reload must rebuild signals against edited structure instead of keeping stale pre-edit QM fits"
+    );
+    assert_eq!(
+        stack2.fitted_signals_trace_id.as_deref(),
+        stack2.active_trace_id()
+    );
+}
+
+#[test]
+fn h2_r9_legacy_snapshot_without_ownership_fields_preserves_qm_fits() {
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{
+        apply_project_to_workbench, capture_project_from_workbench, hydrate_builtin_starting_point,
+        WorkbenchCaptureOptions,
+    };
+
+    let proj = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+        .expect("hydrate ethyl starter");
+    let mut session = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
+        .expect("apply ethyl starter");
+    let refined = stack.refine_all_signals_with_qm();
+    assert!(refined > 0);
+    let idx_1h = stack
+        .traces
+        .iter()
+        .position(|t| nmr_gui::workbook::trace_1d_nucleus(t) == "1H")
+        .expect("1H trace");
+    let h1_id = stack.traces[idx_1h].id.clone();
+
+    let mut captured = capture_project_from_workbench(
+        &session,
+        &stack,
+        &octet,
+        &WorkbenchCaptureOptions::default(),
+    )
+    .expect("capture");
+    if let Some(obj) = captured
+        .small_molecule
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        obj.remove("fitted_signals_trace_id");
+        obj.remove("signals_sync_stale");
+    }
+
+    let mut session2 = WorkbenchSessionState::default();
+    let mut stack2 = Stack1dState::default();
+    let mut octet2 = OctetDrawPanel::new();
+    apply_project_to_workbench(&captured, &mut session2, &mut stack2, &mut octet2)
+        .expect("apply legacy snapshot");
+    assert_eq!(
+        stack2.fitted_signals_trace_id.as_deref(),
+        Some(h1_id.as_str())
+    );
+    assert_eq!(
+        stack2.last_synced_octet_revision,
+        octet2.prediction_revision
+    );
+    stack2.sync_from_octet_workbench(&octet2, &[]);
+    assert!(
+        stack2.fitted_signals.iter().any(|s| s.qm_refined),
+        "legacy snapshot must not spuriously drop QM fits on first sync"
+    );
+}

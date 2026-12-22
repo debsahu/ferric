@@ -1603,23 +1603,29 @@ impl OctetDrawPanel {
         self.recompute_live_analytics();
     }
 
-    pub fn recompute_live_analytics(&mut self) {
+    #[allow(clippy::type_complexity)]
+    fn compute_live_analytics_values(
+        &self,
+    ) -> (
+        usize,
+        usize,
+        MolecularPropertiesSummary,
+        Vec<SpectrumSignal1D>,
+        Vec<SpectrumSignal1D>,
+        Vec<SignalPredictionMeta>,
+        Vec<SignalPredictionMeta>,
+    ) {
         let sel_u32: BTreeSet<u32> = self.selected_atoms.iter().map(|&i| i as u32).collect();
         let (sub, resolved_idx, total_mols, parent_map) = extract_active_molecule_subgraph_with_map(
             &self.scene,
             &sel_u32,
             self.active_molecule_index,
         );
-        self.active_molecule_index = resolved_idx;
-        self.total_molecules = total_mols;
-
         let pred_solv_opt = self.prediction_solvent_opt().map(str::to_string);
         if let Some(ad) = &self.backend {
-            if let Some(props) = ad.compute_properties(&sub) {
-                self.cached_props = props;
-            } else {
-                self.cached_props = compute_builtin_properties(&sub);
-            }
+            let props = ad
+                .compute_properties(&sub)
+                .unwrap_or_else(|| compute_builtin_properties(&sub));
             if let Some((mut h1_pairs, mut c13_pairs)) = ad.predict_nmr_1h_13c_with_meta(
                 &sub,
                 self.spectrometer_mhz,
@@ -1631,41 +1637,12 @@ impl OctetDrawPanel {
                 let (mut c13, c13_meta): (Vec<_>, Vec<_>) = c13_pairs.into_iter().unzip();
                 remap_signal_atoms_to_parent(&mut h1, &parent_map);
                 remap_signal_atoms_to_parent(&mut c13, &parent_map);
-                self.cached_1h = h1;
-                self.cached_13c = c13;
-                self.cached_1h_meta = h1_meta;
-                self.cached_13c_meta = c13_meta;
-            } else {
-                let (mut h1, mut c13) = predict_builtin_nmr_1h_13c(&sub);
-                remap_signal_atoms_to_parent(&mut h1, &parent_map);
-                remap_signal_atoms_to_parent(&mut c13, &parent_map);
-                self.cached_1h_meta = vec![
-                    SignalPredictionMeta {
-                        sd_ppm: 0.35,
-                        source: "additivity".to_string(),
-                        sphere_level: 0,
-                        quality: "rough".to_string(),
-                    };
-                    h1.len()
-                ];
-                self.cached_13c_meta = vec![
-                    SignalPredictionMeta {
-                        sd_ppm: 3.5,
-                        source: "additivity".to_string(),
-                        sphere_level: 0,
-                        quality: "rough".to_string(),
-                    };
-                    c13.len()
-                ];
-                self.cached_1h = h1;
-                self.cached_13c = c13;
+                return (resolved_idx, total_mols, props, h1, c13, h1_meta, c13_meta);
             }
-        } else {
-            self.cached_props = compute_builtin_properties(&sub);
             let (mut h1, mut c13) = predict_builtin_nmr_1h_13c(&sub);
             remap_signal_atoms_to_parent(&mut h1, &parent_map);
             remap_signal_atoms_to_parent(&mut c13, &parent_map);
-            self.cached_1h_meta = vec![
+            let h1_meta = vec![
                 SignalPredictionMeta {
                     sd_ppm: 0.35,
                     source: "additivity".to_string(),
@@ -1674,7 +1651,7 @@ impl OctetDrawPanel {
                 };
                 h1.len()
             ];
-            self.cached_13c_meta = vec![
+            let c13_meta = vec![
                 SignalPredictionMeta {
                     sd_ppm: 3.5,
                     source: "additivity".to_string(),
@@ -1683,9 +1660,73 @@ impl OctetDrawPanel {
                 };
                 c13.len()
             ];
-            self.cached_1h = h1;
-            self.cached_13c = c13;
+            (resolved_idx, total_mols, props, h1, c13, h1_meta, c13_meta)
+        } else {
+            let props = compute_builtin_properties(&sub);
+            let (mut h1, mut c13) = predict_builtin_nmr_1h_13c(&sub);
+            remap_signal_atoms_to_parent(&mut h1, &parent_map);
+            remap_signal_atoms_to_parent(&mut c13, &parent_map);
+            let h1_meta = vec![
+                SignalPredictionMeta {
+                    sd_ppm: 0.35,
+                    source: "additivity".to_string(),
+                    sphere_level: 0,
+                    quality: "rough".to_string(),
+                };
+                h1.len()
+            ];
+            let c13_meta = vec![
+                SignalPredictionMeta {
+                    sd_ppm: 3.5,
+                    source: "additivity".to_string(),
+                    sphere_level: 0,
+                    quality: "rough".to_string(),
+                };
+                c13.len()
+            ];
+            (resolved_idx, total_mols, props, h1, c13, h1_meta, c13_meta)
         }
+    }
+
+    /// Build a lightweight read-only snapshot of this panel with fresh analytics
+    /// computed against the current scene and backend without mutating `self`.
+    pub(crate) fn fresh_readonly_snapshot(&self) -> Self {
+        let (resolved_idx, total_mols, props, h1, c13, h1_meta, c13_meta) =
+            self.compute_live_analytics_values();
+        let mut snap = Self::new();
+        snap.scene = self.scene.clone();
+        snap.style = self.style.clone();
+        snap.selected_atoms = self.selected_atoms.clone();
+        snap.active_molecule_index = resolved_idx;
+        snap.total_molecules = total_mols;
+        snap.prediction_solvent = self.prediction_solvent.clone();
+        snap.experimental_solvent = self.experimental_solvent.clone();
+        snap.spectrometer_mhz = self.spectrometer_mhz;
+        snap.ref_scale_mmol = self.ref_scale_mmol;
+        snap.cached_props = props;
+        snap.cached_1h = h1;
+        snap.cached_13c = c13;
+        snap.cached_1h_meta = h1_meta;
+        snap.cached_13c_meta = c13_meta;
+        snap.cached_stoich = compute_builtin_stoichiometry(&self.scene, self.ref_scale_mmol);
+        snap.auto_assign_result = None;
+        snap.hovered_atom_idx = None;
+        snap.scene_dirty = false;
+        snap.pending_live_predict = false;
+        snap.prediction_revision = self.prediction_revision.saturating_add(1);
+        snap
+    }
+
+    pub fn recompute_live_analytics(&mut self) {
+        let (resolved_idx, total_mols, props, h1, c13, h1_meta, c13_meta) =
+            self.compute_live_analytics_values();
+        self.active_molecule_index = resolved_idx;
+        self.total_molecules = total_mols;
+        self.cached_props = props;
+        self.cached_1h = h1;
+        self.cached_13c = c13;
+        self.cached_1h_meta = h1_meta;
+        self.cached_13c_meta = c13_meta;
         self.cached_stoich = compute_builtin_stoichiometry(&self.scene, self.ref_scale_mmol);
         self.scene_dirty = false;
         self.pending_live_predict = false;
