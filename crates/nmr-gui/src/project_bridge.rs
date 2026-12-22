@@ -187,6 +187,8 @@ pub struct OctetSnapshot {
     pub experimental_trace_asset_ids: Vec<Option<String>>,
     /// Indices into `traces` for experimental spectra mirrored from `Stack1dState::traces` (rebuilt on load).
     pub experimental_mirrored_trace_indices: Vec<Option<usize>>,
+    /// Binary `SpectrumAsset` IDs holding flattened `[x, y]` pairs for `scene.spectra_1d[].custom_trace`.
+    pub scene_spectrum_trace_asset_ids: Vec<Option<String>>,
     pub selected_experimental_idx: Option<usize>,
     pub auto_assign_result: Option<AutoAssign1DResult>,
     pub peptide_seq_input: String,
@@ -678,14 +680,14 @@ impl SmallMolSnapshot {
                 && stack1d
                     .traces
                     .get(i)
-                    .is_some_and(|tr| spec.title.as_deref() == Some(tr.label.as_str()))
+                    .is_some_and(|tr| scene_spec_matches_trace(spec, tr))
             {
                 Some(i)
             } else {
                 stack1d
                     .traces
                     .iter()
-                    .position(|tr| spec.title.as_deref() == Some(tr.label.as_str()))
+                    .position(|tr| scene_spec_matches_trace(spec, tr))
             };
             if let Some(ti) = mirrored_ti {
                 snap_spec.custom_trace.clear();
@@ -718,6 +720,39 @@ impl SmallMolSnapshot {
         }
         snapshot.octet.experimental_trace_asset_ids = exp_trace_asset_ids;
         snapshot.octet.experimental_mirrored_trace_indices = exp_mirrored_indices;
+
+        // Externalize `scene.spectra_1d[].custom_trace` into binary `ArrayData::F64` assets (D1)
+        // so pasted/embedded 1D plots on the chemical canvas never bloat `molecule.json`.
+        let mut scene_spec_asset_ids: Vec<Option<String>> =
+            Vec::with_capacity(octet.scene.spectra_1d.len());
+        for (i, (spec, snap_spec)) in octet
+            .scene
+            .spectra_1d
+            .iter()
+            .zip(snapshot.octet.scene.spectra_1d.iter_mut())
+            .enumerate()
+        {
+            if spec.custom_trace.is_empty() {
+                scene_spec_asset_ids.push(None);
+                continue;
+            }
+            let mut flat = Vec::with_capacity(spec.custom_trace.len() * 2);
+            for &[x, y] in &spec.custom_trace {
+                flat.push(x);
+                flat.push(y);
+            }
+            let asset_id = format!("scene_spec_{i:03}");
+            let title = spec
+                .title
+                .clone()
+                .unwrap_or_else(|| format!("Scene Spectrum {i}"));
+            let mut asset = build_trace_array_asset(&asset_id, &title, &spec.nucleus, &flat, None);
+            asset.dims = vec![spec.custom_trace.len(), 2];
+            assets.push(asset);
+            snap_spec.custom_trace.clear();
+            scene_spec_asset_ids.push(Some(asset_id));
+        }
+        snapshot.octet.scene_spectrum_trace_asset_ids = scene_spec_asset_ids;
         Ok((snapshot, assets))
     }
 
@@ -733,6 +768,7 @@ impl SmallMolSnapshot {
         snap.octet.experimental_spectra_solvents.clear();
         snap.octet.experimental_trace_asset_ids.clear();
         snap.octet.experimental_mirrored_trace_indices.clear();
+        snap.octet.scene_spectrum_trace_asset_ids.clear();
         snap.octet.selected_experimental_idx = None;
         snap.octet.auto_assign_result = None;
         snap.octet.peptide_seq_input.clear();
@@ -917,6 +953,7 @@ impl SmallMolSnapshot {
                 experimental_spectra_solvents: octet.experimental_spectra_solvents.clone(),
                 experimental_trace_asset_ids: Vec::new(),
                 experimental_mirrored_trace_indices: Vec::new(),
+                scene_spectrum_trace_asset_ids: Vec::new(),
                 selected_experimental_idx: octet.selected_experimental_idx,
                 auto_assign_result: octet.auto_assign_result.clone(),
                 peptide_seq_input: octet.peptide_seq_input.clone(),
@@ -1048,6 +1085,7 @@ impl SmallMolSnapshot {
             "experimental_spectra_solvents": self.octet.experimental_spectra_solvents,
             "experimental_trace_asset_ids": self.octet.experimental_trace_asset_ids,
             "experimental_mirrored_trace_indices": self.octet.experimental_mirrored_trace_indices,
+            "scene_spectrum_trace_asset_ids": self.octet.scene_spectrum_trace_asset_ids,
             "selected_experimental_idx": self.octet.selected_experimental_idx,
             "auto_assign_result": opt_to_value!(&self.octet.auto_assign_result),
             "peptide_seq_input": self.octet.peptide_seq_input,
@@ -1157,6 +1195,11 @@ impl SmallMolSnapshot {
             .and_then(Value::as_array)
             .map(|arr| arr.iter().map(|v| v.as_u64().map(|n| n as usize)).collect())
             .unwrap_or_default();
+        let scene_spectrum_trace_asset_ids: Vec<Option<String>> = octet_obj
+            .get("scene_spectrum_trace_asset_ids")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
         let auto_assign_result: Option<AutoAssign1DResult> =
             opt_from_field!(octet_obj, "auto_assign_result");
         let cam_center_mol = octet_obj
@@ -1189,6 +1232,7 @@ impl SmallMolSnapshot {
             experimental_spectra_solvents,
             experimental_trace_asset_ids,
             experimental_mirrored_trace_indices,
+            scene_spectrum_trace_asset_ids,
             selected_experimental_idx: get_usize(octet_obj, "selected_experimental_idx"),
             auto_assign_result,
             peptide_seq_input: get_string(octet_obj, "peptide_seq_input"),
@@ -1355,6 +1399,9 @@ pub fn collect_non_snapshot_assets(project: &FerricProject) -> Vec<SpectrumAsset
         }
     }
     for aid in snap.octet.experimental_trace_asset_ids.iter().flatten() {
+        live_ids.insert(aid.clone());
+    }
+    for aid in snap.octet.scene_spectrum_trace_asset_ids.iter().flatten() {
         live_ids.insert(aid.clone());
     }
     project
@@ -1727,9 +1774,12 @@ pub fn apply_project_to_workbench(
             .get(i)
             .and_then(|o| *o)
             .and_then(|ti| next_stack.traces.get(ti))
+            .filter(|tr| scene_spec_matches_trace(spec, tr))
             .or_else(|| {
-                let title = spec.title.as_deref()?;
-                next_stack.traces.iter().find(|tr| tr.label == title)
+                next_stack
+                    .traces
+                    .iter()
+                    .find(|tr| scene_spec_matches_trace(spec, tr))
             });
         if let Some(tr) = mirrored_tr {
             let ppms = tr.raw_ppm();
@@ -1743,6 +1793,23 @@ pub fn apply_project_to_workbench(
             let norm_vals: Vec<f64> = vals.iter().map(|&y| (y / max_y).clamp(-0.2, 1.0)).collect();
             spec.custom_trace =
                 nmr_core::octet_assign::decimate_trace_peak_preserving(ppms, &norm_vals, 1024);
+        }
+    }
+    // Restore externalized `scene.spectra_1d[].custom_trace` curves (D1) from binary assets;
+    // keep inline `custom_trace` intact for backward compatibility with older `.ferric` files.
+    for (i, spec) in octet.scene.spectra_1d.iter_mut().enumerate() {
+        if !spec.custom_trace.is_empty() {
+            continue;
+        }
+        if let Some(Some(aid)) = snap.octet.scene_spectrum_trace_asset_ids.get(i) {
+            if let Some(flat) = lookup_asset_f64(&project.spectra, aid) {
+                spec.custom_trace = flat
+                    .chunks_exact(2)
+                    .map(|pair| [pair[0], pair[1]])
+                    .collect();
+            } else if !summary.missing_or_linked_spectra.contains(aid) {
+                summary.missing_or_linked_spectra.push(aid.clone());
+            }
         }
     }
     next_stack.roi_regions = snap.rois.iter().map(RoiRegion1d::from).collect();
@@ -2303,6 +2370,38 @@ fn build_trace_array_asset(
         notes: None,
         inline_data: Some(data),
     }
+}
+
+fn canonical_scene_nucleus(raw: &str) -> &'static str {
+    let up = raw.trim().to_ascii_uppercase();
+    if up.contains("13C") || up == "C13" || up == "C" {
+        "13C"
+    } else if up.contains("19F") || up == "F19" {
+        "19F"
+    } else if up.contains("31P") || up == "P31" {
+        "31P"
+    } else if up.contains("15N") || up == "N15" {
+        "15N"
+    } else {
+        "1H"
+    }
+}
+
+fn scene_spec_matches_trace(spec: &SceneSpectrum1D, tr: &Trace1d) -> bool {
+    if spec.title.as_deref() != Some(tr.label.as_str()) {
+        return false;
+    }
+    if canonical_scene_nucleus(&spec.nucleus) != crate::workbook::trace_1d_nucleus(tr) {
+        return false;
+    }
+    let Some((tr_lo, tr_hi)) = tr.ppm_bounds() else {
+        return false;
+    };
+    let spec_lo = spec.ppm_min.min(spec.ppm_max);
+    let spec_hi = spec.ppm_min.max(spec.ppm_max);
+    let span = (tr_hi - tr_lo).abs().max(1.0);
+    let tol = (0.05 * span).max(0.5);
+    (spec_lo - tr_lo).abs() <= tol && (spec_hi - tr_hi).abs() <= tol
 }
 
 fn lookup_asset_f64(spectra: &[SpectrumAsset], id: &str) -> Option<Vec<f64>> {

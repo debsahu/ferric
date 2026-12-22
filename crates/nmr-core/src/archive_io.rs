@@ -422,6 +422,73 @@ impl ZipWriter {
         self.add_entry(name, data, ZipCompression::Deflate(level.min(9)))
     }
 
+    /// Add an entry using already-deflated RFC 1951 payload bytes (avoids double-deflation when
+    /// callers pre-check compression ratio).
+    pub(crate) fn add_predeflated(
+        &mut self,
+        name: &str,
+        uncompressed: &[u8],
+        compressed: Vec<u8>,
+    ) -> Result<(), ArchiveError> {
+        validate_zip_entry_path(name)?;
+        if self.entries.len() >= self.max_entries {
+            return Err(ArchiveError::TooManyEntries {
+                count: self.entries.len() + 1,
+                max: self.max_entries,
+            });
+        }
+        let lower = fold_archive_entry_key(name);
+        if !self.seen_lower.insert(lower) {
+            return Err(ArchiveError::DuplicateEntry(name.to_string()));
+        }
+        if name.len() > u16::MAX as usize {
+            return Err(ArchiveError::InvalidPath(format!(
+                "path too long ({} bytes)",
+                name.len()
+            )));
+        }
+        let raw_len = uncompressed.len() as u64;
+        if raw_len > u32::MAX as u64 {
+            return Err(ArchiveError::EntryTooLarge {
+                name: name.to_string(),
+                size: raw_len,
+                limit: u32::MAX as u64,
+            });
+        }
+        let new_total =
+            self.total_uncompressed
+                .checked_add(raw_len)
+                .ok_or(ArchiveError::TotalTooLarge {
+                    size: u64::MAX,
+                    limit: self.max_total_bytes,
+                })?;
+        if new_total > self.max_total_bytes {
+            return Err(ArchiveError::TotalTooLarge {
+                size: new_total,
+                limit: self.max_total_bytes,
+            });
+        }
+        if compressed.len() > u32::MAX as usize {
+            return Err(ArchiveError::EntryTooLarge {
+                name: name.to_string(),
+                size: compressed.len() as u64,
+                limit: u32::MAX as u64,
+            });
+        }
+        let checksum = crc32(uncompressed);
+        let flags = if name.is_ascii() { 0 } else { ZIP_FLAG_UTF8 };
+        self.total_uncompressed = new_total;
+        self.entries.push(PendingZipEntry {
+            name: name.to_string(),
+            method: ZIP_METHOD_DEFLATE,
+            flags,
+            crc32: checksum,
+            uncompressed_size: raw_len as u32,
+            payload: compressed,
+        });
+        Ok(())
+    }
+
     /// Add an entry with explicit compression method after enforcing path, cap, and duplicate checks.
     pub fn add_entry(
         &mut self,
@@ -997,7 +1064,7 @@ fn find_eocd_offset(data: &[u8]) -> Result<usize, ArchiveError> {
     Err(ArchiveError::InvalidZip("EOCD record not found".into()))
 }
 
-fn check_bomb_ratio(
+pub(crate) fn check_bomb_ratio(
     name: &str,
     compressed: u64,
     uncompressed: u64,

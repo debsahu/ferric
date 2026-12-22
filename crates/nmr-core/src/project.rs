@@ -24,10 +24,10 @@ use serde_json::{json, Value};
 use crate::archive_io::DEFAULT_MAX_ENTRY_BYTES;
 pub use crate::archive_io::DEFAULT_MAX_JSON_ENTRY_BYTES;
 use crate::archive_io::{
-    base64url_decode, base64url_encode, decode_f32_array, decode_f32_array_with_limits,
-    decode_f64_array_with_limits, deflate_bytes, encode_f32_array, encode_f64_array,
-    fold_archive_entry_key, inflate_bytes_bounded, validate_zip_entry_path, ArchiveError,
-    ArrayCodec, ZipArchive, ZipCompression, ZipLimits, ZipWriter, FERRIC_PROJECT_MIME,
+    base64url_decode, base64url_encode, check_bomb_ratio, decode_f32_array,
+    decode_f32_array_with_limits, decode_f64_array_with_limits, deflate_bytes, encode_f32_array,
+    encode_f64_array, fold_archive_entry_key, inflate_bytes_bounded, validate_zip_entry_path,
+    ArchiveError, ArrayCodec, ZipArchive, ZipLimits, ZipWriter, FERRIC_PROJECT_MIME,
     FERRIC_TEMPLATE_MIME,
 };
 use crate::peaks::Peak;
@@ -1076,7 +1076,7 @@ pub fn save_project_bytes(project: &FerricProject) -> Result<Vec<u8>, ProjectErr
             },
             (StorageMode::Embedded, Some(data)) => {
                 let entry_path = format!("spectra/{idx:03}_{safe_id}.bin");
-                embed_spectrum_data(&mut writer, &mut spec, &entry_path, &data)?;
+                embed_spectrum_data(&mut writer, &mut spec, &entry_path, &data, &zip_limits)?;
                 charge_save_budget(&mut entry_count, &mut total_uncompressed, data.byte_len())?;
             }
             (StorageMode::Embedded, None) => {
@@ -1090,7 +1090,7 @@ pub fn save_project_bytes(project: &FerricProject) -> Result<Vec<u8>, ProjectErr
                 let raw_len = data.byte_len();
                 if raw_len <= max_embed_bytes {
                     let entry_path = format!("spectra/{idx:03}_{safe_id}.bin");
-                    embed_spectrum_data(&mut writer, &mut spec, &entry_path, &data)?;
+                    embed_spectrum_data(&mut writer, &mut spec, &entry_path, &data, &zip_limits)?;
                     charge_save_budget(&mut entry_count, &mut total_uncompressed, raw_len)?;
                 } else {
                     let digest = data.sha256_hex();
@@ -1173,13 +1173,64 @@ pub fn save_project_bytes(project: &FerricProject) -> Result<Vec<u8>, ProjectErr
         let _ = parse_bounded_json_value_with_state(bytes, &mut json_state)?;
     }
 
-    writer.add_deflated(MANIFEST_ENTRY_PATH, &manifest_json, 6)?;
-    writer.add_deflated(SESSION_ENTRY_PATH, &session_json, 6)?;
+    add_deflated_safe(
+        &mut writer,
+        MANIFEST_ENTRY_PATH,
+        &manifest_json,
+        6,
+        &zip_limits,
+    )?;
+    add_deflated_safe(
+        &mut writer,
+        SESSION_ENTRY_PATH,
+        &session_json,
+        6,
+        &zip_limits,
+    )?;
     if let Some(ref bytes) = mol_json {
-        writer.add_deflated(MOLECULE_ENTRY_PATH, bytes, 6)?;
+        add_deflated_safe(&mut writer, MOLECULE_ENTRY_PATH, bytes, 6, &zip_limits)?;
     }
 
-    Ok(writer.finish()?)
+    let bytes = writer.finish()?;
+
+    // Structural parity guard: ensure saved bytes always pass the exact archive, bomb-ratio,
+    // and JSON cap checks enforced by `load_project_bytes`.
+    let verify_archive = ZipArchive::open_with_limits(&bytes, zip_limits)?;
+    verify_archive.verify_mimetype_first_any(&[FERRIC_PROJECT_MIME, FERRIC_TEMPLATE_MIME])?;
+    check_json_entries_declared_cap(&verify_archive, json_limit, session_json_limit)?;
+    for entry in verify_archive.entries() {
+        if entry.method == 8 {
+            check_bomb_ratio(
+                &entry.name,
+                entry.compressed_size,
+                entry.uncompressed_size,
+                &zip_limits,
+            )?;
+        }
+    }
+    for spec in &packed.spectra {
+        if let AssetStorage::Embedded {
+            ref archive_path,
+            codec,
+            byte_len,
+            ..
+        } = spec.storage
+        {
+            if matches!(
+                codec,
+                ArrayCodec::ShuffleDeltaDeflateF32
+                    | ArrayCodec::ShuffleDeltaDeflateF64
+                    | ArrayCodec::BitGroomedShuffleDeltaDeflateF32 { .. }
+            ) {
+                let meta = verify_archive
+                    .entry_meta(archive_path)
+                    .ok_or_else(|| ArchiveError::EntryNotFound(archive_path.clone()))?;
+                check_bomb_ratio(archive_path, meta.uncompressed_size, byte_len, &zip_limits)?;
+            }
+        }
+    }
+
+    Ok(bytes)
 }
 
 /// Read only `manifest.json` from a `.ferric` archive without decoding session or bulk spectra.
@@ -1519,11 +1570,27 @@ pub fn inspect_project_file(path: &Path) -> Result<ProjectManifest, ProjectError
     inspect_project_bytes(&bytes)
 }
 
+fn add_deflated_safe(
+    writer: &mut ZipWriter,
+    name: &str,
+    data: &[u8],
+    level: u32,
+    limits: &ZipLimits,
+) -> Result<(), ArchiveError> {
+    let compressed = deflate_bytes(data, level)?;
+    if check_bomb_ratio(name, compressed.len() as u64, data.len() as u64, limits).is_ok() {
+        writer.add_predeflated(name, data, compressed)
+    } else {
+        writer.add_stored(name, data)
+    }
+}
+
 fn embed_spectrum_data(
     writer: &mut ZipWriter,
     spec: &mut SpectrumAsset,
     entry_path: &str,
     data: &ArrayData,
+    zip_limits: &ZipLimits,
 ) -> Result<(), ProjectError> {
     if spec.dims.is_empty() {
         spec.dims = vec![data.len()];
@@ -1542,11 +1609,38 @@ fn embed_spectrum_data(
             });
         }
     }
-    let codec = spec.codec_override.unwrap_or_else(|| data.default_codec());
-    let encoded = match data {
+    let mut codec = spec.codec_override.unwrap_or_else(|| data.default_codec());
+    let mut encoded = match data {
         ArrayData::F32(vals) => encode_f32_array(vals, codec)?,
         ArrayData::F64(vals) => encode_f64_array(vals, codec)?,
     };
+    let is_compressed = matches!(
+        codec,
+        ArrayCodec::ShuffleDeltaDeflateF32
+            | ArrayCodec::ShuffleDeltaDeflateF64
+            | ArrayCodec::BitGroomedShuffleDeltaDeflateF32 { .. }
+    );
+    if is_compressed
+        && check_bomb_ratio(
+            entry_path,
+            encoded.len() as u64,
+            data.byte_len(),
+            zip_limits,
+        )
+        .is_err()
+    {
+        // Highly compressible valid traces (e.g. all-zero, constant, zero-filled, or noise-free
+        // synthetic Gaussians) fall back to raw uncompressed LE samples stored at 1.0x ratio so
+        // `load_project_bytes` never rejects a legitimately saved archive as a compression bomb.
+        codec = match data {
+            ArrayData::F32(_) => ArrayCodec::RawF32Le,
+            ArrayData::F64(_) => ArrayCodec::RawF64Le,
+        };
+        encoded = match data {
+            ArrayData::F32(vals) => encode_f32_array(vals, codec)?,
+            ArrayData::F64(vals) => encode_f64_array(vals, codec)?,
+        };
+    }
     let digest = match codec {
         ArrayCodec::BitGroomedShuffleDeltaDeflateF32 { .. } => {
             // Digest matches the decoded payload stored in the archive so round-trip verification succeeds.
@@ -1555,8 +1649,8 @@ fn embed_spectrum_data(
         }
         _ => data.sha256_hex(),
     };
-    // Already deflated codecs are stored uncompressed inside the ZIP to avoid wasted double-deflation.
-    writer.add_entry(entry_path, &encoded, ZipCompression::Stored)?;
+    // Already deflated or raw-fallback arrays are stored uncompressed inside the ZIP (1.0x ratio).
+    writer.add_stored(entry_path, &encoded)?;
     spec.sha256 = digest;
     spec.storage = AssetStorage::Embedded {
         archive_path: entry_path.to_string(),
@@ -1707,6 +1801,21 @@ fn is_private_json_key(key: &str) -> bool {
         "colorkey",
         "primarykey",
         "foreignkey",
+        "peakkey",
+        "integralkey",
+        "turnkey",
+        "bandpass",
+        "bandpasshz",
+        "highpass",
+        "highpasshz",
+        "lowpass",
+        "lowpassfilter",
+        "npasses",
+        "compass",
+        "bypass",
+        "smiles",
+        "authornote",
+        "tokenizer",
     ];
     const SECRET_TOKENS: &[&str] = &[
         "secret",
@@ -1737,11 +1846,24 @@ fn is_private_json_key(key: &str) -> bool {
         "apikeys",
         "accesskey",
         "accesskeys",
+        "authkey",
+        "authkeys",
+        "masterkey",
+        "masterkeys",
+        "passkey",
+        "passkeys",
+        "signingkey",
+        "signingkeys",
         "sessionid",
+        "sessionids",
         "privatekey",
+        "privatekeys",
         "secretkey",
+        "secretkeys",
         "encryptionkey",
+        "encryptionkeys",
         "sshkey",
+        "sshkeys",
     ];
     const SECRET_COMPACT_SUFFIXES: &[&str] = &[
         "token",
@@ -1752,11 +1874,21 @@ fn is_private_json_key(key: &str) -> bool {
         "passwords",
         "passwd",
         "passphrase",
+        "passphrases",
         "passcode",
+        "passcodes",
         "apikey",
         "apikeys",
         "accesskey",
         "accesskeys",
+        "authkey",
+        "authkeys",
+        "masterkey",
+        "masterkeys",
+        "passkey",
+        "passkeys",
+        "signingkey",
+        "signingkeys",
         "privatekey",
         "privatekeys",
         "secretkey",
@@ -1768,13 +1900,16 @@ fn is_private_json_key(key: &str) -> bool {
         "credential",
         "credentials",
         "sessionid",
+        "sessionids",
         "userpass",
         "dbpass",
         "authpass",
     ];
     const SAFE_KEY_PREFIXES: &[&str] = &[
-        "inchi", "layout", "cache", "sort", "color", "hot", "primary", "foreign",
+        "inchi", "layout", "cache", "sort", "color", "hot", "primary", "foreign", "peak",
+        "integral", "turn",
     ];
+    const SAFE_PASS_PREFIXES: &[&str] = &["high", "low", "band", "all", "multi", "first", "second"];
 
     let compact: String = key
         .chars()
@@ -1784,22 +1919,48 @@ fn is_private_json_key(key: &str) -> bool {
     if compact.is_empty() {
         return false;
     }
-    if SAFE_COMPACT_ALLOWLIST.contains(&compact.as_str()) {
+    let compact_base = compact.trim_end_matches(|c: char| c.is_ascii_digit());
+    if SAFE_COMPACT_ALLOWLIST.contains(&compact.as_str())
+        || (!compact_base.is_empty() && SAFE_COMPACT_ALLOWLIST.contains(&compact_base))
+    {
         return false;
     }
 
-    let tokens = tokenize_json_key(key);
-    for tok in &tokens {
-        if SECRET_TOKENS.contains(&tok.as_str()) {
+    let raw_tokens = tokenize_json_key(key);
+    let tokens: Vec<&str> = raw_tokens
+        .iter()
+        .map(|t| {
+            let stripped = t.trim_end_matches(|c: char| c.is_ascii_digit());
+            if stripped.is_empty() {
+                t.as_str()
+            } else {
+                stripped
+            }
+        })
+        .collect();
+    for (i, &tok) in tokens.iter().enumerate() {
+        if tok == "pass" && i > 0 && SAFE_PASS_PREFIXES.contains(&tokens[i - 1]) {
+            continue;
+        }
+        if SECRET_TOKENS.contains(&tok) {
             return true;
         }
     }
     for pair in tokens.windows(2) {
-        let a = pair[0].as_str();
-        let b = pair[1].as_str();
+        let a = pair[0];
+        let b = pair[1];
         if (matches!(
             a,
-            "api" | "access" | "private" | "secret" | "encryption" | "ssh"
+            "api"
+                | "access"
+                | "auth"
+                | "master"
+                | "pass"
+                | "signing"
+                | "private"
+                | "secret"
+                | "encryption"
+                | "ssh"
         ) && matches!(b, "key" | "keys"))
             || (a == "session" && matches!(b, "id" | "ids"))
             || (a == "client" && matches!(b, "secret" | "secrets"))
@@ -1807,18 +1968,19 @@ fn is_private_json_key(key: &str) -> bool {
             return true;
         }
     }
-    for (i, tok) in tokens.iter().enumerate() {
-        if matches!(tok.as_str(), "key" | "keys") {
-            let is_safe = i > 0 && SAFE_KEY_PREFIXES.contains(&tokens[i - 1].as_str());
+    for (i, &tok) in tokens.iter().enumerate() {
+        if matches!(tok, "key" | "keys") {
+            let is_safe = i > 0 && SAFE_KEY_PREFIXES.contains(&tokens[i - 1]);
             if !is_safe {
                 return true;
             }
         }
     }
-    if matches!(compact.as_str(), "pass" | "pwd")
-        || SECRET_COMPACT_SUFFIXES
-            .iter()
-            .any(|suffix| compact.ends_with(suffix))
+    if matches!(compact_base, "pass" | "pwd")
+        || (!compact_base.is_empty()
+            && SECRET_COMPACT_SUFFIXES
+                .iter()
+                .any(|suffix| compact_base.ends_with(suffix)))
     {
         return true;
     }

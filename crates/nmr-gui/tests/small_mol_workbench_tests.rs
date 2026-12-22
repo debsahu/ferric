@@ -3268,3 +3268,210 @@ fn m1_m3_workbench_1h_13c_switcher_and_predicted_13c_label() {
         "1H 'Residual' checkbox must be hidden on 13C"
     );
 }
+
+#[test]
+fn c2_workbench_1h_13c_roundtrip_preserves_peaks_visibility_and_diagnostics() {
+    use egui_kittest::kittest::Queryable;
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{apply_project_to_workbench, hydrate_builtin_starting_point};
+
+    let proj = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+        .expect("hydrate ethyl starter");
+    let mut session = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
+        .expect("apply ethyl starter");
+
+    let idx_1h = stack
+        .traces
+        .iter()
+        .position(|t| nmr_gui::workbook::trace_1d_nucleus(t) == "1H")
+        .expect("1H trace");
+    let idx_13c = stack
+        .traces
+        .iter()
+        .position(|t| nmr_gui::workbook::trace_1d_nucleus(t) == "13C")
+        .expect("13C trace");
+
+    let initial_1h_peaks: Vec<f64> = stack.picked_peaks.iter().map(|p| p.ppm).collect();
+    assert!(!initial_1h_peaks.is_empty(), "initial 1H peaks must exist");
+
+    struct WbState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 760.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState { stack, octet },
+        );
+    harness.run();
+
+    // 1H -> 13C
+    harness.get_by_label("13C").click();
+    harness.run();
+    let c13_peaks_first: Vec<f64> = harness
+        .state()
+        .stack
+        .picked_peaks
+        .iter()
+        .map(|p| p.ppm)
+        .collect();
+    assert!(
+        harness.state().stack.traces[idx_13c].visible,
+        "13C trace must be visible on 13C page"
+    );
+    assert!(
+        !harness.state().stack.traces[idx_1h].visible,
+        "1H trace must be hidden on 13C page"
+    );
+    assert!(
+        !c13_peaks_first.is_empty(),
+        "13C page must have its own picked peaks"
+    );
+    let c13_max = c13_peaks_first.iter().copied().fold(f64::MIN, f64::max);
+    assert!(
+        c13_max > 12.0,
+        "13C peaks must span > 12 ppm, got max={c13_max}"
+    );
+    assert_ne!(
+        c13_peaks_first.len(),
+        initial_1h_peaks.len(),
+        "13C peaks must not reuse 1H peak list"
+    );
+    assert!(
+        harness.query_by_label("H Count (Exp/Meas):").is_none(),
+        "proton-count Fit Diagnostics row must be hidden on 13C"
+    );
+
+    // 13C -> 1H
+    harness.get_by_label("1H").click();
+    harness.run();
+    let h1_peaks_back: Vec<f64> = harness
+        .state()
+        .stack
+        .picked_peaks
+        .iter()
+        .map(|p| p.ppm)
+        .collect();
+    assert!(
+        harness.state().stack.traces[idx_1h].visible,
+        "1H trace must be visible back on 1H page"
+    );
+    assert!(
+        !harness.state().stack.traces[idx_13c].visible,
+        "13C trace must be hidden back on 1H page"
+    );
+    assert_eq!(
+        h1_peaks_back, initial_1h_peaks,
+        "1H peaks must survive round-trip untouched"
+    );
+
+    // 1H -> 13C again
+    harness.get_by_label("13C").click();
+    harness.run();
+    let c13_peaks_second: Vec<f64> = harness
+        .state()
+        .stack
+        .picked_peaks
+        .iter()
+        .map(|p| p.ppm)
+        .collect();
+    assert_eq!(
+        c13_peaks_second, c13_peaks_first,
+        "13C peaks must remain intact after 1H -> 13C -> 1H -> 13C round-trip"
+    );
+}
+
+#[test]
+fn c3_nucleus_matched_predicted_overlay_canvas_and_svg() {
+    use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
+    use nmr_core::spectrum::AxisPpm;
+
+    let make_spec = |exp: Experiment1DKind,
+                     label: &str,
+                     first_ppm: f64,
+                     step_ppm: f64,
+                     apex: f64,
+                     mhz: f64|
+     -> Spectrum1D {
+        let n = 512usize;
+        let real = (0..n)
+            .map(|i| {
+                let p = first_ppm + (i as f64) * step_ppm;
+                (-0.5 * ((p - apex) / 1.0).powi(2)).exp()
+            })
+            .collect();
+        Spectrum1D {
+            name: label.to_string(),
+            experiment: exp,
+            axis: AxisPpm {
+                label: label.to_string(),
+                size: n,
+                first_ppm,
+                step_ppm,
+                obs_mhz: mhz,
+            },
+            real,
+            imag: None,
+            solvent: Some("CDCl3".to_string()),
+            temperature_k: None,
+            phase_applied: (0.0, 0.0, 0.5),
+            applied_reference_shift_ppm: None,
+            processing_warnings: Vec::new(),
+        }
+    };
+
+    let meas_13c = make_spec(
+        Experiment1DKind::Carbon13Decoupled,
+        "13C",
+        220.0,
+        -220.0 / 511.0,
+        129.0,
+        125.7,
+    );
+    let pred_13c = make_spec(
+        Experiment1DKind::Carbon13Decoupled,
+        "13C",
+        220.0,
+        -220.0 / 511.0,
+        130.0,
+        125.7,
+    );
+    let pred_1h = make_spec(
+        Experiment1DKind::Proton1D,
+        "1H",
+        12.0,
+        -12.0 / 511.0,
+        7.2,
+        500.0,
+    );
+
+    let mut stack = Stack1dState::default();
+    stack.load_user_spectra(vec![meas_13c]);
+    assert!(stack.active_trace_is_13c());
+
+    // Matching 13C predicted overlay -> rendered in SVG export.
+    stack.set_predicted_overlay(pred_13c, "Predicted 13C");
+    assert!(stack.predicted_overlay_matches_active_nucleus());
+    let svg_13c = stack.export_current_svg(900, 480);
+    assert!(
+        svg_13c.contains("stroke=\"#0d9488\""),
+        "SVG export must include nucleus-matched predicted 13C overlay path"
+    );
+
+    // Mismatched 1H predicted overlay on 13C trace -> suppressed in SVG export.
+    stack.set_predicted_overlay(pred_1h, "Predicted 1H");
+    assert!(!stack.predicted_overlay_matches_active_nucleus());
+    let svg_mismatch = stack.export_current_svg(900, 480);
+    assert!(
+        !svg_mismatch.contains("stroke=\"#0d9488\""),
+        "SVG export must NOT draw mismatched 1H predicted overlay on 13C trace"
+    );
+}

@@ -1703,7 +1703,7 @@ pub fn write_jcamp_nmr(spec: &Spectrum1d, compression: JcampCompression) -> Stri
         SpectrumKind::Other => "SPECTRUM",
     };
     out.push_str(&format!("##DATA TYPE= {data_type}\n"));
-    out.push_str("##ORIGIN= nmr-core octet_analyt\n");
+    out.push_str("##ORIGIN= FERRIC\n");
     out.push_str("##OWNER= PUBLIC DOMAIN\n");
 
     if let Some(ref nuc) = spec.nucleus {

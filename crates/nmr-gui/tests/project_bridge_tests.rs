@@ -1147,6 +1147,7 @@ fn b3_user_facing_strings_free_of_octet_and_clipware() {
         "SmallMolSnapshot missing 'octet' object",
         "SmallMolSnapshot.octet missing 'scene'",
         "data:application/octet-stream;base64,AA==",
+        "Open-source WebGPU protein NMR resonance assignment and raw FID/NUS DSP (clean-room, MIT), with an integrated 2D Chemical Structure Studio adapted from Octet-Draw (Copyright (c) 2026 Sam Ellis, Apache-2.0; see THIRD_PARTY.md and LICENSES/Apache-2.0.txt).",
     ];
 
     let mut rs_files = Vec::new();
@@ -1241,7 +1242,7 @@ fn b3_user_facing_strings_free_of_octet_and_clipware() {
         }
     }
 
-    let mut md_files = Vec::new();
+    let mut md_files = vec![repo_root.join("README.md")];
     walk_ext(&repo_root.join("docs/manual"), "md", &mut md_files);
     for path in md_files {
         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -1265,6 +1266,9 @@ fn b3_user_facing_strings_free_of_octet_and_clipware() {
             let sanitized = stripped
                 .replace("tours/06_nmr1d_multiplet_qnmr_octet.html", "")
                 .replace("../assets/08_octet_structure_link.svg", "")
+                .replace("docs/assets/08_octet_structure_link.svg", "")
+                .replace("adapted from Octet-Draw", "adapted from upstream")
+                .replace("Octet-Draw (Sam Ellis)", "upstream attribution")
                 .replace("exchange|octet]", "exchange]");
             let low = sanitized.to_ascii_lowercase();
             if low.contains("octet") || low.contains("clipware") {
@@ -1278,9 +1282,213 @@ fn b3_user_facing_strings_free_of_octet_and_clipware() {
         }
     }
 
+    // Verify JCAMP-DX ##ORIGIN= header does not leak internal module name `octet_analyt`.
+    let jcamp_src =
+        std::fs::read_to_string(repo_root.join("crates/nmr-core/src/octet_analyt/jcamp_spec1d.rs"))
+            .expect("read jcamp_spec1d.rs");
+    for (idx, line) in jcamp_src.lines().enumerate() {
+        if line.contains("##ORIGIN=") && line.to_ascii_lowercase().contains("octet_analyt") {
+            violations.push(format!(
+                "crates/nmr-core/src/octet_analyt/jcamp_spec1d.rs:{}: {}",
+                idx + 1,
+                line.trim()
+            ));
+        }
+    }
+
     assert!(
         violations.is_empty(),
         "found forbidden user-facing 'octet'/'clipware' strings:\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn d1_scene_spectra_1d_custom_trace_externalized_and_roundtrips() {
+    use nmr_core::archive_io::ZipArchive;
+    use nmr_core::octet_render::SceneSpectrum1D;
+    use nmr_core::project::{load_project_bytes, save_project_bytes, StorageMode};
+
+    let curve: Vec<[f64; 2]> = (0..2_048)
+        .map(|i| {
+            let ppm = 10.0 - (i as f64) * (10.0 / 2_047.0);
+            let y = (-0.5 * ((ppm - 3.65) / 0.04).powi(2)).exp();
+            [ppm, y]
+        })
+        .collect();
+
+    let session = WorkbenchSessionState::default();
+    let stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    octet.scene.spectra_1d.push(SceneSpectrum1D {
+        origin: [0.0, 0.0],
+        width_mol: 12.0,
+        height_mol: 4.0,
+        nucleus: "1H".to_string(),
+        spectrometer_mhz: 500.0,
+        ppm_min: 0.0,
+        ppm_max: 10.0,
+        linewidth_hz: 1.2,
+        show_integrals: true,
+        show_peak_labels: true,
+        title: Some("Pasted 1H".to_string()),
+        signals: Vec::new(),
+        custom_trace: curve.clone(),
+    });
+
+    let opts = WorkbenchCaptureOptions {
+        project_id: "d1-scene-spec",
+        title: "D1 Scene Spec",
+        description: "D1 externalized scene spectrum",
+        authors: Vec::new(),
+        tags: Vec::new(),
+        kind: ProjectKind::Project,
+        storage_mode: StorageMode::Embedded,
+        bit_groom_bits: None,
+        created_utc: "2026-12-21T00:00:00Z",
+        updated_utc: "2026-12-21T00:00:00Z",
+        sanitize: None,
+        private_notes: None,
+    };
+    let proj =
+        capture_project_from_workbench(&session, &stack, &octet, &opts).expect("capture project");
+    let bytes = save_project_bytes(&proj).expect("save project");
+
+    // Verify molecule.json contains `"custom_trace":[]` (externalized to binary asset).
+    let archive = ZipArchive::open(&bytes).expect("open zip");
+    let mol_bytes = archive
+        .read_entry("molecule.json")
+        .expect("read molecule.json");
+    let mol_str = String::from_utf8(mol_bytes).expect("utf8 molecule.json");
+    assert!(
+        mol_str.contains("\"custom_trace\":[]"),
+        "expected externalized custom_trace in molecule.json"
+    );
+
+    let loaded = load_project_bytes(&bytes).expect("load project");
+    let mut session2 = WorkbenchSessionState::default();
+    let mut stack2 = Stack1dState::default();
+    let mut octet2 = OctetDrawPanel::new();
+    apply_project_to_workbench(&loaded, &mut session2, &mut stack2, &mut octet2)
+        .expect("apply project");
+
+    assert_eq!(octet2.scene.spectra_1d.len(), 1);
+    let restored = &octet2.scene.spectra_1d[0].custom_trace;
+    assert_eq!(restored.len(), curve.len());
+    for (i, (a, b)) in curve.iter().zip(restored.iter()).enumerate() {
+        assert_eq!(a[0].to_bits(), b[0].to_bits(), "x mismatch at {i}");
+        assert_eq!(a[1].to_bits(), b[1].to_bits(), "y mismatch at {i}");
+    }
+}
+
+#[test]
+fn d2_experimental_spectra_mirrored_match_checks_nucleus_and_ppm_bounds() {
+    use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
+    use nmr_core::octet_render::SceneSpectrum1D;
+    use nmr_core::project::{load_project_bytes, save_project_bytes, StorageMode};
+    use nmr_core::spectrum::AxisPpm;
+
+    // Stack1d holds a 1H trace titled "Ibuprofen" over 0..12 ppm.
+    let n = 512usize;
+    let step_h1 = -12.0 / ((n - 1) as f64);
+    let real_h1: Vec<f64> = (0..n)
+        .map(|i| {
+            let p = 12.0 + (i as f64) * step_h1;
+            (-0.5 * ((p - 7.1) / 0.1).powi(2)).exp()
+        })
+        .collect();
+    let spec_h1 = Spectrum1D {
+        name: "Ibuprofen".to_string(),
+        experiment: Experiment1DKind::Proton1D,
+        axis: AxisPpm {
+            label: "1H".to_string(),
+            size: n,
+            first_ppm: 12.0,
+            step_ppm: step_h1,
+            obs_mhz: 500.0,
+        },
+        real: real_h1,
+        imag: None,
+        solvent: Some("CDCl3".to_string()),
+        temperature_k: None,
+        phase_applied: (0.0, 0.0, 0.5),
+        applied_reference_shift_ppm: None,
+        processing_warnings: Vec::new(),
+    };
+    let mut stack = Stack1dState::default();
+    stack.load_user_spectra(vec![spec_h1]);
+    stack.traces[0].label = "Ibuprofen".to_string();
+
+    // Editor experimental_spectra holds a 13C curve with the SAME title "Ibuprofen" and apex at 129.0 ppm.
+    let curve_13c: Vec<[f64; 2]> = (0..512)
+        .map(|i| {
+            let ppm = 220.0 - (i as f64) * (220.0 / 511.0);
+            let y = (-0.5 * ((ppm - 129.0) / 0.6).powi(2)).exp();
+            [ppm, y]
+        })
+        .collect();
+    let mut octet = OctetDrawPanel::new();
+    octet.experimental_spectra.push(SceneSpectrum1D {
+        origin: [0.0, 0.0],
+        width_mol: 12.0,
+        height_mol: 4.0,
+        nucleus: "13C".to_string(),
+        spectrometer_mhz: 125.7,
+        ppm_min: 0.0,
+        ppm_max: 220.0,
+        linewidth_hz: 1.5,
+        show_integrals: false,
+        show_peak_labels: true,
+        title: Some("Ibuprofen".to_string()),
+        signals: Vec::new(),
+        custom_trace: curve_13c.clone(),
+    });
+
+    let session = WorkbenchSessionState::default();
+    let opts = WorkbenchCaptureOptions {
+        project_id: "d2-same-title",
+        title: "D2 Same Title",
+        description: "D2 nucleus and ppm bounds matching",
+        authors: Vec::new(),
+        tags: Vec::new(),
+        kind: ProjectKind::Project,
+        storage_mode: StorageMode::Embedded,
+        bit_groom_bits: None,
+        created_utc: "2026-12-21T00:00:00Z",
+        updated_utc: "2026-12-21T00:00:00Z",
+        sanitize: None,
+        private_notes: None,
+    };
+    let proj = capture_project_from_workbench(&session, &stack, &octet, &opts).expect("capture");
+    let bytes = save_project_bytes(&proj).expect("save");
+    let loaded = load_project_bytes(&bytes).expect("load");
+
+    let mut session2 = WorkbenchSessionState::default();
+    let mut stack2 = Stack1dState::default();
+    let mut octet2 = OctetDrawPanel::new();
+    apply_project_to_workbench(&loaded, &mut session2, &mut stack2, &mut octet2).expect("apply");
+
+    assert_eq!(octet2.experimental_spectra.len(), 1);
+    let restored_exp = &octet2.experimental_spectra[0];
+    assert_eq!(restored_exp.nucleus, "13C");
+    let apex = restored_exp
+        .custom_trace
+        .iter()
+        .max_by(|a, b| a[1].total_cmp(&b[1]))
+        .expect("apex point");
+    assert!(
+        (apex[0] - 129.0).abs() < 0.5,
+        "expected 13C apex near 129.0 ppm, got {}",
+        apex[0]
+    );
+    let identical = restored_exp.custom_trace.len() == curve_13c.len()
+        && restored_exp
+            .custom_trace
+            .iter()
+            .zip(curve_13c.iter())
+            .all(|(a, b)| a[0].to_bits() == b[0].to_bits() && a[1].to_bits() == b[1].to_bits());
+    assert!(
+        identical,
+        "expected bit-exact 13C experimental curve round-trip"
     );
 }

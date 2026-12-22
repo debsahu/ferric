@@ -643,9 +643,13 @@ wasm-bindgen \
 render_demo_shell_html > "$OUT_DIR/index.html"
 cp "$REPO_ROOT/docs/assets/brand/favicon.svg" "$OUT_DIR/favicon.svg"
 cp "$REPO_ROOT/docs/assets/brand/favicon-32.png" "$OUT_DIR/favicon-32.png"
+mkdir -p "$OUT_DIR/LICENSES"
+cp "$REPO_ROOT/LICENSE" "$OUT_DIR/LICENSE"
+cp "$REPO_ROOT/THIRD_PARTY.md" "$OUT_DIR/THIRD_PARTY.md"
+cp "$REPO_ROOT/LICENSES/Apache-2.0.txt" "$OUT_DIR/LICENSES/Apache-2.0.txt"
 touch "$OUT_DIR/.nojekyll"
 
-for expected in "index.html" "ferric_gui.js" "ferric_gui_bg.wasm"; do
+for expected in "index.html" "ferric_gui.js" "ferric_gui_bg.wasm" "LICENSE" "THIRD_PARTY.md" "LICENSES/Apache-2.0.txt"; do
   if [[ ! -s "$OUT_DIR/$expected" ]]; then
     echo "error: missing or empty output artifact $expected" >&2
     exit 1

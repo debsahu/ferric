@@ -40,6 +40,8 @@ pub const MAX_SESSION_CONFIRMED_LINKS: usize = 200_000;
 pub const MAX_SESSION_CONTOUR_LAYERS: usize = 256;
 pub const MAX_SESSION_PROCESSING_RECIPES: usize = 1_024;
 pub const MAX_SESSION_REFERENCE_OFFSETS: usize = 64;
+pub const MAX_SESSION_LOAD_WARNINGS: usize = 1_024;
+pub const MAX_SESSION_LOAD_WARNINGS_BYTES: usize = 256 * 1024;
 
 // ============================================================================
 // Serde shim for `Peak` (kept local so `crates/nmr-core/src/peaks.rs` stays untouched)
@@ -506,6 +508,21 @@ impl WorkbenchSessionState {
         if ref_offsets_len > MAX_SESSION_REFERENCE_OFFSETS {
             return Err(format!(
                 "reference_offsets length ({ref_offsets_len}) exceeds maximum ({MAX_SESSION_REFERENCE_OFFSETS})"
+            ));
+        }
+        if self.load_warnings.len() > MAX_SESSION_LOAD_WARNINGS {
+            return Err(format!(
+                "load_warnings length ({}) exceeds maximum ({MAX_SESSION_LOAD_WARNINGS})",
+                self.load_warnings.len()
+            ));
+        }
+        let load_warnings_bytes = self
+            .load_warnings
+            .iter()
+            .fold(0usize, |acc, w| acc.saturating_add(w.len()));
+        if load_warnings_bytes > MAX_SESSION_LOAD_WARNINGS_BYTES {
+            return Err(format!(
+                "load_warnings total byte length ({load_warnings_bytes}) exceeds maximum ({MAX_SESSION_LOAD_WARNINGS_BYTES})"
             ));
         }
 

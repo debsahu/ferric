@@ -20802,7 +20802,7 @@ impl NmrWorkbenchApp {
                         ui.monospace(format!("GPU Adapter: {gpu_lbl}"));
                     }
                     ui.label(
-                        "Clean-room open-source WebGPU protein NMR resonance assignment, raw FID/NUS DSP, and 2D Chemical Structure Studio (MIT / Apache-2.0).",
+                        "Open-source WebGPU protein NMR resonance assignment and raw FID/NUS DSP (clean-room, MIT), with an integrated 2D Chemical Structure Studio adapted from Octet-Draw (Copyright (c) 2026 Sam Ellis, Apache-2.0; see THIRD_PARTY.md and LICENSES/Apache-2.0.txt).",
                     );
                 });
             self.show_about_modal = open;

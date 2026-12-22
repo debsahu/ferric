@@ -2211,3 +2211,171 @@ fn test_b1_60k_peak_session_roundtrip_and_save_limits() {
             if name == "session.json" && limit == DEFAULT_MAX_SESSION_JSON_BYTES as u64
     ));
 }
+
+#[test]
+fn test_c1_compressible_traces_roundtrip_bit_exact() {
+    let assert_trace_roundtrip = |id: &str, vals: Vec<f64>| {
+        let mut proj = FerricProject::new(id, id, WorkbenchSessionState::default());
+        proj.storage_mode = StorageMode::Embedded;
+        let asset = SpectrumAsset {
+            id: id.to_string(),
+            title: id.to_string(),
+            experiment: "1D_1H".to_string(),
+            dims: vec![vals.len()],
+            sha256: String::new(),
+            storage: AssetStorage::Embedded {
+                archive_path: String::new(),
+                codec: ArrayCodec::ShuffleDeltaDeflateF64,
+                dims: vec![vals.len()],
+                byte_len: (vals.len() * 8) as u64,
+            },
+            storage_override: None,
+            codec_override: Some(ArrayCodec::ShuffleDeltaDeflateF64),
+            notes: None,
+            inline_data: Some(ArrayData::F64(vals.clone())),
+        };
+        proj.spectra.push(asset);
+        proj.sync_manifest();
+
+        let bytes = save_project_bytes(&proj).unwrap_or_else(|e| panic!("{id}: save failed: {e}"));
+        let loaded =
+            load_project_bytes(&bytes).unwrap_or_else(|e| panic!("{id}: load failed: {e}"));
+        let loaded_spec = loaded.spectra.first().expect("loaded spectrum");
+        let Some(ArrayData::F64(ref round)) = loaded_spec.inline_data else {
+            panic!("{id}: expected F64 inline_data");
+        };
+        assert_eq!(round.len(), vals.len(), "{id}: length mismatch");
+        for (i, (&a, &b)) in vals.iter().zip(round.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{id}: bit mismatch at index {i}: {a} vs {b}"
+            );
+        }
+    };
+
+    // 1. All-zero 65,536-pt trace.
+    assert_trace_roundtrip("zero_64k", vec![0.0; 65_536]);
+
+    // 2. One-peak zero-filled 262,144-pt trace.
+    let mut one_peak = vec![0.0; 262_144];
+    one_peak[131_072] = 1234.5678;
+    assert_trace_roundtrip("one_peak_256k", one_peak);
+
+    // 3. Constant 1,048,576-pt trace.
+    assert_trace_roundtrip("const_1m", vec![42.125; 1_048_576]);
+
+    // 4. Noise-free 3-Gaussian 65,536-pt trace.
+    let mut gauss = vec![0.0; 65_536];
+    for (i, slot) in gauss.iter_mut().enumerate() {
+        let x = i as f64;
+        let g = |mu: f64, sig: f64, amp: f64| amp * (-0.5 * ((x - mu) / sig).powi(2)).exp();
+        *slot = g(12_000.0, 24.0, 1.0) + g(32_768.0, 36.0, 0.75) + g(51_000.0, 18.0, 0.5);
+    }
+    assert_trace_roundtrip("gauss3_64k", gauss);
+}
+
+#[test]
+fn test_c1_load_warnings_cap_rejected() {
+    use nmr_core::session::{MAX_SESSION_LOAD_WARNINGS, MAX_SESSION_LOAD_WARNINGS_BYTES};
+
+    // 1. Count cap: 1,025 entries rejected by validate_invariants, save, and load.
+    let warn_session = WorkbenchSessionState {
+        load_warnings: (0..=MAX_SESSION_LOAD_WARNINGS)
+            .map(|i| format!("w{i}"))
+            .collect(),
+        ..WorkbenchSessionState::default()
+    };
+    assert!(warn_session.validate_invariants().is_err());
+
+    let proj = FerricProject::new("warn-cap", "WarnCap", warn_session.clone());
+    assert!(matches!(
+        save_project_bytes(&proj),
+        Err(ProjectError::InvalidSession(ref msg)) if msg.contains("load_warnings")
+    ));
+
+    let clean_proj = FerricProject::new("warn-zip", "WarnZip", WorkbenchSessionState::default());
+    let manifest_bytes = serde_json::to_vec(&clean_proj.manifest).unwrap();
+    let hostile_session_bytes = serde_json::to_vec(&warn_session).unwrap();
+    let hostile_zip = build_raw_zip(&[
+        ("mimetype", 0, FERRIC_PROJECT_MIME.as_bytes(), None, None),
+        ("manifest.json", 8, &manifest_bytes, None, None),
+        ("session.json", 8, &hostile_session_bytes, None, None),
+    ]);
+    assert!(matches!(
+        load_project_bytes(&hostile_zip),
+        Err(ProjectError::InvalidSession(ref msg)) if msg.contains("load_warnings")
+    ));
+
+    // 2. Total byte cap: fewer than 1,024 entries totaling > 256 KiB rejected cleanly.
+    let big_entry = "x".repeat(4_096);
+    let count = (MAX_SESSION_LOAD_WARNINGS_BYTES / big_entry.len()) + 1;
+    let big_warn_session = WorkbenchSessionState {
+        load_warnings: vec![big_entry; count],
+        ..WorkbenchSessionState::default()
+    };
+    assert!(big_warn_session.load_warnings.len() <= MAX_SESSION_LOAD_WARNINGS);
+    assert!(big_warn_session.validate_invariants().is_err());
+}
+
+#[test]
+fn test_d3_r6_secret_key_scrubbing_and_safe_keys() {
+    let mut proj = FerricProject::new("d3-r6", "D3 R6", WorkbenchSessionState::default());
+    proj.small_molecule = Some(json!({
+        // Must all be scrubbed:
+        "PASSWORD": "LEAK_D3_01",
+        "password2": "LEAK_D3_02",
+        "apiKey2": "LEAK_D3_03",
+        "ssh_keys": "LEAK_D3_04",
+        "secret_access_key": "LEAK_D3_05",
+        "bearerToken": "LEAK_D3_06",
+        "authkey": "LEAK_D3_07",
+        "masterkey": "LEAK_D3_08",
+        "signing_key": "LEAK_D3_09",
+        "idToken": "LEAK_D3_10",
+        "x-api-key": "LEAK_D3_11",
+        "session_ids": "LEAK_D3_12",
+        "passkey": "LEAK_D3_13",
+        "encryption_keys": "LEAK_D3_14",
+        // Must all be kept:
+        "high_pass_hz": 120.0,
+        "low_pass_filter": "butterworth",
+        "n_passes": 4,
+        "bandpass_hz": [50, 500],
+        "author_note": "measured at 298 K",
+        "tokenizer": "default",
+        "compass": "north",
+        "keyword": "ibuprofen",
+        "peak_key": "p1",
+        "integral_key": "i1",
+        "bypass": false,
+        "turnkey": true,
+        "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1",
+    }));
+    proj.sync_manifest();
+
+    let clean = proj.sanitize_for_sharing(SanitizeOptions::default());
+    let raw = serde_json::to_string(&clean).unwrap();
+    for idx in 1..=14 {
+        let sentinel = format!("LEAK_D3_{idx:02}");
+        assert!(
+            !raw.contains(&sentinel),
+            "D3 secret sentinel {sentinel} leaked in sanitized JSON: {raw}"
+        );
+    }
+
+    let mol = clean.small_molecule.expect("small_molecule preserved");
+    assert_eq!(mol["high_pass_hz"], 120.0);
+    assert_eq!(mol["low_pass_filter"], "butterworth");
+    assert_eq!(mol["n_passes"], 4);
+    assert_eq!(mol["bandpass_hz"], json!([50, 500]));
+    assert_eq!(mol["author_note"], "measured at 298 K");
+    assert_eq!(mol["tokenizer"], "default");
+    assert_eq!(mol["compass"], "north");
+    assert_eq!(mol["keyword"], "ibuprofen");
+    assert_eq!(mol["peak_key"], "p1");
+    assert_eq!(mol["integral_key"], "i1");
+    assert_eq!(mol["bypass"], false);
+    assert_eq!(mol["turnkey"], true);
+    assert_eq!(mol["smiles"], "CC(C)Cc1ccc(C(C)C(=O)O)cc1");
+}
