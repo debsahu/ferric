@@ -3766,3 +3766,407 @@ fn f1_r7_mismatched_overlay_pred_button_requests_active_nucleus() {
     );
     assert!(harness.state().show_predicted_overlay);
 }
+
+#[test]
+fn g1_r8_predict_button_on_13c_preserves_1h_signals_qm_fits_and_dossier() {
+    use egui_kittest::kittest::Queryable;
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{apply_project_to_workbench, hydrate_builtin_starting_point};
+
+    let proj = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+        .expect("hydrate ethyl starter");
+    let mut session = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
+        .expect("apply ethyl starter");
+
+    let refined = stack.refine_all_signals_with_qm();
+    assert!(refined > 0, "expected 1H Refine All (QM) to refine signals");
+    assert_eq!(stack.fitted_signals.len(), 7);
+    assert!(
+        stack
+            .fitted_signals
+            .iter()
+            .any(|s| (s.center_ppm - 7.98).abs() <= 0.05),
+        "expected 1H signal near 7.98 ppm before switching to 13C"
+    );
+    assert!(stack.fitted_signals.iter().all(|s| s.center_ppm < 20.0));
+
+    let capture_sig_snapshot = |st: &Stack1dState| {
+        st.fitted_signals
+            .iter()
+            .map(|s| {
+                (
+                    s.center_ppm,
+                    s.rms_residual,
+                    s.r_squared,
+                    s.signed_couplings_hz.clone(),
+                    s.qm_refined,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let h1_sigs_before = capture_sig_snapshot(&stack);
+    let h1_rms_before = stack
+        .global_fit_rms_residual
+        .expect("global_fit_rms_residual before 13C");
+
+    struct WbState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 760.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState { stack, octet },
+        );
+    harness.run();
+
+    harness.get_by_label("13C").click();
+    harness.run();
+    assert!(harness.state().stack.active_trace_is_13c());
+
+    // Click "2. Predict" on 13C with unchanged structure: must NOT clobber 1H signals or QM fits.
+    harness.get_by_label("2. Predict").click();
+    harness.run();
+    assert!(harness.state().stack.show_predicted_overlay);
+    assert!(
+        harness
+            .state()
+            .stack
+            .predicted_overlay_matches_active_nucleus(),
+        "2. Predict on 13C must produce a 13C predicted overlay"
+    );
+    if let Some(ov) = harness.state().stack.predicted_overlay_spectrum.as_ref() {
+        assert!(
+            ov.axis.obs_mhz > 90.0 && ov.axis.obs_mhz < 250.0,
+            "13C predicted overlay must use converted proton Larmor MHz (got 13C obs_mhz={})",
+            ov.axis.obs_mhz
+        );
+    }
+
+    // Switch back to 1H and verify all 7 1H signals & QM fits are completely intact.
+    harness.get_by_label("1H").click();
+    harness.run();
+    let st = &harness.state().stack;
+    assert!(!st.active_trace_is_13c());
+    assert_eq!(st.fitted_signals.len(), 7);
+    assert!(
+        st.fitted_signals.iter().all(|s| s.center_ppm < 20.0),
+        "13C signals must never leak into 1H fitted_signals"
+    );
+    assert_eq!(capture_sig_snapshot(st), h1_sigs_before);
+    assert!(
+        (st.global_fit_rms_residual.expect("global rms after") - h1_rms_before).abs() <= 1e-12,
+        "global 1H RMS must remain intact across 13C -> 2. Predict -> 1H"
+    );
+
+    let wb = harness.state_mut();
+    let dossier = wb
+        .stack
+        .export_assignment_dossier_html(&wb.octet, Some("G1 R8 1H Dossier"))
+        .expect("export HTML dossier");
+    assert!(
+        dossier.contains("7.98"),
+        "exported 1H dossier must contain 7.98 ppm signal"
+    );
+    assert!(
+        !dossier.contains("168.88"),
+        "exported 1H dossier must not contain 13C 168.88 ppm signal"
+    );
+}
+
+#[test]
+fn g1_r8_structure_edit_on_13c_rebuilds_1h_signals_on_return() {
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{apply_project_to_workbench, hydrate_builtin_starting_point};
+
+    let proj = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+        .expect("hydrate ethyl starter");
+    let mut session = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
+        .expect("apply ethyl starter");
+
+    let refined = stack.refine_all_signals_with_qm();
+    assert!(refined > 0);
+    let idx_1h = stack
+        .traces
+        .iter()
+        .position(|t| nmr_gui::workbook::trace_1d_nucleus(t) == "1H")
+        .expect("1H trace");
+    let idx_13c = stack
+        .traces
+        .iter()
+        .position(|t| nmr_gui::workbook::trace_1d_nucleus(t) == "13C")
+        .expect("13C trace");
+
+    stack.activate_trace_page(idx_13c);
+    assert!(stack.active_trace_is_13c());
+    let prev_rev = octet.prediction_revision;
+    let sprouted = (0..octet.scene.atoms.len()).any(|ai| {
+        octet.selected_atoms.clear();
+        octet.selected_atoms.insert(ai);
+        octet.sprout_functional_group("OH")
+    });
+    assert!(sprouted, "expected at least one atom to accept +OH sprout");
+    octet.recompute_live_analytics();
+    assert_ne!(octet.prediction_revision, prev_rev);
+
+    // Syncing on 13C after a structure edit must NOT replace 1H signals or mark revision synced.
+    stack.sync_from_octet_workbench(&octet, &[]);
+    assert_ne!(
+        stack.last_synced_octet_revision, octet.prediction_revision,
+        "last_synced_octet_revision must remain unsynced on 13C so returning to 1H rebuilds"
+    );
+    assert!(
+        stack.fitted_signals.iter().all(|s| s.center_ppm < 20.0),
+        "13C sync after structure edit must preserve 1H signals"
+    );
+
+    // Returning to 1H immediately rebuilds 1H fitted_signals from 1H detected_multiplets against edited structure.
+    stack.activate_trace_page(idx_1h);
+    stack.sync_from_octet_workbench(&octet, &[]);
+    assert_eq!(stack.last_synced_octet_revision, octet.prediction_revision);
+    assert!(!stack.fitted_signals.is_empty());
+    assert!(
+        stack.fitted_signals.iter().all(|s| s.center_ppm < 20.0),
+        "returning to 1H after structure edit must rebuild 1H signals (not 13C 168.88 ppm)"
+    );
+    assert!(stack
+        .fitted_signals
+        .iter()
+        .any(|s| (s.center_ppm - 7.98).abs() <= 0.05));
+}
+
+#[test]
+fn g1_r8_13c_only_session_sync_still_populates_signals() {
+    let mut octet = OctetDrawPanel::new();
+    octet.load_ethyl_2_acetoxybenzoate_demo();
+    octet.recompute_live_analytics();
+
+    let n = 512usize;
+    let first_ppm = 220.0_f64;
+    let step_ppm = -220.0 / (n as f64 - 1.0);
+    let real: Vec<f64> = (0..n)
+        .map(|i| {
+            let p = first_ppm + (i as f64) * step_ppm;
+            let p1 = 100.0 * (-0.5 * ((p - 168.88) / 0.25).powi(2)).exp();
+            let p2 = 80.0 * (-0.5 * ((p - 129.50) / 0.25).powi(2)).exp();
+            p1 + p2
+        })
+        .collect();
+    let spec_13c = Spectrum1D::new(
+        "13C Only",
+        Experiment1DKind::Carbon13Decoupled,
+        AxisPpm {
+            label: "13C".to_string(),
+            size: n,
+            first_ppm,
+            step_ppm,
+            obs_mhz: 125.7,
+        },
+        real,
+        None,
+    );
+    let mut stack =
+        Stack1dState::with_traces(vec![Trace1d::from_spectrum1d("c13_only", 0.0, spec_13c)]);
+    assert!(stack.active_trace_is_13c());
+    stack.refresh_active_trace_peaks_and_multiplets();
+    stack.analyze_active_trace_multiplets();
+    stack.sync_from_octet_workbench(&octet, &[]);
+
+    assert!(
+        !stack.fitted_signals.is_empty(),
+        "13C-only session must still populate fitted_signals on sync"
+    );
+    assert_eq!(stack.last_synced_octet_revision, octet.prediction_revision);
+}
+
+#[test]
+fn g2_r8_save_reopen_on_13c_rebuilds_1h_fit_and_residual_on_return() {
+    use nmr_core::project::{load_project_bytes, save_project_bytes};
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{
+        apply_project_to_workbench, capture_project_from_workbench, hydrate_builtin_starting_point,
+        WorkbenchCaptureOptions,
+    };
+
+    let proj = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+        .expect("hydrate ethyl starter");
+    let mut session = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
+        .expect("apply ethyl starter");
+
+    let refined = stack.refine_all_signals_with_qm();
+    assert!(refined > 0);
+    let h1_fitted_len = stack.fitted_trace_ppm.len();
+    let h1_rms = stack
+        .global_fit_rms_residual
+        .expect("pre-save 1H global RMS");
+    let h1_noise_sigma = stack
+        .last_residual_audit
+        .as_ref()
+        .expect("pre-save 1H audit")
+        .noise_sigma;
+    assert!(h1_fitted_len > 0);
+
+    let idx_1h = stack
+        .traces
+        .iter()
+        .position(|t| nmr_gui::workbook::trace_1d_nucleus(t) == "1H")
+        .expect("1H trace");
+    let idx_13c = stack
+        .traces
+        .iter()
+        .position(|t| nmr_gui::workbook::trace_1d_nucleus(t) == "13C")
+        .expect("13C trace");
+
+    stack.activate_trace_page(idx_13c);
+    let captured = capture_project_from_workbench(
+        &session,
+        &stack,
+        &octet,
+        &WorkbenchCaptureOptions::default(),
+    )
+    .expect("capture on 13C");
+    let bytes = save_project_bytes(&captured).expect("save bytes");
+    let reloaded = load_project_bytes(&bytes).expect("load bytes");
+
+    let mut session2 = WorkbenchSessionState::default();
+    let mut stack2 = Stack1dState::default();
+    let mut octet2 = OctetDrawPanel::new();
+    apply_project_to_workbench(&reloaded, &mut session2, &mut stack2, &mut octet2)
+        .expect("reapply project saved on 13C");
+    assert!(stack2.active_trace_is_13c());
+
+    // Switch back to 1H -> global fit & residual curves + audit must rebuild cleanly.
+    stack2.activate_trace_page(idx_1h);
+    assert!(!stack2.active_trace_is_13c());
+    assert_eq!(stack2.fitted_trace_ppm.len(), h1_fitted_len);
+    assert!(!stack2.fitted_trace_is_13c);
+    assert_eq!(
+        stack2.residual_trace_intensities.len(),
+        stack2.fitted_trace_ppm.len()
+    );
+    let restored_rms = stack2
+        .global_fit_rms_residual
+        .expect("rebuilt 1H global RMS after reopen");
+    assert!(
+        (restored_rms - h1_rms).abs() <= 1e-6,
+        "1H global RMS after save/reopen on 13C must match pre-save ({h1_rms}), got {restored_rms}"
+    );
+    let restored_sigma = stack2
+        .last_residual_audit
+        .as_ref()
+        .expect("rebuilt 1H residual audit")
+        .noise_sigma;
+    assert!((restored_sigma - h1_noise_sigma).abs() <= 1e-6);
+}
+
+#[test]
+fn g3_r8_signals_row_and_lasso_chip_refine_disabled_on_13c() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{apply_project_to_workbench, hydrate_builtin_starting_point};
+    use nmr_gui::stack1d_panel::UiRegionMultipletSummary;
+
+    let proj = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+        .expect("hydrate ethyl starter");
+    let mut session = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
+        .expect("apply ethyl starter");
+
+    assert!(!stack.fitted_signals.is_empty());
+    let first_sig = stack.fitted_signals[0].clone();
+    stack.bottom_drawer_open = true;
+    stack.selected_inspector_tab = InspectorTab1d::Signals;
+    stack.active_region_selection = Some(UiRegionSelection {
+        experiment: ExperimentKind::H1,
+        experiment_label: "1H 1D".to_string(),
+        lo_ppm: first_sig.lo_ppm,
+        hi_ppm: first_sig.hi_ppm,
+        f1_lo_ppm: None,
+        f1_hi_ppm: None,
+        point_count: 64,
+        rms_residual: Some(first_sig.rms_residual),
+        max_abs_residual: Some(first_sig.rms_residual),
+        nearby_peaks: Vec::new(),
+        fitted_multiplets: vec![UiRegionMultipletSummary {
+            label: first_sig.atom_label.clone(),
+            center_ppm: first_sig.center_ppm,
+            multiplicity: first_sig.multiplicity.clone(),
+            couplings_hz: first_sig.signed_couplings_hz.clone(),
+            fwhm_hz: Some(first_sig.fwhm_hz),
+            rms_residual: Some(first_sig.rms_residual),
+            r_squared: Some(first_sig.r_squared),
+            integral: Some(first_sig.integral),
+            fit_model: Some(first_sig.fit_model),
+        }],
+        linked_observation_ids: Vec::new(),
+        linked_resonance_ids: Vec::new(),
+        linked_target_ids: Vec::new(),
+        linked_alternative_set_ids: Vec::new(),
+        summary_markdown: None,
+    });
+
+    struct WbState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 900.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState { stack, octet },
+        );
+    harness.run();
+
+    // Ensure drawer is open on 1H and Refine buttons are enabled.
+    harness.state_mut().stack.bottom_drawer_open = true;
+    harness.run();
+    let h1_refine_nodes: Vec<_> = harness.query_all_by_label("Refine").collect();
+    assert!(
+        h1_refine_nodes.len() >= 2,
+        "expected lasso-chip + per-row Signals Refine buttons on 1H, got {}",
+        h1_refine_nodes.len()
+    );
+    assert!(
+        h1_refine_nodes
+            .iter()
+            .all(|n| !n.accesskit_node().is_disabled()),
+        "all Refine buttons must be enabled on 1H"
+    );
+
+    // Switch to 13C -> every Refine button (lasso chip + per-row Signals) must be disabled.
+    harness.get_by_label("13C").click();
+    harness.run();
+    assert!(harness.state().stack.active_trace_is_13c());
+    let c13_refine_nodes: Vec<_> = harness.query_all_by_label("Refine").collect();
+    assert!(
+        c13_refine_nodes.len() >= 2,
+        "expected lasso-chip + per-row Signals Refine buttons visible (disabled) on 13C, got {}",
+        c13_refine_nodes.len()
+    );
+    for (idx, node) in c13_refine_nodes.iter().enumerate() {
+        assert!(
+            node.accesskit_node().is_disabled(),
+            "Refine button #{idx} must be disabled on 13C"
+        );
+    }
+}

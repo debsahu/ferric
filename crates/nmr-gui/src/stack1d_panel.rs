@@ -5390,6 +5390,17 @@ impl Stack1dState {
             self.refresh_active_trace_peaks_and_multiplets();
             self.save_active_trace_curation_state();
         }
+        // G2: Rebuild 1H fit/residual curves and residual windows when returning to a 1H trace
+        // whose derived overlays were cleared or deferred (e.g. saved & reopened while on 13C).
+        if !self.active_trace_is_non_1h()
+            && !self.fitted_signals.is_empty()
+            && (self.fitted_trace_ppm.is_empty()
+                || self.fitted_trace_is_13c
+                || self.residual_trace_intensities.len() != self.fitted_trace_ppm.len())
+        {
+            self.rebuild_global_fitted_and_residual_traces();
+            self.rebuild_residual_windows();
+        }
     }
 
     /// Switch the active 1D workbook page to `idx`, saving outgoing curation state and restoring `idx`.
@@ -8951,9 +8962,16 @@ impl Stack1dState {
             self.last_synced_octet_assign_sig = None;
         }
 
+        let has_1h_trace = self
+            .traces
+            .iter()
+            .any(|t| crate::workbook::trace_1d_nucleus(t) == "1H");
+        let protect_1h_on_non_1h = self.active_trace_is_non_1h() && has_1h_trace;
+
         if !external_cross_peaks.is_empty() {
             self.cross_peaks_2d = external_cross_peaks.to_vec();
-        } else if self.last_synced_octet_revision != octet.prediction_revision
+        } else if (!protect_1h_on_non_1h
+            && self.last_synced_octet_revision != octet.prediction_revision)
             || self.cross_peaks_2d.is_empty()
         {
             let mut hsqc = Vec::new();
@@ -8985,8 +9003,9 @@ impl Stack1dState {
             self.cross_peaks_2d = hsqc;
         }
 
-        let need_signal_rebuild = self.fitted_signals.is_empty()
-            || self.last_synced_octet_revision != octet.prediction_revision;
+        let need_signal_rebuild = !protect_1h_on_non_1h
+            && (self.fitted_signals.is_empty()
+                || self.last_synced_octet_revision != octet.prediction_revision);
         if need_signal_rebuild {
             let mut one_to_one_pred_map: Vec<Option<usize>> =
                 vec![None; self.detected_multiplets.len()];
@@ -9228,6 +9247,14 @@ impl Stack1dState {
             self.rebuild_global_fitted_and_residual_traces();
             self.rebuild_residual_windows();
             self.last_synced_octet_revision = octet.prediction_revision;
+        } else if !self.active_trace_is_non_1h()
+            && !self.fitted_signals.is_empty()
+            && (self.fitted_trace_ppm.is_empty()
+                || self.fitted_trace_is_13c
+                || self.residual_trace_intensities.len() != self.fitted_trace_ppm.len())
+        {
+            self.rebuild_global_fitted_and_residual_traces();
+            self.rebuild_residual_windows();
         }
         self.structure_h_topology = StructureHTopology::from_scene_and_1h(
             &octet.scene,
@@ -12843,7 +12870,11 @@ fn render_signals_inspector_tab(
                                 zoom_idx = Some(i);
                             }
                             if ui
-                                .button(egui::RichText::new("Refine").size(11.5))
+                                .add_enabled(
+                                    !active_is_non_1h,
+                                    egui::Button::new(egui::RichText::new("Refine").size(11.5)),
+                                )
+                                .on_disabled_hover_text(qm_1h_only_tip)
                                 .clicked()
                             {
                                 refine_idx = Some(i);
@@ -14612,16 +14643,26 @@ pub fn render_small_molecule_3zone_workbench(
                         ui.ctx().request_repaint();
                     }
                     1 => {
-                        octet.recompute_live_analytics();
-                        state.last_synced_octet_revision = 0;
-                        state.sync_from_octet_workbench(octet, &[]);
-                        let mhz = state
-                            .active_measured_obs_mhz()
-                            .unwrap_or_else(|| octet.spectrometer_mhz.max(60.0));
+                        if octet.cached_1h.is_empty() && octet.cached_13c.is_empty() {
+                            octet.recompute_live_analytics();
+                        }
+                        if state.fitted_signals.is_empty()
+                            || state.last_synced_octet_revision != octet.prediction_revision
+                        {
+                            state.sync_from_octet_workbench(octet, &[]);
+                        }
+                        let is_c13 = state.active_trace_is_13c();
+                        let proton_mhz = match (is_c13, state.active_measured_obs_mhz()) {
+                            (true, Some(c_mhz)) if c_mhz > 0.0 => {
+                                c_mhz / nmr_core::octet_assign::C13_TO_H1_LARMOR_RATIO
+                            }
+                            (false, Some(h_mhz)) if h_mhz > 0.0 => h_mhz,
+                            _ => octet.spectrometer_mhz.max(60.0),
+                        };
                         let solv = octet.prediction_solvent_opt().map(str::to_string);
                         if let Ok((spec, lbl)) = octet.predict_1d_from_current_scene_with_solvent(
-                            false,
-                            mhz,
+                            is_c13,
+                            proton_mhz,
                             solv.as_deref(),
                         ) {
                             state.set_predicted_overlay(spec, lbl);
@@ -14958,7 +14999,16 @@ pub fn render_small_molecule_3zone_workbench(
                         if let Some(first_sig_ppm) =
                             sel.fitted_multiplets.first().map(|m| m.center_ppm)
                         {
-                            if ui.small_button("Refine").clicked() {
+                            if ui
+                                .add_enabled(
+                                    !state.active_trace_is_non_1h(),
+                                    egui::Button::new("Refine").small(),
+                                )
+                                .on_disabled_hover_text(
+                                    "QM multiplet refinement is available for 1H spectra only; switch to 1H.",
+                                )
+                                .clicked()
+                            {
                                 if let Some(s_i) = state
                                     .fitted_signals
                                     .iter()
