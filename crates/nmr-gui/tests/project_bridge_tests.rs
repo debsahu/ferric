@@ -1133,14 +1133,17 @@ fn b3_user_facing_strings_free_of_octet_and_clipware() {
         .and_then(Path::parent)
         .expect("workspace root");
 
-    // Internal IDs, egui salts, JSON serialization keys, IPC tags, and MIME test fixtures
-    // (scheduled for full internal identifier rename in Phase 32).
+    // Internal IDs, egui salts, JSON serialization keys, IPC tags, CLI slugs/filenames,
+    // and MIME test fixtures (scheduled for full internal identifier rename in Phase 32).
     let allowed_literals = [
         "octet",
         "OCTET_1D",
         "octet_live_1h",
         "octet_atoms_0based",
         "active_octet_smiles_hint",
+        "octet_ibuprofen",
+        "06_nmr1d_multiplet_qnmr_octet",
+        "08_octet_structure_link.svg",
         "SmallMolSnapshot missing 'octet' object",
         "SmallMolSnapshot.octet missing 'scene'",
         "data:application/octet-stream;base64,AA==",
@@ -1148,32 +1151,62 @@ fn b3_user_facing_strings_free_of_octet_and_clipware() {
 
     let mut rs_files = Vec::new();
     walk_ext(&repo_root.join("crates/nmr-gui/src"), "rs", &mut rs_files);
+    walk_ext(&repo_root.join("crates/nmr-cli/src"), "rs", &mut rs_files);
     rs_files.push(repo_root.join("crates/nmr-core/src/multiplet.rs"));
-    // Note: `crates/nmr-cli/src/` is cleaned by `p31-r5-core` and should be added to `rs_files`
-    // once both branches merge in `p31-r5-final`.
 
     let mut violations = Vec::new();
     for path in rs_files {
         let text = std::fs::read_to_string(&path).expect("read rs file");
         let mut in_test_mod = false;
+        let mut in_multiline_str = false;
         for (idx, line) in text.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed == "#[cfg(test)]" {
                 in_test_mod = true;
             }
-            if in_test_mod || trimmed.starts_with("//") {
+            if in_test_mod {
                 continue;
             }
-            for lit in extract_quoted_literals(line) {
-                let low = lit.to_ascii_lowercase();
+            if !in_multiline_str && trimmed.starts_with("//") {
+                continue;
+            }
+
+            let is_egui_id = trimmed.contains("id_salt(")
+                || trimmed.contains("from_id_salt(")
+                || trimmed.contains("egui::Grid::new(")
+                || trimmed.contains("egui::Panel::")
+                || trimmed.contains("egui::Id::unique(");
+
+            // Handle both single-line quoted literals and backslash-continued multi-line strings.
+            let mut lits = extract_quoted_literals(line);
+            let quote_count = line
+                .as_bytes()
+                .windows(2)
+                .filter(|w| w[0] != b'\\' && w[1] == b'"')
+                .count()
+                + usize::from(line.starts_with('"'));
+            let ends_cont = line.ends_with('\\');
+            if in_multiline_str {
+                lits.push(trimmed);
+                if quote_count % 2 == 1 && !ends_cont {
+                    in_multiline_str = false;
+                }
+            } else if quote_count % 2 == 1 && ends_cont {
+                if let Some(pos) = line.find('"') {
+                    lits.push(&line[pos + 1..]);
+                }
+                in_multiline_str = true;
+            }
+
+            for lit in lits {
+                let sanitized = lit
+                    .replace("06_nmr1d_multiplet_qnmr_octet", "")
+                    .replace("08_octet_structure_link.svg", "")
+                    .replace("exchange|octet", "exchange");
+                let low = sanitized.to_ascii_lowercase();
                 if !(low.contains("octet") || low.contains("clipware")) {
                     continue;
                 }
-                let is_egui_id = trimmed.contains("id_salt(")
-                    || trimmed.contains("from_id_salt(")
-                    || trimmed.contains("egui::Grid::new(")
-                    || trimmed.contains("egui::Panel::")
-                    || trimmed.contains("egui::Id::unique(");
                 if is_egui_id || allowed_literals.contains(&lit) {
                     continue;
                 }
@@ -1182,6 +1215,27 @@ fn b3_user_facing_strings_free_of_octet_and_clipware() {
                     path.strip_prefix(repo_root).unwrap_or(&path).display(),
                     idx + 1,
                     lit
+                ));
+            }
+        }
+    }
+
+    // Also scan Cargo.toml and .github/ISSUE_TEMPLATE/ for forbidden brand/product names.
+    let mut meta_files = vec![repo_root.join("Cargo.toml")];
+    let tpl_dir = repo_root.join(".github/ISSUE_TEMPLATE");
+    for ext in ["yml", "yaml", "md"] {
+        walk_ext(&tpl_dir, ext, &mut meta_files);
+    }
+    for path in meta_files {
+        let text = std::fs::read_to_string(&path).expect("read meta/template file");
+        for (idx, line) in text.lines().enumerate() {
+            let low = line.to_ascii_lowercase();
+            if low.contains("octet") || low.contains("clipware") {
+                violations.push(format!(
+                    "{}:{}: {}",
+                    path.strip_prefix(repo_root).unwrap_or(&path).display(),
+                    idx + 1,
+                    line.trim()
                 ));
             }
         }
