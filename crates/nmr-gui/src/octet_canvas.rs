@@ -1727,6 +1727,11 @@ impl OctetDrawPanel {
         self.pending_live_predict
     }
 
+    /// True when the structure or prediction solvent has been modified since the last analytics recompute.
+    pub fn is_prediction_stale(&self) -> bool {
+        self.pending_live_predict || self.scene_dirty
+    }
+
     /// Update prediction solvent and schedule debounced live prediction using monotonic `now_s`.
     pub fn set_prediction_solvent_debounced(&mut self, solvent: impl AsRef<str>, now_s: f64) {
         let next = normalize_prediction_solvent_string(solvent.as_ref());

@@ -14643,7 +14643,9 @@ pub fn render_small_molecule_3zone_workbench(
                         ui.ctx().request_repaint();
                     }
                     1 => {
-                        if octet.cached_1h.is_empty() && octet.cached_13c.is_empty() {
+                        if octet.is_prediction_stale()
+                            || (octet.cached_1h.is_empty() && octet.cached_13c.is_empty())
+                        {
                             octet.recompute_live_analytics();
                         }
                         if state.fitted_signals.is_empty()

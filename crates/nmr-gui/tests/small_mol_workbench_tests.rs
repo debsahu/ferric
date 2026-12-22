@@ -4170,3 +4170,78 @@ fn g3_r8_signals_row_and_lasso_chip_refine_disabled_on_13c() {
         );
     }
 }
+
+#[test]
+fn g1_r8_predict_button_recomputes_immediately_when_debounce_pending() {
+    use egui_kittest::kittest::Queryable;
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{apply_project_to_workbench, hydrate_builtin_starting_point};
+
+    let proj = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+        .expect("hydrate ethyl starter");
+    let mut session = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
+        .expect("apply ethyl starter");
+    octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
+    octet.recompute_live_analytics();
+
+    assert!(!octet.cached_1h.is_empty());
+    assert!(!octet.cached_13c.is_empty());
+    let prev_rev = octet.prediction_revision;
+    let prev_1h = octet.cached_1h.clone();
+
+    struct WbState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 760.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState { stack, octet },
+        );
+    harness.run();
+
+    // Perform a debounced edit without clearing cached_1h/cached_13c or ticking debounce.
+    {
+        let oct = &mut harness.state_mut().octet;
+        let idx = oct
+            .scene
+            .atoms
+            .iter()
+            .position(|a| a.label == "C")
+            .expect("carbon atom");
+        oct.scene.atoms[idx].label = "N".to_string();
+        oct.scene.atoms[idx].text = None;
+        oct.scene.atoms[idx].show_carbon = false;
+        oct.mark_structure_or_solvent_edited(1.0);
+        assert!(oct.is_prediction_debounce_pending());
+        assert!(oct.is_prediction_stale());
+        assert!(
+            !oct.cached_1h.is_empty(),
+            "mark_structure_or_solvent_edited keeps pre-edit cache until recompute"
+        );
+    }
+
+    // Clicking "2. Predict" within the debounce window must recompute immediately.
+    harness.get_by_label("2. Predict").click();
+    harness.run();
+
+    let oct = &harness.state().octet;
+    assert!(!oct.is_prediction_debounce_pending());
+    assert!(!oct.is_prediction_stale());
+    assert!(
+        oct.prediction_revision > prev_rev,
+        "2. Predict must bump prediction_revision when debounce/dirty is pending"
+    );
+    assert_ne!(
+        oct.cached_1h, prev_1h,
+        "2. Predict must recompute fresh predictions instead of serving stale pre-edit cache"
+    );
+}
