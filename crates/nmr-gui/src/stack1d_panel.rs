@@ -4313,6 +4313,15 @@ impl Stack1dState {
         crate::workbook::trace_1d_nucleus(tr) == "13C"
     }
 
+    /// True when an active reference trace is loaded and its nucleus is not `1H`
+    /// (e.g. `13C`, `15N`, `19F`, `31P`).
+    pub fn active_trace_is_non_1h(&self) -> bool {
+        let Some(tr) = self.traces.get(self.safe_ref_trace_idx()) else {
+            return false;
+        };
+        crate::workbook::trace_1d_nucleus(tr) != "1H"
+    }
+
     /// True when `predicted_overlay_spectrum` is present and matches the active trace nucleus (`1H` vs `13C`).
     pub fn predicted_overlay_matches_active_nucleus(&self) -> bool {
         let Some(ref pred_spec) = self.predicted_overlay_spectrum else {
@@ -6603,6 +6612,12 @@ impl Stack1dState {
     /// when a structure is active, or explicit first-order Pascal multiplet fitting when no
     /// structure is active (`B5`). Automatically updates fitted/residual overlays and dossier state.
     pub fn refine_signal_with_qm(&mut self, sig_idx: usize) -> Result<QmFitResult, String> {
+        if self.active_trace_is_non_1h() {
+            return Err(
+                "QM multiplet refinement is only available for 1H spectra; switch to a 1H trace first."
+                    .to_string(),
+            );
+        }
         let Some(sig) = self.fitted_signals.get(sig_idx).cloned() else {
             return Err(format!("Signal index {sig_idx} out of bounds"));
         };
@@ -7170,6 +7185,12 @@ impl Stack1dState {
     /// Refine every signal in `fitted_signals`, then resolve any reciprocal J-coupling
     /// partner assignments where `|J(A,B)| - |J(B,A)| > 0.05` Hz (`B8`).
     pub fn refine_all_signals_with_qm(&mut self) -> usize {
+        if self.active_trace_is_non_1h() {
+            self.status_message =
+                "QM multiplet refinement is only available for 1H spectra; switch to a 1H trace first."
+                    .to_string();
+            return 0;
+        }
         let mut ok_count = 0usize;
         for i in 0..self.fitted_signals.len() {
             if self.refine_signal_with_qm(i).is_ok() {
@@ -7247,6 +7268,12 @@ impl Stack1dState {
     /// residual audit, and surfaces cluster count & overall masked `R^2` in status/toast.
     /// Returns the number of `fitted_signals` updated.
     pub fn refine_whole_molecule_with_qm(&mut self) -> Result<usize, String> {
+        if self.active_trace_is_non_1h() {
+            return Err(
+                "Whole-molecule QM refinement is only available for 1H spectra; switch to a 1H trace first."
+                    .to_string(),
+            );
+        }
         let ref_idx = self.safe_ref_trace_idx();
         let Some(tr) = self.traces.get(ref_idx) else {
             return Err("No active 1D trace loaded for whole-molecule QM fit".to_string());
@@ -8463,6 +8490,9 @@ impl Stack1dState {
     /// Reconstruct the canvas-wide `fitted_trace_*` and aligned `residual_trace_*` (`fitted - observed`)
     /// arrays over the active trace from all `fitted_signals` (`F11` full-axis evaluation + unified audit).
     pub fn rebuild_global_fitted_and_residual_traces(&mut self) {
+        if self.active_trace_is_non_1h() {
+            return;
+        }
         let ref_idx = self.safe_ref_trace_idx();
         let Some(tr) = self.traces.get(ref_idx) else {
             return;
@@ -8694,6 +8724,9 @@ impl Stack1dState {
 
     /// Recompute per-signal residual windows for Zone 3 `Residuals` tab and sparklines.
     pub fn rebuild_residual_windows(&mut self) {
+        if self.active_trace_is_non_1h() {
+            return;
+        }
         let mut windows = Vec::with_capacity(self.fitted_signals.len());
         for sig in &self.fitted_signals {
             let mut max_abs = 0.0_f64;
@@ -10469,7 +10502,8 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
 
         // Direct Overlay Predicted 1H / 13C toggle pill
         let has_pred = state.predicted_overlay_spectrum.is_some();
-        let pred_active = has_pred && state.show_predicted_overlay;
+        let pred_matches_active = state.predicted_overlay_matches_active_nucleus();
+        let pred_active = has_pred && pred_matches_active && state.show_predicted_overlay;
         let pred_txt = if pred_active {
             egui::RichText::new("Overlay Pred")
                 .size(12.5)
@@ -10484,14 +10518,16 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
         };
         if ui
             .add(egui::Button::selectable(pred_active, pred_txt))
-            .on_hover_text(if has_pred {
+            .on_hover_text(if has_pred && pred_matches_active {
                 "Toggle amber/mirror overlay of predicted 1H / 13C spectrum on the same ppm scale"
+            } else if has_pred {
+                "Attached predicted overlay belongs to a different nucleus; click to predict for the active trace"
             } else {
                 "No predicted spectrum attached yet; use Predict 1H/13C to generate an amber/mirror overlay"
             })
             .clicked()
         {
-            if has_pred {
+            if has_pred && pred_matches_active {
                 state.show_predicted_overlay = !state.show_predicted_overlay;
                 state.status_message = if state.show_predicted_overlay {
                     format!("Showing predicted overlay '{}'.", state.predicted_overlay_label)
@@ -10504,7 +10540,8 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
                 } else {
                     state.active_octet_smiles_hint.clone().unwrap_or_default()
                 };
-                state.request_predict_1d(target, false);
+                state.request_predict_1d(target, state.active_trace_is_13c());
+                state.show_predicted_overlay = true;
             }
         }
 
@@ -12608,6 +12645,8 @@ fn render_signals_inspector_tab(
     mut octet_opt: Option<&mut OctetDrawPanel>,
 ) {
     let paper_white = resolve_paper_white(state, ui.ctx());
+    let active_is_13c = state.active_trace_is_13c();
+    let qm_1h_only_tip = "QM multiplet refinement is available for 1H spectra only; switch to 1H.";
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("Fitted Signals:").size(12.0).strong());
         let refine_all_lbl = if state.structure_h_topology.is_some() {
@@ -12621,14 +12660,21 @@ fn render_signals_inspector_tab(
             "Run structure-free first-order Pascal multiplet fit over every listed signal"
         };
         if ui
-            .button(egui::RichText::new(refine_all_lbl).size(11.5))
+            .add_enabled(
+                !active_is_13c,
+                egui::Button::new(egui::RichText::new(refine_all_lbl).size(11.5)),
+            )
             .on_hover_text(refine_all_tip)
+            .on_disabled_hover_text(qm_1h_only_tip)
             .clicked()
         {
             let _ = state.refine_all_signals_with_qm();
         }
-        let whole_mol_enabled = state.structure_h_topology.is_some() && !state.traces.is_empty();
-        let whole_mol_tip = if whole_mol_enabled {
+        let whole_mol_enabled =
+            !active_is_13c && state.structure_h_topology.is_some() && !state.traces.is_empty();
+        let whole_mol_tip = if active_is_13c {
+            qm_1h_only_tip
+        } else if whole_mol_enabled {
             "Fit the entire coupled proton spin network (>10 spins via weak-coupling partitioning, symmetry tying, and solvent nuisance handling)"
         } else {
             "Load a 1D trace and sketch a molecular structure to run whole-molecule QM refinement"
@@ -12639,6 +12685,7 @@ fn render_signals_inspector_tab(
                 egui::Button::new(egui::RichText::new("Whole-Mol QM").size(11.5)),
             )
             .on_hover_text(whole_mol_tip)
+            .on_disabled_hover_text(whole_mol_tip)
             .clicked()
         {
             let now_s = ui.input(|i| i.time);
@@ -13801,6 +13848,30 @@ fn draw_small_molecule_zone2_inspector(
             draw_2d_hsqc_mini_panel(ui, state, octet, paper_white, hsqc_h);
             ui.add_space(if avail_h < 640.0 { 2.0 } else { 6.0 });
 
+            let active_is_13c = state.active_trace_is_13c();
+            if active_is_13c {
+                let kind_lbl = if state.active_trace_is_predicted() {
+                    "Predicted 13C"
+                } else {
+                    "13C spectrum"
+                };
+                egui::Frame::group(ui.style())
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_max_width((content_max_w - 22.0).max(160.0));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "{kind_lbl} · {} peaks (switch to 1H for multiplet fitting & diagnostics)",
+                                    state.picked_peaks.len()
+                                ))
+                                .size(11.5)
+                                .weak(),
+                            )
+                            .wrap(),
+                        );
+                    });
+            } else {
             let (rms_opt, meas_h_opt, h_disc_opt, unassigned_cnt) =
                 state.provisional_fit_diagnostics();
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -13827,46 +13898,28 @@ fn draw_small_molecule_zone2_inspector(
                         );
                         ui.end_row();
 
-                        if state.active_trace_is_13c() {
-                            ui.label(egui::RichText::new("Spectrum:").size(11.5));
-                            let kind_lbl = if state.active_trace_is_predicted() {
-                                "Predicted 13C"
-                            } else {
-                                "13C spectrum"
-                            };
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{kind_lbl} · {} peaks",
-                                    state.picked_peaks.len()
-                                ))
+                        ui.label(egui::RichText::new("H Count (Exp/Meas):").size(11.5));
+                        let exp_txt = state
+                            .expected_formula_protons
+                            .map(|h| format!("{h}H"))
+                            .unwrap_or_else(|| "-".to_string());
+                        let meas_txt = meas_h_opt
+                            .map(|h| format!("{h:.2}H"))
+                            .unwrap_or_else(|| "-".to_string());
+                        let diff_txt = h_disc_opt
+                            .map(|d| format!(" ({d:+.2}H)"))
+                            .unwrap_or_default();
+                        let h_col = if h_disc_opt.is_some_and(|d| d.abs() > 0.45) {
+                            egui::Color32::from_rgb(234, 88, 12)
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("{exp_txt} / {meas_txt}{diff_txt}"))
                                 .size(11.5)
                                 .monospace()
-                                .color(ui.visuals().text_color()),
-                            );
-                        } else {
-                            ui.label(egui::RichText::new("H Count (Exp/Meas):").size(11.5));
-                            let exp_txt = state
-                                .expected_formula_protons
-                                .map(|h| format!("{h}H"))
-                                .unwrap_or_else(|| "-".to_string());
-                            let meas_txt = meas_h_opt
-                                .map(|h| format!("{h:.2}H"))
-                                .unwrap_or_else(|| "-".to_string());
-                            let diff_txt = h_disc_opt
-                                .map(|d| format!(" ({d:+.2}H)"))
-                                .unwrap_or_default();
-                            let h_col = if h_disc_opt.is_some_and(|d| d.abs() > 0.45) {
-                                egui::Color32::from_rgb(234, 88, 12)
-                            } else {
-                                ui.visuals().text_color()
-                            };
-                            ui.label(
-                                egui::RichText::new(format!("{exp_txt} / {meas_txt}{diff_txt}"))
-                                    .size(11.5)
-                                    .monospace()
-                                    .color(h_col),
-                            );
-                        }
+                                .color(h_col),
+                        );
                         ui.end_row();
 
                         let solv_cnt = state
@@ -13915,8 +13968,14 @@ fn draw_small_molecule_zone2_inspector(
                                         "Fit explicit structure-free first-order Pascal multiplet in window"
                                     };
                                     if ui
-                                        .button(egui::RichText::new(btn_lbl).size(11.5))
+                                        .add_enabled(
+                                            !active_is_13c,
+                                            egui::Button::new(
+                                                egui::RichText::new(btn_lbl).size(11.5),
+                                            ),
+                                        )
                                         .on_hover_text(btn_tip)
+                                        .on_disabled_hover_text("QM multiplet refinement is available for 1H spectra only; switch to 1H.")
                                         .clicked()
                                     {
                                         let _ = state.refine_signal_with_qm(sig_idx);
@@ -14388,6 +14447,7 @@ fn draw_small_molecule_zone2_inspector(
                         );
                     }
                 });
+            }
         });
 }
 
@@ -17687,7 +17747,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
             entries.push((
                 "Predicted",
                 pred_col,
-                state.show_predicted_overlay,
+                state.show_predicted_overlay && pred_matches_active,
                 true,
                 1.6_f32,
             ));

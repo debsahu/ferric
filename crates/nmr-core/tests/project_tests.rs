@@ -2379,3 +2379,66 @@ fn test_d3_r6_secret_key_scrubbing_and_safe_keys() {
     assert_eq!(mol["turnkey"], true);
     assert_eq!(mol["smiles"], "CC(C)Cc1ccc(C(C)C(=O)O)cc1");
 }
+
+#[test]
+fn test_f2_r7_version_suffix_secret_key_scrubbing_and_safe_keys() {
+    let mut proj = FerricProject::new("f2-r7", "F2 R7", WorkbenchSessionState::default());
+    proj.small_molecule = Some(json!({
+        // Section M keys that must all be scrubbed:
+        "apikeyv2": "LEAK_F2_01",
+        "api_key_v2": "LEAK_F2_02",
+        "tokenv3": "LEAK_F2_03",
+        "secretv1": "LEAK_F2_04",
+        "pass2": "LEAK_F2_05",
+        "pwd1": "LEAK_F2_06",
+        "token3": "LEAK_F2_07",
+        "key1": "LEAK_F2_08",
+        "keys2": "LEAK_F2_09",
+        "mypassword99": "LEAK_F2_10",
+        "auth_key": "LEAK_F2_11",
+        "MasterKey": "LEAK_F2_12",
+        "x_pass_key": "LEAK_F2_13",
+        "multi_pass_token": "LEAK_F2_14",
+        "high_pass_password": "LEAK_F2_15",
+        // Section M safe keys that must all be kept:
+        "low_pass": 10,
+        "highPass": 20,
+        "band_pass_filter": "cheby",
+        "first_pass": true,
+        "allpass": "on",
+        "peak_key_1": "pk1",
+        "hotkey": "ctrl+s",
+        "turn_key": true,
+        "bypass_code": "none",
+        "sha256": "deadbeef",
+        "c13": 129.0,
+        "h1": 7.25,
+        "monkey2": "safe",
+    }));
+    proj.sync_manifest();
+
+    let clean = proj.sanitize_for_sharing(SanitizeOptions::default());
+    let raw = serde_json::to_string(&clean).unwrap();
+    for idx in 1..=15 {
+        let sentinel = format!("LEAK_F2_{idx:02}");
+        assert!(
+            !raw.contains(&sentinel),
+            "F2 secret sentinel {sentinel} leaked in sanitized JSON: {raw}"
+        );
+    }
+
+    let mol = clean.small_molecule.expect("small_molecule preserved");
+    assert_eq!(mol["low_pass"], 10);
+    assert_eq!(mol["highPass"], 20);
+    assert_eq!(mol["band_pass_filter"], "cheby");
+    assert_eq!(mol["first_pass"], true);
+    assert_eq!(mol["allpass"], "on");
+    assert_eq!(mol["peak_key_1"], "pk1");
+    assert_eq!(mol["hotkey"], "ctrl+s");
+    assert_eq!(mol["turn_key"], true);
+    assert_eq!(mol["bypass_code"], "none");
+    assert_eq!(mol["sha256"], "deadbeef");
+    assert_eq!(mol["c13"], 129.0);
+    assert_eq!(mol["h1"], 7.25);
+    assert_eq!(mol["monkey2"], "safe");
+}

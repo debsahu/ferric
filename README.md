@@ -151,6 +151,6 @@ Pure-Rust CPU (`4.73 ms/mol`, `27.89 MB` peak RSS, `4.62 MB` [`4.40 MiB`] embedd
 
 ## Clean-Room Provenance & Licence
 
-FERRIC is a strict clean-room implementation derived exclusively from peer-reviewed literature and public standards (NMR-STAR v3, NEF v1.1, JCAMP-DX), with zero code, parameters, or macros from proprietary, academic-only, GPL, or AGPL NMR packages.
+FERRIC's biomolecular NMR assignment, DSP, QM fitting, and GNN engines are clean-room implementations derived from peer-reviewed literature and public standards (NMR-STAR v3, NEF v1.1, JCAMP-DX), with zero code, parameters, or macros from proprietary, academic-only, GPL, or AGPL NMR packages.
 
 Released under the **MIT Licence**, incorporating temporarily adapted 2D chemical structure & analytical modules under **Apache-2.0** (full clean-room replacement scheduled for `v0.20.3`), **Public Domain** BMRB reference statistics and fixtures (`free access; citation requested`, hosted at UConn Health `© UConn Health`), and **CC0 1.0** wwPDB reference structures and topologies. Full dependency and data attribution is audited in [`THIRD_PARTY.md`](THIRD_PARTY.md) and [`data/benchmark/PROVENANCE.md`](data/benchmark/PROVENANCE.md).

@@ -4747,10 +4747,14 @@ fn finish_rejected_http_response(
         payload.as_bytes(),
     );
     let _ = stream.shutdown(Shutdown::Write);
-    if drain_already_buffered && stream.set_nonblocking(true).is_ok() {
+    if drain_already_buffered {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(25)));
+        let start = std::time::Instant::now();
+        let max_elapsed = std::time::Duration::from_millis(50);
         let mut scratch = [0u8; 4096];
         let mut drained = 0usize;
-        while drained < 64 * 1024 {
+        while drained < 64 * 1024 && start.elapsed() < max_elapsed {
             match (&*stream).read(&mut scratch) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => drained += n,

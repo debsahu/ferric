@@ -1148,6 +1148,7 @@ fn b3_user_facing_strings_free_of_octet_and_clipware() {
         "SmallMolSnapshot.octet missing 'scene'",
         "data:application/octet-stream;base64,AA==",
         "Open-source WebGPU protein NMR resonance assignment and raw FID/NUS DSP (clean-room, MIT), with an integrated 2D Chemical Structure Studio adapted from Octet-Draw (Copyright (c) 2026 Sam Ellis, Apache-2.0; see THIRD_PARTY.md and LICENSES/Apache-2.0.txt).",
+        "FID-to-structure Engine for Relaxation, Resonance assignment, Integration & Chemometrics. Protein NMR assignment, DSP, QM fitting, and GNN engines are clean-room open-source (MIT) from peer-reviewed literature and open data standards (NMR-STAR v3, NEF v1.1, JCAMP-DX). The 2D Chemical Structure Studio is temporarily adapted from Octet-Draw (Copyright (c) 2026 Sam Ellis, Apache-2.0; see THIRD_PARTY.md and LICENSES/Apache-2.0.txt).",
     ];
 
     let mut rs_files = Vec::new();
@@ -1292,6 +1293,39 @@ fn b3_user_facing_strings_free_of_octet_and_clipware() {
                 "crates/nmr-core/src/octet_analyt/jcamp_spec1d.rs:{}: {}",
                 idx + 1,
                 line.trim()
+            ));
+        }
+    }
+
+    // Verify scripts/build_interactive_tours.py has no unexempted user-facing 'octet'/'clipware' strings.
+    let tours_path = repo_root.join("scripts/build_interactive_tours.py");
+    let tours_src = std::fs::read_to_string(&tours_path).expect("read build_interactive_tours.py");
+    let mut in_mock_bundles = false;
+    for (idx, line) in tours_src.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("def _make_mock_bundles(") {
+            in_mock_bundles = true;
+        } else if in_mock_bundles && trimmed.starts_with("def ") {
+            in_mock_bundles = false;
+        }
+        // Exempt only the self-test fixture row inside `_make_mock_bundles`, the data key `octet_ibuprofen`,
+        // and the `.html` filename `06_nmr1d_multiplet_qnmr_octet.html`.
+        if in_mock_bundles
+            && line.contains("\"06_nmr1d_multiplet_qnmr_octet\"")
+            && line.contains("\"1D Multiplets, qNMR & Octet\"")
+            && line.contains("\"(S)-Ibuprofen Hoye ddd, GUM qNMR & Octet\"")
+        {
+            continue;
+        }
+        let sanitized = line
+            .replace("06_nmr1d_multiplet_qnmr_octet.html", "")
+            .replace("octet_ibuprofen", "");
+        let low = sanitized.to_ascii_lowercase();
+        if low.contains("octet") || low.contains("clipware") {
+            violations.push(format!(
+                "scripts/build_interactive_tours.py:{}: {}",
+                idx + 1,
+                trimmed
             ));
         }
     }

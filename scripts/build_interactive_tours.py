@@ -3230,7 +3230,7 @@ TOURS_PLAYER_JS = r"""(function () {
           var h1Links = reqArr("octet_ibuprofen.h1_links", 3);
           var smiles = reqStr("octet_ibuprofen.smiles");
           if (!atoms || !bonds || !h1Links || !smiles) {
-            drawFallbackPlaceholder("Module 06 Ch 4: Octet 2D Structure <-> 1H Peak Linking");
+            drawFallbackPlaceholder("Module 06 Ch 4: 2D Chemical Structure <-> 1H Peak Linking");
             return;
           }
           atomIdx = Math.round(clamp(ctrlVal, 0, atoms.length - 1));
@@ -3238,7 +3238,7 @@ TOURS_PLAYER_JS = r"""(function () {
             ctx,
             padX,
             padY - 12,
-            "SYNTHETIC: Octet (S)-Ibuprofen 2D Structure <-> Predicted 1H Shifts (Atom #" + atomIdx + ")",
+            "SYNTHETIC: (S)-Ibuprofen 2D Structure <-> Predicted 1H Shifts (Atom #" + atomIdx + ")",
             "SMILES: " + smiles + " · Click atom or 1H peak to cross-highlight",
             pal
           );

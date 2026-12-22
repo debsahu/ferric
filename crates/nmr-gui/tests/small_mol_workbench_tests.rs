@@ -3475,3 +3475,294 @@ fn c3_nucleus_matched_predicted_overlay_canvas_and_svg() {
         "SVG export must NOT draw mismatched 1H predicted overlay on 13C trace"
     );
 }
+
+#[test]
+fn e1_r7_13c_guards_qm_refine_preserves_1h_fits_and_survives_save_reopen() {
+    use egui_kittest::kittest::Queryable;
+    use nmr_core::project::{load_project_bytes, save_project_bytes};
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{
+        apply_project_to_workbench, capture_project_from_workbench, hydrate_builtin_starting_point,
+        WorkbenchCaptureOptions,
+    };
+
+    let proj = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+        .expect("hydrate ethyl starter");
+    let mut session = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
+        .expect("apply ethyl starter");
+
+    // 1H -> Refine All (QM)
+    assert!(!stack.active_trace_is_13c());
+    let refined_count = stack.refine_all_signals_with_qm();
+    assert!(
+        refined_count > 0,
+        "1H Refine All (QM) must refine at least one signal"
+    );
+
+    let capture_sig_snapshot = |st: &Stack1dState| {
+        st.fitted_signals
+            .iter()
+            .map(|s| {
+                (
+                    s.rms_residual,
+                    s.r_squared,
+                    s.signed_couplings_hz.clone(),
+                    s.coupling_sign_status.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let h1_sigs_before = capture_sig_snapshot(&stack);
+    let h1_fitted_before = stack.fitted_trace_intensities.clone();
+    let h1_residual_before = stack.residual_trace_intensities.clone();
+    let h1_audit_before = stack.last_residual_audit.clone();
+    let h1_windows_len = stack.residual_windows.len();
+    assert!(!h1_fitted_before.is_empty());
+    assert!(!h1_residual_before.is_empty());
+    assert!(h1_audit_before.is_some());
+
+    struct WbState {
+        session: WorkbenchSessionState,
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 760.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState {
+                session,
+                stack,
+                octet,
+            },
+        );
+    harness.run();
+
+    // Switch to 13C -> verify UI hides 1H Fit Diagnostics & Signal Detail and shows neutral note.
+    harness.get_by_label("13C").click();
+    harness.run();
+    assert!(harness.state().stack.active_trace_is_13c());
+    assert!(
+        harness.query_by_label("Fit Diagnostics").is_none(),
+        "1H Fit Diagnostics card must be hidden on 13C"
+    );
+    assert!(
+        harness.query_by_label("H Count (Exp/Meas):").is_none(),
+        "1H H Count row must be hidden on 13C"
+    );
+    assert!(
+        harness.query_by_label("Signal Detail").is_none(),
+        "1H Signal Detail card must be hidden on 13C"
+    );
+
+    // Programmatic QM refinement guards on 13C must fail closed without mutating 1H state.
+    let st = &mut harness.state_mut().stack;
+    assert_eq!(st.refine_all_signals_with_qm(), 0);
+    assert!(st.refine_signal_with_qm(0).is_err());
+    assert!(st.refine_whole_molecule_with_qm().is_err());
+    st.rebuild_global_fitted_and_residual_traces();
+    st.rebuild_residual_windows();
+    assert_eq!(st.residual_windows.len(), h1_windows_len);
+
+    // Verify 1H state unchanged when switching back to 1H.
+    harness.get_by_label("1H").click();
+    harness.run();
+    assert!(!harness.state().stack.active_trace_is_13c());
+    assert_eq!(capture_sig_snapshot(&harness.state().stack), h1_sigs_before);
+    assert_eq!(
+        harness.state().stack.fitted_trace_intensities,
+        h1_fitted_before
+    );
+    assert_eq!(
+        harness.state().stack.residual_trace_intensities,
+        h1_residual_before
+    );
+    assert_eq!(harness.state().stack.last_residual_audit, h1_audit_before);
+
+    // Save + reopen project and verify 1H fitted signals/traces/audit survive intact.
+    let wb = harness.state();
+    let captured = capture_project_from_workbench(
+        &wb.session,
+        &wb.stack,
+        &wb.octet,
+        &WorkbenchCaptureOptions::default(),
+    )
+    .expect("capture project after 13C roundtrip");
+    let bytes = save_project_bytes(&captured).expect("save project bytes");
+    let reloaded = load_project_bytes(&bytes).expect("load project bytes");
+    let mut session2 = WorkbenchSessionState::default();
+    let mut stack2 = Stack1dState::default();
+    let mut octet2 = OctetDrawPanel::new();
+    apply_project_to_workbench(&reloaded, &mut session2, &mut stack2, &mut octet2)
+        .expect("reapply reloaded project");
+
+    let h1_sigs_after = capture_sig_snapshot(&stack2);
+    assert_eq!(h1_sigs_after.len(), h1_sigs_before.len());
+    for (idx, (a, b)) in h1_sigs_after.iter().zip(h1_sigs_before.iter()).enumerate() {
+        assert!(
+            (a.0 - b.0).abs() <= 1e-12,
+            "sig {idx} rms_residual changed across save/reopen: {} vs {}",
+            a.0,
+            b.0
+        );
+        assert!(
+            (a.1 - b.1).abs() <= 1e-12,
+            "sig {idx} r_squared changed across save/reopen: {} vs {}",
+            a.1,
+            b.1
+        );
+        assert_eq!(a.2.len(), b.2.len(), "sig {idx} couplings len mismatch");
+        for (j, (ja, jb)) in a.2.iter().zip(b.2.iter()).enumerate() {
+            assert!(
+                (ja - jb).abs() <= 1e-12,
+                "sig {idx} coupling {j} changed across save/reopen: {ja} vs {jb}"
+            );
+        }
+        assert_eq!(a.3, b.3, "sig {idx} sign_status changed across save/reopen");
+    }
+    let max_fit = h1_fitted_before
+        .iter()
+        .copied()
+        .map(f64::abs)
+        .fold(1.0_f64, f64::max);
+    let assert_slice_close = |got: &[f64], want: &[f64], label: &str| {
+        assert_eq!(got.len(), want.len(), "{label} length mismatch");
+        let tol = 1e-12 * max_fit;
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!(
+                (g - w).abs() <= tol,
+                "{label}[{i}] changed across save/reopen: {g} vs {w} (tol={tol})"
+            );
+        }
+    };
+    assert_slice_close(
+        &stack2.fitted_trace_intensities,
+        &h1_fitted_before,
+        "fitted_trace_intensities",
+    );
+    assert_slice_close(
+        &stack2.residual_trace_intensities,
+        &h1_residual_before,
+        "residual_trace_intensities",
+    );
+    let audit_after = stack2
+        .last_residual_audit
+        .as_ref()
+        .expect("last_residual_audit preserved across save/reopen");
+    let audit_before = h1_audit_before.as_ref().expect("h1 audit");
+    assert_eq!(
+        audit_after.unassigned_windows.len(),
+        audit_before.unassigned_windows.len()
+    );
+    assert_eq!(
+        audit_after.fit_residual_windows.len(),
+        audit_before.fit_residual_windows.len()
+    );
+    assert_eq!(
+        audit_after.solvent_reference_windows.len(),
+        audit_before.solvent_reference_windows.len()
+    );
+    assert!(
+        (audit_after.noise_sigma - audit_before.noise_sigma).abs() <= 1e-12,
+        "noise_sigma changed across save/reopen: {} vs {}",
+        audit_after.noise_sigma,
+        audit_before.noise_sigma
+    );
+}
+
+#[test]
+fn f1_r7_mismatched_overlay_pred_button_requests_active_nucleus() {
+    use egui_kittest::kittest::Queryable;
+    use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
+    use nmr_core::spectrum::AxisPpm;
+    use nmr_gui::stack1d_panel::render_stack1d_panel;
+
+    let make_spec = |exp: Experiment1DKind,
+                     label: &str,
+                     first_ppm: f64,
+                     step_ppm: f64,
+                     apex: f64,
+                     mhz: f64|
+     -> Spectrum1D {
+        let n = 256usize;
+        let real = (0..n)
+            .map(|i| {
+                let p = first_ppm + (i as f64) * step_ppm;
+                (-0.5 * ((p - apex) / 1.0).powi(2)).exp()
+            })
+            .collect();
+        Spectrum1D {
+            name: label.to_string(),
+            experiment: exp,
+            axis: AxisPpm {
+                label: label.to_string(),
+                size: n,
+                first_ppm,
+                step_ppm,
+                obs_mhz: mhz,
+            },
+            real,
+            imag: None,
+            solvent: Some("CDCl3".to_string()),
+            temperature_k: None,
+            phase_applied: (0.0, 0.0, 0.5),
+            applied_reference_shift_ppm: None,
+            processing_warnings: Vec::new(),
+        }
+    };
+
+    let meas_13c = make_spec(
+        Experiment1DKind::Carbon13Decoupled,
+        "13C",
+        220.0,
+        -220.0 / 255.0,
+        129.0,
+        125.7,
+    );
+    let pred_1h = make_spec(
+        Experiment1DKind::Proton1D,
+        "1H",
+        12.0,
+        -12.0 / 255.0,
+        7.2,
+        500.0,
+    );
+
+    let mut stack = Stack1dState::default();
+    stack.load_user_spectra(vec![meas_13c]);
+    stack.predict_smiles_input = "CCO".to_string();
+    stack.set_predicted_overlay(pred_1h, "Predicted 1H");
+    stack.show_predicted_overlay = true;
+    assert!(stack.active_trace_is_13c());
+    assert!(!stack.predicted_overlay_matches_active_nucleus());
+
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 760.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut Stack1dState| {
+                render_stack1d_panel(ui, st);
+            },
+            stack,
+        );
+    harness.run();
+
+    harness.get_by_label("Overlay Pred").click();
+    harness.run();
+
+    assert_eq!(
+        harness.state().pending_predict_1d_request,
+        Some(("CCO".to_string(), true)),
+        "clicking mismatched 'Overlay Pred' on a 13C trace must request a 13C prediction"
+    );
+    assert!(harness.state().show_predicted_overlay);
+}

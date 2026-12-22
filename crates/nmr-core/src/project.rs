@@ -1787,6 +1787,21 @@ fn tokenize_json_key(key: &str) -> Vec<String> {
     tokens
 }
 
+fn strip_trailing_version_suffix(s: &str) -> &str {
+    let no_digits = s.trim_end_matches(|c: char| c.is_ascii_digit());
+    if no_digits.len() < s.len() && no_digits.ends_with('v') {
+        let before_v = &no_digits[..no_digits.len() - 1];
+        if before_v
+            .bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii_alphabetic())
+        {
+            return before_v;
+        }
+    }
+    no_digits
+}
+
 fn is_private_json_key(key: &str) -> bool {
     const SAFE_COMPACT_ALLOWLIST: &[&str] = &[
         "inchikey",
@@ -1919,7 +1934,7 @@ fn is_private_json_key(key: &str) -> bool {
     if compact.is_empty() {
         return false;
     }
-    let compact_base = compact.trim_end_matches(|c: char| c.is_ascii_digit());
+    let compact_base = strip_trailing_version_suffix(&compact);
     if SAFE_COMPACT_ALLOWLIST.contains(&compact.as_str())
         || (!compact_base.is_empty() && SAFE_COMPACT_ALLOWLIST.contains(&compact_base))
     {
@@ -1930,7 +1945,7 @@ fn is_private_json_key(key: &str) -> bool {
     let tokens: Vec<&str> = raw_tokens
         .iter()
         .map(|t| {
-            let stripped = t.trim_end_matches(|c: char| c.is_ascii_digit());
+            let stripped = strip_trailing_version_suffix(t);
             if stripped.is_empty() {
                 t.as_str()
             } else {
@@ -1978,9 +1993,18 @@ fn is_private_json_key(key: &str) -> bool {
     }
     if matches!(compact_base, "pass" | "pwd")
         || (!compact_base.is_empty()
-            && SECRET_COMPACT_SUFFIXES
-                .iter()
-                .any(|suffix| compact_base.ends_with(suffix)))
+            && SECRET_COMPACT_SUFFIXES.iter().any(|suffix| {
+                if !compact_base.ends_with(suffix) {
+                    return false;
+                }
+                // Avoid matching `bypass_code` / `bypass_codes` against `passcode(s)`.
+                if matches!(*suffix, "passcode" | "passcodes")
+                    && compact_base[..compact_base.len() - suffix.len()].ends_with("by")
+                {
+                    return false;
+                }
+                true
+            }))
     {
         return true;
     }

@@ -538,7 +538,7 @@ impl AboutReferencesModal {
                 } else {
                     egui::Color32::from_rgb(3, 105, 161)
                 };
-                // 1. Version, Clean-Room Provenance & MIT Licence Banner
+                // 1. Version, Provenance & MIT + Apache-2.0 Licence Banner
                 egui::Frame::group(ui.style())
                     .fill(card_fill)
                     .stroke(egui::Stroke::new(1.0, card_border))
@@ -558,7 +558,7 @@ impl AboutReferencesModal {
                                 .inner_margin(egui::Margin::symmetric(6, 2))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        egui::RichText::new("MIT Licence")
+                                        egui::RichText::new("MIT + Apache-2.0")
                                             .size(TYPE_CAPTION_PX)
                                             .color(badge_fg)
                                             .strong(),
@@ -570,7 +570,7 @@ impl AboutReferencesModal {
                                 .inner_margin(egui::Margin::symmetric(6, 2))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        egui::RichText::new("Clean-Room Rust + WebGPU")
+                                        egui::RichText::new("Rust + WebGPU")
                                             .size(TYPE_CAPTION_PX)
                                             .color(badge_fg),
                                     );
@@ -579,7 +579,7 @@ impl AboutReferencesModal {
                         ui.add_space(3.0);
                         ui.label(
                             egui::RichText::new(
-                                "FID-to-structure Engine for Relaxation, Resonance assignment, Integration & Chemometrics. Implemented strictly from peer-reviewed literature and open data standards (NMR-STAR v3, NEF v1.1, JCAMP-DX).",
+                                "FID-to-structure Engine for Relaxation, Resonance assignment, Integration & Chemometrics. Protein NMR assignment, DSP, QM fitting, and GNN engines are clean-room open-source (MIT) from peer-reviewed literature and open data standards (NMR-STAR v3, NEF v1.1, JCAMP-DX). The 2D Chemical Structure Studio is temporarily adapted from Octet-Draw (Copyright (c) 2026 Sam Ellis, Apache-2.0; see THIRD_PARTY.md and LICENSES/Apache-2.0.txt).",
                             )
                             .size(TYPE_BODY_PX),
                         );

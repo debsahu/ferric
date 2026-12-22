@@ -5261,7 +5261,7 @@ impl OctetDrawPanel {
                             .color(egui::Color32::from_rgb(100, 116, 139)),
                         )
                         .on_hover_text(
-                            "Clean-room GINE Deep Ensemble + Empirical-Bayes HOSE + Additivity predictor with calibrated ±σ (ppm)",
+                            "GINE Deep Ensemble (clean-room MIT) + Empirical-Bayes HOSE & additivity helpers (adapted, Apache-2.0) with calibrated ±σ (ppm)",
                         );
                     }
                 });
