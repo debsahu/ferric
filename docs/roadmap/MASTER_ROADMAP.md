@@ -669,9 +669,9 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 ### T32.1: Clean-Room Molecular Graph, Layout, Stereochemistry & Open Format I/O (`v0.20.3`) `[ ]`
 - **Task ID**: `T32.1`
 - **Owned Files/Modules**: `crates/nmr-core/src/chem_mol/`, `crates/nmr-core/tests/chem_mol_tests.rs`
-- **Clean-Room Literature Citations**: OpenSMILES Specification; IUPAC Recommendations 2013 P-92 CIP Rules; IUPAC InChI Technical Manual; public CTfile V2000/V3000 specification; Horton (1997) / Hanser et al. (1996) SSSR cycle perception; Hueckel aromaticity rules. Strictly zero consultation of any local or external third-party 2D editor source repository.
-- **User/CLI/GUI Contract**: Replace adapted `octet_mol` code (`graph`, `layout`, `stereo`, `abbreviations`, `sequences`, `mol_sdf`, `smiles_inchi`) with an original pure-Rust `chem_mol` engine supporting open formats only (`SMILES`, `InChI`/`InChIKey`, `MOL` V2000/V3000, `SDF`), preserving FERRIC's original `symmetry.rs`.
-- **Quantitative Done Gate**: OpenSMILES, CIP `(R)/(S)` & `(E)/(Z)`, Kekule/aromaticity, and CTfile V2000/V3000 round-trip test suites pass cleanly on native and `wasm32-unknown-unknown` with zero regressions on GNN/HOSE inputs. `[ ]`
+- **Clean-Room Literature Citations**: OpenSMILES Specification; IUPAC Recommendations 2013 P-92 CIP Rules; IUPAC InChI Technical Manual; public CTfile V2000/V3000 specification; publicly documented CDXML XML schema specification (read-only XML import only); Horton (1997) / Hanser et al. (1996) SSSR cycle perception; Hueckel aromaticity rules. Strictly zero consultation of any local or external third-party 2D editor source repository.
+- **User/CLI/GUI Contract**: Replace adapted `octet_mol` code (`graph`, `layout`, `stereo`, `abbreviations`, `sequences`, `mol_sdf`, `smiles_inchi`) with an original pure-Rust `chem_mol` engine supporting open formats (`SMILES`, `InChI`/`InChIKey`, `MOL` V2000/V3000, `SDF`) plus an opt-in clean-room read-only `.cdxml` XML importer (no binary `.cdx`, no vendor trademarks), preserving FERRIC's original `symmetry.rs`.
+- **Quantitative Done Gate**: OpenSMILES, CIP `(R)/(S)` & `(E)/(Z)`, Kekule/aromaticity, CTfile V2000/V3000 round-trip, and clean-room read-only `.cdxml` XML import test suites pass cleanly on native and `wasm32-unknown-unknown` with zero regressions on GNN/HOSE inputs. `[ ]`
 
 ### T32.2: Clean-Room 2D Chemical Vector/Raster Renderer & Template Gallery (`v0.20.3`, depends on `T32.1`) `[ ]`
 - **Task ID**: `T32.2`
