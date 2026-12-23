@@ -1473,3 +1473,147 @@ fn r2_probe_regressions_validate_tuple_order_solvents_j_reagents_additivity() {
         "1,1-difluoroethane = {dfe_c:?}"
     );
 }
+
+#[test]
+fn r2_e7_full_probe_289_verification() {
+    // 1. Reaction balance summary is strictly "-C2H4O2"
+    let r = AnalytMol::from_smiles("CC(=O)O").unwrap();
+    let p = AnalytMol::from_smiles("C").unwrap();
+    let bal = check_reaction_balance(&[(&r, 1), (&p, 1)], &[(&p, 1)]);
+    assert_eq!(bal.summary, "-C2H4O2");
+
+    // 2. Exchanging solvent alias
+    assert!(is_exchanging_solvent("Deuteriumoxide (D2O)"));
+
+    // 3. IUPAC ibuprofen & oxydibenzoic acid
+    assert_eq!(
+        mol_to_iupac_name(&AnalytMol::from_smiles("CC(C)Cc1ccc(C(C)C(=O)O)cc1").unwrap()).unwrap(),
+        "2-[4-(2-methylpropyl)phenyl]propanoic acid"
+    );
+    assert_eq!(
+        mol_to_iupac_name(&AnalytMol::from_smiles("O=C(O)c1ccc(Oc2ccc(C(=O)O)cc2)cc1").unwrap())
+            .unwrap(),
+        "4,4'-oxydibenzoic acid"
+    );
+
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let h_shifts = |smi: &str| -> Vec<f64> {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::H1, Some("CDCl3"), &add_opts, None)
+            .signals
+            .into_iter()
+            .map(|s| s.shift_ppm)
+            .collect()
+    };
+    let eth_h = h_shifts("CCO");
+    assert!(
+        eth_h.iter().any(|&v| (v - 3.66).abs() <= 0.15),
+        "ethanol 1H = {eth_h:?}"
+    );
+
+    let c_shifts = |smi: &str| -> Vec<f64> {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::C13, None, &add_opts, None)
+            .signals
+            .into_iter()
+            .map(|s| s.shift_ppm)
+            .collect()
+    };
+    let mut failures = Vec::new();
+    let mut check_close = |name: &str, smi: &str, exp: &[f64], tol: f64| {
+        let mut got = c_shifts(smi);
+        let mut ex = exp.to_vec();
+        got.sort_by(|a, b| b.total_cmp(a));
+        ex.sort_by(|a, b| b.total_cmp(a));
+        if got.len() != ex.len() {
+            failures.push(format!("{name}: len got {got:?} vs exp {ex:?}"));
+            return;
+        }
+        for (g, e) in got.iter().zip(ex.iter()) {
+            if (g - e).abs() > tol {
+                failures.push(format!("{name}: got {got:?} vs exp {ex:?} (tol {tol})"));
+                return;
+            }
+        }
+    };
+
+    check_close("pyrimidine", "c1cncnc1", &[159.0, 156.9, 121.9], 3.0);
+    check_close("pyrazine", "c1cnccn1", &[145.1], 2.5);
+    check_close("pyridazine", "c1ccnnc1", &[152.3, 127.6], 3.0);
+    check_close("thiazole", "c1cscn1", &[153.4, 143.1, 118.5], 3.5);
+    check_close("oxazole", "c1cocn1", &[150.6, 138.1, 125.4], 3.5);
+    check_close(
+        "benzothiazole",
+        "c1ccc2scnc2c1",
+        &[153.3, 153.2, 133.7, 125.9, 125.2, 123.3, 121.6],
+        3.5,
+    );
+    check_close(
+        "2-methoxypyridine",
+        "COc1ccccn1",
+        &[164.0, 146.7, 138.6, 116.7, 110.9, 53.3],
+        4.5,
+    );
+    check_close(
+        "coumarin",
+        "O=c1ccc2ccccc2o1",
+        &[
+            160.8, 154.0, 143.5, 131.8, 127.9, 124.4, 118.8, 116.8, 116.6,
+        ],
+        4.5,
+    );
+    check_close("4-pyrone", "O=c1ccocc1", &[179.5, 155.8, 118.0], 5.0);
+    check_close(
+        "cyclohex-2-en-1-one",
+        "O=C1CCCC=C1",
+        &[199.6, 150.7, 129.8, 38.1, 25.7, 22.8],
+        6.0,
+    );
+    check_close(
+        "3,3-dimethylpentane",
+        "CCC(C)(C)CC",
+        &[33.1, 32.5, 25.9, 8.2],
+        3.5,
+    );
+    check_close(
+        "methylcyclohexane",
+        "CC1CCCCC1",
+        &[35.8, 33.1, 26.6, 26.5, 22.9],
+        3.5,
+    );
+    check_close(
+        "ethyl benzoate",
+        "CCOC(=O)c1ccccc1",
+        &[166.6, 132.8, 130.6, 129.5, 128.3, 60.9, 14.3],
+        3.5,
+    );
+    check_close(
+        "gamma-butyrolactone",
+        "O=C1CCCO1",
+        &[177.9, 68.6, 27.8, 22.2],
+        7.0,
+    );
+    check_close(
+        "phenyl isocyanate",
+        "O=C=Nc1ccccc1",
+        &[133.5, 129.6, 125.7, 124.7, 124.4],
+        2.5,
+    );
+    check_close(
+        "trifluorotoluene",
+        "FC(F)(F)c1ccccc1",
+        &[131.9, 130.9, 128.8, 125.3, 124.3],
+        4.5,
+    );
+    check_close("ethyl methyl sulfide", "CCSC", &[28.3, 14.6, 14.3], 4.5);
+    check_close("1-butyne", "CCC#C", &[85.0, 67.3, 13.5, 12.1], 3.5);
+    let caff = c_shifts("Cn1cnc2c1c(=O)n(C)c(=O)n2C");
+    for &me in &caff[caff.len() - 3..] {
+        assert!((24.0..=38.0).contains(&me), "caffeine N-CH3 = {caff:?}");
+    }
+    assert!(failures.is_empty(), "E7 failures:\n{}", failures.join("\n"));
+}

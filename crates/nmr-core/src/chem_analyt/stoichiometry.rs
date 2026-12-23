@@ -411,7 +411,7 @@ pub fn check_reaction_balance(
         if !neg_counts.is_empty() {
             parts.push(format!("-{}", hill_formula(&neg_counts)));
         }
-        format!("Unbalanced ({})", parts.join(", "))
+        parts.join(", ")
     };
 
     AtomBalanceReport {

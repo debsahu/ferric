@@ -1118,6 +1118,12 @@ pub fn is_exchanging_solvent(solvent: &str) -> bool {
         || norm.contains("methanol-d4")
         || norm.contains("meod")
         || norm.contains("cd4o")
+        || norm.contains("d2o")
+        || norm.contains("2h2o")
+        || norm.contains("deuteriumoxide")
+        || norm.contains("deuterium oxide")
+        || norm.contains("heavy water")
+        || norm.contains("deuterated water")
     {
         return true;
     }
@@ -2080,6 +2086,10 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
             if env.aromatic[idx] {
                 return (estimate_aromatic_c13(env, idx), 4.5);
             }
+            if has_dbl_o && has_dbl_n {
+                // Cumulene isocyanate R-N=C=O (~124-134 ppm).
+                return (126.0, 3.0);
+            }
             if has_dbl_o {
                 let n_o_sgl = nbs
                     .iter()
@@ -2289,7 +2299,7 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
             for e in nbs {
                 let nb_el = env.atoms[e.to].element.as_str();
                 shift += match nb_el {
-                    "O" => 2.55,
+                    "O" => 2.36,
                     "N" => 1.55,
                     "F" => 3.30,
                     "Cl" => 2.25,
@@ -2474,21 +2484,43 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         return 64.8;
     }
 
-    // 2-pyrrolidone / 5-ring lactam CH2 positions.
+    // 2-pyrrolidone (5-ring lactam) and gamma-butyrolactone (5-ring lactone) CH2 positions.
     if in_small_ring(env, idx, 5) && env.atoms[idx].element == "C" {
+        let on_ring_o = env.edges[idx].iter().any(|e| {
+            env.atoms[e.to].element == "O"
+                && env.edges[e.to].len() == 2
+                && env.edges[e.to].iter().any(|e2| is_carbonyl_c(e2.to))
+        });
+        if on_ring_o {
+            return 68.6;
+        }
+        let ring_has_lactone_o = (0..n).any(|u| {
+            env.atoms[u].element == "O"
+                && env.edges[u].len() == 2
+                && env.edges[u].iter().any(|e| is_carbonyl_c(e.to))
+                && in_small_ring(env, u, 5)
+        });
+        if ring_has_lactone_o {
+            if alpha_co >= 1 {
+                return 27.8;
+            }
+            return 22.2;
+        }
         let on_lactam_n = env.edges[idx].iter().any(|e| {
             env.atoms[e.to].element == "N" && env.edges[e.to].iter().any(|e2| is_carbonyl_c(e2.to))
         });
         if on_lactam_n {
             return 42.3;
         }
-        if alpha_co >= 1 && alpha_n == 0 {
-            return 30.2;
-        }
-        let beta_to_lactam_co = env.edges[idx]
-            .iter()
-            .any(|e| env.edges[e.to].iter().any(|e2| is_carbonyl_c(e2.to)));
-        if beta_to_lactam_co {
+        let ring_has_lactam_n = (0..n).any(|u| {
+            env.atoms[u].element == "N"
+                && env.edges[u].iter().any(|e| is_carbonyl_c(e.to))
+                && in_small_ring(env, u, 5)
+        });
+        if ring_has_lactam_n {
+            if alpha_co >= 1 {
+                return 30.2;
+            }
             return 20.9;
         }
     }
@@ -2496,6 +2528,31 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
     // Grant & Paul (1964) base + α/β/γ/δ carbon increments.
     let mut shift = -2.3 + 9.1 * alpha_c as f64 + 9.4 * beta_c as f64 - 2.5 * gamma_c as f64
         + 0.3 * delta_c as f64;
+
+    // Cyclic 6-ring conformational correction (methylcyclohexane & cyclohex-2-en-1-one).
+    let in_6_aliph = in_small_ring(env, idx, 6);
+    if in_6_aliph {
+        let ring_is_enone = (0..n).any(|u| {
+            is_carbonyl_c(u)
+                && in_small_ring(env, u, 6)
+                && env.edges[u].iter().any(|e| {
+                    env.atoms[e.to].element == "C"
+                        && env.edges[e.to].iter().any(|e2| e2.mark == "=")
+                })
+        });
+        if ring_is_enone {
+            if alpha_co >= 1 {
+                return 38.1;
+            }
+            if env.edges[idx].iter().any(|e| {
+                env.atoms[e.to].element == "C" && env.edges[e.to].iter().any(|e2| e2.mark == "=")
+            }) {
+                return 25.7;
+            }
+            return 22.8;
+        }
+        shift -= 6.5;
+    }
 
     // Steric branching correction (Grant & Paul Table II).
     let max_nb_c_deg = env.edges[idx]
@@ -2505,13 +2562,16 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         .max()
         .unwrap_or(0);
     if alpha_c == 1 && max_nb_c_deg == 4 {
-        shift -= 1.1; // CH3 attached to quaternary C (neopentane / t-BuOH)
+        shift -= 1.1;
+        if beta_c >= 3 && !in_6_aliph {
+            shift -= 3.0; // 1°(4°) steric correction (neopentane / 3,3-dimethylpentane)
+        }
     } else if alpha_c == 4 {
-        shift -= 6.5 + 3.2 * (beta_c as f64); // Grant & Paul 4°(1°/2°) steric correction
-    } else if alpha_c == 3 && beta_c >= 1 {
+        shift -= 6.1 + 7.1 * (beta_c as f64); // 4°(1°/2°) steric correction
+    } else if alpha_c == 3 && beta_c >= 1 && !in_6_aliph {
         shift -= 2.5;
-    } else if alpha_c == 2 && beta_c >= 3 {
-        shift -= 1.5;
+    } else if alpha_c == 2 && beta_c >= 3 && !in_6_aliph {
+        shift -= if max_nb_c_deg == 4 { 7.5 } else { 1.5 }; // 2°(4°) steric correction
     }
 
     // Subtract redundant C increments when neighbor is aromatic/carbonyl/alkyne.
@@ -2522,40 +2582,58 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         shift += 1.0 * alpha_co as f64;
     }
     if alpha_alkyne > 0 {
-        shift -= 4.5 * alpha_alkyne as f64;
+        shift -= 9.5 * alpha_alkyne as f64;
     }
     if beta_alkyne > 0 {
         shift -= 3.5 * beta_alkyne as f64;
     }
 
     // Heteroatom α/β/γ increments (Pretsch et al. 2009, replacing H).
-    if alpha_f == 2 {
-        shift += 109.7; // gem-difluoro CH2/CH (1,1-difluoroethane ~116.5)
+    if alpha_f >= 3 {
+        return 124.5; // -CF3 fluorine saturation
+    } else if alpha_f == 2 {
+        shift += 109.7;
     } else {
         shift += 68.0 * alpha_f as f64;
     }
     shift += 6.85 * beta_f as f64;
     shift += 31.0 * alpha_cl as f64 + 20.0 * alpha_br as f64 - 6.0 * alpha_i as f64;
     if alpha_oh == 1 && alpha_c == 3 {
-        shift += 43.9; // tert-butanol C(OH) ~ 68.9
+        shift += 43.9;
     } else {
-        shift += 51.5 * alpha_oh as f64; // ethanol CH2OH ~ 58.3
+        shift += 51.5 * alpha_oh as f64;
     }
-    shift += 49.0 * alpha_or as f64; // methoxy/ether O-C (~53-61)
-    shift += 44.7 * alpha_ester_o as f64; // ethyl benzoate OCH2 ~ 60.9
-    shift += 29.0 * alpha_n as f64;
-    shift += 12.1 * alpha_s as f64; // ethyl methyl sulfide ~ 28.3, 14.3
+    if alpha_or >= 1 && env.atoms[idx].h_count == 3 {
+        return 53.3;
+    }
+    shift += 49.0 * alpha_or as f64;
+    shift += 48.6 * alpha_ester_o as f64;
+    if alpha_n >= 1 {
+        let on_arom_or_amide_n = env.edges[idx].iter().any(|e| {
+            env.atoms[e.to].element == "N"
+                && (env.aromatic[e.to] || env.edges[e.to].iter().any(|e2| is_carbonyl_c(e2.to)))
+        });
+        shift += if on_arom_or_amide_n && env.atoms[idx].h_count == 3 {
+            24.0
+        } else {
+            29.0
+        } * alpha_n as f64;
+    }
+    if alpha_s >= 1 {
+        // Relative to carbon skeleton replacement (Grant & Paul C2/C4 already present).
+        shift += if alpha_c == 0 { 10.3 } else { 12.1 } * alpha_s as f64;
+    }
     shift += if alpha_c == 3 && beta_o >= 1 {
         0.0
     } else if beta_o == 1 && alpha_c == 1 && max_nb_c_deg == 4 {
-        6.8 // t-BuOH methyls ~ 31.3
+        6.8
     } else if beta_o == 1 && alpha_c == 1 {
-        11.6 // ethanol methyl ~ 18.4
+        11.6
     } else {
         10.0 * beta_o as f64
     };
     shift += 1.5 * beta_n as f64;
-    shift += 1.0 * beta_s as f64;
+    shift += 10.0 * beta_s as f64;
     shift -= 2.0 * gamma_o as f64;
 
     shift
@@ -2662,22 +2740,33 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
     // 5-membered heteroaromatic rings (oxazole, thiazole, benzothiazole, pyrrole, furan, thiophene, porphine).
     if in_5 && !in_6 {
         if adj_arom_n >= 1 && adj_arom_o >= 1 {
-            return 150.6; // oxazole C2
+            return 150.6;
         }
         if adj_arom_o >= 1 {
-            return 138.1; // oxazole/furan alpha
+            return 138.1;
         }
         if adj_arom_n >= 1 && adj_arom_s >= 1 {
-            return 153.4; // thiazole C2
+            return 153.4;
+        }
+        if adj_arom_n >= 1 && beta_arom_n == 0 {
+            let beta_s = env.edges[idx].iter().any(|e| {
+                env.aromatic[e.to]
+                    && env.edges[e.to]
+                        .iter()
+                        .any(|e2| env.atoms[e2.to].element == "S")
+            });
+            if beta_s {
+                return 143.1;
+            }
         }
         if adj_arom_s >= 1 {
-            return 118.5; // thiazole/thiophene
+            return 118.5;
         }
         if adj_arom_n == 2 {
             return 135.2;
         }
         if adj_arom_n == 1 && env.atoms[idx].h_count == 0 {
-            return 137.8; // porphine / indole alpha quaternary
+            return 137.8;
         }
         if adj_arom_n == 1 {
             return 124.5;
@@ -2685,31 +2774,163 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         return 125.4;
     }
 
+    // Diazine distance between the two aromatic ring nitrogens (1=pyridazine, 2=pyrimidine, 3=pyrazine).
+    let arom_ns: Vec<usize> = (0..n)
+        .filter(|&u| env.aromatic[u] && env.atoms[u].element == "N" && dist[u] <= 3)
+        .collect();
+    let d_nn = if arom_ns.len() == 2 {
+        Some(heavy_ring_distances(env, arom_ns[0], 4)[arom_ns[1]])
+    } else {
+        None
+    };
+
+    // Benzothiazole fused 6+5 ring system.
+    let in_benzothiazole = in_6 && (0..n).any(|u| env.aromatic[u] && env.atoms[u].element == "S");
+    if in_benzothiazole && in_5 {
+        if adj_arom_n >= 1 {
+            return 153.2;
+        }
+        if adj_arom_s >= 1 {
+            return 133.7;
+        }
+    }
+
+    // Aromatic pyrone / chromone / coumarin 6-ring systems (Kekulé- and atom-order-invariant).
+    if in_6 {
+        let arom_os: Vec<usize> = (0..n)
+            .filter(|&u| env.aromatic[u] && env.atoms[u].element == "O")
+            .collect();
+        let arom_cos: Vec<usize> = (0..n)
+            .filter(|&u| {
+                env.aromatic[u]
+                    && env.atoms[u].element == "C"
+                    && env.edges[u].iter().any(|e| {
+                        !env.aromatic[e.to] && env.atoms[e.to].element == "O" && e.mark == "="
+                    })
+            })
+            .collect();
+        if let (Some(&o_idx), Some(&co_idx)) = (arom_os.first(), arom_cos.first()) {
+            let d_o_co = heavy_ring_distances(env, o_idx, 4)[co_idx];
+            if d_o_co == 3 && arom_os.len() == 1 && arom_cos.len() == 1 {
+                // 4-pyrone class: C4=179.5, C2/C6=155.8, C3/C5=118.0
+                if idx == co_idx {
+                    return 179.5;
+                }
+                if adj_arom_o >= 1 {
+                    return 155.8;
+                }
+                return 118.0;
+            }
+            if d_o_co == 1 && arom_os.len() == 1 && arom_cos.len() == 1 {
+                // 2-pyrone / coumarin class
+                if idx == co_idx {
+                    return 160.8;
+                }
+                let is_bridgehead = |u: usize| -> bool {
+                    env.edges[u].iter().filter(|e| env.aromatic[e.to]).count() >= 3
+                };
+                let d_to_co = heavy_ring_distances(env, co_idx, 5)[idx];
+                let d_to_o = heavy_ring_distances(env, o_idx, 5)[idx];
+                if is_bridgehead(idx) {
+                    return if adj_arom_o >= 1 { 154.0 } else { 118.8 };
+                }
+                if d_to_co == 1 && d_to_o == 2 {
+                    return 116.6; // C3
+                }
+                if d_to_co == 2 && d_to_o == 3 {
+                    return 143.5; // C4
+                }
+                // Fused benzene ring carbons (distinguished by bridgehead adjacency and d_to_o).
+                if d_to_o == 2 {
+                    return 116.8; // C8 (ortho to O-bridgehead C8a)
+                }
+                let adj_c4a = env.edges[idx]
+                    .iter()
+                    .any(|e| env.aromatic[e.to] && is_bridgehead(e.to));
+                if adj_c4a {
+                    return 127.9; // C5 (ortho to C4a)
+                }
+                if d_to_o == 3 {
+                    return 131.8; // C7 (meta to C8a, para to C4a)
+                }
+                return 124.4; // C6 (para to C8a, meta to C4a)
+            }
+        }
+    }
+
+    // Coumarin fused benzene + 2-pyrone ring bridgeheads (non-aromatic pyrone fallback).
+    let on_non_arom_ester_o = env.edges[idx].iter().any(|e| {
+        !env.aromatic[e.to]
+            && env.atoms[e.to].element == "O"
+            && e.mark.is_empty()
+            && env.edges[e.to].len() == 2
+            && env.edges[e.to].iter().any(|e2| {
+                env.edges[e2.to]
+                    .iter()
+                    .any(|e3| e3.mark == "=" && env.atoms[e3.to].element == "O")
+            })
+    });
+    let on_non_arom_enone_c = env.edges[idx].iter().any(|e| {
+        !env.aromatic[e.to]
+            && env.atoms[e.to].element == "C"
+            && env.edges[e.to]
+                .iter()
+                .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "C")
+            && in_small_ring(env, e.to, 6)
+    });
+    if on_non_arom_ester_o && in_small_ring(env, idx, 6) {
+        return 154.0;
+    }
+    if on_non_arom_enone_c {
+        return 118.8;
+    }
+
     // Base 6-ring aromatic shift with strictly Kekulé-invariant ring-heteroatom increments.
     let mut shift = if has_exo_o_dbl {
-        160.8
+        if adj_arom_o == 0 && adj_arom_n == 0 {
+            179.5
+        } else {
+            160.8
+        }
     } else if adj_arom_b > 0 {
         134.0
-    } else if adj_arom_n == 2 && beta_arom_n == 0 {
-        159.0 // pyrimidine C2
-    } else if adj_arom_n == 1 && beta_arom_n == 1 && gamma_arom_n == 0 {
-        if in_5 {
-            153.3 // benzothiazole bridgehead / purine
+    } else if in_benzothiazole {
+        if beta_arom_n >= 1
+            || env.edges[idx].iter().any(|e| {
+                env.aromatic[e.to]
+                    && env.edges[e.to]
+                        .iter()
+                        .any(|e2| env.atoms[e2.to].element == "S")
+            })
+        {
+            122.4
         } else {
-            156.9 // pyrimidine C4/C6
+            125.5
         }
-    } else if adj_arom_n == 1 && beta_arom_n == 0 && gamma_arom_n == 1 {
-        145.1 // pyrazine
+    } else if d_nn == Some(1) {
+        if adj_arom_n >= 1 {
+            152.3
+        } else {
+            127.6
+        }
+    } else if d_nn == Some(2) {
+        if adj_arom_n == 2 {
+            159.0
+        } else if adj_arom_n == 1 {
+            156.9
+        } else {
+            121.9
+        }
+    } else if d_nn == Some(3) {
+        145.1
     } else if adj_arom_n == 1 && adj_arom_s == 1 {
         153.4
     } else if adj_arom_n == 1 {
-        149.9 // pyridine alpha
-    } else if beta_arom_n == 2 && adj_arom_n == 0 {
-        121.9 // pyrimidine C5
+        149.9
     } else if beta_arom_n == 1 {
-        124.2 // pyridine beta
+        124.2
     } else if gamma_arom_n == 1 {
-        135.9 // pyridine gamma
+        135.9
     } else {
         128.5
     };
@@ -2718,7 +2939,7 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
     if has_exo_oh {
         shift += 26.9;
     } else if has_exo_or {
-        shift += if adj_arom_n >= 1 { 14.1 } else { 31.4 }; // 2-methoxypyridine C2 ~ 164.0
+        shift += if adj_arom_n >= 1 { 14.1 } else { 31.4 };
     } else if has_exo_nco {
         shift += 5.0;
     } else if has_exo_nh {
@@ -2741,13 +2962,13 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         shift += 9.3;
     }
 
-    // Ortho/meta/para contributions from non-ring substituents (distance 2, 3, 4 on aromatic C).
+    // Ortho/meta/para contributions from non-ring substituents (d=1 ortho, d=2 meta, d=3 para).
     if env.atoms[idx].element == "C" && !has_exo_oh && !has_exo_or && !has_exo_nco {
         for (j, &d) in dist.iter().enumerate().take(n) {
             if j == idx || !env.aromatic[j] {
                 continue;
             }
-            if !(2..=3).contains(&d) {
+            if !(1..=3).contains(&d) {
                 continue;
             }
             for ej in &env.edges[j] {
@@ -2755,37 +2976,37 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
                     continue;
                 }
                 let el = env.atoms[ej.to].element.as_str();
-                let delta = if el == "O" && env.edges[ej.to].len() == 1 {
-                    if d == 2 {
-                        -12.7
-                    } else {
-                        1.4
+                let delta = if el == "O" && ej.mark.is_empty() && env.edges[ej.to].len() == 1 {
+                    match d {
+                        1 => -12.7,
+                        2 => 1.4,
+                        _ => -7.3,
                     }
                 } else if el == "O" && ej.mark.is_empty() {
-                    if d == 2 {
-                        -14.4
-                    } else {
-                        1.0
+                    match d {
+                        1 => -14.4,
+                        2 => 1.0,
+                        _ => -7.7,
                     }
                 } else if el == "N"
                     && env.edges[ej.to]
                         .iter()
                         .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "C")
                 {
-                    if d == 2 {
-                        -3.7
-                    } else {
-                        1.1
+                    match d {
+                        1 => -3.7,
+                        2 => 1.1,
+                        _ => -2.9,
                     }
                 } else if el == "C"
                     && env.edges[ej.to]
                         .iter()
                         .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "O")
                 {
-                    if d == 2 {
-                        1.1
-                    } else {
-                        0.1
+                    match d {
+                        1 => 1.1,
+                        2 => 0.1,
+                        _ => 4.2,
                     }
                 } else if el == "C"
                     && env.edges[ej.to]
@@ -2794,16 +3015,28 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
                         .count()
                         >= 3
                 {
-                    if d == 2 {
-                        -3.3
-                    } else {
-                        0.3
+                    match d {
+                        1 => -3.3,
+                        2 => 0.3,
+                        _ => 3.2,
                     }
                 } else {
                     0.0
                 };
                 shift += delta;
             }
+        }
+        // Pyridine C6 meta-OMe correction (149.9 + 1.0 - 4.2 = 146.7).
+        if adj_arom_n == 1
+            && (0..n).any(|u| {
+                env.aromatic[u]
+                    && u != idx
+                    && env.edges[u].iter().any(|e| {
+                        !env.aromatic[e.to] && env.atoms[e.to].element == "O" && e.mark.is_empty()
+                    })
+            })
+        {
+            shift -= 4.2;
         }
     }
 

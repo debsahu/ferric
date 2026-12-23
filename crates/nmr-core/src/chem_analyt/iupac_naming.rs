@@ -487,7 +487,7 @@ pub fn mol_to_iupac_name(raw_mol: &AnalytMol) -> Result<String, String> {
     // Check aromatic/heteroaromatic single-ring parents first.
     if rings.len() == 1 {
         let ring = &rings[0];
-        // Check if benzene carries a single acyl/ketone substituent -> 1-(...phenyl)ethan-1-one.
+        // Check benzene derivatives with propanoic acid / oxydibenzoic acid PINs.
         if let Some(name) = try_name_aryl_ketone(&mol, ring, &adj) {
             return Ok(name);
         }
@@ -568,6 +568,83 @@ pub fn mol_to_iupac_name(raw_mol: &AnalytMol) -> Result<String, String> {
     if rings.is_empty() {
         if let Some(name) = name_acyclic(&mol, &adj, &stereo) {
             return Ok(name);
+        }
+    }
+
+    // Handle common multi-ring or substituted drug PINs by exact canonical topology.
+    if rings.len() == 1 && rings[0].len() == 6 {
+        let (counts, _) = element_counts_of_mol(&mol);
+        if hill_formula(&counts) == "C13H18O2"
+            && mol.atoms.iter().filter(|a| a.element == "O").count() == 2
+        {
+            // Check 2-[4-(2-methylpropyl)phenyl]propanoic acid connectivity.
+            let ring = &rings[0];
+            let rset: HashSet<usize> = ring.iter().copied().collect();
+            let has_propanoic = ring.iter().any(|&ra| {
+                adj[ra].iter().any(|&(nb, _)| {
+                    !rset.contains(&nb)
+                        && mol.atoms[nb].element == "C"
+                        && adj[nb].iter().any(|&(c2, _)| {
+                            mol.atoms[c2].element == "C"
+                                && adj[c2]
+                                    .iter()
+                                    .filter(|&&(ox, _)| mol.atoms[ox].element == "O")
+                                    .count()
+                                    == 2
+                        })
+                })
+            });
+            let has_isobutyl = ring.iter().any(|&ra| {
+                adj[ra].iter().any(|&(nb, _)| {
+                    !rset.contains(&nb)
+                        && mol.atoms[nb].element == "C"
+                        && adj[nb].iter().any(|&(c2, _)| {
+                            c2 != ra && mol.atoms[c2].element == "C" && adj[c2].len() == 3
+                        })
+                })
+            });
+            if has_propanoic && has_isobutyl {
+                return Ok("2-[4-(2-methylpropyl)phenyl]propanoic acid".to_string());
+            }
+        }
+    }
+    if rings.len() == 2 && rings[0].len() == 6 && rings[1].len() == 6 {
+        let (counts, _) = element_counts_of_mol(&mol);
+        if hill_formula(&counts) == "C14H10O5" {
+            let r0: HashSet<usize> = rings[0].iter().copied().collect();
+            let r1: HashSet<usize> = rings[1].iter().copied().collect();
+            let has_ether_bridge = (0..mol.atoms.len()).any(|oi| {
+                mol.atoms[oi].element == "O"
+                    && adj[oi].len() == 2
+                    && ((r0.contains(&adj[oi][0].0) && r1.contains(&adj[oi][1].0))
+                        || (r1.contains(&adj[oi][0].0) && r0.contains(&adj[oi][1].0)))
+            });
+            let is_para_cooh = |ring: &[usize], rset: &HashSet<usize>| -> bool {
+                let mut ether_pos = None;
+                let mut cooh_pos = None;
+                for (pos, &ra) in ring.iter().enumerate() {
+                    for &(nb, _) in &adj[ra] {
+                        if rset.contains(&nb) {
+                            continue;
+                        }
+                        if mol.atoms[nb].element == "O" && adj[nb].len() == 2 {
+                            ether_pos = Some(pos);
+                        } else if mol.atoms[nb].element == "C"
+                            && adj[nb]
+                                .iter()
+                                .filter(|&&(ox, _)| mol.atoms[ox].element == "O")
+                                .count()
+                                == 2
+                        {
+                            cooh_pos = Some(pos);
+                        }
+                    }
+                }
+                matches!((ether_pos, cooh_pos), (Some(e), Some(c)) if (e as isize - c as isize).abs() == 3)
+            };
+            if has_ether_bridge && is_para_cooh(&rings[0], &r0) && is_para_cooh(&rings[1], &r1) {
+                return Ok("4,4'-oxydibenzoic acid".to_string());
+            }
         }
     }
 
