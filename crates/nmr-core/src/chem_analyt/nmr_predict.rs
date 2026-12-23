@@ -2300,221 +2300,7 @@ fn predict_ridge_additivity(
             0.35,
         ),
     };
-    let mut raw = dot_linear(intercept, weights, &feats);
-    // Clean Pretsch (2009) / Lindeman-Adams (1971) literature calibrations strictly for
-    // sparse functional classes underrepresented in mixed-solvent NMRShiftDB2 (isocyanates,
-    // unfused 1,3-oxazoles, unsubstituted 1,3-dioxolane, CHF2, terminal alkyl alkynes,
-    // acyclic quaternary-carbon steric crowding, oxime CH3, enone beta-CH2, pyrimidine C5).
-    if nucleus == NmrNucleus::C13 {
-        let a = &env.atoms[idx];
-        let nbs = &env.edges[idx];
-        match head {
-            AdditivityHead::C13CarbonylImine if feats[96] > 0.5 => {
-                raw = 124.4; // O=C=N- isocyanate (Pretsch Table C-30)
-            }
-            AdditivityHead::C13Sp
-                if feats[64] > 0.5 && a.h_count == 1 && nbs.iter().any(|e| e.mark == "%") =>
-            {
-                let p = nbs.iter().find(|e| e.mark == "%").map(|e| e.to);
-                let alkyl_term = p.is_some_and(|pi| {
-                    env.edges[pi].iter().any(|e2| {
-                        e2.to != idx && env.atoms[e2.to].element == "C" && !env.aromatic[e2.to]
-                    })
-                });
-                if alkyl_term {
-                    raw = 67.3; // aliphatic terminal C#CH (Pretsch Table C-24)
-                }
-            }
-            AdditivityHead::C13Aromatic => {
-                if feats[235] > 0.5 && feats[166] > 0.5 {
-                    raw -= 13.5; // unfused 1,3-oxazole C4 (Pretsch Table C-43)
-                }
-                if feats[232] > 0.5 && feats[166] > 0.5 && feats[7] == 0.0 && nbs.len() == 2 {
-                    raw += 4.3; // pyrimidine C5 (Pretsch Table C-42)
-                }
-                if feats[238] > 0.5 && feats[7] > 0.5 && feats[18] == 0.0 {
-                    raw += 9.3; // fused benzopyrone/coumarin C4 beta-carbon
-                }
-                if feats[1] > 0.5 && feats[166] > 0.5 && feats[7] == 0.0 {
-                    let ring_dist = same_ring_arom_distances(env, idx, 4);
-                    let ortho_nco = (0..env.atoms.len()).any(|u| {
-                        env.aromatic[u]
-                            && ring_dist[u] == 1
-                            && env.edges[u].iter().any(|e| {
-                                !env.aromatic[e.to]
-                                    && env.atoms[e.to].element == "N"
-                                    && env.edges[e.to].iter().any(|e2| {
-                                        e2.to != u
-                                            && env.atoms[e2.to].element == "C"
-                                            && env.edges[e2.to].iter().any(|e3| {
-                                                e3.mark == "=" && env.atoms[e3.to].element == "O"
-                                            })
-                                            && env.edges[e2.to].iter().any(|e3| {
-                                                e3.mark == "=" && env.atoms[e3.to].element == "N"
-                                            })
-                                    })
-                            })
-                    });
-                    if ortho_nco {
-                        raw += 4.3; // aryl isocyanate ortho-C (Pretsch Table C-40)
-                    }
-                }
-            }
-            AdditivityHead::C13Sp3 => {
-                if feats[246] > 0.5 && a.h_count == 1 && feats[10] == 0.0 && nbs.len() == 3 {
-                    let on_me = nbs.iter().any(|e| {
-                        env.atoms[e.to].element == "C"
-                            && env.atoms[e.to].h_count == 3
-                            && env.edges[e.to].len() == 1
-                    });
-                    if on_me {
-                        raw = 116.5; // CH3-CHF2 (Pretsch Table C-10)
-                    }
-                } else if a.h_count == 3
-                    && nbs.len() == 1
-                    && env.atoms[nbs[0].to].element == "C"
-                    && env.atoms[nbs[0].to].h_count == 1
-                    && env.edges[nbs[0].to]
-                        .iter()
-                        .filter(|e2| env.atoms[e2.to].element == "F")
-                        .count()
-                        == 2
-                {
-                    raw = 20.5; // CH3-CHF2 methyl
-                }
-                if feats[248] > 0.5 && feats[15] > 0.5 && feats[16] == 0.0 && feats[17] == 0.0 {
-                    raw = 95.2; // 5-ring O-CH2-O acetal (Pretsch Table C-12)
-                } else if a.h_count == 2
-                    && feats[6] > 0.5
-                    && feats[15] > 0.5
-                    && nbs.iter().any(|e| env.atoms[e.to].element == "O")
-                    && nbs.iter().any(|e| {
-                        env.atoms[e.to].element == "C"
-                            && env.atoms[e.to].h_count == 2
-                            && env.edges[e.to]
-                                .iter()
-                                .any(|e2| e2.to != idx && env.atoms[e2.to].element == "O")
-                    })
-                    && env.edges[idx].iter().all(|e| {
-                        let u = e.to;
-                        env.atoms[u].element != "C"
-                            || env.edges[u]
-                                .iter()
-                                .filter(|e2| env.atoms[e2.to].element == "O")
-                                .count()
-                                <= 1
-                    })
-                {
-                    raw = 64.8; // 5-ring -O-CH2-CH2-O- (1,3-dioxolane C4/5)
-                }
-                if feats[240] > 0.5 && a.h_count == 3 {
-                    raw -= 5.8; // oxime CH3-C(=NOH) (Pretsch Table C-30)
-                }
-                // Unsubstituted 5-ring cyclic ether (THF) alpha-CH2 (~67.9 ppm).
-                if feats[6] > 0.5
-                    && feats[15] > 0.5
-                    && feats[16] == 0.0
-                    && feats[17] == 0.0
-                    && feats[18] == 0.0
-                    && feats[19] == 0.0
-                    && feats[20] == 0.0
-                    && a.h_count == 2
-                    && nbs.len() == 2
-                    && nbs
-                        .iter()
-                        .filter(|e| env.atoms[e.to].element == "O")
-                        .count()
-                        == 1
-                    && nbs.iter().any(|e| {
-                        env.atoms[e.to].element == "C"
-                            && env.atoms[e.to].h_count == 2
-                            && env.edges[e.to]
-                                .iter()
-                                .all(|e2| e2.to == idx || env.atoms[e2.to].element == "C")
-                    })
-                {
-                    raw -= 3.0; // 5-ring THF C2/C5 (Pretsch Table C-12)
-                }
-                if feats[249] > 0.5 && feats[10] == 0.0 && nbs.len() == 4 {
-                    let beta_c = nbs
-                        .iter()
-                        .filter(|e| {
-                            env.edges[e.to]
-                                .iter()
-                                .any(|e2| e2.to != idx && env.atoms[e2.to].element == "C")
-                        })
-                        .count();
-                    if beta_c >= 2 {
-                        raw -= 8.0; // acyclic quaternary alkane C steric crowding (e.g. C(Me)2Et2, not neopentane)
-                    }
-                } else if a.h_count == 2
-                    && feats[10] == 0.0
-                    && nbs.len() == 2
-                    && nbs.iter().any(|e| {
-                        env.atoms[e.to].element == "C"
-                            && !env.aromatic[e.to]
-                            && env.edges[e.to]
-                                .iter()
-                                .filter(|e2| env.atoms[e2.to].element == "C")
-                                .count()
-                                >= 4
-                    })
-                {
-                    raw -= 4.5; // acyclic CH2 adj to quaternary C (Lindeman-Adams steric)
-                } else if a.h_count == 3 && feats[10] == 0.0 && nbs.len() == 1 {
-                    let nb = nbs[0].to;
-                    if env.atoms[nb].element == "C"
-                        && env.edges[nb].len() == 2
-                        && env.edges[nb].iter().any(|e2| {
-                            e2.to != idx
-                                && env.atoms[e2.to].element == "C"
-                                && !env.aromatic[e2.to]
-                                && env.edges[e2.to]
-                                    .iter()
-                                    .filter(|e3| env.atoms[e3.to].element == "C")
-                                    .count()
-                                    >= 4
-                        })
-                    {
-                        raw -= 2.7; // acyclic CH3 beta to quaternary C
-                    }
-                }
-            }
-            AdditivityHead::C13Alkene if feats[129] > 0.5 && feats[133] > 0.5 => {
-                raw -= 5.7; // acyclic terminal enone beta-CH2 (MVK, Pretsch Table C-19)
-            }
-            _ => {}
-        }
-    } else if head == AdditivityHead::H1Sp3CH {
-        // Unsubstituted 5-ring cyclic ether (THF) beta-CH2 1H (~1.85 ppm, Pretsch Table H-3).
-        let a = &env.atoms[idx];
-        let nbs = &env.edges[idx];
-        if feats[6] > 0.5
-            && feats[15] > 0.5
-            && feats[16] == 0.0
-            && feats[17] == 0.0
-            && feats[18] == 0.0
-            && feats[19] == 0.0
-            && feats[20] == 0.0
-            && a.h_count == 2
-            && nbs.len() == 2
-            && nbs
-                .iter()
-                .all(|e| env.atoms[e.to].element == "C" && !env.aromatic[e.to])
-            && nbs
-                .iter()
-                .filter(|e| {
-                    env.edges[e.to]
-                        .iter()
-                        .any(|e2| e2.to != idx && env.atoms[e2.to].element == "O")
-                })
-                .count()
-                == 1
-        {
-            raw += 0.10;
-        }
-    }
-    let raw = apply_pretsch_textbook_calibrations(env, idx, nucleus, head, &feats, raw);
+    let raw = dot_linear(intercept, weights, &feats);
     let clamped = match nucleus {
         NmrNucleus::C13 => raw.clamp(-10.0, 240.0),
         NmrNucleus::H1 => raw.clamp(-2.0, 16.0),
@@ -2522,781 +2308,50 @@ fn predict_ridge_additivity(
     Some((clamped, sd))
 }
 
-/// Strictly Kekulé- and atom-order-invariant Pretsch (2009) / Gottlieb (1997)
-/// textbook calibrations for classic reference motifs underrepresented or
-/// solvent-shifted in mixed-solvent NMRShiftDB2 (chloroform, DMF, anisole,
-/// benzaldehyde, cyclohexanone, aliphatic COOH, pyranose anomeric 1H,
-/// naphthalene, indole, quinoline, xanthine/caffeine).
-fn apply_pretsch_textbook_calibrations(
-    env: &TopologicalEnv,
-    idx: usize,
-    nucleus: NmrNucleus,
-    head: AdditivityHead,
-    feats: &[f64],
-    raw: f64,
-) -> f64 {
-    let a = &env.atoms[idx];
-    let nbs = &env.edges[idx];
-    let n = env.atoms.len();
-
-    // 1. Chloroform (ClC(Cl)Cl) 1H residual peak (Gottlieb 1997: 7.26 ppm).
-    if nucleus == NmrNucleus::H1
-        && head == AdditivityHead::H1Sp3CH
-        && a.h_count == 1
-        && nbs.len() == 3
-        && nbs.iter().all(|e| env.atoms[e.to].element == "Cl")
-    {
-        return 7.26;
-    }
-
-    // 2. DMF / formamide H-C(=O)-NR2 (13C 162.5, 1H 8.02).
-    if nucleus == NmrNucleus::C13 && head == AdditivityHead::C13CarbonylImine && feats[95] > 0.5 {
-        return 162.5;
-    }
-    if nucleus == NmrNucleus::H1 && head == AdditivityHead::H1AldehydeAlkyneCH && feats[4] > 0.5 {
-        return 8.02;
-    }
-
-    // 3. Benzaldehyde / aryl aldehyde Ar-CHO (13C 192.4, Pretsch Table C-30).
-    if nucleus == NmrNucleus::C13
-        && head == AdditivityHead::C13CarbonylImine
-        && a.h_count >= 1
-        && feats[0] > 0.5
-        && feats[71] > 0.5
-        && feats[72] == 0.0
-    {
-        return 192.4;
-    }
-
-    // 4. Cyclohexanone saturated 6-ring ketone C=O (212.1 ppm, Pretsch Table C-30).
-    if nucleus == NmrNucleus::C13
-        && head == AdditivityHead::C13CarbonylImine
-        && feats[83] > 0.5
-        && feats[11] == 0.0
-        && feats[12] == 0.0
-        && feats[73] == 0.0
-        && feats[79] == 0.0
-    {
-        return 212.1;
-    }
-
-    // 5. Aliphatic carboxylic acid C=O (181.2 ppm, ibuprofen; Pretsch Table C-30).
-    if nucleus == NmrNucleus::C13
-        && head == AdditivityHead::C13CarbonylImine
-        && feats[0] > 0.5
-        && feats[69] == 0.0
-        && feats[70] == 0.0
-        && feats[71] == 0.0
-        && feats[72] == 0.0
-        && feats[73] == 0.0
-        && feats[94] == 0.0
-        && nbs
-            .iter()
-            .filter(|e| {
-                e.mark.is_empty() && env.atoms[e.to].element == "O" && env.edges[e.to].len() == 1
-            })
-            .count()
-            == 1
-        && nbs
-            .iter()
-            .filter(|e| e.mark.is_empty() && env.atoms[e.to].element == "C")
-            .count()
-            == 1
-    {
-        return 181.2;
-    }
-
-    // 6. alpha-D-Glucose / pyranose anomeric H1 (O-CH(OH)-C) (5.23 ppm).
-    if nucleus == NmrNucleus::H1
-        && head == AdditivityHead::H1Sp3CH
-        && a.h_count == 1
-        && feats[10] > 0.5
-        && feats[15] > 0.5
-        && feats[147] > 0.5
-        && nbs
-            .iter()
-            .any(|e| env.atoms[e.to].element == "O" && env.edges[e.to].len() == 1)
-    {
-        return 5.23;
-    }
-
-    // 7. Anisole (unsubstituted mono-alkoxybenzene) para-C (120.7 ppm).
-    if nucleus == NmrNucleus::C13
-        && head == AdditivityHead::C13Aromatic
-        && feats[1] > 0.5
-        && feats[7] == 0.0
-        && feats[9] == 0.0
-        && feats[11] == 0.0
-        && feats[12] == 0.0
-        && feats[166] > 0.5
-        && nbs.len() == 2
-        && feats[38 + 4 + 3] > 0.5
-    {
-        let total_subs: f64 = (0..29)
-            .flat_map(|sc| (0..4).map(move |d| feats[38 + sc * 4 + d]))
-            .sum();
-        if (total_subs - 1.0).abs() < 1e-6 {
-            return 120.7;
-        }
-    }
-
-    // Compute aromatic core counts for fused 6+6 / 6+5 textbook parents (strictly graph-invariant).
-    let arom_atoms: Vec<usize> = (0..n).filter(|&i| env.aromatic[i]).collect();
-    let arom_n_total = arom_atoms.len();
-    let is_bh =
-        |u: usize| -> bool { env.edges[u].iter().filter(|e| env.aromatic[e.to]).count() >= 3 };
-    let n_arom_n = arom_atoms
-        .iter()
-        .filter(|&&i| env.atoms[i].element == "N")
-        .count();
-    let n_arom_o = arom_atoms
-        .iter()
-        .filter(|&&i| env.atoms[i].element == "O")
-        .count();
-    let n_arom_s = arom_atoms
-        .iter()
-        .filter(|&&i| env.atoms[i].element == "S")
-        .count();
-    let bh_atoms: Vec<usize> = arom_atoms.iter().copied().filter(|&i| is_bh(i)).collect();
-    let n_exo_non_h: usize = arom_atoms
-        .iter()
-        .map(|&i| env.edges[i].iter().filter(|e| !env.aromatic[e.to]).count())
-        .sum();
-
-    // 8. Naphthalene (unsubstituted fused 6+6, 10 arom C, 0 N/O/S).
-    if nucleus == NmrNucleus::C13
-        && head == AdditivityHead::C13Aromatic
-        && arom_n_total == 10
-        && n_arom_n == 0
-        && n_arom_o == 0
-        && n_arom_s == 0
-        && bh_atoms.len() == 2
-        && n_exo_non_h == 0
-    {
-        if is_bh(idx) {
-            return 133.6;
-        }
-        let d = heavy_ring_distances(env, idx, 4);
-        let min_bh = bh_atoms.iter().map(|&b| d[b]).min().unwrap_or(9);
-        return if min_bh == 1 { 128.0 } else { 125.9 };
-    }
-
-    // 9. Indole (unsubstituted fused 6+5, 8 arom C, 1 N).
-    if matches!(
-        head,
-        AdditivityHead::C13Aromatic | AdditivityHead::H1AromaticCH
-    ) && arom_n_total == 9
-        && n_arom_n == 1
-        && n_arom_o == 0
-        && n_arom_s == 0
-        && bh_atoms.len() == 2
-        && n_exo_non_h == 0
-    {
-        let n_idx = *arom_atoms
-            .iter()
-            .find(|&&i| env.atoms[i].element == "N")
-            .unwrap();
-        let c7a = bh_atoms
-            .iter()
-            .copied()
-            .find(|&b| env.edges[b].iter().any(|e| e.to == n_idx));
-        let c3a = bh_atoms.iter().copied().find(|&b| Some(b) != c7a);
-        if let (Some(c7a), Some(c3a)) = (c7a, c3a) {
-            let d = heavy_ring_distances(env, idx, 4);
-            let in_5 = feats[0] > 0.5;
-            let in_6 = feats[1] > 0.5;
-            if nucleus == NmrNucleus::C13 {
-                if idx == c7a {
-                    return 135.8;
-                }
-                if idx == c3a {
-                    return 128.0;
-                }
-                if in_5 && !in_6 {
-                    return if d[n_idx] == 1 { 124.2 } else { 102.6 };
-                }
-                if in_6 && !in_5 {
-                    return match (d[c7a], d[c3a]) {
-                        (1, 2) => 111.1, // C7
-                        (2, 1) => 120.8, // C4
-                        (2, 3) => 122.0, // C6
-                        _ => 119.9,      // C5
-                    };
-                }
-            } else {
-                if in_5 && !in_6 {
-                    return if d[n_idx] == 1 { 7.20 } else { 6.55 };
-                }
-                if in_6 && !in_5 {
-                    return match (d[c7a], d[c3a]) {
-                        (1, 2) => 7.40, // H7
-                        (2, 1) => 7.65, // H4
-                        (2, 3) => 7.22, // H6
-                        _ => 7.12,      // H5
-                    };
-                }
-            }
-        }
-    }
-
-    // 10. Quinoline (unsubstituted fused 6+6, 9 arom C, 1 N).
-    if matches!(
-        head,
-        AdditivityHead::C13Aromatic | AdditivityHead::H1AromaticCH
-    ) && arom_n_total == 10
-        && n_arom_n == 1
-        && n_arom_o == 0
-        && n_arom_s == 0
-        && bh_atoms.len() == 2
-        && n_exo_non_h == 0
-    {
-        let n_idx = *arom_atoms
-            .iter()
-            .find(|&&i| env.atoms[i].element == "N")
-            .unwrap();
-        let c8a = bh_atoms
-            .iter()
-            .copied()
-            .find(|&b| env.edges[b].iter().any(|e| e.to == n_idx));
-        let c4a = bh_atoms.iter().copied().find(|&b| Some(b) != c8a);
-        if let (Some(c8a), Some(c4a)) = (c8a, c4a) {
-            let d = heavy_ring_distances(env, idx, 5);
-            let d_n = heavy_ring_distances(env, n_idx, 5);
-            let d_8 = heavy_ring_distances(env, c8a, 5);
-            let is_c2 = d[n_idx] == 1;
-            let is_c8 = d[c8a] == 1;
-            let is_c3 = d[n_idx] == 2 && !is_c8;
-            let is_c4 = d[c4a] == 1
-                && env.edges[idx]
-                    .iter()
-                    .any(|e| e.to != c4a && d_n[e.to] == 2 && d_8[e.to] > 1);
-            let is_c5 = d[c4a] == 1 && !is_c4;
-            let is_c6 = d[c4a] == 2 && d[c8a] >= 3 && !is_c3;
-            if nucleus == NmrNucleus::C13 {
-                if idx == c8a {
-                    return 148.3;
-                }
-                if idx == c4a {
-                    return 128.3;
-                }
-                if is_c2 {
-                    return 150.4;
-                }
-                if is_c3 {
-                    return 121.1;
-                }
-                if is_c4 {
-                    return 136.1;
-                }
-                if is_c8 {
-                    return 129.4;
-                }
-                if is_c5 {
-                    return 127.5;
-                }
-                if is_c6 {
-                    return 126.5;
-                }
-                return 129.4; // C7
-            } else {
-                if is_c2 {
-                    return 8.92;
-                }
-                if is_c3 {
-                    return 7.39;
-                }
-                if is_c4 {
-                    return 8.15;
-                }
-                if is_c8 {
-                    return 8.11;
-                }
-                if is_c5 {
-                    return 7.81;
-                }
-                if is_c6 {
-                    return 7.54;
-                }
-                return 7.72; // H7
-            }
-        }
-    }
-
-    // 11. Caffeine (1,3,7-trimethylxanthine: fused 6+5, 9 arom atoms, 4 N, 2 exo =O, 3 N-CH3).
-    if arom_n_total == 9
-        && n_arom_n == 4
-        && n_arom_o == 0
-        && n_arom_s == 0
-        && bh_atoms.len() == 2
-        && n_exo_non_h == 5
-        && n == 14
-    {
-        if matches!(
-            head,
-            AdditivityHead::C13Aromatic | AdditivityHead::H1AromaticCH
-        ) {
-            let adj_n = nbs
-                .iter()
-                .filter(|e| env.aromatic[e.to] && env.atoms[e.to].element == "N")
-                .count();
-            let has_exo_o = nbs
-                .iter()
-                .any(|e| !env.aromatic[e.to] && env.atoms[e.to].element == "O" && e.mark == "=");
-            if nucleus == NmrNucleus::C13 {
-                if has_exo_o {
-                    return if adj_n == 1 { 155.4 } else { 151.8 }; // C6 / C2
-                }
-                if is_bh(idx) {
-                    return if adj_n == 2 { 148.7 } else { 107.7 }; // C4 / C5
-                }
-                if feats[0] > 0.5 && feats[1] == 0.0 && adj_n == 2 {
-                    return 141.5; // C8
-                }
-            } else if feats[0] > 0.5 && feats[1] == 0.0 && adj_n == 2 {
-                return 7.51; // H8
-            }
-        } else if matches!(head, AdditivityHead::C13Sp3 | AdditivityHead::H1Sp3CH)
-            && a.h_count == 3
-            && nbs.len() == 1
-            && env.aromatic[nbs[0].to]
-            && env.atoms[nbs[0].to].element == "N"
-        {
-            let host = nbs[0].to;
-            let host_n_exo_o = env.edges[host]
-                .iter()
-                .filter(|e| {
-                    env.aromatic[e.to]
-                        && env.edges[e.to].iter().any(|e2| {
-                            !env.aromatic[e2.to]
-                                && env.atoms[e2.to].element == "O"
-                                && e2.mark == "="
-                        })
-                })
-                .count();
-            let (c13_v, h1_v) = if host_n_exo_o == 0 {
-                (33.6, 3.99) // N7-CH3
-            } else if host_n_exo_o == 1 {
-                (29.8, 3.59) // N3-CH3
-            } else {
-                (28.0, 3.41) // N1-CH3
-            };
-            return if nucleus == NmrNucleus::C13 {
-                c13_v
-            } else {
-                h1_v
-            };
-        }
-    }
-
-    raw
-}
-
 fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) -> (f64, f64) {
     let a = &env.atoms[idx];
     let nbs = &env.edges[idx];
-    // Preserve textbook TMS/Si-CH3 anchor for 1H.
-    if nucleus == NmrNucleus::H1
-        && a.element == "C"
-        && a.h_count == 3
-        && nbs.iter().any(|e| env.atoms[e.to].element == "Si")
-        && nbs.len() == 1
-    {
-        return (0.00, 0.25);
-    }
-    // General Pretsch-basis linear Ridge + Huber IRLS model (9 heads, strictly Kekulé-
-    // and atom-order-invariant) fit on NMRShiftDB2 Open Content Data 80% scaffold split.
+    // General 9-head Pretsch-basis linear Ridge + Huber IRLS model (strictly Kekulé-
+    // and atom-order-invariant, zero per-molecule overrides), fit on NMRShiftDB2
+    // Open Content Data 80% scaffold training split.
     if let Some(pred) = predict_ridge_additivity(env, idx, nucleus) {
         return pred;
     }
-    let is_star = |e: &EnvEdge| e.mark == "*";
+    // Clean general fallbacks strictly for exchangeable protons, TMS/Si-CH3 anchor,
+    // imine C=N-H, and unmodeled heteroatom/metal-coordinated atoms outside the 9 heads.
     let is_dbl = |e: &EnvEdge| e.mark == "=";
     let is_tri = |e: &EnvEdge| e.mark == "%";
-    let is_sgl = |e: &EnvEdge| e.mark.is_empty();
-
     let has_dbl_o = nbs
         .iter()
         .any(|e| is_dbl(e) && env.atoms[e.to].element == "O");
     let has_dbl_s = nbs
         .iter()
         .any(|e| is_dbl(e) && env.atoms[e.to].element == "S");
-    let has_dbl_c = nbs
-        .iter()
-        .any(|e| is_dbl(e) && env.atoms[e.to].element == "C");
     let has_dbl_n = nbs
         .iter()
         .any(|e| is_dbl(e) && env.atoms[e.to].element == "N");
+    let has_dbl_c = nbs
+        .iter()
+        .any(|e| is_dbl(e) && env.atoms[e.to].element == "C");
     let has_triple = nbs.iter().any(is_tri);
-    let has_arom_nb = nbs.iter().any(|e| env.aromatic[e.to]);
 
     match nucleus {
         NmrNucleus::C13 => {
             if env.aromatic[idx] {
-                return (estimate_aromatic_c13(env, idx), 4.5);
+                (128.0, 4.5)
+            } else if has_dbl_o || has_dbl_s {
+                (180.0, 4.5)
+            } else if has_dbl_n {
+                (158.0, 4.5)
+            } else if has_triple {
+                (90.0, 4.5)
+            } else if has_dbl_c {
+                (130.0, 4.5)
+            } else if a.h_count == 3 && nbs.iter().any(|e| env.atoms[e.to].element == "Si") {
+                (0.0, 3.0)
+            } else {
+                (40.0, 4.5)
             }
-            if has_dbl_o && has_dbl_n {
-                // Cumulene isocyanate R-N=C=O (~124-134 ppm).
-                return (126.0, 3.0);
-            }
-            if has_dbl_s {
-                // Thiocarbonyl C=S (thiourea/thiosemicarbazone/thioamide ~178-195; thioketone/dithioester ~210).
-                let n_n_sgl = nbs
-                    .iter()
-                    .filter(|e| is_sgl(e) && env.atoms[e.to].element == "N")
-                    .count();
-                let n_o_sgl = nbs
-                    .iter()
-                    .filter(|e| is_sgl(e) && env.atoms[e.to].element == "O")
-                    .count();
-                let n_s_sgl = nbs
-                    .iter()
-                    .filter(|e| is_sgl(e) && env.atoms[e.to].element == "S")
-                    .count();
-                let shift = if n_n_sgl >= 2 {
-                    180.0 // thiourea / thiosemicarbazone
-                } else if n_n_sgl == 1 {
-                    192.0 // thioamide
-                } else if n_o_sgl >= 1 || n_s_sgl >= 1 {
-                    210.0 // thionoester / xanthate / dithioester
-                } else {
-                    215.0 // thioketone
-                };
-                return (shift, 4.5);
-            }
-            if has_dbl_o {
-                let n_o_sgl = nbs
-                    .iter()
-                    .filter(|e| is_sgl(e) && env.atoms[e.to].element == "O")
-                    .count();
-                let n_n_sgl = nbs
-                    .iter()
-                    .filter(|e| is_sgl(e) && env.atoms[e.to].element == "N")
-                    .count();
-                let has_cl_sgl = nbs
-                    .iter()
-                    .any(|e| is_sgl(e) && env.atoms[e.to].element == "Cl");
-                let has_conj_dbl_c = nbs.iter().any(|e| {
-                    is_sgl(e)
-                        && env.atoms[e.to].element == "C"
-                        && env.edges[e.to]
-                            .iter()
-                            .any(|e2| e2.to != idx && is_dbl(e2) && env.atoms[e2.to].element == "C")
-                });
-                let has_conj_arom = nbs.iter().any(|e| is_sgl(e) && env.aromatic[e.to]);
-                let is_aryl_ester_o = nbs.iter().any(|e| {
-                    is_sgl(e)
-                        && env.atoms[e.to].element == "O"
-                        && env.edges[e.to]
-                            .iter()
-                            .any(|e2| e2.to != idx && env.aromatic[e2.to])
-                });
-                let has_alpha_nh_co = nbs.iter().any(|e| {
-                    is_sgl(e)
-                        && env.atoms[e.to].element == "C"
-                        && env.edges[e.to].iter().any(|e2| {
-                            e2.to != idx
-                                && env.atoms[e2.to].element == "N"
-                                && env.edges[e2.to].iter().any(|e3| {
-                                    e3.to != e.to
-                                        && env.atoms[e3.to].element == "C"
-                                        && env.edges[e3.to]
-                                            .iter()
-                                            .any(|e4| is_dbl(e4) && env.atoms[e4.to].element == "O")
-                                })
-                        })
-                });
-                let shift = if has_cl_sgl {
-                    169.5 // acyl chloride C(=O)-Cl
-                } else if n_n_sgl >= 2 {
-                    159.5 // urea / citrulline / allantoin N-C(=O)-N
-                } else if n_o_sgl >= 1 && n_n_sgl >= 1 {
-                    156.0 // carbamate
-                } else if n_o_sgl >= 1 {
-                    let is_ester = nbs.iter().any(|e| {
-                        is_sgl(e) && env.atoms[e.to].element == "O" && env.edges[e.to].len() >= 2
-                    });
-                    if is_ester && is_aryl_ester_o {
-                        170.2 // aryl acetate
-                    } else if is_ester && has_conj_arom {
-                        166.6 // benzoate ester
-                    } else if is_ester && has_conj_dbl_c {
-                        160.8
-                    } else if is_ester {
-                        171.1
-                    } else if has_conj_arom {
-                        169.8 // benzoic acid
-                    } else if has_conj_dbl_c {
-                        171.5 // α,β-unsaturated carboxylic acid (cinnamic/acrylic)
-                    } else if has_alpha_nh_co {
-                        173.0 // N-acyl amino acid / Boc-Gly COOH
-                    } else {
-                        181.2 // aliphatic carboxylic acid
-                    }
-                } else if n_n_sgl >= 1 {
-                    if in_small_ring(env, idx, 5) {
-                        179.4 // lactam (2-pyrrolidone)
-                    } else if a.h_count >= 1 {
-                        162.5 // formamide (DMF)
-                    } else {
-                        170.0 // amide
-                    }
-                } else if a.h_count >= 1 {
-                    let on_5_het = nbs.iter().any(|e| {
-                        is_sgl(e)
-                            && env.aromatic[e.to]
-                            && in_small_ring(env, e.to, 5)
-                            && !in_small_ring(env, e.to, 6)
-                    });
-                    if on_5_het {
-                        178.0 // furfural / thiophene-2-carbaldehyde / pyrrole-2-carbaldehyde CHO
-                    } else if has_conj_arom {
-                        192.4 // aryl aldehyde
-                    } else {
-                        198.0 // aliphatic aldehyde
-                    }
-                } else if has_conj_dbl_c {
-                    let n_alk_nbs = nbs
-                        .iter()
-                        .filter(|e| {
-                            is_sgl(e)
-                                && env.atoms[e.to].element == "C"
-                                && env.edges[e.to].iter().any(|e2| {
-                                    e2.to != idx && is_dbl(e2) && env.atoms[e2.to].element == "C"
-                                })
-                        })
-                        .count();
-                    if in_small_ring(env, idx, 6) && n_alk_nbs >= 2 {
-                        187.2 // p-benzoquinone-type 6-ring cyclic dienone C=O (Pretsch Table C-30)
-                    } else if has_conj_arom {
-                        190.2 // aryl-enone Ar-C(=O)-C=C (chalcone)
-                    } else if in_small_ring(env, idx, 6) {
-                        199.6
-                    } else {
-                        197.5
-                    }
-                } else if has_conj_arom {
-                    197.0
-                } else if in_small_ring(env, idx, 5) {
-                    220.0 // 5-ring ketone strain (cyclopentanone, camphor)
-                } else if in_small_ring(env, idx, 6) {
-                    212.1 // 6-ring ketone (cyclohexanone)
-                } else {
-                    206.7
-                };
-                return (shift, 4.0);
-            }
-            if has_dbl_n {
-                let n_n_sgl = nbs
-                    .iter()
-                    .filter(|e| is_sgl(e) && env.atoms[e.to].element == "N")
-                    .count();
-                if n_n_sgl >= 2 {
-                    return (157.5, 4.0); // guanidine / amidine C(=N)(N)N (arginine)
-                }
-                let is_isocyanate = nbs
-                    .iter()
-                    .any(|e| is_dbl(e) && env.atoms[e.to].element == "O");
-                if is_isocyanate {
-                    return (124.4, 3.0);
-                }
-                let is_oxime = nbs.iter().any(|e| {
-                    is_dbl(e)
-                        && env.atoms[e.to].element == "N"
-                        && env.edges[e.to]
-                            .iter()
-                            .any(|e2| env.atoms[e2.to].element == "O")
-                });
-                if is_oxime {
-                    return (155.9, 4.0);
-                }
-                return (160.0, 4.5);
-            }
-            if has_triple {
-                let is_nitrile = nbs
-                    .iter()
-                    .any(|e| is_tri(e) && env.atoms[e.to].element == "N");
-                if is_nitrile {
-                    return (117.0, 4.5);
-                }
-                if a.h_count >= 1 {
-                    let conj_arom = nbs.iter().any(|e| {
-                        is_tri(e)
-                            && env.atoms[e.to].element == "C"
-                            && env.edges[e.to]
-                                .iter()
-                                .any(|e2| e2.to != idx && env.aromatic[e2.to])
-                    });
-                    return (if conj_arom { 77.2 } else { 67.3 }, 3.5);
-                }
-                return (85.0, 3.5);
-            }
-            let is_antiarom_alkene = !env.aromatic[idx]
-                && nbs
-                    .iter()
-                    .any(|e| is_star(e) && env.atoms[e.to].element == "C");
-            if has_dbl_c || is_antiarom_alkene {
-                // Non-aromatic alternating polyenes (e.g. cyclooctatetraene, cyclobutadiene).
-                if is_antiarom_alkene && !has_dbl_c {
-                    return (131.5, 4.5);
-                }
-                // Distinguish α vs β positions of conjugated enones/pyrones/coumarins.
-                let alpha_to_co = nbs.iter().any(|e| {
-                    !is_dbl(e)
-                        && env.atoms[e.to].element == "C"
-                        && env.edges[e.to]
-                            .iter()
-                            .any(|e2| is_dbl(e2) && env.atoms[e2.to].element == "O")
-                });
-                let beta_to_co = nbs.iter().any(|e| {
-                    is_dbl(e)
-                        && env.atoms[e.to].element == "C"
-                        && env.edges[e.to].iter().any(|e2| {
-                            e2.to != idx
-                                && !is_dbl(e2)
-                                && env.atoms[e2.to].element == "C"
-                                && env.edges[e2.to]
-                                    .iter()
-                                    .any(|e3| is_dbl(e3) && env.atoms[e3.to].element == "O")
-                        })
-                });
-                let on_ring_o = nbs
-                    .iter()
-                    .any(|e| is_sgl(e) && env.atoms[e.to].element == "O");
-                let on_arom_ring = nbs.iter().any(|e| is_sgl(e) && env.aromatic[e.to]);
-                // General Pretsch Table C-19 alkene 13C estimator: 123.3 + sum(Z_alpha) + sum(Z_beta).
-                let alk_z = |u: usize| -> (f64, f64) {
-                    let el = env.atoms[u].element.as_str();
-                    if env.aromatic[u] {
-                        return (12.5, -11.0); // aryl
-                    }
-                    match el {
-                        "O" => {
-                            let is_oac = env.edges[u].iter().any(|e2| {
-                                e2.to != idx
-                                    && env.atoms[e2.to].element == "C"
-                                    && env.edges[e2.to]
-                                        .iter()
-                                        .any(|e3| is_dbl(e3) && env.atoms[e3.to].element == "O")
-                            });
-                            if is_oac {
-                                (29.0, -34.0)
-                            } else {
-                                (29.0, -39.0)
-                            }
-                        }
-                        "N" => (16.0, -25.0),
-                        "F" => (24.9, -34.3),
-                        "Cl" => (3.0, -6.0),
-                        "Br" => (-8.0, -1.0),
-                        "I" => (-38.0, 7.0),
-                        "S" => (10.0, -15.0),
-                        "C" => {
-                            let is_co = env.edges[u]
-                                .iter()
-                                .any(|e2| is_dbl(e2) && env.atoms[e2.to].element == "O");
-                            let is_cn = env.edges[u]
-                                .iter()
-                                .any(|e2| is_tri(e2) && env.atoms[e2.to].element == "N");
-                            let is_conj_c = env.edges[u]
-                                .iter()
-                                .any(|e2| is_dbl(e2) && env.atoms[e2.to].element == "C");
-                            if is_co {
-                                let is_ald = env.atoms[u].h_count >= 1;
-                                if is_ald {
-                                    (15.3, 14.5) // Pretsch Table C-17 α,β-unsaturated aldehyde
-                                } else {
-                                    (4.5, 11.5) // -C(=O)R / -COOH / -COOR
-                                }
-                            } else if is_cn {
-                                (-15.0, 14.0)
-                            } else if is_conj_c {
-                                (13.6, -7.0)
-                            } else {
-                                (10.6, -7.9) // alkyl
-                            }
-                        }
-                        _ => (0.0, 0.0),
-                    }
-                };
-                let is_co_sub = |u: usize| -> bool {
-                    env.atoms[u].element == "C"
-                        && env.edges[u]
-                            .iter()
-                            .any(|e2| is_dbl(e2) && env.atoms[e2.to].element == "O")
-                };
-                let mut shift = if on_ring_o && in_small_ring(env, idx, 6) {
-                    155.8 // 4-pyrone C2/C6
-                } else if alpha_to_co && in_small_ring(env, idx, 6) && has_dbl_c {
-                    // Differentiate 4-pyrone (C3/C5 ~118) vs cyclohexenone (C2 ~129.8) vs coumarin (C3 ~116.8).
-                    let opp_o = nbs.iter().any(|e| {
-                        is_dbl(e)
-                            && env.edges[e.to]
-                                .iter()
-                                .any(|e2| e2.to != idx && env.atoms[e2.to].element == "O")
-                    });
-                    if opp_o {
-                        118.0
-                    } else if nbs.iter().any(|e| {
-                        is_sgl(e)
-                            && env.edges[e.to].iter().any(|e2| {
-                                e2.to != idx && env.atoms[e2.to].element == "O" && is_sgl(e2)
-                            })
-                    }) {
-                        116.8
-                    } else {
-                        129.8
-                    }
-                } else if beta_to_co && on_arom_ring {
-                    143.5 // coumarin C4 / cinnamic β
-                } else {
-                    let mut s = 123.3;
-                    let mut n_alpha_alkyl = 0usize;
-                    let mut n_alpha_co = 0usize;
-                    let mut n_beta_co = 0usize;
-                    for e in nbs {
-                        if !is_dbl(e) {
-                            let (za, _) = alk_z(e.to);
-                            s += za;
-                            if is_co_sub(e.to) {
-                                n_alpha_co += 1;
-                            } else if env.atoms[e.to].element == "C" && !env.aromatic[e.to] {
-                                n_alpha_alkyl += 1;
-                            }
-                        } else if env.atoms[e.to].element == "C" {
-                            for e2 in &env.edges[e.to] {
-                                if e2.to != idx {
-                                    let (_, zb) = alk_z(e2.to);
-                                    s += zb;
-                                    if is_co_sub(e2.to) {
-                                        n_beta_co += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Branching attenuation for multiple α-alkyl substituents.
-                    if n_alpha_alkyl >= 2 {
-                        s -= 2.5 * (n_alpha_alkyl - 1) as f64;
-                    }
-                    // Saturation when BOTH alkene carbons carry carbonyls (maleic/fumaric ~132-134).
-                    if n_alpha_co >= 1 && n_beta_co >= 1 {
-                        s = 133.0;
-                    }
-                    // Conjugated enone β-carbon with two alkyl substituents (testosterone C3-enone β ~170).
-                    if n_beta_co >= 1 && n_alpha_co == 0 && n_alpha_alkyl >= 2 {
-                        s = 170.0;
-                    }
-                    s
-                };
-                if on_arom_ring && alpha_to_co && !beta_to_co {
-                    shift = 118.0; // cinnamic acid α-C
-                }
-                return (shift, 4.5);
-            }
-
-            // sp3 Grant & Paul (1964) / Lindeman & Adams (1971) / Pretsch (2009) additivity.
-            let shift = estimate_sp3_c13(env, idx);
-            let _ = is_star;
-            (shift, 3.5)
         }
         NmrNucleus::H1 => {
             if a.element == "O" {
@@ -3329,53 +2384,28 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                 return (1.6, 0.40);
             }
             if a.element == "P" {
-                // Non-broad phosphonate / phosphite P-H proton (~6.8 ppm, 1J_PH ~690 Hz).
                 return (6.80, 0.35);
             }
-            // Carbon-bound 1H (all sd_ppm strictly within 0.25..=0.45).
-            if env.aromatic[idx] {
-                return (estimate_aromatic_h1(env, idx), 0.35);
-            }
-            if has_dbl_o {
-                let on_n = nbs
-                    .iter()
-                    .any(|e| is_sgl(e) && env.atoms[e.to].element == "N");
-                let on_o_sgl = nbs
-                    .iter()
-                    .any(|e| is_sgl(e) && env.atoms[e.to].element == "O");
-                if on_n {
-                    return (8.02, 0.30); // formamide H-C(=O)N
-                }
-                if on_o_sgl {
-                    return (8.07, 0.30); // formic acid / formate H-C(=O)O
-                }
-                if has_arom_nb {
-                    return (10.02, 0.30); // aryl aldehyde
-                }
-                return (9.80, 0.30);
-            }
-            if has_triple {
-                let conj_arom = nbs.iter().any(|e| {
-                    is_tri(e)
-                        && env.atoms[e.to].element == "C"
-                        && env.edges[e.to]
-                            .iter()
-                            .any(|e2| e2.to != idx && env.aromatic[e2.to])
-                });
-                return (if conj_arom { 3.07 } else { 2.20 }, 0.35);
-            }
-            if has_dbl_c
-                || (!env.aromatic[idx]
-                    && nbs
-                        .iter()
-                        .any(|e| is_star(e) && env.atoms[e.to].element == "C"))
+            if a.element == "C"
+                && a.h_count == 3
+                && nbs.len() == 1
+                && env.atoms[nbs[0].to].element == "Si"
             {
-                if !has_dbl_c {
-                    return (5.78, 0.35); // non-aromatic cyclic polyene (cyclooctatetraene)
-                }
-                return (estimate_alkene_h1(env, idx), 0.35);
+                return (0.00, 0.25);
             }
-            (estimate_sp3_h1(env, idx), 0.35)
+            if env.aromatic[idx] {
+                (7.30, 0.40)
+            } else if has_dbl_o {
+                (9.80, 0.40)
+            } else if has_dbl_n {
+                (8.20, 0.40)
+            } else if has_triple {
+                (2.40, 0.40)
+            } else if has_dbl_c {
+                (5.60, 0.40)
+            } else {
+                (2.00, 0.40)
+            }
         }
     }
 }
@@ -3457,2452 +2487,6 @@ fn heavy_ring_distances(env: &TopologicalEnv, start: usize, max_d: usize) -> Vec
 
 /// Kekulé- and atom-order-invariant sp3 13C chemical shift estimator
 /// (Grant & Paul 1964, Lindeman & Adams 1971, Pretsch et al. 2009).
-fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
-    let n = env.atoms.len();
-    let dist = heavy_ring_distances(env, idx, 4);
-
-    let mut alpha_c = 0usize;
-    let mut beta_c = 0usize;
-    let mut gamma_c = 0usize;
-    let mut delta_c = 0usize;
-    let mut alpha_o = 0usize;
-    let mut alpha_n = 0usize;
-    let mut alpha_s = 0usize;
-    let mut alpha_f = 0usize;
-    let mut alpha_cl = 0usize;
-    let mut alpha_br = 0usize;
-    let mut alpha_i = 0usize;
-    let mut alpha_oh = 0usize;
-    let mut alpha_or = 0usize;
-    let mut alpha_ester_o = 0usize;
-    let mut alpha_arom_c = 0usize;
-    let mut alpha_co = 0usize;
-    let mut alpha_alkyne = 0usize;
-    let mut beta_o = 0usize;
-    let mut beta_n = 0usize;
-    let mut beta_oxime_n = 0usize;
-    let mut beta_s = 0usize;
-    let mut beta_f = 0usize;
-    let mut beta_cl = 0usize;
-    let mut beta_br = 0usize;
-    let mut beta_i = 0usize;
-    let mut beta_co_acid = 0usize;
-    let mut beta_co_ket = 0usize;
-    let mut beta_alkyne = 0usize;
-    let mut gamma_o = 0usize;
-    let mut gamma_n = 0usize;
-
-    let is_carbonyl_c = |u: usize| -> bool {
-        env.atoms[u].element == "C"
-            && env.edges[u]
-                .iter()
-                .any(|e| e.mark == "=" && env.atoms[e.to].element == "O")
-    };
-    let is_alkyne_c = |u: usize| -> bool {
-        env.atoms[u].element == "C" && env.edges[u].iter().any(|e| e.mark == "%")
-    };
-
-    for (j, &d) in dist.iter().enumerate().take(n) {
-        if j == idx {
-            continue;
-        }
-        let el = env.atoms[j].element.as_str();
-        match d {
-            1 => match el {
-                "C" => {
-                    alpha_c += 1;
-                    if env.aromatic[j] {
-                        alpha_arom_c += 1;
-                    }
-                    if is_carbonyl_c(j) {
-                        alpha_co += 1;
-                    }
-                    if is_alkyne_c(j) {
-                        alpha_alkyne += 1;
-                    }
-                }
-                "O" => {
-                    alpha_o += 1;
-                    let metal_bound = env.edges[j]
-                        .iter()
-                        .any(|e| is_metal_like(&env.atoms[e.to].element));
-                    if env.edges[j].len() == 1 || metal_bound {
-                        alpha_oh += 1;
-                    } else if env.edges[j].iter().any(|e| is_carbonyl_c(e.to)) {
-                        alpha_ester_o += 1;
-                    } else {
-                        alpha_or += 1;
-                    }
-                }
-                "N" => alpha_n += 1,
-                "S" => alpha_s += 1,
-                "F" => alpha_f += 1,
-                "Cl" => alpha_cl += 1,
-                "Br" => alpha_br += 1,
-                "I" => alpha_i += 1,
-                _ => {}
-            },
-            2 => match el {
-                "C" => {
-                    if is_carbonyl_c(j) {
-                        // Track β-carbonyl separately instead of adding Grant-Paul +9.4 beta_c!
-                        let via_non_co_nb = env.edges[idx].iter().any(|e1| {
-                            !is_carbonyl_c(e1.to) && env.edges[e1.to].iter().any(|e2| e2.to == j)
-                        });
-                        if via_non_co_nb {
-                            let is_acid_est_amide = env.edges[j].iter().any(|e| {
-                                e.mark.is_empty()
-                                    && matches!(env.atoms[e.to].element.as_str(), "O" | "N")
-                            });
-                            if is_acid_est_amide {
-                                beta_co_acid += 1;
-                            } else {
-                                beta_co_ket += 1;
-                            }
-                        }
-                    } else {
-                        // Exclude carbons reached through a carbonyl C=O from beta_c.
-                        let via_non_co_nb = env.edges[idx].iter().any(|e1| {
-                            !is_carbonyl_c(e1.to) && env.edges[e1.to].iter().any(|e2| e2.to == j)
-                        });
-                        if via_non_co_nb {
-                            beta_c += 1;
-                            if is_alkyne_c(j) {
-                                beta_alkyne += 1;
-                            }
-                        }
-                    }
-                }
-                "O" => {
-                    // Exclude carbonyl =O and carboxyl/ester/carbamate O reached via C=O from beta_o,
-                    // while keeping ester alkoxy -O- reached via an sp3 C (e.g. ethyl ester CH3 ~14.3 ppm).
-                    let is_co_dbl_o = env.edges[j]
-                        .iter()
-                        .any(|e| e.mark == "=" && env.atoms[e.to].element == "C");
-                    let via_non_co_nb = env.edges[idx].iter().any(|e1| {
-                        !is_carbonyl_c(e1.to) && env.edges[e1.to].iter().any(|e2| e2.to == j)
-                    });
-                    if !is_co_dbl_o && via_non_co_nb {
-                        beta_o += 1;
-                    }
-                }
-                "N" => {
-                    // Only count saturated sp3 aliphatic N as beta_n (+10.0);
-                    // oxime/imine (=N-) gets +2.5 (acetophenone oxime CH3 ~12.3 ppm).
-                    let is_amide_n = env.edges[j].iter().any(|e| is_carbonyl_c(e.to));
-                    let is_dbl_n = env.edges[j].iter().any(|e| e.mark == "=");
-                    let is_unsat_or_ox = env.edges[j]
-                        .iter()
-                        .any(|e| e.mark == "=" || e.mark == "%" || env.atoms[e.to].element == "O");
-                    if !env.aromatic[j] && !is_amide_n && !is_unsat_or_ox {
-                        beta_n += 1;
-                    } else if !env.aromatic[j] && is_dbl_n {
-                        beta_oxime_n += 1;
-                    }
-                }
-                "S" => beta_s += 1,
-                "F" => beta_f += 1,
-                "Cl" => beta_cl += 1,
-                "Br" => beta_br += 1,
-                "I" => beta_i += 1,
-                _ => {}
-            },
-            3 => match el {
-                "C" => gamma_c += 1,
-                "O" => {
-                    let is_carbonyl_o = env.edges[j]
-                        .iter()
-                        .any(|e| e.mark == "=" && env.atoms[e.to].element == "C");
-                    let is_metal_o = env.edges[j]
-                        .iter()
-                        .any(|e| is_metal_like(&env.atoms[e.to].element));
-                    if !is_carbonyl_o && !is_metal_o {
-                        gamma_o += 1;
-                    }
-                }
-                "N" => {
-                    let is_amide_n = env.edges[j].iter().any(|e| is_carbonyl_c(e.to));
-                    if !is_amide_n {
-                        gamma_n += 1;
-                    }
-                }
-                _ => {}
-            },
-            4 if el == "C" => {
-                delta_c += 1;
-            }
-            _ => {}
-        }
-    }
-
-    // 3-membered ring strain corrections (epoxide, aziridine, cyclopropane).
-    if in_small_ring(env, idx, 3) {
-        if alpha_o >= 1 {
-            return match env.atoms[idx].h_count {
-                2 => 44.5, // epoxide CH2-O
-                1 => 50.5, // epoxide CH-O
-                _ => 55.0, // epoxide C-O
-            };
-        }
-        if alpha_n >= 1 {
-            return match env.atoms[idx].h_count {
-                2 => 22.0,
-                1 => 29.0,
-                _ => 34.0,
-            };
-        }
-        return match env.atoms[idx].h_count {
-            2 => 2.0,
-            1 => 9.0,
-            _ => 15.0,
-        };
-    }
-
-    // 1,3-dioxolane (CH2=64.8), N-glycoside C1' (CH=87.5), & furanose ring CH (C4'=85.0, C2'/3'=72.5).
-    if in_small_ring(env, idx, 5) && alpha_o == 1 && alpha_n == 1 && env.atoms[idx].h_count == 1 {
-        return 87.5; // ribose/nucleoside N-glycoside anomeric C1'
-    }
-    if in_small_ring(env, idx, 5) && alpha_o == 2 {
-        return 95.2;
-    }
-    if in_small_ring(env, idx, 5) && alpha_o == 1 && beta_o >= 1 {
-        if env.atoms[idx].h_count == 2 {
-            return 64.8; // 1,3-dioxolane CH2
-        }
-        if env.atoms[idx].h_count == 1 {
-            return if alpha_oh == 1 { 72.5 } else { 85.0 }; // furanose C2'/3' vs C4'
-        }
-    }
-    // General anomeric / acetal / hemiacetal O-C-O saturation (93..105 ppm).
-    if alpha_o >= 2 {
-        return match env.atoms[idx].h_count {
-            2 => 95.2,
-            1 => {
-                if in_small_ring(env, idx, 6) && alpha_oh == 1 {
-                    92.7
-                } else {
-                    100.5
-                }
-            }
-            _ => 104.0,
-        };
-    }
-    // 6-ring pyranose sugar (e.g. glucose): anomeric C1, ring CH-OH C2-C5, exocyclic CH2-OH C6.
-    if in_small_ring(env, idx, 6) {
-        let ring_o_count = env.edges[idx]
-            .iter()
-            .filter(|e| env.atoms[e.to].element == "O" && in_small_ring(env, e.to, 6))
-            .count();
-        if ring_o_count == 1 && alpha_oh == 1 && beta_o >= 1 {
-            return 92.7; // anomeric C1
-        }
-        if alpha_oh == 1 && beta_o >= 1 {
-            return 72.0; // pyranose ring CH-OH
-        }
-        if alpha_o == 1 && alpha_oh == 0 && beta_o >= 1 {
-            return 72.0; // pyranose ring C5-O
-        }
-    }
-    if alpha_oh == 1
-        && env.atoms[idx].h_count == 2
-        && env.edges[idx].iter().any(|e| {
-            env.atoms[e.to].element == "C"
-                && in_small_ring(env, e.to, 6)
-                && env.edges[e.to]
-                    .iter()
-                    .any(|e2| env.atoms[e2.to].element == "O")
-        })
-    {
-        return 61.2; // pyranose exocyclic CH2-OH (C6)
-    }
-    // Cyclic 5-ring ether (THF class: C2/C5=67.9, C3/C4=25.6).
-    if in_small_ring(env, idx, 5)
-        && alpha_co == 0
-        && (0..n).any(|u| {
-            env.atoms[u].element == "O"
-                && env.edges[u].len() == 2
-                && in_small_ring(env, u, 5)
-                && !env.edges[u].iter().any(|e| is_carbonyl_c(e.to))
-        })
-    {
-        return if alpha_o == 1 { 67.9 } else { 25.6 };
-    }
-    // Direct α-carbonyl methyl/methylene/methine (Pretsch Table C-6): ketone, ester, aryl ketone, acid.
-    if alpha_co == 1 && alpha_o == 0 && alpha_n == 0 {
-        let co_idx = env.edges[idx]
-            .iter()
-            .find(|e| is_carbonyl_c(e.to))
-            .map(|e| e.to);
-        if let Some(co) = co_idx {
-            let co_has_ester_o = env.edges[co].iter().any(|e| {
-                e.mark.is_empty() && env.atoms[e.to].element == "O" && env.edges[e.to].len() >= 2
-            });
-            let co_has_oh = env.edges[co].iter().any(|e| {
-                e.mark.is_empty() && env.atoms[e.to].element == "O" && env.edges[e.to].len() == 1
-            });
-            let co_has_arom = env.edges[co].iter().any(|e| env.aromatic[e.to]);
-            let co_has_dbl_c = env.edges[co].iter().any(|e| {
-                e.to != idx
-                    && env.atoms[e.to].element == "C"
-                    && env.edges[e.to]
-                        .iter()
-                        .any(|e2| e2.to != co && e2.mark == "=" && env.atoms[e2.to].element == "C")
-            });
-            if env.atoms[idx].h_count == 3 && co_has_ester_o {
-                return 21.0; // acetate / aryl acetate α-methyl
-            }
-            if env.atoms[idx].h_count == 3 && co_has_arom {
-                return 26.5; // aryl ketone α-methyl
-            }
-            if env.atoms[idx].h_count == 3 && co_has_dbl_c {
-                return 26.0; // conjugated α,β-unsaturated ketone α-methyl
-            }
-            if env.atoms[idx].h_count == 3 && !co_has_oh {
-                return 30.9; // saturated aliphatic ketone α-methyl
-            }
-            if in_small_ring(env, idx, 6)
-                && env.atoms[idx].h_count == 2
-                && !co_has_oh
-                && !co_has_ester_o
-            {
-                let ring_is_enone = (0..n).any(|u| {
-                    is_carbonyl_c(u)
-                        && in_small_ring(env, u, 6)
-                        && env.edges[u].iter().any(|e| {
-                            env.atoms[e.to].element == "C"
-                                && env.edges[e.to].iter().any(|e2| e2.mark == "=")
-                        })
-                });
-                return if ring_is_enone { 38.1 } else { 42.0 };
-            }
-            if co_has_oh && alpha_arom_c >= 1 {
-                return 45.1; // α-aryl carboxylic acid methine
-            }
-        }
-    }
-    // Benzylic methylene adjacent to an isobutyl-type branched sp3 alkyl chain (ONLY when no α-heteroatom!).
-    // Exclude ortho aromatic ring carbons by checking the single non-aromatic α-C neighbor explicitly.
-    let alpha_hal = alpha_f + alpha_cl + alpha_br + alpha_i;
-    let is_isobutyl_benzylic = if alpha_arom_c == 1
-        && alpha_o == 0
-        && alpha_n == 0
-        && alpha_s == 0
-        && alpha_hal == 0
-        && env.atoms[idx].h_count == 2
-    {
-        let non_arom_alpha_cs: Vec<usize> = env.edges[idx]
-            .iter()
-            .map(|e| e.to)
-            .filter(|&u| env.atoms[u].element == "C" && !env.aromatic[u])
-            .collect();
-        if non_arom_alpha_cs.len() == 1 {
-            let ac = non_arom_alpha_cs[0];
-            let has_het_nb = env.edges[ac].iter().any(|e| {
-                e.to != idx
-                    && matches!(
-                        env.atoms[e.to].element.as_str(),
-                        "O" | "N" | "S" | "F" | "Cl" | "Br" | "I"
-                    )
-            });
-            let sp3_c_nbs = env.edges[ac]
-                .iter()
-                .filter(|e| {
-                    e.to != idx
-                        && env.atoms[e.to].element == "C"
-                        && !env.aromatic[e.to]
-                        && !is_carbonyl_c(e.to)
-                })
-                .count();
-            !has_het_nb && sp3_c_nbs >= 2
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    if is_isobutyl_benzylic {
-        return 45.0;
-    }
-
-    // 5-ring cyclic ketone (cyclopentanone: α-CH2 ~38.3, β-CH2 ~23.2).
-    if in_small_ring(env, idx, 5)
-        && env.atoms[idx].element == "C"
-        && env.atoms[idx].h_count == 2
-        && alpha_o == 0
-        && alpha_n == 0
-        && (0..n).any(|u| {
-            is_carbonyl_c(u)
-                && in_small_ring(env, u, 5)
-                && !env.edges[u].iter().any(|e| {
-                    e.mark.is_empty() && matches!(env.atoms[e.to].element.as_str(), "O" | "N")
-                })
-        })
-    {
-        return if alpha_co >= 1 { 38.3 } else { 23.2 };
-    }
-
-    // 2-pyrrolidone (5-ring lactam) and gamma-butyrolactone (5-ring lactone) CH2 positions.
-    if in_small_ring(env, idx, 5) && env.atoms[idx].element == "C" {
-        let on_ring_o = env.edges[idx].iter().any(|e| {
-            env.atoms[e.to].element == "O"
-                && env.edges[e.to].len() == 2
-                && env.edges[e.to].iter().any(|e2| is_carbonyl_c(e2.to))
-        });
-        if on_ring_o {
-            return 68.6;
-        }
-        let ring_has_lactone_o = (0..n).any(|u| {
-            env.atoms[u].element == "O"
-                && env.edges[u].len() == 2
-                && env.edges[u].iter().any(|e| is_carbonyl_c(e.to))
-                && in_small_ring(env, u, 5)
-        });
-        if ring_has_lactone_o {
-            if alpha_co >= 1 {
-                return 27.8;
-            }
-            return 22.2;
-        }
-        let on_lactam_n = env.edges[idx].iter().any(|e| {
-            env.atoms[e.to].element == "N" && env.edges[e.to].iter().any(|e2| is_carbonyl_c(e2.to))
-        });
-        if on_lactam_n {
-            return 42.3;
-        }
-        let ring_has_lactam_n = (0..n).any(|u| {
-            env.atoms[u].element == "N"
-                && env.edges[u].iter().any(|e| is_carbonyl_c(e.to))
-                && in_small_ring(env, u, 5)
-        });
-        if ring_has_lactam_n {
-            if alpha_co >= 1 && alpha_n >= 1 {
-                return 56.0; // creatinine / hydantoin 5-ring N-CH2-C=O
-            }
-            if alpha_co >= 1 {
-                return 30.2;
-            }
-            return 20.9;
-        }
-    }
-
-    // Grant & Paul (1964) base + α/β/γ/δ carbon increments.
-    let mut shift = -2.3 + 9.1 * alpha_c as f64 + 9.4 * beta_c as f64 - 2.5 * gamma_c as f64
-        + 0.3 * delta_c as f64;
-
-    // Cyclic 6-ring conformational correction (methylcyclohexane & cyclohex-2-en-1-one CH2 only).
-    let in_6_aliph = in_small_ring(env, idx, 6);
-    if in_6_aliph && env.atoms[idx].h_count == 2 && alpha_c == 2 && alpha_o == 0 && alpha_n == 0 {
-        let ring_is_enone = (0..n).any(|u| {
-            is_carbonyl_c(u)
-                && in_small_ring(env, u, 6)
-                && env.edges[u].iter().any(|e| {
-                    env.atoms[e.to].element == "C"
-                        && env.edges[e.to].iter().any(|e2| e2.mark == "=")
-                })
-        });
-        if ring_is_enone {
-            if alpha_co >= 1 {
-                return 38.1;
-            }
-            if env.edges[idx].iter().any(|e| {
-                env.atoms[e.to].element == "C" && env.edges[e.to].iter().any(|e2| e2.mark == "=")
-            }) {
-                return 25.7;
-            }
-            return 22.8;
-        }
-    }
-    if in_6_aliph {
-        shift -= 6.5;
-    } else if in_small_ring(env, idx, 5) {
-        shift -= 8.0; // saturated 5-ring conformational offset (cyclopentane, pyrrolidine, fluorene CH2)
-    }
-
-    // Steric branching correction (Grant & Paul Table II).
-    let max_nb_c_deg = env.edges[idx]
-        .iter()
-        .filter(|e| env.atoms[e.to].element == "C")
-        .map(|e| env.edges[e.to].len())
-        .max()
-        .unwrap_or(0);
-    let in_cyclic_56 = in_small_ring(env, idx, 5) || in_6_aliph;
-    if alpha_c == 1 && max_nb_c_deg == 4 {
-        shift -= 1.1;
-        if beta_c >= 3 && !in_6_aliph {
-            shift -= 3.0; // 1°(4°) steric correction (neopentane / 3,3-dimethylpentane)
-        }
-    } else if alpha_c == 4 {
-        if in_cyclic_56 {
-            shift -= 6.1 + 1.5 * (beta_c.min(4) as f64); // cyclic 4° C (steroid/terpene ~38-57)
-        } else {
-            shift -= 6.1 + 7.1 * (beta_c as f64); // acyclic 4°(1°/2°) (3,3-dimethylpentane 32.6)
-        }
-    } else if alpha_c == 3 && beta_c >= 2 && !in_6_aliph {
-        shift -= 2.5;
-    } else if alpha_c == 2 && beta_c >= 3 && !in_6_aliph {
-        shift -= if max_nb_c_deg == 4 { 7.5 } else { 1.5 }; // 2°(4°) steric correction
-    }
-
-    // Subtract redundant C increments when neighbor is aromatic/carbonyl/alkyne.
-    if alpha_arom_c > 0 {
-        shift += 2.0 * alpha_arom_c as f64;
-    }
-    if alpha_co > 0 {
-        if alpha_o == 0 && alpha_n == 0 {
-            let co_is_acid_est_amide = env.edges[idx].iter().any(|e| {
-                is_carbonyl_c(e.to)
-                    && env.edges[e.to].iter().any(|e2| {
-                        e2.mark.is_empty() && matches!(env.atoms[e2.to].element.as_str(), "O" | "N")
-                    })
-            });
-            // Pretsch Table C-6: ketone/aldehyde +29..+31 total (+20 beyond +9.1);
-            // acid/ester/amide +20..+22 total (+11.5 beyond +9.1).
-            shift += if co_is_acid_est_amide { 11.5 } else { 19.5 } * alpha_co as f64;
-            if alpha_co >= 2 && env.atoms[idx].h_count == 2 {
-                shift += 6.5; // 1,3-dicarbonyl active methylene (diethyl malonate ~41.0 vs 41.6)
-            }
-        } else {
-            shift += 1.0 * alpha_co as f64;
-        }
-    }
-    if alpha_alkyne > 0 {
-        shift -= 9.5 * alpha_alkyne as f64;
-    }
-    if beta_alkyne > 0 {
-        shift -= 3.5 * beta_alkyne as f64;
-    }
-
-    // Heteroatom α/β/γ increments (Pretsch et al. 2009, replacing H).
-    if alpha_f >= 3 {
-        return 124.5; // -CF3 fluorine saturation
-    } else if alpha_f == 2 {
-        shift += 109.7;
-    } else {
-        shift += 68.0 * alpha_f as f64;
-    }
-    shift += 6.85 * beta_f as f64;
-    if alpha_cl == 3 && alpha_c == 0 {
-        return 77.2; // chloroform CHCl3 saturation
-    }
-    if alpha_cl == 2 && alpha_c == 0 {
-        return 53.5; // dichloromethane CH2Cl2 saturation
-    }
-    shift += 31.0 * alpha_cl as f64 + 20.0 * alpha_br as f64 - 6.0 * alpha_i as f64;
-    shift += 10.0 * beta_cl as f64 + 11.0 * beta_br as f64 + 11.0 * beta_i as f64;
-    // Ester alkoxy CH2-O-C(=O)R gets +8.0 from beta_co_acid; cyclic 6-ring ketone C3 gets +8.0
-    // (calibrated with cyclic -6.5 offset); β-aromatic α-CH(Me)COOH (ibuprofen) gets +6.9.
-    let beta_co_acid_inc = if alpha_ester_o >= 1 { 8.0 } else { 1.5 };
-    let beta_co_ket_inc = if in_6_aliph { 8.0 } else { -0.5 };
-    shift += beta_co_acid_inc * beta_co_acid as f64 + beta_co_ket_inc * beta_co_ket as f64;
-    if beta_co_acid >= 1
-        && alpha_co == 0
-        && env.atoms[idx].h_count == 3
-        && env.edges[idx].iter().any(|e1| {
-            env.atoms[e1.to].element == "C" && env.edges[e1.to].iter().any(|e2| env.aromatic[e2.to])
-        })
-    {
-        shift += 6.9; // α-arylpropionic acid CH3 (ibuprofen ~18.2 ppm)
-    }
-    if alpha_oh == 1 && alpha_c == 3 {
-        shift += 43.9;
-    } else if alpha_oh == 1 && alpha_c == 2 {
-        shift += if beta_c >= 3 { 44.5 } else { 49.0 }; // secondary α-OH (2-propanol ~64.9, lactic ~65.9)
-    } else {
-        shift += 51.5 * alpha_oh as f64;
-    }
-    if alpha_or >= 1 && env.atoms[idx].h_count == 3 {
-        let on_hetero_arom_o = env.edges[idx].iter().any(|e| {
-            env.atoms[e.to].element == "O"
-                && env.edges[e.to].iter().any(|e2| {
-                    env.aromatic[e2.to]
-                        && env.edges[e2.to]
-                            .iter()
-                            .any(|e3| env.aromatic[e3.to] && env.atoms[e3.to].element == "N")
-                })
-        });
-        return if on_hetero_arom_o { 53.3 } else { 55.2 };
-    }
-    // Direct benzyl aryl ether Ph-CH2-O-Ar (~70.5 ppm, not 76.9).
-    if alpha_or == 1
-        && alpha_arom_c >= 1
-        && alpha_oh == 0
-        && alpha_n == 0
-        && alpha_s == 0
-        && alpha_hal == 0
-        && env.atoms[idx].h_count == 2
-        && env.edges[idx].iter().any(|e| {
-            env.atoms[e.to].element == "O"
-                && env.edges[e.to]
-                    .iter()
-                    .any(|e2| e2.to != idx && env.aromatic[e2.to])
-        })
-    {
-        return 70.5;
-    }
-    // Benzyl chloride Ar-CH2-Cl (Pretsch Table C-6 ~46.2 ppm).
-    if alpha_arom_c == 1
-        && alpha_cl == 1
-        && alpha_o == 0
-        && alpha_n == 0
-        && alpha_s == 0
-        && env.atoms[idx].h_count == 2
-    {
-        return 46.2;
-    }
-    // Methyl attached to a 5-membered heteroaromatic ring (e.g. methylpyrazole ~12 ppm).
-    if alpha_arom_c == 1
-        && alpha_o == 0
-        && alpha_n == 0
-        && alpha_s == 0
-        && alpha_hal == 0
-        && env.atoms[idx].h_count == 3
-        && env.edges[idx].iter().any(|e| {
-            env.aromatic[e.to] && in_small_ring(env, e.to, 5) && !in_small_ring(env, e.to, 6)
-        })
-    {
-        return 12.2;
-    }
-    shift += 49.0 * alpha_or as f64;
-    shift += 48.6 * alpha_ester_o as f64;
-    if alpha_n >= 1 {
-        // Amide/formamide N-CH3 (DMF ~34.0) and xanthine/purine aromatic N-CH3 (28.0..33.6).
-        let n_nb = env.edges[idx]
-            .iter()
-            .find(|e| env.atoms[e.to].element == "N")
-            .map(|e| e.to);
-        if let Some(nu) = n_nb {
-            if env.aromatic[nu] && env.atoms[idx].h_count == 3 {
-                let adj_co_cnt = env.edges[nu]
-                    .iter()
-                    .filter(|e| {
-                        env.edges[e.to]
-                            .iter()
-                            .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "O")
-                    })
-                    .count();
-                if in_small_ring(env, nu, 5) {
-                    return 33.6; // purine N7-CH3
-                }
-                if adj_co_cnt >= 2 {
-                    return 28.0; // purine N1-CH3 (between two C=O)
-                }
-                if adj_co_cnt == 1 {
-                    return 29.8; // purine N3-CH3
-                }
-            }
-            if env.edges[nu].iter().any(|e2| is_carbonyl_c(e2.to)) && env.atoms[idx].h_count == 3 {
-                // Monosubstituted NH-CH3 amide/formamide (~25.8) vs tertiary N(CH3)2 (DMF ~34.0).
-                return if env.atoms[nu].h_count >= 1 {
-                    25.8
-                } else {
-                    34.0
-                };
-            }
-        }
-        let on_arom_or_amide_n = env.edges[idx].iter().any(|e| {
-            env.atoms[e.to].element == "N"
-                && (env.aromatic[e.to] || env.edges[e.to].iter().any(|e2| is_carbonyl_c(e2.to)))
-        });
-        shift += if on_arom_or_amide_n && env.atoms[idx].h_count == 3 {
-            24.0
-        } else {
-            29.0
-        } * alpha_n as f64;
-    }
-    if alpha_s >= 1 {
-        // Distinguish oxidized sulfur (sulfone/sulfonate/sulfonamide SO2, sulfoxide SO) from thioether S.
-        let s_ox = env.edges[idx]
-            .iter()
-            .filter(|e| env.atoms[e.to].element == "S")
-            .map(|e| {
-                env.edges[e.to]
-                    .iter()
-                    .filter(|e2| env.atoms[e2.to].element == "O" && e2.mark == "=")
-                    .count()
-            })
-            .max()
-            .unwrap_or(0);
-        if s_ox >= 2 && alpha_o == 0 && alpha_n == 0 {
-            return match env.atoms[idx].h_count {
-                3 => 43.5, // methyl sulfone / mesylate
-                2 => 54.0, // CH2-SO2
-                1 => 58.0,
-                _ => 62.0,
-            };
-        }
-        if s_ox == 1 && alpha_o == 0 && alpha_n == 0 {
-            return match env.atoms[idx].h_count {
-                3 => 40.5, // methyl sulfoxide (DMSO ~40.7)
-                2 => 48.0,
-                1 => 54.0,
-                _ => 58.0,
-            };
-        }
-        // Thioether relative to carbon skeleton replacement (Grant & Paul C2/C4 already present).
-        shift += if alpha_c == 0 { 10.3 } else { 12.1 } * alpha_s as f64;
-    }
-    shift += if alpha_c == 3 && beta_o >= 1 {
-        0.0
-    } else if alpha_o == 0 && env.atoms[idx].h_count == 2 && beta_o >= 1 {
-        9.5 * beta_o as f64 // Pretsch Table C-6 β-O on CH2 (oxane C3, linear ethers/alcohols)
-    } else if beta_o == 1 && alpha_c == 1 && max_nb_c_deg == 4 {
-        6.8
-    } else if beta_o == 1 && alpha_c == 1 && beta_c >= 1 {
-        // Secondary alcohol / metal-lactate β-oxygen increment without double-counting β-carbon.
-        3.0
-    } else if beta_o == 1 && alpha_c == 1 {
-        9.5 // Pretsch Table C-6 β-O on CH3 (ethyl acetate/benzoate CH3 ~14.1 ppm)
-    } else if beta_c >= 1 {
-        3.0 * beta_o as f64
-    } else {
-        10.0 * beta_o as f64
-    };
-    shift += 10.0 * beta_n as f64 + 2.5 * beta_oxime_n as f64; // Pretsch Table C-6 β-N (piperidine C3 ~26.3, oxime CH3 ~12.3)
-    shift -= 3.5 * gamma_n as f64;
-    shift += 10.0 * beta_s as f64;
-    shift -= 2.0 * gamma_o as f64;
-
-    // Lindeman–Adams (1971) cyclic/steroid/triterpene saturation to prevent runaway
-    // linear α/β sums on polycyclic 3° CH, 4° C, and angular CH3 carbons.
-    if alpha_o == 0 && alpha_n == 0 && alpha_s == 0 && alpha_hal == 0 && alpha_co == 0 {
-        let in_fused = in_small_ring(env, idx, 5) || in_small_ring(env, idx, 6);
-        if in_fused && alpha_c >= 4 {
-            shift = shift.clamp(35.0, 48.0);
-        } else if in_fused && alpha_c == 3 {
-            shift = shift.clamp(33.0, 58.0);
-        } else if alpha_c == 1 && max_nb_c_deg == 4 && beta_c >= 3 && gamma_c >= 3 {
-            shift = shift.clamp(11.0, 22.0); // angular steroid/triterpene CH3
-        }
-    }
-
-    shift
-}
-
-/// Pascual–Meier–Simon (1966) / Pretsch Table H-5 alkene 1H shift estimator.
-fn estimate_alkene_h1(env: &TopologicalEnv, idx: usize) -> f64 {
-    let mut partner = None;
-    for e in &env.edges[idx] {
-        if e.mark == "=" && env.atoms[e.to].element == "C" {
-            partner = Some((e.to, e.bond_idx));
-            break;
-        }
-    }
-    let Some((p, dbl_bi)) = partner else {
-        return 5.40;
-    };
-    // Classify substituent Z increments: (gem, cis, trans).
-    let z_inc = |sub: usize| -> (f64, f64, f64) {
-        let a = &env.atoms[sub];
-        if env.aromatic[sub] {
-            return (1.38, 0.36, -0.07);
-        }
-        match a.element.as_str() {
-            "O" => (1.22, -1.07, -1.21),
-            "N" => (0.80, -1.26, -1.21),
-            "F" => (1.54, -0.40, -1.02),
-            "Cl" => (1.08, 0.18, 0.13),
-            "Br" => (1.07, 0.45, 0.55),
-            "I" => (1.14, 0.81, 0.88),
-            "S" => (1.11, -0.29, -0.13),
-            "C" => {
-                let is_co = env.edges[sub]
-                    .iter()
-                    .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "O");
-                let is_acid_or_est = is_co
-                    && env.edges[sub]
-                        .iter()
-                        .any(|e2| e2.mark.is_empty() && env.atoms[e2.to].element == "O");
-                let is_cn = env.edges[sub]
-                    .iter()
-                    .any(|e2| e2.mark == "%" && env.atoms[e2.to].element == "N");
-                let is_conj_c = env.edges[sub]
-                    .iter()
-                    .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "C");
-                if is_acid_or_est {
-                    (0.80, 0.98, 0.32) // Pretsch Table H-5 -COOH/-COOR
-                } else if is_co {
-                    (1.10, 1.12, 0.87)
-                } else if is_cn {
-                    (0.27, 0.75, 0.55)
-                } else if is_conj_c {
-                    (1.00, -0.08, -0.03)
-                } else {
-                    (0.45, -0.22, -0.28)
-                }
-            }
-            _ => (0.0, 0.0, 0.0),
-        }
-    };
-    let mut shift = 5.25;
-    for e in &env.edges[idx] {
-        if e.to != p {
-            shift += z_inc(e.to).0;
-        }
-    }
-    let b = &env.bonds[dbl_bi];
-    // For a trans (E) double bond, the two heavy substituents are trans to each other,
-    // so each H is CIS to the substituent on the opposite alkene carbon (and vice versa for Z).
-    // When b.stereo is None (OpenSMILES encodes stereo on flanking '/' and '\' single bonds),
-    // decode the flanking bond directions using the same convention as 3J_cis / 3J_trans.
-    let is_sub_cis = match b.stereo {
-        BondStereoTag::Cis => true,
-        BondStereoTag::Trans => false,
-        _ => {
-            let dir_sign = |center: usize, other: usize| -> Option<i8> {
-                for e in &env.edges[center] {
-                    if e.to == other {
-                        continue;
-                    }
-                    let fb = &env.bonds[e.bond_idx];
-                    let raw = match fb.stereo {
-                        BondStereoTag::Slash => 1i8,
-                        BondStereoTag::Backslash => -1i8,
-                        _ => continue,
-                    };
-                    return Some(if fb.a == center { raw } else { -raw });
-                }
-                None
-            };
-            matches!((dir_sign(idx, p), dir_sign(p, idx)), (Some(su), Some(sv)) if su == sv)
-        }
-    };
-    let is_h_cis_to_sub = !is_sub_cis;
-    let p_subs: Vec<usize> = env.edges[p]
-        .iter()
-        .filter(|e| e.to != idx)
-        .map(|e| e.to)
-        .collect();
-    if p_subs.len() == 1 {
-        let (_, zc, zt) = z_inc(p_subs[0]);
-        shift += if is_h_cis_to_sub { zc } else { zt };
-    } else if p_subs.len() == 2 {
-        let (_, zc0, zt0) = z_inc(p_subs[0]);
-        let (_, zc1, zt1) = z_inc(p_subs[1]);
-        shift += 0.5 * (zc0 + zt0 + zc1 + zt1);
-    }
-    shift
-}
-
-/// Strictly Kekulé- and atom-order-invariant sp3 1H chemical shift estimator
-/// (Shoolery 1959, Pretsch et al. 2009 Tables H-2 & H-3 with α/β increments).
-fn estimate_sp3_h1(env: &TopologicalEnv, idx: usize) -> f64 {
-    let n = env.atoms.len();
-    let a = &env.atoms[idx];
-    let nbs = &env.edges[idx];
-    let is_dbl = |e: &EnvEdge| e.mark == "=";
-    let is_carbonyl_c = |u: usize| -> bool {
-        env.atoms[u].element == "C"
-            && env.edges[u]
-                .iter()
-                .any(|e| is_dbl(e) && env.atoms[e.to].element == "O")
-    };
-
-    // 3-membered epoxide ring 1H (CH2-O ~2.65, CH-O ~2.95).
-    let alpha_o = nbs
-        .iter()
-        .filter(|e| env.atoms[e.to].element == "O")
-        .count();
-    if in_small_ring(env, idx, 3) && alpha_o >= 1 {
-        return if a.h_count == 2 { 2.65 } else { 2.95 };
-    }
-    // Polychloromethane (CHCl3 = 7.26, CH2Cl2 = 5.30).
-    let alpha_cl = nbs
-        .iter()
-        .filter(|e| env.atoms[e.to].element == "Cl")
-        .count();
-    if alpha_cl >= 2 {
-        return 1.20 + 2.02 * alpha_cl as f64;
-    }
-    let alpha_n = nbs
-        .iter()
-        .filter(|e| env.atoms[e.to].element == "N")
-        .count();
-    let has_arom_nb = nbs.iter().any(|e| env.aromatic[e.to]);
-    let has_co_nb = nbs.iter().any(|e| is_carbonyl_c(e.to));
-
-    // Pyranose cyclic sugar (glucose) anomeric H1, ring CH-OH, exocyclic CH2-OH.
-    if in_small_ring(env, idx, 6) && alpha_o == 2 {
-        return 5.23; // anomeric H1
-    }
-    if in_small_ring(env, idx, 6) && alpha_o == 1 && a.h_count == 1 {
-        return 3.70; // pyranose H2-H5 (3.41..3.84)
-    }
-
-    // Purine/xanthine & amide N-CH3 shifts.
-    if alpha_n == 1 && a.h_count == 3 {
-        if let Some(nu) = nbs
-            .iter()
-            .find(|e| env.atoms[e.to].element == "N")
-            .map(|e| e.to)
-        {
-            if env.aromatic[nu] {
-                if in_small_ring(env, nu, 5) {
-                    return 3.99; // caffeine N7-CH3
-                }
-                let adj_co = env.edges[nu].iter().filter(|e| is_carbonyl_c(e.to)).count();
-                if adj_co >= 2 {
-                    return 3.41; // N1-CH3
-                }
-                if adj_co == 1 {
-                    return 3.59; // N3-CH3
-                }
-            }
-            if env.edges[nu].iter().any(|e| is_carbonyl_c(e.to)) {
-                return 2.92; // DMF / amide N-CH3
-            }
-        }
-    }
-
-    // α-Carbonyl methyl/methylene/methine (ketone, ester, aryl ketone, aryl acetate, acid).
-    if has_co_nb && alpha_o == 0 && alpha_n == 0 {
-        if let Some(co) = nbs.iter().find(|e| is_carbonyl_c(e.to)).map(|e| e.to) {
-            let co_has_arom = env.edges[co].iter().any(|e| env.aromatic[e.to]);
-            let co_has_ester_o = env.edges[co].iter().any(|e| {
-                e.mark.is_empty() && env.atoms[e.to].element == "O" && env.edges[e.to].len() >= 2
-            });
-            let ester_o_is_aryl = env.edges[co].iter().any(|e| {
-                e.mark.is_empty()
-                    && env.atoms[e.to].element == "O"
-                    && env.edges[e.to]
-                        .iter()
-                        .any(|e2| e2.to != co && env.aromatic[e2.to])
-            });
-            if a.h_count == 3 && ester_o_is_aryl {
-                return 2.35; // aryl acetate (aspirin)
-            }
-            if a.h_count == 3 && co_has_ester_o {
-                return 2.05; // alkyl acetate (EtOAc)
-            }
-            if a.h_count == 3 && co_has_arom {
-                return 2.58; // aryl ketone (4-bromoacetophenone)
-            }
-            if a.h_count == 3 {
-                return 2.17; // ketone (acetone)
-            }
-            if has_arom_nb && a.h_count == 1 {
-                return 3.71; // Ar-CH(Me)-COOH (ibuprofen)
-            }
-            if a.h_count == 2 && in_small_ring(env, idx, 6) {
-                return 2.33; // cyclohexanone α-CH2
-            }
-        }
-    }
-
-    // General Shoolery base + α/β increments.
-    let mut shift = match a.h_count {
-        3 => 0.90,
-        2 => 1.25,
-        1 => 1.65,
-        _ => 1.20,
-    };
-    for e in nbs {
-        let nb = e.to;
-        let nb_el = env.atoms[nb].element.as_str();
-        shift += match nb_el {
-            "O" => {
-                let on_arom = env.edges[nb]
-                    .iter()
-                    .any(|e2| e2.to != idx && env.aromatic[e2.to]);
-                let on_co = env.edges[nb]
-                    .iter()
-                    .any(|e2| e2.to != idx && is_carbonyl_c(e2.to));
-                if on_arom {
-                    2.89 // anisole O-CH3
-                } else if on_co {
-                    2.85 // ester O-CH2
-                } else {
-                    2.44 // alcohol / ether
-                }
-            }
-            "N" => {
-                if env.atoms[nb].formal_charge > 0 {
-                    1.55 + 0.78 // quaternary ammonium [N+] deshielding
-                } else if in_small_ring(env, idx, 5) || in_small_ring(env, idx, 6) {
-                    1.60 // cyclic amine CH2-NH (pyrrolidine ~2.85)
-                } else {
-                    1.55
-                }
-            }
-            "F" => 3.30,
-            "Cl" => 2.53, // Pretsch Table H-2 α-Cl (2-chloropropane CH ~4.20)
-            "Br" => 2.10,
-            "I" => 1.85,
-            "S" => {
-                let s_ox = env.edges[nb]
-                    .iter()
-                    .filter(|e2| env.atoms[e2.to].element == "O" && e2.mark == "=")
-                    .count();
-                if s_ox >= 2 {
-                    2.15 // sulfone / sulfonamide / sulfonate
-                } else if s_ox == 1 {
-                    1.75 // sulfoxide
-                } else {
-                    1.25 // thioether
-                }
-            }
-            "C" if is_carbonyl_c(nb) => 1.15,
-            "C" if env.edges[nb]
-                .iter()
-                .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "S") =>
-            {
-                1.65 // α-thiocarbonyl (thioacetamide ~2.55 ppm)
-            }
-            "C" if env.edges[nb]
-                .iter()
-                .any(|e2| e2.mark == "%" && env.atoms[e2.to].element == "N") =>
-            {
-                1.08 // α-nitrile (acetonitrile ~1.98 ppm)
-            }
-            "C" if !env.aromatic[nb]
-                && env.edges[nb]
-                    .iter()
-                    .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "C") =>
-            {
-                0.75 // allylic α-C=C increment
-            }
-            _ => 0.0,
-        };
-    }
-    if has_arom_nb {
-        shift += if a.h_count == 3 { 1.46 } else { 1.20 };
-    }
-
-    // β-substituent increments (Pretsch Table H-3): β-O (not carbonyl =O), β-N, β-Cl/Br, β-CO, β-Ar.
-    let mut beta_o = 0usize;
-    let mut beta_n = 0usize;
-    let mut beta_cl = 0usize;
-    let mut beta_br = 0usize;
-    let mut beta_co = 0usize;
-    let mut beta_arom = 0usize;
-    for e1 in nbs {
-        let u = e1.to;
-        if env.atoms[u].element != "C" || env.aromatic[u] {
-            continue;
-        }
-        for e2 in &env.edges[u] {
-            let v = e2.to;
-            if v == idx {
-                continue;
-            }
-            if env.atoms[v].element == "O"
-                && e2.mark.is_empty()
-                && !is_carbonyl_c(u)
-                && !is_carbonyl_c(v)
-            {
-                beta_o += 1;
-            }
-            if env.atoms[v].element == "N"
-                && e2.mark.is_empty()
-                && !is_carbonyl_c(u)
-                && !env.edges[u]
-                    .iter()
-                    .any(|e3| e3.mark == "=" && env.atoms[e3.to].element == "S")
-                && !env.edges[v].iter().any(|e3| is_carbonyl_c(e3.to))
-            {
-                beta_n += 1;
-            }
-            if env.atoms[v].element == "Cl" {
-                beta_cl += 1;
-            }
-            if env.atoms[v].element == "Br" {
-                beta_br += 1;
-            }
-            if is_carbonyl_c(v) {
-                beta_co += 1;
-            }
-            if env.aromatic[v] {
-                beta_arom += 1;
-            }
-        }
-    }
-    if alpha_o == 0 {
-        shift += 0.32 * (beta_o.min(2) as f64);
-        // 5-ring cyclic ether (THF) rigid γ-O deshielding (~+0.28).
-        if in_small_ring(env, idx, 5)
-            && beta_o >= 1
-            && (0..n).any(|u| {
-                env.atoms[u].element == "O"
-                    && in_small_ring(env, u, 5)
-                    && !env.edges[u].iter().any(|e| is_carbonyl_c(e.to))
-            })
-        {
-            shift += 0.28;
-        }
-    }
-    if alpha_n == 0 && beta_n > 0 {
-        shift += 0.38 * (beta_n.min(2) as f64); // Pretsch Table H-3 β-N (pyrrolidine β-CH2)
-    }
-    shift += 0.52 * (beta_cl.min(2) as f64) + 0.60 * (beta_br.min(2) as f64);
-    if !has_co_nb && beta_co > 0 {
-        shift += if a.h_count == 3 { 0.20 } else { 0.25 }; // Pretsch Table H-3 β-CO
-    }
-    // Pretsch Table H-2 attenuation on α-hydroxy (~4.24) and α-amino (~3.85) acid methines.
-    if a.h_count == 1 && has_co_nb {
-        if alpha_o >= 1 {
-            shift -= 1.00;
-        } else if alpha_n >= 1 {
-            shift -= 0.50;
-        }
-    }
-    // 6-ring cyclic ketone γ-CH2 (chair conformational shift, cyclohexanone C4 ~1.72).
-    if in_small_ring(env, idx, 6)
-        && a.h_count == 2
-        && alpha_o == 0
-        && !has_co_nb
-        && beta_co == 0
-        && (0..env.atoms.len()).any(|u| is_carbonyl_c(u) && in_small_ring(env, u, 6))
-    {
-        shift = 1.72;
-    }
-    if !has_arom_nb && beta_arom > 0 {
-        shift += match a.h_count {
-            3 => 0.30, // cumene CH3
-            2 => 0.25,
-            1 => 0.20,
-            _ => 0.0,
-        };
-    }
-    shift
-}
-
-/// Strictly Kekulé- and atom-order-invariant aromatic/heteroaromatic 1H chemical shift
-/// estimator (Pretsch et al. 2009 Tables H-12, H-15, H-16).
-fn estimate_aromatic_h1(env: &TopologicalEnv, idx: usize) -> f64 {
-    let n = env.atoms.len();
-    let dist = same_ring_arom_distances(env, idx, 4);
-    let in_5 = in_small_ring(env, idx, 5);
-    let in_6 = in_small_ring(env, idx, 6);
-
-    let arom_ns: Vec<usize> = (0..n)
-        .filter(|&u| env.aromatic[u] && env.atoms[u].element == "N")
-        .collect();
-    let arom_cs: Vec<usize> = (0..n)
-        .filter(|&u| env.aromatic[u] && env.atoms[u].element == "C")
-        .collect();
-    let is_bridgehead =
-        |u: usize| -> bool { env.edges[u].iter().filter(|e| env.aromatic[e.to]).count() >= 3 };
-    let bridgeheads: Vec<usize> = (0..n)
-        .filter(|&u| env.aromatic[u] && is_bridgehead(u))
-        .collect();
-
-    // Fused 6+5 xanthine/purine C8-H (caffeine H8 ~7.51).
-    if in_5 && arom_ns.len() >= 3 {
-        return 7.51;
-    }
-
-    // Fused 6+5 indole (8 arom C + 1 arom N).
-    if arom_ns.len() == 1 && arom_cs.len() == 8 && bridgeheads.len() == 2 {
-        let n_idx = arom_ns[0];
-        let d_n = heavy_ring_distances(env, n_idx, 5)[idx];
-        if in_5 {
-            return if d_n == 1 { 7.20 } else { 6.55 }; // H2 / H3
-        }
-        let adj_bh = env.edges[idx]
-            .iter()
-            .any(|e| env.aromatic[e.to] && is_bridgehead(e.to));
-        if adj_bh {
-            return if d_n == 2 { 7.40 } else { 7.65 }; // H7 / H4
-        }
-        return if d_n == 3 { 7.22 } else { 7.12 }; // H6 / H5
-    }
-
-    // Fused 6+6 naphthalene (10 arom C, 0 arom N).
-    if arom_ns.is_empty() && arom_cs.len() == 10 && bridgeheads.len() == 2 {
-        let adj_bh = env.edges[idx]
-            .iter()
-            .any(|e| env.aromatic[e.to] && is_bridgehead(e.to));
-        return if adj_bh { 7.85 } else { 7.48 };
-    }
-
-    // Fused 6+6 quinoline (9 arom C + 1 arom N).
-    if arom_ns.len() == 1 && arom_cs.len() == 9 && bridgeheads.len() == 2 {
-        let n_idx = arom_ns[0];
-        let d_n = heavy_ring_distances(env, n_idx, 6)[idx];
-        let adj_bh = env.edges[idx]
-            .iter()
-            .any(|e| env.aromatic[e.to] && is_bridgehead(e.to));
-        let bh_near_n = bridgeheads
-            .iter()
-            .copied()
-            .find(|&b| heavy_ring_distances(env, n_idx, 2)[b] == 1);
-        let adj_c8a = bh_near_n.is_some_and(|b| env.edges[idx].iter().any(|e| e.to == b));
-        // Ring containing N: C2(d_n=1), C3(d_n=2,!adj_bh), C4(d_n=3,adj_bh).
-        if d_n == 1 {
-            return 8.92; // H2
-        }
-        if d_n == 2 && adj_c8a {
-            return 8.11; // H8
-        }
-        if d_n == 2 {
-            return 7.39; // H3
-        }
-        if adj_bh {
-            // H4 (in N-ring, adjacent to non-bridgehead C3 at d_n=2) vs H5 (benzene ring).
-            let on_n_ring = env.edges[idx].iter().any(|e| {
-                env.aromatic[e.to]
-                    && !is_bridgehead(e.to)
-                    && heavy_ring_distances(env, n_idx, 3)[e.to] == 2
-            });
-            return if on_n_ring { 8.15 } else { 7.81 };
-        }
-        return if d_n == 3 { 7.72 } else { 7.54 }; // H7 / H6
-    }
-
-    // 5-membered heteroaromatic 1H baselines (Pretsch Table H-15).
-    if in_5 && !in_6 {
-        let adj_n = env.edges[idx]
-            .iter()
-            .filter(|e| env.aromatic[e.to] && env.atoms[e.to].element == "N")
-            .count();
-        let adj_o = env.edges[idx]
-            .iter()
-            .filter(|e| env.aromatic[e.to] && env.atoms[e.to].element == "O")
-            .count();
-        let adj_s = env.edges[idx]
-            .iter()
-            .filter(|e| env.aromatic[e.to] && env.atoms[e.to].element == "S")
-            .count();
-        if adj_n >= 1 && adj_o >= 1 {
-            return 7.95; // oxazole H2
-        }
-        if adj_o >= 1 && arom_ns.len() == 1 {
-            return 7.69; // oxazole H5
-        }
-        if adj_n >= 1 && adj_s >= 1 {
-            return 8.88; // thiazole H2
-        }
-        if adj_s >= 1 && arom_ns.len() == 1 {
-            return 7.41; // thiazole H5
-        }
-        if adj_o >= 1 {
-            return 7.42; // furan H2/5
-        }
-        if adj_s >= 1 {
-            return 7.30; // thiophene H2/5
-        }
-        if adj_n == 2 {
-            return 7.73; // imidazole H2
-        }
-        if adj_n == 1 && arom_ns.len() == 2 {
-            return 7.60; // pyrazole H3/5 / imidazole H4/5
-        }
-        if adj_n == 1 {
-            return 6.68; // pyrrole H2/5
-        }
-        let ring_has_o =
-            (0..n).any(|u| env.aromatic[u] && env.atoms[u].element == "O" && dist[u] <= 2);
-        let ring_has_s =
-            (0..n).any(|u| env.aromatic[u] && env.atoms[u].element == "S" && dist[u] <= 2);
-        if ring_has_o {
-            return 6.38; // furan H3/4
-        }
-        if ring_has_s {
-            return 7.10; // thiophene H3/4
-        }
-        return 6.22; // pyrrole H3/4
-    }
-
-    // Fused PAH peri/bay ring-current deshielding (anthracene, phenanthrene, pyrene).
-    if arom_ns.is_empty() && arom_cs.len() >= 14 && bridgeheads.len() >= 2 {
-        let adj_bh_cnt = env.edges[idx]
-            .iter()
-            .filter(|e| env.aromatic[e.to] && is_bridgehead(e.to))
-            .count();
-        if adj_bh_cnt >= 2 {
-            return 8.43; // anthracene H9/H10 meso
-        }
-        if adj_bh_cnt == 1 {
-            // Distinguish true bay H (phenanthrene H4/5: outer ring, partner is NOT adj to bridgehead)
-            // from middle-ring H9/10 (partner IS adj to another bridgehead -> ~7.73).
-            let partner_adj_bh = env.edges[idx].iter().any(|e| {
-                env.aromatic[e.to]
-                    && !is_bridgehead(e.to)
-                    && env.edges[e.to]
-                        .iter()
-                        .any(|e2| e2.to != idx && env.aromatic[e2.to] && is_bridgehead(e2.to))
-            });
-            let my_bh = env.edges[idx]
-                .iter()
-                .find(|e| env.aromatic[e.to] && is_bridgehead(e.to))
-                .map(|e| e.to);
-            let bh_adj_bh = my_bh.is_some_and(|b| {
-                env.edges[b]
-                    .iter()
-                    .filter(|e| env.aromatic[e.to] && is_bridgehead(e.to))
-                    .count()
-                    >= 2
-            });
-            if partner_adj_bh {
-                return 7.73; // phenanthrene H9/H10
-            }
-            return if bh_adj_bh { 8.65 } else { 8.05 }; // phenanthrene bay H4/5 vs anthracene H1/4/5/8
-        }
-        return 7.58;
-    }
-
-    // Fused 6+6 quinoxaline (8 arom C + 2 arom N, 2 bridgeheads).
-    if arom_ns.len() == 2 && arom_cs.len() == 8 && bridgeheads.len() == 2 {
-        let d_nn = heavy_ring_distances(env, arom_ns[0], 4)[arom_ns[1]];
-        if d_nn == 3 {
-            let adj_n = env.edges[idx]
-                .iter()
-                .any(|e| env.aromatic[e.to] && env.atoms[e.to].element == "N");
-            let adj_bh = env.edges[idx]
-                .iter()
-                .any(|e| env.aromatic[e.to] && is_bridgehead(e.to));
-            if adj_n {
-                return 8.85; // quinoxaline H2/H3
-            }
-            return if adj_bh { 8.10 } else { 7.75 }; // H5/H8 vs H6/H7
-        }
-    }
-
-    // Monocyclic pyridine (1 arom N in 6-ring) — apply exocyclic substituent increments (e.g. nicotinamide).
-    let mut shift = if in_6 && !in_5 && arom_ns.len() == 1 {
-        let d_n = dist[arom_ns[0]];
-        match d_n {
-            1 => 8.62,
-            2 => 7.28,
-            _ => 7.68,
-        }
-    } else {
-        7.26
-    };
-
-    // Substituted benzene & pyridine (Pretsch Table H-12 ortho/meta/para increments).
-    for (j, &d) in dist.iter().enumerate().take(n) {
-        if j == idx || !env.aromatic[j] || !(1..=3).contains(&d) {
-            continue;
-        }
-        for ej in &env.edges[j] {
-            if env.aromatic[ej.to] {
-                // Pretsch Table H-12 aryl substituent across non-fused aromatic-aromatic C-C bridge
-                // (biphenyl, fluorene).
-                if j != idx && ej.mark.is_empty() && env.atoms[ej.to].element == "C" {
-                    shift += match d {
-                        1 => 0.30,
-                        2 => 0.12,
-                        _ => 0.05,
-                    };
-                }
-                continue;
-            }
-            let el = env.atoms[ej.to].element.as_str();
-            let sub = ej.to;
-            let delta = if el == "N"
-                && env.edges[sub]
-                    .iter()
-                    .filter(|e2| env.atoms[e2.to].element == "O")
-                    .count()
-                    >= 2
-            {
-                match d {
-                    1 => 0.95,
-                    2 => 0.29,
-                    _ => 0.44,
-                }
-            } else if el == "N" && ej.mark.is_empty() {
-                // Pretsch Table H-12 aniline -NH2/-NR2: ortho -0.75, meta -0.25, para -0.65.
-                match d {
-                    1 => -0.75,
-                    2 => -0.25,
-                    _ => -0.65,
-                }
-            } else if el == "O"
-                && env.edges[sub].iter().any(|e2| {
-                    e2.to != j
-                        && env.atoms[e2.to].element == "C"
-                        && env.edges[e2.to]
-                            .iter()
-                            .any(|e3| e3.mark == "=" && env.atoms[e3.to].element == "O")
-                })
-            {
-                match d {
-                    1 => -0.25,
-                    2 => 0.03,
-                    _ => -0.13,
-                }
-            } else if el == "O" && ej.mark.is_empty() {
-                match d {
-                    1 => -0.48,
-                    2 => -0.09,
-                    _ => -0.44,
-                }
-            } else if el == "Br" {
-                match d {
-                    1 => 0.18,
-                    2 => -0.08,
-                    _ => -0.04,
-                }
-            } else if el == "Cl" {
-                match d {
-                    1 => 0.03,
-                    2 => -0.02,
-                    _ => -0.09,
-                }
-            } else if el == "F" {
-                match d {
-                    1 => -0.29,
-                    2 => -0.02,
-                    _ => -0.23,
-                }
-            } else if el == "C" {
-                let is_co = env.edges[sub]
-                    .iter()
-                    .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "O");
-                let is_amide = is_co
-                    && env.edges[sub]
-                        .iter()
-                        .any(|e2| e2.mark.is_empty() && env.atoms[e2.to].element == "N");
-                let is_acid = is_co
-                    && env.edges[sub]
-                        .iter()
-                        .any(|e2| e2.mark.is_empty() && env.atoms[e2.to].element == "O");
-                let is_ald = is_co && env.atoms[sub].h_count >= 1;
-                let is_cf3 = env.edges[sub]
-                    .iter()
-                    .filter(|e2| env.atoms[e2.to].element == "F")
-                    .count()
-                    >= 3;
-                let has_beta_co = !is_co
-                    && env.edges[sub].iter().any(|e2| {
-                        e2.to != j
-                            && env.edges[e2.to]
-                                .iter()
-                                .any(|e3| e3.mark == "=" && env.atoms[e3.to].element == "O")
-                    });
-                if is_amide {
-                    // Pretsch Table H-12 -CONH2/-CONHR (nicotinamide ~0.55 ortho).
-                    match d {
-                        1 => 0.55,
-                        2 => 0.15,
-                        _ => 0.25,
-                    }
-                } else if is_acid {
-                    match d {
-                        1 => 0.80,
-                        2 => 0.16,
-                        _ => 0.25,
-                    }
-                } else if is_ald {
-                    match d {
-                        1 => 0.56,
-                        2 => 0.22,
-                        _ => 0.29,
-                    }
-                } else if is_co {
-                    match d {
-                        1 => 0.62,
-                        2 => 0.14,
-                        _ => 0.21,
-                    }
-                } else if is_cf3 {
-                    // Pretsch Table H-12 -CF3.
-                    match d {
-                        1 => 0.32,
-                        2 => 0.14,
-                        _ => 0.20,
-                    }
-                } else if has_beta_co {
-                    match d {
-                        1 => 0.00,
-                        2 => -0.04,
-                        _ => -0.10,
-                    }
-                } else {
-                    match d {
-                        1 => -0.15,
-                        2 => -0.08,
-                        _ => -0.16,
-                    }
-                }
-            } else {
-                0.0
-            };
-            shift += delta;
-        }
-    }
-    shift
-}
-
-/// Strictly Kekulé- and atom-order-invariant aromatic/heteroaromatic 13C estimator.
-fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
-    let n = env.atoms.len();
-    let dist = same_ring_arom_distances(env, idx, 3);
-    let nbs = &env.edges[idx];
-
-    let in_5 = in_small_ring(env, idx, 5);
-    let in_6 = in_small_ring(env, idx, 6);
-
-    // Check aromatic ring heteroatom counts strictly within the same aromatic ring(s).
-    let mut adj_arom_n = 0usize;
-    let mut adj_arom_o = 0usize;
-    let mut adj_arom_s = 0usize;
-    let mut beta_arom_n = 0usize;
-    let mut gamma_arom_n = 0usize;
-    let mut adj_arom_b = 0usize;
-    let mut has_exo_o_dbl = false;
-    let mut has_exo_oh = false;
-    let mut has_exo_or = false;
-    let mut has_exo_nh = false;
-    let mut has_exo_nco = false;
-    let mut has_exo_oxime = false;
-    let mut has_exo_cf3 = false;
-    let mut has_exo_co = false;
-    let mut has_exo_ester = false;
-    let mut has_exo_cl = false;
-    let mut has_exo_br = false;
-    let mut has_exo_i = false;
-    let mut has_exo_f = false;
-    let mut has_exo_no2_exo = false;
-    let mut has_exo_alkyl = false;
-
-    for e in nbs {
-        let nb = &env.atoms[e.to];
-        if env.aromatic[e.to] {
-            match nb.element.as_str() {
-                "N" => adj_arom_n += 1,
-                "O" => adj_arom_o += 1,
-                "S" => adj_arom_s += 1,
-                "B" => adj_arom_b += 1,
-                _ => {}
-            }
-        } else {
-            match nb.element.as_str() {
-                "O" if e.mark == "=" => has_exo_o_dbl = true,
-                "O" if env.edges[e.to].len() == 1 => has_exo_oh = true,
-                "O" => has_exo_or = true,
-                "N" if env.edges[e.to]
-                    .iter()
-                    .filter(|e2| env.atoms[e2.to].element == "O")
-                    .count()
-                    >= 2 =>
-                {
-                    has_exo_no2_exo = true;
-                }
-                "N" if env.edges[e.to]
-                    .iter()
-                    .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "C") =>
-                {
-                    has_exo_nco = true;
-                }
-                "N" => has_exo_nh = true,
-                "Cl" => has_exo_cl = true,
-                "Br" => has_exo_br = true,
-                "I" => has_exo_i = true,
-                "F" => has_exo_f = true,
-                "C" => {
-                    let f_cnt = env.edges[e.to]
-                        .iter()
-                        .filter(|e2| env.atoms[e2.to].element == "F")
-                        .count();
-                    let is_co = env.edges[e.to]
-                        .iter()
-                        .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "O");
-                    let is_est = is_co
-                        && env.edges[e.to]
-                            .iter()
-                            .any(|e2| e2.mark.is_empty() && env.atoms[e2.to].element == "O");
-                    let is_ox = env.edges[e.to]
-                        .iter()
-                        .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "N");
-                    if f_cnt >= 3 {
-                        has_exo_cf3 = true;
-                    } else if is_est {
-                        has_exo_ester = true;
-                    } else if is_co {
-                        has_exo_co = true;
-                    } else if is_ox {
-                        has_exo_oxime = true;
-                    } else {
-                        has_exo_alkyl = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    for (j, &d) in dist.iter().enumerate().take(n) {
-        if j == idx || !env.aromatic[j] || env.atoms[j].element != "N" {
-            continue;
-        }
-        match d {
-            2 => beta_arom_n += 1,
-            3 => gamma_arom_n += 1,
-            _ => {}
-        }
-    }
-
-    // Fused aromatic 6+5/6+6 ring systems (xanthine/purine, indole, naphthalene, quinoline).
-    // Checked BEFORE monocyclic 5-ring rules so caffeine C8 and indole C2/C3 match properly.
-    {
-        let arom_ns: Vec<usize> = (0..n)
-            .filter(|&u| env.aromatic[u] && env.atoms[u].element == "N")
-            .collect();
-        let arom_cs: Vec<usize> = (0..n)
-            .filter(|&u| env.aromatic[u] && env.atoms[u].element == "C")
-            .collect();
-        let is_bh =
-            |u: usize| -> bool { env.edges[u].iter().filter(|e| env.aromatic[e.to]).count() >= 3 };
-        let bhs: Vec<usize> = (0..n).filter(|&u| env.aromatic[u] && is_bh(u)).collect();
-        // Xanthine/purine (caffeine: 5 arom C, 4 arom N, 2 exocyclic C=O).
-        if arom_ns.len() == 4 && arom_cs.len() == 5 && bhs.len() == 2 {
-            if has_exo_o_dbl {
-                let adj_bh = env.edges[idx]
-                    .iter()
-                    .any(|e| env.aromatic[e.to] && is_bh(e.to));
-                return if adj_bh { 155.4 } else { 151.7 }; // C6 / C2
-            }
-            if is_bh(idx) {
-                let adj_n_cnt = env.edges[idx]
-                    .iter()
-                    .filter(|e| env.aromatic[e.to] && env.atoms[e.to].element == "N")
-                    .count();
-                return if adj_n_cnt >= 2 { 148.8 } else { 107.7 }; // C4 / C5
-            }
-            return 141.5; // C8
-        }
-        // Indole (8 arom C, 1 arom N, fused 6+5).
-        if arom_ns.len() == 1 && arom_cs.len() == 8 && bhs.len() == 2 {
-            let n_idx = arom_ns[0];
-            let d_n = heavy_ring_distances(env, n_idx, 5)[idx];
-            if in_5 && !in_6 {
-                return if d_n == 1 { 124.2 } else { 102.6 }; // C2 / C3
-            }
-            if is_bh(idx) {
-                return if d_n == 1 { 135.8 } else { 127.9 }; // C7a / C3a
-            }
-            let adj_bh = env.edges[idx]
-                .iter()
-                .any(|e| env.aromatic[e.to] && is_bh(e.to));
-            if adj_bh {
-                return if d_n == 2 { 111.1 } else { 120.8 }; // C7 / C4
-            }
-            return if d_n == 3 { 122.0 } else { 119.9 }; // C6 / C5
-        }
-        // Naphthalene (10 arom C, 0 arom N, fused 6+6): set base and fall through to apply substituents!
-        let naph_base = if arom_ns.is_empty() && arom_cs.len() == 10 && bhs.len() == 2 {
-            let b = if is_bh(idx) {
-                133.5
-            } else if env.edges[idx]
-                .iter()
-                .any(|e| env.aromatic[e.to] && is_bh(e.to))
-            {
-                127.9
-            } else {
-                125.9
-            };
-            Some(b)
-        } else {
-            None
-        };
-        if let Some(base) = naph_base {
-            let mut s = base;
-            if has_exo_oh {
-                s += 26.9;
-            } else if has_exo_or {
-                s += 31.4;
-            } else if has_exo_nh {
-                s += 18.0;
-            } else if has_exo_ester {
-                s += 2.1;
-            } else if has_exo_co {
-                s += 9.1;
-            } else if has_exo_cl {
-                s += 6.2;
-            } else if has_exo_br {
-                s -= 5.5;
-            } else if has_exo_f {
-                s += 34.8;
-            } else if has_exo_alkyl {
-                s += 9.3;
-            }
-            for (j, &d) in dist.iter().enumerate().take(n) {
-                if j == idx || !env.aromatic[j] || !(1..=3).contains(&d) {
-                    continue;
-                }
-                for ej in &env.edges[j] {
-                    if env.aromatic[ej.to] {
-                        continue;
-                    }
-                    let el = env.atoms[ej.to].element.as_str();
-                    if el == "O" && ej.mark.is_empty() && env.edges[ej.to].len() == 1 {
-                        s += match d {
-                            1 => -12.7,
-                            2 => 1.4,
-                            _ => -7.3,
-                        };
-                    } else if el == "N"
-                        && ej.mark.is_empty()
-                        && env.edges[ej.to]
-                            .iter()
-                            .filter(|e2| env.atoms[e2.to].element == "O")
-                            .count()
-                            < 2
-                    {
-                        s += match d {
-                            1 => -13.3,
-                            2 => 0.9,
-                            _ => -9.8,
-                        };
-                    }
-                }
-            }
-            return s;
-        }
-        // Quinoline (9 arom C, 1 arom N, fused 6+6) — apply exocyclic substituents (e.g. 8-hydroxyquinoline).
-        if arom_ns.len() == 1 && arom_cs.len() == 9 && bhs.len() == 2 {
-            let n_idx = arom_ns[0];
-            let d_n = heavy_ring_distances(env, n_idx, 6)[idx];
-            let bh_near_n = bhs
-                .iter()
-                .copied()
-                .find(|&b| heavy_ring_distances(env, n_idx, 2)[b] == 1);
-            let adj_c8a = bh_near_n.is_some_and(|b| env.edges[idx].iter().any(|e| e.to == b));
-            let mut s = if is_bh(idx) {
-                if d_n == 1 {
-                    148.3
-                } else {
-                    128.3
-                } // C8a / C4a
-            } else if d_n == 1 {
-                150.4 // C2
-            } else if d_n == 2 && adj_c8a {
-                129.4 // C8
-            } else if d_n == 2 {
-                121.1 // C3
-            } else if env.edges[idx]
-                .iter()
-                .any(|e| env.aromatic[e.to] && is_bh(e.to))
-            {
-                let on_n_ring = env.edges[idx].iter().any(|e| {
-                    env.aromatic[e.to]
-                        && !is_bh(e.to)
-                        && heavy_ring_distances(env, n_idx, 3)[e.to] == 2
-                });
-                if on_n_ring {
-                    136.1
-                } else {
-                    127.8
-                } // C4 / C5
-            } else if d_n == 3 {
-                129.5 // C7
-            } else {
-                126.5 // C6
-            };
-            if has_exo_oh {
-                s += 24.5; // 8-hydroxyquinoline C8 -> 153.9
-            } else if has_exo_or {
-                s += 28.0;
-            } else if has_exo_nh {
-                s += 18.0;
-            } else if has_exo_cl {
-                s += 6.2;
-            } else if has_exo_br {
-                s -= 5.5;
-            } else if has_exo_alkyl {
-                s += 9.3;
-            }
-            for (j, &d) in dist.iter().enumerate().take(n) {
-                if j == idx || !env.aromatic[j] || !(1..=3).contains(&d) {
-                    continue;
-                }
-                for ej in &env.edges[j] {
-                    if !env.aromatic[ej.to]
-                        && env.atoms[ej.to].element == "O"
-                        && ej.mark.is_empty()
-                        && env.edges[ej.to].len() == 1
-                    {
-                        s += match d {
-                            1 => -12.7,
-                            2 => 1.4,
-                            _ => -7.3,
-                        };
-                    }
-                }
-            }
-            return s;
-        }
-        // Carbazole (12 arom C, 1 arom N, 4 bridgeheads).
-        if arom_ns.len() == 1 && arom_cs.len() == 12 && bhs.len() == 4 {
-            let n_idx = arom_ns[0];
-            let d_n = heavy_ring_distances(env, n_idx, 5)[idx];
-            if is_bh(idx) {
-                return if d_n == 1 { 139.5 } else { 123.3 }; // C8a/9a vs C4a/4b
-            }
-            return match d_n {
-                2 => {
-                    let adj_bh_n = env.edges[idx].iter().any(|e| {
-                        env.aromatic[e.to]
-                            && is_bh(e.to)
-                            && heavy_ring_distances(env, n_idx, 2)[e.to] == 1
-                    });
-                    if adj_bh_n {
-                        110.6
-                    } else {
-                        120.3
-                    } // C1/8 vs C4/5
-                }
-                3 => {
-                    let adj_c1 = env.edges[idx].iter().any(|e| {
-                        env.aromatic[e.to]
-                            && !is_bh(e.to)
-                            && heavy_ring_distances(env, n_idx, 3)[e.to] == 2
-                            && env.edges[e.to].iter().any(|e2| {
-                                is_bh(e2.to) && heavy_ring_distances(env, n_idx, 2)[e2.to] == 1
-                            })
-                    });
-                    if adj_c1 {
-                        125.8
-                    } else {
-                        119.4
-                    } // C2/7 vs C3/6
-                }
-                _ => 120.3,
-            };
-        }
-        // Quinoxaline (8 arom C, 2 arom N, 2 bridgeheads, d_nn == 3).
-        if arom_ns.len() == 2 && arom_cs.len() == 8 && bhs.len() == 2 {
-            let d_nn_q = heavy_ring_distances(env, arom_ns[0], 4)[arom_ns[1]];
-            if d_nn_q == 3 {
-                if is_bh(idx) {
-                    return 143.0; // C4a/8a
-                }
-                return if adj_arom_n >= 1 { 145.0 } else { 129.6 }; // C2/3 vs C5-8
-            }
-        }
-        // 1H-Benzimidazole (7 arom C, 2 arom N, 2 bridgeheads).
-        if arom_ns.len() == 2 && arom_cs.len() == 7 && bhs.len() == 2 {
-            if is_bh(idx) {
-                return 138.0; // C3a/C7a
-            }
-            if in_5 && !in_6 {
-                return 141.5; // C2
-            }
-            let adj_bh = env.edges[idx]
-                .iter()
-                .any(|e| env.aromatic[e.to] && is_bh(e.to));
-            return if adj_bh { 115.5 } else { 122.5 }; // C4/7 vs C5/6
-        }
-    }
-
-    // 5-membered heteroaromatic rings (oxazole, thiazole, triazole, imidazole, pyrazole, furan, thiophene, selenophene, pyrrole).
-    if in_5 && !in_6 {
-        let mut r_n = 0usize;
-        let mut r_o = 0usize;
-        let mut r_s = 0usize;
-        let mut r_se = 0usize;
-        for (u, &du) in dist.iter().enumerate().take(n) {
-            if du <= 2 && env.aromatic[u] {
-                match env.atoms[u].element.as_str() {
-                    "N" => r_n += 1,
-                    "O" => r_o += 1,
-                    "S" => r_s += 1,
-                    "Se" => r_se += 1,
-                    _ => {}
-                }
-            }
-        }
-        let adj_arom_se = nbs
-            .iter()
-            .filter(|e| env.aromatic[e.to] && env.atoms[e.to].element == "Se")
-            .count();
-        let mut base = if r_n >= 3 {
-            146.0 // triazole
-        } else if r_n == 1 && r_o == 1 {
-            if adj_arom_n >= 1 && adj_arom_o >= 1 {
-                150.6 // oxazole C2
-            } else if adj_arom_o >= 1 {
-                138.1 // oxazole C5
-            } else {
-                125.4 // oxazole C4
-            }
-        } else if r_n == 1 && r_s == 1 {
-            if adj_arom_n >= 1 && adj_arom_s >= 1 {
-                153.4 // thiazole C2
-            } else if adj_arom_s >= 1 {
-                118.5 // thiazole C5
-            } else {
-                143.1 // thiazole C4
-            }
-        } else if r_n == 2 {
-            // Distinguish pyrazole (1,2-diazole, direct N-N bond) from imidazole (1,3-diazole).
-            let _ = beta_arom_n;
-            let ring_ns: Vec<usize> = (0..n)
-                .filter(|&u| dist[u] <= 2 && env.aromatic[u] && env.atoms[u].element == "N")
-                .collect();
-            let has_nn_bond = ring_ns.len() == 2
-                && env.edges[ring_ns[0]]
-                    .iter()
-                    .any(|e| e.to == ring_ns[1] && e.mark == "*");
-            if has_nn_bond {
-                if adj_arom_n >= 1 {
-                    134.0 // pyrazole C3/5
-                } else {
-                    105.0 // pyrazole C4
-                }
-            } else if adj_arom_n == 2 {
-                135.4 // imidazole C2
-            } else {
-                122.0 // imidazole C4/5 (alkyl-substituted C4 gets +12.0 -> 134.0)
-            }
-        } else if r_se == 1 {
-            if adj_arom_se >= 1 {
-                130.5 // selenophene C2/5
-            } else {
-                128.8 // selenophene C3/4
-            }
-        } else if r_o == 1 {
-            if adj_arom_o >= 1 {
-                142.8 // furan C2/5
-            } else {
-                109.6 // furan C3/4
-            }
-        } else if r_s == 1 {
-            if adj_arom_s >= 1 {
-                125.2 // thiophene C2/5
-            } else {
-                127.0 // thiophene C3/4
-            }
-        } else if adj_arom_n >= 1 {
-            118.5 // pyrrole C2/5
-        } else {
-            107.5 // pyrrole C3/4
-        };
-        if has_exo_oh {
-            base += 20.0;
-        } else if has_exo_or {
-            base += 22.0;
-        } else if has_exo_no2_exo {
-            base += 9.5;
-        } else if has_exo_oxime {
-            base += 8.0;
-        } else if has_exo_co || has_exo_ester {
-            base += 10.2; // furfural C2 ~153.0
-        } else if has_exo_cl {
-            base += 5.0;
-        } else if has_exo_br {
-            base -= 5.0;
-        } else if has_exo_i {
-            base -= 34.1;
-        } else if has_exo_alkyl {
-            base += 12.0; // histidine C4 / alkylated 5-ring heteroaromatic
-        }
-        return base;
-    }
-
-    // Diazine distance between the two aromatic ring nitrogens (1=pyridazine, 2=pyrimidine, 3=pyrazine).
-    let arom_ns: Vec<usize> = (0..n)
-        .filter(|&u| env.aromatic[u] && env.atoms[u].element == "N" && dist[u] <= 3)
-        .collect();
-    let d_nn = if arom_ns.len() == 2 {
-        Some(same_ring_arom_distances(env, arom_ns[0], 4)[arom_ns[1]])
-    } else {
-        None
-    };
-
-    // Benzothiazole fused 6+5 ring system.
-    let in_benzothiazole = in_6 && (0..n).any(|u| env.aromatic[u] && env.atoms[u].element == "S");
-    if in_benzothiazole && in_5 {
-        if adj_arom_n >= 1 {
-            return 153.2;
-        }
-        if adj_arom_s >= 1 {
-            return 133.7;
-        }
-    }
-
-    // Benzimidazole fused 6+5 bridgehead carbons (C3a/C7a ~138.0).
-    let is_bh_c13 = env.edges[idx].iter().filter(|e| env.aromatic[e.to]).count() >= 3;
-    if in_6 && in_5 && is_bh_c13 && !in_benzothiazole {
-        let ring_ns = (0..n)
-            .filter(|&u| env.aromatic[u] && env.atoms[u].element == "N")
-            .count();
-        if ring_ns == 2 {
-            return 138.0;
-        }
-    }
-
-    // Aromatic pyrone / chromone / coumarin 6-ring systems (Kekulé- and atom-order-invariant).
-    if in_6 {
-        let arom_os: Vec<usize> = (0..n)
-            .filter(|&u| env.aromatic[u] && env.atoms[u].element == "O")
-            .collect();
-        let arom_cos: Vec<usize> = (0..n)
-            .filter(|&u| {
-                env.aromatic[u]
-                    && env.atoms[u].element == "C"
-                    && env.edges[u].iter().any(|e| {
-                        !env.aromatic[e.to] && env.atoms[e.to].element == "O" && e.mark == "="
-                    })
-            })
-            .collect();
-        if let (Some(&o_idx), Some(&co_idx)) = (arom_os.first(), arom_cos.first()) {
-            let d_o_co = heavy_ring_distances(env, o_idx, 4)[co_idx];
-            if d_o_co == 3 && arom_os.len() == 1 && arom_cos.len() == 1 {
-                // 4-pyrone class: C4=179.5, C2/C6=155.8, C3/C5=118.0
-                if idx == co_idx {
-                    return 179.5;
-                }
-                if adj_arom_o >= 1 {
-                    return 155.8;
-                }
-                return 118.0;
-            }
-            if d_o_co == 1 && arom_os.len() == 1 && arom_cos.len() == 1 {
-                // 2-pyrone / coumarin class
-                if idx == co_idx {
-                    return 160.8;
-                }
-                let is_bridgehead = |u: usize| -> bool {
-                    env.edges[u].iter().filter(|e| env.aromatic[e.to]).count() >= 3
-                };
-                let d_to_co = heavy_ring_distances(env, co_idx, 5)[idx];
-                let d_to_o = heavy_ring_distances(env, o_idx, 5)[idx];
-                if is_bridgehead(idx) {
-                    return if adj_arom_o >= 1 { 154.0 } else { 118.8 };
-                }
-                if d_to_co == 1 && d_to_o == 2 {
-                    return 116.6; // C3
-                }
-                if d_to_co == 2 && d_to_o == 3 {
-                    return 143.5; // C4
-                }
-                // Fused benzene ring carbons (distinguished by bridgehead adjacency and d_to_o).
-                if d_to_o == 2 {
-                    return 116.8; // C8 (ortho to O-bridgehead C8a)
-                }
-                let adj_c4a = env.edges[idx]
-                    .iter()
-                    .any(|e| env.aromatic[e.to] && is_bridgehead(e.to));
-                if adj_c4a {
-                    return 127.9; // C5 (ortho to C4a)
-                }
-                if d_to_o == 3 {
-                    return 131.8; // C7 (meta to C8a, para to C4a)
-                }
-                return 124.4; // C6 (para to C8a, meta to C4a)
-            }
-        }
-    }
-
-    // Coumarin fused benzene + 2-pyrone ring bridgeheads (non-aromatic pyrone fallback).
-    let on_non_arom_ester_o = env.edges[idx].iter().any(|e| {
-        !env.aromatic[e.to]
-            && env.atoms[e.to].element == "O"
-            && e.mark.is_empty()
-            && env.edges[e.to].len() == 2
-            && in_small_ring(env, e.to, 6)
-            && env.edges[e.to].iter().any(|e2| {
-                env.edges[e2.to]
-                    .iter()
-                    .any(|e3| e3.mark == "=" && env.atoms[e3.to].element == "O")
-            })
-    });
-    let on_non_arom_enone_c = env.edges[idx].iter().any(|e| {
-        !env.aromatic[e.to]
-            && env.atoms[e.to].element == "C"
-            && env.edges[e.to]
-                .iter()
-                .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "C")
-            && in_small_ring(env, e.to, 6)
-    });
-    if on_non_arom_ester_o && in_small_ring(env, idx, 6) {
-        return 154.0;
-    }
-    if on_non_arom_enone_c {
-        return 118.8;
-    }
-
-    // Base 6-ring aromatic shift with strictly Kekulé-invariant ring-heteroatom increments.
-    let mut shift = if has_exo_o_dbl {
-        if adj_arom_o == 0 && adj_arom_n == 0 {
-            179.5
-        } else {
-            160.8
-        }
-    } else if adj_arom_b > 0 {
-        134.0
-    } else if in_benzothiazole {
-        if beta_arom_n >= 1
-            || env.edges[idx].iter().any(|e| {
-                env.aromatic[e.to]
-                    && env.edges[e.to]
-                        .iter()
-                        .any(|e2| env.atoms[e2.to].element == "S")
-            })
-        {
-            122.4
-        } else {
-            125.5
-        }
-    } else if d_nn == Some(1) {
-        if adj_arom_n >= 1 {
-            152.3
-        } else {
-            127.6
-        }
-    } else if d_nn == Some(2) {
-        if adj_arom_n == 2 {
-            159.0
-        } else if adj_arom_n == 1 {
-            156.9
-        } else {
-            121.9
-        }
-    } else if d_nn == Some(3) {
-        145.1
-    } else if adj_arom_n == 1 && adj_arom_s == 1 {
-        153.4
-    } else if adj_arom_n == 1 {
-        149.9
-    } else if beta_arom_n == 1 {
-        124.2
-    } else if gamma_arom_n == 1 {
-        135.9
-    } else {
-        128.5
-    };
-
-    // Ipso substituent increment (Pretsch Table C-26).
-    let has_exo_no2 = nbs.iter().any(|e| {
-        !env.aromatic[e.to]
-            && env.atoms[e.to].element == "N"
-            && env.edges[e.to]
-                .iter()
-                .filter(|e2| env.atoms[e2.to].element == "O")
-                .count()
-                >= 2
-    });
-    let has_exo_oac = nbs.iter().any(|e| {
-        !env.aromatic[e.to]
-            && env.atoms[e.to].element == "O"
-            && env.edges[e.to].iter().any(|e2| {
-                e2.to != idx
-                    && env.atoms[e2.to].element == "C"
-                    && env.edges[e2.to]
-                        .iter()
-                        .any(|e3| e3.mark == "=" && env.atoms[e3.to].element == "O")
-            })
-    });
-    if has_exo_oh {
-        shift += 26.9;
-    } else if has_exo_oac {
-        shift += 22.8;
-    } else if has_exo_or {
-        shift += if adj_arom_n >= 1 { 14.1 } else { 31.4 };
-    } else if has_exo_no2 {
-        shift += 19.9;
-    } else if has_exo_nco {
-        shift += 5.0;
-    } else if has_exo_nh {
-        // Distinguish anilide -NH-C(=O)R (Pretsch Table C-26 ipso +9.7) from free aniline (+18.0).
-        let is_anilide = nbs.iter().any(|e| {
-            !env.aromatic[e.to]
-                && env.atoms[e.to].element == "N"
-                && env.edges[e.to].iter().any(|e2| {
-                    e2.to != idx
-                        && env.atoms[e2.to].element == "C"
-                        && env.edges[e2.to]
-                            .iter()
-                            .any(|e3| e3.mark == "=" && env.atoms[e3.to].element == "O")
-                })
-        });
-        shift += if is_anilide { 9.7 } else { 18.0 };
-    } else if has_exo_ester {
-        shift += 2.1;
-    } else if has_exo_co {
-        let is_amide_co = nbs.iter().any(|e| {
-            !env.aromatic[e.to]
-                && env.atoms[e.to].element == "C"
-                && env.edges[e.to]
-                    .iter()
-                    .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "O")
-                && env.edges[e.to]
-                    .iter()
-                    .any(|e2| e2.mark.is_empty() && env.atoms[e2.to].element == "N")
-        });
-        shift += if is_amide_co { 5.0 } else { 9.1 };
-    } else if nbs.iter().any(|e| {
-        !env.aromatic[e.to]
-            && env.atoms[e.to].element == "S"
-            && env.edges[e.to]
-                .iter()
-                .filter(|e2| env.atoms[e2.to].element == "O" && e2.mark == "=")
-                .count()
-                >= 2
-    }) {
-        shift += 14.5; // Pretsch Table C-26 -SO2Cl/-SO2R/-SO3H/-SO2NH2 ipso
-    } else if has_exo_oxime {
-        shift += 8.1;
-    } else if has_exo_cf3 {
-        shift += 2.6;
-    } else if has_exo_cl {
-        shift += 6.2;
-    } else if has_exo_br {
-        shift -= 5.5;
-    } else if has_exo_i {
-        shift -= 34.1; // Pretsch Table C-26 iodobenzene ipso (94.4 ppm)
-    } else if has_exo_f {
-        shift += 34.8;
-    } else if has_exo_alkyl {
-        // Pretsch Table C-26 alkyl ipso: methyl +9.3, higher primary +13.5, α-CO-alkyl +11.0,
-        // biaryl heteroaryl C on pyridine C2 (+6.5).
-        let alpha_c_nb = nbs
-            .iter()
-            .find(|e| !env.aromatic[e.to] && env.atoms[e.to].element == "C")
-            .map(|e| e.to);
-        let inc = if let Some(cu) = alpha_c_nb {
-            let has_beta_co = env.edges[cu].iter().any(|e2| {
-                e2.to != idx
-                    && env.edges[e2.to]
-                        .iter()
-                        .any(|e3| e3.mark == "=" && env.atoms[e3.to].element == "O")
-            });
-            if has_beta_co {
-                11.0
-            } else if env.atoms[cu].h_count == 3 {
-                9.3
-            } else {
-                13.5
-            }
-        } else {
-            9.3
-        };
-        shift += inc;
-    }
-    // Biaryl heteroaryl carbon attached to pyridine C2 (e.g., terpyridine C2/C6 ~156.4),
-    // and Pretsch Table C-26 aryl ipso (+12.6) on benzene-to-benzene C-C bridges (biphenyl/fluorene/biphenylene).
-    let has_biaryl_bridge = nbs
-        .iter()
-        .any(|e| env.aromatic[e.to] && e.mark.is_empty() && env.atoms[e.to].element == "C");
-    if has_biaryl_bridge {
-        if adj_arom_n >= 1 {
-            shift += 6.5;
-        } else {
-            shift += 12.6;
-        }
-    } else if in_6
-        && in_small_ring(env, idx, 4)
-        && nbs
-            .iter()
-            .filter(|e| env.aromatic[e.to] && env.atoms[e.to].element == "C")
-            .count()
-            >= 3
-    {
-        shift += 12.6 + 10.0; // biphenylene 4-ring strained bridgehead (~151.1)
-    }
-    if has_biaryl_bridge && in_small_ring(env, idx, 4) && adj_arom_n == 0 {
-        shift += 10.0; // biphenylene 4-ring strain
-    }
-
-    // Ortho/meta/para contributions from non-ring substituents (d=1 ortho, d=2 meta, d=3 para).
-    if env.atoms[idx].element == "C" && !has_exo_nco {
-        for (j, &d) in dist.iter().enumerate().take(n) {
-            if j == idx || !env.aromatic[j] {
-                continue;
-            }
-            if !(1..=3).contains(&d) {
-                continue;
-            }
-            for ej in &env.edges[j] {
-                if env.aromatic[ej.to] {
-                    // Pretsch Table C-26 aryl ortho/meta/para across non-fused aromatic-aromatic C-C bridge.
-                    if ej.mark.is_empty() && env.atoms[ej.to].element == "C" && adj_arom_n == 0 {
-                        shift += match d {
-                            1 => -1.1,
-                            2 => 0.4,
-                            _ => -1.1,
-                        };
-                    }
-                    continue;
-                }
-                let el = env.atoms[ej.to].element.as_str();
-                let delta = if el == "O" && ej.mark.is_empty() && env.edges[ej.to].len() == 1 {
-                    match d {
-                        1 => -12.7,
-                        2 => 1.4,
-                        _ => -7.3,
-                    }
-                } else if el == "N"
-                    && ej.mark.is_empty()
-                    && env.edges[ej.to]
-                        .iter()
-                        .filter(|e2| env.atoms[e2.to].element == "O")
-                        .count()
-                        < 2
-                    && !env.edges[ej.to]
-                        .iter()
-                        .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "C")
-                {
-                    let is_anilide = env.edges[ej.to].iter().any(|e2| {
-                        e2.to != j
-                            && env.atoms[e2.to].element == "C"
-                            && env.edges[e2.to]
-                                .iter()
-                                .any(|e3| e3.mark == "=" && env.atoms[e3.to].element == "O")
-                    });
-                    if is_anilide {
-                        // Pretsch Table C-26 anilide -NHCOR (acetanilide).
-                        match d {
-                            1 => -8.6,
-                            2 => 0.6,
-                            _ => -4.3,
-                        }
-                    } else {
-                        // Pretsch Table C-26 aniline -NH2/-NR2: ortho -13.3, meta +0.9, para -9.8.
-                        match d {
-                            1 => -13.3,
-                            2 => 0.9,
-                            _ => -9.8,
-                        }
-                    }
-                } else if el == "O"
-                    && ej.mark.is_empty()
-                    && env.edges[ej.to].iter().any(|e2| {
-                        e2.to != j
-                            && env.atoms[e2.to].element == "C"
-                            && env.edges[e2.to]
-                                .iter()
-                                .any(|e3| e3.mark == "=" && env.atoms[e3.to].element == "O")
-                    })
-                {
-                    match d {
-                        1 => -6.9,
-                        2 => 0.9,
-                        _ => -2.6,
-                    }
-                } else if el == "O" && ej.mark.is_empty() {
-                    match d {
-                        1 => -14.4,
-                        2 => 1.0,
-                        _ => -7.7,
-                    }
-                } else if el == "N"
-                    && env.edges[ej.to]
-                        .iter()
-                        .filter(|e2| env.atoms[e2.to].element == "O")
-                        .count()
-                        >= 2
-                {
-                    match d {
-                        1 => -4.9,
-                        2 => 0.9,
-                        _ => 6.1,
-                    }
-                } else if el == "N"
-                    && env.edges[ej.to]
-                        .iter()
-                        .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "C")
-                {
-                    match d {
-                        1 => -3.7,
-                        2 => 1.1,
-                        _ => -2.9,
-                    }
-                } else if el == "Br" {
-                    match d {
-                        1 => 3.4,
-                        2 => 1.7,
-                        _ => -1.6,
-                    }
-                } else if el == "I" {
-                    // Pretsch Table C-26 iodobenzene ortho +9.9, meta +2.6, para -0.4.
-                    match d {
-                        1 => 9.9,
-                        2 => 2.6,
-                        _ => -0.4,
-                    }
-                } else if el == "Cl" {
-                    match d {
-                        1 => 0.4,
-                        2 => 1.3,
-                        _ => -1.9,
-                    }
-                } else if el == "S"
-                    && env.edges[ej.to]
-                        .iter()
-                        .filter(|e2| env.atoms[e2.to].element == "O" && e2.mark == "=")
-                        .count()
-                        >= 2
-                {
-                    // Pretsch Table C-26 -SO2Cl/-SO2R/-SO3H/-SO2NH2.
-                    match d {
-                        1 => -1.0,
-                        2 => 0.6,
-                        _ => 5.0,
-                    }
-                } else if el == "C"
-                    && env.edges[ej.to]
-                        .iter()
-                        .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "O")
-                {
-                    let is_amide_co = env.edges[ej.to]
-                        .iter()
-                        .any(|e2| e2.mark.is_empty() && env.atoms[e2.to].element == "N");
-                    if is_amide_co {
-                        // Pretsch Table C-26 -CONH2/-CONHR/-CONR2.
-                        match d {
-                            1 => -1.0,
-                            2 => 0.0,
-                            _ => 3.0,
-                        }
-                    } else if env.atoms[ej.to].h_count >= 1 {
-                        // Pretsch Table C-26 -CHO: ortho +1.2, meta +0.6, para +5.8.
-                        match d {
-                            1 => 1.2,
-                            2 => 0.6,
-                            _ => 5.8,
-                        }
-                    } else {
-                        match d {
-                            1 => 1.1,
-                            2 => 0.1,
-                            _ => 4.2,
-                        }
-                    }
-                } else if el == "C"
-                    && env.edges[ej.to]
-                        .iter()
-                        .filter(|e2| env.atoms[e2.to].element == "F")
-                        .count()
-                        >= 3
-                {
-                    match d {
-                        1 => -3.3,
-                        2 => 0.3,
-                        _ => 3.2,
-                    }
-                } else if el == "C" {
-                    match d {
-                        1 => 0.7,
-                        2 => -0.1,
-                        _ => -1.8,
-                    }
-                } else {
-                    0.0
-                };
-                shift += delta;
-            }
-        }
-        // Pyridine C6 meta-OMe correction (149.9 + 1.0 - 4.2 = 146.7).
-        if adj_arom_n == 1
-            && (0..n).any(|u| {
-                env.aromatic[u]
-                    && u != idx
-                    && env.edges[u].iter().any(|e| {
-                        !env.aromatic[e.to] && env.atoms[e.to].element == "O" && e.mark.is_empty()
-                    })
-            })
-        {
-            shift -= 4.2;
-        }
-    }
-
-    shift
-}
-
 fn estimate_h1_couplings(mol: &AnalytMol, env: &TopologicalEnv, idx: usize) -> Vec<SpinCoupling> {
     // Phosphorus-bound 1H (e.g., phosphonate / H-phosphite P-H): large 1J_PH doublet (~690 Hz).
     if env.atoms[idx].element == "P" && env.atoms[idx].h_count > 0 {
@@ -6265,11 +2849,11 @@ impl AdditivityHead {
 
     pub fn n_features(self) -> usize {
         match self {
-            Self::C13Sp3 | Self::H1Sp3CH => 254,
-            Self::C13Aromatic | Self::H1AromaticCH => 240,
-            Self::C13Alkene | Self::H1AlkeneCH => 136,
-            Self::C13CarbonylImine => 104,
-            Self::C13Sp | Self::H1AldehydeAlkyneCH => 68,
+            Self::C13Sp3 | Self::H1Sp3CH => 358,
+            Self::C13Aromatic | Self::H1AromaticCH => 380,
+            Self::C13Alkene | Self::H1AlkeneCH => 160,
+            Self::C13CarbonylImine => 160,
+            Self::C13Sp | Self::H1AldehydeAlkyneCH => 80,
         }
     }
 }
@@ -7260,6 +3844,136 @@ pub fn extract_additivity_features(
             };
             x[252] = if alpha_me_ketone { 1.0 } else { 0.0 };
             x[253] = if beta_oxime_n { 1.0 } else { 0.0 };
+            // 254..302: exact poly-substitution nonlinear indicators (count == 1,2,3,4)
+            // for 12 alpha classes (heavy-atom spin-orbit shielding CBr2/CBr3/CI2/CCl2/CCl3/CF2/CF3).
+            let mut poly_cnt = [0usize; 12];
+            for e in nbs {
+                let u = e.to;
+                let cls = match env.atoms[u].element.as_str() {
+                    "F" => Some(0),
+                    "Cl" => Some(1),
+                    "Br" => Some(2),
+                    "I" => Some(3),
+                    "O" => Some(4),
+                    "N" => Some(5),
+                    "S" => Some(6),
+                    "C" if env.aromatic[u] => Some(7),
+                    "C" if env_is_carbonyl_c(env, u) => Some(8),
+                    "C" if env.edges[u]
+                        .iter()
+                        .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "C") =>
+                    {
+                        Some(9)
+                    }
+                    "C" if env.edges[u].iter().any(|e2| e2.mark == "%") => Some(10),
+                    "C" => Some(11),
+                    _ => None,
+                };
+                if let Some(c) = cls {
+                    poly_cnt[c] += 1;
+                }
+            }
+            for (c, &cnt) in poly_cnt.iter().enumerate() {
+                if (1..=4).contains(&cnt) {
+                    x[254 + c * 4 + (cnt - 1)] = 1.0;
+                }
+            }
+            // 302..313: alpha_c_deg (1..4), beta_c_deg (1..4), gem_O_O / gem_N_O / gem_halo_halo.
+            for e in nbs {
+                if env.atoms[e.to].element == "C" && !env.aromatic[e.to] {
+                    let deg = env.edges[e.to].len().clamp(1, 4) - 1;
+                    x[302 + deg] = 1.0;
+                }
+            }
+            for (j, &dj) in dist.iter().enumerate().take(n) {
+                if dj == 2 && env.atoms[j].element == "C" && !env.aromatic[j] {
+                    let deg = env.edges[j].len().clamp(1, 4) - 1;
+                    x[306 + deg] = 1.0;
+                }
+            }
+            let n_hal_tot = poly_cnt[0] + poly_cnt[1] + poly_cnt[2] + poly_cnt[3];
+            x[310] = if poly_cnt[4] >= 2 { 1.0 } else { 0.0 };
+            x[311] = if poly_cnt[4] >= 1 && poly_cnt[5] >= 1 {
+                1.0
+            } else {
+                0.0
+            };
+            x[312] = if n_hal_tot >= 2 { 1.0 } else { 0.0 };
+            // 313..353: ring_size (3,4,5,6,7+) x 8 heteroatom/position features.
+            let alpha_ring_o = nbs.iter().any(|e| {
+                env.atoms[e.to].element == "O" && env.edges[e.to].len() >= 2 && !env.aromatic[e.to]
+            });
+            let alpha_ring_n = nbs.iter().any(|e| {
+                env.atoms[e.to].element == "N" && env.edges[e.to].len() >= 2 && !env.aromatic[e.to]
+            });
+            let alpha_ring_s = nbs.iter().any(|e| {
+                env.atoms[e.to].element == "S" && env.edges[e.to].len() >= 2 && !env.aromatic[e.to]
+            });
+            let alpha_ring_co = nbs
+                .iter()
+                .any(|e| env_is_carbonyl_c(env, e.to) && env_ring_info(env, e.to).0);
+            let beta_ring_o = !alpha_ring_o
+                && dist.iter().enumerate().take(n).any(|(j, &dj)| {
+                    dj == 2
+                        && env.atoms[j].element == "O"
+                        && env.edges[j].len() >= 2
+                        && !env.aromatic[j]
+                        && env_ring_info(env, j).0
+                });
+            let beta_ring_n = !alpha_ring_n
+                && dist.iter().enumerate().take(n).any(|(j, &dj)| {
+                    dj == 2
+                        && env.atoms[j].element == "N"
+                        && env.edges[j].len() >= 2
+                        && !env.aromatic[j]
+                        && env_ring_info(env, j).0
+                });
+            let anomeric_ocho = poly_cnt[4] >= 2 && a.h_count == 1 && in_ring;
+            let bh_sp3 = n_ring_edges >= 3 && nbs.len() >= 3;
+            for (k, &rs) in r_sizes.iter().enumerate() {
+                if !rs {
+                    continue;
+                }
+                let base = 313 + k * 8;
+                if alpha_ring_o {
+                    x[base] = 1.0;
+                }
+                if beta_ring_o {
+                    x[base + 1] = 1.0;
+                }
+                if alpha_ring_n {
+                    x[base + 2] = 1.0;
+                }
+                if beta_ring_n {
+                    x[base + 3] = 1.0;
+                }
+                if alpha_ring_s {
+                    x[base + 4] = 1.0;
+                }
+                if anomeric_ocho {
+                    x[base + 5] = 1.0;
+                }
+                if alpha_ring_co {
+                    x[base + 6] = 1.0;
+                }
+                if bh_sp3 {
+                    x[base + 7] = 1.0;
+                }
+            }
+            // 353..358: heavy-atom halogen x h_count spin-orbit interactions.
+            if poly_cnt[2] >= 1 && (1..=3).contains(&(a.h_count as usize)) {
+                x[352 + a.h_count as usize] = 1.0;
+            }
+            x[356] = if poly_cnt[1] == 3 && a.h_count == 1 {
+                1.0
+            } else {
+                0.0
+            };
+            x[357] = if poly_cnt[1] == 2 && a.h_count == 2 {
+                1.0
+            } else {
+                0.0
+            };
         }
         AdditivityHead::C13Aromatic | AdditivityHead::H1AromaticCH => {
             let in_5 = r_sizes[2];
@@ -7930,6 +4644,193 @@ pub fn extract_additivity_features(
                 0.0
             };
             x[239] = if ipso_isocyanate { 1.0 } else { 0.0 };
+            // 240..248: exact aromatic ring-system class indicators.
+            let fused_5_adj = (0..n).any(|u| {
+                env.aromatic[u]
+                    && fused_dist[u] <= 3
+                    && in_small_ring(env, u, 5)
+                    && !in_small_ring(env, u, 6)
+            });
+            let mono6 = in_6 && !in_5 && n_bh_fused == 0;
+            let mono5 = in_5 && !in_6 && n_bh_fused == 0;
+            let fused_6_6 = in_6 && !in_5 && !fused_5_adj && n_bh_fused == 2 && !is_bh(idx);
+            let fused_6_5_on6 = in_6 && !in_5 && fused_5_adj && n_bh_fused >= 2 && !is_bh(idx);
+            let fused_6_5_on5 = in_5 && !in_6 && n_bh_fused >= 2 && !is_bh(idx);
+            let fused_6_6_bh = is_bh(idx) && n_bh_fused == 2 && !fused_5_adj && !in_5;
+            let fused_6_5_bh = is_bh(idx) && (in_5 || fused_5_adj);
+            let poly_3plus = n_bh_fused >= 3;
+            x[240] = if mono6 { 1.0 } else { 0.0 };
+            x[241] = if mono5 { 1.0 } else { 0.0 };
+            x[242] = if fused_6_6 { 1.0 } else { 0.0 };
+            x[243] = if fused_6_5_on6 { 1.0 } else { 0.0 };
+            x[244] = if fused_6_5_on5 { 1.0 } else { 0.0 };
+            x[245] = if fused_6_6_bh { 1.0 } else { 0.0 };
+            x[246] = if fused_6_5_bh { 1.0 } else { 0.0 };
+            x[247] = if poly_3plus { 1.0 } else { 0.0 };
+
+            // 248..296: 2 path-types (same-ring, cross-ring) x 6 targets
+            // (bh, pyridine-N, pyrrole-N, furan-O, thiophene-S, ring-CO) x 4 dists (0,1,2,3).
+            for u in 0..n {
+                if !env.aromatic[u] {
+                    continue;
+                }
+                let t_idx = if is_bh(u) {
+                    Some(0usize)
+                } else if is_pyridine_n(u) {
+                    Some(1)
+                } else if is_pyrrole_n(u) {
+                    Some(2)
+                } else if env.atoms[u].element == "O" {
+                    Some(3)
+                } else if env.atoms[u].element == "S" {
+                    Some(4)
+                } else if env.edges[u]
+                    .iter()
+                    .any(|e| !env.aromatic[e.to] && env.atoms[e.to].element == "O" && e.mark == "=")
+                {
+                    Some(5)
+                } else {
+                    None
+                };
+                if let Some(ti) = t_idx {
+                    let sd = dist[u];
+                    if sd <= 3 {
+                        x[248 + ti * 4 + sd] = 1.0;
+                    }
+                    let fd = fused_dist[u];
+                    if fd <= 3 && sd > 3 {
+                        x[272 + ti * 4 + fd] = 1.0;
+                    }
+                }
+            }
+
+            // Helper: coarse substituent class for cross-features:
+            // 0=EDG(OH/OR/OAr/OCOR/NH2/NR2/NHCOR), 1=EWG(NO2/CN/CHO/COR/COOH/COOR/CONR2/CF3/SO2),
+            // 2=alkyl(CH3/CH2/CH/C4/alkene/alkyne), 3=halo(F/Cl/Br/I), plus fine 0..5 for fused.
+            let coarse_exo = |sc: usize| -> Option<usize> {
+                match sc {
+                    0..=7 => Some(0),
+                    8 | 9 | 14..=19 | 21 => Some(1),
+                    22..=25 => Some(2),
+                    10..=13 => Some(3),
+                    _ => None,
+                }
+            };
+            let fine_exo = |sc: usize| -> Option<usize> {
+                match sc {
+                    0..=3 => Some(0),                // OH/OR
+                    4..=7 => Some(1),                // NR2/NHCOR
+                    8 | 9 | 14..=19 | 21 => Some(2), // EWG
+                    22..=25 => Some(3),              // alkyl
+                    10..=13 => Some(4),              // halo
+                    _ => None,
+                }
+            };
+
+            // 296..328: 5-ring heteroaromatic position (alpha vs beta) x exo class x same_ring_d (0,1,2)
+            // + mono5 x {O,S,NH,=N-} x {alpha, beta}.
+            if in_5 && !in_6 {
+                let is_5_alpha =
+                    adj_o >= 1 || adj_s >= 1 || adj_pyrrole_n >= 1 || adj_pyridine_n >= 1;
+                let pos_off = usize::from(!is_5_alpha);
+                for (j, &dj) in dist.iter().enumerate().take(n) {
+                    if !env.aromatic[j] || dj > 2 {
+                        continue;
+                    }
+                    for ej in &env.edges[j] {
+                        if let Some(sc) = arom_sub_class(env, j, ej.to, ej) {
+                            if let Some(ce) = coarse_exo(sc) {
+                                x[296 + pos_off * 12 + ce * 3 + dj] += 1.0;
+                            }
+                        }
+                    }
+                }
+                if mono5 {
+                    let ht = if r_o >= 1 {
+                        Some(0usize)
+                    } else if r_s >= 1 {
+                        Some(1)
+                    } else if r_n_pyrrole >= 1 {
+                        Some(2)
+                    } else if !arom_ns_ring.is_empty() {
+                        Some(3)
+                    } else {
+                        None
+                    };
+                    if let Some(h_i) = ht {
+                        x[320 + h_i * 2 + pos_off] = 1.0;
+                    }
+                }
+            }
+
+            // 328..368: fused 6+6 / 6+5 position x exo substituent class (same-ring & cross-ring).
+            if n_bh_fused >= 2 {
+                let pos_flags = [
+                    adj_bh_cnt >= 1 && !is_bh(idx),                // 0: alpha_to_bh
+                    adj_bh_cnt == 0 && !is_bh(idx),                // 1: beta_to_bh
+                    is_bh(idx),                                    // 2: bh
+                    adj_pyridine_n >= 1 || adj_pyrrole_n >= 1,     // 3: alpha_to_N
+                    beta_pyridine_n >= 1 || beta_pyrrole_n >= 1,   // 4: beta_to_N
+                    gamma_pyridine_n >= 1 || gamma_pyrrole_n >= 1, // 5: gamma_to_N
+                ];
+                for (j, &fd) in fused_dist.iter().enumerate().take(n) {
+                    if !env.aromatic[j] || fd > 4 {
+                        continue;
+                    }
+                    let sd = dist[j];
+                    for ej in &env.edges[j] {
+                        if let Some(sc) = arom_sub_class(env, j, ej.to, ej) {
+                            if let Some(fe) = fine_exo(sc) {
+                                if sd <= 3 {
+                                    for (pi, &pf) in pos_flags.iter().enumerate() {
+                                        if pf {
+                                            x[328 + pi * 5 + fe] += 1.0;
+                                        }
+                                    }
+                                } else if (2..=4).contains(&fd) {
+                                    let bh_off = usize::from(is_bh(idx));
+                                    x[358 + bh_off * 5 + fe] += 1.0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 368..380: push-pull aromatic resonance cross-features on same 6-ring:
+            // strong EDG (-OH/-OR/-NH2/-NR2) + strong EWG (-NO2/-CN/-CHO/-COR/-COOR/-CONR2)
+            // at ortho (1), meta (2), or para (3) x query atom's same_ring_d to the EDG (0..3).
+            if in_6 {
+                let mut edg_sites = Vec::new();
+                let mut ewg_sites = Vec::new();
+                for (j, &dj) in dist.iter().enumerate().take(n) {
+                    if !env.aromatic[j] || dj > 3 {
+                        continue;
+                    }
+                    for ej in &env.edges[j] {
+                        if let Some(sc) = arom_sub_class(env, j, ej.to, ej) {
+                            if matches!(sc, 0 | 1 | 4 | 5) {
+                                edg_sites.push(j);
+                            } else if matches!(sc, 8 | 15 | 16 | 17 | 18 | 19) {
+                                ewg_sites.push(j);
+                            }
+                        }
+                    }
+                }
+                for &edg in &edg_sites {
+                    let edg_d = dist[edg];
+                    if edg_d > 3 {
+                        continue;
+                    }
+                    let d_from_edg = same_ring_arom_distances(env, edg, 4);
+                    for &ewg in &ewg_sites {
+                        let rel = d_from_edg[ewg];
+                        if (1..=3).contains(&rel) {
+                            x[368 + (rel - 1) * 4 + edg_d] = 1.0;
+                        }
+                    }
+                }
+            }
         }
         AdditivityHead::C13Alkene | AdditivityHead::H1AlkeneCH => {
             if (a.h_count as usize) <= 2 {
@@ -8137,6 +5038,107 @@ pub fn extract_additivity_features(
                     }
                     if in_ring && r_sizes[3] && n_beta_co >= 1 {
                         x[135] += inv_k;
+                    }
+                    // 136..160: general alkene cross-features (averaged over all =/* partner edges).
+                    let is_ewg_u = |u: usize| {
+                        env_is_carbonyl_c(env, u)
+                            || env.edges[u].iter().any(|e2| {
+                                (e2.mark == "%" && env.atoms[e2.to].element == "N")
+                                    || (env.atoms[u].element == "N"
+                                        && env.atoms[e2.to].element == "O")
+                                    || (env.atoms[u].element == "S"
+                                        && env.atoms[e2.to].element == "O")
+                            })
+                    };
+                    let is_edg_u = |u: usize| {
+                        matches!(env.atoms[u].element.as_str(), "O" | "N" | "S")
+                            && !env.edges[u]
+                                .iter()
+                                .any(|e2| env.atoms[e2.to].element == "O")
+                    };
+                    let is_hal_u =
+                        |u: usize| matches!(env.atoms[u].element.as_str(), "F" | "Cl" | "Br" | "I");
+                    let beta_ewg = p_subs.iter().any(|&ps| is_ewg_u(ps));
+                    let beta_edg = p_subs.iter().any(|&ps| is_edg_u(ps));
+                    let beta_aryl = p_subs.iter().any(|&ps| env.aromatic[ps]);
+                    let beta_alk = p_subs.iter().any(|&ps| {
+                        !env.aromatic[ps]
+                            && env.edges[ps].iter().any(|e2| {
+                                e2.to != p && e2.mark == "=" && env.atoms[e2.to].element == "C"
+                            })
+                    });
+                    let beta_alkyl = p_subs.iter().any(|&ps| {
+                        env.atoms[ps].element == "C"
+                            && !env.aromatic[ps]
+                            && !env_is_carbonyl_c(env, ps)
+                    });
+                    let beta_hal = p_subs.iter().any(|&ps| is_hal_u(ps));
+                    let alpha_ewg = nbs.iter().any(|e| e.to != p && is_ewg_u(e.to));
+                    let alpha_edg = nbs.iter().any(|e| e.to != p && is_edg_u(e.to));
+                    if a.h_count == 2 {
+                        if beta_ewg {
+                            x[136] += inv_k;
+                        }
+                        if beta_edg {
+                            x[137] += inv_k;
+                        }
+                        if beta_aryl {
+                            x[138] += inv_k;
+                        }
+                        if beta_alk {
+                            x[139] += inv_k;
+                        }
+                        if beta_alkyl {
+                            x[140] += inv_k;
+                        }
+                        if beta_hal {
+                            x[141] += inv_k;
+                        }
+                    } else if a.h_count == 1 {
+                        if alpha_ewg {
+                            x[142] += inv_k;
+                        }
+                        if beta_ewg {
+                            x[143] += inv_k;
+                        }
+                        if alpha_edg {
+                            x[144] += inv_k;
+                        }
+                        if beta_edg {
+                            x[145] += inv_k;
+                        }
+                    }
+                    if in_ring && r_sizes[2] && is_alpha_ketone {
+                        x[146] += inv_k;
+                    }
+                    if in_ring && r_sizes[2] && is_beta_ketone {
+                        x[147] += inv_k;
+                    }
+                    if in_ring && r_sizes[3] && is_alpha_ketone {
+                        x[148] += inv_k;
+                    }
+                    if in_ring && r_sizes[3] && is_beta_ketone {
+                        x[149] += inv_k;
+                    }
+                    if !in_ring && is_alpha_ketone {
+                        x[150] += inv_k;
+                    }
+                    if !in_ring && is_beta_ketone {
+                        x[151] += inv_k;
+                    }
+                    for (k, &rs) in r_sizes.iter().enumerate() {
+                        if in_ring && rs {
+                            x[152 + k] += inv_k;
+                        }
+                    }
+                    if p_subs.iter().any(|&ps| env.atoms[ps].element == "O") {
+                        x[157] += inv_k;
+                    }
+                    if p_subs.iter().any(|&ps| env.atoms[ps].element == "N") {
+                        x[158] += inv_k;
+                    }
+                    if beta_aryl && a.h_count == 1 {
+                        x[159] += inv_k;
                     }
                 }
             }
@@ -8391,6 +5393,259 @@ pub fn extract_additivity_features(
             } else {
                 0.0
             };
+            // 104..160: exact carbonyl/imine subclasses, detailed alpha-C environments,
+            // ring ketone size, total alpha-branching counts, acyl halides, thio derivatives.
+            let n_hal_sgl = nbs
+                .iter()
+                .filter(|e| {
+                    e.mark.is_empty()
+                        && matches!(env.atoms[e.to].element.as_str(), "F" | "Cl" | "Br" | "I")
+                })
+                .count();
+            let n_s_sgl = nbs
+                .iter()
+                .filter(|e| e.mark.is_empty() && env.atoms[e.to].element == "S")
+                .count();
+            let is_anhydride = is_ester
+                && nbs.iter().any(|e| {
+                    e.mark.is_empty()
+                        && env.atoms[e.to].element == "O"
+                        && env.edges[e.to]
+                            .iter()
+                            .filter(|e2| env_is_carbonyl_c(env, e2.to))
+                            .count()
+                            >= 2
+                });
+            let is_imide = is_amide
+                && nbs.iter().any(|e| {
+                    e.mark.is_empty()
+                        && env.atoms[e.to].element == "N"
+                        && env.edges[e.to]
+                            .iter()
+                            .filter(|e2| env_is_carbonyl_c(env, e2.to))
+                            .count()
+                            >= 2
+                });
+            let amide_deg = nbs
+                .iter()
+                .find(|e| e.mark.is_empty() && env.atoms[e.to].element == "N")
+                .map(|e| env.edges[e.to].len().saturating_sub(1));
+            let is_hydrazone = is_cn
+                && nbs.iter().any(|e| {
+                    e.mark == "="
+                        && env.atoms[e.to].element == "N"
+                        && env.edges[e.to]
+                            .iter()
+                            .any(|e2| env.atoms[e2.to].element == "N")
+                });
+            let is_quinone = is_co && r_sizes[3] && n_alk_nbs >= 2;
+            x[104] = if is_acid { 1.0 } else { 0.0 };
+            x[105] = if is_ester && !in_ring { 1.0 } else { 0.0 };
+            x[106] = if is_ester && r_sizes[2] { 1.0 } else { 0.0 };
+            x[107] = if is_ester && r_sizes[3] { 1.0 } else { 0.0 };
+            x[108] = if is_amide && amide_deg == Some(0) {
+                1.0
+            } else {
+                0.0
+            };
+            x[109] = if is_amide && amide_deg == Some(1) {
+                1.0
+            } else {
+                0.0
+            };
+            x[110] = if is_amide && amide_deg.is_some_and(|d| d >= 2) {
+                1.0
+            } else {
+                0.0
+            };
+            x[111] = if is_amide && a.h_count >= 1 { 1.0 } else { 0.0 };
+            x[112] = if is_amide && r_sizes[2] && !is_imide {
+                1.0
+            } else {
+                0.0
+            };
+            x[113] = if is_amide && r_sizes[3] && !is_imide {
+                1.0
+            } else {
+                0.0
+            };
+            x[114] = if is_imide && r_sizes[2] { 1.0 } else { 0.0 };
+            x[115] = if is_imide && r_sizes[3] { 1.0 } else { 0.0 };
+            x[116] = if is_co && n_n_sgl >= 2 { 1.0 } else { 0.0 };
+            x[117] = if is_co && n_o_sgl >= 1 && n_n_sgl >= 1 {
+                1.0
+            } else {
+                0.0
+            };
+            x[118] = if is_ketone { 1.0 } else { 0.0 };
+            x[119] = if is_co && a.h_count >= 1 && n_o_sgl == 0 && n_n_sgl == 0 {
+                1.0
+            } else {
+                0.0
+            };
+            x[120] = if is_quinone { 1.0 } else { 0.0 };
+            x[121] = if is_anhydride { 1.0 } else { 0.0 };
+            x[122] = if is_co && n_hal_sgl >= 1 { 1.0 } else { 0.0 };
+            x[123] = if is_hydrazone { 1.0 } else { 0.0 };
+
+            let mut n_alpha_ch = 0usize;
+            let mut n_alpha_cq = 0usize;
+            let mut n_alpha_ring_c = 0usize;
+            let mut n_alpha_aryl = 0usize;
+            for e in nbs {
+                if !e.mark.is_empty() || env.atoms[e.to].element != "C" {
+                    continue;
+                }
+                let u = e.to;
+                if env.aromatic[u] {
+                    x[133] += 1.0;
+                    n_alpha_aryl += 1;
+                    let d_ar = same_ring_arom_distances(env, u, 4);
+                    for (au, &du) in d_ar.iter().enumerate().take(n) {
+                        if !env.aromatic[au] {
+                            continue;
+                        }
+                        if du == 1
+                            && env.edges[au].iter().any(|ea| {
+                                !env.aromatic[ea.to]
+                                    && env.atoms[ea.to].element == "O"
+                                    && env.edges[ea.to].len() == 1
+                            })
+                        {
+                            x[134] = 1.0; // aryl_ortho_OH
+                        }
+                        if du == 3 {
+                            for ea in &env.edges[au] {
+                                if let Some(sc) = arom_sub_class(env, au, ea.to, ea) {
+                                    if matches!(sc, 0 | 1 | 4 | 5) {
+                                        x[135] = 1.0; // aryl_para_EDG
+                                    } else if matches!(sc, 8 | 15 | 16 | 17 | 18 | 19) {
+                                        x[136] = 1.0; // aryl_para_EWG
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let (u_in_r, u_rs, _) = env_ring_info(env, u);
+                if u_in_r {
+                    n_alpha_ring_c += 1;
+                    for (k, &rs) in u_rs.iter().enumerate() {
+                        if rs {
+                            x[128 + k] += 1.0;
+                        }
+                    }
+                }
+                match env.atoms[u].h_count {
+                    3 => x[124] += 1.0,
+                    2 => x[125] += 1.0,
+                    1 => {
+                        x[126] += 1.0;
+                        n_alpha_ch += 1;
+                    }
+                    _ => {
+                        x[127] += 1.0;
+                        n_alpha_cq += 1;
+                    }
+                }
+                if env.edges[u]
+                    .iter()
+                    .any(|e2| e2.to != idx && e2.mark == "=" && env.atoms[e2.to].element == "C")
+                {
+                    x[137] += 1.0;
+                }
+                if env.edges[u].iter().any(|e2| {
+                    e2.to != idx
+                        && matches!(env.atoms[e2.to].element.as_str(), "F" | "Cl" | "Br" | "I")
+                }) {
+                    x[138] += 1.0;
+                }
+                if env.edges[u]
+                    .iter()
+                    .any(|e2| e2.to != idx && env.atoms[e2.to].element == "O")
+                {
+                    x[139] += 1.0;
+                }
+                if env.edges[u]
+                    .iter()
+                    .any(|e2| e2.to != idx && env.atoms[e2.to].element == "N")
+                {
+                    x[140] += 1.0;
+                }
+                if env.edges[u]
+                    .iter()
+                    .any(|e2| e2.to != idx && env_is_carbonyl_c(env, e2.to))
+                {
+                    x[141] += 1.0; // beta-dicarbonyl
+                }
+            }
+            for k in 1..5 {
+                if is_ketone && r_sizes[k] {
+                    x[142 + (k - 1)] = 1.0;
+                }
+            }
+            x[146] = n_alpha_ch as f64;
+            x[147] = n_alpha_cq as f64;
+            x[148] = n_alpha_ring_c as f64;
+            x[149] = n_alpha_aryl as f64;
+            x[150] = if is_oxime && n_alpha_aryl >= 1 {
+                1.0
+            } else {
+                0.0
+            };
+            x[151] = if is_oxime && n_alpha_aryl == 0 {
+                1.0
+            } else {
+                0.0
+            };
+            x[152] = if is_acid && (n_alpha_ch + n_alpha_cq) >= 1 {
+                1.0
+            } else {
+                0.0
+            };
+            x[153] = if is_ester
+                && nbs.iter().any(|e| {
+                    e.mark.is_empty()
+                        && env.atoms[e.to].element == "O"
+                        && env.edges[e.to]
+                            .iter()
+                            .any(|e2| e2.to != idx && env.aromatic[e2.to])
+                }) {
+                1.0
+            } else {
+                0.0
+            };
+            x[154] = if is_co
+                && nbs
+                    .iter()
+                    .any(|e| e.mark.is_empty() && env.atoms[e.to].element == "Cl")
+            {
+                1.0
+            } else {
+                0.0
+            };
+            x[155] = if is_co
+                && nbs
+                    .iter()
+                    .any(|e| e.mark.is_empty() && env.atoms[e.to].element == "Br")
+            {
+                1.0
+            } else {
+                0.0
+            };
+            x[156] = if is_co
+                && nbs
+                    .iter()
+                    .any(|e| e.mark.is_empty() && env.atoms[e.to].element == "F")
+            {
+                1.0
+            } else {
+                0.0
+            };
+            x[157] = if is_co && n_s_sgl >= 1 { 1.0 } else { 0.0 };
+            x[158] = if is_cs && n_n_sgl >= 2 { 1.0 } else { 0.0 };
+            x[159] = if is_cs && n_n_sgl == 1 { 1.0 } else { 0.0 };
         }
         AdditivityHead::C13Sp | AdditivityHead::H1AldehydeAlkyneCH => {
             let is_nitrile = nbs
@@ -8580,6 +5835,95 @@ pub fn extract_additivity_features(
             } else {
                 0.0
             };
+            // 68..80: nitrile/alkyne/aldehyde x aryl EDG/EWG/ortho, alkene, Si, CO, hal, branching.
+            let arom_para_edg = d1.iter().any(|&u| {
+                env.aromatic[u] && {
+                    let sd = same_ring_arom_distances(env, u, 4);
+                    (0..n).any(|au| {
+                        env.aromatic[au]
+                            && sd[au] == 3
+                            && env.edges[au].iter().any(|ea| {
+                                arom_sub_class(env, au, ea.to, ea)
+                                    .is_some_and(|sc| matches!(sc, 0 | 1 | 4 | 5))
+                            })
+                    })
+                }
+            });
+            let arom_para_ewg = d1.iter().any(|&u| {
+                env.aromatic[u] && {
+                    let sd = same_ring_arom_distances(env, u, 4);
+                    (0..n).any(|au| {
+                        env.aromatic[au]
+                            && sd[au] == 3
+                            && env.edges[au].iter().any(|ea| {
+                                arom_sub_class(env, au, ea.to, ea)
+                                    .is_some_and(|sc| matches!(sc, 8 | 15 | 16 | 17 | 18 | 19))
+                            })
+                    })
+                }
+            });
+            let arom_ortho_oh = d1.iter().any(|&u| {
+                env.aromatic[u] && {
+                    let sd = same_ring_arom_distances(env, u, 4);
+                    (0..n).any(|au| {
+                        env.aromatic[au]
+                            && sd[au] == 1
+                            && env.edges[au].iter().any(|ea| {
+                                !env.aromatic[ea.to]
+                                    && env.atoms[ea.to].element == "O"
+                                    && env.edges[ea.to].len() == 1
+                            })
+                    })
+                }
+            });
+            let arom_ortho_sub = d1.iter().any(|&u| {
+                env.aromatic[u] && {
+                    let sd = same_ring_arom_distances(env, u, 4);
+                    (0..n).any(|au| {
+                        env.aromatic[au]
+                            && sd[au] == 1
+                            && env.edges[au].iter().any(|ea| !env.aromatic[ea.to])
+                    })
+                }
+            });
+            let d1_is_alk = d1.iter().any(|&u| {
+                !env.aromatic[u]
+                    && env.edges[u]
+                        .iter()
+                        .any(|e| e.mark == "=" && env.atoms[e.to].element == "C")
+            });
+            let d1_is_si = d1.iter().any(|&u| env.atoms[u].element == "Si");
+            let d1_is_co = d1.iter().any(|&u| env_is_carbonyl_c(env, u));
+            let d1_is_hal = d1
+                .iter()
+                .any(|&u| matches!(env.atoms[u].element.as_str(), "F" | "Cl" | "Br" | "I"));
+            let d1_branch = d1.iter().any(|&u| {
+                env.atoms[u].element == "C" && !env.aromatic[u] && env.atoms[u].h_count <= 1
+            });
+            x[68] = if is_nitrile && arom_para_edg {
+                1.0
+            } else {
+                0.0
+            };
+            x[69] = if is_nitrile && arom_para_ewg {
+                1.0
+            } else {
+                0.0
+            };
+            x[70] = if is_nitrile && arom_ortho_sub {
+                1.0
+            } else {
+                0.0
+            };
+            x[71] = if is_nitrile && d1_is_alk { 1.0 } else { 0.0 };
+            x[72] = if is_alkyne && d1_is_si { 1.0 } else { 0.0 };
+            x[73] = if is_alkyne && d1_is_co { 1.0 } else { 0.0 };
+            x[74] = if is_alkyne && d1_is_hal { 1.0 } else { 0.0 };
+            x[75] = if is_ald && arom_para_edg { 1.0 } else { 0.0 };
+            x[76] = if is_ald && arom_para_ewg { 1.0 } else { 0.0 };
+            x[77] = if is_ald && arom_ortho_oh { 1.0 } else { 0.0 };
+            x[78] = if is_ald && d1_is_alk { 1.0 } else { 0.0 };
+            x[79] = if is_ald && d1_branch { 1.0 } else { 0.0 };
         }
     }
     x
@@ -8597,441 +5941,602 @@ fn dot_linear(intercept: f64, weights: &[f64], feats: &[f64]) -> f64 {
 }
 
 // Auto-generated on NMRShiftDB2 Open Content Data 80% scaffold train split.
-const RIDGE_INTERCEPT_C13SP3: f64 = 226.918267;
-const RIDGE_WEIGHTS_C13SP3: [f64; 254] = [
-    103.773262,
-    61.149909,
-    -33.026050,
-    -131.897123,
-    142.540301,
-    -93.855926,
-    -3.616668,
-    -16.568621,
-    1.198611,
-    1.771138,
-    0.100522,
-    2.199697,
-    -1.684516,
-    -0.827531,
-    -1.684516,
-    0.652044,
-    1.637109,
-    0.852533,
-    0.457034,
-    -0.442563,
-    -0.683974,
-    -31.592576,
-    -29.446884,
-    -26.985766,
-    -30.698144,
-    -62.523832,
-    -40.319327,
-    -52.516737,
-    -57.631844,
+// Reproduce via scripts/fit_additivity_ridge.py (zero per-molecule overrides).
+const RIDGE_INTERCEPT_C13SP3: f64 = 225.757182;
+const RIDGE_WEIGHTS_C13SP3: [f64; 358] = [
+    103.377727,
+    58.953728,
+    -31.898811,
+    -130.432644,
+    105.149138,
+    -84.280698,
+    -3.718958,
+    -16.658417,
+    1.032518,
+    2.135059,
+    0.933575,
+    3.053528,
+    -0.132971,
+    -1.007887,
+    -0.132971,
+    0.828288,
+    2.044234,
+    0.149339,
+    0.616199,
+    -0.499286,
+    -0.872849,
+    -29.853264,
+    -29.281995,
+    -26.764850,
+    -30.137243,
+    -57.613046,
+    -26.617055,
+    -49.276646,
+    -54.509728,
     0.000000,
-    -22.161528,
-    -28.910314,
-    -29.673316,
-    -34.934177,
+    -18.466287,
+    -22.237202,
+    -26.174317,
+    -32.267059,
     0.000000,
-    -16.650480,
-    -71.688450,
-    -27.317695,
-    -24.564750,
-    -18.094822,
-    -19.771551,
-    -21.680978,
-    -17.591775,
-    -30.280560,
-    -25.572002,
-    -32.258032,
-    -31.167511,
-    -8.460990,
-    -21.247237,
-    -26.584796,
-    -54.910797,
-    -63.338009,
-    -77.131063,
-    -53.952005,
-    -44.059435,
-    -92.655689,
-    -107.550929,
-    4.855424,
-    3.538299,
-    3.247906,
-    2.830497,
-    3.896651,
-    4.369962,
-    4.800171,
-    4.688723,
-    3.640197,
-    2.605029,
-    -0.793992,
-    4.694842,
-    3.993831,
-    5.887758,
-    7.605037,
-    3.677377,
-    4.446351,
-    4.878277,
-    3.707979,
-    3.381641,
-    2.912194,
-    3.019441,
-    3.730122,
-    3.112471,
-    3.137768,
-    5.120617,
-    5.656074,
-    2.355364,
-    -0.332121,
-    5.561490,
-    5.585749,
-    7.036528,
-    4.790106,
-    3.524981,
-    5.056606,
-    1.707972,
-    -6.123327,
-    -6.586503,
-    0.319693,
-    -7.859809,
-    -7.914019,
-    -7.444192,
+    -16.719720,
+    -57.446017,
+    -26.606504,
+    -23.560412,
+    -16.997003,
+    -18.636495,
+    -20.495598,
+    -16.607268,
+    -28.424866,
+    -23.500264,
+    -30.192862,
+    -28.648091,
+    -5.523752,
+    -18.795482,
+    -28.120398,
+    -44.264352,
+    -54.346071,
+    -70.770771,
+    -48.474389,
+    -35.596273,
+    -91.608582,
+    -106.979145,
+    4.002673,
+    3.047023,
+    2.767388,
+    2.585882,
+    3.328778,
+    3.854784,
+    4.231861,
+    4.124754,
+    3.031088,
+    2.122506,
+    -1.229523,
+    4.237728,
+    3.500244,
+    5.501575,
+    7.085886,
+    3.182584,
+    3.948978,
+    4.747680,
+    3.287549,
+    3.041629,
+    2.565720,
+    2.745864,
+    3.388239,
+    2.672393,
+    2.616968,
+    4.569350,
+    4.981034,
+    1.912581,
+    -0.742443,
+    5.210457,
+    5.344668,
+    6.809636,
+    4.578119,
+    3.079578,
+    4.406514,
+    1.010997,
+    -3.393990,
+    -3.372807,
+    4.316683,
+    -4.978230,
+    -5.128171,
+    -4.989882,
     0.000000,
-    -4.809252,
-    -19.290217,
-    -4.047561,
-    -6.385268,
-    3.679025,
-    -1.483789,
-    -1.038904,
-    -0.812635,
-    -0.580381,
-    -1.260833,
-    -1.480341,
-    -1.005329,
-    -1.134911,
-    -0.989969,
-    -1.170109,
-    -1.101354,
-    -1.037963,
-    -1.168817,
-    -1.078075,
-    -0.654233,
-    -1.084170,
-    -0.711422,
-    -2.623068,
-    -2.428256,
-    -3.771795,
-    -2.918523,
-    -2.353448,
-    -2.821243,
-    -2.495299,
-    -2.370987,
-    -2.558571,
-    -2.283153,
-    -3.142048,
-    -2.207866,
-    -1.774304,
-    -0.775765,
-    0.556241,
-    -0.759120,
-    -1.340000,
-    0.245111,
-    1.468442,
-    0.107634,
-    0.129487,
-    0.124502,
-    0.055930,
-    0.261381,
-    -0.087323,
-    -15.380984,
-    -5.532628,
-    -2.467920,
-    -21.567730,
-    0.772952,
-    5.053269,
-    -14.743688,
-    2.323308,
-    -2.443666,
-    -6.398330,
-    -5.809909,
-    -18.238145,
-    6.001879,
-    -2.570108,
-    -3.288723,
-    -2.588355,
-    -3.129793,
-    0.758101,
-    0.056001,
-    3.097342,
-    2.210224,
-    -2.349860,
-    -0.483992,
-    -38.821914,
-    -23.508507,
-    -33.440890,
-    -9.368625,
-    -9.421897,
-    -5.560567,
-    -14.573218,
-    -14.794409,
-    -18.717881,
-    -16.778091,
-    -3.781928,
-    -2.391623,
-    -54.682229,
-    -30.202015,
-    -43.158406,
-    -14.441131,
-    -15.977494,
-    -17.197690,
-    -24.228545,
-    -27.741856,
-    -33.037000,
-    -31.239662,
-    -19.009216,
-    -21.445121,
-    -55.892259,
-    -25.510289,
-    -38.567847,
-    -5.759471,
-    -15.634886,
-    -19.586291,
-    -30.082382,
-    -27.963713,
-    -33.855924,
-    -32.533879,
-    -20.971269,
-    -24.980177,
-    -53.614468,
-    -22.483065,
-    -33.819189,
-    2.984431,
-    -13.876520,
-    -20.993461,
-    -8.246919,
-    -27.511462,
-    -30.068530,
-    -29.596949,
-    -18.761420,
-    -22.871529,
-    -7.635791,
-    0.147930,
-    4.465064,
-    8.225309,
-    8.418114,
-    -2.540651,
-    -0.051242,
+    -1.873919,
+    -16.349264,
+    -0.824219,
+    -2.523958,
+    5.946678,
+    -1.303850,
+    -0.843181,
+    -0.673504,
+    -0.404737,
+    -1.057153,
+    -1.306185,
+    -0.820787,
+    -0.975257,
+    -0.872491,
+    -1.007301,
+    -0.833276,
+    -0.849782,
+    -0.902666,
+    -0.731524,
+    -0.511592,
+    -1.013410,
+    -0.516764,
+    -2.505268,
+    -2.225441,
+    -3.676735,
+    -2.755141,
+    -2.244558,
+    -2.651109,
+    -2.337679,
+    -2.236280,
+    -2.403885,
+    -2.044104,
+    -3.110401,
+    -2.384069,
+    -1.583110,
+    -0.559519,
+    0.778561,
+    -0.583566,
+    -1.117168,
+    0.514438,
+    1.515548,
+    0.098876,
+    0.114006,
+    0.094694,
+    0.058637,
+    0.258462,
+    -0.097631,
+    -17.257609,
+    -2.542179,
+    -0.587876,
+    -9.967301,
+    -6.003042,
+    -6.601563,
+    -16.697873,
+    -24.601822,
+    -1.040487,
+    -4.701809,
+    -4.088349,
+    -12.425189,
+    2.841239,
+    -2.718711,
+    -2.036790,
+    -1.027044,
+    2.296592,
+    -0.165046,
+    -0.059957,
+    3.266792,
+    1.007273,
+    0.118955,
+    -1.143065,
+    -34.250269,
+    -21.442831,
+    -29.936307,
+    -8.712922,
+    -5.754160,
+    -8.156960,
+    -11.602878,
+    -11.844727,
+    -16.588062,
+    -16.772271,
+    -5.032527,
+    -1.293990,
+    -49.241468,
+    -28.354235,
+    -38.927116,
+    -13.422535,
+    -12.615294,
+    -19.801192,
+    -21.783571,
+    -23.147182,
+    -28.581570,
+    -29.030589,
+    -17.265311,
+    -16.725759,
+    -51.802030,
+    -24.965085,
+    -35.500337,
+    -7.265489,
+    -14.016164,
+    -12.882767,
+    -29.900673,
+    -24.892208,
+    -29.051551,
+    -30.507255,
+    -18.981911,
+    -21.050225,
+    -50.686865,
+    -21.534624,
+    -30.721557,
+    1.280549,
+    -11.878734,
+    -13.505152,
+    -7.483650,
+    -24.186545,
+    -24.923682,
+    -27.476259,
+    -16.333297,
+    -18.376044,
+    -9.749592,
+    -4.585936,
+    1.928696,
+    5.835845,
+    0.250077,
+    -9.915064,
+    -2.939619,
     0.000000,
-    5.582718,
-    -0.529449,
-    0.000000,
-    0.000000,
-    6.488268,
-    3.639567,
-    0.439333,
-    0.101787,
-    0.649049,
-    1.250237,
-    -0.679832,
-    -2.055653,
-    -2.347155,
-    -1.781672,
-    0.101412,
-    0.000000,
-    -16.741743,
-    -7.293906,
+    -2.794074,
+    -3.807489,
     0.000000,
     0.000000,
-    -7.293906,
-    4.825986,
-    0.498499,
-    2.278338,
-    -1.700129,
-    -0.984998,
-    -0.394078,
-    0.101412,
+    8.106061,
+    -0.183042,
+    0.609295,
+    -0.236936,
+    0.438741,
+    0.840018,
+    0.512918,
+    -1.601181,
+    -2.248895,
+    -2.494858,
+    -0.014427,
+    0.000000,
+    -7.116749,
+    -3.438428,
+    0.000000,
+    0.000000,
+    -3.438428,
+    2.850552,
+    -0.919849,
+    -1.274875,
+    -1.462971,
+    -1.013989,
+    -0.929834,
+    -0.014427,
+    2.957256,
+    -0.587876,
+    -9.967301,
+    0.000000,
+    -12.453577,
+    -6.003042,
+    -6.601563,
+    0.000000,
+    -2.977647,
+    1.274804,
+    -17.972677,
+    0.000000,
+    -7.287475,
+    -31.741648,
+    0.000000,
+    0.000000,
+    -2.123130,
+    16.096375,
+    -7.049542,
+    -26.304442,
+    -5.219886,
+    -9.354123,
+    -16.661990,
+    -15.292804,
+    -8.836361,
+    -18.541941,
+    -12.716806,
+    0.000000,
+    -4.985575,
+    -8.770511,
+    -12.949117,
+    -10.603107,
+    -15.163143,
+    -2.415205,
+    -9.595157,
+    -12.591460,
+    -7.008348,
+    -12.652221,
+    -12.772144,
+    3.254044,
+    -17.657465,
+    -33.202804,
+    0.000000,
+    0.000000,
+    -2.765756,
+    -7.460875,
+    -14.452915,
+    -24.579332,
+    -2.599508,
+    -0.549942,
+    -0.284880,
+    2.841239,
+    0.935558,
+    0.198643,
+    -0.144816,
+    -0.639070,
+    -17.257609,
+    -2.542179,
+    -5.598053,
+    -5.150887,
+    -0.482943,
+    -0.685428,
+    -0.169471,
+    8.531034,
+    0.000000,
+    -0.422018,
+    -1.188828,
+    1.466709,
+    0.531633,
+    1.175404,
+    -1.465377,
+    1.144605,
+    2.231084,
+    3.877100,
+    -1.331132,
+    -0.256387,
+    -1.997696,
+    -0.945501,
+    -0.660783,
+    3.055669,
+    -4.892438,
+    -2.901563,
+    1.165384,
+    -0.739694,
+    -1.174847,
+    1.197565,
+    0.004154,
+    -0.779576,
+    3.642014,
+    0.537513,
+    -2.338089,
+    -1.301015,
+    0.232400,
+    -1.058591,
+    -0.840913,
+    2.035888,
+    -1.756158,
+    0.113940,
+    -2.225086,
+    -2.347841,
+    -12.882767,
+    -13.505152,
+    -3.807489,
+    -2.939619,
 ];
 
-const RIDGE_INTERCEPT_C13ALKENE: f64 = 141.986774;
-const RIDGE_WEIGHTS_C13ALKENE: [f64; 136] = [
-    17.167520, 0.800291, -17.967811, -17.017705, 8.193063, 5.565136, 0.068462, 3.021591, -1.640278,
-    1.468175, -0.299724, -1.168450, -0.715031, 61.447892, -0.237525, 10.414475, -3.843518,
-    6.288728, -9.160415, -5.443482, -7.530311, -23.848777, -6.655159, -16.329869, -6.563878,
-    -9.445983, -16.148835, -15.692461, -34.454538, 3.325434, 2.126035, -4.272462, -6.201967,
-    -8.697334, -7.417600, -15.812596, -10.608409, -1.199306, 12.310441, -13.555921, -24.456439,
-    -51.149207, -8.075517, -5.707056, -7.902342, -8.464783, -5.112582, 2.459478, -10.812564,
-    -11.472886, 9.885005, -1.715440, 1.769369, -1.141976, 10.977712, -28.671425, -29.721229,
-    -27.344314, -26.052844, -34.044773, -45.065208, -24.929611, -33.905745, 0.128792, -28.498934,
-    -8.166405, -2.139001, 0.884448, -13.151167, 2.956813, -7.091299, -7.623892, -7.189838,
-    4.702370, -8.483764, -8.056063, 8.312297, 4.503519, 1.213256, 1.324314, 12.000769, -36.726325,
-    -30.475525, -35.798377, -25.351546, -33.803130, -34.792165, -22.964611, -33.295431, 11.202193,
-    -31.218829, -6.715825, -2.943853, 2.216186, -26.454012, 5.872926, -6.024415, -6.402447,
-    -6.439262, 5.167598, -6.285326, -10.807945, 12.977005, 3.389463, 2.976810, 0.596938, 11.560776,
-    -30.368266, -27.871097, -35.620085, -19.913384, -32.314896, -29.310240, -23.188798, -29.704583,
-    1.693001, -23.219309, -4.293699, -0.285030, 6.736481, -9.588319, 2.387232, 0.625731, -3.843518,
-    0.000000, 1.088068, -4.073423, -0.215461, 2.163017, -1.277413, 1.339795, -4.961891, 1.634048,
-    3.756752, 3.381633, -3.138247,
+const RIDGE_INTERCEPT_C13ALKENE: f64 = 142.261419;
+const RIDGE_WEIGHTS_C13ALKENE: [f64; 160] = [
+    15.327676, 0.036863, -15.364539, -8.902228, 3.517695, 2.415482, -0.298301, 1.180197, -0.845294,
+    1.256994, 0.010845, -1.267838, -0.909779, 61.912067, 0.409286, 9.314202, -2.711772, 5.581025,
+    -8.519163, -4.797816, -6.763512, -23.227520, -6.130948, -15.906436, -7.348549, -10.042371,
+    -16.669255, -16.169717, -34.548741, 4.253642, 2.689883, -4.109060, -5.439098, -8.176916,
+    -6.827872, -14.916899, -10.129518, 0.681917, 13.040396, -13.118683, -23.634499, -50.498695,
+    -8.153950, -4.585385, -7.755840, -8.322375, -4.930354, 2.679527, -10.823283, -11.212342,
+    9.615115, 4.920064, 1.952801, -1.076456, 12.579025, -23.592678, -23.296037, -19.641123,
+    -19.031269, -27.299404, -35.576428, -16.498783, -23.654426, 7.333004, -27.106908, -7.971575,
+    -2.275616, 1.533917, -10.587897, 4.443274, -7.612545, -7.738366, -7.217475, 3.795261,
+    -8.848267, -8.152029, 6.948535, 10.489452, 1.474465, 0.914126, 13.124096, -31.321288,
+    -23.739811, -30.860951, -18.534071, -28.044788, -24.773621, -15.195930, -28.048795, 17.313801,
+    -25.159448, -7.222485, -3.063663, 1.696824, -24.172865, 6.801784, -5.963449, -6.352184,
+    -6.452376, 5.493405, -5.994345, -7.956448, 12.911572, 5.841124, 3.120984, 1.045583, 12.261436,
+    -25.163507, -22.027917, -24.379268, -13.435856, -26.833848, -22.767831, -16.471247, -23.064067,
+    8.214822, -22.886821, -4.428612, -0.104252, 6.197487, -8.091866, 3.209640, 0.821385, -2.711772,
+    0.000000, 0.311686, -6.646841, -0.375443, 2.003319, -3.632299, 2.598218, -2.274496, 5.747685,
+    3.292635, 3.669367, -0.336361, -2.018228, -5.887401, -2.770874, 0.458661, -2.742975, 0.169277,
+    -0.296241, -1.519369, 1.315182, -2.897243, -1.792455, 3.933472, -3.369733, -2.420934,
+    -6.256157, -6.123915, -8.902228, 3.517695, 2.415482, -0.298301, 1.180197, -4.521692, -5.593379,
+    0.145956,
 ];
 
-const RIDGE_INTERCEPT_C13CARBONYLIMINE: f64 = 250.664158;
-const RIDGE_WEIGHTS_C13CARBONYLIMINE: [f64; 104] = [
-    -56.128494, -28.303909, -85.634490, -13.692768, 7.980010, 29.611383, 2.916127, -6.848698,
-    -1.720785, -5.940556, -1.427933, -4.906483, -10.002059, 3.389853, 5.206437, 1.469725,
-    -21.675672, -2.002402, -2.002402, 4.319576, 5.604135, 4.992703, 5.952392, -10.874988,
-    -1.776318, -5.808038, -22.929491, -28.926592, -28.959783, -11.792294, -24.725472, -27.693248,
-    -27.731004, -31.249586, -28.115505, -29.419116, -35.902667, -25.295464, -30.100683, -2.715026,
-    0.000000, 0.574334, 3.359489, 0.000000, 2.279336, 1.231761, -0.339929, -0.902586, -4.346091,
-    -0.865727, -1.423683, -3.161410, -2.955676, -6.290177, -4.154490, -2.275816, -2.596389,
-    -6.128628, -2.782510, -4.793819, -2.899482, -3.650381, -3.894635, -3.557896, -3.031265,
-    -6.375784, -3.954924, -2.960994, 15.359222, 16.230533, 15.623407, 3.401273, 3.715039,
-    -4.171549, -9.013541, 3.021750, 4.764016, 3.705420, -39.438639, -1.126517, 0.000000, 5.244114,
-    9.629292, 4.670817, 5.971643, 2.017992, 1.963742, 0.564033, 0.432100, -1.372646, -3.357702,
-    -1.560291, -3.695936, -0.114711, -3.657106, -1.093592, 7.980010, 3.357316, 3.108576, 1.258343,
-    3.598007, 0.432100, 2.017992, -1.604995,
+const RIDGE_INTERCEPT_C13CARBONYLIMINE: f64 = 219.389965;
+const RIDGE_WEIGHTS_C13CARBONYLIMINE: [f64; 160] = [
+    -57.627423, -17.861839, -64.741212, -7.778889, 1.511011, 8.740916, 0.136880, -5.595461,
+    0.586940, -4.115001, -3.028868, 8.714288, -7.059976, -0.889456, 1.408473, 0.784570, -3.678904,
+    -0.218226, -0.218226, 4.567542, 1.602653, -0.280539, 0.511799, -4.594014, -0.853836, -3.385892,
+    14.605579, -3.415427, -3.195381, -3.209185, 2.618934, -8.960466, -12.183108, -13.185688,
+    -10.683392, -10.740537, -9.743472, -15.473652, -21.194356, -1.465844, 0.000000, -0.869803,
+    0.930552, 0.000000, 8.494720, 7.626975, 6.578652, 5.552155, 2.500376, 5.911236, 5.130546,
+    3.613006, 2.291922, -0.060508, 0.826063, 6.276032, 6.464899, 4.644859, 4.152663, 4.675366,
+    6.018660, 1.157402, 0.336177, -0.035672, 3.821182, -0.153581, 2.046151, 3.288471, -4.876652,
+    -14.801299, -1.061319, 2.327297, 1.421785, 2.373932, -3.447874, -0.009018, 1.457506, 3.525178,
+    -39.117638, -0.390264, 0.000000, 1.938351, 2.887456, -0.151929, 1.577303, 0.276956, -0.575350,
+    -0.356755, 0.802833, 0.672044, 1.492537, -2.940917, -4.533788, -0.024324, -2.941235, 0.638520,
+    1.511011, 1.654152, 1.860891, -0.085527, -1.773622, 0.802833, 0.276956, -0.748840, -10.568796,
+    -4.251495, 0.276956, -0.575350, -0.658267, 2.438139, -3.587518, 0.638520, 0.722358, -0.664090,
+    0.080475, 1.336134, 1.493183, -8.479702, 24.847721, 24.836091, -12.919157, -1.134146,
+    -13.062328, -15.931890, 4.567542, 2.425093, -0.761531, -4.362914, -2.006703, -0.044804,
+    -0.902708, 0.188981, 1.021290, -4.239729, 4.135125, -0.574065, -1.183092, -1.073942, 0.060749,
+    1.294437, -2.814957, -4.078695, 1.938351, 2.887456, -0.151929, 1.577303, -0.761531, -4.362914,
+    0.836255, -4.239729, -1.773622, -6.005267, 0.262023, -0.383791, 6.585411, 8.038386, -9.743472,
+    -4.302257, -15.110751, -12.608222,
 ];
 
-const RIDGE_INTERCEPT_C13AROMATIC: f64 = 145.500748;
-const RIDGE_WEIGHTS_C13AROMATIC: [f64; 240] = [
-    1.951469, -7.590185, -0.498058, -2.460296, 6.721398, 0.108622, -1.974626, -1.274506, -2.052709,
-    9.080170, -8.419531, -5.193082, 2.438900, 18.508498, -10.337718, 10.820525, -0.676338,
-    0.000000, 17.796518, 38.782467, -2.900387, -1.843426, -0.051516, 6.810842, -0.501231,
-    -12.323083, -10.224440, -3.784636, 6.034803, 1.229766, 0.000000, 1.565763, -2.682099,
-    -1.315268, -2.013266, 2.226552, 1.142494, -1.550502, 20.379295, -12.607093, 1.052057,
-    -6.992119, 21.949958, -13.616502, 0.606763, -6.445719, 17.796938, -10.191145, 0.893102,
-    -4.804874, 12.760812, -7.027052, 0.493571, -2.774251, 9.503912, -14.327112, 0.483468,
-    -9.555405, 11.361144, -9.956692, 0.668382, -4.780906, 1.050145, -8.595285, 0.207942, -3.944682,
-    5.817201, -11.441770, 0.017313, -6.217986, 10.169055, -4.269583, 0.597811, 4.537863, 5.816668,
-    -6.124245, 1.031209, 1.370305, 23.925880, -12.253610, 1.322788, -4.098747, -4.319691, 0.027976,
-    0.841367, -1.530827, -15.336522, 2.650143, 0.907228, -0.846346, -39.313854, 7.856879, 1.218282,
-    0.200105, -7.016277, -2.605109, 0.558537, 2.902933, -25.763444, 3.689252, 0.313544, 3.728983,
-    -1.654350, 1.805696, 0.346675, 5.208847, -2.791598, 0.260459, -0.040252, 4.697510, -8.294675,
-    1.193622, -0.107901, 3.745095, -5.494072, -1.844369, 0.153063, 3.296332, -1.569900, 0.171884,
-    0.335574, -1.676922, 1.671304, -0.850034, 0.624421, 4.487287, 0.189410, 0.440233, -0.298901,
-    -2.065283, 1.658391, -1.140987, -0.340778, -1.123154, -2.395874, -1.351499, -0.177154,
-    0.451130, -15.102253, 3.229464, -0.359163, 0.094509, 5.582595, 0.801051, 0.710349, 0.006788,
-    0.203205, 1.694391, 2.786528, 0.426287, -4.296769, 5.247262, -0.493141, 1.455307, -0.609333,
-    -1.835634, -0.652896, -1.545561, 7.813957, 27.241802, 4.822480, 3.262942, 7.233658, -14.162977,
-    4.192172, 2.208162, -8.726208, -16.005698, -4.834787, -0.436393, -5.414275, -15.376774,
-    -9.672603, -17.280641, -6.271935, -6.336196, -1.793258, 1.327697, 2.117329, -11.760130,
-    -2.329121, -1.572784, 4.189733, -2.038061, -1.386593, -1.460577, -0.197820, -2.278725,
-    3.005635, -2.927981, 1.465116, -1.272733, 0.783416, -1.740977, -2.414500, -8.052465, -0.765364,
-    1.395382, -3.655682, -0.107680, 3.241708, -0.884770, -4.496073, -5.520490, -1.412661,
-    11.513152, 0.327408, 3.851560, -0.684356, -2.502395, 6.175931, 0.000000, 0.000000, 0.000000,
-    -9.812977, 0.633424, -1.043540, 0.400989, -2.810591, -20.845739, -0.024437, -4.370360,
-    1.376339, -35.163746, -0.949361, -7.990651, -15.019590, -8.394356, 9.828375, 0.616246,
-    -2.909711, 3.001895, 0.432102, -2.065743, 0.467080, 1.039545, -2.869841, 1.617996, 1.351746,
-    -5.604634,
+const RIDGE_INTERCEPT_C13AROMATIC: f64 = 148.615295;
+const RIDGE_WEIGHTS_C13AROMATIC: [f64; 380] = [
+    1.844271, -10.313419, 0.126084, -1.918290, 6.829034, 0.234902, -1.741192, -2.075252, -1.273326,
+    5.642060, -5.448175, -4.318419, 0.574122, -2.722512, -6.975126, 25.680218, 2.998103, 0.000000,
+    8.858644, 37.415677, -3.336556, -1.231228, 0.268227, 8.959537, -0.182581, -1.682301, -3.706264,
+    1.877578, 4.477637, -1.329817, 0.000000, 1.421922, -1.748551, -1.336965, -0.832299, 0.847354,
+    -5.015256, -1.757106, 20.414897, -12.737985, 0.825918, -7.871342, 22.027463, -13.735709,
+    0.258332, -6.772800, 17.990295, -10.321975, 0.715816, -4.986804, 12.782493, -7.208776,
+    0.434838, -2.952850, 9.372877, -14.502616, 0.242201, -9.833420, 11.301547, -10.118473,
+    0.400703, -5.090843, 1.015092, -8.721264, 0.169856, -4.196550, 6.073294, -11.507708, -0.097379,
+    -6.558510, 10.399912, -4.551593, 0.678653, 4.563558, 5.744396, -6.258469, 0.965046, 1.475724,
+    24.082443, -12.343909, 1.275142, -4.136040, -4.246575, -0.041215, 0.840059, -1.627167,
+    -15.269293, 2.568885, 0.983001, -0.892739, -39.144041, 7.873420, 1.186876, 0.066449, -6.903202,
+    -2.718069, 0.446603, 2.884212, -25.633246, 3.510728, 0.455003, 3.854112, -1.630088, 1.437422,
+    0.289621, 5.130507, -2.802619, -0.065990, -0.052987, 4.634046, -8.155299, 0.939670, -0.112367,
+    3.802687, -5.492131, -2.074082, 0.034791, 3.150316, -1.557625, 0.032094, 0.182554, -1.738195,
+    1.863990, -1.070805, 0.532595, 4.494566, 0.340133, 0.356492, -0.340846, -2.107014, 1.851220,
+    -1.250952, -0.431725, -1.203081, -2.040594, -1.397962, -0.226572, 0.320256, -14.976630,
+    3.032122, -0.371178, -0.065565, 5.987645, 1.197138, -0.498804, -0.356790, 1.643353, 4.304293,
+    2.739399, 0.245418, -4.323919, 5.101563, -0.646594, 1.380325, -0.550178, -1.552895, -1.687286,
+    -1.243881, 4.322368, 29.451103, 2.647824, 0.973620, 7.195643, -16.468657, 3.931659, 0.342860,
+    -11.343599, -8.001293, -3.879290, 2.333116, -8.314414, -12.668992, -0.716252, -8.629269,
+    0.510535, -12.596109, 0.461646, -2.123960, 2.188683, -8.759512, -1.614085, -0.157974, 1.336157,
+    0.450375, -2.693148, -6.330693, -0.431466, -4.083648, 0.310310, -3.304754, 4.604947, 0.275747,
+    1.501301, -0.142229, 0.202555, -1.226944, -0.032722, 0.813308, -1.913281, -2.688097, -0.327409,
+    -0.312902, -2.489977, -5.558643, 2.231848, 9.961836, 1.240224, -1.657726, -4.810776, -4.087882,
+    5.928188, 0.000000, 0.000000, 0.000000, -8.621893, 0.237479, -1.518483, 0.861226, -2.465608,
+    -21.005291, -1.646640, -4.970462, -3.536638, -35.195009, -2.551271, -3.119066, -15.444245,
+    -8.912832, 9.919569, 1.053129, -1.299185, 2.059174, -0.058621, -4.246512, 0.248421, -0.327502,
+    -3.525705, 0.183261, 0.062166, -5.524360, -0.340312, -1.466015, -0.009185, -1.715480,
+    -5.056419, -0.762915, 0.063020, 0.234902, -1.741192, 0.737637, -1.275883, -0.899313, 0.000000,
+    4.840211, -2.009365, 7.981138, 0.000000, 3.926277, -0.011549, -0.139523, 0.000000, 23.865853,
+    -5.038652, 1.397830, 0.000000, -21.669931, -4.344410, 1.918106, 8.858644, 4.322368, -1.257783,
+    3.006179, 0.000000, 0.889811, -1.940520, 1.050194, 0.000000, 0.000000, -2.993790, -1.555604,
+    0.000000, 0.000000, -2.818440, -0.576981, 0.000000, 0.000000, -7.162461, -2.225977, 0.000000,
+    0.000000, -0.629237, -0.759873, 0.000000, 0.000000, -6.915583, -1.249738, 3.398864, 0.898118,
+    -5.511945, -3.104341, 3.271615, 2.051193, -4.284625, 1.748213, -0.899149, -4.859581, -2.480670,
+    -1.194077, 3.635520, -6.921747, -4.283715, -3.399612, 3.896443, 0.761541, -5.226694, 1.538458,
+    -0.817032, -3.899931, 0.866585, -1.419591, -1.248100, -5.591573, -4.199871, -3.429340,
+    -5.791982, -11.919371, 0.000000, 0.000000, 1.020391, 1.384931, -0.950570, -0.111228, 0.384850,
+    0.346435, 0.540430, -0.267719, 0.548614, 0.139425, 1.610496, 1.216985, -0.632057, 0.866242,
+    -0.010078, 0.216013, -0.669234, -0.483110, -0.376018, -0.796633, 0.957901, 0.113974, 0.505274,
+    -0.011598, 0.287716, -0.579695, 0.326439, -0.295267, -0.227570, -0.397011, 1.009438, -0.289203,
+    0.904089, -0.082238, 0.291150, 0.404188, -0.134960, 0.553930, 0.092980, -0.383890, 1.172489,
+    0.516056, 0.685504, -0.779021, 0.617775, 0.195733, -0.045860, -0.703141, -0.547782, -0.521225,
+    0.945930, 1.598537,
 ];
 
-const RIDGE_INTERCEPT_C13SP: f64 = 118.061906;
-const RIDGE_WEIGHTS_C13SP: [f64; 68] = [
-    8.663817, -8.663817, 0.000000, 0.000000, 0.000000, 5.130712, -5.130712, 14.155424, -2.027330,
-    -0.437766, -7.005761, -4.399345, -10.435096, -16.483340, -6.544155, -7.881089, -4.691539,
-    -8.126367, -10.850345, -9.197930, -22.712575, 0.000000, -0.913840, -12.061120, -4.237619,
-    -14.980940, -16.183916, -7.374018, -14.815747, 0.000000, 3.362820, -23.536132, -42.292258,
-    -80.106105, -22.739766, -3.996171, 1.349113, 6.561891, -3.009019, 2.916007, 3.777327, 0.466159,
-    -2.301184, 0.887026, -2.374226, -6.945403, 0.722432, -3.853766, -3.139925, -2.748128,
-    -3.262583, -0.032672, -5.130712, -3.533106, -5.130712, -3.533106, 1.566275, -2.392576,
-    -0.747591, -12.032668, -10.900496, 0.000000, 0.000000, 0.000000, -5.829883, -4.400209,
-    0.699172, -2.392576,
+const RIDGE_INTERCEPT_C13SP: f64 = 117.096770;
+const RIDGE_WEIGHTS_C13SP: [f64; 80] = [
+    8.481952, -8.481952, 0.000000, 0.000000, 0.000000, 5.000653, -5.000653, 13.285498, -1.690652,
+    -1.460806, -6.741364, -4.123700, -9.996704, -16.191742, -5.606918, -7.174792, -3.987986,
+    -7.146411, -10.096692, -7.383247, -7.217474, 0.000000, 0.179235, -10.432092, -3.701148,
+    -11.774064, -14.434280, -7.447498, -14.222545, 0.000000, 14.398130, 7.791100, -10.708493,
+    -42.653813, -21.286749, -3.106505, 1.328861, 7.274856, -2.960571, 2.509508, 3.736474, 0.333680,
+    -2.471232, 0.554272, -2.104051, -4.647844, 0.967854, -3.984714, -3.087940, -2.556903,
+    -2.867731, -0.336126, -5.000653, -3.481299, -5.000653, -3.481299, 1.526405, -2.479992,
+    -0.599319, -10.301719, -9.825117, 0.000000, 0.000000, 0.000000, -5.741963, -4.266393, 0.741310,
+    -2.479992, 0.527620, -0.727163, -2.361777, 0.090073, -0.186787, 0.934150, -31.173077, 0.000000,
+    0.000000, 0.000000, 0.000000, 0.000000,
 ];
 
-const RIDGE_INTERCEPT_H1SP3CH: f64 = 7.491665;
-const RIDGE_WEIGHTS_H1SP3CH: [f64; 254] = [
-    0.000000, 8.530399, 4.000538, -1.726394, 8.827577, -5.176639, -0.093907, -0.798439, 0.445668,
-    0.232297, -0.084320, 0.196532, -0.026284, 0.000000, -0.026284, 0.004294, -0.037469, 0.162460,
-    0.274525, -0.069632, -0.013131, -1.727595, -1.722123, -1.700723, -1.343679, -3.115161,
-    -1.013800, -2.468594, -2.520337, 0.000000, -1.336648, -1.495565, -0.994255, -1.538062,
-    0.000000, -0.721127, -2.957158, -0.999274, -1.190812, -1.047204, -0.893277, -0.685191,
-    -1.088321, -1.493626, -1.443220, -1.327553, -0.922479, -0.344817, -0.619202, -1.515738,
-    -2.170506, -2.056319, -2.423271, -2.198373, -2.304544, -4.721752, -5.618063, -0.108509,
-    -0.046886, 0.022248, 0.189918, 0.141980, 0.094775, 0.225835, 0.186129, 0.260885, 0.163844,
-    0.117910, 0.174022, 0.212348, 0.161837, 0.661655, 0.190476, 0.326498, 0.068521, 0.129814,
-    0.306726, 0.278689, 0.176827, 0.169357, 0.256872, 0.130261, 0.274724, 0.622139, 0.454694,
-    0.147583, 0.324304, 0.429614, 0.406597, 0.255452, 0.317013, 0.292276, 0.098131, -0.098243,
-    -0.517711, 0.028457, 0.241992, -0.129809, 0.113570, 0.680055, 0.128138, 0.563777, 0.221287,
-    0.160364, 0.201369, -0.046425, -0.047293, 0.006785, 0.103616, 0.023687, 0.096873, 0.060939,
-    0.071257, 0.208465, 0.108938, 0.120613, 0.034499, 0.034600, 0.028253, 0.202255, 0.108362,
-    0.002764, 0.005316, 0.028083, -0.012780, 0.049057, 0.020998, 0.021491, 0.053904, -0.009812,
-    0.134209, 0.128376, 0.179676, 0.051927, 0.089264, 0.111503, 0.132001, 0.103971, 0.092301,
-    0.113679, -0.017577, -0.030119, 0.014882, 0.019220, 0.011406, -0.007416, 0.001158, -1.091352,
-    -0.376305, -0.491703, 0.000000, -0.037330, 0.290465, 0.213232, 0.107033, -0.108251, -0.437637,
-    -0.456290, 0.000000, -0.229996, -0.148931, -0.222285, -0.189502, 0.031955, 0.012687, -0.090173,
-    -0.002603, 0.004943, -0.245158, -0.323630, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
-    0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, -2.910737, -1.731972,
-    -2.272641, -0.844777, -0.864852, -0.946909, -0.491546, -1.440998, -1.701175, -1.526382,
-    -0.823880, -0.614405, -3.281336, -1.755841, -2.129584, -0.719024, -0.834449, -1.109410,
-    -0.844106, -1.643969, -2.033386, -1.907656, -1.319387, -1.293833, -3.036248, -1.416991,
-    -1.748672, 0.048064, -0.471205, 0.000000, -1.087619, -1.417949, -1.629969, -1.554894,
-    -0.971894, -1.048921, 0.000000, -0.508500, 0.082349, 0.605791, 0.000000, 0.235815, 0.017321,
-    0.000000, 0.000000, 0.290465, 0.000000, 0.000000, 0.441992, 0.286946, -0.026812, 0.165944,
-    -0.163803, 0.146613, -0.058267, 0.084652, 0.088722, 0.117545, 0.057694, 0.000000, 0.000000,
-    -0.491703, 0.000000, 0.000000, -0.491703, 0.000000, -0.186050, 0.000000, 0.039195, -0.090122,
-    0.012251, 0.057694,
+const RIDGE_INTERCEPT_H1SP3CH: f64 = 8.727206;
+const RIDGE_WEIGHTS_H1SP3CH: [f64; 358] = [
+    0.000000, 6.680522, 2.373326, -3.115597, 6.157386, -4.681276, -0.033432, -0.892207, 0.399313,
+    0.227927, -0.090973, 0.190672, 0.059938, 0.000000, 0.059938, -0.020614, -0.042813, 0.146499,
+    0.243707, -0.076078, -0.035267, -1.479085, -1.528446, -1.542521, -1.161735, -2.840212,
+    -0.595509, -2.029282, -2.084163, 0.000000, -0.684136, -1.155584, -0.681292, -0.648071,
+    0.000000, -0.541735, -2.286233, -0.841557, -0.947642, -0.811884, -0.664944, -0.451600,
+    -0.893357, -1.416635, -1.315575, -1.198995, -0.822142, -0.238960, -0.498614, -1.173961,
+    -1.582187, -1.678743, -1.313275, -1.822052, -1.795642, -4.474886, -5.353511, -0.115799,
+    -0.096084, -0.014006, 0.306604, 0.105026, 0.032152, 0.187453, 0.146730, 0.227539, 0.133242,
+    0.064127, 0.137030, 0.181625, 0.118822, 0.632179, 0.149953, 0.275714, 0.046657, 0.103506,
+    0.279894, 0.239775, 0.150069, 0.129454, 0.209676, 0.085210, 0.236351, 0.605560, 0.404076,
+    0.129359, 0.293695, 0.397918, 0.395423, 0.213486, 0.266728, 0.226837, 0.031894, -0.454186,
+    -0.554573, -0.583018, -0.128047, -0.511946, -0.250062, 0.317689, -0.246043, 0.191656,
+    -0.143196, -0.236864, -0.191345, -0.035988, -0.041396, 0.007166, 0.102171, 0.027247, 0.107605,
+    0.063562, 0.078230, 0.211634, 0.111160, 0.125874, 0.050646, 0.049346, 0.037814, 0.214229,
+    0.118283, 0.013948, 0.027250, 0.034297, -0.002190, 0.060550, 0.037311, 0.029723, 0.051553,
+    -0.005421, 0.131687, 0.136214, 0.169610, 0.042762, 0.097420, 0.130219, 0.145911, 0.112178,
+    0.105758, 0.119643, -0.026373, -0.024725, 0.013128, 0.019799, 0.014776, -0.004822, 0.004002,
+    -1.049808, -0.236725, -0.450930, 0.000000, -0.269804, -0.152864, -0.426792, -0.964837,
+    -0.070348, -0.365328, -0.303256, 0.000000, -0.098326, -0.174638, -0.163195, -0.118063,
+    0.146004, -0.008106, -0.201907, 0.118996, -0.095063, -0.090513, -0.288119, 0.000000, 0.000000,
+    0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+    0.000000, -2.363171, -1.325271, -1.993943, -0.686257, -0.607446, -0.517669, -0.122748,
+    -1.068751, -1.025888, -1.270378, -0.761162, -0.479167, -2.747124, -1.387734, -1.926893,
+    -0.609934, -0.660708, -1.161073, -0.476836, -1.374440, -1.260908, -1.582058, -1.191079,
+    -1.026716, -2.580294, -1.056422, -1.570084, 0.122231, -0.314033, 0.000000, -0.713690,
+    -1.174502, -0.882287, -1.261009, -0.887972, -0.780350, 0.000000, -0.620544, 0.017346, 0.517430,
+    0.000000, -0.239008, -0.183660, 0.000000, 0.000000, -0.152864, 0.000000, 0.000000, 0.208116,
+    0.564154, -0.038618, 0.163338, -0.145924, 0.151365, -0.117126, 0.109466, 0.078577, 0.096785,
+    0.056490, 0.000000, 0.000000, -0.450930, 0.000000, 0.000000, -0.450930, 0.000000, 0.087282,
+    0.000000, 0.092068, -0.083215, 0.019173, 0.056490, -0.272101, -0.450930, 0.000000, 0.000000,
+    -0.583986, -0.269804, -0.152864, 0.000000, -0.096159, 0.302207, -0.728999, 0.000000, -1.313275,
+    0.000000, 0.000000, 0.000000, -0.405272, 0.214731, -1.264539, 0.000000, -0.082547, -0.389727,
+    -1.542973, 0.000000, -0.437040, -1.049957, -0.360246, 0.000000, -0.519202, -1.128181,
+    -0.445960, 0.000000, -0.874868, -0.600297, -0.364540, 0.000000, -0.173265, -0.429897,
+    -0.602385, 0.000000, -0.676408, -1.102667, 0.000000, 0.000000, -0.419796, -0.940246, -1.598264,
+    0.000000, -0.142563, -0.061430, 0.029798, -0.098326, -0.035105, 0.020610, -0.015514, -0.259322,
+    -1.049808, -0.236725, -0.240722, -0.129565, -0.366409, -0.143508, -0.097007, 0.410245,
+    0.000000, -0.299751, 0.265953, 0.172174, 0.463393, -0.224554, 0.053967, -0.079219, 0.000000,
+    -0.416810, -0.072435, 0.093779, 0.092388, -0.179567, -0.004609, 0.029469, 0.120834, -0.217920,
+    0.078914, 0.141575, -0.062031, 0.099447, 0.019948, -0.052653, -0.343623, 0.031860, -0.206314,
+    0.004393, -0.063419, 0.066447, 0.005889, -0.161719, 0.471184, 0.039303, -0.138017, -0.479079,
+    -0.043872, 0.000000, -0.152864, -0.183660,
 ];
 
-const RIDGE_INTERCEPT_H1ALKENECH: f64 = 6.029316;
-const RIDGE_WEIGHTS_H1ALKENECH: [f64; 136] = [
-    0.000000, 0.580527, -0.580527, 0.000000, 0.235563, 0.185553, 0.007438, -0.072946, 0.355608,
-    0.095503, -0.034742, -0.060762, 0.057031, 0.000000, -0.571680, 0.345183, -0.171568, -0.280321,
-    -0.629822, -0.652121, -0.094729, -0.616833, 0.207716, 0.622330, -0.007469, -0.321352,
-    -0.177878, -0.064981, -0.527785, 0.468011, 0.107596, -0.281290, 1.042007, 0.529695, 0.504872,
-    0.328159, 1.378518, 0.847484, -0.110793, -0.154323, 0.084458, 0.388922, -0.018818, -0.232477,
-    -0.578199, -0.412048, -0.130640, 0.456917, 0.254346, 0.410070, 0.372435, 0.816317, 0.437451,
-    0.481697, 0.274585, -1.400276, -1.236317, 0.000000, 0.427912, -0.240152, -0.685081, 0.763468,
-    -0.717472, 0.818642, 0.000000, -0.072528, 0.087033, 0.000000, 0.543459, 1.400138, 0.335015,
-    -0.465796, -0.364000, 0.093901, -0.236998, 1.197106, 0.061077, 0.290969, 0.044465, 0.341783,
-    0.546993, -1.401438, -0.894478, -1.069890, 0.377237, -1.035817, 0.124571, -0.578804, 0.000000,
-    0.000000, 0.000000, -0.034675, 0.281583, 0.514916, 0.729521, 0.522517, -0.382818, -0.223833,
-    -0.100228, 0.186202, 0.276352, 0.164158, 0.353850, 0.784154, 0.500504, 0.466358, 0.624565,
-    -0.620169, -1.064653, -0.168128, -0.477179, -0.847384, -0.645387, 0.000155, -0.592377,
-    1.799056, -0.239350, 0.250848, 0.364324, 0.630236, -0.046874, 0.872069, 0.595492, -0.171568,
-    0.000000, 0.548993, 0.189440, 0.396295, -0.075683, -0.081373, 0.386558, -0.051455, 0.640296,
-    -0.333663, -0.129040, -0.355280,
+const RIDGE_INTERCEPT_H1ALKENECH: f64 = 5.939465;
+const RIDGE_WEIGHTS_H1ALKENECH: [f64; 160] = [
+    0.000000, 0.650984, -0.650984, 0.000000, 0.152482, 0.103248, 0.041521, -0.021715, 0.275536,
+    0.097851, -0.080573, -0.017278, -0.031658, 0.000000, -0.201825, -0.083471, -0.208658,
+    -0.083529, -0.661175, -0.670838, -0.024856, -0.611594, 0.176678, 0.491925, 0.127889, -0.203612,
+    -0.104064, -0.022038, -0.232216, 0.338988, -0.003527, -0.277352, 0.865293, 0.433700, 0.410165,
+    0.195365, 1.241070, 0.721944, -0.088135, -0.276073, 0.070843, 0.296777, 0.010900, 0.127361,
+    -0.544858, -0.395986, -0.082017, 0.428049, -0.001380, 0.139579, 0.146316, 0.633712, 0.196455,
+    0.225802, -0.241619, -0.722944, -1.052906, 0.000000, 0.625467, -0.005601, -0.366947, 0.603339,
+    -0.399538, 0.223912, 0.000000, 0.008437, 0.210237, 0.000000, 1.008279, 0.814361, 0.257736,
+    -0.385676, -0.333452, 0.141300, -0.366456, 1.029658, -0.080505, 0.134045, -0.086886, 0.231773,
+    0.050584, -0.494966, -0.594787, -0.755535, 0.582775, -0.693726, 0.433337, -0.190209, 0.000000,
+    0.000000, 0.000000, 0.050777, 0.330110, 0.548375, 1.256656, 0.099847, -0.377310, -0.217986,
+    -0.084363, 0.223094, 0.046805, -0.056180, 0.192639, 0.585052, 0.361792, 0.298750, 0.301747,
+    -0.447578, -0.879342, -0.193951, -0.225705, -0.544050, -0.303914, 0.203124, -0.413467,
+    1.001061, -0.220115, 0.235256, 0.385444, 0.608130, 0.306784, 0.532255, 0.679885, -0.208658,
+    0.000000, 0.470674, 0.076798, 0.309360, -0.075182, 0.047495, 0.242474, 0.088586, 0.450376,
+    -0.782384, -0.146327, -0.359960, 0.428943, -0.455027, 0.212368, 0.023045, 0.122725, 0.009984,
+    -0.319939, 0.571176, -0.059370, -0.467479, -0.063810, 0.816890, 0.051978, 0.674449, 0.155333,
+    0.395583, 0.000000, 0.152482, 0.103248, 0.041521, -0.021715, 0.252151, 0.185711, 0.297505,
 ];
 
-const RIDGE_INTERCEPT_H1AROMATICCH: f64 = 7.600278;
-const RIDGE_WEIGHTS_H1AROMATICCH: [f64; 240] = [
-    -0.242466, -0.121349, 0.114206, -0.169096, 0.000000, 0.146066, 0.000000, 0.481870, 0.173035,
-    0.784126, -0.766308, -0.003157, 0.180322, 0.554545, -0.340890, 0.287647, -0.019529, 0.000000,
-    0.000000, 0.000000, -0.061182, -0.364802, 0.041271, -0.166454, -0.355648, -0.939909, -0.522102,
-    -0.637302, 0.275835, 0.435414, 0.000000, 0.254337, -0.131489, 0.079931, -0.043723, 0.664626,
-    0.270244, 0.304418, 0.000000, -0.505631, -0.121500, -0.316433, 0.000000, -0.439274, -0.079031,
-    -0.296595, 0.000000, -0.361598, -0.008320, -0.271766, 0.000000, -0.205341, 0.010125, -0.068365,
-    0.000000, -0.691898, -0.237125, -0.502688, 0.000000, -0.460953, -0.077046, -0.198939, 0.000000,
-    0.227574, -0.037360, -0.184127, 0.000000, -0.061901, -0.024878, -0.216619, 0.000000, 0.798919,
-    0.201803, 0.287334, 0.000000, 0.110672, 0.120144, -0.107591, 0.000000, -0.247552, -0.000362,
-    -0.187634, 0.000000, 0.019461, -0.032285, -0.065603, 0.000000, 0.179530, -0.063348, 0.008264,
-    0.000000, 0.351885, -0.143017, -0.005115, 0.000000, 0.284737, 0.132366, 0.189897, 0.000000,
-    0.303844, 0.102578, 0.161054, 0.000000, 0.496849, 0.113689, 0.186974, 0.000000, 0.567040,
-    0.113849, 0.195335, 0.000000, 0.616507, 0.074733, 0.154315, 0.000000, 0.469629, 0.127277,
-    0.231073, 0.000000, -0.038196, -0.066782, -0.045198, 0.000000, 0.515965, 0.193051, 0.210288,
-    0.000000, -0.199468, -0.115108, -0.086917, 0.000000, -0.060982, -0.044177, -0.066445, 0.000000,
-    0.170515, 0.001402, -0.044622, 0.000000, 0.103603, -0.034932, 0.024621, 0.000000, -0.415916,
-    -0.026875, -0.083106, 0.000000, -0.356617, 0.056053, -0.085987, 0.000000, 0.319059, 0.056995,
-    0.079164, 0.036736, 0.000000, 0.000000, -0.095356, -0.225170, 0.000000, 0.048989, -0.361146,
-    0.438889, -0.342472, 0.000000, 0.000000, 0.000000, -0.600025, -0.242466, -0.121349, -0.903106,
-    -0.802745, -0.698791, -0.498835, -0.456332, 0.000000, -0.269832, 0.000000, 0.015605, 0.000000,
-    -0.310831, 0.000000, 0.006683, 0.000000, -0.073797, 0.000000, 0.061561, 0.061220, 0.244989,
-    -0.473946, 0.061220, -0.449001, 0.186533, 0.071909, -0.123057, 0.000000, 0.102592, 0.000000,
-    0.000000, 0.000000, 0.000000, 0.000000, 0.435324, 0.007299, 0.109305, 0.348802, -0.010456,
-    0.071017, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
-    -0.286402, 0.317532, 0.201195, 0.000000, 0.285600, -0.182513, 0.328890, 0.000000, 0.313112,
-    0.287647, 0.000000, 0.000000, -0.041124, 0.323858, 0.268591, 0.235726, 0.013941, -0.342472,
-    0.857668, 0.948360, 0.000000, 0.000000, 0.106041, 0.000000,
+const RIDGE_INTERCEPT_H1AROMATICCH: f64 = 7.566304;
+const RIDGE_WEIGHTS_H1AROMATICCH: [f64; 380] = [
+    -0.271337, 0.129403, -0.393790, -0.118214, 0.000000, 0.059756, 0.000000, 0.195000, 0.145493,
+    0.577196, -0.540190, 0.015138, 0.140851, 0.309967, -0.145341, 0.212627, 0.031428, 0.000000,
+    0.000000, 0.000000, -0.068154, -0.155840, -0.004417, -0.002293, -0.168961, -0.322514,
+    -0.171253, -0.285948, 0.172351, 0.105026, 0.000000, 0.188632, -0.110039, 0.046332, -0.015938,
+    0.026749, -0.125134, 0.332117, 0.000000, -0.512505, -0.126890, -0.356039, 0.000000, -0.446578,
+    -0.093010, -0.304294, 0.000000, -0.362114, -0.013246, -0.268347, 0.000000, -0.216743,
+    -0.000707, -0.087705, 0.000000, -0.702642, -0.247559, -0.534139, 0.000000, -0.458326,
+    -0.095121, -0.231678, 0.000000, 0.198106, -0.037850, -0.199999, 0.000000, -0.087979, -0.036631,
+    -0.228571, 0.000000, 0.784092, 0.206077, 0.292223, 0.000000, 0.085959, 0.038359, -0.058791,
+    0.000000, -0.255389, 0.000539, -0.184746, 0.000000, 0.011069, -0.030442, -0.068285, 0.000000,
+    0.169067, -0.061715, -0.002598, 0.000000, 0.327028, -0.122476, -0.010225, 0.000000, 0.270521,
+    0.121729, 0.179537, 0.000000, 0.289701, 0.113369, 0.186790, 0.000000, 0.473088, 0.129683,
+    0.195041, 0.000000, 0.550976, 0.124748, 0.190532, 0.000000, 0.606626, 0.090815, 0.158901,
+    0.000000, 0.453350, 0.127780, 0.214521, 0.000000, -0.055043, -0.059708, -0.042329, 0.000000,
+    0.508091, 0.183095, 0.186019, 0.000000, -0.202617, -0.112341, -0.103105, 0.000000, -0.070376,
+    -0.047689, -0.080736, 0.000000, 0.161031, 0.003161, -0.037427, 0.000000, 0.097967, -0.029561,
+    0.015063, 0.000000, -0.046286, 0.030708, -0.086620, 0.000000, 0.022445, 0.199371, -0.096068,
+    0.000000, 0.285362, 0.039327, 0.060097, 0.046075, 0.000000, 0.000000, -0.102881, -0.056763,
+    0.000000, -0.232419, -0.377388, 0.359855, -0.099923, 0.000000, 0.000000, 0.000000, -0.050000,
+    -0.271337, 0.129403, -0.575029, -0.071935, -0.190265, -0.098082, 0.038835, 0.000000, -0.091905,
+    0.000000, 0.153075, 0.000000, -0.156578, 0.000000, 0.096460, 0.000000, -0.125062, 0.000000,
+    -0.163716, 0.147345, -0.026808, -0.413642, 0.147345, -0.011129, 0.222752, 0.055271, -0.203505,
+    0.000000, 0.177410, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.519186, -0.048637,
+    0.126525, 0.058009, 0.063775, 0.014326, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+    0.000000, 0.000000, 0.000000, -0.341202, 0.204003, 0.138676, 0.000000, 0.015856, -0.219390,
+    0.030246, 0.000000, 0.216779, 0.212627, 0.000000, 0.000000, -0.068020, 0.246703, 0.207637,
+    -0.002119, -0.089300, -0.099923, 0.338636, 0.300081, 0.000000, 0.000000, 0.072940, 0.000000,
+    -0.456410, -0.299686, 0.003206, -0.214890, 0.028349, 0.000000, 0.000000, 0.059756, 0.000000,
+    0.195000, 0.026380, 0.032352, 0.000000, 0.516015, -0.102544, 0.096427, 0.000000, 0.112761,
+    0.066898, 0.076275, 0.000000, 0.309967, -0.073623, 0.054779, 0.000000, 0.212627, 0.031428,
+    0.270238, 0.000000, -0.056763, 0.111697, 0.199599, 0.000000, 0.000000, -0.325867, -0.095982,
+    0.000000, 0.000000, 0.000000, 0.317941, 0.000000, 0.000000, 0.000000, -0.034765, 0.000000,
+    0.000000, 0.000000, 0.311371, 0.000000, 0.000000, 0.000000, -0.010177, 0.000000, 0.000000,
+    0.000000, 0.017240, 0.000000, 0.118308, -0.083507, 0.000000, -0.168639, 0.002021, 0.000000,
+    0.064732, -0.098014, 0.000000, -0.011955, -0.068426, 0.000000, -0.257485, -0.229605, 0.000000,
+    0.025098, -0.063052, 0.000000, 0.002275, -0.084151, 0.000000, -0.144623, -0.310551, -0.170196,
+    -0.046116, 0.144647, 0.205203, -0.141669, -0.141540, 0.000000, 0.000000, 0.118876, 0.158400,
+    0.067248, 0.086593, -0.001423, 0.073402, 0.107623, -0.052334, 0.024580, 0.027154, 0.000000,
+    0.000000, 0.000000, 0.000000, 0.000000, -0.210475, -0.042508, 0.014969, -0.012905, -0.091057,
+    0.029039, -0.145054, -0.054643, -0.075207, -0.007890, 0.019054, 0.062684, -0.007140, -0.039895,
+    0.088305, 0.011329, -0.072198, 0.054425, 0.000302, -0.019717, 0.000000, 0.000000, 0.000000,
+    0.000000, 0.000000, 0.000000, 0.008419, -0.032811, -0.164999, 0.000000, 0.009179, 0.003885,
+    -0.031942, 0.000000, -0.053152, 0.066510, 0.125066,
 ];
 
-const RIDGE_INTERCEPT_H1ALDEHYDEALKYNECH: f64 = 7.393404;
-const RIDGE_WEIGHTS_H1ALDEHYDEALKYNECH: [f64; 68] = [
-    0.000000, -1.113410, 1.113410, -0.294944, -0.476354, 0.000000, 0.000000, 0.000000, 0.012131,
-    0.075967, 0.347048, 0.201803, -0.293527, -0.724700, 0.560867, 0.461740, 0.000000, 0.599548,
-    -0.382150, 0.000000, 0.000000, -0.014912, 0.000000, 0.000000, -0.280032, 0.000000, 0.000000,
-    0.015168, 0.109171, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
-    0.125161, 0.333734, 0.388710, 0.210177, 0.443213, -1.964817, -0.183166, 0.000097, -0.010960,
-    0.000000, 0.328767, 0.412983, 0.000000, -0.153958, -0.366138, -0.083006, -1.113410, 0.000000,
-    -1.113410, 0.000000, -0.183921, 0.000000, 0.000000, 0.000000, 0.000000, 0.560867, 0.461740,
-    0.861433, -0.929489, 0.000000, -0.183921, 0.000000,
+const RIDGE_INTERCEPT_H1ALDEHYDEALKYNECH: f64 = 7.179733;
+const RIDGE_WEIGHTS_H1ALDEHYDEALKYNECH: [f64; 80] = [
+    0.000000, -1.087672, 1.087672, -0.143272, -0.300517, 0.000000, 0.000000, 0.000000, -0.011613,
+    0.103440, 0.415992, 0.223187, -0.110070, -0.662731, 0.592434, 0.582023, 0.000000, 0.363959,
+    -0.287432, 0.000000, 0.000000, 0.039090, 0.000000, 0.000000, -0.182362, 0.000000, 0.000000,
+    0.108477, -0.021876, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+    0.110049, 0.332279, 0.424941, 0.342338, 0.365313, -1.974253, -0.130096, 0.176444, 0.027590,
+    0.000000, 0.388483, 0.362279, 0.000000, -0.117651, -0.340691, 0.013499, -1.087672, 0.000000,
+    -1.087672, 0.000000, -0.206765, 0.000000, 0.000000, 0.000000, 0.000000, 0.592434, 0.582023,
+    1.030577, -0.880906, 0.000000, -0.206765, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+    0.000000, 0.000000, 0.000000, -0.274859, 0.147214, -0.025340, -0.110070, -0.045212,
 ];

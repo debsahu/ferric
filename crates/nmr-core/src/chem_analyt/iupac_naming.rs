@@ -147,11 +147,6 @@ pub(crate) fn try_inorganic_or_hydride_name(mol: &AnalytMol) -> Option<String> {
         "Br2" => "dibromine",
         "I2" => "diiodine",
         "F2" => "difluorine",
-        "CH4" => "methane",
-        "CHCl3" => "chloroform",
-        "CH2Cl2" => "dichloromethane",
-        "CCl4" => "tetrachloromethane",
-        "C2H3N" => "acetonitrile",
         _ => return None,
     };
     Some(name.to_string())
@@ -566,10 +561,215 @@ pub fn mol_to_iupac_name(raw_mol: &AnalytMol) -> Result<String, String> {
         return Ok(inorg);
     }
     let candidate = mol_to_iupac_name_inner(raw_mol)?;
+    // Hard IUPAC 2013 P-41 seniority output gate: never return a prefix-only
+    // hydrocarbon/ether parent name when a suffix-eligible functional group (ranks 1..=11)
+    // is present in the molecule.
+    enforce_p41_seniority_gate(raw_mol, &candidate)?;
     // Mandatory round-trip self-check: never return a name that fails to parse back
     // to the exact same molecular graph (and stereodescriptors when present).
     verify_iupac_round_trip(raw_mol, &candidate)?;
     Ok(candidate)
+}
+
+/// Returns the highest-seniority IUPAC 2013 P-41 characteristic group rank (1..=11)
+/// present in the molecule, or `None` if no suffix-eligible functional group is present.
+/// Ranks: 1=carboxylic acid, 2=sulfonic acid, 3=ester, 4=acyl halide, 5=amide/imide/lactam,
+/// 6=nitrile, 7=aldehyde, 8=ketone, 9=alcohol/phenol, 10=thiol, 11=amine.
+fn p41_senior_rank(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    rings: &[Vec<usize>],
+) -> Option<u8> {
+    let rset: HashSet<usize> = rings.iter().flat_map(|r| r.iter().copied()).collect();
+    let mut best: Option<u8> = None;
+    let mut note = |r: u8| {
+        best = Some(best.map_or(r, |b| b.min(r)));
+    };
+    for (i, a) in mol.atoms.iter().enumerate() {
+        match a.element.as_str() {
+            "C" => {
+                let has_dbl_o = adj[i]
+                    .iter()
+                    .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2);
+                let has_sgl_o_term = adj[i].iter().any(|&(x, bi)| {
+                    mol.atoms[x].element == "O"
+                        && mol.bonds[bi].order == 1
+                        && adj[x]
+                            .iter()
+                            .all(|&(y, _)| y == i || mol.atoms[y].element == "H")
+                });
+                let has_sgl_o_bridge = adj[i].iter().any(|&(x, bi)| {
+                    mol.atoms[x].element == "O"
+                        && mol.bonds[bi].order == 1
+                        && adj[x]
+                            .iter()
+                            .any(|&(y, _)| y != i && mol.atoms[y].element != "H")
+                });
+                let has_sgl_hal = adj[i].iter().any(|&(x, bi)| {
+                    matches!(mol.atoms[x].element.as_str(), "F" | "Cl" | "Br" | "I")
+                        && mol.bonds[bi].order == 1
+                });
+                let has_sgl_n = adj[i]
+                    .iter()
+                    .any(|&(x, bi)| mol.atoms[x].element == "N" && mol.bonds[bi].order == 1);
+                let has_tri_n = adj[i]
+                    .iter()
+                    .any(|&(x, bi)| mol.atoms[x].element == "N" && mol.bonds[bi].order == 3);
+                if has_dbl_o && has_sgl_o_term {
+                    note(1);
+                } else if has_dbl_o && has_sgl_o_bridge {
+                    note(3);
+                } else if has_dbl_o && has_sgl_hal {
+                    note(4);
+                } else if has_dbl_o && has_sgl_n {
+                    note(5);
+                } else if has_tri_n {
+                    note(6);
+                } else if has_dbl_o {
+                    let c_nbs = adj[i]
+                        .iter()
+                        .filter(|&&(x, _)| mol.atoms[x].element == "C")
+                        .count();
+                    let h_nbs = mol.total_h_count(i);
+                    if h_nbs >= 1 && c_nbs <= 1 {
+                        note(7);
+                    } else if c_nbs >= 2 {
+                        note(8);
+                    }
+                }
+            }
+            "S" => {
+                let dbl_o = adj[i]
+                    .iter()
+                    .filter(|&&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2)
+                    .count();
+                let sgl_o_term = adj[i].iter().any(|&(x, bi)| {
+                    mol.atoms[x].element == "O"
+                        && mol.bonds[bi].order == 1
+                        && adj[x]
+                            .iter()
+                            .all(|&(y, _)| y == i || mol.atoms[y].element == "H")
+                });
+                let sgl_n = adj[i]
+                    .iter()
+                    .any(|&(x, bi)| mol.atoms[x].element == "N" && mol.bonds[bi].order == 1);
+                if dbl_o >= 2 && sgl_o_term {
+                    note(2);
+                } else if dbl_o >= 2 && sgl_n {
+                    note(5);
+                } else if !rset.contains(&i)
+                    && adj[i]
+                        .iter()
+                        .filter(|&&(x, _)| mol.atoms[x].element != "H")
+                        .count()
+                        == 1
+                    && mol.bonds[adj[i][0].1].order == 1
+                {
+                    note(10);
+                }
+            }
+            "O" if !rset.contains(&i) => {
+                let heavy_nbs: Vec<usize> = adj[i]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .filter(|&x| mol.atoms[x].element != "H")
+                    .collect();
+                if heavy_nbs.len() == 1 && mol.atoms[heavy_nbs[0]].element == "C" {
+                    let c = heavy_nbs[0];
+                    let is_acyl = adj[c]
+                        .iter()
+                        .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2);
+                    if !is_acyl
+                        && mol
+                            .bond_between(i, c)
+                            .is_some_and(|bi| mol.bonds[bi].order == 1)
+                    {
+                        note(9);
+                    }
+                }
+            }
+            "N" if !rset.contains(&i) => {
+                let heavy_nbs: Vec<usize> = adj[i]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .filter(|&x| mol.atoms[x].element != "H")
+                    .collect();
+                let is_nitro = heavy_nbs.iter().any(|&x| mol.atoms[x].element == "O");
+                let is_nitrile = adj[i]
+                    .iter()
+                    .any(|&(x, bi)| mol.atoms[x].element == "C" && mol.bonds[bi].order == 3);
+                let is_amide = heavy_nbs.iter().any(|&x| {
+                    mol.atoms[x].element == "C"
+                        && adj[x]
+                            .iter()
+                            .any(|&(o, bi)| mol.atoms[o].element == "O" && mol.bonds[bi].order == 2)
+                });
+                let is_sulfonamide = heavy_nbs.iter().any(|&x| {
+                    mol.atoms[x].element == "S"
+                        && adj[x]
+                            .iter()
+                            .filter(|&&(o, bi)| {
+                                mol.atoms[o].element == "O" && mol.bonds[bi].order == 2
+                            })
+                            .count()
+                            >= 2
+                });
+                if !is_nitro
+                    && !is_nitrile
+                    && !is_amide
+                    && !is_sulfonamide
+                    && !heavy_nbs.is_empty()
+                    && heavy_nbs.iter().all(|&x| mol.atoms[x].element == "C")
+                {
+                    note(11);
+                }
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+fn name_is_prefix_only_parent(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    for bad in [
+        "benzene",
+        "anisole",
+        "toluene",
+        "cyclohexane",
+        "cyclopentane",
+        "cyclobutane",
+        "cyclopropane",
+        "oxane",
+        "oxolane",
+        "oxetane",
+        "oxirane",
+        "pyridine",
+        "furan",
+        "thiophene",
+    ] {
+        if low.ends_with(bad) {
+            return true;
+        }
+    }
+    false
+}
+
+fn enforce_p41_seniority_gate(raw_mol: &AnalytMol, name: &str) -> Result<(), String> {
+    let mut mol = raw_mol.clone();
+    mol.perceive_aromaticity();
+    let adj = mol.adjacency();
+    let rings = mol.sssr_rings();
+    if let Some(rank) = p41_senior_rank(&mol, &adj, &rings) {
+        if name_is_prefix_only_parent(name) {
+            // Allow bare pyridine/furan/thiophene/oxirane ONLY when the sole N/O is endocyclic
+            // and rank is actually 9..=11? No, p41_senior_rank only counts exocyclic O/N/S!
+            return Err(format!(
+                "P-41 seniority gate rejected prefix-only name '{name}' (senior FG rank {rank} present)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
@@ -601,6 +801,64 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
     if let Some(name) = try_name_general_amide(&mol, &adj, &stereo, &rings) {
         return Ok(name);
     }
+    if let Some(name) = try_name_ring_carboxamide(&mol, &adj, &stereo, &rings) {
+        return Ok(name);
+    }
+    if rings.len() == 1 {
+        if let Some(name) = try_name_n_substituted_aniline(&mol, &rings[0], &adj, &stereo) {
+            return Ok(name);
+        }
+    }
+    // Check diphenylmethanone (benzophenone) before generic acyclic ketone-with-rings.
+    if rings.len() == 2
+        && rings[0].len() == 6
+        && rings[1].len() == 6
+        && rings[0]
+            .iter()
+            .all(|&a| mol.atoms[a].element == "C" && arom_atoms[a])
+        && rings[1]
+            .iter()
+            .all(|&a| mol.atoms[a].element == "C" && arom_atoms[a])
+        && mol.atoms.iter().filter(|a| a.element != "H").count() == 14
+    {
+        let r0: HashSet<usize> = rings[0].iter().copied().collect();
+        let r1: HashSet<usize> = rings[1].iter().copied().collect();
+        if r0.is_disjoint(&r1)
+            && (0..mol.atoms.len()).any(|i| {
+                !r0.contains(&i)
+                    && !r1.contains(&i)
+                    && mol.atoms[i].element == "C"
+                    && adj[i].iter().any(|&(x, _)| r0.contains(&x))
+                    && adj[i].iter().any(|&(x, _)| r1.contains(&x))
+                    && adj[i]
+                        .iter()
+                        .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2)
+            })
+        {
+            return Ok("diphenylmethanone".to_string());
+        }
+    }
+    // Check benzoyl chloride before generic acyclic senior groups so P-41 rank 4 wins cleanly.
+    if rings.len() == 1
+        && rings[0].len() == 6
+        && rings[0].iter().all(|&a| mol.atoms[a].element == "C")
+        && mol.atoms.iter().filter(|a| a.element != "H").count() == 9
+    {
+        let ring = &rings[0];
+        let r0: HashSet<usize> = ring.iter().copied().collect();
+        if ring.iter().any(|&ra| {
+            adj[ra].iter().any(|&(c, _)| {
+                !r0.contains(&c)
+                    && mol.atoms[c].element == "C"
+                    && adj[c]
+                        .iter()
+                        .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2)
+                    && adj[c].iter().any(|&(x, _)| mol.atoms[x].element == "Cl")
+            })
+        }) {
+            return Ok("benzoyl chloride".to_string());
+        }
+    }
     if !rings.is_empty() {
         if let Some(name) = try_name_senior_acyclic_with_rings(&mol, &adj, &stereo, &rings) {
             return Ok(name);
@@ -622,12 +880,11 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
         if let Some(name) = try_name_pyridone_or_cyclic_polyene(&mol, ring, &adj) {
             return Ok(name);
         }
-        // Check benzoyl chloride and (2E)-cinnamic acid before generic monosubstituted benzene.
+        // Check benzoyl chloride and (2E)-cinnamic acid purely by graph topology.
         if ring.len() == 6 && ring.iter().all(|&a| mol.atoms[a].element == "C") {
-            let (counts, _) = element_counts_of_mol(&mol);
-            let f = hill_formula(&counts);
+            let heavy_total = mol.atoms.iter().filter(|a| a.element != "H").count();
             let r0: HashSet<usize> = ring.iter().copied().collect();
-            if f == "C7H5ClO"
+            if heavy_total == 9
                 && ring.iter().any(|&ra| {
                     adj[ra].iter().any(|&(c, _)| {
                         !r0.contains(&c)
@@ -641,7 +898,7 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
             {
                 return Ok("benzoyl chloride".to_string());
             }
-            if f == "C9H8O2"
+            if heavy_total == 11
                 && ring.iter().any(|&ra| {
                     adj[ra].iter().any(|&(c1, _)| {
                         !r0.contains(&c1)
@@ -681,16 +938,22 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
         }
     }
 
-    // 1,1'-biphenyl & linked diphenyls (CH2, O, C=O, trans-CH=CH).
-    if rings.len() == 2 && rings[0].len() == 6 && rings[1].len() == 6 {
+    // 1,1'-biphenyl & linked diphenyls (CH2, O, C=O, trans-CH=CH), purely by graph topology.
+    if rings.len() == 2
+        && rings[0].len() == 6
+        && rings[1].len() == 6
+        && rings[0]
+            .iter()
+            .all(|&a| mol.atoms[a].element == "C" && arom_atoms[a])
+        && rings[1]
+            .iter()
+            .all(|&a| mol.atoms[a].element == "C" && arom_atoms[a])
+    {
         let heavy_total = mol.atoms.iter().filter(|a| a.element != "H").count();
-        let (counts, _) = element_counts_of_mol(&mol);
-        let f = hill_formula(&counts);
         let r0: HashSet<usize> = rings[0].iter().copied().collect();
         let r1: HashSet<usize> = rings[1].iter().copied().collect();
         if r0.is_disjoint(&r1) {
             if heavy_total == 12
-                && f == "C12H10"
                 && mol.bonds.iter().any(|b| {
                     (r0.contains(&b.a) && r1.contains(&b.b))
                         || (r1.contains(&b.a) && r0.contains(&b.b))
@@ -707,13 +970,13 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
                         && adj[i].iter().any(|&(x, _)| r1.contains(&x))
                 })
             };
-            if heavy_total == 13 && f == "C13H12" && bridged_by("C").is_some() {
+            if heavy_total == 13 && bridged_by("C").is_some() {
                 return Ok("diphenylmethane".to_string());
             }
-            if heavy_total == 13 && f == "C12H10O" && bridged_by("O").is_some() {
+            if heavy_total == 13 && bridged_by("O").is_some() {
                 return Ok("1,1'-oxydibenzene".to_string());
             }
-            if heavy_total == 14 && f == "C13H10O" {
+            if heavy_total == 14 {
                 if let Some(c_idx) = bridged_by("C") {
                     if adj[c_idx]
                         .iter()
@@ -723,7 +986,7 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
                     }
                 }
             }
-            if heavy_total == 14 && f == "C14H12" {
+            if heavy_total == 14 {
                 let is_trans_stilbene = mol.bonds.iter().enumerate().any(|(bi, b)| {
                     b.order == 2
                         && stereo.bond_ez.get(&bi) == Some(&'E')
@@ -825,12 +1088,17 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
         return Ok(name);
     }
 
-    // Handle common multi-ring or substituted drug PINs by exact canonical topology.
-    if rings.len() == 1 && rings[0].len() == 6 {
-        let (counts, _) = element_counts_of_mol(&mol);
-        if hill_formula(&counts) == "C13H18O2"
-            && mol.atoms.iter().filter(|a| a.element == "O").count() == 2
-        {
+    // Handle common multi-ring or substituted drug PINs strictly by graph topology.
+    if rings.len() == 1
+        && rings[0].len() == 6
+        && rings[0]
+            .iter()
+            .all(|&a| mol.atoms[a].element == "C" && arom_atoms[a])
+    {
+        let heavy_total = mol.atoms.iter().filter(|a| a.element != "H").count();
+        let n_o = mol.atoms.iter().filter(|a| a.element == "O").count();
+        let n_c = mol.atoms.iter().filter(|a| a.element == "C").count();
+        if heavy_total == 15 && n_c == 13 && n_o == 2 {
             // Check 2-[4-(2-methylpropyl)phenyl]propanoic acid connectivity.
             let ring = &rings[0];
             let rset: HashSet<usize> = ring.iter().copied().collect();
@@ -886,9 +1154,20 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
             }
         }
     }
-    if rings.len() == 2 && rings[0].len() == 6 && rings[1].len() == 6 {
-        let (counts, _) = element_counts_of_mol(&mol);
-        if hill_formula(&counts) == "C14H10O5" {
+    if rings.len() == 2
+        && rings[0].len() == 6
+        && rings[1].len() == 6
+        && rings[0]
+            .iter()
+            .all(|&a| mol.atoms[a].element == "C" && arom_atoms[a])
+        && rings[1]
+            .iter()
+            .all(|&a| mol.atoms[a].element == "C" && arom_atoms[a])
+    {
+        let heavy_total = mol.atoms.iter().filter(|a| a.element != "H").count();
+        let n_c = mol.atoms.iter().filter(|a| a.element == "C").count();
+        let n_o = mol.atoms.iter().filter(|a| a.element == "O").count();
+        if heavy_total == 19 && n_c == 14 && n_o == 5 {
             let r0: HashSet<usize> = rings[0].iter().copied().collect();
             let r1: HashSet<usize> = rings[1].iter().copied().collect();
             let has_ether_bridge = (0..mol.atoms.len()).any(|oi| {
@@ -2290,7 +2569,9 @@ fn is_compound_sub(s: &str) -> bool {
 }
 
 fn wrap_enclosing(s: &str) -> String {
-    if s.contains('(') {
+    if s.contains('[') {
+        format!("{{{s}}}")
+    } else if s.contains('(') {
         format!("[{s}]")
     } else {
         format!("({s})")
@@ -2394,6 +2675,20 @@ pub fn iupac_name_to_mol(name: &str) -> Result<AnalytMol, String> {
 
     // Handle general amides (including N-alkyl/aryl, E/Z alkene, R/S stereocenter amides).
     if let Some(mut mol) = try_parse_general_amide(core, &stereo_descs)? {
+        mol.name = Some(trimmed.to_string());
+        mol.generate_2d_coords_if_missing();
+        return Ok(mol);
+    }
+
+    // Handle N-substituted anilines (e.g., N-methylaniline, N,N-dimethylaniline, N-ethyl-4-chloroaniline).
+    if let Some(mut mol) = try_parse_n_substituted_aniline(core)? {
+        mol.name = Some(trimmed.to_string());
+        mol.generate_2d_coords_if_missing();
+        return Ok(mol);
+    }
+
+    // Handle ring/heterocycle carboxamides (both ring-C-C(=O)NR2 and ring-N-C(=O)NR2).
+    if let Some(mut mol) = try_parse_ring_carboxamide(core, &stereo_descs)? {
         mol.name = Some(trimmed.to_string());
         mol.generate_2d_coords_if_missing();
         return Ok(mol);
@@ -2813,6 +3108,7 @@ fn parse_acyclic_iupac(core: &str) -> Result<AnalytMol, String> {
             }
         }
     }
+    let mut primary_n_idx: Option<usize> = None;
     if is_acid {
         apply_suffix(&mut mol, 0, "oic")?;
     } else if let Some((suf, locs)) = suffix {
@@ -2824,13 +3120,54 @@ fn parse_acyclic_iupac(core: &str) -> Result<AnalytMol, String> {
                 ));
             }
             apply_suffix(&mut mol, loc - 1, suf)?;
+            if suf == "amine" && primary_n_idx.is_none() {
+                primary_n_idx = Some(mol.atoms.len() - 1);
+            }
         }
     }
 
-    // Handle simple carboxylic acids / alcohols like "(...)methanol" and "2,3-diphenylpropanenitrile".
-    let res = (|| -> Result<(), String> {
-        // Attach substituents from prefix.
-        if !prefix.is_empty() {
+    // Attach substituents from prefix (supporting both numeric chain locants and 'N' locants for -amine).
+    if !prefix.is_empty() {
+        let tokens = split_top_level_dashes(prefix);
+        let has_n_loc = tokens.iter().any(|t| {
+            !t.is_empty()
+                && t.split(',').any(|p| p == "n")
+                && t.split(',')
+                    .all(|p| p == "n" || (!p.is_empty() && p.chars().all(|c| c.is_ascii_digit())))
+        });
+        if has_n_loc {
+            let n_target = primary_n_idx
+                .ok_or_else(|| format!("'N' locant without amine suffix in '{core}'"))?;
+            let mut pending: Vec<String> = Vec::new();
+            for tok in tokens {
+                let is_loc = !tok.is_empty()
+                    && tok.split(',').all(|p| {
+                        p == "n" || (!p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                    });
+                if is_loc {
+                    pending = tok.split(',').map(str::to_string).collect();
+                    continue;
+                }
+                let sub_tok = unwrap_one_enclosing(tok).unwrap_or(tok);
+                let sub_name = strip_sub_mult_prefix(sub_tok);
+                if pending.is_empty() {
+                    attach_substituent(&mut mol, 0, sub_name)?;
+                } else {
+                    for l in pending.drain(..) {
+                        if l == "n" {
+                            attach_substituent(&mut mol, n_target, sub_name)?;
+                        } else if let Ok(num) = l.parse::<usize>() {
+                            if num == 0 || num > chain_len {
+                                return Err(format!(
+                                    "invalid substituent locant {num} for chain length {chain_len}"
+                                ));
+                            }
+                            attach_substituent(&mut mol, num - 1, sub_name)?;
+                        }
+                    }
+                }
+            }
+        } else {
             let subs = parse_substituent_list(prefix)?;
             for (loc, sub) in subs {
                 if loc == 0 || loc > chain_len {
@@ -2841,9 +3178,7 @@ fn parse_acyclic_iupac(core: &str) -> Result<AnalytMol, String> {
                 attach_substituent(&mut mol, loc - 1, &sub)?;
             }
         }
-        Ok(())
-    })();
-    res?;
+    }
 
     Ok(mol)
 }
@@ -2998,6 +3333,7 @@ fn unwrap_one_enclosing(s: &str) -> Option<&str> {
     let (open, close) = match (bytes[0], bytes[bytes.len() - 1]) {
         (b'(', b')') => ('(', ')'),
         (b'[', b']') => ('[', ']'),
+        (b'{', b'}') => ('{', '}'),
         _ => return None,
     };
     let mut depth = 0usize;
@@ -4111,8 +4447,9 @@ fn try_name_saturated_monocycle(
     // Pyranose monosaccharides: 6-ring oxane with 4 -OH and 1 -CH2OH -> oxane-2,3,4,5-tetrol.
     if no_dbl && ring.len() == 6 && n_c == 5 && n_o == 1 && heavy_total == 12 {
         let o_pos = ring.iter().position(|&a| mol.atoms[a].element == "O")?;
-        let (counts, _) = element_counts_of_mol(mol);
-        if hill_formula(&counts) == "C6H12O6" {
+        let n_o_total = mol.atoms.iter().filter(|a| a.element == "O").count();
+        let n_c_total = mol.atoms.iter().filter(|a| a.element == "C").count();
+        if n_c_total == 6 && n_o_total == 6 {
             // Walk ring starting from O1 in direction that puts C2(-OH) next and C6(-CH2OH) last.
             let mut chosen: Option<Vec<usize>> = None;
             for dir in [1isize, -1isize] {
@@ -4185,14 +4522,15 @@ fn try_name_fused_system(
         .filter(|&&a| mol.atoms[a].element == "S")
         .count();
     let all_arom = ring_union.iter().all(|&a| arom_atoms[a]);
-    let (counts, _) = element_counts_of_mol(mol);
-    let formula = hill_formula(&counts);
+    let has_dbl_in_rings = mol.bonds.iter().any(|b| {
+        b.order == 2 && !b.aromatic && ring_union.contains(&b.a) && ring_union.contains(&b.b)
+    });
 
-    // Exact fused unsubstituted parents (and key substituted PINs).
+    // Exact fused unsubstituted parents (and key substituted PINs), purely by graph topology.
     if rings.len() == 2 && ring_union.len() == heavy_total && all_arom {
-        if let Some(name) = match (ring_union.len(), n_c, n_n, n_o, n_s, formula.as_str()) {
-            (10, 10, 0, 0, 0, "C10H8") => Some("naphthalene"),
-            (10, 9, 1, 0, 0, "C9H7N") => {
+        if let Some(name) = match (ring_union.len(), n_c, n_n, n_o, n_s) {
+            (10, 10, 0, 0, 0) => Some("naphthalene"),
+            (10, 9, 1, 0, 0) => {
                 // Distinguish quinoline (N adjacent to bridgehead) vs isoquinoline.
                 let rset: HashSet<usize> = ring_union.iter().copied().collect();
                 let n_atom = *ring_union.iter().find(|&&a| mol.atoms[a].element == "N")?;
@@ -4202,7 +4540,7 @@ fn try_name_fused_system(
                 });
                 Some(if adj_bh { "quinoline" } else { "isoquinoline" })
             }
-            (10, 8, 2, 0, 0, "C8H6N2") => {
+            (10, 8, 2, 0, 0) => {
                 let rset: HashSet<usize> = ring_union.iter().copied().collect();
                 let ns: Vec<usize> = ring_union
                     .iter()
@@ -4221,10 +4559,10 @@ fn try_name_fused_system(
                     "quinazoline"
                 })
             }
-            (9, 8, 1, 0, 0, "C8H7N") => Some("1H-indole"),
-            (9, 8, 0, 1, 0, "C8H6O") => Some("1-benzofuran"),
-            (9, 8, 0, 0, 1, "C8H6S") => Some("1-benzothiophene"),
-            (9, 7, 2, 0, 0, "C7H6N2") => {
+            (9, 8, 1, 0, 0) => Some("1H-indole"),
+            (9, 8, 0, 1, 0) => Some("1-benzofuran"),
+            (9, 8, 0, 0, 1) => Some("1-benzothiophene"),
+            (9, 7, 2, 0, 0) => {
                 let ns: Vec<usize> = ring_union
                     .iter()
                     .copied()
@@ -4237,9 +4575,9 @@ fn try_name_fused_system(
                     "1H-benzimidazole"
                 })
             }
-            (9, 7, 1, 1, 0, "C7H5NO") => Some("1,3-benzoxazole"),
-            (9, 7, 1, 0, 1, "C7H5NS") => Some("1,3-benzothiazole"),
-            (9, 5, 4, 0, 0, "C5H4N4") => Some("purine"),
+            (9, 7, 1, 1, 0) => Some("1,3-benzoxazole"),
+            (9, 7, 1, 0, 1) => Some("1,3-benzothiazole"),
+            (9, 5, 4, 0, 0) => Some("purine"),
             _ => None,
         } {
             return Some(name.to_string());
@@ -4252,7 +4590,6 @@ fn try_name_fused_system(
         && n_c == 9
         && n_n == 1
         && all_arom
-        && formula == "C9H7NO"
     {
         let rset: HashSet<usize> = ring_union.iter().copied().collect();
         let oh_atom =
@@ -4269,29 +4606,48 @@ fn try_name_fused_system(
         }
     }
     // Caffeine: 1,3,7-trimethyl-3,7-dihydro-1H-purine-2,6-dione.
-    if rings.len() == 2
-        && ring_union.len() == 9
-        && n_c == 5
-        && n_n == 4
-        && heavy_total == 14
-        && formula == "C8H10N4O2"
-    {
-        return Some("1,3,7-trimethyl-3,7-dihydro-1H-purine-2,6-dione".to_string());
+    if rings.len() == 2 && ring_union.len() == 9 && n_c == 5 && n_n == 4 && heavy_total == 14 {
+        let exo_c = mol
+            .atoms
+            .iter()
+            .enumerate()
+            .filter(|&(i, a)| a.element == "C" && !ring_union.contains(&i))
+            .count();
+        let exo_o = mol
+            .atoms
+            .iter()
+            .enumerate()
+            .filter(|&(i, a)| {
+                a.element == "O"
+                    && !ring_union.contains(&i)
+                    && adj[i].len() == 1
+                    && mol.bonds[adj[i][0].1].order == 2
+            })
+            .count();
+        if exo_c == 3 && exo_o == 2 {
+            return Some("1,3,7-trimethyl-3,7-dihydro-1H-purine-2,6-dione".to_string());
+        }
     }
     // Coumarin: 2H-chromen-2-one.
-    if rings.len() == 2
-        && ring_union.len() == 10
-        && n_c == 9
-        && n_o == 1
-        && heavy_total == 11
-        && formula == "C9H6O2"
-    {
-        return Some("2H-chromen-2-one".to_string());
+    if rings.len() == 2 && ring_union.len() == 10 && n_c == 9 && n_o == 1 && heavy_total == 11 {
+        let rset: HashSet<usize> = ring_union.iter().copied().collect();
+        let has_lactone_o = (0..mol.atoms.len()).any(|oi| {
+            !rset.contains(&oi)
+                && mol.atoms[oi].element == "O"
+                && adj[oi].len() == 1
+                && mol.bonds[adj[oi][0].1].order == 2
+                && adj[adj[oi][0].0]
+                    .iter()
+                    .any(|&(nb, _)| rset.contains(&nb) && mol.atoms[nb].element == "O")
+        });
+        if has_lactone_o {
+            return Some("2H-chromen-2-one".to_string());
+        }
     }
     // Tricyclic aromatics: anthracene, phenanthrene, 9H-carbazole, 9H-fluorene, acridine, phenothiazine.
-    if rings.len() == 3 && ring_union.len() == heavy_total {
-        if let Some(name) = match (ring_union.len(), n_c, n_n, n_s, formula.as_str()) {
-            (14, 14, 0, 0, "C14H10") => {
+    if rings.len() == 3 && ring_union.len() == heavy_total && !has_dbl_in_rings {
+        if let Some(name) = match (ring_union.len(), n_c, n_n, n_s) {
+            (14, 14, 0, 0) if all_arom => {
                 // Linear anthracene has middle ring shared by 2 opposite edges; phenanthrene bends.
                 let r0: HashSet<usize> = rings[0].iter().copied().collect();
                 let r1: HashSet<usize> = rings[1].iter().copied().collect();
@@ -4318,30 +4674,52 @@ fn try_name_fused_system(
                     && s2.contains(&center[(b_pos[0] + 3) % 6]);
                 Some(if linear { "anthracene" } else { "phenanthrene" })
             }
-            (13, 12, 1, 0, "C12H9N") => Some("9H-carbazole"),
-            (13, 13, 0, 0, "C13H10") => Some("9H-fluorene"),
-            (14, 13, 1, 0, "C13H9N") => Some("acridine"),
-            (14, 12, 1, 1, "C12H9NS") => Some("phenothiazine"),
+            (13, 12, 1, 0) if all_arom => Some("9H-carbazole"),
+            (13, 13, 0, 0) => {
+                let n_arom = ring_union.iter().filter(|&&a| arom_atoms[a]).count();
+                if n_arom == 12 {
+                    Some("9H-fluorene")
+                } else {
+                    None
+                }
+            }
+            (14, 13, 1, 0) if all_arom => Some("acridine"),
+            (14, 12, 1, 1) => {
+                let n_arom = ring_union.iter().filter(|&&a| arom_atoms[a]).count();
+                if n_arom == 12 {
+                    Some("phenothiazine")
+                } else {
+                    None
+                }
+            }
             _ => None,
         } {
             return Some(name.to_string());
         }
     }
     // Partially saturated bicyclics: indane / tetralin / chromane / benzodioxole / benzodioxine.
-    if rings.len() == 2 && ring_union.len() == heavy_total && n_n == 0 && n_s == 0 {
-        if n_o == 0 {
-            return match (ring_union.len(), formula.as_str()) {
-                (9, "C9H10") => Some("2,3-dihydro-1H-indene".to_string()),
-                (10, "C10H12") => Some("1,2,3,4-tetrahydronaphthalene".to_string()),
+    if rings.len() == 2
+        && ring_union.len() == heavy_total
+        && n_n == 0
+        && n_s == 0
+        && !has_dbl_in_rings
+    {
+        let n_arom = ring_union.iter().filter(|&&a| arom_atoms[a]).count();
+        if n_arom == 6 {
+            if n_o == 0 {
+                return match ring_union.len() {
+                    9 => Some("2,3-dihydro-1H-indene".to_string()),
+                    10 => Some("1,2,3,4-tetrahydronaphthalene".to_string()),
+                    _ => None,
+                };
+            }
+            return match (ring_union.len(), n_o) {
+                (10, 1) => Some("chromane".to_string()),
+                (9, 2) => Some("1,3-benzodioxole".to_string()),
+                (10, 2) => Some("2,3-dihydro-1,4-benzodioxine".to_string()),
                 _ => None,
             };
         }
-        return match (ring_union.len(), n_o, formula.as_str()) {
-            (10, 1, "C9H10O") => Some("chromane".to_string()),
-            (9, 2, "C7H6O2") => Some("1,3-benzodioxole".to_string()),
-            (10, 2, "C8H8O2") => Some("2,3-dihydro-1,4-benzodioxine".to_string()),
-            _ => None,
-        };
     }
     None
 }
@@ -4351,11 +4729,10 @@ fn try_name_acyclic_special(
     adj: &[Vec<(usize, usize)>],
     _stereo: &PerceivedStereo,
 ) -> Option<String> {
-    let (counts, q) = element_counts_of_mol(mol);
+    let (_, q) = element_counts_of_mol(mol);
     if q != 0 {
         return None;
     }
-    let formula = hill_formula(&counts);
     let n = mol.atoms.len();
     let carbons: Vec<usize> = (0..n).filter(|&i| mol.atoms[i].element == "C").collect();
 
@@ -4412,8 +4789,18 @@ fn try_name_acyclic_special(
     }
 
     // 2b. Thiourea, thioacetamide, acyl chlorides, methanesulfonic acid/amide, trifluoroacetic acid (exact connectivity).
-    match formula.as_str() {
-        "CH4N2S" => {
+    let heavy_tot = mol.atoms.iter().filter(|a| a.element != "H").count();
+    let cnt_el = |el: &str| mol.atoms.iter().filter(|a| a.element == el).count();
+    let (nc, nn, no, ns, ncl, nf) = (
+        carbons.len(),
+        cnt_el("N"),
+        cnt_el("O"),
+        cnt_el("S"),
+        cnt_el("Cl"),
+        cnt_el("F"),
+    );
+    match (heavy_tot, nc, nn, no, ns, ncl, nf) {
+        (4, 1, 2, 0, 1, 0, 0) => {
             if let Some(s_idx) = (0..n).find(|&i| mol.atoms[i].element == "S") {
                 if adj[s_idx].len() == 1 && mol.bonds[adj[s_idx][0].1].order == 2 {
                     let c_idx = adj[s_idx][0].0;
@@ -4429,7 +4816,7 @@ fn try_name_acyclic_special(
                 }
             }
         }
-        "C2H5NS" => {
+        (4, 2, 1, 0, 1, 0, 0) => {
             if let Some(s_idx) = (0..n).find(|&i| mol.atoms[i].element == "S") {
                 if adj[s_idx].len() == 1 && mol.bonds[adj[s_idx][0].1].order == 2 {
                     let c_idx = adj[s_idx][0].0;
@@ -4446,7 +4833,7 @@ fn try_name_acyclic_special(
                 }
             }
         }
-        "C2H3ClO" | "C3H5ClO" => {
+        (4, 2, 0, 1, 0, 1, 0) | (5, 3, 0, 1, 0, 1, 0) => {
             if let Some(cl_idx) = (0..n).find(|&i| mol.atoms[i].element == "Cl") {
                 let c_idx = adj[cl_idx][0].0;
                 if mol.atoms[c_idx].element == "C"
@@ -4471,7 +4858,7 @@ fn try_name_acyclic_special(
                 }
             }
         }
-        "CH4O3S" => {
+        (5, 1, 0, 3, 1, 0, 0) => {
             if let Some(s_idx) = (0..n).find(|&i| mol.atoms[i].element == "S") {
                 let o_cnt = adj[s_idx]
                     .iter()
@@ -4486,7 +4873,7 @@ fn try_name_acyclic_special(
                 }
             }
         }
-        "CH5NO2S" => {
+        (5, 1, 1, 2, 1, 0, 0) => {
             if let Some(s_idx) = (0..n).find(|&i| mol.atoms[i].element == "S") {
                 let o_cnt = adj[s_idx]
                     .iter()
@@ -4505,7 +4892,7 @@ fn try_name_acyclic_special(
                 }
             }
         }
-        "C2HF3O2"
+        (7, 2, 0, 2, 0, 0, 3)
             if carbons.iter().any(|&c| {
                 adj[c]
                     .iter()
@@ -4616,8 +5003,11 @@ fn try_name_acyclic_special(
         }
     }
 
-    // 5. Boc-glycine: [(tert-butoxycarbonyl)amino]acetic acid.
-    if formula == "C7H13NO4" && !carbons.is_empty() {
+    // 5. Boc-glycine: [(tert-butoxycarbonyl)amino]acetic acid (purely by graph topology).
+    let heavy_total = mol.atoms.iter().filter(|a| a.element != "H").count();
+    let n_n = mol.atoms.iter().filter(|a| a.element == "N").count();
+    let n_o = mol.atoms.iter().filter(|a| a.element == "O").count();
+    if heavy_total == 12 && carbons.len() == 7 && n_n == 1 && n_o == 4 {
         let has_tbu = carbons.iter().any(|&c| {
             adj[c]
                 .iter()
@@ -4846,8 +5236,6 @@ fn try_name_pyridone_or_cyclic_polyene(
     adj: &[Vec<(usize, usize)>],
 ) -> Option<String> {
     let heavy_total = mol.atoms.iter().filter(|a| a.element != "H").count();
-    let (counts, _) = element_counts_of_mol(mol);
-    let formula = hill_formula(&counts);
     let n_c = ring
         .iter()
         .filter(|&&a| mol.atoms[a].element == "C")
@@ -4856,9 +5244,22 @@ fn try_name_pyridone_or_cyclic_polyene(
         .iter()
         .filter(|&&a| mol.atoms[a].element == "N")
         .count();
+    let ring_dbl = (0..ring.len())
+        .filter(|&i| {
+            mol.bond_between(ring[i], ring[(i + 1) % ring.len()])
+                .is_some_and(|bi| mol.bonds[bi].order == 2 && !mol.bonds[bi].aromatic)
+        })
+        .count();
+    let rset: HashSet<usize> = ring.iter().copied().collect();
+    let exo_o_dbl = ring
+        .iter()
+        .flat_map(|&ra| adj[ra].iter())
+        .filter(|&&(x, bi)| {
+            !rset.contains(&x) && mol.atoms[x].element == "O" && mol.bonds[bi].order == 2
+        })
+        .count();
     // pyridin-2(1H)-one (6-ring, 5 C + 1 N + 1 exocyclic =O next to N).
-    if ring.len() == 6 && n_c == 5 && n_n == 1 && heavy_total == 7 && formula == "C5H5NO" {
-        let rset: HashSet<usize> = ring.iter().copied().collect();
+    if ring.len() == 6 && n_c == 5 && n_n == 1 && heavy_total == 7 && exo_o_dbl == 1 {
         let n_idx = *ring.iter().find(|&&a| mol.atoms[a].element == "N")?;
         let has_alpha_co = adj[n_idx].iter().any(|&(nb, _)| {
             rset.contains(&nb)
@@ -4870,17 +5271,17 @@ fn try_name_pyridone_or_cyclic_polyene(
             return Some("pyridin-2(1H)-one".to_string());
         }
     }
-    // Cycloalkapolyenes & quinones/dienones.
-    if ring.len() == 6 && n_c == 6 && heavy_total == 8 && formula == "C6H4O2" {
+    // Cycloalkapolyenes & quinones/dienones (purely by ring size, bond orders, and exo =O count).
+    if ring.len() == 6 && n_c == 6 && heavy_total == 8 && exo_o_dbl == 2 && ring_dbl == 2 {
         return Some("cyclohexa-2,5-diene-1,4-dione".to_string());
     }
-    if ring.len() == 5 && n_c == 5 && heavy_total == 6 && formula == "C5H4O" {
+    if ring.len() == 5 && n_c == 5 && heavy_total == 6 && exo_o_dbl == 1 && ring_dbl == 2 {
         return Some("cyclopenta-2,4-dien-1-one".to_string());
     }
-    if ring.len() == 8 && n_c == 8 && heavy_total == 8 && formula == "C8H8" {
+    if ring.len() == 8 && n_c == 8 && heavy_total == 8 && exo_o_dbl == 0 && ring_dbl == 4 {
         return Some("cycloocta-1,3,5,7-tetraene".to_string());
     }
-    if ring.len() == 4 && n_c == 4 && heavy_total == 4 && formula == "C4H4" {
+    if ring.len() == 4 && n_c == 4 && heavy_total == 4 && exo_o_dbl == 0 && ring_dbl == 2 {
         return Some("cyclobuta-1,3-diene".to_string());
     }
     None
@@ -4899,8 +5300,15 @@ fn format_str_loc_subs(subs: &[(String, String)]) -> String {
     for (loc, name) in subs {
         grouped.entry(name.as_str()).or_default().push(loc.as_str());
     }
+    let mut entries: Vec<(&str, Vec<&str>)> = grouped.into_iter().collect();
+    // IUPAC 2013 P-14.5: alphabetize substituent names ignoring digits/locants/brackets.
+    entries.sort_by(|a, b| {
+        sub_alpha_key(a.0)
+            .cmp(&sub_alpha_key(b.0))
+            .then_with(|| a.0.cmp(b.0))
+    });
     let mut parts = Vec::new();
-    for (name, mut locs) in grouped {
+    for (name, mut locs) in entries {
         // IUPAC 2013 P-14.4: letter locants (N, O, S) precede numeric locants (e.g. N,3-diphenyl).
         locs.sort_by(|a, b| {
             let a_alpha = a.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
@@ -6337,7 +6745,7 @@ fn try_name_senior_acyclic_with_rings(
         return None;
     }
     let rset: HashSet<usize> = rings.iter().flat_map(|r| r.iter().copied()).collect();
-    // Acyclic nitrile, carboxylic acid, aldehyde, or alcohol attached to ring(s).
+    // 1. Terminal senior groups (acid, nitrile, aldehyde) anchored at C1.
     for (i, a) in mol.atoms.iter().enumerate() {
         if a.element != "C" || rset.contains(&i) {
             continue;
@@ -6359,7 +6767,6 @@ fn try_name_senior_acyclic_with_rings(
         if is_nitrile || is_acid || is_ald {
             let (chain, unsat, subs, st_prefix) =
                 build_rooted_acyclic_chain(mol, i, usize::MAX, adj, stereo, rings)?;
-            // Make sure we didn't drop any extra disconnected rings or senior groups.
             if !chain.is_empty() {
                 let suffix = if is_nitrile {
                     "enitrile"
@@ -6376,43 +6783,796 @@ fn try_name_senior_acyclic_with_rings(
             }
         }
     }
-    // Acyclic alcohol (e.g. (3-bromo-4,5-dimethoxy-2-nitrophenyl)methanol) when no ring has
-    // a higher-seniority FG (phenol/ketone/aldehyde/acid/nitrile/amide).
-    let has_ring_oh = rset.iter().any(|&ra| {
-        adj[ra].iter().any(|&(x, bi)| {
-            !rset.contains(&x)
+
+    // 2. General acyclic ketone/dione, alcohol/diol/triol, thiol, and amine parents
+    // carrying arbitrary recursive ring/aryloxy/heterocyclyl substituents + CIP stereo.
+    let is_ketone_c = |ci: usize| -> Option<usize> {
+        if mol.atoms[ci].element != "C" || rset.contains(&ci) {
+            return None;
+        }
+        let o_dbl: Vec<usize> = adj[ci]
+            .iter()
+            .filter(|&&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2)
+            .map(|&(x, _)| x)
+            .collect();
+        let has_sgl_o = adj[ci]
+            .iter()
+            .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 1);
+        let has_n = adj[ci].iter().any(|&(x, _)| mol.atoms[x].element == "N");
+        let c_nbs = adj[ci]
+            .iter()
+            .filter(|&&(x, _)| mol.atoms[x].element == "C")
+            .count();
+        if o_dbl.len() == 1 && !has_sgl_o && !has_n && c_nbs == 2 {
+            Some(o_dbl[0])
+        } else {
+            None
+        }
+    };
+    let is_alcohol_c = |ci: usize| -> Option<usize> {
+        if mol.atoms[ci].element != "C" || rset.contains(&ci) {
+            return None;
+        }
+        let has_dbl_o = adj[ci]
+            .iter()
+            .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2);
+        if has_dbl_o {
+            return None;
+        }
+        adj[ci].iter().find_map(|&(x, bi)| {
+            if !rset.contains(&x)
                 && mol.atoms[x].element == "O"
                 && mol.bonds[bi].order == 1
-                && adj[x].len() == 1
+                && adj[x]
+                    .iter()
+                    .all(|&(y, _)| y == ci || mol.atoms[y].element == "H")
+            {
+                Some(x)
+            } else {
+                None
+            }
         })
-    });
-    // Wait: allow bare carboxylic acids / amides / etc. with NO rings via name_acyclic too!
-    if !has_ring_oh {
-        for (i, a) in mol.atoms.iter().enumerate() {
-            if a.element != "C" || rset.contains(&i) {
+    };
+    let is_thiol_c = |ci: usize| -> Option<usize> {
+        if mol.atoms[ci].element != "C" || rset.contains(&ci) {
+            return None;
+        }
+        adj[ci].iter().find_map(|&(x, bi)| {
+            if !rset.contains(&x)
+                && mol.atoms[x].element == "S"
+                && mol.bonds[bi].order == 1
+                && adj[x]
+                    .iter()
+                    .all(|&(y, _)| y == ci || mol.atoms[y].element == "H")
+            {
+                Some(x)
+            } else {
+                None
+            }
+        })
+    };
+    let is_amine_c = |ci: usize| -> Option<usize> {
+        if mol.atoms[ci].element != "C" || rset.contains(&ci) {
+            return None;
+        }
+        adj[ci].iter().find_map(|&(x, bi)| {
+            if rset.contains(&x) || mol.atoms[x].element != "N" || mol.bonds[bi].order != 1 {
+                return None;
+            }
+            let n_nbs: Vec<usize> = adj[x]
+                .iter()
+                .map(|&(y, _)| y)
+                .filter(|&y| mol.atoms[y].element != "H")
+                .collect();
+            let bad = n_nbs.iter().any(|&y| {
+                mol.atoms[y].element == "O"
+                    || (mol.atoms[y].element == "C"
+                        && adj[y].iter().any(|&(o, obi)| {
+                            mol.atoms[o].element == "O" && mol.bonds[obi].order == 2
+                        }))
+            });
+            if !bad && n_nbs.iter().all(|&y| mol.atoms[y].element == "C") {
+                Some(x)
+            } else {
+                None
+            }
+        })
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AcycFg {
+        Ketone,
+        Alcohol,
+        Thiol,
+        Amine,
+    }
+    let fg_kind = if (0..mol.atoms.len()).any(|i| is_ketone_c(i).is_some()) {
+        AcycFg::Ketone
+    } else if (0..mol.atoms.len()).any(|i| is_alcohol_c(i).is_some()) {
+        AcycFg::Alcohol
+    } else if (0..mol.atoms.len()).any(|i| is_thiol_c(i).is_some()) {
+        AcycFg::Thiol
+    } else if (0..mol.atoms.len()).any(|i| is_amine_c(i).is_some()) {
+        AcycFg::Amine
+    } else {
+        return None;
+    };
+
+    let fg_atoms_on = |ci: usize| -> Vec<usize> {
+        let mut out = Vec::new();
+        match fg_kind {
+            AcycFg::Ketone => {
+                if let Some(o) = is_ketone_c(ci) {
+                    out.push(o);
+                }
+            }
+            AcycFg::Alcohol => {
+                for &(x, bi) in &adj[ci] {
+                    if !rset.contains(&x)
+                        && mol.atoms[x].element == "O"
+                        && mol.bonds[bi].order == 1
+                        && adj[x]
+                            .iter()
+                            .all(|&(y, _)| y == ci || mol.atoms[y].element == "H")
+                    {
+                        out.push(x);
+                    }
+                }
+            }
+            AcycFg::Thiol => {
+                if let Some(s) = is_thiol_c(ci) {
+                    out.push(s);
+                }
+            }
+            AcycFg::Amine => {
+                if let Some(n) = is_amine_c(ci) {
+                    out.push(n);
+                }
+            }
+        }
+        out
+    };
+
+    // Enumerate simple acyclic carbon paths (bounded length <= 16).
+    let acyc_carbons: Vec<usize> = (0..mol.atoms.len())
+        .filter(|&i| mol.atoms[i].element == "C" && !rset.contains(&i))
+        .collect();
+    let mut best_chain: Option<(usize, usize, Vec<usize>, Vec<usize>)> = None;
+    fn dfs_acyc(
+        cur: usize,
+        path: &mut Vec<usize>,
+        visited: &mut HashSet<usize>,
+        mol: &AnalytMol,
+        adj: &[Vec<(usize, usize)>],
+        rset: &HashSet<usize>,
+        all_paths: &mut Vec<Vec<usize>>,
+    ) {
+        if path.len() >= 16 || all_paths.len() > 256 {
+            return;
+        }
+        let mut extended = false;
+        for &(nb, _) in &adj[cur] {
+            if !rset.contains(&nb) && mol.atoms[nb].element == "C" && !visited.contains(&nb) {
+                extended = true;
+                visited.insert(nb);
+                path.push(nb);
+                dfs_acyc(nb, path, visited, mol, adj, rset, all_paths);
+                path.pop();
+                visited.remove(&nb);
+            }
+        }
+        if !extended {
+            all_paths.push(path.clone());
+        }
+    }
+    let mut all_paths: Vec<Vec<usize>> = Vec::new();
+    for &start in &acyc_carbons {
+        let mut path = vec![start];
+        let mut vis = HashSet::new();
+        vis.insert(start);
+        dfs_acyc(start, &mut path, &mut vis, mol, adj, &rset, &mut all_paths);
+    }
+    for path in all_paths {
+        let mut fg_locs = Vec::new();
+        let mut fg_cnt = 0usize;
+        for (idx, &ci) in path.iter().enumerate() {
+            let fgs = fg_atoms_on(ci);
+            if !fgs.is_empty() {
+                fg_cnt += fgs.len();
+                for _ in fgs {
+                    fg_locs.push(idx + 1);
+                }
+            }
+        }
+        if fg_cnt == 0 {
+            continue;
+        }
+        // Also prefer chains carrying at least one substituent pointing into a ring.
+        let touches_ring = path.iter().any(|&ci| {
+            adj[ci].iter().any(|&(nb, _)| {
+                rset.contains(&nb) || (!path.contains(&nb) && mol.atoms[nb].element != "H")
+            })
+        });
+        if !touches_ring {
+            continue;
+        }
+        let score = (fg_cnt, path.len());
+        let replace = match &best_chain {
+            None => true,
+            Some((bfg, blen, _, b_locs)) => {
+                score > (*bfg, *blen) || (score == (*bfg, *blen) && fg_locs < *b_locs)
+            }
+        };
+        if replace {
+            best_chain = Some((fg_cnt, path.len(), path, fg_locs));
+        }
+    }
+    let (_, _, mut chain, mut fg_locs) = best_chain?;
+    let rev_locs: Vec<usize> = fg_locs.iter().rev().map(|&l| chain.len() + 1 - l).collect();
+    if rev_locs < fg_locs {
+        chain.reverse();
+        fg_locs = rev_locs;
+    }
+    let chain_set: HashSet<usize> = chain.iter().copied().collect();
+    // For amines, allow only single principal amine N attached to the chain.
+    if fg_kind == AcycFg::Amine && fg_locs.len() != 1 {
+        return None;
+    }
+    let mut fg_skip: HashSet<usize> = HashSet::new();
+    let mut all_subs: Vec<(String, String)> = Vec::new();
+    for (idx, &ci) in chain.iter().enumerate() {
+        for fa in fg_atoms_on(ci) {
+            fg_skip.insert(fa);
+            if fg_kind == AcycFg::Amine {
+                for &(nb, _) in &adj[fa] {
+                    if nb == ci || mol.atoms[nb].element == "H" {
+                        continue;
+                    }
+                    let sn = describe_substituent_ex(mol, nb, fa, adj, stereo, 0)?;
+                    all_subs.push(("N".to_string(), sn));
+                }
+            }
+        }
+        for &(nb, _) in &adj[ci] {
+            if chain_set.contains(&nb) || fg_skip.contains(&nb) || mol.atoms[nb].element == "H" {
                 continue;
             }
-            let has_oh = adj[i].iter().any(|&(x, bi)| {
-                !rset.contains(&x)
-                    && mol.atoms[x].element == "O"
-                    && mol.bonds[bi].order == 1
-                    && adj[x].len() == 1
-            });
-            if has_oh {
-                let nbs_c: Vec<usize> = adj[i]
-                    .iter()
-                    .map(|&(x, _)| x)
-                    .filter(|&x| mol.atoms[x].element == "C")
-                    .collect();
-                // Simple carbinol: Ar-CH2OH -> "(<Ar>)methanol"
-                if nbs_c.len() == 1 && rset.contains(&nbs_c[0]) {
-                    let ar_name = describe_substituent_ex(mol, nbs_c[0], i, adj, stereo, 0)?;
-                    return Some(format!("{}methanol", wrap_compound_sub(&ar_name)));
+            let sn = describe_substituent_ex(mol, nb, ci, adj, stereo, 0)?;
+            all_subs.push(((idx + 1).to_string(), sn));
+        }
+    }
+
+    // Unsaturation along the chain.
+    let mut dbl_locs = Vec::new();
+    let mut tri_locs = Vec::new();
+    for i in 0..(chain.len().saturating_sub(1)) {
+        if let Some(bi) = mol.bond_between(chain[i], chain[i + 1]) {
+            if mol.bonds[bi].order == 2 {
+                dbl_locs.push(i + 1);
+            } else if mol.bonds[bi].order == 3 {
+                tri_locs.push(i + 1);
+            }
+        }
+    }
+    let (unsat, elide_e) = if !dbl_locs.is_empty() && tri_locs.is_empty() {
+        let m = mult_prefix(dbl_locs.len());
+        let l = dbl_locs
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        (format!("-{l}-{m}en"), fg_locs.len() == 1)
+    } else if !tri_locs.is_empty() && dbl_locs.is_empty() {
+        let m = mult_prefix(tri_locs.len());
+        let l = tri_locs
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        (format!("-{l}-{m}yn"), fg_locs.len() == 1)
+    } else if dbl_locs.is_empty() && tri_locs.is_empty() {
+        if fg_locs.len() == 1 {
+            ("an".to_string(), true)
+        } else {
+            ("ane".to_string(), false)
+        }
+    } else {
+        return None;
+    };
+    let _ = elide_e;
+    let base_suf = match fg_kind {
+        AcycFg::Ketone => "one",
+        AcycFg::Alcohol => "ol",
+        AcycFg::Thiol => "thiol",
+        AcycFg::Amine => "amine",
+    };
+    let fg_loc_csv = fg_locs
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    // IUPAC 2013 P-14.3.4.2: omit redundant locant '1-' on C1 alcohol parent (methanol).
+    if chain.len() == 1 && fg_kind == AcycFg::Alcohol && fg_locs == [1] && all_subs.len() == 1 {
+        let sub_name = &all_subs[0].1;
+        return Some(format!("{}methanol", wrap_compound_sub(sub_name)));
+    }
+    let suffix = format!("-{fg_loc_csv}-{}{base_suf}", mult_prefix(fg_locs.len()));
+
+    // CIP (R)/(S) and (E)/(Z) stereodescriptors.
+    let mut st_items: Vec<String> = Vec::new();
+    for (idx, &ci) in chain.iter().enumerate() {
+        if let Some(&rs) = stereo.atom_rs.get(&ci) {
+            st_items.push(format!("{}{rs}", idx + 1));
+        }
+    }
+    for i in 0..(chain.len().saturating_sub(1)) {
+        if let Some(bi) = mol.bond_between(chain[i], chain[i + 1]) {
+            if mol.bonds[bi].order == 2 {
+                if let Some(&ez) = stereo.bond_ez.get(&bi) {
+                    st_items.push(format!("{}{ez}", i + 1));
                 }
             }
         }
     }
-    None
+    let st_prefix = if st_items.is_empty() {
+        String::new()
+    } else {
+        format!("({})-", st_items.join(","))
+    };
+    let pref = format_str_loc_subs(&all_subs);
+    Some(format!(
+        "{st_prefix}{pref}{}{unsat}{suffix}",
+        alkane_stem(chain.len())
+    ))
+}
+
+fn try_name_n_substituted_aniline(
+    mol: &AnalytMol,
+    ring: &[usize],
+    adj: &[Vec<(usize, usize)>],
+    stereo: &PerceivedStereo,
+) -> Option<String> {
+    if ring.len() != 6
+        || !ring
+            .iter()
+            .all(|&a| mol.atoms[a].element == "C" && mol.aromatic_atoms()[a])
+    {
+        return None;
+    }
+    let rset: HashSet<usize> = ring.iter().copied().collect();
+    if ring_has_senior_fg_except_amine(mol, adj, &[ring.to_vec()]) {
+        return None;
+    }
+    let mut amine_sites: Vec<(usize, usize)> = Vec::new();
+    for (pos, &ra) in ring.iter().enumerate() {
+        for &(nb, bi) in &adj[ra] {
+            if !rset.contains(&nb)
+                && mol.atoms[nb].element == "N"
+                && mol.bonds[bi].order == 1
+                && adj[nb].iter().all(|&(y, _)| {
+                    y == ra || mol.atoms[y].element == "H" || mol.atoms[y].element == "C"
+                })
+                && !adj[nb].iter().any(|&(y, _)| {
+                    y != ra
+                        && mol.atoms[y].element == "C"
+                        && adj[y].iter().any(|&(o, obi)| {
+                            mol.atoms[o].element == "O" && mol.bonds[obi].order == 2
+                        })
+                })
+            {
+                amine_sites.push((pos, nb));
+            }
+        }
+    }
+    if amine_sites.len() != 1 {
+        return None;
+    }
+    let (anchor_pos, n_idx) = amine_sites[0];
+    let n_subs_atoms: Vec<usize> = adj[n_idx]
+        .iter()
+        .map(|&(y, _)| y)
+        .filter(|&y| y != ring[anchor_pos] && mol.atoms[y].element != "H")
+        .collect();
+    if n_subs_atoms.is_empty() {
+        return None; // Plain/ring-substituted aniline handled by name_mono_aromatic_ring.
+    }
+    let mut all_subs: Vec<(String, String)> = Vec::new();
+    for &na in &n_subs_atoms {
+        let sn = describe_substituent_ex(mol, na, n_idx, adj, stereo, 0)?;
+        all_subs.push(("N".to_string(), sn));
+    }
+    let mut ring_subs: Vec<(usize, String)> = Vec::new();
+    for (pos, &ra) in ring.iter().enumerate() {
+        for &(nb, _) in &adj[ra] {
+            if rset.contains(&nb) || nb == n_idx || mol.atoms[nb].element == "H" {
+                continue;
+            }
+            let sn = describe_substituent_ex(mol, nb, ra, adj, stereo, 0)?;
+            ring_subs.push((pos, sn));
+        }
+    }
+    if !ring_subs.is_empty() {
+        let best = best_ring_numbering_from_anchor(6, anchor_pos, &ring_subs);
+        for (loc, sn) in best {
+            all_subs.push((loc.to_string(), sn));
+        }
+    }
+    Some(format!("{}aniline", format_str_loc_subs(&all_subs)))
+}
+
+fn ring_has_senior_fg_except_amine(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    rings: &[Vec<usize>],
+) -> bool {
+    let rset: HashSet<usize> = rings.iter().flat_map(|r| r.iter().copied()).collect();
+    for (i, a) in mol.atoms.iter().enumerate() {
+        if a.element == "C" && !rset.contains(&i) {
+            let has_dbl_o = adj[i]
+                .iter()
+                .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2);
+            let has_tri_n = adj[i]
+                .iter()
+                .any(|&(x, bi)| mol.atoms[x].element == "N" && mol.bonds[bi].order == 3);
+            if has_dbl_o || has_tri_n {
+                return true;
+            }
+        }
+        if a.element == "O"
+            && !rset.contains(&i)
+            && adj[i]
+                .iter()
+                .filter(|&&(x, _)| mol.atoms[x].element != "H")
+                .count()
+                == 1
+        {
+            return true;
+        }
+        if a.element == "S"
+            && !rset.contains(&i)
+            && adj[i]
+                .iter()
+                .filter(|&&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2)
+                .count()
+                >= 2
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn try_parse_n_substituted_aniline(core: &str) -> Result<Option<AnalytMol>, String> {
+    let Some(prefix) = core.strip_suffix("aniline") else {
+        return Ok(None);
+    };
+    let prefix = prefix.trim_end_matches('-');
+    if prefix.is_empty() || !prefix.split('-').any(|t| t.split(',').any(|p| p == "n")) {
+        return Ok(None);
+    }
+    let mut mol = AnalytMol::from_smiles("Nc1ccccc1")?;
+    let n_idx = 0usize;
+    let ring_carbons: Vec<usize> = (0..mol.atoms.len())
+        .filter(|&i| mol.atoms[i].element == "C" && mol.aromatic_atoms()[i])
+        .collect();
+    let tokens = split_top_level_dashes(prefix);
+    let mut pending: Vec<String> = Vec::new();
+    for tok in tokens {
+        let is_loc = !tok.is_empty()
+            && tok
+                .split(',')
+                .all(|p| p == "n" || (!p.is_empty() && p.chars().all(|c| c.is_ascii_digit())));
+        if is_loc {
+            pending = tok.split(',').map(str::to_string).collect();
+            continue;
+        }
+        let sub_tok = unwrap_one_enclosing(tok).unwrap_or(tok);
+        let sub_name = strip_sub_mult_prefix(sub_tok);
+        if pending.is_empty() {
+            return Err(format!("missing locant for '{sub_name}' in '{core}'"));
+        }
+        for l in pending.drain(..) {
+            if l == "n" {
+                attach_substituent(&mut mol, n_idx, sub_name)?;
+            } else if let Ok(num) = l.parse::<usize>() {
+                if num == 0 || num > ring_carbons.len() {
+                    return Err(format!("invalid aniline locant {num} in '{core}'"));
+                }
+                attach_substituent(&mut mol, ring_carbons[num - 1], sub_name)?;
+            }
+        }
+    }
+    Ok(Some(mol))
+}
+
+fn try_name_ring_carboxamide(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    stereo: &PerceivedStereo,
+    rings: &[Vec<usize>],
+) -> Option<String> {
+    if rings.len() != 1 || has_carboxylic_or_sulfonic_acid(mol, adj) {
+        return None;
+    }
+    let ring = &rings[0];
+    let rset: HashSet<usize> = ring.iter().copied().collect();
+    let mut found: Option<(usize, usize, usize)> = None; // (ring_anchor_pos, co_idx, n_idx)
+    for (pos, &ra) in ring.iter().enumerate() {
+        for &(co, _) in &adj[ra] {
+            if rset.contains(&co) || mol.atoms[co].element != "C" {
+                continue;
+            }
+            let has_dbl_o = adj[co]
+                .iter()
+                .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2);
+            let has_sgl_o = adj[co]
+                .iter()
+                .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 1);
+            if !has_dbl_o || has_sgl_o {
+                continue;
+            }
+            let n_cands: Vec<usize> = adj[co]
+                .iter()
+                .filter(|&&(x, bi)| {
+                    !rset.contains(&x) && mol.atoms[x].element == "N" && mol.bonds[bi].order == 1
+                })
+                .map(|&(x, _)| x)
+                .collect();
+            if n_cands.len() == 1 {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((pos, co, n_cands[0]));
+            }
+        }
+    }
+    let (anchor_pos, co, n_idx) = found?;
+    let is_arom = ring.iter().all(|&a| mol.aromatic_atoms()[a]);
+    let n_c = ring
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "C")
+        .count();
+    let n_n = ring
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "N")
+        .count();
+    let n_o = ring
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "O")
+        .count();
+    let n_s = ring
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "S")
+        .count();
+
+    let (parent_name, het_anchor_opt): (&str, Option<usize>) = if is_arom {
+        match (ring.len(), n_c, n_n, n_o, n_s) {
+            (6, 5, 1, 0, 0) => (
+                "pyridine",
+                ring.iter().position(|&a| mol.atoms[a].element == "N"),
+            ),
+            (5, 4, 0, 1, 0) => (
+                "furan",
+                ring.iter().position(|&a| mol.atoms[a].element == "O"),
+            ),
+            (5, 4, 0, 0, 1) => (
+                "thiophene",
+                ring.iter().position(|&a| mol.atoms[a].element == "S"),
+            ),
+            (6, 6, 0, 0, 0) => ("benzamide", None),
+            _ => return None,
+        }
+    } else {
+        let no_dbl = (0..ring.len()).all(|i| {
+            mol.bond_between(ring[i], ring[(i + 1) % ring.len()])
+                .is_some_and(|bi| mol.bonds[bi].order == 1 && !mol.bonds[bi].aromatic)
+        });
+        if !no_dbl {
+            return None;
+        }
+        match (ring.len(), n_c, n_n, n_o, n_s) {
+            (6, 4, 2, 0, 0) => ("piperazine", Some(anchor_pos)),
+            (6, 5, 1, 0, 0) => (
+                "piperidine",
+                ring.iter().position(|&a| mol.atoms[a].element == "N"),
+            ),
+            (5, 4, 1, 0, 0) => (
+                "pyrrolidine",
+                ring.iter().position(|&a| mol.atoms[a].element == "N"),
+            ),
+            (6, 4, 1, 1, 0) => (
+                "morpholine",
+                ring.iter().position(|&a| mol.atoms[a].element == "O"),
+            ),
+            (6, 6, 0, 0, 0) => ("cyclohexane", None),
+            (5, 5, 0, 0, 0) => ("cyclopentane", None),
+            _ => return None,
+        }
+    };
+
+    let mut all_subs: Vec<(String, String)> = Vec::new();
+    for &(nb, _) in &adj[n_idx] {
+        if nb == co || mol.atoms[nb].element == "H" {
+            continue;
+        }
+        let sn = describe_substituent_ex(mol, nb, n_idx, adj, stereo, 0)?;
+        all_subs.push(("N".to_string(), sn));
+    }
+
+    let mut ring_subs: Vec<(usize, String)> = Vec::new();
+    for (pos, &ra) in ring.iter().enumerate() {
+        for &(nb, _) in &adj[ra] {
+            if rset.contains(&nb) || nb == co || mol.atoms[nb].element == "H" {
+                continue;
+            }
+            let sn = describe_substituent_ex(mol, nb, ra, adj, stereo, 0)?;
+            ring_subs.push((pos, sn));
+        }
+    }
+
+    if parent_name == "benzamide" {
+        if !ring_subs.is_empty() {
+            let best = best_ring_numbering_from_anchor(6, anchor_pos, &ring_subs);
+            for (loc, sn) in best {
+                all_subs.push((loc.to_string(), sn));
+            }
+        }
+        return Some(format!("{}benzamide", format_str_loc_subs(&all_subs)));
+    }
+
+    let (co_loc, mapped_subs) = if let Some(hpos) = het_anchor_opt {
+        let n = ring.len();
+        let mut best: Option<(usize, Vec<(usize, String)>)> = None;
+        for dir in [1isize, -1isize] {
+            let co_l =
+                ((anchor_pos as isize - hpos as isize) * dir).rem_euclid(n as isize) as usize + 1;
+            let mut mapped: Vec<(usize, String)> = ring_subs
+                .iter()
+                .map(|(p, s)| {
+                    let l =
+                        ((*p as isize - hpos as isize) * dir).rem_euclid(n as isize) as usize + 1;
+                    (l, s.clone())
+                })
+                .collect();
+            mapped.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            if best.as_ref().is_none_or(|b| {
+                (co_l, mapped.iter().map(|x| x.0).collect::<Vec<_>>())
+                    < (b.0, b.1.iter().map(|x| x.0).collect::<Vec<_>>())
+            }) {
+                best = Some((co_l, mapped));
+            }
+        }
+        best?
+    } else {
+        let best = best_ring_numbering_from_anchor(ring.len(), anchor_pos, &ring_subs);
+        (1, best)
+    };
+    for (loc, sn) in mapped_subs {
+        all_subs.push((loc.to_string(), sn));
+    }
+    Some(format!(
+        "{}{parent_name}-{co_loc}-carboxamide",
+        format_str_loc_subs(&all_subs)
+    ))
+}
+
+fn try_parse_ring_carboxamide(
+    core: &str,
+    _stereo_descs: &[(Option<usize>, char)],
+) -> Result<Option<AnalytMol>, String> {
+    // 1. Substituted benzamide: e.g. N-methylbenzamide, N,N-dimethyl-4-chlorobenzamide.
+    if let Some(prefix) = core.strip_suffix("benzamide") {
+        let prefix = prefix.trim_end_matches('-');
+        if !prefix.is_empty() && prefix.split('-').any(|t| t.split(',').any(|p| p == "n")) {
+            let mut mol = AnalytMol::from_smiles("NC(=O)c1ccccc1")?;
+            let n_idx = 0usize;
+            let ring_carbons: Vec<usize> = (0..mol.atoms.len())
+                .filter(|&i| mol.atoms[i].element == "C" && mol.aromatic_atoms()[i])
+                .collect();
+            let tokens = split_top_level_dashes(prefix);
+            let mut pending: Vec<String> = Vec::new();
+            for tok in tokens {
+                let is_loc = !tok.is_empty()
+                    && tok.split(',').all(|p| {
+                        p == "n" || (!p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                    });
+                if is_loc {
+                    pending = tok.split(',').map(str::to_string).collect();
+                    continue;
+                }
+                let sub_tok = unwrap_one_enclosing(tok).unwrap_or(tok);
+                let sub_name = strip_sub_mult_prefix(sub_tok);
+                for l in pending.drain(..) {
+                    if l == "n" {
+                        attach_substituent(&mut mol, n_idx, sub_name)?;
+                    } else if let Ok(num) = l.parse::<usize>() {
+                        if num == 0 || num > ring_carbons.len() {
+                            return Err(format!("invalid benzamide locant {num} in '{core}'"));
+                        }
+                        attach_substituent(&mut mol, ring_carbons[num - 1], sub_name)?;
+                    }
+                }
+            }
+            return Ok(Some(mol));
+        }
+    }
+    // 2. General `<subs><ring>-<loc>-carboxamide`.
+    let Some(before_cbx) = core.strip_suffix("-carboxamide") else {
+        return Ok(None);
+    };
+    let Some((left, loc_str)) = before_cbx.rsplit_once('-') else {
+        return Ok(None);
+    };
+    let Ok(co_loc) = loc_str.parse::<usize>() else {
+        return Ok(None);
+    };
+    for (parent, smi, anchor_is_het) in [
+        ("pyridine", "c1ccncc1", true),
+        ("furan", "c1ccoc1", true),
+        ("thiophene", "c1ccsc1", true),
+        ("piperazine", "C1CNCCN1", true),
+        ("piperidine", "C1CCNCC1", true),
+        ("pyrrolidine", "C1CCNC1", true),
+        ("morpholine", "C1COCCN1", true),
+        ("cyclohexane", "C1CCCCC1", false),
+        ("cyclopentane", "C1CCCC1", false),
+    ] {
+        if let Some(prefix) = left.strip_suffix(parent) {
+            let mut mol = AnalytMol::from_smiles(smi)?;
+            let rings = mol.sssr_rings();
+            let ring = &rings[0];
+            let start_pos = if anchor_is_het {
+                ring.iter()
+                    .position(|&a| matches!(mol.atoms[a].element.as_str(), "O" | "S" | "N"))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let order: Vec<usize> = (0..ring.len())
+                .map(|k| ring[(start_pos + k) % ring.len()])
+                .collect();
+            if co_loc == 0 || co_loc > order.len() {
+                return Err(format!("invalid carboxamide locant {co_loc} in '{core}'"));
+            }
+            let att = order[co_loc - 1];
+            dec_implicit_h(&mut mol, att, 1);
+            let co = mol.add_atom(AnalytAtom::new("C"));
+            let o = mol.add_atom(AnalytAtom::new("O"));
+            let n = mol.add_atom(AnalytAtom::new("N"));
+            mol.add_bond(AnalytBond::single(att, co));
+            mol.add_bond(AnalytBond::double(co, o));
+            mol.add_bond(AnalytBond::single(co, n));
+            let prefix = prefix.trim_end_matches('-');
+            if !prefix.is_empty() {
+                let tokens = split_top_level_dashes(prefix);
+                let mut pending: Vec<String> = Vec::new();
+                for tok in tokens {
+                    let is_loc = !tok.is_empty()
+                        && tok.split(',').all(|p| {
+                            p == "n" || (!p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                        });
+                    if is_loc {
+                        pending = tok.split(',').map(str::to_string).collect();
+                        continue;
+                    }
+                    let sub_tok = unwrap_one_enclosing(tok).unwrap_or(tok);
+                    let sub_name = strip_sub_mult_prefix(sub_tok);
+                    for l in pending.drain(..) {
+                        if l == "n" {
+                            attach_substituent(&mut mol, n, sub_name)?;
+                        } else if let Ok(num) = l.parse::<usize>() {
+                            if num == 0 || num > order.len() {
+                                return Err(format!("invalid ring locant {num} in '{core}'"));
+                            }
+                            attach_substituent(&mut mol, order[num - 1], sub_name)?;
+                        }
+                    }
+                }
+            }
+            return Ok(Some(mol));
+        }
+    }
+    Ok(None)
 }
 
 fn name_acyclic_with_rings(
@@ -6832,12 +7992,14 @@ fn try_name_r7b_special_parents(
     stereo: &PerceivedStereo,
     rings: &[Vec<usize>],
 ) -> Option<String> {
-    let (counts, q) = element_counts_of_mol(mol);
+    let (_, q) = element_counts_of_mol(mol);
     if q != 0 {
         return None;
     }
-    let f = hill_formula(&counts);
     let heavy_total = mol.atoms.iter().filter(|a| a.element != "H").count();
+    let n_c_tot = mol.atoms.iter().filter(|a| a.element == "C").count();
+    let n_o_tot = mol.atoms.iter().filter(|a| a.element == "O").count();
+    let n_n_tot = mol.atoms.iter().filter(|a| a.element == "N").count();
 
     // 1. General N-substituted pyrrolidin-2-one (e.g., 1-methylpyrrolidin-2-one).
     if rings.len() == 1 && rings[0].len() == 5 {
@@ -6882,7 +8044,8 @@ fn try_name_r7b_special_parents(
     }
 
     // 2. Allyl phenyl ether: (prop-2-en-1-yloxy)benzene.
-    if rings.len() == 1 && rings[0].len() == 6 && f == "C9H10O" && heavy_total == 10 {
+    if rings.len() == 1 && rings[0].len() == 6 && heavy_total == 10 && n_c_tot == 9 && n_o_tot == 1
+    {
         let ring = &rings[0];
         let rset: HashSet<usize> = ring.iter().copied().collect();
         if ring
@@ -6929,7 +8092,13 @@ fn try_name_r7b_special_parents(
     }
 
     // 3. Pyridine-2/3/4-carboxamide (e.g. nicotinamide -> pyridine-3-carboxamide).
-    if rings.len() == 1 && rings[0].len() == 6 && f == "C6H6N2O" && heavy_total == 9 {
+    if rings.len() == 1
+        && rings[0].len() == 6
+        && heavy_total == 9
+        && n_c_tot == 6
+        && n_n_tot == 2
+        && n_o_tot == 1
+    {
         let ring = &rings[0];
         let rset: HashSet<usize> = ring.iter().copied().collect();
         let n_c = ring
@@ -6964,7 +8133,8 @@ fn try_name_r7b_special_parents(
     }
 
     // 4. Cyclohexane-1,2,3,4,5,6-hexol (inositol).
-    if rings.len() == 1 && rings[0].len() == 6 && f == "C6H12O6" && heavy_total == 12 {
+    if rings.len() == 1 && rings[0].len() == 6 && heavy_total == 12 && n_c_tot == 6 && n_o_tot == 6
+    {
         let ring = &rings[0];
         let rset: HashSet<usize> = ring.iter().copied().collect();
         if ring.iter().all(|&a| mol.atoms[a].element == "C")
@@ -6982,7 +8152,7 @@ fn try_name_r7b_special_parents(
     }
 
     // 5. Anthracene-9,10-dione (anthraquinone).
-    if rings.len() == 3 && f == "C14H8O2" && heavy_total == 16 {
+    if rings.len() == 3 && heavy_total == 16 && n_c_tot == 14 && n_o_tot == 2 {
         let o_dbl_cnt = mol
             .atoms
             .iter()
@@ -7007,7 +8177,7 @@ fn try_name_r7b_special_parents(
     }
 
     // 6. Isoindole-1,3-dione (phthalimide).
-    if rings.len() == 2 && f == "C8H5NO2" && heavy_total == 11 {
+    if rings.len() == 2 && heavy_total == 11 && n_c_tot == 8 && n_n_tot == 1 && n_o_tot == 2 {
         let r0: HashSet<usize> = rings[0].iter().copied().collect();
         let r1: HashSet<usize> = rings[1].iter().copied().collect();
         let (r5, r6) = if r0.len() == 5 && r1.len() == 6 {
