@@ -410,11 +410,61 @@ jobs:
               gh release upload "$TAG_NAME" "${ASSETS[@]}"
             fi
           elif grep -qi "release not found" <<<"${RELEASE_VIEW_OUT}"; then
+            TAG_NAME="$TAG_NAME" python3 - <<'PY'
+          import os, pathlib, re, subprocess
+
+          tag = os.environ["TAG_NAME"]
+          ver = tag.lstrip("v")
+          changelog_path = pathlib.Path("CHANGELOG.md")
+          section = ""
+          if changelog_path.is_file():
+              cl = changelog_path.read_text(encoding="utf-8")
+              pat = rf"(?m)^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=\n---\n|\n## \[|\Z)"
+              m = re.search(pat, cl, re.S)
+              if m:
+                  section = m.group(1).strip()
+
+          footer_lines = [
+              "---",
+              "",
+              "### Packages & Installation",
+              "",
+              "- **Includes:** macOS Apple Silicon (`arm64`) & Intel (`x86_64`) `.dmg`/`.tar.gz`, Windows `x86_64` `.zip`, Linux `x86_64` `.tar.gz`/`.deb`/`.rpm` (RHEL 9 / AlmaLinux 9 / Rocky 9 / Debian 12 / Ubuntu 22.04+, minimum `glibc >= 2.34`), and static 32-bit Linux `i686` CLI (`musl`) `.tar.gz`/`.deb`/`.rpm`.",
+              "- **Homebrew (macOS & Linux `x86_64`):** `brew tap debsahu/tap && brew install ferric` (CLI) or `brew install --cask ferric` (`FERRIC.app` GUI + CLI).",
+              "- **Signed RPM Repository (RHEL 9 / AlmaLinux 9 / Rocky 9 / Fedora):** `debsahu.github.io/ferric-rpm` (`gpgcheck=1`, `repo_gpgcheck=1`).",
+              "- **Checksums:** Verify downloaded archives against `SHA256SUMS.txt` attached to this release.",
+              "- **Note on macOS Gatekeeper:** `FERRIC.app` is ad-hoc signed; if blocked on first launch, run `xattr -dr com.apple.quarantine /Applications/FERRIC.app` (or click **Open Anyway** in **System Settings -> Privacy & Security**).",
+          ]
+          try:
+              tags = [
+                  t.strip()
+                  for t in subprocess.check_output(
+                      ["git", "tag", "--list", "v*", "--sort=-v:refname"], text=True
+                  ).splitlines()
+                  if t.strip()
+              ]
+              if tag in tags:
+                  idx = tags.index(tag)
+                  if idx + 1 < len(tags):
+                      prev_tag = tags[idx + 1]
+                      repo = os.environ.get("GITHUB_REPOSITORY", "debsahu/ferric")
+                      footer_lines.extend(
+                          [
+                              "",
+                              f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{tag}",
+                          ]
+                      )
+          except Exception:
+              pass
+
+          body = (section + "\n\n" if section else "") + "\n".join(footer_lines) + "\n"
+          pathlib.Path("dist/RELEASE_NOTES.md").write_text(body, encoding="utf-8")
+          print(f"Prepared dist/RELEASE_NOTES.md ({len(body)} bytes, changelog_found={bool(section)})")
+          PY
             gh release create "$TAG_NAME" "${ASSETS[@]}" \
               --verify-tag \
               --title "FERRIC ${TAG_NAME}" \
-              --notes "Includes macOS Apple Silicon (arm64) & Intel (x86_64) .dmg/.tar.gz, Windows x86_64 .zip, Linux x86_64 .tar.gz/.deb/.rpm (RHEL 9 / AlmaLinux 9 / Rocky 9 / Debian 12 / Ubuntu 22.04+, minimum \`glibc >= 2.34\`), and static 32-bit Linux i686 CLI (\`musl\`) .tar.gz/.deb/.rpm." \
-              --generate-notes
+              --notes-file dist/RELEASE_NOTES.md
           else
             echo "ERROR: Failed to inspect GitHub Release ${TAG_NAME} via gh release view:" >&2
             echo "${RELEASE_VIEW_OUT}" >&2
