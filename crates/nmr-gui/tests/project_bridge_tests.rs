@@ -1680,3 +1680,49 @@ fn h2_r9_legacy_snapshot_without_ownership_fields_preserves_qm_fits() {
         "legacy snapshot must not spuriously drop QM fits on first sync"
     );
 }
+
+#[test]
+fn test_restored_small_molecule_in_process_1d_flag_tracks_saved_view_mode() {
+    let proj =
+        hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate").expect("hydrate ethyl");
+    let mut session = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut octet = OctetDrawPanel::new();
+    apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
+        .expect("apply ethyl starter");
+
+    stack.small_mol_3zone_mode = false;
+    let proj_proc = capture_project_from_workbench(
+        &session,
+        &stack,
+        &octet,
+        &WorkbenchCaptureOptions::default(),
+    )
+    .expect("capture process 1d project");
+    let mut s_out = WorkbenchSessionState::default();
+    let mut st_out = Stack1dState::default();
+    let mut oc_out = OctetDrawPanel::new();
+    let sum_proc = apply_project_to_workbench(&proj_proc, &mut s_out, &mut st_out, &mut oc_out)
+        .expect("apply process 1d project");
+    assert!(sum_proc.restored_small_molecule);
+    assert!(
+        sum_proc.restored_small_molecule_in_process_1d,
+        "saving in Process 1D (!small_mol_3zone_mode) with traces must restore Process 1D mode"
+    );
+
+    stack.small_mol_3zone_mode = true;
+    let proj_wb = capture_project_from_workbench(
+        &session,
+        &stack,
+        &octet,
+        &WorkbenchCaptureOptions::default(),
+    )
+    .expect("capture workbench project");
+    let sum_wb = apply_project_to_workbench(&proj_wb, &mut s_out, &mut st_out, &mut oc_out)
+        .expect("apply workbench project");
+    assert!(sum_wb.restored_small_molecule);
+    assert!(
+        !sum_wb.restored_small_molecule_in_process_1d,
+        "saving in 3-zone Workbench must keep Workbench restore mode"
+    );
+}

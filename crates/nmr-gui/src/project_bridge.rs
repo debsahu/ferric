@@ -107,6 +107,9 @@ pub struct ProjectLoadSummary {
     /// loaded document as a fresh untitled copy rather than overwriting the source template.
     pub opened_as_untitled_copy: bool,
     pub restored_small_molecule: bool,
+    /// `true` when the saved small-molecule snapshot was last viewed in Process 1D (`!small_mol_3zone_mode`)
+    /// with at least one 1D trace, so reopening preserves Process mode without triggering Workbench sync.
+    pub restored_small_molecule_in_process_1d: bool,
     pub restored_traces: usize,
     pub restored_peaks: usize,
     pub restored_rois: usize,
@@ -1561,6 +1564,7 @@ pub fn apply_project_to_workbench(
             ProjectKind::Template | ProjectKind::StartingPoint
         ),
         restored_small_molecule: false,
+        restored_small_molecule_in_process_1d: false,
         restored_traces: 0,
         restored_peaks: 0,
         restored_rois: 0,
@@ -1965,6 +1969,8 @@ pub fn apply_project_to_workbench(
     attach_predicted_13c_from_recipe(project, &mut next_stack, octet, &mut summary);
 
     summary.restored_small_molecule = true;
+    summary.restored_small_molecule_in_process_1d =
+        !snap.overlays.small_mol_3zone_mode && !next_stack.traces.is_empty();
     summary.restored_traces = next_stack.traces.len();
     summary.restored_peaks = next_stack.picked_peaks.len();
     summary.restored_rois = next_stack.roi_regions.len();

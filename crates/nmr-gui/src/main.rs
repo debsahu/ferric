@@ -4264,6 +4264,7 @@ impl NmrWorkbenchApp {
                 if !self.stack1d_panel.traces.is_empty() && self.workbook.pages_2d.is_empty() {
                     self.show_stack1d_panel = true;
                 }
+                self.stack1d_panel.small_mol_3zone_mode = false;
             }
             WorkbenchMode::Assign => {
                 self.workspace_mode = WorkspaceMode::ProteinNmr;
@@ -9178,8 +9179,8 @@ impl NmrWorkbenchApp {
             || lower_label.ends_with(".jcamp")
             || trimmed.starts_with("##TITLE=")
         {
-            match nmr_core::nmr1d::load_jcamp_spectra_1d(trimmed, source_label, None) {
-                Ok(raw_spectra) if !raw_spectra.is_empty() => {
+            match nmr_core::nmr1d::load_jcamp_spectra_1d_with_warnings(trimmed, source_label, None) {
+                Ok((raw_spectra, warnings)) if !raw_spectra.is_empty() => {
                     let mut spectra = Vec::with_capacity(raw_spectra.len());
                     for spec in raw_spectra {
                         match nmr_core::nmr1d::prepare_loaded_1d_for_studio(
@@ -9197,8 +9198,17 @@ impl NmrWorkbenchApp {
                     self.prepare_workbook_for_user_append();
                     self.stack1d_panel.load_user_spectra(spectra);
                     self.activate_1d_studio_mode();
+                    let skipped_note = if warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " (skipped {} non-continuous/short block(s): {})",
+                            warnings.len(),
+                            warnings.join("; ")
+                        )
+                    };
                     self.status_msg = format!(
-                        "Loaded {added} 1D JCAMP-DX trace(s) from {source_label} into 1D Studio"
+                        "Loaded {added} 1D JCAMP-DX trace(s) from {source_label} into 1D Studio{skipped_note}"
                     );
                     return;
                 }
@@ -11660,6 +11670,7 @@ impl NmrWorkbenchApp {
         self.workspace_mode = WorkspaceMode::ProteinNmr;
         self.workbench_mode = WorkbenchMode::Process;
         self.show_stack1d_panel = true;
+        self.stack1d_panel.small_mol_3zone_mode = false;
         self.show_relax_panel = false;
         self.show_dynamics_panel = false;
         self.show_mol3d_viewport = false;
@@ -11886,7 +11897,13 @@ impl NmrWorkbenchApp {
                 (true, self.paper_white_canvas),
             );
         });
+        let prev_trace_idx = self.stack1d_panel.ref_trace_idx;
         render_stack1d_panel(ui, &mut self.stack1d_panel);
+        if self.stack1d_panel.ref_trace_idx != prev_trace_idx {
+            if let Some(tr) = self.stack1d_panel.traces.get(self.stack1d_panel.ref_trace_idx) {
+                self.status_msg = format!("Viewing {}", tr.label);
+            }
+        }
         if self.stack1d_panel.pending_water_suppress_1d {
             self.stack1d_panel.pending_water_suppress_1d = false;
             self.suppress_water_active_1d();
@@ -21917,17 +21934,29 @@ impl NmrWorkbenchApp {
         } else if summary.restored_small_molecule {
             self.clear_stale_protein_and_2d_state();
             self.dosy_panel = DosyPanelState::new_empty();
-            self.workbench_mode = WorkbenchMode::SmallMolecule;
-            self.small_molecule_view = SmallMoleculeView::Workbench;
-            self.workspace_mode = WorkspaceMode::OctetChem;
-            self.show_stack1d_panel = false;
-            self.show_relax_panel = false;
-            self.show_dynamics_panel = false;
-            self.show_mol3d_viewport = false;
-            self.show_strips_dock = false;
-            self.octet_app.show_unified_workbench = true;
-            self.octet_app.show_right_drawer = false;
-            self.stack1d_panel.small_mol_3zone_mode = true;
+            if summary.restored_small_molecule_in_process_1d {
+                self.activate_1d_studio_mode();
+                self.stack1d_panel.small_mol_3zone_mode = false;
+                if let Some(tr) = self
+                    .stack1d_panel
+                    .traces
+                    .get(self.stack1d_panel.safe_ref_trace_idx())
+                {
+                    self.status_msg = format!("Viewing {}", tr.label);
+                }
+            } else {
+                self.workbench_mode = WorkbenchMode::SmallMolecule;
+                self.small_molecule_view = SmallMoleculeView::Workbench;
+                self.workspace_mode = WorkspaceMode::OctetChem;
+                self.show_stack1d_panel = false;
+                self.show_relax_panel = false;
+                self.show_dynamics_panel = false;
+                self.show_mol3d_viewport = false;
+                self.show_strips_dock = false;
+                self.octet_app.show_unified_workbench = true;
+                self.octet_app.show_right_drawer = false;
+                self.stack1d_panel.small_mol_3zone_mode = true;
+            }
         } else {
             self.sequence = self.session.state.sequence.clone();
             self.seq_ids = self.session.state.seq_ids.clone();
@@ -23657,7 +23686,13 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
                 self.undo_journal.undo_len() > 0 || self.octet_app.undo_len() > 0;
             self.stack1d_panel.host_can_redo =
                 self.undo_journal.redo_len() > 0 || self.octet_app.redo_len() > 0;
+            let prev_trace_idx = self.stack1d_panel.ref_trace_idx;
             render_small_molecule_3zone_workbench(ui, &mut self.stack1d_panel, &mut self.octet_app);
+            if self.stack1d_panel.ref_trace_idx != prev_trace_idx {
+                if let Some(tr) = self.stack1d_panel.traces.get(self.stack1d_panel.ref_trace_idx) {
+                    self.status_msg = format!("Viewing {}", tr.label);
+                }
+            }
             self.drain_1d_undo_into_journal();
             if std::mem::take(&mut self.stack1d_panel.pending_edit_undo) {
                 self.undo_unified();

@@ -12865,6 +12865,31 @@ fn resolve_paper_white(state: &Stack1dState, ctx: &egui::Context) -> bool {
     state.paper_white_override.unwrap_or(wb_paper_white)
 }
 
+/// Format the amber ownership banner message shown when the active trace does not own `fitted_signals`.
+pub fn foreign_signal_owner_banner_text(state: &Stack1dState) -> String {
+    let owner_lbl = state
+        .signal_owner_trace_label()
+        .unwrap_or("another 1H trace");
+    if state.active_trace_is_non_1h() {
+        let nuc = state
+            .traces
+            .get(state.safe_ref_trace_idx())
+            .map(crate::workbook::trace_1d_nucleus)
+            .unwrap_or("non-1H");
+        format!(
+            "Showing {nuc} spectrum — 1H signals belong to '{owner_lbl}'; switch to 1H to view or refine signals."
+        )
+    } else if state.small_mol_3zone_mode {
+        format!(
+            "Signals belong to '{owner_lbl}' — switch to that page or click 2. Predict to sync this spectrum."
+        )
+    } else {
+        format!(
+            "Signals belong to '{owner_lbl}' — switch to that page or open Workbench to sync this spectrum."
+        )
+    }
+}
+
 fn render_foreign_signal_owner_banner(
     ui: &mut egui::Ui,
     state: &mut Stack1dState,
@@ -12874,6 +12899,7 @@ fn render_foreign_signal_owner_banner(
         .signal_owner_trace_label()
         .unwrap_or("another 1H trace")
         .to_string();
+    let banner_msg = foreign_signal_owner_banner_text(state);
     let owner_idx = state.signal_owner_trace_idx();
     let (bg, border, fg) = if paper_white {
         (
@@ -12895,13 +12921,7 @@ fn render_foreign_signal_owner_banner(
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Signals belong to '{owner_lbl}' — switch to that page or open Workbench to sync this spectrum."
-                    ))
-                    .size(11.5)
-                    .color(fg),
-                );
+                ui.label(egui::RichText::new(banner_msg).size(11.5).color(fg));
                 if let Some(idx) = owner_idx {
                     if ui
                         .button(egui::RichText::new(format!("Go to {owner_lbl}")).size(11.5))

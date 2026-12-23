@@ -2075,3 +2075,130 @@ fn v0150_p1_3_and_p2_shared_1d_pipeline_solvent_lineshape_guard_and_sibling_isol
         sp0.processing_warnings
     );
 }
+
+#[test]
+fn test_jcamp_rejects_peak_table_resamples_uneven_xypoints_and_skips_short_blocks() {
+    use nmr_core::nmr1d::{
+        load_jcamp_spectra_1d, load_jcamp_spectra_1d_with_warnings, spectrum1d_from_jcamp_block,
+    };
+    use nmr_core::octet_analyt::jcamp_spec1d::{Spectrum1d as JcampBlock, SpectrumKind};
+
+    // (a) Discrete PEAK TABLE block must be rejected clearly rather than placed on a fake even grid.
+    let peak_table_only = "\
+##TITLE= pk
+##JCAMP-DX= 5.01
+##DATA TYPE= NMR PEAK TABLE
+##.OBSERVE FREQUENCY= 600
+##.OBSERVE NUCLEUS= ^1H
+##XUNITS= PPM
+##YUNITS= ARBITRARY UNITS
+##NPOINTS= 3
+##PEAK TABLE= (XY..XY)
+6.5, 10
+5.1, 20
+2.8, 5
+##END=
+";
+    let err = load_jcamp_spectra_1d(peak_table_only, "pasted", None)
+        .expect_err("standalone PEAK TABLE must be rejected");
+    assert!(
+        err.to_ascii_lowercase().contains("peak table"),
+        "unexpected error for standalone PEAK TABLE: {err}"
+    );
+
+    // (b) Uneven continuous XYPOINTS with peaks at 6.5, 5.1, and 2.8 ppm must preserve peak positions.
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for x in [
+        7.0_f64, 6.7, 6.6, 6.5, 6.4, 6.3, 5.3, 5.2, 5.1, 5.0, 4.9, 3.0, 2.9, 2.8, 2.7, 2.6, 2.0,
+    ] {
+        xs.push(x);
+        let y = if (x - 6.5).abs() < 1e-9 {
+            10.0
+        } else if (x - 5.1).abs() < 1e-9 {
+            20.0
+        } else if (x - 2.8).abs() < 1e-9 {
+            5.0
+        } else {
+            0.0
+        };
+        ys.push(y);
+    }
+    let uneven = JcampBlock {
+        title: "uneven_xy".to_string(),
+        kind: SpectrumKind::Nmr,
+        nucleus: Some("1H".to_string()),
+        mhz: Some(600.0),
+        solvent: Some("CDCl3".to_string()),
+        x_unit: "PPM".to_string(),
+        y_unit: "ARBITRARY UNITS".to_string(),
+        first_x: xs[0],
+        last_x: *xs.last().unwrap(),
+        y: ys,
+        xs: Some(xs),
+        sticks: false,
+        peaks: None,
+        integral: None,
+    };
+    let spec = spectrum1d_from_jcamp_block(&uneven, "uneven", None)
+        .expect("uneven continuous XYPOINTS must resample cleanly");
+    assert!(spec.real.len() >= 256, "expected dense uniform grid");
+    for (target_ppm, expected_y) in [(6.5, 10.0), (5.1, 20.0), (2.8, 5.0)] {
+        let mut best_ppm = 0.0;
+        let mut best_y = f64::NEG_INFINITY;
+        for (i, &val) in spec.real.iter().enumerate() {
+            let ppm = spec.axis.first_ppm + spec.axis.step_ppm * (i as f64);
+            if (ppm - target_ppm).abs() <= 0.15 && val > best_y {
+                best_y = val;
+                best_ppm = ppm;
+            }
+        }
+        assert!(
+            (best_ppm - target_ppm).abs() <= 0.02,
+            "peak at {target_ppm} shifted to {best_ppm}"
+        );
+        assert!(
+            (best_y - expected_y).abs() <= 0.5,
+            "peak height at {target_ppm} was {best_y}, expected {expected_y}"
+        );
+    }
+
+    // (c) Multi-block LINK with continuous spectrum + 1-peak table must keep the spectrum and warn.
+    let link = "\
+##TITLE= link
+##JCAMP-DX= 5.01
+##DATA TYPE= LINK
+##BLOCKS= 2
+##TITLE= cont
+##JCAMP-DX= 5.01
+##DATA TYPE= NMR SPECTRUM
+##.OBSERVE FREQUENCY= 600
+##.OBSERVE NUCLEUS= ^1H
+##XUNITS= PPM
+##YUNITS= ARBITRARY UNITS
+##FIRSTX= 10.0
+##LASTX= 0.0
+##NPOINTS= 5
+##XYDATA= (X++(Y..Y))
+10.0 0.0 1.0 0.0 2.0 0.0
+##END=
+##TITLE= pk1
+##JCAMP-DX= 5.01
+##DATA TYPE= NMR PEAK TABLE
+##.OBSERVE FREQUENCY= 600
+##.OBSERVE NUCLEUS= ^1H
+##XUNITS= PPM
+##YUNITS= ARBITRARY UNITS
+##NPOINTS= 1
+##PEAK TABLE= (XY..XY)
+6.5, 10
+##END=
+##END=
+";
+    let (loaded, warnings) = load_jcamp_spectra_1d_with_warnings(link, "pasted", None)
+        .expect("good block must survive companion 1-peak table");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].name, "cont");
+    assert_eq!(loaded[0].axis.obs_mhz, 600.0);
+    assert!(!warnings.is_empty(), "expected warning for skipped block");
+}

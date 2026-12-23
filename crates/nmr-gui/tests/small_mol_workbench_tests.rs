@@ -5444,3 +5444,29 @@ fn r11_process_signals_drawer_uses_dark_ink_on_paper_white_in_dark_theme() {
         "Go to <owner> button must render visibly with dark ink on paper_white canvas"
     );
 }
+
+#[test]
+fn test_foreign_signal_owner_banner_text_on_13c_and_workbench() {
+    use nmr_gui::stack1d_panel::foreign_signal_owner_banner_text;
+
+    let mut st = Stack1dState::default();
+    st.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "Sample C",
+        &[(6.5, 1.0), (5.1, 0.8)],
+    )]);
+    st.load_user_spectra(vec![synthetic_c13_simple("Sample C 13C")]);
+    st.ref_trace_idx = 0;
+    st.fitted_signals_trace_id = Some(st.traces[0].id.clone());
+    st.activate_trace_page(1);
+    st.small_mol_3zone_mode = true;
+
+    let msg_13c = foreign_signal_owner_banner_text(&st);
+    assert!(
+        msg_13c.contains("13C") && msg_13c.contains("Sample C"),
+        "expected 13C banner to name nucleus and owner, got: {msg_13c}"
+    );
+    assert!(
+        !msg_13c.to_ascii_lowercase().contains("open workbench"),
+        "13C banner must not tell users to open Workbench to sync, got: {msg_13c}"
+    );
+}

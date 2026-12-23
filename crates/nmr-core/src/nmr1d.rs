@@ -7204,11 +7204,20 @@ pub fn parse_jeol_jdf_1d_bytes(
 /// Convert a parsed JCAMP-DX [`crate::octet_analyt::jcamp_spec1d::Spectrum1d`] block into a
 /// validated [`Spectrum1D`], preserving `obs_mhz`, nucleus / [`Experiment1DKind`], solvent, title,
 /// and descending ppm axis order.
+///
+/// Rejects discrete `PEAK TABLE` blocks (`block.sticks`) because they are not evenly sampled
+/// continuous traces, and linearly resamples unevenly spaced `XYPOINTS` onto a uniform descending
+/// grid so peak chemical shifts remain accurate.
 pub fn spectrum1d_from_jcamp_block(
     block: &crate::octet_analyt::jcamp_spec1d::Spectrum1d,
     fallback_title: &str,
     mhz_override: Option<f64>,
 ) -> Result<Spectrum1D, String> {
+    if block.sticks {
+        return Err(format!(
+            "JCAMP-DX block '{fallback_title}' is a discrete peak table (PEAK TABLE), not a continuous 1D spectrum"
+        ));
+    }
     if block.y.len() < 2 {
         return Err(format!(
             "JCAMP-DX spectrum '{fallback_title}' contains fewer than 2 points"
@@ -7220,19 +7229,113 @@ pub fn spectrum1d_from_jcamp_block(
     if !mhz.is_finite() || mhz <= 0.0 {
         return Err(format!("invalid JCAMP-DX observation frequency mhz={mhz}"));
     }
-    let mut xs = block.x_axis();
-    let mut ys = block.y.clone();
-    if xs.first().copied().unwrap_or(0.0) < xs.last().copied().unwrap_or(0.0) {
-        xs.reverse();
-        ys.reverse();
-    }
-    let high_ppm = xs[0];
-    let low_ppm = *xs.last().unwrap_or(&high_ppm);
-    if !high_ppm.is_finite() || !low_ppm.is_finite() || (high_ppm - low_ppm).abs() <= 1e-12 {
-        return Err(format!(
-            "JCAMP-DX spectrum '{fallback_title}' has invalid x-axis bounds [{low_ppm}, {high_ppm}]"
-        ));
-    }
+
+    let (high_ppm, low_ppm, ys) = if let Some(raw_xs) = &block.xs {
+        if raw_xs.len() != block.y.len() {
+            return Err(format!(
+                "JCAMP-DX spectrum '{fallback_title}' has mismatched xs ({}) and y ({}) lengths",
+                raw_xs.len(),
+                block.y.len()
+            ));
+        }
+        let mut pairs: Vec<(f64, f64)> = raw_xs
+            .iter()
+            .copied()
+            .zip(block.y.iter().copied())
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .collect();
+        if pairs.len() < 2 {
+            return Err(format!(
+                "JCAMP-DX spectrum '{fallback_title}' contains fewer than 2 finite points"
+            ));
+        }
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut dedup: Vec<(f64, f64)> = Vec::with_capacity(pairs.len());
+        let mut i = 0;
+        while i < pairs.len() {
+            let x0 = pairs[i].0;
+            let mut sum_y = pairs[i].1;
+            let mut count = 1usize;
+            while i + 1 < pairs.len() && (x0 - pairs[i + 1].0).abs() <= 1e-12 {
+                i += 1;
+                sum_y += pairs[i].1;
+                count += 1;
+            }
+            dedup.push((x0, sum_y / (count as f64)));
+            i += 1;
+        }
+        if dedup.len() < 2 {
+            return Err(format!(
+                "JCAMP-DX spectrum '{fallback_title}' has fewer than 2 distinct x-axis coordinates"
+            ));
+        }
+        let hi = dedup[0].0;
+        let lo = dedup[dedup.len() - 1].0;
+        let span = hi - lo;
+        if !hi.is_finite() || !lo.is_finite() || !span.is_finite() || span <= 1e-12 {
+            return Err(format!(
+                "JCAMP-DX spectrum '{fallback_title}' has invalid x-axis bounds [{lo}, {hi}]"
+            ));
+        }
+        let expected_dx = span / ((dedup.len() - 1) as f64);
+        let tol = 1e-3 * expected_dx.abs().max(1e-9);
+        let mut uniform = true;
+        let mut min_pos_dx = f64::INFINITY;
+        for w in dedup.windows(2) {
+            let dx = w[0].0 - w[1].0;
+            if dx > 1e-12 && dx < min_pos_dx {
+                min_pos_dx = dx;
+            }
+            if (dx - expected_dx).abs() > tol {
+                uniform = false;
+            }
+        }
+        let resampled_y = if uniform {
+            dedup.into_iter().map(|(_, y)| y).collect()
+        } else {
+            let base_dx = if min_pos_dx.is_finite() && min_pos_dx > 1e-12 {
+                min_pos_dx
+            } else {
+                expected_dx
+            };
+            let n_out = ((span / base_dx) * 4.0)
+                .round()
+                .clamp((dedup.len().max(1024)) as f64, 65_536.0) as usize;
+            let mut grid_y = Vec::with_capacity(n_out);
+            let mut j = 0usize;
+            for k in 0..n_out {
+                let x_k = hi - span * (k as f64) / ((n_out - 1) as f64);
+                while j + 1 < dedup.len() && dedup[j + 1].0 > x_k {
+                    j += 1;
+                }
+                let (x0, y0) = dedup[j];
+                let (x1, y1) = dedup[(j + 1).min(dedup.len() - 1)];
+                let t = if (x0 - x1).abs() > 1e-15 {
+                    ((x0 - x_k) / (x0 - x1)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                grid_y.push(y0 + t * (y1 - y0));
+            }
+            grid_y
+        };
+        (hi, lo, resampled_y)
+    } else {
+        let mut xs = block.x_axis();
+        let mut ys = block.y.clone();
+        if xs.first().copied().unwrap_or(0.0) < xs.last().copied().unwrap_or(0.0) {
+            xs.reverse();
+            ys.reverse();
+        }
+        let hi = xs[0];
+        let lo = *xs.last().unwrap_or(&hi);
+        if !hi.is_finite() || !lo.is_finite() || (hi - lo).abs() <= 1e-12 {
+            return Err(format!(
+                "JCAMP-DX spectrum '{fallback_title}' has invalid x-axis bounds [{lo}, {hi}]"
+            ));
+        }
+        (hi, lo, ys)
+    };
     let axis = AxisPpm::from_bounds(exp.nucleus().as_str(), ys.len(), high_ppm, low_ppm, mhz);
     let title = if block.title.trim().is_empty() {
         fallback_title.to_string()
@@ -7245,6 +7348,70 @@ pub fn spectrum1d_from_jcamp_block(
     Ok(spec)
 }
 
+/// Parse all readable continuous 1D blocks from JCAMP-DX text into validated [`Spectrum1D`]
+/// values, skipping non-continuous `PEAK TABLE` or `< 2`-point companion blocks when other valid
+/// blocks exist and returning human-readable warnings for skipped blocks.
+pub fn load_jcamp_spectra_1d_with_warnings(
+    text: &str,
+    source_label: &str,
+    mhz_override: Option<f64>,
+) -> Result<(Vec<Spectrum1D>, Vec<String>), String> {
+    let blocks = crate::octet_analyt::jcamp_spec1d::read_jcamp(text)?;
+    if blocks.is_empty() {
+        return Err(format!(
+            "JCAMP-DX source '{source_label}' contained zero spectrum blocks"
+        ));
+    }
+    let multi = blocks.len() > 1;
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut warnings = Vec::new();
+    let mut first_err: Option<String> = None;
+    for (b_idx, blk) in blocks.iter().enumerate() {
+        let fallback = if !multi {
+            source_label.to_string()
+        } else {
+            format!("{source_label}#{}", b_idx + 1)
+        };
+        if multi && (blk.sticks || blk.y.len() < 2) {
+            let reason = if blk.sticks {
+                "discrete PEAK TABLE"
+            } else {
+                "fewer than 2 points"
+            };
+            let title = if blk.title.trim().is_empty() {
+                fallback.as_str()
+            } else {
+                blk.title.trim()
+            };
+            let msg = format!("skipped JCAMP-DX block #{}: '{title}' ({reason})", b_idx + 1);
+            if first_err.is_none() {
+                first_err = Some(msg.clone());
+            }
+            warnings.push(msg);
+            continue;
+        }
+        match spectrum1d_from_jcamp_block(blk, &fallback, mhz_override) {
+            Ok(spec) => out.push(spec),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e.clone());
+                }
+                if multi {
+                    warnings.push(format!("skipped JCAMP-DX block #{}: {e}", b_idx + 1));
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(first_err.unwrap_or_else(|| {
+            format!("JCAMP-DX source '{source_label}' contained no continuous 1D spectrum blocks")
+        }));
+    }
+    Ok((out, warnings))
+}
+
 /// Parse all readable 1D blocks from JCAMP-DX text into validated [`Spectrum1D`] values,
 /// sharing the same conversion metadata rules as [`load_1d_from_virtual_entries`].
 pub fn load_jcamp_spectra_1d(
@@ -7252,22 +7419,8 @@ pub fn load_jcamp_spectra_1d(
     source_label: &str,
     mhz_override: Option<f64>,
 ) -> Result<Vec<Spectrum1D>, String> {
-    let blocks = crate::octet_analyt::jcamp_spec1d::read_jcamp(text)?;
-    if blocks.is_empty() {
-        return Err(format!(
-            "JCAMP-DX source '{source_label}' contained zero spectrum blocks"
-        ));
-    }
-    let mut out = Vec::with_capacity(blocks.len());
-    for (b_idx, blk) in blocks.iter().enumerate() {
-        let fallback = if blocks.len() == 1 {
-            source_label.to_string()
-        } else {
-            format!("{source_label}#{}", b_idx + 1)
-        };
-        out.push(spectrum1d_from_jcamp_block(blk, &fallback, mhz_override)?);
-    }
-    Ok(out)
+    let (spectra, _warnings) = load_jcamp_spectra_1d_with_warnings(text, source_label, mhz_override)?;
+    Ok(spectra)
 }
 
 /// Load a standalone 1D NMR dataset from an in-memory byte slice (`JEOL .jdf`, `JCAMP-DX`,
@@ -7309,11 +7462,11 @@ pub fn load_1d_from_bytes(
     }
 
     if ext == "jdx" || ext == "dx" || ext == "jcamp" || text.trim_start().starts_with("##TITLE=") {
-        let blocks = crate::octet_analyt::jcamp_spec1d::read_jcamp(text)?;
-        let first = blocks
-            .first()
-            .ok_or_else(|| format!("JCAMP-DX file {name:?} contained zero spectrum blocks"))?;
-        let spec = spectrum1d_from_jcamp_block(first, stem, mhz_override)?;
+        let spectra = load_jcamp_spectra_1d(text, stem, mhz_override)?;
+        let spec = spectra
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("JCAMP-DX file {name:?} contained zero continuous 1D spectra"))?;
         return Ok(Loaded1DData::FrequencyDomain(spec));
     }
 
@@ -8133,11 +8286,10 @@ pub fn load_1d_from_virtual_entries_isolated(
                 && text.contains("##XYDATA="))
         {
             let jdx_res = (|| -> Result<Loaded1DData, String> {
-                let blocks = crate::octet_analyt::jcamp_spec1d::read_jcamp(text)?;
-                let first = blocks.first().ok_or_else(|| {
-                    format!("JCAMP-DX file '{rel}' contained zero spectrum blocks")
+                let spectra = load_jcamp_spectra_1d(text, fname, mhz_override)?;
+                let spec = spectra.into_iter().next().ok_or_else(|| {
+                    format!("JCAMP-DX file '{rel}' contained zero continuous 1D spectra")
                 })?;
-                let spec = spectrum1d_from_jcamp_block(first, fname, mhz_override)?;
                 Ok(Loaded1DData::FrequencyDomain(spec))
             })();
             match jdx_res {
