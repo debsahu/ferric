@@ -75,63 +75,95 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
         }
     }
 
+    // Group rings into fused/bridged/spiro ring systems (connected components of rings sharing >= 1 atom).
+    let mut ring_sys_id = vec![usize::MAX; sssr.len()];
+    let mut ring_systems: Vec<Vec<usize>> = Vec::new();
+    for start_ri in 0..sssr.len() {
+        if ring_sys_id[start_ri] != usize::MAX {
+            continue;
+        }
+        let sid = ring_systems.len();
+        let mut sys = Vec::new();
+        let mut rq = VecDeque::new();
+        ring_sys_id[start_ri] = sid;
+        rq.push_back(start_ri);
+        while let Some(ri) = rq.pop_front() {
+            sys.push(ri);
+            for &a in &sssr[ri] {
+                for &other_ri in &atom_rings[a] {
+                    if ring_sys_id[other_ri] == usize::MAX {
+                        ring_sys_id[other_ri] = sid;
+                        rq.push_back(other_ri);
+                    }
+                }
+            }
+        }
+        ring_systems.push(sys);
+    }
+
     let mut x_cursor = 0.0;
     let gap = bl * 2.2;
 
     for comp in comps {
         let comp_set: BTreeSet<usize> = comp.iter().copied().collect();
         let mut placed = vec![false; n];
+        let mut pinned = vec![false; n];
         let mut pos = vec![(0.0f64, 0.0f64); n];
 
         let mut comp_rings: Vec<usize> = Vec::new();
+        let mut comp_sys: BTreeSet<usize> = BTreeSet::new();
         for (ri, ring) in sssr.iter().enumerate() {
             if ring.iter().all(|a| comp_set.contains(a)) {
                 comp_rings.push(ri);
+                comp_sys.insert(ring_sys_id[ri]);
             }
         }
 
         let mut placed_rings = vec![false; sssr.len()];
         let mut bfs_queue = VecDeque::new();
 
-        if let Some(&seed_ri) = comp_rings.iter().max_by_key(|&&ri| sssr[ri].len()) {
-            let ring = &sssr[seed_ri];
-            let k = ring.len();
-            let r = bl / (2.0 * (PI / k as f64).sin());
-            let phase = if k.is_multiple_of(2) {
-                PI / 2.0 + PI / k as f64
-            } else {
-                PI / 2.0
-            };
-            for (i, &a) in ring.iter().enumerate() {
-                let ang = phase + 2.0 * PI * (i as f64) / (k as f64);
-                pos[a] = (r * ang.cos(), r * ang.sin());
-                placed[a] = true;
+        // Check for a porphyrin-type macrocycle first (4 five-rings linked by 4 meso bridges).
+        let porph_core = if comp.len() <= 250 {
+            try_place_porphyrin_macrocycle(
+                &comp_rings,
+                &sssr,
+                &adj,
+                bl,
+                &mut pos,
+                &mut placed,
+                &mut pinned,
+                &mut placed_rings,
+            )
+        } else {
+            None
+        };
+
+        if let Some(core_atoms) = porph_core {
+            for a in core_atoms {
                 bfs_queue.push_back(a);
             }
-            placed_rings[seed_ri] = true;
-
-            let mut progress = true;
-            while progress {
-                progress = false;
-                for &ri in &comp_rings {
-                    if placed_rings[ri] {
-                        continue;
-                    }
-                    let ring = &sssr[ri];
-                    let placed_idx: Vec<usize> =
-                        (0..ring.len()).filter(|&i| placed[ring[i]]).collect();
-                    if placed_idx.is_empty() {
-                        continue;
-                    }
-                    place_attached_ring(ring, &placed_idx, bl, &mut pos, &mut placed);
-                    for &a in ring {
-                        if placed[a] {
-                            bfs_queue.push_back(a);
-                        }
-                    }
-                    placed_rings[ri] = true;
-                    progress = true;
+        } else if let Some(&best_sid) = comp_sys.iter().max_by_key(|&&sid| {
+            let sys = &ring_systems[sid];
+            let mut atom_cnt = BTreeSet::new();
+            for &ri in sys {
+                for &a in &sssr[ri] {
+                    atom_cnt.insert(a);
                 }
+            }
+            (sys.len(), atom_cnt.len())
+        }) {
+            let sys = &ring_systems[best_sid];
+            let placed_atoms = place_ring_system(
+                sys,
+                &sssr,
+                &adj,
+                bl,
+                &mut pos,
+                &mut placed,
+                &mut placed_rings,
+            );
+            for a in placed_atoms {
+                bfs_queue.push_back(a);
             }
         } else {
             let seed = comp
@@ -193,11 +225,6 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
                 if placed[v] {
                     continue;
                 }
-                let ang = if is_linear && occupied.len() == 1 {
-                    occupied[0] + PI
-                } else {
-                    choose_next_angle(&occupied, &mol.bonds[bi].kind, zig_hint)
-                };
                 let step = if is_metal(mol.atoms[u].z) || is_metal(mol.atoms[v].z) {
                     let rc = (covalent_radius(mol.atoms[u].z) + covalent_radius(mol.atoms[v].z))
                         .clamp(1.2, 2.8);
@@ -205,20 +232,48 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
                 } else {
                     bl
                 };
+                let ang = if is_linear && occupied.len() == 1 {
+                    occupied[0] + PI
+                } else if comp.len() <= 250 {
+                    choose_next_angle_avoiding_overlaps(
+                        u,
+                        &occupied,
+                        &mol.bonds[bi].kind,
+                        zig_hint,
+                        step,
+                        &comp,
+                        &mol.bonds,
+                        &pos,
+                        &placed,
+                    )
+                } else {
+                    choose_next_angle(&occupied, &mol.bonds[bi].kind, zig_hint)
+                };
                 pos[v] = (pos[u].0 + step * ang.cos(), pos[u].1 + step * ang.sin());
                 placed[v] = true;
                 occupied.push(ang);
 
+                // If `v` belongs to an unplaced fused/spiro ring system, place the ENTIRE ring
+                // system as one rigid unit before growing any substituent from it!
+                let mut unplaced_sids = BTreeSet::new();
                 for &ri in &atom_rings[v] {
                     if !placed_rings[ri] && comp_rings.contains(&ri) {
-                        let ring = &sssr[ri];
-                        let placed_idx: Vec<usize> =
-                            (0..ring.len()).filter(|&i| placed[ring[i]]).collect();
-                        place_attached_ring(ring, &placed_idx, bl, &mut pos, &mut placed);
-                        placed_rings[ri] = true;
-                        for &ra in ring {
-                            bfs_queue.push_back(ra);
-                        }
+                        unplaced_sids.insert(ring_sys_id[ri]);
+                    }
+                }
+                for sid in unplaced_sids {
+                    let sys = &ring_systems[sid];
+                    let placed_atoms = place_ring_system(
+                        sys,
+                        &sssr,
+                        &adj,
+                        bl,
+                        &mut pos,
+                        &mut placed,
+                        &mut placed_rings,
+                    );
+                    for ra in placed_atoms {
+                        bfs_queue.push_back(ra);
                     }
                 }
                 bfs_queue.push_back(v);
@@ -228,16 +283,24 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
         if comp.len() <= 250 {
             enforce_double_bond_geometry(mol, &adj, &comp_set, &mut pos);
             for _round in 0..4 {
-                relax_component_2d(mol, &comp, bl, &atom_rings, &mut pos);
+                relax_component_2d(mol, &comp, bl, &atom_rings, &pinned, &mut pos);
                 let flipped = enforce_double_bond_geometry(mol, &adj, &comp_set, &mut pos);
-                if !flipped && min_nonbonded_dist_2d(&comp, &mol.bonds, &pos) >= bl * 0.45 {
+                if !flipped && min_nonbonded_dist_2d(&comp, &mol.bonds, &pos) >= bl * 0.65 {
                     break;
                 }
             }
-            // Final overlap check: if enforcing a Z bend introduced a close contact, run a short
-            // guarded relaxation that rejects steps flipping any explicit E/Z double bond.
-            if min_nonbonded_dist_2d(&comp, &mol.bonds, &pos) < bl * 0.45 {
-                relax_component_2d_preserving_ez(mol, &comp, bl, &atom_rings, &mut pos);
+            resolve_acyclic_crossings(mol, &adj, &comp, &comp_set, &atom_rings, &pinned, &mut pos);
+            if min_nonbonded_dist_2d(&comp, &mol.bonds, &pos) < bl * 0.55 {
+                relax_component_2d_preserving_ez(mol, &comp, bl, &atom_rings, &pinned, &mut pos);
+                resolve_acyclic_crossings(
+                    mol,
+                    &adj,
+                    &comp,
+                    &comp_set,
+                    &atom_rings,
+                    &pinned,
+                    &mut pos,
+                );
             }
         }
 
@@ -262,6 +325,382 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
 
     if n <= 400 {
         assign_wedges_from_parity(mol);
+    }
+}
+
+/// Detect and symmetrically lay out a porphyrin-type macrocycle core (4 vertex-disjoint 5-rings
+/// linked in a 4-cycle by 4 single-atom meso bridges) with exact bond length `bl` and 4-fold symmetry.
+#[allow(clippy::too_many_arguments)]
+fn try_place_porphyrin_macrocycle(
+    comp_rings: &[usize],
+    sssr: &[Vec<usize>],
+    adj: &[Vec<(usize, usize)>],
+    bl: f64,
+    pos: &mut [(f64, f64)],
+    placed: &mut [bool],
+    pinned: &mut [bool],
+    placed_rings: &mut [bool],
+) -> Option<Vec<usize>> {
+    let fives: Vec<usize> = comp_rings
+        .iter()
+        .copied()
+        .filter(|&ri| sssr[ri].len() == 5 && !placed_rings[ri])
+        .collect();
+    if fives.len() < 4 {
+        return None;
+    }
+    // Map each atom in a 5-ring to its 5-ring index (skip fused 5-rings sharing atoms).
+    let mut atom_to_five: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut valid_fives: Vec<usize> = Vec::new();
+    for &ri in &fives {
+        if sssr[ri].iter().any(|a| atom_to_five.contains_key(a)) {
+            continue;
+        }
+        let fi = valid_fives.len();
+        valid_fives.push(ri);
+        for &a in &sssr[ri] {
+            atom_to_five.insert(a, fi);
+        }
+    }
+    if valid_fives.len() < 4 {
+        return None;
+    }
+
+    // Find meso atoms: atoms NOT in any valid 5-ring that bond to exactly 2 distinct valid 5-rings.
+    let mut bridge_adj: Vec<Vec<(usize, usize, usize, usize)>> =
+        vec![Vec::new(); valid_fives.len()];
+    // (other_fi, meso_atom, this_alpha, other_alpha)
+    let mut seen_meso = BTreeSet::new();
+    for (&ra, &fi) in &atom_to_five {
+        for &(m, _) in &adj[ra] {
+            if atom_to_five.contains_key(&m) || !seen_meso.insert(m) {
+                continue;
+            }
+            let links: Vec<(usize, usize)> = adj[m]
+                .iter()
+                .filter_map(|&(nb, _)| atom_to_five.get(&nb).map(|&f| (f, nb)))
+                .collect();
+            if links.len() == 2 && links[0].0 != links[1].0 {
+                let (f1, a1) = links[0];
+                let (f2, a2) = links[1];
+                bridge_adj[f1].push((f2, m, a1, a2));
+                bridge_adj[f2].push((f1, m, a2, a1));
+            }
+            let _ = fi;
+        }
+    }
+
+    // Find a 4-cycle of 5-rings: r0 - m0 - r1 - m1 - r2 - m2 - r3 - m3 - r0.
+    let nf = valid_fives.len();
+    for r0 in 0..nf {
+        if bridge_adj[r0].len() < 2 {
+            continue;
+        }
+        for &(r1, m0, a0_out, a1_in) in &bridge_adj[r0] {
+            if r1 == r0 {
+                continue;
+            }
+            for &(r2, m1, a1_out, a2_in) in &bridge_adj[r1] {
+                if r2 == r0 || r2 == r1 || m1 == m0 {
+                    continue;
+                }
+                for &(r3, m2, a2_out, a3_in) in &bridge_adj[r2] {
+                    if r3 == r0 || r3 == r1 || r3 == r2 || m2 == m0 || m2 == m1 {
+                        continue;
+                    }
+                    let Some(&(_, m3, a3_out, a0_in)) = bridge_adj[r3]
+                        .iter()
+                        .find(|&&(rf, mm, _, _)| rf == r0 && mm != m0 && mm != m1 && mm != m2)
+                    else {
+                        continue;
+                    };
+                    let rings4 = [r0, r1, r2, r3];
+                    let mesos = [m0, m1, m2, m3];
+                    let alphas = [
+                        (a0_in, a0_out),
+                        (a1_in, a1_out),
+                        (a2_in, a2_out),
+                        (a3_in, a3_out),
+                    ];
+
+                    // Verify each 5-ring has a_in and a_out separated by exactly 1 inner atom (N).
+                    let mut pentagons: Vec<[usize; 5]> = Vec::with_capacity(4);
+                    let mut ok = true;
+                    for k in 0..4 {
+                        let ring = &sssr[valid_fives[rings4[k]]];
+                        let (ai, ao) = alphas[k];
+                        let (Some(pi), Some(po)) = (
+                            ring.iter().position(|&x| x == ai),
+                            ring.iter().position(|&x| x == ao),
+                        ) else {
+                            ok = false;
+                            break;
+                        };
+                        let step = if (pi + 2) % 5 == po {
+                            1usize
+                        } else if (po + 2) % 5 == pi {
+                            4usize
+                        } else {
+                            ok = false;
+                            break;
+                        };
+                        let inner = ring[(pi + step) % 5];
+                        let b_out = ring[(po + step) % 5];
+                        let b_in = ring[(po + 2 * step) % 5];
+                        pentagons.push([inner, ai, ao, b_in, b_out]);
+                    }
+                    if !ok {
+                        continue;
+                    }
+
+                    // Exact symmetric 4-fold geometry: every single core bond has length `bl`!
+                    let d_n = 1.40 * bl;
+                    let ax_off = bl * (54.0_f64.to_radians()).cos(); // 0.5878 * bl
+                    let ay_off = bl * (54.0_f64.to_radians()).sin(); // 0.8090 * bl
+                    let bx_off = ax_off + bl * (18.0_f64.to_radians()).cos(); // 1.5388 * bl
+                    let by_off = 0.5 * bl;
+                    let ax_pos = d_n + ax_off;
+                    let m_coord = 0.5 * (ax_pos + ay_off)
+                        + (0.5 * bl * bl - 0.25 * (ax_pos - ay_off) * (ax_pos - ay_off))
+                            .max(0.0)
+                            .sqrt();
+
+                    let local_pts = [
+                        (d_n, 0.0),              // inner N
+                        (ax_pos, -ay_off),       // a_in
+                        (ax_pos, ay_off),        // a_out
+                        (d_n + bx_off, -by_off), // b_in
+                        (d_n + bx_off, by_off),  // b_out
+                    ];
+
+                    let mut core_atoms = Vec::with_capacity(24);
+                    for (k, pent) in pentagons.iter().enumerate() {
+                        let theta = (k as f64) * (PI * 0.5);
+                        let ct = theta.cos();
+                        let st = theta.sin();
+                        for (vi, &a) in pent.iter().enumerate() {
+                            let (lx, ly) = local_pts[vi];
+                            pos[a] = (lx * ct - ly * st, lx * st + ly * ct);
+                            placed[a] = true;
+                            pinned[a] = true;
+                            core_atoms.push(a);
+                        }
+                        let (mx, my) = (m_coord, m_coord);
+                        let m = mesos[k];
+                        pos[m] = (mx * ct - my * st, mx * st + my * ct);
+                        placed[m] = true;
+                        pinned[m] = true;
+                        core_atoms.push(m);
+                        placed_rings[valid_fives[rings4[k]]] = true;
+                    }
+
+                    // Mark any macrocycle SSSR ring whose vertices are all inside the placed core.
+                    for &ri in comp_rings {
+                        if sssr[ri].iter().all(|&a| placed[a]) {
+                            placed_rings[ri] = true;
+                        }
+                    }
+                    return Some(core_atoms);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Place an entire fused/bridged/spiro ring system as one rigid unit before growing any substituents.
+fn place_ring_system(
+    sys_rings: &[usize],
+    sssr: &[Vec<usize>],
+    adj: &[Vec<(usize, usize)>],
+    bl: f64,
+    pos: &mut [(f64, f64)],
+    placed: &mut [bool],
+    placed_rings: &mut [bool],
+) -> Vec<usize> {
+    let mut newly_placed = Vec::new();
+    let mut sys_set = BTreeSet::new();
+    for &ri in sys_rings {
+        for &a in &sssr[ri] {
+            sys_set.insert(a);
+        }
+    }
+
+    // If no ring atom is already placed, seed with the largest ring of this system (prefer 6/5).
+    let any_placed = sys_set.iter().any(|&a| placed[a]);
+    if !any_placed {
+        if let Some(&seed_ri) = sys_rings
+            .iter()
+            .filter(|&&ri| !placed_rings[ri])
+            .max_by_key(|&&ri| sssr[ri].len())
+        {
+            let ring = &sssr[seed_ri];
+            let k = ring.len();
+            let r = bl / (2.0 * (PI / k as f64).sin());
+            let phase = if k.is_multiple_of(2) {
+                PI / 2.0 + PI / k as f64
+            } else {
+                PI / 2.0
+            };
+            for (i, &a) in ring.iter().enumerate() {
+                let ang = phase + 2.0 * PI * (i as f64) / (k as f64);
+                pos[a] = (r * ang.cos(), r * ang.sin());
+                placed[a] = true;
+                newly_placed.push(a);
+            }
+            placed_rings[seed_ri] = true;
+        }
+    }
+
+    // Iteratively attach remaining rings in the system, ALWAYS prioritizing rings that share:
+    // 1. >= 2 placed atoms (fused/bridged), preferring highest placed-count and smallest ring size
+    // 2. 1 placed atom (spiro or externally attached ring)
+    loop {
+        let next_ri = sys_rings
+            .iter()
+            .copied()
+            .filter(|&ri| !placed_rings[ri])
+            .filter_map(|ri| {
+                let cnt = sssr[ri].iter().filter(|&&a| placed[a]).count();
+                if cnt == 0 {
+                    None
+                } else {
+                    let is_fused = cnt >= 2;
+                    let is_adj_edge = if cnt == 2 {
+                        let idxs: Vec<usize> = (0..sssr[ri].len())
+                            .filter(|&i| placed[sssr[ri][i]])
+                            .collect();
+                        let k = sssr[ri].len();
+                        (idxs[0] + 1) % k == idxs[1] || (idxs[1] + 1) % k == idxs[0]
+                    } else {
+                        false
+                    };
+                    Some((
+                        (is_fused, is_adj_edge, cnt, usize::MAX - sssr[ri].len()),
+                        ri,
+                    ))
+                }
+            })
+            .max_by_key(|&(k, _)| k)
+            .map(|(_, ri)| ri);
+
+        let Some(ri) = next_ri else {
+            break;
+        };
+        let ring = &sssr[ri];
+        let placed_idx: Vec<usize> = (0..ring.len()).filter(|&i| placed[ring[i]]).collect();
+        place_attached_ring_with_adj(ring, &placed_idx, adj, bl, pos, placed);
+        for &a in ring {
+            if placed[a] && !newly_placed.contains(&a) {
+                newly_placed.push(a);
+            }
+        }
+        placed_rings[ri] = true;
+    }
+
+    newly_placed
+}
+
+/// Strictly interior 2D segment intersection test (segments sharing an endpoint return `false`).
+fn segments_cross(p1: (f64, f64), p2: (f64, f64), p3: (f64, f64), p4: (f64, f64)) -> bool {
+    let orient = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| -> f64 {
+        (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+    };
+    let o1 = orient(p1, p2, p3);
+    let o2 = orient(p1, p2, p4);
+    let o3 = orient(p3, p4, p1);
+    let o4 = orient(p3, p4, p2);
+    const EPS: f64 = 1e-6;
+    ((o1 > EPS && o2 < -EPS) || (o1 < -EPS && o2 > EPS))
+        && ((o3 > EPS && o4 < -EPS) || (o3 < -EPS && o4 > EPS))
+}
+
+fn count_bond_crossings(comp: &[usize], bonds: &[super::graph::Bond], pos: &[(f64, f64)]) -> usize {
+    let comp_set: BTreeSet<usize> = comp.iter().copied().collect();
+    let c_bonds: Vec<(usize, usize)> = bonds
+        .iter()
+        .filter(|b| {
+            !matches!(b.kind, BondKind::Hydrogen | BondKind::Ionic)
+                && comp_set.contains(&b.a)
+                && comp_set.contains(&b.b)
+        })
+        .map(|b| (b.a, b.b))
+        .collect();
+    let mut cnt = 0usize;
+    for i in 0..c_bonds.len() {
+        let (a, b) = c_bonds[i];
+        for &(c, d) in &c_bonds[(i + 1)..] {
+            if a == c || a == d || b == c || b == d {
+                continue;
+            }
+            if segments_cross(pos[a], pos[b], pos[c], pos[d]) {
+                cnt += 1;
+            }
+        }
+    }
+    cnt
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_next_angle_avoiding_overlaps(
+    u: usize,
+    occupied: &[f64],
+    bond_kind: &BondKind,
+    zig_hint: Option<((f64, f64), (f64, f64))>,
+    step: f64,
+    comp: &[usize],
+    bonds: &[super::graph::Bond],
+    pos: &[(f64, f64)],
+    placed: &[bool],
+) -> f64 {
+    let pref = choose_next_angle(occupied, bond_kind, zig_hint);
+    if occupied.len() != 1 || *bond_kind == BondKind::Triple {
+        return pref;
+    }
+    let base = occupied[0];
+    let cand_plus = base + 2.0 * PI / 3.0;
+    let cand_minus = base - 2.0 * PI / 3.0;
+    let alt = if (pref - cand_plus).abs() < 1e-3 {
+        cand_minus
+    } else {
+        cand_plus
+    };
+
+    let score = |ang: f64| -> (usize, i64, bool) {
+        let p_new = (pos[u].0 + step * ang.cos(), pos[u].1 + step * ang.sin());
+        let mut crossings = 0usize;
+        for b in bonds {
+            if !placed[b.a] || !placed[b.b] || b.a == u || b.b == u {
+                continue;
+            }
+            if segments_cross(pos[u], p_new, pos[b.a], pos[b.b]) {
+                crossings += 1;
+            }
+        }
+        let mut min_d = f64::INFINITY;
+        for &w in comp {
+            if !placed[w] || w == u {
+                continue;
+            }
+            let d = (p_new.0 - pos[w].0).hypot(p_new.1 - pos[w].1);
+            if d < min_d {
+                min_d = d;
+            }
+        }
+        let is_pref = (ang - pref).abs() < 1e-3;
+        // Bucket min distance cleanly so small floating differences keep zig-zag preference.
+        let dist_bucket = if min_d < step * 0.65 {
+            -(min_d * 100.0) as i64
+        } else {
+            -1000
+        };
+        (crossings, dist_bucket, !is_pref)
+    };
+
+    if score(alt) < score(pref) {
+        alt
+    } else {
+        pref
     }
 }
 
@@ -321,9 +760,15 @@ fn choose_next_angle(
     best_mid
 }
 
-fn place_attached_ring(
+/// Place a ring attached to 1, 2, or >= 3 already-placed atoms.
+///
+/// For `>= 3` fixed atoms (or 2 non-adjacent fixed atoms), fits each contiguous run of unplaced
+/// atoms as an outward circular arc between its fixed endpoints with equal chord lengths `bl`
+/// whenever geometrically feasible (never scattering atoms randomly around a centroid).
+fn place_attached_ring_with_adj(
     ring: &[usize],
     placed_idx: &[usize],
+    adj: &[Vec<(usize, usize)>],
     bl: f64,
     pos: &mut [(f64, f64)],
     placed: &mut [bool],
@@ -339,11 +784,24 @@ fn place_attached_ring(
         let mut ox = 0.0;
         let mut oy = 0.0;
         let mut cnt = 0.0;
-        for (idx, &is_p) in placed.iter().enumerate() {
-            if is_p && idx != anchor {
-                ox += pos[idx].0 - ax;
-                oy += pos[idx].1 - ay;
+        // Prefer bisecting away from the anchor's already-placed bonded neighbors first.
+        for &(nb, _) in &adj[anchor] {
+            if placed[nb] {
+                ox += pos[nb].0 - ax;
+                oy += pos[nb].1 - ay;
                 cnt += 1.0;
+            }
+        }
+        if cnt == 0.0 || ox.hypot(oy) <= 1e-6 {
+            ox = 0.0;
+            oy = 0.0;
+            cnt = 0.0;
+            for (idx, &is_p) in placed.iter().enumerate() {
+                if is_p && idx != anchor {
+                    ox += pos[idx].0 - ax;
+                    oy += pos[idx].1 - ay;
+                    cnt += 1.0;
+                }
             }
         }
         let center_ang = if cnt > 0.0 && ox.hypot(oy) > 1e-6 {
@@ -384,10 +842,22 @@ fn place_attached_ring(
             let ny = dx / edge_len;
             let apothem = (bl / (2.0 * (PI / k as f64).tan())).max(0.1 * bl);
 
+            // Check immediate placed neighbors of the shared edge first (cleaner for fused chains).
             let mut sum_dot = 0.0;
-            for (idx, &is_p) in placed.iter().enumerate() {
-                if is_p && idx != a1 && idx != a2 {
-                    sum_dot += (pos[idx].0 - mx) * nx + (pos[idx].1 - my) * ny;
+            let mut nb_cnt = 0;
+            for &end in &[a1, a2] {
+                for &(nb, _) in &adj[end] {
+                    if placed[nb] && nb != a1 && nb != a2 {
+                        sum_dot += (pos[nb].0 - mx) * nx + (pos[nb].1 - my) * ny;
+                        nb_cnt += 1;
+                    }
+                }
+            }
+            if nb_cnt == 0 {
+                for (idx, &is_p) in placed.iter().enumerate() {
+                    if is_p && idx != a1 && idx != a2 {
+                        sum_dot += (pos[idx].0 - mx) * nx + (pos[idx].1 - my) * ny;
+                    }
                 }
             }
             let sign = if sum_dot <= 0.0 { 1.0 } else { -1.0 };
@@ -412,19 +882,229 @@ fn place_attached_ring(
         }
     }
 
-    let mut cx = 0.0;
-    let mut cy = 0.0;
+    // General arc fitter for >= 3 fixed atoms (or 2 non-adjacent fixed atoms):
+    // find every maximal contiguous run of unplaced ring vertices and fit an outward circular arc
+    // between its two fixed boundary vertices.
+    let mut ref_x = 0.0;
+    let mut ref_y = 0.0;
+    let mut ref_cnt = 0.0;
     for &pi in placed_idx {
-        cx += pos[ring[pi]].0;
-        cy += pos[ring[pi]].1;
+        ref_x += pos[ring[pi]].0;
+        ref_y += pos[ring[pi]].1;
+        ref_cnt += 1.0;
     }
-    cx /= placed_idx.len() as f64;
-    cy /= placed_idx.len() as f64;
-    for (i, &a) in ring.iter().enumerate() {
-        if !placed[a] {
-            let ang = 2.0 * PI * (i as f64) / (k as f64);
-            pos[a] = (cx + r * 1.15 * ang.cos(), cy + r * 1.15 * ang.sin());
+    if ref_cnt > 0.0 {
+        ref_x /= ref_cnt;
+        ref_y /= ref_cnt;
+    }
+
+    let first_fixed = placed_idx[0];
+    let mut offset = 0usize;
+    while offset < k {
+        let idx = (first_fixed + offset) % k;
+        if placed[ring[idx]] {
+            offset += 1;
+            continue;
+        }
+        let start_fixed = ring[(idx + k - 1) % k];
+        let mut run = Vec::new();
+        while offset < k {
+            let ci = (first_fixed + offset) % k;
+            if placed[ring[ci]] {
+                break;
+            }
+            run.push(ring[ci]);
+            offset += 1;
+        }
+        let end_fixed = ring[(first_fixed + offset) % k];
+        fit_arc_between(
+            start_fixed,
+            end_fixed,
+            &run,
+            (ref_x, ref_y),
+            bl,
+            pos,
+            placed,
+        );
+    }
+}
+
+/// Place `run` (`m` atoms) smoothly along an outward circular arc between `start` and `end`.
+fn fit_arc_between(
+    start: usize,
+    end: usize,
+    run: &[usize],
+    ref_center: (f64, f64),
+    bl: f64,
+    pos: &mut [(f64, f64)],
+    placed: &mut [bool],
+) {
+    let m = run.len();
+    if m == 0 {
+        return;
+    }
+    let ps = pos[start];
+    let pe = pos[end];
+    let dx = pe.0 - ps.0;
+    let dy = pe.1 - ps.1;
+    let chord = dx.hypot(dy).max(1e-6);
+    let ux = dx / chord;
+    let uy = dy / chord;
+    let mx = 0.5 * (ps.0 + pe.0);
+    let my = 0.5 * (ps.1 + pe.1);
+    let mut nx = -uy;
+    let mut ny = ux;
+    // Point normal AWAY from the centroid of already-placed ring vertices.
+    if (ref_center.0 - mx) * nx + (ref_center.1 - my) * ny > 0.0 {
+        nx = -nx;
+        ny = -ny;
+    }
+
+    let segs = (m + 1) as f64;
+    if m == 1 {
+        let h = (bl * bl - 0.25 * chord * chord).max(0.04 * bl * bl).sqrt();
+        pos[run[0]] = (mx + h * nx, my + h * ny);
+        placed[run[0]] = true;
+        return;
+    }
+
+    let target_ratio = bl / chord;
+    if target_ratio <= 1.0 / segs + 1e-4 {
+        // Endpoints already span >= (m+1)*bl: interpolate evenly with slight outward bulge.
+        for (i, &a) in run.iter().enumerate() {
+            let t = (i + 1) as f64 / segs;
+            let bulge = 0.15 * bl * (PI * t).sin();
+            pos[a] = (ps.0 + t * dx + bulge * nx, ps.1 + t * dy + bulge * ny);
             placed[a] = true;
+        }
+        return;
+    }
+
+    // Solve sin(alpha / segs) / sin(alpha) = bl / chord for half-angle alpha in (0, 0.96 * PI).
+    let mut lo = 1e-4f64;
+    let mut hi = 0.96 * PI;
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        let ratio = (mid / segs).sin() / mid.sin().max(1e-9);
+        if ratio < target_ratio {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let alpha = 0.5 * (lo + hi);
+    let radius = chord / (2.0 * alpha.sin().max(1e-9));
+    // Arc center lies on the inward side of midpoint when alpha < PI/2, outward side when alpha > PI/2.
+    let center_dist = radius * alpha.cos();
+    let cx = mx - center_dist * nx;
+    let cy = my - center_dist * ny;
+    let ang_s = (ps.1 - cy).atan2(ps.0 - cx);
+    let ang_e = (pe.1 - cy).atan2(pe.0 - cx);
+    // Pick the angular direction that passes through the outward side (midpoint + n).
+    let mid_ccw = ang_s + 0.5 * (ang_e - ang_s).rem_euclid(2.0 * PI);
+    let ccw_dot = (cx + radius * mid_ccw.cos() - mx) * nx + (cy + radius * mid_ccw.sin() - my) * ny;
+    let delta = if ccw_dot >= 0.0 {
+        (ang_e - ang_s).rem_euclid(2.0 * PI)
+    } else {
+        -((ang_s - ang_e).rem_euclid(2.0 * PI))
+    };
+    for (i, &a) in run.iter().enumerate() {
+        let t = (i + 1) as f64 / segs;
+        let ang = ang_s + t * delta;
+        pos[a] = (cx + radius * ang.cos(), cy + radius * ang.sin());
+        placed[a] = true;
+    }
+}
+
+/// Try reflecting or rotating acyclic bridge branches to eliminate remaining bond crossings.
+fn resolve_acyclic_crossings(
+    mol: &Molecule,
+    adj: &[Vec<(usize, usize)>],
+    comp: &[usize],
+    comp_set: &BTreeSet<usize>,
+    atom_rings: &[Vec<usize>],
+    pinned: &[bool],
+    pos: &mut [(f64, f64)],
+) {
+    let base_cross = count_bond_crossings(comp, &mol.bonds, pos);
+    if base_cross == 0 {
+        return;
+    }
+    let mut cur_cross = base_cross;
+    for _pass in 0..3 {
+        let mut improved = false;
+        for b in &mol.bonds {
+            if !comp_set.contains(&b.a)
+                || !comp_set.contains(&b.b)
+                || b.kind == BondKind::Double
+                || matches!(b.kind, BondKind::Hydrogen | BondKind::Ionic)
+            {
+                continue;
+            }
+            if !atom_rings[b.a].is_empty() && !atom_rings[b.b].is_empty() {
+                continue;
+            }
+            // Check if (b.a, b.b) is a bridge by BFS from b.b avoiding b.a.
+            let Some(branch) = acyclic_branch_from(adj, b.a, b.b) else {
+                continue;
+            };
+            if branch.len() >= comp.len() || branch.iter().any(|&x| pinned[x]) {
+                continue;
+            }
+            let (pivot, branch_atoms) = if branch.len() <= comp.len() / 2 {
+                (b.a, branch)
+            } else if let Some(other) = acyclic_branch_from(adj, b.b, b.a) {
+                if other.iter().any(|&x| pinned[x]) {
+                    continue;
+                }
+                (b.b, other)
+            } else {
+                continue;
+            };
+
+            let px = pos[pivot].0;
+            let py = pos[pivot].1;
+            let backup = pos.to_vec();
+            let base_min_d = min_nonbonded_dist_2d(comp, &mol.bonds, &backup);
+
+            // Try rotating the branch around `pivot` by several angles (plus reflection across the bond).
+            let mut best_pos = None;
+            let mut best_c = cur_cross;
+            let mut best_d = base_min_d;
+            for deg in [180.0_f64, 60.0, -60.0, 120.0, -120.0, 30.0, -30.0] {
+                let rad = deg.to_radians();
+                let (ct, st) = (rad.cos(), rad.sin());
+                pos.copy_from_slice(&backup);
+                for &idx in &branch_atoms {
+                    let dx = backup[idx].0 - px;
+                    let dy = backup[idx].1 - py;
+                    pos[idx] = (px + dx * ct - dy * st, py + dx * st + dy * ct);
+                }
+                if !all_ez_satisfied_2d(mol, comp_set, pos) {
+                    continue;
+                }
+                let c = count_bond_crossings(comp, &mol.bonds, pos);
+                let d = min_nonbonded_dist_2d(comp, &mol.bonds, pos);
+                if c < best_c && d >= base_min_d.min(0.85) {
+                    best_c = c;
+                    best_d = d;
+                    best_pos = Some(pos.to_vec());
+                }
+            }
+            if let Some(np) = best_pos {
+                pos.copy_from_slice(&np);
+                cur_cross = best_c;
+                improved = true;
+                let _ = best_d;
+                if cur_cross == 0 {
+                    return;
+                }
+            } else {
+                pos.copy_from_slice(&backup);
+            }
+        }
+        if !improved {
+            break;
         }
     }
 }
@@ -561,6 +1241,7 @@ fn relax_component_2d_preserving_ez(
     comp: &[usize],
     bl: f64,
     atom_rings: &[Vec<usize>],
+    pinned: &[bool],
     pos: &mut [(f64, f64)],
 ) {
     let comp_set: BTreeSet<usize> = comp.iter().copied().collect();
@@ -610,7 +1291,7 @@ fn relax_component_2d_preserving_ez(
             let dx = pos[b.b].0 - pos[b.a].0;
             let dy = pos[b.b].1 - pos[b.a].1;
             let d = dx.hypot(dy).max(1e-6);
-            let mag = (d - bl) * 0.08;
+            let mag = (d - bl) * 0.22;
             let nx = dx / d;
             let ny = dy / d;
             let fa = forces.entry(b.a).or_insert((0.0, 0.0));
@@ -622,10 +1303,46 @@ fn relax_component_2d_preserving_ez(
         }
         let backup = pos.to_vec();
         for (&u, &(fx, fy)) in &forces {
+            if pinned[u] {
+                continue;
+            }
             let damp = if atom_rings[u].is_empty() { 0.8 } else { 0.2 };
             let cap = bl * 0.2;
             pos[u].0 += (fx * damp).clamp(-cap, cap);
             pos[u].1 += (fy * damp).clamp(-cap, cap);
+        }
+        // Keep bond lengths within a tight range around `bl` so repulsion never stretches bonds.
+        for b in &mol.bonds {
+            if !comp_set.contains(&b.a) || !comp_set.contains(&b.b) {
+                continue;
+            }
+            let dx = pos[b.b].0 - pos[b.a].0;
+            let dy = pos[b.b].1 - pos[b.a].1;
+            let d = dx.hypot(dy).max(1e-6);
+            let lo = bl * 0.90;
+            let hi = bl * 1.10;
+            if d < lo || d > hi {
+                let target = d.clamp(lo, hi);
+                let corr = 0.5 * (d - target) / d;
+                let wa = if pinned[b.a] {
+                    0.0
+                } else if pinned[b.b] {
+                    2.0
+                } else {
+                    1.0
+                };
+                let wb = if pinned[b.b] {
+                    0.0
+                } else if pinned[b.a] {
+                    2.0
+                } else {
+                    1.0
+                };
+                pos[b.a].0 += wa * corr * dx;
+                pos[b.a].1 += wa * corr * dy;
+                pos[b.b].0 -= wb * corr * dx;
+                pos[b.b].1 -= wb * corr * dy;
+            }
         }
         if !all_ez_satisfied_2d(mol, &comp_set, pos) {
             pos.copy_from_slice(&backup);
@@ -639,6 +1356,7 @@ fn relax_component_2d(
     comp: &[usize],
     bl: f64,
     atom_rings: &[Vec<usize>],
+    pinned: &[bool],
     pos: &mut [(f64, f64)],
 ) {
     if comp.len() <= 2 {
@@ -693,7 +1411,7 @@ fn relax_component_2d(
             let dx = pos[b.b].0 - pos[b.a].0;
             let dy = pos[b.b].1 - pos[b.a].1;
             let d = dx.hypot(dy).max(1e-6);
-            let mag = (d - bl) * 0.08;
+            let mag = (d - bl) * 0.22;
             let nx = dx / d;
             let ny = dy / d;
             let fa = forces.entry(b.a).or_insert((0.0, 0.0));
@@ -704,10 +1422,45 @@ fn relax_component_2d(
             fb.1 -= ny * mag;
         }
         for (&u, &(fx, fy)) in &forces {
+            if pinned[u] {
+                continue;
+            }
             let damp = if atom_rings[u].is_empty() { 0.8 } else { 0.25 };
             let cap = bl * 0.2;
             pos[u].0 += (fx * damp).clamp(-cap, cap);
             pos[u].1 += (fy * damp).clamp(-cap, cap);
+        }
+        for b in &mol.bonds {
+            if !comp_set.contains(&b.a) || !comp_set.contains(&b.b) {
+                continue;
+            }
+            let dx = pos[b.b].0 - pos[b.a].0;
+            let dy = pos[b.b].1 - pos[b.a].1;
+            let d = dx.hypot(dy).max(1e-6);
+            let lo = bl * 0.90;
+            let hi = bl * 1.10;
+            if d < lo || d > hi {
+                let target = d.clamp(lo, hi);
+                let corr = 0.5 * (d - target) / d;
+                let wa = if pinned[b.a] {
+                    0.0
+                } else if pinned[b.b] {
+                    2.0
+                } else {
+                    1.0
+                };
+                let wb = if pinned[b.b] {
+                    0.0
+                } else if pinned[b.a] {
+                    2.0
+                } else {
+                    1.0
+                };
+                pos[b.a].0 += wa * corr * dx;
+                pos[b.a].1 += wa * corr * dy;
+                pos[b.b].0 -= wb * corr * dx;
+                pos[b.b].1 -= wb * corr * dy;
+            }
         }
     }
 }

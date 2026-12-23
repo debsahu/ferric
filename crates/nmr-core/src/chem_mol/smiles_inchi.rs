@@ -90,13 +90,15 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
     let mut atom_to_chiral_idx: BTreeMap<usize, usize> = BTreeMap::new();
     let mut resolved_placeholders: BTreeMap<usize, usize> = BTreeMap::new();
     let mut dir_bonds: Vec<(usize, usize, bool)> = Vec::new();
+    let mut explicit_arom_bonds: BTreeSet<usize> = BTreeSet::new();
 
     let add_bond_between = |mol: &mut Molecule,
                             a: usize,
                             b: usize,
                             pb: PendingBondKind,
                             seen_pairs: &mut BTreeSet<(usize, usize)>,
-                            dir_bonds: &mut Vec<(usize, usize, bool)>|
+                            dir_bonds: &mut Vec<(usize, usize, bool)>,
+                            explicit_arom_bonds: &mut BTreeSet<usize>|
      -> Result<usize, ChemError> {
         if a == b {
             return Err(ChemError::new("Self-loop bond in SMILES"));
@@ -126,7 +128,11 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
                 BondKind::Single
             }
         };
-        Ok(mol.add_bond(a, b, kind))
+        let bi = mol.add_bond(a, b, kind);
+        if pb == PendingBondKind::Aromatic {
+            explicit_arom_bonds.insert(bi);
+        }
+        Ok(bi)
     };
 
     let set_bond = |cur_atom: Option<usize>,
@@ -263,6 +269,7 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
                         bond_to_use,
                         &mut seen_pairs,
                         &mut dir_bonds,
+                        &mut explicit_arom_bonds,
                     )?;
                     resolved_placeholders.insert(rc.placeholder_id, a);
                     if let Some(&ci) = atom_to_chiral_idx.get(&a) {
@@ -304,6 +311,7 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
                         pending_bond,
                         &mut seen_pairs,
                         &mut dir_bonds,
+                        &mut explicit_arom_bonds,
                     )?;
                     if let Some(&ci) = atom_to_chiral_idx.get(&prev) {
                         chiral_records[ci].slots.push(ChiralSlot::Atom(idx));
@@ -346,6 +354,7 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
                         pending_bond,
                         &mut seen_pairs,
                         &mut dir_bonds,
+                        &mut explicit_arom_bonds,
                     )?;
                     if let Some(&ci) = atom_to_chiral_idx.get(&prev) {
                         chiral_records[ci].slots.push(ChiralSlot::Atom(idx));
@@ -367,20 +376,41 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
         return Err(ChemError::new("Unclosed ring closure digit in SMILES"));
     }
 
-    // Validate that any aromatic bonds lie in rings and are kekulizable (rejects `c1cccc1`, `n1cccc1`, `cc`).
+    // Validate aromaticity:
+    // - An unwritten bond between two aromatic atoms outside a ring is a single bond (biaryls,
+    //   e.g. `c1ccccc1c1ccccc1`, `c1ccc(cc1)c1ccc[nH]1`, tetraphenylporphyrin).
+    // - Explicit `:` aromatic bonds outside rings, non-ring aromatic atoms (`cc`), and
+    //   unkekulizable aromatic rings (`c1cccc1`, `n1cccc1`) are still rejected.
     if mol.bonds.iter().any(|b| b.kind == BondKind::Aromatic)
         || mol.atoms.iter().any(|a| a.aromatic)
     {
-        if mol.bonds.iter().any(|b| b.kind == BondKind::Aromatic) {
-            let ring_bonds = super::stereo::perceive_ring_bonds(&mol);
-            if mol
-                .bonds
-                .iter()
-                .enumerate()
-                .any(|(bi, b)| b.kind == BondKind::Aromatic && !ring_bonds[bi])
-            {
-                return Err(ChemError::new("Aromatic bond outside ring in SMILES"));
+        let ring_bonds = super::stereo::perceive_ring_bonds(&mol);
+        let mut ring_atoms = vec![false; mol.atoms.len()];
+        for (bi, b) in mol.bonds.iter().enumerate() {
+            if ring_bonds[bi] {
+                ring_atoms[b.a] = true;
+                ring_atoms[b.b] = true;
             }
+        }
+        for (bi, b) in mol.bonds.iter_mut().enumerate() {
+            if b.kind == BondKind::Aromatic && !ring_bonds[bi] {
+                if explicit_arom_bonds.contains(&bi) {
+                    return Err(ChemError::new("Aromatic bond outside ring in SMILES"));
+                }
+                b.kind = BondKind::Single;
+            }
+        }
+        if mol
+            .atoms
+            .iter()
+            .enumerate()
+            .any(|(i, a)| a.aromatic && !ring_atoms[i])
+        {
+            return Err(ChemError::new(
+                "Invalid aromatic atom outside ring in SMILES",
+            ));
+        }
+        if mol.bonds.iter().any(|b| b.kind == BondKind::Aromatic) {
             let mut test = mol.clone();
             kekulize(&mut test)?;
             // Re-normalize aromatic flags from the kekulized form so all-aromatic inputs (e.g.

@@ -1673,3 +1673,156 @@ fn r5_blockers_2d_chair_quaternary_wedges_po_cip_and_porphine_parity() {
         ar_arom.aromatic_bonds.iter().filter(|&&x| x).count()
     );
 }
+
+fn r6_segments_cross(p1: (f64, f64), p2: (f64, f64), p3: (f64, f64), p4: (f64, f64)) -> bool {
+    let orient = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| -> f64 {
+        (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+    };
+    let o1 = orient(p1, p2, p3);
+    let o2 = orient(p1, p2, p4);
+    let o3 = orient(p3, p4, p1);
+    let o4 = orient(p3, p4, p2);
+    const EPS: f64 = 1e-6;
+    ((o1 > EPS && o2 < -EPS) || (o1 < -EPS && o2 > EPS))
+        && ((o3 > EPS && o4 < -EPS) || (o3 < -EPS && o4 > EPS))
+}
+
+fn r6_assert_clean_layout(label: &str, m: &Molecule) {
+    let mut min_len = f64::INFINITY;
+    let mut max_len = 0.0f64;
+    for b in &m.bonds {
+        let len = (m.atoms[b.b].x - m.atoms[b.a].x).hypot(m.atoms[b.b].y - m.atoms[b.a].y);
+        if len < min_len {
+            min_len = len;
+        }
+        if len > max_len {
+            max_len = len;
+        }
+    }
+    assert!(
+        (1.3..=1.8).contains(&min_len) && (1.3..=1.8).contains(&max_len),
+        "{label}: bond lengths out of [1.3, 1.8]: min={min_len:.3} max={max_len:.3}"
+    );
+
+    let mut crossings = 0usize;
+    for i in 0..m.bonds.len() {
+        let ba = &m.bonds[i];
+        let p1 = (m.atoms[ba.a].x, m.atoms[ba.a].y);
+        let p2 = (m.atoms[ba.b].x, m.atoms[ba.b].y);
+        for bb in &m.bonds[(i + 1)..] {
+            if ba.a == bb.a || ba.a == bb.b || ba.b == bb.a || ba.b == bb.b {
+                continue;
+            }
+            let p3 = (m.atoms[bb.a].x, m.atoms[bb.a].y);
+            let p4 = (m.atoms[bb.b].x, m.atoms[bb.b].y);
+            if r6_segments_cross(p1, p2, p3, p4) {
+                crossings += 1;
+            }
+        }
+    }
+    assert_eq!(
+        crossings, 0,
+        "{label}: found {crossings} crossing bond pairs"
+    );
+
+    let mut min_unbonded = f64::INFINITY;
+    for i in 0..m.atoms.len() {
+        for j in (i + 1)..m.atoms.len() {
+            if m.find_bond(i, j).is_some() {
+                continue;
+            }
+            let d = (m.atoms[j].x - m.atoms[i].x).hypot(m.atoms[j].y - m.atoms[i].y);
+            if d < min_unbonded {
+                min_unbonded = d;
+            }
+        }
+    }
+    assert!(
+        min_unbonded >= 1.0,
+        "{label}: closest unbonded pair too close: {min_unbonded:.3}"
+    );
+}
+
+#[test]
+fn r6_blockers_clean_2d_fused_macrocycles_and_biaryl_smiles() {
+    // 1. Valid biaryl SMILES must parse cleanly as single-bonded inter-ring connections.
+    for smi in [
+        "c1ccccc1c1ccccc1",
+        "c1ccc(cc1)c1ccc[nH]1",
+        "c1ccc(cc1)c1c2ccc(n2)c(c2ccccc2)c2ccc([nH]2)c(c2ccccc2)c2ccc(n2)c(c2ccccc2)c2ccc1[nH]2",
+    ] {
+        let m = parse_smiles(smi).unwrap_or_else(|e| panic!("biaryl failed to parse: {smi}: {e}"));
+        let ring_bonds = perceive_ring_bonds(&m);
+        assert!(
+            m.bonds
+                .iter()
+                .enumerate()
+                .all(|(bi, b)| ring_bonds[bi] || b.kind == BondKind::Single),
+            "expected non-ring inter-aryl bond to be Single for {smi}"
+        );
+    }
+    // Invalid aromatic strings must still be rejected.
+    for bad in ["cc", "c1cccc1", "n1cccc1", "c1ccccc1:c1ccccc1"] {
+        assert!(parse_smiles(bad).is_err(), "expected error for '{bad}'");
+    }
+
+    // 2. Clean 2D layout acceptance across >= 3 atom orders each:
+    //    bond lengths in 1.3..=1.8, 0 crossings, min unbonded atom dist >= 1.0.
+    let cases = [
+        ("triazole_ph", "c1ncc2cnn(-c3ccccc3)c2n1"),
+        ("me_thiol_triazole", "Cc1nc(S)c2cnn(-c3ccccc3)c2n1"),
+        ("benzothiazole_linker", "S=c1sc2ccccc2n1CCNc1ccccc1"),
+        ("fluoranthene", "c1ccc2c(c1)-c1cccc3cccc-2c13"),
+        ("6_hydroxyflavone", "Oc1ccc2oc(-c3ccccc3)cc(=O)c2c1"),
+        ("benzylaminopyrazolopyrimidine", "Cn1ncc2c(NCc3ccccc3)ncnc21"),
+        (
+            "porphine_kekule",
+            "C1=CC2=CC3=CC=C(N3)C=C3C=CC(=N3)C=C3C=CC(=CC1=N2)N3",
+        ),
+        (
+            "porphine_aromatic",
+            "c1cc2cc3ccc(cc4ccc(cc5ccc(cc1[nH]2)n5)[nH]4)n3",
+        ),
+        (
+            "tetraphenylporphyrin",
+            "c1ccc(cc1)c1c2ccc(n2)c(c2ccccc2)c2ccc([nH]2)c(c2ccccc2)c2ccc(n2)c(c2ccccc2)c2ccc1[nH]2",
+        ),
+        (
+            "protoporphyrin_ix",
+            "C=Cc1c(C)c2cc3nc(cc4[nH]c(cc5nc(cc1[nH]2)c(C)c5C=C)c(C)c4CCC(=O)O)c(CCC(=O)O)c3C",
+        ),
+        ("penicillin_g", "CC1(C)SC2C(NC(=O)Cc3ccccc3)C(=O)N2C1C(=O)O"),
+        ("acyclic_branched", "CCC(O)(CC)C(C)C"),
+    ];
+
+    let mut rng = 0x243f_6a88_85a3_08d3u64;
+    for (name, smi) in cases {
+        let base = parse_smiles(smi).unwrap_or_else(|e| panic!("{name} failed to parse: {e}"));
+        r6_assert_clean_layout(&format!("{name}[orig]"), &base);
+
+        let mut perm: Vec<usize> = (0..base.atoms.len()).collect();
+        for trial in 0..3 {
+            lcg_shuffle(&mut perm, &mut rng);
+            let mut mp = permute_molecule(&base, &perm);
+            clean_2d(&mut mp);
+            r6_assert_clean_layout(&format!("{name}[perm{trial}]"), &mp);
+        }
+    }
+
+    // Porphine Kekule and aromatic notations must yield equivalent bond-length geometry.
+    let pk = parse_smiles("C1=CC2=CC3=CC=C(N3)C=C3C=CC(=N3)C=C3C=CC(=CC1=N2)N3").unwrap();
+    let pa = parse_smiles("c1cc2cc3ccc(cc4ccc(cc5ccc(cc1[nH]2)n5)[nH]4)n3").unwrap();
+    let sorted_lens = |m: &Molecule| -> Vec<i64> {
+        let mut v: Vec<i64> = m
+            .bonds
+            .iter()
+            .map(|b| {
+                ((m.atoms[b.b].x - m.atoms[b.a].x).hypot(m.atoms[b.b].y - m.atoms[b.a].y) * 1000.0)
+                    .round() as i64
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(sorted_lens(&pk), sorted_lens(&pa));
+}
