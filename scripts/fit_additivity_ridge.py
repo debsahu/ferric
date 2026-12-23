@@ -2,7 +2,7 @@
 """Clean-room 9-head Pretsch-basis linear Ridge + Huber IRLS fitter for FERRIC.
 
 Provenance:
-- Open dataset: NMRShiftDB2 Open Content Data (CC0).
+- Open dataset: NMRShiftDB2 Open Content Data (CC0 / Open Content Data).
 - Basis literature: Grant & Paul (1964), Lindeman & Adams (1971),
   Pascual, Meier & Simon (1966), Pretsch, Buhlmann & Badertscher (2009).
 - Zero references to proprietary or GPL/AGPL tools.
@@ -28,15 +28,15 @@ from typing import Dict, List, Tuple
 import numpy as np
 
 HEADS: List[Tuple[str, int, List[float]]] = [
-    ("C13Sp3", 358, [1.0, 1.5, 2.5]),
-    ("C13Alkene", 160, [1.5, 2.5]),
-    ("C13CarbonylImine", 160, [1.0, 1.8]),
-    ("C13Aromatic", 380, [0.8, 1.4, 2.2]),
-    ("C13Sp", 80, [1.5, 2.5]),
-    ("H1Sp3CH", 358, [0.12, 0.20]),
-    ("H1AlkeneCH", 160, [0.18, 0.28]),
-    ("H1AromaticCH", 380, [0.10, 0.18]),
-    ("H1AldehydeAlkyneCH", 80, [0.15, 0.28]),
+    ("C13Sp3", 470, [1.0, 1.5, 2.5]),
+    ("C13Alkene", 172, [1.5, 2.5]),
+    ("C13CarbonylImine", 168, [1.0, 1.8]),
+    ("C13Aromatic", 456, [0.8, 1.4, 2.2]),
+    ("C13Sp", 136, [1.5, 2.5]),
+    ("H1Sp3CH", 470, [0.12, 0.20]),
+    ("H1AlkeneCH", 172, [0.18, 0.28]),
+    ("H1AromaticCH", 456, [0.10, 0.18]),
+    ("H1AldehydeAlkyneCH", 136, [0.15, 0.28]),
 ]
 
 SOLVENT_NAMES = ["CDCl3", "DMSO-d6", "CD3OD", "D2O", "Acetone-d6", "C6D6"]
@@ -362,7 +362,7 @@ def main() -> int:
         print(f"Embedded weights into {target}")
 
     report = {
-        "corpus": "NMRShiftDB2 Open Content Data (CC0)",
+        "corpus": "NMRShiftDB2 Open Content Data (CC0 / Open Content Data)",
         "input_file": str(input_path.name),
         "input_sha256": input_sha,
         "inchikey14_present_in_input": bool(seen_ik14),

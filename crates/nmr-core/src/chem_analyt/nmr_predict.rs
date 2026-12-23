@@ -2849,11 +2849,11 @@ impl AdditivityHead {
 
     pub fn n_features(self) -> usize {
         match self {
-            Self::C13Sp3 | Self::H1Sp3CH => 358,
-            Self::C13Aromatic | Self::H1AromaticCH => 380,
-            Self::C13Alkene | Self::H1AlkeneCH => 160,
-            Self::C13CarbonylImine => 160,
-            Self::C13Sp | Self::H1AldehydeAlkyneCH => 80,
+            Self::C13Sp3 | Self::H1Sp3CH => 470,
+            Self::C13Aromatic | Self::H1AromaticCH => 456,
+            Self::C13Alkene | Self::H1AlkeneCH => 172,
+            Self::C13CarbonylImine => 168,
+            Self::C13Sp | Self::H1AldehydeAlkyneCH => 136,
         }
     }
 }
@@ -3974,6 +3974,262 @@ pub fn extract_additivity_features(
             } else {
                 0.0
             };
+
+            // R9-2 Family 3 (358..370): geminal & beta poly-halogen nonlinear features.
+            let a_f = nbs
+                .iter()
+                .filter(|e| env.atoms[e.to].element == "F")
+                .count();
+            let a_cl = nbs
+                .iter()
+                .filter(|e| env.atoms[e.to].element == "Cl")
+                .count();
+            let a_br = nbs
+                .iter()
+                .filter(|e| env.atoms[e.to].element == "Br")
+                .count();
+            let mut b_f = 0usize;
+            let mut b_cl = 0usize;
+            let mut b_br = 0usize;
+            let mut b_oh = false;
+            let mut b_or = false;
+            let mut b_oco = false;
+            let mut b_n = false;
+            let mut b_halo = false;
+            let mut b_aryl = false;
+            let mut b_co = false;
+            let mut in_5ring_beta_o = false;
+            let mut a_oxime = false;
+            let mut a_imine = false;
+            let mut a_co_any = false;
+            for e in nbs {
+                let u = e.to;
+                if env.aromatic[u] {
+                    continue;
+                }
+                let u_el = env.atoms[u].element.as_str();
+                if env_is_carbonyl_c(env, u) {
+                    a_co_any = true;
+                } else if env.atoms[u].element == "C" {
+                    let has_dbl_n = env.edges[u]
+                        .iter()
+                        .find(|e2| e2.mark == "=" && env.atoms[e2.to].element == "N");
+                    if let Some(en) = has_dbl_n {
+                        let is_ox = env.edges[en.to]
+                            .iter()
+                            .any(|e3| e3.to != u && env.atoms[e3.to].element == "O");
+                        if is_ox {
+                            a_oxime = true;
+                        } else {
+                            a_imine = true;
+                        }
+                    }
+                }
+                for e2 in &env.edges[u] {
+                    let v = e2.to;
+                    if v == idx {
+                        continue;
+                    }
+                    let vel = env.atoms[v].element.as_str();
+                    match vel {
+                        "F" => {
+                            b_f += 1;
+                            b_halo = true;
+                        }
+                        "Cl" => {
+                            b_cl += 1;
+                            b_halo = true;
+                        }
+                        "Br" => {
+                            b_br += 1;
+                            b_halo = true;
+                        }
+                        "I" => b_halo = true,
+                        "O" => {
+                            if u_el == "C" && env_is_carbonyl_c(env, u) {
+                                b_co = true;
+                            } else if env.edges[v].len() == 1 {
+                                b_oh = true;
+                            } else if env.edges[v]
+                                .iter()
+                                .any(|e3| e3.to != u && env_is_carbonyl_c(env, e3.to))
+                            {
+                                b_oco = true;
+                            } else {
+                                b_or = true;
+                            }
+                            if r_sizes[2] && env_ring_info(env, v).0 {
+                                in_5ring_beta_o = true;
+                            }
+                        }
+                        "N" => b_n = true,
+                        "C" if env.aromatic[v] => b_aryl = true,
+                        _ => {}
+                    }
+                }
+            }
+            if a_f == 2 && a.h_count == 1 {
+                x[358] = 1.0;
+            }
+            if a_f == 2 && a.h_count == 0 {
+                x[359] = 1.0;
+            }
+            if a_f == 3 {
+                x[360] = 1.0;
+            }
+            if a_cl == 3 && a.h_count == 1 {
+                x[361] = 1.0;
+            }
+            if a_br == 3 && a.h_count == 1 {
+                x[362] = 1.0;
+            }
+            if (1..=3).contains(&b_f) {
+                x[362 + b_f] = 1.0;
+            }
+            if b_cl == 2 {
+                x[366] = 1.0;
+            } else if b_cl >= 3 {
+                x[367] = 1.0;
+            }
+            if b_br == 2 {
+                x[368] = 1.0;
+            } else if b_br >= 3 {
+                x[369] = 1.0;
+            }
+
+            // R9-2 Family 4 (370..426): Grant-Paul / Lindeman-Adams steric branching.
+            let ring_ctx = if r_sizes[3] {
+                1usize
+            } else if r_sizes[2] {
+                2usize
+            } else {
+                0usize
+            };
+            let h_b = (a.h_count as usize).min(3);
+            let mut is_alpha_to_3deg = false;
+            let mut is_beta_to_3deg = false;
+            for e in nbs {
+                let u = e.to;
+                if env.atoms[u].element != "C" || env.aromatic[u] {
+                    continue;
+                }
+                let u_cdeg = env.edges[u]
+                    .iter()
+                    .filter(|e2| env.atoms[e2.to].element == "C")
+                    .count()
+                    .clamp(1, 4);
+                x[370 + ring_ctx * 16 + h_b * 4 + (u_cdeg - 1)] += 1.0;
+                if u_cdeg == 3 {
+                    is_alpha_to_3deg = true;
+                }
+                for e2 in &env.edges[u] {
+                    let v = e2.to;
+                    if v == idx || env.atoms[v].element != "C" || env.aromatic[v] {
+                        continue;
+                    }
+                    let v_cdeg = env.edges[v]
+                        .iter()
+                        .filter(|e3| env.atoms[e3.to].element == "C")
+                        .count();
+                    if v_cdeg == 3 {
+                        is_beta_to_3deg = true;
+                    }
+                }
+            }
+            let gdists = heavy_ring_distances(env, idx, 4);
+            let gamma_heavy = (0..n).filter(|&u| gdists[u] == 3).count();
+            if gamma_heavy >= 1 {
+                x[418 + (gamma_heavy.min(4) - 1)] = 1.0;
+            }
+            x[422] = (gamma_heavy.min(6) as f64) / 6.0;
+            let q_cdeg = nbs
+                .iter()
+                .filter(|e| env.atoms[e.to].element == "C")
+                .count();
+            if r_sizes[3] && q_cdeg == 3 {
+                x[423] = 1.0;
+            }
+            if r_sizes[3] && is_alpha_to_3deg {
+                x[424] = 1.0;
+            }
+            if r_sizes[3] && is_beta_to_3deg {
+                x[425] = 1.0;
+            }
+
+            // R9-2 Family 5 (426..435): ring acetal / ketal (gem_O_O x {5, 6, acyclic} x h_count 2,1,0).
+            if alpha_o >= 2 {
+                let rs_b = if r_sizes[2] {
+                    0usize
+                } else if r_sizes[3] {
+                    1usize
+                } else {
+                    2usize
+                };
+                let hb = match a.h_count {
+                    2 => 0usize,
+                    1 => 1usize,
+                    _ => 2usize,
+                };
+                x[426 + rs_b * 3 + hb] = 1.0;
+            }
+
+            // R9-2 Family 6 (435..441): alpha-oxime vs alpha-imine vs alpha-carbonyl x (h==3 vs h<=2).
+            let h3_b = if a.h_count == 3 { 0usize } else { 1usize };
+            if a_oxime {
+                x[435 + h3_b] = 1.0;
+            }
+            if a_imine {
+                x[437 + h3_b] = 1.0;
+            }
+            if a_co_any {
+                x[439 + h3_b] = 1.0;
+            }
+
+            // R9-2 Family 10 (441..465): H1Sp3CH h_count (3,2,1) x 8 beta-heteroatom classes.
+            if (1..=3).contains(&a.h_count) {
+                let hi = (3 - a.h_count) as usize;
+                let base = 441 + hi * 8;
+                if b_oh {
+                    x[base] = 1.0;
+                }
+                if b_or {
+                    x[base + 1] = 1.0;
+                }
+                if b_oco {
+                    x[base + 2] = 1.0;
+                }
+                if b_n {
+                    x[base + 3] = 1.0;
+                }
+                if b_halo {
+                    x[base + 4] = 1.0;
+                }
+                if b_aryl {
+                    x[base + 5] = 1.0;
+                }
+                if b_co {
+                    x[base + 6] = 1.0;
+                }
+                if in_5ring_beta_o {
+                    x[base + 7] = 1.0;
+                }
+            }
+            // 465..470: targeted ethanol/alkane/ring interactions.
+            if a.h_count == 3 && b_oh {
+                x[465] = 1.0;
+            }
+            if a_f == 1 && b_f == 0 {
+                x[466] = 1.0;
+            }
+            if r_sizes[3] && a.h_count == 2 && is_alpha_to_3deg {
+                x[467] = 1.0;
+            }
+            if r_sizes[3] && a.h_count == 1 && q_cdeg == 3 {
+                x[468] = 1.0;
+            }
+            if r_sizes[2] && a_co_any && a.h_count == 2 {
+                x[469] = 1.0;
+            }
         }
         AdditivityHead::C13Aromatic | AdditivityHead::H1AromaticCH => {
             let in_5 = r_sizes[2];
@@ -4831,6 +5087,240 @@ pub fn extract_additivity_features(
                     }
                 }
             }
+
+            // R9-2 Family 1 (380..410): 5-ring di-/tri-heteroatom aromatic topology
+            // (1,3-oxazole, isoxazole, 1,3-thiazole, isothiazole, imidazole, pyrazole, tri/tetrazole)
+            // plus fused-to-6 variants.
+            if in_5 {
+                let is_pyrrole_n = |u: usize| -> bool {
+                    env.atoms[u].element == "N"
+                        && env.aromatic[u]
+                        && (env.atoms[u].h_count >= 1
+                            || env.edges[u].iter().any(|e| !env.aromatic[e.to]))
+                };
+                let n_pyr_5 = arom_ns_ring.iter().filter(|&&u| is_pyrrole_n(u)).count();
+                let n_py_5 = arom_ns_ring.len() - n_pyr_5;
+                let adj_to_el = |el: &str| {
+                    dist.iter()
+                        .enumerate()
+                        .take(n)
+                        .any(|(u, &du)| du == 1 && env.aromatic[u] && env.atoms[u].element == el)
+                };
+                let adj_to_py_n = arom_ns_ring
+                    .iter()
+                    .any(|&u| !is_pyrrole_n(u) && dist[u] == 1);
+                let adj_to_pyr_n = arom_ns_ring
+                    .iter()
+                    .any(|&u| is_pyrrole_n(u) && dist[u] == 1);
+                let fused_b = usize::from(n_bh_fused >= 2);
+                if r_o == 1 && n_py_5 == 1 && arom_ns_ring.len() == 1 {
+                    let o_u = (0..n)
+                        .find(|&u| env.aromatic[u] && dist[u] <= 3 && env.atoms[u].element == "O");
+                    let nu = arom_ns_ring[0];
+                    let o_n_adj =
+                        o_u.is_some_and(|ou| same_ring_arom_distances(env, ou, 3)[nu] == 1);
+                    if !o_n_adj {
+                        // 1,3-oxazole
+                        if adj_to_el("O") && adj_to_py_n {
+                            x[380 + fused_b] = 1.0; // C2
+                        } else if adj_to_el("O") {
+                            x[382 + fused_b] = 1.0; // C5
+                        } else if adj_to_py_n {
+                            x[384 + fused_b] = 1.0; // C4
+                        }
+                    } else if adj_to_py_n {
+                        x[386] = 1.0; // isoxazole C3
+                    } else if adj_to_el("O") {
+                        x[387] = 1.0; // isoxazole C5
+                    } else {
+                        x[388] = 1.0; // isoxazole C4
+                    }
+                } else if r_s == 1 && n_py_5 == 1 && arom_ns_ring.len() == 1 {
+                    let s_u = (0..n)
+                        .find(|&u| env.aromatic[u] && dist[u] <= 3 && env.atoms[u].element == "S");
+                    let nu = arom_ns_ring[0];
+                    let s_n_adj =
+                        s_u.is_some_and(|su| same_ring_arom_distances(env, su, 3)[nu] == 1);
+                    if !s_n_adj {
+                        // 1,3-thiazole
+                        if adj_to_el("S") && adj_to_py_n {
+                            x[389 + fused_b] = 1.0; // C2
+                        } else if adj_to_el("S") {
+                            x[391 + fused_b] = 1.0; // C5
+                        } else if adj_to_py_n {
+                            x[393 + fused_b] = 1.0; // C4
+                        }
+                    } else if adj_to_py_n {
+                        x[395] = 1.0; // isothiazole C3
+                    } else if adj_to_el("S") {
+                        x[396] = 1.0; // isothiazole C5
+                    } else {
+                        x[397] = 1.0; // isothiazole C4
+                    }
+                } else if r_o == 0 && r_s == 0 && arom_ns_ring.len() == 2 {
+                    let d_nn = same_ring_arom_distances(env, arom_ns_ring[0], 3)[arom_ns_ring[1]];
+                    if d_nn == 2 {
+                        // imidazole
+                        if adj_to_py_n && adj_to_pyr_n {
+                            x[398 + fused_b] = 1.0; // C2
+                        } else if adj_to_py_n {
+                            x[400 + fused_b] = 1.0; // C4
+                        } else if adj_to_pyr_n {
+                            x[402 + fused_b] = 1.0; // C5
+                        }
+                    } else if adj_to_py_n || adj_to_pyr_n {
+                        x[404 + fused_b] = 1.0; // pyrazole C3/C5
+                    } else {
+                        x[406] = 1.0; // pyrazole C4
+                    }
+                } else if arom_ns_ring.len() >= 3 {
+                    let adj_n_cnt = arom_ns_ring.iter().filter(|&&u| dist[u] == 1).count();
+                    x[407] = 1.0;
+                    if adj_n_cnt >= 2 {
+                        x[408] = 1.0;
+                    } else if adj_n_cnt == 1 {
+                        x[409] = 1.0;
+                    }
+                }
+            }
+
+            // R9-2 Family 2 (410..426): aromatic/conjugated 6-ring with endocyclic C=O
+            // (coumarin/pyrone/pyridone/quinolinone) x d_to_ring_CO (0..3) x (mono vs fused).
+            if in_6 && r_co >= 1 {
+                let d_rco = (0..n)
+                    .filter(|&u| {
+                        env.aromatic[u]
+                            && dist[u] <= 3
+                            && env.atoms[u].element == "C"
+                            && env.edges[u].iter().any(|e| {
+                                !env.aromatic[e.to]
+                                    && env.atoms[e.to].element == "O"
+                                    && e.mark == "="
+                            })
+                    })
+                    .map(|u| dist[u])
+                    .min()
+                    .unwrap_or(9);
+                let fused_b = usize::from(n_bh_fused >= 2);
+                if d_rco <= 3 {
+                    if r_o >= 1 {
+                        x[410 + fused_b * 4 + d_rco] = 1.0;
+                    }
+                    if !arom_ns_ring.is_empty() {
+                        x[418 + fused_b * 4 + d_rco] = 1.0;
+                    }
+                }
+            }
+
+            // R9-2 Family 7 (426..434): heterocumulene (-N=C=O, -N=C=S, -N=C=N-) x dist 0..3.
+            for (j, &dj) in dist.iter().enumerate().take(n) {
+                if !env.aromatic[j] || dj > 3 {
+                    continue;
+                }
+                for ej in &env.edges[j] {
+                    if env.aromatic[ej.to] || env.atoms[ej.to].element != "N" {
+                        continue;
+                    }
+                    for e2 in &env.edges[ej.to] {
+                        if e2.to == j || e2.mark != "=" || env.atoms[e2.to].element != "C" {
+                            continue;
+                        }
+                        let is_nco = env.edges[e2.to].iter().any(|e3| {
+                            e3.to != ej.to && e3.mark == "=" && env.atoms[e3.to].element == "O"
+                        });
+                        let is_ncs_or_ncn = env.edges[e2.to].iter().any(|e3| {
+                            e3.to != ej.to
+                                && e3.mark == "="
+                                && matches!(env.atoms[e3.to].element.as_str(), "S" | "N")
+                        });
+                        if is_nco {
+                            x[426 + dj] = 1.0;
+                        } else if is_ncs_or_ncn {
+                            x[430 + dj] = 1.0;
+                        }
+                    }
+                }
+            }
+
+            // R9-2 Family 9 (434..456): fused multi-aza & amino/EDG-naphthalene + purine/xanthine.
+            if n_bh_fused >= 2 {
+                let n_arom_fused = (0..n)
+                    .filter(|&u| {
+                        env.aromatic[u] && fused_dist[u] <= 4 && env.atoms[u].element == "N"
+                    })
+                    .count();
+                if in_6 && n_arom_fused >= 2 {
+                    for u in 0..n {
+                        if env.aromatic[u] && env.atoms[u].element == "N" {
+                            let sr = dist[u];
+                            let cr = fused_dist[u];
+                            if sr <= 3 {
+                                x[434 + sr] = 1.0;
+                            } else if (1..=4).contains(&cr) {
+                                x[438 + cr - 1] = 1.0;
+                            }
+                        }
+                    }
+                }
+                // Cross-ring distance to EDG (and specifically NH2/NR2) on fused 6,6 systems.
+                if in_6 {
+                    for u in 0..n {
+                        if !env.aromatic[u] || dist[u] <= 3 {
+                            continue;
+                        }
+                        let cr = fused_dist[u];
+                        if !(1..=4).contains(&cr) {
+                            continue;
+                        }
+                        for eu in &env.edges[u] {
+                            if let Some(sc) = arom_sub_class(env, u, eu.to, eu) {
+                                if matches!(sc, 0 | 1 | 4 | 5) {
+                                    x[442 + cr - 1] = 1.0;
+                                }
+                                if matches!(sc, 4 | 5) {
+                                    x[446 + cr - 1] = 1.0;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Purine / xanthine (>=3 fused ring N + ring C=O).
+                let n_rco_fused = (0..n)
+                    .filter(|&u| {
+                        env.aromatic[u]
+                            && fused_dist[u] <= 4
+                            && env.atoms[u].element == "C"
+                            && env.edges[u].iter().any(|e| {
+                                !env.aromatic[e.to]
+                                    && env.atoms[e.to].element == "O"
+                                    && e.mark == "="
+                            })
+                    })
+                    .count();
+                if n_arom_fused >= 3 && n_rco_fused >= 1 {
+                    x[450] = 1.0;
+                    let adj_n = nbs
+                        .iter()
+                        .filter(|e| env.aromatic[e.to] && env.atoms[e.to].element == "N")
+                        .count();
+                    if adj_n >= 2 {
+                        x[451] = 1.0;
+                    } else if adj_n == 1 {
+                        x[452] = 1.0;
+                    }
+                    if is_bh(idx) {
+                        x[453] = 1.0;
+                    }
+                    if nbs.iter().any(|e| {
+                        !env.aromatic[e.to] && env.atoms[e.to].element == "O" && e.mark == "="
+                    }) {
+                        x[454] = 1.0;
+                    }
+                    if a.h_count == 1 {
+                        x[455] = 1.0;
+                    }
+                }
+            }
         }
         AdditivityHead::C13Alkene | AdditivityHead::H1AlkeneCH => {
             if (a.h_count as usize) <= 2 {
@@ -5139,6 +5629,49 @@ pub fn extract_additivity_features(
                     }
                     if beta_aryl && a.h_count == 1 {
                         x[159] += inv_k;
+                    }
+                    // R9-2 Family 2 (160..172): enone_beta_disubstituted, enone_beta_deg, and
+                    // 6-ring conjugated lactone/lactam enones.
+                    let beta_c_subs = p_subs
+                        .iter()
+                        .filter(|&&ps| env.atoms[ps].element == "C")
+                        .count();
+                    if is_beta_ketone && a.h_count == 0 {
+                        x[160] += inv_k;
+                    }
+                    if is_beta_ketone && a.h_count == 1 {
+                        x[161] += inv_k;
+                    }
+                    if is_beta_ketone && a.h_count == 2 {
+                        x[162] += inv_k;
+                    }
+                    if is_alpha_ketone && a.h_count == 0 {
+                        x[163] += inv_k;
+                    }
+                    if is_beta_ketone {
+                        x[164 + beta_c_subs.min(2)] += inv_k;
+                    }
+                    if is_alpha_ketone && !in_ring && beta_c_subs >= 2 {
+                        x[167] += inv_k;
+                    }
+                    if in_ring && r_sizes[3] {
+                        let r_dists = heavy_ring_distances(env, idx, 4);
+                        let has_ring_o =
+                            (0..n).any(|u| r_dists[u] <= 3 && env.atoms[u].element == "O");
+                        let has_ring_n =
+                            (0..n).any(|u| r_dists[u] <= 3 && env.atoms[u].element == "N");
+                        if has_ring_o && is_alpha_ketone {
+                            x[168] += inv_k;
+                        }
+                        if has_ring_o && is_beta_ketone {
+                            x[169] += inv_k;
+                        }
+                        if has_ring_n && is_alpha_ketone {
+                            x[170] += inv_k;
+                        }
+                        if has_ring_n && is_beta_ketone {
+                            x[171] += inv_k;
+                        }
                     }
                 }
             }
@@ -5646,6 +6179,64 @@ pub fn extract_additivity_features(
             x[157] = if is_co && n_s_sgl >= 1 { 1.0 } else { 0.0 };
             x[158] = if is_cs && n_n_sgl >= 2 { 1.0 } else { 0.0 };
             x[159] = if is_cs && n_n_sgl == 1 { 1.0 } else { 0.0 };
+            // R9-2 Family 7 (160..168): heterocumulenes, oximes, conjugated lactones/lactams.
+            let is_nco = is_co && is_cn;
+            let is_ncs = is_cs && is_cn;
+            let is_ncn = is_cn
+                && nbs
+                    .iter()
+                    .filter(|e| e.mark == "=" && env.atoms[e.to].element == "N")
+                    .count()
+                    >= 2;
+            let is_oxime_any = is_cn
+                && nbs.iter().any(|e| {
+                    e.mark == "="
+                        && env.atoms[e.to].element == "N"
+                        && env.edges[e.to]
+                            .iter()
+                            .any(|e2| e2.to != idx && env.atoms[e2.to].element == "O")
+                });
+            let is_oxime_oh = is_cn
+                && nbs.iter().any(|e| {
+                    e.mark == "="
+                        && env.atoms[e.to].element == "N"
+                        && env.edges[e.to].iter().any(|e2| {
+                            e2.to != idx
+                                && env.atoms[e2.to].element == "O"
+                                && env.edges[e2.to].len() == 1
+                        })
+                });
+            x[160] = if is_nco { 1.0 } else { 0.0 };
+            x[161] = if is_ncs { 1.0 } else { 0.0 };
+            x[162] = if is_ncn { 1.0 } else { 0.0 };
+            x[163] = if is_oxime_oh { 1.0 } else { 0.0 };
+            x[164] = if is_oxime_any && !is_oxime_oh {
+                1.0
+            } else {
+                0.0
+            };
+            x[165] = if is_co && in_ring && r_sizes[3] && n_o_sgl >= 1 {
+                1.0
+            } else {
+                0.0
+            };
+            x[166] = if is_co && in_ring && r_sizes[3] && n_n_sgl >= 1 {
+                1.0
+            } else {
+                0.0
+            };
+            x[167] = if is_co
+                && nbs.iter().any(|e| {
+                    !env.aromatic[e.to]
+                        && env.atoms[e.to].element == "C"
+                        && env.edges[e.to].iter().any(|e2| {
+                            e2.to != idx && e2.mark == "=" && env.atoms[e2.to].element == "C"
+                        })
+                }) {
+                1.0
+            } else {
+                0.0
+            };
         }
         AdditivityHead::C13Sp | AdditivityHead::H1AldehydeAlkyneCH => {
             let is_nitrile = nbs
@@ -5924,6 +6515,104 @@ pub fn extract_additivity_features(
             x[77] = if is_ald && arom_ortho_oh { 1.0 } else { 0.0 };
             x[78] = if is_ald && d1_is_alk { 1.0 } else { 0.0 };
             x[79] = if is_ald && d1_branch { 1.0 } else { 0.0 };
+
+            // R9-2 Family 8 (80..129): C13Sp explicit subclass (7) x attached group (7).
+            let is_nco = nbs
+                .iter()
+                .any(|e| e.mark == "=" && env.atoms[e.to].element == "N")
+                && nbs
+                    .iter()
+                    .any(|e| e.mark == "=" && env.atoms[e.to].element == "O");
+            let is_ncs = nbs
+                .iter()
+                .any(|e| e.mark == "=" && env.atoms[e.to].element == "N")
+                && nbs
+                    .iter()
+                    .any(|e| e.mark == "=" && env.atoms[e.to].element == "S");
+            let is_isonitrile = nbs
+                .iter()
+                .any(|e| e.mark == "%" && env.atoms[e.to].element == "N")
+                && env.atoms[idx].formal_charge == -1;
+            let is_allene = nbs
+                .iter()
+                .filter(|e| e.mark == "=" && env.atoms[e.to].element == "C")
+                .count()
+                >= 2;
+            let sp_sub: Option<usize> = if is_alkyne && a.h_count == 1 {
+                Some(0)
+            } else if is_alkyne && a.h_count == 0 {
+                Some(1)
+            } else if is_isonitrile {
+                Some(3)
+            } else if is_nitrile {
+                Some(2)
+            } else if is_nco {
+                Some(4)
+            } else if is_ncs {
+                Some(5)
+            } else if is_allene {
+                Some(6)
+            } else {
+                None
+            };
+            if let Some(sc) = sp_sub {
+                // Inspect attached group (for NCO/NCS walk one step across =N-).
+                let mut att_nodes: Vec<usize> = d1.clone();
+                if is_nco || is_ncs {
+                    for e in nbs {
+                        if e.mark == "=" && env.atoms[e.to].element == "N" {
+                            for e2 in &env.edges[e.to] {
+                                if e2.to != idx {
+                                    att_nodes.push(e2.to);
+                                }
+                            }
+                        }
+                    }
+                }
+                for u in att_nodes {
+                    let g: Option<usize> =
+                        if matches!(env.atoms[u].element.as_str(), "F" | "Cl" | "Br" | "I") {
+                            Some(6)
+                        } else if env.aromatic[u] {
+                            Some(4)
+                        } else if env.atoms[u].element == "C"
+                            && env.edges[u].iter().any(|e2| {
+                                e2.to != idx && e2.mark == "=" && env.atoms[e2.to].element == "C"
+                            })
+                        {
+                            Some(5)
+                        } else if env.atoms[u].element == "C" {
+                            Some(match env.atoms[u].h_count {
+                                3 => 0,
+                                2 => 1,
+                                1 => 2,
+                                _ => 3,
+                            })
+                        } else {
+                            None
+                        };
+                    if let Some(gi) = g {
+                        x[80 + sc * 7 + gi] = 1.0;
+                    }
+                }
+            }
+
+            // R9-2 Family 10 (129..136): H1AldehydeAlkyneCH explicit subclass.
+            if is_formamide {
+                x[129] = 1.0;
+            } else if is_formate {
+                x[130] = 1.0;
+            } else if is_ald && d1.iter().any(|&u| env.aromatic[u]) {
+                x[132] = 1.0;
+            } else if is_ald && d1_is_alk {
+                x[133] = 1.0;
+            } else if is_ald {
+                x[131] = 1.0;
+            } else if is_alkyne && a.h_count == 1 {
+                x[134] = 1.0;
+            } else {
+                x[135] = 1.0;
+            }
         }
     }
     x
@@ -5942,601 +6631,762 @@ fn dot_linear(intercept: f64, weights: &[f64], feats: &[f64]) -> f64 {
 
 // Auto-generated on NMRShiftDB2 Open Content Data 80% scaffold train split.
 // Reproduce via scripts/fit_additivity_ridge.py (zero per-molecule overrides).
-const RIDGE_INTERCEPT_C13SP3: f64 = 225.757182;
-const RIDGE_WEIGHTS_C13SP3: [f64; 358] = [
-    103.377727,
-    58.953728,
-    -31.898811,
-    -130.432644,
-    105.149138,
-    -84.280698,
-    -3.718958,
-    -16.658417,
-    1.032518,
-    2.135059,
-    0.933575,
-    3.053528,
-    -0.132971,
-    -1.007887,
-    -0.132971,
-    0.828288,
-    2.044234,
-    0.149339,
-    0.616199,
-    -0.499286,
-    -0.872849,
-    -29.853264,
-    -29.281995,
-    -26.764850,
-    -30.137243,
-    -57.613046,
-    -26.617055,
-    -49.276646,
-    -54.509728,
+const RIDGE_INTERCEPT_C13SP3: f64 = 225.917903;
+const RIDGE_WEIGHTS_C13SP3: [f64; 470] = [
+    107.429942,
+    59.007921,
+    -34.204628,
+    -132.233236,
+    105.131790,
+    -85.726674,
+    -3.309905,
+    -14.820620,
+    1.711941,
+    3.095835,
+    -0.782764,
+    2.905929,
+    -0.114539,
+    0.777483,
+    -0.114539,
+    0.266042,
+    1.967091,
+    -0.660300,
+    0.574614,
+    -0.498873,
+    -0.651469,
+    -26.695488,
+    -25.229991,
+    -22.634954,
+    -25.781248,
+    -51.236030,
+    -23.165669,
+    -48.365181,
+    -53.756715,
     0.000000,
-    -18.466287,
-    -22.237202,
-    -26.174317,
-    -32.267059,
+    -13.504835,
+    -16.147455,
+    -19.260368,
+    -26.516425,
     0.000000,
-    -16.719720,
-    -57.446017,
-    -26.606504,
-    -23.560412,
-    -16.997003,
-    -18.636495,
-    -20.495598,
-    -16.607268,
-    -28.424866,
-    -23.500264,
-    -30.192862,
-    -28.648091,
-    -5.523752,
-    -18.795482,
-    -28.120398,
-    -44.264352,
-    -54.346071,
-    -70.770771,
-    -48.474389,
-    -35.596273,
-    -91.608582,
-    -106.979145,
-    4.002673,
-    3.047023,
-    2.767388,
-    2.585882,
-    3.328778,
-    3.854784,
-    4.231861,
-    4.124754,
-    3.031088,
-    2.122506,
-    -1.229523,
-    4.237728,
-    3.500244,
-    5.501575,
-    7.085886,
-    3.182584,
-    3.948978,
-    4.747680,
-    3.287549,
-    3.041629,
-    2.565720,
-    2.745864,
-    3.388239,
-    2.672393,
-    2.616968,
-    4.569350,
-    4.981034,
-    1.912581,
-    -0.742443,
-    5.210457,
-    5.344668,
-    6.809636,
-    4.578119,
-    3.079578,
-    4.406514,
-    1.010997,
-    -3.393990,
-    -3.372807,
-    4.316683,
-    -4.978230,
-    -5.128171,
-    -4.989882,
+    -14.032168,
+    -50.962965,
+    -30.694868,
+    -22.638612,
+    -16.485783,
+    -18.291793,
+    -19.925487,
+    -16.902147,
+    -28.364997,
+    -24.263684,
+    -30.733568,
+    -27.399328,
+    -4.838415,
+    -19.828967,
+    -26.521917,
+    -43.891056,
+    -53.933355,
+    -70.326389,
+    -48.377049,
+    -35.506992,
+    -92.307385,
+    -108.101846,
+    4.543923,
+    3.591495,
+    3.409699,
+    3.144568,
+    3.893861,
+    4.602208,
+    3.952258,
+    3.794955,
+    2.729522,
+    2.771041,
+    -0.754008,
+    4.904802,
+    4.202040,
+    5.987889,
+    7.508695,
+    3.796894,
+    4.627962,
+    3.022534,
+    2.417132,
+    2.008693,
+    2.166096,
+    2.290200,
+    3.378650,
+    2.587391,
+    2.602363,
+    4.390417,
+    5.174703,
+    1.901040,
+    -0.403204,
+    1.178638,
+    1.508053,
+    3.235824,
+    5.860112,
+    4.028295,
+    5.152654,
+    2.032406,
+    -2.051403,
+    -3.549644,
+    4.027048,
+    -4.572285,
+    -3.795892,
+    -3.563642,
     0.000000,
-    -1.873919,
-    -16.349264,
-    -0.824219,
-    -2.523958,
-    5.946678,
-    -1.303850,
-    -0.843181,
-    -0.673504,
-    -0.404737,
-    -1.057153,
-    -1.306185,
-    -0.820787,
-    -0.975257,
-    -0.872491,
-    -1.007301,
-    -0.833276,
-    -0.849782,
-    -0.902666,
-    -0.731524,
-    -0.511592,
-    -1.013410,
-    -0.516764,
-    -2.505268,
-    -2.225441,
-    -3.676735,
-    -2.755141,
-    -2.244558,
-    -2.651109,
-    -2.337679,
-    -2.236280,
-    -2.403885,
-    -2.044104,
-    -3.110401,
-    -2.384069,
-    -1.583110,
-    -0.559519,
-    0.778561,
-    -0.583566,
-    -1.117168,
-    0.514438,
-    1.515548,
-    0.098876,
-    0.114006,
-    0.094694,
-    0.058637,
-    0.258462,
-    -0.097631,
-    -17.257609,
-    -2.542179,
-    -0.587876,
-    -9.967301,
-    -6.003042,
-    -6.601563,
-    -16.697873,
-    -24.601822,
-    -1.040487,
-    -4.701809,
-    -4.088349,
-    -12.425189,
-    2.841239,
-    -2.718711,
-    -2.036790,
-    -1.027044,
-    2.296592,
-    -0.165046,
-    -0.059957,
-    3.266792,
-    1.007273,
-    0.118955,
-    -1.143065,
-    -34.250269,
-    -21.442831,
-    -29.936307,
-    -8.712922,
-    -5.754160,
-    -8.156960,
-    -11.602878,
-    -11.844727,
-    -16.588062,
-    -16.772271,
-    -5.032527,
-    -1.293990,
-    -49.241468,
-    -28.354235,
-    -38.927116,
-    -13.422535,
-    -12.615294,
-    -19.801192,
-    -21.783571,
-    -23.147182,
-    -28.581570,
-    -29.030589,
-    -17.265311,
-    -16.725759,
-    -51.802030,
-    -24.965085,
-    -35.500337,
-    -7.265489,
-    -14.016164,
-    -12.882767,
-    -29.900673,
-    -24.892208,
-    -29.051551,
-    -30.507255,
-    -18.981911,
-    -21.050225,
-    -50.686865,
-    -21.534624,
-    -30.721557,
-    1.280549,
-    -11.878734,
-    -13.505152,
-    -7.483650,
-    -24.186545,
-    -24.923682,
-    -27.476259,
-    -16.333297,
-    -18.376044,
-    -9.749592,
-    -4.585936,
-    1.928696,
-    5.835845,
-    0.250077,
-    -9.915064,
-    -2.939619,
+    0.091578,
+    -18.651503,
+    -4.236562,
+    -4.686982,
+    7.755099,
+    -1.075779,
+    -0.631840,
+    -0.436672,
+    -0.268796,
+    -0.876285,
+    -1.032236,
+    -0.717639,
+    -0.813484,
+    -0.723647,
+    -0.729846,
+    -0.658666,
+    -0.505315,
+    -0.640121,
+    -0.500251,
+    -0.140105,
+    -0.704243,
+    -0.134161,
+    -2.275392,
+    -1.950621,
+    -3.342937,
+    -2.515572,
+    -2.080296,
+    -2.324915,
+    -2.022254,
+    -1.950907,
+    -2.350573,
+    -1.819606,
+    -2.658364,
+    -1.824778,
+    -1.342890,
+    -0.408167,
+    0.823288,
+    -0.394415,
+    -0.863861,
+    0.782823,
+    1.377940,
+    0.124066,
+    0.063371,
+    0.116552,
+    0.045563,
+    0.294530,
+    -0.030009,
+    -16.112754,
+    -2.368740,
+    -1.537861,
+    -8.075485,
+    -5.832407,
+    -6.807268,
+    -16.935968,
+    -18.404931,
+    -0.570578,
+    -4.324269,
+    -4.519758,
+    -11.309776,
+    1.534559,
+    -2.374799,
+    -1.590622,
+    -1.079565,
+    2.248614,
+    -0.155367,
+    1.799931,
+    2.588995,
+    1.592036,
+    -0.850557,
+    -1.025006,
+    -35.827082,
+    -22.687644,
+    -31.691010,
+    -9.706916,
+    -5.245287,
+    -8.595848,
+    -11.543323,
+    -13.347830,
+    -18.196229,
+    -18.066831,
+    -9.029558,
+    -5.855221,
+    -46.113515,
+    -28.023781,
+    -39.306505,
+    -12.649010,
+    -13.003828,
+    -18.947702,
+    -21.759898,
+    -23.713975,
+    -25.555086,
+    -29.065752,
+    -17.111949,
+    -15.634140,
+    -47.300965,
+    -23.568830,
+    -34.734422,
+    -6.747016,
+    -14.324511,
+    -13.128727,
+    -29.949193,
+    -23.781096,
+    -23.711472,
+    -29.228424,
+    -17.508395,
+    -19.504589,
+    -38.992824,
+    -19.963567,
+    -29.697022,
+    2.581026,
+    -11.317430,
+    -13.261079,
+    -7.073975,
+    -23.041139,
+    -7.966296,
+    -25.760889,
+    -7.586128,
+    -9.969015,
+    -9.799411,
+    -4.696634,
+    0.180181,
+    2.642443,
+    -2.333342,
+    -8.295755,
+    -2.010578,
     0.000000,
-    -2.794074,
-    -3.807489,
-    0.000000,
-    0.000000,
-    8.106061,
-    -0.183042,
-    0.609295,
-    -0.236936,
-    0.438741,
-    0.840018,
-    0.512918,
-    -1.601181,
-    -2.248895,
-    -2.494858,
-    -0.014427,
-    0.000000,
-    -7.116749,
-    -3.438428,
+    -3.873150,
+    -2.934118,
     0.000000,
     0.000000,
-    -3.438428,
-    2.850552,
-    -0.919849,
-    -1.274875,
-    -1.462971,
-    -1.013989,
-    -0.929834,
-    -0.014427,
-    2.957256,
-    -0.587876,
-    -9.967301,
+    0.496607,
+    -3.662225,
+    0.178754,
+    -0.290064,
+    -0.100754,
+    0.774992,
+    0.383301,
+    -0.956281,
+    -2.285174,
+    -2.078555,
+    3.053780,
     0.000000,
-    -12.453577,
-    -6.003042,
-    -6.601563,
-    0.000000,
-    -2.977647,
-    1.274804,
-    -17.972677,
-    0.000000,
-    -7.287475,
-    -31.741648,
+    -6.837839,
+    -2.775508,
     0.000000,
     0.000000,
-    -2.123130,
-    16.096375,
-    -7.049542,
-    -26.304442,
-    -5.219886,
-    -9.354123,
-    -16.661990,
-    -15.292804,
-    -8.836361,
-    -18.541941,
-    -12.716806,
+    -2.775508,
+    1.237646,
+    0.446587,
+    -3.984364,
+    -1.427844,
+    -0.618829,
+    -0.549006,
+    3.053780,
+    0.780261,
+    -1.537861,
+    -8.075485,
     0.000000,
-    -4.985575,
-    -8.770511,
-    -12.949117,
-    -10.603107,
-    -15.163143,
-    -2.415205,
-    -9.595157,
-    -12.591460,
-    -7.008348,
-    -12.652221,
-    -12.772144,
-    3.254044,
-    -17.657465,
-    -33.202804,
+    -11.804437,
+    -5.832407,
+    -6.807268,
+    0.000000,
+    -2.263047,
+    0.862404,
+    -17.798372,
+    0.000000,
+    -7.460797,
+    -31.432796,
     0.000000,
     0.000000,
-    -2.765756,
-    -7.460875,
-    -14.452915,
-    -24.579332,
-    -2.599508,
-    -0.549942,
-    -0.284880,
-    2.841239,
-    0.935558,
-    0.198643,
-    -0.144816,
-    -0.639070,
-    -17.257609,
-    -2.542179,
-    -5.598053,
-    -5.150887,
-    -0.482943,
-    -0.685428,
-    -0.169471,
-    8.531034,
+    -3.772234,
+    16.406179,
+    -6.791786,
+    -25.727146,
+    -5.681922,
+    -9.568535,
+    -16.480199,
+    -15.292343,
+    -9.606430,
+    -18.950585,
+    -12.125480,
     0.000000,
-    -0.422018,
-    -1.188828,
-    1.466709,
-    0.531633,
-    1.175404,
-    -1.465377,
-    1.144605,
-    2.231084,
-    3.877100,
-    -1.331132,
-    -0.256387,
-    -1.997696,
-    -0.945501,
-    -0.660783,
-    3.055669,
-    -4.892438,
-    -2.901563,
-    1.165384,
-    -0.739694,
-    -1.174847,
-    1.197565,
-    0.004154,
-    -0.779576,
-    3.642014,
-    0.537513,
-    -2.338089,
-    -1.301015,
-    0.232400,
-    -1.058591,
-    -0.840913,
-    2.035888,
-    -1.756158,
-    0.113940,
-    -2.225086,
-    -2.347841,
-    -12.882767,
-    -13.505152,
-    -3.807489,
-    -2.939619,
+    -5.706441,
+    -9.914830,
+    -13.372158,
+    -9.117330,
+    -3.204499,
+    2.070176,
+    -5.535490,
+    -14.939616,
+    -5.839025,
+    -10.409303,
+    -11.116564,
+    2.192823,
+    -16.817090,
+    -28.655772,
+    0.000000,
+    0.000000,
+    -2.444871,
+    -6.730295,
+    -13.201657,
+    -22.389571,
+    -0.581677,
+    0.290966,
+    -0.768835,
+    1.534559,
+    0.854984,
+    0.337429,
+    -0.307620,
+    -0.636768,
+    -16.112754,
+    -2.368740,
+    -5.875115,
+    -5.456372,
+    -1.307072,
+    -1.694754,
+    -0.594673,
+    8.421560,
+    0.000000,
+    -0.313222,
+    -0.805444,
+    2.721895,
+    -1.020258,
+    1.486616,
+    -1.153365,
+    1.965080,
+    -1.051447,
+    4.896248,
+    -1.133541,
+    0.187159,
+    -0.663374,
+    -0.619881,
+    -0.230152,
+    2.811641,
+    -1.483099,
+    -2.779648,
+    1.211790,
+    -1.618583,
+    -1.577737,
+    0.835586,
+    -0.479519,
+    0.394124,
+    -0.929299,
+    1.011393,
+    -2.118373,
+    -0.782845,
+    0.105130,
+    -1.173604,
+    -0.884950,
+    2.446794,
+    1.460489,
+    0.376807,
+    -1.848743,
+    -2.963788,
+    -13.128727,
+    -13.261079,
+    -2.934118,
+    -2.010578,
+    -2.775508,
+    1.237646,
+    -8.075485,
+    -2.934118,
+    0.000000,
+    -1.928584,
+    -0.565495,
+    -4.340725,
+    5.617895,
+    7.884748,
+    5.949579,
+    7.934992,
+    -2.955751,
+    -5.333002,
+    -6.542674,
+    -7.489591,
+    -7.877594,
+    -8.656011,
+    -9.991845,
+    -11.676039,
+    -9.573059,
+    -9.087815,
+    -9.077567,
+    -8.641019,
+    -18.163394,
+    -17.012846,
+    -15.761726,
+    -13.576297,
+    -3.823668,
+    -5.422754,
+    -6.067929,
+    -8.429023,
+    -7.082322,
+    -8.262315,
+    -9.825448,
+    -8.147501,
+    -8.711082,
+    -8.709865,
+    -10.372926,
+    -6.282126,
+    0.000000,
+    0.000000,
+    0.000000,
+    0.000000,
+    -2.427495,
+    -4.824477,
+    -6.769411,
+    -8.822315,
+    -6.896447,
+    -8.021736,
+    -9.549521,
+    -8.427911,
+    -10.874257,
+    -10.420029,
+    -9.128410,
+    -7.147266,
+    0.000000,
+    0.000000,
+    0.000000,
+    0.000000,
+    0.186664,
+    0.503696,
+    0.319976,
+    0.204975,
+    -1.152754,
+    0.924229,
+    1.273765,
+    0.298197,
+    0.446587,
+    -1.483099,
+    1.533119,
+    0.109143,
+    3.524518,
+    1.287427,
+    -7.493408,
+    -6.166396,
+    -7.870645,
+    -0.939032,
+    3.992812,
+    5.931449,
+    10.132408,
+    -7.966296,
+    -13.643133,
+    2.152536,
+    3.462259,
+    2.893857,
+    2.476223,
+    8.625264,
+    1.313372,
+    -7.966296,
+    0.000000,
+    3.354604,
+    2.556155,
+    1.734346,
+    1.108876,
+    5.771773,
+    0.702181,
+    0.388053,
+    -1.332990,
+    1.925408,
+    -0.006507,
+    -0.558297,
+    -1.038254,
+    1.931236,
+    1.494585,
+    0.315811,
+    -1.357445,
+    2.152536,
+    0.787859,
+    0.695696,
+    0.130625,
+    2.273555,
 ];
 
-const RIDGE_INTERCEPT_C13ALKENE: f64 = 142.261419;
-const RIDGE_WEIGHTS_C13ALKENE: [f64; 160] = [
-    15.327676, 0.036863, -15.364539, -8.902228, 3.517695, 2.415482, -0.298301, 1.180197, -0.845294,
-    1.256994, 0.010845, -1.267838, -0.909779, 61.912067, 0.409286, 9.314202, -2.711772, 5.581025,
-    -8.519163, -4.797816, -6.763512, -23.227520, -6.130948, -15.906436, -7.348549, -10.042371,
-    -16.669255, -16.169717, -34.548741, 4.253642, 2.689883, -4.109060, -5.439098, -8.176916,
-    -6.827872, -14.916899, -10.129518, 0.681917, 13.040396, -13.118683, -23.634499, -50.498695,
-    -8.153950, -4.585385, -7.755840, -8.322375, -4.930354, 2.679527, -10.823283, -11.212342,
-    9.615115, 4.920064, 1.952801, -1.076456, 12.579025, -23.592678, -23.296037, -19.641123,
-    -19.031269, -27.299404, -35.576428, -16.498783, -23.654426, 7.333004, -27.106908, -7.971575,
-    -2.275616, 1.533917, -10.587897, 4.443274, -7.612545, -7.738366, -7.217475, 3.795261,
-    -8.848267, -8.152029, 6.948535, 10.489452, 1.474465, 0.914126, 13.124096, -31.321288,
-    -23.739811, -30.860951, -18.534071, -28.044788, -24.773621, -15.195930, -28.048795, 17.313801,
-    -25.159448, -7.222485, -3.063663, 1.696824, -24.172865, 6.801784, -5.963449, -6.352184,
-    -6.452376, 5.493405, -5.994345, -7.956448, 12.911572, 5.841124, 3.120984, 1.045583, 12.261436,
-    -25.163507, -22.027917, -24.379268, -13.435856, -26.833848, -22.767831, -16.471247, -23.064067,
-    8.214822, -22.886821, -4.428612, -0.104252, 6.197487, -8.091866, 3.209640, 0.821385, -2.711772,
-    0.000000, 0.311686, -6.646841, -0.375443, 2.003319, -3.632299, 2.598218, -2.274496, 5.747685,
-    3.292635, 3.669367, -0.336361, -2.018228, -5.887401, -2.770874, 0.458661, -2.742975, 0.169277,
-    -0.296241, -1.519369, 1.315182, -2.897243, -1.792455, 3.933472, -3.369733, -2.420934,
-    -6.256157, -6.123915, -8.902228, 3.517695, 2.415482, -0.298301, 1.180197, -4.521692, -5.593379,
-    0.145956,
+const RIDGE_INTERCEPT_C13ALKENE: f64 = 142.080418;
+const RIDGE_WEIGHTS_C13ALKENE: [f64; 172] = [
+    15.230972, 0.018661, -15.249632, -8.809676, 3.540040, 2.464034, -0.258045, 1.216935, -1.007487,
+    1.229623, -0.010626, -1.218997, -1.461440, 61.563463, 0.548266, 8.327454, -2.787764, 6.305205,
+    -8.426344, -4.646695, -6.089000, -23.046425, -6.055760, -16.034156, -7.357565, -9.803957,
+    -16.608221, -15.910891, -34.310138, 3.842733, 2.132227, -4.149955, -5.974302, -7.417808,
+    -6.364497, -15.305337, -9.639367, 0.436204, 13.080429, -13.010131, -23.518378, -50.426873,
+    -8.085384, -4.159846, -7.654648, -8.177711, -4.739259, 2.822677, -10.741916, -11.147521,
+    10.631141, 3.147481, 2.969992, -0.042753, 11.925876, -23.815553, -23.387015, -19.629233,
+    -19.083868, -27.071527, -35.349104, -16.500857, -23.198229, 6.629534, -27.035386, -7.919717,
+    -2.171638, 1.570994, -10.326519, 3.951316, -7.561311, -7.629348, -7.118710, 3.907471,
+    -8.977986, -8.368350, 8.460127, 7.048761, 2.567684, 1.900209, 12.506096, -31.147116,
+    -23.766572, -30.888099, -18.635979, -28.164862, -24.772693, -15.143204, -28.307185, 16.138506,
+    -25.161885, -7.025739, -2.976945, 1.835089, -24.055212, 6.345380, -5.955418, -6.290588,
+    -6.341649, 5.522000, -6.007843, -7.796876, 13.867344, 5.351285, 3.867955, 1.598557, 11.842444,
+    -25.240335, -21.956564, -25.629157, -13.562174, -26.736068, -22.830444, -16.655686, -23.383318,
+    7.285647, -22.895461, -4.467620, -0.064228, 5.978011, -8.014336, 3.233075, 0.709672, -2.787764,
+    0.000000, -0.853413, -7.256778, -0.819703, 2.281561, -3.532720, 2.806085, -2.973645, 6.342075,
+    1.322667, 3.777180, 0.279992, -0.709971, -5.866333, -2.772112, 0.386103, -2.791451, 0.141650,
+    -0.862279, -0.678985, 1.051742, -2.840122, -1.633346, 3.652266, -1.820628, -0.418349,
+    -7.144121, -3.666106, -8.809676, 3.540040, 2.464034, -0.258045, 1.216935, -4.384541, -5.598394,
+    0.268253, 3.251128, 0.980901, -2.909362, -1.349520, 0.000000, 1.209875, 0.112792, 2.583029,
+    -1.820628, -0.418349, 1.466556, -5.390282,
 ];
 
-const RIDGE_INTERCEPT_C13CARBONYLIMINE: f64 = 219.389965;
-const RIDGE_WEIGHTS_C13CARBONYLIMINE: [f64; 160] = [
-    -57.627423, -17.861839, -64.741212, -7.778889, 1.511011, 8.740916, 0.136880, -5.595461,
-    0.586940, -4.115001, -3.028868, 8.714288, -7.059976, -0.889456, 1.408473, 0.784570, -3.678904,
-    -0.218226, -0.218226, 4.567542, 1.602653, -0.280539, 0.511799, -4.594014, -0.853836, -3.385892,
-    14.605579, -3.415427, -3.195381, -3.209185, 2.618934, -8.960466, -12.183108, -13.185688,
-    -10.683392, -10.740537, -9.743472, -15.473652, -21.194356, -1.465844, 0.000000, -0.869803,
-    0.930552, 0.000000, 8.494720, 7.626975, 6.578652, 5.552155, 2.500376, 5.911236, 5.130546,
-    3.613006, 2.291922, -0.060508, 0.826063, 6.276032, 6.464899, 4.644859, 4.152663, 4.675366,
-    6.018660, 1.157402, 0.336177, -0.035672, 3.821182, -0.153581, 2.046151, 3.288471, -4.876652,
-    -14.801299, -1.061319, 2.327297, 1.421785, 2.373932, -3.447874, -0.009018, 1.457506, 3.525178,
-    -39.117638, -0.390264, 0.000000, 1.938351, 2.887456, -0.151929, 1.577303, 0.276956, -0.575350,
-    -0.356755, 0.802833, 0.672044, 1.492537, -2.940917, -4.533788, -0.024324, -2.941235, 0.638520,
-    1.511011, 1.654152, 1.860891, -0.085527, -1.773622, 0.802833, 0.276956, -0.748840, -10.568796,
-    -4.251495, 0.276956, -0.575350, -0.658267, 2.438139, -3.587518, 0.638520, 0.722358, -0.664090,
-    0.080475, 1.336134, 1.493183, -8.479702, 24.847721, 24.836091, -12.919157, -1.134146,
-    -13.062328, -15.931890, 4.567542, 2.425093, -0.761531, -4.362914, -2.006703, -0.044804,
-    -0.902708, 0.188981, 1.021290, -4.239729, 4.135125, -0.574065, -1.183092, -1.073942, 0.060749,
-    1.294437, -2.814957, -4.078695, 1.938351, 2.887456, -0.151929, 1.577303, -0.761531, -4.362914,
-    0.836255, -4.239729, -1.773622, -6.005267, 0.262023, -0.383791, 6.585411, 8.038386, -9.743472,
-    -4.302257, -15.110751, -12.608222,
+const RIDGE_INTERCEPT_C13CARBONYLIMINE: f64 = 205.707051;
+const RIDGE_WEIGHTS_C13CARBONYLIMINE: [f64; 168] = [
+    -32.998815, 7.176476, -39.714546, -6.032594, -10.922385, 8.632450, -0.201112, -5.642810,
+    0.272822, -4.746982, -3.317734, 8.795005, -7.032427, -0.693680, 1.441015, 0.808073, -4.816340,
+    -3.034229, -3.034229, 1.846327, 0.045542, -1.846060, -1.046231, -6.305370, -1.901336,
+    -4.470641, 9.657628, -9.016868, -8.793706, -7.767849, -2.760924, -14.247473, -17.465372,
+    -18.484338, -15.916690, -16.095910, -12.080833, -21.164747, -26.616442, -6.840760, 0.000000,
+    -1.399895, 0.398217, 0.000000, 8.410467, 7.544640, 6.487112, 5.462266, 2.406352, 5.814286,
+    5.031656, 3.364108, 2.067707, -0.220307, 0.643602, 6.193382, 6.381797, 4.554363, 4.058753,
+    4.587206, 5.934242, 1.085966, 0.278489, -0.096742, 3.729480, -0.237067, 1.971331, 3.206081,
+    -5.132858, -14.415356, -1.183523, 2.321356, 1.467607, 2.421037, -3.428823, 0.189094, 1.494283,
+    3.530511, -36.350041, -0.327932, 0.000000, 1.961332, 3.074674, 0.153175, 1.741444, 0.386161,
+    -1.297789, -0.077483, 0.925908, -0.125868, 1.746718, -2.820169, -4.490730, 0.039442, -2.860014,
+    0.721811, -10.922385, 1.716432, 1.888824, -0.027326, -1.159687, 0.925908, 0.386161, -0.641681,
+    -11.136195, -4.066767, 0.386161, -1.297789, -0.745961, 2.330615, -3.619152, 0.721811, 0.721637,
+    -1.117340, 0.204272, 0.991473, 1.503901, -8.228856, 24.718377, 25.036443, -13.023031,
+    -1.040296, -13.762257, -16.074890, 1.846327, -1.365577, -2.613264, -6.174956, -1.988192,
+    -0.042788, -0.915014, 0.225472, 1.026135, -6.371978, 4.127367, -0.568151, -1.187109, -1.007786,
+    -1.001678, 1.431524, -2.822101, -4.072954, 1.961332, 3.074674, 0.153175, 1.741444, -2.613264,
+    -6.174956, 0.825706, -6.371978, -1.159687, -4.872907, 0.276269, -0.376909, 7.566322, 8.749403,
+    -12.080833, -4.270361, -15.269208, -12.809207, -10.922385, -36.618226, -26.087697, -3.550946,
+    -2.481648, 2.043318, 1.763253, -0.312118,
 ];
 
-const RIDGE_INTERCEPT_C13AROMATIC: f64 = 148.615295;
-const RIDGE_WEIGHTS_C13AROMATIC: [f64; 380] = [
-    1.844271, -10.313419, 0.126084, -1.918290, 6.829034, 0.234902, -1.741192, -2.075252, -1.273326,
-    5.642060, -5.448175, -4.318419, 0.574122, -2.722512, -6.975126, 25.680218, 2.998103, 0.000000,
-    8.858644, 37.415677, -3.336556, -1.231228, 0.268227, 8.959537, -0.182581, -1.682301, -3.706264,
-    1.877578, 4.477637, -1.329817, 0.000000, 1.421922, -1.748551, -1.336965, -0.832299, 0.847354,
-    -5.015256, -1.757106, 20.414897, -12.737985, 0.825918, -7.871342, 22.027463, -13.735709,
-    0.258332, -6.772800, 17.990295, -10.321975, 0.715816, -4.986804, 12.782493, -7.208776,
-    0.434838, -2.952850, 9.372877, -14.502616, 0.242201, -9.833420, 11.301547, -10.118473,
-    0.400703, -5.090843, 1.015092, -8.721264, 0.169856, -4.196550, 6.073294, -11.507708, -0.097379,
-    -6.558510, 10.399912, -4.551593, 0.678653, 4.563558, 5.744396, -6.258469, 0.965046, 1.475724,
-    24.082443, -12.343909, 1.275142, -4.136040, -4.246575, -0.041215, 0.840059, -1.627167,
-    -15.269293, 2.568885, 0.983001, -0.892739, -39.144041, 7.873420, 1.186876, 0.066449, -6.903202,
-    -2.718069, 0.446603, 2.884212, -25.633246, 3.510728, 0.455003, 3.854112, -1.630088, 1.437422,
-    0.289621, 5.130507, -2.802619, -0.065990, -0.052987, 4.634046, -8.155299, 0.939670, -0.112367,
-    3.802687, -5.492131, -2.074082, 0.034791, 3.150316, -1.557625, 0.032094, 0.182554, -1.738195,
-    1.863990, -1.070805, 0.532595, 4.494566, 0.340133, 0.356492, -0.340846, -2.107014, 1.851220,
-    -1.250952, -0.431725, -1.203081, -2.040594, -1.397962, -0.226572, 0.320256, -14.976630,
-    3.032122, -0.371178, -0.065565, 5.987645, 1.197138, -0.498804, -0.356790, 1.643353, 4.304293,
-    2.739399, 0.245418, -4.323919, 5.101563, -0.646594, 1.380325, -0.550178, -1.552895, -1.687286,
-    -1.243881, 4.322368, 29.451103, 2.647824, 0.973620, 7.195643, -16.468657, 3.931659, 0.342860,
-    -11.343599, -8.001293, -3.879290, 2.333116, -8.314414, -12.668992, -0.716252, -8.629269,
-    0.510535, -12.596109, 0.461646, -2.123960, 2.188683, -8.759512, -1.614085, -0.157974, 1.336157,
-    0.450375, -2.693148, -6.330693, -0.431466, -4.083648, 0.310310, -3.304754, 4.604947, 0.275747,
-    1.501301, -0.142229, 0.202555, -1.226944, -0.032722, 0.813308, -1.913281, -2.688097, -0.327409,
-    -0.312902, -2.489977, -5.558643, 2.231848, 9.961836, 1.240224, -1.657726, -4.810776, -4.087882,
-    5.928188, 0.000000, 0.000000, 0.000000, -8.621893, 0.237479, -1.518483, 0.861226, -2.465608,
-    -21.005291, -1.646640, -4.970462, -3.536638, -35.195009, -2.551271, -3.119066, -15.444245,
-    -8.912832, 9.919569, 1.053129, -1.299185, 2.059174, -0.058621, -4.246512, 0.248421, -0.327502,
-    -3.525705, 0.183261, 0.062166, -5.524360, -0.340312, -1.466015, -0.009185, -1.715480,
-    -5.056419, -0.762915, 0.063020, 0.234902, -1.741192, 0.737637, -1.275883, -0.899313, 0.000000,
-    4.840211, -2.009365, 7.981138, 0.000000, 3.926277, -0.011549, -0.139523, 0.000000, 23.865853,
-    -5.038652, 1.397830, 0.000000, -21.669931, -4.344410, 1.918106, 8.858644, 4.322368, -1.257783,
-    3.006179, 0.000000, 0.889811, -1.940520, 1.050194, 0.000000, 0.000000, -2.993790, -1.555604,
-    0.000000, 0.000000, -2.818440, -0.576981, 0.000000, 0.000000, -7.162461, -2.225977, 0.000000,
-    0.000000, -0.629237, -0.759873, 0.000000, 0.000000, -6.915583, -1.249738, 3.398864, 0.898118,
-    -5.511945, -3.104341, 3.271615, 2.051193, -4.284625, 1.748213, -0.899149, -4.859581, -2.480670,
-    -1.194077, 3.635520, -6.921747, -4.283715, -3.399612, 3.896443, 0.761541, -5.226694, 1.538458,
-    -0.817032, -3.899931, 0.866585, -1.419591, -1.248100, -5.591573, -4.199871, -3.429340,
-    -5.791982, -11.919371, 0.000000, 0.000000, 1.020391, 1.384931, -0.950570, -0.111228, 0.384850,
-    0.346435, 0.540430, -0.267719, 0.548614, 0.139425, 1.610496, 1.216985, -0.632057, 0.866242,
-    -0.010078, 0.216013, -0.669234, -0.483110, -0.376018, -0.796633, 0.957901, 0.113974, 0.505274,
-    -0.011598, 0.287716, -0.579695, 0.326439, -0.295267, -0.227570, -0.397011, 1.009438, -0.289203,
-    0.904089, -0.082238, 0.291150, 0.404188, -0.134960, 0.553930, 0.092980, -0.383890, 1.172489,
-    0.516056, 0.685504, -0.779021, 0.617775, 0.195733, -0.045860, -0.703141, -0.547782, -0.521225,
-    0.945930, 1.598537,
+const RIDGE_INTERCEPT_C13AROMATIC: f64 = 148.412961;
+const RIDGE_WEIGHTS_C13AROMATIC: [f64; 456] = [
+    1.861752, -10.072856, 0.040309, -1.908288, 6.817593, 0.239055, -1.303814, -0.983624, -1.203428,
+    3.744694, -5.121465, -3.544704, 0.711994, -5.782792, -7.065825, 23.434481, 1.742308, 0.000000,
+    8.159721, 40.147204, -3.634487, 1.701062, -0.042298, 6.293979, 0.560744, -6.074553, -1.531440,
+    2.098208, 3.275758, -1.213574, 0.000000, 1.233361, -2.052810, -1.759979, -1.259845, 0.787011,
+    -1.006152, -1.723935, 20.432572, -12.779664, 0.850845, -7.941389, 22.020701, -13.763436,
+    0.254426, -6.835257, 17.976124, -10.346404, 0.706560, -5.004489, 12.745303, -7.217213,
+    0.426630, -2.978362, 9.413561, -14.544496, 0.238582, -9.856229, 11.209779, -10.239417,
+    0.418660, -5.241605, 1.186398, -9.023595, 0.094442, -4.427476, 6.058201, -11.508188, -0.051654,
+    -6.497493, 10.361345, -4.571238, 0.686422, 4.616584, 5.719027, -6.336075, 0.968761, 1.486058,
+    24.057188, -12.363982, 1.277148, -4.135360, -4.256670, -0.064813, 0.837067, -1.637755,
+    -15.318948, 2.546355, 0.989408, -0.909414, -39.092797, 7.844584, 1.164506, 0.135069, -6.994514,
+    -2.750413, 0.408970, 2.896179, -25.685192, 3.491296, 0.462800, 3.848831, -1.646544, 1.410887,
+    0.314132, 5.146106, -2.799543, -0.085753, -0.049393, 4.635049, -8.244970, 0.903516, -0.113832,
+    3.805164, -5.488890, -2.093884, 0.008048, 3.110534, -1.640700, -0.016257, 0.216765, -1.776731,
+    1.732455, -1.104196, 0.543007, 4.442139, 0.265196, 0.337005, -0.324800, -2.138285, 1.845023,
+    -1.282816, -0.430007, -1.207391, -2.095806, -1.397037, -0.233679, 0.360255, -15.008724,
+    3.017556, -0.377830, -0.056187, 6.682460, 0.813301, -0.264056, -0.379066, 2.100874, 3.705471,
+    2.964713, 0.259518, -4.274667, 5.052638, -0.646883, 1.398602, -0.495758, -1.631512, -1.462387,
+    -1.184507, 5.424709, 26.214495, 3.127656, 1.012820, 3.169150, -9.306136, 3.942095, 1.962911,
+    -11.171093, -8.000603, -3.428959, 2.134837, -2.892124, -5.619655, -4.841174, -11.286768,
+    -1.494256, -9.497064, -1.800538, -0.685084, 1.619350, -8.472647, -1.612215, 1.267135, 0.845802,
+    0.027505, -2.442403, -7.842901, 0.081173, -4.096175, -0.654730, -2.856089, 4.117320, 0.651770,
+    1.518262, 4.301968, -3.155862, -2.946275, -1.849583, 0.685362, -0.233607, -2.840751, -0.229094,
+    -0.947842, -1.969909, -5.364923, 2.107469, 10.080385, 1.820219, -1.395474, -4.674408,
+    -5.835977, 5.448556, 0.000000, 0.000000, 0.000000, -7.306176, 0.555208, -1.607637, 1.594783,
+    -2.752116, -20.044166, -3.367361, -4.977437, -2.835187, -32.295589, -3.193842, -1.535866,
+    -15.542643, -8.945173, 10.441996, 0.580697, -2.923752, -1.485930, -3.807383, -7.565190,
+    4.160918, -1.469167, -7.460278, 1.082750, 0.481791, -2.891772, -0.345371, -1.974854, 0.020546,
+    -1.735455, -5.635682, -1.397738, -0.066706, 0.239055, -1.303814, -0.252231, -1.473136,
+    -0.819650, 0.000000, 6.629464, -3.113956, 7.762588, 0.000000, 2.873534, 0.478230, -0.333087,
+    0.000000, 23.339065, -1.829261, 1.571170, 0.000000, -18.447485, -1.155614, 1.808018, 8.159721,
+    5.424709, -0.903089, 2.881444, 0.000000, -0.477323, -1.603859, 1.002425, 0.000000, 0.000000,
+    -2.932814, -1.511565, 0.000000, 0.000000, -2.918564, -0.581270, 0.000000, 0.000000, -4.352439,
+    -2.127689, 0.000000, 0.000000, 0.756219, -0.655282, 0.000000, 0.000000, -3.806191, -0.526292,
+    0.896002, 1.210389, -5.373638, -4.286014, 3.162265, 1.969392, -3.639527, 1.525227, -0.733737,
+    -4.797905, -2.417799, -0.938823, 1.385517, -4.163943, -4.222765, -3.744335, 4.447569, 0.623787,
+    -4.289259, 1.545917, -0.949197, -3.674742, 0.805584, -1.535056, -2.945968, -4.635000,
+    -1.877870, -3.419853, -4.392619, -8.855111, 0.000000, 0.000000, 0.983097, 1.486200, -0.984027,
+    -0.086994, 0.359772, 0.363737, 0.715372, -0.215353, 0.581968, 0.160430, 1.645595, 1.166953,
+    -0.687567, 0.731605, -0.016287, 0.337689, -0.447208, -0.274769, -0.092475, -0.999126, 1.185419,
+    0.463014, 0.436004, -0.088787, 0.479766, -0.539623, -0.101755, -0.199730, -0.179899, -0.356730,
+    1.163315, -0.775770, 0.940626, -0.054970, 0.303293, 0.993137, -0.685288, 0.320069, -0.123893,
+    -0.591770, 1.105926, 0.533391, 0.629383, -0.693191, 0.592858, 0.195322, -0.069795, -0.604781,
+    -0.580730, -0.509439, 0.947102, 1.517157, 4.783111, 7.685946, -5.630687, -4.003501, -13.723110,
+    -2.093933, 14.247925, 15.794601, -6.547699, 4.062164, 8.411609, -3.547578, -2.118005,
+    -1.809665, -0.579764, 12.659452, 25.831629, 4.351673, -5.867696, 0.638104, -9.359388,
+    -4.533696, -5.261368, -4.781044, 2.286760, 1.860766, -4.079836, -5.523359, 9.373889, 4.121698,
+    1.508084, -7.265824, 4.695953, -7.357363, 0.578046, -3.373195, -2.406206, 0.394843, 2.547749,
+    -3.513374, 3.101062, -9.573686, 2.085422, -3.716823, -0.602695, -0.756720, -2.891772, 4.851650,
+    0.633394, 2.007859, -7.483366, 5.950048, 0.774821, 2.860136, 0.000000, 1.217313, -0.435809,
+    -0.481993, 2.636148, -1.207716, -0.061370, 0.510654, 0.000000, -5.038645, -0.858907, -0.007759,
+    0.000000, 4.492948, 2.218430, 0.532797, 0.216136, -0.031510, -0.317257, -1.562510, -2.740427,
+    -0.798105,
 ];
 
-const RIDGE_INTERCEPT_C13SP: f64 = 117.096770;
-const RIDGE_WEIGHTS_C13SP: [f64; 80] = [
-    8.481952, -8.481952, 0.000000, 0.000000, 0.000000, 5.000653, -5.000653, 13.285498, -1.690652,
-    -1.460806, -6.741364, -4.123700, -9.996704, -16.191742, -5.606918, -7.174792, -3.987986,
-    -7.146411, -10.096692, -7.383247, -7.217474, 0.000000, 0.179235, -10.432092, -3.701148,
-    -11.774064, -14.434280, -7.447498, -14.222545, 0.000000, 14.398130, 7.791100, -10.708493,
-    -42.653813, -21.286749, -3.106505, 1.328861, 7.274856, -2.960571, 2.509508, 3.736474, 0.333680,
-    -2.471232, 0.554272, -2.104051, -4.647844, 0.967854, -3.984714, -3.087940, -2.556903,
-    -2.867731, -0.336126, -5.000653, -3.481299, -5.000653, -3.481299, 1.526405, -2.479992,
-    -0.599319, -10.301719, -9.825117, 0.000000, 0.000000, 0.000000, -5.741963, -4.266393, 0.741310,
-    -2.479992, 0.527620, -0.727163, -2.361777, 0.090073, -0.186787, 0.934150, -31.173077, 0.000000,
-    0.000000, 0.000000, 0.000000, 0.000000,
-];
-
-const RIDGE_INTERCEPT_H1SP3CH: f64 = 8.727206;
-const RIDGE_WEIGHTS_H1SP3CH: [f64; 358] = [
-    0.000000, 6.680522, 2.373326, -3.115597, 6.157386, -4.681276, -0.033432, -0.892207, 0.399313,
-    0.227927, -0.090973, 0.190672, 0.059938, 0.000000, 0.059938, -0.020614, -0.042813, 0.146499,
-    0.243707, -0.076078, -0.035267, -1.479085, -1.528446, -1.542521, -1.161735, -2.840212,
-    -0.595509, -2.029282, -2.084163, 0.000000, -0.684136, -1.155584, -0.681292, -0.648071,
-    0.000000, -0.541735, -2.286233, -0.841557, -0.947642, -0.811884, -0.664944, -0.451600,
-    -0.893357, -1.416635, -1.315575, -1.198995, -0.822142, -0.238960, -0.498614, -1.173961,
-    -1.582187, -1.678743, -1.313275, -1.822052, -1.795642, -4.474886, -5.353511, -0.115799,
-    -0.096084, -0.014006, 0.306604, 0.105026, 0.032152, 0.187453, 0.146730, 0.227539, 0.133242,
-    0.064127, 0.137030, 0.181625, 0.118822, 0.632179, 0.149953, 0.275714, 0.046657, 0.103506,
-    0.279894, 0.239775, 0.150069, 0.129454, 0.209676, 0.085210, 0.236351, 0.605560, 0.404076,
-    0.129359, 0.293695, 0.397918, 0.395423, 0.213486, 0.266728, 0.226837, 0.031894, -0.454186,
-    -0.554573, -0.583018, -0.128047, -0.511946, -0.250062, 0.317689, -0.246043, 0.191656,
-    -0.143196, -0.236864, -0.191345, -0.035988, -0.041396, 0.007166, 0.102171, 0.027247, 0.107605,
-    0.063562, 0.078230, 0.211634, 0.111160, 0.125874, 0.050646, 0.049346, 0.037814, 0.214229,
-    0.118283, 0.013948, 0.027250, 0.034297, -0.002190, 0.060550, 0.037311, 0.029723, 0.051553,
-    -0.005421, 0.131687, 0.136214, 0.169610, 0.042762, 0.097420, 0.130219, 0.145911, 0.112178,
-    0.105758, 0.119643, -0.026373, -0.024725, 0.013128, 0.019799, 0.014776, -0.004822, 0.004002,
-    -1.049808, -0.236725, -0.450930, 0.000000, -0.269804, -0.152864, -0.426792, -0.964837,
-    -0.070348, -0.365328, -0.303256, 0.000000, -0.098326, -0.174638, -0.163195, -0.118063,
-    0.146004, -0.008106, -0.201907, 0.118996, -0.095063, -0.090513, -0.288119, 0.000000, 0.000000,
+const RIDGE_INTERCEPT_C13SP: f64 = 139.561526;
+const RIDGE_WEIGHTS_C13SP: [f64; 136] = [
+    2.841525, -2.841525, 0.000000, 0.000000, 0.000000, 4.260089, -4.260089, 11.389257, 0.649925,
+    -3.448399, -16.338811, 0.007973, -7.622990, -30.465759, -3.988618, -5.812517, -6.431499,
+    -6.975504, -10.348437, -7.816666, -14.952345, 0.000000, -15.136885, -21.548697, -18.103026,
+    -25.832969, -17.348665, -13.725491, -17.583982, 0.000000, 15.027965, 8.982451, -9.398839,
+    -43.087698, -32.965890, -1.556071, -7.428096, 0.473697, -12.178808, -8.118170, -7.448951,
+    -10.612438, -11.927393, -8.703525, -12.355267, -14.824861, -7.532337, -12.165523, -12.253724,
+    -11.306608, -13.082928, -10.268094, -4.260089, 1.418564, -4.260089, 1.418564, 2.980575,
+    -3.225643, -3.707566, -6.575492, -12.293565, 0.000000, 0.000000, 0.000000, -4.487331,
+    -1.334769, 0.227242, -3.225643, 0.274718, -0.867767, -2.453353, -7.076026, 3.395528, -1.102533,
+    -28.476121, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+    -4.260089, 0.000000, 0.000000, 0.000000, -14.538350, -17.218475, -8.557087, 5.631495,
+    -3.225643, -11.245742, -28.476121, -1.800460, -13.423418, -3.850139, 3.157700, -6.575492,
+    3.622752, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
     0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
-    0.000000, -2.363171, -1.325271, -1.993943, -0.686257, -0.607446, -0.517669, -0.122748,
-    -1.068751, -1.025888, -1.270378, -0.761162, -0.479167, -2.747124, -1.387734, -1.926893,
-    -0.609934, -0.660708, -1.161073, -0.476836, -1.374440, -1.260908, -1.582058, -1.191079,
-    -1.026716, -2.580294, -1.056422, -1.570084, 0.122231, -0.314033, 0.000000, -0.713690,
-    -1.174502, -0.882287, -1.261009, -0.887972, -0.780350, 0.000000, -0.620544, 0.017346, 0.517430,
-    0.000000, -0.239008, -0.183660, 0.000000, 0.000000, -0.152864, 0.000000, 0.000000, 0.208116,
-    0.564154, -0.038618, 0.163338, -0.145924, 0.151365, -0.117126, 0.109466, 0.078577, 0.096785,
-    0.056490, 0.000000, 0.000000, -0.450930, 0.000000, 0.000000, -0.450930, 0.000000, 0.087282,
-    0.000000, 0.092068, -0.083215, 0.019173, 0.056490, -0.272101, -0.450930, 0.000000, 0.000000,
-    -0.583986, -0.269804, -0.152864, 0.000000, -0.096159, 0.302207, -0.728999, 0.000000, -1.313275,
-    0.000000, 0.000000, 0.000000, -0.405272, 0.214731, -1.264539, 0.000000, -0.082547, -0.389727,
-    -1.542973, 0.000000, -0.437040, -1.049957, -0.360246, 0.000000, -0.519202, -1.128181,
-    -0.445960, 0.000000, -0.874868, -0.600297, -0.364540, 0.000000, -0.173265, -0.429897,
-    -0.602385, 0.000000, -0.676408, -1.102667, 0.000000, 0.000000, -0.419796, -0.940246, -1.598264,
-    0.000000, -0.142563, -0.061430, 0.029798, -0.098326, -0.035105, 0.020610, -0.015514, -0.259322,
-    -1.049808, -0.236725, -0.240722, -0.129565, -0.366409, -0.143508, -0.097007, 0.410245,
-    0.000000, -0.299751, 0.265953, 0.172174, 0.463393, -0.224554, 0.053967, -0.079219, 0.000000,
-    -0.416810, -0.072435, 0.093779, 0.092388, -0.179567, -0.004609, 0.029469, 0.120834, -0.217920,
-    0.078914, 0.141575, -0.062031, 0.099447, 0.019948, -0.052653, -0.343623, 0.031860, -0.206314,
-    0.004393, -0.063419, 0.066447, 0.005889, -0.161719, 0.471184, 0.039303, -0.138017, -0.479079,
-    -0.043872, 0.000000, -0.152864, -0.183660,
+    0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+    0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, -4.260089,
+    4.260089,
 ];
 
-const RIDGE_INTERCEPT_H1ALKENECH: f64 = 5.939465;
-const RIDGE_WEIGHTS_H1ALKENECH: [f64; 160] = [
-    0.000000, 0.650984, -0.650984, 0.000000, 0.152482, 0.103248, 0.041521, -0.021715, 0.275536,
-    0.097851, -0.080573, -0.017278, -0.031658, 0.000000, -0.201825, -0.083471, -0.208658,
-    -0.083529, -0.661175, -0.670838, -0.024856, -0.611594, 0.176678, 0.491925, 0.127889, -0.203612,
-    -0.104064, -0.022038, -0.232216, 0.338988, -0.003527, -0.277352, 0.865293, 0.433700, 0.410165,
-    0.195365, 1.241070, 0.721944, -0.088135, -0.276073, 0.070843, 0.296777, 0.010900, 0.127361,
-    -0.544858, -0.395986, -0.082017, 0.428049, -0.001380, 0.139579, 0.146316, 0.633712, 0.196455,
-    0.225802, -0.241619, -0.722944, -1.052906, 0.000000, 0.625467, -0.005601, -0.366947, 0.603339,
-    -0.399538, 0.223912, 0.000000, 0.008437, 0.210237, 0.000000, 1.008279, 0.814361, 0.257736,
-    -0.385676, -0.333452, 0.141300, -0.366456, 1.029658, -0.080505, 0.134045, -0.086886, 0.231773,
-    0.050584, -0.494966, -0.594787, -0.755535, 0.582775, -0.693726, 0.433337, -0.190209, 0.000000,
-    0.000000, 0.000000, 0.050777, 0.330110, 0.548375, 1.256656, 0.099847, -0.377310, -0.217986,
-    -0.084363, 0.223094, 0.046805, -0.056180, 0.192639, 0.585052, 0.361792, 0.298750, 0.301747,
-    -0.447578, -0.879342, -0.193951, -0.225705, -0.544050, -0.303914, 0.203124, -0.413467,
-    1.001061, -0.220115, 0.235256, 0.385444, 0.608130, 0.306784, 0.532255, 0.679885, -0.208658,
-    0.000000, 0.470674, 0.076798, 0.309360, -0.075182, 0.047495, 0.242474, 0.088586, 0.450376,
-    -0.782384, -0.146327, -0.359960, 0.428943, -0.455027, 0.212368, 0.023045, 0.122725, 0.009984,
-    -0.319939, 0.571176, -0.059370, -0.467479, -0.063810, 0.816890, 0.051978, 0.674449, 0.155333,
-    0.395583, 0.000000, 0.152482, 0.103248, 0.041521, -0.021715, 0.252151, 0.185711, 0.297505,
+const RIDGE_INTERCEPT_H1SP3CH: f64 = 9.423464;
+const RIDGE_WEIGHTS_H1SP3CH: [f64; 470] = [
+    0.000000, 6.157044, 1.393999, -4.002847, 3.674652, -4.619261, -0.104247, -0.777349, 0.437709,
+    0.061646, -0.186641, 0.251866, 0.040852, 0.000000, 0.040852, -0.057322, -0.003335, 0.106784,
+    0.197946, -0.072343, -0.008395, -1.372579, -1.401571, -1.397650, -0.912278, -2.441973,
+    -0.491256, -2.011606, -2.085602, 0.000000, -0.474478, -0.812444, -0.225825, -0.369276,
+    0.000000, -0.379152, -1.918947, -0.624017, -0.915510, -0.765051, -0.624333, -0.410482,
+    -0.852095, -1.360728, -1.287344, -1.154726, -0.759606, -0.137055, -0.461480, -1.192546,
+    -1.528198, -1.568325, -1.273511, -1.803136, -1.618851, -4.439553, -5.306344, -0.091706,
+    -0.061169, 0.002711, 0.280239, 0.126143, 0.052075, 0.199737, 0.149755, 0.270542, 0.154048,
+    0.112992, 0.147863, 0.198301, 0.128128, 0.629936, 0.206888, 0.311764, -0.091796, 0.035269,
+    0.184635, 0.145392, 0.069201, 0.202707, 0.285191, 0.164765, 0.279519, 0.691221, 0.500741,
+    0.170457, 0.304927, 0.424296, 0.444210, 0.250790, 0.271538, 0.252500, 0.041570, -0.335446,
+    -0.679163, -0.479718, -0.024801, -0.369559, -0.144346, 0.254276, -0.123392, 0.404795, 0.035193,
+    0.021064, -0.087045, 0.018988, 0.023755, 0.063424, 0.152366, 0.078777, 0.168831, 0.106390,
+    0.142904, 0.254935, 0.164635, 0.185482, 0.112756, 0.107787, 0.081226, 0.281858, 0.161013,
+    0.062634, 0.096818, 0.097202, 0.078310, 0.120678, 0.097125, 0.094055, 0.103464, 0.046862,
+    0.177475, 0.198330, 0.214985, 0.099198, 0.166418, 0.188047, 0.205415, 0.173771, 0.157580,
+    0.168735, 0.024790, -0.018856, 0.010473, 0.023515, 0.018368, 0.004893, 0.013474, -0.939827,
+    -0.241726, -0.346894, 0.000000, -0.280816, -0.138985, -0.455894, -0.661872, -0.080233,
+    -0.332002, -0.351302, 0.000000, -0.151983, -0.128932, -0.168061, -0.135672, 0.192370, 0.091879,
+    0.070233, 0.118930, 0.018552, -0.139467, -0.285079, 0.000000, 0.000000, 0.000000, 0.000000,
+    0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, -2.250143,
+    -1.372887, -1.999849, -0.717965, -0.680456, -0.621533, -0.232809, -1.148142, -0.777070,
+    -1.416877, -0.921426, -0.661275, -2.388291, -1.267009, -1.765576, -0.567883, -0.627007,
+    -0.946793, -0.428343, -1.230792, -0.808916, -1.503637, -1.058951, -0.918330, -1.940069,
+    -0.927575, -1.395515, 0.093302, -0.220736, 0.000000, -0.612359, -1.043055, -0.296038,
+    -1.176693, -0.461595, -0.339343, 0.000000, -0.578777, -0.172853, 0.183411, 0.000000, -0.288492,
+    -0.131310, 0.000000, 0.000000, -0.138985, 0.000000, 0.000000, 0.024066, 0.054755, 0.006809,
+    0.163847, -0.106365, 0.206415, -0.044795, 0.140984, 0.074591, 0.033997, 0.001379, 0.000000,
+    0.000000, -0.346894, 0.000000, 0.000000, -0.346894, 0.000000, 0.025192, 0.000000, 0.047869,
+    -0.063843, 0.017344, 0.001379, -0.498759, -0.346894, 0.000000, 0.000000, -0.549610, -0.280816,
+    -0.138985, 0.000000, -0.133492, 0.067151, -0.523045, 0.000000, -1.273511, 0.000000, 0.000000,
+    0.000000, -0.470101, 0.277888, -1.217715, 0.000000, -0.195313, -0.629612, -1.235467, 0.000000,
+    -0.488903, -1.093569, -0.248649, 0.000000, -0.462656, -0.997458, -0.546545, 0.000000,
+    -0.162824, -0.266416, -0.395456, 0.000000, -0.125809, -0.338046, -0.546691, 0.000000,
+    -0.563874, -0.923165, 0.000000, 0.000000, -0.353030, -0.796820, -1.380192, 0.000000, -0.083050,
+    -0.059543, -0.004906, -0.151983, -0.039632, 0.004971, 0.000984, -0.220316, -0.939827,
+    -0.241726, -0.211231, -0.242224, -0.176194, -0.174598, -0.118556, 0.494531, 0.000000,
+    -0.159213, 0.220507, 0.148596, 0.545442, -0.203609, 0.058865, -0.049060, 0.000000, -0.261664,
+    -0.132868, 0.012619, -0.020336, -0.095812, -0.039171, 0.134744, -0.001126, -0.169422, 0.149758,
+    0.045209, -0.023145, 0.109779, 0.039649, 0.101411, -0.068995, -0.018064, -0.111556, -0.060330,
+    -0.040799, -0.012762, -0.029270, -0.181747, 0.431489, -0.012551, -0.193512, -0.375415,
+    -0.213971, 0.000000, -0.138985, -0.131310, -0.346894, 0.000000, 0.000000, -0.138985, -0.523045,
+    0.034223, -0.027080, -0.171372, -0.068482, 0.041061, -0.170503, -0.089833, 0.000000, 0.000000,
+    0.000000, 0.000000, -0.387971, -0.320807, -0.362264, -0.443904, -0.495798, -0.471438,
+    -0.430581, -0.606687, -0.753665, -0.751426, -0.733193, -0.798760, 0.000000, 0.000000, 0.000000,
+    0.000000, -0.386110, -0.378487, -0.431365, -0.647933, -0.388989, -0.360972, -0.370492,
+    -0.495562, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+    -0.257428, -0.247365, -0.337908, -0.408372, -0.330595, -0.363076, -0.377913, -0.482386,
+    0.000000, 0.000000, 0.000000, 0.000000, 0.062384, 0.035217, 0.020236, 0.009648, -0.365472,
+    0.112823, 0.006821, 0.060534, 0.025192, -0.001126, 0.000000, 0.123750, -0.177559, 0.000000,
+    -0.377850, -0.532235, 0.000000, -0.043891, 0.045270, -0.001698, -0.114213, -0.296038,
+    -0.528658, 0.136050, 0.175896, 0.147601, -0.048446, 0.257831, 0.074780, -0.296038, 0.000000,
+    0.212124, 0.168363, 0.105695, -0.052177, 0.045347, -0.002612, -0.192358, 0.093182, 0.016840,
+    -0.062045, 0.020952, -0.098641, -0.231555, 0.017052, -0.336300, 0.105145, 0.136050, 0.468056,
+    -0.109975, 0.112823, -0.078446,
 ];
 
-const RIDGE_INTERCEPT_H1AROMATICCH: f64 = 7.566304;
-const RIDGE_WEIGHTS_H1AROMATICCH: [f64; 380] = [
-    -0.271337, 0.129403, -0.393790, -0.118214, 0.000000, 0.059756, 0.000000, 0.195000, 0.145493,
-    0.577196, -0.540190, 0.015138, 0.140851, 0.309967, -0.145341, 0.212627, 0.031428, 0.000000,
-    0.000000, 0.000000, -0.068154, -0.155840, -0.004417, -0.002293, -0.168961, -0.322514,
-    -0.171253, -0.285948, 0.172351, 0.105026, 0.000000, 0.188632, -0.110039, 0.046332, -0.015938,
-    0.026749, -0.125134, 0.332117, 0.000000, -0.512505, -0.126890, -0.356039, 0.000000, -0.446578,
-    -0.093010, -0.304294, 0.000000, -0.362114, -0.013246, -0.268347, 0.000000, -0.216743,
-    -0.000707, -0.087705, 0.000000, -0.702642, -0.247559, -0.534139, 0.000000, -0.458326,
-    -0.095121, -0.231678, 0.000000, 0.198106, -0.037850, -0.199999, 0.000000, -0.087979, -0.036631,
-    -0.228571, 0.000000, 0.784092, 0.206077, 0.292223, 0.000000, 0.085959, 0.038359, -0.058791,
-    0.000000, -0.255389, 0.000539, -0.184746, 0.000000, 0.011069, -0.030442, -0.068285, 0.000000,
-    0.169067, -0.061715, -0.002598, 0.000000, 0.327028, -0.122476, -0.010225, 0.000000, 0.270521,
-    0.121729, 0.179537, 0.000000, 0.289701, 0.113369, 0.186790, 0.000000, 0.473088, 0.129683,
-    0.195041, 0.000000, 0.550976, 0.124748, 0.190532, 0.000000, 0.606626, 0.090815, 0.158901,
-    0.000000, 0.453350, 0.127780, 0.214521, 0.000000, -0.055043, -0.059708, -0.042329, 0.000000,
-    0.508091, 0.183095, 0.186019, 0.000000, -0.202617, -0.112341, -0.103105, 0.000000, -0.070376,
-    -0.047689, -0.080736, 0.000000, 0.161031, 0.003161, -0.037427, 0.000000, 0.097967, -0.029561,
-    0.015063, 0.000000, -0.046286, 0.030708, -0.086620, 0.000000, 0.022445, 0.199371, -0.096068,
-    0.000000, 0.285362, 0.039327, 0.060097, 0.046075, 0.000000, 0.000000, -0.102881, -0.056763,
-    0.000000, -0.232419, -0.377388, 0.359855, -0.099923, 0.000000, 0.000000, 0.000000, -0.050000,
-    -0.271337, 0.129403, -0.575029, -0.071935, -0.190265, -0.098082, 0.038835, 0.000000, -0.091905,
-    0.000000, 0.153075, 0.000000, -0.156578, 0.000000, 0.096460, 0.000000, -0.125062, 0.000000,
-    -0.163716, 0.147345, -0.026808, -0.413642, 0.147345, -0.011129, 0.222752, 0.055271, -0.203505,
-    0.000000, 0.177410, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.519186, -0.048637,
-    0.126525, 0.058009, 0.063775, 0.014326, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
-    0.000000, 0.000000, 0.000000, -0.341202, 0.204003, 0.138676, 0.000000, 0.015856, -0.219390,
-    0.030246, 0.000000, 0.216779, 0.212627, 0.000000, 0.000000, -0.068020, 0.246703, 0.207637,
-    -0.002119, -0.089300, -0.099923, 0.338636, 0.300081, 0.000000, 0.000000, 0.072940, 0.000000,
-    -0.456410, -0.299686, 0.003206, -0.214890, 0.028349, 0.000000, 0.000000, 0.059756, 0.000000,
-    0.195000, 0.026380, 0.032352, 0.000000, 0.516015, -0.102544, 0.096427, 0.000000, 0.112761,
-    0.066898, 0.076275, 0.000000, 0.309967, -0.073623, 0.054779, 0.000000, 0.212627, 0.031428,
-    0.270238, 0.000000, -0.056763, 0.111697, 0.199599, 0.000000, 0.000000, -0.325867, -0.095982,
-    0.000000, 0.000000, 0.000000, 0.317941, 0.000000, 0.000000, 0.000000, -0.034765, 0.000000,
-    0.000000, 0.000000, 0.311371, 0.000000, 0.000000, 0.000000, -0.010177, 0.000000, 0.000000,
-    0.000000, 0.017240, 0.000000, 0.118308, -0.083507, 0.000000, -0.168639, 0.002021, 0.000000,
-    0.064732, -0.098014, 0.000000, -0.011955, -0.068426, 0.000000, -0.257485, -0.229605, 0.000000,
-    0.025098, -0.063052, 0.000000, 0.002275, -0.084151, 0.000000, -0.144623, -0.310551, -0.170196,
-    -0.046116, 0.144647, 0.205203, -0.141669, -0.141540, 0.000000, 0.000000, 0.118876, 0.158400,
-    0.067248, 0.086593, -0.001423, 0.073402, 0.107623, -0.052334, 0.024580, 0.027154, 0.000000,
-    0.000000, 0.000000, 0.000000, 0.000000, -0.210475, -0.042508, 0.014969, -0.012905, -0.091057,
-    0.029039, -0.145054, -0.054643, -0.075207, -0.007890, 0.019054, 0.062684, -0.007140, -0.039895,
-    0.088305, 0.011329, -0.072198, 0.054425, 0.000302, -0.019717, 0.000000, 0.000000, 0.000000,
-    0.000000, 0.000000, 0.000000, 0.008419, -0.032811, -0.164999, 0.000000, 0.009179, 0.003885,
-    -0.031942, 0.000000, -0.053152, 0.066510, 0.125066,
+const RIDGE_INTERCEPT_H1ALKENECH: f64 = 5.939697;
+const RIDGE_WEIGHTS_H1ALKENECH: [f64; 172] = [
+    0.000000, 0.651370, -0.651370, 0.000000, 0.151474, 0.103376, 0.040796, -0.019008, 0.276638,
+    0.096707, -0.078128, -0.018579, -0.027047, 0.000000, -0.203771, -0.061770, -0.213452,
+    -0.085324, -0.658950, -0.670097, -0.029702, -0.612379, 0.175397, 0.497836, 0.126572, -0.205976,
+    -0.103037, -0.021331, -0.230275, 0.359420, 0.002615, -0.275532, 0.868868, 0.443768, 0.420590,
+    0.185837, 1.206075, 0.731168, -0.079273, -0.276113, 0.068607, 0.297005, 0.013411, 0.125040,
+    -0.543490, -0.395089, -0.081544, 0.425601, -0.004279, 0.138802, 0.145001, 0.644837, 0.195162,
+    0.224368, -0.239759, -0.722937, -1.044383, 0.000000, 0.630519, 0.029436, -0.329278, 0.604951,
+    -0.356856, 0.227464, 0.000000, 0.009153, 0.208826, 0.000000, 1.046772, 0.818909, 0.255742,
+    -0.389202, -0.336996, 0.138833, -0.374412, 1.039816, -0.084153, 0.140493, -0.092115, 0.222360,
+    0.049755, -0.494962, -0.576466, -0.752240, 0.585937, -0.664980, 0.473450, -0.169983, 0.000000,
+    0.000000, 0.000000, 0.046852, 0.329093, 0.547358, 1.293601, 0.099168, -0.377757, -0.216917,
+    -0.085360, 0.222309, 0.045991, -0.044818, 0.191215, 0.585006, 0.353875, 0.288432, 0.303171,
+    -0.401774, -0.877761, -0.167884, -0.226745, -0.556168, -0.292516, 0.159297, -0.453619,
+    1.001883, -0.229978, 0.225811, 0.370328, 0.592145, 0.332547, 0.528752, 0.699894, -0.213452,
+    0.000000, 0.473934, 0.332008, 0.381565, -0.071973, 0.051017, 0.242134, 0.071612, 0.445151,
+    -0.462147, -0.143689, -0.401961, 0.439910, -0.472644, 0.216816, 0.022944, 0.122453, 0.021869,
+    -0.320439, 0.568323, -0.060482, -0.501157, -0.057554, 0.919244, -0.035057, 0.311678, 0.150516,
+    0.519876, 0.000000, 0.151474, 0.103376, 0.040796, -0.019008, 0.277213, 0.179232, 0.302702,
+    0.000000, -0.180894, -0.281253, 0.000000, 0.000000, -0.275455, -0.186692, 0.074410, -0.035057,
+    0.311678, 0.390627, 0.265527,
 ];
 
-const RIDGE_INTERCEPT_H1ALDEHYDEALKYNECH: f64 = 7.179733;
-const RIDGE_WEIGHTS_H1ALDEHYDEALKYNECH: [f64; 80] = [
-    0.000000, -1.087672, 1.087672, -0.143272, -0.300517, 0.000000, 0.000000, 0.000000, -0.011613,
-    0.103440, 0.415992, 0.223187, -0.110070, -0.662731, 0.592434, 0.582023, 0.000000, 0.363959,
-    -0.287432, 0.000000, 0.000000, 0.039090, 0.000000, 0.000000, -0.182362, 0.000000, 0.000000,
-    0.108477, -0.021876, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
-    0.110049, 0.332279, 0.424941, 0.342338, 0.365313, -1.974253, -0.130096, 0.176444, 0.027590,
-    0.000000, 0.388483, 0.362279, 0.000000, -0.117651, -0.340691, 0.013499, -1.087672, 0.000000,
-    -1.087672, 0.000000, -0.206765, 0.000000, 0.000000, 0.000000, 0.000000, 0.592434, 0.582023,
-    1.030577, -0.880906, 0.000000, -0.206765, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
-    0.000000, 0.000000, 0.000000, -0.274859, 0.147214, -0.025340, -0.110070, -0.045212,
+const RIDGE_INTERCEPT_H1AROMATICCH: f64 = 7.561996;
+const RIDGE_WEIGHTS_H1AROMATICCH: [f64; 456] = [
+    -0.267983, 0.132302, -0.395903, -0.109850, 0.000000, 0.061349, 0.000000, 0.193343, 0.131957,
+    0.650706, -0.659448, 0.012278, 0.164871, 0.248447, -0.153147, 0.231848, 0.040026, 0.000000,
+    0.000000, 0.000000, -0.089819, -0.136710, -0.028933, -0.001087, -0.134580, -0.331713,
+    -0.135667, -0.249401, 0.218331, 0.115196, 0.000000, 0.104226, -0.109355, 0.078417, -0.036706,
+    0.034209, -0.085774, 0.342636, 0.000000, -0.513229, -0.124392, -0.355595, 0.000000, -0.443914,
+    -0.090374, -0.302479, 0.000000, -0.361192, -0.011878, -0.264632, 0.000000, -0.215634, 0.003618,
+    -0.083329, 0.000000, -0.697736, -0.241223, -0.553309, 0.000000, -0.453508, -0.092055,
+    -0.224419, 0.000000, 0.220366, -0.027602, -0.205876, 0.000000, -0.089976, -0.036892, -0.230058,
+    0.000000, 0.783835, 0.205849, 0.285878, 0.000000, 0.086949, 0.019154, -0.102983, 0.000000,
+    -0.254876, 0.001543, -0.184779, 0.000000, 0.010980, -0.029412, -0.068501, 0.000000, 0.170651,
+    -0.061775, -0.004678, 0.000000, 0.332402, -0.126548, -0.012536, 0.000000, 0.269749, 0.122178,
+    0.181218, 0.000000, 0.291445, 0.117158, 0.206140, 0.000000, 0.473946, 0.131642, 0.190427,
+    0.000000, 0.551669, 0.126429, 0.188975, 0.000000, 0.604307, 0.092751, 0.163766, 0.000000,
+    0.457043, 0.126067, 0.216890, 0.000000, -0.054497, -0.058081, -0.057166, 0.000000, 0.509023,
+    0.183244, 0.191404, 0.000000, -0.202084, -0.109431, -0.103997, 0.000000, -0.068177, -0.046101,
+    -0.078487, 0.000000, 0.161623, 0.003532, -0.042137, 0.000000, 0.100581, -0.029196, 0.016429,
+    0.000000, -0.065870, 0.037952, -0.089020, 0.000000, 0.013207, 0.203143, -0.097192, 0.000000,
+    0.286628, 0.041777, 0.062657, 0.045881, 0.000000, 0.000000, -0.101991, -0.065465, 0.000000,
+    -0.120991, -0.284119, 0.293771, -0.099972, 0.000000, 0.000000, 0.000000, -0.050000, -0.267983,
+    0.132302, -0.563171, -0.060001, -0.252150, -0.130702, 0.008811, 0.000000, -0.081495, 0.000000,
+    0.161307, 0.000000, -0.160789, 0.000000, 0.111735, 0.000000, -0.126110, 0.000000, -0.161266,
+    0.143719, -0.094054, -0.400979, 0.143719, 0.034382, 0.144874, 0.042485, -0.094926, 0.000000,
+    0.194978, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.557430, -0.051592, 0.131847,
+    0.093276, 0.063870, 0.033024, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+    0.000000, 0.000000, -0.257844, 0.179293, 0.127342, 0.000000, 0.007193, -0.282522, -0.185958,
+    0.000000, 0.254393, 0.231848, 0.000000, 0.000000, -0.075307, 0.280941, 0.206846, -0.045354,
+    -0.081176, -0.099972, 0.364371, 0.300334, 0.000000, 0.000000, -0.034478, 0.000000, -0.460528,
+    -0.293788, 0.007079, -0.212515, 0.025804, 0.000000, 0.000000, 0.061349, 0.000000, 0.193343,
+    0.019398, 0.030983, 0.000000, 0.420278, -0.085281, 0.077767, 0.000000, 0.184881, 0.105430,
+    0.101730, 0.000000, 0.248447, -0.088545, 0.008378, 0.000000, 0.231848, 0.040026, 0.274961,
+    0.000000, -0.065465, 0.140430, 0.213454, 0.000000, 0.000000, -0.305465, -0.100092, 0.000000,
+    0.000000, 0.000000, 0.318783, 0.000000, 0.000000, 0.000000, -0.023599, 0.000000, 0.000000,
+    0.000000, 0.326707, 0.000000, 0.000000, 0.000000, -0.021185, 0.000000, 0.000000, 0.000000,
+    0.096133, 0.000000, 0.112529, -0.125792, 0.000000, -0.141101, 0.000143, 0.000000, 0.065809,
+    -0.095210, 0.000000, -0.011114, -0.081413, 0.000000, -0.261473, -0.248259, 0.000000, 0.003742,
+    -0.069307, 0.000000, -0.001878, -0.088974, 0.000000, -0.149676, -0.279584, -0.154850,
+    -0.038718, 0.132607, 0.201455, -0.124714, -0.159551, 0.000000, 0.000000, 0.099369, 0.173029,
+    0.071277, 0.080710, -0.002523, 0.056540, 0.096178, -0.056909, 0.026040, 0.026047, 0.000000,
+    0.000000, 0.000000, 0.000000, 0.000000, -0.158217, -0.081441, 0.006510, -0.022055, -0.105275,
+    0.046758, -0.154040, -0.050250, -0.063100, 0.044777, 0.010466, 0.006129, -0.029687, -0.056691,
+    0.037605, 0.038686, -0.077977, 0.064775, -0.000753, -0.018530, 0.000000, 0.000000, 0.000000,
+    0.000000, 0.000000, 0.000000, 0.009670, -0.030576, -0.165884, 0.000000, 0.006174, 0.001001,
+    -0.031312, 0.000000, -0.055718, 0.067061, 0.124706, 0.000000, -0.099972, -0.035551, 0.049996,
+    -0.049991, -0.049972, 0.200222, 0.399931, -0.073492, 0.047592, 0.164063, -0.040282, -0.263767,
+    -0.084592, -0.049996, 0.000000, 0.000000, 0.000000, 0.071847, 0.050603, -0.213645, -0.064889,
+    -0.081702, 0.037453, -0.024116, -0.059783, -0.063235, -0.249401, 0.524776, 0.164196, 0.000000,
+    -0.017193, 0.157475, -0.188929, 0.000000, -0.087605, 0.126486, -0.073358, 0.000000, -0.221705,
+    -0.548009, -0.301915, 0.000000, -0.038802, -0.061675, -0.172555, 0.000000, -0.410725,
+    -0.083931, -0.006878, 0.000000, -0.388895, -0.040113, 0.056745, 0.000000, -0.074822, 0.060623,
+    0.048619, 0.000000, -0.175349, 0.145467, 0.059732, 0.000000, 0.000000, -0.083029, -0.016337,
+    0.000000, 0.000000, -0.083109, 0.055842, -0.139534, -0.146457, 0.048383, 0.000000, 0.000000,
+    -0.139534,
+];
+
+const RIDGE_INTERCEPT_H1ALDEHYDEALKYNECH: f64 = 7.345494;
+const RIDGE_WEIGHTS_H1ALDEHYDEALKYNECH: [f64; 136] = [
+    0.000000, -0.765021, 0.765021, -0.024718, -0.070165, 0.000000, 0.000000, 0.000000, -0.016408,
+    0.115889, 0.456003, 0.281674, -0.039695, -0.463745, 0.308013, 0.304831, 0.000000, 0.363909,
+    -0.280685, 0.000000, 0.000000, 0.092840, 0.000000, 0.000000, -0.117558, 0.000000, 0.000000,
+    0.109683, 0.045395, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+    0.106776, 0.328275, 0.301276, 0.290310, 0.301898, -1.960771, -0.174371, 0.176793, -0.021062,
+    0.000000, 0.400329, 0.362051, 0.000000, -0.121772, -0.343947, -0.036515, -0.765021, 0.000000,
+    -0.765021, 0.000000, -0.082252, 0.000000, 0.000000, 0.000000, 0.000000, 0.308013, 0.304831,
+    1.082481, -0.682769, 0.000000, -0.082252, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+    0.000000, 0.000000, 0.000000, -0.278378, 0.142743, -0.026457, -0.039695, -0.049405, 0.000000,
+    0.000000, 0.000000, -0.765021, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+    0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+    0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+    0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+    0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+    0.000000, 0.000000, 0.000000, -0.070165, -0.024718, 0.061510, 0.838088, -0.039695, -0.765021,
+    0.000000,
 ];
