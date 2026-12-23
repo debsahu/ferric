@@ -1448,6 +1448,22 @@ fn gnn_eligible_components(mol: &AnalytMol) -> Vec<(AnalytMol, Vec<usize>)> {
             });
             map.insert(orig_i, new_i);
         }
+        // Preserve SMILES neighbor order across component split (keeping bracket-H sentinel).
+        for &orig_i in &comp {
+            let new_i = map[&orig_i];
+            let remapped: Vec<usize> = mol.atoms[orig_i]
+                .smiles_neighbor_order
+                .iter()
+                .filter_map(|&nb| {
+                    if nb == crate::chem_analyt::SMILES_BRACKET_H_SENTINEL {
+                        Some(nb)
+                    } else {
+                        map.get(&nb).copied()
+                    }
+                })
+                .collect();
+            sub.atoms[new_i].smiles_neighbor_order = remapped;
+        }
         for b in &mol.bonds {
             if let (Some(&na), Some(&nb)) = (map.get(&b.a), map.get(&b.b)) {
                 sub.add_bond(AnalytBond {
@@ -1490,8 +1506,34 @@ fn run_gnn_components_single(
         .enumerate()
         .map(|(hi, &mi)| (mi, hi))
         .collect();
+    let all_in_domain = mol
+        .atoms
+        .iter()
+        .all(|a| !is_metal_like(&a.element) && is_gnn_supported_element(&a.element))
+        && mol.atoms.len() <= nmr_gnn::MAX_ATOMS
+        && mol.bonds.len() <= nmr_gnn::MAX_BONDS;
     let is_c13 = nucleus == NmrNucleus::C13;
     let mut out = HashMap::new();
+    if all_in_domain {
+        let (preds, scaffold_hash) = gnn
+            .predict_with_scaffold_hash(mol, solvent, is_c13, false)
+            .map_err(|e| e.to_string())?;
+        let is_novel = scaffolds.is_some_and(|st| st.is_novel_hash(scaffold_hash));
+        for p in preds {
+            validate_gnn_output(nucleus, p.mu_ppm, p.sd_ppm)?;
+            if let Some(&hi) = mol_to_heavy.get(&p.mol_atom_idx) {
+                out.insert(
+                    hi,
+                    GnnAtomHit {
+                        mu: p.mu_ppm,
+                        sd: p.sd_ppm,
+                        is_novel,
+                    },
+                );
+            }
+        }
+        return Ok(out);
+    }
     for (sub, orig_indices) in gnn_eligible_components(mol) {
         let (preds, scaffold_hash) = gnn
             .predict_with_scaffold_hash(&sub, solvent, is_c13, false)
@@ -1532,8 +1574,47 @@ fn run_gnn_components_both(
         .enumerate()
         .map(|(hi, &mi)| (mi, hi))
         .collect();
+    let all_in_domain = mol
+        .atoms
+        .iter()
+        .all(|a| !is_metal_like(&a.element) && is_gnn_supported_element(&a.element))
+        && mol.atoms.len() <= nmr_gnn::MAX_ATOMS
+        && mol.bonds.len() <= nmr_gnn::MAX_BONDS;
     let mut out_c = HashMap::new();
     let mut out_h = HashMap::new();
+    if all_in_domain {
+        let (c_preds, h_preds, scaffold_hash) = gnn
+            .predict_both_with_scaffold_hash(mol, solvent, false)
+            .map_err(|e| e.to_string())?;
+        let is_novel = scaffolds.is_some_and(|st| st.is_novel_hash(scaffold_hash));
+        for p in c_preds {
+            validate_gnn_output(NmrNucleus::C13, p.mu_ppm, p.sd_ppm)?;
+            if let Some(&hi) = mol_to_heavy.get(&p.mol_atom_idx) {
+                out_c.insert(
+                    hi,
+                    GnnAtomHit {
+                        mu: p.mu_ppm,
+                        sd: p.sd_ppm,
+                        is_novel,
+                    },
+                );
+            }
+        }
+        for p in h_preds {
+            validate_gnn_output(NmrNucleus::H1, p.mu_ppm, p.sd_ppm)?;
+            if let Some(&hi) = mol_to_heavy.get(&p.mol_atom_idx) {
+                out_h.insert(
+                    hi,
+                    GnnAtomHit {
+                        mu: p.mu_ppm,
+                        sd: p.sd_ppm,
+                        is_novel,
+                    },
+                );
+            }
+        }
+        return Ok((out_c, out_h));
+    }
     for (sub, orig_indices) in gnn_eligible_components(mol) {
         let (c_preds, h_preds, scaffold_hash) = gnn
             .predict_both_with_scaffold_hash(&sub, solvent, false)
@@ -1842,12 +1923,12 @@ fn build_signals(
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for i in 0..n {
         let a = &env.atoms[i];
-        let is_xh = nucleus == NmrNucleus::H1 && a.element != "C";
+        let is_xh = nucleus == NmrNucleus::H1 && !matches!(a.element.as_str(), "C" | "P");
         let include = match nucleus {
             NmrNucleus::C13 => a.element == "C",
             NmrNucleus::H1 => {
                 a.h_count > 0
-                    && matches!(a.element.as_str(), "C" | "N" | "O" | "S")
+                    && matches!(a.element.as_str(), "C" | "N" | "O" | "S" | "P")
                     && !(is_xh && exchanging)
             }
         };
@@ -1870,7 +1951,7 @@ fn build_signals(
         let codes = all_hose_codes(env, rep);
         let top_code = codes.last().cloned().unwrap_or_default();
         let top_hash = format!("{:08x}", fnv1a_code_hash(nucleus, &top_code));
-        let is_xh = nucleus == NmrNucleus::H1 && a.element != "C";
+        let is_xh = nucleus == NmrNucleus::H1 && !matches!(a.element.as_str(), "C" | "P");
         let broad = is_xh;
         let s_novel_mult = if is_xh {
             calib.s_novel_xh
@@ -2302,6 +2383,10 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
             if a.element == "S" {
                 return (1.6, 0.40);
             }
+            if a.element == "P" {
+                // Non-broad phosphonate / phosphite P-H proton (~6.8 ppm, 1J_PH ~690 Hz).
+                return (6.80, 0.35);
+            }
             // Carbon-bound 1H (all sd_ppm strictly within 0.25..=0.45).
             if env.aromatic[idx] {
                 return (estimate_aromatic_h1(env, idx), 0.35);
@@ -2441,7 +2526,10 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
                 }
                 "O" => {
                     alpha_o += 1;
-                    if env.edges[j].len() == 1 {
+                    let metal_bound = env.edges[j]
+                        .iter()
+                        .any(|e| is_metal_like(&env.atoms[e.to].element));
+                    if env.edges[j].len() == 1 || metal_bound {
                         alpha_oh += 1;
                     } else if env.edges[j].iter().any(|e| is_carbonyl_c(e.to)) {
                         alpha_ester_o += 1;
@@ -2472,7 +2560,17 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
             },
             3 => match el {
                 "C" => gamma_c += 1,
-                "O" => gamma_o += 1,
+                "O" => {
+                    let is_carbonyl_o = env.edges[j]
+                        .iter()
+                        .any(|e| e.mark == "=" && env.atoms[e.to].element == "C");
+                    let is_metal_o = env.edges[j]
+                        .iter()
+                        .any(|e| is_metal_like(&env.atoms[e.to].element));
+                    if !is_carbonyl_o && !is_metal_o {
+                        gamma_o += 1;
+                    }
+                }
                 _ => {}
             },
             4 if el == "C" => {
@@ -2774,8 +2872,13 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         0.0
     } else if beta_o == 1 && alpha_c == 1 && max_nb_c_deg == 4 {
         6.8
+    } else if beta_o == 1 && alpha_c == 1 && beta_c >= 1 {
+        // Secondary alcohol / metal-lactate β-oxygen increment without double-counting β-carbon.
+        3.0
     } else if beta_o == 1 && alpha_c == 1 {
         11.6
+    } else if beta_c >= 1 {
+        3.0 * beta_o as f64
     } else {
         10.0 * beta_o as f64
     };
@@ -3795,6 +3898,16 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
 }
 
 fn estimate_h1_couplings(mol: &AnalytMol, env: &TopologicalEnv, idx: usize) -> Vec<SpinCoupling> {
+    // Phosphorus-bound 1H (e.g., phosphonate / H-phosphite P-H): large 1J_PH doublet (~690 Hz).
+    if env.atoms[idx].element == "P" && env.atoms[idx].h_count > 0 {
+        return vec![SpinCoupling {
+            j_hz: 690.0,
+            count: 1,
+            coupled_atoms: vec![env.from_mol[idx]],
+            kind: "1J_PH".to_string(),
+        }];
+    }
+
     let sym = env.symmetry_class[idx];
     let ez_map = mol.perceive_cip_stereo().bond_ez;
     let mut by_partner: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -3811,6 +3924,7 @@ fn estimate_h1_couplings(mol: &AnalytMol, env: &TopologicalEnv, idx: usize) -> V
             .or_default()
             .push(nb);
     }
+
     let mut couplings = Vec::new();
     for (_psym, nbs) in by_partner {
         let p0 = nbs[0];
@@ -3818,22 +3932,28 @@ fn estimate_h1_couplings(mol: &AnalytMol, env: &TopologicalEnv, idx: usize) -> V
         if count == 0 {
             continue;
         }
-        let j_hz = if env.aromatic[idx] && env.aromatic[p0] {
-            7.8
-        } else if env.edges[idx]
+        let is_dbl_pair = env.edges[idx]
             .iter()
-            .any(|e| e.to == p0 && env.bonds[e.bond_idx].order == 2)
-        {
+            .any(|e| e.to == p0 && env.bonds[e.bond_idx].order == 2);
+        let idx_is_alkene = env.edges[idx].iter().any(|e| {
+            !env.aromatic[idx] && env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].element == "C"
+        });
+        let p0_is_alkene = env.edges[p0].iter().any(|e| {
+            !env.aromatic[p0] && env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].element == "C"
+        });
+
+        let (j_hz, kind) = if env.aromatic[idx] && env.aromatic[p0] {
+            (7.8, "3J_ortho")
+        } else if is_dbl_pair {
             let b_st = env.edges[idx]
                 .iter()
                 .find(|e| e.to == p0)
                 .map(|e| env.bonds[e.bond_idx].stereo)
                 .unwrap_or(BondStereoTag::None);
             match b_st {
-                BondStereoTag::Cis => 10.5,
-                BondStereoTag::Trans => 15.0,
+                BondStereoTag::Cis => (10.5, "3J_cis"),
+                BondStereoTag::Trans => (15.0, "3J_trans"),
                 _ => {
-                    // Check flanking SMILES slash/backslash directional markers, then perceived E/Z.
                     let dir_sign = |center: usize, other: usize| -> Option<i8> {
                         for e in &env.edges[center] {
                             if e.to == other {
@@ -3850,30 +3970,95 @@ fn estimate_h1_couplings(mol: &AnalytMol, env: &TopologicalEnv, idx: usize) -> V
                         None
                     };
                     match (dir_sign(idx, p0), dir_sign(p0, idx)) {
-                        (Some(su), Some(sv)) if su == sv => 10.5,
-                        (Some(su), Some(sv)) if su != sv => 15.0,
+                        (Some(su), Some(sv)) if su == sv => (10.5, "3J_cis"),
+                        (Some(su), Some(sv)) if su != sv => (15.0, "3J_trans"),
                         _ => {
                             let orig_bi = mol.bond_between(env.from_mol[idx], env.from_mol[p0]);
                             match orig_bi.and_then(|bi| ez_map.get(&bi).copied()) {
-                                Some('Z') => 10.5,
-                                Some('E') => 15.0,
-                                _ => 15.0,
+                                Some('Z') => (10.5, "3J_cis"),
+                                Some('E') => (15.0, "3J_trans"),
+                                _ => (15.0, "3J_trans"),
                             }
                         }
                     }
                 }
             }
+        } else if idx_is_alkene || p0_is_alkene {
+            (6.8, "3J_vinyl")
         } else {
-            7.0
+            (7.0, "3J_alkyl")
         };
         couplings.push(SpinCoupling {
             j_hz,
             count,
             coupled_atoms: nbs.into_iter().map(|i| env.from_mol[i]).collect(),
-            kind: "3J_HH".to_string(),
+            kind: kind.to_string(),
         });
     }
-    couplings
+
+    // Aromatic 4J_meta couplings (~2.0 Hz) between non-equivalent aromatic C-H protons
+    // at topological distance 2 on the same 6-membered aromatic ring.
+    if env.aromatic[idx] && in_small_ring(env, idx, 6) {
+        let dist = heavy_ring_distances(env, idx, 2);
+        let mut meta_by_sym: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (other, &d) in dist.iter().enumerate() {
+            if d == 2
+                && other != idx
+                && env.aromatic[other]
+                && env.atoms[other].element == "C"
+                && env.atoms[other].h_count > 0
+                && env.symmetry_class[other] != sym
+                && in_small_ring(env, other, 6)
+            {
+                // Verify both lie on a common 6-membered ring path of length 2.
+                let shares_6_ring = env.edges[idx]
+                    .iter()
+                    .any(|e| env.aromatic[e.to] && env.edges[e.to].iter().any(|e2| e2.to == other));
+                if shares_6_ring {
+                    meta_by_sym
+                        .entry(env.symmetry_class[other])
+                        .or_default()
+                        .push(other);
+                }
+            }
+        }
+        for (_msym, mnbs) in meta_by_sym {
+            let count: usize = mnbs
+                .iter()
+                .map(|&i| usize::from(env.atoms[i].h_count))
+                .sum();
+            if count > 0 {
+                couplings.push(SpinCoupling {
+                    j_hz: 2.0,
+                    count,
+                    coupled_atoms: mnbs.into_iter().map(|i| env.from_mol[i]).collect(),
+                    kind: "4J_meta".to_string(),
+                });
+            }
+        }
+    }
+
+    // Merge couplings within 0.6 Hz into a single averaged J with combined multiplicity.
+    couplings.sort_by(|a, b| b.j_hz.total_cmp(&a.j_hz));
+    let mut merged: Vec<SpinCoupling> = Vec::with_capacity(couplings.len());
+    for c in couplings {
+        if let Some(prev) = merged.last_mut() {
+            if (prev.j_hz - c.j_hz).abs() <= 0.6 {
+                let total_cnt = prev.count + c.count;
+                prev.j_hz =
+                    (prev.j_hz * prev.count as f64 + c.j_hz * c.count as f64) / total_cnt as f64;
+                prev.count = total_cnt;
+                for ca in c.coupled_atoms {
+                    if !prev.coupled_atoms.contains(&ca) {
+                        prev.coupled_atoms.push(ca);
+                    }
+                }
+                continue;
+            }
+        }
+        merged.push(c);
+    }
+    merged
 }
 
 pub fn multiplicity_string(s: &NmrSignal) -> String {
@@ -3937,7 +4122,7 @@ pub fn acs_report_text(p: &NmrPrediction, mhz_1h: f64, solvent: &str) -> String 
             NmrNucleus::H1 => {
                 let mult = multiplicity_string(s);
                 let mut desc = format!("{:.2} ({mult}", s.shift_ppm);
-                if !s.couplings.is_empty() && !s.broad {
+                if !s.couplings.is_empty() && !s.broad && mult != "m" {
                     let js: Vec<String> = s
                         .couplings
                         .iter()
@@ -3982,7 +4167,8 @@ pub fn details_table_tsv(p: &NmrPrediction) -> String {
         let q = signal_quality(s, p.nucleus).as_str();
         match p.nucleus {
             NmrNucleus::H1 => {
-                let js = if s.couplings.is_empty() || s.broad {
+                let mult = multiplicity_string(s);
+                let js = if s.couplings.is_empty() || s.broad || mult == "m" {
                     "-".to_string()
                 } else {
                     s.couplings
@@ -3992,10 +4178,9 @@ pub fn details_table_tsv(p: &NmrPrediction) -> String {
                         .join(", ")
                 };
                 out.push_str(&format!(
-                    "{}\t{:.prec$}\t{}\t{js}\t{}\t{}\t{measured_in}\t{:.prec$}\t{q}\t{}\n",
+                    "{}\t{:.prec$}\t{mult}\t{js}\t{}\t{}\t{measured_in}\t{:.prec$}\t{q}\t{}\n",
                     s.group_label,
                     s.shift_ppm,
-                    multiplicity_string(s),
                     s.nuclei,
                     s.sphere_level,
                     s.sd_ppm,

@@ -169,6 +169,7 @@ pub struct PerceivedStereo {
 }
 
 pub const SMILES_BRACKET_H_SENTINEL: usize = usize::MAX;
+const SMILES_RING_SLOT_SENTINEL: usize = usize::MAX - 1;
 
 pub fn normalize_element_symbol(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -1031,7 +1032,7 @@ impl AnalytMol {
         let mut prev_atom: Option<usize> = None;
         type BondSpec = (Option<u8>, bool, BondStereoTag);
         let mut pending_bond: Option<BondSpec> = None;
-        let mut ring_closures: HashMap<usize, (usize, Option<BondSpec>)> = HashMap::new();
+        let mut ring_closures: HashMap<usize, (usize, usize, Option<BondSpec>)> = HashMap::new();
         let mut atom_is_aromatic_input: Vec<bool> = Vec::new();
         let mut explicit_h_flag: Vec<bool> = Vec::new();
 
@@ -1086,7 +1087,7 @@ impl AnalytMol {
                     let ring_num = parse_ring_number(bytes, &mut pos)?;
                     let cur = prev_atom
                         .ok_or_else(|| format!("ring closure {ring_num} with no preceding atom"))?;
-                    if let Some((other, other_bond)) = ring_closures.remove(&ring_num) {
+                    if let Some((other, other_slot, other_bond)) = ring_closures.remove(&ring_num) {
                         if other == cur {
                             return Err(format!("self-loop ring closure {ring_num}"));
                         }
@@ -1103,10 +1104,20 @@ impl AnalytMol {
                             aromatic: arom,
                             stereo,
                         });
-                        mol.atoms[other].smiles_neighbor_order.push(cur);
+                        // OpenSMILES §4.1: fill the reserved lexical slot at ring-opening atom.
+                        if other_slot < mol.atoms[other].smiles_neighbor_order.len() {
+                            mol.atoms[other].smiles_neighbor_order[other_slot] = cur;
+                        } else {
+                            mol.atoms[other].smiles_neighbor_order.push(cur);
+                        }
                         mol.atoms[cur].smiles_neighbor_order.push(other);
                     } else {
-                        ring_closures.insert(ring_num, (cur, pending_bond.take()));
+                        // Reserve placeholder slot at exact lexical position of ring-opening digit.
+                        let slot = mol.atoms[cur].smiles_neighbor_order.len();
+                        mol.atoms[cur]
+                            .smiles_neighbor_order
+                            .push(SMILES_RING_SLOT_SENTINEL);
+                        ring_closures.insert(ring_num, (cur, slot, pending_bond.take()));
                     }
                 }
                 '[' => {
@@ -1462,7 +1473,11 @@ impl AnalytMol {
         }
         let adj = self.adjacency();
         let (arom_atoms, arom_bonds) = self.perceive_aromaticity_flags();
+        let perceived_stereo = self.perceive_cip_stereo();
         let ranks = canonical_atom_ranks(self, &adj, &arom_atoms);
+
+        // Precompute consistent directional '/' and '\' overrides for Cis/Trans/E/Z double bonds.
+        let dir_overrides = build_ez_direction_overrides(self, &adj, &perceived_stereo);
 
         // Build DFS spanning tree per connected component starting from min-rank atom.
         let mut visited = vec![false; n];
@@ -1510,8 +1525,12 @@ impl AnalytMol {
             emit_smiles_dfs(
                 start,
                 self,
+                &adj,
                 &arom_atoms,
                 &arom_bonds,
+                &perceived_stereo,
+                &dir_overrides,
+                &parent,
                 &tree_children,
                 &ring_opens,
                 &ring_closes,
@@ -2277,19 +2296,45 @@ fn assign_dfs_tree(
 fn emit_smiles_dfs(
     u: usize,
     mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
     arom_atoms: &[bool],
     arom_bonds: &[bool],
+    perceived_stereo: &PerceivedStereo,
+    dir_overrides: &HashMap<usize, BondStereoTag>,
+    parent: &[Option<usize>],
     tree_children: &[Vec<(usize, usize)>],
     ring_opens: &[Vec<(usize, usize)>],
     ring_closes: &[Vec<(usize, usize)>],
     out: &mut String,
 ) {
-    out.push_str(&format_smiles_atom(mol, u, arom_atoms[u]));
+    let emitted_tag = emitted_stereo_tag_for_atom(
+        mol,
+        adj,
+        u,
+        perceived_stereo,
+        parent[u],
+        &ring_opens[u],
+        &ring_closes[u],
+        &tree_children[u],
+    );
+    out.push_str(&format_smiles_atom(mol, u, arom_atoms[u], emitted_tag));
     for &(rnum, _bi) in &ring_opens[u] {
         write_ring_num(rnum, out);
     }
     for &(rnum, bi) in &ring_closes[u] {
-        write_bond_symbol(&mol.bonds[bi], arom_bonds[bi], out);
+        let other = if mol.bonds[bi].a == u {
+            mol.bonds[bi].b
+        } else {
+            mol.bonds[bi].a
+        };
+        let _ = other;
+        write_bond_symbol(
+            &mol.bonds[bi],
+            u,
+            arom_bonds[bi],
+            dir_overrides.get(&bi).copied(),
+            out,
+        );
         write_ring_num(rnum, out);
     }
     let children = &tree_children[u];
@@ -2298,12 +2343,22 @@ fn emit_smiles_dfs(
         if !is_last {
             out.push('(');
         }
-        write_bond_symbol(&mol.bonds[bi], arom_bonds[bi], out);
+        write_bond_symbol(
+            &mol.bonds[bi],
+            u,
+            arom_bonds[bi],
+            dir_overrides.get(&bi).copied(),
+            out,
+        );
         emit_smiles_dfs(
             v,
             mol,
+            adj,
             arom_atoms,
             arom_bonds,
+            perceived_stereo,
+            dir_overrides,
+            parent,
             tree_children,
             ring_opens,
             ring_closes,
@@ -2315,10 +2370,159 @@ fn emit_smiles_dfs(
     }
 }
 
-fn format_smiles_atom(mol: &AnalytMol, idx: usize, is_arom: bool) -> String {
+#[allow(clippy::too_many_arguments)]
+fn emitted_stereo_tag_for_atom(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    u: usize,
+    perceived_stereo: &PerceivedStereo,
+    parent_u: Option<usize>,
+    ring_opens_u: &[(usize, usize)],
+    ring_closes_u: &[(usize, usize)],
+    children_u: &[(usize, usize)],
+) -> AtomStereoTag {
+    let orig_tag = mol.atoms[u].stereo_tag;
+    if orig_tag == AtomStereoTag::None && !perceived_stereo.atom_rs.contains_key(&u) {
+        return AtomStereoTag::None;
+    }
+    let mut emitted: Vec<usize> = Vec::with_capacity(4);
+    if let Some(p) = parent_u {
+        emitted.push(p);
+    }
+    let h = mol.implicit_h_count(u);
+    if h == 1 {
+        emitted.push(SMILES_BRACKET_H_SENTINEL);
+    }
+    for &(_, bi) in ring_opens_u {
+        let b = &mol.bonds[bi];
+        emitted.push(if b.a == u { b.b } else { b.a });
+    }
+    for &(_, bi) in ring_closes_u {
+        let b = &mol.bonds[bi];
+        emitted.push(if b.a == u { b.b } else { b.a });
+    }
+    for &(v, _) in children_u {
+        emitted.push(v);
+    }
+    if emitted.len() != 4 {
+        return AtomStereoTag::None;
+    }
+    // Path 1: convert stored @ / @@ neighbor order to emitted DFS neighbor order via permutation parity.
+    if matches!(
+        orig_tag,
+        AtomStereoTag::TetrahedralCw | AtomStereoTag::TetrahedralCcw
+    ) && !mol.atoms[u].smiles_neighbor_order.is_empty()
+    {
+        let mut orig = mol.atoms[u].smiles_neighbor_order.clone();
+        if h == 1 && !orig.contains(&SMILES_BRACKET_H_SENTINEL) {
+            orig.push(SMILES_BRACKET_H_SENTINEL);
+        }
+        orig.retain(|x| emitted.contains(x));
+        if orig.len() == 4 {
+            let mut pos_of = HashMap::with_capacity(4);
+            for (i, &lid) in orig.iter().enumerate() {
+                pos_of.insert(lid, i);
+            }
+            let seq: Vec<usize> = emitted.iter().map(|x| pos_of[x]).collect();
+            let flip = permutation_parity(&seq);
+            let orig_cw = orig_tag == AtomStereoTag::TetrahedralCw;
+            return if orig_cw ^ flip {
+                AtomStereoTag::TetrahedralCw
+            } else {
+                AtomStereoTag::TetrahedralCcw
+            };
+        }
+    }
+    // Path 2: derive @ / @@ directly from perceived/explicit CIP R/S configuration.
+    if let Some(&rs) = perceived_stereo.atom_rs.get(&u) {
+        if let Some(prios) = rank_cip_ligands(mol, adj, u, &emitted) {
+            let parity = permutation_parity(&prios);
+            let is_r = rs == 'R';
+            let cw = is_r ^ parity;
+            return if cw {
+                AtomStereoTag::TetrahedralCw
+            } else {
+                AtomStereoTag::TetrahedralCcw
+            };
+        }
+    }
+    AtomStereoTag::None
+}
+
+fn build_ez_direction_overrides(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    perceived: &PerceivedStereo,
+) -> HashMap<usize, BondStereoTag> {
+    let mut overrides: HashMap<usize, BondStereoTag> = HashMap::new();
+    for (bi, b) in mol.bonds.iter().enumerate() {
+        if b.order != 2 || b.aromatic {
+            continue;
+        }
+        let Some(&ez) = perceived.bond_ez.get(&bi) else {
+            continue;
+        };
+        let u = b.a;
+        let v = b.b;
+        let mut u_ligs: Vec<usize> = adj[u].iter().map(|&(x, _)| x).filter(|&x| x != v).collect();
+        let mut v_ligs: Vec<usize> = adj[v].iter().map(|&(x, _)| x).filter(|&x| x != u).collect();
+        if u_ligs.len() == 1 && mol.implicit_h_count(u) > 0 {
+            u_ligs.push(SMILES_BRACKET_H_SENTINEL);
+        }
+        if v_ligs.len() == 1 && mol.implicit_h_count(v) > 0 {
+            v_ligs.push(SMILES_BRACKET_H_SENTINEL);
+        }
+        if u_ligs.len() != 2 || v_ligs.len() != 2 {
+            continue;
+        }
+        // Check if flanking bonds already have explicit Slash/Backslash markers.
+        let u_has = directional_sign_from_atom(mol, adj, u, v).is_some();
+        let v_has = directional_sign_from_atom(mol, adj, v, u).is_some();
+        if u_has && v_has {
+            continue;
+        }
+        let (Some(up), Some(vp)) = (
+            rank_cip_ligands(mol, adj, u, &u_ligs),
+            rank_cip_ligands(mol, adj, v, &v_ligs),
+        ) else {
+            continue;
+        };
+        let u_hi = u_ligs[up.iter().position(|&p| p == 0).unwrap()];
+        let v_hi = v_ligs[vp.iter().position(|&p| p == 0).unwrap()];
+        if u_hi == SMILES_BRACKET_H_SENTINEL || v_hi == SMILES_BRACKET_H_SENTINEL {
+            continue;
+        }
+        if let (Some(bu), Some(bv)) = (mol.bond_between(u, u_hi), mol.bond_between(v, v_hi)) {
+            if mol.bonds[bu].order == 1 && mol.bonds[bv].order == 1 {
+                // Store '/' relative to u -> u_hi, and '/' (Z) or '\' (E) relative to v -> v_hi.
+                let tag_u = if mol.bonds[bu].a == u {
+                    BondStereoTag::Slash
+                } else {
+                    BondStereoTag::Backslash
+                };
+                let want_v_slash = ez == 'Z';
+                let tag_v = if (mol.bonds[bv].a == v) == want_v_slash {
+                    BondStereoTag::Slash
+                } else {
+                    BondStereoTag::Backslash
+                };
+                overrides.entry(bu).or_insert(tag_u);
+                overrides.entry(bv).or_insert(tag_v);
+            }
+        }
+    }
+    overrides
+}
+
+fn format_smiles_atom(
+    mol: &AnalytMol,
+    idx: usize,
+    is_arom: bool,
+    emitted_tag: AtomStereoTag,
+) -> String {
     let a = &mol.atoms[idx];
     let el = a.element.as_str();
-    let stereo_str = match a.stereo_tag {
+    let stereo_str = match emitted_tag {
         AtomStereoTag::TetrahedralCcw => "@",
         AtomStereoTag::TetrahedralCw => "@@",
         _ => "",
@@ -2367,7 +2571,13 @@ fn format_smiles_atom(mol: &AnalytMol, idx: usize, is_arom: bool) -> String {
     s
 }
 
-fn write_bond_symbol(b: &AnalytBond, is_arom: bool, out: &mut String) {
+fn write_bond_symbol(
+    b: &AnalytBond,
+    from_atom: usize,
+    is_arom: bool,
+    override_stereo: Option<BondStereoTag>,
+    out: &mut String,
+) {
     if is_arom {
         return;
     }
@@ -2375,11 +2585,18 @@ fn write_bond_symbol(b: &AnalytBond, is_arom: bool, out: &mut String) {
         2 => out.push('='),
         3 => out.push('#'),
         4 => out.push('$'),
-        _ => match b.stereo {
-            BondStereoTag::Slash => out.push('/'),
-            BondStereoTag::Backslash => out.push('\\'),
-            _ => {}
-        },
+        _ => {
+            let st = override_stereo.unwrap_or(b.stereo);
+            match st {
+                BondStereoTag::Slash => {
+                    out.push(if b.a == from_atom { '/' } else { '\\' });
+                }
+                BondStereoTag::Backslash => {
+                    out.push(if b.a == from_atom { '\\' } else { '/' });
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -2415,48 +2632,62 @@ fn rank_cip_ligands(
     ligands: &[usize],
 ) -> Option<Vec<usize>> {
     let k = ligands.len();
-    // Expand CIP spheres for each ligand up to depth 8 (or until resolved).
+    // IUPAC 2013 P-92.1.4 CIP hierarchical digraph expansion:
+    // - Multiple bonds expand to real atom + (order - 1) duplicate terminal atoms.
+    // - Duplicate atoms (from multiple bonds or ring closures) carry 3 phantom (Z=0, mass=0) leaves.
+    // - Implicit hydrogens are included as terminal (Z=1, mass=0) leaves.
     #[derive(Clone)]
     struct Node {
         atom: usize,
         prev: usize,
         is_dup: bool,
+        is_phantom: bool,
+        is_h: bool,
+        path: Vec<usize>,
     }
     let mut frontiers: Vec<Vec<Node>> = ligands
         .iter()
         .map(|&lid| {
             if lid == SMILES_BRACKET_H_SENTINEL {
-                Vec::new()
+                vec![Node {
+                    atom: usize::MAX,
+                    prev: center,
+                    is_dup: false,
+                    is_phantom: false,
+                    is_h: true,
+                    path: vec![center],
+                }]
             } else {
                 vec![Node {
                     atom: lid,
                     prev: center,
                     is_dup: false,
+                    is_phantom: false,
+                    is_h: false,
+                    path: vec![center, lid],
                 }]
             }
         })
         .collect();
     let mut sigs: Vec<Vec<Vec<(u8, u16)>>> = vec![Vec::new(); k];
 
-    // Compare by sphere-by-sphere sorted (Z, mass) vectors (standard CIP digraph BFS).
     for _depth in 0..8 {
         for i in 0..k {
-            let mut sphere_keys: Vec<(u8, u16)> = if frontiers[i].is_empty() {
-                if _depth == 0 && ligands[i] == SMILES_BRACKET_H_SENTINEL {
-                    vec![(1, 0)]
-                } else {
-                    Vec::new()
-                }
-            } else {
-                frontiers[i]
-                    .iter()
-                    .map(|nd| cip_atom_mass_key(&mol.atoms[nd.atom]))
-                    .collect()
-            };
+            let mut sphere_keys: Vec<(u8, u16)> = frontiers[i]
+                .iter()
+                .map(|nd| {
+                    if nd.is_phantom {
+                        (0, 0)
+                    } else if nd.is_h {
+                        (1, 0)
+                    } else {
+                        cip_atom_mass_key(&mol.atoms[nd.atom])
+                    }
+                })
+                .collect();
             sphere_keys.sort_unstable_by(|a, b| b.cmp(a));
             sigs[i].push(sphere_keys);
         }
-        // Check if all k signatures are already distinct.
         let mut sorted = (0..k).collect::<Vec<_>>();
         sorted.sort_by(|&a, &b| compare_cip_sigs(&sigs[a], &sigs[b]));
         let mut all_distinct = true;
@@ -2468,19 +2699,31 @@ fn rank_cip_ligands(
             }
         }
         if all_distinct {
-            // Rank 0 = highest priority (largest Z/mass).
             let mut prios = vec![0usize; k];
             for (rank, &idx) in sorted.iter().enumerate() {
                 prios[idx] = rank;
             }
             return Some(prios);
         }
-        // Expand each frontier one layer further (including duplicate atoms for multiple bonds).
         let mut any_next = false;
         for f in &mut frontiers {
             let mut next = Vec::new();
             for nd in f.iter() {
+                if nd.is_phantom || nd.is_h {
+                    continue;
+                }
                 if nd.is_dup {
+                    // Duplicate atoms terminate with 3 phantom (Z=0, mass=0) atoms per P-92.1.4.2.
+                    for _ in 0..3 {
+                        next.push(Node {
+                            atom: usize::MAX,
+                            prev: nd.atom,
+                            is_dup: false,
+                            is_phantom: true,
+                            is_h: false,
+                            path: Vec::new(),
+                        });
+                    }
                     continue;
                 }
                 let a = nd.atom;
@@ -2488,24 +2731,55 @@ fn rank_cip_ligands(
                     if nb == nd.prev {
                         continue;
                     }
+                    // Ring closure back to an already-visited ancestor along this branch path:
+                    // terminate at a duplicate atom of that ancestor per P-92.1.4.2.
+                    if nd.path.contains(&nb) {
+                        let order = mol.bonds[bi].order.max(1);
+                        for _ in 0..order {
+                            next.push(Node {
+                                atom: nb,
+                                prev: a,
+                                is_dup: true,
+                                is_phantom: false,
+                                is_h: false,
+                                path: Vec::new(),
+                            });
+                        }
+                        continue;
+                    }
+                    let mut child_path = nd.path.clone();
+                    child_path.push(nb);
                     let order = mol.bonds[bi].order.max(1);
                     next.push(Node {
                         atom: nb,
                         prev: a,
                         is_dup: false,
+                        is_phantom: false,
+                        is_h: false,
+                        path: child_path,
                     });
                     for _ in 1..order {
                         next.push(Node {
                             atom: nb,
                             prev: a,
                             is_dup: true,
+                            is_phantom: false,
+                            is_h: false,
+                            path: Vec::new(),
                         });
                     }
                 }
-                // Include implicit H atoms as explicit Z=1 leaves.
                 let ih = mol.implicit_h_count(a);
-                let _ = ih;
-                // (Implicit H atoms have key (1,0), strictly below any heavy atom.)
+                for _ in 0..ih {
+                    next.push(Node {
+                        atom: usize::MAX,
+                        prev: a,
+                        is_dup: false,
+                        is_phantom: false,
+                        is_h: true,
+                        path: Vec::new(),
+                    });
+                }
             }
             if !next.is_empty() {
                 any_next = true;
@@ -2517,7 +2791,6 @@ fn rank_cip_ligands(
         }
     }
 
-    // Final check for isotope tie-breaking or unresolved equality.
     let mut sorted = (0..k).collect::<Vec<_>>();
     sorted.sort_by(|&a, &b| compare_cip_sigs(&sigs[a], &sigs[b]));
     for w in 1..k {

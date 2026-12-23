@@ -1307,7 +1307,7 @@ fn wildman_crippen_logp_mr(
                     }
                 } else if has_double {
                     if has_double_het {
-                        (-0.1403, 3.749) // carbonyl/imine C
+                        (-0.1403, 3.898) // carbonyl/imine C (C40/C39)
                     } else if ih == 0 {
                         (0.1551, 3.922)
                     } else {
@@ -1375,7 +1375,7 @@ fn wildman_crippen_logp_mr(
                 } else if a.formal_charge < 0 {
                     (-1.3260, 0.778) // O12 carboxylate/alkoxide
                 } else if has_double {
-                    (-0.3339, 0.221) // O9 carbonyl =O
+                    (-0.3339, 1.520) // O9 carbonyl =O (Lorentz-Lorenz/Crippen refractivity)
                 } else if ih > 0 {
                     (-0.2893, 0.823) // acid/phenol/alcohol -OH
                 } else if heavy_nbs.iter().any(|&(nb, _)| {
@@ -1384,7 +1384,7 @@ fn wildman_crippen_logp_mr(
                             x != i && mol.bonds[bi].order == 2 && mol.atoms[x].element == "O"
                         })
                 }) {
-                    (-0.4195, 1.080) // ester O3
+                    (-0.4195, 1.399) // ester O3
                 } else {
                     (-0.0684, 1.114) // ether O2
                 }
@@ -1420,7 +1420,8 @@ fn wildman_crippen_logp_mr(
     (logp, mr)
 }
 
-/// Ertl, Rohde & Selzer (2000) Topological Polar Surface Area (Table 1).
+/// Ertl, Rohde & Selzer (2000), *J. Med. Chem.* 43, 3714–3717, Table 1:
+/// standard Topological Polar Surface Area (N and O fragments only; S and P excluded by default).
 fn ertl_tpsa(
     mol: &AnalytMol,
     adj: &[Vec<(usize, usize)>],
@@ -1435,6 +1436,25 @@ fn ertl_tpsa(
             }
         }
     }
+    let is_nitro_n = |idx: usize| -> bool {
+        let a = &mol.atoms[idx];
+        a.element == "N"
+            && a.formal_charge == 1
+            && adj[idx]
+                .iter()
+                .filter(|&&(nb, _)| mol.atoms[nb].element == "O")
+                .count()
+                == 2
+            && adj[idx]
+                .iter()
+                .any(|&(nb, bi)| mol.atoms[nb].element == "O" && mol.bonds[bi].order == 2)
+    };
+    let is_nitro_o_minus = |idx: usize| -> bool {
+        mol.atoms[idx].element == "O"
+            && mol.atoms[idx].formal_charge == -1
+            && adj[idx].iter().any(|&(nb, _)| is_nitro_n(nb))
+    };
+
     let mut tpsa = 0.0;
     for (i, a) in mol.atoms.iter().enumerate() {
         let h = mol.total_h_count(i) as usize;
@@ -1464,15 +1484,19 @@ fn ertl_tpsa(
         let contrib = match a.element.as_str() {
             "N" => {
                 if arom[i] && n_arom == 2 {
-                    match (h, q, n_single) {
-                        (0, 0, 0) => 12.89,
-                        (0, 0, _) => 4.93,
-                        (1, 0, _) => 15.79,
-                        (0, 1, _) => 3.88,
-                        (1, 1, _) => 14.14,
-                        (0, -1, _) => 12.89,
-                        _ => 12.89,
+                    match (h, q, n_single, n_double) {
+                        (0, 0, 0, 0) => 12.89,
+                        (0, 0, 1, 0) => 4.93,
+                        (1, 0, 0, 0) => 15.79,
+                        (0, 0, 0, 1) => 8.39,
+                        (0, 1, _, _) => 3.88,
+                        (1, 1, _, _) => 14.14,
+                        (0, -1, _, _) => 12.89,
+                        _ => 4.93,
                     }
+                } else if is_nitro_n(i) {
+                    // Canonical nitro group N contribution (11.68 + 17.07 + 17.07 = 45.82).
+                    11.68
                 } else if q == 1 {
                     match (n_single, n_double, n_triple, h) {
                         (4, 0, 0, 0) => 0.0,
@@ -1483,13 +1507,15 @@ fn ertl_tpsa(
                         (1, 1, 0, 1) => 13.97,
                         (0, 1, 0, 2) => 25.59,
                         (1, 0, 1, 0) => 4.36,
+                        (0, 2, 0, 0) => 13.60,
                         _ => 4.44,
                     }
                 } else if q == -1 {
                     match (n_single, n_double, h) {
                         (2, 0, 0) => 6.84,
-                        (1, 0, 1) => 23.14,
+                        (1, 0, 0) if n_triple == 1 => 23.14,
                         (0, 1, 0) => 12.36,
+                        (1, 0, 1) => 12.36,
                         _ => 12.36,
                     }
                 } else {
@@ -1512,7 +1538,9 @@ fn ertl_tpsa(
                         (1, 1, 0, 0) => 12.36,
                         (0, 1, 0, 1) => 23.85,
                         (0, 0, 1, 0) => 23.79,
-                        (1, 2, 0, 0) => 11.68, // nitro N
+                        (1, 2, 0, 0) => 11.68, // hypervalent nitro N
+                        (0, 1, 1, 0) => 13.60, // azide/diazo central N
+                        (2, 1, 0, 0) => 11.68,
                         _ => 0.0,
                     }
                 }
@@ -1520,6 +1548,8 @@ fn ertl_tpsa(
             "O" => {
                 if arom[i] && n_arom == 2 {
                     13.14
+                } else if is_nitro_o_minus(i) {
+                    17.07 // resonance-equivalent nitro oxygen per Ertl Table 1
                 } else if q == -1 {
                     23.06
                 } else {
@@ -1537,27 +1567,7 @@ fn ertl_tpsa(
                     }
                 }
             }
-            "S" => {
-                if arom[i] && n_arom == 2 {
-                    28.24
-                } else {
-                    match (n_single, n_double, h) {
-                        (2, 0, 0) => 25.30,
-                        (1, 0, 1) => 38.80,
-                        (0, 1, 0) => 32.09,
-                        (2, 1, 0) => 36.28, // sulfoxide
-                        (2, 2, 0) => 42.52, // sulfone (Ertl Table 1: 8.38 + O)
-                        _ => 0.0,
-                    }
-                }
-            }
-            "P" => match (n_single, n_double, h) {
-                (3, 0, 0) => 13.59,
-                (1, 1, 0) => 34.14,
-                (3, 1, 0) => 23.47,
-                (2, 1, 1) => 37.90,
-                _ => 0.0,
-            },
+            // Standard Ertl TPSA excludes S and P by default (includeSandP = false).
             _ => 0.0,
         };
         tpsa += contrib;
@@ -1580,11 +1590,59 @@ fn hbond_counts(mol: &AnalytMol, _adj: &[Vec<(usize, usize)>]) -> (usize, usize)
     (hbd, hba)
 }
 
+/// RDKit-compatible strict rotatable bond count (`CalcNumRotatableBonds`):
+/// counts single, non-ring, non-aromatic bonds between two non-terminal heavy atoms
+/// (`heavy_degree >= 2`), excluding bonds adjacent to triple bonds (`sp` atoms),
+/// amide/thioamide `C(=O/S)-N` bonds, and bonds to symmetrical terminal groups
+/// (`-CF3`, `-CCl3`, `-CBr3`, `-C(CH3)3`, `-NO2`).
 fn count_rotatable_bonds(
     mol: &AnalytMol,
     adj: &[Vec<(usize, usize)>],
     ring_bonds: &[bool],
 ) -> usize {
+    let heavy_nbs = |idx: usize| -> Vec<(usize, usize)> {
+        adj[idx]
+            .iter()
+            .copied()
+            .filter(|&(nb, _)| !matches!(mol.atoms[nb].element.as_str(), "H" | "D" | "T"))
+            .collect()
+    };
+    let is_sym_terminal = |center: usize, other: usize| -> bool {
+        let nbs = heavy_nbs(center);
+        let el = mol.atoms[center].element.as_str();
+        // Nitro -NO2
+        if el == "N"
+            && nbs.len() == 3
+            && nbs
+                .iter()
+                .filter(|&&(nb, _)| nb != other && mol.atoms[nb].element == "O")
+                .count()
+                == 2
+        {
+            return true;
+        }
+        // -CX3 (CF3, CCl3, CBr3, C(CH3)3)
+        if el == "C" && nbs.len() == 4 {
+            let others: Vec<usize> = nbs
+                .iter()
+                .map(|&(nb, _)| nb)
+                .filter(|&nb| nb != other)
+                .collect();
+            if others.len() == 3 {
+                let first_el = mol.atoms[others[0]].element.as_str();
+                if matches!(first_el, "F" | "Cl" | "Br" | "C")
+                    && others.iter().all(|&x| {
+                        mol.atoms[x].element == first_el
+                            && heavy_nbs(x).len() == 1
+                            && mol.total_h_count(x) == if first_el == "C" { 3 } else { 0 }
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
     let mut count = 0usize;
     for (bi, b) in mol.bonds.iter().enumerate() {
         if b.order != 1 || b.aromatic || ring_bonds[bi] {
@@ -1595,19 +1653,23 @@ fn count_rotatable_bonds(
         if matches!(el_a, "H" | "D" | "T" | "*") || matches!(el_b, "H" | "D" | "T" | "*") {
             continue;
         }
-        let deg_a = adj[b.a]
-            .iter()
-            .filter(|&&(nb, _)| !matches!(mol.atoms[nb].element.as_str(), "H" | "D" | "T"))
-            .count();
-        let deg_b = adj[b.b]
-            .iter()
-            .filter(|&&(nb, _)| !matches!(mol.atoms[nb].element.as_str(), "H" | "D" | "T"))
-            .count();
-        if deg_a <= 1 || deg_b <= 1 {
+        let nbs_a = heavy_nbs(b.a);
+        let nbs_b = heavy_nbs(b.b);
+        if nbs_a.len() <= 1 || nbs_b.len() <= 1 {
             continue;
         }
-        // Skip amide C(=O)-N bonds (restricted rotation).
+        // Exclude bonds adjacent to triple bonds (sp atoms).
+        if nbs_a.iter().any(|&(_, e)| mol.bonds[e].order == 3)
+            || nbs_b.iter().any(|&(_, e)| mol.bonds[e].order == 3)
+        {
+            continue;
+        }
+        // Exclude amide/thioamide C(=O/S)-N bonds.
         if is_amide_bond(mol, adj, b.a, b.b) || is_amide_bond(mol, adj, b.b, b.a) {
+            continue;
+        }
+        // Exclude bonds to symmetrical terminal groups (-CF3, -CCl3, -CBr3, -C(CH3)3, -NO2).
+        if is_sym_terminal(b.a, b.b) || is_sym_terminal(b.b, b.a) {
             continue;
         }
         count += 1;
@@ -1618,9 +1680,9 @@ fn count_rotatable_bonds(
 fn is_amide_bond(mol: &AnalytMol, adj: &[Vec<(usize, usize)>], c: usize, n: usize) -> bool {
     mol.atoms[c].element == "C"
         && mol.atoms[n].element == "N"
-        && adj[c]
-            .iter()
-            .any(|&(nb, bi)| mol.bonds[bi].order == 2 && mol.atoms[nb].element == "O")
+        && adj[c].iter().any(|&(nb, bi)| {
+            mol.bonds[bi].order == 2 && matches!(mol.atoms[nb].element.as_str(), "O" | "S")
+        })
 }
 
 /// Joback & Reid (1987) group-contribution thermodynamic estimates.

@@ -481,6 +481,14 @@ pub fn mol_to_iupac_name(raw_mol: &AnalytMol) -> Result<String, String> {
     if let Some(inorg) = try_inorganic_or_hydride_name(raw_mol) {
         return Ok(inorg);
     }
+    let candidate = mol_to_iupac_name_inner(raw_mol)?;
+    // Mandatory round-trip self-check: never return a name that fails to parse back
+    // to the exact same molecular graph (and stereodescriptors when present).
+    verify_iupac_round_trip(raw_mol, &candidate)?;
+    Ok(candidate)
+}
+
+fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
     let mut mol = raw_mol.clone();
     mol.perceive_aromaticity();
     let stereo = mol.perceive_cip_stereo();
@@ -549,22 +557,39 @@ pub fn mol_to_iupac_name(raw_mol: &AnalytMol) -> Result<String, String> {
             return Ok("1H-indole".to_string());
         }
         if let Some(vb) = analyze_von_baeyer_or_spiro(&mol, &ring_union) {
-            let has_o = ring_union.iter().any(|&a| mol.atoms[a].element == "O");
-            let stem = alkane_stem(ring_union.len());
-            if has_o && vb.descriptor == "bicyclo[2.2.1]" {
-                return Ok("7-oxabicyclo[2.2.1]heptane".to_string());
+            // Only emit bare von Baeyer / spiro names when there are NO exocyclic
+            // heavy atoms, NO aromatic atoms, and only allowed skeleton elements.
+            let no_arom = ring_union.iter().all(|&a| !arom_atoms[a]);
+            let all_in_rings = ring_union.len() == heavy_total;
+            let n_o = ring_union
+                .iter()
+                .filter(|&&a| mol.atoms[a].element == "O")
+                .count();
+            let n_other_het = ring_union
+                .iter()
+                .filter(|&&a| !matches!(mol.atoms[a].element.as_str(), "C" | "O"))
+                .count();
+            if no_arom && all_in_rings && n_other_het == 0 {
+                let stem = alkane_stem(ring_union.len());
+                if n_o == 1 && vb.descriptor == "bicyclo[2.2.1]" {
+                    return Ok("7-oxabicyclo[2.2.1]heptane".to_string());
+                }
+                if n_o == 0 {
+                    let has_dbl = (0..mol.bonds.len()).any(|bi| {
+                        let b = &mol.bonds[bi];
+                        b.order == 2
+                            && !b.aromatic
+                            && ring_union.contains(&b.a)
+                            && ring_union.contains(&b.b)
+                    });
+                    if has_dbl && vb.descriptor == "bicyclo[2.2.1]" {
+                        return Ok("bicyclo[2.2.1]hept-2-ene".to_string());
+                    }
+                    if !has_dbl {
+                        return Ok(format!("{}{stem}ane", vb.descriptor));
+                    }
+                }
             }
-            let has_dbl = (0..mol.bonds.len()).any(|bi| {
-                let b = &mol.bonds[bi];
-                b.order == 2
-                    && !b.aromatic
-                    && ring_union.contains(&b.a)
-                    && ring_union.contains(&b.b)
-            });
-            if has_dbl && vb.descriptor == "bicyclo[2.2.1]" {
-                return Ok("bicyclo[2.2.1]hept-2-ene".to_string());
-            }
-            return Ok(format!("{}{stem}ane", vb.descriptor));
         }
     }
 
@@ -682,9 +707,123 @@ pub fn mol_to_iupac_name(raw_mol: &AnalytMol) -> Result<String, String> {
         }
     }
 
-    // Fallback: Hill formula.
+    // Never emit a bare Hill formula or wrong fragment name for unsupported molecules.
     let (counts, _) = element_counts_of_mol(&mol);
-    Ok(hill_formula(&counts))
+    Err(format!(
+        "unsupported molecule for systematic IUPAC naming ({})",
+        hill_formula(&counts)
+    ))
+}
+
+fn verify_iupac_round_trip(orig: &AnalytMol, name: &str) -> Result<(), String> {
+    let parsed = iupac_name_to_mol(name)
+        .map_err(|e| format!("generated IUPAC name '{name}' failed to re-parse: {e}"))?;
+    let (c_orig, q_orig) = element_counts_of_mol(orig);
+    let (c_par, q_par) = element_counts_of_mol(&parsed);
+    if q_orig != q_par || hill_formula(&c_orig) != hill_formula(&c_par) {
+        return Err(format!(
+            "generated IUPAC name '{name}' formula/charge mismatch: {} ({q_orig}) vs {} ({q_par})",
+            hill_formula(&c_orig),
+            hill_formula(&c_par)
+        ));
+    }
+    let heavy_orig = orig.atoms.iter().filter(|a| a.element != "H").count();
+    let heavy_par = parsed.atoms.iter().filter(|a| a.element != "H").count();
+    if heavy_orig != heavy_par {
+        return Err(format!(
+            "generated IUPAC name '{name}' heavy atom count mismatch: {heavy_orig} vs {heavy_par}"
+        ));
+    }
+    // Compare Weisfeiler-Lehman canonical connectivity signatures (element, degree, H-count, bond orders).
+    let sig_orig = canonical_wl_signature(orig);
+    let sig_par = canonical_wl_signature(&parsed);
+    if sig_orig != sig_par {
+        return Err(format!(
+            "generated IUPAC name '{name}' connectivity mismatch against input molecule"
+        ));
+    }
+    // Compare stereodescriptor multisets when either side has perceived CIP stereo.
+    let st_orig = orig.perceive_cip_stereo();
+    let st_par = parsed.perceive_cip_stereo();
+    let mut rs_orig: Vec<char> = st_orig.atom_rs.values().copied().collect();
+    let mut rs_par: Vec<char> = st_par.atom_rs.values().copied().collect();
+    rs_orig.sort_unstable();
+    rs_par.sort_unstable();
+    // Ignore 2D-coordinate-inferred E/Z on small-ring double bonds when the input
+    // itself carried no E/Z descriptor (e.g., bridged bicyclic alkenes like norbornene).
+    let ez_check = if st_orig.bond_ez.is_empty() && orig.sssr_rings().iter().any(|r| r.len() <= 7) {
+        true
+    } else {
+        let mut ez_orig: Vec<char> = st_orig.bond_ez.values().copied().collect();
+        let mut ez_par: Vec<char> = st_par.bond_ez.values().copied().collect();
+        ez_orig.sort_unstable();
+        ez_par.sort_unstable();
+        ez_orig == ez_par
+    };
+    if rs_orig != rs_par || !ez_check {
+        return Err(format!(
+            "generated IUPAC name '{name}' stereochemistry mismatch: R/S {rs_orig:?} vs {rs_par:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn canonical_wl_signature(mol: &AnalytMol) -> Vec<u64> {
+    let n = mol.atoms.len();
+    let adj = mol.adjacency();
+    let hash_u64 = |mut h: u64, bytes: &[u8]| -> u64 {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        h
+    };
+    let mut labels: Vec<u64> = (0..n)
+        .map(|i| {
+            if mol.atoms[i].element == "H" {
+                return 0;
+            }
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            h = hash_u64(h, mol.atoms[i].element.as_bytes());
+            h = hash_u64(h, &mol.atoms[i].formal_charge.to_le_bytes());
+            h = hash_u64(h, &[mol.total_h_count(i)]);
+            h = hash_u64(h, &(adj[i].len() as u32).to_le_bytes());
+            h
+        })
+        .collect();
+    for _ in 0..4 {
+        let prev = labels.clone();
+        for i in 0..n {
+            if mol.atoms[i].element == "H" {
+                continue;
+            }
+            let mut nbs: Vec<(u8, u64)> = adj[i]
+                .iter()
+                .filter(|&&(nb, _)| mol.atoms[nb].element != "H")
+                .map(|&(nb, bi)| {
+                    let ord = if mol.bonds[bi].aromatic {
+                        9
+                    } else {
+                        mol.bonds[bi].order
+                    };
+                    (ord, prev[nb])
+                })
+                .collect();
+            nbs.sort_unstable();
+            let mut h = prev[i];
+            for (ord, lbl) in nbs {
+                h = hash_u64(h, &[ord]);
+                h = hash_u64(h, &lbl.to_le_bytes());
+            }
+            labels[i] = h;
+        }
+    }
+    let mut out: Vec<u64> = (0..n)
+        .filter(|&i| mol.atoms[i].element != "H")
+        .map(|i| labels[i])
+        .collect();
+    out.sort_unstable();
+    out
 }
 
 fn try_name_aryl_ketone(
@@ -1198,9 +1337,9 @@ fn name_acyclic(
             } else if el == "N" && ord == 1 && adj[nb].len() == 1 {
                 amines.push(pos);
             } else if el != "H" {
-                if let Some(sn) = describe_substituent(mol, nb, c, adj) {
-                    subs.push((pos, sn));
-                }
+                // Fail closed if any heteroatom or branched group is not cleanly describable.
+                let sn = describe_substituent(mol, nb, c, adj)?;
+                subs.push((pos, sn));
             }
         }
         if o_double == 1 && o_oh == 1 {
@@ -1360,7 +1499,7 @@ fn name_acyclic(
         locs.sort_unstable();
         let need_loc = match suf {
             "oic acid" | "al" | "nitrile" => false,
-            "one" => len >= 5 || locs.len() > 1,
+            "one" => len >= 5 || locs.len() > 1 || !double_pos.is_empty() || !triple_pos.is_empty(),
             "ol" | "amine" => len >= 3 || locs.len() > 1,
             _ => true,
         };

@@ -25,8 +25,8 @@ use nmr_core::chem_analyt::mass_props::{
 };
 use nmr_core::chem_analyt::nmr_predict::{
     acs_report_text, all_hose_codes, compute_multiplet_lines, details_table_tsv,
-    embedded_hose_tables, fnv1a_code_hash, is_exchanging_solvent, parse_predictor_mode,
-    perceive_topological_env, predict_nmr_both_with_options_and_scaffolds,
+    embedded_hose_tables, fnv1a_code_hash, is_exchanging_solvent, multiplicity_string,
+    parse_predictor_mode, perceive_topological_env, predict_nmr_both_with_options_and_scaffolds,
     predict_nmr_with_options_and_scaffolds, signal_quality, student_t5_interval_68,
     student_t5_interval_95, student_t5_sigma_band, try_embedded_hose_tables,
     try_predict_nmr_with_options_and_scaffolds, NmrNucleus, NmrPredictOptions, NmrPrediction,
@@ -1999,5 +1999,292 @@ fn r2_probe_293_20_textbook_compounds_additivity() {
         fails.is_empty(),
         "20-compound textbook failures:\n{}",
         fails.join("\n")
+    );
+}
+
+#[test]
+fn r3_blocker1_iupac_no_wrong_names_and_round_trip() {
+    // Methyl vinyl ketone MUST be "but-3-en-2-one" and round-trip cleanly.
+    let mvk = AnalytMol::from_smiles("C=CC(C)=O").unwrap();
+    assert_eq!(mol_to_iupac_name(&mvk).unwrap(), "but-3-en-2-one");
+    let mvk_back = iupac_name_to_mol("but-3-en-2-one").unwrap();
+    assert_eq!(hill_formula(&element_counts_of_mol(&mvk_back).0), "C4H6O");
+
+    // Must NEVER return bare-skeleton / fragment / wrong-molecule names.
+    for (smi, forbidden) in [
+        ("Cn1cnc2c1c(=O)n(C)c(=O)n2C", "bicyclo[4.3.0]nonane"),
+        ("n1cccc2ccccc12", "bicyclo[4.4.0]decane"),
+        ("Oc1cccc2cccnc12", "bicyclo[4.4.0]decane"),
+        ("CCN(CC)CC", "1-aminoethane"),
+        ("CS(C)=O", "methane"),
+        ("CN(C)C=O", "1-aminomethane"),
+    ] {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        if let Ok(got) = mol_to_iupac_name(&mol) {
+            assert_ne!(
+                got.to_ascii_lowercase(),
+                forbidden.to_ascii_lowercase(),
+                "{smi} produced forbidden wrong-molecule name '{got}'"
+            );
+            // Any returned Ok name must re-parse to the same formula.
+            let back = iupac_name_to_mol(&got).unwrap();
+            assert_eq!(
+                hill_formula(&element_counts_of_mol(&mol).0),
+                hill_formula(&element_counts_of_mol(&back).0),
+                "{smi} -> '{got}' formula mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn r3_blocker2_opensmiles_ring_closure_cip_and_to_smiles_stereo() {
+    let cases: &[(&str, usize, char)] = &[
+        ("BrC[C@H]1CO1", 2, 'R'),
+        ("COC(=O)[C@@H]1CN(Cc2ccccc2)C(=O)C1=O", 4, 'R'),
+        ("C[C@@H]1CCCCN1[C@@H](CC(=O)c1ccccc1)C(=O)c1ccccc1", 1, 'R'),
+        ("C[N+](C)(C)[C@H]1C=CS(=O)(=O)C1", 4, 'S'),
+        ("OC[C@H]1O[C@H](O)[C@H](O)[C@@H](O)[C@@H]1O", 2, 'R'),
+    ];
+    let mut cip_fails = Vec::new();
+    for &(smi, atom_idx, exp_rs) in cases {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        let st = mol.perceive_cip_stereo();
+        let got = st.atom_rs.get(&atom_idx).copied();
+        if got != Some(exp_rs) {
+            cip_fails.push(format!(
+                "{smi} atom[{atom_idx}]: got {got:?} vs {exp_rs} (all={:?})",
+                st.atom_rs
+            ));
+        }
+        // Verify to_smiles -> from_smiles preserves R/S multiset.
+        let rt_smi = mol.to_smiles();
+        let rt_mol = AnalytMol::from_smiles(&rt_smi).unwrap();
+        let rt_st = rt_mol.perceive_cip_stereo();
+        let mut orig_rs: Vec<char> = st.atom_rs.values().copied().collect();
+        let mut rt_rs: Vec<char> = rt_st.atom_rs.values().copied().collect();
+        orig_rs.sort_unstable();
+        rt_rs.sort_unstable();
+        if orig_rs != rt_rs {
+            cip_fails.push(format!(
+                "{smi} -> to_smiles '{rt_smi}' R/S mismatch: {orig_rs:?} vs {rt_rs:?}"
+            ));
+        }
+    }
+
+    // Verify to_smiles -> from_smiles preserves E/Z double-bond stereo.
+    for (smi, exp_ez) in [("C/C=C/C", 'E'), ("C/C=C\\C", 'Z')] {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        let st = mol.perceive_cip_stereo();
+        let got_ez: Vec<char> = st.bond_ez.values().copied().collect();
+        assert_eq!(got_ez, vec![exp_ez], "{smi} perceived E/Z");
+        let rt_smi = mol.to_smiles();
+        let rt_mol = AnalytMol::from_smiles(&rt_smi).unwrap();
+        let rt_ez: Vec<char> = rt_mol
+            .perceive_cip_stereo()
+            .bond_ez
+            .values()
+            .copied()
+            .collect();
+        assert_eq!(rt_ez, vec![exp_ez], "{smi} -> '{rt_smi}' lost E/Z");
+    }
+
+    assert!(
+        cip_fails.is_empty(),
+        "CIP failures:\n{}",
+        cip_fails.join("\n")
+    );
+}
+
+#[test]
+fn r3_blocker3_ertl_tpsa_rotbonds_and_crippen_mr() {
+    // 1. Exact Ertl (2000) Table 1 TPSA (N and O only; ±0.01 Å²)
+    for (smi, exp_tpsa) in [
+        ("c1ccsc1", 0.00),
+        ("CS(C)=O", 17.07),
+        ("Cn1cnc2c1c(=O)n(C)c(=O)n2C", 61.82),
+        ("CC(=O)Oc1ccccc1C(=O)O", 63.60),
+        ("CC(C)Cc1ccc(C(C)C(=O)O)cc1", 37.30),
+        ("CCO", 20.23),
+        ("c1ccncc1", 12.89),
+        ("c1ccc2[nH]ccc2c1", 15.79),
+        ("O=[N+]([O-])c1ccccc1", 45.82),
+        ("n1cccc2ccccc12", 12.89),
+    ] {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        let props = compute_phys_chem_props(&mol).unwrap();
+        assert!(
+            (props.tpsa - exp_tpsa).abs() <= 0.01,
+            "{smi} TPSA: got {:.2} vs exp {exp_tpsa:.2}",
+            props.tpsa
+        );
+    }
+
+    // 2. RDKit-compatible strict rotatable bonds
+    for (smi, exp_rb) in [
+        ("Cn1cnc2c1c(=O)n(C)c(=O)n2C", 0),
+        ("c1ccccc1", 0),
+        ("CCC#C", 0),
+        ("CC(C)(C)c1ccccc1", 0),
+        ("FC(F)(F)c1ccccc1", 0),
+        ("O=[N+]([O-])c1ccccc1", 0),
+        ("CCO", 0),
+        ("CC(=O)OCC", 2),
+        ("CC(=O)Oc1ccccc1C(=O)O", 3),
+        ("CC(C)Cc1ccc(C(C)C(=O)O)cc1", 4),
+    ] {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        let props = compute_phys_chem_props(&mol).unwrap();
+        assert_eq!(
+            props.rotatable_bonds, exp_rb,
+            "{smi} rotatable_bonds: got {} vs exp {exp_rb}",
+            props.rotatable_bonds
+        );
+    }
+
+    // 3. Wildman & Crippen (1999) MR MAE < 1.5 across standard molecules
+    let mr_cases = [
+        ("c1ccccc1", 26.18),
+        ("Cc1ccccc1", 31.10),
+        ("CCO", 12.78),
+        ("CC(=O)C", 16.18),
+        ("ClC(Cl)Cl", 21.40),
+        ("c1ccncc1", 24.04),
+        ("CC(=O)OCC", 22.28),
+        ("O=C(O)c1ccccc1", 33.20),
+        ("CC(=O)Oc1ccccc1C(=O)O", 44.90),
+    ];
+    let mut sum_err = 0.0;
+    for (smi, exp_mr) in mr_cases {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        let props = compute_phys_chem_props(&mol).unwrap();
+        sum_err += (props.molar_refractivity - exp_mr).abs();
+    }
+    let mae = sum_err / mr_cases.len() as f64;
+    assert!(mae < 1.5, "Crippen MR MAE too high: {mae:.3}");
+}
+
+#[test]
+fn r3_blocker4_and_5_multiplets_ph_and_metal_lactate() {
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+
+    // 1. Chlorobenzene meta-H merges two 7.8 Hz 3J_ortho couplings -> t, J = 7.8 Hz
+    let clb = AnalytMol::from_smiles("Clc1ccccc1").unwrap();
+    let clb_h = predict_nmr_with_options_and_scaffolds(
+        &clb,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &add_opts,
+        None,
+    );
+    let has_t = clb_h.signals.iter().any(|s| {
+        multiplicity_string(s) == "t"
+            && s.couplings.len() == 1
+            && (s.couplings[0].j_hz - 7.8).abs() < 0.2
+            && s.couplings[0].kind == "3J_ortho"
+    });
+    assert!(
+        has_t,
+        "expected chlorobenzene meta-H triplet 3J_ortho, got: {:?}",
+        clb_h
+            .signals
+            .iter()
+            .map(|s| (multiplicity_string(s), &s.couplings))
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Aspirin aromatic H carries 4J_meta (~2.0 Hz)
+    let asp = AnalytMol::from_smiles("CC(=O)Oc1ccccc1C(=O)O").unwrap();
+    let asp_h = predict_nmr_with_options_and_scaffolds(
+        &asp,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &add_opts,
+        None,
+    );
+    assert!(
+        asp_h.signals.iter().any(|s| {
+            s.couplings
+                .iter()
+                .any(|c| c.kind == "4J_meta" && (c.j_hz - 2.0).abs() < 0.3)
+        }),
+        "expected aspirin 4J_meta coupling"
+    );
+
+    // 3. Unresolved 'm' (isobutane CH) omits J = ... Hz in ACS text & TSV
+    let isob = AnalytMol::from_smiles("CC(C)C").unwrap();
+    let isob_h = predict_nmr_with_options_and_scaffolds(
+        &isob,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &add_opts,
+        None,
+    );
+    let acs = acs_report_text(&isob_h, 500.0, "CDCl3");
+    assert!(acs.contains("(m, 1H)"), "expected '(m, 1H)' in ACS: {acs}");
+    let tsv = details_table_tsv(&isob_h);
+    assert!(
+        tsv.contains("\tm\t-\t1\t"),
+        "expected '-' J for m in TSV: {tsv}"
+    );
+
+    // 4. Never emit generic "3J_HH"
+    for smi in ["CCO", "C/C=C/C", "C/C=C\\CC", "Clc1ccccc1", "CC(=O)C=C"] {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        let h = predict_nmr_with_options_and_scaffolds(
+            &m,
+            NmrNucleus::H1,
+            Some("CDCl3"),
+            &add_opts,
+            None,
+        );
+        for s in &h.signals {
+            for c in &s.couplings {
+                assert_ne!(c.kind, "3J_HH", "{smi} emitted generic 3J_HH");
+            }
+        }
+    }
+
+    // 5. Phosphorus-bound H (P-H): non-broad 1H doublet ~6.8 ppm, 1J_PH ~690 Hz
+    let phos = AnalytMol::from_smiles("CCCC[C@H](CC)CO[PH](=O)OC[C@@H](CC)CCCC").unwrap();
+    let phos_h = predict_nmr_with_options_and_scaffolds(
+        &phos,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &add_opts,
+        None,
+    );
+    let ph_sig = phos_h
+        .signals
+        .iter()
+        .find(|s| s.group_label == "PH")
+        .expect("missing P-H 1H signal");
+    assert!(!ph_sig.broad, "P-H must be non-broad");
+    assert!(
+        (ph_sig.shift_ppm - 6.8).abs() < 0.5,
+        "unexpected P-H shift: {}",
+        ph_sig.shift_ppm
+    );
+    assert_eq!(multiplicity_string(ph_sig), "d");
+    assert_eq!(ph_sig.couplings[0].kind, "1J_PH");
+    assert!((ph_sig.couplings[0].j_hz - 690.0).abs() < 10.0);
+
+    // 6. Metal-bound lactate oxygen must not deshield β-CH3 to 23.8 ppm
+    let ti_lac = AnalytMol::from_smiles("C[C@H](O)C(=O)O[Ti](O)(O)O").unwrap();
+    let ti_c =
+        predict_nmr_with_options_and_scaffolds(&ti_lac, NmrNucleus::C13, None, &add_opts, None);
+    let ch3 = ti_c
+        .signals
+        .iter()
+        .find(|s| s.group_label == "CH3")
+        .unwrap();
+    assert!(
+        (17.0..=21.0).contains(&ch3.shift_ppm),
+        "metal lactate CH3 out of [17, 21]: {}",
+        ch3.shift_ppm
     );
 }
