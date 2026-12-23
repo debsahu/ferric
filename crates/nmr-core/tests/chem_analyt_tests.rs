@@ -4580,3 +4580,84 @@ fn r8_p41_seniority_and_round_trip_property_test() {
     );
     println!("R8-3 property test: parsed={parsed_ok}, named_ok_roundtrip={named_ok}, violations=0");
 }
+
+#[test]
+fn r8b_general_rings_von_baeyer_fused_replacement_and_polish() {
+    let cases = [
+        // 1. Substituted von Baeyer bicyclo & spiro parents
+        ("C1CC2CCC1C2", "bicyclo[2.2.1]heptane"),
+        ("CC12CCC(CC1)C2", "bicyclo[2.2.1]heptane"),
+        ("O=C1CC2CCC1C2", "bicyclo[2.2.1]heptan-2-one"),
+        ("OC1CC2CCC1C2", "bicyclo[2.2.1]heptan-2-ol"),
+        ("C1CC2(CC1)CCC2", "spiro[3.4]octane"),
+        ("O=C1CC2(CC1)CCCC2", "spiro[4.4]nonan-2-one"),
+        ("C1CC2CCC1O2", "7-oxabicyclo[2.2.1]heptane"),
+        ("C1CN2CCC1CC2", "azabicyclo[2.2.2]octane"),
+        ("C1=CC2CCC1C2", "bicyclo[2.2.1]hept-2-ene"),
+        ("O=C1C2CCC(C2)C1", "bicyclo[2.2.1]heptan-2-one"),
+        // 2. Substituted fused heteroaromatics & carbocycles
+        ("Cc1ccc2ccccc2c1", "naphthalene"),
+        ("Clc1ccc2ncccc2c1", "quinoline"),
+        ("COc1ccc2[nH]ccc2c1", "1H-indole"),
+        ("Cn1ccc2ccccc21", "1H-indole"),
+        ("O=Cc1ccc2ccccc2c1", "naphthalene"),
+        ("N#Cc1ccc2ncccc2c1", "quinoline"),
+        ("O=C(O)c1ccc2[nH]ccc2c1", "1H-indole"),
+        ("Cc1ccc2occc2c1", "1-benzofuran"),
+        ("Clc1ccc2scnc2c1", "1,3-benzothiazole"),
+        // 3. Monocyclic skeletal replacement rings (3..=12), lactones/lactams/diones
+        ("O=C1CCCCCCO1", "1-oxacyclooctan-2-one"),
+        ("C1C=CCNC1", "1-azacyclohex-3-ene"),
+        ("C1CCC=NCC1", "azacyclohept"),
+        ("O=C1CCNC(=O)N1", "diazacyclohexane"),
+        ("O=C1CC(C)N(C)C1", "1,5-dimethylpyrrolidin-3-one"),
+        ("CC1CCCCN1", "piperidine"),
+        ("C1CSCC1", "thiolane"),
+        // 4. Ring-attached senior functional groups & 3 P-41/formatting polish fixes
+        ("O=C1CCCN1c1ccc(F)c(F)c1", "pyrrolidin-2-one"),
+        ("O=CC1CCCN1", "pyrrolidine-2-carbaldehyde"),
+        ("COC(=O)C1CO1", "methyl oxirane-2-carboxylate"),
+        ("O=C(Nc1ccc(Br)cc1)C1CC1", "cyclopropane"),
+        ("CCN1CC(O)(CC)CCC1", "piperidin-3-ol"),
+        (
+            "C[C@@H](O)COc1ccccc1Cl",
+            "(2R)-1-(2-chlorophenoxy)propan-2-ol",
+        ),
+        ("CN(C)c1ccccc1CCO", "2-[2-(dimethylamino)phenyl]ethan-1-ol"),
+        ("O=S(=O)(O)CCCN1CCOCC1", "propane-1-sulfonic acid"),
+    ];
+    let mut errs = Vec::new();
+    let mut ok_cnt = 0usize;
+    for (smi, expect_sub) in cases {
+        let mol = match AnalytMol::from_smiles(smi) {
+            Ok(m) => m,
+            Err(e) => {
+                errs.push(format!("{smi}: SMILES parse err {e}"));
+                continue;
+            }
+        };
+        match mol_to_iupac_name(&mol) {
+            Ok(name) => {
+                if name
+                    .to_ascii_lowercase()
+                    .contains(&expect_sub.to_ascii_lowercase())
+                {
+                    ok_cnt += 1;
+                    println!("OK R8b: {smi} -> {name}");
+                } else {
+                    errs.push(format!(
+                        "{smi}: got '{name}', expected containing '{expect_sub}'"
+                    ));
+                }
+            }
+            Err(e) => errs.push(format!("{smi}: ERR {e}")),
+        }
+    }
+    println!("R8b test: {ok_cnt}/{} matched", cases.len());
+    assert!(
+        errs.is_empty(),
+        "R8b IUPAC errors ({}):\n{}",
+        errs.len(),
+        errs.join("\n")
+    );
+}

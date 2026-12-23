@@ -217,13 +217,34 @@ pub(crate) fn analyze_von_baeyer_or_spiro(
             let mut paired: Vec<(usize, Vec<usize>)> = arm_lens.into_iter().zip(arms).collect();
             paired.sort_by_key(|(len, _)| *len);
             let descriptor = format!("spiro[{}.{}]", paired[0].0, paired[1].0);
-            let mut order = Vec::with_capacity(ring_atoms.len());
-            order.extend_from_slice(&paired[0].1);
-            order.push(s);
-            order.extend_from_slice(&paired[1].1);
+            let mut orders = Vec::new();
+            let arm_pairs = if paired[0].0 == paired[1].0 {
+                vec![(&paired[0].1, &paired[1].1), (&paired[1].1, &paired[0].1)]
+            } else {
+                vec![(&paired[0].1, &paired[1].1)]
+            };
+            for (a0, a1) in arm_pairs {
+                for r0 in [false, true] {
+                    for r1 in [false, true] {
+                        let mut order = Vec::with_capacity(ring_atoms.len());
+                        if r0 {
+                            order.extend(a0.iter().rev().copied());
+                        } else {
+                            order.extend_from_slice(a0);
+                        }
+                        order.push(s);
+                        if r1 {
+                            order.extend(a1.iter().rev().copied());
+                        } else {
+                            order.extend_from_slice(a1);
+                        }
+                        orders.push(order);
+                    }
+                }
+            }
             return Some(VonBaeyerNumbering {
                 descriptor,
-                candidate_orders: vec![order],
+                candidate_orders: orders,
             });
         }
     }
@@ -263,33 +284,52 @@ pub(crate) fn analyze_von_baeyer_or_spiro(
         }
         if bridges.len() == 3 {
             bridges.sort_by_key(|b| std::cmp::Reverse(b.len()));
-            let descriptor = format!(
-                "bicyclo[{}.{}.{}]",
-                bridges[0].len(),
-                bridges[1].len(),
-                bridges[2].len()
-            );
-            let mut order = Vec::with_capacity(ring_atoms.len());
-            order.push(b0);
-            order.extend_from_slice(&bridges[0]);
-            order.push(b1);
-            for &x in bridges[1].iter().rev() {
-                order.push(x);
+            let l0 = bridges[0].len();
+            let l1 = bridges[1].len();
+            let l2 = bridges[2].len();
+            let descriptor = format!("bicyclo[{l0}.{l1}.{l2}]");
+            let mut perms: Vec<[usize; 3]> = Vec::new();
+            for p in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                if bridges[p[0]].len() == l0
+                    && bridges[p[1]].len() == l1
+                    && bridges[p[2]].len() == l2
+                {
+                    perms.push(p);
+                }
             }
-            order.extend_from_slice(&bridges[2]);
-            let mut order_rev = Vec::with_capacity(ring_atoms.len());
-            order_rev.push(b1);
-            for &x in bridges[0].iter().rev() {
-                order_rev.push(x);
-            }
-            order_rev.push(b0);
-            order_rev.extend_from_slice(&bridges[1]);
-            for &x in bridges[2].iter().rev() {
-                order_rev.push(x);
+            let mut orders = Vec::new();
+            for p in perms {
+                let mut order = Vec::with_capacity(ring_atoms.len());
+                order.push(b0);
+                order.extend_from_slice(&bridges[p[0]]);
+                order.push(b1);
+                for &x in bridges[p[1]].iter().rev() {
+                    order.push(x);
+                }
+                order.extend_from_slice(&bridges[p[2]]);
+                orders.push(order);
+                let mut order_rev = Vec::with_capacity(ring_atoms.len());
+                order_rev.push(b1);
+                for &x in bridges[p[0]].iter().rev() {
+                    order_rev.push(x);
+                }
+                order_rev.push(b0);
+                order_rev.extend_from_slice(&bridges[p[1]]);
+                for &x in bridges[p[2]].iter().rev() {
+                    order_rev.push(x);
+                }
+                orders.push(order_rev);
             }
             return Some(VonBaeyerNumbering {
                 descriptor,
-                candidate_orders: vec![order, order_rev],
+                candidate_orders: orders,
             });
         }
     }
@@ -792,6 +832,9 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
     if let Some(name) = try_name_dicarboxylic_acid(&mol, &adj, &stereo, &rings) {
         return Ok(name);
     }
+    if let Some(name) = try_name_sulfonic_acid_with_rings(&mol, &adj, &stereo, &rings) {
+        return Ok(name);
+    }
     if let Some(name) = try_name_r7b_special_parents(&mol, &adj, &stereo, &rings) {
         return Ok(name);
     }
@@ -861,6 +904,18 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
     }
     if !rings.is_empty() {
         if let Some(name) = try_name_senior_acyclic_with_rings(&mol, &adj, &stereo, &rings) {
+            return Ok(name);
+        }
+    }
+
+    // R8b-4: Route ring-attached senior functional groups (rank <= 9) directly through
+    // the canonical R8b ring builders before `name_mono_aromatic_ring` /
+    // `try_name_saturated_monocycle` so `-ol`, `-one`, `-carbaldehyde`, `-carboxylate`,
+    // `-carboxamide`, and `-carboxylic acid` beat prefix-only names like `2-formylpyrrolidine`
+    // or `1,3-diethyl-3-hydroxypiperidine`.
+    if !rings.is_empty() {
+        if let Some(name) = try_name_r8b_ring_attached_fg(&mol, &adj, &stereo, &rings, &arom_atoms)
+        {
             return Ok(name);
         }
     }
@@ -1231,6 +1286,31 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
             });
             if valid_bridges && pairs.len() == 6 {
                 return Ok("tricyclo[3.3.1.1³,⁷]decane".to_string());
+            }
+        }
+    }
+
+    // R8b general ring builders (substituted von Baeyer bicyclo/spiro, fused heteroaromatics
+    // and carbocycles, monocyclic skeletal replacement rings + lactones/lactams/diones, and
+    // ring-attached senior functional groups). Every emitted name is verified by round-trip.
+    if !rings.is_empty() {
+        if let Some(name) = try_name_r8b_ring_attached_fg(&mol, &adj, &stereo, &rings, &arom_atoms)
+        {
+            return Ok(name);
+        }
+        if let Some(name) =
+            try_name_r8b_von_baeyer_general(&mol, &adj, &stereo, &rings, &arom_atoms)
+        {
+            return Ok(name);
+        }
+        if let Some(name) = try_name_r8b_fused_general(&mol, &adj, &stereo, &rings, &arom_atoms) {
+            return Ok(name);
+        }
+        if rings.len() == 1 {
+            if let Some(name) =
+                try_name_r8b_mono_replacement_ring(&mol, &rings[0], &adj, &stereo, &arom_atoms)
+            {
+                return Ok(name);
             }
         }
     }
@@ -2547,6 +2627,12 @@ fn is_compound_sub(s: &str) -> bool {
         || s.contains(',')
         || s.contains('(')
         || s.bytes().any(|b| b.is_ascii_digit())
+        || (s.ends_with("amino") && s != "amino")
+        || (s.ends_with("sulfanyl") && s != "sulfanyl")
+        || (s.ends_with("phenoxy") && s != "phenoxy")
+        || (s.ends_with("carbonyl") && s != "carbonyl")
+        || (s.ends_with("sulfonyl") && s != "sulfonyl")
+        || (s.ends_with("sulfinyl") && s != "sulfinyl")
         || matches!(
             s,
             "acetyloxy"
@@ -2654,6 +2740,30 @@ pub fn iupac_name_to_mol(name: &str) -> Result<AnalytMol, String> {
 
     // Handle dicarboxylic acids ("...dioic acid").
     if let Some(mut mol) = try_parse_dicarboxylic_acid(core, &stereo_descs)? {
+        mol.name = Some(trimmed.to_string());
+        mol.generate_2d_coords_if_missing();
+        return Ok(mol);
+    }
+
+    // Handle R8b sulfonic acids ("<subs><chain>-<loc>-sulfonic acid").
+    if let Some(mut mol) = try_parse_sulfonic_acid(core, &stereo_descs)? {
+        mol.name = Some(trimmed.to_string());
+        mol.generate_2d_coords_if_missing();
+        return Ok(mol);
+    }
+
+    // Handle R7b special parents first so exact retained/PIN parsers (e.g., anthracene-9,10-dione)
+    // run before generic template parsers.
+    if let Some(mut mol) = try_parse_r7b_special_parents(core)? {
+        mol.name = Some(trimmed.to_string());
+        mol.generate_2d_coords_if_missing();
+        return Ok(mol);
+    }
+
+    // Handle R8b general ring builders (von Baeyer/spiro with het/unsat/subs/suffixes,
+    // fused heteroaromatics & carbocycles with subs/suffixes, monocyclic replacement rings,
+    // and ring-attached senior functional groups).
+    if let Some(mut mol) = try_parse_r8b_general(core, &stereo_descs)? {
         mol.name = Some(trimmed.to_string());
         mol.generate_2d_coords_if_missing();
         return Ok(mol);
@@ -7012,6 +7122,31 @@ fn try_name_senior_acyclic_with_rings(
     if rev_locs < fg_locs {
         chain.reverse();
         fg_locs = rev_locs;
+    } else if rev_locs == fg_locs {
+        // Symmetric suffix tie-break: pick direction with lowest substituent locant vector.
+        let mut fg_tmp: HashSet<usize> = HashSet::new();
+        for &ci in &chain {
+            for fa in fg_atoms_on(ci) {
+                fg_tmp.insert(fa);
+            }
+        }
+        let chain_tmp: HashSet<usize> = chain.iter().copied().collect();
+        let mut fwd_sub_locs: Vec<usize> = Vec::new();
+        let mut rev_sub_locs: Vec<usize> = Vec::new();
+        for (idx, &ci) in chain.iter().enumerate() {
+            for &(nb, _) in &adj[ci] {
+                if !chain_tmp.contains(&nb) && !fg_tmp.contains(&nb) && mol.atoms[nb].element != "H"
+                {
+                    fwd_sub_locs.push(idx + 1);
+                    rev_sub_locs.push(chain.len() - idx);
+                }
+            }
+        }
+        fwd_sub_locs.sort_unstable();
+        rev_sub_locs.sort_unstable();
+        if rev_sub_locs < fwd_sub_locs {
+            chain.reverse();
+        }
     }
     let chain_set: HashSet<usize> = chain.iter().copied().collect();
     // For amines, allow only single principal amine N attached to the chain.
@@ -8248,6 +8383,1909 @@ fn try_parse_r7b_special_parents(core: &str) -> Result<Option<AnalytMol>, String
             attach_substituent(&mut mol, n_idx, rsub)?;
             return Ok(Some(mol));
         }
+    }
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// R8b: General Blue Book ring builders & mirrored round-trip parsers
+// (substituted von Baeyer bicyclo/spiro, fused & monocyclic heteroaromatics,
+// skeletal-replacement monocycles 3..=12 incl. lactones/lactams/diones,
+// ring-attached senior functional groups, and sulfonic acids over heterocycles).
+// Zero formula heuristics; every emitted name is verified by WL round-trip.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum RingFgKind {
+    CarboxylicAcid, // rank 1 -> -carboxylic acid
+    Ester,          // rank 3 -> <alkyl> ...-carboxylate
+    Amide,          // rank 5 -> ...-carboxamide
+    Nitrile,        // rank 6 -> ...-carbonitrile
+    Aldehyde,       // rank 7 -> ...-carbaldehyde
+    Ketone,         // rank 8 -> ...-one / -dione
+    Alcohol,        // rank 9 -> ...-ol / -diol / -triol
+    Amine,          // rank 11 -> ...-amine
+}
+
+#[derive(Clone, Debug)]
+struct RingFgSite {
+    ring_atom: usize,
+    kind: RingFgKind,
+    skip_atoms: Vec<usize>,
+    ester_alkyl: Option<String>,
+    amide_n_subs: Vec<String>,
+}
+
+fn ring_fg_suffix_name(kind: RingFgKind) -> &'static str {
+    match kind {
+        RingFgKind::CarboxylicAcid => "carboxylic acid",
+        RingFgKind::Ester => "carboxylate",
+        RingFgKind::Amide => "carboxamide",
+        RingFgKind::Nitrile => "carbonitrile",
+        RingFgKind::Aldehyde => "carbaldehyde",
+        RingFgKind::Ketone => "one",
+        RingFgKind::Alcohol => "ol",
+        RingFgKind::Amine => "amine",
+    }
+}
+
+fn detect_ring_fg_sites(
+    mol: &AnalytMol,
+    rset: &HashSet<usize>,
+    adj: &[Vec<(usize, usize)>],
+    stereo: &PerceivedStereo,
+) -> (Option<RingFgKind>, Vec<RingFgSite>) {
+    let mut sites: Vec<RingFgSite> = Vec::new();
+    for &ra in rset {
+        for &(nb, bi) in &adj[ra] {
+            if rset.contains(&nb) || mol.atoms[nb].element == "H" {
+                continue;
+            }
+            let el = mol.atoms[nb].element.as_str();
+            let ord = mol.bonds[bi].order;
+            if el == "O" && ord == 2 && adj[nb].iter().all(|&(y, _)| y == ra) {
+                sites.push(RingFgSite {
+                    ring_atom: ra,
+                    kind: RingFgKind::Ketone,
+                    skip_atoms: vec![nb],
+                    ester_alkyl: None,
+                    amide_n_subs: Vec::new(),
+                });
+            } else if el == "O"
+                && ord == 1
+                && mol.atoms[ra].element == "C"
+                && adj[nb]
+                    .iter()
+                    .all(|&(y, _)| y == ra || mol.atoms[y].element == "H")
+            {
+                sites.push(RingFgSite {
+                    ring_atom: ra,
+                    kind: RingFgKind::Alcohol,
+                    skip_atoms: vec![nb],
+                    ester_alkyl: None,
+                    amide_n_subs: Vec::new(),
+                });
+            } else if el == "N" && ord == 1 && mol.atoms[ra].element == "C" {
+                let n_heavy: Vec<usize> = adj[nb]
+                    .iter()
+                    .map(|&(y, _)| y)
+                    .filter(|&y| y != ra && mol.atoms[y].element != "H")
+                    .collect();
+                let is_nitro_or_amide = n_heavy.iter().any(|&y| {
+                    mol.atoms[y].element == "O"
+                        || (mol.atoms[y].element == "C"
+                            && adj[y].iter().any(|&(o, obi)| {
+                                mol.atoms[o].element == "O" && mol.bonds[obi].order == 2
+                            }))
+                        || (mol.atoms[y].element == "S"
+                            && adj[y]
+                                .iter()
+                                .filter(|&&(o, obi)| {
+                                    mol.atoms[o].element == "O" && mol.bonds[obi].order == 2
+                                })
+                                .count()
+                                >= 2)
+                });
+                if !is_nitro_or_amide
+                    && n_heavy.is_empty()
+                    && adj[nb]
+                        .iter()
+                        .all(|&(y, _)| y == ra || mol.atoms[y].element == "H")
+                {
+                    sites.push(RingFgSite {
+                        ring_atom: ra,
+                        kind: RingFgKind::Amine,
+                        skip_atoms: vec![nb],
+                        ester_alkyl: None,
+                        amide_n_subs: Vec::new(),
+                    });
+                }
+            } else if el == "C" && ord == 1 {
+                let dbl_o: Vec<usize> = adj[nb]
+                    .iter()
+                    .filter(|&&(y, obi)| mol.atoms[y].element == "O" && mol.bonds[obi].order == 2)
+                    .map(|&(y, _)| y)
+                    .collect();
+                let sgl_o: Vec<usize> = adj[nb]
+                    .iter()
+                    .filter(|&&(y, obi)| {
+                        y != ra && mol.atoms[y].element == "O" && mol.bonds[obi].order == 1
+                    })
+                    .map(|&(y, _)| y)
+                    .collect();
+                let tri_n: Vec<usize> = adj[nb]
+                    .iter()
+                    .filter(|&&(y, obi)| mol.atoms[y].element == "N" && mol.bonds[obi].order == 3)
+                    .map(|&(y, _)| y)
+                    .collect();
+                let sgl_n: Vec<usize> = adj[nb]
+                    .iter()
+                    .filter(|&&(y, obi)| {
+                        y != ra && mol.atoms[y].element == "N" && mol.bonds[obi].order == 1
+                    })
+                    .map(|&(y, _)| y)
+                    .collect();
+                let heavy_nbs: Vec<usize> = adj[nb]
+                    .iter()
+                    .map(|&(y, _)| y)
+                    .filter(|&y| y != ra && mol.atoms[y].element != "H")
+                    .collect();
+                if dbl_o.len() == 1 && sgl_o.len() == 1 && heavy_nbs.len() == 2 {
+                    let ox = sgl_o[0];
+                    let ox_nbs: Vec<usize> = adj[ox]
+                        .iter()
+                        .map(|&(y, _)| y)
+                        .filter(|&y| y != nb && mol.atoms[y].element != "H")
+                        .collect();
+                    if ox_nbs.is_empty() {
+                        sites.push(RingFgSite {
+                            ring_atom: ra,
+                            kind: RingFgKind::CarboxylicAcid,
+                            skip_atoms: vec![nb, dbl_o[0], ox],
+                            ester_alkyl: None,
+                            amide_n_subs: Vec::new(),
+                        });
+                    } else if ox_nbs.len() == 1 {
+                        if let Some(rn) =
+                            describe_substituent_ex(mol, ox_nbs[0], ox, adj, stereo, 0)
+                        {
+                            let mut skip = vec![nb, dbl_o[0], ox];
+                            collect_subtree_atoms(ox_nbs[0], ox, adj, &mut skip);
+                            sites.push(RingFgSite {
+                                ring_atom: ra,
+                                kind: RingFgKind::Ester,
+                                skip_atoms: skip,
+                                ester_alkyl: Some(rn),
+                                amide_n_subs: Vec::new(),
+                            });
+                        }
+                    }
+                } else if dbl_o.len() == 1 && sgl_n.len() == 1 && heavy_nbs.len() == 2 {
+                    let ni = sgl_n[0];
+                    let mut n_subs = Vec::new();
+                    let mut skip = vec![nb, dbl_o[0], ni];
+                    let mut ok = true;
+                    for &(y, _) in &adj[ni] {
+                        if y == nb || mol.atoms[y].element == "H" {
+                            continue;
+                        }
+                        if let Some(sn) = describe_substituent_ex(mol, y, ni, adj, stereo, 0) {
+                            n_subs.push(sn);
+                            collect_subtree_atoms(y, ni, adj, &mut skip);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        sites.push(RingFgSite {
+                            ring_atom: ra,
+                            kind: RingFgKind::Amide,
+                            skip_atoms: skip,
+                            ester_alkyl: None,
+                            amide_n_subs: n_subs,
+                        });
+                    }
+                } else if tri_n.len() == 1 && heavy_nbs.len() == 1 {
+                    sites.push(RingFgSite {
+                        ring_atom: ra,
+                        kind: RingFgKind::Nitrile,
+                        skip_atoms: vec![nb, tri_n[0]],
+                        ester_alkyl: None,
+                        amide_n_subs: Vec::new(),
+                    });
+                } else if dbl_o.len() == 1 && heavy_nbs.len() == 1 && mol.total_h_count(nb) >= 1 {
+                    sites.push(RingFgSite {
+                        ring_atom: ra,
+                        kind: RingFgKind::Aldehyde,
+                        skip_atoms: vec![nb, dbl_o[0]],
+                        ester_alkyl: None,
+                        amide_n_subs: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+    let best = sites.iter().map(|s| s.kind).min();
+    if let Some(k) = best {
+        // Only emit ester / amide suffix when unique (single principal ester/amide).
+        let chosen: Vec<RingFgSite> = sites.into_iter().filter(|s| s.kind == k).collect();
+        if matches!(k, RingFgKind::Ester | RingFgKind::Amide) && chosen.len() != 1 {
+            return (None, Vec::new());
+        }
+        (Some(k), chosen)
+    } else {
+        (None, Vec::new())
+    }
+}
+
+fn collect_subtree_atoms(
+    start: usize,
+    parent: usize,
+    adj: &[Vec<(usize, usize)>],
+    out: &mut Vec<usize>,
+) {
+    let mut stack = vec![start];
+    let mut seen: HashSet<usize> = out.iter().copied().collect();
+    seen.insert(parent);
+    while let Some(u) = stack.pop() {
+        if !seen.insert(u) {
+            continue;
+        }
+        out.push(u);
+        for &(v, _) in &adj[u] {
+            if !seen.contains(&v) {
+                stack.push(v);
+            }
+        }
+    }
+}
+
+fn format_het_prefixes(het_locs: &[(usize, &str)]) -> String {
+    if het_locs.is_empty() {
+        return String::new();
+    }
+    // IUPAC 2013 P-14.2 replacement prefix order: oxa > thia > aza.
+    let mut out = Vec::new();
+    for kind in ["oxa", "thia", "aza"] {
+        let mut locs: Vec<usize> = het_locs
+            .iter()
+            .filter(|&&(_, k)| k == kind)
+            .map(|&(l, _)| l)
+            .collect();
+        if !locs.is_empty() {
+            locs.sort_unstable();
+            let lstr = locs
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            out.push(format!("{lstr}-{}{kind}", mult_prefix(locs.len())));
+        }
+    }
+    out.join("-")
+}
+
+fn parse_leading_het_prefixes(s: &str) -> (Vec<(usize, &'static str)>, &str) {
+    let mut out = Vec::new();
+    let mut cur = s;
+    loop {
+        let mut matched = false;
+        for (het, elem) in [("oxa", "O"), ("thia", "S"), ("aza", "N")] {
+            for mult in ["hexa", "penta", "tetra", "tri", "di", ""] {
+                let pat = format!("{mult}{het}");
+                if let Some(pos) = cur.find('-') {
+                    let loc_s = &cur[..pos];
+                    let after_dash = &cur[pos + 1..];
+                    if loc_s
+                        .split(',')
+                        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                    {
+                        if let Some(rest) = after_dash.strip_prefix(&pat) {
+                            let locs = parse_locant_csv(loc_s);
+                            for l in locs {
+                                out.push((l, elem));
+                            }
+                            cur = rest.trim_start_matches('-');
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched {
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    (out, cur)
+}
+
+fn apply_ring_suffix_to_mol(
+    mol: &mut AnalytMol,
+    order: &[usize],
+    suffix_str: &str,
+    ester_prefix: Option<&str>,
+    n_subs: &[(String, String)],
+) -> Result<Option<usize>, String> {
+    if suffix_str.is_empty() {
+        return Ok(None);
+    }
+    let trimmed = suffix_str.trim_start_matches('-');
+    let (locs, kind_str) = if let Some((ls, ks)) = trimmed.split_once('-') {
+        let l = parse_locant_csv(ls);
+        if l.is_empty() {
+            (vec![1], trimmed)
+        } else {
+            (l, ks)
+        }
+    } else {
+        (vec![1], trimmed)
+    };
+    let base_kind = {
+        let mut k = kind_str;
+        for m in ["tetra", "tri", "di"] {
+            if let Some(r) = k.strip_prefix(m) {
+                if matches!(
+                    r,
+                    "ol" | "one"
+                        | "amine"
+                        | "carboxylic acid"
+                        | "carboxylate"
+                        | "carboxamide"
+                        | "carbonitrile"
+                        | "carbaldehyde"
+                ) {
+                    k = r;
+                    break;
+                }
+            }
+        }
+        k
+    };
+    let mut amide_n: Option<usize> = None;
+    for loc in locs {
+        if loc == 0 || loc > order.len() {
+            return Err(format!(
+                "invalid ring suffix locant {loc} for size {}",
+                order.len()
+            ));
+        }
+        let att = order[loc - 1];
+        match base_kind {
+            "ol" => {
+                dec_implicit_h(mol, att, 1);
+                let o = mol.add_atom(AnalytAtom::new("O"));
+                mol.add_bond(AnalytBond::single(att, o));
+            }
+            "one" => {
+                dec_implicit_h(mol, att, 2);
+                let o = mol.add_atom(AnalytAtom::new("O"));
+                mol.add_bond(AnalytBond::double(att, o));
+            }
+            "amine" => {
+                dec_implicit_h(mol, att, 1);
+                let n = mol.add_atom(AnalytAtom::new("N"));
+                mol.add_bond(AnalytBond::single(att, n));
+                amide_n = Some(n);
+            }
+            "carbaldehyde" => {
+                dec_implicit_h(mol, att, 1);
+                let c = mol.add_atom(AnalytAtom::new("C"));
+                let o = mol.add_atom(AnalytAtom::new("O"));
+                mol.add_bond(AnalytBond::single(att, c));
+                mol.add_bond(AnalytBond::double(c, o));
+            }
+            "carbonitrile" => {
+                dec_implicit_h(mol, att, 1);
+                let c = mol.add_atom(AnalytAtom::new("C"));
+                let n = mol.add_atom(AnalytAtom::new("N"));
+                mol.add_bond(AnalytBond::single(att, c));
+                mol.add_bond(AnalytBond::triple(c, n));
+            }
+            "carboxylic acid" => {
+                dec_implicit_h(mol, att, 1);
+                let c = mol.add_atom(AnalytAtom::new("C"));
+                let o1 = mol.add_atom(AnalytAtom::new("O"));
+                let o2 = mol.add_atom(AnalytAtom::new("O"));
+                mol.add_bond(AnalytBond::single(att, c));
+                mol.add_bond(AnalytBond::double(c, o1));
+                mol.add_bond(AnalytBond::single(c, o2));
+            }
+            "carboxylate" => {
+                dec_implicit_h(mol, att, 1);
+                let c = mol.add_atom(AnalytAtom::new("C"));
+                let o1 = mol.add_atom(AnalytAtom::new("O"));
+                let o2 = mol.add_atom(AnalytAtom::new("O"));
+                mol.add_bond(AnalytBond::single(att, c));
+                mol.add_bond(AnalytBond::double(c, o1));
+                mol.add_bond(AnalytBond::single(c, o2));
+                if let Some(ep) = ester_prefix {
+                    let inner = unwrap_one_enclosing(ep).unwrap_or(ep);
+                    attach_substituent(mol, o2, inner)?;
+                }
+            }
+            "carboxamide" => {
+                dec_implicit_h(mol, att, 1);
+                let c = mol.add_atom(AnalytAtom::new("C"));
+                let o = mol.add_atom(AnalytAtom::new("O"));
+                let n = mol.add_atom(AnalytAtom::new("N"));
+                mol.add_bond(AnalytBond::single(att, c));
+                mol.add_bond(AnalytBond::double(c, o));
+                mol.add_bond(AnalytBond::single(c, n));
+                amide_n = Some(n);
+            }
+            _ => return Err(format!("unsupported ring suffix '{base_kind}'")),
+        }
+    }
+    if let Some(ni) = amide_n {
+        for (l, s) in n_subs {
+            if l == "n" {
+                attach_substituent(mol, ni, s)?;
+            }
+        }
+    }
+    Ok(amide_n)
+}
+
+type RingPrefixSubs = (Vec<(String, String)>, Vec<(usize, String)>);
+type RingLocKey = (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>);
+
+fn split_prefix_n_and_numeric(prefix: &str) -> Result<RingPrefixSubs, String> {
+    let p = prefix.trim_end_matches('-');
+    if p.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let tokens = split_top_level_dashes(p);
+    let mut n_subs = Vec::new();
+    let mut num_subs = Vec::new();
+    let mut pending: Vec<String> = Vec::new();
+    for tok in tokens {
+        let is_loc = !tok.is_empty()
+            && tok
+                .split(',')
+                .all(|x| x == "n" || (!x.is_empty() && x.chars().all(|c| c.is_ascii_digit())));
+        if is_loc {
+            pending = tok.split(',').map(str::to_string).collect();
+            continue;
+        }
+        let sub_tok = unwrap_one_enclosing(tok).unwrap_or(tok);
+        let sub_name = strip_sub_mult_prefix(sub_tok);
+        if pending.is_empty() {
+            num_subs.push((1, sub_name.to_string()));
+        } else {
+            for l in pending.drain(..) {
+                if l == "n" {
+                    n_subs.push(("n".to_string(), sub_name.to_string()));
+                } else if let Ok(num) = l.parse::<usize>() {
+                    num_subs.push((num, sub_name.to_string()));
+                }
+            }
+        }
+    }
+    Ok((n_subs, num_subs))
+}
+
+fn format_ring_parent_with_fg(
+    parent_base: &str,
+    fg_kind: Option<RingFgKind>,
+    fg_locs: &[usize],
+    ester_alkyl: Option<&str>,
+    unsat_is_ane: bool,
+    all_subs: &[(String, String)],
+) -> String {
+    let pref = format_str_loc_subs(all_subs);
+    let join_pref = |p: &str, base: &str| -> String {
+        if p.is_empty() {
+            base.to_string()
+        } else if base.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            format!("{p}-{base}")
+        } else {
+            format!("{p}{base}")
+        }
+    };
+    let Some(fk) = fg_kind else {
+        return join_pref(&pref, parent_base);
+    };
+    let mut sorted_locs = fg_locs.to_vec();
+    sorted_locs.sort_unstable();
+    let lcsv = sorted_locs
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mult = mult_prefix(sorted_locs.len());
+    let suf_name = ring_fg_suffix_name(fk);
+    let base_trimmed = if matches!(
+        fk,
+        RingFgKind::Ketone | RingFgKind::Alcohol | RingFgKind::Amine
+    ) && sorted_locs.len() == 1
+        && (unsat_is_ane || parent_base.ends_with('e'))
+    {
+        parent_base.strip_suffix('e').unwrap_or(parent_base)
+    } else {
+        parent_base
+    };
+    let core_name = format!("{}-{lcsv}-{mult}{suf_name}", join_pref(&pref, base_trimmed));
+    if fk == RingFgKind::Ester {
+        if let Some(ea) = ester_alkyl {
+            return format!("{} {core_name}", wrap_compound_sub(ea));
+        }
+    }
+    core_name
+}
+
+// --- R8b-4 / Sulfonic acids: R-SO3H over heterocycles (e.g., 3-(morpholin-4-yl)propane-1-sulfonic acid) ---
+
+fn try_name_sulfonic_acid_with_rings(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    stereo: &PerceivedStereo,
+    rings: &[Vec<usize>],
+) -> Option<String> {
+    if rings.is_empty() {
+        return None;
+    }
+    let rset: HashSet<usize> = rings.iter().flat_map(|r| r.iter().copied()).collect();
+    let mut so3h_sites: Vec<(usize, usize)> = Vec::new(); // (s_idx, c_idx)
+    for (i, a) in mol.atoms.iter().enumerate() {
+        if a.element != "S" || rset.contains(&i) {
+            continue;
+        }
+        let dbl_o = adj[i]
+            .iter()
+            .filter(|&&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2)
+            .count();
+        let sgl_oh = adj[i]
+            .iter()
+            .filter(|&&(x, bi)| {
+                mol.atoms[x].element == "O"
+                    && mol.bonds[bi].order == 1
+                    && adj[x]
+                        .iter()
+                        .all(|&(y, _)| y == i || mol.atoms[y].element == "H")
+            })
+            .count();
+        if dbl_o >= 2 && sgl_oh == 1 {
+            if let Some(&(ci, _)) = adj[i]
+                .iter()
+                .find(|&&(x, _)| !rset.contains(&x) && mol.atoms[x].element == "C")
+            {
+                so3h_sites.push((i, ci));
+            }
+        }
+    }
+    if so3h_sites.len() != 1 {
+        return None;
+    }
+    let (s_idx, c_root) = so3h_sites[0];
+    let (chain, unsat, subs, st_prefix) =
+        build_rooted_acyclic_chain(mol, c_root, s_idx, adj, stereo, rings)?;
+    if chain.is_empty() {
+        return None;
+    }
+    let pref = format_substituent_prefix(&subs);
+    let stem = alkane_stem(chain.len());
+    let base_unsat = if unsat == "an" {
+        "ane".to_string()
+    } else {
+        format!("{unsat}e")
+    };
+    Some(format!(
+        "{st_prefix}{pref}{stem}{base_unsat}-1-sulfonic acid"
+    ))
+}
+
+fn try_parse_sulfonic_acid(
+    core: &str,
+    _stereo_descs: &[(Option<usize>, char)],
+) -> Result<Option<AnalytMol>, String> {
+    let Some(before) = core.strip_suffix("-sulfonic acid") else {
+        return Ok(None);
+    };
+    let Some((left, loc_str)) = before.rsplit_once('-') else {
+        return Ok(None);
+    };
+    let Ok(s_loc) = loc_str.parse::<usize>() else {
+        return Ok(None);
+    };
+    let mut stems: Vec<(usize, String)> = (1..=20).map(|n| (n, alkane_stem(n))).collect();
+    stems.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| b.0.cmp(&a.0)));
+    let mut depth_mask = vec![0usize; left.len()];
+    let mut d = 0usize;
+    for (bi, ch) in left.char_indices() {
+        if matches!(ch, '(' | '[' | '{') {
+            d += 1;
+            depth_mask[bi] = d;
+        } else if matches!(ch, ')' | ']' | '}') {
+            depth_mask[bi] = d;
+            d = d.saturating_sub(1);
+        } else {
+            depth_mask[bi] = d;
+        }
+    }
+    let mut matched: Option<(usize, usize, usize)> = None;
+    for (n, st) in stems {
+        let mut end = left.len();
+        while let Some(pos) = left[..end].rfind(&st) {
+            end = pos;
+            if depth_mask.get(pos).copied().unwrap_or(0) != 0 {
+                continue;
+            }
+            let after = &left[pos + st.len()..];
+            if after == "ane" || after == "ene" || after == "yne" {
+                matched = Some((pos, pos + st.len(), n));
+                break;
+            }
+        }
+        if matched.is_some() {
+            break;
+        }
+    }
+    let Some((r_start, _r_end, chain_len)) = matched else {
+        return Ok(None);
+    };
+    if s_loc == 0 || s_loc > chain_len {
+        return Err(format!("invalid sulfonic acid locant {s_loc} in '{core}'"));
+    }
+    let mut mol = AnalytMol::new();
+    for _ in 0..chain_len {
+        mol.add_atom(AnalytAtom::new("C"));
+    }
+    for i in 0..(chain_len - 1) {
+        mol.add_bond(AnalytBond::single(i, i + 1));
+    }
+    let s = mol.add_atom(AnalytAtom::new("S"));
+    let o1 = mol.add_atom(AnalytAtom::new("O"));
+    let o2 = mol.add_atom(AnalytAtom::new("O"));
+    let o3 = mol.add_atom(AnalytAtom::new("O"));
+    mol.add_bond(AnalytBond::single(s_loc - 1, s));
+    mol.add_bond(AnalytBond::double(s, o1));
+    mol.add_bond(AnalytBond::double(s, o2));
+    mol.add_bond(AnalytBond::single(s, o3));
+    let prefix = left[..r_start].trim_end_matches('-');
+    if !prefix.is_empty() {
+        for (loc, sub) in parse_substituent_list(prefix)? {
+            if loc == 0 || loc > chain_len {
+                return Err(format!("invalid sulfonic acid substituent locant {loc}"));
+            }
+            attach_substituent(&mut mol, loc - 1, &sub)?;
+        }
+    }
+    Ok(Some(mol))
+}
+
+// --- R8b-1: Substituted von Baeyer bicyclo & spiro parents ---
+
+fn try_name_r8b_von_baeyer_general(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    stereo: &PerceivedStereo,
+    rings: &[Vec<usize>],
+    arom_atoms: &[bool],
+) -> Option<String> {
+    if rings.len() != 2 {
+        return None;
+    }
+    let mut ring_union: Vec<usize> = rings[0].clone();
+    for &a in &rings[1] {
+        if !ring_union.contains(&a) {
+            ring_union.push(a);
+        }
+    }
+    if ring_union.iter().any(|&a| arom_atoms[a]) {
+        return None;
+    }
+    let rset: HashSet<usize> = ring_union.iter().copied().collect();
+    if ring_union
+        .iter()
+        .any(|&a| !matches!(mol.atoms[a].element.as_str(), "C" | "O" | "S" | "N"))
+    {
+        return None;
+    }
+    let vb = analyze_von_baeyer_or_spiro(mol, &ring_union)?;
+    let (fg_kind, fg_sites) = detect_ring_fg_sites(mol, &rset, adj, stereo);
+    let skip_set: HashSet<usize> = fg_sites
+        .iter()
+        .flat_map(|s| s.skip_atoms.iter().copied())
+        .collect();
+    let mut best_key: Option<RingLocKey> = None;
+    let mut best_name: Option<String> = None;
+    let stem = alkane_stem(ring_union.len());
+
+    for order in &vb.candidate_orders {
+        let pos_of = |a: usize| order.iter().position(|&x| x == a).map(|p| p + 1);
+        let mut fg_locs: Vec<usize> = fg_sites
+            .iter()
+            .filter_map(|s| pos_of(s.ring_atom))
+            .collect();
+        fg_locs.sort_unstable();
+        let mut het_locs: Vec<(usize, &str)> = Vec::new();
+        for (i, &a) in order.iter().enumerate() {
+            match mol.atoms[a].element.as_str() {
+                "O" => het_locs.push((i + 1, "oxa")),
+                "S" => het_locs.push((i + 1, "thia")),
+                "N" => het_locs.push((i + 1, "aza")),
+                _ => {}
+            }
+        }
+        let mut het_loc_nums: Vec<usize> = het_locs.iter().map(|&(l, _)| l).collect();
+        het_loc_nums.sort_unstable();
+        let mut dbl_locs: Vec<usize> = Vec::new();
+        let mut has_tri = false;
+        for (bi, b) in mol.bonds.iter().enumerate() {
+            if !rset.contains(&b.a) || !rset.contains(&b.b) {
+                continue;
+            }
+            if b.order == 3 {
+                has_tri = true;
+            } else if b.order == 2 {
+                let _ = bi;
+                let pa = pos_of(b.a)?;
+                let pb = pos_of(b.b)?;
+                dbl_locs.push(pa.min(pb));
+            }
+        }
+        if has_tri {
+            return None;
+        }
+        dbl_locs.sort_unstable();
+        let mut subs: Vec<(String, String)> = Vec::new();
+        let mut sub_locs: Vec<usize> = Vec::new();
+        let mut ok = true;
+        for (i, &ra) in order.iter().enumerate() {
+            for &(nb, bi) in &adj[ra] {
+                if rset.contains(&nb) || skip_set.contains(&nb) || mol.atoms[nb].element == "H" {
+                    continue;
+                }
+                if mol.bonds[bi].order != 1 {
+                    ok = false;
+                    break;
+                }
+                if let Some(sn) = describe_substituent_ex(mol, nb, ra, adj, stereo, 0) {
+                    subs.push(((i + 1).to_string(), sn));
+                    sub_locs.push(i + 1);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        sub_locs.sort_unstable();
+        if fg_kind == Some(RingFgKind::Amide) {
+            for sn in &fg_sites[0].amide_n_subs {
+                subs.push(("N".to_string(), sn.clone()));
+            }
+        }
+        let key = (fg_locs.clone(), het_loc_nums, dbl_locs.clone(), sub_locs);
+        if best_key.as_ref().is_none_or(|b| key < *b) {
+            let unsat = if dbl_locs.is_empty() {
+                "ane".to_string()
+            } else {
+                let lcsv = dbl_locs
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("-{lcsv}-{}ene", mult_prefix(dbl_locs.len()))
+            };
+            let het_pref = format_het_prefixes(&het_locs);
+            let parent_base = if het_pref.is_empty() {
+                format!("{}{stem}{unsat}", vb.descriptor)
+            } else {
+                format!("{het_pref}{}{stem}{unsat}", vb.descriptor)
+            };
+            let ester_alkyl = fg_sites.first().and_then(|s| s.ester_alkyl.as_deref());
+            let name = format_ring_parent_with_fg(
+                &parent_base,
+                fg_kind,
+                &fg_locs,
+                ester_alkyl,
+                dbl_locs.is_empty(),
+                &subs,
+            );
+            best_key = Some(key);
+            best_name = Some(name);
+        }
+    }
+    best_name
+}
+
+fn try_parse_r8b_von_baeyer(core: &str) -> Result<Option<AnalytMol>, String> {
+    let (ester_opt, body) = if core.contains("carboxylate") {
+        let Some((ea, rest)) = core.split_once(' ') else {
+            return Ok(None);
+        };
+        (Some(ea), rest)
+    } else {
+        (None, core)
+    };
+    let (is_bicyclo, tag) = if body.contains("bicyclo[") {
+        (true, "bicyclo[")
+    } else if body.contains("spiro[") {
+        (false, "spiro[")
+    } else {
+        return Ok(None);
+    };
+    let tag_pos = body.find(tag).unwrap();
+    let before = body[..tag_pos].trim_end_matches('-');
+    let after_tag = &body[tag_pos + tag.len()..];
+    let Some((desc, tail)) = after_tag.split_once(']') else {
+        return Err(format!("malformed von Baeyer descriptor in '{core}'"));
+    };
+    let parts: Vec<usize> = desc
+        .split('.')
+        .map(|x| x.trim().parse::<usize>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| format!("invalid bridge/ring lengths '{desc}'"))?;
+    let (mut mol, order) = if is_bicyclo {
+        if parts.len() != 3 {
+            return Err(format!("bicyclo requires 3 lengths, got '{desc}'"));
+        }
+        let mut m = AnalytMol::new();
+        let b0 = m.add_atom(AnalytAtom::new("C"));
+        let mut ord = vec![b0];
+        let mut br0 = Vec::new();
+        let mut prev = b0;
+        for _ in 0..parts[0] {
+            let c = m.add_atom(AnalytAtom::new("C"));
+            m.add_bond(AnalytBond::single(prev, c));
+            br0.push(c);
+            ord.push(c);
+            prev = c;
+        }
+        let b1 = m.add_atom(AnalytAtom::new("C"));
+        m.add_bond(AnalytBond::single(prev, b1));
+        ord.push(b1);
+        // bridge 1 stored from b1 -> b0 in canonical numbering
+        prev = b1;
+        for _ in 0..parts[1] {
+            let c = m.add_atom(AnalytAtom::new("C"));
+            m.add_bond(AnalytBond::single(prev, c));
+            ord.push(c);
+            prev = c;
+        }
+        m.add_bond(AnalytBond::single(prev, b0));
+        // bridge 2 stored from b0 -> b1
+        prev = b0;
+        for _ in 0..parts[2] {
+            let c = m.add_atom(AnalytAtom::new("C"));
+            m.add_bond(AnalytBond::single(prev, c));
+            ord.push(c);
+            prev = c;
+        }
+        m.add_bond(AnalytBond::single(prev, b1));
+        (m, ord)
+    } else {
+        if parts.len() != 2 || parts[0] < 2 || parts[1] < 2 {
+            return Err(format!("invalid spiro descriptor '{desc}'"));
+        }
+        let mut m = AnalytMol::new();
+        let mut ord = Vec::new();
+        let mut arm0 = Vec::new();
+        for i in 0..parts[0] {
+            let c = m.add_atom(AnalytAtom::new("C"));
+            if i > 0 {
+                m.add_bond(AnalytBond::single(arm0[i - 1], c));
+            }
+            arm0.push(c);
+            ord.push(c);
+        }
+        let s = m.add_atom(AnalytAtom::new("C"));
+        m.add_bond(AnalytBond::single(*arm0.last().unwrap(), s));
+        ord.push(s);
+        let mut prev = s;
+        for _ in 0..parts[1] {
+            let c = m.add_atom(AnalytAtom::new("C"));
+            m.add_bond(AnalytBond::single(prev, c));
+            ord.push(c);
+            prev = c;
+        }
+        m.add_bond(AnalytBond::single(prev, s));
+        m.add_bond(AnalytBond::single(arm0[0], s));
+        (m, ord)
+    };
+
+    // Parse stem, unsaturation, and optional senior suffix from `tail`.
+    let mut stems: Vec<(usize, String)> = (1..=30).map(|n| (n, alkane_stem(n))).collect();
+    stems.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| b.0.cmp(&a.0)));
+    let mut stem_end = None;
+    for (n, st) in stems {
+        if tail.starts_with(&st) && n == order.len() {
+            stem_end = Some(st.len());
+            break;
+        }
+    }
+    let Some(se) = stem_end else {
+        return Err(format!("unknown von Baeyer stem in '{core}'"));
+    };
+    let after_stem = &tail[se..];
+    let mut suf_part = "";
+    let mut dbl_locs: Vec<usize> = Vec::new();
+    if let Some(rest) = after_stem
+        .strip_prefix("ane")
+        .or_else(|| after_stem.strip_prefix("an"))
+    {
+        suf_part = rest;
+    } else if after_stem.starts_with('-') {
+        let trimmed = after_stem.trim_start_matches('-');
+        if let Some((ls, rest)) = trimmed.split_once('-') {
+            if let Some(en_pos) = rest.find("en") {
+                dbl_locs = parse_locant_csv(ls);
+                let after_en = &rest[en_pos + 2..];
+                suf_part = after_en.strip_prefix('e').unwrap_or(after_en);
+            } else {
+                suf_part = after_stem;
+            }
+        }
+    } else {
+        suf_part = after_stem;
+    }
+    for l in dbl_locs {
+        if l >= 1 && l < order.len() {
+            if let Some(bi) = mol.bond_between(order[l - 1], order[l]) {
+                mol.bonds[bi].order = 2;
+            }
+        }
+    }
+
+    // Parse skeletal heteroatom replacement prefixes (right side of `before`, adjacent to bicyclo/spiro).
+    let (het_list, sub_prefix) = extract_trailing_het_prefixes(before);
+    for (loc, el) in het_list {
+        if loc >= 1 && loc <= order.len() {
+            mol.atoms[order[loc - 1]].element = el.to_string();
+        }
+    }
+    let (n_subs, num_subs) = split_prefix_n_and_numeric(sub_prefix)?;
+    apply_ring_suffix_to_mol(&mut mol, &order, suf_part, ester_opt, &n_subs)?;
+    for (loc, sub) in num_subs {
+        if loc == 0 || loc > order.len() {
+            return Err(format!("invalid von Baeyer locant {loc} in '{core}'"));
+        }
+        attach_substituent(&mut mol, order[loc - 1], &sub)?;
+    }
+    Ok(Some(mol))
+}
+
+fn extract_trailing_het_prefixes(before: &str) -> (Vec<(usize, &'static str)>, &str) {
+    let mut hets: Vec<(usize, &'static str)> = Vec::new();
+    let mut cur = before.trim_end_matches('-');
+    loop {
+        let mut matched = false;
+        for (het, elem) in [("oxa", "O"), ("thia", "S"), ("aza", "N")] {
+            for mult in ["hexa", "penta", "tetra", "tri", "di", ""] {
+                let pat = format!("-{mult}{het}");
+                if let Some(idx) = cur.rfind(&pat) {
+                    if idx + pat.len() == cur.len() {
+                        let left = &cur[..idx];
+                        let loc_start = left.rfind('-').map_or(0, |p| p + 1);
+                        let loc_s = &left[loc_start..];
+                        if !loc_s.is_empty()
+                            && loc_s
+                                .split(',')
+                                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                        {
+                            for l in parse_locant_csv(loc_s) {
+                                hets.push((l, elem));
+                            }
+                            cur = left[..loc_start].trim_end_matches('-');
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched {
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    // Also handle bare leading `<loc>-<het>` when `sub_prefix` is empty.
+    let (lead, rest) = parse_leading_het_prefixes(cur);
+    if rest.is_empty() && !lead.is_empty() {
+        hets.extend(lead);
+        return (hets, "");
+    }
+    (hets, cur)
+}
+
+// --- R8b-2: Substituted fused heteroaromatics & carbocycles + mono heteroaromatics ---
+
+fn fused_templates() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("quinoline", "c1ccc2ncccc2c1"),
+        ("isoquinoline", "c1ccc2cnccc2c1"),
+        ("quinoxaline", "c1ccc2nccnc2c1"),
+        ("quinazoline", "c1ccc2ncncc2c1"),
+        ("1H-indole", "c1ccc2[nH]ccc2c1"),
+        ("1H-indazole", "c1ccc2[nH]ncc2c1"),
+        ("1H-benzimidazole", "c1ccc2[nH]cnc2c1"),
+        ("1-benzofuran", "c1ccc2occc2c1"),
+        ("1-benzothiophene", "c1ccc2sccc2c1"),
+        ("1,3-benzoxazole", "c1ccc2ocnc2c1"),
+        ("1,3-benzothiazole", "c1ccc2scnc2c1"),
+        ("naphthalene", "c1ccc2ccccc2c1"),
+        ("anthracene", "c1ccc2cc3ccccc3cc2c1"),
+        ("9H-carbazole", "c1ccc2c(c1)[nH]c1ccccc21"),
+    ]
+}
+
+fn canonical_template_order(name: &str, mol: &AnalytMol) -> Option<Vec<usize>> {
+    let rings = mol.sssr_rings();
+    let rset: HashSet<usize> = rings.iter().flat_map(|r| r.iter().copied()).collect();
+    let adj = mol.adjacency();
+    let rdeg = |a: usize| adj[a].iter().filter(|&&(x, _)| rset.contains(&x)).count();
+    let bhs: Vec<usize> = rset.iter().copied().filter(|&a| rdeg(a) >= 3).collect();
+    match name {
+        "quinoline" | "isoquinoline" | "quinoxaline" | "quinazoline" | "1H-indole"
+        | "1H-indazole" | "1H-benzimidazole" | "1-benzofuran" | "1-benzothiophene"
+        | "1,3-benzoxazole" | "1,3-benzothiazole" => {
+            if bhs.len() != 2 {
+                return None;
+            }
+            let het_ring = rings
+                .iter()
+                .find(|r| r.iter().any(|&a| mol.atoms[a].element != "C"))?;
+            let bz_ring = rings
+                .iter()
+                .find(|r| r.iter().all(|&a| mol.atoms[a].element == "C"))?;
+            let hr_s: HashSet<usize> = het_ring.iter().copied().collect();
+            let bz_s: HashSet<usize> = bz_ring.iter().copied().collect();
+            // Start from heteroatom nearest bridgehead (position 1 for indole/benzofuran/quinoline).
+            let het_prio = |a: usize| match mol.atoms[a].element.as_str() {
+                "O" => 0usize,
+                "S" => 1,
+                "N" => 2,
+                _ => 9,
+            };
+            let h1 = *het_ring.iter().min_by_key(|&&a| {
+                let adj_bh = adj[a]
+                    .iter()
+                    .any(|&(x, _)| bz_s.contains(&x) && rdeg(x) >= 3);
+                (het_prio(a), usize::from(!adj_bh))
+            })?;
+            let hp = het_ring.iter().position(|&a| a == h1)?;
+            // Walk het ring away from bridgehead first, hitting bridgehead last of het ring.
+            let n_h = het_ring.len();
+            let mut order = Vec::with_capacity(rset.len());
+            let dir = if bhs.contains(&het_ring[(hp + 1) % n_h]) {
+                -1isize
+            } else {
+                1isize
+            };
+            // For isoquinoline, pos 1 is adjacent to bridgehead (the C between N and BH).
+            let start_pos = if name == "isoquinoline" {
+                let np = het_ring.iter().position(|&a| mol.atoms[a].element == "N")?;
+                let c_adj_bh = [1isize, -1isize].into_iter().find_map(|d| {
+                    let p = (np as isize + d).rem_euclid(n_h as isize) as usize;
+                    if adj[het_ring[p]].iter().any(|&(x, _)| bhs.contains(&x)) {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                })?;
+                c_adj_bh
+            } else {
+                hp
+            };
+            let wdir = if bhs.contains(&het_ring[(start_pos + 1) % n_h]) {
+                -1isize
+            } else {
+                let _ = dir;
+                1isize
+            };
+            let mut seen = HashSet::new();
+            for k in 0..n_h {
+                let a = het_ring
+                    [(start_pos as isize + k as isize * wdir).rem_euclid(n_h as isize) as usize];
+                if !bhs.contains(&a) {
+                    order.push(a);
+                    seen.insert(a);
+                }
+            }
+            // Standard IUPAC P-25.3.3 fused bicyclic numbering skips bridgeheads:
+            // non-BH atoms occupy locants 1..=k (e.g. quinoline: 1..4 then 5..8), and
+            // the two fusion bridgeheads follow at the end (4a, 8a).
+            let last_het = *order.last()?;
+            let bh_next = *bhs
+                .iter()
+                .find(|&&bh| adj[last_het].iter().any(|&(x, _)| x == bh))?;
+            let bh_other = *bhs.iter().find(|&&bh| bh != bh_next)?;
+            // Walk benzene ring from bh_next around non-BH carbons to bh_other.
+            let mut cur = bh_next;
+            let mut prev = last_het;
+            while cur != bh_other {
+                let nxt = adj[cur]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .find(|&x| bz_s.contains(&x) && x != prev && !hr_s.contains(&x))?;
+                order.push(nxt);
+                seen.insert(nxt);
+                prev = cur;
+                cur = nxt;
+                if !adj[cur]
+                    .iter()
+                    .any(|&(x, _)| bz_s.contains(&x) && !seen.contains(&x) && x != bh_other)
+                {
+                    break;
+                }
+            }
+            order.push(bh_next);
+            order.push(bh_other);
+            if order.len() == rset.len() {
+                Some(order)
+            } else {
+                None
+            }
+        }
+        "naphthalene" => {
+            if bhs.len() != 2 {
+                return None;
+            }
+            let r0 = &rings[0];
+            let r1 = &rings[1];
+            let r0s: HashSet<usize> = r0.iter().copied().collect();
+            let r1s: HashSet<usize> = r1.iter().copied().collect();
+            // Start at alpha-carbon adjacent to bhs[0], walk non-BH of r0 -> bh0 -> non-BH of r1 -> bh1.
+            let bh0 = bhs[0];
+            let bh1 = bhs[1];
+            let walk_ring =
+                |rs: &HashSet<usize>, start_bh: usize, end_bh: usize| -> Option<Vec<usize>> {
+                    let mut path = Vec::new();
+                    let mut cur = adj[start_bh]
+                        .iter()
+                        .map(|&(x, _)| x)
+                        .find(|&x| rs.contains(&x) && x != end_bh)?;
+                    let mut prev = start_bh;
+                    while cur != end_bh {
+                        path.push(cur);
+                        let nxt = adj[cur]
+                            .iter()
+                            .map(|&(x, _)| x)
+                            .find(|&x| rs.contains(&x) && x != prev)?;
+                        prev = cur;
+                        cur = nxt;
+                    }
+                    Some(path)
+                };
+            let p0 = walk_ring(&r0s, bh1, bh0)?;
+            let p1 = walk_ring(&r1s, bh0, bh1)?;
+            let mut ord = Vec::with_capacity(10);
+            ord.extend_from_slice(&p0);
+            ord.push(bh0);
+            ord.extend_from_slice(&p1);
+            ord.push(bh1);
+            if ord.len() == 10 {
+                Some(ord)
+            } else {
+                None
+            }
+        }
+        "anthracene" | "9H-carbazole" => {
+            let mut ord: Vec<usize> = Vec::new();
+            for r in &rings {
+                for &a in r {
+                    if !ord.contains(&a) {
+                        ord.push(a);
+                    }
+                }
+            }
+            if ord.len() == rset.len() {
+                Some(ord)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn match_fused_core_graph(
+    mol: &AnalytMol,
+    rings: &[Vec<usize>],
+    adj: &[Vec<(usize, usize)>],
+    arom_atoms: &[bool],
+) -> Option<(&'static str, Vec<usize>)> {
+    let mut ring_union: Vec<usize> = Vec::new();
+    for r in rings {
+        for &a in r {
+            if !ring_union.contains(&a) {
+                ring_union.push(a);
+            }
+        }
+    }
+    if !ring_union.iter().all(|&a| arom_atoms[a]) {
+        return None;
+    }
+    let rset: HashSet<usize> = ring_union.iter().copied().collect();
+    let n_c = ring_union
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "C")
+        .count();
+    let n_n = ring_union
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "N")
+        .count();
+    let n_o = ring_union
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "O")
+        .count();
+    let n_s = ring_union
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "S")
+        .count();
+    let rdeg = |a: usize| adj[a].iter().filter(|&&(x, _)| rset.contains(&x)).count();
+    let n_rings = rings.len();
+
+    let tname = match (n_rings, ring_union.len(), n_c, n_n, n_o, n_s) {
+        (2, 10, 10, 0, 0, 0) => "naphthalene",
+        (2, 10, 9, 1, 0, 0) => {
+            let na = *ring_union.iter().find(|&&a| mol.atoms[a].element == "N")?;
+            let adj_bh = adj[na]
+                .iter()
+                .any(|&(x, _)| rset.contains(&x) && rdeg(x) >= 3);
+            if adj_bh {
+                "quinoline"
+            } else {
+                "isoquinoline"
+            }
+        }
+        (2, 10, 8, 2, 0, 0) => {
+            let ns: Vec<usize> = ring_union
+                .iter()
+                .copied()
+                .filter(|&a| mol.atoms[a].element == "N")
+                .collect();
+            let both = ns.iter().all(|&na| {
+                adj[na]
+                    .iter()
+                    .any(|&(x, _)| rset.contains(&x) && rdeg(x) >= 3)
+            });
+            if both {
+                "quinoxaline"
+            } else {
+                "quinazoline"
+            }
+        }
+        (2, 9, 8, 1, 0, 0) => "1H-indole",
+        (2, 9, 8, 0, 1, 0) => "1-benzofuran",
+        (2, 9, 8, 0, 0, 1) => "1-benzothiophene",
+        (2, 9, 7, 2, 0, 0) => {
+            let ns: Vec<usize> = ring_union
+                .iter()
+                .copied()
+                .filter(|&a| mol.atoms[a].element == "N")
+                .collect();
+            if ns.len() == 2 && mol.bond_between(ns[0], ns[1]).is_some() {
+                "1H-indazole"
+            } else {
+                "1H-benzimidazole"
+            }
+        }
+        (2, 9, 7, 1, 1, 0) => "1,3-benzoxazole",
+        (2, 9, 7, 1, 0, 1) => "1,3-benzothiazole",
+        (3, 14, 14, 0, 0, 0) => "anthracene",
+        (3, 13, 12, 1, 0, 0) => "9H-carbazole",
+        _ => return None,
+    };
+    let ord = canonical_template_order(tname, mol)?;
+    Some((tname, ord))
+}
+
+fn try_name_r8b_fused_general(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    stereo: &PerceivedStereo,
+    rings: &[Vec<usize>],
+    arom_atoms: &[bool],
+) -> Option<String> {
+    if rings.len() < 2 {
+        return None;
+    }
+    let (tname, order) = match_fused_core_graph(mol, rings, adj, arom_atoms)?;
+    let rset: HashSet<usize> = order.iter().copied().collect();
+    let (fg_kind, fg_sites) = detect_ring_fg_sites(mol, &rset, adj, stereo);
+    let skip_set: HashSet<usize> = fg_sites
+        .iter()
+        .flat_map(|s| s.skip_atoms.iter().copied())
+        .collect();
+    // For symmetric naphthalene, try all 4 canonical alpha-start orientations (1..4-4a-5..8-8a)
+    // so substituents/FGs get strictly lowest IUPAC locants (e.g. 2-methylnaphthalene).
+    let candidate_orders: Vec<Vec<usize>> = if tname == "naphthalene" && order.len() == 10 {
+        let (a0, a1, a2, a3, bh0, b0, b1, b2, b3, bh1) = (
+            order[0], order[1], order[2], order[3], order[4], order[5], order[6], order[7],
+            order[8], order[9],
+        );
+        vec![
+            vec![a0, a1, a2, a3, bh0, b0, b1, b2, b3, bh1],
+            vec![a3, a2, a1, a0, bh1, b3, b2, b1, b0, bh0],
+            vec![b0, b1, b2, b3, bh1, a3, a2, a1, a0, bh0],
+            vec![b3, b2, b1, b0, bh0, a0, a1, a2, a3, bh1],
+        ]
+    } else {
+        vec![order]
+    };
+    let mut best_key: Option<(Vec<usize>, Vec<usize>)> = None;
+    let mut best_name: Option<String> = None;
+    for ord in &candidate_orders {
+        let mut all_subs: Vec<(String, String)> = Vec::new();
+        let mut sub_locs: Vec<usize> = Vec::new();
+        let mut ok = true;
+        for (idx, &ra) in ord.iter().enumerate() {
+            for &(nb, bi) in &adj[ra] {
+                if rset.contains(&nb) || skip_set.contains(&nb) || mol.atoms[nb].element == "H" {
+                    continue;
+                }
+                if mol.bonds[bi].order != 1 {
+                    ok = false;
+                    break;
+                }
+                if let Some(sn) = describe_substituent_ex(mol, nb, ra, adj, stereo, 0) {
+                    all_subs.push(((idx + 1).to_string(), sn));
+                    sub_locs.push(idx + 1);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let mut fg_locs: Vec<usize> = fg_sites
+            .iter()
+            .filter_map(|s| ord.iter().position(|&a| a == s.ring_atom).map(|p| p + 1))
+            .collect();
+        fg_locs.sort_unstable();
+        sub_locs.sort_unstable();
+        if fg_kind == Some(RingFgKind::Amide) {
+            for sn in &fg_sites[0].amide_n_subs {
+                all_subs.push(("N".to_string(), sn.clone()));
+            }
+        }
+        let key = (fg_locs.clone(), sub_locs);
+        if best_key.as_ref().is_none_or(|b| key < *b) {
+            let ester_alkyl = fg_sites.first().and_then(|s| s.ester_alkyl.as_deref());
+            let name =
+                format_ring_parent_with_fg(tname, fg_kind, &fg_locs, ester_alkyl, false, &all_subs);
+            best_key = Some(key);
+            best_name = Some(name);
+        }
+    }
+    best_name
+}
+
+fn try_parse_r8b_fused(core: &str) -> Result<Option<AnalytMol>, String> {
+    let (ester_opt, body) = if core.contains("carboxylate") {
+        let Some((ea, rest)) = core.split_once(' ') else {
+            return Ok(None);
+        };
+        (Some(ea), rest)
+    } else {
+        (None, core)
+    };
+    for &(tname, smi) in fused_templates() {
+        let tl = tname.to_ascii_lowercase();
+        let tl_elided = tl.strip_suffix('e').unwrap_or(&tl);
+        let (pos, matched_len) = if let Some(p) = body.find(&tl) {
+            (p, tl.len())
+        } else if let Some(p) = body.find(tl_elided) {
+            let after_e = &body[p + tl_elided.len()..];
+            if after_e.starts_with('-')
+                && (after_e.ends_with("ol")
+                    || after_e.ends_with("one")
+                    || after_e.ends_with("amine"))
+            {
+                (p, tl_elided.len())
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        let prefix = body[..pos].trim_end_matches('-');
+        let suffix = &body[pos + matched_len..];
+        if !suffix.is_empty() && !suffix.starts_with('-') {
+            continue;
+        }
+        let mut mol = AnalytMol::from_smiles(smi)?;
+        mol.perceive_aromaticity();
+        let order = canonical_template_order(tname, &mol)
+            .ok_or_else(|| format!("cannot build canonical order for '{tname}'"))?;
+        let (n_subs, num_subs) = split_prefix_n_and_numeric(prefix)?;
+        apply_ring_suffix_to_mol(&mut mol, &order, suffix, ester_opt, &n_subs)?;
+        for (loc, sub) in num_subs {
+            if loc == 0 || loc > order.len() {
+                return Err(format!("invalid locant {loc} for '{tname}'"));
+            }
+            attach_substituent(&mut mol, order[loc - 1], &sub)?;
+        }
+        return Ok(Some(mol));
+    }
+    Ok(None)
+}
+
+// --- R8b-3: General monocyclic replacement rings (3..=12, saturated/unsaturated, lactones/lactams/diones) ---
+
+fn mono_retained_name(
+    mol: &AnalytMol,
+    ring: &[usize],
+    n_o: usize,
+    n_s: usize,
+    n_n: usize,
+    no_dbl: bool,
+) -> Option<&'static str> {
+    if !no_dbl {
+        return None;
+    }
+    let n = ring.len();
+    match (n, n_o, n_s, n_n) {
+        (3, 1, 0, 0) => Some("oxirane"),
+        (3, 0, 1, 0) => Some("thiirane"),
+        (3, 0, 0, 1) => Some("aziridine"),
+        (4, 1, 0, 0) => Some("oxetane"),
+        (4, 0, 1, 0) => Some("thietane"),
+        (4, 0, 0, 1) => Some("azetidine"),
+        (5, 1, 0, 0) => Some("oxolane"),
+        (5, 0, 1, 0) => Some("thiolane"),
+        (5, 0, 0, 1) => Some("pyrrolidine"),
+        (6, 1, 0, 0) => Some("oxane"),
+        (6, 0, 1, 0) => Some("thiane"),
+        (6, 0, 0, 1) => Some("piperidine"),
+        (6, 0, 0, 2) => {
+            let nps: Vec<usize> = ring
+                .iter()
+                .enumerate()
+                .filter(|&(_, &a)| mol.atoms[a].element == "N")
+                .map(|(i, _)| i)
+                .collect();
+            if nps.len() == 2 && (nps[1] - nps[0]) == 3 {
+                Some("piperazine")
+            } else {
+                None
+            }
+        }
+        (6, 1, 0, 1) => {
+            let op = ring.iter().position(|&a| mol.atoms[a].element == "O")?;
+            let np = ring.iter().position(|&a| mol.atoms[a].element == "N")?;
+            let d = (op as isize - np as isize)
+                .unsigned_abs()
+                .min(6 - (op as isize - np as isize).unsigned_abs());
+            if d == 3 {
+                Some("morpholine")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn try_name_r8b_mono_replacement_ring(
+    mol: &AnalytMol,
+    ring: &[usize],
+    adj: &[Vec<(usize, usize)>],
+    stereo: &PerceivedStereo,
+    arom_atoms: &[bool],
+) -> Option<String> {
+    let n = ring.len();
+    if !(3..=12).contains(&n) || ring.iter().all(|&a| arom_atoms[a]) {
+        return None;
+    }
+    if ring
+        .iter()
+        .any(|&a| !matches!(mol.atoms[a].element.as_str(), "C" | "O" | "S" | "N"))
+    {
+        return None;
+    }
+    let rset: HashSet<usize> = ring.iter().copied().collect();
+    let n_o = ring
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "O")
+        .count();
+    let n_s = ring
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "S")
+        .count();
+    let n_n = ring
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "N")
+        .count();
+    if n_o + n_s + n_n == 0 && n < 3 {
+        return None;
+    }
+    let (fg_kind, fg_sites) = detect_ring_fg_sites(mol, &rset, adj, stereo);
+    // Defer pyranose monosaccharides (oxane-2,3,4,5-tetrol + -CH2OH) to the stereochemical
+    // pyranose namer in `try_name_saturated_monocycle` so all 5 CIP descriptors are preserved.
+    if n == 6
+        && n_o == 1
+        && n_s == 0
+        && n_n == 0
+        && fg_kind == Some(RingFgKind::Alcohol)
+        && fg_sites.len() == 4
+        && mol.atoms.iter().filter(|a| a.element == "C").count() == 6
+        && mol.atoms.iter().filter(|a| a.element == "O").count() == 6
+    {
+        return None;
+    }
+    let skip_set: HashSet<usize> = fg_sites
+        .iter()
+        .flat_map(|s| s.skip_atoms.iter().copied())
+        .collect();
+    let has_tri = (0..n).any(|i| {
+        mol.bond_between(ring[i], ring[(i + 1) % n])
+            .is_some_and(|bi| mol.bonds[bi].order == 3)
+    });
+    if has_tri {
+        return None;
+    }
+    let dbl_edges: Vec<(usize, usize)> = (0..n)
+        .filter_map(|i| {
+            let a = ring[i];
+            let b = ring[(i + 1) % n];
+            if mol
+                .bond_between(a, b)
+                .is_some_and(|bi| mol.bonds[bi].order == 2)
+            {
+                Some((a, b))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let no_dbl = dbl_edges.is_empty();
+    let retained = mono_retained_name(mol, ring, n_o, n_s, n_n, no_dbl);
+    let mut best_key: Option<RingLocKey> = None;
+    let mut best_name: Option<String> = None;
+    let stem = alkane_stem(n);
+
+    for start in 0..n {
+        for dir in [1isize, -1isize] {
+            let order: Vec<usize> = (0..n)
+                .map(|k| ring[(start as isize + k as isize * dir).rem_euclid(n as isize) as usize])
+                .collect();
+            // For retained names, anchor heteroatom priority at position 1 (e.g., O for morpholine).
+            if retained.is_some() {
+                let p0 = match mol.atoms[order[0]].element.as_str() {
+                    "O" => 0,
+                    "S" => 1,
+                    "N" => 2,
+                    _ => 9,
+                };
+                if p0 >= 9 {
+                    continue;
+                }
+                let min_p = [n_o > 0, n_s > 0, n_n > 0]
+                    .iter()
+                    .position(|&x| x)
+                    .unwrap_or(9);
+                if p0 != min_p {
+                    continue;
+                }
+            }
+            let pos_of = |a: usize| order.iter().position(|&x| x == a).map(|p| p + 1);
+            let mut fg_locs: Vec<usize> = fg_sites
+                .iter()
+                .filter_map(|s| pos_of(s.ring_atom))
+                .collect();
+            fg_locs.sort_unstable();
+            let mut het_locs: Vec<(usize, &str)> = Vec::new();
+            for (i, &a) in order.iter().enumerate() {
+                match mol.atoms[a].element.as_str() {
+                    "O" => het_locs.push((i + 1, "oxa")),
+                    "S" => het_locs.push((i + 1, "thia")),
+                    "N" => het_locs.push((i + 1, "aza")),
+                    _ => {}
+                }
+            }
+            let mut het_nums: Vec<usize> = het_locs.iter().map(|&(l, _)| l).collect();
+            het_nums.sort_unstable();
+            let mut dbl_locs: Vec<usize> = dbl_edges
+                .iter()
+                .filter_map(|&(a, b)| Some(pos_of(a)?.min(pos_of(b)?)))
+                .collect();
+            dbl_locs.sort_unstable();
+            let mut subs: Vec<(String, String)> = Vec::new();
+            let mut sub_locs: Vec<usize> = Vec::new();
+            let mut ok = true;
+            for (i, &ra) in order.iter().enumerate() {
+                for &(nb, bi) in &adj[ra] {
+                    if rset.contains(&nb) || skip_set.contains(&nb) || mol.atoms[nb].element == "H"
+                    {
+                        continue;
+                    }
+                    if mol.bonds[bi].order != 1 {
+                        ok = false;
+                        break;
+                    }
+                    if let Some(sn) = describe_substituent_ex(mol, nb, ra, adj, stereo, 0) {
+                        subs.push(((i + 1).to_string(), sn));
+                        sub_locs.push(i + 1);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            sub_locs.sort_unstable();
+            if fg_kind == Some(RingFgKind::Amide) {
+                for sn in &fg_sites[0].amide_n_subs {
+                    subs.push(("N".to_string(), sn.clone()));
+                }
+            }
+            let key = (
+                het_nums.clone(),
+                fg_locs.clone(),
+                dbl_locs.clone(),
+                sub_locs,
+            );
+            if best_key.as_ref().is_none_or(|b| key < *b) {
+                let parent_base = if let Some(ret) = retained {
+                    ret.to_string()
+                } else {
+                    let unsat = if dbl_locs.is_empty() {
+                        "ane".to_string()
+                    } else {
+                        let lcsv = dbl_locs
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let euphonic_a = if dbl_locs.len() >= 2 { "a" } else { "" };
+                        format!("{euphonic_a}-{lcsv}-{}ene", mult_prefix(dbl_locs.len()))
+                    };
+                    let hp = format_het_prefixes(&het_locs);
+                    if hp.is_empty() {
+                        format!("cyclo{stem}{unsat}")
+                    } else {
+                        format!("{hp}cyclo{stem}{unsat}")
+                    }
+                };
+                let ester_alkyl = fg_sites.first().and_then(|s| s.ester_alkyl.as_deref());
+                let name = format_ring_parent_with_fg(
+                    &parent_base,
+                    fg_kind,
+                    &fg_locs,
+                    ester_alkyl,
+                    no_dbl,
+                    &subs,
+                );
+                best_key = Some(key);
+                best_name = Some(name);
+            }
+        }
+    }
+    best_name
+}
+
+fn try_parse_r8b_mono_replacement_ring(core: &str) -> Result<Option<AnalytMol>, String> {
+    let (ester_opt, body) = if core.contains("carboxylate") {
+        let Some((ea, rest)) = core.split_once(' ') else {
+            return Ok(None);
+        };
+        (Some(ea), rest)
+    } else {
+        (None, core)
+    };
+    // 1. Check retained monocyclic heterocycles with senior suffixes (-ol, -one, -carbaldehyde, etc.).
+    for (parent, smi) in [
+        ("oxirane", "C1CO1"),
+        ("oxiran", "C1CO1"),
+        ("thiirane", "C1CS1"),
+        ("thiiran", "C1CS1"),
+        ("aziridine", "C1CN1"),
+        ("aziridin", "C1CN1"),
+        ("oxetane", "C1COC1"),
+        ("oxetan", "C1COC1"),
+        ("thietane", "C1CSC1"),
+        ("thietan", "C1CSC1"),
+        ("azetidine", "C1CNC1"),
+        ("azetidin", "C1CNC1"),
+        ("oxolane", "C1CCOC1"),
+        ("oxolan", "C1CCOC1"),
+        ("thiolane", "C1CCSC1"),
+        ("thiolan", "C1CCSC1"),
+        ("pyrrolidine", "C1CCNC1"),
+        ("pyrrolidin", "C1CCNC1"),
+        ("oxane", "C1CCOCC1"),
+        ("oxan", "C1CCOCC1"),
+        ("thiane", "C1CCSCC1"),
+        ("thian", "C1CCSCC1"),
+        ("piperidine", "C1CCNCC1"),
+        ("piperidin", "C1CCNCC1"),
+        ("piperazine", "C1CNCCN1"),
+        ("piperazin", "C1CNCCN1"),
+        ("morpholine", "C1COCCN1"),
+        ("morpholin", "C1COCCN1"),
+    ] {
+        if let Some(pos) = body.find(parent) {
+            let after = &body[pos + parent.len()..];
+            if !after.starts_with('-') {
+                continue;
+            }
+            let prefix = body[..pos].trim_end_matches('-');
+            let mut mol = AnalytMol::from_smiles(smi)?;
+            let rings = mol.sssr_rings();
+            let ring = rings[0].clone();
+            let het_prio = |a: usize| match mol.atoms[a].element.as_str() {
+                "O" => 0usize,
+                "S" => 1,
+                "N" => 2,
+                _ => 9,
+            };
+            let ap = (0..ring.len())
+                .min_by_key(|&i| het_prio(ring[i]))
+                .unwrap_or(0);
+            let order: Vec<usize> = (0..ring.len())
+                .map(|k| ring[(ap + k) % ring.len()])
+                .collect();
+            let (n_subs, num_subs) = split_prefix_n_and_numeric(prefix)?;
+            apply_ring_suffix_to_mol(&mut mol, &order, after, ester_opt, &n_subs)?;
+            for (loc, sub) in num_subs {
+                if loc == 0 || loc > order.len() {
+                    return Err(format!("invalid locant {loc} for '{parent}'"));
+                }
+                attach_substituent(&mut mol, order[loc - 1], &sub)?;
+            }
+            return Ok(Some(mol));
+        }
+    }
+    // 2. Check replacement monocycles `<subs><hets>cyclo<stem><unsat><suffix>`.
+    let Some(cpos) = body.find("cyclo") else {
+        return Ok(None);
+    };
+    let before = body[..cpos].trim_end_matches('-');
+    let after_cyclo = &body[cpos + 5..];
+    let mut stems: Vec<(usize, String)> = (3..=12).map(|n| (n, alkane_stem(n))).collect();
+    stems.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| b.0.cmp(&a.0)));
+    let mut found_stem: Option<(usize, usize)> = None;
+    for (n, st) in stems {
+        if after_cyclo.starts_with(&st) {
+            found_stem = Some((n, st.len()));
+            break;
+        }
+    }
+    let Some((ring_n, se)) = found_stem else {
+        return Ok(None);
+    };
+    let (het_list, sub_prefix) = extract_trailing_het_prefixes(before);
+    // Only take over from plain cycloalkane parser if there are heteroatoms OR senior suffix OR ester.
+    let tail = &after_cyclo[se..];
+    if het_list.is_empty()
+        && ester_opt.is_none()
+        && !tail.contains("carboxylic")
+        && !tail.contains("carboxamide")
+        && !tail.contains("carbaldehyde")
+        && !tail.contains("carbonitrile")
+        && !tail.contains("dione")
+        && !tail.contains("dien")
+    {
+        return Ok(None);
+    }
+    let mut mol = AnalytMol::new();
+    let mut order = Vec::with_capacity(ring_n);
+    for _ in 0..ring_n {
+        order.push(mol.add_atom(AnalytAtom::new("C")));
+    }
+    for i in 0..ring_n {
+        mol.add_bond(AnalytBond::single(order[i], order[(i + 1) % ring_n]));
+    }
+    for (loc, el) in het_list {
+        if loc >= 1 && loc <= ring_n {
+            mol.atoms[order[loc - 1]].element = el.to_string();
+        }
+    }
+    let mut suf_part = "";
+    let mut dbl_locs: Vec<usize> = Vec::new();
+    if let Some(rest) = tail.strip_prefix("ane").or_else(|| tail.strip_prefix("an")) {
+        suf_part = rest;
+    } else if let Some(tr) = tail.strip_prefix("a-").or_else(|| tail.strip_prefix('-')) {
+        if let Some((ls, rest)) = tr.split_once('-') {
+            if let Some(ep) = rest.find("en") {
+                dbl_locs = parse_locant_csv(ls);
+                let after_en = &rest[ep + 2..];
+                suf_part = after_en.strip_prefix('e').unwrap_or(after_en);
+            } else {
+                suf_part = tail;
+            }
+        }
+    }
+    for l in dbl_locs {
+        if l >= 1 && l <= ring_n {
+            if let Some(bi) = mol.bond_between(order[l - 1], order[l % ring_n]) {
+                mol.bonds[bi].order = 2;
+            }
+        }
+    }
+    let (n_subs, num_subs) = split_prefix_n_and_numeric(sub_prefix)?;
+    apply_ring_suffix_to_mol(&mut mol, &order, suf_part, ester_opt, &n_subs)?;
+    for (loc, sub) in num_subs {
+        if loc == 0 || loc > ring_n {
+            return Err(format!("invalid replacement ring locant {loc} in '{core}'"));
+        }
+        attach_substituent(&mut mol, order[loc - 1], &sub)?;
+    }
+    Ok(Some(mol))
+}
+
+fn try_name_r8b_ring_attached_fg(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    stereo: &PerceivedStereo,
+    rings: &[Vec<usize>],
+    arom_atoms: &[bool],
+) -> Option<String> {
+    let rset: HashSet<usize> = rings.iter().flat_map(|r| r.iter().copied()).collect();
+    let (fg_kind, fg_sites) = detect_ring_fg_sites(mol, &rset, adj, stereo);
+    let fk = fg_kind?;
+    // Only dispatch here for ring-attached senior functional groups (rank <= 9).
+    if matches!(fk, RingFgKind::Amine) {
+        return None;
+    }
+    if let Some(name) = try_name_r8b_von_baeyer_general(mol, adj, stereo, rings, arom_atoms) {
+        return Some(name);
+    }
+    if let Some(name) = try_name_r8b_fused_general(mol, adj, stereo, rings, arom_atoms) {
+        return Some(name);
+    }
+    if rings.len() == 1 {
+        return try_name_r8b_mono_replacement_ring(mol, &rings[0], adj, stereo, arom_atoms);
+    }
+    // For multi-ring molecules where one specific non-aromatic ring carries the sole
+    // senior FG (e.g., 1-(3,4-difluorophenyl)pyrrolidin-2-one, N-(4-bromophenyl)cyclopropane-1-carboxamide),
+    // try building from that senior ring (if it's disjoint from all other rings and not a benzene).
+    let site_rings: HashSet<usize> = fg_sites
+        .iter()
+        .filter_map(|s| rings.iter().position(|r| r.contains(&s.ring_atom)))
+        .collect();
+    if site_rings.len() == 1 {
+        let ri = *site_rings.iter().next()?;
+        let target_ring = &rings[ri];
+        let trs: HashSet<usize> = target_ring.iter().copied().collect();
+        let disjoint = rings
+            .iter()
+            .enumerate()
+            .all(|(i, r)| i == ri || r.iter().all(|a| !trs.contains(a)));
+        if disjoint && !target_ring.iter().all(|&a| arom_atoms[a]) {
+            return try_name_r8b_mono_replacement_ring(mol, target_ring, adj, stereo, arom_atoms);
+        }
+    }
+    None
+}
+
+fn try_parse_r8b_general(
+    core: &str,
+    _stereo_descs: &[(Option<usize>, char)],
+) -> Result<Option<AnalytMol>, String> {
+    if let Some(m) = try_parse_r8b_von_baeyer(core)? {
+        return Ok(Some(m));
+    }
+    if let Some(m) = try_parse_r8b_fused(core)? {
+        return Ok(Some(m));
+    }
+    if let Some(m) = try_parse_r8b_mono_replacement_ring(core)? {
+        return Ok(Some(m));
     }
     Ok(None)
 }
