@@ -9172,36 +9172,35 @@ impl NmrWorkbenchApp {
             return;
         }
 
-        // Check 1D JCAMP-DX (`.jdx` / `.dx` / `##TITLE=`) or 1D `ppm\treal` trace TSV for Stack1dPanel
+        // Check 1D JCAMP-DX (`.jdx` / `.dx` / `.jcamp` / `##TITLE=`) or 1D `ppm\treal` trace TSV for Stack1dPanel
         if lower_label.ends_with(".jdx")
             || lower_label.ends_with(".dx")
+            || lower_label.ends_with(".jcamp")
             || trimmed.starts_with("##TITLE=")
         {
-            match read_jcamp(trimmed) {
-                Ok(blocks) if !blocks.is_empty() => {
-                    let mut added = 0usize;
-                    for (b_idx, blk) in blocks.into_iter().enumerate() {
-                        if blk.y.len() >= 2 {
-                            let idx = self.stack1d_panel.traces.len();
-                            let lbl = if blk.title.trim().is_empty() {
-                                format!("{source_label}#{}", b_idx + 1)
-                            } else {
-                                blk.title.clone()
-                            };
-                            let xs = blk.x_axis();
-                            let trace_id = self.stack1d_panel.allocate_unique_user_trace_id();
-                            self.stack1d_panel
-                                .add_trace(Trace1d::new(trace_id, lbl, idx as f64, xs, blk.y));
-                            added += 1;
+            match nmr_core::nmr1d::load_jcamp_spectra_1d(trimmed, source_label, None) {
+                Ok(raw_spectra) if !raw_spectra.is_empty() => {
+                    let mut spectra = Vec::with_capacity(raw_spectra.len());
+                    for spec in raw_spectra {
+                        match nmr_core::nmr1d::prepare_loaded_1d_for_studio(
+                            nmr_core::nmr1d::Loaded1DData::FrequencyDomain(spec),
+                        ) {
+                            Ok(prepared) => spectra.push(prepared),
+                            Err(e) => {
+                                self.status_msg =
+                                    format!("JCAMP-DX 1D prepare error ({source_label}): {e}");
+                                return;
+                            }
                         }
                     }
-                    if added > 0 {
-                        self.activate_1d_studio_mode();
-                        self.status_msg = format!(
-                            "Loaded {added} 1D JCAMP-DX trace(s) from {source_label} into 1D Studio"
-                        );
-                        return;
-                    }
+                    let added = spectra.len();
+                    self.prepare_workbook_for_user_append();
+                    self.stack1d_panel.load_user_spectra(spectra);
+                    self.activate_1d_studio_mode();
+                    self.status_msg = format!(
+                        "Loaded {added} 1D JCAMP-DX trace(s) from {source_label} into 1D Studio"
+                    );
+                    return;
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -35032,5 +35031,129 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             "pasted JCAMP C must not collide with surviving B"
         );
         assert_ne!(c_id, a_id, "pasted JCAMP C must not reuse removed A id");
+    }
+
+    #[test]
+    fn r11_pasted_jcamp_preserves_mhz_nucleus_and_picks_all_peaks() {
+        let make_lorentz_jcamp = |title: &str,
+                                  nuc: &str,
+                                  obs_mhz: f64,
+                                  first_x: f64,
+                                  last_x: f64,
+                                  peaks: &[(f64, f64, f64)]|
+         -> String {
+            let n = 4096usize;
+            let mut out = format!(
+                "##TITLE= {title}\n\
+                 ##JCAMP-DX= 5.01\n\
+                 ##DATA TYPE= NMR SPECTRUM\n\
+                 ##.OBSERVE FREQUENCY= {obs_mhz:.4}\n\
+                 ##.OBSERVE NUCLEUS= ^{nuc}\n\
+                 ##.SOLVENT NAME= CDCl3\n\
+                 ##XUNITS= PPM\n\
+                 ##YUNITS= ARBITRARY UNITS\n\
+                 ##FIRSTX= {first_x:.6}\n\
+                 ##LASTX= {last_x:.6}\n\
+                 ##NPOINTS= {n}\n\
+                 ##XFACTOR= 1.0\n\
+                 ##YFACTOR= 1.0\n\
+                 ##XYDATA= (X++(Y..Y))\n"
+            );
+            for i in 0..n {
+                let t = (i as f64) / ((n - 1) as f64);
+                let x = first_x + (last_x - first_x) * t;
+                let mut y = 0.0_f64;
+                for &(c, h, w) in peaks {
+                    let dx = (x - c) / w;
+                    y += h / (1.0 + dx * dx);
+                }
+                out.push_str(&format!("{x:.6} {y:.6}\n"));
+            }
+            out.push_str("##END=\n");
+            out
+        };
+
+        let h1_jcamp = make_lorentz_jcamp(
+            "synth_1h_600",
+            "1H",
+            600.0,
+            10.0,
+            0.0,
+            &[(7.25, 100.0, 0.01), (3.65, 85.0, 0.01), (1.20, 120.0, 0.01)],
+        );
+        let c13_jcamp = make_lorentz_jcamp(
+            "synth_13c_150",
+            "13C",
+            150.87,
+            200.0,
+            0.0,
+            &[(172.0, 90.0, 0.15), (61.5, 100.0, 0.15), (18.2, 80.0, 0.15)],
+        );
+
+        let mut app = super::NmrWorkbenchApp::default();
+        app.stack1d_panel.traces.clear();
+        app.stack1d_panel.ref_trace_idx = 0;
+
+        app.load_text_in_memory(&h1_jcamp, "pasted_h1.jdx");
+        assert_eq!(app.stack1d_panel.traces.len(), 1);
+        let tr_h1 = &app.stack1d_panel.traces[0];
+        let spec_h1 = &tr_h1
+            .raw_spec
+            .as_ref()
+            .expect("pasted 1H JCAMP must attach Spectrum1D")
+            .0;
+        assert!(
+            (spec_h1.axis.obs_mhz - 600.0).abs() < 1e-2,
+            "expected 600 MHz on pasted 1H JCAMP, got {}",
+            spec_h1.axis.obs_mhz
+        );
+        assert_eq!(
+            nmr_gui::workbook::trace_1d_nucleus(tr_h1),
+            "1H",
+            "expected 1H nucleus on pasted 1H JCAMP"
+        );
+        assert!(
+            spec_h1.imag.is_some(),
+            "load_user_spectra should reconstruct imaginary channel via Hilbert"
+        );
+        assert_eq!(
+            app.stack1d_panel.picked_peaks.len(),
+            3,
+            "expected all 3 peaks picked on pasted 1H JCAMP, got {:?}",
+            app.stack1d_panel
+                .picked_peaks
+                .iter()
+                .map(|p| p.ppm)
+                .collect::<Vec<_>>()
+        );
+
+        app.load_text_in_memory(&c13_jcamp, "pasted_c13.jdx");
+        assert_eq!(app.stack1d_panel.traces.len(), 2);
+        let tr_c13 = &app.stack1d_panel.traces[1];
+        let spec_c13 = &tr_c13
+            .raw_spec
+            .as_ref()
+            .expect("pasted 13C JCAMP must attach Spectrum1D")
+            .0;
+        assert!(
+            (spec_c13.axis.obs_mhz - 150.87).abs() < 1e-2,
+            "expected 150.87 MHz on pasted 13C JCAMP, got {}",
+            spec_c13.axis.obs_mhz
+        );
+        assert_eq!(
+            nmr_gui::workbook::trace_1d_nucleus(tr_c13),
+            "13C",
+            "expected 13C nucleus on pasted 13C JCAMP"
+        );
+        assert_eq!(
+            app.stack1d_panel.picked_peaks.len(),
+            3,
+            "expected all 3 peaks picked on pasted 13C JCAMP, got {:?}",
+            app.stack1d_panel
+                .picked_peaks
+                .iter()
+                .map(|p| p.ppm)
+                .collect::<Vec<_>>()
+        );
     }
 }

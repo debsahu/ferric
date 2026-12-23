@@ -4316,6 +4316,34 @@ impl Stack1dState {
         self.traces.get(self.ref_trace_idx).map(|t| t.id.as_str())
     }
 
+    /// True when `fitted_signals` are owned by a trace other than the currently active trace
+    /// (or when signals have an owner trace ID while no active trace is selected).
+    pub fn active_trace_does_not_own_signals(&self) -> bool {
+        match (
+            self.fitted_signals_trace_id.as_deref(),
+            self.active_trace_id(),
+        ) {
+            (Some(owner), Some(active)) => owner != active,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+
+    /// Return the display label of the trace matching `fitted_signals_trace_id`, if present.
+    pub fn signal_owner_trace_label(&self) -> Option<&str> {
+        let owner_id = self.fitted_signals_trace_id.as_deref()?;
+        self.traces
+            .iter()
+            .find(|t| t.id == owner_id)
+            .map(|t| t.label.as_str())
+    }
+
+    /// Return the index of the trace matching `fitted_signals_trace_id`, if present.
+    pub fn signal_owner_trace_idx(&self) -> Option<usize> {
+        let owner_id = self.fitted_signals_trace_id.as_deref()?;
+        self.traces.iter().position(|t| t.id == owner_id)
+    }
+
     /// Allocate a collision-free `user_1d_<n>` trace ID not present in `traces`
     /// or `fitted_signals_trace_id`.
     pub fn allocate_unique_user_trace_id(&mut self) -> String {
@@ -6707,6 +6735,12 @@ impl Stack1dState {
                     .to_string(),
             );
         }
+        if self.active_trace_does_not_own_signals() {
+            let owner_lbl = self.signal_owner_trace_label().unwrap_or("unknown trace");
+            return Err(format!(
+                "Current signals belong to another 1H page ('{owner_lbl}'); switch to that page or open Workbench to sync this spectrum."
+            ));
+        }
         let Some(sig) = self.fitted_signals.get(sig_idx).cloned() else {
             return Err(format!("Signal index {sig_idx} out of bounds"));
         };
@@ -7280,6 +7314,16 @@ impl Stack1dState {
                     .to_string();
             return 0;
         }
+        if self.active_trace_does_not_own_signals() {
+            let owner_lbl = self
+                .signal_owner_trace_label()
+                .unwrap_or("unknown trace")
+                .to_string();
+            self.status_message = format!(
+                "Current signals belong to another 1H page ('{owner_lbl}'); switch to that page or open Workbench to sync this spectrum."
+            );
+            return 0;
+        }
         let mut ok_count = 0usize;
         for i in 0..self.fitted_signals.len() {
             if self.refine_signal_with_qm(i).is_ok() {
@@ -7362,6 +7406,12 @@ impl Stack1dState {
                 "Whole-molecule QM refinement is only available for 1H spectra; switch to a 1H trace first."
                     .to_string(),
             );
+        }
+        if self.active_trace_does_not_own_signals() {
+            let owner_lbl = self.signal_owner_trace_label().unwrap_or("unknown trace");
+            return Err(format!(
+                "Current signals belong to another 1H page ('{owner_lbl}'); switch to that page or open Workbench to sync this spectrum."
+            ));
         }
         let ref_idx = self.safe_ref_trace_idx();
         let Some(tr) = self.traces.get(ref_idx) else {
@@ -8579,7 +8629,7 @@ impl Stack1dState {
     /// Reconstruct the canvas-wide `fitted_trace_*` and aligned `residual_trace_*` (`fitted - observed`)
     /// arrays over the active trace from all `fitted_signals` (`F11` full-axis evaluation + unified audit).
     pub fn rebuild_global_fitted_and_residual_traces(&mut self) {
-        if self.active_trace_is_non_1h() {
+        if self.active_trace_is_non_1h() || self.active_trace_does_not_own_signals() {
             return;
         }
         let ref_idx = self.safe_ref_trace_idx();
@@ -8813,7 +8863,7 @@ impl Stack1dState {
 
     /// Recompute per-signal residual windows for Zone 3 `Residuals` tab and sparklines.
     pub fn rebuild_residual_windows(&mut self) {
-        if self.active_trace_is_non_1h() {
+        if self.active_trace_is_non_1h() || self.active_trace_does_not_own_signals() {
             return;
         }
         let mut windows = Vec::with_capacity(self.fitted_signals.len());
@@ -11155,16 +11205,34 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
         .fill(drawer_fill)
         .stroke(egui::Stroke::new(1.0, drawer_border))
         .inner_margin(egui::Margin::symmetric(8, 5))
-        .show(ui, |ui| match state.selected_inspector_tab {
-            InspectorTab1d::Peaks => render_peaks_inspector_tab(ui, state),
-            InspectorTab1d::Multiplets => render_multiplets_inspector_tab(ui, state),
-            InspectorTab1d::Integrals => render_integrals_inspector_tab(ui, state),
-            InspectorTab1d::PhaseBaseline => render_phase_baseline_inspector_tab(ui, state),
-            InspectorTab1d::MultiTraceStack => render_multitrace_stack_inspector_tab(ui, state),
-            InspectorTab1d::Signals => render_signals_inspector_tab(ui, state, None),
-            InspectorTab1d::Assignments => render_assignments_inspector_tab(ui, state, None),
-            InspectorTab1d::Residuals => render_residuals_inspector_tab(ui, state),
-            InspectorTab1d::Simulation => render_simulation_inspector_tab(ui, state, None),
+        .show(ui, |ui| {
+            ui.scope(|ui| {
+                // Keep drawer text, headers, striped rows, and controls legible whenever
+                // `paper_white` disagrees with the outer `egui::Context` theme.
+                let target_dark = !paper_white;
+                if ui.style().visuals.dark_mode != target_dark {
+                    ui.style_mut().visuals = if paper_white {
+                        egui::Visuals::light()
+                    } else {
+                        egui::Visuals::dark()
+                    };
+                }
+                match state.selected_inspector_tab {
+                    InspectorTab1d::Peaks => render_peaks_inspector_tab(ui, state),
+                    InspectorTab1d::Multiplets => render_multiplets_inspector_tab(ui, state),
+                    InspectorTab1d::Integrals => render_integrals_inspector_tab(ui, state),
+                    InspectorTab1d::PhaseBaseline => render_phase_baseline_inspector_tab(ui, state),
+                    InspectorTab1d::MultiTraceStack => {
+                        render_multitrace_stack_inspector_tab(ui, state)
+                    }
+                    InspectorTab1d::Signals => render_signals_inspector_tab(ui, state, None),
+                    InspectorTab1d::Assignments => {
+                        render_assignments_inspector_tab(ui, state, None)
+                    }
+                    InspectorTab1d::Residuals => render_residuals_inspector_tab(ui, state),
+                    InspectorTab1d::Simulation => render_simulation_inspector_tab(ui, state, None),
+                }
+            });
         });
 }
 
@@ -12797,14 +12865,84 @@ fn resolve_paper_white(state: &Stack1dState, ctx: &egui::Context) -> bool {
     state.paper_white_override.unwrap_or(wb_paper_white)
 }
 
+fn render_foreign_signal_owner_banner(
+    ui: &mut egui::Ui,
+    state: &mut Stack1dState,
+    paper_white: bool,
+) {
+    let owner_lbl = state
+        .signal_owner_trace_label()
+        .unwrap_or("another 1H trace")
+        .to_string();
+    let owner_idx = state.signal_owner_trace_idx();
+    let (bg, border, fg) = if paper_white {
+        (
+            egui::Color32::from_rgb(254, 243, 199),
+            egui::Color32::from_rgb(217, 119, 6),
+            egui::Color32::from_rgb(120, 53, 15),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(66, 44, 14),
+            egui::Color32::from_rgb(217, 119, 6),
+            egui::Color32::from_rgb(254, 240, 138),
+        )
+    };
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Signals belong to '{owner_lbl}' — switch to that page or open Workbench to sync this spectrum."
+                    ))
+                    .size(11.5)
+                    .color(fg),
+                );
+                if let Some(idx) = owner_idx {
+                    if ui
+                        .button(egui::RichText::new(format!("Go to {owner_lbl}")).size(11.5))
+                        .clicked()
+                    {
+                        state.activate_trace_page(idx);
+                    }
+                }
+            });
+        });
+}
+
+fn refine_disabled_reason(state: &Stack1dState) -> Option<String> {
+    if state.active_trace_is_non_1h() {
+        Some("QM multiplet refinement is available for 1H spectra only; switch to 1H.".to_string())
+    } else if state.active_trace_does_not_own_signals() {
+        let owner_lbl = state
+            .signal_owner_trace_label()
+            .unwrap_or("another 1H trace");
+        Some(format!(
+            "Current signals belong to '{owner_lbl}' — switch to that page or open Workbench to sync this spectrum."
+        ))
+    } else {
+        None
+    }
+}
+
 fn render_signals_inspector_tab(
     ui: &mut egui::Ui,
     state: &mut Stack1dState,
     mut octet_opt: Option<&mut OctetDrawPanel>,
 ) {
     let paper_white = resolve_paper_white(state, ui.ctx());
-    let active_is_non_1h = state.active_trace_is_non_1h();
-    let qm_1h_only_tip = "QM multiplet refinement is available for 1H spectra only; switch to 1H.";
+    let signals_owned_elsewhere = state.active_trace_does_not_own_signals();
+    let refine_disabled_tip = refine_disabled_reason(state);
+    let refine_disabled = refine_disabled_tip.is_some();
+    let disabled_tip_str = refine_disabled_tip.as_deref().unwrap_or("");
+    if signals_owned_elsewhere {
+        render_foreign_signal_owner_banner(ui, state, paper_white);
+        ui.add_space(4.0);
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("Fitted Signals:").size(12.0).strong());
         let refine_all_lbl = if state.structure_h_topology.is_some() {
@@ -12819,19 +12957,19 @@ fn render_signals_inspector_tab(
         };
         if ui
             .add_enabled(
-                !active_is_non_1h,
+                !refine_disabled,
                 egui::Button::new(egui::RichText::new(refine_all_lbl).size(11.5)),
             )
             .on_hover_text(refine_all_tip)
-            .on_disabled_hover_text(qm_1h_only_tip)
+            .on_disabled_hover_text(disabled_tip_str)
             .clicked()
         {
             let _ = state.refine_all_signals_with_qm();
         }
         let whole_mol_enabled =
-            !active_is_non_1h && state.structure_h_topology.is_some() && !state.traces.is_empty();
-        let whole_mol_tip = if active_is_non_1h {
-            qm_1h_only_tip
+            !refine_disabled && state.structure_h_topology.is_some() && !state.traces.is_empty();
+        let whole_mol_tip = if let Some(ref reason) = refine_disabled_tip {
+            reason.as_str()
         } else if whole_mol_enabled {
             "Fit the entire coupled proton spin network (>10 spins via weak-coupling partitioning, symmetry tying, and solvent nuisance handling)"
         } else {
@@ -13002,10 +13140,10 @@ fn render_signals_inspector_tab(
                             }
                             if ui
                                 .add_enabled(
-                                    !active_is_non_1h,
+                                    !refine_disabled,
                                     egui::Button::new(egui::RichText::new("Refine").size(11.5)),
                                 )
-                                .on_disabled_hover_text(qm_1h_only_tip)
+                                .on_disabled_hover_text(disabled_tip_str)
                                 .clicked()
                             {
                                 refine_idx = Some(i);
@@ -13042,6 +13180,14 @@ fn render_signals_inspector_tab(
 
 fn render_residuals_inspector_tab(ui: &mut egui::Ui, state: &mut Stack1dState) {
     let paper_white = resolve_paper_white(state, ui.ctx());
+    let signals_owned_elsewhere = state.active_trace_does_not_own_signals();
+    let refine_disabled_tip = refine_disabled_reason(state);
+    let refine_disabled = refine_disabled_tip.is_some();
+    let disabled_tip_str = refine_disabled_tip.as_deref().unwrap_or("");
+    if signals_owned_elsewhere {
+        render_foreign_signal_owner_banner(ui, state, paper_white);
+        ui.add_space(4.0);
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("Residual Windows:").size(12.0).strong());
         if let Some(rms) = state.global_fit_rms_residual {
@@ -13059,7 +13205,11 @@ fn render_residuals_inspector_tab(ui: &mut egui::Ui, state: &mut Stack1dState) {
             );
         }
         if ui
-            .button(egui::RichText::new("Recompute").size(11.5))
+            .add_enabled(
+                !refine_disabled,
+                egui::Button::new(egui::RichText::new("Recompute").size(11.5)),
+            )
+            .on_disabled_hover_text(disabled_tip_str)
             .clicked()
         {
             state.rebuild_global_fitted_and_residual_traces();
@@ -14129,15 +14279,16 @@ fn draw_small_molecule_zone2_inspector(
                                     } else {
                                         "Fit explicit structure-free first-order Pascal multiplet in window"
                                     };
+                                    let disabled_tip = refine_disabled_reason(state);
                                     if ui
                                         .add_enabled(
-                                            !state.active_trace_is_non_1h(),
+                                            disabled_tip.is_none(),
                                             egui::Button::new(
                                                 egui::RichText::new(btn_lbl).size(11.5),
                                             ),
                                         )
                                         .on_hover_text(btn_tip)
-                                        .on_disabled_hover_text("QM multiplet refinement is available for 1H spectra only; switch to 1H.")
+                                        .on_disabled_hover_text(disabled_tip.as_deref().unwrap_or(""))
                                         .clicked()
                                     {
                                         let _ = state.refine_signal_with_qm(sig_idx);
@@ -15131,14 +15282,13 @@ pub fn render_small_molecule_3zone_workbench(
                         if let Some(first_sig_ppm) =
                             sel.fitted_multiplets.first().map(|m| m.center_ppm)
                         {
+                            let disabled_tip = refine_disabled_reason(state);
                             if ui
                                 .add_enabled(
-                                    !state.active_trace_is_non_1h(),
+                                    disabled_tip.is_none(),
                                     egui::Button::new("Refine").small(),
                                 )
-                                .on_disabled_hover_text(
-                                    "QM multiplet refinement is available for 1H spectra only; switch to 1H.",
-                                )
+                                .on_disabled_hover_text(disabled_tip.as_deref().unwrap_or(""))
                                 .clicked()
                             {
                                 if let Some(s_i) = state

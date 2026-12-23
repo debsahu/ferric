@@ -1943,7 +1943,9 @@ pub fn apply_project_to_workbench(
     next_stack.next_user_trace_id = next_user_id;
     if !next_stack.traces.is_empty()
         && !next_stack.fitted_signals.is_empty()
-        && !(snap.signals_sync_stale && !next_stack.active_trace_is_non_1h())
+        && !next_stack.active_trace_is_non_1h()
+        && !next_stack.active_trace_does_not_own_signals()
+        && !snap.signals_sync_stale
     {
         next_stack.rebuild_global_fitted_and_residual_traces();
         next_stack.rebuild_residual_windows();

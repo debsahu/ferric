@@ -5081,3 +5081,366 @@ fn r10_activate_non_owner_1h_does_not_rebuild_owner_curves_against_wrong_trace()
     assert!(stack.fitted_curves_match_active_trace());
     assert_eq!(stack.fitted_signals.len(), b_sig_before.len());
 }
+
+#[test]
+fn r11_j1_non_owner_1h_blocks_all_five_mutators_and_preserves_owner_bit_identically() {
+    let mut octet = OctetDrawPanel::new();
+    octet.recompute_live_analytics();
+    let mut stack = Stack1dState::default();
+
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "spec_a",
+        &[(8.20, 1.0), (6.50, 0.8), (2.15, 1.2)],
+    )]);
+    let a_idx = stack.ref_trace_idx;
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "spec_b",
+        &[(7.20, 1.0), (3.70, 0.9), (1.85, 0.7), (0.90, 1.3)],
+    )]);
+    let b_idx = stack.ref_trace_idx;
+    let b_id = stack.active_trace_id().expect("B id").to_string();
+
+    stack.sync_from_octet_workbench(&octet, &[]);
+    let refined = stack.refine_all_signals_with_qm();
+    assert!(refined > 0);
+    assert_eq!(
+        stack.fitted_signals_trace_id.as_deref(),
+        Some(b_id.as_str())
+    );
+    assert!(!stack.active_trace_does_not_own_signals());
+    assert_eq!(stack.signal_owner_trace_label(), Some("spec_b"));
+
+    // Snapshot owner B's complete fit, curve, residual, audit, and dossier state.
+    let b_sigs_before = stack.fitted_signals.clone();
+    let b_ppm_bits: Vec<u64> = stack.fitted_trace_ppm.iter().map(|v| v.to_bits()).collect();
+    let b_fit_bits: Vec<u64> = stack
+        .fitted_trace_intensities
+        .iter()
+        .map(|v| v.to_bits())
+        .collect();
+    let b_res_bits: Vec<u64> = stack
+        .residual_trace_intensities
+        .iter()
+        .map(|v| v.to_bits())
+        .collect();
+    let b_global_rms_bits = stack.global_fit_rms_residual.map(f64::to_bits);
+    let b_global_r2_bits = stack.global_fit_r_squared.map(f64::to_bits);
+    let b_windows_before = stack.residual_windows.clone();
+    let b_audit_before = stack.last_residual_audit.clone();
+    let b_dossier_before = stack.build_assignment_dossier_input(&octet, Some("owner_b"));
+
+    // Activate non-owner A (without syncing) and invoke ALL 5 guarded state functions.
+    stack.activate_trace_page(a_idx);
+    assert!(stack.active_trace_does_not_own_signals());
+    assert_eq!(stack.signal_owner_trace_label(), Some("spec_b"));
+
+    assert_eq!(stack.refine_all_signals_with_qm(), 0);
+    assert!(
+        stack.status_message.contains("spec_b"),
+        "expected owner label in refine_all status_message, got: {}",
+        stack.status_message
+    );
+
+    let err_single = stack
+        .refine_signal_with_qm(0)
+        .expect_err("refine_signal_with_qm must fail on non-owner 1H trace");
+    assert!(
+        err_single.contains("spec_b"),
+        "expected owner label in refine_signal error, got: {err_single}"
+    );
+
+    let err_whole = stack
+        .refine_whole_molecule_with_qm()
+        .expect_err("refine_whole_molecule_with_qm must fail on non-owner 1H trace");
+    assert!(
+        err_whole.contains("spec_b"),
+        "expected owner label in refine_whole_molecule error, got: {err_whole}"
+    );
+
+    stack.rebuild_global_fitted_and_residual_traces();
+    stack.rebuild_residual_windows();
+
+    // All cached curves, metrics, windows, and audits must be untouched while on A.
+    assert_eq!(
+        stack
+            .fitted_trace_ppm
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        b_ppm_bits
+    );
+    assert_eq!(
+        stack
+            .fitted_trace_intensities
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        b_fit_bits
+    );
+    assert_eq!(
+        stack
+            .residual_trace_intensities
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        b_res_bits
+    );
+    assert_eq!(
+        stack.global_fit_rms_residual.map(f64::to_bits),
+        b_global_rms_bits
+    );
+    assert_eq!(
+        stack.global_fit_r_squared.map(f64::to_bits),
+        b_global_r2_bits
+    );
+    assert_eq!(stack.residual_windows.len(), b_windows_before.len());
+    assert_eq!(stack.last_residual_audit, b_audit_before);
+
+    // Return to owner B: fits, curves, residual RMS/R^2, windows, audit, and dossier are bit-identical.
+    stack.activate_trace_page(b_idx);
+    assert!(!stack.active_trace_does_not_own_signals());
+    assert_eq!(stack.fitted_signals.len(), b_sigs_before.len());
+    for (i, (after, before)) in stack
+        .fitted_signals
+        .iter()
+        .zip(b_sigs_before.iter())
+        .enumerate()
+    {
+        assert_eq!(
+            after.center_ppm.to_bits(),
+            before.center_ppm.to_bits(),
+            "sig {i} center_ppm drifted"
+        );
+        assert_eq!(
+            after.rms_residual.to_bits(),
+            before.rms_residual.to_bits(),
+            "sig {i} rms_residual drifted"
+        );
+        assert_eq!(
+            after.r_squared.to_bits(),
+            before.r_squared.to_bits(),
+            "sig {i} r_squared drifted"
+        );
+        assert_eq!(
+            after
+                .window_fitted
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            before
+                .window_fitted
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "sig {i} window_fitted drifted"
+        );
+    }
+    assert_eq!(
+        stack
+            .fitted_trace_ppm
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        b_ppm_bits
+    );
+    assert_eq!(
+        stack
+            .fitted_trace_intensities
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        b_fit_bits
+    );
+    assert_eq!(
+        stack
+            .residual_trace_intensities
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        b_res_bits
+    );
+    assert_eq!(
+        stack.global_fit_rms_residual.map(f64::to_bits),
+        b_global_rms_bits
+    );
+    assert_eq!(
+        stack.global_fit_r_squared.map(f64::to_bits),
+        b_global_r2_bits
+    );
+    assert_eq!(stack.last_residual_audit, b_audit_before);
+    let b_dossier_after = stack.build_assignment_dossier_input(&octet, Some("owner_b"));
+    assert_eq!(
+        b_dossier_after.multiplets.len(),
+        b_dossier_before.multiplets.len()
+    );
+    for (a, b) in b_dossier_after
+        .multiplets
+        .iter()
+        .zip(b_dossier_before.multiplets.iter())
+    {
+        assert_eq!(a.label, b.label);
+        assert_eq!(a.lo_ppm.to_bits(), b.lo_ppm.to_bits());
+        assert_eq!(a.hi_ppm.to_bits(), b.hi_ppm.to_bits());
+        assert_eq!(a.fit.rms_residual.to_bits(), b.fit.rms_residual.to_bits());
+    }
+    assert_eq!(
+        b_dossier_after.unassigned_residuals.len(),
+        b_dossier_before.unassigned_residuals.len()
+    );
+}
+
+#[test]
+fn r11_t4_reopen_on_non_owner_1h_leaves_curves_empty_until_owner_activated() {
+    use nmr_core::project::{load_project_bytes, save_project_bytes};
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{
+        apply_project_to_workbench, capture_project_from_workbench, WorkbenchCaptureOptions,
+    };
+
+    let session = WorkbenchSessionState::default();
+    let mut octet = OctetDrawPanel::new();
+    octet.recompute_live_analytics();
+    let mut stack = Stack1dState::default();
+
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "spec_a",
+        &[(8.20, 1.0), (6.50, 0.8), (2.15, 1.2)],
+    )]);
+    let a_idx = stack.ref_trace_idx;
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "spec_b",
+        &[(7.20, 1.0), (3.70, 0.9), (1.85, 0.7), (0.90, 1.3)],
+    )]);
+    let b_idx = stack.ref_trace_idx;
+    let b_id = stack.active_trace_id().expect("B id").to_string();
+
+    stack.sync_from_octet_workbench(&octet, &[]);
+    let refined = stack.refine_all_signals_with_qm();
+    assert!(refined > 0);
+    let b_rms_before = stack
+        .global_fit_rms_residual
+        .expect("owner B global RMS before save");
+    let b_r2_before = stack
+        .global_fit_r_squared
+        .expect("owner B global R2 before save");
+
+    // Switch to non-owner A (without syncing) and save project.
+    stack.activate_trace_page(a_idx);
+    assert!(stack.active_trace_does_not_own_signals());
+
+    let captured = capture_project_from_workbench(
+        &session,
+        &stack,
+        &octet,
+        &WorkbenchCaptureOptions::default(),
+    )
+    .expect("capture project on non-owner A");
+    let bytes = save_project_bytes(&captured).expect("save project bytes");
+    let reloaded = load_project_bytes(&bytes).expect("load project bytes");
+
+    let mut session2 = WorkbenchSessionState::default();
+    let mut stack2 = Stack1dState::default();
+    let mut octet2 = OctetDrawPanel::new();
+    apply_project_to_workbench(&reloaded, &mut session2, &mut stack2, &mut octet2)
+        .expect("reopen project saved on non-owner A");
+
+    // Reopening on non-owner A must NOT rebuild B's curves against A.
+    assert_eq!(stack2.ref_trace_idx, a_idx);
+    assert_eq!(
+        stack2.fitted_signals_trace_id.as_deref(),
+        Some(b_id.as_str())
+    );
+    assert!(stack2.active_trace_does_not_own_signals());
+    assert!(
+        stack2.fitted_trace_ppm.is_empty(),
+        "fitted_trace_ppm must stay empty when reopening on non-owner page A"
+    );
+
+    // Switching to owner B rebuilds B's curves & residuals cleanly against B.
+    stack2.activate_trace_page(b_idx);
+    assert!(!stack2.active_trace_does_not_own_signals());
+    assert!(!stack2.fitted_trace_ppm.is_empty());
+    assert!(stack2.fitted_curves_match_active_trace());
+    let b_rms_after = stack2
+        .global_fit_rms_residual
+        .expect("owner B global RMS after reopen + switch");
+    let b_r2_after = stack2
+        .global_fit_r_squared
+        .expect("owner B global R2 after reopen + switch");
+    assert!(
+        (b_rms_after - b_rms_before).abs() <= 1e-12 * b_rms_before.abs().max(1.0),
+        "owner B RMS mismatch after reopen: {b_rms_after} vs {b_rms_before}"
+    );
+    assert!(
+        (b_r2_after - b_r2_before).abs() <= 1e-12,
+        "owner B R2 mismatch after reopen: {b_r2_after} vs {b_r2_before}"
+    );
+}
+
+#[test]
+fn r11_process_signals_drawer_uses_dark_ink_on_paper_white_in_dark_theme() {
+    use nmr_gui::stack1d_panel::render_stack1d_panel;
+
+    let ctx = egui::Context::default();
+    ctx.set_visuals(egui::Visuals::dark());
+    let mut stack = Stack1dState::default();
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "spec_a",
+        &[(8.20, 1.0), (6.50, 0.8), (2.15, 1.2)],
+    )]);
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "spec_b",
+        &[(7.20, 1.0), (3.70, 0.9), (1.85, 0.7)],
+    )]);
+    let mut octet = OctetDrawPanel::new();
+    octet.recompute_live_analytics();
+    stack.sync_from_octet_workbench(&octet, &[]);
+    stack.activate_trace_page(0);
+    stack.paper_white_override = Some(true);
+    stack.show_1d_analysis_drawer = true;
+    stack.selected_inspector_tab = InspectorTab1d::Signals;
+
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 820.0),
+        )),
+        ..Default::default()
+    };
+    let out = run_ui_clean(&ctx, raw, |ui| {
+        render_stack1d_panel(ui, &mut stack);
+    });
+
+    let mut found_header_dark = false;
+    let mut found_banner = false;
+    let mut found_go_to_btn = false;
+    for clipped in &out.shapes {
+        if let egui::Shape::Text(txt) = &clipped.shape {
+            let s = txt.galley.text();
+            let col = txt.fallback_color;
+            let lum =
+                0.2126 * (col.r() as f32) + 0.7152 * (col.g() as f32) + 0.0722 * (col.b() as f32);
+            if s.contains("Shift (ppm)") && lum < 120.0 {
+                found_header_dark = true;
+            }
+            if s.contains("Signals belong to 'spec_b'") && lum < 140.0 {
+                found_banner = true;
+            }
+            if s.contains("Go to spec_b") && lum < 120.0 {
+                found_go_to_btn = true;
+            }
+        }
+    }
+    assert!(
+        found_header_dark,
+        "Process Signals table column headers must render with dark ink on paper_white canvas inside dark theme"
+    );
+    assert!(
+        found_banner,
+        "Foreign-owner notice banner must render visibly with dark ink on paper_white canvas"
+    );
+    assert!(
+        found_go_to_btn,
+        "Go to <owner> button must render visibly with dark ink on paper_white canvas"
+    );
+}
