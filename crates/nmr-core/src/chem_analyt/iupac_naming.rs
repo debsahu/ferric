@@ -2118,6 +2118,14 @@ fn describe_substituent_ex(
             if o_count == 2 && nbs.len() == 2 {
                 return Some("nitro".to_string());
             }
+            if o_count == 1
+                && nbs.len() == 1
+                && mol
+                    .bond_between(start, nbs[0])
+                    .is_some_and(|bi| mol.bonds[bi].order == 2)
+            {
+                return Some("nitroso".to_string());
+            }
             // -NH-C(=O)R -> acetamido / benzoylamino / formamido, -NH-R -> <R>amino
             if nbs.len() == 1 && mol.atoms[nbs[0]].element == "C" {
                 let c0 = nbs[0];
@@ -3931,7 +3939,7 @@ fn attach_substituent_rec(
     let sub_stereo = parse_leading_stereo(sub_unwrapped);
     let sub = strip_leading_stereo(sub_unwrapped);
     let added_order = match sub {
-        "oxo" => 2u8,
+        "oxo" | "methylidene" | "sulfanylidene" => 2u8,
         _ => 1u8,
     };
     dec_implicit_h(mol, target, added_order);
@@ -3960,6 +3968,20 @@ fn attach_substituent_rec(
         "oxo" => {
             let a = mol.add_atom(AnalytAtom::new("O"));
             mol.add_bond(AnalytBond::double(target, a));
+        }
+        "sulfanylidene" => {
+            let a = mol.add_atom(AnalytAtom::new("S"));
+            mol.add_bond(AnalytBond::double(target, a));
+        }
+        "methylidene" => {
+            let a = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::double(target, a));
+        }
+        "nitroso" => {
+            let n = mol.add_atom(AnalytAtom::new("N"));
+            let o = mol.add_atom(AnalytAtom::new("O"));
+            mol.add_bond(AnalytBond::single(target, n));
+            mol.add_bond(AnalytBond::double(n, o));
         }
         "amino" => {
             let a = mol.add_atom(AnalytAtom::new("N"));
@@ -9611,7 +9633,25 @@ fn try_name_r8b_von_baeyer_general(
                 if rset.contains(&nb) || skip_set.contains(&nb) || mol.atoms[nb].element == "H" {
                     continue;
                 }
-                if mol.bonds[bi].order != 1 {
+                if mol.bonds[bi].order == 2 {
+                    let el = mol.atoms[nb].element.as_str();
+                    let term = adj[nb]
+                        .iter()
+                        .all(|&(y, _)| y == ra || mol.atoms[y].element == "H");
+                    let sn = match (el, term) {
+                        ("O", true) => Some("oxo".to_string()),
+                        ("S", true) => Some("sulfanylidene".to_string()),
+                        ("C", true) => Some("methylidene".to_string()),
+                        _ => None,
+                    };
+                    if let Some(s) = sn {
+                        subs.push(((i + 1).to_string(), s));
+                        sub_locs.push(i + 1);
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                } else if mol.bonds[bi].order != 1 {
                     ok = false;
                     break;
                 }
@@ -10258,7 +10298,25 @@ fn try_name_r8b_fused_general(
                 if rset.contains(&nb) || skip_set.contains(&nb) || mol.atoms[nb].element == "H" {
                     continue;
                 }
-                if mol.bonds[bi].order != 1 {
+                if mol.bonds[bi].order == 2 {
+                    let el = mol.atoms[nb].element.as_str();
+                    let term = adj[nb]
+                        .iter()
+                        .all(|&(y, _)| y == ra || mol.atoms[y].element == "H");
+                    let sn = match (el, term) {
+                        ("O", true) => Some("oxo".to_string()),
+                        ("S", true) => Some("sulfanylidene".to_string()),
+                        ("C", true) => Some("methylidene".to_string()),
+                        _ => None,
+                    };
+                    if let Some(s) = sn {
+                        all_subs.push(((idx + 1).to_string(), s));
+                        sub_locs.push(idx + 1);
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                } else if mol.bonds[bi].order != 1 {
                     ok = false;
                     break;
                 }
@@ -10668,7 +10726,25 @@ fn try_name_r8b_mono_replacement_ring(
                     {
                         continue;
                     }
-                    if mol.bonds[bi].order != 1 {
+                    if mol.bonds[bi].order == 2 {
+                        let el = mol.atoms[nb].element.as_str();
+                        let term = adj[nb]
+                            .iter()
+                            .all(|&(y, _)| y == ra || mol.atoms[y].element == "H");
+                        let sn = match (el, term) {
+                            ("O", true) => Some("oxo".to_string()),
+                            ("S", true) => Some("sulfanylidene".to_string()),
+                            ("C", true) => Some("methylidene".to_string()),
+                            _ => None,
+                        };
+                        if let Some(s) = sn {
+                            subs.push(((i + 1).to_string(), s));
+                            sub_locs.push(i + 1);
+                            continue;
+                        }
+                        ok = false;
+                        break;
+                    } else if mol.bonds[bi].order != 1 {
                         ok = false;
                         break;
                     }
@@ -10906,8 +10982,9 @@ fn try_name_r8b_ring_attached_fg(
     let rset: HashSet<usize> = rings.iter().flat_map(|r| r.iter().copied()).collect();
     let (fg_kind, fg_sites) = detect_ring_fg_sites(mol, &rset, adj, stereo);
     let fk = fg_kind?;
-    // Only dispatch here for ring-attached senior functional groups (rank <= 9).
-    if matches!(fk, RingFgKind::Amine) {
+    // Only dispatch here for ring-attached senior functional groups (rank <= 9), plus
+    // ring diamines/polyamines (e.g. cyclohexane-1,2-diamine).
+    if matches!(fk, RingFgKind::Amine) && fg_sites.len() < 2 {
         return None;
     }
     // P-41 seniority: if the ring only carries a ketone/alcohol (rank >= 8) and an acyclic
@@ -11169,7 +11246,25 @@ fn try_name_r9_mono_het_fg(
                     {
                         continue;
                     }
-                    if mol.bonds[bi].order != 1 {
+                    if mol.bonds[bi].order == 2 {
+                        let el = mol.atoms[nb].element.as_str();
+                        let term = adj[nb]
+                            .iter()
+                            .all(|&(y, _)| y == ra || mol.atoms[y].element == "H");
+                        let sn = match (el, term) {
+                            ("O", true) => Some("oxo".to_string()),
+                            ("S", true) => Some("sulfanylidene".to_string()),
+                            ("C", true) => Some("methylidene".to_string()),
+                            _ => None,
+                        };
+                        if let Some(s) = sn {
+                            all_subs.push(((idx + 1).to_string(), s));
+                            sub_locs.push(idx + 1);
+                            continue;
+                        }
+                        ok = false;
+                        break;
+                    } else if mol.bonds[bi].order != 1 {
                         ok = false;
                         break;
                     }
