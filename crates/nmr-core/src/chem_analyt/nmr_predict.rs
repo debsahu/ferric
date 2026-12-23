@@ -2543,14 +2543,24 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
                 e.mark.is_empty() && env.atoms[e.to].element == "O" && env.edges[e.to].len() == 1
             });
             let co_has_arom = env.edges[co].iter().any(|e| env.aromatic[e.to]);
+            let co_has_dbl_c = env.edges[co].iter().any(|e| {
+                e.to != idx
+                    && env.atoms[e.to].element == "C"
+                    && env.edges[e.to]
+                        .iter()
+                        .any(|e2| e2.to != co && e2.mark == "=" && env.atoms[e2.to].element == "C")
+            });
             if env.atoms[idx].h_count == 3 && co_has_ester_o {
-                return 21.0; // acetate / aryl acetate CH3
+                return 21.0; // acetate / aryl acetate α-methyl
             }
             if env.atoms[idx].h_count == 3 && co_has_arom {
-                return 26.5; // aryl ketone CH3
+                return 26.5; // aryl ketone α-methyl
+            }
+            if env.atoms[idx].h_count == 3 && co_has_dbl_c {
+                return 26.0; // conjugated α,β-unsaturated ketone α-methyl
             }
             if env.atoms[idx].h_count == 3 && !co_has_oh {
-                return 30.9; // aliphatic ketone CH3 (acetone)
+                return 30.9; // saturated aliphatic ketone α-methyl
             }
             if in_small_ring(env, idx, 6)
                 && env.atoms[idx].h_count == 2
@@ -2568,11 +2578,11 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
                 return if ring_is_enone { 38.1 } else { 42.0 };
             }
             if co_has_oh && alpha_arom_c >= 1 {
-                return 45.1; // alpha-aryl carboxylic acid CH (ibuprofen)
+                return 45.1; // α-aryl carboxylic acid methine
             }
         }
     }
-    // Benzylic CH2 next to branched alkyl (ibuprofen isobutyl-CH2 ~45.0).
+    // Benzylic methylene adjacent to branched alkyl chain.
     if alpha_arom_c == 1 && env.atoms[idx].h_count == 2 && beta_c >= 2 {
         return 45.0;
     }

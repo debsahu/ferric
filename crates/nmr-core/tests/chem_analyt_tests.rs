@@ -1611,6 +1611,12 @@ fn r2_e7_full_probe_289_verification() {
     );
     check_close("ethyl methyl sulfide", "CCSC", &[28.3, 14.6, 14.3], 4.5);
     check_close("1-butyne", "CCC#C", &[85.0, 67.3, 13.5, 12.1], 3.5);
+    check_close(
+        "methyl vinyl ketone",
+        "CC(=O)C=C",
+        &[197.7, 137.4, 128.4, 26.0],
+        4.5,
+    );
     let caff = c_shifts("Cn1cnc2c1c(=O)n(C)c(=O)n2C");
     for &me in &caff[caff.len() - 3..] {
         assert!((24.0..=38.0).contains(&me), "caffeine N-CH3 = {caff:?}");
