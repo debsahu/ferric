@@ -2833,7 +2833,7 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         };
     }
 
-    // 1,3-dioxolane, N-glycoside C1', & pyranose/furanose cyclic sugar fast structural classes.
+    // 1,3-dioxolane (CH2=64.8), N-glycoside C1' (CH=87.5), & furanose ring CH (C4'=85.0, C2'/3'=72.5).
     if in_small_ring(env, idx, 5) && alpha_o == 1 && alpha_n == 1 && env.atoms[idx].h_count == 1 {
         return 87.5; // ribose/nucleoside N-glycoside anomeric C1'
     }
@@ -2841,7 +2841,12 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         return 95.2;
     }
     if in_small_ring(env, idx, 5) && alpha_o == 1 && beta_o >= 1 {
-        return 64.8;
+        if env.atoms[idx].h_count == 2 {
+            return 64.8; // 1,3-dioxolane CH2
+        }
+        if env.atoms[idx].h_count == 1 {
+            return if alpha_oh == 1 { 72.5 } else { 85.0 }; // furanose C2'/3' vs C4'
+        }
     }
     // General anomeric / acetal / hemiacetal O-C-O saturation (93..105 ppm).
     if alpha_o >= 2 {
@@ -2950,16 +2955,47 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
             }
         }
     }
-    // Benzylic methylene adjacent to branched alkyl chain (ONLY when no α-heteroatom!).
+    // Benzylic methylene adjacent to an isobutyl-type branched sp3 alkyl chain (ONLY when no α-heteroatom!).
+    // Exclude ortho aromatic ring carbons by checking the single non-aromatic α-C neighbor explicitly.
     let alpha_hal = alpha_f + alpha_cl + alpha_br + alpha_i;
-    if alpha_arom_c == 1
+    let is_isobutyl_benzylic = if alpha_arom_c == 1
         && alpha_o == 0
         && alpha_n == 0
         && alpha_s == 0
         && alpha_hal == 0
         && env.atoms[idx].h_count == 2
-        && beta_c >= 2
     {
+        let non_arom_alpha_cs: Vec<usize> = env.edges[idx]
+            .iter()
+            .map(|e| e.to)
+            .filter(|&u| env.atoms[u].element == "C" && !env.aromatic[u])
+            .collect();
+        if non_arom_alpha_cs.len() == 1 {
+            let ac = non_arom_alpha_cs[0];
+            let has_het_nb = env.edges[ac].iter().any(|e| {
+                e.to != idx
+                    && matches!(
+                        env.atoms[e.to].element.as_str(),
+                        "O" | "N" | "S" | "F" | "Cl" | "Br" | "I"
+                    )
+            });
+            let sp3_c_nbs = env.edges[ac]
+                .iter()
+                .filter(|e| {
+                    e.to != idx
+                        && env.atoms[e.to].element == "C"
+                        && !env.aromatic[e.to]
+                        && !is_carbonyl_c(e.to)
+                })
+                .count();
+            !has_het_nb && sp3_c_nbs >= 2
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if is_isobutyl_benzylic {
         return 45.0;
     }
 
@@ -3341,7 +3377,31 @@ fn estimate_alkene_h1(env: &TopologicalEnv, idx: usize) -> f64 {
     let b = &env.bonds[dbl_bi];
     // For a trans (E) double bond, the two heavy substituents are trans to each other,
     // so each H is CIS to the substituent on the opposite alkene carbon (and vice versa for Z).
-    let is_h_cis_to_sub = !matches!(b.stereo, BondStereoTag::Cis);
+    // When b.stereo is None (OpenSMILES encodes stereo on flanking '/' and '\' single bonds),
+    // decode the flanking bond directions using the same convention as 3J_cis / 3J_trans.
+    let is_sub_cis = match b.stereo {
+        BondStereoTag::Cis => true,
+        BondStereoTag::Trans => false,
+        _ => {
+            let dir_sign = |center: usize, other: usize| -> Option<i8> {
+                for e in &env.edges[center] {
+                    if e.to == other {
+                        continue;
+                    }
+                    let fb = &env.bonds[e.bond_idx];
+                    let raw = match fb.stereo {
+                        BondStereoTag::Slash => 1i8,
+                        BondStereoTag::Backslash => -1i8,
+                        _ => continue,
+                    };
+                    return Some(if fb.a == center { raw } else { -raw });
+                }
+                None
+            };
+            matches!((dir_sign(idx, p), dir_sign(p, idx)), (Some(su), Some(sv)) if su == sv)
+        }
+    };
+    let is_h_cis_to_sub = !is_sub_cis;
     let p_subs: Vec<usize> = env.edges[p]
         .iter()
         .filter(|e| e.to != idx)
@@ -4361,14 +4421,25 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
                 143.1 // thiazole C4
             }
         } else if r_n == 2 {
-            if adj_arom_n == 2 {
+            // Distinguish pyrazole (1,2-diazole, direct N-N bond) from imidazole (1,3-diazole).
+            let _ = beta_arom_n;
+            let ring_ns: Vec<usize> = (0..n)
+                .filter(|&u| dist[u] <= 2 && env.aromatic[u] && env.atoms[u].element == "N")
+                .collect();
+            let has_nn_bond = ring_ns.len() == 2
+                && env.edges[ring_ns[0]]
+                    .iter()
+                    .any(|e| e.to == ring_ns[1] && e.mark == "*");
+            if has_nn_bond {
+                if adj_arom_n >= 1 {
+                    134.0 // pyrazole C3/5
+                } else {
+                    105.0 // pyrazole C4
+                }
+            } else if adj_arom_n == 2 {
                 135.4 // imidazole C2
-            } else if beta_arom_n >= 1 && adj_arom_n == 1 {
-                134.0 // pyrazole C3/5
-            } else if adj_arom_n == 1 {
-                122.0 // imidazole C4/5
             } else {
-                105.0 // pyrazole C4
+                122.0 // imidazole C4/5 (alkyl-substituted C4 gets +12.0 -> 134.0)
             }
         } else if r_se == 1 {
             if adj_arom_se >= 1 {

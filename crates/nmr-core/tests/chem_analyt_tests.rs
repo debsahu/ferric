@@ -3167,3 +3167,159 @@ fn r6d_345_pretsch_increments_13c_and_1h() {
         .iter()
         .any(|s| (8.6..=9.1).contains(&s.shift_ppm)));
 }
+
+#[test]
+fn r6e_350_four_surgical_additivity_fixes() {
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let pred_c = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::C13, Some("CDCl3"), &add_opts, None)
+    };
+    let pred_h = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::H1, Some("CDCl3"), &add_opts, None)
+    };
+
+    // 1. Benzylic CH2: ethylbenzene ~32 (NOT 45.0), phenylalanine/histidine CH2 != 45.0;
+    //    isobutylbenzene CH2 keeps 45.0.
+    let eb = pred_c("CCc1ccccc1");
+    let eb_ch2 = eb.signals.iter().find(|s| s.group_label == "CH2").unwrap();
+    assert!(
+        (25.0..=35.0).contains(&eb_ch2.shift_ppm),
+        "ethylbenzene CH2={}",
+        eb_ch2.shift_ppm
+    );
+    let ib = pred_c("CC(C)Cc1ccccc1");
+    let ib_ch2 = ib.signals.iter().find(|s| s.group_label == "CH2").unwrap();
+    assert!(
+        (43.0..=47.0).contains(&ib_ch2.shift_ppm),
+        "isobutylbenzene CH2={}",
+        ib_ch2.shift_ppm
+    );
+
+    // 2. Furanose 5-ring CH (cytidine/uridine ribose): C1'=87.5, C4'=85.0, C2'/3'=72.5;
+    //    1,3-dioxolane CH2 stays 64.8.
+    let diox = pred_c("C1COCO1");
+    assert!(
+        diox.signals
+            .iter()
+            .any(|s| s.group_label == "CH2" && (62.0..=67.0).contains(&s.shift_ppm)),
+        "1,3-dioxolane CH2 missing: {:?}",
+        diox.signals
+            .iter()
+            .map(|s| (&s.group_label, s.shift_ppm))
+            .collect::<Vec<_>>()
+    );
+    let uri = pred_c("O=c1ccn([C@@H]2O[C@H](CO)[C@@H](O)[C@H]2O)c(=O)[nH]1");
+    assert!(
+        uri.signals
+            .iter()
+            .any(|s| s.group_label == "CH" && (83.0..=86.5).contains(&s.shift_ppm)),
+        "uridine C4' (~85.0) missing: {:?}",
+        uri.signals
+            .iter()
+            .map(|s| (&s.group_label, s.shift_ppm))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        uri.signals
+            .iter()
+            .any(|s| s.group_label == "CH" && (71.0..=74.0).contains(&s.shift_ppm)),
+        "uridine C2'/3' (~72.5) missing: {:?}",
+        uri.signals
+            .iter()
+            .map(|s| (&s.group_label, s.shift_ppm))
+            .collect::<Vec<_>>()
+    );
+
+    // 3. Imidazole vs pyrazole 5-ring (direct N-N bond check): imidazole C4/5 = 122.0,
+    //    histidine C4 = 134.0 (NOT 146.0), pyrazole C3/5 = 134.0 / C4 = 105.0.
+    let imid = pred_c("c1c[nH]cn1");
+    assert!(
+        imid.signals
+            .iter()
+            .any(|s| (120.0..=124.0).contains(&s.shift_ppm)),
+        "imidazole C4/5 (~122.0) missing: {:?}",
+        imid.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let hist = pred_c("NC(Cc1c[nH]cn1)C(=O)O");
+    assert!(
+        !hist
+            .signals
+            .iter()
+            .any(|s| (144.0..=148.0).contains(&s.shift_ppm))
+            && hist
+                .signals
+                .iter()
+                .any(|s| (132.0..=136.5).contains(&s.shift_ppm)),
+        "histidine C4/C2 unexpected: {:?}",
+        hist.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let pyraz = pred_c("c1cn[nH]c1");
+    assert!(
+        pyraz
+            .signals
+            .iter()
+            .any(|s| (132.0..=136.0).contains(&s.shift_ppm))
+            && pyraz
+                .signals
+                .iter()
+                .any(|s| (103.0..=107.0).contains(&s.shift_ppm)),
+        "pyrazole C3/5 & C4 unexpected: {:?}",
+        pyraz
+            .signals
+            .iter()
+            .map(|s| s.shift_ppm)
+            .collect::<Vec<_>>()
+    );
+
+    // 4. Alkene 1H (Z vs E from flanking Slash/Backslash):
+    //    maleic acid (Z) ~6.37 ppm, fumaric acid (E) ~7.03 ppm, trans-cinnamic acid 6.41 / 7.61.
+    let mal_h = pred_h("O=C(O)/C=C\\C(=O)O");
+    assert!(
+        mal_h
+            .signals
+            .iter()
+            .any(|s| (6.2..=6.55).contains(&s.shift_ppm)),
+        "maleic acid (Z) alkene 1H unexpected: {:?}",
+        mal_h
+            .signals
+            .iter()
+            .map(|s| s.shift_ppm)
+            .collect::<Vec<_>>()
+    );
+    let fum_h = pred_h("O=C(O)/C=C/C(=O)O");
+    assert!(
+        fum_h
+            .signals
+            .iter()
+            .any(|s| (6.85..=7.2).contains(&s.shift_ppm)),
+        "fumaric acid (E) alkene 1H unexpected: {:?}",
+        fum_h
+            .signals
+            .iter()
+            .map(|s| s.shift_ppm)
+            .collect::<Vec<_>>()
+    );
+    let cinn_h = pred_h("O=C(O)/C=C/c1ccccc1");
+    assert!(
+        cinn_h
+            .signals
+            .iter()
+            .any(|s| (6.25..=6.55).contains(&s.shift_ppm))
+            && cinn_h
+                .signals
+                .iter()
+                .any(|s| (7.45..=7.8).contains(&s.shift_ppm)),
+        "trans-cinnamic acid 1H unexpected: {:?}",
+        cinn_h
+            .signals
+            .iter()
+            .map(|s| s.shift_ppm)
+            .collect::<Vec<_>>()
+    );
+}
