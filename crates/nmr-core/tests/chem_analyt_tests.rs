@@ -22,7 +22,13 @@ use nmr_core::chem_analyt::mass_props::{
     monoisotopic_atomic_mass, monoisotopic_mass, parse_formula_counts, predict_ms_fragments,
     rdbe_from_counts, FragmentationMode, MsIonKind, ELECTRON_MASS_U,
 };
-use nmr_core::chem_analyt::nmr_predict::NmrNucleus;
+use nmr_core::chem_analyt::nmr_predict::{
+    all_hose_codes, compute_multiplet_lines, embedded_hose_tables, fnv1a_code_hash,
+    is_exchanging_solvent, parse_predictor_mode, perceive_topological_env, student_t5_interval_68,
+    student_t5_interval_95, student_t5_sigma_band, try_embedded_hose_tables, NmrNucleus,
+    NmrPredictorMode, OnmrShiftTable, OnmrTables, SpinCoupling, STUDENT_T5_QUANTILE_68,
+    STUDENT_T5_QUANTILE_95,
+};
 use nmr_core::chem_analyt::stoichiometry::{
     check_reaction_balance, format_stoich_amount, formula_molar_mass, is_inert_gas_condition,
     parse_stoich_amount, parse_yield_caption, perceive_reaction_canvas, solve_stoichiometry,
@@ -514,4 +520,338 @@ fn iupac_stems_lookup_naming_and_parsing_round_trip() {
     let a1 = manual.add_atom(AnalytAtom::new("O"));
     manual.add_bond(AnalytBond::double(a0, a1));
     assert_eq!(manual.bond_order_sum(a0), 2);
+}
+
+#[test]
+fn onmr_v1_v2_round_trip_validation_and_embedded_load() {
+    // Embedded real v0.20.2 ONMR v2 table loads and validates cleanly
+    let embedded = try_embedded_hose_tables().expect("embedded nmr_hose_v2.onmr must load");
+    embedded.validate().unwrap();
+    assert!(embedded.c13.hashes.len() > 1000);
+    assert!(embedded.h1.hashes.len() > 1000);
+    assert!(embedded.solvent_c13.is_some());
+    assert!(embedded.solvent_h1.is_some());
+    assert!(embedded_hose_tables().is_some());
+
+    // Minimal v1 round-trip
+    let v1 = OnmrTables {
+        c13: OnmrShiftTable {
+            hashes: vec![10, 20],
+            shifts_centi_ppm: vec![12850, 2100],
+            sds_centi_ppm: vec![150, 80],
+            counts: vec![12, 5],
+        },
+        h1: OnmrShiftTable {
+            hashes: vec![100],
+            shifts_centi_ppm: vec![726],
+            sds_centi_ppm: vec![15],
+            counts: vec![42],
+        },
+        solvent_c13: None,
+        solvent_h1: None,
+    };
+    let bytes_v1 = v1.to_bytes();
+    assert_eq!(bytes_v1.len(), 16 + 2 * 10 + 10);
+    let back_v1 = OnmrTables::from_bytes(&bytes_v1).unwrap();
+    assert_eq!(back_v1.c13.lookup(10), Some((128.50, 1.50, 12)));
+    assert_eq!(back_v1.h1.lookup(100), Some((7.26, 0.15, 42)));
+    assert!(back_v1.solvent_c13.is_none());
+
+    // Minimal v2 round-trip
+    let v2 = OnmrTables {
+        c13: v1.c13.clone(),
+        h1: v1.h1.clone(),
+        solvent_c13: Some(OnmrShiftTable {
+            hashes: vec![7],
+            shifts_centi_ppm: vec![7716],
+            sds_centi_ppm: vec![10],
+            counts: vec![20],
+        }),
+        solvent_h1: Some(OnmrShiftTable {
+            hashes: vec![9],
+            shifts_centi_ppm: vec![726],
+            sds_centi_ppm: vec![5],
+            counts: vec![30],
+        }),
+    };
+    let bytes_v2 = v2.to_bytes();
+    assert_eq!(bytes_v2.len(), 24 + 5 * 10);
+    let back_v2 = OnmrTables::from_bytes(&bytes_v2).unwrap();
+    assert_eq!(
+        back_v2.solvent_c13.as_ref().unwrap().lookup(7),
+        Some((77.16, 0.10, 20))
+    );
+
+    // Reject malformed payloads
+    let mut bad_magic = bytes_v1.clone();
+    bad_magic[0] = b'X';
+    assert!(OnmrTables::from_bytes(&bad_magic).is_err());
+
+    let mut bad_ver = bytes_v1.clone();
+    bad_ver[4] = 9;
+    assert!(OnmrTables::from_bytes(&bad_ver).is_err());
+
+    assert!(OnmrTables::from_bytes(&bytes_v1[..8]).is_err());
+    assert!(OnmrTables::from_bytes(&bytes_v1[..bytes_v1.len() - 1]).is_err());
+
+    let mut trailing = bytes_v1.clone();
+    trailing.push(0);
+    assert!(OnmrTables::from_bytes(&trailing).is_err());
+
+    let unsorted = OnmrTables {
+        c13: OnmrShiftTable {
+            hashes: vec![20, 10],
+            shifts_centi_ppm: vec![0, 0],
+            sds_centi_ppm: vec![0, 0],
+            counts: vec![1, 1],
+        },
+        h1: OnmrShiftTable::default(),
+        solvent_c13: None,
+        solvent_h1: None,
+    };
+    assert!(OnmrTables::from_bytes(&unsorted.to_bytes()).is_err());
+}
+
+#[test]
+fn fnv1a_hash_student_t5_and_predictor_mode_parsing() {
+    // Methane level-0 hashes verified directly from Spec 26 §3.3 fixture
+    assert_eq!(fnv1a_code_hash(NmrNucleus::C13, "CH4"), 2712217365);
+    assert_eq!(fnv1a_code_hash(NmrNucleus::H1, "CH4"), 3936425375);
+    assert_eq!(fnv1a_code_hash(NmrNucleus::C13, "CH4()"), 1854826346);
+    assert_eq!(fnv1a_code_hash(NmrNucleus::H1, "CH4()"), 2094619508);
+
+    // Student-t5 intervals
+    let (lo68, hi68) = student_t5_interval_68(10.0, 2.0);
+    assert!((hi68 - 10.0 - 2.0 * STUDENT_T5_QUANTILE_68).abs() < 1e-12);
+    assert!((10.0 - lo68 - 2.0 * STUDENT_T5_QUANTILE_68).abs() < 1e-12);
+    let (lo95, hi95) = student_t5_interval_95(10.0, 2.0);
+    assert!((hi95 - 10.0 - 2.0 * STUDENT_T5_QUANTILE_95).abs() < 1e-12);
+    assert!((10.0 - lo95 - 2.0 * STUDENT_T5_QUANTILE_95).abs() < 1e-12);
+    assert_eq!(student_t5_sigma_band(5.0, 1.0, 3.0), (2.0, 8.0));
+
+    // Predictor mode parsing
+    assert_eq!(
+        parse_predictor_mode("ensemble").unwrap(),
+        NmrPredictorMode::Ensemble
+    );
+    assert_eq!(
+        parse_predictor_mode("HOSE-only").unwrap(),
+        NmrPredictorMode::HoseOnly
+    );
+    assert_eq!(
+        parse_predictor_mode("gnn").unwrap(),
+        NmrPredictorMode::GnnOnly
+    );
+    assert_eq!(
+        parse_predictor_mode("additivity").unwrap(),
+        NmrPredictorMode::Additivity
+    );
+    assert!(parse_predictor_mode("invalid").is_err());
+
+    // Exchanging solvents
+    assert!(is_exchanging_solvent("D2O"));
+    assert!(is_exchanging_solvent("CD3OD"));
+    assert!(!is_exchanging_solvent("CDCl3"));
+
+    // Multiplet lines: quartet (3 identical neighbors) integrates to total_nuclei
+    let lines = compute_multiplet_lines(
+        &[SpinCoupling {
+            j_hz: 7.0,
+            count: 3,
+            coupled_atoms: vec![0],
+            kind: "3J_HH".to_string(),
+        }],
+        2,
+    );
+    assert_eq!(lines.len(), 4);
+    let sum: f64 = lines.iter().map(|l| l.intensity).sum();
+    assert!((sum - 2.0).abs() < 1e-9);
+    assert!((lines[1].intensity / lines[0].intensity - 3.0).abs() < 1e-9);
+}
+
+#[test]
+fn spec26_hose_vectors_exact_63_molecule_parity() {
+    #[derive(serde::Deserialize)]
+    struct ExpectedHit {
+        level: usize,
+        shift_ppm: f64,
+        sd_raw_ppm: f64,
+        count: usize,
+    }
+    #[derive(serde::Deserialize)]
+    struct FixtureAtom {
+        heavy_idx: usize,
+        element: String,
+        aromatic: bool,
+        eta_metal: Option<usize>,
+        codes: Vec<String>,
+        hashes_c13: Vec<u32>,
+        hashes_h1: Vec<u32>,
+        onmr_c13_pooled: Option<ExpectedHit>,
+        onmr_h1_pooled: Option<ExpectedHit>,
+        onmr_c13_cdcl3: Option<ExpectedHit>,
+        onmr_h1_cdcl3: Option<ExpectedHit>,
+    }
+    #[derive(serde::Deserialize)]
+    struct FixtureMol {
+        name: String,
+        mol: AnalytMol,
+        raw_aromatic_atoms: Vec<bool>,
+        raw_aromatic_bonds: Vec<bool>,
+        atoms: Vec<FixtureAtom>,
+        kekule_variable_bonds: Vec<bool>,
+    }
+    #[derive(serde::Deserialize)]
+    struct FixtureRoot {
+        molecule_count: usize,
+        total_heavy_atoms: usize,
+        molecules: Vec<FixtureMol>,
+    }
+
+    let raw = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/spec26_hose_vectors.json"
+    ))
+    .expect("read spec26_hose_vectors.json");
+    let fixture: FixtureRoot = serde_json::from_str(&raw).expect("parse fixture json");
+    assert_eq!(fixture.molecule_count, 63);
+    assert_eq!(fixture.total_heavy_atoms, 512);
+    assert_eq!(fixture.molecules.len(), 63);
+
+    let tables = try_embedded_hose_tables().expect("load nmr_hose_v2.onmr");
+
+    let scan_table =
+        |tbl: &OnmrShiftTable, nuc: NmrNucleus, codes: &[String], sol_prefix: Option<&str>| {
+            for level in (0..codes.len()).rev() {
+                let key = match sol_prefix {
+                    Some(s) => format!("{s}|{}", codes[level]),
+                    None => codes[level].clone(),
+                };
+                let h = fnv1a_code_hash(nuc, &key);
+                if let Some((shift, sd, count)) = tbl.lookup(h) {
+                    if count >= 1 {
+                        return Some((level, shift, sd, count));
+                    }
+                }
+            }
+            None
+        };
+
+    let check_hit = |mol_name: &str,
+                     atom_idx: usize,
+                     label: &str,
+                     got: Option<(usize, f64, f64, usize)>,
+                     exp: &Option<ExpectedHit>| {
+        match (got, exp) {
+            (None, None) => {}
+            (Some((gl, gs, gsd, gc)), Some(e)) => {
+                assert_eq!(gl, e.level, "{mol_name}[{atom_idx}] {label} level mismatch");
+                assert!(
+                    (gs - e.shift_ppm).abs() < 1e-9,
+                    "{mol_name}[{atom_idx}] {label} shift mismatch: {gs} vs {}",
+                    e.shift_ppm
+                );
+                assert!(
+                    (gsd - e.sd_raw_ppm).abs() < 1e-9,
+                    "{mol_name}[{atom_idx}] {label} sd mismatch: {gsd} vs {}",
+                    e.sd_raw_ppm
+                );
+                assert_eq!(gc, e.count, "{mol_name}[{atom_idx}] {label} count mismatch");
+            }
+            _ => panic!("{mol_name}[{atom_idx}] {label} presence mismatch: got {got:?}"),
+        }
+    };
+
+    let mut total_atoms = 0usize;
+    for fm in &fixture.molecules {
+        let (raw_arom_atoms, raw_arom_bonds) = fm.mol.perceive_aromaticity_flags();
+        assert_eq!(
+            raw_arom_atoms, fm.raw_aromatic_atoms,
+            "{}: raw_aromatic_atoms mismatch",
+            fm.name
+        );
+        assert_eq!(
+            raw_arom_bonds, fm.raw_aromatic_bonds,
+            "{}: raw_aromatic_bonds mismatch",
+            fm.name
+        );
+
+        let env = perceive_topological_env(&fm.mol);
+        assert_eq!(
+            env.kekule_variable_bonds, fm.kekule_variable_bonds,
+            "{}: kekule_variable_bonds mismatch",
+            fm.name
+        );
+
+        for fa in &fm.atoms {
+            total_atoms += 1;
+            let i = fa.heavy_idx;
+            assert_eq!(
+                env.aromatic[i], fa.aromatic,
+                "{}[{i}] ({}) aromatic mismatch",
+                fm.name, fa.element
+            );
+            assert_eq!(
+                env.eta_metal[i], fa.eta_metal,
+                "{}[{i}] ({}) eta_metal mismatch",
+                fm.name, fa.element
+            );
+            let codes = all_hose_codes(&env, i);
+            assert_eq!(
+                codes, fa.codes,
+                "{}[{i}] ({}) HOSE codes mismatch",
+                fm.name, fa.element
+            );
+            let h13: Vec<u32> = codes
+                .iter()
+                .map(|c| fnv1a_code_hash(NmrNucleus::C13, c))
+                .collect();
+            let h1: Vec<u32> = codes
+                .iter()
+                .map(|c| fnv1a_code_hash(NmrNucleus::H1, c))
+                .collect();
+            assert_eq!(h13, fa.hashes_c13, "{}[{i}] 13C hashes mismatch", fm.name);
+            assert_eq!(h1, fa.hashes_h1, "{}[{i}] 1H hashes mismatch", fm.name);
+
+            check_hit(
+                &fm.name,
+                i,
+                "c13_pooled",
+                scan_table(&tables.c13, NmrNucleus::C13, &codes, None),
+                &fa.onmr_c13_pooled,
+            );
+            check_hit(
+                &fm.name,
+                i,
+                "h1_pooled",
+                scan_table(&tables.h1, NmrNucleus::H1, &codes, None),
+                &fa.onmr_h1_pooled,
+            );
+            check_hit(
+                &fm.name,
+                i,
+                "c13_cdcl3",
+                scan_table(
+                    tables.solvent_c13.as_ref().unwrap(),
+                    NmrNucleus::C13,
+                    &codes,
+                    Some("CDCl3"),
+                ),
+                &fa.onmr_c13_cdcl3,
+            );
+            check_hit(
+                &fm.name,
+                i,
+                "h1_cdcl3",
+                scan_table(
+                    tables.solvent_h1.as_ref().unwrap(),
+                    NmrNucleus::H1,
+                    &codes,
+                    Some("CDCl3"),
+                ),
+                &fa.onmr_h1_cdcl3,
+            );
+        }
+    }
+    assert_eq!(total_atoms, 512);
 }

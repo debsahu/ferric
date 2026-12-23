@@ -18,7 +18,7 @@ pub mod nmr_predict;
 pub mod stoichiometry;
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum AtomStereoTag {
@@ -654,244 +654,169 @@ impl AnalytMol {
         result
     }
 
+    /// Perceives Hückel `4n + 2` aromaticity flags by delegating block/cycle
+    /// enumeration to `crate::chem_mol::stereo::perceive_huckel_graph_aromaticity`
+    /// with the exact pi-electron contribution rules in Spec 26 §3.3.
     pub fn perceive_aromaticity_flags(&self) -> (Vec<bool>, Vec<bool>) {
         let n = self.atoms.len();
         let m = self.bonds.len();
-        let mut arom_atoms = vec![false; n];
-        let mut arom_bonds = vec![false; m];
-        if n < 5 || m < 5 {
-            return (arom_atoms, arom_bonds);
+        if n == 0 || m == 0 {
+            return (vec![false; n], vec![false; m]);
         }
-
-        // Seed from any explicitly aromatic bonds already present.
-        for (bi, b) in self.bonds.iter().enumerate() {
-            if b.aromatic && b.a < n && b.b < n {
-                arom_atoms[b.a] = true;
-                arom_atoms[b.b] = true;
-                arom_bonds[bi] = true;
-            }
-        }
-
         let adj = self.adjacency();
-        let rings = self.sssr_rings();
-        let eligible_rings: Vec<&Vec<usize>> = rings
+        let cov_edges: Vec<(usize, usize, usize)> = self
+            .bonds
             .iter()
-            .filter(|r| (5..=7).contains(&r.len()))
+            .enumerate()
+            .filter(|(_, b)| {
+                b.order > 0
+                    && b.a < n
+                    && b.b < n
+                    && b.a != b.b
+                    && !is_protium_atom(&self.atoms[b.a])
+                    && !is_protium_atom(&self.atoms[b.b])
+            })
+            .map(|(bi, b)| (b.a, b.b, bi))
             .collect();
 
-        // Check each SSSR ring for Hückel (4n+2) aromaticity.
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for ring in &eligible_rings {
-                if ring.iter().all(|&a| arom_atoms[a]) {
-                    for w in 0..ring.len() {
-                        let u = ring[w];
-                        let v = ring[(w + 1) % ring.len()];
-                        if let Some(bi) = self.bond_between(u, v) {
-                            if !arom_bonds[bi] {
-                                arom_bonds[bi] = true;
-                                changed = true;
-                            }
+        let pi_contrib_in_block = |atom_idx: usize,
+                                   block_bonds: &BTreeSet<usize>|
+         -> Option<usize> {
+            let atom = &self.atoms[atom_idx];
+            let el = atom.element.as_str();
+            if !matches!(el, "C" | "N" | "O" | "S" | "Se" | "Te" | "B" | "P" | "As") {
+                return None;
+            }
+            let block_unkekulized = {
+                let mut any_arom = false;
+                let mut any_dbl = false;
+                for &bi in block_bonds {
+                    if let Some(b) = self.bonds.get(bi) {
+                        if b.aromatic {
+                            any_arom = true;
+                        }
+                        if b.order == 2 {
+                            any_dbl = true;
                         }
                     }
+                }
+                any_arom && !any_dbl
+            };
+
+            let mut total_heavy_deg = 0usize;
+            let mut endo_block_double = 0usize;
+            let mut endo_block_arom = 0usize;
+            let mut exo_double_hetero = false;
+
+            for &(nb, bi) in &adj[atom_idx] {
+                let b = &self.bonds[bi];
+                if b.order == 0 || is_protium_atom(&self.atoms[nb]) {
                     continue;
                 }
-                if let Some(pi_sum) = self.ring_pi_electrons(ring, &adj, &arom_atoms) {
-                    if pi_sum >= 2 && (pi_sum - 2) % 4 == 0 {
-                        for &a in *ring {
-                            if !arom_atoms[a] {
-                                arom_atoms[a] = true;
-                                changed = true;
-                            }
-                        }
-                        for w in 0..ring.len() {
-                            let u = ring[w];
-                            let v = ring[(w + 1) % ring.len()];
-                            if let Some(bi) = self.bond_between(u, v) {
-                                if !arom_bonds[bi] {
-                                    arom_bonds[bi] = true;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
+                if b.order >= 3 {
+                    return None;
                 }
-            }
-        }
-
-        // Also handle fused aromatic 10/14-pi perimeters where individual rings didn't pass
-        // alone (e.g., azulene 5+7 -> 6+4 or 5+5), checking pairs of fused eligible rings.
-        if eligible_rings.len() >= 2 {
-            for i in 0..eligible_rings.len() {
-                for j in (i + 1)..eligible_rings.len() {
-                    let r1 = eligible_rings[i];
-                    let r2 = eligible_rings[j];
-                    let shared: Vec<usize> =
-                        r1.iter().copied().filter(|a| r2.contains(a)).collect();
-                    if shared.len() == 2 {
-                        let mut union: Vec<usize> = r1.clone();
-                        for &a in r2.iter() {
-                            if !union.contains(&a) {
-                                union.push(a);
-                            }
-                        }
-                        if union.iter().all(|&a| arom_atoms[a]) {
-                            continue;
-                        }
-                        // Only check perimeter of simple fused rings with all-sp2 atoms.
-                        if let Some(pi_sum) = self.ring_pi_electrons(&union, &adj, &arom_atoms) {
-                            if pi_sum >= 6 && (pi_sum - 2) % 4 == 0 {
-                                // Require conjugated ring path (at least one double/arom bond in each ring).
-                                let r1_unsat = ring_has_unsaturation(r1, self);
-                                let r2_unsat = ring_has_unsaturation(r2, self);
-                                if r1_unsat && r2_unsat {
-                                    for &a in &union {
-                                        arom_atoms[a] = true;
-                                    }
-                                    for ring in [r1, r2] {
-                                        for w in 0..ring.len() {
-                                            let u = ring[w];
-                                            let v = ring[(w + 1) % ring.len()];
-                                            if let Some(bi) = self.bond_between(u, v) {
-                                                arom_bonds[bi] = true;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Ensure no bond between two non-aromatic atoms is marked aromatic.
-        for (bi, b) in self.bonds.iter().enumerate() {
-            if b.a >= n || b.b >= n || !arom_atoms[b.a] || !arom_atoms[b.b] {
-                arom_bonds[bi] = false;
-            }
-        }
-
-        (arom_atoms, arom_bonds)
-    }
-
-    fn ring_pi_electrons(
-        &self,
-        ring: &[usize],
-        adj: &[Vec<(usize, usize)>],
-        existing_arom: &[bool],
-    ) -> Option<usize> {
-        let ring_set: HashSet<usize> = ring.iter().copied().collect();
-        let mut pi_total = 0usize;
-        for &a in ring {
-            let atom = &self.atoms[a];
-            let deg = adj[a].len();
-            let mut has_ring_double = false;
-            let mut has_ring_arom = false;
-            let mut has_exo_double_hetero = false;
-            let mut has_exo_double_c = false;
-            let mut has_triple = false;
-            for &(nb, bi) in &adj[a] {
-                let b = &self.bonds[bi];
-                if b.order == 3 {
-                    has_triple = true;
-                }
-                if ring_set.contains(&nb) {
-                    if b.aromatic {
-                        has_ring_arom = true;
-                    }
+                total_heavy_deg += 1;
+                if block_bonds.contains(&bi) {
                     if b.order == 2 {
-                        has_ring_double = true;
+                        endo_block_double += 1;
+                    }
+                    if b.aromatic {
+                        endo_block_arom += 1;
                     }
                 } else if b.order == 2 {
                     let nb_el = self.atoms[nb].element.as_str();
-                    if matches!(nb_el, "O" | "S" | "N" | "Se") {
-                        has_exo_double_hetero = true;
-                    } else if nb_el == "C" {
-                        has_exo_double_c = true;
+                    if matches!(nb_el, "O" | "S" | "Se" | "Te" | "N") {
+                        exo_double_hetero = true;
+                    } else {
+                        return None;
                     }
                 }
             }
-            if has_triple {
+
+            let total_deg = total_heavy_deg + usize::from(self.total_h_count(atom_idx));
+            let q = atom.formal_charge;
+            if endo_block_double > 1 {
                 return None;
             }
-            let total_h = self.total_h_count(a);
-            let contrib = match atom.element.as_str() {
-                "C" => {
-                    if has_exo_double_hetero {
-                        // Exocyclic C=O / C=N contributes 0 π electrons (e.g. pyridone/uracil).
-                        return None;
-                    }
-                    if atom.formal_charge == -1 && deg + total_h as usize == 3 {
-                        2
-                    } else if atom.formal_charge == 1 && deg + total_h as usize == 3 {
-                        0
-                    } else if has_ring_double
-                        || has_ring_arom
-                        || existing_arom[a]
-                        || has_exo_double_c
+            if total_deg >= 4 && !(el == "P" && q == 0 && total_deg == 4) {
+                return None;
+            }
+
+            let has_unkek_arom = block_unkekulized && endo_block_arom > 0;
+            match (el, q) {
+                ("C", 0) => {
+                    if exo_double_hetero && endo_block_double == 0 && total_deg == 3 {
+                        Some(0)
+                    } else if !exo_double_hetero
+                        && (endo_block_double == 1 || has_unkek_arom)
+                        && total_deg == 3
                     {
-                        1
+                        Some(1)
                     } else {
-                        return None;
+                        None
                     }
                 }
-                "N" => {
-                    if atom.formal_charge == 1 {
-                        if has_ring_double || has_ring_arom || existing_arom[a] {
-                            1
-                        } else {
-                            return None;
-                        }
-                    } else if atom.formal_charge == -1 {
-                        2
-                    } else if has_ring_double || has_ring_arom || existing_arom[a] {
-                        // Pyridine-like N gives 1; pyrrole-like [nH] / tertiary-N in 5-ring gives 2.
-                        if total_h > 0 || deg == 3 {
-                            2
-                        } else {
-                            1
-                        }
-                    } else if deg + total_h as usize == 3 && !has_exo_double_hetero {
-                        2
-                    } else {
-                        return None;
-                    }
+                ("C", -1) if endo_block_double == 0 && !exo_double_hetero && total_deg <= 3 => {
+                    Some(2)
                 }
-                "O" | "S" | "Se" => {
-                    if has_ring_double {
-                        return None;
-                    }
-                    if atom.formal_charge == 1
-                        && (has_ring_arom || has_ring_double || existing_arom[a])
+                ("C", 1) if endo_block_double == 0 && !exo_double_hetero && total_deg <= 3 => {
+                    Some(0)
+                }
+                ("N" | "P" | "As", 0) => {
+                    if !exo_double_hetero
+                        && (endo_block_double == 1 || (has_unkek_arom && endo_block_double == 0))
+                        && (total_deg == 2 || (el == "P" && total_deg == 4))
                     {
-                        1
-                    } else if deg == 2 && atom.formal_charge == 0 {
-                        2
+                        Some(1)
+                    } else if !exo_double_hetero && endo_block_double == 0 && total_deg == 3 {
+                        Some(2)
                     } else {
-                        return None;
+                        None
                     }
                 }
-                "P" | "As" => {
-                    if has_ring_double || has_ring_arom || existing_arom[a] {
-                        if deg == 2 && total_h == 0 {
-                            1
-                        } else if deg + total_h as usize == 3 {
-                            2
-                        } else {
-                            return None;
-                        }
-                    } else {
-                        return None;
-                    }
+                ("N", 1)
+                    if !exo_double_hetero
+                        && (endo_block_double == 1 || has_unkek_arom)
+                        && total_deg == 3 =>
+                {
+                    Some(1)
                 }
-                "B" if deg + total_h as usize == 3 => 0,
-                _ => return None,
-            };
-            pi_total += contrib;
-        }
-        Some(pi_total)
+                ("N", -1) if !exo_double_hetero && endo_block_double == 0 && total_deg == 2 => {
+                    Some(2)
+                }
+                ("O" | "S" | "Se" | "Te", 0)
+                    if !exo_double_hetero && endo_block_double == 0 && total_deg == 2 =>
+                {
+                    Some(2)
+                }
+                ("O" | "S" | "Se" | "Te", 1)
+                    if !exo_double_hetero
+                        && (endo_block_double == 1 || has_unkek_arom)
+                        && total_deg == 2 =>
+                {
+                    Some(1)
+                }
+                ("B", 0) if !exo_double_hetero && endo_block_double == 0 && total_deg == 3 => {
+                    Some(0)
+                }
+                ("B", -1)
+                    if !exo_double_hetero
+                        && (endo_block_double == 1 || has_unkek_arom)
+                        && total_deg == 3 =>
+                {
+                    Some(1)
+                }
+                _ => None,
+            }
+        };
+
+        crate::chem_mol::stereo::perceive_huckel_graph_aromaticity(
+            n,
+            &cov_edges,
+            m,
+            pi_contrib_in_block,
+        )
     }
 
     pub fn aromatic_atoms(&self) -> Vec<bool> {
@@ -1644,19 +1569,6 @@ fn find_first_set_bit(words: &[u64]) -> Option<usize> {
         }
     }
     None
-}
-
-fn ring_has_unsaturation(ring: &[usize], mol: &AnalytMol) -> bool {
-    for w in 0..ring.len() {
-        let u = ring[w];
-        let v = ring[(w + 1) % ring.len()];
-        if let Some(bi) = mol.bond_between(u, v) {
-            if mol.bonds[bi].order >= 2 || mol.bonds[bi].aromatic {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn backtrack_perfect_matching(
