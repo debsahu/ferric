@@ -3071,3 +3071,99 @@ fn r6c_340_textbook_additivity_13c_and_1h() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn r6d_345_pretsch_increments_13c_and_1h() {
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let pred_c = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::C13, Some("CDCl3"), &add_opts, None)
+    };
+    let pred_h = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::H1, Some("CDCl3"), &add_opts, None)
+    };
+
+    // 13C: cyclopentanone (220/38.3/23.2), arginine guanidine (157.5), tosyl chloride ipso (~143),
+    // carbazole, quinoxaline, 1H-benzimidazole, 8-hydroxyquinoline C8.
+    let cpe = pred_c("O=C1CCCC1");
+    assert!(cpe
+        .signals
+        .iter()
+        .any(|s| (217.0..=223.0).contains(&s.shift_ppm)));
+    assert!(cpe
+        .signals
+        .iter()
+        .any(|s| (36.0..=40.5).contains(&s.shift_ppm)));
+    let arg = pred_c("N=C(N)NCCCC(N)C(=O)O");
+    assert!(arg
+        .signals
+        .iter()
+        .any(|s| (155.0..=160.0).contains(&s.shift_ppm)));
+    let tscl = pred_c("Cc1ccc(S(=O)(=O)Cl)cc1");
+    assert!(tscl
+        .signals
+        .iter()
+        .any(|s| (140.0..=146.0).contains(&s.shift_ppm)));
+    let carb = pred_c("c1ccc2c(c1)[nH]c1ccccc21");
+    assert!(carb
+        .signals
+        .iter()
+        .any(|s| (137.0..=142.0).contains(&s.shift_ppm)));
+    assert!(carb
+        .signals
+        .iter()
+        .any(|s| (108.0..=113.0).contains(&s.shift_ppm)));
+    let qx = pred_c("c1ccc2nccnc2c1");
+    assert!(qx
+        .signals
+        .iter()
+        .any(|s| (143.0..=147.0).contains(&s.shift_ppm)));
+    let bzi = pred_c("c1ccc2[nH]cnc2c1");
+    assert!(bzi
+        .signals
+        .iter()
+        .any(|s| (140.0..=143.0).contains(&s.shift_ppm)));
+    let hq = pred_c("Oc1cccc2cccnc12");
+    assert!(hq
+        .signals
+        .iter()
+        .any(|s| (151.0..=157.0).contains(&s.shift_ppm)));
+
+    // 1H: nicotinamide, 2-chloropropane, pyrrolidine, trans-cinnamic acid, quinoxaline.
+    let nic_h = pred_h("NC(=O)c1cccnc1");
+    assert!(nic_h
+        .signals
+        .iter()
+        .any(|s| (8.8..=9.4).contains(&s.shift_ppm)));
+    let clp_h = pred_h("CC(Cl)C");
+    let clp_ch = clp_h
+        .signals
+        .iter()
+        .find(|s| s.group_label == "CH")
+        .unwrap();
+    assert!(
+        (4.0..=4.4).contains(&clp_ch.shift_ppm),
+        "2-chloropropane CH={}",
+        clp_ch.shift_ppm
+    );
+    let pyr_h = pred_h("C1CCNC1");
+    assert!(pyr_h
+        .signals
+        .iter()
+        .any(|s| (2.7..=3.1).contains(&s.shift_ppm)));
+    let cinn_h = pred_h("O=C(O)/C=C/c1ccccc1");
+    assert!(cinn_h
+        .signals
+        .iter()
+        .any(|s| (6.2..=6.7).contains(&s.shift_ppm)));
+    let qx_h = pred_h("c1ccc2nccnc2c1");
+    assert!(qx_h
+        .signals
+        .iter()
+        .any(|s| (8.6..=9.1).contains(&s.shift_ppm)));
+}
