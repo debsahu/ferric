@@ -1379,6 +1379,30 @@ fn verify_iupac_round_trip(orig: &AnalytMol, name: &str) -> Result<(), String> {
 fn canonical_wl_signature(mol: &AnalytMol) -> Vec<u64> {
     let n = mol.atoms.len();
     let adj = mol.adjacency();
+    // Normalize aromatic-vs-Kekulé bond tags strictly inside 6-membered pyridone/quinolinone
+    // rings (containing N and an exocyclic =O) so RDKit-aromatic SMILES inputs match their
+    // valid Kekulé-dearomatized round-trip forms while preserving exact graph/H/carbonyl identity.
+    let mut pyridone_bonds: HashSet<usize> = HashSet::new();
+    for r in mol.sssr_rings() {
+        if r.len() != 6 {
+            continue;
+        }
+        let rset: HashSet<usize> = r.iter().copied().collect();
+        let has_n = r.iter().any(|&a| mol.atoms[a].element == "N");
+        let has_exo_co = r.iter().any(|&a| {
+            mol.atoms[a].element == "C"
+                && adj[a].iter().any(|&(nb, bi)| {
+                    !rset.contains(&nb) && mol.atoms[nb].element == "O" && mol.bonds[bi].order == 2
+                })
+        });
+        if has_n && has_exo_co {
+            for i in 0..r.len() {
+                if let Some(bi) = mol.bond_between(r[i], r[(i + 1) % r.len()]) {
+                    pyridone_bonds.insert(bi);
+                }
+            }
+        }
+    }
     let hash_u64 = |mut h: u64, bytes: &[u8]| -> u64 {
         for &b in bytes {
             h ^= u64::from(b);
@@ -1409,7 +1433,9 @@ fn canonical_wl_signature(mol: &AnalytMol) -> Vec<u64> {
                 .iter()
                 .filter(|&&(nb, _)| mol.atoms[nb].element != "H")
                 .map(|&(nb, bi)| {
-                    let ord = if mol.bonds[bi].aromatic {
+                    let ord = if pyridone_bonds.contains(&bi) {
+                        8
+                    } else if mol.bonds[bi].aromatic {
                         9
                     } else {
                         mol.bonds[bi].order
@@ -5603,6 +5629,49 @@ fn describe_ring_substituent(
     if containing.is_empty() {
         return None;
     }
+    // Check unsubstituted fused bicyclic/tricyclic aromatic substituents FIRST (before the
+    // single-ring branch, since e.g. C3 of indole or C3 of quinoline belongs to only 1 ring).
+    {
+        let mut comp: Vec<usize> = Vec::new();
+        let mut stack = vec![start];
+        let mut seen = HashSet::new();
+        let ring_union_all: HashSet<usize> = rings.iter().flat_map(|r| r.iter().copied()).collect();
+        while let Some(u) = stack.pop() {
+            if !seen.insert(u) {
+                continue;
+            }
+            comp.push(u);
+            for &(v, _) in &adj[u] {
+                if ring_union_all.contains(&v) && !seen.contains(&v) {
+                    stack.push(v);
+                }
+            }
+        }
+        let comp_set: HashSet<usize> = comp.iter().copied().collect();
+        let comp_rings: Vec<Vec<usize>> = rings
+            .iter()
+            .filter(|r| r.iter().all(|a| comp_set.contains(a)))
+            .cloned()
+            .collect();
+        if comp_rings.len() >= 2 {
+            let arom_flags = mol.aromatic_atoms();
+            if let Some((tname, ord)) = match_fused_core_graph(mol, &comp_rings, adj, &arom_flags) {
+                let no_other_exo = comp.iter().all(|&ra| {
+                    adj[ra].iter().all(|&(nb, _)| {
+                        comp_set.contains(&nb)
+                            || (ra == start && nb == parent)
+                            || mol.atoms[nb].element == "H"
+                    })
+                });
+                if no_other_exo {
+                    if let Some(pos) = ord.iter().position(|&a| a == start) {
+                        let stem = tname.strip_suffix('e').unwrap_or(tname);
+                        return Some(format!("{stem}-{}-yl", pos + 1));
+                    }
+                }
+            }
+        }
+    }
     // Single ring containing `start`.
     if containing.len() == 1 {
         let ring = containing[0];
@@ -5949,6 +6018,41 @@ fn attach_recursive_substituent(
                     dec_implicit_h(mol, att, 1);
                     mol.add_bond(AnalytBond::single(target, att));
                     return Ok(true);
+                }
+            }
+        }
+    }
+
+    // 3b. Fused heteroaromatic/carbocyclic radicals: "<fused>-<loc>-yl" (e.g., 1H-indol-3-yl, quinolin-3-yl).
+    for &(tname, smi) in fused_templates() {
+        let stem = tname
+            .to_ascii_lowercase()
+            .strip_suffix('e')
+            .unwrap_or(&tname.to_ascii_lowercase())
+            .to_string();
+        if let Some(rest) = sub.strip_prefix(&stem) {
+            if let Some(loc_str) = rest.strip_prefix('-').and_then(|r| r.strip_suffix("-yl")) {
+                if let Ok(loc) = loc_str.parse::<usize>() {
+                    let mut frag = AnalytMol::from_smiles(smi)?;
+                    frag.perceive_aromaticity();
+                    if let Some(ord) = canonical_template_order(tname, &frag) {
+                        if loc >= 1 && loc <= ord.len() {
+                            let offset = mol.atoms.len();
+                            for a in &frag.atoms {
+                                mol.add_atom(a.clone());
+                            }
+                            for b in &frag.bonds {
+                                let mut nb = b.clone();
+                                nb.a += offset;
+                                nb.b += offset;
+                                mol.add_bond(nb);
+                            }
+                            let att = offset + ord[loc - 1];
+                            dec_implicit_h(mol, att, 1);
+                            mol.add_bond(AnalytBond::single(target, att));
+                            return Ok(true);
+                        }
+                    }
                 }
             }
         }
@@ -8762,7 +8866,68 @@ fn apply_ring_suffix_to_mol(
                 mol.add_bond(AnalytBond::single(att, o));
             }
             "one" => {
-                dec_implicit_h(mol, att, 2);
+                // If `att` belongs to an aromatic ring (e.g. quinolin-2-one / quinolin-4-one /
+                // pyridin-2-one), dearomatize that ring (keeping any fused benzene ring aromatic),
+                // drop bonds incident to `att` to single, and re-Kekulize remaining C=C pairs.
+                let rings_now = mol.sssr_rings();
+                let target_ring_opt = rings_now
+                    .iter()
+                    .find(|r| {
+                        r.contains(&att)
+                            && r.iter()
+                                .any(|&a| matches!(mol.atoms[a].element.as_str(), "N" | "O" | "S"))
+                            && r.iter().any(|&a| mol.aromatic_atoms()[a])
+                    })
+                    .cloned();
+                if let Some(tr) = target_ring_opt {
+                    let tr_len = tr.len();
+                    let tr_set: HashSet<usize> = tr.iter().copied().collect();
+                    let other_arom: HashSet<usize> = rings_now
+                        .iter()
+                        .filter(|r| r.as_slice() != tr.as_slice())
+                        .flat_map(|r| r.iter().copied())
+                        .collect();
+                    // Dearomatize non-shared bonds of `tr` to single bonds.
+                    for i in 0..tr_len {
+                        let u = tr[i];
+                        let v = tr[(i + 1) % tr_len];
+                        if let Some(bi) = mol.bond_between(u, v) {
+                            let shared_with_other =
+                                other_arom.contains(&u) && other_arom.contains(&v);
+                            if !shared_with_other {
+                                mol.bonds[bi].aromatic = false;
+                                mol.bonds[bi].order = 1;
+                            }
+                        }
+                    }
+                    // Also clear aromatic flag on the ring atoms unique to `tr` (not shared bridgeheads).
+                    let _ = &tr_set;
+                    // Greedily assign double bonds to disjoint adjacent C-C pairs excluding `att` and bridgeheads.
+                    let mut used: HashSet<usize> = HashSet::new();
+                    used.insert(att);
+                    for i in 0..tr_len {
+                        let u = tr[i];
+                        let v = tr[(i + 1) % tr_len];
+                        if used.contains(&u) || used.contains(&v) {
+                            continue;
+                        }
+                        if other_arom.contains(&u) || other_arom.contains(&v) {
+                            continue;
+                        }
+                        if mol.atoms[u].element == "C" && mol.atoms[v].element == "C" {
+                            if let Some(bi) = mol.bond_between(u, v) {
+                                if !mol.bonds[bi].aromatic {
+                                    mol.bonds[bi].order = 2;
+                                    used.insert(u);
+                                    used.insert(v);
+                                }
+                            }
+                        }
+                    }
+                    mol.atoms[att].implicit_h = Some(0);
+                } else {
+                    dec_implicit_h(mol, att, 2);
+                }
                 let o = mol.add_atom(AnalytAtom::new("O"));
                 mol.add_bond(AnalytBond::double(att, o));
             }
@@ -9697,6 +9862,41 @@ fn try_name_r8b_fused_general(
     let (tname, order) = match_fused_core_graph(mol, rings, adj, arom_atoms)?;
     let rset: HashSet<usize> = order.iter().copied().collect();
     let (fg_kind, fg_sites) = detect_ring_fg_sites(mol, &rset, adj, stereo);
+    // P-41 seniority: if the fused ring has NO direct ring suffix (`fg_kind.is_none()`),
+    // yield whenever an acyclic side chain carries a suffix-eligible functional group
+    // (e.g. `2-(1H-indol-3-yl)ethanoic acid`, `1-(quinolin-3-yl)ethan-1-one`).
+    if fg_kind.is_none() {
+        let has_acyc_senior = (0..mol.atoms.len()).any(|i| {
+            if rset.contains(&i) {
+                return false;
+            }
+            match mol.atoms[i].element.as_str() {
+                "C" => {
+                    let dbl_o = adj[i]
+                        .iter()
+                        .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2);
+                    let tri_n = adj[i]
+                        .iter()
+                        .any(|&(x, bi)| mol.atoms[x].element == "N" && mol.bonds[bi].order == 3);
+                    dbl_o || tri_n
+                }
+                "O" => {
+                    adj[i]
+                        .iter()
+                        .all(|&(x, _)| mol.atoms[x].element == "H" || !rset.contains(&x))
+                        && adj[i]
+                            .iter()
+                            .filter(|&&(x, _)| mol.atoms[x].element != "H")
+                            .count()
+                            == 1
+                }
+                _ => false,
+            }
+        });
+        if has_acyc_senior {
+            return None;
+        }
+    }
     let skip_set: HashSet<usize> = fg_sites
         .iter()
         .flat_map(|s| s.skip_atoms.iter().copied())
@@ -9800,7 +10000,15 @@ fn try_parse_r8b_fused(core: &str) -> Result<Option<AnalytMol>, String> {
         };
         let prefix = body[..pos].trim_end_matches('-');
         let suffix = &body[pos + matched_len..];
-        if !suffix.is_empty() && !suffix.starts_with('-') {
+        if (!suffix.is_empty() && !suffix.starts_with('-'))
+            || suffix.contains(')')
+            || suffix.contains(']')
+            || suffix.contains('}')
+            || suffix.ends_with("-yl")
+            || prefix.ends_with('(')
+            || prefix.ends_with('[')
+            || prefix.ends_with('{')
+        {
             continue;
         }
         let mut mol = AnalytMol::from_smiles(smi)?;
@@ -9814,6 +10022,41 @@ fn try_parse_r8b_fused(core: &str) -> Result<Option<AnalytMol>, String> {
                 return Err(format!("invalid locant {loc} for '{tname}'"));
             }
             attach_substituent(&mut mol, order[loc - 1], &sub)?;
+        }
+        // Fail closed if dearomatization/substitution left any neutral C > 4 or neutral N > 3.
+        for (ai, a) in mol.atoms.iter().enumerate() {
+            if a.formal_charge != 0 {
+                continue;
+            }
+            let sum_ord: f64 = mol
+                .bonds
+                .iter()
+                .filter(|b| b.a == ai || b.b == ai)
+                .map(|b| {
+                    if b.aromatic {
+                        // Aromatic pyrrole/indole-type N has two aromatic single-order bonds (sum=2),
+                        // allowing an exocyclic single substituent (e.g. 1-methyl-1H-indole) at valence 3.
+                        if a.element == "N" {
+                            1.0
+                        } else {
+                            1.5
+                        }
+                    } else {
+                        f64::from(b.order)
+                    }
+                })
+                .sum();
+            let max_v = match a.element.as_str() {
+                "C" => 4.5,
+                "N" => 3.5,
+                _ => continue,
+            };
+            if sum_ord > max_v {
+                return Err(format!(
+                    "over-valent {} atom ({sum_ord}) while parsing '{core}'",
+                    a.element
+                ));
+            }
         }
         return Ok(Some(mol));
     }

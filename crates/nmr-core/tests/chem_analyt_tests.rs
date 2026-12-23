@@ -4625,6 +4625,11 @@ fn r8b_general_rings_von_baeyer_fused_replacement_and_polish() {
         ),
         ("CN(C)c1ccccc1CCO", "2-[2-(dimethylamino)phenyl]ethan-1-ol"),
         ("O=S(=O)(O)CCCN1CCOCC1", "propane-1-sulfonic acid"),
+        // R8c: fused quinolin-2-one dearomatization/valence + P-41 seniority over fused rings
+        ("CC(=O)OCc1cc(=O)n(C)c2ccccc12", "quinolin-2-one"),
+        ("Cn1c(=O)ccc2ccccc21", "1-methylquinolin-2-one"),
+        ("O=C(O)Cc1c[nH]c2ccccc12", "1H-indol-3-yl"),
+        ("CC(=O)c1cnc2ccccc2c1", "quinolin-3-yl"),
     ];
     let mut errs = Vec::new();
     let mut ok_cnt = 0usize;
@@ -4638,6 +4643,35 @@ fn r8b_general_rings_von_baeyer_fused_replacement_and_polish() {
         };
         match mol_to_iupac_name(&mol) {
             Ok(name) => {
+                // R8c: verify re-parsed molecule has no over-valent neutral C/N atoms.
+                let rt = iupac_name_to_mol(&name).unwrap();
+                for (ai, a) in rt.atoms.iter().enumerate() {
+                    if a.formal_charge != 0 {
+                        continue;
+                    }
+                    let sum_ord: f64 = rt
+                        .bonds
+                        .iter()
+                        .filter(|b| b.a == ai || b.b == ai)
+                        .map(|b| {
+                            if b.aromatic {
+                                if a.element == "N" {
+                                    1.0
+                                } else {
+                                    1.5
+                                }
+                            } else {
+                                f64::from(b.order)
+                            }
+                        })
+                        .sum();
+                    if a.element == "C" && sum_ord > 4.5 {
+                        errs.push(format!("{smi} -> '{name}': over-valent C ({sum_ord})"));
+                    }
+                    if a.element == "N" && sum_ord > 3.5 {
+                        errs.push(format!("{smi} -> '{name}': over-valent N ({sum_ord})"));
+                    }
+                }
                 if name
                     .to_ascii_lowercase()
                     .contains(&expect_sub.to_ascii_lowercase())
