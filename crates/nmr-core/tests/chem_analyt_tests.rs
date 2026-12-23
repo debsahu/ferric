@@ -3498,3 +3498,119 @@ fn r6f_354_pretsch_aliphatic_arom_and_h1() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn r6g_359_final_polish_and_oxime() {
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let pred_c = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::C13, Some("CDCl3"), &add_opts, None)
+    };
+
+    // 1. Acetophenone oxime CH3 (~12.3 ppm, E7 regression fix).
+    let ox = pred_c("CC(=NO)c1ccccc1");
+    let ox_ch3 = ox.signals.iter().find(|s| s.group_label == "CH3").unwrap();
+    assert!(
+        (10.0..=15.0).contains(&ox_ch3.shift_ppm),
+        "acetophenone oxime CH3={}",
+        ox_ch3.shift_ppm
+    );
+
+    // 2. Saturated 5-ring conformational offset: cyclopentane, pyrrolidine.
+    let cp = pred_c("C1CCCC1");
+    assert!(
+        (24.0..=29.0).contains(&cp.signals[0].shift_ppm),
+        "cyclopentane={}",
+        cp.signals[0].shift_ppm
+    );
+    let pyr = pred_c("C1CCNC1");
+    assert!(
+        pyr.signals
+            .iter()
+            .any(|s| (24.0..=30.0).contains(&s.shift_ppm))
+            && pyr
+                .signals
+                .iter()
+                .any(|s| (44.0..=49.5).contains(&s.shift_ppm)),
+        "pyrrolidine 13C unexpected: {:?}",
+        pyr.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+
+    // 3. Phenylacetylene terminal C#CH (77.2), p-benzoquinone C=O (187.2), chalcone C=O (190.2).
+    let pa = pred_c("C#Cc1ccccc1");
+    assert!(
+        pa.signals
+            .iter()
+            .any(|s| (75.0..=79.5).contains(&s.shift_ppm)),
+        "phenylacetylene terminal C#CH missing: {:?}",
+        pa.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let bq = pred_c("O=C1C=CC(=O)C=C1");
+    assert!(
+        bq.signals
+            .iter()
+            .any(|s| (184.5..=190.0).contains(&s.shift_ppm)),
+        "p-benzoquinone C=O missing: {:?}",
+        bq.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let ch = pred_c("O=C(/C=C/c1ccccc1)c2ccccc2");
+    assert!(
+        ch.signals
+            .iter()
+            .any(|s| (187.5..=193.0).contains(&s.shift_ppm)),
+        "chalcone C=O missing: {:?}",
+        ch.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+
+    // 4. N-methylformamide (25.8), diethyl malonate (41.0), benzyl chloride (46.2).
+    let nmf = pred_c("CNC=O");
+    let nmf_ch3 = nmf.signals.iter().find(|s| s.group_label == "CH3").unwrap();
+    assert!(
+        (23.5..=28.0).contains(&nmf_ch3.shift_ppm),
+        "N-methylformamide CH3={}",
+        nmf_ch3.shift_ppm
+    );
+    let dem = pred_c("CCOC(=O)CC(=O)OCC");
+    assert!(
+        dem.signals
+            .iter()
+            .any(|s| s.group_label == "CH2" && (38.5..=44.0).contains(&s.shift_ppm)),
+        "diethyl malonate active CH2 missing: {:?}",
+        dem.signals
+            .iter()
+            .map(|s| (&s.group_label, s.shift_ppm))
+            .collect::<Vec<_>>()
+    );
+    let bzcl = pred_c("ClCc1ccccc1");
+    let bzcl_ch2 = bzcl
+        .signals
+        .iter()
+        .find(|s| s.group_label == "CH2")
+        .unwrap();
+    assert!(
+        (44.0..=48.5).contains(&bzcl_ch2.shift_ppm),
+        "benzyl chloride CH2={}",
+        bzcl_ch2.shift_ppm
+    );
+
+    // 5. Fluorene bridging CH2 (~38.6) & biphenylene bridgehead (~151.1).
+    let flu = pred_c("c1ccc2c(c1)Cc1ccccc21");
+    let flu_ch2 = flu.signals.iter().find(|s| s.group_label == "CH2").unwrap();
+    assert!(
+        (35.0..=42.0).contains(&flu_ch2.shift_ppm),
+        "fluorene CH2={}",
+        flu_ch2.shift_ppm
+    );
+    let bphl = pred_c("c1ccc2c(c1)c1ccccc12");
+    assert!(
+        bphl.signals
+            .iter()
+            .any(|s| (148.0..=155.0).contains(&s.shift_ppm)),
+        "biphenylene bridgehead missing: {:?}",
+        bphl.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+}

@@ -2313,7 +2313,21 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                         198.0 // aliphatic aldehyde
                     }
                 } else if has_conj_dbl_c {
-                    if in_small_ring(env, idx, 6) {
+                    let n_alk_nbs = nbs
+                        .iter()
+                        .filter(|e| {
+                            is_sgl(e)
+                                && env.atoms[e.to].element == "C"
+                                && env.edges[e.to].iter().any(|e2| {
+                                    e2.to != idx && is_dbl(e2) && env.atoms[e2.to].element == "C"
+                                })
+                        })
+                        .count();
+                    if in_small_ring(env, idx, 6) && n_alk_nbs >= 2 {
+                        187.2 // p-benzoquinone-type 6-ring cyclic dienone C=O (Pretsch Table C-30)
+                    } else if has_conj_arom {
+                        190.2 // aryl-enone Ar-C(=O)-C=C (chalcone)
+                    } else if in_small_ring(env, idx, 6) {
                         199.6
                     } else {
                         197.5
@@ -2362,7 +2376,17 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                 if is_nitrile {
                     return (117.0, 4.5);
                 }
-                return (if a.h_count >= 1 { 67.3 } else { 85.0 }, 3.5);
+                if a.h_count >= 1 {
+                    let conj_arom = nbs.iter().any(|e| {
+                        is_tri(e)
+                            && env.atoms[e.to].element == "C"
+                            && env.edges[e.to]
+                                .iter()
+                                .any(|e2| e2.to != idx && env.aromatic[e2.to])
+                    });
+                    return (if conj_arom { 77.2 } else { 67.3 }, 3.5);
+                }
+                return (85.0, 3.5);
             }
             let is_antiarom_alkene = !env.aromatic[idx]
                 && nbs
@@ -2715,6 +2739,7 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
     let mut alpha_alkyne = 0usize;
     let mut beta_o = 0usize;
     let mut beta_n = 0usize;
+    let mut beta_oxime_n = 0usize;
     let mut beta_s = 0usize;
     let mut beta_f = 0usize;
     let mut beta_cl = 0usize;
@@ -2821,10 +2846,17 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
                     }
                 }
                 "N" => {
-                    // Exclude amide/urea/carbamate N bonded to C=O from beta_n.
+                    // Only count saturated sp3 aliphatic N as beta_n (+10.0);
+                    // oxime/imine (=N-) gets +2.5 (acetophenone oxime CH3 ~12.3 ppm).
                     let is_amide_n = env.edges[j].iter().any(|e| is_carbonyl_c(e.to));
-                    if !is_amide_n {
+                    let is_dbl_n = env.edges[j].iter().any(|e| e.mark == "=");
+                    let is_unsat_or_ox = env.edges[j]
+                        .iter()
+                        .any(|e| e.mark == "=" || e.mark == "%" || env.atoms[e.to].element == "O");
+                    if !env.aromatic[j] && !is_amide_n && !is_unsat_or_ox {
                         beta_n += 1;
+                    } else if !env.aromatic[j] && is_dbl_n {
+                        beta_oxime_n += 1;
                     }
                 }
                 "S" => beta_s += 1,
@@ -3141,6 +3173,8 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
     }
     if in_6_aliph {
         shift -= 6.5;
+    } else if in_small_ring(env, idx, 5) {
+        shift -= 8.0; // saturated 5-ring conformational offset (cyclopentane, pyrrolidine, fluorene CH2)
     }
 
     // Steric branching correction (Grant & Paul Table II).
@@ -3183,6 +3217,9 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
             // Pretsch Table C-6: ketone/aldehyde +29..+31 total (+20 beyond +9.1);
             // acid/ester/amide +20..+22 total (+11.5 beyond +9.1).
             shift += if co_is_acid_est_amide { 11.5 } else { 19.5 } * alpha_co as f64;
+            if alpha_co >= 2 && env.atoms[idx].h_count == 2 {
+                shift += 6.5; // 1,3-dicarbonyl active methylene (diethyl malonate ~41.0 vs 41.6)
+            }
         } else {
             shift += 1.0 * alpha_co as f64;
         }
@@ -3261,6 +3298,16 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
     {
         return 70.5;
     }
+    // Benzyl chloride Ar-CH2-Cl (Pretsch Table C-6 ~46.2 ppm).
+    if alpha_arom_c == 1
+        && alpha_cl == 1
+        && alpha_o == 0
+        && alpha_n == 0
+        && alpha_s == 0
+        && env.atoms[idx].h_count == 2
+    {
+        return 46.2;
+    }
     // Methyl attached to a 5-membered heteroaromatic ring (e.g. methylpyrazole ~12 ppm).
     if alpha_arom_c == 1
         && alpha_o == 0
@@ -3303,7 +3350,12 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
                 }
             }
             if env.edges[nu].iter().any(|e2| is_carbonyl_c(e2.to)) && env.atoms[idx].h_count == 3 {
-                return 34.0; // DMF / dialkylamide N-CH3
+                // Monosubstituted NH-CH3 amide/formamide (~25.8) vs tertiary N(CH3)2 (DMF ~34.0).
+                return if env.atoms[nu].h_count >= 1 {
+                    25.8
+                } else {
+                    34.0
+                };
             }
         }
         let on_arom_or_amide_n = env.edges[idx].iter().any(|e| {
@@ -3364,7 +3416,7 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
     } else {
         10.0 * beta_o as f64
     };
-    shift += 10.0 * beta_n as f64; // Pretsch Table C-6 β-N (piperidine C3 ~26.3, Et2NH CH3 ~14.6)
+    shift += 10.0 * beta_n as f64 + 2.5 * beta_oxime_n as f64; // Pretsch Table C-6 β-N (piperidine C3 ~26.3, oxime CH3 ~12.3)
     shift -= 3.5 * gamma_n as f64;
     shift += 10.0 * beta_s as f64;
     shift -= 2.0 * gamma_o as f64;
@@ -4880,16 +4932,28 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         shift += inc;
     }
     // Biaryl heteroaryl carbon attached to pyridine C2 (e.g., terpyridine C2/C6 ~156.4),
-    // and Pretsch Table C-26 aryl ipso (+12.6) on benzene-to-benzene C-C bridges (biphenyl/fluorene).
-    if nbs
+    // and Pretsch Table C-26 aryl ipso (+12.6) on benzene-to-benzene C-C bridges (biphenyl/fluorene/biphenylene).
+    let has_biaryl_bridge = nbs
         .iter()
-        .any(|e| env.aromatic[e.to] && e.mark.is_empty() && env.atoms[e.to].element == "C")
-    {
+        .any(|e| env.aromatic[e.to] && e.mark.is_empty() && env.atoms[e.to].element == "C");
+    if has_biaryl_bridge {
         if adj_arom_n >= 1 {
             shift += 6.5;
         } else {
             shift += 12.6;
         }
+    } else if in_6
+        && in_small_ring(env, idx, 4)
+        && nbs
+            .iter()
+            .filter(|e| env.aromatic[e.to] && env.atoms[e.to].element == "C")
+            .count()
+            >= 3
+    {
+        shift += 12.6 + 10.0; // biphenylene 4-ring strained bridgehead (~151.1)
+    }
+    if has_biaryl_bridge && in_small_ring(env, idx, 4) && adj_arom_n == 0 {
+        shift += 10.0; // biphenylene 4-ring strain
     }
 
     // Ortho/meta/para contributions from non-ring substituents (d=1 ortho, d=2 meta, d=3 para).
