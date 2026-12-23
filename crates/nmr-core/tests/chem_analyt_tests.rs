@@ -2957,7 +2957,7 @@ fn r6c_340_textbook_additivity_13c_and_1h() {
         ser_ch.shift_ppm
     );
 
-    // 2. Butanone & butanal α-CH2 (~43-47).
+    // 2. Butanone α-CH2 (exp CDCl3 36.8 ppm; R6f removed bogus +9.4 beta_c through C=O!) & butanal α-CH2 (~43-47).
     let buta = pred_c("CCC(=O)C");
     let buta_ch2 = buta
         .signals
@@ -2965,7 +2965,7 @@ fn r6c_340_textbook_additivity_13c_and_1h() {
         .find(|s| s.group_label == "CH2")
         .unwrap();
     assert!(
-        (41.0..=48.0).contains(&buta_ch2.shift_ppm),
+        (34.0..=39.0).contains(&buta_ch2.shift_ppm),
         "butanone CH2={}",
         buta_ch2.shift_ppm
     );
@@ -3317,6 +3317,181 @@ fn r6e_350_four_surgical_additivity_fixes() {
                 .any(|s| (7.45..=7.8).contains(&s.shift_ppm)),
         "trans-cinnamic acid 1H unexpected: {:?}",
         cinn_h
+            .signals
+            .iter()
+            .map(|s| s.shift_ppm)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn r6f_354_pretsch_aliphatic_arom_and_h1() {
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let pred_c = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::C13, Some("CDCl3"), &add_opts, None)
+    };
+    let pred_h = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::H1, Some("CDCl3"), &add_opts, None)
+    };
+
+    // 1. Aliphatic 13C: beta_co (butanal/pentanone-2), beta_cl (1-chlorobutane), beta_n (piperidine),
+    //    beta_o on CH2 (oxane C3), secondary α-OH (2-propanol).
+    let butal = pred_c("CCCC=O");
+    assert!(
+        butal
+            .signals
+            .iter()
+            .any(|s| s.group_label == "CH2" && (14.0..=20.5).contains(&s.shift_ppm)),
+        "butanal β-CH2 unexpected: {:?}",
+        butal
+            .signals
+            .iter()
+            .map(|s| (&s.group_label, s.shift_ppm))
+            .collect::<Vec<_>>()
+    );
+    let clbu = pred_c("CCCCCl");
+    assert!(
+        clbu.signals
+            .iter()
+            .any(|s| s.group_label == "CH2" && (31.0..=38.0).contains(&s.shift_ppm)),
+        "1-chlorobutane β-CH2 unexpected: {:?}",
+        clbu.signals
+            .iter()
+            .map(|s| (&s.group_label, s.shift_ppm))
+            .collect::<Vec<_>>()
+    );
+    let pip = pred_c("C1CCNCC1");
+    assert!(
+        pip.signals
+            .iter()
+            .any(|s| (24.0..=30.0).contains(&s.shift_ppm)),
+        "piperidine C3 unexpected: {:?}",
+        pip.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let oxa = pred_c("C1CCOCC1");
+    assert!(
+        oxa.signals
+            .iter()
+            .any(|s| (24.0..=30.0).contains(&s.shift_ppm)),
+        "oxane C3 unexpected: {:?}",
+        oxa.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let iproh = pred_c("CC(O)C");
+    let iproh_ch = iproh
+        .signals
+        .iter()
+        .find(|s| s.group_label == "CH")
+        .unwrap();
+    assert!(
+        (61.0..=67.0).contains(&iproh_ch.shift_ppm),
+        "2-propanol CH={}",
+        iproh_ch.shift_ppm
+    );
+
+    // 2. Aromatic & conjugated 13C: acetanilide, iodobenzene ortho, biphenyl, furfural CHO, acrolein.
+    let acn = pred_c("CC(=O)Nc1ccccc1");
+    assert!(
+        acn.signals
+            .iter()
+            .any(|s| (136.0..=141.0).contains(&s.shift_ppm))
+            && acn
+                .signals
+                .iter()
+                .any(|s| (117.5..=122.0).contains(&s.shift_ppm)),
+        "acetanilide 13C unexpected: {:?}",
+        acn.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let phi = pred_c("Ic1ccccc1");
+    assert!(
+        phi.signals
+            .iter()
+            .any(|s| (136.0..=141.0).contains(&s.shift_ppm)),
+        "iodobenzene ortho 13C unexpected: {:?}",
+        phi.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let bph = pred_c("c1ccc(-c2ccccc2)cc1");
+    assert!(
+        bph.signals
+            .iter()
+            .any(|s| (139.0..=143.5).contains(&s.shift_ppm)),
+        "biphenyl ipso 13C unexpected: {:?}",
+        bph.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let furf = pred_c("O=Cc1ccco1");
+    assert!(
+        furf.signals
+            .iter()
+            .any(|s| (175.0..=181.0).contains(&s.shift_ppm)),
+        "furfural CHO unexpected: {:?}",
+        furf.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let acr = pred_c("C=CC=O");
+    assert!(
+        acr.signals
+            .iter()
+            .any(|s| (133.0..=142.0).contains(&s.shift_ppm)),
+        "acrolein alkene 13C unexpected: {:?}",
+        acr.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+
+    // 3. 1H: beta_co (3-pentanone CH3), amino acid α-CH (alanine ~3.85), beta_cl (2-chloropropane CH3),
+    //    biphenyl ortho 1H (~7.56).
+    let pen3_h = pred_h("CCC(=O)CC");
+    let pen3_ch3 = pen3_h
+        .signals
+        .iter()
+        .find(|s| s.group_label == "CH3")
+        .unwrap();
+    assert!(
+        (0.9..=1.3).contains(&pen3_ch3.shift_ppm),
+        "3-pentanone CH3={}",
+        pen3_ch3.shift_ppm
+    );
+    let ala_h = pred_h("CC(N)C(=O)O");
+    let ala_ch = ala_h
+        .signals
+        .iter()
+        .find(|s| s.group_label == "CH")
+        .unwrap();
+    assert!(
+        (3.5..=4.1).contains(&ala_ch.shift_ppm),
+        "alanine CH={}",
+        ala_ch.shift_ppm
+    );
+    let bph_h = pred_h("c1ccc(-c2ccccc2)cc1");
+    assert!(
+        bph_h
+            .signals
+            .iter()
+            .any(|s| (7.45..=7.75).contains(&bph_h.signals[0].shift_ppm)
+                || (7.45..=7.75).contains(&s.shift_ppm)),
+        "biphenyl ortho 1H unexpected: {:?}",
+        bph_h
+            .signals
+            .iter()
+            .map(|s| s.shift_ppm)
+            .collect::<Vec<_>>()
+    );
+    // Print bmrb_22 SMILES E/Z check (no guess!).
+    let b22 = AnalytMol::from_smiles("C(=C\\C(=O)O)/C(=O)O").unwrap();
+    println!(
+        "bmrb_22 bond_ez={:?} bonds={:?}",
+        b22.perceive_cip_stereo().bond_ez,
+        b22.bonds
+            .iter()
+            .map(|b| (b.a, b.b, b.order, b.stereo))
+            .collect::<Vec<_>>()
+    );
+    let b22_h = pred_h("C(=C\\C(=O)O)/C(=O)O");
+    println!(
+        "bmrb_22 1H={:?}",
+        b22_h
             .signals
             .iter()
             .map(|s| s.shift_ppm)
