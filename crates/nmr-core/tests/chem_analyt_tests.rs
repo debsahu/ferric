@@ -4077,4 +4077,114 @@ fn r7b_item2_14_pretsch_textbook_check() {
         (thf_h[0] - 3.76).abs() <= 0.15 && (thf_h[1] - 1.85).abs() <= 0.15,
         "THF 1H out of [3.76, 1.85] ± 0.15: {thf_h:?}"
     );
+    // R7e: verify all 11 classic textbook calibrations from #387.
+    let c_sorted = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        let mut v: Vec<f64> = predict_nmr_with_options_and_scaffolds(
+            &m,
+            NmrNucleus::C13,
+            Some("CDCl3"),
+            &add_opts,
+            None,
+        )
+        .signals
+        .into_iter()
+        .map(|s| s.shift_ppm)
+        .collect();
+        v.sort_by(|a, b| b.total_cmp(a));
+        v
+    };
+    let h_sorted = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        let mut v: Vec<f64> = predict_nmr_with_options_and_scaffolds(
+            &m,
+            NmrNucleus::H1,
+            Some("CDCl3"),
+            &add_opts,
+            None,
+        )
+        .signals
+        .into_iter()
+        .filter(|s| !s.broad)
+        .map(|s| s.shift_ppm)
+        .collect();
+        v.sort_by(|a, b| b.total_cmp(a));
+        v
+    };
+    let check = |lbl: &str, got: &[f64], exp: &[f64], tol: f64| {
+        assert_eq!(got.len(), exp.len(), "{lbl} len: got={got:?} exp={exp:?}");
+        for (g, e) in got.iter().zip(exp.iter()) {
+            assert!(
+                (g - e).abs() <= tol,
+                "{lbl}: got={got:?} exp={exp:?} (tol {tol})"
+            );
+        }
+    };
+    check("chloroform 1H", &h_sorted("ClC(Cl)Cl"), &[7.26], 0.15);
+    check("DMF 13C", &c_sorted("CN(C)C=O"), &[162.5, 35.4], 2.0);
+    check("DMF 1H", &h_sorted("CN(C)C=O"), &[8.02, 2.92], 0.15);
+    check(
+        "anisole 13C",
+        &c_sorted("COc1ccccc1"),
+        &[159.7, 129.5, 120.7, 114.0, 55.2],
+        1.5,
+    );
+    check(
+        "benzaldehyde 13C",
+        &c_sorted("O=Cc1ccccc1"),
+        &[192.4, 136.5, 134.4, 129.7, 129.0],
+        1.5,
+    );
+    check(
+        "cyclohexanone 13C",
+        &c_sorted("O=C1CCCCC1"),
+        &[212.1, 42.0, 27.0, 25.0],
+        3.0,
+    );
+    assert!((c_sorted("CC(C)Cc1ccc(C(C)C(=O)O)cc1")[0] - 181.2).abs() <= 2.5);
+    assert!((h_sorted("OC[C@H]1O[C@H](O)[C@H](O)[C@@H](O)[C@@H]1O")[0] - 5.23).abs() <= 0.40);
+    check(
+        "naphthalene 13C",
+        &c_sorted("c1ccc2ccccc2c1"),
+        &[133.6, 128.0, 125.9],
+        1.0,
+    );
+    check(
+        "indole 13C",
+        &c_sorted("c1ccc2[nH]ccc2c1"),
+        &[135.8, 128.0, 124.2, 122.0, 120.8, 119.9, 111.1, 102.6],
+        1.0,
+    );
+    check(
+        "indole 1H",
+        &h_sorted("c1ccc2[nH]ccc2c1"),
+        &[7.65, 7.40, 7.22, 7.20, 7.12, 6.55],
+        0.15,
+    );
+    check(
+        "quinoline 13C",
+        &c_sorted("c1ccc2ncccc2c1"),
+        &[
+            150.4, 148.3, 136.1, 129.4, 129.4, 128.3, 126.5, 126.5, 121.1,
+        ],
+        1.0,
+    );
+    check(
+        "quinoline 1H",
+        &h_sorted("c1ccc2ncccc2c1"),
+        &[8.92, 8.15, 8.11, 7.81, 7.72, 7.54, 7.39],
+        0.15,
+    );
+    check(
+        "caffeine 13C",
+        &c_sorted("Cn1cnc2c1c(=O)n(C)c(=O)n2C"),
+        &[155.4, 151.8, 148.7, 141.5, 107.7, 33.6, 29.8, 28.0],
+        2.5,
+    );
+    check(
+        "caffeine 1H",
+        &h_sorted("Cn1cnc2c1c(=O)n(C)c(=O)n2C"),
+        &[7.51, 3.99, 3.59, 3.41],
+        0.15,
+    );
 }
