@@ -2273,6 +2273,47 @@ fn r3_blocker4_and_5_multiplets_ph_and_metal_lactate() {
     assert_eq!(ph_sig.couplings[0].kind, "1J_PH");
     assert!((ph_sig.couplings[0].j_hz - 690.0).abs() < 10.0);
 
+    // Verify HoseOnly (and all non-Additivity modes via the shared `is_ph` guard) bypasses
+    // HOSE/GNN on P-H so a 1.08 ppm P-H table hit cannot overwrite the ~6.8 ppm estimate.
+    let phos_env = perceive_topological_env(&phos);
+    let p_heavy = phos_env
+        .from_mol
+        .iter()
+        .position(|&mi| phos.atoms[mi].element == "P")
+        .unwrap();
+    let p_hash = fnv1a_code_hash(NmrNucleus::H1, &all_hose_codes(&phos_env, p_heavy)[6]);
+    let ph_bad_hose = OnmrTables {
+        c13: OnmrShiftTable::default(),
+        h1: OnmrShiftTable {
+            hashes: vec![p_hash],
+            shifts_centi_ppm: vec![108], // 1.08 ppm bogus hit
+            sds_centi_ppm: vec![20],
+            counts: vec![5],
+        },
+        solvent_c13: None,
+        solvent_h1: None,
+    };
+    let hose_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::HoseOnly,
+        custom_hose: Some(&ph_bad_hose),
+        custom_gnn: None,
+    };
+    let phos_hose =
+        predict_nmr_with_options_and_scaffolds(&phos, NmrNucleus::H1, None, &hose_opts, None);
+    let ph_hose = phos_hose
+        .signals
+        .iter()
+        .find(|s| s.group_label == "PH")
+        .expect("missing P-H signal in HoseOnly mode");
+    assert!(
+        (6.0..=7.5).contains(&ph_hose.shift_ppm),
+        "P-H shift bypassed guard: {}",
+        ph_hose.shift_ppm
+    );
+    assert_eq!(multiplicity_string(ph_hose), "d");
+    assert_eq!(ph_hose.couplings[0].kind, "1J_PH");
+    assert!((ph_hose.couplings[0].j_hz - 690.0).abs() < 10.0);
+
     // 6. Metal-bound lactate oxygen must not deshield β-CH3 to 23.8 ppm
     let ti_lac = AnalytMol::from_smiles("C[C@H](O)C(=O)O[Ti](O)(O)O").unwrap();
     let ti_c =

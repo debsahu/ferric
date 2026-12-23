@@ -1999,8 +1999,10 @@ fn build_signals(
             }
         });
 
+        let is_ph = nucleus == NmrNucleus::H1 && a.element == "P";
         let (shift_ppm, sd_ppm, sphere_level, source, sig_solvent) = match (mode, gnn_hit, hose_hit)
         {
+            (_, _, _) if is_ph => (add_mu, add_sd, 0, ShiftSource::Additivity, None),
             (NmrPredictorMode::Additivity, _, _) => {
                 (add_mu, add_sd, 0, ShiftSource::Additivity, None)
             }
