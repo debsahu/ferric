@@ -2077,6 +2077,34 @@ fn r3_blocker1_iupac_no_wrong_names_and_round_trip() {
         "R4 13-PIN failures:\n{}",
         r4_iupac_fails.join("\n")
     );
+
+    // All 8 systematic R4 #319 IUPAC class round-trips.
+    let mut r4_ext_fails = Vec::new();
+    for (smi, exp_name) in [
+        ("CC[C@H](C)O", "(2S)-butan-2-ol"),
+        ("Brc1ccccn1", "2-bromopyridine"),
+        ("COC(=O)c1ccccc1", "methyl benzoate"),
+        ("NC(=O)c1ccccc1", "benzamide"),
+        ("CC(=O)Nc1ccc(O)cc1", "N-(4-hydroxyphenyl)acetamide"),
+        ("O=C1C=CC(=O)C=C1", "cyclohexa-2,5-diene-1,4-dione"),
+        ("O=C1C=CC=C1", "cyclopenta-2,4-dien-1-one"),
+        ("C1=CC=CC=CC=C1", "cycloocta-1,3,5,7-tetraene"),
+        ("C1=CC=C1", "cyclobuta-1,3-diene"),
+        ("c1ccccc1-c2ccccc2", "1,1'-biphenyl"),
+        ("O=c1cccc[nH]1", "pyridin-2(1H)-one"),
+    ] {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        match mol_to_iupac_name(&mol) {
+            Ok(got) if got == exp_name => {}
+            Ok(got) => r4_ext_fails.push(format!("{smi}: got '{got}' vs exp '{exp_name}'")),
+            Err(e) => r4_ext_fails.push(format!("{smi}: Err({e}) vs exp '{exp_name}'")),
+        }
+    }
+    assert!(
+        r4_ext_fails.is_empty(),
+        "R4 #319 8-class IUPAC failures:\n{}",
+        r4_ext_fails.join("\n")
+    );
 }
 
 #[test]
