@@ -2035,6 +2035,48 @@ fn r3_blocker1_iupac_no_wrong_names_and_round_trip() {
             );
         }
     }
+
+    // All 13 explicit R4 required IUPAC 2013 PINs (exact generate + round-trip check).
+    let mut r4_iupac_fails = Vec::new();
+    for (smi, exp_name) in [
+        ("CC(=O)Oc1ccccc1C(=O)O", "2-(acetyloxy)benzoic acid"),
+        ("CC(=O)C", "propan-2-one"),
+        ("CCN(CC)CC", "N,N-diethylethanamine"),
+        ("CN(C)C=O", "N,N-dimethylformamide"),
+        ("CS(C)=O", "(methanesulfinyl)methane"),
+        ("CCS", "ethanethiol"),
+        ("n1cccc2ccccc12", "quinoline"),
+        ("Oc1cccc2cccnc12", "quinolin-8-ol"),
+        (
+            "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
+            "1,3,7-trimethyl-3,7-dihydro-1H-purine-2,6-dione",
+        ),
+        ("[Na+].[O-]C(C)=O", "sodium acetate"),
+        (
+            "CC(C)(C)OC(=O)NCC(=O)O",
+            "[(tert-butoxycarbonyl)amino]acetic acid",
+        ),
+        (
+            "CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O",
+            "(2S)-2-[4-(2-methylpropyl)phenyl]propanoic acid",
+        ),
+        (
+            "OC[C@H]1O[C@@H](O)[C@H](O)[C@@H](O)[C@@H]1O",
+            "(2R,3R,4S,5R,6R)-6-(hydroxymethyl)oxane-2,3,4,5-tetrol",
+        ),
+    ] {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        match mol_to_iupac_name(&mol) {
+            Ok(got) if got == exp_name => {}
+            Ok(got) => r4_iupac_fails.push(format!("{smi}: got '{got}' vs exp '{exp_name}'")),
+            Err(e) => r4_iupac_fails.push(format!("{smi}: Err({e}) vs exp '{exp_name}'")),
+        }
+    }
+    assert!(
+        r4_iupac_fails.is_empty(),
+        "R4 13-PIN failures:\n{}",
+        r4_iupac_fails.join("\n")
+    );
 }
 
 #[test]
@@ -2108,7 +2150,8 @@ fn r3_blocker3_ertl_tpsa_rotbonds_and_crippen_mr() {
         ("CCO", 20.23),
         ("c1ccncc1", 12.89),
         ("c1ccc2[nH]ccc2c1", 15.79),
-        ("O=[N+]([O-])c1ccccc1", 45.82),
+        ("O=[N+]([O-])c1ccccc1", 43.14),
+        ("NC(=O)N/N=C/c1ccc([N+](=O)[O-])o1", 123.76),
         ("n1cccc2ccccc12", 12.89),
     ] {
         let mol = AnalytMol::from_smiles(smi).unwrap();
@@ -2127,10 +2170,13 @@ fn r3_blocker3_ertl_tpsa_rotbonds_and_crippen_mr() {
         ("CCC#C", 0),
         ("CC(C)(C)c1ccccc1", 0),
         ("FC(F)(F)c1ccccc1", 0),
-        ("O=[N+]([O-])c1ccccc1", 0),
+        ("O=[N+]([O-])c1ccccc1", 1),
         ("CCO", 0),
-        ("CC(=O)OCC", 2),
-        ("CC(=O)Oc1ccccc1C(=O)O", 3),
+        ("CC(=O)OCC", 1),
+        ("CC(=O)Oc1ccccc1C(=O)O", 2),
+        ("CN(C)C=O", 1),
+        ("CC(C)(C)OC(=O)NCC(=O)O", 2),
+        ("CCOC(=O)C[C@@H](C(C)=O)C(=O)OCC", 6),
         ("CC(C)Cc1ccc(C(C)C(=O)O)cc1", 4),
     ] {
         let mol = AnalytMol::from_smiles(smi).unwrap();

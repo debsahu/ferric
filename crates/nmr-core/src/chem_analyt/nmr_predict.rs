@@ -1371,7 +1371,21 @@ fn calibration_for_nucleus(gnn: Option<&NmrGnnEnsemble>, nucleus: NmrNucleus) ->
 fn is_gnn_supported_element(el: &str) -> bool {
     matches!(
         el,
-        "H" | "D" | "T" | "B" | "C" | "N" | "O" | "F" | "Si" | "P" | "S" | "Cl" | "Se" | "Br" | "I"
+        "H" | "D"
+            | "T"
+            | "B"
+            | "C"
+            | "N"
+            | "O"
+            | "F"
+            | "Si"
+            | "P"
+            | "S"
+            | "Cl"
+            | "As"
+            | "Se"
+            | "Br"
+            | "I"
     )
 }
 

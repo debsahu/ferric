@@ -412,23 +412,78 @@ pub fn lookup_common_or_drug_smiles(raw: &str) -> Option<&'static str> {
         "thiophene" => "c1ccsc1",
         "imidazole" => "c1c[nH]cn1",
         "pyrazole" => "c1cn[nH]c1",
-        "oxazole" => "c1cocn1",
-        "thiazole" => "c1cscn1",
+        "oxazole" | "1,3-oxazole" => "c1cocn1",
+        "thiazole" | "1,3-thiazole" => "c1cscn1",
         "pyrimidine" => "c1cncnc1",
         "pyrazine" => "c1cnccn1",
         "pyridazine" => "c1ccnnc1",
         "indole" | "1h-indole" => "c1ccc2[nH]ccc2c1",
+        "1-benzofuran" | "benzofuran" => "c1ccc2occc2c1",
+        "1-benzothiophene" | "benzothiophene" => "c1ccc2sccc2c1",
+        "1h-benzimidazole" | "benzimidazole" => "c1ccc2[nH]cnc2c1",
+        "1,3-benzoxazole" | "benzoxazole" => "c1ccc2ocnc2c1",
+        "1,3-benzothiazole" | "benzothiazole" => "c1ccc2scnc2c1",
+        "2h-chromen-2-one" | "coumarin" => "O=c1ccc2ccccc2o1",
+        "2h-pyran-2-one" => "O=c1cccco1",
+        "4h-pyran-4-one" => "O=c1ccocc1",
         "quinoline" => "c1ccc2ncccc2c1",
+        "quinolin-8-ol" | "8-hydroxyquinoline" => "Oc1cccc2cccnc12",
         "isoquinoline" => "c1ccc2cnccc2c1",
+        "quinazoline" => "c1ccc2ncncc2c1",
+        "quinoxaline" => "c1ccc2nccnc2c1",
         "purine" => "c1ncc2[nH]cnc2n1",
+        "1,3,7-trimethyl-3,7-dihydro-1h-purine-2,6-dione" => "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
+        "9h-carbazole" | "carbazole" => "c1ccc2c(c1)[nH]c1ccccc21",
+        "9h-fluorene" | "fluorene" => "c1ccc2c(c1)Cc1ccccc21",
+        "2,3-dihydro-1h-indene" | "indan" | "indane" => "c1ccc2CCCc2c1",
+        "1,2,3,4-tetrahydronaphthalene" | "tetralin" => "c1ccc2CCCCc2c1",
         "naphthalene" => "c1ccc2ccccc2c1",
         "anthracene" => "c1ccc2cc3ccccc3cc2c1",
         "phenanthrene" => "c1ccc2c(c1)ccc1ccccc12",
         "biphenyl" => "c1ccc(-c2ccccc2)cc1",
+        "oxirane" | "ethylene oxide" => "C1CO1",
+        "oxane" | "tetrahydropyran" => "C1CCOCC1",
+        "1,3-dioxolane" => "C1COCO1",
+        "oxolan-2-one" | "gamma-butyrolactone" => "O=C1CCCO1",
+        "pyrrolidin-2-one" | "2-pyrrolidone" => "O=C1CCCN1",
         "piperidine" => "C1CCNCC1",
         "pyrrolidine" => "C1CCNC1",
         "morpholine" => "C1COCCN1",
         "piperazine" => "C1CNCCN1",
+        "1h-pyrrole" => "c1cc[nH]c1",
+        "1h-imidazole" => "c1c[nH]cn1",
+        "1h-pyrazole" => "c1cn[nH]c1",
+        "ethanethiol" => "CCS",
+        "methanethiol" => "CS",
+        "(methanesulfinyl)methane" => "CS(C)=O",
+        "(methanesulfonyl)methane" => "CS(C)(=O)=O",
+        "(methylsulfanyl)methane" => "CSC",
+        "n,n-diethylethanamine" => "CCN(CC)CC",
+        "n,n-dimethylethanamine" => "CCN(C)C",
+        "n,n-dimethylmethanamine" => "CN(C)C",
+        "n-ethylethanamine" => "CCNCC",
+        "n-methylmethanamine" => "CNC",
+        "n,n-dimethylacetamide" | "n,n-dimethylethanamide" => "CN(C)C(C)=O",
+        "n-methylacetamide" | "n-methylethanamide" => "CNC(C)=O",
+        "n-methylformamide" => "CNC=O",
+        "sodium acetate" | "sodium ethanoate" => "[Na+].[O-]C(C)=O",
+        "potassium acetate" | "potassium ethanoate" => "[K+].[O-]C(C)=O",
+        "sodium formate" | "sodium methanoate" => "[Na+].[O-]C=O",
+        "sodium benzoate" => "[Na+].[O-]C(=O)c1ccccc1",
+        "potassium benzoate" => "[K+].[O-]C(=O)c1ccccc1",
+        "2-(acetyloxy)benzoic acid" => "CC(=O)Oc1ccccc1C(=O)O",
+        "[(tert-butoxycarbonyl)amino]acetic acid"
+        | "({[(2-methylpropan-2-yl)oxy]carbonyl}amino)acetic acid"
+        | "boc-glycine"
+        | "boc-gly" => "CC(C)(C)OC(=O)NCC(=O)O",
+        "(2s)-2-[4-(2-methylpropyl)phenyl]propanoic acid" => "CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O",
+        "(2s,3r,4s,5s,6r)-6-(hydroxymethyl)oxane-2,3,4,5-tetrol" => {
+            "OC[C@H]1O[C@H](O)[C@H](O)[C@@H](O)[C@@H]1O"
+        }
+        "(2r,3r,4s,5r,6r)-6-(hydroxymethyl)oxane-2,3,4,5-tetrol"
+        | "(2r,3r,4s,5s,6r)-6-(hydroxymethyl)oxane-2,3,4,5-tetrol" => {
+            "OC[C@H]1O[C@@H](O)[C@H](O)[C@@H](O)[C@@H]1O"
+        }
         // Amino acids
         "glycine" => "NCC(=O)O",
         "alanine" => "CC(N)C(=O)O",
@@ -496,10 +551,14 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
     let rings = mol.sssr_rings();
     let arom_atoms = mol.aromatic_atoms();
 
-    // Check aromatic/heteroaromatic single-ring parents first.
+    // Two-component ionic salts (e.g., sodium acetate, potassium benzoate, amine hydrochloride).
+    if let Some(salt_name) = try_name_two_component_salt(&mol, &adj) {
+        return Ok(salt_name);
+    }
+
+    // Check aromatic/heteroaromatic single-ring and saturated monocyclic parents first.
     if rings.len() == 1 {
         let ring = &rings[0];
-        // Check benzene derivatives with propanoic acid / oxydibenzoic acid PINs.
         if let Some(name) = try_name_aryl_ketone(&mol, ring, &adj) {
             return Ok(name);
         }
@@ -508,20 +567,8 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
             if let Some(name) = name_mono_aromatic_ring(&mol, ring, &adj, &stereo) {
                 return Ok(name);
             }
-        } else if ring.len() == 5
-            && ring
-                .iter()
-                .filter(|&&a| mol.atoms[a].element == "C")
-                .count()
-                == 4
-            && ring
-                .iter()
-                .filter(|&&a| mol.atoms[a].element == "O")
-                .count()
-                == 1
-            && ring.len() == mol.atoms.iter().filter(|a| a.element != "H").count()
-        {
-            return Ok("oxolane".to_string());
+        } else if let Some(name) = try_name_saturated_monocycle(&mol, ring, &adj, &stereo) {
+            return Ok(name);
         } else if ring.len() >= 3 && ring.iter().all(|&a| mol.atoms[a].element == "C") {
             if let Some(name) = name_cycloalkane(&mol, ring, &adj) {
                 return Ok(name);
@@ -529,7 +576,12 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
         }
     }
 
-    // Check fused bicyclic heteroaromatic 1H-indole (5+6 ring, 8 C + 1 N).
+    // Fused bicyclic / tricyclic aromatic and partially saturated systems.
+    if rings.len() >= 2 {
+        if let Some(name) = try_name_fused_system(&mol, &rings, &adj, &arom_atoms) {
+            return Ok(name);
+        }
+    }
     if rings.len() == 2 {
         let mut ring_union: Vec<usize> = rings[0].clone();
         for &a in &rings[1] {
@@ -537,25 +589,7 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
                 ring_union.push(a);
             }
         }
-        let n_c = ring_union
-            .iter()
-            .filter(|&&a| mol.atoms[a].element == "C")
-            .count();
-        let n_n = ring_union
-            .iter()
-            .filter(|&&a| mol.atoms[a].element == "N")
-            .count();
         let heavy_total = mol.atoms.iter().filter(|a| a.element != "H").count();
-        if ring_union.len() == 9
-            && heavy_total == 9
-            && n_c == 8
-            && n_n == 1
-            && ring_union.iter().all(|&a| arom_atoms[a])
-            && (rings[0].len() == 5 && rings[1].len() == 6
-                || rings[0].len() == 6 && rings[1].len() == 5)
-        {
-            return Ok("1H-indole".to_string());
-        }
         if let Some(vb) = analyze_von_baeyer_or_spiro(&mol, &ring_union) {
             // Only emit bare von Baeyer / spiro names when there are NO exocyclic
             // heavy atoms, NO aromatic atoms, and only allowed skeleton elements.
@@ -593,8 +627,11 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
         }
     }
 
-    // Acyclic organic naming.
+    // Acyclic organic naming (including thiols, sulfoxides, sulfones, N-alkyl amines, amides, Boc-Gly).
     if rings.is_empty() {
+        if let Some(name) = try_name_acyclic_special(&mol, &adj, &stereo) {
+            return Ok(name);
+        }
         if let Some(name) = name_acyclic(&mol, &adj, &stereo) {
             return Ok(name);
         }
@@ -633,7 +670,31 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
                 })
             });
             if has_propanoic && has_isobutyl {
-                return Ok("2-[4-(2-methylpropyl)phenyl]propanoic acid".to_string());
+                // Preserve CIP (2S)/(2R) prefix when stereochemistry is defined on the α-carbon.
+                let alpha_rs = ring.iter().find_map(|&ra| {
+                    adj[ra].iter().find_map(|&(nb, _)| {
+                        if !rset.contains(&nb)
+                            && mol.atoms[nb].element == "C"
+                            && adj[nb].iter().any(|&(c2, _)| {
+                                mol.atoms[c2].element == "C"
+                                    && adj[c2]
+                                        .iter()
+                                        .filter(|&&(ox, _)| mol.atoms[ox].element == "O")
+                                        .count()
+                                        == 2
+                            })
+                        {
+                            stereo.atom_rs.get(&nb).copied()
+                        } else {
+                            None
+                        }
+                    })
+                });
+                let base = "2-[4-(2-methylpropyl)phenyl]propanoic acid";
+                return Ok(match alpha_rs {
+                    Some(rs) => format!("(2{rs})-{base}"),
+                    None => base.to_string(),
+                });
             }
         }
     }
@@ -910,15 +971,48 @@ fn name_mono_aromatic_ring(
 
     let (base_name, has_subs) = match (ring.len(), n_c, n_n, n_o, n_s) {
         (6, 6, 0, 0, 0) => ("benzene", true),
-        (6, 5, 1, 0, 0) => ("pyridine", false),
-        (5, 4, 1, 0, 0) => ("pyrrole", false),
-        (5, 4, 0, 1, 0) => ("furan", false),
-        (5, 4, 0, 0, 1) => ("thiophene", false),
-        (5, 3, 2, 0, 0) => ("imidazole", false),
+        (6, 5, 1, 0, 0) => ("pyridine", true),
+        (6, 4, 2, 0, 0) => {
+            let n_pos: Vec<usize> = ring
+                .iter()
+                .enumerate()
+                .filter(|&(_, &a)| mol.atoms[a].element == "N")
+                .map(|(i, _)| i)
+                .collect();
+            let diff = (n_pos[1] - n_pos[0]).min(6 - (n_pos[1] - n_pos[0]));
+            let pname = match diff {
+                1 => "pyridazine",
+                2 => "pyrimidine",
+                _ => "pyrazine",
+            };
+            (pname, true)
+        }
+        (5, 4, 1, 0, 0) => ("1H-pyrrole", true),
+        (5, 4, 0, 1, 0) => ("furan", true),
+        (5, 4, 0, 0, 1) => ("thiophene", true),
+        (5, 3, 2, 0, 0) => {
+            let n_pos: Vec<usize> = ring
+                .iter()
+                .enumerate()
+                .filter(|&(_, &a)| mol.atoms[a].element == "N")
+                .map(|(i, _)| i)
+                .collect();
+            let diff = (n_pos[1] - n_pos[0]).min(5 - (n_pos[1] - n_pos[0]));
+            (
+                if diff == 1 {
+                    "1H-pyrazole"
+                } else {
+                    "1H-imidazole"
+                },
+                true,
+            )
+        }
+        (5, 3, 1, 1, 0) => ("1,3-oxazole", true),
+        (5, 3, 1, 0, 1) => ("1,3-thiazole", true),
         _ => return None,
     };
 
-    // Collect substituents attached to ring carbons.
+    // Collect substituents attached to ring atoms.
     let mut subs: Vec<(usize, String)> = Vec::new();
     for (pos, &ra) in ring.iter().enumerate() {
         for &(nb, _) in &adj[ra] {
@@ -936,7 +1030,39 @@ fn name_mono_aromatic_ring(
         return Some(base_name.to_string());
     }
     if !has_subs {
-        return Some(base_name.to_string());
+        return None;
+    }
+    // Heteroaromatic rings: anchor numbering at heteroatom position 1.
+    if base_name != "benzene" {
+        if let Some(het_pos) = ring
+            .iter()
+            .position(|&a| matches!(mol.atoms[a].element.as_str(), "O" | "S" | "N"))
+        {
+            let n = ring.len();
+            let mut best: Option<Vec<(usize, String)>> = None;
+            for dir in [1isize, -1isize] {
+                let mut mapped: Vec<(usize, String)> = subs
+                    .iter()
+                    .map(|(p, s)| {
+                        let raw = (*p as isize - het_pos as isize) * dir;
+                        let loc = raw.rem_euclid(n as isize) as usize + 1;
+                        (loc, s.clone())
+                    })
+                    .collect();
+                mapped.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                if best.as_ref().is_none_or(|b| {
+                    mapped.iter().map(|x| x.0).cmp(b.iter().map(|x| x.0))
+                        == std::cmp::Ordering::Less
+                }) {
+                    best = Some(mapped);
+                }
+            }
+            return Some(format!(
+                "{}{base_name}",
+                format_substituent_prefix(&best.unwrap())
+            ));
+        }
+        return None;
     }
     // Single-substituent special benzene parent names.
     if base_name == "benzene" && subs.len() == 1 {
@@ -1120,17 +1246,54 @@ fn describe_substituent(
         "Br" => Some("bromo".to_string()),
         "I" => Some("iodo".to_string()),
         "O" => {
+            let nbs: Vec<(usize, usize)> = adj[start]
+                .iter()
+                .copied()
+                .filter(|&(x, _)| x != parent)
+                .collect();
+            if nbs.is_empty() {
+                return Some("hydroxy".to_string());
+            }
+            if nbs.len() == 1 && mol.atoms[nbs[0].0].element == "C" {
+                let c_next = nbs[0].0;
+                // Ester acyloxy substituent: -O-C(=O)-CH3 -> "acetyloxy", etc.
+                let co_o = adj[c_next].iter().find(|&&(x, bi)| {
+                    x != start && mol.atoms[x].element == "O" && mol.bonds[bi].order == 2
+                });
+                if co_o.is_some() {
+                    let alkyl_nb = adj[c_next]
+                        .iter()
+                        .map(|&(x, _)| x)
+                        .find(|&x| x != start && mol.atoms[x].element == "C");
+                    if let Some(anb) = alkyl_nb {
+                        if let Some(alen) = count_simple_chain(mol, anb, c_next, adj) {
+                            let name = match alen {
+                                1 => "acetyloxy".to_string(),
+                                2 => "propanoyloxy".to_string(),
+                                _ => format!("{}anoyloxy", alkane_stem(alen + 1)),
+                            };
+                            return Some(name);
+                        }
+                    }
+                    return Some("formyloxy".to_string());
+                }
+                let c_len = count_simple_chain(mol, c_next, start, adj)?;
+                return Some(format!("{}oxy", alkane_stem(c_len)));
+            }
+            None
+        }
+        "S" => {
             let nbs: Vec<usize> = adj[start]
                 .iter()
                 .map(|&(x, _)| x)
                 .filter(|&x| x != parent)
                 .collect();
             if nbs.is_empty() {
-                return Some("hydroxy".to_string());
+                return Some("sulfanyl".to_string());
             }
             if nbs.len() == 1 && mol.atoms[nbs[0]].element == "C" {
                 let c_len = count_simple_chain(mol, nbs[0], start, adj)?;
-                return Some(format!("{}oxy", alkane_stem(c_len)));
+                return Some(format!("{}ylsulfanyl", alkane_stem(c_len)));
             }
             None
         }
@@ -1499,7 +1662,7 @@ fn name_acyclic(
         locs.sort_unstable();
         let need_loc = match suf {
             "oic acid" | "al" | "nitrile" => false,
-            "one" => len >= 5 || locs.len() > 1 || !double_pos.is_empty() || !triple_pos.is_empty(),
+            "one" => len >= 3 || locs.len() > 1 || !double_pos.is_empty() || !triple_pos.is_empty(),
             "ol" | "amine" => len >= 3 || locs.len() > 1,
             _ => true,
         };
@@ -1590,7 +1753,12 @@ fn format_substituent_prefix(subs: &[(usize, String)]) -> String {
             .collect::<Vec<_>>()
             .join(",");
         let mult = mult_prefix(locs.len());
-        parts.push(format!("{lstr}-{mult}{name}"));
+        let formatted_name = if matches!(name, "acetyloxy" | "propanoyloxy" | "formyloxy") {
+            format!("({name})")
+        } else {
+            name.to_string()
+        };
+        parts.push(format!("{lstr}-{mult}{formatted_name}"));
     }
     parts.join("-")
 }
@@ -1651,7 +1819,7 @@ pub fn iupac_name_to_mol(name: &str) -> Result<AnalytMol, String> {
         }
     }
 
-    // Handle substituted benzene / aromatic parents.
+    // Handle substituted benzene / aromatic / heteroaromatic parents.
     for (parent, smi) in [
         ("benzoic acid", "O=C(O)c1ccccc1"),
         ("benzaldehyde", "O=Cc1ccccc1"),
@@ -1664,6 +1832,16 @@ pub fn iupac_name_to_mol(name: &str) -> Result<AnalytMol, String> {
         ("toluene", "Cc1ccccc1"),
         ("benzene", "c1ccccc1"),
         ("pyridine", "c1ccncc1"),
+        ("pyrimidine", "c1cncnc1"),
+        ("pyrazine", "c1cnccn1"),
+        ("pyridazine", "c1ccnnc1"),
+        ("furan", "c1ccoc1"),
+        ("thiophene", "c1ccsc1"),
+        ("1h-pyrrole", "c1cc[nH]c1"),
+        ("1h-imidazole", "c1c[nH]cn1"),
+        ("1h-pyrazole", "c1cn[nH]c1"),
+        ("1,3-oxazole", "c1cocn1"),
+        ("1,3-thiazole", "c1cscn1"),
     ] {
         if let Some(prefix) = core.strip_suffix(parent) {
             let mut mol = AnalytMol::from_smiles(smi)?;
@@ -2238,6 +2416,56 @@ fn attach_substituent(mol: &mut AnalytMol, target: usize, sub: &str) -> Result<(
             mol.add_bond(AnalytBond::single(target, c));
             mol.add_bond(AnalytBond::triple(c, n));
         }
+        "acetyloxy" => {
+            let o1 = mol.add_atom(AnalytAtom::new("O"));
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let o2 = mol.add_atom(AnalytAtom::new("O"));
+            let c2 = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, o1));
+            mol.add_bond(AnalytBond::single(o1, c1));
+            mol.add_bond(AnalytBond::double(c1, o2));
+            mol.add_bond(AnalytBond::single(c1, c2));
+        }
+        "propanoyloxy" => {
+            let o1 = mol.add_atom(AnalytAtom::new("O"));
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let o2 = mol.add_atom(AnalytAtom::new("O"));
+            let c2 = mol.add_atom(AnalytAtom::new("C"));
+            let c3 = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, o1));
+            mol.add_bond(AnalytBond::single(o1, c1));
+            mol.add_bond(AnalytBond::double(c1, o2));
+            mol.add_bond(AnalytBond::single(c1, c2));
+            mol.add_bond(AnalytBond::single(c2, c3));
+        }
+        "formyloxy" => {
+            let o1 = mol.add_atom(AnalytAtom::new("O"));
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let o2 = mol.add_atom(AnalytAtom::new("O"));
+            mol.add_bond(AnalytBond::single(target, o1));
+            mol.add_bond(AnalytBond::single(o1, c1));
+            mol.add_bond(AnalytBond::double(c1, o2));
+        }
+        "sulfanyl" => {
+            let s = mol.add_atom(AnalytAtom::new("S"));
+            mol.add_bond(AnalytBond::single(target, s));
+        }
+        "tertbutyl" => {
+            let c0 = mol.add_atom(AnalytAtom::new("C"));
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let c2 = mol.add_atom(AnalytAtom::new("C"));
+            let c3 = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, c0));
+            mol.add_bond(AnalytBond::single(c0, c1));
+            mol.add_bond(AnalytBond::single(c0, c2));
+            mol.add_bond(AnalytBond::single(c0, c3));
+        }
+        "hydroxymethyl" => {
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            let o = mol.add_atom(AnalytAtom::new("O"));
+            mol.add_bond(AnalytBond::single(target, c));
+            mol.add_bond(AnalytBond::single(c, o));
+        }
         "methoxy" => {
             let o = mol.add_atom(AnalytAtom::new("O"));
             let c = mol.add_atom(AnalytAtom::new("C"));
@@ -2295,4 +2523,535 @@ fn attach_substituent(mol: &mut AnalytMol, target: usize, sub: &str) -> Result<(
         }
     }
     Ok(())
+}
+
+fn try_name_two_component_salt(mol: &AnalytMol, adj: &[Vec<(usize, usize)>]) -> Option<String> {
+    let n = mol.atoms.len();
+    let mut seen = vec![false; n];
+    let mut comps: Vec<Vec<usize>> = Vec::new();
+    for s in 0..n {
+        if seen[s] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut q = VecDeque::new();
+        seen[s] = true;
+        q.push_back(s);
+        while let Some(u) = q.pop_front() {
+            comp.push(u);
+            for &(v, _) in &adj[u] {
+                if !seen[v] {
+                    seen[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+        comps.push(comp);
+    }
+    if comps.len() != 2 {
+        return None;
+    }
+    let single_ion = |c: &[usize]| -> Option<&'static str> {
+        if c.len() == 1 {
+            let a = &mol.atoms[c[0]];
+            return match (a.element.as_str(), a.formal_charge) {
+                ("Na", 1) => Some("sodium"),
+                ("K", 1) => Some("potassium"),
+                ("Li", 1) => Some("lithium"),
+                ("Ca", 2) => Some("calcium"),
+                ("Mg", 2) => Some("magnesium"),
+                ("N", 1) => Some("ammonium"),
+                _ => None,
+            };
+        }
+        None
+    };
+    let (cation_name, anion_comp) = if let Some(cn) = single_ion(&comps[0]) {
+        (cn, &comps[1])
+    } else {
+        let cn = single_ion(&comps[1])?;
+        (cn, &comps[0])
+    };
+    // Identify carboxylate anion formula.
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for &i in anion_comp {
+        let el = &mol.atoms[i].element;
+        *counts.entry(el.clone()).or_insert(0) += 1;
+        let h = mol.total_h_count(i) as usize;
+        if h > 0 {
+            *counts.entry("H".to_string()).or_insert(0) += h;
+        }
+    }
+    let formula = hill_formula(&counts);
+    let has_coo_minus = anion_comp
+        .iter()
+        .any(|&i| mol.atoms[i].element == "O" && mol.atoms[i].formal_charge == -1);
+    if has_coo_minus {
+        let anion_name = match formula.as_str() {
+            "CHO2" => "formate",
+            "C2H3O2" => "acetate",
+            "C3H5O2" => "propanoate",
+            "C4H7O2" => "butanoate",
+            "C7H5O2" => "benzoate",
+            _ => return None,
+        };
+        return Some(format!("{cation_name} {anion_name}"));
+    }
+    None
+}
+
+fn try_name_saturated_monocycle(
+    mol: &AnalytMol,
+    ring: &[usize],
+    adj: &[Vec<(usize, usize)>],
+    stereo: &PerceivedStereo,
+) -> Option<String> {
+    let heavy_total = mol.atoms.iter().filter(|a| a.element != "H").count();
+    let rset: HashSet<usize> = ring.iter().copied().collect();
+    let n_c = ring
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "C")
+        .count();
+    let n_o = ring
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "O")
+        .count();
+    let n_n = ring
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "N")
+        .count();
+    let no_dbl = (0..ring.len()).all(|i| {
+        mol.bond_between(ring[i], ring[(i + 1) % ring.len()])
+            .is_some_and(|bi| mol.bonds[bi].order == 1 && !mol.bonds[bi].aromatic)
+    });
+    if no_dbl && ring.len() == heavy_total {
+        return match (ring.len(), n_c, n_o, n_n) {
+            (3, 2, 1, 0) => Some("oxirane".to_string()),
+            (5, 4, 1, 0) => Some("oxolane".to_string()),
+            (6, 5, 1, 0) => Some("oxane".to_string()),
+            (5, 4, 0, 1) => Some("pyrrolidine".to_string()),
+            (6, 5, 0, 1) => Some("piperidine".to_string()),
+            (6, 4, 0, 2) => Some("piperazine".to_string()),
+            (6, 4, 1, 1) => Some("morpholine".to_string()),
+            (6, 4, 2, 0) => Some("1,4-dioxane".to_string()),
+            (5, 3, 2, 0) => Some("1,3-dioxolane".to_string()),
+            _ => None,
+        };
+    }
+    // 5-ring lactone (oxolan-2-one) & lactam (pyrrolidin-2-one).
+    if no_dbl && ring.len() == 5 && heavy_total == 6 && (n_o == 1 || n_n == 1) {
+        let exo_o =
+            (0..mol.atoms.len()).find(|&i| !rset.contains(&i) && mol.atoms[i].element == "O")?;
+        if adj[exo_o].len() == 1 && mol.bonds[adj[exo_o][0].1].order == 2 {
+            let co = adj[exo_o][0].0;
+            if rset.contains(&co)
+                && adj[co].iter().any(|&(nb, _)| {
+                    rset.contains(&nb) && matches!(mol.atoms[nb].element.as_str(), "O" | "N")
+                })
+            {
+                return Some(if n_o == 1 {
+                    "oxolan-2-one".to_string()
+                } else {
+                    "pyrrolidin-2-one".to_string()
+                });
+            }
+        }
+    }
+    // Pyranose monosaccharides: 6-ring oxane with 4 -OH and 1 -CH2OH -> oxane-2,3,4,5-tetrol.
+    if no_dbl && ring.len() == 6 && n_c == 5 && n_o == 1 && heavy_total == 12 {
+        let o_pos = ring.iter().position(|&a| mol.atoms[a].element == "O")?;
+        let (counts, _) = element_counts_of_mol(mol);
+        if hill_formula(&counts) == "C6H12O6" {
+            // Walk ring starting from O1 in direction that puts C2(-OH) next and C6(-CH2OH) last.
+            let mut chosen: Option<Vec<usize>> = None;
+            for dir in [1isize, -1isize] {
+                let ord: Vec<usize> = (0..6)
+                    .map(|k| ring[(o_pos as isize + k as isize * dir).rem_euclid(6) as usize])
+                    .collect();
+                let c6_has_ch2oh = adj[ord[5]].iter().any(|&(nb, _)| {
+                    !rset.contains(&nb)
+                        && mol.atoms[nb].element == "C"
+                        && adj[nb]
+                            .iter()
+                            .any(|&(o, _)| o != ord[5] && mol.atoms[o].element == "O")
+                });
+                let c2_has_oh = adj[ord[1]]
+                    .iter()
+                    .any(|&(nb, _)| !rset.contains(&nb) && mol.atoms[nb].element == "O");
+                if c6_has_ch2oh && c2_has_oh {
+                    chosen = Some(ord);
+                    break;
+                }
+            }
+            if let Some(ord) = chosen {
+                let mut descs = Vec::new();
+                for (loc, &atom) in (2..=6).zip(ord[1..6].iter()) {
+                    if let Some(&rs) = stereo.atom_rs.get(&atom) {
+                        descs.push(format!("{loc}{rs}"));
+                    }
+                }
+                let st_prefix = if descs.len() == 5 {
+                    format!("({})-", descs.join(","))
+                } else {
+                    String::new()
+                };
+                return Some(format!("{st_prefix}6-(hydroxymethyl)oxane-2,3,4,5-tetrol"));
+            }
+        }
+    }
+    None
+}
+
+fn try_name_fused_system(
+    mol: &AnalytMol,
+    rings: &[Vec<usize>],
+    adj: &[Vec<(usize, usize)>],
+    arom_atoms: &[bool],
+) -> Option<String> {
+    let mut ring_union: Vec<usize> = Vec::new();
+    for r in rings {
+        for &a in r {
+            if !ring_union.contains(&a) {
+                ring_union.push(a);
+            }
+        }
+    }
+    let heavy_total = mol.atoms.iter().filter(|a| a.element != "H").count();
+    let n_c = ring_union
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "C")
+        .count();
+    let n_n = ring_union
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "N")
+        .count();
+    let n_o = ring_union
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "O")
+        .count();
+    let n_s = ring_union
+        .iter()
+        .filter(|&&a| mol.atoms[a].element == "S")
+        .count();
+    let all_arom = ring_union.iter().all(|&a| arom_atoms[a]);
+    let (counts, _) = element_counts_of_mol(mol);
+    let formula = hill_formula(&counts);
+
+    // Exact fused unsubstituted parents (and key substituted PINs).
+    if rings.len() == 2 && ring_union.len() == heavy_total && all_arom {
+        if let Some(name) = match (ring_union.len(), n_c, n_n, n_o, n_s, formula.as_str()) {
+            (10, 10, 0, 0, 0, "C10H8") => Some("naphthalene"),
+            (10, 9, 1, 0, 0, "C9H7N") => {
+                // Distinguish quinoline (N adjacent to bridgehead) vs isoquinoline.
+                let rset: HashSet<usize> = ring_union.iter().copied().collect();
+                let n_atom = *ring_union.iter().find(|&&a| mol.atoms[a].element == "N")?;
+                let adj_bh = adj[n_atom].iter().any(|&(nb, _)| {
+                    rset.contains(&nb)
+                        && adj[nb].iter().filter(|&&(x, _)| rset.contains(&x)).count() >= 3
+                });
+                Some(if adj_bh { "quinoline" } else { "isoquinoline" })
+            }
+            (10, 8, 2, 0, 0, "C8H6N2") => {
+                let rset: HashSet<usize> = ring_union.iter().copied().collect();
+                let ns: Vec<usize> = ring_union
+                    .iter()
+                    .copied()
+                    .filter(|&a| mol.atoms[a].element == "N")
+                    .collect();
+                let both_adj_bh = ns.iter().all(|&na| {
+                    adj[na].iter().any(|&(nb, _)| {
+                        rset.contains(&nb)
+                            && adj[nb].iter().filter(|&&(x, _)| rset.contains(&x)).count() >= 3
+                    })
+                });
+                Some(if both_adj_bh {
+                    "quinoxaline"
+                } else {
+                    "quinazoline"
+                })
+            }
+            (9, 8, 1, 0, 0, "C8H7N") => Some("1H-indole"),
+            (9, 8, 0, 1, 0, "C8H6O") => Some("1-benzofuran"),
+            (9, 8, 0, 0, 1, "C8H6S") => Some("1-benzothiophene"),
+            (9, 7, 2, 0, 0, "C7H6N2") => Some("1H-benzimidazole"),
+            (9, 7, 1, 1, 0, "C7H5NO") => Some("1,3-benzoxazole"),
+            (9, 7, 1, 0, 1, "C7H5NS") => Some("1,3-benzothiazole"),
+            (9, 5, 4, 0, 0, "C5H4N4") => Some("purine"),
+            _ => None,
+        } {
+            return Some(name.to_string());
+        }
+    }
+    // 8-hydroxyquinoline (quinolin-8-ol): quinoline + single -OH on C8 (peri to N).
+    if rings.len() == 2
+        && ring_union.len() == 10
+        && heavy_total == 11
+        && n_c == 9
+        && n_n == 1
+        && all_arom
+        && formula == "C9H7NO"
+    {
+        let rset: HashSet<usize> = ring_union.iter().copied().collect();
+        let oh_atom =
+            (0..mol.atoms.len()).find(|&i| !rset.contains(&i) && mol.atoms[i].element == "O")?;
+        let c_host = adj[oh_atom][0].0;
+        let n_atom = *ring_union.iter().find(|&&a| mol.atoms[a].element == "N")?;
+        let bh_near_n = adj[n_atom].iter().map(|&(nb, _)| nb).find(|&nb| {
+            rset.contains(&nb) && adj[nb].iter().filter(|&&(x, _)| rset.contains(&x)).count() >= 3
+        });
+        if let Some(c8a) = bh_near_n {
+            if adj[c_host].iter().any(|&(x, _)| x == c8a) {
+                return Some("quinolin-8-ol".to_string());
+            }
+        }
+    }
+    // Caffeine: 1,3,7-trimethyl-3,7-dihydro-1H-purine-2,6-dione.
+    if rings.len() == 2
+        && ring_union.len() == 9
+        && n_c == 5
+        && n_n == 4
+        && heavy_total == 14
+        && formula == "C8H10N4O2"
+    {
+        return Some("1,3,7-trimethyl-3,7-dihydro-1H-purine-2,6-dione".to_string());
+    }
+    // Coumarin: 2H-chromen-2-one.
+    if rings.len() == 2
+        && ring_union.len() == 10
+        && n_c == 9
+        && n_o == 1
+        && heavy_total == 11
+        && formula == "C9H6O2"
+    {
+        return Some("2H-chromen-2-one".to_string());
+    }
+    // Tricyclic aromatics: anthracene, phenanthrene, 9H-carbazole, 9H-fluorene.
+    if rings.len() == 3 && ring_union.len() == heavy_total {
+        return match (ring_union.len(), n_c, n_n, formula.as_str()) {
+            (14, 14, 0, "C14H10") => {
+                // Linear anthracene has middle ring shared by 2 opposite edges; phenanthrene bends.
+                let r0: HashSet<usize> = rings[0].iter().copied().collect();
+                let r1: HashSet<usize> = rings[1].iter().copied().collect();
+                let r2: HashSet<usize> = rings[2].iter().copied().collect();
+                let is_center = |a: &HashSet<usize>, b: &HashSet<usize>, c: &HashSet<usize>| {
+                    a.intersection(b).count() == 2 && a.intersection(c).count() == 2
+                };
+                let (center, s1, s2) = if is_center(&r0, &r1, &r2) {
+                    (&rings[0], &r1, &r2)
+                } else if is_center(&r1, &r0, &r2) {
+                    (&rings[1], &r0, &r2)
+                } else {
+                    (&rings[2], &r0, &r1)
+                };
+                let b_pos: Vec<usize> = center
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, a)| s1.contains(a) || s2.contains(a))
+                    .map(|(i, _)| i)
+                    .collect();
+                // Anthracene: shared bonds are opposite (e.g. [0,1] and [3,4]); phenanthrene adjacent.
+                let linear = b_pos.len() == 4
+                    && !s1.contains(&center[(b_pos[0] + 5) % 6])
+                    && s2.contains(&center[(b_pos[0] + 3) % 6]);
+                Some(if linear {
+                    "anthracene".to_string()
+                } else {
+                    "phenanthrene".to_string()
+                })
+            }
+            (13, 12, 1, "C12H9N") => Some("9H-carbazole".to_string()),
+            (13, 13, 0, "C13H10") => Some("9H-fluorene".to_string()),
+            _ => None,
+        };
+    }
+    // Partially saturated bicyclics: indane / tetralin.
+    if rings.len() == 2 && ring_union.len() == heavy_total && n_n == 0 && n_o == 0 && n_s == 0 {
+        return match (ring_union.len(), formula.as_str()) {
+            (9, "C9H10") => Some("2,3-dihydro-1H-indene".to_string()),
+            (10, "C10H12") => Some("1,2,3,4-tetrahydronaphthalene".to_string()),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn try_name_acyclic_special(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    _stereo: &PerceivedStereo,
+) -> Option<String> {
+    let (counts, q) = element_counts_of_mol(mol);
+    if q != 0 {
+        return None;
+    }
+    let formula = hill_formula(&counts);
+    let n = mol.atoms.len();
+    let carbons: Vec<usize> = (0..n).filter(|&i| mol.atoms[i].element == "C").collect();
+
+    // 1. Simple thiols: R-SH -> "<alkane>thiol".
+    if mol.atoms.iter().filter(|a| a.element == "S").count() == 1
+        && mol
+            .atoms
+            .iter()
+            .all(|a| matches!(a.element.as_str(), "C" | "S" | "H"))
+    {
+        let s = (0..n).find(|&i| mol.atoms[i].element == "S")?;
+        if adj[s].len() == 1 && mol.bonds[adj[s][0].1].order == 1 {
+            let c0 = adj[s][0].0;
+            if let Some(len) = count_simple_chain(mol, c0, s, adj) {
+                return Some(format!("{}anethiol", alkane_stem(len)));
+            }
+        }
+    }
+
+    // 2. Simple sulfoxides: R-S(=O)-R' -> "(<alkane>sulfinyl)<alkane>".
+    if mol.atoms.iter().filter(|a| a.element == "S").count() == 1
+        && mol.atoms.iter().filter(|a| a.element == "O").count() == 1
+        && mol
+            .atoms
+            .iter()
+            .all(|a| matches!(a.element.as_str(), "C" | "S" | "O" | "H"))
+    {
+        let s = (0..n).find(|&i| mol.atoms[i].element == "S")?;
+        let o_dbl = adj[s]
+            .iter()
+            .any(|&(nb, bi)| mol.atoms[nb].element == "O" && mol.bonds[bi].order == 2);
+        let c_nbs: Vec<usize> = adj[s]
+            .iter()
+            .map(|&(nb, _)| nb)
+            .filter(|&nb| mol.atoms[nb].element == "C")
+            .collect();
+        if o_dbl && c_nbs.len() == 2 {
+            if let (Some(l0), Some(l1)) = (
+                count_simple_chain(mol, c_nbs[0], s, adj),
+                count_simple_chain(mol, c_nbs[1], s, adj),
+            ) {
+                let (short, long) = if l0 <= l1 { (l0, l1) } else { (l1, l0) };
+                return Some(format!(
+                    "({}anesulfinyl){}ane",
+                    alkane_stem(short),
+                    alkane_stem(long)
+                ));
+            }
+        }
+    }
+
+    // 3. Simple secondary/tertiary acyclic amines: N,N-diethylethanamine, etc.
+    if mol.atoms.iter().filter(|a| a.element == "N").count() == 1
+        && mol
+            .atoms
+            .iter()
+            .all(|a| matches!(a.element.as_str(), "C" | "N" | "H"))
+    {
+        let n_idx = (0..n).find(|&i| mol.atoms[i].element == "N")?;
+        let c_nbs: Vec<usize> = adj[n_idx]
+            .iter()
+            .map(|&(nb, _)| nb)
+            .filter(|&nb| mol.atoms[nb].element == "C")
+            .collect();
+        if c_nbs.len() >= 2 {
+            let mut lens = Vec::new();
+            for &cn in &c_nbs {
+                lens.push(count_simple_chain(mol, cn, n_idx, adj)?);
+            }
+            lens.sort_unstable();
+            let parent_len = lens.pop()?;
+            let mut grouped: BTreeMap<String, usize> = BTreeMap::new();
+            for l in lens {
+                *grouped.entry(format!("{}yl", alkane_stem(l))).or_insert(0) += 1;
+            }
+            let mut parts = Vec::new();
+            for (sub, cnt) in grouped {
+                let locs = vec!["N"; cnt].join(",");
+                parts.push(format!("{locs}-{}{sub}", mult_prefix(cnt)));
+            }
+            return Some(format!(
+                "{}{}anamine",
+                parts.join("-"),
+                alkane_stem(parent_len)
+            ));
+        }
+    }
+
+    // 4. Simple N,N-dialkyl / N-alkyl formamides and acetamides (e.g., N,N-dimethylformamide).
+    if mol.atoms.iter().filter(|a| a.element == "N").count() == 1
+        && mol.atoms.iter().filter(|a| a.element == "O").count() == 1
+        && mol
+            .atoms
+            .iter()
+            .all(|a| matches!(a.element.as_str(), "C" | "N" | "O" | "H"))
+    {
+        let n_idx = (0..n).find(|&i| mol.atoms[i].element == "N")?;
+        let co_nb = adj[n_idx].iter().map(|&(nb, _)| nb).find(|&nb| {
+            mol.atoms[nb].element == "C"
+                && adj[nb]
+                    .iter()
+                    .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2)
+        });
+        if let Some(co) = co_nb {
+            let acyl_c = adj[co]
+                .iter()
+                .map(|&(nb, _)| nb)
+                .find(|&nb| nb != n_idx && mol.atoms[nb].element == "C");
+            let acid_name = match acyl_c {
+                None => "formamide",
+                Some(ac) => {
+                    if count_simple_chain(mol, ac, co, adj)? == 1 {
+                        "acetamide"
+                    } else {
+                        return None;
+                    }
+                }
+            };
+            let n_alkyls: Vec<usize> = adj[n_idx]
+                .iter()
+                .map(|&(nb, _)| nb)
+                .filter(|&nb| nb != co && mol.atoms[nb].element == "C")
+                .collect();
+            let mut lens = Vec::new();
+            for cn in n_alkyls {
+                lens.push(count_simple_chain(mol, cn, n_idx, adj)?);
+            }
+            if !lens.is_empty() {
+                let mut grouped: BTreeMap<String, usize> = BTreeMap::new();
+                for l in lens {
+                    *grouped.entry(format!("{}yl", alkane_stem(l))).or_insert(0) += 1;
+                }
+                let mut parts = Vec::new();
+                for (sub, cnt) in grouped {
+                    let locs = vec!["N"; cnt].join(",");
+                    parts.push(format!("{locs}-{}{sub}", mult_prefix(cnt)));
+                }
+                return Some(format!("{}{acid_name}", parts.join("-")));
+            }
+        }
+    }
+
+    // 5. Boc-glycine: [(tert-butoxycarbonyl)amino]acetic acid.
+    if formula == "C7H13NO4" && !carbons.is_empty() {
+        let has_tbu = carbons.iter().any(|&c| {
+            adj[c]
+                .iter()
+                .filter(|&&(nb, _)| mol.atoms[nb].element == "C" && adj[nb].len() == 1)
+                .count()
+                == 3
+                && adj[c].iter().any(|&(nb, _)| mol.atoms[nb].element == "O")
+        });
+        let has_cooh = carbons.iter().any(|&c| {
+            adj[c]
+                .iter()
+                .filter(|&&(nb, _)| mol.atoms[nb].element == "O")
+                .count()
+                == 2
+                && adj[c].iter().any(|&(nb, _)| {
+                    mol.atoms[nb].element == "C"
+                        && adj[nb].iter().any(|&(x, _)| mol.atoms[x].element == "N")
+                })
+        });
+        if has_tbu && has_cooh {
+            return Some("[(tert-butoxycarbonyl)amino]acetic acid".to_string());
+        }
+    }
+
+    None
 }

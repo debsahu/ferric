@@ -1169,7 +1169,7 @@ pub fn compute_phys_chem_props(mol: &AnalytMol) -> Result<PhysChemProps, String>
     let rdbe = rdbe_from_counts(&counts, charge);
 
     let adj = mol.adjacency();
-    let (arom_atoms, _) = mol.perceive_aromaticity_flags();
+    let (arom_atoms, arom_bonds) = mol.perceive_aromaticity_flags();
     let rings = mol.sssr_rings();
     let mut ring_atoms = vec![false; mol.atoms.len()];
     let mut ring_bonds = vec![false; mol.bonds.len()];
@@ -1185,9 +1185,9 @@ pub fn compute_phys_chem_props(mol: &AnalytMol) -> Result<PhysChemProps, String>
     }
 
     let (clogp, molar_refractivity) = wildman_crippen_logp_mr(mol, &adj, &arom_atoms);
-    let tpsa = ertl_tpsa(mol, &adj, &arom_atoms, &rings);
+    let tpsa = ertl_tpsa(mol, &adj, &arom_atoms, &arom_bonds, &rings);
     let (hbd, hba) = hbond_counts(mol, &adj);
-    let rotatable_bonds = count_rotatable_bonds(mol, &adj, &ring_bonds);
+    let rotatable_bonds = count_rotatable_bonds(mol, &adj, &arom_bonds, &ring_bonds);
 
     let heavy_count = mol
         .atoms
@@ -1426,6 +1426,7 @@ fn ertl_tpsa(
     mol: &AnalytMol,
     adj: &[Vec<(usize, usize)>],
     arom: &[bool],
+    arom_bonds: &[bool],
     rings: &[Vec<usize>],
 ) -> f64 {
     let mut in_3_ring = vec![false; mol.atoms.len()];
@@ -1436,24 +1437,6 @@ fn ertl_tpsa(
             }
         }
     }
-    let is_nitro_n = |idx: usize| -> bool {
-        let a = &mol.atoms[idx];
-        a.element == "N"
-            && a.formal_charge == 1
-            && adj[idx]
-                .iter()
-                .filter(|&&(nb, _)| mol.atoms[nb].element == "O")
-                .count()
-                == 2
-            && adj[idx]
-                .iter()
-                .any(|&(nb, bi)| mol.atoms[nb].element == "O" && mol.bonds[bi].order == 2)
-    };
-    let is_nitro_o_minus = |idx: usize| -> bool {
-        mol.atoms[idx].element == "O"
-            && mol.atoms[idx].formal_charge == -1
-            && adj[idx].iter().any(|&(nb, _)| is_nitro_n(nb))
-    };
 
     let mut tpsa = 0.0;
     for (i, a) in mol.atoms.iter().enumerate() {
@@ -1465,25 +1448,28 @@ fn ertl_tpsa(
             .collect();
         let n_single = heavy_nbs
             .iter()
-            .filter(|&&(_, bi)| mol.bonds[bi].order == 1 && !mol.bonds[bi].aromatic)
+            .filter(|&&(_, bi)| mol.bonds[bi].order == 1 && !arom_bonds[bi])
             .count();
         let n_double = heavy_nbs
             .iter()
-            .filter(|&&(_, bi)| mol.bonds[bi].order == 2 && !mol.bonds[bi].aromatic)
+            .filter(|&&(_, bi)| mol.bonds[bi].order == 2 && !arom_bonds[bi])
             .count();
         let n_triple = heavy_nbs
             .iter()
             .filter(|&&(_, bi)| mol.bonds[bi].order == 3)
             .count();
-        let n_arom = heavy_nbs
-            .iter()
-            .filter(|&&(_, bi)| mol.bonds[bi].aromatic)
-            .count();
+        let n_arom = heavy_nbs.iter().filter(|&&(_, bi)| arom_bonds[bi]).count();
         let q = a.formal_charge;
 
         let contrib = match a.element.as_str() {
             "N" => {
-                if arom[i] && n_arom == 2 {
+                if arom[i] && n_arom == 3 {
+                    match (h, q) {
+                        (0, 0) => 4.41,
+                        (0, 1) => 4.10,
+                        _ => 4.41,
+                    }
+                } else if arom[i] && n_arom == 2 {
                     match (h, q, n_single, n_double) {
                         (0, 0, 0, 0) => 12.89,
                         (0, 0, 1, 0) => 4.93,
@@ -1494,9 +1480,6 @@ fn ertl_tpsa(
                         (0, -1, _, _) => 12.89,
                         _ => 4.93,
                     }
-                } else if is_nitro_n(i) {
-                    // Canonical nitro group N contribution (11.68 + 17.07 + 17.07 = 45.82).
-                    11.68
                 } else if q == 1 {
                     match (n_single, n_double, n_triple, h) {
                         (4, 0, 0, 0) => 0.0,
@@ -1548,8 +1531,6 @@ fn ertl_tpsa(
             "O" => {
                 if arom[i] && n_arom == 2 {
                     13.14
-                } else if is_nitro_o_minus(i) {
-                    17.07 // resonance-equivalent nitro oxygen per Ertl Table 1
                 } else if q == -1 {
                     23.06
                 } else {
@@ -1592,12 +1573,15 @@ fn hbond_counts(mol: &AnalytMol, _adj: &[Vec<(usize, usize)>]) -> (usize, usize)
 
 /// RDKit-compatible strict rotatable bond count (`CalcNumRotatableBonds`):
 /// counts single, non-ring, non-aromatic bonds between two non-terminal heavy atoms
-/// (`heavy_degree >= 2`), excluding bonds adjacent to triple bonds (`sp` atoms),
-/// amide/thioamide `C(=O/S)-N` bonds, and bonds to symmetrical terminal groups
-/// (`-CF3`, `-CCl3`, `-CBr3`, `-C(CH3)3`, `-NO2`).
+/// (`heavy_degree >= 2`), excluding:
+/// - bonds adjacent to triple bonds (`sp` atoms),
+/// - symmetrical terminal groups (`-CF3`, `-CCl3`, `-CBr3`, `-C(CH3)3`; `-NO2` IS counted),
+/// - partial-double-bond resonance bonds matching `[CD3](=[N,O,S])-!@[#7,O,S!D1]`
+///   or `[CD3](=[N+])-!@[#7!D1]` (degree-3 carbon only, NOT degree-2 formyl `H-C(=O)-`).
 fn count_rotatable_bonds(
     mol: &AnalytMol,
     adj: &[Vec<(usize, usize)>],
+    arom_bonds: &[bool],
     ring_bonds: &[bool],
 ) -> usize {
     let heavy_nbs = |idx: usize| -> Vec<(usize, usize)> {
@@ -1610,18 +1594,7 @@ fn count_rotatable_bonds(
     let is_sym_terminal = |center: usize, other: usize| -> bool {
         let nbs = heavy_nbs(center);
         let el = mol.atoms[center].element.as_str();
-        // Nitro -NO2
-        if el == "N"
-            && nbs.len() == 3
-            && nbs
-                .iter()
-                .filter(|&&(nb, _)| nb != other && mol.atoms[nb].element == "O")
-                .count()
-                == 2
-        {
-            return true;
-        }
-        // -CX3 (CF3, CCl3, CBr3, C(CH3)3)
+        // -CX3 (CF3, CCl3, CBr3, C(CH3)3); nitro -NO2 is intentionally counted per RDKit Strict.
         if el == "C" && nbs.len() == 4 {
             let others: Vec<usize> = nbs
                 .iter()
@@ -1643,9 +1616,37 @@ fn count_rotatable_bonds(
         }
         false
     };
+    let is_resonance_locked = |c: usize, het: usize| -> bool {
+        if mol.atoms[c].element != "C" {
+            return false;
+        }
+        let c_nbs = heavy_nbs(c);
+        if c_nbs.len() != 3 {
+            return false; // Must be CD3 (excludes formyl H-C(=O)-N in DMF)
+        }
+        let h_el = mol.atoms[het].element.as_str();
+        if !matches!(h_el, "N" | "O" | "S") {
+            return false;
+        }
+        if heavy_nbs(het).len() < 2 {
+            return false;
+        }
+        let has_dbl_nos = c_nbs.iter().any(|&(nb, bi)| {
+            nb != het
+                && mol.bonds[bi].order == 2
+                && matches!(mol.atoms[nb].element.as_str(), "N" | "O" | "S")
+        });
+        let has_dbl_n_plus = c_nbs.iter().any(|&(nb, bi)| {
+            nb != het
+                && mol.bonds[bi].order == 2
+                && mol.atoms[nb].element == "N"
+                && mol.atoms[nb].formal_charge > 0
+        });
+        has_dbl_nos || (has_dbl_n_plus && h_el == "N")
+    };
     let mut count = 0usize;
     for (bi, b) in mol.bonds.iter().enumerate() {
-        if b.order != 1 || b.aromatic || ring_bonds[bi] {
+        if b.order != 1 || arom_bonds[bi] || ring_bonds[bi] {
             continue;
         }
         let el_a = mol.atoms[b.a].element.as_str();
@@ -1664,25 +1665,17 @@ fn count_rotatable_bonds(
         {
             continue;
         }
-        // Exclude amide/thioamide C(=O/S)-N bonds.
-        if is_amide_bond(mol, adj, b.a, b.b) || is_amide_bond(mol, adj, b.b, b.a) {
+        // Exclude RDKit Strict resonance-locked bonds [CD3](=[N,O,S])-!@[#7,O,S!D1].
+        if is_resonance_locked(b.a, b.b) || is_resonance_locked(b.b, b.a) {
             continue;
         }
-        // Exclude bonds to symmetrical terminal groups (-CF3, -CCl3, -CBr3, -C(CH3)3, -NO2).
+        // Exclude bonds to symmetrical terminal groups (-CF3, -CCl3, -CBr3, -C(CH3)3).
         if is_sym_terminal(b.a, b.b) || is_sym_terminal(b.b, b.a) {
             continue;
         }
         count += 1;
     }
     count
-}
-
-fn is_amide_bond(mol: &AnalytMol, adj: &[Vec<(usize, usize)>], c: usize, n: usize) -> bool {
-    mol.atoms[c].element == "C"
-        && mol.atoms[n].element == "N"
-        && adj[c].iter().any(|&(nb, bi)| {
-            mol.bonds[bi].order == 2 && matches!(mol.atoms[nb].element.as_str(), "O" | "S")
-        })
 }
 
 /// Joback & Reid (1987) group-contribution thermodynamic estimates.
