@@ -3876,6 +3876,37 @@ fn r7b_item1_pentalene_10_perm_invariance() {
             }
         }
     }
+    // Also verify 8-ring cyclooctatetraene-diindole Kekulé vs E/Z invariance (<1e-9 delta).
+    let cot_a = AnalytMol::from_smiles("C1=C/c2ccccc2/C=C\\c2ccccc2\\1").unwrap();
+    let cot_b = AnalytMol::from_smiles("C1=Cc2ccccc2C=Cc2ccccc21").unwrap();
+    for mode in modes {
+        let opts = NmrPredictOptions {
+            mode,
+            custom_hose: None,
+            custom_gnn: None,
+        };
+        let mut sa: Vec<f64> =
+            predict_nmr_with_options_and_scaffolds(&cot_a, NmrNucleus::C13, None, &opts, None)
+                .signals
+                .into_iter()
+                .map(|s| s.shift_ppm)
+                .collect();
+        let mut sb: Vec<f64> =
+            predict_nmr_with_options_and_scaffolds(&cot_b, NmrNucleus::C13, None, &opts, None)
+                .signals
+                .into_iter()
+                .map(|s| s.shift_ppm)
+                .collect();
+        sa.sort_by(f64::total_cmp);
+        sb.sort_by(f64::total_cmp);
+        assert_eq!(sa.len(), sb.len(), "8-ring COT len mode={mode:?}");
+        for (a, b) in sa.iter().zip(sb.iter()) {
+            assert!(
+                (a - b).abs() < 1e-9,
+                "8-ring COT E/Z invariance mismatch mode={mode:?}: {sa:?} vs {sb:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -4003,6 +4034,8 @@ fn r7b_item2_14_pretsch_textbook_check() {
         ("1,1-difluoroethane", "CC(F)F", &[116.5, 20.5], 4.5),
         ("1,3-dioxolane", "C1COCO1", &[95.2, 64.8], 4.5),
         ("1-butyne", "CCC#C", &[85.0, 67.3, 13.5, 12.1], 3.5),
+        ("neopentane", "CC(C)(C)C", &[31.7, 27.9], 4.5),
+        ("THF", "C1CCOC1", &[67.9, 25.6], 2.5),
     ];
     let mut fails = Vec::new();
     for &(name, smi, exp, tol) in cases {

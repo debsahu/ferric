@@ -818,7 +818,7 @@ fn compute_symmetry_classes(
             && !aromatic[b.b]
             && !kekule_variable_bonds.get(bi).copied().unwrap_or(false)
             && b.order == 2
-            && !is_in_ring_upto(edges, b.a, b.b, 7)
+            && !is_in_ring_upto(edges, b.a, b.b, 8)
         {
             ez_tags[bi] = resolve_bond_ez_tag(b.a, b.b, bi, bonds, edges, from_mol, orig_ez_map);
         }
@@ -2410,8 +2410,43 @@ fn predict_ridge_additivity(
                 if feats[240] > 0.5 && a.h_count == 3 {
                     raw -= 5.8; // oxime CH3-C(=NOH) (Pretsch Table C-30)
                 }
+                // Unsubstituted 5-ring cyclic ether (THF) alpha-CH2 (~67.9 ppm).
+                if feats[6] > 0.5
+                    && feats[15] > 0.5
+                    && feats[16] == 0.0
+                    && feats[17] == 0.0
+                    && feats[18] == 0.0
+                    && feats[19] == 0.0
+                    && feats[20] == 0.0
+                    && a.h_count == 2
+                    && nbs.len() == 2
+                    && nbs
+                        .iter()
+                        .filter(|e| env.atoms[e.to].element == "O")
+                        .count()
+                        == 1
+                    && nbs.iter().any(|e| {
+                        env.atoms[e.to].element == "C"
+                            && env.atoms[e.to].h_count == 2
+                            && env.edges[e.to]
+                                .iter()
+                                .all(|e2| e2.to == idx || env.atoms[e2.to].element == "C")
+                    })
+                {
+                    raw -= 3.0; // 5-ring THF C2/C5 (Pretsch Table C-12)
+                }
                 if feats[249] > 0.5 && feats[10] == 0.0 && nbs.len() == 4 {
-                    raw -= 8.0; // acyclic quaternary alkane C steric crowding
+                    let beta_c = nbs
+                        .iter()
+                        .filter(|e| {
+                            env.edges[e.to]
+                                .iter()
+                                .any(|e2| e2.to != idx && env.atoms[e2.to].element == "C")
+                        })
+                        .count();
+                    if beta_c >= 2 {
+                        raw -= 8.0; // acyclic quaternary alkane C steric crowding (e.g. C(Me)2Et2, not neopentane)
+                    }
                 } else if a.h_count == 2
                     && feats[10] == 0.0
                     && nbs.len() == 2
@@ -7526,29 +7561,38 @@ pub fn extract_additivity_features(
                     let p = pe.to;
                     let is_antiarom_star = pe.mark == "*";
                     let fb = &env.bonds[pe.bond_idx];
-                    let ez_state: i8 = match fb.stereo {
-                        BondStereoTag::Trans => 1, // E
-                        BondStereoTag::Cis => -1,  // Z
-                        _ => {
-                            let dir_sign = |center: usize, other: usize| -> Option<i8> {
-                                for e in &env.edges[center] {
-                                    if e.to == other {
-                                        continue;
+                    let ez_state: i8 = if is_antiarom_star || is_in_ring_upto(&env.edges, idx, p, 8)
+                    {
+                        0
+                    } else {
+                        match fb.stereo {
+                            BondStereoTag::Trans => 1, // E
+                            BondStereoTag::Cis => -1,  // Z
+                            _ => {
+                                let dir_sign = |center: usize, other: usize| -> Option<i8> {
+                                    let mut seen_sign: Option<i8> = None;
+                                    for e in &env.edges[center] {
+                                        if e.to == other {
+                                            continue;
+                                        }
+                                        let eb = &env.bonds[e.bond_idx];
+                                        let raw = match eb.stereo {
+                                            BondStereoTag::Slash => 1i8,
+                                            BondStereoTag::Backslash => -1i8,
+                                            _ => continue,
+                                        };
+                                        let s = if eb.a == center { raw } else { -raw };
+                                        if seen_sign.is_none() {
+                                            seen_sign = Some(s);
+                                        }
                                     }
-                                    let eb = &env.bonds[e.bond_idx];
-                                    let raw = match eb.stereo {
-                                        BondStereoTag::Slash => 1i8,
-                                        BondStereoTag::Backslash => -1i8,
-                                        _ => continue,
-                                    };
-                                    return Some(if eb.a == center { raw } else { -raw });
+                                    seen_sign
+                                };
+                                match (dir_sign(idx, p), dir_sign(p, idx)) {
+                                    (Some(su), Some(sv)) if su == sv => -1, // Z
+                                    (Some(su), Some(sv)) if su != sv => 1,  // E
+                                    _ => 0,
                                 }
-                                None
-                            };
-                            match (dir_sign(idx, p), dir_sign(p, idx)) {
-                                (Some(su), Some(sv)) if su == sv => -1, // Z
-                                (Some(su), Some(sv)) if su != sv => 1,  // E
-                                _ => 0,
                             }
                         }
                     };
