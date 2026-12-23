@@ -31,6 +31,7 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 | **Phase 32** | `T32.1`–`T32.5` | `v0.20.3` full clean-room replacement of adapted 2D structure editor, cheminformatics & vector renderer (open specs only; full detachment from Octet-Draw) `[ ]` | `nmr-core`, `nmr-gui`, `docs/` | Zero remaining adapted code or `Octet-Draw` entry in `THIRD_PARTY.md`; `0` regressions on GNN/HOSE/QM/dossier/project suites; `wasm32` green |
 | **Phase 33** | `T33.1`–`T33.6` | `v0.20.4` reaction monitoring, automatic cross-acquisition reacting-mixture drift detector, `MCR-ALS`/`VTNA` kinetics, multi-modality evidence slots & GUI studio `[ ]` | `nmr-core`, `nmr-gui`, `nmr-cli`, `docs/` | `< 1%` rate-constant bias on synthetic 5-component reacting mixture; `0` false-positive drift flags on stationary controls; `100%` intermediate detection; `wasm32` green |
 | **Phase 34** | `T34.1`–`T34.6` | `v0.21.0` trained `LEGOLAS` ANI-AEV protein CS neural ensemble, `POTENCI`-grade coil baseline, WebGPU `BME`/MaxEnt IDP ensemble reweighting & unknown-protein Day-1 `.ferric` starting-point planner `[ ]` | `nmr-core`, `nmr-gpu`, `nmr-gui`, `nmr-cli`, `docs/` | Single-shot cold holdout beats `struct_shifts` across all 6 backbone nuclei + methyls with calibrated `+/- sigma`; `< 1e-4 ppm` CPU/WebGPU parity; `BME` improves held-out restraint CV; `wasm32` green |
+| **Phase 35** | `T35.1`–`T35.4` | `v0.22.0` 3D conformer-aware small-molecule shift prediction (pure-Rust 3D-feature GNN / optional `NMRNet`-style conformer plugin) & `hypothesize -> simulate -> score -> suggest-2D-experiment` MCP elucidation workflow `[ ]` | `nmr-core`, `nmr-gui`, `nmr-cli`, `scripts/`, `docs/` | Preregistered `NMRBank`/`NMRGym` inverse-elucidation evaluation (Top-1/Top-3, mean Morgan Tanimoto, stereoisomer discrimination); `0`-byte diff on `specs/03`; `wasm32` green |
 
 ---
 
@@ -854,4 +855,36 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 - **Clean-Room Literature Citations**: All peer-reviewed citations from `T34.1`–`T34.5`.
 - **User/CLI/GUI Contract**: Author clean-room Spec 28 covering corpus curation, homolog-firewall splits, `LEGOLAS-V1` training/quantization/calibration, `POTENCI`-grade hybrid blending, opt-in homology transfer, `BME` reweighting, and Day-1 starting-point planning; publish cold validation results with 95% CIs and add a user manual chapter.
 - **Quantitative Done Gate**: Spec 28, cold validation report, `build_docs_manual.py --check`, `check_docs_cli_flags.py --check`, native + `wasm32` `clippy`, and workspace test suites pass with `0`-byte diff on `docs/specs/03-assignment.md`. `[ ]`
+
+---
+
+## Phase 35: 3D Conformer-Aware Small-Molecule Shift Prediction & Agentic Inverse Structure Elucidation (`v0.22.0`, `specs/29`)
+
+### T35.1: 3D Conformer-Aware Small-Molecule Shift Prediction & Optional Plugin Architecture (`v0.22.0`, builds on `Phase 26` `T26.1`-`T26.3`) `[ ]`
+- **Task ID**: `T35.1`
+- **Owned Files/Modules**: `crates/nmr-core/src/chem_analyt/`, `scripts/`, `crates/nmr-core/tests/`
+- **Clean-Room Literature Citations**: Builds directly on `Phase 26` (`T26.1`-`T26.3` leakage-free 3D conformer teacher and optional pure-Rust 3D mode); Zhou et al. (*ICLR* 2023, `Uni-Mol` 3D molecular representation); public NMRShiftDB2 / open conformer-NMR literature with documented licenses and zero proprietary weights bundled by default.
+- **User/CLI/GUI Contract**: Add a pluggable conformer-ensemble 3D-feature shift predictor interface supporting both a compact pure-Rust 3D-feature GNN and an optional user-supplied `NMRNet`-style conformer plugin backend, with Boltzmann conformer weighting, stereochemistry-sensitive shielding/coupling sensitivity, and calibrated epistemic uncertainty (`+/- sigma`).
+- **Quantitative Done Gate**: Disambiguates benchmark diastereomer/stereoisomer pairs where 2D GNNs produce identical predictions, maintains `< 50 ms/mol` latency budget for the pure-Rust mode (or documents plugin latency explicitly), passes calibrated coverage checks, and preserves clean `wasm32-unknown-unknown` builds when optional external plugins are disabled. `[ ]`
+
+### T35.2: Closed-Loop `hypothesize -> simulate -> score -> suggest-2D-experiment` MCP Workflow (`v0.22.0`, depends on `T35.1`) `[ ]`
+- **Task ID**: `T35.2`
+- **Owned Files/Modules**: `crates/nmr-core/src/mcp.rs`, `crates/nmr-core/src/evidence_graph.rs`, `crates/nmr-cli/`, `crates/nmr-core/tests/`, `crates/nmr-cli/tests/`
+- **Clean-Room Literature Citations**: Open Model Context Protocol (MCP) JSON-RPC 2.0 specification; classical formula/DBE valence-filter and computer-assisted structure elucidation (CASE) scoring principles (Elyashberg et al., *Prog. Nucl. Magn. Reson. Spectrosc.* 2010).
+- **User/CLI/GUI Contract**: Expose sandboxed MCP tools and CLI subcommands for unknown small-molecule inverse elucidation: (1) molecular-formula, degree-of-unsaturation (DBE), and chemical-validity rule checks; (2) fast GNN + HOSE + optional 3D + QM 1D/2D forward simulation; (3) quantitative experimental-vs-predicted shift/multiplet/spin-system residual scoring; (4) ranked candidate tracking in `EvidenceGraph` with full signal-to-claim provenance; and (5) information-theoretic next-2D-experiment suggestion (`HSQC`, `HMBC`, `COSY`, `NOESY`/`ROESY`) whenever top candidates remain statistically degenerate.
+- **Quantitative Done Gate**: Core, CLI, and MCP tests verify fail-closed referential integrity in `EvidenceGraph`, deterministic candidate ranking and tie-breaking, read-only vs mutating MCP authorization, `python3 scripts/check_docs_cli_flags.py --check` exit `0`, and meaningful differentiation suggestions on ambiguous isomer pairs. `[ ]`
+
+### T35.3: Interactive Elucidation Workbench Panel & Audit Dossier (`v0.22.0`, depends on `T35.2`) `[ ]`
+- **Task ID**: `T35.3`
+- **Owned Files/Modules**: `crates/nmr-gui/`, `crates/nmr-core/src/report.rs`, `crates/nmr-gui/tests/`
+- **Clean-Room Literature Citations**: Original clean-room interactive scientific UI design built on `egui` / `eframe`, `nmr-core::evidence_graph`, and `.ferric` project containers (`docs/specs/25-projects-and-sharing.md`).
+- **User/CLI/GUI Contract**: Add a ranked candidate comparison panel in the workbench showing overlaid simulated vs experimental 1D/2D spectra, per-atom residual heatmaps on the 2D structure canvas, expandable `EvidenceGraph` signal-to-claim provenance trails, suggested next 2D experiments, `.ferric` save/restore persistence, and self-contained HTML/PDF elucidation dossier export.
+- **Quantitative Done Gate**: Headless `egui_kittest` UI tests cover candidate switching, overlay/residual updates, provenance drill-down, `.ferric` round-trip, and clean native + `wasm32` compilation. `[ ]`
+
+### T35.4: Spec 29, Preregistered Inverse-Elucidation Benchmark (`NMRBank` / `NMRGym`) & Manual Docs (`v0.22.0`, depends on `T35.1`-`T35.3`) `[ ]`
+- **Task ID**: `T35.4`
+- **Owned Files/Modules**: `docs/specs/29-agentic-structure-elucidation.md`, `crates/nmr-core/tests/`, `docs/manual/`
+- **Clean-Room Literature Citations**: All peer-reviewed citations from `T35.1`-`T35.3`; open-license public `NMRBank` / `NMRGym` inverse-elucidation benchmark entries with documented provenance and license terms.
+- **User/CLI/GUI Contract**: Author clean-room Spec 29 covering the 3D conformer-aware shift prediction/plugin contract, closed-loop MCP workflow, `EvidenceGraph` schema, GUI comparison panel, and benchmark firewall; run and report a preregistered public inverse-elucidation evaluation with Top-1 / Top-3 accuracy, mean Morgan Tanimoto, and stereoisomer discrimination (strictly zero holdout leakage); add a user manual chapter.
+- **Quantitative Done Gate**: Spec 29, preregistered benchmark report, `build_docs_manual.py --check`, `check_docs_cli_flags.py --check`, native + `wasm32` `clippy`, and workspace test suites pass with `0`-byte diff on `docs/specs/03-assignment.md`. `[ ]`
 
