@@ -1,46 +1,476 @@
-//! Clean-room API declaration stub for Spec 26 (Phase 32 Wave 1).
+//! Ring perception, aromaticity, Kekulization, and stereochemistry (CIP, axial, chair, endo/exo).
 //!
-//! Generated strictly as public declarations with `todo!()` bodies (zero comments or implementations copied).
-#![allow(unused_variables, unused_imports, unused_mut, dead_code, clippy::all)]
+//! Provenance:
+//! - Bridges & biconnected components: Tarjan, *SIAM J. Comput.* 1972, 1, 146–160.
+//! - Minimum cycle basis / SSSR: Horton, *SIAM J. Comput.* 1987, 16, 358–366;
+//!   Hanser, Jauffret & Kaufmann, *J. Chem. Inf. Comput. Sci.* 1996, 36, 1146–1152.
+//! - Kekulé-variable bond detection: Berge's augmenting-path theorem (1957) with
+//!   Edmonds' blossom algorithm, *Can. J. Math.* 1965, 17, 449–467.
+//! - Aromaticity: Hückel `4n + 2` electron-count rules on biconnected blocks.
+//! - CIP `(R)/(S)` and `(E)/(Z)`: IUPAC Recommendations 2013 P-92; Hanson, Musacchio,
+//!   Mayfield, Vainio, Yerin & Redkin, *J. Chem. Inf. Model.* 2018, 58, 1755–1765.
 
 use super::graph::{BondKind, ChemError, DoubleBondGeometry, Molecule, TetrahedralParity};
-
 use serde::{Deserialize, Serialize};
-
 use std::cmp::Ordering;
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-pub fn perceive_sssr(mol: &Molecule) -> Vec<Vec<usize>> {
-    todo!("Spec 26 clean-room implementation")
+/// Build covalent edge list `(u, v, original_bond_index)` excluding hydrogen and ionic bonds.
+fn covalent_edges(mol: &Molecule) -> Vec<(usize, usize, usize)> {
+    mol.bonds
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            !matches!(b.kind, BondKind::Hydrogen | BondKind::Ionic)
+                && b.a < mol.atoms.len()
+                && b.b < mol.atoms.len()
+                && b.a != b.b
+        })
+        .map(|(bi, b)| (b.a, b.b, bi))
+        .collect()
 }
 
+/// Iterative Tarjan bridge finder over an arbitrary edge slice `(u, v, orig_bond_idx)`.
+///
+/// Returns a `Vec<bool>` aligned with `cov_edges` where `true` indicates a bridge edge.
 pub(crate) fn tarjan_bridges_for_edges(
     n_atoms: usize,
     cov_edges: &[(usize, usize, usize)],
 ) -> Vec<bool> {
-    todo!("Spec 26 clean-room implementation")
+    let m = cov_edges.len();
+    let mut is_bridge = vec![false; m];
+    let mut adj = vec![Vec::new(); n_atoms];
+    for (ei, &(u, v, _)) in cov_edges.iter().enumerate() {
+        if u < n_atoms && v < n_atoms && u != v {
+            adj[u].push((v, ei));
+            adj[v].push((u, ei));
+        }
+    }
+
+    let mut disc = vec![0usize; n_atoms];
+    let mut low = vec![0usize; n_atoms];
+    let mut parent_edge = vec![usize::MAX; n_atoms];
+    let mut timer = 0usize;
+
+    // Explicit DFS stack: (vertex, next_adj_index).
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for start in 0..n_atoms {
+        if disc[start] != 0 {
+            continue;
+        }
+        timer += 1;
+        disc[start] = timer;
+        low[start] = timer;
+        stack.push((start, 0));
+
+        while let Some((u, idx)) = stack.last_mut() {
+            let u = *u;
+            if *idx < adj[u].len() {
+                let (v, ei) = adj[u][*idx];
+                *idx += 1;
+                if ei == parent_edge[u] {
+                    continue;
+                }
+                if disc[v] == 0 {
+                    parent_edge[v] = ei;
+                    timer += 1;
+                    disc[v] = timer;
+                    low[v] = timer;
+                    stack.push((v, 0));
+                } else if disc[v] < low[u] {
+                    low[u] = disc[v];
+                }
+            } else {
+                stack.pop();
+                let pe = parent_edge[u];
+                if pe != usize::MAX {
+                    let (eu, ev, _) = cov_edges[pe];
+                    let p = if eu == u { ev } else { eu };
+                    if low[u] < low[p] {
+                        low[p] = low[u];
+                    }
+                    if low[u] > disc[p] {
+                        is_bridge[pe] = true;
+                    }
+                }
+            }
+        }
+    }
+    is_bridge
 }
 
+/// Iterative Tarjan biconnected components partitioning `cov_edges` into edge index lists.
+fn biconnected_edge_blocks(n_atoms: usize, cov_edges: &[(usize, usize, usize)]) -> Vec<Vec<usize>> {
+    let mut adj = vec![Vec::new(); n_atoms];
+    for (ei, &(u, v, _)) in cov_edges.iter().enumerate() {
+        if u < n_atoms && v < n_atoms && u != v {
+            adj[u].push((v, ei));
+            adj[v].push((u, ei));
+        }
+    }
+
+    let mut disc = vec![0usize; n_atoms];
+    let mut low = vec![0usize; n_atoms];
+    let mut parent_edge = vec![usize::MAX; n_atoms];
+    let mut visited_edge = vec![false; cov_edges.len()];
+    let mut edge_stack: Vec<usize> = Vec::new();
+    let mut blocks: Vec<Vec<usize>> = Vec::new();
+    let mut timer = 0usize;
+
+    let mut dfs_stack: Vec<(usize, usize)> = Vec::new();
+    for start in 0..n_atoms {
+        if disc[start] != 0 {
+            continue;
+        }
+        timer += 1;
+        disc[start] = timer;
+        low[start] = timer;
+        dfs_stack.push((start, 0));
+
+        while let Some((u, idx)) = dfs_stack.last_mut() {
+            let u = *u;
+            if *idx < adj[u].len() {
+                let (v, ei) = adj[u][*idx];
+                *idx += 1;
+                if ei == parent_edge[u] {
+                    continue;
+                }
+                if !visited_edge[ei] {
+                    visited_edge[ei] = true;
+                    edge_stack.push(ei);
+                }
+                if disc[v] == 0 {
+                    parent_edge[v] = ei;
+                    timer += 1;
+                    disc[v] = timer;
+                    low[v] = timer;
+                    dfs_stack.push((v, 0));
+                } else if disc[v] < low[u] {
+                    low[u] = disc[v];
+                }
+            } else {
+                dfs_stack.pop();
+                let pe = parent_edge[u];
+                if pe != usize::MAX {
+                    let (eu, ev, _) = cov_edges[pe];
+                    let p = if eu == u { ev } else { eu };
+                    if low[u] < low[p] {
+                        low[p] = low[u];
+                    }
+                    if low[u] >= disc[p] {
+                        let mut block = Vec::new();
+                        while let Some(popped) = edge_stack.pop() {
+                            block.push(popped);
+                            if popped == pe {
+                                break;
+                            }
+                        }
+                        if !block.is_empty() {
+                            blocks.push(block);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    blocks
+}
+
+/// Returns `true` if `target_orig_bi` participates in any simple cycle of length `<= max_cycle_len`.
 pub(crate) fn edge_in_cycle_up_to(
     n_atoms: usize,
     cov_edges: &[(usize, usize, usize)],
     target_orig_bi: usize,
     max_cycle_len: usize,
 ) -> bool {
-    todo!("Spec 26 clean-room implementation")
+    if max_cycle_len < 2 {
+        return false;
+    }
+    let Some(&(su, tv, _)) = cov_edges.iter().find(|&&(_, _, bi)| bi == target_orig_bi) else {
+        return false;
+    };
+    if su >= n_atoms || tv >= n_atoms || su == tv {
+        return false;
+    }
+    let mut adj = vec![Vec::new(); n_atoms];
+    for &(u, v, bi) in cov_edges {
+        if bi == target_orig_bi || u >= n_atoms || v >= n_atoms || u == v {
+            continue;
+        }
+        adj[u].push(v);
+        adj[v].push(u);
+    }
+    let max_dist = max_cycle_len - 1;
+    let mut dist = vec![usize::MAX; n_atoms];
+    dist[su] = 0;
+    let mut q = VecDeque::new();
+    q.push_back(su);
+    while let Some(u) = q.pop_front() {
+        let d = dist[u];
+        if d >= max_dist {
+            continue;
+        }
+        for &v in &adj[u] {
+            if v == tv {
+                return true;
+            }
+            if dist[v] == usize::MAX {
+                dist[v] = d + 1;
+                q.push_back(v);
+            }
+        }
+    }
+    false
 }
 
+/// Return a boolean vector indexed by `mol.bonds` marking covalent ring (non-bridge) bonds.
 pub fn perceive_ring_bonds(mol: &Molecule) -> Vec<bool> {
-    todo!("Spec 26 clean-room implementation")
+    let cov = covalent_edges(mol);
+    let bridges = tarjan_bridges_for_edges(mol.atoms.len(), &cov);
+    let mut ring_bonds = vec![false; mol.bonds.len()];
+    for (ei, &(_, _, bi)) in cov.iter().enumerate() {
+        if !bridges[ei] {
+            ring_bonds[bi] = true;
+        }
+    }
+    ring_bonds
 }
 
+/// Bitset over `m` edges for GF(2) Gaussian elimination.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct EdgeBits(Vec<u64>);
+
+impl EdgeBits {
+    fn new(m: usize) -> Self {
+        Self(vec![0; m.div_ceil(64)])
+    }
+
+    fn set(&mut self, bit: usize) {
+        self.0[bit / 64] |= 1u64 << (bit % 64);
+    }
+
+    fn xor_with(&mut self, other: &Self) {
+        for (a, b) in self.0.iter_mut().zip(other.0.iter()) {
+            *a ^= *b;
+        }
+    }
+
+    fn highest_bit(&self) -> Option<usize> {
+        for (wi, &w) in self.0.iter().enumerate().rev() {
+            if w != 0 {
+                return Some(wi * 64 + (63 - w.leading_zeros() as usize));
+            }
+        }
+        None
+    }
+}
+
+/// Rotate and orient a cycle canonically for deterministic output.
+fn canonicalize_cycle(mut ring: Vec<usize>) -> Vec<usize> {
+    if ring.len() <= 2 {
+        return ring;
+    }
+    let min_pos = ring
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &v)| v)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    ring.rotate_left(min_pos);
+    let n = ring.len();
+    if ring[1] > ring[n - 1] {
+        ring[1..].reverse();
+    }
+    ring
+}
+
+/// Compute Horton candidate cycles for one biconnected block and extract an SSSR via GF(2) elimination.
+fn sssr_for_block(cov_edges: &[(usize, usize, usize)], block_edge_indices: &[usize]) -> Vec<Vec<usize>> {
+    let mut atom_set = BTreeSet::new();
+    for &ei in block_edge_indices {
+        let (u, v, _) = cov_edges[ei];
+        atom_set.insert(u);
+        atom_set.insert(v);
+    }
+    let atoms: Vec<usize> = atom_set.into_iter().collect();
+    let nv = atoms.len();
+    let ne = block_edge_indices.len();
+    if nv < 3 || ne < nv {
+        return Vec::new();
+    }
+    let mu = ne - nv + 1;
+
+    let mut local_id = BTreeMap::new();
+    for (i, &a) in atoms.iter().enumerate() {
+        local_id.insert(a, i);
+    }
+    let mut local_edges: Vec<(usize, usize)> = Vec::with_capacity(ne);
+    let mut adj = vec![Vec::new(); nv];
+    for (le, &ei) in block_edge_indices.iter().enumerate() {
+        let (u, v, _) = cov_edges[ei];
+        let lu = local_id[&u];
+        let lv = local_id[&v];
+        local_edges.push((lu, lv));
+        adj[lu].push((lv, le));
+        adj[lv].push((lu, le));
+    }
+
+    // All-pairs BFS shortest path parent/dist from each vertex in the block.
+    let mut dist = vec![vec![usize::MAX; nv]; nv];
+    let mut prev_v = vec![vec![usize::MAX; nv]; nv];
+    let mut prev_e = vec![vec![usize::MAX; nv]; nv];
+    let mut q = VecDeque::new();
+    for s in 0..nv {
+        dist[s][s] = 0;
+        q.clear();
+        q.push_back(s);
+        while let Some(u) = q.pop_front() {
+            let d = dist[s][u];
+            for &(v, le) in &adj[u] {
+                if dist[s][v] == usize::MAX {
+                    dist[s][v] = d + 1;
+                    prev_v[s][v] = u;
+                    prev_e[s][v] = le;
+                    q.push_back(v);
+                }
+            }
+        }
+    }
+
+    // Collect Horton candidate cycles: for every root vertex `w` and edge `(u, v)`,
+    // combine shortest path w->u, edge u-v, and shortest path w->v if internally vertex-disjoint.
+    let mut candidates: Vec<(usize, Vec<usize>, EdgeBits)> = Vec::new();
+    let mut seen_bits = BTreeSet::new();
+    let mut visited_path = vec![false; nv];
+
+    for w in 0..nv {
+        for (le, &(u, v)) in local_edges.iter().enumerate() {
+            if dist[w][u] == usize::MAX || dist[w][v] == usize::MAX {
+                continue;
+            }
+            let len = dist[w][u] + dist[w][v] + 1;
+            if len < 3 {
+                continue;
+            }
+            // Reconstruct w -> u.
+            let mut path_u = Vec::new();
+            let mut cur = u;
+            while cur != w {
+                path_u.push(cur);
+                cur = prev_v[w][cur];
+            }
+            path_u.push(w);
+            path_u.reverse();
+
+            // Check disjointness of w -> v (excluding w) from path_u.
+            for &x in &path_u {
+                visited_path[x] = true;
+            }
+            let mut path_v = Vec::new();
+            let mut ok = true;
+            cur = v;
+            while cur != w {
+                if visited_path[cur] {
+                    ok = false;
+                    break;
+                }
+                path_v.push(cur);
+                cur = prev_v[w][cur];
+            }
+            for &x in &path_u {
+                visited_path[x] = false;
+            }
+            if !ok {
+                continue;
+            }
+
+            let mut bits = EdgeBits::new(ne);
+            bits.set(le);
+            let mut x = u;
+            while x != w {
+                bits.set(prev_e[w][x]);
+                x = prev_v[w][x];
+            }
+            let mut y = v;
+            while y != w {
+                bits.set(prev_e[w][y]);
+                y = prev_v[w][y];
+            }
+            if !seen_bits.insert(bits.clone()) {
+                continue;
+            }
+            let mut ring: Vec<usize> = Vec::with_capacity(len);
+            for &lu in &path_u {
+                ring.push(atoms[lu]);
+            }
+            for &lv in &path_v {
+                ring.push(atoms[lv]);
+            }
+            candidates.push((len, canonicalize_cycle(ring), bits));
+        }
+    }
+
+    // Also include shortest cycle through each edge directly in case of huge blocks.
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    // GF(2) Gaussian elimination to extract `mu` linearly independent smallest rings.
+    let mut basis: BTreeMap<usize, EdgeBits> = BTreeMap::new();
+    let mut sssr = Vec::with_capacity(mu);
+    for (_, ring, mut vec) in candidates {
+        while let Some(pivot) = vec.highest_bit() {
+            if let Some(row) = basis.get(&pivot) {
+                vec.xor_with(row);
+            } else {
+                basis.insert(pivot, vec);
+                sssr.push(ring);
+                break;
+            }
+        }
+        if sssr.len() == mu {
+            break;
+        }
+    }
+    sssr
+}
+
+/// Compute a Smallest Set of Smallest Rings (SSSR / minimum cycle basis) of the covalent graph.
+pub fn perceive_sssr(mol: &Molecule) -> Vec<Vec<usize>> {
+    let cov = covalent_edges(mol);
+    let blocks = biconnected_edge_blocks(mol.atoms.len(), &cov);
+    let mut rings = Vec::new();
+    for block in blocks {
+        if block.len() >= 3 {
+            rings.extend(sssr_for_block(&cov, &block));
+        }
+    }
+    rings.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    rings
+}
+
+/// Result of aromaticity perception aligned with `mol.atoms` and `mol.bonds`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AromaticityResult {
     pub aromatic_atoms: Vec<bool>,
     pub aromatic_bonds: Vec<bool>,
 }
 
+/// `pi_contrib_in_block(atom, block_bonds)` receives the global atom index and the set of
+/// **original bond indices** (`orig_bond_idx` from `cov_edges`) belonging to the 2-edge-connected
+/// non-bridge block — NOT atom indices.
+///
+/// Implements Spec 26 §3.3 ring selection:
+/// 1. Remove Tarjan bridges from `cov_edges` and group surviving edges into 2-edge-connected
+///    components (so spiro rings remain in the same block).
+/// 2. Restrict each block to edges whose endpoints both return `Some(_)` from `pi_contrib_in_block`,
+///    remove Tarjan bridges from that subgraph `P`, and for every edge `e = (u, v)` in `P`, collect
+///    all tied shortest paths between `u` and `v` in `P \ {e}` with cycle length `3..=26`
+///    (capped at `2048` paths emitted per edge), deduplicated by vertex set.
+/// 3. Test connected subsets of `1..=4` candidate cycles (adjacent if sharing a bond; canonical
+///    2-round WL neighbor pruning when a block has `> 24` cycles) whose symmetric-difference bond
+///    set forms a single simple cycle of `3..=26` bonds.
+/// 4. If the sum of `pi_contrib_in_block` over perimeter vertices satisfies `sum >= 2 && (sum - 2) % 4 == 0`,
+///    mark all atoms and bonds of every constituent cycle in the subset (including shared interior
+///    bonds) as aromatic.
 pub(crate) fn perceive_huckel_graph_aromaticity<F>(
     n_atoms: usize,
     cov_edges: &[(usize, usize, usize)],
@@ -50,25 +480,1187 @@ pub(crate) fn perceive_huckel_graph_aromaticity<F>(
 where
     F: Fn(usize, &BTreeSet<usize>) -> Option<usize>,
 {
-    todo!("Spec 26 clean-room implementation")
+    let mut arom_atoms = vec![false; n_atoms];
+    let mut arom_bonds = vec![false; n_orig_bonds];
+    if n_atoms == 0 || cov_edges.is_empty() {
+        return (arom_atoms, arom_bonds);
+    }
+
+    // 1. Remove Tarjan bridges and form 2-edge-connected blocks (connected components of non-bridge edges).
+    let bridges = tarjan_bridges_for_edges(n_atoms, cov_edges);
+    let mut nb_adj = vec![Vec::new(); n_atoms];
+    for (ei, &(u, v, _)) in cov_edges.iter().enumerate() {
+        if !bridges[ei] && u < n_atoms && v < n_atoms && u != v {
+            nb_adj[u].push((v, ei));
+            nb_adj[v].push((u, ei));
+        }
+    }
+
+    let mut visited_atom = vec![false; n_atoms];
+    let mut visited_edge = vec![false; cov_edges.len()];
+    let mut q = VecDeque::new();
+
+    for start in 0..n_atoms {
+        if visited_atom[start] || nb_adj[start].is_empty() {
+            continue;
+        }
+        let mut block_atoms = BTreeSet::new();
+        let mut block_edge_indices = Vec::new();
+        let mut block_orig_bonds = BTreeSet::new();
+
+        visited_atom[start] = true;
+        q.push_back(start);
+        while let Some(u) = q.pop_front() {
+            block_atoms.insert(u);
+            for &(v, ei) in &nb_adj[u] {
+                if !visited_edge[ei] {
+                    visited_edge[ei] = true;
+                    block_edge_indices.push(ei);
+                    block_orig_bonds.insert(cov_edges[ei].2);
+                }
+                if !visited_atom[v] {
+                    visited_atom[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+        if block_edge_indices.len() < 3 {
+            continue;
+        }
+
+        // Evaluate pi contribution once per atom against the full 2-edge-connected block's original bond indices.
+        let mut pi_map: BTreeMap<usize, Option<usize>> = BTreeMap::new();
+        for &a in &block_atoms {
+            pi_map.insert(a, pi_contrib_in_block(a, &block_orig_bonds));
+        }
+
+        // Build pi-eligible subgraph P and remove Tarjan bridges from P.
+        let mut p_edges_raw: Vec<(usize, usize, usize)> = Vec::new();
+        for &ei in &block_edge_indices {
+            let (u, v, orig_bi) = cov_edges[ei];
+            if pi_map.get(&u).copied().flatten().is_some()
+                && pi_map.get(&v).copied().flatten().is_some()
+            {
+                p_edges_raw.push((u, v, orig_bi));
+            }
+        }
+        if p_edges_raw.len() < 3 {
+            continue;
+        }
+        let p_bridges = tarjan_bridges_for_edges(n_atoms, &p_edges_raw);
+        let p_edges: Vec<(usize, usize, usize)> = p_edges_raw
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, e)| if !p_bridges[i] { Some(e) } else { None })
+            .collect();
+        if p_edges.len() < 3 {
+            continue;
+        }
+
+        // Build dense local vertex ids for P.
+        let mut p_atom_set = BTreeSet::new();
+        for &(u, v, _) in &p_edges {
+            p_atom_set.insert(u);
+            p_atom_set.insert(v);
+        }
+        let p_atoms: Vec<usize> = p_atom_set.into_iter().collect();
+        let np = p_atoms.len();
+        let mut local_of = BTreeMap::new();
+        for (li, &ga) in p_atoms.iter().enumerate() {
+            local_of.insert(ga, li);
+        }
+        let mut p_local_edges: Vec<(usize, usize, usize)> = Vec::with_capacity(p_edges.len());
+        let mut p_adj = vec![Vec::new(); np];
+        for (pei, &(gu, gv, orig_bi)) in p_edges.iter().enumerate() {
+            let lu = local_of[&gu];
+            let lv = local_of[&gv];
+            p_local_edges.push((lu, lv, orig_bi));
+            p_adj[lu].push((lv, pei));
+            p_adj[lv].push((lu, pei));
+        }
+
+        // 2. For each edge e = (u, v) in P, find all tied shortest paths u->v in P \ {e}
+        // giving cycle length 3..=26 (path length 2..=25), capped at 2048 emitted per edge.
+        struct CandCycle {
+            vset: Vec<usize>, // sorted local vertex indices (dedup key)
+            eset: Vec<usize>, // sorted local edge indices into p_local_edges
+        }
+        let mut seen_vsets: BTreeSet<Vec<usize>> = BTreeSet::new();
+        let mut cycles: Vec<CandCycle> = Vec::new();
+        let mut dist = vec![usize::MAX; np];
+        let mut bfs_q = VecDeque::new();
+
+        for (skip_ei, &(src, dst, _)) in p_local_edges.iter().enumerate() {
+            dist.fill(usize::MAX);
+            bfs_q.clear();
+            dist[src] = 0;
+            bfs_q.push_back(src);
+            let mut target_dist = usize::MAX;
+            while let Some(u) = bfs_q.pop_front() {
+                let d = dist[u];
+                if d >= target_dist || d >= 25 {
+                    continue;
+                }
+                for &(v, ei) in &p_adj[u] {
+                    if ei == skip_ei {
+                        continue;
+                    }
+                    if dist[v] == usize::MAX {
+                        dist[v] = d + 1;
+                        if v == dst {
+                            target_dist = d + 1;
+                        } else {
+                            bfs_q.push_back(v);
+                        }
+                    }
+                }
+            }
+            if !(2..=25).contains(&target_dist) {
+                continue;
+            }
+
+            // Backtrack all tied shortest paths from dst to src along dist[prev] + 1 == dist[cur].
+            let mut emitted = 0usize;
+            let mut path_v = vec![dst];
+            let mut path_e = vec![skip_ei];
+
+            #[allow(clippy::too_many_arguments)]
+            fn emit_shortest_paths(
+                cur: usize,
+                src: usize,
+                skip_ei: usize,
+                p_adj: &[Vec<(usize, usize)>],
+                dist: &[usize],
+                path_v: &mut Vec<usize>,
+                path_e: &mut Vec<usize>,
+                emitted: &mut usize,
+                seen_vsets: &mut BTreeSet<Vec<usize>>,
+                cycles: &mut Vec<CandCycle>,
+            ) {
+                if *emitted >= 2048 {
+                    return;
+                }
+                if cur == src {
+                    *emitted += 1;
+                    let mut vset = path_v.clone();
+                    vset.sort_unstable();
+                    if seen_vsets.insert(vset.clone()) {
+                        let mut eset = path_e.clone();
+                        eset.sort_unstable();
+                        cycles.push(CandCycle { vset, eset });
+                    }
+                    return;
+                }
+                let cd = dist[cur];
+                for &(prev, ei) in &p_adj[cur] {
+                    if ei == skip_ei || dist[prev] + 1 != cd {
+                        continue;
+                    }
+                    path_v.push(prev);
+                    path_e.push(ei);
+                    emit_shortest_paths(
+                        prev, src, skip_ei, p_adj, dist, path_v, path_e, emitted, seen_vsets,
+                        cycles,
+                    );
+                    path_e.pop();
+                    path_v.pop();
+                    if *emitted >= 2048 {
+                        return;
+                    }
+                }
+            }
+
+            emit_shortest_paths(
+                dst,
+                src,
+                skip_ei,
+                &p_adj,
+                &dist,
+                &mut path_v,
+                &mut path_e,
+                &mut emitted,
+                &mut seen_vsets,
+                &mut cycles,
+            );
+        }
+
+        if cycles.is_empty() {
+            continue;
+        }
+
+        // 3. Build cycle adjacency graph (adjacent iff sharing >= 1 bond).
+        let nc = cycles.len();
+        let mut edge_to_cycles: Vec<Vec<usize>> = vec![Vec::new(); p_local_edges.len()];
+        for (ci, c) in cycles.iter().enumerate() {
+            for &ei in &c.eset {
+                edge_to_cycles[ei].push(ci);
+            }
+        }
+        let mut shared_maps: Vec<BTreeMap<usize, usize>> = vec![BTreeMap::new(); nc];
+        for cs in &edge_to_cycles {
+            for i in 0..cs.len() {
+                for j in (i + 1)..cs.len() {
+                    let a = cs[i];
+                    let b = cs[j];
+                    *shared_maps[a].entry(b).or_insert(0) += 1;
+                    *shared_maps[b].entry(a).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut cyc_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nc];
+        if nc <= 24 {
+            for (i, map) in shared_maps.iter().enumerate() {
+                for &j in map.keys() {
+                    cyc_adj[i].insert(j);
+                }
+            }
+        } else {
+            // Compute 2-round WL colors on P for atom-/bond-order-invariant neighbor pruning.
+            let mut wl: Vec<usize> = p_adj.iter().map(|l| l.len()).collect();
+            for _ in 0..2 {
+                let mut sigs: Vec<(usize, Vec<usize>)> = Vec::with_capacity(np);
+                for u in 0..np {
+                    let mut nbs: Vec<usize> = p_adj[u].iter().map(|&(v, _)| wl[v]).collect();
+                    nbs.sort_unstable();
+                    sigs.push((wl[u], nbs));
+                }
+                let mut uniq = sigs.clone();
+                uniq.sort();
+                uniq.dedup();
+                let cmap: BTreeMap<(usize, Vec<usize>), usize> = uniq
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, s)| (s, idx))
+                    .collect();
+                wl = sigs.into_iter().map(|s| cmap[&s]).collect();
+            }
+            let cyc_keys: Vec<(usize, usize, Vec<usize>)> = cycles
+                .iter()
+                .map(|c| {
+                    let mut colors: Vec<usize> = c.vset.iter().map(|&lv| wl[lv]).collect();
+                    colors.sort_unstable();
+                    (c.vset.len(), c.eset.len(), colors)
+                })
+                .collect();
+
+            let mut directed: Vec<Vec<usize>> = vec![Vec::new(); nc];
+            for (i, map) in shared_maps.iter().enumerate() {
+                let mut nbs: Vec<(usize, &(usize, usize, Vec<usize>), usize)> = map
+                    .iter()
+                    .map(|(&j, &cnt)| (cnt, &cyc_keys[j], j))
+                    .collect();
+                nbs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+                let keep_n = if nbs.len() <= 16 {
+                    nbs.len()
+                } else {
+                    let cut_cnt = nbs[15].0;
+                    let cut_key = nbs[15].1;
+                    let mut k = 16;
+                    while k < nbs.len()
+                        && k < 64
+                        && nbs[k].0 == cut_cnt
+                        && nbs[k].1 == cut_key
+                    {
+                        k += 1;
+                    }
+                    k
+                };
+                for item in nbs.into_iter().take(keep_n) {
+                    directed[i].push(item.2);
+                }
+            }
+            // Symmetrize adjacency list.
+            for (i, nbs) in directed.into_iter().enumerate() {
+                for j in nbs {
+                    cyc_adj[i].insert(j);
+                    cyc_adj[j].insert(i);
+                }
+            }
+        }
+
+        // Helper: check if XOR bond set of `subset` forms a single simple cycle of 3..=26 bonds
+        // satisfying Huckel 4n+2 on perimeter vertices; if so, mark ALL atoms and bonds in `subset`.
+        let mut deg_buf = vec![0usize; np];
+        let mut adj_buf: Vec<Vec<usize>> = vec![Vec::new(); np];
+        let mut test_and_mark = |subset: &[usize], arom_atoms: &mut [bool], arom_bonds: &mut [bool]| {
+            let mut xor_edges: BTreeMap<usize, bool> = BTreeMap::new();
+            for &ci in subset {
+                for &ei in &cycles[ci].eset {
+                    let entry = xor_edges.entry(ei).or_insert(false);
+                    *entry = !*entry;
+                }
+            }
+            let perim_edges: Vec<usize> = xor_edges
+                .into_iter()
+                .filter_map(|(ei, on)| if on { Some(ei) } else { None })
+                .collect();
+            if perim_edges.len() < 3 || perim_edges.len() > 26 {
+                return;
+            }
+            let mut perim_verts = Vec::with_capacity(perim_edges.len());
+            let mut ok = true;
+            for &ei in &perim_edges {
+                let (lu, lv, _) = p_local_edges[ei];
+                if deg_buf[lu] == 0 {
+                    perim_verts.push(lu);
+                }
+                if deg_buf[lv] == 0 {
+                    perim_verts.push(lv);
+                }
+                deg_buf[lu] += 1;
+                deg_buf[lv] += 1;
+                adj_buf[lu].push(lv);
+                adj_buf[lv].push(lu);
+                if deg_buf[lu] > 2 || deg_buf[lv] > 2 {
+                    ok = false;
+                }
+            }
+            if ok {
+                ok = perim_verts.iter().all(|&v| deg_buf[v] == 2);
+            }
+            if ok && !perim_verts.is_empty() {
+                let mut seen_cnt = 1usize;
+                let mut prev = usize::MAX;
+                let mut cur = perim_verts[0];
+                loop {
+                    let next = if adj_buf[cur][0] != prev {
+                        adj_buf[cur][0]
+                    } else {
+                        adj_buf[cur][1]
+                    };
+                    if next == perim_verts[0] {
+                        break;
+                    }
+                    prev = cur;
+                    cur = next;
+                    seen_cnt += 1;
+                    if seen_cnt > perim_verts.len() {
+                        break;
+                    }
+                }
+                ok = seen_cnt == perim_verts.len();
+            }
+
+            let mut pi_sum = 0usize;
+            if ok {
+                for &lv in &perim_verts {
+                    let ga = p_atoms[lv];
+                    match pi_map.get(&ga).copied().flatten() {
+                        Some(p) => pi_sum += p,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for &v in &perim_verts {
+                deg_buf[v] = 0;
+                adj_buf[v].clear();
+            }
+
+            if ok && pi_sum >= 2 && (pi_sum - 2) % 4 == 0 {
+                // Mark EVERY atom and EVERY bond of EVERY cycle in the subset (including interior bonds).
+                for &ci in subset {
+                    for &lv in &cycles[ci].vset {
+                        arom_atoms[p_atoms[lv]] = true;
+                    }
+                    for &ei in &cycles[ci].eset {
+                        let orig_bi = p_local_edges[ei].2;
+                        if orig_bi < n_orig_bonds {
+                            arom_bonds[orig_bi] = true;
+                        }
+                    }
+                }
+            }
+        };
+
+        // 4. Enumerate connected subsets of 1..=4 candidate cycles (deduplicated by sorted tuple).
+        let mut seen_subsets: BTreeSet<Vec<usize>> = BTreeSet::new();
+        for c0 in 0..nc {
+            let s1 = [c0];
+            test_and_mark(&s1, &mut arom_atoms, &mut arom_bonds);
+
+            let mut frontier_sets: Vec<Vec<usize>> = vec![vec![c0]];
+            for depth in 2..=4 {
+                let mut next_frontier = Vec::new();
+                for sub in &frontier_sets {
+                    let mut cand_nbs = BTreeSet::new();
+                    for &ci in sub {
+                        for &nb in &cyc_adj[ci] {
+                            if nb > c0 && !sub.contains(&nb) {
+                                cand_nbs.insert(nb);
+                            }
+                        }
+                    }
+                    for nb in cand_nbs {
+                        let mut ext = sub.clone();
+                        ext.push(nb);
+                        ext.sort_unstable();
+                        if seen_subsets.insert(ext.clone()) {
+                            test_and_mark(&ext, &mut arom_atoms, &mut arom_bonds);
+                            if depth < 4 {
+                                next_frontier.push(ext);
+                            }
+                        }
+                    }
+                }
+                frontier_sets = next_frontier;
+                if frontier_sets.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    (arom_atoms, arom_bonds)
 }
 
+/// Find an `M`-augmenting path between two unmatched vertices `s` and `t` using Edmonds' blossom algorithm.
+///
+/// Precondition: `matching` is a matching where `s` and `t` are unmatched, and all other vertices
+/// in `active` are matched (so any augmenting path connecting `s` and `t` switches `s` and `t` to
+/// matched without leaving any other vertex unmatched).
+fn has_augmenting_path_between(
+    n: usize,
+    adj: &[Vec<usize>],
+    active: &[bool],
+    matching: &[usize],
+    s: usize,
+    t: usize,
+) -> bool {
+    if !active[s] || !active[t] || s == t {
+        return false;
+    }
+    let mut base: Vec<usize> = (0..n).collect();
+    let mut parent = vec![usize::MAX; n];
+    let mut used = vec![false; n];
+    let mut blossom = vec![false; n];
+    let mut q = VecDeque::new();
+
+    used[s] = true;
+    q.push_back(s);
+
+    let lca = |mut a: usize, mut b: usize, base: &[usize], parent: &[usize], matching: &[usize]| {
+        let mut seen = vec![false; n];
+        loop {
+            a = base[a];
+            seen[a] = true;
+            if matching[a] == usize::MAX || a == s {
+                break;
+            }
+            a = parent[matching[a]];
+        }
+        loop {
+            b = base[b];
+            if seen[b] {
+                return b;
+            }
+            if matching[b] == usize::MAX || b == s {
+                return s;
+            }
+            b = parent[matching[b]];
+        }
+    };
+
+    let mark_path = |mut v: usize,
+                     b: usize,
+                     mut child: usize,
+                     base: &[usize],
+                     parent: &mut [usize],
+                     blossom: &mut [bool],
+                     matching: &[usize]| {
+        while base[v] != b {
+            blossom[base[v]] = true;
+            blossom[base[matching[v]]] = true;
+            parent[v] = child;
+            child = matching[v];
+            v = parent[matching[v]];
+        }
+    };
+
+    while let Some(v) = q.pop_front() {
+        for &to in &adj[v] {
+            if !active[to] {
+                continue;
+            }
+            if base[v] == base[to] || matching[v] == to {
+                continue;
+            }
+            if to == t {
+                return true;
+            }
+            if to == s || (matching[to] != usize::MAX && parent[matching[to]] != usize::MAX) {
+                let cur_base = lca(v, to, &base, &parent, matching);
+                blossom.fill(false);
+                mark_path(v, cur_base, to, &base, &mut parent, &mut blossom, matching);
+                mark_path(to, cur_base, v, &base, &mut parent, &mut blossom, matching);
+                for i in 0..n {
+                    if blossom[base[i]] {
+                        base[i] = cur_base;
+                        if !used[i] {
+                            used[i] = true;
+                            q.push_back(i);
+                        }
+                    }
+                }
+            } else if parent[to] == usize::MAX {
+                parent[to] = v;
+                if matching[to] == usize::MAX {
+                    // Any other unmatched vertex besides `t` should not happen in a perfect matching test.
+                    continue;
+                }
+                let mate = matching[to];
+                used[mate] = true;
+                q.push_back(mate);
+            }
+        }
+    }
+    false
+}
+
+/// Returns one boolean per bond (indexed by `orig_bond_idx`) indicating whether that bond lies on
+/// a cycle alternating strictly between single and double bonds (including odd rings).
+///
+/// Implements Spec 26 §3.3 using iterative candidate/bridge pruning followed by Berge's
+/// augmenting-path theorem (1957) with Edmonds' blossom algorithm (1965).
 pub fn find_kekule_variable_bonds(
     n: usize,
     cov_edges: &[(usize, usize, usize)],
     bond_orders: &[u8],
 ) -> Vec<bool> {
-    todo!("Spec 26 clean-room implementation")
+    let out_len = cov_edges
+        .iter()
+        .map(|&(_, _, bi)| bi + 1)
+        .max()
+        .unwrap_or(0)
+        .max(bond_orders.len());
+    let mut variable = vec![false; out_len];
+    if n == 0 || cov_edges.is_empty() {
+        return variable;
+    }
+
+    let order_for = |ei: usize, orig_bi: usize| -> u8 {
+        if orig_bi < bond_orders.len() {
+            bond_orders[orig_bi]
+        } else {
+            bond_orders.get(ei).copied().unwrap_or(1)
+        }
+    };
+
+    // Full-graph Tarjan bridges disqualify any atom whose double bond is a bridge.
+    let full_bridges = tarjan_bridges_for_edges(n, cov_edges);
+
+    let mut dbl_count = vec![0usize; n];
+    let mut has_triple = vec![false; n];
+    let mut has_bridge_dbl = vec![false; n];
+    for (ei, &(u, v, orig_bi)) in cov_edges.iter().enumerate() {
+        if u >= n || v >= n || u == v {
+            continue;
+        }
+        let ord = order_for(ei, orig_bi);
+        if ord == 2 {
+            dbl_count[u] += 1;
+            dbl_count[v] += 1;
+            if full_bridges[ei] {
+                has_bridge_dbl[u] = true;
+                has_bridge_dbl[v] = true;
+            }
+        } else if ord >= 3 {
+            has_triple[u] = true;
+            has_triple[v] = true;
+        }
+    }
+
+    let mut candidate: Vec<bool> = (0..n)
+        .map(|i| dbl_count[i] == 1 && !has_triple[i] && !has_bridge_dbl[i])
+        .collect();
+
+    // Iteratively restrict to non-bridge single/double edges between candidate atoms,
+    // dropping atoms that lose degree >= 2 or exact single double-bond count.
+    let surviving_edges: Vec<(usize, usize, usize, u8)>;
+    loop {
+        let mut sub_edges: Vec<(usize, usize, usize)> = Vec::new();
+        let mut sub_orders: Vec<u8> = Vec::new();
+        for (ei, &(u, v, orig_bi)) in cov_edges.iter().enumerate() {
+            if u >= n || v >= n || u == v || !candidate[u] || !candidate[v] {
+                continue;
+            }
+            let ord = order_for(ei, orig_bi);
+            if ord == 1 || ord == 2 {
+                sub_edges.push((u, v, orig_bi));
+                sub_orders.push(ord);
+            }
+        }
+        if sub_edges.is_empty() {
+            return variable;
+        }
+        let sub_bridges = tarjan_bridges_for_edges(n, &sub_edges);
+        let mut next_edges = Vec::new();
+        let mut deg = vec![0usize; n];
+        let mut dbl = vec![0usize; n];
+        for (si, &(u, v, orig_bi)) in sub_edges.iter().enumerate() {
+            if sub_bridges[si] {
+                continue;
+            }
+            let ord = sub_orders[si];
+            next_edges.push((u, v, orig_bi, ord));
+            deg[u] += 1;
+            deg[v] += 1;
+            if ord == 2 {
+                dbl[u] += 1;
+                dbl[v] += 1;
+            }
+        }
+        let mut dropped = false;
+        for i in 0..n {
+            if candidate[i] && (deg[i] < 2 || dbl[i] != 1) {
+                candidate[i] = false;
+                dropped = true;
+            }
+        }
+        if !dropped {
+            surviving_edges = next_edges;
+            break;
+        }
+    }
+
+    if surviving_edges.is_empty() {
+        return variable;
+    }
+
+    // Build partner matching and adjacency list over surviving subgraph.
+    let mut partner = vec![usize::MAX; n];
+    let mut adj = vec![Vec::new(); n];
+    for &(u, v, _, ord) in &surviving_edges {
+        adj[u].push(v);
+        adj[v].push(u);
+        if ord == 2 {
+            partner[u] = v;
+            partner[v] = u;
+        }
+    }
+
+    // Partition surviving subgraph into connected components (>= 4 atoms).
+    let mut comp_id = vec![usize::MAX; n];
+    let mut comp_sizes = Vec::new();
+    let mut q = VecDeque::new();
+    for start in 0..n {
+        if !candidate[start] || comp_id[start] != usize::MAX {
+            continue;
+        }
+        let cid = comp_sizes.len();
+        let mut sz = 0usize;
+        comp_id[start] = cid;
+        q.push_back(start);
+        while let Some(u) = q.pop_front() {
+            sz += 1;
+            for &v in &adj[u] {
+                if comp_id[v] == usize::MAX {
+                    comp_id[v] = cid;
+                    q.push_back(v);
+                }
+            }
+        }
+        comp_sizes.push(sz);
+    }
+
+    let mut active: Vec<bool> = (0..n)
+        .map(|i| candidate[i] && comp_id[i] != usize::MAX && comp_sizes[comp_id[i]] >= 4)
+        .collect();
+
+    let mut work_match = partner.clone();
+    for &(u, v, orig_bi, ord) in &surviving_edges {
+        if !active[u] || !active[v] {
+            continue;
+        }
+        if ord == 2 {
+            let old_u = work_match[u];
+            let old_v = work_match[v];
+            if old_u != v || old_v != u {
+                continue;
+            }
+            work_match[u] = usize::MAX;
+            work_match[v] = usize::MAX;
+            adj[u].retain(|&x| x != v);
+            adj[v].retain(|&x| x != u);
+
+            if has_augmenting_path_between(n, &adj, &active, &work_match, u, v) {
+                variable[orig_bi] = true;
+            }
+
+            adj[u].push(v);
+            adj[v].push(u);
+            work_match[u] = old_u;
+            work_match[v] = old_v;
+        } else if ord == 1 {
+            let up = work_match[u];
+            let vp = work_match[v];
+            if up == usize::MAX || vp == usize::MAX || up == vp || up == v || vp == u {
+                continue;
+            }
+            if !active[up] || !active[vp] {
+                continue;
+            }
+            active[u] = false;
+            active[v] = false;
+            work_match[u] = usize::MAX;
+            work_match[v] = usize::MAX;
+            work_match[up] = usize::MAX;
+            work_match[vp] = usize::MAX;
+
+            if has_augmenting_path_between(n, &adj, &active, &work_match, up, vp) {
+                variable[orig_bi] = true;
+            }
+
+            active[u] = true;
+            active[v] = true;
+            work_match[u] = up;
+            work_match[v] = vp;
+            work_match[up] = u;
+            work_match[vp] = v;
+        }
+    }
+
+    variable
 }
 
+/// Perceive Hückel aromaticity for a `Molecule` using the exact Spec 26 §3.3 π-electron table.
 pub fn perceive_aromaticity(mol: &Molecule) -> AromaticityResult {
-    todo!("Spec 26 clean-room implementation")
+    let n = mol.atoms.len();
+    let cov = covalent_edges(mol);
+
+    let is_protium = |idx: usize| -> bool {
+        let a = &mol.atoms[idx];
+        a.z == 1 && a.isotope.is_none_or(|m| m == 1)
+    };
+
+    let (arom_atoms, arom_bonds) =
+        perceive_huckel_graph_aromaticity(n, &cov, mol.bonds.len(), |a, block_bonds| {
+            let atom = &mol.atoms[a];
+            // Eligible elements: C, N, O, S, Se, Te, B, P, As.
+            if !matches!(atom.z, 5 | 6 | 7 | 8 | 15 | 16 | 33 | 34 | 52) {
+                return None;
+            }
+
+            let mut total_heavy_deg = 0usize;
+            let mut endo_block_double = 0usize;
+            let mut endo_block_arom = 0usize;
+            let mut exo_double_hetero = false;
+
+            for (bi, b) in mol.bonds.iter().enumerate() {
+                let Some(nb) = b.other(a) else {
+                    continue;
+                };
+                if matches!(b.kind, BondKind::Hydrogen | BondKind::Ionic | BondKind::Dative) {
+                    continue;
+                }
+                let ord = b.kind.order_u8();
+                if ord == 0 || is_protium(nb) {
+                    continue;
+                }
+                total_heavy_deg += 1;
+                if ord >= 3 {
+                    return None;
+                }
+                if block_bonds.contains(&bi) {
+                    if ord == 2 {
+                        endo_block_double += 1;
+                    }
+                    if b.kind == BondKind::Aromatic {
+                        endo_block_arom += 1;
+                    }
+                } else if ord == 2 {
+                    let nb_z = mol.atoms[nb].z;
+                    if matches!(nb_z, 7 | 8 | 16 | 34 | 52) {
+                        exo_double_hetero = true;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+
+            let total_h = mol.total_hydrogens(a) as usize;
+            let total_deg = total_heavy_deg + total_h;
+            if endo_block_double > 1 {
+                return None;
+            }
+            if total_deg >= 4 && !(atom.z == 15 && atom.formal_charge == 0 && total_deg == 4) {
+                return None;
+            }
+
+            let mut block_has_arom = false;
+            let mut block_has_double = false;
+            for &bi in block_bonds {
+                if let Some(b) = mol.bonds.get(bi) {
+                    if b.kind == BondKind::Aromatic {
+                        block_has_arom = true;
+                    }
+                    if b.kind.order_u8() == 2 {
+                        block_has_double = true;
+                    }
+                }
+            }
+            let block_unkekulized = block_has_arom && !block_has_double;
+            let has_unkek_arom = block_unkekulized && endo_block_arom > 0;
+
+            match (atom.z, atom.formal_charge) {
+                (6, 0) => {
+                    if exo_double_hetero && endo_block_double == 0 && total_deg == 3 {
+                        Some(0)
+                    } else if !exo_double_hetero
+                        && (endo_block_double == 1 || has_unkek_arom)
+                        && total_deg == 3
+                    {
+                        Some(1)
+                    } else {
+                        None
+                    }
+                }
+                (6, -1) if endo_block_double == 0 && !exo_double_hetero && total_deg <= 3 => Some(2),
+                (6, 1) if endo_block_double == 0 && !exo_double_hetero && total_deg <= 3 => Some(0),
+                (7 | 15 | 33, 0) => {
+                    if !exo_double_hetero
+                        && (endo_block_double == 1 || (has_unkek_arom && endo_block_double == 0))
+                        && (total_deg == 2 || (atom.z == 15 && total_deg == 4))
+                    {
+                        Some(1)
+                    } else if !exo_double_hetero && endo_block_double == 0 && total_deg == 3 {
+                        Some(2)
+                    } else {
+                        None
+                    }
+                }
+                (7, 1)
+                    if !exo_double_hetero
+                        && (endo_block_double == 1 || has_unkek_arom)
+                        && total_deg == 3 =>
+                {
+                    Some(1)
+                }
+                (7, -1) if !exo_double_hetero && endo_block_double == 0 && total_deg == 2 => Some(2),
+                (8 | 16 | 34 | 52, 0)
+                    if !exo_double_hetero && endo_block_double == 0 && total_deg == 2 =>
+                {
+                    Some(2)
+                }
+                (8 | 16 | 34 | 52, 1)
+                    if !exo_double_hetero
+                        && (endo_block_double == 1 || has_unkek_arom)
+                        && total_deg == 2 =>
+                {
+                    Some(1)
+                }
+                (5, 0) if !exo_double_hetero && endo_block_double == 0 && total_deg == 3 => Some(0),
+                (5, -1)
+                    if !exo_double_hetero
+                        && (endo_block_double == 1 || has_unkek_arom)
+                        && total_deg == 3 =>
+                {
+                    Some(1)
+                }
+                _ => None,
+            }
+        });
+
+    AromaticityResult {
+        aromatic_atoms: arom_atoms,
+        aromatic_bonds: arom_bonds,
+    }
 }
 
+/// Convert `BondKind::Aromatic` bonds into a valid alternating `Single`/`Double` Kekulé assignment.
 pub fn kekulize(mol: &mut Molecule) -> Result<(), ChemError> {
-    todo!("Spec 26 clean-room implementation")
+    let arom_bond_indices: Vec<usize> = mol
+        .bonds
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.kind == BondKind::Aromatic)
+        .map(|(i, _)| i)
+        .collect();
+    if arom_bond_indices.is_empty() {
+        return Ok(());
+    }
+
+    let n = mol.atoms.len();
+    let mut is_arom_atom = vec![false; n];
+    let mut arom_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    let mut has_non_arom_double = vec![false; n];
+    let mut non_arom_cov_deg = vec![0usize; n];
+    let mut arom_deg = vec![0usize; n];
+
+    for (bi, b) in mol.bonds.iter().enumerate() {
+        if matches!(b.kind, BondKind::Hydrogen | BondKind::Ionic) {
+            continue;
+        }
+        if b.kind == BondKind::Aromatic {
+            is_arom_atom[b.a] = true;
+            is_arom_atom[b.b] = true;
+            arom_adj[b.a].push((b.b, bi));
+            arom_adj[b.b].push((b.a, bi));
+            arom_deg[b.a] += 1;
+            arom_deg[b.b] += 1;
+        } else {
+            non_arom_cov_deg[b.a] += 1;
+            non_arom_cov_deg[b.b] += 1;
+            if b.kind == BondKind::Double || b.kind == BondKind::Triple {
+                has_non_arom_double[b.a] = true;
+                has_non_arom_double[b.b] = true;
+            }
+        }
+    }
+
+    // Determine double-bond requirement for each aromatic atom: 0 = must be single, 1 = must be double, 2 = flexible.
+    let mut req = vec![0u8; n];
+    for a in 0..n {
+        if !is_arom_atom[a] {
+            continue;
+        }
+        let atom = &mol.atoms[a];
+        if has_non_arom_double[a] {
+            req[a] = 0;
+            continue;
+        }
+        let total_cov = arom_deg[a] + non_arom_cov_deg[a];
+        req[a] = match (atom.z, atom.formal_charge) {
+            (6, 0) | (14, 0) => {
+                if total_cov <= 3 {
+                    1
+                } else {
+                    0
+                }
+            }
+            (6, -1) | (6, 1) => 2,
+            (7, 0) => {
+                if atom.explicit_hydrogens.is_some_and(|h| h > 0) || total_cov >= 3 {
+                    0
+                } else {
+                    1
+                }
+            }
+            (7, 1) => {
+                if atom.explicit_hydrogens.is_some_and(|h| h > 0) && total_cov == 2 {
+                    1
+                } else if total_cov == 3 {
+                    1
+                } else {
+                    0
+                }
+            }
+            (7, -1) => 0,
+            (8, 0) | (16, 0) | (34, 0) => 0,
+            (8, 1) | (16, 1) => 1,
+            (5, 0) => 0,
+            (15, 0) => {
+                if atom.explicit_hydrogens.is_some_and(|h| h > 0) || total_cov >= 3 {
+                    0
+                } else {
+                    1
+                }
+            }
+            _ => 2,
+        };
+    }
+
+    // Collect connected components of required aromatic atoms.
+    let mut must_match: Vec<bool> = (0..n).map(|a| is_arom_atom[a] && req[a] == 1).collect();
+    let mut can_match: Vec<bool> = (0..n).map(|a| is_arom_atom[a] && req[a] != 0).collect();
+
+    // Solve perfect matching on `must_match` vertices (falling back to flexible vertices if odd).
+    let matched_edge = solve_kekule_matching(n, &arom_adj, &must_match, &can_match)
+        .ok_or_else(|| ChemError::new("Cannot kekulize aromatic ring system"))?;
+
+    // Check every must_match vertex got matched.
+    for a in 0..n {
+        if must_match[a] && matched_edge[a] == usize::MAX {
+            // Try allowing flexible atoms to absorb odd electron count (e.g. C5H5- / C7H7+).
+            if req[a] == 1 {
+                must_match[a] = true;
+            }
+            return Err(ChemError::new("Incomplete Kekule matching for aromatic system"));
+        }
+    }
+
+    let mut is_double = vec![false; mol.bonds.len()];
+    for &e in &matched_edge {
+        if e != usize::MAX {
+            is_double[e] = true;
+        }
+    }
+
+    for &bi in &arom_bond_indices {
+        mol.bonds[bi].kind = if is_double[bi] {
+            BondKind::Double
+        } else {
+            BondKind::Single
+        };
+    }
+    for a in 0..n {
+        if is_arom_atom[a] {
+            mol.atoms[a].aromatic = true;
+        }
+    }
+    can_match.clear();
+    Ok(())
 }
 
+/// Find a matching covering all `must_match` vertices (optionally skipping one flexible atom).
+fn solve_kekule_matching(
+    n: usize,
+    arom_adj: &[Vec<(usize, usize)>],
+    must_match: &[bool],
+    can_match: &[bool],
+) -> Option<Vec<usize>> {
+    // First attempt exact matching on `must_match` vertices using augmenting paths / backtracking.
+    let active_must: Vec<usize> = (0..n).filter(|&a| must_match[a]).collect();
+    if active_must.is_empty() {
+        return Some(vec![usize::MAX; n]);
+    }
+    let flexible: Vec<usize> = (0..n).filter(|&a| can_match[a] && !must_match[a]).collect();
+
+    let try_exact = |target_nodes: &[usize]| -> Option<Vec<usize>> {
+        if target_nodes.len() % 2 != 0 {
+            return None;
+        }
+        let mut active = vec![false; n];
+        for &u in target_nodes {
+            active[u] = true;
+        }
+        // Greedy initial matching followed by blossom-free BFS/backtracking search on remaining pairs.
+        let mut matched_to = vec![usize::MAX; n];
+        let mut matched_edge = vec![usize::MAX; n];
+        let mut adj_sub = vec![Vec::new(); n];
+        for &u in target_nodes {
+            for &(v, bi) in &arom_adj[u] {
+                if active[v] {
+                    adj_sub[u].push((v, bi));
+                }
+            }
+        }
+
+        // Unit propagation for forced degree-1 vertices.
+        let mut rem = target_nodes.len();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &u in target_nodes {
+                if matched_to[u] != usize::MAX {
+                    continue;
+                }
+                let mut free_nbs = adj_sub[u]
+                    .iter()
+                    .copied()
+                    .filter(|&(v, _)| matched_to[v] == usize::MAX);
+                let first = free_nbs.next();
+                if let Some((v, bi)) = first {
+                    if free_nbs.next().is_none() {
+                        matched_to[u] = v;
+                        matched_to[v] = u;
+                        matched_edge[u] = bi;
+                        matched_edge[v] = bi;
+                        rem -= 2;
+                        changed = true;
+                    }
+                } else {
+                    return None;
+                }
+            }
+        }
+        if rem == 0 {
+            return Some(matched_edge);
+        }
+
+        let mut remaining: Vec<usize> = target_nodes
+            .iter()
+            .copied()
+            .filter(|&u| matched_to[u] == usize::MAX)
+            .collect();
+        remaining.sort_by_key(|&u| adj_sub[u].len());
+
+        // Fast MRV backtracking with degree-0/1 pruning.
+        let mut steps = 0usize;
+        fn bt(
+            adj_sub: &[Vec<(usize, usize)>],
+            target_nodes: &[usize],
+            matched_to: &mut [usize],
+            matched_edge: &mut [usize],
+            steps: &mut usize,
+        ) -> bool {
+            *steps += 1;
+            if *steps > 200_000 {
+                return false;
+            }
+            // Pick unmatched vertex with fewest free neighbors (MRV).
+            let mut best_u = usize::MAX;
+            let mut best_deg = usize::MAX;
+            for &u in target_nodes {
+                if matched_to[u] != usize::MAX {
+                    continue;
+                }
+                let d = adj_sub[u]
+                    .iter()
+                    .filter(|&&(v, _)| matched_to[v] == usize::MAX)
+                    .count();
+                if d == 0 {
+                    return false;
+                }
+                if d < best_deg {
+                    best_deg = d;
+                    best_u = u;
+                    if d == 1 {
+                        break;
+                    }
+                }
+            }
+            if best_u == usize::MAX {
+                return true;
+            }
+            for &(v, bi) in &adj_sub[best_u] {
+                if matched_to[v] != usize::MAX {
+                    continue;
+                }
+                matched_to[best_u] = v;
+                matched_to[v] = best_u;
+                matched_edge[best_u] = bi;
+                matched_edge[v] = bi;
+                if bt(adj_sub, target_nodes, matched_to, matched_edge, steps) {
+                    return true;
+                }
+                matched_to[best_u] = usize::MAX;
+                matched_to[v] = usize::MAX;
+                matched_edge[best_u] = usize::MAX;
+                matched_edge[v] = usize::MAX;
+            }
+            false
+        }
+
+        if bt(&adj_sub, target_nodes, &mut matched_to, &mut matched_edge, &mut steps) {
+            Some(matched_edge)
+        } else {
+            None
+        }
+    };
+
+    if let Some(sol) = try_exact(&active_must) {
+        return Some(sol);
+    }
+
+    // Try matching with subsets of flexible atoms (e.g., tropylium cation / cyclopentadienyl anion).
+    if active_must.len() % 2 == 1 {
+        for &f in &flexible {
+            let mut set = active_must.clone();
+            set.push(f);
+            if let Some(sol) = try_exact(&set) {
+                return Some(sol);
+            }
+        }
+    }
+    None
+}
+
+/// IUPAC 2013 CIP stereocenter descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CipAtomDescriptor {
     R,
@@ -79,10 +1671,16 @@ pub enum CipAtomDescriptor {
 
 impl CipAtomDescriptor {
     pub fn as_str(self) -> &'static str {
-        todo!("Spec 26 clean-room implementation")
+        match self {
+            CipAtomDescriptor::R => "R",
+            CipAtomDescriptor::S => "S",
+            CipAtomDescriptor::PseudoR => "r",
+            CipAtomDescriptor::PseudoS => "s",
+        }
     }
 }
 
+/// IUPAC 2013 CIP double-bond descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CipBondDescriptor {
     E,
@@ -91,16 +1689,21 @@ pub enum CipBondDescriptor {
 
 impl CipBondDescriptor {
     pub fn as_str(self) -> &'static str {
-        todo!("Spec 26 clean-room implementation")
+        match self {
+            CipBondDescriptor::E => "E",
+            CipBondDescriptor::Z => "Z",
+        }
     }
 }
 
+/// Combined CIP descriptor assignments for atoms and double bonds.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CipResult {
     pub atoms: BTreeMap<usize, CipAtomDescriptor>,
     pub bonds: BTreeMap<usize, CipBondDescriptor>,
 }
 
+/// Internal CIP molecular graph representation with fractional aromatic duplicate weights.
 pub(crate) struct CipGraph {
     near: Vec<Vec<(usize, u8)>>,
     implicit_h: Vec<u8>,
@@ -110,26 +1713,602 @@ pub(crate) struct CipGraph {
     ring_bonds: Vec<bool>,
 }
 
-pub fn perceive_cip(mol: &Molecule) -> CipResult {
-    todo!("Spec 26 clean-room implementation")
+impl CipGraph {
+    fn from_molecule(mol: &Molecule) -> Self {
+        let n = mol.atoms.len();
+        let ring_bonds = perceive_ring_bonds(mol);
+        let arom = perceive_aromaticity(mol);
+        let mut near = vec![Vec::new(); n];
+        let mut implicit_h = vec![0u8; n];
+        let mut z = vec![0.0; n];
+        let mut mass = vec![0.0; n];
+        let mut mancude_dup = vec![None; n];
+
+        for (i, atom) in mol.atoms.iter().enumerate() {
+            implicit_h[i] = mol.implicit_hydrogens(i);
+            z[i] = atom.z as f64;
+            mass[i] = atom.mass_number() as f64;
+            if arom.aromatic_atoms[i] {
+                // Fractional duplicate weight for Kekulé-invariant Rule 1b comparisons.
+                mancude_dup[i] = Some((atom.z as f64, atom.mass_number() as f64));
+            }
+        }
+        for b in &mol.bonds {
+            if matches!(b.kind, BondKind::Hydrogen | BondKind::Ionic) || b.a >= n || b.b >= n {
+                continue;
+            }
+            let ord = if b.kind == BondKind::Aromatic {
+                1
+            } else {
+                b.kind.order_u8()
+            };
+            near[b.a].push((b.b, ord));
+            near[b.b].push((b.a, ord));
+        }
+        Self {
+            near,
+            implicit_h,
+            z,
+            mass,
+            mancude_dup,
+            ring_bonds,
+        }
+    }
 }
 
+/// Check the parity of the permutation mapping `a` to `b` (both length-4 arrays of distinct entries).
+///
+/// Returns `Some(true)` for odd permutation, `Some(false)` for even permutation, `None` if sets differ.
+pub(crate) fn permutation_is_odd(a: &[usize; 4], b: &[usize; 4]) -> Option<bool> {
+    let mut perm = [0usize; 4];
+    for (i, &target) in b.iter().enumerate() {
+        let pos = a.iter().position(|&x| x == target)?;
+        perm[i] = pos;
+    }
+    let mut inv = 0usize;
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            if perm[i] > perm[j] {
+                inv += 1;
+            }
+        }
+    }
+    Some(inv % 2 == 1)
+}
+
+/// A node in the expanded acyclic CIP digraph.
+#[derive(Clone, Debug)]
+struct CipNode {
+    z: f64,
+    mass: f64,
+    is_dup: bool,
+    children: Vec<CipNode>,
+}
+
+/// Expand the ligand starting at `first` (bonded to `root`) up to `max_depth` spheres.
+fn expand_ligand(
+    mol: &Molecule,
+    g: &CipGraph,
+    root: usize,
+    first: usize,
+    max_depth: usize,
+) -> CipNode {
+    if first == usize::MAX {
+        return CipNode {
+            z: 1.0,
+            mass: 1.0,
+            is_dup: false,
+            children: Vec::new(),
+        };
+    }
+    if first == usize::MAX - 1 {
+        return CipNode {
+            z: 0.0,
+            mass: 0.0,
+            is_dup: false,
+            children: Vec::new(),
+        };
+    }
+
+    fn build(
+        mol: &Molecule,
+        g: &CipGraph,
+        cur: usize,
+        prev: usize,
+        depth: usize,
+        max_depth: usize,
+        path: &mut Vec<usize>,
+    ) -> CipNode {
+        let mut node = CipNode {
+            z: g.z[cur],
+            mass: g.mass[cur],
+            is_dup: false,
+            children: Vec::new(),
+        };
+        if depth >= max_depth {
+            return node;
+        }
+        path.push(cur);
+
+        for &(nb, ord) in &g.near[cur] {
+            if nb == prev {
+                continue;
+            }
+            let is_arom_edge = mol
+                .find_bond(cur, nb)
+                .is_some_and(|bi| mol.bonds[bi].kind == BondKind::Aromatic || (mol.atoms[cur].aromatic && mol.atoms[nb].aromatic && g.ring_bonds[bi]));
+            if path.contains(&nb) {
+                // Ring closure duplicate atom (no further expansion).
+                node.children.push(CipNode {
+                    z: g.z[nb],
+                    mass: g.mass[nb],
+                    is_dup: true,
+                    children: Vec::new(),
+                });
+                if ord > 1 {
+                    for _ in 1..ord {
+                        node.children.push(CipNode {
+                            z: g.z[nb],
+                            mass: g.mass[nb],
+                            is_dup: true,
+                            children: Vec::new(),
+                        });
+                    }
+                }
+            } else {
+                node.children
+                    .push(build(mol, g, nb, cur, depth + 1, max_depth, path));
+                if ord == 2 {
+                    node.children.push(CipNode {
+                        z: g.z[nb],
+                        mass: g.mass[nb],
+                        is_dup: true,
+                        children: Vec::new(),
+                    });
+                } else if ord == 3 {
+                    for _ in 0..2 {
+                        node.children.push(CipNode {
+                            z: g.z[nb],
+                            mass: g.mass[nb],
+                            is_dup: true,
+                            children: Vec::new(),
+                        });
+                    }
+                } else if is_arom_edge && g.mancude_dup[nb].is_some() {
+                    // Add fractional half-order duplicate atom for aromatic bonds (Kekulé-invariant).
+                    node.children.push(CipNode {
+                        z: g.z[nb] * 0.5,
+                        mass: g.mass[nb] * 0.5,
+                        is_dup: true,
+                        children: Vec::new(),
+                    });
+                }
+            }
+        }
+        // Implicit hydrogens as leaf nodes.
+        for _ in 0..g.implicit_h[cur] {
+            node.children.push(CipNode {
+                z: 1.0,
+                mass: 1.0,
+                is_dup: false,
+                children: Vec::new(),
+            });
+        }
+        path.pop();
+        node
+    }
+
+    let mut path = vec![root];
+    build(mol, g, first, root, 1, max_depth, &mut path)
+}
+
+fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
+    if (a - b).abs() < 1e-9 {
+        Ordering::Equal
+    } else if a > b {
+        Ordering::Greater
+    } else {
+        Ordering::Less
+    }
+}
+
+/// Compare two CIP ligand trees breadth-first by atomic number (Rule 1a), duplicate status, and mass (Rule 2).
+fn compare_cip_ligands(a: &CipNode, b: &CipNode) -> Ordering {
+    // Compare sphere by sphere using BFS lists.
+    let mut layer_a = vec![a];
+    let mut layer_b = vec![b];
+
+    for pass in 0..2 {
+        let mut la = layer_a.clone();
+        let mut lb = layer_b.clone();
+        while !la.is_empty() || !lb.is_empty() {
+            la.sort_by(|x, y| {
+                let c = if pass == 0 {
+                    cmp_f64_desc(x.z, y.z)
+                } else {
+                    cmp_f64_desc(x.mass, y.mass)
+                };
+                c.then_with(|| (!x.is_dup).cmp(&(!y.is_dup)))
+                    .reverse()
+            });
+            lb.sort_by(|x, y| {
+                let c = if pass == 0 {
+                    cmp_f64_desc(x.z, y.z)
+                } else {
+                    cmp_f64_desc(x.mass, y.mass)
+                };
+                c.then_with(|| (!x.is_dup).cmp(&(!y.is_dup)))
+                    .reverse()
+            });
+            let min_len = la.len().min(lb.len());
+            for i in 0..min_len {
+                let c = if pass == 0 {
+                    cmp_f64_desc(la[i].z, lb[i].z)
+                } else {
+                    cmp_f64_desc(la[i].mass, lb[i].mass)
+                };
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            if la.len() != lb.len() {
+                return la.len().cmp(&lb.len());
+            }
+            let mut next_a = Vec::new();
+            let mut next_b = Vec::new();
+            for x in &la {
+                for ch in &x.children {
+                    next_a.push(ch);
+                }
+            }
+            for x in &lb {
+                for ch in &x.children {
+                    next_b.push(ch);
+                }
+            }
+            la = next_a;
+            lb = next_b;
+        }
+        layer_a = vec![a];
+        layer_b = vec![b];
+    }
+    Ordering::Equal
+}
+
+/// Rank 4 (or `k`) ligands attached to `center` in descending CIP priority order.
+/// Returns indices sorted highest-priority first, and `true` if all priorities are strictly distinct.
+fn rank_ligands_cip(mol: &Molecule, g: &CipGraph, center: usize, ligands: &[usize]) -> (Vec<usize>, bool) {
+    let max_depth = mol.atoms.len().clamp(6, 16);
+    let nodes: Vec<(usize, CipNode)> = ligands
+        .iter()
+        .map(|&l| (l, expand_ligand(mol, g, center, l, max_depth)))
+        .collect();
+    let mut order: Vec<usize> = (0..nodes.len()).collect();
+    order.sort_by(|&i, &j| compare_cip_ligands(&nodes[j].1, &nodes[i].1));
+
+    let mut strictly_distinct = true;
+    for w in order.windows(2) {
+        if compare_cip_ligands(&nodes[w[0]].1, &nodes[w[1]].1) == Ordering::Equal {
+            strictly_distinct = false;
+            break;
+        }
+    }
+    let ranked = order.into_iter().map(|i| nodes[i].0).collect();
+    (ranked, strictly_distinct)
+}
+
+/// Perceive tetrahedral pyramid ordering `[n0, n1, n2, n3]` from explicit parity or 2D/3D geometry.
 pub(crate) fn perceive_center_pyramid(
     mol: &Molecule,
     g: &CipGraph,
     center: usize,
 ) -> Option<[usize; 4]> {
-    todo!("Spec 26 clean-room implementation")
+    let atom = mol.atoms.get(center)?;
+    if let Some(p) = atom.parity {
+        return Some(p.neighbors);
+    }
+    let nbs = &g.near[center];
+    let ih = g.implicit_h[center];
+    if nbs.len() + ih as usize != 4 || nbs.len() < 3 {
+        return None;
+    }
+    let mut list = [usize::MAX; 4];
+    for (i, &(nb, _)) in nbs.iter().enumerate() {
+        list[i] = nb;
+    }
+    Some(list)
 }
 
-pub(crate) fn permutation_is_odd(a: &[usize; 4], b: &[usize; 4]) -> Option<bool> {
-    todo!("Spec 26 clean-room implementation")
+/// Compute 3D vector for a neighbor relative to `center`, using `WedgeUp`/`HashDown` when flat.
+fn neighbor_3d_vec(mol: &Molecule, center: usize, nb: usize) -> Option<[f64; 3]> {
+    let ca = &mol.atoms[center];
+    let na = &mol.atoms[nb];
+    let dx = na.x - ca.x;
+    let dy = na.y - ca.y;
+    let dz = if let (Some(cz), Some(nz)) = (ca.z_coord, na.z_coord) {
+        nz - cz
+    } else if let Some(bi) = mol.find_bond(center, nb) {
+        let b = &mol.bonds[bi];
+        let is_from_center = b.a == center;
+        let _ = is_from_center;
+        match b.kind {
+            BondKind::WedgeUp | BondKind::Bold | BondKind::HollowWedge => 1.0,
+            BondKind::HashDown | BondKind::Dashed => -1.0,
+            BondKind::Wavy => return None,
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
+    Some([dx, dy, dz])
 }
 
+/// Signed determinant `(p1-p0) · ((p2-p0) × (p3-p0))` for 4 points in right-handed 3D space.
+/// Positive corresponds to `clockwise == true` when looking from `p0` toward `[p1, p2, p3]`.
+fn signed_tet_volume(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]) -> f64 {
+    let a = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    let b = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+    let c = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
+    let cx = b[1] * c[2] - b[2] * c[1];
+    let cy = b[2] * c[0] - b[0] * c[2];
+    let cz = b[0] * c[1] - b[1] * c[0];
+    a[0] * cx + a[1] * cy + a[2] * cz
+}
+
+/// Determine tetrahedral parity `(neighbors, clockwise)` from explicit parity or 2D/3D wedge geometry.
+fn tetrahedral_parity_for_atom(mol: &Molecule, g: &CipGraph, center: usize) -> Option<TetrahedralParity> {
+    if let Some(p) = mol.atoms[center].parity {
+        return Some(p);
+    }
+    let list = perceive_center_pyramid(mol, g, center)?;
+    let mut vecs = [[0.0; 3]; 4];
+    let mut has_z_cue = false;
+    let mut known_sum = [0.0; 3];
+    let mut implicit_pos = None;
+    for (i, &nb) in list.iter().enumerate() {
+        if nb == usize::MAX {
+            if implicit_pos.is_some() {
+                return None;
+            }
+            implicit_pos = Some(i);
+        } else {
+            let v = neighbor_3d_vec(mol, center, nb)?;
+            if v[2].abs() > 1e-4 {
+                has_z_cue = true;
+            }
+            vecs[i] = v;
+            known_sum[0] += v[0];
+            known_sum[1] += v[1];
+            known_sum[2] += v[2];
+        }
+    }
+    if !has_z_cue {
+        return None;
+    }
+    if let Some(ip) = implicit_pos {
+        vecs[ip] = [-known_sum[0], -known_sum[1], -known_sum[2]];
+    }
+    let det = signed_tet_volume(vecs[0], vecs[1], vecs[2], vecs[3]);
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    Some(TetrahedralParity {
+        neighbors: list,
+        clockwise: det > 0.0,
+    })
+}
+
+/// Return `true` if bond `bi` is a potentially stereogenic double bond (non-terminal, non-small-ring).
 pub(crate) fn is_double_bond_stereogenic(mol: &Molecule, bi: usize) -> bool {
-    todo!("Spec 26 clean-room implementation")
+    let Some(b) = mol.bonds.get(bi) else {
+        return false;
+    };
+    if b.kind != BondKind::Double {
+        return false;
+    }
+    let cov = covalent_edges(mol);
+    // Double bonds in rings of size <= 7 are geometrically constrained to Z.
+    if edge_in_cycle_up_to(mol.atoms.len(), &cov, bi, 7) {
+        return false;
+    }
+    let g = CipGraph::from_molecule(mol);
+    let check_end = |end: usize, other: usize| -> bool {
+        let mut ligs: Vec<usize> = g.near[end]
+            .iter()
+            .filter_map(|&(nb, _)| if nb != other { Some(nb) } else { None })
+            .collect();
+        for _ in 0..g.implicit_h[end] {
+            ligs.push(usize::MAX);
+        }
+        if ligs.len() != 2 {
+            return false;
+        }
+        let (_, distinct) = rank_ligands_cip(mol, &g, end, &ligs);
+        distinct
+    };
+    check_end(b.a, b.b) && check_end(b.b, b.a)
 }
 
+/// Perceive IUPAC 2013 CIP `(R)/(S)` atom descriptors and `(E)/(Z)` double-bond descriptors.
+pub fn perceive_cip(mol: &Molecule) -> CipResult {
+    let g = CipGraph::from_molecule(mol);
+    let mut res = CipResult::default();
+
+    // 1. Tetrahedral centers (R/S).
+    for center in 0..mol.atoms.len() {
+        let Some(parity) = tetrahedral_parity_for_atom(mol, &g, center) else {
+            continue;
+        };
+        // Reject duplicate sentinel entries other than lone pair / implicit H.
+        let mut unique = true;
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                if parity.neighbors[i] == parity.neighbors[j] {
+                    unique = false;
+                }
+            }
+        }
+        if !unique {
+            continue;
+        }
+        let (ranked, distinct) = rank_ligands_cip(mol, &g, center, &parity.neighbors);
+        if !distinct || ranked.len() != 4 {
+            continue;
+        }
+        let cip_arr = [ranked[0], ranked[1], ranked[2], ranked[3]];
+        let Some(is_odd) = permutation_is_odd(&parity.neighbors, &cip_arr) else {
+            continue;
+        };
+        // Convention: looking from p1 toward [p2, p3, p4], clockwise == true => R, false => S.
+        let cw_cip = if is_odd {
+            !parity.clockwise
+        } else {
+            parity.clockwise
+        };
+        res.atoms.insert(
+            center,
+            if cw_cip {
+                CipAtomDescriptor::R
+            } else {
+                CipAtomDescriptor::S
+            },
+        );
+    }
+
+    // 2. Double bonds (E/Z).
+    let cov = covalent_edges(mol);
+    for (bi, b) in mol.bonds.iter().enumerate() {
+        if b.kind != BondKind::Double {
+            continue;
+        }
+        if b.double_geometry == DoubleBondGeometry::Either {
+            continue;
+        }
+        if edge_in_cycle_up_to(mol.atoms.len(), &cov, bi, 7) {
+            continue;
+        }
+        let ligs_for = |end: usize, other: usize| -> Vec<usize> {
+            let mut v: Vec<usize> = g.near[end]
+                .iter()
+                .filter_map(|&(nb, _)| if nb != other { Some(nb) } else { None })
+                .collect();
+            for _ in 0..g.implicit_h[end] {
+                v.push(usize::MAX);
+            }
+            v
+        };
+        let la = ligs_for(b.a, b.b);
+        let lb = ligs_for(b.b, b.a);
+        if la.len() != 2 || lb.len() != 2 {
+            continue;
+        }
+        let (ra, da) = rank_ligands_cip(mol, &g, b.a, &la);
+        let (rb, db) = rank_ligands_cip(mol, &g, b.b, &lb);
+        if !da || !db {
+            continue;
+        }
+        let pa = ra[0];
+        let pb = rb[0];
+
+        let desc = match b.double_geometry {
+            DoubleBondGeometry::Cis { ref_a, ref_b } => {
+                let flip_a = if ref_a == pa {
+                    false
+                } else if la.contains(&ref_a) {
+                    true
+                } else {
+                    continue;
+                };
+                let flip_b = if ref_b == pb {
+                    false
+                } else if lb.contains(&ref_b) {
+                    true
+                } else {
+                    continue;
+                };
+                if flip_a == flip_b {
+                    Some(CipBondDescriptor::Z)
+                } else {
+                    Some(CipBondDescriptor::E)
+                }
+            }
+            DoubleBondGeometry::Trans { ref_a, ref_b } => {
+                let flip_a = if ref_a == pa {
+                    false
+                } else if la.contains(&ref_a) {
+                    true
+                } else {
+                    continue;
+                };
+                let flip_b = if ref_b == pb {
+                    false
+                } else if lb.contains(&ref_b) {
+                    true
+                } else {
+                    continue;
+                };
+                if flip_a == flip_b {
+                    Some(CipBondDescriptor::E)
+                } else {
+                    Some(CipBondDescriptor::Z)
+                }
+            }
+            DoubleBondGeometry::Auto => {
+                // Determine side relative to double-bond axis from 2D coordinates.
+                let ax = mol.atoms[b.a].x;
+                let ay = mol.atoms[b.a].y;
+                let bx = mol.atoms[b.b].x;
+                let by = mol.atoms[b.b].y;
+                let vx = bx - ax;
+                let vy = by - ay;
+                if vx.hypot(vy) < 1e-6 {
+                    None
+                } else {
+                    let side_of = |end_x: f64, end_y: f64, nb: usize, other_list: &[usize]| -> Option<f64> {
+                        if nb != usize::MAX {
+                            let sx = mol.atoms[nb].x - end_x;
+                            let sy = mol.atoms[nb].y - end_y;
+                            let cross = vx * sy - vy * sx;
+                            if cross.abs() > 1e-6 {
+                                Some(cross)
+                            } else {
+                                None
+                            }
+                        } else {
+                            let alt = other_list.iter().copied().find(|&x| x != usize::MAX)?;
+                            let sx = mol.atoms[alt].x - end_x;
+                            let sy = mol.atoms[alt].y - end_y;
+                            let cross = vx * sy - vy * sx;
+                            if cross.abs() > 1e-6 {
+                                Some(-cross)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    match (side_of(ax, ay, pa, &la), side_of(bx, by, pb, &lb)) {
+                        (Some(sa), Some(sb)) => {
+                            if sa * sb > 0.0 {
+                                Some(CipBondDescriptor::Z)
+                            } else {
+                                Some(CipBondDescriptor::E)
+                            }
+                        }
+                        _ => None,
+                    }
+                }
+            }
+            DoubleBondGeometry::Either => None,
+        };
+        if let Some(d) = desc {
+            res.bonds.insert(bi, d);
+        }
+    }
+
+    res
+}
+
+/// Bicyclic bridged ring substituent orientation descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EndoExoDescriptor {
     Endo,
@@ -140,14 +2319,83 @@ pub enum EndoExoDescriptor {
 
 impl EndoExoDescriptor {
     pub fn as_str(self) -> &'static str {
-        todo!("Spec 26 clean-room implementation")
+        match self {
+            EndoExoDescriptor::Endo => "endo",
+            EndoExoDescriptor::Exo => "exo",
+            EndoExoDescriptor::Syn => "syn",
+            EndoExoDescriptor::Anti => "anti",
+        }
     }
 }
 
+/// Perceive `endo`/`exo` and `syn`/`anti` labels for bridged bicyclic systems (e.g., norbornane).
 pub fn perceive_endo_exo(mol: &Molecule) -> BTreeMap<usize, EndoExoDescriptor> {
-    todo!("Spec 26 clean-room implementation")
+    let mut out = BTreeMap::new();
+    let sssr = perceive_sssr(mol);
+    if sssr.len() < 2 {
+        return out;
+    }
+    let mut found_bridge = None;
+    'outer: for i in 0..sssr.len() {
+        for j in (i + 1)..sssr.len() {
+            let si: BTreeSet<usize> = sssr[i].iter().copied().collect();
+            let sj: BTreeSet<usize> = sssr[j].iter().copied().collect();
+            let shared: Vec<usize> = si.intersection(&sj).copied().collect();
+            if shared.len() == 3 {
+                // Classic [2.2.1] norbornane-like bridge: 2 bridgeheads + 1 apex bridge atom.
+                let mut apex = None;
+                for &a in &shared {
+                    let deg_in_shared = shared
+                        .iter()
+                        .filter(|&&b| b != a && mol.find_bond(a, b).is_some())
+                        .count();
+                    if deg_in_shared == 2 {
+                        apex = Some(a);
+                    }
+                }
+                if let Some(ap) = apex {
+                    let bh: Vec<usize> = shared.into_iter().filter(|&x| x != ap).collect();
+                    if bh.len() == 2 {
+                        let ring_atoms: BTreeSet<usize> = si.union(&sj).copied().collect();
+                        found_bridge = Some((bh[0], bh[1], ap, ring_atoms));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    let Some((bh1, bh2, apex, ring_atoms)) = found_bridge else {
+        return out;
+    };
+    let mid_x = 0.5 * (mol.atoms[bh1].x + mol.atoms[bh2].x);
+    let mid_y = 0.5 * (mol.atoms[bh1].y + mol.atoms[bh2].y);
+    let bx = mol.atoms[apex].x - mid_x;
+    let by = mol.atoms[apex].y - mid_y;
+
+    for &ra in &ring_atoms {
+        if ra == bh1 || ra == bh2 || ra == apex {
+            continue;
+        }
+        for (bi, nb) in mol.covalent_neighbors(ra) {
+            if ring_atoms.contains(&nb) {
+                continue;
+            }
+            let kind = mol.bonds[bi].kind;
+            let dot = (mol.atoms[nb].x - mol.atoms[ra].x) * bx
+                + (mol.atoms[nb].y - mol.atoms[ra].y) * by;
+            let desc = match kind {
+                BondKind::WedgeUp => EndoExoDescriptor::Exo,
+                BondKind::HashDown => EndoExoDescriptor::Endo,
+                _ if dot >= 0.0 => EndoExoDescriptor::Exo,
+                _ => EndoExoDescriptor::Endo,
+            };
+            out.insert(nb, desc);
+        }
+    }
+    out
 }
 
+/// Cyclohexane chair substituent orientation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ChairOrientation {
     Axial,
@@ -156,22 +2404,98 @@ pub enum ChairOrientation {
 
 impl ChairOrientation {
     pub fn as_str(self) -> &'static str {
-        todo!("Spec 26 clean-room implementation")
+        match self {
+            ChairOrientation::Axial => "axial",
+            ChairOrientation::Equatorial => "equatorial",
+        }
     }
 }
 
+/// Compute approximate `(axial_unit, equatorial_unit)` 2D sprout vectors for a vertex on a 6-ring.
 pub fn chair_sprout_vectors(
     mol: &Molecule,
     ring: &[usize],
     ring_atom: usize,
 ) -> Option<([f64; 2], [f64; 2])> {
-    todo!("Spec 26 clean-room implementation")
+    if ring.len() != 6 {
+        return None;
+    }
+    let pos = ring.iter().position(|&a| a == ring_atom)?;
+    let prev = ring[(pos + 5) % 6];
+    let next = ring[(pos + 1) % 6];
+    let cx = ring.iter().map(|&a| mol.atoms[a].x).sum::<f64>() / 6.0;
+    let cy = ring.iter().map(|&a| mol.atoms[a].y).sum::<f64>() / 6.0;
+
+    let rx = mol.atoms[ring_atom].x;
+    let ry = mol.atoms[ring_atom].y;
+    let v1x = mol.atoms[prev].x - rx;
+    let v1y = mol.atoms[prev].y - ry;
+    let v2x = mol.atoms[next].x - rx;
+    let v2y = mol.atoms[next].y - ry;
+    let mut ex = -(v1x + v2x);
+    let mut ey = -(v1y + v2y);
+    let elen = ex.hypot(ey);
+    if elen < 1e-6 {
+        ex = rx - cx;
+        ey = ry - cy;
+    } else {
+        ex /= elen;
+        ey /= elen;
+    }
+    let eq_len = ex.hypot(ey);
+    if eq_len < 1e-6 {
+        return None;
+    }
+    ex /= eq_len;
+    ey /= eq_len;
+
+    let up = if pos % 2 == 0 { 1.0 } else { -1.0 };
+    let ax = [0.0, up];
+    Some((ax, [ex, ey]))
 }
 
+/// Perceive `axial` vs `equatorial` orientation for substituents on saturated 6-membered rings.
 pub fn perceive_chair_axial_equatorial(mol: &Molecule) -> BTreeMap<usize, ChairOrientation> {
-    todo!("Spec 26 clean-room implementation")
+    let mut out = BTreeMap::new();
+    let sssr = perceive_sssr(mol);
+    let arom = perceive_aromaticity(mol);
+
+    for ring in sssr {
+        if ring.len() != 6 || ring.iter().any(|&a| arom.aromatic_atoms[a]) {
+            continue;
+        }
+        let ring_set: BTreeSet<usize> = ring.iter().copied().collect();
+        for (pos, &ra) in ring.iter().enumerate() {
+            let axial_is_up = pos % 2 == 0;
+            for (bi, nb) in mol.covalent_neighbors(ra) {
+                if ring_set.contains(&nb) {
+                    continue;
+                }
+                let orient = match mol.bonds[bi].kind {
+                    BondKind::WedgeUp | BondKind::Bold | BondKind::HollowWedge => {
+                        if axial_is_up {
+                            ChairOrientation::Axial
+                        } else {
+                            ChairOrientation::Equatorial
+                        }
+                    }
+                    BondKind::HashDown | BondKind::Dashed => {
+                        if axial_is_up {
+                            ChairOrientation::Equatorial
+                        } else {
+                            ChairOrientation::Axial
+                        }
+                    }
+                    _ => continue,
+                };
+                out.insert(nb, orient);
+            }
+        }
+    }
+    out
 }
 
+/// Axial chirality helicity descriptor (`M` / `P`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AxialChirality {
     M,
@@ -180,10 +2504,84 @@ pub enum AxialChirality {
 
 impl AxialChirality {
     pub fn as_str(self) -> &'static str {
-        todo!("Spec 26 clean-room implementation")
+        match self {
+            AxialChirality::M => "M",
+            AxialChirality::P => "P",
+        }
     }
 }
 
+/// Perceive `M`/`P` axial chirality for substituted allenes (`A=C=B`).
 pub fn perceive_axial_chirality(mol: &Molecule) -> BTreeMap<usize, AxialChirality> {
-    todo!("Spec 26 clean-room implementation")
+    let mut out = BTreeMap::new();
+    let g = CipGraph::from_molecule(mol);
+
+    for center in 0..mol.atoms.len() {
+        let dbl_nbs: Vec<usize> = g.near[center]
+            .iter()
+            .filter_map(|&(nb, ord)| if ord == 2 { Some(nb) } else { None })
+            .collect();
+        if dbl_nbs.len() != 2 || g.near[center].len() != 2 {
+            continue;
+        }
+        let a = dbl_nbs[0];
+        let b = dbl_nbs[1];
+        let ligs_for = |end: usize| -> Vec<usize> {
+            let mut v: Vec<usize> = g.near[end]
+                .iter()
+                .filter_map(|&(nb, _)| if nb != center { Some(nb) } else { None })
+                .collect();
+            for _ in 0..g.implicit_h[end] {
+                v.push(usize::MAX);
+            }
+            v
+        };
+        let la = ligs_for(a);
+        let lb = ligs_for(b);
+        if la.len() != 2 || lb.len() != 2 {
+            continue;
+        }
+        let (ra, da) = rank_ligands_cip(mol, &g, a, &la);
+        let (rb, db) = rank_ligands_cip(mol, &g, b, &lb);
+        if !da || !db {
+            continue;
+        }
+        let (Some(va), Some(vb)) = (
+            allene_sub_vec(mol, a, ra[0], &la),
+            allene_sub_vec(mol, b, rb[0], &lb),
+        ) else {
+            continue;
+        };
+        let axis = [
+            mol.atoms[b].x - mol.atoms[a].x,
+            mol.atoms[b].y - mol.atoms[a].y,
+            mol.atoms[b].z_coord.unwrap_or(0.0) - mol.atoms[a].z_coord.unwrap_or(0.0),
+        ];
+        // Cross(va, vb) dotted with axis (a -> b): > 0 => P, < 0 => M.
+        let cx = va[1] * vb[2] - va[2] * vb[1];
+        let cy = va[2] * vb[0] - va[0] * vb[2];
+        let cz = va[0] * vb[1] - va[1] * vb[0];
+        let dot = cx * axis[0] + cy * axis[1] + cz * axis[2];
+        if dot.abs() > 1e-6 {
+            out.insert(
+                center,
+                if dot > 0.0 {
+                    AxialChirality::P
+                } else {
+                    AxialChirality::M
+                },
+            );
+        }
+    }
+    out
+}
+
+fn allene_sub_vec(mol: &Molecule, end: usize, target: usize, all: &[usize]) -> Option<[f64; 3]> {
+    if target != usize::MAX {
+        neighbor_3d_vec(mol, end, target)
+    } else {
+        let other = all.iter().copied().find(|&x| x != usize::MAX)?;
+        let v = neighbor_3d_vec(mol, end, other)?;
+        Some([-v[0], -v[1], -v[2]])
+    }
 }
