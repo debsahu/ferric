@@ -7,7 +7,7 @@ use super::graph::{
     atomic_number_from_symbol, symbol_from_atomic_number, Atom, BondKind, ChemError,
     DoubleBondGeometry, Molecule, Radical,
 };
-use super::stereo::kekulize;
+use super::stereo::{is_double_bond_stereogenic, kekulize};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -817,11 +817,13 @@ pub fn write_mol_v2000(mol: &Molecule) -> Result<String, ChemError> {
         }
     }
 
-    for b in &work.bonds {
+    for (bi, b) in work.bonds.iter().enumerate() {
         let (btype, stereo) = match b.kind {
             BondKind::Single => (1, 0),
             BondKind::Double => {
-                let st = if b.double_geometry == DoubleBondGeometry::Either {
+                let st = if b.double_geometry == DoubleBondGeometry::Either
+                    && is_double_bond_stereogenic(&work, bi)
+                {
                     3
                 } else {
                     0
@@ -981,7 +983,9 @@ pub fn write_mol_v3000(mol: &Molecule) -> String {
             BondKind::Single => (1, 0),
             BondKind::Double => (
                 2,
-                if b.double_geometry == DoubleBondGeometry::Either {
+                if b.double_geometry == DoubleBondGeometry::Either
+                    && is_double_bond_stereogenic(&work, i)
+                {
                     2
                 } else {
                     0
@@ -1049,21 +1053,37 @@ pub fn write_mol_v3000(mol: &Molecule) -> String {
 }
 
 /// Sanitize an SDF property value so embedded `$$$$`, blank lines, or lines starting with `>`
-/// cannot terminate a record or inject extra fields.
+/// cannot terminate a record or inject extra fields. Bijective with `unescape_sdf_property_line`.
 fn sanitize_sdf_property_value(val: &str) -> String {
     val.lines()
         .map(|line| {
             let t = line.trim();
-            if t == "$$$$" || t.starts_with('>') {
-                format!("\\{line}")
-            } else if t.is_empty() {
+            if t.is_empty() {
                 "\\".to_string()
+            } else if t == "$$$$" || t.starts_with('>') || line.starts_with('\\') {
+                format!("\\{line}")
             } else {
                 line.to_string()
             }
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Undo `sanitize_sdf_property_value` escaping on a single SDF property value line.
+fn unescape_sdf_property_line(line: &str) -> &str {
+    if line == "\\" {
+        ""
+    } else if let Some(rest) = line.strip_prefix('\\') {
+        let rt = rest.trim();
+        if rt == "$$$$" || rt.starts_with('>') || rest.starts_with('\\') || rt.is_empty() {
+            rest
+        } else {
+            line
+        }
+    } else {
+        line
+    }
 }
 
 /// Parse a multi-record SDF file into a vector of `SdfRecord` entries.
@@ -1103,7 +1123,7 @@ pub fn read_sdf(sdf_text: &str) -> Result<Vec<SdfRecord>, ChemError> {
                             if vline.trim().is_empty() {
                                 break;
                             }
-                            val_lines.push(vline);
+                            val_lines.push(unescape_sdf_property_line(vline));
                         }
                         props.insert(key, val_lines.join("\n"));
                     }

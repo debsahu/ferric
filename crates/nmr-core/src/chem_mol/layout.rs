@@ -7,7 +7,7 @@
 use super::graph::{
     covalent_radius, is_metal, BondKind, DoubleBondGeometry, Molecule, TetrahedralParity,
 };
-use super::stereo::{perceive_aromaticity, perceive_sssr};
+use super::stereo::{perceive_aromaticity, perceive_sssr, snapshot_tetrahedral_pyramids};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::PI;
 
@@ -166,6 +166,21 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
                 })
                 .collect();
 
+            // Incoming parent->u and grandparent->parent vectors for extended zig-zag chains.
+            let zig_hint: Option<((f64, f64), (f64, f64))> = if occupied.len() == 1 {
+                adj[u]
+                    .iter()
+                    .find(|&&(v, _)| placed[v])
+                    .and_then(|&(p, _)| {
+                        let ux = pos[u].0 - pos[p].0;
+                        let uy = pos[u].1 - pos[p].1;
+                        let gp = adj[p].iter().find(|&&(w, _)| placed[w] && w != u);
+                        gp.map(|&(g, _)| ((pos[p].0 - pos[g].0, pos[p].1 - pos[g].1), (ux, uy)))
+                    })
+            } else {
+                None
+            };
+
             let is_linear = adj[u]
                 .iter()
                 .any(|&(_, bi)| mol.bonds[bi].kind == BondKind::Triple)
@@ -181,7 +196,7 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
                 let ang = if is_linear && occupied.len() == 1 {
                     occupied[0] + PI
                 } else {
-                    choose_next_angle(&occupied, &mol.bonds[bi].kind)
+                    choose_next_angle(&occupied, &mol.bonds[bi].kind, zig_hint)
                 };
                 let step = if is_metal(mol.atoms[u].z) || is_metal(mol.atoms[v].z) {
                     let rc = (covalent_radius(mol.atoms[u].z) + covalent_radius(mol.atoms[v].z))
@@ -212,9 +227,18 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
 
         if comp.len() <= 250 {
             enforce_double_bond_geometry(mol, &adj, &comp_set, &mut pos);
-            relax_component_2d(mol, &comp, bl, &atom_rings, &mut pos);
-            // Re-enforce after relaxation so long chains (e.g., fatty acids) never flip Z <-> E.
-            enforce_double_bond_geometry(mol, &adj, &comp_set, &mut pos);
+            for _round in 0..4 {
+                relax_component_2d(mol, &comp, bl, &atom_rings, &mut pos);
+                let flipped = enforce_double_bond_geometry(mol, &adj, &comp_set, &mut pos);
+                if !flipped && min_nonbonded_dist_2d(&comp, &mol.bonds, &pos) >= bl * 0.45 {
+                    break;
+                }
+            }
+            // Final overlap check: if enforcing a Z bend introduced a close contact, run a short
+            // guarded relaxation that rejects steps flipping any explicit E/Z double bond.
+            if min_nonbonded_dist_2d(&comp, &mol.bonds, &pos) < bl * 0.45 {
+                relax_component_2d_preserving_ez(mol, &comp, bl, &atom_rings, &mut pos);
+            }
         }
 
         let mut min_x = f64::INFINITY;
@@ -241,7 +265,11 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
     }
 }
 
-fn choose_next_angle(occupied: &[f64], bond_kind: &BondKind) -> f64 {
+fn choose_next_angle(
+    occupied: &[f64],
+    bond_kind: &BondKind,
+    zig_hint: Option<((f64, f64), (f64, f64))>,
+) -> f64 {
     if occupied.is_empty() {
         return PI / 6.0;
     }
@@ -250,7 +278,28 @@ fn choose_next_angle(occupied: &[f64], bond_kind: &BondKind) -> f64 {
         if *bond_kind == BondKind::Triple {
             return base + PI;
         }
-        return base + 2.0 * PI / 3.0;
+        let cand_plus = base + 2.0 * PI / 3.0;
+        let cand_minus = base - 2.0 * PI / 3.0;
+        if let Some(((gx, gy), (ux, uy))) = zig_hint {
+            let prev_turn = gx * uy - gy * ux;
+            if prev_turn.abs() > 1e-6 {
+                let p_turn = ux * cand_plus.sin() - uy * cand_plus.cos();
+                let m_turn = ux * cand_minus.sin() - uy * cand_minus.cos();
+                return if (prev_turn > 0.0 && p_turn < 0.0) || (prev_turn < 0.0 && p_turn > 0.0) {
+                    cand_plus
+                } else if (prev_turn > 0.0 && m_turn < 0.0) || (prev_turn < 0.0 && m_turn > 0.0) {
+                    cand_minus
+                } else {
+                    cand_plus
+                };
+            }
+        }
+        // Without a grandparent hint, prefer extending toward +x.
+        return if cand_plus.cos() >= cand_minus.cos() {
+            cand_plus
+        } else {
+            cand_minus
+        };
     }
     let mut sorted: Vec<f64> = occupied.iter().map(|a| a.rem_euclid(2.0 * PI)).collect();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -385,7 +434,8 @@ fn enforce_double_bond_geometry(
     adj: &[Vec<(usize, usize)>],
     comp_set: &BTreeSet<usize>,
     pos: &mut [(f64, f64)],
-) {
+) -> bool {
+    let mut flipped_any = false;
     for b in &mol.bonds {
         if b.kind != BondKind::Double || !comp_set.contains(&b.a) || !comp_set.contains(&b.b) {
             continue;
@@ -447,6 +497,7 @@ fn enforce_double_bond_geometry(
                 let proj = px * ux + py * uy;
                 pos[idx] = (ax + 2.0 * proj * ux - px, ay + 2.0 * proj * uy - py);
             }
+            flipped_any = true;
         } else if !want_cis {
             // Cyclic trans double bond (e.g., (E)-cyclooctene): flip one reference neighbor outward
             // across the double bond axis so the 2D geometry reflects Trans.
@@ -456,6 +507,129 @@ fn enforce_double_bond_geometry(
             let py = pos[ref_b].1 - by;
             let proj = px * ux + py * uy;
             pos[ref_b] = (bx + 2.0 * proj * ux - px, by + 2.0 * proj * uy - py);
+            flipped_any = true;
+        }
+    }
+    flipped_any
+}
+
+fn min_nonbonded_dist_2d(comp: &[usize], bonds: &[super::graph::Bond], pos: &[(f64, f64)]) -> f64 {
+    let bonded: BTreeSet<(usize, usize)> =
+        bonds.iter().map(|b| (b.a.min(b.b), b.a.max(b.b))).collect();
+    let mut min_d = f64::INFINITY;
+    for i in 0..comp.len() {
+        let u = comp[i];
+        for &v in &comp[(i + 1)..] {
+            if bonded.contains(&(u.min(v), u.max(v))) {
+                continue;
+            }
+            let d = (pos[v].0 - pos[u].0).hypot(pos[v].1 - pos[u].1);
+            if d < min_d {
+                min_d = d;
+            }
+        }
+    }
+    min_d
+}
+
+fn all_ez_satisfied_2d(mol: &Molecule, comp_set: &BTreeSet<usize>, pos: &[(f64, f64)]) -> bool {
+    for b in &mol.bonds {
+        if b.kind != BondKind::Double || !comp_set.contains(&b.a) || !comp_set.contains(&b.b) {
+            continue;
+        }
+        let (want_cis, ref_a, ref_b) = match b.double_geometry {
+            DoubleBondGeometry::Cis { ref_a, ref_b } => (true, ref_a, ref_b),
+            DoubleBondGeometry::Trans { ref_a, ref_b } => (false, ref_a, ref_b),
+            _ => continue,
+        };
+        if !comp_set.contains(&ref_a) || !comp_set.contains(&ref_b) {
+            continue;
+        }
+        let vx = pos[b.b].0 - pos[b.a].0;
+        let vy = pos[b.b].1 - pos[b.a].1;
+        let sa = vx * (pos[ref_a].1 - pos[b.a].1) - vy * (pos[ref_a].0 - pos[b.a].0);
+        let sb = vx * (pos[ref_b].1 - pos[b.b].1) - vy * (pos[ref_b].0 - pos[b.b].0);
+        if sa * sb == 0.0 || (sa * sb > 0.0) != want_cis {
+            return false;
+        }
+    }
+    true
+}
+
+fn relax_component_2d_preserving_ez(
+    mol: &Molecule,
+    comp: &[usize],
+    bl: f64,
+    atom_rings: &[Vec<usize>],
+    pos: &mut [(f64, f64)],
+) {
+    let comp_set: BTreeSet<usize> = comp.iter().copied().collect();
+    let bonded: BTreeSet<(usize, usize)> = mol
+        .bonds
+        .iter()
+        .map(|b| (b.a.min(b.b), b.a.max(b.b)))
+        .collect();
+    let min_sep = bl * 0.9;
+    let mut forces: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+    for _ in 0..80 {
+        let mut any_overlap = false;
+        forces.clear();
+        for i in 0..comp.len() {
+            let u = comp[i];
+            for &v in &comp[(i + 1)..] {
+                if bonded.contains(&(u.min(v), u.max(v))) {
+                    continue;
+                }
+                let dx = pos[v].0 - pos[u].0;
+                let dy = pos[v].1 - pos[u].1;
+                let d = dx.hypot(dy);
+                if d < min_sep {
+                    any_overlap = true;
+                    let (nx, ny) = if d > 1e-6 {
+                        (dx / d, dy / d)
+                    } else {
+                        ((i as f64 + 1.0).cos(), (v as f64 + 1.0).sin())
+                    };
+                    let mag = (min_sep - d) * 0.16;
+                    let fu = forces.entry(u).or_insert((0.0, 0.0));
+                    fu.0 -= nx * mag;
+                    fu.1 -= ny * mag;
+                    let fv = forces.entry(v).or_insert((0.0, 0.0));
+                    fv.0 += nx * mag;
+                    fv.1 += ny * mag;
+                }
+            }
+        }
+        if !any_overlap {
+            break;
+        }
+        for b in &mol.bonds {
+            if !comp_set.contains(&b.a) || !comp_set.contains(&b.b) {
+                continue;
+            }
+            let dx = pos[b.b].0 - pos[b.a].0;
+            let dy = pos[b.b].1 - pos[b.a].1;
+            let d = dx.hypot(dy).max(1e-6);
+            let mag = (d - bl) * 0.08;
+            let nx = dx / d;
+            let ny = dy / d;
+            let fa = forces.entry(b.a).or_insert((0.0, 0.0));
+            fa.0 += nx * mag;
+            fa.1 += ny * mag;
+            let fb = forces.entry(b.b).or_insert((0.0, 0.0));
+            fb.0 -= nx * mag;
+            fb.1 -= ny * mag;
+        }
+        let backup = pos.to_vec();
+        for (&u, &(fx, fy)) in &forces {
+            let damp = if atom_rings[u].is_empty() { 0.8 } else { 0.2 };
+            let cap = bl * 0.2;
+            pos[u].0 += (fx * damp).clamp(-cap, cap);
+            pos[u].1 += (fy * damp).clamp(-cap, cap);
+        }
+        if !all_ez_satisfied_2d(mol, &comp_set, pos) {
+            pos.copy_from_slice(&backup);
+            break;
         }
     }
 }
@@ -631,7 +805,258 @@ pub fn assign_wedges_from_parity(mol: &mut Molecule) {
     }
 }
 
-/// Generate approximate 3D coordinates, keeping aromatic rings strictly planar.
+fn tet_det_3d(coords: &[[f64; 3]], center: usize, pyr: &[usize; 4]) -> f64 {
+    let c = coords[center];
+    let mut vecs = [[0.0f64; 3]; 4];
+    let mut sum = [0.0f64; 3];
+    let mut sent = None;
+    for (i, &nb) in pyr.iter().enumerate() {
+        if nb == usize::MAX || nb == usize::MAX - 1 {
+            sent = Some(i);
+        } else {
+            let v = [
+                coords[nb][0] - c[0],
+                coords[nb][1] - c[1],
+                coords[nb][2] - c[2],
+            ];
+            vecs[i] = v;
+            sum[0] += v[0];
+            sum[1] += v[1];
+            sum[2] += v[2];
+        }
+    }
+    if let Some(sp) = sent {
+        vecs[sp] = [-sum[0], -sum[1], -sum[2]];
+    }
+    let a = [
+        vecs[1][0] - vecs[0][0],
+        vecs[1][1] - vecs[0][1],
+        vecs[1][2] - vecs[0][2],
+    ];
+    let b = [
+        vecs[2][0] - vecs[0][0],
+        vecs[2][1] - vecs[0][1],
+        vecs[2][2] - vecs[0][2],
+    ];
+    let d = [
+        vecs[3][0] - vecs[0][0],
+        vecs[3][1] - vecs[0][1],
+        vecs[3][2] - vecs[0][2],
+    ];
+    a[0] * (b[1] * d[2] - b[2] * d[1])
+        + a[1] * (b[2] * d[0] - b[0] * d[2])
+        + a[2] * (b[0] * d[1] - b[1] * d[0])
+}
+
+/// Find the acyclic component reachable from `start` without crossing `center` (`None` if cyclic).
+fn acyclic_branch_from(
+    adj: &[Vec<(usize, usize)>],
+    center: usize,
+    start: usize,
+) -> Option<Vec<usize>> {
+    let mut seen = BTreeSet::new();
+    let mut q = VecDeque::new();
+    seen.insert(start);
+    q.push_back(start);
+    while let Some(u) = q.pop_front() {
+        for &(v, _) in &adj[u] {
+            if u == start && v == center {
+                continue;
+            }
+            if v == center {
+                return None;
+            }
+            if seen.insert(v) {
+                q.push_back(v);
+            }
+        }
+    }
+    Some(seen.into_iter().collect())
+}
+
+fn satisfied_pyramids_count(
+    coords: &[[f64; 3]],
+    pyramids: &[(usize, [usize; 4])],
+    min_det: f64,
+) -> usize {
+    pyramids
+        .iter()
+        .filter(|(c, pyr)| tet_det_3d(coords, *c, pyr) > min_det)
+        .count()
+}
+
+/// Enforce positive tetrahedral signed volume at every snapshotted stereocenter.
+fn enforce_3d_pyramids(
+    coords: &mut [[f64; 3]],
+    adj: &[Vec<(usize, usize)>],
+    arom_atoms: &[bool],
+    pyramids: &[(usize, [usize; 4])],
+) {
+    if pyramids.is_empty() {
+        return;
+    }
+    // Global z-reflection helps if every center started uniformly inverted.
+    let base_ok = satisfied_pyramids_count(coords, pyramids, 0.02);
+    if base_ok < pyramids.len() / 2 {
+        let mut flipped = coords.to_vec();
+        for p in &mut flipped {
+            p[2] = -p[2];
+        }
+        if satisfied_pyramids_count(&flipped, pyramids, 0.02) > base_ok {
+            coords.copy_from_slice(&flipped);
+        }
+    }
+
+    for _pass in 0..16 {
+        let mut all_good = true;
+        let mut improved_any = false;
+        for &(center, ref pyr) in pyramids {
+            if tet_det_3d(coords, center, pyr) > 0.05 {
+                continue;
+            }
+            all_good = false;
+            if arom_atoms.get(center).copied().unwrap_or(false) {
+                continue;
+            }
+            let reals: Vec<usize> = pyr
+                .iter()
+                .copied()
+                .filter(|&x| x != usize::MAX && x != usize::MAX - 1)
+                .collect();
+
+            if reals.len() == 3 {
+                // Moving `center` across the plane of its 3 real neighbors flips the sign of `det` linearly!
+                let p0 = coords[reals[0]];
+                let p1 = coords[reals[1]];
+                let p2 = coords[reals[2]];
+                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let nx = e1[1] * e2[2] - e1[2] * e2[1];
+                let ny = e1[2] * e2[0] - e1[0] * e2[2];
+                let nz = e1[0] * e2[1] - e1[1] * e2[0];
+                let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
+                if nlen > 1e-6 {
+                    let un = [nx / nlen, ny / nlen, nz / nlen];
+                    let mx = (p0[0] + p1[0] + p2[0]) / 3.0;
+                    let my = (p0[1] + p1[1] + p2[1]) / 3.0;
+                    let mz = (p0[2] + p1[2] + p2[2]) / 3.0;
+                    let cur_ok = satisfied_pyramids_count(coords, pyramids, 0.05);
+                    let orig_c = coords[center];
+                    let mut best_c = orig_c;
+                    let mut best_ok = cur_ok;
+                    let mut best_det = tet_det_3d(coords, center, pyr);
+                    // Prefer moving only z (preserving XY) when plane is not vertical.
+                    if un[2].abs() > 0.25 {
+                        let c_plane_z = p0[2]
+                            - (un[0] * (orig_c[0] - p0[0]) + un[1] * (orig_c[1] - p0[1])) / un[2];
+                        for dz in [0.48, -0.48, 0.72, -0.72] {
+                            coords[center] = [orig_c[0], orig_c[1], c_plane_z + dz];
+                            let det = tet_det_3d(coords, center, pyr);
+                            let ok = satisfied_pyramids_count(coords, pyramids, 0.05);
+                            if det > 0.05 && (ok > best_ok || (ok == best_ok && det > best_det)) {
+                                best_ok = ok;
+                                best_det = det;
+                                best_c = coords[center];
+                            }
+                        }
+                    }
+                    if best_det <= 0.05 {
+                        for step in [0.52, -0.52, 0.85, -0.85] {
+                            coords[center] =
+                                [mx + step * un[0], my + step * un[1], mz + step * un[2]];
+                            let det = tet_det_3d(coords, center, pyr);
+                            let ok = satisfied_pyramids_count(coords, pyramids, 0.05);
+                            if det > 0.05 && (ok > best_ok || (ok == best_ok && det > best_det)) {
+                                best_ok = ok;
+                                best_det = det;
+                                best_c = coords[center];
+                            }
+                        }
+                    }
+                    coords[center] = best_c;
+                    if best_c != orig_c {
+                        improved_any = true;
+                        continue;
+                    }
+                }
+            }
+
+            // General case (quaternary or fallback): try reflecting an acyclic substituent branch across center's z-plane,
+            // or moving an acyclic substituent atom above/below the center plane.
+            let mut branches: Vec<Vec<usize>> = reals
+                .iter()
+                .filter_map(|&nb| acyclic_branch_from(adj, center, nb))
+                .collect();
+            branches.sort_by_key(|b| b.len());
+
+            let cur_ok = satisfied_pyramids_count(coords, pyramids, 0.05);
+            let backup = coords.to_vec();
+            let cz = coords[center][2];
+            for br in &branches {
+                // First try z-reflection of the whole branch across z = cz.
+                for &idx in br {
+                    coords[idx][2] = 2.0 * cz - backup[idx][2];
+                }
+                if tet_det_3d(coords, center, pyr) > 0.05
+                    && satisfied_pyramids_count(coords, pyramids, 0.05) >= cur_ok
+                {
+                    improved_any = true;
+                    break;
+                }
+                // Next try shifting the branch root up/down in z (with rigid translation for the branch).
+                coords.copy_from_slice(&backup);
+                let root = br[0];
+                let mut found = false;
+                for dz in [0.95, -0.95, 1.35, -1.35] {
+                    let shift = (cz + dz) - backup[root][2];
+                    for &idx in br {
+                        coords[idx][2] = backup[idx][2] + shift;
+                    }
+                    if tet_det_3d(coords, center, pyr) > 0.05
+                        && satisfied_pyramids_count(coords, pyramids, 0.05) >= cur_ok
+                    {
+                        found = true;
+                        improved_any = true;
+                        break;
+                    }
+                }
+                if found {
+                    break;
+                }
+                coords.copy_from_slice(&backup);
+            }
+
+            // Last resort for quaternary centers with two acyclic substituents: swap their z coordinates.
+            if tet_det_3d(coords, center, pyr) <= 0.05 && branches.len() >= 2 {
+                let r0 = branches[0][0];
+                let r1 = branches[1][0];
+                let dz0 = backup[r1][2] - backup[r0][2];
+                for &idx in &branches[0] {
+                    coords[idx][2] = backup[idx][2] + dz0;
+                }
+                for &idx in &branches[1] {
+                    coords[idx][2] = backup[idx][2] - dz0;
+                }
+                if tet_det_3d(coords, center, pyr) > 0.05
+                    && satisfied_pyramids_count(coords, pyramids, 0.05) >= cur_ok
+                {
+                    improved_any = true;
+                } else {
+                    coords.copy_from_slice(&backup);
+                }
+            }
+        }
+        if all_good || !improved_any {
+            break;
+        }
+    }
+}
+
+/// Generate approximate 3D coordinates, keeping aromatic rings strictly planar and
+/// preserving all tetrahedral stereocenters and double-bond E/Z geometry.
+///
+/// If a rigid cage cannot satisfy every stereocenter in 3D, the input 2D coordinates are
+/// returned unchanged rather than emitting an inverted isomer.
 pub fn clean_3d(mol: &mut Molecule) {
     let n = mol.atoms.len();
     if n == 0 {
@@ -640,6 +1065,25 @@ pub fn clean_3d(mol: &mut Molecule) {
     if mol.needs_2d_coords() {
         clean_2d(mol);
     }
+
+    // Snapshot original atoms and stereochemistry before modifying coordinates.
+    let orig_snapshot: Vec<(f64, f64, Option<f64>)> =
+        mol.atoms.iter().map(|a| (a.x, a.y, a.z_coord)).collect();
+    let expected_pyramids = snapshot_tetrahedral_pyramids(mol);
+    let expected_ez: Vec<(usize, usize, usize, usize, bool)> = mol
+        .bonds
+        .iter()
+        .filter_map(|b| {
+            if b.kind != BondKind::Double {
+                return None;
+            }
+            match b.double_geometry {
+                DoubleBondGeometry::Cis { ref_a, ref_b } => Some((b.a, b.b, ref_a, ref_b, true)),
+                DoubleBondGeometry::Trans { ref_a, ref_b } => Some((b.a, b.b, ref_a, ref_b, false)),
+                _ => None,
+            }
+        })
+        .collect();
 
     let arom = perceive_aromaticity(mol);
     let sssr = perceive_sssr(mol);
@@ -650,6 +1094,7 @@ pub fn clean_3d(mol: &mut Molecule) {
                 .all(|&a| arom.aromatic_atoms.get(a).copied().unwrap_or(false))
         })
         .collect();
+    let adj = build_adj(mol);
 
     let mut coords: Vec<[f64; 3]> = Vec::with_capacity(n);
     for (i, a) in mol.atoms.iter().enumerate() {
@@ -664,14 +1109,14 @@ pub fn clean_3d(mol: &mut Molecule) {
             }
         });
         if !is_arom {
-            for (_, bi) in mol.covalent_neighbors(i) {
-                match mol.bonds[bi].kind {
+            for (_, bi) in &adj[i] {
+                match mol.bonds[*bi].kind {
                     BondKind::WedgeUp | BondKind::Bold | BondKind::HollowWedge
-                        if mol.bonds[bi].b == i =>
+                        if mol.bonds[*bi].b == i =>
                     {
                         z += 0.6;
                     }
-                    BondKind::HashDown | BondKind::Dashed if mol.bonds[bi].b == i => {
+                    BondKind::HashDown | BondKind::Dashed if mol.bonds[*bi].b == i => {
                         z -= 0.6;
                     }
                     _ => {}
@@ -680,6 +1125,9 @@ pub fn clean_3d(mol: &mut Molecule) {
         }
         coords.push([a.x, a.y, z]);
     }
+
+    // Enforce initial stereocenter signs before relaxation.
+    enforce_3d_pyramids(&mut coords, &adj, &arom.aromatic_atoms, &expected_pyramids);
 
     let ideal_len = |bi: usize| -> f64 {
         let b = &mol.bonds[bi];
@@ -698,6 +1146,16 @@ pub fn clean_3d(mol: &mut Molecule) {
         .iter()
         .map(|b| (b.a.min(b.b), b.a.max(b.b)))
         .collect();
+
+    let ez_ok = |cs: &[[f64; 3]]| -> bool {
+        expected_ez.iter().all(|&(a, b, ra, rb, want_cis)| {
+            let vx = cs[b][0] - cs[a][0];
+            let vy = cs[b][1] - cs[a][1];
+            let sa = vx * (cs[ra][1] - cs[a][1]) - vy * (cs[ra][0] - cs[a][0]);
+            let sb = vx * (cs[rb][1] - cs[b][1]) - vy * (cs[rb][0] - cs[b][0]);
+            (sa * sb).abs() > 1e-6 && (sa * sb > 0.0) == want_cis
+        })
+    };
 
     let mut forces = vec![[0.0f64; 3]; n];
     for _ in 0..80 {
@@ -743,6 +1201,7 @@ pub fn clean_3d(mol: &mut Molecule) {
                 }
             }
         }
+        let backup = coords.clone();
         for i in 0..n {
             coords[i][0] += forces[i][0].clamp(-0.25, 0.25);
             coords[i][1] += forces[i][1].clamp(-0.25, 0.25);
@@ -755,11 +1214,34 @@ pub fn clean_3d(mol: &mut Molecule) {
                 coords[a][2] = z_mean;
             }
         }
+        // Do not allow relaxation to flip an already-valid E/Z bond or chiral center.
+        if !expected_ez.is_empty() && ez_ok(&backup) && !ez_ok(&coords) {
+            coords = backup;
+            break;
+        }
     }
 
-    for (i, a) in mol.atoms.iter_mut().enumerate() {
-        a.x = coords[i][0];
-        a.y = coords[i][1];
-        a.z_coord = Some(coords[i][2]);
+    // Re-enforce all tetrahedral stereocenters after relaxation.
+    enforce_3d_pyramids(&mut coords, &adj, &arom.aromatic_atoms, &expected_pyramids);
+
+    // Final strict gate: never emit an inverted stereocenter or flipped E/Z bond.
+    let all_chiral_ok = expected_pyramids
+        .iter()
+        .all(|&(c, ref pyr)| tet_det_3d(&coords, c, pyr) > 1e-4);
+    let all_ez_ok = expected_ez.is_empty() || ez_ok(&coords);
+
+    if all_chiral_ok && all_ez_ok {
+        for (i, a) in mol.atoms.iter_mut().enumerate() {
+            a.x = coords[i][0];
+            a.y = coords[i][1];
+            a.z_coord = Some(coords[i][2]);
+        }
+    } else {
+        // Restore original 2D coordinates unchanged rather than returning a wrong isomer.
+        for (i, a) in mol.atoms.iter_mut().enumerate() {
+            a.x = orig_snapshot[i].0;
+            a.y = orig_snapshot[i].1;
+            a.z_coord = orig_snapshot[i].2;
+        }
     }
 }

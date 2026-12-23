@@ -24,8 +24,9 @@ use nmr_core::chem_mol::smiles_inchi::{
     sha256_bytes, write_canonical_smiles, write_inchi, write_inchikey, write_reaction_smiles,
 };
 use nmr_core::chem_mol::stereo::{
-    find_kekule_variable_bonds, kekulize, perceive_aromaticity, perceive_cip, perceive_ring_bonds,
-    perceive_sssr, CipAtomDescriptor, CipBondDescriptor,
+    find_kekule_variable_bonds, kekulize, perceive_aromaticity, perceive_chair_axial_equatorial,
+    perceive_cip, perceive_ring_bonds, perceive_sssr, ChairOrientation, CipAtomDescriptor,
+    CipBondDescriptor,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1234,4 +1235,276 @@ fn r3_radicals_3d_coords_hill_no_carbon_sdf_injection_and_porphine() {
     let pc1 = write_canonical_smiles(&porph);
     let pc2 = write_canonical_smiles(&parse_smiles(&pc1).unwrap());
     assert_eq!(pc1, pc2, "porphine canonical SMILES drifted on re-read");
+}
+
+#[test]
+fn r4_blockers_clean_3d_radicals_either_explicit_h_and_3d_chair() {
+    // 1. clean_3d preserves R/S chirality and E/Z geometry across diverse chiral molecules.
+    for smi in [
+        "C[C@H](N)C(=O)O",
+        "C[C@@H](C#N)N(C)C",
+        "CCCCCC[C@H]1CCCCN1",
+        "CC(C)Cc1ccc([C@H](C)C(=O)O)cc1",
+        "C[C@]12CC[C@H]3[C@@H](CCC4=CC(=O)CC[C@@]43C)[C@@H]1CC[C@@H]2O",
+        "C/C=C/C",
+        "C/C=C\\C",
+        "C/C=C/C=C/C",
+        "C(/F)=C/C=C/F",
+    ] {
+        let mut m = parse_smiles(smi).unwrap();
+        let before = perceive_cip(&m);
+        clean_3d(&mut m);
+        let after = perceive_cip(&m);
+        assert_eq!(
+            after.atoms, before.atoms,
+            "clean_3d changed R/S for {smi}: before={:?} after={:?}",
+            before.atoms, after.atoms
+        );
+        assert_eq!(
+            after.bonds, before.bonds,
+            "clean_3d changed E/Z for {smi}: before={:?} after={:?}",
+            before.bonds, after.bonds
+        );
+    }
+
+    // 2. Radicals round-tripped through V2000 and V3000 keep exact implicit H count.
+    for (smi, expected_h) in [("[CH3]", 3u8), ("C[CH2]", 2u8), ("c1ccccc1[CH2]", 2u8)] {
+        let m = parse_smiles(smi).unwrap();
+        let v2 = write_mol_v2000(&m).unwrap();
+        let m2 = read_mol(&v2).unwrap();
+        let rad_idx2 = m2
+            .atoms
+            .iter()
+            .position(|a| a.radical != Radical::None)
+            .unwrap_or_else(|| panic!("lost radical in V2000 for {smi}:\n{v2}"));
+        assert_eq!(
+            m2.implicit_hydrogens(rad_idx2),
+            expected_h,
+            "V2000 radical H count wrong for {smi}: got {}",
+            m2.implicit_hydrogens(rad_idx2)
+        );
+
+        let v3 = write_mol_v3000(&m);
+        let m3 = read_mol(&v3).unwrap();
+        let rad_idx3 = m3
+            .atoms
+            .iter()
+            .position(|a| a.radical != Radical::None)
+            .unwrap_or_else(|| panic!("lost radical in V3000 for {smi}:\n{v3}"));
+        assert_eq!(
+            m3.implicit_hydrogens(rad_idx3),
+            expected_h,
+            "V3000 radical H count wrong for {smi}: got {}",
+            m3.implicit_hydrogens(rad_idx3)
+        );
+        assert_eq!(
+            write_canonical_smiles(&m2),
+            write_canonical_smiles(&m3),
+            "V2000 vs V3000 radical canonical SMILES differed for {smi}"
+        );
+    }
+
+    // 3. Plain double bonds (carbonyl, terminal alkene, symmetric alkene, small-ring alkene)
+    // stay Auto (stereo 0 in V2000/V3000), never Either (stereo 3 / CFG=2).
+    for smi in ["CC(=O)O", "CC=C", "CC(C)=CC", "C1=CCCCC1"] {
+        let m = parse_smiles(smi).unwrap();
+        for b in &m.bonds {
+            if b.kind == BondKind::Double {
+                assert_eq!(
+                    b.double_geometry,
+                    DoubleBondGeometry::Auto,
+                    "plain double bond flagged non-Auto for {smi}"
+                );
+            }
+        }
+        let v2 = write_mol_v2000(&m).unwrap();
+        assert!(
+            !v2.lines().any(|l| {
+                let p: Vec<&str> = l.split_whitespace().collect();
+                p.len() >= 4 && p[2] == "2" && p[3] == "3"
+            }),
+            "V2000 erroneously emitted stereo 3 (Either) for {smi}:\n{v2}"
+        );
+        let v3 = write_mol_v3000(&m);
+        assert!(
+            !v3.contains("CFG=2"),
+            "V3000 erroneously emitted CFG=2 (Either) for {smi}:\n{v3}"
+        );
+    }
+
+    // Stereogenic unspecified double bond (CC=CC) stays Either.
+    let uns_but = parse_smiles("CC=CC").unwrap();
+    assert!(uns_but
+        .bonds
+        .iter()
+        .any(|b| b.double_geometry == DoubleBondGeometry::Either));
+
+    // 4. Explicit H atoms added at (0, 0) must not flip R/S chirality.
+    let mut ala = parse_smiles("C[C@H](N)C(=O)O").unwrap();
+    let ala_before: Vec<_> = perceive_cip(&ala).atoms.values().copied().collect();
+    assert_eq!(ala_before, vec![CipAtomDescriptor::S]);
+    let heavy_n = ala.atoms.len();
+    for i in 0..heavy_n {
+        let ih = ala.implicit_hydrogens(i);
+        ala.atoms[i].explicit_hydrogens = Some(0);
+        for _ in 0..ih {
+            let mut h = Atom::new("H");
+            h.x = 0.0;
+            h.y = 0.0;
+            h.z_coord = None;
+            let hi = ala.add_atom(h);
+            ala.add_bond(i, hi, BondKind::Single);
+        }
+    }
+    let ala_after: Vec<_> = perceive_cip(&ala).atoms.values().copied().collect();
+    assert_eq!(
+        ala_after,
+        vec![CipAtomDescriptor::S],
+        "R/S flipped when implicit H became explicit atom at (0, 0): {ala_after:?}"
+    );
+
+    // 8. perceive_chair_axial_equatorial classifies 3D chair substituents keyed by substituent atom.
+    let mut chair = Molecule::new();
+    let ring_pts = [
+        (1.26, 0.73, 0.25),
+        (0.0, 1.45, -0.25),
+        (-1.26, 0.73, 0.25),
+        (-1.26, -0.73, -0.25),
+        (0.0, -1.45, 0.25),
+        (1.26, -0.73, -0.25),
+    ];
+    for &(x, y, z) in &ring_pts {
+        let mut c = Atom::new("C");
+        c.x = x;
+        c.y = y;
+        c.z_coord = Some(z);
+        chair.add_atom(c);
+    }
+    for i in 0..6 {
+        chair.add_bond(i, (i + 1) % 6, BondKind::Single);
+    }
+    // Axial F on C0 (points straight along +z ring normal).
+    let mut f_ax = Atom::new("F");
+    f_ax.x = 1.26;
+    f_ax.y = 0.73;
+    f_ax.z_coord = Some(1.60);
+    let f_ax_idx = chair.add_atom(f_ax);
+    chair.add_bond(0, f_ax_idx, BondKind::Single);
+    // Equatorial Cl on C3 (points radially outward in-plane).
+    let mut cl_eq = Atom::new("Cl");
+    cl_eq.x = -2.60;
+    cl_eq.y = -1.50;
+    cl_eq.z_coord = Some(-0.65);
+    let cl_eq_idx = chair.add_atom(cl_eq);
+    chair.add_bond(3, cl_eq_idx, BondKind::Single);
+
+    let orient = perceive_chair_axial_equatorial(&chair);
+    assert_eq!(orient.get(&f_ax_idx), Some(&ChairOrientation::Axial));
+    assert_eq!(orient.get(&cl_eq_idx), Some(&ChairOrientation::Equatorial));
+}
+
+#[test]
+fn r4_cip_natural_products_rule4_14_rings_cage_n_perm_overlap_and_sdf_roundtrip() {
+    // 5. Natural product CIP labels (incoming multiple-bond duplicate atoms).
+    let nopol = parse_smiles("CC1(C)[C@H]2CC=C(CCO)[C@H]1C2").unwrap();
+    assert_eq!(
+        perceive_cip(&nopol).atoms.get(&10),
+        Some(&CipAtomDescriptor::S)
+    );
+    let methyl_abietate =
+        parse_smiles("COC(=O)[C@]1(C)CCC[C@]2(C)[C@@H]3CCC(C(C)C)=CC3=CC[C@H]21").unwrap();
+    assert_eq!(
+        perceive_cip(&methyl_abietate).atoms.get(&11),
+        Some(&CipAtomDescriptor::S)
+    );
+    let diterpene =
+        parse_smiles("CC(C)c1ccc2c(c1)CC[C@@H]1[C@](C)([C@H](O)c3ccccc3)CCC[C@]21C").unwrap();
+    assert_eq!(
+        perceive_cip(&diterpene).atoms.get(&14),
+        Some(&CipAtomDescriptor::S)
+    );
+
+    // 6. Rule 4b (like > unlike) yields uppercase R, not lowercase r/s.
+    let r4_mol = parse_smiles("O[C@@H]([C@H]1OCOC[C@@H]1O)[C@@H]1OCOC[C@@H]1O").unwrap();
+    assert_eq!(
+        perceive_cip(&r4_mol).atoms.get(&1),
+        Some(&CipAtomDescriptor::R)
+    );
+
+    // 7. cis-1,4-methylcyclohexanol labels 1s,4s via auxiliary CIP descriptors.
+    let r14 = parse_smiles("C[C@H]1CC[C@@H](O)CC1").unwrap();
+    let c14 = perceive_cip(&r14);
+    assert_eq!(c14.atoms.get(&1), Some(&CipAtomDescriptor::PseudoS));
+    assert_eq!(c14.atoms.get(&4), Some(&CipAtomDescriptor::PseudoS));
+
+    // 9. Canonical SMILES permutation invariance on bridged ring and porphine.
+    let mut rng = 0x517cc1b727220a95u64;
+    for smi in [
+        "CC1(C)[C@H]2CC[C@](C)(O)[C@@H]1C2",
+        "C1=CC2=CC3=CC=C(N3)C=C4C=CC(=N4)C=C5C=CC(=N5)C=C1N2",
+    ] {
+        let m = parse_smiles(smi).unwrap();
+        let base = write_canonical_smiles(&m);
+        let mut perm: Vec<usize> = (0..m.atoms.len()).collect();
+        for _ in 0..40 {
+            lcg_shuffle(&mut perm, &mut rng);
+            let cp = write_canonical_smiles(&permute_molecule(&m, &perm));
+            assert_eq!(cp, base, "atom-order drift for {smi}: {cp} vs {base}");
+        }
+    }
+
+    // 10. Cage bridgehead nitrogens round-trip consistently with lone pair in implicit H slot.
+    let cage_smi = "C1C[N@]2C[N@@]1C[N@]1CC[N@@](C1)C2";
+    let cage = parse_smiles(cage_smi).unwrap();
+    let cage_can = write_canonical_smiles(&cage);
+    let cage2 = parse_smiles(&cage_can).unwrap();
+    assert_eq!(write_canonical_smiles(&cage2), cage_can);
+    // Rooted at [N@]1 must also keep lone pair at slot 0.
+    let root_n = parse_smiles("[N@]12CC[N@@]3C[N@@]1C[N@@](C2)C3").unwrap();
+    let root_n_can = write_canonical_smiles(&root_n);
+    assert_eq!(
+        write_canonical_smiles(&parse_smiles(&root_n_can).unwrap()),
+        root_n_can
+    );
+
+    // 11. Z fatty acid 2D layout has no close atom overlaps (< 0.3 units) and keeps Z.
+    let fa = parse_smiles("CCCCCCCC/C=C\\CCCCCCCCCCCCO").unwrap();
+    let mut min_d = f64::INFINITY;
+    for i in 0..fa.atoms.len() {
+        for j in (i + 1)..fa.atoms.len() {
+            if fa.find_bond(i, j).is_some() {
+                continue;
+            }
+            let d = (fa.atoms[j].x - fa.atoms[i].x).hypot(fa.atoms[j].y - fa.atoms[i].y);
+            if d < min_d {
+                min_d = d;
+            }
+        }
+    }
+    assert!(
+        min_d >= 0.3,
+        "fatty acid Z layout overlap too close: min_d={min_d:.4}"
+    );
+    assert_eq!(
+        perceive_cip(&fa)
+            .bonds
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![CipBondDescriptor::Z]
+    );
+
+    // 12. SDF property values round-trip verbatim (unescaping backslashes while blocking injection).
+    let mut props = BTreeMap::new();
+    let tricky = "a\n\n> <evil>\nb\n$$$$\n\\> literal\n\\";
+    props.insert("NOTE".to_string(), tricky.to_string());
+    let recs = vec![SdfRecord::new(parse_smiles("CCO").unwrap(), props)];
+    let sdf = write_sdf(&recs);
+    let parsed = read_sdf(&sdf).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert!(!parsed[0].properties.contains_key("evil"));
+    assert_eq!(
+        parsed[0].properties.get("NOTE").map(String::as_str),
+        Some(tricky)
+    );
 }

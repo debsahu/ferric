@@ -509,7 +509,9 @@ impl Molecule {
 
         let rad_def = atom.radical.valence_deficit();
         if let Some(ev) = atom.explicit_valence {
-            return ev.saturating_sub(order_sum.saturating_add(rad_def));
+            // CTfile V2000/V3000 valence already fixes total bonding valence (bonds + implicit H);
+            // do not subtract radical valence deficit a second time.
+            return ev.saturating_sub(order_sum);
         }
 
         let eff_order = if arom_bonds >= 2 && !has_double && !has_triple {

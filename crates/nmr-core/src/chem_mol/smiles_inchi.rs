@@ -18,8 +18,7 @@ use super::graph::{
 };
 use super::layout::clean_2d;
 use super::stereo::{
-    kekulize, perceive_aromaticity, perceive_cip, perceive_sssr, permutation_is_odd,
-    CipBondDescriptor,
+    kekulize, perceive_aromaticity, perceive_cip, permutation_is_odd, CipBondDescriptor,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,6 +45,7 @@ enum ChiralSlot {
 struct PendingChirality {
     atom: usize,
     clockwise: bool,
+    has_prev: bool,
     slots: Vec<ChiralSlot>,
 }
 
@@ -321,6 +321,7 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
                     chiral_records.push(PendingChirality {
                         atom: idx,
                         clockwise,
+                        has_prev: cur_atom.is_some(),
                         slots,
                     });
                     atom_to_chiral_idx.insert(idx, ci);
@@ -415,16 +416,25 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
                 clockwise: rec.clockwise,
             });
         } else if resolved.len() == 3 {
+            // In OpenSMILES, a lone pair on a trivalent chiral center sits in the implicit H slot:
+            // index 1 if preceded by a parent atom, index 0 if the center is the component root.
+            let lp_slot = usize::from(rec.has_prev);
+            let neighbors = if lp_slot == 1 {
+                [resolved[0], usize::MAX - 1, resolved[1], resolved[2]]
+            } else {
+                [usize::MAX - 1, resolved[0], resolved[1], resolved[2]]
+            };
             mol.atoms[rec.atom].parity = Some(TetrahedralParity {
-                neighbors: [resolved[0], resolved[1], resolved[2], usize::MAX - 1],
+                neighbors,
                 clockwise: rec.clockwise,
             });
         }
     }
 
     // Finalize E/Z double-bond geometry from directional `/` and `\` bonds.
-    // Unspecified double bonds (no directional marks) are marked `Either` so parser-generated
-    // 2D coordinates never invent spurious E/Z stereochemistry.
+    // Only stereogenic double bonds without directional marks are flagged `Either` so parser-generated
+    // 2D coordinates never invent spurious E/Z stereochemistry; carbonyls, terminal alkenes, symmetric
+    // alkenes, and small-ring alkenes remain `Auto`.
     for bi in 0..mol.bonds.len() {
         if mol.bonds[bi].kind != BondKind::Double {
             continue;
@@ -448,8 +458,10 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
             } else {
                 DoubleBondGeometry::Trans { ref_a, ref_b }
             };
-        } else {
+        } else if super::stereo::is_double_bond_stereogenic(&mol, bi) {
             mol.bonds[bi].double_geometry = DoubleBondGeometry::Either;
+        } else {
+            mol.bonds[bi].double_geometry = DoubleBondGeometry::Auto;
         }
     }
 
@@ -795,6 +807,10 @@ fn organic_default_implicit_h(
 }
 
 /// Compute canonical symmetry-aware atom ranks using iterative 1-WL invariant refinement (`O(N+M)` adj).
+///
+/// Uses strictly isomorphism-invariant ring features (`is_in_ring` and `smallest_ring_size`),
+/// never a non-unique SSSR's `ring_cnt`, so bridged rings (e.g. norbornane / borneol) are
+/// 100% atom-order invariant.
 pub fn canonical_atom_ranks(mol: &Molecule, include_isotopes_and_charges: bool) -> Vec<usize> {
     let n = mol.atoms.len();
     if n == 0 {
@@ -802,37 +818,86 @@ pub fn canonical_atom_ranks(mol: &Molecule, include_isotopes_and_charges: bool) 
     }
     let adj = build_adj(mol);
     let arom = perceive_aromaticity(mol);
-    let sssr = if n <= 400 {
-        perceive_sssr(mol)
-    } else {
-        Vec::new()
-    };
-    let mut ring_cnt = vec![0usize; n];
-    for r in &sssr {
-        for &a in r {
-            if a < n {
-                ring_cnt[a] += 1;
-            }
-        }
-    }
+    let ring_sig = canonical_ring_signatures(&adj, n);
     canonical_atom_ranks_with_adj(
         mol,
         &adj,
         &arom.aromatic_atoms,
-        &ring_cnt,
+        &ring_sig,
         include_isotopes_and_charges,
     )
+}
+
+/// Strictly canonical, permutation-invariant per-atom ring signature `(in_ring, smallest_ring_size, ring_edge_count)`.
+fn canonical_ring_signatures(adj: &[Vec<(usize, usize)>], n: usize) -> Vec<(bool, usize, usize)> {
+    if n > 400 {
+        return vec![(false, 0, 0); n];
+    }
+    // Find shortest cycle passing through each edge (u, v) via BFS excluding that edge.
+    let mut best_atom_ring = vec![0usize; n];
+    let mut ring_deg = vec![0usize; n];
+    let mut seen_edges = BTreeSet::new();
+    let mut dist = vec![usize::MAX; n];
+    let mut q = std::collections::VecDeque::new();
+
+    for u in 0..n {
+        for &(v, bi) in &adj[u] {
+            if !seen_edges.insert(bi) {
+                continue;
+            }
+            dist.fill(usize::MAX);
+            q.clear();
+            dist[u] = 0;
+            q.push_back(u);
+            let mut found = 0usize;
+            while let Some(x) = q.pop_front() {
+                let d = dist[x];
+                if found != 0 && d >= found {
+                    break;
+                }
+                for &(y, ebi) in &adj[x] {
+                    if ebi == bi {
+                        continue;
+                    }
+                    if y == v {
+                        found = d + 2;
+                        break;
+                    }
+                    if dist[y] == usize::MAX {
+                        dist[y] = d + 1;
+                        q.push_back(y);
+                    }
+                }
+                if found != 0 {
+                    break;
+                }
+            }
+            if found > 0 {
+                ring_deg[u] += 1;
+                ring_deg[v] += 1;
+                if best_atom_ring[u] == 0 || found < best_atom_ring[u] {
+                    best_atom_ring[u] = found;
+                }
+                if best_atom_ring[v] == 0 || found < best_atom_ring[v] {
+                    best_atom_ring[v] = found;
+                }
+            }
+        }
+    }
+    (0..n)
+        .map(|i| (ring_deg[i] > 0, best_atom_ring[i], ring_deg[i]))
+        .collect()
 }
 
 fn canonical_atom_ranks_with_adj(
     mol: &Molecule,
     adj: &[Vec<(usize, usize)>],
     arom_atoms: &[bool],
-    ring_cnt: &[usize],
+    ring_sig: &[(bool, usize, usize)],
     include_isotopes_and_charges: bool,
 ) -> Vec<usize> {
     let n = mol.atoms.len();
-    type AtomInv = (u8, usize, u8, bool, usize, u32, i8, u16, u8);
+    type AtomInv = (u8, usize, u8, bool, (bool, usize, usize), u32, i8, u16, u8);
     let mut inv: Vec<AtomInv> = Vec::with_capacity(n);
     for (i, a) in mol.atoms.iter().enumerate() {
         let deg = adj[i].len();
@@ -860,7 +925,7 @@ fn canonical_atom_ranks_with_adj(
             deg,
             mol.implicit_hydrogens(i),
             is_arom,
-            ring_cnt[i],
+            ring_sig[i],
             bond_sum,
             chg,
             iso,
@@ -973,22 +1038,10 @@ fn write_component_canonical_smiles(orig: &Molecule) -> String {
     }
 
     let adj = build_adj(&mol);
-    let sssr = if n <= 400 {
-        perceive_sssr(&mol)
-    } else {
-        Vec::new()
-    };
-    let mut ring_cnt = vec![0usize; n];
-    for r in &sssr {
-        for &a in r {
-            if a < n {
-                ring_cnt[a] += 1;
-            }
-        }
-    }
+    let ring_sig = canonical_ring_signatures(&adj, n);
 
     let base_ranks =
-        canonical_atom_ranks_with_adj(&mol, &adj, &arom.aromatic_atoms, &ring_cnt, true);
+        canonical_atom_ranks_with_adj(&mol, &adj, &arom.aromatic_atoms, &ring_sig, true);
     let cip = perceive_cip(&mol);
 
     // Precompute oriented tetrahedral pyramids for every center with stereo cues
@@ -1099,25 +1152,74 @@ fn pyramid_for_smiles(
     // 1. 3D coordinates.
     if mol.has_3d_coords() {
         if let Some(mut list) = build_list() {
+            if !super::stereo::has_unusable_neighbor_coords(mol, center, &list, true) {
+                let mut vecs = [[0.0; 3]; 4];
+                let mut sum = [0.0; 3];
+                let mut sent = None;
+                let mut ok = true;
+                for (i, &nb) in list.iter().enumerate() {
+                    if nb == usize::MAX || nb == usize::MAX - 1 {
+                        sent = Some(i);
+                    } else if let (Some(cz), Some(nz)) = (atom.z_coord, mol.atoms[nb].z_coord) {
+                        let v = [mol.atoms[nb].x - atom.x, mol.atoms[nb].y - atom.y, nz - cz];
+                        vecs[i] = v;
+                        sum[0] += v[0];
+                        sum[1] += v[1];
+                        sum[2] += v[2];
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    if let Some(sp) = sent {
+                        vecs[sp] = [-sum[0], -sum[1], -sum[2]];
+                    }
+                    let det = signed_vol(vecs[0], vecs[1], vecs[2], vecs[3]);
+                    if det.abs() > 1e-6 {
+                        if det < 0.0 {
+                            list.swap(1, 2);
+                        }
+                        return Some(list);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 2D wedges (narrow end b.a == center only).
+    if let Some(mut list) = build_list() {
+        if !super::stereo::has_unusable_neighbor_coords(mol, center, &list, false) {
             let mut vecs = [[0.0; 3]; 4];
             let mut sum = [0.0; 3];
             let mut sent = None;
-            let mut ok = true;
+            let mut has_z = false;
             for (i, &nb) in list.iter().enumerate() {
                 if nb == usize::MAX || nb == usize::MAX - 1 {
                     sent = Some(i);
-                } else if let (Some(cz), Some(nz)) = (atom.z_coord, mol.atoms[nb].z_coord) {
-                    let v = [mol.atoms[nb].x - atom.x, mol.atoms[nb].y - atom.y, nz - cz];
+                } else {
+                    let mut dz = 0.0;
+                    if let Some(&(_, bi)) = adj[center].iter().find(|&&(v, _)| v == nb) {
+                        let b = &mol.bonds[bi];
+                        if b.a == center {
+                            dz = match b.kind {
+                                BondKind::WedgeUp | BondKind::Bold | BondKind::HollowWedge => 1.0,
+                                BondKind::HashDown | BondKind::Dashed => -1.0,
+                                _ => 0.0,
+                            };
+                        }
+                    }
+                    if dz != 0.0 {
+                        has_z = true;
+                    }
+                    let v = [mol.atoms[nb].x - atom.x, mol.atoms[nb].y - atom.y, dz];
                     vecs[i] = v;
                     sum[0] += v[0];
                     sum[1] += v[1];
                     sum[2] += v[2];
-                } else {
-                    ok = false;
-                    break;
                 }
             }
-            if ok {
+            if has_z {
                 if let Some(sp) = sent {
                     vecs[sp] = [-sum[0], -sum[1], -sum[2]];
                 }
@@ -1132,60 +1234,9 @@ fn pyramid_for_smiles(
         }
     }
 
-    // 2. 2D wedges (narrow end b.a == center only).
-    if let Some(mut list) = build_list() {
-        let mut vecs = [[0.0; 3]; 4];
-        let mut sum = [0.0; 3];
-        let mut sent = None;
-        let mut has_z = false;
-        for (i, &nb) in list.iter().enumerate() {
-            if nb == usize::MAX || nb == usize::MAX - 1 {
-                sent = Some(i);
-            } else {
-                let mut dz = 0.0;
-                if let Some(&(_, bi)) = adj[center].iter().find(|&&(v, _)| v == nb) {
-                    let b = &mol.bonds[bi];
-                    if b.a == center {
-                        dz = match b.kind {
-                            BondKind::WedgeUp | BondKind::Bold | BondKind::HollowWedge => 1.0,
-                            BondKind::HashDown | BondKind::Dashed => -1.0,
-                            _ => 0.0,
-                        };
-                    }
-                }
-                if dz != 0.0 {
-                    has_z = true;
-                }
-                let v = [mol.atoms[nb].x - atom.x, mol.atoms[nb].y - atom.y, dz];
-                vecs[i] = v;
-                sum[0] += v[0];
-                sum[1] += v[1];
-                sum[2] += v[2];
-            }
-        }
-        if has_z {
-            if let Some(sp) = sent {
-                vecs[sp] = [-sum[0], -sum[1], -sum[2]];
-            }
-            let det = signed_vol(vecs[0], vecs[1], vecs[2], vecs[3]);
-            if det.abs() > 1e-6 {
-                if det < 0.0 {
-                    list.swap(1, 2);
-                }
-                return Some(list);
-            }
-        }
-    }
-
-    // 3. Stored TetrahedralParity (honoring `clockwise` handedness).
-    if let Some(p) = atom.parity {
-        let mut list = p.neighbors;
-        if !p.clockwise {
-            list.swap(1, 2);
-        }
-        return Some(list);
-    }
-    None
+    // 3. Stored TetrahedralParity (honoring `clockwise` handedness and matching explicit H).
+    let nb_ids: Vec<usize> = adj[center].iter().map(|&(nb, _)| nb).collect();
+    super::stereo::resolve_stored_parity(mol, &nb_ids, center)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1596,7 +1647,9 @@ fn serialize_iterative(
                         emit_order.push(ch);
                     }
                     if emit_order.len() == 3 {
-                        emit_order.push(usize::MAX - 1);
+                        // In OpenSMILES, a lone pair occupies the implicit H slot (1 if non-root, 0 if root).
+                        let insert_pos = usize::from(parent[u] != usize::MAX);
+                        emit_order.insert(insert_pos, usize::MAX - 1);
                     }
                     if emit_order.len() == 4 {
                         let target = [emit_order[0], emit_order[1], emit_order[2], emit_order[3]];

@@ -1854,6 +1854,17 @@ fn expand_ligand(
 
         for &(nb, ord) in &g.near[cur] {
             if nb == prev {
+                // Per IUPAC 2013 P-92.1.1, multiple bonds back to the parent still contribute
+                // (ord - 1) duplicate atoms of `prev` (e.g., C=C, C=O, C#N).
+                for _ in 1..ord {
+                    node.children.push(CipNode {
+                        atom: nb,
+                        z: g.z[nb],
+                        mass: g.mass[nb],
+                        is_dup: true,
+                        children: Vec::new(),
+                    });
+                }
                 continue;
             }
             let is_arom_edge = mol.find_bond(cur, nb).is_some_and(|bi| {
@@ -2056,36 +2067,144 @@ fn compare_cip_ligands(a: &CipNode, b: &CipNode) -> Ordering {
     compare_cip_ligands_pass(a, b, 1)
 }
 
-/// Optional secondary tie-breaker using already-assigned R/S descriptors (IUPAC Rule 5: `R > S`).
-fn collect_stereo_signature(
+/// Collect `(depth, descriptor)` pairs for stereocenters inside a CIP ligand digraph,
+/// ordered deterministically by depth and immediate ligand priority.
+fn collect_stereo_descriptors(
     node: &CipNode,
     atom_cip: &BTreeMap<usize, CipAtomDescriptor>,
     depth: usize,
-    out: &mut Vec<(usize, u8)>,
+    out: &mut Vec<(usize, CipAtomDescriptor)>,
 ) {
-    if depth > 6 {
+    if depth > 8 {
         return;
     }
     if node.atom < usize::MAX - 1 && !node.is_dup {
-        if let Some(d) = atom_cip.get(&node.atom) {
-            let score = match d {
-                CipAtomDescriptor::R => 4,
-                CipAtomDescriptor::S => 3,
-                CipAtomDescriptor::PseudoR => 2,
-                CipAtomDescriptor::PseudoS => 1,
-            };
-            out.push((depth, score));
+        if let Some(&d) = atom_cip.get(&node.atom) {
+            out.push((depth, d));
         }
     }
     let mut kids: Vec<&CipNode> = node.children.iter().collect();
     kids.sort_by(|x, y| cmp_f64_desc(y.z, x.z).then_with(|| (!y.is_dup).cmp(&(!x.is_dup))));
     for k in kids {
-        collect_stereo_signature(k, atom_cip, depth + 1, out);
+        collect_stereo_descriptors(k, atom_cip, depth + 1, out);
     }
+}
+
+/// Collect auxiliary `(depth, R/S)` descriptors inside a ligand digraph for stereocenters
+/// that have no Pass-1 descriptor (e.g. symmetric 1,4-disubstituted rings like `1s,4s`).
+///
+/// At a symmetric center `v` reached from `parent_atom` (leading back toward `root`),
+/// `parent_atom` breaks ties against the opposite ring branch in the auxiliary digraph
+/// (IUPAC 2013 P-92.1.4 / Hanson et al. 2018).
+#[allow(clippy::too_many_arguments)]
+fn collect_auxiliary_descriptors(
+    mol: &Molecule,
+    g: &CipGraph,
+    pyramids: &[Option<[usize; 4]>],
+    root: usize,
+    node: &CipNode,
+    parent_atom: usize,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut Vec<(usize, CipAtomDescriptor)>,
+) {
+    if depth > 6 || *budget == 0 {
+        return;
+    }
+    if node.atom < usize::MAX - 1 && !node.is_dup && node.atom != root {
+        if let Some(pyr) = pyramids.get(node.atom).and_then(|p| *p) {
+            *budget -= 1;
+            let max_d = mol.atoms.len().clamp(6, 10);
+            let sub_nodes: Vec<(usize, CipNode)> = pyr
+                .iter()
+                .map(|&l| (l, expand_ligand(mol, g, node.atom, l, max_d)))
+                .collect();
+            let mut order: Vec<usize> = (0..4).collect();
+            order.sort_by(|&i, &j| {
+                let c = compare_cip_ligands(&sub_nodes[j].1, &sub_nodes[i].1);
+                if c != Ordering::Equal {
+                    return c;
+                }
+                // Root-ward parent edge takes auxiliary precedence over tied duplicate ring branch.
+                let i_par = sub_nodes[i].0 == parent_atom;
+                let j_par = sub_nodes[j].0 == parent_atom;
+                j_par.cmp(&i_par)
+            });
+            let aux_distinct = order.windows(2).all(|w| {
+                let c = compare_cip_ligands(&sub_nodes[w[0]].1, &sub_nodes[w[1]].1);
+                if c != Ordering::Equal {
+                    return true;
+                }
+                let a_par = sub_nodes[w[0]].0 == parent_atom;
+                let b_par = sub_nodes[w[1]].0 == parent_atom;
+                a_par != b_par
+            });
+            if aux_distinct {
+                let ranked = [
+                    sub_nodes[order[0]].0,
+                    sub_nodes[order[1]].0,
+                    sub_nodes[order[2]].0,
+                    sub_nodes[order[3]].0,
+                ];
+                if let Some(is_odd) = permutation_is_odd(&pyr, &ranked) {
+                    out.push((
+                        depth,
+                        if is_odd {
+                            CipAtomDescriptor::S
+                        } else {
+                            CipAtomDescriptor::R
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    let mut kids: Vec<&CipNode> = node.children.iter().collect();
+    kids.sort_by(|x, y| cmp_f64_desc(y.z, x.z).then_with(|| (!y.is_dup).cmp(&(!x.is_dup))));
+    for k in kids {
+        if *budget == 0 {
+            break;
+        }
+        collect_auxiliary_descriptors(mol, g, pyramids, root, k, node.atom, depth + 1, budget, out);
+    }
+}
+
+/// Rank a pair of descriptor lists under IUPAC Rule 4a/4b (`like > unlike`, uppercase R/S).
+fn rule4b_like_unlike_key(descs: &[(usize, CipAtomDescriptor)]) -> Vec<(usize, u8)> {
+    let rs: Vec<(usize, CipAtomDescriptor)> = descs
+        .iter()
+        .copied()
+        .filter(|&(_, d)| matches!(d, CipAtomDescriptor::R | CipAtomDescriptor::S))
+        .collect();
+    let Some(&(_, d_ref)) = rs.first() else {
+        return Vec::new();
+    };
+    rs.into_iter()
+        .map(|(dep, d)| (usize::MAX - dep, u8::from(d == d_ref)))
+        .collect()
+}
+
+/// Rank a descriptor list under IUPAC Rule 5 (`R > S`, lowercase r/s).
+fn rule5_enantiomorphic_key(descs: &[(usize, CipAtomDescriptor)]) -> Vec<(usize, u8)> {
+    descs
+        .iter()
+        .map(|&(dep, d)| {
+            let s = match d {
+                CipAtomDescriptor::R => 4,
+                CipAtomDescriptor::S => 3,
+                CipAtomDescriptor::PseudoR => 2,
+                CipAtomDescriptor::PseudoS => 1,
+            };
+            (usize::MAX - dep, s)
+        })
+        .collect()
 }
 
 /// Rank ligands attached to `center` in descending CIP priority order.
 /// Returns `(ranked_ligands, strictly_distinct, used_rule5_pseudo)`.
+///
+/// Follows IUPAC 2013 precedence: Rule 1/2 -> Rule 4a/4b (`like > unlike`, uppercase R/S)
+/// -> Rule 5 (`R > S`, lowercase r/s).
 fn rank_ligands_cip_with_stereo(
     mol: &Molecule,
     g: &CipGraph,
@@ -2113,29 +2232,49 @@ fn rank_ligands_cip_with_stereo(
 
     if !strictly_distinct {
         if let Some(atom_cip) = known_cip {
-            let sigs: Vec<Vec<(usize, u8)>> = nodes
+            let descs: Vec<Vec<(usize, CipAtomDescriptor)>> = nodes
                 .iter()
                 .map(|(_, n)| {
                     let mut s = Vec::new();
-                    collect_stereo_signature(n, atom_cip, 0, &mut s);
+                    collect_stereo_descriptors(n, atom_cip, 0, &mut s);
                     s
                 })
                 .collect();
+            let r4_keys: Vec<Vec<(usize, u8)>> =
+                descs.iter().map(|d| rule4b_like_unlike_key(d)).collect();
+            let r5_keys: Vec<Vec<(usize, u8)>> =
+                descs.iter().map(|d| rule5_enantiomorphic_key(d)).collect();
+
+            // First check Rule 4a/4b (`like > unlike`): if this breaks all ties, label is UPPERCASE R/S!
             order.sort_by(|&i, &j| {
-                compare_cip_ligands(&nodes[j].1, &nodes[i].1).then_with(|| sigs[j].cmp(&sigs[i]))
+                compare_cip_ligands(&nodes[j].1, &nodes[i].1)
+                    .then_with(|| r4_keys[j].cmp(&r4_keys[i]))
             });
-            let mut now_distinct = true;
-            for w in order.windows(2) {
-                let c = compare_cip_ligands(&nodes[w[0]].1, &nodes[w[1]].1)
-                    .then_with(|| sigs[w[0]].cmp(&sigs[w[1]]));
-                if c == Ordering::Equal {
-                    now_distinct = false;
-                    break;
-                }
-            }
-            if now_distinct {
+            let r4_distinct = order.windows(2).all(|w| {
+                compare_cip_ligands(&nodes[w[0]].1, &nodes[w[1]].1)
+                    .then_with(|| r4_keys[w[0]].cmp(&r4_keys[w[1]]))
+                    != Ordering::Equal
+            });
+            if r4_distinct {
                 strictly_distinct = true;
-                used_rule5 = true;
+                used_rule5 = false;
+            } else {
+                // Fall back to Rule 5 (`R > S`): pure enantiomorphic ligands yield lowercase r/s.
+                order.sort_by(|&i, &j| {
+                    compare_cip_ligands(&nodes[j].1, &nodes[i].1)
+                        .then_with(|| r4_keys[j].cmp(&r4_keys[i]))
+                        .then_with(|| r5_keys[j].cmp(&r5_keys[i]))
+                });
+                let r5_distinct = order.windows(2).all(|w| {
+                    compare_cip_ligands(&nodes[w[0]].1, &nodes[w[1]].1)
+                        .then_with(|| r4_keys[w[0]].cmp(&r4_keys[w[1]]))
+                        .then_with(|| r5_keys[w[0]].cmp(&r5_keys[w[1]]))
+                        != Ordering::Equal
+                });
+                if r5_distinct {
+                    strictly_distinct = true;
+                    used_rule5 = true;
+                }
             }
         }
     }
@@ -2210,6 +2349,92 @@ fn is_chiral_lone_pair_center(mol: &Molecule, g: &CipGraph, center: usize) -> bo
         || (atom.z == 7 && atom.formal_charge == 0 && atom.parity.is_some())
 }
 
+/// Return `true` if any real (non-sentinel) neighbor lacks a usable 2D/3D coordinate
+/// relative to `center` (e.g., newly added explicit H atoms placed at `(0, 0)`).
+pub(crate) fn has_unusable_neighbor_coords(
+    mol: &Molecule,
+    center: usize,
+    list: &[usize; 4],
+    is_3d: bool,
+) -> bool {
+    let ca = &mol.atoms[center];
+    let cz = ca.z_coord.unwrap_or(0.0);
+    let mut origin_count = 0usize;
+    for a in &mol.atoms {
+        if a.x == 0.0 && a.y == 0.0 && a.z_coord.is_none_or(|z| z == 0.0) {
+            origin_count += 1;
+        }
+    }
+    let mut real_pts: Vec<[f64; 3]> = Vec::with_capacity(4);
+    for &nb in list {
+        if nb == usize::MAX || nb == usize::MAX - 1 {
+            continue;
+        }
+        let na = &mol.atoms[nb];
+        let nz = if is_3d {
+            na.z_coord.unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let c_z = if is_3d { cz } else { 0.0 };
+        let dx = na.x - ca.x;
+        let dy = na.y - ca.y;
+        let dz = nz - c_z;
+        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !d.is_finite() || d < 1e-3 {
+            return true;
+        }
+        if na.x == 0.0
+            && na.y == 0.0
+            && na.z_coord.is_none_or(|z| z == 0.0)
+            && (ca.x.abs() > 1e-3 || ca.y.abs() > 1e-3 || (is_3d && cz.abs() > 1e-3))
+            && (origin_count >= 2 || (na.z == 1 && !(0.6..=2.2).contains(&d)))
+        {
+            return true;
+        }
+        for prev in &real_pts {
+            let ex = na.x - prev[0];
+            let ey = na.y - prev[1];
+            let ez = nz - prev[2];
+            if (ex * ex + ey * ey + ez * ez).sqrt() < 1e-3 {
+                return true;
+            }
+        }
+        real_pts.push([na.x, na.y, nz]);
+    }
+    false
+}
+
+/// Convert stored `TetrahedralParity` into a clockwise pyramid, matching any `usize::MAX`
+/// sentinel to an explicit hydrogen bonded to `center` when implicit H was materialized.
+pub(crate) fn resolve_stored_parity(
+    mol: &Molecule,
+    adj_neighbors: &[usize],
+    center: usize,
+) -> Option<[usize; 4]> {
+    let p = mol.atoms.get(center)?.parity?;
+    let mut list = p.neighbors;
+    if !p.clockwise {
+        list.swap(1, 2);
+    }
+    if list.contains(&usize::MAX) {
+        let unused_hs: Vec<usize> = adj_neighbors
+            .iter()
+            .copied()
+            .filter(|&nb| mol.atoms.get(nb).is_some_and(|a| a.z == 1) && !list.contains(&nb))
+            .collect();
+        let mut h_iter = unused_hs.into_iter();
+        for slot in &mut list {
+            if *slot == usize::MAX {
+                if let Some(h_idx) = h_iter.next() {
+                    *slot = h_idx;
+                }
+            }
+        }
+    }
+    Some(list)
+}
+
 /// Perceive the oriented tetrahedral pyramid `[a0, a1, a2, a3]` around `center` such that
 /// `a0 -> a1 -> a2` progresses **clockwise** when viewed with `a3` pointing away.
 ///
@@ -2251,9 +2476,52 @@ pub(crate) fn perceive_center_pyramid(
     // 2. Try 3D coordinates first.
     if mol.has_3d_coords() {
         if let Some(mut list) = build_list() {
+            if !has_unusable_neighbor_coords(mol, center, &list, true) {
+                let mut vecs = [[0.0; 3]; 4];
+                let mut known_sum = [0.0; 3];
+                let mut sent_pos = None;
+                let mut ok = true;
+                for (i, &nb) in list.iter().enumerate() {
+                    if nb == usize::MAX || nb == usize::MAX - 1 {
+                        if sent_pos.is_some() {
+                            ok = false;
+                            break;
+                        }
+                        sent_pos = Some(i);
+                    } else if let (Some(cz), Some(nz)) = (atom.z_coord, mol.atoms[nb].z_coord) {
+                        let v = [mol.atoms[nb].x - atom.x, mol.atoms[nb].y - atom.y, nz - cz];
+                        vecs[i] = v;
+                        known_sum[0] += v[0];
+                        known_sum[1] += v[1];
+                        known_sum[2] += v[2];
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    if let Some(sp) = sent_pos {
+                        vecs[sp] = [-known_sum[0], -known_sum[1], -known_sum[2]];
+                    }
+                    let det = signed_tet_volume(vecs[0], vecs[1], vecs[2], vecs[3]);
+                    if det.abs() > 1e-6 {
+                        if det < 0.0 {
+                            list.swap(1, 2);
+                        }
+                        return Some(list);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Try 2D wedges (narrow end b.a == center only).
+    if let Some(mut list) = build_list() {
+        if !has_unusable_neighbor_coords(mol, center, &list, false) {
             let mut vecs = [[0.0; 3]; 4];
             let mut known_sum = [0.0; 3];
             let mut sent_pos = None;
+            let mut has_z_cue = false;
             let mut ok = true;
             for (i, &nb) in list.iter().enumerate() {
                 if nb == usize::MAX || nb == usize::MAX - 1 {
@@ -2262,8 +2530,10 @@ pub(crate) fn perceive_center_pyramid(
                         break;
                     }
                     sent_pos = Some(i);
-                } else if let (Some(cz), Some(nz)) = (atom.z_coord, mol.atoms[nb].z_coord) {
-                    let v = [mol.atoms[nb].x - atom.x, mol.atoms[nb].y - atom.y, nz - cz];
+                } else if let Some(v) = neighbor_3d_vec(mol, center, nb) {
+                    if v[2].abs() > 1e-4 {
+                        has_z_cue = true;
+                    }
                     vecs[i] = v;
                     known_sum[0] += v[0];
                     known_sum[1] += v[1];
@@ -2273,7 +2543,7 @@ pub(crate) fn perceive_center_pyramid(
                     break;
                 }
             }
-            if ok {
+            if ok && has_z_cue {
                 if let Some(sp) = sent_pos {
                     vecs[sp] = [-known_sum[0], -known_sum[1], -known_sum[2]];
                 }
@@ -2288,57 +2558,30 @@ pub(crate) fn perceive_center_pyramid(
         }
     }
 
-    // 3. Try 2D wedges (narrow end b.a == center only).
-    if let Some(mut list) = build_list() {
-        let mut vecs = [[0.0; 3]; 4];
-        let mut known_sum = [0.0; 3];
-        let mut sent_pos = None;
-        let mut has_z_cue = false;
-        let mut ok = true;
-        for (i, &nb) in list.iter().enumerate() {
-            if nb == usize::MAX || nb == usize::MAX - 1 {
-                if sent_pos.is_some() {
-                    ok = false;
-                    break;
-                }
-                sent_pos = Some(i);
-            } else if let Some(v) = neighbor_3d_vec(mol, center, nb) {
-                if v[2].abs() > 1e-4 {
-                    has_z_cue = true;
-                }
-                vecs[i] = v;
-                known_sum[0] += v[0];
-                known_sum[1] += v[1];
-                known_sum[2] += v[2];
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if ok && has_z_cue {
-            if let Some(sp) = sent_pos {
-                vecs[sp] = [-known_sum[0], -known_sum[1], -known_sum[2]];
-            }
-            let det = signed_tet_volume(vecs[0], vecs[1], vecs[2], vecs[3]);
-            if det.abs() > 1e-6 {
-                if det < 0.0 {
-                    list.swap(1, 2);
-                }
-                return Some(list);
-            }
-        }
-    }
-
-    // 4. Fall back to stored TetrahedralParity, honoring `clockwise` handedness!
-    if let Some(p) = atom.parity {
-        let mut list = p.neighbors;
-        if !p.clockwise {
-            list.swap(1, 2);
-        }
+    // 4. Fall back to stored TetrahedralParity, honoring `clockwise` handedness
+    // and matching `usize::MAX` to an explicit H neighbor if present.
+    let nb_ids: Vec<usize> = nbs.iter().map(|&(nb, _)| nb).collect();
+    if let Some(list) = resolve_stored_parity(mol, &nb_ids, center) {
         return Some(list);
     }
 
     None
+}
+
+/// Snapshot oriented tetrahedral pyramids `[a0, a1, a2, a3]` for every atom in `mol`
+/// that currently carries a valid stereochemical cue (3D coords, 2D wedges, or stored parity).
+pub(crate) fn snapshot_tetrahedral_pyramids(mol: &Molecule) -> Vec<(usize, [usize; 4])> {
+    let g = CipGraph::from_molecule(mol);
+    let mut out = Vec::new();
+    for center in 0..mol.atoms.len() {
+        if let Some(pyr) = perceive_center_pyramid(mol, &g, center) {
+            let distinct = (0..4).all(|i| ((i + 1)..4).all(|j| pyr[i] != pyr[j]));
+            if distinct {
+                out.push((center, pyr));
+            }
+        }
+    }
+    out
 }
 
 /// Return `true` if bond `bi` is a potentially stereogenic double bond (non-terminal, non-small-ring).
@@ -2441,7 +2684,7 @@ pub fn perceive_cip(mol: &Molecule) -> CipResult {
         );
     }
 
-    // Pass 2: pseudoasymmetric centers (r/s) whose ties break via Rule 5 (R > S).
+    // Pass 2: Rule 4a/4b (diastereomorphic `like > unlike` -> uppercase R/S) and Rule 5 (enantiomorphic -> r/s).
     let pass1_snapshot = res.atoms.clone();
     for (center, pyr_opt) in pyramids.iter().enumerate() {
         if res.atoms.contains_key(&center) {
@@ -2452,21 +2695,95 @@ pub fn perceive_cip(mol: &Molecule) -> CipResult {
         };
         let (ranked, distinct, used_rule5) =
             rank_ligands_cip_with_stereo(mol, &g, center, &pyr, Some(&pass1_snapshot));
-        if !distinct || !used_rule5 || ranked.len() != 4 {
+        if !distinct || ranked.len() != 4 {
             continue;
         }
         let cip_arr = [ranked[0], ranked[1], ranked[2], ranked[3]];
         let Some(is_odd) = permutation_is_odd(&pyr, &cip_arr) else {
             continue;
         };
-        res.atoms.insert(
-            center,
-            if is_odd {
-                CipAtomDescriptor::PseudoS
-            } else {
-                CipAtomDescriptor::PseudoR
-            },
-        );
+        let desc = match (used_rule5, is_odd) {
+            (false, false) => CipAtomDescriptor::R,
+            (false, true) => CipAtomDescriptor::S,
+            (true, false) => CipAtomDescriptor::PseudoR,
+            (true, true) => CipAtomDescriptor::PseudoS,
+        };
+        res.atoms.insert(center, desc);
+    }
+
+    // Pass 3: auxiliary CIP descriptors for symmetric rings (e.g. cis/trans 1,4-cyclohexanol -> 1s,4s / 1r,4r).
+    if mol.atoms.len() <= 64 {
+        let max_aux_depth = mol.atoms.len().clamp(6, 10);
+        for (center, pyr_opt) in pyramids.iter().enumerate() {
+            if res.atoms.contains_key(&center) {
+                continue;
+            }
+            let Some(pyr) = *pyr_opt else {
+                continue;
+            };
+            let nodes: Vec<(usize, CipNode)> = pyr
+                .iter()
+                .map(|&l| (l, expand_ligand(mol, &g, center, l, max_aux_depth)))
+                .collect();
+            let descs: Vec<Vec<(usize, CipAtomDescriptor)>> = nodes
+                .iter()
+                .map(|(_, n)| {
+                    let mut s = Vec::new();
+                    let mut budget = 64usize;
+                    collect_auxiliary_descriptors(
+                        mol,
+                        &g,
+                        &pyramids,
+                        center,
+                        n,
+                        center,
+                        0,
+                        &mut budget,
+                        &mut s,
+                    );
+                    s
+                })
+                .collect();
+            let r4_keys: Vec<Vec<(usize, u8)>> =
+                descs.iter().map(|d| rule4b_like_unlike_key(d)).collect();
+            let r5_keys: Vec<Vec<(usize, u8)>> =
+                descs.iter().map(|d| rule5_enantiomorphic_key(d)).collect();
+            let mut order: Vec<usize> = (0..4).collect();
+            order.sort_by(|&i, &j| {
+                compare_cip_ligands(&nodes[j].1, &nodes[i].1)
+                    .then_with(|| r4_keys[j].cmp(&r4_keys[i]))
+                    .then_with(|| r5_keys[j].cmp(&r5_keys[i]))
+            });
+            let r4_distinct = order.windows(2).all(|w| {
+                compare_cip_ligands(&nodes[w[0]].1, &nodes[w[1]].1)
+                    .then_with(|| r4_keys[w[0]].cmp(&r4_keys[w[1]]))
+                    != Ordering::Equal
+            });
+            let all_distinct = order.windows(2).all(|w| {
+                compare_cip_ligands(&nodes[w[0]].1, &nodes[w[1]].1)
+                    .then_with(|| r4_keys[w[0]].cmp(&r4_keys[w[1]]))
+                    .then_with(|| r5_keys[w[0]].cmp(&r5_keys[w[1]]))
+                    != Ordering::Equal
+            });
+            if !all_distinct {
+                continue;
+            }
+            let cip_arr = [
+                nodes[order[0]].0,
+                nodes[order[1]].0,
+                nodes[order[2]].0,
+                nodes[order[3]].0,
+            ];
+            if let Some(is_odd) = permutation_is_odd(&pyr, &cip_arr) {
+                let desc = match (r4_distinct, is_odd) {
+                    (true, false) => CipAtomDescriptor::R,
+                    (true, true) => CipAtomDescriptor::S,
+                    (false, false) => CipAtomDescriptor::PseudoR,
+                    (false, true) => CipAtomDescriptor::PseudoS,
+                };
+                res.atoms.insert(center, desc);
+            }
+        }
     }
 
     // Check whether molecule has any real non-degenerate coordinates for Auto E/Z perception.
@@ -2777,40 +3094,137 @@ pub fn chair_sprout_vectors(
 }
 
 /// Perceive `axial` vs `equatorial` orientation for substituents on saturated 6-membered rings.
+///
+/// Keys results by the **substituent atom** for both 2D (wedge/hash) and 3D (mean-plane normal) chairs.
 pub fn perceive_chair_axial_equatorial(mol: &Molecule) -> BTreeMap<usize, ChairOrientation> {
     let mut out = BTreeMap::new();
     let sssr = perceive_sssr(mol);
     let arom = perceive_aromaticity(mol);
+    let has_3d = mol.has_3d_coords();
 
     for ring in sssr {
         if ring.len() != 6 || ring.iter().any(|&a| arom.aromatic_atoms[a]) {
             continue;
         }
         let ring_set: BTreeSet<usize> = ring.iter().copied().collect();
+
+        // Compute Newell mean-plane normal for 3D chair classification.
+        let plane_3d: Option<([f64; 3], bool)> = if has_3d {
+            let pts: [[f64; 3]; 6] = [
+                [
+                    mol.atoms[ring[0]].x,
+                    mol.atoms[ring[0]].y,
+                    mol.atoms[ring[0]].z_coord.unwrap_or(0.0),
+                ],
+                [
+                    mol.atoms[ring[1]].x,
+                    mol.atoms[ring[1]].y,
+                    mol.atoms[ring[1]].z_coord.unwrap_or(0.0),
+                ],
+                [
+                    mol.atoms[ring[2]].x,
+                    mol.atoms[ring[2]].y,
+                    mol.atoms[ring[2]].z_coord.unwrap_or(0.0),
+                ],
+                [
+                    mol.atoms[ring[3]].x,
+                    mol.atoms[ring[3]].y,
+                    mol.atoms[ring[3]].z_coord.unwrap_or(0.0),
+                ],
+                [
+                    mol.atoms[ring[4]].x,
+                    mol.atoms[ring[4]].y,
+                    mol.atoms[ring[4]].z_coord.unwrap_or(0.0),
+                ],
+                [
+                    mol.atoms[ring[5]].x,
+                    mol.atoms[ring[5]].y,
+                    mol.atoms[ring[5]].z_coord.unwrap_or(0.0),
+                ],
+            ];
+            let mut nx = 0.0;
+            let mut ny = 0.0;
+            let mut nz = 0.0;
+            for i in 0..6 {
+                let p0 = pts[i];
+                let p1 = pts[(i + 1) % 6];
+                nx += (p0[1] - p1[1]) * (p0[2] + p1[2]);
+                ny += (p0[2] - p1[2]) * (p0[0] + p1[0]);
+                nz += (p0[0] - p1[0]) * (p0[1] + p1[1]);
+            }
+            let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
+            if nlen > 1e-6 {
+                let normal = [nx / nlen, ny / nlen, nz / nlen];
+                let cx = pts.iter().map(|p| p[0]).sum::<f64>() / 6.0;
+                let cy = pts.iter().map(|p| p[1]).sum::<f64>() / 6.0;
+                let cz = pts.iter().map(|p| p[2]).sum::<f64>() / 6.0;
+                let max_pucker = pts
+                    .iter()
+                    .map(|p| {
+                        ((p[0] - cx) * normal[0]
+                            + (p[1] - cy) * normal[1]
+                            + (p[2] - cz) * normal[2])
+                            .abs()
+                    })
+                    .fold(0.0f64, f64::max);
+                Some((normal, max_pucker > 0.05))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         for (pos, &ra) in ring.iter().enumerate() {
             let axial_is_up = pos % 2 == 0;
             for (nb, bi) in mol.covalent_neighbors(ra) {
                 if ring_set.contains(&nb) {
                     continue;
                 }
-                let orient = match mol.bonds[bi].kind {
+                let orient_2d = match mol.bonds[bi].kind {
                     BondKind::WedgeUp | BondKind::Bold | BondKind::HollowWedge => {
                         if axial_is_up {
-                            ChairOrientation::Axial
+                            Some(ChairOrientation::Axial)
                         } else {
-                            ChairOrientation::Equatorial
+                            Some(ChairOrientation::Equatorial)
                         }
                     }
                     BondKind::HashDown | BondKind::Dashed => {
                         if axial_is_up {
-                            ChairOrientation::Equatorial
+                            Some(ChairOrientation::Equatorial)
                         } else {
-                            ChairOrientation::Axial
+                            Some(ChairOrientation::Axial)
                         }
                     }
-                    _ => continue,
+                    _ => None,
                 };
-                out.insert(nb, orient);
+
+                let orient = if let Some((normal, non_planar)) = plane_3d {
+                    let sx = mol.atoms[nb].x - mol.atoms[ra].x;
+                    let sy = mol.atoms[nb].y - mol.atoms[ra].y;
+                    let sz =
+                        mol.atoms[nb].z_coord.unwrap_or(0.0) - mol.atoms[ra].z_coord.unwrap_or(0.0);
+                    let slen = (sx * sx + sy * sy + sz * sz).sqrt();
+                    let cos_t = if slen > 1e-6 {
+                        ((sx * normal[0] + sy * normal[1] + sz * normal[2]) / slen).abs()
+                    } else {
+                        0.0
+                    };
+                    if non_planar || cos_t > 0.1 {
+                        if cos_t > 0.55 {
+                            Some(ChairOrientation::Axial)
+                        } else {
+                            Some(ChairOrientation::Equatorial)
+                        }
+                    } else {
+                        orient_2d
+                    }
+                } else {
+                    orient_2d
+                };
+                if let Some(o) = orient {
+                    out.insert(nb, o);
+                }
             }
         }
     }
