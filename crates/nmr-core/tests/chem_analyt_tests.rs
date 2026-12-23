@@ -2924,3 +2924,150 @@ fn r6b_336_crippen_and_additivity_diagnostics() {
         ch2.shift_ppm
     );
 }
+
+#[test]
+fn r6c_340_textbook_additivity_13c_and_1h() {
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let pred_c = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::C13, Some("CDCl3"), &add_opts, None)
+    };
+    let pred_h = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::H1, Some("CDCl3"), &add_opts, None)
+    };
+
+    // 1. Lactic acid CH-OH (~68.4, NOT 88.4), serine CH (~57.5, NOT 75.9).
+    let lac = pred_c("CC(O)C(=O)O");
+    let lac_ch = lac.signals.iter().find(|s| s.group_label == "CH").unwrap();
+    assert!(
+        (65.0..=72.0).contains(&lac_ch.shift_ppm),
+        "lactic CH={}",
+        lac_ch.shift_ppm
+    );
+    let ser = pred_c("NC(CO)C(=O)O");
+    let ser_ch = ser.signals.iter().find(|s| s.group_label == "CH").unwrap();
+    assert!(
+        (52.0..=62.0).contains(&ser_ch.shift_ppm),
+        "serine CH={}",
+        ser_ch.shift_ppm
+    );
+
+    // 2. Butanone & butanal α-CH2 (~43-47).
+    let buta = pred_c("CCC(=O)C");
+    let buta_ch2 = buta
+        .signals
+        .iter()
+        .find(|s| s.group_label == "CH2")
+        .unwrap();
+    assert!(
+        (41.0..=48.0).contains(&buta_ch2.shift_ppm),
+        "butanone CH2={}",
+        buta_ch2.shift_ppm
+    );
+    let butal = pred_c("CCCC=O");
+    assert!(
+        butal
+            .signals
+            .iter()
+            .any(|s| s.group_label == "CH2" && (41.0..=48.0).contains(&s.shift_ppm)),
+        "butanal α-CH2 missing: {:?}",
+        butal
+            .signals
+            .iter()
+            .map(|s| (&s.group_label, s.shift_ppm))
+            .collect::<Vec<_>>()
+    );
+
+    // 3. Cinnamic acid α-C (~117-121), maleic/fumaric (~130-136).
+    let cinn = pred_c("O=C(O)/C=C/c1ccccc1");
+    assert!(
+        cinn.signals
+            .iter()
+            .any(|s| (115.0..=122.0).contains(&s.shift_ppm)),
+        "cinnamic α-C missing: {:?}",
+        cinn.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let fum = pred_c("O=C(O)/C=C/C(=O)O");
+    assert!(
+        fum.signals
+            .iter()
+            .any(|s| (130.0..=136.0).contains(&s.shift_ppm)),
+        "fumaric alkene C missing: {:?}",
+        fum.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+
+    // 4. Urea C=O (~158-162), benzimidazole C3a/C7a (~136-140).
+    let urea = pred_c("NC(=O)N");
+    assert!(
+        (157.0..=162.0).contains(&urea.signals[0].shift_ppm),
+        "urea C=O={}",
+        urea.signals[0].shift_ppm
+    );
+    let bzimid = pred_c("c1ccc2[nH]cnc2c1");
+    assert!(
+        bzimid
+            .signals
+            .iter()
+            .any(|s| (135.0..=142.0).contains(&s.shift_ppm)),
+        "benzimidazole C3a/C7a missing: {:?}",
+        bzimid
+            .signals
+            .iter()
+            .map(|s| s.shift_ppm)
+            .collect::<Vec<_>>()
+    );
+
+    // 5. 1H: quaternary [N+], allylic CH3-C=C, lactic CH, phenanthrene H9/10.
+    let qn_h = pred_h("C[N+](C)(C)C");
+    assert!(
+        (3.0..=3.5).contains(&qn_h.signals[0].shift_ppm),
+        "tetramethylammonium 1H={}",
+        qn_h.signals[0].shift_ppm
+    );
+    let ally_h = pred_h("CC=C");
+    assert!(
+        ally_h
+            .signals
+            .iter()
+            .any(|s| s.group_label == "CH3" && (1.55..=1.85).contains(&s.shift_ppm)),
+        "propene allylic CH3 1H missing: {:?}",
+        ally_h
+            .signals
+            .iter()
+            .map(|s| (&s.group_label, s.shift_ppm))
+            .collect::<Vec<_>>()
+    );
+    let lac_h = pred_h("CC(O)C(=O)O");
+    let lac_h_ch = lac_h
+        .signals
+        .iter()
+        .find(|s| s.group_label == "CH")
+        .unwrap();
+    assert!(
+        (3.9..=4.6).contains(&lac_h_ch.shift_ppm),
+        "lactic acid CH 1H={}",
+        lac_h_ch.shift_ppm
+    );
+    let phen_h = pred_h("c1ccc2c(c1)ccc1ccccc12");
+    assert!(
+        phen_h
+            .signals
+            .iter()
+            .any(|s| (7.6..=7.9).contains(&s.shift_ppm))
+            && phen_h
+                .signals
+                .iter()
+                .any(|s| (8.4..=8.8).contains(&s.shift_ppm)),
+        "phenanthrene 1H unexpected: {:?}",
+        phen_h
+            .signals
+            .iter()
+            .map(|s| s.shift_ppm)
+            .collect::<Vec<_>>()
+    );
+}
