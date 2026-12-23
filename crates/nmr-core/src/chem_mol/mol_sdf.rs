@@ -4,11 +4,12 @@
 //! *J. Chem. Inf. Comput. Sci.* 1992, 32, 244–255.
 
 use super::graph::{
-    symbol_from_atomic_number, Atom, BondKind, ChemError, DoubleBondGeometry, Molecule, Radical,
+    atomic_number_from_symbol, symbol_from_atomic_number, Atom, BondKind, ChemError,
+    DoubleBondGeometry, Molecule, Radical,
 };
 use super::stereo::kekulize;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A single structure-data record inside an SDF file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,22 +30,57 @@ impl SdfRecord {
     }
 }
 
+/// Locate the counts line index in a MOL block, tolerating:
+/// - standard 3-line header (counts on line 3),
+/// - 1 leading blank line before the header (counts on line 4),
+/// - 2-line CDK-style header (counts on line 2).
+fn locate_counts_line(lines: &[&str]) -> Result<(usize, String, String), ChemError> {
+    if lines.len() < 3 {
+        return Err(ChemError::new(
+            "MOL block has fewer than 3 header/counts lines",
+        ));
+    }
+    // First check standard index 3, then 4 (leading blank line), then 2 (2-line header).
+    for &idx in &[3usize, 4usize, 2usize] {
+        if let Some(&line) = lines.get(idx) {
+            if line.contains("V3000") || line.contains("V2000") {
+                let name = if idx == 4 && lines[0].trim().is_empty() {
+                    lines[1].trim().to_string()
+                } else if idx >= 1 {
+                    lines[0].trim().to_string()
+                } else {
+                    String::new()
+                };
+                let comment = if idx >= 2 {
+                    lines[idx - 1].trim().to_string()
+                } else {
+                    String::new()
+                };
+                return Ok((idx, name, comment));
+            }
+        }
+    }
+    // Fallback: line 3 if it parses as two integer counts.
+    if let Some(&line) = lines.get(3) {
+        if parse_fixed_usize(line, 0, 3).is_some() && parse_fixed_usize(line, 3, 6).is_some() {
+            return Ok((3, lines[0].trim().to_string(), lines[2].trim().to_string()));
+        }
+    }
+    Err(ChemError::new(
+        "Could not locate valid V2000/V3000 counts line",
+    ))
+}
+
 /// Parse a CTfile V2000 or V3000 MOL block into a `Molecule`.
 pub fn read_mol(mol_text: &str) -> Result<Molecule, ChemError> {
     let lines: Vec<&str> = mol_text.lines().collect();
-    if lines.len() < 4 {
-        return Err(ChemError::new(
-            "MOL block has fewer than 4 header/counts lines",
-        ));
-    }
-    let name = lines[0].trim().to_string();
-    let comment = lines[2].trim().to_string();
-    let counts_line = lines[3];
+    let (counts_idx, name, comment) = locate_counts_line(&lines)?;
+    let counts_line = lines[counts_idx];
 
     if counts_line.contains("V3000") {
-        read_mol_v3000(&name, &comment, &lines[4..])
+        read_mol_v3000(&name, &comment, &lines[counts_idx + 1..])
     } else {
-        read_mol_v2000(&name, &comment, counts_line, &lines[4..])
+        read_mol_v2000(&name, &comment, counts_line, &lines[counts_idx + 1..])
     }
 }
 
@@ -58,6 +94,26 @@ fn parse_fixed_i32(line: &str, start: usize, end: usize) -> Option<i32> {
 
 fn parse_fixed_f64(line: &str, start: usize, end: usize) -> Option<f64> {
     line.get(start..end)?.trim().parse::<f64>().ok()
+}
+
+fn validate_mol_element(sym: &str) -> Result<Atom, ChemError> {
+    let s = sym.trim();
+    if s == "*" || s == "R" || s == "R#" {
+        return Ok(Atom::new("*"));
+    }
+    if s == "D" {
+        return Ok(Atom::new("D"));
+    }
+    if s == "T" {
+        return Ok(Atom::new("T"));
+    }
+    if atomic_number_from_symbol(s).is_some() {
+        Ok(Atom::new(s))
+    } else {
+        Err(ChemError::new(format!(
+            "Unknown or invalid element symbol '{s}' in MOL block"
+        )))
+    }
 }
 
 fn v2000_charge_from_code(code: i32) -> (i8, Radical) {
@@ -127,7 +183,7 @@ fn read_mol_v2000(
                 .ok_or_else(|| ChemError::new("Invalid V2000 atom y coordinate"))?;
             let z = parse_fixed_f64(line, 20, 30)
                 .ok_or_else(|| ChemError::new("Invalid V2000 atom z coordinate"))?;
-            let sym = line.get(31..34).unwrap_or("C").trim().to_string();
+            let sym = line.get(31..34).unwrap_or("").trim().to_string();
             let md = parse_fixed_i32(line, 34, 36).unwrap_or(0);
             let cc = parse_fixed_i32(line, 36, 39).unwrap_or(0);
             (x, y, z, sym, md, cc)
@@ -157,7 +213,13 @@ fn read_mol_v2000(
             (x, y, z, sym, md, cc)
         };
 
-        let mut atom = Atom::new(&sym);
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err(ChemError::new(
+                "Non-finite (NaN/inf) coordinate in V2000 MOL",
+            ));
+        }
+
+        let mut atom = validate_mol_element(&sym)?;
         atom.x = x;
         atom.y = y;
         if z.abs() > 1e-6 {
@@ -174,13 +236,15 @@ fn read_mol_v2000(
         mol.add_atom(atom);
     }
 
+    let mut seen_bonds: BTreeSet<(usize, usize)> = BTreeSet::new();
     for line in &body[n_atoms..n_atoms + n_bonds] {
         let (a1, b1, btype, stereo) = if line.len() >= 9 {
             let a = parse_fixed_usize(line, 0, 3)
                 .ok_or_else(|| ChemError::new("Invalid V2000 bond first atom"))?;
             let b = parse_fixed_usize(line, 3, 6)
                 .ok_or_else(|| ChemError::new("Invalid V2000 bond second atom"))?;
-            let t = parse_fixed_i32(line, 6, 9).unwrap_or(1);
+            let t = parse_fixed_i32(line, 6, 9)
+                .ok_or_else(|| ChemError::new("Invalid V2000 bond type"))?;
             let st = parse_fixed_i32(line, 9, 12).unwrap_or(0);
             (a, b, t, st)
         } else {
@@ -194,7 +258,9 @@ fn read_mol_v2000(
             let b = parts[1]
                 .parse::<usize>()
                 .map_err(|_| ChemError::new("Invalid V2000 bond second atom"))?;
-            let t = parts[2].parse::<i32>().unwrap_or(1);
+            let t = parts[2]
+                .parse::<i32>()
+                .map_err(|_| ChemError::new("Invalid V2000 bond type"))?;
             let st = parts
                 .get(3)
                 .and_then(|s| s.parse::<i32>().ok())
@@ -204,12 +270,27 @@ fn read_mol_v2000(
         if a1 == 0 || b1 == 0 || a1 > mol.atoms.len() || b1 > mol.atoms.len() {
             return Err(ChemError::new("V2000 bond atom index out of bounds"));
         }
+        if a1 == b1 {
+            return Err(ChemError::new("V2000 self-bond is invalid"));
+        }
+        let u = a1 - 1;
+        let v = b1 - 1;
+        if !seen_bonds.insert((u.min(v), u.max(v))) {
+            return Err(ChemError::new(format!(
+                "Duplicate V2000 bond between atoms {a1} and {b1}"
+            )));
+        }
         let mut kind = match btype {
+            1 => BondKind::Single,
             2 => BondKind::Double,
             3 => BondKind::Triple,
             4 => BondKind::Aromatic,
             9 => BondKind::Dative,
-            _ => BondKind::Single,
+            other => {
+                return Err(ChemError::new(format!(
+                    "Unsupported V2000 bond type {other}"
+                )));
+            }
         };
         let mut geom = DoubleBondGeometry::Auto;
         match (kind, stereo) {
@@ -220,10 +301,10 @@ fn read_mol_v2000(
             _ => {}
         }
         if kind == BondKind::Aromatic {
-            mol.atoms[a1 - 1].aromatic = true;
-            mol.atoms[b1 - 1].aromatic = true;
+            mol.atoms[u].aromatic = true;
+            mol.atoms[v].aromatic = true;
         }
-        let bi = mol.add_bond(a1 - 1, b1 - 1, kind);
+        let bi = mol.add_bond(u, v, kind);
         mol.bonds[bi].double_geometry = geom;
     }
 
@@ -376,6 +457,38 @@ fn join_v3000_lines(body: &[&str]) -> Vec<String> {
     joined
 }
 
+/// Parse a parenthesized integer list such as `ENDPTS=(5 1 2 3 4 5)` or `ATOMS=(1 3)`.
+fn parse_v3000_int_list(line: &str, key: &str) -> Option<Vec<usize>> {
+    let needle = format!("{key}=(");
+    let start = line.find(&needle)? + needle.len();
+    let end = line[start..].find(')')?;
+    let mut nums = Vec::new();
+    for tok in line[start..start + end].split_whitespace() {
+        nums.push(tok.parse::<usize>().ok()?);
+    }
+    if nums.is_empty() {
+        return None;
+    }
+    let count = nums[0];
+    if nums.len() > count {
+        Some(nums[1..1 + count].to_vec())
+    } else {
+        Some(nums[1..].to_vec())
+    }
+}
+
+/// Parse `LABEL=value` or `LABEL="quoted value"` from a V3000 SGROUP line.
+fn parse_v3000_label(line: &str) -> Option<String> {
+    let start = line.find("LABEL=")? + "LABEL=".len();
+    let rest = &line[start..];
+    if let Some(after_q) = rest.strip_prefix('"') {
+        let end = after_q.find('"')?;
+        Some(after_q[..end].to_string())
+    } else {
+        Some(rest.split_whitespace().next()?.to_string())
+    }
+}
+
 fn read_mol_v3000(name: &str, comment: &str, body: &[&str]) -> Result<Molecule, ChemError> {
     let lines = join_v3000_lines(body);
     let mut mol = Molecule::with_name(name.to_string());
@@ -383,7 +496,9 @@ fn read_mol_v3000(name: &str, comment: &str, body: &[&str]) -> Result<Molecule, 
 
     let mut in_atom = false;
     let mut in_bond = false;
+    let mut in_sgroup = false;
     let mut id_to_idx: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut seen_bonds: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut saw_ctab = false;
 
     for line in lines {
@@ -411,6 +526,14 @@ fn read_mol_v3000(name: &str, comment: &str, body: &[&str]) -> Result<Molecule, 
             in_bond = false;
             continue;
         }
+        if t == "BEGIN SGROUP" {
+            in_sgroup = true;
+            continue;
+        }
+        if t == "END SGROUP" {
+            in_sgroup = false;
+            continue;
+        }
         if in_atom {
             let parts: Vec<&str> = t.split_whitespace().collect();
             if parts.len() < 5 {
@@ -429,7 +552,12 @@ fn read_mol_v3000(name: &str, comment: &str, body: &[&str]) -> Result<Molecule, 
             let z = parts[4]
                 .parse::<f64>()
                 .map_err(|_| ChemError::new("Invalid V3000 atom z coordinate"))?;
-            let mut atom = Atom::new(sym);
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return Err(ChemError::new(
+                    "Non-finite (NaN/inf) coordinate in V3000 MOL",
+                ));
+            }
+            let mut atom = validate_mol_element(sym)?;
             atom.x = x;
             atom.y = y;
             if z.abs() > 1e-6 {
@@ -490,12 +618,25 @@ fn read_mol_v3000(name: &str, comment: &str, body: &[&str]) -> Result<Molecule, 
             let (Some(&a), Some(&b)) = (id_to_idx.get(&a_id), id_to_idx.get(&b_id)) else {
                 return Err(ChemError::new("V3000 bond references unknown atom id"));
             };
+            if a == b {
+                return Err(ChemError::new("V3000 self-bond is invalid"));
+            }
+            if !seen_bonds.insert((a.min(b), a.max(b))) {
+                return Err(ChemError::new(format!(
+                    "Duplicate V3000 bond between atoms {a_id} and {b_id}"
+                )));
+            }
             let mut kind = match btype {
+                1 => BondKind::Single,
                 2 => BondKind::Double,
                 3 => BondKind::Triple,
                 4 => BondKind::Aromatic,
                 9 => BondKind::Dative,
-                _ => BondKind::Single,
+                other => {
+                    return Err(ChemError::new(format!(
+                        "Unsupported V3000 bond type {other}"
+                    )));
+                }
             };
             let mut geom = DoubleBondGeometry::Auto;
             for &kv in &parts[4..] {
@@ -509,12 +650,39 @@ fn read_mol_v3000(name: &str, comment: &str, body: &[&str]) -> Result<Molecule, 
                     }
                 }
             }
+            if let Some(endpts) = parse_v3000_int_list(t, "ENDPTS") {
+                let mapped: Vec<usize> = endpts
+                    .into_iter()
+                    .filter_map(|aid| id_to_idx.get(&aid).copied())
+                    .collect();
+                if !mapped.is_empty() {
+                    if mol.atoms[a].z == 0 {
+                        mol.atoms[a].multi_center_atoms = mapped;
+                    } else if mol.atoms[b].z == 0 {
+                        mol.atoms[b].multi_center_atoms = mapped;
+                    } else {
+                        mol.atoms[a].multi_center_atoms = mapped;
+                    }
+                }
+            }
             if kind == BondKind::Aromatic {
                 mol.atoms[a].aromatic = true;
                 mol.atoms[b].aromatic = true;
             }
             let bi = mol.add_bond(a, b, kind);
             mol.bonds[bi].double_geometry = geom;
+        } else if in_sgroup {
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            if parts.len() >= 2 && parts[1] == "SUP" {
+                let label = parse_v3000_label(t);
+                if let (Some(lbl), Some(atom_ids)) = (label, parse_v3000_int_list(t, "ATOMS")) {
+                    if let Some(&first_id) = atom_ids.first() {
+                        if let Some(&ai) = id_to_idx.get(&first_id) {
+                            mol.atoms[ai].superatom_label = Some(lbl);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -640,23 +808,37 @@ pub fn write_mol_v2000(mol: &Molecule) -> Result<String, ChemError> {
     Ok(out)
 }
 
-/// Write a `Molecule` in CTfile V3000 MOL format.
+/// Write a `Molecule` in CTfile V3000 MOL format (kekulizes aromatic bonds, writes `SUP` S-groups
+/// and multi-center `ENDPTS=(...)` attributes).
 pub fn write_mol_v3000(mol: &Molecule) -> String {
+    let mut work = mol.clone();
+    if work.bonds.iter().any(|b| b.kind == BondKind::Aromatic) {
+        let _ = kekulize(&mut work);
+    }
+
+    let sgroups: Vec<(usize, &str)> = work
+        .atoms
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| a.superatom_label.as_deref().map(|lbl| (i, lbl)))
+        .collect();
+
     let mut out = String::new();
-    out.push_str(&mol.name);
+    out.push_str(&work.name);
     out.push('\n');
     out.push_str("  FERRIC  2D\n");
-    out.push_str(&mol.comment);
+    out.push_str(&work.comment);
     out.push('\n');
     out.push_str("  0  0  0     0  0            999 V3000\n");
     out.push_str("M  V30 BEGIN CTAB\n");
     out.push_str(&format!(
-        "M  V30 COUNTS {} {} 0 0 0\n",
-        mol.atoms.len(),
-        mol.bonds.len()
+        "M  V30 COUNTS {} {} {} 0 0\n",
+        work.atoms.len(),
+        work.bonds.len(),
+        sgroups.len()
     ));
     out.push_str("M  V30 BEGIN ATOM\n");
-    for (i, atom) in mol.atoms.iter().enumerate() {
+    for (i, atom) in work.atoms.iter().enumerate() {
         let sym = if atom.z == 0 {
             "*"
         } else {
@@ -696,7 +878,7 @@ pub fn write_mol_v3000(mol: &Molecule) -> String {
     }
     out.push_str("M  V30 END ATOM\n");
     out.push_str("M  V30 BEGIN BOND\n");
-    for (i, b) in mol.bonds.iter().enumerate() {
+    for (i, b) in work.bonds.iter().enumerate() {
         let (btype, cfg) = match b.kind {
             BondKind::Single => (1, 0),
             BondKind::Double => (
@@ -725,50 +907,100 @@ pub fn write_mol_v3000(mol: &Molecule) -> String {
         if cfg != 0 {
             out.push_str(&format!(" CFG={cfg}"));
         }
+        let mc = if !work.atoms[b.a].multi_center_atoms.is_empty() {
+            &work.atoms[b.a].multi_center_atoms
+        } else if !work.atoms[b.b].multi_center_atoms.is_empty() {
+            &work.atoms[b.b].multi_center_atoms
+        } else {
+            &[][..]
+        };
+        if !mc.is_empty() {
+            let ids: Vec<String> = mc.iter().map(|&idx| (idx + 1).to_string()).collect();
+            out.push_str(&format!(
+                " ENDPTS=({} {}) ATTACH=ALL",
+                mc.len(),
+                ids.join(" ")
+            ));
+        }
         out.push('\n');
     }
     out.push_str("M  V30 END BOND\n");
+    if !sgroups.is_empty() {
+        out.push_str("M  V30 BEGIN SGROUP\n");
+        for (si, &(ai, lbl)) in sgroups.iter().enumerate() {
+            let escaped = lbl.replace('"', "");
+            if escaped.contains(' ') {
+                out.push_str(&format!(
+                    "M  V30 {} SUP 0 ATOMS=(1 {}) LABEL=\"{escaped}\"\n",
+                    si + 1,
+                    ai + 1
+                ));
+            } else {
+                out.push_str(&format!(
+                    "M  V30 {} SUP 0 ATOMS=(1 {}) LABEL={escaped}\n",
+                    si + 1,
+                    ai + 1
+                ));
+            }
+        }
+        out.push_str("M  V30 END SGROUP\n");
+    }
     out.push_str("M  V30 END CTAB\n");
     out.push_str("M  END\n");
     out
 }
 
+/// Sanitize an SDF property value so embedded `$$$$`, blank lines, or `> <x>` cannot corrupt/inject fields.
+fn sanitize_sdf_property_value(val: &str) -> String {
+    val.lines()
+        .map(|line| {
+            let t = line.trim();
+            if t == "$$$$" || t.starts_with("> <") || t.starts_with(">  <") {
+                format!(" {line}")
+            } else if t.is_empty() {
+                " ".to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Parse a multi-record SDF file into a vector of `SdfRecord` entries.
+///
+/// Splits on `$$$$` only when it appears alone on a line, and tolerates leading blank lines
+/// and 2-line CDK-style headers.
 pub fn read_sdf(sdf_text: &str) -> Result<Vec<SdfRecord>, ChemError> {
     let mut records = Vec::new();
-    for (ci, chunk) in sdf_text.split("$$$$").enumerate() {
-        let mut chunk_trimmed = chunk;
-        // Strip only the single newline immediately following a preceding `$$$$` delimiter
-        // so an intentionally blank MOL title line (line 0) of record 0 is preserved.
-        if ci > 0 {
-            if let Some(rest) = chunk_trimmed
-                .strip_prefix("\r\n")
-                .or_else(|| chunk_trimmed.strip_prefix('\n'))
-            {
-                chunk_trimmed = rest;
-            }
+    let mut cur_lines: Vec<&str> = Vec::new();
+
+    let flush = |lines: &mut Vec<&str>, records: &mut Vec<SdfRecord>| -> Result<(), ChemError> {
+        if lines.iter().all(|l| l.trim().is_empty()) {
+            lines.clear();
+            return Ok(());
         }
-        if chunk_trimmed.trim().is_empty() {
-            continue;
-        }
-        let end_pos = chunk_trimmed
+        let chunk = lines.join("\n");
+        lines.clear();
+
+        let end_pos = chunk
             .find("M  END")
             .ok_or_else(|| ChemError::new("SDF record missing M  END terminator"))?;
         let mol_end = end_pos + "M  END".len();
-        let mol_part = &chunk_trimmed[..mol_end];
-        let tail = &chunk_trimmed[mol_end..];
+        let mol_part = &chunk[..mol_end];
+        let tail = &chunk[mol_end..];
         let mol = read_mol(mol_part)?;
 
         let mut props: BTreeMap<String, String> = BTreeMap::new();
-        let mut lines = tail.lines().peekable();
-        while let Some(line) = lines.next() {
+        let mut tlines = tail.lines().peekable();
+        while let Some(line) = tlines.next() {
             let t = line.trim();
             if let Some(after_gt) = t.strip_prefix('>') {
                 if let (Some(l), Some(r)) = (after_gt.find('<'), after_gt.rfind('>')) {
                     if r > l + 1 {
                         let key = after_gt[l + 1..r].to_string();
                         let mut val_lines = Vec::new();
-                        for vline in lines.by_ref() {
+                        for vline in tlines.by_ref() {
                             if vline.trim().is_empty() {
                                 break;
                             }
@@ -780,7 +1012,17 @@ pub fn read_sdf(sdf_text: &str) -> Result<Vec<SdfRecord>, ChemError> {
             }
         }
         records.push(SdfRecord::new(mol, props));
+        Ok(())
+    };
+
+    for line in sdf_text.lines() {
+        if line.trim_end() == "$$$$" {
+            flush(&mut cur_lines, &mut records)?;
+        } else {
+            cur_lines.push(line);
+        }
     }
+    flush(&mut cur_lines, &mut records)?;
     Ok(records)
 }
 
@@ -798,7 +1040,8 @@ pub fn write_sdf(records: &[SdfRecord]) -> String {
             out.push('\n');
         }
         for (k, v) in &rec.properties {
-            out.push_str(&format!("> <{k}>\n{v}\n\n"));
+            let safe_val = sanitize_sdf_property_value(v);
+            out.push_str(&format!("> <{k}>\n{safe_val}\n\n"));
         }
         out.push_str("$$$$\n");
     }

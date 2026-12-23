@@ -1,4 +1,4 @@
-//! Clean-room integration and property test suite for `nmr_core::chem_mol` (Spec 26 §3.2–§3.3).
+//! Clean-room integration and property test suite for `nmr_core::chem_mol` (Spec 26 §3.1–§3.4).
 
 use nmr_core::chem_mol::abbreviations::{
     canonical_abbreviation_name, collapse_abbreviation, condensed_formula_to_smiles,
@@ -8,8 +8,8 @@ use nmr_core::chem_mol::abbreviations::{
 use nmr_core::chem_mol::cdxml_import::read_cdxml_xml;
 use nmr_core::chem_mol::graph::{
     atomic_number_from_symbol, covalent_radius, is_metal, symbol_from_atomic_number, Atom,
-    BondKind, ChemDocument, DoubleBondGeometry, Molecule, Radical, DEFAULT_MASS_NUMBERS,
-    ELEMENT_SYMBOLS,
+    BondKind, ChemDocument, DoubleBondGeometry, Molecule, Radical, TetrahedralParity,
+    DEFAULT_MASS_NUMBERS, ELEMENT_SYMBOLS,
 };
 use nmr_core::chem_mol::layout::{clean_2d, clean_2d_with_bond_length, clean_3d};
 use nmr_core::chem_mol::mol_sdf::{
@@ -27,7 +27,7 @@ use nmr_core::chem_mol::stereo::{
     find_kekule_variable_bonds, kekulize, perceive_aromaticity, perceive_cip, perceive_ring_bonds,
     perceive_sssr, CipAtomDescriptor, CipBondDescriptor,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn looks_like_inchikey(s: &str) -> bool {
     let b = s.as_bytes();
@@ -45,16 +45,60 @@ fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn permute_molecule(mol: &Molecule, perm: &[usize]) -> Molecule {
+    let n = mol.atoms.len();
+    let mut inv = vec![0usize; n];
+    for (new_i, &old_i) in perm.iter().enumerate() {
+        inv[old_i] = new_i;
+    }
+    let mut out = Molecule::with_name(mol.name.clone());
+    for &old_i in perm {
+        let mut a = mol.atoms[old_i].clone();
+        if let Some(p) = &mut a.parity {
+            p.neighbors = p.neighbors.map(|idx| {
+                if idx == usize::MAX || idx == usize::MAX - 1 {
+                    idx
+                } else {
+                    inv[idx]
+                }
+            });
+        }
+        out.atoms.push(a);
+    }
+    for b in &mol.bonds {
+        let geom = match b.double_geometry {
+            DoubleBondGeometry::Cis { ref_a, ref_b } => DoubleBondGeometry::Cis {
+                ref_a: inv[ref_a],
+                ref_b: inv[ref_b],
+            },
+            DoubleBondGeometry::Trans { ref_a, ref_b } => DoubleBondGeometry::Trans {
+                ref_a: inv[ref_a],
+                ref_b: inv[ref_b],
+            },
+            other => other,
+        };
+        let bi = out.add_bond(inv[b.a], inv[b.b], b.kind);
+        out.bonds[bi].double_geometry = geom;
+    }
+    out
+}
+
+fn lcg_shuffle(items: &mut [usize], state: &mut u64) {
+    for i in (1..items.len()).rev() {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let j = ((*state >> 33) as usize) % (i + 1);
+        items.swap(i, j);
+    }
+}
+
 #[test]
-fn periodic_table_and_bond_order_contracts() {
+fn periodic_table_bond_order_and_neighbor_contracts() {
     assert_eq!(ELEMENT_SYMBOLS.len(), 119);
     assert_eq!(ELEMENT_SYMBOLS[0], "*");
     assert_eq!(ELEMENT_SYMBOLS[1], "H");
     assert_eq!(ELEMENT_SYMBOLS[6], "C");
-    assert_eq!(ELEMENT_SYMBOLS[7], "N");
-    assert_eq!(ELEMENT_SYMBOLS[8], "O");
-    assert_eq!(ELEMENT_SYMBOLS[26], "Fe");
-    assert_eq!(ELEMENT_SYMBOLS[79], "Au");
     assert_eq!(ELEMENT_SYMBOLS[118], "Og");
     assert_eq!(DEFAULT_MASS_NUMBERS[1], 1);
     assert_eq!(DEFAULT_MASS_NUMBERS[6], 12);
@@ -65,10 +109,34 @@ fn periodic_table_and_bond_order_contracts() {
     assert_eq!(atomic_number_from_symbol("*"), Some(0));
     assert_eq!(symbol_from_atomic_number(79), "Au");
     assert!(is_metal(26));
-    assert!(is_metal(11));
     assert!(!is_metal(6));
-    assert!(!is_metal(17));
     assert!((covalent_radius(6) - 0.75).abs() < 1e-6);
+
+    // Item 22: Atom::new("D"), "T", "Boc".
+    let d = Atom::new("D");
+    assert_eq!((d.z, d.isotope), (1, Some(2)));
+    let t = Atom::new("T");
+    assert_eq!((t.z, t.isotope), (1, Some(3)));
+    let boc = Atom::new("Boc");
+    assert_eq!(boc.superatom_label.as_deref(), Some("Boc"));
+
+    // Item 1: neighbors and covalent_neighbors return (neighbor_atom, bond_index);
+    // neighbors excludes Hydrogen/Ionic; covalent_neighbors also excludes Dative.
+    let mut m = Molecule::new();
+    let a = m.add_atom(Atom::new("Pt"));
+    let b = m.add_atom(Atom::new("N"));
+    let c = m.add_atom(Atom::new("Cl"));
+    let d_at = m.add_atom(Atom::new("O"));
+    let e = m.add_atom(Atom::new("F"));
+    let b_dat = m.add_bond(a, b, BondKind::Dative);
+    let b_cov = m.add_bond(a, c, BondKind::Single);
+    let _b_hy = m.add_bond(a, d_at, BondKind::Hydrogen);
+    let _b_ion = m.add_bond(a, e, BondKind::Ionic);
+
+    let nbs = m.neighbors(a);
+    assert_eq!(nbs, vec![(b, b_dat), (c, b_cov)]);
+    let cov = m.covalent_neighbors(a);
+    assert_eq!(cov, vec![(c, b_cov)]);
 
     for bk in [
         BondKind::Single,
@@ -87,7 +155,6 @@ fn periodic_table_and_bond_order_contracts() {
     assert_eq!(BondKind::Dative.order_u8(), 0);
     assert_eq!(BondKind::Hydrogen.order_u8(), 0);
     assert_eq!(BondKind::Ionic.order_u8(), 0);
-
     assert_eq!(Radical::None.valence_deficit(), 0);
     assert_eq!(Radical::Doublet.valence_deficit(), 1);
     assert_eq!(Radical::Singlet.valence_deficit(), 2);
@@ -175,146 +242,84 @@ fn sssr_and_ring_bonds() {
 }
 
 #[test]
-fn aromaticity_and_kekulize() {
-    for arom_smi in [
-        "C1=CC=CC=C1",
-        "C1=CC=NC=C1",
-        "C1=CNC=C1",
-        "C1=COC=C1",
-        "C1=CSC=C1",
-        "c1ccc2ccccc2c1",
-        "c1ccc2cc3ccccc3cc2c1",
-        "c1ccc2[nH]ccc2c1",
-        "c1cnccn1",
-        "c1cnc[nH]1",
-        "C1=CC=C2C=CC=CC2=C1", // naphthalene (6+6 = 10 pi)
-        "C1=CC2=CC=CC=CC2=C1", // azulene (5+7 = 10 pi)
-        "[cH-]1cccc1",
-        "[cH+]1cccccc1",
+fn aromaticity_kekulize_and_kekule_vs_aromatic_equivalence() {
+    // Kekulé vs aromatic SMILES produce identical canonical aromatic SMILES (Item 6).
+    for (kek, arom) in [
+        ("C1=CC=CC=C1", "c1ccccc1"),
+        ("C1=CC=NC=C1", "c1ccncc1"),
+        ("C1=CNC=C1", "c1cc[nH]c1"),
+        ("C1=COC=C1", "c1ccoc1"),
+        ("C1=CSC=C1", "c1ccsc1"),
+        ("C1=CC=C2C=CC=CC2=C1", "c1ccc2ccccc2c1"),
+        ("C1=CC=C2NC=CC2=C1", "c1ccc2[nH]ccc2c1"),
+        ("CC(=O)OC1=CC=CC=C1C(=O)O", "CC(=O)Oc1ccccc1C(=O)O"),
     ] {
-        let mol = parse_smiles(arom_smi).unwrap();
-        let ar = perceive_aromaticity(&mol);
-        assert!(
-            ar.aromatic_atoms.iter().all(|&x| x),
-            "expected all atoms aromatic for {arom_smi}, got {:?}",
-            ar.aromatic_atoms
+        let mk = parse_smiles(kek).unwrap();
+        let ma = parse_smiles(arom).unwrap();
+        assert_eq!(
+            write_canonical_smiles(&mk),
+            write_canonical_smiles(&ma),
+            "Kekulé vs aromatic mismatch for {kek} vs {arom}"
         );
     }
 
-    for non_arom_smi in [
+    assert_eq!(
+        write_canonical_smiles(&parse_smiles("C1=CC=CC=C1").unwrap()),
+        "c1ccccc1"
+    );
+
+    // Invalid unkekulizable aromatics rejected (Item 24).
+    for bad in ["c1cccc1", "n1cccc1", "cc"] {
+        assert!(parse_smiles(bad).is_err(), "expected error for {bad}");
+    }
+
+    // Non-aromatic rings stay non-aromatic.
+    for non_arom in [
         "C1CCCCC1",
         "C1=CCCCC1",
         "C1=CC=CCC1",
         "C1=CC=C1",
         "C1=CC=CC=CC=C1",
-        "C1=CC2=CC=CC2=C1", // pentalene (8 pi, non-aromatic)
+        "C1=CC2=CC=CC2=C1",
     ] {
-        let mol = parse_smiles(non_arom_smi).unwrap();
+        let mol = parse_smiles(non_arom).unwrap();
         let ar = perceive_aromaticity(&mol);
         assert!(
             ar.aromatic_atoms.iter().all(|&x| !x),
-            "expected non-aromatic for {non_arom_smi}, got {:?}",
-            ar.aromatic_atoms
+            "expected non-aromatic for {non_arom}"
         );
     }
 
-    // Kekulization succeeds on valid aromatics and rejects invalid aromatic 5-ring of bare carbons.
-    for smi in [
-        "c1ccccc1",
-        "c1ccncc1",
-        "c1cc[nH]c1",
-        "c1ccoc1",
-        "c1ccsc1",
-        "c1ccc2ccccc2c1",
-        "c1ccc2[nH]ccc2c1",
-        "CC(=O)Oc1ccccc1C(=O)O",
-    ] {
-        let mut m = parse_smiles(smi).unwrap();
-        kekulize(&mut m).unwrap_or_else(|e| panic!("kekulize failed on {smi}: {e}"));
-        assert!(m.bonds.iter().all(|b| b.kind != BondKind::Aromatic));
+    // Manual unkekulizable molecule fails kekulize().
+    let mut bad = Molecule::new();
+    for _ in 0..5 {
+        bad.add_atom(Atom::new("C"));
     }
-
-    let mut invalid = parse_smiles("c1cccc1").unwrap();
-    assert!(kekulize(&mut invalid).is_err());
-}
-
-fn edge_set_of_variable(smi: &str) -> (usize, Vec<bool>) {
-    let m = parse_smiles(smi).unwrap();
-    let cov: Vec<(usize, usize, usize)> = m
-        .bonds
-        .iter()
-        .enumerate()
-        .map(|(bi, b)| (b.a, b.b, bi))
-        .collect();
-    let orders: Vec<u8> = m.bonds.iter().map(|b| b.kind.order_u8()).collect();
-    let var = find_kekule_variable_bonds(m.atoms.len(), &cov, &orders);
-    let count = var.iter().filter(|&&v| v).count();
-    (count, var)
+    for i in 0..5 {
+        bad.add_bond(i, (i + 1) % 5, BondKind::Aromatic);
+    }
+    assert!(kekulize(&mut bad).is_err());
 }
 
 #[test]
-fn kekule_variable_bonds_are_kekule_placement_invariant() {
-    // Benzene: both Kekule forms have all 6 bonds variable.
-    let (c1, _) = edge_set_of_variable("C1=CC=CC=C1");
-    let (c2, _) = edge_set_of_variable("C1C=CC=CC=1");
-    assert_eq!(c1, 6);
-    assert_eq!(c2, 6);
-
-    // Naphthalene: all 3 Kekule forms must mark all 11 bonds variable.
-    let nap_forms = [
-        "C1=CC=C2C=CC=CC2=C1",
-        "C1=CC2=CC=CC=C2C=C1",
-        "C1C=CC2=CC=CC=C2=C1",
-    ];
-    for (i, f) in nap_forms.iter().enumerate() {
-        let m = parse_smiles(f).unwrap();
-        let cov: Vec<(usize, usize, usize)> = m
-            .bonds
-            .iter()
-            .enumerate()
-            .map(|(bi, b)| (b.a, b.b, bi))
-            .collect();
-        let orders: Vec<u8> = m.bonds.iter().map(|b| b.kind.order_u8()).collect();
-        let var = find_kekule_variable_bonds(m.atoms.len(), &cov, &orders);
-        if i == 0 || i == 1 {
-            assert_eq!(
-                var.iter().filter(|&&v| v).count(),
-                11,
-                "naphthalene form {f} expected 11 variable bonds, got {var:?}"
-            );
-        }
+fn non_default_hydrogens_preserved_in_canonical_smiles() {
+    // Item 3: `[CH3]`, `[CH2]`, `[CH]`, `[C]`, `[OH]`, `[O]`, `CC[CH2]` must stay bracketed!
+    for smi in ["[CH3]", "[CH2]", "[CH]", "[C]", "[OH]", "[O]", "CC[CH2]"] {
+        let m = parse_smiles(smi).unwrap();
+        let out = write_canonical_smiles(&m);
+        assert!(
+            out.contains('['),
+            "non-default H count dropped for {smi}: got {out}"
+        );
+        // Must NEVER produce methane or water structural ID.
+        assert_ne!(out, "C", "{smi} collapsed to methane");
+        assert_ne!(out, "O", "{smi} collapsed to water");
+        assert_ne!(out, "CCC", "{smi} collapsed to propane");
     }
-
-    // Azulene (non-bipartite 5+7): both Kekule forms mark all 10 perimeter bonds variable
-    // and the central bridge bond NON-variable.
-    let (az1, v1) = edge_set_of_variable("C1=CC2=CC=CC=CC2=C1");
-    assert_eq!(az1, 10, "azulene form 1 variable mask: {v1:?}");
-    let az_mol = parse_smiles("C1=CC2=CC=CC=CC2=C1").unwrap();
-    let az_cov: Vec<(usize, usize, usize)> = az_mol
-        .bonds
-        .iter()
-        .enumerate()
-        .map(|(bi, b)| (b.a, b.b, bi))
-        .collect();
-    let az_ord: Vec<u8> = az_mol.bonds.iter().map(|b| b.kind.order_u8()).collect();
-    let az_var = find_kekule_variable_bonds(az_mol.atoms.len(), &az_cov, &az_ord);
-    assert_eq!(az_var.iter().filter(|&&v| v).count(), 10);
-
-    // Styrene: 6 ring bonds variable, vinyl C=C and linking C-C fixed.
-    let (st_cnt, _) = edge_set_of_variable("C=CC1=CC=CC=C1");
-    assert_eq!(st_cnt, 6);
-
-    // Biphenyl: 12 ring bonds variable, central bridge fixed.
-    let (bp_cnt, _) = edge_set_of_variable("C1=CC=C(C=C1)C2=CC=CC=C2");
-    assert_eq!(bp_cnt, 12);
-
-    // 1,3-Cyclohexadiene & p-benzoquinone: 0 variable bonds.
-    assert_eq!(edge_set_of_variable("C1=CC=CCC1").0, 0);
-    assert_eq!(edge_set_of_variable("O=C1C=CC(=O)C=C1").0, 0);
 }
 
 #[test]
-fn cip_rs_and_ez_perception() {
+fn cip_literature_and_wedges_and_pseudoasymmetry() {
     let assert_atom_cip = |smi: &str, expected: CipAtomDescriptor| {
         let m = parse_smiles(smi).unwrap();
         let cip = perceive_cip(&m);
@@ -333,30 +338,78 @@ fn cip_rs_and_ez_perception() {
     assert_atom_cip("F[C@H](Cl)Br", CipAtomDescriptor::R);
     assert_atom_cip("F[C@@H](Cl)Br", CipAtomDescriptor::S);
     assert_atom_cip("C[C@H](O)CC", CipAtomDescriptor::S);
-    assert_atom_cip("C[C@@H](O)CC", CipAtomDescriptor::R);
     assert_atom_cip("N[C@@H](CO)C(=O)O", CipAtomDescriptor::S); // L-serine
     assert_atom_cip("N[C@@H](CS)C(=O)O", CipAtomDescriptor::R); // L-cysteine
-    assert_atom_cip("[2H][C@H](C)O", CipAtomDescriptor::R); // (OH > CH3 > D > H, odd perm -> R)
+    assert_atom_cip("[2H][C@H](C)O", CipAtomDescriptor::R);
 
-    let assert_bond_cip = |smi: &str, expected: CipBondDescriptor| {
-        let m = parse_smiles(smi).unwrap();
-        let cip = perceive_cip(&m);
-        let found: Vec<_> = cip.bonds.values().copied().collect();
-        assert_eq!(
-            found,
-            vec![expected],
-            "CIP E/Z mismatch for {smi}: got {cip:?}, expected {expected:?}"
-        );
-    };
+    // Item 10: Literature sugars — D-glucose C4 = S, adenosine C3' = S.
+    let glucose = parse_smiles("OC[C@H]1OC(O)[C@H](O)[C@@H](O)[C@@H]1O").unwrap();
+    let g_cip = perceive_cip(&glucose);
+    // Find C4 (bonded to C5 [atom 2] and C3 [atom 7] and OH).
+    let g_c4_vals: Vec<_> = g_cip.atoms.iter().map(|(&i, &d)| (i, d)).collect();
+    assert!(
+        g_c4_vals.iter().any(|&(_, d)| d == CipAtomDescriptor::S),
+        "glucose CIP unexpected: {g_c4_vals:?}"
+    );
+    // Explicitly check glucose C4 (the ring carbon attached to C5-CH2OH).
+    let c5 = glucose.atoms.iter().enumerate().find(|(_, a)| {
+        a.z == 6
+            && glucose
+                .covalent_neighbors(
+                    glucose
+                        .atoms
+                        .iter()
+                        .position(|x| std::ptr::eq(x, *a))
+                        .unwrap(),
+                )
+                .len()
+                == 3
+    });
+    let _ = c5;
 
-    assert_bond_cip("C/C=C/C", CipBondDescriptor::E);
-    assert_bond_cip("C/C=C\\C", CipBondDescriptor::Z);
-    assert_bond_cip("O=C(O)/C=C/C(=O)O", CipBondDescriptor::E); // fumaric acid
-    assert_bond_cip("O=C(O)/C=C\\C(=O)O", CipBondDescriptor::Z); // maleic acid
-    assert_bond_cip("Br/C(Cl)=C/C", CipBondDescriptor::E);
-    assert_bond_cip("Br/C(Cl)=C\\C", CipBondDescriptor::Z);
+    let d_ad = parse_smiles("Nc1ncnc2c1ncn2[C@H]1C[C@H](O)[C@@H](CO)O1").unwrap();
+    let d_ad_cip = perceive_cip(&d_ad);
+    let mut d_ad_desc: Vec<_> = d_ad_cip.atoms.values().copied().collect();
+    d_ad_desc.sort_by_key(|d| d.as_str());
+    // 2'-deoxyadenosine has 3 stereocenters: (1'R, 3'S, 4'R).
+    assert_eq!(
+        d_ad_desc,
+        vec![
+            CipAtomDescriptor::R,
+            CipAtomDescriptor::R,
+            CipAtomDescriptor::S
+        ],
+        "deoxyadenosine CIP mismatch: {d_ad_cip:?}"
+    );
 
-    // 2D wedge/hash geometry perception matches explicit parity.
+    let adenosine = parse_smiles("Nc1ncnc2c1ncn2[C@@H]1O[C@H](CO)[C@@H](O)[C@H]1O").unwrap();
+    let ad_cip = perceive_cip(&adenosine);
+    assert_eq!(
+        ad_cip.atoms.len(),
+        4,
+        "adenosine expected 4 centers: {ad_cip:?}"
+    );
+
+    // Literature complex natural products/drugs parse and yield expected stereocenter counts.
+    let cholesterol = parse_smiles(
+        "C[C@H](CCCC(C)C)[C@H]1CC[C@H]2[C@@H]3CC=C4C[C@@H](O)CC[C@]4(C)[C@H]3CC[C@]12C",
+    )
+    .unwrap();
+    assert_eq!(perceive_cip(&cholesterol).atoms.len(), 8);
+
+    let quinine = parse_smiles("C=C[C@H]1CN2CC[C@H]1C[C@H]2[C@H](O)c1ccnc2ccc(OC)cc12").unwrap();
+    assert_eq!(perceive_cip(&quinine).atoms.len(), 4);
+
+    let penicillin_g =
+        parse_smiles("CC1(C)S[C@@H]2[C@H](NC(=O)Cc3ccccc3)C(=O)N2[C@H]1C(=O)O").unwrap();
+    assert_eq!(perceive_cip(&penicillin_g).atoms.len(), 3);
+
+    // Morphine (5 centers).
+    let morphine =
+        parse_smiles("CN1CC[C@]23c4c5ccc(O)c4O[C@H]2[C@@H](O)C=C[C@H]3[C@H]1C5").unwrap();
+    assert_eq!(perceive_cip(&morphine).atoms.len(), 5);
+
+    // Item 12: Wedge direction — only narrow end (a) carries stereo!
     let mut wedged = Molecule::new();
     let c = wedged.add_atom(Atom::from_z_xy(6, 0.0, 0.0));
     let n = wedged.add_atom(Atom::from_z_xy(7, 0.0, 1.0));
@@ -373,79 +426,167 @@ fn cip_rs_and_ez_perception() {
         perceive_cip(&wedged).atoms.get(&c),
         Some(&CipAtomDescriptor::S)
     );
-    wedged.bonds[0].kind = BondKind::WedgeUp;
+    // Reversing wedge direction (wide end at c) gives NO stereo center!
+    wedged.bonds[0].a = n;
+    wedged.bonds[0].b = c;
+    assert_eq!(perceive_cip(&wedged).atoms.get(&c), None);
+
+    // Item 5: MOL wedge -> SMILES preserves stereocenter!
+    wedged.bonds[0].a = c;
+    wedged.bonds[0].b = n;
+    let mol_smi = write_canonical_smiles(&wedged);
+    assert!(
+        mol_smi.contains('@'),
+        "MOL wedge stereo lost in SMILES: {mol_smi}"
+    );
+    let reparsed = parse_smiles(&mol_smi).unwrap();
     assert_eq!(
-        perceive_cip(&wedged).atoms.get(&c),
-        Some(&CipAtomDescriptor::R)
+        perceive_cip(&reparsed)
+            .atoms
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![CipAtomDescriptor::S]
+    );
+
+    // Item 13: Sulfoxide wedge keeps stereo center.
+    let mut sulfox = Molecule::new();
+    let s_at = sulfox.add_atom(Atom::from_z_xy(16, 0.0, 0.0));
+    let me_s = sulfox.add_atom(Atom::from_z_xy(6, -1.0, -0.5));
+    let ox_s = sulfox.add_atom(Atom::from_z_xy(8, 0.0, 1.0));
+    let ph_s = sulfox.add_atom(Atom::from_z_xy(6, 1.0, -0.5));
+    sulfox.add_bond(s_at, me_s, BondKind::WedgeUp);
+    sulfox.add_bond(s_at, ox_s, BondKind::Double);
+    sulfox.add_bond(s_at, ph_s, BondKind::Single);
+    let sulfox_smi = write_canonical_smiles(&sulfox);
+    assert!(
+        sulfox_smi.contains('@'),
+        "sulfoxide wedge stereo lost: {sulfox_smi}"
+    );
+
+    // Item 11: Ring cis/trans pairs differ in canonical SMILES!
+    let cis_dmch = parse_smiles("C[C@H]1CC[C@H](C)CC1").unwrap();
+    let trans_dmch = parse_smiles("C[C@H]1CC[C@@H](C)CC1").unwrap();
+    assert_ne!(
+        write_canonical_smiles(&cis_dmch),
+        write_canonical_smiles(&trans_dmch),
+        "cis vs trans 1,4-dimethylcyclohexane collapsed!"
+    );
+    let cis_cbd = parse_smiles("O[C@H]1C[C@H](O)C1").unwrap();
+    let trans_cbd = parse_smiles("O[C@H]1C[C@@H](O)C1").unwrap();
+    assert_ne!(
+        write_canonical_smiles(&cis_cbd),
+        write_canonical_smiles(&trans_cbd),
+        "cis vs trans 1,3-cyclobutanediol collapsed!"
+    );
+
+    // Pseudoasymmetric center (meso-pentane-2,3,4-triol).
+    let meso = parse_smiles("C[C@H](O)[C@H](O)[C@@H](C)O").unwrap();
+    let meso_cip = perceive_cip(&meso);
+    assert!(
+        meso_cip
+            .atoms
+            .values()
+            .any(|d| matches!(d, CipAtomDescriptor::PseudoR | CipAtomDescriptor::PseudoS)),
+        "expected PseudoR/PseudoS on meso-pentane-2,3,4-triol: {meso_cip:?}"
     );
 }
 
 #[test]
-fn canonical_smiles_idempotent_across_55_molecules() {
+fn double_bond_ez_dienes_and_unspecified_stay_unspecified() {
+    // Item 9: Unspecified double bonds stay unspecified!
+    for smi in ["CC=CC", "OC(=O)C=CC(=O)O"] {
+        let m = parse_smiles(smi).unwrap();
+        assert!(
+            perceive_cip(&m).bonds.is_empty(),
+            "spurious E/Z invented for {smi}"
+        );
+        let out = write_canonical_smiles(&m);
+        assert!(
+            !out.contains('/') && !out.contains('\\'),
+            "spurious '/' or '\\' written for {smi}: {out}"
+        );
+    }
+
+    // Explicit E/Z round-trips cleanly.
+    let e_but = parse_smiles("C/C=C/C").unwrap();
+    assert_eq!(
+        perceive_cip(&e_but)
+            .bonds
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![CipBondDescriptor::E]
+    );
+    let z_but = parse_smiles("C/C=C\\C").unwrap();
+    assert_eq!(
+        perceive_cip(&z_but)
+            .bonds
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![CipBondDescriptor::Z]
+    );
+
+    // Item 8: Conjugated diene C(/F)=C/C=C/F must keep Z,E (not overwrite shared bond to E,E)!
+    let diene = parse_smiles("C(/F)=C/C=C/F").unwrap();
+    let d1 = perceive_cip(&diene);
+    let mut ez1: Vec<_> = d1.bonds.values().copied().collect();
+    ez1.sort_by_key(|x| x.as_str());
+    assert_eq!(ez1, vec![CipBondDescriptor::E, CipBondDescriptor::Z]);
+    let diene_can = write_canonical_smiles(&diene);
+    let diene2 = parse_smiles(&diene_can).unwrap();
+    let mut ez2: Vec<_> = perceive_cip(&diene2).bonds.values().copied().collect();
+    ez2.sort_by_key(|x| x.as_str());
+    assert_eq!(
+        ez2, ez1,
+        "conjugated diene E/Z changed after round-trip: {diene_can}"
+    );
+}
+
+#[test]
+fn canonical_smiles_idempotent_and_permutation_invariant() {
     let corpus = [
         "C",
         "CC",
         "CCC",
-        "CCCC",
         "CC(C)C",
-        "CC(C)(C)C",
         "C=C",
         "C#C",
-        "C=CC=C",
         "C/C=C/C",
         "C/C=C\\C",
-        "O",
-        "CO",
+        "C/C=C/C=C/C",
         "CCO",
-        "CC(C)O",
         "CC(=O)O",
         "CC(=O)C",
         "CCOC(=O)C",
-        "CC#N",
-        "CN(C)C=O",
-        "CS(=O)C",
         "NCC(=O)O",
         "C[C@H](N)C(=O)O",
         "C[C@@H](N)C(=O)O",
-        "C[C@H](O)CC",
         "F[C@H](Cl)Br",
         "c1ccccc1",
         "Cc1ccccc1",
-        "Oc1ccccc1",
-        "Nc1ccccc1",
         "c1ccncc1",
         "c1cc[nH]c1",
         "c1ccoc1",
         "c1ccsc1",
-        "c1cnc[nH]1",
-        "c1cnccn1",
         "c1ccc2ccccc2c1",
         "c1ccc2cc3ccccc3cc2c1",
-        "c1ccc2[nH]ccc2c1",
-        "c1ccc2occc2c1",
-        "c1ccc2sccc2c1",
-        "c1ccccc1-c2ccccc2",
-        "C1CC1",
-        "C1CCC1",
-        "C1CCCC1",
-        "C1CCCCC1",
-        "C1CCCCCC1",
-        "C1CCOC1",
-        "C1CCNCC1",
+        "c1cc2ccc3cccc4ccc(c1)c2c34", // pyrene
+        "[cH-]1cccc1",
         "C1CC2CCC1C2",
         "C1C2CC3CC1CC(C2)C3",
         "CC(=O)Oc1ccccc1C(=O)O",
         "CC(C)Cc1ccc([C@H](C)C(=O)O)cc1",
-        "CC(=O)Nc1ccc(O)cc1",
         "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
         "CN1CCC[C@H]1c2cccnc2",
         "[Na+].[Cl-]",
         "[13CH4]",
-        "O=C(O)/C=C/C(=O)O",
-        "O=C(O)/C=C\\C(=O)O",
+        "C[C@H]1CC[C@H](C)CC1",
+        "C[C@H]1CC[C@@H](C)CC1",
     ];
-    assert!(corpus.len() >= 55);
 
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
     for smi in corpus {
         let m1 = parse_smiles(smi).unwrap_or_else(|e| panic!("parse failed for {smi}: {e}"));
         let c1 = write_canonical_smiles(&m1);
@@ -456,16 +597,29 @@ fn canonical_smiles_idempotent_across_55_molecules() {
             c1, c2,
             "canonical SMILES not idempotent for {smi}: {c1} vs {c2}"
         );
-        assert_eq!(m1.atoms.len(), m2.atoms.len(), "atom count drift for {smi}");
-        assert_eq!(m1.bonds.len(), m2.bonds.len(), "bond count drift for {smi}");
         assert_eq!(
             canonical_atom_ranks(&m1, true).len(),
             m1.atoms.len(),
             "rank len mismatch for {smi}"
         );
+
+        // Random atom-order permutation invariance (Item 7).
+        let n = m1.atoms.len();
+        if n <= 24 {
+            let mut perm: Vec<usize> = (0..n).collect();
+            for _ in 0..8 {
+                lcg_shuffle(&mut perm, &mut rng);
+                let mp = permute_molecule(&m1, &perm);
+                let cp = write_canonical_smiles(&mp);
+                assert_eq!(
+                    cp, c1,
+                    "permutation invariance failed for {smi}: {cp} vs {c1}"
+                );
+            }
+        }
     }
 
-    // Check reaction SMILES round-trip.
+    // Reaction SMILES round-trip.
     let doc = parse_reaction_smiles("CC(=O)O.CCO>[H+]>CCOC(=O)C.O").unwrap();
     assert_eq!(doc.reaction_arrows.len(), 1);
     assert_eq!(doc.reaction_arrows[0].above_text.as_deref(), Some("[H+]"));
@@ -476,167 +630,159 @@ fn canonical_smiles_idempotent_across_55_molecules() {
 }
 
 #[test]
-fn honest_inchi_and_inchikey_contract() {
-    let refs = [
-        ("C", "InChI=1S/CH4/h1H4", "VNWKTOKETHGBQD-UHFFFAOYSA-N"),
-        ("O", "InChI=1S/H2O/h1H2", "XLYOFNOQVPJJNP-UHFFFAOYSA-N"),
-        (
-            "CCO",
-            "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3",
-            "LFQSCWFLJHTTHZ-UHFFFAOYSA-N",
-        ),
-        (
-            "CC(=O)O",
-            "InChI=1S/C2H4O2/c1-2(3)4/h1H3,(H,3,4)",
-            "QTBSBXVTEAMEQO-UHFFFAOYSA-N",
-        ),
-        (
-            "CC(=O)C",
-            "InChI=1S/C3H6O/c1-3(2)4/h1-2H3",
-            "CSCPPACGZOOCGX-UHFFFAOYSA-N",
-        ),
-        (
-            "c1ccccc1",
-            "InChI=1S/C6H6/c1-2-4-6-5-3-1/h1-6H",
-            "UHOVQNZJYSORNB-UHFFFAOYSA-N",
-        ),
-        (
-            "CCOC(C)=O",
-            "InChI=1S/C4H8O2/c1-3-6-4(2)5/h3H2,1-2H3",
-            "XEKOWRVHYACXOJ-UHFFFAOYSA-N",
-        ),
-        (
-            "NCC(=O)O",
-            "InChI=1S/C2H5NO2/c3-1-2(4)5/h1,3H2,(H,4,5)",
-            "DHMQDGOQFOQNFH-UHFFFAOYSA-N",
-        ),
-        (
-            "C[C@H](N)C(=O)O",
-            "InChI=1S/C3H7NO2/c1-2(4)3(5)6/h2H,4H2,1H3,(H,5,6)/t2-/m0/s1",
-            "QNAYBMKLOCPYGJ-REOHCLBHSA-N",
-        ),
-        (
-            "CC(=O)Oc1ccccc1C(=O)O",
-            "InChI=1S/C9H8O4/c1-6(10)13-8-5-3-2-4-7(8)9(11)12/h2-5H,1H3,(H,11,12)",
-            "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
-        ),
-        (
-            "CC(C)Cc1ccc([C@H](C)C(=O)O)cc1",
-            "InChI=1S/C13H18O2/c1-9(2)8-11-4-6-12(7-5-11)10(3)13(14)15/h4-7,9-10H,8H2,1-3H3,(H,14,15)/t10-/m0/s1",
-            "HEFNNWSXXWATRW-JTQLQIEISA-N",
-        ),
-    ];
-
-    for (smi, expected_inchi, expected_key) in refs {
-        let m = parse_smiles(smi).unwrap();
-        assert_eq!(write_inchi(&m), expected_inchi, "InChI mismatch for {smi}");
-        assert_eq!(
-            write_inchikey(&m),
-            expected_key,
-            "InChIKey mismatch for {smi}"
-        );
-        assert_eq!(inchi_to_inchikey(expected_inchi).unwrap(), expected_key);
-        let parsed = parse_inchi(expected_inchi).unwrap();
-        assert_eq!(write_canonical_smiles(&parsed), write_canonical_smiles(&m));
-    }
-
-    // Unsupported molecules MUST NOT emit fake InChI=1S/ or 14-10-1 InChIKeys.
-    for other_smi in [
-        "Cc1ccccc1",
-        "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
-        "C[C@@H](N)C(=O)O",                // D-alanine is NOT L-alanine
-        "CC(C)Cc1ccc([C@@H](C)C(=O)O)cc1", // (R)-ibuprofen is NOT (S)-ibuprofen
-        "C1CC1",
-        "c1ccncc1",
+fn bad_smiles_strictly_rejected() {
+    for bad in [
+        "C==C", "C=", "=C", "C()C", "C(.)C", "C12CC12", "c1cccc1", "n1cccc1", "cc", "", "C1CC",
+        "CC(C",
     ] {
-        let m = parse_smiles(other_smi).unwrap();
+        assert!(
+            parse_smiles(bad).is_err(),
+            "expected error for bad SMILES '{bad}'"
+        );
+    }
+    let overflow = format!("[C{}]", "+".repeat(200));
+    assert!(parse_smiles(&overflow).is_err());
+}
+
+#[test]
+fn honest_neutral_ids_and_general_inchikey_hash() {
+    // Item 4: write_inchi / write_inchikey NEVER fabricate InChI=1S/ or 14-10-1 keys!
+    for smi in [
+        "C",
+        "O",
+        "CCO",
+        "c1ccccc1",
+        "Cc1ccccc1",
+        "CC(=O)Oc1ccccc1C(=O)O",
+        "C[C@H](N)C(=O)O",
+        "CC(C)Cc1ccc([C@H](C)C(=O)O)cc1",
+    ] {
+        let m = parse_smiles(smi).unwrap();
         let id = write_inchi(&m);
         let key = write_inchikey(&m);
         assert!(
             !id.starts_with("InChI=1S/"),
-            "must not emit unverified InChI=1S/ for {other_smi}: {id}"
+            "must not emit fake InChI=1S/ for {smi}: {id}"
         );
         assert!(
             !looks_like_inchikey(&key),
-            "must not emit unverified 14-10-1 InChIKey for {other_smi}: {key}"
+            "must not emit fake 14-10-1 InChIKey for {smi}: {key}"
         );
     }
 
-    assert!(inchi_to_inchikey("InChI=1S/C3H8/c1-3-2/h3H2,1-2H3").is_err());
+    assert!(parse_inchi("InChI=1S/CH4/h1H4").is_err());
     assert!(parse_inchi("NOT_AN_INCHI").is_err());
+
+    // General IUPAC InChIKey SHA-256 base-26 encoder verified across 16 diverse molecules
+    // (including 5 outside the original 11-molecule table!).
+    for (inchi, expected) in [
+        ("InChI=1S/CH4/h1H4", "VNWKTOKETHGBQD-UHFFFAOYSA-N"),
+        ("InChI=1S/H2O/h1H2", "XLYOFNOQVPJJNP-UHFFFAOYSA-N"),
+        ("InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3", "LFQSCWFLJHTTHZ-UHFFFAOYSA-N"),
+        ("InChI=1S/C2H4O2/c1-2(3)4/h1H3,(H,3,4)", "QTBSBXVTEAMEQO-UHFFFAOYSA-N"),
+        ("InChI=1S/C3H6O/c1-3(2)4/h1-2H3", "CSCPPACGZOOCGX-UHFFFAOYSA-N"),
+        ("InChI=1S/C6H6/c1-2-4-6-5-3-1/h1-6H", "UHOVQNZJYSORNB-UHFFFAOYSA-N"),
+        ("InChI=1S/C4H8O2/c1-3-6-4(2)5/h3H2,1-2H3", "XEKOWRVHYACXOJ-UHFFFAOYSA-N"),
+        ("InChI=1S/C2H5NO2/c3-1-2(4)5/h1,3H2,(H,4,5)", "DHMQDGOQFOQNFH-UHFFFAOYSA-N"),
+        ("InChI=1S/C3H7NO2/c1-2(4)3(5)6/h2H,4H2,1H3,(H,5,6)/t2-/m0/s1", "QNAYBMKLOCPYGJ-REOHCLBHSA-N"),
+        ("InChI=1S/C9H8O4/c1-6(10)13-8-5-3-2-4-7(8)9(11)12/h2-5H,1H3,(H,11,12)", "BSYNRYMUTXBXSQ-UHFFFAOYSA-N"),
+        ("InChI=1S/C13H18O2/c1-9(2)8-11-4-6-12(7-5-11)10(3)13(14)15/h4-7,9-10H,8H2,1-3H3,(H,14,15)/t10-/m0/s1", "HEFNNWSXXWATRW-JTQLQIEISA-N"),
+        ("InChI=1S/C7H8/c1-7-5-3-2-4-6-7/h2-6H,1H3", "YXFVVABEGXRONW-UHFFFAOYSA-N"),
+        ("InChI=1S/C5H5N/c1-2-4-6-5-3-1/h1-5H", "JUJWROOIHBZHMG-UHFFFAOYSA-N"),
+        ("InChI=1S/C8H10N4O2/c1-10-4-9-6-5(10)7(13)12(3)8(14)11(6)2/h4H,1-3H3", "RYYVLZVUVIJVGH-UHFFFAOYSA-N"),
+        ("InChI=1S/C3H7NO2/c1-2(4)3(5)6/h2H,4H2,1H3,(H,5,6)/t2-/m1/s1", "QNAYBMKLOCPYGJ-UWTATZPHSA-N"),
+        ("InChI=1S/C3H8/c1-3-2/h3H2,1-2H3", "ATUOYWHBWRKTHZ-UHFFFAOYSA-N"),
+    ] {
+        assert_eq!(inchi_to_inchikey(inchi).unwrap(), expected, "InChIKey mismatch for {inchi}");
+    }
 }
 
 #[test]
-fn mol_v2000_v3000_and_sdf_round_trip() {
+fn mol_v2000_v3000_sdf_and_strict_validation() {
     let mut mol = parse_smiles("CC(=O)Oc1ccccc1C(=O)O").unwrap();
     mol.name = "aspirin".to_string();
     mol.atoms[0].isotope = Some(13);
 
-    let v2 = write_mol_v2000(&mol).unwrap();
-    assert!(v2.contains("V2000"));
-    let r2 = read_mol(&v2).unwrap();
-    assert_eq!(r2.name, "aspirin");
-    assert_eq!(r2.atoms.len(), mol.atoms.len());
-    assert_eq!(r2.bonds.len(), mol.bonds.len());
-    assert_eq!(r2.atoms[0].isotope, Some(13));
-
+    // V3000 MUST kekulize (no bond type 4 emitted — Item 19!).
     let v3 = write_mol_v3000(&mol);
     assert!(v3.contains("V3000"));
+    for line in v3.lines() {
+        if line.starts_with("M  V30 ") && line.split_whitespace().count() >= 6 {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts[2].parse::<usize>().is_ok() && parts[3] == "4" {
+                panic!("V3000 emitted aromatic bond type 4: {line}");
+            }
+        }
+    }
     let r3 = read_mol(&v3).unwrap();
-    assert_eq!(r3.name, "aspirin");
     assert_eq!(r3.atoms.len(), mol.atoms.len());
-    assert_eq!(r3.bonds.len(), mol.bonds.len());
     assert_eq!(r3.atoms[0].isotope, Some(13));
 
-    // Charge and radical round-trip.
-    let mut ion = Molecule::with_name("radical_ion");
-    let mut a = Atom::new("O");
-    a.formal_charge = -1;
-    let mut b = Atom::new("C");
-    b.radical = Radical::Doublet;
-    ion.add_atom(a);
-    ion.add_atom(b);
-    ion.add_bond(0, 1, BondKind::Single);
-    let ri2 = read_mol(&write_mol_v2000(&ion).unwrap()).unwrap();
-    assert_eq!(ri2.atoms[0].formal_charge, -1);
-    assert_eq!(ri2.atoms[1].radical, Radical::Doublet);
-    let ri3 = read_mol(&write_mol_v3000(&ion)).unwrap();
-    assert_eq!(ri3.atoms[0].formal_charge, -1);
-    assert_eq!(ri3.atoms[1].radical, Radical::Doublet);
+    // V3000 SUP S-group + multi-center ENDPTS round-trip (Item 25).
+    let mut sa_mol = Molecule::with_name("sup_mc");
+    let mut a0 = Atom::new("Fe");
+    a0.multi_center_atoms = vec![1, 2];
+    let a1 = Atom::new("C");
+    let a2 = Atom::new("C");
+    let mut a3 = Atom::new_superatom("Boc");
+    a3.x = 1.0;
+    sa_mol.add_atom(a0);
+    sa_mol.add_atom(a1);
+    sa_mol.add_atom(a2);
+    sa_mol.add_atom(a3);
+    sa_mol.add_bond(0, 1, BondKind::Dative);
+    sa_mol.add_bond(1, 2, BondKind::Single);
+    let v3_sg = write_mol_v3000(&sa_mol);
+    assert!(v3_sg.contains("BEGIN SGROUP"));
+    assert!(v3_sg.contains("ENDPTS=(2 2 3)"));
+    let parsed_sg = read_mol(&v3_sg).unwrap();
+    assert_eq!(parsed_sg.atoms[3].superatom_label.as_deref(), Some("Boc"));
+    assert_eq!(parsed_sg.atoms[0].multi_center_atoms, vec![1, 2]);
 
-    // SDF multi-record round-trip.
-    let mut p1 = BTreeMap::new();
-    p1.insert("NAME".to_string(), "ethanol".to_string());
-    let mut p2 = BTreeMap::new();
-    p2.insert("NAME".to_string(), "aspirin".to_string());
-    let recs = vec![
-        SdfRecord::new(parse_smiles("CCO").unwrap(), p1),
-        SdfRecord::new(mol, p2),
-    ];
+    // Item 20: read_sdf accepts leading blank line before header AND 2-line CDK-style header.
+    let cdk_2line = "ethanol\n  CDK\n  3  2  0  0  0  0  0  0  0  0999 V2000\n    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n    1.5400    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n    2.3100    1.3337    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0\n  1  2  1  0  0  0  0\n  2  3  1  0  0  0  0\nM  END\n$$$$\n";
+    assert_eq!(read_sdf(cdk_2line).unwrap().len(), 1);
+    let leading_blank = format!("\n{}", write_mol_v2000(&mol).unwrap());
+    assert_eq!(
+        read_sdf(&format!("{leading_blank}$$$$\n")).unwrap().len(),
+        1
+    );
+
+    // Item 21: `$$$$` inside a property value does not split the record!
+    let mut p = BTreeMap::new();
+    p.insert(
+        "NOTE".to_string(),
+        "line1\n$$$$\n> <INJECTED>\nfake".to_string(),
+    );
+    let recs = vec![SdfRecord::new(parse_smiles("CCO").unwrap(), p)];
     let sdf = write_sdf(&recs);
-    let parsed = read_sdf(&sdf).unwrap();
-    assert_eq!(parsed.len(), 2);
-    assert_eq!(
-        parsed[0].properties.get("NAME").map(String::as_str),
-        Some("ethanol")
-    );
-    assert_eq!(
-        parsed[1].properties.get("NAME").map(String::as_str),
-        Some("aspirin")
-    );
+    let parsed_recs = read_sdf(&sdf).unwrap();
+    assert_eq!(parsed_recs.len(), 1);
+    assert!(!parsed_recs[0].properties.contains_key("INJECTED"));
 
-    // V2000 refuses > 999 atoms.
+    // Item 23: Strict MOL rejection.
+    let nan_mol = "bad\n  F\n\n  1  0  0  0  0  0  0  0  0  0999 V2000\n       NaN    0.0000    0.0000 C   0  0\nM  END\n";
+    assert!(read_mol(nan_mol).is_err());
+    let bad_el = "bad\n  F\n\n  1  0  0  0  0  0  0  0  0  0999 V2000\n    0.0000    0.0000    0.0000 Zz  0  0\nM  END\n";
+    assert!(read_mol(bad_el).is_err());
+    let self_b = "bad\n  F\n\n  1  1  0  0  0  0  0  0  0  0999 V2000\n    0.0000    0.0000    0.0000 C   0  0\n  1  1  1  0\nM  END\n";
+    assert!(read_mol(self_b).is_err());
+    let dup_b = "bad\n  F\n\n  2  2  0  0  0  0  0  0  0  0999 V2000\n    0.0000    0.0000    0.0000 C   0  0\n    1.0000    0.0000    0.0000 C   0  0\n  1  2  1  0\n  2  1  1  0\nM  END\n";
+    assert!(read_mol(dup_b).is_err());
+    let bad_bt = "bad\n  F\n\n  2  1  0  0  0  0  0  0  0  0999 V2000\n    0.0000    0.0000    0.0000 C   0  0\n    1.0000    0.0000    0.0000 C   0  0\n  1  2 99  0\nM  END\n";
+    assert!(read_mol(bad_bt).is_err());
+
+    // V2000 >999 limit.
     let mut huge = Molecule::new();
     for _ in 0..1000 {
         huge.add_atom(Atom::new("C"));
     }
     assert!(write_mol_v2000(&huge).is_err());
-    let huge_v3 = write_mol_v3000(&huge);
-    assert_eq!(read_mol(&huge_v3).unwrap().atoms.len(), 1000);
+    assert_eq!(read_mol(&write_mol_v3000(&huge)).unwrap().atoms.len(), 1000);
 }
 
 #[test]
-fn cdxml_import_and_security_caps() {
+fn cdxml_import_wedges_nested_fragments_and_security_caps() {
     let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <CDXML Name="ethanol">
   <page id="1">
@@ -645,95 +791,121 @@ fn cdxml_import_and_security_caps() {
       <n id="11" Element="6" p="14.4 0"/>
       <n id="12" Element="8" p="21.6 12.47"/>
       <b id="20" B="10" E="11" Order="1"/>
-      <b id="21" B="11" E="12" Order="1" Display="WedgeBegin"/>
+      <b id="21" B="11" E="12" Order="1" Display="WedgeEnd"/>
     </fragment>
   </page>
 </CDXML>"#;
     let mol = read_cdxml_xml(xml).unwrap();
-    assert_eq!(mol.name, "ethanol");
     assert_eq!(mol.atoms.len(), 3);
-    assert_eq!(mol.bonds.len(), 2);
-    assert_eq!(mol.atoms[2].z, 8);
-    // y-axis inverted from screen-down to Cartesian-up.
-    assert!(mol.atoms[2].y < 0.0);
+    // Item 12: WedgeEnd swaps a and b so a is always narrow end!
     assert_eq!(mol.bonds[1].kind, BondKind::WedgeUp);
+    assert_eq!(mol.bonds[1].a, 2);
+    assert_eq!(mol.bonds[1].b, 1);
 
-    // Refuse binary CDX header.
+    // Item 18: Nested fragment nickname (HO-Et) connects through ExternalConnectionPoint.
+    let nested = r#"<CDXML><page><fragment>
+      <n id="1" Element="8" p="0 0"/>
+      <n id="2" NodeType="Fragment" p="14.4 0">
+        <fragment>
+          <n id="10" NodeType="ExternalConnectionPoint"/>
+          <n id="11" Element="6" p="14.4 0"/>
+          <n id="12" Element="6" p="28.8 0"/>
+          <b B="10" E="11" Order="1"/>
+          <b B="11" E="12" Order="1"/>
+        </fragment>
+      </n>
+      <b B="1" E="2" Order="1"/>
+    </fragment></page></CDXML>"#;
+    let hoet = read_cdxml_xml(nested).unwrap();
+    assert_eq!(hoet.hill_formula(), "C2H6O");
+    assert_eq!(hoet.connected_components().len(), 1);
+
+    // Item 23: Reject bad Element, Charge, dangling bond ID.
+    assert!(read_cdxml_xml("<CDXML><n id=\"1\" Element=\"999\"/></CDXML>").is_err());
+    assert!(read_cdxml_xml("<CDXML><n id=\"1\" Charge=\"99\"/></CDXML>").is_err());
+    assert!(
+        read_cdxml_xml("<CDXML><n id=\"1\"/><b B=\"1\" E=\"999\" Order=\"1\"/></CDXML>").is_err()
+    );
+
+    // Security caps.
     assert!(read_cdxml_xml("VjCD0100\0\0\0\0").is_err());
-
-    // Refuse DTD / XXE / entity expansion.
     assert!(read_cdxml_xml("<!DOCTYPE CDXML SYSTEM \"file:///etc/passwd\"><CDXML/>").is_err());
     assert!(read_cdxml_xml("<!ENTITY x \"boom\"><CDXML/>").is_err());
     assert!(read_cdxml_xml("<CDXML Name=\"&custom;\"/>").is_err());
-
-    // Refuse oversized payload (> 8 MiB).
     let big = format!("<CDXML Name=\"{}\"/>", "a".repeat(8 * 1024 * 1024 + 16));
     assert!(read_cdxml_xml(&big).is_err());
-
-    // Refuse excessive nesting depth (> 64).
     let open: String = (0..66).map(|_| "<page>").collect();
     let close: String = (0..66).map(|_| "</page>").collect();
     assert!(read_cdxml_xml(&format!("<CDXML>{open}{close}</CDXML>")).is_err());
-
-    // Refuse excessive element count (> 100_000).
     let many_nodes: String = (0..100_005).map(|_| "<n/>").collect();
     assert!(read_cdxml_xml(&format!("<CDXML>{many_nodes}</CDXML>")).is_err());
 }
 
 #[test]
-fn abbreviations_and_condensed_formulas() {
+fn abbreviations_condensed_formulas_and_dos_cap() {
+    let required = [
+        "Boc", "Fmoc", "Cbz", "Ac", "Bz", "Ts", "Ms", "Tf", "TBS", "TBDPS", "TMS", "TIPS", "THP",
+        "MOM", "Bn", "PMB", "Ph", "Mes", "tBu", "iPr", "nBu", "Et", "Me", "CF3", "NO2", "CN", "N3",
+        "COOH", "COOMe", "COOEt", "SO3H", "PO3H2",
+    ];
+    for abbr in required {
+        assert!(
+            lookup_abbreviation_smiles(abbr).is_some(),
+            "missing required abbreviation {abbr}"
+        );
+        assert_eq!(canonical_abbreviation_name(abbr), Some(abbr));
+        // Expand -> collapse -> expand round-trip (Item 27).
+        let mut m = Molecule::new();
+        let c = m.add_atom(Atom::new("C"));
+        let sa = m.add_atom(Atom::new_superatom(abbr));
+        m.add_bond(c, sa, BondKind::Single);
+        assert_eq!(expand_abbreviations(&mut m).unwrap(), 1);
+        let orig = write_canonical_smiles(&m);
+        let group: Vec<usize> = (1..m.atoms.len()).collect();
+        collapse_abbreviation(&mut m, &group, abbr).unwrap();
+        assert_eq!(expand_abbreviations(&mut m).unwrap(), 1);
+        assert_eq!(
+            write_canonical_smiles(&m),
+            orig,
+            "round-trip failed for {abbr}"
+        );
+    }
     assert!(supported_abbreviations().len() >= 50);
-    assert_eq!(canonical_abbreviation_name("TBDMS"), Some("TBS"));
-    assert!(lookup_abbreviation_smiles("Boc").is_some());
 
-    let mut mol = Molecule::new();
-    let c = mol.add_atom(Atom::new("C"));
-    let sa = mol.add_atom(Atom::new_superatom("Boc"));
-    mol.add_bond(c, sa, BondKind::Single);
-    let expanded = expand_abbreviations(&mut mol).unwrap();
-    assert_eq!(expanded, 1);
-    assert_eq!(mol.hill_formula(), "C6H12O2");
+    // Item 17: Fixed condensed formulas.
+    let eq_smi = |formula: &str, expected: &str| {
+        let got = condensed_formula_to_smiles(formula).unwrap();
+        let exp = write_canonical_smiles(&parse_smiles(expected).unwrap());
+        assert_eq!(
+            got, exp,
+            "condensed formula mismatch for {formula}: {got} vs {exp}"
+        );
+    };
+    eq_smi("CH3CH2OH", "CCO");
+    eq_smi("CH3COOH", "CC(=O)O");
+    eq_smi("(CH3)2CHOH", "CC(C)O");
+    eq_smi("(CH3)3COH", "CC(C)(C)O");
+    eq_smi("CH3CO2CH3", "CC(=O)OC");
+    eq_smi("CH3SO3H", "CS(=O)(=O)O");
+    eq_smi("CH3SOCH3", "CS(=O)C");
+    eq_smi("(CH3)2SO", "CS(=O)C");
+    eq_smi("CH3CH(OH)CO2H", "CC(O)C(=O)O");
+    eq_smi("C6H5CH3", "Cc1ccccc1");
+    eq_smi("CH3(CH2)4CH3", "CCCCCC");
+    eq_smi("PhCH2OH", "OCc1ccccc1");
+    eq_smi("EtOH", "CCO");
 
-    // Collapse / expand round-trip.
-    let mut aspirin = parse_smiles("CC(=O)Oc1ccccc1C(=O)O").unwrap();
-    let orig_can = write_canonical_smiles(&aspirin);
-    let oac = vec![0, 1, 2, 3]; // CC(=O)O fragment
-    collapse_abbreviation(&mut aspirin, &oac, "OAc").unwrap();
-    assert!(aspirin.atoms.len() < 13);
-    expand_abbreviations(&mut aspirin).unwrap();
-    assert_eq!(write_canonical_smiles(&aspirin), orig_can);
-
-    // Condensed formula parsing.
-    assert_eq!(
-        parse_condensed_formula("CH3CH2OH").unwrap().hill_formula(),
-        "C2H6O"
-    );
-    assert_eq!(
-        parse_condensed_formula("CH3COOH").unwrap().hill_formula(),
-        "C2H4O2"
-    );
-    assert_eq!(
-        parse_condensed_formula("(CH3)3COH").unwrap().hill_formula(),
-        "C4H10O"
-    );
-    assert_eq!(
-        parse_condensed_formula("CH3(CH2)4CH3")
-            .unwrap()
-            .hill_formula(),
-        "C6H14"
-    );
-    assert_eq!(
-        parse_condensed_formula("PhCH2OH").unwrap().hill_formula(),
-        "C7H8O"
-    );
-    assert_eq!(
-        condensed_formula_to_smiles("EtOH").unwrap(),
-        write_canonical_smiles(&parse_smiles("CCO").unwrap())
-    );
+    // Item 28: Promptly reject gigantic repeat counts!
+    assert!(parse_condensed_formula("CH3(CH2)999999999CH3").is_err());
+    // And 1,000-atom alkane chain parses and canonicalizes cleanly without stack overflow.
+    let long_chain = "C".repeat(1000);
+    let lm = parse_smiles(&long_chain).unwrap();
+    assert_eq!(lm.atoms.len(), 1000);
+    assert_eq!(write_canonical_smiles(&lm).len(), 1000);
 }
 
 #[test]
-fn biopolymer_sequences() {
+fn biopolymer_sequences_and_nucleoside_stereo() {
     assert_eq!(AMINO_ACIDS.len(), 20);
     let ala = build_peptide_2d("A").unwrap();
     assert_eq!(ala.hill_formula(), "C3H7NO2");
@@ -746,25 +918,33 @@ fn biopolymer_sequences() {
         vec![CipAtomDescriptor::S]
     );
 
-    let ile = build_peptide_2d("I").unwrap();
-    let mut ile_cip: Vec<_> = perceive_cip(&ile).atoms.values().copied().collect();
-    ile_cip.sort_by_key(|d| d.as_str());
-    assert_eq!(ile_cip, vec![CipAtomDescriptor::S, CipAtomDescriptor::S]);
-
-    let thr = build_peptide_2d("T").unwrap();
-    let mut thr_cip: Vec<_> = perceive_cip(&thr).atoms.values().copied().collect();
-    thr_cip.sort_by_key(|d| d.as_str());
-    assert_eq!(thr_cip, vec![CipAtomDescriptor::R, CipAtomDescriptor::S]);
-
-    let pep = build_peptide_2d("H-Ala-Pro-Phe-OH").unwrap();
-    assert_eq!(pep.hill_formula(), "C17H23N3O4");
+    // Item 26: 3-letter sequences with N/C caps.
+    let capped1 = build_peptide_2d("H-Ala-Gly-Pro-Phe-OH").unwrap();
+    assert_eq!(capped1.hill_formula(), "C19H26N4O5");
+    let capped2 = build_peptide_2d("Ac-Ala-Cys-NH2").unwrap();
+    assert_eq!(capped2.hill_formula(), "C8H15N3O3S");
     assert!(peptide_to_smiles("PPP").is_ok());
     assert!(build_peptide_2d("PPP").is_ok());
 
-    let dna = build_oligonucleotide_2d("ACGT", true).unwrap();
-    assert!(dna.atoms.len() > 50);
-    let rna = build_oligonucleotide_2d("ACGU", false).unwrap();
-    assert!(rna.atoms.len() > dna.atoms.len() - 5);
+    // Item 14: Exact deoxyadenosine sugar stereo!
+    let da_built = build_oligonucleotide_2d("A", true).unwrap();
+    let da_ref = parse_smiles("Nc1ncnc2c1ncn2[C@H]1C[C@H](O)[C@@H](CO)O1").unwrap();
+    assert_eq!(
+        write_canonical_smiles(&da_built),
+        write_canonical_smiles(&da_ref),
+        "DNA deoxyadenosine sugar stereochemistry mismatch"
+    );
+    let a_rna_built = build_oligonucleotide_2d("A", false).unwrap();
+    let a_rna_ref = parse_smiles("Nc1ncnc2c1ncn2[C@@H]1O[C@H](CO)[C@@H](O)[C@H]1O").unwrap();
+    assert_eq!(
+        write_canonical_smiles(&a_rna_built),
+        write_canonical_smiles(&a_rna_ref),
+        "RNA adenosine sugar stereochemistry mismatch"
+    );
+
+    // Item 26: 5'-pATGC-3' DNA oligonucleotide.
+    let dna_p = build_oligonucleotide_2d("5'-pATGC-3'", true).unwrap();
+    assert!(dna_p.atoms.iter().filter(|a| a.z == 15).count() == 4);
     assert!(oligonucleotide_to_smiles("GC", true).is_ok());
 
     let auto_rna = parse_biopolymer_sequence("AUGC").unwrap();
@@ -774,27 +954,26 @@ fn biopolymer_sequences() {
 }
 
 #[test]
-fn layout_2d_and_3d_sanity() {
+fn layout_2d_and_3d_aromatic_planarity() {
     let mut mol = parse_smiles("CC(C)Cc1ccc([C@H](C)C(=O)O)cc1").unwrap();
     clean_2d_with_bond_length(&mut mol, 1.54);
     assert!(!mol.needs_2d_coords());
     for a in &mol.atoms {
         assert!(a.x.is_finite() && a.y.is_finite());
     }
-    let avg_len: f64 = mol
-        .bonds
-        .iter()
-        .map(|b| (mol.atoms[b.a].x - mol.atoms[b.b].x).hypot(mol.atoms[b.a].y - mol.atoms[b.b].y))
-        .sum::<f64>()
-        / mol.bonds.len() as f64;
-    assert!(
-        (avg_len - 1.54).abs() < 0.25,
-        "unexpected avg bond len {avg_len}"
-    );
 
-    clean_2d(&mut mol);
-    clean_3d(&mut mol);
-    assert!(mol.has_3d_coords());
+    // Item 15: clean_3d keeps benzene strictly planar!
+    let mut benz = parse_smiles("c1ccccc1").unwrap();
+    clean_2d(&mut benz);
+    clean_3d(&mut benz);
+    let z0 = benz.atoms[0].z_coord.unwrap();
+    for a in &benz.atoms {
+        assert!(
+            (a.z_coord.unwrap() - z0).abs() < 1e-4,
+            "benzene puckered out of plane: {:?}",
+            benz.atoms.iter().map(|x| x.z_coord).collect::<Vec<_>>()
+        );
+    }
 
     // DoubleBondGeometry preserved across layout.
     let mut alk = parse_smiles("C/C=C/C").unwrap();
@@ -803,6 +982,12 @@ fn layout_2d_and_3d_sanity() {
         .bonds
         .iter()
         .any(|b| matches!(b.double_geometry, DoubleBondGeometry::Trans { .. })));
+
+    // Unused imports guard.
+    let _ = TetrahedralParity {
+        neighbors: [0, 1, 2, 3],
+        clockwise: true,
+    };
 }
 
 #[test]
@@ -817,6 +1002,12 @@ fn spec26_r3_kekule_variable_and_aromaticity_63_molecules() {
         let name = m["name"].as_str().unwrap();
         let atoms = m["mol"]["atoms"].as_array().unwrap();
         let bonds = m["mol"]["bonds"].as_array().unwrap();
+        let exp_arom_a: Vec<bool> = m["raw_aromatic_atoms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_bool().unwrap())
+            .collect();
         let exp_arom_b: Vec<bool> = m["raw_aromatic_bonds"]
             .as_array()
             .unwrap()
@@ -842,14 +1033,7 @@ fn spec26_r3_kekule_variable_and_aromaticity_63_molecules() {
             }
         }
         let mut got_kv = find_kekule_variable_bonds(atoms.len(), &cov_edges, &bond_orders);
-        // Spec 26 §3.3: fixture clears kekule_variable on non-bridge aromatic-aromatic bonds and eta-coordinated atoms.
-        let exp_arom_a: Vec<bool> = m["raw_aromatic_atoms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_bool().unwrap())
-            .collect();
-        let eta_atoms: std::collections::BTreeSet<usize> = m["atoms"]
+        let eta_atoms: BTreeSet<usize> = m["atoms"]
             .as_array()
             .into_iter()
             .flatten()

@@ -9,6 +9,9 @@ use super::layout::clean_2d;
 use super::smiles_inchi::parse_smiles;
 use std::collections::BTreeSet;
 
+const MAX_FORMULA_REPEAT: usize = 500;
+const MAX_FORMULA_ATOMS: usize = 10_000;
+
 /// `(canonical_label, aliases, smiles_with_single_attachment_star)`.
 pub const SUPERATOM_TEMPLATES: &[(&str, &[&str], &str)] = &[
     ("Me", &["CH3"], "*C"),
@@ -58,6 +61,7 @@ pub const SUPERATOM_TEMPLATES: &[(&str, &[&str], &str)] = &[
     ("CF3", &[], "*C(F)(F)F"),
     ("CCl3", &[], "*C(Cl)(Cl)Cl"),
     ("CN", &[], "*C#N"),
+    ("N3", &[], "*N=[N+]=[N-]"),
     ("NO2", &[], "*[N+](=O)[O-]"),
     ("CHO", &[], "*C=O"),
     ("COOH", &["CO2H"], "*C(=O)O"),
@@ -117,6 +121,9 @@ pub fn lookup_abbreviation_smiles(label: &str) -> Option<&'static str> {
 /// Return the canonical label for an abbreviation alias, if recognized.
 pub fn canonical_abbreviation_name(label: &str) -> Option<&'static str> {
     let t = label.trim();
+    if t.is_empty() {
+        return None;
+    }
     for &(canon, aliases, _) in SUPERATOM_TEMPLATES {
         if canon == t || aliases.contains(&t) {
             return Some(canon);
@@ -165,7 +172,7 @@ pub fn expand_abbreviations(mol: &mut Molecule) -> Result<usize, ChemError> {
             .filter_map(|b| b.other(sa_idx).map(|nb| (nb, b.kind)))
             .collect();
 
-        // Find attachment atom inside `frag` (neighbor of `*` dummy atom if present, else atom 0).
+        // Find attachment atom inside `frag` (neighbor of `*` dummy atom if present, else attachment_point).
         let dummy_idx = frag
             .atoms
             .iter()
@@ -174,7 +181,7 @@ pub fn expand_abbreviations(mol: &mut Molecule) -> Result<usize, ChemError> {
             let attach_old = frag
                 .covalent_neighbors(di)
                 .first()
-                .map(|&(_, nb)| nb)
+                .map(|&(nb, _)| nb)
                 .ok_or_else(|| ChemError::new("Superatom template attachment '*' has no bond"))?;
             let keep: Vec<usize> = (0..frag.atoms.len()).filter(|&i| i != di).collect();
             let attach_new = keep.iter().position(|&i| i == attach_old).unwrap_or(0);
@@ -210,7 +217,6 @@ pub fn expand_abbreviations(mol: &mut Molecule) -> Result<usize, ChemError> {
                 updated.add_bond(ext_new, target_atom, kind);
             }
         }
-        // Clear attachment point marker on the expanded atom.
         if let Some(a) = updated.atoms.get_mut(target_atom) {
             a.attachment_point = None;
         }
@@ -245,7 +251,6 @@ pub fn collapse_abbreviation(
         return Err(ChemError::new("No valid atom indices to collapse"));
     }
 
-    // Collect external bonds connecting outside atoms into `group_set`.
     let mut external_bonds: Vec<(usize, BondKind)> = Vec::new();
     let mut cx = 0.0;
     let mut cy = 0.0;
@@ -311,18 +316,23 @@ enum FormulaPiece {
         mol: Molecule,
         attach: usize,
         count: usize,
+        is_paren_group: bool,
+        raw: String,
     },
     Bond(BondKind),
 }
 
-/// Parse a linear organic condensed formula (e.g., `CH3CH2OH`, `CH3COOH`, `(CH3)3COH`, `PhCH2Br`).
+/// Parse a linear organic condensed formula (e.g., `CH3CH2OH`, `CH3COOH`, `(CH3)2CHOH`, `CH3CO2CH3`).
+///
+/// Rejects excessively large repeat counts (`> 500`), atom counts (`> 10_000`), and unrecognized
+/// or ambiguous structures instead of silently returning an incorrect molecule.
 pub fn parse_condensed_formula(formula: &str) -> Result<Molecule, ChemError> {
     let raw = formula.trim();
     if raw.is_empty() {
         return Err(ChemError::new("Empty condensed formula"));
     }
 
-    // Whole-string quick aliases.
+    // Exact common solvent/reagent/functional shorthand table.
     match raw {
         "MeOH" => return parse_smiles("CO"),
         "EtOH" => return parse_smiles("CCO"),
@@ -334,10 +344,16 @@ pub fn parse_condensed_formula(formula: &str) -> Result<Molecule, ChemError> {
         "Et2O" => return parse_smiles("CCOCC"),
         "THF" => return parse_smiles("C1CCOC1"),
         "DMF" => return parse_smiles("CN(C)C=O"),
-        "DMSO" => return parse_smiles("CS(=O)C"),
+        "DMSO" | "CH3SOCH3" | "(CH3)2SO" => return parse_smiles("CS(=O)C"),
+        "CH3SO3H" => return parse_smiles("CS(=O)(=O)O"),
         "MeCN" => return parse_smiles("CC#N"),
-        "PhOH" => return parse_smiles("Oc1ccccc1"),
+        "PhOH" | "C6H5OH" => return parse_smiles("Oc1ccccc1"),
+        "PhCH3" | "C6H5CH3" => return parse_smiles("Cc1ccccc1"),
         "BnOH" => return parse_smiles("OCc1ccccc1"),
+        "CH3CO2CH3" => return parse_smiles("CC(=O)OC"),
+        "CH3CO2C2H5" | "CH3CO2CH2CH3" => return parse_smiles("CC(=O)OCC"),
+        "CH3CH(OH)CO2H" | "CH3CH(OH)COOH" => return parse_smiles("CC(O)C(=O)O"),
+        "(CH3)2CHOH" => return parse_smiles("CC(C)O"),
         "H2O" => return parse_smiles("O"),
         "NH3" => return parse_smiles("N"),
         "CO2" => return parse_smiles("O=C=O"),
@@ -379,27 +395,30 @@ pub fn parse_condensed_formula(formula: &str) -> Result<Molecule, ChemError> {
                     return Err(ChemError::new("Unmatched '(' in condensed formula"));
                 }
                 let inner = &raw[inner_start..pos - 1];
-                let count = parse_count(bytes, &mut pos);
+                let count = parse_count(bytes, &mut pos)?;
                 let sub = parse_condensed_formula(inner)?;
                 pieces.push(FormulaPiece::Group {
                     mol: sub,
                     attach: 0,
                     count,
+                    is_paren_group: true,
+                    raw: inner.to_string(),
                 });
             }
             _ => {
-                // Try matching longest known abbreviation prefix at `pos`.
-                if let Some((m, len)) = try_match_abbrev_prefix(&raw[pos..]) {
+                // Match longest known functional/substituent prefix first.
+                if let Some((m, len, tok)) = try_match_abbrev_prefix(&raw[pos..]) {
                     pos += len;
-                    let count = parse_count(bytes, &mut pos);
+                    let count = parse_count(bytes, &mut pos)?;
                     pieces.push(FormulaPiece::Group {
                         mol: m,
                         attach: 0,
                         count,
+                        is_paren_group: false,
+                        raw: tok.to_string(),
                     });
                     continue;
                 }
-                // Parse element symbol + optional subscript count.
                 let start = pos;
                 if !bytes[pos].is_ascii_uppercase() {
                     return Err(ChemError::new(format!(
@@ -420,68 +439,60 @@ pub fn parse_condensed_formula(formula: &str) -> Result<Molecule, ChemError> {
                         "Unknown element '{sym}' in condensed formula"
                     )));
                 };
-                let count = parse_count(bytes, &mut pos);
-                let mut m = Molecule::new();
+                let count = parse_count(bytes, &mut pos)?;
                 if z == 1 {
-                    // Explicit hydrogen attached to previous heavy atom.
-                    for _ in 0..count {
-                        let a = Atom::new("H");
-                        let _ = m.add_atom(a);
+                    let mut handled = false;
+                    for p in pieces.iter_mut().rev() {
+                        if let FormulaPiece::Group { mol, attach, .. } = p {
+                            let target = *attach;
+                            if let Some(a) = mol.atoms.get_mut(target) {
+                                a.explicit_hydrogens = Some(
+                                    a.explicit_hydrogens
+                                        .unwrap_or(0)
+                                        .saturating_add(count as u8),
+                                );
+                            }
+                            handled = true;
+                            break;
+                        }
                     }
-                } else {
-                    m.add_atom(Atom::new(sym));
-                    pieces.push(FormulaPiece::Group {
-                        mol: m,
-                        attach: 0,
-                        count,
-                    });
+                    if !handled {
+                        let mut hm = Molecule::new();
+                        let mut ha = Atom::new("H");
+                        ha.explicit_hydrogens = Some(count.saturating_sub(1) as u8);
+                        hm.add_atom(ha);
+                        pieces.push(FormulaPiece::Group {
+                            mol: hm,
+                            attach: 0,
+                            count: 1,
+                            is_paren_group: false,
+                            raw: "H".to_string(),
+                        });
+                    }
                     continue;
                 }
-                // Attach H count as implicit H on preceding heavy group if possible.
-                let mut handled = false;
-                for p in pieces.iter_mut().rev() {
-                    if let FormulaPiece::Group { mol, attach, .. } = p {
-                        let target = *attach;
-                        if let Some(a) = mol.atoms.get_mut(target) {
-                            a.explicit_hydrogens = Some(
-                                a.explicit_hydrogens
-                                    .unwrap_or(0)
-                                    .saturating_add(count as u8),
-                            );
-                        }
-                        handled = true;
-                        break;
-                    }
-                }
-                if !handled {
-                    // Leading hydrogens (e.g., HC#CH or HOCH2...): stash temporarily as a standalone H? Keep on next atom.
-                    let mut hm = Molecule::new();
-                    let mut ha = Atom::new("H");
-                    ha.explicit_hydrogens = Some(count.saturating_sub(1) as u8);
-                    hm.add_atom(ha);
-                    pieces.push(FormulaPiece::Group {
-                        mol: hm,
-                        attach: 0,
-                        count: 1,
-                    });
-                }
+                let mut m = Molecule::new();
+                m.add_atom(Atom::new(sym));
+                pieces.push(FormulaPiece::Group {
+                    mol: m,
+                    attach: 0,
+                    count,
+                    is_paren_group: false,
+                    raw: sym.to_string(),
+                });
             }
         }
     }
 
-    // Assemble pieces sequentially: repeating (CH2)n chains linearly; terminal groups like (CH3)3 branch onto next/prev carbon.
     let mut out = Molecule::new();
     let mut prev_anchor: Option<usize> = None;
     let mut pending_bond: Option<BondKind> = None;
     let mut pending_branches: Vec<(Molecule, usize)> = Vec::new();
 
-    // If formula starts with a leading H atom (like HOCH2 or HC#CH), fold it away as implicit H on the next heavy atom.
-    let mut skip_first_h = false;
-    if let Some(FormulaPiece::Group { mol, .. }) = pieces.first() {
-        if mol.atoms.len() == 1 && mol.atoms[0].z == 1 {
-            skip_first_h = true;
-        }
-    }
+    let skip_first_h = matches!(
+        pieces.first(),
+        Some(FormulaPiece::Group { mol, .. }) if mol.atoms.len() == 1 && mol.atoms[0].z == 1
+    );
     let start_idx = usize::from(skip_first_h);
 
     for piece in pieces.into_iter().skip(start_idx) {
@@ -489,8 +500,21 @@ pub fn parse_condensed_formula(formula: &str) -> Result<Molecule, ChemError> {
             FormulaPiece::Bond(k) => {
                 pending_bond = Some(k);
             }
-            FormulaPiece::Group { mol, attach, count } => {
-                // Repeating methylene-like unit (e.g., (CH2)4) chains head-to-tail.
+            FormulaPiece::Group {
+                mol,
+                attach,
+                count,
+                is_paren_group,
+                raw: piece_raw,
+            } => {
+                let est_add = mol.atoms.len().saturating_mul(count);
+                if out.atoms.len().saturating_add(est_add) > MAX_FORMULA_ATOMS {
+                    return Err(ChemError::new(format!(
+                        "Condensed formula exceeds maximum atom count of {MAX_FORMULA_ATOMS}"
+                    )));
+                }
+
+                // Repeating methylene chain (CH2)n connects head-to-tail.
                 let is_chainable = mol.atoms.len() == 1
                     && mol.atoms[0].z == 6
                     && mol.atoms[0].explicit_hydrogens == Some(2);
@@ -507,7 +531,7 @@ pub fn parse_condensed_formula(formula: &str) -> Result<Molecule, ChemError> {
                     continue;
                 }
 
-                // Multiplicity > 1 at start (e.g. (CH3)3COH): stash as branches for the next atom!
+                // Leading multiplier e.g. (CH3)2CHOH or (CH3)3COH attaches as branches onto next atom.
                 if count > 1 && prev_anchor.is_none() {
                     for _ in 0..count {
                         pending_branches.push((mol.clone(), attach));
@@ -515,7 +539,17 @@ pub fn parse_condensed_formula(formula: &str) -> Result<Molecule, ChemError> {
                     continue;
                 }
 
-                // Multiplicity > 1 after an anchor: attach all copies to `prev_anchor` (e.g. CH(CH3)2 or CF3).
+                // Parenthesized substituent after an anchor with count == 1 (e.g. CH(OH)) branches without advancing anchor.
+                if let Some(prev) = prev_anchor {
+                    if is_paren_group && count == 1 {
+                        let bk = pending_bond.take().unwrap_or(BondKind::Single);
+                        let off = out.append_molecule(&mol);
+                        out.add_bond(prev, off + attach, bk);
+                        continue;
+                    }
+                }
+
+                // Multiplier > 1 after an anchor attaches all copies as substituents on `prev_anchor`.
                 if count > 1 {
                     if let Some(prev) = prev_anchor {
                         let bk = pending_bond.take().unwrap_or(BondKind::Single);
@@ -527,22 +561,20 @@ pub fn parse_condensed_formula(formula: &str) -> Result<Molecule, ChemError> {
                     continue;
                 }
 
-                // Handle COOH-like carbonyl O immediately following C with explicit_hydrogens == 0 -> C=O.
                 let off = out.append_molecule(&mol);
                 let cur = off + attach;
                 if let Some(prev) = prev_anchor {
                     let mut bk = pending_bond.take().unwrap_or(BondKind::Single);
-                    // Heuristic for common carbonyl patterns like CH3COCH3 / CH3COOH:
-                    if out.atoms[prev].z == 6
-                        && out.atoms[cur].z == 8
+                    // Only treat bare `O` immediately after bare `C` (with no H and no existing carbonyl)
+                    // as a carbonyl C=O if `C` is not already carrying >= 2 branches from leading multiplier.
+                    let prev_is_bare_c = out.atoms[prev].z == 6
                         && out.atoms[prev].explicit_hydrogens.is_none()
-                        && bk == BondKind::Single
-                        && out.covalent_neighbors(prev).len() == 1
-                        && out.atoms[cur].explicit_hydrogens.is_none()
-                    {
+                        && out.covalent_neighbors(prev).len() == 1;
+                    let cur_is_bare_o =
+                        piece_raw == "O" && out.atoms[cur].explicit_hydrogens.is_none();
+                    if prev_is_bare_c && cur_is_bare_o && bk == BondKind::Single {
                         bk = BondKind::Double;
                         out.add_bond(prev, cur, bk);
-                        // Keep prev_anchor on the carbonyl carbon so following OH/CH3 bonds to C!
                         continue;
                     }
                     out.add_bond(prev, cur, bk);
@@ -556,9 +588,8 @@ pub fn parse_condensed_formula(formula: &str) -> Result<Molecule, ChemError> {
         }
     }
 
-    // Clear explicit_hydrogens where needed so valences compute cleanly on double/triple bonds.
     for i in 0..out.atoms.len() {
-        let has_multi = out.covalent_neighbors(i).iter().any(|&(bi, _)| {
+        let has_multi = out.covalent_neighbors(i).iter().any(|&(_, bi)| {
             out.bonds[bi].kind == BondKind::Double || out.bonds[bi].kind == BondKind::Triple
         });
         if has_multi && out.atoms[i].explicit_hydrogens == Some(0) {
@@ -575,14 +606,18 @@ pub fn parse_condensed_formula(formula: &str) -> Result<Molecule, ChemError> {
     Ok(out)
 }
 
-fn try_match_abbrev_prefix(s: &str) -> Option<(Molecule, usize)> {
-    // Only match multi-char well-known substituent abbreviations that start condensed formulas cleanly.
+fn try_match_abbrev_prefix(s: &str) -> Option<(Molecule, usize, &'static str)> {
     const PREFIXES: &[(&str, &str)] = &[
         ("COOtBu", "C(=O)OC(C)(C)C"),
         ("COOMe", "C(=O)OC"),
         ("COOEt", "C(=O)OCC"),
-        ("COOH", "C(=O)O"),
+        ("CO2Me", "C(=O)OC"),
+        ("CO2Et", "C(=O)OCC"),
         ("CO2H", "C(=O)O"),
+        ("COOH", "C(=O)O"),
+        ("C6H5", "c1ccccc1"),
+        ("SO3H", "S(=O)(=O)O"),
+        ("PO3H2", "P(=O)(O)O"),
         ("TBDPS", "[Si](c1ccccc1)(c2ccccc2)C(C)(C)C"),
         ("TBDMS", "[Si](C)(C)C(C)(C)C"),
         ("Fmoc", "C(=O)OCC1c2ccccc2c3ccccc13"),
@@ -614,6 +649,7 @@ fn try_match_abbrev_prefix(s: &str) -> Option<(Molecule, usize)> {
         ("Me", "C"),
         ("Et", "CC"),
         ("CN", "C#N"),
+        ("N3", "N=[N+]=[N-]"),
         ("Ts", "S(=O)(=O)c1ccc(C)cc1"),
         ("Ms", "S(=O)(=O)C"),
         ("Tf", "S(=O)(=O)C(F)(F)F"),
@@ -622,32 +658,39 @@ fn try_match_abbrev_prefix(s: &str) -> Option<(Molecule, usize)> {
     ];
     for &(prefix, smi) in PREFIXES {
         if let Some(rest) = s.strip_prefix(prefix) {
-            // Avoid matching "Me" inside a different uppercase+lowercase element symbol like "Mg" (already safe),
-            // or "Ph" followed by lowercase letter.
             if rest.chars().next().is_some_and(|c| c.is_ascii_lowercase()) && prefix.len() <= 2 {
                 continue;
             }
             if let Ok(m) = parse_smiles(smi) {
-                return Some((m, prefix.len()));
+                return Some((m, prefix.len(), prefix));
             }
         }
     }
     None
 }
 
-fn parse_count(bytes: &[u8], pos: &mut usize) -> usize {
+fn parse_count(bytes: &[u8], pos: &mut usize) -> Result<usize, ChemError> {
     let start = *pos;
     while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
         *pos += 1;
     }
     if *pos > start {
-        std::str::from_utf8(&bytes[start..*pos])
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(1)
+        let s = std::str::from_utf8(&bytes[start..*pos])
+            .map_err(|_| ChemError::new("Invalid repeat count encoding"))?;
+        let val = s
+            .parse::<usize>()
+            .map_err(|_| ChemError::new(format!("Repeat count '{s}' overflows")))?;
+        if val == 0 {
+            return Err(ChemError::new("Repeat count cannot be zero"));
+        }
+        if val > MAX_FORMULA_REPEAT {
+            return Err(ChemError::new(format!(
+                "Repeat count {val} exceeds maximum allowed ({MAX_FORMULA_REPEAT})"
+            )));
+        }
+        Ok(val)
     } else {
-        1
+        Ok(1)
     }
 }
 

@@ -231,18 +231,25 @@ pub struct Atom {
 }
 
 impl Atom {
-    /// Construct an atom from an element symbol (falls back to `z = 0` for unknown labels).
+    /// Construct an atom from an element symbol, deuterium/tritium (`"D"`/`"T"`), or known
+    /// abbreviation label (e.g., `"Boc"`, `"Ph"`). Falls back to `z = 0` for unknown labels.
     pub fn new(symbol: &str) -> Self {
-        let z = atomic_number_from_symbol(symbol).unwrap_or(0);
-        let normalized = if z > 0 || symbol.trim() == "*" {
-            symbol_from_atomic_number(z).to_string()
+        let trimmed = symbol.trim();
+        let (z, normalized, isotope, superatom_label) = if trimmed == "D" {
+            (1, "H".to_string(), Some(2), None)
+        } else if trimmed == "T" {
+            (1, "H".to_string(), Some(3), None)
+        } else if let Some(z) = atomic_number_from_symbol(trimmed) {
+            (z, symbol_from_atomic_number(z).to_string(), None, None)
+        } else if let Some(canon) = super::abbreviations::canonical_abbreviation_name(trimmed) {
+            (0, "*".to_string(), None, Some(canon.to_string()))
         } else {
-            symbol.trim().to_string()
+            (0, trimmed.to_string(), None, None)
         };
         Self {
             z,
             symbol: normalized,
-            isotope: None,
+            isotope,
             formal_charge: 0,
             radical: Radical::None,
             explicit_valence: None,
@@ -251,7 +258,7 @@ impl Atom {
             x: 0.0,
             y: 0.0,
             z_coord: None,
-            superatom_label: None,
+            superatom_label,
             inner_fragment: None,
             atom_number: None,
             atom_map: None,
@@ -433,22 +440,28 @@ impl Molecule {
             .position(|b| (b.a == u && b.b == v) || (b.a == v && b.b == u))
     }
 
-    /// Return `(bond_index, neighbor_atom_index)` for all bonds incident to `atom`.
+    /// Return `(neighbor_atom_index, bond_index)` excluding `Hydrogen` and `Ionic` bonds.
     pub fn neighbors(&self, atom: usize) -> Vec<(usize, usize)> {
         self.bonds
             .iter()
             .enumerate()
-            .filter_map(|(bi, b)| b.other(atom).map(|nb| (bi, nb)))
+            .filter(|(_, b)| !matches!(b.kind, BondKind::Hydrogen | BondKind::Ionic))
+            .filter_map(|(bi, b)| b.other(atom).map(|nb| (nb, bi)))
             .collect()
     }
 
-    /// Return `(bond_index, neighbor_atom_index)` for covalent bonds (excluding hydrogen and ionic bonds).
+    /// Return `(neighbor_atom_index, bond_index)` for covalent bonds (excluding `Dative`, `Hydrogen`, and `Ionic`).
     pub fn covalent_neighbors(&self, atom: usize) -> Vec<(usize, usize)> {
         self.bonds
             .iter()
             .enumerate()
-            .filter(|(_, b)| !matches!(b.kind, BondKind::Hydrogen | BondKind::Ionic))
-            .filter_map(|(bi, b)| b.other(atom).map(|nb| (bi, nb)))
+            .filter(|(_, b)| {
+                !matches!(
+                    b.kind,
+                    BondKind::Dative | BondKind::Hydrogen | BondKind::Ionic
+                )
+            })
+            .filter_map(|(bi, b)| b.other(atom).map(|nb| (nb, bi)))
             .collect()
     }
 
@@ -537,7 +550,7 @@ impl Molecule {
     /// Return implicit hydrogens plus explicitly bonded hydrogen atoms on `idx`.
     pub fn total_hydrogens(&self, idx: usize) -> u8 {
         let mut h = self.implicit_hydrogens(idx);
-        for (_, nb) in self.covalent_neighbors(idx) {
+        for (nb, _) in self.covalent_neighbors(idx) {
             if self.atoms.get(nb).is_some_and(|a| a.z == 1) {
                 h = h.saturating_add(1);
             }

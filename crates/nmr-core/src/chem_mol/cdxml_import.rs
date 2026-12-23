@@ -54,8 +54,11 @@ pub fn read_cdxml_xml(xml: &str) -> Result<Molecule, ChemError> {
     let mut parser = XmlCursor::new(trimmed);
     let mut mol = Molecule::new();
     let mut id_to_atom: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ext_conn_points: Vec<(String, usize)> = Vec::new(); // (ecp_xml_id, atom_idx)
+    let mut outer_frag_nodes: BTreeMap<String, usize> = BTreeMap::new(); // outer <n NodeType="Fragment"> id -> placeholder atom idx
     let mut pending_bonds: Vec<PendingBond> = Vec::new();
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack: Vec<(String, Option<String>)> = Vec::new(); // (tag_name, optional_owner_frag_node_id)
+    let mut frag_node_to_ecp_atoms: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut saw_cdxml_root = false;
     let mut element_count: usize = 0;
 
@@ -82,6 +85,9 @@ pub fn read_cdxml_xml(xml: &str) -> Result<Molecule, ChemError> {
                 }
 
                 let local = local_name(&name);
+                let current_owner = stack.last().and_then(|(_, o)| o.clone());
+                let mut child_owner = current_owner.clone();
+
                 if local == "CDXML" {
                     saw_cdxml_root = true;
                     if let Some(title) = attr_value(&attrs, "Name") {
@@ -89,63 +95,93 @@ pub fn read_cdxml_xml(xml: &str) -> Result<Molecule, ChemError> {
                     }
                 } else if local == "n" {
                     let node_type = attr_value(&attrs, "NodeType").unwrap_or_default();
-                    let elem_z = attr_value(&attrs, "Element")
-                        .and_then(|v| v.parse::<u8>().ok())
-                        .unwrap_or(6);
-                    let mut atom = if node_type == "Fragment" {
-                        Atom::new_superatom("Grp")
-                    } else if elem_z <= 118 {
-                        Atom::new(symbol_from_atomic_number(elem_z))
-                    } else {
-                        return Err(ChemError::new(format!(
-                            "CDXML atom element number out of range: {elem_z}"
-                        )));
-                    };
-                    if let Some(pos) = attr_value(&attrs, "p") {
-                        let mut parts = pos.split_whitespace();
-                        if let (Some(xs), Some(ys)) = (parts.next(), parts.next()) {
-                            let x = xs
-                                .parse::<f64>()
-                                .map_err(|_| ChemError::new("Invalid CDXML x coordinate"))?;
-                            let y = ys
-                                .parse::<f64>()
-                                .map_err(|_| ChemError::new("Invalid CDXML y coordinate"))?;
-                            if !x.is_finite() || !y.is_finite() {
-                                return Err(ChemError::new("Non-finite CDXML coordinate"));
+                    let node_id = attr_value(&attrs, "id");
+                    if node_type == "Fragment" {
+                        // Nested fragment nickname: push its id as owner for inner <fragment> elements.
+                        let mut atom = Atom::new_superatom("Grp");
+                        if let Some(pos) = attr_value(&attrs, "p") {
+                            let (x, y) = parse_cdxml_pos(&pos)?;
+                            atom.x = x;
+                            atom.y = y;
+                        }
+                        let idx = mol.add_atom(atom);
+                        if let Some(ref id) = node_id {
+                            id_to_atom.insert(id.clone(), idx);
+                            outer_frag_nodes.insert(id.clone(), idx);
+                            if !self_closing {
+                                child_owner = Some(id.clone());
                             }
-                            atom.x = x / CDXML_PT_PER_BOND;
-                            // CDXML screen coordinates have +y downward; flip to Cartesian +y upward.
-                            atom.y = -y / CDXML_PT_PER_BOND;
                         }
-                    }
-                    if let Some(chg) = attr_value(&attrs, "Charge") {
-                        if let Ok(c) = chg.parse::<i8>() {
-                            atom.formal_charge = c;
+                    } else if node_type == "ExternalConnectionPoint" {
+                        let mut atom = Atom::new("*");
+                        atom.attachment_point = Some(1);
+                        let idx = mol.add_atom(atom);
+                        if let Some(id) = node_id {
+                            id_to_atom.insert(id.clone(), idx);
+                            ext_conn_points.push((id, idx));
                         }
-                    }
-                    if let Some(iso) = attr_value(&attrs, "Isotope") {
-                        if let Ok(m) = iso.parse::<u16>() {
+                        if let Some(ref owner) = current_owner {
+                            frag_node_to_ecp_atoms
+                                .entry(owner.clone())
+                                .or_default()
+                                .push(idx);
+                        }
+                    } else {
+                        let elem_z = if let Some(ev) = attr_value(&attrs, "Element") {
+                            let z = ev.parse::<u8>().map_err(|_| {
+                                ChemError::new(format!("Invalid CDXML Element value '{ev}'"))
+                            })?;
+                            if z > 118 {
+                                return Err(ChemError::new(format!(
+                                    "CDXML atom element number out of range: {z}"
+                                )));
+                            }
+                            z
+                        } else {
+                            6
+                        };
+                        let mut atom = Atom::new(symbol_from_atomic_number(elem_z));
+                        if let Some(pos) = attr_value(&attrs, "p") {
+                            let (x, y) = parse_cdxml_pos(&pos)?;
+                            atom.x = x;
+                            atom.y = y;
+                        }
+                        if let Some(chg) = attr_value(&attrs, "Charge") {
+                            let c = chg.parse::<i16>().map_err(|_| {
+                                ChemError::new(format!("Invalid CDXML Charge value '{chg}'"))
+                            })?;
+                            if !(-15..=15).contains(&c) {
+                                return Err(ChemError::new(format!(
+                                    "CDXML Charge out of range: {c}"
+                                )));
+                            }
+                            atom.formal_charge = c as i8;
+                        }
+                        if let Some(iso) = attr_value(&attrs, "Isotope") {
+                            let m = iso.parse::<u16>().map_err(|_| {
+                                ChemError::new(format!("Invalid CDXML Isotope value '{iso}'"))
+                            })?;
                             if m > 0 {
                                 atom.isotope = Some(m);
                             }
                         }
-                    }
-                    if let Some(rad) = attr_value(&attrs, "Radical") {
-                        atom.radical = match rad.as_str() {
-                            "Singlet" => Radical::Singlet,
-                            "Doublet" => Radical::Doublet,
-                            "Triplet" => Radical::Triplet,
-                            _ => Radical::None,
-                        };
-                    }
-                    if let Some(nh) = attr_value(&attrs, "NumHydrogens") {
-                        if let Ok(h) = nh.parse::<u8>() {
-                            atom.explicit_hydrogens = Some(h);
+                        if let Some(rad) = attr_value(&attrs, "Radical") {
+                            atom.radical = match rad.as_str() {
+                                "Singlet" => Radical::Singlet,
+                                "Doublet" => Radical::Doublet,
+                                "Triplet" => Radical::Triplet,
+                                _ => Radical::None,
+                            };
                         }
-                    }
-                    let idx = mol.add_atom(atom);
-                    if let Some(id) = attr_value(&attrs, "id") {
-                        id_to_atom.insert(id, idx);
+                        if let Some(nh) = attr_value(&attrs, "NumHydrogens") {
+                            if let Ok(h) = nh.parse::<u8>() {
+                                atom.explicit_hydrogens = Some(h);
+                            }
+                        }
+                        let idx = mol.add_atom(atom);
+                        if let Some(id) = node_id {
+                            id_to_atom.insert(id, idx);
+                        }
                     }
                 } else if local == "b" {
                     let b_id = attr_value(&attrs, "B")
@@ -165,11 +201,11 @@ pub fn read_cdxml_xml(xml: &str) -> Result<Molecule, ChemError> {
                 }
 
                 if !self_closing {
-                    stack.push(name);
+                    stack.push((name, child_owner));
                 }
             }
             XmlEvent::End { name } => {
-                let Some(expected) = stack.pop() else {
+                let Some((expected, _)) = stack.pop() else {
                     return Err(ChemError::new(format!(
                         "Unexpected closing XML tag </{name}>"
                     )));
@@ -186,19 +222,23 @@ pub fn read_cdxml_xml(xml: &str) -> Result<Molecule, ChemError> {
     if !stack.is_empty() {
         return Err(ChemError::new(format!(
             "Unclosed XML element <{}>",
-            stack.last().unwrap()
+            stack.last().unwrap().0
         )));
     }
     if !saw_cdxml_root {
         return Err(ChemError::new("Missing <CDXML> root element"));
     }
 
+    // Add all bonds, rejecting dangling atom IDs.
     for pb in pending_bonds {
-        let (Some(&a), Some(&b)) = (id_to_atom.get(&pb.b_id), id_to_atom.get(&pb.e_id)) else {
-            continue;
-        };
-        if a == b {
-            continue;
+        let &a_init = id_to_atom.get(&pb.b_id).ok_or_else(|| {
+            ChemError::new(format!("CDXML bond references unknown B id '{}'", pb.b_id))
+        })?;
+        let &b_init = id_to_atom.get(&pb.e_id).ok_or_else(|| {
+            ChemError::new(format!("CDXML bond references unknown E id '{}'", pb.e_id))
+        })?;
+        if a_init == b_init {
+            return Err(ChemError::new("CDXML self-bond is invalid"));
         }
         let mut kind = match pb.order.as_str() {
             "2" => BondKind::Double,
@@ -207,22 +247,47 @@ pub fn read_cdxml_xml(xml: &str) -> Result<Molecule, ChemError> {
             "dative" => BondKind::Dative,
             "hydrogen" => BondKind::Hydrogen,
             "ionic" => BondKind::Ionic,
-            _ => BondKind::Single,
+            "1" => BondKind::Single,
+            other => {
+                return Err(ChemError::new(format!(
+                    "Unsupported CDXML bond Order '{other}'"
+                )));
+            }
         };
+        let mut a = a_init;
+        let mut b = b_init;
         let mut geom = DoubleBondGeometry::Auto;
         match pb.display.as_str() {
-            "WedgeBegin" | "WedgeEnd" => {
+            "WedgeBegin" => {
                 if kind == BondKind::Single {
                     kind = BondKind::WedgeUp;
                 }
             }
-            "WedgedHashBegin" | "WedgedHashEnd" | "Hash" => {
+            "WedgeEnd" => {
+                if kind == BondKind::Single {
+                    std::mem::swap(&mut a, &mut b);
+                    kind = BondKind::WedgeUp;
+                }
+            }
+            "WedgedHashBegin" | "Hash" => {
                 if kind == BondKind::Single {
                     kind = BondKind::HashDown;
                 }
             }
-            "HollowWedgeBegin" | "HollowWedgeEnd" => {
+            "WedgedHashEnd" => {
                 if kind == BondKind::Single {
+                    std::mem::swap(&mut a, &mut b);
+                    kind = BondKind::HashDown;
+                }
+            }
+            "HollowWedgeBegin" => {
+                if kind == BondKind::Single {
+                    kind = BondKind::HollowWedge;
+                }
+            }
+            "HollowWedgeEnd" => {
+                if kind == BondKind::Single {
+                    std::mem::swap(&mut a, &mut b);
                     kind = BondKind::HollowWedge;
                 }
             }
@@ -233,10 +298,8 @@ pub fn read_cdxml_xml(xml: &str) -> Result<Molecule, ChemError> {
                     kind = BondKind::Wavy;
                 }
             }
-            "Bold" => {
-                if kind == BondKind::Single {
-                    kind = BondKind::Bold;
-                }
+            "Bold" if kind == BondKind::Single => {
+                kind = BondKind::Bold;
             }
             "Dash" if kind == BondKind::Single => {
                 kind = BondKind::Dashed;
@@ -254,7 +317,69 @@ pub fn read_cdxml_xml(xml: &str) -> Result<Molecule, ChemError> {
         mol.bonds[bi].double_geometry = geom;
     }
 
+    // Resolve nested fragment nicknames by connecting external bonds through ExternalConnectionPoints.
+    if !frag_node_to_ecp_atoms.is_empty() {
+        let mut to_remove = std::collections::BTreeSet::new();
+        for (frag_xml_id, ecp_list) in &frag_node_to_ecp_atoms {
+            let Some(&placeholder_idx) = outer_frag_nodes.get(frag_xml_id) else {
+                continue;
+            };
+            let Some(&ecp_idx) = ecp_list.first() else {
+                continue;
+            };
+            // Internal atom bonded to the ExternalConnectionPoint.
+            let internal_nbs: Vec<(usize, usize)> = mol.neighbors(ecp_idx);
+            let Some((internal_atom, _)) = internal_nbs.first().copied() else {
+                continue;
+            };
+            // External bonds attached to the outer Fragment placeholder node.
+            let ext_bonds: Vec<(usize, BondKind)> = mol
+                .bonds
+                .iter()
+                .filter_map(|b| b.other(placeholder_idx).map(|nb| (nb, b.kind)))
+                .collect();
+            for (ext_atom, ext_kind) in ext_bonds {
+                if ext_atom != internal_atom && ext_atom != ecp_idx {
+                    mol.add_bond(ext_atom, internal_atom, ext_kind);
+                }
+            }
+            to_remove.insert(placeholder_idx);
+            for &ei in ecp_list {
+                to_remove.insert(ei);
+            }
+        }
+        if !to_remove.is_empty() {
+            let keep: Vec<usize> = (0..mol.atoms.len())
+                .filter(|i| !to_remove.contains(i))
+                .collect();
+            let mut cleaned = mol.extract_subgraph(&keep);
+            cleaned.name = mol.name;
+            cleaned.comment = mol.comment;
+            cleaned.properties = mol.properties;
+            mol = cleaned;
+        }
+    }
+    let _ = ext_conn_points;
+
     Ok(mol)
+}
+
+fn parse_cdxml_pos(pos: &str) -> Result<(f64, f64), ChemError> {
+    let mut parts = pos.split_whitespace();
+    let (Some(xs), Some(ys)) = (parts.next(), parts.next()) else {
+        return Err(ChemError::new(format!("Invalid CDXML position '{pos}'")));
+    };
+    let x = xs
+        .parse::<f64>()
+        .map_err(|_| ChemError::new("Invalid CDXML x coordinate"))?;
+    let y = ys
+        .parse::<f64>()
+        .map_err(|_| ChemError::new("Invalid CDXML y coordinate"))?;
+    if !x.is_finite() || !y.is_finite() {
+        return Err(ChemError::new("Non-finite CDXML coordinate"));
+    }
+    // CDXML screen coordinates have +y downward; flip to Cartesian +y upward.
+    Ok((x / CDXML_PT_PER_BOND, -y / CDXML_PT_PER_BOND))
 }
 
 struct PendingBond {

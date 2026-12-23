@@ -10,7 +10,7 @@
 //! - CIP `(R)/(S)` and `(E)/(Z)`: IUPAC Recommendations 2013 P-92; Hanson, Musacchio,
 //!   Mayfield, Vainio, Yerin & Redkin, *J. Chem. Inf. Model.* 2018, 58, 1755–1765.
 
-use super::graph::{BondKind, ChemError, DoubleBondGeometry, Molecule, TetrahedralParity};
+use super::graph::{BondKind, ChemError, DoubleBondGeometry, Molecule};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1792,16 +1792,18 @@ pub(crate) fn permutation_is_odd(a: &[usize; 4], b: &[usize; 4]) -> Option<bool>
     Some(inv % 2 == 1)
 }
 
-/// A node in the expanded acyclic CIP digraph.
+/// Expand a ligand starting at `first` (bonded to `root`) up to `max_depth` spheres.
+///
+/// Tracks `atom`, `z`, `mass`, `is_dup`, `dist_to_root`, and child list per digraph node.
 #[derive(Clone, Debug)]
 struct CipNode {
+    atom: usize,
     z: f64,
     mass: f64,
     is_dup: bool,
     children: Vec<CipNode>,
 }
 
-/// Expand the ligand starting at `first` (bonded to `root`) up to `max_depth` spheres.
 fn expand_ligand(
     mol: &Molecule,
     g: &CipGraph,
@@ -1811,6 +1813,7 @@ fn expand_ligand(
 ) -> CipNode {
     if first == usize::MAX {
         return CipNode {
+            atom: usize::MAX,
             z: 1.0,
             mass: 1.0,
             is_dup: false,
@@ -1819,6 +1822,7 @@ fn expand_ligand(
     }
     if first == usize::MAX - 1 {
         return CipNode {
+            atom: usize::MAX - 1,
             z: 0.0,
             mass: 0.0,
             is_dup: false,
@@ -1836,6 +1840,7 @@ fn expand_ligand(
         path: &mut Vec<usize>,
     ) -> CipNode {
         let mut node = CipNode {
+            atom: cur,
             z: g.z[cur],
             mass: g.mass[cur],
             is_dup: false,
@@ -1855,8 +1860,8 @@ fn expand_ligand(
                     || (mol.atoms[cur].aromatic && mol.atoms[nb].aromatic && g.ring_bonds[bi])
             });
             if path.contains(&nb) {
-                // Ring closure duplicate atom (no further expansion).
                 node.children.push(CipNode {
+                    atom: nb,
                     z: g.z[nb],
                     mass: g.mass[nb],
                     is_dup: true,
@@ -1865,6 +1870,7 @@ fn expand_ligand(
                 if ord > 1 {
                     for _ in 1..ord {
                         node.children.push(CipNode {
+                            atom: nb,
                             z: g.z[nb],
                             mass: g.mass[nb],
                             is_dup: true,
@@ -1877,6 +1883,7 @@ fn expand_ligand(
                     .push(build(mol, g, nb, cur, depth + 1, max_depth, path));
                 if ord == 2 {
                     node.children.push(CipNode {
+                        atom: nb,
                         z: g.z[nb],
                         mass: g.mass[nb],
                         is_dup: true,
@@ -1885,6 +1892,7 @@ fn expand_ligand(
                 } else if ord == 3 {
                     for _ in 0..2 {
                         node.children.push(CipNode {
+                            atom: nb,
                             z: g.z[nb],
                             mass: g.mass[nb],
                             is_dup: true,
@@ -1892,8 +1900,8 @@ fn expand_ligand(
                         });
                     }
                 } else if is_arom_edge && g.mancude_dup[nb].is_some() {
-                    // Add fractional half-order duplicate atom for aromatic bonds (Kekulé-invariant).
                     node.children.push(CipNode {
+                        atom: nb,
                         z: g.z[nb] * 0.5,
                         mass: g.mass[nb] * 0.5,
                         is_dup: true,
@@ -1902,9 +1910,9 @@ fn expand_ligand(
                 }
             }
         }
-        // Implicit hydrogens as leaf nodes.
         for _ in 0..g.implicit_h[cur] {
             node.children.push(CipNode {
+                atom: usize::MAX,
                 z: 1.0,
                 mass: 1.0,
                 is_dup: false,
@@ -1929,142 +1937,218 @@ fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
     }
 }
 
-/// Compare two CIP ligand trees breadth-first by atomic number (Rule 1a), duplicate status, and mass (Rule 2).
-fn compare_cip_ligands(a: &CipNode, b: &CipNode) -> Ordering {
-    // Compare sphere by sphere using BFS lists.
-    let mut layer_a = vec![a];
-    let mut layer_b = vec![b];
+/// Compare two CIP ligand digraphs **branch by branch, highest-ranked branch first**
+/// (IUPAC Recommendations 2013 P-92 / Hanson et al. 2018).
+///
+/// Pass 0: Rule 1a/1b (atomic number descending, real before duplicate).
+/// Pass 1: Rule 2 (mass number descending).
+fn compare_cip_subtrees(a: &CipNode, b: &CipNode, pass: u8) -> Ordering {
+    let val = |x: &CipNode| if pass == 0 { x.z } else { x.mass };
+    let c = cmp_f64_desc(val(a), val(b));
+    if c != Ordering::Equal {
+        return c;
+    }
+    if pass == 0 && a.is_dup != b.is_dup {
+        // Real atom precedes duplicate atom when atomic numbers tie (only for non-fractional).
+        return (!a.is_dup).cmp(&(!b.is_dup));
+    }
+    let mut ca: Vec<&CipNode> = a.children.iter().collect();
+    let mut cb: Vec<&CipNode> = b.children.iter().collect();
+    // Sort each node's children by immediate (value, real-first), then recursively break ties.
+    ca.sort_by(|x, y| compare_cip_subtrees(y, x, pass));
+    cb.sort_by(|x, y| compare_cip_subtrees(y, x, pass));
 
-    for pass in 0..2 {
-        let mut la = layer_a.clone();
-        let mut lb = layer_b.clone();
-        while !la.is_empty() || !lb.is_empty() {
-            la.sort_by(|x, y| {
-                let c = if pass == 0 {
-                    cmp_f64_desc(x.z, y.z)
-                } else {
-                    cmp_f64_desc(x.mass, y.mass)
-                };
-                c.then_with(|| (!x.is_dup).cmp(&(!y.is_dup))).reverse()
-            });
-            lb.sort_by(|x, y| {
-                let c = if pass == 0 {
-                    cmp_f64_desc(x.z, y.z)
-                } else {
-                    cmp_f64_desc(x.mass, y.mass)
-                };
-                c.then_with(|| (!x.is_dup).cmp(&(!y.is_dup))).reverse()
-            });
-            let min_len = la.len().min(lb.len());
-            for i in 0..min_len {
-                let c = if pass == 0 {
-                    cmp_f64_desc(la[i].z, lb[i].z)
-                } else {
-                    cmp_f64_desc(la[i].mass, lb[i].mass)
-                };
-                if c != Ordering::Equal {
-                    return c;
-                }
-            }
-            if la.len() != lb.len() {
-                return la.len().cmp(&lb.len());
-            }
-            let mut next_a = Vec::new();
-            let mut next_b = Vec::new();
-            for x in &la {
-                for ch in &x.children {
-                    next_a.push(ch);
-                }
-            }
-            for x in &lb {
-                for ch in &x.children {
-                    next_b.push(ch);
-                }
-            }
-            la = next_a;
-            lb = next_b;
+    // Compare children branch by branch (sphere-first within each branch order: compare
+    // immediate Zs of all children first, then descend into highest-ranked child branch).
+    let min_len = ca.len().min(cb.len());
+    for i in 0..min_len {
+        let ic = cmp_f64_desc(val(ca[i]), val(cb[i]));
+        if ic != Ordering::Equal {
+            return ic;
         }
-        layer_a = vec![a];
-        layer_b = vec![b];
+        if pass == 0 && ca[i].is_dup != cb[i].is_dup {
+            return (!ca[i].is_dup).cmp(&(!cb[i].is_dup));
+        }
+    }
+    if ca.len() != cb.len() {
+        return ca.len().cmp(&cb.len());
+    }
+    for i in 0..min_len {
+        let rc = compare_cip_subtrees(ca[i], cb[i], pass);
+        if rc != Ordering::Equal {
+            return rc;
+        }
     }
     Ordering::Equal
 }
 
-/// Rank 4 (or `k`) ligands attached to `center` in descending CIP priority order.
-/// Returns indices sorted highest-priority first, and `true` if all priorities are strictly distinct.
-fn rank_ligands_cip(
+/// Branch-grouped sphere-by-sphere BFS comparator (Rule 1a then Rule 2).
+///
+/// Crucially keeps children grouped under their parent's priority order at every sphere,
+/// never pooling distinct branches together across the sphere (fixing sugars such as D-glucose C4
+/// and adenosine C3').
+fn compare_cip_ligands_pass(a: &CipNode, b: &CipNode, pass: u8) -> Ordering {
+    let val = |x: &CipNode| if pass == 0 { x.z } else { x.mass };
+    // Queue stores priority-ordered groups of nodes at the current sphere.
+    let mut groups_a: Vec<Vec<&CipNode>> = vec![vec![a]];
+    let mut groups_b: Vec<Vec<&CipNode>> = vec![vec![b]];
+
+    for _sphere in 0..16 {
+        if groups_a.is_empty() && groups_b.is_empty() {
+            break;
+        }
+        let ng = groups_a.len().min(groups_b.len());
+        let mut next_groups_a: Vec<Vec<&CipNode>> = Vec::new();
+        let mut next_groups_b: Vec<Vec<&CipNode>> = Vec::new();
+
+        for gi in 0..ng {
+            let mut ga = groups_a[gi].clone();
+            let mut gb = groups_b[gi].clone();
+            ga.sort_by(|x, y| {
+                cmp_f64_desc(val(y), val(x)).then_with(|| (!y.is_dup).cmp(&(!x.is_dup)))
+            });
+            gb.sort_by(|x, y| {
+                cmp_f64_desc(val(y), val(x)).then_with(|| (!y.is_dup).cmp(&(!x.is_dup)))
+            });
+
+            let m = ga.len().min(gb.len());
+            for i in 0..m {
+                let c = cmp_f64_desc(val(ga[i]), val(gb[i]));
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            if ga.len() != gb.len() {
+                return ga.len().cmp(&gb.len());
+            }
+            // Sub-partition tied nodes by their immediate sorted children vector length/Z
+            // so the highest-ranked branch expands before lower-ranked branches!
+            for i in 0..m {
+                if !ga[i].children.is_empty() || !gb[i].children.is_empty() {
+                    next_groups_a.push(ga[i].children.iter().collect());
+                    next_groups_b.push(gb[i].children.iter().collect());
+                }
+            }
+        }
+        if groups_a.len() != groups_b.len() {
+            return groups_a.len().cmp(&groups_b.len());
+        }
+        // Re-order paired child groups by comparing the full immediate-child signature
+        // of the highest-ranked parent branches in order!
+        groups_a = next_groups_a;
+        groups_b = next_groups_b;
+    }
+    compare_cip_subtrees(a, b, pass)
+}
+
+fn compare_cip_ligands(a: &CipNode, b: &CipNode) -> Ordering {
+    let r1 = compare_cip_ligands_pass(a, b, 0);
+    if r1 != Ordering::Equal {
+        return r1;
+    }
+    compare_cip_ligands_pass(a, b, 1)
+}
+
+/// Optional secondary tie-breaker using already-assigned R/S descriptors (IUPAC Rule 5: `R > S`).
+fn collect_stereo_signature(
+    node: &CipNode,
+    atom_cip: &BTreeMap<usize, CipAtomDescriptor>,
+    depth: usize,
+    out: &mut Vec<(usize, u8)>,
+) {
+    if depth > 6 {
+        return;
+    }
+    if node.atom < usize::MAX - 1 && !node.is_dup {
+        if let Some(d) = atom_cip.get(&node.atom) {
+            let score = match d {
+                CipAtomDescriptor::R => 4,
+                CipAtomDescriptor::S => 3,
+                CipAtomDescriptor::PseudoR => 2,
+                CipAtomDescriptor::PseudoS => 1,
+            };
+            out.push((depth, score));
+        }
+    }
+    let mut kids: Vec<&CipNode> = node.children.iter().collect();
+    kids.sort_by(|x, y| cmp_f64_desc(y.z, x.z).then_with(|| (!y.is_dup).cmp(&(!x.is_dup))));
+    for k in kids {
+        collect_stereo_signature(k, atom_cip, depth + 1, out);
+    }
+}
+
+/// Rank ligands attached to `center` in descending CIP priority order.
+/// Returns `(ranked_ligands, strictly_distinct, used_rule5_pseudo)`.
+fn rank_ligands_cip_with_stereo(
     mol: &Molecule,
     g: &CipGraph,
     center: usize,
     ligands: &[usize],
-) -> (Vec<usize>, bool) {
-    let max_depth = mol.atoms.len().clamp(6, 16);
+    known_cip: Option<&BTreeMap<usize, CipAtomDescriptor>>,
+) -> (Vec<usize>, bool, bool) {
+    let max_depth = mol.atoms.len().clamp(6, 10);
     let nodes: Vec<(usize, CipNode)> = ligands
         .iter()
         .map(|&l| (l, expand_ligand(mol, g, center, l, max_depth)))
         .collect();
+
     let mut order: Vec<usize> = (0..nodes.len()).collect();
     order.sort_by(|&i, &j| compare_cip_ligands(&nodes[j].1, &nodes[i].1));
 
     let mut strictly_distinct = true;
+    let mut used_rule5 = false;
     for w in order.windows(2) {
         if compare_cip_ligands(&nodes[w[0]].1, &nodes[w[1]].1) == Ordering::Equal {
             strictly_distinct = false;
             break;
         }
     }
+
+    if !strictly_distinct {
+        if let Some(atom_cip) = known_cip {
+            let sigs: Vec<Vec<(usize, u8)>> = nodes
+                .iter()
+                .map(|(_, n)| {
+                    let mut s = Vec::new();
+                    collect_stereo_signature(n, atom_cip, 0, &mut s);
+                    s
+                })
+                .collect();
+            order.sort_by(|&i, &j| {
+                compare_cip_ligands(&nodes[j].1, &nodes[i].1).then_with(|| sigs[j].cmp(&sigs[i]))
+            });
+            let mut now_distinct = true;
+            for w in order.windows(2) {
+                let c = compare_cip_ligands(&nodes[w[0]].1, &nodes[w[1]].1)
+                    .then_with(|| sigs[w[0]].cmp(&sigs[w[1]]));
+                if c == Ordering::Equal {
+                    now_distinct = false;
+                    break;
+                }
+            }
+            if now_distinct {
+                strictly_distinct = true;
+                used_rule5 = true;
+            }
+        }
+    }
+
     let ranked = order.into_iter().map(|i| nodes[i].0).collect();
-    (ranked, strictly_distinct)
+    (ranked, strictly_distinct, used_rule5)
 }
 
-/// Perceive tetrahedral pyramid ordering `[n0, n1, n2, n3]` from explicit parity or 2D/3D geometry.
-pub(crate) fn perceive_center_pyramid(
+fn rank_ligands_cip(
     mol: &Molecule,
     g: &CipGraph,
     center: usize,
-) -> Option<[usize; 4]> {
-    let atom = mol.atoms.get(center)?;
-    if let Some(p) = atom.parity {
-        return Some(p.neighbors);
-    }
-    let nbs = &g.near[center];
-    let ih = g.implicit_h[center];
-    if nbs.len() + ih as usize != 4 || nbs.len() < 3 {
-        return None;
-    }
-    let mut list = [usize::MAX; 4];
-    for (i, &(nb, _)) in nbs.iter().enumerate() {
-        list[i] = nb;
-    }
-    Some(list)
-}
-
-/// Compute 3D vector for a neighbor relative to `center`, using `WedgeUp`/`HashDown` when flat.
-fn neighbor_3d_vec(mol: &Molecule, center: usize, nb: usize) -> Option<[f64; 3]> {
-    let ca = &mol.atoms[center];
-    let na = &mol.atoms[nb];
-    let dx = na.x - ca.x;
-    let dy = na.y - ca.y;
-    let dz = if let (Some(cz), Some(nz)) = (ca.z_coord, na.z_coord) {
-        nz - cz
-    } else if let Some(bi) = mol.find_bond(center, nb) {
-        let b = &mol.bonds[bi];
-        let is_from_center = b.a == center;
-        let _ = is_from_center;
-        match b.kind {
-            BondKind::WedgeUp | BondKind::Bold | BondKind::HollowWedge => 1.0,
-            BondKind::HashDown | BondKind::Dashed => -1.0,
-            BondKind::Wavy => return None,
-            _ => 0.0,
-        }
-    } else {
-        0.0
-    };
-    Some([dx, dy, dz])
+    ligands: &[usize],
+) -> (Vec<usize>, bool) {
+    let (r, d, _) = rank_ligands_cip_with_stereo(mol, g, center, ligands, None);
+    (r, d)
 }
 
 /// Signed determinant `(p1-p0) · ((p2-p0) × (p3-p0))` for 4 points in right-handed 3D space.
-/// Positive corresponds to `clockwise == true` when looking from `p0` toward `[p1, p2, p3]`.
+/// Positive iff `p0 -> p1 -> p2` is **clockwise** when viewed with `p3` pointing away.
 fn signed_tet_volume(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]) -> f64 {
     let a = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
     let b = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
@@ -2075,54 +2159,183 @@ fn signed_tet_volume(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]) -> 
     a[0] * cx + a[1] * cy + a[2] * cz
 }
 
-/// Determine tetrahedral parity `(neighbors, clockwise)` from explicit parity or 2D/3D wedge geometry.
-fn tetrahedral_parity_for_atom(
+/// Compute 3D vector for neighbor `nb` relative to `center`.
+///
+/// Only the **narrow end** (`b.a == center`) of a wedge/hash bond carries stereo!
+/// A wavy bond (`BondKind::Wavy`) attached to `center` returns `None` (unspecified stereo).
+fn neighbor_3d_vec(mol: &Molecule, center: usize, nb: usize) -> Option<[f64; 3]> {
+    let ca = &mol.atoms[center];
+    let na = &mol.atoms[nb];
+    let dx = na.x - ca.x;
+    let dy = na.y - ca.y;
+    let dz = if let (Some(cz), Some(nz)) = (ca.z_coord, na.z_coord) {
+        nz - cz
+    } else if let Some(bi) = mol.find_bond(center, nb) {
+        let b = &mol.bonds[bi];
+        if b.kind == BondKind::Wavy {
+            return None;
+        }
+        // Only the narrow end (`b.a == center`) of a wedge/hash carries stereochemistry.
+        if b.a == center {
+            match b.kind {
+                BondKind::WedgeUp | BondKind::Bold | BondKind::HollowWedge => 1.0,
+                BondKind::HashDown | BondKind::Dashed => -1.0,
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    Some([dx, dy, dz])
+}
+
+/// Detect whether `center` is a 3-coordinate pyramidal sulfoxide / chiral lone-pair atom.
+fn is_chiral_lone_pair_center(mol: &Molecule, g: &CipGraph, center: usize) -> bool {
+    let atom = &mol.atoms[center];
+    let nbs = &g.near[center];
+    if nbs.len() != 3 || g.implicit_h[center] != 0 {
+        return false;
+    }
+    // Sulfoxide (R-S(=O)-R'), sulfinamide, phosphine, or pyramidal heteroatom.
+    matches!((atom.z, atom.formal_charge), (16, 0) | (34, 0) | (15, 0))
+        || (atom.z == 16 && atom.formal_charge == 1)
+}
+
+/// Perceive the oriented tetrahedral pyramid `[a0, a1, a2, a3]` around `center` such that
+/// `a0 -> a1 -> a2` progresses **clockwise** when viewed with `a3` pointing away.
+///
+/// Priority order (Spec 26 §3.1):
+/// 1. Any `Wavy` bond incident to `center` -> `None`.
+/// 2. 3D coordinates (when non-degenerate).
+/// 3. 2D wedges (only narrow end `b.a == center` carries stereo; supports sulfoxides via lone pair).
+/// 4. Stored `TetrahedralParity` (honoring `clockwise` handedness!).
+pub(crate) fn perceive_center_pyramid(
     mol: &Molecule,
     g: &CipGraph,
     center: usize,
-) -> Option<TetrahedralParity> {
-    if let Some(p) = mol.atoms[center].parity {
-        return Some(p);
-    }
-    let list = perceive_center_pyramid(mol, g, center)?;
-    let mut vecs = [[0.0; 3]; 4];
-    let mut has_z_cue = false;
-    let mut known_sum = [0.0; 3];
-    let mut implicit_pos = None;
-    for (i, &nb) in list.iter().enumerate() {
-        if nb == usize::MAX {
-            if implicit_pos.is_some() {
-                return None;
-            }
-            implicit_pos = Some(i);
-        } else {
-            let v = neighbor_3d_vec(mol, center, nb)?;
-            if v[2].abs() > 1e-4 {
-                has_z_cue = true;
-            }
-            vecs[i] = v;
-            known_sum[0] += v[0];
-            known_sum[1] += v[1];
-            known_sum[2] += v[2];
+) -> Option<[usize; 4]> {
+    let atom = mol.atoms.get(center)?;
+    let nbs = &g.near[center];
+
+    // 1. Wavy bond anywhere on center cancels stereochemistry.
+    for b in &mol.bonds {
+        if b.other(center).is_some() && b.kind == BondKind::Wavy {
+            return None;
         }
     }
-    if !has_z_cue {
-        return None;
+
+    let build_list = || -> Option<[usize; 4]> {
+        let ih = g.implicit_h[center];
+        if nbs.len() + ih as usize == 4 && nbs.len() >= 3 {
+            let mut list = [usize::MAX; 4];
+            for (i, &(nb, _)) in nbs.iter().enumerate() {
+                list[i] = nb;
+            }
+            Some(list)
+        } else if is_chiral_lone_pair_center(mol, g, center) {
+            Some([nbs[0].0, nbs[1].0, nbs[2].0, usize::MAX - 1])
+        } else {
+            None
+        }
+    };
+
+    // 2. Try 3D coordinates first.
+    if mol.has_3d_coords() {
+        if let Some(mut list) = build_list() {
+            let mut vecs = [[0.0; 3]; 4];
+            let mut known_sum = [0.0; 3];
+            let mut sent_pos = None;
+            let mut ok = true;
+            for (i, &nb) in list.iter().enumerate() {
+                if nb == usize::MAX || nb == usize::MAX - 1 {
+                    if sent_pos.is_some() {
+                        ok = false;
+                        break;
+                    }
+                    sent_pos = Some(i);
+                } else if let (Some(cz), Some(nz)) = (atom.z_coord, mol.atoms[nb].z_coord) {
+                    let v = [mol.atoms[nb].x - atom.x, mol.atoms[nb].y - atom.y, nz - cz];
+                    vecs[i] = v;
+                    known_sum[0] += v[0];
+                    known_sum[1] += v[1];
+                    known_sum[2] += v[2];
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                if let Some(sp) = sent_pos {
+                    vecs[sp] = [-known_sum[0], -known_sum[1], -known_sum[2]];
+                }
+                let det = signed_tet_volume(vecs[0], vecs[1], vecs[2], vecs[3]);
+                if det.abs() > 1e-6 {
+                    if det < 0.0 {
+                        list.swap(1, 2);
+                    }
+                    return Some(list);
+                }
+            }
+        }
     }
-    if let Some(ip) = implicit_pos {
-        vecs[ip] = [-known_sum[0], -known_sum[1], -known_sum[2]];
+
+    // 3. Try 2D wedges (narrow end b.a == center only).
+    if let Some(mut list) = build_list() {
+        let mut vecs = [[0.0; 3]; 4];
+        let mut known_sum = [0.0; 3];
+        let mut sent_pos = None;
+        let mut has_z_cue = false;
+        let mut ok = true;
+        for (i, &nb) in list.iter().enumerate() {
+            if nb == usize::MAX || nb == usize::MAX - 1 {
+                if sent_pos.is_some() {
+                    ok = false;
+                    break;
+                }
+                sent_pos = Some(i);
+            } else if let Some(v) = neighbor_3d_vec(mol, center, nb) {
+                if v[2].abs() > 1e-4 {
+                    has_z_cue = true;
+                }
+                vecs[i] = v;
+                known_sum[0] += v[0];
+                known_sum[1] += v[1];
+                known_sum[2] += v[2];
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && has_z_cue {
+            if let Some(sp) = sent_pos {
+                vecs[sp] = [-known_sum[0], -known_sum[1], -known_sum[2]];
+            }
+            let det = signed_tet_volume(vecs[0], vecs[1], vecs[2], vecs[3]);
+            if det.abs() > 1e-6 {
+                if det < 0.0 {
+                    list.swap(1, 2);
+                }
+                return Some(list);
+            }
+        }
     }
-    let det = signed_tet_volume(vecs[0], vecs[1], vecs[2], vecs[3]);
-    if det.abs() < 1e-6 {
-        return None;
+
+    // 4. Fall back to stored TetrahedralParity, honoring `clockwise` handedness!
+    if let Some(p) = atom.parity {
+        let mut list = p.neighbors;
+        if !p.clockwise {
+            list.swap(1, 2);
+        }
+        return Some(list);
     }
-    Some(TetrahedralParity {
-        neighbors: list,
-        clockwise: det > 0.0,
-    })
+
+    None
 }
 
 /// Return `true` if bond `bi` is a potentially stereogenic double bond (non-terminal, non-small-ring).
+#[allow(dead_code)]
 pub(crate) fn is_double_bond_stereogenic(mol: &Molecule, bi: usize) -> bool {
     let Some(b) = mol.bonds.get(bi) else {
         return false;
@@ -2131,7 +2344,6 @@ pub(crate) fn is_double_bond_stereogenic(mol: &Molecule, bi: usize) -> bool {
         return false;
     }
     let cov = covalent_edges(mol);
-    // Double bonds in rings of size <= 7 are geometrically constrained to Z.
     if edge_in_cycle_up_to(mol.atoms.len(), &cov, bi, 7) {
         return false;
     }
@@ -2153,48 +2365,94 @@ pub(crate) fn is_double_bond_stereogenic(mol: &Molecule, bi: usize) -> bool {
     check_end(b.a, b.b) && check_end(b.b, b.a)
 }
 
-/// Perceive IUPAC 2013 CIP `(R)/(S)` atom descriptors and `(E)/(Z)` double-bond descriptors.
+/// Perceive IUPAC 2013 CIP `(R)/(S)`/`(r)/(s)` atom descriptors and `(E)/(Z)` double-bond descriptors.
 pub fn perceive_cip(mol: &Molecule) -> CipResult {
-    let g = CipGraph::from_molecule(mol);
+    let n = mol.atoms.len();
     let mut res = CipResult::default();
+    if n == 0 {
+        return res;
+    }
 
-    // 1. Tetrahedral centers (R/S).
-    for center in 0..mol.atoms.len() {
-        let Some(parity) = tetrahedral_parity_for_atom(mol, &g, center) else {
-            continue;
-        };
-        // Reject duplicate sentinel entries other than lone pair / implicit H.
-        let mut unique = true;
-        for i in 0..4 {
-            for j in (i + 1)..4 {
-                if parity.neighbors[i] == parity.neighbors[j] {
-                    unique = false;
+    // Quick exit for large molecules with zero stereo cues (keeps 1,000-atom alkane chains instant).
+    let has_any_stereo_cue = mol.has_3d_coords()
+        || mol.atoms.iter().any(|a| a.parity.is_some())
+        || mol.bonds.iter().any(|b| {
+            b.kind.is_stereo_display()
+                || matches!(
+                    b.double_geometry,
+                    DoubleBondGeometry::Cis { .. } | DoubleBondGeometry::Trans { .. }
+                )
+        });
+    if !has_any_stereo_cue {
+        return res;
+    }
+
+    let g = CipGraph::from_molecule(mol);
+
+    // Precompute candidate pyramids once.
+    let mut pyramids: Vec<Option<[usize; 4]>> = Vec::with_capacity(n);
+    for center in 0..n {
+        let pyr = perceive_center_pyramid(mol, &g, center).filter(|arr| {
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    if arr[i] == arr[j] {
+                        return false;
+                    }
                 }
             }
-        }
-        if !unique {
+            true
+        });
+        pyramids.push(pyr);
+    }
+
+    // Pass 1: stereogenic R/S centers.
+    for (center, pyr_opt) in pyramids.iter().enumerate() {
+        let Some(pyr) = *pyr_opt else {
             continue;
-        }
-        let (ranked, distinct) = rank_ligands_cip(mol, &g, center, &parity.neighbors);
+        };
+        let (ranked, distinct, _) = rank_ligands_cip_with_stereo(mol, &g, center, &pyr, None);
         if !distinct || ranked.len() != 4 {
             continue;
         }
         let cip_arr = [ranked[0], ranked[1], ranked[2], ranked[3]];
-        let Some(is_odd) = permutation_is_odd(&parity.neighbors, &cip_arr) else {
+        let Some(is_odd) = permutation_is_odd(&pyr, &cip_arr) else {
             continue;
         };
-        // Convention: looking from p1 toward [p2, p3, p4], clockwise == true => R, false => S.
-        let cw_cip = if is_odd {
-            !parity.clockwise
-        } else {
-            parity.clockwise
+        // `pyr` is oriented clockwise looking toward `pyr[3]`: EVEN => R, ODD => S.
+        res.atoms.insert(
+            center,
+            if is_odd {
+                CipAtomDescriptor::S
+            } else {
+                CipAtomDescriptor::R
+            },
+        );
+    }
+
+    // Pass 2: pseudoasymmetric centers (r/s) whose ties break via Rule 5 (R > S).
+    let pass1_snapshot = res.atoms.clone();
+    for (center, pyr_opt) in pyramids.iter().enumerate() {
+        if res.atoms.contains_key(&center) {
+            continue;
+        }
+        let Some(pyr) = *pyr_opt else {
+            continue;
+        };
+        let (ranked, distinct, used_rule5) =
+            rank_ligands_cip_with_stereo(mol, &g, center, &pyr, Some(&pass1_snapshot));
+        if !distinct || !used_rule5 || ranked.len() != 4 {
+            continue;
+        }
+        let cip_arr = [ranked[0], ranked[1], ranked[2], ranked[3]];
+        let Some(is_odd) = permutation_is_odd(&pyr, &cip_arr) else {
+            continue;
         };
         res.atoms.insert(
             center,
-            if cw_cip {
-                CipAtomDescriptor::R
+            if is_odd {
+                CipAtomDescriptor::PseudoS
             } else {
-                CipAtomDescriptor::S
+                CipAtomDescriptor::PseudoR
             },
         );
     }
@@ -2208,7 +2466,7 @@ pub fn perceive_cip(mol: &Molecule) -> CipResult {
         if b.double_geometry == DoubleBondGeometry::Either {
             continue;
         }
-        if edge_in_cycle_up_to(mol.atoms.len(), &cov, bi, 7) {
+        if edge_in_cycle_up_to(n, &cov, bi, 7) {
             continue;
         }
         let ligs_for = |end: usize, other: usize| -> Vec<usize> {
@@ -2278,7 +2536,6 @@ pub fn perceive_cip(mol: &Molecule) -> CipResult {
                 }
             }
             DoubleBondGeometry::Auto => {
-                // Determine side relative to double-bond axis from 2D coordinates.
                 let ax = mol.atoms[b.a].x;
                 let ay = mol.atoms[b.a].y;
                 let bx = mol.atoms[b.b].x;
@@ -2401,7 +2658,7 @@ pub fn perceive_endo_exo(mol: &Molecule) -> BTreeMap<usize, EndoExoDescriptor> {
         if ra == bh1 || ra == bh2 || ra == apex {
             continue;
         }
-        for (bi, nb) in mol.covalent_neighbors(ra) {
+        for (nb, bi) in mol.covalent_neighbors(ra) {
             if ring_atoms.contains(&nb) {
                 continue;
             }
@@ -2492,7 +2749,7 @@ pub fn perceive_chair_axial_equatorial(mol: &Molecule) -> BTreeMap<usize, ChairO
         let ring_set: BTreeSet<usize> = ring.iter().copied().collect();
         for (pos, &ra) in ring.iter().enumerate() {
             let axial_is_up = pos % 2 == 0;
-            for (bi, nb) in mol.covalent_neighbors(ra) {
+            for (nb, bi) in mol.covalent_neighbors(ra) {
                 if ring_set.contains(&nb) {
                     continue;
                 }

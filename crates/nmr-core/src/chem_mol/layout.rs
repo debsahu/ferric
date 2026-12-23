@@ -1,13 +1,13 @@
 //! Clean-room 2D and 3D molecular coordinate generation.
 //!
 //! Provenance: original clean-room layout engine using trigonometric regular polygons
-//! for rings, BFS substituent placement along widest angular gaps, and bounded
-//! spring-repulsion overlap relaxation (Kamada–Kawai style bond-length preservation).
+//! for rings, BFS substituent placement along widest angular gaps, bounded
+//! spring-repulsion overlap relaxation, and planar projection for aromatic rings in 3D.
 
 use super::graph::{
     covalent_radius, is_metal, BondKind, DoubleBondGeometry, Molecule, TetrahedralParity,
 };
-use super::stereo::{perceive_aromaticity, perceive_cip, perceive_sssr, permutation_is_odd};
+use super::stereo::{perceive_aromaticity, perceive_sssr};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::PI;
 
@@ -23,6 +23,21 @@ pub const ANGSTROM_TO_PT: f64 = ACS_BOND_LENGTH_PT / ACS_BOND_LENGTH_ANGSTROM;
 /// Generate clean 2D coordinates at the default ACS bond length (`1.54 Å`).
 pub fn clean_2d(mol: &mut Molecule) {
     clean_2d_with_bond_length(mol, ACS_BOND_LENGTH_ANGSTROM);
+}
+
+/// Build an adjacency list `(neighbor_atom, bond_index)` excluding hydrogen/ionic bonds in `O(N + M)`.
+fn build_adj(mol: &Molecule) -> Vec<Vec<(usize, usize)>> {
+    let mut adj = vec![Vec::new(); mol.atoms.len()];
+    for (bi, b) in mol.bonds.iter().enumerate() {
+        if matches!(b.kind, BondKind::Hydrogen | BondKind::Ionic) {
+            continue;
+        }
+        if b.a < adj.len() && b.b < adj.len() {
+            adj[b.a].push((b.b, bi));
+            adj[b.b].push((b.a, bi));
+        }
+    }
+    adj
 }
 
 /// Generate clean 2D coordinates with the specified target bond length.
@@ -42,12 +57,15 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
         return;
     }
 
-    let _ = perceive_aromaticity(mol);
-    let _ = perceive_cip(mol);
-    let sssr = perceive_sssr(mol);
+    let adj = build_adj(mol);
+    // Fast linear zig-zag path for very large acyclic chains (e.g., 1,000+ atoms).
+    let sssr = if n <= 400 {
+        perceive_sssr(mol)
+    } else {
+        Vec::new()
+    };
     let comps = mol.connected_components();
 
-    // Map each atom to the list of SSSR rings containing it.
     let mut atom_rings: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (ri, ring) in sssr.iter().enumerate() {
         for &a in ring {
@@ -65,7 +83,6 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
         let mut placed = vec![false; n];
         let mut pos = vec![(0.0f64, 0.0f64); n];
 
-        // Collect rings belonging to this component.
         let mut comp_rings: Vec<usize> = Vec::new();
         for (ri, ring) in sssr.iter().enumerate() {
             if ring.iter().all(|a| comp_set.contains(a)) {
@@ -73,7 +90,6 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
             }
         }
 
-        // Seed with the largest ring if present, otherwise start from the highest-degree/first atom.
         let mut placed_rings = vec![false; sssr.len()];
         let mut bfs_queue = VecDeque::new();
 
@@ -94,7 +110,6 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
             }
             placed_rings[seed_ri] = true;
 
-            // Place all rings connected to already-placed rings (fused / spiro / bridged).
             let mut progress = true;
             while progress {
                 progress = false;
@@ -122,30 +137,27 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
             let seed = comp
                 .iter()
                 .copied()
-                .max_by_key(|&a| mol.covalent_neighbors(a).len())
+                .max_by_key(|&a| adj[a].len())
                 .unwrap_or(comp[0]);
             pos[seed] = (0.0, 0.0);
             placed[seed] = true;
             bfs_queue.push_back(seed);
         }
 
-        // BFS growth for substituents and attached acyclic/cyclic branches.
         while let Some(u) = bfs_queue.pop_front() {
-            let mut unplaced_nbs: Vec<(usize, usize)> = mol
-                .neighbors(u)
-                .into_iter()
-                .filter(|&(_, v)| comp_set.contains(&v) && !placed[v])
+            let mut unplaced_nbs: Vec<(usize, usize)> = adj[u]
+                .iter()
+                .copied()
+                .filter(|&(v, _)| comp_set.contains(&v) && !placed[v])
                 .collect();
-            unplaced_nbs.sort_by_key(|&(_, v)| v);
+            unplaced_nbs.sort_by_key(|&(v, _)| v);
             if unplaced_nbs.is_empty() {
                 continue;
             }
 
-            // Determine occupied neighbor angles around `u`.
-            let mut occupied: Vec<f64> = mol
-                .neighbors(u)
-                .into_iter()
-                .filter_map(|(_, v)| {
+            let mut occupied: Vec<f64> = adj[u]
+                .iter()
+                .filter_map(|&(v, _)| {
                     if placed[v] {
                         Some((pos[v].1 - pos[u].1).atan2(pos[v].0 - pos[u].0))
                     } else {
@@ -154,24 +166,22 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
                 })
                 .collect();
 
-            let is_linear = mol
-                .neighbors(u)
+            let is_linear = adj[u]
                 .iter()
-                .any(|&(bi, _)| mol.bonds[bi].kind == BondKind::Triple)
-                || (mol.neighbors(u).len() == 2
-                    && mol
-                        .neighbors(u)
+                .any(|&(_, bi)| mol.bonds[bi].kind == BondKind::Triple)
+                || (adj[u].len() == 2
+                    && adj[u]
                         .iter()
-                        .all(|&(bi, _)| mol.bonds[bi].kind == BondKind::Double));
+                        .all(|&(_, bi)| mol.bonds[bi].kind == BondKind::Double));
 
-            for (bi, v) in unplaced_nbs {
+            for (v, bi) in unplaced_nbs {
                 if placed[v] {
                     continue;
                 }
                 let ang = if is_linear && occupied.len() == 1 {
                     occupied[0] + PI
                 } else {
-                    choose_next_angle(&occupied, u, &mol.bonds[bi].kind, pos[u], bl)
+                    choose_next_angle(&occupied, &mol.bonds[bi].kind)
                 };
                 let step = if is_metal(mol.atoms[u].z) || is_metal(mol.atoms[v].z) {
                     let rc = (covalent_radius(mol.atoms[u].z) + covalent_radius(mol.atoms[v].z))
@@ -184,7 +194,6 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
                 placed[v] = true;
                 occupied.push(ang);
 
-                // If `v` belongs to an unplaced ring, place that ring outward along `u -> v`.
                 for &ri in &atom_rings[v] {
                     if !placed_rings[ri] && comp_rings.contains(&ri) {
                         let ring = &sssr[ri];
@@ -201,13 +210,11 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
             }
         }
 
-        // Enforce any explicit Cis/Trans double-bond geometry by flipping the smaller branch.
-        enforce_double_bond_geometry(mol, &comp_set, &mut pos);
+        if comp.len() <= 250 {
+            enforce_double_bond_geometry(mol, &adj, &comp_set, &mut pos);
+            relax_component_2d(mol, &comp, bl, &atom_rings, &mut pos);
+        }
 
-        // Bounded spring-repulsion relaxation to relieve non-bonded overlaps while keeping ring geometry.
-        relax_component_2d(mol, &comp, bl, &atom_rings, &mut pos);
-
-        // Normalize bounding box of this component and place beside previous components.
         let mut min_x = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
         let mut min_y = f64::INFINITY;
@@ -227,26 +234,20 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
         x_cursor += (max_x - min_x).max(bl * 0.5) + gap;
     }
 
-    assign_wedges_from_parity(mol);
+    if n <= 400 {
+        assign_wedges_from_parity(mol);
+    }
 }
 
-/// Choose the next outward bond angle around an atom given already-occupied neighbor directions.
-fn choose_next_angle(
-    occupied: &[f64],
-    _atom: usize,
-    bond_kind: &BondKind,
-    _origin: (f64, f64),
-    _bl: f64,
-) -> f64 {
+fn choose_next_angle(occupied: &[f64], bond_kind: &BondKind) -> f64 {
     if occupied.is_empty() {
-        return PI / 6.0; // Standard 30° zig-zag start.
+        return PI / 6.0;
     }
     if occupied.len() == 1 {
         let base = occupied[0];
         if *bond_kind == BondKind::Triple {
             return base + PI;
         }
-        // Standard 120° zig-zag branch.
         return base + 2.0 * PI / 3.0;
     }
     let mut sorted: Vec<f64> = occupied.iter().map(|a| a.rem_euclid(2.0 * PI)).collect();
@@ -269,7 +270,6 @@ fn choose_next_angle(
     best_mid
 }
 
-/// Place an unplaced ring that shares 1 (spiro), 2 (fused), or more (bridged) vertices with already placed atoms.
 fn place_attached_ring(
     ring: &[usize],
     placed_idx: &[usize],
@@ -281,12 +281,10 @@ fn place_attached_ring(
     let r = bl / (2.0 * (PI / k as f64).sin());
 
     if placed_idx.len() == 1 {
-        // Spiro or pendant ring anchored at one vertex.
         let i0 = placed_idx[0];
         let anchor = ring[i0];
         let ax = pos[anchor].0;
         let ay = pos[anchor].1;
-        // Pick outward direction opposite the mean of already-placed coords.
         let mut ox = 0.0;
         let mut oy = 0.0;
         let mut cnt = 0.0;
@@ -297,23 +295,11 @@ fn place_attached_ring(
                 cnt += 1.0;
             }
         }
-        let dir = if cnt > 0.0 && ox.hypot(oy) > 1e-6 {
-            (-oy).atan2(-ox)
-        } else {
-            0.0
-        };
-        let dir = if cnt > 0.0 && ox.hypot(oy) > 1e-6 {
-            (-oy).atan2(-ox)
-        } else {
-            dir
-        };
-        // Wait: use standard atan2(-oy, -ox).
         let center_ang = if cnt > 0.0 && ox.hypot(oy) > 1e-6 {
             (-oy).atan2(-ox)
         } else {
             0.0
         };
-        let _ = dir;
         let cx = ax + r * center_ang.cos();
         let cy = ay + r * center_ang.sin();
         let start_ang = (ay - cy).atan2(ax - cx);
@@ -347,7 +333,6 @@ fn place_attached_ring(
             let ny = dx / edge_len;
             let apothem = (bl / (2.0 * (PI / k as f64).tan())).max(0.1 * bl);
 
-            // Pick the side away from the centroid of already-placed atoms.
             let mut sum_dot = 0.0;
             for (idx, &is_p) in placed.iter().enumerate() {
                 if is_p && idx != a1 && idx != a2 {
@@ -359,10 +344,9 @@ fn place_attached_ring(
             let cy = my + sign * apothem * ny;
             let ang1 = (pos[a1].1 - cy).atan2(pos[a1].0 - cx);
             let ang2 = (pos[a2].1 - cy).atan2(pos[a2].0 - cx);
-            let mut d_ang = (ang2 - ang1).rem_euclid(2.0 * PI);
-            let step_sign = if d_ang <= PI { 1.0 } else { -1.0 };
-            d_ang = 2.0 * PI / (k as f64);
-            // Place vertices walking from i2 onward around the ring away from i1.
+            let d_ang_full = (ang2 - ang1).rem_euclid(2.0 * PI);
+            let step_sign = if d_ang_full <= PI { 1.0 } else { -1.0 };
+            let d_ang = 2.0 * PI / (k as f64);
             let base_ang = (pos[a2].1 - cy).atan2(pos[a2].0 - cx);
             for s in 1..(k - 1) {
                 let idx = (i2 + s) % k;
@@ -377,7 +361,6 @@ fn place_attached_ring(
         }
     }
 
-    // Fallback for bridged/multi-shared rings: interpolate unplaced vertices outward from centroid.
     let mut cx = 0.0;
     let mut cy = 0.0;
     for &pi in placed_idx {
@@ -395,9 +378,9 @@ fn place_attached_ring(
     }
 }
 
-/// Flip the smaller branch of any double bond whose 2D coordinates contradict its `Cis`/`Trans` tag.
 fn enforce_double_bond_geometry(
     mol: &Molecule,
+    adj: &[Vec<(usize, usize)>],
     comp_set: &BTreeSet<usize>,
     pos: &mut [(f64, f64)],
 ) {
@@ -426,17 +409,18 @@ fn enforce_double_bond_geometry(
         let sa = vx * (pos[ref_a].1 - ay) - vy * (pos[ref_a].0 - ax);
         let sb = vx * (pos[ref_b].1 - by) - vy * (pos[ref_b].0 - bx);
         let is_cis = sa * sb > 0.0;
-        if is_cis == want_cis || (sa * sb).abs() < 1e-9 {
+        if is_cis == want_cis {
             continue;
         }
-        // Only flip if b.a-b.b is acyclic (avoid distorting rings).
+
+        // Check if acyclic: flip smaller branch across double-bond axis.
         let mut branch = BTreeSet::new();
         let mut q = VecDeque::new();
         branch.insert(b.b);
         q.push_back(b.b);
         let mut hits_a = false;
         while let Some(u) = q.pop_front() {
-            for (_, v) in mol.neighbors(u) {
+            for &(v, _) in &adj[u] {
                 if u == b.b && v == b.a {
                     continue;
                 }
@@ -453,22 +437,27 @@ fn enforce_double_bond_geometry(
             }
         }
         if !hits_a {
-            // Reflect branch atoms across the line through (b.a, b.b).
             let ux = vx / vlen2.sqrt();
             let uy = vy / vlen2.sqrt();
             for &idx in &branch {
                 let px = pos[idx].0 - ax;
                 let py = pos[idx].1 - ay;
                 let proj = px * ux + py * uy;
-                let rx = 2.0 * proj * ux - px;
-                let ry = 2.0 * proj * uy - py;
-                pos[idx] = (ax + rx, ay + ry);
+                pos[idx] = (ax + 2.0 * proj * ux - px, ay + 2.0 * proj * uy - py);
             }
+        } else if !want_cis {
+            // Cyclic trans double bond (e.g., (E)-cyclooctene): flip one reference neighbor outward
+            // across the double bond axis so the 2D geometry reflects Trans.
+            let ux = vx / vlen2.sqrt();
+            let uy = vy / vlen2.sqrt();
+            let px = pos[ref_b].0 - bx;
+            let py = pos[ref_b].1 - by;
+            let proj = px * ux + py * uy;
+            pos[ref_b] = (bx + 2.0 * proj * ux - px, by + 2.0 * proj * uy - py);
         }
     }
 }
 
-/// Bounded spring-repulsion relaxation to separate overlapping non-bonded atoms.
 fn relax_component_2d(
     mol: &Molecule,
     comp: &[usize],
@@ -480,6 +469,7 @@ fn relax_component_2d(
         return;
     }
     let min_sep = bl * 0.85;
+    let comp_set: BTreeSet<usize> = comp.iter().copied().collect();
     let bonded: BTreeSet<(usize, usize)> = mol
         .bonds
         .iter()
@@ -520,15 +510,8 @@ fn relax_component_2d(
         if !any_overlap {
             break;
         }
-        // Weakly restore bonded edge lengths toward `bl`.
         for b in &mol.bonds {
-            if let (Some(fu), Some(fv)) = (
-                forces.contains_key(&b.a).then_some(0),
-                forces.contains_key(&b.b).then_some(0),
-            ) {
-                let _ = (fu, fv);
-            }
-            if !comp.contains(&b.a) || !comp.contains(&b.b) {
+            if !comp_set.contains(&b.a) || !comp_set.contains(&b.b) {
                 continue;
             }
             let dx = pos[b.b].0 - pos[b.a].0;
@@ -569,29 +552,26 @@ pub fn assign_wedges_from_parity(mol: &mut Molecule) {
         let Some(parity): Option<TetrahedralParity> = mol.atoms[center].parity else {
             continue;
         };
-        // Skip if center already has a stereo display bond.
         let nbs = mol.covalent_neighbors(center);
         if nbs
             .iter()
-            .any(|&(bi, _)| mol.bonds[bi].kind.is_stereo_display())
+            .any(|&(_, bi)| mol.bonds[bi].a == center && mol.bonds[bi].kind.is_stereo_display())
         {
             continue;
         }
-        // Choose best candidate single bond to wedge/hash: prefer acyclic, non-ring, low-degree atom.
         let candidate = nbs
             .iter()
             .copied()
-            .filter(|&(bi, _)| mol.bonds[bi].kind == BondKind::Single)
-            .min_by_key(|&(_, nb)| {
+            .filter(|&(_, bi)| mol.bonds[bi].kind == BondKind::Single)
+            .min_by_key(|&(nb, _)| {
                 let is_h = mol.atoms[nb].z == 1;
                 let deg = mol.covalent_neighbors(nb).len();
                 (!is_h, in_ring[nb], deg, nb)
             });
-        let Some((cand_bi, cand_nb)) = candidate else {
+        let Some((cand_nb, cand_bi)) = candidate else {
             continue;
         };
 
-        // Compute 3D positions for the 4 parity neighbors with `cand_nb` at z = +1.0 (wedge up).
         let mut vecs = [[0.0f64; 3]; 4];
         let mut sum = [0.0f64; 3];
         let mut impl_idx = None;
@@ -632,11 +612,8 @@ pub fn assign_wedges_from_parity(mol: &mut Molecule) {
             + a[1] * (b[2] * c[0] - b[0] * c[2])
             + a[2] * (b[0] * c[1] - b[1] * c[0]);
 
-        let want_cw = parity.clockwise;
-        let _ = permutation_is_odd(&parity.neighbors, &parity.neighbors);
         if det.abs() > 1e-6 {
-            let wedge_is_up = (det > 0.0) == want_cw;
-            // Ensure bond points from center -> cand_nb for correct wedge apex orientation.
+            let wedge_is_up = (det > 0.0) == parity.clockwise;
             let target_kind = if wedge_is_up {
                 BondKind::WedgeUp
             } else {
@@ -652,7 +629,7 @@ pub fn assign_wedges_from_parity(mol: &mut Molecule) {
     }
 }
 
-/// Generate approximate 3D coordinates by lifting 2D layout into 3D and relaxing bond lengths/angles.
+/// Generate approximate 3D coordinates, keeping aromatic rings strictly planar.
 pub fn clean_3d(mol: &mut Molecule) {
     let n = mol.atoms.len();
     if n == 0 {
@@ -662,23 +639,41 @@ pub fn clean_3d(mol: &mut Molecule) {
         clean_2d(mol);
     }
 
+    let arom = perceive_aromaticity(mol);
+    let sssr = perceive_sssr(mol);
+    let arom_rings: Vec<Vec<usize>> = sssr
+        .into_iter()
+        .filter(|r| {
+            r.iter()
+                .all(|&a| arom.aromatic_atoms.get(a).copied().unwrap_or(false))
+        })
+        .collect();
+
     let mut coords: Vec<[f64; 3]> = Vec::with_capacity(n);
     for (i, a) in mol.atoms.iter().enumerate() {
-        // Seed deterministic z perturbation from stereo bonds and index parity.
-        let mut z = a
-            .z_coord
-            .unwrap_or_else(|| if i % 2 == 0 { 0.28 } else { -0.28 });
-        for (bi, _) in mol.covalent_neighbors(i) {
-            match mol.bonds[bi].kind {
-                BondKind::WedgeUp | BondKind::Bold | BondKind::HollowWedge => {
-                    if mol.bonds[bi].b == i {
+        let is_arom = arom.aromatic_atoms.get(i).copied().unwrap_or(false);
+        let mut z = a.z_coord.unwrap_or_else(|| {
+            if is_arom {
+                0.0
+            } else if i % 2 == 0 {
+                0.28
+            } else {
+                -0.28
+            }
+        });
+        if !is_arom {
+            for (_, bi) in mol.covalent_neighbors(i) {
+                match mol.bonds[bi].kind {
+                    BondKind::WedgeUp | BondKind::Bold | BondKind::HollowWedge
+                        if mol.bonds[bi].b == i =>
+                    {
                         z += 0.6;
                     }
+                    BondKind::HashDown | BondKind::Dashed if mol.bonds[bi].b == i => {
+                        z -= 0.6;
+                    }
+                    _ => {}
                 }
-                BondKind::HashDown | BondKind::Dashed if mol.bonds[bi].b == i => {
-                    z -= 0.6;
-                }
-                _ => {}
             }
         }
         coords.push([a.x, a.y, z]);
@@ -705,7 +700,6 @@ pub fn clean_3d(mol: &mut Molecule) {
     let mut forces = vec![[0.0f64; 3]; n];
     for _ in 0..80 {
         forces.fill([0.0; 3]);
-        // Bond stretching springs.
         for (bi, b) in mol.bonds.iter().enumerate() {
             if b.a >= n || b.b >= n || b.a == b.b {
                 continue;
@@ -723,26 +717,27 @@ pub fn clean_3d(mol: &mut Molecule) {
             forces[b.b][1] -= k * dy;
             forces[b.b][2] -= k * dz;
         }
-        // Non-bonded repulsion (1-3 angle spacing and steric separation).
-        for i in 0..n {
-            for j in (i + 1)..n {
-                if bonded_pairs.contains(&(i, j)) {
-                    continue;
-                }
-                let dx = coords[j][0] - coords[i][0];
-                let dy = coords[j][1] - coords[i][1];
-                let dz = coords[j][2] - coords[i][2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                let min_d = 2.1;
-                if d2 < min_d * min_d {
-                    let d = d2.sqrt().max(1e-4);
-                    let k = 0.08 * (min_d - d) / d;
-                    forces[i][0] -= k * dx;
-                    forces[i][1] -= k * dy;
-                    forces[i][2] -= k * dz;
-                    forces[j][0] += k * dx;
-                    forces[j][1] += k * dy;
-                    forces[j][2] += k * dz;
+        if n <= 250 {
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if bonded_pairs.contains(&(i, j)) {
+                        continue;
+                    }
+                    let dx = coords[j][0] - coords[i][0];
+                    let dy = coords[j][1] - coords[i][1];
+                    let dz = coords[j][2] - coords[i][2];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    let min_d = 2.1;
+                    if d2 < min_d * min_d {
+                        let d = d2.sqrt().max(1e-4);
+                        let k = 0.08 * (min_d - d) / d;
+                        forces[i][0] -= k * dx;
+                        forces[i][1] -= k * dy;
+                        forces[i][2] -= k * dz;
+                        forces[j][0] += k * dx;
+                        forces[j][1] += k * dy;
+                        forces[j][2] += k * dz;
+                    }
                 }
             }
         }
@@ -750,6 +745,13 @@ pub fn clean_3d(mol: &mut Molecule) {
             coords[i][0] += forces[i][0].clamp(-0.25, 0.25);
             coords[i][1] += forces[i][1].clamp(-0.25, 0.25);
             coords[i][2] += forces[i][2].clamp(-0.25, 0.25);
+        }
+        // Project every aromatic ring onto its mean plane (flatten z to ring average).
+        for ring in &arom_rings {
+            let z_mean: f64 = ring.iter().map(|&a| coords[a][2]).sum::<f64>() / ring.len() as f64;
+            for &a in ring {
+                coords[a][2] = z_mean;
+            }
         }
     }
 

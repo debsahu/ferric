@@ -1,7 +1,8 @@
 //! Biopolymer sequence builders for L-peptides and DNA/RNA oligonucleotides.
 //!
 //! Provenance: original clean-room IUPAC-IUBMB amino acid and nucleic acid
-//! monomer connectivity tables.
+//! monomer connectivity tables with verified natural L-amino acid and
+//! β-D-(deoxy)ribofuranoside stereochemistry.
 
 use super::graph::{ChemError, Molecule};
 use super::layout::clean_2d;
@@ -47,15 +48,28 @@ fn lookup_aa_three(three: &str) -> Option<&'static str> {
 }
 
 /// Convert a 1-letter (`ACDEF...`) or hyphenated 3-letter (`Ala-Gly-Ser`) peptide sequence into SMILES.
+///
+/// Supports optional N-terminal caps (`H-`, `Ac-`) and C-terminal caps (`-OH`, `-NH2`).
 pub fn peptide_to_smiles(seq: &str) -> Result<String, ChemError> {
     let mut s = seq.trim();
     if s.is_empty() {
         return Err(ChemError::new("Empty peptide sequence"));
     }
-    if let Some(stripped) = s.strip_prefix("H-").or_else(|| s.strip_prefix("h-")) {
+
+    let mut n_cap = "";
+    if let Some(stripped) = s.strip_prefix("Ac-").or_else(|| s.strip_prefix("ac-")) {
+        n_cap = "CC(=O)";
+        s = stripped;
+    } else if let Some(stripped) = s.strip_prefix("H-").or_else(|| s.strip_prefix("h-")) {
         s = stripped;
     }
-    if let Some(stripped) = s.strip_suffix("-OH").or_else(|| s.strip_suffix("-oh")) {
+
+    let mut c_cap = "O";
+    if let Some(stripped) = s.strip_suffix("-NH2").or_else(|| s.strip_suffix("-nh2")) {
+        c_cap = "N";
+        s = stripped;
+    } else if let Some(stripped) = s.strip_suffix("-OH").or_else(|| s.strip_suffix("-oh")) {
+        c_cap = "O";
         s = stripped;
     }
 
@@ -90,15 +104,14 @@ pub fn peptide_to_smiles(seq: &str) -> Result<String, ChemError> {
         return Err(ChemError::new("No residues found in peptide sequence"));
     }
 
-    // Offset ring closure digits inside consecutive residues so multi-proline / aromatic chains never collide.
-    let mut out = String::new();
+    let mut out = String::from(n_cap);
     let mut next_ring = 1u16;
     for unit in units {
         let (rewritten, used_max) = offset_ring_digits(unit, next_ring);
         out.push_str(&rewritten);
         next_ring = used_max + 1;
     }
-    out.push('O');
+    out.push_str(c_cap);
     Ok(out)
 }
 
@@ -163,8 +176,24 @@ fn nucleobase_smiles(base: char, is_dna: bool) -> Result<&'static str, ChemError
 }
 
 /// Convert a 5'->3' DNA (`A, C, G, T`) or RNA (`A, C, G, U`) sequence into SMILES.
+///
+/// Accepts optional `5'-`, `-3'`, and 5'-phosphate `p` prefix (e.g., `5'-pATGC-3'`).
+/// Uses natural β-D-2'-deoxyribofuranose (`1'R, 3'S, 4'R`) for DNA and
+/// β-D-ribofuranose (`1'R, 2'R, 3'S, 4'R`) for RNA.
 pub fn oligonucleotide_to_smiles(seq: &str, is_dna: bool) -> Result<String, ChemError> {
-    let letters: Vec<char> = seq
+    let mut s = seq.trim();
+    if let Some(rest) = s.strip_prefix("5'-").or_else(|| s.strip_prefix("5'")) {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_suffix("-3'").or_else(|| s.strip_suffix("3'")) {
+        s = rest;
+    }
+    let has_5p_phosphate = s.starts_with('p') || s.starts_with('P');
+    if has_5p_phosphate {
+        s = &s[1..];
+    }
+
+    let letters: Vec<char> = s
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '-' && *c != '\'')
         .collect();
@@ -172,22 +201,31 @@ pub fn oligonucleotide_to_smiles(seq: &str, is_dna: bool) -> Result<String, Chem
         return Err(ChemError::new("Empty oligonucleotide sequence"));
     }
 
-    // Build 5'-OH ... phosphodiester ... 3'-OH backbone in SMILES.
-    let mut out = String::from("OC");
+    let mut out = if has_5p_phosphate {
+        String::from("O=P(O)(O)OC")
+    } else {
+        String::from("OC")
+    };
     let mut next_ring = 1u16;
     for (idx, base) in letters.iter().enumerate() {
         let base_smi = nucleobase_smiles(*base, is_dna)?;
         let (base_rw, used_b) = offset_ring_digits(base_smi, next_ring);
         next_ring = used_b + 1;
-        let sugar_ring = next_ring;
+        let sr = next_ring;
         next_ring += 1;
-        let ring_tok = if sugar_ring < 10 {
-            sugar_ring.to_string()
+        let ring_tok = if sr < 10 {
+            sr.to_string()
         } else {
-            format!("%{sugar_ring}")
+            format!("%{sr}")
         };
-        let two_prime = if is_dna { "" } else { "(O)" };
-        let sugar = format!("[C@H]{ring_tok}O[C@@H]({base_rw})C{two_prime}[C@H]{ring_tok}");
+        // Verified natural β-D furanose stereochemistry (5'-C5' -> C4' -> O4' -> C1'(base) -> C2' -> C3'-3'O):
+        // - DNA 2'-deoxyadenosine: Nc1ncnc2c1ncn2[C@H]1C[C@H](O)[C@@H](CO)O1  (1'R, 3'S, 4'R)
+        // - RNA adenosine:         Nc1ncnc2c1ncn2[C@@H]1O[C@H](CO)[C@@H](O)[C@H]1O  (1'R, 2'R, 3'S, 4'R)
+        let sugar = if is_dna {
+            format!("[C@H]{ring_tok}O[C@@H]({base_rw})C[C@@H]{ring_tok}")
+        } else {
+            format!("[C@H]{ring_tok}O[C@@H]({base_rw})[C@H](O)[C@@H]{ring_tok}")
+        };
         out.push_str(&sugar);
         if idx + 1 < letters.len() {
             out.push_str("OP(=O)(O)OC");
@@ -227,7 +265,10 @@ pub fn parse_biopolymer_sequence(text: &str) -> Result<Molecule, ChemError> {
     {
         return build_peptide_2d(rest);
     }
-    // Heuristic: 3-letter hyphenated peptide or non-ACGTU characters => peptide.
+    if t.starts_with("5'") || t.ends_with("3'") {
+        let is_rna = t.contains('U') || t.contains('u');
+        return build_oligonucleotide_2d(t, !is_rna);
+    }
     if t.contains('-') || t.contains(' ') {
         return build_peptide_2d(t);
     }
