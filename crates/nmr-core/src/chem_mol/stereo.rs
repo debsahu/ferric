@@ -41,6 +41,9 @@ pub struct AromaticityResult {
     pub aromatic_bonds: Vec<bool>,
 }
 
+/// `pi_contrib_in_block(atom, block_bonds)` receives the global atom index and the set of
+/// **original bond indices** (`orig_bond_idx` from `cov_edges`) belonging to the 2-edge-connected
+/// non-bridge block — NOT atom indices.
 pub(crate) fn perceive_huckel_graph_aromaticity<F>(
     n_atoms: usize,
     cov_edges: &[(usize, usize, usize)],
@@ -53,6 +56,8 @@ where
     todo!("Spec 26 clean-room implementation")
 }
 
+/// Returns one boolean per bond (indexed by `orig_bond_idx`) indicating whether that bond lies on
+/// a cycle alternating strictly between single and double bonds (including odd rings).
 pub fn find_kekule_variable_bonds(
     n: usize,
     cov_edges: &[(usize, usize, usize)],
