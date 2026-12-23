@@ -5462,9 +5462,12 @@ impl Stack1dState {
             self.refresh_active_trace_peaks_and_multiplets();
             self.save_active_trace_curation_state();
         }
-        // G2: Rebuild 1H fit/residual curves and residual windows when returning to a 1H trace
+        // G2: Rebuild 1H fit/residual curves and residual windows when returning to the owning 1H trace
         // whose derived overlays were cleared or deferred (e.g. saved & reopened while on 13C).
+        let owner_matches_active = self.fitted_signals_trace_id.is_none()
+            || self.fitted_signals_trace_id.as_deref() == self.active_trace_id();
         if !self.active_trace_is_non_1h()
+            && owner_matches_active
             && !self.fitted_signals.is_empty()
             && (self.fitted_trace_ppm.is_empty()
                 || self.fitted_trace_is_13c

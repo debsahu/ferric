@@ -9189,13 +9189,9 @@ impl NmrWorkbenchApp {
                                 blk.title.clone()
                             };
                             let xs = blk.x_axis();
-                            self.stack1d_panel.add_trace(Trace1d::new(
-                                format!("jcamp_{idx}"),
-                                lbl,
-                                idx as f64,
-                                xs,
-                                blk.y,
-                            ));
+                            let trace_id = self.stack1d_panel.allocate_unique_user_trace_id();
+                            self.stack1d_panel
+                                .add_trace(Trace1d::new(trace_id, lbl, idx as f64, xs, blk.y));
                             added += 1;
                         }
                     }
@@ -34979,5 +34975,62 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             );
             assert_eq!(app.desired_header_strip_label(), "GB1 Backbone (56 aa)");
         }
+    }
+
+    #[test]
+    fn r10_jcamp_paste_remove_and_repaste_allocates_unique_ids() {
+        use super::octet_canvas::OctetBackendAdapter;
+        use super::CoreOctetBackendAdapter;
+        use nmr_core::octet_analyt::jcamp_spec1d::{
+            synthesize_1d_nmr, write_jcamp_nmr, JcampCompression, Synthesize1dOptions,
+        };
+        use nmr_core::octet_analyt::nmr_predict::{predict_nmr, NmrNucleus};
+        use nmr_core::octet_analyt::AnalytMol;
+        use nmr_core::octet_mol::Molecule;
+
+        let make_jcamp = |smiles: &str| -> String {
+            let sc = CoreOctetBackendAdapter
+                .name_or_smiles_to_scene(smiles)
+                .expect("backend ok")
+                .expect("valid smiles");
+            let mol = Molecule::from(&sc);
+            let amol = AnalytMol::from(&mol);
+            let pred = predict_nmr(&amol, NmrNucleus::H1, None, None);
+            let spec = synthesize_1d_nmr(&pred, &Synthesize1dOptions::default());
+            write_jcamp_nmr(&spec, JcampCompression::Affn)
+        };
+
+        let mut app = super::NmrWorkbenchApp::default();
+        app.stack1d_panel.traces.clear();
+        app.stack1d_panel.ref_trace_idx = 0;
+
+        app.load_text_in_memory(&make_jcamp("CCO"), "pasted text");
+        assert_eq!(app.stack1d_panel.traces.len(), 1);
+        let a_id = app.stack1d_panel.traces[0].id.clone();
+
+        app.load_text_in_memory(&make_jcamp("CC(=O)O"), "pasted text");
+        assert_eq!(app.stack1d_panel.traces.len(), 2);
+        let b_id = app.stack1d_panel.traces[1].id.clone();
+        assert_ne!(a_id, b_id);
+
+        // Close page 0 (A), mirroring Remove1dPage(0).
+        let removed = app.stack1d_panel.traces.remove(0);
+        assert_eq!(removed.id, a_id);
+        let next_idx = app
+            .stack1d_panel
+            .ref_trace_idx
+            .min(app.stack1d_panel.traces.len() - 1);
+        app.stack1d_panel
+            .restore_or_init_trace_page_without_saving(next_idx);
+
+        // Paste C: must NOT collide with surviving B or reuse removed A.
+        app.load_text_in_memory(&make_jcamp("c1ccccc1"), "pasted text");
+        assert_eq!(app.stack1d_panel.traces.len(), 2);
+        let c_id = app.stack1d_panel.traces[1].id.clone();
+        assert_ne!(
+            c_id, b_id,
+            "pasted JCAMP C must not collide with surviving B"
+        );
+        assert_ne!(c_id, a_id, "pasted JCAMP C must not reuse removed A id");
     }
 }

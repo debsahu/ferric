@@ -5037,3 +5037,47 @@ fn r10_fitted_curves_match_active_trace_gates_stale_overlay() {
     );
     assert!(stack.fitted_curves_match_active_trace());
 }
+
+#[test]
+fn r10_activate_non_owner_1h_does_not_rebuild_owner_curves_against_wrong_trace() {
+    let mut octet = OctetDrawPanel::new();
+    octet.recompute_live_analytics();
+    let mut stack = Stack1dState::default();
+
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "spec_a",
+        &[(8.20, 1.0), (6.50, 0.8), (2.15, 1.2)],
+    )]);
+    let a_idx = stack.ref_trace_idx;
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "spec_b",
+        &[(7.20, 1.0), (3.70, 0.9), (1.85, 0.7), (0.90, 1.3)],
+    )]);
+    let b_id = stack.active_trace_id().expect("B id").to_string();
+    let b_idx = stack.ref_trace_idx;
+
+    stack.sync_from_octet_workbench(&octet, &[]);
+    let refined = stack.refine_all_signals_with_qm();
+    assert!(refined > 0);
+    assert_eq!(
+        stack.fitted_signals_trace_id.as_deref(),
+        Some(b_id.as_str())
+    );
+
+    // Simulate reopened-on-13C state where curves are marked 13C/stale while B owns fitted_signals.
+    stack.fitted_trace_is_13c = true;
+    stack.fitted_trace_ppm.clear();
+    let b_sig_before = stack.fitted_signals.clone();
+
+    // Visiting non-owner 1H trace A must NOT rebuild B's fitted curves against A's spectrum.
+    stack.activate_trace_page(a_idx);
+    assert!(stack.fitted_trace_ppm.is_empty());
+    assert!(!stack.fitted_curves_match_active_trace());
+
+    // Visiting owner B rebuilds cleanly against B.
+    stack.activate_trace_page(b_idx);
+    assert!(!stack.fitted_trace_ppm.is_empty());
+    assert!(!stack.fitted_trace_is_13c);
+    assert!(stack.fitted_curves_match_active_trace());
+    assert_eq!(stack.fitted_signals.len(), b_sig_before.len());
+}
