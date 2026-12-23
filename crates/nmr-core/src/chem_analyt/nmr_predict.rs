@@ -2485,6 +2485,34 @@ fn predict_ridge_additivity(
             }
             _ => {}
         }
+    } else if head == AdditivityHead::H1Sp3CH {
+        // Unsubstituted 5-ring cyclic ether (THF) beta-CH2 1H (~1.85 ppm, Pretsch Table H-3).
+        let a = &env.atoms[idx];
+        let nbs = &env.edges[idx];
+        if feats[6] > 0.5
+            && feats[15] > 0.5
+            && feats[16] == 0.0
+            && feats[17] == 0.0
+            && feats[18] == 0.0
+            && feats[19] == 0.0
+            && feats[20] == 0.0
+            && a.h_count == 2
+            && nbs.len() == 2
+            && nbs
+                .iter()
+                .all(|e| env.atoms[e.to].element == "C" && !env.aromatic[e.to])
+            && nbs
+                .iter()
+                .filter(|e| {
+                    env.edges[e.to]
+                        .iter()
+                        .any(|e2| e2.to != idx && env.atoms[e2.to].element == "O")
+                })
+                .count()
+                == 1
+        {
+            raw += 0.10;
+        }
     }
     let clamped = match nucleus {
         NmrNucleus::C13 => raw.clamp(-10.0, 240.0),

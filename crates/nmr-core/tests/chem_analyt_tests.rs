@@ -4058,4 +4058,23 @@ fn r7b_item2_14_pretsch_textbook_check() {
         "14 Pretsch checks failed:\n{}",
         fails.join("\n")
     );
+    // R7d: THF 1H check ([3.76, 1.85], tol 0.15).
+    let thf = AnalytMol::from_smiles("C1CCOC1").unwrap();
+    let mut thf_h: Vec<f64> = predict_nmr_with_options_and_scaffolds(
+        &thf,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &add_opts,
+        None,
+    )
+    .signals
+    .into_iter()
+    .map(|s| s.shift_ppm)
+    .collect();
+    thf_h.sort_by(|a, b| b.total_cmp(a));
+    assert_eq!(thf_h.len(), 2, "THF 1H len: {thf_h:?}");
+    assert!(
+        (thf_h[0] - 3.76).abs() <= 0.15 && (thf_h[1] - 1.85).abs() <= 0.15,
+        "THF 1H out of [3.76, 1.85] ± 0.15: {thf_h:?}"
+    );
 }
