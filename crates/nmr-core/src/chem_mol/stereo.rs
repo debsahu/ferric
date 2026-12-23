@@ -1308,7 +1308,10 @@ pub fn perceive_aromaticity(mol: &Molecule) -> AromaticityResult {
                 }
             }
             let block_unkekulized = block_has_arom && !block_has_double;
-            let has_unkek_arom = block_unkekulized && endo_block_arom > 0;
+            // Handle both fully unkekulized aromatic blocks and mixed Kekule/aromatic macrocycles
+            // (e.g., canonical porphine with aromatic 18-pi core and two localized outer C=C bonds).
+            let has_unkek_arom = (block_unkekulized && endo_block_arom > 0)
+                || (endo_block_arom >= 2 && endo_block_double == 0);
 
             match (atom.z, atom.formal_charge) {
                 (6, 0) => {
@@ -1853,10 +1856,18 @@ fn expand_ligand(
         path.push(cur);
 
         for &(nb, ord) in &g.near[cur] {
+            // Do not emit duplicate atoms for hypervalent P=O / S=O / As=O / Se=O / Te=O bonds:
+            // treat them as single bonds in CIP ranking (e.g., C[P@](=O)(OC)c1ccccc1 == S).
+            let is_xo_single = ord == 2
+                && matches!(
+                    (mol.atoms[cur].z, mol.atoms[nb].z),
+                    (15 | 16 | 33 | 34 | 52, 8) | (8, 15 | 16 | 33 | 34 | 52)
+                );
+            let eff_ord = if is_xo_single { 1 } else { ord };
             if nb == prev {
                 // Per IUPAC 2013 P-92.1.1, multiple bonds back to the parent still contribute
-                // (ord - 1) duplicate atoms of `prev` (e.g., C=C, C=O, C#N).
-                for _ in 1..ord {
+                // (eff_ord - 1) duplicate atoms of `prev` (e.g., C=C, C=O, C#N).
+                for _ in 1..eff_ord {
                     node.children.push(CipNode {
                         atom: nb,
                         z: g.z[nb],
@@ -1879,8 +1890,8 @@ fn expand_ligand(
                     is_dup: true,
                     children: Vec::new(),
                 });
-                if ord > 1 {
-                    for _ in 1..ord {
+                if eff_ord > 1 {
+                    for _ in 1..eff_ord {
                         node.children.push(CipNode {
                             atom: nb,
                             z: g.z[nb],
@@ -1893,7 +1904,7 @@ fn expand_ligand(
             } else {
                 node.children
                     .push(build(mol, g, nb, cur, depth + 1, max_depth, path));
-                if ord == 2 {
+                if eff_ord == 2 {
                     node.children.push(CipNode {
                         atom: nb,
                         z: g.z[nb],
@@ -1901,7 +1912,7 @@ fn expand_ligand(
                         is_dup: true,
                         children: Vec::new(),
                     });
-                } else if ord == 3 {
+                } else if eff_ord == 3 {
                     for _ in 0..2 {
                         node.children.push(CipNode {
                             atom: nb,
@@ -3050,7 +3061,11 @@ impl ChairOrientation {
     }
 }
 
-/// Compute approximate `(axial_unit, equatorial_unit)` 2D sprout vectors for a vertex on a 6-ring.
+/// Compute `(axial_unit, equatorial_unit)` 2D sprout vectors for a vertex on a 2D chair 6-ring.
+///
+/// Axial is straight up/down, alternating around the ring according to whether the vertex sits
+/// above or below the midpoint of its two ring neighbors. Equatorial is unit length, parallel to
+/// the ring bonds one bond away, pointing outward, tilting slightly opposite to that atom's axial.
 pub fn chair_sprout_vectors(
     mol: &Molecule,
     ring: &[usize],
@@ -3062,24 +3077,69 @@ pub fn chair_sprout_vectors(
     let pos = ring.iter().position(|&a| a == ring_atom)?;
     let prev = ring[(pos + 5) % 6];
     let next = ring[(pos + 1) % 6];
+    let prev2 = ring[(pos + 4) % 6];
+    let next2 = ring[(pos + 2) % 6];
+
     let cx = ring.iter().map(|&a| mol.atoms[a].x).sum::<f64>() / 6.0;
     let cy = ring.iter().map(|&a| mol.atoms[a].y).sum::<f64>() / 6.0;
-
     let rx = mol.atoms[ring_atom].x;
     let ry = mol.atoms[ring_atom].y;
-    let v1x = mol.atoms[prev].x - rx;
-    let v1y = mol.atoms[prev].y - ry;
-    let v2x = mol.atoms[next].x - rx;
-    let v2y = mol.atoms[next].y - ry;
-    let mut ex = -(v1x + v2x);
-    let mut ey = -(v1y + v2y);
+
+    let neighbor_mid_y = 0.5 * (mol.atoms[prev].y + mol.atoms[next].y);
+    let up = if (ry - neighbor_mid_y).abs() > 1e-6 {
+        if ry > neighbor_mid_y {
+            1.0
+        } else {
+            -1.0
+        }
+    } else if pos % 2 == 0 {
+        1.0
+    } else {
+        -1.0
+    };
+    let ax = [0.0, up];
+
+    let out_x = rx - cx;
+    let out_y = ry - cy;
+    let orient_bond = |x1: f64, y1: f64, x2: f64, y2: f64| -> Option<[f64; 2]> {
+        let mut dx = x2 - x1;
+        let mut dy = y2 - y1;
+        let len = dx.hypot(dy);
+        if len < 1e-6 {
+            return None;
+        }
+        dx /= len;
+        dy /= len;
+        let dot_out = dx * out_x + dy * out_y;
+        if dot_out < -1e-6 || (dot_out.abs() <= 1e-6 && dy * up > 0.0) {
+            dx = -dx;
+            dy = -dy;
+        }
+        Some([dx, dy])
+    };
+
+    let b_next = orient_bond(
+        mol.atoms[next].x,
+        mol.atoms[next].y,
+        mol.atoms[next2].x,
+        mol.atoms[next2].y,
+    );
+    let b_prev = orient_bond(
+        mol.atoms[prev].x,
+        mol.atoms[prev].y,
+        mol.atoms[prev2].x,
+        mol.atoms[prev2].y,
+    );
+    let (mut ex, mut ey) = match (b_next, b_prev) {
+        (Some(a), Some(b)) => (a[0] + b[0], a[1] + b[1]),
+        (Some(a), None) => (a[0], a[1]),
+        (None, Some(b)) => (b[0], b[1]),
+        (None, None) => (out_x, out_y),
+    };
     let elen = ex.hypot(ey);
     if elen < 1e-6 {
-        ex = rx - cx;
-        ey = ry - cy;
-    } else {
-        ex /= elen;
-        ey /= elen;
+        ex = out_x;
+        ey = out_y;
     }
     let eq_len = ex.hypot(ey);
     if eq_len < 1e-6 {
@@ -3087,15 +3147,48 @@ pub fn chair_sprout_vectors(
     }
     ex /= eq_len;
     ey /= eq_len;
-
-    let up = if pos % 2 == 0 { 1.0 } else { -1.0 };
-    let ax = [0.0, up];
     Some((ax, [ex, ey]))
+}
+
+/// Return `true` when a 2D 6-membered ring has chair geometry (non-convex polygon whose
+/// vertices alternate strictly above and below the midpoint of their neighbors in `y`).
+fn is_2d_chair_ring(mol: &Molecule, ring: &[usize]) -> bool {
+    if ring.len() != 6 {
+        return false;
+    }
+    let mut y_diffs = [0.0f64; 6];
+    let mut has_pos_turn = false;
+    let mut has_neg_turn = false;
+    for i in 0..6 {
+        let prev = ring[(i + 5) % 6];
+        let cur = ring[i];
+        let next = ring[(i + 1) % 6];
+        let mid_y = 0.5 * (mol.atoms[prev].y + mol.atoms[next].y);
+        y_diffs[i] = mol.atoms[cur].y - mid_y;
+        let e1x = mol.atoms[cur].x - mol.atoms[prev].x;
+        let e1y = mol.atoms[cur].y - mol.atoms[prev].y;
+        let e2x = mol.atoms[next].x - mol.atoms[cur].x;
+        let e2y = mol.atoms[next].y - mol.atoms[cur].y;
+        let cross = e1x * e2y - e1y * e2x;
+        if cross > 1e-4 {
+            has_pos_turn = true;
+        } else if cross < -1e-4 {
+            has_neg_turn = true;
+        }
+    }
+    let non_convex = has_pos_turn && has_neg_turn;
+    let alternating_y = (0..6).all(|i| {
+        let a = y_diffs[i];
+        let b = y_diffs[(i + 1) % 6];
+        a.abs() > 1e-4 && b.abs() > 1e-4 && a * b < 0.0
+    });
+    non_convex && alternating_y
 }
 
 /// Perceive `axial` vs `equatorial` orientation for substituents on saturated 6-membered rings.
 ///
-/// Keys results by the **substituent atom** for both 2D (wedge/hash) and 3D (mean-plane normal) chairs.
+/// Keys results by the **substituent atom** for both 2D chairs (matching `chair_sprout_vectors`)
+/// and 3D chairs (mean-plane normal). A flat regular hexagon returns nothing.
 pub fn perceive_chair_axial_equatorial(mol: &Molecule) -> BTreeMap<usize, ChairOrientation> {
     let mut out = BTreeMap::new();
     let sssr = perceive_sssr(mol);
@@ -3175,52 +3268,62 @@ pub fn perceive_chair_axial_equatorial(mol: &Molecule) -> BTreeMap<usize, ChairO
             None
         };
 
-        for (pos, &ra) in ring.iter().enumerate() {
-            let axial_is_up = pos % 2 == 0;
-            for (nb, bi) in mol.covalent_neighbors(ra) {
+        let chair_2d = is_2d_chair_ring(mol, &ring);
+        let non_planar_3d = plane_3d.is_some_and(|(_, np)| np);
+        if !chair_2d && !non_planar_3d {
+            // Flat regular hexagon or non-chair 2D ring: return nothing.
+            continue;
+        }
+
+        for &ra in &ring {
+            let sprouts_2d = if chair_2d {
+                chair_sprout_vectors(mol, &ring, ra)
+            } else {
+                None
+            };
+            for (nb, _) in mol.covalent_neighbors(ra) {
                 if ring_set.contains(&nb) {
                     continue;
                 }
-                let orient_2d = match mol.bonds[bi].kind {
-                    BondKind::WedgeUp | BondKind::Bold | BondKind::HollowWedge => {
-                        if axial_is_up {
-                            Some(ChairOrientation::Axial)
-                        } else {
-                            Some(ChairOrientation::Equatorial)
-                        }
-                    }
-                    BondKind::HashDown | BondKind::Dashed => {
-                        if axial_is_up {
-                            Some(ChairOrientation::Equatorial)
-                        } else {
-                            Some(ChairOrientation::Axial)
-                        }
-                    }
-                    _ => None,
-                };
-
-                let orient = if let Some((normal, non_planar)) = plane_3d {
+                let orient = if non_planar_3d {
+                    let (normal, _) = plane_3d.unwrap();
                     let sx = mol.atoms[nb].x - mol.atoms[ra].x;
                     let sy = mol.atoms[nb].y - mol.atoms[ra].y;
                     let sz =
                         mol.atoms[nb].z_coord.unwrap_or(0.0) - mol.atoms[ra].z_coord.unwrap_or(0.0);
                     let slen = (sx * sx + sy * sy + sz * sz).sqrt();
-                    let cos_t = if slen > 1e-6 {
-                        ((sx * normal[0] + sy * normal[1] + sz * normal[2]) / slen).abs()
+                    if slen <= 1e-6 {
+                        None
                     } else {
-                        0.0
-                    };
-                    if non_planar || cos_t > 0.1 {
+                        let cos_t =
+                            ((sx * normal[0] + sy * normal[1] + sz * normal[2]) / slen).abs();
                         if cos_t > 0.55 {
                             Some(ChairOrientation::Axial)
                         } else {
                             Some(ChairOrientation::Equatorial)
                         }
+                    }
+                } else if let Some((ax, eq)) = sprouts_2d {
+                    let sx = mol.atoms[nb].x - mol.atoms[ra].x;
+                    let sy = mol.atoms[nb].y - mol.atoms[ra].y;
+                    let slen = sx.hypot(sy);
+                    if slen <= 1e-6 {
+                        None
                     } else {
-                        orient_2d
+                        let ux = sx / slen;
+                        let uy = sy / slen;
+                        let dot_ax = ux * ax[0] + uy * ax[1];
+                        let dot_eq = ux * eq[0] + uy * eq[1];
+                        if dot_ax > dot_eq && dot_ax > 0.35 {
+                            Some(ChairOrientation::Axial)
+                        } else if dot_eq > dot_ax && dot_eq > 0.35 {
+                            Some(ChairOrientation::Equatorial)
+                        } else {
+                            None
+                        }
                     }
                 } else {
-                    orient_2d
+                    None
                 };
                 if let Some(o) = orient {
                     out.insert(nb, o);

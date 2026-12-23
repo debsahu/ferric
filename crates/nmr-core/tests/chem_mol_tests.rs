@@ -24,9 +24,9 @@ use nmr_core::chem_mol::smiles_inchi::{
     sha256_bytes, write_canonical_smiles, write_inchi, write_inchikey, write_reaction_smiles,
 };
 use nmr_core::chem_mol::stereo::{
-    find_kekule_variable_bonds, kekulize, perceive_aromaticity, perceive_chair_axial_equatorial,
-    perceive_cip, perceive_ring_bonds, perceive_sssr, ChairOrientation, CipAtomDescriptor,
-    CipBondDescriptor,
+    chair_sprout_vectors, find_kekule_variable_bonds, kekulize, perceive_aromaticity,
+    perceive_chair_axial_equatorial, perceive_cip, perceive_ring_bonds, perceive_sssr,
+    ChairOrientation, CipAtomDescriptor, CipBondDescriptor,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1506,5 +1506,170 @@ fn r4_cip_natural_products_rule4_14_rings_cage_n_perm_overlap_and_sdf_roundtrip(
     assert_eq!(
         parsed[0].properties.get("NOTE").map(String::as_str),
         Some(tricky)
+    );
+}
+
+#[test]
+fn r5_blockers_2d_chair_quaternary_wedges_po_cip_and_porphine_parity() {
+    // 1. 2D chair sprout vectors and axial/equatorial perception (plus flat hexagon returns nothing).
+    let pts = [
+        (-1.30, 0.40),
+        (0.0, 0.0),
+        (1.30, 0.40),
+        (0.80, -0.50),
+        (-0.50, -0.10),
+        (-1.80, -0.50),
+    ];
+    let mut chair2d = Molecule::new();
+    for &(x, y) in &pts {
+        let mut c = Atom::new("C");
+        c.x = x;
+        c.y = y;
+        chair2d.add_atom(c);
+    }
+    for i in 0..6 {
+        chair2d.add_bond(i, (i + 1) % 6, BondKind::Single);
+    }
+    let ring = [0, 1, 2, 3, 4, 5];
+    let (ax0, eq0) = chair_sprout_vectors(&chair2d, &ring, 0).unwrap();
+    let (ax1, eq1) = chair_sprout_vectors(&chair2d, &ring, 1).unwrap();
+    let (ax2, eq2) = chair_sprout_vectors(&chair2d, &ring, 2).unwrap();
+    assert!((ax0[0]).abs() < 1e-6 && (ax0[1] - 1.0).abs() < 1e-6);
+    assert!((ax1[0]).abs() < 1e-6 && (ax1[1] + 1.0).abs() < 1e-6);
+    assert!((ax2[0]).abs() < 1e-6 && (ax2[1] - 1.0).abs() < 1e-6);
+    assert!((eq0[0] + 0.9558).abs() < 0.02 && (eq0[1] + 0.2941).abs() < 0.02);
+    assert!((eq1[0] - 0.4856).abs() < 0.02 && (eq1[1] - 0.8742).abs() < 0.02);
+    assert!((eq2[0] - 0.9558).abs() < 0.02 && (eq2[1] + 0.2941).abs() < 0.02);
+    for eq in [eq0, eq1, eq2] {
+        assert!((eq[0].hypot(eq[1]) - 1.0).abs() < 1e-6);
+    }
+    // Substituents placed on axial and equatorial vectors must be classified accurately by substituent atom.
+    let mut sub_ax = Atom::new("F");
+    sub_ax.x = pts[1].0 + ax1[0] * 1.54;
+    sub_ax.y = pts[1].1 + ax1[1] * 1.54;
+    let sub_ax_idx = chair2d.add_atom(sub_ax);
+    chair2d.add_bond(1, sub_ax_idx, BondKind::Single);
+    let mut sub_eq = Atom::new("Cl");
+    sub_eq.x = pts[0].0 + eq0[0] * 1.54;
+    sub_eq.y = pts[0].1 + eq0[1] * 1.54;
+    let sub_eq_idx = chair2d.add_atom(sub_eq);
+    chair2d.add_bond(0, sub_eq_idx, BondKind::Single);
+    let orient2d = perceive_chair_axial_equatorial(&chair2d);
+    assert_eq!(orient2d.get(&sub_ax_idx), Some(&ChairOrientation::Axial));
+    assert_eq!(
+        orient2d.get(&sub_eq_idx),
+        Some(&ChairOrientation::Equatorial)
+    );
+
+    // Flat regular hexagon must return nothing.
+    let mut hex = Molecule::new();
+    for i in 0..6 {
+        let ang = (i as f64) * std::f64::consts::PI / 3.0;
+        let mut c = Atom::new("C");
+        c.x = 1.54 * ang.cos();
+        c.y = 1.54 * ang.sin();
+        hex.add_atom(c);
+    }
+    for i in 0..6 {
+        hex.add_bond(i, (i + 1) % 6, BondKind::Single);
+    }
+    let mut hex_f = Atom::new("F");
+    hex_f.x = 3.08;
+    hex_f.y = 0.0;
+    let hex_f_idx = hex.add_atom(hex_f);
+    hex.add_bond(0, hex_f_idx, BondKind::WedgeUp);
+    assert!(perceive_chair_axial_equatorial(&hex).is_empty());
+
+    // 2. Crowded quaternary centres never emit an ambiguous single wedge with 3 plain bonds in a half-plane.
+    for smi in [
+        "CC(C)CCC[C@@H](C)[C@H]1CC[C@H]2[C@H]3C[C@@H](NCc4ccccc4)[C@@]45C[C@@H]4CC[C@]5(C)[C@H]3CC[C@@]12C",
+        "CO[C@H](c1ccccc1)[C@@H]([Hg][Br])C(=O)O[C@@H]1C[C@H]2CC[C@@]1(C)C2(C)C",
+    ] {
+        let m = parse_smiles(smi).unwrap();
+        let cip_smi = perceive_cip(&m);
+        let v2 = write_mol_v2000(&m).unwrap();
+        let m2 = read_mol(&v2).unwrap();
+        let cip_mol = perceive_cip(&m2);
+        assert_eq!(
+            cip_mol.atoms, cip_smi.atoms,
+            "MOL round-trip changed CIP for {smi}"
+        );
+        for (i, a) in m.atoms.iter().enumerate() {
+            if a.parity.is_none() {
+                continue;
+            }
+            let nbs = m.covalent_neighbors(i);
+            if nbs.len() != 4 {
+                continue;
+            }
+            let wedged: Vec<(usize, BondKind)> = nbs
+                .iter()
+                .filter_map(|&(nb, bi)| {
+                    let b = &m.bonds[bi];
+                    if b.a == i && matches!(b.kind, BondKind::WedgeUp | BondKind::HashDown) {
+                        Some((nb, b.kind))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if wedged.len() == 1 {
+                let w_nb = wedged[0].0;
+                let mut angs: Vec<f64> = nbs
+                    .iter()
+                    .filter(|&&(nb, _)| nb != w_nb)
+                    .map(|&(nb, _)| {
+                        (m.atoms[nb].y - a.y)
+                            .atan2(m.atoms[nb].x - a.x)
+                            .rem_euclid(2.0 * std::f64::consts::PI)
+                    })
+                    .collect();
+                angs.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                let max_gap = (0..3)
+                    .map(|k| {
+                        let a0 = angs[k];
+                        let a1 = if k + 1 < 3 {
+                            angs[k + 1]
+                        } else {
+                            angs[0] + 2.0 * std::f64::consts::PI
+                        };
+                        a1 - a0
+                    })
+                    .fold(0.0f64, f64::max);
+                assert!(
+                    max_gap <= std::f64::consts::PI - 1e-3,
+                    "4-neighbor atom {i} in {smi} has single wedge with 3 plain bonds in half-plane (gap={:.1}°)",
+                    max_gap.to_degrees()
+                );
+            } else if wedged.len() == 2 {
+                assert_ne!(
+                    wedged[0].1, wedged[1].1,
+                    "4-neighbor atom {i} in {smi} has two non-opposite wedges"
+                );
+            }
+        }
+    }
+
+    // 3. P=O centres count as single bonds in CIP ranking (C[P@](=O)(OC)c1ccccc1 == S).
+    let po = parse_smiles("C[P@](=O)(OC)c1ccccc1").unwrap();
+    assert_eq!(perceive_cip(&po).atoms.get(&1), Some(&CipAtomDescriptor::S));
+
+    // 4. Porphine Kekule vs aromatic notation produce identical aromaticity and canonical SMILES.
+    let p_kek = parse_smiles("C1=CC2=CC3=CC=C(N3)C=C3C=CC(=N3)C=C3C=CC(=CC1=N2)N3").unwrap();
+    let p_arom = parse_smiles("c1cc2cc3ccc(cc4ccc(cc5ccc(cc1[nH]2)n5)[nH]4)n3").unwrap();
+    assert_eq!(
+        write_canonical_smiles(&p_kek),
+        write_canonical_smiles(&p_arom),
+        "porphine Kekule vs aromatic canonical SMILES diverged"
+    );
+    let ar_kek = perceive_aromaticity(&p_kek);
+    let ar_arom = perceive_aromaticity(&p_arom);
+    assert_eq!(
+        ar_kek.aromatic_atoms.iter().filter(|&&x| x).count(),
+        ar_arom.aromatic_atoms.iter().filter(|&&x| x).count()
+    );
+    assert_eq!(
+        ar_kek.aromatic_bonds.iter().filter(|&&x| x).count(),
+        ar_arom.aromatic_bonds.iter().filter(|&&x| x).count()
     );
 }

@@ -712,7 +712,91 @@ fn relax_component_2d(
     }
 }
 
+/// Compute the maximum circular angular gap among 2D neighbor directions around `center`.
+fn max_circular_gap_2d(mol: &Molecule, center: usize, nbs: &[usize]) -> f64 {
+    if nbs.len() < 2 {
+        return 2.0 * PI;
+    }
+    let cx = mol.atoms[center].x;
+    let cy = mol.atoms[center].y;
+    let mut angs: Vec<f64> = nbs
+        .iter()
+        .map(|&nb| {
+            (mol.atoms[nb].y - cy)
+                .atan2(mol.atoms[nb].x - cx)
+                .rem_euclid(2.0 * PI)
+        })
+        .collect();
+    angs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut max_gap = 0.0f64;
+    for i in 0..angs.len() {
+        let a = angs[i];
+        let b = if i + 1 < angs.len() {
+            angs[i + 1]
+        } else {
+            angs[0] + 2.0 * PI
+        };
+        if b - a > max_gap {
+            max_gap = b - a;
+        }
+    }
+    max_gap
+}
+
+/// Compute signed tetrahedral volume for `parity.neighbors` given per-neighbor `z` offsets.
+fn parity_det_with_z(
+    mol: &Molecule,
+    center: usize,
+    parity: &TetrahedralParity,
+    z_of: impl Fn(usize) -> f64,
+) -> f64 {
+    let cx = mol.atoms[center].x;
+    let cy = mol.atoms[center].y;
+    let mut vecs = [[0.0f64; 3]; 4];
+    let mut sum = [0.0f64; 3];
+    let mut impl_idx = None;
+    for (i, &nb) in parity.neighbors.iter().enumerate() {
+        if nb == usize::MAX || nb == usize::MAX - 1 {
+            impl_idx = Some(i);
+        } else {
+            let dx = mol.atoms[nb].x - cx;
+            let dy = mol.atoms[nb].y - cy;
+            let dz = z_of(nb);
+            vecs[i] = [dx, dy, dz];
+            sum[0] += dx;
+            sum[1] += dy;
+            sum[2] += dz;
+        }
+    }
+    if let Some(ip) = impl_idx {
+        vecs[ip] = [-sum[0], -sum[1], -sum[2]];
+    }
+    let a = [
+        vecs[1][0] - vecs[0][0],
+        vecs[1][1] - vecs[0][1],
+        vecs[1][2] - vecs[0][2],
+    ];
+    let b = [
+        vecs[2][0] - vecs[0][0],
+        vecs[2][1] - vecs[0][1],
+        vecs[2][2] - vecs[0][2],
+    ];
+    let c = [
+        vecs[3][0] - vecs[0][0],
+        vecs[3][1] - vecs[0][1],
+        vecs[3][2] - vecs[0][2],
+    ];
+    a[0] * (b[1] * c[2] - b[2] * c[1])
+        + a[1] * (b[2] * c[0] - b[0] * c[2])
+        + a[2] * (b[0] * c[1] - b[1] * c[0])
+}
+
 /// Assign 2D wedge/hash bond display styles to reproduce each atom's `TetrahedralParity`.
+///
+/// Prefers non-ring single bonds that leave the remaining plain bonds spanning > 180° (avoiding
+/// the half-plane ambiguity across chemical readers). For crowded 4-neighbor centers where every
+/// single-bond choice leaves the 3 plain bonds in a half-plane, assigns a pair of adjacent
+/// opposite wedges (`WedgeUp` / `HashDown`) whose individual and combined signed volumes all agree.
 pub fn assign_wedges_from_parity(mol: &mut Molecule) {
     let sssr = perceive_sssr(mol);
     let mut in_ring = vec![false; mol.atoms.len()];
@@ -735,59 +819,151 @@ pub fn assign_wedges_from_parity(mol: &mut Molecule) {
         {
             continue;
         }
-        let candidate = nbs
+        let singles: Vec<(usize, usize)> = nbs
             .iter()
             .copied()
             .filter(|&(_, bi)| mol.bonds[bi].kind == BondKind::Single)
-            .min_by_key(|&(nb, _)| {
-                let is_h = mol.atoms[nb].z == 1;
-                let deg = mol.covalent_neighbors(nb).len();
-                (!is_h, in_ring[nb], deg, nb)
-            });
-        let Some((cand_nb, cand_bi)) = candidate else {
+            .collect();
+        if singles.is_empty() {
+            continue;
+        }
+
+        let is_four_real = nbs.len() == 4
+            && parity
+                .neighbors
+                .iter()
+                .all(|&x| x != usize::MAX && x != usize::MAX - 1);
+
+        // Score each candidate single bond: prefer non-half-plane plain bonds, H, non-ring, low degree.
+        let half_plane_limit = PI - 1e-3;
+        let scored_candidate = |nb: usize| -> (bool, bool, bool, usize, usize) {
+            let others: Vec<usize> = nbs
+                .iter()
+                .filter_map(|&(o, _)| if o != nb { Some(o) } else { None })
+                .collect();
+            let in_hp =
+                is_four_real && max_circular_gap_2d(mol, center, &others) > half_plane_limit;
+            let is_h = mol.atoms[nb].z == 1;
+            let deg = mol.covalent_neighbors(nb).len();
+            (in_hp, !is_h, in_ring[nb], deg, nb)
+        };
+
+        let Some(&(cand_nb, cand_bi)) = singles.iter().min_by_key(|&&(nb, _)| scored_candidate(nb))
+        else {
             continue;
         };
 
-        let mut vecs = [[0.0f64; 3]; 4];
-        let mut sum = [0.0f64; 3];
-        let mut impl_idx = None;
-        let cx = mol.atoms[center].x;
-        let cy = mol.atoms[center].y;
-        for (i, &nb) in parity.neighbors.iter().enumerate() {
-            if nb == usize::MAX || nb == usize::MAX - 1 {
-                impl_idx = Some(i);
-            } else {
-                let dx = mol.atoms[nb].x - cx;
-                let dy = mol.atoms[nb].y - cy;
-                let dz = if nb == cand_nb { 1.0 } else { 0.0 };
-                vecs[i] = [dx, dy, dz];
-                sum[0] += dx;
-                sum[1] += dy;
-                sum[2] += dz;
+        let others_for_cand: Vec<usize> = nbs
+            .iter()
+            .filter_map(|&(o, _)| if o != cand_nb { Some(o) } else { None })
+            .collect();
+        let cand_is_ambiguous =
+            is_four_real && max_circular_gap_2d(mol, center, &others_for_cand) > half_plane_limit;
+
+        if cand_is_ambiguous && singles.len() >= 2 {
+            // Sort all 4 neighbors by angle around `center` to find cyclic-adjacent single-bond pairs.
+            let cx = mol.atoms[center].x;
+            let cy = mol.atoms[center].y;
+            let mut cyc: Vec<(f64, usize)> = nbs
+                .iter()
+                .map(|&(nb, _)| {
+                    (
+                        (mol.atoms[nb].y - cy)
+                            .atan2(mol.atoms[nb].x - cx)
+                            .rem_euclid(2.0 * PI),
+                        nb,
+                    )
+                })
+                .collect();
+            cyc.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            let mut best_pair: Option<(usize, BondKind, usize, BondKind)> = None;
+            let mut best_key = (2usize, 2usize, usize::MAX);
+            for i in 0..cyc.len() {
+                let nb1 = cyc[i].1;
+                let nb2 = cyc[(i + 1) % cyc.len()].1;
+                let (Some(&(_, bi1)), Some(&(_, bi2))) = (
+                    singles.iter().find(|&&(n, _)| n == nb1),
+                    singles.iter().find(|&&(n, _)| n == nb2),
+                ) else {
+                    continue;
+                };
+                for (k1, z1, k2, z2) in [
+                    (BondKind::WedgeUp, 1.0, BondKind::HashDown, -1.0),
+                    (BondKind::HashDown, -1.0, BondKind::WedgeUp, 1.0),
+                ] {
+                    let det1 =
+                        parity_det_with_z(
+                            mol,
+                            center,
+                            &parity,
+                            |x| {
+                                if x == nb1 {
+                                    z1
+                                } else {
+                                    0.0
+                                }
+                            },
+                        );
+                    let det2 =
+                        parity_det_with_z(
+                            mol,
+                            center,
+                            &parity,
+                            |x| {
+                                if x == nb2 {
+                                    z2
+                                } else {
+                                    0.0
+                                }
+                            },
+                        );
+                    let det_both = parity_det_with_z(mol, center, &parity, |x| {
+                        if x == nb1 {
+                            z1
+                        } else if x == nb2 {
+                            z2
+                        } else {
+                            0.0
+                        }
+                    });
+                    if det_both.abs() > 1e-6
+                        && (det_both > 0.0) == parity.clockwise
+                        && det1.abs() > 1e-6
+                        && (det1 > 0.0) == parity.clockwise
+                        && det2.abs() > 1e-6
+                        && (det2 > 0.0) == parity.clockwise
+                    {
+                        let ring_cnt = usize::from(in_ring[nb1]) + usize::from(in_ring[nb2]);
+                        let deg_sum =
+                            mol.covalent_neighbors(nb1).len() + mol.covalent_neighbors(nb2).len();
+                        let key = (ring_cnt, deg_sum, nb1.min(nb2));
+                        if key < best_key {
+                            best_key = key;
+                            best_pair = Some((bi1, k1, bi2, k2));
+                        }
+                    }
+                }
+            }
+            if let Some((bi1, k1, bi2, k2)) = best_pair {
+                for (bi, kind) in [(bi1, k1), (bi2, k2)] {
+                    if mol.bonds[bi].a != center {
+                        let tmp = mol.bonds[bi].a;
+                        mol.bonds[bi].a = mol.bonds[bi].b;
+                        mol.bonds[bi].b = tmp;
+                    }
+                    mol.bonds[bi].kind = kind;
+                }
+                continue;
             }
         }
-        if let Some(ip) = impl_idx {
-            vecs[ip] = [-sum[0], -sum[1], -sum[2]];
-        }
-        let a = [
-            vecs[1][0] - vecs[0][0],
-            vecs[1][1] - vecs[0][1],
-            vecs[1][2] - vecs[0][2],
-        ];
-        let b = [
-            vecs[2][0] - vecs[0][0],
-            vecs[2][1] - vecs[0][1],
-            vecs[2][2] - vecs[0][2],
-        ];
-        let c = [
-            vecs[3][0] - vecs[0][0],
-            vecs[3][1] - vecs[0][1],
-            vecs[3][2] - vecs[0][2],
-        ];
-        let det = a[0] * (b[1] * c[2] - b[2] * c[1])
-            + a[1] * (b[2] * c[0] - b[0] * c[2])
-            + a[2] * (b[0] * c[1] - b[1] * c[0]);
 
+        let det = parity_det_with_z(
+            mol,
+            center,
+            &parity,
+            |x| if x == cand_nb { 1.0 } else { 0.0 },
+        );
         if det.abs() > 1e-6 {
             let wedge_is_up = (det > 0.0) == parity.clockwise;
             let target_kind = if wedge_is_up {

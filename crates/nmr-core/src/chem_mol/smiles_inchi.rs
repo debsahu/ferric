@@ -383,6 +383,29 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
             }
             let mut test = mol.clone();
             kekulize(&mut test)?;
+            // Re-normalize aromatic flags from the kekulized form so all-aromatic inputs (e.g.
+            // porphine) and Kekulé inputs share the exact same aromatic atoms, aromatic bonds,
+            // and exocyclic/outer Double bonds (preventing Kekulé vs aromatic drift).
+            let norm_h: Vec<u8> = (0..mol.atoms.len())
+                .map(|i| mol.implicit_hydrogens(i))
+                .collect();
+            for (i, a) in test.atoms.iter_mut().enumerate() {
+                a.aromatic = false;
+                if a.explicit_hydrogens.is_none() {
+                    a.explicit_hydrogens = Some(norm_h[i]);
+                }
+            }
+            let norm_arom = perceive_aromaticity(&test);
+            for (i, &is_ar) in norm_arom.aromatic_atoms.iter().enumerate() {
+                mol.atoms[i].aromatic = is_ar;
+            }
+            for (bi, &is_ar) in norm_arom.aromatic_bonds.iter().enumerate() {
+                mol.bonds[bi].kind = if is_ar {
+                    BondKind::Aromatic
+                } else {
+                    test.bonds[bi].kind
+                };
+            }
         } else {
             let arom_ring_bonds = perceive_aromaticity(&mol);
             if mol
@@ -1017,19 +1040,30 @@ fn write_component_canonical_smiles(orig: &Molecule) -> String {
     }
 
     // Normalize aromaticity so Kekulé input (`C1=CC=CC=C1`) and aromatic input (`c1ccccc1`)
-    // share the exact same internal aromatic representation!
-    // Snapshot implicit H counts before turning Kekulé aromatic bonds into `BondKind::Aromatic`
-    // so pyrrole-like neutral `N`/`P`/`As` keep their 1 H (emitting `[nH]`, not `n`).
+    // share the exact same internal aromatic representation (including macrocycles like porphine
+    // where some outer pyrrole C=C bonds are non-aromatic).
+    // Snapshot implicit H counts before kekulizing/re-perceiving so pyrrole-like neutral
+    // `N`/`P`/`As` keep their 1 H (emitting `[nH]`, not `n`).
     let pre_arom_h: Vec<u8> = (0..n).map(|i| orig.implicit_hydrogens(i)).collect();
     let mut mol = orig.clone();
+    for (i, a) in mol.atoms.iter_mut().enumerate() {
+        if a.explicit_hydrogens.is_none() {
+            a.explicit_hydrogens = Some(pre_arom_h[i]);
+        }
+    }
+    let kek_ok = if mol.bonds.iter().any(|b| b.kind == BondKind::Aromatic) {
+        kekulize(&mut mol).is_ok()
+    } else {
+        true
+    };
+    if kek_ok {
+        for a in &mut mol.atoms {
+            a.aromatic = false;
+        }
+    }
     let arom = perceive_aromaticity(&mol);
     for (i, &is_ar) in arom.aromatic_atoms.iter().enumerate() {
-        if is_ar {
-            mol.atoms[i].aromatic = true;
-            if mol.atoms[i].explicit_hydrogens.is_none() {
-                mol.atoms[i].explicit_hydrogens = Some(pre_arom_h[i]);
-            }
-        }
+        mol.atoms[i].aromatic = is_ar;
     }
     for (bi, &is_ar) in arom.aromatic_bonds.iter().enumerate() {
         if is_ar {
