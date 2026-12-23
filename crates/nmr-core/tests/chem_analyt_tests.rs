@@ -2731,3 +2731,196 @@ fn r6_crippen_68_class_additivity_10_causes_and_iupac_expansion() {
         r6_iupac_fails.join("\n")
     );
 }
+
+#[test]
+fn r6b_336_crippen_and_additivity_diagnostics() {
+    // Crippen #336 exact checks (nitro, bridgehead MR, H3 amine, alkali counterions, ibuprofen).
+    let crippen_336 = [
+        ("nitrobenzene", "O=[N+]([O-])c1ccccc1", 1.59, 32.28),
+        ("4_nitroaniline", "Nc1ccc([N+](=O)[O-])cc1", 1.18, 36.27),
+        ("4_nitrophenol", "Oc1ccc([N+](=O)[O-])cc1", 1.30, 34.30),
+        (
+            "coronene",
+            "c1cc2ccc3ccc4ccc5ccc6ccc1c7c2c3c4c5c67",
+            6.26,
+            105.04,
+        ),
+        ("pyrene", "c1cc2ccc3cccc4ccc(c1)c2c34", 4.64, 70.15),
+        ("lysine", "NCCCC[C@H](N)C(=O)O", -0.47, 36.5),
+        ("ibuprofen", "CC(C)Cc1ccc(C(C)C(=O)O)cc1", 3.0732, 62.18),
+        ("sodium_acetate", "[Na+].[O-]C(C)=O", -4.24, 13.0),
+        ("potassium_benzoate", "[K+].[O-]C(=O)c1ccccc1", -2.95, 32.5),
+    ];
+    for (label, smi, exp_lp, exp_mr) in crippen_336 {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        let p = compute_phys_chem_props(&m).unwrap();
+        println!(
+            "CRIPPEN {label}: logP={:.4} (exp {exp_lp:.4}, err={:+.4})  MR={:.3} (exp {exp_mr:.3}, err={:+.3})",
+            p.clogp,
+            p.clogp - exp_lp,
+            p.molar_refractivity,
+            p.molar_refractivity - exp_mr
+        );
+    }
+    let ibu =
+        compute_phys_chem_props(&AnalytMol::from_smiles("CC(C)Cc1ccc(C(C)C(=O)O)cc1").unwrap())
+            .unwrap();
+    assert!(
+        ibu.clogp >= 2.85,
+        "ibuprofen clogP regressed: {}",
+        ibu.clogp
+    );
+    let nb =
+        compute_phys_chem_props(&AnalytMol::from_smiles("O=[N+]([O-])c1ccccc1").unwrap()).unwrap();
+    assert!(
+        (nb.clogp - 1.59).abs() < 0.25,
+        "nitrobenzene clogP={} vs 1.59",
+        nb.clogp
+    );
+    let cor = compute_phys_chem_props(
+        &AnalytMol::from_smiles("c1cc2ccc3ccc4ccc5ccc6ccc1c7c2c3c4c5c67").unwrap(),
+    )
+    .unwrap();
+    assert!(
+        (cor.molar_refractivity - 105.04).abs() < 1.0,
+        "coronene MR={} vs 105.04",
+        cor.molar_refractivity
+    );
+    let lys =
+        compute_phys_chem_props(&AnalytMol::from_smiles("NCCCC[C@H](N)C(=O)O").unwrap()).unwrap();
+    assert!(
+        (lys.clogp - (-0.47)).abs() < 0.45,
+        "lysine clogP={} vs -0.47",
+        lys.clogp
+    );
+    let naac =
+        compute_phys_chem_props(&AnalytMol::from_smiles("[Na+].[O-]C(C)=O").unwrap()).unwrap();
+    assert!(
+        (naac.clogp - (-4.24)).abs() < 0.50,
+        "sodium_acetate clogP={} vs -4.24",
+        naac.clogp
+    );
+
+    // Additivity #336 exact checks (13C and 1H).
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let pred_c = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::C13, Some("CDCl3"), &add_opts, None)
+    };
+    let pred_h = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::H1, Some("CDCl3"), &add_opts, None)
+    };
+
+    let cot_c = pred_c("C1=CC=CC=CC=C1");
+    assert!(
+        (128.0..=135.0).contains(&cot_c.signals[0].shift_ppm),
+        "cyclooctatetraene 13C={}",
+        cot_c.signals[0].shift_ppm
+    );
+    let cot_h = pred_h("C1=CC=CC=CC=C1");
+    assert!(
+        (5.5..=6.2).contains(&cot_h.signals[0].shift_ppm),
+        "cyclooctatetraene 1H={}",
+        cot_h.signals[0].shift_ppm
+    );
+    let accl = pred_c("CC(=O)Cl");
+    assert!(
+        accl.signals
+            .iter()
+            .any(|s| (166.0..=174.0).contains(&s.shift_ppm)),
+        "acetyl chloride C=O missing: {:?}",
+        accl.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let bzcl = pred_c("O=C(Cl)c1ccccc1");
+    assert!(
+        bzcl.signals
+            .iter()
+            .any(|s| (166.0..=174.0).contains(&s.shift_ppm)),
+        "benzoyl chloride C=O missing: {:?}",
+        bzcl.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let ph_i = pred_c("Ic1ccccc1");
+    assert!(
+        ph_i.signals
+            .iter()
+            .any(|s| (90.0..=99.0).contains(&s.shift_ppm)),
+        "iodobenzene C-I ipso missing: {:?}",
+        ph_i.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let cinn = pred_c("O=C(O)/C=C/c1ccccc1");
+    assert!(
+        cinn.signals
+            .iter()
+            .any(|s| (168.0..=175.0).contains(&s.shift_ppm)),
+        "cinnamic acid C=O missing: {:?}",
+        cinn.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let sel = pred_c("c1cc[se]c1");
+    assert!(
+        sel.signals
+            .iter()
+            .all(|s| (125.0..=135.0).contains(&s.shift_ppm)),
+        "selenophene 13C unexpected: {:?}",
+        sel.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let fa_h = pred_h("O=CO");
+    assert!(
+        fa_h.signals
+            .iter()
+            .any(|s| (7.8..=8.4).contains(&s.shift_ppm)),
+        "formic acid H-C(=O)O missing: {:?}",
+        fa_h.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let mecn_h = pred_h("CC#N");
+    assert!(
+        (1.8..=2.2).contains(&mecn_h.signals[0].shift_ppm),
+        "acetonitrile 1H={}",
+        mecn_h.signals[0].shift_ppm
+    );
+    let phcc_h = pred_h("C#Cc1ccccc1");
+    assert!(
+        phcc_h
+            .signals
+            .iter()
+            .any(|s| (2.9..=3.3).contains(&s.shift_ppm)),
+        "phenylacetylene alkyne 1H missing: {:?}",
+        phcc_h
+            .signals
+            .iter()
+            .map(|s| s.shift_ppm)
+            .collect::<Vec<_>>()
+    );
+    let ta_h = pred_h("CC(=S)N");
+    assert!(
+        ta_h.signals
+            .iter()
+            .any(|s| (2.3..=2.8).contains(&s.shift_ppm)),
+        "thioacetamide CH3 1H missing: {:?}",
+        ta_h.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let anth_h = pred_h("c1ccc2cc3ccccc3cc2c1");
+    assert!(
+        anth_h
+            .signals
+            .iter()
+            .any(|s| (8.2..=8.7).contains(&s.shift_ppm)),
+        "anthracene meso 1H missing: {:?}",
+        anth_h
+            .signals
+            .iter()
+            .map(|s| s.shift_ppm)
+            .collect::<Vec<_>>()
+    );
+    let bae = pred_c("c1ccc(COc2ccc(OCc3ccccc3)cc2)cc1");
+    let ch2 = bae.signals.iter().find(|s| s.group_label == "CH2").unwrap();
+    assert!(
+        (68.0..=73.0).contains(&ch2.shift_ppm),
+        "benzyl aryl ether CH2={} vs 70.5",
+        ch2.shift_ppm
+    );
+}

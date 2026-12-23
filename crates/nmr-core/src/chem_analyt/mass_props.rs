@@ -1324,11 +1324,23 @@ fn wildman_crippen_logp_mr(
             .filter(|&&(nb, bi)| mol.bonds[bi].order == 1 && !arom_bonds[bi] && is_hetero(nb))
             .count();
 
+        let is_nitro_n = |u: usize| -> bool {
+            mol.atoms[u].element == "N"
+                && adj[u]
+                    .iter()
+                    .filter(|&&(nb, _)| mol.atoms[nb].element == "O")
+                    .count()
+                    == 2
+                && adj[u].len() == 3
+        };
+        let is_nitro_o = |u: usize| -> bool {
+            mol.atoms[u].element == "O" && adj[u].len() == 1 && is_nitro_n(adj[u][0].0)
+        };
         let (lp_a, mr_a) = match el {
             "C" => {
                 if arom[i] && n_arom >= 2 {
                     if n_arom == 3 {
-                        (0.2961, 3.509) // C16 aromatic bridgehead
+                        (0.2955, 4.346) // C19 aromatic bridgehead (Wildman-Crippen 1999 Table 1)
                     } else if has_arom_het_nb {
                         if has_exo_het_nb {
                             (0.0813, 3.304) // C19/C26 aromatic adjacent to ring & exo het
@@ -1338,15 +1350,28 @@ fn wildman_crippen_logp_mr(
                             (0.1581, 3.350) // C18/C23 heteroaromatic CH
                         }
                     } else if has_exo_het_nb {
-                        if heavy_nbs.iter().any(|&(nb, bi)| {
-                            !arom_bonds[bi] && matches!(mol.atoms[nb].element.as_str(), "N" | "O")
-                        }) {
-                            (0.0813, 3.304) // C18/C19 aromatic C-N/O
+                        if heavy_nbs
+                            .iter()
+                            .any(|&(nb, bi)| !arom_bonds[bi] && mol.atoms[nb].element == "N")
+                        {
+                            if heavy_nbs
+                                .iter()
+                                .any(|&(nb, bi)| !arom_bonds[bi] && is_nitro_n(nb))
+                            {
+                                (0.4619, 4.067) // C22 aromatic C-N (nitro)
+                            } else {
+                                (0.0813, 3.304) // C18/C19 aromatic C-N (aniline/amide)
+                            }
+                        } else if heavy_nbs
+                            .iter()
+                            .any(|&(nb, bi)| !arom_bonds[bi] && mol.atoms[nb].element == "O")
+                        {
+                            (0.0813, 3.304) // C18/C19 aromatic C-O
                         } else {
                             (0.2414, 3.550) // C14/C15/C17 aromatic C-Hal/S/P
                         }
                     } else if ih == 0 {
-                        (0.2961, 3.509) // C16/C20 aromatic C-C/C=
+                        (0.1360, 3.509) // C21 aromatic C-C (non-bridgehead)
                     } else {
                         (0.1581, 3.350) // C13/C18 aromatic CH
                     }
@@ -1387,15 +1412,15 @@ fn wildman_crippen_logp_mr(
                     }
                 } else if has_arom_nb {
                     match ih {
-                        3 | 4 => (0.1441, 2.503), // C1/C27 benzylic CH3
-                        2 => (0.1441, 2.433),     // C1/C27 benzylic CH2
+                        3 | 4 => (0.1441, 2.503), // C1 benzylic CH3
+                        2 => (0.1441, 2.503),     // C1 benzylic CH2
                         1 => (0.0000, 2.433),     // C2 benzylic CH
                         _ => (0.0000, 2.433),     // C2 benzylic C
                     }
                 } else {
                     match ih {
                         3 | 4 => (0.1441, 2.503), // C1 CH3 / CH4
-                        2 => (0.1441, 2.433),     // C1 CH2
+                        2 => (0.1441, 2.503),     // C1 CH2
                         1 => (0.0000, 2.433),     // C2 CH
                         _ => (0.0000, 2.433),     // C2 C (quaternary)
                     }
@@ -1412,8 +1437,10 @@ fn wildman_crippen_logp_mr(
                     } else {
                         (-0.3239, 2.202) // N11 pyridine-like N
                     }
+                } else if is_nitro_n(i) {
+                    (-0.3396, 2.869) // N13 nitro [N+](=O)[O-]
                 } else if a.formal_charge > 0 {
-                    (-0.6796, 2.173) // N14 quaternary/nitro N+
+                    (-0.6796, 2.173) // N14 quaternary N+
                 } else if n_triple > 0 {
                     (-0.5666, 2.340) // N9 nitrile
                 } else if n_double > 0 {
@@ -1433,8 +1460,10 @@ fn wildman_crippen_logp_mr(
             "O" => {
                 if arom[i] && n_arom >= 2 {
                     (0.1552, 1.080) // O1 aromatic furan/oxazole
+                } else if is_nitro_o(i) {
+                    (0.0335, 1.520) // O5 nitro oxygen (=O / O- on [N+])
                 } else if a.formal_charge < 0 {
-                    (-1.3260, 0.778) // O12 alkoxide / carboxylate / nitro O-
+                    (-1.3260, 0.778) // O12 alkoxide / carboxylate O-
                 } else if n_double > 0 {
                     (-0.3339, 1.520) // O9/O10 carbonyl =O
                 } else if ih > 0 {
@@ -1471,15 +1500,21 @@ fn wildman_crippen_logp_mr(
             "Si" => (0.3000, 7.383),
             "As" => (0.5000, 7.600),
             "Se" => (0.7500, 9.200),
+            "Li" | "Na" | "K" => (-2.9000, 0.0), // Me1 alkali metal counterion
             _ => (0.0, 0.0),
         };
         // Wildman-Crippen (1999) Table 1 H contributions:
-        // H1 (on C): (+0.1230, 1.057); H2 (on O/N): (-0.2677, 0.9627);
-        // H3 (on aromatic/amide N): (-0.2677, 0.9627); H4 (on S/P): (+0.2142, 0.9627).
+        // H1 (on C): (+0.1230, 1.057); H2 (on O-C_sp3/O-c): (-0.2677, 0.9627);
+        // H3 (on N / O-N): (+0.2142, 0.9627); H4 (on O-C(=O) / O-O / O-S): (+0.2980, 0.9627).
+        let is_acid_oh = el == "O"
+            && heavy_nbs.iter().any(|&(nb, _)| {
+                is_carbonyl_c(nb) || matches!(mol.atoms[nb].element.as_str(), "O" | "S")
+            });
         let (h_lp, h_mr) = match el {
-            "C" => (0.1230, 1.057),   // H1
-            "O" => (-0.2677, 0.9627), // H2 (OH — ethanol exact -0.0014!)
-            "N" => (-0.2677, 0.9627), // H2/H3 (NH/NH2)
+            "C" => (0.1230, 1.057),                // H1
+            "O" if is_acid_oh => (0.2980, 0.9627), // H4 (carboxylic acid / sulfonic / peroxide)
+            "O" => (-0.2677, 0.9627),              // H2 (alcohol / phenol — EtOH exact -0.0014)
+            "N" => (0.2142, 0.9627),               // H3 (amine / amide NH/NH2)
             "S" | "P" => (0.2142, 0.9627),
             _ => (0.1230, 1.057),
         };

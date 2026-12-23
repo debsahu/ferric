@@ -2230,6 +2230,9 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                     .iter()
                     .filter(|e| is_sgl(e) && env.atoms[e.to].element == "N")
                     .count();
+                let has_cl_sgl = nbs
+                    .iter()
+                    .any(|e| is_sgl(e) && env.atoms[e.to].element == "Cl");
                 let has_conj_dbl_c = nbs.iter().any(|e| {
                     is_sgl(e)
                         && env.atoms[e.to].element == "C"
@@ -2245,7 +2248,24 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                             .iter()
                             .any(|e2| e2.to != idx && env.aromatic[e2.to])
                 });
-                let shift = if n_o_sgl >= 1 && n_n_sgl >= 1 {
+                let has_alpha_nh_co = nbs.iter().any(|e| {
+                    is_sgl(e)
+                        && env.atoms[e.to].element == "C"
+                        && env.edges[e.to].iter().any(|e2| {
+                            e2.to != idx
+                                && env.atoms[e2.to].element == "N"
+                                && env.edges[e2.to].iter().any(|e3| {
+                                    e3.to != e.to
+                                        && env.atoms[e3.to].element == "C"
+                                        && env.edges[e3.to]
+                                            .iter()
+                                            .any(|e4| is_dbl(e4) && env.atoms[e4.to].element == "O")
+                                })
+                        })
+                });
+                let shift = if has_cl_sgl {
+                    169.5 // acyl chloride C(=O)-Cl
+                } else if n_o_sgl >= 1 && n_n_sgl >= 1 {
                     156.0 // carbamate
                 } else if n_o_sgl >= 1 {
                     let is_ester = nbs.iter().any(|e| {
@@ -2261,6 +2281,10 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                         171.1
                     } else if has_conj_arom {
                         169.8 // benzoic acid
+                    } else if has_conj_dbl_c {
+                        171.5 // α,β-unsaturated carboxylic acid (cinnamic/acrylic)
+                    } else if has_alpha_nh_co {
+                        173.0 // N-acyl amino acid / Boc-Gly COOH
                     } else {
                         181.2 // aliphatic carboxylic acid
                     }
@@ -2321,7 +2345,15 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                 }
                 return (if a.h_count >= 1 { 67.3 } else { 85.0 }, 3.5);
             }
-            if has_dbl_c {
+            let is_antiarom_alkene = !env.aromatic[idx]
+                && nbs
+                    .iter()
+                    .any(|e| is_star(e) && env.atoms[e.to].element == "C");
+            if has_dbl_c || is_antiarom_alkene {
+                // Non-aromatic alternating polyenes (e.g. cyclooctatetraene, cyclobutadiene).
+                if is_antiarom_alkene && !has_dbl_c {
+                    return (131.5, 4.5);
+                }
                 // Distinguish α vs β positions of conjugated enones/pyrones/coumarins.
                 let alpha_to_co = nbs.iter().any(|e| {
                     !is_dbl(e)
@@ -2439,8 +2471,14 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                 let on_n = nbs
                     .iter()
                     .any(|e| is_sgl(e) && env.atoms[e.to].element == "N");
+                let on_o_sgl = nbs
+                    .iter()
+                    .any(|e| is_sgl(e) && env.atoms[e.to].element == "O");
                 if on_n {
                     return (8.02, 0.30); // formamide H-C(=O)N
+                }
+                if on_o_sgl {
+                    return (8.07, 0.30); // formic acid / formate H-C(=O)O
                 }
                 if has_arom_nb {
                     return (10.02, 0.30); // aryl aldehyde
@@ -2448,9 +2486,24 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                 return (9.80, 0.30);
             }
             if has_triple {
-                return (2.20, 0.35);
+                let conj_arom = nbs.iter().any(|e| {
+                    is_tri(e)
+                        && env.atoms[e.to].element == "C"
+                        && env.edges[e.to]
+                            .iter()
+                            .any(|e2| e2.to != idx && env.aromatic[e2.to])
+                });
+                return (if conj_arom { 3.07 } else { 2.20 }, 0.35);
             }
-            if has_dbl_c {
+            if has_dbl_c
+                || (!env.aromatic[idx]
+                    && nbs
+                        .iter()
+                        .any(|e| is_star(e) && env.atoms[e.to].element == "C"))
+            {
+                if !has_dbl_c {
+                    return (5.78, 0.35); // non-aromatic cyclic polyene (cyclooctatetraene)
+                }
                 return (estimate_alkene_h1(env, idx), 0.35);
             }
             (estimate_sp3_h1(env, idx), 0.35)
@@ -2935,6 +2988,36 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         });
         return if on_hetero_arom_o { 53.3 } else { 55.2 };
     }
+    // Direct benzyl aryl ether Ph-CH2-O-Ar (~70.5 ppm, not 76.9).
+    if alpha_or == 1
+        && alpha_arom_c >= 1
+        && alpha_oh == 0
+        && alpha_n == 0
+        && alpha_s == 0
+        && alpha_hal == 0
+        && env.atoms[idx].h_count == 2
+        && env.edges[idx].iter().any(|e| {
+            env.atoms[e.to].element == "O"
+                && env.edges[e.to]
+                    .iter()
+                    .any(|e2| e2.to != idx && env.aromatic[e2.to])
+        })
+    {
+        return 70.5;
+    }
+    // Methyl attached to a 5-membered heteroaromatic ring (e.g. methylpyrazole ~12 ppm).
+    if alpha_arom_c == 1
+        && alpha_o == 0
+        && alpha_n == 0
+        && alpha_s == 0
+        && alpha_hal == 0
+        && env.atoms[idx].h_count == 3
+        && env.edges[idx].iter().any(|e| {
+            env.aromatic[e.to] && in_small_ring(env, e.to, 5) && !in_small_ring(env, e.to, 6)
+        })
+    {
+        return 12.2;
+    }
     shift += 49.0 * alpha_or as f64;
     shift += 48.6 * alpha_ester_o as f64;
     if alpha_n >= 1 {
@@ -3272,6 +3355,18 @@ fn estimate_sp3_h1(env: &TopologicalEnv, idx: usize) -> f64 {
                 }
             }
             "C" if is_carbonyl_c(nb) => 1.15,
+            "C" if env.edges[nb]
+                .iter()
+                .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "S") =>
+            {
+                1.65 // α-thiocarbonyl (thioacetamide ~2.55 ppm)
+            }
+            "C" if env.edges[nb]
+                .iter()
+                .any(|e2| e2.mark == "%" && env.atoms[e2.to].element == "N") =>
+            {
+                1.08 // α-nitrile (acetonitrile ~1.98 ppm)
+            }
             _ => 0.0,
         };
     }
@@ -3474,6 +3569,29 @@ fn estimate_aromatic_h1(env: &TopologicalEnv, idx: usize) -> f64 {
         return 6.22; // pyrrole H3/4
     }
 
+    // Fused PAH peri/bay ring-current deshielding (anthracene, phenanthrene, pyrene).
+    if arom_ns.is_empty() && arom_cs.len() >= 14 && bridgeheads.len() >= 2 {
+        let adj_bh_cnt = env.edges[idx]
+            .iter()
+            .filter(|e| env.aromatic[e.to] && is_bridgehead(e.to))
+            .count();
+        if adj_bh_cnt >= 2 {
+            return 8.43; // anthracene H9/H10 meso
+        }
+        if adj_bh_cnt == 1 {
+            // Bay/peri H (phenanthrene H4/H5, anthracene H1/4/5/8, pyrene H1/3/6/8).
+            let has_bay_partner = bridgeheads.iter().any(|&b| {
+                let d_b = heavy_ring_distances(env, b, 3)[idx];
+                d_b == 2
+                    && env.edges[idx]
+                        .iter()
+                        .any(|e| env.aromatic[e.to] && is_bridgehead(e.to) && e.to != b)
+            });
+            return if has_bay_partner { 8.65 } else { 8.05 };
+        }
+        return 7.58;
+    }
+
     // Monocyclic pyridine (1 arom N in 6-ring).
     if in_6 && !in_5 && arom_ns.len() == 1 {
         let d_n = dist[arom_ns[0]];
@@ -3636,7 +3754,9 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
     let mut has_exo_ester = false;
     let mut has_exo_cl = false;
     let mut has_exo_br = false;
+    let mut has_exo_i = false;
     let mut has_exo_f = false;
+    let mut has_exo_no2_exo = false;
     let mut has_exo_alkyl = false;
 
     for e in nbs {
@@ -3656,6 +3776,14 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
                 "O" => has_exo_or = true,
                 "N" if env.edges[e.to]
                     .iter()
+                    .filter(|e2| env.atoms[e2.to].element == "O")
+                    .count()
+                    >= 2 =>
+                {
+                    has_exo_no2_exo = true;
+                }
+                "N" if env.edges[e.to]
+                    .iter()
                     .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "C") =>
                 {
                     has_exo_nco = true;
@@ -3663,6 +3791,7 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
                 "N" => has_exo_nh = true,
                 "Cl" => has_exo_cl = true,
                 "Br" => has_exo_br = true,
+                "I" => has_exo_i = true,
                 "F" => has_exo_f = true,
                 "C" => {
                     let f_cnt = env.edges[e.to]
@@ -3860,21 +3989,27 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         }
     }
 
-    // 5-membered heteroaromatic rings (oxazole, thiazole, triazole, imidazole, pyrazole, furan, thiophene, pyrrole).
+    // 5-membered heteroaromatic rings (oxazole, thiazole, triazole, imidazole, pyrazole, furan, thiophene, selenophene, pyrrole).
     if in_5 && !in_6 {
         let mut r_n = 0usize;
         let mut r_o = 0usize;
         let mut r_s = 0usize;
+        let mut r_se = 0usize;
         for (u, &du) in dist.iter().enumerate().take(n) {
             if du <= 2 && env.aromatic[u] {
                 match env.atoms[u].element.as_str() {
                     "N" => r_n += 1,
                     "O" => r_o += 1,
                     "S" => r_s += 1,
+                    "Se" => r_se += 1,
                     _ => {}
                 }
             }
         }
+        let adj_arom_se = nbs
+            .iter()
+            .filter(|e| env.aromatic[e.to] && env.atoms[e.to].element == "Se")
+            .count();
         let mut base = if r_n >= 3 {
             146.0 // triazole
         } else if r_n == 1 && r_o == 1 {
@@ -3903,6 +4038,12 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
             } else {
                 105.0 // pyrazole C4
             }
+        } else if r_se == 1 {
+            if adj_arom_se >= 1 {
+                130.5 // selenophene C2/5
+            } else {
+                128.8 // selenophene C3/4
+            }
         } else if r_o == 1 {
             if adj_arom_o >= 1 {
                 142.8 // furan C2/5
@@ -3924,12 +4065,18 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
             base += 20.0;
         } else if has_exo_or {
             base += 22.0;
-        } else if has_exo_co {
+        } else if has_exo_no2_exo {
+            base += 9.5;
+        } else if has_exo_oxime {
+            base += 8.0;
+        } else if has_exo_co || has_exo_ester {
             base += 9.0;
         } else if has_exo_cl {
             base += 5.0;
         } else if has_exo_br {
             base -= 5.0;
+        } else if has_exo_i {
+            base -= 34.1;
         } else if has_exo_alkyl {
             base += 9.5;
         }
@@ -4143,10 +4290,13 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         shift += 6.2;
     } else if has_exo_br {
         shift -= 5.5;
+    } else if has_exo_i {
+        shift -= 34.1; // Pretsch Table C-26 iodobenzene ipso (94.4 ppm)
     } else if has_exo_f {
         shift += 34.8;
     } else if has_exo_alkyl {
-        // Pretsch Table C-26 alkyl ipso: methyl +9.3, higher primary +13.5, α-CO-alkyl +11.0.
+        // Pretsch Table C-26 alkyl ipso: methyl +9.3, higher primary +13.5, α-CO-alkyl +11.0,
+        // biaryl heteroaryl C on pyridine C2 (+6.5).
         let alpha_c_nb = nbs
             .iter()
             .find(|e| !env.aromatic[e.to] && env.atoms[e.to].element == "C")
@@ -4169,6 +4319,14 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
             9.3
         };
         shift += inc;
+    }
+    // Biaryl heteroaryl carbon attached to pyridine C2 (e.g., terpyridine C2/C6 ~156.4).
+    if adj_arom_n >= 1
+        && nbs
+            .iter()
+            .any(|e| env.aromatic[e.to] && e.mark.is_empty() && env.atoms[e.to].element == "C")
+    {
+        shift += 6.5;
     }
 
     // Ortho/meta/para contributions from non-ring substituents (d=1 ortho, d=2 meta, d=3 para).
