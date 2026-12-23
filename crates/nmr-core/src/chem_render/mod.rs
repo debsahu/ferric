@@ -1,12 +1,15 @@
-//! Clean-room API declaration stub for Spec 26 (Phase 32 Wave 1).
+//! Clean-room 2D chemical structure rendering, typography, and export engine.
 //!
-//! Generated strictly as public declarations with `todo!()` bodies (zero comments or implementations copied).
-#![allow(unused_variables, unused_imports, unused_mut, dead_code, clippy::all)]
+//! # Provenance
+//! Original clean-room Rust implementation conforming to open specifications:
+//! - W3C Scalable Vector Graphics (SVG) 1.1 (Second Edition)
+//! - ISO 32000-1:2008 (PDF 1.4 vector graphics and Base-14 Type1 fonts)
+//! - ISO/IEC 15948:2004 (Portable Network Graphics / PNG, IEEE CRC-32, zlib/DEFLATE)
+//! - Public journal typography guidelines (ACS 1996, RSC, JACS, Wiley, Angewandte, Nature)
+//! - Spec 26 (`docs/specs/26-clean-room-2d-chem-engine.md`)
 
 pub mod styles;
-
 pub mod svg_pdf;
-
 pub mod templates;
 
 pub use styles::{
