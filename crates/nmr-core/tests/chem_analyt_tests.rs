@@ -4423,6 +4423,15 @@ fn r8_p41_seniority_and_round_trip_property_test() {
         ("CNC(=O)c1ccccc1", "benzamide"),
         ("CN(C)C(=O)c1ccccc1", "benzamide"),
         ("CN(C)C(=O)c1ccc(Cl)cc1", "benzamide"),
+        ("CC(=O)NC(C)NC(C)=O", "N-[1-(acetylamino)ethyl]acetamide"),
+        (
+            "CCOC(=O)CC1(O)CCCCC1",
+            "ethyl 2-(1-hydroxycyclohexyl)ethanoate",
+        ),
+        (
+            "C[C@@H](O)C(=O)N1CCOCC1",
+            "(2R)-2-hydroxy-1-(morpholin-4-yl)propan-1-one",
+        ),
     ];
     let mut must_errs = Vec::new();
     for (smi, expect_sub) in must_pass {

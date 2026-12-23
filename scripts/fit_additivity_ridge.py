@@ -28,14 +28,14 @@ from typing import Dict, List, Tuple
 import numpy as np
 
 HEADS: List[Tuple[str, int, List[float]]] = [
-    ("C13Sp3", 482, [1.0, 1.5, 2.5]),
-    ("C13Alkene", 184, [1.5, 2.5]),
+    ("C13Sp3", 486, [1.0, 1.5, 2.5]),
+    ("C13Alkene", 188, [1.5, 2.5]),
     ("C13CarbonylImine", 168, [1.0, 1.8]),
-    ("C13Aromatic", 472, [0.8, 1.4, 2.2]),
+    ("C13Aromatic", 478, [0.8, 1.4, 2.2]),
     ("C13Sp", 150, [1.5, 2.5]),
-    ("H1Sp3CH", 482, [0.12, 0.20]),
-    ("H1AlkeneCH", 184, [0.18, 0.28]),
-    ("H1AromaticCH", 472, [0.10, 0.18]),
+    ("H1Sp3CH", 486, [0.12, 0.20]),
+    ("H1AlkeneCH", 188, [0.18, 0.28]),
+    ("H1AromaticCH", 478, [0.10, 0.18]),
     ("H1AldehydeAlkyneCH", 150, [0.15, 0.28]),
 ]
 
