@@ -1547,84 +1547,18 @@ impl AnalytMol {
         let n = self.atoms.len();
         let adj = self.adjacency();
 
-        // 1. Tetrahedral (R)/(S) stereocenters.
+        // Explicit R/S and Cis/Trans seeds.
         for center in 0..n {
-            let atom = &self.atoms[center];
-            if adj[center].len() + self.implicit_h_count(center) as usize != 4 {
-                continue;
-            }
-            // Explicit R/S override if already tagged.
-            match atom.stereo_tag {
+            match self.atoms[center].stereo_tag {
                 AtomStereoTag::R => {
                     stereo.atom_rs.insert(center, 'R');
-                    continue;
                 }
                 AtomStereoTag::S => {
                     stereo.atom_rs.insert(center, 'S');
-                    continue;
                 }
                 _ => {}
             }
-            let mut nbs: Vec<usize> = adj[center].iter().map(|&(v, _)| v).collect();
-            if nbs.len() < 3 || nbs.len() > 4 {
-                continue;
-            }
-            let has_implicit_h = nbs.len() == 3;
-            let mut ligand_ids: Vec<usize> = nbs.clone();
-            if has_implicit_h {
-                ligand_ids.push(SMILES_BRACKET_H_SENTINEL);
-            }
-
-            // Compute CIP priorities for the 4 ligands (strictly distinct required).
-            let Some(prios) = rank_cip_ligands(self, &adj, center, &ligand_ids) else {
-                continue;
-            };
-            // Determine parity from either SMILES tag + neighbor order or 2D wedge/hash bonds.
-            let rs = match atom.stereo_tag {
-                AtomStereoTag::TetrahedralCw | AtomStereoTag::TetrahedralCcw
-                    if !atom.smiles_neighbor_order.is_empty() =>
-                {
-                    let mut ordered = atom.smiles_neighbor_order.clone();
-                    if has_implicit_h && !ordered.contains(&SMILES_BRACKET_H_SENTINEL) {
-                        ordered.push(SMILES_BRACKET_H_SENTINEL);
-                    }
-                    // Keep only valid ligands of this center.
-                    ordered.retain(|x| ligand_ids.contains(x));
-                    if ordered.len() != 4 {
-                        None
-                    } else {
-                        // In OpenSMILES, looking from neighbor 0 toward center:
-                        // '@' (CCW) = neighbors 1,2,3 go counterclockwise; '@@' (CW) = clockwise.
-                        // Map ordered ligands to CIP ranks (0 = lowest priority? use 1=highest..4=lowest).
-                        let mut rank_of = HashMap::new();
-                        for (i, &lid) in ligand_ids.iter().enumerate() {
-                            rank_of.insert(lid, prios[i]);
-                        }
-                        let seq: Vec<usize> = ordered.iter().map(|x| rank_of[x]).collect();
-                        let parity = permutation_parity(&seq);
-                        // With rank 0=highest..3=lowest:
-                        // For canonical order [0, 1, 2, 3] looking down C->3: '@@' (CW) is R, '@' (CCW) is S.
-                        // Equivalent: looking down 0->C with [0,1,2,3] has parity 0; Wait:
-                        // Check L-alanine: C[C@H](N)C(=O)O
-                        // neighbor order: [C(me), H_sentinel, N, C(ooh)]
-                        // CIP ranks: N=0, COOH=1, Me=2, H=3.
-                        // seq = [2, 3, 0, 1]. Inversions: (2,0),(2,1),(3,0),(3,1) = 4 (even!).
-                        // L-alanine is (S)! And tag is '@' (TetrahedralCcw).
-                        // So even parity + Ccw => 'S', even + Cw => 'R'; odd + Ccw => 'R', odd + Cw => 'S'.
-                        let cw = atom.stereo_tag == AtomStereoTag::TetrahedralCw;
-                        let is_r = cw ^ parity;
-                        Some(if is_r { 'R' } else { 'S' })
-                    }
-                }
-                _ => perceive_rs_from_2d_wedges(self, &adj, center, &ligand_ids, &prios),
-            };
-            if let Some(ch) = rs {
-                stereo.atom_rs.insert(center, ch);
-            }
-            nbs.clear();
         }
-
-        // 2. Double-bond (E)/(Z) stereochemistry.
         for (bi, b) in self.bonds.iter().enumerate() {
             if b.order != 2 || b.aromatic {
                 continue;
@@ -1632,65 +1566,149 @@ impl AnalytMol {
             match b.stereo {
                 BondStereoTag::Cis => {
                     stereo.bond_ez.insert(bi, 'Z');
-                    continue;
                 }
                 BondStereoTag::Trans => {
                     stereo.bond_ez.insert(bi, 'E');
-                    continue;
                 }
-                BondStereoTag::Either => continue,
                 _ => {}
             }
-            let u = b.a;
-            let v = b.b;
-            let u_nbs: Vec<usize> = adj[u].iter().map(|&(x, _)| x).filter(|&x| x != v).collect();
-            let v_nbs: Vec<usize> = adj[v].iter().map(|&(x, _)| x).filter(|&x| x != u).collect();
-            if u_nbs.is_empty() || v_nbs.is_empty() || u_nbs.len() > 2 || v_nbs.len() > 2 {
-                continue;
-            }
-            let mut u_ligs = u_nbs.clone();
-            if u_ligs.len() == 1 && self.implicit_h_count(u) > 0 {
-                u_ligs.push(SMILES_BRACKET_H_SENTINEL);
-            }
-            let mut v_ligs = v_nbs.clone();
-            if v_ligs.len() == 1 && self.implicit_h_count(v) > 0 {
-                v_ligs.push(SMILES_BRACKET_H_SENTINEL);
-            }
-            if u_ligs.len() != 2 || v_ligs.len() != 2 {
-                continue;
-            }
-            let Some(u_prios) = rank_cip_ligands(self, &adj, u, &u_ligs) else {
-                continue;
-            };
-            let Some(v_prios) = rank_cip_ligands(self, &adj, v, &v_ligs) else {
-                continue;
-            };
-            let u_hi = u_ligs[u_prios.iter().position(|&p| p == 0).unwrap()];
-            let v_hi = v_ligs[v_prios.iter().position(|&p| p == 0).unwrap()];
+        }
 
-            // First check SMILES slash/backslash directional markers.
-            let ez_smiles = perceive_ez_from_smiles_dir(self, &adj, u, v, u_hi, v_hi);
-            if let Some(ch) = ez_smiles {
-                stereo.bond_ez.insert(bi, ch);
-                continue;
+        // Iteratively perceive tetrahedral (R/S/r/s) and double-bond (E/Z) stereocenters
+        // using IUPAC 2013 P-92.1.4 Rules 1a, 1b, 2, 3, 4a, 4b, and 5 (Hanson et al., JCIM 2018).
+        for pass in 0..4 {
+            let allow_rule45 = pass >= 1;
+            let mut changed = false;
+
+            // 1. Tetrahedral stereocenters.
+            for center in 0..n {
+                if stereo.atom_rs.contains_key(&center) {
+                    continue;
+                }
+                let atom = &self.atoms[center];
+                if adj[center].len() + self.implicit_h_count(center) as usize != 4 {
+                    continue;
+                }
+                let nbs: Vec<usize> = adj[center].iter().map(|&(v, _)| v).collect();
+                if nbs.len() < 3 || nbs.len() > 4 {
+                    continue;
+                }
+                let has_implicit_h = nbs.len() == 3;
+                let mut ligand_ids: Vec<usize> = nbs;
+                if has_implicit_h {
+                    ligand_ids.push(SMILES_BRACKET_H_SENTINEL);
+                }
+                let Some((prios, is_pseudo)) =
+                    rank_cip_ligands_full(self, &adj, center, &ligand_ids, &stereo, allow_rule45)
+                else {
+                    continue;
+                };
+                let rs = match atom.stereo_tag {
+                    AtomStereoTag::TetrahedralCw | AtomStereoTag::TetrahedralCcw
+                        if !atom.smiles_neighbor_order.is_empty() =>
+                    {
+                        let mut ordered = atom.smiles_neighbor_order.clone();
+                        if has_implicit_h && !ordered.contains(&SMILES_BRACKET_H_SENTINEL) {
+                            ordered.push(SMILES_BRACKET_H_SENTINEL);
+                        }
+                        ordered.retain(|x| ligand_ids.contains(x));
+                        if ordered.len() != 4 {
+                            None
+                        } else {
+                            let mut rank_of = HashMap::new();
+                            for (i, &lid) in ligand_ids.iter().enumerate() {
+                                rank_of.insert(lid, prios[i]);
+                            }
+                            let seq: Vec<usize> = ordered.iter().map(|x| rank_of[x]).collect();
+                            let parity = permutation_parity(&seq);
+                            let cw = atom.stereo_tag == AtomStereoTag::TetrahedralCw;
+                            let is_r = cw ^ parity;
+                            Some(match (is_r, is_pseudo) {
+                                (true, false) => 'R',
+                                (false, false) => 'S',
+                                (true, true) => 'r',
+                                (false, true) => 's',
+                            })
+                        }
+                    }
+                    _ => perceive_rs_from_2d_wedges(self, &adj, center, &ligand_ids, &prios)
+                        .map(|c| if is_pseudo { c.to_ascii_lowercase() } else { c }),
+                };
+                if let Some(ch) = rs {
+                    stereo.atom_rs.insert(center, ch);
+                    changed = true;
+                }
             }
-            // Fall back to 2D coordinates.
-            if u_hi != SMILES_BRACKET_H_SENTINEL && v_hi != SMILES_BRACKET_H_SENTINEL {
-                let ax = self.atoms[u].x;
-                let ay = self.atoms[u].y;
-                let bx = self.atoms[v].x;
-                let by = self.atoms[v].y;
-                let dx = bx - ax;
-                let dy = by - ay;
-                if dx * dx + dy * dy > 1e-8 {
-                    let s1 = dx * (self.atoms[u_hi].y - ay) - dy * (self.atoms[u_hi].x - ax);
-                    let s2 = dx * (self.atoms[v_hi].y - ay) - dy * (self.atoms[v_hi].x - ax);
-                    if s1.abs() > 1e-6 && s2.abs() > 1e-6 {
-                        stereo
-                            .bond_ez
-                            .insert(bi, if s1 * s2 > 0.0 { 'Z' } else { 'E' });
+
+            // 2. Double-bond (E)/(Z) stereochemistry.
+            for (bi, b) in self.bonds.iter().enumerate() {
+                if stereo.bond_ez.contains_key(&bi) || b.order != 2 || b.aromatic {
+                    continue;
+                }
+                if b.stereo == BondStereoTag::Either {
+                    continue;
+                }
+                let u = b.a;
+                let v = b.b;
+                let u_nbs: Vec<usize> =
+                    adj[u].iter().map(|&(x, _)| x).filter(|&x| x != v).collect();
+                let v_nbs: Vec<usize> =
+                    adj[v].iter().map(|&(x, _)| x).filter(|&x| x != u).collect();
+                if u_nbs.is_empty() || v_nbs.is_empty() || u_nbs.len() > 2 || v_nbs.len() > 2 {
+                    continue;
+                }
+                let mut u_ligs = u_nbs;
+                if u_ligs.len() == 1 && self.implicit_h_count(u) > 0 {
+                    u_ligs.push(SMILES_BRACKET_H_SENTINEL);
+                }
+                let mut v_ligs = v_nbs;
+                if v_ligs.len() == 1 && self.implicit_h_count(v) > 0 {
+                    v_ligs.push(SMILES_BRACKET_H_SENTINEL);
+                }
+                if u_ligs.len() != 2 || v_ligs.len() != 2 {
+                    continue;
+                }
+                let Some((u_prios, _)) =
+                    rank_cip_ligands_full(self, &adj, u, &u_ligs, &stereo, allow_rule45)
+                else {
+                    continue;
+                };
+                let Some((v_prios, _)) =
+                    rank_cip_ligands_full(self, &adj, v, &v_ligs, &stereo, allow_rule45)
+                else {
+                    continue;
+                };
+                let u_hi = u_ligs[u_prios.iter().position(|&p| p == 0).unwrap()];
+                let v_hi = v_ligs[v_prios.iter().position(|&p| p == 0).unwrap()];
+
+                let ez_smiles = perceive_ez_from_smiles_dir(self, &adj, u, v, u_hi, v_hi);
+                if let Some(ch) = ez_smiles {
+                    stereo.bond_ez.insert(bi, ch);
+                    changed = true;
+                    continue;
+                }
+                if u_hi != SMILES_BRACKET_H_SENTINEL && v_hi != SMILES_BRACKET_H_SENTINEL {
+                    let ax = self.atoms[u].x;
+                    let ay = self.atoms[u].y;
+                    let bx = self.atoms[v].x;
+                    let by = self.atoms[v].y;
+                    let dx = bx - ax;
+                    let dy = by - ay;
+                    if dx * dx + dy * dy > 1e-8 {
+                        let s1 = dx * (self.atoms[u_hi].y - ay) - dy * (self.atoms[u_hi].x - ax);
+                        let s2 = dx * (self.atoms[v_hi].y - ay) - dy * (self.atoms[v_hi].x - ax);
+                        if s1.abs() > 1e-6 && s2.abs() > 1e-6 {
+                            stereo
+                                .bond_ez
+                                .insert(bi, if s1 * s2 > 0.0 { 'Z' } else { 'E' });
+                            changed = true;
+                        }
                     }
                 }
+            }
+
+            if !changed && allow_rule45 {
+                break;
             }
         }
 
@@ -2611,209 +2629,473 @@ fn write_ring_num(num: usize, out: &mut String) {
     }
 }
 
-fn cip_atom_mass_key(atom: &AnalytAtom) -> (u8, u16) {
-    let z = atomic_number(&atom.element);
-    let mass = atom.isotope.unwrap_or_else(|| {
-        if atom.element == "D" {
-            2
-        } else if atom.element == "T" {
-            3
-        } else {
-            0
-        }
-    });
-    (z, mass)
+const MAX_CIP_NODES: usize = 4096;
+
+#[derive(Clone)]
+struct DigraphNode {
+    orig_atom: Option<usize>,
+    z: u8,
+    mass: u16,
+    root_dist: usize,
+    is_dup: bool,
+    children: Vec<DigraphNode>,
 }
 
+fn nominal_cip_mass(atom: &AnalytAtom) -> u16 {
+    if let Some(iso) = atom.isotope {
+        return iso;
+    }
+    match atom.element.as_str() {
+        "H" => 1,
+        "D" => 2,
+        "T" => 3,
+        "B" => 11,
+        "C" => 12,
+        "N" => 14,
+        "O" => 16,
+        "F" => 19,
+        "Si" => 28,
+        "P" => 31,
+        "S" => 32,
+        "Cl" => 35,
+        "As" => 75,
+        "Se" => 79,
+        "Br" => 80,
+        "I" => 127,
+        _ => u16::from(atomic_number(&atom.element)) * 2,
+    }
+}
+
+fn make_dup_leaf(mol: &AnalytMol, atom_idx: usize, root_dist: usize) -> DigraphNode {
+    let a = &mol.atoms[atom_idx];
+    let phantoms = (0..3)
+        .map(|_| DigraphNode {
+            orig_atom: None,
+            z: 0,
+            mass: 0,
+            root_dist: root_dist + 1,
+            is_dup: true,
+            children: Vec::new(),
+        })
+        .collect();
+    DigraphNode {
+        orig_atom: Some(atom_idx),
+        z: atomic_number(&a.element),
+        mass: nominal_cip_mass(a),
+        root_dist,
+        is_dup: true,
+        children: phantoms,
+    }
+}
+
+fn make_h_leaf(root_dist: usize) -> DigraphNode {
+    DigraphNode {
+        orig_atom: None,
+        z: 1,
+        mass: 1,
+        root_dist,
+        is_dup: false,
+        children: Vec::new(),
+    }
+}
+
+fn build_cip_digraph(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    u: usize,
+    prev: usize,
+    entry_order: u8,
+    path: &mut Vec<usize>,
+    budget: &mut usize,
+) -> DigraphNode {
+    let a = &mol.atoms[u];
+    let depth = path.len() - 1;
+    let mut children = Vec::new();
+    if *budget > 0 {
+        *budget -= 1;
+        // Back-duplicate atoms for multiple bond entered from prev (P-92.1.4.2.2).
+        for _ in 1..entry_order.max(1) {
+            children.push(make_dup_leaf(mol, prev, depth.saturating_sub(1)));
+        }
+        for &(nb, bi) in &adj[u] {
+            if nb == prev || *budget == 0 {
+                continue;
+            }
+            let order = mol.bonds[bi].order.max(1);
+            if let Some(anc_pos) = path.iter().position(|&x| x == nb) {
+                for _ in 0..order {
+                    children.push(make_dup_leaf(mol, nb, anc_pos));
+                }
+            } else {
+                path.push(nb);
+                let child = build_cip_digraph(mol, adj, nb, u, order, path, budget);
+                path.pop();
+                children.push(child);
+                for _ in 1..order {
+                    children.push(make_dup_leaf(mol, nb, depth + 1));
+                }
+            }
+        }
+        let ih = mol.implicit_h_count(u);
+        for _ in 0..ih {
+            children.push(make_h_leaf(depth + 1));
+        }
+    }
+    DigraphNode {
+        orig_atom: Some(u),
+        z: atomic_number(&a.element),
+        mass: nominal_cip_mass(a),
+        root_dist: depth,
+        is_dup: false,
+        children,
+    }
+}
+
+/// Compare two CIP digraph trees using a breadth-first hierarchical group queue
+/// (Hanson et al., JCIM 2018, 58, 1755–1765; IUPAC 2013 P-92.1.4.2).
+fn compare_digraph_bfs(
+    a: &DigraphNode,
+    b: &DigraphNode,
+    key_fn: impl Fn(&DigraphNode) -> (u8, usize, u16) + Copy,
+) -> std::cmp::Ordering {
+    let mut qa: Vec<Vec<&DigraphNode>> = vec![vec![a]];
+    let mut qb: Vec<Vec<&DigraphNode>> = vec![vec![b]];
+    while !qa.is_empty() || !qb.is_empty() {
+        let mut next_a: Vec<Vec<&DigraphNode>> = Vec::new();
+        let mut next_b: Vec<Vec<&DigraphNode>> = Vec::new();
+        let max_g = qa.len().max(qb.len());
+        for g in 0..max_g {
+            let ga = qa.get(g).map(Vec::as_slice).unwrap_or(&[]);
+            let gb = qb.get(g).map(Vec::as_slice).unwrap_or(&[]);
+            let mut sa: Vec<&DigraphNode> = ga.to_vec();
+            let mut sb: Vec<&DigraphNode> = gb.to_vec();
+            sa.sort_by_key(|nd| std::cmp::Reverse(key_fn(nd)));
+            sb.sort_by_key(|nd| std::cmp::Reverse(key_fn(nd)));
+            let max_i = sa.len().max(sb.len());
+            for i in 0..max_i {
+                let ka = sa.get(i).map(|nd| key_fn(nd));
+                let kb = sb.get(i).map(|nd| key_fn(nd));
+                let ord = kb.cmp(&ka);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            let mut ia = 0usize;
+            let mut ib = 0usize;
+            while ia < sa.len() || ib < sb.len() {
+                let k_cur = key_fn(sa[ia]);
+                let mut ca: Vec<&DigraphNode> = Vec::new();
+                while ia < sa.len() && key_fn(sa[ia]) == k_cur {
+                    ca.extend(sa[ia].children.iter());
+                    ia += 1;
+                }
+                let mut cb: Vec<&DigraphNode> = Vec::new();
+                while ib < sb.len() && key_fn(sb[ib]) == k_cur {
+                    cb.extend(sb[ib].children.iter());
+                    ib += 1;
+                }
+                if !ca.is_empty() || !cb.is_empty() {
+                    next_a.push(ca);
+                    next_b.push(cb);
+                }
+            }
+        }
+        qa = next_a;
+        qb = next_b;
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn compare_rule_1a(a: &DigraphNode, b: &DigraphNode) -> std::cmp::Ordering {
+    compare_digraph_bfs(a, b, |nd| (nd.z, 0, 0))
+}
+
+fn compare_rule_1b(a: &DigraphNode, b: &DigraphNode) -> std::cmp::Ordering {
+    compare_digraph_bfs(a, b, |nd| {
+        if nd.is_dup {
+            (nd.z, usize::MAX - nd.root_dist, 0)
+        } else {
+            (nd.z, 0, 0)
+        }
+    })
+}
+
+fn compare_rule_2(a: &DigraphNode, b: &DigraphNode) -> std::cmp::Ordering {
+    compare_digraph_bfs(a, b, |nd| (nd.z, 0, nd.mass))
+}
+
+fn collect_ez_seq(mol: &AnalytMol, nd: &DigraphNode, stereo: &PerceivedStereo, out: &mut Vec<u8>) {
+    for ch in &nd.children {
+        if let (Some(u), Some(v)) = (nd.orig_atom, ch.orig_atom) {
+            if !ch.is_dup {
+                if let Some(bi) = mol.bond_between(u, v) {
+                    if let Some(&ez) = stereo.bond_ez.get(&bi) {
+                        out.push(if ez == 'Z' { 2 } else { 1 });
+                    }
+                }
+            }
+        }
+        collect_ez_seq(mol, ch, stereo, out);
+    }
+}
+
+fn compare_rule_3(
+    mol: &AnalytMol,
+    a: &DigraphNode,
+    b: &DigraphNode,
+    stereo: &PerceivedStereo,
+) -> std::cmp::Ordering {
+    let mut ea = Vec::new();
+    let mut eb = Vec::new();
+    collect_ez_seq(mol, a, stereo, &mut ea);
+    collect_ez_seq(mol, b, stereo, &mut eb);
+    eb.cmp(&ea)
+}
+
+fn collect_stereo_descs(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    nd: &DigraphNode,
+    stereo: &PerceivedStereo,
+    parent_atom: Option<usize>,
+    out: &mut Vec<(usize, Option<char>)>,
+) {
+    if let Some(u) = nd.orig_atom {
+        if !nd.is_dup && adj[u].len() + mol.implicit_h_count(u) as usize == 4 {
+            let desc = stereo
+                .atom_rs
+                .get(&u)
+                .copied()
+                .filter(|c| c.is_ascii_uppercase())
+                .or_else(|| compute_aux_rs(mol, adj, u, parent_atom, stereo));
+            if desc.is_some() {
+                out.push((nd.root_dist, desc));
+            }
+        }
+    }
+    let mut sorted_children: Vec<&DigraphNode> = nd.children.iter().collect();
+    sorted_children.sort_by(|a, b| {
+        compare_rule_1a(a, b)
+            .then_with(|| compare_rule_1b(a, b))
+            .then_with(|| compare_rule_2(a, b))
+    });
+    for ch in sorted_children {
+        collect_stereo_descs(mol, adj, ch, stereo, nd.orig_atom, out);
+    }
+}
+
+fn compute_aux_rs(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    u: usize,
+    anchor_parent: Option<usize>,
+    stereo: &PerceivedStereo,
+) -> Option<char> {
+    let atom = &mol.atoms[u];
+    let nbs: Vec<usize> = adj[u].iter().map(|&(v, _)| v).collect();
+    if nbs.len() < 3 || nbs.len() > 4 {
+        return None;
+    }
+    let has_implicit_h = nbs.len() == 3;
+    let mut ligs = nbs;
+    if has_implicit_h {
+        ligs.push(SMILES_BRACKET_H_SENTINEL);
+    }
+    let trees: Vec<DigraphNode> = ligs
+        .iter()
+        .map(|&lid| {
+            if lid == SMILES_BRACKET_H_SENTINEL {
+                make_h_leaf(1)
+            } else {
+                let mut budget = 256usize;
+                let mut path = vec![u, lid];
+                let entry_ord = mol
+                    .bond_between(u, lid)
+                    .map_or(1, |bi| mol.bonds[bi].order.max(1));
+                build_cip_digraph(mol, adj, lid, u, entry_ord, &mut path, &mut budget)
+            }
+        })
+        .collect();
+    let cmp_aux = |i: usize, j: usize| -> std::cmp::Ordering {
+        let ai = ligs[i] == anchor_parent.unwrap_or(usize::MAX - 2);
+        let aj = ligs[j] == anchor_parent.unwrap_or(usize::MAX - 2);
+        if ai != aj {
+            return aj.cmp(&ai);
+        }
+        compare_rule_1a(&trees[i], &trees[j])
+            .then_with(|| compare_rule_1b(&trees[i], &trees[j]))
+            .then_with(|| compare_rule_2(&trees[i], &trees[j]))
+            .then_with(|| compare_rule_3(mol, &trees[i], &trees[j], stereo))
+    };
+    let mut order: Vec<usize> = (0..ligs.len()).collect();
+    order.sort_by(|&a, &b| cmp_aux(a, b));
+    for w in 1..order.len() {
+        if cmp_aux(order[w - 1], order[w]) == std::cmp::Ordering::Equal {
+            return None;
+        }
+    }
+    let mut prios = vec![0usize; ligs.len()];
+    for (r, &idx) in order.iter().enumerate() {
+        prios[idx] = r;
+    }
+    match atom.stereo_tag {
+        AtomStereoTag::TetrahedralCw | AtomStereoTag::TetrahedralCcw
+            if !atom.smiles_neighbor_order.is_empty() =>
+        {
+            let mut ordered = atom.smiles_neighbor_order.clone();
+            if has_implicit_h && !ordered.contains(&SMILES_BRACKET_H_SENTINEL) {
+                ordered.push(SMILES_BRACKET_H_SENTINEL);
+            }
+            ordered.retain(|x| ligs.contains(x));
+            if ordered.len() != 4 {
+                return None;
+            }
+            let mut rank_of = HashMap::new();
+            for (i, &lid) in ligs.iter().enumerate() {
+                rank_of.insert(lid, prios[i]);
+            }
+            let seq: Vec<usize> = ordered.iter().map(|x| rank_of[x]).collect();
+            let parity = permutation_parity(&seq);
+            let cw = atom.stereo_tag == AtomStereoTag::TetrahedralCw;
+            Some(if cw ^ parity { 'R' } else { 'S' })
+        }
+        _ => perceive_rs_from_2d_wedges(mol, adj, u, &ligs, &prios),
+    }
+}
+
+fn compare_rules_4_5(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    a: &DigraphNode,
+    b: &DigraphNode,
+    stereo: &PerceivedStereo,
+    center: usize,
+) -> (std::cmp::Ordering, bool) {
+    let mut da = Vec::new();
+    let mut db = Vec::new();
+    collect_stereo_descs(mol, adj, a, stereo, Some(center), &mut da);
+    collect_stereo_descs(mol, adj, b, stereo, Some(center), &mut db);
+    let va: Vec<char> = da.iter().filter_map(|&(_, d)| d).collect();
+    let vb: Vec<char> = db.iter().filter_map(|&(_, d)| d).collect();
+    if va.is_empty() && vb.is_empty() {
+        return (std::cmp::Ordering::Equal, false);
+    }
+    if va.is_empty() != vb.is_empty() {
+        return (vb.len().cmp(&va.len()), false);
+    }
+    let min_len = va.len().min(vb.len());
+    let all_flipped = va.len() == vb.len()
+        && va
+            .iter()
+            .zip(vb.iter())
+            .all(|(&x, &y)| x != y && matches!((x, y), ('R', 'S') | ('S', 'R')));
+    if all_flipped {
+        // IUPAC 2013 Rule 5: R (ASCII 82) > S (ASCII 83), so smaller ASCII sorts first!
+        return (va[0].cmp(&vb[0]), true);
+    }
+    let ref_a = va[0];
+    let ref_b = vb[0];
+    let like_a: Vec<u8> = va[..min_len]
+        .iter()
+        .map(|&c| if c == ref_a { 1 } else { 0 })
+        .collect();
+    let like_b: Vec<u8> = vb[..min_len]
+        .iter()
+        .map(|&c| if c == ref_b { 1 } else { 0 })
+        .collect();
+    let ord_4b = like_b.cmp(&like_a);
+    if ord_4b != std::cmp::Ordering::Equal {
+        return (ord_4b, false);
+    }
+    for i in 0..min_len {
+        if va[i] != vb[i] {
+            return (va[i].cmp(&vb[i]), false);
+        }
+    }
+    (vb.len().cmp(&va.len()), false)
+}
+
+fn rank_cip_ligands_full(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    center: usize,
+    ligands: &[usize],
+    stereo: &PerceivedStereo,
+    allow_rule45: bool,
+) -> Option<(Vec<usize>, bool)> {
+    let k = ligands.len();
+    let trees: Vec<DigraphNode> = ligands
+        .iter()
+        .map(|&lid| {
+            if lid == SMILES_BRACKET_H_SENTINEL {
+                make_h_leaf(1)
+            } else {
+                let mut budget = MAX_CIP_NODES;
+                let mut path = vec![center, lid];
+                let entry_ord = mol
+                    .bond_between(center, lid)
+                    .map_or(1, |bi| mol.bonds[bi].order.max(1));
+                build_cip_digraph(mol, adj, lid, center, entry_ord, &mut path, &mut budget)
+            }
+        })
+        .collect();
+
+    let mut used_rule5 = false;
+    let cmp_pair = |i: usize, j: usize| -> (std::cmp::Ordering, bool) {
+        let o1a = compare_rule_1a(&trees[i], &trees[j]);
+        if o1a != std::cmp::Ordering::Equal {
+            return (o1a, false);
+        }
+        let o1b = compare_rule_1b(&trees[i], &trees[j]);
+        if o1b != std::cmp::Ordering::Equal {
+            return (o1b, false);
+        }
+        let o2 = compare_rule_2(&trees[i], &trees[j]);
+        if o2 != std::cmp::Ordering::Equal {
+            return (o2, false);
+        }
+        let o3 = compare_rule_3(mol, &trees[i], &trees[j], stereo);
+        if o3 != std::cmp::Ordering::Equal {
+            return (o3, false);
+        }
+        if allow_rule45 {
+            return compare_rules_4_5(mol, adj, &trees[i], &trees[j], stereo, center);
+        }
+        (std::cmp::Ordering::Equal, false)
+    };
+
+    let mut sorted: Vec<usize> = (0..k).collect();
+    sorted.sort_by(|&a, &b| cmp_pair(a, b).0);
+    for w in 1..k {
+        let (ord, r5) = cmp_pair(sorted[w - 1], sorted[w]);
+        if ord == std::cmp::Ordering::Equal {
+            return None;
+        }
+        used_rule5 |= r5;
+    }
+    let mut prios = vec![0usize; k];
+    for (rank, &idx) in sorted.iter().enumerate() {
+        prios[idx] = rank;
+    }
+    Some((prios, used_rule5))
+}
+
+#[allow(dead_code)]
 fn rank_cip_ligands(
     mol: &AnalytMol,
     adj: &[Vec<(usize, usize)>],
     center: usize,
     ligands: &[usize],
 ) -> Option<Vec<usize>> {
-    let k = ligands.len();
-    // IUPAC 2013 P-92.1.4 CIP hierarchical digraph expansion:
-    // - Multiple bonds expand to real atom + (order - 1) duplicate terminal atoms.
-    // - Duplicate atoms (from multiple bonds or ring closures) carry 3 phantom (Z=0, mass=0) leaves.
-    // - Implicit hydrogens are included as terminal (Z=1, mass=0) leaves.
-    #[derive(Clone)]
-    struct Node {
-        atom: usize,
-        prev: usize,
-        is_dup: bool,
-        is_phantom: bool,
-        is_h: bool,
-        path: Vec<usize>,
-    }
-    let mut frontiers: Vec<Vec<Node>> = ligands
-        .iter()
-        .map(|&lid| {
-            if lid == SMILES_BRACKET_H_SENTINEL {
-                vec![Node {
-                    atom: usize::MAX,
-                    prev: center,
-                    is_dup: false,
-                    is_phantom: false,
-                    is_h: true,
-                    path: vec![center],
-                }]
-            } else {
-                vec![Node {
-                    atom: lid,
-                    prev: center,
-                    is_dup: false,
-                    is_phantom: false,
-                    is_h: false,
-                    path: vec![center, lid],
-                }]
-            }
-        })
-        .collect();
-    let mut sigs: Vec<Vec<Vec<(u8, u16)>>> = vec![Vec::new(); k];
-
-    for _depth in 0..8 {
-        for i in 0..k {
-            let mut sphere_keys: Vec<(u8, u16)> = frontiers[i]
-                .iter()
-                .map(|nd| {
-                    if nd.is_phantom {
-                        (0, 0)
-                    } else if nd.is_h {
-                        (1, 0)
-                    } else {
-                        cip_atom_mass_key(&mol.atoms[nd.atom])
-                    }
-                })
-                .collect();
-            sphere_keys.sort_unstable_by(|a, b| b.cmp(a));
-            sigs[i].push(sphere_keys);
-        }
-        let mut sorted = (0..k).collect::<Vec<_>>();
-        sorted.sort_by(|&a, &b| compare_cip_sigs(&sigs[a], &sigs[b]));
-        let mut all_distinct = true;
-        for w in 1..k {
-            if compare_cip_sigs(&sigs[sorted[w - 1]], &sigs[sorted[w]]) == std::cmp::Ordering::Equal
-            {
-                all_distinct = false;
-                break;
-            }
-        }
-        if all_distinct {
-            let mut prios = vec![0usize; k];
-            for (rank, &idx) in sorted.iter().enumerate() {
-                prios[idx] = rank;
-            }
-            return Some(prios);
-        }
-        let mut any_next = false;
-        for f in &mut frontiers {
-            let mut next = Vec::new();
-            for nd in f.iter() {
-                if nd.is_phantom || nd.is_h {
-                    continue;
-                }
-                if nd.is_dup {
-                    // Duplicate atoms terminate with 3 phantom (Z=0, mass=0) atoms per P-92.1.4.2.
-                    for _ in 0..3 {
-                        next.push(Node {
-                            atom: usize::MAX,
-                            prev: nd.atom,
-                            is_dup: false,
-                            is_phantom: true,
-                            is_h: false,
-                            path: Vec::new(),
-                        });
-                    }
-                    continue;
-                }
-                let a = nd.atom;
-                for &(nb, bi) in &adj[a] {
-                    if nb == nd.prev {
-                        continue;
-                    }
-                    // Ring closure back to an already-visited ancestor along this branch path:
-                    // terminate at a duplicate atom of that ancestor per P-92.1.4.2.
-                    if nd.path.contains(&nb) {
-                        let order = mol.bonds[bi].order.max(1);
-                        for _ in 0..order {
-                            next.push(Node {
-                                atom: nb,
-                                prev: a,
-                                is_dup: true,
-                                is_phantom: false,
-                                is_h: false,
-                                path: Vec::new(),
-                            });
-                        }
-                        continue;
-                    }
-                    let mut child_path = nd.path.clone();
-                    child_path.push(nb);
-                    let order = mol.bonds[bi].order.max(1);
-                    next.push(Node {
-                        atom: nb,
-                        prev: a,
-                        is_dup: false,
-                        is_phantom: false,
-                        is_h: false,
-                        path: child_path,
-                    });
-                    for _ in 1..order {
-                        next.push(Node {
-                            atom: nb,
-                            prev: a,
-                            is_dup: true,
-                            is_phantom: false,
-                            is_h: false,
-                            path: Vec::new(),
-                        });
-                    }
-                }
-                let ih = mol.implicit_h_count(a);
-                for _ in 0..ih {
-                    next.push(Node {
-                        atom: usize::MAX,
-                        prev: a,
-                        is_dup: false,
-                        is_phantom: false,
-                        is_h: true,
-                        path: Vec::new(),
-                    });
-                }
-            }
-            if !next.is_empty() {
-                any_next = true;
-            }
-            *f = next;
-        }
-        if !any_next {
-            break;
-        }
-    }
-
-    let mut sorted = (0..k).collect::<Vec<_>>();
-    sorted.sort_by(|&a, &b| compare_cip_sigs(&sigs[a], &sigs[b]));
-    for w in 1..k {
-        if compare_cip_sigs(&sigs[sorted[w - 1]], &sigs[sorted[w]]) == std::cmp::Ordering::Equal {
-            return None;
-        }
-    }
-    let mut prios = vec![0usize; k];
-    for (rank, &idx) in sorted.iter().enumerate() {
-        prios[idx] = rank;
-    }
-    Some(prios)
-}
-
-fn compare_cip_sigs(a: &[Vec<(u8, u16)>], b: &[Vec<(u8, u16)>]) -> std::cmp::Ordering {
-    for (sa, sb) in a.iter().zip(b.iter()) {
-        // Higher atomic number / isotope mass sorts first (smaller rank index).
-        let ord = sb.cmp(sa);
-        if ord != std::cmp::Ordering::Equal {
-            return ord;
-        }
-    }
-    b.len().cmp(&a.len())
+    rank_cip_ligands_full(
+        mol,
+        adj,
+        center,
+        ligands,
+        &PerceivedStereo::default(),
+        false,
+    )
+    .map(|(p, _)| p)
 }
 
 fn permutation_parity(seq: &[usize]) -> bool {

@@ -1187,7 +1187,7 @@ pub fn compute_phys_chem_props(mol: &AnalytMol) -> Result<PhysChemProps, String>
     let (clogp, molar_refractivity) = wildman_crippen_logp_mr(mol, &adj, &arom_atoms);
     let tpsa = ertl_tpsa(mol, &adj, &arom_atoms, &arom_bonds, &rings);
     let (hbd, hba) = hbond_counts(mol, &adj);
-    let rotatable_bonds = count_rotatable_bonds(mol, &adj, &arom_bonds, &ring_bonds);
+    let rotatable_bonds = count_rotatable_bonds(mol, &adj, &arom_atoms, &arom_bonds, &ring_bonds);
 
     let heavy_count = mol
         .atoms
@@ -1581,6 +1581,7 @@ fn hbond_counts(mol: &AnalytMol, _adj: &[Vec<(usize, usize)>]) -> (usize, usize)
 fn count_rotatable_bonds(
     mol: &AnalytMol,
     adj: &[Vec<(usize, usize)>],
+    arom_atoms: &[bool],
     arom_bonds: &[bool],
     ring_bonds: &[bool],
 ) -> usize {
@@ -1617,7 +1618,7 @@ fn count_rotatable_bonds(
         false
     };
     let is_resonance_locked = |c: usize, het: usize| -> bool {
-        if mol.atoms[c].element != "C" {
+        if mol.atoms[c].element != "C" || arom_atoms[c] {
             return false;
         }
         let c_nbs = heavy_nbs(c);

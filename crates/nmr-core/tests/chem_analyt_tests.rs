@@ -2062,7 +2062,7 @@ fn r3_blocker1_iupac_no_wrong_names_and_round_trip() {
         ),
         (
             "OC[C@H]1O[C@@H](O)[C@H](O)[C@@H](O)[C@@H]1O",
-            "(2R,3R,4S,5R,6R)-6-(hydroxymethyl)oxane-2,3,4,5-tetrol",
+            "(2R,3R,4S,5S,6R)-6-(hydroxymethyl)oxane-2,3,4,5-tetrol",
         ),
     ] {
         let mol = AnalytMol::from_smiles(smi).unwrap();
@@ -2105,6 +2105,55 @@ fn r3_blocker1_iupac_no_wrong_names_and_round_trip() {
         "R4 #319 8-class IUPAC failures:\n{}",
         r4_ext_fails.join("\n")
     );
+}
+
+#[test]
+fn r5_blocker1_cip_p92_1_4_and_rotbonds_arom() {
+    // All 5 R4 CIP cases (Rules 1a, 1b, 2, 3, 4a, 4b, 5 pseudoasymmetric r/s).
+    let cases: &[(&str, usize, char)] = &[
+        ("OC[C@H]1O[C@@H](O)[C@H](O)[C@@H](O)[C@@H]1O", 10, 'S'),
+        ("O=C1O[C@@H](CO)[C@H](O)[C@@H]1O", 6, 'R'),
+        (
+            "O=C(CO)[C@@H](O[C@@H]1O[C@H](CO)[C@H](O)[C@@H](O)[C@H]1O)[C@H](O)[C@@H](O)CO",
+            11,
+            'R',
+        ),
+        ("O[C@@H]([C@H]1OCOC[C@@H]1O)[C@@H]1OCOC[C@@H]1O", 1, 'R'),
+        ("O=C1N(CO)[C@H]2[C@H](N1CO)N(CO)C(=O)N2CO", 5, 'r'),
+        ("O=C1N(CO)[C@H]2[C@H](N1CO)N(CO)C(=O)N2CO", 6, 'r'),
+    ];
+    let mut cip_fails = Vec::new();
+    for &(smi, idx, exp) in cases {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        let st = mol.perceive_cip_stereo();
+        let got = st.atom_rs.get(&idx).copied();
+        if got != Some(exp) {
+            cip_fails.push(format!(
+                "{smi} atom[{idx}]: got {got:?} vs '{exp}' (all={:?})",
+                st.atom_rs
+            ));
+        }
+    }
+    assert!(
+        cip_fails.is_empty(),
+        "R5 P-92.1.4 CIP failures:\n{}",
+        cip_fails.join("\n")
+    );
+
+    // Quick 1-line RotBonds bonus: aromatic c excluded from [CD3](=[N,O,S])-!@[#7,O,S!D1].
+    for (smi, exp_rb) in [
+        ("CNc1ncnc2c1cnn2C", 1),
+        ("CN(C)c1nc(N(C)C)c2cnn(C)c2n1", 2),
+        ("CSc1nc(C)nc(SC)n1", 2),
+    ] {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        let props = compute_phys_chem_props(&mol).unwrap();
+        assert_eq!(
+            props.rotatable_bonds, exp_rb,
+            "{smi} rotatable_bonds: got {} vs {exp_rb}",
+            props.rotatable_bonds
+        );
+    }
 }
 
 #[test]
