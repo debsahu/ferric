@@ -549,21 +549,8 @@ pub fn synthesize_1d_nmr(pred: &NmrPrediction, opts: &Synthesize1dOptions) -> Sp
         }
     }
 
-    if opts.include_solvent_peaks && !pred.solvent.is_empty() {
-        let max_sig = y.iter().copied().fold(0.0_f64, f64::max).max(1.0);
-        for sp in residual_solvent_peaks(&pred.solvent, pred.nucleus, mhz) {
-            let fwhm = if sp.broad {
-                opts.broad_fwhm_hz
-            } else {
-                opts.fwhm_hz * 1.1
-            };
-            for (pos, rel) in sp.lines {
-                add_line(&mut y, pos, rel * max_sig * (fwhm / nuc_mhz), fwhm);
-            }
-        }
-    }
-
-    // Preserve unit-proton integral scaling (do not rescale peak max to 100.0).
+    // Build running integral curve from the analyte spectrum BEFORE adding solvent peaks
+    // so cumulative integral matches total analyte protons identically.
     let mut integral = Vec::with_capacity(n);
     let mut acc = 0.0;
     for (i, &val) in y.iter().enumerate() {
@@ -571,6 +558,20 @@ pub fn synthesize_1d_nmr(pred: &NmrPrediction, opts: &Synthesize1dOptions) -> Sp
             acc += 0.5 * (y[i - 1] + val) * dx;
         }
         integral.push(acc);
+    }
+
+    if opts.include_solvent_peaks && !pred.solvent.is_empty() {
+        // Keep residual solvent peaks clearly visible without distorting analyte integrals.
+        for sp in residual_solvent_peaks(&pred.solvent, pred.nucleus, mhz) {
+            let fwhm = if sp.broad {
+                opts.broad_fwhm_hz
+            } else {
+                opts.fwhm_hz * 1.1
+            };
+            for (pos, rel) in sp.lines {
+                add_line(&mut y, pos, rel * 0.04, fwhm);
+            }
+        }
     }
 
     Spectrum1d {

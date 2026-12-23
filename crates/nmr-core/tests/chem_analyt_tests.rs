@@ -26,11 +26,12 @@ use nmr_core::chem_analyt::mass_props::{
 use nmr_core::chem_analyt::nmr_predict::{
     acs_report_text, all_hose_codes, compute_multiplet_lines, details_table_tsv,
     embedded_hose_tables, fnv1a_code_hash, is_exchanging_solvent, parse_predictor_mode,
-    perceive_topological_env, predict_nmr_with_options_and_scaffolds, signal_quality,
-    student_t5_interval_68, student_t5_interval_95, student_t5_sigma_band,
-    try_embedded_hose_tables, try_predict_nmr_with_options_and_scaffolds, NmrNucleus,
-    NmrPredictOptions, NmrPrediction, NmrPredictorMode, NmrSignal, OnmrShiftTable, OnmrTables,
-    ShiftQuality, ShiftSource, SpinCoupling, STUDENT_T5_QUANTILE_68, STUDENT_T5_QUANTILE_95,
+    perceive_topological_env, predict_nmr_both_with_options_and_scaffolds,
+    predict_nmr_with_options_and_scaffolds, signal_quality, student_t5_interval_68,
+    student_t5_interval_95, student_t5_sigma_band, try_embedded_hose_tables,
+    try_predict_nmr_with_options_and_scaffolds, NmrNucleus, NmrPredictOptions, NmrPrediction,
+    NmrPredictorMode, NmrSignal, OnmrShiftTable, OnmrTables, ShiftQuality, ShiftSource,
+    SpinCoupling, STUDENT_T5_QUANTILE_68, STUDENT_T5_QUANTILE_95,
 };
 use nmr_core::chem_analyt::stoichiometry::{
     check_reaction_balance, format_stoich_amount, formula_molar_mass, is_inert_gas_condition,
@@ -1270,5 +1271,205 @@ fn r2_iupac_tpsa_1d_integral_and_stoich_contracts() {
     assert_eq!(
         parse_stoich_amount("0.98 g/mL", StoichField::Density),
         Some(0.98)
+    );
+}
+
+#[test]
+fn r2_probe_regressions_validate_tuple_order_solvents_j_reagents_additivity() {
+    // 1. OnmrTables::validate accepts single-sided solvent sub-table
+    let one_sided = OnmrTables {
+        c13: OnmrShiftTable::default(),
+        h1: OnmrShiftTable::default(),
+        solvent_c13: Some(OnmrShiftTable {
+            hashes: vec![1, 2],
+            shifts_centi_ppm: vec![7716, 12800],
+            sds_centi_ppm: vec![10, 20],
+            counts: vec![5, 3],
+        }),
+        solvent_h1: None,
+    };
+    one_sided.validate().unwrap();
+
+    // 2. Exchanging solvent parenthetical alias & OH group_label
+    assert!(is_exchanging_solvent("Methanol-d4 (CD3OD)"));
+    let eth = AnalytMol::from_smiles("CCO").unwrap();
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let h_cdcl3 = predict_nmr_with_options_and_scaffolds(
+        &eth,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &add_opts,
+        None,
+    );
+    assert!(h_cdcl3
+        .signals
+        .iter()
+        .any(|s| s.broad && s.group_label == "OH"));
+    assert!(h_cdcl3
+        .signals
+        .iter()
+        .all(|s| (0.25..=0.45).contains(&s.sd_ppm)));
+
+    // 3. predict_nmr_both returns (c13, h1) matching single-pass identically
+    let (bc, bh) =
+        predict_nmr_both_with_options_and_scaffolds(&eth, Some("CDCl3"), &add_opts, None);
+    let sc = predict_nmr_with_options_and_scaffolds(
+        &eth,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &add_opts,
+        None,
+    );
+    assert_eq!(bc.nucleus, NmrNucleus::C13);
+    assert_eq!(bh.nucleus, NmrNucleus::H1);
+    assert_eq!(bc.signals.len(), 2);
+    assert_eq!(bh.signals.len(), 3);
+    assert_eq!(bc.signals.len(), sc.signals.len());
+
+    // 4. 1D synthesis integral with include_solvent_peaks: true still equals 8.0
+    let syn_ea = synthesize_1d_nmr(
+        &NmrPrediction {
+            nucleus: NmrNucleus::H1,
+            solvent: "CDCl3".to_string(),
+            signals: vec![
+                NmrSignal {
+                    atoms: vec![0],
+                    shift_ppm: 4.12,
+                    nuclei: 2,
+                    couplings: Vec::new(),
+                    multiplet_lines: Vec::new(),
+                    broad: false,
+                    sd_ppm: 0.1,
+                    sphere_level: 5,
+                    group_label: "CH2".to_string(),
+                    hose_hash: String::new(),
+                    hose_code: String::new(),
+                    solvent: None,
+                    source: ShiftSource::Hose,
+                },
+                NmrSignal {
+                    atoms: vec![1],
+                    shift_ppm: 2.05,
+                    nuclei: 3,
+                    couplings: Vec::new(),
+                    multiplet_lines: Vec::new(),
+                    broad: false,
+                    sd_ppm: 0.1,
+                    sphere_level: 5,
+                    group_label: "CH3".to_string(),
+                    hose_hash: String::new(),
+                    hose_code: String::new(),
+                    solvent: None,
+                    source: ShiftSource::Hose,
+                },
+                NmrSignal {
+                    atoms: vec![2],
+                    shift_ppm: 1.26,
+                    nuclei: 3,
+                    couplings: Vec::new(),
+                    multiplet_lines: Vec::new(),
+                    broad: false,
+                    sd_ppm: 0.1,
+                    sphere_level: 5,
+                    group_label: "CH3".to_string(),
+                    hose_hash: String::new(),
+                    hose_code: String::new(),
+                    solvent: None,
+                    source: ShiftSource::Hose,
+                },
+            ],
+        },
+        &Synthesize1dOptions::default(),
+    );
+    let last_int = *syn_ea.integral.as_ref().unwrap().last().unwrap();
+    assert!(
+        (last_int - 8.0).abs() < 0.05,
+        "integral.last() = {last_int}"
+    );
+
+    // 5. Unsymmetric cis alkene 3J coupling ~10.5 Hz
+    let z_pent = AnalytMol::from_smiles("C/C=C\\CC").unwrap();
+    let hz = predict_nmr_with_options_and_scaffolds(&z_pent, NmrNucleus::H1, None, &add_opts, None);
+    let alk = hz.signals.iter().find(|s| s.group_label == "CH").unwrap();
+    assert!(
+        alk.couplings.iter().any(|c| (c.j_hz - 10.5).abs() < 0.5),
+        "expected ~10.5 Hz cis coupling, got {:?}",
+        alk.couplings
+    );
+
+    // 6. Reaction perception: y > arrow_y is ReagentAbove
+    let mut r1 = AnalytMol::from_smiles("O=C(O)c1ccccc1O").unwrap();
+    for a in &mut r1.atoms {
+        a.x -= 6.0;
+    }
+    let mut dmap = AnalytMol::from_smiles("CN(C)c1ccncc1").unwrap();
+    for a in &mut dmap.atoms {
+        a.x += 1.0;
+        a.y += 3.5;
+    }
+    let mut p1 = AnalytMol::from_smiles("CC(=O)Oc1ccccc1C(=O)O").unwrap();
+    for a in &mut p1.atoms {
+        a.x += 8.0;
+    }
+    let steps = perceive_reaction_canvas(
+        &[r1, dmap, p1],
+        &[],
+        &[ReactionArrow {
+            id: 1,
+            from: (-2.5, 0.0),
+            to: (4.5, 0.0),
+        }],
+    );
+    assert_eq!(steps[0].reagents_above.len(), 1);
+    assert_eq!(steps[0].reagents_above[0].role, ReactionRole::ReagentAbove);
+
+    // 7. IUPAC aryl ketone
+    let bap = AnalytMol::from_smiles("CC(=O)c1ccc(Br)cc1").unwrap();
+    assert_eq!(
+        mol_to_iupac_name(&bap).unwrap(),
+        "1-(4-bromophenyl)ethan-1-one"
+    );
+    assert_eq!(
+        mol_to_iupac_name(&AnalytMol::from_smiles("C1=CC2CCC1C2").unwrap()).unwrap(),
+        "bicyclo[2.2.1]hept-2-ene"
+    );
+
+    // 8. Core 13C additivity accuracy (Grant & Paul / Pretsch)
+    let c_shifts = |smi: &str| -> Vec<f64> {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::C13, None, &add_opts, None)
+            .signals
+            .into_iter()
+            .map(|s| s.shift_ppm)
+            .collect()
+    };
+    let eth_c = c_shifts("CCO");
+    assert!((eth_c[0] - 58.3).abs() < 2.5, "ethanol C1 = {}", eth_c[0]);
+    assert!((eth_c[1] - 18.4).abs() < 2.5, "ethanol C2 = {}", eth_c[1]);
+
+    let tbu_c = c_shifts("CC(C)(C)O");
+    assert!((tbu_c[0] - 68.9).abs() < 3.5, "t-BuOH C1 = {}", tbu_c[0]);
+    assert!((tbu_c[1] - 31.3).abs() < 3.5, "t-BuOH C2 = {}", tbu_c[1]);
+
+    let but_c = c_shifts("CCC#C");
+    assert!((but_c[0] - 85.0).abs() < 3.5, "1-butyne = {but_c:?}");
+    assert!((but_c[1] - 67.3).abs() < 3.5, "1-butyne = {but_c:?}");
+
+    let diox_c = c_shifts("C1COCO1");
+    assert!((diox_c[0] - 95.2).abs() < 4.5, "1,3-dioxolane = {diox_c:?}");
+    assert!((diox_c[1] - 64.8).abs() < 4.5, "1,3-dioxolane = {diox_c:?}");
+
+    let dfe_c = c_shifts("CC(F)F");
+    assert!(
+        (dfe_c[0] - 116.5).abs() < 4.5,
+        "1,1-difluoroethane = {dfe_c:?}"
+    );
+    assert!(
+        (dfe_c[1] - 20.5).abs() < 4.5,
+        "1,1-difluoroethane = {dfe_c:?}"
     );
 }

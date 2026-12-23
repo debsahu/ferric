@@ -228,7 +228,7 @@ fn classify_point_relative_to_arrow(pt: (f64, f64), arrow: &ReactionArrow) -> (R
         ReactionRole::Reactant
     } else if along > len {
         ReactionRole::Product
-    } else if perp <= 0.0 {
+    } else if perp >= 0.0 {
         ReactionRole::ReagentAbove
     } else {
         ReactionRole::ReagentBelow

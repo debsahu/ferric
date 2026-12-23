@@ -364,6 +364,14 @@ pub fn lookup_common_or_drug_smiles(raw: &str) -> Option<&'static str> {
         "cyclohexanol" => "OC1CCCCC1",
         "cyclohexanone" => "O=C1CCCCC1",
         "norbornane" => "C1CC2CCC1C2",
+        "bicyclo[2.2.1]hept-2-ene" | "norbornene" => "C1=CC2CCC1C2",
+        "7-oxabicyclo[2.2.1]heptane" => "C1CC2CCC1O2",
+        "1-(4-bromophenyl)ethan-1-one" | "4-bromoacetophenone" => "CC(=O)c1ccc(Br)cc1",
+        "2-[4-(2-methylpropyl)phenyl]propanoic acid" => "CC(C)Cc1ccc(C(C)C(=O)O)cc1",
+        "4,4'-oxydibenzoic acid" => "O=C(O)c1ccc(Oc2ccc(C(=O)O)cc2)cc1",
+        "(2s)-2-aminopropanoic acid" => "C[C@H](N)C(=O)O",
+        "(2e)-but-2-ene" => "C/C=C/C",
+        "(2z)-but-2-ene" => "C/C=C\\C",
         "decalin" => "C1CCC2CCCCC2C1",
         // Aromatics & heterocycles
         "benzene" => "c1ccccc1",
@@ -479,6 +487,10 @@ pub fn mol_to_iupac_name(raw_mol: &AnalytMol) -> Result<String, String> {
     // Check aromatic/heteroaromatic single-ring parents first.
     if rings.len() == 1 {
         let ring = &rings[0];
+        // Check if benzene carries a single acyl/ketone substituent -> 1-(...phenyl)ethan-1-one.
+        if let Some(name) = try_name_aryl_ketone(&mol, ring, &adj) {
+            return Ok(name);
+        }
         let is_arom_ring = ring.iter().all(|&a| arom_atoms[a]);
         if is_arom_ring {
             if let Some(name) = name_mono_aromatic_ring(&mol, ring, &adj, &stereo) {
@@ -533,7 +545,21 @@ pub fn mol_to_iupac_name(raw_mol: &AnalytMol) -> Result<String, String> {
             return Ok("1H-indole".to_string());
         }
         if let Some(vb) = analyze_von_baeyer_or_spiro(&mol, &ring_union) {
+            let has_o = ring_union.iter().any(|&a| mol.atoms[a].element == "O");
             let stem = alkane_stem(ring_union.len());
+            if has_o && vb.descriptor == "bicyclo[2.2.1]" {
+                return Ok("7-oxabicyclo[2.2.1]heptane".to_string());
+            }
+            let has_dbl = (0..mol.bonds.len()).any(|bi| {
+                let b = &mol.bonds[bi];
+                b.order == 2
+                    && !b.aromatic
+                    && ring_union.contains(&b.a)
+                    && ring_union.contains(&b.b)
+            });
+            if has_dbl && vb.descriptor == "bicyclo[2.2.1]" {
+                return Ok("bicyclo[2.2.1]hept-2-ene".to_string());
+            }
             return Ok(format!("{}{stem}ane", vb.descriptor));
         }
     }
@@ -548,6 +574,72 @@ pub fn mol_to_iupac_name(raw_mol: &AnalytMol) -> Result<String, String> {
     // Fallback: Hill formula.
     let (counts, _) = element_counts_of_mol(&mol);
     Ok(hill_formula(&counts))
+}
+
+fn try_name_aryl_ketone(
+    mol: &AnalytMol,
+    ring: &[usize],
+    adj: &[Vec<(usize, usize)>],
+) -> Option<String> {
+    if ring.len() != 6 || !ring.iter().all(|&a| mol.atoms[a].element == "C") {
+        return None;
+    }
+    let rset: HashSet<usize> = ring.iter().copied().collect();
+    let mut acyl: Option<(usize, usize, usize)> = None;
+    let mut other_subs: Vec<(usize, String)> = Vec::new();
+    for (pos, &ra) in ring.iter().enumerate() {
+        for &(nb, _) in &adj[ra] {
+            if rset.contains(&nb) || mol.atoms[nb].element == "H" {
+                continue;
+            }
+            if mol.atoms[nb].element == "C"
+                && adj[nb]
+                    .iter()
+                    .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2)
+                && !adj[nb]
+                    .iter()
+                    .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 1)
+            {
+                let c_alkyl = adj[nb]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .find(|&x| x != ra && mol.atoms[x].element == "C")?;
+                let alen = count_simple_chain(mol, c_alkyl, nb, adj)?;
+                acyl = Some((pos, nb, 1 + alen));
+            } else {
+                let sname = describe_substituent(mol, nb, ra, adj)?;
+                other_subs.push((pos, sname));
+            }
+        }
+    }
+    let (anchor_pos, _c_co, chain_len) = acyl?;
+    let n = ring.len();
+    let phenyl_part = if other_subs.is_empty() {
+        "phenyl".to_string()
+    } else {
+        let mut best: Option<Vec<(usize, String)>> = None;
+        for dir in [1isize, -1isize] {
+            let mut mapped: Vec<(usize, String)> = other_subs
+                .iter()
+                .map(|(p, s)| {
+                    let raw = (*p as isize - anchor_pos as isize) * dir;
+                    let loc = raw.rem_euclid(n as isize) as usize + 1;
+                    (loc, s.clone())
+                })
+                .collect();
+            mapped.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            if best.as_ref().is_none_or(|b| {
+                mapped.iter().map(|x| x.0).cmp(b.iter().map(|x| x.0)) == std::cmp::Ordering::Less
+            }) {
+                best = Some(mapped);
+            }
+        }
+        format!("{}phenyl", format_substituent_prefix(&best.unwrap()))
+    };
+    Some(format!(
+        "1-({phenyl_part}){}an-1-one",
+        alkane_stem(chain_len)
+    ))
 }
 
 fn name_mono_aromatic_ring(

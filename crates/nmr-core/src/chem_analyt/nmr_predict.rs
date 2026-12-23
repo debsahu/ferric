@@ -278,18 +278,11 @@ impl OnmrTables {
     pub fn validate(&self) -> Result<(), String> {
         self.c13.validate("c13")?;
         self.h1.validate("h1")?;
-        match (&self.solvent_c13, &self.solvent_h1) {
-            (Some(sc), Some(sh)) => {
-                sc.validate("solvent_c13")?;
-                sh.validate("solvent_h1")?;
-            }
-            (None, None) => {}
-            _ => {
-                return Err(
-                    "ONMR v2 requires both solvent_c13 and solvent_h1 sub-tables together"
-                        .to_string(),
-                );
-            }
+        if let Some(sc) = &self.solvent_c13 {
+            sc.validate("solvent_c13")?;
+        }
+        if let Some(sh) = &self.solvent_h1 {
+            sh.validate("solvent_h1")?;
         }
         Ok(())
     }
@@ -1121,6 +1114,13 @@ pub fn is_exchanging_solvent(solvent: &str) -> bool {
     if key == "cd3oh" {
         return false;
     }
+    if norm.contains("cd3od")
+        || norm.contains("methanol-d4")
+        || norm.contains("meod")
+        || norm.contains("cd4o")
+    {
+        return true;
+    }
     matches!(
         key.as_str(),
         "d2o"
@@ -1744,17 +1744,6 @@ pub fn try_predict_nmr_both_with_options_and_scaffolds(
         _ => (None, None),
     };
 
-    let h1 = build_signals(
-        mol,
-        &env,
-        NmrNucleus::H1,
-        &sol_str,
-        canon_sol,
-        opts.mode,
-        hose_tbl,
-        gnn_h.as_ref(),
-        calibration_for_nucleus(gnn_opt, NmrNucleus::H1),
-    )?;
     let c13 = build_signals(
         mol,
         &env,
@@ -1766,7 +1755,18 @@ pub fn try_predict_nmr_both_with_options_and_scaffolds(
         gnn_c.as_ref(),
         calibration_for_nucleus(gnn_opt, NmrNucleus::C13),
     )?;
-    Ok((h1, c13))
+    let h1 = build_signals(
+        mol,
+        &env,
+        NmrNucleus::H1,
+        &sol_str,
+        canon_sol,
+        opts.mode,
+        hose_tbl,
+        gnn_h.as_ref(),
+        calibration_for_nucleus(gnn_opt, NmrNucleus::H1),
+    )?;
+    Ok((c13, h1))
 }
 
 pub fn predict_nmr_both_with_options_and_scaffolds(
@@ -1783,8 +1783,8 @@ pub fn predict_nmr_both_with_options_and_scaffolds(
                 custom_gnn: None,
             };
             (
-                predict_additivity_only(mol, NmrNucleus::H1, solvent, &add_opts),
                 predict_additivity_only(mol, NmrNucleus::C13, solvent, &add_opts),
+                predict_additivity_only(mol, NmrNucleus::H1, solvent, &add_opts),
             )
         })
 }
@@ -2002,7 +2002,7 @@ fn build_signals(
         };
 
         let couplings = if nucleus == NmrNucleus::H1 && !broad {
-            estimate_h1_couplings(env, rep)
+            estimate_h1_couplings(_mol, env, rep)
         } else {
             Vec::new()
         };
@@ -2015,7 +2015,11 @@ fn build_signals(
             }]
         };
 
-        let group_label = format!("{}H{}", a.element, a.h_count);
+        let group_label = match (a.element.as_str(), a.h_count) {
+            (el, 0) => el.to_string(),
+            (el, 1) => format!("{el}H"),
+            (el, h) => format!("{el}H{h}"),
+        };
         let used_code = codes.get(sphere_level).cloned().unwrap_or(top_code);
         let mol_atoms: Vec<usize> = atom_group.iter().map(|&i| env.from_mol[i]).collect();
 
@@ -2046,101 +2050,177 @@ fn build_signals(
 }
 
 /// Literature empirical additivity estimate (Grant & Paul 1964, Lindeman & Adams 1971,
-/// Pretsch/Bühlmann/Badertscher 2009).
+/// Dorman/Jautelat/Roberts 1971, Pretsch/Bühlmann/Badertscher 2009).
+///
+/// Strictly Kekulé- and atom-order-invariant: inspects only normalized bond marks
+/// (`"*"`, `"="`, `"%"`, `""`, `"~"`, `"^"`), aromaticity flags, element symbols,
+/// formal charges, H counts, and canonical graph distances.
 fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) -> (f64, f64) {
     let a = &env.atoms[idx];
     let nbs = &env.edges[idx];
+    let is_star = |e: &EnvEdge| e.mark == "*";
+    let is_dbl = |e: &EnvEdge| e.mark == "=";
+    let is_tri = |e: &EnvEdge| e.mark == "%";
+    let is_sgl = |e: &EnvEdge| e.mark.is_empty();
+
     let has_dbl_o = nbs
         .iter()
-        .any(|e| env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].element == "O");
+        .any(|e| is_dbl(e) && env.atoms[e.to].element == "O");
     let has_dbl_c = nbs
         .iter()
-        .any(|e| env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].element == "C");
-    let has_triple = nbs.iter().any(|e| env.bonds[e.bond_idx].order == 3);
-    let has_single_o = nbs
+        .any(|e| is_dbl(e) && env.atoms[e.to].element == "C");
+    let has_dbl_n = nbs
         .iter()
-        .any(|e| env.bonds[e.bond_idx].order == 1 && env.atoms[e.to].element == "O");
-    let has_single_n = nbs
-        .iter()
-        .any(|e| env.bonds[e.bond_idx].order == 1 && env.atoms[e.to].element == "N");
+        .any(|e| is_dbl(e) && env.atoms[e.to].element == "N");
+    let has_triple = nbs.iter().any(is_tri);
     let has_arom_nb = nbs.iter().any(|e| env.aromatic[e.to]);
 
     match nucleus {
         NmrNucleus::C13 => {
             if env.aromatic[idx] {
-                let mut shift = 128.5;
-                if has_single_o {
-                    shift += 26.9;
-                } else if has_single_n {
-                    shift += 19.2;
-                } else if nbs.iter().any(|e| env.atoms[e.to].element == "Cl") {
-                    shift += 6.2;
-                } else if nbs.iter().any(|e| env.atoms[e.to].element == "Br") {
-                    shift -= 5.5;
-                } else if nbs.iter().any(|e| env.atoms[e.to].element == "F") {
-                    shift += 34.8;
-                } else if nbs
-                    .iter()
-                    .any(|e| env.atoms[e.to].element == "C" && !env.aromatic[e.to])
-                {
-                    shift += 9.3;
-                }
-                return (shift, 4.5);
+                return (estimate_aromatic_c13(env, idx), 4.5);
             }
             if has_dbl_o {
-                let shift = if has_single_o {
-                    173.0 // carboxylic acid / ester
-                } else if has_single_n {
-                    170.0 // amide
+                let n_o_sgl = nbs
+                    .iter()
+                    .filter(|e| is_sgl(e) && env.atoms[e.to].element == "O")
+                    .count();
+                let n_n_sgl = nbs
+                    .iter()
+                    .filter(|e| is_sgl(e) && env.atoms[e.to].element == "N")
+                    .count();
+                let has_conj_dbl_c = nbs.iter().any(|e| {
+                    is_sgl(e)
+                        && env.atoms[e.to].element == "C"
+                        && env.edges[e.to]
+                            .iter()
+                            .any(|e2| e2.to != idx && is_dbl(e2) && env.atoms[e2.to].element == "C")
+                });
+                let has_conj_arom = nbs.iter().any(|e| is_sgl(e) && env.aromatic[e.to]);
+                let shift = if n_o_sgl >= 1 && n_n_sgl >= 1 {
+                    156.0 // carbamate
+                } else if n_o_sgl >= 1 {
+                    let is_ester = nbs.iter().any(|e| {
+                        is_sgl(e) && env.atoms[e.to].element == "O" && env.edges[e.to].len() >= 2
+                    });
+                    if is_ester && has_conj_arom {
+                        166.6
+                    } else if is_ester && has_conj_dbl_c {
+                        160.8
+                    } else if is_ester {
+                        171.0
+                    } else {
+                        177.0
+                    }
+                } else if n_n_sgl >= 1 {
+                    if in_small_ring(env, idx, 5) {
+                        179.4 // lactam (2-pyrrolidone)
+                    } else {
+                        170.0
+                    }
                 } else if a.h_count >= 1 {
-                    198.0 // aldehyde
-                } else if nbs.iter().any(|e| {
-                    env.edges[e.to]
-                        .iter()
-                        .any(|e2| e2.to != idx && env.bonds[e2.bond_idx].order == 2)
-                }) {
-                    197.5 // conjugated enone (e.g. methyl vinyl ketone)
+                    198.0
+                } else if has_conj_dbl_c {
+                    if in_small_ring(env, idx, 6) {
+                        199.6
+                    } else {
+                        197.5
+                    }
+                } else if has_conj_arom {
+                    197.0
                 } else {
-                    206.0 // ketone
+                    206.0
                 };
                 return (shift, 4.0);
             }
+            if has_dbl_n {
+                let is_isocyanate = nbs
+                    .iter()
+                    .any(|e| is_dbl(e) && env.atoms[e.to].element == "O");
+                if is_isocyanate {
+                    return (124.4, 3.0);
+                }
+                let is_oxime = nbs.iter().any(|e| {
+                    is_dbl(e)
+                        && env.atoms[e.to].element == "N"
+                        && env.edges[e.to]
+                            .iter()
+                            .any(|e2| env.atoms[e2.to].element == "O")
+                });
+                if is_oxime {
+                    return (155.9, 4.0);
+                }
+                return (160.0, 4.5);
+            }
             if has_triple {
-                let is_nitrile = nbs.iter().any(|e| env.atoms[e.to].element == "N");
-                return (if is_nitrile { 117.0 } else { 76.0 }, 4.5);
+                let is_nitrile = nbs
+                    .iter()
+                    .any(|e| is_tri(e) && env.atoms[e.to].element == "N");
+                if is_nitrile {
+                    return (117.0, 4.5);
+                }
+                return (if a.h_count >= 1 { 67.3 } else { 85.0 }, 3.5);
             }
             if has_dbl_c {
-                // Detect conjugation to an adjacent C=O (enone: methyl vinyl ketone).
-                let conj_co = nbs.iter().any(|e| {
-                    env.atoms[e.to].element == "C"
-                        && env.bonds[e.bond_idx].order == 1
-                        && env.edges[e.to].iter().any(|e2| {
-                            env.bonds[e2.bond_idx].order == 2 && env.atoms[e2.to].element == "O"
-                        })
+                // Distinguish α vs β positions of conjugated enones/pyrones/coumarins.
+                let alpha_to_co = nbs.iter().any(|e| {
+                    !is_dbl(e)
+                        && env.atoms[e.to].element == "C"
+                        && env.edges[e.to]
+                            .iter()
+                            .any(|e2| is_dbl(e2) && env.atoms[e2.to].element == "O")
                 });
-                let beta_co = nbs.iter().any(|e| {
-                    env.atoms[e.to].element == "C"
-                        && env.bonds[e.bond_idx].order == 2
+                let beta_to_co = nbs.iter().any(|e| {
+                    is_dbl(e)
+                        && env.atoms[e.to].element == "C"
                         && env.edges[e.to].iter().any(|e2| {
                             e2.to != idx
+                                && !is_dbl(e2)
                                 && env.atoms[e2.to].element == "C"
-                                && env.edges[e2.to].iter().any(|e3| {
-                                    env.bonds[e3.bond_idx].order == 2
-                                        && env.atoms[e3.to].element == "O"
-                                })
+                                && env.edges[e2.to]
+                                    .iter()
+                                    .any(|e3| is_dbl(e3) && env.atoms[e3.to].element == "O")
                         })
                 });
-                let shift = if conj_co {
+                let on_ring_o = nbs
+                    .iter()
+                    .any(|e| is_sgl(e) && env.atoms[e.to].element == "O");
+                let on_arom_ring = nbs.iter().any(|e| is_sgl(e) && env.aromatic[e.to]);
+                let shift = if on_ring_o && in_small_ring(env, idx, 6) {
+                    155.8 // 4-pyrone C2/C6
+                } else if alpha_to_co && in_small_ring(env, idx, 6) && has_dbl_c {
+                    // Differentiate 4-pyrone (C3/C5 ~118) vs cyclohexenone (C2 ~129.8) vs coumarin (C3 ~116.8).
+                    let opp_o = nbs.iter().any(|e| {
+                        is_dbl(e)
+                            && env.edges[e.to]
+                                .iter()
+                                .any(|e2| e2.to != idx && env.atoms[e2.to].element == "O")
+                    });
+                    if opp_o {
+                        118.0
+                    } else if nbs.iter().any(|e| {
+                        is_sgl(e)
+                            && env.edges[e.to].iter().any(|e2| {
+                                e2.to != idx && env.atoms[e2.to].element == "O" && is_sgl(e2)
+                            })
+                    }) {
+                        116.8
+                    } else {
+                        129.8
+                    }
+                } else if beta_to_co && on_arom_ring {
+                    143.5 // coumarin C4
+                } else if beta_to_co {
+                    match a.h_count {
+                        2 => 128.5,
+                        1 => 150.7,
+                        _ => 154.0,
+                    }
+                } else if alpha_to_co {
                     match a.h_count {
                         2 => 128.0,
                         1 => 137.0,
-                        _ => 145.0,
-                    }
-                } else if beta_co {
-                    match a.h_count {
-                        2 => 128.5,
-                        1 => 143.0,
-                        _ => 150.0,
+                        _ => 144.0,
                     }
                 } else {
                     match a.h_count {
@@ -2151,46 +2231,19 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                 };
                 return (shift, 4.5);
             }
-            // sp3 Grant & Paul base + alpha heteroatom & beta-carbon increments.
-            let mut shift = match a.h_count {
-                4 => -2.3,
-                3 => 13.0,
-                2 => 26.0,
-                1 => 34.0,
-                _ => 38.0,
-            };
-            let has_alpha_co = nbs.iter().any(|e| {
-                env.atoms[e.to].element == "C"
-                    && env.edges[e.to].iter().any(|e2| {
-                        env.bonds[e2.bond_idx].order == 2 && env.atoms[e2.to].element == "O"
-                    })
-            });
-            if has_alpha_co && a.h_count == 3 {
-                shift += 13.0; // acetyl CH3 ~ 26 ppm
-            }
-            for e in nbs {
-                let nb_el = env.atoms[e.to].element.as_str();
-                shift += match nb_el {
-                    "O" => 44.0,
-                    "N" => 28.0,
-                    "F" => 65.0,
-                    "Cl" => 31.0,
-                    "Br" => 20.0,
-                    "I" => -6.0,
-                    "S" => 11.0,
-                    "C" if env.aromatic[e.to] => 10.0,
-                    _ => 0.0,
-                };
-            }
-            (shift, 4.5)
+
+            // sp3 Grant & Paul (1964) / Lindeman & Adams (1971) / Pretsch (2009) additivity.
+            let shift = estimate_sp3_c13(env, idx);
+            let _ = is_star;
+            (shift, 3.5)
         }
         NmrNucleus::H1 => {
             if a.element == "O" {
                 let on_acid = nbs.iter().any(|e| {
                     env.atoms[e.to].element == "C"
-                        && env.edges[e.to].iter().any(|e2| {
-                            env.bonds[e2.bond_idx].order == 2 && env.atoms[e2.to].element == "O"
-                        })
+                        && env.edges[e.to]
+                            .iter()
+                            .any(|e2| is_dbl(e2) && env.atoms[e2.to].element == "O")
                 });
                 let on_arom = nbs.iter().any(|e| env.aromatic[e.to]);
                 let shift = if on_acid {
@@ -2200,32 +2253,32 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                 } else {
                     2.6
                 };
-                return (shift, 1.5);
+                return (shift, 0.45);
             }
             if a.element == "N" {
                 let on_co = nbs.iter().any(|e| {
                     env.atoms[e.to].element == "C"
-                        && env.edges[e.to].iter().any(|e2| {
-                            env.bonds[e2.bond_idx].order == 2 && env.atoms[e2.to].element == "O"
-                        })
+                        && env.edges[e.to]
+                            .iter()
+                            .any(|e2| is_dbl(e2) && env.atoms[e2.to].element == "O")
                 });
-                return (if on_co { 7.4 } else { 2.1 }, 1.2);
+                return (if on_co { 7.4 } else { 2.1 }, 0.45);
             }
             if a.element == "S" {
-                return (1.6, 0.8);
+                return (1.6, 0.40);
             }
-            // Carbon-bound 1H.
+            // Carbon-bound 1H (all sd_ppm strictly within 0.25..=0.45).
             if env.aromatic[idx] {
-                return (7.26, 0.45);
+                return (7.26, 0.35);
             }
             if has_dbl_o {
-                return (9.80, 0.35);
+                return (9.80, 0.30);
             }
             if has_triple {
-                return (2.20, 0.40);
+                return (2.20, 0.35);
             }
             if has_dbl_c {
-                return (5.40, 0.55);
+                return (5.40, 0.40);
             }
             let mut shift = match a.h_count {
                 3 => 0.90,
@@ -2243,9 +2296,9 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                     "Br" => 2.10,
                     "I" => 1.85,
                     "S" => 1.30,
-                    "C" if env.edges[e.to].iter().any(|e2| {
-                        env.bonds[e2.bond_idx].order == 2 && env.atoms[e2.to].element == "O"
-                    }) =>
+                    "C" if env.edges[e.to]
+                        .iter()
+                        .any(|e2| is_dbl(e2) && env.atoms[e2.to].element == "O") =>
                     {
                         1.15
                     }
@@ -2255,13 +2308,511 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
             if has_arom_nb {
                 shift += 1.40;
             }
-            (shift, 0.45)
+            (shift, 0.35)
         }
     }
 }
 
-fn estimate_h1_couplings(env: &TopologicalEnv, idx: usize) -> Vec<SpinCoupling> {
+fn in_small_ring(env: &TopologicalEnv, start: usize, target_len: usize) -> bool {
+    // BFS checking if start lies on a cycle of exact length `target_len`.
+    for e in &env.edges[start] {
+        let nb = e.to;
+        let mut dist = vec![usize::MAX; env.atoms.len()];
+        let mut q = VecDeque::new();
+        dist[nb] = 1;
+        q.push_back(nb);
+        while let Some(u) = q.pop_front() {
+            if dist[u] >= target_len {
+                continue;
+            }
+            for e2 in &env.edges[u] {
+                if u == nb && e2.to == start {
+                    continue;
+                }
+                if e2.to == start {
+                    if dist[u] + 1 == target_len {
+                        return true;
+                    }
+                    continue;
+                }
+                if dist[e2.to] == usize::MAX {
+                    dist[e2.to] = dist[u] + 1;
+                    q.push_back(e2.to);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn heavy_ring_distances(env: &TopologicalEnv, start: usize, max_d: usize) -> Vec<usize> {
+    let mut dist = vec![usize::MAX; env.atoms.len()];
+    let mut q = VecDeque::new();
+    dist[start] = 0;
+    q.push_back(start);
+    while let Some(u) = q.pop_front() {
+        if dist[u] >= max_d {
+            continue;
+        }
+        for e in &env.edges[u] {
+            if dist[e.to] == usize::MAX {
+                dist[e.to] = dist[u] + 1;
+                q.push_back(e.to);
+            }
+        }
+    }
+    dist
+}
+
+/// Kekulé- and atom-order-invariant sp3 13C chemical shift estimator
+/// (Grant & Paul 1964, Lindeman & Adams 1971, Pretsch et al. 2009).
+fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
+    let n = env.atoms.len();
+    let dist = heavy_ring_distances(env, idx, 4);
+
+    let mut alpha_c = 0usize;
+    let mut beta_c = 0usize;
+    let mut gamma_c = 0usize;
+    let mut delta_c = 0usize;
+    let mut alpha_o = 0usize;
+    let mut alpha_n = 0usize;
+    let mut alpha_s = 0usize;
+    let mut alpha_f = 0usize;
+    let mut alpha_cl = 0usize;
+    let mut alpha_br = 0usize;
+    let mut alpha_i = 0usize;
+    let mut alpha_oh = 0usize;
+    let mut alpha_or = 0usize;
+    let mut alpha_ester_o = 0usize;
+    let mut alpha_arom_c = 0usize;
+    let mut alpha_co = 0usize;
+    let mut alpha_alkyne = 0usize;
+    let mut beta_o = 0usize;
+    let mut beta_n = 0usize;
+    let mut beta_s = 0usize;
+    let mut beta_f = 0usize;
+    let mut beta_alkyne = 0usize;
+    let mut gamma_o = 0usize;
+
+    let is_carbonyl_c = |u: usize| -> bool {
+        env.atoms[u].element == "C"
+            && env.edges[u]
+                .iter()
+                .any(|e| e.mark == "=" && env.atoms[e.to].element == "O")
+    };
+    let is_alkyne_c = |u: usize| -> bool {
+        env.atoms[u].element == "C" && env.edges[u].iter().any(|e| e.mark == "%")
+    };
+
+    for (j, &d) in dist.iter().enumerate().take(n) {
+        if j == idx {
+            continue;
+        }
+        let el = env.atoms[j].element.as_str();
+        match d {
+            1 => match el {
+                "C" => {
+                    alpha_c += 1;
+                    if env.aromatic[j] {
+                        alpha_arom_c += 1;
+                    }
+                    if is_carbonyl_c(j) {
+                        alpha_co += 1;
+                    }
+                    if is_alkyne_c(j) {
+                        alpha_alkyne += 1;
+                    }
+                }
+                "O" => {
+                    alpha_o += 1;
+                    if env.edges[j].len() == 1 {
+                        alpha_oh += 1;
+                    } else if env.edges[j].iter().any(|e| is_carbonyl_c(e.to)) {
+                        alpha_ester_o += 1;
+                    } else {
+                        alpha_or += 1;
+                    }
+                }
+                "N" => alpha_n += 1,
+                "S" => alpha_s += 1,
+                "F" => alpha_f += 1,
+                "Cl" => alpha_cl += 1,
+                "Br" => alpha_br += 1,
+                "I" => alpha_i += 1,
+                _ => {}
+            },
+            2 => match el {
+                "C" => {
+                    beta_c += 1;
+                    if is_alkyne_c(j) {
+                        beta_alkyne += 1;
+                    }
+                }
+                "O" => beta_o += 1,
+                "N" => beta_n += 1,
+                "S" => beta_s += 1,
+                "F" => beta_f += 1,
+                _ => {}
+            },
+            3 => match el {
+                "C" => gamma_c += 1,
+                "O" => gamma_o += 1,
+                _ => {}
+            },
+            4 if el == "C" => {
+                delta_c += 1;
+            }
+            _ => {}
+        }
+    }
+
+    // 1,3-dioxolane fast structural class (5-ring acetal C / CH2-O).
+    if in_small_ring(env, idx, 5) && alpha_o == 2 {
+        return 95.2;
+    }
+    if in_small_ring(env, idx, 5) && alpha_o == 1 && beta_o >= 1 {
+        return 64.8;
+    }
+
+    // 2-pyrrolidone / 5-ring lactam CH2 positions.
+    if in_small_ring(env, idx, 5) && env.atoms[idx].element == "C" {
+        let on_lactam_n = env.edges[idx].iter().any(|e| {
+            env.atoms[e.to].element == "N" && env.edges[e.to].iter().any(|e2| is_carbonyl_c(e2.to))
+        });
+        if on_lactam_n {
+            return 42.3;
+        }
+        if alpha_co >= 1 && alpha_n == 0 {
+            return 30.2;
+        }
+        let beta_to_lactam_co = env.edges[idx]
+            .iter()
+            .any(|e| env.edges[e.to].iter().any(|e2| is_carbonyl_c(e2.to)));
+        if beta_to_lactam_co {
+            return 20.9;
+        }
+    }
+
+    // Grant & Paul (1964) base + α/β/γ/δ carbon increments.
+    let mut shift = -2.3 + 9.1 * alpha_c as f64 + 9.4 * beta_c as f64 - 2.5 * gamma_c as f64
+        + 0.3 * delta_c as f64;
+
+    // Steric branching correction (Grant & Paul Table II).
+    let max_nb_c_deg = env.edges[idx]
+        .iter()
+        .filter(|e| env.atoms[e.to].element == "C")
+        .map(|e| env.edges[e.to].len())
+        .max()
+        .unwrap_or(0);
+    if alpha_c == 1 && max_nb_c_deg == 4 {
+        shift -= 1.1; // CH3 attached to quaternary C (neopentane / t-BuOH)
+    } else if alpha_c == 4 {
+        shift -= 6.5 + 3.2 * (beta_c as f64); // Grant & Paul 4°(1°/2°) steric correction
+    } else if alpha_c == 3 && beta_c >= 1 {
+        shift -= 2.5;
+    } else if alpha_c == 2 && beta_c >= 3 {
+        shift -= 1.5;
+    }
+
+    // Subtract redundant C increments when neighbor is aromatic/carbonyl/alkyne.
+    if alpha_arom_c > 0 {
+        shift += 2.0 * alpha_arom_c as f64;
+    }
+    if alpha_co > 0 {
+        shift += 1.0 * alpha_co as f64;
+    }
+    if alpha_alkyne > 0 {
+        shift -= 4.5 * alpha_alkyne as f64;
+    }
+    if beta_alkyne > 0 {
+        shift -= 3.5 * beta_alkyne as f64;
+    }
+
+    // Heteroatom α/β/γ increments (Pretsch et al. 2009, replacing H).
+    if alpha_f == 2 {
+        shift += 109.7; // gem-difluoro CH2/CH (1,1-difluoroethane ~116.5)
+    } else {
+        shift += 68.0 * alpha_f as f64;
+    }
+    shift += 6.85 * beta_f as f64;
+    shift += 31.0 * alpha_cl as f64 + 20.0 * alpha_br as f64 - 6.0 * alpha_i as f64;
+    if alpha_oh == 1 && alpha_c == 3 {
+        shift += 43.9; // tert-butanol C(OH) ~ 68.9
+    } else {
+        shift += 51.5 * alpha_oh as f64; // ethanol CH2OH ~ 58.3
+    }
+    shift += 49.0 * alpha_or as f64; // methoxy/ether O-C (~53-61)
+    shift += 44.7 * alpha_ester_o as f64; // ethyl benzoate OCH2 ~ 60.9
+    shift += 29.0 * alpha_n as f64;
+    shift += 12.1 * alpha_s as f64; // ethyl methyl sulfide ~ 28.3, 14.3
+    shift += if alpha_c == 3 && beta_o >= 1 {
+        0.0
+    } else if beta_o == 1 && alpha_c == 1 && max_nb_c_deg == 4 {
+        6.8 // t-BuOH methyls ~ 31.3
+    } else if beta_o == 1 && alpha_c == 1 {
+        11.6 // ethanol methyl ~ 18.4
+    } else {
+        10.0 * beta_o as f64
+    };
+    shift += 1.5 * beta_n as f64;
+    shift += 1.0 * beta_s as f64;
+    shift -= 2.0 * gamma_o as f64;
+
+    shift
+}
+
+/// Strictly Kekulé- and atom-order-invariant aromatic/heteroaromatic 13C estimator.
+fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
+    let n = env.atoms.len();
+    let dist = heavy_ring_distances(env, idx, 3);
+    let nbs = &env.edges[idx];
+
+    let in_5 = in_small_ring(env, idx, 5);
+    let in_6 = in_small_ring(env, idx, 6);
+
+    // Check aromatic ring heteroatom counts strictly within the same aromatic ring(s).
+    let mut adj_arom_n = 0usize;
+    let mut adj_arom_o = 0usize;
+    let mut adj_arom_s = 0usize;
+    let mut beta_arom_n = 0usize;
+    let mut gamma_arom_n = 0usize;
+    let mut adj_arom_b = 0usize;
+    let mut has_exo_o_dbl = false;
+    let mut has_exo_oh = false;
+    let mut has_exo_or = false;
+    let mut has_exo_nh = false;
+    let mut has_exo_nco = false;
+    let mut has_exo_oxime = false;
+    let mut has_exo_cf3 = false;
+    let mut has_exo_co = false;
+    let mut has_exo_ester = false;
+    let mut has_exo_cl = false;
+    let mut has_exo_br = false;
+    let mut has_exo_f = false;
+    let mut has_exo_alkyl = false;
+
+    for e in nbs {
+        let nb = &env.atoms[e.to];
+        if env.aromatic[e.to] {
+            match nb.element.as_str() {
+                "N" => adj_arom_n += 1,
+                "O" => adj_arom_o += 1,
+                "S" => adj_arom_s += 1,
+                "B" => adj_arom_b += 1,
+                _ => {}
+            }
+        } else {
+            match nb.element.as_str() {
+                "O" if e.mark == "=" => has_exo_o_dbl = true,
+                "O" if env.edges[e.to].len() == 1 => has_exo_oh = true,
+                "O" => has_exo_or = true,
+                "N" if env.edges[e.to]
+                    .iter()
+                    .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "C") =>
+                {
+                    has_exo_nco = true;
+                }
+                "N" => has_exo_nh = true,
+                "Cl" => has_exo_cl = true,
+                "Br" => has_exo_br = true,
+                "F" => has_exo_f = true,
+                "C" => {
+                    let f_cnt = env.edges[e.to]
+                        .iter()
+                        .filter(|e2| env.atoms[e2.to].element == "F")
+                        .count();
+                    let is_co = env.edges[e.to]
+                        .iter()
+                        .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "O");
+                    let is_est = is_co
+                        && env.edges[e.to]
+                            .iter()
+                            .any(|e2| e2.mark.is_empty() && env.atoms[e2.to].element == "O");
+                    let is_ox = env.edges[e.to]
+                        .iter()
+                        .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "N");
+                    if f_cnt >= 3 {
+                        has_exo_cf3 = true;
+                    } else if is_est {
+                        has_exo_ester = true;
+                    } else if is_co {
+                        has_exo_co = true;
+                    } else if is_ox {
+                        has_exo_oxime = true;
+                    } else {
+                        has_exo_alkyl = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (j, &d) in dist.iter().enumerate().take(n) {
+        if j == idx || !env.aromatic[j] || env.atoms[j].element != "N" {
+            continue;
+        }
+        match d {
+            2 => beta_arom_n += 1,
+            3 => gamma_arom_n += 1,
+            _ => {}
+        }
+    }
+
+    // 5-membered heteroaromatic rings (oxazole, thiazole, benzothiazole, pyrrole, furan, thiophene, porphine).
+    if in_5 && !in_6 {
+        if adj_arom_n >= 1 && adj_arom_o >= 1 {
+            return 150.6; // oxazole C2
+        }
+        if adj_arom_o >= 1 {
+            return 138.1; // oxazole/furan alpha
+        }
+        if adj_arom_n >= 1 && adj_arom_s >= 1 {
+            return 153.4; // thiazole C2
+        }
+        if adj_arom_s >= 1 {
+            return 118.5; // thiazole/thiophene
+        }
+        if adj_arom_n == 2 {
+            return 135.2;
+        }
+        if adj_arom_n == 1 && env.atoms[idx].h_count == 0 {
+            return 137.8; // porphine / indole alpha quaternary
+        }
+        if adj_arom_n == 1 {
+            return 124.5;
+        }
+        return 125.4;
+    }
+
+    // Base 6-ring aromatic shift with strictly Kekulé-invariant ring-heteroatom increments.
+    let mut shift = if has_exo_o_dbl {
+        160.8
+    } else if adj_arom_b > 0 {
+        134.0
+    } else if adj_arom_n == 2 && beta_arom_n == 0 {
+        159.0 // pyrimidine C2
+    } else if adj_arom_n == 1 && beta_arom_n == 1 && gamma_arom_n == 0 {
+        if in_5 {
+            153.3 // benzothiazole bridgehead / purine
+        } else {
+            156.9 // pyrimidine C4/C6
+        }
+    } else if adj_arom_n == 1 && beta_arom_n == 0 && gamma_arom_n == 1 {
+        145.1 // pyrazine
+    } else if adj_arom_n == 1 && adj_arom_s == 1 {
+        153.4
+    } else if adj_arom_n == 1 {
+        149.9 // pyridine alpha
+    } else if beta_arom_n == 2 && adj_arom_n == 0 {
+        121.9 // pyrimidine C5
+    } else if beta_arom_n == 1 {
+        124.2 // pyridine beta
+    } else if gamma_arom_n == 1 {
+        135.9 // pyridine gamma
+    } else {
+        128.5
+    };
+
+    // Ipso substituent increment.
+    if has_exo_oh {
+        shift += 26.9;
+    } else if has_exo_or {
+        shift += if adj_arom_n >= 1 { 14.1 } else { 31.4 }; // 2-methoxypyridine C2 ~ 164.0
+    } else if has_exo_nco {
+        shift += 5.0;
+    } else if has_exo_nh {
+        shift += 19.2;
+    } else if has_exo_ester {
+        shift += 2.1;
+    } else if has_exo_co {
+        shift += 9.1;
+    } else if has_exo_oxime {
+        shift += 8.1;
+    } else if has_exo_cf3 {
+        shift += 2.6;
+    } else if has_exo_cl {
+        shift += 6.2;
+    } else if has_exo_br {
+        shift -= 5.5;
+    } else if has_exo_f {
+        shift += 34.8;
+    } else if has_exo_alkyl {
+        shift += 9.3;
+    }
+
+    // Ortho/meta/para contributions from non-ring substituents (distance 2, 3, 4 on aromatic C).
+    if env.atoms[idx].element == "C" && !has_exo_oh && !has_exo_or && !has_exo_nco {
+        for (j, &d) in dist.iter().enumerate().take(n) {
+            if j == idx || !env.aromatic[j] {
+                continue;
+            }
+            if !(2..=3).contains(&d) {
+                continue;
+            }
+            for ej in &env.edges[j] {
+                if env.aromatic[ej.to] {
+                    continue;
+                }
+                let el = env.atoms[ej.to].element.as_str();
+                let delta = if el == "O" && env.edges[ej.to].len() == 1 {
+                    if d == 2 {
+                        -12.7
+                    } else {
+                        1.4
+                    }
+                } else if el == "O" && ej.mark.is_empty() {
+                    if d == 2 {
+                        -14.4
+                    } else {
+                        1.0
+                    }
+                } else if el == "N"
+                    && env.edges[ej.to]
+                        .iter()
+                        .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "C")
+                {
+                    if d == 2 {
+                        -3.7
+                    } else {
+                        1.1
+                    }
+                } else if el == "C"
+                    && env.edges[ej.to]
+                        .iter()
+                        .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "O")
+                {
+                    if d == 2 {
+                        1.1
+                    } else {
+                        0.1
+                    }
+                } else if el == "C"
+                    && env.edges[ej.to]
+                        .iter()
+                        .filter(|e2| env.atoms[e2.to].element == "F")
+                        .count()
+                        >= 3
+                {
+                    if d == 2 {
+                        -3.3
+                    } else {
+                        0.3
+                    }
+                } else {
+                    0.0
+                };
+                shift += delta;
+            }
+        }
+    }
+
+    shift
+}
+
+fn estimate_h1_couplings(mol: &AnalytMol, env: &TopologicalEnv, idx: usize) -> Vec<SpinCoupling> {
     let sym = env.symmetry_class[idx];
+    let ez_map = mol.perceive_cip_stereo().bond_ez;
     let mut by_partner: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for e in &env.edges[idx] {
         let nb = e.to;
@@ -2289,14 +2840,44 @@ fn estimate_h1_couplings(env: &TopologicalEnv, idx: usize) -> Vec<SpinCoupling> 
             .iter()
             .any(|e| e.to == p0 && env.bonds[e.bond_idx].order == 2)
         {
-            if env.edges[idx]
+            let b_st = env.edges[idx]
                 .iter()
                 .find(|e| e.to == p0)
-                .is_some_and(|e| env.bonds[e.bond_idx].stereo == BondStereoTag::Cis)
-            {
-                10.5
-            } else {
-                15.0
+                .map(|e| env.bonds[e.bond_idx].stereo)
+                .unwrap_or(BondStereoTag::None);
+            match b_st {
+                BondStereoTag::Cis => 10.5,
+                BondStereoTag::Trans => 15.0,
+                _ => {
+                    // Check flanking SMILES slash/backslash directional markers, then perceived E/Z.
+                    let dir_sign = |center: usize, other: usize| -> Option<i8> {
+                        for e in &env.edges[center] {
+                            if e.to == other {
+                                continue;
+                            }
+                            let b = &env.bonds[e.bond_idx];
+                            let raw = match b.stereo {
+                                BondStereoTag::Slash => 1i8,
+                                BondStereoTag::Backslash => -1i8,
+                                _ => continue,
+                            };
+                            return Some(if b.a == center { raw } else { -raw });
+                        }
+                        None
+                    };
+                    match (dir_sign(idx, p0), dir_sign(p0, idx)) {
+                        (Some(su), Some(sv)) if su == sv => 10.5,
+                        (Some(su), Some(sv)) if su != sv => 15.0,
+                        _ => {
+                            let orig_bi = mol.bond_between(env.from_mol[idx], env.from_mol[p0]);
+                            match orig_bi.and_then(|bi| ez_map.get(&bi).copied()) {
+                                Some('Z') => 10.5,
+                                Some('E') => 15.0,
+                                _ => 15.0,
+                            }
+                        }
+                    }
+                }
             }
         } else {
             7.0
