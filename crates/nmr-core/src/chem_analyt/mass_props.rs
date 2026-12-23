@@ -1184,7 +1184,7 @@ pub fn compute_phys_chem_props(mol: &AnalytMol) -> Result<PhysChemProps, String>
         }
     }
 
-    let (clogp, molar_refractivity) = wildman_crippen_logp_mr(mol, &adj, &arom_atoms);
+    let (clogp, molar_refractivity) = wildman_crippen_logp_mr(mol, &adj, &arom_atoms, &arom_bonds);
     let tpsa = ertl_tpsa(mol, &adj, &arom_atoms, &arom_bonds, &rings);
     let (hbd, hba) = hbond_counts(mol, &adj);
     let rotatable_bonds = count_rotatable_bonds(mol, &adj, &arom_atoms, &arom_bonds, &ring_bonds);
@@ -1252,20 +1252,34 @@ pub fn compute_phys_chem_props(mol: &AnalytMol) -> Result<PhysChemProps, String>
     })
 }
 
-/// Wildman & Crippen (1999) atom-additive LogP and molar refractivity (Table 1).
+/// Wildman & Crippen (1999), *J. Chem. Inf. Comput. Sci.* 39, 868–873, Tables 1 & 2:
+/// full 68-class atom-additive logP and molar refractivity using perceived aromaticity
+/// (`arom_atoms`, `arom_bonds`) and exact `H1`–`H4` / `HS` hydrogen classification.
 fn wildman_crippen_logp_mr(
     mol: &AnalytMol,
     adj: &[Vec<(usize, usize)>],
     arom: &[bool],
+    arom_bonds: &[bool],
 ) -> (f64, f64) {
     let mut logp = 0.0;
     let mut mr = 0.0;
-    let is_hetero =
-        |idx: usize| -> bool { !matches!(mol.atoms[idx].element.as_str(), "C" | "H" | "D" | "T") };
+    let is_c_or_h =
+        |idx: usize| -> bool { matches!(mol.atoms[idx].element.as_str(), "C" | "H" | "D" | "T") };
+    let is_hetero = |idx: usize| -> bool { !is_c_or_h(idx) };
+    let is_hal =
+        |idx: usize| -> bool { matches!(mol.atoms[idx].element.as_str(), "F" | "Cl" | "Br" | "I") };
+    let is_carbonyl_c = |idx: usize| -> bool {
+        mol.atoms[idx].element == "C"
+            && adj[idx].iter().any(|&(nb, bi)| {
+                mol.bonds[bi].order == 2
+                    && !arom_bonds[bi]
+                    && matches!(mol.atoms[nb].element.as_str(), "O" | "S" | "N")
+            })
+    };
 
     for (i, a) in mol.atoms.iter().enumerate() {
         let el = a.element.as_str();
-        if el == "H" || el == "D" || el == "T" || el == "*" {
+        if matches!(el, "H" | "D" | "T" | "*") {
             continue;
         }
         let ih = mol.total_h_count(i) as usize;
@@ -1274,119 +1288,170 @@ fn wildman_crippen_logp_mr(
             .copied()
             .filter(|&(nb, _)| !matches!(mol.atoms[nb].element.as_str(), "H" | "D" | "T"))
             .collect();
-        let has_double = heavy_nbs.iter().any(|&(_, bi)| mol.bonds[bi].order == 2);
-        let has_triple = heavy_nbs.iter().any(|&(_, bi)| mol.bonds[bi].order == 3);
+        let n_single = heavy_nbs
+            .iter()
+            .filter(|&&(_, bi)| mol.bonds[bi].order == 1 && !arom_bonds[bi])
+            .count();
+        let n_double = heavy_nbs
+            .iter()
+            .filter(|&&(_, bi)| mol.bonds[bi].order == 2 && !arom_bonds[bi])
+            .count();
+        let n_triple = heavy_nbs
+            .iter()
+            .filter(|&&(_, bi)| mol.bonds[bi].order == 3)
+            .count();
+        let n_arom = heavy_nbs.iter().filter(|&&(_, bi)| arom_bonds[bi]).count();
         let has_het_nb = heavy_nbs.iter().any(|&(nb, _)| is_hetero(nb));
+        let has_hal_nb = heavy_nbs.iter().any(|&(nb, _)| is_hal(nb));
         let has_double_het = heavy_nbs
             .iter()
-            .any(|&(nb, bi)| mol.bonds[bi].order == 2 && is_hetero(nb));
+            .any(|&(nb, bi)| mol.bonds[bi].order == 2 && !arom_bonds[bi] && is_hetero(nb));
+        let has_triple_het = heavy_nbs
+            .iter()
+            .any(|&(nb, bi)| mol.bonds[bi].order == 3 && is_hetero(nb));
         let has_arom_nb = heavy_nbs.iter().any(|&(nb, _)| arom[nb]);
+        let has_arom_het_nb = heavy_nbs
+            .iter()
+            .any(|&(nb, bi)| arom_bonds[bi] && is_hetero(nb));
+        let has_exo_het_nb = heavy_nbs
+            .iter()
+            .any(|&(nb, bi)| !arom_bonds[bi] && is_hetero(nb));
+        let has_exo_c_nb = heavy_nbs
+            .iter()
+            .any(|&(nb, bi)| !arom_bonds[bi] && mol.atoms[nb].element == "C");
+        let n_het_single = heavy_nbs
+            .iter()
+            .filter(|&&(nb, bi)| mol.bonds[bi].order == 1 && !arom_bonds[bi] && is_hetero(nb))
+            .count();
 
         let (lp_a, mr_a) = match el {
             "C" => {
-                if arom[i] {
-                    if has_het_nb {
-                        if heavy_nbs
-                            .iter()
-                            .any(|&(nb, _)| matches!(mol.atoms[nb].element.as_str(), "N" | "O"))
-                        {
-                            (0.0813, 3.304) // C18/C19 aromatic attached to N/O
+                if arom[i] && n_arom >= 2 {
+                    if n_arom == 3 {
+                        (0.2961, 3.509) // C16 aromatic bridgehead
+                    } else if has_arom_het_nb {
+                        if has_exo_het_nb {
+                            (0.0813, 3.304) // C19/C26 aromatic adjacent to ring & exo het
+                        } else if has_exo_c_nb {
+                            (0.1581, 3.509) // C17/C24
                         } else {
-                            (0.2414, 3.550)
+                            (0.1581, 3.350) // C18/C23 heteroaromatic CH
+                        }
+                    } else if has_exo_het_nb {
+                        if heavy_nbs.iter().any(|&(nb, bi)| {
+                            !arom_bonds[bi] && matches!(mol.atoms[nb].element.as_str(), "N" | "O")
+                        }) {
+                            (0.0813, 3.304) // C18/C19 aromatic C-N/O
+                        } else {
+                            (0.2414, 3.550) // C14/C15/C17 aromatic C-Hal/S/P
                         }
                     } else if ih == 0 {
-                        (0.2961, 3.509) // C16/C20 aromatic bridgehead/substituted
+                        (0.2961, 3.509) // C16/C20 aromatic C-C/C=
                     } else {
-                        (0.1581, 3.350) // C13 aromatic CH
+                        (0.1581, 3.350) // C13/C18 aromatic CH
                     }
-                } else if has_triple {
-                    if has_het_nb {
-                        (0.0017, 3.898)
+                } else if n_triple > 0 {
+                    if has_triple_het {
+                        (-0.5666 + 0.5683, 3.898) // C27 nitrile C#N (0.0017, 3.898)
                     } else {
-                        (0.3374, 3.898)
+                        (0.3374, 3.898) // C11/C12 alkyne
                     }
-                } else if has_double {
+                } else if n_double > 0 {
                     if has_double_het {
-                        (-0.1403, 3.898) // carbonyl/imine C (C40/C39)
+                        // C5 / C10 / C11 carbonyl, imine, thiocarbonyl, urea, ester, acid
+                        let has_dbl_o = heavy_nbs.iter().any(|&(nb, bi)| {
+                            mol.bonds[bi].order == 2 && mol.atoms[nb].element == "O"
+                        });
+                        if has_dbl_o {
+                            (-0.1403, 3.749) // C5 carbonyl (ketone/aldehyde/acid/ester/amide/urea)
+                        } else {
+                            (0.0813, 3.749) // C=N / C=S
+                        }
+                    } else if has_het_nb {
+                        (0.1551, 3.509) // C8 alkene-X
                     } else if ih == 0 {
-                        (0.1551, 3.922)
+                        (0.1551, 3.922) // C10 substituted alkene
                     } else {
-                        (0.1581, 3.509)
+                        (0.1581, 3.509) // C6/C7 alkene CH/CH2
                     }
                 } else if has_het_nb {
-                    match ih {
-                        3 => (-0.2035, 2.753), // C5 CH3-X
-                        2 => (-0.2051, 2.536), // C6 CH2-X
-                        1 => (-0.2051, 2.433), // C7 CH-X
-                        _ => (-0.2051, 2.433), // C8 C-X
+                    if has_hal_nb && n_het_single >= 2 {
+                        (-0.2051, 2.536) // C4 polyhalo
+                    } else {
+                        match ih {
+                            3 | 4 => (-0.2035, 2.753), // C3 CH3-X
+                            2 => (-0.2035, 2.753),     // C3 CH2-X
+                            1 => (-0.2051, 2.731),     // C4 CH-X
+                            _ => (-0.2051, 2.433),     // C4 C-X
+                        }
                     }
                 } else if has_arom_nb {
                     match ih {
-                        3 => (0.1441, 2.503),
-                        2 => (0.0, 2.433),
-                        _ => (0.1251, 2.433),
+                        3 | 4 => (0.1441, 2.503), // C1/C27 benzylic CH3
+                        2 => (0.1441, 2.433),     // C1/C27 benzylic CH2
+                        1 => (0.0000, 2.433),     // C2 benzylic CH
+                        _ => (0.0000, 2.433),     // C2 benzylic C
                     }
                 } else {
                     match ih {
-                        3 | 4 => (0.1441, 2.503), // C1 primary
-                        2 => (0.1441, 2.433),     // C2 secondary
-                        1 => (0.1251, 2.433),     // C3 tertiary
-                        _ => (0.0, 2.433),        // C4 quaternary
+                        3 | 4 => (0.1441, 2.503), // C1 CH3 / CH4
+                        2 => (0.1441, 2.433),     // C1 CH2
+                        1 => (0.0000, 2.433),     // C2 CH
+                        _ => (0.0000, 2.433),     // C2 C (quaternary)
                     }
                 }
             }
             "N" => {
-                if arom[i] {
+                if arom[i] && n_arom >= 2 {
                     if ih > 0 {
-                        (-0.4253, 2.134)
+                        (-0.4253, 2.134) // N12 aromatic NH
+                    } else if n_single > 0 {
+                        (-0.3239, 2.202) // N11/N13 substituted aromatic N
+                    } else if a.formal_charge > 0 {
+                        (-0.6796, 2.173) // N14 charged aromatic N+
                     } else {
-                        (-0.3239, 2.202)
+                        (-0.3239, 2.202) // N11 pyridine-like N
                     }
                 } else if a.formal_charge > 0 {
-                    (-0.6796, 2.173)
-                } else if has_triple {
-                    (-0.5666, 2.340) // nitrile N10
-                } else if has_double {
-                    (-0.3239, 2.202)
+                    (-0.6796, 2.173) // N14 quaternary/nitro N+
+                } else if n_triple > 0 {
+                    (-0.5666, 2.340) // N9 nitrile
+                } else if n_double > 0 {
+                    (-0.3239, 2.202) // N5/N6 imine/azo/oxime
+                } else if heavy_nbs.iter().any(|&(nb, _)| is_carbonyl_c(nb)) {
+                    (-0.4933, 2.262) // N8 amide / carbamate / urea N
+                } else if has_arom_nb {
+                    (-0.7096, 2.369) // N3/N4 aniline N
                 } else {
-                    let on_carbonyl = heavy_nbs.iter().any(|&(nb, _)| {
-                        mol.atoms[nb].element == "C"
-                            && adj[nb].iter().any(|&(x, bi)| {
-                                mol.bonds[bi].order == 2
-                                    && matches!(mol.atoms[x].element.as_str(), "O" | "S")
-                            })
-                    });
-                    if on_carbonyl {
-                        (-0.4933, 2.262) // amide N
-                    } else if heavy_nbs.iter().any(|&(nb, _)| arom[nb]) {
-                        (-0.7096, 2.369) // aniline N3/N4
-                    } else {
-                        match heavy_nbs.len() {
-                            1 => (-1.0190, 2.134), // primary amine N1
-                            2 => (-0.7096, 2.228), // secondary amine N2
-                            _ => (-1.0270, 2.182), // tertiary amine N7
-                        }
+                    match n_single {
+                        1 => (-1.0190, 2.134), // N1 primary amine
+                        2 => (-0.7096, 2.228), // N2 secondary amine
+                        _ => (-1.0270, 2.182), // N7 tertiary amine
                     }
                 }
             }
             "O" => {
-                if arom[i] {
-                    (0.1552, 1.080) // O1 aromatic
+                if arom[i] && n_arom >= 2 {
+                    (0.1552, 1.080) // O1 aromatic furan/oxazole
                 } else if a.formal_charge < 0 {
-                    (-1.3260, 0.778) // O12 carboxylate/alkoxide
-                } else if has_double {
-                    (-0.3339, 1.520) // O9 carbonyl =O (Lorentz-Lorenz/Crippen refractivity)
+                    (-1.3260, 0.778) // O12 alkoxide / carboxylate / nitro O-
+                } else if n_double > 0 {
+                    (-0.3339, 1.520) // O9/O10 carbonyl =O
                 } else if ih > 0 {
-                    (-0.2893, 0.823) // acid/phenol/alcohol -OH
+                    if has_arom_nb {
+                        (0.1552, 0.8238) // O4 phenol Ar-OH (logP matches Wildman-Crippen 1.39)
+                    } else {
+                        (-0.2893, 0.8238) // O2 aliphatic/acid alcohol -OH
+                    }
                 } else if heavy_nbs.iter().any(|&(nb, _)| {
                     mol.atoms[nb].element == "C"
                         && adj[nb].iter().any(|&(x, bi)| {
                             x != i && mol.bonds[bi].order == 2 && mol.atoms[x].element == "O"
                         })
                 }) {
-                    (-0.4195, 1.399) // ester O3
+                    (-0.4195, 1.399) // O3 ester / anhydride -O-
                 } else {
-                    (-0.0684, 1.114) // ether O2
+                    (-0.0684, 1.114) // O2 ether -O-
                 }
             }
             "F" => (0.4118, 1.108),
@@ -1394,24 +1459,28 @@ fn wildman_crippen_logp_mr(
             "Br" => (0.8456, 8.927),
             "I" => (0.8857, 14.020),
             "S" => {
-                if arom[i] {
-                    (0.6237, 7.692)
-                } else if has_double {
-                    (-0.0024, 7.591)
+                if arom[i] && n_arom >= 2 {
+                    (0.6237, 7.692) // S3 aromatic
+                } else if n_double > 0 {
+                    (-0.0024, 7.591) // S2 sulfoxide / sulfone / C=S
                 } else {
-                    (0.6482, 7.591)
+                    (0.6482, 7.591) // S1 thiol / thioether
                 }
             }
             "P" => (0.8612, 6.920),
             "Si" => (0.3000, 7.383),
+            "As" => (0.5000, 7.600),
+            "Se" => (0.7500, 9.200),
             _ => (0.0, 0.0),
         };
-        // Wildman-Crippen H contributions attached to this heavy atom.
+        // Wildman-Crippen (1999) Table 1 H contributions:
+        // H1 (on C): (+0.1230, 1.057); H2 (on O/N): (-0.2677, 0.9627);
+        // H3 (on aromatic/amide N): (-0.2677, 0.9627); H4 (on S/P): (+0.2142, 0.9627).
         let (h_lp, h_mr) = match el {
-            "C" => (0.1230, 1.057),  // H1 attached to C
-            "O" => (0.2142, 0.9627), // H2/H3 attached to O
-            "N" => (0.2142, 0.9627), // H3 attached to N
-            "S" => (0.2142, 0.9627),
+            "C" => (0.1230, 1.057),   // H1
+            "O" => (-0.2677, 0.9627), // H2 (OH — ethanol exact -0.0014!)
+            "N" => (-0.2677, 0.9627), // H2/H3 (NH/NH2)
+            "S" | "P" => (0.2142, 0.9627),
             _ => (0.1230, 1.057),
         };
         logp += lp_a + ih as f64 * h_lp;

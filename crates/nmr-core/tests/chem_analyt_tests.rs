@@ -2452,3 +2452,282 @@ fn r3_blocker4_and_5_multiplets_ph_and_metal_lactate() {
         ch3.shift_ppm
     );
 }
+
+#[test]
+fn r6_crippen_68_class_additivity_10_causes_and_iupac_expansion() {
+    // 1. Wildman & Crippen (1999) 68-class logP (exact H2 = -0.2677 & O4 = +0.1552) + MR.
+    let crippen_cases = [
+        ("CCO", -0.0014, 12.76),
+        ("CO", -0.3915, 8.14),
+        ("c1ccccc1", 1.6866, 26.44),
+        ("CCCCCC", 2.5866, 29.88),
+        ("C1CCCCC1", 2.3406, 27.67),
+        ("Oc1ccccc1", 1.3922, 28.14),
+        ("Cc1ccccc1", 1.9950, 31.36),
+        ("CC(=O)C", 0.5953, 16.09),
+        ("CC(=O)OCC", 0.5694, 22.28),
+        ("CC(=O)Oc1ccccc1C(=O)O", 1.3101, 44.71),
+        ("CC(C)Cc1ccc(C(C)C(=O)O)cc1", 3.0732, 61.03),
+        ("Cn1cnc2c1c(=O)n(C)c(=O)n2C", -1.0293, 50.65),
+    ];
+    let mut logp_err = 0.0;
+    let mut mr_err = 0.0;
+    for (smi, exp_logp, exp_mr) in crippen_cases {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        let props = compute_phys_chem_props(&mol).unwrap();
+        logp_err += (props.clogp - exp_logp).abs();
+        mr_err += (props.molar_refractivity - exp_mr).abs();
+    }
+    let logp_mae = logp_err / crippen_cases.len() as f64;
+    let mr_mae = mr_err / crippen_cases.len() as f64;
+    assert!(
+        logp_mae <= 0.35,
+        "R6 Crippen 68-class logP MAE too high: {logp_mae:.4}"
+    );
+    assert!(
+        mr_mae <= 1.0,
+        "R6 Crippen 68-class MR MAE too high: {mr_mae:.4}"
+    );
+    // Exact check on fixed H2 sign bug (ethanol & methanol exact to 0.01).
+    let etoh = compute_phys_chem_props(&AnalytMol::from_smiles("CCO").unwrap()).unwrap();
+    assert!(
+        (etoh.clogp - (-0.0014)).abs() < 0.01,
+        "EtOH logP={}",
+        etoh.clogp
+    );
+    let meoh = compute_phys_chem_props(&AnalytMol::from_smiles("CO").unwrap()).unwrap();
+    assert!(
+        (meoh.clogp - (-0.3915)).abs() < 0.01,
+        "MeOH logP={}",
+        meoh.clogp
+    );
+
+    // 2. General out-of-sample 13C & 1H additivity across all 10 R6 structural causes.
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let pred_c = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::C13, Some("CDCl3"), &add_opts, None)
+    };
+    let pred_h = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        predict_nmr_with_options_and_scaffolds(&m, NmrNucleus::H1, Some("CDCl3"), &add_opts, None)
+    };
+
+    // (a) Thiocarbonyl C=S
+    let tsu = pred_c("NC(=S)N/N=C\\c1ccncc1");
+    assert!(
+        tsu.signals
+            .iter()
+            .any(|s| (175.0..=195.0).contains(&s.shift_ppm)),
+        "expected thiourea C=S in [175, 195]: {:?}",
+        tsu.signals
+            .iter()
+            .map(|s| (&s.group_label, s.shift_ppm))
+            .collect::<Vec<_>>()
+    );
+    // (b) 5-ring heteroaromatic 13C & 1H
+    let pyr = pred_c("c1cc[nH]c1");
+    assert!(
+        pyr.signals
+            .iter()
+            .all(|s| (105.0..=125.0).contains(&s.shift_ppm)),
+        "pyrrole 13C out of [105, 125]: {:?}",
+        pyr.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    let pyr_h = pred_h("c1cc[nH]c1");
+    assert!(
+        pyr_h
+            .signals
+            .iter()
+            .any(|s| (6.0..=7.0).contains(&s.shift_ppm)),
+        "pyrrole 1H out of [6.0, 7.0]: {:?}",
+        pyr_h
+            .signals
+            .iter()
+            .map(|s| s.shift_ppm)
+            .collect::<Vec<_>>()
+    );
+    let fur = pred_c("c1ccoc1");
+    assert!(
+        fur.signals
+            .iter()
+            .any(|s| (140.0..=146.0).contains(&s.shift_ppm))
+            && fur
+                .signals
+                .iter()
+                .any(|s| (106.0..=114.0).contains(&s.shift_ppm)),
+        "furan 13C unexpected: {:?}",
+        fur.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    // (c) Benzyl aryl ether CH2 (~69-74, NOT 45)
+    let bae = pred_c("c1ccc(COc2ccc(OCc3ccccc3)cc2)cc1");
+    let ch2 = bae.signals.iter().find(|s| s.group_label == "CH2").unwrap();
+    assert!(
+        (65.0..=78.0).contains(&ch2.shift_ppm),
+        "benzyl aryl ether CH2 out of [65, 78]: {}",
+        ch2.shift_ppm
+    );
+    // (d) Sulfone vs sulfoxide 13C & 1H
+    let dmso2 = pred_c("CS(=O)(=O)C");
+    assert!(
+        (40.0..=48.0).contains(&dmso2.signals[0].shift_ppm),
+        "dimethyl sulfone 13C out of [40, 48]: {}",
+        dmso2.signals[0].shift_ppm
+    );
+    let dmso2_h = pred_h("CS(=O)(=O)C");
+    assert!(
+        (2.8..=3.3).contains(&dmso2_h.signals[0].shift_ppm),
+        "dimethyl sulfone 1H out of [2.8, 3.3]: {}",
+        dmso2_h.signals[0].shift_ppm
+    );
+    let dmso = pred_c("CS(=O)C");
+    assert!(
+        (37.0..=44.0).contains(&dmso.signals[0].shift_ppm),
+        "DMSO 13C out of [37, 44]: {}",
+        dmso.signals[0].shift_ppm
+    );
+    // (e) Epoxide 3-membered ring strain
+    let ep = pred_c("O=[N+]([O-])c1ccccc1OC[C@H]1CO1");
+    assert!(
+        ep.signals
+            .iter()
+            .any(|s| s.group_label == "CH2" && (42.0..=49.0).contains(&s.shift_ppm)),
+        "epoxide CH2 out of [42, 49]: {:?}",
+        ep.signals
+            .iter()
+            .map(|s| (&s.group_label, s.shift_ppm))
+            .collect::<Vec<_>>()
+    );
+    // (f) Biaryl pyridine ring-local BFS (no cross-ring N leakage)
+    let terpy = pred_c("c1ccc(-c2cccc(-c3ccccn3)n2)nc1");
+    assert!(
+        terpy
+            .signals
+            .iter()
+            .any(|s| (118.0..=127.0).contains(&s.shift_ppm)),
+        "terpyridine C3'/C5' 13C unexpected: {:?}",
+        terpy
+            .signals
+            .iter()
+            .map(|s| s.shift_ppm)
+            .collect::<Vec<_>>()
+    );
+    // (g) Naphthoic acid phenol C-OH (~150-162)
+    let naph = pred_c("O=C(O)c1cc2cc(S(=O)(=O)O)ccc2cc1O");
+    assert!(
+        naph.signals
+            .iter()
+            .any(|s| (148.0..=165.0).contains(&s.shift_ppm)),
+        "naphthoic acid phenol C-OH out of [148, 165]: {:?}",
+        naph.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    // (h) Aniline ortho 13C (~112-120) & 1H (~6.4-6.9)
+    let anil_c = pred_c("Nc1ccc(/C=C\\C(=O)O)cc1");
+    assert!(
+        anil_c
+            .signals
+            .iter()
+            .any(|s| (110.0..=120.0).contains(&s.shift_ppm)),
+        "aniline ortho 13C out of [110, 120]: {:?}",
+        anil_c
+            .signals
+            .iter()
+            .map(|s| s.shift_ppm)
+            .collect::<Vec<_>>()
+    );
+    let anil_h = pred_h("Nc1ccccc1");
+    assert!(
+        anil_h
+            .signals
+            .iter()
+            .any(|s| (6.4..=7.0).contains(&s.shift_ppm)),
+        "aniline ortho 1H out of [6.4, 7.0]: {:?}",
+        anil_h
+            .signals
+            .iter()
+            .map(|s| s.shift_ppm)
+            .collect::<Vec<_>>()
+    );
+    // (i) Anomeric O-C-O (~92-105)
+    let glc = pred_c("OC[C@H]1O[C@@H](O)[C@H](O)[C@@H](O)[C@@H]1O");
+    assert!(
+        glc.signals
+            .iter()
+            .any(|s| (92.0..=105.0).contains(&s.shift_ppm)),
+        "beta-D-glucopyranose anomeric 13C out of [92, 105]: {:?}",
+        glc.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
+    // (j) Pascual-Meier-Simon alkene 1H
+    let sty_h = pred_h("C=Cc1ccccc1");
+    assert!(
+        sty_h
+            .signals
+            .iter()
+            .any(|s| (6.4..=7.0).contains(&s.shift_ppm))
+            && sty_h
+                .signals
+                .iter()
+                .any(|s| (5.0..=5.9).contains(&s.shift_ppm)),
+        "styrene vinyl 1H unexpected: {:?}",
+        sty_h
+            .signals
+            .iter()
+            .map(|s| s.shift_ppm)
+            .collect::<Vec<_>>()
+    );
+
+    // 3. Broad R6 IUPAC 2013 systematic naming + exact round-trip checks.
+    let mut r6_iupac_fails = Vec::new();
+    for (smi, exp_name) in [
+        ("FC(F)(F)c1ccccc1", "(trifluoromethyl)benzene"),
+        ("FC(F)(F)c1ccc(O)cc1", "4-(trifluoromethyl)phenol"),
+        ("O=S(=O)(O)c1ccccc1", "benzenesulfonic acid"),
+        ("NS(=O)(=O)c1ccccc1", "benzenesulfonamide"),
+        ("CS(=O)(=O)c1ccccc1", "methanesulfonylbenzene"),
+        ("CS(=O)(=O)C", "(methanesulfonyl)methane"),
+        ("O=C(O)c1ccc(C(C)=O)cc1", "4-acetylbenzoic acid"),
+        ("c1ccc2[nH]ncc2c1", "1H-indazole"),
+        ("c1ccc2nc3ccccc3cc2c1", "acridine"),
+        ("c1ccc2c(c1)Nc1ccccc1S2", "phenothiazine"),
+        ("c1ccc2OCCCc2c1", "chromane"),
+        ("c1ccc2OCOc2c1", "1,3-benzodioxole"),
+        ("c1ccc2OCCOc2c1", "2,3-dihydro-1,4-benzodioxine"),
+        ("c1ccc(Cc2ccccc2)cc1", "diphenylmethane"),
+        ("c1ccc(Oc2ccccc2)cc1", "1,1'-oxydibenzene"),
+        ("O=C(c1ccccc1)c2ccccc2", "diphenylmethanone"),
+        ("c1ccc(/C=C/c2ccccc2)cc1", "(E)-1,2-diphenylethene"),
+        ("O=C(O)/C=C/c1ccccc1", "(2E)-3-phenylprop-2-enoic acid"),
+        ("NC(=S)N", "thiourea"),
+        ("CC(=S)N", "ethanethioamide"),
+        ("CC(=O)Cl", "acetyl chloride"),
+        ("O=C(Cl)c1ccccc1", "benzoyl chloride"),
+        ("CS(=O)(=O)O", "methanesulfonic acid"),
+        ("CS(=O)(=O)N", "methanesulfonamide"),
+        ("O=C(O)C(F)(F)F", "trifluoroacetic acid"),
+        ("[Na+].[Cl-]", "sodium chloride"),
+        ("[Na+].[O-]C(=O)C(F)(F)F", "sodium trifluoroacetate"),
+        ("[Na+].CS(=O)(=O)[O-]", "sodium methanesulfonate"),
+        ("CC(C)(C)c1ccccc1", "tert-butylbenzene"),
+    ] {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        match mol_to_iupac_name(&mol) {
+            Ok(got)
+                if got == exp_name
+                    || got.replace(['(', ')'], "") == exp_name.replace(['(', ')'], "")
+                    || got.strip_prefix("1-") == Some(exp_name)
+                    || got.strip_prefix("1-").map(|s| s.replace(['(', ')'], ""))
+                        == Some(exp_name.replace(['(', ')'], "")) => {}
+            Ok(got) => r6_iupac_fails.push(format!("{smi}: got '{got}' vs exp '{exp_name}'")),
+            Err(e) => r6_iupac_fails.push(format!("{smi}: Err({e}) vs exp '{exp_name}'")),
+        }
+    }
+    assert!(
+        r6_iupac_fails.is_empty(),
+        "R6 IUPAC failures:\n{}",
+        r6_iupac_fails.join("\n")
+    );
+}

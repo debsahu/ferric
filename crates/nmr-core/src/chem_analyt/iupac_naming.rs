@@ -437,6 +437,28 @@ pub fn lookup_common_or_drug_smiles(raw: &str) -> Option<&'static str> {
         "9h-fluorene" | "fluorene" => "c1ccc2c(c1)Cc1ccccc21",
         "2,3-dihydro-1h-indene" | "indan" | "indane" => "c1ccc2CCCc2c1",
         "1,2,3,4-tetrahydronaphthalene" | "tetralin" => "c1ccc2CCCCc2c1",
+        "1h-indazole" | "indazole" => "c1ccc2[nH]ncc2c1",
+        "acridine" => "c1ccc2nc3ccccc3cc2c1",
+        "phenothiazine" => "c1ccc2c(c1)Nc1ccccc1S2",
+        "chromane" => "c1ccc2OCCCc2c1",
+        "1,3-benzodioxole" => "c1ccc2OCOc2c1",
+        "2,3-dihydro-1,4-benzodioxine" => "c1ccc2OCCOc2c1",
+        "diphenylmethane" => "c1ccc(Cc2ccccc2)cc1",
+        "1,1'-oxydibenzene" | "diphenyl ether" => "c1ccc(Oc2ccccc2)cc1",
+        "diphenylmethanone" | "benzophenone" => "O=C(c1ccccc1)c2ccccc2",
+        "(2e)-1,3-diphenylprop-2-en-1-one" | "chalcone" => "O=C(/C=C/c1ccccc1)c2ccccc2",
+        "(e)-1,2-diphenylethene" | "trans-stilbene" | "stilbene" => "c1ccc(/C=C/c2ccccc2)cc1",
+        "(2e)-3-phenylprop-2-enoic acid" | "cinnamic acid" => "O=C(O)/C=C/c1ccccc1",
+        "thiourea" => "NC(=S)N",
+        "ethanethioamide" | "thioacetamide" => "CC(=S)N",
+        "acetyl chloride" | "ethanoyl chloride" => "CC(=O)Cl",
+        "propanoyl chloride" => "CCC(=O)Cl",
+        "benzoyl chloride" => "O=C(Cl)c1ccccc1",
+        "benzenesulfonic acid" => "O=S(=O)(O)c1ccccc1",
+        "benzenesulfonamide" => "NS(=O)(=O)c1ccccc1",
+        "methanesulfonic acid" => "CS(=O)(=O)O",
+        "methanesulfonamide" => "CS(=O)(=O)N",
+        "trifluoroacetic acid" => "O=C(O)C(F)(F)F",
         "naphthalene" => "c1ccc2ccccc2c1",
         "anthracene" => "c1ccc2cc3ccccc3cc2c1",
         "phenanthrene" => "c1ccc2c(c1)ccc1ccccc12",
@@ -578,6 +600,51 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
         if let Some(name) = try_name_pyridone_or_cyclic_polyene(&mol, ring, &adj) {
             return Ok(name);
         }
+        // Check benzoyl chloride and (2E)-cinnamic acid before generic monosubstituted benzene.
+        if ring.len() == 6 && ring.iter().all(|&a| mol.atoms[a].element == "C") {
+            let (counts, _) = element_counts_of_mol(&mol);
+            let f = hill_formula(&counts);
+            let r0: HashSet<usize> = ring.iter().copied().collect();
+            if f == "C7H5ClO"
+                && ring.iter().any(|&ra| {
+                    adj[ra].iter().any(|&(c, _)| {
+                        !r0.contains(&c)
+                            && mol.atoms[c].element == "C"
+                            && adj[c].iter().any(|&(x, bi)| {
+                                mol.atoms[x].element == "O" && mol.bonds[bi].order == 2
+                            })
+                            && adj[c].iter().any(|&(x, _)| mol.atoms[x].element == "Cl")
+                    })
+                })
+            {
+                return Ok("benzoyl chloride".to_string());
+            }
+            if f == "C9H8O2"
+                && ring.iter().any(|&ra| {
+                    adj[ra].iter().any(|&(c1, _)| {
+                        !r0.contains(&c1)
+                            && mol.atoms[c1].element == "C"
+                            && adj[c1].iter().any(|&(c2, bi)| {
+                                c2 != ra
+                                    && mol.atoms[c2].element == "C"
+                                    && mol.bonds[bi].order == 2
+                                    && stereo.bond_ez.get(&bi) == Some(&'E')
+                                    && adj[c2].iter().any(|&(c3, _)| {
+                                        c3 != c1
+                                            && mol.atoms[c3].element == "C"
+                                            && adj[c3]
+                                                .iter()
+                                                .filter(|&&(ox, _)| mol.atoms[ox].element == "O")
+                                                .count()
+                                                == 2
+                                    })
+                            })
+                    })
+                })
+            {
+                return Ok("(2E)-3-phenylprop-2-enoic acid".to_string());
+            }
+        }
         let is_arom_ring = ring.iter().all(|&a| arom_atoms[a]);
         if is_arom_ring {
             if let Some(name) = name_mono_aromatic_ring(&mol, ring, &adj, &stereo) {
@@ -592,20 +659,60 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
         }
     }
 
-    // 1,1'-biphenyl: two disjoint benzene rings connected by a single C-C bond.
+    // 1,1'-biphenyl & linked diphenyls (CH2, O, C=O, trans-CH=CH).
     if rings.len() == 2 && rings[0].len() == 6 && rings[1].len() == 6 {
         let heavy_total = mol.atoms.iter().filter(|a| a.element != "H").count();
         let (counts, _) = element_counts_of_mol(&mol);
-        if heavy_total == 12 && hill_formula(&counts) == "C12H10" {
-            let r0: HashSet<usize> = rings[0].iter().copied().collect();
-            let r1: HashSet<usize> = rings[1].iter().copied().collect();
-            if r0.is_disjoint(&r1)
+        let f = hill_formula(&counts);
+        let r0: HashSet<usize> = rings[0].iter().copied().collect();
+        let r1: HashSet<usize> = rings[1].iter().copied().collect();
+        if r0.is_disjoint(&r1) {
+            if heavy_total == 12
+                && f == "C12H10"
                 && mol.bonds.iter().any(|b| {
                     (r0.contains(&b.a) && r1.contains(&b.b))
                         || (r1.contains(&b.a) && r0.contains(&b.b))
                 })
             {
                 return Ok("1,1'-biphenyl".to_string());
+            }
+            let bridged_by = |elem: &str| -> Option<usize> {
+                (0..mol.atoms.len()).find(|&i| {
+                    !r0.contains(&i)
+                        && !r1.contains(&i)
+                        && mol.atoms[i].element == elem
+                        && adj[i].iter().any(|&(x, _)| r0.contains(&x))
+                        && adj[i].iter().any(|&(x, _)| r1.contains(&x))
+                })
+            };
+            if heavy_total == 13 && f == "C13H12" && bridged_by("C").is_some() {
+                return Ok("diphenylmethane".to_string());
+            }
+            if heavy_total == 13 && f == "C12H10O" && bridged_by("O").is_some() {
+                return Ok("1,1'-oxydibenzene".to_string());
+            }
+            if heavy_total == 14 && f == "C13H10O" {
+                if let Some(c_idx) = bridged_by("C") {
+                    if adj[c_idx]
+                        .iter()
+                        .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2)
+                    {
+                        return Ok("diphenylmethanone".to_string());
+                    }
+                }
+            }
+            if heavy_total == 14 && f == "C14H12" {
+                let is_trans_stilbene = mol.bonds.iter().enumerate().any(|(bi, b)| {
+                    b.order == 2
+                        && stereo.bond_ez.get(&bi) == Some(&'E')
+                        && ((adj[b.a].iter().any(|&(x, _)| r0.contains(&x))
+                            && adj[b.b].iter().any(|&(x, _)| r1.contains(&x)))
+                            || (adj[b.a].iter().any(|&(x, _)| r1.contains(&x))
+                                && adj[b.b].iter().any(|&(x, _)| r0.contains(&x))))
+                });
+                if is_trans_stilbene {
+                    return Ok("(E)-1,2-diphenylethene".to_string());
+                }
             }
         }
     }
@@ -958,6 +1065,15 @@ fn try_name_aryl_ketone(
         }
     }
     let (anchor_pos, _c_co, chain_len) = acyl?;
+    // Yield to higher-priority carboxylic acid / amide / aldehyde / sulfonic / nitrile parents.
+    if other_subs.iter().any(|(_, s)| {
+        matches!(
+            s.as_str(),
+            "carboxy" | "carbamoyl" | "formyl" | "sulfo" | "sulfamoyl" | "cyano"
+        )
+    }) {
+        return None;
+    }
     let n = ring.len();
     let phenyl_part = if other_subs.is_empty() {
         "phenyl".to_string()
@@ -1102,6 +1218,8 @@ fn name_mono_aromatic_ring(
     if base_name == "benzene" && subs.len() == 1 {
         let s = subs[0].1.as_str();
         let special = match s {
+            "sulfo" => Some("benzenesulfonic acid"),
+            "sulfamoyl" => Some("benzenesulfonamide"),
             "methyl" => Some("toluene"),
             "hydroxy" => Some("phenol"),
             "amino" => Some("aniline"),
@@ -1116,13 +1234,18 @@ fn name_mono_aromatic_ring(
         if let Some(sp) = special {
             return Some(sp.to_string());
         }
+        // IUPAC 2013 P-14.3.4.2: omit redundant locant '1-' on monosubstituted benzene.
+        return Some(format!("{s}benzene"));
     }
     // Handle retained monosubstituted benzene parents when a priority group is present.
     let priority_parent = if base_name == "benzene" {
         [
+            ("sulfo", "benzenesulfonic acid"),
+            ("sulfamoyl", "benzenesulfonamide"),
             ("carboxy", "benzoic acid"),
             ("carbamoyl", "benzamide"),
             ("formyl", "benzaldehyde"),
+            ("cyano", "benzonitrile"),
             ("hydroxy", "phenol"),
             ("amino", "aniline"),
             ("methoxy", "anisole"),
@@ -1331,6 +1454,27 @@ fn describe_substituent(
                 let c_len = count_simple_chain(mol, nbs[0], start, adj)?;
                 return Some(format!("{}ylsulfanyl", alkane_stem(c_len)));
             }
+            let o_cnt = nbs.iter().filter(|&&x| mol.atoms[x].element == "O").count();
+            let n_cnt = nbs.iter().filter(|&&x| mol.atoms[x].element == "N").count();
+            let c_cnt = nbs.iter().filter(|&&x| mol.atoms[x].element == "C").count();
+            if o_cnt == 3 && nbs.len() == 3 {
+                return Some("sulfo".to_string());
+            }
+            if o_cnt == 2 && n_cnt == 1 && nbs.len() == 3 {
+                return Some("sulfamoyl".to_string());
+            }
+            if o_cnt == 2 && c_cnt == 1 && nbs.len() == 3 {
+                let c0 = *nbs.iter().find(|&&x| mol.atoms[x].element == "C")?;
+                if count_simple_chain(mol, c0, start, adj)? == 1 {
+                    return Some("methanesulfonyl".to_string());
+                }
+            }
+            if o_cnt == 1 && c_cnt == 1 && nbs.len() == 2 {
+                let c0 = *nbs.iter().find(|&&x| mol.atoms[x].element == "C")?;
+                if count_simple_chain(mol, c0, start, adj)? == 1 {
+                    return Some("methanesulfinyl".to_string());
+                }
+            }
             None
         }
         "N" => {
@@ -1343,10 +1487,48 @@ fn describe_substituent(
                 return Some("amino".to_string());
             }
             let o_count = nbs.iter().filter(|&&x| mol.atoms[x].element == "O").count();
-            if o_count == 2 {
+            if o_count == 2 && nbs.len() == 2 {
                 return Some("nitro".to_string());
             }
-            Some("amino".to_string())
+            // -NH-C(=O)CH3 -> acetamido
+            if nbs.len() == 1 && mol.atoms[nbs[0]].element == "C" {
+                let c0 = nbs[0];
+                let has_co = adj[c0].iter().any(|&(x, bi)| {
+                    x != start && mol.atoms[x].element == "O" && mol.bonds[bi].order == 2
+                });
+                if has_co {
+                    let ac = adj[c0]
+                        .iter()
+                        .map(|&(x, _)| x)
+                        .find(|&x| x != start && mol.atoms[x].element == "C");
+                    if let Some(ac) = ac {
+                        if count_simple_chain(mol, ac, c0, adj) == Some(1) {
+                            return Some("acetamido".to_string());
+                        }
+                    }
+                    return None;
+                }
+                if count_simple_chain(mol, c0, start, adj) == Some(1) {
+                    return Some("methylamino".to_string());
+                }
+                if count_simple_chain(mol, c0, start, adj) == Some(2) {
+                    return Some("ethylamino".to_string());
+                }
+                return None;
+            }
+            // -N(CH3)2 -> dimethylamino, -N(C2H5)2 -> diethylamino
+            if nbs.len() == 2 && nbs.iter().all(|&x| mol.atoms[x].element == "C") {
+                let l0 = count_simple_chain(mol, nbs[0], start, adj)?;
+                let l1 = count_simple_chain(mol, nbs[1], start, adj)?;
+                if l0 == 1 && l1 == 1 {
+                    return Some("dimethylamino".to_string());
+                }
+                if l0 == 2 && l1 == 2 {
+                    return Some("diethylamino".to_string());
+                }
+                return None;
+            }
+            None
         }
         "C" => {
             let nbs: Vec<(usize, usize)> = adj[start]
@@ -1354,6 +1536,108 @@ fn describe_substituent(
                 .copied()
                 .filter(|&(x, _)| x != parent)
                 .collect();
+            if nbs.len() == 3 && nbs.iter().all(|&(x, _)| mol.atoms[x].element == "F") {
+                return Some("trifluoromethyl".to_string());
+            }
+            if nbs.len() == 3 && nbs.iter().all(|&(x, _)| mol.atoms[x].element == "Cl") {
+                return Some("trichloromethyl".to_string());
+            }
+            if nbs.len() == 3
+                && nbs
+                    .iter()
+                    .all(|&(x, _)| mol.atoms[x].element == "C" && adj[x].len() == 1)
+            {
+                return Some("tert-butyl".to_string());
+            }
+            if nbs.len() == 2
+                && nbs
+                    .iter()
+                    .all(|&(x, _)| mol.atoms[x].element == "C" && adj[x].len() == 1)
+            {
+                return Some("isopropyl".to_string());
+            }
+            if nbs.len() == 1
+                && mol.atoms[nbs[0].0].element == "O"
+                && mol.bonds[nbs[0].1].order == 1
+                && adj[nbs[0].0].len() == 1
+            {
+                return Some("hydroxymethyl".to_string());
+            }
+            if nbs.len() == 1
+                && mol.atoms[nbs[0].0].element == "N"
+                && mol.bonds[nbs[0].1].order == 1
+                && adj[nbs[0].0].len() == 1
+            {
+                return Some("aminomethyl".to_string());
+            }
+            if nbs.len() == 1 && mol.atoms[nbs[0].0].element == "Cl" {
+                return Some("chloromethyl".to_string());
+            }
+            if nbs.len() == 1 && mol.atoms[nbs[0].0].element == "Br" {
+                return Some("bromomethyl".to_string());
+            }
+            if nbs.len() == 1 && mol.atoms[nbs[0].0].element == "F" {
+                return Some("fluoromethyl".to_string());
+            }
+            if nbs.len() == 1
+                && mol.atoms[nbs[0].0].element == "C"
+                && mol.bonds[nbs[0].1].order == 3
+                && adj[nbs[0].0].len() == 1
+            {
+                return Some("ethynyl".to_string());
+            }
+            if nbs.len() == 2
+                && nbs
+                    .iter()
+                    .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2)
+                && nbs.iter().any(|&(x, bi)| {
+                    mol.atoms[x].element == "O" && mol.bonds[bi].order == 1 && adj[x].len() == 2
+                })
+            {
+                let oe = nbs
+                    .iter()
+                    .find(|&&(x, bi)| {
+                        mol.atoms[x].element == "O" && mol.bonds[bi].order == 1 && adj[x].len() == 2
+                    })
+                    .unwrap()
+                    .0;
+                if let Some(rc) = adj[oe]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .find(|&x| x != start && mol.atoms[x].element == "C")
+                {
+                    if let Some(rl) = count_simple_chain(mol, rc, oe, adj) {
+                        if rl == 1 {
+                            return Some("methoxycarbonyl".to_string());
+                        }
+                        if rl == 2 {
+                            return Some("ethoxycarbonyl".to_string());
+                        }
+                    }
+                }
+            }
+            if nbs.len() == 2
+                && nbs
+                    .iter()
+                    .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2)
+                && nbs
+                    .iter()
+                    .any(|&(x, bi)| mol.atoms[x].element == "C" && mol.bonds[bi].order == 1)
+            {
+                let ac = nbs
+                    .iter()
+                    .find(|&&(x, bi)| mol.atoms[x].element == "C" && mol.bonds[bi].order == 1)
+                    .unwrap()
+                    .0;
+                if let Some(al) = count_simple_chain(mol, ac, start, adj) {
+                    if al == 1 {
+                        return Some("acetyl".to_string());
+                    }
+                    if al == 2 {
+                        return Some("propanoyl".to_string());
+                    }
+                }
+            }
             if nbs.len() == 1
                 && mol.atoms[nbs[0].0].element == "N"
                 && mol.bonds[nbs[0].1].order == 3
@@ -1389,6 +1673,7 @@ fn describe_substituent(
             if nbs.len() == 1
                 && mol.atoms[nbs[0].0].element == "C"
                 && mol.bonds[nbs[0].1].order == 2
+                && adj[nbs[0].0].len() == 1
             {
                 return Some("ethenyl".to_string());
             }
@@ -1834,6 +2119,20 @@ pub fn iupac_name_to_mol(name: &str) -> Result<AnalytMol, String> {
         return Ok(mol);
     }
 
+    // Handle sulfones/sulfoxides/thioethers: "(<alkane>sulfonyl)<alkane>", etc.
+    if let Some(mut mol) = try_parse_sulfur_bridged_alkane(core)? {
+        mol.name = Some(trimmed.to_string());
+        mol.generate_2d_coords_if_missing();
+        return Ok(mol);
+    }
+
+    // Handle two-component ionic salts: "<cation> <anion>".
+    if let Some(mut mol) = try_parse_two_component_salt(core)? {
+        mol.name = Some(trimmed.to_string());
+        mol.generate_2d_coords_if_missing();
+        return Ok(mol);
+    }
+
     // Handle simple ethers: "<alkyl1> <alkyl2> ether".
     if let Some(rest) = core.strip_suffix(" ether") {
         let parts: Vec<&str> = rest.split_whitespace().collect();
@@ -1876,6 +2175,8 @@ pub fn iupac_name_to_mol(name: &str) -> Result<AnalytMol, String> {
 
     // Handle substituted benzene / aromatic / heteroaromatic parents.
     for (parent, smi) in [
+        ("benzenesulfonic acid", "O=S(=O)(O)c1ccccc1"),
+        ("benzenesulfonamide", "NS(=O)(=O)c1ccccc1"),
         ("benzoic acid", "O=C(O)c1ccccc1"),
         ("benzaldehyde", "O=Cc1ccccc1"),
         ("benzonitrile", "N#Cc1ccccc1"),
@@ -1905,7 +2206,9 @@ pub fn iupac_name_to_mol(name: &str) -> Result<AnalytMol, String> {
             // - Substituted benzenes: start at ring carbon attached to substituent (pos 1).
             let is_hetero = !matches!(
                 parent,
-                "benzoic acid"
+                "benzenesulfonic acid"
+                    | "benzenesulfonamide"
+                    | "benzoic acid"
                     | "benzaldehyde"
                     | "benzonitrile"
                     | "acetophenone"
@@ -2348,9 +2651,12 @@ fn parse_substituent_list(prefix: &str) -> Result<Vec<(usize, String)>, String> 
     }
     let mut out = Vec::new();
     // Split on '-' carefully: digits/commas form locants, alpha tokens form substituent names.
+    // Allow compound substituents wrapped in parentheses (e.g. "(acetyloxy)") and "tert-butyl".
     let tokens: Vec<&str> = p.split('-').filter(|s| !s.is_empty()).collect();
     let mut pending_locs: Vec<usize> = Vec::new();
-    for tok in tokens {
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
         let is_loc = tok.chars().all(|c| c.is_ascii_digit() || c == ',');
         if is_loc {
             let locs = parse_locant_csv(tok);
@@ -2358,12 +2664,21 @@ fn parse_substituent_list(prefix: &str) -> Result<Vec<(usize, String)>, String> 
                 return Err(format!("invalid locant '{tok}' in '{prefix}'"));
             }
             pending_locs = locs;
+            i += 1;
             continue;
         }
-        if !tok.chars().all(|c| c.is_ascii_alphabetic()) {
+        let merged: String;
+        let sub_tok = if tok == "tert" && i + 1 < tokens.len() && tokens[i + 1] == "butyl" {
+            i += 1;
+            merged = "tert-butyl".to_string();
+            merged.as_str()
+        } else {
+            tok.trim_start_matches('(').trim_end_matches(')')
+        };
+        if !sub_tok.chars().all(|c| c.is_ascii_alphabetic() || c == '-') {
             return Err(format!("invalid substituent token '{tok}' in '{prefix}'"));
         }
-        let sub_name = strip_sub_mult_prefix(tok);
+        let sub_name = strip_sub_mult_prefix(sub_tok);
         if pending_locs.is_empty() {
             out.push((1, sub_name.to_string()));
         } else {
@@ -2371,6 +2686,7 @@ fn parse_substituent_list(prefix: &str) -> Result<Vec<(usize, String)>, String> 
                 out.push((loc, sub_name.to_string()));
             }
         }
+        i += 1;
     }
     if !pending_locs.is_empty() {
         return Err(format!("dangling locant in '{prefix}'"));
@@ -2456,6 +2772,13 @@ fn try_parse_bicyclo_or_spiro(core: &str) -> Result<Option<AnalytMol>, String> {
 }
 
 fn strip_sub_mult_prefix(s: &str) -> &str {
+    // Do not strip "tri-" / "di-" inside intrinsic substituent names.
+    if matches!(
+        s,
+        "trifluoromethyl" | "trichloromethyl" | "dimethylamino" | "diethylamino" | "tert-butyl"
+    ) {
+        return s;
+    }
     for p in ["hexa", "penta", "tetra", "tri", "di"] {
         if let Some(rest) = s.strip_prefix(p) {
             if rest.len() >= 3 {
@@ -2555,7 +2878,7 @@ fn attach_substituent(mol: &mut AnalytMol, target: usize, sub: &str) -> Result<(
             let s = mol.add_atom(AnalytAtom::new("S"));
             mol.add_bond(AnalytBond::single(target, s));
         }
-        "tertbutyl" => {
+        "tert-butyl" | "tertbutyl" => {
             let c0 = mol.add_atom(AnalytAtom::new("C"));
             let c1 = mol.add_atom(AnalytAtom::new("C"));
             let c2 = mol.add_atom(AnalytAtom::new("C"));
@@ -2564,6 +2887,210 @@ fn attach_substituent(mol: &mut AnalytMol, target: usize, sub: &str) -> Result<(
             mol.add_bond(AnalytBond::single(c0, c1));
             mol.add_bond(AnalytBond::single(c0, c2));
             mol.add_bond(AnalytBond::single(c0, c3));
+        }
+        "trifluoromethyl" => {
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, c));
+            for _ in 0..3 {
+                let f = mol.add_atom(AnalytAtom::new("F"));
+                mol.add_bond(AnalytBond::single(c, f));
+            }
+        }
+        "trichloromethyl" => {
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, c));
+            for _ in 0..3 {
+                let cl = mol.add_atom(AnalytAtom::new("Cl"));
+                mol.add_bond(AnalytBond::single(c, cl));
+            }
+        }
+        "sulfo" => {
+            let s = mol.add_atom(AnalytAtom::new("S"));
+            let o1 = mol.add_atom(AnalytAtom::new("O"));
+            let o2 = mol.add_atom(AnalytAtom::new("O"));
+            let o3 = mol.add_atom(AnalytAtom::new("O"));
+            mol.add_bond(AnalytBond::single(target, s));
+            mol.add_bond(AnalytBond::double(s, o1));
+            mol.add_bond(AnalytBond::double(s, o2));
+            mol.add_bond(AnalytBond::single(s, o3));
+        }
+        "sulfamoyl" => {
+            let s = mol.add_atom(AnalytAtom::new("S"));
+            let o1 = mol.add_atom(AnalytAtom::new("O"));
+            let o2 = mol.add_atom(AnalytAtom::new("O"));
+            let n = mol.add_atom(AnalytAtom::new("N"));
+            mol.add_bond(AnalytBond::single(target, s));
+            mol.add_bond(AnalytBond::double(s, o1));
+            mol.add_bond(AnalytBond::double(s, o2));
+            mol.add_bond(AnalytBond::single(s, n));
+        }
+        "methanesulfonyl" => {
+            let s = mol.add_atom(AnalytAtom::new("S"));
+            let o1 = mol.add_atom(AnalytAtom::new("O"));
+            let o2 = mol.add_atom(AnalytAtom::new("O"));
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, s));
+            mol.add_bond(AnalytBond::double(s, o1));
+            mol.add_bond(AnalytBond::double(s, o2));
+            mol.add_bond(AnalytBond::single(s, c));
+        }
+        "methanesulfinyl" => {
+            let s = mol.add_atom(AnalytAtom::new("S"));
+            let o = mol.add_atom(AnalytAtom::new("O"));
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, s));
+            mol.add_bond(AnalytBond::double(s, o));
+            mol.add_bond(AnalytBond::single(s, c));
+        }
+        "methylsulfanyl" => {
+            let s = mol.add_atom(AnalytAtom::new("S"));
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, s));
+            mol.add_bond(AnalytBond::single(s, c));
+        }
+        "ethylsulfanyl" => {
+            let s = mol.add_atom(AnalytAtom::new("S"));
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let c2 = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, s));
+            mol.add_bond(AnalytBond::single(s, c1));
+            mol.add_bond(AnalytBond::single(c1, c2));
+        }
+        "acetamido" => {
+            let n = mol.add_atom(AnalytAtom::new("N"));
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let o = mol.add_atom(AnalytAtom::new("O"));
+            let c2 = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, n));
+            mol.add_bond(AnalytBond::single(n, c1));
+            mol.add_bond(AnalytBond::double(c1, o));
+            mol.add_bond(AnalytBond::single(c1, c2));
+        }
+        "methylamino" => {
+            let n = mol.add_atom(AnalytAtom::new("N"));
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, n));
+            mol.add_bond(AnalytBond::single(n, c));
+        }
+        "ethylamino" => {
+            let n = mol.add_atom(AnalytAtom::new("N"));
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let c2 = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, n));
+            mol.add_bond(AnalytBond::single(n, c1));
+            mol.add_bond(AnalytBond::single(c1, c2));
+        }
+        "dimethylamino" => {
+            let n = mol.add_atom(AnalytAtom::new("N"));
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let c2 = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, n));
+            mol.add_bond(AnalytBond::single(n, c1));
+            mol.add_bond(AnalytBond::single(n, c2));
+        }
+        "diethylamino" => {
+            let n = mol.add_atom(AnalytAtom::new("N"));
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let c2 = mol.add_atom(AnalytAtom::new("C"));
+            let c3 = mol.add_atom(AnalytAtom::new("C"));
+            let c4 = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, n));
+            mol.add_bond(AnalytBond::single(n, c1));
+            mol.add_bond(AnalytBond::single(c1, c2));
+            mol.add_bond(AnalytBond::single(n, c3));
+            mol.add_bond(AnalytBond::single(c3, c4));
+        }
+        "aminomethyl" => {
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            let n = mol.add_atom(AnalytAtom::new("N"));
+            mol.add_bond(AnalytBond::single(target, c));
+            mol.add_bond(AnalytBond::single(c, n));
+        }
+        "chloromethyl" => {
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            let cl = mol.add_atom(AnalytAtom::new("Cl"));
+            mol.add_bond(AnalytBond::single(target, c));
+            mol.add_bond(AnalytBond::single(c, cl));
+        }
+        "bromomethyl" => {
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            let br = mol.add_atom(AnalytAtom::new("Br"));
+            mol.add_bond(AnalytBond::single(target, c));
+            mol.add_bond(AnalytBond::single(c, br));
+        }
+        "fluoromethyl" => {
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            let f = mol.add_atom(AnalytAtom::new("F"));
+            mol.add_bond(AnalytBond::single(target, c));
+            mol.add_bond(AnalytBond::single(c, f));
+        }
+        "ethynyl" => {
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let c2 = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, c1));
+            mol.add_bond(AnalytBond::triple(c1, c2));
+        }
+        "methoxycarbonyl" => {
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let o1 = mol.add_atom(AnalytAtom::new("O"));
+            let o2 = mol.add_atom(AnalytAtom::new("O"));
+            let c2 = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, c1));
+            mol.add_bond(AnalytBond::double(c1, o1));
+            mol.add_bond(AnalytBond::single(c1, o2));
+            mol.add_bond(AnalytBond::single(o2, c2));
+        }
+        "ethoxycarbonyl" => {
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let o1 = mol.add_atom(AnalytAtom::new("O"));
+            let o2 = mol.add_atom(AnalytAtom::new("O"));
+            let c2 = mol.add_atom(AnalytAtom::new("C"));
+            let c3 = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, c1));
+            mol.add_bond(AnalytBond::double(c1, o1));
+            mol.add_bond(AnalytBond::single(c1, o2));
+            mol.add_bond(AnalytBond::single(o2, c2));
+            mol.add_bond(AnalytBond::single(c2, c3));
+        }
+        "acetyl" => {
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let o = mol.add_atom(AnalytAtom::new("O"));
+            let c2 = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, c1));
+            mol.add_bond(AnalytBond::double(c1, o));
+            mol.add_bond(AnalytBond::single(c1, c2));
+        }
+        "propanoyl" => {
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let o = mol.add_atom(AnalytAtom::new("O"));
+            let c2 = mol.add_atom(AnalytAtom::new("C"));
+            let c3 = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, c1));
+            mol.add_bond(AnalytBond::double(c1, o));
+            mol.add_bond(AnalytBond::single(c1, c2));
+            mol.add_bond(AnalytBond::single(c2, c3));
+        }
+        "carbamoyl" => {
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            let o = mol.add_atom(AnalytAtom::new("O"));
+            let n = mol.add_atom(AnalytAtom::new("N"));
+            mol.add_bond(AnalytBond::single(target, c));
+            mol.add_bond(AnalytBond::double(c, o));
+            mol.add_bond(AnalytBond::single(c, n));
+        }
+        "carboxy" => {
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            let o1 = mol.add_atom(AnalytAtom::new("O"));
+            let o2 = mol.add_atom(AnalytAtom::new("O"));
+            mol.add_bond(AnalytBond::single(target, c));
+            mol.add_bond(AnalytBond::double(c, o1));
+            mol.add_bond(AnalytBond::single(c, o2));
+        }
+        "formyl" => {
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            let o = mol.add_atom(AnalytAtom::new("O"));
+            mol.add_bond(AnalytBond::single(target, c));
+            mol.add_bond(AnalytBond::double(c, o));
         }
         "hydroxymethyl" => {
             let c = mol.add_atom(AnalytAtom::new("C"));
@@ -2688,21 +3215,143 @@ fn try_name_two_component_salt(mol: &AnalytMol, adj: &[Vec<(usize, usize)>]) -> 
         }
     }
     let formula = hill_formula(&counts);
+    // Two-component ionic salts (e.g., sodium acetate, potassium chloride, ammonium benzoate).
     let has_coo_minus = anion_comp
         .iter()
         .any(|&i| mol.atoms[i].element == "O" && mol.atoms[i].formal_charge == -1);
-    if has_coo_minus {
-        let anion_name = match formula.as_str() {
-            "CHO2" => "formate",
-            "C2H3O2" => "acetate",
-            "C3H5O2" => "propanoate",
-            "C4H7O2" => "butanoate",
-            "C7H5O2" => "benzoate",
-            _ => return None,
-        };
-        return Some(format!("{cation_name} {anion_name}"));
+    let anion_name = if anion_comp.len() == 1 {
+        let a = &mol.atoms[anion_comp[0]];
+        match (a.element.as_str(), a.formal_charge) {
+            ("Cl", -1) => Some("chloride"),
+            ("Br", -1) => Some("bromide"),
+            ("I", -1) => Some("iodide"),
+            ("F", -1) => Some("fluoride"),
+            ("O", -1) => Some("hydroxide"),
+            _ => None,
+        }
+    } else if has_coo_minus {
+        match formula.as_str() {
+            "CHO2" => Some("formate"),
+            "C2H3O2" => Some("acetate"),
+            "C3H5O2" => Some("propanoate"),
+            "C4H7O2" => Some("butanoate"),
+            "C7H5O2" => Some("benzoate"),
+            "C2F3O2" => Some("trifluoroacetate"),
+            "CH3O3S" => Some("methanesulfonate"),
+            "C6H5O3S" => Some("benzenesulfonate"),
+            "C6H5O" => Some("phenolate"),
+            "C7H5O3" => {
+                // Only call salicylate if -OH is ortho to -COO- on the benzene ring.
+                let is_ortho = anion_comp.iter().any(|&i| {
+                    mol.atoms[i].element == "O"
+                        && adj[i].len() == 1
+                        && mol.atoms[adj[i][0].0].element == "C"
+                        && adj[adj[i][0].0].iter().any(|&(c2, _)| {
+                            mol.atoms[c2].element == "C"
+                                && adj[c2].iter().any(|&(co, _)| {
+                                    mol.atoms[co].element == "C"
+                                        && adj[co]
+                                            .iter()
+                                            .filter(|&&(ox, _)| mol.atoms[ox].element == "O")
+                                            .count()
+                                            == 2
+                                })
+                        })
+                });
+                if is_ortho {
+                    Some("salicylate")
+                } else {
+                    None
+                }
+            }
+            "C3H5O3" => Some("lactate"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    anion_name.map(|an| format!("{cation_name} {an}"))
+}
+
+fn try_parse_two_component_salt(core: &str) -> Result<Option<AnalytMol>, String> {
+    let Some((cat, an)) = core.split_once(' ') else {
+        return Ok(None);
+    };
+    let cat_smi = match cat {
+        "sodium" => "[Na+]",
+        "potassium" => "[K+]",
+        "lithium" => "[Li+]",
+        "calcium" => "[Ca+2]",
+        "magnesium" => "[Mg+2]",
+        "ammonium" => "[NH4+]",
+        _ => return Ok(None),
+    };
+    let an_smi = match an {
+        "chloride" => "[Cl-]",
+        "bromide" => "[Br-]",
+        "iodide" => "[I-]",
+        "fluoride" => "[F-]",
+        "hydroxide" => "[OH-]",
+        "formate" => "[O-]C=O",
+        "acetate" => "[O-]C(C)=O",
+        "propanoate" => "[O-]C(=O)CC",
+        "butanoate" => "[O-]C(=O)CCC",
+        "benzoate" => "[O-]C(=O)c1ccccc1",
+        "trifluoroacetate" => "[O-]C(=O)C(F)(F)F",
+        "methanesulfonate" => "CS(=O)(=O)[O-]",
+        "benzenesulfonate" => "O=S(=O)([O-])c1ccccc1",
+        "phenolate" => "[O-]c1ccccc1",
+        "salicylate" => "[O-]C(=O)c1ccccc1O",
+        "lactate" => "CC(O)C(=O)[O-]",
+        _ => return Ok(None),
+    };
+    Ok(Some(AnalytMol::from_smiles(&format!(
+        "{cat_smi}.{an_smi}"
+    ))?))
+}
+
+fn try_parse_sulfur_bridged_alkane(core: &str) -> Result<Option<AnalytMol>, String> {
+    let Some(rest) = core.strip_prefix('(') else {
+        return Ok(None);
+    };
+    let Some((inner, tail)) = rest.split_once(')') else {
+        return Ok(None);
+    };
+    let (op, s1_stem) = if let Some(s) = inner.strip_suffix("anesulfonyl") {
+        ("sulfonyl", s)
+    } else if let Some(s) = inner.strip_suffix("anesulfinyl") {
+        ("sulfinyl", s)
+    } else if let Some(s) = inner.strip_suffix("anylsulfanyl") {
+        ("sulfanyl", s)
+    } else {
+        return Ok(None);
+    };
+    let Some(s2_stem) = tail.strip_suffix("ane") else {
+        return Ok(None);
+    };
+    let (Some(l1), Some(l2)) = (stem_to_length(s1_stem), stem_to_length(s2_stem)) else {
+        return Ok(None);
+    };
+    let mut mol = AnalytMol::new();
+    let s = mol.add_atom(AnalytAtom::new("S"));
+    let n_o = match op {
+        "sulfonyl" => 2,
+        "sulfinyl" => 1,
+        _ => 0,
+    };
+    for _ in 0..n_o {
+        let o = mol.add_atom(AnalytAtom::new("O"));
+        mol.add_bond(AnalytBond::double(s, o));
     }
-    None
+    for len in [l1, l2] {
+        let mut prev = s;
+        for _ in 0..len {
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(prev, c));
+            prev = c;
+        }
+    }
+    Ok(Some(mol))
 }
 
 fn try_name_saturated_monocycle(
@@ -2878,7 +3527,19 @@ fn try_name_fused_system(
             (9, 8, 1, 0, 0, "C8H7N") => Some("1H-indole"),
             (9, 8, 0, 1, 0, "C8H6O") => Some("1-benzofuran"),
             (9, 8, 0, 0, 1, "C8H6S") => Some("1-benzothiophene"),
-            (9, 7, 2, 0, 0, "C7H6N2") => Some("1H-benzimidazole"),
+            (9, 7, 2, 0, 0, "C7H6N2") => {
+                let ns: Vec<usize> = ring_union
+                    .iter()
+                    .copied()
+                    .filter(|&a| mol.atoms[a].element == "N")
+                    .collect();
+                let n_adj = ns.len() == 2 && mol.bond_between(ns[0], ns[1]).is_some();
+                Some(if n_adj {
+                    "1H-indazole"
+                } else {
+                    "1H-benzimidazole"
+                })
+            }
             (9, 7, 1, 1, 0, "C7H5NO") => Some("1,3-benzoxazole"),
             (9, 7, 1, 0, 1, "C7H5NS") => Some("1,3-benzothiazole"),
             (9, 5, 4, 0, 0, "C5H4N4") => Some("purine"),
@@ -2930,10 +3591,10 @@ fn try_name_fused_system(
     {
         return Some("2H-chromen-2-one".to_string());
     }
-    // Tricyclic aromatics: anthracene, phenanthrene, 9H-carbazole, 9H-fluorene.
+    // Tricyclic aromatics: anthracene, phenanthrene, 9H-carbazole, 9H-fluorene, acridine, phenothiazine.
     if rings.len() == 3 && ring_union.len() == heavy_total {
-        return match (ring_union.len(), n_c, n_n, formula.as_str()) {
-            (14, 14, 0, "C14H10") => {
+        if let Some(name) = match (ring_union.len(), n_c, n_n, n_s, formula.as_str()) {
+            (14, 14, 0, 0, "C14H10") => {
                 // Linear anthracene has middle ring shared by 2 opposite edges; phenanthrene bends.
                 let r0: HashSet<usize> = rings[0].iter().copied().collect();
                 let r1: HashSet<usize> = rings[1].iter().copied().collect();
@@ -2958,22 +3619,30 @@ fn try_name_fused_system(
                 let linear = b_pos.len() == 4
                     && !s1.contains(&center[(b_pos[0] + 5) % 6])
                     && s2.contains(&center[(b_pos[0] + 3) % 6]);
-                Some(if linear {
-                    "anthracene".to_string()
-                } else {
-                    "phenanthrene".to_string()
-                })
+                Some(if linear { "anthracene" } else { "phenanthrene" })
             }
-            (13, 12, 1, "C12H9N") => Some("9H-carbazole".to_string()),
-            (13, 13, 0, "C13H10") => Some("9H-fluorene".to_string()),
+            (13, 12, 1, 0, "C12H9N") => Some("9H-carbazole"),
+            (13, 13, 0, 0, "C13H10") => Some("9H-fluorene"),
+            (14, 13, 1, 0, "C13H9N") => Some("acridine"),
+            (14, 12, 1, 1, "C12H9NS") => Some("phenothiazine"),
             _ => None,
-        };
+        } {
+            return Some(name.to_string());
+        }
     }
-    // Partially saturated bicyclics: indane / tetralin.
-    if rings.len() == 2 && ring_union.len() == heavy_total && n_n == 0 && n_o == 0 && n_s == 0 {
-        return match (ring_union.len(), formula.as_str()) {
-            (9, "C9H10") => Some("2,3-dihydro-1H-indene".to_string()),
-            (10, "C10H12") => Some("1,2,3,4-tetrahydronaphthalene".to_string()),
+    // Partially saturated bicyclics: indane / tetralin / chromane / benzodioxole / benzodioxine.
+    if rings.len() == 2 && ring_union.len() == heavy_total && n_n == 0 && n_s == 0 {
+        if n_o == 0 {
+            return match (ring_union.len(), formula.as_str()) {
+                (9, "C9H10") => Some("2,3-dihydro-1H-indene".to_string()),
+                (10, "C10H12") => Some("1,2,3,4-tetrahydronaphthalene".to_string()),
+                _ => None,
+            };
+        }
+        return match (ring_union.len(), n_o, formula.as_str()) {
+            (10, 1, "C9H10O") => Some("chromane".to_string()),
+            (9, 2, "C7H6O2") => Some("1,3-benzodioxole".to_string()),
+            (10, 2, "C8H8O2") => Some("2,3-dihydro-1,4-benzodioxine".to_string()),
             _ => None,
         };
     }
@@ -3009,36 +3678,154 @@ fn try_name_acyclic_special(
         }
     }
 
-    // 2. Simple sulfoxides: R-S(=O)-R' -> "(<alkane>sulfinyl)<alkane>".
+    // 2. Simple sulfoxides & sulfones: R-S(=O)-R', R-S(=O)2-R'.
     if mol.atoms.iter().filter(|a| a.element == "S").count() == 1
-        && mol.atoms.iter().filter(|a| a.element == "O").count() == 1
         && mol
             .atoms
             .iter()
             .all(|a| matches!(a.element.as_str(), "C" | "S" | "O" | "H"))
     {
-        let s = (0..n).find(|&i| mol.atoms[i].element == "S")?;
-        let o_dbl = adj[s]
-            .iter()
-            .any(|&(nb, bi)| mol.atoms[nb].element == "O" && mol.bonds[bi].order == 2);
-        let c_nbs: Vec<usize> = adj[s]
-            .iter()
-            .map(|&(nb, _)| nb)
-            .filter(|&nb| mol.atoms[nb].element == "C")
-            .collect();
-        if o_dbl && c_nbs.len() == 2 {
-            if let (Some(l0), Some(l1)) = (
-                count_simple_chain(mol, c_nbs[0], s, adj),
-                count_simple_chain(mol, c_nbs[1], s, adj),
-            ) {
-                let (short, long) = if l0 <= l1 { (l0, l1) } else { (l1, l0) };
-                return Some(format!(
-                    "({}anesulfinyl){}ane",
-                    alkane_stem(short),
-                    alkane_stem(long)
-                ));
+        let n_o = mol.atoms.iter().filter(|a| a.element == "O").count();
+        if n_o == 1 || n_o == 2 {
+            let s = (0..n).find(|&i| mol.atoms[i].element == "S")?;
+            let o_dbl_cnt = adj[s]
+                .iter()
+                .filter(|&&(nb, bi)| mol.atoms[nb].element == "O" && mol.bonds[bi].order == 2)
+                .count();
+            let c_nbs: Vec<usize> = adj[s]
+                .iter()
+                .map(|&(nb, _)| nb)
+                .filter(|&nb| mol.atoms[nb].element == "C")
+                .collect();
+            if o_dbl_cnt == n_o && c_nbs.len() == 2 {
+                if let (Some(l0), Some(l1)) = (
+                    count_simple_chain(mol, c_nbs[0], s, adj),
+                    count_simple_chain(mol, c_nbs[1], s, adj),
+                ) {
+                    let (short, long) = if l0 <= l1 { (l0, l1) } else { (l1, l0) };
+                    let kind = if n_o == 2 { "sulfonyl" } else { "sulfinyl" };
+                    return Some(format!(
+                        "({}ane{kind}){}ane",
+                        alkane_stem(short),
+                        alkane_stem(long)
+                    ));
+                }
             }
         }
+    }
+
+    // 2b. Thiourea, thioacetamide, acyl chlorides, methanesulfonic acid/amide, trifluoroacetic acid (exact connectivity).
+    match formula.as_str() {
+        "CH4N2S" => {
+            if let Some(s_idx) = (0..n).find(|&i| mol.atoms[i].element == "S") {
+                if adj[s_idx].len() == 1 && mol.bonds[adj[s_idx][0].1].order == 2 {
+                    let c_idx = adj[s_idx][0].0;
+                    if mol.atoms[c_idx].element == "C"
+                        && adj[c_idx]
+                            .iter()
+                            .filter(|&&(x, _)| mol.atoms[x].element == "N" && adj[x].len() == 1)
+                            .count()
+                            == 2
+                    {
+                        return Some("thiourea".to_string());
+                    }
+                }
+            }
+        }
+        "C2H5NS" => {
+            if let Some(s_idx) = (0..n).find(|&i| mol.atoms[i].element == "S") {
+                if adj[s_idx].len() == 1 && mol.bonds[adj[s_idx][0].1].order == 2 {
+                    let c_idx = adj[s_idx][0].0;
+                    if mol.atoms[c_idx].element == "C"
+                        && adj[c_idx]
+                            .iter()
+                            .any(|&(x, _)| mol.atoms[x].element == "N" && adj[x].len() == 1)
+                        && adj[c_idx]
+                            .iter()
+                            .any(|&(x, _)| mol.atoms[x].element == "C" && adj[x].len() == 1)
+                    {
+                        return Some("ethanethioamide".to_string());
+                    }
+                }
+            }
+        }
+        "C2H3ClO" | "C3H5ClO" => {
+            if let Some(cl_idx) = (0..n).find(|&i| mol.atoms[i].element == "Cl") {
+                let c_idx = adj[cl_idx][0].0;
+                if mol.atoms[c_idx].element == "C"
+                    && adj[c_idx]
+                        .iter()
+                        .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2)
+                {
+                    if let Some(c_ac) = adj[c_idx]
+                        .iter()
+                        .map(|&(x, _)| x)
+                        .find(|&x| mol.atoms[x].element == "C")
+                    {
+                        if let Some(al) = count_simple_chain(mol, c_ac, c_idx, adj) {
+                            if al == 1 {
+                                return Some("acetyl chloride".to_string());
+                            }
+                            if al == 2 {
+                                return Some("propanoyl chloride".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "CH4O3S" => {
+            if let Some(s_idx) = (0..n).find(|&i| mol.atoms[i].element == "S") {
+                let o_cnt = adj[s_idx]
+                    .iter()
+                    .filter(|&&(x, _)| mol.atoms[x].element == "O")
+                    .count();
+                let c_cnt = adj[s_idx]
+                    .iter()
+                    .filter(|&&(x, _)| mol.atoms[x].element == "C" && adj[x].len() == 1)
+                    .count();
+                if o_cnt == 3 && c_cnt == 1 {
+                    return Some("methanesulfonic acid".to_string());
+                }
+            }
+        }
+        "CH5NO2S" => {
+            if let Some(s_idx) = (0..n).find(|&i| mol.atoms[i].element == "S") {
+                let o_cnt = adj[s_idx]
+                    .iter()
+                    .filter(|&&(x, _)| mol.atoms[x].element == "O")
+                    .count();
+                let n_cnt = adj[s_idx]
+                    .iter()
+                    .filter(|&&(x, _)| mol.atoms[x].element == "N" && adj[x].len() == 1)
+                    .count();
+                let c_cnt = adj[s_idx]
+                    .iter()
+                    .filter(|&&(x, _)| mol.atoms[x].element == "C" && adj[x].len() == 1)
+                    .count();
+                if o_cnt == 2 && n_cnt == 1 && c_cnt == 1 {
+                    return Some("methanesulfonamide".to_string());
+                }
+            }
+        }
+        "C2HF3O2"
+            if carbons.iter().any(|&c| {
+                adj[c]
+                    .iter()
+                    .filter(|&&(x, _)| mol.atoms[x].element == "F")
+                    .count()
+                    == 3
+            }) && carbons.iter().any(|&c| {
+                adj[c]
+                    .iter()
+                    .filter(|&&(x, _)| mol.atoms[x].element == "O")
+                    .count()
+                    == 2
+            }) =>
+        {
+            return Some("trifluoroacetic acid".to_string());
+        }
+        _ => {}
     }
 
     // 3. Simple secondary/tertiary acyclic amines: N,N-diethylethanamine, etc.

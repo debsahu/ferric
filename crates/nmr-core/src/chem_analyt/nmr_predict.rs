@@ -2175,6 +2175,9 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
     let has_dbl_o = nbs
         .iter()
         .any(|e| is_dbl(e) && env.atoms[e.to].element == "O");
+    let has_dbl_s = nbs
+        .iter()
+        .any(|e| is_dbl(e) && env.atoms[e.to].element == "S");
     let has_dbl_c = nbs
         .iter()
         .any(|e| is_dbl(e) && env.atoms[e.to].element == "C");
@@ -2192,6 +2195,31 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
             if has_dbl_o && has_dbl_n {
                 // Cumulene isocyanate R-N=C=O (~124-134 ppm).
                 return (126.0, 3.0);
+            }
+            if has_dbl_s {
+                // Thiocarbonyl C=S (thiourea/thiosemicarbazone/thioamide ~178-195; thioketone/dithioester ~210).
+                let n_n_sgl = nbs
+                    .iter()
+                    .filter(|e| is_sgl(e) && env.atoms[e.to].element == "N")
+                    .count();
+                let n_o_sgl = nbs
+                    .iter()
+                    .filter(|e| is_sgl(e) && env.atoms[e.to].element == "O")
+                    .count();
+                let n_s_sgl = nbs
+                    .iter()
+                    .filter(|e| is_sgl(e) && env.atoms[e.to].element == "S")
+                    .count();
+                let shift = if n_n_sgl >= 2 {
+                    180.0 // thiourea / thiosemicarbazone
+                } else if n_n_sgl == 1 {
+                    192.0 // thioamide
+                } else if n_o_sgl >= 1 || n_s_sgl >= 1 {
+                    210.0 // thionoester / xanthate / dithioester
+                } else {
+                    215.0 // thioketone
+                };
+                return (shift, 4.5);
             }
             if has_dbl_o {
                 let n_o_sgl = nbs
@@ -2423,7 +2451,7 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                 return (2.20, 0.35);
             }
             if has_dbl_c {
-                return (5.40, 0.40);
+                return (estimate_alkene_h1(env, idx), 0.35);
             }
             (estimate_sp3_h1(env, idx), 0.35)
         }
@@ -2460,6 +2488,30 @@ fn in_small_ring(env: &TopologicalEnv, start: usize, target_len: usize) -> bool 
         }
     }
     false
+}
+
+fn same_ring_arom_distances(env: &TopologicalEnv, start: usize, max_d: usize) -> Vec<usize> {
+    // BFS restricted strictly to aromatic bonds that belong to an aromatic ring (mark == "*"),
+    // preventing ring-N or ortho/meta/para substituent leakage across biaryl single bonds.
+    let mut dist = vec![usize::MAX; env.atoms.len()];
+    let mut q = VecDeque::new();
+    dist[start] = 0;
+    q.push_back(start);
+    while let Some(u) = q.pop_front() {
+        if dist[u] >= max_d {
+            continue;
+        }
+        for e in &env.edges[u] {
+            if !env.aromatic[e.to] || e.mark != "*" {
+                continue;
+            }
+            if dist[e.to] == usize::MAX {
+                dist[e.to] = dist[u] + 1;
+                q.push_back(e.to);
+            }
+        }
+    }
+    dist
 }
 
 fn heavy_ring_distances(env: &TopologicalEnv, start: usize, max_d: usize) -> Vec<usize> {
@@ -2596,12 +2648,49 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         }
     }
 
+    // 3-membered ring strain corrections (epoxide, aziridine, cyclopropane).
+    if in_small_ring(env, idx, 3) {
+        if alpha_o >= 1 {
+            return match env.atoms[idx].h_count {
+                2 => 44.5, // epoxide CH2-O
+                1 => 50.5, // epoxide CH-O
+                _ => 55.0, // epoxide C-O
+            };
+        }
+        if alpha_n >= 1 {
+            return match env.atoms[idx].h_count {
+                2 => 22.0,
+                1 => 29.0,
+                _ => 34.0,
+            };
+        }
+        return match env.atoms[idx].h_count {
+            2 => 2.0,
+            1 => 9.0,
+            _ => 15.0,
+        };
+    }
+
     // 1,3-dioxolane & pyranose/furanose cyclic sugar fast structural classes.
     if in_small_ring(env, idx, 5) && alpha_o == 2 {
         return 95.2;
     }
     if in_small_ring(env, idx, 5) && alpha_o == 1 && beta_o >= 1 {
         return 64.8;
+    }
+    // General anomeric / acetal / hemiacetal O-C-O saturation (93..105 ppm).
+    if alpha_o >= 2 {
+        return match env.atoms[idx].h_count {
+            2 => 95.2,
+            1 => {
+                if in_small_ring(env, idx, 6) && alpha_oh == 1 {
+                    92.7
+                } else {
+                    100.5
+                }
+            }
+            _ => 104.0,
+        };
     }
     // 6-ring pyranose sugar (e.g. glucose): anomeric C1, ring CH-OH C2-C5, exocyclic CH2-OH C6.
     if in_small_ring(env, idx, 6) {
@@ -2696,8 +2785,16 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
             }
         }
     }
-    // Benzylic methylene adjacent to branched alkyl chain.
-    if alpha_arom_c == 1 && env.atoms[idx].h_count == 2 && beta_c >= 2 {
+    // Benzylic methylene adjacent to branched alkyl chain (ONLY when no α-heteroatom!).
+    let alpha_hal = alpha_f + alpha_cl + alpha_br + alpha_i;
+    if alpha_arom_c == 1
+        && alpha_o == 0
+        && alpha_n == 0
+        && alpha_s == 0
+        && alpha_hal == 0
+        && env.atoms[idx].h_count == 2
+        && beta_c >= 2
+    {
         return 45.0;
     }
 
@@ -2881,7 +2978,35 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         } * alpha_n as f64;
     }
     if alpha_s >= 1 {
-        // Relative to carbon skeleton replacement (Grant & Paul C2/C4 already present).
+        // Distinguish oxidized sulfur (sulfone/sulfonate/sulfonamide SO2, sulfoxide SO) from thioether S.
+        let s_ox = env.edges[idx]
+            .iter()
+            .filter(|e| env.atoms[e.to].element == "S")
+            .map(|e| {
+                env.edges[e.to]
+                    .iter()
+                    .filter(|e2| env.atoms[e2.to].element == "O" && e2.mark == "=")
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
+        if s_ox >= 2 && alpha_o == 0 && alpha_n == 0 {
+            return match env.atoms[idx].h_count {
+                3 => 43.5, // methyl sulfone / mesylate
+                2 => 54.0, // CH2-SO2
+                1 => 58.0,
+                _ => 62.0,
+            };
+        }
+        if s_ox == 1 && alpha_o == 0 && alpha_n == 0 {
+            return match env.atoms[idx].h_count {
+                3 => 40.5, // methyl sulfoxide (DMSO ~40.7)
+                2 => 48.0,
+                1 => 54.0,
+                _ => 58.0,
+            };
+        }
+        // Thioether relative to carbon skeleton replacement (Grant & Paul C2/C4 already present).
         shift += if alpha_c == 0 { 10.3 } else { 12.1 } * alpha_s as f64;
     }
     shift += if alpha_c == 3 && beta_o >= 1 {
@@ -2902,6 +3027,98 @@ fn estimate_sp3_c13(env: &TopologicalEnv, idx: usize) -> f64 {
     shift += 10.0 * beta_s as f64;
     shift -= 2.0 * gamma_o as f64;
 
+    // Lindeman–Adams (1971) cyclic/steroid/triterpene saturation to prevent runaway
+    // linear α/β sums on polycyclic 3° CH, 4° C, and angular CH3 carbons.
+    if alpha_o == 0 && alpha_n == 0 && alpha_s == 0 && alpha_hal == 0 && alpha_co == 0 {
+        let in_fused = in_small_ring(env, idx, 5) || in_small_ring(env, idx, 6);
+        if in_fused && alpha_c >= 4 {
+            shift = shift.clamp(35.0, 48.0);
+        } else if in_fused && alpha_c == 3 {
+            shift = shift.clamp(33.0, 58.0);
+        } else if alpha_c == 1 && max_nb_c_deg == 4 && beta_c >= 3 && gamma_c >= 3 {
+            shift = shift.clamp(11.0, 22.0); // angular steroid/triterpene CH3
+        }
+    }
+
+    shift
+}
+
+/// Pascual–Meier–Simon (1966) / Pretsch Table H-5 alkene 1H shift estimator.
+fn estimate_alkene_h1(env: &TopologicalEnv, idx: usize) -> f64 {
+    let mut partner = None;
+    for e in &env.edges[idx] {
+        if e.mark == "=" && env.atoms[e.to].element == "C" {
+            partner = Some((e.to, e.bond_idx));
+            break;
+        }
+    }
+    let Some((p, dbl_bi)) = partner else {
+        return 5.40;
+    };
+    // Classify substituent Z increments: (gem, cis, trans).
+    let z_inc = |sub: usize| -> (f64, f64, f64) {
+        let a = &env.atoms[sub];
+        if env.aromatic[sub] {
+            return (1.38, 0.36, -0.07);
+        }
+        match a.element.as_str() {
+            "O" => (1.22, -1.07, -1.21),
+            "N" => (0.80, -1.26, -1.21),
+            "F" => (1.54, -0.40, -1.02),
+            "Cl" => (1.08, 0.18, 0.13),
+            "Br" => (1.07, 0.45, 0.55),
+            "I" => (1.14, 0.81, 0.88),
+            "S" => (1.11, -0.29, -0.13),
+            "C" => {
+                let is_co = env.edges[sub]
+                    .iter()
+                    .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "O");
+                let is_acid_or_est = is_co
+                    && env.edges[sub]
+                        .iter()
+                        .any(|e2| e2.mark.is_empty() && env.atoms[e2.to].element == "O");
+                let is_cn = env.edges[sub]
+                    .iter()
+                    .any(|e2| e2.mark == "%" && env.atoms[e2.to].element == "N");
+                let is_conj_c = env.edges[sub]
+                    .iter()
+                    .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "C");
+                if is_acid_or_est {
+                    (0.80, 1.18, 0.55)
+                } else if is_co {
+                    (1.10, 1.12, 0.87)
+                } else if is_cn {
+                    (0.27, 0.75, 0.55)
+                } else if is_conj_c {
+                    (1.00, -0.08, -0.03)
+                } else {
+                    (0.45, -0.22, -0.28)
+                }
+            }
+            _ => (0.0, 0.0, 0.0),
+        }
+    };
+    let mut shift = 5.25;
+    for e in &env.edges[idx] {
+        if e.to != p {
+            shift += z_inc(e.to).0;
+        }
+    }
+    let b = &env.bonds[dbl_bi];
+    let is_cis = matches!(b.stereo, BondStereoTag::Cis);
+    let p_subs: Vec<usize> = env.edges[p]
+        .iter()
+        .filter(|e| e.to != idx)
+        .map(|e| e.to)
+        .collect();
+    if p_subs.len() == 1 {
+        let (_, zc, zt) = z_inc(p_subs[0]);
+        shift += if is_cis { zc } else { zt };
+    } else if p_subs.len() == 2 {
+        let (_, zc0, zt0) = z_inc(p_subs[0]);
+        let (_, zc1, zt1) = z_inc(p_subs[1]);
+        shift += 0.5 * (zc0 + zt0 + zc1 + zt1);
+    }
     shift
 }
 
@@ -2919,6 +3136,14 @@ fn estimate_sp3_h1(env: &TopologicalEnv, idx: usize) -> f64 {
                 .any(|e| is_dbl(e) && env.atoms[e.to].element == "O")
     };
 
+    // 3-membered epoxide ring 1H (CH2-O ~2.65, CH-O ~2.95).
+    let alpha_o = nbs
+        .iter()
+        .filter(|e| env.atoms[e.to].element == "O")
+        .count();
+    if in_small_ring(env, idx, 3) && alpha_o >= 1 {
+        return if a.h_count == 2 { 2.65 } else { 2.95 };
+    }
     // Polychloromethane (CHCl3 = 7.26, CH2Cl2 = 5.30).
     let alpha_cl = nbs
         .iter()
@@ -2927,10 +3152,6 @@ fn estimate_sp3_h1(env: &TopologicalEnv, idx: usize) -> f64 {
     if alpha_cl >= 2 {
         return 1.20 + 2.02 * alpha_cl as f64;
     }
-    let alpha_o = nbs
-        .iter()
-        .filter(|e| env.atoms[e.to].element == "O")
-        .count();
     let alpha_n = nbs
         .iter()
         .filter(|e| env.atoms[e.to].element == "N")
@@ -3037,7 +3258,19 @@ fn estimate_sp3_h1(env: &TopologicalEnv, idx: usize) -> f64 {
             "Cl" => 2.25,
             "Br" => 2.10,
             "I" => 1.85,
-            "S" => 1.30,
+            "S" => {
+                let s_ox = env.edges[nb]
+                    .iter()
+                    .filter(|e2| env.atoms[e2.to].element == "O" && e2.mark == "=")
+                    .count();
+                if s_ox >= 2 {
+                    2.15 // sulfone / sulfonamide / sulfonate
+                } else if s_ox == 1 {
+                    1.75 // sulfoxide
+                } else {
+                    1.25 // thioether
+                }
+            }
             "C" if is_carbonyl_c(nb) => 1.15,
             _ => 0.0,
         };
@@ -3108,7 +3341,7 @@ fn estimate_sp3_h1(env: &TopologicalEnv, idx: usize) -> f64 {
 /// estimator (Pretsch et al. 2009 Tables H-12, H-15, H-16).
 fn estimate_aromatic_h1(env: &TopologicalEnv, idx: usize) -> f64 {
     let n = env.atoms.len();
-    let dist = heavy_ring_distances(env, idx, 4);
+    let dist = same_ring_arom_distances(env, idx, 4);
     let in_5 = in_small_ring(env, idx, 5);
     let in_6 = in_small_ring(env, idx, 6);
 
@@ -3187,6 +3420,60 @@ fn estimate_aromatic_h1(env: &TopologicalEnv, idx: usize) -> f64 {
         return if d_n == 3 { 7.72 } else { 7.54 }; // H7 / H6
     }
 
+    // 5-membered heteroaromatic 1H baselines (Pretsch Table H-15).
+    if in_5 && !in_6 {
+        let adj_n = env.edges[idx]
+            .iter()
+            .filter(|e| env.aromatic[e.to] && env.atoms[e.to].element == "N")
+            .count();
+        let adj_o = env.edges[idx]
+            .iter()
+            .filter(|e| env.aromatic[e.to] && env.atoms[e.to].element == "O")
+            .count();
+        let adj_s = env.edges[idx]
+            .iter()
+            .filter(|e| env.aromatic[e.to] && env.atoms[e.to].element == "S")
+            .count();
+        if adj_n >= 1 && adj_o >= 1 {
+            return 7.95; // oxazole H2
+        }
+        if adj_o >= 1 && arom_ns.len() == 1 {
+            return 7.69; // oxazole H5
+        }
+        if adj_n >= 1 && adj_s >= 1 {
+            return 8.88; // thiazole H2
+        }
+        if adj_s >= 1 && arom_ns.len() == 1 {
+            return 7.41; // thiazole H5
+        }
+        if adj_o >= 1 {
+            return 7.42; // furan H2/5
+        }
+        if adj_s >= 1 {
+            return 7.30; // thiophene H2/5
+        }
+        if adj_n == 2 {
+            return 7.73; // imidazole H2
+        }
+        if adj_n == 1 && arom_ns.len() == 2 {
+            return 7.60; // pyrazole H3/5 / imidazole H4/5
+        }
+        if adj_n == 1 {
+            return 6.68; // pyrrole H2/5
+        }
+        let ring_has_o =
+            (0..n).any(|u| env.aromatic[u] && env.atoms[u].element == "O" && dist[u] <= 2);
+        let ring_has_s =
+            (0..n).any(|u| env.aromatic[u] && env.atoms[u].element == "S" && dist[u] <= 2);
+        if ring_has_o {
+            return 6.38; // furan H3/4
+        }
+        if ring_has_s {
+            return 7.10; // thiophene H3/4
+        }
+        return 6.22; // pyrrole H3/4
+    }
+
     // Monocyclic pyridine (1 arom N in 6-ring).
     if in_6 && !in_5 && arom_ns.len() == 1 {
         let d_n = dist[arom_ns[0]];
@@ -3220,6 +3507,13 @@ fn estimate_aromatic_h1(env: &TopologicalEnv, idx: usize) -> f64 {
                     1 => 0.95,
                     2 => 0.29,
                     _ => 0.44,
+                }
+            } else if el == "N" && ej.mark.is_empty() {
+                // Pretsch Table H-12 aniline -NH2/-NR2: ortho -0.75, meta -0.25, para -0.65.
+                match d {
+                    1 => -0.75,
+                    2 => -0.25,
+                    _ => -0.65,
                 }
             } else if el == "O"
                 && env.edges[sub].iter().any(|e2| {
@@ -3318,7 +3612,7 @@ fn estimate_aromatic_h1(env: &TopologicalEnv, idx: usize) -> f64 {
 /// Strictly Kekulé- and atom-order-invariant aromatic/heteroaromatic 13C estimator.
 fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
     let n = env.atoms.len();
-    let dist = heavy_ring_distances(env, idx, 3);
+    let dist = same_ring_arom_distances(env, idx, 3);
     let nbs = &env.edges[idx];
 
     let in_5 = in_small_ring(env, idx, 5);
@@ -3460,15 +3754,75 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
             }
             return if d_n == 3 { 122.0 } else { 119.9 }; // C6 / C5
         }
-        // Naphthalene (10 arom C, 0 arom N, fused 6+6).
-        if arom_ns.is_empty() && arom_cs.len() == 10 && bhs.len() == 2 {
-            if is_bh(idx) {
-                return 133.5;
-            }
-            let adj_bh = env.edges[idx]
+        // Naphthalene (10 arom C, 0 arom N, fused 6+6): set base and fall through to apply substituents!
+        let naph_base = if arom_ns.is_empty() && arom_cs.len() == 10 && bhs.len() == 2 {
+            let b = if is_bh(idx) {
+                133.5
+            } else if env.edges[idx]
                 .iter()
-                .any(|e| env.aromatic[e.to] && is_bh(e.to));
-            return if adj_bh { 127.9 } else { 125.9 };
+                .any(|e| env.aromatic[e.to] && is_bh(e.to))
+            {
+                127.9
+            } else {
+                125.9
+            };
+            Some(b)
+        } else {
+            None
+        };
+        if let Some(base) = naph_base {
+            let mut s = base;
+            if has_exo_oh {
+                s += 26.9;
+            } else if has_exo_or {
+                s += 31.4;
+            } else if has_exo_nh {
+                s += 18.0;
+            } else if has_exo_ester {
+                s += 2.1;
+            } else if has_exo_co {
+                s += 9.1;
+            } else if has_exo_cl {
+                s += 6.2;
+            } else if has_exo_br {
+                s -= 5.5;
+            } else if has_exo_f {
+                s += 34.8;
+            } else if has_exo_alkyl {
+                s += 9.3;
+            }
+            for (j, &d) in dist.iter().enumerate().take(n) {
+                if j == idx || !env.aromatic[j] || !(1..=3).contains(&d) {
+                    continue;
+                }
+                for ej in &env.edges[j] {
+                    if env.aromatic[ej.to] {
+                        continue;
+                    }
+                    let el = env.atoms[ej.to].element.as_str();
+                    if el == "O" && ej.mark.is_empty() && env.edges[ej.to].len() == 1 {
+                        s += match d {
+                            1 => -12.7,
+                            2 => 1.4,
+                            _ => -7.3,
+                        };
+                    } else if el == "N"
+                        && ej.mark.is_empty()
+                        && env.edges[ej.to]
+                            .iter()
+                            .filter(|e2| env.atoms[e2.to].element == "O")
+                            .count()
+                            < 2
+                    {
+                        s += match d {
+                            1 => -13.3,
+                            2 => 0.9,
+                            _ => -9.8,
+                        };
+                    }
+                }
+            }
+            return s;
         }
         // Quinoline (9 arom C, 1 arom N, fused 6+6).
         if arom_ns.len() == 1 && arom_cs.len() == 9 && bhs.len() == 2 {
@@ -3506,41 +3860,80 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         }
     }
 
-    // 5-membered heteroaromatic rings (oxazole, thiazole, benzothiazole, pyrrole, furan, thiophene, porphine).
+    // 5-membered heteroaromatic rings (oxazole, thiazole, triazole, imidazole, pyrazole, furan, thiophene, pyrrole).
     if in_5 && !in_6 {
-        if adj_arom_n >= 1 && adj_arom_o >= 1 {
-            return 150.6;
-        }
-        if adj_arom_o >= 1 {
-            return 138.1;
-        }
-        if adj_arom_n >= 1 && adj_arom_s >= 1 {
-            return 153.4;
-        }
-        if adj_arom_n >= 1 && beta_arom_n == 0 {
-            let beta_s = env.edges[idx].iter().any(|e| {
-                env.aromatic[e.to]
-                    && env.edges[e.to]
-                        .iter()
-                        .any(|e2| env.atoms[e2.to].element == "S")
-            });
-            if beta_s {
-                return 143.1;
+        let mut r_n = 0usize;
+        let mut r_o = 0usize;
+        let mut r_s = 0usize;
+        for (u, &du) in dist.iter().enumerate().take(n) {
+            if du <= 2 && env.aromatic[u] {
+                match env.atoms[u].element.as_str() {
+                    "N" => r_n += 1,
+                    "O" => r_o += 1,
+                    "S" => r_s += 1,
+                    _ => {}
+                }
             }
         }
-        if adj_arom_s >= 1 {
-            return 118.5;
+        let mut base = if r_n >= 3 {
+            146.0 // triazole
+        } else if r_n == 1 && r_o == 1 {
+            if adj_arom_n >= 1 && adj_arom_o >= 1 {
+                150.6 // oxazole C2
+            } else if adj_arom_o >= 1 {
+                138.1 // oxazole C5
+            } else {
+                125.4 // oxazole C4
+            }
+        } else if r_n == 1 && r_s == 1 {
+            if adj_arom_n >= 1 && adj_arom_s >= 1 {
+                153.4 // thiazole C2
+            } else if adj_arom_s >= 1 {
+                118.5 // thiazole C5
+            } else {
+                143.1 // thiazole C4
+            }
+        } else if r_n == 2 {
+            if adj_arom_n == 2 {
+                135.4 // imidazole C2
+            } else if beta_arom_n >= 1 && adj_arom_n == 1 {
+                134.0 // pyrazole C3/5
+            } else if adj_arom_n == 1 {
+                122.0 // imidazole C4/5
+            } else {
+                105.0 // pyrazole C4
+            }
+        } else if r_o == 1 {
+            if adj_arom_o >= 1 {
+                142.8 // furan C2/5
+            } else {
+                109.6 // furan C3/4
+            }
+        } else if r_s == 1 {
+            if adj_arom_s >= 1 {
+                125.2 // thiophene C2/5
+            } else {
+                127.0 // thiophene C3/4
+            }
+        } else if adj_arom_n >= 1 {
+            118.5 // pyrrole C2/5
+        } else {
+            107.5 // pyrrole C3/4
+        };
+        if has_exo_oh {
+            base += 20.0;
+        } else if has_exo_or {
+            base += 22.0;
+        } else if has_exo_co {
+            base += 9.0;
+        } else if has_exo_cl {
+            base += 5.0;
+        } else if has_exo_br {
+            base -= 5.0;
+        } else if has_exo_alkyl {
+            base += 9.5;
         }
-        if adj_arom_n == 2 {
-            return 135.2;
-        }
-        if adj_arom_n == 1 && env.atoms[idx].h_count == 0 {
-            return 137.8;
-        }
-        if adj_arom_n == 1 {
-            return 124.5;
-        }
-        return 125.4;
+        return base;
     }
 
     // Diazine distance between the two aromatic ring nitrogens (1=pyridazine, 2=pyrimidine, 3=pyrazine).
@@ -3548,7 +3941,7 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
         .filter(|&u| env.aromatic[u] && env.atoms[u].element == "N" && dist[u] <= 3)
         .collect();
     let d_nn = if arom_ns.len() == 2 {
-        Some(heavy_ring_distances(env, arom_ns[0], 4)[arom_ns[1]])
+        Some(same_ring_arom_distances(env, arom_ns[0], 4)[arom_ns[1]])
     } else {
         None
     };
@@ -3737,7 +4130,7 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
     } else if has_exo_nco {
         shift += 5.0;
     } else if has_exo_nh {
-        shift += 19.2;
+        shift += 18.0;
     } else if has_exo_ester {
         shift += 2.1;
     } else if has_exo_co {
@@ -3797,6 +4190,23 @@ fn estimate_aromatic_c13(env: &TopologicalEnv, idx: usize) -> f64 {
                         1 => -12.7,
                         2 => 1.4,
                         _ => -7.3,
+                    }
+                } else if el == "N"
+                    && ej.mark.is_empty()
+                    && env.edges[ej.to]
+                        .iter()
+                        .filter(|e2| env.atoms[e2.to].element == "O")
+                        .count()
+                        < 2
+                    && !env.edges[ej.to]
+                        .iter()
+                        .any(|e2| e2.mark == "=" && env.atoms[e2.to].element == "C")
+                {
+                    // Pretsch Table C-26 aniline -NH2/-NR2: ortho -13.3, meta +0.9, para -9.8.
+                    match d {
+                        1 => -13.3,
+                        2 => 0.9,
+                        _ => -9.8,
                     }
                 } else if el == "O"
                     && ej.mark.is_empty()
