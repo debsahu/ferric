@@ -934,6 +934,180 @@ fn pick_direction(element: &str, bond_dirs_mol: &[[f64; 2]]) -> LabelDirection {
     }
 }
 
+fn split_leading_element(s: &str) -> Option<(&str, &str)> {
+    let mut chars = s.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_uppercase() {
+        return None;
+    }
+    let mut split_at = first.len_utf8();
+    if let Some(second) = chars.next() {
+        if second.is_ascii_lowercase() && s.len() > split_at + second.len_utf8() {
+            // Only merge 2-letter elements like Cl/Br/Si/Sn/Se/Te when clearly a symbol.
+            let two = &s[..split_at + second.len_utf8()];
+            if matches!(
+                two,
+                "Cl" | "Br"
+                    | "Si"
+                    | "Sn"
+                    | "Se"
+                    | "Te"
+                    | "Ge"
+                    | "As"
+                    | "Li"
+                    | "Na"
+                    | "Mg"
+                    | "Pd"
+                    | "Pt"
+                    | "Fe"
+                    | "Cu"
+                    | "Zn"
+                    | "Al"
+                    | "Ag"
+                    | "Au"
+                    | "Hg"
+                    | "Pb"
+                    | "Ru"
+                    | "Rh"
+                    | "Ir"
+                    | "Co"
+                    | "Ni"
+                    | "Mn"
+                    | "Cr"
+                    | "Ti"
+            ) {
+                split_at += second.len_utf8();
+            }
+        }
+    }
+    if split_at < s.len() {
+        Some((&s[..split_at], &s[split_at..]))
+    } else {
+        None
+    }
+}
+
+fn split_trailing_element(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len < 2 {
+        return None;
+    }
+    let last_upper = bytes[..len].iter().rposition(|b| b.is_ascii_uppercase())?;
+    if last_upper == 0 {
+        return None;
+    }
+    let tail = &s[last_upper..];
+    let is_el = tail.len() == 1
+        || (tail.len() == 2
+            && tail.as_bytes()[1].is_ascii_lowercase()
+            && matches!(
+                tail,
+                "Cl" | "Br"
+                    | "Si"
+                    | "Sn"
+                    | "Se"
+                    | "Te"
+                    | "Ge"
+                    | "As"
+                    | "Li"
+                    | "Na"
+                    | "Mg"
+                    | "Pd"
+                    | "Pt"
+                    | "Fe"
+                    | "Cu"
+                    | "Zn"
+                    | "Al"
+                    | "Ag"
+                    | "Au"
+                    | "Hg"
+                    | "Pb"
+                    | "Ru"
+                    | "Rh"
+                    | "Ir"
+                    | "Co"
+                    | "Ni"
+                    | "Mn"
+                    | "Cr"
+                    | "Ti"
+            ));
+    if is_el {
+        Some((&s[..last_upper], tail))
+    } else {
+        None
+    }
+}
+
+/// Peel the attachment element symbol (e.g., `O` from `OMe` or `MeO`, `N` from `NHBoc` or `BocHN`)
+/// into its own `LabelToken` so the renderer anchors the atom position directly on the bonding
+/// atom instead of centering the whole multi-character group string.
+/// Only splits when the leading/trailing element matches `anchor_el` and the text has no spaces.
+fn split_anchor_token(
+    tokens: Vec<LabelToken>,
+    anchor_el: &str,
+    rtl: bool,
+) -> (Vec<LabelToken>, usize) {
+    if tokens.is_empty() || anchor_el.is_empty() {
+        return (tokens, 0);
+    }
+    let mut out = Vec::with_capacity(tokens.len() + 1);
+    if !rtl {
+        if let Some(first) = tokens.first() {
+            if first.script == ScriptKind::Normal
+                && !first.text.chars().any(char::is_whitespace)
+                && first.text.len() > anchor_el.len()
+            {
+                if let Some((head, rest)) = split_leading_element(&first.text) {
+                    if head == anchor_el {
+                        out.push(LabelToken {
+                            text: head.to_string(),
+                            script: ScriptKind::Normal,
+                        });
+                        out.push(LabelToken {
+                            text: rest.to_string(),
+                            script: ScriptKind::Normal,
+                        });
+                        out.extend(tokens.into_iter().skip(1));
+                        return (out, 0);
+                    }
+                }
+            }
+        }
+        (tokens, 0)
+    } else {
+        let last_norm = tokens
+            .iter()
+            .rposition(|t| t.script == ScriptKind::Normal)
+            .unwrap_or(tokens.len() - 1);
+        let mut anchor = last_norm;
+        for (i, tok) in tokens.into_iter().enumerate() {
+            if i == last_norm
+                && tok.script == ScriptKind::Normal
+                && !tok.text.chars().any(char::is_whitespace)
+                && tok.text.len() > anchor_el.len()
+            {
+                if let Some((prefix, el)) = split_trailing_element(&tok.text) {
+                    if el == anchor_el {
+                        out.push(LabelToken {
+                            text: prefix.to_string(),
+                            script: ScriptKind::Normal,
+                        });
+                        anchor = out.len();
+                        out.push(LabelToken {
+                            text: el.to_string(),
+                            script: ScriptKind::Normal,
+                        });
+                        continue;
+                    }
+                }
+            }
+            out.push(tok);
+        }
+        (out, anchor)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn layout_atom_label(
     element: &str,
@@ -951,27 +1125,21 @@ pub fn layout_atom_label(
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             let dir = pick_direction(element, bond_dirs_mol);
-            let oriented = if matches!(dir, LabelDirection::RightToLeft) {
+            let rtl = matches!(dir, LabelDirection::RightToLeft);
+            let oriented = if rtl {
                 reverse_condensed_group(trimmed)
             } else {
                 trimmed.to_string()
             };
-            let mut tokens = tokenize_chemical_formula(&oriented);
+            let mut raw_tokens = tokenize_chemical_formula(&oriented);
             if let Some(c_txt) = format_charge_text(charge) {
                 if !oriented.ends_with('+') && !oriented.ends_with('-') && !oriented.ends_with('−')
                 {
-                    push_token(&mut tokens, ScriptKind::Superscript, &c_txt);
+                    push_token(&mut raw_tokens, ScriptKind::Superscript, &c_txt);
                 }
             }
-            let anchor_idx = if matches!(dir, LabelDirection::RightToLeft) {
-                // Anchor on the rightmost bonding atom token (ignoring trailing charge).
-                tokens
-                    .iter()
-                    .rposition(|t| t.script == ScriptKind::Normal)
-                    .unwrap_or_else(|| tokens.len().saturating_sub(1))
-            } else {
-                0
-            };
+            let anchor_el = normalize_symbol(element);
+            let (tokens, anchor_idx) = split_anchor_token(raw_tokens, &anchor_el, rtl);
             let plain: String = tokens.iter().map(|t| t.text.as_str()).collect();
             let (min_x, max_x, min_y, max_y) =
                 compute_label_bounds(&tokens, anchor_idx, dir, style);

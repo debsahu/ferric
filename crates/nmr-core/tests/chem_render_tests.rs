@@ -613,9 +613,12 @@ fn svg_pdf_png_and_ppm_quality_and_encodings() {
     let scene = rich_kitchen_sink_scene();
     let style = JournalStyle::Acs1996.to_style();
 
-    // SVG well-formed, escaped, zero external URLs.
+    // SVG well-formed, starts directly with <svg xmlns=..., escaped, zero external URLs.
     let svg = render_scene_svg(&scene, &style);
-    assert!(svg.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    assert!(
+        svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""),
+        "SVG must start directly with <svg xmlns=...> (no <?xml?> prolog)"
+    );
     assert_eq!(svg.matches("http://").count(), 1);
     assert!(!svg.contains("https://"));
     assert!(svg.contains("A &amp; &lt;B&gt; &quot;C&quot; &apos;D&apos;"));
@@ -705,9 +708,10 @@ fn raster_case_sensitive_text_and_dashed_lines() {
 
 #[test]
 fn spectrum_adaptive_sampling_labels_and_ab_quartet() {
-    // A13: AB q is NOT first-order 1:3:3:1.
+    // A13: AB q with 12 Hz coupling emits the two split lines at ±6 Hz (NOT 1:3:3:1 quartet).
     let abq = expand_multiplet_lines_hz("AB q", &[12.0]);
-    assert_ne!(abq.len(), 4, "AB q must not expand as 1:3:3:1 quartet");
+    assert_eq!(abq.len(), 2, "AB q with J=12 should emit 2 lines at ±J/2");
+    assert!((abq[0].0 + 6.0).abs() < 1e-9 && (abq[1].0 - 6.0).abs() < 1e-9);
 
     // Exact binomial checks still hold.
     let dt_eq = expand_multiplet_lines_hz("dt", &[6.0, 6.0]);
@@ -1148,4 +1152,285 @@ fn regression_b19_oversized_raster_downscales_instead_of_cropping() {
     let dark_right =
         ((w as usize * 9) / 10..w as usize).any(|x| raw[mid_y * row_stride + 1 + x * 4] < 200);
     assert!(dark_right, "oversized scene appears cropped on right edge");
+}
+
+fn seg_properly_crosses(p1: [f64; 2], p2: [f64; 2], p3: [f64; 2], p4: [f64; 2]) -> bool {
+    let cross = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| -> f64 {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let d1 = cross(p1, p2, p3);
+    let d2 = cross(p1, p2, p4);
+    let d3 = cross(p3, p4, p1);
+    let d4 = cross(p3, p4, p2);
+    let eps = 1e-6;
+    ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps))
+        && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))
+}
+
+#[test]
+fn r3_group_label_anchoring_and_4dir_clipping() {
+    let style = JournalStyle::Acs1996.to_style();
+    let groups = [
+        ("O", "OMe"),
+        ("O", "OH"),
+        ("N", "NO2"),
+        ("C", "CO2H"),
+        ("N", "NH3+"),
+        ("C", "CN"),
+        ("S", "SO3H"),
+        ("N", "NHBoc"),
+        ("C", "CF3"),
+        ("C", "tBu"),
+    ];
+    let dirs = [
+        ([1.0, 0.0], "right"),
+        ([-1.0, 0.0], "left"),
+        ([0.0, 1.0], "up"),
+        ([0.0, -1.0], "down"),
+    ];
+    for &(el, grp) in &groups {
+        for &(dir, dname) in &dirs {
+            let mut sc = RenderScene::new();
+            let c0 = sc.add_atom(SceneAtom::carbon(0.0, 0.0));
+            let g1 = sc.add_atom(SceneAtom::with_group(el, grp, dir[0], dir[1]));
+            sc.add_bond(SceneBond::single(c0, g1));
+            let compiled = compile_scene_primitives(&sc, &style);
+            let line = compiled
+                .primitives
+                .iter()
+                .find_map(|p| match p {
+                    VectorPrimitive::Line { p1, p2, .. } => Some((*p1, *p2)),
+                    _ => None,
+                })
+                .expect("clipped bond line");
+            // Bond end must stop short of the full atom position (clearance > margin_width_pt).
+            let full_len = style.bond_length_pt;
+            let drawn_len = (line.1[0] - line.0[0]).hypot(line.1[1] - line.0[1]);
+            assert!(
+                drawn_len < full_len - style.margin_width_pt,
+                "{grp} ({dname}): bond not clipped (drawn={drawn_len:.2}, full={full_len:.2})"
+            );
+            // Attachment element must sit directly on the atom position for vertical bonds.
+            if dir[0] == 0.0 {
+                let lbl = compiled.atom_labels[g1].as_ref().unwrap();
+                let anchor_tok = &lbl.tokens[lbl.anchor_token_index];
+                if matches!(
+                    grp,
+                    "OMe" | "NHBoc" | "OH" | "NO2" | "CO2H" | "CN" | "SO3H" | "CF3"
+                ) {
+                    assert_eq!(
+                        anchor_tok.text, el,
+                        "{grp} ({dname}): wrong anchor token {:?} (expected {el})",
+                        anchor_tok.text
+                    );
+                }
+            }
+            // Verify SVG/PDF/PNG all produce valid non-empty output.
+            assert!(render_scene_svg(&sc, &style).starts_with("<svg xmlns="));
+            verify_pdf_structure(&render_scene_pdf(&sc, &style));
+            verify_png(&render_scene_png(&sc, &style, 150.0));
+        }
+    }
+}
+
+#[test]
+fn r3_all_templates_and_residues_bond_lengths_and_no_crossings() {
+    let crossing_exceptions: HashSet<&str> = [
+        "adamantane",
+        "octahedral_complex",
+        "alpha_d_glucopyranose_haworth",
+        "beta_d_glucopyranose_haworth",
+        "beta_d_ribofuranose",
+    ]
+    .into_iter()
+    .collect();
+
+    let check_scene = |name: &str, sc: &RenderScene| {
+        for b in &sc.bonds {
+            if sc.atoms[b.a].is_multi_center() || sc.atoms[b.b].is_multi_center() {
+                continue;
+            }
+            let len = (sc.atoms[b.a].x - sc.atoms[b.b].x).hypot(sc.atoms[b.a].y - sc.atoms[b.b].y);
+            assert!(
+                (0.6..=1.5).contains(&len),
+                "{name}: bond ({}, {}) length {len:.3} out of [0.6, 1.5]",
+                b.a,
+                b.b
+            );
+        }
+        if !crossing_exceptions.contains(name) {
+            for i in 0..sc.bonds.len() {
+                let bi = &sc.bonds[i];
+                if bi.order == BondOrder::HydrogenBond
+                    || sc.atoms[bi.a].is_multi_center()
+                    || sc.atoms[bi.b].is_multi_center()
+                {
+                    continue;
+                }
+                for j in (i + 1)..sc.bonds.len() {
+                    let bj = &sc.bonds[j];
+                    if bj.order == BondOrder::HydrogenBond
+                        || sc.atoms[bj.a].is_multi_center()
+                        || sc.atoms[bj.b].is_multi_center()
+                        || bi.a == bj.a
+                        || bi.a == bj.b
+                        || bi.b == bj.a
+                        || bi.b == bj.b
+                    {
+                        continue;
+                    }
+                    let pa = [sc.atoms[bi.a].x, sc.atoms[bi.a].y];
+                    let pb = [sc.atoms[bi.b].x, sc.atoms[bi.b].y];
+                    let pc = [sc.atoms[bj.a].x, sc.atoms[bj.a].y];
+                    let pd = [sc.atoms[bj.b].x, sc.atoms[bj.b].y];
+                    assert!(
+                        !seg_properly_crosses(pa, pb, pc, pd),
+                        "{name}: crossing bonds ({},{}) and ({},{})",
+                        bi.a,
+                        bi.b,
+                        bj.a,
+                        bj.b
+                    );
+                }
+            }
+        }
+    };
+
+    let lib = TemplateLibrary::builtin();
+    for tpl in &lib.templates {
+        check_scene(&tpl.id, &tpl.scene);
+    }
+
+    let all_20 = [
+        "Gly", "Ala", "Val", "Leu", "Ile", "Pro", "Phe", "Trp", "Met", "Ser", "Thr", "Cys", "Tyr",
+        "Asn", "Gln", "Asp", "Glu", "Lys", "Arg", "His",
+    ];
+    for &res in &all_20 {
+        check_scene(res, &build_peptide_scene(&[res, res]));
+    }
+}
+
+#[test]
+fn r3_glucose_4c1_unknown_peptide_ammine_and_control_chars() {
+    let lib = TemplateLibrary::builtin();
+
+    // 4C1 beta-D-glucopyranose: C1..C5 substituents strictly up, down, up, down, up.
+    let glc = &lib.get("beta_d_glucopyranose_chair").unwrap().scene;
+    let c4 = glc.atoms[0].y;
+    let c1 = glc.atoms[3].y;
+    assert!(
+        c4 > c1,
+        "4C1 chair must have C4 raised left, C1 lowered right"
+    );
+    let sub_dy = |ring_idx: usize| -> f64 {
+        let sub_idx = glc
+            .bonds
+            .iter()
+            .filter_map(|b| {
+                if b.a == ring_idx && b.b >= 6 {
+                    Some(b.b)
+                } else if b.b == ring_idx && b.a >= 6 {
+                    Some(b.a)
+                } else {
+                    None
+                }
+            })
+            .next()
+            .unwrap();
+        glc.atoms[sub_idx].y - glc.atoms[ring_idx].y
+    };
+    let pattern: Vec<bool> = [3usize, 4, 5, 0, 1]
+        .into_iter()
+        .map(|i| sub_dy(i) > 0.0)
+        .collect();
+    assert_eq!(
+        pattern,
+        vec![true, false, true, false, true],
+        "beta-D-glucopyranose C1..C5 must be up, down, up, down, up"
+    );
+
+    // Unknown peptide residues preserved visibly instead of turning into Ala.
+    assert_eq!(
+        parse_peptide_sequence("Gly-Xyz-Ala"),
+        vec!["Gly", "Xaa", "Ala"]
+    );
+    let pep = build_peptide_scene(&["Gly", "Xyz", "Ala"]);
+    let svg = render_scene_svg(&pep, &DocumentStyle::default());
+    assert!(
+        svg.contains("Xyz"),
+        "unknown residue Xyz must remain visible"
+    );
+
+    // Ammine ligands labeled NH3; square_planar_complex uses uniform Dative bonds.
+    let sq = &lib.get("square_planar_complex").unwrap().scene;
+    let sq_labels: Vec<String> = compile_scene_primitives(sq, &DocumentStyle::default())
+        .atom_labels
+        .into_iter()
+        .flatten()
+        .map(|l| l.plain)
+        .collect();
+    assert!(
+        sq_labels
+            .iter()
+            .filter(|l| *l == "NH3" || *l == "H3N")
+            .count()
+            == 2,
+        "square planar ammine ligands must be NH3/H3N: {sq_labels:?}"
+    );
+    assert!(sq.bonds.iter().all(|b| b.stereo == BondStereo::Dative));
+    let oct = &lib.get("octahedral_complex").unwrap().scene;
+    let oct_labels: Vec<String> = compile_scene_primitives(oct, &DocumentStyle::default())
+        .atom_labels
+        .into_iter()
+        .flatten()
+        .map(|l| l.plain)
+        .collect();
+    assert!(
+        oct_labels
+            .iter()
+            .all(|l| l == "Co" || l == "NH3" || l == "H3N"),
+        "octahedral ammine ligands must be NH3: {oct_labels:?}"
+    );
+
+    // Control characters stripped in SVG, PDF, AND PNG (no '?' in PDF, no tofu boxes in PNG).
+    let mut ctrl_sc = RenderScene::new();
+    ctrl_sc.texts.push(SceneText {
+        pos: [0.0, 0.0],
+        text: "A\u{0000}\u{0001}\u{000B}\u{FFFE}B".to_string(),
+        font_size_pt: Some(14.0),
+        bold: false,
+        italic: false,
+        centered: false,
+        color: Some(RgbaColor::BLACK),
+    });
+    let mut clean_sc = ctrl_sc.clone();
+    clean_sc.texts[0].text = "AB".to_string();
+    let style = DocumentStyle::default();
+    let ctrl_svg = render_scene_svg(&ctrl_sc, &style);
+    assert!(ctrl_svg.contains("AB") && !ctrl_svg.contains('\u{0001}'));
+    let ctrl_pdf = String::from_utf8_lossy(&render_scene_pdf(&ctrl_sc, &style)).into_owned();
+    assert!(ctrl_pdf.contains("(AB)") && !ctrl_pdf.contains('?'));
+    let (_, _, raw_ctrl) = verify_png(&render_scene_png(&ctrl_sc, &style, 150.0));
+    let (_, _, raw_clean) = verify_png(&render_scene_png(&clean_sc, &style, 150.0));
+    assert_eq!(raw_ctrl, raw_clean, "PNG must strip control chars cleanly");
+
+    // Antialiased PNG text: check intermediate gray pixels exist.
+    let mut txt_sc = RenderScene::new();
+    txt_sc.texts.push(SceneText {
+        pos: [0.0, 0.0],
+        text: "8.00 (ppm) tBu".to_string(),
+        font_size_pt: Some(12.0),
+        bold: false,
+        italic: false,
+        centered: false,
+        color: Some(RgbaColor::BLACK),
+    });
+    let (aw, ah, raw_aa) = verify_png(&render_scene_png(&txt_sc, &style, 150.0));
+    let stride = aw as usize * 4 + 1;
+    let has_aa = (0..ah as usize).any(|y| {
+        raw_aa[y * stride + 1..(y + 1) * stride]
+            .chunks_exact(4)
+            .any(|px| px[0] > 20 && px[0] < 235)
+    });
+    assert!(has_aa, "expected antialiased intermediate coverage pixels");
 }

@@ -806,6 +806,17 @@ fn parse_multiplet_orders(multiplicity: &str, couplings_len: usize) -> Vec<usize
 }
 
 pub fn expand_multiplet_lines_hz(multiplicity: &str, couplings_hz: &[f64]) -> Vec<(f64, f64)> {
+    let raw_lower = multiplicity.trim().to_ascii_lowercase();
+    if raw_lower.contains("ab") {
+        // Non-first-order AB quartet: emit the two split lines at ±J/2 when a coupling J is given
+        // instead of collapsing to a single line or expanding as a Pascal 1:3:3:1 quartet.
+        let j_raw = couplings_hz.first().copied().unwrap_or(0.0);
+        let j = if j_raw.is_finite() { j_raw.abs() } else { 0.0 };
+        if j > 1e-9 {
+            return vec![(-0.5 * j, 0.5), (0.5 * j, 0.5)];
+        }
+        return vec![(0.0, 1.0)];
+    }
     let orders = parse_multiplet_orders(multiplicity, couplings_hz.len());
     let mut lines: Vec<(f64, f64)> = vec![(0.0, 1.0)];
 
@@ -932,7 +943,7 @@ fn clip_bond_endpoints(
     let t_b = label_b
         .map(|l| clip_ray_against_box([0.0, 0.0], [-u[0], -u[1]], l.clearance_box_pt(style)))
         .unwrap_or(0.0);
-    let max_trim = 0.45 * len;
+    let max_trim = 0.65 * len;
     let ta = t_a.min(max_trim);
     let tb = t_b.min(max_trim);
     (
@@ -1505,7 +1516,7 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
                 })
                 .collect();
             let mut cursor_x = p[0]
-                + if matches!(lbl.direction, LabelDirection::Centered) || lbl.tokens.len() <= 1 {
+                + if matches!(lbl.direction, LabelDirection::Centered) {
                     -0.5 * widths.iter().sum::<f64>()
                 } else {
                     let before: f64 = widths.iter().take(lbl.anchor_token_index).sum();
@@ -1637,8 +1648,14 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
         });
     }
 
-    // Strip any non-finite primitives produced by extreme coordinates.
+    // Strip any non-finite primitives produced by extreme coordinates, and strip XML 1.0
+    // illegal control characters from all text primitives so SVG/PDF/PNG bounds match identically.
     primitives.retain(is_primitive_finite);
+    for prim in &mut primitives {
+        if let VectorPrimitive::Text { text, .. } = prim {
+            *text = strip_control_chars(text);
+        }
+    }
 
     // Compute bounding box and shift into positive padded space.
     let (mut min_x, mut min_y, mut max_x, mut max_y) = primitives_bounds(&primitives);
@@ -2718,21 +2735,26 @@ fn shift_primitives(primitives: &mut [VectorPrimitive], dx: f64, dy: f64) {
     }
 }
 
-/// Escape text strictly for XML 1.0, stripping forbidden control characters
-/// per XML 1.0 §2.2 (allows only #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]).
+/// Strip characters forbidden by XML 1.0 §2.2 (shared by SVG, PDF, and PNG/PPM text).
+fn strip_control_chars(s: &str) -> String {
+    s.chars()
+        .filter(|&ch| {
+            let code = ch as u32;
+            code == 0x09
+                || code == 0x0A
+                || code == 0x0D
+                || (0x20..=0xD7FF).contains(&code)
+                || (0xE000..=0xFFFD).contains(&code)
+                || (0x10000..=0x10FFFF).contains(&code)
+        })
+        .collect()
+}
+
+/// Escape text strictly for XML 1.0, stripping forbidden control characters.
 fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        let code = ch as u32;
-        let allowed = code == 0x09
-            || code == 0x0A
-            || code == 0x0D
-            || (0x20..=0xD7FF).contains(&code)
-            || (0xE000..=0xFFFD).contains(&code)
-            || (0x10000..=0x10FFFF).contains(&code);
-        if !allowed {
-            continue;
-        }
+    let clean = strip_control_chars(s);
+    let mut out = String::with_capacity(clean.len());
+    for ch in clean.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -2758,7 +2780,6 @@ pub fn render_scene_svg(scene: &RenderScene, style: &DocumentStyle) -> String {
     let w = fmt_num(compiled.width_pt);
     let h = fmt_num(compiled.height_pt);
     let mut svg = String::with_capacity(1024);
-    svg.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     svg.push_str(&format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"{w}pt\" height=\"{h}pt\" viewBox=\"0 0 {w} {h}\">\n"
     ));
@@ -2990,7 +3011,7 @@ fn split_pdf_text_runs(text: &str) -> Vec<(bool, String)> {
         runs.push((is_sym, buf));
     };
 
-    for ch in text.chars() {
+    for ch in strip_control_chars(text).chars() {
         match ch {
             // Printable ASCII
             c if c.is_ascii() && (c as u8) >= 0x20 => push_ch(false, c as u8),
@@ -3849,6 +3870,37 @@ fn glyph_mask_5x7(ch: char) -> [u8; 7] {
     }
 }
 
+fn glyph_active_cols(mask: &[u8; 7]) -> (usize, usize) {
+    let mut min_c = 5usize;
+    let mut max_c = 0usize;
+    for &bits in mask {
+        for col in 0..5 {
+            if (bits & (1 << (4 - col))) != 0 {
+                min_c = min_c.min(col);
+                max_c = max_c.max(col);
+            }
+        }
+    }
+    if min_c > max_c {
+        (0, 2)
+    } else {
+        (min_c, max_c)
+    }
+}
+
+fn sample_glyph_smooth(mask: &[u8; 7], u: f64, v: f64) -> f64 {
+    if !(0.0..5.0).contains(&u) || !(0.0..7.0).contains(&v) {
+        return 0.0;
+    }
+    let col = u.floor() as usize;
+    let row = v.floor() as usize;
+    if (mask[row] & (1 << (4 - col))) != 0 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
 fn rasterize_text(
     rgba: &mut [u8],
     w: usize,
@@ -3864,26 +3916,43 @@ fn rasterize_text(
     let cell = (size_px * 0.72 / 7.0).max(0.5);
     let top_y = pos_px[1] - size_px * 0.72;
     let mut cx = pos_px[0];
-    for ch in text.chars() {
+    let clean = strip_control_chars(text);
+    for ch in clean.chars() {
+        if ch == ' ' {
+            cx += char_advance_em(' ') * size_px;
+            continue;
+        }
         let mask = glyph_mask_5x7(ch);
-        for (row, bits) in mask.iter().enumerate() {
-            for col in 0..5 {
-                if (bits & (1 << (4 - col))) != 0 {
-                    let gx0 = cx + col as f64 * cell;
-                    let gy0 = top_y + row as f64 * cell;
-                    let px0 = clamp_coord_to_idx(gx0.floor(), w - 1);
-                    let py0 = clamp_coord_to_idx(gy0.floor(), h - 1);
-                    let px1 = clamp_coord_to_idx((gx0 + cell).ceil(), w);
-                    let py1 = clamp_coord_to_idx((gy0 + cell).ceil(), h);
-                    for py in py0..py1 {
-                        for px in px0..px1 {
-                            blend_pixel(rgba, w, h, px, py, color, 0.92);
-                        }
+        let (min_c, max_c) = glyph_active_cols(&mask);
+        let drawn_cols = (max_c - min_c + 1) as f64;
+        let drawn_w = drawn_cols * cell;
+        let x_start = cx - min_c as f64 * cell;
+        let px0 = clamp_coord_to_idx(cx.floor() - 1.0, w - 1);
+        let px1 = clamp_coord_to_idx((cx + drawn_w).ceil() + 1.0, w);
+        let py0 = clamp_coord_to_idx(top_y.floor() - 1.0, h - 1);
+        let py1 = clamp_coord_to_idx((top_y + 7.0 * cell).ceil() + 1.0, h);
+
+        // 3x3 supersampled antialiased coverage per destination pixel.
+        for py in py0..py1 {
+            for px in px0..px1 {
+                let mut hit = 0.0;
+                for sy in [0.17, 0.5, 0.83] {
+                    let v = ((py as f64 + sy) - top_y) / cell;
+                    for sx in [0.17, 0.5, 0.83] {
+                        let u = ((px as f64 + sx) - x_start) / cell;
+                        hit += sample_glyph_smooth(&mask, u, v);
                     }
+                }
+                let cov = hit / 9.0;
+                if cov > 0.0 {
+                    blend_pixel(rgba, w, h, px, py, color, cov);
                 }
             }
         }
-        cx += char_advance_em(ch) * size_px;
+        // Guarantee advance >= drawn glyph width + crisp inter-glyph gap at every scale.
+        let min_adv = drawn_w + cell.max(1.0);
+        let nominal = char_advance_em(ch) * size_px;
+        cx += nominal.max(min_adv);
     }
 }
 

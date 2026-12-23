@@ -312,15 +312,15 @@ fn build_spiro_5_5() -> RenderScene {
 }
 
 fn build_glucopyranose_haworth(alpha: bool) -> RenderScene {
-    // D-Glucopyranose Haworth projection (C6H12O6) with clean separation (min_d >= 0.56).
+    // D-Glucopyranose Haworth projection (C6H12O6) with clean separation (C3 HO clear of C4/C5).
     let mut s = RenderScene::new();
     let ring = [
-        ("O", 0.58, 0.66),   // 0: O5 (back-right)
-        ("C", 1.25, 0.00),   // 1: C1 (anomeric, right)
-        ("C", 0.60, -0.66),  // 2: C2 (front-right)
-        ("C", -0.60, -0.66), // 3: C3 (front-left)
-        ("C", -1.25, 0.00),  // 4: C4 (left)
-        ("C", -0.58, 0.66),  // 5: C5 (back-left)
+        ("O", 0.62, 0.72),   // 0: O5 (back-right)
+        ("C", 1.48, 0.00),   // 1: C1 (anomeric, right)
+        ("C", 0.64, -0.72),  // 2: C2 (front-right)
+        ("C", -0.64, -0.72), // 3: C3 (front-left)
+        ("C", -1.48, 0.00),  // 4: C4 (left)
+        ("C", -0.62, 0.72),  // 5: C5 (back-left)
     ];
     for (sym, x, y) in ring {
         s.add_atom(SceneAtom::new(sym, x, y));
@@ -334,43 +334,58 @@ fn build_glucopyranose_haworth(alpha: bool) -> RenderScene {
     }
     // C1-OH: alpha = down, beta = up.
     let oh1_y = if alpha { -0.88 } else { 0.88 };
-    let oh1 = s.add_atom(SceneAtom::new("O", 1.55, oh1_y));
+    let oh1 = s.add_atom(SceneAtom::new("O", 1.72, oh1_y));
     s.add_bond(SceneBond::single(1, oh1));
     // C2-OH: down
-    let oh2 = s.add_atom(SceneAtom::new("O", 0.60, -1.55));
+    let oh2 = s.add_atom(SceneAtom::new("O", 0.64, -1.58));
     s.add_bond(SceneBond::single(2, oh2));
-    // C3-OH: up (equatorial/up above C3, clear of C5 and C4)
-    let oh3 = s.add_atom(SceneAtom::new("O", -0.60, 0.10));
+    // C3-OH: up (placed straight above C3 with generous horizontal clearance from C4)
+    let oh3 = s.add_atom(SceneAtom::new("O", -0.56, 0.08));
     s.add_bond(SceneBond::single(3, oh3));
     // C4-OH: down
-    let oh4 = s.add_atom(SceneAtom::new("O", -1.55, -0.88));
+    let oh4 = s.add_atom(SceneAtom::new("O", -1.72, -0.88));
     s.add_bond(SceneBond::single(4, oh4));
     // C5-CH2OH: up
-    let c6 = s.add_atom(SceneAtom::carbon(-0.82, 1.56));
+    let c6 = s.add_atom(SceneAtom::carbon(-0.84, 1.62));
     s.add_bond(SceneBond::single(5, c6));
-    let oh6 = s.add_atom(SceneAtom::new("O", 0.04, 1.96));
+    let oh6 = s.add_atom(SceneAtom::new("O", 0.02, 2.02));
     s.add_bond(SceneBond::single(c6, oh6));
     s
 }
 
 fn build_beta_d_glucopyranose_chair() -> RenderScene {
-    // Beta-D-Glucopyranose chair conformer (all substituents equatorial, min_d = 0.743).
-    let mut s = make_chair_cyclohexane_scene(false);
-    s.atoms[2].label = "O".to_string(); // O5 back-right
-                                        // Ring numbering around chair: C4=0, C5=1, O5=2, C1=3, C2=4, C3=5.
-    for (idx, x, y) in [
-        (0usize, -2.22, -0.08), // C4-OH equatorial
-        (3, 2.22, 0.72),        // C1-OH beta-equatorial
-        (4, 1.55, -0.95),       // C2-OH equatorial
-        (5, -0.35, -1.22),      // C3-OH equatorial
-    ] {
-        let oh = s.add_atom(SceneAtom::new("O", x, y));
-        s.add_bond(SceneBond::single(idx, oh));
+    // 4C1 beta-D-Glucopyranose chair conformer (C1..C5 substituents: up, down, up, down, up).
+    // Ring order: C4(0) -> C5(1) -> O5(2) -> C1(3) -> C2(4) -> C3(5).
+    // O5 at back-right, C4 raised left end, C1 lowered right end; every ring and equatorial
+    // bond has exact length 1.000, and every equatorial bond is parallel to the ring bond 1 step away.
+    let mut s = RenderScene::new();
+    let ring = [
+        ("C", -1.2716, 0.4096),  // 0: C4 (raised left, UP)
+        ("C", -0.2868, 0.2359),  // 1: C5 (back-left, DOWN)
+        ("O", 0.6980, 0.4096),   // 2: O5 (back-right, UP)
+        ("C", 1.2716, -0.4096),  // 3: C1 (lowered right, DOWN)
+        ("C", 0.2868, -0.2359),  // 4: C2 (front-right, UP)
+        ("C", -0.6980, -0.4096), // 5: C3 (front-left, DOWN)
+    ];
+    for (sym, x, y) in ring {
+        s.add_atom(SceneAtom::new(sym, x, y));
     }
-    let c6 = s.add_atom(SceneAtom::carbon(-1.12, 1.30)); // C5-CH2OH equatorial
+    for i in 0..6 {
+        s.add_bond(SceneBond::single(i, (i + 1) % 6));
+    }
+    // Equatorial substituents (strictly alternating C1:up, C2:down, C3:up, C4:down, C5:up):
+    let oh4 = s.add_atom(SceneAtom::new("O", -2.2564, 0.2359)); // C4-OH down-left eq
+    s.add_bond(SceneBond::single(0, oh4));
+    let c6 = s.add_atom(SceneAtom::carbon(-0.8604, 1.0551)); // C5-CH2OH up-left eq
     s.add_bond(SceneBond::single(1, c6));
-    let oh6 = s.add_atom(SceneAtom::new("O", -2.02, 1.65));
+    let oh6 = s.add_atom(SceneAtom::new("O", 0.0396, 1.4951));
     s.add_bond(SceneBond::single(c6, oh6));
+    let oh1 = s.add_atom(SceneAtom::new("O", 2.2564, -0.2359)); // C1-OH beta up-right eq
+    s.add_bond(SceneBond::single(3, oh1));
+    let oh2 = s.add_atom(SceneAtom::new("O", 0.8604, -1.0551)); // C2-OH down-right eq
+    s.add_bond(SceneBond::single(4, oh2));
+    let oh3 = s.add_atom(SceneAtom::new("O", -1.6828, -0.2359)); // C3-OH up-left eq
+    s.add_bond(SceneBond::single(5, oh3));
     s
 }
 
@@ -426,8 +441,10 @@ fn build_adenosine() -> RenderScene {
     let c6 = [base.atoms[0].x, base.atoms[0].y];
     let nh2 = base.add_atom(SceneAtom::new("N", c6[0], c6[1] + 1.0));
     base.add_bond(SceneBond::single(0, nh2));
-    // Connect ribose C1' (idx 1) to purine N9 (idx 8 in base).
-    let offset = s.merge_at(&base, 2.3, 2.5);
+    // Connect ribose C1' (idx 1) to purine N9 (idx 8 in base) with bond length ~1.055.
+    let c1 = [s.atoms[1].x, s.atoms[1].y];
+    let n9 = [base.atoms[8].x, base.atoms[8].y];
+    let offset = s.merge_at(&base, c1[0] + 0.55 - n9[0], c1[1] + 0.90 - n9[1]);
     s.add_bond(SceneBond::single(1, offset + 8));
     s
 }
@@ -485,14 +502,16 @@ fn build_ferrocene() -> RenderScene {
 fn build_square_planar() -> RenderScene {
     let mut s = RenderScene::new();
     let m = s.add_atom(SceneAtom::new("Pt", 0.0, 0.0));
-    for (sym, dx, dy) in [
-        ("Cl", -1.1, 0.0),
-        ("Cl", 1.1, 0.0),
-        ("N", 0.0, 1.1),
-        ("N", 0.0, -1.1),
+    for (sym, dx, dy, exp_h) in [
+        ("Cl", -1.25, 0.0, Some(0)),
+        ("Cl", 1.25, 0.0, Some(0)),
+        ("N", 0.0, 1.25, Some(3)),
+        ("N", 0.0, -1.25, Some(3)),
     ] {
-        let l = s.add_atom(SceneAtom::new(sym, dx, dy));
-        s.add_bond(SceneBond::dative(l, m));
+        let mut l = SceneAtom::new(sym, dx, dy);
+        l.explicit_h = exp_h;
+        let li = s.add_atom(l);
+        s.add_bond(SceneBond::dative(li, m));
     }
     s
 }
@@ -500,12 +519,17 @@ fn build_square_planar() -> RenderScene {
 fn build_octahedral() -> RenderScene {
     let mut s = RenderScene::new();
     let m = s.add_atom(SceneAtom::new("Co", 0.0, 0.0));
-    let l_top = s.add_atom(SceneAtom::new("N", 0.0, 1.15));
-    let l_bot = s.add_atom(SceneAtom::new("N", 0.0, -1.15));
-    let l_fl = s.add_atom(SceneAtom::new("N", -0.95, -0.55));
-    let l_fr = s.add_atom(SceneAtom::new("N", 0.95, -0.55));
-    let l_bl = s.add_atom(SceneAtom::new("N", -0.95, 0.55));
-    let l_br = s.add_atom(SceneAtom::new("N", 0.95, 0.55));
+    let mut add_nh3 = |dx: f64, dy: f64| {
+        let mut a = SceneAtom::new("N", dx, dy);
+        a.explicit_h = Some(3);
+        s.add_atom(a)
+    };
+    let l_top = add_nh3(0.0, 1.25);
+    let l_bot = add_nh3(0.0, -1.25);
+    let l_fl = add_nh3(-1.05, -0.60);
+    let l_fr = add_nh3(1.05, -0.60);
+    let l_bl = add_nh3(-1.05, 0.60);
+    let l_br = add_nh3(1.05, 0.60);
     s.add_bond(SceneBond::single(m, l_top));
     s.add_bond(SceneBond::single(m, l_bot));
     s.add_bond(SceneBond::wedge(m, l_fl));
@@ -746,15 +770,16 @@ impl TemplateLibrary {
             build_boat_cyclohexane(),
         );
         {
+            // Standard bicyclo[2.2.1]heptane (norbornane) with CH2 bridge across the middle.
             let mut s = RenderScene::new();
             for (x, y) in [
-                (-1.05, 0.0),
-                (-0.45, -0.75),
-                (0.55, -0.75),
-                (1.05, 0.0),
-                (0.45, 0.65),
-                (-0.45, 0.65),
-                (0.0, 1.05),
+                (0.0, 1.00),     // 0: C1 bridgehead (top)
+                (-0.866, 0.50),  // 1: C2 CH2 (top-left)
+                (-0.866, -0.50), // 2: C3 CH2 (bottom-left)
+                (0.0, -1.00),    // 3: C4 bridgehead (bottom)
+                (0.866, -0.50),  // 4: C5 CH2 (bottom-right)
+                (0.866, 0.50),   // 5: C6 CH2 (top-right)
+                (0.22, 0.0),     // 6: C7 CH2 bridge across the middle
             ] {
                 s.add_atom(SceneAtom::carbon(x, y));
             }
@@ -1331,7 +1356,8 @@ pub fn parse_peptide_sequence(seq: &str) -> Vec<&'static str> {
                 if t.is_empty() {
                     None
                 } else {
-                    normalize_amino_acid_code(t)
+                    // Preserve unknown residues as canonical IUPAC "Xaa" instead of dropping them.
+                    Some(normalize_amino_acid_code(t).unwrap_or("Xaa"))
                 }
             })
             .collect()
@@ -1356,24 +1382,58 @@ fn add_sidechain(scene: &mut RenderScene, n_idx: usize, ca_idx: usize, dir: f64,
     let dx = 30.0f64.to_radians().cos();
     let dy = 0.5 * dir;
 
-    // Proline closes a real 5-membered pyrrolidine ring back onto backbone N.
+    // Proline closes a regular 5-membered pyrrolidine ring (all bonds length 1.000) onto N-CA
+    // on the `dir` side of the backbone (independent of global chain centroid).
     if code == "Pro" {
-        let cb = scene.add_atom(SceneAtom::carbon(ca_x, ca_y + dir));
-        let cg = scene.add_atom(SceneAtom::carbon(ca_x - dx, ca_y + 1.25 * dir));
-        let cd = scene.add_atom(SceneAtom::carbon(
-            scene.atoms[n_idx].x,
-            scene.atoms[n_idx].y + dir,
-        ));
-        let mut ca_cb = SceneBond::single(ca_idx, cb);
-        ca_cb.stereo = if dir > 0.0 {
-            BondStereo::UpWedge
+        let pa = [scene.atoms[n_idx].x, scene.atoms[n_idx].y];
+        let pb = [scene.atoms[ca_idx].x, scene.atoms[ca_idx].y];
+        let dx_e = pb[0] - pa[0];
+        let dy_e = pb[1] - pa[1];
+        let elen = (dx_e * dx_e + dy_e * dy_e).sqrt().max(1e-6);
+        let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
+        let n1 = [-dy_e / elen, dx_e / elen];
+        let n2 = [dy_e / elen, -dx_e / elen];
+        let outward = if n1[1] * dir >= 0.0 { n1 } else { n2 };
+        let apothem = 0.5 * elen / (PI / 5.0).tan();
+        let radius = 0.5 * elen / (PI / 5.0).sin();
+        let cx = mid[0] + outward[0] * apothem;
+        let cy = mid[1] + outward[1] * apothem;
+        let ang_a = (pa[1] - cy).atan2(pa[0] - cx);
+        let ang_b = (pb[1] - cy).atan2(pb[0] - cx);
+        let mut delta = ang_b - ang_a;
+        while delta <= -PI {
+            delta += 2.0 * PI;
+        }
+        while delta > PI {
+            delta -= 2.0 * PI;
+        }
+        let step = if delta >= 0.0 {
+            2.0 * PI / 5.0
         } else {
-            BondStereo::DownHash
+            -2.0 * PI / 5.0
         };
-        scene.add_bond(ca_cb);
-        scene.add_bond(SceneBond::single(cb, cg));
-        scene.add_bond(SceneBond::single(cg, cd));
-        scene.add_bond(SceneBond::single(cd, n_idx));
+        let mut prev = ca_idx;
+        let mut first_cb = None;
+        for k in 1..4 {
+            let ang = ang_b + k as f64 * step;
+            let idx = scene.add_atom(SceneAtom::carbon(
+                cx + radius * ang.cos(),
+                cy + radius * ang.sin(),
+            ));
+            let mut bnd = SceneBond::single(prev, idx);
+            if k == 1 {
+                first_cb = Some(idx);
+                bnd.stereo = if dir > 0.0 {
+                    BondStereo::UpWedge
+                } else {
+                    BondStereo::DownHash
+                };
+            }
+            scene.add_bond(bnd);
+            prev = idx;
+        }
+        let _ = first_cb;
+        scene.add_bond(SceneBond::single(prev, n_idx));
         return;
     }
 
@@ -1535,9 +1595,21 @@ fn add_sidechain(scene: &mut RenderScene, n_idx: usize, ca_idx: usize, dir: f64,
             }
         }
         "His" => {
-            // 1H-imidazol-4-yl (C6H9N3O2 total for L-His).
-            let im = build_hetero_5(&[(1, "N"), (3, "N")], &[(0, 4), (1, 2)]);
-            let base = scene.merge_at(&im, bx, by + 1.85 * dir);
+            // 1H-imidazol-4-yl (C6H9N3O2 total for L-His), rotated so near ring atom 0 attaches to C-beta.
+            let mut im = build_hetero_5(&[(1, "N"), (3, "N")], &[(0, 4), (1, 2)]);
+            let cent = im.atom_centroid();
+            let a0_raw = [im.atoms[0].x, im.atoms[0].y];
+            let target_ang = if dir > 0.0 { -PI * 0.5 } else { PI * 0.5 };
+            let rot = target_ang - (a0_raw[1] - cent[1]).atan2(a0_raw[0] - cent[0]);
+            let (cs, sn) = (rot.cos(), rot.sin());
+            for a in &mut im.atoms {
+                let rx = a.x - cent[0];
+                let ry = a.y - cent[1];
+                a.x = rx * cs - ry * sn;
+                a.y = rx * sn + ry * cs;
+            }
+            let a0 = [im.atoms[0].x, im.atoms[0].y];
+            let base = scene.merge_at(&im, bx - a0[0], by + 1.0 * dir - a0[1]);
             scene.add_bond(SceneBond::single(cb, base));
         }
         "Trp" => {
@@ -1571,7 +1643,6 @@ pub fn build_peptide_scene(residue_codes: &[&str]) -> RenderScene {
     let mut prev_c: Option<usize> = None;
 
     for (i, raw_code) in residue_codes.iter().enumerate() {
-        let code = normalize_amino_acid_code(raw_code).unwrap_or("Ala");
         let dir = if i % 2 == 0 { 1.0 } else { -1.0 };
         let base_y = if i % 2 == 0 { 0.0 } else { 0.5 };
         let ca_y = if i % 2 == 0 { 0.5 } else { 0.0 };
@@ -1584,7 +1655,26 @@ pub fn build_peptide_scene(residue_codes: &[&str]) -> RenderScene {
         let ca_idx = scene.add_atom(SceneAtom::carbon(x + dx, ca_y));
         scene.add_bond(SceneBond::single(n_idx, ca_idx));
 
-        add_sidechain(&mut scene, n_idx, ca_idx, dir, code);
+        if let Some(code) = normalize_amino_acid_code(raw_code) {
+            add_sidechain(&mut scene, n_idx, ca_idx, dir, code);
+        } else {
+            // Preserve unknown residue code visibly instead of silently defaulting to Ala.
+            let label = raw_code.trim();
+            let mut sc = SceneAtom::carbon(x + dx, ca_y + dir);
+            sc.text = Some(if label.is_empty() {
+                "Xaa".to_string()
+            } else {
+                label.to_string()
+            });
+            let sc_idx = scene.add_atom(sc);
+            let mut ca_sc = SceneBond::single(ca_idx, sc_idx);
+            ca_sc.stereo = if dir > 0.0 {
+                BondStereo::UpWedge
+            } else {
+                BondStereo::DownHash
+            };
+            scene.add_bond(ca_sc);
+        }
 
         let c_x = x + 2.0 * dx;
         let c_idx = scene.add_atom(SceneAtom::carbon(c_x, base_y));
