@@ -1556,8 +1556,8 @@ fn should_sniff_loose_binary_magic(lower_fname: &str, size_bytes: u64) -> bool {
     for skip_ext in [
         ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ps", ".eps", ".py", ".sh", ".rs",
         ".toml", ".md", ".txt", ".html", ".css", ".js", ".wasm", ".json", ".csv", ".tsv", ".jdx",
-        ".dx", ".jcamp", ".mol", ".sdf", ".cdx", ".cdxml", ".pdb", ".ent", ".cif", ".mmcif",
-        ".log", ".bak", ".swp", ".lock", ".doc", ".docx", ".xls", ".xlsx",
+        ".dx", ".jcamp", ".mol", ".sdf", ".pdb", ".ent", ".cif", ".mmcif", ".log", ".bak", ".swp",
+        ".lock", ".doc", ".docx", ".xls", ".xlsx",
     ] {
         if lower_fname.ends_with(skip_ext) {
             return false;

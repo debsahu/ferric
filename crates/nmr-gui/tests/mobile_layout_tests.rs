@@ -149,7 +149,7 @@ impl ResponsiveWorkbenchHost for DemoWorkbenchHost {
         ui.horizontal_wrapped(|ui| {
             ui.strong("FERRIC");
             ui.selectable_value(&mut self.mode, HostWorkspaceMode::ProteinNmr, "Protein");
-            ui.selectable_value(&mut self.mode, HostWorkspaceMode::OctetChem, "Octet");
+            ui.selectable_value(&mut self.mode, HostWorkspaceMode::OctetChem, "Small Mol");
             ui.selectable_value(&mut self.mode, HostWorkspaceMode::Dosy, "DOSY");
             ui.selectable_value(&mut self.mode, HostWorkspaceMode::Metabolomics, "Metab");
             if let Some(dock) = tablet_dock {

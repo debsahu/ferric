@@ -7201,6 +7201,75 @@ pub fn parse_jeol_jdf_1d_bytes(
     }
 }
 
+/// Convert a parsed JCAMP-DX [`crate::octet_analyt::jcamp_spec1d::Spectrum1d`] block into a
+/// validated [`Spectrum1D`], preserving `obs_mhz`, nucleus / [`Experiment1DKind`], solvent, title,
+/// and descending ppm axis order.
+pub fn spectrum1d_from_jcamp_block(
+    block: &crate::octet_analyt::jcamp_spec1d::Spectrum1d,
+    fallback_title: &str,
+    mhz_override: Option<f64>,
+) -> Result<Spectrum1D, String> {
+    if block.y.len() < 2 {
+        return Err(format!(
+            "JCAMP-DX spectrum '{fallback_title}' contains fewer than 2 points"
+        ));
+    }
+    let nuc_str = block.nucleus.as_deref().unwrap_or("1H");
+    let exp = Experiment1DKind::from_pulse_program("", nuc_str);
+    let mhz = mhz_override.or(block.mhz).unwrap_or(500.0);
+    if !mhz.is_finite() || mhz <= 0.0 {
+        return Err(format!("invalid JCAMP-DX observation frequency mhz={mhz}"));
+    }
+    let mut xs = block.x_axis();
+    let mut ys = block.y.clone();
+    if xs.first().copied().unwrap_or(0.0) < xs.last().copied().unwrap_or(0.0) {
+        xs.reverse();
+        ys.reverse();
+    }
+    let high_ppm = xs[0];
+    let low_ppm = *xs.last().unwrap_or(&high_ppm);
+    if !high_ppm.is_finite() || !low_ppm.is_finite() || (high_ppm - low_ppm).abs() <= 1e-12 {
+        return Err(format!(
+            "JCAMP-DX spectrum '{fallback_title}' has invalid x-axis bounds [{low_ppm}, {high_ppm}]"
+        ));
+    }
+    let axis = AxisPpm::from_bounds(exp.nucleus().as_str(), ys.len(), high_ppm, low_ppm, mhz);
+    let title = if block.title.trim().is_empty() {
+        fallback_title.to_string()
+    } else {
+        block.title.clone()
+    };
+    let mut spec = Spectrum1D::new(title, exp, axis, ys, None);
+    spec.solvent = block.solvent.clone();
+    spec.validate()?;
+    Ok(spec)
+}
+
+/// Parse all readable 1D blocks from JCAMP-DX text into validated [`Spectrum1D`] values,
+/// sharing the same conversion metadata rules as [`load_1d_from_virtual_entries`].
+pub fn load_jcamp_spectra_1d(
+    text: &str,
+    source_label: &str,
+    mhz_override: Option<f64>,
+) -> Result<Vec<Spectrum1D>, String> {
+    let blocks = crate::octet_analyt::jcamp_spec1d::read_jcamp(text)?;
+    if blocks.is_empty() {
+        return Err(format!(
+            "JCAMP-DX source '{source_label}' contained zero spectrum blocks"
+        ));
+    }
+    let mut out = Vec::with_capacity(blocks.len());
+    for (b_idx, blk) in blocks.iter().enumerate() {
+        let fallback = if blocks.len() == 1 {
+            source_label.to_string()
+        } else {
+            format!("{source_label}#{}", b_idx + 1)
+        };
+        out.push(spectrum1d_from_jcamp_block(blk, &fallback, mhz_override)?);
+    }
+    Ok(out)
+}
+
 /// Load a standalone 1D NMR dataset from an in-memory byte slice (`JEOL .jdf`, `JCAMP-DX`,
 /// `JSON`, or 2-/3-column `TSV`/`CSV`, hardened per `F15` & `F29`).
 pub fn load_1d_from_bytes(
@@ -7244,39 +7313,7 @@ pub fn load_1d_from_bytes(
         let first = blocks
             .first()
             .ok_or_else(|| format!("JCAMP-DX file {name:?} contained zero spectrum blocks"))?;
-        if first.y.len() < 2 {
-            return Err(format!(
-                "JCAMP-DX file {name:?} contains fewer than 2 points"
-            ));
-        }
-        let nuc_str = first.nucleus.as_deref().unwrap_or("1H");
-        let exp = Experiment1DKind::from_pulse_program("", nuc_str);
-        let mhz = mhz_override.or(first.mhz).unwrap_or(500.0);
-        if !mhz.is_finite() || mhz <= 0.0 {
-            return Err(format!("invalid JCAMP-DX observation frequency mhz={mhz}"));
-        }
-        let mut xs = first.x_axis();
-        let mut ys = first.y.clone();
-        if xs.first().copied().unwrap_or(0.0) < xs.last().copied().unwrap_or(0.0) {
-            xs.reverse();
-            ys.reverse();
-        }
-        let high_ppm = xs[0];
-        let low_ppm = *xs.last().unwrap_or(&high_ppm);
-        if !high_ppm.is_finite() || !low_ppm.is_finite() || (high_ppm - low_ppm).abs() <= 1e-12 {
-            return Err(format!(
-                "JCAMP-DX file {name:?} has invalid x-axis bounds [{low_ppm}, {high_ppm}]"
-            ));
-        }
-        let axis = AxisPpm::from_bounds(exp.nucleus().as_str(), ys.len(), high_ppm, low_ppm, mhz);
-        let title = if first.title.trim().is_empty() {
-            stem.to_string()
-        } else {
-            first.title.clone()
-        };
-        let mut spec = Spectrum1D::new(title, exp, axis, ys, None);
-        spec.solvent = first.solvent.clone();
-        spec.validate()?;
+        let spec = spectrum1d_from_jcamp_block(first, stem, mhz_override)?;
         return Ok(Loaded1DData::FrequencyDomain(spec));
     }
 
@@ -8100,43 +8137,7 @@ pub fn load_1d_from_virtual_entries_isolated(
                 let first = blocks.first().ok_or_else(|| {
                     format!("JCAMP-DX file '{rel}' contained zero spectrum blocks")
                 })?;
-                if first.y.len() < 2 {
-                    return Err(format!(
-                        "JCAMP-DX file '{rel}' contains fewer than 2 points"
-                    ));
-                }
-                let nuc_str = first.nucleus.as_deref().unwrap_or("1H");
-                let exp = Experiment1DKind::from_pulse_program("", nuc_str);
-                let mhz = mhz_override.or(first.mhz).unwrap_or(500.0);
-                if !mhz.is_finite() || mhz <= 0.0 {
-                    return Err(format!("invalid JCAMP-DX observation frequency mhz={mhz}"));
-                }
-                let mut xs = first.x_axis();
-                let mut ys = first.y.clone();
-                if xs.first().copied().unwrap_or(0.0) < xs.last().copied().unwrap_or(0.0) {
-                    xs.reverse();
-                    ys.reverse();
-                }
-                let high_ppm = xs[0];
-                let low_ppm = *xs.last().unwrap_or(&high_ppm);
-                if !high_ppm.is_finite()
-                    || !low_ppm.is_finite()
-                    || (high_ppm - low_ppm).abs() <= 1e-12
-                {
-                    return Err(format!(
-                        "JCAMP-DX file '{rel}' has invalid x-axis bounds [{low_ppm}, {high_ppm}]"
-                    ));
-                }
-                let axis =
-                    AxisPpm::from_bounds(exp.nucleus().as_str(), ys.len(), high_ppm, low_ppm, mhz);
-                let title = if first.title.trim().is_empty() {
-                    fname.to_string()
-                } else {
-                    first.title.clone()
-                };
-                let mut spec = Spectrum1D::new(title, exp, axis, ys, None);
-                spec.solvent = first.solvent.clone();
-                spec.validate()?;
+                let spec = spectrum1d_from_jcamp_block(first, fname, mhz_override)?;
                 Ok(Loaded1DData::FrequencyDomain(spec))
             })();
             match jdx_res {

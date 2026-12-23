@@ -10,7 +10,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -85,9 +84,8 @@ use nmr_core::octet_analyt::AnalytMol;
 use nmr_core::octet_mol::{
     build_peptide_2d, clean_2d, expand_abbreviations, kekulize, parse_biopolymer_sequence,
     parse_condensed_formula, parse_inchi, parse_reaction_smiles, parse_smiles, perceive_sssr,
-    read_cdx, read_cdxml, read_mol, read_oct, read_sdf, write_canonical_smiles, write_cdx,
-    write_cdxml, write_inchi, write_inchikey, write_mol_v2000, write_oct, write_reaction_smiles,
-    write_sdf, ChemDocument, Molecule, SdfRecord,
+    read_mol, read_sdf, write_canonical_smiles, write_inchi, write_inchikey, write_mol_v2000,
+    write_reaction_smiles, write_sdf, ChemDocument, Molecule, SdfRecord,
 };
 use nmr_core::octet_render::{
     compile_scene_primitives, flatten_path_commands, render_scene_svg, BondOrder, BondStereo,
@@ -112,6 +110,10 @@ use nmr_core::process::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use nmr_core::process::{process_fid_dir_2d, process_fid_dir_3d};
+use nmr_core::project::{
+    builtin_starting_points, load_project_bytes, save_project_bytes, ProjectKind, StorageMode,
+    DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+};
 use nmr_core::qc::{evaluate_dataset_qc, DatasetQcReport, DatasetQcVerdict};
 use nmr_core::report::{generate_quality_report_html, predict_csi_dihedrals, ReportInput};
 use nmr_core::rng::Rng;
@@ -197,6 +199,22 @@ use nmr_gui::{
     mol3d_viewer::{Mol3dPipelineResource, Mol3dViewerPanel},
     octet_canvas,
     p22_tools_panel::{P22ToolTab, P22ToolsPanel},
+    project_bridge::{
+        apply_project_to_workbench, capture_project_from_workbench_with_retained,
+        collect_non_snapshot_assets, create_share_link_from_workbench,
+        hydrate_builtin_starting_point, is_dosy_project, project_from_share_fragment,
+        WorkbenchCaptureOptions,
+    },
+    project_hub_modal::{
+        validate_remote_url_pair, CrashRecoveryModal, ProjectHubModalState, ProjectHubTab,
+        ProjectHubUiCommand, RemoteImportConfirmModal, SaveProjectModalState, SaveProjectRequest,
+        ShareLinkModalState,
+    },
+    project_io::{
+        CrashRecoveryStore, RecentProjectEntry, RecentProjectsStore, StorageWriteStatus,
+        DEFAULT_AUTOSAVE_DEBOUNCE_SECS, KIND_PROJECT, KIND_STARTING_POINT, KIND_TEMPLATE,
+        URL_FRAGMENT_PREFIX,
+    },
     relax_panel::{RelaxPanelAction, RelaxPanelState},
     session_io::WorkbenchSessionController,
     sidechain_widget::{
@@ -249,6 +267,8 @@ const SYNTHETIC_UBIQUITIN_STR: &str =
 
 const DEMO_UBIQUITIN_1UBQ_PDB: &str =
     include_str!("../../../data/fixtures/ubiquitin_1ubq_xray.pdb");
+
+const GB1_BMR7280_STR: &str = include_str!("../../../data/fixtures/gb1_bmr7280_shifts.str");
 
 struct PerfTimer {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1213,52 +1233,6 @@ fn merge_gui_aromatic_with_ph(
 struct CoreOctetBackendAdapter;
 
 impl CoreOctetBackendAdapter {
-    fn encode_hex_pretty(bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(bytes.len() * 3 + 64);
-        out.push_str("# Binary ChemDraw CDX (VjCD0100) hex stream\n");
-        for (i, b) in bytes.iter().enumerate() {
-            if i > 0 {
-                if i % 24 == 0 {
-                    out.push('\n');
-                } else {
-                    out.push(' ');
-                }
-            }
-            out.push_str(&format!("{b:02X}"));
-        }
-        out
-    }
-
-    fn decode_hex_bytes(input: &str) -> Result<Vec<u8>, String> {
-        let mut hex_chars = Vec::new();
-        for line in input.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('#') || trimmed.starts_with("//") {
-                continue;
-            }
-            for ch in trimmed.chars() {
-                if ch.is_ascii_hexdigit() {
-                    hex_chars.push(ch);
-                } else if !ch.is_whitespace() && ch != ',' && ch != ':' && ch != '-' {
-                    return Err(format!(
-                        "Unexpected non-hex character '{ch}' in CDX hex buffer"
-                    ));
-                }
-            }
-        }
-        if hex_chars.len() % 2 != 0 {
-            return Err("CDX hex stream must have an even number of hex digits".to_string());
-        }
-        let mut bytes = Vec::with_capacity(hex_chars.len() / 2);
-        for pair in hex_chars.chunks_exact(2) {
-            let s: String = pair.iter().collect();
-            let v =
-                u8::from_str_radix(&s, 16).map_err(|e| format!("Invalid hex byte '{s}': {e}"))?;
-            bytes.push(v);
-        }
-        Ok(bytes)
-    }
-
     fn mol_with_cip_to_scene(mut mol: Molecule) -> RenderScene {
         let _ = kekulize(&mut mol);
         let mut scene = RenderScene::from(&mol);
@@ -1550,19 +1524,6 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
         solvent: Option<&str>,
     ) -> Option<Result<String, String>> {
         match format {
-            IoFormat::Cdxml => {
-                let doc = ChemDocument::from(scene);
-                Some(Ok(write_cdxml(&doc)))
-            }
-            IoFormat::CdxHex => {
-                let doc = ChemDocument::from(scene);
-                let bytes = write_cdx(&doc);
-                Some(Ok(Self::encode_hex_pretty(&bytes)))
-            }
-            IoFormat::OctJson => {
-                let doc = ChemDocument::from(scene);
-                Some(write_oct(&doc).map_err(|e| format!("OCT JSON export error: {e}")))
-            }
             IoFormat::MolV2000 => {
                 let mut mol = Molecule::from(scene);
                 let _ = expand_abbreviations(&mut mol);
@@ -1633,38 +1594,6 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
             return Some(Err("Input buffer is empty".to_string()));
         }
         match format {
-            IoFormat::Cdxml => Some(
-                read_cdxml(trimmed)
-                    .map(|doc| {
-                        let mut sc = RenderScene::from(&doc);
-                        let [cx, cy] = sc.atom_centroid();
-                        sc.translate(-cx, -cy);
-                        sc
-                    })
-                    .map_err(|e| format!("CDXML import error: {e}")),
-            ),
-            IoFormat::CdxHex => Some(
-                Self::decode_hex_bytes(trimmed)
-                    .and_then(|bytes| {
-                        read_cdx(&bytes).map_err(|e| format!("CDX binary error: {e}"))
-                    })
-                    .map(|doc| {
-                        let mut sc = RenderScene::from(&doc);
-                        let [cx, cy] = sc.atom_centroid();
-                        sc.translate(-cx, -cy);
-                        sc
-                    }),
-            ),
-            IoFormat::OctJson => Some(
-                read_oct(trimmed)
-                    .map(|doc| {
-                        let mut sc = RenderScene::from(&doc);
-                        let [cx, cy] = sc.atom_centroid();
-                        sc.translate(-cx, -cy);
-                        sc
-                    })
-                    .map_err(|e| format!("OCT JSON import error: {e}")),
-            ),
             IoFormat::MolV2000 => Some(
                 read_mol(trimmed)
                     .map(Self::mol_with_cip_to_scene)
@@ -1797,6 +1726,9 @@ enum AppUndoPayload {
     },
 }
 
+#[cfg(target_arch = "wasm32")]
+type PendingRemoteProjectSlot = Arc<std::sync::Mutex<Option<Result<(String, Vec<u8>), String>>>>;
+
 struct NmrWorkbenchApp {
     workspace_mode: WorkspaceMode,
     workbench_mode: WorkbenchMode,
@@ -1811,6 +1743,8 @@ struct NmrWorkbenchApp {
     drag_peak_pre_snapshot: Option<Peaks2dDragSnapshot>,
     drag_peak3d_pre_snapshot: Option<(usize, Vec<CubePeak3D>)>,
     undo_journal: UndoJournal<AppUndoPayload>,
+    octet_undo_seqs: Vec<u64>,
+    octet_redo_seqs: Vec<u64>,
     water_undo_stack_2d: KeyedSnapshotStack<Spectrum2D>,
     water_undo_stack_3d: KeyedSnapshotStack<Arc<Spectrum3D>>,
     octet_app: OctetDrawPanel,
@@ -1944,6 +1878,34 @@ struct NmrWorkbenchApp {
     background_joint_idp: Option<mpsc::Receiver<(Result<JointIdpAssignResult, String>, f64)>>,
     about_references_modal: AboutReferencesModal,
     p22_tools_panel: P22ToolsPanel,
+    // Phase 31 (v0.20.2): Portable .ferric Projects, Starting Points, Share Links & Crash Recovery
+    active_project_path: Option<PathBuf>,
+    active_project_id: String,
+    active_project_title: String,
+    active_project_description: String,
+    active_project_authors: Vec<String>,
+    active_project_tags: Vec<String>,
+    active_project_storage_mode: StorageMode,
+    active_project_created_utc: String,
+    active_project_dirty: bool,
+    retained_project_spectra: Vec<nmr_core::project::SpectrumAsset>,
+    retained_small_mol_meta: Option<serde_json::Value>,
+    save_target_override: Option<PathBuf>,
+    persist_project_stores: bool,
+    recent_projects: RecentProjectsStore,
+    crash_recovery: CrashRecoveryStore,
+    project_hub_modal: ProjectHubModalState,
+    save_project_modal: SaveProjectModalState,
+    share_link_modal: ShareLinkModalState,
+    remote_import_modal: RemoteImportConfirmModal,
+    crash_recovery_modal: CrashRecoveryModal,
+    last_project_dirty_fingerprint: u64,
+    autosave_last_attempt_ms: Option<u64>,
+    last_synced_window_title: String,
+    #[cfg(target_arch = "wasm32")]
+    pending_remote_project: PendingRemoteProjectSlot,
+    #[cfg(target_arch = "wasm32")]
+    remote_fetch_in_flight: bool,
     octet_exp_sync_key: (usize, usize, u64),
     relax_peaks_sync_key: (usize, usize, u64),
     mcp_last_viewport_key: (u64, i32, i32, i32),
@@ -3616,6 +3578,8 @@ impl Default for NmrWorkbenchApp {
             drag_peak_pre_snapshot: None,
             drag_peak3d_pre_snapshot: None,
             undo_journal: UndoJournal::default(),
+            octet_undo_seqs: Vec::new(),
+            octet_redo_seqs: Vec::new(),
             water_undo_stack_2d: KeyedSnapshotStack::default(),
             water_undo_stack_3d: KeyedSnapshotStack::default(),
             octet_app,
@@ -3737,6 +3701,35 @@ impl Default for NmrWorkbenchApp {
             background_joint_idp: None,
             about_references_modal: AboutReferencesModal::new(),
             p22_tools_panel: P22ToolsPanel::new(),
+            active_project_path: None,
+            active_project_id: "untitled-project".to_string(),
+            active_project_title: "Untitled Project".to_string(),
+            active_project_description: String::new(),
+            active_project_authors: Vec::new(),
+            active_project_tags: Vec::new(),
+            active_project_storage_mode: StorageMode::AutoHybrid {
+                max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+            },
+            active_project_created_utc: String::new(),
+            active_project_dirty: false,
+            retained_project_spectra: Vec::new(),
+            retained_small_mol_meta: None,
+            save_target_override: None,
+            persist_project_stores: false,
+            recent_projects: RecentProjectsStore::new(),
+            crash_recovery: CrashRecoveryStore::new_in_memory(None),
+            project_hub_modal: ProjectHubModalState::new(),
+            save_project_modal: SaveProjectModalState::new(),
+            share_link_modal: ShareLinkModalState::new(),
+            remote_import_modal: RemoteImportConfirmModal::new(),
+            crash_recovery_modal: CrashRecoveryModal::new(),
+            last_project_dirty_fingerprint: 0,
+            autosave_last_attempt_ms: None,
+            last_synced_window_title: String::new(),
+            #[cfg(target_arch = "wasm32")]
+            pending_remote_project: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_arch = "wasm32")]
+            remote_fetch_in_flight: false,
             octet_exp_sync_key: (0, usize::MAX, 0),
             relax_peaks_sync_key: (0, 0, u64::MAX),
             mcp_last_viewport_key: (0, 0, 0, -1),
@@ -4034,8 +4027,11 @@ impl NmrWorkbenchApp {
             ..Self::default()
         };
 
-        if opts.load_demo {
+        let loaded_startup_project = app.run_project_startup_hooks();
+        if opts.load_demo && !loaded_startup_project {
             app.load_builtin_demo_suite();
+            app.last_project_dirty_fingerprint = app.project_dirty_fingerprint();
+            app.active_project_dirty = false;
         }
         app
     }
@@ -4411,7 +4407,50 @@ impl NmrWorkbenchApp {
         let _ = self.undo_journal.record(UndoOrigin::User, label, snap);
     }
 
+    fn sync_octet_undo_seqs(&mut self) {
+        let u_len = self.octet_app.undo_len();
+        let r_len = self.octet_app.redo_len();
+        if u_len < self.octet_undo_seqs.len() {
+            let moved = self.octet_undo_seqs.len() - u_len;
+            if r_len > self.octet_redo_seqs.len() {
+                let take = moved.min(r_len - self.octet_redo_seqs.len());
+                for _ in 0..take {
+                    if let Some(seq) = self.octet_undo_seqs.pop() {
+                        self.octet_redo_seqs.push(seq);
+                    }
+                }
+            }
+            self.octet_undo_seqs.truncate(u_len);
+        } else if u_len > self.octet_undo_seqs.len() {
+            let grew = u_len - self.octet_undo_seqs.len();
+            if r_len < self.octet_redo_seqs.len() {
+                let take = grew.min(self.octet_redo_seqs.len() - r_len);
+                for _ in 0..take {
+                    if let Some(seq) = self.octet_redo_seqs.pop() {
+                        self.octet_undo_seqs.push(seq);
+                    }
+                }
+            }
+            if u_len > self.octet_undo_seqs.len() {
+                self.octet_redo_seqs.clear();
+                while self.octet_undo_seqs.len() < u_len {
+                    let seq = self.undo_journal.stamp();
+                    self.octet_undo_seqs.push(seq);
+                }
+            }
+        }
+        if r_len < self.octet_redo_seqs.len() {
+            self.octet_redo_seqs.truncate(r_len);
+        } else {
+            while self.octet_redo_seqs.len() < r_len {
+                let seq = self.undo_journal.stamp();
+                self.octet_redo_seqs.push(seq);
+            }
+        }
+    }
+
     fn drain_1d_undo_into_journal(&mut self) {
+        self.sync_octet_undo_seqs();
         for snap in self.stack1d_panel.drain_pending_undo() {
             let lbl = snap.label.clone();
             let _ = self.undo_journal.record(
@@ -4479,13 +4518,21 @@ impl NmrWorkbenchApp {
 
     fn undo_unified(&mut self) {
         self.drain_1d_undo_into_journal();
-        if (self.workbench_mode == WorkbenchMode::SmallMolecule
-            || self.workspace_mode == WorkspaceMode::OctetChem)
+        let small_mol_active = self.workbench_mode == WorkbenchMode::SmallMolecule
+            || self.workspace_mode == WorkspaceMode::OctetChem;
+        let octet_top_seq = self.octet_undo_seqs.last().copied();
+        let journal_top_seq = self.undo_journal.peek_undo().map(|e| e.seq);
+        if small_mol_active
             && self.octet_app.undo_len() > 0
+            && octet_top_seq.unwrap_or(0) >= journal_top_seq.unwrap_or(0)
         {
             let before = self.octet_app.undo_len();
             self.octet_app.undo();
             if self.octet_app.undo_len() < before {
+                if let Some(seq) = self.octet_undo_seqs.pop() {
+                    self.octet_redo_seqs.push(seq);
+                }
+                self.sync_octet_undo_seqs();
                 self.stack1d_panel.last_synced_octet_revision = 0;
                 self.stack1d_panel
                     .sync_from_octet_workbench(&self.octet_app, &[]);
@@ -4636,13 +4683,22 @@ impl NmrWorkbenchApp {
     }
 
     fn redo_unified(&mut self) {
-        if (self.workbench_mode == WorkbenchMode::SmallMolecule
-            || self.workspace_mode == WorkspaceMode::OctetChem)
+        self.sync_octet_undo_seqs();
+        let small_mol_active = self.workbench_mode == WorkbenchMode::SmallMolecule
+            || self.workspace_mode == WorkspaceMode::OctetChem;
+        let octet_redo_top = self.octet_redo_seqs.last().copied();
+        let journal_redo_top = self.undo_journal.peek_redo().map(|e| e.seq);
+        if small_mol_active
             && self.octet_app.redo_len() > 0
+            && octet_redo_top.is_some_and(|os| journal_redo_top.is_none_or(|js| os < js))
         {
             let before = self.octet_app.redo_len();
             self.octet_app.redo();
             if self.octet_app.redo_len() < before {
+                if let Some(seq) = self.octet_redo_seqs.pop() {
+                    self.octet_undo_seqs.push(seq);
+                }
+                self.sync_octet_undo_seqs();
                 self.stack1d_panel.last_synced_octet_revision = 0;
                 self.stack1d_panel
                     .sync_from_octet_workbench(&self.octet_app, &[]);
@@ -4993,6 +5049,7 @@ impl NmrWorkbenchApp {
         if !keep_sequence {
             self.sequence.clear();
             self.seq_ids.clear();
+            self.strip_tiler.co_empty_note = None;
             self.octet_app.set_loaded_protein_sequence(Vec::new());
             let saved_ph = self.sidechain_ribbon_state.sample_ph;
             self.sidechain_ribbon_state = SequenceRibbonState::new();
@@ -5538,8 +5595,12 @@ impl NmrWorkbenchApp {
             .set_single_2d_page("15N-HSQC", hsqc.clone(), true);
         self.hsqc_spec = Some(hsqc);
         self.clear_named_3d_slots();
-        self.hncacb_3d = Some(Arc::new(render_triple_3d("HNCACB", &self.peaks, &rcfg)));
-        self.hnco_3d = Some(Arc::new(render_triple_3d("HNCO", &self.peaks, &rcfg)));
+        if self.peaks.iter().any(|p| p.exp == "HNCACB") {
+            self.hncacb_3d = Some(Arc::new(render_triple_3d("HNCACB", &self.peaks, &rcfg)));
+        }
+        if self.peaks.iter().any(|p| p.exp == "HNCO") {
+            self.hnco_3d = Some(Arc::new(render_triple_3d("HNCO", &self.peaks, &rcfg)));
+        }
         self.extra_3d_count = 0;
         self.overlay_layers.clear();
         self.primary_2d_label = "15N-HSQC".to_string();
@@ -7665,6 +7726,7 @@ impl NmrWorkbenchApp {
                 }
                 stack.show_predicted_overlay = true;
                 stack.sync_from_octet_workbench(&self.octet_app, &[]);
+                stack.pending_undo.clear();
                 self.stack1d_panel = stack;
 
                 self.dosy_panel = suite.dosy_panel;
@@ -7678,6 +7740,10 @@ impl NmrWorkbenchApp {
                     .dynamics_panel
                     .ensure_demo_exchange_and_csp(&self.sequence, &self.seq_ids);
                 self.has_structure_or_dynamics = true;
+                self.active_project_id = "untitled-project".to_string();
+                self.active_project_title = "Untitled Project".to_string();
+                self.retained_project_spectra.clear();
+                self.retained_small_mol_meta = None;
 
                 self.sync_session_from_app_fresh("Ubiquitin");
                 self.rebuild_systems_and_matrices();
@@ -9003,7 +9069,7 @@ impl NmrWorkbenchApp {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             self.status_msg =
-                "Paste NMR-STAR (.str), NEF (.nef), Peak TSV (.tsv), CDXML, MOL, or SMILES first"
+                "Paste NMR-STAR (.str), NEF (.nef), Peak TSV (.tsv), MOL, SDF, or SMILES first"
                     .to_string();
             return;
         }
@@ -9024,22 +9090,15 @@ impl NmrWorkbenchApp {
             return;
         }
 
-        // Check chemical structure formats first (`CDXML`, `OCT`, `MOL`/`SDF`, `InChI`, `.smi`)
-        if trimmed.contains("<CDXML")
-            || lower_label.ends_with(".cdxml")
-            || lower_label.ends_with(".oct")
-            || lower_label.ends_with(".mol")
+        // Check chemical structure formats first (`MOL`/`SDF`, `InChI`, `.smi`)
+        if lower_label.ends_with(".mol")
             || lower_label.ends_with(".sdf")
             || lower_label.ends_with(".smi")
             || trimmed.contains("V2000")
             || trimmed.contains("V3000")
             || trimmed.starts_with("InChI=")
         {
-            let fmt = if trimmed.contains("<CDXML") || lower_label.ends_with(".cdxml") {
-                IoFormat::Cdxml
-            } else if lower_label.ends_with(".oct") || trimmed.starts_with('{') {
-                IoFormat::OctJson
-            } else if lower_label.ends_with(".sdf") || trimmed.contains("$$$$") {
+            let fmt = if lower_label.ends_with(".sdf") || trimmed.contains("$$$$") {
                 IoFormat::Sdf
             } else if trimmed.starts_with("InChI=") {
                 IoFormat::InChI
@@ -9058,7 +9117,8 @@ impl NmrWorkbenchApp {
                         self.workspace_mode = WorkspaceMode::OctetChem;
                         self.octet_app.status_msg =
                             format!("Loaded {} from {source_label}", fmt.label());
-                        self.status_msg = format!("Loaded {} into Octet Studio", fmt.label());
+                        self.status_msg =
+                            format!("Loaded {} into Small Molecule Studio", fmt.label());
                     }
                     Err(e) => self.status_msg = format!("Chemical file parse error: {e}"),
                 }
@@ -9112,40 +9172,35 @@ impl NmrWorkbenchApp {
             return;
         }
 
-        // Check 1D JCAMP-DX (`.jdx` / `.dx` / `##TITLE=`) or 1D `ppm\treal` trace TSV for Stack1dPanel
+        // Check 1D JCAMP-DX (`.jdx` / `.dx` / `.jcamp` / `##TITLE=`) or 1D `ppm\treal` trace TSV for Stack1dPanel
         if lower_label.ends_with(".jdx")
             || lower_label.ends_with(".dx")
+            || lower_label.ends_with(".jcamp")
             || trimmed.starts_with("##TITLE=")
         {
-            match read_jcamp(trimmed) {
-                Ok(blocks) if !blocks.is_empty() => {
-                    let mut added = 0usize;
-                    for (b_idx, blk) in blocks.into_iter().enumerate() {
-                        if blk.y.len() >= 2 {
-                            let idx = self.stack1d_panel.traces.len();
-                            let lbl = if blk.title.trim().is_empty() {
-                                format!("{source_label}#{}", b_idx + 1)
-                            } else {
-                                blk.title.clone()
-                            };
-                            let xs = blk.x_axis();
-                            self.stack1d_panel.add_trace(Trace1d::new(
-                                format!("jcamp_{idx}"),
-                                lbl,
-                                idx as f64,
-                                xs,
-                                blk.y,
-                            ));
-                            added += 1;
+            match nmr_core::nmr1d::load_jcamp_spectra_1d(trimmed, source_label, None) {
+                Ok(raw_spectra) if !raw_spectra.is_empty() => {
+                    let mut spectra = Vec::with_capacity(raw_spectra.len());
+                    for spec in raw_spectra {
+                        match nmr_core::nmr1d::prepare_loaded_1d_for_studio(
+                            nmr_core::nmr1d::Loaded1DData::FrequencyDomain(spec),
+                        ) {
+                            Ok(prepared) => spectra.push(prepared),
+                            Err(e) => {
+                                self.status_msg =
+                                    format!("JCAMP-DX 1D prepare error ({source_label}): {e}");
+                                return;
+                            }
                         }
                     }
-                    if added > 0 {
-                        self.activate_1d_studio_mode();
-                        self.status_msg = format!(
-                            "Loaded {added} 1D JCAMP-DX trace(s) from {source_label} into 1D Studio"
-                        );
-                        return;
-                    }
+                    let added = spectra.len();
+                    self.prepare_workbook_for_user_append();
+                    self.stack1d_panel.load_user_spectra(spectra);
+                    self.activate_1d_studio_mode();
+                    self.status_msg = format!(
+                        "Loaded {added} 1D JCAMP-DX trace(s) from {source_label} into 1D Studio"
+                    );
+                    return;
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -9831,6 +9886,8 @@ impl NmrWorkbenchApp {
             .unwrap_or("")
             .to_ascii_lowercase();
         if p.is_dir()
+            || nmr_gui::project_io::is_project_filename(&lower_full)
+            || nmr_gui::project_io::is_template_filename(&lower_full)
             || lower_full.ends_with(".zip")
             || lower_full.ends_with(".tar")
             || lower_full.ends_with(".tar.gz")
@@ -10034,49 +10091,29 @@ impl NmrWorkbenchApp {
                 }
                 Err(e) => self.status_msg = format!("NMRPipe 3D load error: {e}"),
             },
-            "cdx" => match std::fs::read(p) {
-                Ok(bytes) => match read_cdx(&bytes) {
-                    Ok(doc) => {
-                        let mut sc = RenderScene::from(&doc);
-                        let [cx, cy] = sc.atom_centroid();
-                        sc.translate(-cx, -cy);
-                        self.octet_app.set_scene(sc);
-                        self.workspace_mode = WorkspaceMode::OctetChem;
-                        self.octet_app.status_msg =
-                            format!("Loaded binary ChemDraw CDX {}", p.display());
-                        self.status_msg = format!("Loaded binary CDX {}", p.display());
-                    }
-                    Err(e) => self.status_msg = format!("CDX parse error: {e}"),
-                },
-                Err(e) => self.status_msg = format!("CDX read error: {e}"),
-            },
-            "cdxml" | "oct" | "mol" | "sdf" | "smi" | "jdx" | "dx" => {
-                match std::fs::read_to_string(p) {
-                    Ok(txt) => {
-                        let fmt = match ext.as_str() {
-                            "cdxml" => IoFormat::Cdxml,
-                            "oct" => IoFormat::OctJson,
-                            "mol" => IoFormat::MolV2000,
-                            "sdf" => IoFormat::Sdf,
-                            "jdx" | "dx" => IoFormat::JcampDx,
-                            _ => IoFormat::Smiles,
-                        };
-                        if let Some(res) = CoreOctetBackendAdapter.import_custom(fmt, &txt) {
-                            match res {
-                                Ok(sc) => {
-                                    self.octet_app.set_scene(sc);
-                                    self.workspace_mode = WorkspaceMode::OctetChem;
-                                    self.octet_app.status_msg =
-                                        format!("Loaded {} from {}", fmt.label(), p.display());
-                                    self.status_msg = format!("Loaded {}", p.display());
-                                }
-                                Err(e) => self.status_msg = format!("Import error: {e}"),
+            "mol" | "sdf" | "smi" | "jdx" | "dx" => match std::fs::read_to_string(p) {
+                Ok(txt) => {
+                    let fmt = match ext.as_str() {
+                        "mol" => IoFormat::MolV2000,
+                        "sdf" => IoFormat::Sdf,
+                        "jdx" | "dx" => IoFormat::JcampDx,
+                        _ => IoFormat::Smiles,
+                    };
+                    if let Some(res) = CoreOctetBackendAdapter.import_custom(fmt, &txt) {
+                        match res {
+                            Ok(sc) => {
+                                self.octet_app.set_scene(sc);
+                                self.workspace_mode = WorkspaceMode::OctetChem;
+                                self.octet_app.status_msg =
+                                    format!("Loaded {} from {}", fmt.label(), p.display());
+                                self.status_msg = format!("Loaded {}", p.display());
                             }
+                            Err(e) => self.status_msg = format!("Import error: {e}"),
                         }
                     }
-                    Err(e) => self.status_msg = format!("File read error: {e}"),
                 }
-            }
+                Err(e) => self.status_msg = format!("File read error: {e}"),
+            },
             _ => {
                 if let Ok(bytes) = std::fs::read(p) {
                     if bytes.len() >= 180 && &bytes[0..8] == b"UCSF NMR" {
@@ -12168,6 +12205,18 @@ impl NmrWorkbenchApp {
         self.bare_bruker_hint = None;
         self.picker_wakeup_until_ms = 0;
         match outcome {
+            IngestDropOutcome::FerricProject {
+                path,
+                filename,
+                bytes,
+            } => match load_project_bytes(&bytes) {
+                Ok(project) => {
+                    let _ = self.apply_loaded_ferric_project(&project, path, true);
+                }
+                Err(e) => {
+                    self.status_msg = format!("Failed to open project '{filename}': {e}");
+                }
+            },
             IngestDropOutcome::NefSession {
                 source_name,
                 nef_bytes,
@@ -17775,7 +17824,7 @@ impl NmrWorkbenchApp {
         }
     }
 
-    fn save_session_nef_action(&mut self, ctx: &egui::Context) {
+    fn sync_session_state_from_workbench(&mut self) {
         self.session.state.sequence = self.sequence.clone();
         self.session.state.seq_ids = self.seq_ids.clone();
         self.session.state.peaks = self.peaks.clone();
@@ -17792,6 +17841,10 @@ impl NmrWorkbenchApp {
         hsqc_params.show_negative = self.show_negative;
         hsqc_params.ppm_nudge = self.primary_ppm_nudge;
         self.session.state.contour_layers = vec![hsqc_params];
+    }
+
+    fn save_session_nef_action(&mut self, ctx: &egui::Context) {
+        self.sync_session_state_from_workbench();
 
         let nef_text = self.format_session_nef_with_joint_qc();
         self.export_text_buf = nef_text.clone();
@@ -18845,6 +18898,90 @@ impl NmrWorkbenchApp {
     fn dispatch_workbench_action(&mut self, ctx: &egui::Context, action: WorkbenchAction) {
         match action {
             // --- 1. File & Ingest ---
+            WorkbenchAction::OpenProjectHub => {
+                self.project_hub_modal
+                    .open_tab(ProjectHubTab::StartingPoints);
+                self.status_msg = "Project Hub opened".to_string();
+            }
+            WorkbenchAction::OpenProjectFile => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.arm_browser_picker_wakeup();
+                    trigger_browser_files_picker();
+                    self.status_msg =
+                        "Select a .ferric project or .ferric-template file to open".to_string();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.show_native_global_open_bar = true;
+                    self.status_msg =
+                        "Enter or drag-drop a .ferric project or .ferric-template file path"
+                            .to_string();
+                }
+            }
+            WorkbenchAction::SaveProject => {
+                let can_save_direct =
+                    cfg!(not(target_arch = "wasm32")) && self.active_project_path.is_some();
+                if can_save_direct {
+                    let req = SaveProjectRequest {
+                        title: self.active_project_title.clone(),
+                        description: self.active_project_description.clone(),
+                        authors: self.active_project_authors.clone(),
+                        tags: self.active_project_tags.clone(),
+                        kind: ProjectKind::Project,
+                        storage_mode: self.active_project_storage_mode,
+                        lossy_bit_grooming: false,
+                        keep_mantissa_bits:
+                            nmr_core::archive_io::DEFAULT_BIT_GROOM_KEEP_MANTISSA_BITS,
+                        sanitize_for_blind_review: false,
+                        suggested_filename: nmr_gui::project_io::sanitize_download_filename(
+                            &self.active_project_title,
+                            false,
+                        ),
+                    };
+                    self.handle_project_hub_command(ctx, ProjectHubUiCommand::SaveNow(req));
+                } else {
+                    self.save_project_modal.has_unbacked_spectra_for_link =
+                        self.has_unbacked_spectra_for_link();
+                    self.save_project_modal.open_with_defaults(
+                        self.active_project_title.clone(),
+                        self.active_project_description.clone(),
+                        &self.active_project_authors,
+                        &self.active_project_tags,
+                        ProjectKind::Project,
+                        self.active_project_storage_mode,
+                    );
+                }
+            }
+            WorkbenchAction::SaveProjectAs => {
+                self.save_target_override = None;
+                self.save_project_modal.has_unbacked_spectra_for_link =
+                    self.has_unbacked_spectra_for_link();
+                self.save_project_modal.open_with_defaults(
+                    self.active_project_title.clone(),
+                    self.active_project_description.clone(),
+                    &self.active_project_authors,
+                    &self.active_project_tags,
+                    ProjectKind::Project,
+                    self.active_project_storage_mode,
+                );
+            }
+            WorkbenchAction::SaveAsTemplate => {
+                self.save_target_override = None;
+                self.save_project_modal.has_unbacked_spectra_for_link =
+                    self.has_unbacked_spectra_for_link();
+                self.save_project_modal.open_with_defaults(
+                    self.active_project_title.clone(),
+                    self.active_project_description.clone(),
+                    &self.active_project_authors,
+                    &self.active_project_tags,
+                    ProjectKind::Template,
+                    self.active_project_storage_mode,
+                );
+            }
+            WorkbenchAction::ShareProjectLink => {
+                self.open_share_link_modal();
+            }
             WorkbenchAction::OpenIngestMatrix | WorkbenchAction::LoadSequenceFasta => {
                 self.ingest_panel.open = true;
             }
@@ -20660,7 +20797,7 @@ impl NmrWorkbenchApp {
                         ui.monospace(format!("GPU Adapter: {gpu_lbl}"));
                     }
                     ui.label(
-                        "Clean-room open-source WebGPU protein NMR resonance assignment, raw FID/NUS DSP, and Octet 2D chemical studio (MIT License).",
+                        "Open-source WebGPU protein NMR resonance assignment and raw FID/NUS DSP (clean-room, MIT), with an integrated 2D Chemical Structure Studio adapted from Octet-Draw (Copyright (c) 2026 Sam Ellis, Apache-2.0; see THIRD_PARTY.md and LICENSES/Apache-2.0.txt).",
                     );
                 });
             self.show_about_modal = open;
@@ -21310,6 +21447,1228 @@ impl NmrWorkbenchApp {
     }
 }
 
+fn current_utc_iso8601() -> String {
+    nmr_gui::project_io::current_utc_iso8601()
+}
+
+fn extract_share_byte_len_from_error(err: &str) -> Option<usize> {
+    if let Some(rest) = err.split("share fragment length ").nth(1) {
+        if let Some(tok) = rest.split_whitespace().next() {
+            if let Ok(n) = tok.parse::<usize>() {
+                return Some(n);
+            }
+        }
+    }
+    if let Some(rest) = err.split("project hash fragment (").nth(1) {
+        if let Some(tok) = rest.split_whitespace().next() {
+            if let Ok(n) = tok.parse::<usize>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn default_project_slug(title: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in title.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "untitled-project".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+impl NmrWorkbenchApp {
+    fn project_dirty_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            for b in v.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(self.sequence.len() as u64);
+        mix(self.peaks.len() as u64);
+        mix(self.session.state.locked_residues.len() as u64);
+        mix(self.stack1d_panel.traces.len() as u64);
+        mix(self.stack1d_panel.picked_peaks.len() as u64);
+        mix(self.stack1d_panel.roi_regions.len() as u64);
+        mix(self.stack1d_panel.fitted_signals.len() as u64);
+        mix(self.octet_app.scene.atoms.len() as u64);
+        mix(self.octet_app.scene.bonds.len() as u64);
+        mix(self.octet_app.prediction_revision);
+        mix(u64::from(self.contour_base.to_bits()));
+        mix(u64::from(self.view_h_left.to_bits()));
+        mix(u64::from(self.view_h_right.to_bits()));
+        mix(u64::from(self.view_n_top.to_bits()));
+        mix(u64::from(self.view_n_bottom.to_bits()));
+        h
+    }
+
+    fn persist_recent_projects(&self) {
+        if !self.persist_project_stores {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = self.recent_projects.save_default();
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = self.recent_projects.save_to_local_storage();
+        }
+    }
+
+    fn check_crash_recovery_on_startup(&mut self) -> bool {
+        if self.crash_recovery.has_unclean_exit() {
+            let snaps = self.crash_recovery.list_recovery_snapshots();
+            if !snaps.is_empty() {
+                self.crash_recovery_modal.open_with_snapshots(snaps);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_unbacked_spectra_for_link(&self) -> bool {
+        !self.stack1d_panel.traces.is_empty()
+            || self.hsqc_spec.is_some()
+            || !self.workbook.pages_2d.is_empty()
+            || !self.dosy_panel.peaks.is_empty()
+    }
+
+    fn desired_window_title(&self) -> String {
+        let title = self.active_project_title.trim();
+        if title.is_empty() || title == "Untitled Project" {
+            format!(
+                "FERRIC v{} — WebGPU Protein NMR & 2D Chemical Studio",
+                nmr_core::VERSION
+            )
+        } else {
+            format!("{title} — FERRIC v{}", nmr_core::VERSION)
+        }
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn desired_header_strip_label(&self) -> String {
+        let title = self.active_project_title.trim();
+        if title.is_empty() || title == "Untitled Project" {
+            "Synthetic Ubiquitin Demo Suite · In-Memory Synthetic 2D/3D, 1D, DOSY & Metabolomics"
+                .to_string()
+        } else {
+            title.to_string()
+        }
+    }
+
+    fn sync_window_title_if_changed(&mut self, ctx: &egui::Context) {
+        let desired = self.desired_window_title();
+        if desired == self.last_synced_window_title {
+            return;
+        }
+        self.last_synced_window_title = desired.clone();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired.clone()));
+        #[cfg(target_arch = "wasm32")]
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            doc.set_title(&desired);
+            if let Ok(Some(el)) = doc.query_selector(".preset-note") {
+                el.set_text_content(Some(&self.desired_header_strip_label()));
+            }
+        }
+    }
+
+    fn clear_stale_protein_and_2d_state(&mut self) {
+        self.clear_joint_route_state();
+        self.sequence.clear();
+        self.seq_ids.clear();
+        self.reference = None;
+        self.c13_picked_dataset = None;
+        self.peaks.clear();
+        self.systems.clear();
+        self.selected_ss = None;
+        self.u_mat = None;
+        self.p_mat = None;
+        self.propensity_report = None;
+        self.truth = None;
+        self.assign_res = None;
+        self.pred_ref = None;
+        self.pred_conf.clear();
+        self.pred_ambiguity_codes.clear();
+        self.metrics = None;
+        self.qc_report = None;
+        self.hsqc_spec = None;
+        self.hsqc_arc = Arc::new(Vec::new());
+        self.hsqc_gen = self.hsqc_gen.wrapping_add(1);
+        self.water_undo_2d = None;
+        self.clear_named_3d_slots();
+        self.extra_3d_count = 0;
+        self.overlay_layers.clear();
+        self.active_overlay_idx = 0;
+        self.primary_2d_label.clear();
+        self.primary_2d_visible = false;
+        self.cubes_3d.clear();
+        self.active_cube_idx = None;
+        self.peaks_3d.clear();
+        self.water_undo_3d = None;
+        self.workbook.clear_2d_pages();
+        self.mol3d_panel = Mol3dViewerPanel::new();
+        self.loaded_pdb_text = None;
+        self.has_structure_or_dynamics = false;
+        self.relax_panel = RelaxPanelState::new();
+        self.dynamics_panel = DynamicsStudioPanel::new();
+        self.dosy_panel = DosyPanelState::new_empty();
+        self.relax_peaks_sync_key = (usize::MAX, usize::MAX, 0);
+        let saved_ph = self.sidechain_ribbon_state.sample_ph;
+        self.sidechain_ribbon_state = SequenceRibbonState::new();
+        self.sidechain_ribbon_state.set_sample_ph(saved_ph);
+        self.strip_tiler.co_empty_note = None;
+        self.octet_app.set_loaded_protein_sequence(Vec::new());
+    }
+
+    fn run_project_startup_hooks(&mut self) -> bool {
+        self.persist_project_stores = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Ok(store) = RecentProjectsStore::load_default() {
+                self.recent_projects = store;
+            }
+            if let Some(dir) = CrashRecoveryStore::default_recovery_dir() {
+                if let Ok(mut store) = CrashRecoveryStore::open_dir(dir) {
+                    store.set_debounce_secs(DEFAULT_AUTOSAVE_DEBOUNCE_SECS);
+                    self.crash_recovery = store;
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Ok(store) = RecentProjectsStore::load_from_local_storage() {
+                self.recent_projects = store;
+            }
+            let mut store = CrashRecoveryStore::open_browser();
+            store.set_debounce_secs(DEFAULT_AUTOSAVE_DEBOUNCE_SECS);
+            self.crash_recovery = store;
+        }
+
+        let mut loaded_project = false;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(arg_path) =
+            nmr_gui::project_io::extract_startup_project_arg(std::env::args().skip(1))
+        {
+            let p = PathBuf::from(&arg_path);
+            if p.is_file() {
+                match std::fs::read(&p)
+                    .map_err(|e| format!("failed to read startup project {}: {e}", p.display()))
+                    .and_then(|bytes| {
+                        load_project_bytes(&bytes)
+                            .map_err(|e| format!("invalid startup project: {e}"))
+                    }) {
+                    Ok(project) => {
+                        loaded_project = self
+                            .apply_loaded_ferric_project(&project, Some(p), true)
+                            .is_ok();
+                    }
+                    Err(e) => self.status_msg = e,
+                }
+            } else {
+                self.status_msg = format!("Startup project not found: {}", p.display());
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            match nmr_gui::project_io::read_browser_hash_fragment() {
+                Ok(Some(payload)) => {
+                    let full = format!("{URL_FRAGMENT_PREFIX}{payload}");
+                    match project_from_share_fragment(&full) {
+                        Ok(project) => {
+                            loaded_project = self
+                                .apply_loaded_ferric_project(&project, None, true)
+                                .is_ok();
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Invalid #p=v1: share link: {e}");
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.status_msg = format!("Invalid share fragment: {e}");
+                }
+            }
+
+            match nmr_gui::project_io::read_browser_from_query_param() {
+                Ok(Some(raw_url)) => {
+                    let target_url = validate_remote_url_pair(&raw_url)
+                        .map(|v| v.normalized_url)
+                        .unwrap_or(raw_url);
+                    self.remote_import_modal.open_for_url(target_url);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.status_msg = format!("Invalid ?from= query parameter: {e}");
+                }
+            }
+        }
+
+        // Do not stack CrashRecoveryModal on top of active #p=v1: or ?from= startup modals.
+        if !loaded_project && !self.remote_import_modal.open {
+            let _ = self.check_crash_recovery_on_startup();
+        }
+        let _ = self
+            .crash_recovery
+            .mark_session_active(&current_utc_iso8601());
+
+        self.last_project_dirty_fingerprint = self.project_dirty_fingerprint();
+        self.active_project_dirty = false;
+        loaded_project
+    }
+
+    fn apply_loaded_ferric_project(
+        &mut self,
+        project: &nmr_core::project::FerricProject,
+        source_path: Option<PathBuf>,
+        record_recent: bool,
+    ) -> Result<nmr_gui::project_bridge::ProjectLoadSummary, String> {
+        let summary = apply_project_to_workbench(
+            project,
+            &mut self.session.state,
+            &mut self.stack1d_panel,
+            &mut self.octet_app,
+        )?;
+
+        let has_relax_recipe = project.spectra.iter().any(|s| {
+            matches!(
+                &s.storage,
+                nmr_core::project::AssetStorage::RegenerateFromRecipe { recipe }
+                    if recipe.kind == "relaxation_series" || recipe.kind == "hetnoe_pair"
+            )
+        });
+        let dosy_recipe_params = project.spectra.iter().find_map(|s| match &s.storage {
+            nmr_core::project::AssetStorage::RegenerateFromRecipe { recipe }
+                if recipe.kind == "dosy_synthetic_mixture" =>
+            {
+                Some(&recipe.params)
+            }
+            _ => None,
+        });
+        let has_dosy_recipe = dosy_recipe_params.is_some() || is_dosy_project(project);
+        let retained_spectra = collect_non_snapshot_assets(project);
+        let retained_small_mol_meta = project
+            .small_molecule
+            .as_ref()
+            .filter(|v| !nmr_gui::project_bridge::SmallMolSnapshot::is_snapshot_value(v))
+            .cloned();
+        let effective_title = if project.project_id == "protein-gb1-idp-hn" {
+            "GB1 Backbone (56 aa)".to_string()
+        } else {
+            project.title.clone()
+        };
+
+        if project.project_id == "protein-ubiquitin-backbone" {
+            let ref_data = build_synthetic_ubiquitin();
+            self.clear_stale_protein_and_2d_state();
+            self.load_from_reference(ref_data);
+            let _ = self.mol3d_panel.load_structure_text(
+                DEMO_UBIQUITIN_1UBQ_PDB,
+                &self.sequence,
+                &self.seq_ids,
+            );
+            self.loaded_pdb_text = Some(DEMO_UBIQUITIN_1UBQ_PDB.to_string());
+            self.has_structure_or_dynamics = true;
+            self.primary_2d_label = "Ubiquitin 2D ¹H–¹⁵N HSQC".to_string();
+            self.stack1d_panel = Stack1dState::default();
+            self.octet_app.scene = RenderScene::new();
+            self.dosy_panel = DosyPanelState::new_empty();
+            self.workbench_mode = WorkbenchMode::Assign;
+            self.workspace_mode = WorkspaceMode::ProteinNmr;
+            self.show_stack1d_panel = false;
+            self.show_relax_panel = false;
+            self.show_dynamics_panel = false;
+            self.show_mol3d_viewport = false;
+            self.show_strips_dock = true;
+            self.sync_session_from_app_fresh("Ubiquitin");
+        } else if project.project_id == "protein-gb1-idp-hn" {
+            self.clear_stale_protein_and_2d_state();
+            let gb1_ref = read_star_str(GB1_BMR7280_STR, None)
+                .map_err(|e| format!("failed to parse embedded GB1 BMRB 7280 fixture: {e}"))?;
+            self.load_from_reference(gb1_ref);
+            self.primary_2d_label = "GB1 2D ¹H–¹⁵N HSQC".to_string();
+            self.stack1d_panel = Stack1dState::default();
+            self.octet_app.scene = RenderScene::new();
+            self.dosy_panel = DosyPanelState::new_empty();
+            self.workbench_mode = WorkbenchMode::Assign;
+            self.workspace_mode = WorkspaceMode::ProteinNmr;
+            self.show_stack1d_panel = false;
+            self.show_relax_panel = false;
+            self.show_dynamics_panel = false;
+            self.show_mol3d_viewport = false;
+            self.show_strips_dock = true;
+            self.sync_session_from_app_fresh("GB1");
+        } else if project.project_id == "dynamics-t1-t2-hetnoe" || has_relax_recipe {
+            let relax_seq = self.session.state.sequence.clone();
+            let relax_ids = self.session.state.seq_ids.clone();
+            self.clear_stale_protein_and_2d_state();
+            self.sequence = relax_seq;
+            self.seq_ids = relax_ids;
+            self.octet_app
+                .set_loaded_protein_sequence(self.sequence.clone());
+            self.stack1d_panel = Stack1dState::default();
+            self.octet_app.scene = RenderScene::new();
+            self.dosy_panel = DosyPanelState::new_empty();
+
+            let mut r1_delays_sec: Vec<f64> = Vec::new();
+            let mut r2_delays_sec: Vec<f64> = Vec::new();
+            let mut hetnoe_sat_time_s = 5.0_f64;
+            let mut field_mhz = 600.0_f64;
+            for spec in &project.spectra {
+                if let nmr_core::project::AssetStorage::RegenerateFromRecipe { recipe } =
+                    &spec.storage
+                {
+                    if let Some(f) = recipe
+                        .params
+                        .get("field_mhz")
+                        .and_then(serde_json::Value::as_f64)
+                    {
+                        if f.is_finite() && f > 50.0 {
+                            field_mhz = f;
+                        }
+                    }
+                    let exp_up = spec.experiment.to_ascii_uppercase();
+                    if recipe.kind == "relaxation_series" {
+                        let delays: Vec<f64> = recipe
+                            .params
+                            .get("delays_ms")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(serde_json::Value::as_f64)
+                                    .filter(|v| v.is_finite() && *v >= 0.0)
+                                    .map(|ms| ms * 1.0e-3)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if exp_up.contains("T1") || spec.id.contains("r1") {
+                            r1_delays_sec = delays;
+                        } else if exp_up.contains("T2") || spec.id.contains("r2") {
+                            r2_delays_sec = delays;
+                        }
+                    } else if recipe.kind == "hetnoe_pair" {
+                        if let Some(s) = recipe
+                            .params
+                            .get("sat_time_s")
+                            .and_then(serde_json::Value::as_f64)
+                        {
+                            if s.is_finite() && s > 0.0 {
+                                hetnoe_sat_time_s = s;
+                            }
+                        }
+                    }
+                }
+            }
+            let pdb_opt = (project.project_id == "dynamics-t1-t2-hetnoe"
+                && self.sequence.len() == 76)
+                .then_some(DEMO_UBIQUITIN_1UBQ_PDB);
+            let _ = self.relax_panel.load_from_recipe(
+                &self.sequence,
+                &self.seq_ids,
+                &r1_delays_sec,
+                &r2_delays_sec,
+                hetnoe_sat_time_s,
+                field_mhz,
+                pdb_opt,
+            );
+            self.has_structure_or_dynamics = true;
+            self.workbench_mode = WorkbenchMode::Dynamics;
+            self.dynamics_view = DynamicsView::Relaxation;
+            self.workspace_mode = WorkspaceMode::ProteinNmr;
+            self.show_relax_panel = true;
+            self.show_dynamics_panel = false;
+            self.show_stack1d_panel = false;
+            self.show_mol3d_viewport = false;
+            self.show_strips_dock = false;
+        } else if project.project_id == "dosy-mixture-2comp" || has_dosy_recipe {
+            self.clear_stale_protein_and_2d_state();
+            self.stack1d_panel = Stack1dState::default();
+            self.octet_app.scene = RenderScene::new();
+            self.dosy_panel = DosyPanelState::from_recipe_and_metadata(
+                &effective_title,
+                project.small_molecule.as_ref(),
+                dosy_recipe_params,
+            );
+            self.workbench_mode = WorkbenchMode::SmallMolecule;
+            self.small_molecule_view = SmallMoleculeView::Dosy;
+            self.workspace_mode = WorkspaceMode::Dosy;
+            self.show_stack1d_panel = false;
+            self.show_relax_panel = false;
+            self.show_dynamics_panel = false;
+            self.show_mol3d_viewport = false;
+            self.show_strips_dock = false;
+        } else if summary.restored_small_molecule {
+            self.clear_stale_protein_and_2d_state();
+            self.dosy_panel = DosyPanelState::new_empty();
+            self.workbench_mode = WorkbenchMode::SmallMolecule;
+            self.small_molecule_view = SmallMoleculeView::Workbench;
+            self.workspace_mode = WorkspaceMode::OctetChem;
+            self.show_stack1d_panel = false;
+            self.show_relax_panel = false;
+            self.show_dynamics_panel = false;
+            self.show_mol3d_viewport = false;
+            self.show_strips_dock = false;
+            self.octet_app.show_unified_workbench = true;
+            self.octet_app.show_right_drawer = false;
+            self.stack1d_panel.small_mol_3zone_mode = true;
+        } else {
+            self.sequence = self.session.state.sequence.clone();
+            self.seq_ids = self.session.state.seq_ids.clone();
+            self.peaks = self.session.state.peaks.clone();
+            if let Some([hl, hr, nt, nb]) = self.session.state.view_bounds_ppm {
+                self.view_h_left = hl as f32;
+                self.view_h_right = hr as f32;
+                self.view_n_top = nt as f32;
+                self.view_n_bottom = nb as f32;
+            }
+            if let Some(layer) = self.session.state.contour_layers.first() {
+                self.contour_base = layer.base_level;
+                self.contour_factor = layer.level_factor;
+                self.contour_levels = layer.num_levels;
+                self.show_negative = layer.show_negative;
+                self.primary_ppm_nudge = layer.ppm_nudge;
+            }
+            if !self.sequence.is_empty() || !self.peaks.is_empty() {
+                self.workbench_mode = WorkbenchMode::Assign;
+                self.workspace_mode = WorkspaceMode::ProteinNmr;
+                self.show_stack1d_panel = false;
+                if !self.peaks.is_empty() {
+                    self.rebuild_systems_and_matrices();
+                }
+            }
+        }
+
+        self.active_project_id = project.project_id.clone();
+        self.active_project_title = effective_title.clone();
+        self.active_project_description = project.description.clone();
+        self.active_project_authors = project.authors.clone();
+        self.active_project_tags = project.tags.clone();
+        self.active_project_storage_mode = project.storage_mode;
+        self.active_project_created_utc = project.created_utc.clone();
+        self.retained_project_spectra = retained_spectra;
+        self.retained_small_mol_meta = retained_small_mol_meta;
+        self.remote_import_modal.open = false;
+        self.remote_import_modal.last_error = None;
+        self.active_project_path = if summary.opened_as_untitled_copy {
+            None
+        } else {
+            source_path.clone()
+        };
+        self.project_hub_modal.missing_spectra_count = summary.missing_or_linked_spectra.len();
+        self.last_project_dirty_fingerprint = self.project_dirty_fingerprint();
+        self.active_project_dirty = false;
+
+        if record_recent {
+            let kind_str = match project.kind {
+                ProjectKind::Project => KIND_PROJECT,
+                ProjectKind::Template => KIND_TEMPLATE,
+                ProjectKind::StartingPoint => KIND_STARTING_POINT,
+            };
+            let path_or_id = source_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| project.project_id.clone());
+            self.recent_projects.add_or_touch(RecentProjectEntry {
+                path_or_id,
+                title: project.title.clone(),
+                kind: kind_str.to_string(),
+                updated_utc: if project.updated_utc.is_empty() {
+                    current_utc_iso8601()
+                } else {
+                    project.updated_utc.clone()
+                },
+                spectra_count: project.spectra.len(),
+                pinned: false,
+            });
+            self.persist_recent_projects();
+        }
+
+        let copy_note = if summary.opened_as_untitled_copy {
+            " (opened as untitled copy)"
+        } else {
+            ""
+        };
+        let missing_note = if summary.missing_or_linked_spectra.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " — {} linked/missing spectra",
+                summary.missing_or_linked_spectra.len()
+            )
+        };
+        let no_co_note = if project.project_id == "protein-gb1-idp-hn" && self.hnco_3d.is_none() {
+            self.strip_tiler.co_empty_note = Some("No HNCO (0 C' in BMRB 7280)".to_string());
+            " — BMRB 7280 has no backbone C' shifts (synthetic HNCO omitted)"
+        } else {
+            self.strip_tiler.co_empty_note = None;
+            ""
+        };
+        self.status_msg = format!(
+            "Opened project '{}'{copy_note}{missing_note}{no_co_note}",
+            summary.title
+        );
+        Ok(summary)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn resolve_project_save_path(&self, req: &SaveProjectRequest) -> PathBuf {
+        if let Some(ref ov) = self.save_target_override {
+            return ov.clone();
+        }
+        let is_template = matches!(req.kind, ProjectKind::Template);
+        if !is_template {
+            if let Some(ref active) = self.active_project_path {
+                if req.title == self.active_project_title
+                    && !nmr_gui::project_io::is_template_filename(&active.to_string_lossy())
+                {
+                    return active.clone();
+                }
+                if let Some(parent) = active.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    return parent.join(&req.suggested_filename);
+                }
+            }
+        }
+        let base_parent = Path::new(self.export_prefix.trim())
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        base_parent.join(&req.suggested_filename)
+    }
+
+    fn open_share_link_modal(&mut self) {
+        self.sync_session_state_from_workbench();
+        let base_url = self.share_link_modal.base_url.clone();
+        let sanitize = self.share_link_modal.sanitize;
+        match create_share_link_from_workbench(
+            &base_url,
+            &self.session.state,
+            &self.stack1d_panel,
+            &self.octet_app,
+            &self.active_project_title,
+            sanitize,
+        ) {
+            Ok(out) => {
+                self.share_link_modal.open_with_fragment(
+                    base_url,
+                    out.fragment,
+                    Some(out.byte_len),
+                    sanitize,
+                );
+                if let Some(warn) = out.warning {
+                    self.share_link_modal.status_message = Some(warn.clone());
+                    self.status_msg = warn;
+                } else {
+                    self.status_msg =
+                        format!("Generated #p=v1: share link ({} bytes)", out.byte_len);
+                }
+            }
+            Err(err) => {
+                let attempted_bytes = extract_share_byte_len_from_error(&err);
+                self.share_link_modal.open_with_error(
+                    base_url,
+                    err.clone(),
+                    attempted_bytes,
+                    sanitize,
+                );
+                self.status_msg = format!("Share link error: {err}");
+            }
+        }
+    }
+
+    fn handle_project_hub_commands(
+        &mut self,
+        ctx: &egui::Context,
+        commands: Vec<ProjectHubUiCommand>,
+    ) {
+        for cmd in commands {
+            self.handle_project_hub_command(ctx, cmd);
+        }
+    }
+
+    fn handle_project_hub_command(&mut self, ctx: &egui::Context, cmd: ProjectHubUiCommand) {
+        match cmd {
+            ProjectHubUiCommand::OpenStarter(starter_id) => {
+                match hydrate_builtin_starting_point(&starter_id) {
+                    Ok(project) => match self.apply_loaded_ferric_project(&project, None, true) {
+                        Ok(_) => {
+                            self.project_hub_modal.import_error = None;
+                            self.project_hub_modal.open = false;
+                        }
+                        Err(e) => {
+                            self.project_hub_modal.import_error = Some(e.clone());
+                            self.status_msg = format!("Starter open failed: {e}");
+                        }
+                    },
+                    Err(e) => {
+                        self.project_hub_modal.import_error = Some(e.clone());
+                        self.status_msg = format!("Starter hydration failed: {e}");
+                    }
+                }
+            }
+            ProjectHubUiCommand::OpenRecent(path_or_id) => {
+                let is_starter = builtin_starting_points().iter().any(|s| s.id == path_or_id);
+                if is_starter {
+                    self.handle_project_hub_command(
+                        ctx,
+                        ProjectHubUiCommand::OpenStarter(path_or_id),
+                    );
+                } else if path_or_id.starts_with(URL_FRAGMENT_PREFIX) {
+                    self.handle_project_hub_command(
+                        ctx,
+                        ProjectHubUiCommand::ImportShareFragment(path_or_id),
+                    );
+                } else {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let p = PathBuf::from(&path_or_id);
+                        match std::fs::read(&p)
+                            .map_err(|e| format!("failed to read {}: {e}", p.display()))
+                            .and_then(|bytes| {
+                                load_project_bytes(&bytes)
+                                    .map_err(|e| format!("invalid project archive: {e}"))
+                            }) {
+                            Ok(project) => {
+                                match self.apply_loaded_ferric_project(&project, Some(p), true) {
+                                    Ok(_) => {
+                                        self.project_hub_modal.import_error = None;
+                                        self.project_hub_modal.open = false;
+                                    }
+                                    Err(e) => {
+                                        self.project_hub_modal.import_error = Some(e.clone());
+                                        self.status_msg = e;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                self.project_hub_modal.import_error = Some(e.clone());
+                                self.status_msg = format!("Open recent failed: {e}");
+                            }
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let msg = "Browser security requires re-dropping or selecting local .ferric files.".to_string();
+                        self.project_hub_modal.import_error = Some(msg.clone());
+                        self.status_msg = msg;
+                    }
+                }
+            }
+            ProjectHubUiCommand::TogglePinRecent(path_or_id) => {
+                let _ = self.recent_projects.toggle_pin(&path_or_id);
+                self.persist_recent_projects();
+            }
+            ProjectHubUiCommand::RemoveRecent(path_or_id) => {
+                let _ = self.recent_projects.remove(&path_or_id);
+                self.persist_recent_projects();
+            }
+            ProjectHubUiCommand::OpenFilePicker => {
+                self.project_hub_modal.open = false;
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.arm_browser_picker_wakeup();
+                    trigger_browser_files_picker();
+                    self.status_msg =
+                        "Select a .ferric project or .ferric-template file to open".to_string();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.show_native_global_open_bar = true;
+                    self.status_msg =
+                        "Enter or drag-drop a .ferric project or .ferric-template file path"
+                            .to_string();
+                }
+            }
+            ProjectHubUiCommand::ImportShareFragment(fragment) => {
+                match project_from_share_fragment(&fragment) {
+                    Ok(project) => match self.apply_loaded_ferric_project(&project, None, true) {
+                        Ok(_) => {
+                            self.project_hub_modal.import_error = None;
+                            self.project_hub_modal.open = false;
+                        }
+                        Err(e) => {
+                            self.project_hub_modal.import_error = Some(e.clone());
+                            self.status_msg = e;
+                        }
+                    },
+                    Err(e) => {
+                        self.project_hub_modal.import_error = Some(e.clone());
+                        self.status_msg = format!("Share link import failed: {e}");
+                    }
+                }
+            }
+            ProjectHubUiCommand::RequestRemoteUrl(raw_url) => {
+                match validate_remote_url_pair(&raw_url) {
+                    Ok(validated) => {
+                        self.project_hub_modal.import_error = None;
+                        self.remote_import_modal
+                            .open_for_url(validated.normalized_url);
+                    }
+                    Err(err) => {
+                        self.project_hub_modal.import_error = Some(err.clone());
+                        self.status_msg = format!("Remote URL blocked: {err}");
+                    }
+                }
+            }
+            ProjectHubUiCommand::SaveNow(req) => {
+                #[cfg(target_arch = "wasm32")]
+                if matches!(req.storage_mode, StorageMode::Linked) {
+                    self.status_msg = "Linked mode is disabled in the browser because it requires desktop filesystem paths. Choose Auto-Hybrid, Embedded, or Compact.".to_string();
+                    return;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                let linked_unbacked_warning = matches!(req.storage_mode, StorageMode::Linked)
+                    && self.has_unbacked_spectra_for_link();
+                self.sync_session_state_from_workbench();
+                let now_utc = current_utc_iso8601();
+                let created_utc = if self.active_project_created_utc.is_empty() {
+                    now_utc.clone()
+                } else {
+                    self.active_project_created_utc.clone()
+                };
+                let project_id = if self.active_project_id.trim().is_empty()
+                    || self.active_project_id == "untitled-project"
+                {
+                    default_project_slug(&req.title)
+                } else {
+                    self.active_project_id.clone()
+                };
+                let bit_groom_bits = req.lossy_bit_grooming.then_some(req.keep_mantissa_bits);
+                let opts = WorkbenchCaptureOptions {
+                    project_id: &project_id,
+                    title: &req.title,
+                    description: &req.description,
+                    authors: req.authors.clone(),
+                    tags: req.tags.clone(),
+                    kind: req.kind,
+                    storage_mode: req.storage_mode,
+                    bit_groom_bits,
+                    created_utc: &created_utc,
+                    updated_utc: &now_utc,
+                    sanitize: req.sanitize_options(),
+                    private_notes: None,
+                };
+                let project = match capture_project_from_workbench_with_retained(
+                    &self.session.state,
+                    &self.stack1d_panel,
+                    &self.octet_app,
+                    &opts,
+                    &self.retained_project_spectra,
+                    self.retained_small_mol_meta.as_ref(),
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.status_msg = format!("Project save failed: {e}");
+                        return;
+                    }
+                };
+                let bytes = match save_project_bytes(&project) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.status_msg = format!("Project archive encoding failed: {e}");
+                        return;
+                    }
+                };
+                let is_template = matches!(req.kind, ProjectKind::Template);
+
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let dest = self.resolve_project_save_path(&req);
+                    if let Err(e) = nmr_gui::project_io::write_atomic_bytes(&dest, &bytes) {
+                        self.status_msg = format!("Project save failed ({}): {e}", dest.display());
+                        return;
+                    }
+                    let path_str = dest.display().to_string();
+                    if !is_template {
+                        self.active_project_path = Some(dest.clone());
+                    }
+                    self.recent_projects.add_or_touch(RecentProjectEntry {
+                        path_or_id: path_str.clone(),
+                        title: project.title.clone(),
+                        kind: if is_template {
+                            KIND_TEMPLATE
+                        } else {
+                            KIND_PROJECT
+                        }
+                        .to_string(),
+                        updated_utc: now_utc,
+                        spectra_count: project.spectra.len(),
+                        pinned: false,
+                    });
+                    let warn_suffix = if linked_unbacked_warning {
+                        " — WARNING: in-memory spectra have no backing path on disk; Embedded/Auto-Hybrid is recommended to avoid data loss"
+                    } else {
+                        ""
+                    };
+                    self.status_msg = format!(
+                        "Saved {} '{}' ({} bytes) to {}{warn_suffix}",
+                        if is_template { "template" } else { "project" },
+                        project.title,
+                        bytes.len(),
+                        path_str
+                    );
+                }
+
+                #[cfg(target_arch = "wasm32")]
+                {
+                    if let Err(e) = nmr_gui::project_io::trigger_browser_project_download(
+                        &req.suggested_filename,
+                        &bytes,
+                        is_template,
+                    ) {
+                        self.status_msg = format!("Browser project download failed: {e}");
+                        return;
+                    }
+                    self.recent_projects.add_or_touch(RecentProjectEntry {
+                        path_or_id: req.suggested_filename.clone(),
+                        title: project.title.clone(),
+                        kind: if is_template {
+                            KIND_TEMPLATE
+                        } else {
+                            KIND_PROJECT
+                        }
+                        .to_string(),
+                        updated_utc: now_utc,
+                        spectra_count: project.spectra.len(),
+                        pinned: false,
+                    });
+                    self.status_msg = format!(
+                        "Downloaded '{}' ({} bytes)",
+                        req.suggested_filename,
+                        bytes.len()
+                    );
+                }
+
+                let saved_retained = collect_non_snapshot_assets(&project);
+                self.active_project_id = project.project_id;
+                self.active_project_title = project.title;
+                self.active_project_description = project.description;
+                self.active_project_authors = project.authors;
+                self.active_project_tags = project.tags;
+                self.active_project_storage_mode = project.storage_mode;
+                self.active_project_created_utc = project.created_utc;
+                self.retained_project_spectra = saved_retained;
+                self.last_project_dirty_fingerprint = self.project_dirty_fingerprint();
+                self.active_project_dirty = false;
+                self.exported_in_session = true;
+                self.persist_recent_projects();
+            }
+            ProjectHubUiCommand::RefreshSharePreview { base_url, sanitize } => {
+                self.sync_session_state_from_workbench();
+                match create_share_link_from_workbench(
+                    &base_url,
+                    &self.session.state,
+                    &self.stack1d_panel,
+                    &self.octet_app,
+                    &self.active_project_title,
+                    sanitize,
+                ) {
+                    Ok(out) => {
+                        self.share_link_modal.open_with_fragment(
+                            base_url,
+                            out.fragment,
+                            Some(out.byte_len),
+                            sanitize,
+                        );
+                        if let Some(warn) = out.warning {
+                            self.share_link_modal.status_message = Some(warn);
+                        }
+                    }
+                    Err(e) => {
+                        let attempted_bytes = extract_share_byte_len_from_error(&e);
+                        self.share_link_modal.open_with_error(
+                            base_url,
+                            e,
+                            attempted_bytes,
+                            sanitize,
+                        );
+                    }
+                }
+            }
+            ProjectHubUiCommand::CopyShareLink { base_url, sanitize } => {
+                self.sync_session_state_from_workbench();
+                match create_share_link_from_workbench(
+                    &base_url,
+                    &self.session.state,
+                    &self.stack1d_panel,
+                    &self.octet_app,
+                    &self.active_project_title,
+                    sanitize,
+                ) {
+                    Ok(out) => {
+                        ctx.copy_text(out.url.clone());
+                        self.share_link_modal.open_with_fragment(
+                            base_url,
+                            out.fragment,
+                            Some(out.byte_len),
+                            sanitize,
+                        );
+                        let msg = if let Some(warn) = out.warning {
+                            format!("Copied share link ({} bytes) — {warn}", out.byte_len)
+                        } else {
+                            format!("Copied share link ({} bytes) to clipboard.", out.byte_len)
+                        };
+                        self.share_link_modal.status_message = Some(msg.clone());
+                        self.status_msg = msg;
+                    }
+                    Err(e) => {
+                        let attempted_bytes = extract_share_byte_len_from_error(&e);
+                        self.share_link_modal.open_with_error(
+                            base_url,
+                            e.clone(),
+                            attempted_bytes,
+                            sanitize,
+                        );
+                        self.status_msg = format!("Share link error: {e}");
+                    }
+                }
+            }
+            ProjectHubUiCommand::ConfirmRemoteFetch(token) => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    if self.remote_fetch_in_flight {
+                        self.status_msg = "Remote project download already in progress".to_string();
+                        return;
+                    }
+                    let approved_url = token.approved_url().to_string();
+                    let slot = Arc::clone(&self.pending_remote_project);
+                    let egui_ctx = ctx.clone();
+                    self.remote_fetch_in_flight = true;
+                    self.status_msg = format!("Downloading remote project from {approved_url}…");
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let res = nmr_gui::project_io::fetch_remote_project_bytes(
+                            &approved_url,
+                            Some(&token),
+                        )
+                        .await
+                        .map(|bytes| (approved_url, bytes))
+                        .map_err(|e| e.to_string());
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(res);
+                        }
+                        egui_ctx.request_repaint();
+                    });
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.status_msg = format!(
+                        "Remote HTTPS fetch is only available in the browser build; download {} locally and drop it onto FERRIC.",
+                        token.approved_url()
+                    );
+                }
+            }
+            ProjectHubUiCommand::CancelRemoteFetch => {
+                self.remote_import_modal.open = false;
+                self.remote_import_modal.last_error = None;
+                self.status_msg = "Cancelled remote project import".to_string();
+            }
+            ProjectHubUiCommand::RecoverCrashSnapshot(filename) => {
+                let maybe_meta = self
+                    .crash_recovery
+                    .list_recovery_snapshots()
+                    .into_iter()
+                    .find(|s| s.filename == filename);
+                let Some(meta) = maybe_meta else {
+                    self.status_msg = format!("Recovery snapshot '{filename}' not found");
+                    return;
+                };
+                match self
+                    .crash_recovery
+                    .load_recovery_snapshot(meta.slot)
+                    .and_then(|opt| {
+                        opt.ok_or_else(|| format!("Recovery slot {} is empty", meta.slot))
+                    })
+                    .and_then(|bytes| {
+                        load_project_bytes(&bytes)
+                            .map_err(|e| format!("Invalid recovery archive: {e}"))
+                    }) {
+                    Ok(project) => {
+                        let src_path = meta.source_path.map(PathBuf::from);
+                        match self.apply_loaded_ferric_project(&project, src_path, false) {
+                            Ok(_) => {
+                                self.active_project_title = meta.title.clone();
+                                self.active_project_dirty = true;
+                                self.crash_recovery_modal.open = false;
+                                self.status_msg =
+                                    format!("Recovered autosave snapshot '{}'", meta.title);
+                            }
+                            Err(e) => {
+                                self.status_msg = format!("Failed applying recovery snapshot: {e}");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("Crash recovery failed: {e}");
+                    }
+                }
+            }
+            ProjectHubUiCommand::DiscardCrashRecovery => {
+                if let Err(e) = self.crash_recovery.clear_recovery() {
+                    self.status_msg = format!("Failed to clear recovery snapshots: {e}");
+                    return;
+                }
+                if self.persist_project_stores {
+                    let _ = self
+                        .crash_recovery
+                        .mark_session_active(&current_utc_iso8601());
+                }
+                self.crash_recovery_modal.open = false;
+                self.status_msg = "Discarded crash-recovery snapshots".to_string();
+            }
+            ProjectHubUiCommand::RelinkSpectra => {
+                self.project_hub_modal.open = false;
+                self.ingest_panel.open = true;
+                self.status_msg =
+                    "Drop or select the missing spectrum folder to relink this project".to_string();
+            }
+        }
+    }
+
+    fn poll_pending_remote_project(&mut self, _ctx: &egui::Context) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ready = self
+                .pending_remote_project
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(res) = ready {
+                self.remote_fetch_in_flight = false;
+                match res {
+                    Ok((url, bytes)) => match load_project_bytes(&bytes) {
+                        Ok(project) => {
+                            if self
+                                .apply_loaded_ferric_project(&project, None, false)
+                                .is_ok()
+                            {
+                                self.recent_projects.add_or_touch(RecentProjectEntry {
+                                    path_or_id: url,
+                                    title: project.title.clone(),
+                                    kind: nmr_gui::project_io::KIND_URL_IMPORT.to_string(),
+                                    updated_utc: current_utc_iso8601(),
+                                    spectra_count: project.spectra.len(),
+                                    pinned: false,
+                                });
+                                self.persist_recent_projects();
+                                self.project_hub_modal.open = false;
+                            }
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Downloaded project is invalid: {e}");
+                        }
+                    },
+                    Err(e) => {
+                        self.status_msg = format!("Remote project download failed: {e}");
+                    }
+                }
+                _ctx.request_repaint();
+            }
+        }
+    }
+
+    fn maybe_run_debounced_project_autosave(&mut self, now_ms: u64) {
+        let fp = self.project_dirty_fingerprint();
+        if self.last_project_dirty_fingerprint == 0 {
+            self.last_project_dirty_fingerprint = fp;
+        } else if fp != self.last_project_dirty_fingerprint {
+            self.last_project_dirty_fingerprint = fp;
+            self.active_project_dirty = true;
+        }
+
+        if !self.active_project_dirty || !self.persist_project_stores {
+            return;
+        }
+        if !self.crash_recovery.should_autosave(now_ms) {
+            return;
+        }
+        if let Some(last) = self.autosave_last_attempt_ms {
+            if now_ms.saturating_sub(last) < DEFAULT_AUTOSAVE_DEBOUNCE_SECS.saturating_mul(1_000) {
+                return;
+            }
+        }
+        self.autosave_last_attempt_ms = Some(now_ms);
+
+        self.sync_session_state_from_workbench();
+        let now_utc = current_utc_iso8601();
+        let opts = WorkbenchCaptureOptions {
+            project_id: &self.active_project_id,
+            title: &self.active_project_title,
+            description: &self.active_project_description,
+            authors: self.active_project_authors.clone(),
+            tags: self.active_project_tags.clone(),
+            kind: ProjectKind::Project,
+            storage_mode: self.active_project_storage_mode,
+            bit_groom_bits: None,
+            created_utc: &self.active_project_created_utc,
+            updated_utc: &now_utc,
+            sanitize: None,
+            private_notes: None,
+        };
+        let Ok(project) = capture_project_from_workbench_with_retained(
+            &self.session.state,
+            &self.stack1d_panel,
+            &self.octet_app,
+            &opts,
+            &self.retained_project_spectra,
+            self.retained_small_mol_meta.as_ref(),
+        ) else {
+            return;
+        };
+        let Ok(bytes) = save_project_bytes(&project) else {
+            return;
+        };
+        let src_str = self
+            .active_project_path
+            .as_ref()
+            .map(|p| p.display().to_string());
+        if let Ok(StorageWriteStatus::QuotaExceeded { .. }) =
+            self.crash_recovery.save_recovery_snapshot(
+                &self.active_project_title,
+                src_str.as_deref(),
+                &now_utc,
+                now_ms,
+                false,
+                &bytes,
+            )
+        {
+            self.status_msg =
+                "Autosave skipped: browser storage quota exceeded (save a .ferric file manually)"
+                    .to_string();
+        }
+    }
+
+    fn draw_project_modals(&mut self, ctx: &egui::Context) {
+        self.sync_window_title_if_changed(ctx);
+        let mut cmds = Vec::new();
+        if !self.remote_import_modal.open {
+            cmds.extend(self.project_hub_modal.show(ctx, &self.recent_projects));
+        }
+        cmds.extend(self.save_project_modal.show(ctx));
+        cmds.extend(self.share_link_modal.show(ctx));
+        cmds.extend(self.remote_import_modal.show(ctx));
+        cmds.extend(self.crash_recovery_modal.show(ctx));
+        if !cmds.is_empty() {
+            self.handle_project_hub_commands(ctx, cmds);
+        }
+    }
+}
+
 impl eframe::App for NmrWorkbenchApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -21332,11 +22691,16 @@ impl eframe::App for NmrWorkbenchApp {
             self.command_palette.toggle();
         }
 
-        // 2. Global modifier shortcuts (Cmd/Ctrl+Z, Cmd/Ctrl+Shift+Z, Cmd/Ctrl+S, Cmd/Ctrl+O, ...)
+        // 2. Global modifier shortcuts (Cmd/Ctrl+Z, Cmd/Ctrl+Shift+Z, Cmd/Ctrl+S -> SaveProject, ...)
         let octet_active = self.workspace_mode == WorkspaceMode::OctetChem;
         let mod_actions = poll_global_modifier_shortcuts(&ctx, octet_active);
         for act in mod_actions {
-            self.dispatch_workbench_action(&ctx, act);
+            let mapped = match act {
+                WorkbenchAction::SaveSessionNef => WorkbenchAction::SaveProject,
+                WorkbenchAction::SaveSessionNefAs => WorkbenchAction::SaveProjectAs,
+                other => other,
+            };
+            self.dispatch_workbench_action(&ctx, mapped);
         }
 
         // 3. Modal Two-Key NMR Chord Dispatcher + single-letter 1D tool routing (`UI-C1`)
@@ -21348,7 +22712,12 @@ impl eframe::App for NmrWorkbenchApp {
             || self.show_assign_popover
             || self.show_contour_modal
             || self.show_mcp_bridge_window
-            || self.show_workflow_dag_window;
+            || self.show_workflow_dag_window
+            || self.project_hub_modal.open
+            || self.save_project_modal.open
+            || self.share_link_modal.open
+            || self.remote_import_modal.open
+            || self.crash_recovery_modal.open;
         let chord_actions = self
             .chord_dispatcher
             .handle_egui_input(&ctx, suppress_chords);
@@ -21381,9 +22750,11 @@ impl eframe::App for NmrWorkbenchApp {
         self.mcp_bridge.set_repaint_context(ctx.clone());
         self.apply_pending_mcp_bridge_commands_with_ctx(Some(&ctx));
         self.sync_mcp_bridge_snapshot_and_viewport();
+        self.poll_pending_remote_project(&ctx);
         self.handle_dropped_files(&ctx);
         self.draw_text_io_window(&ctx);
         self.draw_phase9_modals(&ctx);
+        self.draw_project_modals(&ctx);
         self.draw_mcp_bridge_window(&ctx);
         self.draw_workflow_dag_window(&ctx);
         self.draw_v0171_windows_and_bridges(&ctx);
@@ -21403,6 +22774,14 @@ impl eframe::App for NmrWorkbenchApp {
         self.handle_pending_predict_1d_request();
         self.process_pending_small_mol_dossier_exports(&ctx);
         self.drain_1d_undo_into_journal();
+        self.maybe_run_debounced_project_autosave(now_ms);
+    }
+
+    fn on_exit(&mut self) {
+        if self.persist_project_stores {
+            let now_utc = current_utc_iso8601();
+            let _ = self.crash_recovery.mark_clean_exit(&now_utc);
+        }
     }
 }
 
@@ -21946,10 +23325,22 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
                 SmallMoleculeView::Dosy => {
                     ui.label(egui::RichText::new("DOSY Peaks").size(12.5).strong());
                     ui.separator();
+                    let n_peaks = self.dosy_panel.peaks.len();
+                    let mut species_reps: Vec<f64> = Vec::new();
+                    for pk in &self.dosy_panel.peaks {
+                        let (_, fit) = self.dosy_panel.active_fit_for_peak(pk);
+                        for comp in &fit.components {
+                            let ld = comp.d_m2_s.max(1.0e-20).log10();
+                            if !species_reps.iter().any(|&r| (r - ld).abs() <= 0.08) {
+                                species_reps.push(ld);
+                            }
+                        }
+                    }
+                    let n_species = species_reps.len();
+                    let peak_word = if n_peaks == 1 { "peak" } else { "peaks" };
                     ui.label(
                         egui::RichText::new(format!(
-                            "{} fitted components",
-                            self.dosy_panel.peaks.len()
+                            "{n_peaks} fitted {peak_word} ({n_species} species)"
                         ))
                         .size(11.0),
                     );
@@ -22260,7 +23651,19 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
             if !links_2d.is_empty() {
                 self.stack1d_panel.cross_peaks_2d = links_2d;
             }
+            self.drain_1d_undo_into_journal();
+            self.stack1d_panel.host_manages_undo = true;
+            self.stack1d_panel.host_can_undo =
+                self.undo_journal.undo_len() > 0 || self.octet_app.undo_len() > 0;
+            self.stack1d_panel.host_can_redo =
+                self.undo_journal.redo_len() > 0 || self.octet_app.redo_len() > 0;
             render_small_molecule_3zone_workbench(ui, &mut self.stack1d_panel, &mut self.octet_app);
+            self.drain_1d_undo_into_journal();
+            if std::mem::take(&mut self.stack1d_panel.pending_edit_undo) {
+                self.undo_unified();
+            } else if std::mem::take(&mut self.stack1d_panel.pending_edit_redo) {
+                self.redo_unified();
+            }
             if self.stack1d_panel.pending_switch_to_sketcher
                 || !self.octet_app.show_unified_workbench
             {
@@ -22850,6 +24253,12 @@ impl NmrWorkbenchApp {
                     .to_string();
             return;
         }
+        if action == WorkbenchAction::OpenProjectFile {
+            self.status_msg =
+                "Open .ferric projects from the GUI (File -> Open / Project Hub), or use shipped MCP tools project_inspect / project_create"
+                    .to_string();
+            return;
+        }
         if nmr_gui::mcp_bridge::workbench_action_is_destructive(action)
             && (!self.mcp_bridge.destructive_actions_allowed() || !confirm)
         {
@@ -22947,6 +24356,32 @@ impl NmrWorkbenchApp {
                     }
                     Err(e) => {
                         self.status_msg = format!("MCP ExportQualityReportHtml denied: {e}");
+                        return;
+                    }
+                }
+            }
+            WorkbenchAction::SaveProject => {
+                if let Some(ref p) = self.active_project_path {
+                    let ext = if nmr_gui::project_io::is_template_filename(&p.to_string_lossy()) {
+                        "ferric-template"
+                    } else {
+                        "ferric"
+                    };
+                    let stem = if ext == "ferric-template" {
+                        p.to_string_lossy()
+                            .strip_suffix(".ferric-template")
+                            .map(str::to_string)
+                            .unwrap_or_else(|| p.with_extension("").display().to_string())
+                    } else {
+                        p.with_extension("").display().to_string()
+                    };
+                    if let Err(e) = self.mcp_bridge.resolve_sandboxed_export_targets(
+                        &stem,
+                        &[ext],
+                        overwrite,
+                        true,
+                    ) {
+                        self.status_msg = format!("MCP SaveProject denied: {e}");
                         return;
                     }
                 }
@@ -24183,7 +25618,8 @@ impl NmrWorkbenchApp {
                     self.octet_app.set_scene(sc);
                     self.small_molecule_view = SmallMoleculeView::Sketcher;
                     self.set_workbench_mode(WorkbenchMode::SmallMolecule);
-                    self.status_msg = format!("Loaded metabolite ({smiles}) into Octet Sketcher");
+                    self.status_msg =
+                        format!("Loaded metabolite ({smiles}) into 2D Structure Studio");
                 }
                 Err(e) => {
                     self.status_msg = format!("Could not parse metabolite SMILES '{smiles}': {e}");
@@ -24336,7 +25772,7 @@ fn main() -> eframe::Result {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!(
-                "FERRIC v{} — WebGPU Protein NMR & Octet Chemical Studio",
+                "FERRIC v{} — WebGPU Protein NMR & 2D Chemical Studio",
                 nmr_core::VERSION
             ))
             .with_icon(Arc::new(nmr_gui::brand_icon::build_ferric_window_icon()))
@@ -32374,6 +33810,103 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
     }
 
     #[test]
+    fn test_small_mol_peak_move_undo_interleaves_after_octet_edit() {
+        use super::*;
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = NmrWorkbenchApp::default();
+        app.set_workbench_mode(WorkbenchMode::SmallMolecule);
+        app.small_molecule_view = SmallMoleculeView::Workbench;
+        app.octet_app.show_unified_workbench = true;
+        let (tr, rois) = nmr_gui::workbook::build_showcase_small_molecule_1h_trace();
+        app.stack1d_panel.traces = vec![tr];
+        app.stack1d_panel.roi_regions = rois;
+        app.stack1d_panel.ref_trace_idx = 0;
+        app.stack1d_panel.target_total_protons = 12.0;
+        app.stack1d_panel.fit_full_ppm_bounds();
+        app.stack1d_panel
+            .refresh_active_trace_peaks_and_multiplets();
+        app.stack1d_panel.analyze_active_trace_multiplets();
+        app.stack1d_panel
+            .sync_from_octet_workbench(&app.octet_app, &[]);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1600.0, 820.0))
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, app: &mut NmrWorkbenchApp| {
+                    let mut shell = std::mem::take(&mut app.responsive_shell);
+                    let _ = render_responsive_workbench(ui, 250, &mut shell, app);
+                    app.responsive_shell = shell;
+                },
+                app,
+            );
+        harness.run();
+
+        // 1. Structure edit first (seq 1)
+        assert!(harness.state_mut().octet_app.sprout_functional_group("CN"));
+        harness.run();
+        assert_eq!(harness.state().octet_app.undo_len(), 1);
+        assert!(harness.query_by_label("Undo: 1 | Redo: 0").is_some());
+
+        // 2. 1D peak move second (seq 2)
+        let orig_ppms: Vec<f64> = harness
+            .state()
+            .stack1d_panel
+            .picked_peaks
+            .iter()
+            .map(|p| p.ppm)
+            .collect();
+        let moved = harness
+            .state_mut()
+            .stack1d_panel
+            .move_picked_peak_to_ppm(0, orig_ppms[0] - 0.05);
+        assert!(moved.is_some());
+        harness.run();
+        let moved_ppms: Vec<f64> = harness
+            .state()
+            .stack1d_panel
+            .picked_peaks
+            .iter()
+            .map(|p| p.ppm)
+            .collect();
+        assert_ne!(moved_ppms, orig_ppms);
+        assert!(harness.query_by_label("Undo: 2 | Redo: 0").is_some());
+
+        // 3. First Cmd+Z must revert the more recent 1D peak move, keeping the structure edit intact.
+        harness.key_press_modifiers(
+            egui::Modifiers {
+                command: true,
+                ..Default::default()
+            },
+            egui::Key::Z,
+        );
+        harness.run();
+        let after_first_undo: Vec<f64> = harness
+            .state()
+            .stack1d_panel
+            .picked_peaks
+            .iter()
+            .map(|p| p.ppm)
+            .collect();
+        assert_eq!(after_first_undo, orig_ppms);
+        assert_eq!(harness.state().octet_app.undo_len(), 1);
+        assert!(harness.query_by_label("Undo: 1 | Redo: 1").is_some());
+
+        // 4. Second Cmd+Z reverts the earlier structure edit.
+        harness.key_press_modifiers(
+            egui::Modifiers {
+                command: true,
+                ..Default::default()
+            },
+            egui::Key::Z,
+        );
+        harness.run();
+        assert_eq!(harness.state().octet_app.undo_len(), 0);
+        assert!(harness.query_by_label("Undo: 0 | Redo: 2").is_some());
+    }
+
+    #[test]
     fn test_webgl2_compatibility_mode_disables_webgpu_shaders_and_keeps_1d_and_small_mol_active() {
         use super::*;
         use egui_kittest::kittest::Queryable;
@@ -32732,6 +34265,895 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         assert!(
             !entry.neg_tiers.is_empty(),
             "negative contour polylines must be generated from pooled 1-pixel spike"
+        );
+    }
+
+    mod project_e2e_tests {
+        use super::super::*;
+
+        #[test]
+        fn test_project_e2e_open_hub_and_load_ethyl_2_acetoxybenzoate_starter() {
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+
+            app.dispatch_workbench_action(&ctx, WorkbenchAction::OpenProjectHub);
+            assert!(app.project_hub_modal.open);
+
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("small-mol-ethyl-2-acetoxybenzoate".to_string()),
+            );
+            assert!(!app.project_hub_modal.open);
+            assert!(app.active_project_path.is_none());
+            assert!(!app.active_project_title.is_empty());
+            assert!(!app.octet_app.scene.atoms.is_empty());
+            // 1H (~600.13 MHz) + predicted 13C (~150.90 MHz) trace (N3b).
+            assert_eq!(app.stack1d_panel.traces.len(), 2);
+            assert_eq!(app.workspace_mode, WorkspaceMode::OctetChem);
+            assert_eq!(app.recent_projects.len(), 1);
+        }
+
+        #[test]
+        fn test_project_e2e_drag_drop_ferric_archive_restores_state() {
+            let mut starter = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+                .expect("hydrate starter");
+            starter.title = "Dropped Ethyl Salicylate".to_string();
+            starter.kind = ProjectKind::Project;
+            let bytes = save_project_bytes(&starter).expect("save project bytes");
+
+            // Native dropped file handle with .ferric extension
+            let outcome = ingest_dropped_files_native(&[
+                nmr_gui::ingest_panel::InMemoryDroppedFile::into_handle(
+                    "custom_sample.ferric",
+                    bytes.clone(),
+                ),
+            ])
+            .expect("ingest .ferric drop");
+            assert!(matches!(outcome, IngestDropOutcome::FerricProject { .. }));
+
+            let mut app = NmrWorkbenchApp::default();
+            app.apply_drop_outcome(outcome);
+            assert_eq!(app.active_project_title, "Dropped Ethyl Salicylate");
+            assert!(!app.octet_app.scene.atoms.is_empty());
+            // 1H + predicted 13C trace (N3b).
+            assert_eq!(app.stack1d_panel.traces.len(), 2);
+            assert_eq!(app.recent_projects.len(), 1);
+
+            // Renamed .zip payload still detected via ZIP entry #0 mimetype magic header
+            let outcome_magic =
+                ingest_dropped_payloads(&[nmr_gui::ingest_panel::DroppedPayload::new(
+                    "renamed.zip",
+                    bytes,
+                )])
+                .expect("ingest renamed magic .ferric drop");
+            assert!(matches!(
+                outcome_magic,
+                IngestDropOutcome::FerricProject { .. }
+            ));
+        }
+
+        #[test]
+        fn test_project_e2e_save_now_atomic_write_and_open_recent_roundtrip() {
+            let unique = format!(
+                "ferric_gui_e2e_save_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            );
+            let dir = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            let dest = dir.join("roundtrip_aspen.ferric");
+
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("small-mol-ethyl-2-acetoxybenzoate".to_string()),
+            );
+            let orig_atoms = app.octet_app.scene.atoms.len();
+            let orig_traces = app.stack1d_panel.traces.len();
+            assert!(orig_atoms > 0 && orig_traces == 2);
+
+            app.save_target_override = Some(dest.clone());
+            let req = SaveProjectRequest {
+                title: "Roundtrip Aspen Test".to_string(),
+                description: "E2E atomic save test".to_string(),
+                authors: vec!["NMR Tester".to_string()],
+                tags: vec!["e2e".to_string()],
+                kind: ProjectKind::Project,
+                storage_mode: StorageMode::AutoHybrid {
+                    max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+                },
+                lossy_bit_grooming: false,
+                keep_mantissa_bits: nmr_core::archive_io::DEFAULT_BIT_GROOM_KEEP_MANTISSA_BITS,
+                sanitize_for_blind_review: false,
+                suggested_filename: "Roundtrip_Aspen_Test.ferric".to_string(),
+            };
+            app.handle_project_hub_command(&ctx, ProjectHubUiCommand::SaveNow(req));
+            assert!(dest.is_file(), "SaveNow must write .ferric archive to disk");
+            assert_eq!(app.active_project_path.as_deref(), Some(dest.as_path()));
+            let saved_bytes = std::fs::read(&dest).expect("read saved .ferric");
+            let parsed = load_project_bytes(&saved_bytes).expect("parse saved .ferric");
+            assert_eq!(parsed.title, "Roundtrip Aspen Test");
+
+            let path_key = dest.display().to_string();
+            assert!(app
+                .recent_projects
+                .entries()
+                .iter()
+                .any(|e| e.path_or_id == path_key));
+
+            // Clear workspace and round-trip back through OpenRecent
+            app.dispatch_workbench_action(&ctx, WorkbenchAction::ResetWorkspace);
+            app.octet_app.scene = nmr_core::octet_render::RenderScene::new();
+            app.stack1d_panel.traces.clear();
+            assert!(app.octet_app.scene.atoms.is_empty());
+
+            app.handle_project_hub_command(&ctx, ProjectHubUiCommand::OpenRecent(path_key));
+            assert_eq!(app.active_project_title, "Roundtrip Aspen Test");
+            assert_eq!(app.octet_app.scene.atoms.len(), orig_atoms);
+            assert_eq!(app.stack1d_panel.traces.len(), orig_traces);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn test_project_e2e_copy_share_link_under_8kib() {
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("small-mol-ethyl-2-acetoxybenzoate".to_string()),
+            );
+            let orig_atoms = app.octet_app.scene.atoms.len();
+
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::CopyShareLink {
+                    base_url: "https://ferric.app/".to_string(),
+                    sanitize: true,
+                },
+            );
+            assert!(app.share_link_modal.open);
+            assert!(app
+                .share_link_modal
+                .fragment
+                .starts_with(URL_FRAGMENT_PREFIX));
+            assert!(app
+                .share_link_modal
+                .full_url_preview()
+                .starts_with("https://ferric.app/#p=v1:"));
+            assert!(
+                app.share_link_modal.fragment_byte_len() < 8 * 1024,
+                "expected share fragment < 8 KiB, got {} bytes",
+                app.share_link_modal.fragment_byte_len()
+            );
+            let decoded = project_from_share_fragment(&app.share_link_modal.fragment)
+                .expect("decode generated share fragment");
+            let mut tmp_session = app.session.state.clone();
+            let mut tmp_stack = nmr_gui::stack1d_panel::Stack1dState::default();
+            let mut tmp_octet = nmr_gui::octet_canvas::OctetDrawPanel::new();
+            let summary = apply_project_to_workbench(
+                &decoded,
+                &mut tmp_session,
+                &mut tmp_stack,
+                &mut tmp_octet,
+            )
+            .expect("apply decoded share link");
+            assert_eq!(summary.restored_atoms, orig_atoms);
+            assert_eq!(decoded.title, "[redacted-title]");
+
+            app.active_project_title = "Ethyl Preview Safe Title".to_string();
+            app.session
+                .state
+                .load_warnings
+                .push("Loaded /Users/alice/secret/sample.fid".to_string());
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::RefreshSharePreview {
+                    base_url: "https://ferric.app/".to_string(),
+                    sanitize: true,
+                },
+            );
+            let frag_sanitized = app.share_link_modal.fragment.clone();
+            let dec_sanitized =
+                project_from_share_fragment(&frag_sanitized).expect("decode sanitized preview");
+            assert_eq!(dec_sanitized.title, "[redacted-title]");
+            assert!(dec_sanitized.session.load_warnings.is_empty());
+
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::RefreshSharePreview {
+                    base_url: "https://ferric.app/".to_string(),
+                    sanitize: false,
+                },
+            );
+            let frag_with_title = app.share_link_modal.fragment.clone();
+            let dec_with_title =
+                project_from_share_fragment(&frag_with_title).expect("decode title preview");
+            assert_ne!(frag_sanitized, frag_with_title);
+            assert_eq!(dec_with_title.title, "Ethyl Preview Safe Title");
+            assert!(dec_with_title.session.load_warnings.is_empty());
+            assert!(app.share_link_modal.fragment_byte_len() < 8 * 1024);
+            let raw_preview_json =
+                serde_json::to_string(&dec_with_title).expect("serialize preview project");
+            assert!(!raw_preview_json.contains("/Users/alice"));
+        }
+
+        #[test]
+        fn test_project_e2e_crash_recovery_unclean_exit_opens_modal_and_restores() {
+            let unique = format!(
+                "ferric_gui_e2e_recovery_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            );
+            let dir = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&dir).expect("create recovery temp dir");
+
+            // Simulate a dirty session with an autosave snapshot and unclean exit (no mark_clean_exit)
+            let mut prev_store = CrashRecoveryStore::open_dir(&dir).expect("open recovery dir");
+            prev_store
+                .mark_session_active("2026-12-20T03:00:00Z")
+                .expect("mark active");
+            let mut proj = hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate")
+                .expect("hydrate starter");
+            proj.title = "Unsaved Crash Work".to_string();
+            proj.kind = ProjectKind::Project;
+            let bytes = save_project_bytes(&proj).expect("encode recovery archive");
+            prev_store
+                .save_recovery_snapshot(
+                    "Unsaved Crash Work",
+                    None,
+                    "2026-12-20T03:01:00Z",
+                    60_000,
+                    true,
+                    &bytes,
+                )
+                .expect("save recovery snapshot");
+            drop(prev_store);
+
+            let mut app = NmrWorkbenchApp {
+                crash_recovery: CrashRecoveryStore::open_dir(&dir).expect("reopen recovery dir"),
+                ..Default::default()
+            };
+            assert!(app.check_crash_recovery_on_startup());
+            assert!(app.crash_recovery_modal.open);
+            assert_eq!(app.crash_recovery_modal.snapshots.len(), 1);
+
+            let snap_name = app.crash_recovery_modal.snapshots[0].filename.clone();
+            let ctx = egui::Context::default();
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::RecoverCrashSnapshot(snap_name),
+            );
+            assert!(!app.crash_recovery_modal.open);
+            assert_eq!(app.active_project_title, "Unsaved Crash Work");
+            assert!(app.active_project_dirty);
+            assert!(!app.octet_app.scene.atoms.is_empty());
+            assert_eq!(app.stack1d_panel.traces.len(), 2);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn test_project_e2e_all_8_starters_load_distinct_modes_and_data() {
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+            app.load_builtin_demo_suite();
+
+            // 1. Ethyl 2-acetoxybenzoate
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("small-mol-ethyl-2-acetoxybenzoate".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::SmallMolecule);
+            assert_eq!(app.workspace_mode, WorkspaceMode::OctetChem);
+            assert!(app.hsqc_spec.is_none());
+            assert_eq!(app.stack1d_panel.traces.len(), 2);
+            assert_eq!(app.stack1d_panel.target_total_protons, 12.0);
+            assert!(app
+                .desired_window_title()
+                .contains("Ethyl 2-acetoxybenzoate"));
+
+            // 2. Aspirin
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("small-mol-aspirin-1h-13c".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::SmallMolecule);
+            assert_eq!(app.stack1d_panel.traces.len(), 2);
+            assert!((app.stack1d_panel.target_total_protons - 8.0).abs() < 1e-6);
+
+            // 3. Ibuprofen
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("small-mol-ibuprofen-chiral".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::SmallMolecule);
+            assert_eq!(app.stack1d_panel.traces.len(), 2);
+            assert!((app.stack1d_panel.target_total_protons - 18.0).abs() < 1e-6);
+
+            // 4. Ubiquitin Backbone (76 aa) — contour floor cleanly above noise
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("protein-ubiquitin-backbone".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::Assign);
+            assert_eq!(app.sequence.len(), 76);
+            assert!(app.hsqc_spec.is_some());
+            assert!(
+                app.contour_base > 3.5 * app.contour_noise_ref.max(1e-12),
+                "Ubiquitin contour base ({}) must sit cleanly above noise ref ({})",
+                app.contour_base,
+                app.contour_noise_ref
+            );
+
+            // 5. GB1 Backbone (56 aa) — real GB1 HSQC, renamed title, clears Ubiquitin
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("protein-gb1-idp-hn".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::Assign);
+            assert_eq!(app.active_project_title, "GB1 Backbone (56 aa)");
+            assert_eq!(app.sequence.len(), 56);
+            assert!(app.hsqc_spec.is_some());
+            assert!(app.primary_2d_label.contains("GB1"));
+            assert_eq!(app.workbook.pages_2d.len(), 1);
+
+            // 6. Dynamics T1/T2/hetNOE — clears stale HSQC, enters Relaxation view with data
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("dynamics-t1-t2-hetnoe".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::Dynamics);
+            assert_eq!(app.dynamics_view, DynamicsView::Relaxation);
+            assert!(app.show_relax_panel);
+            assert!(app.hsqc_spec.is_none());
+            assert!(app.workbook.pages_2d.is_empty());
+
+            // 7. DOSY 2-Component Mixture — clears stale HSQC, enters DOSY with playable peaks
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("dosy-mixture-2comp".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::SmallMolecule);
+            assert_eq!(app.small_molecule_view, SmallMoleculeView::Dosy);
+            assert_eq!(app.workspace_mode, WorkspaceMode::Dosy);
+            assert!(app.hsqc_spec.is_none());
+            assert!(!app.dosy_panel.peaks.is_empty());
+            assert!(app.dosy_panel.grid_2d.is_some());
+
+            // 8. Blank Small-Molecule Workspace — zero stale spectra
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("blank-small-molecule".to_string()),
+            );
+            assert_eq!(app.workbench_mode, WorkbenchMode::SmallMolecule);
+            assert_eq!(app.workspace_mode, WorkspaceMode::OctetChem);
+            assert!(app.stack1d_panel.traces.is_empty());
+            assert!(app.octet_app.scene.atoms.is_empty());
+            assert!(app.hsqc_spec.is_none());
+            assert!(app.workbook.pages_2d.is_empty());
+            assert!(app.dosy_panel.peaks.is_empty());
+        }
+
+        #[test]
+        fn test_project_e2e_share_link_from_default_demo_suite_under_8kib() {
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+            app.load_builtin_demo_suite();
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::CopyShareLink {
+                    base_url: "https://ferric.app/".to_string(),
+                    sanitize: true,
+                },
+            );
+            assert!(
+                app.share_link_modal.encode_error.is_none(),
+                "default demo share link must encode cleanly: {:?}",
+                app.share_link_modal.encode_error
+            );
+            assert!(
+                app.share_link_modal.fragment_byte_len() < 8 * 1024,
+                "default demo share link must be < 8 KiB, got {} B",
+                app.share_link_modal.fragment_byte_len()
+            );
+        }
+
+        #[test]
+        fn test_project_e2e_dosy_starter_honors_2comp_recipe_and_roundtrips() {
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+            let unique = format!(
+                "ferric_dosy_rt_{}_{}.ferric",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let out_path = std::env::temp_dir().join(unique);
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("dosy-mixture-2comp".to_string()),
+            );
+            assert_eq!(app.dosy_panel.peaks.len(), 3);
+            assert_eq!(app.dosy_panel.b_values_s_m2.len(), 16);
+            assert!(app
+                .dosy_panel
+                .peaks
+                .iter()
+                .any(|p| p.label.contains("Ethanol") && (p.center_ppm - 3.65).abs() < 0.01));
+            assert!(app
+                .dosy_panel
+                .peaks
+                .iter()
+                .any(|p| p.label.contains("DSS") && p.center_ppm.abs() < 0.01));
+            // Must NOT be the generic 3-species 7.45 / 3.68 / 1.22 demo!
+            assert!(!app
+                .dosy_panel
+                .peaks
+                .iter()
+                .any(|p| (p.center_ppm - 7.45).abs() < 0.01));
+            let eth_d = app
+                .dosy_panel
+                .peaks
+                .iter()
+                .find(|p| p.label.contains("Ethanol CH2"))
+                .expect("ethanol CH2 peak")
+                .multi_exp
+                .best_fit
+                .components[0]
+                .d_m2_s;
+            let dss_d = app
+                .dosy_panel
+                .peaks
+                .iter()
+                .find(|p| p.label.contains("DSS"))
+                .expect("DSS peak")
+                .multi_exp
+                .best_fit
+                .components[0]
+                .d_m2_s;
+            assert!(
+                (eth_d - 1.24e-9).abs() / 1.24e-9 < 0.12,
+                "expected ethanol D ~ 1.24e-9, got {eth_d:.3e}"
+            );
+            assert!(
+                (dss_d - 7.45e-10).abs() / 7.45e-10 < 0.12,
+                "expected DSS D ~ 7.45e-10, got {dss_d:.3e}"
+            );
+
+            // Save to .ferric and reopen into a fresh app — exact 2-component recipe preserved.
+            app.save_target_override = Some(out_path.clone());
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::SaveNow(SaveProjectRequest {
+                    title: "My Ethanol DSS Run".to_string(),
+                    description: "roundtrip".to_string(),
+                    authors: vec!["Tester".to_string()],
+                    tags: vec!["dosy".to_string()],
+                    kind: ProjectKind::Project,
+                    storage_mode: StorageMode::Compact,
+                    lossy_bit_grooming: false,
+                    keep_mantissa_bits: 12,
+                    sanitize_for_blind_review: false,
+                    suggested_filename: "my_ethanol_dss.ferric".to_string(),
+                }),
+            );
+            let bytes = std::fs::read(&out_path).expect("read saved dosy project");
+            let _ = std::fs::remove_file(&out_path);
+            let reopened = load_project_bytes(&bytes).expect("decode saved dosy project");
+            assert!(reopened.spectra.iter().any(|s| s.id == "dosy_2comp"));
+            let mut app2 = NmrWorkbenchApp::default();
+            app2.apply_loaded_ferric_project(&reopened, None, false)
+                .expect("reopen dosy project");
+            assert_eq!(app2.dosy_panel.b_values_s_m2.len(), 16);
+            assert!(app2
+                .dosy_panel
+                .peaks
+                .iter()
+                .any(|p| p.label.contains("Ethanol")));
+            assert!(app2
+                .dosy_panel
+                .peaks
+                .iter()
+                .any(|p| p.label.contains("DSS")));
+            assert!(!app2
+                .dosy_panel
+                .peaks
+                .iter()
+                .any(|p| (p.center_ppm - 7.45).abs() < 0.01));
+        }
+
+        #[test]
+        fn test_project_e2e_ethyl_save_preserves_spec_13c_asset() {
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+            let unique = format!(
+                "ferric_ethyl_13c_{}_{}.ferric",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let out_path = std::env::temp_dir().join(unique);
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("small-mol-ethyl-2-acetoxybenzoate".to_string()),
+            );
+            // Both 1H (~600.13 MHz) and 13C (~150.90 MHz) traces must be present on launch (N3b).
+            let assert_1h_and_13c = |app: &NmrWorkbenchApp, phase: &str| {
+                let mut saw_1h = None;
+                let mut saw_13c = None;
+                for tr in &app.stack1d_panel.traces {
+                    if let Some(att) = tr.raw_spec.as_ref() {
+                        if att.0.experiment == nmr_core::nmr1d::Experiment1DKind::Proton1D {
+                            saw_1h = Some(att.0.axis.obs_mhz);
+                        } else if att.0.experiment
+                            == nmr_core::nmr1d::Experiment1DKind::Carbon13Decoupled
+                        {
+                            saw_13c = Some(att.0.axis.obs_mhz);
+                        }
+                    }
+                }
+                let h_mhz = saw_1h.unwrap_or_else(|| panic!("{phase}: missing 1H trace"));
+                let c_mhz = saw_13c.unwrap_or_else(|| panic!("{phase}: missing 13C trace"));
+                assert!(
+                    (h_mhz - 600.13).abs() < 0.5,
+                    "{phase}: expected ~600.13 MHz 1H, got {h_mhz}"
+                );
+                let expected_c = nmr_core::octet_assign::c13_frequency_mhz(600.13);
+                assert!(
+                    (c_mhz - expected_c).abs() < 0.5,
+                    "{phase}: expected ~{expected_c:.2} MHz 13C, got {c_mhz}"
+                );
+            };
+            assert_1h_and_13c(&app, "launch");
+
+            app.save_target_override = Some(out_path.clone());
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::SaveNow(SaveProjectRequest {
+                    title: "Ethyl Save Check".to_string(),
+                    description: String::new(),
+                    authors: Vec::new(),
+                    tags: vec!["13c".to_string()],
+                    kind: ProjectKind::Project,
+                    storage_mode: StorageMode::AutoHybrid {
+                        max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+                    },
+                    lossy_bit_grooming: false,
+                    keep_mantissa_bits: 12,
+                    sanitize_for_blind_review: false,
+                    suggested_filename: "ethyl_save_check.ferric".to_string(),
+                }),
+            );
+            let bytes = std::fs::read(&out_path).expect("read saved ethyl project");
+            let _ = std::fs::remove_file(&out_path);
+            let reopened = load_project_bytes(&bytes).expect("decode saved ethyl project");
+            assert!(
+                reopened.spectra.iter().any(|s| s.id == "spec_13c"),
+                "saved ethyl project must retain spec_13c asset"
+            );
+            assert_eq!(reopened.manifest.spectra_count, reopened.spectra.len());
+            let mut app2 = NmrWorkbenchApp::default();
+            app2.apply_loaded_ferric_project(&reopened, None, false)
+                .expect("reopen ethyl project");
+            assert!(app2
+                .retained_project_spectra
+                .iter()
+                .any(|s| s.id == "spec_13c"));
+            assert_1h_and_13c(&app2, "reopen");
+        }
+
+        #[test]
+        fn test_project_e2e_blank_clears_all_stale_state_and_dynamics_uses_recipe() {
+            let mut app = NmrWorkbenchApp::default();
+            let ctx = egui::Context::default();
+            app.load_builtin_demo_suite();
+            assert!(!app.peaks.is_empty());
+            assert!(!app.systems.is_empty());
+            assert!(app.relax_panel.has_fitted_rates());
+            assert!(!app.dosy_panel.peaks.is_empty());
+
+            // Blank starter clears EVERYTHING stale (N7) and dismisses remote modal (N11).
+            app.remote_import_modal
+                .open_for_url("http://127.0.0.1/blocked.ferric");
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("blank-small-molecule".to_string()),
+            );
+            assert!(!app.remote_import_modal.open);
+            assert!(app.peaks.is_empty());
+            assert!(app.systems.is_empty());
+            assert!(app.u_mat.is_none());
+            assert!(app.p_mat.is_none());
+            assert!(app.overlay_layers.is_empty());
+            assert!(app.primary_2d_label.is_empty());
+            assert!(!app.relax_panel.has_fitted_rates());
+            assert!(app.dosy_panel.peaks.is_empty());
+            assert_eq!(
+                app.desired_header_strip_label(),
+                "Blank Small-Molecule Workspace"
+            );
+
+            // Custom dynamics project honors its own recipe & sequence (N8).
+            let custom_sess = WorkbenchSessionState::from_fasta_sequence("MiniPep", "MQIFVKTL");
+            let mut custom_dyn = nmr_core::project::FerricProject::new(
+                "custom-dyn",
+                "MiniPep Dynamics",
+                custom_sess,
+            );
+            custom_dyn.spectra.push(nmr_core::project::SpectrumAsset {
+                id: "r1_series".into(),
+                title: "15N R1".into(),
+                experiment: "T1_15N".into(),
+                dims: vec![128, 64, 5],
+                sha256: String::new(),
+                storage: nmr_core::project::AssetStorage::RegenerateFromRecipe {
+                    recipe: nmr_core::project::RegenerateRecipe {
+                        kind: "relaxation_series".into(),
+                        source_ref: None,
+                        params: serde_json::json!({
+                            "delays_ms": [20.0, 80.0, 160.0, 320.0, 640.0],
+                            "field_mhz": 700.0
+                        }),
+                    },
+                },
+                storage_override: None,
+                codec_override: None,
+                notes: None,
+                inline_data: None,
+            });
+            custom_dyn.spectra.push(nmr_core::project::SpectrumAsset {
+                id: "r2_series".into(),
+                title: "15N R2".into(),
+                experiment: "T2_15N".into(),
+                dims: vec![128, 64, 5],
+                sha256: String::new(),
+                storage: nmr_core::project::AssetStorage::RegenerateFromRecipe {
+                    recipe: nmr_core::project::RegenerateRecipe {
+                        kind: "relaxation_series".into(),
+                        source_ref: None,
+                        params: serde_json::json!({
+                            "delays_ms": [16.0, 32.0, 64.0, 96.0, 128.0],
+                            "field_mhz": 700.0
+                        }),
+                    },
+                },
+                storage_override: None,
+                codec_override: None,
+                notes: None,
+                inline_data: None,
+            });
+            custom_dyn.spectra.push(nmr_core::project::SpectrumAsset {
+                id: "hetnoe_pair".into(),
+                title: "hetNOE".into(),
+                experiment: "HETNOE_15N".into(),
+                dims: vec![128, 64, 2],
+                sha256: String::new(),
+                storage: nmr_core::project::AssetStorage::RegenerateFromRecipe {
+                    recipe: nmr_core::project::RegenerateRecipe {
+                        kind: "hetnoe_pair".into(),
+                        source_ref: None,
+                        params: serde_json::json!({ "sat_time_s": 4.0, "field_mhz": 700.0 }),
+                    },
+                },
+                storage_override: None,
+                codec_override: None,
+                notes: None,
+                inline_data: None,
+            });
+            custom_dyn.sync_manifest();
+            app.apply_loaded_ferric_project(&custom_dyn, None, false)
+                .expect("apply custom dynamics project");
+            assert_eq!(app.sequence.len(), 8);
+            assert_eq!(app.relax_panel.r1_fits.len(), 8);
+            assert!((app.relax_panel.primary_field_mhz - 700.0).abs() < 1e-6);
+            assert_eq!(app.relax_panel.r1_curves[&1].times_sec.len(), 5);
+            assert_eq!(app.relax_panel.r2_curves[&1].times_sec.len(), 5);
+            assert_eq!(app.desired_header_strip_label(), "MiniPep Dynamics");
+
+            // GB1 starter omits pure-noise synthetic HNCO when BMRB 7280 lacks C' shifts (N13).
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::OpenStarter("protein-gb1-idp-hn".to_string()),
+            );
+            assert!(app.hncacb_3d.is_some());
+            assert!(
+                app.hnco_3d.is_none(),
+                "BMRB 7280 has no backbone C' shifts so pure-noise hnco_3d must be omitted"
+            );
+            assert_eq!(app.desired_header_strip_label(), "GB1 Backbone (56 aa)");
+        }
+    }
+
+    #[test]
+    fn r10_jcamp_paste_remove_and_repaste_allocates_unique_ids() {
+        use super::octet_canvas::OctetBackendAdapter;
+        use super::CoreOctetBackendAdapter;
+        use nmr_core::octet_analyt::jcamp_spec1d::{
+            synthesize_1d_nmr, write_jcamp_nmr, JcampCompression, Synthesize1dOptions,
+        };
+        use nmr_core::octet_analyt::nmr_predict::{predict_nmr, NmrNucleus};
+        use nmr_core::octet_analyt::AnalytMol;
+        use nmr_core::octet_mol::Molecule;
+
+        let make_jcamp = |smiles: &str| -> String {
+            let sc = CoreOctetBackendAdapter
+                .name_or_smiles_to_scene(smiles)
+                .expect("backend ok")
+                .expect("valid smiles");
+            let mol = Molecule::from(&sc);
+            let amol = AnalytMol::from(&mol);
+            let pred = predict_nmr(&amol, NmrNucleus::H1, None, None);
+            let spec = synthesize_1d_nmr(&pred, &Synthesize1dOptions::default());
+            write_jcamp_nmr(&spec, JcampCompression::Affn)
+        };
+
+        let mut app = super::NmrWorkbenchApp::default();
+        app.stack1d_panel.traces.clear();
+        app.stack1d_panel.ref_trace_idx = 0;
+
+        app.load_text_in_memory(&make_jcamp("CCO"), "pasted text");
+        assert_eq!(app.stack1d_panel.traces.len(), 1);
+        let a_id = app.stack1d_panel.traces[0].id.clone();
+
+        app.load_text_in_memory(&make_jcamp("CC(=O)O"), "pasted text");
+        assert_eq!(app.stack1d_panel.traces.len(), 2);
+        let b_id = app.stack1d_panel.traces[1].id.clone();
+        assert_ne!(a_id, b_id);
+
+        // Close page 0 (A), mirroring Remove1dPage(0).
+        let removed = app.stack1d_panel.traces.remove(0);
+        assert_eq!(removed.id, a_id);
+        let next_idx = app
+            .stack1d_panel
+            .ref_trace_idx
+            .min(app.stack1d_panel.traces.len() - 1);
+        app.stack1d_panel
+            .restore_or_init_trace_page_without_saving(next_idx);
+
+        // Paste C: must NOT collide with surviving B or reuse removed A.
+        app.load_text_in_memory(&make_jcamp("c1ccccc1"), "pasted text");
+        assert_eq!(app.stack1d_panel.traces.len(), 2);
+        let c_id = app.stack1d_panel.traces[1].id.clone();
+        assert_ne!(
+            c_id, b_id,
+            "pasted JCAMP C must not collide with surviving B"
+        );
+        assert_ne!(c_id, a_id, "pasted JCAMP C must not reuse removed A id");
+    }
+
+    #[test]
+    fn r11_pasted_jcamp_preserves_mhz_nucleus_and_picks_all_peaks() {
+        let make_lorentz_jcamp = |title: &str,
+                                  nuc: &str,
+                                  obs_mhz: f64,
+                                  first_x: f64,
+                                  last_x: f64,
+                                  peaks: &[(f64, f64, f64)]|
+         -> String {
+            let n = 4096usize;
+            let mut out = format!(
+                "##TITLE= {title}\n\
+                 ##JCAMP-DX= 5.01\n\
+                 ##DATA TYPE= NMR SPECTRUM\n\
+                 ##.OBSERVE FREQUENCY= {obs_mhz:.4}\n\
+                 ##.OBSERVE NUCLEUS= ^{nuc}\n\
+                 ##.SOLVENT NAME= CDCl3\n\
+                 ##XUNITS= PPM\n\
+                 ##YUNITS= ARBITRARY UNITS\n\
+                 ##FIRSTX= {first_x:.6}\n\
+                 ##LASTX= {last_x:.6}\n\
+                 ##NPOINTS= {n}\n\
+                 ##XFACTOR= 1.0\n\
+                 ##YFACTOR= 1.0\n\
+                 ##XYDATA= (X++(Y..Y))\n"
+            );
+            for i in 0..n {
+                let t = (i as f64) / ((n - 1) as f64);
+                let x = first_x + (last_x - first_x) * t;
+                let mut y = 0.0_f64;
+                for &(c, h, w) in peaks {
+                    let dx = (x - c) / w;
+                    y += h / (1.0 + dx * dx);
+                }
+                out.push_str(&format!("{x:.6} {y:.6}\n"));
+            }
+            out.push_str("##END=\n");
+            out
+        };
+
+        let h1_jcamp = make_lorentz_jcamp(
+            "synth_1h_600",
+            "1H",
+            600.0,
+            10.0,
+            0.0,
+            &[(7.25, 100.0, 0.01), (3.65, 85.0, 0.01), (1.20, 120.0, 0.01)],
+        );
+        let c13_jcamp = make_lorentz_jcamp(
+            "synth_13c_150",
+            "13C",
+            150.87,
+            200.0,
+            0.0,
+            &[(172.0, 90.0, 0.15), (61.5, 100.0, 0.15), (18.2, 80.0, 0.15)],
+        );
+
+        let mut app = super::NmrWorkbenchApp::default();
+        app.stack1d_panel.traces.clear();
+        app.stack1d_panel.ref_trace_idx = 0;
+
+        app.load_text_in_memory(&h1_jcamp, "pasted_h1.jdx");
+        assert_eq!(app.stack1d_panel.traces.len(), 1);
+        let tr_h1 = &app.stack1d_panel.traces[0];
+        let spec_h1 = &tr_h1
+            .raw_spec
+            .as_ref()
+            .expect("pasted 1H JCAMP must attach Spectrum1D")
+            .0;
+        assert!(
+            (spec_h1.axis.obs_mhz - 600.0).abs() < 1e-2,
+            "expected 600 MHz on pasted 1H JCAMP, got {}",
+            spec_h1.axis.obs_mhz
+        );
+        assert_eq!(
+            nmr_gui::workbook::trace_1d_nucleus(tr_h1),
+            "1H",
+            "expected 1H nucleus on pasted 1H JCAMP"
+        );
+        assert!(
+            spec_h1.imag.is_some(),
+            "load_user_spectra should reconstruct imaginary channel via Hilbert"
+        );
+        assert_eq!(
+            app.stack1d_panel.picked_peaks.len(),
+            3,
+            "expected all 3 peaks picked on pasted 1H JCAMP, got {:?}",
+            app.stack1d_panel
+                .picked_peaks
+                .iter()
+                .map(|p| p.ppm)
+                .collect::<Vec<_>>()
+        );
+
+        app.load_text_in_memory(&c13_jcamp, "pasted_c13.jdx");
+        assert_eq!(app.stack1d_panel.traces.len(), 2);
+        let tr_c13 = &app.stack1d_panel.traces[1];
+        let spec_c13 = &tr_c13
+            .raw_spec
+            .as_ref()
+            .expect("pasted 13C JCAMP must attach Spectrum1D")
+            .0;
+        assert!(
+            (spec_c13.axis.obs_mhz - 150.87).abs() < 1e-2,
+            "expected 150.87 MHz on pasted 13C JCAMP, got {}",
+            spec_c13.axis.obs_mhz
+        );
+        assert_eq!(
+            nmr_gui::workbook::trace_1d_nucleus(tr_c13),
+            "13C",
+            "expected 13C nucleus on pasted 13C JCAMP"
+        );
+        assert_eq!(
+            app.stack1d_panel.picked_peaks.len(),
+            3,
+            "expected all 3 peaks picked on pasted 13C JCAMP, got {:?}",
+            app.stack1d_panel
+                .picked_peaks
+                .iter()
+                .map(|p| p.ppm)
+                .collect::<Vec<_>>()
         );
     }
 }

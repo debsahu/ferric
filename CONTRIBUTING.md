@@ -1,6 +1,6 @@
 # Contributing to `FERRIC`
 
-Thank you for contributing to **FERRIC**! Because this project is built strictly clean-room under the **MIT License**, please review and follow the guidelines in [`AGENTS.md`](AGENTS.md) before opening a pull request.
+Thank you for contributing to **FERRIC**! FERRIC's core NMR engines are clean-room under the **MIT License** (with temporarily adapted Apache-2.0 2D chemical studio modules tracked in `THIRD_PARTY.md` and `LICENSES/Apache-2.0.txt`); please review and follow the guidelines in [`AGENTS.md`](AGENTS.md) before opening a pull request.
 
 ## 1. Clean-Room & Provenance Policy (Non-Negotiable)
 

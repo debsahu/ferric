@@ -12,7 +12,8 @@
 | Crate | Version | SPDX Licence | Used in | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
 | `serde` | `1.0.229` | `MIT OR Apache-2.0` | `nmr-core` | Serialization traits for chemical shift prior tables |
-| `serde_json` | `1.0.154` | `MIT OR Apache-2.0` | `nmr-core`, `nmr-gui` | JSON reader/writer for BMRB prior tables and Octet `.oct` scenes |
+| `serde_json` | `1.0.154` | `MIT OR Apache-2.0` | `nmr-core`, `nmr-gui` | JSON reader/writer for BMRB prior tables and project metadata |
+| `flate2` | `1.1.11` | `MIT OR Apache-2.0` | `nmr-core` | Pure-Rust Deflate/CRC-32 (`rust_backend`, `wasm32`-compatible) for `.ferric` archives and `#p=v1:` URL fragments |
 | `bytemuck` | `1.25.2` | `Zlib OR Apache-2.0 OR MIT` | `nmr-gpu`, `nmr-gui` | Zero-copy POD struct casting for GPU uniform & storage buffers |
 | `pollster` | `0.4.0` | `Apache-2.0 OR MIT` | `nmr-gpu` | Minimal single-threaded executor for headless `wgpu` initialization |
 | `wgpu` | `30.0.1` | `MIT OR Apache-2.0` | `nmr-gpu`, `nmr-gui` | Cross-platform WebGPU / Metal / Vulkan / DX12 compute & rendering |
@@ -37,6 +38,7 @@ All 333 resolved packages (329 external crates) in `Cargo.lock` were audited via
 | `js-sys`, `web-time` | `0.3.107` / `1.1.0` | `MIT OR Apache-2.0` | WebAssembly JS standard objects and browser time bindings |
 | `parking_lot`, `lock_api`, `smallvec`, `hashbrown`, `indexmap` | `0.12` / `0.4` / `1.16` / `0.17` / `2.14` | `MIT OR Apache-2.0` | Synchronization primitives and compact data structures |
 | `bytemuck_derive`, `objc2-*`, `dispatch2`, `foldhash`, `slotmap`, `zlib-rs` | various | `Zlib` / `Zlib OR Apache-2.0 OR MIT` | macOS Metal Objective-C bindings, fast hashing, and arena maps |
+| `miniz_oxide`, `crc32fast` | `0.9.1` / `1.5.5` | `MIT OR Zlib OR Apache-2.0` / `MIT OR Apache-2.0` | Pure-Rust Deflate codec and CRC-32 backend used by `flate2` (`rust_backend`) |
 | `zerocopy`, `moxcms`, `pxfm`, `num_enum` | `0.8` / `0.1` / `0.7` | `BSD-2-Clause` / `BSD-3-Clause` (with `MIT`/`Apache-2.0`) | Safe byte transmutation and color/math helpers |
 | `libloading` | `0.8.9` | `ISC` | Dynamic shared library loader for Vulkan/windowing backends |
 
@@ -78,7 +80,7 @@ All empirical chemical-shift priors, topology tables, torsion/secondary-shift co
 
 ## 4. Adapted Open-Source Algorithm Attribution
 
-- **Octet-Draw** (<https://github.com/SamChemMan/Octet-Draw>, Copyright (c) 2026 Sam Ellis, **Apache-2.0**): Chemical graph/stereochemistry layout (`octet_mol`), 1D ¹H/¹³C NMR & exact-mass/IUPAC analytical engines (`octet_analyt`), publication-quality ACS/RSC/JOC/Angewandte vector & raster 2D chemical rendering (`octet_render`), and interactive `egui` canvas workflows (`octet_canvas`) are adapted into pure Rust under the permissive Apache License 2.0.
+- **Octet-Draw** (<https://github.com/SamChemMan/Octet-Draw>, Copyright (c) 2026 Sam Ellis, **Apache-2.0**, full licence text in [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt)): Chemical graph/stereochemistry layout (`octet_mol`), non-GNN 1D ¹H/¹³C NMR & exact-mass/IUPAC analytical helpers (`octet_analyt`), publication-quality ACS/RSC/JOC/Angewandte vector & raster 2D chemical rendering (`octet_render`), and interactive `egui` canvas workflows (`octet_canvas`) are adapted into pure Rust under the permissive Apache License 2.0. Proprietary third-party 2D editor file format codecs have been removed (`v0.20.2` Option 1), leaving only open formats (`SMILES`, `InChI`, `MOL`/`SDF`, `JCAMP-DX`, `SVG`, `PDF`, `PNG`), and a full clean-room replacement is scheduled for Phase 32 (`v0.20.3`).
 - **LEGOLAS** (<https://github.com/roitberg-group/legolas>, Roitberg Group, **MIT License**; Darrows, M. Y., Kodituwakku, D., Xue, J., Pickering, I., Terrel, N. S. & Roitberg, A. E., "LEGOLAS: A Machine Learning Method for Rapid and Accurate Predictions of Protein NMR Chemical Shifts," *J. Chem. Theory Comput.* **2025**, 21(8), 4266–4275, `10.1021/acs.jctc.5c00026`; building on ANI-1 Atomic Environment Vectors, Smith, J. S., Isayev, O. & Roitberg, A. E., *Chem. Sci.* **2017**, 8, 3192–3203, `10.1039/C6SC05720A`): Architectural reference for the clean-room pure-Rust and WebGPU WGSL implementation of the species-resolved ANI-AEV descriptor, per-nucleus ensemble MLP shift predictor, epistemic uncertainty ($\sigma_{\text{ens}}$), and `LEGOLAS-V1` SHA-256 weight bundle codec (`crates/nmr-core/src/legolas_shifts.rs`, `crates/nmr-gpu/src/legolas_gpu.rs`, `crates/nmr-gpu/src/shaders/legolas_aev.wgsl`). No third-party source files or pre-trained weight binaries are vendored; untrained architectures carry `weights_trained = false` and fail closed on prediction until verified trained weights are loaded.
 - **FID-Net** (<https://github.com/gogulan-k/FID-Net>, Gogulan Karunanithy (2021), **MIT License**; Karunanithy, G. & Hansen, D. F., "FID-Net: A versatile deep neural network architecture for NMR spectral reconstruction and virtual decoupling," *J. Biomol. NMR* **2021**, 75, 179–191, `10.1007/s10858-021-00366-w`): Architectural reference for the clean-room pure-Rust and WebGPU WGSL dilated 1D convolutional NMR time-domain reconstruction, denoising, and virtual-decoupling engine (`crates/nmr-core/src/fidnet.rs`, `crates/nmr-gpu/src/fidnet_gpu.rs`). No third-party source files or pre-trained HDF5 weight binaries are vendored.
 

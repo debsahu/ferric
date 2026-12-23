@@ -24,8 +24,8 @@ use nmr_core::octet_assign::{
     swap_or_lock_assignment, AutoAssign1DResult,
 };
 use nmr_core::octet_mol::{
-    clean_2d, expand_abbreviations, parse_inchi, parse_smiles, read_cdxml, read_mol, read_sdf,
-    BondKind, Molecule,
+    clean_2d, expand_abbreviations, parse_inchi, parse_smiles, read_mol, read_sdf, BondKind,
+    Molecule,
 };
 use nmr_core::octet_render::{
     build_peptide_scene, chair_sprout_vectors, compile_scene_primitives, expand_multiplet_lines_hz,
@@ -49,9 +49,6 @@ pub type OctetGraph = RenderScene;
 /// Supported chemical & publication import/export formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IoFormat {
-    OctJson,
-    Cdxml,
-    CdxHex,
     MolV2000,
     Sdf,
     Smiles,
@@ -64,9 +61,6 @@ pub enum IoFormat {
 
 impl IoFormat {
     pub const ALL: &'static [IoFormat] = &[
-        IoFormat::Cdxml,
-        IoFormat::CdxHex,
-        IoFormat::OctJson,
         IoFormat::MolV2000,
         IoFormat::Sdf,
         IoFormat::Smiles,
@@ -79,9 +73,6 @@ impl IoFormat {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::OctJson => "OCT (.oct JSON)",
-            Self::Cdxml => "CDXML (.cdxml)",
-            Self::CdxHex => "CDX Binary (.cdx hex)",
             Self::MolV2000 => "MOL V2000 (.mol)",
             Self::Sdf => "SDF (.sdf)",
             Self::Smiles => "SMILES (.smi)",
@@ -96,14 +87,7 @@ impl IoFormat {
     pub fn can_import(self) -> bool {
         matches!(
             self,
-            Self::OctJson
-                | Self::Cdxml
-                | Self::CdxHex
-                | Self::MolV2000
-                | Self::Sdf
-                | Self::Smiles
-                | Self::InChI
-                | Self::JcampDx
+            Self::MolV2000 | Self::Sdf | Self::Smiles | Self::InChI | Self::JcampDx
         )
     }
 }
@@ -160,7 +144,7 @@ pub type PredictedSignals1h13cWithMeta =
     (Vec<PredictedSignalWithMeta>, Vec<PredictedSignalWithMeta>);
 
 /// Optional adapter trait allowing `integrator` in `crates/nmr-gui/src/main.rs` to delegate
-/// SMILES/InChI/CDX/CDXML, Clean 2D, IUPAC naming, exact properties, and HOSE NMR prediction
+/// SMILES/InChI/MOL/SDF, Clean 2D, IUPAC naming, exact properties, and HOSE NMR prediction
 /// directly to `nmr_core::octet_mol` and `nmr_core::octet_analyt`!
 ///
 /// Every method defaults to `None` so `OctetDrawPanel` falls back seamlessly to its built-in
@@ -471,7 +455,7 @@ pub struct OctetDrawPanel {
     scene_dirty: bool,
     /// Toggleable floating hotkey legend window for rapid 2D sketching.
     pub show_hotkey_legend: bool,
-    /// One-step SMILES / MOL / CDXML / InChI quick-paste input buffer.
+    /// One-step SMILES / MOL / SDF / InChI quick-paste input buffer.
     pub quick_paste_buffer: String,
     /// Validation or parse error from the Quick Sketch paste bar (kept open on error).
     quick_paste_error: Option<String>,
@@ -586,7 +570,7 @@ impl OctetDrawPanel {
             last_prediction_time_s: None,
             prediction_revision: 0,
             current_frame_time_s: 0.0,
-            status_msg: "Octet Chemical Studio ready - click/drag to draw bonds, right-click for canvas menu, V to select, 1/2/3/W/H for bond styles.".to_string(),
+            status_msg: "2D Chemical Structure Studio ready - click/drag to draw bonds, right-click for canvas menu, V to select, 1/2/3/W/H for bond styles.".to_string(),
             sprout_toast: None,
             backend: None,
         };
@@ -800,7 +784,7 @@ impl OctetDrawPanel {
     // Geometry, Snapping, Sprouting, Clean 2D & Peptide/Name Actions
     // ========================================================================
 
-    /// Compute optimal ChemDraw / Octet-Draw next bond direction `(dx, dy)` in molecular y-up space
+    /// Compute optimal 2D chemical editor next bond direction `(dx, dy)` in molecular y-up space
     /// from `atom_idx` (including automatic chair axial -> equatorial sprouting, and always pointing
     /// outward away from attached ring centroids and neighbor vectors).
     pub fn next_sprout_direction(&self, atom_idx: usize) -> [f64; 2] {
@@ -1192,7 +1176,7 @@ impl OctetDrawPanel {
             if let Some(cleaned) = ad.clean_2d(&self.scene) {
                 self.scene = cleaned;
                 self.recompute_live_analytics();
-                self.status_msg = "Cleaned 2D coordinates (octet_mol)".to_string();
+                self.status_msg = "Cleaned 2D coordinates".to_string();
                 return;
             }
         }
@@ -1619,23 +1603,29 @@ impl OctetDrawPanel {
         self.recompute_live_analytics();
     }
 
-    pub fn recompute_live_analytics(&mut self) {
+    #[allow(clippy::type_complexity)]
+    fn compute_live_analytics_values(
+        &self,
+    ) -> (
+        usize,
+        usize,
+        MolecularPropertiesSummary,
+        Vec<SpectrumSignal1D>,
+        Vec<SpectrumSignal1D>,
+        Vec<SignalPredictionMeta>,
+        Vec<SignalPredictionMeta>,
+    ) {
         let sel_u32: BTreeSet<u32> = self.selected_atoms.iter().map(|&i| i as u32).collect();
         let (sub, resolved_idx, total_mols, parent_map) = extract_active_molecule_subgraph_with_map(
             &self.scene,
             &sel_u32,
             self.active_molecule_index,
         );
-        self.active_molecule_index = resolved_idx;
-        self.total_molecules = total_mols;
-
         let pred_solv_opt = self.prediction_solvent_opt().map(str::to_string);
         if let Some(ad) = &self.backend {
-            if let Some(props) = ad.compute_properties(&sub) {
-                self.cached_props = props;
-            } else {
-                self.cached_props = compute_builtin_properties(&sub);
-            }
+            let props = ad
+                .compute_properties(&sub)
+                .unwrap_or_else(|| compute_builtin_properties(&sub));
             if let Some((mut h1_pairs, mut c13_pairs)) = ad.predict_nmr_1h_13c_with_meta(
                 &sub,
                 self.spectrometer_mhz,
@@ -1647,41 +1637,12 @@ impl OctetDrawPanel {
                 let (mut c13, c13_meta): (Vec<_>, Vec<_>) = c13_pairs.into_iter().unzip();
                 remap_signal_atoms_to_parent(&mut h1, &parent_map);
                 remap_signal_atoms_to_parent(&mut c13, &parent_map);
-                self.cached_1h = h1;
-                self.cached_13c = c13;
-                self.cached_1h_meta = h1_meta;
-                self.cached_13c_meta = c13_meta;
-            } else {
-                let (mut h1, mut c13) = predict_builtin_nmr_1h_13c(&sub);
-                remap_signal_atoms_to_parent(&mut h1, &parent_map);
-                remap_signal_atoms_to_parent(&mut c13, &parent_map);
-                self.cached_1h_meta = vec![
-                    SignalPredictionMeta {
-                        sd_ppm: 0.35,
-                        source: "additivity".to_string(),
-                        sphere_level: 0,
-                        quality: "rough".to_string(),
-                    };
-                    h1.len()
-                ];
-                self.cached_13c_meta = vec![
-                    SignalPredictionMeta {
-                        sd_ppm: 3.5,
-                        source: "additivity".to_string(),
-                        sphere_level: 0,
-                        quality: "rough".to_string(),
-                    };
-                    c13.len()
-                ];
-                self.cached_1h = h1;
-                self.cached_13c = c13;
+                return (resolved_idx, total_mols, props, h1, c13, h1_meta, c13_meta);
             }
-        } else {
-            self.cached_props = compute_builtin_properties(&sub);
             let (mut h1, mut c13) = predict_builtin_nmr_1h_13c(&sub);
             remap_signal_atoms_to_parent(&mut h1, &parent_map);
             remap_signal_atoms_to_parent(&mut c13, &parent_map);
-            self.cached_1h_meta = vec![
+            let h1_meta = vec![
                 SignalPredictionMeta {
                     sd_ppm: 0.35,
                     source: "additivity".to_string(),
@@ -1690,7 +1651,7 @@ impl OctetDrawPanel {
                 };
                 h1.len()
             ];
-            self.cached_13c_meta = vec![
+            let c13_meta = vec![
                 SignalPredictionMeta {
                     sd_ppm: 3.5,
                     source: "additivity".to_string(),
@@ -1699,9 +1660,73 @@ impl OctetDrawPanel {
                 };
                 c13.len()
             ];
-            self.cached_1h = h1;
-            self.cached_13c = c13;
+            (resolved_idx, total_mols, props, h1, c13, h1_meta, c13_meta)
+        } else {
+            let props = compute_builtin_properties(&sub);
+            let (mut h1, mut c13) = predict_builtin_nmr_1h_13c(&sub);
+            remap_signal_atoms_to_parent(&mut h1, &parent_map);
+            remap_signal_atoms_to_parent(&mut c13, &parent_map);
+            let h1_meta = vec![
+                SignalPredictionMeta {
+                    sd_ppm: 0.35,
+                    source: "additivity".to_string(),
+                    sphere_level: 0,
+                    quality: "rough".to_string(),
+                };
+                h1.len()
+            ];
+            let c13_meta = vec![
+                SignalPredictionMeta {
+                    sd_ppm: 3.5,
+                    source: "additivity".to_string(),
+                    sphere_level: 0,
+                    quality: "rough".to_string(),
+                };
+                c13.len()
+            ];
+            (resolved_idx, total_mols, props, h1, c13, h1_meta, c13_meta)
         }
+    }
+
+    /// Build a lightweight read-only snapshot of this panel with fresh analytics
+    /// computed against the current scene and backend without mutating `self`.
+    pub(crate) fn fresh_readonly_snapshot(&self) -> Self {
+        let (resolved_idx, total_mols, props, h1, c13, h1_meta, c13_meta) =
+            self.compute_live_analytics_values();
+        let mut snap = Self::new();
+        snap.scene = self.scene.clone();
+        snap.style = self.style.clone();
+        snap.selected_atoms = self.selected_atoms.clone();
+        snap.active_molecule_index = resolved_idx;
+        snap.total_molecules = total_mols;
+        snap.prediction_solvent = self.prediction_solvent.clone();
+        snap.experimental_solvent = self.experimental_solvent.clone();
+        snap.spectrometer_mhz = self.spectrometer_mhz;
+        snap.ref_scale_mmol = self.ref_scale_mmol;
+        snap.cached_props = props;
+        snap.cached_1h = h1;
+        snap.cached_13c = c13;
+        snap.cached_1h_meta = h1_meta;
+        snap.cached_13c_meta = c13_meta;
+        snap.cached_stoich = compute_builtin_stoichiometry(&self.scene, self.ref_scale_mmol);
+        snap.auto_assign_result = None;
+        snap.hovered_atom_idx = None;
+        snap.scene_dirty = false;
+        snap.pending_live_predict = false;
+        snap.prediction_revision = self.prediction_revision.saturating_add(1);
+        snap
+    }
+
+    pub fn recompute_live_analytics(&mut self) {
+        let (resolved_idx, total_mols, props, h1, c13, h1_meta, c13_meta) =
+            self.compute_live_analytics_values();
+        self.active_molecule_index = resolved_idx;
+        self.total_molecules = total_mols;
+        self.cached_props = props;
+        self.cached_1h = h1;
+        self.cached_13c = c13;
+        self.cached_1h_meta = h1_meta;
+        self.cached_13c_meta = c13_meta;
         self.cached_stoich = compute_builtin_stoichiometry(&self.scene, self.ref_scale_mmol);
         self.scene_dirty = false;
         self.pending_live_predict = false;
@@ -1741,6 +1766,11 @@ impl OctetDrawPanel {
     /// True while a live structure/solvent edit is waiting on the monotonic debounce window.
     pub fn is_prediction_debounce_pending(&self) -> bool {
         self.pending_live_predict
+    }
+
+    /// True when the structure or prediction solvent has been modified since the last analytics recompute.
+    pub fn is_prediction_stale(&self) -> bool {
+        self.pending_live_predict || self.scene_dirty
     }
 
     /// Update prediction solvent and schedule debounced live prediction using monotonic `now_s`.
@@ -2114,26 +2144,20 @@ impl OctetDrawPanel {
         true
     }
 
-    /// One-step auto-detecting import for SMILES, MOL V2000/V3000, SDF, CDXML, CDX hex,
-    /// InChI, OCT JSON, or JCAMP-DX pasted text.
+    /// One-step auto-detecting import for SMILES, MOL V2000/V3000, SDF,
+    /// InChI, or JCAMP-DX pasted text.
     pub fn paste_structure_auto(&mut self, raw: &str) -> Result<String, String> {
         let buf = raw.trim();
         if buf.is_empty() {
-            return Err("Paste SMILES, MOL, CDXML, or InChI text first".to_string());
+            return Err("Paste SMILES, MOL, SDF, or InChI text first".to_string());
         }
         let upper = buf.to_ascii_uppercase();
-        let fmt = if buf.contains("<CDXML") || buf.contains("<cdxml") {
-            IoFormat::Cdxml
-        } else if buf.contains("$$$$") && buf.contains("V2000") {
+        let fmt = if buf.contains("$$$$") && buf.contains("V2000") {
             IoFormat::Sdf
         } else if upper.contains("V2000") || upper.contains("V3000") || upper.contains("M  END") {
             IoFormat::MolV2000
-        } else if buf.starts_with("VjCD0100") || buf.starts_with("56 6a 43 44") {
-            IoFormat::CdxHex
         } else if buf.starts_with("InChI=") {
             IoFormat::InChI
-        } else if buf.starts_with('{') {
-            IoFormat::OctJson
         } else if upper.contains("##TITLE=") || upper.contains("##JCAMP-DX=") {
             IoFormat::JcampDx
         } else {
@@ -2150,11 +2174,6 @@ impl OctetDrawPanel {
         }
 
         let imported = match fmt {
-            IoFormat::OctJson => serde_json::from_str::<RenderScene>(buf)
-                .map_err(|e| format!("OCT JSON parse error: {e}")),
-            IoFormat::Cdxml => read_cdxml(buf)
-                .map(|doc| molecule_to_render_scene(&doc.merged_molecule()))
-                .or_else(|_| import_builtin_cdxml(buf)),
             IoFormat::Sdf => read_sdf(buf)
                 .and_then(|mut recs| {
                     recs.drain(..)
@@ -2171,7 +2190,6 @@ impl OctetDrawPanel {
             IoFormat::InChI => parse_inchi(buf)
                 .map(|m| molecule_to_render_scene(&m))
                 .map_err(|e| e.message),
-            IoFormat::CdxHex => import_builtin_cdx_hex(buf),
             IoFormat::JcampDx => import_builtin_jcamp_dx(buf, &self.scene),
             IoFormat::Smiles => parse_smiles(buf)
                 .map(|mut m| {
@@ -2236,10 +2254,6 @@ impl OctetDrawPanel {
         }
 
         match self.selected_io_format {
-            IoFormat::OctJson => {
-                self.io_text_buffer = serde_json::to_string_pretty(&self.scene)
-                    .unwrap_or_else(|e| format!("JSON error: {e}"));
-            }
             IoFormat::Svg => {
                 self.io_text_buffer = render_scene_svg(&self.scene, &self.style);
             }
@@ -2275,12 +2289,6 @@ impl OctetDrawPanel {
             IoFormat::InChI => {
                 self.io_text_buffer = format!("InChI=1S/{}/h1H", self.cached_props.formula_hill);
             }
-            IoFormat::Cdxml => {
-                self.io_text_buffer = export_builtin_cdxml(&self.scene, &self.style);
-            }
-            IoFormat::CdxHex => {
-                self.io_text_buffer = export_builtin_cdx_hex(&self.scene);
-            }
             IoFormat::JcampDx => {
                 self.io_text_buffer = export_builtin_jcamp_dx(
                     &self.cached_1h,
@@ -2313,15 +2321,11 @@ impl OctetDrawPanel {
         }
 
         let imported = match self.selected_io_format {
-            IoFormat::OctJson => serde_json::from_str::<RenderScene>(&buf)
-                .map_err(|e| format!("OCT JSON parse error: {e}")),
             IoFormat::MolV2000 | IoFormat::Sdf => import_builtin_mol_v2000(&buf),
-            IoFormat::Cdxml => import_builtin_cdxml(&buf),
             IoFormat::Smiles | IoFormat::InChI => {
                 builtin_name_or_smiles_to_scene(&buf, &self.library)
             }
             IoFormat::JcampDx => import_builtin_jcamp_dx(&buf, &self.scene),
-            IoFormat::CdxHex => import_builtin_cdx_hex(&buf),
             _ => Err("Selected format is export-only (SVG/PDF/PNG)".to_string()),
         };
 
@@ -2523,7 +2527,7 @@ impl OctetDrawPanel {
     }
 
     fn draw_top_workflow_bar(&mut self, ui: &mut egui::Ui) {
-        // <= 5 primary toolbar controls (drawing tools live in the ChemDraw-style left vector icon rail;
+        // <= 5 primary toolbar controls (drawing tools live in the 16-tool left vector icon rail;
         // Undo/Redo/Clear/Extras live in Advanced Tools & Templates and right-click context menu):
         // Clean 2D, Active Molecule, Inspector, 1D NMR, Import/Export
         ui.horizontal_wrapped(|ui| {
@@ -2577,9 +2581,7 @@ impl OctetDrawPanel {
                 });
             if ui
                 .button(egui::RichText::new("Import / Export").size(12.5))
-                .on_hover_text(
-                    "CDXML, CDX, OCT, MOL/SDF, SMILES, InChI, JCAMP-DX, SVG, PDF 1.4, PNG",
-                )
+                .on_hover_text("MOL/SDF, SMILES, InChI, JCAMP-DX, SVG, PDF 1.4, PNG")
                 .clicked()
             {
                 self.refresh_export_buffer();
@@ -2620,7 +2622,7 @@ impl OctetDrawPanel {
         });
         ui.separator();
         let paste_lbl = ui.label(
-            egui::RichText::new("Paste SMILES / MOL / CDXML")
+            egui::RichText::new("Paste SMILES / MOL / SDF")
                 .size(11.5)
                 .strong(),
         );
@@ -2628,7 +2630,7 @@ impl OctetDrawPanel {
             let te = ui
                 .add(
                     egui::TextEdit::singleline(&mut self.quick_paste_buffer)
-                        .hint_text("SMILES, V2000 MOL, or CDXML")
+                        .hint_text("SMILES, V2000 MOL, or SDF")
                         .desired_width(210.0),
                 )
                 .labelled_by(paste_lbl.id);
@@ -2723,7 +2725,7 @@ impl OctetDrawPanel {
                                 "Benzene / Cyclohexane / Cyclopentane / Pyridine",
                             ),
                             ("V / T / Esc", "Select box / Text / Clear selection"),
-                            ("Ctrl+V / Del", "Paste SMILES/MOL/CDXML / Delete"),
+                            ("Ctrl+V / Del", "Paste SMILES/MOL/SDF / Delete"),
                             ("? or F1", "Toggle this hotkey legend"),
                         ] {
                             ui.label(egui::RichText::new(keys).size(11.5).monospace().strong());
@@ -2735,7 +2737,7 @@ impl OctetDrawPanel {
         self.show_hotkey_legend = open;
     }
 
-    /// ChemDraw-style left vertical vector icon rail (~40 px wide, 16 tools, pure `egui::Painter`
+    /// 16-tool left vertical vector icon rail (~40 px wide, pure `egui::Painter`
     /// geometric vector icons, zero emojis, single composite interactive widget).
     fn draw_left_vector_tool_rail(&mut self, ui: &mut egui::Ui) {
         let specs = rail_tool_specs();
@@ -3096,7 +3098,7 @@ impl OctetDrawPanel {
             ui.separator();
             ui.add(
                 egui::TextEdit::singleline(&mut self.quick_paste_buffer)
-                    .hint_text("SMILES / MOL / CDXML")
+                    .hint_text("SMILES / MOL / SDF")
                     .desired_width(145.0),
             );
             if ui
@@ -3242,7 +3244,7 @@ impl OctetDrawPanel {
     }
 
     // ========================================================================
-    // Atom / Bond Mutation Helpers & ChemDraw Keyboard Shortcuts
+    // Atom / Bond Mutation Helpers & 2D Editor Keyboard Shortcuts
     // ========================================================================
 
     fn target_atom_indices(&self) -> Vec<usize> {
@@ -3347,7 +3349,7 @@ impl OctetDrawPanel {
             }
             HoverTarget::Bond(bi) => {
                 if bi < self.scene.bonds.len() {
-                    // ChemDraw rule: Delete on multiple bond lowers order first, single bond deletes!
+                    // Standard rule: Delete on multiple bond lowers order first, single bond deletes!
                     match self.scene.bonds[bi].order {
                         BondOrder::Triple => self.scene.bonds[bi].order = BondOrder::Double,
                         BondOrder::Double | BondOrder::Aromatic => {
@@ -5305,7 +5307,7 @@ impl OctetDrawPanel {
                             .color(egui::Color32::from_rgb(100, 116, 139)),
                         )
                         .on_hover_text(
-                            "Clean-room GINE Deep Ensemble + Empirical-Bayes HOSE + Additivity predictor with calibrated ±σ (ppm)",
+                            "GINE Deep Ensemble (clean-room MIT) + Empirical-Bayes HOSE & additivity helpers (adapted, Apache-2.0) with calibrated ±σ (ppm)",
                         );
                     }
                 });
@@ -5882,7 +5884,7 @@ impl OctetDrawPanel {
         let mut open = self.show_template_gallery;
         let mut chosen_id: Option<String> = None;
 
-        egui::Window::new("Octet Structure & Clipware Template Gallery")
+        egui::Window::new("Structure & Template Gallery")
             .open(&mut open)
             .default_width(540.0)
             .resizable(true)
@@ -6226,7 +6228,7 @@ fn rail_tool_specs() -> Vec<RailToolSpec> {
     ]
 }
 
-/// Draw crisp geometric vector icons for the ChemDraw-style left tool rail using pure
+/// Draw crisp geometric vector icons for the 16-tool left vector rail using pure
 /// `egui::Painter` geometry (zero emojis, zero glyph text).
 fn paint_rail_tool_icon(
     painter: &egui::Painter,
@@ -6673,7 +6675,7 @@ impl OctetDrawPanel {
             let sub = self.active_molecule_subgraph();
             if sub.atoms.is_empty() {
                 return Err(format!(
-                    "No {} NMR signals predicted for the current Octet canvas structure",
+                    "No {} NMR signals predicted for the current 2D canvas structure",
                     if is_13c { "13C" } else { "1H" }
                 ));
             }
@@ -6700,7 +6702,7 @@ impl OctetDrawPanel {
         };
         if signals.is_empty() {
             return Err(format!(
-                "No {} NMR signals predicted for the current Octet canvas structure",
+                "No {} NMR signals predicted for the current 2D canvas structure",
                 if is_13c { "13C" } else { "1H" }
             ));
         }
@@ -6744,7 +6746,7 @@ impl OctetDrawPanel {
             }
         }
         if sublines.is_empty() {
-            return Err("Current Octet structure has no finite predicted signals".to_string());
+            return Err("Current 2D structure has no finite predicted signals".to_string());
         }
 
         let mut data = vec![0.0_f64; n_pts];
@@ -6761,9 +6763,9 @@ impl OctetDrawPanel {
         }
 
         let label = if let Some(sv) = solv_opt {
-            format!("Predicted {nuc_str} (Octet, {:.0} MHz, {sv})", obs_mhz)
+            format!("Predicted {nuc_str} (FERRIC, {:.0} MHz, {sv})", obs_mhz)
         } else {
-            format!("Predicted {nuc_str} (Octet, {:.0} MHz)", obs_mhz)
+            format!("Predicted {nuc_str} (FERRIC, {:.0} MHz)", obs_mhz)
         };
         let axis =
             nmr_core::spectrum::AxisPpm::from_bounds(nuc_str, n_pts, ppm_hi, ppm_lo, obs_mhz);
@@ -7988,7 +7990,7 @@ pub fn predict_builtin_nmr_1h_13c(
 }
 
 // ============================================================================
-// Built-In Name/SMILES Parser + CDXML / CDX / MOL / SDF / SMILES / JCAMP-DX I/O
+// Built-In Name/SMILES Parser + MOL / SDF / SMILES / JCAMP-DX I/O
 // ============================================================================
 
 fn builtin_name_or_smiles_to_scene(
@@ -8426,7 +8428,7 @@ fn export_builtin_mol_v2000(scene: &RenderScene, as_sdf: bool) -> String {
         .collect();
 
     let mut out = String::new();
-    out.push_str("Octet-Draw / FERRIC\n  FERRIC  01012600002D\n\n");
+    out.push_str("FERRIC\n  FERRIC  01012600002D\n\n");
     out.push_str(&format!(
         "{:>3}{:>3}  0  0  0  0  0  0  0  0999 V2000\n",
         real_atoms.len(),
@@ -8531,118 +8533,6 @@ fn import_builtin_mol_v2000(mol_text: &str) -> Result<RenderScene, String> {
     Ok(scene)
 }
 
-fn export_builtin_cdxml(scene: &RenderScene, style: &DocumentStyle) -> String {
-    let bl = style.bond_length_pt;
-    let mut xml = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n\
-         <!DOCTYPE CDXML SYSTEM \"http://www.cambridgesoft.com/xml/cdxml.dtd\" >\n",
-    );
-    xml.push_str(&format!(
-        "<CDXML BondLength=\"{:.2}\" LineWidth=\"{:.2}\" BoldWidth=\"{:.2}\">\n  <page id=\"1\">\n    <fragment id=\"2\">\n",
-        bl, style.line_width_pt, style.bold_width_pt
-    ));
-    for (i, a) in scene.atoms.iter().enumerate() {
-        if a.is_multi_center() {
-            continue;
-        }
-        let px = 200.0 + a.x * bl;
-        let py = 200.0 - a.y * bl;
-        xml.push_str(&format!(
-            "      <n id=\"{}\" p=\"{px:.2} {py:.2}\" ElementSymbol=\"{}\"/>\n",
-            10 + i,
-            a.label
-        ));
-    }
-    for (bi, b) in scene.bonds.iter().enumerate() {
-        let ord = match b.order {
-            BondOrder::Single => "1",
-            BondOrder::Double => "2",
-            BondOrder::Triple => "3",
-            BondOrder::Aromatic => "1.5",
-            _ => "1",
-        };
-        let disp = match b.stereo {
-            BondStereo::UpWedge => " Display=\"WedgeBegin\"",
-            BondStereo::DownHash => " Display=\"WedgedHashBegin\"",
-            BondStereo::Wavy => " Display=\"Wavy\"",
-            _ => "",
-        };
-        xml.push_str(&format!(
-            "      <b id=\"{}\" B=\"{}\" E=\"{}\" Order=\"{ord}\"{disp}/>\n",
-            1000 + bi,
-            10 + b.a,
-            10 + b.b
-        ));
-    }
-    xml.push_str("    </fragment>\n  </page>\n</CDXML>\n");
-    xml
-}
-
-fn import_builtin_cdxml(xml: &str) -> Result<RenderScene, String> {
-    if !xml.contains("<CDXML") {
-        return Err("Invalid CDXML document (missing <CDXML> root)".to_string());
-    }
-    let mut scene = RenderScene::new();
-    let mut id_map: BTreeMap<String, usize> = BTreeMap::new();
-
-    for raw_tag in xml.split('<') {
-        let tag = raw_tag.trim();
-        if tag.starts_with("n ") {
-            let id = extract_xml_attr(tag, "id").unwrap_or_default();
-            let p_str = extract_xml_attr(tag, "p").unwrap_or_default();
-            let mut coords = p_str.split_whitespace();
-            let px: f64 = coords.next().and_then(|s| s.parse().ok()).unwrap_or(200.0);
-            let py: f64 = coords.next().and_then(|s| s.parse().ok()).unwrap_or(200.0);
-            let sym = extract_xml_attr(tag, "ElementSymbol")
-                .or_else(|| match extract_xml_attr(tag, "Element").as_deref() {
-                    Some("7") => Some("N".to_string()),
-                    Some("8") => Some("O".to_string()),
-                    Some("9") => Some("F".to_string()),
-                    Some("15") => Some("P".to_string()),
-                    Some("16") => Some("S".to_string()),
-                    Some("17") => Some("Cl".to_string()),
-                    Some("35") => Some("Br".to_string()),
-                    Some("53") => Some("I".to_string()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "C".to_string());
-            let idx = scene.add_atom(SceneAtom::new(
-                sym,
-                (px - 200.0) / 14.4,
-                (200.0 - py) / 14.4,
-            ));
-            if !id.is_empty() {
-                id_map.insert(id, idx);
-            }
-        } else if tag.starts_with("b ") {
-            let b_id = extract_xml_attr(tag, "B").unwrap_or_default();
-            let e_id = extract_xml_attr(tag, "E").unwrap_or_default();
-            if let (Some(&u), Some(&v)) = (id_map.get(&b_id), id_map.get(&e_id)) {
-                let ord = match extract_xml_attr(tag, "Order").as_deref() {
-                    Some("2") => BondOrder::Double,
-                    Some("3") => BondOrder::Triple,
-                    Some("1.5") => BondOrder::Aromatic,
-                    _ => BondOrder::Single,
-                };
-                let mut sb = SceneBond::new(u, v, ord);
-                if let Some(disp) = extract_xml_attr(tag, "Display") {
-                    if disp.contains("Hash") {
-                        sb.stereo = BondStereo::DownHash;
-                    } else if disp.contains("Wedge") {
-                        sb.stereo = BondStereo::UpWedge;
-                    } else if disp.contains("Wavy") {
-                        sb.stereo = BondStereo::Wavy;
-                    }
-                }
-                scene.add_bond(sb);
-            }
-        }
-    }
-    let [cx, cy] = scene.atom_centroid();
-    scene.translate(-cx, -cy);
-    Ok(scene)
-}
-
 /// Convert an `octet_mol::Molecule` (Ångström coordinates, bond length ~1.54 Å) into a
 /// normalized `octet_render::RenderScene` (bond length 1.0, centered around origin).
 fn molecule_to_render_scene(mol: &Molecule) -> RenderScene {
@@ -8706,51 +8596,6 @@ fn molecule_to_render_scene(mol: &Molecule) -> RenderScene {
     scene
 }
 
-fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
-    let pat = format!("{attr_name}=\"");
-    let start = tag.find(&pat)? + pat.len();
-    let end = tag[start..].find('"')? + start;
-    Some(tag[start..end].to_string())
-}
-
-fn export_builtin_cdx_hex(scene: &RenderScene) -> String {
-    // Standard 22-byte ChemDraw CDX binary header (`VjCD0100` + magic bytes) + embedded OCT payload tag
-    let mut bytes: Vec<u8> = Vec::new();
-    bytes.extend_from_slice(b"VjCD0100\x04\x03\x02\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
-    if let Ok(json) = serde_json::to_vec(scene) {
-        bytes.extend_from_slice(&[0x00, 0x90]); // Custom scene tag
-        let len = (json.len().min(65535)) as u16;
-        bytes.extend_from_slice(&len.to_le_bytes());
-        bytes.extend_from_slice(&json[..len as usize]);
-    }
-    bytes.extend_from_slice(&[0x00, 0x00]); // End of CDX object
-    bytes
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn import_builtin_cdx_hex(hex_str: &str) -> Result<RenderScene, String> {
-    let mut bytes = Vec::new();
-    let clean: String = hex_str.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    for pair in clean.as_bytes().chunks_exact(2) {
-        let s = std::str::from_utf8(pair).unwrap_or("00");
-        bytes.push(u8::from_str_radix(s, 16).map_err(|_| "Invalid hex byte")?);
-    }
-    if bytes.len() < 24 || &bytes[0..8] != b"VjCD0100" {
-        return Err("Invalid CDX binary header (expected VjCD0100)".to_string());
-    }
-    if bytes.len() >= 26 && bytes[22] == 0x00 && bytes[23] == 0x90 {
-        let len = u16::from_le_bytes([bytes[24], bytes[25]]) as usize;
-        if bytes.len() >= 26 + len {
-            return serde_json::from_slice::<RenderScene>(&bytes[26..26 + len])
-                .map_err(|e| format!("CDX scene decode error: {e}"));
-        }
-    }
-    Ok(RenderScene::new())
-}
-
 fn export_builtin_jcamp_dx(
     signals_1h: &[SpectrumSignal1D],
     freq_mhz: f64,
@@ -8758,7 +8603,7 @@ fn export_builtin_jcamp_dx(
     solvent: Option<&str>,
 ) -> String {
     let mut jdx = String::new();
-    jdx.push_str("##TITLE=Octet-Draw / FERRIC Predicted 1D 1H NMR\n");
+    jdx.push_str("##TITLE=FERRIC Predicted 1D 1H NMR\n");
     jdx.push_str("##JCAMP-DX=5.01\n");
     jdx.push_str("##DATA TYPE=NMR SPECTRUM\n");
     jdx.push_str(&format!("##MOLFORM={formula}\n"));
@@ -9103,7 +8948,7 @@ mod tests {
         assert_eq!(
             panel.last_tool_slot_rects.len(),
             16,
-            "Left vector icon rail must expose all 16 ChemDraw tools"
+            "Left vector icon rail must expose all 16 drawing tools"
         );
 
         // Verify clicking Benzene tool slot (index 10) activates Benzene RingStamp
@@ -10048,7 +9893,7 @@ mod tests {
 
         // 2. Click inside SMILES input: popup must stay open and canvas must not gain stray atoms
         {
-            let input = harness.get_by_label("Paste SMILES / MOL / CDXML");
+            let input = harness.get_by_label("Paste SMILES / MOL / SDF");
             input.click();
         }
         harness.run();
@@ -10058,23 +9903,19 @@ mod tests {
             "Clicking inside Quick Sketch TextEdit must not leak clicks onto canvas"
         );
         assert!(
-            harness
-                .query_by_label("Paste SMILES / MOL / CDXML")
-                .is_some(),
+            harness.query_by_label("Paste SMILES / MOL / SDF").is_some(),
             "Popup must remain open after clicking inside TextEdit"
         );
 
         // 3. Invalid input via Apply keeps popup open and shows an error
         {
-            let input = harness.get_by_label("Paste SMILES / MOL / CDXML");
+            let input = harness.get_by_label("Paste SMILES / MOL / SDF");
             input.type_text("   ");
         }
         harness.get_by_label("Apply").click();
         harness.run();
         assert!(
-            harness
-                .query_by_label("Paste SMILES / MOL / CDXML")
-                .is_some(),
+            harness.query_by_label("Paste SMILES / MOL / SDF").is_some(),
             "Popup must remain open on paste error"
         );
         assert!(
@@ -10084,7 +9925,7 @@ mod tests {
 
         // 4. Invalid input via Enter also keeps popup open and displays the error
         {
-            let input = harness.get_by_label("Paste SMILES / MOL / CDXML");
+            let input = harness.get_by_label("Paste SMILES / MOL / SDF");
             input.click();
             input.type_text("???");
         }
@@ -10092,9 +9933,7 @@ mod tests {
         harness.key_press(egui::Key::Enter);
         harness.run();
         assert!(
-            harness
-                .query_by_label("Paste SMILES / MOL / CDXML")
-                .is_some(),
+            harness.query_by_label("Paste SMILES / MOL / SDF").is_some(),
             "Popup must remain open when Enter fails"
         );
         assert!(harness.state().quick_paste_error.is_some());
@@ -10102,7 +9941,7 @@ mod tests {
         // 5. Valid SMILES + Enter applies structure and closes popup
         harness.state_mut().quick_paste_buffer.clear();
         {
-            let input = harness.get_by_label("Paste SMILES / MOL / CDXML");
+            let input = harness.get_by_label("Paste SMILES / MOL / SDF");
             input.click();
             input.type_text("CCOC(=O)c1ccccc1");
         }
@@ -10114,9 +9953,7 @@ mod tests {
         assert_eq!(harness.state().undo_len(), 1);
         assert!(harness.state().quick_paste_error.is_none());
         assert!(
-            harness
-                .query_by_label("Paste SMILES / MOL / CDXML")
-                .is_none(),
+            harness.query_by_label("Paste SMILES / MOL / SDF").is_none(),
             "Popup must close after successful Enter apply"
         );
 
@@ -10126,9 +9963,7 @@ mod tests {
         harness.get_by_label("Benzene").click();
         harness.run();
         assert!(
-            harness
-                .query_by_label("Paste SMILES / MOL / CDXML")
-                .is_none(),
+            harness.query_by_label("Paste SMILES / MOL / SDF").is_none(),
             "Quick Rings button must close Quick Sketch popup"
         );
 
@@ -10137,9 +9972,7 @@ mod tests {
         harness.get_by_label("CN").click();
         harness.run();
         assert!(
-            harness
-                .query_by_label("Paste SMILES / MOL / CDXML")
-                .is_none(),
+            harness.query_by_label("Paste SMILES / MOL / SDF").is_none(),
             "Sprout Functional Group button must close Quick Sketch popup"
         );
     }

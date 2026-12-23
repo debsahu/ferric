@@ -438,6 +438,7 @@ pub const fn workbench_action_is_destructive(action: WorkbenchAction) -> bool {
             | WorkbenchAction::LoadUbiquitinDemo
             | WorkbenchAction::LoadDemoSuite
             | WorkbenchAction::LoadSessionNef
+            | WorkbenchAction::OpenProjectFile
             | WorkbenchAction::LoadPathOrSpectrum
             | WorkbenchAction::ReSimulateSyntheticNoise
             | WorkbenchAction::ProcessAllRawFids
@@ -3353,7 +3354,8 @@ fn execute_inspect_workbench_data(
                         "description": meta.description,
                         "chord_badge": meta.chord_badge,
                         "destructive": workbench_action_is_destructive(act),
-                        "blocked_via_mcp": act == WorkbenchAction::LoadPathOrSpectrum,
+                        "blocked_via_mcp": act == WorkbenchAction::LoadPathOrSpectrum
+                            || act == WorkbenchAction::OpenProjectFile,
                     })
                 })
                 .collect();
@@ -3973,8 +3975,15 @@ fn dispatch_mcp_jsonrpc_object(
                         } => (*action, *overwrite, *confirm),
                         _ => unreachable!(),
                     };
-                    if wb_action == WorkbenchAction::LoadPathOrSpectrum {
-                        let reason = "Use run_workbench_workflow(action='load_study_folder', path=..., confirm=true) to load sandboxed datasets via MCP".to_string();
+                    if wb_action == WorkbenchAction::LoadPathOrSpectrum
+                        || wb_action == WorkbenchAction::OpenProjectFile
+                    {
+                        let reason = if wb_action == WorkbenchAction::OpenProjectFile {
+                            "Open .ferric projects from the GUI (File -> Open / Project Hub), or use shipped MCP tools project_inspect / project_create"
+                                .to_string()
+                        } else {
+                            "Use run_workbench_workflow(action='load_study_folder', path=..., confirm=true) to load sandboxed datasets via MCP".to_string()
+                        };
                         inner.undo_log.record_blocked_security(format!(
                             "dispatch_workbench_action: {reason}"
                         ));
@@ -4738,10 +4747,14 @@ fn finish_rejected_http_response(
         payload.as_bytes(),
     );
     let _ = stream.shutdown(Shutdown::Write);
-    if drain_already_buffered && stream.set_nonblocking(true).is_ok() {
+    if drain_already_buffered {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(25)));
+        let start = std::time::Instant::now();
+        let max_elapsed = std::time::Duration::from_millis(50);
         let mut scratch = [0u8; 4096];
         let mut drained = 0usize;
-        while drained < 64 * 1024 {
+        while drained < 64 * 1024 && start.elapsed() < max_elapsed {
             match (&*stream).read(&mut scratch) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => drained += n,

@@ -43,7 +43,7 @@ impl JournalStyle {
         JournalStyle::Presentation,
     ];
 
-    /// Human-readable display name matching ChemDraw / Octet-Draw style sheets.
+    /// Human-readable display name for publication style sheets.
     pub fn name(self) -> &'static str {
         match self {
             Self::Acs1996 => "ACS Document 1996",

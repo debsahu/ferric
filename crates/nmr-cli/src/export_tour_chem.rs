@@ -886,7 +886,7 @@ fn compute_mod06_data() -> Result<Mod06Data, String> {
         "schema_version": TOUR_SCHEMA_VERSION,
         "module_index": 6,
         "slug": "06_nmr1d_multiplet_qnmr_octet",
-        "title": "1D NMR Processing, Hoye Multiplets, GUM qNMR & Octet Linking",
+        "title": "1D NMR Processing, Hoye Multiplets, GUM qNMR & 2D Structure Linking",
         "subtitle": "HSVD Water Suppression, Whittaker Baseline, ddd J-Tree, GUM Purity & (S)-Ibuprofen",
         "manual_chapter": "05-nmr1d-multiplets-and-dosy.html",
         "validation_badge": {
@@ -926,7 +926,7 @@ fn compute_mod06_data() -> Result<Mod06Data, String> {
                 "index": 4,
                 "start_sec": 12.0,
                 "end_sec": 16.0,
-                "title": "Octet (S)-Ibuprofen <-> 1H/13C Shift Linking",
+                "title": "2D Structure (S)-Ibuprofen <-> 1H/13C Shift Linking",
                 "caption": "ACS 2D skeletal depiction with CIP (S)-perception links every heavy atom interactively to predicted 1H/13C shifts.",
                 "metric_pill": format!("C13H18O2 · {} CIP annotations · {} 1H / {} 13C signals", cip.atoms.len(), pred_1h.signals.len(), pred_13c.signals.len())
             }
@@ -2364,7 +2364,7 @@ fn render_mod06_scene(c: &mut Canvas2d, d: &Mod06Data, t_sec: f64) {
             ),
         ),
         _ => (
-            "Octet ACS 2D (S)-Ibuprofen <-> Bidirectional 1H/13C Peak Link",
+            "2D Structure ACS (S)-Ibuprofen <-> Bidirectional 1H/13C Peak Link",
             format!(
                 "SMILES -> clean_2d -> perceive_cip -> {} primitives",
                 d.octet_compiled.primitives.len()
@@ -2703,7 +2703,7 @@ fn render_mod06_scene(c: &mut Canvas2d, d: &Mod06Data, t_sec: f64) {
                 80.0,
                 1228.0,
                 544.0,
-                "D. Octet ACS 2D (S)-Ibuprofen Depiction <-> Bidirectional 1H/13C Peak Link",
+                "D. Small-Molecule Studio ACS 2D (S)-Ibuprofen Depiction <-> Bidirectional 1H/13C Peak Link",
                 "parse_smiles -> clean_2d -> perceive_cip -> compile_scene_primitives · Live atom-to-shift cursor",
             );
             let n_atoms = d.octet_scene.atoms.len().max(1);
@@ -2927,7 +2927,7 @@ fn render_mod06_scene(c: &mut Canvas2d, d: &Mod06Data, t_sec: f64) {
     draw_tour_chrome(
         c,
         &TourChromeSpec {
-            title: "06 · 1D NMR: HSVD/WHITTAKER · HOYE ddd · GUM qNMR · OCTET",
+            title: "06 · 1D NMR: HSVD/WHITTAKER · HOYE ddd · GUM qNMR · 2D STRUCTURE",
             badge_label: "SYNTHETIC FORWARD-MODEL SHOWCASE (F14 OPEN)",
             badge_color: [251, 191, 36],
             ch_idx: ch,

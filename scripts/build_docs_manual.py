@@ -50,7 +50,7 @@ def _read_workspace_version() -> str:
 
 SITE_TITLE = "FERRIC Manual"
 SITE_VERSION_BADGE = f"v{_read_workspace_version()} · Rust + WebGPU"
-SITE_TAGLINE = "Clean-Room Biomolecular & Analytical NMR Platform"
+SITE_TAGLINE = "Open-Source Biomolecular & Analytical NMR Platform"
 
 EXPECTED_MANUAL_CHAPTERS: Tuple[str, ...] = (
     "index.md",
@@ -2502,7 +2502,7 @@ def render_page_html(
         {next_html}
       </nav>
       <footer class="footer-note">
-        {html.escape(SITE_TITLE)} ({html.escape(SITE_VERSION_BADGE)}) · MIT License · 100% Clean-Room Open-Source NMR Platform
+        {html.escape(SITE_TITLE)} ({html.escape(SITE_VERSION_BADGE)}) · MIT License + Adapted Apache-2.0 2D Studio · Open-Source NMR Platform
       </footer>
     </main>
 

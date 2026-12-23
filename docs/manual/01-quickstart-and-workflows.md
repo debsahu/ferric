@@ -244,9 +244,9 @@ ferric assign \
 
 ---
 
-## Small-Molecule & Mixture Workflows: 1D NMR, `Octet` & `DOSY`
+## Small-Molecule & Mixture Workflows: 1D NMR, 2D Structure & `DOSY`
 
-For synthetic organic chemistry, natural products, pharmaceutical quality control (`qNMR`), reaction monitoring, unseparated multi-component mixtures, and untargeted biofluid cohorts, FERRIC combines the **`Octet` 2D Chemical Studio** with the **Analytical 1D, `DOSY` & Metabolomics Studios** (detailed in [Chapter 5](05-nmr1d-multiplets-and-dosy.md) and [Chapter 8](08-metabolomics-and-chemometrics.md)):
+For synthetic organic chemistry, natural products, pharmaceutical quality control (`qNMR`), reaction monitoring, unseparated multi-component mixtures, and untargeted biofluid cohorts, FERRIC combines the **2D Chemical Structure Studio** with the **Analytical 1D, `DOSY` & Metabolomics Studios** (detailed in [Chapter 5](05-nmr1d-multiplets-and-dosy.md) and [Chapter 8](08-metabolomics-and-chemometrics.md)):
 
 1. **Sketch or Import a 2D Molecule (`ferric chem` / `Small molecule -> Sketcher`)**:
    ```bash
@@ -261,5 +261,5 @@ For synthetic organic chemistry, natural products, pharmaceutical quality contro
    - Separate mixture components in situ via Bruker `difflist` (`STE` / `BPP-LED`) or Varian `gzlvl1` pseudo-2D `DOSY` (`ferric dosy fit`, `dosy ilt`, `dosy mw`) using `BIC`-selected discrete 1–3 component Stejskal–Tanner fitting on CPU/WebGPU, Stokes–Einstein $R_h$/`MW` estimation, and 4-mode multi-spectrum kinetics/difference stacks.
    - Run untargeted 1D cohort bucketing (`AI-Binning`), `PQN` dilution normalization, `PCA` Hotelling $T^2$/$Q$ outlier screening, leak-free stratified `k`-fold `OPLS-DA`, and `STOCSY` spin-system correlation (`ferric metabolomics {bin, pca, oplsda, stocsy}`).
 
-![Octet 2D chemical depiction and 1H/13C chemical shift linking](../assets/08_octet_structure_link.svg)
+![2D chemical depiction and 1H/13C chemical shift linking](../assets/08_octet_structure_link.svg)
 *Figure 1.3: Deterministic `ferric export-fig --panel octet` output rendering ACS-styled `(S)`-Ibuprofen 2D skeletal depiction with Cahn–Ingold–Prelog stereochemical perception and linked `1H`/`13C` chemical-shift table.*

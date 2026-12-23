@@ -27,6 +27,7 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 | **Phase 24** | `T24.1`–`T24.5` | Pure-Rust `FERRIC_NMRGNN_V2` (`e3c_shared_dual`) + `prefer_solv` HOSE + additivity ensemble, line-order canonicalization & GUI solvent (`v0.19.0`; `T24.1`/`T24.3` open) | `nmr-core`, `nmr-cli`, `nmr-gui`, `docs/` | `InChIKey-14` `13C 1.0781/2.1536` PASS; `All-1H 0.1853/0.4223` & `Add 3.7827` CI/`2024` MISS (`v0.19.0`-only exception) |
 | **Phase 25** | `T25.0`, `T25.2a`, `T25.1`–`T25.3` | `v0.19.1` foundation (`T25.0` Kekule fix & retrain, `T25.2a` sealed Holdouts A/B, `M6` calibration, dev HOSE vs GNN) `[x]`; `v0.19.2` solvent/H-bond, data & DFT pilot `[ ]` | `nmr-core`, `scripts/`, `docs/` | `0` multi-Kekule failures across `29,975` mols; `4.69 MB` (`3.62 ms/mol`); `M6` `< 0.7%` seen/novel gap; Holdouts A (`225`) & B (`224`) sealed |
 | **Phase 26** | `T26.1`–`T26.3` | `v0.20.0` leakage-free 3D conformer teacher, gated 3D-to-2D student distillation & optional pure-Rust 3D mode -> single-shot Holdout B `[ ]` | `nmr-core`, `nmr-cli`, `scripts/`, `docs/` | Gated on `T26.1` `>= 0.025 ppm` `1H C-H` CV gain & runtime/energy-cost gate (`<= 50 ms/mol`) before Holdout B scoring |
+| **Phase 31** | `T31.1`–`T31.8` | `v0.20.2` portable `.ferric` / `.ferric-template` ZIP projects, pure-Rust shuffle-delta & Zender bit-grooming codecs, storage modes, provenance/sanitize/diff/relink, 8 starting points, `#p=v1:` / `?from=`, crash recovery, CLI & MCP (`specs/25`) | `nmr-core`, `nmr-gui`, `nmr-cli`, `scripts/`, `docs/` | Archive hardening (zip-slip/dups/1024/256 MiB/bomb/CRC/`NaN`); bit-exact lossless default; HTTPS/SSRF rejection matrix; `8/8` starting points; `build_docs_manual.py --check` |
 | **Phase 32** | `T32.1`–`T32.5` | `v0.20.3` full clean-room replacement of adapted 2D structure editor, cheminformatics & vector renderer (open specs only; full detachment from Octet-Draw) `[ ]` | `nmr-core`, `nmr-gui`, `docs/` | Zero remaining adapted code or `Octet-Draw` entry in `THIRD_PARTY.md`; `0` regressions on GNN/HOSE/QM/dossier/project suites; `wasm32` green |
 | **Phase 33** | `T33.1`–`T33.6` | `v0.20.4` reaction monitoring, automatic cross-acquisition reacting-mixture drift detector, `MCR-ALS`/`VTNA` kinetics, multi-modality evidence slots & GUI studio `[ ]` | `nmr-core`, `nmr-gui`, `nmr-cli`, `docs/` | `< 1%` rate-constant bias on synthetic 5-component reacting mixture; `0` false-positive drift flags on stationary controls; `100%` intermediate detection; `wasm32` green |
 | **Phase 34** | `T34.1`–`T34.6` | `v0.21.0` trained `LEGOLAS` ANI-AEV protein CS neural ensemble, `POTENCI`-grade coil baseline, WebGPU `BME`/MaxEnt IDP ensemble reweighting & unknown-protein Day-1 `.ferric` starting-point planner `[ ]` | `nmr-core`, `nmr-gpu`, `nmr-gui`, `nmr-cli`, `docs/` | Single-shot cold holdout beats `struct_shifts` across all 6 backbone nuclei + methyls with calibrated `+/- sigma`; `< 1e-4 ppm` CPU/WebGPU parity; `BME` improves held-out restraint CV; `wasm32` green |
@@ -625,7 +626,7 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 - **Task ID**: `T30.2`
 - **Owned Files/Modules**: `crates/nmr-gui/src/octet_canvas.rs`, `crates/nmr-gui/src/stack1d_panel.rs`, `crates/nmr-core/src/octet_assign.rs`
 - **Clean-Room Literature Citations**: Public 2D chemical drawing interaction conventions and vector depiction principles; clean-room GNN + HOSE chemical-shift prediction and automated 1D shift-to-structure assignment (`docs/specs/22-small-molecule-nmr-prediction.md`).
-- **User/CLI/GUI Contract**: Streamline 2D sketcher ergonomics for zero-friction chemistry input (single-keystroke heteroatom assignment, instant ring/chain/functional-group placement, fast sprout/bond toggling, hotkey cheat-sheet, and clipboard SMILES/MOL/CDXML paste) wired directly to sub-millisecond pure-Rust debounced 1H/13C prediction on every topology or solvent change, updating simulated 1D spin-system multiplets and peak assignments live on the 1D spectrum.
+- **User/CLI/GUI Contract**: Streamline 2D sketcher ergonomics for zero-friction chemistry input (single-keystroke heteroatom assignment, instant ring/chain/functional-group placement, fast sprout/bond toggling, hotkey cheat-sheet, and clipboard SMILES/MOL/SDF paste) wired directly to sub-millisecond pure-Rust debounced 1H/13C prediction on every topology or solvent change, updating simulated 1D spin-system multiplets and peak assignments live on the 1D spectrum.
 - **Quantitative Done Gate**: Interactive sketch edits trigger debounced end-to-end 1H/13C shift prediction and 1D simulated overlay updates smoothly within UI frame budgets (`< 10 ms` prediction latency on drug-like molecules <= 64 heavy atoms), preserves exact undo/redo state and `wasm32` compatibility (zero `std::fs` / `std::time::Instant`), and passes GUI sketcher/prediction integration tests. `[x]`
 
 ### T30.3: Unified 3-Zone Small-Molecule Spectrum, Residual & Signal-Detail Workbench (`v0.20.0`, depends on `T30.1` & `T30.2`) `[x]`
@@ -662,6 +663,66 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 - **Clean-Room Literature Citations**: Pure-Rust `%PDF-1.4` vector graphics (`crates/nmr-core/src/fig_pdf.rs`) and self-contained HTML5/SVG publication archival standards; ACS/RSC supporting-information NMR reporting guidelines.
 - **User/CLI/GUI Contract**: Generate a portable, single-file offline interactive HTML assignment dossier (embedded 2D molecular SVG with numbered/highlighted atoms, interactive 1D/2D spectral panels, bidirectional atom <-> signal <-> 2D correlation highlighting, explicit `exact`/`collective`/`ambiguous` and swap-set badges, and an unassigned residual/impurity audit table) plus a matching multi-page publication vector PDF (`ferric nmr1d dossier --html <out.html> --pdf <out.pdf>` and GUI export buttons) sharing the same coordinate/highlight data model.
 - **Quantitative Done Gate**: Export tests verify offline self-containment (zero external CDN/network URLs in generated HTML), valid SVG/HTML structure and `%PDF-1.4` header/EOF + non-empty vector streams, accurate reproduction of all evidence links/alternatives/unassigned residuals, and clean `wasm32` + CLI/manual doc checks. `[x]`
+
+---
+
+## Phase 31: Portable Projects, Save Files, Lab Templates & Shareable Starting Points *(v0.20.2, post-v0.20.0)*
+
+### T31.1: Hardened ZIP Container, Pure-Rust `ArrayCodec` & RFC 4648 `base64url` (`v0.20.2`, Wave A) `[x]`
+- **Task ID**: `T31.1`
+- **Owned Files/Modules**: `crates/nmr-core/Cargo.toml`, `crates/nmr-core/src/archive_io.rs`, `crates/nmr-core/src/lib.rs`, `THIRD_PARTY.md`
+- **Clean-Room Literature Citations**: PKWARE ZIP APPNOTE 6.3.x; Deutsch (RFC 1951 Deflate, **1996**); Josefsson (RFC 4648 Section 5 unpadded `base64url`, **2006**); Zender (*Geosci. Model Dev.* **2016**, 9, 3199-3211: alternating bit-grooming); standard IEEE-754 bit XOR/delta + byte-plane shuffle preconditioning.
+- **User/CLI/GUI Contract**: Add offline `flate2` `1.1.11` (`default-features = false`, `features = ["rust_backend"]` via `miniz_oxide` `0.9.1` + `crc32fast` `1.5.5`, MIT/Apache-2.0, `wasm32`-native); implement hardened `ZipWriter`/`ZipArchive` (uncompressed entry #0 `mimetype`, Stored/Deflate, CRC-32, zip-slip/duplicate rejection, `1024`-entry cap, configurable `256 MiB` limit, bomb-ratio guard, non-finite float validation), `ArrayCodec` (`RawF32Le`/`F64Le`, lossless default `ShuffleDeltaDeflateF32`/`F64`, opt-in `BitGroomedShuffleDeltaDeflateF32 { keep_mantissa_bits: 12 }` truncating `11` mantissa bits with up to `2^-12` `≈ 2.44e-4` max relative error / `~1e-8` mean bias), and pure-Rust `base64url`.
+- **Quantitative Done Gate**: Adversarial archive security tests pass (zip-slip, duplicates, entry cap, bomb ratio, bad CRC, `NaN`/`Inf`); bit-exact `f32`/`f64` lossless round-trip and tighter Zender bit-groomed compression ratio on synthetic Lorentzian NMR traces; `clippy -D warnings` and `wasm32-unknown-unknown` clean. `[x]`
+
+### T31.2: `FerricProject` v1 Model, Storage Modes, Starting Points & Sharing Codecs (`v0.20.2`, Wave A) `[x]`
+- **Task ID**: `T31.2`
+- **Owned Files/Modules**: `crates/nmr-core/src/project.rs`, `crates/nmr-core/src/lib.rs`, `crates/nmr-core/tests/project_tests.rs`
+- **Clean-Room Literature Citations**: FIPS 180-4 (SHA-256 via `crate::torsion_db::sha256_hex`); Gutmanas et al. (*Nat. Struct. Mol. Biol.* **2015**, NEF v1.1 interoperability via `WorkbenchSessionState`); RFC 3986 (client-only URL fragment semantics); OWASP SSRF URL validation principles.
+- **User/CLI/GUI Contract**: Implement `FerricProject` (`schema_version: 1`, `ProjectKind::{Project, Template, StartingPoint}`), `StorageMode::{AutoHybrid { max_embed_bytes: 25_000_000 }, Embedded, Linked, Compact}` (`Linked` desktop-only, preserving `RegenerateFromRecipe`) with per-spectrum overrides and `AssetStorage::{Embedded, Linked, RegenerateFromRecipe}`, `ProvenanceEvent` audit trail, `save_project_bytes`/`load_project_bytes`/`inspect_project_bytes` (manifest read without decoding bulk arrays), `sanitize_for_sharing`, `diff_projects`, `relink_missing_spectra` (confined strictly inside `--search-dir`, filename + SHA-256 verification, never recording absolute host paths), 8 curated built-in starting points (`protein-gb1-idp-hn` displayed as `GB1 Backbone (56 aa)`), `#p=v1:` URL fragment codec (sanitized by default, `8 KiB` warn / `64 KiB` cap / bomb guard), and HTTPS-only SSRF-hardened `validate_remote_project_url` (rejecting `0x`/octal/numeric IPv4 shorthands and IPv4-mapped IPv6).
+- **Quantitative Done Gate**: Unit/integration tests cover all 4 storage modes, `25 MB` `AutoHybrid` boundary, per-spectrum override, sanitize/diff/relink, all 8 starting points round-tripping, `#p=v1:` warning/cap/bomb guards, and full HTTPS/SSRF rejection matrix; `clippy -D warnings` and `wasm32-unknown-unknown` clean. `[x]`
+
+### T31.3: Desktop/Browser Persistence, Crash Recovery & OS File Associations (`v0.20.2`, Wave A) `[x]`
+- **Task ID**: `T31.3`
+- **Owned Files/Modules**: `crates/nmr-gui/src/project_io.rs`, `crates/nmr-gui/src/lib.rs`, `crates/nmr-gui/Cargo.toml` *(if `web-sys` features needed)*, `scripts/package_release.py`
+- **Clean-Room Literature Citations**: Original clean-room desktop/browser persistence design, POSIX atomic write-fsync-rename discipline, freedesktop.org shared-mime-info & Apple Launch Services UTI conventions.
+- **User/CLI/GUI Contract**: Standalone native + `wasm32` persistence module (`RecentProjectsStore` 20-entry pin/eviction, `normalize_project_extension`, `write_atomic_bytes`, debounced `CrashRecoveryStore` with 3 rotating snapshots + clean-exit sentinel + `wasm32` `QuotaExceededError` degradation, `extract_startup_project_arg`, Blob download, `#p=v1:`/`?from=` URL helpers, and explicit-confirm `25 MiB` HTTPS fetch helper re-validating post-redirect `response.url`; DNS-resolved private hosts rely on browser CORS/PNA) plus `.ferric` (`application/vnd.ferric.project+zip`) & `.ferric-template` (`application/vnd.ferric.template+zip`) associations in `scripts/package_release.py` (macOS `Info.plist`, Linux `.desktop` + shared-mime-info XML; Windows `Launch-NMR-Workbench.bat` without WiX/MSI yet).
+- **Quantitative Done Gate**: Native + `wasm32` `clippy -D warnings` green; `project_io` tests cover atomic overwrite/error cleanup, 20-entry eviction/pinning, 3-slot crash rotation, URL parsing, and unconfirmed fetch refusal; `package_release.py` validators pass. `[x]`
+
+### T31.4: Spec 25, Phase 31 Roadmap & Manual Chapter 11 (`v0.20.2`, Wave A) `[x]`
+- **Task ID**: `T31.4`
+- **Owned Files/Modules**: `docs/specs/25-projects-save-files-and-shareable-starting-points.md`, `TODO.md`, `docs/roadmap/MASTER_ROADMAP.md`, `docs/manual/11-projects-save-files-and-sharing.md`, `docs/manual/index.md`
+- **Clean-Room Literature Citations**: Same citations as `T31.1`-`T31.3`; clean-room documentation hygiene rules (`AGENTS.md`).
+- **User/CLI/GUI Contract**: Author Spec 25 covering container layout, security hardening, lossless & opt-in bit-groomed codecs, storage modes, provenance/sanitize/diff/relink, 8 starting points, `#p=v1:` and `?from=` security, persistence/recovery, OS associations, and shipped CLI/MCP surfaces; update `TODO.md`, `MASTER_ROADMAP.md`, and add Manual Chapter 11.
+- **Quantitative Done Gate**: `python3 scripts/build_docs_manual.py --check` and `python3 scripts/check_docs_cli_flags.py --check` exit `0` with zero forbidden vendor tokens, zero host paths, and `0`-byte diff on `Cargo.toml` and `docs/specs/03-assignment.md`. `[x]`
+
+### T31.5: Workbench UI Wiring for Projects, Starting Points & Sharing (`v0.20.2`, Wave B, depends on `T31.1`-`T31.3`) `[x]`
+- **Task ID**: `T31.5`
+- **Owned Files/Modules**: `crates/nmr-gui/src/` (File menu, Start screen, project dialogs, URL startup handler)
+- **Clean-Room Literature Citations**: Original clean-room interactive scientific UI built on `egui` / `eframe` and `nmr-core::project`.
+- **User/CLI/GUI Contract**: Wire `nmr_core::project` and `nmr_gui::project_io` into File menu Save/Open/Save-As-Template, Start screen with 8 starting points + Recent Projects (pin/remove), Storage/Codec selector dialog (`Linked` disabled on web), Relink Missing Spectra workflow, Crash-Recovery banner, `#p=v1:` share-link generator, and mandatory HTTPS confirmation modal for `?from=`.
+- **Quantitative Done Gate**: Automated GUI/state tests (`egui_kittest`) verify save/open round-trip, recovery restore, relink hash rejection, and unconfirmed `?from=` refusal on both native and `wasm32`. `[x]`
+
+### T31.6: Headless `ferric project` CLI (`v0.20.2`, Wave B, depends on `T31.2`) `[x]`
+- **Task ID**: `T31.6`
+- **Owned Files/Modules**: `crates/nmr-cli/src/project_cmd.rs`, `crates/nmr-cli/src/main.rs`, `crates/nmr-cli/tests/`, `docs/manual/`
+- **Clean-Room Literature Citations**: `docs/specs/25-projects-save-files-and-shareable-starting-points.md` (§10.1).
+- **User/CLI/GUI Contract**: Implement `ferric project` subcommands (`inspect`, `init`, `starters`, `pack`, `sanitize`, `diff`, `relink`, `share-link`) with deterministic JSON output, strict exit codes, blind-review-safe default `share-link`, `--search-dir`-confined `relink` (no absolute host paths), `RegenerateFromRecipe`-preserving `pack --mode linked`, and CLI docs/flag sync.
+- **Quantitative Done Gate**: End-to-end CLI integration tests pass across all 8 shipped subcommands; `check_docs_cli_flags.py --check` green. `[x]`
+
+### T31.7: MCP `project_*` Tools & Live Bridge (`v0.20.2`, Wave C, depends on `T31.2` & `T31.5`) `[x]`
+- **Task ID**: `T31.7`
+- **Owned Files/Modules**: `crates/nmr-core/src/mcp.rs`, `crates/nmr-gui/src/mcp_bridge.rs`, `crates/nmr-core/tests/`
+- **Clean-Room Literature Citations**: `docs/specs/18-mcp-server-and-bridge.md` & `docs/specs/25-projects-save-files-and-shareable-starting-points.md` (§10.2).
+- **User/CLI/GUI Contract**: Register read-only (`project_inspect`, `project_list_starters`, `project_diff`, `project_export_share_link` — sanitized by default) and read-write (`project_create`, `project_sanitize`) MCP tools honoring existing sandbox and authorization modes, with zero implicit remote `?from=` fetching.
+- **Quantitative Done Gate**: JSON-RPC tests verify read-only write refusal, sandbox path rejection, create-only overwrite protection, sanitize/share-link safety, and zero network side effects. `[x]`
+
+### T31.8: Cross-Platform Round-Trip Verification, Compression Audit & `v0.20.2` Release Prep (`v0.20.2`, Wave C, depends on `T31.5`-`T31.7`) `[ ]`
+- **Task ID**: `T31.8`
+- **Owned Files/Modules**: `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, `README.md`, `docs/manual/index.md`
+- **Clean-Room Literature Citations**: Release & benchmark governance rules (`AGENTS.md`).
+- **User/CLI/GUI Contract**: Verify desktop-to-browser-to-desktop `.ferric` round-trip, record lossless vs Zender bit-groomed compression ratios on synthetic/public NMR fixtures, confirm all 4/4 CI checks and `AGENTS.md` protein benchmark gates pass, and prepare `v0.20.2` release metadata.
+- **Quantitative Done Gate**: Full CI green, `AGENTS.md` 5-seed `--realistic` and `CISD3` gates unregressed, `0`-byte diff on `docs/specs/03-assignment.md`, and release docs synced. `[ ]`
 
 ---
 
@@ -793,5 +854,4 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 - **Clean-Room Literature Citations**: All peer-reviewed citations from `T34.1`–`T34.5`.
 - **User/CLI/GUI Contract**: Author clean-room Spec 28 covering corpus curation, homolog-firewall splits, `LEGOLAS-V1` training/quantization/calibration, `POTENCI`-grade hybrid blending, opt-in homology transfer, `BME` reweighting, and Day-1 starting-point planning; publish cold validation results with 95% CIs and add a user manual chapter.
 - **Quantitative Done Gate**: Spec 28, cold validation report, `build_docs_manual.py --check`, `check_docs_cli_flags.py --check`, native + `wasm32` `clippy`, and workspace test suites pass with `0`-byte diff on `docs/specs/03-assignment.md`. `[ ]`
-
 

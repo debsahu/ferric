@@ -31,6 +31,18 @@ use crate::solver::AssignResult;
 /// Default maximum undo/redo ring-buffer depth (`256` reversible steps).
 pub const MAX_UNDO_STEPS: usize = 256;
 
+/// Explicit typed structural caps enforced by [`WorkbenchSessionState::validate_invariants`].
+pub const MAX_SESSION_PEAKS: usize = 200_000;
+pub const MAX_SESSION_SEQUENCE_LEN: usize = 50_000;
+pub const MAX_SESSION_ASSIGNMENTS: usize = 50_000;
+pub const MAX_SESSION_LOCKED_RESIDUES: usize = 50_000;
+pub const MAX_SESSION_CONFIRMED_LINKS: usize = 200_000;
+pub const MAX_SESSION_CONTOUR_LAYERS: usize = 256;
+pub const MAX_SESSION_PROCESSING_RECIPES: usize = 1_024;
+pub const MAX_SESSION_REFERENCE_OFFSETS: usize = 64;
+pub const MAX_SESSION_LOAD_WARNINGS: usize = 1_024;
+pub const MAX_SESSION_LOAD_WARNINGS_BYTES: usize = 256 * 1024;
+
 // ============================================================================
 // Serde shim for `Peak` (kept local so `crates/nmr-core/src/peaks.rs` stays untouched)
 // ============================================================================
@@ -448,8 +460,72 @@ impl WorkbenchSessionState {
             .collect()
     }
 
-    /// Verify all bijective `(spin_system <-> residue_seq_idx)` assignment and lock invariants.
+    /// Verify all bijective `(spin_system <-> residue_seq_idx)` assignment, lock, and size invariants.
     pub fn validate_invariants(&self) -> Result<(), String> {
+        if self.peaks.len() > MAX_SESSION_PEAKS {
+            return Err(format!(
+                "peaks length ({}) exceeds maximum ({MAX_SESSION_PEAKS})",
+                self.peaks.len()
+            ));
+        }
+        if self.sequence.len() > MAX_SESSION_SEQUENCE_LEN {
+            return Err(format!(
+                "sequence length ({}) exceeds maximum ({MAX_SESSION_SEQUENCE_LEN})",
+                self.sequence.len()
+            ));
+        }
+        if self.assignments.len() > MAX_SESSION_ASSIGNMENTS {
+            return Err(format!(
+                "assignments length ({}) exceeds maximum ({MAX_SESSION_ASSIGNMENTS})",
+                self.assignments.len()
+            ));
+        }
+        if self.locked_residues.len() > MAX_SESSION_LOCKED_RESIDUES {
+            return Err(format!(
+                "locked_residues length ({}) exceeds maximum ({MAX_SESSION_LOCKED_RESIDUES})",
+                self.locked_residues.len()
+            ));
+        }
+        if self.confirmed_links.len() > MAX_SESSION_CONFIRMED_LINKS {
+            return Err(format!(
+                "confirmed_links length ({}) exceeds maximum ({MAX_SESSION_CONFIRMED_LINKS})",
+                self.confirmed_links.len()
+            ));
+        }
+        if self.contour_layers.len() > MAX_SESSION_CONTOUR_LAYERS {
+            return Err(format!(
+                "contour_layers length ({}) exceeds maximum ({MAX_SESSION_CONTOUR_LAYERS})",
+                self.contour_layers.len()
+            ));
+        }
+        if self.processing_recipes.len() > MAX_SESSION_PROCESSING_RECIPES {
+            return Err(format!(
+                "processing_recipes length ({}) exceeds maximum ({MAX_SESSION_PROCESSING_RECIPES})",
+                self.processing_recipes.len()
+            ));
+        }
+        let ref_offsets_len = self.reference_offsets.len();
+        if ref_offsets_len > MAX_SESSION_REFERENCE_OFFSETS {
+            return Err(format!(
+                "reference_offsets length ({ref_offsets_len}) exceeds maximum ({MAX_SESSION_REFERENCE_OFFSETS})"
+            ));
+        }
+        if self.load_warnings.len() > MAX_SESSION_LOAD_WARNINGS {
+            return Err(format!(
+                "load_warnings length ({}) exceeds maximum ({MAX_SESSION_LOAD_WARNINGS})",
+                self.load_warnings.len()
+            ));
+        }
+        let load_warnings_bytes = self
+            .load_warnings
+            .iter()
+            .fold(0usize, |acc, w| acc.saturating_add(w.len()));
+        if load_warnings_bytes > MAX_SESSION_LOAD_WARNINGS_BYTES {
+            return Err(format!(
+                "load_warnings total byte length ({load_warnings_bytes}) exceeds maximum ({MAX_SESSION_LOAD_WARNINGS_BYTES})"
+            ));
+        }
+
         if !self.seq_ids.is_empty() && self.seq_ids.len() != self.sequence.len() {
             return Err(format!(
                 "seq_ids length ({}) does not match sequence length ({})",

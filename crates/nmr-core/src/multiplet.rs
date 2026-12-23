@@ -4902,7 +4902,7 @@ impl MultipletAssignmentTable {
         for &idx in octet_atom_indices {
             if idx >= self.atom_map.entries.len() {
                 return Err(MultipletError::InvalidParameter(format!(
-                    "Octet atom index {idx} out of bounds (molecule has {} atoms)",
+                    "2D structure atom index {idx} out of bounds (molecule has {} atoms)",
                     self.atom_map.entries.len()
                 )));
             }

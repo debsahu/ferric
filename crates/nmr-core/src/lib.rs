@@ -13,6 +13,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod af_assign_priors;
 pub mod af_concordance;
+pub mod archive_io;
 pub mod aromatic;
 pub mod artsy_rdc;
 pub mod assigned_peaks;
@@ -67,6 +68,7 @@ pub mod peaks;
 pub mod picker;
 pub mod priors;
 pub mod process;
+pub mod project;
 pub mod pulprog;
 pub mod qc;
 pub mod qm_irrep;

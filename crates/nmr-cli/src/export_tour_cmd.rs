@@ -256,7 +256,7 @@ pub fn export_tour_usage() -> &'static str {
        03_structure_noe_rdc           1UBQ 3D trace, 1D3Z NOEs, Saupe RDC Q_free, & S^2 orbit\n\
        04_relax_modelfree             Locked-footprint SNR, dual-field R1/R2/hetNOE, tau_m, & M1-M5 S^2\n\
        05_exchange_cest_cpmg_csp      CEST, multi-field CPMG dispersion, & quadratic Kd (chem)\n\
-       06_nmr1d_multiplet_qnmr_octet  1D HSVD/Whittaker, Hoye multiplet, qNMR, & Octet (chem)\n\
+       06_nmr1d_multiplet_qnmr_octet  1D HSVD/Whittaker, Hoye multiplet, qNMR, & 2D Structures (chem)\n\
        07_dosy_diffusion              Pseudo-2D BPP-LED DOSY, Stejskal-Tanner, & Rh/MW (chem)\n\
        08_metabolomics_mcp            AI-binning/PQN, PCA/OPLS-DA, STOCSY, & MCP copilot (chem)"
 }

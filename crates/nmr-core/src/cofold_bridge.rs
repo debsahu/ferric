@@ -54,8 +54,8 @@ use crate::noesy::{
 };
 use crate::octet_mol::{
     atomic_number_from_symbol, covalent_radius, expand_abbreviations, parse_smiles,
-    perceive_aromaticity, perceive_sssr, read_mol, read_oct, read_sdf, write_canonical_smiles,
-    Atom, Bond, BondKind, ChemError, Molecule,
+    perceive_aromaticity, perceive_sssr, read_mol, read_sdf, write_canonical_smiles, Atom, Bond,
+    BondKind, ChemError, Molecule,
 };
 use crate::paramagnetic::{
     fit_pcs_tensor_svd, predict_pcs_from_tensor, DeltaChiTensor, PcsObservation,
@@ -1054,7 +1054,7 @@ fn default_chain_id_for_index(idx: usize) -> String {
     }
 }
 
-/// Convert an `Octet-Draw` small-molecule text (`SMILES`, `MOL` V2000/V3000, `SDF`, or `.oct`)
+/// Convert a small-molecule text (`SMILES`, `MOL` V2000/V3000, or `SDF`)
 /// into a validated `(CofoldLigandSpec::Smiles(canonical_smiles), Molecule)` pair.
 pub fn ligand_spec_from_octet_str(
     text: &str,
@@ -1066,14 +1066,7 @@ pub fn ligand_spec_from_octet_str(
         return Err(NmrError::empty_input("empty ligand input"));
     }
     let hint = format_hint.unwrap_or("").to_ascii_lowercase();
-    let mut mol = if hint == "oct"
-        || trimmed.starts_with("OCTET")
-        || trimmed.contains("\"format\":\"octet")
-        || trimmed.starts_with('{')
-    {
-        let doc = read_oct(trimmed)?;
-        doc.merged_molecule()
-    } else if hint == "sdf" || text.contains("$$$$") {
+    let mut mol = if hint == "sdf" || text.contains("$$$$") {
         // Pass untrimmed `text` so blank CTfile header lines 1..3 are preserved intact!
         let records = read_sdf(text)?;
         let first = records
@@ -1110,7 +1103,7 @@ pub fn ligand_spec_from_octet_str(
     Ok((CofoldLigandSpec::Smiles(can_smiles), mol))
 }
 
-/// Load a small-molecule ligand file (`.smi`, `.smiles`, `.mol`, `.sdf`, or `.oct`) via `nmr-core::octet_mol`.
+/// Load a small-molecule ligand file (`.smi`, `.smiles`, `.mol`, or `.sdf`) via `nmr-core::octet_mol`.
 pub fn ligand_spec_from_octet_file(
     path: impl AsRef<Path>,
 ) -> Result<(CofoldLigandSpec, Molecule), NmrError> {
@@ -4706,7 +4699,7 @@ fn parse_all_atoms_from_pose_str(
     }
 }
 
-/// Match heavy atoms of a topological `octet_mol::Molecule` (`topo_mol`, e.g. from SMILES/MOL/.oct)
+/// Match heavy atoms of a topological `octet_mol::Molecule` (`topo_mol`, e.g. from SMILES/MOL/SDF)
 /// to 3D `HETATM` heavy atoms `(z, pos)` via degree + element pruned backtracking isomorphism.
 fn match_topological_ligand_to_3d(
     topo_mol: &Molecule,
@@ -4932,7 +4925,7 @@ fn perceive_non_protein_aromatic_rings(
             continue;
         }
 
-        // Strategy A: Exact topological SMILES/MOL/.oct Huckel perception mapped onto 3D HETATM via isomorphism
+        // Strategy A: Exact topological SMILES/MOL/SDF Huckel perception mapped onto 3D HETATM via isomorphism
         if let Some(topo_mol) = ligand_molecules.get(&chain_id) {
             if let Some(topo_to_3d) = match_topological_ligand_to_3d(topo_mol, &heavy_atoms) {
                 let arom = perceive_aromaticity(topo_mol);

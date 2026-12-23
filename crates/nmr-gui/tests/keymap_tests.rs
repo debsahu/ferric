@@ -593,3 +593,99 @@ fn test_headless_egui_chrome_palette_cheat_sheet_and_two_frame_chord() {
     assert_eq!(frame3_actions, vec![WorkbenchAction::AddPeakAtCrosshair]);
     assert_eq!(keymap.state(), ChordState::Idle);
 }
+
+#[test]
+fn test_octet_editor_allows_save_project_shortcuts_and_sheet_label() {
+    use nmr_gui::keymap::{poll_global_modifier_shortcuts, GLOBAL_MODIFIER_SHORTCUTS};
+
+    let save_row = GLOBAL_MODIFIER_SHORTCUTS
+        .iter()
+        .find(|(keys, _, _, _)| *keys == "Cmd/Ctrl+S")
+        .expect("Cmd/Ctrl+S row in shortcut sheet");
+    assert_eq!(save_row.2, "Save Project (.ferric)");
+    let save_as_row = GLOBAL_MODIFIER_SHORTCUTS
+        .iter()
+        .find(|(keys, _, _, _)| *keys == "Cmd/Ctrl+Shift+S")
+        .expect("Cmd/Ctrl+Shift+S row in shortcut sheet");
+    assert_eq!(save_as_row.2, "Save Project As (.ferric)");
+
+    for (mods, expected) in [
+        (
+            egui::Modifiers {
+                command: true,
+                ..egui::Modifiers::NONE
+            },
+            vec![WorkbenchAction::SaveSessionNef],
+        ),
+        (
+            egui::Modifiers {
+                ctrl: true,
+                ..egui::Modifiers::NONE
+            },
+            vec![WorkbenchAction::SaveSessionNef],
+        ),
+        (
+            egui::Modifiers {
+                command: true,
+                shift: true,
+                ..egui::Modifiers::NONE
+            },
+            vec![WorkbenchAction::SaveSessionNefAs],
+        ),
+        (
+            egui::Modifiers {
+                ctrl: true,
+                shift: true,
+                ..egui::Modifiers::NONE
+            },
+            vec![WorkbenchAction::SaveSessionNefAs],
+        ),
+    ] {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::S,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: mods,
+        });
+        let mut polled = Vec::new();
+        let mut out = ctx.run_ui(raw, |ui| {
+            ui.ctx().input_mut(|i| i.modifiers = mods);
+            polled = poll_global_modifier_shortcuts(ui.ctx(), true);
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            polled, expected,
+            "Cmd/Ctrl+S must pass through while OctetChem editor is active"
+        );
+    }
+
+    // Undo / Open / Export stay suppressed while OctetChem editor owns focus.
+    for key in [egui::Key::Z, egui::Key::O, egui::Key::E, egui::Key::Enter] {
+        let ctx = egui::Context::default();
+        let mods = egui::Modifiers {
+            ctrl: true,
+            ..egui::Modifiers::NONE
+        };
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: mods,
+        });
+        let mut polled = Vec::new();
+        let mut out = ctx.run_ui(raw, |ui| {
+            ui.ctx().input_mut(|i| i.modifiers = mods);
+            polled = poll_global_modifier_shortcuts(ui.ctx(), true);
+        });
+        out.textures_delta.clear();
+        assert!(
+            polled.is_empty(),
+            "non-save shortcut {key:?} must stay suppressed in OctetChem mode"
+        );
+    }
+}

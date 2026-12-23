@@ -1567,6 +1567,221 @@ impl RelaxPanelState {
         self.run_modelfree(pdb_text)
     }
 
+    /// Synthesize single-field relaxation series strictly from project recipe parameters
+    /// (`delays_ms`, `sat_time_s`, `field_mhz`) and the project's own sequence & `seq_ids`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_recipe(
+        &mut self,
+        sequence: &[String],
+        seq_ids: &[i32],
+        r1_delays_sec: &[f64],
+        r2_delays_sec: &[f64],
+        hetnoe_sat_time_s: f64,
+        field_mhz: f64,
+        pdb_text: Option<&str>,
+    ) -> Result<String, String> {
+        if sequence.is_empty() {
+            return Err("Relaxation recipe requires a non-empty project sequence".to_string());
+        }
+        let ids_buf: Vec<i32>;
+        let ids: &[i32] = if seq_ids.len() == sequence.len() && !seq_ids.is_empty() {
+            seq_ids
+        } else {
+            ids_buf = (1..=sequence.len() as i32).collect();
+            &ids_buf
+        };
+        let r1_delays: Vec<f64> = if r1_delays_sec.len() >= 2 {
+            r1_delays_sec.to_vec()
+        } else {
+            vec![0.01, 0.05, 0.1, 0.2, 0.4, 0.7, 1.2]
+        };
+        let r2_delays: Vec<f64> = if r2_delays_sec.len() >= 2 {
+            r2_delays_sec.to_vec()
+        } else {
+            vec![
+                0.01696, 0.03392, 0.06784, 0.10176, 0.13568, 0.16960, 0.20352,
+            ]
+        };
+        let field = if field_mhz.is_finite() && field_mhz > 50.0 {
+            field_mhz
+        } else {
+            600.0
+        };
+        let sat_time = if hetnoe_sat_time_s.is_finite() && hetnoe_sat_time_s > 0.0 {
+            hetnoe_sat_time_s
+        } else {
+            5.0
+        };
+
+        let nh_map: BTreeMap<i32, [f64; 3]> = pdb_text
+            .and_then(|txt| parse_pdb_str_first_model(txt).ok())
+            .map(|c| extract_nh_unit_vectors_from_chain(&c))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let tensor = if !nh_map.is_empty() {
+            DiffusionTensor::AxialSymmetric {
+                d_perp_s_inv: 3.55e7,
+                d_par_s_inv: 5.05e7,
+                theta_rad: 0.60,
+                phi_rad: 1.00,
+            }
+        } else {
+            DiffusionTensor::Isotropic { tau_m_sec: 4.3e-9 }
+        };
+        let phys = RelaxPhysicsConfig::default();
+        let mut rng = Rng::new(2026_1351);
+        let n_len = sequence.len().min(ids.len());
+
+        let mut r1_traces = Vec::new();
+        let mut r2_traces = Vec::new();
+        let mut noe_traces = Vec::new();
+
+        for idx in 0..n_len {
+            let res_name = &sequence[idx];
+            if res_name == "PRO" {
+                continue;
+            }
+            let seq_id = ids[idx];
+            let frac = (idx as f64) / (n_len.max(1) as f64);
+            let local = if idx < 2 || idx + 3 >= n_len {
+                LocalMfParams::m5(0.88, 0.58, 950.0e-12)
+            } else if (0.28..0.38).contains(&frac) {
+                LocalMfParams {
+                    s2: 0.81,
+                    sf2: 1.0,
+                    ss2: 0.81,
+                    tau_e_sec: 48.0e-12,
+                    rex_ref_s_inv: 3.4,
+                }
+            } else if idx % 3 == 1 {
+                LocalMfParams {
+                    s2: 0.83,
+                    sf2: 1.0,
+                    ss2: 0.83,
+                    tau_e_sec: 38.0e-12,
+                    rex_ref_s_inv: 0.0,
+                }
+            } else {
+                LocalMfParams {
+                    s2: 0.88,
+                    sf2: 1.0,
+                    ss2: 0.88,
+                    tau_e_sec: 0.0,
+                    rex_ref_s_inv: 0.0,
+                }
+            };
+            let comps = tensor.rotational_components(nh_map.get(&seq_id).copied());
+            let (r1, r2, noe) = predict_r1_r2_noe(&comps, &local, field, 600.0, &phys);
+            let fp = LockedPeakFootprint {
+                seq_id,
+                res_name: res_name.clone(),
+                atom_h: "H".to_string(),
+                atom_x: "N".to_string(),
+                delta_h_ppm: 8.20,
+                delta_x_ppm: 120.0,
+                sigma_h_ppm: 0.022,
+                sigma_x_ppm: 0.20,
+                eta_h: 0.0,
+                eta_x: 0.0,
+                overlap_cluster_id: idx,
+            };
+            let i0 = 1000.0;
+            let sig = 7.5;
+            let r1_int: Vec<f64> = r1_delays
+                .iter()
+                .map(|&t| i0 * (-r1 * t).exp() + rng.normal(0.0, sig))
+                .collect();
+            let r2_int: Vec<f64> = r2_delays
+                .iter()
+                .map(|&t| i0 * (-r2 * t).exp() + rng.normal(0.0, sig))
+                .collect();
+            let noe_int = vec![i0 + rng.normal(0.0, 6.0), i0 * noe + rng.normal(0.0, 6.0)];
+            r1_traces.push(ResidueRelaxTrace {
+                footprint: fp.clone(),
+                volumes: r1_int.clone(),
+                intensities: r1_int,
+                sigmas: vec![sig; r1_delays.len()],
+            });
+            r2_traces.push(ResidueRelaxTrace {
+                footprint: fp.clone(),
+                volumes: r2_int.clone(),
+                intensities: r2_int,
+                sigmas: vec![sig; r2_delays.len()],
+            });
+            noe_traces.push(ResidueRelaxTrace {
+                footprint: fp,
+                volumes: noe_int.clone(),
+                intensities: noe_int,
+                sigmas: vec![6.0, 6.0],
+            });
+        }
+
+        let ds_r1 = RelaxSeriesDataset {
+            name: format!("recipe_r1_{field:.0}"),
+            experiment_kind: RelaxExperimentKind::R1,
+            field_mhz: field,
+            schedule: RelaxSchedule::VariableDelaysSec {
+                delays_sec: r1_delays.clone(),
+            },
+            plane_noise_mad: vec![7.5; r1_delays.len()],
+            plane_is_duplicate: vec![false; r1_delays.len()],
+            duplicate_variance_scale: 1.0,
+            duplicate_dof: 0,
+            traces: r1_traces,
+        };
+        let ds_r2 = RelaxSeriesDataset {
+            name: format!("recipe_r2_{field:.0}"),
+            experiment_kind: RelaxExperimentKind::R2,
+            field_mhz: field,
+            schedule: RelaxSchedule::VariableDelaysSec {
+                delays_sec: r2_delays.clone(),
+            },
+            plane_noise_mad: vec![7.5; r2_delays.len()],
+            plane_is_duplicate: vec![false; r2_delays.len()],
+            duplicate_variance_scale: 1.0,
+            duplicate_dof: 0,
+            traces: r2_traces,
+        };
+        let ds_noe = RelaxSeriesDataset {
+            name: format!("recipe_noe_{field:.0}"),
+            experiment_kind: RelaxExperimentKind::HetNoe,
+            field_mhz: field,
+            schedule: RelaxSchedule::VariableDelaysSec {
+                delays_sec: vec![0.0, sat_time],
+            },
+            plane_noise_mad: vec![6.0, 6.0],
+            plane_is_duplicate: vec![false, false],
+            duplicate_variance_scale: 1.0,
+            duplicate_dof: 0,
+            traces: noe_traces,
+        };
+
+        self.purge_unassigned_picks();
+        self.r1_curves.clear();
+        self.r2_curves.clear();
+        self.r1_fits.clear();
+        self.r2_fits.clear();
+        self.hetnoe_fits.clear();
+        self.aux_field_rates.clear();
+        self.modelfree_result = None;
+        self.primary_field_mhz = field;
+        self.selected_seq_id = None;
+        self.ingest_series_dataset_internal(&ds_r1, false)?;
+        self.ingest_series_dataset_internal(&ds_r2, false)?;
+        self.ingest_series_dataset_internal(&ds_noe, false)?;
+        self.active_decay = ActiveDecayView::R1;
+        let _ = self.run_modelfree(pdb_text);
+        let msg = format!(
+            "Loaded relaxation recipe ({} residues, {} T1 / {} T2 delays, {field:.0} MHz)",
+            self.r1_fits.len(),
+            r1_delays.len(),
+            r2_delays.len(),
+        );
+        self.status_banner.clone_from(&msg);
+        Ok(msg)
+    }
+
     /// Build a 1-click 3D PDB `QuantitativeTrack` export mapping `seq_id -> 0-based seq_idx`.
     pub fn build_3d_track_export(
         &self,

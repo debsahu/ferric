@@ -3,7 +3,7 @@
 Open, clean-room protein NMR & chemical structure pipeline written in pure Rust + WebGPU (`wgpu` / WGSL),
 with an interactive `eframe` + `wgpu` scientific GUI (native desktop & `wasm32-unknown-unknown` browser WebGPU).
 Each module has its own spec; modules communicate through typed Rust data structures in `nmr-core` and open
-interchange formats (`NMR-STAR v3.2`, `CCPN NEF v1.1`, `PDB`, `CDXML`/`CDX`, `MOL`/`SDF`, `SMILES`, `InChI`, `JCAMP-DX`).
+interchange formats (`NMR-STAR v3.2`, `CCPN NEF v1.1`, `PDB`, `MOL`/`SDF`, `SMILES`, `InChI`, `JCAMP-DX`).
 
 ## Goal: a complete open equivalent of NMRtist + interactive WebGPU & Chemical Workbench
 
@@ -42,7 +42,7 @@ Feature parity target, mapped to modules:
 | 5 | IDP Propensity & `Δχ` Tensor | Assigned shifts (`idp_propensity`) or paramagnetic `PCS` + `PDB` (`paramagnetic`) | Per-residue `SSP` + 4-state `δ2D` (`TSV`/`JSON`/SVG), 5-param `Δχ` tensor | 14 |
 | 6 | Torsions, NOESY ADR, `RDC` & 3D `wgpu` Viewer | Assigned shifts + 3D NOESY peaks + multi-medium `RDC`s (`1D_NH`/`CAHA`/`CACO`/`NC'`/`HNC'`) | Firewalled 3/9-mer torsions, CPU/WebGPU `RDC`-refined PDB ensemble, Cornilescu `Q`/`Q_free` & interactive 3D ribbons | 04, 15 |
 | 7 | Reporting, HTTP & `MCP` Services | Shifts / peaks / ensemble / `RDC`s / browser uploads / `MCP` JSON-RPC | Single-file HTML+SVG report, `.str`, `.nef`, REST job status, planned `MCP` tools | 04, 08, 14, 18 |
-| 8 | Octet Chemical & 1D/`DOSY` Studio | 2D sketch, `SMILES`/`InChI`/IUPAC, `CDXML`/`CDX`/`MOL`, 1D/pseudo-2D `DOSY` | Cleaned 2D coordinates, CIP stereo, ¹H/¹³C 1D NMR, planned Voigt/`J`-trees/`DOSY` | 17 |
+| 8 | Small Molecule & 1D/`DOSY` Studio | 2D sketch, `SMILES`/`InChI`/IUPAC, `MOL`/`SDF`, 1D/pseudo-2D `DOSY` | Cleaned 2D coordinates, CIP stereo, ¹H/¹³C 1D NMR, planned Voigt/`J`-trees/`DOSY` | 17 |
 | 9 | AlphaFold & Integrative Structural NMR | AF `.cif` + `PAE` JSON + shifts / `RDC` / `PCS` / `PRE` / `CSP` / `CEST` / `CPMG` | `pLDDT` vs `RCI-S²` concordance, 3-track SS ribbon, firewalled 3D shifts, multi-domain docked ensemble, `AF3`/`Boltz-2` specs & pose scores, excited-state `BIC` ranking | 21 |
 | x | Benchmark & simulation | Public BMRB entries (`data/benchmark/` `manifest.tsv` & 26-entry `real_manifest.tsv`) | Synthetic self-consistency & non-circular real-data accuracy/HC-prec/`ECE_4`/`ECE_10`/`ECE_12` | 05, 11, 14 |
 

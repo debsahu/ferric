@@ -824,6 +824,9 @@ pub struct StripTilerPanel {
     /// Optional per-residue joint `HN + 13C` route support (`XVal`, `HN`, `[Pro]`, `CON`) from
     /// [`nmr_core::joint_idp_solver::JointIdpAssignResult`] displayed on strip column headers (`T23.3`).
     pub joint_route_by_res: BTreeMap<usize, JointRouteSupport>,
+    /// Optional in-panel note drawn centered across the CO band when no `HNCO`/`HN(CA)CO` cube and
+    /// no backbone `C'` shifts are available (e.g., GB1 / BMRB 7280).
+    pub co_empty_note: Option<String>,
     rank_root: Option<usize>,
     user_resized_height: bool,
     zoom_drag_start_ppm: Option<f64>,
@@ -868,6 +871,7 @@ impl Default for StripTilerPanel {
             show_competitors: false,
             last_competitor_counts: (0, 0),
             joint_route_by_res: BTreeMap::new(),
+            co_empty_note: None,
             rank_root: None,
             user_resized_height: false,
             zoom_drag_start_ppm: None,
@@ -2120,6 +2124,59 @@ impl StripTilerPanel {
                                 xh.update_from_strip_hover(Some(ss.h), Some(ss.n), c_ppm);
                             }
                         }
+                    }
+                }
+            }
+
+            // Centered in-panel note when no HNCO/HN(CA)CO cube and no C' shifts exist (U5).
+            if show_co_band
+                && spectra_full.carbonyl_3d.is_none()
+                && spectra_full.carbonyl_intra_3d.is_none()
+                && !columns.is_empty()
+            {
+                let has_any_c_cand = ctx.systems.iter().any(|ss| {
+                    ss.cands
+                        .iter()
+                        .any(|((atom, _), cands)| atom == "C" && !cands.is_empty())
+                });
+                if !has_any_c_cand {
+                    let note = self
+                        .co_empty_note
+                        .as_deref()
+                        .unwrap_or("No HNCO (0 C' shifts)");
+                    let co_span_rect = egui::Rect::from_min_max(
+                        egui::pos2(canvas_rect.left() + left_axis_w, co_top),
+                        egui::pos2(canvas_rect.right(), co_bot),
+                    );
+                    if co_span_rect.width() > 60.0 && co_span_rect.height() > 22.0 {
+                        let co_note_painter = painter.with_clip_rect(co_span_rect);
+                        let font = egui::FontId::proportional(11.5);
+                        let text_col = egui::Color32::from_rgb(190, 206, 226);
+                        let pad = egui::vec2(10.0, 5.0);
+                        let max_wrap_w = (co_span_rect.width() - 24.0).max(60.0);
+                        let galley =
+                            co_note_painter.layout(note.to_string(), font, text_col, max_wrap_w);
+                        let pill_size = egui::vec2(
+                            (galley.size().x + pad.x * 2.0).min(co_span_rect.width() - 4.0),
+                            (galley.size().y + pad.y * 2.0).min(co_span_rect.height() - 2.0),
+                        );
+                        let pill = egui::Rect::from_center_size(co_span_rect.center(), pill_size);
+                        co_note_painter.rect_filled(
+                            pill,
+                            4.0,
+                            egui::Color32::from_rgba_unmultiplied(15, 22, 34, 215),
+                        );
+                        co_note_painter.rect_stroke(
+                            pill,
+                            4.0,
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(64, 82, 108)),
+                            egui::StrokeKind::Inside,
+                        );
+                        co_note_painter.galley(
+                            pill.center() - 0.5 * galley.size(),
+                            galley,
+                            text_col,
+                        );
                     }
                 }
             }

@@ -68,7 +68,13 @@ impl TopMenu {
 /// and Two-Key Keyboard Accelerator engine for clean dispatch in the main GUI shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkbenchAction {
-    // --- 1. File & Ingest (14) ---
+    // --- 1. File & Ingest (20) ---
+    OpenProjectHub,
+    OpenProjectFile,
+    SaveProject,
+    SaveProjectAs,
+    SaveAsTemplate,
+    ShareProjectLink,
     OpenIngestMatrix,
     LoadPathOrSpectrum,
     OpenPasteTextModal,
@@ -225,9 +231,15 @@ pub struct ActionMetadata {
 }
 
 impl WorkbenchAction {
-    /// Complete deterministic registry of all 78 workbench commands (`>= 55` required).
+    /// Complete deterministic registry of all workbench commands (`>= 55` required).
     pub const ALL: &'static [Self] = &[
-        // File (14)
+        // File (21)
+        Self::OpenProjectHub,
+        Self::OpenProjectFile,
+        Self::SaveProject,
+        Self::SaveProjectAs,
+        Self::SaveAsTemplate,
+        Self::ShareProjectLink,
         Self::OpenIngestMatrix,
         Self::LoadPathOrSpectrum,
         Self::OpenPasteTextModal,
@@ -358,6 +370,66 @@ impl WorkbenchAction {
     pub const fn metadata(self) -> ActionMetadata {
         match self {
             // --- File ---
+            Self::OpenProjectHub => ActionMetadata {
+                action: self,
+                menu: TopMenu::File,
+                category: "Projects & Sharing",
+                title: "Project Hub / Starting Points…",
+                description: "Browse curated NMR starting points, recent .ferric projects, or import a share link / HTTPS URL",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::OpenProjectFile => ActionMetadata {
+                action: self,
+                menu: TopMenu::File,
+                category: "Projects & Sharing",
+                title: "Open Project (.ferric)…",
+                description: "Open a portable .ferric project archive or .ferric-template lab template",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::SaveProject => ActionMetadata {
+                action: self,
+                menu: TopMenu::File,
+                category: "Projects & Sharing",
+                title: "Save Project (.ferric)",
+                description: "Save the active workspace to its current .ferric project archive (or open Save Options if untitled)",
+                modifier_shortcut: Some("Cmd/Ctrl+S"),
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::SaveProjectAs => ActionMetadata {
+                action: self,
+                menu: TopMenu::File,
+                category: "Projects & Sharing",
+                title: "Save Project As…",
+                description: "Save the workspace to a new .ferric archive with storage mode, compression, and blind-review options",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::SaveAsTemplate => ActionMetadata {
+                action: self,
+                menu: TopMenu::File,
+                category: "Projects & Sharing",
+                title: "Save as Lab Template (.ferric-template)…",
+                description: "Save a reusable .ferric-template archive that always opens as a fresh untitled copy",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::ShareProjectLink => ActionMetadata {
+                action: self,
+                menu: TopMenu::File,
+                category: "Projects & Sharing",
+                title: "Share Link (#p=v1:)…",
+                description: "Create a zero-server #p=v1: URL fragment link with byte-budget meter and blind-review sanitization",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: true,
+            },
             Self::OpenIngestMatrix => ActionMetadata {
                 action: self,
                 menu: TopMenu::File,
@@ -424,7 +496,7 @@ impl WorkbenchAction {
                 category: "Session & NEF",
                 title: "Save Session (.nef)",
                 description: "Persist peaks, shifts, user residue locks, recipes, and contour state to lossless NEF v1.1",
-                modifier_shortcut: Some("Cmd/Ctrl+S"),
+                modifier_shortcut: None,
                 chord_badge: None,
                 menu_separator_after: false,
             },
@@ -1331,12 +1403,12 @@ impl WorkbenchAction {
                 menu_separator_after: false,
             },
 
-            // --- Chemistry (Octet Studio) ---
+            // --- Chemistry (Small Molecule Studio) ---
             Self::SwitchToOctetChemStudio => ActionMetadata {
                 action: self,
                 menu: TopMenu::Chemistry,
-                category: "Octet Chemical Studio",
-                title: "Open Octet 2D Chemical Draw & 1D NMR Studio",
+                category: "2D Structure Studio",
+                title: "Open 2D Chemical Draw & 1D NMR Studio",
                 description: "Switch workspace to 2D molecular structure drawing, reaction schemes, and 1D NMR synthesis",
                 modifier_shortcut: None,
                 chord_badge: None,
@@ -1345,8 +1417,8 @@ impl WorkbenchAction {
             Self::ImportLoadedProteinToOctet => ActionMetadata {
                 action: self,
                 menu: TopMenu::Chemistry,
-                category: "Octet Chemical Studio",
-                title: "Build Peptide in Octet from Protein Sequence",
+                category: "2D Structure Studio",
+                title: "Build Peptide from Protein Sequence",
                 description: "Convert the loaded protein sequence or selected segment into an explicit 2D chemical graph",
                 modifier_shortcut: None,
                 chord_badge: None,
@@ -1355,9 +1427,9 @@ impl WorkbenchAction {
             Self::Clean2dMolecularLayout => ActionMetadata {
                 action: self,
                 menu: TopMenu::Chemistry,
-                category: "Octet Chemical Studio",
+                category: "2D Structure Studio",
                 title: "Clean 2D Coordinates & CIP Stereochemistry",
-                description: "Standardize bond lengths/angles and perceive (R)/(S) and (E)/(Z) descriptors in Octet Studio",
+                description: "Standardize bond lengths/angles and perceive (R)/(S) and (E)/(Z) descriptors in Small Molecule Studio",
                 modifier_shortcut: None,
                 chord_badge: None,
                 menu_separator_after: false,
@@ -1365,7 +1437,7 @@ impl WorkbenchAction {
             Self::Predict1dProtonCarbonNmr => ActionMetadata {
                 action: self,
                 menu: TopMenu::Chemistry,
-                category: "Octet Chemical Studio",
+                category: "2D Structure Studio",
                 title: "Predict 1H & 13C 1D NMR Spectrum",
                 description: "Synthesize HOSE-code + additivity 1D 1H/13C chemical shifts and first-order J multiplets",
                 modifier_shortcut: None,
@@ -1375,9 +1447,9 @@ impl WorkbenchAction {
             Self::ExportChemicalPublicationSvg => ActionMetadata {
                 action: self,
                 menu: TopMenu::Chemistry,
-                category: "Octet Chemical Studio",
-                title: "Export Chemical Structure (.svg / .cdxml)",
-                description: "Render publication-grade ACS/RSC/Nature vector graphics or lossless CDXML document",
+                category: "2D Structure Studio",
+                title: "Export Chemical Structure (.svg / .mol)",
+                description: "Render publication-grade ACS/RSC/Nature vector graphics or open MOL/SDF structure file",
                 modifier_shortcut: None,
                 chord_badge: None,
                 menu_separator_after: false,

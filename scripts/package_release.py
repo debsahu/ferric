@@ -62,6 +62,13 @@ BUNDLE_ID = "io.github.debsahu.ferric"
 PROJECT_URL = "https://github.com/debsahu/ferric"
 DEB_MAINTAINER = "Debashish Sahu <debashish.sahu@gmail.com>"
 MACOS_MIN_SYSTEM_VERSION = "13.0"
+PROJECT_EXT = "ferric"
+TEMPLATE_EXT = "ferric-template"
+PROJECT_MIME = "application/vnd.ferric.project+zip"
+TEMPLATE_MIME = "application/vnd.ferric.template+zip"
+PROJECT_UTI = "io.github.debsahu.ferric.project"
+TEMPLATE_UTI = "io.github.debsahu.ferric.template"
+SHARED_MIME_FILENAME = f"{APP_SLUG}.xml"
 DETERMINISTIC_MTIME = 1700000000  # 2023-11-14T22:13:20Z
 DETERMINISTIC_ZIP_DT = (2026, 1, 1, 0, 0, 0)
 
@@ -700,15 +707,51 @@ def build_macos_info_plist_bytes(version: str) -> bytes:
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": version,
         "CFBundleVersion": version,
+        "CFBundleDocumentTypes": [
+            {
+                "CFBundleTypeIconFile": f"{APP_NAME}.icns",
+                "CFBundleTypeName": "FERRIC Project",
+                "CFBundleTypeRole": "Editor",
+                "LSHandlerRank": "Owner",
+                "LSItemContentTypes": [PROJECT_UTI],
+            },
+            {
+                "CFBundleTypeIconFile": f"{APP_NAME}.icns",
+                "CFBundleTypeName": "FERRIC Project Template",
+                "CFBundleTypeRole": "Editor",
+                "LSHandlerRank": "Owner",
+                "LSItemContentTypes": [TEMPLATE_UTI],
+            },
+        ],
         "LSMinimumSystemVersion": MACOS_MIN_SYSTEM_VERSION,
         "NSHighResolutionCapable": True,
         "NSSupportsAutomaticGraphicsSwitching": True,
+        "UTExportedTypeDeclarations": [
+            {
+                "UTTypeConformsTo": ["public.zip-archive", "public.data"],
+                "UTTypeDescription": "FERRIC Project",
+                "UTTypeIdentifier": PROJECT_UTI,
+                "UTTypeTagSpecification": {
+                    "public.filename-extension": [PROJECT_EXT],
+                    "public.mime-type": [PROJECT_MIME],
+                },
+            },
+            {
+                "UTTypeConformsTo": ["public.zip-archive", "public.data"],
+                "UTTypeDescription": "FERRIC Project Template",
+                "UTTypeIdentifier": TEMPLATE_UTI,
+                "UTTypeTagSpecification": {
+                    "public.filename-extension": [TEMPLATE_EXT],
+                    "public.mime-type": [TEMPLATE_MIME],
+                },
+            },
+        ],
     }
     return plistlib.dumps(info, fmt=plistlib.FMT_XML, sort_keys=True)
 
 
 def validate_info_plist(plist_path: Path, expected_version: str) -> None:
-    """Validate ``Info.plist`` required keys and run ``plutil -lint`` on macOS."""
+    """Validate ``Info.plist`` required keys, document associations, and run ``plutil -lint`` on macOS."""
     data = plistlib.loads(plist_path.read_bytes())
     expected_pairs = {
         "CFBundleName": APP_NAME,
@@ -724,6 +767,32 @@ def validate_info_plist(plist_path: Path, expected_version: str) -> None:
     for key, exp_val in expected_pairs.items():
         if data.get(key) != exp_val:
             raise ValueError(f"Info.plist key {key}={data.get(key)!r} != expected {exp_val!r}")
+    doc_types = data.get("CFBundleDocumentTypes") or []
+    doc_utis = {
+        uti
+        for item in doc_types
+        if isinstance(item, dict)
+        for uti in (item.get("LSItemContentTypes") or [])
+    }
+    for req_uti in (PROJECT_UTI, TEMPLATE_UTI):
+        if req_uti not in doc_utis:
+            raise ValueError(f"Info.plist CFBundleDocumentTypes missing UTI {req_uti!r}")
+    exported = {
+        item.get("UTTypeIdentifier"): item.get("UTTypeTagSpecification") or {}
+        for item in (data.get("UTExportedTypeDeclarations") or [])
+        if isinstance(item, dict)
+    }
+    for uti, ext, mime in (
+        (PROJECT_UTI, PROJECT_EXT, PROJECT_MIME),
+        (TEMPLATE_UTI, TEMPLATE_EXT, TEMPLATE_MIME),
+    ):
+        tags = exported.get(uti)
+        if not isinstance(tags, dict):
+            raise ValueError(f"Info.plist UTExportedTypeDeclarations missing {uti!r}")
+        if ext not in (tags.get("public.filename-extension") or []):
+            raise ValueError(f"Info.plist UTI {uti!r} missing extension {ext!r}")
+        if mime not in (tags.get("public.mime-type") or []):
+            raise ValueError(f"Info.plist UTI {uti!r} missing MIME type {mime!r}")
     if sys.platform == "darwin" and shutil.which("plutil"):
         subprocess.run(
             ["plutil", "-lint", str(plist_path)],
@@ -806,13 +875,49 @@ Icon={APP_SLUG}
 Terminal=false
 Categories=Science;Chemistry;Biology;DataVisualization;
 Keywords=NMR;Spectroscopy;Protein;ChemicalShift;Metabolomics;DOSY;WebGPU;
+MimeType={PROJECT_MIME};{TEMPLATE_MIME};
 StartupWMClass={GUI_BIN}
 StartupNotify=true
 """
 
 
+def render_linux_mime_xml() -> str:
+    """Render FreeDesktop ``shared-mime-info`` XML for ``.ferric`` and ``.ferric-template`` files."""
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="{PROJECT_MIME}">
+    <comment>FERRIC NMR Project</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.{PROJECT_EXT}"/>
+  </mime-type>
+  <mime-type type="{TEMPLATE_MIME}">
+    <comment>FERRIC NMR Project Template</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.{TEMPLATE_EXT}"/>
+  </mime-type>
+</mime-info>
+"""
+
+
+def validate_linux_mime_xml(xml_text: str) -> None:
+    """Validate FreeDesktop ``shared-mime-info`` XML registers both project and template globs."""
+    ns = {"m": "http://www.freedesktop.org/standards/shared-mime-info"}
+    root = ET.fromstring(xml_text)
+    found: Dict[str, List[str]] = {}
+    for mt in root.findall("m:mime-type", ns):
+        mime_type = mt.attrib.get("type", "")
+        globs = [g.attrib.get("pattern", "") for g in mt.findall("m:glob", ns)]
+        found[mime_type] = globs
+    for mime_type, pattern in (
+        (PROJECT_MIME, f"*.{PROJECT_EXT}"),
+        (TEMPLATE_MIME, f"*.{TEMPLATE_EXT}"),
+    ):
+        if pattern not in found.get(mime_type, []):
+            raise ValueError(f"shared-mime-info XML missing {mime_type!r} -> {pattern!r}")
+
+
 def validate_desktop_entry(desktop_text: str) -> None:
-    """Validate required FreeDesktop ``.desktop`` keys and category formatting."""
+    """Validate required FreeDesktop ``.desktop`` keys, MIME types, and category formatting."""
     lines = [ln.strip() for ln in desktop_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     if not lines or lines[0] != "[Desktop Entry]":
         raise ValueError("Desktop entry must start with [Desktop Entry]")
@@ -836,6 +941,13 @@ def validate_desktop_entry(desktop_text: str) -> None:
     cats = kv.get("Categories", "")
     if not cats.endswith(";") or "Science;" not in cats:
         raise ValueError(f"Invalid FreeDesktop Categories value: {cats!r}")
+    mime_types = kv.get("MimeType", "")
+    if (
+        not mime_types.endswith(";")
+        or f"{PROJECT_MIME};" not in mime_types
+        or f"{TEMPLATE_MIME};" not in mime_types
+    ):
+        raise ValueError(f"Invalid FreeDesktop MimeType value: {mime_types!r}")
 
 
 def render_linux_install_desktop_sh() -> str:
@@ -875,14 +987,19 @@ if [[ "${PREFIX_DIR}" != "${HOME}/.local" ]]; then
 fi
 
 APP_DIR="${DATA_DIR}/applications"
+MIME_DIR="${DATA_DIR}/mime/packages"
 ICON_SVG_DIR="${DATA_DIR}/icons/hicolor/scalable/apps"
 ICON_PNG_DIR="${DATA_DIR}/icons/hicolor/256x256/apps"
 
 if [[ "${UNINSTALL}" -eq 1 ]]; then
   rm -f "${BIN_DIR}/ferric-gui" "${BIN_DIR}/ferric" "${BIN_DIR}/nmrassign" "${BIN_DIR}/nmrassign-gui"
   rm -f "${APP_DIR}/ferric.desktop" "${APP_DIR}/nmr-assign.desktop"
+  rm -f "${MIME_DIR}/ferric.xml"
   rm -f "${ICON_SVG_DIR}/ferric.svg" "${ICON_SVG_DIR}/nmr-assign.svg"
   rm -f "${ICON_PNG_DIR}/ferric.png" "${DATA_DIR}"/icons/hicolor/*/apps/nmr-assign.png
+  if command -v update-mime-database >/dev/null 2>&1 && [[ -d "${DATA_DIR}/mime" ]]; then
+    update-mime-database "${DATA_DIR}/mime" >/dev/null 2>&1 || true
+  fi
   echo "Uninstalled FERRIC from ${PREFIX_DIR}"
   exit 0
 fi
@@ -893,9 +1010,10 @@ rm -f "${APP_DIR}/nmr-assign.desktop"
 rm -f "${ICON_SVG_DIR}/nmr-assign.svg"
 rm -f "${DATA_DIR}"/icons/hicolor/*/apps/nmr-assign.png
 
-mkdir -p "${BIN_DIR}" "${APP_DIR}" "${ICON_SVG_DIR}" "${ICON_PNG_DIR}"
+mkdir -p "${BIN_DIR}" "${APP_DIR}" "${MIME_DIR}" "${ICON_SVG_DIR}" "${ICON_PNG_DIR}"
 install -m 0755 "${SCRIPT_DIR}/bin/ferric-gui" "${BIN_DIR}/ferric-gui"
 install -m 0755 "${SCRIPT_DIR}/bin/ferric" "${BIN_DIR}/ferric"
+install -m 0644 "${SCRIPT_DIR}/share/mime/packages/ferric.xml" "${MIME_DIR}/ferric.xml"
 install -m 0644 "${SCRIPT_DIR}/share/icons/hicolor/scalable/apps/ferric.svg" "${ICON_SVG_DIR}/ferric.svg"
 install -m 0644 "${SCRIPT_DIR}/share/icons/hicolor/256x256/apps/ferric.png" "${ICON_PNG_DIR}/ferric.png"
 
@@ -905,6 +1023,9 @@ sed \\
   "${SCRIPT_DIR}/share/applications/ferric.desktop" > "${APP_DIR}/ferric.desktop"
 chmod 0644 "${APP_DIR}/ferric.desktop"
 
+if command -v update-mime-database >/dev/null 2>&1; then
+  update-mime-database "${DATA_DIR}/mime" >/dev/null 2>&1 || true
+fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
 fi
@@ -1083,7 +1204,9 @@ def _package_macos_bundle(
     gui_src = _require_binary(bin_dir, GUI_BIN)
     cli_src = _require_binary(bin_dir, CLI_BIN)
     readme_src = repo_root / "README.md"
+    license_src = repo_root / "LICENSE"
     third_party_src = repo_root / "THIRD_PARTY.md"
+    apache_license_src = repo_root / "LICENSES" / "Apache-2.0.txt"
 
     out_dir.mkdir(parents=True, exist_ok=True)
     pngs = generate_icon_pngs(PNG_SIZES)
@@ -1108,6 +1231,8 @@ def _package_macos_bundle(
 
         (app_dir / "Contents" / "PkgInfo").write_bytes(b"APPL????")
         (res_dir / f"{APP_NAME}.icns").write_bytes(icns_bytes)
+        (res_dir / "LICENSES").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(apache_license_src, res_dir / "LICENSES" / "Apache-2.0.txt")
 
         gui_dst = macos_dir / GUI_BIN
         cli_dst = macos_dir / CLI_BIN
@@ -1133,7 +1258,10 @@ def _package_macos_bundle(
         _codesign_macos_binary(top_cli)
 
         shutil.copyfile(readme_src, tar_stage / "README.md")
+        shutil.copyfile(license_src, tar_stage / "LICENSE")
         shutil.copyfile(third_party_src, tar_stage / "THIRD_PARTY.md")
+        (tar_stage / "LICENSES").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(apache_license_src, tar_stage / "LICENSES" / "Apache-2.0.txt")
 
         tar_gz_path = out_dir / f"{prefix}.tar.gz"
         _write_deterministic_tar_gz(
@@ -1158,6 +1286,10 @@ def _package_macos_bundle(
             shutil.copytree(app_dir, dmg_stage / f"{APP_NAME}.app", symlinks=True)
             os.symlink("/Applications", dmg_stage / "Applications")
             shutil.copyfile(readme_src, dmg_stage / "README.md")
+            shutil.copyfile(license_src, dmg_stage / "LICENSE")
+            shutil.copyfile(third_party_src, dmg_stage / "THIRD_PARTY.md")
+            (dmg_stage / "LICENSES").mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(apache_license_src, dmg_stage / "LICENSES" / "Apache-2.0.txt")
             _write_text_lf(
                 dmg_stage / "CLI_AND_MCP_QUICKSTART.txt",
                 render_cli_and_mcp_quickstart(version, arch_title=arch_title),
@@ -1217,7 +1349,9 @@ def package_windows_x86_64(
     gui_src = _require_binary(bin_dir, f"{GUI_BIN}.exe")
     cli_src = _require_binary(bin_dir, f"{CLI_BIN}.exe")
     readme_src = repo_root / "README.md"
+    license_src = repo_root / "LICENSE"
     third_party_src = repo_root / "THIRD_PARTY.md"
+    apache_license_src = repo_root / "LICENSES" / "Apache-2.0.txt"
 
     pngs = generate_icon_pngs(ICO_SIZES)
     ico_bytes = build_ico(pngs, ICO_SIZES)
@@ -1234,7 +1368,10 @@ def package_windows_x86_64(
         (stage / f"{APP_SLUG}.ico").write_bytes(ico_bytes)
         (stage / "Launch-NMR-Workbench.bat").write_bytes(render_windows_launcher_bat())
         shutil.copyfile(readme_src, stage / "README.md")
+        shutil.copyfile(license_src, stage / "LICENSE")
         shutil.copyfile(third_party_src, stage / "THIRD_PARTY.md")
+        (stage / "LICENSES").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(apache_license_src, stage / "LICENSES" / "Apache-2.0.txt")
 
         _write_deterministic_zip(
             staging_root=stage,
@@ -1387,6 +1524,8 @@ def render_deb_copyright(license_text: str) -> str:
             *body_lines,
             "Comment: Third-party crate licenses and open scientific data attributions are",
             f" documented in /usr/share/doc/{APP_SLUG}/THIRD_PARTY.md.",
+            " Full Apache License 2.0 text (adapted Octet-Draw modules) is provided at",
+            f" /usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt.",
         ]
     ) + "\n"
 
@@ -1445,12 +1584,15 @@ def render_rpm_spec(
                 f"%attr(0755,root,root) /usr/bin/{CLI_BIN}",
                 f"%attr(0755,root,root) /usr/bin/{GUI_BIN}",
                 f"%attr(0644,root,root) /usr/share/applications/{APP_SLUG}.desktop",
+                f"%attr(0644,root,root) /usr/share/mime/packages/{SHARED_MIME_FILENAME}",
                 f"%attr(0644,root,root) /usr/share/icons/hicolor/256x256/apps/{APP_SLUG}.png",
                 f"%attr(0644,root,root) /usr/share/icons/hicolor/scalable/apps/{APP_SLUG}.svg",
                 f"%dir /usr/share/doc/{APP_SLUG}",
                 f"%doc /usr/share/doc/{APP_SLUG}/README.md",
                 f"%license /usr/share/doc/{APP_SLUG}/LICENSE",
                 f"%license /usr/share/doc/{APP_SLUG}/THIRD_PARTY.md",
+                f"%dir /usr/share/doc/{APP_SLUG}/LICENSES",
+                f"%license /usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt",
             ]
         )
     else:
@@ -1468,6 +1610,8 @@ def render_rpm_spec(
                 f"%doc /usr/share/doc/{APP_SLUG}/README.md",
                 f"%license /usr/share/doc/{APP_SLUG}/LICENSE",
                 f"%license /usr/share/doc/{APP_SLUG}/THIRD_PARTY.md",
+                f"%dir /usr/share/doc/{APP_SLUG}/LICENSES",
+                f"%license /usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt",
             ]
         )
 
@@ -1515,6 +1659,7 @@ def _parse_rpm_header_list(spec_text: str, prefix: str) -> List[str]:
 
 def validate_rpm_spec(spec_text: str, include_gui: bool) -> None:
     """Validate RPM ``.spec`` directives, payload compression, and file ownership rules."""
+    spec_lines = set(spec_text.splitlines())
     for req_directive in (
         "%global debug_package %{nil}",
         "%define _build_id_links none",
@@ -1526,8 +1671,10 @@ def validate_rpm_spec(spec_text: str, include_gui: bool) -> None:
         f"%doc /usr/share/doc/{APP_SLUG}/README.md",
         f"%license /usr/share/doc/{APP_SLUG}/LICENSE",
         f"%license /usr/share/doc/{APP_SLUG}/THIRD_PARTY.md",
+        f"%dir /usr/share/doc/{APP_SLUG}/LICENSES",
+        f"%license /usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt",
     ):
-        if req_directive not in spec_text:
+        if req_directive not in spec_lines:
             raise ValueError(f"RPM spec missing required directive: {req_directive!r}")
     for forbidden_dir in ("%dir /usr\n", "%dir /usr/bin\n", "%dir /usr/share/applications\n"):
         if forbidden_dir in spec_text:
@@ -1544,6 +1691,7 @@ def validate_rpm_spec(spec_text: str, include_gui: bool) -> None:
         for gui_entry in (
             f"%attr(0755,root,root) /usr/bin/{GUI_BIN}",
             f"%attr(0644,root,root) /usr/share/applications/{APP_SLUG}.desktop",
+            f"%attr(0644,root,root) /usr/share/mime/packages/{SHARED_MIME_FILENAME}",
             f"%attr(0644,root,root) /usr/share/icons/hicolor/256x256/apps/{APP_SLUG}.png",
         ):
             if gui_entry not in spec_text:
@@ -1553,8 +1701,12 @@ def validate_rpm_spec(spec_text: str, include_gui: bool) -> None:
             raise ValueError("Static i686 CLI RPM spec must set AutoReqProv: no")
         if reqs or recs:
             raise ValueError(f"CLI-only RPM spec must not declare GUI Requires/Recommends: {reqs!r} / {recs!r}")
-        if GUI_BIN in spec_text or f"{APP_SLUG}.desktop" in spec_text:
-            raise ValueError("CLI-only RPM spec must not reference ferric-gui or ferric.desktop")
+        if (
+            GUI_BIN in spec_text
+            or f"{APP_SLUG}.desktop" in spec_text
+            or SHARED_MIME_FILENAME in spec_text
+        ):
+            raise ValueError("CLI-only RPM spec must not reference ferric-gui, ferric.desktop, or ferric.xml")
 
 
 def _stage_linux_sysroot(
@@ -1563,8 +1715,10 @@ def _stage_linux_sysroot(
     readme_src: Path,
     third_party_src: Path,
     license_src: Path,
+    apache_license_src: Path,
     gui_src: Optional[Path] = None,
     desktop_text: Optional[str] = None,
+    mime_xml: Optional[str] = None,
     png_256: Optional[bytes] = None,
     svg_text: Optional[str] = None,
 ) -> None:
@@ -1581,27 +1735,37 @@ def _stage_linux_sysroot(
     if gui_src is not None:
         if desktop_text is None or png_256 is None or svg_text is None:
             raise ValueError("Desktop assets (desktop_text, png_256, svg_text) are required when gui_src is set")
+        if mime_xml is None:
+            mime_xml = render_linux_mime_xml()
+        validate_linux_mime_xml(mime_xml)
         app_dir = sysroot_dir / "usr" / "share" / "applications"
+        mime_dir = sysroot_dir / "usr" / "share" / "mime" / "packages"
         png_dir = sysroot_dir / "usr" / "share" / "icons" / "hicolor" / "256x256" / "apps"
         svg_dir = sysroot_dir / "usr" / "share" / "icons" / "hicolor" / "scalable" / "apps"
-        for d in (app_dir, png_dir, svg_dir):
+        for d in (app_dir, mime_dir, png_dir, svg_dir):
             d.mkdir(parents=True, exist_ok=True)
 
         shutil.copyfile(gui_src, bin_dir / GUI_BIN)
         os.chmod(bin_dir / GUI_BIN, 0o755)
         _write_text_lf(app_dir / f"{APP_SLUG}.desktop", desktop_text)
+        _write_text_lf(mime_dir / SHARED_MIME_FILENAME, mime_xml)
         (png_dir / f"{APP_SLUG}.png").write_bytes(png_256)
         _write_text_lf(svg_dir / f"{APP_SLUG}.svg", svg_text)
         os.chmod(app_dir / f"{APP_SLUG}.desktop", 0o644)
+        os.chmod(mime_dir / SHARED_MIME_FILENAME, 0o644)
         os.chmod(png_dir / f"{APP_SLUG}.png", 0o644)
         os.chmod(svg_dir / f"{APP_SLUG}.svg", 0o644)
 
     shutil.copyfile(readme_src, doc_dir / "README.md")
     shutil.copyfile(license_src, doc_dir / "LICENSE")
     shutil.copyfile(third_party_src, doc_dir / "THIRD_PARTY.md")
+    licenses_doc_dir = doc_dir / "LICENSES"
+    licenses_doc_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(apache_license_src, licenses_doc_dir / "Apache-2.0.txt")
     os.chmod(doc_dir / "README.md", 0o644)
     os.chmod(doc_dir / "LICENSE", 0o644)
     os.chmod(doc_dir / "THIRD_PARTY.md", 0o644)
+    os.chmod(licenses_doc_dir / "Apache-2.0.txt", 0o644)
 
     os.chmod(sysroot_dir, 0o755)
     for item in sorted(sysroot_dir.rglob("*"), key=lambda p: p.as_posix(), reverse=True):
@@ -1761,6 +1925,7 @@ def package_linux_x86_64(
     readme_src = repo_root / "README.md"
     license_src = repo_root / "LICENSE"
     third_party_src = repo_root / "THIRD_PARTY.md"
+    apache_license_src = repo_root / "LICENSES" / "Apache-2.0.txt"
 
     png_256 = generate_icon_pngs((256,))[256]
     validate_png_bytes(png_256, 256)
@@ -1768,6 +1933,8 @@ def package_linux_x86_64(
     validate_svg_text(svg_text)
     desktop_text = render_linux_desktop_entry()
     validate_desktop_entry(desktop_text)
+    mime_xml = render_linux_mime_xml()
+    validate_linux_mime_xml(mime_xml)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     prefix = f"{APP_SLUG}-v{version}-linux-x86_64"
@@ -1779,9 +1946,10 @@ def package_linux_x86_64(
         stage = tmp_path / prefix
         bin_stage = stage / "bin"
         app_stage = stage / "share" / "applications"
+        mime_stage = stage / "share" / "mime" / "packages"
         svg_stage = stage / "share" / "icons" / "hicolor" / "scalable" / "apps"
         png_stage = stage / "share" / "icons" / "hicolor" / "256x256" / "apps"
-        for d in (bin_stage, app_stage, svg_stage, png_stage):
+        for d in (bin_stage, app_stage, mime_stage, svg_stage, png_stage):
             d.mkdir(parents=True, exist_ok=True)
 
         shutil.copyfile(gui_src, bin_stage / GUI_BIN)
@@ -1790,6 +1958,7 @@ def package_linux_x86_64(
         os.chmod(bin_stage / CLI_BIN, 0o755)
 
         _write_text_lf(app_stage / f"{APP_SLUG}.desktop", desktop_text)
+        _write_text_lf(mime_stage / SHARED_MIME_FILENAME, mime_xml)
         _write_text_lf(svg_stage / f"{APP_SLUG}.svg", svg_text)
         (png_stage / f"{APP_SLUG}.png").write_bytes(png_256)
 
@@ -1800,6 +1969,8 @@ def package_linux_x86_64(
         shutil.copyfile(readme_src, stage / "README.md")
         shutil.copyfile(license_src, stage / "LICENSE")
         shutil.copyfile(third_party_src, stage / "THIRD_PARTY.md")
+        (stage / "LICENSES").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(apache_license_src, stage / "LICENSES" / "Apache-2.0.txt")
 
         _write_deterministic_tar_gz(
             staging_root=stage,
@@ -1820,8 +1991,10 @@ def package_linux_x86_64(
             readme_src=readme_src,
             third_party_src=third_party_src,
             license_src=license_src,
+            apache_license_src=apache_license_src,
             gui_src=gui_src,
             desktop_text=desktop_text,
+            mime_xml=mime_xml,
             png_256=png_256,
             svg_text=svg_text,
         )
@@ -1871,6 +2044,7 @@ def package_linux_i686_cli(
     readme_src = repo_root / "README.md"
     license_src = repo_root / "LICENSE"
     third_party_src = repo_root / "THIRD_PARTY.md"
+    apache_license_src = repo_root / "LICENSES" / "Apache-2.0.txt"
 
     out_dir.mkdir(parents=True, exist_ok=True)
     prefix = f"{APP_SLUG}-v{version}-linux-i686-cli"
@@ -1888,6 +2062,8 @@ def package_linux_i686_cli(
         shutil.copyfile(readme_src, stage / "README.md")
         shutil.copyfile(license_src, stage / "LICENSE")
         shutil.copyfile(third_party_src, stage / "THIRD_PARTY.md")
+        (stage / "LICENSES").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(apache_license_src, stage / "LICENSES" / "Apache-2.0.txt")
 
         _write_deterministic_tar_gz(
             staging_root=stage,
@@ -1904,6 +2080,7 @@ def package_linux_i686_cli(
             readme_src=readme_src,
             third_party_src=third_party_src,
             license_src=license_src,
+            apache_license_src=apache_license_src,
             gui_src=None,
         )
         deb_stage = tmp_path / "deb_i686"
@@ -2088,8 +2265,11 @@ def _verify_macos_self_test_bundle(
             f"{mac_prefix}/{APP_NAME}.app/Contents/Info.plist",
             f"{mac_prefix}/{APP_NAME}.app/Contents/PkgInfo",
             f"{mac_prefix}/{APP_NAME}.app/Contents/Resources/{APP_NAME}.icns",
+            f"{mac_prefix}/{APP_NAME}.app/Contents/Resources/LICENSES/Apache-2.0.txt",
             f"{mac_prefix}/README.md",
+            f"{mac_prefix}/LICENSE",
             f"{mac_prefix}/THIRD_PARTY.md",
+            f"{mac_prefix}/LICENSES/Apache-2.0.txt",
         ):
             if req_doc not in members:
                 raise AssertionError(f"Missing {req_doc} in {platform_slug} .tar.gz")
@@ -2132,6 +2312,20 @@ class PackageReleaseUnitTests(unittest.TestCase):
             _write_text_lf(p, "alpha\nbeta\n")
             self.assertEqual(p.read_bytes(), b"alpha\nbeta\n")
 
+    def test_file_associations_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plist_path = Path(tmp) / "Info.plist"
+            plist_path.write_bytes(build_macos_info_plist_bytes(self.version))
+            validate_info_plist(plist_path, self.version)
+        desktop_text = render_linux_desktop_entry()
+        validate_desktop_entry(desktop_text)
+        mime_xml = render_linux_mime_xml()
+        validate_linux_mime_xml(mime_xml)
+        with self.assertRaises(ValueError):
+            validate_desktop_entry(desktop_text.replace(f"{TEMPLATE_MIME};", ""))
+        with self.assertRaises(ValueError):
+            validate_linux_mime_xml(mime_xml.replace(f"*.{PROJECT_EXT}", "*.wrong"))
+
     def test_rpm_spec_gui_requires_and_recommends(self) -> None:
         spec = render_rpm_spec(
             version=self.version,
@@ -2147,6 +2341,7 @@ class PackageReleaseUnitTests(unittest.TestCase):
             self.assertIn(pkg, recs)
         self.assertIn(f"%license /usr/share/doc/{APP_SLUG}/LICENSE", spec)
         self.assertIn(f"%license /usr/share/doc/{APP_SLUG}/THIRD_PARTY.md", spec)
+        self.assertIn(f"%license /usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt", spec)
         with self.assertRaises(ValueError):
             validate_rpm_spec(spec.replace("vulkan-loader, ", ""), include_gui=True)
         with self.assertRaises(ValueError):
@@ -2165,6 +2360,7 @@ class PackageReleaseUnitTests(unittest.TestCase):
         self.assertEqual(_parse_rpm_header_list(spec, "Requires:"), [])
         self.assertEqual(_parse_rpm_header_list(spec, "Recommends:"), [])
         self.assertIn(f"%license /usr/share/doc/{APP_SLUG}/LICENSE", spec)
+        self.assertIn(f"%license /usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt", spec)
 
     def test_deb_control_gui_depends_and_recommends(self) -> None:
         ctrl = render_deb_control(
@@ -2214,6 +2410,7 @@ class PackageReleaseUnitTests(unittest.TestCase):
                 readme_src=self.repo_root / "README.md",
                 third_party_src=self.repo_root / "THIRD_PARTY.md",
                 license_src=self.repo_root / "LICENSE",
+                apache_license_src=self.repo_root / "LICENSES" / "Apache-2.0.txt",
                 gui_src=None,
             )
             _prepare_deb_tree(
@@ -2224,13 +2421,20 @@ class PackageReleaseUnitTests(unittest.TestCase):
                 include_gui=False,
             )
             staged_license = deb_stage / "usr" / "share" / "doc" / APP_SLUG / "LICENSE"
+            staged_apache = deb_stage / "usr" / "share" / "doc" / APP_SLUG / "LICENSES" / "Apache-2.0.txt"
             staged_copyright = deb_stage / "usr" / "share" / "doc" / APP_SLUG / "copyright"
             self.assertTrue(staged_license.is_file())
+            self.assertTrue(staged_apache.is_file())
             self.assertTrue(staged_copyright.is_file())
             self.assertEqual(staged_license.read_bytes(), (self.repo_root / "LICENSE").read_bytes())
+            self.assertEqual(
+                staged_apache.read_bytes(),
+                (self.repo_root / "LICENSES" / "Apache-2.0.txt").read_bytes(),
+            )
             validate_deb_copyright(staged_copyright.read_text(encoding="utf-8"))
             md5sums = (deb_stage / "DEBIAN" / "md5sums").read_text(encoding="utf-8")
             self.assertIn(f"usr/share/doc/{APP_SLUG}/LICENSE", md5sums)
+            self.assertIn(f"usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt", md5sums)
             self.assertIn(f"usr/share/doc/{APP_SLUG}/copyright", md5sums)
 
 
@@ -2321,7 +2525,9 @@ def run_self_test(repo_root: Path) -> int:
                 f"{win_prefix}/{APP_SLUG}.ico",
                 f"{win_prefix}/Launch-NMR-Workbench.bat",
                 f"{win_prefix}/README.md",
+                f"{win_prefix}/LICENSE",
                 f"{win_prefix}/THIRD_PARTY.md",
+                f"{win_prefix}/LICENSES/Apache-2.0.txt",
             ):
                 if req_win not in names:
                     raise AssertionError(f"Missing {req_win} in Windows .zip")
@@ -2360,11 +2566,13 @@ def run_self_test(repo_root: Path) -> int:
                 raise AssertionError("Deprecated nmrassign alias must not ship in Linux archive")
             for req_file in (
                 f"{lin_prefix}/share/applications/{APP_SLUG}.desktop",
+                f"{lin_prefix}/share/mime/packages/{SHARED_MIME_FILENAME}",
                 f"{lin_prefix}/share/icons/hicolor/scalable/apps/{APP_SLUG}.svg",
                 f"{lin_prefix}/share/icons/hicolor/256x256/apps/{APP_SLUG}.png",
                 f"{lin_prefix}/README.md",
                 f"{lin_prefix}/LICENSE",
                 f"{lin_prefix}/THIRD_PARTY.md",
+                f"{lin_prefix}/LICENSES/Apache-2.0.txt",
             ):
                 if req_file not in members:
                     raise AssertionError(f"Missing {req_file} in Linux .tar.gz")
@@ -2375,6 +2583,9 @@ def run_self_test(repo_root: Path) -> int:
             desktop_member = tf.extractfile(members[f"{lin_prefix}/share/applications/{APP_SLUG}.desktop"])
             assert desktop_member is not None
             validate_desktop_entry(desktop_member.read().decode("utf-8"))
+            mime_member = tf.extractfile(members[f"{lin_prefix}/share/mime/packages/{SHARED_MIME_FILENAME}"])
+            assert mime_member is not None
+            validate_linux_mime_xml(mime_member.read().decode("utf-8"))
 
             if shutil.which("bash") and os.name != "nt":
                 extract_dir = tmp_path / "lin_extract"
@@ -2403,10 +2614,12 @@ def run_self_test(repo_root: Path) -> int:
                     if lp.exists():
                         raise AssertionError(f"Legacy file not removed on upgrade: {lp}")
                 installed_desktop = xdg_prefix / "share" / "applications" / f"{APP_SLUG}.desktop"
+                installed_mime = xdg_prefix / "share" / "mime" / "packages" / SHARED_MIME_FILENAME
                 if (
                     not (xdg_prefix / "bin" / GUI_BIN).is_file()
                     or not (xdg_prefix / "bin" / CLI_BIN).is_file()
                     or not installed_desktop.is_file()
+                    or not installed_mime.is_file()
                 ):
                     raise AssertionError("install-desktop.sh failed to populate XDG prefix")
 
@@ -2423,8 +2636,11 @@ def run_self_test(repo_root: Path) -> int:
                 "./usr/bin/ferric",
                 "./usr/bin/ferric-gui",
                 "./usr/share/applications/ferric.desktop",
+                f"./usr/share/mime/packages/{SHARED_MIME_FILENAME}",
                 "./usr/share/icons/hicolor/256x256/apps/ferric.png",
                 f"./usr/share/doc/{APP_SLUG}/LICENSE",
+                f"./usr/share/doc/{APP_SLUG}/THIRD_PARTY.md",
+                f"./usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt",
                 f"./usr/share/doc/{APP_SLUG}/copyright",
             ):
                 if req_deb_path not in contents_out:
@@ -2445,8 +2661,11 @@ def run_self_test(repo_root: Path) -> int:
                 "/usr/bin/ferric",
                 "/usr/bin/ferric-gui",
                 "/usr/share/applications/ferric.desktop",
+                f"/usr/share/mime/packages/{SHARED_MIME_FILENAME}",
                 "/usr/share/icons/hicolor/256x256/apps/ferric.png",
                 f"/usr/share/doc/{APP_SLUG}/LICENSE",
+                f"/usr/share/doc/{APP_SLUG}/THIRD_PARTY.md",
+                f"/usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt",
             ):
                 if req_rpm_path not in rpm_out:
                     raise AssertionError(f"Missing {req_rpm_path} in linux-x86_64 .rpm")
@@ -2488,7 +2707,12 @@ def run_self_test(repo_root: Path) -> int:
             ):
                 if forbidden in members:
                     raise AssertionError(f"CLI-only i686 archive must not include {forbidden}")
-            for req_doc in (f"{i686_prefix}/README.md", f"{i686_prefix}/LICENSE", f"{i686_prefix}/THIRD_PARTY.md"):
+            for req_doc in (
+                f"{i686_prefix}/README.md",
+                f"{i686_prefix}/LICENSE",
+                f"{i686_prefix}/THIRD_PARTY.md",
+                f"{i686_prefix}/LICENSES/Apache-2.0.txt",
+            ):
                 if req_doc not in members:
                     raise AssertionError(f"Missing {req_doc} in linux-i686-cli .tar.gz")
 
@@ -2498,7 +2722,12 @@ def run_self_test(repo_root: Path) -> int:
             contents_out = subprocess.check_output(["dpkg-deb", "--contents", str(i686_deb)], text=True)
             if "Architecture: i386" not in info_out:
                 raise AssertionError(f"Expected Architecture: i386 in i686 .deb: {info_out}")
-            for req_deb_doc in (f"./usr/share/doc/{APP_SLUG}/LICENSE", f"./usr/share/doc/{APP_SLUG}/copyright"):
+            for req_deb_doc in (
+                f"./usr/share/doc/{APP_SLUG}/LICENSE",
+                f"./usr/share/doc/{APP_SLUG}/THIRD_PARTY.md",
+                f"./usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt",
+                f"./usr/share/doc/{APP_SLUG}/copyright",
+            ):
                 if req_deb_doc not in contents_out:
                     raise AssertionError(f"Missing {req_deb_doc} in i686 CLI .deb: {contents_out}")
             if "./usr/bin/ferric" not in contents_out or "ferric-gui" in contents_out:
@@ -2507,7 +2736,12 @@ def run_self_test(repo_root: Path) -> int:
         if has_rpmbuild and shutil.which("rpm"):
             i686_rpm = dist_dir / f"{i686_prefix}.rpm"
             rpm_out = subprocess.check_output(["rpm", "-qp", "--info", "--list", str(i686_rpm)], text=True)
-            if "/usr/bin/ferric" not in rpm_out or f"/usr/share/doc/{APP_SLUG}/LICENSE" not in rpm_out or "ferric-gui" in rpm_out:
+            if (
+                "/usr/bin/ferric" not in rpm_out
+                or f"/usr/share/doc/{APP_SLUG}/LICENSE" not in rpm_out
+                or f"/usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt" not in rpm_out
+                or "ferric-gui" in rpm_out
+            ):
                 raise AssertionError(f"Unexpected contents in i686 CLI .rpm: {rpm_out}")
 
         i686_repeat_dir = tmp_path / "i686_repeat"
@@ -2532,7 +2766,9 @@ def run_self_test(repo_root: Path) -> int:
                 'test -f "$4/DEBIAN/control"\n'
                 'test -f "$4/DEBIAN/md5sums"\n'
                 f'test -f "$4/usr/share/doc/{APP_SLUG}/LICENSE"\n'
+                f'test -f "$4/usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt"\n'
                 f'test -f "$4/usr/share/doc/{APP_SLUG}/copyright"\n'
+                f'grep -q "usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt" "$4/DEBIAN/md5sums"\n'
                 f'grep -q "usr/share/doc/{APP_SLUG}/copyright" "$4/DEBIAN/md5sums"\n'
                 'printf "!<arch>\\ndebian-binary   mock\\n" > "$5"\n',
             )
@@ -2549,6 +2785,7 @@ def run_self_test(repo_root: Path) -> int:
                 'TOPDIR="${5#_topdir }"\n'
                 'test -f "$6"\n'
                 f'grep -q "/usr/share/doc/{APP_SLUG}/LICENSE" "$6"\n'
+                f'grep -q "/usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt" "$6"\n'
                 'mkdir -p "${TOPDIR}/RPMS/${ARCH}"\n'
                 'printf "\\xed\\xab\\xee\\xdbmock-rpm" > "${TOPDIR}/RPMS/${ARCH}/ferric-mock.${ARCH}.rpm"\n',
             )

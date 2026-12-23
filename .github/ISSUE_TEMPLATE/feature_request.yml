@@ -18,7 +18,7 @@ body:
         - "Spin Relaxation, Model-Free Dynamics & Chemical Exchange"
         - "Small-Molecule 1D NMR, Multiplets, qNMR & DOSY"
         - "1D NMR Metabolomics & Chemometrics"
-        - "3D Biomolecular Structure, Torsions, RDCs & Octet 2D Chemistry"
+        - "3D Biomolecular Structure, Torsions, RDCs & 2D Chemistry"
         - "Interactive Desktop / wasm32 WebGPU Workbench UX"
         - "MCP Copilot Tools & CLI Automation"
     validations:

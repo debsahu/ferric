@@ -589,8 +589,22 @@ fn test_about_references_modal_search_render_copy_and_no_hallucinated_dois() {
         "modal must display {expected_ver}"
     );
     assert!(
-        audit.texts.iter().any(|t| t.text.contains("MIT Licence")),
-        "modal must display MIT Licence"
+        audit
+            .texts
+            .iter()
+            .any(|t| t.text.contains("MIT + Apache-2.0")),
+        "modal must display MIT + Apache-2.0 badge"
+    );
+    assert!(
+        audit.texts.iter().any(|t| t.text == "Rust + WebGPU"),
+        "modal must display Rust + WebGPU badge"
+    );
+    assert!(
+        !audit
+            .texts
+            .iter()
+            .any(|t| t.text.contains("Clean-Room Rust + WebGPU")),
+        "modal must not display blanket Clean-Room Rust + WebGPU badge"
     );
     for required_ack in ["BMRB", "CC0", "PDB", "AlphaFold DB", "CC-BY-4.0", "NP-MRD"] {
         assert!(
