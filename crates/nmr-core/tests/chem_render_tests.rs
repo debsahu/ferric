@@ -1361,7 +1361,7 @@ fn r3_glucose_4c1_unknown_peptide_ammine_and_control_chars() {
         "unknown residue Xyz must remain visible"
     );
 
-    // Ammine ligands labeled NH3; square_planar_complex uses uniform Dative bonds.
+    // Ammine ligands labeled NH3; square_planar_complex has plain Pt-Cl and dative Pt-NH3.
     let sq = &lib.get("square_planar_complex").unwrap().scene;
     let sq_labels: Vec<String> = compile_scene_primitives(sq, &DocumentStyle::default())
         .atom_labels
@@ -1377,7 +1377,22 @@ fn r3_glucose_4c1_unknown_peptide_ammine_and_control_chars() {
             == 2,
         "square planar ammine ligands must be NH3/H3N: {sq_labels:?}"
     );
-    assert!(sq.bonds.iter().all(|b| b.stereo == BondStereo::Dative));
+    for b in &sq.bonds {
+        let non_pt = if sq.atoms[b.a].label == "Pt" {
+            &sq.atoms[b.b]
+        } else {
+            &sq.atoms[b.a]
+        };
+        if non_pt.label == "Cl" {
+            assert_eq!(
+                b.stereo,
+                BondStereo::None,
+                "Pt-Cl must be plain single line"
+            );
+        } else {
+            assert_eq!(b.stereo, BondStereo::Dative, "Pt-NH3 must be dative arrow");
+        }
+    }
     let oct = &lib.get("octahedral_complex").unwrap().scene;
     let oct_labels: Vec<String> = compile_scene_primitives(oct, &DocumentStyle::default())
         .atom_labels
@@ -1433,4 +1448,145 @@ fn r3_glucose_4c1_unknown_peptide_ammine_and_control_chars() {
             .any(|px| px[0] > 20 && px[0] < 235)
     });
     assert!(has_aa, "expected antialiased intermediate coverage pixels");
+}
+
+#[test]
+fn r4_all_20_residues_start_middle_end_nonbonded_clearance() {
+    let all_20 = [
+        "Gly", "Ala", "Val", "Leu", "Ile", "Pro", "Phe", "Trp", "Met", "Ser", "Thr", "Cys", "Tyr",
+        "Asn", "Gln", "Asp", "Glu", "Lys", "Arg", "His",
+    ];
+    for &res in &all_20 {
+        for (pos_name, seq) in [
+            ("start", [res, "Gly", "Gly"]),
+            ("middle", ["Gly", res, "Gly"]),
+            ("end", ["Gly", "Gly", res]),
+        ] {
+            let sc = build_peptide_scene(&seq);
+            let mut bonded = HashSet::new();
+            for b in &sc.bonds {
+                bonded.insert((b.a.min(b.b), b.a.max(b.b)));
+            }
+            let mut min_nb = f64::INFINITY;
+            let mut pair = (0usize, 0usize);
+            for i in 0..sc.atoms.len() {
+                for j in (i + 1)..sc.atoms.len() {
+                    if bonded.contains(&(i, j)) {
+                        continue;
+                    }
+                    let d = (sc.atoms[i].x - sc.atoms[j].x).hypot(sc.atoms[i].y - sc.atoms[j].y);
+                    if d < min_nb {
+                        min_nb = d;
+                        pair = (i, j);
+                    }
+                }
+            }
+            assert!(
+                min_nb >= 0.60,
+                "{res} at {pos_name}: non-bonded atoms {pair:?} too close ({min_nb:.3} < 0.60)"
+            );
+        }
+    }
+}
+
+#[test]
+fn r4_nh_108deg_rotated_no_bond_crosses_h() {
+    let style = JournalStyle::Acs1996.to_style();
+    for step in 0..12 {
+        let base_deg = step as f64 * 30.0;
+        let a1 = base_deg.to_radians();
+        let a2 = (base_deg + 108.0).to_radians();
+        let mut sc = RenderScene::new();
+        let n = sc.add_atom(SceneAtom::new("N", 0.0, 0.0));
+        let c1 = sc.add_atom(SceneAtom::carbon(a1.cos(), a1.sin()));
+        let c2 = sc.add_atom(SceneAtom::carbon(a2.cos(), a2.sin()));
+        sc.add_bond(SceneBond::single(n, c1));
+        sc.add_bond(SceneBond::single(n, c2));
+        let compiled = compile_scene_primitives(&sc, &style);
+        let nx = compiled.shift_x_pt;
+        let ny = compiled.shift_y_pt;
+        let h_prim = compiled.primitives.iter().find_map(|p| match p {
+            VectorPrimitive::Text {
+                pos,
+                text,
+                font_size_pt,
+                ..
+            } if text == "H" => Some((*pos, *font_size_pt)),
+            _ => None,
+        });
+        let (h_pos, h_sz) = h_prim.expect("NH must draw H label");
+        let h_cx = h_pos[0] + 0.36 * h_sz;
+        let h_cy = h_pos[1] - 0.36 * h_sz;
+        let h_ang = (-(h_cy - ny)).atan2(h_cx - nx);
+        for bond_ang in [a1, a2] {
+            let raw_d = (h_ang - bond_ang).rem_euclid(2.0 * PI);
+            let diff = raw_d.min(2.0 * PI - raw_d);
+            assert!(
+                diff > 0.35,
+                "step {base_deg} deg: H sits too close to bond (diff={diff:.3} rad)"
+            );
+        }
+    }
+}
+
+#[test]
+fn r4_glucose_ho_separation_and_png_tbu_clipping() {
+    let style = JournalStyle::Acs1996.to_style();
+    let lib = TemplateLibrary::builtin();
+
+    // Chair glucose C3-OH and C4-OH label boxes must NOT overlap.
+    let chair = &lib.get("beta_d_glucopyranose_chair").unwrap().scene;
+    let cc = compile_scene_primitives(chair, &style);
+    let label_box = |idx: usize| -> [f64; 4] {
+        let lbl = cc.atom_labels[idx].as_ref().unwrap();
+        let ax = chair.atoms[idx].x * style.bond_length_pt + cc.shift_x_pt;
+        let ay = -chair.atoms[idx].y * style.bond_length_pt + cc.shift_y_pt;
+        [
+            ax + lbl.min_x_pt,
+            ay + lbl.min_y_pt,
+            ax + lbl.max_x_pt,
+            ay + lbl.max_y_pt,
+        ]
+    };
+    let b_oh4 = label_box(6); // C4-OH
+    let b_oh3 = label_box(11); // C3-OH
+    let overlaps =
+        b_oh4[0] < b_oh3[2] && b_oh4[2] > b_oh3[0] && b_oh4[1] < b_oh3[3] && b_oh4[3] > b_oh3[1];
+    assert!(
+        !overlaps,
+        "glucose chair C3-OH and C4-OH labels overlap: {b_oh4:?} vs {b_oh3:?}"
+    );
+
+    // Haworth glucose C3-OH must not overlap C4 corner.
+    let haw = &lib.get("beta_d_glucopyranose_haworth").unwrap().scene;
+    let ch = compile_scene_primitives(haw, &style);
+    let lbl_c3oh = ch.atom_labels[8].as_ref().unwrap();
+    let c3oh_left = haw.atoms[8].x * style.bond_length_pt + ch.shift_x_pt + lbl_c3oh.min_x_pt;
+    let c4_x = haw.atoms[4].x * style.bond_length_pt + ch.shift_x_pt;
+    assert!(
+        c3oh_left > c4_x + 2.0,
+        "Haworth C3-OH left edge {c3oh_left:.2} overlaps C4 ({c4_x:.2})"
+    );
+
+    // PNG right-hand tBu: clear white gap between rightmost glyph pixel and clipped bond end.
+    let mut tbu_sc = RenderScene::new();
+    let t0 = tbu_sc.add_atom(SceneAtom::with_group("C", "tBu", 0.0, 0.0));
+    let c1 = tbu_sc.add_atom(SceneAtom::carbon(1.2, 0.0));
+    tbu_sc.add_bond(SceneBond::single(t0, c1));
+    let (pw, ph, raw) = verify_png(&render_scene_png(&tbu_sc, &style, 150.0));
+    let stride = pw as usize * 4 + 1;
+    let mid_y = (ph / 2) as usize;
+    let compiled = compile_scene_primitives(&tbu_sc, &style);
+    let line = compiled
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            VectorPrimitive::Line { p1, p2, .. } => Some((*p1, *p2)),
+            _ => None,
+        })
+        .unwrap();
+    let bond_left_px = ((line.0[0].min(line.1[0])) * (150.0 / 72.0)).floor() as usize;
+    let has_gap = (bond_left_px.saturating_sub(4)..bond_left_px)
+        .any(|x| raw[mid_y * stride + 1 + x * 4] > 240);
+    assert!(has_gap, "PNG bond touches `u` of right-hand tBu");
 }

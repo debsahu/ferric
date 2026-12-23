@@ -896,8 +896,25 @@ fn token_advance_pt(tok: &LabelToken, style: &DocumentStyle) -> f64 {
     text_advance_pt(&tok.text, sz)
 }
 
+/// Determine label placement direction from normalized bond directions (mol coords, y up).
+///
+/// Rules (Spec 26 / R3 review):
+/// - If neighbors exist on BOTH left and right of the atom, stack H strictly vertically
+///   (`StackedAbove` or `StackedBelow`) on the open side so no bond strikes through H.
+/// - For 2+ neighbors in general, pick the center of the widest open angular gap.
+/// - For a single bond, expand directly away from the bond.
 fn pick_direction(element: &str, bond_dirs_mol: &[[f64; 2]]) -> LabelDirection {
-    if bond_dirs_mol.is_empty() {
+    let mut dirs: Vec<[f64; 2]> = Vec::new();
+    for &[dx, dy] in bond_dirs_mol {
+        if !dx.is_finite() || !dy.is_finite() {
+            continue;
+        }
+        let len = (dx * dx + dy * dy).sqrt();
+        if len > 1e-9 {
+            dirs.push([dx / len, dy / len]);
+        }
+    }
+    if dirs.is_empty() {
         return if is_h_first_element(element) {
             LabelDirection::RightToLeft
         } else {
@@ -905,32 +922,63 @@ fn pick_direction(element: &str, bond_dirs_mol: &[[f64; 2]]) -> LabelDirection {
         };
     }
 
-    let mut sx = 0.0;
-    let mut sy = 0.0;
-    for &[dx, dy] in bond_dirs_mol {
-        if !dx.is_finite() || !dy.is_finite() {
-            continue;
-        }
-        let len = (dx * dx + dy * dy).sqrt();
-        if len > 1e-9 {
-            sx += dx / len;
-            sy += dy / len;
-        }
-    }
-    let mag = (sx * sx + sy * sy).sqrt();
-    if mag < 0.25 {
-        return LabelDirection::LeftToRight;
-    }
-    if sx.abs() >= sy.abs() * 0.85 {
-        if sx > 0.0 {
-            LabelDirection::RightToLeft
+    if dirs.len() == 1 {
+        let [ux, uy] = dirs[0];
+        return if ux.abs() >= uy.abs() * 0.85 {
+            if ux > 0.0 {
+                LabelDirection::RightToLeft
+            } else {
+                LabelDirection::LeftToRight
+            }
+        } else if uy > 0.0 {
+            LabelDirection::StackedBelow
         } else {
-            LabelDirection::LeftToRight
+            LabelDirection::StackedAbove
+        };
+    }
+
+    let has_left = dirs.iter().any(|&[ux, _]| ux < -0.15);
+    let has_right = dirs.iter().any(|&[ux, _]| ux > 0.15);
+    if has_left && has_right {
+        let sy: f64 = dirs.iter().map(|&[_, uy]| uy).sum();
+        return if sy > 0.0 {
+            LabelDirection::StackedBelow
+        } else {
+            LabelDirection::StackedAbove
+        };
+    }
+
+    // Widest angular gap among 2+ neighbors.
+    let mut angles: Vec<f64> = dirs.iter().map(|&[ux, uy]| uy.atan2(ux)).collect();
+    angles.sort_by(f64::total_cmp);
+    let mut best_gap = -1.0;
+    let mut best_mid = 0.0;
+    let n = angles.len();
+    for i in 0..n {
+        let a = angles[i];
+        let b = if i + 1 < n {
+            angles[i + 1]
+        } else {
+            angles[0] + 2.0 * PI
+        };
+        let gap = b - a;
+        if gap > best_gap {
+            best_gap = gap;
+            best_mid = a + 0.5 * gap;
         }
-    } else if sy > 0.0 {
-        LabelDirection::StackedBelow
-    } else {
+    }
+    let ox = best_mid.cos();
+    let oy = best_mid.sin();
+    if ox.abs() >= oy.abs() {
+        if ox >= 0.0 {
+            LabelDirection::LeftToRight
+        } else {
+            LabelDirection::RightToLeft
+        }
+    } else if oy >= 0.0 {
         LabelDirection::StackedAbove
+    } else {
+        LabelDirection::StackedBelow
     }
 }
 
@@ -1266,9 +1314,33 @@ fn compute_label_bounds(
     style: &DocumentStyle,
 ) -> (f64, f64, f64, f64) {
     let widths: Vec<f64> = tokens.iter().map(|t| token_advance_pt(t, style)).collect();
-    let total_w: f64 = widths.iter().sum();
     let half_cap = 0.5 * style.cap_height_pt();
+    let is_stacked = matches!(
+        dir,
+        LabelDirection::StackedAbove | LabelDirection::StackedBelow
+    ) && tokens.len() >= 2
+        && tokens.iter().any(|t| t.text == "H");
 
+    if is_stacked {
+        // Vertical stacking: anchor element centered at (0, 0), H-group directly above/below.
+        let anchor_w = widths.get(anchor_idx).copied().unwrap_or(0.0);
+        let h_w: f64 = widths
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != anchor_idx && tokens[i].script != ScriptKind::Superscript)
+            .map(|(_, &w)| w)
+            .sum();
+        let max_hw = 0.5 * anchor_w.max(h_w);
+        let pitch = style.stacked_pitch_pt();
+        let (min_y, max_y) = if matches!(dir, LabelDirection::StackedAbove) {
+            (-half_cap - pitch, half_cap)
+        } else {
+            (-half_cap, half_cap + pitch)
+        };
+        return (-max_hw, max_hw, min_y, max_y);
+    }
+
+    let total_w: f64 = widths.iter().sum();
     let (min_x, max_x) = if matches!(dir, LabelDirection::Centered) || tokens.len() <= 1 {
         (-0.5 * total_w, 0.5 * total_w)
     } else {

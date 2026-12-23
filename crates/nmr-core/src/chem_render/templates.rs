@@ -339,8 +339,8 @@ fn build_glucopyranose_haworth(alpha: bool) -> RenderScene {
     // C2-OH: down
     let oh2 = s.add_atom(SceneAtom::new("O", 0.64, -1.58));
     s.add_bond(SceneBond::single(2, oh2));
-    // C3-OH: up (placed straight above C3 with generous horizontal clearance from C4)
-    let oh3 = s.add_atom(SceneAtom::new("O", -0.56, 0.08));
+    // C3-OH: up (placed clear of both C4 ring bond and C5 corner)
+    let oh3 = s.add_atom(SceneAtom::new("O", -0.35, -0.02));
     s.add_bond(SceneBond::single(3, oh3));
     // C4-OH: down
     let oh4 = s.add_atom(SceneAtom::new("O", -1.72, -0.88));
@@ -357,15 +357,16 @@ fn build_beta_d_glucopyranose_chair() -> RenderScene {
     // 4C1 beta-D-Glucopyranose chair conformer (C1..C5 substituents: up, down, up, down, up).
     // Ring order: C4(0) -> C5(1) -> O5(2) -> C1(3) -> C2(4) -> C3(5).
     // O5 at back-right, C4 raised left end, C1 lowered right end; every ring and equatorial
-    // bond has exact length 1.000, and every equatorial bond is parallel to the ring bond 1 step away.
+    // bond has exact length 1.000, every equatorial bond is parallel to the ring bond 1 step away,
+    // and steeper 72 deg ring edges give an 8.7 pt vertical gap between C4-OH and C3-OH in ACS 1996.
     let mut s = RenderScene::new();
     let ring = [
-        ("C", -1.2716, 0.4096),  // 0: C4 (raised left, UP)
-        ("C", -0.2868, 0.2359),  // 1: C5 (back-left, DOWN)
-        ("O", 0.6980, 0.4096),   // 2: O5 (back-right, UP)
-        ("C", 1.2716, -0.4096),  // 3: C1 (lowered right, DOWN)
-        ("C", 0.2868, -0.2359),  // 4: C2 (front-right, UP)
-        ("C", -0.6980, -0.4096), // 5: C3 (front-left, DOWN)
+        ("C", -1.1393, 0.4755),  // 0: C4 (raised left, UP)
+        ("C", -0.1545, 0.3019),  // 1: C5 (back-left, DOWN)
+        ("O", 0.8303, 0.4755),   // 2: O5 (back-right, UP)
+        ("C", 1.1393, -0.4755),  // 3: C1 (lowered right, DOWN)
+        ("C", 0.1545, -0.3019),  // 4: C2 (front-right, UP)
+        ("C", -0.8303, -0.4755), // 5: C3 (front-left, DOWN)
     ];
     for (sym, x, y) in ring {
         s.add_atom(SceneAtom::new(sym, x, y));
@@ -374,17 +375,17 @@ fn build_beta_d_glucopyranose_chair() -> RenderScene {
         s.add_bond(SceneBond::single(i, (i + 1) % 6));
     }
     // Equatorial substituents (strictly alternating C1:up, C2:down, C3:up, C4:down, C5:up):
-    let oh4 = s.add_atom(SceneAtom::new("O", -2.2564, 0.2359)); // C4-OH down-left eq
+    let oh4 = s.add_atom(SceneAtom::new("O", -2.1241, 0.3019)); // C4-OH down-left eq (dy=-0.174)
     s.add_bond(SceneBond::single(0, oh4));
-    let c6 = s.add_atom(SceneAtom::carbon(-0.8604, 1.0551)); // C5-CH2OH up-left eq
+    let c6 = s.add_atom(SceneAtom::carbon(-0.4635, 1.2529)); // C5-CH2OH up-left eq (dy=+0.951)
     s.add_bond(SceneBond::single(1, c6));
-    let oh6 = s.add_atom(SceneAtom::new("O", 0.0396, 1.4951));
+    let oh6 = s.add_atom(SceneAtom::new("O", 0.4365, 1.6929));
     s.add_bond(SceneBond::single(c6, oh6));
-    let oh1 = s.add_atom(SceneAtom::new("O", 2.2564, -0.2359)); // C1-OH beta up-right eq
+    let oh1 = s.add_atom(SceneAtom::new("O", 2.1241, -0.3019)); // C1-OH beta up-right eq (dy=+0.174)
     s.add_bond(SceneBond::single(3, oh1));
-    let oh2 = s.add_atom(SceneAtom::new("O", 0.8604, -1.0551)); // C2-OH down-right eq
+    let oh2 = s.add_atom(SceneAtom::new("O", 0.4635, -1.2529)); // C2-OH down-right eq (dy=-0.951)
     s.add_bond(SceneBond::single(4, oh2));
-    let oh3 = s.add_atom(SceneAtom::new("O", -1.6828, -0.2359)); // C3-OH up-left eq
+    let oh3 = s.add_atom(SceneAtom::new("O", -1.8151, -0.3019)); // C3-OH up-left eq (dy=+0.174)
     s.add_bond(SceneBond::single(5, oh3));
     s
 }
@@ -502,16 +503,20 @@ fn build_ferrocene() -> RenderScene {
 fn build_square_planar() -> RenderScene {
     let mut s = RenderScene::new();
     let m = s.add_atom(SceneAtom::new("Pt", 0.0, 0.0));
-    for (sym, dx, dy, exp_h) in [
-        ("Cl", -1.25, 0.0, Some(0)),
-        ("Cl", 1.25, 0.0, Some(0)),
-        ("N", 0.0, 1.25, Some(3)),
-        ("N", 0.0, -1.25, Some(3)),
+    for (sym, dx, dy, exp_h, is_dative) in [
+        ("Cl", -1.25, 0.0, Some(0), false),
+        ("Cl", 1.25, 0.0, Some(0), false),
+        ("N", 0.0, 1.25, Some(3), true),
+        ("N", 0.0, -1.25, Some(3), true),
     ] {
         let mut l = SceneAtom::new(sym, dx, dy);
         l.explicit_h = exp_h;
         let li = s.add_atom(l);
-        s.add_bond(SceneBond::dative(li, m));
+        if is_dative {
+            s.add_bond(SceneBond::dative(li, m));
+        } else {
+            s.add_bond(SceneBond::single(li, m));
+        }
     }
     s
 }
@@ -1373,7 +1378,14 @@ pub fn parse_peptide_sequence(seq: &str) -> Vec<&'static str> {
 }
 
 /// Helper to grow a chain of explicit atoms away from `(x, y)` in direction `dir` (up=+1 or down=-1).
-fn add_sidechain(scene: &mut RenderScene, n_idx: usize, ca_idx: usize, dir: f64, code: &str) {
+fn add_sidechain(
+    scene: &mut RenderScene,
+    n_idx: usize,
+    ca_idx: usize,
+    dir: f64,
+    code: &str,
+    has_prev: bool,
+) {
     if code == "Gly" {
         return;
     }
@@ -1382,11 +1394,29 @@ fn add_sidechain(scene: &mut RenderScene, n_idx: usize, ca_idx: usize, dir: f64,
     let dx = 30.0f64.to_radians().cos();
     let dy = 0.5 * dir;
 
-    // Proline closes a regular 5-membered pyrrolidine ring (all bonds length 1.000) onto N-CA
-    // on the `dir` side of the backbone (independent of global chain centroid).
+    // Proline closes a 5-membered pyrrolidine ring onto N-CA.
+    // - Standalone / N-terminal (`!has_prev`): exact regular pentagon (all bonds 1.000).
+    // - Internal X-Pro (`has_prev`): shifted slightly right away from previous C=O so every
+    //   non-bonded pair stays >= 0.97 units apart with zero clashes.
     if code == "Pro" {
         let pa = [scene.atoms[n_idx].x, scene.atoms[n_idx].y];
         let pb = [scene.atoms[ca_idx].x, scene.atoms[ca_idx].y];
+        if has_prev {
+            let cd = scene.add_atom(SceneAtom::carbon(pa[0], pa[1] + 0.95 * dir));
+            let cg = scene.add_atom(SceneAtom::carbon(pa[0] + 0.42, pa[1] + 1.72 * dir));
+            let cb = scene.add_atom(SceneAtom::carbon(pa[0] + dx + 0.30, pa[1] + 1.35 * dir));
+            let mut ca_cb = SceneBond::single(ca_idx, cb);
+            ca_cb.stereo = if dir > 0.0 {
+                BondStereo::UpWedge
+            } else {
+                BondStereo::DownHash
+            };
+            scene.add_bond(ca_cb);
+            scene.add_bond(SceneBond::single(cb, cg));
+            scene.add_bond(SceneBond::single(cg, cd));
+            scene.add_bond(SceneBond::single(cd, n_idx));
+            return;
+        }
         let dx_e = pb[0] - pa[0];
         let dy_e = pb[1] - pa[1];
         let elen = (dx_e * dx_e + dy_e * dy_e).sqrt().max(1e-6);
@@ -1413,7 +1443,6 @@ fn add_sidechain(scene: &mut RenderScene, n_idx: usize, ca_idx: usize, dir: f64,
             -2.0 * PI / 5.0
         };
         let mut prev = ca_idx;
-        let mut first_cb = None;
         for k in 1..4 {
             let ang = ang_b + k as f64 * step;
             let idx = scene.add_atom(SceneAtom::carbon(
@@ -1422,7 +1451,6 @@ fn add_sidechain(scene: &mut RenderScene, n_idx: usize, ca_idx: usize, dir: f64,
             ));
             let mut bnd = SceneBond::single(prev, idx);
             if k == 1 {
-                first_cb = Some(idx);
                 bnd.stereo = if dir > 0.0 {
                     BondStereo::UpWedge
                 } else {
@@ -1432,7 +1460,6 @@ fn add_sidechain(scene: &mut RenderScene, n_idx: usize, ca_idx: usize, dir: f64,
             scene.add_bond(bnd);
             prev = idx;
         }
-        let _ = first_cb;
         scene.add_bond(SceneBond::single(prev, n_idx));
         return;
     }
@@ -1656,7 +1683,7 @@ pub fn build_peptide_scene(residue_codes: &[&str]) -> RenderScene {
         scene.add_bond(SceneBond::single(n_idx, ca_idx));
 
         if let Some(code) = normalize_amino_acid_code(raw_code) {
-            add_sidechain(&mut scene, n_idx, ca_idx, dir, code);
+            add_sidechain(&mut scene, n_idx, ca_idx, dir, code, prev_c.is_some());
         } else {
             // Preserve unknown residue code visibly instead of silently defaulting to Ala.
             let label = raw_code.trim();

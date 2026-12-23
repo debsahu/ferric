@@ -1515,32 +1515,101 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
                     text_advance_pt(&t.text, sz)
                 })
                 .collect();
-            let mut cursor_x = p[0]
-                + if matches!(lbl.direction, LabelDirection::Centered) {
-                    -0.5 * widths.iter().sum::<f64>()
-                } else {
-                    let before: f64 = widths.iter().take(lbl.anchor_token_index).sum();
-                    let anchor_w = widths.get(lbl.anchor_token_index).copied().unwrap_or(0.0);
-                    -before - 0.5 * anchor_w
-                };
+            let is_stacked = matches!(
+                lbl.direction,
+                LabelDirection::StackedAbove | LabelDirection::StackedBelow
+            ) && lbl.tokens.len() >= 2
+                && a.text.is_none()
+                && lbl.tokens.iter().any(|t| t.text == "H");
             let base_y = p[1] + 0.5 * style.cap_height_pt();
-            for (tok, w) in lbl.tokens.iter().zip(widths.iter()) {
-                let (sz, y_off) = match tok.script {
-                    ScriptKind::Normal => (style.atom_label_size_pt, 0.0),
-                    ScriptKind::Subscript => (style.subscript_size_pt(), style.subscript_drop_pt()),
-                    ScriptKind::Superscript => {
-                        (style.superscript_size_pt(), -style.superscript_rise_pt())
-                    }
-                };
+            if is_stacked {
+                // Draw anchor element centered at (p[0], p[1]) and stack H-group directly above/below.
+                let anchor_tok = &lbl.tokens[lbl.anchor_token_index];
+                let anchor_w = widths[lbl.anchor_token_index];
+                let anchor_x = p[0] - 0.5 * anchor_w;
                 primitives.push(VectorPrimitive::Text {
-                    pos: [cursor_x, base_y + y_off],
-                    text: tok.text.clone(),
-                    font_size_pt: sz,
+                    pos: [anchor_x, base_y],
+                    text: anchor_tok.text.clone(),
+                    font_size_pt: style.atom_label_size_pt,
                     bold: style.atom_label_bold,
                     italic: false,
                     color,
                 });
-                cursor_x += *w;
+                let h_indices: Vec<usize> = (0..lbl.tokens.len())
+                    .filter(|&k| {
+                        k != lbl.anchor_token_index
+                            && lbl.tokens[k].script != ScriptKind::Superscript
+                    })
+                    .collect();
+                let h_total_w: f64 = h_indices.iter().map(|&k| widths[k]).sum();
+                let mut hx = p[0] - 0.5 * h_total_w;
+                let hy_base = if matches!(lbl.direction, LabelDirection::StackedAbove) {
+                    base_y - style.stacked_pitch_pt()
+                } else {
+                    base_y + style.stacked_pitch_pt()
+                };
+                for k in h_indices {
+                    let tok = &lbl.tokens[k];
+                    let (sz, y_off) = match tok.script {
+                        ScriptKind::Subscript => {
+                            (style.subscript_size_pt(), style.subscript_drop_pt())
+                        }
+                        _ => (style.atom_label_size_pt, 0.0),
+                    };
+                    primitives.push(VectorPrimitive::Text {
+                        pos: [hx, hy_base + y_off],
+                        text: tok.text.clone(),
+                        font_size_pt: sz,
+                        bold: style.atom_label_bold,
+                        italic: false,
+                        color,
+                    });
+                    hx += widths[k];
+                }
+                // Trailing isotope/charge superscripts placed to the right of anchor element.
+                let mut sx = anchor_x + anchor_w;
+                for (k, tok) in lbl.tokens.iter().enumerate() {
+                    if k != lbl.anchor_token_index && tok.script == ScriptKind::Superscript {
+                        primitives.push(VectorPrimitive::Text {
+                            pos: [sx, base_y - style.superscript_rise_pt()],
+                            text: tok.text.clone(),
+                            font_size_pt: style.superscript_size_pt(),
+                            bold: style.atom_label_bold,
+                            italic: false,
+                            color,
+                        });
+                        sx += widths[k];
+                    }
+                }
+            } else {
+                let mut cursor_x = p[0]
+                    + if matches!(lbl.direction, LabelDirection::Centered) {
+                        -0.5 * widths.iter().sum::<f64>()
+                    } else {
+                        let before: f64 = widths.iter().take(lbl.anchor_token_index).sum();
+                        let anchor_w = widths.get(lbl.anchor_token_index).copied().unwrap_or(0.0);
+                        -before - 0.5 * anchor_w
+                    };
+                for (tok, w) in lbl.tokens.iter().zip(widths.iter()) {
+                    let (sz, y_off) = match tok.script {
+                        ScriptKind::Normal => (style.atom_label_size_pt, 0.0),
+                        ScriptKind::Subscript => {
+                            (style.subscript_size_pt(), style.subscript_drop_pt())
+                        }
+                        ScriptKind::Superscript => {
+                            (style.superscript_size_pt(), -style.superscript_rise_pt())
+                        }
+                    };
+                    primitives.push(VectorPrimitive::Text {
+                        pos: [cursor_x, base_y + y_off],
+                        text: tok.text.clone(),
+                        font_size_pt: sz,
+                        bold: style.atom_label_bold,
+                        italic: false,
+                        color,
+                    });
+                    cursor_x += *w;
+                }
             }
         }
 
@@ -3956,6 +4025,24 @@ fn rasterize_text(
     }
 }
 
+/// Compute the exact horizontal width drawn by the 5x7 bitmap raster font.
+fn bitmap_text_width_px(text: &str, size_px: f64) -> f64 {
+    let cell = (size_px * 0.72 / 7.0).max(0.5);
+    let mut cx = 0.0;
+    for ch in strip_control_chars(text).chars() {
+        if ch == ' ' {
+            cx += char_advance_em(' ') * size_px;
+            continue;
+        }
+        let mask = glyph_mask_5x7(ch);
+        let (min_c, max_c) = glyph_active_cols(&mask);
+        let drawn_w = (max_c - min_c + 1) as f64 * cell;
+        let min_adv = drawn_w + cell.max(1.0);
+        cx += (char_advance_em(ch) * size_px).max(min_adv);
+    }
+    cx
+}
+
 fn rasterize_scene_rgba(
     scene: &RenderScene,
     style: &DocumentStyle,
@@ -3975,6 +4062,45 @@ fn rasterize_scene_rgba(
     }
     if compiled.height_pt * px_per_pt > max_dim {
         px_per_pt = px_per_pt.min(max_dim / compiled.height_pt);
+    }
+    // Check if any right-hand atom label in the bitmap font is wider than the vector font;
+    // clip/nudge it left so bonds NEVER touch the rightmost bitmap glyph (e.g. `u` of `tBu`).
+    let mut raster_label_shifts: Vec<(f64, f64, f64)> = Vec::new(); // (atom_x_pt, atom_y_pt, extra_left_pt)
+    for (i, lbl_opt) in compiled.atom_labels.iter().enumerate() {
+        if let Some(lbl) = lbl_opt {
+            if matches!(lbl.direction, LabelDirection::RightToLeft) && i < scene.atoms.len() {
+                let ax = scene.atoms[i].x * style.bond_length_pt + compiled.shift_x_pt;
+                let ay = -scene.atoms[i].y * style.bond_length_pt + compiled.shift_y_pt;
+                let vec_w: f64 = lbl
+                    .tokens
+                    .iter()
+                    .map(|t| {
+                        let sz = match t.script {
+                            ScriptKind::Normal => style.atom_label_size_pt,
+                            ScriptKind::Subscript => style.subscript_size_pt(),
+                            ScriptKind::Superscript => style.superscript_size_pt(),
+                        };
+                        text_advance_pt(&t.text, sz)
+                    })
+                    .sum();
+                let bmp_w: f64 = lbl
+                    .tokens
+                    .iter()
+                    .map(|t| {
+                        let sz = match t.script {
+                            ScriptKind::Normal => style.atom_label_size_pt,
+                            ScriptKind::Subscript => style.subscript_size_pt(),
+                            ScriptKind::Superscript => style.superscript_size_pt(),
+                        };
+                        bitmap_text_width_px(&t.text, sz * px_per_pt) / px_per_pt
+                    })
+                    .sum();
+                let extra = (bmp_w - vec_w).max(0.0);
+                if extra > 0.1 {
+                    raster_label_shifts.push((ax, ay, extra));
+                }
+            }
+        }
     }
     let width = ((compiled.width_pt * px_per_pt).ceil() as usize).clamp(1, 4096);
     let height = ((compiled.height_pt * px_per_pt).ceil() as usize).clamp(1, 4096);
@@ -4098,11 +4224,20 @@ fn rasterize_scene_rgba(
                 color,
                 ..
             } => {
+                let extra_left_pt = raster_label_shifts
+                    .iter()
+                    .find(|&&(ax, ay, _)| {
+                        (pos[0] - ax).abs() < 40.0
+                            && (pos[1] - ay).abs() < 12.0
+                            && pos[0] <= ax + 4.0
+                    })
+                    .map(|&(_, _, ex)| ex)
+                    .unwrap_or(0.0);
                 rasterize_text(
                     &mut rgba,
                     width,
                     height,
-                    [pos[0] * px_per_pt, pos[1] * px_per_pt],
+                    [(pos[0] - extra_left_pt) * px_per_pt, pos[1] * px_per_pt],
                     text,
                     font_size_pt * px_per_pt,
                     *color,
