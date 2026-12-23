@@ -717,12 +717,12 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 - **User/CLI/GUI Contract**: Register read-only (`project_inspect`, `project_list_starters`, `project_diff`, `project_export_share_link` — sanitized by default) and read-write (`project_create`, `project_sanitize`) MCP tools honoring existing sandbox and authorization modes, with zero implicit remote `?from=` fetching.
 - **Quantitative Done Gate**: JSON-RPC tests verify read-only write refusal, sandbox path rejection, create-only overwrite protection, sanitize/share-link safety, and zero network side effects. `[x]`
 
-### T31.8: Cross-Platform Round-Trip Verification, Compression Audit & `v0.20.2` Release Prep (`v0.20.2`, Wave C, depends on `T31.5`-`T31.7`) `[ ]`
+### T31.8: Cross-Platform Round-Trip Verification, Compression Audit & `v0.20.2` Release Prep (`v0.20.2`, Wave C, depends on `T31.5`-`T31.7`) `[x]`
 - **Task ID**: `T31.8`
 - **Owned Files/Modules**: `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, `README.md`, `docs/manual/index.md`
 - **Clean-Room Literature Citations**: Release & benchmark governance rules (`AGENTS.md`).
 - **User/CLI/GUI Contract**: Verify desktop-to-browser-to-desktop `.ferric` round-trip, record lossless vs Zender bit-groomed compression ratios on synthetic/public NMR fixtures, confirm all 4/4 CI checks and `AGENTS.md` protein benchmark gates pass, and prepare `v0.20.2` release metadata.
-- **Quantitative Done Gate**: Full CI green, `AGENTS.md` 5-seed `--realistic` and `CISD3` gates unregressed, `0`-byte diff on `docs/specs/03-assignment.md`, and release docs synced. `[ ]`
+- **Quantitative Done Gate**: Full CI green, `AGENTS.md` 5-seed `--realistic` and `CISD3` gates unregressed, `0`-byte diff on `docs/specs/03-assignment.md`, and release docs synced. `[x]`
 
 ---
 

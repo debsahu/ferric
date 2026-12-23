@@ -7383,7 +7383,10 @@ pub fn load_jcamp_spectra_1d_with_warnings(
             } else {
                 blk.title.trim()
             };
-            let msg = format!("skipped JCAMP-DX block #{}: '{title}' ({reason})", b_idx + 1);
+            let msg = format!(
+                "skipped JCAMP-DX block #{}: '{title}' ({reason})",
+                b_idx + 1
+            );
             if first_err.is_none() {
                 first_err = Some(msg.clone());
             }
@@ -7419,7 +7422,8 @@ pub fn load_jcamp_spectra_1d(
     source_label: &str,
     mhz_override: Option<f64>,
 ) -> Result<Vec<Spectrum1D>, String> {
-    let (spectra, _warnings) = load_jcamp_spectra_1d_with_warnings(text, source_label, mhz_override)?;
+    let (spectra, _warnings) =
+        load_jcamp_spectra_1d_with_warnings(text, source_label, mhz_override)?;
     Ok(spectra)
 }
 
@@ -7463,10 +7467,9 @@ pub fn load_1d_from_bytes(
 
     if ext == "jdx" || ext == "dx" || ext == "jcamp" || text.trim_start().starts_with("##TITLE=") {
         let spectra = load_jcamp_spectra_1d(text, stem, mhz_override)?;
-        let spec = spectra
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("JCAMP-DX file {name:?} contained zero continuous 1D spectra"))?;
+        let spec = spectra.into_iter().next().ok_or_else(|| {
+            format!("JCAMP-DX file {name:?} contained zero continuous 1D spectra")
+        })?;
         return Ok(Loaded1DData::FrequencyDomain(spec));
     }
 

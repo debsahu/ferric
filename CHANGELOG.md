@@ -4,6 +4,33 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [0.20.2]: 2026-12-22
+
+### Phase 31: Portable `.ferric` Projects, Shareable Starting Points, `v0.20.1` Polish, Licence Compliance & R1-R11 Hardening (`T31.1` - `T31.9`, `Spec 25`)
+
+- **Portable `.ferric` / `.ferric-template` Container & Codecs (`T31.1`, `T31.2`)**:
+  - Added hardened pure-Rust PKWARE ZIP archive I/O (`crates/nmr-core/src/archive_io.rs`) using offline `flate2` `1.1.11` (`miniz_oxide` / `crc32fast`, MIT/Apache-2.0, `wasm32`-native) with uncompressed entry #0 `mimetype`, CRC-32 validation, zip-slip/duplicate rejection, `1,024`-entry cap, `256 MiB` limit, archive-wide JSON node budget, `100x` compression-ratio bomb guard (with stored-entry fallback for flat/noise-free spectra), and `NaN`/`Inf` hygiene.
+  - Added lossless bit-exact `ShuffleDeltaDeflateF32`/`F64` (default) and opt-in Zender (2016) `BitGroomedShuffleDeltaDeflateF32 { keep_mantissa_bits: 12 }` (max relative error up to `2^-12` `~= 2.44e-4`), plus RFC 4648 unpadded `base64url` encoding.
+  - Added `FerricProject` v1 (`crates/nmr-core/src/project.rs`) with `AutoHybrid` (`25 MB` threshold) / `Embedded` / `Linked` (desktop-only, preserving `RegenerateFromRecipe`) / `Compact` storage modes, SHA-256 `ProvenanceEvent` trail, `sanitize_for_sharing` (strict secret-key scrubbing and allowlist guards), `diff_projects`, `--search-dir`-confined `relink_missing_spectra` (no host paths), 8 curated built-in starting points (`protein-gb1-idp-hn` shown as `GB1 Backbone (56 aa)`), `#p=v1:` URL fragment sharing (`8 KiB` warn / `64 KiB` cap, sanitized by default), and HTTPS-only SSRF-hardened `?from=` URL validation (rejecting `0x`/octal/numeric IPv4 shorthands and IPv4-mapped IPv6).
+- **Persistence, Crash Recovery, Workbench UI, CLI & MCP (`T31.3` - `T31.7`)**:
+  - Added desktop atomic writes, 20-entry pinned `RecentProjectsStore`, 3-slot debounced `CrashRecoveryStore`, OS file associations (`.ferric` / `.ferric-template` in macOS `Info.plist` and Linux `.desktop` / shared-mime-info), File menu Save/Open/Save-As-Template, Project Hub start screen, Share Link modal, Relink dialog, and mandatory HTTPS `?from=` confirmation modal (`crates/nmr-gui/src/{project_io,project_bridge,project_hub_modal}.rs`).
+  - Added `ferric project` CLI (`inspect`, `init`, `starters`, `pack`, `sanitize`, `diff`, `relink`, `share-link`) in `crates/nmr-cli/src/project_cmd.rs` and sandboxed `project_*` MCP tools (`project_inspect`, `project_list_starters`, `project_diff`, `project_export_share_link`, `project_create`, `project_sanitize`).
+  - Added `docs/specs/25-projects-save-files-and-shareable-starting-points.md` and Manual Chapter 11 (`docs/manual/11-projects-save-files-and-sharing.md`).
+- **Trademark, Format & Licence Compliance (`T31.9`)**:
+  - Removed proprietary third-party 2D editor file-format codecs, commercial trademarks, and user-facing third-party editor labels across `crates/`, `docs/`, `README.md`, and `Cargo.toml`.
+  - Bundled verbatim `LICENSES/Apache-2.0.txt` in release packages and the WebGPU demo, and clarified clean-room vs Apache-2.0 attribution across `THIRD_PARTY.md`, both About dialogs, `CONTRIBUTING.md`, and the manual pending Phase 32 (`v0.20.3`) clean-room replacement.
+- **`v0.20.1` Follow-Up Polish & R1-R11 + Pre-Tag Hardening (`d2069f7`, `dfa7df1`)**:
+  - Implemented `U1` multiplet-label offset dragging with leader line and double-click reset, unified Undo/Redo across sketcher and 1D edits, and Stage B Whole-Mol toast `R^2`.
+  - Fixed save/load parity (`DEFAULT_MAX_SESSION_JSON_BYTES = 16 MiB`, externalized bulk trace arrays, `MAX_SESSION_LOAD_WARNINGS = 1_024`, write-side compression-ratio verification), bounded HTTP rejection drain in `mcp_bridge.rs`, 1H/13C signal-ownership guards across all 5 mutators (`fitted_signals_trace_id`, `signals_sync_stale`, monotonic `allocate_unique_user_trace_id()`, `preferred_1h_trace_idx()`), and dark-theme paper-white drawer contrast.
+  - Pre-tag R11 polish (`dfa7df1`): rejected discrete JCAMP-DX `PEAK TABLE` blocks cleanly and resampled uneven `XYPOINTS` onto a dense uniform descending grid (`>= 1024` points, `4x` oversampling), skipped companion `PEAK TABLE` / `< 2`-point blocks in multi-block pastes with status warnings, preserved Process 1D mode on project reopen (`restored_small_molecule_in_process_1d`), updated non-1H/Workbench foreign-owner banner copy, and refreshed the status bar when clicking `Go to <owner>`.
+- **Verification & Benchmark Gates (`AGENTS.md` Definition of Done)**:
+  - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p nmr-gui --target wasm32-unknown-unknown --lib -- -D warnings`, `scripts/build_web_demo.sh`, `check_docs_cli_flags.py` (`1,361` flags / `62` constants across `39` docs, `45` subcommands), `build_docs_manual.py` (`12` pages / `196` sections / `422` links), `build_interactive_tours.py --self-test` (`11/11`), and `package_release.py --self-test` (`8/8`, `FERRIC v0.20.2`) all exit `0`, with `0`-byte diff on `docs/specs/03-assignment.md`.
+  - Release test suite (`cargo test --release --workspace --no-fail-fast`): `144` suites, `1,533 passed, 0 failed, 8 ignored`.
+  - Ubiquitin 5-seed `--realistic`: `WebGPU (Apple M5 Pro, Metal)` `acc=88.4%`, `rec=70.2%`, `HC_prec=95.8% (181/189)`, `hc_rec=52.3%`, `8.331 s`; `CPU (f64, evo-graph)` `acc=98.4%`, `rec=90.8%`, `HC_prec=98.4% (310/315)`, `hc_rec=89.6%`, `0.943 s`.
+  - `CISD3` (`BMRB 51439`) 5-seed evaluation: `standard` CPU mean `acc=53.33%` (`[66.67, 52.78, 50.00, 44.44, 52.78]`); `evo-graph` mean `acc=55.43%`, `rec=38.04%`, `HC_prec=100.00%`.
+
+---
+
 ## [0.20.1]: 2026-12-20
 
 ### Wave 1: Whole-Molecule QM Multi-FWHM, Cage Topicity, Cached WebGL2 CPU Contours, Mirror-Layout Hit-Testing & Sharded CI

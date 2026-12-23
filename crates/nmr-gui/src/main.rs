@@ -9179,7 +9179,8 @@ impl NmrWorkbenchApp {
             || lower_label.ends_with(".jcamp")
             || trimmed.starts_with("##TITLE=")
         {
-            match nmr_core::nmr1d::load_jcamp_spectra_1d_with_warnings(trimmed, source_label, None) {
+            match nmr_core::nmr1d::load_jcamp_spectra_1d_with_warnings(trimmed, source_label, None)
+            {
                 Ok((raw_spectra, warnings)) if !raw_spectra.is_empty() => {
                     let mut spectra = Vec::with_capacity(raw_spectra.len());
                     for spec in raw_spectra {
@@ -11900,7 +11901,11 @@ impl NmrWorkbenchApp {
         let prev_trace_idx = self.stack1d_panel.ref_trace_idx;
         render_stack1d_panel(ui, &mut self.stack1d_panel);
         if self.stack1d_panel.ref_trace_idx != prev_trace_idx {
-            if let Some(tr) = self.stack1d_panel.traces.get(self.stack1d_panel.ref_trace_idx) {
+            if let Some(tr) = self
+                .stack1d_panel
+                .traces
+                .get(self.stack1d_panel.ref_trace_idx)
+            {
                 self.status_msg = format!("Viewing {}", tr.label);
             }
         }
@@ -23689,7 +23694,11 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
             let prev_trace_idx = self.stack1d_panel.ref_trace_idx;
             render_small_molecule_3zone_workbench(ui, &mut self.stack1d_panel, &mut self.octet_app);
             if self.stack1d_panel.ref_trace_idx != prev_trace_idx {
-                if let Some(tr) = self.stack1d_panel.traces.get(self.stack1d_panel.ref_trace_idx) {
+                if let Some(tr) = self
+                    .stack1d_panel
+                    .traces
+                    .get(self.stack1d_panel.ref_trace_idx)
+                {
                     self.status_msg = format!("Viewing {}", tr.label);
                 }
             }
