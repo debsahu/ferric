@@ -29,6 +29,7 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 | **Phase 26** | `T26.1`–`T26.3` | `v0.20.0` leakage-free 3D conformer teacher, gated 3D-to-2D student distillation & optional pure-Rust 3D mode -> single-shot Holdout B `[ ]` | `nmr-core`, `nmr-cli`, `scripts/`, `docs/` | Gated on `T26.1` `>= 0.025 ppm` `1H C-H` CV gain & runtime/energy-cost gate (`<= 50 ms/mol`) before Holdout B scoring |
 | **Phase 32** | `T32.1`–`T32.5` | `v0.20.3` full clean-room replacement of adapted 2D structure editor, cheminformatics & vector renderer (open specs only; full detachment from Octet-Draw) `[ ]` | `nmr-core`, `nmr-gui`, `docs/` | Zero remaining adapted code or `Octet-Draw` entry in `THIRD_PARTY.md`; `0` regressions on GNN/HOSE/QM/dossier/project suites; `wasm32` green |
 | **Phase 33** | `T33.1`–`T33.6` | `v0.20.4` reaction monitoring, automatic cross-acquisition reacting-mixture drift detector, `MCR-ALS`/`VTNA` kinetics, multi-modality evidence slots & GUI studio `[ ]` | `nmr-core`, `nmr-gui`, `nmr-cli`, `docs/` | `< 1%` rate-constant bias on synthetic 5-component reacting mixture; `0` false-positive drift flags on stationary controls; `100%` intermediate detection; `wasm32` green |
+| **Phase 34** | `T34.1`–`T34.6` | `v0.21.0` trained `LEGOLAS` ANI-AEV protein CS neural ensemble, `POTENCI`-grade coil baseline, WebGPU `BME`/MaxEnt IDP ensemble reweighting & unknown-protein Day-1 `.ferric` starting-point planner `[ ]` | `nmr-core`, `nmr-gpu`, `nmr-gui`, `nmr-cli`, `docs/` | Single-shot cold holdout beats `struct_shifts` across all 6 backbone nuclei + methyls with calibrated `+/- sigma`; `< 1e-4 ppm` CPU/WebGPU parity; `BME` improves held-out restraint CV; `wasm32` green |
 
 ---
 
@@ -746,5 +747,51 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 - **Clean-Room Literature Citations**: All peer-reviewed citations from `T33.1`-`T33.5`; open-license BMRB/public reaction-monitoring spectra with recorded data terms where used.
 - **User/CLI/GUI Contract**: Author clean-room Spec 27 covering time-series ingest, drift detection, `MCR-ALS` / `VTNA` / ODE kinetics, GUI studio, multi-modality `EvidenceGraph` slots, CLI/MCP contracts, and numerical tolerances; build a reproducible synthetic 5-component reacting-mixture benchmark (including overlapped peaks and a transient intermediate) plus stationary controls; add a user-facing manual chapter explaining setup, drift alerts, fitting, and dossier export.
 - **Quantitative Done Gate**: Synthetic 5-component reacting-mixture benchmark passes `< 1%` rate-constant bias, `0` stationary false positives, and `100%` intermediate detection; `build_docs_manual.py --check`, `check_docs_cli_flags.py --check`, native + `wasm32` `clippy`, and workspace test suites pass with `0`-byte diff on `docs/specs/03-assignment.md`. `[ ]`
+
+---
+
+## Phase 34: Protein Neural Chemical-Shift Prediction, IDP Ensemble Reweighting & Assignment Starting-Point Planner (`v0.21.0`, `specs/28`)
+
+### T34.1: Public BMRB+wwPDB Curated Training Corpus, `HomologFirewall` Splits & Preregistered Cold Holdout (`v0.21.0`) `[ ]`
+- **Task ID**: `T34.1`
+- **Owned Files/Modules**: `scripts/`, `data/legolas/`
+- **Clean-Room Literature Citations**: Darrows et al. (*J. Chem. Theory Comput.* 2025, 21(8), 4266–4275, `LEGOLAS`); BMRB (`Public Domain`, free access, citation requested) & wwPDB (`CC0 1.0`) open archival standards.
+- **User/CLI/GUI Contract**: Reproducibly assemble paired folded and IDP protein structures and chemical shifts (with explicit pH, temperature, referencing-offset, and outlier curation), cluster by `<= 25%` sequence identity / `TM < 0.50` using `HomologFirewall`, and freeze a SHA-256-verified preregistered cold holdout manifest before training.
+- **Quantitative Done Gate**: Manifest reproduces deterministically with `0` homolog leakage across train/val/cold-holdout splits and documented provenance for every included entry. `[ ]`
+
+### T34.2: Trained `LEGOLAS` ANI-AEV Backbone + Sidechain Methyl Ensemble Weights & Calibrated Uncertainty (`v0.21.0`, depends on `T34.1`) `[ ]`
+- **Task ID**: `T34.2`
+- **Owned Files/Modules**: `crates/nmr-core/src/legolas_shifts.rs`, `crates/nmr-gpu/`, `crates/nmr-core/tests/`
+- **Clean-Room Literature Citations**: Darrows et al. (*J. Chem. Theory Comput.* 2025, `LEGOLAS` MIT architecture); Smith, Isayev & Roitberg (*Chem. Sci.* 2017, ANI-1 AEVs); Behler & Parrinello (*Phys. Rev. Lett.* 2007).
+- **User/CLI/GUI Contract**: Train and bundle compact SHA-256-verified `LEGOLAS-V1` (int8/fp32) ensemble weights covering backbone (`H^N`, `15N`, `13CA`, `13CB`, `13C'`, `1HA`) and `ILVMAT` methyl shifts with calibrated epistemic `+/- sigma` uncertainty and fast CPU/WebGPU batch inference, removing the default `untrained-architecture-no-bundled-weights` fail-closed error once verified.
+- **Quantitative Done Gate**: Single-shot cold holdout beats `struct_shifts` RMSE across all 6 backbone nuclei with calibrated 95% coverage, `< 1e-4 ppm` CPU/WebGPU parity, and documented bundle size/latency limits. `[ ]`
+
+### T34.3: `POTENCI`-Grade Coil Baseline, `pLDDT`-Blended Hybrid Predictor & Opt-In BMRB Homology Shift Transfer (`v0.21.0`, depends on `T34.2`) `[ ]`
+- **Task ID**: `T34.3`
+- **Owned Files/Modules**: `crates/nmr-core/src/struct_shifts.rs`, `crates/nmr-core/src/idp_propensity.rs`, `crates/nmr-core/tests/`
+- **Clean-Room Literature Citations**: Nielsen & Mulder (*J. Biomol. NMR* 2018, `POTENCI` neighbor/pH/T/ionic-strength coil shifts); Tamiola, Acar & Mulder (*JACS* 2010, `ncIDP`); Platzer et al. (*J. Biomol. NMR* 2014); Kjaergaard et al. (*J. Biomol. NMR* 2011).
+- **User/CLI/GUI Contract**: Extend the disordered random-coil baseline with `i +/- 2` neighbor and ionic-strength terms, smoothly blend 3D `LEGOLAS` predictions with the coil baseline using local `pLDDT` (high `pLDDT` -> 3D, disordered / missing structure -> coil + `SSP`), and expose a strictly opt-in, provenance-tagged BMRB sequence-homology shift-transfer mode reporting percent identity and widened `sigma` at mutations/indels.
+- **Quantitative Done Gate**: IDP cold benchmark reduces systematic coil bias vs baseline `ncIDP`, hybrid blending improves mixed folded/IDR proteins, and opt-in homology transfer stays strictly separated from ab initio benchmarks. `[ ]`
+
+### T34.4: WebGPU Multi-Conformer Forward Engine & Maximum-Entropy / Bayesian IDP Ensemble Reweighting (`v0.21.0`, depends on `T34.2` & `T34.3`) `[ ]`
+- **Task ID**: `T34.4`
+- **Owned Files/Modules**: `crates/nmr-core/src/ensemble_bme.rs`, `crates/nmr-gpu/`, `crates/nmr-gui/`, `crates/nmr-core/tests/`
+- **Clean-Room Literature Citations**: Hummer & Köfinger (*J. Chem. Phys.* 2015, Bayesian ensemble refinement); Bottaro, Bengtsen & Lindorff-Larsen (*Methods Mol. Biol.* 2020, `BME` MaxEnt reweighting); Marsh & Forman-Kay (*J. Mol. Biol.* 2009) & Krzeminski et al. (*Bioinformatics* 2013, multi-restraint IDP ensemble modeling).
+- **User/CLI/GUI Contract**: Ingest multi-model `.pdb` / trajectory ensembles, evaluate per-conformer `<CS>`, `<PRE>`, `<RDC>`, `<3J>`, and `<Rh>` on WebGPU, solve `min_w KL(w || w0) + (1 / 2 theta) chi^2(w)` with automated `theta` L-curve diagnostics, Kish effective sample size (`phi_eff`), held-out restraint cross-validation, and interactive GUI visualization (reweighted `SSP`, contact maps, `R_g` distributions, and linked 3D ensemble viewer).
+- **Quantitative Done Gate**: Synthetic planted-subpopulation IDP ensemble tests recover held-out restraints without overfitting (`phi_eff` reported accurately), and WebGPU batch evaluation scores multi-thousand-conformer pools within documented latency targets. `[ ]`
+
+### T34.5: Unknown-Protein Assignment Starting-Point Predictor & Day-1 Planner (`v0.21.0`, depends on `T34.3`) `[ ]`
+- **Task ID**: `T34.5`
+- **Owned Files/Modules**: `crates/nmr-core/src/starting_point_planner.rs`, `crates/nmr-cli/`, `crates/nmr-gui/`, `crates/nmr-core/src/mcp.rs`, `crates/nmr-core/tests/`
+- **Clean-Room Literature Citations**: Clean-room synthesis of `T34.2`/`T34.3` shift predictions, `nmr-core` experiment sensitivity models, and `.ferric` starting-point container specification (`docs/specs/25-projects-and-sharing.md`).
+- **User/CLI/GUI Contract**: From FASTA (+ optional AF2/AF3/Boltz `.cif`/`.pdb`, pH, temperature, ionic strength, field MHz, and isotope labeling), generate virtual reference spectra (`15N-HSQC`, `13C-CON`, `13C-Methyl HMQC`) with `+/- 1 sigma` uncertainty ellipses, crowding/Proline-break/low-complexity/metal-motif diagnostics, recommended experiment suites (`standard`, `13C`-detected `idp-joint`, `TROSY`/`ILVMAT` methyl), top 5–15 high-uniqueness anchor-seed residues, and 1-click `.ferric` starting-point export across GUI, CLI, and MCP.
+- **Quantitative Done Gate**: End-to-end planner tests cover globular, IDP/Pro-rich, and large (`> 35 kDa`) test cases, round-tripping exported `.ferric` starting points cleanly into the workbench and verifying `check_docs_cli_flags.py --check`. `[ ]`
+
+### T34.6: Spec 28, Cold Empirical Validation Report & Manual Docs (`v0.21.0`, depends on `T34.1`-`T34.5`) `[ ]`
+- **Task ID**: `T34.6`
+- **Owned Files/Modules**: `docs/specs/28-protein-cs-ensemble-and-planner.md`, `crates/nmr-core/tests/`, `docs/manual/`
+- **Clean-Room Literature Citations**: All peer-reviewed citations from `T34.1`–`T34.5`.
+- **User/CLI/GUI Contract**: Author clean-room Spec 28 covering corpus curation, homolog-firewall splits, `LEGOLAS-V1` training/quantization/calibration, `POTENCI`-grade hybrid blending, opt-in homology transfer, `BME` reweighting, and Day-1 starting-point planning; publish cold validation results with 95% CIs and add a user manual chapter.
+- **Quantitative Done Gate**: Spec 28, cold validation report, `build_docs_manual.py --check`, `check_docs_cli_flags.py --check`, native + `wasm32` `clippy`, and workspace test suites pass with `0`-byte diff on `docs/specs/03-assignment.md`. `[ ]`
 
 
