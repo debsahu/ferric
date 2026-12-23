@@ -81,7 +81,11 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
             let ring = &sssr[seed_ri];
             let k = ring.len();
             let r = bl / (2.0 * (PI / k as f64).sin());
-            let phase = if k % 2 == 0 { PI / 2.0 + PI / k as f64 } else { PI / 2.0 };
+            let phase = if k.is_multiple_of(2) {
+                PI / 2.0 + PI / k as f64
+            } else {
+                PI / 2.0
+            };
             for (i, &a) in ring.iter().enumerate() {
                 let ang = phase + 2.0 * PI * (i as f64) / (k as f64);
                 pos[a] = (r * ang.cos(), r * ang.sin());
@@ -99,9 +103,8 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
                         continue;
                     }
                     let ring = &sssr[ri];
-                    let placed_idx: Vec<usize> = (0..ring.len())
-                        .filter(|&i| placed[ring[i]])
-                        .collect();
+                    let placed_idx: Vec<usize> =
+                        (0..ring.len()).filter(|&i| placed[ring[i]]).collect();
                     if placed_idx.is_empty() {
                         continue;
                     }
@@ -185,9 +188,8 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
                 for &ri in &atom_rings[v] {
                     if !placed_rings[ri] && comp_rings.contains(&ri) {
                         let ring = &sssr[ri];
-                        let placed_idx: Vec<usize> = (0..ring.len())
-                            .filter(|&i| placed[ring[i]])
-                            .collect();
+                        let placed_idx: Vec<usize> =
+                            (0..ring.len()).filter(|&i| placed[ring[i]]).collect();
                         place_attached_ring(ring, &placed_idx, bl, &mut pos, &mut placed);
                         placed_rings[ri] = true;
                         for &ra in ring {
@@ -491,8 +493,7 @@ fn relax_component_2d(
         forces.clear();
         for i in 0..comp.len() {
             let u = comp[i];
-            for j in (i + 1)..comp.len() {
-                let v = comp[j];
+            for &v in &comp[(i + 1)..] {
                 if bonded.contains(&(u.min(v), u.max(v))) {
                     continue;
                 }
@@ -504,7 +505,7 @@ fn relax_component_2d(
                     let (nx, ny) = if d > 1e-6 {
                         (dx / d, dy / d)
                     } else {
-                        ((i as f64 + 1.0).cos(), (j as f64 + 1.0).sin())
+                        ((i as f64 + 1.0).cos(), (v as f64 + 1.0).sin())
                     };
                     let mag = (min_sep - d) * 0.12;
                     let fu = forces.entry(u).or_insert((0.0, 0.0));
@@ -521,7 +522,10 @@ fn relax_component_2d(
         }
         // Weakly restore bonded edge lengths toward `bl`.
         for b in &mol.bonds {
-            if let (Some(fu), Some(fv)) = (forces.contains_key(&b.a).then_some(0), forces.contains_key(&b.b).then_some(0)) {
+            if let (Some(fu), Some(fv)) = (
+                forces.contains_key(&b.a).then_some(0),
+                forces.contains_key(&b.b).then_some(0),
+            ) {
                 let _ = (fu, fv);
             }
             if !comp.contains(&b.a) || !comp.contains(&b.b) {
@@ -567,7 +571,10 @@ pub fn assign_wedges_from_parity(mol: &mut Molecule) {
         };
         // Skip if center already has a stereo display bond.
         let nbs = mol.covalent_neighbors(center);
-        if nbs.iter().any(|&(bi, _)| mol.bonds[bi].kind.is_stereo_display()) {
+        if nbs
+            .iter()
+            .any(|&(bi, _)| mol.bonds[bi].kind.is_stereo_display())
+        {
             continue;
         }
         // Choose best candidate single bond to wedge/hash: prefer acyclic, non-ring, low-degree atom.
@@ -578,12 +585,7 @@ pub fn assign_wedges_from_parity(mol: &mut Molecule) {
             .min_by_key(|&(_, nb)| {
                 let is_h = mol.atoms[nb].z == 1;
                 let deg = mol.covalent_neighbors(nb).len();
-                (
-                    !is_h,
-                    in_ring[nb],
-                    deg,
-                    nb,
-                )
+                (!is_h, in_ring[nb], deg, nb)
             });
         let Some((cand_bi, cand_nb)) = candidate else {
             continue;
@@ -663,13 +665,9 @@ pub fn clean_3d(mol: &mut Molecule) {
     let mut coords: Vec<[f64; 3]> = Vec::with_capacity(n);
     for (i, a) in mol.atoms.iter().enumerate() {
         // Seed deterministic z perturbation from stereo bonds and index parity.
-        let mut z = a.z_coord.unwrap_or_else(|| {
-            if i % 2 == 0 {
-                0.28
-            } else {
-                -0.28
-            }
-        });
+        let mut z = a
+            .z_coord
+            .unwrap_or_else(|| if i % 2 == 0 { 0.28 } else { -0.28 });
         for (bi, _) in mol.covalent_neighbors(i) {
             match mol.bonds[bi].kind {
                 BondKind::WedgeUp | BondKind::Bold | BondKind::HollowWedge => {
@@ -677,10 +675,8 @@ pub fn clean_3d(mol: &mut Molecule) {
                         z += 0.6;
                     }
                 }
-                BondKind::HashDown | BondKind::Dashed => {
-                    if mol.bonds[bi].b == i {
-                        z -= 0.6;
-                    }
+                BondKind::HashDown | BondKind::Dashed if mol.bonds[bi].b == i => {
+                    z -= 0.6;
                 }
                 _ => {}
             }
@@ -708,9 +704,7 @@ pub fn clean_3d(mol: &mut Molecule) {
 
     let mut forces = vec![[0.0f64; 3]; n];
     for _ in 0..80 {
-        for f in &mut forces {
-            *f = [0.0; 3];
-        }
+        forces.fill([0.0; 3]);
         // Bond stretching springs.
         for (bi, b) in mol.bonds.iter().enumerate() {
             if b.a >= n || b.b >= n || b.a == b.b {

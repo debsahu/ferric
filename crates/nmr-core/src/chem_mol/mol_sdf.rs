@@ -33,7 +33,9 @@ impl SdfRecord {
 pub fn read_mol(mol_text: &str) -> Result<Molecule, ChemError> {
     let lines: Vec<&str> = mol_text.lines().collect();
     if lines.len() < 4 {
-        return Err(ChemError::new("MOL block has fewer than 4 header/counts lines"));
+        return Err(ChemError::new(
+            "MOL block has fewer than 4 header/counts lines",
+        ));
     }
     let name = lines[0].trim().to_string();
     let comment = lines[2].trim().to_string();
@@ -144,8 +146,14 @@ fn read_mol_v2000(
                 .parse::<f64>()
                 .map_err(|_| ChemError::new("Invalid V2000 atom z coordinate"))?;
             let sym = parts[3].to_string();
-            let md = parts.get(4).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-            let cc = parts.get(5).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let md = parts
+                .get(4)
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            let cc = parts
+                .get(5)
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
             (x, y, z, sym, md, cc)
         };
 
@@ -187,7 +195,10 @@ fn read_mol_v2000(
                 .parse::<usize>()
                 .map_err(|_| ChemError::new("Invalid V2000 bond second atom"))?;
             let t = parts[2].parse::<i32>().unwrap_or(1);
-            let st = parts.get(3).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let st = parts
+                .get(3)
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
             (a, b, t, st)
         };
         if a1 == 0 || b1 == 0 || a1 > mol.atoms.len() || b1 > mol.atoms.len() {

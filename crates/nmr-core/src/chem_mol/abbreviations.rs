@@ -107,9 +107,7 @@ pub fn lookup_abbreviation_smiles(label: &str) -> Option<&'static str> {
         }
     }
     for &(canon, aliases, smi) in SUPERATOM_TEMPLATES {
-        if canon.eq_ignore_ascii_case(t)
-            || aliases.iter().any(|a| a.eq_ignore_ascii_case(t))
-        {
+        if canon.eq_ignore_ascii_case(t) || aliases.iter().any(|a| a.eq_ignore_ascii_case(t)) {
             return Some(smi);
         }
     }
@@ -125,9 +123,7 @@ pub fn canonical_abbreviation_name(label: &str) -> Option<&'static str> {
         }
     }
     for &(canon, aliases, _) in SUPERATOM_TEMPLATES {
-        if canon.eq_ignore_ascii_case(t)
-            || aliases.iter().any(|a| a.eq_ignore_ascii_case(t))
-        {
+        if canon.eq_ignore_ascii_case(t) || aliases.iter().any(|a| a.eq_ignore_ascii_case(t)) {
             return Some(canon);
         }
     }
@@ -144,17 +140,13 @@ pub fn supported_abbreviations() -> Vec<&'static str> {
 /// Returns the number of superatoms expanded.
 pub fn expand_abbreviations(mol: &mut Molecule) -> Result<usize, ChemError> {
     let mut expanded = 0usize;
-    loop {
-        let Some(sa_idx) = mol.atoms.iter().position(|a| {
-            a.inner_fragment.is_some()
-                || a.superatom_label
-                    .as_deref()
-                    .and_then(lookup_abbreviation_smiles)
-                    .is_some()
-        }) else {
-            break;
-        };
-
+    while let Some(sa_idx) = mol.atoms.iter().position(|a| {
+        a.inner_fragment.is_some()
+            || a.superatom_label
+                .as_deref()
+                .and_then(lookup_abbreviation_smiles)
+                .is_some()
+    }) {
         let frag = if let Some(inner) = mol.atoms[sa_idx].inner_fragment.take() {
             *inner
         } else {
@@ -162,9 +154,8 @@ pub fn expand_abbreviations(mol: &mut Molecule) -> Result<usize, ChemError> {
                 .superatom_label
                 .as_deref()
                 .unwrap_or_default();
-            let smi = lookup_abbreviation_smiles(lbl).ok_or_else(|| {
-                ChemError::new(format!("Unknown superatom abbreviation '{lbl}'"))
-            })?;
+            let smi = lookup_abbreviation_smiles(lbl)
+                .ok_or_else(|| ChemError::new(format!("Unknown superatom abbreviation '{lbl}'")))?;
             parse_smiles(smi)?
         };
 
@@ -175,7 +166,10 @@ pub fn expand_abbreviations(mol: &mut Molecule) -> Result<usize, ChemError> {
             .collect();
 
         // Find attachment atom inside `frag` (neighbor of `*` dummy atom if present, else atom 0).
-        let dummy_idx = frag.atoms.iter().position(|a| a.z == 0 && a.superatom_label.is_none());
+        let dummy_idx = frag
+            .atoms
+            .iter()
+            .position(|a| a.z == 0 && a.superatom_label.is_none());
         let (clean_frag, attach_idx) = if let Some(di) = dummy_idx {
             let attach_old = frag
                 .covalent_neighbors(di)
@@ -313,7 +307,11 @@ pub fn collapse_abbreviation(
 
 /// Token in a linear organic condensed formula.
 enum FormulaPiece {
-    Group { mol: Molecule, attach: usize, count: usize },
+    Group {
+        mol: Molecule,
+        attach: usize,
+        count: usize,
+    },
     Bond(BondKind),
 }
 
@@ -445,8 +443,11 @@ pub fn parse_condensed_formula(formula: &str) -> Result<Molecule, ChemError> {
                     if let FormulaPiece::Group { mol, attach, .. } = p {
                         let target = *attach;
                         if let Some(a) = mol.atoms.get_mut(target) {
-                            a.explicit_hydrogens =
-                                Some(a.explicit_hydrogens.unwrap_or(0).saturating_add(count as u8));
+                            a.explicit_hydrogens = Some(
+                                a.explicit_hydrogens
+                                    .unwrap_or(0)
+                                    .saturating_add(count as u8),
+                            );
                         }
                         handled = true;
                         break;
@@ -557,10 +558,9 @@ pub fn parse_condensed_formula(formula: &str) -> Result<Molecule, ChemError> {
 
     // Clear explicit_hydrogens where needed so valences compute cleanly on double/triple bonds.
     for i in 0..out.atoms.len() {
-        let has_multi = out
-            .covalent_neighbors(i)
-            .iter()
-            .any(|&(bi, _)| out.bonds[bi].kind == BondKind::Double || out.bonds[bi].kind == BondKind::Triple);
+        let has_multi = out.covalent_neighbors(i).iter().any(|&(bi, _)| {
+            out.bonds[bi].kind == BondKind::Double || out.bonds[bi].kind == BondKind::Triple
+        });
         if has_multi && out.atoms[i].explicit_hydrogens == Some(0) {
             out.atoms[i].explicit_hydrogens = None;
         }

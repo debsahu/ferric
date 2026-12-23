@@ -238,10 +238,8 @@ pub fn read_cdxml_xml(xml: &str) -> Result<Molecule, ChemError> {
                     kind = BondKind::Bold;
                 }
             }
-            "Dash" => {
-                if kind == BondKind::Single {
-                    kind = BondKind::Dashed;
-                }
+            "Dash" if kind == BondKind::Single => {
+                kind = BondKind::Dashed;
             }
             _ => {}
         }
@@ -272,10 +270,7 @@ fn local_name(name: &str) -> &str {
 }
 
 fn attr_value(attrs: &[(String, String)], key: &str) -> Option<String> {
-    attrs
-        .iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.clone())
+    attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
 }
 
 enum XmlEvent {

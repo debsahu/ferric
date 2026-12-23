@@ -227,7 +227,9 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
             }
             b'0'..=b'9' | b'%' => {
                 let Some(a) = cur_atom else {
-                    return Err(ChemError::new("Ring closure without preceding atom in SMILES"));
+                    return Err(ChemError::new(
+                        "Ring closure without preceding atom in SMILES",
+                    ));
                 };
                 let digit = if bytes[pos] == b'%' {
                     if pos + 2 >= bytes.len()
@@ -236,7 +238,8 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
                     {
                         return Err(ChemError::new("Invalid '%nn' ring closure in SMILES"));
                     }
-                    let d = ((bytes[pos + 1] - b'0') as u16) * 10 + ((bytes[pos + 2] - b'0') as u16);
+                    let d =
+                        ((bytes[pos + 1] - b'0') as u16) * 10 + ((bytes[pos + 2] - b'0') as u16);
                     pos += 3;
                     d
                 } else {
@@ -477,7 +480,9 @@ fn parse_bracket_atom(
         }
         (sym, is_arom)
     } else {
-        return Err(ChemError::new("Missing element symbol in SMILES bracket atom"));
+        return Err(ChemError::new(
+            "Missing element symbol in SMILES bracket atom",
+        ));
     };
 
     let mut atom = Atom::new(&sym);
@@ -560,7 +565,9 @@ fn parse_bracket_atom(
     }
 
     if pos >= bytes.len() || bytes[pos] != b']' {
-        return Err(ChemError::new("Expected closing ']' in SMILES bracket atom"));
+        return Err(ChemError::new(
+            "Expected closing ']' in SMILES bracket atom",
+        ));
     }
     pos += 1;
     let has_impl_h = h_count == 1;
@@ -581,30 +588,31 @@ pub fn parse_reaction_smiles(rxn_smiles: &str) -> Result<ChemDocument, ChemError
     let mut x_cursor = 0.0;
     let pad = 3.0;
 
-    let add_part = |doc: &mut ChemDocument, part: &str, x_cursor: &mut f64| -> Result<(), ChemError> {
-        let p = part.trim();
-        if p.is_empty() {
-            return Ok(());
-        }
-        for frag_s in p.split('.') {
-            let f = frag_s.trim();
-            if f.is_empty() {
-                continue;
+    let add_part =
+        |doc: &mut ChemDocument, part: &str, x_cursor: &mut f64| -> Result<(), ChemError> {
+            let p = part.trim();
+            if p.is_empty() {
+                return Ok(());
             }
-            let mut m = parse_smiles(f)?;
-            if let Some((min_x, min_y, max_x, max_y)) = m.bounds_2d() {
-                let cy = 0.5 * (min_y + max_y);
-                let dx = *x_cursor - min_x;
-                for a in &mut m.atoms {
-                    a.x += dx;
-                    a.y -= cy;
+            for frag_s in p.split('.') {
+                let f = frag_s.trim();
+                if f.is_empty() {
+                    continue;
                 }
-                *x_cursor += (max_x - min_x).max(1.5) + pad;
+                let mut m = parse_smiles(f)?;
+                if let Some((min_x, min_y, max_x, max_y)) = m.bounds_2d() {
+                    let cy = 0.5 * (min_y + max_y);
+                    let dx = *x_cursor - min_x;
+                    for a in &mut m.atoms {
+                        a.x += dx;
+                        a.y -= cy;
+                    }
+                    *x_cursor += (max_x - min_x).max(1.5) + pad;
+                }
+                doc.molecules.push(m);
             }
-            doc.molecules.push(m);
-        }
-        Ok(())
-    };
+            Ok(())
+        };
 
     add_part(&mut doc, parts[0], &mut x_cursor)?;
     let arrow_start = x_cursor + 0.5;
@@ -676,7 +684,8 @@ pub fn canonical_atom_ranks(mol: &Molecule, include_isotopes_and_charges: bool) 
         }
     }
 
-    let mut inv: Vec<(u8, usize, u8, bool, usize, u32, i8, u16, u8)> = Vec::with_capacity(n);
+    type AtomInv = (u8, usize, u8, bool, usize, u32, i8, u16, u8);
+    let mut inv: Vec<AtomInv> = Vec::with_capacity(n);
     for (i, a) in mol.atoms.iter().enumerate() {
         let nbs = mol.covalent_neighbors(i);
         let deg = nbs.len();
@@ -846,6 +855,7 @@ fn serialize_from_ranks(
     let mut dfs_depth = vec![0usize; n];
     let mut on_stack = vec![false; n];
 
+    #[allow(clippy::too_many_arguments)]
     fn plan_dfs(
         u: usize,
         mol: &Molecule,
@@ -913,12 +923,8 @@ fn serialize_from_ranks(
         };
         // Determine whether (ra, rc) are on the same side as the CIP-assigned highest pair.
         let is_same_side_as_target = match b.double_geometry {
-            DoubleBondGeometry::Cis { ref_a, ref_b } => {
-                (ref_a == ra) == (ref_b == rc)
-            }
-            DoubleBondGeometry::Trans { ref_a, ref_b } => {
-                (ref_a == ra) != (ref_b == rc)
-            }
+            DoubleBondGeometry::Cis { ref_a, ref_b } => (ref_a == ra) == (ref_b == rc),
+            DoubleBondGeometry::Trans { ref_a, ref_b } => (ref_a == ra) != (ref_b == rc),
             _ => match ez {
                 CipBondDescriptor::Z => true,
                 CipBondDescriptor::E => false,
@@ -1010,7 +1016,8 @@ fn serialize_from_ranks(
         } else {
             symbol_from_atomic_number(atom.z)
         };
-        let is_organic = matches!(atom.z, 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 35 | 53) || atom.z == 0;
+        let is_organic =
+            matches!(atom.z, 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 35 | 53) || atom.z == 0;
         let impl_h = mol.implicit_hydrogens(u);
         let has_chiral = atom.parity.is_some() && cip.atoms.contains_key(&u);
         let needs_arom_h = is_arom && matches!(atom.z, 7 | 15) && impl_h > 0;
@@ -1052,7 +1059,11 @@ fn serialize_from_ranks(
                     } else {
                         parity.clockwise
                     };
-                    if cw { "@@" } else { "@" }
+                    if cw {
+                        "@@"
+                    } else {
+                        "@"
+                    }
                 } else {
                     ""
                 }
@@ -1150,7 +1161,7 @@ fn serialize_from_ranks(
         &parent,
         &children,
         &back_edges,
-        &cip,
+        cip,
         arom_atoms,
         &mut ring_digits_by_bond,
         &mut used_digits,

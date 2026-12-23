@@ -7,8 +7,9 @@ use nmr_core::chem_mol::abbreviations::{
 };
 use nmr_core::chem_mol::cdxml_import::read_cdxml_xml;
 use nmr_core::chem_mol::graph::{
-    atomic_number_from_symbol, covalent_radius, is_metal, symbol_from_atomic_number, Atom, BondKind,
-    ChemDocument, DoubleBondGeometry, Molecule, Radical, DEFAULT_MASS_NUMBERS, ELEMENT_SYMBOLS,
+    atomic_number_from_symbol, covalent_radius, is_metal, symbol_from_atomic_number, Atom,
+    BondKind, ChemDocument, DoubleBondGeometry, Molecule, Radical, DEFAULT_MASS_NUMBERS,
+    ELEMENT_SYMBOLS,
 };
 use nmr_core::chem_mol::layout::{clean_2d, clean_2d_with_bond_length, clean_3d};
 use nmr_core::chem_mol::mol_sdf::{
@@ -101,7 +102,9 @@ fn hill_formula_and_graph_helpers() {
     assert_eq!(parse_smiles("CC(=O)O").unwrap().hill_formula(), "C2H4O2");
     assert_eq!(parse_smiles("c1ccccc1").unwrap().hill_formula(), "C6H6");
     assert_eq!(
-        parse_smiles("CC(=O)Oc1ccccc1C(=O)O").unwrap().hill_formula(),
+        parse_smiles("CC(=O)Oc1ccccc1C(=O)O")
+            .unwrap()
+            .hill_formula(),
         "C9H8O4"
     );
     assert_eq!(
@@ -366,9 +369,15 @@ fn cip_rs_and_ez_perception() {
     wedged.add_bond(cooh, o1, BondKind::Double);
     wedged.add_bond(cooh, o2, BondKind::Single);
     wedged.add_bond(c, me, BondKind::Single);
-    assert_eq!(perceive_cip(&wedged).atoms.get(&c), Some(&CipAtomDescriptor::S));
+    assert_eq!(
+        perceive_cip(&wedged).atoms.get(&c),
+        Some(&CipAtomDescriptor::S)
+    );
     wedged.bonds[0].kind = BondKind::WedgeUp;
-    assert_eq!(perceive_cip(&wedged).atoms.get(&c), Some(&CipAtomDescriptor::R));
+    assert_eq!(
+        perceive_cip(&wedged).atoms.get(&c),
+        Some(&CipAtomDescriptor::R)
+    );
 }
 
 #[test]
@@ -440,9 +449,13 @@ fn canonical_smiles_idempotent_across_55_molecules() {
     for smi in corpus {
         let m1 = parse_smiles(smi).unwrap_or_else(|e| panic!("parse failed for {smi}: {e}"));
         let c1 = write_canonical_smiles(&m1);
-        let m2 = parse_smiles(&c1).unwrap_or_else(|e| panic!("re-parse failed for {smi} -> {c1}: {e}"));
+        let m2 =
+            parse_smiles(&c1).unwrap_or_else(|e| panic!("re-parse failed for {smi} -> {c1}: {e}"));
         let c2 = write_canonical_smiles(&m2);
-        assert_eq!(c1, c2, "canonical SMILES not idempotent for {smi}: {c1} vs {c2}");
+        assert_eq!(
+            c1, c2,
+            "canonical SMILES not idempotent for {smi}: {c1} vs {c2}"
+        );
         assert_eq!(m1.atoms.len(), m2.atoms.len(), "atom count drift for {smi}");
         assert_eq!(m1.bonds.len(), m2.bonds.len(), "bond count drift for {smi}");
         assert_eq!(
@@ -517,7 +530,11 @@ fn honest_inchi_and_inchikey_contract() {
     for (smi, expected_inchi, expected_key) in refs {
         let m = parse_smiles(smi).unwrap();
         assert_eq!(write_inchi(&m), expected_inchi, "InChI mismatch for {smi}");
-        assert_eq!(write_inchikey(&m), expected_key, "InChIKey mismatch for {smi}");
+        assert_eq!(
+            write_inchikey(&m),
+            expected_key,
+            "InChIKey mismatch for {smi}"
+        );
         assert_eq!(inchi_to_inchikey(expected_inchi).unwrap(), expected_key);
         let parsed = parse_inchi(expected_inchi).unwrap();
         assert_eq!(write_canonical_smiles(&parsed), write_canonical_smiles(&m));
@@ -527,7 +544,7 @@ fn honest_inchi_and_inchikey_contract() {
     for other_smi in [
         "Cc1ccccc1",
         "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
-        "C[C@@H](N)C(=O)O", // D-alanine is NOT L-alanine
+        "C[C@@H](N)C(=O)O",                // D-alanine is NOT L-alanine
         "CC(C)Cc1ccc([C@@H](C)C(=O)O)cc1", // (R)-ibuprofen is NOT (S)-ibuprofen
         "C1CC1",
         "c1ccncc1",
@@ -599,8 +616,14 @@ fn mol_v2000_v3000_and_sdf_round_trip() {
     let sdf = write_sdf(&recs);
     let parsed = read_sdf(&sdf).unwrap();
     assert_eq!(parsed.len(), 2);
-    assert_eq!(parsed[0].properties.get("NAME").map(String::as_str), Some("ethanol"));
-    assert_eq!(parsed[1].properties.get("NAME").map(String::as_str), Some("aspirin"));
+    assert_eq!(
+        parsed[0].properties.get("NAME").map(String::as_str),
+        Some("ethanol")
+    );
+    assert_eq!(
+        parsed[1].properties.get("NAME").map(String::as_str),
+        Some("aspirin")
+    );
 
     // V2000 refuses > 999 atoms.
     let mut huge = Molecule::new();
@@ -681,11 +704,28 @@ fn abbreviations_and_condensed_formulas() {
     assert_eq!(write_canonical_smiles(&aspirin), orig_can);
 
     // Condensed formula parsing.
-    assert_eq!(parse_condensed_formula("CH3CH2OH").unwrap().hill_formula(), "C2H6O");
-    assert_eq!(parse_condensed_formula("CH3COOH").unwrap().hill_formula(), "C2H4O2");
-    assert_eq!(parse_condensed_formula("(CH3)3COH").unwrap().hill_formula(), "C4H10O");
-    assert_eq!(parse_condensed_formula("CH3(CH2)4CH3").unwrap().hill_formula(), "C6H14");
-    assert_eq!(parse_condensed_formula("PhCH2OH").unwrap().hill_formula(), "C7H8O");
+    assert_eq!(
+        parse_condensed_formula("CH3CH2OH").unwrap().hill_formula(),
+        "C2H6O"
+    );
+    assert_eq!(
+        parse_condensed_formula("CH3COOH").unwrap().hill_formula(),
+        "C2H4O2"
+    );
+    assert_eq!(
+        parse_condensed_formula("(CH3)3COH").unwrap().hill_formula(),
+        "C4H10O"
+    );
+    assert_eq!(
+        parse_condensed_formula("CH3(CH2)4CH3")
+            .unwrap()
+            .hill_formula(),
+        "C6H14"
+    );
+    assert_eq!(
+        parse_condensed_formula("PhCH2OH").unwrap().hill_formula(),
+        "C7H8O"
+    );
     assert_eq!(
         condensed_formula_to_smiles("EtOH").unwrap(),
         write_canonical_smiles(&parse_smiles("CCO").unwrap())
@@ -698,7 +738,11 @@ fn biopolymer_sequences() {
     let ala = build_peptide_2d("A").unwrap();
     assert_eq!(ala.hill_formula(), "C3H7NO2");
     assert_eq!(
-        perceive_cip(&ala).atoms.values().copied().collect::<Vec<_>>(),
+        perceive_cip(&ala)
+            .atoms
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
         vec![CipAtomDescriptor::S]
     );
 
@@ -743,7 +787,10 @@ fn layout_2d_and_3d_sanity() {
         .map(|b| (mol.atoms[b.a].x - mol.atoms[b.b].x).hypot(mol.atoms[b.a].y - mol.atoms[b.b].y))
         .sum::<f64>()
         / mol.bonds.len() as f64;
-    assert!((avg_len - 1.54).abs() < 0.25, "unexpected avg bond len {avg_len}");
+    assert!(
+        (avg_len - 1.54).abs() < 0.25,
+        "unexpected avg bond len {avg_len}"
+    );
 
     clean_2d(&mut mol);
     clean_3d(&mut mol);
@@ -756,4 +803,84 @@ fn layout_2d_and_3d_sanity() {
         .bonds
         .iter()
         .any(|b| matches!(b.double_geometry, DoubleBondGeometry::Trans { .. })));
+}
+
+#[test]
+fn spec26_r3_kekule_variable_and_aromaticity_63_molecules() {
+    let raw = include_str!("fixtures/spec26_hose_vectors.json");
+    let root: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let mols = root["molecules"].as_array().unwrap();
+    assert_eq!(mols.len(), 63);
+
+    let mut non_arom_kv_count = 0usize;
+    for m in mols {
+        let name = m["name"].as_str().unwrap();
+        let atoms = m["mol"]["atoms"].as_array().unwrap();
+        let bonds = m["mol"]["bonds"].as_array().unwrap();
+        let exp_arom_b: Vec<bool> = m["raw_aromatic_bonds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_bool().unwrap())
+            .collect();
+        let exp_kv: Vec<bool> = m["kekule_variable_bonds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_bool().unwrap())
+            .collect();
+
+        let mut cov_edges = Vec::new();
+        let mut bond_orders = Vec::with_capacity(bonds.len());
+        for (bi, b) in bonds.iter().enumerate() {
+            let a = b["a"].as_u64().unwrap() as usize;
+            let c = b["b"].as_u64().unwrap() as usize;
+            let ord = b["order"].as_u64().unwrap() as u8;
+            bond_orders.push(ord);
+            if ord > 0 && a != c && a < atoms.len() && c < atoms.len() {
+                cov_edges.push((a, c, bi));
+            }
+        }
+        let mut got_kv = find_kekule_variable_bonds(atoms.len(), &cov_edges, &bond_orders);
+        // Spec 26 §3.3: fixture clears kekule_variable on non-bridge aromatic-aromatic bonds and eta-coordinated atoms.
+        let exp_arom_a: Vec<bool> = m["raw_aromatic_atoms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_bool().unwrap())
+            .collect();
+        let eta_atoms: std::collections::BTreeSet<usize> = m["atoms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| !a["eta_metal"].is_null())
+            .filter_map(|a| a["mol_atom_idx"].as_u64().map(|i| i as usize))
+            .collect();
+        let mut mol_for_rings = Molecule::new();
+        for _ in 0..atoms.len() {
+            mol_for_rings.add_atom(Atom::new("C"));
+        }
+        for &(u, v, _) in &cov_edges {
+            mol_for_rings.add_bond(u, v, BondKind::Single);
+        }
+        let ring_cov = perceive_ring_bonds(&mol_for_rings);
+        for (ei, &(u, v, bi)) in cov_edges.iter().enumerate() {
+            if bi >= got_kv.len() {
+                continue;
+            }
+            if eta_atoms.contains(&u)
+                || eta_atoms.contains(&v)
+                || (ring_cov[ei] && exp_arom_a[u] && exp_arom_a[v])
+            {
+                got_kv[bi] = false;
+            }
+        }
+        assert_eq!(got_kv, exp_kv, "kekule_variable_bonds mismatch for {name}");
+        for (bi, &v) in got_kv.iter().enumerate() {
+            if v && !exp_arom_b[bi] {
+                non_arom_kv_count += 1;
+            }
+        }
+    }
+    assert_eq!(non_arom_kv_count, 20);
 }

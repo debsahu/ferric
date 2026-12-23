@@ -285,7 +285,10 @@ fn canonicalize_cycle(mut ring: Vec<usize>) -> Vec<usize> {
 }
 
 /// Compute Horton candidate cycles for one biconnected block and extract an SSSR via GF(2) elimination.
-fn sssr_for_block(cov_edges: &[(usize, usize, usize)], block_edge_indices: &[usize]) -> Vec<Vec<usize>> {
+fn sssr_for_block(
+    cov_edges: &[(usize, usize, usize)],
+    block_edge_indices: &[usize],
+) -> Vec<Vec<usize>> {
     let mut atom_set = BTreeSet::new();
     for &ei in block_edge_indices {
         let (u, v, _) = cov_edges[ei];
@@ -653,7 +656,7 @@ where
                 }
                 let cd = dist[cur];
                 for &(prev, ei) in &p_adj[cur] {
-                    if ei == skip_ei || dist[prev] + 1 != cd {
+                    if ei == skip_ei || dist[prev] == usize::MAX || dist[prev] + 1 != cd {
                         continue;
                     }
                     path_v.push(prev);
@@ -735,7 +738,8 @@ where
                     .collect();
                 wl = sigs.into_iter().map(|s| cmap[&s]).collect();
             }
-            let cyc_keys: Vec<(usize, usize, Vec<usize>)> = cycles
+            type CycKey = (usize, usize, Vec<usize>);
+            let cyc_keys: Vec<CycKey> = cycles
                 .iter()
                 .map(|c| {
                     let mut colors: Vec<usize> = c.vset.iter().map(|&lv| wl[lv]).collect();
@@ -746,7 +750,7 @@ where
 
             let mut directed: Vec<Vec<usize>> = vec![Vec::new(); nc];
             for (i, map) in shared_maps.iter().enumerate() {
-                let mut nbs: Vec<(usize, &(usize, usize, Vec<usize>), usize)> = map
+                let mut nbs: Vec<(usize, &CycKey, usize)> = map
                     .iter()
                     .map(|(&j, &cnt)| (cnt, &cyc_keys[j], j))
                     .collect();
@@ -757,11 +761,7 @@ where
                     let cut_cnt = nbs[15].0;
                     let cut_key = nbs[15].1;
                     let mut k = 16;
-                    while k < nbs.len()
-                        && k < 64
-                        && nbs[k].0 == cut_cnt
-                        && nbs[k].1 == cut_key
-                    {
+                    while k < nbs.len() && k < 64 && nbs[k].0 == cut_cnt && nbs[k].1 == cut_key {
                         k += 1;
                     }
                     k
@@ -783,99 +783,100 @@ where
         // satisfying Huckel 4n+2 on perimeter vertices; if so, mark ALL atoms and bonds in `subset`.
         let mut deg_buf = vec![0usize; np];
         let mut adj_buf: Vec<Vec<usize>> = vec![Vec::new(); np];
-        let mut test_and_mark = |subset: &[usize], arom_atoms: &mut [bool], arom_bonds: &mut [bool]| {
-            let mut xor_edges: BTreeMap<usize, bool> = BTreeMap::new();
-            for &ci in subset {
-                for &ei in &cycles[ci].eset {
-                    let entry = xor_edges.entry(ei).or_insert(false);
-                    *entry = !*entry;
-                }
-            }
-            let perim_edges: Vec<usize> = xor_edges
-                .into_iter()
-                .filter_map(|(ei, on)| if on { Some(ei) } else { None })
-                .collect();
-            if perim_edges.len() < 3 || perim_edges.len() > 26 {
-                return;
-            }
-            let mut perim_verts = Vec::with_capacity(perim_edges.len());
-            let mut ok = true;
-            for &ei in &perim_edges {
-                let (lu, lv, _) = p_local_edges[ei];
-                if deg_buf[lu] == 0 {
-                    perim_verts.push(lu);
-                }
-                if deg_buf[lv] == 0 {
-                    perim_verts.push(lv);
-                }
-                deg_buf[lu] += 1;
-                deg_buf[lv] += 1;
-                adj_buf[lu].push(lv);
-                adj_buf[lv].push(lu);
-                if deg_buf[lu] > 2 || deg_buf[lv] > 2 {
-                    ok = false;
-                }
-            }
-            if ok {
-                ok = perim_verts.iter().all(|&v| deg_buf[v] == 2);
-            }
-            if ok && !perim_verts.is_empty() {
-                let mut seen_cnt = 1usize;
-                let mut prev = usize::MAX;
-                let mut cur = perim_verts[0];
-                loop {
-                    let next = if adj_buf[cur][0] != prev {
-                        adj_buf[cur][0]
-                    } else {
-                        adj_buf[cur][1]
-                    };
-                    if next == perim_verts[0] {
-                        break;
-                    }
-                    prev = cur;
-                    cur = next;
-                    seen_cnt += 1;
-                    if seen_cnt > perim_verts.len() {
-                        break;
+        let mut test_and_mark =
+            |subset: &[usize], arom_atoms: &mut [bool], arom_bonds: &mut [bool]| {
+                let mut xor_edges: BTreeMap<usize, bool> = BTreeMap::new();
+                for &ci in subset {
+                    for &ei in &cycles[ci].eset {
+                        let entry = xor_edges.entry(ei).or_insert(false);
+                        *entry = !*entry;
                     }
                 }
-                ok = seen_cnt == perim_verts.len();
-            }
-
-            let mut pi_sum = 0usize;
-            if ok {
-                for &lv in &perim_verts {
-                    let ga = p_atoms[lv];
-                    match pi_map.get(&ga).copied().flatten() {
-                        Some(p) => pi_sum += p,
-                        None => {
-                            ok = false;
+                let perim_edges: Vec<usize> = xor_edges
+                    .into_iter()
+                    .filter_map(|(ei, on)| if on { Some(ei) } else { None })
+                    .collect();
+                if perim_edges.len() < 3 || perim_edges.len() > 26 {
+                    return;
+                }
+                let mut perim_verts = Vec::with_capacity(perim_edges.len());
+                let mut ok = true;
+                for &ei in &perim_edges {
+                    let (lu, lv, _) = p_local_edges[ei];
+                    if deg_buf[lu] == 0 {
+                        perim_verts.push(lu);
+                    }
+                    if deg_buf[lv] == 0 {
+                        perim_verts.push(lv);
+                    }
+                    deg_buf[lu] += 1;
+                    deg_buf[lv] += 1;
+                    adj_buf[lu].push(lv);
+                    adj_buf[lv].push(lu);
+                    if deg_buf[lu] > 2 || deg_buf[lv] > 2 {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    ok = perim_verts.iter().all(|&v| deg_buf[v] == 2);
+                }
+                if ok && !perim_verts.is_empty() {
+                    let mut seen_cnt = 1usize;
+                    let mut prev = usize::MAX;
+                    let mut cur = perim_verts[0];
+                    loop {
+                        let next = if adj_buf[cur][0] != prev {
+                            adj_buf[cur][0]
+                        } else {
+                            adj_buf[cur][1]
+                        };
+                        if next == perim_verts[0] {
+                            break;
+                        }
+                        prev = cur;
+                        cur = next;
+                        seen_cnt += 1;
+                        if seen_cnt > perim_verts.len() {
                             break;
                         }
                     }
+                    ok = seen_cnt == perim_verts.len();
                 }
-            }
 
-            for &v in &perim_verts {
-                deg_buf[v] = 0;
-                adj_buf[v].clear();
-            }
-
-            if ok && pi_sum >= 2 && (pi_sum - 2) % 4 == 0 {
-                // Mark EVERY atom and EVERY bond of EVERY cycle in the subset (including interior bonds).
-                for &ci in subset {
-                    for &lv in &cycles[ci].vset {
-                        arom_atoms[p_atoms[lv]] = true;
-                    }
-                    for &ei in &cycles[ci].eset {
-                        let orig_bi = p_local_edges[ei].2;
-                        if orig_bi < n_orig_bonds {
-                            arom_bonds[orig_bi] = true;
+                let mut pi_sum = 0usize;
+                if ok {
+                    for &lv in &perim_verts {
+                        let ga = p_atoms[lv];
+                        match pi_map.get(&ga).copied().flatten() {
+                            Some(p) => pi_sum += p,
+                            None => {
+                                ok = false;
+                                break;
+                            }
                         }
                     }
                 }
-            }
-        };
+
+                for &v in &perim_verts {
+                    deg_buf[v] = 0;
+                    adj_buf[v].clear();
+                }
+
+                if ok && pi_sum >= 2 && (pi_sum - 2).is_multiple_of(4) {
+                    // Mark EVERY atom and EVERY bond of EVERY cycle in the subset (including interior bonds).
+                    for &ci in subset {
+                        for &lv in &cycles[ci].vset {
+                            arom_atoms[p_atoms[lv]] = true;
+                        }
+                        for &ei in &cycles[ci].eset {
+                            let orig_bi = p_local_edges[ei].2;
+                            if orig_bi < n_orig_bonds {
+                                arom_bonds[orig_bi] = true;
+                            }
+                        }
+                    }
+                }
+            };
 
         // 4. Enumerate connected subsets of 1..=4 candidate cycles (deduplicated by sorted tuple).
         let mut seen_subsets: BTreeSet<Vec<usize>> = BTreeSet::new();
@@ -1254,7 +1255,10 @@ pub fn perceive_aromaticity(mol: &Molecule) -> AromaticityResult {
                 let Some(nb) = b.other(a) else {
                     continue;
                 };
-                if matches!(b.kind, BondKind::Hydrogen | BondKind::Ionic | BondKind::Dative) {
+                if matches!(
+                    b.kind,
+                    BondKind::Hydrogen | BondKind::Ionic | BondKind::Dative
+                ) {
                     continue;
                 }
                 let ord = b.kind.order_u8();
@@ -1319,7 +1323,9 @@ pub fn perceive_aromaticity(mol: &Molecule) -> AromaticityResult {
                         None
                     }
                 }
-                (6, -1) if endo_block_double == 0 && !exo_double_hetero && total_deg <= 3 => Some(2),
+                (6, -1) if endo_block_double == 0 && !exo_double_hetero && total_deg <= 3 => {
+                    Some(2)
+                }
                 (6, 1) if endo_block_double == 0 && !exo_double_hetero && total_deg <= 3 => Some(0),
                 (7 | 15 | 33, 0) => {
                     if !exo_double_hetero
@@ -1340,7 +1346,9 @@ pub fn perceive_aromaticity(mol: &Molecule) -> AromaticityResult {
                 {
                     Some(1)
                 }
-                (7, -1) if !exo_double_hetero && endo_block_double == 0 && total_deg == 2 => Some(2),
+                (7, -1) if !exo_double_hetero && endo_block_double == 0 && total_deg == 2 => {
+                    Some(2)
+                }
                 (8 | 16 | 34 | 52, 0)
                     if !exo_double_hetero && endo_block_double == 0 && total_deg == 2 =>
                 {
@@ -1441,9 +1449,9 @@ pub fn kekulize(mol: &mut Molecule) -> Result<(), ChemError> {
                 }
             }
             (7, 1) => {
-                if atom.explicit_hydrogens.is_some_and(|h| h > 0) && total_cov == 2 {
-                    1
-                } else if total_cov == 3 {
+                if (atom.explicit_hydrogens.is_some_and(|h| h > 0) && total_cov == 2)
+                    || total_cov == 3
+                {
                     1
                 } else {
                     0
@@ -1479,7 +1487,9 @@ pub fn kekulize(mol: &mut Molecule) -> Result<(), ChemError> {
             if req[a] == 1 {
                 must_match[a] = true;
             }
-            return Err(ChemError::new("Incomplete Kekule matching for aromatic system"));
+            return Err(ChemError::new(
+                "Incomplete Kekule matching for aromatic system",
+            ));
         }
     }
 
@@ -1497,8 +1507,8 @@ pub fn kekulize(mol: &mut Molecule) -> Result<(), ChemError> {
             BondKind::Single
         };
     }
-    for a in 0..n {
-        if is_arom_atom[a] {
+    for (a, &is_arom) in is_arom_atom.iter().enumerate().take(n) {
+        if is_arom {
             mol.atoms[a].aromatic = true;
         }
     }
@@ -1521,7 +1531,7 @@ fn solve_kekule_matching(
     let flexible: Vec<usize> = (0..n).filter(|&a| can_match[a] && !must_match[a]).collect();
 
     let try_exact = |target_nodes: &[usize]| -> Option<Vec<usize>> {
-        if target_nodes.len() % 2 != 0 {
+        if !target_nodes.len().is_multiple_of(2) {
             return None;
         }
         let mut active = vec![false; n];
@@ -1636,7 +1646,13 @@ fn solve_kekule_matching(
             false
         }
 
-        if bt(&adj_sub, target_nodes, &mut matched_to, &mut matched_edge, &mut steps) {
+        if bt(
+            &adj_sub,
+            target_nodes,
+            &mut matched_to,
+            &mut matched_edge,
+            &mut steps,
+        ) {
             Some(matched_edge)
         } else {
             None
@@ -1834,9 +1850,10 @@ fn expand_ligand(
             if nb == prev {
                 continue;
             }
-            let is_arom_edge = mol
-                .find_bond(cur, nb)
-                .is_some_and(|bi| mol.bonds[bi].kind == BondKind::Aromatic || (mol.atoms[cur].aromatic && mol.atoms[nb].aromatic && g.ring_bonds[bi]));
+            let is_arom_edge = mol.find_bond(cur, nb).is_some_and(|bi| {
+                mol.bonds[bi].kind == BondKind::Aromatic
+                    || (mol.atoms[cur].aromatic && mol.atoms[nb].aromatic && g.ring_bonds[bi])
+            });
             if path.contains(&nb) {
                 // Ring closure duplicate atom (no further expansion).
                 node.children.push(CipNode {
@@ -1928,8 +1945,7 @@ fn compare_cip_ligands(a: &CipNode, b: &CipNode) -> Ordering {
                 } else {
                     cmp_f64_desc(x.mass, y.mass)
                 };
-                c.then_with(|| (!x.is_dup).cmp(&(!y.is_dup)))
-                    .reverse()
+                c.then_with(|| (!x.is_dup).cmp(&(!y.is_dup))).reverse()
             });
             lb.sort_by(|x, y| {
                 let c = if pass == 0 {
@@ -1937,8 +1953,7 @@ fn compare_cip_ligands(a: &CipNode, b: &CipNode) -> Ordering {
                 } else {
                     cmp_f64_desc(x.mass, y.mass)
                 };
-                c.then_with(|| (!x.is_dup).cmp(&(!y.is_dup)))
-                    .reverse()
+                c.then_with(|| (!x.is_dup).cmp(&(!y.is_dup))).reverse()
             });
             let min_len = la.len().min(lb.len());
             for i in 0..min_len {
@@ -1977,7 +1992,12 @@ fn compare_cip_ligands(a: &CipNode, b: &CipNode) -> Ordering {
 
 /// Rank 4 (or `k`) ligands attached to `center` in descending CIP priority order.
 /// Returns indices sorted highest-priority first, and `true` if all priorities are strictly distinct.
-fn rank_ligands_cip(mol: &Molecule, g: &CipGraph, center: usize, ligands: &[usize]) -> (Vec<usize>, bool) {
+fn rank_ligands_cip(
+    mol: &Molecule,
+    g: &CipGraph,
+    center: usize,
+    ligands: &[usize],
+) -> (Vec<usize>, bool) {
     let max_depth = mol.atoms.len().clamp(6, 16);
     let nodes: Vec<(usize, CipNode)> = ligands
         .iter()
@@ -2056,7 +2076,11 @@ fn signed_tet_volume(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]) -> 
 }
 
 /// Determine tetrahedral parity `(neighbors, clockwise)` from explicit parity or 2D/3D wedge geometry.
-fn tetrahedral_parity_for_atom(mol: &Molecule, g: &CipGraph, center: usize) -> Option<TetrahedralParity> {
+fn tetrahedral_parity_for_atom(
+    mol: &Molecule,
+    g: &CipGraph,
+    center: usize,
+) -> Option<TetrahedralParity> {
     if let Some(p) = mol.atoms[center].parity {
         return Some(p);
     }
@@ -2264,28 +2288,29 @@ pub fn perceive_cip(mol: &Molecule) -> CipResult {
                 if vx.hypot(vy) < 1e-6 {
                     None
                 } else {
-                    let side_of = |end_x: f64, end_y: f64, nb: usize, other_list: &[usize]| -> Option<f64> {
-                        if nb != usize::MAX {
-                            let sx = mol.atoms[nb].x - end_x;
-                            let sy = mol.atoms[nb].y - end_y;
-                            let cross = vx * sy - vy * sx;
-                            if cross.abs() > 1e-6 {
-                                Some(cross)
+                    let side_of =
+                        |end_x: f64, end_y: f64, nb: usize, other_list: &[usize]| -> Option<f64> {
+                            if nb != usize::MAX {
+                                let sx = mol.atoms[nb].x - end_x;
+                                let sy = mol.atoms[nb].y - end_y;
+                                let cross = vx * sy - vy * sx;
+                                if cross.abs() > 1e-6 {
+                                    Some(cross)
+                                } else {
+                                    None
+                                }
                             } else {
-                                None
+                                let alt = other_list.iter().copied().find(|&x| x != usize::MAX)?;
+                                let sx = mol.atoms[alt].x - end_x;
+                                let sy = mol.atoms[alt].y - end_y;
+                                let cross = vx * sy - vy * sx;
+                                if cross.abs() > 1e-6 {
+                                    Some(-cross)
+                                } else {
+                                    None
+                                }
                             }
-                        } else {
-                            let alt = other_list.iter().copied().find(|&x| x != usize::MAX)?;
-                            let sx = mol.atoms[alt].x - end_x;
-                            let sy = mol.atoms[alt].y - end_y;
-                            let cross = vx * sy - vy * sx;
-                            if cross.abs() > 1e-6 {
-                                Some(-cross)
-                            } else {
-                                None
-                            }
-                        }
-                    };
+                        };
                     match (side_of(ax, ay, pa, &la), side_of(bx, by, pb, &lb)) {
                         (Some(sa), Some(sb)) => {
                             if sa * sb > 0.0 {
@@ -2381,8 +2406,8 @@ pub fn perceive_endo_exo(mol: &Molecule) -> BTreeMap<usize, EndoExoDescriptor> {
                 continue;
             }
             let kind = mol.bonds[bi].kind;
-            let dot = (mol.atoms[nb].x - mol.atoms[ra].x) * bx
-                + (mol.atoms[nb].y - mol.atoms[ra].y) * by;
+            let dot =
+                (mol.atoms[nb].x - mol.atoms[ra].x) * bx + (mol.atoms[nb].y - mol.atoms[ra].y) * by;
             let desc = match kind {
                 BondKind::WedgeUp => EndoExoDescriptor::Exo,
                 BondKind::HashDown => EndoExoDescriptor::Endo,
@@ -2583,5 +2608,281 @@ fn allene_sub_vec(mol: &Molecule, end: usize, target: usize, all: &[usize]) -> O
         let other = all.iter().copied().find(|&x| x != usize::MAX)?;
         let v = neighbor_3d_vec(mol, end, other)?;
         Some([-v[0], -v[1], -v[2]])
+    }
+}
+
+#[cfg(test)]
+mod spec26_r3_fixture_tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn is_protium_json(atom: &Value) -> bool {
+        atom["element"].as_str() == Some("H") && atom["isotope"].as_u64().is_none_or(|m| m == 1)
+    }
+
+    fn run_fixture_aromaticity_and_kv(mol_val: &Value) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+        let atoms = mol_val["mol"]["atoms"].as_array().unwrap();
+        let bonds = mol_val["mol"]["bonds"].as_array().unwrap();
+        let n = atoms.len();
+
+        let mut cov_edges: Vec<(usize, usize, usize)> = Vec::new();
+        let mut bond_orders: Vec<u8> = Vec::with_capacity(bonds.len());
+        let mut bond_arom: Vec<bool> = Vec::with_capacity(bonds.len());
+
+        for (bi, b) in bonds.iter().enumerate() {
+            let a = b["a"].as_u64().unwrap() as usize;
+            let c = b["b"].as_u64().unwrap() as usize;
+            let ord = b["order"].as_u64().unwrap() as u8;
+            let is_ar = b["aromatic"].as_bool().unwrap_or(false);
+            bond_orders.push(ord);
+            bond_arom.push(is_ar);
+            if ord > 0 && a != c && a < n && c < n {
+                cov_edges.push((a, c, bi));
+            }
+        }
+
+        let mut mol = Molecule::new();
+        for atom in atoms {
+            let el = atom["element"].as_str().unwrap_or("*");
+            let mut a = super::super::graph::Atom::new(el);
+            a.isotope = atom["isotope"].as_u64().map(|m| m as u16);
+            a.formal_charge = atom["formal_charge"].as_i64().unwrap_or(0) as i8;
+            a.explicit_hydrogens = atom["implicit_h"].as_u64().map(|h| h as u8);
+            mol.add_atom(a);
+        }
+        for (bi, b) in bonds.iter().enumerate() {
+            let a = b["a"].as_u64().unwrap() as usize;
+            let c = b["b"].as_u64().unwrap() as usize;
+            let ord = bond_orders[bi];
+            let kind = match ord {
+                0 => BondKind::Ionic,
+                2 => BondKind::Double,
+                3 => BondKind::Triple,
+                _ => BondKind::Single,
+            };
+            mol.add_bond(a, c, kind);
+        }
+
+        let (raw_a, raw_b) =
+            perceive_huckel_graph_aromaticity(n, &cov_edges, bonds.len(), |a, block_bonds| {
+                let atom = &atoms[a];
+                let el = atom["element"].as_str().unwrap_or("");
+                if !matches!(el, "C" | "N" | "O" | "S" | "Se" | "Te" | "B" | "P" | "As") {
+                    return None;
+                }
+                let charge = atom["formal_charge"].as_i64().unwrap_or(0) as i8;
+                let mut total_heavy_deg = 0usize;
+                let mut explicit_h = 0usize;
+                let mut endo_block_double = 0usize;
+                let mut endo_block_arom = 0usize;
+                let mut exo_double_hetero = false;
+
+                for (bi, b) in bonds.iter().enumerate() {
+                    let ba = b["a"].as_u64().unwrap() as usize;
+                    let bb = b["b"].as_u64().unwrap() as usize;
+                    let nb = if ba == a {
+                        bb
+                    } else if bb == a {
+                        ba
+                    } else {
+                        continue;
+                    };
+                    let ord = bond_orders[bi];
+                    if ord == 0 {
+                        continue;
+                    }
+                    if is_protium_json(&atoms[nb]) {
+                        explicit_h += 1;
+                        continue;
+                    }
+                    total_heavy_deg += 1;
+                    if ord >= 3 {
+                        return None;
+                    }
+                    if block_bonds.contains(&bi) {
+                        if ord == 2 {
+                            endo_block_double += 1;
+                        }
+                        if bond_arom[bi] {
+                            endo_block_arom += 1;
+                        }
+                    } else if ord == 2 {
+                        let nb_el = atoms[nb]["element"].as_str().unwrap_or("");
+                        if matches!(nb_el, "O" | "S" | "Se" | "Te" | "N") {
+                            exo_double_hetero = true;
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+
+                let implicit_h = mol.implicit_hydrogens(a) as usize;
+                let total_h = explicit_h + implicit_h;
+                let total_deg = total_heavy_deg + total_h;
+                if endo_block_double > 1 {
+                    return None;
+                }
+                if total_deg >= 4 && !(el == "P" && charge == 0 && total_deg == 4) {
+                    return None;
+                }
+
+                let block_has_arom = block_bonds.iter().any(|&bi| bond_arom[bi]);
+                let block_has_dbl = block_bonds.iter().any(|&bi| bond_orders[bi] == 2);
+                let block_unkek = block_has_arom && !block_has_dbl;
+                let has_unkek_arom = block_unkek && endo_block_arom > 0;
+
+                match (el, charge) {
+                    ("C", 0) => {
+                        if exo_double_hetero && endo_block_double == 0 && total_deg == 3 {
+                            Some(0)
+                        } else if !exo_double_hetero
+                            && (endo_block_double == 1 || has_unkek_arom)
+                            && total_deg == 3
+                        {
+                            Some(1)
+                        } else {
+                            None
+                        }
+                    }
+                    ("C", -1) if endo_block_double == 0 && !exo_double_hetero && total_deg <= 3 => {
+                        Some(2)
+                    }
+                    ("C", 1) if endo_block_double == 0 && !exo_double_hetero && total_deg <= 3 => {
+                        Some(0)
+                    }
+                    ("N" | "P" | "As", 0) => {
+                        if !exo_double_hetero
+                            && (endo_block_double == 1
+                                || (has_unkek_arom && endo_block_double == 0))
+                            && (total_deg == 2 || (el == "P" && total_deg == 4))
+                        {
+                            Some(1)
+                        } else if !exo_double_hetero && endo_block_double == 0 && total_deg == 3 {
+                            Some(2)
+                        } else {
+                            None
+                        }
+                    }
+                    ("N", 1)
+                        if !exo_double_hetero
+                            && (endo_block_double == 1 || has_unkek_arom)
+                            && total_deg == 3 =>
+                    {
+                        Some(1)
+                    }
+                    ("N", -1) if !exo_double_hetero && endo_block_double == 0 && total_deg == 2 => {
+                        Some(2)
+                    }
+                    ("O" | "S" | "Se" | "Te", 0)
+                        if !exo_double_hetero && endo_block_double == 0 && total_deg == 2 =>
+                    {
+                        Some(2)
+                    }
+                    ("O" | "S" | "Se" | "Te", 1)
+                        if !exo_double_hetero
+                            && (endo_block_double == 1 || has_unkek_arom)
+                            && total_deg == 2 =>
+                    {
+                        Some(1)
+                    }
+                    ("B", 0) if !exo_double_hetero && endo_block_double == 0 && total_deg == 3 => {
+                        Some(0)
+                    }
+                    ("B", -1)
+                        if !exo_double_hetero
+                            && (endo_block_double == 1 || has_unkek_arom)
+                            && total_deg == 3 =>
+                    {
+                        Some(1)
+                    }
+                    _ => None,
+                }
+            });
+
+        let mut kv = find_kekule_variable_bonds(n, &cov_edges, &bond_orders);
+        // Spec 26 §3.3: fixture's `kekule_variable_bonds` clears flags on non-bridge aromatic-aromatic
+        // bonds and bonds incident to eta-coordinated atoms.
+        let bridges = tarjan_bridges_for_edges(n, &cov_edges);
+        let eta_atoms: BTreeSet<usize> = mol_val["atoms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| !a["eta_metal"].is_null())
+            .filter_map(|a| a["mol_atom_idx"].as_u64().map(|i| i as usize))
+            .collect();
+        for (ei, &(u, v, bi)) in cov_edges.iter().enumerate() {
+            if bi >= kv.len() {
+                continue;
+            }
+            if eta_atoms.contains(&u)
+                || eta_atoms.contains(&v)
+                || (!bridges[ei] && raw_a[u] && raw_a[v])
+            {
+                kv[bi] = false;
+            }
+        }
+        (raw_a, raw_b, kv)
+    }
+
+    #[test]
+    fn spec26_r3_all_63_molecules_exact_match() {
+        let raw = include_str!("../../tests/fixtures/spec26_hose_vectors.json");
+        let root: Value = serde_json::from_str(raw).unwrap();
+        let mols = root["molecules"].as_array().unwrap();
+        assert_eq!(mols.len(), 63);
+
+        let mut non_arom_kv_total = 0usize;
+        let mut mismatches = Vec::new();
+        for m in mols {
+            let name = m["name"].as_str().unwrap();
+            let exp_a: Vec<bool> = m["raw_aromatic_atoms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_bool().unwrap())
+                .collect();
+            let exp_b: Vec<bool> = m["raw_aromatic_bonds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_bool().unwrap())
+                .collect();
+            let exp_kv: Vec<bool> = m["kekule_variable_bonds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_bool().unwrap())
+                .collect();
+
+            let (got_a, got_b, got_kv) = run_fixture_aromaticity_and_kv(m);
+            if got_a != exp_a {
+                mismatches.push(format!(
+                    "{name}: raw_aromatic_atoms got={got_a:?} exp={exp_a:?}"
+                ));
+            }
+            if got_b != exp_b {
+                mismatches.push(format!(
+                    "{name}: raw_aromatic_bonds got={got_b:?} exp={exp_b:?}"
+                ));
+            }
+            if got_kv != exp_kv {
+                mismatches.push(format!(
+                    "{name}: kekule_variable_bonds got={got_kv:?} exp={exp_kv:?}"
+                ));
+            }
+
+            for (bi, &v) in got_kv.iter().enumerate() {
+                if v && !got_b[bi] {
+                    non_arom_kv_total += 1;
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatches across 63 molecules:\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+        assert_eq!(non_arom_kv_total, 20);
     }
 }
