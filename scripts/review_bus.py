@@ -4,10 +4,11 @@
 Provenance: Original clean-room developer workflow utility (MIT License).
 Zero third-party dependencies (Python 3.9+ stdlib only).
 
-Protocol (default directory: data/private/review_bus/<slice>/, git-ignored):
+Protocol (default directory resolved via `git rev-parse --git-common-dir` to the
+main checkout's `data/private/review_bus/<slice>/`, git-ignored):
 - Gemini -> Claude: HANDOFF_R<N>.md (written to .tmp.<pid>, fsynced, os.replace)
   Line 1:
-    <!-- GEMINI-HANDOFF-READY <slice>-r<N> head=<sha40> diff_sha1=<sha40> base=<base> worktree=<abs_path> -->
+    <!-- GEMINI-HANDOFF-READY <slice>-r<N> head=<sha40> diff_sha1=<sha40> base=<base_sha40> worktree=<abs_path> -->
 - Claude -> Gemini: VERDICT_R<N>.md (written to .tmp.<pid>, fsynced, os.replace)
   Line 1:
     <!-- CLAUDE-REVIEW-COMPLETE <slice>-r<N> commit=GO|NO_GO release=GO|NO_GO head=<sha> [decision_required=true] -->
@@ -28,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-DEFAULT_BUS_DIR = "data/private/review_bus"
+DEFAULT_BUS_REL = Path("data") / "private" / "review_bus"
 IGNORED_UNTRACKED_PREFIXES = (".licenses/", "data/private/")
 
 HANDOFF_RE = re.compile(
@@ -57,19 +58,47 @@ def validate_slice(name: str) -> str:
     return name
 
 
+def resolve_default_bus_dir(cwd: Optional[Path] = None) -> Path:
+    """Resolve the shared review bus directory anchored in the main git checkout."""
+    anchor = (cwd or Path.cwd()).resolve()
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(anchor), "rev-parse", "--git-common-dir"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        raw = res.stdout.decode("utf-8").strip()
+        if raw:
+            common_dir = Path(raw)
+            if not common_dir.is_absolute():
+                common_dir = (anchor / common_dir).resolve()
+            else:
+                common_dir = common_dir.resolve()
+            # Main checkout root is parent of `.git`.
+            main_root = common_dir.parent
+            return (main_root / DEFAULT_BUS_REL).resolve()
+    except (subprocess.CalledProcessError, OSError):
+        pass
+    return (anchor / DEFAULT_BUS_REL).resolve()
+
+
+def resolve_bus_dir(explicit: Optional[str], cwd: Optional[Path] = None) -> Path:
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    return resolve_default_bus_dir(cwd=cwd)
+
+
 def atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     data = content.encode("utf-8")
     try:
         fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-        except Exception:
-            raise
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(str(tmp_path), str(path))
         try:
             dir_fd = os.open(str(path.parent), os.O_RDONLY)
@@ -113,12 +142,22 @@ def dirty_entries(worktree: Path) -> List[str]:
     return dirty
 
 
-def compute_git_identity(worktree: Path, base: str) -> Tuple[str, str, str, List[str]]:
+def resolve_base_sha(worktree: Path, base_ref: str) -> str:
+    """Resolve `base_ref` to an immutable merge-base commit SHA against HEAD."""
+    mb = run_git(worktree, ["merge-base", base_ref, "HEAD"], check=False)
+    if mb.returncode == 0:
+        sha = mb.stdout.decode("utf-8").strip()
+        if re.match(r"^[0-9a-f]{40}$", sha):
+            return sha
+    return run_git(worktree, ["rev-parse", f"{base_ref}^{{commit}}"]).stdout.decode("utf-8").strip()
+
+
+def compute_git_identity(worktree: Path, base_sha: str) -> Tuple[str, str, str, List[str]]:
     head = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode("utf-8").strip()
-    diff_bytes = run_git(worktree, ["diff", "--no-color", f"{base}..HEAD"]).stdout
+    diff_bytes = run_git(worktree, ["diff", "--no-color", f"{base_sha}..HEAD"]).stdout
     diff_sha1 = hashlib.sha1(diff_bytes).hexdigest()
     name_status = (
-        run_git(worktree, ["diff", "--name-status", f"{base}..HEAD"])
+        run_git(worktree, ["diff", "--name-status", f"{base_sha}..HEAD"])
         .stdout.decode("utf-8", errors="replace")
         .strip()
     )
@@ -176,13 +215,13 @@ def parse_verdict_sentinel(path: Path) -> Optional[Dict[str, object]]:
 
 def verify_handoff_worktree(info: Dict[str, object]) -> Tuple[bool, str, str]:
     wt = Path(str(info["worktree"]))
-    base = str(info["base"])
+    base_sha = str(info["base"])
     expected_head = str(info["head"])
     expected_diff = str(info["diff_sha1"])
     if not wt.exists():
         return False, f"TREE_DRIFT: worktree does not exist: {wt}", ""
     try:
-        live_head, live_diff, name_status, dirty = compute_git_identity(wt, base)
+        live_head, live_diff, name_status, dirty = compute_git_identity(wt, base_sha)
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="replace").strip()
         return False, f"TREE_DRIFT: git error inspecting {wt}: {stderr}", ""
@@ -198,7 +237,7 @@ def verify_handoff_worktree(info: Dict[str, object]) -> Tuple[bool, str, str]:
     if live_diff != expected_diff:
         return (
             False,
-            f"TREE_DRIFT: diff_sha1 mismatch vs {base} (expected {expected_diff}, live {live_diff})",
+            f"TREE_DRIFT: diff_sha1 mismatch vs {base_sha} (expected {expected_diff}, live {live_diff})",
             "",
         )
     return True, "OK", name_status
@@ -213,8 +252,9 @@ def cmd_emit_handoff(args: argparse.Namespace) -> int:
     if not wt.exists():
         print(f"error: worktree not found: {wt}", file=sys.stderr)
         return 2
-    bus_dir = Path(args.bus_dir).expanduser().resolve()
-    head, diff_sha1, name_status, dirty = compute_git_identity(wt, args.base)
+    bus_dir = resolve_bus_dir(args.bus_dir, cwd=wt)
+    base_sha = resolve_base_sha(wt, args.base)
+    head, diff_sha1, name_status, dirty = compute_git_identity(wt, base_sha)
     if dirty and not args.allow_dirty:
         print(
             f"error: refusing to emit handoff for dirty worktree {wt} ({len(dirty)} entry/ies):\n"
@@ -233,10 +273,20 @@ def cmd_emit_handoff(args: argparse.Namespace) -> int:
     if args.gates_file:
         gates_text = Path(args.gates_file).read_text(encoding="utf-8").strip()
 
+    files_read: List[str] = []
+    if args.files_read_file:
+        files_read.extend(
+            line.strip()
+            for line in Path(args.files_read_file).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        )
+    if args.files_read:
+        files_read.extend(item.strip() for item in args.files_read.split(",") if item.strip())
+
     utc_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     sentinel = (
         f"<!-- GEMINI-HANDOFF-READY {slice_name}-r{args.round} "
-        f"head={head} diff_sha1={diff_sha1} base={args.base} worktree={wt} -->"
+        f"head={head} diff_sha1={diff_sha1} base={base_sha} worktree={wt} -->"
     )
     changed_lines = name_status.splitlines() if name_status else []
     changed_block = name_status if name_status else "(no committed diff vs base)"
@@ -248,8 +298,9 @@ def cmd_emit_handoff(args: argparse.Namespace) -> int:
         f"- **Generated (UTC):** `{utc_now}`",
         f"- **Slice / Round:** `{slice_name}` / `R{args.round}`",
         f"- **Worktree:** `{wt}`",
-        f"- **Base / HEAD:** `{args.base}`..`{head}`",
-        f"- **Diff SHA-1 (`git diff --no-color {args.base}..HEAD`):** `{diff_sha1}`",
+        f"- **Base ref / Merge-base SHA:** `{args.base}` -> `{base_sha}`",
+        f"- **HEAD:** `{head}`",
+        f"- **Diff SHA-1 (`git diff --no-color {base_sha}..HEAD`):** `{diff_sha1}`",
         f"- **Changed files:** `{len(changed_lines)}`",
         "",
         "## Adversarial Review Charter",
@@ -268,12 +319,23 @@ def cmd_emit_handoff(args: argparse.Namespace) -> int:
         "",
         summary if summary else "_(No summary provided.)_",
         "",
-        f"## Changed Files (`{args.base}..HEAD`)",
+        f"## Changed Files (`{base_sha[:12]}..{head[:12]}`)",
         "",
         "```text",
         changed_block,
         "```",
     ]
+    if files_read:
+        lines.extend(
+            [
+                "",
+                "## Clean-Room Audit: Files Read by Implementer",
+                "",
+                "```text",
+                "\n".join(files_read),
+                "```",
+            ]
+        )
     if args.smoke_cmd:
         lines.extend(
             [
@@ -304,15 +366,20 @@ def cmd_emit_handoff(args: argparse.Namespace) -> int:
                     "round": args.round,
                     "head": head,
                     "diff_sha1": diff_sha1,
-                    "base": args.base,
+                    "base": base_sha,
+                    "base_ref": args.base,
                     "worktree": str(wt),
                     "changed_files": len(changed_lines),
+                    "files_read_count": len(files_read),
                     "handoff_path": str(out_path),
                 }
             )
         )
     else:
-        print(f"[review_bus] Emitted {out_path} (head={head[:12]}, diff_sha1={diff_sha1[:12]})")
+        print(
+            f"[review_bus] Emitted {out_path} "
+            f"(base={base_sha[:12]}, head={head[:12]}, diff_sha1={diff_sha1[:12]})"
+        )
     return 0
 
 
@@ -350,24 +417,18 @@ def find_pending_handoffs(
 
 
 def cmd_wait_handoff(args: argparse.Namespace) -> int:
-    bus_dir = Path(args.bus_dir).expanduser().resolve()
+    bus_dir = resolve_bus_dir(args.bus_dir)
     start = time.monotonic()
     while True:
         pending = find_pending_handoffs(bus_dir, args.slice, args.round)
         if pending:
-            info = pending[0]
-            ok, msg, name_status = verify_handoff_worktree(info)
-            changed_files = len(name_status.splitlines()) if name_status else 0
-            if not ok:
-                if args.json:
-                    print(json.dumps({"ok": False, "error": msg, **info}))
-                else:
-                    print(f"[review_bus] {msg}", file=sys.stderr)
-                    print(f"slice={info['slice']} round=R{info['round']} handoff={info['path']}", file=sys.stderr)
-                return 4
-            if args.json:
-                print(
-                    json.dumps(
+            ready: List[Dict[str, object]] = []
+            drifted: List[Dict[str, object]] = []
+            for info in pending:
+                ok, msg, name_status = verify_handoff_worktree(info)
+                changed_files = len(name_status.splitlines()) if name_status else 0
+                if ok:
+                    ready.append(
                         {
                             "ok": True,
                             **info,
@@ -375,16 +436,47 @@ def cmd_wait_handoff(args: argparse.Namespace) -> int:
                             "changed_list": name_status.splitlines() if name_status else [],
                         }
                     )
+                else:
+                    drifted.append({"ok": False, "error": msg, **info})
+
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": len(ready) > 0,
+                            "bus_dir": str(bus_dir),
+                            "ready_count": len(ready),
+                            "drifted_count": len(drifted),
+                            "ready": ready,
+                            "drifted": drifted,
+                        }
+                    )
                 )
             else:
-                print(f"HANDOFF READY: {info['slice']} R{info['round']}")
-                print(f"head: {info['head']}  diff_sha1: {str(info['diff_sha1'])[:12]}  base: {info['base']}")
-                print(f"worktree: {info['worktree']}")
-                print(f"changed_files: {changed_files} (verified clean, HEAD & diff_sha1 match)")
-                print(f"handoff: {info['path']}")
-            return 0
+                for idx, item in enumerate(ready):
+                    if idx > 0:
+                        print("")
+                    print(f"HANDOFF READY: {item['slice']} R{item['round']}")
+                    print(
+                        f"head: {item['head']}  diff_sha1: {str(item['diff_sha1'])[:12]}  "
+                        f"base: {str(item['base'])[:12]}"
+                    )
+                    print(f"worktree: {item['worktree']}")
+                    print(
+                        f"changed_files: {item['changed_files']} "
+                        "(verified clean, HEAD & diff_sha1 match)"
+                    )
+                    print(f"handoff: {item['path']}")
+                for item in drifted:
+                    print(
+                        f"[review_bus] DRIFTED (not blocking healthy slices): "
+                        f"{item['slice']} R{item['round']} — {item['error']}",
+                        file=sys.stderr,
+                    )
+                    print(f"  handoff: {item['path']}", file=sys.stderr)
+            return 0 if ready else 4
         if args.timeout > 0 and (time.monotonic() - start) >= args.timeout:
-            print("[review_bus] timed out waiting for handoff", file=sys.stderr)
+            print(f"[review_bus] timed out waiting for handoff in {bus_dir}", file=sys.stderr)
             return 124
         time.sleep(max(0.05, args.poll))
 
@@ -398,7 +490,7 @@ def cmd_emit_verdict(args: argparse.Namespace) -> int:
     if not re.match(r"^[0-9a-f]{7,40}$", head):
         print(f"error: invalid --head SHA {args.head!r}", file=sys.stderr)
         return 2
-    bus_dir = Path(args.bus_dir).expanduser().resolve()
+    bus_dir = resolve_bus_dir(args.bus_dir)
     extra = " decision_required=true" if args.decision_required else ""
     sentinel = (
         f"<!-- CLAUDE-REVIEW-COMPLETE {slice_name}-r{args.round} "
@@ -439,7 +531,7 @@ def cmd_wait_verdict(args: argparse.Namespace) -> int:
     if args.round < 1:
         print("error: --round must be >= 1", file=sys.stderr)
         return 2
-    bus_dir = Path(args.bus_dir).expanduser().resolve()
+    bus_dir = resolve_bus_dir(args.bus_dir)
     target = bus_dir / slice_name / f"VERDICT_R{args.round}.md"
     expected_head = args.head.strip().lower() if args.head else None
     start = time.monotonic()
@@ -479,7 +571,7 @@ def cmd_wait_verdict(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    bus_dir = Path(args.bus_dir).expanduser().resolve()
+    bus_dir = resolve_bus_dir(args.bus_dir)
     rows: List[Dict[str, object]] = []
     if bus_dir.is_dir():
         for sdir in sorted(d for d in bus_dir.iterdir() if d.is_dir()):
@@ -531,40 +623,46 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def run_self_test() -> int:
-    def init_repo(root: Path) -> Tuple[str, str]:
+    script = Path(__file__).resolve()
+
+    def init_main_repo(root: Path) -> str:
         subprocess.run(["git", "init", "-b", "main", str(root)], check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.com"], check=True)
         subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
-        (root / "a.txt").write_text("base\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(root), "add", "a.txt"], check=True)
+        (root / "base.txt").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(root), "add", "base.txt"], check=True)
         subprocess.run(["git", "-C", str(root), "commit", "-m", "base"], check=True, stdout=subprocess.DEVNULL)
-        base_sha = run_git(root, ["rev-parse", "HEAD"]).stdout.decode("utf-8").strip()
-        (root / "a.txt").write_text("base\nchange\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(root), "add", "a.txt"], check=True)
-        subprocess.run(["git", "-C", str(root), "commit", "-m", "change"], check=True, stdout=subprocess.DEVNULL)
-        head_sha = run_git(root, ["rev-parse", "HEAD"]).stdout.decode("utf-8").strip()
-        return base_sha, head_sha
+        return run_git(root, ["rev-parse", "HEAD"]).stdout.decode("utf-8").strip()
 
-    script = Path(__file__).resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        bus = tmp / "bus"
+        main_repo = tmp / "repo"
         wt1 = tmp / "wt1"
         wt2 = tmp / "wt2"
-        base1, head1 = init_repo(wt1)
-        base2, head2 = init_repo(wt2)
-        # Ignored untracked files must not trip clean check.
+        base_sha = init_main_repo(main_repo)
+
+        # Create two real linked git worktrees branching from main.
+        subprocess.run(["git", "-C", str(main_repo), "worktree", "add", "-b", "slice1", str(wt1), "main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", str(main_repo), "worktree", "add", "-b", "slice2", str(wt2), "main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        (wt1 / "s1.txt").write_text("s1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(wt1), "add", "s1.txt"], check=True)
+        subprocess.run(["git", "-C", str(wt1), "commit", "-m", "s1"], check=True, stdout=subprocess.DEVNULL)
+        head1 = run_git(wt1, ["rev-parse", "HEAD"]).stdout.decode("utf-8").strip()
         (wt1 / ".licenses").mkdir()
         (wt1 / ".licenses" / "foo.txt").write_text("ok\n", encoding="utf-8")
 
-        # 1. emit-handoff + wait-handoff across two slices
+        (wt2 / "s2.txt").write_text("s2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(wt2), "add", "s2.txt"], check=True)
+        subprocess.run(["git", "-C", str(wt2), "commit", "-m", "s2"], check=True, stdout=subprocess.DEVNULL)
+        head2 = run_git(wt2, ["rev-parse", "HEAD"]).stdout.decode("utf-8").strip()
+
+        # 1. Default --bus-dir from linked worktrees resolves to main_repo/data/private/review_bus!
         subprocess.run(
             [
                 sys.executable,
                 str(script),
                 "emit-handoff",
-                "--bus-dir",
-                str(bus),
                 "--slice",
                 "t32_1_mol",
                 "--round",
@@ -572,12 +670,15 @@ def run_self_test() -> int:
                 "--worktree",
                 str(wt1),
                 "--base",
-                base1,
+                "main",
                 "--summary",
                 "test slice 1",
+                "--files-read",
+                "docs/specs/26-clean-room-2d-chem-engine.md,crates/nmr-core/src/lib.rs",
                 "--smoke-cmd",
                 "cargo test -p nmr-core",
             ],
+            cwd=str(wt1),
             check=True,
             stdout=subprocess.DEVNULL,
         )
@@ -586,8 +687,6 @@ def run_self_test() -> int:
                 sys.executable,
                 str(script),
                 "emit-handoff",
-                "--bus-dir",
-                str(bus),
                 "--slice",
                 "t32_2_render",
                 "--round",
@@ -595,40 +694,72 @@ def run_self_test() -> int:
                 "--worktree",
                 str(wt2),
                 "--base",
-                base2,
+                "main",
             ],
+            cwd=str(wt2),
             check=True,
             stdout=subprocess.DEVNULL,
         )
+        expected_bus = main_repo / "data" / "private" / "review_bus"
+        h1_path = expected_bus / "t32_1_mol" / "HANDOFF_R1.md"
+        assert h1_path.is_file(), f"handoff missing from main repo bus: {h1_path}"
+        assert not (wt1 / "data" / "private" / "review_bus").exists(), "must not write into worktree data/private"
+        h1_text = h1_path.read_text(encoding="utf-8")
+        assert f"base={base_sha}" in h1_text.splitlines()[0], f"sentinel must store immutable merge-base SHA: {h1_text.splitlines()[0]}"
+        assert "## Clean-Room Audit: Files Read by Implementer" in h1_text
+        assert "docs/specs/26-clean-room-2d-chem-engine.md" in h1_text
+
+        # 2. Advance main AFTER emitting handoffs — must NOT cause false TREE_DRIFT!
+        (main_repo / "main_advance.txt").write_text("moved\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(main_repo), "add", "main_advance.txt"], check=True)
+        subprocess.run(["git", "-C", str(main_repo), "commit", "-m", "advance main"], check=True, stdout=subprocess.DEVNULL)
+
         wh = subprocess.run(
-            [
-                sys.executable,
-                str(script),
-                "wait-handoff",
-                "--bus-dir",
-                str(bus),
-                "--timeout",
-                "2",
-                "--json",
-            ],
+            [sys.executable, str(script), "wait-handoff", "--timeout", "2", "--json"],
+            cwd=str(main_repo),
             check=True,
             stdout=subprocess.PIPE,
             text=True,
         )
         wh_data = json.loads(wh.stdout)
-        assert wh_data["slice"] == "t32_1_mol" and wh_data["head"] == head1, wh_data
-        assert wh_data["changed_files"] == 1, wh_data
+        assert wh_data["ok"] is True and wh_data["ready_count"] == 2 and wh_data["drifted_count"] == 0, wh_data
+        ready_slices = [r["slice"] for r in wh_data["ready"]]
+        assert ready_slices == ["t32_1_mol", "t32_2_render"], ready_slices
+        assert wh_data["ready"][0]["head"] == head1 and wh_data["ready"][1]["head"] == head2
 
-        # 2. emit-verdict + wait-verdict + status
+        # 3. Drift slice 1 only — slice 2 must STILL be returned in ready without being blocked!
+        (wt1 / "s1.txt").write_text("dirty\n", encoding="utf-8")
+        wh_mixed = subprocess.run(
+            [sys.executable, str(script), "wait-handoff", "--timeout", "2", "--json"],
+            cwd=str(main_repo),
+            check=True,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        mixed = json.loads(wh_mixed.stdout)
+        assert mixed["ok"] is True and mixed["ready_count"] == 1 and mixed["drifted_count"] == 1, mixed
+        assert mixed["ready"][0]["slice"] == "t32_2_render"
+        assert mixed["drifted"][0]["slice"] == "t32_1_mol"
+        assert "TREE_DRIFT" in mixed["drifted"][0]["error"]
+
+        # 4. If ONLY drifted slice is queried, exit code must be 4.
+        only_drift = subprocess.run(
+            [sys.executable, str(script), "wait-handoff", "--slice", "t32_1_mol", "--timeout", "1"],
+            cwd=str(main_repo),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert only_drift.returncode == 4 and "TREE_DRIFT" in only_drift.stderr, only_drift
+
+        # 5. emit-verdict + wait-verdict (default bus dir) + HEAD mismatch rejection
         subprocess.run(
             [
                 sys.executable,
                 str(script),
                 "emit-verdict",
-                "--bus-dir",
-                str(bus),
                 "--slice",
-                "t32_1_mol",
+                "t32_2_render",
                 "--round",
                 "1",
                 "--commit",
@@ -636,10 +767,11 @@ def run_self_test() -> int:
                 "--release",
                 "NO_GO",
                 "--head",
-                head1[:7],
+                head2[:7],
                 "--body",
-                "Looks solid; adversarial probes passed.",
+                "Solid.",
             ],
+            cwd=str(main_repo),
             check=True,
             stdout=subprocess.DEVNULL,
         )
@@ -648,18 +780,17 @@ def run_self_test() -> int:
                 sys.executable,
                 str(script),
                 "wait-verdict",
-                "--bus-dir",
-                str(bus),
                 "--slice",
-                "t32_1_mol",
+                "t32_2_render",
                 "--round",
                 "1",
                 "--head",
-                head1,
+                head2,
                 "--timeout",
                 "2",
                 "--json",
             ],
+            cwd=str(wt2),
             check=True,
             stdout=subprocess.PIPE,
             text=True,
@@ -667,16 +798,13 @@ def run_self_test() -> int:
         wv_data = json.loads(wv.stdout)
         assert wv_data["commit"] == "GO" and wv_data["release"] == "NO_GO", wv_data
 
-        # 3. HEAD mismatch rejected
         bad_head = subprocess.run(
             [
                 sys.executable,
                 str(script),
                 "wait-verdict",
-                "--bus-dir",
-                str(bus),
                 "--slice",
-                "t32_1_mol",
+                "t32_2_render",
                 "--round",
                 "1",
                 "--head",
@@ -684,68 +812,27 @@ def run_self_test() -> int:
                 "--timeout",
                 "1",
             ],
+            cwd=str(main_repo),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
         assert bad_head.returncode == 6, bad_head
 
-        # 4. Multi-slice discovery picks up t32_2_render after t32_1_mol is answered
-        wh2 = subprocess.run(
-            [
-                sys.executable,
-                str(script),
-                "wait-handoff",
-                "--bus-dir",
-                str(bus),
-                "--timeout",
-                "2",
-                "--json",
-            ],
-            check=True,
-            stdout=subprocess.PIPE,
-            text=True,
-        )
-        assert json.loads(wh2.stdout)["slice"] == "t32_2_render"
-
-        # 5. TREE_DRIFT detection on dirty worktree
-        (wt2 / "a.txt").write_text("dirty\n", encoding="utf-8")
-        drift = subprocess.run(
-            [
-                sys.executable,
-                str(script),
-                "wait-handoff",
-                "--bus-dir",
-                str(bus),
-                "--slice",
-                "t32_2_render",
-                "--timeout",
-                "1",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        assert drift.returncode == 4 and "TREE_DRIFT" in drift.stderr, drift
-
-        # 6. status shows both slices accurately
+        # 6. status + zero leaked temp files
         st = subprocess.run(
-            [sys.executable, str(script), "status", "--bus-dir", str(bus), "--json"],
+            [sys.executable, str(script), "status", "--json"],
+            cwd=str(main_repo),
             check=True,
             stdout=subprocess.PIPE,
             text=True,
         )
-        st_data = json.loads(st.stdout)
-        by_slice = {r["slice"]: r for r in st_data["slices"]}
-        assert by_slice["t32_1_mol"]["pending_rounds"] == []
-        assert by_slice["t32_2_render"]["pending_rounds"] == ["R1"]
-        assert head2 in (bus / "t32_2_render" / "HANDOFF_R1.md").read_text(encoding="utf-8")
+        by_slice = {r["slice"]: r for r in json.loads(st.stdout)["slices"]}
+        assert by_slice["t32_1_mol"]["pending_rounds"] == ["R1"]
+        assert by_slice["t32_2_render"]["pending_rounds"] == []
+        assert not list(expected_bus.rglob("*.tmp.*"))
 
-        # 7. Ensure no temp files leaked
-        leftover_tmp = list(bus.rglob("*.tmp.*"))
-        assert not leftover_tmp, f"leaked tmp files: {leftover_tmp}"
-
-    print("review_bus.py self-tests passed (7/7 checks)")
+    print("review_bus.py self-tests passed (6/6 worktree/merge-base/multi-slice checks)")
     return 0
 
 
@@ -761,14 +848,19 @@ def build_parser() -> argparse.ArgumentParser:
     eh.add_argument("--base", default="main")
     eh.add_argument("--summary", default="")
     eh.add_argument("--summary-file", default="")
+    eh.add_argument("--files-read", default="")
+    eh.add_argument("--files-read-file", default="")
     eh.add_argument("--smoke-cmd", default="")
     eh.add_argument("--gates-file", default="")
-    eh.add_argument("--bus-dir", default=DEFAULT_BUS_DIR)
+    eh.add_argument("--bus-dir", default=None)
     eh.add_argument("--allow-dirty", action="store_true")
     eh.add_argument("--json", action="store_true")
 
-    wh = sub.add_parser("wait-handoff", help="Wait for an unreviewed HANDOFF_R<N>.md and verify tree integrity.")
-    wh.add_argument("--bus-dir", default=DEFAULT_BUS_DIR)
+    wh = sub.add_parser(
+        "wait-handoff",
+        help="Wait for unreviewed HANDOFF_R<N>.md files and verify tree integrity across all pending slices.",
+    )
+    wh.add_argument("--bus-dir", default=None)
     wh.add_argument("--slice", default=None)
     wh.add_argument("--round", default=None, type=int)
     wh.add_argument("--poll", default=2.0, type=float)
@@ -784,7 +876,7 @@ def build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--body", default="")
     ev.add_argument("--body-file", default="")
     ev.add_argument("--decision-required", action="store_true")
-    ev.add_argument("--bus-dir", default=DEFAULT_BUS_DIR)
+    ev.add_argument("--bus-dir", default=None)
     ev.add_argument("--json", action="store_true")
 
     wv = sub.add_parser("wait-verdict", help="Wait for VERDICT_R<N>.md matching slice, round, and optional HEAD.")
@@ -793,11 +885,11 @@ def build_parser() -> argparse.ArgumentParser:
     wv.add_argument("--head", default=None)
     wv.add_argument("--poll", default=2.0, type=float)
     wv.add_argument("--timeout", default=0.0, type=float)
-    wv.add_argument("--bus-dir", default=DEFAULT_BUS_DIR)
+    wv.add_argument("--bus-dir", default=None)
     wv.add_argument("--json", action="store_true")
 
     st = sub.add_parser("status", help="List all slices, latest handoffs/verdicts, and pending reviews.")
-    st.add_argument("--bus-dir", default=DEFAULT_BUS_DIR)
+    st.add_argument("--bus-dir", default=None)
     st.add_argument("--json", action="store_true")
 
     return p

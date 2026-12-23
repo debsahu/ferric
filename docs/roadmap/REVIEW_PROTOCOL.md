@@ -82,11 +82,11 @@ When Claude returns a review on a task or phase bundle:
 
 ## 5. Automated Atomic File-Bus Review Loop (`scripts/review_bus.py`)
 
-For multi-slice parallel development with an interactive external reviewer (e.g., a Claude Haiku watcher paired with an interactive Claude reviewer session), `scripts/review_bus.py` provides a stdlib-only, zero-copy-paste atomic handoff bus under `data/private/review_bus/<slice>/` (git-ignored).
+For multi-slice parallel development with an interactive external reviewer (e.g., a Claude Haiku watcher paired with an interactive Claude reviewer session), `scripts/review_bus.py` provides a stdlib-only, zero-copy-paste atomic handoff bus. By default, `--bus-dir` resolves via `git rev-parse --git-common-dir` to the **main checkout's** `data/private/review_bus/<slice>/` (git-ignored), so running from any linked swarm worktree always lands in the shared bus.
 
-Every message is written via `.tmp.<pid>` -> `fsync()` -> `os.replace()` with a strict Line-1 sentinel:
+Every message is written via `.tmp.<pid>` -> `fsync()` -> `os.replace()` with a strict Line-1 sentinel (where `base` is resolved to the **immutable `merge-base` SHA**, so advancing `main` never triggers false `TREE_DRIFT`):
 - **Gemini -> Claude (`HANDOFF_R<N>.md`):**
-  `<!-- GEMINI-HANDOFF-READY <slice>-r<N> head=<sha40> diff_sha1=<sha40> base=<base> worktree=<abs_path> -->`
+  `<!-- GEMINI-HANDOFF-READY <slice>-r<N> head=<sha40> diff_sha1=<sha40> base=<base_sha40> worktree=<abs_path> -->`
 - **Claude -> Gemini (`VERDICT_R<N>.md`):**
   `<!-- CLAUDE-REVIEW-COMPLETE <slice>-r<N> commit=GO|NO_GO release=GO|NO_GO head=<sha> [decision_required=true] -->`
 
@@ -96,10 +96,11 @@ Every message is written via `.tmp.<pid>` -> `fsync()` -> `os.replace()` with a 
 # Emit a frozen handoff bundle (refuses dirty worktrees unless --allow-dirty):
 python3 scripts/review_bus.py emit-handoff \
   --slice t32_1_chem_mol --round 1 --worktree /abs/path/to/worktree --base main \
-  --summary-file /tmp/summary.md --smoke-cmd "cargo test -p nmr-core --test chem_mol_tests"
+  --summary-file /tmp/summary.md --files-read-file /tmp/files_read.txt \
+  --smoke-cmd "cargo test -p nmr-core --test chem_mol_tests"
 
-# Haiku watcher (watches all slices in parallel, verifies clean HEAD & diff_sha1):
-python3 scripts/review_bus.py wait-handoff --bus-dir data/private/review_bus
+# Haiku watcher (evaluates ALL pending slices; drifted slices never block healthy ones):
+python3 scripts/review_bus.py wait-handoff
 
 # Claude writes verdict atomically once review finishes:
 python3 scripts/review_bus.py emit-verdict \
@@ -113,12 +114,13 @@ python3 scripts/review_bus.py wait-verdict \
 # Overview of all slices and pending review rounds:
 python3 scripts/review_bus.py status
 
-# Built-in end-to-end verification:
+# Built-in end-to-end verification (real git worktrees, advancing main, multi-slice drift):
 python3 scripts/review_bus.py --self-test
 ```
 
 ### Adversarial Charter & Guardrails
 - Any `--smoke-cmd` or test list in `HANDOFF_R<N>.md` is strictly an **optional starting point** — reviewers should probe adversarially beyond what Gemini wrote.
-- Reviewers and watchers are read-only on frozen worktrees (`wait-handoff` exits `4` with `TREE_DRIFT` if `HEAD`, `diff_sha1`, or cleanliness drifts).
+- Clean-room slices MUST record the exact list of files read by the fresh implementer via `--files-read-file` (or `--files-read`).
+- Reviewers and watchers are read-only on frozen worktrees (`wait-handoff` reports drifted slices separately and exits `4` only when zero healthy slices are ready).
 - Automated loops stop on `commit=GO release=GO` or `decision_required=true`; never auto-merge, bump versions, tag, or push without maintainer approval.
 - Debug test suites use `[profile.dev]` `opt-level = 1` (`opt-level = 2` for dependencies) while keeping `debug-assertions = true` and `overflow-checks = true`, cutting full debug runtime substantially without weakening safety checks.
