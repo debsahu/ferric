@@ -238,9 +238,9 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
                 };
 
                 if let Some(rc) = open_rings.remove(&digit) {
-                    let bond_to_use = match (rc.bond, pending_bond) {
-                        (PendingBondKind::None, p) => p,
-                        (p, PendingBondKind::None) => p,
+                    let (from_at, to_at, bond_to_use) = match (rc.bond, pending_bond) {
+                        (PendingBondKind::None, p) => (a, rc.atom, p),
+                        (p, PendingBondKind::None) => (rc.atom, a, p),
                         (p1, p2) => {
                             if p1 != p2
                                 && !matches!(
@@ -253,13 +253,13 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
                                     "Conflicting ring-closure bond orders in SMILES",
                                 ));
                             }
-                            p1
+                            (rc.atom, a, p1)
                         }
                     };
                     add_bond_between(
                         &mut mol,
-                        rc.atom,
-                        a,
+                        from_at,
+                        to_at,
                         bond_to_use,
                         &mut seen_pairs,
                         &mut dir_bonds,
@@ -1019,10 +1019,7 @@ fn write_component_canonical_smiles(orig: &Molecule) -> String {
         refine_wl(&mol, &adj, &arom.aromatic_atoms, &mut r);
 
         if n <= 40 {
-            // For small/medium molecules, explore tied refinements (up to a bounded budget)
-            // so even highly symmetric polycycles/macrocycles (pyrene, [cH-]1cccc1, etc.) are
-            // 100% atom-order independent!
-            let mut budget = 64usize;
+            let mut budget = 256usize;
             explore_canonical_ties(
                 &mol,
                 &adj,
@@ -1076,7 +1073,8 @@ fn pyramid_for_smiles(
             Some(list)
         } else if adj[center].len() == 3
             && ih == 0
-            && matches!((atom.z, atom.formal_charge), (16, 0) | (34, 0) | (15, 0))
+            && (matches!((atom.z, atom.formal_charge), (16, 0) | (34, 0) | (15, 0))
+                || (atom.z == 7 && atom.formal_charge == 0 && atom.parity.is_some()))
         {
             Some([
                 adj[center][0].0,
@@ -1344,15 +1342,44 @@ fn assign_ez_bond_directions(
             continue;
         }
 
-        // Helper: given desired Cis/Trans relation between (ra, rc), compute relative sign:
+        let swapped = a != b.a;
+        // Helper: given desired Cis/Trans relation between (ra on a, rc on c), compute relative sign:
         // For `ra -> a = c -> rc`:
         //   - Same sign on `(ra, a)` and `(c, rc)` => Trans (`ra/a=c/rc` or `ra\a=c\rc`)
         //   - Opposite sign => Cis (`ra/a=c\rc` or `ra\a=c/rc`)
         let desired_rel = |ra: usize, rc: usize| -> i8 {
             let same_side = match b.double_geometry {
-                DoubleBondGeometry::Cis { ref_a, ref_b } => (ref_a == ra) == (ref_b == rc),
-                DoubleBondGeometry::Trans { ref_a, ref_b } => (ref_a == ra) != (ref_b == rc),
-                _ => matches!(ez, CipBondDescriptor::Z),
+                DoubleBondGeometry::Cis { ref_a, ref_b } => {
+                    let (ea, ec) = if swapped {
+                        (ref_b, ref_a)
+                    } else {
+                        (ref_a, ref_b)
+                    };
+                    (ea == ra) == (ec == rc)
+                }
+                DoubleBondGeometry::Trans { ref_a, ref_b } => {
+                    let (ea, ec) = if swapped {
+                        (ref_b, ref_a)
+                    } else {
+                        (ref_a, ref_b)
+                    };
+                    (ea == ra) != (ec == rc)
+                }
+                DoubleBondGeometry::Auto => {
+                    // Derive side directly from 2D coords for (ra, rc) relative to a->c.
+                    let vx = mol.atoms[c].x - mol.atoms[a].x;
+                    let vy = mol.atoms[c].y - mol.atoms[a].y;
+                    let sa = vx * (mol.atoms[ra].y - mol.atoms[a].y)
+                        - vy * (mol.atoms[ra].x - mol.atoms[a].x);
+                    let sc = vx * (mol.atoms[rc].y - mol.atoms[c].y)
+                        - vy * (mol.atoms[rc].x - mol.atoms[c].x);
+                    if (sa * sc).abs() > 1e-8 {
+                        sa * sc > 0.0
+                    } else {
+                        matches!(ez, CipBondDescriptor::Z)
+                    }
+                }
+                DoubleBondGeometry::Either => return 1,
             };
             if same_side {
                 -1

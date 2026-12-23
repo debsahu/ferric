@@ -213,6 +213,8 @@ pub fn clean_2d_with_bond_length(mol: &mut Molecule, bond_length: f64) {
         if comp.len() <= 250 {
             enforce_double_bond_geometry(mol, &adj, &comp_set, &mut pos);
             relax_component_2d(mol, &comp, bl, &atom_rings, &mut pos);
+            // Re-enforce after relaxation so long chains (e.g., fatty acids) never flip Z <-> E.
+            enforce_double_bond_geometry(mol, &adj, &comp_set, &mut pos);
         }
 
         let mut min_x = f64::INFINITY;

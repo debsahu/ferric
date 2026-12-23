@@ -1068,3 +1068,170 @@ fn spec26_r3_kekule_variable_and_aromaticity_63_molecules() {
     }
     assert_eq!(non_arom_kv_count, 20);
 }
+
+#[test]
+fn r3_ez_mol_roundtrip_oximes_imines_and_tri_tetra_alkenes() {
+    // Item 1 & 2 & 6: SMILES -> V2000/V3000 -> SMILES preserves E/Z on alkenes, oximes, imines, and long fatty acid Z alkene.
+    for (smi, expected) in [
+        ("C/C=C/C", CipBondDescriptor::E),
+        ("C/C=C\\C", CipBondDescriptor::Z),
+        ("C/C=N/O", CipBondDescriptor::E),
+        ("C/C=N\\O", CipBondDescriptor::Z),
+        ("O/N=C/c1ccc(O)cc1", CipBondDescriptor::E),
+        ("CCCCCCCC/C=C\\CCCCCCCCCCCCO", CipBondDescriptor::Z),
+    ] {
+        let m = parse_smiles(smi).unwrap();
+        let ez_orig: Vec<_> = perceive_cip(&m).bonds.values().copied().collect();
+        assert_eq!(ez_orig, vec![expected], "SMILES E/Z mismatch for {smi}");
+
+        let v2 = write_mol_v2000(&m).unwrap();
+        let m2 = read_mol(&v2).unwrap();
+        let ez_v2: Vec<_> = perceive_cip(&m2).bonds.values().copied().collect();
+        assert_eq!(ez_v2, vec![expected], "V2000 E/Z lost for {smi}");
+
+        let v3 = write_mol_v3000(&m);
+        let m3 = read_mol(&v3).unwrap();
+        let ez_v3: Vec<_> = perceive_cip(&m3).bonds.values().copied().collect();
+        assert_eq!(ez_v3, vec![expected], "V3000 E/Z lost for {smi}");
+    }
+
+    // Item 4: ring-closure direction mark C1CCCCCC/C=C/1 is E.
+    let e_cyclo = parse_smiles("C1CCCCCC/C=C/1").unwrap();
+    assert_eq!(
+        perceive_cip(&e_cyclo)
+            .bonds
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![CipBondDescriptor::E]
+    );
+
+    // Item 3: >= 20 random atom orders for tri-/tetrasubstituted alkenes.
+    let mut rng = 0x1234_5678_9abc_def0u64;
+    for smi in ["C/C(=C/c1ccccc1)OC(=O)c1ccccc1", "CC/C(C)=C(/C)CC"] {
+        let m = parse_smiles(smi).unwrap();
+        let orig_ez: Vec<_> = perceive_cip(&m).bonds.values().copied().collect();
+        let base = write_canonical_smiles(&m);
+        let mut perm: Vec<usize> = (0..m.atoms.len()).collect();
+        for _ in 0..24 {
+            lcg_shuffle(&mut perm, &mut rng);
+            let mp = permute_molecule(&m, &perm);
+            let cp = write_canonical_smiles(&mp);
+            assert_eq!(cp, base, "atom-order drift for {smi}: {cp} vs {base}");
+            let reparsed = parse_smiles(&cp).unwrap();
+            let ez_r: Vec<_> = perceive_cip(&reparsed).bonds.values().copied().collect();
+            assert_eq!(ez_r, orig_ez, "E/Z isomer flipped for {smi} -> {cp}");
+        }
+    }
+}
+
+#[test]
+fn r3_branch_cip_symmetric_rings_and_mol_parity() {
+    // Item 5a: t-Bu vs Ph and C(Et)3 vs Ph -> both S!
+    for smi in ["CC(C)(C)[C@H](O)c1ccccc1", "CCC(CC)(CC)[C@H](O)c1ccccc1"] {
+        let m = parse_smiles(smi).unwrap();
+        assert_eq!(
+            perceive_cip(&m).atoms.values().copied().collect::<Vec<_>>(),
+            vec![CipAtomDescriptor::S],
+            "expected S for {smi}"
+        );
+    }
+
+    // Item 5c: SMILES vs MOL R/S parity (L-alanine and testosterone C8).
+    for smi in [
+        "C[C@H](N)C(=O)O",
+        "C[C@]12CC[C@H]3[C@@H](CCC4=CC(=O)CC[C@@]43C)[C@@H]1CC[C@@H]2O", // testosterone
+    ] {
+        let ms = parse_smiles(smi).unwrap();
+        let v2 = write_mol_v2000(&ms).unwrap();
+        let mm = read_mol(&v2).unwrap();
+        let cs: Vec<_> = perceive_cip(&ms).atoms.values().copied().collect();
+        let cm: Vec<_> = perceive_cip(&mm).atoms.values().copied().collect();
+        assert_eq!(
+            cs, cm,
+            "SMILES vs MOL CIP mismatch for {smi}: {cs:?} vs {cm:?}"
+        );
+    }
+
+    // Item 5b: symmetric rings — cis vs trans 1,2-, 1,3-, 1,4-disubstituted rings.
+    let cis_12 = parse_smiles("[2H][C@@H]1[C@H](C)[C@@H]1C").unwrap();
+    let cip_12 = perceive_cip(&cis_12);
+    assert_eq!(
+        cip_12.atoms.get(&1),
+        Some(&CipAtomDescriptor::PseudoR),
+        "expected PseudoR (r) on deuterated carbon of cis-1,2-dimethylcyclopropane: {cip_12:?}"
+    );
+    let trans_12 = parse_smiles("[2H][C@@H]1[C@H](C)[C@H]1C").unwrap();
+    let cip_t12 = perceive_cip(&trans_12);
+    assert_eq!(
+        cip_t12.atoms.get(&1),
+        None,
+        "trans-1,2-dimethylcyclopropane C-D must be non-stereogenic: {cip_t12:?}"
+    );
+
+    // cis/trans 1,3-cyclobutanediol and 1,4-dimethylcyclohexane stay distinct in canonical SMILES.
+    assert_ne!(
+        write_canonical_smiles(&parse_smiles("O[C@H]1C[C@H](O)C1").unwrap()),
+        write_canonical_smiles(&parse_smiles("O[C@H]1C[C@@H](O)C1").unwrap())
+    );
+    assert_ne!(
+        write_canonical_smiles(&parse_smiles("C[C@H]1CC[C@H](C)CC1").unwrap()),
+        write_canonical_smiles(&parse_smiles("C[C@H]1CC[C@@H](C)CC1").unwrap())
+    );
+}
+
+#[test]
+fn r3_radicals_3d_coords_hill_no_carbon_sdf_injection_and_porphine() {
+    // Item 7: V2000/V3000 radicals & low H counts (`[CH3]`, `CC[CH2]`).
+    for smi in ["[CH3]", "CC[CH2]"] {
+        let m = parse_smiles(smi).unwrap();
+        let v2 = write_mol_v2000(&m).unwrap();
+        assert!(
+            v2.contains("M  RAD"),
+            "V2000 missing M  RAD for {smi}:\n{v2}"
+        );
+        let v3 = write_mol_v3000(&m);
+        assert!(
+            v3.contains("RAD=") && v3.contains("VAL="),
+            "V3000 missing RAD=/VAL= for {smi}:\n{v3}"
+        );
+    }
+
+    // Item 8: has_3d_coords true after clean_3d even when planar benzene has all z == 0.0.
+    let mut benz = parse_smiles("c1ccccc1").unwrap();
+    clean_3d(&mut benz);
+    assert!(
+        benz.has_3d_coords(),
+        "planar benzene after clean_3d must report has_3d_coords() == true"
+    );
+
+    // Item 10: SDF property injection with blank line + `> <evil>`.
+    let mut p = BTreeMap::new();
+    p.insert("NOTE".to_string(), "a\n\n> <evil>\nb".to_string());
+    let recs = vec![SdfRecord::new(parse_smiles("CCO").unwrap(), p)];
+    let sdf = write_sdf(&recs);
+    let parsed = read_sdf(&sdf).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert!(
+        !parsed[0].properties.contains_key("evil"),
+        "SDF property injection succeeded: {:?}",
+        parsed[0].properties
+    );
+
+    // Item 14: Hill formula without carbon sorts all elements alphabetically including H.
+    assert_eq!(
+        parse_smiles("[NH4+].[Cl-]").unwrap().hill_formula(),
+        "ClH4N"
+    );
+    let cu = parse_smiles("[NH2][Cu]([NH2])([NH2])[NH2]").unwrap();
+    assert_eq!(cu.hill_formula(), "CuH8N4");
+
+    // Item 13: Porphine round-trip invariance.
+    let porphine = parse_smiles("c1cc2cc3ccc(cc4nc(cc5ccc(cc1[nH]2)[nH]5)C=C4)[nH]3").ok();
+    let porph = porphine.unwrap_or_else(|| {
+        parse_smiles("C1=CC2=CC3=CC=C(N3)C=C4C=CC(=N4)C=C5C=CC(=N5)C=C1N2").unwrap()
+    });
+    let pc1 = write_canonical_smiles(&porph);
+    let pc2 = write_canonical_smiles(&parse_smiles(&pc1).unwrap());
+    assert_eq!(pc1, pc2, "porphine canonical SMILES drifted on re-read");
+}

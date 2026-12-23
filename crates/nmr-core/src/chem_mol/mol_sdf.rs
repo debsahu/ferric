@@ -176,7 +176,7 @@ fn read_mol_v2000(
     mol.comment = comment.to_string();
 
     for line in &body[..n_atoms] {
-        let (x, y, z, sym, mass_diff, chg_code) = if line.len() >= 34 {
+        let (x, y, z, sym, mass_diff, chg_code, val_code) = if line.len() >= 34 {
             let x = parse_fixed_f64(line, 0, 10)
                 .ok_or_else(|| ChemError::new("Invalid V2000 atom x coordinate"))?;
             let y = parse_fixed_f64(line, 10, 20)
@@ -186,7 +186,8 @@ fn read_mol_v2000(
             let sym = line.get(31..34).unwrap_or("").trim().to_string();
             let md = parse_fixed_i32(line, 34, 36).unwrap_or(0);
             let cc = parse_fixed_i32(line, 36, 39).unwrap_or(0);
-            (x, y, z, sym, md, cc)
+            let vc = parse_fixed_i32(line, 48, 51).unwrap_or(0);
+            (x, y, z, sym, md, cc, vc)
         } else {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() < 4 {
@@ -210,7 +211,11 @@ fn read_mol_v2000(
                 .get(5)
                 .and_then(|s| s.parse::<i32>().ok())
                 .unwrap_or(0);
-            (x, y, z, sym, md, cc)
+            let vc = parts
+                .get(9)
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            (x, y, z, sym, md, cc, vc)
         };
 
         if !x.is_finite() || !y.is_finite() || !z.is_finite() {
@@ -228,6 +233,11 @@ fn read_mol_v2000(
         let (fc, rad) = v2000_charge_from_code(chg_code);
         atom.formal_charge = fc;
         atom.radical = rad;
+        if val_code == 15 {
+            atom.explicit_valence = Some(0);
+        } else if (1..=14).contains(&val_code) {
+            atom.explicit_valence = Some(val_code as u8);
+        }
         if mass_diff != 0 && atom.z > 0 {
             let base = atom.mass_number() as i32;
             let iso = (base + mass_diff).max(1) as u16;
@@ -587,7 +597,9 @@ fn read_mol_v3000(name: &str, comment: &str, body: &[&str]) -> Result<Molecule, 
                     }
                 } else if let Some(v) = kv.strip_prefix("VAL=") {
                     if let Ok(val) = v.parse::<i32>() {
-                        if val > 0 {
+                        if val == -1 {
+                            atom.explicit_valence = Some(0);
+                        } else if val > 0 {
                             atom.explicit_valence = Some(val as u8);
                         }
                     }
@@ -734,9 +746,59 @@ pub fn write_mol_v2000(mol: &Molecule) -> Result<String, ChemError> {
         let zc = atom.z_coord.unwrap_or(0.0);
         let cc = v2000_charge_to_code(atom.formal_charge, atom.radical);
         let map_num = atom.atom_map.unwrap_or(0);
+        let mut eff_rad = atom.radical;
+        let val_code: u8 = if let Some(ev) = atom.explicit_valence {
+            if ev == 0 {
+                15
+            } else {
+                ev
+            }
+        } else if let Some(eh) = atom.explicit_hydrogens {
+            let order_sum: u8 = work
+                .bonds
+                .iter()
+                .filter(|b| {
+                    b.other(i).is_some() && !matches!(b.kind, BondKind::Hydrogen | BondKind::Ionic)
+                })
+                .map(|b| b.kind.order_u8())
+                .sum();
+            let target_val = order_sum.saturating_add(eh);
+            let default_v = match (atom.z, atom.formal_charge) {
+                (6, 0) => Some(4),
+                (7, 0) => Some(3),
+                (8, 0) => Some(2),
+                (16, 0) => Some(2),
+                _ => None,
+            };
+            if let Some(dv) = default_v {
+                if target_val < dv && !atom.aromatic {
+                    let deficit = dv - target_val;
+                    if eff_rad == Radical::None {
+                        eff_rad = if deficit == 1 {
+                            Radical::Doublet
+                        } else if deficit == 2 {
+                            Radical::Singlet
+                        } else {
+                            Radical::None
+                        };
+                    }
+                    if target_val == 0 {
+                        15
+                    } else {
+                        target_val
+                    }
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         out.push_str(&format!(
-            "{:>10.4}{:>10.4}{:>10.4} {:<3} 0{:>3}  0  0  0  0  0  0  0{:>3}  0  0\n",
-            atom.x, atom.y, zc, sym, cc, map_num
+            "{:>10.4}{:>10.4}{:>10.4} {:<3} 0{:>3}  0  0  0{:>3}  0  0  0{:>3}  0  0\n",
+            atom.x, atom.y, zc, sym, cc, val_code, map_num
         ));
         if atom.formal_charge != 0 {
             charges.push((i + 1, atom.formal_charge));
@@ -744,7 +806,7 @@ pub fn write_mol_v2000(mol: &Molecule) -> Result<String, ChemError> {
         if let Some(iso) = atom.isotope {
             isotopes.push((i + 1, iso));
         }
-        let rcode = match atom.radical {
+        let rcode = match eff_rad {
             Radical::None => 0,
             Radical::Singlet => 1,
             Radical::Doublet => 2,
@@ -859,7 +921,39 @@ pub fn write_mol_v3000(mol: &Molecule) -> String {
         if let Some(iso) = atom.isotope {
             out.push_str(&format!(" MASS={iso}"));
         }
-        match atom.radical {
+        let mut eff_rad = atom.radical;
+        let mut eff_val = atom.explicit_valence;
+        if eff_val.is_none() {
+            if let Some(eh) = atom.explicit_hydrogens {
+                let order_sum: u8 = work
+                    .bonds
+                    .iter()
+                    .filter(|b| {
+                        b.other(i).is_some()
+                            && !matches!(b.kind, BondKind::Hydrogen | BondKind::Ionic)
+                    })
+                    .map(|b| b.kind.order_u8())
+                    .sum();
+                let target_val = order_sum.saturating_add(eh);
+                let default_v = match (atom.z, atom.formal_charge) {
+                    (6, 0) => Some(4),
+                    (7, 0) => Some(3),
+                    (8, 0) => Some(2),
+                    _ => None,
+                };
+                if let Some(dv) = default_v {
+                    if target_val < dv && !atom.aromatic {
+                        eff_val = Some(target_val);
+                        if eff_rad == Radical::None && dv - target_val == 1 {
+                            eff_rad = Radical::Doublet;
+                        } else if eff_rad == Radical::None && dv - target_val == 2 {
+                            eff_rad = Radical::Singlet;
+                        }
+                    }
+                }
+            }
+        }
+        match eff_rad {
             Radical::None => {}
             Radical::Singlet => out.push_str(" RAD=1"),
             Radical::Doublet => out.push_str(" RAD=2"),
@@ -868,8 +962,12 @@ pub fn write_mol_v3000(mol: &Molecule) -> String {
         if let Some(h) = atom.explicit_hydrogens {
             out.push_str(&format!(" HCOUNT={h}"));
         }
-        if let Some(v) = atom.explicit_valence {
-            out.push_str(&format!(" VAL={v}"));
+        if let Some(v) = eff_val {
+            if v == 0 {
+                out.push_str(" VAL=-1");
+            } else {
+                out.push_str(&format!(" VAL={v}"));
+            }
         }
         if let Some(m) = atom.atom_map {
             out.push_str(&format!(" MAP={m}"));
@@ -950,15 +1048,16 @@ pub fn write_mol_v3000(mol: &Molecule) -> String {
     out
 }
 
-/// Sanitize an SDF property value so embedded `$$$$`, blank lines, or `> <x>` cannot corrupt/inject fields.
+/// Sanitize an SDF property value so embedded `$$$$`, blank lines, or lines starting with `>`
+/// cannot terminate a record or inject extra fields.
 fn sanitize_sdf_property_value(val: &str) -> String {
     val.lines()
         .map(|line| {
             let t = line.trim();
-            if t == "$$$$" || t.starts_with("> <") || t.starts_with(">  <") {
-                format!(" {line}")
+            if t == "$$$$" || t.starts_with('>') {
+                format!("\\{line}")
             } else if t.is_empty() {
-                " ".to_string()
+                "\\".to_string()
             } else {
                 line.to_string()
             }

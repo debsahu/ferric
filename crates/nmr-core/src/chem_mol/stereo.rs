@@ -1733,23 +1733,24 @@ impl CipGraph {
     fn from_molecule(mol: &Molecule) -> Self {
         let n = mol.atoms.len();
         let ring_bonds = perceive_ring_bonds(mol);
-        let arom = perceive_aromaticity(mol);
+        // Kekulize a working copy for CIP digraph expansion so aromatic carbons receive exact
+        // integer bond orders (e.g. phenyl C = [6, 6, 6], NOT [6, 6, 3, 3]), fixing t-Bu vs Ph!
+        let mut kek = mol.clone();
+        if kek.bonds.iter().any(|b| b.kind == BondKind::Aromatic) {
+            let _ = kekulize(&mut kek);
+        }
         let mut near = vec![Vec::new(); n];
         let mut implicit_h = vec![0u8; n];
         let mut z = vec![0.0; n];
         let mut mass = vec![0.0; n];
-        let mut mancude_dup = vec![None; n];
+        let mancude_dup = vec![None; n];
 
         for (i, atom) in mol.atoms.iter().enumerate() {
             implicit_h[i] = mol.implicit_hydrogens(i);
             z[i] = atom.z as f64;
             mass[i] = atom.mass_number() as f64;
-            if arom.aromatic_atoms[i] {
-                // Fractional duplicate weight for Kekulé-invariant Rule 1b comparisons.
-                mancude_dup[i] = Some((atom.z as f64, atom.mass_number() as f64));
-            }
         }
-        for b in &mol.bonds {
+        for b in &kek.bonds {
             if matches!(b.kind, BondKind::Hydrogen | BondKind::Ionic) || b.a >= n || b.b >= n {
                 continue;
             }
@@ -2021,12 +2022,18 @@ fn compare_cip_ligands_pass(a: &CipNode, b: &CipNode, pass: u8) -> Ordering {
             if ga.len() != gb.len() {
                 return ga.len().cmp(&gb.len());
             }
-            // Sub-partition tied nodes by their immediate sorted children vector length/Z
-            // so the highest-ranked branch expands before lower-ranked branches!
+            // Sort tied nodes canonically by full subtree order so branch comparison is
+            // 100% independent of input neighbor order (e.g. testosterone C8).
+            let mut order_a: Vec<usize> = (0..m).collect();
+            let mut order_b: Vec<usize> = (0..m).collect();
+            order_a.sort_by(|&x, &y| compare_cip_subtrees(ga[y], ga[x], pass));
+            order_b.sort_by(|&x, &y| compare_cip_subtrees(gb[y], gb[x], pass));
             for i in 0..m {
-                if !ga[i].children.is_empty() || !gb[i].children.is_empty() {
-                    next_groups_a.push(ga[i].children.iter().collect());
-                    next_groups_b.push(gb[i].children.iter().collect());
+                let na = ga[order_a[i]];
+                let nb = gb[order_b[i]];
+                if !na.children.is_empty() || !nb.children.is_empty() {
+                    next_groups_a.push(na.children.iter().collect());
+                    next_groups_b.push(nb.children.iter().collect());
                 }
             }
         }
@@ -2191,16 +2198,16 @@ fn neighbor_3d_vec(mol: &Molecule, center: usize, nb: usize) -> Option<[f64; 3]>
     Some([dx, dy, dz])
 }
 
-/// Detect whether `center` is a 3-coordinate pyramidal sulfoxide / chiral lone-pair atom.
+/// Detect whether `center` is a 3-coordinate pyramidal sulfoxide, phosphine, or bridgehead nitrogen.
 fn is_chiral_lone_pair_center(mol: &Molecule, g: &CipGraph, center: usize) -> bool {
     let atom = &mol.atoms[center];
     let nbs = &g.near[center];
     if nbs.len() != 3 || g.implicit_h[center] != 0 {
         return false;
     }
-    // Sulfoxide (R-S(=O)-R'), sulfinamide, phosphine, or pyramidal heteroatom.
     matches!((atom.z, atom.formal_charge), (16, 0) | (34, 0) | (15, 0))
         || (atom.z == 16 && atom.formal_charge == 1)
+        || (atom.z == 7 && atom.formal_charge == 0 && atom.parity.is_some())
 }
 
 /// Perceive the oriented tetrahedral pyramid `[a0, a1, a2, a3]` around `center` such that
@@ -2348,14 +2355,22 @@ pub(crate) fn is_double_bond_stereogenic(mol: &Molecule, bi: usize) -> bool {
         return false;
     }
     let g = CipGraph::from_molecule(mol);
-    let check_end = |end: usize, other: usize| -> bool {
-        let mut ligs: Vec<usize> = g.near[end]
+    // Helper: ligands on double-bond endpoint (adds lone pair sentinel for neutral N imines/oximes!).
+    let double_bond_ligs = |mol: &Molecule, g: &CipGraph, end: usize, other: usize| -> Vec<usize> {
+        let mut v: Vec<usize> = g.near[end]
             .iter()
             .filter_map(|&(nb, _)| if nb != other { Some(nb) } else { None })
             .collect();
         for _ in 0..g.implicit_h[end] {
-            ligs.push(usize::MAX);
+            v.push(usize::MAX);
         }
+        if v.len() == 1 && mol.atoms[end].z == 7 && mol.atoms[end].formal_charge == 0 {
+            v.push(usize::MAX - 1); // nitrogen lone pair (lowest CIP priority)
+        }
+        v
+    };
+    let check_end = |end: usize, other: usize| -> bool {
+        let ligs = double_bond_ligs(mol, &g, end, other);
         if ligs.len() != 2 {
             return false;
         }
@@ -2373,15 +2388,12 @@ pub fn perceive_cip(mol: &Molecule) -> CipResult {
         return res;
     }
 
-    // Quick exit for large molecules with zero stereo cues (keeps 1,000-atom alkane chains instant).
+    // Quick exit only when there are NO tetrahedral cues AND NO auto/explicit double bonds.
     let has_any_stereo_cue = mol.has_3d_coords()
         || mol.atoms.iter().any(|a| a.parity.is_some())
         || mol.bonds.iter().any(|b| {
             b.kind.is_stereo_display()
-                || matches!(
-                    b.double_geometry,
-                    DoubleBondGeometry::Cis { .. } | DoubleBondGeometry::Trans { .. }
-                )
+                || (b.kind == BondKind::Double && b.double_geometry != DoubleBondGeometry::Either)
         });
     if !has_any_stereo_cue {
         return res;
@@ -2457,7 +2469,10 @@ pub fn perceive_cip(mol: &Molecule) -> CipResult {
         );
     }
 
-    // 2. Double bonds (E/Z).
+    // Check whether molecule has any real non-degenerate coordinates for Auto E/Z perception.
+    let has_coords = !mol.needs_2d_coords();
+
+    // 2. Double bonds (E/Z, including C=N oximes/imines with lone pair sentinel).
     let cov = covalent_edges(mol);
     for (bi, b) in mol.bonds.iter().enumerate() {
         if b.kind != BondKind::Double {
@@ -2469,6 +2484,12 @@ pub fn perceive_cip(mol: &Molecule) -> CipResult {
         if edge_in_cycle_up_to(n, &cov, bi, 7) {
             continue;
         }
+        // Any wavy single bond attached to either endpoint cancels E/Z.
+        if mol.bonds.iter().any(|eb| {
+            eb.kind == BondKind::Wavy && (eb.other(b.a).is_some() || eb.other(b.b).is_some())
+        }) {
+            continue;
+        }
         let ligs_for = |end: usize, other: usize| -> Vec<usize> {
             let mut v: Vec<usize> = g.near[end]
                 .iter()
@@ -2476,6 +2497,10 @@ pub fn perceive_cip(mol: &Molecule) -> CipResult {
                 .collect();
             for _ in 0..g.implicit_h[end] {
                 v.push(usize::MAX);
+            }
+            // Neutral trivalent N on C=N carries a lowest-priority lone pair (oximes/imines).
+            if v.len() == 1 && mol.atoms[end].z == 7 && mol.atoms[end].formal_charge == 0 {
+                v.push(usize::MAX - 1);
             }
             v
         };
@@ -2535,33 +2560,37 @@ pub fn perceive_cip(mol: &Molecule) -> CipResult {
                     Some(CipBondDescriptor::Z)
                 }
             }
-            DoubleBondGeometry::Auto => {
+            DoubleBondGeometry::Auto if has_coords => {
                 let ax = mol.atoms[b.a].x;
                 let ay = mol.atoms[b.a].y;
                 let bx = mol.atoms[b.b].x;
                 let by = mol.atoms[b.b].y;
                 let vx = bx - ax;
                 let vy = by - ay;
-                if vx.hypot(vy) < 1e-6 {
+                let vlen = vx.hypot(vy);
+                if vlen < 1e-6 {
                     None
                 } else {
+                    let is_sentinel = |x: usize| x == usize::MAX || x == usize::MAX - 1;
                     let side_of =
                         |end_x: f64, end_y: f64, nb: usize, other_list: &[usize]| -> Option<f64> {
-                            if nb != usize::MAX {
+                            if !is_sentinel(nb) {
                                 let sx = mol.atoms[nb].x - end_x;
                                 let sy = mol.atoms[nb].y - end_y;
+                                let slen = sx.hypot(sy);
                                 let cross = vx * sy - vy * sx;
-                                if cross.abs() > 1e-6 {
+                                if slen > 1e-6 && cross.abs() > 1e-3 * vlen * slen {
                                     Some(cross)
                                 } else {
                                     None
                                 }
                             } else {
-                                let alt = other_list.iter().copied().find(|&x| x != usize::MAX)?;
+                                let alt = other_list.iter().copied().find(|&x| !is_sentinel(x))?;
                                 let sx = mol.atoms[alt].x - end_x;
                                 let sy = mol.atoms[alt].y - end_y;
+                                let slen = sx.hypot(sy);
                                 let cross = vx * sy - vy * sx;
-                                if cross.abs() > 1e-6 {
+                                if slen > 1e-6 && cross.abs() > 1e-3 * vlen * slen {
                                     Some(-cross)
                                 } else {
                                     None
@@ -2580,7 +2609,7 @@ pub fn perceive_cip(mol: &Molecule) -> CipResult {
                     }
                 }
             }
-            DoubleBondGeometry::Either => None,
+            DoubleBondGeometry::Auto | DoubleBondGeometry::Either => None,
         };
         if let Some(d) = desc {
             res.bonds.insert(bi, d);
@@ -2651,8 +2680,12 @@ pub fn perceive_endo_exo(mol: &Molecule) -> BTreeMap<usize, EndoExoDescriptor> {
     };
     let mid_x = 0.5 * (mol.atoms[bh1].x + mol.atoms[bh2].x);
     let mid_y = 0.5 * (mol.atoms[bh1].y + mol.atoms[bh2].y);
+    let mid_z =
+        0.5 * (mol.atoms[bh1].z_coord.unwrap_or(0.0) + mol.atoms[bh2].z_coord.unwrap_or(0.0));
+    let use_3d = mol.has_3d_coords();
     let bx = mol.atoms[apex].x - mid_x;
     let by = mol.atoms[apex].y - mid_y;
+    let bz = mol.atoms[apex].z_coord.unwrap_or(0.0) - mid_z;
 
     for &ra in &ring_atoms {
         if ra == bh1 || ra == bh2 || ra == apex {
@@ -2663,15 +2696,22 @@ pub fn perceive_endo_exo(mol: &Molecule) -> BTreeMap<usize, EndoExoDescriptor> {
                 continue;
             }
             let kind = mol.bonds[bi].kind;
-            let dot =
-                (mol.atoms[nb].x - mol.atoms[ra].x) * bx + (mol.atoms[nb].y - mol.atoms[ra].y) * by;
+            let dot = if use_3d {
+                (mol.atoms[nb].x - mol.atoms[ra].x) * bx
+                    + (mol.atoms[nb].y - mol.atoms[ra].y) * by
+                    + (mol.atoms[nb].z_coord.unwrap_or(0.0) - mol.atoms[ra].z_coord.unwrap_or(0.0))
+                        * bz
+            } else {
+                (mol.atoms[nb].x - mol.atoms[ra].x) * bx + (mol.atoms[nb].y - mol.atoms[ra].y) * by
+            };
             let desc = match kind {
-                BondKind::WedgeUp => EndoExoDescriptor::Exo,
-                BondKind::HashDown => EndoExoDescriptor::Endo,
+                BondKind::WedgeUp if mol.bonds[bi].a == ra => EndoExoDescriptor::Exo,
+                BondKind::HashDown if mol.bonds[bi].a == ra => EndoExoDescriptor::Endo,
                 _ if dot >= 0.0 => EndoExoDescriptor::Exo,
                 _ => EndoExoDescriptor::Endo,
             };
-            out.insert(nb, desc);
+            // Spec 26 §3.1: key by the ring atom carrying the substituent.
+            out.insert(ra, desc);
         }
     }
     out

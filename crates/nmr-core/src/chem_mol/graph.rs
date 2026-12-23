@@ -577,28 +577,13 @@ impl Molecule {
         (max_x - min_x).hypot(max_y - min_y) < 1e-6
     }
 
-    /// Returns `true` if all atoms have finite `z_coord` values with non-trivial 3D extent.
+    /// Returns `true` if every atom carries a finite `z_coord` (even when all values are `0.0`).
     pub fn has_3d_coords(&self) -> bool {
-        if self.atoms.is_empty() {
-            return false;
-        }
-        let mut min_z = f64::INFINITY;
-        let mut max_z = f64::NEG_INFINITY;
-        for a in &self.atoms {
-            let Some(z) = a.z_coord else {
-                return false;
-            };
-            if !z.is_finite() {
-                return false;
-            }
-            if z < min_z {
-                min_z = z;
-            }
-            if z > max_z {
-                max_z = z;
-            }
-        }
-        (max_z - min_z) > 1e-5
+        !self.atoms.is_empty()
+            && self
+                .atoms
+                .iter()
+                .all(|a| a.z_coord.is_some_and(|z| z.is_finite()))
     }
 
     /// Return connected components as sorted vectors of atom indices.
