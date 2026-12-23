@@ -1628,7 +1628,7 @@ fn ertl_tpsa(
                         (1, 2, 0, 0) => 11.68, // hypervalent nitro N
                         (0, 1, 1, 0) => 13.60, // azide/diazo central N
                         (2, 1, 0, 0) => 11.68,
-                        _ => 0.0,
+                        _ => (30.5 - 8.2 * heavy_nbs.len() as f64 + 1.5 * h as f64).max(0.0),
                     }
                 }
             }
@@ -1648,7 +1648,7 @@ fn ertl_tpsa(
                         }
                         (1, 0, 1) => 20.23,
                         (0, 1, 0) => 17.07,
-                        _ => 0.0,
+                        _ => (28.5 - 8.6 * heavy_nbs.len() as f64 + 1.5 * h as f64).max(0.0),
                     }
                 }
             }
@@ -1772,6 +1772,30 @@ fn count_rotatable_bonds(
         }
         // Exclude RDKit Strict resonance-locked bonds [CD3](=[N,O,S])-!@[#7,O,S!D1].
         if is_resonance_locked(b.a, b.b) || is_resonance_locked(b.b, b.a) {
+            continue;
+        }
+        // Exclude single non-ring bonds between two acyl-hetero carbons:
+        // e.g. oxamide/dithiooxamide/oxalate (`NC(=S)C(N)=S` -> 0, `COC(=O)C(=O)OC` -> 0),
+        // while keeping diketones/dialdehydes (`O=CC=O` -> 1, `CC(=O)C(=O)C` -> 1, benzil -> 3).
+        let is_acyl_het_c = |u: usize| -> bool {
+            if mol.atoms[u].element != "C" || arom_atoms[u] {
+                return false;
+            }
+            let nbs = heavy_nbs(u);
+            if nbs.len() != 3 {
+                return false;
+            }
+            let has_dbl_osn = nbs.iter().any(|&(nb, bi)| {
+                mol.bonds[bi].order == 2
+                    && matches!(mol.atoms[nb].element.as_str(), "O" | "S" | "N")
+            });
+            let has_sgl_ons = nbs.iter().any(|&(nb, bi)| {
+                mol.bonds[bi].order == 1
+                    && matches!(mol.atoms[nb].element.as_str(), "O" | "N" | "S")
+            });
+            has_dbl_osn && has_sgl_ons
+        };
+        if is_acyl_het_c(b.a) && is_acyl_het_c(b.b) {
             continue;
         }
         // Exclude bonds to symmetrical terminal groups (-CF3, -CCl3, -CBr3, -C(CH3)3).
