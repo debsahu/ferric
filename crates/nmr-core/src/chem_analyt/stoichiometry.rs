@@ -869,7 +869,9 @@ pub fn format_stoich_amount(value: f64, field: StoichField) -> String {
             if value >= 1.0 {
                 format!("{value:.3} g")
             } else {
-                format!("{:.2} mg", value * 1e3)
+                let s = format!("{:.2}", value * 1e3);
+                let trimmed = s.strip_suffix(".00").unwrap_or(&s);
+                format!("{trimmed} mg")
             }
         }
         StoichField::Moles => {

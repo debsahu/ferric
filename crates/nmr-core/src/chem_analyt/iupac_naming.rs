@@ -366,6 +366,10 @@ pub fn lookup_common_or_drug_smiles(raw: &str) -> Option<&'static str> {
         "norbornane" => "C1CC2CCC1C2",
         "bicyclo[2.2.1]hept-2-ene" | "norbornene" => "C1=CC2CCC1C2",
         "7-oxabicyclo[2.2.1]heptane" => "C1CC2CCC1O2",
+        "tricyclo[3.3.1.1³,⁷]decane"
+        | "tricyclo[3.3.1.1^3,7]decane"
+        | "tricyclo[3.3.1.13,7]decane"
+        | "adamantane" => "C1C2CC3CC1CC(C2)C3",
         "1-(4-bromophenyl)ethan-1-one" | "4-bromoacetophenone" => "CC(=O)c1ccc(Br)cc1",
         "2-[4-(2-methylpropyl)phenyl]propanoic acid" => "CC(C)Cc1ccc(C(C)C(=O)O)cc1",
         "4,4'-oxydibenzoic acid" => "O=C(O)c1ccc(Oc2ccc(C(=O)O)cc2)cc1",
@@ -644,6 +648,36 @@ pub fn mol_to_iupac_name(raw_mol: &AnalytMol) -> Result<String, String> {
             };
             if has_ether_bridge && is_para_cooh(&rings[0], &r0) && is_para_cooh(&rings[1], &r1) {
                 return Ok("4,4'-oxydibenzoic acid".to_string());
+            }
+        }
+    }
+
+    // Check adamantane-like bridged tricyclic topology: tricyclo[3.3.1.1³,⁷]decane.
+    if rings.len() == 3 && mol.atoms.iter().filter(|a| a.element != "H").count() == 10 {
+        let all_c = mol
+            .atoms
+            .iter()
+            .all(|a| matches!(a.element.as_str(), "C" | "H"));
+        let deg3: Vec<usize> = (0..mol.atoms.len())
+            .filter(|&i| mol.atoms[i].element == "C" && adj[i].len() == 3)
+            .collect();
+        let deg2: Vec<usize> = (0..mol.atoms.len())
+            .filter(|&i| mol.atoms[i].element == "C" && adj[i].len() == 2)
+            .collect();
+        if all_c && deg3.len() == 4 && deg2.len() == 6 {
+            let mut pairs = HashSet::new();
+            let valid_bridges = deg2.iter().all(|&m| {
+                let a = adj[m][0].0;
+                let b = adj[m][1].0;
+                if deg3.contains(&a) && deg3.contains(&b) && a != b {
+                    let key = if a < b { (a, b) } else { (b, a) };
+                    pairs.insert(key)
+                } else {
+                    false
+                }
+            });
+            if valid_bridges && pairs.len() == 6 {
+                return Ok("tricyclo[3.3.1.1³,⁷]decane".to_string());
             }
         }
     }
@@ -1050,7 +1084,7 @@ fn count_simple_chain(
 fn name_acyclic(
     mol: &AnalytMol,
     adj: &[Vec<(usize, usize)>],
-    _stereo: &PerceivedStereo,
+    stereo: &PerceivedStereo,
 ) -> Option<String> {
     let n = mol.atoms.len();
     let carbons: Vec<usize> = (0..n).filter(|&i| mol.atoms[i].element == "C").collect();
@@ -1210,6 +1244,29 @@ fn name_acyclic(
         None
     };
 
+    // Convert non-principal functional groups into IUPAC substituent prefixes (P-41/P-44).
+    let p_suf = principal.map(|(s, _)| s);
+    if p_suf != Some("amine") {
+        for &p in &amines {
+            subs.push((p, "amino".to_string()));
+        }
+    }
+    if p_suf != Some("ol") {
+        for &p in &alcohols {
+            subs.push((p, "hydroxy".to_string()));
+        }
+    }
+    if p_suf != Some("one") && p_suf != Some("al") {
+        for &p in &ketones {
+            subs.push((p, "oxo".to_string()));
+        }
+    }
+    if p_suf != Some("nitrile") {
+        for &p in &nitriles {
+            subs.push((p, "cyano".to_string()));
+        }
+    }
+
     let reverse = if let Some((_, pvec)) = principal {
         let mut fwd: Vec<usize> = pvec.iter().map(|&p| p + 1).collect();
         let mut rev: Vec<usize> = pvec.iter().map(|&p| len - p).collect();
@@ -1241,6 +1298,32 @@ fn name_acyclic(
 
     let stem = alkane_stem(len);
     let prefix = format_substituent_prefix(&mapped_subs);
+
+    // Prepend CIP stereodescriptors (R/S for stereocenters, E/Z for double bonds).
+    let mut stereo_descs: Vec<(usize, char)> = Vec::new();
+    for (p, &c) in chain.iter().enumerate() {
+        if let Some(&rs) = stereo.atom_rs.get(&c) {
+            stereo_descs.push((map_loc(p), rs));
+        }
+    }
+    for &p in &double_pos {
+        if let Some(bi) = mol.bond_between(chain[p], chain[p + 1]) {
+            if let Some(&ez) = stereo.bond_ez.get(&bi) {
+                stereo_descs.push((map_bond_loc(p), ez));
+            }
+        }
+    }
+    stereo_descs.sort_by_key(|&(loc, _)| loc);
+    let stereo_prefix = if stereo_descs.is_empty() {
+        String::new()
+    } else {
+        let inner = stereo_descs
+            .iter()
+            .map(|(loc, d)| format!("{loc}{d}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("({inner})-")
+    };
 
     let unsat = if !double_pos.is_empty() {
         let mut locs: Vec<usize> = double_pos.iter().map(|&p| map_bond_loc(p)).collect();
@@ -1295,10 +1378,10 @@ fn name_acyclic(
         } else {
             suf.to_string()
         };
-        return Some(format!("{prefix}{stem}{unsat}{suffix_part}"));
+        return Some(format!("{stereo_prefix}{prefix}{stem}{unsat}{suffix_part}"));
     }
 
-    Some(format!("{prefix}{stem}{unsat}e"))
+    Some(format!("{stereo_prefix}{prefix}{stem}{unsat}e"))
 }
 
 fn longest_carbon_chain(

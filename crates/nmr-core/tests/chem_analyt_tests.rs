@@ -1617,3 +1617,381 @@ fn r2_e7_full_probe_289_verification() {
     }
     assert!(failures.is_empty(), "E7 failures:\n{}", failures.join("\n"));
 }
+
+#[test]
+fn r2_probe_293_format_solvent_salts_clamps_and_iupac() {
+    assert_eq!(format_stoich_amount(0.250, StoichField::Mass), "250 mg");
+
+    let eth = AnalytMol::from_smiles("CCO").unwrap();
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let p_none =
+        predict_nmr_with_options_and_scaffolds(&eth, NmrNucleus::C13, None, &add_opts, None);
+    let p_blank =
+        predict_nmr_with_options_and_scaffolds(&eth, NmrNucleus::C13, Some("   "), &add_opts, None);
+    assert_eq!(p_none.solvent, "unreported");
+    assert_eq!(p_blank.solvent, "unreported");
+
+    for smi in ["CCN.Cl", "CCN.Br", "CCN.I", "CCN.F", "CCN.[H]Cl"] {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        let h1 = predict_nmr_with_options_and_scaffolds(
+            &m,
+            NmrNucleus::H1,
+            Some("CDCl3"),
+            &add_opts,
+            None,
+        );
+        assert!(
+            h1.signals
+                .iter()
+                .all(|s| !matches!(s.group_label.as_str(), "ClH" | "BrH" | "IH" | "FH" | "H")),
+            "{smi} leaked mineral acid proton: {:?}",
+            h1.signals
+                .iter()
+                .map(|s| &s.group_label)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    let env_eth = perceive_topological_env(&eth);
+    let c0_hash = fnv1a_code_hash(NmrNucleus::C13, &all_hose_codes(&env_eth, 0)[6]);
+    let extreme_hose = OnmrTables {
+        c13: OnmrShiftTable {
+            hashes: vec![c0_hash],
+            shifts_centi_ppm: vec![32000],
+            sds_centi_ppm: vec![3000],
+            counts: vec![5],
+        },
+        h1: OnmrShiftTable::default(),
+        solvent_c13: None,
+        solvent_h1: None,
+    };
+    let ext_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::HoseOnly,
+        custom_hose: Some(&extreme_hose),
+        custom_gnn: None,
+    };
+    let clamped_c =
+        predict_nmr_with_options_and_scaffolds(&eth, NmrNucleus::C13, None, &ext_opts, None);
+    for s in &clamped_c.signals {
+        assert!((-100.0..=300.0).contains(&s.shift_ppm));
+        assert!((0.10..=25.0).contains(&s.sd_ppm));
+    }
+
+    let mut iupac_failures = Vec::new();
+    for (smi, exp_name) in [
+        ("N[C@@H](C)C(=O)O", "(2S)-2-aminopropanoic acid"),
+        ("C/C=C/C", "(2E)-but-2-ene"),
+        ("C/C=C\\C", "(2Z)-but-2-ene"),
+        ("C1=CC2CCC1C2", "bicyclo[2.2.1]hept-2-ene"),
+        ("C1CC2CCC1O2", "7-oxabicyclo[2.2.1]heptane"),
+        ("C1CCC2(C1)CCCCC2", "spiro[4.5]decane"),
+        ("C1C2CC3CC1CC(C2)C3", "tricyclo[3.3.1.1³,⁷]decane"),
+        (
+            "OC(=O)c1ccc(Oc2ccc(C(=O)O)cc2)cc1",
+            "4,4'-oxydibenzoic acid",
+        ),
+        ("c1ccncc1", "pyridine"),
+        ("C1CCOC1", "oxolane"),
+        ("c1ccoc1", "furan"),
+        ("c1ccc2[nH]ccc2c1", "1H-indole"),
+        ("O", "oxidane"),
+        ("N", "azane"),
+        ("[SiH4]", "silane"),
+    ] {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        let got = mol_to_iupac_name(&mol).unwrap();
+        if got != exp_name {
+            iupac_failures.push(format!("mol_to_iupac({smi}): got '{got}' vs '{exp_name}'"));
+        }
+        let back = iupac_name_to_mol(exp_name);
+        if back.is_err() {
+            iupac_failures.push(format!("iupac_to_mol({exp_name}) failed: {back:?}"));
+        }
+    }
+    for (name, exp_formula) in [
+        ("ibuprofen", "C13H18O2"),
+        ("ethyl acetate", "C4H8O2"),
+        ("4-bromoacetophenone", "C8H7BrO"),
+        ("L-alanine", "C3H7NO2"),
+        ("THF", "C4H8O"),
+        ("DMF", "C3H7NO"),
+        ("caffeine", "C8H10N4O2"),
+        ("aspirin", "C9H8O4"),
+    ] {
+        let mol = iupac_name_to_mol(name).unwrap();
+        let (counts, _) = element_counts_of_mol(&mol);
+        assert_eq!(hill_formula(&counts), exp_formula, "name={name}");
+        assert!(iupac_name_to_smiles(name).is_ok());
+    }
+    assert!(
+        iupac_failures.is_empty(),
+        "IUPAC failures:\n{}",
+        iupac_failures.join("\n")
+    );
+}
+
+#[test]
+fn r2_probe_293_20_textbook_compounds_additivity() {
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    #[allow(clippy::type_complexity)]
+    let cases: &[(&str, &str, &str, &[f64], f64, &[f64], f64)] = &[
+        (
+            "ethanol",
+            "CCO",
+            "CDCl3",
+            &[58.3, 18.4],
+            2.5,
+            &[3.66, 1.22],
+            0.15,
+        ),
+        (
+            "ethyl acetate",
+            "CC(=O)OCC",
+            "CDCl3",
+            &[171.1, 60.4, 21.0, 14.2],
+            2.0,
+            &[4.12, 2.05, 1.26],
+            0.15,
+        ),
+        (
+            "acetone",
+            "CC(=O)C",
+            "CDCl3",
+            &[206.7, 30.9],
+            2.0,
+            &[2.17],
+            0.15,
+        ),
+        (
+            "THF",
+            "C1CCOC1",
+            "CDCl3",
+            &[67.9, 25.6],
+            2.5,
+            &[3.74, 1.85],
+            0.15,
+        ),
+        (
+            "DMF",
+            "CN(C)C=O",
+            "CDCl3",
+            &[162.5, 34.0],
+            2.0,
+            &[8.02, 2.92],
+            0.15,
+        ),
+        (
+            "toluene",
+            "Cc1ccccc1",
+            "CDCl3",
+            &[137.9, 129.1, 128.3, 125.4, 21.5],
+            2.0,
+            &[7.25, 7.17, 7.17, 2.36],
+            0.15,
+        ),
+        (
+            "anisole",
+            "COc1ccccc1",
+            "CDCl3",
+            &[159.7, 129.5, 120.7, 114.0, 55.2],
+            1.5,
+            &[7.29, 6.95, 6.91, 3.79],
+            0.15,
+        ),
+        (
+            "nitrobenzene",
+            "O=[N+]([O-])c1ccccc1",
+            "CDCl3",
+            &[148.3, 134.6, 129.4, 123.5],
+            1.5,
+            &[8.23, 7.70, 7.55],
+            0.15,
+        ),
+        (
+            "benzaldehyde",
+            "O=Cc1ccccc1",
+            "CDCl3",
+            &[192.4, 136.5, 134.4, 129.7, 129.0],
+            1.5,
+            &[10.02, 7.88, 7.63, 7.53],
+            0.15,
+        ),
+        (
+            "4-bromoacetophenone",
+            "CC(=O)c1ccc(Br)cc1",
+            "CDCl3",
+            &[197.0, 135.8, 131.9, 129.8, 128.3, 26.5],
+            2.0,
+            &[7.82, 7.61, 2.58],
+            0.15,
+        ),
+        (
+            "aspirin",
+            "CC(=O)Oc1ccccc1C(=O)O",
+            "CDCl3",
+            &[170.2, 169.8, 151.3, 134.9, 132.5, 126.2, 124.0, 122.4, 21.1],
+            2.5,
+            &[8.12, 7.62, 7.36, 7.14, 2.35],
+            0.35,
+        ),
+        (
+            "ibuprofen",
+            "CC(C)Cc1ccc(C(C)C(=O)O)cc1",
+            "CDCl3",
+            &[
+                181.2, 140.8, 137.7, 129.4, 127.3, 45.1, 45.0, 30.2, 22.4, 18.2,
+            ],
+            2.5,
+            &[7.22, 7.10, 3.71, 2.45, 1.85, 1.50, 0.90],
+            0.25,
+        ),
+        (
+            "caffeine",
+            "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
+            "CDCl3",
+            &[155.4, 151.7, 148.8, 141.5, 107.7, 33.6, 29.8, 28.0],
+            2.5,
+            &[7.51, 3.99, 3.59, 3.41],
+            0.15,
+        ),
+        (
+            "pyridine",
+            "c1ccncc1",
+            "CDCl3",
+            &[149.9, 135.9, 123.8],
+            1.0,
+            &[8.62, 7.68, 7.28],
+            0.15,
+        ),
+        (
+            "indole",
+            "c1ccc2[nH]ccc2c1",
+            "CDCl3",
+            &[135.8, 127.9, 124.2, 122.0, 120.8, 119.9, 111.1, 102.6],
+            1.0,
+            &[7.65, 7.40, 7.22, 7.20, 7.12, 6.55],
+            0.15,
+        ),
+        (
+            "naphthalene",
+            "c1ccc2ccccc2c1",
+            "CDCl3",
+            &[133.5, 127.9, 125.9],
+            1.0,
+            &[7.85, 7.48],
+            0.15,
+        ),
+        (
+            "quinoline",
+            "n1cccc2ccccc12",
+            "CDCl3",
+            &[
+                150.4, 148.3, 136.1, 129.5, 129.4, 128.3, 127.8, 126.5, 121.1,
+            ],
+            1.0,
+            &[8.92, 8.15, 8.11, 7.81, 7.72, 7.54, 7.39],
+            0.15,
+        ),
+        (
+            "cyclohexanone",
+            "O=C1CCCCC1",
+            "CDCl3",
+            &[212.1, 42.0, 27.0, 25.0],
+            3.0,
+            &[2.33, 1.87, 1.72],
+            0.30,
+        ),
+        (
+            "alpha-D-glucose",
+            "OC[C@H]1O[C@H](O)[C@H](O)[C@@H](O)[C@@H]1O",
+            "D2O",
+            &[92.7, 73.4, 72.1, 72.0, 70.3, 61.2],
+            5.0,
+            &[5.23, 3.84, 3.80, 3.71, 3.53, 3.41],
+            0.40,
+        ),
+        (
+            "chloroform",
+            "ClC(Cl)Cl",
+            "CDCl3",
+            &[77.2],
+            1.5,
+            &[7.26],
+            0.15,
+        ),
+    ];
+
+    let mut fails = Vec::new();
+    for &(name, smi, sol, exp_c, tol_c, exp_h, tol_h) in cases {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        let c13 = predict_nmr_with_options_and_scaffolds(
+            &mol,
+            NmrNucleus::C13,
+            Some(sol),
+            &add_opts,
+            None,
+        );
+        let got_c: Vec<f64> = c13.signals.iter().map(|s| s.shift_ppm).collect();
+        for s in &c13.signals {
+            if !(2.5..=5.0).contains(&s.sd_ppm) {
+                fails.push(format!("{name} 13C sd out of [2.5, 5.0]: {}", s.sd_ppm));
+            }
+        }
+        if got_c.len() != exp_c.len() {
+            fails.push(format!(
+                "{name} 13C len: got {got_c:.1?} vs exp {exp_c:.1?}"
+            ));
+        } else if got_c
+            .iter()
+            .zip(exp_c.iter())
+            .any(|(g, e)| (g - e).abs() > tol_c)
+        {
+            fails.push(format!(
+                "{name} 13C: got {got_c:.1?} vs exp {exp_c:.1?} (tol {tol_c})"
+            ));
+        }
+
+        let h1 = predict_nmr_with_options_and_scaffolds(
+            &mol,
+            NmrNucleus::H1,
+            Some(sol),
+            &add_opts,
+            None,
+        );
+        let got_h: Vec<f64> = h1
+            .signals
+            .iter()
+            .filter(|s| !s.broad)
+            .map(|s| s.shift_ppm)
+            .collect();
+        for s in &h1.signals {
+            if !(0.25..=0.45).contains(&s.sd_ppm) {
+                fails.push(format!("{name} 1H sd out of [0.25, 0.45]: {}", s.sd_ppm));
+            }
+        }
+        if got_h.len() != exp_h.len() {
+            fails.push(format!("{name} 1H len: got {got_h:.2?} vs exp {exp_h:.2?}"));
+        } else if got_h
+            .iter()
+            .zip(exp_h.iter())
+            .any(|(g, e)| (g - e).abs() > tol_h)
+        {
+            fails.push(format!(
+                "{name} 1H: got {got_h:.2?} vs exp {exp_h:.2?} (tol {tol_h})"
+            ));
+        }
+    }
+    assert!(
+        fails.is_empty(),
+        "20-compound textbook failures:\n{}",
+        fails.join("\n")
+    );
+}
