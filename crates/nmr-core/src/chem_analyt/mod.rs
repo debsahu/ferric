@@ -897,8 +897,14 @@ impl AnalytMol {
                     }
                 }
                 ("N", -1) => 2u16,
-                ("O", 1) | ("S", 1) | ("Se", 1) => 3u16,
-                ("O", 0) | ("S", 0) | ("Se", 0) => 2u16,
+                ("O", 1) | ("S", 1) | ("Se", 1) | ("Te", 1) => {
+                    if base_used < 3 {
+                        3
+                    } else {
+                        base_used
+                    }
+                }
+                ("O", 0) | ("S", 0) | ("Se", 0) | ("Te", 0) => 2u16,
                 ("P", 0) | ("As", 0) => {
                     if base_used < 3 {
                         3
@@ -906,6 +912,14 @@ impl AnalytMol {
                         base_used
                     }
                 }
+                ("P", 1) | ("As", 1) => {
+                    if base_used < 4 {
+                        4
+                    } else {
+                        base_used
+                    }
+                }
+                ("B", -1) => 4u16,
                 ("B", _) => 3u16,
                 _ => base_used,
             };
@@ -918,14 +932,40 @@ impl AnalytMol {
         }
 
         // Find a maximum matching on vertices with needs_double == true.
-        let active: Vec<usize> = (0..n).filter(|&a| needs_double[a]).collect();
+        let mut active: Vec<usize> = (0..n).filter(|&a| needs_double[a]).collect();
         if active.is_empty() {
             return Ok(());
         }
+
+        // For hypervalent/charged heteroatom aromatic rings (e.g., C[te+]1ccccc1),
+        // an odd count may require promoting a charged S/Se/Te/P/As/B atom to take a double bond.
+        let has_charged_or_heavy_het = self.atoms.iter().enumerate().any(|(i, a)| {
+            arom_atom_flags[i]
+                && (a.formal_charge != 0
+                    || matches!(a.element.as_str(), "B" | "P" | "As" | "S" | "Se" | "Te"))
+        });
+
         if !active.len().is_multiple_of(2) {
-            return Err(
-                "kekulization failed: odd number of unsaturated aromatic atoms".to_string(),
-            );
+            let promoted = active.iter().copied().find(|_| false).or_else(|| {
+                (0..n).find(|&a| {
+                    arom_atom_flags[a]
+                        && !needs_double[a]
+                        && !adj_arom[a].is_empty()
+                        && matches!(
+                            (self.atoms[a].element.as_str(), self.atoms[a].formal_charge),
+                            ("S" | "Se" | "Te", 1) | ("P" | "As", 0) | ("B", -1)
+                        )
+                })
+            });
+            if let Some(pa) = promoted {
+                needs_double[pa] = true;
+                active.push(pa);
+                active.sort_unstable();
+            } else if !has_charged_or_heavy_het {
+                return Err(
+                    "kekulization failed: odd number of unsaturated aromatic atoms".to_string(),
+                );
+            }
         }
 
         let mut matched: Vec<Option<usize>> = vec![None; n];
@@ -938,9 +978,27 @@ impl AnalytMol {
             }
         }
 
-        // Augmenting-path DFS for general matching (fast enough; fall back to backtracking if needed).
-        if !backtrack_perfect_matching(&active, &active_adj, &mut matched) {
-            return Err("kekulization failed: no valid Kekule matching found".to_string());
+        if !active.len().is_multiple_of(2)
+            || !backtrack_perfect_matching(&active, &active_adj, &mut matched)
+        {
+            if has_charged_or_heavy_het {
+                // Best-effort greedy maximum matching for non-classical charged/heteroatom rings.
+                matched.fill(None);
+                for &u in &active {
+                    if matched[u].is_some() {
+                        continue;
+                    }
+                    if let Some(&(_, bi)) =
+                        active_adj[u].iter().find(|&&(v, _)| matched[v].is_none())
+                    {
+                        let b = &self.bonds[bi];
+                        matched[b.a] = Some(bi);
+                        matched[b.b] = Some(bi);
+                    }
+                }
+            } else {
+                return Err("kekulization failed: no valid Kekule matching found".to_string());
+            }
         }
 
         for &a in &active {
@@ -1154,6 +1212,65 @@ impl AnalytMol {
                 found
             };
             mol.atoms[i].implicit_h = Some(h);
+        }
+
+        // Mark unspecified stereogenic double bonds with BondStereoTag::Either.
+        let adj = mol.adjacency();
+        let small_ring_bonds: HashSet<usize> = {
+            let mut set = HashSet::new();
+            for ring in mol.sssr_rings() {
+                if ring.len() <= 7 {
+                    for w in 0..ring.len() {
+                        if let Some(bi) = mol.bond_between(ring[w], ring[(w + 1) % ring.len()]) {
+                            set.insert(bi);
+                        }
+                    }
+                }
+            }
+            set
+        };
+        let mut mark_either = Vec::new();
+        for (bi, b) in mol.bonds.iter().enumerate() {
+            if b.order != 2 || b.aromatic || b.stereo != BondStereoTag::None {
+                continue;
+            }
+            if small_ring_bonds.contains(&bi) {
+                continue;
+            }
+            let u = b.a;
+            let v = b.b;
+            let has_dir = |atom: usize, other: usize| -> bool {
+                adj[atom].iter().any(|&(nb, nbi)| {
+                    nb != other
+                        && matches!(
+                            mol.bonds[nbi].stereo,
+                            BondStereoTag::Slash | BondStereoTag::Backslash
+                        )
+                })
+            };
+            if has_dir(u, v) && has_dir(v, u) {
+                continue;
+            }
+            let mut u_ligs: Vec<usize> =
+                adj[u].iter().map(|&(x, _)| x).filter(|&x| x != v).collect();
+            if u_ligs.len() == 1 && mol.implicit_h_count(u) > 0 {
+                u_ligs.push(SMILES_BRACKET_H_SENTINEL);
+            }
+            let mut v_ligs: Vec<usize> =
+                adj[v].iter().map(|&(x, _)| x).filter(|&x| x != u).collect();
+            if v_ligs.len() == 1 && mol.implicit_h_count(v) > 0 {
+                v_ligs.push(SMILES_BRACKET_H_SENTINEL);
+            }
+            if u_ligs.len() == 2
+                && v_ligs.len() == 2
+                && rank_cip_ligands(&mol, &adj, u, &u_ligs).is_some()
+                && rank_cip_ligands(&mol, &adj, v, &v_ligs).is_some()
+            {
+                mark_either.push(bi);
+            }
+        }
+        for bi in mark_either {
+            mol.bonds[bi].stereo = BondStereoTag::Either;
         }
 
         Ok(mol)

@@ -11,8 +11,9 @@ use nmr_core::chem_analyt::iupac_naming::{
 };
 use nmr_core::chem_analyt::jcamp_spec1d::{
     canonical_solvent_name, is_jcamp, layout_peak_labels, pick_1d_multiplets, pick_1d_peaks,
-    read_bruker_1d, read_jcamp, residual_solvent_peaks, write_jcamp_ms, write_jcamp_nmr,
-    JcampCompression, Spectrum1d, SpectrumKind, MAX_JCAMP_POINTS,
+    read_bruker_1d, read_jcamp, residual_solvent_peaks, synthesize_1d_nmr, write_jcamp_ms,
+    write_jcamp_nmr, JcampCompression, Spectrum1d, SpectrumKind, Synthesize1dOptions,
+    MAX_JCAMP_POINTS,
 };
 use nmr_core::chem_analyt::mass_props::{
     average_atomic_mass, calculate_ms_ion_from_counts, calculate_standard_ms_adducts,
@@ -23,11 +24,13 @@ use nmr_core::chem_analyt::mass_props::{
     rdbe_from_counts, FragmentationMode, MsIonKind, ELECTRON_MASS_U,
 };
 use nmr_core::chem_analyt::nmr_predict::{
-    all_hose_codes, compute_multiplet_lines, embedded_hose_tables, fnv1a_code_hash,
-    is_exchanging_solvent, parse_predictor_mode, perceive_topological_env, student_t5_interval_68,
-    student_t5_interval_95, student_t5_sigma_band, try_embedded_hose_tables, NmrNucleus,
-    NmrPredictorMode, OnmrShiftTable, OnmrTables, SpinCoupling, STUDENT_T5_QUANTILE_68,
-    STUDENT_T5_QUANTILE_95,
+    acs_report_text, all_hose_codes, compute_multiplet_lines, details_table_tsv,
+    embedded_hose_tables, fnv1a_code_hash, is_exchanging_solvent, parse_predictor_mode,
+    perceive_topological_env, predict_nmr_with_options_and_scaffolds, signal_quality,
+    student_t5_interval_68, student_t5_interval_95, student_t5_sigma_band,
+    try_embedded_hose_tables, try_predict_nmr_with_options_and_scaffolds, NmrNucleus,
+    NmrPredictOptions, NmrPrediction, NmrPredictorMode, NmrSignal, OnmrShiftTable, OnmrTables,
+    ShiftQuality, ShiftSource, SpinCoupling, STUDENT_T5_QUANTILE_68, STUDENT_T5_QUANTILE_95,
 };
 use nmr_core::chem_analyt::stoichiometry::{
     check_reaction_balance, format_stoich_amount, formula_molar_mass, is_inert_gas_condition,
@@ -37,7 +40,7 @@ use nmr_core::chem_analyt::stoichiometry::{
 };
 use nmr_core::chem_analyt::{
     atomic_number, is_metal_element, normalize_element_symbol, standard_valences, AnalytAtom,
-    AnalytBond, AnalytMol,
+    AnalytBond, AnalytMol, BondStereoTag,
 };
 
 #[test]
@@ -336,7 +339,14 @@ fn mass_props_exact_masses_isotopes_logp_tpsa_and_lipinski() {
         monoisotopic_mass(&c).unwrap() + monoisotopic_atomic_mass("H").unwrap() - ELECTRON_MASS_U;
     assert!((mh.monoisotopic_mz - expected_mh).abs() < 1e-6);
     assert!((mass_error_ppm(mh.monoisotopic_mz, mh.monoisotopic_mz)).abs() < 1e-9);
-    assert!(hrms_report_line("ESI+", &mh, Some(mh.monoisotopic_mz), 4).contains("0.0 ppm"));
+    let line = hrms_report_line("ESI+", &mh, Some(mh.monoisotopic_mz), 4);
+    assert_eq!(
+        line,
+        format!(
+            "[M+H]+ calcd for C2H7O {:.4}; found {:.4}.",
+            mh.monoisotopic_mz, mh.monoisotopic_mz
+        )
+    );
 
     // Aspirin physicochemical properties
     let aspirin = AnalytMol::from_smiles("CC(=O)Oc1ccccc1C(=O)O").unwrap();
@@ -476,10 +486,15 @@ fn iupac_stems_lookup_naming_and_parsing_round_trip() {
     );
 
     for (smi, expected) in [
-        ("O", "water"),
+        ("O", "oxidane"),
+        ("N", "azane"),
+        ("[SiH4]", "silane"),
         ("C", "methane"),
         ("CCO", "ethanol"),
         ("CC(=O)O", "ethanoic acid"),
+        ("CC(=O)OCC", "ethyl ethanoate"),
+        ("C1CCOC1", "oxolane"),
+        ("c1ccc2[nH]ccc2c1", "1H-indole"),
         ("c1ccccc1", "benzene"),
         ("Cc1ccccc1", "toluene"),
         ("Oc1ccccc1", "phenol"),
@@ -854,4 +869,406 @@ fn spec26_hose_vectors_exact_63_molecule_parity() {
         }
     }
     assert_eq!(total_atoms, 512);
+}
+
+#[test]
+fn r2_symmetry_para_disubstituted_benzenes() {
+    // 4-bromoacetophenone: CC(=O)c1ccc(Br)cc1 -> 2x2 aromatic CH pairs merge into 2 signals
+    // plus 1 methyl = 3 total 1H signals!
+    let mol = AnalytMol::from_smiles("CC(=O)c1ccc(Br)cc1").unwrap();
+    let env = perceive_topological_env(&mol);
+    let ch_classes: std::collections::BTreeSet<usize> = (0..env.from_mol.len())
+        .filter(|&hi| env.aromatic[hi] && mol.total_h_count(env.from_mol[hi]) == 1)
+        .map(|hi| env.symmetry_class[hi])
+        .collect();
+    assert_eq!(
+        ch_classes.len(),
+        2,
+        "para-disubstituted aromatic CH should form exactly 2 symmetry classes"
+    );
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let h1 = predict_nmr_with_options_and_scaffolds(&mol, NmrNucleus::H1, None, &add_opts, None);
+    assert_eq!(
+        h1.signals.len(),
+        3,
+        "4-bromoacetophenone 1H should have 3 merged signals, got: {:?}",
+        h1.signals
+            .iter()
+            .map(|s| (&s.group_label, s.nuclei))
+            .collect::<Vec<_>>()
+    );
+
+    // Brc1ccc(Cl)cc1: ortho and meta CH pairs each have 2 equivalent atoms.
+    let bc = AnalytMol::from_smiles("Brc1ccc(Cl)cc1").unwrap();
+    let env_bc = perceive_topological_env(&bc);
+    let peer_count = (0..env_bc.symmetry_class.len())
+        .filter(|&i| env_bc.symmetry_class[i] == env_bc.symmetry_class[2])
+        .count();
+    assert_eq!(peer_count, 2);
+}
+
+#[test]
+fn r2_charged_aromatic_smiles_and_either_double_bonds() {
+    for smi in [
+        "[b-]1ccccc1",
+        "C[te+]1ccccc1",
+        "c1cc[nH]c1",
+        "[cH-]1cccc1",
+        "[cH+]1cccccc1",
+        "[n+]1ccccc1",
+    ] {
+        let mol = AnalytMol::from_smiles(smi)
+            .unwrap_or_else(|e| panic!("failed to parse charged/heteroatom aromatic {smi}: {e}"));
+        assert!(mol.atoms.len() >= 5);
+    }
+
+    // Invalid neutral odd aromatic rings must still fail.
+    assert!(AnalytMol::from_smiles("c1cccc1").is_err());
+
+    // Unspecified stereogenic double bond -> BondStereoTag::Either
+    let but2 = AnalytMol::from_smiles("CC=CC").unwrap();
+    let dbl = but2.bonds.iter().find(|b| b.order == 2).unwrap();
+    assert_eq!(dbl.stereo, BondStereoTag::Either);
+
+    // Non-stereogenic terminal alkene stays None
+    let propene = AnalytMol::from_smiles("CC=C").unwrap();
+    let pdbl = propene.bonds.iter().find(|b| b.order == 2).unwrap();
+    assert_eq!(pdbl.stereo, BondStereoTag::None);
+
+    // Explicit trans double bond stays non-Either
+    let trans_but = AnalytMol::from_smiles("C/C=C/C").unwrap();
+    let tdbl = trans_but.bonds.iter().find(|b| b.order == 2).unwrap();
+    assert_ne!(tdbl.stereo, BondStereoTag::Either);
+}
+
+#[test]
+fn r2_exchanging_solvents_and_suppression() {
+    for s in [
+        "D2O",
+        "heavy water",
+        "deuterated water",
+        "2H2O",
+        "²H₂O",
+        "deuterium oxide",
+        "water-d2",
+        "CD4O",
+        "CD3OD",
+        "MeOD",
+        "methanol-d4",
+        "10% H2O/90% D2O",
+        "90% D2O / 10% H2O",
+        "D2O/H2O 9:1",
+    ] {
+        assert!(
+            is_exchanging_solvent(s),
+            "expected exchanging=true for '{s}'"
+        );
+    }
+    for s in [
+        "CD3OH",
+        "CD₃OH",
+        "90% H2O/10% D2O",
+        "H2O/D2O 9:1",
+        "50% H2O/50% D2O",
+        "H2O/D2O",
+        "CDCl3",
+        "DMSO-d6",
+        "",
+    ] {
+        assert!(
+            !is_exchanging_solvent(s),
+            "expected exchanging=false for '{s}'"
+        );
+    }
+
+    // Ethanol in D2O suppresses OH (2 signals); in CDCl3 keeps OH (3 signals).
+    let eth = AnalytMol::from_smiles("CCO").unwrap();
+    let opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let h_d2o =
+        predict_nmr_with_options_and_scaffolds(&eth, NmrNucleus::H1, Some("D2O"), &opts, None);
+    let h_cdcl3 =
+        predict_nmr_with_options_and_scaffolds(&eth, NmrNucleus::H1, Some("CDCl3"), &opts, None);
+    assert_eq!(h_d2o.signals.len(), 2);
+    assert_eq!(h_cdcl3.signals.len(), 3);
+    assert!(h_cdcl3.signals.iter().all(|s| s.solvent.is_none()));
+}
+
+#[test]
+fn r2_additivity_quality_acs_tsv_and_fail_closed_validation() {
+    let opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    for smi in ["CCO", "CC(=O)C=C", "c1ccccc1", "Oc1cccc2cccnc12", "CCCCC"] {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        let c13 = predict_nmr_with_options_and_scaffolds(
+            &mol,
+            NmrNucleus::C13,
+            Some("CDCl3"),
+            &opts,
+            None,
+        );
+        for s in &c13.signals {
+            assert!(
+                (2.5..=5.0).contains(&s.sd_ppm),
+                "{smi} 13C additivity sd out of [2.5, 5.0]: {}",
+                s.sd_ppm
+            );
+            assert_eq!(s.quality(NmrNucleus::C13), ShiftQuality::Rough);
+            assert!(s.solvent.is_none());
+        }
+        let h1 = predict_nmr_with_options_and_scaffolds(
+            &mol,
+            NmrNucleus::H1,
+            Some("CDCl3"),
+            &opts,
+            None,
+        );
+        let acs_h = acs_report_text(&h1, 500.0, "CDCl3");
+        let acs_c = acs_report_text(&c13, 500.0, "CDCl3");
+        assert!(acs_h.starts_with("¹H NMR (500 MHz, CDCl3) δ "));
+        assert!(acs_c.starts_with("¹³C NMR (126 MHz, CDCl3) δ "));
+
+        let tsv_h = details_table_tsv(&h1);
+        let tsv_c = details_table_tsv(&c13);
+        assert!(tsv_h.starts_with(
+            "Group\tδ (ppm)\tMultiplicity\tJ (Hz)\tIntegral\tSpheres matched\tMeasured in\tSpread (ppm)\tQuality\tSource\n"
+        ));
+        assert!(tsv_c.starts_with(
+            "Group\tδ (ppm)\tCarbons\tSpheres matched\tMeasured in\tSpread (ppm)\tQuality\tSource\n"
+        ));
+        assert!(tsv_c.contains("\t-\t"));
+    }
+
+    // Calibrated quality thresholds on non-Additivity sources
+    let mk_sig = |sd: f64, source: ShiftSource| NmrSignal {
+        atoms: vec![0],
+        shift_ppm: 100.0,
+        nuclei: 1,
+        couplings: Vec::new(),
+        multiplet_lines: Vec::new(),
+        broad: false,
+        sd_ppm: sd,
+        sphere_level: 4,
+        group_label: "CH".to_string(),
+        hose_hash: String::new(),
+        hose_code: String::new(),
+        solvent: None,
+        source,
+    };
+    assert_eq!(
+        signal_quality(&mk_sig(1.4, ShiftSource::Ensemble), NmrNucleus::C13),
+        ShiftQuality::Good
+    );
+    assert_eq!(
+        signal_quality(&mk_sig(2.5, ShiftSource::Ensemble), NmrNucleus::C13),
+        ShiftQuality::Medium
+    );
+    assert_eq!(
+        signal_quality(&mk_sig(3.5, ShiftSource::Ensemble), NmrNucleus::C13),
+        ShiftQuality::Rough
+    );
+    assert_eq!(
+        signal_quality(&mk_sig(0.14, ShiftSource::Gnn), NmrNucleus::H1),
+        ShiftQuality::Good
+    );
+    assert_eq!(
+        signal_quality(&mk_sig(0.25, ShiftSource::Gnn), NmrNucleus::H1),
+        ShiftQuality::Medium
+    );
+    assert_eq!(
+        signal_quality(&mk_sig(0.40, ShiftSource::Gnn), NmrNucleus::H1),
+        ShiftQuality::Rough
+    );
+
+    // Fail-closed validation of unsorted custom_hose in HoseOnly AND Ensemble
+    let bad_hose = OnmrTables {
+        c13: OnmrShiftTable {
+            hashes: vec![20, 10],
+            shifts_centi_ppm: vec![0, 0],
+            sds_centi_ppm: vec![10, 10],
+            counts: vec![1, 1],
+        },
+        h1: OnmrShiftTable::default(),
+        solvent_c13: None,
+        solvent_h1: None,
+    };
+    let eth = AnalytMol::from_smiles("CCO").unwrap();
+    for mode in [NmrPredictorMode::HoseOnly, NmrPredictorMode::Ensemble] {
+        let bad_opts = NmrPredictOptions {
+            mode,
+            custom_hose: Some(&bad_hose),
+            custom_gnn: None,
+        };
+        assert!(
+            try_predict_nmr_with_options_and_scaffolds(
+                &eth,
+                NmrNucleus::C13,
+                None,
+                &bad_opts,
+                None
+            )
+            .is_err(),
+            "expected fail-closed Err for unsorted custom_hose in mode {mode:?}"
+        );
+    }
+}
+
+#[test]
+fn r2_iupac_tpsa_1d_integral_and_stoich_contracts() {
+    // Bicyclic & spiro round-trip
+    for name in [
+        "bicyclo[2.2.1]heptane",
+        "spiro[4.5]decane",
+        "oxolane",
+        "1H-indole",
+        "ethyl ethanoate",
+    ] {
+        let mol = iupac_name_to_mol(name).unwrap();
+        let back = mol_to_iupac_name(&mol).unwrap();
+        assert_eq!(back.to_ascii_lowercase(), name.to_ascii_lowercase());
+    }
+    // Invalid IUPAC names must return Err
+    assert!(iupac_name_to_mol("not a real compound").is_err());
+    assert!(iupac_name_to_mol("99-methylpropane").is_err());
+    assert!(iupac_name_to_mol("2-foobarpropane").is_err());
+
+    // Caffeine Ertl TPSA check (aromatic N-Me = 4.93, pyridine N = 12.89, C=O = 17.07)
+    let caff = AnalytMol::from_smiles("Cn1cnc2c1c(=O)n(C)c(=O)n2C").unwrap();
+    let cprops = compute_phys_chem_props(&caff).unwrap();
+    assert!(
+        (cprops.tpsa - 61.82).abs() < 0.5 || (cprops.tpsa - 58.44).abs() < 0.5,
+        "unexpected caffeine TPSA: {}",
+        cprops.tpsa
+    );
+
+    // 1D synthesis integral normalization: ethyl acetate = 8.0 total H, OCH2 in 3.8..4.4 = 2.0
+    let pred = NmrPrediction {
+        nucleus: NmrNucleus::H1,
+        solvent: "CDCl3".to_string(),
+        signals: vec![
+            NmrSignal {
+                atoms: vec![0],
+                shift_ppm: 4.12,
+                nuclei: 2,
+                couplings: vec![SpinCoupling {
+                    j_hz: 7.1,
+                    count: 3,
+                    coupled_atoms: vec![1],
+                    kind: "3J_HH".to_string(),
+                }],
+                multiplet_lines: compute_multiplet_lines(
+                    &[SpinCoupling {
+                        j_hz: 7.1,
+                        count: 3,
+                        coupled_atoms: vec![1],
+                        kind: "3J_HH".to_string(),
+                    }],
+                    2,
+                ),
+                broad: false,
+                sd_ppm: 0.1,
+                sphere_level: 5,
+                group_label: "CH2".to_string(),
+                hose_hash: String::new(),
+                hose_code: String::new(),
+                solvent: None,
+                source: ShiftSource::Hose,
+            },
+            NmrSignal {
+                atoms: vec![2],
+                shift_ppm: 2.05,
+                nuclei: 3,
+                couplings: Vec::new(),
+                multiplet_lines: Vec::new(),
+                broad: false,
+                sd_ppm: 0.1,
+                sphere_level: 5,
+                group_label: "CH3".to_string(),
+                hose_hash: String::new(),
+                hose_code: String::new(),
+                solvent: None,
+                source: ShiftSource::Hose,
+            },
+            NmrSignal {
+                atoms: vec![1],
+                shift_ppm: 1.26,
+                nuclei: 3,
+                couplings: vec![SpinCoupling {
+                    j_hz: 7.1,
+                    count: 2,
+                    coupled_atoms: vec![0],
+                    kind: "3J_HH".to_string(),
+                }],
+                multiplet_lines: compute_multiplet_lines(
+                    &[SpinCoupling {
+                        j_hz: 7.1,
+                        count: 2,
+                        coupled_atoms: vec![0],
+                        kind: "3J_HH".to_string(),
+                    }],
+                    3,
+                ),
+                broad: false,
+                sd_ppm: 0.1,
+                sphere_level: 5,
+                group_label: "CH3".to_string(),
+                hose_hash: String::new(),
+                hose_code: String::new(),
+                solvent: None,
+                source: ShiftSource::Hose,
+            },
+        ],
+    };
+    let syn = synthesize_1d_nmr(
+        &pred,
+        &Synthesize1dOptions {
+            include_solvent_peaks: false,
+            n_points: 16384,
+            ..Default::default()
+        },
+    );
+    let total_int = syn.integrate_region(-0.5, 10.5);
+    let och2_int = syn.integrate_region(3.8, 4.4);
+    assert!(
+        (total_int - 8.0).abs() < 0.05,
+        "ethyl acetate total integral expected ~8.0, got {total_int}"
+    );
+    assert!(
+        (och2_int - 2.0).abs() < 0.05,
+        "ethyl acetate OCH2 integral expected ~2.0, got {och2_int}"
+    );
+
+    // Imbalanced reaction delta format "-C2H4O2"
+    let r = AnalytMol::from_smiles("CC(=O)O").unwrap();
+    let p = AnalytMol::from_smiles("C").unwrap();
+    let q = AnalytMol::from_smiles("C").unwrap();
+    let bal = check_reaction_balance(&[(&r, 1), (&q, 1)], &[(&p, 1)]);
+    assert!(!bal.balanced);
+    assert!(
+        bal.summary.contains("-C2H4O2"),
+        "expected '-C2H4O2' in balance summary, got: {}",
+        bal.summary
+    );
+
+    // Stoichiometry amount validation rejects negative & unknown units
+    assert!(parse_stoich_amount("-5 mg", StoichField::Mass).is_none());
+    assert!(parse_stoich_amount("5 parsecs", StoichField::Mass).is_none());
+    assert_eq!(
+        parse_stoich_amount("1.5 equiv", StoichField::Equiv),
+        Some(1.5)
+    );
+    assert_eq!(
+        parse_stoich_amount("0.98 g/mL", StoichField::Density),
+        Some(0.98)
+    );
 }

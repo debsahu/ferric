@@ -181,22 +181,41 @@ pub struct Picked1dMultiplet {
     pub estimated_j_hz: Option<f64>,
 }
 
+fn normalize_unicode_subscripts(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '₀' | '⁰' => '0',
+            '₁' | '¹' => '1',
+            '₂' | '²' => '2',
+            '₃' | '³' => '3',
+            '₄' | '⁴' => '4',
+            '₅' | '⁵' => '5',
+            '₆' | '⁶' => '6',
+            '₇' | '⁷' => '7',
+            '₈' | '⁸' => '8',
+            '₉' | '⁹' => '9',
+            _ => c,
+        })
+        .collect()
+}
+
 pub fn canonical_solvent_name(raw: &str) -> Option<String> {
-    let key: String = raw
+    let norm = normalize_unicode_subscripts(raw);
+    let key: String = norm
         .trim()
         .to_ascii_lowercase()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
     let canon = match key.as_str() {
-        "cdcl3" | "chloroformd" | "chloroformd1" => "CDCl3",
-        "dmso" | "dmsod6" => "DMSO-d6",
-        "cd3od" | "meod" | "meodd4" | "methanold4" => "CD3OD",
-        "d2o" | "deuteriumoxide" | "heavywater" => "D2O",
-        "acetone" | "acetoned6" | "cd3cocd3" => "Acetone-d6",
-        "c6d6" | "benzened6" => "C6D6",
-        "cd2cl2" | "dcmd2" | "methylenechlorided2" => "CD2Cl2",
-        "cd3cn" | "acetonitriled3" | "mecnd3" => "CD3CN",
+        "cdcl3" | "chloroform" | "chloroformd" | "chloroformd1" | "chcl3" => "CDCl3",
+        "dmso" | "dmsod6" | "dimethylsulfoxide" | "dimethylsulfoxided6" => "DMSO-d6",
+        "cd3od" | "cd4o" | "meod" | "meodd4" | "methanold4" | "methanold" => "CD3OD",
+        "d2o" | "deuteriumoxide" | "heavywater" | "deuteratedwater" | "2h2o" | "waterd2" => "D2O",
+        "acetone" | "acetoned6" | "cd3cocd3" | "propanoned6" => "Acetone-d6",
+        "c6d6" | "benzene" | "benzened6" => "C6D6",
+        "cd2cl2" | "dcm" | "dcmd2" | "methylenechlorided2" => "CD2Cl2",
+        "cd3cn" | "mecn" | "acetonitriled3" | "mecnd3" => "CD3CN",
         "thfd8" | "tetrahydrofurand8" => "THF-d8",
         "toluened8" | "c7d8" => "Toluene-d8",
         "pyridined5" | "c5d5n" => "Pyridine-d5",
@@ -471,24 +490,40 @@ pub fn synthesize_1d_nmr(pred: &NmrPrediction, opts: &Synthesize1dOptions) -> Sp
     let mut y = vec![0.0_f64; n];
 
     let add_line = |buf: &mut [f64], center: f64, amp: f64, fwhm_hz: f64| {
+        if !center.is_finite() || !amp.is_finite() || amp <= 0.0 {
+            return;
+        }
         let fwhm_ppm = (fwhm_hz.max(0.05)) / nuc_mhz;
         let hwhm = 0.5 * fwhm_ppm;
         let sigma = fwhm_ppm / (2.0 * (2.0_f64.ln() * 2.0).sqrt());
-        let cutoff = 12.0 * hwhm;
+        let cutoff = 40.0 * hwhm;
         let i_min = (((first_x - (center + cutoff)) / dx).floor() as isize).max(0) as usize;
         let i_max =
             (((first_x - (center - cutoff)) / dx).ceil() as isize).min((n - 1) as isize) as usize;
+        if i_min > i_max {
+            return;
+        }
         let inv_l_norm = 1.0 / (std::f64::consts::PI * hwhm);
         let inv_g_norm = 1.0 / (sigma * (2.0 * std::f64::consts::PI).sqrt());
         let hwhm2 = hwhm * hwhm;
         let two_s2 = 2.0 * sigma * sigma;
-        for (i, slot) in buf.iter_mut().enumerate().take(i_max + 1).skip(i_min) {
+        let mut kernel = Vec::with_capacity(i_max - i_min + 1);
+        for i in i_min..=i_max {
             let x = first_x - i as f64 * dx;
             let d = x - center;
             let d2 = d * d;
             let lor = inv_l_norm * (hwhm2 / (d2 + hwhm2));
             let gau = inv_g_norm * (-d2 / two_s2).exp();
-            *slot += amp * (fl * lor + fg * gau);
+            kernel.push(fl * lor + fg * gau);
+        }
+        // Trapezoidal discrete area normalization so integral over ppm equals exact proton count.
+        let mut area = 0.0;
+        for w in kernel.windows(2) {
+            area += 0.5 * (w[0] + w[1]) * dx;
+        }
+        let scale = if area > 1e-15 { amp / area } else { amp };
+        for (k, slot) in buf.iter_mut().take(i_max + 1).skip(i_min).enumerate() {
+            *slot += kernel[k] * scale;
         }
     };
 
@@ -528,16 +563,7 @@ pub fn synthesize_1d_nmr(pred: &NmrPrediction, opts: &Synthesize1dOptions) -> Sp
         }
     }
 
-    // Normalize peak maximum to 100.0 for display convenience.
-    let ymax = y.iter().copied().fold(0.0_f64, f64::max);
-    if ymax > 1e-15 {
-        let inv = 100.0 / ymax;
-        for v in &mut y {
-            *v *= inv;
-        }
-    }
-
-    // Build running integral curve.
+    // Preserve unit-proton integral scaling (do not rescale peak max to 100.0).
     let mut integral = Vec::with_capacity(n);
     let mut acc = 0.0;
     for (i, &val) in y.iter().enumerate() {
@@ -988,24 +1014,42 @@ fn parse_jcamp_block(lines: &[&str]) -> Result<Option<Spectrum1d>, String> {
         .or_else(|| headers.get("SOLVENT"))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let xfactor = headers
-        .get("XFACTOR")
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(1.0);
-    let yfactor = headers
-        .get("YFACTOR")
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(1.0);
+    let xfactor = match headers.get("XFACTOR") {
+        Some(s) => {
+            let v = s
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("invalid JCAMP XFACTOR '{s}'"))?;
+            if !v.is_finite() || v == 0.0 {
+                return Err(format!("invalid JCAMP XFACTOR '{s}'"));
+            }
+            v
+        }
+        None => 1.0,
+    };
+    let yfactor = match headers.get("YFACTOR") {
+        Some(s) => {
+            let v = s
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("invalid JCAMP YFACTOR '{s}'"))?;
+            if !v.is_finite() || v == 0.0 {
+                return Err(format!("invalid JCAMP YFACTOR '{s}'"));
+            }
+            v
+        }
+        None => 1.0,
+    };
 
     if let Some(np_str) = headers.get("NPOINTS") {
-        if let Ok(np) = np_str.trim().parse::<usize>() {
-            if np > MAX_JCAMP_POINTS {
-                return Err(format!(
-                    "JCAMP NPOINTS ({np}) exceeds MAX_JCAMP_POINTS ({MAX_JCAMP_POINTS})"
-                ));
-            }
+        let np = np_str
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("invalid JCAMP NPOINTS '{np_str}'"))?;
+        if np > MAX_JCAMP_POINTS {
+            return Err(format!(
+                "JCAMP NPOINTS ({np}) exceeds MAX_JCAMP_POINTS ({MAX_JCAMP_POINTS})"
+            ));
         }
     }
 

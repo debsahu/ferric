@@ -384,7 +384,8 @@ pub fn check_reaction_balance(
     }
     all_keys.sort();
 
-    let mut diffs = Vec::new();
+    let mut pos_counts: ElementCounts = BTreeMap::new();
+    let mut neg_counts: ElementCounts = BTreeMap::new();
     for k in all_keys {
         let rc = r_counts.get(&k).copied().unwrap_or(0) as isize;
         let pc = p_counts.get(&k).copied().unwrap_or(0) as isize;
@@ -392,14 +393,25 @@ pub fn check_reaction_balance(
         if d != 0 {
             balanced = false;
             delta_counts.insert(k.clone(), d);
-            diffs.push(format!("{k}: {d:+}"));
+            if d > 0 {
+                pos_counts.insert(k, d as usize);
+            } else {
+                neg_counts.insert(k, (-d) as usize);
+            }
         }
     }
 
     let summary = if balanced {
         "Balanced".to_string()
     } else {
-        format!("Unbalanced ({})", diffs.join(", "))
+        let mut parts = Vec::new();
+        if !pos_counts.is_empty() {
+            parts.push(format!("+{}", hill_formula(&pos_counts)));
+        }
+        if !neg_counts.is_empty() {
+            parts.push(format!("-{}", hill_formula(&neg_counts)));
+        }
+        format!("Unbalanced ({})", parts.join(", "))
     };
 
     AtomBalanceReport {
@@ -793,7 +805,7 @@ pub fn parse_stoich_amount(text: &str, field: StoichField) -> Option<f64> {
     let num_str = trimmed[..split_idx].trim();
     let unit = trimmed[split_idx..].trim().to_ascii_lowercase();
     let val = num_str.parse::<f64>().ok()?;
-    if !val.is_finite() {
+    if !val.is_finite() || val < 0.0 {
         return None;
     }
     let converted = match field {
@@ -802,34 +814,46 @@ pub fn parse_stoich_amount(text: &str, field: StoichField) -> Option<f64> {
             "g" => val,
             "kg" => val * 1e3,
             "ug" | "µg" | "mcg" => val * 1e-6,
-            _ => val * 1e-3,
+            _ => return None,
         },
         StoichField::Moles => match unit.as_str() {
             "" | "mmol" => val * 1e-3,
             "mol" => val,
             "umol" | "µmol" => val * 1e-6,
             "nmol" => val * 1e-9,
-            _ => val * 1e-3,
+            _ => return None,
         },
-        StoichField::Equiv => val,
+        StoichField::Equiv => match unit.as_str() {
+            "" | "eq" | "equiv" | "equiv." | "equivalents" => val,
+            _ => return None,
+        },
         StoichField::Volume => match unit.as_str() {
             "" | "ml" => val,
             "ul" | "µl" => val * 1e-3,
             "l" => val * 1e3,
-            _ => val,
+            _ => return None,
         },
-        StoichField::Density => val,
+        StoichField::Density => match unit.as_str() {
+            "" | "g/ml" | "g/cm3" | "g/cm³" => val,
+            _ => return None,
+        },
         StoichField::Molarity => match unit.as_str() {
             "" | "m" => val,
             "mm" => val * 1e-3,
             "um" | "µm" => val * 1e-6,
-            _ => val,
+            _ => return None,
         },
         StoichField::Purity => {
-            if unit == "%" || val > 1.0 {
+            if unit == "%" {
                 val / 100.0
+            } else if unit.is_empty() {
+                if val > 1.0 {
+                    val / 100.0
+                } else {
+                    val
+                }
             } else {
-                val
+                return None;
             }
         }
     };

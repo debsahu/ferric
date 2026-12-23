@@ -854,24 +854,20 @@ pub fn mass_error_ppm(found_mz: f64, calcd_mz: f64) -> f64 {
 }
 
 pub fn hrms_report_line(
-    source: &str,
+    _source: &str,
     adduct: &MsIonAdduct,
     found_mz: Option<f64>,
     decimals: usize,
 ) -> String {
     let base = format!(
-        "HRMS ({source}) m/z: {} Calcd for {} {:.prec$}",
+        "{} calcd for {} {:.prec$}",
         adduct.label,
         adduct.formula,
         adduct.monoisotopic_mz,
         prec = decimals
     );
     if let Some(found) = found_mz {
-        let ppm = mass_error_ppm(found, adduct.monoisotopic_mz);
-        format!(
-            "{base}; Found {found:.prec$} ({ppm:+.1} ppm).",
-            prec = decimals
-        )
+        format!("{base}; found {found:.prec$}.", prec = decimals)
     } else {
         format!("{base}.")
     }
@@ -1468,12 +1464,13 @@ fn ertl_tpsa(
         let contrib = match a.element.as_str() {
             "N" => {
                 if arom[i] && n_arom == 2 {
-                    match (h, q) {
-                        (0, 0) => 12.89,
-                        (1, 0) => 15.79,
-                        (0, 1) => 3.88,
-                        (1, 1) => 14.14,
-                        (0, -1) => 12.89,
+                    match (h, q, n_single) {
+                        (0, 0, 0) => 12.89,
+                        (0, 0, _) => 4.93,
+                        (1, 0, _) => 15.79,
+                        (0, 1, _) => 3.88,
+                        (1, 1, _) => 14.14,
+                        (0, -1, _) => 12.89,
                         _ => 12.89,
                     }
                 } else if q == 1 {

@@ -15,10 +15,10 @@
 //! - Delegates Kekulé-variable bond perception directly to
 //!   `crate::chem_mol::stereo::find_kekule_variable_bonds`.
 
-use crate::chem_analyt::nmr_gnn::{NmrGnnBundle, NmrGnnError, TrainScaffoldTable};
-use crate::chem_analyt::{is_metal_element, AnalytBond, AnalytMol, BondStereoTag};
+use crate::chem_analyt::nmr_gnn::{self, NmrGnnBundle, NmrGnnError, TrainScaffoldTable};
+use crate::chem_analyt::{is_metal_element, AnalytAtom, AnalytBond, AnalytMol, BondStereoTag};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::OnceLock;
 
 pub const HOSE_LEVELS: usize = 6;
@@ -679,8 +679,8 @@ pub fn perceive_topological_env(mol: &AnalytMol) -> TopologicalEnv {
         });
     }
 
-    // 6. Compute topological symmetry classes (Weisfeiler-Lehman refinement).
-    let symmetry_class = compute_symmetry_classes(&atoms, &aromatic, &bonds, &edges);
+    // 6. Compute Kekulé-invariant Weisfeiler-Lehman symmetry classes.
+    let symmetry_class = compute_symmetry_classes(&atoms, &aromatic, &edges);
 
     TopologicalEnv {
         atoms,
@@ -699,7 +699,6 @@ pub fn perceive_topological_env(mol: &AnalytMol) -> TopologicalEnv {
 fn compute_symmetry_classes(
     atoms: &[HeavyAtom],
     aromatic: &[bool],
-    bonds: &[AnalytBond],
     edges: &[Vec<EnvEdge>],
 ) -> Vec<usize> {
     let n = atoms.len();
@@ -733,12 +732,14 @@ fn compute_symmetry_classes(
         })
         .collect();
     let mut ranks = assign(&init);
-    for _ in 0..n.min(8) {
+    // Use ONLY normalized Kekulé-invariant bond marks (`*`, `~`, `^`, `=`, `%`, `""`),
+    // never raw Kekulé bond order.
+    for _ in 0..n {
         let next: Vec<Vec<String>> = (0..n)
             .map(|i| {
                 let mut sigs: Vec<String> = edges[i]
                     .iter()
-                    .map(|e| format!("{}:{}:{}", e.mark, bonds[e.bond_idx].order, ranks[e.to]))
+                    .map(|e| format!("{}:{}", e.mark, ranks[e.to]))
                     .collect();
                 sigs.sort();
                 let mut v = Vec::with_capacity(sigs.len() + 1);
@@ -842,25 +843,80 @@ pub fn all_hose_codes(env: &TopologicalEnv, center: usize) -> Vec<String> {
     hose_codes(env, center, HOSE_LEVELS)
 }
 
-fn canonical_hose_solvent(solvent: Option<&str>) -> Option<&'static str> {
+fn normalize_solvent_unicode(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '₀' | '⁰' => '0',
+            '₁' | '¹' => '1',
+            '₂' | '²' => '2',
+            '₃' | '³' => '3',
+            '₄' | '⁴' => '4',
+            '₅' | '⁵' => '5',
+            '₆' | '⁶' => '6',
+            '₇' | '⁷' => '7',
+            '₈' | '⁸' => '8',
+            '₉' | '⁹' => '9',
+            _ => c,
+        })
+        .collect()
+}
+
+fn canonical_hose_solvent_for_model(
+    solvent: Option<&str>,
+    use_v0193_h2o_idx: bool,
+) -> Option<&'static str> {
     let raw = solvent?.trim();
     if raw.is_empty() {
         return None;
     }
-    let key: String = raw
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
-    match key.as_str() {
-        "cdcl3" | "chloroformd" | "chloroformd1" => Some("CDCl3"),
-        "dmso" | "dmsod6" => Some("DMSO-d6"),
-        "cd3od" | "meod" | "meodd4" | "methanold4" => Some("CD3OD"),
-        "d2o" | "deuteriumoxide" | "heavywater" => Some("D2O"),
-        "acetone" | "acetoned6" | "cd3cocd3" => Some("Acetone-d6"),
-        "c6d6" | "benzened6" => Some("C6D6"),
+    let norm = normalize_solvent_unicode(raw);
+    let idx = nmr_gnn::solvent_to_index_for_model(Some(norm.as_str()), use_v0193_h2o_idx);
+    match idx {
+        0 => Some("CDCl3"),
+        1 => Some("DMSO-d6"),
+        2 => Some("CD3OD"),
+        3 => Some("D2O"),
+        4 => Some("Acetone-d6"),
+        5 => Some("C6D6"),
         _ => None,
     }
+}
+
+fn empirical_bayes_hose_var(nucleus: NmrNucleus, level: usize, sd_raw: f64, count: usize) -> f64 {
+    let nu0 = 2.0_f64;
+    let (sigma_prior, sigma_floor) = match nucleus {
+        NmrNucleus::C13 => (
+            match level {
+                6.. => 1.3,
+                5 => 2.0,
+                4 => 3.2,
+                3 => 3.5,
+                2 => 4.5,
+                _ => 5.5,
+            },
+            0.70,
+        ),
+        NmrNucleus::H1 => (
+            match level {
+                6.. => 0.12,
+                5 => 0.18,
+                4 => 0.28,
+                3 => 0.35,
+                2 => 0.42,
+                _ => 0.50,
+            },
+            0.05,
+        ),
+    };
+    let sd_clean = if sd_raw.is_finite() && (0.0..=100.0).contains(&sd_raw) {
+        sd_raw
+    } else {
+        sigma_prior
+    };
+    let n = count.max(1) as f64;
+    let post_var =
+        ((n - 1.0) * sd_clean * sd_clean + nu0 * sigma_prior * sigma_prior) / (n - 1.0 + nu0);
+    post_var * (1.0 + 1.0 / n) + sigma_floor * sigma_floor
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -876,7 +932,7 @@ fn lookup_hose_table(
     tables: &OnmrTables,
     nucleus: NmrNucleus,
     codes: &[String],
-    solvent: Option<&str>,
+    canon_sol: Option<&'static str>,
     for_fusion: bool,
 ) -> Option<HoseLookupHit> {
     let (pool_tbl, sol_tbl) = match nucleus {
@@ -901,7 +957,6 @@ fn lookup_hose_table(
         }
     }
 
-    let canon_sol = canonical_hose_solvent(solvent);
     let mut sol_hit: Option<HoseLookupHit> = None;
     if let (Some(sol_key), Some(stbl)) = (canon_sol, sol_tbl) {
         for level in (0..=max_level).rev() {
@@ -957,40 +1012,7 @@ fn lookup_hose_table(
 }
 
 fn empirical_bayes_hose_sd(nucleus: NmrNucleus, level: usize, sd_raw: f64, count: usize) -> f64 {
-    let nu0 = 2.0_f64;
-    let (sigma_prior, sigma_floor) = match nucleus {
-        NmrNucleus::C13 => (
-            match level {
-                6.. => 1.3,
-                5 => 2.0,
-                4 => 3.2,
-                3 => 3.5,
-                2 => 4.5,
-                _ => 5.5,
-            },
-            0.70,
-        ),
-        NmrNucleus::H1 => (
-            match level {
-                6.. => 0.12,
-                5 => 0.18,
-                4 => 0.28,
-                3 => 0.35,
-                2 => 0.42,
-                _ => 0.50,
-            },
-            0.05,
-        ),
-    };
-    let sd_clean = if sd_raw.is_finite() && (0.0..=100.0).contains(&sd_raw) {
-        sd_raw
-    } else {
-        sigma_prior
-    };
-    let n = count.max(1) as f64;
-    let post_var =
-        ((n - 1.0) * sd_clean * sd_clean + nu0 * sigma_prior * sigma_prior) / (n - 1.0 + nu0);
-    (post_var * (1.0 + 1.0 / n) + sigma_floor * sigma_floor).sqrt()
+    empirical_bayes_hose_var(nucleus, level, sd_raw, count).sqrt()
 }
 
 pub fn compute_multiplet_lines(
@@ -1037,16 +1059,95 @@ pub fn compute_multiplet_lines(
 }
 
 pub fn is_exchanging_solvent(solvent: &str) -> bool {
-    let key: String = solvent
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
+    let trimmed = solvent.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let norm = normalize_solvent_unicode(trimmed).to_ascii_lowercase();
+    let has_d2o = norm.contains("d2o")
+        || norm.contains("2h2o")
+        || norm.contains("heavy water")
+        || norm.contains("deuterated water")
+        || norm.contains("deuterium oxide")
+        || norm.contains("water-d2");
+    let norm_no_2h2o = norm.replace("2h2o", "");
+    let has_h2o = norm_no_2h2o.contains("h2o") || norm_no_2h2o.contains("light water");
+
+    if has_d2o && has_h2o {
+        // Parse explicit percentage form like "10% H2O/90% D2O" or "90% D2O / 10% H2O".
+        let mut d2o_pct: Option<f64> = None;
+        let mut h2o_pct: Option<f64> = None;
+        for part in norm.split(['/', ',', ';']) {
+            let p = part.trim();
+            if let Some(pct) = parse_leading_number_before(p, '%') {
+                if p.contains("d2o") || p.contains("2h2o") {
+                    d2o_pct = Some(pct);
+                } else if p.contains("h2o") {
+                    h2o_pct = Some(pct);
+                }
+            }
+        }
+        if let (Some(dp), Some(hp)) = (d2o_pct, h2o_pct) {
+            return dp > hp;
+        }
+        if let Some(dp) = d2o_pct {
+            return dp > 50.0;
+        }
+        if let Some(hp) = h2o_pct {
+            return hp < 50.0;
+        }
+        // Parse explicit ratio form like "D2O/H2O 9:1" or "H2O/D2O 9:1".
+        if let Some(ratio_tok) = norm
+            .split_whitespace()
+            .find(|t| t.contains(':') && t.split(':').count() == 2)
+        {
+            let mut it = ratio_tok.split(':');
+            if let (Some(a), Some(b)) = (
+                it.next().and_then(|s| s.parse::<f64>().ok()),
+                it.next().and_then(|s| s.parse::<f64>().ok()),
+            ) {
+                let d_pos = norm.find("d2o").or_else(|| norm.find("2h2o"));
+                let h_pos = norm.find("h2o");
+                if let (Some(dp), Some(hp)) = (d_pos, h_pos) {
+                    return if dp < hp { a > b } else { b > a };
+                }
+            }
+        }
+        // Unquantified H2O/D2O or equal mixture defaults to non-exchanging.
+        return false;
+    }
+
+    let key: String = norm.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if key == "cd3oh" {
+        return false;
+    }
     matches!(
         key.as_str(),
-        "d2o" | "deuteriumoxide" | "heavywater" | "cd3od" | "meod" | "meodd4" | "methanold4"
+        "d2o"
+            | "deuteriumoxide"
+            | "heavywater"
+            | "deuteratedwater"
+            | "2h2o"
+            | "waterd2"
+            | "cd4o"
+            | "cd3od"
+            | "meod"
+            | "meodd4"
+            | "methanold4"
+            | "t2o"
+            | "dcl"
+            | "d2so4"
+            | "tfad"
+            | "cd3cood"
+            | "acodd4"
     )
+}
+
+fn parse_leading_number_before(s: &str, marker: char) -> Option<f64> {
+    let idx = s.find(marker)?;
+    let before = s[..idx].trim();
+    let tok = before.split_whitespace().last()?;
+    tok.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 pub type NmrGnnEnsemble = NmrGnnBundle;
@@ -1214,6 +1315,258 @@ pub fn try_predict_nmr_with_options(
     try_predict_nmr_with_options_and_scaffolds(mol, nucleus, solvent, opts, None)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct NucleusCalib {
+    gnn_sd_scale: f64,
+    disagree_scale: f64,
+    s_hose_hit: f64,
+    s_novel_ch: f64,
+    s_novel_xh: f64,
+}
+
+fn calibration_for_nucleus(gnn: Option<&NmrGnnEnsemble>, nucleus: NmrNucleus) -> NucleusCalib {
+    if let Some(cal) = gnn.and_then(|g| g.metadata.uncertainty_calibration.as_ref()) {
+        match nucleus {
+            NmrNucleus::C13 => NucleusCalib {
+                gnn_sd_scale: cal.c13_gnn_sd_scale,
+                disagree_scale: cal.c13_disagree_scale,
+                s_hose_hit: cal.c13_s_hose_hit,
+                s_novel_ch: cal.c13_s_novel,
+                s_novel_xh: cal.c13_s_novel,
+            },
+            NmrNucleus::H1 => NucleusCalib {
+                gnn_sd_scale: cal.h1_gnn_sd_scale,
+                disagree_scale: cal.h1_disagree_scale,
+                s_hose_hit: cal.h1_s_hose_hit,
+                s_novel_ch: cal.h1_ch_s_novel,
+                s_novel_xh: cal.h1_xh_s_novel,
+            },
+        }
+    } else {
+        match nucleus {
+            NmrNucleus::C13 => NucleusCalib {
+                gnn_sd_scale: 0.85,
+                disagree_scale: 1.0,
+                s_hose_hit: 1.0,
+                s_novel_ch: 1.0,
+                s_novel_xh: 1.0,
+            },
+            NmrNucleus::H1 => NucleusCalib {
+                gnn_sd_scale: 1.0,
+                disagree_scale: 1.0,
+                s_hose_hit: 1.0,
+                s_novel_ch: 1.0,
+                s_novel_xh: 1.0,
+            },
+        }
+    }
+}
+
+fn is_gnn_supported_element(el: &str) -> bool {
+    matches!(
+        el,
+        "H" | "D" | "T" | "B" | "C" | "N" | "O" | "F" | "Si" | "P" | "S" | "Cl" | "Se" | "Br" | "I"
+    )
+}
+
+fn validate_gnn_output(nucleus: NmrNucleus, mu: f64, sd: f64) -> Result<(), String> {
+    let ok = match nucleus {
+        NmrNucleus::C13 => {
+            mu.is_finite()
+                && (-100.0..=300.0).contains(&mu)
+                && sd.is_finite()
+                && sd > 0.0
+                && sd <= 100.0
+        }
+        NmrNucleus::H1 => {
+            mu.is_finite()
+                && (-20.0..=25.0).contains(&mu)
+                && sd.is_finite()
+                && sd > 0.0
+                && sd <= 20.0
+        }
+    };
+    if !ok {
+        return Err(format!(
+            "invalid GNN {} prediction (mu={mu}, sd={sd})",
+            nucleus.as_str()
+        ));
+    }
+    Ok(())
+}
+
+/// Partition `mol` into connected components, returning `(comp_mol, orig_atom_indices)` for
+/// every component that contains no metals, wildcards, or out-of-domain elements.
+fn gnn_eligible_components(mol: &AnalytMol) -> Vec<(AnalytMol, Vec<usize>)> {
+    let n = mol.atoms.len();
+    let adj = mol.adjacency();
+    let mut seen = vec![false; n];
+    let mut out = Vec::new();
+    for start in 0..n {
+        if seen[start] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut q = VecDeque::new();
+        seen[start] = true;
+        q.push_back(start);
+        while let Some(u) = q.pop_front() {
+            comp.push(u);
+            for &(v, _) in &adj[u] {
+                if !seen[v] {
+                    seen[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+        comp.sort_unstable();
+        let eligible = comp.iter().all(|&i| {
+            !is_metal_like(&mol.atoms[i].element) && is_gnn_supported_element(&mol.atoms[i].element)
+        });
+        if !eligible {
+            continue;
+        }
+        let mut map: HashMap<usize, usize> = HashMap::with_capacity(comp.len());
+        let mut sub = AnalytMol::new();
+        for &orig_i in &comp {
+            let a = &mol.atoms[orig_i];
+            let new_i = sub.add_atom(AnalytAtom {
+                element: a.element.clone(),
+                isotope: a.isotope,
+                formal_charge: a.formal_charge,
+                implicit_h: Some(mol.implicit_h_count(orig_i)),
+                x: a.x,
+                y: a.y,
+                stereo_tag: a.stereo_tag,
+                smiles_neighbor_order: Vec::new(),
+            });
+            map.insert(orig_i, new_i);
+        }
+        for b in &mol.bonds {
+            if let (Some(&na), Some(&nb)) = (map.get(&b.a), map.get(&b.b)) {
+                sub.add_bond(AnalytBond {
+                    a: na,
+                    b: nb,
+                    order: b.order,
+                    aromatic: b.aromatic,
+                    stereo: b.stereo,
+                });
+            }
+        }
+        out.push((sub, comp));
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GnnAtomHit {
+    mu: f64,
+    sd: f64,
+    is_novel: bool,
+}
+
+type GnnHitMap = HashMap<usize, GnnAtomHit>;
+
+fn run_gnn_components_single(
+    gnn: &NmrGnnEnsemble,
+    mol: &AnalytMol,
+    env: &TopologicalEnv,
+    nucleus: NmrNucleus,
+    solvent: Option<&str>,
+    scaffolds: Option<&TrainScaffoldTable>,
+) -> Result<GnnHitMap, String> {
+    if !gnn.weights_trained {
+        return Err("custom GNN bundle is untrained".to_string());
+    }
+    let mol_to_heavy: HashMap<usize, usize> = env
+        .from_mol
+        .iter()
+        .enumerate()
+        .map(|(hi, &mi)| (mi, hi))
+        .collect();
+    let is_c13 = nucleus == NmrNucleus::C13;
+    let mut out = HashMap::new();
+    for (sub, orig_indices) in gnn_eligible_components(mol) {
+        let (preds, scaffold_hash) = gnn
+            .predict_with_scaffold_hash(&sub, solvent, is_c13, false)
+            .map_err(|e| e.to_string())?;
+        let is_novel = scaffolds.is_some_and(|st| st.is_novel_hash(scaffold_hash));
+        for p in preds {
+            validate_gnn_output(nucleus, p.mu_ppm, p.sd_ppm)?;
+            if let Some(&orig_atom) = orig_indices.get(p.mol_atom_idx) {
+                if let Some(&hi) = mol_to_heavy.get(&orig_atom) {
+                    out.insert(
+                        hi,
+                        GnnAtomHit {
+                            mu: p.mu_ppm,
+                            sd: p.sd_ppm,
+                            is_novel,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn run_gnn_components_both(
+    gnn: &NmrGnnEnsemble,
+    mol: &AnalytMol,
+    env: &TopologicalEnv,
+    solvent: Option<&str>,
+    scaffolds: Option<&TrainScaffoldTable>,
+) -> Result<(GnnHitMap, GnnHitMap), String> {
+    if !gnn.weights_trained {
+        return Err("custom GNN bundle is untrained".to_string());
+    }
+    let mol_to_heavy: HashMap<usize, usize> = env
+        .from_mol
+        .iter()
+        .enumerate()
+        .map(|(hi, &mi)| (mi, hi))
+        .collect();
+    let mut out_c = HashMap::new();
+    let mut out_h = HashMap::new();
+    for (sub, orig_indices) in gnn_eligible_components(mol) {
+        let (c_preds, h_preds, scaffold_hash) = gnn
+            .predict_both_with_scaffold_hash(&sub, solvent, false)
+            .map_err(|e| e.to_string())?;
+        let is_novel = scaffolds.is_some_and(|st| st.is_novel_hash(scaffold_hash));
+        for p in c_preds {
+            validate_gnn_output(NmrNucleus::C13, p.mu_ppm, p.sd_ppm)?;
+            if let Some(&orig_atom) = orig_indices.get(p.mol_atom_idx) {
+                if let Some(&hi) = mol_to_heavy.get(&orig_atom) {
+                    out_c.insert(
+                        hi,
+                        GnnAtomHit {
+                            mu: p.mu_ppm,
+                            sd: p.sd_ppm,
+                            is_novel,
+                        },
+                    );
+                }
+            }
+        }
+        for p in h_preds {
+            validate_gnn_output(NmrNucleus::H1, p.mu_ppm, p.sd_ppm)?;
+            if let Some(&orig_atom) = orig_indices.get(p.mol_atom_idx) {
+                if let Some(&hi) = mol_to_heavy.get(&orig_atom) {
+                    out_h.insert(
+                        hi,
+                        GnnAtomHit {
+                            mu: p.mu_ppm,
+                            sd: p.sd_ppm,
+                            is_novel,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    Ok((out_c, out_h))
+}
+
 pub fn try_predict_nmr_with_options_and_scaffolds(
     mol: &AnalytMol,
     nucleus: NmrNucleus,
@@ -1221,16 +1574,16 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
     opts: &NmrPredictOptions<'_>,
     custom_scaffolds: Option<&TrainScaffoldTable>,
 ) -> Result<NmrPrediction, String> {
-    let sol_str = solvent
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("")
-        .to_string();
+    let sol_clean = solvent.map(str::trim).filter(|s| !s.is_empty());
+    let sol_str = sol_clean.unwrap_or("").to_string();
     let env = perceive_topological_env(mol);
+
+    // Fail-closed validation of custom_hose in BOTH HoseOnly and Ensemble modes.
     let hose_tbl = match opts.mode {
         NmrPredictorMode::Additivity | NmrPredictorMode::GnnOnly => None,
         NmrPredictorMode::HoseOnly | NmrPredictorMode::Ensemble => {
             if let Some(ct) = opts.custom_hose {
+                ct.validate()?;
                 Some(ct)
             } else {
                 try_embedded_hose_tables().ok()
@@ -1238,45 +1591,76 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
         }
     };
 
-    let gnn_preds: Option<HashMap<usize, (f64, f64)>> = match opts.mode {
+    // Fail-closed validation of custom_gnn.
+    let gnn_opt: Option<&NmrGnnEnsemble> = match opts.mode {
         NmrPredictorMode::Additivity | NmrPredictorMode::HoseOnly => None,
         NmrPredictorMode::GnnOnly => {
-            let gnn = match opts.custom_gnn {
-                Some(g) => g,
+            let g = match opts.custom_gnn {
+                Some(cg) => {
+                    if !cg.weights_trained {
+                        return Err("custom GNN bundle is untrained".to_string());
+                    }
+                    cg
+                }
                 None => embedded_gnn_ensemble().map_err(|e| e.to_string())?,
             };
-            let scaffolds = match custom_scaffolds {
-                Some(s) => Some(s),
-                None => embedded_train_scaffolds(),
-            };
-            Some(run_gnn_single(gnn, mol, nucleus, solvent, scaffolds)?)
+            Some(g)
         }
-        NmrPredictorMode::Ensemble => {
-            let gnn_res = match opts.custom_gnn {
-                Some(g) => Ok(g),
-                None => embedded_gnn_ensemble(),
-            };
-            match gnn_res {
-                Ok(gnn) => {
-                    let scaffolds = match custom_scaffolds {
-                        Some(s) => Some(s),
-                        None => embedded_train_scaffolds(),
-                    };
-                    run_gnn_single(gnn, mol, nucleus, solvent, scaffolds).ok()
+        NmrPredictorMode::Ensemble => match opts.custom_gnn {
+            Some(cg) => {
+                if !cg.weights_trained {
+                    return Err("custom GNN bundle is untrained".to_string());
                 }
-                Err(_) => None,
+                Some(cg)
             }
+            None => embedded_gnn_ensemble().ok(),
+        },
+    };
+
+    let canon_sol = match opts.mode {
+        NmrPredictorMode::Additivity => None,
+        _ => {
+            let use_v0193 = gnn_opt.is_some_and(|g| g.uses_solvent_physics());
+            canonical_hose_solvent_for_model(sol_clean, use_v0193)
         }
     };
 
+    let scaffolds = match custom_scaffolds {
+        Some(s) => Some(s),
+        None => {
+            if gnn_opt.is_some() {
+                embedded_train_scaffolds()
+            } else {
+                None
+            }
+        }
+    };
+    let gnn_preds = match (opts.mode, gnn_opt) {
+        (NmrPredictorMode::GnnOnly, Some(g)) => Some(run_gnn_components_single(
+            g, mol, &env, nucleus, sol_clean, scaffolds,
+        )?),
+        (NmrPredictorMode::Ensemble, Some(g)) => {
+            let res = run_gnn_components_single(g, mol, &env, nucleus, sol_clean, scaffolds);
+            match res {
+                Ok(m) => Some(m),
+                Err(e) if opts.custom_gnn.is_some() => return Err(e),
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    };
+
+    let calib = calibration_for_nucleus(gnn_opt, nucleus);
     build_signals(
         mol,
         &env,
         nucleus,
         &sol_str,
+        canon_sol,
         opts.mode,
         hose_tbl,
         gnn_preds.as_ref(),
+        calib,
     )
 }
 
@@ -1286,19 +1670,101 @@ pub fn try_predict_nmr_both_with_options_and_scaffolds(
     opts: &NmrPredictOptions<'_>,
     custom_scaffolds: Option<&TrainScaffoldTable>,
 ) -> Result<(NmrPrediction, NmrPrediction), String> {
-    let h1 = try_predict_nmr_with_options_and_scaffolds(
+    let sol_clean = solvent.map(str::trim).filter(|s| !s.is_empty());
+    let sol_str = sol_clean.unwrap_or("").to_string();
+    let env = perceive_topological_env(mol);
+
+    let hose_tbl = match opts.mode {
+        NmrPredictorMode::Additivity | NmrPredictorMode::GnnOnly => None,
+        NmrPredictorMode::HoseOnly | NmrPredictorMode::Ensemble => {
+            if let Some(ct) = opts.custom_hose {
+                ct.validate()?;
+                Some(ct)
+            } else {
+                try_embedded_hose_tables().ok()
+            }
+        }
+    };
+
+    let gnn_opt: Option<&NmrGnnEnsemble> = match opts.mode {
+        NmrPredictorMode::Additivity | NmrPredictorMode::HoseOnly => None,
+        NmrPredictorMode::GnnOnly => {
+            let g = match opts.custom_gnn {
+                Some(cg) => {
+                    if !cg.weights_trained {
+                        return Err("custom GNN bundle is untrained".to_string());
+                    }
+                    cg
+                }
+                None => embedded_gnn_ensemble().map_err(|e| e.to_string())?,
+            };
+            Some(g)
+        }
+        NmrPredictorMode::Ensemble => match opts.custom_gnn {
+            Some(cg) => {
+                if !cg.weights_trained {
+                    return Err("custom GNN bundle is untrained".to_string());
+                }
+                Some(cg)
+            }
+            None => embedded_gnn_ensemble().ok(),
+        },
+    };
+
+    let canon_sol = match opts.mode {
+        NmrPredictorMode::Additivity => None,
+        _ => {
+            let use_v0193 = gnn_opt.is_some_and(|g| g.uses_solvent_physics());
+            canonical_hose_solvent_for_model(sol_clean, use_v0193)
+        }
+    };
+
+    let scaffolds = match custom_scaffolds {
+        Some(s) => Some(s),
+        None => {
+            if gnn_opt.is_some() {
+                embedded_train_scaffolds()
+            } else {
+                None
+            }
+        }
+    };
+    let (gnn_c, gnn_h) = match (opts.mode, gnn_opt) {
+        (NmrPredictorMode::GnnOnly, Some(g)) => {
+            let (c, h) = run_gnn_components_both(g, mol, &env, sol_clean, scaffolds)?;
+            (Some(c), Some(h))
+        }
+        (NmrPredictorMode::Ensemble, Some(g)) => {
+            match run_gnn_components_both(g, mol, &env, sol_clean, scaffolds) {
+                Ok((c, h)) => (Some(c), Some(h)),
+                Err(e) if opts.custom_gnn.is_some() => return Err(e),
+                Err(_) => (None, None),
+            }
+        }
+        _ => (None, None),
+    };
+
+    let h1 = build_signals(
         mol,
+        &env,
         NmrNucleus::H1,
-        solvent,
-        opts,
-        custom_scaffolds,
+        &sol_str,
+        canon_sol,
+        opts.mode,
+        hose_tbl,
+        gnn_h.as_ref(),
+        calibration_for_nucleus(gnn_opt, NmrNucleus::H1),
     )?;
-    let c13 = try_predict_nmr_with_options_and_scaffolds(
+    let c13 = build_signals(
         mol,
+        &env,
         NmrNucleus::C13,
-        solvent,
-        opts,
-        custom_scaffolds,
+        &sol_str,
+        canon_sol,
+        opts.mode,
+        hose_tbl,
+        gnn_c.as_ref(),
+        calibration_for_nucleus(gnn_opt, NmrNucleus::C13),
     )?;
     Ok((h1, c13))
 }
@@ -1309,21 +1775,18 @@ pub fn predict_nmr_both_with_options_and_scaffolds(
     opts: &NmrPredictOptions<'_>,
     custom_scaffolds: Option<&TrainScaffoldTable>,
 ) -> (NmrPrediction, NmrPrediction) {
-    let h1 = predict_nmr_with_options_and_scaffolds(
-        mol,
-        NmrNucleus::H1,
-        solvent,
-        opts,
-        custom_scaffolds,
-    );
-    let c13 = predict_nmr_with_options_and_scaffolds(
-        mol,
-        NmrNucleus::C13,
-        solvent,
-        opts,
-        custom_scaffolds,
-    );
-    (h1, c13)
+    try_predict_nmr_both_with_options_and_scaffolds(mol, solvent, opts, custom_scaffolds)
+        .unwrap_or_else(|_| {
+            let add_opts = NmrPredictOptions {
+                mode: NmrPredictorMode::Additivity,
+                custom_hose: None,
+                custom_gnn: None,
+            };
+            (
+                predict_additivity_only(mol, NmrNucleus::H1, solvent, &add_opts),
+                predict_additivity_only(mol, NmrNucleus::C13, solvent, &add_opts),
+            )
+        })
 }
 
 fn predict_additivity_only(
@@ -1343,9 +1806,11 @@ fn predict_additivity_only(
         &env,
         nucleus,
         &sol_str,
+        None,
         NmrPredictorMode::Additivity,
         None,
         None,
+        calibration_for_nucleus(None, nucleus),
     )
     .unwrap_or(NmrPrediction {
         nucleus,
@@ -1354,46 +1819,31 @@ fn predict_additivity_only(
     })
 }
 
-fn run_gnn_single(
-    gnn: &NmrGnnEnsemble,
-    mol: &AnalytMol,
-    nucleus: NmrNucleus,
-    solvent: Option<&str>,
-    scaffolds: Option<&TrainScaffoldTable>,
-) -> Result<HashMap<usize, (f64, f64)>, String> {
-    let is_c13 = nucleus == NmrNucleus::C13;
-    let (preds, scaffold_hash) = gnn
-        .predict_with_scaffold_hash(mol, solvent, is_c13, false)
-        .map_err(|e| e.to_string())?;
-    let _is_novel = scaffolds.is_some_and(|st| st.is_novel_hash(scaffold_hash));
-    let mut map = HashMap::with_capacity(preds.len());
-    for p in preds {
-        map.insert(p.heavy_idx, (p.mu_ppm, p.sd_ppm));
-    }
-    Ok(map)
-}
-
+#[allow(clippy::too_many_arguments)]
 fn build_signals(
     _mol: &AnalytMol,
     env: &TopologicalEnv,
     nucleus: NmrNucleus,
     solvent: &str,
+    canon_sol: Option<&'static str>,
     mode: NmrPredictorMode,
     hose_tbl: Option<&OnmrTables>,
-    gnn_preds: Option<&HashMap<usize, (f64, f64)>>,
+    gnn_preds: Option<&HashMap<usize, GnnAtomHit>>,
+    calib: NucleusCalib,
 ) -> Result<NmrPrediction, String> {
     let n = env.atoms.len();
-    let canon_sol = canonical_hose_solvent(if solvent.is_empty() {
-        None
-    } else {
-        Some(solvent)
-    });
+    let exchanging = is_exchanging_solvent(solvent);
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for i in 0..n {
         let a = &env.atoms[i];
+        let is_xh = nucleus == NmrNucleus::H1 && a.element != "C";
         let include = match nucleus {
             NmrNucleus::C13 => a.element == "C",
-            NmrNucleus::H1 => a.h_count > 0 && matches!(a.element.as_str(), "C" | "N" | "O" | "S"),
+            NmrNucleus::H1 => {
+                a.h_count > 0
+                    && matches!(a.element.as_str(), "C" | "N" | "O" | "S")
+                    && !(is_xh && exchanging)
+            }
         };
         if include {
             groups.entry(env.symmetry_class[i]).or_default().push(i);
@@ -1415,7 +1865,12 @@ fn build_signals(
         let top_code = codes.last().cloned().unwrap_or_default();
         let top_hash = format!("{:08x}", fnv1a_code_hash(nucleus, &top_code));
         let is_xh = nucleus == NmrNucleus::H1 && a.element != "C";
-        let broad = is_xh || (is_xh && is_exchanging_solvent(solvent));
+        let broad = is_xh;
+        let s_novel_mult = if is_xh {
+            calib.s_novel_xh
+        } else {
+            calib.s_novel_ch
+        };
 
         let (add_mu, add_sd) = additivity_estimate(env, rep, nucleus);
         let for_fusion = mode == NmrPredictorMode::Ensemble;
@@ -1431,50 +1886,118 @@ fn build_signals(
             }
             Some(hit)
         });
-        let gnn_hit = gnn_preds.and_then(|m| m.get(&rep).copied());
 
-        let (shift_ppm, sd_ppm, sphere_level, source) = match (mode, gnn_hit, hose_hit) {
-            (NmrPredictorMode::Additivity, _, _) => (add_mu, add_sd, 0, ShiftSource::Additivity),
+        // Average GNN predictions across symmetry-equivalent atoms in the group.
+        let gnn_hit: Option<GnnAtomHit> = gnn_preds.and_then(|m| {
+            let mut sum_mu = 0.0;
+            let mut sum_sd = 0.0;
+            let mut cnt = 0usize;
+            let mut any_novel = false;
+            for &idx in &atom_group {
+                if let Some(h) = m.get(&idx) {
+                    sum_mu += h.mu;
+                    sum_sd += h.sd;
+                    any_novel |= h.is_novel;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                Some(GnnAtomHit {
+                    mu: sum_mu / cnt as f64,
+                    sd: sum_sd / cnt as f64,
+                    is_novel: any_novel,
+                })
+            } else {
+                None
+            }
+        });
+
+        let (shift_ppm, sd_ppm, sphere_level, source, sig_solvent) = match (mode, gnn_hit, hose_hit)
+        {
+            (NmrPredictorMode::Additivity, _, _) => {
+                (add_mu, add_sd, 0, ShiftSource::Additivity, None)
+            }
             (NmrPredictorMode::HoseOnly, _, Some(hh)) => (
                 hh.shift_ppm,
                 empirical_bayes_hose_sd(nucleus, hh.level, hh.sd_raw_ppm, hh.count),
                 hh.level,
                 ShiftSource::Hose,
+                if hh.from_solvent {
+                    canon_sol.map(ToString::to_string)
+                } else {
+                    None
+                },
             ),
-            (NmrPredictorMode::HoseOnly, _, None) => (add_mu, add_sd, 0, ShiftSource::Additivity),
-            (NmrPredictorMode::GnnOnly, Some((g_mu, g_sd)), _) => {
-                (g_mu, g_sd.max(0.01), 0, ShiftSource::Gnn)
+            (NmrPredictorMode::HoseOnly, _, None) => {
+                (add_mu, add_sd, 0, ShiftSource::Additivity, None)
             }
-            (NmrPredictorMode::GnnOnly, None, _) => (add_mu, add_sd, 0, ShiftSource::Additivity),
-            (NmrPredictorMode::Ensemble, Some((g_mu, g_sd)), Some(hh)) => {
-                // Spec 26 §3.3 uncalibrated inverse-variance fusion scales.
-                let gnn_sd_scale = match nucleus {
-                    NmrNucleus::C13 => 0.85,
-                    NmrNucleus::H1 => 1.0,
+            (NmrPredictorMode::GnnOnly, Some(gh), _) => {
+                let sd_g = (gh.sd * calib.gnn_sd_scale).clamp(1e-4, 100.0);
+                let sd_final = if gh.is_novel {
+                    sd_g * s_novel_mult
+                } else {
+                    sd_g
                 };
-                let s_g = (g_sd * gnn_sd_scale).max(0.01);
-                let s_h = empirical_bayes_hose_sd(nucleus, hh.level, hh.sd_raw_ppm, hh.count);
-                let wg = 1.0 / (s_g * s_g);
-                let wh = 1.0 / (s_h * s_h);
-                let mu = (wg * g_mu + wh * hh.shift_ppm) / (wg + wh);
-                let sd = (1.0 / (wg + wh)).sqrt();
-                (mu, sd, hh.level, ShiftSource::Ensemble)
+                (gh.mu, sd_final, 0, ShiftSource::Gnn, None)
             }
-            (NmrPredictorMode::Ensemble, Some((g_mu, g_sd)), None) => {
-                let gnn_sd_scale = match nucleus {
-                    NmrNucleus::C13 => 0.85,
-                    NmrNucleus::H1 => 1.0,
+            (NmrPredictorMode::GnnOnly, None, _) => {
+                (add_mu, add_sd, 0, ShiftSource::Additivity, None)
+            }
+            (NmrPredictorMode::Ensemble, Some(gh), Some(hh)) => {
+                // Exact Spec 26 §3.1 inverse-variance fusion equation.
+                let sd_g = (gh.sd * calib.gnn_sd_scale).clamp(1e-4, 100.0);
+                let inv_g = 1.0 / (sd_g * sd_g);
+                let var_h_eff =
+                    empirical_bayes_hose_var(nucleus, hh.level, hh.sd_raw_ppm, hh.count);
+                let inv_h = 1.0 / var_h_eff.clamp(1e-6, 1e4);
+                let denom = inv_g + inv_h;
+                let w_g = inv_g / denom;
+                let w_h = 1.0 - w_g;
+                let mu = w_g * gh.mu + w_h * hh.shift_ppm;
+                let diff = gh.mu - hh.shift_ppm;
+                let sd_base = (1.0 / denom + calib.disagree_scale * w_g * w_h * diff * diff)
+                    .max(1e-8)
+                    .sqrt()
+                    * calib.s_hose_hit;
+                let sd_final = if gh.is_novel {
+                    sd_base * s_novel_mult
+                } else {
+                    sd_base
                 };
-                (g_mu, (g_sd * gnn_sd_scale).max(0.01), 0, ShiftSource::Gnn)
+                (
+                    mu,
+                    sd_final,
+                    hh.level,
+                    ShiftSource::Ensemble,
+                    if hh.from_solvent {
+                        canon_sol.map(ToString::to_string)
+                    } else {
+                        None
+                    },
+                )
+            }
+            (NmrPredictorMode::Ensemble, Some(gh), None) => {
+                let sd_g = (gh.sd * calib.gnn_sd_scale).clamp(1e-4, 100.0);
+                let sd_final = if gh.is_novel {
+                    sd_g * s_novel_mult
+                } else {
+                    sd_g
+                };
+                (gh.mu, sd_final, 0, ShiftSource::Gnn, None)
             }
             (NmrPredictorMode::Ensemble, None, Some(hh)) => (
                 hh.shift_ppm,
                 empirical_bayes_hose_sd(nucleus, hh.level, hh.sd_raw_ppm, hh.count),
                 hh.level,
                 ShiftSource::Hose,
+                if hh.from_solvent {
+                    canon_sol.map(ToString::to_string)
+                } else {
+                    None
+                },
             ),
             (NmrPredictorMode::Ensemble, None, None) => {
-                (add_mu, add_sd, 0, ShiftSource::Additivity)
+                (add_mu, add_sd, 0, ShiftSource::Additivity, None)
             }
         };
 
@@ -1508,7 +2031,7 @@ fn build_signals(
             group_label,
             hose_hash: top_hash,
             hose_code: used_code,
-            solvent: canon_sol.map(ToString::to_string),
+            solvent: sig_solvent,
             source,
         });
     }
@@ -1562,7 +2085,7 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                 {
                     shift += 9.3;
                 }
-                return (shift, 5.5);
+                return (shift, 4.5);
             }
             if has_dbl_o {
                 let shift = if has_single_o {
@@ -1571,24 +2094,64 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                     170.0 // amide
                 } else if a.h_count >= 1 {
                     198.0 // aldehyde
+                } else if nbs.iter().any(|e| {
+                    env.edges[e.to]
+                        .iter()
+                        .any(|e2| e2.to != idx && env.bonds[e2.bond_idx].order == 2)
+                }) {
+                    197.5 // conjugated enone (e.g. methyl vinyl ketone)
                 } else {
                     206.0 // ketone
                 };
-                return (shift, 6.0);
+                return (shift, 4.0);
             }
             if has_triple {
                 let is_nitrile = nbs.iter().any(|e| env.atoms[e.to].element == "N");
-                return (if is_nitrile { 117.0 } else { 76.0 }, 5.0);
+                return (if is_nitrile { 117.0 } else { 76.0 }, 4.5);
             }
             if has_dbl_c {
-                let shift = match a.h_count {
-                    2 => 113.0,
-                    1 => 132.0,
-                    _ => 140.0,
+                // Detect conjugation to an adjacent C=O (enone: methyl vinyl ketone).
+                let conj_co = nbs.iter().any(|e| {
+                    env.atoms[e.to].element == "C"
+                        && env.bonds[e.bond_idx].order == 1
+                        && env.edges[e.to].iter().any(|e2| {
+                            env.bonds[e2.bond_idx].order == 2 && env.atoms[e2.to].element == "O"
+                        })
+                });
+                let beta_co = nbs.iter().any(|e| {
+                    env.atoms[e.to].element == "C"
+                        && env.bonds[e.bond_idx].order == 2
+                        && env.edges[e.to].iter().any(|e2| {
+                            e2.to != idx
+                                && env.atoms[e2.to].element == "C"
+                                && env.edges[e2.to].iter().any(|e3| {
+                                    env.bonds[e3.bond_idx].order == 2
+                                        && env.atoms[e3.to].element == "O"
+                                })
+                        })
+                });
+                let shift = if conj_co {
+                    match a.h_count {
+                        2 => 128.0,
+                        1 => 137.0,
+                        _ => 145.0,
+                    }
+                } else if beta_co {
+                    match a.h_count {
+                        2 => 128.5,
+                        1 => 143.0,
+                        _ => 150.0,
+                    }
+                } else {
+                    match a.h_count {
+                        2 => 113.0,
+                        1 => 132.0,
+                        _ => 140.0,
+                    }
                 };
-                return (shift, 6.5);
+                return (shift, 4.5);
             }
-            // sp3 Grant & Paul base + alpha heteroatom increments.
+            // sp3 Grant & Paul base + alpha heteroatom & beta-carbon increments.
             let mut shift = match a.h_count {
                 4 => -2.3,
                 3 => 13.0,
@@ -1596,6 +2159,15 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                 1 => 34.0,
                 _ => 38.0,
             };
+            let has_alpha_co = nbs.iter().any(|e| {
+                env.atoms[e.to].element == "C"
+                    && env.edges[e.to].iter().any(|e2| {
+                        env.bonds[e2.bond_idx].order == 2 && env.atoms[e2.to].element == "O"
+                    })
+            });
+            if has_alpha_co && a.h_count == 3 {
+                shift += 13.0; // acetyl CH3 ~ 26 ppm
+            }
             for e in nbs {
                 let nb_el = env.atoms[e.to].element.as_str();
                 shift += match nb_el {
@@ -1610,7 +2182,7 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
                     _ => 0.0,
                 };
             }
-            (shift, 5.5)
+            (shift, 4.5)
         }
         NmrNucleus::H1 => {
             if a.element == "O" {
@@ -1768,9 +2340,12 @@ pub fn multiplicity_string(s: &NmrSignal) -> String {
 }
 
 pub fn signal_quality(s: &NmrSignal, nucleus: NmrNucleus) -> ShiftQuality {
+    if s.source == ShiftSource::Additivity {
+        return ShiftQuality::Rough;
+    }
     let (good, med) = match nucleus {
-        NmrNucleus::C13 => (2.5, 5.0),
-        NmrNucleus::H1 => (0.25, 0.55),
+        NmrNucleus::C13 => (1.5, 3.0),
+        NmrNucleus::H1 => (0.15, 0.30),
     };
     if s.sd_ppm <= good {
         ShiftQuality::Good
@@ -1782,9 +2357,9 @@ pub fn signal_quality(s: &NmrSignal, nucleus: NmrNucleus) -> ShiftQuality {
 }
 
 pub fn acs_report_text(p: &NmrPrediction, mhz_1h: f64, solvent: &str) -> String {
-    let nuc_mhz = match p.nucleus {
-        NmrNucleus::H1 => mhz_1h.round() as u32,
-        NmrNucleus::C13 => (mhz_1h * 0.251_449_53).round() as u32,
+    let (nuc_label, nuc_mhz) = match p.nucleus {
+        NmrNucleus::H1 => ("¹H", mhz_1h.round() as u32),
+        NmrNucleus::C13 => ("¹³C", (mhz_1h * 0.251_449_53).round() as u32),
     };
     let sol = if solvent.trim().is_empty() {
         "neat"
@@ -1814,40 +2389,68 @@ pub fn acs_report_text(p: &NmrPrediction, mhz_1h: f64, solvent: &str) -> String 
         }
     }
     format!(
-        "{} NMR ({nuc_mhz} MHz, {sol}) δ {}.",
-        p.nucleus.as_str(),
+        "{nuc_label} NMR ({nuc_mhz} MHz, {sol}) δ {}.",
         items.join(", ")
     )
 }
 
 pub fn details_table_tsv(p: &NmrPrediction) -> String {
-    let mut out = String::from(
-        "atoms\tgroup\tshift_ppm\tsd_ppm\tnuclei\tmultiplicity\tlevel\tsource\those_hash\those_code\n",
-    );
+    let mut out = match p.nucleus {
+        NmrNucleus::H1 => String::from(
+            "Group\tδ (ppm)\tMultiplicity\tJ (Hz)\tIntegral\tSpheres matched\tMeasured in\tSpread (ppm)\tQuality\tSource\n",
+        ),
+        NmrNucleus::C13 => String::from(
+            "Group\tδ (ppm)\tCarbons\tSpheres matched\tMeasured in\tSpread (ppm)\tQuality\tSource\n",
+        ),
+    };
     let prec = match p.nucleus {
-        NmrNucleus::H1 => 3,
-        NmrNucleus::C13 => 2,
+        NmrNucleus::H1 => 2,
+        NmrNucleus::C13 => 1,
     };
     for s in &p.signals {
-        let atom_list = s
-            .atoms
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        out.push_str(&format!(
-            "{atom_list}\t{}\t{:.prec$}\t{:.prec$}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            s.group_label,
-            s.shift_ppm,
-            s.sd_ppm,
-            s.nuclei,
-            multiplicity_string(s),
-            s.sphere_level,
-            s.source.as_str(),
-            s.hose_hash,
-            s.hose_code,
-            prec = prec
-        ));
+        let measured_in = match s.source {
+            ShiftSource::Gnn | ShiftSource::Additivity => "-",
+            ShiftSource::Hose | ShiftSource::Ensemble => {
+                s.solvent.as_deref().unwrap_or("any solvent")
+            }
+        };
+        let q = signal_quality(s, p.nucleus).as_str();
+        match p.nucleus {
+            NmrNucleus::H1 => {
+                let js = if s.couplings.is_empty() || s.broad {
+                    "-".to_string()
+                } else {
+                    s.couplings
+                        .iter()
+                        .map(|c| format!("{:.1}", c.j_hz))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                out.push_str(&format!(
+                    "{}\t{:.prec$}\t{}\t{js}\t{}\t{}\t{measured_in}\t{:.prec$}\t{q}\t{}\n",
+                    s.group_label,
+                    s.shift_ppm,
+                    multiplicity_string(s),
+                    s.nuclei,
+                    s.sphere_level,
+                    s.sd_ppm,
+                    s.source.as_str(),
+                    prec = prec
+                ));
+            }
+            NmrNucleus::C13 => {
+                out.push_str(&format!(
+                    "{}\t{:.prec$}\t{}\t{}\t{measured_in}\t{:.prec$}\t{q}\t{}\n",
+                    s.group_label,
+                    s.shift_ppm,
+                    s.nuclei,
+                    s.sphere_level,
+                    s.sd_ppm,
+                    s.source.as_str(),
+                    prec = prec
+                ));
+            }
+        }
     }
     out
 }

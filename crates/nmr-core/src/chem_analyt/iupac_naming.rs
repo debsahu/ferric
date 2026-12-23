@@ -121,9 +121,10 @@ pub(crate) fn try_inorganic_or_hydride_name(mol: &AnalytMol) -> Option<String> {
     }
     let formula = hill_formula(&counts);
     let name = match formula.as_str() {
-        "H2O" => "water",
+        "H2O" => "oxidane",
         "H2O2" => "hydrogen peroxide",
-        "H3N" => "ammonia",
+        "H3N" => "azane",
+        "H4Si" => "silane",
         "ClH" => "hydrogen chloride",
         "BrH" => "hydrogen bromide",
         "FH" => "hydrogen fluoride",
@@ -305,7 +306,9 @@ pub fn lookup_common_or_drug_smiles(raw: &str) -> Option<&'static str> {
     let key: String = raw.trim().to_ascii_lowercase().replace(['–', '—'], "-");
     let smiles = match key.as_str() {
         // Simple organics & solvents
-        "water" | "h2o" => "O",
+        "water" | "oxidane" | "h2o" => "O",
+        "ammonia" | "azane" | "nh3" => "N",
+        "silane" | "sih4" => "[SiH4]",
         "methane" => "C",
         "ethane" => "CC",
         "propane" => "CCC",
@@ -337,7 +340,7 @@ pub fn lookup_common_or_drug_smiles(raw: &str) -> Option<&'static str> {
         "methyl acetate" => "CC(=O)OC",
         "ethyl acetate" => "CCOC(=O)C",
         "diethyl ether" | "ether" | "ethoxyethane" => "CCOCC",
-        "thf" | "tetrahydrofuran" => "C1CCOC1",
+        "thf" | "tetrahydrofuran" | "oxolane" => "C1CCOC1",
         "dioxane" | "1,4-dioxane" => "C1COCCO1",
         "dmf" | "n,n-dimethylformamide" | "dimethylformamide" => "CN(C)C=O",
         "dmso" | "dimethyl sulfoxide" => "CS(=O)C",
@@ -402,7 +405,7 @@ pub fn lookup_common_or_drug_smiles(raw: &str) -> Option<&'static str> {
         "pyrimidine" => "c1cncnc1",
         "pyrazine" => "c1cnccn1",
         "pyridazine" => "c1ccnnc1",
-        "indole" => "c1ccc2[nH]ccc2c1",
+        "indole" | "1h-indole" => "c1ccc2[nH]ccc2c1",
         "quinoline" => "c1ccc2ncccc2c1",
         "isoquinoline" => "c1ccc2cnccc2c1",
         "purine" => "c1ncc2[nH]cnc2n1",
@@ -481,6 +484,20 @@ pub fn mol_to_iupac_name(raw_mol: &AnalytMol) -> Result<String, String> {
             if let Some(name) = name_mono_aromatic_ring(&mol, ring, &adj, &stereo) {
                 return Ok(name);
             }
+        } else if ring.len() == 5
+            && ring
+                .iter()
+                .filter(|&&a| mol.atoms[a].element == "C")
+                .count()
+                == 4
+            && ring
+                .iter()
+                .filter(|&&a| mol.atoms[a].element == "O")
+                .count()
+                == 1
+            && ring.len() == mol.atoms.iter().filter(|a| a.element != "H").count()
+        {
+            return Ok("oxolane".to_string());
         } else if ring.len() >= 3 && ring.iter().all(|&a| mol.atoms[a].element == "C") {
             if let Some(name) = name_cycloalkane(&mol, ring, &adj) {
                 return Ok(name);
@@ -488,13 +505,32 @@ pub fn mol_to_iupac_name(raw_mol: &AnalytMol) -> Result<String, String> {
         }
     }
 
-    // Check bicyclic / spiro rings.
+    // Check fused bicyclic heteroaromatic 1H-indole (5+6 ring, 8 C + 1 N).
     if rings.len() == 2 {
         let mut ring_union: Vec<usize> = rings[0].clone();
         for &a in &rings[1] {
             if !ring_union.contains(&a) {
                 ring_union.push(a);
             }
+        }
+        let n_c = ring_union
+            .iter()
+            .filter(|&&a| mol.atoms[a].element == "C")
+            .count();
+        let n_n = ring_union
+            .iter()
+            .filter(|&&a| mol.atoms[a].element == "N")
+            .count();
+        let heavy_total = mol.atoms.iter().filter(|a| a.element != "H").count();
+        if ring_union.len() == 9
+            && heavy_total == 9
+            && n_c == 8
+            && n_n == 1
+            && ring_union.iter().all(|&a| arom_atoms[a])
+            && (rings[0].len() == 5 && rings[1].len() == 6
+                || rings[0].len() == 6 && rings[1].len() == 5)
+        {
+            return Ok("1H-indole".to_string());
         }
         if let Some(vb) = analyze_von_baeyer_or_spiro(&mol, &ring_union) {
             let stem = alkane_stem(ring_union.len());
@@ -853,6 +889,56 @@ fn name_acyclic(
         return None;
     }
 
+    // Check simple acyclic esters: R-C(=O)-O-R' -> "<alkyl> <alkanoate>".
+    let oxygens: Vec<usize> = (0..n).filter(|&i| mol.atoms[i].element == "O").collect();
+    if oxygens.len() == 2
+        && mol
+            .atoms
+            .iter()
+            .all(|a| matches!(a.element.as_str(), "C" | "O" | "H"))
+    {
+        for &c_co in &carbons {
+            let o_dbl = adj[c_co]
+                .iter()
+                .find(|&&(nb, bi)| mol.atoms[nb].element == "O" && mol.bonds[bi].order == 2)
+                .map(|&(nb, _)| nb);
+            let o_est = adj[c_co]
+                .iter()
+                .find(|&&(nb, bi)| {
+                    mol.atoms[nb].element == "O" && mol.bonds[bi].order == 1 && adj[nb].len() == 2
+                })
+                .map(|&(nb, _)| nb);
+            if let (Some(_od), Some(oe)) = (o_dbl, o_est) {
+                let c_r = adj[oe]
+                    .iter()
+                    .map(|&(nb, _)| nb)
+                    .find(|&nb| nb != c_co && mol.atoms[nb].element == "C");
+                let c_ac = adj[c_co]
+                    .iter()
+                    .map(|&(nb, _)| nb)
+                    .find(|&nb| nb != oe && mol.atoms[nb].element == "C");
+                if let Some(cr) = c_r {
+                    let acid_len = match c_ac {
+                        Some(ca) => match count_simple_chain(mol, ca, c_co, adj) {
+                            Some(l) => 1 + l,
+                            None => 0,
+                        },
+                        None => 1,
+                    };
+                    if acid_len >= 1 {
+                        if let Some(r_len) = count_simple_chain(mol, cr, oe, adj) {
+                            return Some(format!(
+                                "{}yl {}anoate",
+                                alkane_stem(r_len),
+                                alkane_stem(acid_len)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Check simple ethers: R-O-R'.
     let oxygens: Vec<usize> = (0..n)
         .filter(|&i| mol.atoms[i].element == "O" && adj[i].len() == 2)
@@ -1209,6 +1295,14 @@ pub fn iupac_name_to_mol(name: &str) -> Result<AnalytMol, String> {
             mol.generate_2d_coords_if_missing();
             return Ok(mol);
         }
+    }
+
+    // Handle bicyclo[a.b.c]<alkane> and spiro[a.b]<alkane>.
+    if let Some(mol) = try_parse_bicyclo_or_spiro(core)? {
+        let mut mol = mol;
+        mol.name = Some(trimmed.to_string());
+        mol.generate_2d_coords_if_missing();
+        return Ok(mol);
     }
 
     // Handle cyclo- parents (e.g. cyclohexane, 2-methylcyclohexan-1-ol, cyclohexanone).
@@ -1585,8 +1679,15 @@ fn parse_substituent_list(prefix: &str) -> Result<Vec<(usize, String)>, String> 
     for tok in tokens {
         let is_loc = tok.chars().all(|c| c.is_ascii_digit() || c == ',');
         if is_loc {
-            pending_locs = parse_locant_csv(tok);
+            let locs = parse_locant_csv(tok);
+            if locs.is_empty() || locs.contains(&0) {
+                return Err(format!("invalid locant '{tok}' in '{prefix}'"));
+            }
+            pending_locs = locs;
             continue;
+        }
+        if !tok.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Err(format!("invalid substituent token '{tok}' in '{prefix}'"));
         }
         let sub_name = strip_sub_mult_prefix(tok);
         if pending_locs.is_empty() {
@@ -1597,7 +1698,87 @@ fn parse_substituent_list(prefix: &str) -> Result<Vec<(usize, String)>, String> 
             }
         }
     }
+    if !pending_locs.is_empty() {
+        return Err(format!("dangling locant in '{prefix}'"));
+    }
     Ok(out)
+}
+
+fn try_parse_bicyclo_or_spiro(core: &str) -> Result<Option<AnalytMol>, String> {
+    if let Some(rest) = core.strip_prefix("bicyclo[") {
+        let Some((desc, tail)) = rest.split_once(']') else {
+            return Err(format!("malformed bicyclo descriptor in '{core}'"));
+        };
+        let parts: Vec<usize> = desc
+            .split('.')
+            .map(|x| x.trim().parse::<usize>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| format!("invalid bicyclo bridge lengths '{desc}'"))?;
+        if parts.len() != 3 {
+            return Err(format!("bicyclo requires 3 bridge lengths, got '{desc}'"));
+        }
+        let total = 2 + parts[0] + parts[1] + parts[2];
+        let tail_stem = tail
+            .strip_suffix("ane")
+            .ok_or_else(|| format!("unsupported bicyclo suffix in '{core}'"))?;
+        let named_len = stem_to_length(tail_stem)
+            .ok_or_else(|| format!("unknown bicyclo stem '{tail_stem}'"))?;
+        if named_len != total {
+            return Err(format!(
+                "bicyclo[{desc}] has {total} atoms, stem says {named_len}"
+            ));
+        }
+        let mut mol = AnalytMol::new();
+        let b0 = mol.add_atom(AnalytAtom::new("C"));
+        let b1 = mol.add_atom(AnalytAtom::new("C"));
+        for &blen in &parts {
+            let mut prev = b0;
+            for _ in 0..blen {
+                let c = mol.add_atom(AnalytAtom::new("C"));
+                mol.add_bond(AnalytBond::single(prev, c));
+                prev = c;
+            }
+            mol.add_bond(AnalytBond::single(prev, b1));
+        }
+        return Ok(Some(mol));
+    }
+    if let Some(rest) = core.strip_prefix("spiro[") {
+        let Some((desc, tail)) = rest.split_once(']') else {
+            return Err(format!("malformed spiro descriptor in '{core}'"));
+        };
+        let parts: Vec<usize> = desc
+            .split('.')
+            .map(|x| x.trim().parse::<usize>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| format!("invalid spiro ring lengths '{desc}'"))?;
+        if parts.len() != 2 || parts[0] < 2 || parts[1] < 2 {
+            return Err(format!("invalid spiro descriptor '{desc}'"));
+        }
+        let total = 1 + parts[0] + parts[1];
+        let tail_stem = tail
+            .strip_suffix("ane")
+            .ok_or_else(|| format!("unsupported spiro suffix in '{core}'"))?;
+        let named_len =
+            stem_to_length(tail_stem).ok_or_else(|| format!("unknown spiro stem '{tail_stem}'"))?;
+        if named_len != total {
+            return Err(format!(
+                "spiro[{desc}] has {total} atoms, stem says {named_len}"
+            ));
+        }
+        let mut mol = AnalytMol::new();
+        let s = mol.add_atom(AnalytAtom::new("C"));
+        for &alen in &parts {
+            let mut prev = s;
+            for _ in 0..alen {
+                let c = mol.add_atom(AnalytAtom::new("C"));
+                mol.add_bond(AnalytBond::single(prev, c));
+                prev = c;
+            }
+            mol.add_bond(AnalytBond::single(prev, s));
+        }
+        return Ok(Some(mol));
+    }
+    Ok(None)
 }
 
 fn strip_sub_mult_prefix(s: &str) -> &str {
