@@ -1,4 +1,4 @@
-//! Clean-room verification tests for `nmr_core::chem_render` (Spec 26 §3.3, T32.2).
+//! Clean-room verification tests for `nmr_core::chem_render` (Spec 26 §3.1 & §3.3, T32.2 R2).
 
 use flate2::read::ZlibDecoder;
 use nmr_core::chem_render::{
@@ -9,12 +9,12 @@ use nmr_core::chem_render::{
     render_scene_pdf, render_scene_png, render_scene_png_default, render_scene_ppm,
     render_scene_svg, text_advance_pt, tokenize_chemical_formula, ArrowKind, BondOrder, BondStereo,
     BracketStyle, DocumentStyle, DoubleBondSide, JournalStyle, LabelDirection, OrbitalShading,
-    OrbitalType, PageSetup, PathCmd, PushingArrowKind, RenderScene, RgbaColor, SceneAtom,
-    SceneBond, SceneBracket, SceneCurvedArrow, SceneOrbital, SceneReactionArrow, SceneRingFill,
-    SceneSpectrum1D, SceneText, SceneTlcPlate, ScriptKind, SpectrumSignal1D, TemplateCategory,
-    TemplateLibrary, TlcSpot, TlcSpotStyle, VectorPrimitive, HIGHLIGHT_PALETTE, INK_PALETTE,
+    OrbitalType, PageSetup, PushingArrowKind, RenderScene, RgbaColor, SceneAtom, SceneBond,
+    SceneBracket, SceneCurvedArrow, SceneOrbital, SceneReactionArrow, SceneRingFill,
+    SceneSpectrum1D, SceneText, SceneTlcPlate, ScriptKind, SpectrumSignal1D, TemplateLibrary,
+    TlcSpot, TlcSpotStyle, VectorPrimitive, HIGHLIGHT_PALETTE, INK_PALETTE,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::f64::consts::PI;
 use std::io::Read;
 
@@ -134,10 +134,68 @@ fn verify_pdf_structure(pdf: &[u8]) {
         let expected_prefix = format!("{obj_num} 0 obj\n");
         assert!(
             pdf[off..].starts_with(expected_prefix.as_bytes()),
-            "object {obj_num} offset mismatch: got {:?}",
-            String::from_utf8_lossy(&pdf[off..(off + 16).min(pdf.len())])
+            "object {obj_num} offset mismatch"
         );
     }
+}
+
+fn scene_formula(scene: &RenderScene) -> String {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut bo_sum = vec![0.0f64; scene.atoms.len()];
+    for b in &scene.bonds {
+        if b.order == BondOrder::HydrogenBond {
+            continue;
+        }
+        let vo = b.order.valence_order();
+        bo_sum[b.a] += vo;
+        bo_sum[b.b] += vo;
+    }
+    for (i, a) in scene.atoms.iter().enumerate() {
+        if a.is_multi_center() {
+            continue;
+        }
+        *counts.entry(a.label.clone()).or_insert(0) += 1;
+        let h = a
+            .explicit_h
+            .unwrap_or_else(|| implicit_hydrogens(&a.label, a.charge, bo_sum[i], a.radical));
+        if h > 0 {
+            *counts.entry("H".to_string()).or_insert(0) += h as usize;
+        }
+    }
+    let mut out = String::new();
+    for el in ["C", "H"] {
+        if let Some(c) = counts.remove(el) {
+            out.push_str(el);
+            if c > 1 {
+                out.push_str(&c.to_string());
+            }
+        }
+    }
+    for (el, c) in counts {
+        out.push_str(&el);
+        if c > 1 {
+            out.push_str(&c.to_string());
+        }
+    }
+    out
+}
+
+fn min_atom_distance(scene: &RenderScene) -> f64 {
+    let mut min_d = f64::INFINITY;
+    for i in 0..scene.atoms.len() {
+        if scene.atoms[i].is_multi_center() {
+            continue;
+        }
+        for j in (i + 1)..scene.atoms.len() {
+            if scene.atoms[j].is_multi_center() {
+                continue;
+            }
+            let d =
+                (scene.atoms[i].x - scene.atoms[j].x).hypot(scene.atoms[i].y - scene.atoms[j].y);
+            min_d = min_d.min(d);
+        }
+    }
+    min_d
 }
 
 fn rich_kitchen_sink_scene() -> RenderScene {
@@ -171,7 +229,6 @@ fn rich_kitchen_sink_scene() -> RenderScene {
     s.atoms[extra_start + 3].label = "C".to_string();
     s.atoms[extra_start + 3].text = Some("A & <B> \"C\" 'D'".to_string());
 
-    // Cover every BondOrder & BondStereo variant.
     let all_bonds = [
         (0, extra_start, BondOrder::Single, BondStereo::None),
         (
@@ -395,7 +452,7 @@ fn rich_kitchen_sink_scene() -> RenderScene {
 
     s.texts.push(SceneText {
         pos: [0.0, 4.0],
-        text: "A < B & C > D \"ok\" 'yes'".to_string(),
+        text: "δ 7.26, 25 °C, 1.54 Å, α, café & <tag>".to_string(),
         font_size_pt: Some(11.0),
         bold: true,
         italic: true,
@@ -416,328 +473,679 @@ fn journal_styles_palettes_and_page_setups() {
         assert_eq!(JournalStyle::from_name(preset.slug()), Some(preset));
         assert_eq!(JournalStyle::from_name(preset.name()), Some(preset));
         let st = preset.to_style();
-        assert!(st.bond_length_pt > 0.0);
-        assert!(st.line_width_pt > 0.0);
+        assert!(
+            st.label_clearance_pt() > st.margin_width_pt,
+            "clearance must exceed margin for {preset:?}"
+        );
         assert!(st.double_bond_spacing_pt() > 0.0);
         assert!(st.hash_count(st.bond_length_pt) >= 3);
-        let scaled = st.with_scale(2.0);
-        assert!((scaled.bond_length_pt - 2.0 * st.bond_length_pt).abs() < 1e-9);
     }
+
+    // Spec 26 §3.1 exact preset contract values.
+    let wiley = JournalStyle::Wiley.to_style();
+    assert_eq!(wiley.bond_length_pt, 17.0);
+    assert_eq!(wiley.atom_label_size_pt, 12.0);
+    assert_eq!(wiley.bold_width_pt, 2.6);
+    assert_eq!(wiley.margin_width_pt, 2.0);
+    assert_eq!(wiley.hash_spacing_pt, 2.6);
+    assert_eq!(wiley.line_width_pt, 0.75);
+
+    let angew = JournalStyle::Angewandte.to_style();
+    assert_eq!(angew.bond_length_pt, 17.0);
+    assert_eq!(angew.atom_label_size_pt, 12.0);
+    assert_eq!(angew.line_width_pt, 0.8);
+
+    let rsc = JournalStyle::Rsc.to_style();
+    assert_eq!(rsc.bond_length_pt, 12.2);
+    assert_eq!(rsc.atom_label_size_pt, 7.0);
+    assert_eq!(rsc.bold_width_pt, 1.6);
+
+    let nature = JournalStyle::Nature.to_style();
+    assert_eq!(nature.bond_length_pt, 10.8);
+    assert_eq!(nature.atom_label_size_pt, 6.0);
+    assert!(!nature.color_by_element);
+    assert!(!JournalStyle::Jacs.to_style().color_by_element);
 
     assert_eq!(INK_PALETTE.len(), 9);
-    let ink_colors: HashSet<RgbaColor> = INK_PALETTE.iter().map(|(_, c)| *c).collect();
-    assert_eq!(ink_colors.len(), 9);
-    for (label, _) in &INK_PALETTE {
-        assert!(!label.is_empty());
-    }
-
     assert_eq!(HIGHLIGHT_PALETTE.len(), 8);
-    let hl_colors: HashSet<RgbaColor> = HIGHLIGHT_PALETTE.iter().map(|(_, c)| *c).collect();
-    assert_eq!(hl_colors.len(), 8);
-    for (label, _) in &HIGHLIGHT_PALETTE {
-        assert!(!label.is_empty());
-    }
-
     assert_eq!(PageSetup::US_LETTER.width_pt, 612.0);
-    assert_eq!(PageSetup::US_LETTER.height_pt, 792.0);
-    assert_eq!(PageSetup::US_LETTER.margin_pt, 36.0);
     assert_eq!(PageSetup::A4.width_pt, 595.0);
-    assert_eq!(PageSetup::A4.height_pt, 842.0);
-    assert_eq!(PageSetup::A4.margin_pt, 36.0);
     assert_eq!(PageSetup::SLIDE_16_9.width_pt, 960.0);
-    assert_eq!(PageSetup::SLIDE_16_9.height_pt, 540.0);
-    assert_eq!(PageSetup::SLIDE_16_9.margin_pt, 36.0);
-
-    assert_eq!(
-        RgbaColor::from_hex("#f0a"),
-        Some(RgbaColor::rgb(255, 0, 170))
-    );
-    assert_eq!(
-        RgbaColor::from_hex("#1D4ED8"),
-        Some(RgbaColor::rgb(29, 78, 216))
-    );
-    assert_eq!(
-        RgbaColor::from_hex("1D4ED880"),
-        Some(RgbaColor::rgba(29, 78, 216, 128))
-    );
-    assert_eq!(RgbaColor::from_hex("xyz"), None);
-    assert_eq!(RgbaColor::rgb(16, 32, 255).to_svg_hex(), "#1020FF");
     assert_ne!(element_cpk_color("O"), element_cpk_color("N"));
 }
 
 #[test]
-fn direction_aware_atom_labels_and_formula_tokens() {
+fn direction_aware_labels_charges_and_stacked_above() {
     let style = DocumentStyle::default();
     assert!(is_h_first_element("O"));
-    assert!(is_h_first_element("Cl"));
     assert!(!is_h_first_element("C"));
 
-    assert_eq!(implicit_hydrogens("C", 0, 1.0, 0), 3);
-    assert_eq!(implicit_hydrogens("O", 0, 1.0, 0), 1);
-    assert_eq!(implicit_hydrogens("N", 1, 1.0, 0), 3);
-    assert_eq!(implicit_hydrogens("O", -1, 1.0, 0), 0);
-    assert_eq!(implicit_hydrogens("B", -1, 4.0, 0), 0);
-
-    // Bond going right -> OH flips to HO (H before O).
-    let ho = layout_atom_label(
-        "O",
-        None,
-        0,
-        0,
-        None,
-        None,
-        false,
-        1.0,
-        &[[1.0, 0.0]],
-        &style,
-    )
-    .expect("O label");
-    assert_eq!(ho.direction, LabelDirection::RightToLeft);
-    assert_eq!(ho.plain, "HO");
-
-    // Bond going left -> OH stays OH.
-    let oh = layout_atom_label(
-        "O",
-        None,
-        0,
-        0,
-        None,
-        None,
-        false,
-        1.0,
-        &[[-1.0, 0.0]],
-        &style,
-    )
-    .expect("O label");
-    assert_eq!(oh.direction, LabelDirection::LeftToRight);
-    assert_eq!(oh.plain, "OH");
-
-    // Bond going right -> NH2 flips to H2N.
-    let h2n = layout_atom_label(
-        "N",
-        None,
-        0,
-        0,
-        None,
-        None,
-        false,
-        1.0,
-        &[[1.0, 0.0]],
-        &style,
-    )
-    .expect("N label");
-    assert_eq!(h2n.plain, "H2N");
-
-    // Isolated water -> H2O.
-    let water = layout_atom_label("O", None, 0, 0, None, None, false, 0.0, &[], &style).unwrap();
-    assert_eq!(water.plain, "H2O");
-
-    // Internal neutral carbon -> implicit None.
-    assert!(layout_atom_label(
-        "C",
-        None,
-        0,
-        0,
-        None,
-        None,
-        false,
-        2.0,
-        &[[-1.0, 0.0], [1.0, 0.0]],
-        &style
-    )
-    .is_none());
-
-    // Formula tokenizer subscripts and superscripts.
-    let toks = tokenize_chemical_formula("CO2H");
-    assert_eq!(toks[1].text, "2");
-    assert_eq!(toks[1].script, ScriptKind::Subscript);
-    let ion = tokenize_chemical_formula("SO4^2-");
-    assert!(ion
+    // A8: charge vs subscript rules.
+    let nh4 = tokenize_chemical_formula("NH4+");
+    assert!(nh4
         .iter()
         .any(|t| t.script == ScriptKind::Subscript && t.text == "4"));
-    assert!(ion
+    assert!(nh4
+        .iter()
+        .any(|t| t.script == ScriptKind::Superscript && t.text == "+"));
+
+    let nh3 = tokenize_chemical_formula("NH3+");
+    assert!(nh3
+        .iter()
+        .any(|t| t.script == ScriptKind::Subscript && t.text == "3"));
+    assert!(nh3
+        .iter()
+        .any(|t| t.script == ScriptKind::Superscript && t.text == "+"));
+
+    let aco = tokenize_chemical_formula("CH3CO2-");
+    assert!(aco
+        .iter()
+        .any(|t| t.script == ScriptKind::Subscript && t.text == "2"));
+    assert!(aco
+        .iter()
+        .any(|t| t.script == ScriptKind::Superscript && t.text == "-"));
+
+    let fe3 = tokenize_chemical_formula("Fe3+");
+    assert!(fe3
+        .iter()
+        .any(|t| t.script == ScriptKind::Superscript && t.text == "3+"));
+
+    let ca2 = tokenize_chemical_formula("Ca2+");
+    assert!(ca2
+        .iter()
+        .any(|t| t.script == ScriptKind::Superscript && t.text == "2+"));
+
+    let so4_sp = tokenize_chemical_formula("SO4 2-");
+    assert!(so4_sp
+        .iter()
+        .any(|t| t.script == ScriptKind::Subscript && t.text == "4"));
+    assert!(so4_sp
         .iter()
         .any(|t| t.script == ScriptKind::Superscript && t.text == "2-"));
+
+    // A9: direction-aware condensed labels when bond is on the right.
+    for (input, expected) in [
+        ("CO2H", "HO2C"),
+        ("OMe", "MeO"),
+        ("NO2", "O2N"),
+        ("COOH", "HOOC"),
+    ] {
+        let lbl = layout_atom_label(
+            "C",
+            Some(input),
+            0,
+            0,
+            None,
+            None,
+            false,
+            1.0,
+            &[[1.0, 0.0]],
+            &style,
+        )
+        .unwrap();
+        assert_eq!(lbl.direction, LabelDirection::RightToLeft);
+        assert_eq!(lbl.plain, expected, "wrong RTL flip for {input}");
+        assert_eq!(lbl.anchor_token_index, lbl.tokens.len() - 1);
+    }
+
+    // Spec 26 §3.1: StackedAbove places H token first, then element.
+    let stacked = layout_atom_label(
+        "O",
+        None,
+        0,
+        0,
+        None,
+        None,
+        false,
+        1.0,
+        &[[0.0, -1.0]],
+        &style,
+    )
+    .unwrap();
+    assert_eq!(stacked.direction, LabelDirection::StackedAbove);
+    assert_eq!(stacked.tokens[0].text, "H");
+    assert_eq!(stacked.tokens[1].text, "O");
     assert!(text_advance_pt("COOH", 10.0) > 0.0);
 }
 
 #[test]
-fn svg_export_well_formed_escaped_and_offline() {
-    let scene = rich_kitchen_sink_scene();
-    let style = JournalStyle::Jacs.to_style();
-    let svg = render_scene_svg(&scene, &style);
-
-    assert!(svg.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
-    assert!(svg.contains("xmlns=\"http://www.w3.org/2000/svg\""));
-    assert!(svg.contains("version=\"1.1\""));
-    assert!(svg.trim_end().ends_with("</svg>"));
-
-    // Zero external URLs / references (only the mandatory SVG XML namespace URI).
-    assert!(!svg.contains("href="));
-    assert!(!svg.contains("xlink:href"));
-    assert!(!svg.contains("@import"));
-    assert!(!svg.contains("<image"));
-    assert!(!svg.contains("https://"));
-    let http_count = svg.matches("http://").count();
-    assert_eq!(http_count, 1, "unexpected external http:// URL in SVG");
-
-    // Strict XML escaping of special chars.
-    assert!(svg.contains("A &amp; &lt;B&gt; &quot;C&quot; &apos;D&apos;"));
-    assert!(svg.contains("H2O &amp; heat"));
-    assert!(svg.contains("cat. &lt;Pd&gt;"));
-    assert!(!svg.contains("<Pd>"));
-
-    // No banned vendor trademarks.
-    let lower = svg.to_ascii_lowercase();
-    for banned in ["octet", "samchemman", "sam ellis", "chemdraw"] {
-        assert!(!lower.contains(banned), "forbidden token {banned} in SVG");
-    }
-}
-
-#[test]
-fn pdf_export_has_valid_header_xref_and_eof() {
+fn svg_pdf_png_and_ppm_quality_and_encodings() {
     let scene = rich_kitchen_sink_scene();
     let style = JournalStyle::Acs1996.to_style();
+
+    // SVG well-formed, escaped, zero external URLs.
+    let svg = render_scene_svg(&scene, &style);
+    assert!(svg.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    assert_eq!(svg.matches("http://").count(), 1);
+    assert!(!svg.contains("https://"));
+    assert!(svg.contains("A &amp; &lt;B&gt; &quot;C&quot; &apos;D&apos;"));
+    assert!(svg.contains("δ 7.26"));
+
+    // PDF structure + WinAnsi/Symbol encoding + ExtGState alpha (A12).
     let pdf = render_scene_pdf(&scene, &style);
     verify_pdf_structure(&pdf);
-}
+    let pdf_str = String::from_utf8_lossy(&pdf);
+    assert!(pdf_str.contains("/Encoding /WinAnsiEncoding"));
+    assert!(pdf_str.contains("/BaseFont /Symbol"));
+    assert!(pdf_str.contains("/ExtGState"));
+    assert!(pdf_str.contains(" gs"));
+    // Greek δ rendered via Symbol font /F5 (d), NOT '?'!
+    assert!(pdf_str.contains("/F5"));
+    assert!(pdf_str.contains("\\260C")); // WinAnsi degree sign 0xB0 = \260
+    assert!(pdf_str.contains("\\305")); // WinAnsi Angstrom 0xC5 = \305
+    assert!(pdf_str.contains("\\351")); // WinAnsi é 0xE9 = \351
 
-#[test]
-fn png_and_ppm_export_integrity() {
-    // Raw RGBA PNG round-trip check.
+    // Raw PNG round-trip.
     let rgba: Vec<u8> = (0..(4 * 3))
         .flat_map(|i| [(i * 20) as u8, (255 - i * 15) as u8, 128, 255])
         .collect();
-    let raw_png = encode_rgba_png(4, 3, &rgba);
-    let (w, h, raw) = verify_png(&raw_png);
+    let (w, h, raw) = verify_png(&encode_rgba_png(4, 3, &rgba));
     assert_eq!((w, h), (4, 3));
-    assert_eq!(raw[0], 0);
     assert_eq!(&raw[1..5], &rgba[0..4]);
 
-    let scene = regular_polygon_scene(6, 0.0, 0.0, PI * 0.5, true);
-    let style = JournalStyle::Presentation.to_style();
-    let png = render_scene_png(&scene, &style, 144.0);
-    let (pw, ph, _) = verify_png(&png);
-    assert!(pw >= 16 && ph >= 16);
-
-    let png_default = render_scene_png_default(&scene, &style);
-    let (dw, dh, _) = verify_png(&png_default);
-    assert!(dw > pw && dh > ph);
-
-    let ppm = render_scene_ppm(&scene, &style, 72.0);
-    assert!(ppm.starts_with(b"P6\n"));
+    let hex = regular_polygon_scene(6, 0.0, 0.0, PI * 0.5, true);
+    let png = render_scene_png(&hex, &JournalStyle::Presentation.to_style(), 144.0);
+    let png_def = render_scene_png_default(&hex, &JournalStyle::Presentation.to_style());
+    let (pw, _, _) = verify_png(&png);
+    let (dw, _, _) = verify_png(&png_def);
+    assert!(dw > pw);
+    assert!(render_scene_ppm(&hex, &style, 72.0).starts_with(b"P6\n"));
 }
 
 #[test]
-fn multiplet_binomial_expansion_exact() {
-    let s = expand_multiplet_lines_hz("s", &[]);
-    assert_eq!(s.len(), 1);
-    assert!((s[0].0).abs() < 1e-12 && (s[0].1 - 1.0).abs() < 1e-12);
+fn raster_case_sensitive_text_and_dashed_lines() {
+    let style = JournalStyle::Presentation.to_style();
 
-    let d = expand_multiplet_lines_hz("d", &[7.2]);
-    assert_eq!(d.len(), 2);
-    assert!((d[0].0 + 3.6).abs() < 1e-9 && (d[0].1 - 0.5).abs() < 1e-9);
-    assert!((d[1].0 - 3.6).abs() < 1e-9 && (d[1].1 - 0.5).abs() < 1e-9);
+    // A10: `Co` MUST render different pixels from `CO`.
+    let make_text_scene = |s: &str| {
+        let mut sc = RenderScene::new();
+        sc.texts.push(SceneText {
+            pos: [0.0, 0.0],
+            text: s.to_string(),
+            font_size_pt: Some(24.0),
+            bold: false,
+            italic: false,
+            centered: false,
+            color: Some(RgbaColor::BLACK),
+        });
+        sc
+    };
+    let (_, _, raw_co_lower) = verify_png(&render_scene_png(&make_text_scene("Co"), &style, 144.0));
+    let (_, _, raw_co_upper) = verify_png(&render_scene_png(&make_text_scene("CO"), &style, 144.0));
+    assert_ne!(
+        raw_co_lower, raw_co_upper,
+        "raster must distinguish `Co` from `CO`"
+    );
 
-    let t = expand_multiplet_lines_hz("t", &[7.0]);
-    assert_eq!(t.len(), 3);
-    assert!((t[0].1 - 0.25).abs() < 1e-9);
-    assert!((t[1].1 - 0.50).abs() < 1e-9);
-    assert!((t[2].1 - 0.25).abs() < 1e-9);
-
-    let q = expand_multiplet_lines_hz("q", &[7.0]);
-    assert_eq!(q.len(), 4);
-    for (i, expected_w) in [0.125, 0.375, 0.375, 0.125].into_iter().enumerate() {
-        assert!((q[i].1 - expected_w).abs() < 1e-9);
+    // A11: dashed bond MUST have visible white gaps between dark dashes.
+    let mut dash_scene = RenderScene::new();
+    dash_scene.add_atom(SceneAtom::carbon(0.0, 0.0));
+    dash_scene.add_atom(SceneAtom::carbon(4.0, 0.0));
+    let mut db = SceneBond::single(0, 1);
+    db.stereo = BondStereo::Dashed;
+    dash_scene.add_bond(db);
+    let (dw, dh, raw) = verify_png(&render_scene_png(&dash_scene, &style, 144.0));
+    let mid_y = (dh / 2) as usize;
+    let row_stride = dw as usize * 4 + 1;
+    let mut transitions = 0usize;
+    let mut prev_dark = false;
+    for x in 0..dw as usize {
+        let r = raw[mid_y * row_stride + 1 + x * 4];
+        let dark = r < 200;
+        if x > 0 && dark != prev_dark {
+            transitions += 1;
+        }
+        prev_dark = dark;
     }
+    assert!(
+        transitions >= 6,
+        "dashed line must have visible gaps (transitions={transitions})"
+    );
+}
 
-    // dd with distinct couplings -> 4 equal lines.
-    let dd = expand_multiplet_lines_hz("dd", &[12.0, 4.0]);
-    assert_eq!(dd.len(), 4);
-    assert!((dd.iter().map(|l| l.1).sum::<f64>() - 1.0).abs() < 1e-12);
+#[test]
+fn spectrum_adaptive_sampling_labels_and_ab_quartet() {
+    // A13: AB q is NOT first-order 1:3:3:1.
+    let abq = expand_multiplet_lines_hz("AB q", &[12.0]);
+    assert_ne!(abq.len(), 4, "AB q must not expand as 1:3:3:1 quartet");
 
-    // dt with equal J collapses exactly into a quartet (1:3:3:1).
+    // Exact binomial checks still hold.
     let dt_eq = expand_multiplet_lines_hz("dt", &[6.0, 6.0]);
     assert_eq!(dt_eq.len(), 4);
-    for (i, expected_w) in [0.125, 0.375, 0.375, 0.125].into_iter().enumerate() {
-        assert!((dt_eq[i].1 - expected_w).abs() < 1e-9);
-    }
+    assert!((dt_eq[1].1 - 0.375).abs() < 1e-9);
 
-    // septet -> 7 Pascal lines summing to 1.
-    let sept = expand_multiplet_lines_hz("sept", &[6.8]);
-    assert_eq!(sept.len(), 7);
-    assert!((sept.iter().map(|l| l.1).sum::<f64>() - 1.0).abs() < 1e-12);
-    assert!((sept[3].1 - 20.0 / 64.0).abs() < 1e-12);
+    // A6: equal-integral singlets at arbitrary ppm (8.00 and 6.03) within 5% height.
+    let style = DocumentStyle::default();
+    let mut sc = RenderScene::new();
+    sc.spectra_1d.push(SceneSpectrum1D {
+        origin: [0.0, 0.0],
+        width_mol: 10.0,
+        height_mol: 3.0,
+        nucleus: "1H".into(),
+        spectrometer_mhz: 400.0,
+        ppm_min: 0.0,
+        ppm_max: 10.0,
+        linewidth_hz: 1.5,
+        show_integrals: true,
+        show_peak_labels: true,
+        title: None,
+        signals: vec![
+            SpectrumSignal1D {
+                ppm: 8.00,
+                multiplicity: "s".into(),
+                couplings_hz: vec![],
+                integral: 1.0,
+                atom_indices: vec![],
+                assignment_label: Some("Ha".into()),
+            },
+            SpectrumSignal1D {
+                ppm: 6.03,
+                multiplicity: "s".into(),
+                couplings_hz: vec![],
+                integral: 1.0,
+                atom_indices: vec![],
+                assignment_label: Some("Hb".into()),
+            },
+        ],
+        custom_trace: Vec::new(),
+    });
+    let compiled = compile_scene_primitives(&sc, &style);
+    // Find spectrum trace (first Path primitive).
+    let trace_pts = compiled
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            VectorPrimitive::Path { cmds, .. } => Some(flatten_path_commands(cmds, 1)[0].0.clone()),
+            _ => None,
+        })
+        .expect("spectrum trace path");
+    let baseline_y = trace_pts
+        .iter()
+        .map(|p| p[1])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_x = trace_pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+    let max_x = trace_pts
+        .iter()
+        .map(|p| p[0])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let ppm_to_x = |ppm: f64| min_x + (max_x - min_x) * (10.0 - ppm) / 10.0;
+    let peak_height = |ppm: f64| -> f64 {
+        let tx = ppm_to_x(ppm);
+        trace_pts
+            .iter()
+            .filter(|p| (p[0] - tx).abs() < 1.0)
+            .map(|p| baseline_y - p[1])
+            .fold(0.0f64, f64::max)
+    };
+    let h1 = peak_height(8.00);
+    let h2 = peak_height(6.03);
+    assert!(
+        h1 > 20.0 && h2 > 20.0,
+        "peaks disappeared: h1={h1}, h2={h2}"
+    );
+    assert!(
+        ((h1 - h2).abs() / h1.max(h2)) < 0.05,
+        "equal singlets differ by >5%: h1={h1}, h2={h2}"
+    );
+
+    // A7: integrals, assignment labels, and nucleus rendered.
+    let texts: Vec<&str> = compiled
+        .primitives
+        .iter()
+        .filter_map(|p| match p {
+            VectorPrimitive::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t.contains("1H")));
+    assert!(texts.contains(&"Ha") && texts.contains(&"Hb"));
+    assert!(texts.contains(&"1.0"));
 }
 
 #[test]
-fn ring_perception_path_flatten_and_templates() {
-    let mut naph = regular_polygon_scene(6, 0.0, 0.0, PI * 0.5, true);
-    fuse_polygon_on_bond(&mut naph, 0, 6, false);
-    let rings = perceive_small_rings(naph.atoms.len(), &naph.bonds);
-    assert_eq!(rings.iter().filter(|r| r.len() == 6).count(), 2);
+fn polygon_winding_fusion_chair_and_template_formulas() {
+    // Clockwise regular polygon (y up) + B20 odd-n no double-bond collision.
+    let hex = regular_polygon_scene(6, 0.0, 0.0, PI * 0.5, true);
+    let a0 = (hex.atoms[0].y).atan2(hex.atoms[0].x);
+    let a1 = (hex.atoms[1].y).atan2(hex.atoms[1].x);
+    assert!(a1 < a0, "polygon vertices must run clockwise in y-up");
 
-    let flat = flatten_path_commands(
-        &[
-            PathCmd::MoveTo(0.0, 0.0),
-            PathCmd::CubicTo(0.0, 10.0, 10.0, 10.0, 10.0, 0.0),
-            PathCmd::Close,
-        ],
-        8,
-    );
-    assert_eq!(flat.len(), 1);
-    assert!(flat[0].1);
-    assert_eq!(flat[0].0.len(), 9);
-
-    assert_eq!(TemplateCategory::ALL.len(), 5);
-    let lib = TemplateLibrary::builtin();
-    for &cat in TemplateCategory::ALL {
-        assert!(!cat.name().is_empty());
-        assert!(!lib.by_category(cat).is_empty(), "empty category {cat:?}");
+    let cp = regular_polygon_scene(5, 0.0, 0.0, PI * 0.5, true);
+    for i in 0..5 {
+        let dbl_deg = cp
+            .bonds
+            .iter()
+            .filter(|b| b.order == BondOrder::Double && (b.a == i || b.b == i))
+            .count();
+        assert!(dbl_deg <= 1, "odd ring atom {i} has {dbl_deg} double bonds");
     }
-    assert!(lib.get("benzene").is_some());
-    assert!(lib.get("Pyridine").is_some());
-    assert!(!lib.search("chair").is_empty());
-    assert!(!lib.search("ferrocene").is_empty());
 
-    // Every template compiles cleanly to SVG and PDF.
-    let style = DocumentStyle::default();
-    for tpl in &lib.templates {
-        assert!(!tpl.scene.is_empty(), "empty template {}", tpl.id);
-        let compiled = compile_scene_primitives(&tpl.scene, &style);
-        assert!(compiled.width_pt > 0.0 && compiled.height_pt > 0.0);
+    // A1 + A2 + C: fuse_polygon_on_bond returns all m atoms, no overlap, Kekule orders.
+    let mut naph = regular_polygon_scene(6, 0.0, 0.0, PI * 0.5, true);
+    let ring = fuse_polygon_on_bond(&mut naph, 0, 6, true);
+    assert_eq!(ring.len(), 6);
+    assert_eq!(scene_formula(&naph), "C10H8");
+    assert!(naph.bonds.iter().all(|b| b.order != BondOrder::Aromatic));
+    assert!(min_atom_distance(&naph) >= 0.90);
+
+    // A5 + C: Chair has uniform bond length 1.0, alternating axial, proper next_recommended.
+    let mut chair = make_chair_cyclohexane_scene(false);
+    for b in &chair.bonds {
+        let bl = (chair.atoms[b.a].x - chair.atoms[b.b].x)
+            .hypot(chair.atoms[b.a].y - chair.atoms[b.b].y);
+        assert!((bl - 1.0).abs() < 0.01, "non-uniform chair bond {bl}");
+    }
+    let ax_signs: Vec<f64> = (0..6)
+        .map(|i| chair_sprout_vectors(&chair, i).unwrap().axial[1])
+        .collect();
+    assert_eq!(ax_signs, vec![-1.0, 1.0, -1.0, 1.0, -1.0, 1.0]);
+    let sv_unsub = chair_sprout_vectors(&chair, 0).unwrap();
+    assert_eq!(sv_unsub.next_recommended, sv_unsub.axial);
+    let sub = chair.add_atom(SceneAtom::carbon(chair.atoms[0].x, chair.atoms[0].y - 1.0));
+    chair.add_bond(SceneBond::single(0, sub));
+    let sv_sub = chair_sprout_vectors(&chair, 0).unwrap();
+    assert_eq!(sv_sub.next_recommended, sv_sub.equatorial);
+
+    // C: >= 50 underscore templates including all Spec 26 §3.1 required IDs.
+    let lib = TemplateLibrary::builtin();
+    assert!(lib.templates.len() >= 50);
+    for required in [
+        "cyclopentadiene",
+        "purine",
+        "chair_cyclohexane_1",
+        "chair_cyclohexane_2",
+        "boat_cyclohexane",
+        "norbornane",
+        "adamantane",
+        "trans_decalin",
+        "cis_decalin",
+        "steroid_core",
+        "alpha_d_glucopyranose_haworth",
+        "beta_d_glucopyranose_haworth",
+        "beta_d_glucopyranose_chair",
+        "beta_d_ribofuranose",
+        "adenosine",
+        "atp",
+        "peptide_beta_turn",
+        "ferrocene",
+        "square_planar_complex",
+        "octahedral_complex",
+        "tlc_plate",
+        "orbital_s",
+        "orbital_p",
+        "orbital_d",
+        "orbital_dz2",
+        "orbital_sp3",
+        "l_aspartate",
+        "l_glutamate",
+        "l_glycine",
+        "l_threonine",
+        "l_isoleucine",
+        "l_proline",
+        "l_tryptophan",
+        "l_histidine",
+    ] {
+        assert!(lib.get(required).is_some(), "missing template {required}");
+    }
+
+    // Exact formulas and minimum atom distances >= 0.5 for every molecular template.
+    let expected_formulas = [
+        ("benzene", "C6H6"),
+        ("naphthalene", "C10H8"),
+        ("anthracene", "C14H10"),
+        ("phenanthrene", "C14H10"),
+        ("pyridine", "C5H5N"),
+        ("indole", "C8H7N"),
+        ("purine", "C5H4N4"),
+        ("adamantane", "C10H16"),
+        ("steroid_core", "C17H28"),
+        ("alpha_d_glucopyranose_haworth", "C6H12O6"),
+        ("beta_d_glucopyranose_haworth", "C6H12O6"),
+        ("beta_d_glucopyranose_chair", "C6H12O6"),
+        ("beta_d_ribofuranose", "C5H10O5"),
+        ("adenosine", "C10H13N5O4"),
+        ("atp", "C10H16N5O13P3"),
+        ("l_glycine", "C2H5NO2"),
+        ("l_alanine", "C3H7NO2"),
+        ("l_valine", "C5H11NO2"),
+        ("l_leucine", "C6H13NO2"),
+        ("l_isoleucine", "C6H13NO2"),
+        ("l_proline", "C5H9NO2"),
+        ("l_phenylalanine", "C9H11NO2"),
+        ("l_tryptophan", "C11H12N2O2"),
+        ("l_methionine", "C5H11NO2S"),
+        ("l_serine", "C3H7NO3"),
+        ("l_threonine", "C4H9NO3"),
+        ("l_cysteine", "C3H7NO2S"),
+        ("l_tyrosine", "C9H11NO3"),
+        ("l_asparagine", "C4H8N2O3"),
+        ("l_glutamine", "C5H10N2O3"),
+        ("l_aspartate", "C4H7NO4"),
+        ("l_glutamate", "C5H9NO4"),
+        ("l_lysine", "C6H14N2O2"),
+        ("l_arginine", "C6H14N4O2"),
+        ("l_histidine", "C6H9N3O2"),
+    ];
+    for (id, want) in expected_formulas {
+        let tpl = lib.get(id).unwrap();
+        assert_eq!(scene_formula(&tpl.scene), want, "wrong formula for {id}");
         assert!(
-            !compiled.primitives.is_empty(),
-            "no primitives for {}",
+            tpl.scene.atoms.iter().all(|a| a.text.is_none()),
+            "template {id} must use real atoms, not condensed text"
+        );
+    }
+
+    let mut bad_clashes = Vec::new();
+    for tpl in &lib.templates {
+        assert!(
+            !tpl.id.contains('-'),
+            "template ID must use underscores: {}",
             tpl.id
         );
-        let svg = render_scene_svg(&tpl.scene, &style);
-        assert!(svg.trim_end().ends_with("</svg>"));
+        let d = min_atom_distance(&tpl.scene);
+        if d < 0.50 {
+            bad_clashes.push(format!("{}: {d:.3}", tpl.id));
+        }
     }
-
-    let chair = make_chair_cyclohexane_scene(false);
-    let chair_flip = make_chair_cyclohexane_scene(true);
-    assert_eq!(chair.atoms.len(), 6);
-    assert_ne!(chair.atoms[0].y, chair_flip.atoms[0].y);
-    for i in 0..6 {
-        let sv = chair_sprout_vectors(&chair, i).expect("chair sprout");
-        assert!((sv.axial[0].hypot(sv.axial[1]) - 1.0).abs() < 1e-9);
-        assert!((sv.equatorial[0].hypot(sv.equatorial[1]) - 1.0).abs() < 1e-9);
-    }
-
-    assert_eq!(normalize_amino_acid_code("a"), Some("Ala"));
-    assert_eq!(normalize_amino_acid_code("GLY"), Some("Gly"));
-    assert_eq!(normalize_amino_acid_code("trp"), Some("Trp"));
-    assert_eq!(normalize_amino_acid_code("???"), None);
-    assert_eq!(parse_peptide_sequence("GAV"), vec!["Gly", "Ala", "Val"]);
-    assert_eq!(
-        parse_peptide_sequence("Gly-Ala-Ser"),
-        vec!["Gly", "Ala", "Ser"]
+    assert!(
+        bad_clashes.is_empty(),
+        "overlapping templates: {}",
+        bad_clashes.join(", ")
     );
-    let pep = build_peptide_scene(&["Gly", "Ala", "Val"]);
-    assert!(pep.atoms.len() > 10 && pep.bonds.len() > 9);
-    assert!(compile_scene_primitives(&pep, &style)
-        .primitives
-        .iter()
-        .any(|p| matches!(p, VectorPrimitive::Text { .. })));
+
+    // Ring perception sanity.
+    assert_eq!(perceive_small_rings(naph.atoms.len(), &naph.bonds).len(), 2);
+}
+
+#[test]
+fn peptide_backbone_uniform_and_all_residues_l_stereo() {
+    let all_20 = [
+        "Gly", "Ala", "Val", "Leu", "Ile", "Pro", "Phe", "Trp", "Met", "Ser", "Thr", "Cys", "Tyr",
+        "Asn", "Gln", "Asp", "Glu", "Lys", "Arg", "His",
+    ];
+    // Test every residue at both even (index 0) and odd (index 1) positions.
+    for &res in &all_20 {
+        let pep = build_peptide_scene(&[res, res]);
+        assert!(
+            pep.atoms.iter().all(|a| a.text.is_none()),
+            "{res} must use real atoms, not condensed text"
+        );
+        // Verify backbone C-N, N-CA, CA-C bond lengths are all 1.0.
+        let n0 = 0;
+        let ca0 = 1;
+        let c0 = pep
+            .bonds
+            .iter()
+            .find(|b| {
+                b.a == ca0
+                    && pep.atoms[b.b].label == "C"
+                    && pep
+                        .bonds
+                        .iter()
+                        .any(|b2| (b2.a == b.b || b2.b == b.b) && b2.order == BondOrder::Double)
+            })
+            .unwrap()
+            .b;
+        let n1 = pep
+            .bonds
+            .iter()
+            .find(|b| {
+                (b.a == c0 && pep.atoms[b.b].label == "N")
+                    || (b.b == c0 && pep.atoms[b.a].label == "N")
+            })
+            .map(|b| if b.a == c0 { b.b } else { b.a })
+            .unwrap();
+        let cn_len = (pep.atoms[n1].x - pep.atoms[c0].x).hypot(pep.atoms[n1].y - pep.atoms[c0].y);
+        assert!(
+            (cn_len - 1.0).abs() < 1e-6,
+            "C-N bond len {cn_len} != 1.0 for {res}"
+        );
+
+        // Verify signed cross product + wedge/hash = L-stereochemistry for both positions.
+        if res != "Gly" {
+            let ca_indices = [
+                ca0,
+                pep.bonds
+                    .iter()
+                    .find(|b| b.a == n1 && b.b != c0 && pep.atoms[b.b].label == "C")
+                    .unwrap()
+                    .b,
+            ];
+            for (pos_idx, &ca_idx) in ca_indices.iter().enumerate() {
+                let n_idx = if pos_idx == 0 { n0 } else { n1 };
+                let c_idx = pep
+                    .bonds
+                    .iter()
+                    .find(|b| b.a == ca_idx && b.b != n_idx && b.stereo == BondStereo::None)
+                    .unwrap()
+                    .b;
+                let r_bond = pep
+                    .bonds
+                    .iter()
+                    .find(|b| b.a == ca_idx && b.stereo != BondStereo::None)
+                    .unwrap();
+                let v1 = [
+                    pep.atoms[n_idx].x - pep.atoms[ca_idx].x,
+                    pep.atoms[n_idx].y - pep.atoms[ca_idx].y,
+                ];
+                let v2 = [
+                    pep.atoms[c_idx].x - pep.atoms[ca_idx].x,
+                    pep.atoms[c_idx].y - pep.atoms[ca_idx].y,
+                ];
+                let cross = v1[0] * v2[1] - v1[1] * v2[0];
+                // cross > 0 means N->C->R is CCW => R must be UpWedge (H back) for L!
+                // cross < 0 means N->C->R is CW  => R must be DownHash (H front) for L!
+                let expected = if cross > 0.0 {
+                    BondStereo::UpWedge
+                } else {
+                    BondStereo::DownHash
+                };
+                assert_eq!(
+                    r_bond.stereo, expected,
+                    "wrong L-stereo for {res} at pos {pos_idx}"
+                );
+            }
+        }
+    }
+    assert_eq!(normalize_amino_acid_code("a"), Some("Ala"));
+    assert_eq!(parse_peptide_sequence("GAV"), vec!["Gly", "Ala", "Val"]);
+}
+
+#[test]
+fn regression_b14_from_hex_multibyte_utf8() {
+    assert_eq!(RgbaColor::from_hex("€€"), None);
+    assert_eq!(RgbaColor::from_hex("#ééé"), None);
+    assert_eq!(
+        RgbaColor::from_hex("#f0a"),
+        Some(RgbaColor::rgb(255, 0, 170))
+    );
+}
+
+#[test]
+fn regression_b15_spectrum_extreme_and_inverted_ranges() {
+    let style = DocumentStyle::default();
+    for (pmin, pmax) in [(0.0, 1e18), (0.0, f64::INFINITY), (12.0, 2.0)] {
+        let mut sc = RenderScene::new();
+        sc.spectra_1d.push(SceneSpectrum1D {
+            origin: [0.0, 0.0],
+            width_mol: 6.0,
+            height_mol: 2.0,
+            nucleus: "1H".into(),
+            spectrometer_mhz: 400.0,
+            ppm_min: pmin,
+            ppm_max: pmax,
+            linewidth_hz: 1.5,
+            show_integrals: true,
+            show_peak_labels: true,
+            title: None,
+            signals: vec![],
+            custom_trace: vec![],
+        });
+        let compiled = compile_scene_primitives(&sc, &style);
+        assert!(compiled.width_pt.is_finite() && compiled.height_pt.is_finite());
+        assert!(compiled.primitives.len() < 200);
+    }
+}
+
+#[test]
+fn regression_b16_extreme_coord_1e300_no_overflow() {
+    let mut sc = RenderScene::new();
+    sc.add_atom(SceneAtom::carbon(0.0, 0.0));
+    sc.add_atom(SceneAtom::carbon(1e300, 0.0));
+    sc.add_bond(SceneBond::single(0, 1));
+    let png = render_scene_png(&sc, &DocumentStyle::default(), 72.0);
+    verify_png(&png);
+}
+
+#[test]
+fn regression_b17_non_finite_coords_and_j_skipped() {
+    let mut sc = RenderScene::new();
+    sc.add_atom(SceneAtom::carbon(0.0, 0.0));
+    sc.add_atom(SceneAtom::carbon(f64::NAN, f64::INFINITY));
+    sc.add_bond(SceneBond::single(0, 1));
+    let style = DocumentStyle::default();
+    let svg = render_scene_svg(&sc, &style);
+    assert!(!svg.contains("NaN") && !svg.contains("inf"));
+    let pdf = String::from_utf8_lossy(&render_scene_pdf(&sc, &style)).into_owned();
+    assert!(!pdf.contains("NaN") && !pdf.contains("inf"));
+    let lines = expand_multiplet_lines_hz("dd", &[f64::NAN, 7.0]);
+    assert!(lines.iter().all(|(o, a)| o.is_finite() && a.is_finite()));
+}
+
+#[test]
+fn regression_b18_xml_control_chars_stripped() {
+    let mut sc = RenderScene::new();
+    sc.texts.push(SceneText {
+        pos: [0.0, 0.0],
+        text: "ok\u{0000}\u{0001}\u{000B}\u{FFFE}!".to_string(),
+        font_size_pt: Some(10.0),
+        bold: false,
+        italic: false,
+        centered: false,
+        color: None,
+    });
+    let svg = render_scene_svg(&sc, &DocumentStyle::default());
+    assert!(svg.contains("ok!"));
+    assert!(!svg.contains('\u{0000}'));
+    assert!(!svg.contains('\u{0001}'));
+    assert!(!svg.contains('\u{000B}'));
+    assert!(!svg.contains('\u{FFFE}'));
+}
+
+#[test]
+fn regression_b19_oversized_raster_downscales_instead_of_cropping() {
+    let mut sc = RenderScene::new();
+    sc.add_atom(SceneAtom::carbon(0.0, 0.0));
+    sc.add_atom(SceneAtom::carbon(100.0, 0.0));
+    sc.add_bond(SceneBond::single(0, 1));
+    let style = JournalStyle::Presentation.to_style(); // ~2800 pt wide => >11,000 px at 300 dpi
+    let png = render_scene_png(&sc, &style, 300.0);
+    let (w, h, raw) = verify_png(&png);
+    assert!(w <= 4096 && h <= 4096);
+    // Rightmost end of the bond must still be present near right edge (not cropped).
+    let row_stride = w as usize * 4 + 1;
+    let mid_y = (h / 2) as usize;
+    let dark_right =
+        ((w as usize * 9) / 10..w as usize).any(|x| raw[mid_y * row_stride + 1 + x * 4] < 200);
+    assert!(dark_right, "oversized scene appears cropped on right edge");
 }

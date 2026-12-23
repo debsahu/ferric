@@ -110,33 +110,38 @@ impl RgbaColor {
 
     pub fn from_hex(hex: &str) -> Option<Self> {
         let s = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
-        match s.len() {
+        if !s.is_ascii() {
+            return None;
+        }
+        let bytes = s.as_bytes();
+        let hex_byte = |hi: u8, lo: u8| -> Option<u8> {
+            Some((parse_hex_nibble(hi)? << 4) | parse_hex_nibble(lo)?)
+        };
+        match bytes.len() {
             3 => {
-                let r = parse_hex_nibble(s.as_bytes()[0])?;
-                let g = parse_hex_nibble(s.as_bytes()[1])?;
-                let b = parse_hex_nibble(s.as_bytes()[2])?;
+                let r = parse_hex_nibble(bytes[0])?;
+                let g = parse_hex_nibble(bytes[1])?;
+                let b = parse_hex_nibble(bytes[2])?;
                 Some(Self::rgb(r * 17, g * 17, b * 17))
             }
             4 => {
-                let r = parse_hex_nibble(s.as_bytes()[0])?;
-                let g = parse_hex_nibble(s.as_bytes()[1])?;
-                let b = parse_hex_nibble(s.as_bytes()[2])?;
-                let a = parse_hex_nibble(s.as_bytes()[3])?;
+                let r = parse_hex_nibble(bytes[0])?;
+                let g = parse_hex_nibble(bytes[1])?;
+                let b = parse_hex_nibble(bytes[2])?;
+                let a = parse_hex_nibble(bytes[3])?;
                 Some(Self::rgba(r * 17, g * 17, b * 17, a * 17))
             }
-            6 => {
-                let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&s[4..6], 16).ok()?;
-                Some(Self::rgb(r, g, b))
-            }
-            8 => {
-                let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&s[4..6], 16).ok()?;
-                let a = u8::from_str_radix(&s[6..8], 16).ok()?;
-                Some(Self::rgba(r, g, b, a))
-            }
+            6 => Some(Self::rgb(
+                hex_byte(bytes[0], bytes[1])?,
+                hex_byte(bytes[2], bytes[3])?,
+                hex_byte(bytes[4], bytes[5])?,
+            )),
+            8 => Some(Self::rgba(
+                hex_byte(bytes[0], bytes[1])?,
+                hex_byte(bytes[2], bytes[3])?,
+                hex_byte(bytes[4], bytes[5])?,
+                hex_byte(bytes[6], bytes[7])?,
+            )),
             _ => None,
         }
     }
@@ -325,7 +330,7 @@ impl DocumentStyle {
                 preset,
                 bond_length_pt: 12.2,
                 line_width_pt: 0.45,
-                bold_width_pt: 1.5,
+                bold_width_pt: 1.6,
                 double_bond_spacing_pct: 20.0,
                 terminal_double_inset_pt: 1.8,
                 ring_double_inset_ratio: 0.78,
@@ -360,26 +365,26 @@ impl DocumentStyle {
                 caption_size_pt: 10.0,
                 chain_angle_deg: 120.0,
                 export_padding_pt: 6.0,
-                color_by_element: true,
+                color_by_element: false,
                 foreground: RgbaColor::BLACK,
                 background: Some(RgbaColor::WHITE),
                 page: PageSetup::US_LETTER,
             },
             JournalStyle::Wiley => Self {
                 preset,
-                bond_length_pt: 15.6,
-                line_width_pt: 0.6,
-                bold_width_pt: 2.1,
+                bond_length_pt: 17.0,
+                line_width_pt: 0.75,
+                bold_width_pt: 2.6,
                 double_bond_spacing_pct: 18.0,
-                terminal_double_inset_pt: 2.3,
+                terminal_double_inset_pt: 2.5,
                 ring_double_inset_ratio: 0.80,
-                hash_spacing_pt: 2.5,
-                margin_width_pt: 1.7,
+                hash_spacing_pt: 2.6,
+                margin_width_pt: 2.0,
                 atom_label_font: "Helvetica".to_string(),
-                atom_label_size_pt: 9.0,
+                atom_label_size_pt: 12.0,
                 atom_label_bold: false,
                 caption_font: "Helvetica".to_string(),
-                caption_size_pt: 9.0,
+                caption_size_pt: 12.0,
                 chain_angle_deg: 120.0,
                 export_padding_pt: 6.0,
                 color_by_element: false,
@@ -389,21 +394,21 @@ impl DocumentStyle {
             },
             JournalStyle::Angewandte => Self {
                 preset,
-                bond_length_pt: 13.0,
-                line_width_pt: 0.5,
-                bold_width_pt: 1.8,
-                double_bond_spacing_pct: 19.0,
-                terminal_double_inset_pt: 2.0,
-                ring_double_inset_ratio: 0.79,
-                hash_spacing_pt: 2.2,
-                margin_width_pt: 1.4,
+                bond_length_pt: 17.0,
+                line_width_pt: 0.8,
+                bold_width_pt: 2.6,
+                double_bond_spacing_pct: 18.0,
+                terminal_double_inset_pt: 2.5,
+                ring_double_inset_ratio: 0.80,
+                hash_spacing_pt: 2.6,
+                margin_width_pt: 2.0,
                 atom_label_font: "Helvetica".to_string(),
-                atom_label_size_pt: 8.5,
+                atom_label_size_pt: 12.0,
                 atom_label_bold: false,
                 caption_font: "Helvetica".to_string(),
-                caption_size_pt: 8.5,
+                caption_size_pt: 12.0,
                 chain_angle_deg: 120.0,
-                export_padding_pt: 5.5,
+                export_padding_pt: 6.0,
                 color_by_element: false,
                 foreground: RgbaColor::BLACK,
                 background: Some(RgbaColor::WHITE),
@@ -411,23 +416,23 @@ impl DocumentStyle {
             },
             JournalStyle::Nature => Self {
                 preset,
-                bond_length_pt: 13.5,
+                bond_length_pt: 10.8,
                 line_width_pt: 0.5,
                 bold_width_pt: 1.6,
                 double_bond_spacing_pct: 20.0,
-                terminal_double_inset_pt: 2.0,
+                terminal_double_inset_pt: 1.6,
                 ring_double_inset_ratio: 0.80,
-                hash_spacing_pt: 2.2,
-                margin_width_pt: 1.4,
+                hash_spacing_pt: 2.0,
+                margin_width_pt: 1.2,
                 atom_label_font: "Helvetica".to_string(),
-                atom_label_size_pt: 7.5,
+                atom_label_size_pt: 6.0,
                 atom_label_bold: false,
                 caption_font: "Helvetica".to_string(),
-                caption_size_pt: 7.5,
+                caption_size_pt: 6.0,
                 chain_angle_deg: 120.0,
-                export_padding_pt: 6.0,
-                color_by_element: true,
-                foreground: RgbaColor::rgb(24, 24, 27),
+                export_padding_pt: 5.0,
+                color_by_element: false,
+                foreground: RgbaColor::BLACK,
                 background: Some(RgbaColor::WHITE),
                 page: PageSetup::A4,
             },
@@ -457,7 +462,7 @@ impl DocumentStyle {
     }
 
     pub fn with_scale(&self, k: f64) -> Self {
-        let s = k.max(1e-6);
+        let s = if k.is_finite() { k.max(1e-6) } else { 1.0 };
         let mut out = self.clone();
         out.bond_length_pt *= s;
         out.line_width_pt *= s;
@@ -484,12 +489,17 @@ impl DocumentStyle {
     }
 
     pub fn hash_count(&self, bond_len_pt: f64) -> usize {
+        if !bond_len_pt.is_finite() {
+            return 3;
+        }
         let spacing = self.hash_spacing_pt.max(0.25);
-        ((bond_len_pt / spacing).round() as isize).max(3) as usize
+        ((bond_len_pt / spacing).round() as isize).clamp(3, 64) as usize
     }
 
+    /// Strict gap between a clipped bond end and its adjacent atom label box.
+    /// Always strictly greater than `margin_width_pt`.
     pub fn label_clearance_pt(&self) -> f64 {
-        self.margin_width_pt
+        self.margin_width_pt + 0.5 * self.line_width_pt.max(0.2)
     }
 
     pub fn ring_inner_trim_pt(&self, theta_rad: f64) -> f64 {
@@ -552,7 +562,12 @@ pub fn implicit_hydrogens(
     radical_electrons: u8,
 ) -> u8 {
     let norm = normalize_symbol(element);
-    let occupied = bond_order_sum.max(0.0).ceil() as i32 + radical_electrons as i32;
+    let safe_bo = if bond_order_sum.is_finite() {
+        bond_order_sum.max(0.0)
+    } else {
+        0.0
+    };
+    let occupied = safe_bo.ceil() as i32 + radical_electrons as i32;
     let ch = charge as i32;
 
     let base_valences: &[i32] = match norm.as_str() {
@@ -569,18 +584,12 @@ pub fn implicit_hydrogens(
         _ => return 0,
     };
 
-    let mut adjusted = Vec::with_capacity(base_valences.len());
     for &v in base_valences {
         let eff = match norm.as_str() {
-            "C" | "Si" | "Ge" | "Sn" | "Pb" => v - ch.abs(),
+            "C" | "Si" | "Ge" | "Sn" | "Pb" | "H" => v - ch.abs(),
             "B" => v - ch,
-            "H" => v - ch.abs(),
             _ => v + ch,
         };
-        adjusted.push(eff);
-    }
-
-    for eff in adjusted {
         if eff >= occupied {
             return (eff - occupied).max(0) as u8;
         }
@@ -673,9 +682,24 @@ fn push_token(out: &mut Vec<LabelToken>, script: ScriptKind, text: &str) {
     });
 }
 
+/// Check whether `chars` matches `<Element><Digits><Sign>` (e.g. `Fe3+`, `Ca2+`).
+fn is_lone_element_charge(chars: &[char], digit_start: usize) -> bool {
+    if digit_start == 0 || digit_start > 2 {
+        return false;
+    }
+    if !chars[0].is_ascii_uppercase() {
+        return false;
+    }
+    if digit_start == 2 && !chars[1].is_ascii_lowercase() {
+        return false;
+    }
+    true
+}
+
 pub fn tokenize_chemical_formula(text: &str) -> Vec<LabelToken> {
     let mut out = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
+    let trimmed = text.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
@@ -713,22 +737,44 @@ pub fn tokenize_chemical_formula(text: &str) -> Vec<LabelToken> {
             continue;
         }
 
+        // Skip whitespace directly preceding a trailing charge like `SO4 2-` or `NH4 +`.
+        if ch == ' ' {
+            let mut k = i + 1;
+            while k < chars.len() && chars[k].is_ascii_digit() {
+                k += 1;
+            }
+            if k < chars.len()
+                && k + 1 == chars.len()
+                && (chars[k] == '+' || chars[k] == '-' || chars[k] == '−')
+            {
+                let charge_str: String = chars[(i + 1)..=k].iter().collect();
+                push_token(&mut out, ScriptKind::Superscript, &charge_str);
+                i = k + 1;
+                continue;
+            }
+        }
+
         if ch.is_ascii_digit() {
-            let prev_is_formula_unit = i > 0
-                && (chars[i - 1].is_ascii_alphabetic()
-                    || chars[i - 1] == ')'
-                    || chars[i - 1] == ']');
+            let prev_char = (i > 0).then(|| chars[i - 1]);
+            let prev_is_formula_unit =
+                prev_char.is_some_and(|pc| pc.is_ascii_alphabetic() || pc == ')' || pc == ']');
             if prev_is_formula_unit {
                 let start = i;
                 while i < chars.len() && chars[i].is_ascii_digit() {
                     i += 1;
                 }
-                if i < chars.len()
+                let has_trailing_sign = i < chars.len()
                     && i + 1 == chars.len()
-                    && (chars[i] == '+' || chars[i] == '-' || chars[i] == '−')
-                {
-                    let mut s: String = chars[start..i].iter().collect();
-                    s.push(chars[i]);
+                    && (chars[i] == '+' || chars[i] == '-' || chars[i] == '−');
+                // A digit run before a trailing sign is a charge ONLY for:
+                // (a) a lone element (`Fe3+`, `Ca2+`),
+                // (b) right after `]` (`[Fe(CN)6]3-`), or
+                // (c) after space/`^` (handled above).
+                // Otherwise (`NH4+`, `NH3+`, `CH3CO2-`), digits are subscript and sign is charge 1.
+                let is_charge = has_trailing_sign
+                    && (prev_char == Some(']') || is_lone_element_charge(&chars, start));
+                if is_charge {
+                    let s: String = chars[start..=i].iter().collect();
                     push_token(&mut out, ScriptKind::Superscript, &s);
                     i += 1;
                 } else {
@@ -769,6 +815,78 @@ fn format_charge_text(charge: i8) -> Option<String> {
     }
 }
 
+fn reverse_condensed_group(s: &str) -> String {
+    match s {
+        "CO2H" => "HO2C".to_string(),
+        "COOH" => "HOOC".to_string(),
+        "CO2Me" => "MeO2C".to_string(),
+        "CO2Et" => "EtO2C".to_string(),
+        "CO2Pr" => "PrO2C".to_string(),
+        "CO2iPr" => "iPrO2C".to_string(),
+        "CO2Bu" => "BuO2C".to_string(),
+        "CO2tBu" => "tBuO2C".to_string(),
+        "CO2Bn" => "BnO2C".to_string(),
+        "CO2-" | "CO2−" => "−O2C".to_string(),
+        "OMe" => "MeO".to_string(),
+        "OEt" => "EtO".to_string(),
+        "OPr" => "PrO".to_string(),
+        "OiPr" => "iPrO".to_string(),
+        "OBu" => "BuO".to_string(),
+        "OtBu" => "tBuO".to_string(),
+        "OBn" => "BnO".to_string(),
+        "OAc" => "AcO".to_string(),
+        "OTs" => "TsO".to_string(),
+        "OTf" => "TfO".to_string(),
+        "OMs" => "MsO".to_string(),
+        "OTBS" => "TBSO".to_string(),
+        "OTMS" => "TMSO".to_string(),
+        "OCF3" => "F3CO".to_string(),
+        "OH" => "HO".to_string(),
+        "NO2" => "O2N".to_string(),
+        "NO" => "ON".to_string(),
+        "NH2" => "H2N".to_string(),
+        "NH3+" => "H3N+".to_string(),
+        "NHMe" => "MeHN".to_string(),
+        "NHEt" => "EtHN".to_string(),
+        "NHAc" => "AcHN".to_string(),
+        "NHBoc" => "BocHN".to_string(),
+        "NHCbz" => "CbzHN".to_string(),
+        "NHFmoc" => "FmocHN".to_string(),
+        "NMe2" => "Me2N".to_string(),
+        "NEt2" => "Et2N".to_string(),
+        "N3" => "N3".to_string(),
+        "CN" => "NC".to_string(),
+        "NC" => "CN".to_string(),
+        "CHO" => "OHC".to_string(),
+        "CF3" => "F3C".to_string(),
+        "CCl3" => "Cl3C".to_string(),
+        "CBr3" => "Br3C".to_string(),
+        "CH3" => "H3C".to_string(),
+        "CH2OH" => "HOCH2".to_string(),
+        "CH2NH2" => "H2NCH2".to_string(),
+        "CH2SH" => "HSCH2".to_string(),
+        "SO2Me" => "MeO2S".to_string(),
+        "SO2Et" => "EtO2S".to_string(),
+        "SO2Ph" => "PhO2S".to_string(),
+        "SO2NH2" => "H2NO2S".to_string(),
+        "SO3H" => "HO3S".to_string(),
+        "SO3-" | "SO3−" => "−O3S".to_string(),
+        "SH" => "HS".to_string(),
+        "SMe" => "MeS".to_string(),
+        "SEt" => "EtS".to_string(),
+        "SCF3" => "F3CS".to_string(),
+        "PO3H2" => "H2O3P".to_string(),
+        "B(OH)2" => "(HO)2B".to_string(),
+        "SiMe3" => "Me3Si".to_string(),
+        "SnBu3" => "Bu3Sn".to_string(),
+        "CONH2" => "H2NOC".to_string(),
+        "C(O)NH2" => "H2N(O)C".to_string(),
+        "C(O)Me" => "Me(O)C".to_string(),
+        "O2CCH3" => "H3CCO2".to_string(),
+        _ => s.to_string(),
+    }
+}
+
 fn token_advance_pt(tok: &LabelToken, style: &DocumentStyle) -> f64 {
     let sz = match tok.script {
         ScriptKind::Normal => style.atom_label_size_pt,
@@ -790,6 +908,9 @@ fn pick_direction(element: &str, bond_dirs_mol: &[[f64; 2]]) -> LabelDirection {
     let mut sx = 0.0;
     let mut sy = 0.0;
     for &[dx, dy] in bond_dirs_mol {
+        if !dx.is_finite() || !dy.is_finite() {
+            continue;
+        }
         let len = (dx * dx + dy * dy).sqrt();
         if len > 1e-9 {
             sx += dx / len;
@@ -829,20 +950,36 @@ pub fn layout_atom_label(
     if let Some(custom) = custom_text {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
-            let mut tokens = tokenize_chemical_formula(trimmed);
+            let dir = pick_direction(element, bond_dirs_mol);
+            let oriented = if matches!(dir, LabelDirection::RightToLeft) {
+                reverse_condensed_group(trimmed)
+            } else {
+                trimmed.to_string()
+            };
+            let mut tokens = tokenize_chemical_formula(&oriented);
             if let Some(c_txt) = format_charge_text(charge) {
-                if !trimmed.ends_with('+') && !trimmed.ends_with('-') && !trimmed.ends_with('−') {
+                if !oriented.ends_with('+') && !oriented.ends_with('-') && !oriented.ends_with('−')
+                {
                     push_token(&mut tokens, ScriptKind::Superscript, &c_txt);
                 }
             }
-            let dir = pick_direction(element, bond_dirs_mol);
+            let anchor_idx = if matches!(dir, LabelDirection::RightToLeft) {
+                // Anchor on the rightmost bonding atom token (ignoring trailing charge).
+                tokens
+                    .iter()
+                    .rposition(|t| t.script == ScriptKind::Normal)
+                    .unwrap_or_else(|| tokens.len().saturating_sub(1))
+            } else {
+                0
+            };
             let plain: String = tokens.iter().map(|t| t.text.as_str()).collect();
-            let (min_x, max_x, min_y, max_y) = compute_label_bounds(&tokens, 0, dir, style);
+            let (min_x, max_x, min_y, max_y) =
+                compute_label_bounds(&tokens, anchor_idx, dir, style);
             return Some(FormattedAtomLabel {
                 direction: dir,
                 plain,
                 tokens,
-                anchor_token_index: 0,
+                anchor_token_index: anchor_idx,
                 min_x_pt: min_x,
                 max_x_pt: max_x,
                 min_y_pt: min_y,
@@ -870,8 +1007,11 @@ pub fn layout_atom_label(
 
     let dir = pick_direction(el_display, bond_dirs_mol);
     let mut tokens: Vec<LabelToken> = Vec::new();
-    let h_before = matches!(dir, LabelDirection::RightToLeft)
-        || (bond_dirs_mol.is_empty() && is_h_first_element(el_display));
+    // Per Spec 26 §3.1: StackedAbove places the H token first, then the element.
+    let h_before = matches!(
+        dir,
+        LabelDirection::RightToLeft | LabelDirection::StackedAbove
+    ) || (bond_dirs_mol.is_empty() && is_h_first_element(el_display));
 
     if let Some(iso) = isotope {
         tokens.push(LabelToken {

@@ -3,7 +3,8 @@
 //! # Provenance
 //! Original clean-room Rust implementation conforming to open specifications:
 //! - W3C Scalable Vector Graphics (SVG) 1.1 (Second Edition)
-//! - ISO 32000-1:2008 (PDF 1.4 content streams, Base-14 Type1 fonts, `xref` table)
+//! - ISO 32000-1:2008 (PDF 1.4 content streams, Base-14 Type1 fonts with
+//!   WinAnsi/Symbol encodings, `ExtGState` transparency, `xref` table)
 //! - ISO/IEC 15948:2004 (PNG chunk format, IEEE 802.3 CRC-32, zlib/DEFLATE via `flate2`)
 //! - Netpbm binary PPM (`P6`) specification
 //! - Standard binomial (Pascal) multiplet convolution for first-order 1D NMR multiplets
@@ -12,7 +13,7 @@
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::PI;
 use std::io::Write;
 
@@ -554,17 +555,22 @@ impl RenderScene {
     }
 
     pub fn atom_centroid(&self) -> [f64; 2] {
-        if self.atoms.is_empty() {
-            return [0.0, 0.0];
-        }
         let mut sx = 0.0;
         let mut sy = 0.0;
+        let mut n = 0usize;
         for a in &self.atoms {
-            sx += a.x;
-            sy += a.y;
+            if a.x.is_finite() && a.y.is_finite() {
+                sx += a.x;
+                sy += a.y;
+                n += 1;
+            }
         }
-        let inv = 1.0 / self.atoms.len() as f64;
-        [sx * inv, sy * inv]
+        if n == 0 {
+            [0.0, 0.0]
+        } else {
+            let inv = 1.0 / n as f64;
+            [sx * inv, sy * inv]
+        }
     }
 }
 
@@ -621,6 +627,10 @@ pub struct CompiledScene {
     pub shift_y_pt: f64,
     pub atom_labels: Vec<Option<FormattedAtomLabel>>,
     pub primitives: Vec<VectorPrimitive>,
+}
+
+fn pt_finite(p: [f64; 2]) -> bool {
+    p[0].is_finite() && p[1].is_finite()
 }
 
 fn canonical_cycle(cycle: &[usize]) -> Vec<usize> {
@@ -733,6 +743,10 @@ fn parse_multiplet_orders(multiplicity: &str, couplings_len: usize) -> Vec<usize
         .unwrap_or(&raw)
         .trim();
 
+    // Non-first-order spin systems (e.g., AB quartet) must NOT expand as Pascal 1:3:3:1.
+    if cleaned.contains("ab") || cleaned == "aa'bb'" || cleaned == "a2b2" || cleaned == "abc" {
+        return vec![];
+    }
     if cleaned.is_empty() || cleaned == "m" || cleaned == "multiplet" {
         return vec![2; couplings_len];
     }
@@ -799,7 +813,8 @@ pub fn expand_multiplet_lines_hz(multiplicity: &str, couplings_hz: &[f64]) -> Ve
         if order <= 1 {
             continue;
         }
-        let j = couplings_hz.get(idx).copied().unwrap_or(0.0).abs();
+        let j_raw = couplings_hz.get(idx).copied().unwrap_or(0.0);
+        let j = if j_raw.is_finite() { j_raw.abs() } else { 0.0 };
         let n = order - 1;
         let denom = (1u64 << n.min(62)) as f64;
         let mut next: Vec<(f64, f64)> = Vec::with_capacity(lines.len() * order);
@@ -821,6 +836,9 @@ fn coalesce_lines(mut raw: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
     raw.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out: Vec<(f64, f64)> = Vec::new();
     for (pos, amp) in raw {
+        if !pos.is_finite() || !amp.is_finite() {
+            continue;
+        }
         if let Some(last) = out.last_mut() {
             if (pos - last.0).abs() < 1e-6 {
                 let total = last.1 + amp;
@@ -846,9 +864,11 @@ fn effective_atom_pos_mol(scene: &RenderScene, idx: usize) -> [f64; 2] {
     let mut count = 0usize;
     for &m in &a.multi_center_atoms {
         if let Some(ma) = scene.atoms.get(m) {
-            sx += ma.x;
-            sy += ma.y;
-            count += 1;
+            if ma.x.is_finite() && ma.y.is_finite() {
+                sx += ma.x;
+                sy += ma.y;
+                count += 1;
+            }
         }
     }
     if count > 0 {
@@ -902,7 +922,7 @@ fn clip_bond_endpoints(
     let dx = p2[0] - p1[0];
     let dy = p2[1] - p1[1];
     let len = (dx * dx + dy * dy).sqrt();
-    if len < 1e-6 {
+    if !len.is_finite() || len < 1e-6 {
         return (p1, p2);
     }
     let u = [dx / len, dy / len];
@@ -929,6 +949,9 @@ fn ring_side_for_bond(
 ) -> Option<(f64, usize)> {
     let pa = pts[a];
     let pb = pts[b];
+    if !pt_finite(pa) || !pt_finite(pb) {
+        return None;
+    }
     let dx = pb[0] - pa[0];
     let dy = pb[1] - pa[1];
     let nx = -dy;
@@ -953,12 +976,21 @@ fn ring_side_for_bond(
         }
         let mut cx = 0.0;
         let mut cy = 0.0;
+        let mut valid = 0usize;
         for &idx in ring {
-            cx += pts[idx][0];
-            cy += pts[idx][1];
+            if let Some(&p) = pts.get(idx) {
+                if pt_finite(p) {
+                    cx += p[0];
+                    cy += p[1];
+                    valid += 1;
+                }
+            }
         }
-        cx /= ring.len() as f64;
-        cy /= ring.len() as f64;
+        if valid < 3 {
+            continue;
+        }
+        cx /= valid as f64;
+        cy /= valid as f64;
         let mid_x = 0.5 * (pa[0] + pb[0]);
         let mid_y = 0.5 * (pa[1] + pb[1]);
         let dot = (cx - mid_x) * nx + (cy - mid_y) * ny;
@@ -974,8 +1006,41 @@ fn ring_side_for_bond(
     best_side
 }
 
+fn is_primitive_finite(prim: &VectorPrimitive) -> bool {
+    match prim {
+        VectorPrimitive::Line {
+            p1, p2, width_pt, ..
+        } => pt_finite(*p1) && pt_finite(*p2) && width_pt.is_finite(),
+        VectorPrimitive::Polygon { points, .. } => {
+            !points.is_empty() && points.iter().all(|&p| pt_finite(p))
+        }
+        VectorPrimitive::Path { cmds, .. } => cmds.iter().all(|c| match *c {
+            PathCmd::MoveTo(x, y) | PathCmd::LineTo(x, y) => x.is_finite() && y.is_finite(),
+            PathCmd::CubicTo(x1, y1, x2, y2, x3, y3) => {
+                x1.is_finite()
+                    && y1.is_finite()
+                    && x2.is_finite()
+                    && y2.is_finite()
+                    && x3.is_finite()
+                    && y3.is_finite()
+            }
+            PathCmd::Close => true,
+        }),
+        VectorPrimitive::Circle {
+            center, radius_pt, ..
+        } => pt_finite(*center) && radius_pt.is_finite() && *radius_pt >= 0.0,
+        VectorPrimitive::Text {
+            pos, font_size_pt, ..
+        } => pt_finite(*pos) && font_size_pt.is_finite() && *font_size_pt > 0.0,
+    }
+}
+
 pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> CompiledScene {
-    let scale = style.bond_length_pt.max(1e-3);
+    let scale = if style.bond_length_pt.is_finite() {
+        style.bond_length_pt.max(1e-3)
+    } else {
+        14.4
+    };
     let mut primitives: Vec<VectorPrimitive> = Vec::new();
 
     let pts_mol: Vec<[f64; 2]> = (0..scene.atoms.len())
@@ -992,10 +1057,12 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
         let vo = b.order.valence_order();
         bond_order_sum[b.a] += vo;
         bond_order_sum[b.b] += vo;
-        let dx = pts_mol[b.b][0] - pts_mol[b.a][0];
-        let dy = pts_mol[b.b][1] - pts_mol[b.a][1];
-        bond_dirs_mol[b.a].push([dx, dy]);
-        bond_dirs_mol[b.b].push([-dx, -dy]);
+        if pt_finite(pts_mol[b.a]) && pt_finite(pts_mol[b.b]) {
+            let dx = pts_mol[b.b][0] - pts_mol[b.a][0];
+            let dy = pts_mol[b.b][1] - pts_mol[b.a][1];
+            bond_dirs_mol[b.a].push([dx, dy]);
+            bond_dirs_mol[b.b].push([-dx, -dy]);
+        }
     }
 
     let atom_labels: Vec<Option<FormattedAtomLabel>> = scene
@@ -1003,7 +1070,7 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
         .iter()
         .enumerate()
         .map(|(i, a)| {
-            if a.is_multi_center() {
+            if a.is_multi_center() || !pt_finite(pts_pt[i]) {
                 return None;
             }
             layout_atom_label(
@@ -1028,7 +1095,7 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
         let poly: Vec<[f64; 2]> = rf
             .atoms
             .iter()
-            .filter_map(|&idx| pts_pt.get(idx).copied())
+            .filter_map(|&idx| pts_pt.get(idx).copied().filter(|&p| pt_finite(p)))
             .collect();
         if poly.len() >= 3 {
             primitives.push(VectorPrimitive::Polygon {
@@ -1042,7 +1109,11 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
     // 2. Highlights behind bonds and atoms
     for b in &scene.bonds {
         if let Some(hl) = b.highlight {
-            if b.a < pts_pt.len() && b.b < pts_pt.len() {
+            if b.a < pts_pt.len()
+                && b.b < pts_pt.len()
+                && pt_finite(pts_pt[b.a])
+                && pt_finite(pts_pt[b.b])
+            {
                 primitives.push(VectorPrimitive::Line {
                     p1: pts_pt[b.a],
                     p2: pts_pt[b.b],
@@ -1055,14 +1126,16 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
     }
     for (i, a) in scene.atoms.iter().enumerate() {
         if let Some(hl) = a.highlight {
-            let r = style.atom_label_size_pt * 0.65;
-            primitives.push(VectorPrimitive::Circle {
-                center: pts_pt[i],
-                radius_pt: r,
-                fill: Some(hl),
-                stroke: None,
-                dash_pt: None,
-            });
+            if pt_finite(pts_pt[i]) {
+                let r = style.atom_label_size_pt * 0.65;
+                primitives.push(VectorPrimitive::Circle {
+                    center: pts_pt[i],
+                    radius_pt: r,
+                    fill: Some(hl),
+                    stroke: None,
+                    dash_pt: None,
+                });
+            }
         }
     }
 
@@ -1074,9 +1147,11 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
             let mut valid = 0usize;
             for &idx in ac {
                 if let Some(&p) = pts_pt.get(idx) {
-                    cx += p[0];
-                    cy += p[1];
-                    valid += 1;
+                    if pt_finite(p) {
+                        cx += p[0];
+                        cy += p[1];
+                        valid += 1;
+                    }
                 }
             }
             if valid >= 3 {
@@ -1085,9 +1160,11 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
                 let mut avg_r = 0.0;
                 for &idx in ac {
                     if let Some(&p) = pts_pt.get(idx) {
-                        let dx = p[0] - cx;
-                        let dy = p[1] - cy;
-                        avg_r += (dx * dx + dy * dy).sqrt();
+                        if pt_finite(p) {
+                            let dx = p[0] - cx;
+                            let dy = p[1] - cy;
+                            avg_r += (dx * dx + dy * dy).sqrt();
+                        }
                     }
                 }
                 avg_r = (avg_r / valid as f64) * 0.60;
@@ -1108,6 +1185,9 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
         if b.a >= scene.atoms.len() || b.b >= scene.atoms.len() {
             continue;
         }
+        if !pt_finite(pts_pt[b.a]) || !pt_finite(pts_pt[b.b]) {
+            continue;
+        }
         let color = b.color.unwrap_or(style.foreground);
         let (p1, p2) = clip_bond_endpoints(
             pts_pt[b.a],
@@ -1119,7 +1199,7 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
         let dx = p2[0] - p1[0];
         let dy = p2[1] - p1[1];
         let len = (dx * dx + dy * dy).sqrt();
-        if len < 1e-4 {
+        if !len.is_finite() || len < 1e-4 {
             continue;
         }
         let u = [dx / len, dy / len];
@@ -1185,7 +1265,7 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
                     let amp = style.bold_width_pt * 0.65;
                     let waves = (len / (style.hash_spacing_pt.max(1.0) * 1.4))
                         .round()
-                        .max(4.0) as usize;
+                        .clamp(4.0, 64.0) as usize;
                     let mut cmds = vec![PathCmd::MoveTo(p1[0], p1[1])];
                     for k in 1..=waves {
                         let t = k as f64 / waves as f64;
@@ -1407,6 +1487,9 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
     // 5. Atom labels, lone pairs, CIP stereodescriptors
     for (i, a) in scene.atoms.iter().enumerate() {
         let p = pts_pt[i];
+        if !pt_finite(p) {
+            continue;
+        }
         let color = style.color_for_element(&a.label, a.color);
         if let Some(lbl) = &atom_labels[i] {
             let widths: Vec<f64> = lbl
@@ -1486,27 +1569,42 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
 
     // 6. Reaction arrows
     for ra in &scene.reaction_arrows {
-        compile_reaction_arrow(&mut primitives, ra, scale, style);
+        if pt_finite(ra.from) && pt_finite(ra.to) {
+            compile_reaction_arrow(&mut primitives, ra, scale, style);
+        }
     }
 
     // 7. Curved arrows
     for ca in &scene.curved_arrows {
-        compile_curved_arrow(&mut primitives, ca, scale, style);
+        if pt_finite(ca.start) && pt_finite(ca.ctrl1) && pt_finite(ca.ctrl2) && pt_finite(ca.end) {
+            compile_curved_arrow(&mut primitives, ca, scale, style);
+        }
     }
 
     // 8. Brackets
     for br in &scene.brackets {
-        compile_bracket(&mut primitives, br, scale, style);
+        if pt_finite(br.min) && pt_finite(br.max) {
+            compile_bracket(&mut primitives, br, scale, style);
+        }
     }
 
     // 9. Orbitals
     for orb in &scene.orbitals {
-        compile_orbital(&mut primitives, orb, scale, style);
+        if pt_finite(orb.center) && orb.size_mol.is_finite() && orb.angle_deg.is_finite() {
+            compile_orbital(&mut primitives, orb, scale, style);
+        }
     }
 
     // 10. TLC plates
     for plate in &scene.tlc_plates {
-        compile_tlc_plate(&mut primitives, plate, scale, style);
+        if pt_finite(plate.origin)
+            && plate.width_mol.is_finite()
+            && plate.height_mol.is_finite()
+            && plate.width_mol > 0.0
+            && plate.height_mol > 0.0
+        {
+            compile_tlc_plate(&mut primitives, plate, scale, style);
+        }
     }
 
     // 11. 1D NMR spectra
@@ -1516,8 +1614,14 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
 
     // 12. Free text
     for t in &scene.texts {
+        if !pt_finite(t.pos) {
+            continue;
+        }
         let p = mol_to_pt(t.pos, scale);
-        let sz = t.font_size_pt.unwrap_or(style.caption_size_pt);
+        let sz = t
+            .font_size_pt
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(style.caption_size_pt);
         let x = if t.centered {
             p[0] - 0.5 * text_advance_pt(&t.text, sz)
         } else {
@@ -1533,22 +1637,29 @@ pub fn compile_scene_primitives(scene: &RenderScene, style: &DocumentStyle) -> C
         });
     }
 
+    // Strip any non-finite primitives produced by extreme coordinates.
+    primitives.retain(is_primitive_finite);
+
     // Compute bounding box and shift into positive padded space.
     let (mut min_x, mut min_y, mut max_x, mut max_y) = primitives_bounds(&primitives);
-    if !min_x.is_finite() {
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
         min_x = 0.0;
         min_y = 0.0;
         max_x = 40.0;
         max_y = 40.0;
     }
-    let pad = style.export_padding_pt.max(0.0);
+    let pad = if style.export_padding_pt.is_finite() {
+        style.export_padding_pt.max(0.0)
+    } else {
+        6.0
+    };
     let shift_x_pt = pad - min_x;
     let shift_y_pt = pad - min_y;
     shift_primitives(&mut primitives, shift_x_pt, shift_y_pt);
 
     CompiledScene {
-        width_pt: (max_x - min_x + 2.0 * pad).max(16.0),
-        height_pt: (max_y - min_y + 2.0 * pad).max(16.0),
+        width_pt: (max_x - min_x + 2.0 * pad).clamp(16.0, 1e6),
+        height_pt: (max_y - min_y + 2.0 * pad).clamp(16.0, 1e6),
         shift_x_pt,
         shift_y_pt,
         atom_labels,
@@ -2132,6 +2243,9 @@ fn compile_tlc_plate(
     }
 
     for spot in &plate.spots {
+        if !spot.rf.is_finite() || !spot.radius_mol.is_finite() {
+            continue;
+        }
         let sx = left + w * (spot.lane as f64 + 0.5) / n_lanes as f64;
         let sy = base_y - spot.rf.clamp(0.0, 1.0) * (base_y - front_y);
         let r = (spot.radius_mol * scale).max(1.8);
@@ -2162,15 +2276,51 @@ fn compile_tlc_plate(
     }
 }
 
+fn nice_tick_step(span: f64, target_ticks: usize) -> f64 {
+    let rough = span / (target_ticks.max(2) as f64);
+    let exp = rough.log10().floor();
+    let mag = 10.0f64.powf(exp);
+    let norm = rough / mag;
+    let nice = if norm <= 1.5 {
+        1.0
+    } else if norm <= 3.5 {
+        2.0
+    } else if norm <= 7.5 {
+        5.0
+    } else {
+        10.0
+    };
+    (nice * mag).max(span / 20.0)
+}
+
 fn compile_spectrum_1d(
     out: &mut Vec<VectorPrimitive>,
     spec: &SceneSpectrum1D,
     scale: f64,
     style: &DocumentStyle,
 ) {
+    // Reject non-finite ranges and geometry immediately (prevents hangs/OOMs).
+    if !pt_finite(spec.origin)
+        || !spec.width_mol.is_finite()
+        || !spec.height_mol.is_finite()
+        || !spec.ppm_min.is_finite()
+        || !spec.ppm_max.is_finite()
+    {
+        return;
+    }
+    let (ppm_min, ppm_max) = if spec.ppm_min <= spec.ppm_max {
+        (spec.ppm_min, spec.ppm_max)
+    } else {
+        (spec.ppm_max, spec.ppm_min)
+    };
+    let ppm_span = ppm_max - ppm_min;
+    if !ppm_span.is_finite() || ppm_span < 1e-6 {
+        return;
+    }
+
     let o = mol_to_pt(spec.origin, scale);
-    let w = (spec.width_mol * scale).max(30.0);
-    let h = (spec.height_mol * scale).max(20.0);
+    let w = (spec.width_mol.abs() * scale).clamp(30.0, 10_000.0);
+    let h = (spec.height_mol.abs() * scale).clamp(20.0, 5_000.0);
     let left = o[0];
     let bottom = o[1];
     let top = bottom - h;
@@ -2187,8 +2337,7 @@ fn compile_spectrum_1d(
         dash_pt: None,
     });
 
-    let ppm_span = (spec.ppm_max - spec.ppm_min).max(1e-3);
-    let ppm_to_x = |ppm: f64| left + w * (spec.ppm_max - ppm) / ppm_span;
+    let ppm_to_x = |ppm: f64| left + w * (ppm_max - ppm) / ppm_span;
 
     if let Some(title) = &spec.title {
         out.push(VectorPrimitive::Text {
@@ -2201,43 +2350,113 @@ fn compile_spectrum_1d(
         });
     }
 
-    let n_pts = 180usize;
-    let mut trace: Vec<[f64; 2]> = Vec::with_capacity(n_pts + 1);
+    let mut trace: Vec<[f64; 2]> = Vec::new();
+    let mut expanded: Vec<(f64, f64)> = Vec::new();
+    let mhz = if spec.spectrometer_mhz.is_finite() && spec.spectrometer_mhz > 0.0 {
+        spec.spectrometer_mhz
+    } else {
+        400.0
+    };
+    let lw_hz = if spec.linewidth_hz.is_finite() && spec.linewidth_hz > 0.0 {
+        spec.linewidth_hz.max(0.1)
+    } else {
+        1.0
+    };
+    let gamma_ppm = (lw_hz * 0.5) / mhz;
+
     if !spec.custom_trace.is_empty() {
-        let max_y = spec
+        let valid_pts: Vec<[f64; 2]> = spec
             .custom_trace
             .iter()
-            .map(|p| p[1].abs())
-            .fold(1e-9f64, f64::max);
-        for &[ppm, y] in &spec.custom_trace {
+            .copied()
+            .filter(|p| pt_finite(*p))
+            .collect();
+        let max_y = valid_pts.iter().map(|p| p[1].abs()).fold(1e-9f64, f64::max);
+        for [ppm, y] in valid_pts {
             trace.push([ppm_to_x(ppm), bottom - (y / max_y) * h * 0.85]);
         }
     } else {
-        let mhz = spec.spectrometer_mhz.max(1.0);
-        let gamma_ppm = (spec.linewidth_hz.max(0.2) * 0.5) / mhz;
-        let mut expanded = Vec::new();
         for sig in &spec.signals {
+            if !sig.ppm.is_finite() || !sig.integral.is_finite() {
+                continue;
+            }
             let lines = expand_multiplet_lines_hz(&sig.multiplicity, &sig.couplings_hz);
+            let n_lines_amp = sig.integral.max(0.05);
             for (off_hz, amp) in lines {
-                expanded.push((sig.ppm + off_hz / mhz, amp * sig.integral.max(0.1)));
+                let pos = sig.ppm + off_hz / mhz;
+                if pos.is_finite() {
+                    expanded.push((pos, amp * n_lines_amp));
+                }
             }
         }
-        let mut ys = Vec::with_capacity(n_pts + 1);
+        expanded.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        // Adaptive grid: uniform baseline + dense sampling around every line centre & valley.
+        let mut xs: Vec<f64> = Vec::with_capacity(256 + expanded.len() * 20);
+        let n_base = 256usize;
+        for i in 0..=n_base {
+            xs.push(ppm_max - (i as f64 / n_base as f64) * ppm_span);
+        }
+        let offsets = [
+            -16.0, -8.0, -4.0, -2.5, -1.5, -1.0, -0.6, -0.3, -0.15, 0.0, 0.15, 0.3, 0.6, 1.0, 1.5,
+            2.5, 4.0, 8.0, 16.0,
+        ];
+        for &(pos, _) in &expanded {
+            for &k in &offsets {
+                let p = pos + k * gamma_ppm;
+                if p >= ppm_min && p <= ppm_max {
+                    xs.push(p);
+                }
+            }
+        }
+        for pair in expanded.windows(2) {
+            if (pair[1].0 - pair[0].0) < 8.0 * gamma_ppm {
+                let mid = 0.5 * (pair[0].0 + pair[1].0);
+                if mid >= ppm_min && mid <= ppm_max {
+                    xs.push(mid);
+                }
+            }
+        }
+        // Sort high ppm -> low ppm (left -> right).
+        xs.sort_by(|a, b| b.total_cmp(a));
+        let dedup_eps = ppm_span * 1e-9;
+        let mut unique_xs: Vec<f64> = Vec::with_capacity(xs.len());
+        for x in xs {
+            if unique_xs
+                .last()
+                .is_none_or(|&prev| (prev - x).abs() > dedup_eps)
+            {
+                unique_xs.push(x);
+            }
+        }
+        if unique_xs.len() > 8192 {
+            let step = (unique_xs.len() as f64 / 8192.0).ceil() as usize;
+            let mut thinned = Vec::with_capacity(8192);
+            for (idx, x) in unique_xs.into_iter().enumerate() {
+                if idx % step == 0 {
+                    thinned.push(x);
+                }
+            }
+            unique_xs = thinned;
+        }
+
+        let mut ys = Vec::with_capacity(unique_xs.len());
         let mut max_y = 1e-9f64;
-        for i in 0..=n_pts {
-            let ppm = spec.ppm_max - (i as f64 / n_pts as f64) * ppm_span;
+        for ppm in unique_xs {
             let mut y = 0.0;
             for &(pos, amp) in &expanded {
                 let d = ppm - pos;
                 y += amp * (gamma_ppm * gamma_ppm) / (d * d + gamma_ppm * gamma_ppm);
             }
-            if y > max_y {
-                max_y = y;
+            if y.is_finite() {
+                if y > max_y {
+                    max_y = y;
+                }
+                ys.push((ppm, y));
             }
-            ys.push((ppm, y));
         }
         for (ppm, y) in ys {
-            trace.push([ppm_to_x(ppm), bottom - (y / max_y) * h * 0.82]);
+            trace.push([ppm_to_x(ppm), bottom - (y / max_y) * h * 0.80]);
         }
     }
 
@@ -2255,9 +2474,59 @@ fn compile_spectrum_1d(
         });
     }
 
-    if spec.show_peak_labels {
+    // Cumulative analytical integral curve + numeric integral labels.
+    if spec.show_integrals && !expanded.is_empty() {
+        let total_int: f64 = expanded.iter().map(|&(_, amp)| amp).sum();
+        if total_int > 1e-9 {
+            let n_int = 160usize;
+            let mut cmds = Vec::with_capacity(n_int + 1);
+            for i in 0..=n_int {
+                let ppm = ppm_max - (i as f64 / n_int as f64) * ppm_span;
+                let mut cum = 0.0;
+                for &(pos, amp) in &expanded {
+                    // Integrated from ppm_max down to ppm (left-to-right).
+                    let frac = 0.5 + (1.0 / PI) * ((pos - ppm) / gamma_ppm).atan();
+                    cum += amp * frac;
+                }
+                let x = ppm_to_x(ppm);
+                let y = bottom - 0.10 * h - (cum / total_int).clamp(0.0, 1.0) * h * 0.52;
+                if i == 0 {
+                    cmds.push(PathCmd::MoveTo(x, y));
+                } else {
+                    cmds.push(PathCmd::LineTo(x, y));
+                }
+            }
+            out.push(VectorPrimitive::Path {
+                cmds,
+                fill: None,
+                stroke: Some((lw * 0.75, RgbaColor::rgb(185, 28, 28))),
+                dash_pt: None,
+            });
+        }
         for sig in &spec.signals {
+            if !sig.ppm.is_finite() || !sig.integral.is_finite() {
+                continue;
+            }
             let x = ppm_to_x(sig.ppm);
+            let txt = format!("{:.1}", sig.integral);
+            out.push(VectorPrimitive::Text {
+                pos: [x - 0.5 * text_advance_pt(&txt, sz * 0.78), bottom - 2.0],
+                text: txt,
+                font_size_pt: sz * 0.78,
+                bold: false,
+                italic: false,
+                color: RgbaColor::rgb(185, 28, 28),
+            });
+        }
+    }
+
+    // Peak ppm and assignment labels.
+    for sig in &spec.signals {
+        if !sig.ppm.is_finite() {
+            continue;
+        }
+        let x = ppm_to_x(sig.ppm);
+        if spec.show_peak_labels {
             let txt = format!("{:.2}", sig.ppm);
             out.push(VectorPrimitive::Text {
                 pos: [x - 0.5 * text_advance_pt(&txt, sz * 0.85), top + sz],
@@ -2268,41 +2537,75 @@ fn compile_spectrum_1d(
                 color: fg,
             });
         }
+        if let Some(assign) = &sig.assignment_label {
+            if !assign.trim().is_empty() {
+                out.push(VectorPrimitive::Text {
+                    pos: [x - 0.5 * text_advance_pt(assign, sz * 0.82), top + 2.0],
+                    text: assign.clone(),
+                    font_size_pt: sz * 0.82,
+                    bold: false,
+                    italic: true,
+                    color: fg,
+                });
+            }
+        }
     }
 
-    let ppm_step = if ppm_span > 120.0 {
-        40.0
-    } else if ppm_span > 30.0 {
-        10.0
-    } else if ppm_span > 6.0 {
-        2.0
-    } else {
-        1.0
-    };
-    let mut tick = (spec.ppm_min / ppm_step).ceil() * ppm_step;
-    while tick <= spec.ppm_max + 1e-6 {
-        let x = ppm_to_x(tick);
-        out.push(VectorPrimitive::Line {
-            p1: [x, bottom],
-            p2: [x, bottom + 3.0],
-            width_pt: lw * 0.8,
-            color: fg,
-            dash_pt: None,
-        });
-        let lbl = format!("{tick:.0}");
-        out.push(VectorPrimitive::Text {
-            pos: [
-                x - 0.5 * text_advance_pt(&lbl, sz * 0.85),
-                bottom + sz + 3.5,
-            ],
-            text: lbl,
-            font_size_pt: sz * 0.85,
-            bold: false,
-            italic: false,
-            color: fg,
-        });
-        tick += ppm_step;
+    // Bounded tick generation (guaranteed <= 24 ticks even for span = 1e18).
+    let ppm_step = nice_tick_step(ppm_span, 6);
+    if ppm_step.is_finite() && ppm_step > 0.0 {
+        let first_tick = (ppm_min / ppm_step).ceil() * ppm_step;
+        let mut tick = first_tick;
+        let mut emitted = 0usize;
+        while tick <= ppm_max + ppm_step * 1e-6 && emitted < 24 {
+            let x = ppm_to_x(tick);
+            out.push(VectorPrimitive::Line {
+                p1: [x, bottom],
+                p2: [x, bottom + 3.0],
+                width_pt: lw * 0.8,
+                color: fg,
+                dash_pt: None,
+            });
+            let lbl = if ppm_step >= 1.0 && ppm_span < 1e6 {
+                format!("{tick:.0}")
+            } else if ppm_span >= 1e6 {
+                format!("{tick:.1e}")
+            } else {
+                format!("{tick:.2}")
+            };
+            out.push(VectorPrimitive::Text {
+                pos: [
+                    x - 0.5 * text_advance_pt(&lbl, sz * 0.85),
+                    bottom + sz + 3.5,
+                ],
+                text: lbl,
+                font_size_pt: sz * 0.85,
+                bold: false,
+                italic: false,
+                color: fg,
+            });
+            tick += ppm_step;
+            emitted += 1;
+        }
     }
+
+    // Axis nucleus label (e.g., `1H (ppm)`).
+    let axis_label = if spec.nucleus.trim().is_empty() {
+        "δ (ppm)".to_string()
+    } else {
+        format!("{} δ (ppm)", spec.nucleus.trim())
+    };
+    out.push(VectorPrimitive::Text {
+        pos: [
+            0.5 * (left + right) - 0.5 * text_advance_pt(&axis_label, sz * 0.9),
+            bottom + sz * 2.25 + 4.5,
+        ],
+        text: axis_label,
+        font_size_pt: sz * 0.9,
+        bold: false,
+        italic: false,
+        color: fg,
+    });
 }
 
 fn primitives_bounds(primitives: &[VectorPrimitive]) -> (f64, f64, f64, f64) {
@@ -2415,9 +2718,21 @@ fn shift_primitives(primitives: &mut [VectorPrimitive], dx: f64, dy: f64) {
     }
 }
 
+/// Escape text strictly for XML 1.0, stripping forbidden control characters
+/// per XML 1.0 §2.2 (allows only #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]).
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
+        let code = ch as u32;
+        let allowed = code == 0x09
+            || code == 0x0A
+            || code == 0x0D
+            || (0x20..=0xD7FF).contains(&code)
+            || (0xE000..=0xFFFD).contains(&code)
+            || (0x10000..=0x10FFFF).contains(&code);
+        if !allowed {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -2431,6 +2746,9 @@ fn xml_escape(s: &str) -> String {
 }
 
 fn fmt_num(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".to_string();
+    }
     let s = format!("{v:.3}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
@@ -2454,6 +2772,9 @@ pub fn render_scene_svg(scene: &RenderScene, style: &DocumentStyle) -> String {
 
     let font_family = xml_escape(&style.atom_label_font);
     for prim in &compiled.primitives {
+        if !is_primitive_finite(prim) {
+            continue;
+        }
         match prim {
             VectorPrimitive::Line {
                 p1,
@@ -2641,20 +2962,71 @@ pub fn render_scene_svg(scene: &RenderScene, style: &DocumentStyle) -> String {
     svg
 }
 
-fn pdf_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
+/// Push a PDF literal-escaped byte into `out`.
+fn push_pdf_byte(out: &mut String, b: u8) {
+    match b {
+        b'\\' => out.push_str("\\\\"),
+        b'(' => out.push_str("\\("),
+        b')' => out.push_str("\\)"),
+        0x20..=0x7E => out.push(b as char),
+        _ => out.push_str(&format!("\\{b:03o}")),
+    }
+}
+
+/// Split UTF-8 text into runs of `(is_symbol_font, escaped_pdf_bytes)` supporting
+/// WinAnsiEncoding (`°`, `±`, `Å`, `µ`, `·`, `•`, accented Latin) and Symbol
+/// encoding (`δ`, `α`, `β`, `γ`, `Δ`, `μ`, `→`, `←`, `↔`).
+fn split_pdf_text_runs(text: &str) -> Vec<(bool, String)> {
+    let mut runs: Vec<(bool, String)> = Vec::new();
+    let mut push_ch = |is_sym: bool, byte: u8| {
+        if let Some((last_sym, ref mut buf)) = runs.last_mut() {
+            if *last_sym == is_sym {
+                push_pdf_byte(buf, byte);
+                return;
+            }
+        }
+        let mut buf = String::new();
+        push_pdf_byte(&mut buf, byte);
+        runs.push((is_sym, buf));
+    };
+
+    for ch in text.chars() {
         match ch {
-            '\\' => out.push_str("\\\\"),
-            '(' => out.push_str("\\("),
-            ')' => out.push_str("\\)"),
-            '−' => out.push('-'),
-            '•' | '·' => out.push('*'),
-            c if c.is_ascii() && (c as u8) >= 0x20 => out.push(c),
-            _ => out.push('?'),
+            // Printable ASCII
+            c if c.is_ascii() && (c as u8) >= 0x20 => push_ch(false, c as u8),
+            // WinAnsiEncoding direct Latin-1 / CP1252 glyphs
+            '−' => push_ch(false, b'-'),
+            '•' => push_ch(false, 0x95),
+            '–' => push_ch(false, 0x96),
+            '—' => push_ch(false, 0x97),
+            '°' => push_ch(false, 0xB0),
+            '±' => push_ch(false, 0xB1),
+            'µ' => push_ch(false, 0xB5),
+            '·' => push_ch(false, 0xB7),
+            'Å' => push_ch(false, 0xC5),
+            'ß' => push_ch(false, 0xDF),
+            'à' => push_ch(false, 0xE0),
+            'á' => push_ch(false, 0xE1),
+            'ä' => push_ch(false, 0xE4),
+            'è' => push_ch(false, 0xE8),
+            'é' => push_ch(false, 0xE9),
+            'ê' => push_ch(false, 0xEA),
+            'ö' => push_ch(false, 0xF6),
+            'ü' => push_ch(false, 0xFC),
+            // Adobe Symbol font Greek & arrows
+            'α' => push_ch(true, b'a'),
+            'β' => push_ch(true, b'b'),
+            'γ' => push_ch(true, b'g'),
+            'δ' => push_ch(true, b'd'),
+            'Δ' => push_ch(true, b'D'),
+            'μ' => push_ch(true, b'm'),
+            '↔' => push_ch(true, 0xAB),
+            '←' => push_ch(true, 0xAC),
+            '→' => push_ch(true, 0xAE),
+            _ => push_ch(false, b'?'),
         }
     }
-    out
+    runs
 }
 
 pub fn render_scene_pdf(scene: &RenderScene, style: &DocumentStyle) -> Vec<u8> {
@@ -2663,17 +3035,49 @@ pub fn render_scene_pdf(scene: &RenderScene, style: &DocumentStyle) -> Vec<u8> {
     let h = compiled.height_pt;
     let flip_y = |y: f64| h - y;
 
+    // Register ExtGState entries for any translucent alpha values used.
+    let mut gs_map: BTreeMap<u8, String> = BTreeMap::new();
+    let mut register_alpha = |a: u8| -> Option<String> {
+        if a == 255 {
+            return None;
+        }
+        let next_idx = gs_map.len() + 1;
+        Some(
+            gs_map
+                .entry(a)
+                .or_insert_with(|| format!("GS{next_idx}"))
+                .clone(),
+        )
+    };
+    for prim in &compiled.primitives {
+        match prim {
+            VectorPrimitive::Line { color, .. } | VectorPrimitive::Text { color, .. } => {
+                register_alpha(color.a);
+            }
+            VectorPrimitive::Polygon { fill, stroke, .. }
+            | VectorPrimitive::Path { fill, stroke, .. }
+            | VectorPrimitive::Circle { fill, stroke, .. } => {
+                if let Some(fc) = fill {
+                    register_alpha(fc.a);
+                }
+                if let Some((_, sc)) = stroke {
+                    register_alpha(sc.a);
+                }
+            }
+        }
+    }
+
     let mut content = String::with_capacity(1024);
     content.push_str("1 J 1 j\n");
     if let Some(bg) = style.background {
         let [r, g, b] = bg.to_pdf_rgb();
-        content.push_str(&format!(
-            "{r:.3} {g:.3} {b:.3} rg 0 0 {:.3} {:.3} re f\n",
-            w, h
-        ));
+        content.push_str(&format!("{r:.3} {g:.3} {b:.3} rg 0 0 {w:.3} {h:.3} re f\n"));
     }
 
     for prim in &compiled.primitives {
+        if !is_primitive_finite(prim) {
+            continue;
+        }
         match prim {
             VectorPrimitive::Line {
                 p1,
@@ -2684,6 +3088,9 @@ pub fn render_scene_pdf(scene: &RenderScene, style: &DocumentStyle) -> Vec<u8> {
             } => {
                 let [r, g, b] = color.to_pdf_rgb();
                 content.push_str("q\n");
+                if let Some(gs) = gs_map.get(&color.a) {
+                    content.push_str(&format!("/{gs} gs\n"));
+                }
                 if let Some(d) = dash_pt {
                     content.push_str(&format!("[{:.3} {:.3}] 0 d\n", d[0], d[1]));
                 }
@@ -2707,12 +3114,20 @@ pub fn render_scene_pdf(scene: &RenderScene, style: &DocumentStyle) -> Vec<u8> {
                 }
                 content.push_str("q\n");
                 if let Some(fc) = fill {
+                    if let Some(gs) = gs_map.get(&fc.a) {
+                        content.push_str(&format!("/{gs} gs\n"));
+                    }
                     let [r, g, b] = fc.to_pdf_rgb();
                     content.push_str(&format!("{r:.3} {g:.3} {b:.3} rg\n"));
                 }
                 if let Some((sw, sc)) = stroke {
+                    if fill.is_none() {
+                        if let Some(gs) = gs_map.get(&sc.a) {
+                            content.push_str(&format!("/{gs} gs\n"));
+                        }
+                    }
                     let [r, g, b] = sc.to_pdf_rgb();
-                    content.push_str(&format!("{r:.3} {g:.3} {b:.3} RG {:.3} w\n", sw));
+                    content.push_str(&format!("{r:.3} {g:.3} {b:.3} RG {sw:.3} w\n"));
                 }
                 content.push_str(&format!(
                     "{:.3} {:.3} m\n",
@@ -2741,12 +3156,20 @@ pub fn render_scene_pdf(scene: &RenderScene, style: &DocumentStyle) -> Vec<u8> {
                     content.push_str(&format!("[{:.3} {:.3}] 0 d\n", d[0], d[1]));
                 }
                 if let Some(fc) = fill {
+                    if let Some(gs) = gs_map.get(&fc.a) {
+                        content.push_str(&format!("/{gs} gs\n"));
+                    }
                     let [r, g, b] = fc.to_pdf_rgb();
                     content.push_str(&format!("{r:.3} {g:.3} {b:.3} rg\n"));
                 }
                 if let Some((sw, sc)) = stroke {
+                    if fill.is_none() {
+                        if let Some(gs) = gs_map.get(&sc.a) {
+                            content.push_str(&format!("/{gs} gs\n"));
+                        }
+                    }
                     let [r, g, b] = sc.to_pdf_rgb();
-                    content.push_str(&format!("{r:.3} {g:.3} {b:.3} RG {:.3} w\n", sw));
+                    content.push_str(&format!("{r:.3} {g:.3} {b:.3} RG {sw:.3} w\n"));
                 }
                 for cmd in cmds {
                     match *cmd {
@@ -2791,12 +3214,20 @@ pub fn render_scene_pdf(scene: &RenderScene, style: &DocumentStyle) -> Vec<u8> {
                     content.push_str(&format!("[{:.3} {:.3}] 0 d\n", d[0], d[1]));
                 }
                 if let Some(fc) = fill {
+                    if let Some(gs) = gs_map.get(&fc.a) {
+                        content.push_str(&format!("/{gs} gs\n"));
+                    }
                     let [cr, cg, cb] = fc.to_pdf_rgb();
                     content.push_str(&format!("{cr:.3} {cg:.3} {cb:.3} rg\n"));
                 }
                 if let Some((sw, sc)) = stroke {
+                    if fill.is_none() {
+                        if let Some(gs) = gs_map.get(&sc.a) {
+                            content.push_str(&format!("/{gs} gs\n"));
+                        }
+                    }
                     let [cr, cg, cb] = sc.to_pdf_rgb();
-                    content.push_str(&format!("{cr:.3} {cg:.3} {cb:.3} RG {:.3} w\n", sw));
+                    content.push_str(&format!("{cr:.3} {cg:.3} {cb:.3} RG {sw:.3} w\n"));
                 }
                 content.push_str(&format!("{:.3} {:.3} m\n", cx + r, cy));
                 content.push_str(&format!(
@@ -2858,32 +3289,61 @@ pub fn render_scene_pdf(scene: &RenderScene, style: &DocumentStyle) -> Vec<u8> {
                     (true, true) => "F4",
                 };
                 let [r, g, b] = color.to_pdf_rgb();
+                content.push_str("q ");
+                if let Some(gs) = gs_map.get(&color.a) {
+                    content.push_str(&format!("/{gs} gs "));
+                }
                 content.push_str(&format!(
-                    "q {r:.3} {g:.3} {b:.3} rg BT /{font_id} {:.3} Tf 1 0 0 1 {:.3} {:.3} Tm ({}) Tj ET Q\n",
-                    font_size_pt,
+                    "{r:.3} {g:.3} {b:.3} rg BT 1 0 0 1 {:.3} {:.3} Tm ",
                     pos[0],
-                    flip_y(pos[1]),
-                    pdf_escape(text)
+                    flip_y(pos[1])
                 ));
+                for (is_sym, esc) in split_pdf_text_runs(text) {
+                    let fid = if is_sym { "F5" } else { font_id };
+                    content.push_str(&format!("/{fid} {font_size_pt:.3} Tf ({esc}) Tj "));
+                }
+                content.push_str("ET Q\n");
             }
         }
     }
 
-    let objects: Vec<String> = vec![
+    // Build ExtGState objects starting at object 10.
+    let mut gs_resource = String::new();
+    let mut gs_objects: Vec<String> = Vec::new();
+    if !gs_map.is_empty() {
+        gs_resource.push_str(" /ExtGState <<");
+        for (alpha, name) in &gs_map {
+            let obj_num = 10 + gs_objects.len();
+            let a_val = *alpha as f64 / 255.0;
+            gs_resource.push_str(&format!(" /{name} {obj_num} 0 R"));
+            gs_objects.push(format!(
+                "<< /Type /ExtGState /ca {a_val:.3} /CA {a_val:.3} >>"
+            ));
+        }
+        gs_resource.push_str(" >>");
+    }
+
+    let mut objects: Vec<String> = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
         format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.3} {h:.3}] /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R >> >> /Contents 4 0 R >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.3} {h:.3}] /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R /F5 9 0 R >>{gs_resource} >> /Contents 4 0 R >>"
         ),
         format!(
             "<< /Length {} >>\nstream\n{content}endstream",
             content.len()
         ),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_string(),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique >>".to_string(),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-BoldOblique >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"
+            .to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding >>"
+            .to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-BoldOblique /Encoding /WinAnsiEncoding >>"
+            .to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>".to_string(),
     ];
+    objects.extend(gs_objects);
 
     let mut pdf = Vec::with_capacity(content.len() + 1024);
     pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
@@ -2924,17 +3384,30 @@ pub fn flatten_path_commands(
                 if !current.is_empty() {
                     subpaths.push((std::mem::take(&mut current), false));
                 }
-                last = [x, y];
-                current.push(last);
-            }
-            PathCmd::LineTo(x, y) => {
-                if current.is_empty() {
+                if x.is_finite() && y.is_finite() {
+                    last = [x, y];
                     current.push(last);
                 }
-                last = [x, y];
-                current.push(last);
+            }
+            PathCmd::LineTo(x, y) => {
+                if x.is_finite() && y.is_finite() {
+                    if current.is_empty() {
+                        current.push(last);
+                    }
+                    last = [x, y];
+                    current.push(last);
+                }
             }
             PathCmd::CubicTo(x1, y1, x2, y2, x3, y3) => {
+                if !(x1.is_finite()
+                    && y1.is_finite()
+                    && x2.is_finite()
+                    && y2.is_finite()
+                    && x3.is_finite()
+                    && y3.is_finite())
+                {
+                    continue;
+                }
                 if current.is_empty() {
                     current.push(last);
                 }
@@ -3028,6 +3501,13 @@ pub fn encode_rgba_png(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+fn clamp_coord_to_idx(v: f64, max_idx: usize) -> isize {
+    if !v.is_finite() {
+        return 0;
+    }
+    v.clamp(0.0, max_idx as f64) as isize
+}
+
 fn blend_pixel(rgba: &mut [u8], w: usize, h: usize, x: isize, y: isize, c: RgbaColor, cov: f64) {
     if x < 0 || y < 0 || x >= w as isize || y >= h as isize {
         return;
@@ -3061,12 +3541,15 @@ fn rasterize_line_aa(
     width_px: f64,
     color: RgbaColor,
 ) {
+    if !pt_finite(p1) || !pt_finite(p2) || !width_px.is_finite() || w == 0 || h == 0 {
+        return;
+    }
     let half = 0.5 * width_px.max(0.5);
-    let pad = (half + 1.5).ceil() as isize;
-    let x0 = (p1[0].min(p2[0]).floor() as isize - pad).max(0);
-    let x1 = (p1[0].max(p2[0]).ceil() as isize + pad).min(w as isize - 1);
-    let y0 = (p1[1].min(p2[1]).floor() as isize - pad).max(0);
-    let y1 = (p1[1].max(p2[1]).ceil() as isize + pad).min(h as isize - 1);
+    let pad = (half + 1.5).ceil();
+    let x0 = clamp_coord_to_idx(p1[0].min(p2[0]).floor() - pad, w - 1);
+    let x1 = clamp_coord_to_idx(p1[0].max(p2[0]).ceil() + pad, w - 1);
+    let y0 = clamp_coord_to_idx(p1[1].min(p2[1]).floor() - pad, h - 1);
+    let y1 = clamp_coord_to_idx(p1[1].max(p2[1]).ceil() + pad, h - 1);
 
     let dx = p2[0] - p1[0];
     let dy = p2[1] - p1[1];
@@ -3089,6 +3572,46 @@ fn rasterize_line_aa(
                 blend_pixel(rgba, w, h, x, y, color, cov);
             }
         }
+    }
+}
+
+fn rasterize_line_dashed_aa(
+    rgba: &mut [u8],
+    w: usize,
+    h: usize,
+    p1: [f64; 2],
+    p2: [f64; 2],
+    style: (f64, RgbaColor, Option<[f64; 2]>),
+) {
+    let (width_px, color, dash_px) = style;
+    let Some([on_px, off_px]) = dash_px else {
+        rasterize_line_aa(rgba, w, h, p1, p2, width_px, color);
+        return;
+    };
+    let on = on_px.max(0.5);
+    let off = off_px.max(0.5);
+    let dx = p2[0] - p1[0];
+    let dy = p2[1] - p1[1];
+    let len = (dx * dx + dy * dy).sqrt();
+    if !len.is_finite() || len < 1e-6 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let mut dist = 0.0;
+    let period = on + off;
+    while dist < len {
+        let seg_end = (dist + on).min(len);
+        rasterize_line_aa(
+            rgba,
+            w,
+            h,
+            [p1[0] + ux * dist, p1[1] + uy * dist],
+            [p1[0] + ux * seg_end, p1[1] + uy * seg_end],
+            width_px,
+            color,
+        );
+        dist += period;
     }
 }
 
@@ -3119,7 +3642,7 @@ fn rasterize_polygon_fill(
     poly: &[[f64; 2]],
     color: RgbaColor,
 ) {
-    if poly.len() < 3 {
+    if poly.len() < 3 || w == 0 || h == 0 || !poly.iter().all(|&p| pt_finite(p)) {
         return;
     }
     let mut min_x = f64::INFINITY;
@@ -3132,10 +3655,10 @@ fn rasterize_polygon_fill(
         max_x = max_x.max(p[0]);
         max_y = max_y.max(p[1]);
     }
-    let x0 = (min_x.floor() as isize).max(0);
-    let x1 = (max_x.ceil() as isize).min(w as isize - 1);
-    let y0 = (min_y.floor() as isize).max(0);
-    let y1 = (max_y.ceil() as isize).min(h as isize - 1);
+    let x0 = clamp_coord_to_idx(min_x.floor(), w - 1);
+    let x1 = clamp_coord_to_idx(max_x.ceil(), w - 1);
+    let y0 = clamp_coord_to_idx(min_y.floor(), h - 1);
+    let y1 = clamp_coord_to_idx(max_y.ceil(), h - 1);
 
     for y in y0..=y1 {
         let py = y as f64 + 0.5;
@@ -3155,39 +3678,56 @@ fn rasterize_circle_aa(
     center: [f64; 2],
     radius_px: f64,
     fill: Option<RgbaColor>,
-    stroke: Option<(f64, RgbaColor)>,
+    stroke: Option<(f64, RgbaColor, Option<[f64; 2]>)>,
 ) {
-    let extra = stroke.map(|(sw, _)| 0.5 * sw).unwrap_or(0.0);
-    let pad = (radius_px + extra + 1.5).ceil() as isize;
-    let x0 = (center[0].floor() as isize - pad).max(0);
-    let x1 = (center[0].ceil() as isize + pad).min(w as isize - 1);
-    let y0 = (center[1].floor() as isize - pad).max(0);
-    let y1 = (center[1].ceil() as isize + pad).min(h as isize - 1);
+    if !pt_finite(center) || !radius_px.is_finite() || w == 0 || h == 0 {
+        return;
+    }
+    let extra = stroke.map(|(sw, _, _)| 0.5 * sw).unwrap_or(0.0);
+    let pad = (radius_px + extra + 1.5).ceil();
+    let x0 = clamp_coord_to_idx(center[0].floor() - pad, w - 1);
+    let x1 = clamp_coord_to_idx(center[0].ceil() + pad, w - 1);
+    let y0 = clamp_coord_to_idx(center[1].floor() - pad, h - 1);
+    let y1 = clamp_coord_to_idx(center[1].ceil() + pad, h - 1);
 
     for y in y0..=y1 {
         let py = y as f64 + 0.5;
         for x in x0..=x1 {
             let px = x as f64 + 0.5;
-            let dist = ((px - center[0]).powi(2) + (py - center[1]).powi(2)).sqrt();
+            let dx = px - center[0];
+            let dy = py - center[1];
+            let dist = (dx * dx + dy * dy).sqrt();
             if let Some(fc) = fill {
                 let cov = (radius_px + 0.5 - dist).clamp(0.0, 1.0);
                 if cov > 0.0 {
                     blend_pixel(rgba, w, h, x, y, fc, cov);
                 }
             }
-            if let Some((sw, sc)) = stroke {
+            if let Some((sw, sc, dash_px)) = stroke {
                 let ring_d = (dist - radius_px).abs();
                 let cov = (0.5 * sw + 0.5 - ring_d).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    blend_pixel(rgba, w, h, x, y, sc, cov);
+                    let on_dash = if let Some([on_p, off_p]) = dash_px {
+                        let arc = (dy.atan2(dx) + PI) * radius_px.max(1.0);
+                        let period = (on_p + off_p).max(1.0);
+                        (arc % period) < on_p.max(0.5)
+                    } else {
+                        true
+                    };
+                    if on_dash {
+                        blend_pixel(rgba, w, h, x, y, sc, cov);
+                    }
                 }
             }
         }
     }
 }
 
+/// Clean 5x7 bitmap font covering ALL printable ASCII (uppercase + distinct lowercase + punctuation)
+/// plus NMR Greek & scientific symbols (`δ α β γ Δ ° Å µ μ ± → ← ↔ − • ·`).
 fn glyph_mask_5x7(ch: char) -> [u8; 7] {
     match ch {
+        // Uppercase A-Z
         'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
         'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
         'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
@@ -3197,17 +3737,51 @@ fn glyph_mask_5x7(ch: char) -> [u8; 7] {
         'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
         'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
         'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
         'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
         'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
         'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
         'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
         'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
         'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
         'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
         'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
         'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
         'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        // Distinct Lowercase a-z
+        'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        'b' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E],
+        'c' => [0x00, 0x00, 0x0E, 0x10, 0x10, 0x10, 0x0E],
+        'd' => [0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F],
+        'e' => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        'f' => [0x06, 0x08, 0x1E, 0x08, 0x08, 0x08, 0x08],
+        'g' => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x0E],
+        'h' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        'i' => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E],
+        'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C],
+        'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+        'l' => [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'm' => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11],
+        'n' => [0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        'o' => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        'p' => [0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10],
+        'q' => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x01],
+        'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+        's' => [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E],
+        't' => [0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06],
+        'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0F],
+        'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A],
+        'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
+        'y' => [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+        'z' => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F],
+        // Digits 0-9
         '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
         '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
         '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
@@ -3218,14 +3792,60 @@ fn glyph_mask_5x7(ch: char) -> [u8; 7] {
         '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
         '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
         '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        '-' | '−' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        // Punctuation & printable ASCII symbols
+        ' ' => [0x00; 7],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        '$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
+        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
         '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
         ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '*' => [0x00, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        '-' | '−' | '–' | '—' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '/' => [0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x00],
+        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        ';' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x08],
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        '@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        '\\' => [0x00, 0x10, 0x08, 0x04, 0x02, 0x01, 0x00],
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        '^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        '`' => [0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '{' => [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02],
+        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        '}' => [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08],
+        '~' => [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00],
+        // NMR Greek & scientific symbols
+        'δ' => [0x0E, 0x10, 0x0C, 0x12, 0x11, 0x11, 0x0E],
+        'α' => [0x00, 0x00, 0x0D, 0x12, 0x12, 0x12, 0x0D],
+        'β' => [0x06, 0x09, 0x09, 0x0E, 0x09, 0x09, 0x1E],
+        'γ' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x04, 0x04],
+        'Δ' => [0x04, 0x04, 0x0A, 0x0A, 0x11, 0x11, 0x1F],
+        '°' => [0x06, 0x09, 0x06, 0x00, 0x00, 0x00, 0x00],
+        'Å' => [0x04, 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11],
+        'µ' | 'μ' => [0x00, 0x00, 0x12, 0x12, 0x12, 0x1E, 0x10],
+        '±' => [0x04, 0x04, 0x1F, 0x04, 0x04, 0x00, 0x1F],
+        '→' => [0x00, 0x04, 0x02, 0x1F, 0x02, 0x04, 0x00],
+        '←' => [0x00, 0x04, 0x08, 0x1F, 0x08, 0x04, 0x00],
+        '↔' => [0x00, 0x04, 0x0A, 0x1F, 0x0A, 0x04, 0x00],
         '•' | '·' => [0x00, 0x00, 0x0C, 0x0C, 0x00, 0x00, 0x00],
-        ' ' => [0x00; 7],
-        _ => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'é' | 'è' | 'ê' => [0x02, 0x04, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        'á' | 'à' | 'ä' => [0x0A, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        'ö' => [0x0A, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        'ü' => [0x0A, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0F],
+        'ß' => [0x0E, 0x11, 0x1E, 0x11, 0x1E, 0x10, 0x10],
+        _ => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F],
     }
 }
 
@@ -3238,23 +3858,26 @@ fn rasterize_text(
     size_px: f64,
     color: RgbaColor,
 ) {
+    if !pt_finite(pos_px) || !size_px.is_finite() || size_px <= 0.0 || w == 0 || h == 0 {
+        return;
+    }
     let cell = (size_px * 0.72 / 7.0).max(0.5);
     let top_y = pos_px[1] - size_px * 0.72;
     let mut cx = pos_px[0];
     for ch in text.chars() {
-        let mask = glyph_mask_5x7(ch.to_ascii_uppercase());
+        let mask = glyph_mask_5x7(ch);
         for (row, bits) in mask.iter().enumerate() {
             for col in 0..5 {
                 if (bits & (1 << (4 - col))) != 0 {
                     let gx0 = cx + col as f64 * cell;
                     let gy0 = top_y + row as f64 * cell;
-                    let px0 = gx0.floor() as isize;
-                    let py0 = gy0.floor() as isize;
-                    let px1 = (gx0 + cell).ceil() as isize;
-                    let py1 = (gy0 + cell).ceil() as isize;
+                    let px0 = clamp_coord_to_idx(gx0.floor(), w - 1);
+                    let py0 = clamp_coord_to_idx(gy0.floor(), h - 1);
+                    let px1 = clamp_coord_to_idx((gx0 + cell).ceil(), w);
+                    let py1 = clamp_coord_to_idx((gy0 + cell).ceil(), h);
                     for py in py0..py1 {
                         for px in px0..px1 {
-                            blend_pixel(rgba, w, h, px, py, color, 0.9);
+                            blend_pixel(rgba, w, h, px, py, color, 0.92);
                         }
                     }
                 }
@@ -3270,7 +3893,20 @@ fn rasterize_scene_rgba(
     dpi: f64,
 ) -> (usize, usize, Vec<u8>) {
     let compiled = compile_scene_primitives(scene, style);
-    let px_per_pt = (dpi.max(18.0) / 72.0).min(12.0);
+    let max_dim = 4096.0;
+    let safe_dpi = if dpi.is_finite() {
+        dpi.max(18.0)
+    } else {
+        150.0
+    };
+    let mut px_per_pt = (safe_dpi / 72.0).min(12.0);
+    // Uniformly downscale oversized scenes to fit within 4096x4096 without cropping.
+    if compiled.width_pt * px_per_pt > max_dim {
+        px_per_pt = max_dim / compiled.width_pt;
+    }
+    if compiled.height_pt * px_per_pt > max_dim {
+        px_per_pt = px_per_pt.min(max_dim / compiled.height_pt);
+    }
     let width = ((compiled.width_pt * px_per_pt).ceil() as usize).clamp(1, 4096);
     let height = ((compiled.height_pt * px_per_pt).ceil() as usize).clamp(1, 4096);
     let mut rgba = vec![0u8; width * height * 4];
@@ -3284,22 +3920,25 @@ fn rasterize_scene_rgba(
     }
 
     for prim in &compiled.primitives {
+        if !is_primitive_finite(prim) {
+            continue;
+        }
         match prim {
             VectorPrimitive::Line {
                 p1,
                 p2,
                 width_pt,
                 color,
-                ..
+                dash_pt,
             } => {
-                rasterize_line_aa(
+                let dash_px = dash_pt.map(|d| [d[0] * px_per_pt, d[1] * px_per_pt]);
+                rasterize_line_dashed_aa(
                     &mut rgba,
                     width,
                     height,
                     [p1[0] * px_per_pt, p1[1] * px_per_pt],
                     [p2[0] * px_per_pt, p2[1] * px_per_pt],
-                    width_pt * px_per_pt,
-                    *color,
+                    (width_pt * px_per_pt, *color, dash_px),
                 );
             }
             VectorPrimitive::Polygon {
@@ -3329,8 +3968,12 @@ fn rasterize_scene_rgba(
                 }
             }
             VectorPrimitive::Path {
-                cmds, fill, stroke, ..
+                cmds,
+                fill,
+                stroke,
+                dash_pt,
             } => {
+                let dash_px = dash_pt.map(|d| [d[0] * px_per_pt, d[1] * px_per_pt]);
                 let polys = flatten_path_commands(cmds, 12);
                 for (pts, closed) in polys {
                     let scaled: Vec<[f64; 2]> = pts
@@ -3349,14 +3992,13 @@ fn rasterize_scene_rgba(
                             scaled.len().saturating_sub(1)
                         };
                         for i in 0..count {
-                            rasterize_line_aa(
+                            rasterize_line_dashed_aa(
                                 &mut rgba,
                                 width,
                                 height,
                                 scaled[i],
                                 scaled[(i + 1) % scaled.len()],
-                                sw * px_per_pt,
-                                *sc,
+                                (sw * px_per_pt, *sc, dash_px),
                             );
                         }
                     }
@@ -3367,8 +4009,9 @@ fn rasterize_scene_rgba(
                 radius_pt,
                 fill,
                 stroke,
-                ..
+                dash_pt,
             } => {
+                let dash_px = dash_pt.map(|d| [d[0] * px_per_pt, d[1] * px_per_pt]);
                 rasterize_circle_aa(
                     &mut rgba,
                     width,
@@ -3376,7 +4019,7 @@ fn rasterize_scene_rgba(
                     [center[0] * px_per_pt, center[1] * px_per_pt],
                     radius_pt * px_per_pt,
                     *fill,
-                    stroke.map(|(sw, sc)| (sw * px_per_pt, sc)),
+                    stroke.map(|(sw, sc)| (sw * px_per_pt, sc, dash_px)),
                 );
             }
             VectorPrimitive::Text {
