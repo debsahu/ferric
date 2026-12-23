@@ -9,7 +9,7 @@
 
 use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -286,7 +286,7 @@ pub fn write_atomic_bytes(path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), St
         })?;
         // Best-effort directory sync so rename durability is flushed on POSIX filesystems.
         #[cfg(unix)]
-        if let Ok(dir) = File::open(parent) {
+        if let Ok(dir) = std::fs::File::open(parent) {
             let _ = dir.sync_all();
         }
         Ok(())
