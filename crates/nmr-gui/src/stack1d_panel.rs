@@ -3998,6 +3998,8 @@ pub struct Stack1dState {
     pub fitted_signals: Vec<FittedSignalRecord>,
     /// Trace `id` that currently owns `fitted_signals` (`None` if unowned or empty).
     pub fitted_signals_trace_id: Option<String>,
+    /// Monotonic counter for allocating collision-free `user_1d_<n>` trace IDs.
+    pub next_user_trace_id: u64,
     /// Active signal selected across Zone 1, Zone 2, and Zone 3.
     pub selected_signal_idx: Option<usize>,
     /// Per-window residual diagnostic rows for the Zone 3 Residuals tab.
@@ -4240,6 +4242,7 @@ impl Default for Stack1dState {
             show_right_small_mol_inspector: true,
             fitted_signals: Vec::new(),
             fitted_signals_trace_id: None,
+            next_user_trace_id: 0,
             selected_signal_idx: None,
             residual_windows: Vec::new(),
             last_residual_audit: None,
@@ -4311,6 +4314,52 @@ impl Stack1dState {
     /// Return the `id` of the currently active reference 1D trace, if any.
     pub fn active_trace_id(&self) -> Option<&str> {
         self.traces.get(self.ref_trace_idx).map(|t| t.id.as_str())
+    }
+
+    /// Allocate a collision-free `user_1d_<n>` trace ID not present in `traces`
+    /// or `fitted_signals_trace_id`.
+    pub fn allocate_unique_user_trace_id(&mut self) -> String {
+        loop {
+            let cand = format!("user_1d_{}", self.next_user_trace_id);
+            self.next_user_trace_id = self.next_user_trace_id.wrapping_add(1);
+            if !self.traces.iter().any(|t| t.id == cand)
+                && self.fitted_signals_trace_id.as_deref() != Some(cand.as_str())
+            {
+                return cand;
+            }
+        }
+    }
+
+    /// Return the preferred `1H` trace index: the `1H` trace owning `fitted_signals` if present,
+    /// otherwise the first `1H` trace.
+    pub fn preferred_1h_trace_idx(&self) -> Option<usize> {
+        if let Some(ref owner_id) = self.fitted_signals_trace_id {
+            if let Some(idx) = self
+                .traces
+                .iter()
+                .position(|t| t.id == *owner_id && crate::workbook::trace_1d_nucleus(t) == "1H")
+            {
+                return Some(idx);
+            }
+        }
+        self.traces
+            .iter()
+            .position(|t| crate::workbook::trace_1d_nucleus(t) == "1H")
+    }
+
+    /// True when the cached global fitted & residual curves correspond to the active trace.
+    pub fn fitted_curves_match_active_trace(&self) -> bool {
+        if self.fitted_trace_is_13c != self.active_trace_is_13c() {
+            return false;
+        }
+        match (
+            self.fitted_signals_trace_id.as_deref(),
+            self.active_trace_id(),
+        ) {
+            (Some(owner), Some(active)) => owner == active,
+            (None, _) => true,
+            (Some(_), None) => false,
+        }
     }
 
     /// Clear `fitted_signals`, trace ownership, and all derived fit/residual overlays.
@@ -5487,7 +5536,8 @@ impl Stack1dState {
                 }
             }
             let idx = base_idx + k;
-            let tr = Trace1d::from_spectrum1d(format!("user_1d_{idx}"), idx as f64, spec)
+            let trace_id = self.allocate_unique_user_trace_id();
+            let tr = Trace1d::from_spectrum1d(trace_id, idx as f64, spec)
                 .with_color(default_trace_color(idx));
             self.traces.push(tr);
         }
@@ -9338,9 +9388,7 @@ impl Stack1dState {
         };
         let active_is_non_1h = self.active_trace_is_non_1h();
         let h1_idx_opt = if active_is_non_1h {
-            self.traces
-                .iter()
-                .position(|t| crate::workbook::trace_1d_nucleus(t) == "1H")
+            self.preferred_1h_trace_idx()
         } else {
             None
         };
@@ -10777,7 +10825,7 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
                 };
                 ui.checkbox(&mut state.show_measured_trace, primary_lbl);
                 let fit_matches_active =
-                    !state.fitted_trace_ppm.is_empty() && state.fitted_trace_is_13c == is_13c;
+                    !state.fitted_trace_ppm.is_empty() && state.fitted_curves_match_active_trace();
                 if !is_13c || fit_matches_active {
                     ui.checkbox(&mut state.show_fitted_trace, "Fitted");
                     ui.checkbox(&mut state.show_residual_trace, "Residual");
@@ -14782,15 +14830,12 @@ pub fn render_small_molecule_3zone_workbench(
     ui.horizontal_wrapped(|ui| {
         ui.set_min_height(24.0);
         ui.spacing_mut().item_spacing.x = 6.0;
-        let first_1h = state
-            .traces
-            .iter()
-            .position(|t| crate::workbook::trace_1d_nucleus(t) == "1H");
+        let preferred_1h = state.preferred_1h_trace_idx();
         let first_13c = state
             .traces
             .iter()
             .position(|t| crate::workbook::trace_1d_nucleus(t) == "13C");
-        if let (Some(idx_1h), Some(idx_13c)) = (first_1h, first_13c) {
+        if let (Some(idx_1h), Some(idx_13c)) = (preferred_1h, first_13c) {
             let cur_is_13c = state.active_trace_is_13c();
             if ui
                 .selectable_label(!cur_is_13c, egui::RichText::new("1H").size(12.0).strong())
@@ -14833,7 +14878,7 @@ pub fn render_small_molecule_3zone_workbench(
             egui::RichText::new(primary_lbl).size(12.0),
         );
         let fit_matches_active =
-            !state.fitted_trace_ppm.is_empty() && state.fitted_trace_is_13c == active_is_13c;
+            !state.fitted_trace_ppm.is_empty() && state.fitted_curves_match_active_trace();
         let pred_matches_active = state.predicted_overlay_matches_active_nucleus();
         if !active_is_13c || fit_matches_active {
             ui.checkbox(
@@ -15980,7 +16025,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
     let active_is_pred = state.active_trace_is_predicted();
     let pred_matches_active = state.predicted_overlay_matches_active_nucleus();
     let fit_matches_active =
-        !state.fitted_trace_ppm.is_empty() && state.fitted_trace_is_13c == active_is_13c;
+        !state.fitted_trace_ppm.is_empty() && state.fitted_curves_match_active_trace();
     let pred_mirror_active = pred_matches_active
         && state.show_predicted_overlay
         && state.predicted_overlay_mirror
@@ -17876,11 +17921,17 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
             2.0_f32,
         )];
         if !active_is_13c || fit_matches_active {
-            entries.push(("Fitted", fit_col, state.show_fitted_trace, false, 1.3_f32));
+            entries.push((
+                "Fitted",
+                fit_col,
+                state.show_fitted_trace && fit_matches_active,
+                false,
+                1.3_f32,
+            ));
             entries.push((
                 "Residual",
                 res_col,
-                state.show_residual_trace,
+                state.show_residual_trace && fit_matches_active,
                 false,
                 1.6_f32,
             ));

@@ -1926,6 +1926,21 @@ pub fn apply_project_to_workbench(
             })
             .flatten()
     });
+    let mut next_user_id = 0_u64;
+    for id in next_stack
+        .traces
+        .iter()
+        .map(|t| t.id.as_str())
+        .chain(next_stack.fitted_signals_trace_id.as_deref())
+    {
+        if let Some(n) = id
+            .strip_prefix("user_1d_")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            next_user_id = next_user_id.max(n.saturating_add(1));
+        }
+    }
+    next_stack.next_user_trace_id = next_user_id;
     if !next_stack.traces.is_empty()
         && !next_stack.fitted_signals.is_empty()
         && !(snap.signals_sync_stale && !next_stack.active_trace_is_non_1h())

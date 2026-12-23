@@ -4686,3 +4686,354 @@ fn h2_r9_dossier_from_13c_after_structure_edit_rebuilds_against_edited_structure
     );
     assert!(octet.is_prediction_stale(), "export must not mutate octet");
 }
+
+fn synthetic_1h_with_peaks(name: &str, peaks: &[(f64, f64)]) -> Spectrum1D {
+    let n = 4096usize;
+    let first_ppm = 10.0_f64;
+    let step_ppm = -10.5 / (n as f64 - 1.0);
+    let gamma = 0.008_f64;
+    let real: Vec<f64> = (0..n)
+        .map(|i| {
+            let p = first_ppm + (i as f64) * step_ppm;
+            peaks
+                .iter()
+                .map(|&(center, amp)| {
+                    let dx = (p - center) / gamma;
+                    100.0 * amp / (1.0 + dx * dx)
+                })
+                .sum()
+        })
+        .collect();
+    Spectrum1D::new(
+        name,
+        Experiment1DKind::Proton1D,
+        AxisPpm {
+            label: "1H".to_string(),
+            size: n,
+            first_ppm,
+            step_ppm,
+            obs_mhz: 500.0,
+        },
+        real,
+        None,
+    )
+}
+
+fn synthetic_c13_simple(name: &str) -> Spectrum1D {
+    let n = 512usize;
+    let first_ppm = 220.0_f64;
+    let step_ppm = -220.0 / (n as f64 - 1.0);
+    let real: Vec<f64> = (0..n)
+        .map(|i| {
+            let p = first_ppm + (i as f64) * step_ppm;
+            100.0 * (-0.5 * ((p - 168.88) / 0.25).powi(2)).exp()
+                + 80.0 * (-0.5 * ((p - 129.50) / 0.25).powi(2)).exp()
+        })
+        .collect();
+    Spectrum1D::new(
+        name,
+        Experiment1DKind::Carbon13Decoupled,
+        AxisPpm {
+            label: "13C".to_string(),
+            size: n,
+            first_ppm,
+            step_ppm,
+            obs_mhz: 125.7,
+        },
+        real,
+        None,
+    )
+}
+
+#[test]
+fn i1_r10_monotonic_trace_ids_survive_remove_and_reopen() {
+    use nmr_core::project::{load_project_bytes, save_project_bytes};
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{
+        apply_project_to_workbench, capture_project_from_workbench, WorkbenchCaptureOptions,
+    };
+    use std::collections::BTreeSet;
+
+    let mut octet = OctetDrawPanel::new();
+    octet.recompute_live_analytics();
+    let mut stack = Stack1dState::default();
+
+    // Load A, load B, sync (owner = B).
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "spec_a",
+        &[(8.10, 1.0), (6.40, 0.8), (2.10, 1.2)],
+    )]);
+    let a_id = stack.active_trace_id().expect("A id").to_string();
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "spec_b",
+        &[(7.20, 1.0), (3.70, 0.9), (1.85, 0.7), (0.90, 1.3)],
+    )]);
+    let b_id = stack.active_trace_id().expect("B id").to_string();
+    assert_ne!(a_id, b_id);
+    stack.sync_from_octet_workbench(&octet, &[]);
+    assert_eq!(
+        stack.fitted_signals_trace_id.as_deref(),
+        Some(b_id.as_str())
+    );
+
+    // Close/remove A (index 0), mirroring Remove1dPage.
+    let removed = stack.traces.remove(0);
+    assert_eq!(removed.id, a_id);
+    let next_idx = stack.ref_trace_idx.min(stack.traces.len() - 1);
+    stack.restore_or_init_trace_page_without_saving(next_idx);
+    assert_eq!(stack.active_trace_id(), Some(b_id.as_str()));
+
+    // Load C and sync: ID must NOT collide with B, owner must become C, signals must match C.
+    let c_peaks = [9.30, 5.15, 2.80];
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "spec_c",
+        &[(9.30, 1.0), (5.15, 0.9), (2.80, 1.1)],
+    )]);
+    let c_id = stack.active_trace_id().expect("C id").to_string();
+    assert_ne!(c_id, b_id, "new trace C must not collide with surviving B");
+    assert_ne!(c_id, a_id, "monotonic ID must not reuse removed A id");
+    let unique_ids: BTreeSet<&str> = stack.traces.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(
+        unique_ids.len(),
+        stack.traces.len(),
+        "all trace IDs must be unique"
+    );
+
+    stack.sync_from_octet_workbench(&octet, &[]);
+    assert_eq!(
+        stack.fitted_signals_trace_id.as_deref(),
+        Some(c_id.as_str())
+    );
+    assert_eq!(
+        stack.fitted_signals.len(),
+        c_peaks.len(),
+        "expected C's 3 signals, got {:?}",
+        stack
+            .fitted_signals
+            .iter()
+            .map(|s| s.center_ppm)
+            .collect::<Vec<_>>()
+    );
+    for &p in &c_peaks {
+        assert!(
+            stack
+                .fitted_signals
+                .iter()
+                .any(|s| (s.center_ppm - p).abs() <= 0.04),
+            "missing C peak near {p:.2} ppm"
+        );
+    }
+    assert!(
+        stack
+            .fitted_signals
+            .iter()
+            .all(|s| (s.center_ppm - 7.20).abs() > 0.08 && (s.center_ppm - 3.70).abs() > 0.08),
+        "stale B peaks must not remain after loading C"
+    );
+
+    // Save + reopen + close page 0 + load D -> ID must still be unique and never collide with C.
+    let session = WorkbenchSessionState::default();
+    let captured = capture_project_from_workbench(
+        &session,
+        &stack,
+        &octet,
+        &WorkbenchCaptureOptions::default(),
+    )
+    .expect("capture project");
+    let bytes = save_project_bytes(&captured).expect("save bytes");
+    let reloaded = load_project_bytes(&bytes).expect("load bytes");
+
+    let mut session2 = WorkbenchSessionState::default();
+    let mut stack2 = Stack1dState::default();
+    let mut octet2 = OctetDrawPanel::new();
+    apply_project_to_workbench(&reloaded, &mut session2, &mut stack2, &mut octet2)
+        .expect("reapply project");
+    assert_eq!(
+        stack2.fitted_signals_trace_id.as_deref(),
+        Some(c_id.as_str())
+    );
+
+    let removed2 = stack2.traces.remove(0);
+    assert_eq!(removed2.id, b_id);
+    let next_idx2 = stack2.ref_trace_idx.min(stack2.traces.len() - 1);
+    stack2.restore_or_init_trace_page_without_saving(next_idx2);
+
+    stack2.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "spec_d",
+        &[(7.75, 1.0), (4.45, 0.8), (1.20, 1.1)],
+    )]);
+    let d_id = stack2.active_trace_id().expect("D id").to_string();
+    assert_ne!(d_id, c_id, "post-reopen trace D must not collide with C");
+    assert_ne!(
+        d_id, b_id,
+        "post-reopen trace D must not reuse removed B id"
+    );
+    assert_ne!(
+        d_id, a_id,
+        "post-reopen trace D must not reuse removed A id"
+    );
+    let unique_ids2: BTreeSet<&str> = stack2.traces.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(
+        unique_ids2.len(),
+        stack2.traces.len(),
+        "post-reopen trace IDs must all be unique"
+    );
+    stack2.sync_from_octet_workbench(&octet2, &[]);
+    assert_eq!(
+        stack2.fitted_signals_trace_id.as_deref(),
+        Some(d_id.as_str())
+    );
+    assert!(
+        stack2
+            .fitted_signals
+            .iter()
+            .any(|s| (s.center_ppm - 7.75).abs() <= 0.04),
+        "expected D peak near 7.75 ppm after post-reopen load"
+    );
+}
+
+#[test]
+fn i2_r10_preferred_1h_owner_used_for_dossier_and_workbench_switcher() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut octet = OctetDrawPanel::new();
+    octet.recompute_live_analytics();
+    let mut stack = Stack1dState::default();
+
+    let a_peaks = [(8.20, 1.0), (6.50, 0.8), (2.15, 1.2)];
+    let b_peaks = [(7.20, 1.0), (3.70, 0.9), (1.85, 0.7), (0.90, 1.3)];
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks("spec_a", &a_peaks)]);
+    let a_id = stack.active_trace_id().expect("A id").to_string();
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks("spec_b", &b_peaks)]);
+    let b_id = stack.active_trace_id().expect("B id").to_string();
+    let b_idx = stack.ref_trace_idx;
+    stack.load_user_spectra(vec![synthetic_c13_simple("spec_c13")]);
+    let idx_13c = stack.ref_trace_idx;
+
+    // Activate B, sync, Refine All on B.
+    stack.activate_trace_page(b_idx);
+    assert_eq!(stack.active_trace_id(), Some(b_id.as_str()));
+    stack.sync_from_octet_workbench(&octet, &[]);
+    let refined = stack.refine_all_signals_with_qm();
+    assert!(refined > 0, "expected B signals to QM-refine");
+    assert_eq!(
+        stack.fitted_signals_trace_id.as_deref(),
+        Some(b_id.as_str())
+    );
+    assert!(stack.fitted_signals.iter().any(|s| s.qm_refined));
+    assert_eq!(stack.preferred_1h_trace_idx(), Some(b_idx));
+
+    // Switch to 13C.
+    stack.activate_trace_page(idx_13c);
+    assert!(stack.active_trace_is_13c());
+    assert_ne!(a_id, b_id);
+
+    // Export dossier directly from 13C: must use B's refined signals (NOT A's unrefined signals).
+    let dossier = stack.build_assignment_dossier_input(&octet, Some("I2 R10 13C Dossier"));
+    assert!(
+        dossier
+            .multiplets
+            .iter()
+            .any(|m| m.notes.contains("QM lineshape refined")),
+        "dossier from 13C must preserve owner B's QM-refined signals"
+    );
+    for &(p, _) in &b_peaks {
+        assert!(
+            dossier
+                .multiplets
+                .iter()
+                .any(|m| (m.center_ppm() - p).abs() <= 0.05),
+            "dossier from 13C missing owner B peak near {p:.2} ppm: {:?}",
+            dossier
+                .multiplets
+                .iter()
+                .map(|m| m.center_ppm())
+                .collect::<Vec<_>>()
+        );
+    }
+    assert!(
+        dossier
+            .multiplets
+            .iter()
+            .all(|m| (m.center_ppm() - 8.20).abs() > 0.08 && (m.center_ppm() - 6.50).abs() > 0.08),
+        "dossier from 13C must not pull unrefined trace A's peaks"
+    );
+
+    // Click Workbench [1H] switcher from 13C: must return to B (NOT A) with QM fits intact.
+    struct WbState {
+        stack: Stack1dState,
+        octet: OctetDrawPanel,
+    }
+    stack.small_mol_3zone_mode = true;
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 760.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, st: &mut WbState| {
+                render_small_molecule_3zone_workbench(ui, &mut st.stack, &mut st.octet);
+            },
+            WbState { stack, octet },
+        );
+    harness.run();
+    harness.get_by_label("1H").click();
+    harness.run();
+
+    let st = harness.state();
+    assert_eq!(
+        st.stack.active_trace_id(),
+        Some(b_id.as_str()),
+        "Workbench [1H] button must return to owner trace B, not first 1H trace A"
+    );
+    assert_eq!(
+        st.stack.fitted_signals_trace_id.as_deref(),
+        Some(b_id.as_str())
+    );
+    assert!(
+        st.stack.fitted_signals.iter().any(|s| s.qm_refined),
+        "returning to B via Workbench [1H] button must preserve B's QM fits"
+    );
+}
+
+#[test]
+fn r10_fitted_curves_match_active_trace_gates_stale_overlay() {
+    let mut octet = OctetDrawPanel::new();
+    octet.recompute_live_analytics();
+    let mut stack = Stack1dState::default();
+
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "spec_a",
+        &[(7.20, 1.0), (3.70, 0.9), (1.85, 0.7), (0.90, 1.3)],
+    )]);
+    let a_id = stack.active_trace_id().expect("A id").to_string();
+    stack.sync_from_octet_workbench(&octet, &[]);
+    let refined = stack.refine_all_signals_with_qm();
+    assert!(refined > 0);
+    assert!(!stack.fitted_trace_ppm.is_empty());
+    assert!(stack.fitted_curves_match_active_trace());
+
+    // Load B without calling sync_from_octet_workbench (simulating Process view):
+    // A's cached fitted/residual curves must NOT match active trace B.
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "spec_b",
+        &[(9.30, 1.0), (5.15, 0.9), (2.80, 1.1)],
+    )]);
+    let b_id = stack.active_trace_id().expect("B id").to_string();
+    assert_ne!(a_id, b_id);
+    assert_eq!(
+        stack.fitted_signals_trace_id.as_deref(),
+        Some(a_id.as_str())
+    );
+    assert!(
+        !stack.fitted_curves_match_active_trace(),
+        "stale fit curve from A must not draw over newly loaded 1H trace B before sync"
+    );
+
+    // After sync, B owns fitted_signals and curves match active trace again.
+    stack.sync_from_octet_workbench(&octet, &[]);
+    assert_eq!(
+        stack.fitted_signals_trace_id.as_deref(),
+        Some(b_id.as_str())
+    );
+    assert!(stack.fitted_curves_match_active_trace());
+}
