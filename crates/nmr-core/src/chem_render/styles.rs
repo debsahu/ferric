@@ -923,17 +923,13 @@ fn pick_direction(element: &str, bond_dirs_mol: &[[f64; 2]]) -> LabelDirection {
     }
 
     if dirs.len() == 1 {
-        let [ux, uy] = dirs[0];
-        return if ux.abs() >= uy.abs() * 0.85 {
-            if ux > 0.0 {
-                LabelDirection::RightToLeft
-            } else {
-                LabelDirection::LeftToRight
-            }
-        } else if uy > 0.0 {
-            LabelDirection::StackedBelow
+        let [ux, _uy] = dirs[0];
+        // One neighbor: NEVER stack vertically!
+        // Put H on the left (HO, H2N, H3N, HS) ONLY when the bond comes from the right.
+        return if ux > 0.15 {
+            LabelDirection::RightToLeft
         } else {
-            LabelDirection::StackedAbove
+            LabelDirection::LeftToRight
         };
     }
 

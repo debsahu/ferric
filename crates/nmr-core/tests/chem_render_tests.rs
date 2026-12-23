@@ -588,23 +588,23 @@ fn direction_aware_labels_charges_and_stacked_above() {
         assert_eq!(lbl.anchor_token_index, lbl.tokens.len() - 1);
     }
 
-    // Spec 26 §3.1: StackedAbove places H token first, then element.
+    // Spec 26 §3.1: StackedAbove (2+ neighbors spanning left/right) places H token first, then element.
     let stacked = layout_atom_label(
-        "O",
+        "N",
         None,
         0,
         0,
         None,
         None,
         false,
-        1.0,
-        &[[0.0, -1.0]],
+        2.0,
+        &[[-0.866, -0.5], [0.866, -0.5]],
         &style,
     )
     .unwrap();
     assert_eq!(stacked.direction, LabelDirection::StackedAbove);
     assert_eq!(stacked.tokens[0].text, "H");
-    assert_eq!(stacked.tokens[1].text, "O");
+    assert_eq!(stacked.tokens[1].text, "N");
     assert!(text_advance_pt("COOH", 10.0) > 0.0);
 }
 
@@ -1589,4 +1589,130 @@ fn r4_glucose_ho_separation_and_png_tbu_clipping() {
     let has_gap = (bond_left_px.saturating_sub(4)..bond_left_px)
         .any(|x| raw[mid_y * stride + 1 + x * 4] > 240);
     assert!(has_gap, "PNG bond touches `u` of right-hand tBu");
+}
+
+fn seg_intersects_rect(p1: [f64; 2], p2: [f64; 2], r: [f64; 4]) -> bool {
+    let [min_x, min_y, max_x, max_y] = r;
+    // Liang-Barsky slab intersection test.
+    let dx = p2[0] - p1[0];
+    let dy = p2[1] - p1[1];
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    for (p, q) in [
+        (-dx, p1[0] - min_x),
+        (dx, max_x - p1[0]),
+        (-dy, p1[1] - min_y),
+        (dy, max_y - p1[1]),
+    ] {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+            if t0 > t1 {
+                return false;
+            }
+        }
+    }
+    t0 <= t1
+}
+
+#[test]
+fn r5_one_neighbor_never_stacks_across_all_angles() {
+    let style = JournalStyle::Acs1996.to_style();
+    for (el, exp_h, ltr_plain, rtl_plain) in [
+        ("O", None, "OH", "HO"),
+        ("N", None, "NH2", "H2N"),
+        ("N", Some(3), "NH3", "H3N"),
+        ("S", None, "SH", "HS"),
+    ] {
+        for step in 0..12 {
+            let deg = step as f64 * 30.0;
+            let rad = deg.to_radians();
+            let dir = [rad.cos(), rad.sin()];
+            let lbl = layout_atom_label(el, None, 0, 0, None, exp_h, false, 1.0, &[dir], &style)
+                .expect("label");
+            assert!(
+                !matches!(
+                    lbl.direction,
+                    LabelDirection::StackedAbove | LabelDirection::StackedBelow
+                ),
+                "{el} ({deg} deg): 1-neighbor atom must never stack vertically ({:?})",
+                lbl.direction
+            );
+            if dir[0] > 0.15 {
+                assert_eq!(
+                    lbl.direction,
+                    LabelDirection::RightToLeft,
+                    "{el} ({deg} deg)"
+                );
+                assert_eq!(lbl.plain, rtl_plain, "{el} ({deg} deg)");
+            } else {
+                assert_eq!(
+                    lbl.direction,
+                    LabelDirection::LeftToRight,
+                    "{el} ({deg} deg)"
+                );
+                assert_eq!(lbl.plain, ltr_plain, "{el} ({deg} deg)");
+            }
+        }
+    }
+}
+
+#[test]
+fn r5_no_template_label_box_intersects_non_incident_bond() {
+    let style = JournalStyle::Acs1996.to_style();
+    let lib = TemplateLibrary::builtin();
+    let mut hits = Vec::new();
+    for tpl in &lib.templates {
+        let sc = &tpl.scene;
+        let cc = compile_scene_primitives(sc, &style);
+        for (idx, lbl_opt) in cc.atom_labels.iter().enumerate() {
+            let Some(lbl) = lbl_opt else {
+                continue;
+            };
+            let ax = sc.atoms[idx].x * style.bond_length_pt + cc.shift_x_pt;
+            let ay = -sc.atoms[idx].y * style.bond_length_pt + cc.shift_y_pt;
+            let rect = [
+                ax + lbl.min_x_pt,
+                ay + lbl.min_y_pt,
+                ax + lbl.max_x_pt,
+                ay + lbl.max_y_pt,
+            ];
+            for b in &sc.bonds {
+                if b.a == idx
+                    || b.b == idx
+                    || sc.atoms[b.a].is_multi_center()
+                    || sc.atoms[b.b].is_multi_center()
+                {
+                    continue;
+                }
+                let p1 = [
+                    sc.atoms[b.a].x * style.bond_length_pt + cc.shift_x_pt,
+                    -sc.atoms[b.a].y * style.bond_length_pt + cc.shift_y_pt,
+                ];
+                let p2 = [
+                    sc.atoms[b.b].x * style.bond_length_pt + cc.shift_x_pt,
+                    -sc.atoms[b.b].y * style.bond_length_pt + cc.shift_y_pt,
+                ];
+                if seg_intersects_rect(p1, p2, rect) {
+                    hits.push(format!(
+                        "{}: atom {} ({}) hits bond ({},{})",
+                        tpl.id, idx, lbl.plain, b.a, b.b
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "label boxes intersect non-incident bonds:\n{}",
+        hits.join("\n")
+    );
 }
