@@ -217,6 +217,61 @@ fn cache_dir_enforces_missing_oversize_path_leak_and_symlink_guards() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(target_os = "macos", target_os = "linux")
+))]
+#[test]
+fn cache_dir_never_blocks_on_fifo_and_handles_regular_and_symlink() {
+    use std::os::unix::fs::symlink;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = make_temp_dir("fifo_nonblock_regression");
+    let payload = b"regular-file-verified-payload".to_vec();
+    let digest = sha256_hex(&payload);
+    let regular_path = dir.join("regular.bin");
+    std::fs::write(&regular_path, &payload).expect("write regular file");
+
+    let link_path = dir.join("link.bin");
+    symlink(&regular_path, &link_path).expect("create symlink");
+
+    let fifo_path = dir.join("pipe.bin");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("invoke mkfifo");
+    assert!(status.success());
+
+    let dir_for_thread = dir.clone();
+    let digest_for_thread = digest.clone();
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let mut reg = LazyModelRegistry::new();
+        reg.register(make_spec("fifo", "pipe.bin", &digest_for_thread, 1024));
+        reg.register(make_spec("sym", "link.bin", &digest_for_thread, 1024));
+        reg.register(make_spec("reg", "regular.bin", &digest_for_thread, 1024));
+
+        let fifo_res = reg.load_from_cache_dir("fifo", &dir_for_thread).cloned();
+        let sym_res = reg.load_from_cache_dir("sym", &dir_for_thread).cloned();
+        let reg_res = reg.load_from_cache_dir("reg", &dir_for_thread).cloned();
+        let _ = tx.send((fifo_res, sym_res, reg_res));
+    });
+
+    let (fifo_res, sym_res, reg_res) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("load_from_cache_dir must not block on FIFO");
+    handle.join().expect("join nonblock regression thread");
+
+    assert!(matches!(fifo_res, Err(LazyModelError::SymlinkRejected(_))));
+    assert!(matches!(sym_res, Err(LazyModelError::SymlinkRejected(_))));
+    let loaded = reg_res.expect("regular file must load cleanly");
+    assert_eq!(loaded.sha256_hex, digest);
+    assert_eq!(loaded.bytes, payload);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn legolas_lazy_loader_and_trained_gate() {
     let aev = AevConfig::compact();
