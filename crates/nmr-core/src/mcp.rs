@@ -7614,10 +7614,11 @@ impl McpServer {
             "second-homo" => Some(KineticModelKind::SecondOrderHomodimer),
             "second-hetero" => Some(KineticModelKind::SecondOrderHetero),
             "abip" => Some(KineticModelKind::SecondOrderConsecutiveAbip),
+            "none" => Some(KineticModelKind::NoReaction),
             _ => {
                 return McpCallToolResult::domain_error(
                     "invalid_arguments",
-                    "unsupported 'model' (expected auto|zero|first|reversible|consecutive|second-homo|second-hetero|abip)",
+                    "unsupported 'model' (expected auto|none|zero|first|reversible|consecutive|second-homo|second-hetero|abip)",
                 );
             }
         };
@@ -7758,6 +7759,7 @@ impl McpServer {
                 KineticModelKind::SecondOrderHomodimer,
                 KineticModelKind::SecondOrderHetero,
                 KineticModelKind::SecondOrderConsecutiveAbip,
+                KineticModelKind::NoReaction,
             ];
             match select_best_kinetic_model(&trajectories, &candidates, &fit_cfg) {
                 Ok(res) => res,
@@ -7770,10 +7772,16 @@ impl McpServer {
             }
         };
 
+        let stationary_verdict = if best_fit.model == KineticModelKind::NoReaction {
+            "no_reaction_stationary"
+        } else {
+            "reacting"
+        };
         McpCallToolResult::ok_json(&json!({
             "source": source,
             "series_label": series.label,
             "model_requested": model_raw,
+            "verdict": stationary_verdict,
             "trajectories": trajectories,
             "best_fit": best_fit,
             "model_comparison": model_comparison,
@@ -11171,7 +11179,7 @@ fn builtin_tool_descriptors() -> Vec<McpToolDescriptor> {
                     },
                     "model": {
                         "type": "string",
-                        "enum": ["auto", "zero", "first", "reversible", "consecutive", "second-homo", "second-hetero"],
+                        "enum": ["auto", "none", "zero", "first", "reversible", "consecutive", "second-homo", "second-hetero", "abip"],
                         "description": "Kinetic model to fit (default: 'auto' AICc selection)."
                     }
                 },
