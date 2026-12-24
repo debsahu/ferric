@@ -178,16 +178,25 @@ fn potenci_temperature_coefficients_and_special_residues() {
     assert_eq!(cold.len(), 20);
     for (c, w) in cold.iter().zip(warm.iter()) {
         assert_eq!(c.aa, w.aa);
-        if c.aa == 'P' {
+        if c.res_index == 0 {
+            // N-terminal free α-amine is unobservable in 15N-HSQC.
             assert_eq!(c.hn, None);
             assert_eq!(w.hn, None);
+            assert_eq!(c.n15, None);
+            assert_eq!(w.n15, None);
         } else {
-            let slope = (w.hn.unwrap() - c.hn.unwrap()) / 30.0;
-            assert!(
-                (-0.009..=-0.006).contains(&slope),
-                "unexpected dδ(H^N)/dT = {slope:.5} ppm/K for {}",
-                c.aa
-            );
+            if c.aa == 'P' {
+                assert_eq!(c.hn, None);
+                assert_eq!(w.hn, None);
+            } else {
+                let slope = (w.hn.unwrap() - c.hn.unwrap()) / 30.0;
+                assert!(
+                    (-0.009..=-0.006).contains(&slope),
+                    "unexpected dδ(H^N)/dT = {slope:.5} ppm/K for {}",
+                    c.aa
+                );
+            }
+            assert!(c.n15.unwrap().is_finite() && w.n15.unwrap().is_finite());
         }
         if c.aa == 'G' {
             assert_eq!(c.cb, None);
@@ -195,7 +204,6 @@ fn potenci_temperature_coefficients_and_special_residues() {
         } else {
             assert!(c.cb.unwrap().is_finite() && w.cb.unwrap().is_finite());
         }
-        assert!(c.n15.unwrap().is_finite() && w.n15.unwrap().is_finite());
         assert!(c.ca.unwrap().is_finite() && w.ca.unwrap().is_finite());
         assert!(c.c_prime.unwrap().is_finite() && w.c_prime.unwrap().is_finite());
         assert!(c.ha.unwrap().is_finite() && w.ha.unwrap().is_finite());
@@ -428,4 +436,141 @@ fn homology_transfer_is_strictly_opt_in_and_provenance_tagged() {
     let mut bad_donor = BTreeMap::new();
     bad_donor.insert((3, "CA".to_string()), f64::NAN);
     assert!(apply_opt_in_homology_transfer(&base, &bad_donor, &opt_in_cfg).is_err());
+}
+
+#[test]
+fn potenci_terminal_residues_and_cterm_titration() {
+    let neutral = PotenciConditions {
+        ph: 6.5,
+        temperature_k: 298.15,
+        ionic_strength_m: 0.15,
+    };
+    let acid = PotenciConditions {
+        ph: 2.0,
+        temperature_k: 298.15,
+        ionic_strength_m: 0.15,
+    };
+    let base_ph = PotenciConditions {
+        ph: 7.0,
+        temperature_k: 298.15,
+        ionic_strength_m: 0.15,
+    };
+
+    // N-terminus always returns hn = None and n15 = None, including single-residue sequences.
+    for seq in ["MGEK", "PAAA", "A"] {
+        let preds = predict_potenci_coil_shifts(seq, &neutral).expect("terminal prediction");
+        assert_eq!(preds[0].hn, None, "N-term hn must be None for {seq}");
+        assert_eq!(preds[0].n15, None, "N-term n15 must be None for {seq}");
+        assert!(preds[0].ca.unwrap().is_finite());
+        assert!(preds[0].c_prime.unwrap().is_finite());
+    }
+
+    // C-terminal carboxylate shifts at pH 6.5 land C' in [178.0, 182.0] and titrate cleanly
+    // across pH 2.0 -> 7.0 (pKa0 = 3.55).
+    for seq in ["AAAAA", "AAQAA", "AAKAA", "AAVAA"] {
+        let internal = predict_potenci_coil_shifts(seq, &neutral).unwrap();
+        let cterm_seq = &seq[..3]; // C-terminal residue matches index 2 of `seq`.
+        let c_neutral = predict_potenci_coil_shifts(cterm_seq, &neutral).unwrap();
+        let c_acid = predict_potenci_coil_shifts(cterm_seq, &acid).unwrap();
+        let c_base = predict_potenci_coil_shifts(cterm_seq, &base_ph).unwrap();
+
+        let last = cterm_seq.len() - 1;
+        let cp = c_neutral[last].c_prime.unwrap();
+        assert!(
+            (178.0..=182.0).contains(&cp),
+            "C-term C' for {cterm_seq} at pH 6.5 = {cp:.3}, expected [178.0, 182.0]"
+        );
+
+        let d_c = c_base[last].c_prime.unwrap() - c_acid[last].c_prime.unwrap();
+        let d_n = c_base[last].n15.unwrap() - c_acid[last].n15.unwrap();
+        let d_ca = c_base[last].ca.unwrap() - c_acid[last].ca.unwrap();
+        let d_ha = c_base[last].ha.unwrap() - c_acid[last].ha.unwrap();
+        let d_h = c_base[last].hn.unwrap() - c_acid[last].hn.unwrap();
+        assert!(d_c > 3.5, "C-term dC' (pH 2->7) = {d_c:.3}");
+        assert!(d_n > 3.9, "C-term dN (pH 2->7) = {d_n:.3}");
+        assert!(d_ca > 1.0, "C-term dCA (pH 2->7) = {d_ca:.3}");
+        assert!(d_ha < -0.20, "C-term dHA (pH 2->7) = {d_ha:.3}");
+        assert!(d_h < -0.20, "C-term dHN (pH 2->7) = {d_h:.3}");
+
+        // Compare C-terminus against same residue placed internally (with same i-1/i-2 context).
+        assert!(c_neutral[last].n15.unwrap() > internal[last].n15.unwrap() + 4.0);
+        assert!(c_neutral[last].ca.unwrap() > internal[last].ca.unwrap() + 1.0);
+        assert!(c_neutral[last].ha.unwrap() < internal[last].ha.unwrap() - 0.15);
+    }
+
+    // Ionic strength lowers C-term pKa -> higher deprotonation and higher C' at pH 3.5.
+    let lo_i = predict_potenci_coil_shifts(
+        "AAA",
+        &PotenciConditions {
+            ph: 3.5,
+            temperature_k: 298.15,
+            ionic_strength_m: 0.01,
+        },
+    )
+    .unwrap();
+    let hi_i = predict_potenci_coil_shifts(
+        "AAA",
+        &PotenciConditions {
+            ph: 3.5,
+            temperature_k: 298.15,
+            ionic_strength_m: 1.00,
+        },
+    )
+    .unwrap();
+    assert!(hi_i[2].c_prime.unwrap() > lo_i[2].c_prime.unwrap() + 0.3);
+}
+
+#[test]
+fn potenci_ncidp_15n_reference_consistency() {
+    // Wishart et al. (1995) J. Biomol. NMR 5, 67-81 Table 1 GGXGG 15N values (ppm, liquid NH3).
+    // In ncIDP convention, GGXGG corresponds to residue X preceded by G (i - 1 = 'G') and followed by G.
+    let wishart95_ggxgg_n15: &[(char, f64)] = &[
+        ('A', 123.8),
+        ('R', 121.2),
+        ('N', 119.0),
+        ('D', 120.4),
+        ('C', 118.6),
+        ('Q', 119.8),
+        ('E', 120.2),
+        ('G', 108.8),
+        ('H', 118.2),
+        ('I', 119.9),
+        ('L', 121.8),
+        ('K', 120.9),
+        ('M', 119.6),
+        ('F', 120.3),
+        ('S', 115.7),
+        ('T', 113.6),
+        ('W', 121.3),
+        ('Y', 120.3),
+        ('V', 119.2),
+    ];
+    let cond = PotenciConditions::default();
+    let mut sum_err = 0.0_f64;
+    let mut sum_sq = 0.0_f64;
+    for &(aa, w95) in wishart95_ggxgg_n15 {
+        let seq = format!("GGG{aa}GGG");
+        let preds = predict_potenci_coil_shifts(&seq, &cond).unwrap();
+        let err = preds[3].n15.unwrap() - w95;
+        sum_err += err;
+        sum_sq += err * err;
+    }
+    let n = wishart95_ggxgg_n15.len() as f64;
+    let mean_err = sum_err / n;
+    let rmse = (sum_sq / n).sqrt();
+    assert!(
+        mean_err.abs() < 0.25,
+        "GGXGG 15N mean bias too large: {mean_err:+.3} ppm (expected < 0.25)"
+    );
+    assert!(
+        rmse < 0.55,
+        "GGXGG 15N RMSE too large: {rmse:.3} ppm (expected < 0.55)"
+    );
+
+    // Verify ncIDP i-1 beta-branched downfield shift (Val/Ile vs Gly) is preserved cleanly.
+    let after_g = predict_potenci_coil_shifts("AAGAA", &cond).unwrap();
+    let after_v = predict_potenci_coil_shifts("AAVAA", &cond).unwrap();
+    let after_i = predict_potenci_coil_shifts("AAIAA", &cond).unwrap();
+    assert!(after_v[3].n15.unwrap() - after_g[3].n15.unwrap() > 3.2);
+    assert!(after_i[3].n15.unwrap() - after_g[3].n15.unwrap() > 3.5);
 }
