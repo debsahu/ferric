@@ -226,7 +226,7 @@ python3 scripts/curate_nmrexp_corpus.py \
 
 In `ferric-gui` (**Small molecule → Sketcher**), `crates/nmr-gui/src/chem_canvas.rs` extends the 2D chemical structure studio for heteronuclear workflows:
 
-- **`"Nuc"` exotic-atom tool rail**: One-click placement tools for **`F`**, **`P`**, **`B`**, and **`Si`** directly alongside standard organic heteroatoms.
+- **`"More"` → `"Exotic Nuclei"` tool menu**: One-click placement tools for **`F`**, **`P`**, **`B`**, and **`Si`** (preserving the 2D Sketcher `<= 12` primary control budget).
 - **Functional-group expansions**: Pre-built single-click templates for **`-CF3`**, **`-B(OH)2`**, **`-SiMe3`**, and **`-PO(OEt)2`** groups with clean 2D layout geometry.
 - **Live heteronuclear readout strip**: Displays predicted `19F`, `31P`, `11B`, and `29Si` chemical shifts, uncalibrated `literature-estimate ±σ` uncertainties, and characteristic *J*-couplings interactively as the molecule is sketched or edited.
 

@@ -2881,6 +2881,7 @@ impl ChemDrawPanel {
         let rail_resp = ui.vertical(|ui| {
             ui.set_width(48.0);
             for (glabel, items) in groups {
+                let is_more = glabel == "More";
                 let default_tool = items.first().map(|(_, t)| t.clone());
                 let mresp = ui.menu_button(glabel, |ui| {
                     for (label, tool) in items {
@@ -2891,38 +2892,51 @@ impl ChemDrawPanel {
                             ui.close();
                         }
                     }
+                    if is_more {
+                        ui.separator();
+                        ui.label(egui::RichText::new("Exotic Nuclei").strong().size(11.0));
+                        for &sym in EXOTIC_NUCLEUS_STAMPS {
+                            let tool = DrawTool::AtomStamp {
+                                symbol: sym.to_string(),
+                            };
+                            let selected = self.active_tool == tool;
+                            let r =
+                                ui.selectable_label(selected, egui::RichText::new(sym).size(11.0));
+                            if r.clicked() {
+                                self.active_tool = tool.clone();
+                                self.status_msg = format!(
+                                    "Nucleus stamp: {sym} (click atom/canvas or drag to bond)."
+                                );
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new("NMR Groups").strong().size(11.0));
+                        for &fg in NMR_FUNCTIONAL_GROUPS {
+                            let btn_label = match fg {
+                                "PO(OEt)2" => "POEt2",
+                                other => other,
+                            };
+                            let r = ui.button(egui::RichText::new(btn_label).size(11.0));
+                            if r.on_hover_text(format!("Sprout -{fg}")).clicked() {
+                                self.sprout_functional_group(fg);
+                                ui.close();
+                            }
+                        }
+                    }
                 });
                 if let Some(dt) = default_tool {
                     self.last_tool_slot_rects.push((dt, mresp.response.rect));
                 }
-            }
-
-            ui.separator();
-            ui.label(egui::RichText::new("Nuc").strong().size(11.0));
-            for &sym in EXOTIC_NUCLEUS_STAMPS {
-                let tool = DrawTool::AtomStamp {
-                    symbol: sym.to_string(),
-                };
-                let selected = self.active_tool == tool;
-                let r = ui.selectable_label(selected, egui::RichText::new(sym).size(11.0));
-                if r.clicked() {
-                    self.active_tool = tool.clone();
-                    self.status_msg =
-                        format!("Nucleus stamp: {sym} (click atom/canvas or drag to bond).");
-                }
-                self.last_tool_slot_rects.push((tool, r.rect));
-            }
-
-            ui.separator();
-            ui.label(egui::RichText::new("Grp").strong().size(11.0));
-            for &fg in NMR_FUNCTIONAL_GROUPS {
-                let btn_label = match fg {
-                    "PO(OEt)2" => "POEt2",
-                    other => other,
-                };
-                let r = ui.small_button(egui::RichText::new(btn_label).size(11.0));
-                if r.on_hover_text(format!("Sprout -{fg}")).clicked() {
-                    self.sprout_functional_group(fg);
+                if is_more {
+                    for &sym in EXOTIC_NUCLEUS_STAMPS {
+                        self.last_tool_slot_rects.push((
+                            DrawTool::AtomStamp {
+                                symbol: sym.to_string(),
+                            },
+                            mresp.response.rect,
+                        ));
+                    }
                 }
             }
         });

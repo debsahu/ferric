@@ -88,7 +88,7 @@ Honest uncalibrated pre-training `literature-estimate ±σ` evaluation against e
    - `predict_heteronucleus_shifts`: `19F`/`31P`/`11B`/`29Si` shifts, uncalibrated `literature-estimate ±σ`, and *J*-couplings with optional fail-closed SHA-256-verified `NMREXP-V1` weights.
    - `conformer_dp4_score`: Boltzmann-averaged 3D conformer shifts and `DP4`/`DP4+` stereoisomer posterior probabilities.
 3. **2D Sketcher GUI (`crates/nmr-gui/src/chem_canvas.rs`):**
-   - Exotic-nucleus `"Nuc"` rail placing `F`, `P`, `B`, and `Si` atoms.
+   - Exotic-nucleus `"More"` → `"Exotic Nuclei"` rail drawer placing `F`, `P`, `B`, and `Si` atoms (preserving the `<= 12` primary control budget).
    - One-click functional-group expansions: `-CF3`, `-B(OH)2`, `-SiMe3`, and `-PO(OEt)2`.
    - Live heteronuclear readout strip showing predicted `19F`, `31P`, `11B`, and `29Si` shifts, uncalibrated `literature-estimate ±σ`, and *J*-couplings.
 4. **Documentation:** Manual Chapter 14 (`docs/manual/14-structure-elucidation-and-heteronuclei.md`), `docs/manual/index.md` chapter row (keeping pinned `v0.21.0` strings untouched), `docs/manual/06-mcp-and-cli-reference.md` Phase 35 section, and `scripts/build_docs_manual.py` chapter registration.
