@@ -609,3 +609,41 @@ Phase 34 adds **3 new read-only sandboxed tools** to `nmr-core::mcp`, bringing t
 | `protein_plan_starting_point` | `stdio` | `ReadOnly` | Run the Day-1 planner from sequence/FASTA (plus optional sandboxed `.cif`/`.pdb`) returning regime, Uversky charge–hydropathy note, virtual `15N-HSQC`/`13C-CON`/`13C-Methyl HMQC` ellipses, anchor seeds, and experiment suite |
 | `ensemble_bme_reweight` | `stdio` | `ReadOnly` | Execute `BME` / MaxEnt ensemble reweighting (`<CS>`, `<PRE>`, `<RDC>`, `<3J>`, `<Rh>`) with optional L-curve `theta` selection, Kish `phi_eff`, and K-fold held-out CV |
 | `predict_protein_coil_shifts` | `stdio` | `ReadOnly` | Predict `POTENCI` sequence-dependent random-coil chemical shifts (`HN`, `15N`, `CA`, `CB`, `C'`, `HA`) at requested `pH`, temperature (K), and ionic strength (M) |
+
+---
+
+## Phase 35 CLI & MCP Additions (Structure Elucidation, Conformer Shifts & Heteronuclei)
+
+See [Chapter 14: Structure Elucidation, Conformer Shifts & Heteronuclei](14-structure-elucidation-and-heteronuclei.md) for clean-room provenance, `ferric elucidate --input` JSON schema, verified R2 `NMRexp` `*_50_checked.csv` baseline tables (uncalibrated pre-training `literature-estimate ±σ`), exotic-nucleus 2D drawing tools, and `scripts/curate_nmrexp_corpus.py` requirements.
+
+### New CLI Subcommands
+
+```bash
+# Closed-loop CASE structure elucidation (synthetic --demo or experimental --input JSON)
+ferric elucidate --demo --json
+ferric elucidate \
+  --input ./data/elucidation_input.json \
+  [--formula C6H12O2] [--solvent CDCl3] [--mhz 600] \
+  [--json] [-o ./out/elucidation.json] [--out ./out/elucidation.json] [-h|--help]
+
+# Heteronucleus chemical-shift & J-coupling prediction (19F | 31P | 11B | 29Si | all)
+ferric heteronuclei \
+  --smiles "FC(F)(F)c1ccc(F)cc1" \
+  [--nucleus 19F|31P|11B|29Si|all] \
+  [--nmrexp-weights ./weights/nmrexp_f19_v1.json --nmrexp-sha256 <64-hex-sha256>] \
+  [--json] [-o ./out/hetero.json] [--out ./out/hetero.json] [-h|--help]
+```
+
+- **`ferric elucidate --demo` is synthetic**: Uses a built-in illustrative candidate set; pass `--input` with experimental 1D/2D peaks (`ObservedSpectra` schema in Chapter 14) for real elucidation. Standard pentavalent nitro groups (`CN(=O)=O`, `TNT`) are normalized internally to `R-[N+](=O)[O-]`; other invalid candidates are surfaced in `rejected_candidates` and `summary_note`.
+- **`ferric heteronuclei` fail-closed neural heads**: Ships zero embedded weights and reports honest uncalibrated pre-training `literature-estimate ±σ` uncertainties. Optional `NMREXP-V1` bundles (`--nmrexp-weights` / `--nmrexp-sha256`) load strictly on demand via `nmr-core::lazy_model_loader` and fail closed on untrained or tampered files.
+- **`NMRexp` corpus curator**: Use `python3 scripts/curate_nmrexp_corpus.py --holdout-inchikeys <path>`, `python3 scripts/curate_nmrexp_corpus.py --no-holdout`, or `python3 scripts/curate_nmrexp_corpus.py --source-license CC-BY-4.0`. Input CSVs require an `inchikey14` or `inchikey` column (raw Zenodo `NMRexp` CSVs provide `SMILES` / `smiles_actual` only) and decode as `UTF-8` or `GB18030` with `\xa8C` en-dash normalization.
+
+### New Read-Only Sandboxed MCP Tools
+
+Phase 35 adds **3 new read-only sandboxed tools** to `nmr-core::mcp`, bringing the total to **34 tools (28 read-only)**:
+
+| Tool Name | Surface | Mode | Description |
+| :--- | :---: | :---: | :--- |
+| `elucidate_structure_loop` | `stdio` | `ReadOnly` | Run closed-loop `validate -> simulate -> score -> suggest-2D-experiment` CASE elucidation with pentavalent nitro normalization, rejected-candidate reporting, and Shannon mutual-information 2D recommendations |
+| `predict_heteronucleus_shifts` | `stdio` | `ReadOnly` | Predict `19F`, `31P`, `11B`, or `29Si` chemical shifts, uncalibrated `literature-estimate ±σ`, and *J*-couplings (with optional fail-closed SHA-256-verified `NMREXP-V1` bundle verification) |
+| `conformer_dp4_score` | `stdio` | `ReadOnly` | Compute Boltzmann-averaged 3D conformer shifts (Haigh–Mallion with self-bonded aromatic H exclusion, McConnell anisotropy, smooth $C^1$ Grant–Cheney taper) and `DP4` / `DP4+` stereoisomer posteriors |
