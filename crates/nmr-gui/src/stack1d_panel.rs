@@ -10566,45 +10566,36 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
                 crate::reaction_panel::quick_detect_stack1d_drift(&state.traces);
         }
 
-        let alert_opt = state.cached_reaction_drift_alert.as_ref();
-        let is_reacting = alert_opt.is_some_and(|a| a.is_reacting);
-        let fill = if is_reacting {
-            egui::Color32::from_rgb(76, 40, 14)
-        } else {
-            egui::Color32::from_rgb(20, 28, 40)
-        };
-        let fg = if is_reacting {
-            egui::Color32::from_rgb(253, 224, 71)
-        } else {
-            egui::Color32::from_rgb(148, 163, 184)
-        };
-        let msg = if let Some(alert) = alert_opt {
-            if alert.is_reacting {
-                alert.summary.as_str()
-            } else {
-                "2+ 1D spectra loaded"
-            }
-        } else {
-            "2+ 1D spectra loaded"
-        };
-        egui::Frame::NONE
-            .fill(fill)
-            .corner_radius(3.0)
-            .inner_margin(egui::Margin::symmetric(8, 3))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(msg).size(TYPE_CAPTION_PX).color(fg));
-                    if ui
-                        .small_button("Open Reaction Studio")
-                        .on_hover_text(
-                            "Open Reaction Monitoring Studio with the currently loaded 1D spectra",
-                        )
-                        .clicked()
-                    {
-                        state.pending_open_reaction_studio = true;
-                    }
+        if let Some(alert) = state
+            .cached_reaction_drift_alert
+            .as_ref()
+            .filter(|a| a.is_reacting)
+        {
+            let fill = egui::Color32::from_rgb(76, 40, 14);
+            let fg = egui::Color32::from_rgb(253, 224, 71);
+            egui::Frame::NONE
+                .fill(fill)
+                .corner_radius(3.0)
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(alert.summary.as_str())
+                                .size(TYPE_CAPTION_PX)
+                                .color(fg),
+                        );
+                        if ui
+                            .small_button("Open Reaction Studio")
+                            .on_hover_text(
+                                "Open Reaction Monitoring Studio with the currently loaded 1D spectra",
+                            )
+                            .clicked()
+                        {
+                            state.pending_open_reaction_studio = true;
+                        }
+                    });
                 });
-            });
+        }
     }
 
     ui.horizontal_wrapped(|ui| {
