@@ -2414,7 +2414,7 @@ mod tests {
         static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
         let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
         let mut cx = Context::from_waker(&waker);
-        let mut pinned = Box::pin(fut);
+        let mut pinned = std::pin::pin!(fut);
         match pinned.as_mut().poll(&mut cx) {
             Poll::Ready(v) => v,
             Poll::Pending => panic!("expected immediate future completion in unit test"),
