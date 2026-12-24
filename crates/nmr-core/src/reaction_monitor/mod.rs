@@ -123,6 +123,12 @@ pub struct BrukerAcqusMeta {
     pub temperature_k: Option<f64>,
     /// Number of scans `NS`.
     pub num_scans: Option<u32>,
+    /// Whether `epoch_s` came from `DATE_START` (`Some(true)`) or `DATE` (`Some(false)`).
+    #[serde(default)]
+    pub used_date_start: Option<bool>,
+    /// Estimated total acquisition duration `NS * (AQ + D1)` (seconds), when available.
+    #[serde(default)]
+    pub acquisition_duration_s: Option<f64>,
 }
 
 /// One time-resolved 1D NMR acquisition within a [`ReactionSeries`].
@@ -417,6 +423,8 @@ pub enum KineticModelKind {
     SecondOrderHomodimer,
     /// `A + B -> P` second-order bimolecular reaction with `k`.
     SecondOrderHetero,
+    /// `A + B -> I -> P` second-order initiation followed by first-order intermediate decay (`k1`, `k2`).
+    SecondOrderConsecutiveAbip,
 }
 
 /// Configuration for kinetic model fitting.
@@ -450,6 +458,12 @@ pub struct KineticParameterEstimate {
     pub ci95_lo: f64,
     pub ci95_hi: f64,
     pub unit: String,
+    /// True if the parameter hit its optimization clamp bound.
+    #[serde(default)]
+    pub bound_hit: bool,
+    /// True if the parameter is statistically or resolution-unidentifiable from the data.
+    #[serde(default)]
+    pub unidentifiable: bool,
 }
 
 /// Compact summary row for `AICc` / `BIC` kinetic model selection.
@@ -515,6 +529,9 @@ pub struct VtnaResult {
     pub best_r2: f64,
     /// Normalized time axes `sum [cat]^best_order dt` for each input run.
     pub normalized_times: Vec<Vec<f64>>,
+    /// Half-width of the `sqrt(2.0) * best_rmse` uncertainty band around `best_order`, if well-defined.
+    #[serde(default)]
+    pub order_uncertainty: Option<f64>,
 }
 
 /// One `(T_K, k_s_inv)` measurement for Eyring / Arrhenius analysis.
