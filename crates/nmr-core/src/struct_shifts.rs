@@ -1803,7 +1803,7 @@ fn finalize_parsed_structure(
                 .iter()
                 .filter_map(|r| {
                     r.ca_bfactor.or_else(|| {
-                        (r.bfactor_count > 0).then(|| r.bfactor_sum / (r.bfactor_count as f64))
+                        (r.bfactor_count > 0).then_some(r.bfactor_sum / (r.bfactor_count as f64))
                     })
                 })
                 .collect();
@@ -2009,7 +2009,7 @@ fn finalize_parsed_structure(
             Some(p.clamp(0.0, 100.0))
         } else if use_bfactor_plddt {
             let b = rr.ca_bfactor.or_else(|| {
-                (rr.bfactor_count > 0).then(|| rr.bfactor_sum / (rr.bfactor_count as f64))
+                (rr.bfactor_count > 0).then_some(rr.bfactor_sum / (rr.bfactor_count as f64))
             });
             b.map(|v| {
                 let scaled = if rescale_01_to_100 { v * 100.0 } else { v };

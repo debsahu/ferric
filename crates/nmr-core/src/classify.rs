@@ -4214,7 +4214,7 @@ fn append_bruker_processed_axis_warnings(
                 let acqu_sw = amap_opt
                     .and_then(|m| jcamp_f64(m, "SW"))
                     .filter(|&w| w.is_finite() && w > 0.0)
-                    .unwrap_or_else(|| sw_p / bf1);
+                    .unwrap_or(sw_p / bf1);
                 let note = format!(
                     "Axis warning ({}): RD-12 proc SF/OFFSET ({sf:.6} MHz, OFFSET={offset:.3}) fails consistency vs acqu BF1 ({bf1:.6} MHz); fallback to acquNs (carrier={carrier:.2} ppm, SW={acqu_sw:.2} ppm)",
                     ax.label
