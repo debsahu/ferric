@@ -1571,3 +1571,39 @@ fn test_m4_chem_rejects_unsupported_structure_extensions() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_t32_5_chem_cli_inchi_import_and_honest_structure_id() {
+    let ok_out = Command::new(ferric_bin())
+        .args(["chem", "--inchi", "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3"])
+        .output()
+        .expect("run ferric chem --inchi ethanol");
+    assert!(
+        ok_out.status.success(),
+        "expected valid InChI to succeed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(stdout.contains("C2H6O"), "missing formula in:\n{stdout}");
+    assert!(
+        stdout.contains("CCO"),
+        "missing canonical SMILES in:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Structure ID:") && stdout.contains("FERRIC-STRUCT:"),
+        "expected honest Structure ID label in:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Structure Hash:") && stdout.contains("FERRIC-HASH-"),
+        "expected honest Structure Hash label in:\n{stdout}"
+    );
+
+    let bad_out = Command::new(ferric_bin())
+        .args(["chem", "--inchi", "FERRIC-STRUCT:C2H6O:deadbeef"])
+        .output()
+        .expect("run ferric chem --inchi FERRIC-STRUCT");
+    assert!(
+        !bad_out.status.success(),
+        "expected one-way FERRIC-STRUCT ID to fail closed on --inchi"
+    );
+}

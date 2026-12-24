@@ -473,10 +473,10 @@ fn io_formats_export_svg_pdf_png_and_adapter_delegation() {
     assert!(IoFormat::MolV2000.can_import());
     assert!(IoFormat::Sdf.can_import());
     assert!(IoFormat::Smiles.can_import());
-    assert!(!IoFormat::InChI.can_import());
+    assert!(IoFormat::InChI.can_import());
     assert_eq!(
         IoFormat::InChI.label(),
-        "Structure ID (FERRIC-STRUCT, not InChI)"
+        "InChI (import) / Structure ID (FERRIC-STRUCT export)"
     );
     assert!(IoFormat::JcampDx.can_import());
     assert!(!IoFormat::Svg.can_import());
@@ -883,31 +883,61 @@ fn headless_egui_hit_testing_shortcuts_pan_and_legend() {
 }
 
 #[test]
-fn inchi_honest_label_and_import_refusal() {
+fn inchi_honest_export_and_clean_room_import() {
     let mut panel = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
-    assert!(!IoFormat::InChI.can_import());
+    assert!(IoFormat::InChI.can_import());
     assert_eq!(
         IoFormat::InChI.label(),
-        "Structure ID (FERRIC-STRUCT, not InChI)"
+        "InChI (import) / Structure ID (FERRIC-STRUCT export)"
     );
 
-    // Export emits neutral FERRIC-STRUCT ID with honest status message.
+    // Export still emits neutral FERRIC-STRUCT ID with honest status message.
     panel.selected_io_format = IoFormat::InChI;
     panel.refresh_export_buffer();
     assert!(panel.status_msg.contains("FERRIC-STRUCT"));
     assert!(panel.status_msg.contains("not InChI"));
     assert!(!panel.io_text_buffer.starts_with("InChI=1S/"));
 
-    // Import and paste refuse InChI and FERRIC-STRUCT cleanly.
+    // Import via buffer parses standard IUPAC InChI into scene.
+    panel.io_text_buffer = "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3".to_string();
+    panel.import_from_buffer();
+    assert_eq!(
+        panel.scene.atoms.len(),
+        3,
+        "ethanol should import 3 heavy atoms"
+    );
+
+    // Paste auto accepts InChI=1S/... cleanly.
+    let paste_msg = panel
+        .paste_structure_auto("InChI=1S/CH4/h1H4")
+        .expect("methane InChI should paste");
+    assert!(paste_msg.contains("InChI"));
+    assert_eq!(
+        panel.scene.atoms.len(),
+        1,
+        "methane should import 1 heavy atom"
+    );
+
+    // Convert input accepts InChI=1S/... cleanly.
+    panel.name_or_smiles_input = "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3".to_string();
+    panel.convert_name_or_smiles_to_structure();
+    assert_eq!(panel.scene.atoms.len(), 3);
+
+    // Fail-closed refusal of one-way FERRIC-STRUCT / FERRIC-HASH IDs and unsupported InChI.
     let atoms_before = panel.scene.atoms.len();
-    panel.io_text_buffer = "InChI=1S/CH4/h1H4".to_string();
+    panel.io_text_buffer = "FERRIC-STRUCT:CH4:abcd".to_string();
     panel.import_from_buffer();
     assert_eq!(panel.scene.atoms.len(), atoms_before);
-    assert!(panel.status_msg.contains("export-only"));
+    assert!(panel.status_msg.contains("FERRIC-STRUCT"));
 
-    assert!(panel.paste_structure_auto("InChI=1S/CH4/h1H4").is_err());
     assert!(panel
         .paste_structure_auto("FERRIC-STRUCT:CH4:abcd")
+        .is_err());
+    assert!(panel
+        .paste_structure_auto("FERRIC-HASH-0123456789ABCDEF")
+        .is_err());
+    assert!(panel
+        .paste_structure_auto("InChI=1S/CH4/h1H4/i1+1")
         .is_err());
     assert_eq!(panel.scene.atoms.len(), atoms_before);
 }

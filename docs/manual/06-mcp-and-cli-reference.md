@@ -238,7 +238,7 @@ ferric chem --eval --in ./heldout_exp.sd --predictor ensemble --per-atom-out ./o
 # and --predictor hose --details reports exact covered/total atoms without silently masking fallback accuracy.
 
 # Deterministic publication-ready SVG figure showcase across all 8 workbench modalities
-ferric export-fig --out-dir docs/assets [--panel all|hsqc|strips|pdb-s2|nmr1d-stack|dosy|metabolomics|exchange|octet]
+ferric export-fig --out-dir docs/assets [--panel all|hsqc|strips|pdb-s2|nmr1d-stack|dosy|metabolomics|exchange|chem]
 
 # Self-hosted loopback HTTP REST job service & browser dashboard
 ferric serve --bind 127.0.0.1:8080 --storage ./jobs

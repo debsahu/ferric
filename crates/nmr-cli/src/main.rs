@@ -255,7 +255,7 @@ fn usage() -> String {
        ferric dosy            fit|ilt|mw [--in <decay.tsv|json> | --exp-dir <bruker_or_varian_dir> | --demo] [--engine cpu|gpu|auto] [--criterion bic|aic] [--max-components 3] [-o <out.tsv|json>]\n\
        ferric metabolomics    bin|pca|oplsda|stocsy [--in <study.json|buckets.csv> | --cohort <json> | --manifest <tsv> | --demo] [-o <out>]\n\
        ferric dag             preset|validate|compile|run [--in <dag_or_manifest.json>] [-o <out.json>] [--out-dir <dir>] [--star <ref.str>] [--peaks <peaks.tsv>] [--nef <proj.nef>] [--cache <cache.json>] [--dry-run] [--demo]\n\
-       ferric export-fig      --out-dir <dir> [--panel all|hsqc|strips|pdb-s2|nmr1d-stack|dosy|metabolomics|exchange|octet]\n\
+       ferric export-fig      --out-dir <dir> [--panel all|hsqc|strips|pdb-s2|nmr1d-stack|dosy|metabolomics|exchange|chem]\n\
        ferric export-tour     --out-dir <dir> [--module all|01..08|<slug>] [--render-videos] [--keyframes-only] [--width 1280] [--height 720] [--fps 30]\n\
        ferric chem [info]     (--smiles <smi> | --name <name> | --inchi <inchi> | --peptide <seq> | --input <file>) [--out <file.{{mol,sdf,smi,inchi,svg,pdf,png,jdx}}>] [--solvent CDCl3] [--mhz 400] [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--scaffolds-table <path.bin>] [--details]\n\
        ferric chem --build-hose|build-hose --in <nmrshiftdb2.sd> --out <table.onmr> [--min-sphere 0..6] [--min-count <u16>] [--limit <n>]\n\

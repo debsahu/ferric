@@ -120,7 +120,7 @@ impl ShowcasePanel {
             Self::Dosy => "dosy",
             Self::Metabolomics => "metabolomics",
             Self::Exchange => "exchange",
-            Self::Octet => "octet",
+            Self::Octet => "chem",
         }
     }
 
@@ -156,9 +156,9 @@ impl PanelSelection {
             "dosy" => Ok(Self::Single(ShowcasePanel::Dosy)),
             "metabolomics" => Ok(Self::Single(ShowcasePanel::Metabolomics)),
             "exchange" => Ok(Self::Single(ShowcasePanel::Exchange)),
-            "octet" => Ok(Self::Single(ShowcasePanel::Octet)),
+            "chem" | "octet" => Ok(Self::Single(ShowcasePanel::Octet)),
             other => Err(format!(
-                "unknown --panel {other:?}; expected all|hsqc|strips|pdb-s2|nmr1d-stack|dosy|metabolomics|exchange|octet"
+                "unknown --panel {other:?}; expected all|hsqc|strips|pdb-s2|nmr1d-stack|dosy|metabolomics|exchange|chem"
             )),
         }
     }
@@ -173,7 +173,7 @@ impl PanelSelection {
 
 pub fn export_fig_usage() -> &'static str {
     "Usage:\n\
-       ferric export-fig --out-dir <dir> [--panel all|hsqc|strips|pdb-s2|nmr1d-stack|dosy|metabolomics|exchange|octet]\n\
+       ferric export-fig --out-dir <dir> [--panel all|hsqc|strips|pdb-s2|nmr1d-stack|dosy|metabolomics|exchange|chem]\n\
      \n\
      Deterministic publication SVG showcase exporter (fixed seed 42, zero external image tools):\n\
        01_hsqc_contour_overlay.svg      2D 1H-15N HSQC positive/negative contours + assigned labels\n\

@@ -143,7 +143,7 @@ impl IoFormat {
             IoFormat::MolV2000 => "MDL Molfile V2000 (.mol)",
             IoFormat::Sdf => "Structure-Data File (.sdf)",
             IoFormat::Smiles => "SMILES (.smi)",
-            IoFormat::InChI => "Structure ID (FERRIC-STRUCT, not InChI)",
+            IoFormat::InChI => "InChI (import) / Structure ID (FERRIC-STRUCT export)",
             IoFormat::JcampDx => "JCAMP-DX 1D (.jdx)",
             IoFormat::Svg => "Vector SVG (.svg)",
             IoFormat::Pdf => "Vector PDF (.pdf)",
@@ -154,7 +154,11 @@ impl IoFormat {
     pub fn can_import(self) -> bool {
         matches!(
             self,
-            IoFormat::MolV2000 | IoFormat::Sdf | IoFormat::Smiles | IoFormat::JcampDx
+            IoFormat::MolV2000
+                | IoFormat::Sdf
+                | IoFormat::Smiles
+                | IoFormat::InChI
+                | IoFormat::JcampDx
         )
     }
 }
@@ -914,10 +918,12 @@ impl ChemDrawPanel {
             }
             return;
         }
-        let parsed = if query.starts_with("InChI=") || query.starts_with("FERRIC-STRUCT:") {
+        let parsed = if query.starts_with("FERRIC-STRUCT:") || query.starts_with("FERRIC-HASH-") {
             Err(chem_mol::graph::ChemError::new(
-                "Structure ID / InChI import is not supported; enter a SMILES or name".to_string(),
+                "FERRIC-STRUCT / FERRIC-HASH identifiers are one-way structural hashes and cannot be imported; enter InChI=1S/..., SMILES, or a name".to_string(),
             ))
+        } else if query.starts_with("InChI=") {
+            chem_mol::smiles_inchi::parse_inchi(&query)
         } else if let Ok(mol) = chem_mol::smiles_inchi::parse_smiles(&query) {
             Ok(mol)
         } else if let Ok(am) = chem_analyt::iupac_naming::iupac_name_to_mol(&query) {
@@ -1603,13 +1609,6 @@ impl ChemDrawPanel {
             return Ok(msg);
         }
 
-        if format == IoFormat::InChI {
-            return Err(
-                "Structure ID / InChI import is not supported; paste SMILES, MOL, or SDF."
-                    .to_string(),
-            );
-        }
-
         if format == IoFormat::JcampDx {
             let specs = chem_analyt::jcamp_spec1d::read_jcamp(trimmed)?;
             if specs.is_empty() {
@@ -2153,9 +2152,7 @@ impl ChemDrawPanel {
                             if !matches!(
                                 ch.to_ascii_lowercase(),
                                 'c' | 'n' | 'o' | 's' | 'p' | 'f' | 'l' | 'b' | 'i'
-                            ) || !keys
-                                .iter()
-                                .any(|&(k, _, _)| k.eq_ignore_ascii_case(&ch))
+                            ) || !keys.iter().any(|&(k, _, _)| k.eq_ignore_ascii_case(&ch))
                             {
                                 keys.push((ch, shift, cmd));
                             }
@@ -4631,9 +4628,17 @@ fn parse_mol_with_format(
                 .ok_or_else(|| "SDF contained no records.".to_string())
         }
         IoFormat::Smiles => chem_mol::smiles_inchi::parse_smiles(input).map_err(|e| e.message),
-        IoFormat::InChI => Err(
-            "Structure ID / InChI import is not supported; use SMILES, MOL, or SDF.".to_string(),
-        ),
+        IoFormat::InChI => {
+            let trimmed = input.trim();
+            if trimmed.starts_with("FERRIC-STRUCT:") || trimmed.starts_with("FERRIC-HASH-") {
+                Err(
+                    "FERRIC-STRUCT / FERRIC-HASH identifiers are one-way structural hashes and cannot be imported; paste InChI=1S/..., SMILES, MOL, or SDF."
+                        .to_string(),
+                )
+            } else {
+                chem_mol::smiles_inchi::parse_inchi(trimmed).map_err(|e| e.message)
+            }
+        }
         _ => Err(format!(
             "Unsupported molecular import format: {}",
             format.label()

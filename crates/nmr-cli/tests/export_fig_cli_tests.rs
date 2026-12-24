@@ -22,7 +22,7 @@ const EXPECTED_PANELS: &[(&str, &str)] = &[
     ("dosy", "05_dosy_2d_diffusion_map.svg"),
     ("metabolomics", "06_metabolomics_oplsda_stocsy.svg"),
     ("exchange", "07_cest_cpmg_csp_exchange.svg"),
-    ("octet", "08_chem_structure_link.svg"),
+    ("chem", "08_chem_structure_link.svg"),
 ];
 
 struct ScopedTempDir {
@@ -376,7 +376,7 @@ fn test_export_fig_adversarial_cli_errors_is_err() {
     let blocker_file: PathBuf = Path::new(&tmp.path).join("regular_file_not_a_dir.txt");
     fs::write(&blocker_file, b"not a directory").expect("write regular file");
     let blocker_str = blocker_file.to_str().expect("utf8 file path");
-    let err_file_out = run_nmrassign(&["export-fig", "--out-dir", blocker_str, "--panel", "octet"]);
+    let err_file_out = run_nmrassign(&["export-fig", "--out-dir", blocker_str, "--panel", "chem"]);
     assert!(
         err_file_out.is_err(),
         "--out-dir pointing to an existing regular file must fail"
@@ -385,9 +385,18 @@ fn test_export_fig_adversarial_cli_errors_is_err() {
     let child_under_file = blocker_file.join("nested_assets");
     let child_str = child_under_file.to_str().expect("utf8 child path");
     let err_nested_file_out =
-        run_nmrassign(&["export-fig", "--out-dir", child_str, "--panel", "octet"]);
+        run_nmrassign(&["export-fig", "--out-dir", child_str, "--panel", "chem"]);
     assert!(
         err_nested_file_out.is_err(),
         "--out-dir nested beneath a regular file must fail"
     );
+
+    // Silent legacy CLI compatibility alias `--panel octet` remains accepted.
+    let alias_dir = ScopedTempDir::new("legacy_octet_alias");
+    let alias_str = alias_dir.path.to_str().expect("utf8 path");
+    assert!(
+        run_nmrassign(&["export-fig", "--out-dir", alias_str, "--panel", "octet"]).is_ok(),
+        "legacy --panel octet alias should remain accepted"
+    );
+    assert!(alias_dir.path.join("08_chem_structure_link.svg").is_file());
 }

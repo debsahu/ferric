@@ -587,8 +587,8 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
     }
     println!("IUPAC Name:       {pin}");
     println!("Canonical SMILES: {can_smi}");
-    println!("InChI:            {inchi}");
-    println!("InChIKey:         {inchikey}");
+    println!("Structure ID:     {inchi}");
+    println!("Structure Hash:   {inchikey}");
     println!(
         "Formula:          {}  (MW: {:.2} g/mol, Exact Mass: {:.5} Da, RDBE: {:.1})",
         props.formula, props.molecular_weight, props.monoisotopic_mass, props.rdbe
@@ -673,7 +673,7 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
             "sdf" => {
                 let mut pmap = BTreeMap::new();
                 pmap.insert("IUPAC_NAME".to_string(), pin);
-                pmap.insert("INCHIKEY".to_string(), inchikey);
+                pmap.insert("FERRIC_STRUCT_HASH".to_string(), inchikey);
                 let rec = SdfRecord {
                     molecule: mol,
                     properties: pmap,

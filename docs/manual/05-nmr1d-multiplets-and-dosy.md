@@ -86,7 +86,7 @@ When strong second-order coupling ($\Delta\nu / |J| \lesssim 4$) splits lines as
 
 Multiplet regions link directly to 0-based internal atom indices, 1-based `MOL`/`SDF` V2000 atom numbers, and `SMILES` `[atom:map]` tags (`MultipletAssignmentTable`, `auto_assign_1h_multiplets`, `chem_assign`):
 - Hovering a multiplet in `ferric-gui` illuminates matching symmetry-equivalent atoms with color-coded `RenderScene` halos on the 2D chemical drawing (and vice versa).
-- Both the 2D Chemical Structure Studio (`octet_prediction_solvent_combo`) and the 1D Stack (`stack1d_predict_solvent_combo`) expose explicit solvent selectors (`CDCl3`, `DMSO-d6`, `CD3OD`, `D2O`, `Acetone-d6`, `C6D6`, `Unreported`); changing the solvent clears stale assignments, refreshes live predictions, and propagates into `JCAMP-DX` export.
+- Both the 2D Chemical Structure Studio (`chem_canvas_solvent_combo`) and the 1D Stack (`stack1d_predict_solvent_combo`) expose explicit solvent selectors (`CDCl3`, `DMSO-d6`, `CD3OD`, `D2O`, `Acetone-d6`, `C6D6`, `Unreported`); changing the solvent clears stale assignments, refreshes live predictions, and propagates into `JCAMP-DX` export.
 - `chem_assign` passes calibrated per-signal `sd_ppm` into a heteroscedastic Student-$t$ ($\nu = 5$) matching cost with `2 * ln(sigma / sigma_floor)` normalization so uncertain peaks never undercut tightly predicted resonances.
 - Round-trips cleanly via `SDF` `<NMR_ASSIGNMENT>` property tags and structured `TSV`.
 

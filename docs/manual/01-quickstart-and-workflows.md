@@ -262,4 +262,4 @@ For synthetic organic chemistry, natural products, pharmaceutical quality contro
    - Run untargeted 1D cohort bucketing (`AI-Binning`), `PQN` dilution normalization, `PCA` Hotelling $T^2$/$Q$ outlier screening, leak-free stratified `k`-fold `OPLS-DA`, and `STOCSY` spin-system correlation (`ferric metabolomics {bin, pca, oplsda, stocsy}`).
 
 ![2D chemical depiction and 1H/13C chemical shift linking](../assets/08_chem_structure_link.svg)
-*Figure 1.3: Deterministic `ferric export-fig --panel octet` output rendering ACS-styled `(S)`-Ibuprofen 2D skeletal depiction with Cahn–Ingold–Prelog stereochemical perception and linked `1H`/`13C` chemical-shift table.*
+*Figure 1.3: Deterministic `ferric export-fig --panel chem` output rendering ACS-styled `(S)`-Ibuprofen 2D skeletal depiction with Cahn–Ingold–Prelog stereochemical perception and linked `1H`/`13C` chemical-shift table.*
