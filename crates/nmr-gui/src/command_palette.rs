@@ -968,7 +968,7 @@ mod tests {
             "nef save",
             "parabolic snap",
             "lipari szabo",
-            "octet svg",
+            "chem svg",
             "qc abstain",
             "contour floor",
         ];

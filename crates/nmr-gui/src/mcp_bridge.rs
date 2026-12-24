@@ -221,7 +221,7 @@ pub struct WorkbenchSnapshot {
     pub picker_mode: String,
     /// Active peak-picking minimum SNR threshold.
     pub picker_snr: f64,
-    /// Active top-level workspace mode (`"ProteinNmr"`, `"OctetChem"`, `"Dosy"`, `"Metabolomics"`).
+    /// Active top-level workspace mode (`"ProteinNmr"`, `"Chem2D"`, `"Dosy"`, `"Metabolomics"`).
     pub workspace_mode: String,
     /// Active 2D/3D workbook page index.
     pub active_page_index: usize,

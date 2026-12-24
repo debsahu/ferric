@@ -1602,6 +1602,7 @@ impl ChemDrawPanel {
                 IoFormat::MolV2000 => "MOL V2000",
                 IoFormat::Sdf => "SDF",
                 IoFormat::Smiles => "SMILES",
+                IoFormat::InChI => "InChI",
                 _ => format.label(),
             };
             let msg = format!("{prefix} pasted ({} atoms).", self.scene.atoms.len());
@@ -1639,6 +1640,7 @@ impl ChemDrawPanel {
             IoFormat::MolV2000 => "MOL V2000",
             IoFormat::Sdf => "SDF",
             IoFormat::Smiles => "SMILES",
+            IoFormat::InChI => "InChI",
             _ => format.label(),
         };
         let msg = format!("{prefix} pasted ({} atoms).", self.scene.atoms.len());

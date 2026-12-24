@@ -3495,7 +3495,7 @@ fn view_snapshot_to_value(v: &Stack1dViewSnapshot) -> Result<Value, String> {
         json!(v.prediction_solvent_override),
     );
     m.insert(
-        "active_octet_smiles_hint".into(),
+        "active_chem_smiles_hint".into(),
         json!(v.active_octet_smiles_hint),
     );
     m.insert(
@@ -3604,7 +3604,12 @@ fn view_snapshot_from_value(o: &Map<String, Value>) -> Result<Stack1dViewSnapsho
         qm_custom_fit_gaussian: get_bool(o, "qm_custom_fit_gaussian", true),
         predict_smiles_input: get_string(o, "predict_smiles_input"),
         prediction_solvent_override: get_opt_string(o, "prediction_solvent_override"),
-        active_octet_smiles_hint: get_opt_string(o, "active_octet_smiles_hint"),
+        active_octet_smiles_hint: if o.contains_key("active_chem_smiles_hint") {
+            get_opt_string(o, "active_chem_smiles_hint")
+        } else {
+            // Backward compatibility with legacy v0.20.2 snapshots.
+            get_opt_string(o, "active_octet_smiles_hint")
+        },
         predicted_overlay_label: get_string_or(o, "predicted_overlay_label", "Predicted 1H"),
         peak_label_font_px: get_f64(o, "peak_label_font_px").unwrap_or(10.5) as f32,
         bottom_drawer_height: get_f64(o, "bottom_drawer_height").unwrap_or(228.0) as f32,

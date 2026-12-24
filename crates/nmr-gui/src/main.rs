@@ -24501,7 +24501,7 @@ impl NmrWorkbenchApp {
                     self.primary_2d_label.clone()
                 }
             }
-            WorkspaceMode::OctetChem => "OCTET_1D".to_string(),
+            WorkspaceMode::OctetChem => "CHEM_1D".to_string(),
             WorkspaceMode::Dosy => "DOSY_2D".to_string(),
             WorkspaceMode::Metabolomics => "METABOLOMICS_1D".to_string(),
         };
@@ -24576,7 +24576,13 @@ impl NmrWorkbenchApp {
             "classical"
         }
         .to_string();
-        let ws_mode_str = format!("{:?}", self.workspace_mode);
+        let ws_mode_str = match self.workspace_mode {
+            WorkspaceMode::ProteinNmr => "ProteinNmr",
+            WorkspaceMode::OctetChem => "Chem2D",
+            WorkspaceMode::Dosy => "Dosy",
+            WorkspaceMode::Metabolomics => "Metabolomics",
+        }
+        .to_string();
         let status_copy = self.status_msg.clone();
         let seq_len = self.sequence.len();
         let peak_len = self.peaks.len();
