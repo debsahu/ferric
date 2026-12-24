@@ -1,0 +1,1425 @@
+//! Interactive 3-tab **`Elucidation`** Workbench Studio (`elucidation_panel`, Phase 35 Wave 2).
+//!
+//! Integrates closed-loop Computer-Assisted Structure Elucidation (`CASE`), exotic heteronucleus
+//! (`19F`/`31P`/`11B`/`29Si`) rule-based prediction + lazy `NMREXP-V1` status card, and 3D
+//! conformer Boltzmann `DP4`/`DP4+` stereoisomer ranking with NOE `<r^-6>` contact tables.
+//!
+//! # Clean-Room Provenance & Literature Citations
+//! Original clean-room Rust `egui` UI built strictly on `nmr_core::chem_analyt` and
+//! `nmr_core::evidence_graph`:
+//! - Elyashberg, M. E., Williams, A. J. & Blinov, K. A. (*Contemporary Computer-Assisted
+//!   Approaches to Molecular Structure Elucidation*, Royal Society of Chemistry, **2012**).
+//! - Kuhn, H. W. (*Naval Res. Logist. Q.* **1955**, 2, 83–97); Munkres, J. (*J. Soc. Ind. Appl.
+//!   Math.* **1957**, 5, 32–38) — optimal peak assignment residuals.
+//! - Shannon, C. E. (*Bell Syst. Tech. J.* **1948**, 27, 379–423) — mutual-information 2D
+//!   experiment suggestion cards.
+//! - Smith, S. G. & Goodman, J. M. (*J. Am. Chem. Soc.* **2010**, 132, 12946–12959) — `DP4`.
+//! - Grimblat, N., Zanardi, M. M. & Sarotti, A. M. (*J. Org. Chem.* **2015**, 80, 12526–12534)
+//!   — `DP4+`.
+//! - Haigh, C. W. & Mallion, R. B. (*Prog. Nucl. Magn. Reson. Spectrosc.* **1979**, 13, 303–344);
+//!   Grant, D. M. & Cheney, B. V. (*J. Am. Chem. Soc.* **1967**, 89, 5315–5318) — 3D conformer
+//!   shift physics.
+//! - `19F`/`31P`/`11B`/`29Si` predictions are literature rule-based estimates (`±σ` uncalibrated
+//!   pre-training). `NMREXP-V1` bundles (`CC-BY-4.0`, DOI `10.5281/zenodo.17296666`) ship with
+//!   `0 bytes bundled` and fail closed until explicitly loaded.
+//!
+//! Zero `std::fs` and zero `std::time::Instant` usage (`wasm32-unknown-unknown` clean).
+
+use eframe::egui;
+use nmr_core::chem_analyt::conformer_shifts::{
+    compute_boltzmann_weights, compute_dp4_probabilities, compute_ensemble_noe_contacts, Atom3D,
+    Bond3D, Conformer3D, ConformerEnsemble, Dp4Candidate, Dp4Config, Dp4Result, NoeContact,
+    NoeStrength, DEFAULT_NOE_CUTOFF_ANGSTROM, DEFAULT_TEMPERATURE_K,
+};
+use nmr_core::chem_analyt::elucidation::{
+    run_elucidation_loop, ElucidationSessionResult, ForwardSimulationConfig, ObservedSpectra,
+    ScoringConfig, SuggestionConfig,
+};
+use nmr_core::chem_analyt::heteronuclei_nmrexp::{
+    nmrexp_lazy_bundle_spec, predict_all_heteronucleus_shifts, HeteroNucleus,
+    HeteroShiftPrediction, NMREXP_BUNDLE_FORMAT_V1, NMREXP_CANONICAL_LICENSE,
+    NMREXP_RULE_SOURCE_TAG, NMREXP_SOURCE_DOI,
+};
+use nmr_core::chem_analyt::AnalytMol;
+use nmr_core::evidence_graph::EvidenceGraph;
+use nmr_core::lazy_model_loader::{LazyModelKind, LazyModelState};
+
+use crate::chem_canvas::HETERO_UNCALIBRATED_NOTE;
+use crate::workbench_mode::{TYPE_BODY_PX, TYPE_CAPTION_PX, TYPE_HEADER_PX};
+
+/// Active tab inside the `Elucidation` Workbench Studio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ElucidationTab {
+    #[default]
+    Loop,
+    Heteronuclei,
+    ConformerDp4,
+}
+
+impl ElucidationTab {
+    pub const ALL: [Self; 3] = [Self::Loop, Self::Heteronuclei, Self::ConformerDp4];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Loop => "1. Structure Elucidation Loop",
+            Self::Heteronuclei => "2. Heteronuclei (19F/31P/11B/29Si)",
+            Self::ConformerDp4 => "3. 3D Conformer DP4 / DP4+",
+        }
+    }
+}
+
+/// Built-in synthetic presets for Tab 1 (Structure Elucidation Loop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElucidationPreset {
+    ConstitutionalIsomers,
+    PentavalentNitroRejection,
+}
+
+impl ElucidationPreset {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ConstitutionalIsomers => "Constitutional Isomers (Synthetic Demo)",
+            Self::PentavalentNitroRejection => "Pentavalent Nitro Rejection (Synthetic Demo)",
+        }
+    }
+}
+
+/// Built-in 1-click heteronucleus presets for Tab 2.
+pub const HETERO_PRESETS: &[(&str, &str)] = &[
+    ("Ar-CF3", "FC(F)(F)c1ccccc1"),
+    ("PPh3", "c1ccc(P(c2ccccc2)c2ccccc2)cc1"),
+    ("PO(OEt)3", "CCOP(=O)(OCC)OCC"),
+    ("PhB(OH)2", "OB(O)c1ccccc1"),
+    ("TMS", "C[Si](C)(C)C"),
+    ("Silyl-alkyne", "C#C[Si](C)(C)C"),
+];
+
+/// Which synthetic experimental dataset is active in Tab 3 (`cis` vs `trans`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StereoisomerDemoTarget {
+    #[default]
+    Trans4MeCyclohexanol,
+    Cis4MeCyclohexanol,
+}
+
+/// Actions emitted by [`render_elucidation_panel`] to the host workbench shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElucidationAction {
+    PullSmilesFromCanvas,
+    LoadedPreset(String),
+    RanElucidationLoop { ranked: usize, rejected: usize },
+    PredictedHeteronuclei { count: usize },
+    RecomputedDp4 { winner: String },
+}
+
+/// Computed conformer + `DP4`/`DP4+` snapshot for Tab 3.
+#[derive(Debug, Clone)]
+pub struct ConformerDp4Snapshot {
+    pub cis_weights: Vec<f64>,
+    pub cis_energies_kcal: Vec<(String, f64)>,
+    pub trans_weights: Vec<f64>,
+    pub trans_energies_kcal: Vec<(String, f64)>,
+    pub cis_noe_contacts: Vec<NoeContact>,
+    pub trans_noe_contacts: Vec<NoeContact>,
+    pub dp4_result: Dp4Result,
+    pub dp4_plus_result: Dp4Result,
+    pub exp_h1_ppm: Vec<f64>,
+    pub exp_c13_ppm: Vec<f64>,
+}
+
+/// Stateful controller for the 3-tab `Elucidation` Workbench Studio.
+#[derive(Debug, Clone)]
+pub struct ElucidationPanelState {
+    pub active_tab: ElucidationTab,
+    // --- Tab 1: CASE Loop ---
+    pub candidates_text: String,
+    pub h1_shifts_text: String,
+    pub c13_shifts_text: String,
+    pub active_preset_label: String,
+    pub session_result: Option<ElucidationSessionResult>,
+    pub evidence_json: String,
+    pub loop_error: Option<String>,
+    // --- Tab 2: Heteronuclei ---
+    pub hetero_smiles: String,
+    pub hetero_predictions: Vec<HeteroShiftPrediction>,
+    pub hetero_error: Option<String>,
+    pub nmrexp_state: LazyModelState,
+    // --- Tab 3: 3D Conformer DP4/DP4+ ---
+    pub dp4_temp_k: f64,
+    pub dp4_target: StereoisomerDemoTarget,
+    pub dp4_inspect_cis: bool,
+    pub dp4_snapshot: Option<ConformerDp4Snapshot>,
+    pub dp4_error: Option<String>,
+    pub status_message: String,
+}
+
+impl Default for ElucidationPanelState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ElucidationPanelState {
+    pub fn new() -> Self {
+        let mut st = Self {
+            active_tab: ElucidationTab::Loop,
+            candidates_text: String::new(),
+            h1_shifts_text: String::new(),
+            c13_shifts_text: String::new(),
+            active_preset_label: String::new(),
+            session_result: None,
+            evidence_json: String::new(),
+            loop_error: None,
+            hetero_smiles: "FC(F)(F)c1ccccc1".to_string(),
+            hetero_predictions: Vec::new(),
+            hetero_error: None,
+            nmrexp_state: LazyModelState::NotLoaded,
+            dp4_temp_k: DEFAULT_TEMPERATURE_K,
+            dp4_target: StereoisomerDemoTarget::Trans4MeCyclohexanol,
+            dp4_inspect_cis: false,
+            dp4_snapshot: None,
+            dp4_error: None,
+            status_message: "Elucidation Studio ready (synthetic demos loaded).".to_string(),
+        };
+        st.load_elucidation_preset(ElucidationPreset::ConstitutionalIsomers);
+        st.run_hetero_prediction();
+        st.recompute_dp4_demo();
+        st
+    }
+
+    /// Load a built-in synthetic demo preset for Tab 1 and immediately run the CASE loop.
+    pub fn load_elucidation_preset(&mut self, preset: ElucidationPreset) {
+        self.active_preset_label = preset.label().to_string();
+        match preset {
+            ElucidationPreset::ConstitutionalIsomers => {
+                self.candidates_text = "CCO\nCOC".to_string();
+                self.h1_shifts_text = "1.25, 3.65, 2.60".to_string();
+                self.c13_shifts_text = "18.4, 58.3".to_string();
+            }
+            ElucidationPreset::PentavalentNitroRejection => {
+                self.candidates_text = "CC(=O)O\nCOC=O\nCN(=O)(=O)=O".to_string();
+                self.h1_shifts_text = "2.10, 11.40".to_string();
+                self.c13_shifts_text = "20.8, 177.2".to_string();
+            }
+        }
+        self.run_loop();
+    }
+
+    /// Run `run_elucidation_loop` on the current editable candidate list and shift inputs.
+    /// Clears stale results and `EvidenceGraph` JSON on any error.
+    pub fn run_loop(&mut self) {
+        self.loop_error = None;
+        let candidates: Vec<String> = self
+            .candidates_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if candidates.is_empty() {
+            self.session_result = None;
+            self.evidence_json.clear();
+            self.loop_error = Some("Enter at least one candidate SMILES per line.".to_string());
+            return;
+        }
+
+        let h1_ppm = match parse_optional_ppm_list(&self.h1_shifts_text, "1H") {
+            Ok(v) => v,
+            Err(e) => {
+                self.session_result = None;
+                self.evidence_json.clear();
+                self.loop_error = Some(e);
+                return;
+            }
+        };
+        let c13_ppm = match parse_optional_ppm_list(&self.c13_shifts_text, "13C") {
+            Ok(v) => v,
+            Err(e) => {
+                self.session_result = None;
+                self.evidence_json.clear();
+                self.loop_error = Some(e);
+                return;
+            }
+        };
+
+        let observed = ObservedSpectra {
+            h1_ppm,
+            c13_ppm,
+            ..Default::default()
+        };
+        let sim_cfg = ForwardSimulationConfig::default();
+        let score_cfg = ScoringConfig::default();
+        let sugg_cfg = SuggestionConfig::default();
+
+        match run_elucidation_loop(
+            &candidates,
+            &observed,
+            None,
+            &sim_cfg,
+            &score_cfg,
+            &sugg_cfg,
+            None,
+        ) {
+            Ok(res) => {
+                let top_smi = res
+                    .ranked_candidates
+                    .first()
+                    .map(|c| c.canonical_smiles.clone());
+                let mut graph = EvidenceGraph::new(
+                    Some(format!("CASE Session ({})", self.active_preset_label)),
+                    top_smi,
+                );
+                let json = match graph.attach_elucidation_summary("elucidation-loop-v1", &res) {
+                    Ok(()) => graph
+                        .to_json_pretty()
+                        .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")),
+                    Err(errs) => format!("{{\"attach_errors\":{}}}", errs.len()),
+                };
+                self.status_message = format!(
+                    "Elucidation complete: {} ranked, {} rejected, {} suggestion(s).",
+                    res.ranked_candidates.len(),
+                    res.rejected_candidates.len(),
+                    res.suggestions.len()
+                );
+                self.session_result = Some(res);
+                self.evidence_json = json;
+            }
+            Err(e) => {
+                self.session_result = None;
+                self.evidence_json.clear();
+                self.loop_error = Some(format!("{} ({}): {e}", e.code(), "elucidation aborted"));
+                self.status_message = "Elucidation failed; stale results cleared.".to_string();
+            }
+        }
+    }
+
+    /// Update Tab 2 SMILES (e.g. pulled from the active 2D canvas) and recompute predictions.
+    pub fn set_hetero_smiles(&mut self, smiles: String) {
+        self.hetero_smiles = smiles;
+        self.run_hetero_prediction();
+    }
+
+    /// Predict `19F`, `31P`, `11B`, and `29Si` shifts for `self.hetero_smiles`.
+    /// Clears stale predictions on any parse/validation error.
+    pub fn run_hetero_prediction(&mut self) {
+        self.hetero_error = None;
+        let trimmed = self.hetero_smiles.trim();
+        if trimmed.is_empty() {
+            self.hetero_predictions.clear();
+            self.hetero_error = Some("SMILES input is empty.".to_string());
+            return;
+        }
+        let mol = match AnalytMol::from_smiles(trimmed) {
+            Ok(m) => m,
+            Err(e) => {
+                self.hetero_predictions.clear();
+                self.hetero_error = Some(format!("Invalid SMILES '{trimmed}': {e}"));
+                return;
+            }
+        };
+        match predict_all_heteronucleus_shifts(&mol) {
+            Ok(preds) => {
+                let count = preds.len();
+                self.hetero_predictions = preds;
+                self.status_message = if count == 0 {
+                    "No F, P, B, or Si atoms found in SMILES.".to_string()
+                } else {
+                    format!("Predicted {count} heteronuclear site(s) ({NMREXP_RULE_SOURCE_TAG}).")
+                };
+            }
+            Err(e) => {
+                self.hetero_predictions.clear();
+                self.hetero_error = Some(format!("Heteronuclear prediction failed: {e}"));
+            }
+        }
+    }
+
+    /// Recompute the built-in *cis*- vs *trans*-4-methylcyclohexanol conformer Boltzmann weights,
+    /// NOE `<r^-6>` contacts, and `DP4` vs `DP4+` posteriors.
+    pub fn recompute_dp4_demo(&mut self) {
+        self.dp4_error = None;
+        if !self.dp4_temp_k.is_finite() || self.dp4_temp_k <= 0.0 {
+            self.dp4_snapshot = None;
+            self.dp4_error = Some("Temperature must be finite and > 0 K.".to_string());
+            return;
+        }
+
+        let (cis_ens, trans_ens) = build_4_methylcyclohexanol_ensembles();
+        let cis_weights = match compute_boltzmann_weights(
+            &cis_ens
+                .conformers
+                .iter()
+                .map(|c| c.energy_kcal_mol)
+                .collect::<Vec<_>>(),
+            self.dp4_temp_k,
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                self.dp4_snapshot = None;
+                self.dp4_error = Some(format!("cis Boltzmann error: {e}"));
+                return;
+            }
+        };
+        let trans_weights = match compute_boltzmann_weights(
+            &trans_ens
+                .conformers
+                .iter()
+                .map(|c| c.energy_kcal_mol)
+                .collect::<Vec<_>>(),
+            self.dp4_temp_k,
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                self.dp4_snapshot = None;
+                self.dp4_error = Some(format!("trans Boltzmann error: {e}"));
+                return;
+            }
+        };
+        let cis_noe_contacts =
+            compute_ensemble_noe_contacts(&cis_ens, self.dp4_temp_k, DEFAULT_NOE_CUTOFF_ANGSTROM)
+                .unwrap_or_default();
+        let trans_noe_contacts =
+            compute_ensemble_noe_contacts(&trans_ens, self.dp4_temp_k, DEFAULT_NOE_CUTOFF_ANGSTROM)
+                .unwrap_or_default();
+
+        // Literature-style synthetic Boltzmann-averaged 1H/13C shifts for cis vs trans
+        // 4-methylcyclohexanol (C1-OH, C2/C6, C3/C5, C4-Me, and Me carbon).
+        let candidates = vec![
+            Dp4Candidate::new(
+                "cis-4-methylcyclohexanol",
+                vec![3.92, 1.56, 1.44, 1.49, 0.93],
+                vec![66.4, 31.8, 29.1, 31.0, 21.3],
+            ),
+            Dp4Candidate::new(
+                "trans-4-methylcyclohexanol",
+                vec![3.50, 1.92, 1.02, 1.35, 0.89],
+                vec![71.2, 35.8, 33.1, 31.7, 22.1],
+            ),
+        ];
+        let (exp_h1_ppm, exp_c13_ppm) = match self.dp4_target {
+            StereoisomerDemoTarget::Trans4MeCyclohexanol => (
+                vec![3.52, 1.90, 1.05, 1.36, 0.90],
+                vec![71.0, 35.6, 33.0, 31.6, 22.0],
+            ),
+            StereoisomerDemoTarget::Cis4MeCyclohexanol => (
+                vec![3.90, 1.58, 1.43, 1.48, 0.92],
+                vec![66.6, 32.0, 29.2, 30.9, 21.4],
+            ),
+        };
+
+        let dp4_result = match compute_dp4_probabilities(
+            &candidates,
+            &exp_h1_ppm,
+            &exp_c13_ppm,
+            &Dp4Config::dp4(),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                self.dp4_snapshot = None;
+                self.dp4_error = Some(format!("DP4 error: {e}"));
+                return;
+            }
+        };
+        let dp4_plus_result = match compute_dp4_probabilities(
+            &candidates,
+            &exp_h1_ppm,
+            &exp_c13_ppm,
+            &Dp4Config::dp4_plus(),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                self.dp4_snapshot = None;
+                self.dp4_error = Some(format!("DP4+ error: {e}"));
+                return;
+            }
+        };
+
+        let cis_energies_kcal = cis_ens
+            .conformers
+            .iter()
+            .map(|c| (c.id.clone(), c.energy_kcal_mol))
+            .collect();
+        let trans_energies_kcal = trans_ens
+            .conformers
+            .iter()
+            .map(|c| (c.id.clone(), c.energy_kcal_mol))
+            .collect();
+
+        self.dp4_snapshot = Some(ConformerDp4Snapshot {
+            cis_weights,
+            cis_energies_kcal,
+            trans_weights,
+            trans_energies_kcal,
+            cis_noe_contacts,
+            trans_noe_contacts,
+            dp4_result,
+            dp4_plus_result,
+            exp_h1_ppm,
+            exp_c13_ppm,
+        });
+    }
+}
+
+/// Render the full 3-tab `Elucidation` Workbench Studio.
+pub fn render_elucidation_panel(
+    ui: &mut egui::Ui,
+    state: &mut ElucidationPanelState,
+) -> Vec<ElucidationAction> {
+    let mut actions = Vec::new();
+
+    ui.vertical(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Elucidation Studio")
+                    .size(TYPE_HEADER_PX)
+                    .strong(),
+            );
+            ui.separator();
+            for tab in ElucidationTab::ALL {
+                let selected = state.active_tab == tab;
+                if ui
+                    .selectable_label(
+                        selected,
+                        egui::RichText::new(tab.label()).size(TYPE_BODY_PX),
+                    )
+                    .clicked()
+                {
+                    state.active_tab = tab;
+                }
+            }
+        });
+        ui.label(
+            egui::RichText::new(&state.status_message)
+                .size(TYPE_CAPTION_PX)
+                .color(egui::Color32::from_gray(95)),
+        );
+        ui.separator();
+
+        egui::ScrollArea::vertical()
+            .id_salt("elucidation_studio_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| match state.active_tab {
+                ElucidationTab::Loop => render_loop_tab(ui, state, &mut actions),
+                ElucidationTab::Heteronuclei => render_hetero_tab(ui, state, &mut actions),
+                ElucidationTab::ConformerDp4 => render_dp4_tab(ui, state, &mut actions),
+            });
+    });
+
+    actions
+}
+
+fn render_amber_banner(ui: &mut egui::Ui, title: &str, body: &str) {
+    let bg = egui::Color32::from_rgb(254, 243, 199);
+    let border = egui::Color32::from_rgb(217, 119, 6);
+    let text = egui::Color32::from_rgb(120, 53, 15);
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(title)
+                    .size(TYPE_BODY_PX)
+                    .strong()
+                    .color(text),
+            );
+            if !body.is_empty() {
+                ui.label(egui::RichText::new(body).size(TYPE_CAPTION_PX).color(text));
+            }
+        });
+}
+
+fn render_loop_tab(
+    ui: &mut egui::Ui,
+    state: &mut ElucidationPanelState,
+    actions: &mut Vec<ElucidationAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Presets:").strong().size(TYPE_BODY_PX));
+        for preset in [
+            ElucidationPreset::ConstitutionalIsomers,
+            ElucidationPreset::PentavalentNitroRejection,
+        ] {
+            if ui
+                .button(egui::RichText::new(preset.label()).size(TYPE_CAPTION_PX))
+                .clicked()
+            {
+                state.load_elucidation_preset(preset);
+                actions.push(ElucidationAction::LoadedPreset(preset.label().to_string()));
+            }
+        }
+    });
+    ui.label(
+        egui::RichText::new(
+            "Built-in presets are synthetic demonstrations for interactive CASE workflow inspection.",
+        )
+        .size(TYPE_CAPTION_PX)
+        .color(egui::Color32::from_gray(100)),
+    );
+    ui.add_space(6.0);
+
+    ui.columns(2, |cols| {
+        cols[0].label(
+            egui::RichText::new("Candidate SMILES (one per line)")
+                .strong()
+                .size(TYPE_BODY_PX),
+        );
+        cols[0].add(
+            egui::TextEdit::multiline(&mut state.candidates_text)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY)
+                .font(egui::FontId::monospace(TYPE_CAPTION_PX)),
+        );
+
+        cols[1].label(
+            egui::RichText::new("Observed 1H shifts (ppm, comma/space separated)")
+                .strong()
+                .size(TYPE_CAPTION_PX),
+        );
+        cols[1].add(
+            egui::TextEdit::singleline(&mut state.h1_shifts_text)
+                .desired_width(f32::INFINITY)
+                .font(egui::FontId::monospace(TYPE_CAPTION_PX)),
+        );
+        cols[1].add_space(4.0);
+        cols[1].label(
+            egui::RichText::new("Observed 13C shifts (ppm, comma/space separated)")
+                .strong()
+                .size(TYPE_CAPTION_PX),
+        );
+        cols[1].add(
+            egui::TextEdit::singleline(&mut state.c13_shifts_text)
+                .desired_width(f32::INFINITY)
+                .font(egui::FontId::monospace(TYPE_CAPTION_PX)),
+        );
+        cols[1].add_space(6.0);
+        if cols[1]
+            .button(
+                egui::RichText::new("Run Elucidation Loop")
+                    .strong()
+                    .size(TYPE_BODY_PX),
+            )
+            .clicked()
+        {
+            state.run_loop();
+            if let Some(res) = &state.session_result {
+                actions.push(ElucidationAction::RanElucidationLoop {
+                    ranked: res.ranked_candidates.len(),
+                    rejected: res.rejected_candidates.len(),
+                });
+            }
+        }
+    });
+
+    ui.add_space(8.0);
+    if let Some(err) = &state.loop_error {
+        render_amber_banner(ui, "Elucidation error (stale output cleared)", err);
+        return;
+    }
+
+    let Some(res) = &state.session_result else {
+        return;
+    };
+
+    if !res.rejected_candidates.is_empty() {
+        let details = res
+            .rejected_candidates
+            .iter()
+            .map(|r| format!("- {} [{}]: {}", r.smiles, r.error_code, r.reason))
+            .collect::<Vec<_>>()
+            .join("\n");
+        render_amber_banner(
+            ui,
+            &format!(
+                "Rejected candidate(s) ({}) — excluded before scoring",
+                res.rejected_candidates.len()
+            ),
+            &details,
+        );
+        ui.add_space(6.0);
+    }
+
+    ui.label(
+        egui::RichText::new(format!(
+            "Ranked Hypotheses — entropy {:.3} bits{}",
+            res.posterior_entropy_bits,
+            if res.is_degenerate {
+                " (degenerate pool)"
+            } else {
+                ""
+            }
+        ))
+        .strong()
+        .size(TYPE_BODY_PX),
+    );
+    egui::Grid::new("elucidation_ranked_grid")
+        .striped(true)
+        .min_col_width(58.0)
+        .show(ui, |ui| {
+            for hdr in [
+                "Rank",
+                "SMILES",
+                "Formula",
+                "RDBE",
+                "Posterior %",
+                "1H MAE",
+                "13C MAE",
+                "M / Miss / Spur",
+            ] {
+                ui.label(egui::RichText::new(hdr).strong().size(TYPE_CAPTION_PX));
+            }
+            ui.end_row();
+            for cand in &res.ranked_candidates {
+                ui.label(egui::RichText::new(cand.rank.to_string()).size(TYPE_CAPTION_PX));
+                ui.label(
+                    egui::RichText::new(&cand.canonical_smiles)
+                        .monospace()
+                        .size(TYPE_CAPTION_PX),
+                );
+                ui.label(egui::RichText::new(&cand.formula).size(TYPE_CAPTION_PX));
+                ui.label(egui::RichText::new(format!("{:.1}", cand.rdbe)).size(TYPE_CAPTION_PX));
+                ui.label(
+                    egui::RichText::new(format!("{:.1}%", cand.posterior_prob * 100.0))
+                        .strong()
+                        .size(TYPE_CAPTION_PX),
+                );
+                let h1_mae = cand
+                    .h1_mae_ppm
+                    .map(|v| format!("{v:.3}"))
+                    .unwrap_or_else(|| "-".to_string());
+                let c13_mae = cand
+                    .c13_mae_ppm
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_else(|| "-".to_string());
+                ui.label(egui::RichText::new(h1_mae).size(TYPE_CAPTION_PX));
+                ui.label(egui::RichText::new(c13_mae).size(TYPE_CAPTION_PX));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} / {} / {}",
+                        cand.matched_peaks, cand.missing_peaks, cand.spurious_peaks
+                    ))
+                    .size(TYPE_CAPTION_PX),
+                );
+                ui.end_row();
+            }
+        });
+
+    if let Some(top) = res.ranked_candidates.first() {
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "Top Candidate Residuals ({})",
+                top.canonical_smiles
+            ))
+            .strong()
+            .size(TYPE_BODY_PX),
+        );
+        for es in &top.experiment_scores {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}: matched={}, missing={}, spurious={}, MAE={:.3} ppm, RMSD={:.3} ppm, logL={:.2}",
+                    es.experiment.as_str(),
+                    es.matched_count,
+                    es.missing_count,
+                    es.spurious_count,
+                    es.mae_ppm,
+                    es.rmsd_ppm,
+                    es.log_likelihood
+                ))
+                .size(TYPE_CAPTION_PX),
+            );
+        }
+    }
+
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(
+            "Shannon MI 2D Experiment Suggestions (HSQC / HMBC / COSY / NOESY / ROESY)",
+        )
+        .strong()
+        .size(TYPE_BODY_PX),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for sugg in &res.suggestions {
+            let accent = if sugg.already_acquired {
+                egui::Color32::from_gray(150)
+            } else {
+                egui::Color32::from_rgb(15, 118, 110)
+            };
+            egui::Frame::NONE
+                .fill(egui::Color32::from_rgb(248, 250, 252))
+                .stroke(egui::Stroke::new(1.0, accent))
+                .corner_radius(egui::CornerRadius::same(4))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_max_width(240.0);
+                    let status = if sugg.already_acquired {
+                        "acquired"
+                    } else {
+                        "recommended"
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("{} ({status})", sugg.experiment.as_str()))
+                            .strong()
+                            .size(TYPE_BODY_PX)
+                            .color(accent),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "MI gain: {:.3} bits | dissim: {:.2}",
+                            sugg.information_gain_bits, sugg.pairwise_dissimilarity
+                        ))
+                        .size(TYPE_CAPTION_PX),
+                    );
+                    ui.label(
+                        egui::RichText::new(&sugg.rationale)
+                            .size(TYPE_CAPTION_PX)
+                            .color(egui::Color32::from_gray(85)),
+                    );
+                });
+        }
+    });
+
+    ui.add_space(8.0);
+    egui::CollapsingHeader::new(
+        egui::RichText::new("EvidenceGraph JSON Preview")
+            .strong()
+            .size(TYPE_BODY_PX),
+    )
+    .default_open(true)
+    .show(ui, |ui| {
+        let mut preview = state.evidence_json.clone();
+        ui.add(
+            egui::TextEdit::multiline(&mut preview)
+                .interactive(false)
+                .desired_rows(10)
+                .desired_width(f32::INFINITY)
+                .font(egui::FontId::monospace(TYPE_CAPTION_PX)),
+        );
+    });
+}
+
+fn render_hetero_tab(
+    ui: &mut egui::Ui,
+    state: &mut ElucidationPanelState,
+    actions: &mut Vec<ElucidationAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Presets:").strong().size(TYPE_BODY_PX));
+        for &(label, smi) in HETERO_PRESETS {
+            if ui
+                .button(egui::RichText::new(label).size(TYPE_CAPTION_PX))
+                .clicked()
+            {
+                state.set_hetero_smiles(smi.to_string());
+                actions.push(ElucidationAction::LoadedPreset(label.to_string()));
+            }
+        }
+    });
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("SMILES:").strong().size(TYPE_BODY_PX));
+        ui.add(
+            egui::TextEdit::singleline(&mut state.hetero_smiles)
+                .desired_width(300.0)
+                .font(egui::FontId::monospace(TYPE_CAPTION_PX)),
+        );
+        if ui
+            .button(egui::RichText::new("Predict").size(TYPE_BODY_PX))
+            .clicked()
+        {
+            state.run_hetero_prediction();
+            actions.push(ElucidationAction::PredictedHeteronuclei {
+                count: state.hetero_predictions.len(),
+            });
+        }
+        if ui
+            .button(egui::RichText::new("Pull from 2D Canvas").size(TYPE_BODY_PX))
+            .clicked()
+        {
+            actions.push(ElucidationAction::PullSmilesFromCanvas);
+        }
+    });
+
+    ui.add_space(4.0);
+    render_amber_banner(
+        ui,
+        HETERO_UNCALIBRATED_NOTE,
+        "Rule-based chemical-shift estimates from literature tables; not yet calibrated against trained NMREXP-V1 weights.",
+    );
+    ui.add_space(6.0);
+
+    // Lazy NMREXP-V1 status card (honest, 0 bytes bundled, fail-closed).
+    let spec = nmrexp_lazy_bundle_spec(
+        "nmrexp-v1-hetero",
+        LazyModelKind::LegolasBackbone,
+        "nmrexp_v1_bundle.json",
+        "UNPUBLISHED_PLACEHOLDER",
+        NMREXP_CANONICAL_LICENSE,
+        format!("https://doi.org/{NMREXP_SOURCE_DOI}"),
+    );
+    egui::Frame::NONE
+        .fill(egui::Color32::from_rgb(241, 245, 249))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(175)))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "NMREXP-V1 Lazy Weights Status: {:?} — 0 bytes bundled (fail-closed)",
+                    state.nmrexp_state
+                ))
+                .strong()
+                .size(TYPE_BODY_PX),
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "Format: {NMREXP_BUNDLE_FORMAT_V1} | License: {} | DOI: {NMREXP_SOURCE_DOI} | Active fallback: {NMREXP_RULE_SOURCE_TAG}",
+                    spec.license
+                ))
+                .size(TYPE_CAPTION_PX)
+                .color(egui::Color32::from_gray(80)),
+            );
+        });
+    ui.add_space(6.0);
+
+    if let Some(err) = &state.hetero_error {
+        render_amber_banner(
+            ui,
+            "Heteronuclear prediction error (stale output cleared)",
+            err,
+        );
+        return;
+    }
+
+    if state.hetero_predictions.is_empty() {
+        ui.label(
+            egui::RichText::new("No F, P, B, or Si sites detected in the current SMILES.")
+                .size(TYPE_BODY_PX),
+        );
+        return;
+    }
+
+    // Stick plot rendered with egui::Painter.
+    ui.label(
+        egui::RichText::new("Predicted Heteronuclear Shift Stick Plot (±σ whiskers)")
+            .strong()
+            .size(TYPE_BODY_PX),
+    );
+    draw_hetero_stick_plot(ui, &state.hetero_predictions);
+    ui.add_space(8.0);
+
+    // J-coupling table.
+    ui.label(
+        egui::RichText::new("Predicted Shifts & J-Couplings")
+            .strong()
+            .size(TYPE_BODY_PX),
+    );
+    egui::Grid::new("hetero_predictions_grid")
+        .striped(true)
+        .min_col_width(64.0)
+        .show(ui, |ui| {
+            for hdr in [
+                "Nucleus",
+                "Shift (ppm)",
+                "±σ (ppm)",
+                "Environment",
+                "Mult.",
+                "J-Couplings (Hz)",
+                "Reference",
+            ] {
+                ui.label(egui::RichText::new(hdr).strong().size(TYPE_CAPTION_PX));
+            }
+            ui.end_row();
+            for pred in &state.hetero_predictions {
+                ui.label(
+                    egui::RichText::new(pred.nucleus.as_str())
+                        .strong()
+                        .size(TYPE_CAPTION_PX)
+                        .color(nucleus_color(pred.nucleus)),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{:.2}", pred.shift_ppm)).size(TYPE_CAPTION_PX),
+                );
+                ui.label(
+                    egui::RichText::new(format!("±{:.2}", pred.sigma_ppm)).size(TYPE_CAPTION_PX),
+                );
+                ui.label(egui::RichText::new(&pred.environment_label).size(TYPE_CAPTION_PX));
+                ui.label(egui::RichText::new(&pred.multiplicity).size(TYPE_CAPTION_PX));
+                let j_text = if pred.couplings.is_empty() {
+                    "-".to_string()
+                } else {
+                    pred.couplings
+                        .iter()
+                        .map(|c| format!("{} {:.1} Hz", c.label, c.j_hz))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                };
+                ui.label(egui::RichText::new(j_text).size(TYPE_CAPTION_PX));
+                ui.label(egui::RichText::new(&pred.reference).size(TYPE_CAPTION_PX));
+                ui.end_row();
+            }
+        });
+}
+
+fn nucleus_color(nuc: HeteroNucleus) -> egui::Color32 {
+    match nuc {
+        HeteroNucleus::F19 => egui::Color32::from_rgb(15, 118, 110),
+        HeteroNucleus::P31 => egui::Color32::from_rgb(180, 83, 9),
+        HeteroNucleus::B11 => egui::Color32::from_rgb(190, 24, 93),
+        HeteroNucleus::Si29 => egui::Color32::from_rgb(29, 78, 216),
+    }
+}
+
+fn draw_hetero_stick_plot(ui: &mut egui::Ui, preds: &[HeteroShiftPrediction]) {
+    let desired = egui::vec2(ui.available_width().max(320.0), 150.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(4),
+        egui::Color32::from_rgb(252, 252, 253),
+    );
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(4),
+        egui::Stroke::new(1.0, egui::Color32::from_gray(205)),
+        egui::StrokeKind::Inside,
+    );
+
+    let pad_l = 44.0_f32;
+    let pad_r = 24.0_f32;
+    let pad_t = 20.0_f32;
+    let pad_b = 30.0_f32;
+    let plot_l = rect.left() + pad_l;
+    let plot_r = (rect.right() - pad_r).max(plot_l + 40.0);
+    let base_y = rect.bottom() - pad_b;
+    let top_y = rect.top() + pad_t;
+
+    let min_x = preds
+        .iter()
+        .map(|p| p.shift_ppm - p.sigma_ppm.max(2.0) * 1.5)
+        .fold(f64::INFINITY, f64::min);
+    let max_x = preds
+        .iter()
+        .map(|p| p.shift_ppm + p.sigma_ppm.max(2.0) * 1.5)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let (lo, hi) = if (max_x - min_x).abs() < 1e-6 {
+        (min_x - 10.0, max_x + 10.0)
+    } else {
+        (min_x, max_x)
+    };
+    let to_x = |ppm: f64| -> f32 {
+        // NMR convention: higher ppm on left, lower ppm on right.
+        let t = ((hi - ppm) / (hi - lo)).clamp(0.0, 1.0) as f32;
+        plot_l + t * (plot_r - plot_l)
+    };
+
+    painter.line_segment(
+        [egui::pos2(plot_l, base_y), egui::pos2(plot_r, base_y)],
+        egui::Stroke::new(1.2, egui::Color32::from_gray(100)),
+    );
+    for k in 0..=4 {
+        let ppm = lo + (hi - lo) * (k as f64 / 4.0);
+        let x = to_x(ppm);
+        painter.line_segment(
+            [egui::pos2(x, base_y), egui::pos2(x, base_y + 4.0)],
+            egui::Stroke::new(1.0, egui::Color32::from_gray(110)),
+        );
+        painter.text(
+            egui::pos2(x, base_y + 6.0),
+            egui::Align2::CENTER_TOP,
+            format!("{ppm:.0}"),
+            egui::FontId::proportional(TYPE_CAPTION_PX),
+            egui::Color32::from_gray(75),
+        );
+    }
+    painter.text(
+        egui::pos2(rect.left() + 8.0, top_y - 14.0),
+        egui::Align2::LEFT_TOP,
+        "ppm (inverted NMR axis)",
+        egui::FontId::proportional(TYPE_CAPTION_PX),
+        egui::Color32::from_gray(85),
+    );
+
+    let peak_top = top_y + 18.0;
+    for p in preds {
+        let col = nucleus_color(p.nucleus);
+        let x = to_x(p.shift_ppm);
+        let x_lo = to_x(p.shift_ppm - p.sigma_ppm);
+        let x_hi = to_x(p.shift_ppm + p.sigma_ppm);
+        painter.line_segment(
+            [egui::pos2(x, base_y), egui::pos2(x, peak_top)],
+            egui::Stroke::new(2.2, col),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(x_lo, peak_top + 10.0),
+                egui::pos2(x_hi, peak_top + 10.0),
+            ],
+            egui::Stroke::new(1.4, col),
+        );
+        painter.text(
+            egui::pos2(x, peak_top - 2.0),
+            egui::Align2::CENTER_BOTTOM,
+            format!("{} {:.1}", p.nucleus.as_str(), p.shift_ppm),
+            egui::FontId::proportional(TYPE_CAPTION_PX),
+            col,
+        );
+    }
+}
+
+fn render_dp4_tab(
+    ui: &mut egui::Ui,
+    state: &mut ElucidationPanelState,
+    actions: &mut Vec<ElucidationAction>,
+) {
+    ui.label(
+        egui::RichText::new(
+            "Synthetic Demo: cis- vs trans-4-methylcyclohexanol (chair conformer ensembles at 298.15 K)",
+        )
+        .strong()
+        .size(TYPE_BODY_PX),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Experimental target:").size(TYPE_BODY_PX));
+        if ui
+            .selectable_label(
+                state.dp4_target == StereoisomerDemoTarget::Trans4MeCyclohexanol,
+                egui::RichText::new("trans-like shifts").size(TYPE_CAPTION_PX),
+            )
+            .clicked()
+        {
+            state.dp4_target = StereoisomerDemoTarget::Trans4MeCyclohexanol;
+            state.recompute_dp4_demo();
+            if let Some(snap) = &state.dp4_snapshot {
+                let winner = if snap.dp4_plus_result.best_candidate_index == 0 {
+                    "cis-4-methylcyclohexanol"
+                } else {
+                    "trans-4-methylcyclohexanol"
+                };
+                actions.push(ElucidationAction::RecomputedDp4 {
+                    winner: winner.to_string(),
+                });
+            }
+        }
+        if ui
+            .selectable_label(
+                state.dp4_target == StereoisomerDemoTarget::Cis4MeCyclohexanol,
+                egui::RichText::new("cis-like shifts").size(TYPE_CAPTION_PX),
+            )
+            .clicked()
+        {
+            state.dp4_target = StereoisomerDemoTarget::Cis4MeCyclohexanol;
+            state.recompute_dp4_demo();
+            if let Some(snap) = &state.dp4_snapshot {
+                let winner = if snap.dp4_plus_result.best_candidate_index == 0 {
+                    "cis-4-methylcyclohexanol"
+                } else {
+                    "trans-4-methylcyclohexanol"
+                };
+                actions.push(ElucidationAction::RecomputedDp4 {
+                    winner: winner.to_string(),
+                });
+            }
+        }
+        ui.separator();
+        ui.label(egui::RichText::new("T (K):").size(TYPE_BODY_PX));
+        if ui
+            .add(
+                egui::DragValue::new(&mut state.dp4_temp_k)
+                    .range(100.0..=500.0)
+                    .speed(1.0)
+                    .suffix(" K"),
+            )
+            .changed()
+        {
+            state.recompute_dp4_demo();
+        }
+    });
+    ui.add_space(6.0);
+
+    if let Some(err) = &state.dp4_error {
+        render_amber_banner(ui, "DP4 / Conformer error", err);
+        return;
+    }
+    let Some(snap) = &state.dp4_snapshot else {
+        return;
+    };
+
+    // DP4 vs DP4+ Posterior table.
+    ui.label(
+        egui::RichText::new("DP4 vs DP4+ Posterior Comparison")
+            .strong()
+            .size(TYPE_BODY_PX),
+    );
+    egui::Grid::new("dp4_comparison_grid")
+        .striped(true)
+        .min_col_width(88.0)
+        .show(ui, |ui| {
+            for hdr in [
+                "Stereoisomer",
+                "DP4 Posterior",
+                "DP4+ Posterior",
+                "1H Scaled RMSE",
+                "13C Scaled RMSE",
+            ] {
+                ui.label(egui::RichText::new(hdr).strong().size(TYPE_CAPTION_PX));
+            }
+            ui.end_row();
+            for (idx, diag) in snap
+                .dp4_plus_result
+                .candidate_diagnostics
+                .iter()
+                .enumerate()
+            {
+                let p4 = snap
+                    .dp4_result
+                    .probabilities
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(0.0);
+                let p4p = snap
+                    .dp4_plus_result
+                    .probabilities
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(0.0);
+                let h1_rmse = diag
+                    .h1_stats
+                    .as_ref()
+                    .map(|s| format!("{:.3} ppm", s.scaled_rmse_ppm))
+                    .unwrap_or_else(|| "-".to_string());
+                let c13_rmse = diag
+                    .c13_stats
+                    .as_ref()
+                    .map(|s| format!("{:.2} ppm", s.scaled_rmse_ppm))
+                    .unwrap_or_else(|| "-".to_string());
+                let is_best = idx == snap.dp4_plus_result.best_candidate_index;
+                let name_rt = egui::RichText::new(&diag.id).size(TYPE_CAPTION_PX);
+                ui.label(if is_best { name_rt.strong() } else { name_rt });
+                ui.label(egui::RichText::new(format!("{:.2}%", p4 * 100.0)).size(TYPE_CAPTION_PX));
+                ui.label(
+                    egui::RichText::new(format!("{:.2}%", p4p * 100.0))
+                        .strong()
+                        .size(TYPE_CAPTION_PX),
+                );
+                ui.label(egui::RichText::new(h1_rmse).size(TYPE_CAPTION_PX));
+                ui.label(egui::RichText::new(c13_rmse).size(TYPE_CAPTION_PX));
+                ui.end_row();
+            }
+        });
+    ui.add_space(8.0);
+
+    // Boltzmann weights table.
+    ui.label(
+        egui::RichText::new(format!(
+            "Boltzmann Conformer Weights at {:.2} K",
+            state.dp4_temp_k
+        ))
+        .strong()
+        .size(TYPE_BODY_PX),
+    );
+    egui::Grid::new("dp4_boltzmann_grid")
+        .striped(true)
+        .min_col_width(90.0)
+        .show(ui, |ui| {
+            for hdr in ["Isomer", "Conformer", "Rel. E (kcal/mol)", "Weight (%)"] {
+                ui.label(egui::RichText::new(hdr).strong().size(TYPE_CAPTION_PX));
+            }
+            ui.end_row();
+            for ((cid, e), w) in snap.cis_energies_kcal.iter().zip(snap.cis_weights.iter()) {
+                ui.label(egui::RichText::new("cis").size(TYPE_CAPTION_PX));
+                ui.label(egui::RichText::new(cid).size(TYPE_CAPTION_PX));
+                ui.label(egui::RichText::new(format!("{e:.2}")).size(TYPE_CAPTION_PX));
+                ui.label(egui::RichText::new(format!("{:.2}%", w * 100.0)).size(TYPE_CAPTION_PX));
+                ui.end_row();
+            }
+            for ((cid, e), w) in snap
+                .trans_energies_kcal
+                .iter()
+                .zip(snap.trans_weights.iter())
+            {
+                ui.label(egui::RichText::new("trans").size(TYPE_CAPTION_PX));
+                ui.label(egui::RichText::new(cid).size(TYPE_CAPTION_PX));
+                ui.label(egui::RichText::new(format!("{e:.2}")).size(TYPE_CAPTION_PX));
+                ui.label(egui::RichText::new(format!("{:.2}%", w * 100.0)).size(TYPE_CAPTION_PX));
+                ui.end_row();
+            }
+        });
+    ui.add_space(8.0);
+
+    // NOE <r^-6> contacts table.
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("NOE <r^-6> Through-Space Contacts:")
+                .strong()
+                .size(TYPE_BODY_PX),
+        );
+        ui.selectable_value(
+            &mut state.dp4_inspect_cis,
+            false,
+            egui::RichText::new("trans isomer").size(TYPE_CAPTION_PX),
+        );
+        ui.selectable_value(
+            &mut state.dp4_inspect_cis,
+            true,
+            egui::RichText::new("cis isomer").size(TYPE_CAPTION_PX),
+        );
+    });
+    let contacts = if state.dp4_inspect_cis {
+        &snap.cis_noe_contacts
+    } else {
+        &snap.trans_noe_contacts
+    };
+    egui::Grid::new("dp4_noe_grid")
+        .striped(true)
+        .min_col_width(72.0)
+        .show(ui, |ui| {
+            for hdr in [
+                "Proton Pair",
+                "r_eff (A)",
+                "<r> (A)",
+                "<r^-6> (A^-6)",
+                "Strength",
+            ] {
+                ui.label(egui::RichText::new(hdr).strong().size(TYPE_CAPTION_PX));
+            }
+            ui.end_row();
+            for c in contacts.iter().take(12) {
+                let strength_label = match c.strength {
+                    NoeStrength::Strong => "Strong",
+                    NoeStrength::Medium => "Medium",
+                    NoeStrength::Weak => "Weak",
+                    NoeStrength::VeryWeak => "VeryWeak",
+                };
+                ui.label(
+                    egui::RichText::new(format!("H{} - H{}", c.atom_i, c.atom_j))
+                        .size(TYPE_CAPTION_PX),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{:.2}", c.r_eff_angstrom)).size(TYPE_CAPTION_PX),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{:.2}", c.linear_mean_distance_angstrom))
+                        .size(TYPE_CAPTION_PX),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{:.3e}", c.mean_inv_r6)).size(TYPE_CAPTION_PX),
+                );
+                ui.label(egui::RichText::new(strength_label).size(TYPE_CAPTION_PX));
+                ui.end_row();
+            }
+        });
+}
+
+fn parse_optional_ppm_list(raw: &str, label: &str) -> Result<Option<Vec<f64>>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut vals = Vec::new();
+    for tok in trimmed
+        .split([',', ';', ' ', '\t'])
+        .filter(|t| !t.is_empty())
+    {
+        let v = tok
+            .parse::<f64>()
+            .map_err(|e| format!("Invalid {label} shift '{tok}': {e}"))?;
+        if !v.is_finite() {
+            return Err(format!("Non-finite {label} shift '{tok}'."));
+        }
+        vals.push(v);
+    }
+    if vals.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(vals))
+    }
+}
+
+/// Construct synthetic 3D chair conformer ensembles for *cis*- and *trans*-4-methylcyclohexanol.
+/// Atoms: `0..6` ring carbons `C1..C6`, `6` hydroxyl `O`, `7` methyl `C`, `8` `H1`, `9` `H4`,
+/// `10` `H2_ax`, `11` `H6_ax`, `12` `H3_ax`, `13` `H5_ax` (key stereodiagnostic protons).
+fn build_4_methylcyclohexanol_ensembles() -> (ConformerEnsemble, ConformerEnsemble) {
+    let make_chair = |id: &str, energy: f64, oh_eq: bool, me_eq: bool| -> Conformer3D {
+        // Idealized chair ring in Angstroms (alternating z = +/- 0.25 A).
+        let r = 1.48_f64;
+        let z_off = 0.25_f64;
+        let mut atoms = Vec::with_capacity(14);
+        let mut bonds = Vec::with_capacity(14);
+        for k in 0..6usize {
+            let ang = (k as f64) * std::f64::consts::FRAC_PI_3;
+            let z = if k.is_multiple_of(2) { z_off } else { -z_off };
+            atoms.push(Atom3D::new("C", [r * ang.cos(), r * ang.sin(), z], k));
+            bonds.push(Bond3D::new(k, (k + 1) % 6, 1));
+        }
+        // Substituent helper: axial points along +/-z, equatorial points radially outward.
+        let subst_pos = |ring_idx: usize, axial: bool, dist: f64| -> [f64; 3] {
+            let ang = (ring_idx as f64) * std::f64::consts::FRAC_PI_3;
+            let sign = if ring_idx.is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            };
+            if axial {
+                [r * ang.cos(), r * ang.sin(), sign * (z_off + dist)]
+            } else {
+                [
+                    (r + dist * 0.94) * ang.cos(),
+                    (r + dist * 0.94) * ang.sin(),
+                    sign * (z_off - dist * 0.33),
+                ]
+            }
+        };
+        let o_pos = subst_pos(0, !oh_eq, 1.43);
+        let me_pos = subst_pos(3, !me_eq, 1.53);
+        let h1_pos = subst_pos(0, oh_eq, 1.09);
+        let h4_pos = subst_pos(3, me_eq, 1.09);
+        let h2_ax_pos = subst_pos(1, true, 1.09);
+        let h6_ax_pos = subst_pos(5, true, 1.09);
+        let h3_ax_pos = subst_pos(2, true, 1.09);
+        let h5_ax_pos = subst_pos(4, true, 1.09);
+
+        atoms.push(Atom3D::new("O", o_pos, 6));
+        atoms.push(Atom3D::new("C", me_pos, 7));
+        atoms.push(Atom3D::new("H", h1_pos, 8));
+        atoms.push(Atom3D::new("H", h4_pos, 9));
+        atoms.push(Atom3D::new("H", h2_ax_pos, 10));
+        atoms.push(Atom3D::new("H", h6_ax_pos, 11));
+        atoms.push(Atom3D::new("H", h3_ax_pos, 12));
+        atoms.push(Atom3D::new("H", h5_ax_pos, 13));
+
+        bonds.push(Bond3D::new(0, 6, 1));
+        bonds.push(Bond3D::new(3, 7, 1));
+        bonds.push(Bond3D::new(0, 8, 1));
+        bonds.push(Bond3D::new(3, 9, 1));
+        bonds.push(Bond3D::new(1, 10, 1));
+        bonds.push(Bond3D::new(5, 11, 1));
+        bonds.push(Bond3D::new(2, 12, 1));
+        bonds.push(Bond3D::new(4, 13, 1));
+
+        Conformer3D {
+            id: id.to_string(),
+            energy_kcal_mol: energy,
+            atoms,
+            bonds,
+            aromatic_rings: Vec::new(),
+            anisotropic_groups: Vec::new(),
+        }
+    };
+
+    // cis: one axial, one equatorial (OH axial + Me equatorial favored by ~0.9 kcal/mol).
+    let cis = ConformerEnsemble::new(vec![
+        make_chair("cis_axOH_eqMe", 0.0, false, true),
+        make_chair("cis_eqOH_axMe", 0.90, true, false),
+    ]);
+    // trans: diequatorial favored over diaxial by ~2.6 kcal/mol.
+    let trans = ConformerEnsemble::new(vec![
+        make_chair("trans_eqOH_eqMe", 0.0, true, true),
+        make_chair("trans_axOH_axMe", 2.60, false, false),
+    ]);
+    (cis, trans)
+}

@@ -17,6 +17,7 @@ pub mod contour_painter;
 pub mod demo_preset;
 pub mod dosy_panel;
 pub mod dynamics_panel;
+pub mod elucidation_panel;
 pub mod ensemble_bme_panel;
 pub mod idp_joint_panel;
 pub mod ingest_panel;
