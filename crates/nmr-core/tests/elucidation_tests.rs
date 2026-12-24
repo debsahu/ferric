@@ -347,20 +347,36 @@ fn shannon_information_gain_selects_discriminating_2d_and_zeros_acquired_or_iden
     assert!(cosy_after.already_acquired);
     assert_eq!(cosy_after.information_gain_bits, 0.0);
 
-    // Identical molecules yield strictly 0.0 bits across all 2D experiments.
+    // Identical molecules (including 3-way tie that previously hit 2.22e-16 dust)
+    // yield strictly +0.0 bits across all 2D experiments.
     let eth_dup = validate_candidate_smiles("OCC", None).unwrap();
+    let eth_dup2 = validate_candidate_smiles("C(O)C", None).unwrap();
     let sim_dup = simulate_candidate_spectra(&eth_dup, &sim_cfg, None).unwrap();
+    let sim_dup2 = simulate_candidate_spectra(&eth_dup2, &sim_cfg, None).unwrap();
     let mut dup_cands = vec![
         score_candidate_against_experiment(&eth, &sim_eth, &empty_obs, &score_cfg).unwrap(),
         score_candidate_against_experiment(&eth_dup, &sim_dup, &empty_obs, &score_cfg).unwrap(),
+        score_candidate_against_experiment(&eth_dup2, &sim_dup2, &empty_obs, &score_cfg).unwrap(),
     ];
     normalize_candidate_posteriors(&mut dup_cands, 1.0).unwrap();
     let dup_sugs = suggest_next_2d_experiments(&dup_cands, &[], &sug_cfg).unwrap();
     for s in dup_sugs {
         assert_eq!(
             s.information_gain_bits, 0.0,
-            "identical predictions must yield 0.0 bits for {}",
+            "identical predictions must yield strictly 0.0 bits for {}",
             s.experiment
+        );
+        assert_eq!(
+            s.information_gain_bits.to_bits(),
+            0.0_f64.to_bits(),
+            "information_gain_bits must be positive 0.0 (not -0.0) for {}",
+            s.experiment
+        );
+        assert!(
+            s.rationale.contains("indistinguishable"),
+            "expected indistinguishable rationale for {}, got '{}'",
+            s.experiment,
+            s.rationale
         );
     }
 }
@@ -557,4 +573,144 @@ fn closed_loop_rejects_bad_candidates_and_attaches_idempotently_to_evidence_grap
     let legacy_parsed = EvidenceGraph::from_json_str(&legacy_json)
         .expect("legacy JSON without elucidation_summaries must deserialize");
     assert!(legacy_parsed.elucidation_summaries.is_empty());
+}
+
+#[test]
+fn pentavalent_nitro_normalizes_identically_to_charge_separated_and_hypervalent_non_nitro_stays_rejected(
+) {
+    let sim_cfg = ForwardSimulationConfig::default();
+
+    let pairs = [
+        ("CN(=O)=O", "C[N+](=O)[O-]"),
+        ("c1ccc(cc1)N(=O)=O", "c1ccc(cc1)[N+](=O)[O-]"),
+        (
+            "Cc1c(N(=O)=O)cc(N(=O)=O)cc1N(=O)=O",
+            "Cc1c([N+](=O)[O-])cc([N+](=O)[O-])cc1[N+](=O)[O-]",
+        ),
+    ];
+
+    for (pent, zwit) in pairs {
+        let v_pent = validate_candidate_smiles(pent, None)
+            .unwrap_or_else(|e| panic!("pentavalent nitro {pent} must be accepted: {e}"));
+        let v_zwit = validate_candidate_smiles(zwit, None)
+            .unwrap_or_else(|e| panic!("charge-separated nitro {zwit} must be accepted: {e}"));
+
+        assert_eq!(v_pent.canonical_smiles, v_zwit.canonical_smiles, "{pent}");
+        assert_eq!(v_pent.formula, v_zwit.formula, "{pent}");
+        assert_eq!(v_pent.net_charge, 0, "{pent}");
+        assert_eq!(v_pent.net_charge, v_zwit.net_charge, "{pent}");
+        assert!(
+            (v_pent.exact_mass_da - v_zwit.exact_mass_da).abs() < 1e-12,
+            "{pent}"
+        );
+        assert!((v_pent.rdbe - v_zwit.rdbe).abs() < 1e-12, "{pent}");
+
+        let s_pent = simulate_candidate_spectra(&v_pent, &sim_cfg, None).unwrap();
+        let s_zwit = simulate_candidate_spectra(&v_zwit, &sim_cfg, None).unwrap();
+
+        let h1_pent: Vec<f64> = s_pent.h1_peaks.iter().map(|p| p.shift_ppm).collect();
+        let h1_zwit: Vec<f64> = s_zwit.h1_peaks.iter().map(|p| p.shift_ppm).collect();
+        assert_eq!(h1_pent, h1_zwit, "1H shifts must match for {pent}");
+
+        let c13_pent: Vec<f64> = s_pent.c13_peaks.iter().map(|p| p.shift_ppm).collect();
+        let c13_zwit: Vec<f64> = s_zwit.c13_peaks.iter().map(|p| p.shift_ppm).collect();
+        assert_eq!(c13_pent, c13_zwit, "13C shifts must match for {pent}");
+
+        assert_eq!(s_pent.hsqc_peaks.len(), s_zwit.hsqc_peaks.len(), "{pent}");
+        assert_eq!(s_pent.hmbc_peaks.len(), s_zwit.hmbc_peaks.len(), "{pent}");
+        assert_eq!(s_pent.cosy_peaks.len(), s_zwit.cosy_peaks.len(), "{pent}");
+        for (a, b) in s_pent.hsqc_peaks.iter().zip(s_zwit.hsqc_peaks.iter()) {
+            assert_eq!((a.f2_ppm, a.f1_ppm), (b.f2_ppm, b.f1_ppm), "HSQC {pent}");
+        }
+        for (a, b) in s_pent.hmbc_peaks.iter().zip(s_zwit.hmbc_peaks.iter()) {
+            assert_eq!((a.f2_ppm, a.f1_ppm), (b.f2_ppm, b.f1_ppm), "HMBC {pent}");
+        }
+    }
+
+    // Confirm genuine hypervalent non-nitro species remain strictly rejected.
+    for bad in [
+        "O=O=O",
+        "CC(C)(C)(C)C",
+        "CN(=O)(=O)=O", // hexavalent N
+        "CN(=O)(=O)C",  // pentavalent N with 2 carbons (not nitro)
+        "CO(C)(C)",     // trivalent neutral O
+        "CN(=OC)=O",    // non-terminal oxygen
+    ] {
+        let err = match validate_candidate_smiles(bad, None) {
+            Err(e) => e,
+            Ok(_) => panic!("{bad} must remain rejected"),
+        };
+        assert!(
+            matches!(err, ElucidationError::ValenceViolation { .. }),
+            "expected ValenceViolation for {bad}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn elucidation_loop_ranks_pentavalent_nitro_top1_and_surfaces_rejections_in_summary_note() {
+    let sim_cfg = ForwardSimulationConfig::default();
+    let score_cfg = ScoringConfig::default();
+    let sug_cfg = SuggestionConfig::default();
+
+    let truth_pent = "Cc1ccc(N(=O)=O)cc1";
+    let truth_val = validate_candidate_smiles(truth_pent, None).unwrap();
+    let obs = build_observed_from_sim(truth_pent, &sim_cfg, 0.01, 0.25, true);
+
+    let candidates = vec![
+        truth_pent.to_string(),
+        "Nc1ccc(C(=O)O)cc1".to_string(),
+        "COC(=O)c1cccnc1".to_string(),
+    ];
+    let session = run_elucidation_loop(
+        &candidates,
+        &obs,
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sug_cfg,
+        None,
+    )
+    .expect("elucidation loop must succeed for pentavalent nitro truth");
+
+    assert!(session.rejected_candidates.is_empty());
+    assert_eq!(
+        session.ranked_candidates[0].canonical_smiles,
+        truth_val.canonical_smiles
+    );
+    assert!(
+        session.ranked_candidates[0].posterior_prob > 0.99,
+        "expected strong Top-1 posterior for pentavalent nitro truth, got {}",
+        session.ranked_candidates[0].posterior_prob
+    );
+
+    // Separate run with an invalid decoy verifies summary_note visibly reports rejections.
+    let with_invalid = vec![
+        truth_pent.to_string(),
+        "Nc1ccc(C(=O)O)cc1".to_string(),
+        "CC(C)(C)(C)C".to_string(),
+        "O=O=O".to_string(),
+    ];
+    let session_rej = run_elucidation_loop(
+        &with_invalid,
+        &obs,
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sug_cfg,
+        None,
+    )
+    .expect("elucidation loop must succeed with invalid decoys");
+
+    assert_eq!(session_rej.rejected_candidates.len(), 2);
+    assert!(
+        session_rej.summary_note.contains("rejected"),
+        "summary_note must mention rejected candidates, got: {}",
+        session_rej.summary_note
+    );
+    assert!(
+        session_rej.summary_note.contains("2 candidate(s) rejected"),
+        "summary_note must include rejected count, got: {}",
+        session_rej.summary_note
+    );
 }

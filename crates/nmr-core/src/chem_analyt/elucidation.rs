@@ -214,8 +214,10 @@ pub struct ValidatedCandidate {
 /// Validate a candidate SMILES against standard valence, RDBE, formula, and exact-mass rules.
 ///
 /// Reuses [`AnalytMol::from_smiles`] and [`crate::chem_analyt::mass_props`] directly without
-/// duplicating SMILES or formula parsing. Fails closed on hypervalent neutral atoms
-/// (`C > 4`, `N > 3`, `O > 2`), empty/malformed SMILES, invalid RDBE, and formula/mass mismatches.
+/// duplicating SMILES or formula parsing. Standard pentavalent nitro groups (`R-N(=O)=O`,
+/// `R ∈ {C, N, O, S}`) are normalized internally to charge-separated `R-[N+](=O)[O-]`.
+/// Fails closed on other hypervalent neutral atoms (`C > 4`, `N > 3`, `O > 2`),
+/// empty/malformed SMILES, invalid RDBE, and formula/mass mismatches.
 pub fn validate_candidate_smiles(
     smiles: &str,
     spec: Option<&CandidateValidationSpec>,
@@ -225,10 +227,11 @@ pub fn validate_candidate_smiles(
         return Err(ElucidationError::EmptySmiles);
     }
 
-    let mol = AnalytMol::from_smiles(trimmed).map_err(|message| ElucidationError::ParseError {
-        smiles: trimmed.to_string(),
-        message,
-    })?;
+    let mut mol =
+        AnalytMol::from_smiles(trimmed).map_err(|message| ElucidationError::ParseError {
+            smiles: trimmed.to_string(),
+            message,
+        })?;
 
     if mol.atoms.is_empty() {
         return Err(ElucidationError::ParseError {
@@ -253,6 +256,10 @@ pub fn validate_candidate_smiles(
             });
         }
     }
+
+    // Normalize standard pentavalent nitro groups R-N(=O)=O to zwitterionic R-[N+](=O)[O-]
+    // before valence checking, formula/RDBE derivation, canonicalization, and simulation.
+    normalize_pentavalent_nitro(&mut mol);
 
     // Check per-atom element validity and standard valence (fail-closed on neutral hypervalence).
     let mut num_heavy_atoms = 0usize;
@@ -1400,7 +1407,13 @@ pub fn suggest_next_2d_experiments(
             0.0
         };
 
-        let ig_bits = shannon_mutual_info_from_similarity(&priors, &sim, config.channel_gamma);
+        let raw_ig_bits = shannon_mutual_info_from_similarity(&priors, &sim, config.channel_gamma);
+        // Clamp negative zero and floating-point dust (< 1e-12) strictly to positive 0.0.
+        let ig_bits = if !raw_ig_bits.is_finite() || raw_ig_bits < 1e-12 {
+            0.0
+        } else {
+            raw_ig_bits
+        };
         let distinguishing_peak_pairs = if ig_bits > 0.0 {
             collect_distinguishing_peaks(
                 exp,
@@ -1413,7 +1426,7 @@ pub fn suggest_next_2d_experiments(
             Vec::new()
         };
 
-        let rationale = if ig_bits <= 1e-12 {
+        let rationale = if ig_bits == 0.0 {
             format!(
                 "{exp} predicts indistinguishable cross-peak patterns across the top {k_n} candidates (0.000 bits)."
             )
@@ -1518,13 +1531,13 @@ pub fn run_elucidation_loop(
     let is_degenerate = ranked_candidates.len() >= 2
         && (ranked_candidates[0].posterior_prob - ranked_candidates[1].posterior_prob) < 0.25;
 
-    let summary_note = if let Some(top) = ranked_candidates.first() {
+    let mut summary_note = if let Some(top) = ranked_candidates.first() {
         if let Some(best_exp) = suggestions
             .iter()
             .find(|s| !s.already_acquired && s.information_gain_bits > 0.0)
         {
             format!(
-                "Top candidate: {} (P={:.3}, H={:.3} bits); recommended next 2D experiment: {} ({:.3} bits).",
+                "Top candidate: {} (P={:.3}, H={:.3} bits); recommended next 2D experiment: {} ({:.3} bits)",
                 top.canonical_smiles,
                 top.posterior_prob,
                 posterior_entropy_bits,
@@ -1533,7 +1546,7 @@ pub fn run_elucidation_loop(
             )
         } else {
             format!(
-                "Top candidate: {} (P={:.3}, H={:.3} bits); no unacquired discriminating 2D experiment.",
+                "Top candidate: {} (P={:.3}, H={:.3} bits); no unacquired discriminating 2D experiment",
                 top.canonical_smiles, top.posterior_prob, posterior_entropy_bits
             )
         }
@@ -1543,6 +1556,16 @@ pub fn run_elucidation_loop(
             rejected_candidates.len()
         )
     };
+    if !ranked_candidates.is_empty() {
+        if !rejected_candidates.is_empty() {
+            summary_note.push_str(&format!(
+                "; {} candidate(s) rejected during validation.",
+                rejected_candidates.len()
+            ));
+        } else {
+            summary_note.push('.');
+        }
+    }
 
     Ok(ElucidationSessionResult {
         ranked_candidates,
@@ -1559,6 +1582,58 @@ pub fn run_elucidation_loop(
 // ============================================================================
 // Internal helpers
 // ============================================================================
+
+/// Normalize standard pentavalent nitro groups (`R-N(=O)=O`, `R ∈ {C, N, O, S}`)
+/// to charge-separated zwitterionic form (`R-[N+](=O)[O-]`) so valence checks,
+/// canonicalization, formula/RDBE derivation, and forward simulation agree.
+fn normalize_pentavalent_nitro(mol: &mut AnalytMol) {
+    let adj = mol.adjacency();
+    let mut updates: Vec<(usize, usize, usize)> = Vec::new();
+
+    for (idx, atom) in mol.atoms.iter().enumerate() {
+        if atom.element != "N" || atom.formal_charge != 0 || mol.implicit_h_count(idx) != 0 {
+            continue;
+        }
+        if adj[idx].len() != 3 || mol.bond_order_sum(idx) != 5 {
+            continue;
+        }
+        let mut double_ox: Vec<(usize, usize)> = Vec::new();
+        let mut single_sub_count = 0usize;
+        for &(nb, bi) in &adj[idx] {
+            let bond = &mol.bonds[bi];
+            let nb_atom = &mol.atoms[nb];
+            if !bond.aromatic
+                && bond.order == 2
+                && nb_atom.element == "O"
+                && nb_atom.formal_charge == 0
+                && adj[nb].len() == 1
+                && mol.implicit_h_count(nb) == 0
+            {
+                double_ox.push((nb, bi));
+            } else if !bond.aromatic
+                && bond.order == 1
+                && matches!(nb_atom.element.as_str(), "C" | "N" | "O" | "S")
+            {
+                single_sub_count += 1;
+            }
+        }
+        if double_ox.len() == 2 && single_sub_count == 1 {
+            // Deterministically select one terminal oxygen to carry the negative charge.
+            double_ox.sort_by_key(|&(o_idx, _)| (mol.atoms[o_idx].isotope, o_idx));
+            let (o_neg_idx, o_neg_bi) = double_ox[0];
+            updates.push((idx, o_neg_idx, o_neg_bi));
+        }
+    }
+
+    for (n_idx, o_neg_idx, o_neg_bi) in updates {
+        mol.atoms[n_idx].formal_charge = 1;
+        mol.atoms[n_idx].implicit_h = Some(0);
+        mol.atoms[o_neg_idx].formal_charge = -1;
+        mol.atoms[o_neg_idx].implicit_h = Some(0);
+        mol.bonds[o_neg_bi].order = 1;
+        mol.bonds[o_neg_bi].aromatic = false;
+    }
+}
 
 fn prediction_to_peaks(pred: &NmrPrediction, nucleus: NmrNucleus) -> Vec<SimulatedPeak1D> {
     let mut peaks: Vec<SimulatedPeak1D> = pred
