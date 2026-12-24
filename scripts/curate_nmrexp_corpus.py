@@ -17,7 +17,9 @@ Provenance & Clean-Room Attribution:
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
+import io
 import json
 from pathlib import Path
 import random
@@ -53,6 +55,35 @@ class CorpusValidationError(ValueError):
     """Fail-closed validation error raised on license, schema, or leakage violations."""
 
 
+def read_text_utf8_or_gb18030(path: Path) -> str:
+    """Read text strictly as UTF-8, falling back to GB18030 (NMRexp checked CSVs).
+
+    Fails closed with :class:`CorpusValidationError` on embedded NUL bytes or
+    byte sequences invalid under both UTF-8 and GB18030.
+    """
+    raw = path.read_bytes()
+    if b"\x00" in raw:
+        raise CorpusValidationError(f"{path}: corrupt input contains embedded NUL byte")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            return raw.decode("gb18030")
+        except UnicodeDecodeError as exc:
+            raise CorpusValidationError(
+                f"{path}: failed strict UTF-8 and GB18030 decoding ({exc})"
+            ) from exc
+
+
+def normalize_shift_text(raw: str) -> str:
+    """Normalize GBK/mojibake en-dashes inside experimental NMR shift text to ASCII '-'."""
+    return (
+        raw.replace("\xa8C", "-")
+        .replace("\u00a8C", "-")
+        .replace("\u2013", "-")
+    )
+
+
 def normalize_inchikey14(raw: str) -> str:
     """Validate and extract the 14-character InChIKey connectivity layer.
 
@@ -77,6 +108,8 @@ def normalize_nucleus(raw: str) -> str:
     if not isinstance(raw, str):
         raise CorpusValidationError(f"nucleus must be a string, got {type(raw).__name__}")
     key = raw.strip().lower().replace("-", "")
+    if key.endswith("nmr"):
+        key = key[:-3].strip()
     nuc = _NUCLEUS_MAP.get(key)
     if nuc is None:
         raise CorpusValidationError(
@@ -100,7 +133,7 @@ def load_holdout_inchikeys(path: Optional[Path]) -> Set[str]:
     """Load sealed Holdout C / external test set InChIKey-14 identifiers from TXT or JSON."""
     if path is None:
         return set()
-    text = path.read_text(encoding="utf-8")
+    text = read_text_utf8_or_gb18030(path)
     stripped = text.strip()
     if not stripped:
         return set()
@@ -123,16 +156,25 @@ def load_holdout_inchikeys(path: Optional[Path]) -> Set[str]:
     return {normalize_inchikey14(item) for item in raw_items}
 
 
-def load_records(path: Path) -> List[Dict[str, Any]]:
-    """Load candidate NMRexp records from JSON array or JSONL file."""
-    text = path.read_text(encoding="utf-8")
+def load_records(
+    path: Path,
+    default_license: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Load candidate NMRexp records from JSON array, JSONL, or native NMRexp CSV."""
+    text = read_text_utf8_or_gb18030(path)
     stripped = text.strip()
     if not stripped:
         return []
+    if path.suffix.lower() == ".csv":
+        return _parse_nmrexp_csv_text(text, default_license=default_license)
     if stripped.startswith("["):
         data = json.loads(stripped)
         if not isinstance(data, list):
             raise CorpusValidationError("input JSON must be an array of record objects")
+        if default_license:
+            for obj in data:
+                if isinstance(obj, dict) and not str(obj.get("license", "")).strip():
+                    obj["license"] = default_license
         return data
     records: List[Dict[str, Any]] = []
     for line_no, line in enumerate(text.splitlines(), start=1):
@@ -142,7 +184,57 @@ def load_records(path: Path) -> List[Dict[str, Any]]:
         obj = json.loads(clean)
         if not isinstance(obj, dict):
             raise CorpusValidationError(f"line {line_no}: expected JSON object")
+        if default_license and not str(obj.get("license", "")).strip():
+            obj["license"] = default_license
         records.append(obj)
+    return records
+
+
+def _parse_nmrexp_csv_text(
+    text: str,
+    default_license: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Map native NMRexp CSV columns into canonical curator record dicts."""
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        return []
+    records: List[Dict[str, Any]] = []
+    for row_idx, row in enumerate(reader, start=1):
+        filename = (row.get("Filename") or row.get("filename") or "").strip()
+        raw_record_id = (row.get("record_id") or "").strip()
+        record_id = raw_record_id or (f"{filename}:{row_idx}" if filename else f"row-{row_idx}")
+        smiles = (row.get("SMILES") or row.get("smiles") or "").strip()
+        nucleus = (row.get("NMR_type") or row.get("nucleus") or "").strip()
+        shift_text = normalize_shift_text(
+            (row.get("NMR_shift_text") or row.get("shift_text") or "").strip()
+        )
+        solvent = (row.get("NMR_solvent") or row.get("solvent") or "").strip()
+        frequency = (row.get("NMR_frequency") or row.get("frequency") or "").strip()
+        atom_diff_env = (
+            row.get("Atom_number_diff_env") or row.get("atom_number_diff_env") or ""
+        ).strip()
+        lic = (row.get("license") or "").strip() or (default_license or "").strip()
+        rec: Dict[str, Any] = {
+            "record_id": record_id,
+            "filename": filename,
+            "smiles": smiles,
+            "nucleus": nucleus,
+            "shift_text": shift_text,
+            "solvent": solvent,
+            "frequency": frequency,
+            "atom_number_diff_env": atom_diff_env,
+            "license": lic,
+        }
+        ik14 = (row.get("inchikey14") or "").strip()
+        ik_full = (row.get("inchikey") or row.get("InChIKey") or "").strip()
+        if ik14:
+            rec["inchikey14"] = ik14
+        elif ik_full:
+            rec["inchikey"] = ik_full
+        doi = (row.get("source_doi") or "").strip()
+        if doi:
+            rec["source_doi"] = doi
+        records.append(rec)
     return records
 
 
@@ -186,7 +278,7 @@ def build_manifest(
         doi = str(rec.get("source_doi", CANONICAL_DOI)).strip() or CANONICAL_DOI
         smiles = str(rec.get("smiles", "")).strip()
         solvent = str(rec.get("solvent", "")).strip()
-        entry = {
+        entry: Dict[str, Any] = {
             "record_id": record_id,
             "inchikey14": ik14,
             "nucleus": nucleus,
@@ -195,6 +287,15 @@ def build_manifest(
             "smiles": smiles,
             "solvent": solvent,
         }
+        shift_text_raw = rec.get("shift_text")
+        if shift_text_raw is not None and str(shift_text_raw).strip():
+            entry["shift_text"] = normalize_shift_text(str(shift_text_raw).strip())
+        freq_raw = rec.get("frequency")
+        if freq_raw is not None and str(freq_raw).strip():
+            entry["frequency"] = str(freq_raw).strip()
+        atom_env_raw = rec.get("atom_number_diff_env")
+        if atom_env_raw is not None and str(atom_env_raw).strip():
+            entry["atom_number_diff_env"] = str(atom_env_raw).strip()
         dedup_key = (ik14, nucleus)
         existing = deduped.get(dedup_key)
         if existing is None:
@@ -370,6 +471,85 @@ def run_self_test() -> int:
     else:
         raise AssertionError("holdout validator failed to reject malformed InChIKey-14")
 
+    # 7. GB18030 decoding + en-dash normalization + native NMRexp CSV loading.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        gb_bytes = b"8.52 \xa8C 8.49 (m, 1H)"
+        gb_path = tmp_dir / "gb_sample.txt"
+        gb_path.write_bytes(gb_bytes)
+        decoded_gb = read_text_utf8_or_gb18030(gb_path)
+        assert normalize_shift_text(decoded_gb) == "8.52 - 8.49 (m, 1H)", (
+            f"unexpected GB18030 normalized shift text: {decoded_gb!r}"
+        )
+        assert normalize_shift_text("8.52 \xa8C 8.49 (m, 1H)") == "8.52 - 8.49 (m, 1H)"
+        assert normalize_shift_text("8.52 ¨C 8.49 (m, 1H)") == "8.52 - 8.49 (m, 1H)"
+
+        corrupt_path = tmp_dir / "corrupt.txt"
+        corrupt_path.write_bytes(b"bad\x00bytes")
+        try:
+            read_text_utf8_or_gb18030(corrupt_path)
+        except CorpusValidationError:
+            pass
+        else:
+            raise AssertionError("read_text_utf8_or_gb18030 must reject embedded NUL bytes")
+
+        csv_path = tmp_dir / "nmrexp_sample.csv"
+        csv_header = (
+            "Filename,SMILES,NMR_type,NMR_shift_text,NMR_solvent,"
+            "NMR_frequency,Atom_number_diff_env,inchikey14\n"
+        ).encode("ascii")
+        csv_row = (
+            b"10.1002_test,FC(F)(F)c1ccccc1,19F NMR,"
+            b'"-62.50 \xa8C -62.40 (s, 3F)",CDCl3,376 MHz,1,BSYNRYMUTXBXSQ\n'
+        )
+        csv_path.write_bytes(csv_header + csv_row)
+        csv_records = load_records(csv_path, default_license="CC-BY-4.0")
+        assert len(csv_records) == 1
+        rec = csv_records[0]
+        assert rec["record_id"] == "10.1002_test:1"
+        assert rec["smiles"] == "FC(F)(F)c1ccccc1"
+        assert rec["nucleus"] == "19F NMR"
+        assert rec["shift_text"] == "-62.50 - -62.40 (s, 3F)", f"got {rec['shift_text']!r}"
+        assert rec["solvent"] == "CDCl3"
+        assert rec["frequency"] == "376 MHz"
+        assert rec["atom_number_diff_env"] == "1"
+        assert rec["license"] == "CC-BY-4.0"
+        m_csv = build_manifest(csv_records, holdout)
+        assert m_csv["record_count"] == 1
+        assert m_csv["nucleus_counts"]["19F"] == 1
+
+        # CSV without license column and without default_license must fail closed.
+        csv_no_lic = load_records(csv_path)
+        try:
+            build_manifest(csv_no_lic, holdout)
+        except CorpusValidationError as exc:
+            assert "license audit" in str(exc)
+        else:
+            raise AssertionError("CSV without license or --source-license must fail closed")
+
+        # 8. CLI must require --holdout-inchikeys or explicit --no-holdout.
+        import contextlib
+
+        out_path = tmp_dir / "out.json"
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc_missing_holdout = main(["--input", str(csv_path), "--output", str(out_path)])
+        assert rc_missing_holdout != 0, "CLI must fail when neither holdout flag is supplied"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_no_holdout = main(
+                [
+                    "--input",
+                    str(csv_path),
+                    "--output",
+                    str(out_path),
+                    "--source-license",
+                    "CC-BY-4.0",
+                    "--no-holdout",
+                ]
+            )
+        assert rc_no_holdout == 0, "CLI must succeed with explicit --no-holdout"
+
     print(
         f"curate_nmrexp_corpus.py --self-test PASSED "
         f"(format={MANIFEST_FORMAT}, records={m1['record_count']}, "
@@ -382,12 +562,27 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Build a license-audited NMREXP-CORPUS-MANIFEST-V1 with InChIKey-14 firewall."
     )
-    parser.add_argument("--input", type=Path, help="Input JSON array or JSONL file of NMRexp records")
+    parser.add_argument(
+        "--input",
+        type=Path,
+        help="Input JSON array, JSONL, or native NMRexp CSV file (UTF-8 or GB18030)",
+    )
     parser.add_argument(
         "--holdout-inchikeys",
         type=Path,
         default=None,
-        help="Optional TXT/JSON file of sealed Holdout C InChIKey-14 values to block",
+        help="TXT/JSON file of sealed Holdout C InChIKey-14 values to block (required unless --no-holdout)",
+    )
+    parser.add_argument(
+        "--no-holdout",
+        action="store_true",
+        help="Explicitly acknowledge building a manifest without a Holdout C firewall",
+    )
+    parser.add_argument(
+        "--source-license",
+        type=str,
+        default=None,
+        help="Explicit license applied to input rows lacking a 'license' column (e.g. CC-BY-4.0)",
     )
     parser.add_argument("--output", type=Path, help="Output manifest JSON path")
     parser.add_argument(
@@ -405,8 +600,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.input is None or args.output is None:
         print("error: --input and --output are required unless --self-test is set", file=sys.stderr)
         return 2
+    if args.holdout_inchikeys is not None and args.no_holdout:
+        print(
+            "error: --holdout-inchikeys and --no-holdout are mutually exclusive",
+            file=sys.stderr,
+        )
+        return 2
+    if args.holdout_inchikeys is None and not args.no_holdout:
+        print(
+            "error: --holdout-inchikeys <path> is required to enforce the fail-closed "
+            "leakage firewall (pass --no-holdout to explicitly acknowledge no holdout set)",
+            file=sys.stderr,
+        )
+        return 2
     try:
-        records = load_records(args.input)
+        records = load_records(args.input, default_license=args.source_license)
         holdout = load_holdout_inchikeys(args.holdout_inchikeys)
         manifest = build_manifest(records, holdout)
     except (CorpusValidationError, OSError, json.JSONDecodeError) as exc:

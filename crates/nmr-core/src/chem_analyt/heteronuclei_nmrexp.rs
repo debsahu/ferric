@@ -196,7 +196,8 @@ pub struct HeteroCoupling {
     pub label: String,
 }
 
-/// Predicted chemical shift, calibrated uncertainty, and *J*-couplings for one heteronucleus site.
+/// Predicted chemical shift, literature-estimate uncertainty (uncalibrated pre-training),
+/// and *J*-couplings for one heteronucleus site.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HeteroShiftPrediction {
     pub nucleus: HeteroNucleus,
@@ -215,8 +216,8 @@ pub struct HeteroShiftPrediction {
 // 1. Multi-Nucleus Literature Shift & J-Coupling Predictors
 // ============================================================================
 
-/// Predict chemical shifts, calibrated `±σ` uncertainties, and characteristic *J*-couplings
-/// for all atoms of `nucleus` (`19F`, `31P`, `11B`, `29Si`) in `mol`.
+/// Predict chemical shifts, literature-estimate `±σ` uncertainties (uncalibrated pre-training),
+/// and characteristic *J*-couplings for all atoms of `nucleus` (`19F`, `31P`, `11B`, `29Si`) in `mol`.
 pub fn predict_heteronucleus_shifts(
     mol: &AnalytMol,
     nucleus: HeteroNucleus,
@@ -413,13 +414,13 @@ fn predict_f19_site(
                 .filter(|&&(x, _)| mol.atoms[x].element == "F")
                 .count();
             let (shift, sigma, j_pf, label) = if p_f_count >= 6 {
-                (-72.0, 4.0, 710.0, "PF6-")
+                (-72.0, 6.0, 710.0, "PF6-")
             } else if p_f_count == 5 {
-                (-66.0, 12.0, 930.0, "PF5")
+                (-66.0, 15.0, 930.0, "PF5")
             } else if p_f_count == 3 {
-                (-34.0, 12.0, 1400.0, "PF3")
+                (-34.0, 15.0, 1400.0, "PF3")
             } else {
-                (-68.0, 20.0, 820.0, "P-F")
+                (-68.0, 25.0, 820.0, "P-F")
             };
             couplings.push(HeteroCoupling {
                 j_hz: j_pf,
@@ -437,9 +438,9 @@ fn predict_f19_site(
                 .filter(|&&(x, _)| mol.atoms[x].element == "F")
                 .count();
             if b_f_count >= 4 || nb_atom.formal_charge < 0 {
-                (-151.0, 4.0, "BF4-".to_string())
+                (-151.0, 8.0, "BF4-".to_string())
             } else {
-                (-131.0, 12.0, "BF3-complex".to_string())
+                (-131.0, 16.0, "BF3-complex".to_string())
             }
         }
         "S" => {
@@ -448,9 +449,9 @@ fn predict_f19_site(
                 .filter(|&&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2)
                 .count();
             if o_dbl_count >= 2 {
-                (60.0, 8.0, "R-SO2F".to_string())
+                (60.0, 15.0, "R-SO2F".to_string())
             } else {
-                (35.0, 20.0, "S-F".to_string())
+                (35.0, 25.0, "S-F".to_string())
             }
         }
         "Si" => (-155.0, 18.0, "Si-F".to_string()),
@@ -515,7 +516,7 @@ fn predict_f19_site(
                         label: "3J(H,F)".to_string(),
                     });
                 }
-                (shift, 5.5, "Ar-F".to_string())
+                (shift, 18.0, "Ar-F".to_string())
             } else if f_on_c >= 3 {
                 let adj_arom = adj[nb].iter().any(|&(x, _)| {
                     x != idx
@@ -529,13 +530,13 @@ fn predict_f19_site(
                     .iter()
                     .any(|&(x, _)| x != idx && mol.atoms[x].element == "O");
                 let (shift, sigma, j_cf, label) = if adj_arom {
-                    (-62.5, 2.5, 271.0, "Ar-CF3")
+                    (-62.5, 8.0, 271.0, "Ar-CF3")
                 } else if adj_o {
-                    (-60.5, 4.0, 265.0, "O-CF3")
+                    (-60.5, 10.0, 265.0, "O-CF3")
                 } else if adj_carbonyl {
-                    (-75.5, 4.0, 274.0, "CF3-C=O")
+                    (-75.5, 10.0, 274.0, "CF3-C=O")
                 } else {
-                    (-69.0, 6.0, 272.0, "alkyl-CF3")
+                    (-69.0, 18.0, 272.0, "alkyl-CF3")
                 };
                 couplings.push(HeteroCoupling {
                     j_hz: j_cf,
@@ -588,7 +589,7 @@ fn predict_f19_site(
                     });
                 }
                 let label = if c_h_count >= 1 { "CHF2" } else { "CF2" };
-                (-122.0, 12.0, label.to_string())
+                (-122.0, 20.0, label.to_string())
             } else if has_c_double {
                 couplings.push(HeteroCoupling {
                     j_hz: 260.0,
@@ -608,14 +609,14 @@ fn predict_f19_site(
                         label: "2J(H,F)".to_string(),
                     });
                 }
-                (-125.0, 18.0, "vinyl-F".to_string())
+                (-125.0, 25.0, "vinyl-F".to_string())
             } else {
                 // Aliphatic monofluoride: CH3F, CH2F, CHF, tertiary C-F.
                 let (shift, sigma, j_cf, j_2hf, j_3hf, label) = match c_h_count {
-                    3 => (-222.0, 8.0, 162.0, 46.5, 0.0, "CH3F"),
-                    2 => (-214.0, 10.0, 168.0, 47.5, 24.0, "CH2F"),
-                    1 => (-176.0, 14.0, 180.0, 48.0, 21.0, "CHF"),
-                    _ => (-145.0, 16.0, 188.0, 0.0, 19.0, "C(quat)-F"),
+                    3 => (-222.0, 12.0, 162.0, 46.5, 0.0, "CH3F"),
+                    2 => (-214.0, 15.0, 168.0, 47.5, 24.0, "CH2F"),
+                    1 => (-176.0, 20.0, 180.0, 48.0, 21.0, "CHF"),
+                    _ => (-145.0, 24.0, 188.0, 0.0, 19.0, "C(quat)-F"),
                 };
                 couplings.push(HeteroCoupling {
                     j_hz: j_cf,
@@ -726,7 +727,7 @@ fn predict_p31_site(
             multiplicity_count: n_f,
             label: "1J(P,F)".to_string(),
         });
-        (-144.0, 2.5, "PF6-".to_string(), true)
+        (-144.0, 5.0, "PF6-".to_string(), true)
     } else if n_f == 5 {
         couplings.push(HeteroCoupling {
             j_hz: 930.0,
@@ -736,7 +737,7 @@ fn predict_p31_site(
             multiplicity_count: n_f,
             label: "1J(P,F)".to_string(),
         });
-        (-80.0, 10.0, "PF5".to_string(), true)
+        (-80.0, 14.0, "PF5".to_string(), true)
     } else if n_f == 3 && n_o_double == 0 {
         couplings.push(HeteroCoupling {
             j_hz: 1400.0,
@@ -746,18 +747,18 @@ fn predict_p31_site(
             multiplicity_count: n_f,
             label: "1J(P,F)".to_string(),
         });
-        (97.0, 12.0, "PF3".to_string(), false)
+        (97.0, 16.0, "PF3".to_string(), false)
     } else if n_o_double >= 1 {
         if n_o_single >= 3 {
             let shift = (0.0_f64 + 0.4 * (n_oh as f64)).clamp(-5.0, 5.0);
             let label = if n_oh == n_o_single { "H3PO4" } else { "PO4R3" };
-            (shift, 3.5, label.to_string(), true)
+            (shift, 6.0, label.to_string(), true)
         } else if n_o_single == 2 && n_c == 1 {
-            (25.0, 6.0, "phosphonate".to_string(), true)
+            (25.0, 14.0, "phosphonate".to_string(), true)
         } else if n_o_single == 2 && h_count >= 1 {
-            (7.0, 6.0, "H-phosphonate".to_string(), true)
+            (7.0, 10.0, "H-phosphonate".to_string(), true)
         } else if n_o_single == 1 && n_c == 2 {
-            (42.0, 7.5, "phosphinate".to_string(), true)
+            (42.0, 15.0, "phosphinate".to_string(), true)
         } else if n_c == 3 {
             let shift = if n_arom_c == 3 {
                 29.0
@@ -767,20 +768,20 @@ fn predict_p31_site(
                 44.0
             };
             let label = if n_arom_c == 3 { "Ph3P=O" } else { "R3P=O" };
-            (shift, 6.0, label.to_string(), true)
+            (shift, 14.0, label.to_string(), true)
         } else {
-            (32.0, 15.0, "P=O".to_string(), true)
+            (32.0, 20.0, "P=O".to_string(), true)
         }
     } else if n_s_double >= 1 {
-        (45.0, 12.0, "R3P=S".to_string(), true)
+        (45.0, 18.0, "R3P=S".to_string(), true)
     } else if n_o_single >= 3 {
-        (140.0, 6.0, "P(OR)3".to_string(), false)
+        (140.0, 12.0, "P(OR)3".to_string(), false)
     } else if n_o_single == 2 && n_c >= 1 {
-        (160.0, 12.0, "RP(OR)2".to_string(), false)
+        (160.0, 18.0, "RP(OR)2".to_string(), false)
     } else if n_o_single == 1 && n_c >= 2 {
-        (112.0, 14.0, "R2POR".to_string(), false)
+        (112.0, 18.0, "R2POR".to_string(), false)
     } else if charge > 0 && n_c >= 4 {
-        (22.0, 7.0, "PR4+".to_string(), true)
+        (22.0, 12.0, "PR4+".to_string(), true)
     } else if n_c >= 3 {
         let shift = if n_arom_c == 3 {
             -5.5
@@ -792,11 +793,11 @@ fn predict_p31_site(
             -26.0
         };
         let label = if n_arom_c == 3 { "PPh3" } else { "PR3" };
-        (shift, 8.0, label.to_string(), false)
+        (shift, 16.0, label.to_string(), false)
     } else if h_count > 0 && n_c >= 1 {
-        (-45.0, 18.0, "RPH2/R2PH".to_string(), false)
+        (-45.0, 25.0, "RPH2/R2PH".to_string(), false)
     } else {
-        (0.0, 35.0, "P(generic)".to_string(), false)
+        (0.0, 65.0, "P(generic)".to_string(), false)
     };
 
     if h_count > 0 {
@@ -884,7 +885,7 @@ fn predict_b11_site(
     }
 
     let (shift_ppm, sigma_ppm, env_label) = if h_count >= 4 {
-        (-40.0, 2.5, "BH4-".to_string())
+        (-40.0, 4.0, "BH4-".to_string())
     } else if n_f >= 4 {
         couplings.push(HeteroCoupling {
             j_hz: 1.4,
@@ -894,7 +895,7 @@ fn predict_b11_site(
             multiplicity_count: n_f,
             label: "1J(B,F)".to_string(),
         });
-        (-1.2, 1.5, "BF4-".to_string())
+        (-1.2, 3.0, "BF4-".to_string())
     } else if n_f == 3 {
         couplings.push(HeteroCoupling {
             j_hz: 14.5,
@@ -904,25 +905,25 @@ fn predict_b11_site(
             multiplicity_count: n_f,
             label: "1J(B,F)".to_string(),
         });
-        (0.0, 2.5, "BF3-complex".to_string())
+        (0.0, 6.0, "BF3-complex".to_string())
     } else if n_c == 1 && n_o == 2 {
         if n_oh == 2 {
             let shift = if n_arom_c == 1 { 28.5 } else { 32.0 };
-            (shift, 3.0, "RB(OH)2".to_string())
+            (shift, 5.0, "RB(OH)2".to_string())
         } else {
             let shift = if n_arom_c == 1 { 30.5 } else { 33.5 };
-            (shift, 3.0, "RB(OR)2".to_string())
+            (shift, 6.0, "RB(OR)2".to_string())
         }
     } else if n_o == 3 && n_c == 0 {
-        (18.5, 2.5, "B(OR)3/B(OH)3".to_string())
+        (18.5, 5.0, "B(OR)3/B(OH)3".to_string())
     } else if n_c == 3 && n_o == 0 {
-        (82.0, 10.0, "BR3".to_string())
+        (82.0, 16.0, "BR3".to_string())
     } else if charge < 0 && h_count > 0 {
-        (-18.0, 12.0, "RBH-ate".to_string())
+        (-18.0, 16.0, "RBH-ate".to_string())
     } else if h_count > 0 {
-        (15.0, 15.0, "hydroborane".to_string())
+        (15.0, 18.0, "hydroborane".to_string())
     } else {
-        (25.0, 25.0, "B(generic)".to_string())
+        (25.0, 30.0, "B(generic)".to_string())
     };
 
     if h_count > 0 {
@@ -952,6 +953,44 @@ fn predict_b11_site(
     }
 }
 
+fn smallest_ring_size_containing(
+    adj: &[Vec<(usize, usize)>],
+    start: usize,
+    max_size: usize,
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for &(first_nb, first_bi) in &adj[start] {
+        // BFS from first_nb back to start without reusing edge first_bi.
+        let mut dist = vec![usize::MAX; adj.len()];
+        let mut queue = std::collections::VecDeque::new();
+        dist[first_nb] = 1;
+        queue.push_back(first_nb);
+        while let Some(u) = queue.pop_front() {
+            let d = dist[u];
+            if d >= max_size {
+                continue;
+            }
+            for &(v, bi) in &adj[u] {
+                if bi == first_bi {
+                    continue;
+                }
+                if v == start {
+                    let cyc_len = d + 1;
+                    if cyc_len <= max_size && best.is_none_or(|b| cyc_len < b) {
+                        best = Some(cyc_len);
+                    }
+                    break;
+                }
+                if dist[v] == usize::MAX {
+                    dist[v] = d + 1;
+                    queue.push_back(v);
+                }
+            }
+        }
+    }
+    best
+}
+
 fn predict_si29_site(
     mol: &AnalytMol,
     adj: &[Vec<(usize, usize)>],
@@ -965,6 +1004,8 @@ fn predict_si29_site(
     let mut n_c = 0usize;
     let mut n_me = 0usize;
     let mut n_arom_c = 0usize;
+    let mut n_alkyne_c = 0usize;
+    let mut n_si = 0usize;
     let mut n_f = 0usize;
     let mut n_cl = 0usize;
     let mut c_atoms = Vec::new();
@@ -973,10 +1014,16 @@ fn predict_si29_site(
     for &(nb, _) in &adj[idx] {
         match mol.atoms[nb].element.as_str() {
             "O" => n_o += 1,
+            "Si" => n_si += 1,
             "C" => {
                 n_c += 1;
                 c_atoms.push(nb);
-                if arom_atoms.get(nb).copied().unwrap_or(false) {
+                let has_triple = adj[nb]
+                    .iter()
+                    .any(|&(x, bi)| x != idx && mol.bonds[bi].order == 3);
+                if has_triple {
+                    n_alkyne_c += 1;
+                } else if arom_atoms.get(nb).copied().unwrap_or(false) {
                     n_arom_c += 1;
                 } else if count_heavy_neighbors(mol, adj, nb) == 1 && mol.total_h_count(nb) == 3 {
                     n_me += 1;
@@ -991,20 +1038,38 @@ fn predict_si29_site(
         }
     }
 
+    let silacycle_size = smallest_ring_size_containing(adj, idx, 6);
+
     let (shift_ppm, sigma_ppm, j_sic, j_2sih, env_label) = if n_o >= 4 {
-        (-92.0, 9.0, 0.0, 0.0, "Si(OR)4".to_string())
+        (-92.0, 14.0, 0.0, 0.0, "Si(OR)4".to_string())
     } else if n_o == 3 && n_c == 1 {
-        (-52.0, 9.0, 95.0, 7.8, "RSi(OR)3".to_string())
+        (-52.0, 15.0, 95.0, 7.8, "RSi(OR)3".to_string())
     } else if n_o == 2 && n_c == 2 {
-        (-20.0, 4.0, 74.0, 7.5, "R2SiO2".to_string())
+        (-20.0, 12.0, 74.0, 7.5, "R2SiO2".to_string())
     } else if n_o == 1 && n_c == 3 {
-        (17.5, 4.5, 58.0, 7.0, "R3Si-O".to_string())
+        (17.5, 15.0, 58.0, 7.0, "R3Si-O".to_string())
     } else if n_c == 4 && n_me == 4 {
-        (0.0, 0.8, 50.2, 6.6, "SiMe4".to_string())
-    } else if n_c == 4 && n_arom_c > 0 {
-        (-5.0, 5.0, 64.0, 6.9, "Ar-SiR3".to_string())
+        (0.0, 1.0, 50.2, 6.6, "SiMe4".to_string())
+    } else if n_o == 0 && n_f == 0 && n_cl == 0 && n_alkyne_c >= 1 {
+        // Silyl-alkyne (-C#C-SiR3): Marsmann (1981), Me3Si-C#CR ≈ -18 ppm;
+        // bulkier iPr3Si / hydrido-silyl-alkynes span ~-2 to -59 ppm.
+        (-18.0, 15.0, 82.0, 6.8, "R3Si-alkyne".to_string())
+    } else if n_o == 0 && n_f == 0 && n_cl == 0 && n_si >= 1 {
+        // Disilane / polysilane (Si-Si): Marsmann (1981), Me3Si-SiMe3 ≈ -19.8 ppm.
+        (-20.0, 20.0, 52.0, 6.6, "Si-Si".to_string())
+    } else if n_o == 0
+        && n_f == 0
+        && n_cl == 0
+        && silacycle_size.is_some_and(|s| (4..=6).contains(&s))
+    {
+        // 4/5/6-membered silacycle: Marsmann (1981), typical range -12 to -28 ppm
+        // (up to +6 ppm for strained/hydrido 5-rings).
+        (-14.0, 18.0, 58.0, 6.8, "silacycle".to_string())
+    } else if n_c >= 3 && n_arom_c > 0 && n_o == 0 && n_f == 0 && n_cl == 0 {
+        // Aryl-substituted silanes (Ar-SiR3 / Ar2SiHR): Marsmann (1981), -4 to -33 ppm.
+        (-8.0, 14.0, 64.0, 6.9, "Ar-SiR3".to_string())
     } else if n_c >= 3 && n_o == 0 && n_f == 0 && n_cl == 0 {
-        (4.5, 5.0, 52.0, 6.8, "R3Si-".to_string())
+        (2.0, 12.0, 52.0, 6.8, "R3Si-".to_string())
     } else if n_f >= 1 {
         couplings.push(HeteroCoupling {
             j_hz: 275.0,
@@ -1014,11 +1079,11 @@ fn predict_si29_site(
             multiplicity_count: n_f,
             label: "1J(Si,F)".to_string(),
         });
-        (31.0, 12.0, 56.0, 7.2, "Si-F".to_string())
+        (31.0, 18.0, 56.0, 7.2, "Si-F".to_string())
     } else if n_cl >= 1 {
-        (30.0, 10.0, 58.0, 7.2, "Si-Cl".to_string())
+        (30.0, 16.0, 58.0, 7.2, "Si-Cl".to_string())
     } else {
-        (0.0, 25.0, 52.0, 6.8, "Si(generic)".to_string())
+        (0.0, 40.0, 52.0, 6.8, "Si(generic)".to_string())
     };
 
     if h_count > 0 {
@@ -1304,6 +1369,10 @@ pub fn load_nmrexp_bundle_lazy_from_cache_dir(
 // ============================================================================
 
 /// Predicted nucleus site supplied to the Hungarian unassigned-peak matcher.
+///
+/// Note: `sigma_ppm` is retained as uncalibrated literature-estimate metadata; the current
+/// assignment cost uses `|δ_pred - δ_exp| / shift_tolerance_ppm` plus discrete mismatch
+/// penalties rather than σ-normalized z-scores.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PeakSitePrediction {
     pub site_id: String,
