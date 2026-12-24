@@ -4,8 +4,8 @@
 use eframe::egui;
 use nmr_core::project::{load_project_bytes, save_project_bytes, ProjectKind, StorageMode};
 use nmr_core::reaction_monitor::{
-    synthesize_five_component_reaction, synthesize_stationary_control, KineticModelKind, RoiSpec,
-    SpeciesRole, SyntheticReactionConfig,
+    synthesize_five_component_reaction, synthesize_stationary_control, KineticModelKind,
+    PeakTrendKind, RoiSpec, SpeciesRole, SyntheticReactionConfig,
 };
 use nmr_core::session::WorkbenchSessionState;
 use nmr_gui::chem_canvas::ChemDrawPanel;
@@ -16,8 +16,8 @@ use nmr_gui::project_bridge::{
     WorkbenchCaptureOptions,
 };
 use nmr_gui::reaction_panel::{
-    quick_detect_stack1d_drift, render_reaction_panel, ReactionPanelState, ReactionPanelTab,
-    SpectrumDisplayMode,
+    kinetic_model_label, quick_detect_stack1d_drift, render_reaction_panel, ReactionPanelState,
+    ReactionPanelTab, SpectrumDisplayMode, ALL_KINETIC_MODELS,
 };
 use nmr_gui::stack1d_panel::{render_stack1d_panel, Stack1dState, Trace1d};
 use nmr_gui::workbench_mode::apply_type_scale;
@@ -287,6 +287,71 @@ fn test_command_palette_finds_reaction_monitoring_studio() {
     assert_eq!(hits[0].command.title, "Reaction Monitoring Studio");
 }
 
+fn collect_texts_and_min_font(shapes: &[egui::epaint::ClippedShape]) -> (Vec<String>, f32) {
+    let mut texts = Vec::new();
+    let mut min_font = f32::INFINITY;
+    fn visit(shape: &egui::Shape, texts: &mut Vec<String>, min_font: &mut f32) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let txt = t.galley.job.text.clone();
+                if !txt.is_empty() {
+                    texts.push(txt);
+                }
+                for sec in &t.galley.job.sections {
+                    if sec.format.font_id.size.is_finite() && sec.format.font_id.size > 0.0 {
+                        *min_font = (*min_font).min(sec.format.font_id.size);
+                    }
+                }
+            }
+            egui::Shape::Vec(children) => {
+                for ch in children {
+                    visit(ch, texts, min_font);
+                }
+            }
+            _ => {}
+        }
+    }
+    for cs in shapes {
+        visit(&cs.shape, &mut texts, &mut min_font);
+    }
+    (texts, min_font)
+}
+
+fn run_ui_frame_out<F: FnMut(&mut egui::Ui)>(
+    ctx: &egui::Context,
+    w: f32,
+    h: f32,
+    mut f: F,
+) -> Vec<egui::epaint::ClippedShape> {
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+    let raw = egui::RawInput {
+        screen_rect: Some(rect),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        apply_type_scale(ui.ctx());
+        egui::CentralPanel::default().show(ui, |ui| f(ui));
+    });
+    out.textures_delta.clear();
+    out.shapes
+}
+
+fn has_convex_polygon_with_tilt(shapes: &[egui::epaint::ClippedShape]) -> bool {
+    fn visit(shape: &egui::Shape) -> bool {
+        match shape {
+            egui::Shape::Path(p) => {
+                p.closed
+                    && p.points.len() == 4
+                    && (p.points[0].x - p.points[3].x).abs() > 1.0
+                    && (p.points[0].y - p.points[3].y).abs() > 1.0
+            }
+            egui::Shape::Vec(children) => children.iter().any(visit),
+            _ => false,
+        }
+    }
+    shapes.iter().any(|cs| visit(&cs.shape))
+}
+
 #[test]
 fn test_headless_render_all_tabs_and_display_modes() {
     let mut panel = ReactionPanelState::new();
@@ -306,4 +371,255 @@ fn test_headless_render_all_tabs_and_display_modes() {
         let _ = render_reaction_panel(ui, &mut panel, 5);
     });
     assert!(panel.last_canvas_rect.is_some());
+}
+
+#[test]
+fn test_i2_warnings_banner_dedup_and_html_dossier() {
+    let mut panel = ReactionPanelState::new();
+    panel.load_demo_five_component().expect("load demo");
+    // Fit a misspecified model (ConsecutiveFirstOrder on A+B->I->P) to trigger warnings.
+    panel
+        .fit_selected_model(KineticModelKind::ConsecutiveFirstOrder)
+        .expect("misspecified consecutive fit");
+    // Also inject a synthetic duplicate + XML-special warning to test dedup & escaping.
+    let xml_warn = "Check <A> & \"B\" shift alignment".to_string();
+    if let Some(ref mut s) = panel.series {
+        s.warnings.push(xml_warn.clone());
+    }
+    if let Some(ref mut d) = panel.drift_report {
+        d.warnings.push(xml_warn.clone());
+    }
+
+    let warnings = panel.collected_warnings();
+    assert!(
+        !warnings.is_empty(),
+        "expected warnings on misspecified fit / injected warning"
+    );
+    assert_eq!(
+        warnings.iter().filter(|w| *w == &xml_warn).count(),
+        1,
+        "collected_warnings must deduplicate repeated messages"
+    );
+    // Fit a clearly misspecified parametric model (ZeroOrder on A+B->I->P) to trigger lack-of-fit warning.
+    panel
+        .fit_selected_model(KineticModelKind::ZeroOrder)
+        .expect("ZeroOrder fit on reacting mixture");
+    let lof_warnings = panel.collected_warnings();
+    assert!(
+        lof_warnings
+            .iter()
+            .any(|w| w.to_ascii_lowercase().contains("lack of fit")),
+        "expected lack-of-fit warning when fitting ZeroOrder to A+B->I->P demo: {lof_warnings:?}"
+    );
+
+    let ctx = egui::Context::default();
+    for tab in [ReactionPanelTab::Overview, ReactionPanelTab::Kinetics] {
+        panel.active_tab = tab;
+        let shapes = run_ui_frame_out(&ctx, 1280.0, 900.0, |ui| {
+            let _ = render_reaction_panel(ui, &mut panel, 5);
+        });
+        let (texts, min_font) = collect_texts_and_min_font(&shapes);
+        assert!(
+            texts.iter().any(|t| t.contains("Warnings (")),
+            "tab {tab:?} must render Warnings banner, got {:?}",
+            texts
+                .iter()
+                .filter(|t| t.contains("Warn"))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            min_font >= 11.0 - 1e-3,
+            "tab {tab:?} violated 11px font floor: {min_font}"
+        );
+    }
+
+    let html = panel.render_html_dossier();
+    assert!(
+        html.contains("<h2>Warnings</h2>"),
+        "HTML dossier must include <h2>Warnings</h2> section"
+    );
+    assert!(
+        html.contains("Check &lt;A&gt; &amp; &quot;B&quot; shift alignment"),
+        "HTML dossier warnings must be XML-escaped"
+    );
+    assert!(
+        html.contains("Wald 95% CI"),
+        "HTML dossier must label CI column as Wald 95% CI"
+    );
+}
+
+#[test]
+fn test_i3_stationary_control_selects_no_reaction_and_banner() {
+    assert_eq!(ALL_KINETIC_MODELS.len(), 8);
+    assert!(ALL_KINETIC_MODELS.contains(&KineticModelKind::NoReaction));
+    assert!(kinetic_model_label(KineticModelKind::NoReaction).contains("No Reaction"));
+
+    let mut panel = ReactionPanelState::new();
+    assert_eq!(panel.concentration_unit, "a.u.", "N1 default unit is a.u.");
+
+    panel
+        .load_demo_stationary_control()
+        .expect("load stationary control");
+    panel
+        .recompute_kinetics()
+        .expect("fit & rank all models on stationary control");
+    assert_eq!(
+        panel.selected_model,
+        Some(KineticModelKind::NoReaction),
+        "stationary control should select NoReaction null model, got {:?}",
+        panel.selected_model
+    );
+    assert!(panel.is_stationary_or_no_reaction());
+
+    let ctx = egui::Context::default();
+    for tab in [ReactionPanelTab::Overview, ReactionPanelTab::Kinetics] {
+        panel.active_tab = tab;
+        let shapes = run_ui_frame_out(&ctx, 1280.0, 900.0, |ui| {
+            let _ = render_reaction_panel(ui, &mut panel, 0);
+        });
+        let (texts, min_font) = collect_texts_and_min_font(&shapes);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("No Reaction") && t.contains("Stationary")),
+            "tab {tab:?} must show No Reaction / Stationary banner, got {texts:?}"
+        );
+        assert!(
+            min_font >= 11.0 - 1e-3,
+            "tab {tab:?} violated 11px font floor: {min_font}"
+        );
+    }
+}
+
+#[test]
+fn test_i4_axes_legend_residual_header_tilted_waterfall_and_q_turn() {
+    let mut panel = ReactionPanelState::new();
+    panel.load_demo_five_component().expect("load demo");
+    let ctx = egui::Context::default();
+
+    // 1. Waterfall Spectra tab must draw tilt-skewed ROI parallelograms
+    panel.active_tab = ReactionPanelTab::Spectra;
+    panel.display_mode = SpectrumDisplayMode::Waterfall;
+    panel.waterfall_tilt_px = 12.0;
+    let wf_shapes = run_ui_frame_out(&ctx, 1280.0, 900.0, |ui| {
+        let _ = render_reaction_panel(ui, &mut panel, 5);
+    });
+    assert!(
+        has_convex_polygon_with_tilt(&wf_shapes),
+        "Waterfall mode must render tilt-skewed parallelogram ROI bands"
+    );
+    let (_, wf_min_font) = collect_texts_and_min_font(&wf_shapes);
+    assert!(
+        wf_min_font >= 11.0 - 1e-3,
+        "Waterfall min font {wf_min_font}"
+    );
+
+    // 2. Heatmap Spectra tab renders cleanly
+    panel.display_mode = SpectrumDisplayMode::Heatmap;
+    let hm_shapes = run_ui_frame_out(&ctx, 1280.0, 900.0, |ui| {
+        let _ = render_reaction_panel(ui, &mut panel, 5);
+    });
+    let (_, hm_min_font) = collect_texts_and_min_font(&hm_shapes);
+    assert!(hm_min_font >= 11.0 - 1e-3, "Heatmap min font {hm_min_font}");
+
+    // 3. Kinetics tab: labelled axes (duration=1200s -> Time (min)), Conc (mM), Legend, Wald 95% CI,
+    //    and residual title strictly above residual circle markers.
+    panel.active_tab = ReactionPanelTab::Kinetics;
+    let kin_shapes = run_ui_frame_out(&ctx, 1280.0, 1000.0, |ui| {
+        let _ = render_reaction_panel(ui, &mut panel, 5);
+    });
+    let (kin_texts, kin_min_font) = collect_texts_and_min_font(&kin_shapes);
+    assert!(
+        kin_min_font >= 11.0 - 1e-3,
+        "Kinetics min font {kin_min_font}"
+    );
+    assert!(
+        kin_texts.iter().any(|t| t == "Time (min)"),
+        "expected Time (min) axis label when duration > 300s"
+    );
+    assert!(
+        kin_texts.iter().any(|t| t.contains("Conc (mM)")),
+        "expected Conc (mM) axis label on 5-comp demo"
+    );
+    assert!(
+        kin_texts.iter().any(|t| t.contains("Legend:")),
+        "expected species legend on kinetics plot"
+    );
+    assert!(
+        kin_texts.iter().any(|t| t == "Wald 95% CI"),
+        "expected Wald 95% CI column header"
+    );
+    // Residual header title must sit above every residual dot (y_title_bottom < y_dot_top)
+    let mut res_title_bottom: Option<f32> = None;
+    let mut res_circle_min_y = f32::INFINITY;
+    for cs in &kin_shapes {
+        if let egui::Shape::Text(t) = &cs.shape {
+            if t.galley.job.text.starts_with("Residuals (") {
+                res_title_bottom = Some(t.pos.y + t.galley.rect.height());
+            }
+        }
+    }
+    if let Some(title_bot) = res_title_bottom {
+        for cs in &kin_shapes {
+            if let egui::Shape::Circle(c) = &cs.shape {
+                if (c.radius - 2.4).abs() < 0.05 {
+                    res_circle_min_y = res_circle_min_y.min(c.center.y - c.radius);
+                }
+            }
+        }
+        assert!(
+            res_circle_min_y >= title_bot - 0.5,
+            "residual data points (min_y={res_circle_min_y}) must not overlap residual title (bottom={title_bot})"
+        );
+    }
+
+    // 4. Overview tab also renders labelled axes & legend
+    panel.active_tab = ReactionPanelTab::Overview;
+    let ov_shapes = run_ui_frame_out(&ctx, 1280.0, 1000.0, |ui| {
+        let _ = render_reaction_panel(ui, &mut panel, 5);
+    });
+    let (ov_texts, ov_min_font) = collect_texts_and_min_font(&ov_shapes);
+    assert!(
+        ov_min_font >= 11.0 - 1e-3,
+        "Overview min font {ov_min_font}"
+    );
+    assert!(ov_texts.iter().any(|t| t == "Time (min)"));
+    assert!(ov_texts.iter().any(|t| t.contains("Legend:")));
+
+    // 5. Drift Alerts displays q_turn= for RiseThenDecay / DecayThenRise (N2)
+    let has_turn = panel.drift_report.as_ref().is_some_and(|d| {
+        d.observations.iter().any(|o| {
+            matches!(
+                o.trend,
+                PeakTrendKind::RiseThenDecay | PeakTrendKind::DecayThenRise
+            )
+        })
+    });
+    panel.active_tab = ReactionPanelTab::DriftAlerts;
+    let dr_shapes = run_ui_frame_out(&ctx, 1280.0, 900.0, |ui| {
+        let _ = render_reaction_panel(ui, &mut panel, 5);
+    });
+    let (dr_texts, dr_min_font) = collect_texts_and_min_font(&dr_shapes);
+    assert!(
+        dr_min_font >= 11.0 - 1e-3,
+        "DriftAlerts min font {dr_min_font}"
+    );
+    assert!(dr_texts.iter().any(|t| t == "q / q_turn"));
+    if has_turn {
+        assert!(
+            dr_texts.iter().any(|t| t.starts_with("q_turn=")),
+            "expected q_turn= label on turnaround drift observation"
+        );
+    }
+
+    // 6. N1: CSV import without IS reference defaults to a.u.
+    let mut csv_panel = ReactionPanelState::new();
+    let csv = "ppm,0,60,120,180\n5.0,1.0,0.8,0.6,0.4\n4.0,0.0,0.2,0.4,0.6\n";
+    csv_panel
+        .import_csv_str("unit_check", csv)
+        .expect("csv import");
+    assert_eq!(csv_panel.concentration_unit, "a.u.");
+    if let Some(ref t) = csv_panel.trajectories {
+        assert_eq!(t.concentration_unit, "a.u.");
+    }
 }
