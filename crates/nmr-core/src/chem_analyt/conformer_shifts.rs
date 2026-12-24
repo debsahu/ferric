@@ -68,7 +68,11 @@ pub const GRANT_CHENEY_PREFACTOR_PPM: f64 = 1680.0;
 /// Grant–Cheney (1967) steric exponential decay rate (`Å⁻¹`).
 pub const GRANT_CHENEY_DECAY_PER_A: f64 = 2.671;
 
-/// Cutoff distance (`Å`) beyond which non-bonded H···H steric shielding vanishes.
+/// Distance (`Å`) at which the smooth `C¹` Hermite switching taper begins for the
+/// Grant–Cheney H···H steric shielding term.
+pub const GRANT_CHENEY_SWITCH_START_ANGSTROM: f64 = 2.80;
+
+/// Cutoff distance (`Å`) beyond which non-bonded H···H steric shielding vanishes smoothly.
 pub const GRANT_CHENEY_CUTOFF_ANGSTROM: f64 = 3.20;
 
 /// Minimum H···H distance floor (`Å`) in the Grant–Cheney steric term.
@@ -712,6 +716,15 @@ pub fn haigh_mallion_ring_current_ppm(
 
 /// Sum Haigh–Mallion ring-current contributions across all aromatic rings for an atom,
 /// skipping rings that explicitly contain `atom_index`.
+///
+/// # Note on Self-Bonded Aromatic Protons
+/// Because this function does not take a covalent bond graph, it only excludes atoms listed
+/// directly in `ring.atom_indices`. When a [`Conformer3D`] with `bonds` is available, prefer
+/// [`total_ring_current_ppm_with_bonds`] (used internally by
+/// [`predict_conformer_ensemble_shifts`]) so hydrogens directly bonded to a ring atom (e.g., a
+/// benzene ring's own attached aromatic `H` at `~2.47 Å` in-plane) are also excluded from
+/// self-ring-current shifts while external and inter-ring protons continue to receive full
+/// Haigh–Mallion shielding/deshielding.
 pub fn total_ring_current_ppm(
     rings: &[AromaticRing3D],
     point_angstrom: [f64; 3],
@@ -724,6 +737,69 @@ pub fn total_ring_current_ppm(
             continue;
         }
         sum += haigh_mallion_ring_current_ppm(ring, point_angstrom, cutoff_angstrom)?;
+    }
+    Ok(sum)
+}
+
+/// Check whether `atom_pos` is a hydrogen atom directly bonded to any atom belonging to `ring`
+/// (matching against each bonded partner's [`Atom3D::atom_index`]).
+fn is_hydrogen_bonded_to_ring(
+    conformer: &Conformer3D,
+    atom_pos: usize,
+    ring: &AromaticRing3D,
+) -> bool {
+    if ring.atom_indices.is_empty() || conformer.bonds.is_empty() {
+        return false;
+    }
+    let Some(atom) = conformer.atoms.get(atom_pos) else {
+        return false;
+    };
+    if !atom.is_hydrogen() {
+        return false;
+    }
+    conformer.bonds.iter().any(|bond| {
+        let neighbor_pos = if bond.atom_a == atom_pos {
+            Some(bond.atom_b)
+        } else if bond.atom_b == atom_pos {
+            Some(bond.atom_a)
+        } else {
+            None
+        };
+        neighbor_pos
+            .and_then(|pos| conformer.atoms.get(pos))
+            .is_some_and(|nbr| ring.atom_indices.contains(&nbr.atom_index))
+    })
+}
+
+/// Sum Haigh–Mallion ring-current contributions across all aromatic rings for atom `atom_pos`
+/// in `conformer`, skipping both:
+/// - rings whose `atom_indices` directly contain `conformer.atoms[atom_pos].atom_index`, and
+/// - rings to which a hydrogen atom at `atom_pos` is directly covalently bonded via
+///   `conformer.bonds` (so a ring's own attached aromatic `H` receives `0.0` self-ring-current
+///   shift instead of spurious in-plane shielding/deshielding).
+///
+/// External and inter-ring protons (not bonded to `ring.atom_indices`) continue to receive the
+/// full Haigh–Mallion contribution.
+pub fn total_ring_current_ppm_with_bonds(
+    conformer: &Conformer3D,
+    atom_pos: usize,
+    cutoff_angstrom: f64,
+) -> Result<f64, ConformerShiftError> {
+    let atom = conformer
+        .atoms
+        .get(atom_pos)
+        .ok_or(ConformerShiftError::AtomIndexOutOfBounds {
+            atom_index: atom_pos,
+            atom_count: conformer.atoms.len(),
+        })?;
+    let mut sum = 0.0;
+    for ring in &conformer.aromatic_rings {
+        if ring.atom_indices.contains(&atom.atom_index)
+            || is_hydrogen_bonded_to_ring(conformer, atom_pos, ring)
+        {
+            continue;
+        }
+        sum += haigh_mallion_ring_current_ppm(ring, atom.coords_angstrom, cutoff_angstrom)?;
     }
     Ok(sum)
 }
@@ -922,10 +998,15 @@ pub fn haasnoot_altona_3j_hh_hz(
 
 /// Grant–Cheney (1967) steric H···H non-bonded `13C` chemical-shift shielding delta (`ppm`):
 ///
-/// `Δδ_γ = -1680 * exp(-2.671 * r_HH) * max(cos θ_CH, 0)`
+/// `Δδ_γ = S(r_HH) * max(-10.0, -1680 * exp(-2.671 * max(r_HH, 1.80)) * max(cos θ_CH, 0))`
 ///
-/// Returns `0.0` beyond [`GRANT_CHENEY_CUTOFF_ANGSTROM`] (`3.20 Å`) and is strictly non-positive
-/// (upfield shielding in gauche close contacts).
+/// where `S(r)` is a `C¹`-continuous cubic Hermite switching taper equal to `1.0` for
+/// `r <=` [`GRANT_CHENEY_SWITCH_START_ANGSTROM`] (`2.80 Å`), decaying smoothly with zero endpoint
+/// derivatives via `1 - t²(3 - 2t)` (`t = (r - 2.80) / 0.40`) over `(2.80, 3.20) Å`, and equal
+/// to `0.0` for `r >=` [`GRANT_CHENEY_CUTOFF_ANGSTROM`] (`3.20 Å`).
+///
+/// Preserves negative upfield γ-gauche shielding in close contacts (`r <= 2.80 Å`) while
+/// eliminating the step discontinuity at the cutoff boundary.
 pub fn grant_cheney_hh_steric_delta_ppm(
     r_hh_angstrom: f64,
     cos_ch_angle: f64,
@@ -947,9 +1028,17 @@ pub fn grant_cheney_hh_steric_delta_ppm(
     if proj <= 0.0 {
         return Ok(0.0);
     }
+    let switch = if r_hh_angstrom <= GRANT_CHENEY_SWITCH_START_ANGSTROM {
+        1.0
+    } else {
+        let t = (r_hh_angstrom - GRANT_CHENEY_SWITCH_START_ANGSTROM)
+            / (GRANT_CHENEY_CUTOFF_ANGSTROM - GRANT_CHENEY_SWITCH_START_ANGSTROM);
+        1.0 - t * t * (3.0 - 2.0 * t)
+    };
     let r_eff = r_hh_angstrom.max(GRANT_CHENEY_MIN_DIST_ANGSTROM);
     let raw = -GRANT_CHENEY_PREFACTOR_PPM * (-GRANT_CHENEY_DECAY_PER_A * r_eff).exp() * proj;
-    Ok(raw.clamp(-10.0, 0.0))
+    let clamped = raw.clamp(-10.0, 0.0);
+    Ok(clamped * switch)
 }
 
 /// Smooth γ-gauche `13C` shielding delta (`ppm`) parameterized by the `C_α–C_β–C_γ–X` torsion:
@@ -1612,10 +1701,9 @@ pub fn predict_conformer_ensemble_shifts(
 
             let rc = if apply_rc {
                 config.ring_current_scale
-                    * total_ring_current_ppm(
-                        &conf.aromatic_rings,
-                        atom_k.coords_angstrom,
-                        atom_k.atom_index,
+                    * total_ring_current_ppm_with_bonds(
+                        conf,
+                        i,
                         config.ring_current_cutoff_angstrom,
                     )?
             } else {

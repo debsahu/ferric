@@ -9,13 +9,14 @@ use nmr_core::chem_analyt::conformer_shifts::{
     compute_ensemble_noe_contacts, conformer_gamma_gauche_c13_deltas, conformer_plugin_lazy_spec,
     gamma_gauche_dihedral_delta_ppm, grant_cheney_hh_steric_delta_ppm, haasnoot_altona_3j_hh_hz,
     haigh_mallion_ring_current_ppm, huggins_delta_chi, karplus_3j_hh_hz, mcconnell_anisotropy_ppm,
-    parse_conformer_plugin_manifest, predict_conformer_ensemble_shifts, AnisotropicGroup3D,
-    AnisotropicGroupKind, AromaticRing3D, Atom3D, Bond3D, Conformer3D, ConformerEnsemble,
-    ConformerPluginManifest, ConformerShiftError, ConformerShiftPlugin, Dp4Candidate, Dp4Config,
-    Dp4Mode, EnsembleShiftConfig, GammaGaucheMode, LazyConformerPluginHandle, NoeStrength,
-    VicinalSubstituent, CONFORMER_PLUGIN_FORMAT_V1, DEFAULT_ALKYNE_ANISO_PPM_A3,
-    DEFAULT_CARBONYL_ANISO_PPM_A3, DEFAULT_GAMMA_GAUCHE_AMPLITUDE_PPM,
+    parse_conformer_plugin_manifest, predict_conformer_ensemble_shifts,
+    total_ring_current_ppm_with_bonds, AnisotropicGroup3D, AnisotropicGroupKind, AromaticRing3D,
+    Atom3D, Bond3D, Conformer3D, ConformerEnsemble, ConformerPluginManifest, ConformerShiftError,
+    ConformerShiftPlugin, Dp4Candidate, Dp4Config, Dp4Mode, EnsembleShiftConfig, GammaGaucheMode,
+    LazyConformerPluginHandle, NoeStrength, VicinalSubstituent, CONFORMER_PLUGIN_FORMAT_V1,
+    DEFAULT_ALKYNE_ANISO_PPM_A3, DEFAULT_CARBONYL_ANISO_PPM_A3, DEFAULT_GAMMA_GAUCHE_AMPLITUDE_PPM,
     DEFAULT_RING_CURRENT_CUTOFF_ANGSTROM, DEFAULT_TEMPERATURE_K, GRANT_CHENEY_CUTOFF_ANGSTROM,
+    GRANT_CHENEY_SWITCH_START_ANGSTROM,
 };
 use nmr_core::chem_analyt::nmr_predict::ShiftSource;
 use nmr_core::lazy_model_loader::{LazyModelError, LazyModelKind, LazyModelRegistry};
@@ -909,4 +910,140 @@ fn explicit_hh_gamma_gauche_mode_and_self_exclusions() {
     .expect("predict with exclusions");
     assert_eq!(pred.atom_shifts[0].mean_ring_current_ppm, 0.0);
     assert_eq!(pred.atom_shifts[0].mean_anisotropy_ppm, 0.0);
+}
+
+#[test]
+fn grant_cheney_cutoff_taper_is_continuous_and_monotonic() {
+    // Continuity across the cutoff boundary r = 3.2000 Å (eliminates the old 0.3262 ppm jump).
+    let d_before = grant_cheney_hh_steric_delta_ppm(3.1999, 1.0).expect("just below cutoff");
+    let d_at =
+        grant_cheney_hh_steric_delta_ppm(GRANT_CHENEY_CUTOFF_ANGSTROM, 1.0).expect("at cutoff");
+    let d_after = grant_cheney_hh_steric_delta_ppm(3.2001, 1.0).expect("just above cutoff");
+    assert_eq!(d_at, 0.0);
+    assert_eq!(d_after, 0.0);
+    assert!(
+        (d_before - d_at).abs() < 1e-3,
+        "expected smooth cutoff transition < 1e-3 ppm, got d(3.1999)={d_before}, d(3.2000)={d_at}"
+    );
+    assert!(d_before <= 0.0);
+
+    // Continuity across the taper onset r = 2.8000 Å.
+    let d_on_before =
+        grant_cheney_hh_steric_delta_ppm(GRANT_CHENEY_SWITCH_START_ANGSTROM - 1e-4, 1.0)
+            .expect("just below switch start");
+    let d_on = grant_cheney_hh_steric_delta_ppm(GRANT_CHENEY_SWITCH_START_ANGSTROM, 1.0)
+        .expect("at switch start");
+    let d_on_after =
+        grant_cheney_hh_steric_delta_ppm(GRANT_CHENEY_SWITCH_START_ANGSTROM + 1e-4, 1.0)
+            .expect("just above switch start");
+    assert!((d_on - d_on_before).abs() < 1e-3);
+    assert!((d_on_after - d_on).abs() < 1e-3);
+
+    // Strictly monotonic attenuation (increasing from negative toward 0.0) across [2.80, 3.20] Å.
+    let mut prev = grant_cheney_hh_steric_delta_ppm(2.20, 1.0).expect("r=2.20");
+    assert!(
+        prev < -4.0,
+        "close-contact shielding must stay strongly negative: {prev}"
+    );
+    for step in 1..=80 {
+        let r = 2.80 + (step as f64) * 0.005;
+        let cur = grant_cheney_hh_steric_delta_ppm(r, 1.0).expect("taper step");
+        assert!(
+            cur > prev && cur <= 0.0,
+            "expected monotonic increase toward 0.0 at r={r}: cur={cur}, prev={prev}"
+        );
+        prev = cur;
+    }
+    assert_eq!(prev, 0.0);
+}
+
+#[test]
+fn benzene_self_bonded_aromatic_h_excluded_from_ring_current() {
+    let radius = 1.397;
+    let ring_c_coords: Vec<[f64; 3]> = (0..6)
+        .map(|k| {
+            let theta = (k as f64) * PI / 3.0;
+            [radius * theta.cos(), radius * theta.sin(), 0.0]
+        })
+        .collect();
+    let ring = AromaticRing3D::from_vertices(ring_c_coords.clone(), 1.0, vec![0, 1, 2, 3, 4, 5])
+        .expect("valid benzene ring");
+
+    let mut atoms: Vec<Atom3D> = ring_c_coords
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| Atom3D::new("C", c, i))
+        .collect();
+    let mut bonds: Vec<Bond3D> = (0..6)
+        .map(|k| Bond3D::aromatic(k, (k + 1) % 6, 2))
+        .collect();
+
+    // Attached aromatic H on C0 at r = 2.47 Å in-plane (bonded to ring carbon 0).
+    let attached_h_pos = [2.47, 0.0, 0.0];
+    atoms.push(Atom3D::new("H", attached_h_pos, 6));
+    bonds.push(Bond3D::new(0, 6, 1));
+
+    // Unbonded probe H at the exact same in-plane position (not bonded to the ring).
+    atoms.push(Atom3D::new("H", attached_h_pos, 7));
+
+    // Unbonded probe H directly above the ring center (classic Haigh–Mallion shielding).
+    atoms.push(Atom3D::new("H", [0.0, 0.0, 3.0], 8));
+
+    // External in-plane probe H further outside the ring (classic deshielding).
+    atoms.push(Atom3D::new("H", [3.0, 0.0, 0.0], 9));
+
+    let conf = Conformer3D {
+        id: "benzene_with_h".to_string(),
+        energy_kcal_mol: 0.0,
+        atoms,
+        bonds,
+        aromatic_rings: vec![ring.clone()],
+        anisotropic_groups: Vec::new(),
+    };
+
+    // Attached aromatic H must receive exact 0.0 self-ring-current shift.
+    let self_h_rc =
+        total_ring_current_ppm_with_bonds(&conf, 6, DEFAULT_RING_CURRENT_CUTOFF_ANGSTROM)
+            .expect("attached H ring current");
+    assert_eq!(self_h_rc, 0.0);
+
+    // Unbonded probe H at the same coordinates receives the full Haigh–Mallion value.
+    let probe_same_expected =
+        haigh_mallion_ring_current_ppm(&ring, attached_h_pos, DEFAULT_RING_CURRENT_CUTOFF_ANGSTROM)
+            .expect("expected raw HM at 2.47 A");
+    let probe_same_rc =
+        total_ring_current_ppm_with_bonds(&conf, 7, DEFAULT_RING_CURRENT_CUTOFF_ANGSTROM)
+            .expect("probe H same pos ring current");
+    assert!((probe_same_rc - probe_same_expected).abs() < 1e-12);
+    assert!(probe_same_rc.abs() > 0.1);
+
+    // Above-ring and external in-plane unbonded probes receive full shielding/deshielding.
+    let above_rc =
+        total_ring_current_ppm_with_bonds(&conf, 8, DEFAULT_RING_CURRENT_CUTOFF_ANGSTROM)
+            .expect("above probe");
+    let outside_rc =
+        total_ring_current_ppm_with_bonds(&conf, 9, DEFAULT_RING_CURRENT_CUTOFF_ANGSTROM)
+            .expect("outside probe");
+    assert!(above_rc < -0.5, "expected shielding above ring: {above_rc}");
+    assert!(
+        outside_rc > 0.2,
+        "expected deshielding outside ring plane: {outside_rc}"
+    );
+
+    // Full ensemble prediction pipeline matches total_ring_current_ppm_with_bonds.
+    let ens = ConformerEnsemble::new(vec![conf]);
+    let base_shifts = vec![
+        128.5, 128.5, 128.5, 128.5, 128.5, 128.5, 7.34, 7.34, 7.34, 7.34,
+    ];
+    let pred = predict_conformer_ensemble_shifts(
+        &ens,
+        &base_shifts,
+        &EnsembleShiftConfig::default(),
+        None,
+    )
+    .expect("ensemble prediction");
+    assert_eq!(pred.atom_shifts[6].mean_ring_current_ppm, 0.0);
+    assert!((pred.atom_shifts[7].mean_ring_current_ppm - probe_same_expected).abs() < 1e-12);
+    assert!((pred.atom_shifts[8].mean_ring_current_ppm - above_rc).abs() < 1e-12);
+    assert!((pred.atom_shifts[9].mean_ring_current_ppm - outside_rc).abs() < 1e-12);
 }
