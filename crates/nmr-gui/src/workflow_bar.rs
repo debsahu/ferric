@@ -186,6 +186,8 @@ pub enum WorkbenchAction {
     FitLigandTitrationCspKd,
     SendOverlaid2dToLigandCsp,
     OpenReactionMonitoringStudio,
+    OpenProteinPlannerStudio,
+    OpenEnsembleBmeStudio,
 
     // --- 8. Octet Chemical Studio (5) ---
     SwitchToOctetChemStudio,
@@ -344,6 +346,8 @@ impl WorkbenchAction {
         Self::FitLigandTitrationCspKd,
         Self::SendOverlaid2dToLigandCsp,
         Self::OpenReactionMonitoringStudio,
+        Self::OpenProteinPlannerStudio,
+        Self::OpenEnsembleBmeStudio,
         // Chemistry (5)
         Self::SwitchToOctetChemStudio,
         Self::ImportLoadedProteinToOctet,
@@ -1410,6 +1414,26 @@ impl WorkbenchAction {
                 category: "Reaction Monitoring",
                 title: "Reaction Monitoring Studio",
                 description: "Open interactive reaction monitoring, drift detection, MCR-ALS curve resolution, and kinetic modeling studio",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::OpenProteinPlannerStudio => ActionMetadata {
+                action: self,
+                menu: TopMenu::Assignment,
+                category: "Day-1 Planning",
+                title: "Protein Starting-Point Planner Studio",
+                description: "Open interactive Day-1 unknown-protein regime classifier, Uversky plot diagnostics, virtual 2D peak crowding ellipses, anchor seeds, and POTENCI coil-shift studio",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::OpenEnsembleBmeStudio => ActionMetadata {
+                action: self,
+                menu: TopMenu::Dynamics,
+                category: "IDP Ensembles",
+                title: "BME / MaxEnt Ensemble Reweighting Studio",
+                description: "Open interactive Bayesian/Maximum-Entropy IDP ensemble reweighting studio with L-curve elbow, conformer weight chart, observable residuals, and K-fold CV",
                 modifier_shortcut: None,
                 chord_badge: None,
                 menu_separator_after: false,
@@ -2727,6 +2751,14 @@ pub trait ResponsiveWorkbenchHost {
         false
     }
     fn draw_reaction_monitor_view(&mut self, _ui: &mut egui::Ui) {}
+    fn protein_planner_overlay_active(&self) -> bool {
+        false
+    }
+    fn draw_protein_planner_view(&mut self, _ui: &mut egui::Ui) {}
+    fn ensemble_bme_overlay_active(&self) -> bool {
+        false
+    }
+    fn draw_ensemble_bme_view(&mut self, _ui: &mut egui::Ui) {}
 }
 
 /// Render the complete responsive workbench shell for the current frame (`CompactMobile`,
@@ -3193,6 +3225,18 @@ fn render_tablet_split_shell<H: ResponsiveWorkbenchHost>(
             host.draw_reaction_monitor_view(ui);
         });
         central_panel_rect = c.response.rect;
+    } else if host.protein_planner_overlay_active() {
+        let c = egui::CentralPanel::default().show(ui, |ui| {
+            active_viz_rect = ui.available_rect_before_wrap();
+            host.draw_protein_planner_view(ui);
+        });
+        central_panel_rect = c.response.rect;
+    } else if host.ensemble_bme_overlay_active() {
+        let c = egui::CentralPanel::default().show(ui, |ui| {
+            active_viz_rect = ui.available_rect_before_wrap();
+            host.draw_ensemble_bme_view(ui);
+        });
+        central_panel_rect = c.response.rect;
     } else {
         match host.host_workspace_mode() {
             HostWorkspaceMode::ProteinNmr => {
@@ -3324,6 +3368,18 @@ fn render_desktop_full_shell<H: ResponsiveWorkbenchHost>(
         let c_resp = egui::CentralPanel::default().show(ui, |ui| {
             active_viz_rect = ui.available_rect_before_wrap();
             host.draw_reaction_monitor_view(ui);
+        });
+        central_panel_rect = c_resp.response.rect;
+    } else if host.protein_planner_overlay_active() {
+        let c_resp = egui::CentralPanel::default().show(ui, |ui| {
+            active_viz_rect = ui.available_rect_before_wrap();
+            host.draw_protein_planner_view(ui);
+        });
+        central_panel_rect = c_resp.response.rect;
+    } else if host.ensemble_bme_overlay_active() {
+        let c_resp = egui::CentralPanel::default().show(ui, |ui| {
+            active_viz_rect = ui.available_rect_before_wrap();
+            host.draw_ensemble_bme_view(ui);
         });
         central_panel_rect = c_resp.response.rect;
     } else {

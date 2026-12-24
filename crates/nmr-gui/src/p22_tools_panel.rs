@@ -62,6 +62,10 @@ use nmr_core::deconv_nd::{
     LineshapeKind, LinewidthSharing, PeakModel2D, PeakSeed2D, Roi2D,
 };
 use nmr_core::fid::QuadMode;
+use nmr_core::fidnet::{
+    fidnet_lazy_bundle_spec, FIDNET_BUNDLE_FORMAT_VERSION, FIDNET_WEIGHTS_STATUS,
+};
+use nmr_core::lazy_model_loader::{LazyModelKind, LazyModelRegistry, LazyModelState};
 use nmr_core::maxent_nus::{
     poisson_gap_mask_2d, reconstruct_maxent_2d, MaxEntConfig, MaxEntLambdaMode, MaxEntResult,
     MAXENT_LINEARITY_DISCLOSURE, MAX_MAXENT_ITERATIONS,
@@ -828,6 +832,38 @@ struct PreparedMaxEntInput {
     source: MaxEntDataSource,
 }
 
+/// Selectable NUS reconstruction backend shown in the MaxEnt / NUS tab alongside honest
+/// `FID-Net` lazy-weight disclosure (`T34.7`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NusReconstructionBackend {
+    /// Convex accelerated hypercomplex Maximum-Entropy reconstruction (default).
+    #[default]
+    MaxEntConvex,
+    /// Linear / iterative soft thresholding (`IST` / `FISTA`) reference note.
+    IstFistaLinear,
+    /// Fail-closed lazy-weight `FID-Net` neural backend (no bundled pretrained weights).
+    FidNetLazyWeights,
+}
+
+impl NusReconstructionBackend {
+    pub const ALL: [Self; 3] = [
+        Self::MaxEntConvex,
+        Self::IstFistaLinear,
+        Self::FidNetLazyWeights,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MaxEntConvex => "MaxEnt (Convex)",
+            Self::IstFistaLinear => "IST / FISTA (Linear)",
+            Self::FidNetLazyWeights => "FID-Net (Lazy Weights)",
+        }
+    }
+}
+
+/// Canonical model ID registered in [`LazyModelRegistry`] for 2D `FID-Net` NUS bundles.
+pub const FIDNET_NUS2D_MODEL_ID: &str = "fidnet-nus2d-v1";
+
 #[cfg(not(target_arch = "wasm32"))]
 struct MaxEntBgOutput {
     source: MaxEntDataSource,
@@ -874,6 +910,14 @@ pub struct MaxEntTabState {
     pub result: Option<MaxEntResult<[f64; 4]>>,
     pub status_message: String,
     pub error_message: Option<String>,
+    /// Selected NUS reconstruction backend (MaxEnt default; honest FID-Net lazy-weight status).
+    pub nus_backend: NusReconstructionBackend,
+    /// Optional user-supplied SHA-256 hex digest for an external `FIDNET-V1` weight bundle.
+    pub fidnet_expected_sha256: String,
+    /// Current fail-closed verification status string for the `FID-Net` lazy-weight card.
+    pub fidnet_status_message: String,
+    /// Validation error surfaced when an invalid SHA-256 digest or untrained bundle is requested.
+    pub fidnet_last_error: Option<String>,
     /// Background native worker slot (`std::thread::spawn` + `mpsc::Receiver`).
     bg_job: BackgroundJobSlot<MaxEntBgOutput>,
 }
@@ -911,6 +955,12 @@ impl Default for MaxEntTabState {
                 "Paste your 2D NUS interferogram TSV (User Data TSV) or run the [Synthetic 3-Peak Demo]."
                     .to_string(),
             error_message: None,
+            nus_backend: NusReconstructionBackend::MaxEntConvex,
+            fidnet_expected_sha256: String::new(),
+            fidnet_status_message:
+                "Fail-closed: no bundled weights (0 bytes shipped). Supply a trained FIDNET-V1 bundle and 64-hex SHA-256 digest to verify."
+                    .to_string(),
+            fidnet_last_error: None,
             bg_job: BackgroundJobSlot::default(),
         };
         let _ = st.generate_poisson_gap_schedule();
@@ -919,6 +969,57 @@ impl Default for MaxEntTabState {
 }
 
 impl MaxEntTabState {
+    /// Query the on-demand [`LazyModelRegistry`] state for the `FID-Net` 2D NUS bundle.
+    pub fn fidnet_registry_state(&self) -> (LazyModelState, &'static str) {
+        let mut reg = LazyModelRegistry::new();
+        let expected = self.fidnet_expected_sha256.trim().to_ascii_lowercase();
+        if expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let spec = fidnet_lazy_bundle_spec(
+                FIDNET_NUS2D_MODEL_ID,
+                LazyModelKind::FidNetNus2d,
+                "fidnet_nus2d.bin",
+                expected,
+                "MIT",
+                "user-supplied",
+            );
+            reg.register(spec);
+            (
+                reg.state(FIDNET_NUS2D_MODEL_ID),
+                FIDNET_BUNDLE_FORMAT_VERSION,
+            )
+        } else {
+            (LazyModelState::Unavailable, FIDNET_BUNDLE_FORMAT_VERSION)
+        }
+    }
+
+    /// Validate a user-entered `FIDNET-V1` SHA-256 digest and honestly report fail-closed
+    /// untrained/zero-bundled-weight status.
+    pub fn check_fidnet_backend_status(&mut self) -> Result<(), String> {
+        let trimmed = self.fidnet_expected_sha256.trim();
+        if trimmed.is_empty() {
+            let msg = format!(
+                "Fail-closed: {FIDNET_WEIGHTS_STATUS}. Zero bundled weights; no SHA-256 digest supplied."
+            );
+            self.fidnet_last_error = Some(msg.clone());
+            self.fidnet_status_message = "NotLoaded (0 bundled weights)".to_string();
+            return Err(msg);
+        }
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let msg = format!(
+                "Invalid SHA-256 digest length/format (got {} chars; expected 64 hex characters).",
+                trimmed.len()
+            );
+            self.fidnet_last_error = Some(msg.clone());
+            self.fidnet_status_message = "Invalid SHA-256 digest".to_string();
+            return Err(msg);
+        }
+        let msg = format!(
+            "SHA-256 syntax valid ({FIDNET_BUNDLE_FORMAT_VERSION}), but bundle is not loaded in cache and zero pretrained weights are bundled. Inference remains fail-closed until a verified trained bundle is loaded via `ferric process --nus-method fidnet --fidnet-weights <path> --fidnet-sha256 <hex>`."
+        );
+        self.fidnet_last_error = None;
+        self.fidnet_status_message = msg;
+        Ok(())
+    }
     /// Generate a deterministic 2D Poisson-gap NUS schedule and populate `self.schedule_text`.
     pub fn generate_poisson_gap_schedule(&mut self) -> Result<usize, String> {
         let n2 = self.n2.clamp(8, 64);
@@ -3775,6 +3876,97 @@ fn show_maxent_tab(ui: &mut egui::Ui, st: &mut MaxEntTabState, theme: &P22ToolsT
                     .size(TYPE_CAPTION_PX)
                     .color(theme.text_primary),
             );
+        });
+
+    ui.add_space(6.0);
+    show_fidnet_lazy_backend_card(ui, st, theme);
+}
+
+fn show_fidnet_lazy_backend_card(
+    ui: &mut egui::Ui,
+    st: &mut MaxEntTabState,
+    theme: &P22ToolsTheme,
+) {
+    let (reg_state, fmt_ver) = st.fidnet_registry_state();
+    let state_label = match reg_state {
+        LazyModelState::NotLoaded => "NotLoaded (registered, 0 B loaded)",
+        LazyModelState::LoadedVerified => "LoadedVerified",
+        LazyModelState::Unavailable => "Unavailable (no verified bundle)",
+    };
+
+    egui::Frame::NONE
+        .fill(theme.card_bg)
+        .stroke(egui::Stroke::new(1.0, theme.border))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("NUS Backend & FID-Net Lazy-Weight Status")
+                        .size(TYPE_BODY_PX)
+                        .strong()
+                        .color(theme.text_primary),
+                );
+                ui.separator();
+                for backend in NusReconstructionBackend::ALL {
+                    ui.selectable_value(
+                        &mut st.nus_backend,
+                        backend,
+                        egui::RichText::new(backend.label()).size(TYPE_CAPTION_PX),
+                    );
+                }
+            });
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                metric_chip(ui, "Format", fmt_ver, theme);
+                metric_chip(ui, "Bundled Weights", "0 bytes (none)", theme);
+                metric_chip(ui, "SHA-256 Registry", state_label, theme);
+                metric_chip(ui, "Trained Guard", "Fail-Closed", theme);
+            });
+            ui.add_space(3.0);
+            ui.label(
+                egui::RichText::new(format!("Weight status: {FIDNET_WEIGHTS_STATUS}."))
+                    .size(TYPE_CAPTION_PX)
+                    .color(theme.warn_fg),
+            );
+            if st.nus_backend == NusReconstructionBackend::IstFistaLinear {
+                ui.label(
+                    egui::RichText::new(
+                        "IST / FISTA linear NUS reconstruction runs via Process All Raw FIDs or CLI `ferric process --nus-method ist|fista`.",
+                    )
+                    .size(TYPE_CAPTION_PX)
+                    .color(theme.text_muted),
+                );
+            }
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Expected SHA-256:").size(TYPE_CAPTION_PX));
+                ui.add(
+                    egui::TextEdit::singleline(&mut st.fidnet_expected_sha256)
+                        .hint_text("64-character lowercase hex digest")
+                        .desired_width(340.0)
+                        .font(egui::FontId::monospace(TYPE_CAPTION_PX)),
+                );
+                if ui
+                    .button(
+                        egui::RichText::new("Verify Lazy-Loader Status").size(TYPE_CAPTION_PX),
+                    )
+                    .clicked()
+                {
+                    let _ = st.check_fidnet_backend_status();
+                }
+            });
+            if let Some(err) = st.fidnet_last_error.as_deref() {
+                ui.add_space(3.0);
+                show_status_banner(ui, err, theme.err_bg, theme.err_fg);
+            } else {
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(&st.fidnet_status_message)
+                        .size(TYPE_CAPTION_PX)
+                        .color(theme.text_muted),
+                );
+            }
         });
 }
 
