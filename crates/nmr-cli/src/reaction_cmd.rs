@@ -26,7 +26,8 @@ use nmr_core::reaction_monitor::{
     TempRatePoint, TrajectoryTable, VtnaRun,
 };
 
-const ALL_KINETIC_MODELS: [KineticModelKind; 7] = [
+const ALL_KINETIC_MODELS: [KineticModelKind; 8] = [
+    KineticModelKind::NoReaction,
     KineticModelKind::ZeroOrder,
     KineticModelKind::FirstOrder,
     KineticModelKind::ReversibleFirstOrder,
@@ -40,6 +41,7 @@ const ALL_KINETIC_MODELS: [KineticModelKind; 7] = [
 struct ReactionFitCliOutput {
     series_label: String,
     model_requested: String,
+    verdict: String,
     trajectories: TrajectoryTable,
     best_fit: KineticFitResult,
     model_comparison: Vec<ModelComparisonRow>,
@@ -58,7 +60,7 @@ pub fn reaction_usage() -> &'static str {
     "ferric reaction — NMR reaction monitoring, drift detection, MCR-ALS & kinetics (Phase 33)\n\
      Usage:\n\
        ferric reaction drift  (--in <file.csv|jdx|dir> | --demo) [--ref-ppm <f64>] [--fdr <f64>] [-o <out.json>]\n\
-       ferric reaction fit    (--in <file.csv|jdx|dir> | --demo) [--model auto|zero|first|reversible|consecutive|second-homo|second-hetero|abip] [--ref-ppm <f64>] [--ref-conc <f64>] [-o <out.json>]\n\
+       ferric reaction fit    (--in <file.csv|jdx|dir> | --demo) [--model auto|none|zero|first|reversible|consecutive|second-homo|second-hetero|abip] [--ref-ppm <f64>] [--ref-conc <f64>] [-o <out.json>]\n\
        ferric reaction mcr    (--in <file.csv|jdx|dir> | --demo) [--rank <n>] [--ppm-lo <f64>] [--ppm-hi <f64>] [-o <out.json>]\n\
        ferric reaction vtna   (--in <runs.json> | --demo) [-o <out.json>]\n\
        ferric reaction eyring (--in <rates.csv|json> | --demo) [-o <out.json>]\n\n\
@@ -68,7 +70,7 @@ pub fn reaction_usage() -> &'static str {
        --ref-ppm <f64>    Internal reference peak position (ppm) for alignment & exclusion\n\
        --ref-conc <f64>   Known internal reference concentration for qNMR scaling\n\
        --fdr <f64>        Benjamini-Hochberg FDR threshold in (0, 1] (default: 0.05)\n\
-       --model <name>     Kinetic model: auto|zero|first|reversible|consecutive|second-homo|second-hetero|abip\n\
+       --model <name>     Kinetic model: auto|none|zero|first|reversible|consecutive|second-homo|second-hetero|abip\n\
        --rank <n>         MCR-ALS chemical rank >= 1 (default: SVD Malinowski IND estimate)\n\
        --ppm-lo <f64>     Lower ppm bound for MCR-ALS sub-window (requires --ppm-hi)\n\
        --ppm-hi <f64>     Upper ppm bound for MCR-ALS sub-window (requires --ppm-lo)\n\
@@ -133,6 +135,7 @@ fn parse_positive_usize(raw: &str, flag: &str) -> Result<usize, String> {
 fn parse_model_flag(raw: &str) -> Result<Option<KineticModelKind>, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "auto" => Ok(None),
+        "none" => Ok(Some(KineticModelKind::NoReaction)),
         "zero" => Ok(Some(KineticModelKind::ZeroOrder)),
         "first" => Ok(Some(KineticModelKind::FirstOrder)),
         "reversible" => Ok(Some(KineticModelKind::ReversibleFirstOrder)),
@@ -141,7 +144,7 @@ fn parse_model_flag(raw: &str) -> Result<Option<KineticModelKind>, String> {
         "second-hetero" => Ok(Some(KineticModelKind::SecondOrderHetero)),
         "abip" => Ok(Some(KineticModelKind::SecondOrderConsecutiveAbip)),
         other => Err(format!(
-            "invalid --model {other:?}; expected auto|zero|first|reversible|consecutive|second-homo|second-hetero|abip"
+            "invalid --model {other:?}; expected auto|none|zero|first|reversible|consecutive|second-homo|second-hetero|abip"
         )),
     }
 }
@@ -336,14 +339,16 @@ fn cmd_fit(args: &[String]) -> Result<(), String> {
         rois,
         ref_name,
         effective_ref_conc,
+        is_reacting,
         mut warnings,
     } = build_fit_rois(&series, truth.as_ref(), ref_ppm, ref_conc)?;
+    let concentration_unit = if ref_conc.is_some() { "mM" } else { "a.u." };
     let trajectories = extract_roi_trajectories(
         &series,
         &rois,
         ref_name.as_deref(),
         effective_ref_conc,
-        "a.u.",
+        concentration_unit,
     )?;
 
     let fit_cfg = KineticFitConfig::default();
@@ -365,9 +370,33 @@ fn cmd_fit(args: &[String]) -> Result<(), String> {
     };
     warnings.extend(best_fit.warnings.iter().cloned());
 
+    let verdict = if best_fit.model == KineticModelKind::NoReaction {
+        if is_reacting {
+            warnings.push(
+                "NoReaction (constant) model returned despite FDR-significant drift in input series."
+                    .to_string(),
+            );
+        } else {
+            warnings.push(
+                "NoReaction (constant) model selected; series appears stationary with no kinetic change."
+                    .to_string(),
+            );
+        }
+        "no_reaction_stationary".to_string()
+    } else if !is_reacting {
+        warnings.push(
+            "No FDR-significant kinetic drift detected; interpret fitted kinetic parameters cautiously."
+                .to_string(),
+        );
+        "no_reaction_stationary".to_string()
+    } else {
+        "reacting".to_string()
+    };
+
     let out = ReactionFitCliOutput {
         series_label: series.label,
         model_requested: model_raw,
+        verdict,
         trajectories,
         best_fit,
         model_comparison,
@@ -382,6 +411,7 @@ struct FitRoiPlan {
     rois: Vec<RoiSpec>,
     ref_name: Option<String>,
     effective_ref_conc: Option<f64>,
+    is_reacting: bool,
     warnings: Vec<String>,
 }
 
@@ -417,6 +447,7 @@ fn build_fit_rois(
             rois,
             ref_name: Some("IS".to_string()),
             effective_ref_conc: Some(ref_conc.unwrap_or(gt.internal_std_conc)),
+            is_reacting: true,
             warnings,
         });
     }
@@ -426,6 +457,7 @@ fn build_fit_rois(
         drift_cfg.excluded_windows_ppm.push((rp - 0.15, rp + 0.15));
     }
     let drift = detect_reacting_mixture_drift(series, &drift_cfg)?;
+    let is_reacting = drift.is_reacting;
     let sig_obs: Vec<_> = drift
         .observations
         .iter()
@@ -466,6 +498,7 @@ fn build_fit_rois(
             rois,
             ref_name: Some("IS".to_string()),
             effective_ref_conc: ref_conc.or(Some(1.0)),
+            is_reacting,
             warnings,
         })
     } else {
@@ -473,6 +506,7 @@ fn build_fit_rois(
             rois,
             ref_name: None,
             effective_ref_conc: ref_conc,
+            is_reacting,
             warnings,
         })
     }

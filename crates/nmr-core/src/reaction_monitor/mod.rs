@@ -254,6 +254,9 @@ pub struct PeakDriftObservation {
     pub peak_positions_ppm: Vec<f64>,
     pub mann_kendall: MannKendallResult,
     pub q_value: f64,
+    /// Benjamini–Hochberg FDR-adjusted q-value for the disjoint-half intermediate turn test.
+    #[serde(default)]
+    pub turn_q_value: Option<f64>,
     /// Robust Theil–Sen intensity slope (units per minute).
     pub slope_per_min: f64,
     /// Dimensionless slope-to-noise ratio across the series duration.
@@ -425,6 +428,8 @@ pub enum KineticModelKind {
     SecondOrderHetero,
     /// `A + B -> I -> P` second-order initiation followed by first-order intermediate decay (`k1`, `k2`).
     SecondOrderConsecutiveAbip,
+    /// Null/constant model `[X](t) = X0` per tracked reacting species (0 rate constants).
+    NoReaction,
 }
 
 /// Configuration for kinetic model fitting.

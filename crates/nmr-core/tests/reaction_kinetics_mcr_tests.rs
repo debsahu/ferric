@@ -1338,3 +1338,135 @@ fn n2_vtna_pchip_unequal_loadings_and_order_uncertainty() {
     );
     assert!(res_noisy.order_uncertainty.is_some());
 }
+
+#[test]
+fn i3_stationary_control_selects_no_reaction_over_consecutive() {
+    let times: Vec<f64> = (0..20).map(|i| (i as f64) * 60.0).collect();
+    let mut rng = DetRng(0xCAFE_1300_2026);
+    let sigma = 0.005;
+    let const_noisy = |mean: f64, rng: &mut DetRng| -> Vec<f64> {
+        times
+            .iter()
+            .map(|_| mean + sigma * rng.next_normal())
+            .collect()
+    };
+    let table = make_table(
+        &times,
+        vec![
+            ("A", SpeciesRole::Reactant, const_noisy(1.0, &mut rng)),
+            ("B", SpeciesRole::Reactant, const_noisy(0.9, &mut rng)),
+            ("I", SpeciesRole::Intermediate, const_noisy(0.5, &mut rng)),
+            ("P", SpeciesRole::Product, const_noisy(0.7, &mut rng)),
+        ],
+    );
+
+    let (best, rows) = select_best_kinetic_model(
+        &table,
+        &[
+            KineticModelKind::ZeroOrder,
+            KineticModelKind::FirstOrder,
+            KineticModelKind::ReversibleFirstOrder,
+            KineticModelKind::ConsecutiveFirstOrder,
+            KineticModelKind::SecondOrderHomodimer,
+            KineticModelKind::SecondOrderHetero,
+            KineticModelKind::SecondOrderConsecutiveAbip,
+        ],
+        &KineticFitConfig::default(),
+    )
+    .expect("stationary model selection");
+
+    assert_eq!(best.model, KineticModelKind::NoReaction);
+    assert_eq!(rows[0].model, KineticModelKind::NoReaction);
+    assert!(
+        rows[0].akaike_weight > 0.70,
+        "expected dominant NoReaction Akaike weight, got rows: {:?}",
+        rows
+    );
+    assert_eq!(best.parameters.len(), 4);
+    assert!(best.converged);
+    assert!(best.r_squared > 0.99);
+    for p in &best.parameters {
+        assert!(!p.bound_hit, "unexpected bound_hit on {}", p.name);
+        assert!(!p.unidentifiable, "unexpected unidentifiable on {}", p.name);
+        assert!(p.value.is_finite());
+        assert!(p.std_err.is_finite());
+        assert!(p.ci95_lo.is_finite() && p.ci95_hi.is_finite());
+    }
+    let consec_row = rows
+        .iter()
+        .find(|r| r.model == KineticModelKind::ConsecutiveFirstOrder)
+        .expect("consecutive row");
+    assert!(
+        consec_row.aicc - rows[0].aicc >= 4.0,
+        "expected NoReaction to beat ConsecutiveFirstOrder decisively: {:?}",
+        rows
+    );
+    let max_other_weight = rows
+        .iter()
+        .skip(1)
+        .map(|r| r.akaike_weight)
+        .fold(0.0_f64, f64::max);
+    assert!(
+        rows[0].akaike_weight > 5.0 * max_other_weight,
+        "expected NoReaction evidence ratio > 5x over every alternative: {:?}",
+        rows
+    );
+    assert!(
+        !best
+            .warnings
+            .iter()
+            .any(|w| w.contains("prefer a simpler model")),
+        "clean NoReaction winner must not trigger N4 warning: {:?}",
+        best.warnings
+    );
+
+    // Verify N4 warning fires when a reacting winner has an unidentifiable/bound-hit rate parameter.
+    let k1 = 0.004_f64;
+    let k2 = 5.0_f64;
+    let t_fast: Vec<f64> = (0..20).map(|i| (i as f64) * 100.0).collect();
+    let a: Vec<f64> = t_fast.iter().map(|&t| (-k1 * t).exp()).collect();
+    let inter: Vec<f64> = t_fast
+        .iter()
+        .map(|&t| (k1 / (k2 - k1)) * ((-k1 * t).exp() - (-k2 * t).exp()))
+        .collect();
+    let p: Vec<f64> = (0..20).map(|i| 1.0 - a[i] - inter[i]).collect();
+    let fast_table = make_table(
+        &t_fast,
+        vec![
+            ("A", SpeciesRole::Reactant, a),
+            ("I", SpeciesRole::Intermediate, inter),
+            ("P", SpeciesRole::Product, p),
+        ],
+    );
+    let (fast_best, _) = select_best_kinetic_model(
+        &fast_table,
+        &[KineticModelKind::ConsecutiveFirstOrder],
+        &KineticFitConfig::default(),
+    )
+    .expect("fast k2 selection");
+    assert_eq!(fast_best.model, KineticModelKind::ConsecutiveFirstOrder);
+    assert!(
+        fast_best.warnings.iter().any(|w| w.contains(
+            "Top AICc model contains unidentifiable or bound-hit rate parameter(s); prefer a simpler model or NoReaction."
+        )),
+        "expected N4 warning, got {:?}",
+        fast_best.warnings
+    );
+
+    // Verify single-species constant NoReaction yields finite CIs and R² == 0.0 when tss > 0.
+    let single_table = make_table(
+        &times,
+        vec![("A", SpeciesRole::Reactant, const_noisy(1.0, &mut rng))],
+    );
+    let single_fit = fit_kinetic_model(
+        &single_table,
+        KineticModelKind::NoReaction,
+        &KineticFitConfig::default(),
+    )
+    .expect("single-species NoReaction");
+    assert_eq!(single_fit.parameters.len(), 1);
+    assert!((single_fit.r_squared - 0.0).abs() < 1e-12);
+    assert!(single_fit.parameters[0].std_err.is_finite());
+    assert!(single_fit.parameters[0].ci95_lo.is_finite());
+    assert!(single_fit.parameters[0].ci95_hi.is_finite());
+}

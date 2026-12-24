@@ -223,7 +223,7 @@ ferric metabolomics stocsy --in cohort_buckets.csv --driver-ppm 1.33 --min-r2 0.
 
 # Time-Resolved Reaction Monitoring, Drift Detection, MCR-ALS, Kinetics, VTNA & Eyring (Chapter 12)
 ferric reaction drift (--in <file.csv|jdx|dir> | --demo) [--ref-ppm <f64>] [--fdr <f64>] [-o <out.json>]
-ferric reaction fit (--in <file.csv|jdx|dir> | --demo) [--model auto|zero|first|reversible|consecutive|second-homo|second-hetero|abip] [--ref-ppm <f64>] [--ref-conc <f64>] [-o <out.json>]
+ferric reaction fit (--in <file.csv|jdx|dir> | --demo) [--model auto|none|zero|first|reversible|consecutive|second-homo|second-hetero|abip] [--ref-ppm <f64>] [--ref-conc <f64>] [-o <out.json>]
 ferric reaction mcr (--in <file.csv|jdx|dir> | --demo) [--rank <n>] [--ppm-lo <f64>] [--ppm-hi <f64>] [-o <out.json>]
 ferric reaction vtna (--in <runs.json> | --demo) [-o <out.json>]
 ferric reaction eyring (--in <rates.csv|json> | --demo) [-o <out.json>]
@@ -409,8 +409,8 @@ Every `MCP` request passes through defense-in-depth security checks (`McpSecurit
 | `analyze_nmr1d_spectrum` | `stdio` | `ReadOnly` | Run 1D DSP, Fulmer solvent referencing, Voigt/Hoye `J`-trees, journal formatting & GUM `qNMR` |
 | `fit_dosy_diffusion` | `stdio` | `ReadOnly` | Fit discrete `BIC` Stejskal–Tanner / `BPP-LED` `DOSY` decays, opt-in `ILT`, and Stokes–Einstein `MW` |
 | `run_metabolomics_chemometrics` | `stdio` | `ReadOnly` | Run sandboxed `AI-Binning`, `PQN`, `PCA` Hotelling $T^2$/$Q$, leak-free `OPLS-DA`, and `STOCSY` |
-| `reaction_detect_drift` | `stdio` | `ReadOnly` | Detect reacting mixtures, intermediates (`RiseThenDecay`), and site-specific shift drift via Mann–Kendall + BH-FDR + Theil–Sen |
-| `reaction_fit_kinetics` | `stdio` | `ReadOnly` | Fit analytical/ODE kinetic models (`zero`, `first`, `reversible`, `consecutive`, `second-homo`, `second-hetero`, `abip`) with `AICc`/`BIC` selection |
+| `reaction_detect_drift` | `stdio` | `ReadOnly` | Detect reacting mixtures, intermediates (`RiseThenDecay`), and site-specific shift drift via Mann–Kendall + BH-FDR + Theil–Sen (dir caps: `max depth 4`, `max 512 files`, `16 MiB/file`, `64 MiB/dir`, no symlinks) |
+| `reaction_fit_kinetics` | `stdio` | `ReadOnly` | Fit analytical/ODE/null kinetic models (`none`, `zero`, `first`, `reversible`, `consecutive`, `second-homo`, `second-hetero`, `abip`) with `AICc`/`BIC` selection |
 | `reaction_mcr_als` | `stdio` | `ReadOnly` | Estimate chemical rank (Malinowski `IND`) and resolve concentration & spectral profiles via constrained `MCR-ALS` |
 | `af_concordance` | `stdio` | `ReadOnly` | Run Kabsch–Sander `8 -> 4`-state SS and `pLDDT` vs `RCI-S²`/$S^2$ concordance & 4-class discordance (`0` network I/O) |
 | `predict_structure_shifts` | `stdio` | `ReadOnly` | Predict 3D-to-shift backbone & `ILVMAT` shifts under `<= 25%` seq-id / `TM < 0.50` `HomologFirewall` (`exclusion_list_sha256`) |

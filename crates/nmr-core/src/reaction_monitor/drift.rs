@@ -1516,6 +1516,7 @@ pub fn detect_reacting_mixture_drift(
             peak_positions_ppm: p.peak_positions_ppm,
             mann_kendall: p.mk,
             q_value,
+            turn_q_value: turn_q_value.is_finite().then_some(turn_q_value),
             slope_per_min: p.slope_per_min,
             slope_to_noise: p.slope_to_noise,
             relative_change: p.relative_change,

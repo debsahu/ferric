@@ -332,6 +332,114 @@ fn fit_kinetic_model_inner(
         ));
     }
 
+    if model == KineticModelKind::NoReaction {
+        let mut fitted: Vec<Vec<f64>> = Vec::with_capacity(fit_spec.observed.len());
+        let mut residuals: Vec<Vec<f64>> = Vec::with_capacity(fit_spec.observed.len());
+        let mut parameters = Vec::with_capacity(fit_spec.observed.len());
+        let mut warnings = warnings_init;
+
+        for (si, obs_row) in fit_spec.observed.iter().enumerate() {
+            let n_t = obs_row.len();
+            let n_t_f = n_t as f64;
+            let mean = if n_t > 0 {
+                obs_row.iter().sum::<f64>() / n_t_f
+            } else {
+                0.0
+            };
+            let var = if n_t > 1 {
+                obs_row
+                    .iter()
+                    .map(|&v| (v - mean) * (v - mean))
+                    .sum::<f64>()
+                    / ((n_t - 1) as f64)
+            } else {
+                0.0
+            };
+            let se_raw = if n_t > 1 { (var / n_t_f).sqrt() } else { 0.0 };
+            let se = if se_raw.is_finite() { se_raw } else { 0.0 };
+            let t_crit = t_crit_95(n_t.saturating_sub(1).max(1));
+            let ci_lo_raw = mean - t_crit * se;
+            let ci_hi_raw = mean + t_crit * se;
+            let ci95_lo = if ci_lo_raw.is_finite() {
+                ci_lo_raw
+            } else {
+                mean
+            };
+            let ci95_hi = if ci_hi_raw.is_finite() {
+                ci_hi_raw
+            } else {
+                mean
+            };
+            fitted.push(vec![mean; n_t]);
+            residuals.push(obs_row.iter().map(|&o| o - mean).collect());
+            parameters.push(KineticParameterEstimate {
+                name: fit_spec.param_names[si].clone(),
+                value: mean,
+                std_err: se,
+                ci95_lo,
+                ci95_hi,
+                unit: fit_spec.param_units[si].clone(),
+                bound_hit: false,
+                unidentifiable: false,
+            });
+        }
+
+        let rss: f64 = residuals
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|&r| r * r)
+            .sum();
+        let rmse = (rss / (n_obs as f64)).sqrt();
+        let mean_obs = fit_spec
+            .observed
+            .iter()
+            .flat_map(|row| row.iter())
+            .sum::<f64>()
+            / (n_obs as f64);
+        let tss: f64 = fit_spec
+            .observed
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|&o| (o - mean_obs) * (o - mean_obs))
+            .sum();
+        let r_squared = if tss > 0.0 { 1.0 - rss / tss } else { 1.0 };
+
+        let n_f = n_obs as f64;
+        let k_f = (n_params + 1) as f64;
+        let rss_safe = (rss / n_f).max(1e-24);
+        let aic = n_f * rss_safe.ln() + 2.0 * k_f;
+        let aicc = if n_f > k_f + 1.0 {
+            aic + (2.0 * k_f * (k_f + 1.0)) / (n_f - k_f - 1.0)
+        } else {
+            warnings.push(
+                "Sample size too small for finite-sample AICc correction; using AIC".to_string(),
+            );
+            aic
+        };
+        let bic = n_f * rss_safe.ln() + k_f * n_f.ln();
+        let mass_balance_max_err_pct =
+            compute_fit_mass_balance_err_pct(&fit_spec.observed, &fit_spec.stoich_weights);
+
+        return Ok(KineticFitResult {
+            model,
+            parameters,
+            times_s: table.times_s.clone(),
+            species_names: fit_spec.species_names,
+            observed: fit_spec.observed,
+            fitted,
+            residuals,
+            rss,
+            rmse,
+            r_squared,
+            aicc,
+            bic,
+            mass_balance_max_err_pct,
+            converged: true,
+            iterations: 1,
+            warnings,
+        });
+    }
+
     let mut warnings = warnings_init;
     let starts = build_multi_starts(&fit_spec, model, t_span);
     let mut best_theta = starts[0].clone();
@@ -493,6 +601,7 @@ fn fit_kinetic_model_inner(
                             val
                         }
                     }
+                    KineticModelKind::NoReaction => 0.0,
                 };
                 if dt_min.is_finite() && k_eff * dt_min > 3.0 {
                     unidentifiable = true;
@@ -591,9 +700,19 @@ pub fn select_best_kinetic_model(
         return Err("Model selection requires at least one candidate KineticModelKind".to_string());
     }
 
-    let mut fits = Vec::with_capacity(candidates.len());
-    let mut skipped_warnings = Vec::new();
+    let mut eval_candidates = Vec::with_capacity(candidates.len() + 1);
     for &model in candidates {
+        if !eval_candidates.contains(&model) {
+            eval_candidates.push(model);
+        }
+    }
+    if candidates.len() >= 2 && !eval_candidates.contains(&KineticModelKind::NoReaction) {
+        eval_candidates.push(KineticModelKind::NoReaction);
+    }
+
+    let mut fits = Vec::with_capacity(eval_candidates.len());
+    let mut skipped_warnings = Vec::new();
+    for model in eval_candidates {
         match fit_kinetic_model_inner(table, model, config, true) {
             Ok(res) => fits.push(res),
             Err(err) => skipped_warnings.push(format!("Skipped {model:?}: {err}")),
@@ -634,6 +753,16 @@ pub fn select_best_kinetic_model(
         .collect();
 
     let mut best_fit = fits.remove(0);
+    if best_fit
+        .parameters
+        .iter()
+        .any(|p| p.unidentifiable || p.bound_hit)
+    {
+        best_fit.warnings.push(
+            "Top AICc model contains unidentifiable or bound-hit rate parameter(s); prefer a simpler model or NoReaction."
+                .to_string(),
+        );
+    }
     best_fit.warnings.extend(skipped_warnings);
     Ok((best_fit, rows))
 }
@@ -1253,8 +1382,9 @@ fn build_fit_problem(
     let mut obs_p = false;
 
     if config.fit_all_available_species {
+        let is_null = model == KineticModelKind::NoReaction;
         if let Some(rb) = pick_rb {
-            if is_bimolecular || include_unmodeled_species {
+            if is_null || is_bimolecular || include_unmodeled_species {
                 species_names.push(rb.name.clone());
                 slots.push(SpeciesSlot::ReactantB);
                 observed.push(rb.concentrations.clone());
@@ -1264,7 +1394,7 @@ fn build_fit_problem(
             }
         }
         if let Some(inter) = pick_i {
-            if has_intermediate || include_unmodeled_species {
+            if is_null || has_intermediate || include_unmodeled_species {
                 species_names.push(inter.name.clone());
                 slots.push(SpeciesSlot::B);
                 observed.push(inter.concentrations.clone());
@@ -1290,6 +1420,36 @@ fn build_fit_problem(
     let mut param_units = Vec::new();
     let mut is_log_param = Vec::new();
     let mut param_lo = Vec::new();
+
+    if model == KineticModelKind::NoReaction {
+        for name in &species_names {
+            param_names.push(format!("{name}_mean"));
+            param_units.push(unit.clone());
+            is_log_param.push(false);
+            param_lo.push(f64::NEG_INFINITY);
+        }
+        return Ok((
+            FitProblem {
+                species_names,
+                slots,
+                observed,
+                stoich_weights,
+                param_names,
+                param_units,
+                is_log_param,
+                param_lo,
+                idx_k1: None,
+                idx_k2: None,
+                idx_a0: 0,
+                idx_b0: None,
+                idx_i0: None,
+                idx_p0: None,
+                idx_b_spec: None,
+                fixed_b0: None,
+            },
+            warnings,
+        ));
+    }
 
     let mut push_param = |name: &str, punit: String, is_log: bool, lo: f64| -> usize {
         let idx = param_names.len();
@@ -1332,6 +1492,7 @@ fn build_fit_problem(
             let k2 = push_param("k2", "s^-1".to_string(), true, -35.0);
             (Some(k1), Some(k2))
         }
+        KineticModelKind::NoReaction => (None, None),
     };
 
     let idx_a0 = push_param("A0", unit.clone(), false, 1e-12);
@@ -1391,6 +1552,14 @@ fn eval_model(
     let p0 = spec.idx_p0.map(|i| params[i]).unwrap_or(0.0);
     let i0 = spec.idx_i0.map(|i| params[i]).unwrap_or(0.0);
     let b_spec = spec.idx_b_spec.map(|i| params[i]).unwrap_or(0.0);
+
+    if model == KineticModelKind::NoReaction {
+        for (si, row) in out.iter_mut().enumerate() {
+            let c = params.get(si).copied().unwrap_or(0.0);
+            row.fill(c);
+        }
+        return out;
+    }
 
     if model == KineticModelKind::SecondOrderConsecutiveAbip {
         let k1 = spec.idx_k1.map(|i| params[i]).unwrap_or(0.0);
@@ -1475,7 +1644,9 @@ fn eval_model(
                 let rb = b0 - (a0 - a);
                 (a, 0.0, c, rb)
             }
-            KineticModelKind::SecondOrderConsecutiveAbip => unreachable!(),
+            KineticModelKind::SecondOrderConsecutiveAbip | KineticModelKind::NoReaction => {
+                unreachable!()
+            }
         };
 
         for (si, slot) in spec.slots.iter().enumerate() {
@@ -1776,6 +1947,20 @@ fn build_multi_starts(spec: &FitProblem, model: KineticModelKind, t_span: f64) -
                 }
             }
             starts.push(make_vec(k_base / denom, Some(1.02 * k_base)));
+        }
+        KineticModelKind::NoReaction => {
+            let means: Vec<f64> = spec
+                .observed
+                .iter()
+                .map(|row| {
+                    if row.is_empty() {
+                        0.0
+                    } else {
+                        row.iter().sum::<f64>() / (row.len() as f64)
+                    }
+                })
+                .collect();
+            starts.push(means);
         }
     }
     starts

@@ -1169,3 +1169,91 @@ fn gate5c_vtna_unequal_loadings() {
         res.best_order, res.best_rmse, res_noisy.best_order, res_noisy.order_uncertainty
     );
 }
+
+/// Gate 4.2c (R2 I3 + N4): Stationary control selects `NoReaction` decisively over
+/// `ConsecutiveFirstOrder` with zero bound-hit or unidentifiable parameters.
+#[test]
+fn gate2d_stationary_control_selects_no_reaction() {
+    use nmr_core::reaction_monitor::{SpeciesTrajectory, TrajectoryTable};
+
+    let n = 20usize;
+    let dt = 60.0_f64;
+    let mut rng = Rng::new(2026);
+    let times_s: Vec<f64> = (0..n).map(|i| i as f64 * dt).collect();
+    let const_species = |name: &str, role: SpeciesRole, mean: f64, rng: &mut Rng| {
+        let vals: Vec<f64> = (0..n).map(|_| mean + rng.normal(0.0, 0.005)).collect();
+        SpeciesTrajectory {
+            name: name.to_string(),
+            role,
+            proton_count: 1.0,
+            raw_integrals: vals.clone(),
+            concentrations: vals,
+            std_errs: vec![0.005; n],
+        }
+    };
+
+    let table = TrajectoryTable {
+        times_s,
+        concentration_unit: "a.u.".to_string(),
+        reference_name: None,
+        reference_concentration: None,
+        species: vec![
+            const_species("A", SpeciesRole::Reactant, 1.0, &mut rng),
+            const_species("B", SpeciesRole::Reactant, 0.9, &mut rng),
+            const_species("I", SpeciesRole::Intermediate, 0.5, &mut rng),
+            const_species("P", SpeciesRole::Product, 0.7, &mut rng),
+        ],
+        mass_balance_pct: vec![100.0; n],
+        warnings: Vec::new(),
+    };
+
+    let (best, rows) = select_best_kinetic_model(
+        &table,
+        &[
+            KineticModelKind::ZeroOrder,
+            KineticModelKind::FirstOrder,
+            KineticModelKind::ReversibleFirstOrder,
+            KineticModelKind::ConsecutiveFirstOrder,
+            KineticModelKind::SecondOrderHomodimer,
+            KineticModelKind::SecondOrderHetero,
+            KineticModelKind::SecondOrderConsecutiveAbip,
+        ],
+        &KineticFitConfig::default(),
+    )
+    .expect("stationary benchmark model selection");
+
+    assert_eq!(best.model, KineticModelKind::NoReaction);
+    assert_eq!(rows[0].model, KineticModelKind::NoReaction);
+    let consec = rows
+        .iter()
+        .find(|r| r.model == KineticModelKind::ConsecutiveFirstOrder)
+        .expect("consecutive row");
+    let delta_aicc = consec.aicc - rows[0].aicc;
+    let max_other_weight = rows
+        .iter()
+        .skip(1)
+        .map(|r| r.akaike_weight)
+        .fold(0.0_f64, f64::max);
+    eprintln!(
+        "GATE2D_NO_REACTION: winner={:?} w={:.4} max_other_w={:.4} delta_aicc_vs_consec={:.2}",
+        best.model, rows[0].akaike_weight, max_other_weight, delta_aicc
+    );
+    assert!(
+        rows[0].akaike_weight > 0.70,
+        "expected dominant NoReaction weight, got rows: {:?}",
+        rows
+    );
+    assert!(
+        rows[0].akaike_weight > 5.0 * max_other_weight,
+        "expected >5x evidence ratio over every alternative, got rows: {:?}",
+        rows
+    );
+    assert!(best.parameters.iter().all(|p| !p.bound_hit
+        && !p.unidentifiable
+        && p.ci95_lo.is_finite()
+        && p.ci95_hi.is_finite()));
+    assert!(
+        delta_aicc >= 4.0,
+        "expected delta AICc >= 4.0, got {delta_aicc:.3}"
+    );
+}
