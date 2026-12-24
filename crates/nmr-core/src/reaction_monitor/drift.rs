@@ -8,8 +8,8 @@
 //! - Abramowitz, M. & Stegun, I. A. *Handbook of Mathematical Functions* **1964**,
 //!   Eqs. 7.1.6 & 7.1.14 (series and Laplace continued fraction for `erfc`).
 
-use std::collections::BTreeSet;
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI, SQRT_2};
+use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::{FRAC_2_SQRT_PI, SQRT_2};
 
 use crate::evidence_graph::{EvidenceGraph, ExperimentKind, SpectralAnchor, SpectralObservation};
 use crate::nmr1d::Spectrum1D;
@@ -370,68 +370,166 @@ pub fn detect_intermediate_turn(
         .map(|(idx, is_rise, _)| (idx, is_rise))
 }
 
-/// Exact white-noise std attenuation factor introduced by sub-bin linear interpolation
-/// for a shift of `applied_shift_ppm` on a uniform axis with step `step_ppm`.
-///
-/// For stride-2 second differences `y[i] - 2*y[i+2] + y[i+4]`, the six underlying
-/// unshifted noise samples are disjoint, so there are no cross-terms and the std scales
-/// strictly by `sqrt((1-f)^2 + f^2)` (reducing to `1.0` when `f == 0`).
-fn linear_interp_std_factor(applied_shift_ppm: f64, step_ppm: f64) -> f64 {
-    if !applied_shift_ppm.is_finite()
-        || applied_shift_ppm == 0.0
-        || !step_ppm.is_finite()
-        || step_ppm == 0.0
-    {
-        return 1.0;
-    }
-    let frac = (-applied_shift_ppm / step_ppm).rem_euclid(1.0);
-    let var_factor = (1.0 - frac) * (1.0 - frac) + frac * frac;
-    var_factor.sqrt().clamp(FRAC_1_SQRT_2, 1.0)
-}
-
-/// Robustly estimate baseline per-bin noise `sigma` from second differences via `1.4826 * MAD`.
-///
-/// Uses stride-2 second differences (`y[i] - 2*y[i+2] + y[i+4]`) to eliminate lag-1
-/// autocorrelation cross-terms introduced by sub-bin linear interpolation in alignment, and
-/// de-attenuates by the exact linear-interpolation std factor `sqrt((1-f)^2 + f^2)`.
-fn estimate_spectrum_noise_sigma(values: &[f64], applied_shift_ppm: f64, step_ppm: f64) -> f64 {
+/// Compute the median of a slice without mutating it, avoiding heap allocation for short bands.
+fn median_slice(values: &[f64]) -> f64 {
     let n = values.len();
     if n == 0 {
         return 0.0;
     }
-    let (mut samples, atten_factor): (Vec<f64>, f64) = if n >= 8 {
-        let inv_sqrt6 = 1.0 / 6.0_f64.sqrt();
-        let s = values
-            .windows(5)
-            .map(|w| (w[0] - 2.0 * w[2] + w[4]) * inv_sqrt6)
-            .collect();
-        (s, linear_interp_std_factor(applied_shift_ppm, step_ppm))
-    } else if n >= 4 {
-        let inv_sqrt6 = 1.0 / 6.0_f64.sqrt();
-        let s = values
-            .windows(3)
-            .map(|w| (w[0] - 2.0 * w[1] + w[2]) * inv_sqrt6)
-            .collect();
-        let atten = if applied_shift_ppm.is_finite()
-            && applied_shift_ppm != 0.0
-            && step_ppm.is_finite()
-            && step_ppm != 0.0
-        {
-            let frac = (-applied_shift_ppm / step_ppm).rem_euclid(1.0);
-            ((6.0 - 20.0 * frac * (1.0 - frac)) / 6.0)
-                .max(1.0 / 6.0)
-                .sqrt()
-        } else {
-            1.0
-        };
-        (s, atten)
+    if n == 1 {
+        return values[0];
+    }
+    if n <= 32 {
+        let mut buf = [0.0_f64; 32];
+        buf[..n].copy_from_slice(values);
+        return median_in_place(&mut buf[..n]);
+    }
+    let mut owned = values.to_vec();
+    median_in_place(&mut owned)
+}
+
+/// Compute a coarse piecewise-linear block-median baseline across a 1D spectrum.
+///
+/// Flattens DC offsets, linear baseline ramps, and broad spectral wings while ignoring
+/// sparse narrow peaks thanks to the 50% breakdown point of the median.
+fn estimate_coarse_baseline(values: &[f64]) -> Vec<f64> {
+    let n = values.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n < 16 {
+        let med = median_slice(values);
+        return vec![med; n];
+    }
+    let block_len = if n >= 256 {
+        (n / 64).clamp(32, 64)
+    } else if n >= 64 {
+        (n / 4).clamp(16, 32)
     } else {
-        (values.to_vec(), 1.0)
+        (n / 4).max(8)
     };
-    let med = median_in_place(&mut samples);
-    let mut abs_dev: Vec<f64> = samples.into_iter().map(|v| (v - med).abs()).collect();
+    let mut centers = Vec::with_capacity(n / block_len + 2);
+    let mut medians = Vec::with_capacity(n / block_len + 2);
+    let mut start = 0usize;
+    while start < n {
+        let end = (start + block_len).min(n);
+        if end - start < block_len / 2 && !centers.is_empty() {
+            // Merge a tiny trailing remainder into the previous block so its median stays stable.
+            let prev_start = (start - block_len).min(n);
+            centers.pop();
+            medians.pop();
+            centers.push(0.5 * (prev_start + (end - 1)) as f64);
+            medians.push(median_slice(&values[prev_start..end]));
+            break;
+        }
+        centers.push(0.5 * (start + (end - 1)) as f64);
+        medians.push(median_slice(&values[start..end]));
+        start = end;
+    }
+
+    if centers.len() == 1 {
+        return vec![medians[0]; n];
+    }
+
+    let mut baseline = Vec::with_capacity(n);
+    let mut seg = 0usize;
+    let last_seg = centers.len() - 2;
+    for i in 0..n {
+        let x = i as f64;
+        if x <= centers[0] {
+            baseline.push(medians[0]);
+            continue;
+        }
+        if x >= centers[last_seg + 1] {
+            baseline.push(medians[last_seg + 1]);
+            continue;
+        }
+        while seg < last_seg && x > centers[seg + 1] {
+            seg += 1;
+        }
+        let x0 = centers[seg];
+        let x1 = centers[seg + 1];
+        let t = if x1 > x0 { (x - x0) / (x1 - x0) } else { 0.0 };
+        baseline.push(medians[seg] + t * (medians[seg + 1] - medians[seg]));
+    }
+    baseline
+}
+
+/// Robustly estimate marginal per-bin noise `sigma` from coarse-block-median-detrended
+/// residuals via `1.4826 * MAD`, optionally restricted to unmasked signal-free bins.
+///
+/// Unlike finite-difference estimators, this remains accurate under correlated noise
+/// introduced by moving-average smoothing, apodization, zero-filling, or sub-bin alignment
+/// interpolation, while ignoring DC offsets, linear ramps, and sparse peaks.
+fn estimate_spectrum_noise_sigma(values: &[f64], baseline: &[f64], masked: Option<&[bool]>) -> f64 {
+    let n = values.len();
+    if n == 0 || baseline.len() != n {
+        return 0.0;
+    }
+    let mut residuals: Vec<f64> = match masked {
+        Some(mask) if mask.len() == n => values
+            .iter()
+            .zip(baseline.iter())
+            .zip(mask.iter())
+            .filter_map(|((&y, &b), &m)| if m { None } else { Some(y - b) })
+            .collect(),
+        _ => values
+            .iter()
+            .zip(baseline.iter())
+            .map(|(&y, &b)| y - b)
+            .collect(),
+    };
+    if residuals.is_empty() {
+        return 0.0;
+    }
+    let med = median_in_place(&mut residuals);
+    let mut abs_dev: Vec<f64> = residuals.into_iter().map(|v| (v - med).abs()).collect();
     let mad = median_in_place(&mut abs_dev);
-    (MAD_TO_SIGMA * mad / atten_factor).max(0.0)
+    (MAD_TO_SIGMA * mad).max(0.0)
+}
+
+/// Estimate the local baseline beneath candidate peak `idx` by linearly interpolating
+/// between the medians of left and right flank bands located outside the peak core.
+///
+/// On a linear baseline or convex Lorentzian skirt this cancels the underlying tail height
+/// so noise ripples sitting on broad shoulders cannot pass the SNR peak-height threshold.
+fn local_flank_baseline(y: &[f64], idx: usize, inner: usize, band: usize) -> f64 {
+    let n = y.len();
+    let left_opt = if idx > inner {
+        let lo = idx.saturating_sub(inner + band);
+        let hi = idx.saturating_sub(inner);
+        if lo < hi {
+            Some((0.5 * (lo + hi - 1) as f64, median_slice(&y[lo..hi])))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let right_lo = (idx + inner + 1).min(n);
+    let right_hi = (idx + inner + 1 + band).min(n);
+    let right_opt = if right_lo < right_hi {
+        Some((
+            0.5 * (right_lo + right_hi - 1) as f64,
+            median_slice(&y[right_lo..right_hi]),
+        ))
+    } else {
+        None
+    };
+
+    match (left_opt, right_opt) {
+        (Some((pl, ml)), Some((pr, mr))) => {
+            if pr > pl {
+                ml + (mr - ml) * ((idx as f64 - pl) / (pr - pl))
+            } else {
+                0.5 * (ml + mr)
+            }
+        }
+        (Some((_, ml)), None) => ml,
+        (None, Some((_, mr))) => mr,
+        (None, None) => 0.0,
+    }
 }
 
 /// Check whether `ppm` lies inside any excluded window (bounds auto-ordered).
@@ -512,39 +610,53 @@ fn local_peak_prominence(y: &[f64], idx: usize) -> f64 {
 
 /// Discover consensus peaks across ALL timepoints so emerging intermediates/products absent at `t=0`
 /// are captured alongside starting reactants and smoothly shift-drifting peaks.
+///
+/// Requires both local-flank-baseline-subtracted height AND topographic prominence to exceed
+/// `min_snr * noise_sigma`, eliminating phantom detections on broad Lorentzian skirts and DC ramps.
 fn discover_consensus_peaks(
     ordered_specs: &[&Spectrum1D],
+    baselines: &[Vec<f64>],
     noise_sigma: f64,
     config: &DriftDetectionConfig,
 ) -> Vec<(f64, f64, f64)> {
-    let mut global_max = 0.0_f64;
-    for spec in ordered_specs {
-        for &v in &spec.real {
-            if v > global_max {
-                global_max = v;
+    let mut global_max_above = 0.0_f64;
+    for (spec, base) in ordered_specs.iter().zip(baselines.iter()) {
+        for (&v, &b) in spec.real.iter().zip(base.iter()) {
+            let above = v - b;
+            if above > global_max_above {
+                global_max_above = above;
             }
         }
     }
-    if global_max <= 0.0 {
+    if global_max_above <= 0.0 {
         return Vec::new();
     }
 
     let threshold = if noise_sigma > 0.0 {
         config.min_snr * noise_sigma
     } else {
-        1e-9 * global_max
+        1e-9 * global_max_above
     };
 
     let mut detections = Vec::new();
-    for (time_idx, spec) in ordered_specs.iter().enumerate() {
+    for (time_idx, (spec, base)) in ordered_specs.iter().zip(baselines.iter()).enumerate() {
         let y = &spec.real;
         let n = y.len();
         if n < 3 {
             continue;
         }
+        let dx = spec.bin_width_ppm().max(1e-12);
+        let max_side = (n / 4).max(1);
+        let inner = (((0.5 * config.peak_match_tol_ppm) / dx).round() as usize)
+            .clamp(4, 64)
+            .min(max_side);
+        let band = (((0.5 * config.peak_match_tol_ppm) / dx).round() as usize)
+            .clamp(6, 64)
+            .min(max_side);
+
         let mut i = 1usize;
         while i + 1 < n {
-            if y[i] > threshold && y[i] >= y[i - 1] && y[i] >= y[i + 1] {
+            if y[i] - base[i] > threshold && y[i] >= y[i - 1] && y[i] >= y[i + 1] {
                 // Handle flat plateaus by taking the plateau midpoint.
                 let mut end = i;
                 while end + 1 < n && y[end + 1] == y[i] {
@@ -553,15 +665,19 @@ fn discover_consensus_peaks(
                 let is_peak = end + 1 < n && y[i] > y[i - 1] && y[end] > y[end + 1];
                 if is_peak {
                     let peak_idx = (i + end) / 2;
-                    let prominence = local_peak_prominence(y, peak_idx);
-                    if prominence >= threshold {
-                        let ppm = refine_peak_ppm(spec, peak_idx);
-                        if !is_excluded_ppm(ppm, &config.excluded_windows_ppm) {
-                            detections.push(RawPeakDetection {
-                                time_idx,
-                                ppm,
-                                height: y[peak_idx],
-                            });
+                    let flank_base = local_flank_baseline(y, peak_idx, inner, band);
+                    let height_above_base = y[peak_idx] - flank_base;
+                    if height_above_base >= threshold {
+                        let prominence = local_peak_prominence(y, peak_idx);
+                        if prominence >= threshold {
+                            let ppm = refine_peak_ppm(spec, peak_idx);
+                            if !is_excluded_ppm(ppm, &config.excluded_windows_ppm) {
+                                detections.push(RawPeakDetection {
+                                    time_idx,
+                                    ppm,
+                                    height: height_above_base,
+                                });
+                            }
                         }
                     }
                 }
@@ -624,13 +740,16 @@ fn discover_consensus_peaks(
     // Order ascending by center_ppm for deterministic IDs and non-overlapping boundary splits.
     clusters.sort_by(|a, b| a.center_ppm.total_cmp(&b.center_ppm));
 
+    // Size windows wide enough that moderate linewidth broadening (e.g., 1 -> 3 Hz shim drift)
+    // does not truncate Lorentzian wings and induce artificial area decay under baseline removal.
+    let half_w = tol.max(0.12);
     let axis_lo = ordered_specs[0].axis.min_ppm();
     let axis_hi = ordered_specs[0].axis.max_ppm();
     let mut windows: Vec<(f64, f64, f64)> = clusters
         .iter()
         .map(|cl| {
-            let lo = (cl.min_det_ppm - tol).max(axis_lo);
-            let hi = (cl.max_det_ppm + tol).min(axis_hi);
+            let lo = (cl.min_det_ppm - half_w).max(axis_lo);
+            let hi = (cl.max_det_ppm + half_w).min(axis_hi);
             (cl.center_ppm, lo, hi.max(lo))
         })
         .collect();
@@ -666,62 +785,271 @@ fn discover_consensus_peaks(
     windows
 }
 
-/// Integrate `spec.real` across bins inside `[lo_ppm, hi_ppm]` using the trapezoidal rule.
-/// Also returns the propagated integral noise factor `sqrt(sum w_i^2)` (where `w_i` are in ppm).
+/// Compute local linear baseline anchors `(b_lo, b_hi, pos_lo, span)` for a window slice `y`
+/// using short edge medians so DC offsets, linear ramps, and broad neighboring tails cancel exactly.
+fn window_linear_baseline(y: &[f64]) -> (f64, f64, f64, f64) {
+    let m = y.len();
+    let edge_n = if m >= 6 {
+        (m / 16).clamp(3, 24).min(m / 2)
+    } else {
+        1
+    };
+    let b_lo = median_slice(&y[..edge_n]);
+    let b_hi = median_slice(&y[(m - edge_n)..]);
+    let pos_lo = 0.5 * (edge_n - 1) as f64;
+    let pos_hi = (m - 1) as f64 - 0.5 * (edge_n - 1) as f64;
+    let span = (pos_hi - pos_lo).max(1e-12);
+    (b_lo, b_hi, pos_lo, span)
+}
+
+/// Trapezoidal integral of `y` after subtracting the local edge-median-anchored linear baseline.
+fn integrate_bins_baseline_subtracted(y: &[f64], dx: f64) -> f64 {
+    let m = y.len();
+    if m == 0 {
+        return 0.0;
+    }
+    if m == 1 {
+        return y[0] * dx;
+    }
+    if m == 2 {
+        return 0.0;
+    }
+    let (b_lo, b_hi, pos_lo, span) = window_linear_baseline(y);
+    let mut sum = 0.0_f64;
+    for (k, &val) in y.iter().enumerate() {
+        let base = b_lo + (b_hi - b_lo) * ((k as f64 - pos_lo) / span);
+        let w = if k == 0 || k + 1 == m { 0.5 * dx } else { dx };
+        sum += w * (val - base);
+    }
+    sum
+}
+
+/// Integrate `spec.real` across bins inside `[lo_ppm, hi_ppm]` using the local-baseline-subtracted
+/// trapezoidal rule. Also returns the white-noise weight norm `sqrt(sum w_i^2)`, window bin count,
+/// and refined peak center when baseline-subtracted peak height clears `pos_snr_thresh`.
 fn integrate_window_and_peak_pos(
     spec: &Spectrum1D,
     lo_ppm: f64,
     hi_ppm: f64,
-    fallback_ppm: f64,
     pos_snr_thresh: f64,
-) -> (f64, f64, Option<f64>) {
+) -> (f64, f64, usize, Option<f64>) {
     let dx = spec.bin_width_ppm();
-    let mut idxs: Vec<usize> = Vec::new();
+    let mut start_opt: Option<usize> = None;
+    let mut end_idx = 0usize;
     for i in 0..spec.real.len() {
         let p = spec.ppm_at(i);
         if p >= lo_ppm && p <= hi_ppm {
-            idxs.push(i);
+            if start_opt.is_none() {
+                start_opt = Some(i);
+            }
+            end_idx = i;
         }
     }
-    if idxs.is_empty() {
-        return (0.0, dx, None);
-    }
+    let Some(start_idx) = start_opt else {
+        return (0.0, dx, 0, None);
+    };
+    let slice = &spec.real[start_idx..=end_idx];
+    let m = slice.len();
 
-    let (integral, weight_sq_sum) = if idxs.len() == 1 {
-        let i0 = idxs[0];
-        (spec.real[i0] * dx, dx * dx)
+    let integral = integrate_bins_baseline_subtracted(slice, dx);
+    let weight_sq_sum = if m == 1 {
+        dx * dx
     } else {
-        let mut sum = 0.0_f64;
-        let mut w2 = 0.0_f64;
-        for (pos, &bin) in idxs.iter().enumerate() {
-            let w = if pos == 0 || pos + 1 == idxs.len() {
-                0.5 * dx
-            } else {
-                dx
-            };
-            sum += w * spec.real[bin];
-            w2 += w * w;
-        }
-        (sum, w2)
+        // Two endpoints carry weight 0.5 * dx, interior (m - 2) bins carry weight dx.
+        (m.saturating_sub(2) as f64 + 0.5) * dx * dx
     };
 
-    let mut max_bin = idxs[0];
-    let mut max_val = spec.real[max_bin];
-    for &bin in &idxs[1..] {
-        if spec.real[bin] > max_val {
-            max_val = spec.real[bin];
-            max_bin = bin;
+    let (b_lo, b_hi, pos_lo, span) = if m >= 2 {
+        window_linear_baseline(slice)
+    } else {
+        (0.0, 0.0, 0.0, 1.0)
+    };
+    let mut max_rel = 0usize;
+    let mut max_above = f64::NEG_INFINITY;
+    for (k, &val) in slice.iter().enumerate() {
+        let above = if m >= 2 {
+            val - (b_lo + (b_hi - b_lo) * ((k as f64 - pos_lo) / span))
+        } else {
+            val
+        };
+        if above > max_above {
+            max_above = above;
+            max_rel = k;
         }
     }
 
-    let pos_opt = if max_val >= pos_snr_thresh && max_val.is_finite() {
-        Some(refine_peak_ppm(spec, max_bin))
+    let pos_opt = if max_above >= pos_snr_thresh && max_above.is_finite() {
+        Some(refine_peak_ppm(spec, start_idx + max_rel))
     } else {
-        let _ = fallback_ppm;
         None
     };
 
-    (integral, weight_sq_sum.sqrt(), pos_opt)
+    (integral, weight_sq_sum.sqrt(), m, pos_opt)
+}
+
+/// Build a boolean mask marking bins inside any consensus peak window or excluded window,
+/// expanded by `pad_ppm` on each side so noise-estimation windows stay cleanly signal-free.
+fn build_signal_mask(
+    ref_spec: &Spectrum1D,
+    peak_windows: &[(f64, f64, f64)],
+    excluded_windows_ppm: &[(f64, f64)],
+    pad_ppm: f64,
+) -> Vec<bool> {
+    let n = ref_spec.real.len();
+    let mut masked = vec![false; n];
+    for (i, slot) in masked.iter_mut().enumerate() {
+        let p = ref_spec.ppm_at(i);
+        let in_peak = peak_windows
+            .iter()
+            .any(|&(_, lo, hi)| p >= lo - pad_ppm && p <= hi + pad_ppm);
+        let in_excl = if in_peak {
+            true
+        } else {
+            excluded_windows_ppm.iter().any(|&(a, b)| {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                p >= lo - pad_ppm && p <= hi + pad_ppm
+            })
+        };
+        *slot = in_excl;
+    }
+    masked
+}
+
+/// Collect non-overlapping contiguous signal-free bin spans of length `win_bins`.
+fn collect_signal_free_spans(masked: &[bool], win_bins: usize) -> Vec<usize> {
+    if win_bins == 0 {
+        return Vec::new();
+    }
+    let mut starts = Vec::new();
+    let n = masked.len();
+    let mut i = 0usize;
+    while i < n {
+        if masked[i] {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < n && !masked[i] {
+            i += 1;
+        }
+        let run_len = i - run_start;
+        let mut s = run_start;
+        while s + win_bins <= run_start + run_len {
+            starts.push(s);
+            s += win_bins;
+        }
+    }
+    starts
+}
+
+/// Bartlett autocorrelation-corrected window integral noise fallback used when fewer than
+/// 8 signal-free windows of width `win_bins` are available.
+fn bartlett_integral_noise(
+    ordered_specs: &[&Spectrum1D],
+    baselines: &[Vec<f64>],
+    masked: &[bool],
+    win_bins: usize,
+    sigma_point: f64,
+    avg_weight_norm: f64,
+) -> f64 {
+    let white_floor = sigma_point * avg_weight_norm;
+    if win_bins <= 1 || sigma_point <= 0.0 || ordered_specs.is_empty() {
+        return white_floor;
+    }
+    let max_lag = win_bins.min(64);
+    let mut num = vec![0.0_f64; max_lag + 1];
+    let mut cnt = vec![0usize; max_lag + 1];
+    let mut var_sum = 0.0_f64;
+    let mut var_cnt = 0usize;
+
+    for (spec, base) in ordered_specs.iter().zip(baselines.iter()) {
+        let y = &spec.real;
+        let n = y.len();
+        let mut i = 0usize;
+        while i < n {
+            if masked[i] {
+                i += 1;
+                continue;
+            }
+            let r_i = y[i] - base[i];
+            var_sum += r_i * r_i;
+            var_cnt += 1;
+            for lag in 1..=max_lag {
+                let j = i + lag;
+                if j >= n || masked[j] {
+                    break;
+                }
+                let r_j = y[j] - base[j];
+                num[lag] += r_i * r_j;
+                cnt[lag] += 1;
+            }
+            i += 1;
+        }
+    }
+
+    if var_cnt < 16 {
+        return white_floor;
+    }
+    let var0 = var_sum / (var_cnt as f64);
+    if var0 <= 0.0 || !var0.is_finite() {
+        return white_floor;
+    }
+    let mut rho_sum = 0.0_f64;
+    for lag in 1..=max_lag {
+        if cnt[lag] < 8 {
+            break;
+        }
+        let rho = (num[lag] / (cnt[lag] as f64)) / var0;
+        let weight = 1.0 - (lag as f64) / ((max_lag + 1) as f64);
+        rho_sum += weight * rho;
+    }
+    let vif = (1.0 + 2.0 * rho_sum).max(1.0);
+    (white_floor * vif.sqrt()).max(white_floor)
+}
+
+/// Estimate integral noise directly from non-overlapping signal-free windows of matching bin width
+/// using the exact same local-baseline-subtracted trapezoidal integrator (`1.4826 * MAD`),
+/// falling back to Bartlett autocorrelation-corrected variance when `< 8` signal-free windows exist,
+/// and floored at the white-noise baseline variance.
+fn estimate_integrated_noise(
+    ordered_specs: &[&Spectrum1D],
+    baselines: &[Vec<f64>],
+    masked: &[bool],
+    win_bins: usize,
+    sigma_point: f64,
+    avg_weight_norm: f64,
+) -> f64 {
+    let white_floor = sigma_point * avg_weight_norm;
+    if win_bins == 0 || ordered_specs.is_empty() {
+        return white_floor;
+    }
+    let dx = ordered_specs[0].bin_width_ppm();
+    let spans = collect_signal_free_spans(masked, win_bins);
+    if spans.len() >= 8 {
+        let mut areas = Vec::with_capacity(spans.len() * ordered_specs.len());
+        for spec in ordered_specs {
+            let y = &spec.real;
+            for &s in &spans {
+                areas.push(integrate_bins_baseline_subtracted(
+                    &y[s..(s + win_bins)],
+                    dx,
+                ));
+            }
+        }
+        let med = median_in_place(&mut areas);
+        let mut abs_dev: Vec<f64> = areas.into_iter().map(|a| (a - med).abs()).collect();
+        let mad = median_in_place(&mut abs_dev);
+        let emp_noise = (MAD_TO_SIGMA * mad).max(0.0);
+        return emp_noise.max(white_floor);
+    }
+    bartlett_integral_noise(
+        ordered_specs,
+        baselines,
+        masked,
+        win_bins,
+        sigma_point,
+        avg_weight_norm,
+    )
 }
 
 /// Validate config parameters before running drift detection.
@@ -825,20 +1153,61 @@ pub fn detect_reacting_mixture_drift(
         );
     }
 
-    // Robust baseline noise sigma across all timepoints (corrected for sub-bin linear interpolation).
-    let mut per_spec_sigma: Vec<f64> = ordered_pts
+    // Robust marginal noise sigma across all timepoints using coarse-block-median detrending.
+    let baselines: Vec<Vec<f64>> = ordered_specs
         .iter()
-        .map(|pt| {
-            estimate_spectrum_noise_sigma(
-                &pt.spectrum.real,
-                pt.applied_shift_ppm,
-                pt.spectrum.axis.step_ppm,
-            )
-        })
+        .map(|spec| estimate_coarse_baseline(&spec.real))
         .collect();
-    let noise_sigma = median_in_place(&mut per_spec_sigma);
+    let mut pass1_sigmas: Vec<f64> = ordered_specs
+        .iter()
+        .zip(baselines.iter())
+        .map(|(spec, base)| estimate_spectrum_noise_sigma(&spec.real, base, None))
+        .collect();
+    let pass1_sigma = median_in_place(&mut pass1_sigmas);
 
-    let peak_windows = discover_consensus_peaks(&ordered_specs, noise_sigma, config);
+    let pass1_windows = discover_consensus_peaks(&ordered_specs, &baselines, pass1_sigma, config);
+
+    // Pass-2 refinement: recompute sigma strictly on far-from-peak bins so broad Lorentzian
+    // skirts around strong peaks cannot inflate the marginal noise estimate.
+    let (noise_sigma, peak_windows) = if !pass1_windows.is_empty() {
+        let mut refined_mask = build_signal_mask(
+            ordered_specs[0],
+            &pass1_windows,
+            &config.excluded_windows_ppm,
+            0.25,
+        );
+        let unmasked_count = refined_mask.iter().filter(|&&m| !m).count();
+        if unmasked_count < 128 {
+            refined_mask = build_signal_mask(
+                ordered_specs[0],
+                &pass1_windows,
+                &config.excluded_windows_ppm,
+                0.10,
+            );
+        }
+        let usable = refined_mask.iter().filter(|&&m| !m).count();
+        if usable >= 32 {
+            let mut pass2_sigmas: Vec<f64> = ordered_specs
+                .iter()
+                .zip(baselines.iter())
+                .map(|(spec, base)| {
+                    estimate_spectrum_noise_sigma(&spec.real, base, Some(&refined_mask))
+                })
+                .collect();
+            let sigma2 = median_in_place(&mut pass2_sigmas);
+            if sigma2 > 0.0 && sigma2.is_finite() {
+                let final_windows =
+                    discover_consensus_peaks(&ordered_specs, &baselines, sigma2, config);
+                (sigma2, final_windows)
+            } else {
+                (pass1_sigma, pass1_windows)
+            }
+        } else {
+            (pass1_sigma, pass1_windows)
+        }
+    } else {
+        (pass1_sigma, pass1_windows)
+    };
     if peak_windows.is_empty() {
         warnings.push("no consensus peaks exceeded min_snr * noise_sigma".to_string());
         return Ok(DriftReport {
@@ -891,6 +1260,15 @@ pub fn detect_reacting_mixture_drift(
         1e-12
     };
 
+    let signal_pad_ppm = config.peak_match_tol_ppm.max(0.05);
+    let signal_mask = build_signal_mask(
+        ordered_specs[0],
+        &peak_windows,
+        &config.excluded_windows_ppm,
+        signal_pad_ppm,
+    );
+    let mut integral_noise_cache: BTreeMap<usize, f64> = BTreeMap::new();
+
     let mut pending = Vec::with_capacity(peak_windows.len());
     for (pi, &(center_ppm, lo_ppm, hi_ppm)) in peak_windows.iter().enumerate() {
         let mut integrals = Vec::with_capacity(n_tp);
@@ -898,12 +1276,14 @@ pub fn detect_reacting_mixture_drift(
         let mut valid_shift_times_min = Vec::with_capacity(n_tp);
         let mut valid_shift_ppms = Vec::with_capacity(n_tp);
         let mut weight_norm_acc = 0.0_f64;
+        let mut win_bins = 0usize;
 
         for (ti, spec) in ordered_specs.iter().enumerate() {
-            let (area, w_norm, pos_opt) =
-                integrate_window_and_peak_pos(spec, lo_ppm, hi_ppm, center_ppm, pos_snr_thresh);
+            let (area, w_norm, m_bins, pos_opt) =
+                integrate_window_and_peak_pos(spec, lo_ppm, hi_ppm, pos_snr_thresh);
             integrals.push(area);
             weight_norm_acc += w_norm;
+            win_bins = m_bins;
             if let Some(pos) = pos_opt {
                 peak_positions_ppm.push(pos);
                 valid_shift_times_min.push(times_min[ti]);
@@ -914,7 +1294,20 @@ pub fn detect_reacting_mixture_drift(
         }
 
         let avg_weight_norm = weight_norm_acc / (n_tp as f64);
-        let integrated_noise = noise_sigma * avg_weight_norm;
+        let integrated_noise = if let Some(&cached) = integral_noise_cache.get(&win_bins) {
+            cached.max(noise_sigma * avg_weight_norm)
+        } else {
+            let est = estimate_integrated_noise(
+                &ordered_specs,
+                &baselines,
+                &signal_mask,
+                win_bins,
+                noise_sigma,
+                avg_weight_norm,
+            );
+            integral_noise_cache.insert(win_bins, est);
+            est
+        };
 
         let max_int = integrals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let min_int = integrals.iter().copied().fold(f64::INFINITY, f64::min);
