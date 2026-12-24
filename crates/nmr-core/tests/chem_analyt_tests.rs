@@ -5656,3 +5656,131 @@ fn r14_diene_cycloalkenone_brace_and_gate_closer_test() {
         errs.join("\n")
     );
 }
+
+#[test]
+fn t32_5_iupac_polyenes_alkanoyloxy_disulfanes_and_style_test() {
+    let mut errs = Vec::new();
+
+    // 1. Branched & cyclic polyenes and enynes (generator exact expectations)
+    for (smi, expect_name) in [
+        ("C=CC(C)=C", "2-methylbuta-1,3-diene"),
+        ("C=CC(CC)=C", "2-ethylbuta-1,3-diene"),
+        ("C=CC(C)=CC=C", "3-methylhexa-1,3,5-triene"),
+        ("C=CC#C", "but-1-en-3-yne"),
+        ("C#CCC=C", "pent-1-en-4-yne"),
+        ("C=CC=CC#C", "hexa-1,3-dien-5-yne"),
+        ("C=CC#CC#C", "hex-1-en-3,5-diyne"),
+        ("C1=CCC=CC1", "cyclohexa-1,4-diene"),
+        ("C1=CC=CCC1", "cyclohexa-1,3-diene"),
+        ("C1=CCC=C1", "cyclopenta-1,3-diene"),
+        (
+            "CC1=CCC(C(=C)C)CC1",
+            "1-methyl-4-(prop-1-en-2-yl)cyclohex-1-ene",
+        ),
+        ("C=C(C)c1ccccc1", "(prop-1-en-2-yl)benzene"),
+        // 3. Branched & unsymmetric dialkyl disulfanes + benzyl benzoate
+        ("CC(C)SSC(C)C", "1,2-diisopropyldisulfane"),
+        ("CC(C)(C)SSC(C)(C)C", "1,2-bis(tert-butyl)disulfane"),
+        ("CCSSC(C)C", "1-ethyl-2-isopropyldisulfane"),
+        ("O=C(OCc1ccccc1)c1ccccc1", "benzyl benzoate"),
+        // 4. Style nits
+        ("C=CCl", "chloroethene"),
+        ("C=CBr", "bromoethene"),
+        ("CCCl", "chloroethane"),
+        ("CC(=O)OCc1ccccc1", "benzyl ethanoate"),
+        ("CC(=O)OCCc1ccccc1", "2-phenylethyl ethanoate"),
+        ("Cc1ccc(C2CCCCC2)cc1", "1-cyclohexyl-4-methylbenzene"),
+    ] {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        match mol_to_iupac_name(&m) {
+            Ok(n) if n == expect_name => {
+                println!("OK T32.5 NAME: {smi} -> {n}");
+            }
+            Ok(n) => errs.push(format!("name '{smi}': got '{n}', expected '{expect_name}'")),
+            Err(e) => errs.push(format!("name '{smi}': ERR {e}")),
+        }
+    }
+
+    // Check round-trip parsing of all newly fixed names and alternate forms.
+    for (name_in, expect_formula) in [
+        ("2-methylbuta-1,3-diene", "C5H8"),
+        ("but-1-en-3-yne", "C4H4"),
+        ("hexa-1,3-dien-5-yne", "C6H6"),
+        ("hex-1-en-3,5-diyne", "C6H4"),
+        ("cyclohexa-1,3-diene", "C6H8"),
+        ("4-methylcyclohexa-1,3-diene", "C7H10"),
+        ("1-methyl-4-(prop-1-en-2-yl)cyclohex-1-ene", "C10H16"),
+        ("1,2-diisopropyldisulfane", "C6H14S2"),
+        ("1,2-di(propan-2-yl)disulfane", "C6H14S2"),
+        ("1,2-bis(propan-2-yl)disulfane", "C6H14S2"),
+        ("1,2-bis(tert-butyl)disulfane", "C8H18S2"),
+        ("1-ethyl-2-isopropyldisulfane", "C5H12S2"),
+        ("benzyl benzoate", "C14H12O2"),
+        ("phenylmethyl benzoate", "C14H12O2"),
+        ("chloroethene", "C2H3Cl"),
+        ("benzyl ethanoate", "C9H10O2"),
+        ("phenylmethyl ethanoate", "C9H10O2"),
+        ("2-phenylethyl ethanoate", "C10H12O2"),
+        ("1-cyclohexyl-4-methylbenzene", "C13H18"),
+        ("2-(octanoyloxy)benzoic acid", "C15H20O4"),
+        ("1,4-bis(octanoyloxy)benzene", "C22H34O4"),
+    ] {
+        match iupac_name_to_mol(name_in) {
+            Ok(m) => {
+                let f = hill_formula(&element_counts_of_mol(&m).0);
+                if f != expect_formula {
+                    errs.push(format!(
+                        "parse '{name_in}': got {f}, expected {expect_formula}"
+                    ));
+                } else {
+                    println!("OK T32.5 PARSE: {name_in} -> {f}");
+                }
+            }
+            Err(e) => errs.push(format!("parse '{name_in}': ERR {e}")),
+        }
+    }
+
+    // 2. Generalize n-alkanoyloxy parsing to C1–C12 (must contain C=O ester, never alkoxy!).
+    let alkanoyloxy_names = [
+        (1, "methanoyloxybenzene"),
+        (2, "ethanoyloxybenzene"),
+        (3, "propanoyloxybenzene"),
+        (4, "butanoyloxybenzene"),
+        (5, "pentanoyloxybenzene"),
+        (6, "hexanoyloxybenzene"),
+        (7, "heptanoyloxybenzene"),
+        (8, "octanoyloxybenzene"),
+        (9, "nonanoyloxybenzene"),
+        (10, "decanoyloxybenzene"),
+        (11, "undecanoyloxybenzene"),
+        (12, "dodecanoyloxybenzene"),
+    ];
+    for (c_len, name_in) in alkanoyloxy_names {
+        let expect_formula = format!("C{}H{}O2", 6 + c_len, 4 + 2 * c_len);
+        match iupac_name_to_mol(name_in) {
+            Ok(m) => {
+                let f = hill_formula(&element_counts_of_mol(&m).0);
+                let has_carbonyl = m.bonds.iter().any(|b| {
+                    b.order == 2
+                        && ((m.atoms[b.a].element == "C" && m.atoms[b.b].element == "O")
+                            || (m.atoms[b.a].element == "O" && m.atoms[b.b].element == "C"))
+                });
+                if f != expect_formula || !has_carbonyl {
+                    errs.push(format!(
+                        "alkanoyloxy C{c_len} '{name_in}': got {f} (carbonyl={has_carbonyl}), expected {expect_formula} (carbonyl=true)"
+                    ));
+                } else {
+                    println!("OK T32.5 ALKANOXY: {name_in} -> {f}");
+                }
+            }
+            Err(e) => errs.push(format!("alkanoyloxy C{c_len} '{name_in}': ERR {e}")),
+        }
+    }
+
+    assert!(
+        errs.is_empty(),
+        "T32.5 IUPAC errors ({}):\n{}",
+        errs.len(),
+        errs.join("\n")
+    );
+}
