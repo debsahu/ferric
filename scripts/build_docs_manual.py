@@ -64,6 +64,7 @@ EXPECTED_MANUAL_CHAPTERS: Tuple[str, ...] = (
     "08-metabolomics-and-chemometrics.md",
     "09-alphafold-and-integrative-nmr.md",
     "10-references-and-acknowledgments.md",
+    "12-reaction-monitoring-and-kinetics.md",
 )
 
 KNOWN_TOUR_PAGES: Set[str] = {
