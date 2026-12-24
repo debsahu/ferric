@@ -2,8 +2,10 @@ use nmr_core::evidence_graph::{EvidenceGraph, ExperimentKind, SpectralAnchor};
 use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
 use nmr_core::reaction_monitor::{
     benjamini_hochberg_fdr, detect_intermediate_turn, detect_reacting_mixture_drift,
-    emit_drift_to_evidence_graph, mann_kendall_test, theil_sen_slope, DriftDetectionConfig,
-    PeakTrendKind, ReactionSeries, SpeciesRole, TimeAxisSource, TimePointSpectrum,
+    emit_drift_to_evidence_graph, mann_kendall_test, normalize_and_align_series,
+    synthesize_stationary_control, theil_sen_slope, DriftDetectionConfig, IngestConfig,
+    IngestNormalization, PeakTrendKind, ReactionSeries, SpeciesRole, SyntheticReactionConfig,
+    TimeAxisSource, TimePointSpectrum,
 };
 use nmr_core::spectrum::AxisPpm;
 
@@ -666,4 +668,226 @@ fn handles_adversarial_and_edge_case_series_cleanly() {
         ..DriftDetectionConfig::default()
     };
     assert!(detect_reacting_mixture_drift(&three_pts, &bad_cfg).is_err());
+}
+
+fn moving_average_in_place(y: &mut [f64], kernel: usize) {
+    if kernel <= 1 || y.is_empty() {
+        return;
+    }
+    let half = kernel / 2;
+    let src = y.to_vec();
+    let n = src.len();
+    for (i, slot) in y.iter_mut().enumerate() {
+        let lo = i.saturating_sub(half);
+        let hi = (i + half + 1).min(n);
+        let sum: f64 = src[lo..hi].iter().sum();
+        *slot = sum / ((hi - lo) as f64);
+    }
+}
+
+#[test]
+fn b3_linewidth_broadening_ramp_zero_false_positives() {
+    // Same 5 stationary peak positions/intensities as synthesize_stationary_control.
+    let axis = AxisPpm::from_bounds("1H", 32_768, 10.0, 0.0, 400.0);
+    let is_ppm = 0.50_f64;
+    let peaks = [
+        (7.20_f64, 1.0_f64),
+        (5.80, 0.9),
+        (4.60, 0.5),
+        (2.90, 0.7),
+        (is_ppm, 1.0),
+    ];
+    let n_tp = 20usize;
+    let noise_sigma = 0.002_f64;
+    let ingest_cfg = IngestConfig {
+        ref_target_ppm: Some(is_ppm),
+        ref_search_half_width_ppm: 0.15,
+        max_ref_drift_ppm: 0.10,
+        ref_integral_window_ppm: Some((is_ppm - 0.25, is_ppm + 0.25)),
+        ref_target_area: 1.0,
+        normalization: IngestNormalization::ReceiverGainAndRefArea,
+        fallback_step_s: 60.0,
+    };
+    let drift_cfg = DriftDetectionConfig {
+        excluded_windows_ppm: vec![(is_ppm - 0.25, is_ppm + 0.25)],
+        ..DriftDetectionConfig::default()
+    };
+
+    let n_seeds = 20u64;
+    let mut fp_count = 0usize;
+    let mut max_rel_change = 0.0_f64;
+    let mut max_tested = 0usize;
+
+    for seed in 0..n_seeds {
+        let mut rng = Rng64(0xB300_0000_0000_0001 + seed * 1009);
+        let mut points = Vec::with_capacity(n_tp);
+        for idx in 0..n_tp {
+            let frac = (idx as f64) / ((n_tp - 1) as f64);
+            let lw_hz = 1.0 + 2.0 * frac; // 1.0 -> 3.0 Hz broadening ramp
+            let fwhm_ppm = lw_hz / 400.0;
+            let spec_peaks: Vec<(f64, f64, f64)> = peaks
+                .iter()
+                .map(|&(ppm, area)| (ppm, area, fwhm_ppm))
+                .collect();
+            let spec = make_spectrum(
+                &format!("b3_s{seed}_t{idx}"),
+                &axis,
+                &spec_peaks,
+                noise_sigma,
+                &mut rng,
+            );
+            points.push(make_point(idx, idx as f64 * 60.0, spec));
+        }
+
+        let mut series = ReactionSeries {
+            label: format!("B3_lw_ramp_seed_{seed}"),
+            points,
+            ref_target_ppm: Some(is_ppm),
+            warnings: Vec::new(),
+        };
+        normalize_and_align_series(&mut series, &ingest_cfg).expect("normalize b3");
+        let report = detect_reacting_mixture_drift(&series, &drift_cfg).expect("drift b3");
+        max_tested = max_tested.max(report.total_peaks_tested);
+        for obs in &report.observations {
+            max_rel_change = max_rel_change.max(obs.relative_change);
+        }
+        if report.is_reacting {
+            fp_count += 1;
+            eprintln!(
+                "B3_FP seed={seed} tested={} growing={} decaying={} inter={} sigma={:.6}",
+                report.total_peaks_tested,
+                report.growing_count,
+                report.decaying_count,
+                report.intermediate_count,
+                report.noise_sigma
+            );
+        }
+    }
+
+    eprintln!(
+        "B3_SUMMARY: fp={fp_count}/{n_seeds} max_tested={max_tested} max_rel_change={:.4}",
+        max_rel_change
+    );
+    assert_eq!(fp_count, 0, "B3 linewidth broadening false positives");
+    assert_eq!(
+        max_tested, 4,
+        "B3 should detect only the 4 non-excluded stationary peaks, got {max_tested}"
+    );
+    assert!(
+        max_rel_change < 0.08,
+        "B3 max relative area change {max_rel_change:.4} exceeded 8%"
+    );
+}
+
+#[test]
+fn b4_smoothed_correlated_noise_zero_fp_and_accurate_sigma() {
+    let base_sigma = 0.01_f64;
+    let drift_cfg = DriftDetectionConfig {
+        excluded_windows_ppm: vec![(0.25, 0.75)],
+        ..DriftDetectionConfig::default()
+    };
+    let n_seeds = 50u64;
+
+    for &kernel in &[3usize, 5, 9] {
+        let expected_sigma = base_sigma / (kernel as f64).sqrt();
+        let mut fp_count = 0usize;
+        let mut sigma_sum = 0.0_f64;
+        let mut sigma_min = f64::INFINITY;
+        let mut sigma_max = 0.0_f64;
+
+        for seed in 0..n_seeds {
+            let cfg = SyntheticReactionConfig {
+                n_timepoints: 20,
+                duration_s: 1200.0,
+                n_points_ppm: 2048,
+                ppm_max: 10.0,
+                ppm_min: 0.0,
+                obs_mhz: 400.0,
+                linewidth_hz: 1.5,
+                noise_sigma: base_sigma,
+                seed: 0xB400_0000 + (kernel as u64) * 10_000 + seed * 37,
+                vary_receiver_gain: false,
+                ref_jitter_ppm: 0.0,
+            };
+            let mut series = synthesize_stationary_control(&cfg);
+            for pt in &mut series.points {
+                moving_average_in_place(&mut pt.spectrum.real, kernel);
+            }
+            let report = detect_reacting_mixture_drift(&series, &drift_cfg).expect("drift b4");
+            if report.is_reacting {
+                fp_count += 1;
+                eprintln!(
+                    "B4_FP k={kernel} seed={seed} growing={} decaying={} inter={} sigma={:.6}",
+                    report.growing_count,
+                    report.decaying_count,
+                    report.intermediate_count,
+                    report.noise_sigma
+                );
+            }
+            sigma_sum += report.noise_sigma;
+            sigma_min = sigma_min.min(report.noise_sigma);
+            sigma_max = sigma_max.max(report.noise_sigma);
+        }
+
+        let mean_sigma = sigma_sum / (n_seeds as f64);
+        let ratio = mean_sigma / expected_sigma;
+        eprintln!(
+            "B4_SUMMARY k={kernel}: fp={fp_count}/{n_seeds} mean_sigma={mean_sigma:.6} expected={expected_sigma:.6} ratio={ratio:.4} range=[{sigma_min:.6}, {sigma_max:.6}]"
+        );
+        assert_eq!(fp_count, 0, "B4 k={kernel} false positives");
+        assert!(
+            (0.75..=1.25).contains(&ratio),
+            "B4 k={kernel} noise_sigma mean {mean_sigma:.6} deviated >25% from expected {expected_sigma:.6} (ratio={ratio:.4})"
+        );
+    }
+}
+
+#[test]
+fn dc_offset_and_linear_ramp_produce_zero_false_positives() {
+    let base_sigma = 0.01_f64;
+    let drift_cfg = DriftDetectionConfig {
+        excluded_windows_ppm: vec![(0.25, 0.75)],
+        ..DriftDetectionConfig::default()
+    };
+
+    for seed in 0..10u64 {
+        let cfg = SyntheticReactionConfig {
+            n_timepoints: 20,
+            duration_s: 1200.0,
+            n_points_ppm: 2048,
+            ppm_max: 10.0,
+            ppm_min: 0.0,
+            obs_mhz: 400.0,
+            linewidth_hz: 1.5,
+            noise_sigma: base_sigma,
+            seed: 0xDC00_0000 + seed * 53,
+            vary_receiver_gain: false,
+            ref_jitter_ppm: 0.0,
+        };
+        let mut series = synthesize_stationary_control(&cfg);
+        let n_bins = series.points[0].spectrum.real.len();
+        for pt in &mut series.points {
+            let dc = 6.0 * base_sigma;
+            for (i, v) in pt.spectrum.real.iter_mut().enumerate() {
+                let ramp = base_sigma * (i as f64) / ((n_bins.saturating_sub(1)).max(1) as f64);
+                *v += dc + ramp;
+            }
+        }
+        let report = detect_reacting_mixture_drift(&series, &drift_cfg).expect("drift dc+ramp");
+        assert!(
+            !report.is_reacting,
+            "DC+ramp false positive on seed {seed}: growing={} decaying={} inter={} tested={}",
+            report.growing_count,
+            report.decaying_count,
+            report.intermediate_count,
+            report.total_peaks_tested
+        );
+        assert_eq!(report.total_peaks_tested, 4, "seed {seed}");
+        let ratio = report.noise_sigma / base_sigma;
+        assert!(
+            (0.85..=1.15).contains(&ratio),
+            "DC+ramp seed {seed}: noise_sigma={:.6} expected={base_sigma:.6}",
+            report.noise_sigma
+        );
+    }
 }

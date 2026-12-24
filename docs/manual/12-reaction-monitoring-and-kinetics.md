@@ -29,7 +29,7 @@ Time-resolved acquisitions are represented by `ReactionSeries`, an ordered vecto
 
 | Source | Timestamp & Metadata Extraction | Entry Points |
 | :--- | :--- | :--- |
-| **Bruker pseudo-2D / sequential dirs** | Parses `vdlist` variable-delay tables (`parse_bruker_vdlist_str`), `acqus` UNIX epochs (`DATE_START` / `DATE`), `RG`, `TE`, `NS`, and `procs` `NC_proc` (`parse_bruker_acqus_time_and_gain`). | `ingest_bruker_pseudo2d_dir`, `ingest_directory_series` |
+| **Bruker pseudo-2D / sequential dirs** | Parses `vdlist` variable-delay tables (`parse_bruker_vdlist_str`), `acqus` UNIX epochs (`DATE_START` shifted to acquisition midpoint `DATE_START + 0.5 * NS * (AQ + D1)` when known, with `used_date_start` provenance and mixed-`DATE_START`/`DATE` warnings), `RG`, `TE`, `NS`, and `procs` `NC_proc` (`parse_bruker_acqus_time_and_gain`). | `ingest_bruker_pseudo2d_dir`, `ingest_directory_series` |
 | **Varian/Agilent `procpar`** | Parses the `pad` pre-acquisition delay array (`parse_varian_procpar_pad`), gain, and temperature metadata. | `parse_varian_procpar_pad` |
 | **Stacked CSV / TSV** | Accepts descending or ascending ppm columns with header timestamps (`0`, `60s`, `t=2.0min`, `0.5h`), automatically reversing ascending grids to descending ppm. | `ingest_stacked_csv_str` |
 | **Stacked `JCAMP-DX` (`.jdx`)** | Parses multi-block `JCAMP-DX` v5.0 reaction stacks into synchronized time-series grids. | `ingest_stacked_jcamp_str` |
@@ -51,7 +51,7 @@ When `ref_target_ppm` is supplied, FERRIC tracks the internal reference peak ins
 
 `detect_reacting_mixture_drift` tests whether a time series represents a stationary control or an evolving reacting mixture, returning a `DriftReport`:
 
-1. **Consensus Peak Discovery**: Detects peaks exceeding `min_snr` above robust baseline noise ($\sigma = 1.4826 \cdot \mathrm{MAD}$) across timepoints, merges positions within `peak_match_tol_ppm`, and skips user-supplied `excluded_windows_ppm` (e.g., internal standard or residual solvent).
+1. **Consensus Peak Discovery & Local Baseline Subtraction**: Estimates marginal baseline noise via coarse block-median detrending (`1.4826 * MAD`) with signal-masked refinement—robust against DC offsets, linear baseline ramps, zero-filling, apodization, and smoothing kernels. Discovers peaks clearing both `(y - local_flank_baseline) >= min_snr * sigma` and `local_peak_prominence >= min_snr * sigma` across timepoints, preventing worsening-shim Lorentzian tails from triggering false `"Growing"` peaks. Integrates each adaptive window after subtracting a local linear baseline anchored by edge medians, and estimates per-window integral noise directly from matching-width signal-free windows (falling back to Bartlett autocorrelation-corrected variance when fewer than 8 empty windows exist).
 2. **Mann–Kendall Monotonic Trend Test** (`mann_kendall_test`): Computes Kendall's $\tau$, raw $S$, tie-corrected variance $\mathrm{Var}(S)$, continuity-corrected normal $Z$, and two-sided asymptotic $p$-value using Abramowitz & Stegun `erfc` approximations (`< 1e-13` accuracy).
 3. **Benjamini–Hochberg FDR Control** (`benjamini_hochberg_fdr`): Adjusts raw $p$-values across all tested consensus peaks to $q$-values controlled at `fdr_alpha` (default `0.05`).
 4. **Theil–Sen Robust Slope** (`theil_sen_slope`): Computes the median pairwise slope in intensity units per minute, screening out tiny statistically significant fluctuations using both `min_slope_to_noise` and `min_rel_change`.
@@ -87,9 +87,9 @@ For overlapping or unknown reaction mixtures without pre-assigned peak ROIs, `nm
 
 ## Kinetic Rate Models, `AICc`/`BIC` Selection, `VTNA` & Activation Thermodynamics
 
-### Six Analytical & ODE Kinetic Models
+### Seven Analytical & ODE Kinetic Models
 
-`fit_kinetic_model` optimizes rate constants and initial concentrations in log-parameter space using multi-start Levenberg–Marquardt, computing asymptotic parameter standard errors and 95% confidence intervals from the Jacobian covariance matrix:
+`fit_kinetic_model` optimizes rate constants in log-parameter space and initial concentrations (`A0`, `B0`, `I0`, `P0`) in linear space (`>= 0`) at $t_0 = t_{\text{first}}$ using multi-start Levenberg–Marquardt, handling arbitrary mixing dead times exactly without assuming $[I](t_0) = [P](t_0) = 0$. It reports asymptotic parameter standard errors, 95% confidence intervals, `bound_hit` / `unidentifiable` flags (catching log-clamp hits, $k_{\text{eff}}\Delta t_{\min} > 3$, weak curvature, or $\mathrm{SE}/|p| > 1$), and lack-of-fit warnings ($R^2 < 0.95$ or residual lag-1 autocorrelation $\rho_1 > 0.55$):
 
 | Model (`KineticModelKind`) | CLI `--model` Value | Stoichiometry & Rate Law |
 | :--- | :--- | :--- |
@@ -99,8 +99,9 @@ For overlapping or unknown reaction mixtures without pre-assigned peak ROIs, `nm
 | `ConsecutiveFirstOrder` | `consecutive` | $A \to B \to C$, rate constants $k_1, k_2$ |
 | `SecondOrderHomodimer` | `second-homo` | $2A \to P$, $\mathrm{d}[A]/\mathrm{d}t = -2k[A]^2$ |
 | `SecondOrderHetero` | `second-hetero` | $A + B \to P$, $\mathrm{d}[A]/\mathrm{d}t = -k[A][B]$ |
+| `SecondOrderConsecutiveAbip` | `abip` | $A + B \to I \to P$, bimolecular $k_1$, unimolecular $k_2$ (RK4 / stiff exponential ODE) |
 
-Passing `--model auto` (calling `select_best_kinetic_model`) fits all applicable candidate models and ranks them using finite-sample corrected Akaike Information Criterion (`AICc`), Bayesian Information Criterion (`BIC`), and normalized Akaike weights (Burnham & Anderson 2002):
+Passing `--model auto` (calling `select_best_kinetic_model`) scores all applicable candidate models on the **identical common observation matrix** across all tracked reacting species (predicting $[I](t) = 0$ for models without an intermediate and constant $B_0$ for models without a second reactant) and ranks them using finite-sample corrected Akaike Information Criterion (`AICc`), Bayesian Information Criterion (`BIC`), and normalized Akaike weights (Burnham & Anderson 2002):
 
 $$\mathrm{AICc} = n \ln\!\left(\frac{\mathrm{RSS}}{n}\right) + 2K + \frac{2K(K+1)}{n - K - 1}, \qquad K = p + 1$$
 
@@ -110,7 +111,7 @@ $$\mathrm{AICc} = n \ln\!\left(\frac{\mathrm{RSS}}{n}\right) + 2K + \frac{2K(K+1
 
 $$t_{\mathrm{norm}}(\alpha) = \sum_{j} \left(\frac{[\mathrm{cat}]_{j-1} + [\mathrm{cat}]_j}{2}\right)^{\alpha} \Delta t_j$$
 
-and the order minimizing interpolated overlay RMSE (maximizing overlay $R^2$) identifies integer or fractional catalyst orders (e.g., `0.5`, `1.0`, `2.0`).
+and evaluates overlay RMSE and $R^2$ using Fritsch–Carlson (1980) monotone cubic Hermite interpolation (`PCHIP`) across the union of all runs' sampled normalized timepoints inside the shared overlap window, reporting `order_uncertainty` from the $\sqrt{2}\,\mathrm{RMSE}_{\min}$ band.
 
 ### Eyring & Arrhenius Activation Thermodynamics
 
@@ -155,7 +156,7 @@ All five subcommands support `--demo` for immediate reproducible runs without ex
 ferric reaction drift (--in <file.csv|jdx|dir> | --demo) [--ref-ppm <f64>] [--fdr <f64>] [-o <out.json>]
 
 # Quantitative trajectory extraction & kinetic model fitting (auto AICc/BIC or explicit model)
-ferric reaction fit (--in <file.csv|jdx|dir> | --demo) [--model auto|zero|first|reversible|consecutive|second-homo|second-hetero] [--ref-ppm <f64>] [--ref-conc <f64>] [-o <out.json>]
+ferric reaction fit (--in <file.csv|jdx|dir> | --demo) [--model auto|zero|first|reversible|consecutive|second-homo|second-hetero|abip] [--ref-ppm <f64>] [--ref-conc <f64>] [-o <out.json>]
 
 # SVD rank estimation & constrained MCR-ALS curve resolution
 ferric reaction mcr (--in <file.csv|jdx|dir> | --demo) [--rank <n>] [--ppm-lo <f64>] [--ppm-hi <f64>] [-o <out.json>]

@@ -128,10 +128,14 @@ fn parse_acqus_prefers_date_start_and_reads_procs_nc_proc() {
         ##$RG= 64.0
         ##$TE= 298.15
         ##$NS= 16
+        ##$AQ= 2.0
+        ##$D1= 1.5
     "#;
     let procs = "##$NC_proc= -3\n##$SI= 4096\n";
     let meta = parse_bruker_acqus_time_and_gain(acqus, Some(procs));
     assert_eq!(meta.epoch_s, Some(1700000005.5));
+    assert_eq!(meta.used_date_start, Some(true));
+    assert_eq!(meta.acquisition_duration_s, Some(56.0));
     assert_eq!(meta.receiver_gain, Some(64.0));
     assert_eq!(meta.temperature_k, Some(298.15));
     assert_eq!(meta.num_scans, Some(16));
@@ -142,9 +146,17 @@ fn parse_acqus_prefers_date_start_and_reads_procs_nc_proc() {
     let bad_procs = "##$NC_proc= 500\n";
     let meta2 = parse_bruker_acqus_time_and_gain(acqus_fallback, Some(bad_procs));
     assert_eq!(meta2.epoch_s, Some(1700000500.0));
+    assert_eq!(meta2.used_date_start, Some(false));
+    assert_eq!(meta2.acquisition_duration_s, None);
     assert_eq!(meta2.receiver_gain, None);
     assert_eq!(meta2.temperature_k, None);
     assert_eq!(meta2.nc_proc, None);
+
+    // Falls back to TD / (2 * SW_h) for AQ and ##$D= array index 1 for D1.
+    let acqus_td = "##$DATE_START= 1700000000\n##$NS= 8\n##$TD= 32768\n##$SW_h= 8192.0\n##$D= (0..3)\n0.0 3.0 0.0 0.0\n";
+    let meta3 = parse_bruker_acqus_time_and_gain(acqus_td, None);
+    assert_eq!(meta3.used_date_start, Some(true));
+    assert_eq!(meta3.acquisition_duration_s, Some(8.0 * (2.0 + 3.0)));
 }
 
 #[test]
@@ -585,6 +597,84 @@ fn ingest_bruker_directories_and_pseudo2d() {
 // Synthetic reaction generators & end-to-end recovery tests
 // ============================================================================
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ingest_bruker_midpoint_adjustment_and_mixed_date_warning() {
+    use nmr_core::reaction_monitor::ingest_directory_series;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("ferric_p33_n3_{}_{}", std::process::id(), uniq));
+    let axis = AxisPpm::from_bounds("1H", 32, 10.0, 0.0, 400.0);
+    let sw_hz = axis.sw_ppm() * axis.obs_mhz;
+    let procs = format!(
+        "##$SI= {}\n##$SF= {:.6}\n##$SW_p= {:.6}\n##$OFFSET= {:.6}\n##$BYTORDP= 0\n##$DTYPP= 0\n##$NC_proc= 0\n",
+        axis.size, axis.obs_mhz, sw_hz, axis.first_ppm
+    );
+    let mut bytes = Vec::with_capacity(axis.size * 4);
+    for i in 0..axis.size {
+        let v: i32 = if i == 16 { 100 } else { 0 };
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+
+    // 1. Midpoint adjustment: varying NS shifts DATE_START midpoints by 0.5 * NS * (AQ + D1).
+    let mid_dir = base.join("midpoint");
+    for (expno, date_start, ns) in [(1u64, 1700000000.0, 8u32), (2, 1700000100.0, 32)] {
+        let pdir = mid_dir.join(expno.to_string()).join("pdata").join("1");
+        fs::create_dir_all(&pdir).unwrap();
+        let acqus = format!(
+            "##$DATE_START= {date_start:.1}\n##$NS= {ns}\n##$AQ= 2.0\n##$D1= 2.0\n##$RG= 16.0\n"
+        );
+        fs::write(mid_dir.join(expno.to_string()).join("acqus"), acqus).unwrap();
+        fs::write(pdir.join("procs"), &procs).unwrap();
+        fs::write(pdir.join("1r"), &bytes).unwrap();
+    }
+    let cfg = IngestConfig {
+        normalization: IngestNormalization::None,
+        ..IngestConfig::default()
+    };
+    let mid_series = ingest_directory_series(&mid_dir, &cfg).expect("midpoint ingest");
+    // exp1 midpoint = 1700000000 + 0.5*(8*4) = 1700000016
+    // exp2 midpoint = 1700000100 + 0.5*(32*4) = 1700000164
+    // delta = 148 s (vs 100 s unadjusted!)
+    assert!((mid_series.points[0].time_s - 0.0).abs() < 1e-9);
+    assert!((mid_series.points[1].time_s - 148.0).abs() < 1e-9);
+    assert!(mid_series.warnings.is_empty());
+
+    // 2. Mixed DATE_START and DATE-only emits an explicit warning.
+    let mix_dir = base.join("mixed");
+    for (expno, acqus) in [
+        (
+            1u64,
+            "##$DATE_START= 1700000000.0\n##$NS= 10\n##$AQ= 2.0\n##$D1= 0.0\n##$RG= 16.0\n",
+        ),
+        (2, "##$DATE= 1700000100.0\n##$RG= 16.0\n"),
+    ] {
+        let pdir = mix_dir.join(expno.to_string()).join("pdata").join("1");
+        fs::create_dir_all(&pdir).unwrap();
+        fs::write(mix_dir.join(expno.to_string()).join("acqus"), acqus).unwrap();
+        fs::write(pdir.join("procs"), &procs).unwrap();
+        fs::write(pdir.join("1r"), &bytes).unwrap();
+    }
+    let mix_series = ingest_directory_series(&mix_dir, &cfg).expect("mixed ingest");
+    assert!(
+        mix_series
+            .warnings
+            .iter()
+            .any(|w| w.contains("DATE_START") && w.contains("DATE")),
+        "expected mixed DATE_START/DATE warning, got {:?}",
+        mix_series.warnings
+    );
+    // exp1 midpoint = 1700000010, exp2 DATE = 1700000100 -> delta = 90 s.
+    assert!((mix_series.points[1].time_s - 90.0).abs() < 1e-9);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
 #[test]
 fn synthetic_five_component_mass_balance_and_rg_ref_recovery() {
     let cfg = SyntheticReactionConfig {
@@ -601,7 +691,7 @@ fn synthetic_five_component_mass_balance_and_rg_ref_recovery() {
         ref_jitter_ppm: 0.02,
     };
     let (mut series, truth) = synthesize_five_component_reaction(&cfg, 0.005, 0.002);
-    assert_eq!(truth.model, KineticModelKind::ConsecutiveFirstOrder);
+    assert_eq!(truth.model, KineticModelKind::SecondOrderConsecutiveAbip);
     assert_eq!(
         truth.species_roles,
         vec![
