@@ -26,13 +26,14 @@ use nmr_core::reaction_monitor::{
     TempRatePoint, TrajectoryTable, VtnaRun,
 };
 
-const ALL_KINETIC_MODELS: [KineticModelKind; 6] = [
+const ALL_KINETIC_MODELS: [KineticModelKind; 7] = [
     KineticModelKind::ZeroOrder,
     KineticModelKind::FirstOrder,
     KineticModelKind::ReversibleFirstOrder,
     KineticModelKind::ConsecutiveFirstOrder,
     KineticModelKind::SecondOrderHomodimer,
     KineticModelKind::SecondOrderHetero,
+    KineticModelKind::SecondOrderConsecutiveAbip,
 ];
 
 #[derive(Clone, Debug, Serialize)]
@@ -57,7 +58,7 @@ pub fn reaction_usage() -> &'static str {
     "ferric reaction — NMR reaction monitoring, drift detection, MCR-ALS & kinetics (Phase 33)\n\
      Usage:\n\
        ferric reaction drift  (--in <file.csv|jdx|dir> | --demo) [--ref-ppm <f64>] [--fdr <f64>] [-o <out.json>]\n\
-       ferric reaction fit    (--in <file.csv|jdx|dir> | --demo) [--model auto|zero|first|reversible|consecutive|second-homo|second-hetero] [--ref-ppm <f64>] [--ref-conc <f64>] [-o <out.json>]\n\
+       ferric reaction fit    (--in <file.csv|jdx|dir> | --demo) [--model auto|zero|first|reversible|consecutive|second-homo|second-hetero|abip] [--ref-ppm <f64>] [--ref-conc <f64>] [-o <out.json>]\n\
        ferric reaction mcr    (--in <file.csv|jdx|dir> | --demo) [--rank <n>] [--ppm-lo <f64>] [--ppm-hi <f64>] [-o <out.json>]\n\
        ferric reaction vtna   (--in <runs.json> | --demo) [-o <out.json>]\n\
        ferric reaction eyring (--in <rates.csv|json> | --demo) [-o <out.json>]\n\n\
@@ -67,7 +68,7 @@ pub fn reaction_usage() -> &'static str {
        --ref-ppm <f64>    Internal reference peak position (ppm) for alignment & exclusion\n\
        --ref-conc <f64>   Known internal reference concentration for qNMR scaling\n\
        --fdr <f64>        Benjamini-Hochberg FDR threshold in (0, 1] (default: 0.05)\n\
-       --model <name>     Kinetic model: auto|zero|first|reversible|consecutive|second-homo|second-hetero\n\
+       --model <name>     Kinetic model: auto|zero|first|reversible|consecutive|second-homo|second-hetero|abip\n\
        --rank <n>         MCR-ALS chemical rank >= 1 (default: SVD Malinowski IND estimate)\n\
        --ppm-lo <f64>     Lower ppm bound for MCR-ALS sub-window (requires --ppm-hi)\n\
        --ppm-hi <f64>     Upper ppm bound for MCR-ALS sub-window (requires --ppm-lo)\n\
@@ -138,8 +139,9 @@ fn parse_model_flag(raw: &str) -> Result<Option<KineticModelKind>, String> {
         "consecutive" => Ok(Some(KineticModelKind::ConsecutiveFirstOrder)),
         "second-homo" => Ok(Some(KineticModelKind::SecondOrderHomodimer)),
         "second-hetero" => Ok(Some(KineticModelKind::SecondOrderHetero)),
+        "abip" => Ok(Some(KineticModelKind::SecondOrderConsecutiveAbip)),
         other => Err(format!(
-            "invalid --model {other:?}; expected auto|zero|first|reversible|consecutive|second-homo|second-hetero"
+            "invalid --model {other:?}; expected auto|zero|first|reversible|consecutive|second-homo|second-hetero|abip"
         )),
     }
 }

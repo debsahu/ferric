@@ -7359,10 +7359,11 @@ impl McpServer {
             "consecutive" => Some(KineticModelKind::ConsecutiveFirstOrder),
             "second-homo" => Some(KineticModelKind::SecondOrderHomodimer),
             "second-hetero" => Some(KineticModelKind::SecondOrderHetero),
+            "abip" => Some(KineticModelKind::SecondOrderConsecutiveAbip),
             _ => {
                 return McpCallToolResult::domain_error(
                     "invalid_arguments",
-                    "unsupported 'model' (expected auto|zero|first|reversible|consecutive|second-homo|second-hetero)",
+                    "unsupported 'model' (expected auto|zero|first|reversible|consecutive|second-homo|second-hetero|abip)",
                 );
             }
         };
@@ -7501,6 +7502,7 @@ impl McpServer {
                 KineticModelKind::ConsecutiveFirstOrder,
                 KineticModelKind::SecondOrderHomodimer,
                 KineticModelKind::SecondOrderHetero,
+                KineticModelKind::SecondOrderConsecutiveAbip,
             ];
             match select_best_kinetic_model(&trajectories, &candidates, &fit_cfg) {
                 Ok(res) => res,

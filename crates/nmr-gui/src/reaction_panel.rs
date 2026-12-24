@@ -40,13 +40,14 @@ pub const REACTION_SNAPSHOT_FORMAT: &str = "ferric_reaction_monitor_snapshot";
 pub const REACTION_SNAPSHOT_VERSION: u32 = 1;
 
 /// All candidate kinetic models ranked during automatic `AICc` / `BIC` model selection.
-pub const ALL_KINETIC_MODELS: [KineticModelKind; 6] = [
+pub const ALL_KINETIC_MODELS: [KineticModelKind; 7] = [
     KineticModelKind::ZeroOrder,
     KineticModelKind::FirstOrder,
     KineticModelKind::ReversibleFirstOrder,
     KineticModelKind::ConsecutiveFirstOrder,
     KineticModelKind::SecondOrderHomodimer,
     KineticModelKind::SecondOrderHetero,
+    KineticModelKind::SecondOrderConsecutiveAbip,
 ];
 
 /// All selectable species roles for ROI tagging.
@@ -204,6 +205,7 @@ pub const fn kinetic_model_label(model: KineticModelKind) -> &'static str {
         KineticModelKind::ConsecutiveFirstOrder => "Consecutive (A -> B -> C)",
         KineticModelKind::SecondOrderHomodimer => "2nd-Order Homodimer (2A -> P)",
         KineticModelKind::SecondOrderHetero => "2nd-Order Hetero (A + B -> P)",
+        KineticModelKind::SecondOrderConsecutiveAbip => "2nd-Order Consecutive (A + B -> I -> P)",
     }
 }
 
@@ -2150,12 +2152,13 @@ impl ReactionPanelState {
             ui.add_space(4.0);
             egui::Grid::new("reaction_fit_params_grid")
                 .striped(true)
-                .num_columns(4)
+                .num_columns(5)
                 .show(ui, |ui| {
                     ui.strong("Parameter");
                     ui.strong("Value");
                     ui.strong("95% CI");
                     ui.strong("Unit");
+                    ui.strong("Flag");
                     ui.end_row();
                     for p in &fit.parameters {
                         ui.label(&p.name);
@@ -2165,6 +2168,19 @@ impl ReactionPanelState {
                                 .monospace(),
                         );
                         ui.label(&p.unit);
+                        if p.bound_hit {
+                            ui.label(
+                                egui::RichText::new("bound-hit")
+                                    .color(egui::Color32::from_rgb(248, 113, 113)),
+                            );
+                        } else if p.unidentifiable {
+                            ui.label(
+                                egui::RichText::new("unidentifiable")
+                                    .color(egui::Color32::from_rgb(250, 204, 21)),
+                            );
+                        } else {
+                            ui.label("ok");
+                        }
                         ui.end_row();
                     }
                 });
