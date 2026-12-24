@@ -4,6 +4,33 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [0.21.0]: 2026-12-24
+
+### Phase 34: Protein Chemical-Shift Prediction, IDP `BME` Ensemble Reweighting, Day-1 Starting-Point Planner & Lazy SHA-256 Weight Loader (`T34.1` - `T34.7`, `Spec 28`)
+
+- **License-Audited BMRB+wwPDB Corpus Builder & `HomologFirewall` (`scripts/build_p34_bmrb_corpus.py`, `T34.1`):**
+  - Added pure-stdlib corpus manifest builder (`P34-CORPUS-MANIFEST-V2`) enforcing fail-closed open-data license checks (`BMRB` `Public Domain`, `wwPDB` `CC0 1.0`, `AlphaFold DB` `CC-BY-4.0`), BLOSUM62 Gotoh 3-state affine-gap Smith–Waterman local alignment (`gap_open=-11`, `gap_extend=-1`, linked when `id >= 0.25` AND `shorter_cov >= 0.50`), `--min-length` short-peptide filter (default `25`), and `--external-clusters` provenance escape hatch for production-scale corpora.
+- **`POTENCI` Random-Coil Predictor, `pLDDT`-Blended Hybrid & Opt-In Homology Transfer (`nmr-core::potenci`, `nmr-core::struct_shifts`, `T34.3`):**
+  - Implemented `i ± 2` sequence-neighbor, Platzer (2014) pH titration with extended Debye–Hückel ionic-strength `pKa` shifts, Kjaergaard (2011) linear `dδ/dT`, `ncIDP`-aligned `15N` baseline & `i-1` neighbor frame (zero fudge constants), N-term `HN`/`15N` omission, and C-term carboxylate downfield shift.
+  - Added smooth `pLDDT` blending (`smoothstep_plddt_weight`, `blend_3d_and_potenci_shifts`) and strictly opt-in, provenance-tagged `apply_opt_in_homology_transfer`.
+  - Independent `BMRB 6968` α-synuclein verification (pH 6.5, 285.5 K; RMSD / bias in ppm): `HN` `0.115 / -0.001` (vs Wishart `0.185 / -0.133`), `15N` `0.941 / -0.167` (vs `2.816 / -2.176`), `CA` `0.293 / -0.188` (vs `0.298 / -0.136`), `CB` `0.289 / -0.110` (vs `0.320 / -0.063`), `C'` `0.498 / +0.030` (vs `0.520 / +0.047`), `HA` `0.073 / +0.039` (vs `0.089 / +0.017`).
+- **Bayesian / Maximum-Entropy (`BME`) IDP Ensemble Reweighting (`nmr-core::ensemble_bme`, `T34.4`):**
+  - Pure-Rust centered dual optimizer (Cholesky-damped Newton `M <= 64`, L-BFGS `M > 64`, scaled-gradient/relative-objective `dual_converged`) supporting `<CS>`, `<PRE>`, `<RDC>`, Vuister–Bax `<3J(HN,HA)>`, and Kirkwood–Riseman harmonic `<Rh>`, with automated L-curve `θ` selection, Kish `phi_eff`, and strict K-fold held-out cross-validation.
+- **Day-1 Unknown-Protein Starting-Point Planner (`nmr-core::starting_point_planner`, `T34.5`):**
+  - Regime classification (`GlobularTripleRes`, `HighProlineIdp13C` gated on `mean_plddt < 70`, `IntrinsicallyDisorderedHn` with exact Kyte–Doolittle + Uversky 2000 charge–hydropathy check & borderline `|<H>-<H>_b| < 0.03` note, `LargeSupramolecularMethyl` `>= 35 kDa`), virtual `15N-HSQC` / `13C-CON` / `13C-Methyl HMQC` peak ellipses directly from `potenci`, anchor-seed selection, prioritized experiment recommendations, and path-free `.ferric` JSON export.
+- **Lazy SHA-256-Verified Weight Loading & Fail-Closed Gates (`nmr-core::lazy_model_loader`, `legolas_shifts.rs`, `fidnet.rs`, `scripts/convert_{legolas,fidnet}_weights.py`, `T34.2` / `T34.7`):**
+  - Shared `LazyModelRegistry` with zero bundled weights / startup or `wasm32` bloat, `O_NONBLOCK` open before `fstat`, Unix `(dev, ino)` TOCTOU guard, `128 MiB` cap, mandatory SHA-256 verification, and fail-closed `weights_trained` guards.
+  - `ferric predict-shifts` supports `--legolas-weights` / `--legolas-sha256` for verified trained `LEGOLAS-V1` bundles; `ferric process --nus-method fidnet` verifies trained `FIDNET-V1` bundles and honestly fails closed (`not yet wired`; use `ist`/`fista` for NUS reconstruction today).
+- **GUI Studios, CLI, Sandboxed MCP, Manual Chapter 13 & Staged Review (`T34.6`):**
+  - Added `ProteinPlanner` and `EnsembleBme` studios (noise-free demo disclosure, honest `"Methyl-TROSY (76 aa, 45 kDa override)"` preset) plus the fail-closed `FID-Net` NUS backend card in `p22_tools_panel.rs`.
+  - Added `ferric plan`, `ferric bme` (with documented JSON schema and noise-free demo label), and 3 read-only sandboxed MCP tools (`protein_plan_starting_point`, `ensemble_bme_reweight`, `predict_protein_coil_shifts`; `31` total / `25` read-only), plus `docs/manual/13-protein-cs-ensembles-and-planner.md` and `docs/specs/28-protein-cs-ensemble-and-planner.md`.
+  - Both staged reviews earned **`commit=GO, release=GO`**: `p34_core_physics` R2 (`67a5272`) and `phase34_v0210_final` R2 (`0313afc`).
+  - Release & debug `--workspace`: `159 suites, 1,747 passed, 0 failed, 9 ignored`; `fmt`, workspace & `wasm32` `clippy -D warnings`, `scripts/build_web_demo.sh`, `build_docs_manual.py --check`, `check_docs_cli_flags.py --check`, and `0`-byte diff on `docs/specs/03-assignment.md` all exit `0`.
+  - Ubiquitin 5-seed `--realistic`: `WebGPU (Apple M5 Pro, Metal)` `acc=88.4% (243/275)`, `rec=70.2% (243/346)`, `HC_prec=95.8% (181/189)`, `hc_rec=52.3%`, `8.321 s`.
+  - `CISD3` (`BMRB 51439`) 5-seed: `standard=53.33%`, `evo-graph=55.43%`, `rec=38.04%`, `HC_prec=100.00%`.
+
+---
+
 ## [0.20.4]: 2026-12-24
 
 ### Phase 33: Reaction Monitoring, Kinetic Modeling & Cross-Acquisition Drift Detection (`T33.1` - `T33.6`, `Spec 27`)

@@ -12581,7 +12581,7 @@ pub fn project_tool_descriptors() -> Vec<McpToolDescriptor> {
                 "properties": {
                     "demo": {
                         "type": "boolean",
-                        "description": "Use the built-in 2-state synthetic IDP ensemble demo (mutually exclusive with observables)."
+                        "description": "Use the built-in 2-state noise-free synthetic IDP ensemble demo (consistency check; mutually exclusive with observables)."
                     },
                     "observables": {
                         "type": "array",
