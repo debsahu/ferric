@@ -1,0 +1,508 @@
+//! CLI subcommand `ferric elucidate` (`T35.2`, `docs/specs/29-agentic-structure-elucidation.md`):
+//! closed-loop small-molecule CASE engine (`validate -> simulate -> score -> rank -> suggest-2D-experiment`)
+//! with pentavalent nitro normalization, rejected-candidate visibility, and Shannon mutual-information
+//! 2D experiment selection.
+//!
+//! # Clean-Room Provenance
+//! Original clean-room CLI wrapper over `nmr_core::chem_analyt::elucidation` grounded in
+//! peer-reviewed literature:
+//! - Elyashberg, M. E., Williams, A. J. & Blinov, K. A., *Contemporary Computer-Assisted
+//!   Approaches to Molecular Structure Elucidation*, Royal Society of Chemistry, **2012**.
+//! - Kuhn, H. W., *Nav. Res. Logist. Q.* **1955**, 2, 83–97; Munkres, J., *J. Soc. Ind.
+//!   Appl. Math.* **1957**, 5, 32–38 (exact optimal peak matching).
+//! - Shannon, C. E., *Bell Syst. Tech. J.* **1948**, 27, 379–423; Lindley, D. V.,
+//!   *Ann. Math. Stat.* **1956**, 27, 986–1005 (expected mutual information gain in bits).
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use nmr_core::chem_analyt::elucidation::{
+    run_elucidation_loop, simulate_candidate_spectra, validate_candidate_smiles,
+    CandidateValidationSpec, ElucidationSessionResult, ForwardSimulationConfig,
+    ObservedCrossPeak2D, ObservedSpectra, ScoringConfig, SuggestionConfig, ThroughSpaceContact,
+};
+
+/// Maximum JSON input size accepted by `ferric elucidate --input` (`16 MiB`).
+const MAX_ELUCIDATE_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum candidate SMILES accepted in a single CLI session.
+const MAX_ELUCIDATE_CANDIDATES: usize = 256;
+
+/// Default spectrometer frequency recorded in metadata (`MHz`).
+const DEFAULT_SPECTROMETER_MHZ: f64 = 400.0;
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ObservedJson {
+    #[serde(default)]
+    h1_ppm: Option<Vec<f64>>,
+    #[serde(default)]
+    c13_ppm: Option<Vec<f64>>,
+    #[serde(default)]
+    hsqc: Option<Vec<ObservedCrossPeak2D>>,
+    #[serde(default)]
+    hmbc: Option<Vec<ObservedCrossPeak2D>>,
+    #[serde(default)]
+    cosy: Option<Vec<ObservedCrossPeak2D>>,
+    #[serde(default)]
+    noesy: Option<Vec<ObservedCrossPeak2D>>,
+    #[serde(default)]
+    roesy: Option<Vec<ObservedCrossPeak2D>>,
+}
+
+impl ObservedJson {
+    fn into_observed_spectra(self) -> ObservedSpectra {
+        ObservedSpectra {
+            h1_ppm: self.h1_ppm,
+            c13_ppm: self.c13_ppm,
+            hsqc: self.hsqc,
+            hmbc: self.hmbc,
+            cosy: self.cosy,
+            noesy: self.noesy,
+            roesy: self.roesy,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ElucidateJsonInput {
+    candidates: Vec<String>,
+    #[serde(default)]
+    observed: ObservedJson,
+    #[serde(default)]
+    formula: Option<String>,
+    #[serde(default)]
+    solvent: Option<String>,
+    #[serde(default)]
+    mhz: Option<f64>,
+    #[serde(default)]
+    exact_mass_da: Option<f64>,
+    #[serde(default)]
+    exact_mass_tol_da: Option<f64>,
+    #[serde(default)]
+    require_neutral: bool,
+    #[serde(default)]
+    beta: Option<f64>,
+    #[serde(default)]
+    through_space_contacts: Option<BTreeMap<String, Vec<ThroughSpaceContact>>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ElucidateCliOutput {
+    source: String,
+    synthetic_demo: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    formula_constraint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    solvent: Option<String>,
+    mhz: f64,
+    field_note: &'static str,
+    session: ElucidationSessionResult,
+}
+
+pub fn elucidate_usage() -> &'static str {
+    "ferric elucidate -- Closed-loop small-molecule structure elucidation (CASE) loop\n\
+     Usage:\n\
+       ferric elucidate (--input <case.json> | --demo) [--formula <FORMULA>] \\\n\
+                        [--solvent <SOLVENT>] [--mhz <f64>] [--json] [-o <out.txt|out.json>]\n\n\
+     Options:\n\
+       --demo                Run built-in SYNTHETIC DEMONSTRATION (C4H8O2 constitutional isomers)\n\
+       --input <path>        Input JSON file (bounded regular file, <= 16 MiB); see schema below\n\
+       --formula <FORMULA>   Override molecular formula constraint (e.g. C4H8O2)\n\
+       --solvent <SOLVENT>   Override simulation solvent (e.g. CDCl3, DMSO-d6, D2O) [default: CDCl3]\n\
+       --mhz <f64>           Spectrometer 1H frequency in MHz > 0 [default: 400.0]\n\
+                             (recorded in metadata; forward ppm shift prediction is field-independent)\n\
+       --json                Emit full elucidation result as pretty JSON\n\
+       -o | --out <path>     Write output summary (or JSON for .json extension) to file\n\
+       -h | --help           Show this help message\n\n\
+     --input JSON schema:\n\
+       {\n\
+         \"candidates\": [\"CCOC(=O)C\", \"CCC(=O)OC\"],          // required, 1..=256 SMILES strings\n\
+         \"observed\": {                                       // omit or null = not acquired; [] = acquired empty\n\
+           \"h1_ppm\":  [4.12, 2.04, 1.26],                    // optional 1H peaks (ppm)\n\
+           \"c13_ppm\": [171.1, 60.4, 21.0, 14.2],             // optional 13C peaks (ppm)\n\
+           \"hsqc\":    [{\"f2_ppm\": 4.12, \"f1_ppm\": 60.4}],    // optional 2D (f2=1H, f1=13C)\n\
+           \"hmbc\":    [{\"f2_ppm\": 4.12, \"f1_ppm\": 171.1}],   // optional 2D (f2=1H, f1=13C)\n\
+           \"cosy\":    [{\"f2_ppm\": 4.12, \"f1_ppm\": 1.26}],    // optional 2D (f2=1H, f1=1H)\n\
+           \"noesy\":   [{\"f2_ppm\": 4.12, \"f1_ppm\": 1.26}],    // optional 2D (f2=1H, f1=1H)\n\
+           \"roesy\":   [{\"f2_ppm\": 4.12, \"f1_ppm\": 1.26}]     // optional 2D (f2=1H, f1=1H)\n\
+         },\n\
+         \"formula\": \"C4H8O2\",                                // optional molecular formula filter\n\
+         \"solvent\": \"CDCl3\",                                 // optional solvent (default: CDCl3)\n\
+         \"mhz\": 400.0,                                       // optional spectrometer frequency (MHz)\n\
+         \"exact_mass_da\": 88.05243,                          // optional monoisotopic mass filter (Da)\n\
+         \"exact_mass_tol_da\": 0.005,                         // optional mass tolerance (Da, default: 0.005)\n\
+         \"require_neutral\": false,                           // optional neutrality gate (default: false)\n\
+         \"beta\": 1.0,                                        // optional softmax inverse temperature (> 0)\n\
+         \"through_space_contacts\": {                         // optional per-SMILES 3D H-H contacts (Angstrom)\n\
+           \"CCOC(=O)C\": [{\"atom_a\": 0, \"atom_b\": 1, \"distance_angstrom\": 2.4}]\n\
+         }\n\
+       }\n\n\
+     Notes:\n\
+       - Standard pentavalent nitro groups R-N(=O)=O (R in {C,N,O,S}) are normalized internally\n\
+         to R-[N+](=O)[O-] before valence, formula, RDBE, and shift checks.\n\
+       - Invalid candidates are never silently dropped: they appear in rejected_candidates and\n\
+         the rejection count is surfaced in summary_note."
+}
+
+fn read_bounded_utf8(path: &Path, max_bytes: u64, label: &str) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat {label} '{}': {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{label} '{}' must be a regular file (symlinks and special files are rejected)",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{label} '{}' ({} bytes) exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open {label} '{}': {e}", path.display()))?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {label} '{}': {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{label} '{}' exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| format!("{label} '{}' is not valid UTF-8: {e}", path.display()))
+}
+
+fn write_text_file(path: &Path, contents: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create output directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    fs::write(path, contents).map_err(|e| format!("failed to write '{}': {e}", path.display()))
+}
+
+/// Built-in synthetic demonstration using `C4H8O2` constitutional isomers.
+/// Observed 1D `1H` and `13C` peaks are synthesized deterministically from ethyl acetate
+/// so users can inspect posterior ranking and Shannon MI 2D experiment recommendations.
+fn demo_synthetic_input(solvent: Option<&str>) -> Result<(ElucidateJsonInput, String), String> {
+    let candidates = vec![
+        "CCOC(=O)C".to_string(),
+        "CCC(=O)OC".to_string(),
+        "CCCC(=O)O".to_string(),
+        "CC(C)C(=O)O".to_string(),
+    ];
+    let sim_cfg = ForwardSimulationConfig {
+        solvent: Some(solvent.unwrap_or("CDCl3").to_string()),
+        ..ForwardSimulationConfig::default()
+    };
+    let truth = validate_candidate_smiles(&candidates[0], None)
+        .map_err(|e| format!("demo truth validation failed: {e}"))?;
+    let sim = simulate_candidate_spectra(&truth, &sim_cfg, None)
+        .map_err(|e| format!("demo synthetic simulation failed: {e}"))?;
+    let observed = ObservedJson {
+        h1_ppm: Some(sim.h1_peaks.iter().map(|p| p.shift_ppm).collect()),
+        c13_ppm: Some(sim.c13_peaks.iter().map(|p| p.shift_ppm).collect()),
+        ..ObservedJson::default()
+    };
+    let input = ElucidateJsonInput {
+        candidates,
+        observed,
+        formula: Some("C4H8O2".to_string()),
+        solvent: sim_cfg.solvent,
+        mhz: Some(DEFAULT_SPECTROMETER_MHZ),
+        exact_mass_da: None,
+        exact_mass_tol_da: None,
+        require_neutral: true,
+        beta: Some(1.0),
+        through_space_contacts: None,
+    };
+    Ok((
+        input,
+        "demo:synthetic-demonstration-c4h8o2-constitutional-isomers".to_string(),
+    ))
+}
+
+fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
+    let mut out = String::new();
+    let s = &out_obj.session;
+    let _ = writeln!(out, "FERRIC Structure Elucidation (CASE) Loop");
+    if out_obj.synthetic_demo {
+        let _ = writeln!(
+            out,
+            "  Mode:             SYNTHETIC DEMONSTRATION (built-in forward-simulated C4H8O2 peaks)"
+        );
+    }
+    let _ = writeln!(out, "  Source:           {}", out_obj.source);
+    if let Some(ref f) = out_obj.formula_constraint {
+        let _ = writeln!(out, "  Formula filter:   {f}");
+    }
+    let _ = writeln!(
+        out,
+        "  Conditions:       solvent={}, field={:.1} MHz ({})",
+        out_obj.solvent.as_deref().unwrap_or("unspecified"),
+        out_obj.mhz,
+        out_obj.field_note
+    );
+    let acq: Vec<&str> = s.acquired_experiments.iter().map(|e| e.as_str()).collect();
+    let _ = writeln!(
+        out,
+        "  Acquired spectra: {}",
+        if acq.is_empty() {
+            "none".to_string()
+        } else {
+            acq.join(", ")
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  Entropy / top P:  H={:.3} bits, P_top={:.3}, degenerate={}",
+        s.posterior_entropy_bits, s.top_candidate_posterior, s.is_degenerate
+    );
+    let _ = writeln!(out, "  Summary:          {}", s.summary_note);
+
+    let _ = writeln!(out, "\nRanked candidates ({}):", s.ranked_candidates.len());
+    for c in &s.ranked_candidates {
+        let h1_mae = c
+            .h1_mae_ppm
+            .map_or_else(|| "-".to_string(), |v| format!("{v:.3}"));
+        let c13_mae = c
+            .c13_mae_ppm
+            .map_or_else(|| "-".to_string(), |v| format!("{v:.2}"));
+        let _ = writeln!(
+            out,
+            "  #{} {} ({}, RDBE={:.1})  P={:.4}  cost={:.3}  1H_MAE={}  13C_MAE={}  matched={} miss={} spur={}",
+            c.rank,
+            c.canonical_smiles,
+            c.formula,
+            c.rdbe,
+            c.posterior_prob,
+            c.total_cost,
+            h1_mae,
+            c13_mae,
+            c.matched_peaks,
+            c.missing_peaks,
+            c.spurious_peaks
+        );
+    }
+
+    if !s.rejected_candidates.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nRejected candidates ({}):",
+            s.rejected_candidates.len()
+        );
+        for r in &s.rejected_candidates {
+            let _ = writeln!(out, "  [{}] {}: {}", r.error_code, r.smiles, r.reason);
+        }
+    }
+
+    let _ = writeln!(out, "\nNext 2D experiment suggestions (Shannon MI):");
+    for sg in &s.suggestions {
+        let status = if sg.already_acquired {
+            "acquired"
+        } else {
+            "unacquired"
+        };
+        let _ = writeln!(
+            out,
+            "  {:<5} {:>6.3} bits  [{}]  {}",
+            sg.experiment.as_str(),
+            sg.information_gain_bits,
+            status,
+            sg.rationale
+        );
+    }
+
+    out
+}
+
+pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", elucidate_usage());
+        return Ok(());
+    }
+
+    let mut input_path: Option<PathBuf> = None;
+    let mut demo = false;
+    let mut formula_override: Option<String> = None;
+    let mut solvent_override: Option<String> = None;
+    let mut mhz_override: Option<f64> = None;
+    let mut json_mode = false;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next_val = |idx: &mut usize, name: &str| -> Result<&str, String> {
+            *idx += 1;
+            args.get(*idx)
+                .map(|s| s.as_str())
+                .ok_or_else(|| format!("missing value after {name}"))
+        };
+        match flag {
+            "--demo" => demo = true,
+            "--input" => input_path = Some(PathBuf::from(next_val(&mut i, flag)?)),
+            "--formula" => formula_override = Some(next_val(&mut i, flag)?.trim().to_string()),
+            "--solvent" => solvent_override = Some(next_val(&mut i, flag)?.trim().to_string()),
+            "--mhz" => {
+                let raw = next_val(&mut i, flag)?;
+                let val: f64 = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --mhz {raw:?}: {e}"))?;
+                if !val.is_finite() || val <= 0.0 || val > 2_000.0 {
+                    return Err(format!(
+                        "invalid --mhz {val}: must be a finite number in (0, 2000]"
+                    ));
+                }
+                mhz_override = Some(val);
+            }
+            "--json" => json_mode = true,
+            "-o" | "--out" => out_path = Some(PathBuf::from(next_val(&mut i, flag)?)),
+            other => {
+                return Err(format!(
+                    "unknown flag {other:?} for `ferric elucidate`\n\n{}",
+                    elucidate_usage()
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    if demo && input_path.is_some() {
+        return Err("pass only one of --demo or --input, not both".to_string());
+    }
+
+    let (payload, source, synthetic_demo) = if demo {
+        let (p, src) = demo_synthetic_input(solvent_override.as_deref())?;
+        (p, src, true)
+    } else if let Some(ref ip) = input_path {
+        let raw = read_bounded_utf8(ip, MAX_ELUCIDATE_INPUT_BYTES, "elucidate JSON input")?;
+        let parsed: ElucidateJsonInput = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid elucidate JSON input '{}': {e}", ip.display()))?;
+        let label = ip
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("input.json")
+            .to_string();
+        (parsed, label, false)
+    } else {
+        return Err(format!(
+            "missing input: supply --input <case.json> or --demo\n\n{}",
+            elucidate_usage()
+        ));
+    };
+
+    if payload.candidates.is_empty() || payload.candidates.len() > MAX_ELUCIDATE_CANDIDATES {
+        return Err(format!(
+            "candidates count ({}) must be in 1..={MAX_ELUCIDATE_CANDIDATES}",
+            payload.candidates.len()
+        ));
+    }
+
+    let mhz = mhz_override
+        .or(payload.mhz)
+        .unwrap_or(DEFAULT_SPECTROMETER_MHZ);
+    if !mhz.is_finite() || mhz <= 0.0 || mhz > 2_000.0 {
+        return Err(format!(
+            "invalid mhz value {mhz}: must be a finite number in (0, 2000]"
+        ));
+    }
+
+    let formula_constraint = formula_override.or(payload.formula);
+    let solvent = solvent_override
+        .or(payload.solvent)
+        .or_else(|| Some("CDCl3".to_string()));
+    let validation_spec = if formula_constraint.is_some()
+        || payload.exact_mass_da.is_some()
+        || payload.exact_mass_tol_da.is_some()
+        || payload.require_neutral
+    {
+        Some(CandidateValidationSpec {
+            expected_formula: formula_constraint.clone(),
+            expected_exact_mass_da: payload.exact_mass_da,
+            exact_mass_tol_da: payload.exact_mass_tol_da,
+            require_neutral: payload.require_neutral,
+        })
+    } else {
+        None
+    };
+
+    let sim_cfg = ForwardSimulationConfig {
+        solvent: solvent.clone(),
+        ..ForwardSimulationConfig::default()
+    };
+    let mut score_cfg = ScoringConfig::default();
+    if let Some(beta) = payload.beta {
+        if !beta.is_finite() || beta <= 0.0 {
+            return Err(format!("invalid beta {beta}: must be finite and > 0"));
+        }
+        score_cfg.beta = beta;
+    }
+    let sugg_cfg = SuggestionConfig::default();
+    let observed = payload.observed.into_observed_spectra();
+
+    let session = run_elucidation_loop(
+        &payload.candidates,
+        &observed,
+        validation_spec.as_ref(),
+        &sim_cfg,
+        &score_cfg,
+        &sugg_cfg,
+        payload.through_space_contacts.as_ref(),
+    )
+    .map_err(|e| format!("elucidation failed: {e}"))?;
+
+    let output = ElucidateCliOutput {
+        source,
+        synthetic_demo,
+        formula_constraint,
+        solvent,
+        mhz,
+        field_note: "forward shift simulation in ppm is field-independent",
+        session,
+    };
+
+    let emit_json = json_mode
+        || out_path
+            .as_deref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+
+    let rendered = if emit_json {
+        serde_json::to_string_pretty(&output)
+            .map_err(|e| format!("failed to serialize elucidation output JSON: {e}"))?
+    } else {
+        format_elucidate_text(&output)
+    };
+
+    if let Some(ref op) = out_path {
+        write_text_file(op, &rendered)?;
+        eprintln!(
+            "Elucidation complete ({} ranked, {} rejected) -> {}",
+            output.session.ranked_candidates.len(),
+            output.session.rejected_candidates.len(),
+            op.display()
+        );
+    } else if emit_json {
+        println!("{rendered}");
+    } else {
+        print!("{rendered}");
+    }
+
+    Ok(())
+}

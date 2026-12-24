@@ -57,6 +57,18 @@ use crate::af_concordance::{
     parse_pae_json_file, AfConcordanceConfig, AfIngestOptions,
 };
 use crate::cest::{fit_cest_global_cpu, read_cest_profiles_tsv, CestFitConfig};
+use crate::chem_analyt::conformer_shifts::{
+    compute_boltzmann_weights, compute_dp4_probabilities, Dp4Candidate, Dp4Config, Dp4Mode,
+};
+use crate::chem_analyt::elucidation::{
+    run_elucidation_loop, simulate_candidate_spectra, validate_candidate_smiles,
+    CandidateValidationSpec, ElucidationExperimentKind, ForwardSimulationConfig,
+    ObservedCrossPeak2D, ObservedSpectra, ScoringConfig, SuggestionConfig,
+};
+use crate::chem_analyt::heteronuclei_nmrexp::{
+    predict_all_heteronucleus_shifts, predict_heteronucleus_shifts, HeteroNucleus,
+};
+use crate::chem_analyt::AnalytMol;
 use crate::classify::classify_nmr_workspace;
 use crate::cofold_bridge::{
     extract_nmr_interface_restraints, ligand_spec_from_octet_str, parse_cofold_pcs_tsv_str,
@@ -198,6 +210,25 @@ const MAX_MCP_BME_CONFORMERS: usize = 4_096;
 
 /// Maximum `theta_grid` length accepted by `ensemble_bme_reweight`.
 const MAX_MCP_BME_THETA_GRID: usize = 64;
+
+/// Maximum inline candidate count accepted by `elucidate_structure_loop` and `conformer_dp4_score`.
+const MAX_MCP_P35_CANDIDATES: usize = 64;
+
+/// Maximum inline SMILES string length accepted by Phase 35 MCP tools.
+const MAX_MCP_P35_SMILES_CHARS: usize = 4_096;
+
+/// Maximum inline peak count per experiment accepted by `elucidate_structure_loop`.
+const MAX_MCP_P35_PEAKS: usize = 1_024;
+
+/// Maximum conformers per candidate accepted by `conformer_dp4_score`.
+const MAX_MCP_P35_CONFORMERS: usize = 256;
+
+/// Maximum shift array length per nucleus accepted by `conformer_dp4_score`.
+const MAX_MCP_P35_SHIFTS: usize = 512;
+
+/// Honest uncertainty label emitted by `predict_heteronucleus_shifts`.
+const MCP_HETERONUCLEI_UNCERTAINTY_LABEL: &str =
+    "literature-estimate ±σ (uncalibrated pre-training)";
 
 /// JSON-RPC 2.0 standard parse error (`Invalid JSON was received by the server`).
 pub const ERR_PARSE_ERROR: i32 = -32700;
@@ -4311,6 +4342,9 @@ impl McpServer {
                     | "protein_plan_starting_point"
                     | "ensemble_bme_reweight"
                     | "predict_protein_coil_shifts"
+                    | "elucidate_structure_loop"
+                    | "predict_heteronucleus_shifts"
+                    | "conformer_dp4_score"
             )
         {
             return Err(JsonRpcError {
@@ -4359,6 +4393,9 @@ impl McpServer {
             "protein_plan_starting_point" => self.tool_protein_plan_starting_point(&args_map),
             "ensemble_bme_reweight" => self.tool_ensemble_bme_reweight(&args_map),
             "predict_protein_coil_shifts" => self.tool_predict_protein_coil_shifts(&args_map),
+            "elucidate_structure_loop" => self.tool_elucidate_structure_loop(&args_map),
+            "predict_heteronucleus_shifts" => self.tool_predict_heteronucleus_shifts(&args_map),
+            "conformer_dp4_score" => self.tool_conformer_dp4_score(&args_map),
             "__test_panic_probe" => {
                 panic!("simulated internal tool panic for MCP catch_unwind guard verification");
             }
@@ -9250,6 +9287,820 @@ impl McpServer {
         }))
     }
 
+    fn tool_elucidate_structure_loop(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        if let Some(net_err) = Self::reject_network_or_fetch_args(args) {
+            return net_err;
+        }
+        let demo = args.get("demo").and_then(Value::as_bool).unwrap_or(false);
+        let has_candidates = args.get("candidates").is_some_and(|v| !v.is_null());
+        let has_observed = args.get("observed").is_some_and(|v| !v.is_null());
+        if demo && (has_candidates || has_observed) {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "supply either 'demo: true' or inline 'candidates'/'observed', not both",
+            );
+        }
+
+        let solvent = match args.get("solvent") {
+            None | Some(Value::Null) => Some("CDCl3".to_string()),
+            Some(v) => match v.as_str() {
+                Some(s) if !s.trim().is_empty() && s.len() <= 64 => Some(s.trim().to_string()),
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'solvent' must be a non-empty string (<= 64 chars)",
+                    );
+                }
+            },
+        };
+        let mhz = match args.get("mhz") {
+            None | Some(Value::Null) => 400.0,
+            Some(v) => match v.as_f64() {
+                Some(x) if x.is_finite() && x > 0.0 && x <= 2_000.0 => x,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'mhz' must be a finite number in (0, 2000]",
+                    );
+                }
+            },
+        };
+        let beta = match args.get("beta") {
+            None | Some(Value::Null) => 1.0,
+            Some(v) => match v.as_f64() {
+                Some(x) if x.is_finite() && x > 0.0 => x,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'beta' must be a finite number > 0",
+                    );
+                }
+            },
+        };
+        let formula = match args.get("formula") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_str() {
+                Some(s) if !s.trim().is_empty() && s.len() <= 64 => Some(s.trim().to_string()),
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'formula' must be a non-empty string (<= 64 chars)",
+                    );
+                }
+            },
+        };
+        let exact_mass_da = match args.get("exact_mass_da") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_f64() {
+                Some(x) if x.is_finite() && x > 0.0 => Some(x),
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'exact_mass_da' must be a finite number > 0",
+                    );
+                }
+            },
+        };
+        let exact_mass_tol_da = match args.get("exact_mass_tol_da") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_f64() {
+                Some(x) if x.is_finite() && x >= 0.0 => Some(x),
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'exact_mass_tol_da' must be a finite number >= 0",
+                    );
+                }
+            },
+        };
+        let require_neutral = args
+            .get("require_neutral")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let parse_1d = |obj: &Map<String, Value>,
+                        key: &str|
+         -> Result<Option<Vec<f64>>, McpCallToolResult> {
+            let Some(val) = obj.get(key) else {
+                return Ok(None);
+            };
+            if val.is_null() {
+                return Ok(None);
+            }
+            let Some(arr) = val.as_array() else {
+                return Err(McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("'observed.{key}' must be an array of finite numbers"),
+                ));
+            };
+            if arr.len() > MAX_MCP_P35_PEAKS {
+                return Err(McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("'observed.{key}' exceeds maximum length ({MAX_MCP_P35_PEAKS})"),
+                ));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item.as_f64() {
+                    Some(x) if x.is_finite() => out.push(x),
+                    _ => {
+                        return Err(McpCallToolResult::domain_error(
+                            "invalid_arguments",
+                            format!("'observed.{key}' contains a non-finite or non-numeric shift"),
+                        ));
+                    }
+                }
+            }
+            Ok(Some(out))
+        };
+
+        let parse_2d = |obj: &Map<String, Value>,
+                        key: &str|
+         -> Result<Option<Vec<ObservedCrossPeak2D>>, McpCallToolResult> {
+            let Some(val) = obj.get(key) else {
+                return Ok(None);
+            };
+            if val.is_null() {
+                return Ok(None);
+            }
+            let Some(arr) = val.as_array() else {
+                return Err(McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("'observed.{key}' must be an array of {{f2_ppm, f1_ppm}} objects"),
+                ));
+            };
+            if arr.len() > MAX_MCP_P35_PEAKS {
+                return Err(McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("'observed.{key}' exceeds maximum length ({MAX_MCP_P35_PEAKS})"),
+                ));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let f2 = item.get("f2_ppm").and_then(Value::as_f64);
+                let f1 = item.get("f1_ppm").and_then(Value::as_f64);
+                match (f2, f1) {
+                    (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {
+                        out.push(ObservedCrossPeak2D {
+                            f2_ppm: x,
+                            f1_ppm: y,
+                        });
+                    }
+                    _ => {
+                        return Err(McpCallToolResult::domain_error(
+                            "invalid_arguments",
+                            format!("'observed.{key}' entries require finite numeric 'f2_ppm' and 'f1_ppm'"),
+                        ));
+                    }
+                }
+            }
+            Ok(Some(out))
+        };
+
+        let sim_cfg = ForwardSimulationConfig {
+            solvent: solvent.clone(),
+            ..ForwardSimulationConfig::default()
+        };
+
+        let (candidates, mut observed, effective_formula, source, synthetic_demo) = if demo {
+            let cands = vec![
+                "CCOC(=O)C".to_string(),
+                "CCC(=O)OC".to_string(),
+                "CCCC(=O)O".to_string(),
+                "CC(C)C(=O)O".to_string(),
+            ];
+            let truth = match validate_candidate_smiles(&cands[0], None) {
+                Ok(t) => t,
+                Err(e) => {
+                    return McpCallToolResult::domain_error(
+                        "elucidation_error",
+                        structured_parse_error("elucidation_error", &e.to_string()),
+                    );
+                }
+            };
+            let sim = match simulate_candidate_spectra(&truth, &sim_cfg, None) {
+                Ok(s) => s,
+                Err(e) => {
+                    return McpCallToolResult::domain_error(
+                        "elucidation_error",
+                        structured_parse_error("elucidation_error", &e.to_string()),
+                    );
+                }
+            };
+            let obs = ObservedSpectra {
+                h1_ppm: Some(sim.h1_peaks.iter().map(|p| p.shift_ppm).collect()),
+                c13_ppm: Some(sim.c13_peaks.iter().map(|p| p.shift_ppm).collect()),
+                ..ObservedSpectra::default()
+            };
+            (
+                cands,
+                obs,
+                formula.or_else(|| Some("C4H8O2".to_string())),
+                "demo:synthetic-demonstration-c4h8o2-constitutional-isomers",
+                true,
+            )
+        } else {
+            let Some(cand_arr) = args.get("candidates").and_then(Value::as_array) else {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "missing required argument: pass 'demo: true' or inline 'candidates' array",
+                );
+            };
+            if cand_arr.is_empty() || cand_arr.len() > MAX_MCP_P35_CANDIDATES {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("'candidates' length must be in 1..={MAX_MCP_P35_CANDIDATES}"),
+                );
+            }
+            let mut cands = Vec::with_capacity(cand_arr.len());
+            for item in cand_arr {
+                let Some(s) = item.as_str() else {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "each entry in 'candidates' must be a SMILES string",
+                    );
+                };
+                if s.len() > MAX_MCP_P35_SMILES_CHARS {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!(
+                            "candidate SMILES exceeds maximum length ({MAX_MCP_P35_SMILES_CHARS} chars)"
+                        ),
+                    );
+                }
+                cands.push(s.to_string());
+            }
+
+            let obs = match args.get("observed") {
+                None | Some(Value::Null) => ObservedSpectra::default(),
+                Some(Value::Object(obs_obj)) => {
+                    let h1_ppm = match parse_1d(obs_obj, "h1_ppm") {
+                        Ok(v) => v,
+                        Err(e) => return e,
+                    };
+                    let c13_ppm = match parse_1d(obs_obj, "c13_ppm") {
+                        Ok(v) => v,
+                        Err(e) => return e,
+                    };
+                    let hsqc = match parse_2d(obs_obj, "hsqc") {
+                        Ok(v) => v,
+                        Err(e) => return e,
+                    };
+                    let hmbc = match parse_2d(obs_obj, "hmbc") {
+                        Ok(v) => v,
+                        Err(e) => return e,
+                    };
+                    let cosy = match parse_2d(obs_obj, "cosy") {
+                        Ok(v) => v,
+                        Err(e) => return e,
+                    };
+                    let noesy = match parse_2d(obs_obj, "noesy") {
+                        Ok(v) => v,
+                        Err(e) => return e,
+                    };
+                    let roesy = match parse_2d(obs_obj, "roesy") {
+                        Ok(v) => v,
+                        Err(e) => return e,
+                    };
+                    ObservedSpectra {
+                        h1_ppm,
+                        c13_ppm,
+                        hsqc,
+                        hmbc,
+                        cosy,
+                        noesy,
+                        roesy,
+                    }
+                }
+                Some(_) => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'observed' must be a JSON object when provided",
+                    );
+                }
+            };
+            (cands, obs, formula, "inline", false)
+        };
+
+        // Mark any additional experiments explicitly listed in `acquired_experiments` as acquired.
+        if let Some(acq_val) = args.get("acquired_experiments") {
+            if !acq_val.is_null() {
+                let Some(acq_arr) = acq_val.as_array() else {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'acquired_experiments' must be an array of experiment names",
+                    );
+                };
+                if acq_arr.len() > 16 {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'acquired_experiments' length must be <= 16",
+                    );
+                }
+                for item in acq_arr {
+                    let Some(raw) = item.as_str() else {
+                        return McpCallToolResult::domain_error(
+                            "invalid_arguments",
+                            "'acquired_experiments' entries must be strings",
+                        );
+                    };
+                    match raw.trim().to_ascii_uppercase().as_str() {
+                        "1H" | "H1" => observed.h1_ppm.get_or_insert_with(Vec::new),
+                        "13C" | "C13" => observed.c13_ppm.get_or_insert_with(Vec::new),
+                        "HSQC" => {
+                            let _ = observed.hsqc.get_or_insert_with(Vec::new);
+                            continue;
+                        }
+                        "HMBC" => {
+                            let _ = observed.hmbc.get_or_insert_with(Vec::new);
+                            continue;
+                        }
+                        "COSY" => {
+                            let _ = observed.cosy.get_or_insert_with(Vec::new);
+                            continue;
+                        }
+                        "NOESY" => {
+                            let _ = observed.noesy.get_or_insert_with(Vec::new);
+                            continue;
+                        }
+                        "ROESY" => {
+                            let _ = observed.roesy.get_or_insert_with(Vec::new);
+                            continue;
+                        }
+                        other => {
+                            return McpCallToolResult::domain_error(
+                                "invalid_arguments",
+                                format!(
+                                    "unsupported experiment in 'acquired_experiments': '{other}'"
+                                ),
+                            );
+                        }
+                    };
+                }
+            }
+        }
+
+        let validation_spec = if effective_formula.is_some()
+            || exact_mass_da.is_some()
+            || exact_mass_tol_da.is_some()
+            || require_neutral
+        {
+            Some(CandidateValidationSpec {
+                expected_formula: effective_formula.clone(),
+                expected_exact_mass_da: exact_mass_da,
+                exact_mass_tol_da,
+                require_neutral,
+            })
+        } else {
+            None
+        };
+
+        let score_cfg = ScoringConfig {
+            beta,
+            ..ScoringConfig::default()
+        };
+        let sugg_cfg = SuggestionConfig::default();
+
+        let session = match run_elucidation_loop(
+            &candidates,
+            &observed,
+            validation_spec.as_ref(),
+            &sim_cfg,
+            &score_cfg,
+            &sugg_cfg,
+            None,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "elucidation_error",
+                    structured_parse_error("elucidation_error", &e.to_string()),
+                );
+            }
+        };
+
+        let ranked_json: Vec<Value> = session
+            .ranked_candidates
+            .iter()
+            .map(|c| {
+                json!({
+                    "rank": c.rank,
+                    "smiles": c.smiles,
+                    "canonical_smiles": c.canonical_smiles,
+                    "formula": c.formula,
+                    "exact_mass_da": c.exact_mass_da,
+                    "rdbe": c.rdbe,
+                    "total_cost": c.total_cost,
+                    "log_likelihood": c.log_likelihood,
+                    "posterior_prob": c.posterior_prob,
+                    "h1_mae_ppm": c.h1_mae_ppm,
+                    "h1_rmsd_ppm": c.h1_rmsd_ppm,
+                    "c13_mae_ppm": c.c13_mae_ppm,
+                    "c13_rmsd_ppm": c.c13_rmsd_ppm,
+                    "matched_peaks": c.matched_peaks,
+                    "missing_peaks": c.missing_peaks,
+                    "spurious_peaks": c.spurious_peaks,
+                    "experiment_scores": c.experiment_scores,
+                })
+            })
+            .collect();
+
+        let acq_labels: Vec<&'static str> = session
+            .acquired_experiments
+            .iter()
+            .map(ElucidationExperimentKind::as_str)
+            .collect();
+
+        McpCallToolResult::ok_json(&json!({
+            "source": source,
+            "synthetic_demo": synthetic_demo,
+            "formula_constraint": effective_formula,
+            "solvent": solvent,
+            "mhz": mhz,
+            "field_note": "forward shift simulation in ppm is field-independent",
+            "acquired_experiments": acq_labels,
+            "ranked_candidates": ranked_json,
+            "rejected_candidates": session.rejected_candidates,
+            "suggestions": session.suggestions,
+            "top_candidate_posterior": session.top_candidate_posterior,
+            "posterior_entropy_bits": session.posterior_entropy_bits,
+            "is_degenerate": session.is_degenerate,
+            "summary_note": session.summary_note,
+        }))
+    }
+
+    fn tool_predict_heteronucleus_shifts(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        if let Some(net_err) = Self::reject_network_or_fetch_args(args) {
+            return net_err;
+        }
+        let Some(smiles_raw) = args.get("smiles").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "missing required string argument 'smiles'",
+            );
+        };
+        let smiles = smiles_raw.trim();
+        if smiles.is_empty() || smiles.len() > MAX_MCP_P35_SMILES_CHARS {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                format!(
+                    "'smiles' must be a non-empty string (<= {MAX_MCP_P35_SMILES_CHARS} chars)"
+                ),
+            );
+        }
+        let nucleus_raw = match args.get("nucleus") {
+            None | Some(Value::Null) => "all",
+            Some(v) => match v.as_str() {
+                Some(s) if !s.trim().is_empty() => s.trim(),
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'nucleus' must be one of 19F, 31P, 11B, 29Si, or all",
+                    );
+                }
+            },
+        };
+        let nucleus_filter = if nucleus_raw.eq_ignore_ascii_case("all") {
+            None
+        } else {
+            match HeteroNucleus::parse(nucleus_raw) {
+                Ok(n) => Some(n),
+                Err(e) => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        structured_parse_error("unsupported_nucleus", &e.to_string()),
+                    );
+                }
+            }
+        };
+
+        let mol = match AnalytMol::from_smiles(smiles) {
+            Ok(m) => m,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "invalid_smiles",
+                    structured_parse_error("invalid_smiles", &e),
+                );
+            }
+        };
+        let canonical_smiles = mol.to_smiles();
+        let predictions = match nucleus_filter {
+            Some(nuc) => predict_heteronucleus_shifts(&mol, nuc),
+            None => predict_all_heteronucleus_shifts(&mol),
+        };
+        let predictions = match predictions {
+            Ok(p) => p,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "heteronucleus_error",
+                    structured_parse_error("heteronucleus_error", &e.to_string()),
+                );
+            }
+        };
+
+        McpCallToolResult::ok_json(&json!({
+            "smiles": smiles,
+            "canonical_smiles": canonical_smiles,
+            "nucleus": nucleus_filter.map_or_else(|| "all".to_string(), |n| n.as_str().to_string()),
+            "uncertainty_label": MCP_HETERONUCLEI_UNCERTAINTY_LABEL,
+            "uncertainty_calibrated": false,
+            "prediction_count": predictions.len(),
+            "predictions": predictions,
+        }))
+    }
+
+    fn tool_conformer_dp4_score(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        if let Some(net_err) = Self::reject_network_or_fetch_args(args) {
+            return net_err;
+        }
+        let Some(cand_arr) = args.get("candidates").and_then(Value::as_array) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "missing required array argument 'candidates'",
+            );
+        };
+        if cand_arr.is_empty() || cand_arr.len() > MAX_MCP_P35_CANDIDATES {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                format!("'candidates' length must be in 1..={MAX_MCP_P35_CANDIDATES}"),
+            );
+        }
+
+        let mode = match args.get("mode") {
+            None | Some(Value::Null) => Dp4Mode::Dp4,
+            Some(v) => match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                Some("dp4") => Dp4Mode::Dp4,
+                Some("dp4plus") | Some("dp4+") | Some("dp4_plus") => Dp4Mode::Dp4Plus,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'mode' must be 'dp4' or 'dp4plus'",
+                    );
+                }
+            },
+        };
+        let temp_k = match args.get("temp_k") {
+            None | Some(Value::Null) => 298.15,
+            Some(v) => match v.as_f64() {
+                Some(x) if x.is_finite() && x > 0.0 => x,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'temp_k' must be a finite number > 0",
+                    );
+                }
+            },
+        };
+
+        let parse_shift_vec =
+            |val: Option<&Value>, label: &str| -> Result<Vec<f64>, McpCallToolResult> {
+                let Some(v) = val else {
+                    return Ok(Vec::new());
+                };
+                if v.is_null() {
+                    return Ok(Vec::new());
+                }
+                let Some(arr) = v.as_array() else {
+                    return Err(McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!("'{label}' must be an array of finite numbers"),
+                    ));
+                };
+                if arr.len() > MAX_MCP_P35_SHIFTS {
+                    return Err(McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!("'{label}' exceeds maximum length ({MAX_MCP_P35_SHIFTS})"),
+                    ));
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    match item.as_f64() {
+                        Some(x) if x.is_finite() => out.push(x),
+                        _ => {
+                            return Err(McpCallToolResult::domain_error(
+                                "invalid_arguments",
+                                format!("'{label}' contains a non-finite or non-numeric value"),
+                            ));
+                        }
+                    }
+                }
+                Ok(out)
+            };
+
+        let exp_h1 = match parse_shift_vec(args.get("exp_h1"), "exp_h1") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let exp_c13 = match parse_shift_vec(args.get("exp_c13"), "exp_c13") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if exp_h1.is_empty() && exp_c13.is_empty() {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "at least one of 'exp_h1' or 'exp_c13' must be non-empty",
+            );
+        }
+
+        let mut dp4_candidates = Vec::with_capacity(cand_arr.len());
+        let mut boltzmann_by_candidate: Vec<Value> = Vec::with_capacity(cand_arr.len());
+
+        for (ci, item) in cand_arr.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("candidates[{ci}] must be a JSON object"),
+                );
+            };
+            let id = match obj.get("id").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() && s.len() <= 128 => s.trim().to_string(),
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!("candidates[{ci}].id must be a non-empty string (<= 128 chars)"),
+                    );
+                }
+            };
+            let has_conformers = obj.get("conformers").is_some_and(|v| !v.is_null());
+            let has_flat = obj.get("h1_shifts_ppm").is_some_and(|v| !v.is_null())
+                || obj.get("c13_shifts_ppm").is_some_and(|v| !v.is_null());
+            if has_conformers && has_flat {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!(
+                        "candidates[{ci}] must provide either 'conformers' or flat 'h1_shifts_ppm'/'c13_shifts_ppm', not both"
+                    ),
+                );
+            }
+
+            if has_conformers {
+                let Some(conf_arr) = obj.get("conformers").and_then(Value::as_array) else {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!("candidates[{ci}].conformers must be an array"),
+                    );
+                };
+                if conf_arr.is_empty() || conf_arr.len() > MAX_MCP_P35_CONFORMERS {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!(
+                            "candidates[{ci}].conformers length must be in 1..={MAX_MCP_P35_CONFORMERS}"
+                        ),
+                    );
+                }
+                let mut energies = Vec::with_capacity(conf_arr.len());
+                let mut conf_h1: Vec<Vec<f64>> = Vec::with_capacity(conf_arr.len());
+                let mut conf_c13: Vec<Vec<f64>> = Vec::with_capacity(conf_arr.len());
+                for (ki, cv) in conf_arr.iter().enumerate() {
+                    let Some(cobj) = cv.as_object() else {
+                        return McpCallToolResult::domain_error(
+                            "invalid_arguments",
+                            format!("candidates[{ci}].conformers[{ki}] must be an object"),
+                        );
+                    };
+                    let energy = match cobj.get("energy_kcal_mol").and_then(Value::as_f64) {
+                        Some(e) if e.is_finite() => e,
+                        _ => {
+                            return McpCallToolResult::domain_error(
+                                "invalid_arguments",
+                                format!(
+                                    "candidates[{ci}].conformers[{ki}].energy_kcal_mol must be a finite number"
+                                ),
+                            );
+                        }
+                    };
+                    let h1 = match parse_shift_vec(
+                        cobj.get("h1_shifts_ppm"),
+                        &format!("candidates[{ci}].conformers[{ki}].h1_shifts_ppm"),
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return e,
+                    };
+                    let c13 = match parse_shift_vec(
+                        cobj.get("c13_shifts_ppm"),
+                        &format!("candidates[{ci}].conformers[{ki}].c13_shifts_ppm"),
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return e,
+                    };
+                    if h1.len() != exp_h1.len() {
+                        return McpCallToolResult::domain_error(
+                            "dp4_mismatch",
+                            format!(
+                                "candidates[{ci}].conformers[{ki}].h1_shifts_ppm length ({}) != exp_h1 length ({})",
+                                h1.len(),
+                                exp_h1.len()
+                            ),
+                        );
+                    }
+                    if c13.len() != exp_c13.len() {
+                        return McpCallToolResult::domain_error(
+                            "dp4_mismatch",
+                            format!(
+                                "candidates[{ci}].conformers[{ki}].c13_shifts_ppm length ({}) != exp_c13 length ({})",
+                                c13.len(),
+                                exp_c13.len()
+                            ),
+                        );
+                    }
+                    energies.push(energy);
+                    conf_h1.push(h1);
+                    conf_c13.push(c13);
+                }
+                let weights = match compute_boltzmann_weights(&energies, temp_k) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        return McpCallToolResult::domain_error(
+                            "dp4_error",
+                            structured_parse_error("dp4_error", &e.to_string()),
+                        );
+                    }
+                };
+                let mut avg_h1 = vec![0.0; exp_h1.len()];
+                let mut avg_c13 = vec![0.0; exp_c13.len()];
+                for (ki, &w) in weights.iter().enumerate() {
+                    for (ai, &s) in conf_h1[ki].iter().enumerate() {
+                        avg_h1[ai] += w * s;
+                    }
+                    for (ai, &s) in conf_c13[ki].iter().enumerate() {
+                        avg_c13[ai] += w * s;
+                    }
+                }
+                dp4_candidates.push(Dp4Candidate::new(id, avg_h1, avg_c13));
+                boltzmann_by_candidate.push(json!(weights));
+            } else {
+                let h1 = match parse_shift_vec(
+                    obj.get("h1_shifts_ppm"),
+                    &format!("candidates[{ci}].h1_shifts_ppm"),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                let c13 = match parse_shift_vec(
+                    obj.get("c13_shifts_ppm"),
+                    &format!("candidates[{ci}].c13_shifts_ppm"),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                dp4_candidates.push(Dp4Candidate::new(id, h1, c13));
+                boltzmann_by_candidate.push(Value::Null);
+            }
+        }
+
+        let cfg = match mode {
+            Dp4Mode::Dp4 => Dp4Config::dp4(),
+            Dp4Mode::Dp4Plus => Dp4Config::dp4_plus(),
+        };
+        let res = match compute_dp4_probabilities(&dp4_candidates, &exp_h1, &exp_c13, &cfg) {
+            Ok(r) => r,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "dp4_error",
+                    structured_parse_error("dp4_error", &e.to_string()),
+                );
+            }
+        };
+        let prob_sum: f64 = res.probabilities.iter().sum();
+        let best_id = dp4_candidates[res.best_candidate_index].id.clone();
+        let diag_json: Vec<Value> = res
+            .candidate_diagnostics
+            .iter()
+            .zip(boltzmann_by_candidate)
+            .map(|(d, bw)| {
+                let mut entry = json!({
+                    "id": d.id,
+                    "h1_stats": d.h1_stats,
+                    "c13_stats": d.c13_stats,
+                    "total_log_likelihood": d.total_log_likelihood,
+                });
+                if !bw.is_null() {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("boltzmann_weights".to_string(), bw);
+                    }
+                }
+                entry
+            })
+            .collect();
+
+        McpCallToolResult::ok_json(&json!({
+            "mode": match res.mode {
+                Dp4Mode::Dp4 => "dp4",
+                Dp4Mode::Dp4Plus => "dp4plus",
+            },
+            "temp_k": temp_k,
+            "probabilities": res.probabilities,
+            "probability_sum": prob_sum,
+            "best_candidate_index": res.best_candidate_index,
+            "best_candidate_id": best_id,
+            "h1_probabilities": res.h1_probabilities,
+            "c13_probabilities": res.c13_probabilities,
+            "scaled_probabilities": res.scaled_probabilities,
+            "unscaled_probabilities": res.unscaled_probabilities,
+            "candidate_diagnostics": diag_json,
+        }))
+    }
+
     fn tool_score_cofold_poses(&self, args: &Map<String, Value>) -> McpCallToolResult {
         if let Some(net_err) = Self::reject_network_or_fetch_args(args) {
             return net_err;
@@ -12667,6 +13518,220 @@ pub fn project_tool_descriptors() -> Vec<McpToolDescriptor> {
             }),
             annotations: McpToolAnnotations {
                 title: "Predict POTENCI Random-Coil Shifts".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "elucidate_structure_loop".to_string(),
+            description: "Run one closed-loop small-molecule structure elucidation (CASE) iteration (validate with pentavalent nitro normalization -> simulate -> score -> rank -> Shannon MI 2D experiment suggestions). Supports built-in synthetic demo ('demo: true') or inline candidates and observed 1H/13C/2D peaks (read-only, zero host paths).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "demo": {
+                        "type": "boolean",
+                        "description": "Run built-in synthetic demonstration (C4H8O2 constitutional isomers; mutually exclusive with candidates/observed)."
+                    },
+                    "candidates": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Inline candidate SMILES strings (1..=64)."
+                    },
+                    "observed": {
+                        "type": "object",
+                        "description": "Observed 1D/2D peak lists (omit or null = unacquired; [] = acquired empty).",
+                        "properties": {
+                            "h1_ppm": { "type": "array", "items": { "type": "number" } },
+                            "c13_ppm": { "type": "array", "items": { "type": "number" } },
+                            "hsqc": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "f2_ppm": { "type": "number" },
+                                        "f1_ppm": { "type": "number" }
+                                    },
+                                    "required": ["f2_ppm", "f1_ppm"]
+                                }
+                            },
+                            "hmbc": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "f2_ppm": { "type": "number" },
+                                        "f1_ppm": { "type": "number" }
+                                    },
+                                    "required": ["f2_ppm", "f1_ppm"]
+                                }
+                            },
+                            "cosy": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "f2_ppm": { "type": "number" },
+                                        "f1_ppm": { "type": "number" }
+                                    },
+                                    "required": ["f2_ppm", "f1_ppm"]
+                                }
+                            },
+                            "noesy": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "f2_ppm": { "type": "number" },
+                                        "f1_ppm": { "type": "number" }
+                                    },
+                                    "required": ["f2_ppm", "f1_ppm"]
+                                }
+                            },
+                            "roesy": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "f2_ppm": { "type": "number" },
+                                        "f1_ppm": { "type": "number" }
+                                    },
+                                    "required": ["f2_ppm", "f1_ppm"]
+                                }
+                            }
+                        }
+                    },
+                    "acquired_experiments": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["1H", "13C", "HSQC", "HMBC", "COSY", "NOESY", "ROESY"]
+                        },
+                        "description": "Optional experiment names to mark as already acquired."
+                    },
+                    "formula": {
+                        "type": "string",
+                        "description": "Optional molecular formula constraint (e.g. C4H8O2)."
+                    },
+                    "solvent": {
+                        "type": "string",
+                        "description": "Optional simulation solvent (default: CDCl3)."
+                    },
+                    "mhz": {
+                        "type": "number",
+                        "description": "Optional 1H spectrometer frequency in MHz (default: 400.0; metadata only, ppm shifts are field-independent)."
+                    },
+                    "exact_mass_da": {
+                        "type": "number",
+                        "description": "Optional monoisotopic exact-mass filter in Da."
+                    },
+                    "exact_mass_tol_da": {
+                        "type": "number",
+                        "description": "Optional exact-mass tolerance in Da (default: 0.005)."
+                    },
+                    "require_neutral": {
+                        "type": "boolean",
+                        "description": "Require net formal charge == 0 (default: false)."
+                    },
+                    "beta": {
+                        "type": "number",
+                        "description": "Optional softmax inverse temperature > 0 (default: 1.0)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Run Structure Elucidation (CASE) Loop".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "predict_heteronucleus_shifts".to_string(),
+            description: "Predict rule-based 19F, 31P, 11B, and 29Si NMR chemical shifts, characteristic J-couplings, and honest literature-estimate ±σ (uncalibrated pre-training) metadata from an inline SMILES string (read-only, zero host paths).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "smiles": {
+                        "type": "string",
+                        "description": "Inline small-molecule SMILES string."
+                    },
+                    "nucleus": {
+                        "type": "string",
+                        "enum": ["19F", "31P", "11B", "29Si", "all"],
+                        "description": "Target heteronucleus filter (default: all)."
+                    }
+                },
+                "required": ["smiles"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Predict Heteronucleus NMR Shifts".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "conformer_dp4_score".to_string(),
+            description: "Compute DP4 (Smith & Goodman 2010) or DP4+ (Grimblat et al. 2015) Bayesian stereoisomer posteriors from candidate 1H/13C shift lists (flat or Boltzmann-weighted conformers with energies at temp_k), guaranteed to sum to 1.0 ± 1e-12 (read-only, fail-closed).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "candidates": {
+                        "type": "array",
+                        "description": "Candidate stereoisomers with either flat h1_shifts_ppm/c13_shifts_ppm or Boltzmann-weighted conformers ([{energy_kcal_mol, h1_shifts_ppm, c13_shifts_ppm}]).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "h1_shifts_ppm": { "type": "array", "items": { "type": "number" } },
+                                "c13_shifts_ppm": { "type": "array", "items": { "type": "number" } },
+                                "conformers": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "energy_kcal_mol": { "type": "number" },
+                                            "h1_shifts_ppm": { "type": "array", "items": { "type": "number" } },
+                                            "c13_shifts_ppm": { "type": "array", "items": { "type": "number" } }
+                                        },
+                                        "required": ["energy_kcal_mol"]
+                                    }
+                                }
+                            },
+                            "required": ["id"]
+                        }
+                    },
+                    "exp_h1": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "description": "Experimental 1H chemical shifts (ppm)."
+                    },
+                    "exp_c13": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "description": "Experimental 13C chemical shifts (ppm)."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["dp4", "dp4plus"],
+                        "description": "Probability scoring mode (default: dp4)."
+                    },
+                    "temp_k": {
+                        "type": "number",
+                        "description": "Temperature in Kelvin for Boltzmann conformer averaging (default: 298.15)."
+                    }
+                },
+                "required": ["candidates"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Score Stereoisomers with DP4 / DP4+".to_string(),
                 read_only_hint: true,
                 destructive_hint: false,
                 idempotent_hint: true,

@@ -1,0 +1,462 @@
+//! End-to-end black-box CLI integration tests for Phase 35 Wave 2 subcommands:
+//! `ferric elucidate` and `ferric heteronuclei` (including fail-closed `NMREXP-V1` lazy loader
+//! verification and honest uncertainty/synthetic-demo disclosures).
+//!
+//! # Clean-Room Provenance
+//! Original black-box CLI verification suite exercising public `ferric` binary invocations.
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use nmr_core::chem_analyt::heteronuclei_nmrexp::{
+    HeteroNucleus, NmrExpHeadBundle, NMREXP_BUNDLE_FORMAT_V1, NMREXP_CANONICAL_LICENSE,
+    NMREXP_SOURCE_DOI,
+};
+use nmr_core::torsion_db::sha256_hex;
+use serde_json::{json, Value};
+
+static P35_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn ferric_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ferric"))
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let seq = P35_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            env::temp_dir().join(format!("ferric_p35_cli_{tag}_{}_{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn make_bundle(nucleus: HeteroNucleus, trained: bool, provenance: &str) -> NmrExpHeadBundle {
+    let mut b = NmrExpHeadBundle {
+        format_version: NMREXP_BUNDLE_FORMAT_V1.to_string(),
+        model_id: format!("nmrexp-{}-p35cli", nucleus.as_str().to_ascii_lowercase()),
+        nucleus,
+        weights_trained: trained,
+        weights_provenance: provenance.to_string(),
+        license: NMREXP_CANONICAL_LICENSE.to_string(),
+        source_doi: NMREXP_SOURCE_DOI.to_string(),
+        sha256_payload: String::new(),
+        shift_offset_ppm: 1.5,
+        shift_scale: 1.0,
+        layer_weights: vec![vec![0.1, -0.2, 0.3], vec![0.05]],
+        corpus_entry_count: 512,
+        holdout_firewall_verified: true,
+    };
+    b.sha256_payload = b.compute_payload_sha256().expect("compute payload sha256");
+    b
+}
+
+#[test]
+fn test_elucidate_help_demo_input_nitro_rejections_and_guards() {
+    let tmp = TempDir::new("elucidate");
+
+    // 1. --help documents full --input JSON schema
+    let help = Command::new(ferric_bin())
+        .args(["elucidate", "--help"])
+        .output()
+        .expect("run ferric elucidate --help");
+    assert!(help.status.success());
+    let help_txt = String::from_utf8_lossy(&help.stdout);
+    for needle in [
+        "--demo",
+        "--input",
+        "--formula",
+        "--solvent",
+        "--mhz",
+        "--json",
+        "\"candidates\"",
+        "\"observed\"",
+        "\"h1_ppm\"",
+        "\"c13_ppm\"",
+        "\"hsqc\"",
+        "\"hmbc\"",
+        "\"cosy\"",
+        "\"noesy\"",
+        "\"roesy\"",
+        "SYNTHETIC DEMONSTRATION",
+    ] {
+        assert!(
+            help_txt.contains(needle),
+            "missing '{needle}' in elucidate --help:\n{help_txt}"
+        );
+    }
+
+    // 2. --demo text mode labels synthetic demonstration explicitly
+    let demo_txt = Command::new(ferric_bin())
+        .args(["elucidate", "--demo"])
+        .output()
+        .expect("run ferric elucidate --demo");
+    assert!(
+        demo_txt.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&demo_txt.stderr)
+    );
+    let dt = String::from_utf8_lossy(&demo_txt.stdout);
+    assert!(dt.contains("SYNTHETIC DEMONSTRATION"));
+    assert!(dt.contains("Shannon MI"));
+
+    // 3. --demo --json with --mhz override
+    let demo_json_out = tmp.path.join("demo_out.json");
+    let demo_json = Command::new(ferric_bin())
+        .args([
+            "elucidate",
+            "--demo",
+            "--mhz",
+            "600",
+            "--solvent",
+            "DMSO-d6",
+            "-o",
+            demo_json_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ferric elucidate --demo -o json");
+    assert!(
+        demo_json.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&demo_json.stderr)
+    );
+    let dj: Value =
+        serde_json::from_str(&fs::read_to_string(&demo_json_out).unwrap()).expect("valid json");
+    assert_eq!(dj["synthetic_demo"], true);
+    assert_eq!(dj["mhz"], 600.0);
+    assert_eq!(dj["solvent"], "DMSO-d6");
+    let ranked = dj["session"]["ranked_candidates"].as_array().unwrap();
+    assert_eq!(ranked.len(), 4);
+    let p_sum: f64 = ranked
+        .iter()
+        .map(|c| c["posterior_prob"].as_f64().unwrap())
+        .sum();
+    assert!((p_sum - 1.0).abs() <= 1e-12, "p_sum={p_sum}");
+
+    // 4. --input with pentavalent nitro + rejected invalid candidate + formula override
+    let case_path = tmp.path.join("case.json");
+    fs::write(
+        &case_path,
+        serde_json::to_string_pretty(&json!({
+            "candidates": ["CN(=O)=O", "C(C)(C)(C)(C)C", "INVALID_SMILES"],
+            "observed": {
+                "h1_ppm": [4.33],
+                "c13_ppm": [62.5],
+                "hsqc": []
+            },
+            "solvent": "CDCl3",
+            "mhz": 400.0
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let in_run = Command::new(ferric_bin())
+        .args([
+            "elucidate",
+            "--input",
+            case_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run ferric elucidate --input");
+    assert!(
+        in_run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&in_run.stderr)
+    );
+    let ij: Value = serde_json::from_slice(&in_run.stdout).expect("valid json");
+    assert_eq!(ij["synthetic_demo"], false);
+    assert_eq!(
+        ij["session"]["ranked_candidates"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        ij["session"]["rejected_candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(ij["session"]["summary_note"]
+        .as_str()
+        .unwrap()
+        .contains("rejected"));
+
+    // 5. Reject symlink input on Unix
+    #[cfg(unix)]
+    {
+        let link_path = tmp.path.join("case_link.json");
+        std::os::unix::fs::symlink(&case_path, &link_path).expect("create symlink");
+        let sym_run = Command::new(ferric_bin())
+            .args(["elucidate", "--input", link_path.to_str().unwrap()])
+            .output()
+            .expect("run symlink test");
+        assert!(!sym_run.status.success(), "symlink input must fail closed");
+    }
+
+    // 6. Reject --demo + --input, missing input, invalid --mhz
+    for bad in [
+        vec![
+            "elucidate",
+            "--demo",
+            "--input",
+            case_path.to_str().unwrap(),
+        ],
+        vec!["elucidate"],
+        vec!["elucidate", "--demo", "--mhz", "0"],
+        vec!["elucidate", "--demo", "--mhz", "9999"],
+    ] {
+        let out = Command::new(ferric_bin())
+            .args(&bad)
+            .output()
+            .expect("run bad elucidate");
+        assert!(!out.status.success(), "expected failure for {bad:?}");
+    }
+}
+
+#[test]
+fn test_heteronuclei_cli_predictions_honest_sigma_and_fail_closed_nmrexp_loader() {
+    let tmp = TempDir::new("heteronuclei");
+
+    // 1. Text mode carries honest uncertainty label
+    let txt_out = Command::new(ferric_bin())
+        .args([
+            "heteronuclei",
+            "--smiles",
+            "FC(F)(F)c1ccccc1",
+            "--nucleus",
+            "19F",
+        ])
+        .output()
+        .expect("run ferric heteronuclei 19F");
+    assert!(
+        txt_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&txt_out.stderr)
+    );
+    let txt = String::from_utf8_lossy(&txt_out.stdout);
+    assert!(
+        txt.contains("literature-estimate ±σ (uncalibrated pre-training)"),
+        "missing honest uncertainty label in:\n{txt}"
+    );
+    assert!(txt.contains("1J(C,F)"));
+
+    // 2. JSON mode with --nucleus all
+    let json_out = Command::new(ferric_bin())
+        .args(["heteronuclei", "--smiles", "FP(=O)(O)O", "--json"])
+        .output()
+        .expect("run ferric heteronuclei all json");
+    assert!(
+        json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let base_val: Value = serde_json::from_slice(&json_out.stdout).expect("valid json");
+    assert_eq!(base_val["uncertainty_calibrated"], false);
+    assert_eq!(
+        base_val["uncertainty_label"],
+        "literature-estimate ±σ (uncalibrated pre-training)"
+    );
+    assert_eq!(base_val["nucleus"], "all");
+    assert_eq!(base_val["prediction_count"], 2);
+
+    // Capture baseline 19F shift before loading bundle
+    let f19_base_out = Command::new(ferric_bin())
+        .args([
+            "heteronuclei",
+            "--smiles",
+            "Fc1ccccc1",
+            "--nucleus",
+            "19F",
+            "--json",
+        ])
+        .output()
+        .expect("baseline 19F");
+    assert!(f19_base_out.status.success());
+    let f19_base: Value = serde_json::from_slice(&f19_base_out.stdout).unwrap();
+    let base_shift = f19_base["predictions"][0]["shift_ppm"].as_f64().unwrap();
+
+    // 3. Valid trained NMREXP-V1 bundle loads, verifies SHA-256, applies linear offset, and discloses mode
+    let valid_bundle = make_bundle(HeteroNucleus::F19, true, "nmrexp-corpus-v1-trained-fold0");
+    let valid_bytes = serde_json::to_vec(&valid_bundle).unwrap();
+    let valid_sha = sha256_hex(&valid_bytes);
+    let valid_path = tmp.path.join("nmrexp_f19_valid.json");
+    fs::write(&valid_path, &valid_bytes).unwrap();
+
+    let with_bundle = Command::new(ferric_bin())
+        .args([
+            "heteronuclei",
+            "--smiles",
+            "Fc1ccccc1",
+            "--nucleus",
+            "19F",
+            "--nmrexp-weights",
+            valid_path.to_str().unwrap(),
+            "--nmrexp-sha256",
+            &valid_sha,
+            "--json",
+        ])
+        .output()
+        .expect("run with valid bundle");
+    assert!(
+        with_bundle.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&with_bundle.stderr)
+    );
+    let bv: Value = serde_json::from_slice(&with_bundle.stdout).unwrap();
+    let cal_shift = bv["predictions"][0]["shift_ppm"].as_f64().unwrap();
+    assert!(
+        (cal_shift - (base_shift + 1.5)).abs() <= 1e-9,
+        "expected shift_offset_ppm=+1.5 applied: base={base_shift}, cal={cal_shift}"
+    );
+    assert!(bv["nmrexp_bundle"]["application_mode"]
+        .as_str()
+        .unwrap()
+        .contains("linear-calibration-applied"));
+
+    // 4. Fail-closed checks: wrong nucleus, --nucleus all, missing file, tampered file, untrained bundle, missing paired flag
+    let wrong_nuc = Command::new(ferric_bin())
+        .args([
+            "heteronuclei",
+            "--smiles",
+            "OP(=O)(O)O",
+            "--nucleus",
+            "31P",
+            "--nmrexp-weights",
+            valid_path.to_str().unwrap(),
+            "--nmrexp-sha256",
+            &valid_sha,
+        ])
+        .output()
+        .expect("wrong nucleus");
+    assert!(
+        !wrong_nuc.status.success(),
+        "wrong nucleus must fail closed"
+    );
+
+    let all_with_bundle = Command::new(ferric_bin())
+        .args([
+            "heteronuclei",
+            "--smiles",
+            "Fc1ccccc1",
+            "--nucleus",
+            "all",
+            "--nmrexp-weights",
+            valid_path.to_str().unwrap(),
+            "--nmrexp-sha256",
+            &valid_sha,
+        ])
+        .output()
+        .expect("nucleus all with bundle");
+    assert!(
+        !all_with_bundle.status.success(),
+        "--nucleus all with --nmrexp-weights must fail closed"
+    );
+
+    let missing_file = tmp.path.join("missing_bundle.json");
+    let missing_run = Command::new(ferric_bin())
+        .args([
+            "heteronuclei",
+            "--smiles",
+            "Fc1ccccc1",
+            "--nucleus",
+            "19F",
+            "--nmrexp-weights",
+            missing_file.to_str().unwrap(),
+            "--nmrexp-sha256",
+            &valid_sha,
+        ])
+        .output()
+        .expect("missing bundle");
+    assert!(
+        !missing_run.status.success(),
+        "missing bundle must fail closed"
+    );
+
+    let tampered_path = tmp.path.join("nmrexp_f19_tampered.json");
+    let mut tampered = valid_bytes.clone();
+    tampered[0] ^= 0x01;
+    fs::write(&tampered_path, &tampered).unwrap();
+    let tampered_run = Command::new(ferric_bin())
+        .args([
+            "heteronuclei",
+            "--smiles",
+            "Fc1ccccc1",
+            "--nucleus",
+            "19F",
+            "--nmrexp-weights",
+            tampered_path.to_str().unwrap(),
+            "--nmrexp-sha256",
+            &valid_sha,
+        ])
+        .output()
+        .expect("tampered bundle");
+    assert!(
+        !tampered_run.status.success(),
+        "tampered bundle must fail closed"
+    );
+
+    let untrained_bundle = make_bundle(HeteroNucleus::F19, false, "untrained-placeholder-init");
+    let untrained_bytes = serde_json::to_vec(&untrained_bundle).unwrap();
+    let untrained_sha = sha256_hex(&untrained_bytes);
+    let untrained_path = tmp.path.join("nmrexp_f19_untrained.json");
+    fs::write(&untrained_path, &untrained_bytes).unwrap();
+    let untrained_run = Command::new(ferric_bin())
+        .args([
+            "heteronuclei",
+            "--smiles",
+            "Fc1ccccc1",
+            "--nucleus",
+            "19F",
+            "--nmrexp-weights",
+            untrained_path.to_str().unwrap(),
+            "--nmrexp-sha256",
+            &untrained_sha,
+        ])
+        .output()
+        .expect("untrained bundle");
+    assert!(
+        !untrained_run.status.success(),
+        "untrained bundle must fail closed"
+    );
+
+    let pair_missing = Command::new(ferric_bin())
+        .args([
+            "heteronuclei",
+            "--smiles",
+            "Fc1ccccc1",
+            "--nucleus",
+            "19F",
+            "--nmrexp-weights",
+            valid_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("missing sha256");
+    assert!(
+        !pair_missing.status.success(),
+        "--nmrexp-weights without --nmrexp-sha256 must fail closed"
+    );
+
+    // 5. Verify top-level `ferric --help` lists both new subcommands
+    let top_help = Command::new(ferric_bin())
+        .arg("--help")
+        .output()
+        .expect("ferric --help");
+    let top_txt = String::from_utf8_lossy(&top_help.stdout);
+    assert!(top_txt.contains("ferric elucidate"));
+    assert!(top_txt.contains("ferric heteronuclei"));
+}
