@@ -5313,7 +5313,10 @@ fn r12_iupac_gate_closer_test() {
         ("CC(C)(c1ccccc1)c1ccccc1", "2,2-diphenylpropane"),
         ("CC(C)(C)NO", "hydroxylamine"),
         ("O=C(CNc1ccccc1)c1ccccc1", "ethan-1-one"),
-        ("N#CC(C#N)C(C#N)c1ccccc1", "tricarbonitrile"),
+        (
+            "N#CC(C#N)C(C#N)c1ccccc1",
+            "2-phenylethane-1,1,2-tricarbonitrile",
+        ),
         (
             "c1ccc(C(c2ccccc2)N2CCCCC2)cc1",
             "1-(diphenylmethyl)piperidine",
@@ -5420,4 +5423,147 @@ fn r12_alkyl_halide_and_additivity_checks() {
     assert!(ox_h3 <= 2.41, "oxime CH3 1H too high: {ox_h3:.2}");
     assert!((2.75..=3.3).contains(&dmso2_h), "DMSO2 1H: {dmso2_h:.3}");
     assert!(coum_c3 >= 112.0, "coumarin C3 too low: {coum_c3:.2}");
+}
+
+#[test]
+fn r13_kekule_vs_aromatic_28_pairs_test() {
+    let pairs = [
+        ("C1=CC=CC=C1", "c1ccccc1"),
+        ("CC1=CC=CC=C1", "Cc1ccccc1"),
+        ("OC1=CC=CC=C1", "Oc1ccccc1"),
+        ("NC1=CC=CC=C1", "Nc1ccccc1"),
+        ("ClC1=CC=CC=C1", "Clc1ccccc1"),
+        ("BrC1=CC=CC=C1", "Brc1ccccc1"),
+        ("O=[N+]([O-])C1=CC=CC=C1", "O=[N+]([O-])c1ccccc1"),
+        ("COC1=CC=CC=C1", "COc1ccccc1"),
+        ("C1=CC=NC=C1", "c1ccncc1"),
+        ("CC1=CC=NC=C1", "Cc1ccncc1"),
+        ("C1=NC=NC=C1", "c1cncnc1"),
+        ("C1=CN=CC=N1", "c1cnccn1"),
+        ("CC1=CN=CC=N1", "Cc1cnccn1"),
+        ("C1=CC=NN=C1", "c1ccnnc1"),
+        ("C1=CNC=C1", "c1cc[nH]c1"),
+        ("C1=COC=C1", "c1ccoc1"),
+        ("C1=CSC=C1", "c1ccsc1"),
+        ("C1=CNC=N1", "c1c[nH]cn1"),
+        ("C1=COC=N1", "c1cocn1"),
+        ("C1=CSC=N1", "c1cscn1"),
+        ("C1=CC=C2C=CC=CC2=C1", "c1ccc2ccccc2c1"),
+        ("C1=CC=C2N=CC=CC2=C1", "c1ccc2ncccc2c1"),
+        ("C1=CC=C2C=NC=CC2=C1", "c1ccc2cnccc2c1"),
+        ("C1=CC=C2[NH]C=CC2=C1", "c1ccc2[nH]ccc2c1"),
+        ("C1=CC=C2[NH]C=NC2=C1", "c1ccc2[nH]cnc2c1"),
+        ("O=C1C=CC2=CC=CC=C2O1", "O=c1ccc2ccccc2o1"),
+        ("C1=CC=C2C=C3C=CC=CC3=CC2=C1", "c1ccc2cc3ccccc3cc2c1"),
+        ("C1=CC=C(C2=CC=CC=C2)C=C1", "c1ccc(-c2ccccc2)cc1"),
+    ];
+    let mut errs = Vec::new();
+    for (kek, arom) in pairs {
+        let mk = AnalytMol::from_smiles(kek).unwrap();
+        let ma = AnalytMol::from_smiles(arom).unwrap();
+        let nk = mol_to_iupac_name(&mk);
+        let na = mol_to_iupac_name(&ma);
+        match (nk, na) {
+            (Ok(a), Ok(b)) if a == b => {
+                println!("OK R13 KEKULE==AROM: {kek} == {arom} -> {a}");
+            }
+            (a, b) => errs.push(format!("{kek} -> {a:?} vs {arom} -> {b:?}")),
+        }
+    }
+    assert!(
+        errs.is_empty(),
+        "R13 Kekulé vs aromatic errors ({}/{}):\n{}",
+        errs.len(),
+        pairs.len(),
+        errs.join("\n")
+    );
+}
+
+#[test]
+fn r13_mono_substituted_cycloalkanes_invariance_test() {
+    let cases = [
+        (&["CC1CC1", "C1CC1C"][..], "methylcyclopropane"),
+        (&["CC1CCC1", "C1CCC1C"][..], "methylcyclobutane"),
+        (&["BrC1CCCC1", "C1CCCC1Br"][..], "bromocyclopentane"),
+        (&["CC1CCCCC1", "C1CCCCC1C"][..], "methylcyclohexane"),
+        (&["CCC1CCCCC1", "C1CCCCC1CC"][..], "ethylcyclohexane"),
+        (&["ClC1CCCCC1", "C1CCCCC1Cl"][..], "chlorocyclohexane"),
+        (&["FC1CCCCC1", "C1CCCCC1F"][..], "fluorocyclohexane"),
+        (&["OC1CCCCC1", "C1CCCCC1O"][..], "cyclohexanol"),
+        (
+            &["O=C(O)C1CCCCC1", "C1CCCCC1C(=O)O"][..],
+            "cyclohexanecarboxylic acid",
+        ),
+        (&["CC1CCCCCC1", "C1CCCCCC1C"][..], "methylcycloheptane"),
+        (&["CC1CCCCCCC1", "C1CCCCCCC1C"][..], "methylcyclooctane"),
+    ];
+    let mut errs = Vec::new();
+    for (smis, expected) in cases {
+        for &smi in smis {
+            let m = AnalytMol::from_smiles(smi).unwrap();
+            match mol_to_iupac_name(&m) {
+                Ok(n) if n == expected => {
+                    println!("OK R13 MONOCYCLE: {smi} -> {n}");
+                }
+                Ok(n) => errs.push(format!("{smi}: got '{n}', expected '{expected}'")),
+                Err(e) => errs.push(format!("{smi}: ERR {e}")),
+            }
+        }
+    }
+    assert!(
+        errs.is_empty(),
+        "R13 mono-substituted cycloalkane errors ({}):\n{}",
+        errs.len(),
+        errs.join("\n")
+    );
+}
+
+#[test]
+fn r13_general_classes_and_gate_closer_test() {
+    let cases = [
+        (
+            "N#CC(C#N)[C@@H](C#N)c1ccc(Cl)c(Cl)c1",
+            "ethane-1,1,2-tricarbonitrile",
+        ),
+        ("CC(=O)OCCOC(C)=O", "ethane-1,2-diyl diacetate"),
+        (
+            "CC(=O)OCC(OC(C)=O)COC(C)=O",
+            "propane-1,2,3-triyl triacetate",
+        ),
+        (
+            "CC(=O)OCC(OC(C)=O)C(OC(C)=O)C(OC(C)=O)COC(C)=O",
+            "pentane-1,2,3,4,5-pentayl pentaacetate",
+        ),
+        (
+            "CC(=O)OCC(OC(C)=O)C(OC(C)=O)C(OC(C)=O)C(OC(C)=O)COC(C)=O",
+            "hexane-1,2,3,4,5,6-hexayl hexaacetate",
+        ),
+        (
+            "CCCCCCOC(=O)C/C(=C/C(=O)OCCCCCC)C(=O)OCCCCCC",
+            "prop-1-ene-1,2,3-tricarboxylate",
+        ),
+        ("CCSC#N", "ethyl thiocyanate"),
+        ("NC(=S)C(N)=S", "ethanedithioamide"),
+        (
+            "CC(C)(c1ccc(O)cc1)c1ccc(O)cc1",
+            "4,4'-(propane-2,2-diyl)diphenol",
+        ),
+    ];
+    let mut errs = Vec::new();
+    for (smi, expect_sub) in cases {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        match mol_to_iupac_name(&m) {
+            Ok(n) if n.contains(expect_sub) => {
+                println!("OK R13 CLASS: {smi} -> {n}");
+            }
+            Ok(n) => errs.push(format!("{smi}: got '{n}', expected '{expect_sub}'")),
+            Err(e) => errs.push(format!("{smi}: ERR {e}")),
+        }
+    }
+    assert!(
+        errs.is_empty(),
+        "R13 general class errors ({}):\n{}",
+        errs.len(),
+        errs.join("\n")
+    );
 }
