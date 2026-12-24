@@ -11,6 +11,7 @@
 pub mod about_references_modal;
 pub mod assign_setup_drawer;
 pub mod brand_icon;
+pub mod chem_canvas;
 pub mod command_palette;
 pub mod contour_painter;
 pub mod demo_preset;
