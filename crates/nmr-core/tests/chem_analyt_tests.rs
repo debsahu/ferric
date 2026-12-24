@@ -5124,7 +5124,7 @@ fn r10_iupac_root_fixes_and_general_classes_test() {
         ("CCOC(=O)CC(CC(=O)OCC)C(=O)OCC", "tricarboxylate"),
         ("c1ccc(-c2ccccn2)cc1", "2-phenylpyridine"),
         ("c1ccc(-c2nccs2)cc1", "2-phenyl-1,3-thiazole"),
-        ("Clc1ccc(-c2ccc(Cl)cc2)cc1", "benzene"),
+        ("Clc1ccc(-c2ccc(Cl)cc2)cc1", "4,4'-dichloro-1,1'-biphenyl"),
         ("C1CCC(NC2CCCCC2)CC1", "N-cyclohexylcyclohexanamine"),
         ("COc1ccccc1NC(=O)c1ccccc1", "benzamide"),
         ("O=C(NCc1ccccc1)c1ccc(Cl)cc1Cl", "benzamide"),
@@ -5290,4 +5290,134 @@ fn r11b_iupac_stereo_and_general_classes_test() {
         cases.len(),
         errs.join("\n")
     );
+}
+
+#[test]
+fn r12_iupac_gate_closer_test() {
+    // All R12 IUPAC naming cases, bug fixes, and quality nits.
+    let cases = [
+        (
+            "Cc1ccc(S(=O)(=O)Nc2ccccc2)cc1",
+            "N-phenyl-4-methylbenzenesulfonamide",
+        ),
+        ("Cc1cnccn1", "2-methylpyrazine"),
+        ("O=C1OCCO1", "1,3-dioxolan-2-one"),
+        ("C=C(C)CO", "2-methylprop-2-en-1-ol"),
+        ("C=C(C)CCC[C@H](C)[C@H](O)C=O", "oct-"),
+        (
+            "CCCCCCOC(=O)CC(=CC(=O)OCCCCCC)C(=O)OCCCCCC",
+            "prop-1-ene-1,2,3-tricarboxylate",
+        ),
+        ("Cc1ccc(-c2ccc(C)cc2)cc1", "4,4'-dimethyl-1,1'-biphenyl"),
+        ("c1ccc(SSc2ccccc2)cc1", "1,2-diphenyldisulfane"),
+        ("CC(C)(c1ccccc1)c1ccccc1", "2,2-diphenylpropane"),
+        ("CC(C)(C)NO", "hydroxylamine"),
+        ("O=C(CNc1ccccc1)c1ccccc1", "ethan-1-one"),
+        ("N#CC(C#N)C(C#N)c1ccccc1", "tricarbonitrile"),
+        (
+            "c1ccc(C(c2ccccc2)N2CCCCC2)cc1",
+            "1-(diphenylmethyl)piperidine",
+        ),
+        ("O=[N+]([O-])c1ccccc1OC[C@H]1CO1", "oxirane"),
+        (
+            "CC(=O)OCC(OC(C)=O)C(OC(C)=O)COC(C)=O",
+            "butane-1,2,3,4-tetrayl tetraacetate",
+        ),
+        (
+            "CCOC(=O)[C@H]1CC(=O)[C@@H](C(=O)OCC)CC1=O",
+            "2,5-dioxocyclohexane-1,4-dicarboxylate",
+        ),
+    ];
+    let mut errs = Vec::new();
+    for (smi, expect_sub) in cases {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        match mol_to_iupac_name(&mol) {
+            Ok(name) => {
+                if !name.contains(expect_sub) {
+                    errs.push(format!(
+                        "{smi}: got '{name}', expected containing '{expect_sub}'"
+                    ));
+                } else {
+                    println!("OK R12 IUPAC: {smi} -> {name}");
+                }
+            }
+            Err(e) => errs.push(format!("{smi}: ERR {e}")),
+        }
+    }
+    assert!(
+        errs.is_empty(),
+        "R12 IUPAC errors ({}/{}):\n{}",
+        errs.len(),
+        cases.len(),
+        errs.join("\n")
+    );
+}
+
+#[test]
+fn r12_alkyl_halide_and_additivity_checks() {
+    // R12 Additivity: 8 alkyl halides + THF C2 + acetophenone oxime CH3 1H/13C + DMSO2 1H + coumarin C3.
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let c_alpha = |smi: &str, atom_idx: usize| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        let p = predict_nmr_with_options_and_scaffolds(
+            &m,
+            NmrNucleus::C13,
+            Some("CDCl3"),
+            &add_opts,
+            None,
+        );
+        p.signals
+            .iter()
+            .find(|s| s.atoms.contains(&atom_idx))
+            .unwrap()
+            .shift_ppm
+    };
+    let h_atom = |smi: &str, atom_idx: usize| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        let p = predict_nmr_with_options_and_scaffolds(
+            &m,
+            NmrNucleus::H1,
+            Some("CDCl3"),
+            &add_opts,
+            None,
+        );
+        p.signals
+            .iter()
+            .find(|s| s.atoms.contains(&atom_idx))
+            .unwrap()
+            .shift_ppm
+    };
+    for (label, smi, idx, lit, tol) in [
+        ("1-bromopropane C1", "CCCBr", 2, 35.7, 4.5),
+        ("1-bromobutane C1", "CCCCBr", 3, 33.4, 4.5),
+        ("1-bromohexane C1", "CCCCCCBr", 5, 33.9, 4.5),
+        ("bromoethane CH2", "CCBr", 1, 27.9, 4.5),
+        ("1-chlorobutane C1", "CCCCCl", 3, 44.7, 4.5),
+        ("1-fluorobutane C1", "CCCCF", 3, 84.0, 5.0),
+        ("1-iodobutane C1", "CCCCI", 3, 6.7, 4.5),
+        ("2-bromopropane CH", "CC(C)Br", 1, 45.4, 4.5),
+    ] {
+        let v = c_alpha(smi, idx);
+        println!("OK R12 {label}: {v:.2} ppm (lit {lit})");
+        assert!(
+            (v - lit).abs() <= tol,
+            "{label}: {v:.2} vs lit {lit} (tol {tol})"
+        );
+    }
+    let thf_c2 = c_alpha("C1CCOC1", 2);
+    let ox_h3 = h_atom("CC(=NO)c1ccccc1", 0);
+    let ox_c3 = c_alpha("CC(=NO)c1ccccc1", 0);
+    let dmso2_h = h_atom("CS(=O)(=O)C", 0);
+    let coum_c3 = c_alpha("O=c1ccc2ccccc2o1", 2);
+    println!(
+        "OK R12 checks: THF C2={thf_c2:.2} oxime CH3 H1={ox_h3:.2}/C13={ox_c3:.2} DMSO2 H1={dmso2_h:.3} coumarin C3={coum_c3:.2}"
+    );
+    assert!(thf_c2 <= 70.7, "THF C2 too high: {thf_c2:.2}");
+    assert!(ox_h3 <= 2.41, "oxime CH3 1H too high: {ox_h3:.2}");
+    assert!((2.75..=3.3).contains(&dmso2_h), "DMSO2 1H: {dmso2_h:.3}");
+    assert!(coum_c3 >= 112.0, "coumarin C3 too low: {coum_c3:.2}");
 }

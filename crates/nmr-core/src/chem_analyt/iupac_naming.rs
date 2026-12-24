@@ -947,6 +947,9 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
     if let Some(name) = try_name_r11_general_classes(&mol, &adj, &stereo, &rings, &arom_atoms) {
         return Ok(name);
     }
+    if let Some(name) = try_name_r12_general_classes(&mol, &adj, &stereo, &rings, &arom_atoms) {
+        return Ok(name);
+    }
     if let Some(name) = try_name_r7b_special_parents(&mol, &adj, &stereo, &rings) {
         return Ok(name);
     }
@@ -1746,45 +1749,43 @@ fn name_mono_aromatic_ring(
             _ => 9,
         };
         let n = ring.len();
-        let het_pos = (0..n)
-            .filter(|&i| het_prio(ring[i]) < 9)
-            .min_by_key(|&i| het_prio(ring[i]));
-        if let Some(het_pos) = het_pos {
+        let min_prio = (0..n).map(|i| het_prio(ring[i])).min();
+        if let Some(min_prio) = min_prio.filter(|&p| p < 9) {
             type HetLocBest = (Vec<usize>, Vec<(usize, String)>);
             let mut best: Option<HetLocBest> = None;
-            let mut best_dir = 1isize;
-            for dir in [1isize, -1isize] {
-                let mut hlocs: Vec<usize> = (0..n)
-                    .filter(|&k| het_prio(ring[k]) < 9)
-                    .map(|k| {
-                        ((k as isize - het_pos as isize) * dir).rem_euclid(n as isize) as usize + 1
-                    })
-                    .collect();
-                hlocs.sort_unstable();
-                let mut mapped: Vec<(usize, String)> = subs
-                    .iter()
-                    .map(|(p, s)| {
-                        let raw = (*p as isize - het_pos as isize) * dir;
-                        let loc = raw.rem_euclid(n as isize) as usize + 1;
-                        (loc, s.clone())
-                    })
-                    .collect();
-                mapped.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                let replace = match &best {
-                    None => true,
-                    Some((bh, bm)) => {
-                        hlocs < *bh
-                            || (hlocs == *bh
-                                && mapped.iter().map(|x| x.0).cmp(bm.iter().map(|x| x.0))
-                                    == std::cmp::Ordering::Less)
+            for het_pos in (0..n).filter(|&i| het_prio(ring[i]) == min_prio) {
+                for dir in [1isize, -1isize] {
+                    let mut hlocs: Vec<usize> = (0..n)
+                        .filter(|&k| het_prio(ring[k]) < 9)
+                        .map(|k| {
+                            ((k as isize - het_pos as isize) * dir).rem_euclid(n as isize) as usize
+                                + 1
+                        })
+                        .collect();
+                    hlocs.sort_unstable();
+                    let mut mapped: Vec<(usize, String)> = subs
+                        .iter()
+                        .map(|(p, s)| {
+                            let raw = (*p as isize - het_pos as isize) * dir;
+                            let loc = raw.rem_euclid(n as isize) as usize + 1;
+                            (loc, s.clone())
+                        })
+                        .collect();
+                    mapped.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    let replace = match &best {
+                        None => true,
+                        Some((bh, bm)) => {
+                            hlocs < *bh
+                                || (hlocs == *bh
+                                    && mapped.iter().map(|x| x.0).cmp(bm.iter().map(|x| x.0))
+                                        == std::cmp::Ordering::Less)
+                        }
+                    };
+                    if replace {
+                        best = Some((hlocs, mapped));
                     }
-                };
-                if replace {
-                    best = Some((hlocs, mapped));
-                    best_dir = dir;
                 }
             }
-            let _ = best_dir;
             let (_, mapped) = best.unwrap();
             let pref = format_substituent_prefix(&mapped);
             // IUPAC 2013 P-14.7.1: retain indicated hydrogen ("1H-") on N1-substituted azoles/pyrroles.
@@ -2898,14 +2899,22 @@ fn senior_acyclic_chain(
         return longest_carbon_chain(mol, adj, carbons);
     };
     // Enumerate simple carbon paths in the acyclic carbon tree (bounded).
-    let mut best_score: (usize, usize) = (0, 0);
+    let mult_of_path = |p: &[usize]| -> usize {
+        p.windows(2)
+            .filter(|w| {
+                mol.bond_between(w[0], w[1])
+                    .is_some_and(|bi| mol.bonds[bi].order > 1)
+            })
+            .count()
+    };
+    let mut best_score: (usize, usize, usize) = (0, 0, 0);
     let mut best_path: Vec<usize> = Vec::new();
     let mut stack: Vec<(usize, usize, Vec<usize>)> = Vec::new();
     for &start in carbons {
         let sc = usize::from(fg_rank_of_c(start) == Some(target_rank));
         stack.push((start, usize::MAX, vec![start]));
-        if (sc, 1) > best_score {
-            best_score = (sc, 1);
+        if (sc, 1, 0) > best_score {
+            best_score = (sc, 1, 0);
             best_path = vec![start];
         }
     }
@@ -2929,7 +2938,7 @@ fn senior_acyclic_chain(
                 .iter()
                 .filter(|&&c| fg_rank_of_c(c) == Some(target_rank))
                 .count();
-            let score = (fg_cnt, path.len());
+            let score = (fg_cnt, path.len(), mult_of_path(&path));
             if score > best_score {
                 best_score = score;
                 best_path = path;
@@ -3014,6 +3023,7 @@ fn is_compound_sub(s: &str) -> bool {
         || (s.ends_with("carbonyl") && s != "carbonyl")
         || (s.ends_with("sulfonyl") && s != "sulfonyl")
         || (s.ends_with("sulfinyl") && s != "sulfinyl")
+        || s == "phenylmethyl"
         || matches!(
             s,
             "acetyloxy"
@@ -3142,6 +3152,11 @@ pub fn iupac_name_to_mol(name: &str) -> Result<AnalytMol, String> {
         return Ok(mol);
     }
     if let Some(mut mol) = try_parse_r11_general_classes(core, &stereo_descs)? {
+        mol.name = Some(trimmed.to_string());
+        mol.generate_2d_coords_if_missing();
+        return Ok(mol);
+    }
+    if let Some(mut mol) = try_parse_r12_general_classes(core, &stereo_descs)? {
         mol.name = Some(trimmed.to_string());
         mol.generate_2d_coords_if_missing();
         return Ok(mol);
@@ -4130,7 +4145,7 @@ fn attach_substituent_rec(
     raw_sub: &str,
     depth: usize,
 ) -> Result<(), String> {
-    if depth > 4 {
+    if depth > 8 {
         return Err(format!("substituent nesting too deep: '{raw_sub}'"));
     }
     let sub_trimmed = raw_sub.trim();
@@ -4641,6 +4656,15 @@ fn attach_substituent_rec(
                     mol.add_bond(AnalytBond::single(prev, c));
                     prev = c;
                 }
+            } else if let Some(pref_raw) = sub.strip_suffix("phenoxy") {
+                let o = mol.add_atom(AnalytAtom::new("O"));
+                mol.add_bond(AnalytBond::single(target, o));
+                let ph_sub = if pref_raw.is_empty() {
+                    "phenyl".to_string()
+                } else {
+                    format!("{pref_raw}phenyl")
+                };
+                attach_substituent_rec(mol, o, &ph_sub, depth + 1)?;
             } else if let Some(len) = sub.strip_suffix("ylsulfanyl").and_then(stem_to_length) {
                 let s = mol.add_atom(AnalytAtom::new("S"));
                 mol.add_bond(AnalytBond::single(target, s));
@@ -11101,6 +11125,19 @@ fn mono_retained_name(
         (5, 1, 0, 0) => Some("oxolane"),
         (5, 0, 1, 0) => Some("thiolane"),
         (5, 0, 0, 1) => Some("pyrrolidine"),
+        (5, 2, 0, 0) => {
+            let ops: Vec<usize> = ring
+                .iter()
+                .enumerate()
+                .filter(|&(_, &a)| mol.atoms[a].element == "O")
+                .map(|(i, _)| i)
+                .collect();
+            if ops.len() == 2 && (ops[1] - ops[0]).min(5 - (ops[1] - ops[0])) == 2 {
+                Some("1,3-dioxolane")
+            } else {
+                None
+            }
+        }
         (6, 1, 0, 0) => Some("oxane"),
         (6, 0, 1, 0) => Some("thiane"),
         (6, 0, 0, 1) => Some("piperidine"),
@@ -11502,6 +11539,8 @@ fn try_parse_r8b_mono_replacement_ring(
         ("thietan", "C1CSC1"),
         ("azetidine", "C1CNC1"),
         ("azetidin", "C1CNC1"),
+        ("1,3-dioxolane", "C1COCO1"),
+        ("1,3-dioxolan", "C1COCO1"),
         ("oxolane", "C1CCOC1"),
         ("oxolan", "C1CCOC1"),
         ("thiolane", "C1CCSC1"),
@@ -12305,7 +12344,12 @@ fn try_name_r10_general_classes(
                         }
                         n_subs.sort_by(|a, b| a.1.cmp(&b.1));
                         let np = format_str_loc_subs(&n_subs);
-                        return Some(format!("{np}{p_name}sulfonamide"));
+                        let sep = if !np.is_empty() && p_name.as_bytes()[0].is_ascii_digit() {
+                            "-"
+                        } else {
+                            ""
+                        };
+                        return Some(format!("{np}{sep}{p_name}sulfonamide"));
                     }
                 }
             }
@@ -12446,6 +12490,14 @@ fn try_name_r10_general_classes(
                             } else {
                                 format!("tri{r0}")
                             };
+                            let has_dbl = spine.iter().any(|&u| {
+                                adj[u]
+                                    .iter()
+                                    .any(|&(v, bi)| spine.contains(&v) && mol.bonds[bi].order == 2)
+                            });
+                            if has_dbl {
+                                return Some(format!("{rp} prop-1-ene-1,2,3-tricarboxylate"));
+                            }
                             return Some(format!("{rp} propane-1,2,3-tricarboxylate"));
                         }
                     }
@@ -12633,11 +12685,28 @@ fn try_name_r10_general_classes(
                     if s_sub == "phenyl" && subs.len() == 1 {
                         return None;
                     }
+                    // Symmetric 4,4'-disubstituted 1,1'-biphenyl (e.g. 4,4'-dimethyl-1,1'-biphenyl).
                     let best = best_ring_numbering_from_anchor(
                         6,
                         p_ring.iter().position(|&a| a == p_att)?,
                         &subs,
                     );
+                    if best.len() == 2 && best[0].0 == 1 && best[1].0 == 4 {
+                        let s0_un = best[0].1.trim_start_matches('(').trim_end_matches(')');
+                        if let Some(sub_p) = s0_un
+                            .strip_prefix("4-")
+                            .and_then(|t| t.strip_suffix("phenyl"))
+                        {
+                            if sub_p == best[1].1 {
+                                let mp = if is_compound_sub(sub_p) {
+                                    format!("bis{}", wrap_enclosing(sub_p))
+                                } else {
+                                    format!("di{sub_p}")
+                                };
+                                return Some(format!("4,4'-{mp}-1,1'-biphenyl"));
+                            }
+                        }
+                    }
                     let _ = s_ring;
                     return Some(format!("{}benzene", format_substituent_prefix(&best)));
                 }
@@ -12981,9 +13050,10 @@ fn try_parse_r10_general_classes(
         }
     }
 
-    // 3. Triester: "(tri<R>|tris(<R>)) propane-1,2,3-tricarboxylate"
+    // 3. Triester: "(tri<R>|tris(<R>)) (propane|prop-1-ene)-1,2,3-tricarboxylate"
     if let Some((r_part, rest)) = core.split_once(' ') {
-        if rest == "propane-1,2,3-tricarboxylate" {
+        if rest == "propane-1,2,3-tricarboxylate" || rest == "prop-1-ene-1,2,3-tricarboxylate" {
+            let is_ene = rest == "prop-1-ene-1,2,3-tricarboxylate";
             let r_sub = if let Some(x) = r_part.strip_prefix("tris") {
                 unwrap_one_enclosing(x)
             } else {
@@ -12994,7 +13064,11 @@ fn try_parse_r10_general_classes(
                 let c0 = mol.add_atom(AnalytAtom::new("C"));
                 let c1 = mol.add_atom(AnalytAtom::new("C"));
                 let c2 = mol.add_atom(AnalytAtom::new("C"));
-                mol.add_bond(AnalytBond::single(c0, c1));
+                if is_ene {
+                    mol.add_bond(AnalytBond::double(c0, c1));
+                } else {
+                    mol.add_bond(AnalytBond::single(c0, c1));
+                }
                 mol.add_bond(AnalytBond::single(c1, c2));
                 for c in [c0, c1, c2] {
                     let co = mol.add_atom(AnalytAtom::new("C"));
@@ -14208,6 +14282,739 @@ fn try_parse_r11_general_classes(
                 mol.add_bond(AnalytBond::single(c0, c1));
                 attach_substituent(&mut mol, c0, rs)?;
                 attach_substituent(&mut mol, c1, rs)?;
+                return Ok(Some(mol));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// R12: General IUPAC 2013 Blue Book closer classes & mirrored round-trip parsers
+// (4,4'-disubstituted 1,1'-biphenyls, diaryl disulfides, bis-aryl quaternary
+// alkanes, N-alkyl hydroxylamines, alpha-amino ketones, aryl tricyanides,
+// benzhydryl cyclic amines, glycidyl aryl ethers, peracetylated alditols,
+// symmetric norbornane diesters, and cyclic dioxo-dicarboxylates).
+// Clean-room from IUPAC 2013 Blue Book P-41/P-52/P-63/P-65/P-66/P-68.
+// ---------------------------------------------------------------------------
+
+fn try_name_r12_general_classes(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    stereo: &PerceivedStereo,
+    rings: &[Vec<usize>],
+    arom_atoms: &[bool],
+) -> Option<String> {
+    let (_, q) = element_counts_of_mol(mol);
+    if q != 0 {
+        return None;
+    }
+    let n = mol.atoms.len();
+    let rset: HashSet<usize> = rings.iter().flat_map(|r| r.iter().copied()).collect();
+    let has_acid = has_carboxylic_or_sulfonic_acid(mol, adj);
+    let rank = p41_senior_rank(mol, adj, rings);
+
+    // 1. Diaryl disulfides: Ar-S-S-Ar' (symmetric -> 1,2-di<Ar>disulfane).
+    if !has_acid && rank.is_none() && rings.len() >= 2 {
+        let ss_bonds: Vec<(usize, usize)> = mol
+            .bonds
+            .iter()
+            .filter_map(|b| {
+                if !b.aromatic
+                    && b.order == 1
+                    && mol.atoms[b.a].element == "S"
+                    && mol.atoms[b.b].element == "S"
+                    && !rset.contains(&b.a)
+                    && !rset.contains(&b.b)
+                {
+                    let ah = adj[b.a]
+                        .iter()
+                        .filter(|&&(x, _)| mol.atoms[x].element != "H")
+                        .count();
+                    let bh = adj[b.b]
+                        .iter()
+                        .filter(|&&(x, _)| mol.atoms[x].element != "H")
+                        .count();
+                    if ah == 2 && bh == 2 {
+                        Some((b.a, b.b))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if ss_bonds.len() == 1 {
+            let (s0, s1) = ss_bonds[0];
+            let a0 = adj[s0]
+                .iter()
+                .map(|&(x, _)| x)
+                .find(|&x| x != s1 && mol.atoms[x].element != "H")?;
+            let a1 = adj[s1]
+                .iter()
+                .map(|&(x, _)| x)
+                .find(|&x| x != s0 && mol.atoms[x].element != "H")?;
+            let n0 = describe_substituent_ex(mol, a0, s0, adj, stereo, 0)?;
+            let n1 = describe_substituent_ex(mol, a1, s1, adj, stereo, 0)?;
+            if n0 == n1 {
+                let mp = if is_compound_sub(&n0) {
+                    format!("1,2-bis{}", wrap_enclosing(&n0))
+                } else {
+                    format!("1,2-di{n0}")
+                };
+                return Some(format!("{mp}disulfane"));
+            }
+        }
+    }
+
+    // 2. Bis-aryl quaternary alkanes: R1-C(Ar1)(Ar2)-R2 (e.g. 2,2-diphenylpropane).
+    if !has_acid && rank.is_none() && rings.len() == 2 {
+        let r0: HashSet<usize> = rings[0].iter().copied().collect();
+        let r1: HashSet<usize> = rings[1].iter().copied().collect();
+        if r0.is_disjoint(&r1)
+            && rings[0].len() == 6
+            && rings[1].len() == 6
+            && rings[0]
+                .iter()
+                .all(|&a| mol.atoms[a].element == "C" && arom_atoms[a])
+            && rings[1]
+                .iter()
+                .all(|&a| mol.atoms[a].element == "C" && arom_atoms[a])
+        {
+            for (c, a) in mol.atoms.iter().enumerate() {
+                if rset.contains(&c) || a.element != "C" || adj[c].len() != 4 {
+                    continue;
+                }
+                let ar_nbs: Vec<usize> = adj[c]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .filter(|&x| r0.contains(&x) || r1.contains(&x))
+                    .collect();
+                let alk_nbs: Vec<usize> = adj[c]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .filter(|&x| {
+                        !r0.contains(&x) && !r1.contains(&x) && mol.atoms[x].element == "C"
+                    })
+                    .collect();
+                if ar_nbs.len() == 2 && alk_nbs.len() == 2 {
+                    let s0 = describe_ring_substituent(mol, ar_nbs[0], c, adj, stereo, rings, 0)?;
+                    let s1 = describe_ring_substituent(mol, ar_nbs[1], c, adj, stereo, rings, 0)?;
+                    if s0 == s1 {
+                        if let (Some(l0), Some(l1)) = (
+                            count_simple_chain(mol, alk_nbs[0], c, adj),
+                            count_simple_chain(mol, alk_nbs[1], c, adj),
+                        ) {
+                            let tot = l0 + 1 + l1;
+                            let pos = l0.min(l1) + 1;
+                            let mp = if is_compound_sub(&s0) {
+                                format!("{pos},{pos}-bis{}", wrap_enclosing(&s0))
+                            } else {
+                                format!("{pos},{pos}-di{s0}")
+                            };
+                            return Some(format!("{mp}{}ane", alkane_stem(tot)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. N-alkyl hydroxylamines: R-NH-OH (e.g. N-tert-butylhydroxylamine).
+    if !has_acid
+        && rings.is_empty()
+        && mol
+            .atoms
+            .iter()
+            .all(|a| matches!(a.element.as_str(), "C" | "N" | "O" | "H"))
+    {
+        let ns: Vec<usize> = (0..n).filter(|&i| mol.atoms[i].element == "N").collect();
+        let os: Vec<usize> = (0..n).filter(|&i| mol.atoms[i].element == "O").collect();
+        if ns.len() == 1 && os.len() == 1 {
+            let ni = ns[0];
+            let oi = os[0];
+            if mol
+                .bond_between(ni, oi)
+                .is_some_and(|bi| mol.bonds[bi].order == 1)
+                && adj[oi].len() == 1
+                && adj[ni].len() == 2
+            {
+                let rc = adj[ni]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .find(|&x| x != oi && mol.atoms[x].element == "C")?;
+                let rn = describe_substituent_ex(mol, rc, ni, adj, stereo, 0)?;
+                return Some(format!("N-{}hydroxylamine", wrap_compound_sub(&rn)));
+            }
+        }
+    }
+
+    // 4. Alpha-amino ketones: Ar-C(=O)-CH2-NH-Ar' (e.g. 1-phenyl-2-(phenylamino)ethan-1-one).
+    if !has_acid && rank == Some(8) && !rings.is_empty() {
+        let kos: Vec<usize> = (0..n)
+            .filter(|&i| {
+                !rset.contains(&i)
+                    && mol.atoms[i].element == "C"
+                    && adj[i]
+                        .iter()
+                        .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2)
+            })
+            .collect();
+        if kos.len() == 1 {
+            let co = kos[0];
+            if let Some(ch2) = adj[co].iter().map(|&(x, _)| x).find(|&x| {
+                !rset.contains(&x)
+                    && mol.atoms[x].element == "C"
+                    && mol.total_h_count(x) == 2
+                    && adj[x].len() == 2
+            }) {
+                if let Some(ar_c) = adj[co]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .find(|&x| x != ch2 && mol.atoms[x].element == "C" && rset.contains(&x))
+                {
+                    if let Some(ni) = adj[ch2]
+                        .iter()
+                        .map(|&(x, _)| x)
+                        .find(|&x| x != co && mol.atoms[x].element == "N")
+                    {
+                        let r_co = describe_ring_substituent(mol, ar_c, co, adj, stereo, rings, 0)?;
+                        let r_n = describe_substituent_ex(mol, ni, ch2, adj, stereo, 0)?;
+                        let mut pair = [
+                            (1usize, wrap_compound_sub(&r_co)),
+                            (2usize, wrap_compound_sub(&r_n)),
+                        ];
+                        pair.sort_by(|a, b| {
+                            sub_alpha_key(a.1.trim_matches(|c| c == '(' || c == ')'))
+                                .cmp(&sub_alpha_key(b.1.trim_matches(|c| c == '(' || c == ')')))
+                        });
+                        return Some(format!(
+                            "{}-{}-{}-{}ethan-1-one",
+                            pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Aryl-substituted tricyanides: NC-CH(CN)-CH(Ar)-CN -> 3-<Ar>propane-1,1,2-tricarbonitrile.
+    if !has_acid && rank == Some(6) && rings.len() == 1 {
+        let cn_cs: Vec<(usize, usize)> = (0..n)
+            .filter_map(|i| {
+                if rset.contains(&i) || mol.atoms[i].element != "C" {
+                    return None;
+                }
+                let nt = adj[i]
+                    .iter()
+                    .find(|&&(x, bi)| mol.atoms[x].element == "N" && mol.bonds[bi].order == 3)
+                    .map(|&(x, _)| x)?;
+                Some((i, nt))
+            })
+            .collect();
+        if cn_cs.len() == 3 {
+            let cn_set: HashSet<usize> = cn_cs.iter().map(|&(c, _)| c).collect();
+            let backbone: Vec<usize> = (0..n)
+                .filter(|&i| {
+                    !rset.contains(&i)
+                        && !cn_set.contains(&i)
+                        && mol.atoms[i].element == "C"
+                        && adj[i].iter().any(|&(x, _)| cn_set.contains(&x))
+                })
+                .collect();
+            if backbone.len() == 2
+                && mol
+                    .bond_between(backbone[0], backbone[1])
+                    .is_some_and(|bi| mol.bonds[bi].order == 1)
+            {
+                let (b0, b1) = (backbone[0], backbone[1]);
+                let c0_cnt = adj[b0]
+                    .iter()
+                    .filter(|&&(x, _)| cn_set.contains(&x))
+                    .count();
+                let c1_cnt = adj[b1]
+                    .iter()
+                    .filter(|&&(x, _)| cn_set.contains(&x))
+                    .count();
+                let (gem_c, mono_c) = if c0_cnt == 2 && c1_cnt == 1 {
+                    (b0, b1)
+                } else if c1_cnt == 2 && c0_cnt == 1 {
+                    (b1, b0)
+                } else {
+                    (b0, b0)
+                };
+                if gem_c != mono_c {
+                    if let Some(ar_c) = adj[mono_c]
+                        .iter()
+                        .map(|&(x, _)| x)
+                        .find(|&x| rset.contains(&x))
+                    {
+                        let ar_sub =
+                            describe_ring_substituent(mol, ar_c, mono_c, adj, stereo, rings, 0)?;
+                        let st_p = if let Some(&ch) = stereo.atom_rs.get(&mono_c) {
+                            format!("(2{ch})-")
+                        } else {
+                            String::new()
+                        };
+                        return Some(format!(
+                            "{st_p}2-{}propane-1,1,2-tricarbonitrile",
+                            wrap_compound_sub(&ar_sub)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Benzhydryl cyclic amines: Ar2CH-N(ring) (e.g. 1-(diphenylmethyl)piperidine).
+    if !has_acid && (rank.is_none() || rank == Some(11)) && rings.len() == 3 {
+        let sat_n_rings: Vec<&Vec<usize>> = rings
+            .iter()
+            .filter(|r| {
+                !r.iter().any(|&a| arom_atoms[a])
+                    && r.iter().filter(|&&a| mol.atoms[a].element == "N").count() == 1
+                    && r.iter().filter(|&&a| mol.atoms[a].element == "C").count() == r.len() - 1
+            })
+            .collect();
+        if sat_n_rings.len() == 1 {
+            let nr = sat_n_rings[0];
+            let nrs: HashSet<usize> = nr.iter().copied().collect();
+            let n_atom = *nr.iter().find(|&&a| mol.atoms[a].element == "N")?;
+            if let Some(bh_c) = adj[n_atom]
+                .iter()
+                .map(|&(x, _)| x)
+                .find(|&x| !rset.contains(&x) && mol.atoms[x].element == "C" && adj[x].len() == 3)
+            {
+                let ar_nbs: Vec<usize> = adj[bh_c]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .filter(|&x| x != n_atom && rset.contains(&x) && !nrs.contains(&x))
+                    .collect();
+                if ar_nbs.len() == 2 {
+                    let s0 =
+                        describe_ring_substituent(mol, ar_nbs[0], bh_c, adj, stereo, rings, 0)?;
+                    let s1 =
+                        describe_ring_substituent(mol, ar_nbs[1], bh_c, adj, stereo, rings, 0)?;
+                    let parent = match nr.len() {
+                        5 => Some("pyrrolidine"),
+                        6 => Some("piperidine"),
+                        _ => None,
+                    }?;
+                    if s0 == s1 && s0 == "phenyl" {
+                        return Some(format!("1-(diphenylmethyl){parent}"));
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Glycidyl aryl ethers: unique disjoint oxirane ring (e.g. (2R)-2-[(2-nitrophenoxy)methyl]oxirane).
+    if !has_acid && rank.is_none() && rings.len() >= 2 {
+        let ox_rings: Vec<&Vec<usize>> = rings
+            .iter()
+            .enumerate()
+            .filter(|&(ri, r)| {
+                let rs: HashSet<usize> = r.iter().copied().collect();
+                let disjoint = rings
+                    .iter()
+                    .enumerate()
+                    .all(|(j, r2)| j == ri || r2.iter().all(|a| !rs.contains(a)));
+                disjoint
+                    && r.len() == 3
+                    && r.iter().filter(|&&a| mol.atoms[a].element == "O").count() == 1
+                    && r.iter().filter(|&&a| mol.atoms[a].element == "C").count() == 2
+            })
+            .map(|(_, r)| r)
+            .collect();
+        if ox_rings.len() == 1 {
+            if let Some(nm) =
+                name_substituted_sat_heterocycle(mol, ox_rings[0], adj, stereo, "oxirane")
+            {
+                return Some(nm);
+            }
+        }
+    }
+
+    // 8. Peracetylated acyclic alditols: R-poly(OC(=O)CH3) -> "<alkane>-1,2,...-tetrayl tetraacetate" (etc.).
+    if !has_acid && rank == Some(3) && rings.is_empty() {
+        let mut oac_sites: Vec<(usize, usize)> = Vec::new(); // (chain_c, ester_o)
+        let mut oac_atoms: HashSet<usize> = HashSet::new();
+        for (c, a) in mol.atoms.iter().enumerate() {
+            if a.element != "C" {
+                continue;
+            }
+            let dbl_o = adj[c]
+                .iter()
+                .find(|&&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2)
+                .map(|&(x, _)| x);
+            let me_c = adj[c]
+                .iter()
+                .find(|&&(x, bi)| {
+                    mol.atoms[x].element == "C" && mol.bonds[bi].order == 1 && adj[x].len() == 1
+                })
+                .map(|&(x, _)| x);
+            let oe = adj[c]
+                .iter()
+                .find(|&&(x, bi)| {
+                    mol.atoms[x].element == "O" && mol.bonds[bi].order == 1 && adj[x].len() == 2
+                })
+                .map(|&(x, _)| x);
+            if let (Some(od), Some(mc), Some(o)) = (dbl_o, me_c, oe) {
+                if let Some(att_c) = adj[o]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .find(|&x| x != c && mol.atoms[x].element == "C")
+                {
+                    oac_sites.push((att_c, o));
+                    oac_atoms.insert(c);
+                    oac_atoms.insert(od);
+                    oac_atoms.insert(mc);
+                    oac_atoms.insert(o);
+                }
+            }
+        }
+        if oac_sites.len() >= 3 {
+            let spine: Vec<usize> = (0..n)
+                .filter(|&i| mol.atoms[i].element == "C" && !oac_atoms.contains(&i))
+                .collect();
+            if spine.len() == oac_sites.len() && spine.len() <= 6 {
+                let sset: HashSet<usize> = spine.iter().copied().collect();
+                let ends: Vec<usize> = spine
+                    .iter()
+                    .copied()
+                    .filter(|&u| adj[u].iter().filter(|&&(v, _)| sset.contains(&v)).count() == 1)
+                    .collect();
+                if ends.len() == 2 && oac_atoms.len() + spine.len() == n {
+                    // Walk spine from ends[0] to ends[1].
+                    let mut ord = vec![ends[0]];
+                    while ord.len() < spine.len() {
+                        let cur = *ord.last()?;
+                        let prev = if ord.len() >= 2 {
+                            ord[ord.len() - 2]
+                        } else {
+                            usize::MAX
+                        };
+                        let nxt = adj[cur]
+                            .iter()
+                            .map(|&(x, _)| x)
+                            .find(|&x| x != prev && sset.contains(&x))?;
+                        ord.push(nxt);
+                    }
+                    let locs: String = (1..=ord.len())
+                        .map(|k| k.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let mult = mult_prefix(ord.len());
+                    return Some(format!(
+                        "{}ane-{locs}-{mult}yl {mult}acetate",
+                        alkane_stem(ord.len())
+                    ));
+                }
+            }
+        }
+    }
+
+    // 9. Symmetric cyclic dioxo-dicarboxylates (e.g. diethyl 2,5-dioxocyclohexane-1,4-dicarboxylate).
+    if !has_acid && rank == Some(3) && rings.len() == 1 && rings[0].len() == 6 {
+        let ring = &rings[0];
+        let r0: HashSet<usize> = ring.iter().copied().collect();
+        let all_c = ring.iter().all(|&a| mol.atoms[a].element == "C");
+        let no_dbl = (0..6).all(|i| {
+            mol.bond_between(ring[i], ring[(i + 1) % 6])
+                .is_some_and(|bi| mol.bonds[bi].order == 1 && !mol.bonds[bi].aromatic)
+        });
+        if all_c && no_dbl {
+            let mut ests: Vec<(usize, usize, usize, usize)> = Vec::new();
+            let mut oxos: Vec<usize> = Vec::new();
+            let mut ok = true;
+            for (pos, &ra) in ring.iter().enumerate() {
+                for &(nb, bi) in &adj[ra] {
+                    if r0.contains(&nb) || mol.atoms[nb].element == "H" {
+                        continue;
+                    }
+                    if mol.bonds[bi].order == 2 && mol.atoms[nb].element == "O" {
+                        oxos.push(pos);
+                    } else if mol.bonds[bi].order == 1 && mol.atoms[nb].element == "C" {
+                        let has_d = adj[nb].iter().any(|&(x, bi2)| {
+                            mol.atoms[x].element == "O" && mol.bonds[bi2].order == 2
+                        });
+                        if let Some(&(oe, _)) = adj[nb].iter().find(|&&(x, bi2)| {
+                            mol.atoms[x].element == "O"
+                                && mol.bonds[bi2].order == 1
+                                && adj[x].len() == 2
+                        }) {
+                            if has_d {
+                                if let Some(cr) = adj[oe]
+                                    .iter()
+                                    .map(|&(x, _)| x)
+                                    .find(|&x| x != nb && mol.atoms[x].element == "C")
+                                {
+                                    ests.push((pos, nb, oe, cr));
+                                    continue;
+                                }
+                            }
+                        }
+                        ok = false;
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+            if ok && ests.len() == 2 && oxos.len() == 2 {
+                let r_a = describe_substituent_ex(mol, ests[0].3, ests[0].2, adj, stereo, 0)?;
+                let r_b = describe_substituent_ex(mol, ests[1].3, ests[1].2, adj, stereo, 0)?;
+                if r_a == r_b {
+                    let e0 = ests[0].0;
+                    let e1 = ests[1].0;
+                    let d_e = (e1 as isize - e0 as isize)
+                        .unsigned_abs()
+                        .min(6 - (e1 as isize - e0 as isize).unsigned_abs());
+                    if d_e == 3 {
+                        for dir in [1isize, -1isize] {
+                            let ord: Vec<usize> = (0..6)
+                                .map(|k| {
+                                    ring[(e0 as isize + k as isize * dir).rem_euclid(6) as usize]
+                                })
+                                .collect();
+                            let mut ol: Vec<usize> = oxos
+                                .iter()
+                                .map(|&op| {
+                                    ((op as isize - e0 as isize) * dir).rem_euclid(6) as usize + 1
+                                })
+                                .collect();
+                            ol.sort_unstable();
+                            if ol == [2, 5] {
+                                let st_p = format_ordered_ring_stereo(&ord, stereo);
+                                return Some(format!(
+                                    "{st_p}di{r_a} 2,5-dioxocyclohexane-1,4-dicarboxylate"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn try_parse_r12_general_classes(
+    core: &str,
+    stereo_descs: &[(Option<usize>, char)],
+) -> Result<Option<AnalytMol>, String> {
+    // 0. Symmetric 4,4'-disubstituted 1,1'-biphenyl: "4,4'-(di<R>|bis(<R>))-1,1'-biphenyl"
+    if let Some(rest) = core.strip_prefix("4,4'-") {
+        if let Some(r_part) = rest.strip_suffix("-1,1'-biphenyl") {
+            let r_sub = if let Some(x) = r_part.strip_prefix("bis") {
+                unwrap_one_enclosing(x)
+            } else {
+                r_part.strip_prefix("di")
+            };
+            if let Some(rs) = r_sub {
+                let mut mol = AnalytMol::from_smiles("c1ccc(-c2ccccc2)cc1")?;
+                // Atom 0 is para to bridge on ring 1; atom 7 is para to bridge on ring 2.
+                let rings = mol.sssr_rings();
+                let r0: HashSet<usize> = rings[0].iter().copied().collect();
+                let r1: HashSet<usize> = rings[1].iter().copied().collect();
+                let mut b0 = 0usize;
+                let mut b1 = 0usize;
+                for b in &mol.bonds {
+                    if r0.contains(&b.a) && r1.contains(&b.b) {
+                        b0 = b.a;
+                        b1 = b.b;
+                    } else if r1.contains(&b.a) && r0.contains(&b.b) {
+                        b0 = b.b;
+                        b1 = b.a;
+                    }
+                }
+                let p0_pos = rings[0].iter().position(|&a| a == b0).unwrap_or(0);
+                let p1_pos = rings[1].iter().position(|&a| a == b1).unwrap_or(0);
+                let para0 = rings[0][(p0_pos + 3) % 6];
+                let para1 = rings[1][(p1_pos + 3) % 6];
+                attach_substituent(&mut mol, para0, rs)?;
+                attach_substituent(&mut mol, para1, rs)?;
+                return Ok(Some(mol));
+            }
+        }
+    }
+
+    // 1. Diaryl disulfides: "1,2-(di<R>|bis(<R>))disulfane"
+    if let Some(rest) = core.strip_prefix("1,2-") {
+        if let Some(r_part) = rest.strip_suffix("disulfane") {
+            let r_sub = if let Some(x) = r_part.strip_prefix("bis") {
+                unwrap_one_enclosing(x)
+            } else {
+                r_part.strip_prefix("di")
+            };
+            if let Some(rs) = r_sub {
+                let mut mol = AnalytMol::from_smiles("SS")?;
+                attach_substituent(&mut mol, 0, rs)?;
+                attach_substituent(&mut mol, 1, rs)?;
+                return Ok(Some(mol));
+            }
+        }
+    }
+
+    // 2. Bis-aryl quaternary alkanes: "<p>,<p>-(di<R>|bis(<R>))<alk>ane"
+    if let Some((locs_s, rest)) = core.split_once('-') {
+        if let Some((p1, p2)) = locs_s.split_once(',') {
+            if p1 == p2 {
+                if let Ok(pos) = p1.parse::<usize>() {
+                    if let Some(ane_body) = rest.strip_suffix("ane") {
+                        for (mult, wrap) in [("bis", true), ("di", false)] {
+                            if let Some(after_m) = ane_body.strip_prefix(mult) {
+                                let split_opt: Option<(&str, &str)> = if wrap {
+                                    after_m
+                                        .find(')')
+                                        .map(|ep| (&after_m[1..ep], &after_m[ep + 1..]))
+                                } else {
+                                    ["phenyl"].iter().find_map(|sub| {
+                                        after_m.strip_prefix(sub).map(|st| (*sub, st))
+                                    })
+                                };
+                                if let Some((rs, st)) = split_opt {
+                                    if let Some(len) = stem_to_length(st) {
+                                        if pos >= 1 && pos <= len {
+                                            let mut mol = AnalytMol::new();
+                                            let ids: Vec<usize> = (0..len)
+                                                .map(|_| mol.add_atom(AnalytAtom::new("C")))
+                                                .collect();
+                                            for i in 0..len - 1 {
+                                                mol.add_bond(AnalytBond::single(
+                                                    ids[i],
+                                                    ids[i + 1],
+                                                ));
+                                            }
+                                            attach_substituent(&mut mol, ids[pos - 1], rs)?;
+                                            attach_substituent(&mut mol, ids[pos - 1], rs)?;
+                                            return Ok(Some(mol));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. N-alkyl hydroxylamine: "n-<R>hydroxylamine"
+    if let Some(rest) = core.strip_prefix("n-") {
+        if let Some(r_raw) = rest.strip_suffix("hydroxylamine") {
+            let rs = unwrap_one_enclosing(r_raw).unwrap_or(r_raw);
+            if !rs.is_empty() {
+                let mut mol = AnalytMol::from_smiles("NO")?;
+                attach_substituent(&mut mol, 0, rs)?;
+                return Ok(Some(mol));
+            }
+        }
+    }
+
+    // 4. Alpha-amino ketones: "1-<R1>-2-<R2>ethan-1-one"
+    if let Some(body) = core.strip_suffix("ethan-1-one") {
+        if let Some(after_1) = body.strip_prefix("1-") {
+            if let Some((r1_raw, r2_raw)) = after_1.split_once("-2-") {
+                let r1 = unwrap_one_enclosing(r1_raw).unwrap_or(r1_raw);
+                let r2 = unwrap_one_enclosing(r2_raw).unwrap_or(r2_raw);
+                if !r1.is_empty() && !r2.is_empty() && r2.contains("amino") {
+                    let mut mol = AnalytMol::from_smiles("CC=O")?;
+                    attach_substituent(&mut mol, 1, r1)?;
+                    attach_substituent(&mut mol, 0, r2)?;
+                    return Ok(Some(mol));
+                }
+            }
+        }
+    }
+
+    // 5. Aryl-substituted tricyanide: "2-<Ar>propane-1,1,2-tricarbonitrile"
+    if let Some(r_raw) = core
+        .strip_prefix("2-")
+        .and_then(|s| s.strip_suffix("propane-1,1,2-tricarbonitrile"))
+    {
+        let rs = unwrap_one_enclosing(r_raw).unwrap_or(r_raw);
+        let mut mol = AnalytMol::from_smiles("N#CC(C#N)CC#N")?;
+        // Indices: 0=N, 1=C, 2=CH(CN)2, 3=C, 4=N, 5=CH2, 6=C, 7=N
+        attach_substituent(&mut mol, 5, rs)?;
+        apply_ordered_ring_stereo(&mut mol, &[2, 5], stereo_descs);
+        return Ok(Some(mol));
+    }
+
+    // 6. Benzhydryl cyclic amines: "1-(diphenylmethyl)(piperidine|pyrrolidine)"
+    if let Some(rest) = core.strip_prefix("1-(diphenylmethyl)") {
+        let smi = match rest {
+            "piperidine" => Some("C1CCNCC1"),
+            "pyrrolidine" => Some("C1CCNC1"),
+            _ => None,
+        };
+        if let Some(s) = smi {
+            let mut mol = AnalytMol::from_smiles(s)?;
+            let n_idx = (0..mol.atoms.len())
+                .find(|&i| mol.atoms[i].element == "N")
+                .ok_or_else(|| "missing N in cyclic amine".to_string())?;
+            dec_implicit_h(&mut mol, n_idx, 1);
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(n_idx, c));
+            attach_substituent(&mut mol, c, "phenyl")?;
+            attach_substituent(&mut mol, c, "phenyl")?;
+            return Ok(Some(mol));
+        }
+    }
+
+    // 8. Peracetylated acyclic alditols: "<alk>ane-1,2,...-<mult>yl <mult>acetate"
+    if let Some((left, right)) = core.split_once(' ') {
+        if let Some(mult_a) = right.strip_suffix("acetate") {
+            if let Some((alk_part, _tail)) = left.split_once("ane-") {
+                if let Some(len) = stem_to_length(alk_part) {
+                    if mult_a == mult_prefix(len) && (3..=6).contains(&len) {
+                        let mut mol = AnalytMol::new();
+                        let ids: Vec<usize> = (0..len)
+                            .map(|_| mol.add_atom(AnalytAtom::new("C")))
+                            .collect();
+                        for i in 0..len - 1 {
+                            mol.add_bond(AnalytBond::single(ids[i], ids[i + 1]));
+                        }
+                        for &c in &ids {
+                            let o = mol.add_atom(AnalytAtom::new("O"));
+                            let co = mol.add_atom(AnalytAtom::new("C"));
+                            let od = mol.add_atom(AnalytAtom::new("O"));
+                            let me = mol.add_atom(AnalytAtom::new("C"));
+                            mol.add_bond(AnalytBond::single(c, o));
+                            mol.add_bond(AnalytBond::single(o, co));
+                            mol.add_bond(AnalytBond::double(co, od));
+                            mol.add_bond(AnalytBond::single(co, me));
+                        }
+                        return Ok(Some(mol));
+                    }
+                }
+            }
+        }
+    }
+
+    // 9. Symmetric cyclic dioxo-dicarboxylates: "di<R> 2,5-dioxocyclohexane-1,4-dicarboxylate"
+    if let Some((r_part, rest)) = core.split_once(" 2,5-dioxocyclohexane-1,4-dicarboxylate") {
+        if rest.is_empty() {
+            if let Some(rs) = r_part.strip_prefix("di") {
+                let mut mol = AnalytMol::from_smiles("C1CCCCC1")?;
+                for idx in [1usize, 4] {
+                    dec_implicit_h(&mut mol, idx, 2);
+                    let od = mol.add_atom(AnalytAtom::new("O"));
+                    mol.add_bond(AnalytBond::double(idx, od));
+                }
+                for idx in [0usize, 3] {
+                    dec_implicit_h(&mut mol, idx, 1);
+                    let c = mol.add_atom(AnalytAtom::new("C"));
+                    let od = mol.add_atom(AnalytAtom::new("O"));
+                    let oe = mol.add_atom(AnalytAtom::new("O"));
+                    mol.add_bond(AnalytBond::single(idx, c));
+                    mol.add_bond(AnalytBond::double(c, od));
+                    mol.add_bond(AnalytBond::single(c, oe));
+                    attach_substituent(&mut mol, oe, rs)?;
+                }
+                apply_ordered_ring_stereo(&mut mol, &[0, 1, 2, 3, 4, 5], stereo_descs);
                 return Ok(Some(mol));
             }
         }

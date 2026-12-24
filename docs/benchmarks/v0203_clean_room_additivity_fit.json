@@ -19,29 +19,29 @@
   "cv5_oof_metrics": {
     "overall_c13": {
       "n_atoms": 294114,
-      "mae": 2.888305,
-      "median": 1.773805,
-      "p90": 6.603053
+      "mae": 2.884973,
+      "median": 1.770261,
+      "p90": 6.595063
     },
     "overall_h1": {
       "n_atoms": 96030,
-      "mae": 0.263481,
-      "median": 0.148262,
-      "p90": 0.627038
+      "mae": 0.263433,
+      "median": 0.148273,
+      "p90": 0.626846
     },
     "per_head": {
       "C13Sp3": {
         "n_atoms": 122089,
-        "n_features": 519,
+        "n_features": 535,
         "weighting": "uniform",
         "lambda": 0.01,
         "huber_delta": 1.5,
-        "cv5_oof_mae": 2.658487,
-        "cv5_oof_median": 1.641894,
-        "cv5_oof_p90": 6.065819,
-        "cv5_oof_with_solvent_onehot_mae": 2.653536,
-        "cv5_oof_with_solvent_onehot_median": 1.637987,
-        "cv5_oof_with_solvent_onehot_p90": 6.051018,
+        "cv5_oof_mae": 2.65046,
+        "cv5_oof_median": 1.635092,
+        "cv5_oof_p90": 6.050582,
+        "cv5_oof_with_solvent_onehot_mae": 2.645407,
+        "cv5_oof_with_solvent_onehot_median": 1.629446,
+        "cv5_oof_with_solvent_onehot_p90": 6.039985,
         "solvent_onehot_kept": false
       },
       "C13Alkene": {
@@ -102,16 +102,16 @@
       },
       "H1Sp3CH": {
         "n_atoms": 62028,
-        "n_features": 519,
+        "n_features": 535,
         "weighting": "uniform",
         "lambda": 0.01,
         "huber_delta": 0.12,
-        "cv5_oof_mae": 0.26157,
-        "cv5_oof_median": 0.150168,
-        "cv5_oof_p90": 0.620266,
-        "cv5_oof_with_solvent_onehot_mae": 0.261458,
-        "cv5_oof_with_solvent_onehot_median": 0.15033,
-        "cv5_oof_with_solvent_onehot_p90": 0.619273,
+        "cv5_oof_mae": 0.261497,
+        "cv5_oof_median": 0.150203,
+        "cv5_oof_p90": 0.620151,
+        "cv5_oof_with_solvent_onehot_mae": 0.261386,
+        "cv5_oof_with_solvent_onehot_median": 0.15037,
+        "cv5_oof_with_solvent_onehot_p90": 0.618919,
         "solvent_onehot_kept": false
       },
       "H1AlkeneCH": {
