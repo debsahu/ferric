@@ -169,6 +169,15 @@ pub const MAX_MCP_COFOLD_POSES: usize = 32;
 /// Maximum cumulative byte size across all candidate poses in one `score_cofold_poses` call (`128 MiB`).
 pub const MAX_MCP_COFOLD_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 
+/// Maximum directory recursion depth (`4`) permitted when validating MCP reaction directories.
+pub const MAX_MCP_REACTION_DEPTH: usize = 4;
+
+/// Maximum total regular file count (`512`) permitted inside a sandboxed MCP reaction directory.
+pub const MAX_MCP_REACTION_FILES: usize = 512;
+
+/// Maximum cumulative byte size (`64 MiB`) permitted across all files in an MCP reaction directory.
+pub const MAX_MCP_REACTION_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Maximum length in ASCII characters for sanitized MCP parse/domain error messages (`160`).
 pub const MAX_MCP_ERROR_MESSAGE_CHARS: usize = 160;
 
@@ -7155,6 +7164,125 @@ impl McpServer {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn validate_sandboxed_reaction_directory(&self, dir: &Path) -> Result<(), McpCallToolResult> {
+        let mut file_count: usize = 0;
+        let mut total_bytes: u64 = 0;
+        self.validate_sandboxed_reaction_dir_recursive(dir, 0, &mut file_count, &mut total_bytes)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn validate_sandboxed_reaction_dir_recursive(
+        &self,
+        dir: &Path,
+        depth: usize,
+        file_count: &mut usize,
+        total_bytes: &mut u64,
+    ) -> Result<(), McpCallToolResult> {
+        let display_dir = self.policy.relativize_display_path(dir);
+        let entries = fs::read_dir(dir).map_err(|_| {
+            McpCallToolResult::domain_error(
+                "io_error",
+                format!("failed to read reaction directory '{display_dir}'"),
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|_| {
+                McpCallToolResult::domain_error(
+                    "io_error",
+                    format!("failed to read directory entry in '{display_dir}'"),
+                )
+            })?;
+            let child = entry.path();
+            let display_child = self.policy.relativize_display_path(&child);
+            let meta = fs::symlink_metadata(&child).map_err(|_| {
+                McpCallToolResult::domain_error(
+                    "io_error",
+                    format!("unable to inspect metadata for '{display_child}'"),
+                )
+            })?;
+            let Some(child_str) = child.to_str() else {
+                return Err(McpSecurityError::new(
+                    McpSecurityErrorKind::NullByteOrInvalidPath,
+                    "non-UTF-8 path segment is forbidden in reaction directory",
+                )
+                .to_tool_error_result());
+            };
+            if meta.file_type().is_symlink() {
+                // Surface exact sandbox symlink_escape when target escapes roots, and
+                // unconditionally reject all symlinks inside MCP reaction directories.
+                if let Err(sec) = self.policy.resolve_sandboxed_path(child_str) {
+                    return Err(sec.to_tool_error_result());
+                }
+                return Err(McpSecurityError::new(
+                    McpSecurityErrorKind::SymlinkEscape,
+                    format!(
+                        "refusing to follow symlink '{display_child}' inside reaction directory"
+                    ),
+                )
+                .to_tool_error_result());
+            }
+            if meta.file_type().is_dir() {
+                self.policy
+                    .resolve_sandboxed_path(child_str)
+                    .map_err(|sec| sec.to_tool_error_result())?;
+                if depth >= MAX_MCP_REACTION_DEPTH {
+                    return Err(McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!(
+                            "reaction directory '{display_child}' exceeds maximum nesting depth ({MAX_MCP_REACTION_DEPTH})"
+                        ),
+                    ));
+                }
+                self.validate_sandboxed_reaction_dir_recursive(
+                    &child,
+                    depth + 1,
+                    file_count,
+                    total_bytes,
+                )?;
+            } else if meta.file_type().is_file() {
+                self.policy
+                    .resolve_sandboxed_path(child_str)
+                    .map_err(|sec| sec.to_tool_error_result())?;
+                let len = meta.len();
+                if len > MAX_MCP_PHASE21_TEXT_BYTES {
+                    return Err(McpCallToolResult::domain_error(
+                        "file_too_large",
+                        format!(
+                            "file '{display_child}' ({len} bytes) exceeds maximum allowed size ({MAX_MCP_PHASE21_TEXT_BYTES} bytes)"
+                        ),
+                    ));
+                }
+                *file_count = file_count.saturating_add(1);
+                if *file_count > MAX_MCP_REACTION_FILES {
+                    return Err(McpCallToolResult::domain_error(
+                        "file_too_large",
+                        format!(
+                            "reaction directory '{display_dir}' exceeds maximum allowed file count ({MAX_MCP_REACTION_FILES})"
+                        ),
+                    ));
+                }
+                *total_bytes = total_bytes.saturating_add(len);
+                if *total_bytes > MAX_MCP_REACTION_TOTAL_BYTES {
+                    return Err(McpCallToolResult::domain_error(
+                        "file_too_large",
+                        format!(
+                            "reaction directory '{display_dir}' exceeds maximum allowed total size ({MAX_MCP_REACTION_TOTAL_BYTES} bytes)"
+                        ),
+                    ));
+                }
+            } else {
+                return Err(McpCallToolResult::domain_error(
+                    "special_file_rejected",
+                    format!(
+                        "refusing to read non-regular entry '{display_child}' inside reaction directory (FIFOs, sockets, and devices are forbidden)"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn load_sandboxed_reaction_series(
         &self,
         args: &Map<String, Value>,
@@ -7228,12 +7356,138 @@ impl McpServer {
         let series = if resolved.is_dir() {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                ingest_directory_series(&resolved, &ingest_cfg).map_err(|e| {
+                self.validate_sandboxed_reaction_directory(&resolved)?;
+                let mut has_numbered_dir = false;
+                let mut data_files: Vec<PathBuf> = Vec::new();
+                let entries = fs::read_dir(&resolved).map_err(|_| {
                     McpCallToolResult::domain_error(
-                        "reaction_ingest_error",
-                        structured_parse_error("reaction_ingest_error", &e),
+                        "io_error",
+                        format!("failed to read reaction directory '{display_label}'"),
                     )
-                })?
+                })?;
+                for entry in entries {
+                    let entry = entry.map_err(|_| {
+                        McpCallToolResult::domain_error(
+                            "io_error",
+                            format!("failed to read directory entry in '{display_label}'"),
+                        )
+                    })?;
+                    let child = entry.path();
+                    let child_label = self.policy.relativize_display_path(&child);
+                    let meta = fs::symlink_metadata(&child).map_err(|_| {
+                        McpCallToolResult::domain_error(
+                            "io_error",
+                            format!("unable to inspect metadata for '{child_label}'"),
+                        )
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        return Err(McpSecurityError::new(
+                            McpSecurityErrorKind::SymlinkEscape,
+                            format!(
+                                "refusing to follow symlink '{child_label}' inside reaction directory"
+                            ),
+                        )
+                        .to_tool_error_result());
+                    }
+                    if meta.file_type().is_dir() {
+                        if child
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.parse::<u64>().is_ok())
+                        {
+                            has_numbered_dir = true;
+                        }
+                    } else if meta.file_type().is_file() {
+                        if let Some(ext) = child.extension().and_then(|s| s.to_str()) {
+                            let ext_l = ext.to_ascii_lowercase();
+                            if matches!(ext_l.as_str(), "csv" | "tsv" | "jdx" | "dx") {
+                                data_files.push(child);
+                            }
+                        }
+                    }
+                }
+                if has_numbered_dir {
+                    ingest_directory_series(&resolved, &ingest_cfg).map_err(|e| {
+                        McpCallToolResult::domain_error(
+                            "reaction_ingest_error",
+                            structured_parse_error("reaction_ingest_error", &e),
+                        )
+                    })?
+                } else {
+                    data_files.sort();
+                    let Some(first) = data_files.first() else {
+                        return Err(McpCallToolResult::domain_error(
+                            "reaction_ingest_error",
+                            structured_parse_error(
+                                "reaction_ingest_error",
+                                "no numbered Bruker 1D folders or .csv/.tsv/.jdx files found",
+                            ),
+                        ));
+                    };
+                    let series_label = resolved
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("reaction_series")
+                        .to_string();
+                    let first_label = self.policy.relativize_display_path(first);
+                    let ext = first
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let first_text = read_bounded_regular_file_to_string(
+                        first,
+                        &first_label,
+                        MAX_MCP_PHASE21_TEXT_BYTES,
+                    )?;
+                    if ext == "csv" || ext == "tsv" {
+                        ingest_stacked_csv_str(series_label, &first_text, 400.0, &ingest_cfg)
+                    } else if data_files.len() == 1 {
+                        ingest_stacked_jcamp_str(series_label, &first_text, &ingest_cfg)
+                    } else {
+                        let mut total_read = first_text.len() as u64;
+                        if total_read > MAX_MCP_REACTION_TOTAL_BYTES {
+                            return Err(McpCallToolResult::domain_error(
+                                "file_too_large",
+                                format!(
+                                    "reaction directory '{display_label}' exceeds maximum allowed total size ({MAX_MCP_REACTION_TOTAL_BYTES} bytes)"
+                                ),
+                            ));
+                        }
+                        let mut combined = first_text;
+                        if !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        for p in &data_files[1..] {
+                            let p_label = self.policy.relativize_display_path(p);
+                            let chunk = read_bounded_regular_file_to_string(
+                                p,
+                                &p_label,
+                                MAX_MCP_PHASE21_TEXT_BYTES,
+                            )?;
+                            total_read = total_read.saturating_add(chunk.len() as u64);
+                            if total_read > MAX_MCP_REACTION_TOTAL_BYTES {
+                                return Err(McpCallToolResult::domain_error(
+                                    "file_too_large",
+                                    format!(
+                                        "reaction directory '{display_label}' exceeds maximum allowed total size ({MAX_MCP_REACTION_TOTAL_BYTES} bytes)"
+                                    ),
+                                ));
+                            }
+                            combined.push_str(&chunk);
+                            if !combined.ends_with('\n') {
+                                combined.push('\n');
+                            }
+                        }
+                        ingest_stacked_jcamp_str(series_label, &combined, &ingest_cfg)
+                    }
+                    .map_err(|e| {
+                        McpCallToolResult::domain_error(
+                            "reaction_ingest_error",
+                            structured_parse_error("reaction_ingest_error", &e),
+                        )
+                    })?
+                }
             }
             #[cfg(target_arch = "wasm32")]
             {
@@ -7456,12 +7710,13 @@ impl McpServer {
             }
         };
 
+        let concentration_unit = if ref_conc.is_some() { "mM" } else { "a.u." };
         let trajectories = match extract_roi_trajectories(
             &series,
             &rois,
             ref_name.as_deref(),
             effective_ref_conc,
-            "a.u.",
+            concentration_unit,
         ) {
             Ok(t) => t,
             Err(e) => {
@@ -12027,5 +12282,126 @@ mod reaction_mcp_tests {
         );
 
         let _ = fs::remove_dir_all(ws.parent().unwrap());
+    }
+
+    #[test]
+    fn test_reaction_directory_sandbox_and_size_caps() {
+        let (ws, outside) = temp_workspace("mcp_rxn_dir_sb");
+        let rxn_ok = ws.join("rxn_ok");
+        fs::create_dir_all(&rxn_ok).unwrap();
+        write_sample_csv(&rxn_ok.join("series.csv"));
+
+        let policy = McpSecurityPolicy::read_only([&ws]).unwrap();
+        let mut server = McpServer::new(policy);
+
+        // Valid sandboxed directory of CSV text file succeeds via bounded reader
+        let ok_dir = call_tool(
+            &mut server,
+            "reaction_detect_drift",
+            json!({ "path": "rxn_ok", "ref_ppm": 0.0 }),
+        );
+        assert_ne!(ok_dir["result"]["isError"], true, "{ok_dir}");
+
+        // Oversize child file inside directory rejected with file_too_large
+        let rxn_big = ws.join("rxn_big");
+        fs::create_dir_all(&rxn_big).unwrap();
+        let big_file = fs::File::create(rxn_big.join("big.csv")).unwrap();
+        big_file.set_len(17 * 1024 * 1024).unwrap();
+        drop(big_file);
+
+        let big_res = call_tool(
+            &mut server,
+            "reaction_detect_drift",
+            json!({ "path": "rxn_big" }),
+        );
+        assert_eq!(big_res["result"]["isError"], true, "{big_res}");
+        assert_eq!(
+            big_res["result"]["structuredContent"]["error"]["kind"],
+            "file_too_large"
+        );
+        let big_msg = big_res["result"]["structuredContent"]["error"]["message"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            !big_msg.contains(&ws.to_string_lossy().to_string()),
+            "host path leaked in error: {big_msg}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Child symlink escape (ws/rxn/a.csv -> outside/secret.csv)
+            let outside_secret = outside.join("secret.csv");
+            write_sample_csv(&outside_secret);
+            let rxn_sym = ws.join("rxn");
+            fs::create_dir_all(&rxn_sym).unwrap();
+            symlink(&outside_secret, rxn_sym.join("a.csv")).unwrap();
+
+            let sym_res = call_tool(
+                &mut server,
+                "reaction_detect_drift",
+                json!({ "path": "rxn" }),
+            );
+            assert_eq!(sym_res["result"]["isError"], true, "{sym_res}");
+            assert_eq!(
+                sym_res["result"]["structuredContent"]["error"]["kind"],
+                "symlink_escape"
+            );
+            let sym_msg = sym_res["result"]["structuredContent"]["error"]["message"]
+                .as_str()
+                .unwrap_or("");
+            assert!(
+                !sym_msg.contains(&outside.to_string_lossy().to_string()),
+                "host path leaked in error: {sym_msg}"
+            );
+
+            // Symlinked numbered experiment directory (ws/rxn_num/1 -> outside/exp1)
+            let outside_exp = outside.join("exp1");
+            fs::create_dir_all(&outside_exp).unwrap();
+            let rxn_num = ws.join("rxn_num");
+            fs::create_dir_all(&rxn_num).unwrap();
+            symlink(&outside_exp, rxn_num.join("1")).unwrap();
+
+            let sym_dir_res = call_tool(
+                &mut server,
+                "reaction_detect_drift",
+                json!({ "path": "rxn_num" }),
+            );
+            assert_eq!(sym_dir_res["result"]["isError"], true, "{sym_dir_res}");
+            assert_eq!(
+                sym_dir_res["result"]["structuredContent"]["error"]["kind"],
+                "symlink_escape"
+            );
+        }
+
+        let _ = fs::remove_dir_all(ws.parent().unwrap());
+    }
+
+    #[test]
+    fn test_reaction_fit_kinetics_concentration_unit() {
+        let mut server = McpServer::new(McpSecurityPolicy::empty_read_only());
+
+        let au_res = call_tool(
+            &mut server,
+            "reaction_fit_kinetics",
+            json!({ "demo": true, "model": "first" }),
+        );
+        assert_ne!(au_res["result"]["isError"], true, "{au_res}");
+        assert_eq!(
+            au_res["result"]["structuredContent"]["trajectories"]["concentration_unit"],
+            "a.u."
+        );
+
+        let mm_res = call_tool(
+            &mut server,
+            "reaction_fit_kinetics",
+            json!({ "demo": true, "model": "first", "ref_conc": 2.5 }),
+        );
+        assert_ne!(mm_res["result"]["isError"], true, "{mm_res}");
+        assert_eq!(
+            mm_res["result"]["structuredContent"]["trajectories"]["concentration_unit"],
+            "mM"
+        );
     }
 }
