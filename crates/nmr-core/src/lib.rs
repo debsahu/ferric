@@ -74,6 +74,7 @@ pub mod qm_irrep;
 pub mod qm_multiplet;
 pub mod qm_whole_mol;
 pub mod rdc;
+pub mod reaction_monitor;
 pub mod relax_fit;
 pub mod relax_io;
 pub mod report;
