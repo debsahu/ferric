@@ -72,7 +72,7 @@ impl PlannerPreset {
             Self::BetaSynuclein => "beta-Synuclein (134 aa)",
             Self::AlphaSynuclein140 => "alpha-Synuclein (1-140)",
             Self::ProlineRichIdp => "Proline-Rich IDP",
-            Self::MethylTrosy45kDa => "45 kDa Methyl-TROSY",
+            Self::MethylTrosy45kDa => "Methyl-TROSY (76 aa, 45 kDa override)",
         }
     }
 }
@@ -205,8 +205,9 @@ impl ProteinPlannerPanelState {
                 self.active_plane = VirtualPlaneKind::Con13C;
             }
             PlannerPreset::MethylTrosy45kDa => {
-                self.protein_name = "Complex_45kDa_ILVMAT".to_string();
-                self.sequence_text = format!(">Complex_45kDa_ILVMAT\n{PRESET_UBIQUITIN_SEQ}");
+                self.protein_name = "Synthetic_45kDa_MW_Override_Ubq76".to_string();
+                self.sequence_text =
+                    format!(">Synthetic_45kDa_MW_Override_Ubq76\n{PRESET_UBIQUITIN_SEQ}");
                 self.labeling = PlannerLabeling::MethylIlvmat13C;
                 self.use_mw_override = true;
                 self.molecular_weight_kda = 45.0;

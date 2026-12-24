@@ -5,7 +5,7 @@ FERRIC provides a clean-room, pure-Rust suite (`wasm32`-ready) for protein rando
 > [!IMPORTANT] Validation Scope & Weight Status
 > - **`POTENCI` random-coil shifts** are benchmarked against experimental α-synuclein (`BMRB 6968`, pH 6.5, 285.5 K) in the verified `p34_core_physics` R2 evaluation table below.
 > - **`BME` reweighting**, **Day-1 planner**, **`HomologFirewall`**, and **lazy weight loader** acceptance gates are verified via deterministic unit and synthetic forward-model tests defined in `docs/specs/28-protein-cs-ensemble-and-planner.md`.
-> - **`LEGOLAS` and `FID-Net` ship as untrained architectures with zero embedded weights** (zero startup RAM or `wasm32` bundle bloat). Production inference fails closed unless a user-supplied, SHA-256-verified bundle with `weights_trained = true` is loaded.
+> - **`LEGOLAS` and `FID-Net` ship as untrained architectures with zero embedded weights** (zero startup RAM or `wasm32` bundle bloat). For `LEGOLAS`, production inference in `ferric predict-shifts` fails closed unless a user-supplied, SHA-256-verified bundle with `weights_trained = true` is loaded. For `FID-Net`, `ferric process --nus-method fidnet` verifies the user-supplied, SHA-256-verified trained bundle and then **fails closed** because end-to-end `FID-Net` NUS dispatch into `ferric process` is not yet wired (use `--nus-method ist` or `--nus-method fista` for NUS reconstruction today).
 
 ---
 
@@ -134,6 +134,7 @@ Both `LEGOLAS` (`legolas_shifts.rs`) and `FID-Net` (`fidnet.rs`) share `LazyMode
   - Never embeds host filesystem paths in error strings.
 - **Mandatory SHA-256 Verification**: Digests are computed and checked against the registered expected SHA-256 before parsing or caching any bytes.
 - **Fail-Closed `weights_trained` Gate**: Both `LEGOLAS` and `FID-Net` reject untrained/random-initialized weight bundles with explicit structured errors (`UntrainedWeights`) during production inference. Only explicit test harnesses opting into `allow_untrained_for_testing` can bypass this check for SE(3) or numerical parity verification.
+- **`ferric process --nus-method fidnet` Status**: Bundle loading and SHA-256 / `weights_trained` verification are live in `ferric process`, but end-to-end `FID-Net` NUS dispatch into `ferric process` is **not yet wired** — even with a verified trained `FIDNET-V1` bundle, `ferric process` currently exits cleanly with an error telling you to use `--nus-method ist` or `--nus-method fista`.
 - **Offline Converters**: Convert upstream MIT checkpoints into SHA-256-verified binary bundles using `scripts/convert_legolas_weights.py` and `scripts/convert_fidnet_weights.py` (both support `--dry-run` and `--self-test`).
 
 ---
@@ -150,6 +151,7 @@ ferric plan --fasta ./data/protein.fasta --ph 6.5 --temp-k 298.15 --ionic-streng
 ferric plan --sequence "MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELKAYKSELEEQLTPVAEETRARLSKELQAAQARLGADMEDVCGRLVQYRGEVQAMLGQSTEELRVRLASHLRKLRKRLLRDADDLQKRLAVYQAGAREGAERGLSAIRERLGPLVEQGRVRAATVGSLAGQPLQERAQAWGERLRARMEEMGSRTRDRLDEVKEQVAEVRAKLEEQAQQIRLQAEAFQARLKSWFEPLVEDMQRQWAGLVEKVQAAVGTSAAPVPSDNH" --structure ./data/model.cif --ph 7.0 --temp-k 298.15 -o ./out/plan.json
 
 # BME / MaxEnt multi-conformer ensemble reweighting (L-curve & held-out K-fold CV)
+# Note: --demo uses noise-free synthetic observables (reduced chi2 -> 0.000 consistency check).
 ferric bme --demo --lcurve --cv-folds 5 --json -o ./out/bme_demo.json
 ferric bme --input ./data/ensemble_observables.json --theta 2.0 --lcurve --cv-folds 5 -o ./out/bme_fit.json
 
@@ -157,9 +159,30 @@ ferric bme --input ./data/ensemble_observables.json --theta 2.0 --lcurve --cv-fo
 ferric predict-shifts --structure ./data/model.cif --potenci-hybrid --ionic-strength 0.15 -o ./out/hybrid_shifts.str
 ferric predict-shifts --structure ./data/model.cif --legolas-weights ./weights/legolas_v1.bin --legolas-sha256 <64-hex-sha256> -o ./out/legolas_shifts.str
 
-# Extended NUS reconstruction: optional verified FID-Net weights alongside IST / FISTA
+# Extended NUS flag (bundle verification only; runtime dispatch into ferric process is not yet wired — use ist or fista)
 ferric process --in ./data/study_dir/3 --out ./out/hncacb.ft3 --nus-method fidnet --fidnet-weights ./weights/fidnet_v1.bin --fidnet-sha256 <64-hex-sha256>
 ```
+
+#### `ferric bme --input` JSON Schema
+
+```json
+{
+  "observables": [
+    {
+      "id": "CS_CA_12",
+      "kind": "ChemicalShift",
+      "exp_value": 56.0,
+      "exp_sigma": 0.35,
+      "conformer_preds": [57.2, 52.4]
+    }
+  ],
+  "prior_weights": [0.5, 0.5],
+  "theta_grid": [0.01, 0.1, 1.0, 10.0, 100.0]
+}
+```
+
+- Required per observable: `id` (string), `kind` (`ChemicalShift`, `Pre`, `Rdc`, `JCoupling3`, or `HydrodynamicRadius`), `exp_value` (finite number), `exp_sigma` (finite number `> 0`), and `conformer_preds` (array of finite numbers, same length across all observables).
+- Optional top-level fields: `prior_weights` (non-negative array matching conformer count; uniform default) and `theta_grid` (positive numbers for `--lcurve`).
 
 ### New Read-Only Sandboxed MCP Tools
 

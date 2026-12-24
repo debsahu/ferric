@@ -591,14 +591,14 @@ ferric predict-shifts \
   [--legolas-weights ./weights/legolas_v1.bin --legolas-sha256 <64-hex-sha256>] \
   -o ./out/pred_shifts.str
 
-# Extended NUS reconstruction method & optional verified FID-Net weights (alongside existing flags)
+# Extended NUS method & optional FID-Net bundle verification (verify-only; runtime dispatch not yet wired — use ist or fista)
 ferric process \
   --in ./data/study_dir/3 --out ./out/hncacb.ft3 \
   --nus-method ist|fista|fidnet \
   [--fidnet-weights ./weights/fidnet_v1.bin --fidnet-sha256 <64-hex-sha256>]
 ```
 
-- **Fail-closed neural weight policy**: Both `LEGOLAS` (`--legolas-weights` / `--legolas-sha256`) and `FID-Net` (`--nus-method fidnet`, `--fidnet-weights` / `--fidnet-sha256`) load strictly on demand via `nmr-core::lazy_model_loader` (`O_NONBLOCK` + Unix `(dev, ino)` TOCTOU guard, `MAX_LAZY_MODEL_BYTES = 128 MiB`, mandatory SHA-256 verification) and refuse untrained bundles (`weights_trained == false`).
+- **Fail-closed neural weight policy**: Both `LEGOLAS` (`--legolas-weights` / `--legolas-sha256`) and `FID-Net` (`--nus-method fidnet`, `--fidnet-weights` / `--fidnet-sha256`) load strictly on demand via `nmr-core::lazy_model_loader` (`O_NONBLOCK` + Unix `(dev, ino)` TOCTOU guard, `MAX_LAZY_MODEL_BYTES = 128 MiB`, mandatory SHA-256 verification) and refuse untrained bundles (`weights_trained == false`). `LEGOLAS` verified trained bundles run in `ferric predict-shifts`; `ferric process --nus-method fidnet` currently **verifies the bundle and fails closed** because end-to-end `FID-Net` NUS dispatch into `ferric process` is not yet wired (use `--nus-method ist` or `--nus-method fista` today).
 
 ### New Read-Only Sandboxed MCP Tools
 

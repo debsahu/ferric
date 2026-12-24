@@ -9059,11 +9059,13 @@ impl McpServer {
         let cv_folds: Option<usize> = match args.get("cv_folds") {
             None | Some(Value::Null) => None,
             Some(cv) => match cv.as_u64() {
-                Some(k) if k >= 2 => usize::try_from(k).ok(),
+                Some(k) if (2..=MAX_MCP_BME_OBSERVABLES as u64).contains(&k) => {
+                    usize::try_from(k).ok()
+                }
                 _ => {
                     return McpCallToolResult::domain_error(
                         "invalid_arguments",
-                        "'cv_folds' must be an integer >= 2",
+                        format!("'cv_folds' must be an integer in 2..={MAX_MCP_BME_OBSERVABLES}"),
                     );
                 }
             },

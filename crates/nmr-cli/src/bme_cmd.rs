@@ -59,8 +59,9 @@ pub fn bme_usage() -> &'static str {
        ferric bme (--input <bme.json> | --demo) [--theta 1.0] [--lcurve] [--cv-folds <K>] \\\n\
                   [--json] [-o <out.txt|out.json>]\n\n\
      Options:\n\
-       --input <path>        Input JSON file with observables[], optional prior_weights[], theta_grid[]\n\
-       --demo                Run built-in 2-state synthetic IDP ensemble reweighting demonstration\n\
+       --input <path>        Input JSON file: { observables: [{ id, kind, exp_value, exp_sigma, conformer_preds }], prior_weights?, theta_grid? }\n\
+                             Valid kind values: ChemicalShift, Pre, Rdc, JCoupling3, HydrodynamicRadius\n\
+       --demo                Run built-in 2-state noise-free synthetic IDP consistency-check demo\n\
        --theta <f64>         Prior regularization scale theta > 0 [default: 1.0]\n\
        --lcurve              Sweep logarithmic theta grid and select the L-curve elbow\n\
        --cv-folds <K>        Run K-fold held-out restraint cross-validation (K >= 2)\n\
@@ -271,7 +272,10 @@ pub fn run_bme_cli(args: &[String]) -> Result<(), String> {
     }
 
     let (source, payload) = if demo {
-        ("demo:two-state-idp".to_string(), demo_two_state_idp())
+        (
+            "demo:two-state-idp-synthetic-noise-free".to_string(),
+            demo_two_state_idp(),
+        )
     } else if let Some(ref ip) = input_path {
         let raw = read_bounded_utf8(ip, MAX_BME_INPUT_BYTES, "BME JSON input")?;
         let parsed: BmeJsonInput = serde_json::from_str(&raw)

@@ -478,7 +478,48 @@ fn test_process_nus_method_fidnet_fail_closed() {
         .expect("run process fidnet untrained");
     assert!(!untrained.status.success());
 
-    // 4. --nus-method unknown still rejected cleanly
+    // 4. Verified trained FIDNET-V1 bundle loads cleanly, then fails closed honestly because
+    //    runtime FID-Net NUS dispatch into `ferric process` is not yet wired.
+    let cfg = nmr_core::fidnet::FidNetConfig::nus_default(4, 4);
+    let weights = nmr_core::fidnet::FidNetWeights::init_xavier(&cfg, 7).expect("init weights");
+    let meta = nmr_core::fidnet::FidNetBundleMetadata {
+        description: "synthetic trained test bundle".to_string(),
+        license: "MIT".to_string(),
+        provenance: "synthetic-cli-regression-trained".to_string(),
+    };
+    let trained_bundle =
+        nmr_core::fidnet::FidNetWeightBundle::new_with_trained_flag(cfg, &weights, meta, true)
+            .expect("build trained bundle");
+    let trained_bytes = trained_bundle.to_bytes().expect("encode trained bundle");
+    let trained_path = dir.path.join("fidnet_trained.bin");
+    fs::write(&trained_path, &trained_bytes).expect("write trained fidnet");
+    let trained_sha = sha256_hex(&trained_bytes);
+    let trained_out = Command::new(ferric_bin())
+        .args([
+            "process",
+            "--in",
+            fake_in.to_str().unwrap(),
+            "--out",
+            fake_out.to_str().unwrap(),
+            "--nus-method",
+            "fidnet",
+            "--fidnet-weights",
+            trained_path.to_str().unwrap(),
+            "--fidnet-sha256",
+            &trained_sha,
+        ])
+        .output()
+        .expect("run process fidnet trained");
+    assert!(!trained_out.status.success());
+    let trained_err = String::from_utf8_lossy(&trained_out.stderr);
+    assert!(
+        trained_err.contains("not yet wired")
+            && trained_err.contains("ist")
+            && trained_err.contains("fista"),
+        "expected honest not-yet-wired error for trained FIDNET-V1 bundle, got: {trained_err}"
+    );
+
+    // 5. --nus-method unknown still rejected cleanly
     let unknown = Command::new(ferric_bin())
         .args([
             "process",

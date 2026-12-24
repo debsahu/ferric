@@ -124,12 +124,16 @@ pub fn build_demo_two_state_idp_observables() -> Vec<BmeObservable> {
     ];
     specs
         .into_iter()
-        .map(|(id, kind, preds, sigma)| BmeObservable {
-            id: id.to_string(),
-            kind,
-            exp_value: w_true[0] * preds[0] + w_true[1] * preds[1],
-            exp_sigma: sigma,
-            conformer_preds: preds.to_vec(),
+        .map(|(id, kind, preds, sigma)| {
+            let exact = w_true[0] * preds[0] + w_true[1] * preds[1];
+            let exp_value = (exact * 10_000.0).round() / 10_000.0;
+            BmeObservable {
+                id: id.to_string(),
+                kind,
+                exp_value,
+                exp_sigma: sigma,
+                conformer_preds: preds.to_vec(),
+            }
         })
         .collect()
 }
@@ -419,6 +423,13 @@ pub fn render_ensemble_bme_panel(
             ui.label(
                 egui::RichText::new(
                     "Minimize KL(w || w0) + (1 / (2 * theta)) * chi2 across <CS>, <PRE>, <RDC>, <3J>, and <Rh> ensemble restraints with automated L-curve elbow and K-fold CV.",
+                )
+                .size(TYPE_CAPTION_PX)
+                .color(text_muted),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Note: The built-in 2-state IDP demo uses noise-free synthetic observables (consistency check: reduced chi2 -> 0.000 is expected; real NMR restraints carry nonzero noise).",
                 )
                 .size(TYPE_CAPTION_PX)
                 .color(text_muted),
