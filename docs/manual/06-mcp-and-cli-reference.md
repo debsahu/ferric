@@ -35,7 +35,7 @@ Every `ferric` subcommand (the deprecated `v0.14.x` `nmrassign` compatibility al
 | **Interchange & Reports** | `export-fig` | Deterministic publication-ready SVG figure showcase generator across all 8 workbench modalities |
 | **Interchange & Reports** | `nef-import` / `nef-export` | Lossless conversion between `NEF v1.1` (`.nef`), `NMR-STAR v3.2` (`.str`), and 7-column Peak `TSV` |
 | **Dynamics & Exchange** | `relax` / `modelfree` / `cest` / `cpmg` / `exchange-state` / `csp` | Batched GPU $R_1$/$R_2$/hetNOE, Lipari–Szabo `M1`–`M5` $S^2$, Bloch–McConnell `CEST`, Baldwin `CPMG`, Bayesian `BIC` excited-state classifier, and tight-binding `CSP` $K_d$ |
-| **1D, DOSY & Chemometrics** | `nmr1d` / `dosy` / `metabolomics` / `chem` | Analytical 1D (`process`/`multiplet`/`qnmr`/`qm-fit`/`dossier`), pseudo-2D `DOSY` (`fit`/`ilt`/`mw`), untargeted 1D `metabolomics` (`bin`/`pca`/`oplsda`/`stocsy`), and 2D structure + `GNN`/`HOSE` shift prediction |
+| **1D, DOSY & Chemometrics** | `nmr1d` / `dosy` / `metabolomics` / `reaction` / `chem` | Analytical 1D (`process`/`multiplet`/`qnmr`/`qm-fit`/`dossier`), pseudo-2D `DOSY` (`fit`/`ilt`/`mw`), untargeted 1D `metabolomics` (`bin`/`pca`/`oplsda`/`stocsy`), time-resolved `reaction` (`drift`/`fit`/`mcr`/`vtna`/`eyring`), and 2D structure + `GNN`/`HOSE` shift prediction |
 | **Services & AI** | `serve` / `mcp` / `mcp-config` | Self-hosted loopback REST job dashboard (`serve`) and sandboxed JSON-RPC 2.0 `MCP` server & client config generator |
 | **Benchmarks & Data** | `fetch-bmrb` / `priors` / `simulate` / `score` / `benchmark` / `benchmark-suite` / `real-benchmark` / `e2e-benchmark` | Rate-limited Public Domain BMRB archive downloader, prior builder, volumetric physics simulator, permutation-invariant scorer, and CI benchmark suites |
 
@@ -220,6 +220,13 @@ ferric metabolomics bin --manifest cohort_manifest.tsv -o cohort_buckets.csv --s
 ferric metabolomics pca --in cohort_buckets.csv -o pca_report.json --components 3 --scale pareto
 ferric metabolomics oplsda --in cohort_buckets.csv --biomarkers-out oplsda_biomarkers.csv -o oplsda_summary.json --ortho 1 --scale pareto --cv-folds 7 --permutations 200
 ferric metabolomics stocsy --in cohort_buckets.csv --driver-ppm 1.33 --min-r2 0.80 -o stocsy_1p33ppm.json
+
+# Time-Resolved Reaction Monitoring, Drift Detection, MCR-ALS, Kinetics, VTNA & Eyring (Chapter 12)
+ferric reaction drift (--in <file.csv|jdx|dir> | --demo) [--ref-ppm <f64>] [--fdr <f64>] [-o <out.json>]
+ferric reaction fit (--in <file.csv|jdx|dir> | --demo) [--model auto|zero|first|reversible|consecutive|second-homo|second-hetero] [--ref-ppm <f64>] [--ref-conc <f64>] [-o <out.json>]
+ferric reaction mcr (--in <file.csv|jdx|dir> | --demo) [--rank <n>] [--ppm-lo <f64>] [--ppm-hi <f64>] [-o <out.json>]
+ferric reaction vtna (--in <runs.json> | --demo) [-o <out.json>]
+ferric reaction eyring (--in <rates.csv|json> | --demo) [-o <out.json>]
 ```
 
 #### 5. `chem`, `export-fig`, `serve`, `mcp`, `mcp-config` & Reproducible Benchmark Suites
@@ -402,6 +409,9 @@ Every `MCP` request passes through defense-in-depth security checks (`McpSecurit
 | `analyze_nmr1d_spectrum` | `stdio` | `ReadOnly` | Run 1D DSP, Fulmer solvent referencing, Voigt/Hoye `J`-trees, journal formatting & GUM `qNMR` |
 | `fit_dosy_diffusion` | `stdio` | `ReadOnly` | Fit discrete `BIC` Stejskal–Tanner / `BPP-LED` `DOSY` decays, opt-in `ILT`, and Stokes–Einstein `MW` |
 | `run_metabolomics_chemometrics` | `stdio` | `ReadOnly` | Run sandboxed `AI-Binning`, `PQN`, `PCA` Hotelling $T^2$/$Q$, leak-free `OPLS-DA`, and `STOCSY` |
+| `reaction_detect_drift` | `stdio` | `ReadOnly` | Detect reacting mixtures, intermediates (`RiseThenDecay`), and site-specific shift drift via Mann–Kendall + BH-FDR + Theil–Sen |
+| `reaction_fit_kinetics` | `stdio` | `ReadOnly` | Fit analytical/ODE kinetic models (`zero`, `first`, `reversible`, `consecutive`, `second-homo`, `second-hetero`) with `AICc`/`BIC` selection |
+| `reaction_mcr_als` | `stdio` | `ReadOnly` | Estimate chemical rank (Malinowski `IND`) and resolve concentration & spectral profiles via constrained `MCR-ALS` |
 | `af_concordance` | `stdio` | `ReadOnly` | Run Kabsch–Sander `8 -> 4`-state SS and `pLDDT` vs `RCI-S²`/$S^2$ concordance & 4-class discordance (`0` network I/O) |
 | `predict_structure_shifts` | `stdio` | `ReadOnly` | Predict 3D-to-shift backbone & `ILVMAT` shifts under `<= 25%` seq-id / `TM < 0.50` `HomologFirewall` (`exclusion_list_sha256`) |
 | `score_cofold_poses` | `stdio` | `ReadOnly` | Re-score co-folded `.cif`/`.pdb` poses against `CSP`, intermolecular `NOE`/`PRE`, `RDC` $Q_{\text{free}}$, and `PCS` |
