@@ -15,7 +15,7 @@
 use super::graph::{
     atomic_number_from_symbol, is_metal, symbol_from_atomic_number, Atom, BondKind, ChemDocument,
     ChemError, DoubleBondGeometry, Molecule, Radical, ReactionArrow, ReactionArrowKind,
-    TetrahedralParity,
+    TetrahedralParity, DEFAULT_MASS_NUMBERS,
 };
 use super::layout::clean_2d;
 use super::stereo::{
@@ -1831,16 +1831,122 @@ pub fn write_inchi(mol: &Molecule) -> String {
 /// Provenance:
 /// - IUPAC InChI Technical Manual v1.06 (Heller, McNaught, Pletnev, Stein & Tchekhovskoi,
 ///   *J. Cheminform.* 2015, 7:23): Hill formula layer, `/c` connection table, `/h` fixed and
-///   unambiguous mobile hydrogens, `/q` and `/p` charge/protonation layers, `/b` double-bond
-///   `(E)/(Z)` parity, and `/t`+`/m`+`/s` absolute tetrahedral parity.
+///   mobile hydrogens, `/q` and `/p` charge/protonation layers, `/b` double-bond `(E)/(Z)` parity,
+///   `/t`+`/m`+`/s` absolute tetrahedral parity, `/i` isotopic layer (including isotopic `/h`,
+///   `/b`, `/t`, `/m`, `/s`), and `/f` fixed-H section.
 /// - Bond-order reconstruction: original clean-room unit-propagating backtracking CSP solver
-///   against standard main-group valences.
+///   against standard main-group and noble-gas valences.
+/// - Mobile-H tautomer selection: deterministic chemical-preference ranking (preferring `C=O`,
+///   `C=S`, `S=O`, `P=O` double bonds, exocyclic `NH2`, and aromatic azole/purine `NH` with
+///   lowest-canonical-index tie-breaking).
 ///
-/// Fail-closed behavior: returns `Err(ChemError)` on unsupported layers (`/f`, `/r`, `/i`, etc.),
-/// duplicate layers, relative/racemic stereo (`/s2`, `/s3`), metal coordination or ambiguous metal
-/// oxidation state, ambiguous mobile-H tautomerism, ambiguous charge/protonation placement, or
-/// unsatisfiable valences.
+/// Fail-closed behavior: returns `Err(ChemError)` (suggesting SMILES paste) on unsupported layers
+/// (`/r`, etc.), duplicate layers within a section, atomic hydrogen radical (`InChI=1S/H`),
+/// relative/racemic stereo (`/s2`, `/s3`), metal coordination or ambiguous transition-metal
+/// oxidation state, malformed/out-of-range `/i` or `/f` layers, ambiguous charge/protonation
+/// placement, or unsatisfiable valences.
 pub fn parse_inchi(inchi: &str) -> Result<Molecule, ChemError> {
+    parse_inchi_inner(inchi).map_err(|mut e| {
+        if !e.message.contains("SMILES") {
+            e.message.push_str(" — paste SMILES instead");
+        }
+        e
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InchiSection {
+    Main,
+    Isotopic,
+    FixedH,
+}
+
+#[derive(Clone, Debug, Default)]
+struct InchiCompIsotopes {
+    /// Explicit mass number override for heavy atom `i` (or H atom `i` when `n_heavy == 0`).
+    heavy_iso: BTreeMap<usize, u16>,
+    /// Explicit deuterium counts attached to heavy atom `i`.
+    d_counts: BTreeMap<usize, u8>,
+    /// Explicit tritium counts attached to heavy atom `i`.
+    t_counts: BTreeMap<usize, u8>,
+    /// Optional explicit protium counts validated on heavy atom `i`.
+    h_counts: BTreeMap<usize, u8>,
+    /// Exchangeable deuterium count from isotopic `/h` sublayer.
+    exch_d: u8,
+    /// Exchangeable tritium count from isotopic `/h` sublayer.
+    exch_t: u8,
+}
+
+impl InchiCompIsotopes {
+    fn is_empty(&self) -> bool {
+        self.heavy_iso.is_empty()
+            && self.d_counts.is_empty()
+            && self.t_counts.is_empty()
+            && self.h_counts.is_empty()
+            && self.exch_d == 0
+            && self.exch_t == 0
+    }
+}
+
+/// IUPAC InChI Technical Manual v1.06 rounded average atomic weights for `/i` relative shifts.
+fn inchi_standard_mass(z: u8) -> u16 {
+    match z {
+        1 => 1,
+        2 => 4,
+        3 => 7,
+        4 => 9,
+        5 => 11,
+        6 => 12,
+        7 => 14,
+        8 => 16,
+        9 => 19,
+        10 => 20,
+        11 => 23,
+        12 => 24,
+        13 => 27,
+        14 => 28,
+        15 => 31,
+        16 => 32,
+        17 => 35,
+        18 => 40,
+        19 => 39,
+        20 => 40,
+        32 => 73,
+        33 => 75,
+        34 => 79,
+        35 => 80,
+        36 => 84,
+        50 => 119,
+        51 => 122,
+        52 => 128,
+        53 => 127,
+        54 => 131,
+        82 => 207,
+        _ => DEFAULT_MASS_NUMBERS.get(z as usize).copied().unwrap_or(0),
+    }
+}
+
+/// Post-transition Group 14 main-group metals allowed covalently with standard valence 4.
+fn is_main_group_covalent_metal(z: u8) -> bool {
+    matches!(z, 50 | 82)
+}
+
+fn validate_inchi_s_layer(sv: &str, ctx: &str) -> Result<(), ChemError> {
+    match sv {
+        "1" => Ok(()),
+        "2" => Err(ChemError::new(format!(
+            "Relative stereochemistry (/s2) in {ctx} is not supported in fail-closed InChI parser"
+        ))),
+        "3" => Err(ChemError::new(format!(
+            "Racemic stereochemistry (/s3) in {ctx} is not supported in fail-closed InChI parser"
+        ))),
+        _ => Err(ChemError::new(format!(
+            "Invalid or unsupported InChI stereo type layer '/s{sv}' in {ctx}"
+        ))),
+    }
+}
+
+fn parse_inchi_inner(inchi: &str) -> Result<Molecule, ChemError> {
     let t = inchi.trim();
     let body = if let Some(rest) = t.strip_prefix("InChI=1S/") {
         rest
@@ -1869,6 +1975,7 @@ pub fn parse_inchi(inchi: &str) -> Result<Molecule, ChemError> {
         return Err(ChemError::new("InChI missing formula layer"));
     }
 
+    // Main section layers
     let mut c_layer: Option<&str> = None;
     let mut h_layer: Option<&str> = None;
     let mut q_layer: Option<&str> = None;
@@ -1878,56 +1985,134 @@ pub fn parse_inchi(inchi: &str) -> Result<Molecule, ChemError> {
     let mut m_layer: Option<&str> = None;
     let mut s_layer: Option<&str> = None;
 
+    // Isotopic section layers (`/i` and its sublayers `/h`, `/b`, `/t`, `/m`, `/s`)
+    let mut i_layer: Option<&str> = None;
+    let mut i_h_layer: Option<&str> = None;
+    let mut i_b_layer: Option<&str> = None;
+    let mut i_t_layer: Option<&str> = None;
+    let mut i_m_layer: Option<&str> = None;
+    let mut i_s_layer: Option<&str> = None;
+
+    // Fixed-H section layers (`/f` and its sublayers `/h`, `/q`, `/b`, `/t`, `/m`, `/s`, `/i`)
+    let mut f_layer: Option<&str> = None;
+    let mut f_h_layer: Option<&str> = None;
+    let mut f_q_layer: Option<&str> = None;
+    let mut f_b_layer: Option<&str> = None;
+    let mut f_t_layer: Option<&str> = None;
+    let mut f_m_layer: Option<&str> = None;
+    let mut f_s_layer: Option<&str> = None;
+    let mut f_i_layer: Option<&str> = None;
+    let mut f_i_h_layer: Option<&str> = None;
+    let mut f_in_iso = false;
+
+    let mut section = InchiSection::Main;
+
     for &layer in &raw_layers[1..] {
         if layer.is_empty() {
             return Err(ChemError::new("Empty layer segment in InChI"));
         }
         let tag = layer.as_bytes()[0];
         let val = &layer[1..];
-        let slot = match tag {
-            b'c' => &mut c_layer,
-            b'h' => &mut h_layer,
-            b'q' => &mut q_layer,
-            b'p' => &mut p_layer,
-            b'b' => &mut b_layer,
-            b't' => &mut t_layer,
-            b'm' => &mut m_layer,
-            b's' => &mut s_layer,
-            _ => {
-                return Err(ChemError::new(format!(
-                    "Unsupported InChI layer '/{layer}'"
-                )));
+
+        // Section transitions: `/f` enters FixedH; `/i` enters Isotopic (or FixedH-isotopic).
+        if tag == b'f' {
+            if f_layer.is_some() {
+                return Err(ChemError::new("Duplicate InChI layer '/f'"));
             }
+            f_layer = Some(val);
+            section = InchiSection::FixedH;
+            f_in_iso = false;
+            continue;
+        }
+        if tag == b'r' {
+            return Err(ChemError::new(format!(
+                "Unsupported reconnected InChI layer '/{layer}'"
+            )));
+        }
+        if tag == b'i' {
+            match section {
+                InchiSection::Main => {
+                    if i_layer.is_some() {
+                        return Err(ChemError::new("Duplicate InChI layer '/i'"));
+                    }
+                    i_layer = Some(val);
+                    section = InchiSection::Isotopic;
+                }
+                InchiSection::Isotopic => {
+                    return Err(ChemError::new("Duplicate InChI layer '/i'"));
+                }
+                InchiSection::FixedH => {
+                    if f_i_layer.is_some() {
+                        return Err(ChemError::new("Duplicate InChI fixed-H layer '/i'"));
+                    }
+                    f_i_layer = Some(val);
+                    f_in_iso = true;
+                }
+            }
+            continue;
+        }
+
+        let (slot, ctx_name) = match section {
+            InchiSection::Main => match tag {
+                b'c' => (&mut c_layer, "main"),
+                b'h' => (&mut h_layer, "main"),
+                b'q' => (&mut q_layer, "main"),
+                b'p' => (&mut p_layer, "main"),
+                b'b' => (&mut b_layer, "main"),
+                b't' => (&mut t_layer, "main"),
+                b'm' => (&mut m_layer, "main"),
+                b's' => (&mut s_layer, "main"),
+                _ => {
+                    return Err(ChemError::new(format!(
+                        "Unsupported InChI layer '/{layer}'"
+                    )));
+                }
+            },
+            InchiSection::Isotopic => match tag {
+                b'h' => (&mut i_h_layer, "isotopic"),
+                b'b' => (&mut i_b_layer, "isotopic"),
+                b't' => (&mut i_t_layer, "isotopic"),
+                b'm' => (&mut i_m_layer, "isotopic"),
+                b's' => (&mut i_s_layer, "isotopic"),
+                _ => {
+                    return Err(ChemError::new(format!(
+                        "Unsupported InChI isotopic layer '/{layer}'"
+                    )));
+                }
+            },
+            InchiSection::FixedH => match tag {
+                b'h' if f_in_iso => (&mut f_i_h_layer, "fixed-H isotopic"),
+                b'h' => (&mut f_h_layer, "fixed-H"),
+                b'q' => (&mut f_q_layer, "fixed-H"),
+                b'b' => (&mut f_b_layer, "fixed-H"),
+                b't' => (&mut f_t_layer, "fixed-H"),
+                b'm' => (&mut f_m_layer, "fixed-H"),
+                b's' => (&mut f_s_layer, "fixed-H"),
+                _ => {
+                    return Err(ChemError::new(format!(
+                        "Unsupported InChI fixed-H layer '/{layer}'"
+                    )));
+                }
+            },
         };
         if slot.is_some() {
             return Err(ChemError::new(format!(
-                "Duplicate InChI layer '/{}'",
+                "Duplicate InChI {ctx_name} layer '/{}'",
                 tag as char
             )));
         }
         *slot = Some(val);
     }
 
-    // Validate stereo type layer `/s`.
+    // Validate stereo type layers `/s`.
     if let Some(sv) = s_layer {
-        match sv {
-            "1" => {}
-            "2" => {
-                return Err(ChemError::new(
-                    "Relative stereochemistry (/s2) is not supported in fail-closed InChI parser",
-                ));
-            }
-            "3" => {
-                return Err(ChemError::new(
-                    "Racemic stereochemistry (/s3) is not supported in fail-closed InChI parser",
-                ));
-            }
-            _ => {
-                return Err(ChemError::new(format!(
-                    "Invalid or unsupported InChI stereo type layer '/s{sv}'"
-                )));
-            }
-        }
+        validate_inchi_s_layer(sv, "main layer")?;
+    }
+    if let Some(sv) = i_s_layer {
+        validate_inchi_s_layer(sv, "isotopic layer")?;
+    }
+    if let Some(sv) = f_s_layer {
+        validate_inchi_s_layer(sv, "fixed-H layer")?;
     }
 
     let comps = parse_inchi_formula(formula_str)?;
@@ -1994,14 +2179,17 @@ pub fn parse_inchi(inchi: &str) -> Result<Molecule, ChemError> {
         // Fail-closed check for metal coordination or unsupported single-atom metals.
         if n_heavy >= 2 {
             for &z in &fc.heavy_z {
-                if is_metal(z) {
+                if is_metal(z) && !is_main_group_covalent_metal(z) {
                     return Err(ChemError::new(format!(
                         "Metal coordination involving '{}' is not supported in InChI parser",
                         symbol_from_atomic_number(z)
                     )));
                 }
             }
-        } else if n_heavy == 1 && is_metal(fc.heavy_z[0]) {
+        } else if n_heavy == 1
+            && is_metal(fc.heavy_z[0])
+            && !is_main_group_covalent_metal(fc.heavy_z[0])
+        {
             let z = fc.heavy_z[0];
             let expected_q = match z {
                 3 | 11 | 19 | 37 | 55 => Some(1), // alkali metals
@@ -2029,17 +2217,90 @@ pub fn parse_inchi(inchi: &str) -> Result<Molecule, ChemError> {
             charge: comp_charges[ci],
             double_stereo,
             tet_stereo,
+            isotopes: InchiCompIsotopes::default(),
+            iso_double_stereo: Vec::new(),
+            iso_tet_stereo: Vec::new(),
+            iso_invert_tet: false,
+            has_fixed_h_override: false,
         });
     }
 
-    // Parse `/m` enantiomer inversion flags.
-    // In IUPAC InChI, `/m` is a string of '0'/'1' digits (one per chiral component that has
-    // definite stereocenters needing an inversion flag) with no ';' separator.
-    let m_flags = parse_inchi_m_layer(m_layer, &parsed_comps)?;
+    // Parse `/m` enantiomer inversion flags for main layer.
+    let mut m_flags = parse_inchi_m_layer(m_layer, &parsed_comps)?;
+
+    // Parse main-section isotopic layer `/i` (and its `/h`, `/b`, `/t`, `/m` sublayers).
+    if let Some(is) = i_layer {
+        if is.is_empty() && i_h_layer.is_none() {
+            return Err(ChemError::new("Empty InChI isotope layer '/i'"));
+        }
+        let i_parts = split_inchi_components(is, n_comp, "/i")?;
+        let ih_parts = split_inchi_components(i_h_layer.unwrap_or(""), n_comp, "/i/h")?;
+        let ib_parts = split_inchi_components(i_b_layer.unwrap_or(""), n_comp, "/i/b")?;
+        let it_parts = split_inchi_components(i_t_layer.unwrap_or(""), n_comp, "/i/t")?;
+        for ci in 0..n_comp {
+            let n_heavy = parsed_comps[ci].heavy_z.len();
+            parsed_comps[ci].isotopes = parse_inchi_comp_isotopes(
+                i_parts[ci],
+                ih_parts[ci],
+                &parsed_comps[ci].heavy_z,
+                parsed_comps[ci].formula_h,
+                ci,
+            )?;
+            if !ib_parts[ci].is_empty() {
+                let max_idx = if n_heavy == 0 {
+                    parsed_comps[ci].formula_h
+                } else {
+                    n_heavy
+                };
+                parsed_comps[ci].iso_double_stereo =
+                    parse_inchi_b_layer(ib_parts[ci], max_idx, ci)?;
+            }
+            if !it_parts[ci].is_empty() {
+                let max_idx = if n_heavy == 0 {
+                    parsed_comps[ci].formula_h
+                } else {
+                    n_heavy
+                };
+                parsed_comps[ci].iso_tet_stereo = parse_inchi_t_layer(it_parts[ci], max_idx, ci)?;
+            }
+        }
+        if let Some(im) = i_m_layer {
+            let iso_m_flags = parse_inchi_m_layer_for_tet(im, &parsed_comps, true)?;
+            for (ci, flag) in iso_m_flags.into_iter().enumerate() {
+                parsed_comps[ci].iso_invert_tet = flag;
+            }
+        }
+    } else if i_h_layer.is_some()
+        || i_b_layer.is_some()
+        || i_t_layer.is_some()
+        || i_m_layer.is_some()
+    {
+        return Err(ChemError::new(
+            "Isotopic sublayer present without '/i' layer in InChI",
+        ));
+    }
+
+    // Apply fixed-H section (`/f`) overrides cleanly before solving components.
+    let mut skip_p_shift = false;
+    if let Some(f_formula) = f_layer {
+        apply_inchi_fixed_h_section(
+            &mut parsed_comps,
+            &mut m_flags,
+            &mut skip_p_shift,
+            f_formula,
+            f_h_layer,
+            f_q_layer,
+            f_b_layer,
+            f_t_layer,
+            f_m_layer,
+            f_i_layer,
+            f_i_h_layer,
+        )?;
+    }
 
     // Resolve unambiguous protonation `/p` across components before solving individual molecules.
     let mut comp_p_deltas = vec![0i32; n_comp];
-    if p_shift != 0 {
+    if p_shift != 0 && !skip_p_shift {
         assign_inchi_protonation(&mut parsed_comps, &mut comp_p_deltas, p_shift)?;
     }
 
@@ -2087,6 +2348,11 @@ struct InchiComponentData {
     charge: i32,
     double_stereo: Vec<(usize, usize, InchiParity)>,
     tet_stereo: Vec<(usize, InchiParity)>,
+    isotopes: InchiCompIsotopes,
+    iso_double_stereo: Vec<(usize, usize, InchiParity)>,
+    iso_tet_stereo: Vec<(usize, InchiParity)>,
+    iso_invert_tet: bool,
+    has_fixed_h_override: bool,
 }
 
 fn parse_inchi_formula(formula: &str) -> Result<Vec<InchiFormulaComponent>, ChemError> {
@@ -2737,10 +3003,18 @@ fn parse_inchi_m_layer(
     m_layer: Option<&str>,
     comps: &[InchiComponentData],
 ) -> Result<Vec<bool>, ChemError> {
-    let mut invert = vec![false; comps.len()];
     let Some(ms) = m_layer else {
-        return Ok(invert);
+        return Ok(vec![false; comps.len()]);
     };
+    parse_inchi_m_layer_for_tet(ms, comps, false)
+}
+
+fn parse_inchi_m_layer_for_tet(
+    ms: &str,
+    comps: &[InchiComponentData],
+    use_iso: bool,
+) -> Result<Vec<bool>, ChemError> {
+    let mut invert = vec![false; comps.len()];
     if ms.is_empty() {
         return Err(ChemError::new("Empty InChI /m layer"));
     }
@@ -2758,8 +3032,12 @@ fn parse_inchi_m_layer(
         .iter()
         .enumerate()
         .filter(|(_, c)| {
-            c.tet_stereo
-                .iter()
+            let tet = if use_iso {
+                &c.iso_tet_stereo
+            } else {
+                &c.tet_stereo
+            };
+            tet.iter()
                 .any(|&(_, p)| matches!(p, InchiParity::Plus | InchiParity::Minus))
         })
         .map(|(i, _)| i)
@@ -2782,6 +3060,513 @@ fn parse_inchi_m_layer(
             chiral_comps.len()
         )))
     }
+}
+
+/// Parse one component's `/i` isotope specification and optional isotopic `/h` exchangeable H.
+fn parse_inchi_comp_isotopes(
+    s: &str,
+    exch_h_s: &str,
+    heavy_z: &[u8],
+    formula_h: usize,
+    comp_idx: usize,
+) -> Result<InchiCompIsotopes, ChemError> {
+    let mut iso = InchiCompIsotopes::default();
+    let n_heavy = heavy_z.len();
+    let max_idx = if n_heavy == 0 { formula_h } else { n_heavy };
+
+    if !s.is_empty() {
+        for tok in s.split(',') {
+            if tok.is_empty() {
+                return Err(ChemError::new(format!(
+                    "Empty token in InChI /i layer for component {}",
+                    comp_idx + 1
+                )));
+            }
+            // Handle rare inline exchangeable H token `hD`, `hD2`, `hT` inside `/i`.
+            if let Some(rest) = tok.strip_prefix('h') {
+                parse_exch_h_iso_str(rest, &mut iso, comp_idx)?;
+                continue;
+            }
+            let bytes = tok.as_bytes();
+            let mut pos = 0usize;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            if pos == 0 {
+                return Err(ChemError::new(format!(
+                    "Missing atom index in InChI /i token '{tok}'"
+                )));
+            }
+            let id_str = &tok[..pos];
+            let id = id_str
+                .parse::<usize>()
+                .map_err(|_| ChemError::new(format!("Invalid atom index '{id_str}' in /i")))?;
+            if id == 0 || id > max_idx {
+                return Err(ChemError::new(format!(
+                    "Atom index {id} out of range 1..={max_idx} in InChI /i layer"
+                )));
+            }
+            let ai = id - 1;
+            let mut saw_spec = false;
+
+            // Optional relative signed mass shift `+k` / `-k`.
+            if pos < bytes.len() && (bytes[pos] == b'+' || bytes[pos] == b'-') {
+                let sign: i32 = if bytes[pos] == b'+' { 1 } else { -1 };
+                pos += 1;
+                let sh_start = pos;
+                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+                if pos == sh_start {
+                    return Err(ChemError::new(format!(
+                        "Missing mass shift value in InChI /i token '{tok}'"
+                    )));
+                }
+                let mag: i32 = tok[sh_start..pos].parse::<i32>().map_err(|_| {
+                    ChemError::new(format!("Invalid mass shift in InChI /i token '{tok}'"))
+                })?;
+                if mag > 50 {
+                    return Err(ChemError::new(format!(
+                        "Isotope mass shift '{tok}' out of valid range in InChI /i layer"
+                    )));
+                }
+                let z = if n_heavy == 0 { 1 } else { heavy_z[ai] };
+                let base = inchi_standard_mass(z) as i32;
+                let mass = base + sign * mag;
+                let min_mass = z as i32;
+                let max_mass = if z == 1 { 3 } else { (z as i32) * 3 + 20 }.min(300);
+                if mass < min_mass || mass > max_mass {
+                    return Err(ChemError::new(format!(
+                        "Isotope mass {mass} out of range ({min_mass}..={max_mass}) for '{}' in InChI /i",
+                        symbol_from_atomic_number(z)
+                    )));
+                }
+                if iso.heavy_iso.insert(ai, mass as u16).is_some() {
+                    return Err(ChemError::new(format!(
+                        "Duplicate isotope shift for atom {id} in InChI /i layer"
+                    )));
+                }
+                saw_spec = true;
+            }
+
+            // Optional attached hydrogen isotope specifiers: `D`, `D2`, `D3`, `T`, `T2`, `H`, `H2`, ...
+            while pos < bytes.len() {
+                let h_tag = bytes[pos];
+                if !matches!(h_tag, b'D' | b'T' | b'H') {
+                    return Err(ChemError::new(format!(
+                        "Unexpected character '{}' in InChI /i token '{tok}'",
+                        h_tag as char
+                    )));
+                }
+                pos += 1;
+                let cnt_start = pos;
+                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+                let cnt: u8 = if pos > cnt_start {
+                    let c = tok[cnt_start..pos].parse::<u8>().map_err(|_| {
+                        ChemError::new(format!("Invalid isotope H count in '{tok}'"))
+                    })?;
+                    if c == 0 {
+                        return Err(ChemError::new(format!(
+                            "Zero isotope H count in InChI /i token '{tok}'"
+                        )));
+                    }
+                    c
+                } else {
+                    1
+                };
+                match h_tag {
+                    b'D' => {
+                        let slot = iso.d_counts.entry(ai).or_insert(0);
+                        *slot = slot.checked_add(cnt).ok_or_else(|| {
+                            ChemError::new("Deuterium count overflow in InChI /i layer")
+                        })?;
+                    }
+                    b'T' => {
+                        let slot = iso.t_counts.entry(ai).or_insert(0);
+                        *slot = slot.checked_add(cnt).ok_or_else(|| {
+                            ChemError::new("Tritium count overflow in InChI /i layer")
+                        })?;
+                    }
+                    b'H' => {
+                        let slot = iso.h_counts.entry(ai).or_insert(0);
+                        *slot = slot.checked_add(cnt).ok_or_else(|| {
+                            ChemError::new("Protium count overflow in InChI /i layer")
+                        })?;
+                    }
+                    _ => unreachable!(),
+                }
+                saw_spec = true;
+            }
+
+            if !saw_spec {
+                return Err(ChemError::new(format!(
+                    "Missing isotope specifier in InChI /i token '{tok}'"
+                )));
+            }
+        }
+    }
+
+    if !exch_h_s.is_empty() {
+        parse_exch_h_iso_str(exch_h_s, &mut iso, comp_idx)?;
+    }
+
+    Ok(iso)
+}
+
+fn parse_exch_h_iso_str(
+    s: &str,
+    iso: &mut InchiCompIsotopes,
+    comp_idx: usize,
+) -> Result<(), ChemError> {
+    if s.is_empty() {
+        return Err(ChemError::new(format!(
+            "Empty isotopic exchangeable-H sublayer in component {}",
+            comp_idx + 1
+        )));
+    }
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let tag = bytes[pos];
+        if !matches!(tag, b'D' | b'T' | b'H') {
+            return Err(ChemError::new(format!(
+                "Invalid character '{}' in isotopic exchangeable-H layer '{s}'",
+                tag as char
+            )));
+        }
+        pos += 1;
+        let cnt_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let cnt: u8 = if pos > cnt_start {
+            let c = s[cnt_start..pos].parse::<u8>().map_err(|_| {
+                ChemError::new(format!("Invalid exchangeable isotope H count in '{s}'"))
+            })?;
+            if c == 0 {
+                return Err(ChemError::new(format!(
+                    "Zero exchangeable isotope H count in '{s}'"
+                )));
+            }
+            c
+        } else {
+            1
+        };
+        match tag {
+            b'D' => {
+                iso.exch_d = iso.exch_d.checked_add(cnt).ok_or_else(|| {
+                    ChemError::new("Exchangeable deuterium count overflow in InChI")
+                })?;
+            }
+            b'T' => {
+                iso.exch_t = iso.exch_t.checked_add(cnt).ok_or_else(|| {
+                    ChemError::new("Exchangeable tritium count overflow in InChI")
+                })?;
+            }
+            b'H' => {}
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+/// Apply fixed-H section (`/f`) formula, hydrogen, charge, stereo, and isotope overrides.
+#[allow(clippy::too_many_arguments)]
+fn apply_inchi_fixed_h_section(
+    parsed_comps: &mut [InchiComponentData],
+    m_flags: &mut [bool],
+    skip_p_shift: &mut bool,
+    f_formula: &str,
+    f_h_layer: Option<&str>,
+    f_q_layer: Option<&str>,
+    f_b_layer: Option<&str>,
+    f_t_layer: Option<&str>,
+    f_m_layer: Option<&str>,
+    f_i_layer: Option<&str>,
+    f_i_h_layer: Option<&str>,
+) -> Result<(), ChemError> {
+    let n_comp = parsed_comps.len();
+
+    // Optional formula override in `/f<formula>`.
+    let mut f_formula_h: Vec<Option<usize>> = vec![None; n_comp];
+    if !f_formula.is_empty() {
+        let f_comps = parse_inchi_formula(f_formula)?;
+        if f_comps.len() != n_comp {
+            return Err(ChemError::new(format!(
+                "Fixed-H '/f' formula component count ({}) does not match main formula ({n_comp})",
+                f_comps.len()
+            )));
+        }
+        for (ci, fc) in f_comps.iter().enumerate() {
+            if fc.heavy_z != parsed_comps[ci].heavy_z {
+                return Err(ChemError::new(format!(
+                    "Fixed-H '/f' heavy atoms do not match main formula in component {}",
+                    ci + 1
+                )));
+            }
+            f_formula_h[ci] = Some(fc.h_count);
+        }
+        // Formula override supersedes main-layer protonation shift `/p`.
+        *skip_p_shift = true;
+    }
+
+    // Optional fixed-H `/q` override.
+    if let Some(fq) = f_q_layer {
+        if fq.is_empty() {
+            return Err(ChemError::new("Empty fixed-H charge layer '/q'"));
+        }
+        let fq_parts = split_inchi_components(fq, n_comp, "/f/q")?;
+        for (ci, qs) in fq_parts.iter().enumerate() {
+            if qs.is_empty() {
+                continue;
+            }
+            let q = qs.parse::<i32>().map_err(|_| {
+                ChemError::new(format!(
+                    "Invalid fixed-H charge '{qs}' for component {}",
+                    ci + 1
+                ))
+            })?;
+            if q.abs() > 15 {
+                return Err(ChemError::new(format!(
+                    "Fixed-H charge '{qs}' out of supported range -15..=15"
+                )));
+            }
+            parsed_comps[ci].charge = q;
+            parsed_comps[ci].has_fixed_h_override = true;
+        }
+        *skip_p_shift = true;
+    }
+
+    // Optional fixed-H `/h` override.
+    if let Some(fh) = f_h_layer {
+        if fh.is_empty() {
+            return Err(ChemError::new("Empty fixed-H hydrogen layer '/h'"));
+        }
+        let fh_parts = split_inchi_components(fh, n_comp, "/f/h")?;
+        for (ci, hs) in fh_parts.iter().enumerate() {
+            if hs.is_empty() {
+                // If formula override changed H count to match main fixed_h, drop mobile groups.
+                if let Some(target_h) = f_formula_h[ci] {
+                    let main_fixed_sum: usize =
+                        parsed_comps[ci].fixed_h.iter().map(|&x| x as usize).sum();
+                    if main_fixed_sum == target_h {
+                        parsed_comps[ci].mobile_groups.clear();
+                        parsed_comps[ci].formula_h = target_h;
+                        parsed_comps[ci].has_fixed_h_override = true;
+                    } else if parsed_comps[ci].heavy_z.len() == 1
+                        && target_h == 0
+                        && parsed_comps[ci].fixed_h[0] > 0
+                        && parsed_comps[ci].charge < 0
+                    {
+                        // Deprotonated single-heavy-atom acid (e.g., ClH -> Cl /q-1).
+                        parsed_comps[ci].fixed_h[0] = 0;
+                        parsed_comps[ci].mobile_groups.clear();
+                        parsed_comps[ci].formula_h = 0;
+                        parsed_comps[ci].has_fixed_h_override = true;
+                    } else if parsed_comps[ci].formula_h != target_h {
+                        return Err(ChemError::new(format!(
+                            "Fixed-H formula H count ({target_h}) mismatch in component {}",
+                            ci + 1
+                        )));
+                    }
+                }
+                continue;
+            }
+            let n_heavy = parsed_comps[ci].heavy_z.len();
+            if n_heavy == 0 {
+                return Err(ChemError::new(format!(
+                    "Unexpected fixed-H '/h{hs}' for pure-hydrogen component {}",
+                    ci + 1
+                )));
+            }
+            let (fh_vec, fh_mobile) = parse_inchi_fixed_h_tokens(hs, n_heavy, ci)?;
+            if !fh_mobile.is_empty() {
+                return Err(ChemError::new(format!(
+                    "Mobile-H group not allowed inside fixed-H '/f/h{hs}' for component {}",
+                    ci + 1
+                )));
+            }
+            let fh_sum: usize = fh_vec.iter().map(|&x| x as usize).sum();
+            let main_fixed_sum: usize = parsed_comps[ci].fixed_h.iter().map(|&x| x as usize).sum();
+            let main_mobile_sum: usize = parsed_comps[ci]
+                .mobile_groups
+                .iter()
+                .map(|g| g.h_count as usize)
+                .sum();
+
+            if let Some(target_h) = f_formula_h[ci] {
+                if main_fixed_sum + fh_sum == target_h {
+                    for (dst, &add) in parsed_comps[ci].fixed_h.iter_mut().zip(fh_vec.iter()) {
+                        *dst = dst.checked_add(add).ok_or_else(|| {
+                            ChemError::new("Hydrogen count overflow in fixed-H '/f/h'")
+                        })?;
+                    }
+                    parsed_comps[ci].mobile_groups.clear();
+                    parsed_comps[ci].formula_h = target_h;
+                    parsed_comps[ci].has_fixed_h_override = true;
+                } else if fh_sum == target_h {
+                    parsed_comps[ci].fixed_h = fh_vec;
+                    parsed_comps[ci].mobile_groups.clear();
+                    parsed_comps[ci].formula_h = target_h;
+                    parsed_comps[ci].has_fixed_h_override = true;
+                } else {
+                    return Err(ChemError::new(format!(
+                        "Fixed-H '/f/h{hs}' count ({fh_sum}) does not reconcile with formula H count ({target_h}) in component {}",
+                        ci + 1
+                    )));
+                }
+            } else if fh_sum == main_mobile_sum {
+                // Standard IUPAC fixed-H rule: `/f/h` fixes the main-layer mobile H onto specific atoms.
+                for (dst, &add) in parsed_comps[ci].fixed_h.iter_mut().zip(fh_vec.iter()) {
+                    *dst = dst.checked_add(add).ok_or_else(|| {
+                        ChemError::new("Hydrogen count overflow in fixed-H '/f/h'")
+                    })?;
+                }
+                parsed_comps[ci].mobile_groups.clear();
+                parsed_comps[ci].has_fixed_h_override = true;
+            } else if fh_sum == main_fixed_sum + main_mobile_sum {
+                // Full per-atom fixed-H specification.
+                parsed_comps[ci].fixed_h = fh_vec;
+                parsed_comps[ci].mobile_groups.clear();
+                parsed_comps[ci].has_fixed_h_override = true;
+            } else {
+                return Err(ChemError::new(format!(
+                    "Fixed-H '/f/h{hs}' count ({fh_sum}) does not match mobile H ({main_mobile_sum}) or total H ({}) in component {}",
+                    main_fixed_sum + main_mobile_sum,
+                    ci + 1
+                )));
+            }
+        }
+    } else if f_formula_h.iter().any(|x| x.is_some()) {
+        // Formula override without `/f/h` (e.g. acetate `/fC2H3O2/q-1`).
+        for (ci, target_opt) in f_formula_h.iter().enumerate() {
+            if let Some(target_h) = *target_opt {
+                let main_fixed_sum: usize =
+                    parsed_comps[ci].fixed_h.iter().map(|&x| x as usize).sum();
+                if main_fixed_sum == target_h {
+                    parsed_comps[ci].mobile_groups.clear();
+                    parsed_comps[ci].formula_h = target_h;
+                    parsed_comps[ci].has_fixed_h_override = true;
+                } else if parsed_comps[ci].formula_h != target_h {
+                    return Err(ChemError::new(format!(
+                        "Fixed-H formula H count ({target_h}) requires '/f/h' in component {}",
+                        ci + 1
+                    )));
+                }
+            }
+        }
+    }
+
+    // Optional fixed-H stereo overrides.
+    if let Some(fb) = f_b_layer {
+        let fb_parts = split_inchi_components(fb, n_comp, "/f/b")?;
+        for (ci, bs) in fb_parts.iter().enumerate() {
+            if !bs.is_empty() {
+                parsed_comps[ci].double_stereo =
+                    parse_inchi_b_layer(bs, parsed_comps[ci].heavy_z.len(), ci)?;
+            }
+        }
+    }
+    if let Some(ft) = f_t_layer {
+        let ft_parts = split_inchi_components(ft, n_comp, "/f/t")?;
+        for (ci, ts) in ft_parts.iter().enumerate() {
+            if !ts.is_empty() {
+                parsed_comps[ci].tet_stereo =
+                    parse_inchi_t_layer(ts, parsed_comps[ci].heavy_z.len(), ci)?;
+            }
+        }
+    }
+    if let Some(fm) = f_m_layer {
+        let fm_flags = parse_inchi_m_layer_for_tet(fm, parsed_comps, false)?;
+        m_flags.copy_from_slice(&fm_flags);
+    }
+
+    // Optional fixed-H isotopic layer override.
+    if let Some(fi) = f_i_layer {
+        let fi_parts = split_inchi_components(fi, n_comp, "/f/i")?;
+        let fih_parts = split_inchi_components(f_i_h_layer.unwrap_or(""), n_comp, "/f/i/h")?;
+        for ci in 0..n_comp {
+            if !fi_parts[ci].is_empty() || !fih_parts[ci].is_empty() {
+                let parsed_iso = parse_inchi_comp_isotopes(
+                    fi_parts[ci],
+                    fih_parts[ci],
+                    &parsed_comps[ci].heavy_z,
+                    parsed_comps[ci].formula_h,
+                    ci,
+                )?;
+                if parsed_comps[ci].isotopes.is_empty() {
+                    parsed_comps[ci].isotopes = parsed_iso;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Parse fixed-H `/f/h` tokens without enforcing total-formula match (caller reconciles delta vs total).
+fn parse_inchi_fixed_h_tokens(
+    s: &str,
+    n_heavy: usize,
+    comp_idx: usize,
+) -> Result<(Vec<u8>, Vec<InchiMobileGroup>), ChemError> {
+    let mut fixed_h: Vec<Option<u8>> = vec![None; n_heavy];
+    let mut pending_atoms: Vec<usize> = Vec::new();
+    if s.ends_with(',') {
+        return Err(ChemError::new(format!(
+            "Trailing ',' in fixed-H '/f/h{s}' for component {}",
+            comp_idx + 1
+        )));
+    }
+    for tok in s.split(',') {
+        if tok.is_empty() {
+            return Err(ChemError::new("Empty token in InChI /f/h layer"));
+        }
+        if tok.contains('(') || tok.contains(')') {
+            return Err(ChemError::new(format!(
+                "Mobile-H group '{tok}' is not valid in fixed-H '/f/h' layer"
+            )));
+        }
+        if let Some((atom_part, h_part)) = tok.split_once('H') {
+            if atom_part.is_empty() {
+                return Err(ChemError::new(format!(
+                    "Missing atom index before 'H' in InChI /f/h token '{tok}'"
+                )));
+            }
+            pending_atoms.extend(parse_atom_or_range(atom_part, n_heavy, "/f/h")?);
+            let h_count: u8 = if h_part.is_empty() {
+                1
+            } else {
+                h_part.parse::<u8>().map_err(|_| {
+                    ChemError::new(format!("Invalid fixed-H count '{h_part}' in '{tok}'"))
+                })?
+            };
+            for idx in pending_atoms.drain(..) {
+                if let Some(prev) = fixed_h[idx] {
+                    if prev != h_count {
+                        return Err(ChemError::new(format!(
+                            "Conflicting fixed-H counts for atom {} in InChI /f/h layer",
+                            idx + 1
+                        )));
+                    }
+                }
+                fixed_h[idx] = Some(h_count);
+            }
+        } else {
+            pending_atoms.extend(parse_atom_or_range(tok, n_heavy, "/f/h")?);
+        }
+    }
+    if !pending_atoms.is_empty() {
+        return Err(ChemError::new(
+            "Fixed-H atom list missing trailing 'H' in InChI /f/h layer",
+        ));
+    }
+    Ok((
+        fixed_h.into_iter().map(|x| x.unwrap_or(0)).collect(),
+        Vec::new(),
+    ))
 }
 
 /// Check if an atom is a terminal (`deg == 1`) heavy atom attached to `parent` with no fixed H.
@@ -2949,12 +3734,20 @@ fn assign_inchi_protonation(
     }
 }
 
-/// Standard valence targets for `(z, formal_charge)`.
+/// Standard valence targets for `(z, formal_charge)` across main-group and noble-gas elements.
 fn inchi_base_valences(z: u8, charge: i8) -> &'static [u8] {
     match z {
         1 => match charge {
             0 => &[1],
             -1 | 1 => &[0],
+            _ => &[],
+        },
+        2 | 10 | 18 | 86 => match charge {
+            0 => &[0],
+            _ => &[],
+        },
+        36 | 54 => match charge {
+            0 => &[0],
             _ => &[],
         },
         5 => match charge {
@@ -2985,24 +3778,24 @@ fn inchi_base_valences(z: u8, charge: i8) -> &'static [u8] {
             0 => &[1],
             _ => &[],
         },
-        14 => match charge {
+        14 | 32 | 50 | 82 => match charge {
             -1 | 1 => &[3],
             0 => &[4],
             _ => &[],
         },
-        15 | 33 => match charge {
+        15 | 33 | 51 => match charge {
             -1 => &[2, 4],
             0 => &[3, 5],
             1 => &[4],
             _ => &[],
         },
-        16 | 34 => match charge {
+        16 | 34 | 52 => match charge {
             -1 => &[1, 3, 5],
             0 => &[2, 4, 6],
             1 => &[3, 5],
             _ => &[],
         },
-        17 | 35 | 53 => match charge {
+        17 | 35 | 53 | 85 => match charge {
             -1 => &[0],
             0 => &[1],
             1 => &[2],
@@ -3013,9 +3806,9 @@ fn inchi_base_valences(z: u8, charge: i8) -> &'static [u8] {
 }
 
 /// Build allowed valence list for each atom with tiered escalation:
-/// - `allow_hypervalent = false`: strictly lowest standard neutral valence (`S=2, P=3, Cl/Br/I=1, N=3`).
-/// - `allow_hypervalent = true`: permits hypervalent `S/Se (4,6)`, `P/As (5)`, `Cl/Br/I (3,5,7)` ONLY
-///   when bonded to electronegative heteroatoms (`O, F, N, Cl, S`).
+/// - `allow_hypervalent = false`: strictly lowest standard neutral valence (`S/Se/Te=2, P/As/Sb=3, Cl/Br/I/At=1, N=3, Xe/Kr=0`).
+/// - `allow_hypervalent = true`: permits hypervalent `S/Se/Te (4,6)`, `P/As/Sb (5)`, `Cl/Br/I/At (3,5,7)`,
+///   and `Xe/Kr` oxides/fluorides ONLY when bonded to electronegative heteroatoms (`O, F, N, Cl, S`).
 /// - `allow_pent_n = true`: additionally permits pentavalent neutral `N=5` ONLY when bonded to a
 ///   terminal uncharged `O` or in an `N-N-N` azide motif (normalized to `[N+]-[O-]`/`[N+]=[N-]`).
 fn build_allowed_valences_tiered(
@@ -3045,21 +3838,34 @@ fn build_allowed_valences_tiered(
                 symbol_from_atomic_number(z)
             )));
         }
-        let mut vals =
-            if !allow_hypervalent && q == 0 && matches!(z, 15 | 16 | 33 | 34 | 17 | 35 | 53) {
-                vec![base[0]]
-            } else if q == 0 && matches!(z, 15 | 16 | 33 | 34) {
-                let has_het = adj[i]
-                    .iter()
-                    .any(|&nb| matches!(heavy_z[nb], 7 | 8 | 9 | 16 | 17 | 35 | 53));
-                if has_het {
-                    base.to_vec()
-                } else {
-                    vec![base[0]]
-                }
-            } else {
+        let mut vals = if !allow_hypervalent
+            && q == 0
+            && matches!(z, 15 | 16 | 33 | 34 | 51 | 52 | 17 | 35 | 53 | 85)
+        {
+            vec![base[0]]
+        } else if q == 0 && matches!(z, 15 | 16 | 33 | 34 | 51 | 52) {
+            let has_het = adj[i]
+                .iter()
+                .any(|&nb| matches!(heavy_z[nb], 7 | 8 | 9 | 16 | 17 | 35 | 53));
+            if has_het {
                 base.to_vec()
-            };
+            } else {
+                vec![base[0]]
+            }
+        } else {
+            base.to_vec()
+        };
+
+        if allow_hypervalent && q == 0 && matches!(z, 36 | 54) {
+            let has_ox_f = adj[i].iter().any(|&nb| matches!(heavy_z[nb], 8 | 9));
+            if has_ox_f {
+                if z == 54 {
+                    vals.extend_from_slice(&[2, 4, 6, 8]);
+                } else {
+                    vals.push(2);
+                }
+            }
+        }
 
         if allow_pent_n && z == 7 && q == 0 {
             let has_term_o = adj[i].iter().any(|&nb| {
@@ -3074,7 +3880,7 @@ fn build_allowed_valences_tiered(
             if has_term_o || is_azide_mid {
                 vals.push(5);
             }
-        } else if allow_hypervalent && matches!(z, 17 | 35 | 53) && q == 0 {
+        } else if allow_hypervalent && matches!(z, 17 | 35 | 53 | 85) && q == 0 {
             let has_ox_f = adj[i].iter().any(|&nb| matches!(heavy_z[nb], 8 | 9));
             if has_ox_f && adj[i].len() + h_counts[i] as usize > 1 {
                 vals.extend_from_slice(&[3, 5, 7]);
@@ -3501,8 +4307,9 @@ fn normalize_pentavalent_nitrogen(
     let _ = edges;
 }
 
-/// Resolve per-atom `(h_counts, charges, bond_orders)` for a single InChI component, failing closed
-/// on any ambiguous mobile-H tautomerism or ambiguous charge placement.
+/// Resolve per-atom `(h_counts, charges, bond_orders)` for a single InChI component, using
+/// deterministic canonical chemical-preference selection for mobile-H tautomers and failing closed
+/// on atomic hydrogen, unsatisfiable valence, or invalid isotope/stereo specifications.
 fn solve_inchi_component(
     comp: &InchiComponentData,
     invert_tet: bool,
@@ -3510,23 +4317,93 @@ fn solve_inchi_component(
 ) -> Result<Molecule, ChemError> {
     let n = comp.heavy_z.len();
 
-    // Pure-hydrogen component (`H2` or `H+` / `H-`).
+    // Pure-hydrogen component (`H2` or `H+` / `H-`). Reject neutral atomic hydrogen radical `H`.
     if n == 0 {
+        if comp.formula_h == 1 && comp.charge == 0 {
+            return Err(ChemError::new(
+                "Atomic hydrogen radical ('H') cannot be imported as a neutral closed-shell molecule — paste SMILES '[H]' instead",
+            ));
+        }
         let mut m = Molecule::new();
         if comp.formula_h == 2 && comp.charge == 0 {
             let mut h1 = Atom::new("H");
             h1.explicit_hydrogens = Some(0);
             let mut h2 = Atom::new("H");
             h2.explicit_hydrogens = Some(0);
+            // Apply isotopic overrides for H2 (e.g., `1D`, `1D2`, `1D,2D`, `1+1`, `1+1D`, `1+1,2+1`).
+            if let Some(&iso0) = comp.isotopes.heavy_iso.get(&0) {
+                h1.isotope = Some(iso0);
+            }
+            if let Some(&iso1) = comp.isotopes.heavy_iso.get(&1) {
+                h2.isotope = Some(iso1);
+            }
+            let d_total: usize = comp.isotopes.d_counts.values().map(|&c| c as usize).sum();
+            let t_total: usize = comp.isotopes.t_counts.values().map(|&c| c as usize).sum();
+            if d_total + t_total > 2 {
+                return Err(ChemError::new(
+                    "Too many deuterium/tritium atoms specified for H2 in InChI /i layer",
+                ));
+            }
+            let mut slots = [h1.isotope, h2.isotope];
+            // Place explicit atom-indexed D/T first.
+            for (&ai, &dc) in &comp.isotopes.d_counts {
+                if dc == 1 && ai < 2 && slots[ai].is_none() {
+                    slots[ai] = Some(2);
+                } else {
+                    let mut rem = dc;
+                    for slot in &mut slots {
+                        if rem > 0 && slot.is_none() {
+                            *slot = Some(2);
+                            rem -= 1;
+                        }
+                    }
+                    if rem > 0 {
+                        return Err(ChemError::new(
+                            "Conflicting deuterium counts for H2 in InChI /i layer",
+                        ));
+                    }
+                }
+            }
+            for (&ai, &tc) in &comp.isotopes.t_counts {
+                if tc == 1 && ai < 2 && slots[ai].is_none() {
+                    slots[ai] = Some(3);
+                } else {
+                    let mut rem = tc;
+                    for slot in &mut slots {
+                        if rem > 0 && slot.is_none() {
+                            *slot = Some(3);
+                            rem -= 1;
+                        }
+                    }
+                    if rem > 0 {
+                        return Err(ChemError::new(
+                            "Conflicting tritium counts for H2 in InChI /i layer",
+                        ));
+                    }
+                }
+            }
+            h1.isotope = slots[0];
+            h2.isotope = slots[1];
             let a = m.add_atom(h1);
             let b = m.add_atom(h2);
             m.add_bond(a, b, BondKind::Single);
             return Ok(m);
         }
-        if comp.formula_h == 1 && comp.charge.abs() <= 1 {
+        if comp.formula_h == 1 && comp.charge.abs() == 1 {
             let mut h1 = Atom::new("H");
             h1.explicit_hydrogens = Some(0);
             h1.formal_charge = comp.charge as i8;
+            if let Some(&iso0) = comp.isotopes.heavy_iso.get(&0) {
+                h1.isotope = Some(iso0);
+            } else if comp.isotopes.d_counts.get(&0).copied().unwrap_or(0) == 1 {
+                h1.isotope = Some(2);
+            } else if comp.isotopes.t_counts.get(&0).copied().unwrap_or(0) == 1 {
+                h1.isotope = Some(3);
+            } else if !comp.isotopes.d_counts.is_empty() || !comp.isotopes.t_counts.is_empty() {
+                return Err(ChemError::new(
+                    "Invalid isotope count for monatomic hydrogen ion in InChI /i layer",
+                ));
+            }
             m.add_atom(h1);
             return Ok(m);
         }
@@ -3543,59 +4420,132 @@ fn solve_inchi_component(
         let mut m = Molecule::new();
         let mut atom = Atom::new(symbol_from_atomic_number(comp.heavy_z[0]));
         atom.formal_charge = comp.charge as i8;
-        let h = comp.fixed_h[0] + comp.mobile_groups.iter().map(|g| g.h_count).sum::<u8>();
-        atom.explicit_hydrogens = Some(h);
-        // Validate standard valence for non-metal single atoms.
-        if !is_metal(comp.heavy_z[0]) {
-            let _ = solve_bond_orders(&comp.heavy_z, &[atom.formal_charge], &[], &[h])?;
+        if let Some(&iso0) = comp.isotopes.heavy_iso.get(&0) {
+            atom.isotope = Some(iso0);
         }
-        m.add_atom(atom);
+        let total_h = comp.fixed_h[0] + comp.mobile_groups.iter().map(|g| g.h_count).sum::<u8>();
+        // Validate standard valence for non-metal single atoms (and main-group covalent metals).
+        if !is_metal(comp.heavy_z[0]) || is_main_group_covalent_metal(comp.heavy_z[0]) {
+            let _ = solve_bond_orders(&comp.heavy_z, &[atom.formal_charge], &[], &[total_h])?;
+        }
+        let d_cnt = comp.isotopes.d_counts.get(&0).copied().unwrap_or(0) + comp.isotopes.exch_d;
+        let t_cnt = comp.isotopes.t_counts.get(&0).copied().unwrap_or(0) + comp.isotopes.exch_t;
+        if d_cnt.saturating_add(t_cnt) > total_h {
+            return Err(ChemError::new(format!(
+                "Isotope D/T count ({}) exceeds available hydrogens ({total_h}) on atom 1",
+                d_cnt.saturating_add(t_cnt)
+            )));
+        }
+        if let Some(&hc) = comp.isotopes.h_counts.get(&0) {
+            if hc + d_cnt + t_cnt > total_h {
+                return Err(ChemError::new(
+                    "Isotope H/D/T count exceeds available hydrogens on atom 1",
+                ));
+            }
+        }
+        atom.explicit_hydrogens = Some(total_h - d_cnt - t_cnt);
+        let center_idx = m.add_atom(atom);
+        for _ in 0..d_cnt {
+            let mut d = Atom::new("H");
+            d.isotope = Some(2);
+            d.explicit_hydrogens = Some(0);
+            let di = m.add_atom(d);
+            m.add_bond(center_idx, di, BondKind::Single);
+        }
+        for _ in 0..t_cnt {
+            let mut tr = Atom::new("H");
+            tr.isotope = Some(3);
+            tr.explicit_hydrogens = Some(0);
+            let ti = m.add_atom(tr);
+            m.add_bond(center_idx, ti, BondKind::Single);
+        }
         return Ok(m);
     }
 
     // Generate candidate formal-charge vectors for `comp.charge`.
-    let charge_cands = candidate_charge_vectors(comp)?;
+    let mut charge_cands = candidate_charge_vectors(comp)?;
 
-    // Generate candidate H distributions for all mobile-H groups (fail-closed if ambiguous).
-    let h_cands = candidate_h_vectors(comp)?;
+    // Generate heuristic-ranked candidate H distributions for all mobile-H groups.
+    let h_cands = candidate_h_vectors_ranked(comp)?;
 
-    let mut solutions: Vec<(Vec<u8>, Vec<i8>, Vec<u8>)> = Vec::new();
-    let mut best_sym_sig: Option<String> = None;
+    type InchiSolvedCand = (TautomerScore, Vec<u8>, Vec<i8>, Vec<u8>);
+    let mut best_sol: Option<InchiSolvedCand> = None;
+    let mut valid_sols_seen = 0usize;
+    const MAX_VALID_SOLS: usize = 32;
 
-    'outer: for base_charges in &charge_cands {
-        for h_vec in &h_cands {
-            if let Ok((orders, norm_charges)) =
-                solve_bond_orders(&comp.heavy_z, base_charges, &comp.edges, h_vec)
-            {
-                // Canonical isomorphism signature of this candidate solution (fast WL check for symmetry).
-                let sig = candidate_solution_signature(comp, h_vec, &norm_charges, &orders);
-                if let Some(ref first_sig) = best_sym_sig {
-                    if sig != *first_sig {
-                        // Two genuinely distinct (non-isomorphic) valid assignments -> fail-closed!
-                        if !comp.mobile_groups.is_empty() {
-                            return Err(ChemError::new(format!(
-                                "Ambiguous mobile-H tautomerism in component {}",
-                                comp_idx + 1
-                            )));
-                        }
-                        return Err(ChemError::new(format!(
-                            "Ambiguous charge placement in component {}",
-                            comp_idx + 1
-                        )));
-                    }
-                } else {
-                    best_sym_sig = Some(sig);
-                    solutions.push((h_vec.clone(), norm_charges, orders));
-                    // If there's no ambiguity source (no mobile H and neutral single charge candidate), stop early.
+    // For neutral molecules with no neutral solution (e.g., fixed-H zwitterions like glycine),
+    // prepare zwitterionic charge candidates as fallback.
+    let zwitter_fallback = if comp.charge == 0 && comp.has_fixed_h_override {
+        candidate_zwitterion_charge_vectors(comp)
+    } else {
+        Vec::new()
+    };
+
+    let mut tried_zwitter = false;
+    loop {
+        'search: for base_charges in &charge_cands {
+            for h_vec in &h_cands {
+                if let Ok((orders, norm_charges)) =
+                    solve_bond_orders(&comp.heavy_z, base_charges, &comp.edges, h_vec)
+                {
+                    // Fast path when there is no mobile-H tautomer choice and only 1 charge candidate.
                     if comp.mobile_groups.is_empty() && charge_cands.len() == 1 {
-                        break 'outer;
+                        best_sol = Some((
+                            TautomerScore::default(),
+                            h_vec.clone(),
+                            norm_charges,
+                            orders,
+                        ));
+                        break 'search;
+                    }
+
+                    // Reject distinct charge placements when there are NO mobile-H groups and
+                    // multiple non-isomorphic charge placements are equally valid.
+                    if comp.mobile_groups.is_empty() && charge_cands.len() > 1 {
+                        let sig = candidate_solution_signature(comp, h_vec, &norm_charges, &orders);
+                        if let Some((_, ref prev_h, ref prev_q, ref prev_o)) = best_sol {
+                            let prev_sig =
+                                candidate_solution_signature(comp, prev_h, prev_q, prev_o);
+                            if sig != prev_sig {
+                                return Err(ChemError::new(format!(
+                                    "Ambiguous charge placement in component {}",
+                                    comp_idx + 1
+                                )));
+                            }
+                            continue;
+                        }
+                        best_sol = Some((
+                            TautomerScore::default(),
+                            h_vec.clone(),
+                            norm_charges,
+                            orders,
+                        ));
+                        continue;
+                    }
+
+                    let score = tautomer_preference_score(comp, h_vec, &norm_charges, &orders);
+                    let take = match best_sol {
+                        None => true,
+                        Some((ref best_s, _, _, _)) => score < *best_s,
+                    };
+                    if take {
+                        best_sol = Some((score, h_vec.clone(), norm_charges, orders));
+                    }
+                    valid_sols_seen += 1;
+                    if valid_sols_seen >= MAX_VALID_SOLS {
+                        break 'search;
                     }
                 }
             }
         }
+        if best_sol.is_some() || tried_zwitter || zwitter_fallback.is_empty() {
+            break;
+        }
+        tried_zwitter = true;
+        charge_cands = zwitter_fallback.clone();
     }
 
-    let Some((h_vec, norm_charges, orders)) = solutions.into_iter().next() else {
+    let Some((_, mut h_vec, norm_charges, orders)) = best_sol else {
         return Err(ChemError::new(format!(
             "Unsatisfiable standard valence for component {} in InChI",
             comp_idx + 1
@@ -3607,6 +4557,9 @@ fn solve_inchi_component(
     for i in 0..n {
         let mut atom = Atom::new(symbol_from_atomic_number(comp.heavy_z[i]));
         atom.formal_charge = norm_charges[i];
+        if let Some(&iso_mass) = comp.isotopes.heavy_iso.get(&i) {
+            atom.isotope = Some(iso_mass);
+        }
         atom.explicit_hydrogens = Some(h_vec[i]);
         mol.add_atom(atom);
     }
@@ -3625,7 +4578,109 @@ fn solve_inchi_component(
         mol.add_bond(u, v, kind);
     }
 
-    // Build adjacency list for stereo reference selection.
+    // Attach explicit deuterium / tritium atoms from `/i` (preserving exact protium count).
+    let mut explicit_d_by_heavy: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut explicit_t_by_heavy: Vec<Vec<usize>> = vec![Vec::new(); n];
+    if !comp.isotopes.is_empty() {
+        // Atom-specific D/T counts first.
+        for i in 0..n {
+            let dc = comp.isotopes.d_counts.get(&i).copied().unwrap_or(0);
+            let tc = comp.isotopes.t_counts.get(&i).copied().unwrap_or(0);
+            let need = dc
+                .checked_add(tc)
+                .ok_or_else(|| ChemError::new("Isotope D+T count overflow in InChI /i layer"))?;
+            if need > h_vec[i] {
+                return Err(ChemError::new(format!(
+                    "Atom {} has {} H, cannot attach {dc} D and {tc} T from InChI /i layer",
+                    i + 1,
+                    h_vec[i]
+                )));
+            }
+            if let Some(&hc) = comp.isotopes.h_counts.get(&i) {
+                if hc.saturating_add(need) > h_vec[i] {
+                    return Err(ChemError::new(format!(
+                        "Atom {} has {} H, incompatible with explicit H/D/T in InChI /i layer",
+                        i + 1,
+                        h_vec[i]
+                    )));
+                }
+            }
+            if need > 0 {
+                h_vec[i] -= need;
+                mol.atoms[i].explicit_hydrogens = Some(h_vec[i]);
+                for _ in 0..dc {
+                    let mut d = Atom::new("H");
+                    d.isotope = Some(2);
+                    d.explicit_hydrogens = Some(0);
+                    let di = mol.add_atom(d);
+                    mol.add_bond(i, di, BondKind::Single);
+                    explicit_d_by_heavy[i].push(di);
+                }
+                for _ in 0..tc {
+                    let mut tr = Atom::new("H");
+                    tr.isotope = Some(3);
+                    tr.explicit_hydrogens = Some(0);
+                    let ti = mol.add_atom(tr);
+                    mol.add_bond(i, ti, BondKind::Single);
+                    explicit_t_by_heavy[i].push(ti);
+                }
+            }
+        }
+
+        // Exchangeable isotopic H (`/i.../hD`, `/i.../hT`): place on mobile-H atoms first,
+        // falling back to heteroatoms (O, N, S) if no mobile-H group exists.
+        let mut exch_d_rem = comp.isotopes.exch_d;
+        let mut exch_t_rem = comp.isotopes.exch_t;
+        if exch_d_rem > 0 || exch_t_rem > 0 {
+            let mut exch_sites: Vec<usize> = Vec::new();
+            for grp in &comp.mobile_groups {
+                for &ai in &grp.atoms {
+                    if !exch_sites.contains(&ai) {
+                        exch_sites.push(ai);
+                    }
+                }
+            }
+            if exch_sites.is_empty() {
+                for (i, &hc) in h_vec.iter().enumerate().take(n) {
+                    if matches!(comp.heavy_z[i], 7 | 8 | 16) && hc > 0 {
+                        exch_sites.push(i);
+                    }
+                }
+            }
+            for ai in exch_sites {
+                while exch_d_rem > 0 && h_vec[ai] > 0 {
+                    h_vec[ai] -= 1;
+                    mol.atoms[ai].explicit_hydrogens = Some(h_vec[ai]);
+                    let mut d = Atom::new("H");
+                    d.isotope = Some(2);
+                    d.explicit_hydrogens = Some(0);
+                    let di = mol.add_atom(d);
+                    mol.add_bond(ai, di, BondKind::Single);
+                    explicit_d_by_heavy[ai].push(di);
+                    exch_d_rem -= 1;
+                }
+                while exch_t_rem > 0 && h_vec[ai] > 0 {
+                    h_vec[ai] -= 1;
+                    mol.atoms[ai].explicit_hydrogens = Some(h_vec[ai]);
+                    let mut tr = Atom::new("H");
+                    tr.isotope = Some(3);
+                    tr.explicit_hydrogens = Some(0);
+                    let ti = mol.add_atom(tr);
+                    mol.add_bond(ai, ti, BondKind::Single);
+                    explicit_t_by_heavy[ai].push(ti);
+                    exch_t_rem -= 1;
+                }
+            }
+            if exch_d_rem > 0 || exch_t_rem > 0 {
+                return Err(ChemError::new(format!(
+                    "Insufficient exchangeable hydrogens for isotopic '/i/h' in component {}",
+                    comp_idx + 1
+                )));
+            }
+        }
+    }
+
+    // Build heavy-atom adjacency list for stereo reference selection.
     let mut adj = vec![Vec::new(); n];
     for &(u, v) in &comp.edges {
         adj[u].push(v);
@@ -3633,9 +4688,12 @@ fn solve_inchi_component(
     }
 
     // Apply `/b` double-bond stereochemistry (IUPAC InChI Technical Manual §IV.2.3).
-    // `+` means highest-numbered heavy substituents on each end are TRANS (opposite sides);
-    // `-` means CIS (same side).
-    for &(a, b, parity) in &comp.double_stereo {
+    // Apply isotopic `/i/b` after main `/b` so isotopic stereochemistry refines/overrides.
+    for &(a, b, parity) in comp
+        .double_stereo
+        .iter()
+        .chain(comp.iso_double_stereo.iter())
+    {
         let Some(bi) = mol.find_bond(a, b) else {
             return Err(ChemError::new(format!(
                 "InChI /b bond {}-{} not found in connectivity layer",
@@ -3654,11 +4712,19 @@ fn solve_inchi_component(
             mol.bonds[bi].double_geometry = DoubleBondGeometry::Either;
             continue;
         }
-        let ref_a = adj[a].iter().copied().filter(|&x| x != b).max();
-        let ref_b = adj[b].iter().copied().filter(|&x| x != a).max();
-        let (Some(ra), Some(rb)) = (ref_a, ref_b) else {
+        // Highest-numbered heavy substituent on each end; if none (e.g., CHD=CHD), fall back to T > D.
+        let pick_ref = |end: usize, other: usize| -> Option<usize> {
+            adj[end]
+                .iter()
+                .copied()
+                .filter(|&x| x != other)
+                .max()
+                .or_else(|| explicit_t_by_heavy[end].last().copied())
+                .or_else(|| explicit_d_by_heavy[end].last().copied())
+        };
+        let (Some(ra), Some(rb)) = (pick_ref(a, b), pick_ref(b, a)) else {
             return Err(ChemError::new(format!(
-                "InChI /b bond {}-{} lacks heavy-atom reference substituents",
+                "InChI /b bond {}-{} lacks reference substituents",
                 a + 1,
                 b + 1
             )));
@@ -3683,48 +4749,56 @@ fn solve_inchi_component(
     }
 
     // Apply `/t` + `/m` tetrahedral stereochemistry (IUPAC InChI Technical Manual §IV.2.4).
-    // Sort neighbors by ascending canonical InChI number (H = 0 / usize::MAX first, LP = usize::MAX - 1 first).
+    // Canonical neighbor order: protium H (usize::MAX) < D < T < heavy atoms (ascending index).
     // Effective parity `-` (after inverting when `m == 1`) means n1->n2->n3 is clockwise when n0 points away.
-    for &(center, parity) in &comp.tet_stereo {
-        if parity == InchiParity::Unknown {
-            mol.atoms[center].parity = None;
-            continue;
-        }
-        let mut heavy_nbs = adj[center].clone();
-        heavy_nbs.sort_unstable();
-        let h_cnt = h_vec[center] as usize;
-        let mut sorted_nbs: Vec<usize> = Vec::with_capacity(4);
-        if h_cnt == 1 {
-            sorted_nbs.push(usize::MAX); // implicit H has canonical index 0 (lowest)
-        } else if h_cnt > 1 {
-            return Err(ChemError::new(format!(
-                "InChI /t stereocenter {} has {} hydrogens",
-                center + 1,
-                h_cnt
-            )));
-        }
-        sorted_nbs.extend(heavy_nbs);
-        if sorted_nbs.len() == 3 {
-            // Trivalent chiral center (e.g., sulfoxide) with lone pair in lowest slot.
-            sorted_nbs.insert(0, usize::MAX - 1);
-        }
-        if sorted_nbs.len() != 4 {
-            return Err(ChemError::new(format!(
-                "InChI /t stereocenter {} has {} substituents (expected 3 or 4)",
-                center + 1,
-                sorted_nbs.len()
-            )));
-        }
-        let eff_minus = match parity {
-            InchiParity::Minus => !invert_tet,
-            InchiParity::Plus => invert_tet,
-            InchiParity::Unknown => unreachable!(),
+    let mut apply_tet =
+        |tet_list: &[(usize, InchiParity)], inv_flag: bool| -> Result<(), ChemError> {
+            for &(center, parity) in tet_list {
+                if parity == InchiParity::Unknown {
+                    mol.atoms[center].parity = None;
+                    continue;
+                }
+                let mut heavy_nbs = adj[center].clone();
+                heavy_nbs.sort_unstable();
+                let h_cnt = h_vec[center] as usize;
+                let mut sorted_nbs: Vec<usize> = Vec::with_capacity(4);
+                if h_cnt == 1 {
+                    sorted_nbs.push(usize::MAX); // implicit protium H has lowest canonical slot
+                } else if h_cnt > 1 {
+                    return Err(ChemError::new(format!(
+                        "InChI /t stereocenter {} has {} hydrogens",
+                        center + 1,
+                        h_cnt
+                    )));
+                }
+                sorted_nbs.extend_from_slice(&explicit_d_by_heavy[center]);
+                sorted_nbs.extend_from_slice(&explicit_t_by_heavy[center]);
+                sorted_nbs.extend(heavy_nbs);
+                if sorted_nbs.len() == 3 {
+                    // Trivalent chiral center (e.g., sulfoxide) with lone pair in lowest slot.
+                    sorted_nbs.insert(0, usize::MAX - 1);
+                }
+                if sorted_nbs.len() != 4 {
+                    return Err(ChemError::new(format!(
+                        "InChI /t stereocenter {} has {} substituents (expected 3 or 4)",
+                        center + 1,
+                        sorted_nbs.len()
+                    )));
+                }
+                let eff_minus = match parity {
+                    InchiParity::Minus => !inv_flag,
+                    InchiParity::Plus => inv_flag,
+                    InchiParity::Unknown => unreachable!(),
+                };
+                mol.atoms[center].parity = Some(TetrahedralParity {
+                    neighbors: [sorted_nbs[1], sorted_nbs[2], sorted_nbs[3], sorted_nbs[0]],
+                    clockwise: eff_minus,
+                });
+            }
+            Ok(())
         };
-        mol.atoms[center].parity = Some(TetrahedralParity {
-            neighbors: [sorted_nbs[1], sorted_nbs[2], sorted_nbs[3], sorted_nbs[0]],
-            clockwise: eff_minus,
-        });
-    }
+    apply_tet(&comp.tet_stereo, invert_tet)?;
+    apply_tet(&comp.iso_tet_stereo, comp.iso_invert_tet)?;
 
     // Mirror `parse_smiles`: mark any stereogenic double bond omitted from `/b` as `Either`
     // so layout-generated 2D coordinates never invent spurious `/` or `\` stereochemistry.
@@ -3738,6 +4812,167 @@ fn solve_inchi_component(
     }
 
     Ok(mol)
+}
+
+/// Deterministic chemical-preference tautomer ranking tuple (smaller = more preferred).
+/// 1. Minimize formal charge separation (`sum |q|`).
+/// 2. Maximize `C=O`, `S=O`, `P=O` double bonds (amides, ureas, lactams, imides, sulfonamides,
+///    2-/4-pyridones, nucleobases, keto preference).
+/// 3. Maximize `C=S`, `P=S` double bonds (thioamides, thioureas, thiocarbanilide).
+/// 4. Maximize aromaticity (favoring aromatic azoles/indazole/purine/adenine over quinonoids).
+/// 5. Maximize exocyclic `-NH2` (favoring amino tautomers over imino tautomers).
+/// 6. Prefer `H` on 5-membered ring `N` over 6-membered ring `N` (purines/adenine).
+/// 7. Deterministic lowest-canonical-index tie-breaker (`h_vec` descending on lowest index).
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct TautomerScore {
+    charge_sep: u32,
+    neg_co_so_po: i32,
+    neg_cs_ps: i32,
+    neg_arom_atoms: i32,
+    neg_benzenoid_rings: i32,
+    neg_exo_nh2: i32,
+    neg_ring5_nh: i32,
+    neg_n_h_total: i32,
+    /// Prefer placing H on lower canonical InChI indices (negated for descending order on low idx).
+    h_tiebreak: Vec<i16>,
+}
+
+fn tautomer_preference_score(
+    comp: &InchiComponentData,
+    h_vec: &[u8],
+    charges: &[i8],
+    orders: &[u8],
+) -> TautomerScore {
+    let n = comp.heavy_z.len();
+    let charge_sep: u32 = charges.iter().map(|&q| q.unsigned_abs() as u32).sum();
+
+    let mut co_so_po = 0i32;
+    let mut cs_ps = 0i32;
+    for (ei, &(u, v)) in comp.edges.iter().enumerate() {
+        if orders[ei] == 2 {
+            let (zu, zv) = (comp.heavy_z[u], comp.heavy_z[v]);
+            if (matches!(zu, 6 | 15 | 16) && zv == 8) || (zu == 8 && matches!(zv, 6 | 15 | 16)) {
+                co_so_po += 1;
+            } else if (matches!(zu, 6 | 15) && zv == 16) || (zu == 16 && matches!(zv, 6 | 15)) {
+                cs_ps += 1;
+            }
+        }
+    }
+
+    // Build lightweight Molecule for aromaticity & ring-size perception.
+    let mut mol = Molecule::new();
+    let mut deg = vec![0usize; n];
+    for i in 0..n {
+        let mut a = Atom::new(symbol_from_atomic_number(comp.heavy_z[i]));
+        a.formal_charge = charges[i];
+        a.explicit_hydrogens = Some(h_vec[i]);
+        mol.add_atom(a);
+    }
+    for (ei, &(u, v)) in comp.edges.iter().enumerate() {
+        deg[u] += 1;
+        deg[v] += 1;
+        let k = match orders[ei] {
+            1 => BondKind::Single,
+            2 => BondKind::Double,
+            3 => BondKind::Triple,
+            _ => BondKind::Single,
+        };
+        mol.add_bond(u, v, k);
+    }
+
+    let arom = perceive_aromaticity(&mol);
+    let arom_atoms: i32 = arom.aromatic_atoms.iter().filter(|&&x| x).count() as i32;
+    let sssr = super::stereo::perceive_sssr(&mol);
+    let mut in_ring5 = vec![false; n];
+    let mut benzenoid_rings = 0i32;
+    for ring in &sssr {
+        if ring.len() == 5 {
+            for &ai in ring {
+                in_ring5[ai] = true;
+            }
+        } else if ring.len() == 6 {
+            // Count 6-membered rings with 3 Kekulé double bonds inside the ring (prefers 1H-indazole over 2H-indazole).
+            let mut dbl = 0usize;
+            for idx in 0..6 {
+                let u = ring[idx];
+                let v = ring[(idx + 1) % 6];
+                if let Some(bi) = mol.find_bond(u, v) {
+                    if mol.bonds[bi].kind == BondKind::Double {
+                        dbl += 1;
+                    }
+                }
+            }
+            if dbl == 3 {
+                benzenoid_rings += 1;
+            }
+        }
+    }
+
+    let mut exo_nh2 = 0i32;
+    let mut ring5_nh = 0i32;
+    let mut n_h_total = 0i32;
+    for i in 0..n {
+        if comp.heavy_z[i] == 7 {
+            n_h_total += h_vec[i] as i32;
+            if deg[i] == 1 && h_vec[i] == 2 {
+                exo_nh2 += 1;
+            }
+            if in_ring5[i] && h_vec[i] >= 1 {
+                ring5_nh += 1;
+            }
+        }
+    }
+
+    let h_tiebreak: Vec<i16> = h_vec.iter().map(|&h| -(h as i16)).collect();
+
+    TautomerScore {
+        charge_sep,
+        neg_co_so_po: -co_so_po,
+        neg_cs_ps: -cs_ps,
+        neg_arom_atoms: -arom_atoms,
+        neg_benzenoid_rings: -benzenoid_rings,
+        neg_exo_nh2: -exo_nh2,
+        neg_ring5_nh: -ring5_nh,
+        neg_n_h_total: -n_h_total,
+        h_tiebreak,
+    }
+}
+
+/// Generate candidate zwitterionic charge vectors for fixed-H neutral molecules
+/// (e.g. glycine zwitterion `[NH3+]CC(=O)[O-]`).
+fn candidate_zwitterion_charge_vectors(comp: &InchiComponentData) -> Vec<Vec<i8>> {
+    let n = comp.heavy_z.len();
+    let mut deg = vec![0usize; n];
+    for &(u, v) in &comp.edges {
+        deg[u] += 1;
+        deg[v] += 1;
+    }
+    let mut pos_sites = Vec::new();
+    let mut neg_sites = Vec::new();
+    for (i, &deg_i) in deg.iter().enumerate().take(n) {
+        let z = comp.heavy_z[i];
+        let min_req = (deg_i + comp.fixed_h[i] as usize) as u8;
+        let neutral_ok = inchi_base_valences(z, 0).iter().any(|&v| v >= min_req);
+        let pos_ok = inchi_base_valences(z, 1).iter().any(|&v| v >= min_req);
+        if !neutral_ok && pos_ok {
+            pos_sites.push(i);
+        } else if matches!(z, 8 | 16) && deg_i == 1 && comp.fixed_h[i] == 0 {
+            neg_sites.push(i);
+        }
+    }
+    if pos_sites.is_empty() || neg_sites.len() < pos_sites.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if pos_sites.len() == 1 {
+        for &ni in &neg_sites {
+            let mut v = vec![0i8; n];
+            v[pos_sites[0]] = 1;
+            v[ni] = -1;
+            out.push(v);
+        }
+    }
+    out
 }
 
 /// Enumerate candidate formal-charge vectors for a multi-atom component with total charge `comp.charge`.
@@ -3829,25 +5064,98 @@ fn candidate_charge_vectors(comp: &InchiComponentData) -> Result<Vec<Vec<i8>>, C
     )))
 }
 
-/// Enumerate candidate H-count vectors across all mobile-H groups, capped to prevent blowup.
-fn candidate_h_vectors(comp: &InchiComponentData) -> Result<Vec<Vec<u8>>, ChemError> {
+/// Enumerate heuristic-ranked candidate H-count vectors across all mobile-H groups,
+/// using per-group chemical-preference sorting and beam combination to avoid exponential blowup.
+fn candidate_h_vectors_ranked(comp: &InchiComponentData) -> Result<Vec<Vec<u8>>, ChemError> {
     if comp.mobile_groups.is_empty() {
         return Ok(vec![comp.fixed_h.clone()]);
     }
 
-    let mut deg = vec![0usize; comp.heavy_z.len()];
+    let n = comp.heavy_z.len();
+    let mut deg = vec![0usize; n];
+    let mut adj = vec![Vec::new(); n];
     for &(u, v) in &comp.edges {
         deg[u] += 1;
         deg[v] += 1;
+        adj[u].push(v);
+        adj[v].push(u);
     }
 
-    let mut results: Vec<Vec<u8>> = vec![comp.fixed_h.clone()];
-    const MAX_CANDS: usize = 256;
+    // Minimum H requested on each atom by explicit atom-indexed `/i` D/T/H specifiers.
+    let mut iso_h_req = vec![0u8; n];
+    for (&ai, &dc) in &comp.isotopes.d_counts {
+        iso_h_req[ai] = iso_h_req[ai].saturating_add(dc);
+    }
+    for (&ai, &tc) in &comp.isotopes.t_counts {
+        iso_h_req[ai] = iso_h_req[ai].saturating_add(tc);
+    }
+    for (&ai, &hc) in &comp.isotopes.h_counts {
+        iso_h_req[ai] = iso_h_req[ai].saturating_add(hc);
+    }
+
+    // Local heuristic cost for adding the k-th mobile H (1-based) to atom `ai` (lower = more eager).
+    let local_h_cost = |ai: usize, cur_total_h: u8| -> i32 {
+        let z = comp.heavy_z[ai];
+        // Strongly reward satisfying explicit atom-indexed isotope D/T/H requirements.
+        let iso_bonus = if cur_total_h <= iso_h_req[ai] {
+            -100
+        } else {
+            0
+        };
+        let base = match z {
+            7 => {
+                if deg[ai] == 1 {
+                    if cur_total_h <= 2 {
+                        0
+                    } else {
+                        100
+                    }
+                } else if cur_total_h <= 1 {
+                    1
+                } else {
+                    40
+                }
+            }
+            8 => {
+                let bonded_to_sp = adj[ai]
+                    .iter()
+                    .any(|&nb| matches!(comp.heavy_z[nb], 15 | 16));
+                let step = if bonded_to_sp { 8 } else { 6 };
+                if cur_total_h <= 1 {
+                    step
+                } else {
+                    step + 24
+                }
+            }
+            16 => {
+                if cur_total_h <= 1 {
+                    7
+                } else {
+                    31
+                }
+            }
+            6 => {
+                if cur_total_h <= 3 {
+                    4
+                } else {
+                    50
+                }
+            }
+            _ => 5 + (cur_total_h as i32) * 10,
+        };
+        base + iso_bonus
+    };
+
+    const MAX_PER_GROUP: usize = 64;
+    const MAX_BEAM: usize = 64;
+    const MAX_RAW_ENUM: usize = 2048;
+
+    let mut beam: Vec<(i32, Vec<u8>)> = vec![(0, comp.fixed_h.clone())];
 
     for grp in &comp.mobile_groups {
-        // Fast exact symmetry reduction: for symmetric terminal mobile-H groups (e.g. -COOH, -SO3H, -PO3H2,
-        // guanidine), assign the canonical sorted distribution directly without redundant permutations.
-        if is_symmetric_terminal_mobile_group(comp, grp) {
+        let grp_has_iso = grp.atoms.iter().any(|&ai| iso_h_req[ai] > 0);
+        // Fast symmetry reduction for symmetric terminal groups without atom-specific `/i` labels.
+        if !grp_has_iso && is_symmetric_terminal_mobile_group(comp, grp) {
             let z = comp.heavy_z[grp.atoms[0]];
             let max_v = match z {
                 8 | 16 => 2usize,
@@ -3855,92 +5163,102 @@ fn candidate_h_vectors(comp: &InchiComponentData) -> Result<Vec<Vec<u8>>, ChemEr
                 _ => 1usize,
             };
             let max_add = max_v.saturating_sub(1); // deg == 1
-            let mut next_results = Vec::new();
-            for cur in results {
-                let mut dists = Vec::new();
-                // Evenly distribute H across symmetric terminal atoms (e.g., guanidine H5 across 3 N -> 2,2,1).
-                let mut rem = grp.h_count as usize;
-                let mut d = vec![0u8; grp.atoms.len()];
-                for slot in &mut d {
-                    let take = rem.min(max_add);
-                    *slot = take as u8;
-                    rem -= take;
-                }
-                if rem == 0 {
-                    // Check if distributing as (2,2,1) vs (3,2,0) differs: if all atoms can accept max_add
-                    // and `h_count == 1` (carboxylic/sulfonic acid), any single slot is identical.
-                    dists.push(d);
-                }
-                if dists.is_empty() {
-                    return Err(ChemError::new(
-                        "Cannot distribute mobile H onto symmetric terminal group",
-                    ));
-                }
-                for d in dists {
-                    let mut nv = cur.clone();
-                    for (&ai, &dh) in grp.atoms.iter().zip(d.iter()) {
-                        nv[ai] += dh;
-                    }
-                    next_results.push(nv);
+            let mut rem = grp.h_count as usize;
+            let mut d = vec![0u8; grp.atoms.len()];
+            for slot in &mut d {
+                let take = rem.min(max_add);
+                *slot = take as u8;
+                rem -= take;
+            }
+            if rem != 0 {
+                return Err(ChemError::new(
+                    "Cannot distribute mobile H onto symmetric terminal group",
+                ));
+            }
+            for (_, vec_h) in &mut beam {
+                for (&ai, &dh) in grp.atoms.iter().zip(d.iter()) {
+                    vec_h[ai] += dh;
                 }
             }
-            results = next_results;
             continue;
         }
 
-        // General mobile-H group: enumerate feasible distributions (capped at MAX_CANDS).
-        let mut group_dists: Vec<Vec<u8>> = Vec::new();
-        let mut cur_d = vec![0u8; grp.atoms.len()];
-        let max_adds: Vec<u8> = grp
-            .atoms
+        // Order atoms in this group by lowest single-H cost first so best distributions are found
+        // immediately even for large mobile-H groups!
+        let mut atom_order: Vec<usize> = (0..grp.atoms.len()).collect();
+        atom_order.sort_by_key(|&pos| {
+            let ai = grp.atoms[pos];
+            (local_h_cost(ai, comp.fixed_h[ai] + 1), ai)
+        });
+        let ordered_atoms: Vec<usize> = atom_order.iter().map(|&pos| grp.atoms[pos]).collect();
+        let max_adds: Vec<u8> = ordered_atoms
             .iter()
             .map(|&ai| {
                 let max_v: u8 = match comp.heavy_z[ai] {
                     6 => 4,
                     7 => 4,
                     8 => 3,
-                    15 => 5,
-                    16 => 6,
+                    14 | 32 | 50 | 82 => 4,
+                    15 | 33 | 51 => 5,
+                    16 | 34 | 52 => 6,
+                    9 | 17 | 35 | 53 | 85 => 1,
+                    2 | 10 | 18 | 36 | 54 | 86 => 0,
                     _ => 2,
                 };
                 max_v.saturating_sub((deg[ai] + comp.fixed_h[ai] as usize) as u8)
             })
             .collect();
-        enumerate_h_dist(
+
+        let mut group_dists: Vec<Vec<u8>> = Vec::new();
+        let mut cur_d = vec![0u8; ordered_atoms.len()];
+        enumerate_h_dist_preferred(
             0,
             grp.h_count,
             &max_adds,
             &mut cur_d,
             &mut group_dists,
-            MAX_CANDS,
+            MAX_RAW_ENUM,
         );
-        if group_dists.len() >= MAX_CANDS {
+        if group_dists.is_empty() {
             return Err(ChemError::new(
-                "Mobile-H group exceeds enumeration cap (ambiguous tautomerism)",
+                "Cannot distribute mobile H within allowed atom valences",
             ));
         }
-        let mut next_results = Vec::new();
-        for cur in results {
-            for d in &group_dists {
-                if next_results.len() >= MAX_CANDS {
-                    return Err(ChemError::new(
-                        "Combined mobile-H groups exceed enumeration cap (ambiguous tautomerism)",
-                    ));
+
+        let mut scored_dists: Vec<(i32, Vec<u8>)> = group_dists
+            .into_iter()
+            .map(|d| {
+                let mut cost = 0i32;
+                for (&ai, &dh) in ordered_atoms.iter().zip(d.iter()) {
+                    for k in 1..=dh {
+                        cost += local_h_cost(ai, comp.fixed_h[ai] + k);
+                    }
                 }
+                (cost, d)
+            })
+            .collect();
+        scored_dists.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        scored_dists.truncate(MAX_PER_GROUP);
+
+        let mut next_beam: Vec<(i32, Vec<u8>)> = Vec::with_capacity(beam.len().min(MAX_BEAM));
+        for (b_cost, cur) in &beam {
+            for (d_cost, d) in &scored_dists {
                 let mut nv = cur.clone();
-                for (&ai, &dh) in grp.atoms.iter().zip(d.iter()) {
+                for (&ai, &dh) in ordered_atoms.iter().zip(d.iter()) {
                     nv[ai] += dh;
                 }
-                next_results.push(nv);
+                next_beam.push((b_cost + d_cost, nv));
             }
         }
-        results = next_results;
+        next_beam.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        next_beam.truncate(MAX_BEAM);
+        beam = next_beam;
     }
 
-    Ok(results)
+    Ok(beam.into_iter().map(|(_, v)| v).collect())
 }
 
-fn enumerate_h_dist(
+fn enumerate_h_dist_preferred(
     idx: usize,
     rem: u8,
     max_adds: &[u8],
@@ -3958,9 +5276,10 @@ fn enumerate_h_dist(
         return;
     }
     let hi = rem.min(max_adds[idx]);
-    for take in 0..=hi {
+    // Try higher counts on earlier (higher-preference) atoms first!
+    for take in (0..=hi).rev() {
         cur[idx] = take;
-        enumerate_h_dist(idx + 1, rem - take, max_adds, cur, out, cap);
+        enumerate_h_dist_preferred(idx + 1, rem - take, max_adds, cur, out, cap);
         if out.len() >= cap {
             return;
         }
