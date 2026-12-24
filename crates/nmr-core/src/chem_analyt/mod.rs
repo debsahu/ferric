@@ -10,6 +10,9 @@
 //!   priority rules; Hanson et al. (2018) *J. Chem. Inf. Model.* 58(9), 1755–1765.
 //! - Regular-polygon ring & BFS substituent 2D layout (original clean-room design).
 
+pub mod conformer_shifts;
+pub mod elucidation;
+pub mod heteronuclei_nmrexp;
 pub mod iupac_naming;
 pub mod jcamp_spec1d;
 pub mod mass_props;
