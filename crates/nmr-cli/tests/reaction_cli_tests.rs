@@ -8,8 +8,8 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nmr_core::reaction_monitor::{
-    synthesize_five_component_reaction, synthesize_temperature_series, synthesize_vtna_pair,
-    SyntheticReactionConfig,
+    synthesize_five_component_reaction, synthesize_stationary_control,
+    synthesize_temperature_series, synthesize_vtna_pair, ReactionSeries, SyntheticReactionConfig,
 };
 use serde_json::Value;
 
@@ -34,15 +34,7 @@ fn run_ferric(args: &[&str]) -> Output {
         .expect("execute ferric")
 }
 
-fn write_stacked_csv(path: &std::path::Path) {
-    let cfg = SyntheticReactionConfig {
-        n_timepoints: 10,
-        duration_s: 600.0,
-        n_points_ppm: 256,
-        noise_sigma: 0.001,
-        ..SyntheticReactionConfig::default()
-    };
-    let (series, _) = synthesize_five_component_reaction(&cfg, 3.0e-3, 1.0e-3);
+fn write_series_csv(path: &std::path::Path, series: &ReactionSeries) {
     let mut csv = String::from("ppm");
     for pt in &series.points {
         csv.push_str(&format!(",{:.1}s", pt.time_s));
@@ -57,6 +49,18 @@ fn write_stacked_csv(path: &std::path::Path) {
         csv.push('\n');
     }
     fs::write(path, csv).expect("write stacked csv");
+}
+
+fn write_stacked_csv(path: &std::path::Path) {
+    let cfg = SyntheticReactionConfig {
+        n_timepoints: 10,
+        duration_s: 600.0,
+        n_points_ppm: 256,
+        noise_sigma: 0.001,
+        ..SyntheticReactionConfig::default()
+    };
+    let (series, _) = synthesize_five_component_reaction(&cfg, 3.0e-3, 1.0e-3);
+    write_series_csv(path, &series);
 }
 
 fn write_stacked_jcamp(path: &std::path::Path) {
@@ -212,6 +216,63 @@ fn test_reaction_file_inputs_csv_jcamp_and_json() {
     );
     let fit_v: Value = serde_json::from_slice(&res.stdout).unwrap();
     assert_eq!(fit_v["best_fit"]["model"], "FirstOrder");
+    assert_eq!(fit_v["trajectories"]["concentration_unit"], "mM");
+    assert_eq!(fit_v["verdict"], "reacting");
+
+    // Without --ref-conc, unit must be "a.u."
+    let res = run_ferric(&[
+        "reaction",
+        "fit",
+        "--in",
+        csv_path.to_str().unwrap(),
+        "--model",
+        "none",
+        "--ref-ppm",
+        "0.0",
+    ]);
+    assert!(
+        res.status.success(),
+        "csv fit --model none failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let none_v: Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert_eq!(none_v["best_fit"]["model"], "NoReaction");
+    assert_eq!(none_v["trajectories"]["concentration_unit"], "a.u.");
+    assert_eq!(none_v["verdict"], "no_reaction_stationary");
+
+    // Stationary control CSV -> auto selects NoReaction with no_reaction_stationary verdict
+    let stat_cfg = SyntheticReactionConfig {
+        n_timepoints: 16,
+        duration_s: 900.0,
+        n_points_ppm: 512,
+        noise_sigma: 0.005,
+        vary_receiver_gain: false,
+        ref_jitter_ppm: 0.0,
+        ..SyntheticReactionConfig::default()
+    };
+    let stat_series = synthesize_stationary_control(&stat_cfg);
+    let stat_csv = dir.join("stationary.csv");
+    write_series_csv(&stat_csv, &stat_series);
+    let res = run_ferric(&[
+        "reaction",
+        "fit",
+        "--in",
+        stat_csv.to_str().unwrap(),
+        "--model",
+        "auto",
+        "--ref-ppm",
+        "0.5",
+    ]);
+    assert!(
+        res.status.success(),
+        "stationary csv fit failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let stat_v: Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert_eq!(stat_v["best_fit"]["model"], "NoReaction");
+    assert_eq!(stat_v["trajectories"]["concentration_unit"], "a.u.");
+    assert_eq!(stat_v["verdict"], "no_reaction_stationary");
+    assert_eq!(stat_v["model_comparison"].as_array().unwrap().len(), 8);
 
     let res = run_ferric(&[
         "reaction",

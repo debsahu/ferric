@@ -341,6 +341,16 @@ fn detects_all_components_in_five_component_reacting_mixture() {
         "detected apex {apex_idx}, expected near {true_apex_idx}"
     );
     assert_eq!(obs_i.apex_time_s, Some(apex_idx as f64 * dt_s));
+    let turn_q = obs_i
+        .turn_q_value
+        .expect("intermediate must record turn_q_value");
+    assert!(turn_q.is_finite() && (0.0..=config.fdr_alpha).contains(&turn_q));
+    for obs in &report.observations {
+        let q = obs
+            .turn_q_value
+            .expect("every observation must populate turn_q_value");
+        assert!(q.is_finite() && (0.0..=1.0).contains(&q));
+    }
 
     let obs_p = find_near(6.15);
     assert_eq!(obs_p.trend, PeakTrendKind::Growing);

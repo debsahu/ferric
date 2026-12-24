@@ -87,12 +87,13 @@ For overlapping or unknown reaction mixtures without pre-assigned peak ROIs, `nm
 
 ## Kinetic Rate Models, `AICc`/`BIC` Selection, `VTNA` & Activation Thermodynamics
 
-### Seven Analytical & ODE Kinetic Models
+### Eight Analytical, ODE & Null Kinetic Models
 
-`fit_kinetic_model` optimizes rate constants in log-parameter space and initial concentrations (`A0`, `B0`, `I0`, `P0`) in linear space (`>= 0`) at $t_0 = t_{\text{first}}$ using multi-start Levenberg–Marquardt, handling arbitrary mixing dead times exactly without assuming $[I](t_0) = [P](t_0) = 0$. It reports asymptotic parameter standard errors, 95% confidence intervals, `bound_hit` / `unidentifiable` flags (catching log-clamp hits, $k_{\text{eff}}\Delta t_{\min} > 3$, weak curvature, or $\mathrm{SE}/|p| > 1$), and lack-of-fit warnings ($R^2 < 0.95$ or residual lag-1 autocorrelation $\rho_1 > 0.55$):
+`fit_kinetic_model` optimizes rate constants in log-parameter space and initial concentrations (`A0`, `B0`, `I0`, `P0`) in linear space (`>= 0`) at $t_0 = t_{\text{first}}$ using multi-start Levenberg–Marquardt, handling arbitrary mixing dead times exactly without assuming $[I](t_0) = [P](t_0) = 0$. It also provides a closed-form `NoReaction` null/constant model (`[X](t) = X0` per tracked reacting species with 0 rate constants and finite Student-$t$ 95% confidence intervals). It reports asymptotic parameter standard errors, 95% confidence intervals, `bound_hit` / `unidentifiable` flags (catching log-clamp hits, $k_{\text{eff}}\Delta t_{\min} > 3$, weak curvature, or $\mathrm{SE}/|p| > 1$), and lack-of-fit warnings ($R^2 < 0.95$ or residual lag-1 autocorrelation $\rho_1 > 0.55$):
 
 | Model (`KineticModelKind`) | CLI `--model` Value | Stoichiometry & Rate Law |
 | :--- | :--- | :--- |
+| `NoReaction` | `none` | Null/constant control, $[X](t) = X_0$ per tracked reacting species (0 rate constants) |
 | `ZeroOrder` | `zero` | $A \to P$, $\mathrm{d}[A]/\mathrm{d}t = -k$ |
 | `FirstOrder` | `first` | $A \to P$, $\mathrm{d}[A]/\mathrm{d}t = -k[A]$ |
 | `ReversibleFirstOrder` | `reversible` | $A \rightleftharpoons P$, forward $k_f$, reverse $k_r$ |
@@ -101,7 +102,7 @@ For overlapping or unknown reaction mixtures without pre-assigned peak ROIs, `nm
 | `SecondOrderHetero` | `second-hetero` | $A + B \to P$, $\mathrm{d}[A]/\mathrm{d}t = -k[A][B]$ |
 | `SecondOrderConsecutiveAbip` | `abip` | $A + B \to I \to P$, bimolecular $k_1$, unimolecular $k_2$ (RK4 / stiff exponential ODE) |
 
-Passing `--model auto` (calling `select_best_kinetic_model`) scores all applicable candidate models on the **identical common observation matrix** across all tracked reacting species (predicting $[I](t) = 0$ for models without an intermediate and constant $B_0$ for models without a second reactant) and ranks them using finite-sample corrected Akaike Information Criterion (`AICc`), Bayesian Information Criterion (`BIC`), and normalized Akaike weights (Burnham & Anderson 2002):
+Passing `--model auto` (calling `select_best_kinetic_model`) always includes `NoReaction` (deduplicated) whenever `candidates.len() >= 2`, scores all applicable candidate models on the **identical common observation matrix** across all tracked reacting species (predicting $[I](t) = 0$ for models without an intermediate and constant $B_0$ for models without a second reactant), warns if the top `AICc` winner contains any unidentifiable or bound-hit rate parameter, and ranks them using finite-sample corrected Akaike Information Criterion (`AICc`), Bayesian Information Criterion (`BIC`), and normalized Akaike weights (Burnham & Anderson 2002):
 
 $$\mathrm{AICc} = n \ln\!\left(\frac{\mathrm{RSS}}{n}\right) + 2K + \frac{2K(K+1)}{n - K - 1}, \qquad K = p + 1$$
 
@@ -155,8 +156,8 @@ All five subcommands support `--demo` for immediate reproducible runs without ex
 # Nonparametric drift detection (Mann-Kendall, BH-FDR, Theil-Sen, shift-drift isolation)
 ferric reaction drift (--in <file.csv|jdx|dir> | --demo) [--ref-ppm <f64>] [--fdr <f64>] [-o <out.json>]
 
-# Quantitative trajectory extraction & kinetic model fitting (auto AICc/BIC or explicit model)
-ferric reaction fit (--in <file.csv|jdx|dir> | --demo) [--model auto|zero|first|reversible|consecutive|second-homo|second-hetero|abip] [--ref-ppm <f64>] [--ref-conc <f64>] [-o <out.json>]
+# Quantitative trajectory extraction & kinetic model fitting (auto AICc/BIC or explicit model; uses "a.u." unless --ref-conc is passed)
+ferric reaction fit (--in <file.csv|jdx|dir> | --demo) [--model auto|none|zero|first|reversible|consecutive|second-homo|second-hetero|abip] [--ref-ppm <f64>] [--ref-conc <f64>] [-o <out.json>]
 
 # SVD rank estimation & constrained MCR-ALS curve resolution
 ferric reaction mcr (--in <file.csv|jdx|dir> | --demo) [--rank <n>] [--ppm-lo <f64>] [--ppm-hi <f64>] [-o <out.json>]
@@ -172,7 +173,7 @@ ferric reaction eyring (--in <rates.csv|json> | --demo) [-o <out.json>]
 
 ## MCP Tools for AI-Assisted Reaction Analysis
 
-Three read-only Model Context Protocol (`MCP`) tools expose the reaction-monitoring pipeline to `stdio` and desktop-bridge agents under standard `McpSecurityPolicy` path sandboxing (see [Chapter 6: MCP Integration, CLI & Keyboard Reference](06-mcp-and-cli-reference.md)):
+Three read-only Model Context Protocol (`MCP`) tools expose the reaction-monitoring pipeline to `stdio` and desktop-bridge agents under standard `McpSecurityPolicy` path sandboxing and directory ingest caps (`max depth 4`, `max 512 files`, `16 MiB/file`, `64 MiB/dir`, no symlinks; see [Chapter 6: MCP Integration, CLI & Keyboard Reference](06-mcp-and-cli-reference.md)):
 
 | Tool Name | Access Mode | Responsibility |
 | :--- | :---: | :--- |
