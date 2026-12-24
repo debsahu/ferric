@@ -159,6 +159,8 @@ impl LazyModelRegistry {
     /// - Validates `spec.filename` as a single non-dotfile path segment before touching the FS.
     /// - Inspects `symlink_metadata` first on both `cache_dir` and target file, rejecting
     ///   symlinks, FIFOs, sockets, device nodes, and directories.
+    /// - On macOS and Linux, opens the target with `O_NONBLOCK` before checking
+    ///   `file.metadata()` so a regular-file-to-FIFO swap race cannot block in `open(2)`.
     /// - Enforces the size ceiling before reading and caps the reader to `limit + 1` bytes.
     /// - On Unix, confirms `(dev, ino)` equality between `symlink_metadata` and opened handle
     ///   metadata to close symlink-swap TOCTOU races without extra dependencies.
@@ -238,7 +240,7 @@ impl LazyModelRegistry {
             });
         }
 
-        let file = std::fs::File::open(&target).map_err(|e| {
+        let file = open_bundle_file(&target).map_err(|e| {
             self.unavailable.insert(model_id.to_string());
             if e.kind() == std::io::ErrorKind::NotFound {
                 LazyModelError::NotFound(spec.filename.clone())
@@ -327,6 +329,22 @@ impl LazyModelRegistry {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn open_bundle_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        opts.custom_flags(O_NONBLOCK);
+    }
+    opts.open(path)
+}
+
 #[inline]
 fn effective_max_bytes(spec: &LazyModelSpec) -> usize {
     spec.max_bytes.min(MAX_LAZY_MODEL_BYTES)
@@ -393,4 +411,49 @@ pub fn validate_bundle_filename(filename: &str) -> Result<(), LazyModelError> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::open_bundle_file;
+    use std::sync::mpsc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn open_bundle_file_does_not_block_on_fifo_swap() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferric_p34_fifo_open_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let fifo_path = dir.join("swapped.bin");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success());
+
+        let path_for_thread = fifo_path.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = open_bundle_file(&path_for_thread)
+                .and_then(|f| f.metadata())
+                .map(|m| m.file_type().is_file());
+            let _ = tx.send(res);
+        });
+
+        let is_file = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("open_bundle_file must not block on FIFO")
+            .expect("open and stat FIFO with O_NONBLOCK");
+        assert!(!is_file, "opened FIFO must not report is_file()");
+        handle.join().expect("join fifo test thread");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
