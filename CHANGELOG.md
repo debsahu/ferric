@@ -4,6 +4,34 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [0.20.4]: 2026-12-24
+
+### Phase 33: Reaction Monitoring, Kinetic Modeling & Cross-Acquisition Drift Detection (`T33.1` - `T33.6`, `Spec 27`)
+
+- **Time-Resolved 1D / Pseudo-2D Ingest & Alignment (`nmr-core::reaction_monitor::ingest`, `T33.1`):**
+  - Added pure-Rust `wasm32`-ready ingest for sequential 1D spectra, stacked CSV/TSV, multi-block stacked `JCAMP-DX` v5.0, Bruker `vdlist`/`acqus`/`procs`/directories & pseudo-2D (`2rr` and raw `ser` FFT), and Varian/Agilent `procpar` `pad` arrays.
+  - Supports `RG`/`NC_proc` receiver-gain scaling, internal-reference area normalization, sub-bin internal-reference peak alignment, and `DATE_START` acquisition midpoint provenance (`DATE_START + 0.5 * NS * (AQ + D1)`) with mixed `DATE_START`/`DATE` warnings.
+- **Cross-Acquisition Drift & Intermediate Detection (`nmr-core::reaction_monitor::drift`, `T33.2`):**
+  - Implements Benjamini–Hochberg FDR-controlled Mann–Kendall monotonic trend tests, robust Theil–Sen slope-to-noise estimation, split-Bonferroni + BH-FDR unimodal intermediate turn detection (`RiseThenDecay` / `DecayThenRise`, exposing `turn_q_value`), local-baseline peak discovery and edge-median linear-baseline window integration (immune to worsening shim / linewidth broadening), correlated-noise-aware marginal noise and direct signal-free-window integral variance estimation, site-specific chemical-shift drift tracking, and idempotent `EvidenceGraph` emission.
+- **Trajectories, `MCR-ALS`, Kinetic Modeling, `VTNA` & Eyring/Arrhenius (`nmr-core::reaction_monitor::{kinetics,mcr}`, `T33.3`):**
+  - `qNMR`-normalized ROI integration and shared-shape pseudo-Voigt NNLS deconvolution (reusing `nmr_core::dosy::solve_nnls_lawson_hanson`), pure-Rust SVD rank estimation (Malinowski `IND`), and constrained `MCR-ALS` (non-negativity, Tauler 1995 PAV unimodality, closure).
+  - Eight analytical/ODE kinetic models: `NoReaction` (constant null model, always included in `AICc` selection), `ZeroOrder`, `FirstOrder`, `ReversibleFirstOrder`, `ConsecutiveFirstOrder` (cancellation-free `k1 == k2`), `SecondOrderHomodimer`, `SecondOrderHetero`, and `SecondOrderConsecutiveAbip` (RK4 + stiff exponential ODE for `A + B -> I -> P`).
+  - Mixed optimizer fitting initial concentrations (`A0`, `B0`, `I0`, `P0`) in linear space (`>= 0`) to recover arbitrary mixing dead times exactly, unified common observation-matrix `AICc`/`BIC` selection, `bound_hit`/`unidentifiable` flags with finite Student-t 95% Wald CIs and lack-of-fit warnings, Fritsch–Carlson `PCHIP` Burés `VTNA` with sampled-point overlay and order uncertainty, and CODATA 2018 Eyring/Arrhenius activation thermodynamics.
+- **Interactive Reaction Monitoring Studio GUI (`crates/nmr-gui/src/reaction_panel.rs`, `T33.4`):**
+  - Added desktop + `wasm32` WebGPU **Reaction Monitoring Studio** (`Cmd/Ctrl+K` -> `"Reaction Monitoring Studio"` and drift-gated `"Open Reaction Studio"` banner in Process 1D when reacting drift is detected) with built-in 5-component reacting and stationary control demos, Stack1D/CSV/JCAMP import, 7 interactive tabs (`Overview`, `Spectra` Waterfall with tilt-skewed ROI bands + 2D Heatmap, `ROIs`, `Kinetics` with labelled axes/ticks/units/legend/non-overlapping residual title/8 models/flag tooltips, `MCR-ALS`, `Mass Balance`, `Drift Alerts` with `q / q_turn`), amber `Warnings (N)` banners, green stationary callout, backward-compatible `.ferric` snapshot persistence, and pure-Rust SVG + standalone HTML dossier export.
+- **`EvidenceGraph` Multi-Modality, `ferric reaction` CLI & Sandboxed MCP (`T33.5`):**
+  - Added backward-compatible `#[serde(default)] pub multi_modality: Vec<MultiModalitySlot>` (`MsHrms`, `IrBand`, `LcUvPeak`) and idempotent/atomic `attach_reaction_summary` in `evidence_graph.rs`.
+  - Added `ferric reaction drift|fit|mcr|vtna|eyring` (`--model auto|none|zero|first|reversible|consecutive|second-homo|second-hetero|abip`, `"a.u."` default unless `--ref-conc` is passed, `verdict` field).
+  - Added sandboxed read-only MCP tools `reaction_detect_drift`, `reaction_fit_kinetics`, and `reaction_mcr_als` (28 total / 22 read-only tools) with recursive directory pre-validation (no symlinks/FIFOs, max depth `4`, max `512` files, `16 MiB/file`, `64 MiB/dir`, bounded text reads, no host path leakage).
+- **Spec 27, Manual Chapter 12 & Staged Review Verification (`T33.6`):**
+  - Authored `docs/specs/27-reaction-monitoring-and-kinetics.md` and `docs/manual/12-reaction-monitoring-and-kinetics.md`; updated `docs/manual/06-mcp-and-cli-reference.md` and `scripts/build_docs_manual.py`.
+  - Both staged reviews passed **`commit=GO, release=GO`**: `p33_core` R2 (`032091c`, `46/46` reaction tests, `0/600` white-noise, `0/300` correlated-noise, `0/20` linewidth-ramp, `0/150` DC+ramp false positives) and `phase33_reaction_monitoring` R2 (`2ae3319`).
+  - Release & debug `--workspace`: `153 suites, 1,697 passed, 0 failed, 9 ignored`; `fmt`, workspace & `wasm32` `clippy -D warnings`, `scripts/build_web_demo.sh`, `build_docs_manual.py --check`, `check_docs_cli_flags.py --check`, and `0`-byte diff on `docs/specs/03-assignment.md` all exit `0`.
+  - Ubiquitin 5-seed `--realistic`: `WebGPU (Apple M5 Pro, Metal)` `acc=88.4% (243/275)`, `rec=70.2% (243/346)`, `HC_prec=95.8% (181/189)`, `hc_rec=52.3%`, `8.357 s`.
+  - `CISD3` (`BMRB 51439`) 5-seed evaluation: `standard` CPU mean `acc=53.33%` (`[66.67, 52.78, 50.00, 44.44, 52.78]`); `evo-graph` mean `acc=55.43%`, `rec=38.04%`, `HC_prec=100.00%`.
+
+---
+
 ## [0.20.3]: 2026-12-24
 
 ### Phase 32: 100% Clean-Room 2D Structure Editor, Cheminformatics & Vector Renderer Replacement (`T32.1` - `T32.5`, `Spec 26`)
