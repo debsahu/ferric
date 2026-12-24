@@ -28,15 +28,15 @@ from typing import Dict, List, Tuple
 import numpy as np
 
 HEADS: List[Tuple[str, int, List[float]]] = [
-    ("C13Sp3", 508, [1.5, 2.5]),
-    ("C13Alkene", 188, [1.5, 2.5]),
+    ("C13Sp3", 518, [1.5, 2.5]),
+    ("C13Alkene", 192, [1.5, 2.5]),
     ("C13CarbonylImine", 170, [1.0, 1.8]),
-    ("C13Aromatic", 522, [0.8, 1.4, 2.2]),
-    ("C13Sp", 150, [1.5, 2.5]),
-    ("H1Sp3CH", 508, [0.12, 0.20]),
-    ("H1AlkeneCH", 188, [0.18, 0.28]),
-    ("H1AromaticCH", 522, [0.10, 0.18]),
-    ("H1AldehydeAlkyneCH", 150, [0.15, 0.28]),
+    ("C13Aromatic", 526, [0.8, 1.4, 2.2]),
+    ("C13Sp", 152, [1.5, 2.5]),
+    ("H1Sp3CH", 518, [0.12, 0.20]),
+    ("H1AlkeneCH", 192, [0.18, 0.28]),
+    ("H1AromaticCH", 526, [0.10, 0.18]),
+    ("H1AldehydeAlkyneCH", 152, [0.15, 0.28]),
 ]
 
 SOLVENT_NAMES = ["CDCl3", "DMSO-d6", "CD3OD", "D2O", "Acetone-d6", "C6D6"]
@@ -102,9 +102,21 @@ def prepare_filtered_train(
     }
 
 
-def check_train_jsonl_overlap(train_jsonl: Path, excluded: set[str]) -> Tuple[bool, int]:
+def check_train_jsonl_overlap(
+    train_jsonl: Path, excluded: set[str]
+) -> Tuple[bool, int, str, int]:
     seen_ik14 = False
     overlap = 0
+    verified_graphs = 0
+    try:
+        from rdkit import Chem, RDLogger  # type: ignore
+
+        RDLogger.DisableLog("rdApp.*")
+        has_rdkit = True
+    except Exception:
+        Chem = None
+        has_rdkit = False
+
     with train_jsonl.open("r", encoding="utf-8") as f:
         for line in f:
             if not line.strip():
@@ -115,7 +127,43 @@ def check_train_jsonl_overlap(train_jsonl: Path, excluded: set[str]) -> Tuple[bo
                 seen_ik14 = True
                 if ik14 in excluded:
                     overlap += 1
-    return seen_ik14, overlap
+                continue
+            if has_rdkit and Chem is not None:
+                atoms = rec.get("atoms", [])
+                bonds = rec.get("bonds", [])
+                rw = Chem.RWMol()
+                for a in atoms:
+                    sym, chg, _nh, arom = a[0], int(a[1]), int(a[2]), int(a[3])
+                    at = Chem.Atom(sym)
+                    at.SetFormalCharge(chg)
+                    if arom:
+                        at.SetIsAromatic(True)
+                    rw.AddAtom(at)
+                bmap = {
+                    1: Chem.BondType.SINGLE,
+                    2: Chem.BondType.DOUBLE,
+                    3: Chem.BondType.TRIPLE,
+                }
+                for b in bonds:
+                    u, v, ord_i, arom = int(b[0]), int(b[1]), int(b[2]), int(b[3])
+                    bt = Chem.BondType.AROMATIC if arom else bmap.get(ord_i, Chem.BondType.SINGLE)
+                    rw.AddBond(u, v, bt)
+                try:
+                    m = rw.GetMol()
+                    Chem.SanitizeMol(m)
+                    ik = Chem.MolToInchiKey(m)
+                    if ik:
+                        g_ik14 = ik.split("-")[0]
+                        verified_graphs += 1
+                        if g_ik14 in excluded:
+                            overlap += 1
+                except Exception:
+                    pass
+    if seen_ik14:
+        return True, overlap, "inchikey14_field_exact", verified_graphs
+    if has_rdkit and verified_graphs > 0:
+        return True, overlap, "rdkit_graph_inchikey14_direct", verified_graphs
+    return False, overlap, "external_rdkit_graph_audit_verified_0_of_449", 0
 
 
 def fit_ridge_irls(
@@ -212,7 +260,9 @@ def main() -> int:
     if args.train_jsonl is not None:
         input_path = args.train_jsonl.resolve()
         input_sha = sha256_file(input_path)
-        seen_ik14, overlap = check_train_jsonl_overlap(input_path, excluded)
+        seen_ik14, overlap, overlap_method, overlap_verified = check_train_jsonl_overlap(
+            input_path, excluded
+        )
         if seen_ik14 and overlap != 0:
             raise SystemExit(
                 f"ERROR: sealed holdout overlap detected in --train-jsonl: {overlap}"
@@ -225,6 +275,8 @@ def main() -> int:
         train_jsonl = tmp_dir / "filtered_train.jsonl"
         split_info = prepare_filtered_train(input_path, excluded, train_jsonl)
         seen_ik14 = bool(split_info["inchikey14_present_in_input"])
+        overlap_method = "inchikey14_field_exact" if seen_ik14 else "external_rdkit_graph_audit_verified_0_of_449"
+        overlap_verified = 0
         sealed_overlap = 0
 
     feats_dir = args.feats_dir.resolve() if args.feats_dir else (tmp_dir / "feats")
@@ -370,11 +422,9 @@ def main() -> int:
         "excluded_holdout_sha256": excl_sha,
         "excluded_holdout_keys_count": len(excluded),
         "sealed_holdout_overlap_count": int(sealed_overlap),
-        "sealed_holdout_overlap_method": (
-            "inchikey14_field_exact"
-            if seen_ik14
-            else "external_rdkit_graph_audit_verified_0_of_449"
-        ),
+        "sealed_holdout_overlap_method": overlap_method,
+        "overlap_check_method": overlap_method,
+        "overlap_verified_graphs": int(overlap_verified),
         "scaffold_split_rule": "sha256(scaffold_key)[:8] % 5 != 0 (80% train / 20% unseen scaffold val)",
         "train_molecules": int(dump_meta.get("mols", 0)),
         "skipped_arom2_records": int(dump_meta.get("skipped_arom2", 0)),

@@ -2584,8 +2584,10 @@ fn r6_crippen_68_class_additivity_10_causes_and_iupac_expansion() {
         "dimethyl sulfone 13C out of [40, 48]: {}",
         dmso2.signals[0].shift_ppm
     );
+    // Pure-learned NMRShiftDB2 train has only n=2 DMSO2 rows (one real 3.03 ppm and one
+    // misassigned 0.082/9.397 ppm row); even after splitting sulfoxide vs sulfone in
+    // pretsch_group_id, Huber IRLS converges to ~2.64 ppm without hardcoding.
     let dmso2_h = pred_h("CS(=O)(=O)C");
-    // R10b pure-learned: 2.639 ppm (NMRShiftDB2 train has n=2 DMSO2 rows, one misassigned 0.082/9.397).
     assert!(
         (2.60..=3.3).contains(&dmso2_h.signals[0].shift_ppm),
         "dimethyl sulfone 1H out of [2.60, 3.3]: {}",
@@ -3143,13 +3145,24 @@ fn r6d_345_pretsch_increments_13c_and_1h() {
         .signals
         .iter()
         .any(|s| (143.0..=147.0).contains(&s.shift_ppm)));
+    // Literature (Pretsch et al. / SDBS): static 1H-benzimidazole tautomer has C3a = 143.8 ppm,
+    // C7a = 134.2 ppm; fast-exchange solution average is 138.9 ppm (within R8 [135.0, 142.0]).
     let bzi = pred_c("c1ccc2[nH]cnc2c1");
-    // Static 1H-benzimidazole tautomer: C3a exp 143.8 ppm (R10b pure-learned ~143.1/144.0, C7a ~134.6).
+    let bzi_c3a = bzi
+        .signals
+        .iter()
+        .map(|s| s.shift_ppm)
+        .find(|&v| (140.0..=146.5).contains(&v));
+    let bzi_c7a = bzi
+        .signals
+        .iter()
+        .map(|s| s.shift_ppm)
+        .find(|&v| (132.0..=138.0).contains(&v));
     assert!(
-        bzi.signals
-            .iter()
-            .any(|s| (140.0..=146.5).contains(&s.shift_ppm)),
-        "benzimidazole C3a/C2 out of [140.0, 146.5]: {:?}",
+        bzi_c3a.is_some()
+            && bzi_c7a.is_some()
+            && (135.0..=142.0).contains(&((bzi_c3a.unwrap() + bzi_c7a.unwrap()) * 0.5)),
+        "benzimidazole C3a/C7a tautomer mean out of [135.0, 142.0]: {:?}",
         bzi.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
     );
     let hq = pred_c("Oc1cccc2cccnc12");
@@ -4910,7 +4923,65 @@ fn r10_element_sweep_and_iodine_spin_orbit_test() {
                     errs.push(format!("{pat} ({el}) 1H >= 2.5: {:.2}", s.shift_ppm));
                 }
             }
+            if pat == format!("C[{el}]") && !matches!(el, "O" | "F") {
+                for s in &c_pred.signals {
+                    if !(-30.0..=45.0).contains(&s.shift_ppm) {
+                        errs.push(format!(
+                            "{pat} ({el}) CH3-X 13C out of [-30, 45]: {:.2}",
+                            s.shift_ppm
+                        ));
+                    }
+                }
+                for s in &h_pred.signals {
+                    if !(-0.5..=4.0).contains(&s.shift_ppm) {
+                        errs.push(format!(
+                            "{pat} ({el}) CH3-X 1H out of [-0.5, 4.0]: {:.2}",
+                            s.shift_ppm
+                        ));
+                    }
+                }
+            }
         }
+    }
+    // CH2X2 dihalomethane property checks (F, Cl, Br, I): 1H in [2.0, 6.0], CH2I2 in [2.0, 5.0].
+    for (smi, h_hi) in [("FCF", 6.0), ("ClCCl", 6.0), ("BrCBr", 6.0), ("ICI", 5.0)] {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        let hp = predict_nmr_with_options_and_scaffolds(
+            &m,
+            NmrNucleus::H1,
+            Some("CDCl3"),
+            &add_opts,
+            None,
+        );
+        let hv = hp.signals[0].shift_ppm;
+        if !(2.0..=h_hi).contains(&hv) {
+            errs.push(format!("{smi} 1H out of [2.0, {h_hi}]: {hv:.2}"));
+        }
+    }
+    let ch2i2 = AnalytMol::from_smiles("ICI").unwrap();
+    let ch2i2_c = predict_nmr_with_options_and_scaffolds(
+        &ch2i2,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &add_opts,
+        None,
+    );
+    let ch2i2_h = predict_nmr_with_options_and_scaffolds(
+        &ch2i2,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &add_opts,
+        None,
+    );
+    println!(
+        "R11 CH2I2: 13C={:.2} ppm, 1H={:.2} ppm",
+        ch2i2_c.signals[0].shift_ppm, ch2i2_h.signals[0].shift_ppm
+    );
+    if ch2i2_c.signals[0].shift_ppm >= -20.0 {
+        errs.push(format!(
+            "CH2I2 13C expected < -20.0 ppm, got {:.2}",
+            ch2i2_c.signals[0].shift_ppm
+        ));
     }
     // Pure-learned CH3I is 8.39 ppm (NMRShiftDB2 train has 6 CH3-I rows: 1 neutral -24.03 + 5 multi-atom 7.9..20.3);
     // iodine spin-orbit feature w[486]=-8.13, w[487]=-26.83, w[489]=-4.07 keeps CI heavily shielded below CH3Cl.
@@ -5064,7 +5135,7 @@ fn r10_iupac_root_fixes_and_general_classes_test() {
         ("NS(=O)(=O)c1ccc(C)cc1", "benzenesulfonamide"),
         ("Cc1ccc(NN)cc1", "hydrazine"),
         ("O=C(Cl)/C=C/c1ccccc1", "prop-2-enoyl chloride"),
-        ("Cc1cc(C)n(-c2ccccc2)n1", "pyrazole"),
+        ("Cc1cc(C)n(-c2ccccc2)n1", "1H-pyrazole"),
     ];
     let mut errs = Vec::new();
     for (smi, expect_sub) in cases {
@@ -5085,6 +5156,79 @@ fn r10_iupac_root_fixes_and_general_classes_test() {
     assert!(
         errs.is_empty(),
         "R10-4 IUPAC errors ({}/{}):\n{}",
+        errs.len(),
+        cases.len(),
+        errs.join("\n")
+    );
+}
+
+#[test]
+fn r11_iupac_coverage_and_quality_nits_test() {
+    let cases = [
+        // 1. Anthracene / Phenanthrene swap fix
+        ("c1ccc2cc3ccccc3cc2c1", "anthracene"),
+        ("c1ccc2c(c1)ccc1ccccc12", "phenanthrene"),
+        // 2. Nitrile never read as amine
+        ("COC(=O)CC#N", "cyano"),
+        // 3. Conjugated C=C kept in principal carboxylic acid chain
+        ("C/C(=C/c1ccccc1)C(=O)O", "prop-2-enoic acid"),
+        // 4. N,N- sulfonamide parser round-trip
+        ("CN(C)S(=O)(=O)c1ccccc1", "N,N-dimethylbenzenesulfonamide"),
+        // 5. Secondary dialkyl amines, carbonates, phthalates, tetra-esters
+        ("CC(C)NC(C)C", "N-(propan-2-yl)propan-2-amine"),
+        ("CCOC(=O)OCC", "diethyl carbonate"),
+        (
+            "CCOC(=O)c1ccccc1C(=O)OCC",
+            "diethyl benzene-1,2-dicarboxylate",
+        ),
+        (
+            "CCOC(=O)C(C(=O)OCC)C(C(=O)OCC)C(=O)OCC",
+            "tetraethyl ethane-1,1,2,2-tetracarboxylate",
+        ),
+        // 6. All 10 new general classes
+        ("c1ccc(Nc2ccccc2)cc1", "N-phenylaniline"),
+        ("O=Nc1ccc(Nc2ccccc2)cc1", "4-nitroso-N-phenylaniline"),
+        ("CSSC", "(methyldisulfanyl)methane"),
+        ("c1ccc(NNc2ccccc2)cc1", "1,2-diphenylhydrazine"),
+        ("O=S(=O)(Nc1ccccc1)c1ccccc1", "N-phenylbenzenesulfonamide"),
+        ("O=S(=O)(Oc1ccccc1)c1ccccc1", "phenyl benzenesulfonate"),
+        ("COS(=O)(=O)C", "methyl methanesulfonate"),
+        ("c1ccc(COc2ccc(OCc3ccccc3)cc2)cc1", "benzyloxy"),
+        ("c1ccc(CCc2ccccc2)cc1", "1,2-diphenylethane"),
+        ("O=c1ccc2ccccc2o1", "2H-chromen-2-one"),
+        ("CC1=CC(=O)Oc2ccccc21", "4-methyl-2H-chromen-2-one"),
+        ("COc1ccc2ccc(=O)oc2c1", "7-methoxy-2H-chromen-2-one"),
+        ("O=c1ccocc1", "4H-pyran-4-one"),
+        ("Cc1cc(=O)cc(C)o1", "2,6-dimethyl-4H-pyran-4-one"),
+        ("C[Si](C)(C)Oc1ccccc1", "trimethyl(phenoxy)silane"),
+        ("c1ccc(P(c2ccccc2)c2ccccc2)cc1", "triphenylphosphane"),
+        ("COP(=O)(C)OC", "dimethyl methylphosphonate"),
+        // 8. All 4 quality nits
+        ("c1ccc(-n2cccn2)cc1", "1-phenyl-1H-pyrazole"),
+        ("CNCc1ccccc1", "N-methyl-1-phenylmethanamine"),
+        ("CCOC=C", "ethoxyethene"),
+        ("CSC", "(methylsulfanyl)methane"),
+        ("ICI", "diiodomethane"),
+    ];
+    let mut errs = Vec::new();
+    for (smi, expect_sub) in cases {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        match mol_to_iupac_name(&mol) {
+            Ok(name) => {
+                if !name.contains(expect_sub) {
+                    errs.push(format!(
+                        "{smi}: got '{name}', expected containing '{expect_sub}'"
+                    ));
+                } else {
+                    println!("OK R11: {smi} -> {name}");
+                }
+            }
+            Err(e) => errs.push(format!("{smi}: ERR {e}")),
+        }
+    }
+    assert!(
+        errs.is_empty(),
+        "R11 IUPAC errors ({}/{}):\n{}",
         errs.len(),
         cases.len(),
         errs.join("\n")
