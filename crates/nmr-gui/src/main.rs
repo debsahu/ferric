@@ -183,6 +183,7 @@ use nmr_gui::{
         CspExchangeModeUi, DynamicsStudioOutput, DynamicsStudioPanel, DynamicsStudioTab,
         Overlaid2dConditionInput,
     },
+    elucidation_panel::{render_elucidation_panel, ElucidationAction, ElucidationPanelState},
     ensemble_bme_panel::{render_ensemble_bme_panel, EnsembleBmeAction, EnsembleBmePanelState},
     idp_joint_panel::{
         joint_route_color, joint_route_short_code, CasDirection, CasSlotEntry, IdpJointAction,
@@ -419,6 +420,7 @@ enum WorkspaceMode {
     ReactionMonitor,
     ProteinPlanner,
     EnsembleBme,
+    Elucidation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1761,6 +1763,7 @@ struct NmrWorkbenchApp {
     reaction_panel: ReactionPanelState,
     protein_planner_panel: ProteinPlannerPanelState,
     ensemble_bme_panel: EnsembleBmePanelState,
+    elucidation_panel: ElucidationPanelState,
     #[cfg(not(target_arch = "wasm32"))]
     gpu_engine: Option<GpuEngine>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -3599,6 +3602,7 @@ impl Default for NmrWorkbenchApp {
             reaction_panel: ReactionPanelState::new(),
             protein_planner_panel: ProteinPlannerPanelState::new(),
             ensemble_bme_panel: EnsembleBmePanelState::new(),
+            elucidation_panel: ElucidationPanelState::new(),
             solver_kind: GuiSolverKind::default(),
             regime_kind: GuiRegimeKind::default(),
             metal_ligands_input: String::new(),
@@ -11714,6 +11718,9 @@ impl NmrWorkbenchApp {
             }
             WorkspaceMode::EnsembleBme => {
                 ActiveWorkbookSelection::Studio(WorkbookStudioKind::RelaxationDynamics)
+            }
+            WorkspaceMode::Elucidation => {
+                ActiveWorkbookSelection::Studio(WorkbookStudioKind::ChemicalStructure)
             }
             WorkspaceMode::ProteinNmr => {
                 if self.show_relax_panel || self.show_dynamics_panel {
@@ -20011,6 +20018,10 @@ impl NmrWorkbenchApp {
                 self.workspace_mode = WorkspaceMode::EnsembleBme;
                 self.status_msg = "BME / MaxEnt Ensemble Reweighting Studio".to_string();
             }
+            WorkbenchAction::OpenElucidationStudio => {
+                self.workspace_mode = WorkspaceMode::Elucidation;
+                self.status_msg = "Elucidation Studio (CASE / Heteronuclei / DP4+)".to_string();
+            }
             WorkbenchAction::ToggleDeveloperBenchmarkMode => {
                 self.developer_benchmark_mode = !self.developer_benchmark_mode;
                 self.status_msg = format!(
@@ -23239,6 +23250,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
             WorkspaceMode::ReactionMonitor => HostWorkspaceMode::ProteinNmr,
             WorkspaceMode::ProteinPlanner => HostWorkspaceMode::ProteinNmr,
             WorkspaceMode::EnsembleBme => HostWorkspaceMode::ProteinNmr,
+            WorkspaceMode::Elucidation => HostWorkspaceMode::OctetChem,
         }
     }
 
@@ -23252,6 +23264,10 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
 
     fn ensemble_bme_overlay_active(&self) -> bool {
         self.workspace_mode == WorkspaceMode::EnsembleBme
+    }
+
+    fn elucidation_overlay_active(&self) -> bool {
+        self.workspace_mode == WorkspaceMode::Elucidation
     }
 
     fn set_host_workspace_mode(&mut self, mode: HostWorkspaceMode) {
@@ -23896,6 +23912,40 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
                 }
                 EnsembleBmeAction::AppliedLCurveElbow { theta_label } => {
                     self.status_msg = format!("Applied BME L-curve elbow theta={theta_label}");
+                }
+            }
+        }
+    }
+
+    fn draw_elucidation_view(&mut self, ui: &mut egui::Ui) {
+        for action in render_elucidation_panel(ui, &mut self.elucidation_panel) {
+            match action {
+                ElucidationAction::PullSmilesFromCanvas => {
+                    if let Some(smi) = self.octet_app.active_molecule_smiles() {
+                        self.elucidation_panel.set_hetero_smiles(smi.clone());
+                        self.status_msg =
+                            format!("Pulled active 2D canvas SMILES into Elucidation: {smi}");
+                    } else {
+                        self.elucidation_panel.hetero_predictions.clear();
+                        self.elucidation_panel.hetero_error = Some(
+                            "Active 2D canvas is empty; draw a molecule before pulling SMILES."
+                                .to_string(),
+                        );
+                        self.status_msg = "2D canvas is empty; no SMILES pulled.".to_string();
+                    }
+                }
+                ElucidationAction::LoadedPreset(name) => {
+                    self.status_msg = format!("Loaded elucidation preset: {name}");
+                }
+                ElucidationAction::RanElucidationLoop { ranked, rejected } => {
+                    self.status_msg =
+                        format!("Elucidation loop completed: {ranked} ranked, {rejected} rejected");
+                }
+                ElucidationAction::PredictedHeteronuclei { count } => {
+                    self.status_msg = format!("Predicted {count} heteronuclear site(s)");
+                }
+                ElucidationAction::RecomputedDp4 { winner } => {
+                    self.status_msg = format!("DP4+ recomputed (top isomer: {winner})");
                 }
             }
         }
@@ -24623,6 +24673,7 @@ impl NmrWorkbenchApp {
             WorkspaceMode::ReactionMonitor => "REACTION_MONITOR_1D".to_string(),
             WorkspaceMode::ProteinPlanner => "PROTEIN_PLANNER".to_string(),
             WorkspaceMode::EnsembleBme => "ENSEMBLE_BME".to_string(),
+            WorkspaceMode::Elucidation => "ELUCIDATION_STUDIO".to_string(),
         };
 
         let mut loaded_spectra = Vec::new();
@@ -24703,6 +24754,7 @@ impl NmrWorkbenchApp {
             WorkspaceMode::ReactionMonitor => "ReactionMonitor",
             WorkspaceMode::ProteinPlanner => "ProteinPlanner",
             WorkspaceMode::EnsembleBme => "EnsembleBme",
+            WorkspaceMode::Elucidation => "Elucidation",
         }
         .to_string();
         let status_copy = self.status_msg.clone();

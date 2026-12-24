@@ -188,6 +188,7 @@ pub enum WorkbenchAction {
     OpenReactionMonitoringStudio,
     OpenProteinPlannerStudio,
     OpenEnsembleBmeStudio,
+    OpenElucidationStudio,
 
     // --- 8. Octet Chemical Studio (5) ---
     SwitchToOctetChemStudio,
@@ -348,6 +349,7 @@ impl WorkbenchAction {
         Self::OpenReactionMonitoringStudio,
         Self::OpenProteinPlannerStudio,
         Self::OpenEnsembleBmeStudio,
+        Self::OpenElucidationStudio,
         // Chemistry (5)
         Self::SwitchToOctetChemStudio,
         Self::ImportLoadedProteinToOctet,
@@ -1434,6 +1436,16 @@ impl WorkbenchAction {
                 category: "IDP Ensembles",
                 title: "BME / MaxEnt Ensemble Reweighting Studio",
                 description: "Open interactive Bayesian/Maximum-Entropy IDP ensemble reweighting studio with L-curve elbow, conformer weight chart, observable residuals, and K-fold CV",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::OpenElucidationStudio => ActionMetadata {
+                action: self,
+                menu: TopMenu::Chemistry,
+                category: "Structure Elucidation",
+                title: "Elucidation Studio (CASE / Heteronuclei / DP4+)",
+                description: "Open interactive 3-tab Structure Elucidation Loop, 19F/31P/11B/29Si heteronucleus predictor, and 3D conformer DP4/DP4+ studio",
                 modifier_shortcut: None,
                 chord_badge: None,
                 menu_separator_after: false,
@@ -2759,6 +2771,10 @@ pub trait ResponsiveWorkbenchHost {
         false
     }
     fn draw_ensemble_bme_view(&mut self, _ui: &mut egui::Ui) {}
+    fn elucidation_overlay_active(&self) -> bool {
+        false
+    }
+    fn draw_elucidation_view(&mut self, _ui: &mut egui::Ui) {}
 }
 
 /// Render the complete responsive workbench shell for the current frame (`CompactMobile`,
@@ -3237,6 +3253,12 @@ fn render_tablet_split_shell<H: ResponsiveWorkbenchHost>(
             host.draw_ensemble_bme_view(ui);
         });
         central_panel_rect = c.response.rect;
+    } else if host.elucidation_overlay_active() {
+        let c = egui::CentralPanel::default().show(ui, |ui| {
+            active_viz_rect = ui.available_rect_before_wrap();
+            host.draw_elucidation_view(ui);
+        });
+        central_panel_rect = c.response.rect;
     } else {
         match host.host_workspace_mode() {
             HostWorkspaceMode::ProteinNmr => {
@@ -3380,6 +3402,12 @@ fn render_desktop_full_shell<H: ResponsiveWorkbenchHost>(
         let c_resp = egui::CentralPanel::default().show(ui, |ui| {
             active_viz_rect = ui.available_rect_before_wrap();
             host.draw_ensemble_bme_view(ui);
+        });
+        central_panel_rect = c_resp.response.rect;
+    } else if host.elucidation_overlay_active() {
+        let c_resp = egui::CentralPanel::default().show(ui, |ui| {
+            active_viz_rect = ui.available_rect_before_wrap();
+            host.draw_elucidation_view(ui);
         });
         central_panel_rect = c_resp.response.rect;
     } else {
