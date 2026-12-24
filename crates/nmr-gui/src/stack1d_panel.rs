@@ -3851,6 +3851,9 @@ pub struct Stack1dState {
     pub native_open_path_input: String,
     pub pending_open_native_path: Option<String>,
     pub pending_send_to_metabolomics: bool,
+    pub pending_open_reaction_studio: bool,
+    cached_reaction_drift_key: u64,
+    cached_reaction_drift_alert: Option<crate::reaction_panel::Stack1dDriftAlert>,
     pub phc0_deg: f64,
     pub phc1_deg: f64,
     pub solvent_choice: String,
@@ -4143,6 +4146,9 @@ impl Default for Stack1dState {
             native_open_path_input: String::new(),
             pending_open_native_path: None,
             pending_send_to_metabolomics: false,
+            pending_open_reaction_studio: false,
+            cached_reaction_drift_key: 0,
+            cached_reaction_drift_alert: None,
             phc0_deg: 0.0,
             phc1_deg: 0.0,
             solvent_choice: String::new(),
@@ -10537,6 +10543,70 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
     // 1. Single consolidated 1D Process toolbar (`<= 12` primary controls incl. VnmrJ left rail):
     //    Auto-Phase + Baseline + Water + Pick Peaks + Predict 1H/13C + Overlay Pred + Export SVG +
     //    Copy ACS + Table + Advanced (10 top controls + 1 left vertical rail = 11 <= 12)
+    //    Optional lightweight Reaction Monitoring banner ONLY when 2+ 1D spectra are open.
+    if state.traces.len() >= 2 {
+        let mut key: u64 = (state.traces.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for tr in &state.traces {
+            let y = tr.intensities();
+            key = key.rotate_left(5) ^ (y.len() as u64);
+            if let Some(&first) = y.first() {
+                key = key.rotate_left(3) ^ first.to_bits();
+            }
+            if let Some(&mid) = y.get(y.len() / 2) {
+                key = key.rotate_left(3) ^ mid.to_bits();
+            }
+            if let Some(&last) = y.last() {
+                key = key.rotate_left(3) ^ last.to_bits();
+            }
+            key = key.rotate_left(3) ^ tr.covariate.to_bits();
+        }
+        if key != state.cached_reaction_drift_key {
+            state.cached_reaction_drift_key = key;
+            state.cached_reaction_drift_alert =
+                crate::reaction_panel::quick_detect_stack1d_drift(&state.traces);
+        }
+
+        let alert_opt = state.cached_reaction_drift_alert.as_ref();
+        let is_reacting = alert_opt.is_some_and(|a| a.is_reacting);
+        let fill = if is_reacting {
+            egui::Color32::from_rgb(76, 40, 14)
+        } else {
+            egui::Color32::from_rgb(20, 28, 40)
+        };
+        let fg = if is_reacting {
+            egui::Color32::from_rgb(253, 224, 71)
+        } else {
+            egui::Color32::from_rgb(148, 163, 184)
+        };
+        let msg = if let Some(alert) = alert_opt {
+            if alert.is_reacting {
+                alert.summary.as_str()
+            } else {
+                "2+ 1D spectra loaded"
+            }
+        } else {
+            "2+ 1D spectra loaded"
+        };
+        egui::Frame::NONE
+            .fill(fill)
+            .corner_radius(3.0)
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(msg).size(TYPE_CAPTION_PX).color(fg));
+                    if ui
+                        .small_button("Open Reaction Studio")
+                        .on_hover_text(
+                            "Open Reaction Monitoring Studio with the currently loaded 1D spectra",
+                        )
+                        .clicked()
+                    {
+                        state.pending_open_reaction_studio = true;
+                    }
+                });
+            });
+    }
+
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
 

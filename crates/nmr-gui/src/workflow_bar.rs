@@ -185,6 +185,7 @@ pub enum WorkbenchAction {
     AnalyzeCestExchange,
     FitLigandTitrationCspKd,
     SendOverlaid2dToLigandCsp,
+    OpenReactionMonitoringStudio,
 
     // --- 8. Octet Chemical Studio (5) ---
     SwitchToOctetChemStudio,
@@ -342,6 +343,7 @@ impl WorkbenchAction {
         Self::AnalyzeCestExchange,
         Self::FitLigandTitrationCspKd,
         Self::SendOverlaid2dToLigandCsp,
+        Self::OpenReactionMonitoringStudio,
         // Chemistry (5)
         Self::SwitchToOctetChemStudio,
         Self::ImportLoadedProteinToOctet,
@@ -1398,6 +1400,16 @@ impl WorkbenchAction {
                 category: "Relaxation & Dynamics",
                 title: "Send Overlaid 2D Series -> Ligand CSP",
                 description: "Transfer active 2D HSQC and overlaid titration spectra with custom colors and Bruker titles into Ligand CSP Studio",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::OpenReactionMonitoringStudio => ActionMetadata {
+                action: self,
+                menu: TopMenu::Dynamics,
+                category: "Reaction Monitoring",
+                title: "Reaction Monitoring Studio",
+                description: "Open interactive reaction monitoring, drift detection, MCR-ALS curve resolution, and kinetic modeling studio",
                 modifier_shortcut: None,
                 chord_badge: None,
                 menu_separator_after: false,
@@ -2711,6 +2723,10 @@ pub trait ResponsiveWorkbenchHost {
     fn draw_mobile_chem_1d_qnmr_view(&mut self, ui: &mut egui::Ui);
     fn draw_dosy_view(&mut self, ui: &mut egui::Ui);
     fn draw_metabolomics_view(&mut self, ui: &mut egui::Ui);
+    fn reaction_monitor_overlay_active(&self) -> bool {
+        false
+    }
+    fn draw_reaction_monitor_view(&mut self, _ui: &mut egui::Ui) {}
 }
 
 /// Render the complete responsive workbench shell for the current frame (`CompactMobile`,
@@ -3171,66 +3187,74 @@ fn render_tablet_split_shell<H: ResponsiveWorkbenchHost>(
     let max_dock_w = (content_rect.width() - 436.0).clamp(220.0, 300.0);
     let default_dock_w = max_dock_w.min(265.0);
 
-    match host.host_workspace_mode() {
-        HostWorkspaceMode::ProteinNmr => {
-            if !host.is_1d_full_canvas() {
-                egui::Panel::top("top_controls_panel").show(ui, |ui| {
-                    host.draw_protein_top_controls_and_ribbon(ui);
-                });
+    if host.reaction_monitor_overlay_active() {
+        let c = egui::CentralPanel::default().show(ui, |ui| {
+            active_viz_rect = ui.available_rect_before_wrap();
+            host.draw_reaction_monitor_view(ui);
+        });
+        central_panel_rect = c.response.rect;
+    } else {
+        match host.host_workspace_mode() {
+            HostWorkspaceMode::ProteinNmr => {
+                if !host.is_1d_full_canvas() {
+                    egui::Panel::top("top_controls_panel").show(ui, |ui| {
+                        host.draw_protein_top_controls_and_ribbon(ui);
+                    });
 
-                // At most ONE side dock on TabletSplit (`StripsRight` OR `Mol3dLeft`, never both!)
-                match shell.tablet_dock {
-                    TabletActiveDock::StripsRight if host.show_strips_dock() => {
-                        let r = egui::Panel::right("tablet_right_strip_inspector")
-                            .default_size(default_dock_w)
-                            .min_size(220.0)
-                            .max_size(max_dock_w)
-                            .resizable(true)
-                            .show(ui, |ui| {
-                                host.draw_strips_inspector_view(ui);
-                            });
-                        right_dock_rect = Some(r.response.rect);
+                    // At most ONE side dock on TabletSplit (`StripsRight` OR `Mol3dLeft`, never both!)
+                    match shell.tablet_dock {
+                        TabletActiveDock::StripsRight if host.show_strips_dock() => {
+                            let r = egui::Panel::right("tablet_right_strip_inspector")
+                                .default_size(default_dock_w)
+                                .min_size(220.0)
+                                .max_size(max_dock_w)
+                                .resizable(true)
+                                .show(ui, |ui| {
+                                    host.draw_strips_inspector_view(ui);
+                                });
+                            right_dock_rect = Some(r.response.rect);
+                        }
+                        TabletActiveDock::Mol3dLeft if host.show_mol3d_dock() => {
+                            let l = egui::Panel::left("tablet_mol3d_structure_dock")
+                                .default_size(default_dock_w)
+                                .min_size(220.0)
+                                .max_size(max_dock_w)
+                                .resizable(true)
+                                .show(ui, |ui| {
+                                    let _ = host.draw_mol3d_structure_view(ui);
+                                });
+                            left_dock_rect = Some(l.response.rect);
+                        }
+                        _ => {}
                     }
-                    TabletActiveDock::Mol3dLeft if host.show_mol3d_dock() => {
-                        let l = egui::Panel::left("tablet_mol3d_structure_dock")
-                            .default_size(default_dock_w)
-                            .min_size(220.0)
-                            .max_size(max_dock_w)
-                            .resizable(true)
-                            .show(ui, |ui| {
-                                let _ = host.draw_mol3d_structure_view(ui);
-                            });
-                        left_dock_rect = Some(l.response.rect);
-                    }
-                    _ => {}
                 }
-            }
 
-            let c = egui::CentralPanel::default().show(ui, |ui| {
-                active_viz_rect = host.draw_protein_desktop_central(ui);
-            });
-            central_panel_rect = c.response.rect;
-        }
-        HostWorkspaceMode::OctetChem => {
-            let (c_rect, l_rect, r_rect) = host.draw_octet_desktop_or_tablet(ui, true);
-            central_panel_rect = c_rect;
-            active_viz_rect = c_rect;
-            left_dock_rect = l_rect;
-            right_dock_rect = r_rect;
-        }
-        HostWorkspaceMode::Dosy => {
-            let c = egui::CentralPanel::default().show(ui, |ui| {
-                active_viz_rect = ui.available_rect_before_wrap();
-                host.draw_dosy_view(ui);
-            });
-            central_panel_rect = c.response.rect;
-        }
-        HostWorkspaceMode::Metabolomics => {
-            let c = egui::CentralPanel::default().show(ui, |ui| {
-                active_viz_rect = ui.available_rect_before_wrap();
-                host.draw_metabolomics_view(ui);
-            });
-            central_panel_rect = c.response.rect;
+                let c = egui::CentralPanel::default().show(ui, |ui| {
+                    active_viz_rect = host.draw_protein_desktop_central(ui);
+                });
+                central_panel_rect = c.response.rect;
+            }
+            HostWorkspaceMode::OctetChem => {
+                let (c_rect, l_rect, r_rect) = host.draw_octet_desktop_or_tablet(ui, true);
+                central_panel_rect = c_rect;
+                active_viz_rect = c_rect;
+                left_dock_rect = l_rect;
+                right_dock_rect = r_rect;
+            }
+            HostWorkspaceMode::Dosy => {
+                let c = egui::CentralPanel::default().show(ui, |ui| {
+                    active_viz_rect = ui.available_rect_before_wrap();
+                    host.draw_dosy_view(ui);
+                });
+                central_panel_rect = c.response.rect;
+            }
+            HostWorkspaceMode::Metabolomics => {
+                let c = egui::CentralPanel::default().show(ui, |ui| {
+                    active_viz_rect = ui.available_rect_before_wrap();
+                    host.draw_metabolomics_view(ui);
+                });
+                central_panel_rect = c.response.rect;
+            }
         }
     }
 
@@ -3296,62 +3320,70 @@ fn render_desktop_full_shell<H: ResponsiveWorkbenchHost>(
     let central_panel_rect: egui::Rect;
     let mut active_viz_rect = egui::Rect::ZERO;
 
-    match host.host_workspace_mode() {
-        HostWorkspaceMode::ProteinNmr => {
-            if !host.is_1d_full_canvas() {
-                egui::Panel::top("top_controls_panel").show(ui, |ui| {
-                    host.draw_protein_top_controls_and_ribbon(ui);
+    if host.reaction_monitor_overlay_active() {
+        let c_resp = egui::CentralPanel::default().show(ui, |ui| {
+            active_viz_rect = ui.available_rect_before_wrap();
+            host.draw_reaction_monitor_view(ui);
+        });
+        central_panel_rect = c_resp.response.rect;
+    } else {
+        match host.host_workspace_mode() {
+            HostWorkspaceMode::ProteinNmr => {
+                if !host.is_1d_full_canvas() {
+                    egui::Panel::top("top_controls_panel").show(ui, |ui| {
+                        host.draw_protein_top_controls_and_ribbon(ui);
+                    });
+                }
+
+                let sb_open = host.show_workbook_sidebar();
+                if host.show_strips_dock() && !host.is_1d_full_canvas() {
+                    let r_resp = egui::Panel::right("right_strip_inspector")
+                        .default_size(if sb_open { 244.0 } else { 300.0 })
+                        .min_size(236.0)
+                        .show(ui, |ui| {
+                            host.draw_strips_inspector_view(ui);
+                        });
+                    right_dock_rect = Some(r_resp.response.rect);
+                }
+
+                if host.show_mol3d_dock() && !host.is_1d_full_canvas() {
+                    let l_resp = egui::Panel::left("mol3d_structure_dock")
+                        .default_size(if sb_open { 324.0 } else { 390.0 })
+                        .min_size(if sb_open { 248.0 } else { 280.0 })
+                        .max_size(680.0)
+                        .resizable(true)
+                        .show(ui, |ui| {
+                            let _ = host.draw_mol3d_structure_view(ui);
+                        });
+                    left_dock_rect = Some(l_resp.response.rect);
+                }
+
+                let c_resp = egui::CentralPanel::default().show(ui, |ui| {
+                    active_viz_rect = host.draw_protein_desktop_central(ui);
                 });
+                central_panel_rect = c_resp.response.rect;
             }
-
-            let sb_open = host.show_workbook_sidebar();
-            if host.show_strips_dock() && !host.is_1d_full_canvas() {
-                let r_resp = egui::Panel::right("right_strip_inspector")
-                    .default_size(if sb_open { 244.0 } else { 300.0 })
-                    .min_size(236.0)
-                    .show(ui, |ui| {
-                        host.draw_strips_inspector_view(ui);
-                    });
-                right_dock_rect = Some(r_resp.response.rect);
+            HostWorkspaceMode::OctetChem => {
+                let (c_rect, l_rect, r_rect) = host.draw_octet_desktop_or_tablet(ui, false);
+                central_panel_rect = c_rect;
+                active_viz_rect = c_rect;
+                left_dock_rect = l_rect;
+                right_dock_rect = r_rect;
             }
-
-            if host.show_mol3d_dock() && !host.is_1d_full_canvas() {
-                let l_resp = egui::Panel::left("mol3d_structure_dock")
-                    .default_size(if sb_open { 324.0 } else { 390.0 })
-                    .min_size(if sb_open { 248.0 } else { 280.0 })
-                    .max_size(680.0)
-                    .resizable(true)
-                    .show(ui, |ui| {
-                        let _ = host.draw_mol3d_structure_view(ui);
-                    });
-                left_dock_rect = Some(l_resp.response.rect);
+            HostWorkspaceMode::Dosy => {
+                let c_resp = egui::CentralPanel::default().show(ui, |ui| {
+                    active_viz_rect = ui.available_rect_before_wrap();
+                    host.draw_dosy_view(ui);
+                });
+                central_panel_rect = c_resp.response.rect;
             }
-
-            let c_resp = egui::CentralPanel::default().show(ui, |ui| {
-                active_viz_rect = host.draw_protein_desktop_central(ui);
-            });
-            central_panel_rect = c_resp.response.rect;
-        }
-        HostWorkspaceMode::OctetChem => {
-            let (c_rect, l_rect, r_rect) = host.draw_octet_desktop_or_tablet(ui, false);
-            central_panel_rect = c_rect;
-            active_viz_rect = c_rect;
-            left_dock_rect = l_rect;
-            right_dock_rect = r_rect;
-        }
-        HostWorkspaceMode::Dosy => {
-            let c_resp = egui::CentralPanel::default().show(ui, |ui| {
-                active_viz_rect = ui.available_rect_before_wrap();
-                host.draw_dosy_view(ui);
-            });
-            central_panel_rect = c_resp.response.rect;
-        }
-        HostWorkspaceMode::Metabolomics => {
-            let c_resp = egui::CentralPanel::default().show(ui, |ui| {
-                active_viz_rect = ui.available_rect_before_wrap();
-                host.draw_metabolomics_view(ui);
-            });
-            central_panel_rect = c_resp.response.rect;
+            HostWorkspaceMode::Metabolomics => {
+                let c_resp = egui::CentralPanel::default().show(ui, |ui| {
+                    active_viz_rect = ui.available_rect_before_wrap();
+                    host.draw_metabolomics_view(ui);
+                });
+                central_panel_rect = c_resp.response.rect;
+            }
         }
     }
 

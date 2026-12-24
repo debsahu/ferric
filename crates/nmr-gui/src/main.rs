@@ -216,6 +216,7 @@ use nmr_gui::{
         DEFAULT_AUTOSAVE_DEBOUNCE_SECS, KIND_PROJECT, KIND_STARTING_POINT, KIND_TEMPLATE,
         URL_FRAGMENT_PREFIX,
     },
+    reaction_panel::{render_reaction_panel, ReactionPanelAction, ReactionPanelState},
     relax_panel::{RelaxPanelAction, RelaxPanelState},
     session_io::WorkbenchSessionController,
     sidechain_widget::{
@@ -411,6 +412,7 @@ enum WorkspaceMode {
     OctetChem,
     Dosy,
     Metabolomics,
+    ReactionMonitor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1750,6 +1752,7 @@ struct NmrWorkbenchApp {
     octet_app: ChemDrawPanel,
     dosy_panel: DosyPanelState,
     metabolomics_panel: MetabolomicsStudioPanel,
+    reaction_panel: ReactionPanelState,
     #[cfg(not(target_arch = "wasm32"))]
     gpu_engine: Option<GpuEngine>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -3585,6 +3588,7 @@ impl Default for NmrWorkbenchApp {
             octet_app,
             dosy_panel: DosyPanelState::new_empty(),
             metabolomics_panel: MetabolomicsStudioPanel::new(),
+            reaction_panel: ReactionPanelState::new(),
             solver_kind: GuiSolverKind::default(),
             regime_kind: GuiRegimeKind::default(),
             metal_ligands_input: String::new(),
@@ -11692,6 +11696,9 @@ impl NmrWorkbenchApp {
             WorkspaceMode::Metabolomics => {
                 ActiveWorkbookSelection::Studio(WorkbookStudioKind::MetabolomicsCohort)
             }
+            WorkspaceMode::ReactionMonitor => {
+                ActiveWorkbookSelection::Studio(WorkbookStudioKind::RelaxationDynamics)
+            }
             WorkspaceMode::ProteinNmr => {
                 if self.show_relax_panel || self.show_dynamics_panel {
                     ActiveWorkbookSelection::Studio(WorkbookStudioKind::RelaxationDynamics)
@@ -11930,6 +11937,20 @@ impl NmrWorkbenchApp {
                 self.status_msg =
                     format!("Sent {n} 1D spectra into Metabolomics PCA / OPLS-DA / STOCSY Studio");
             }
+        }
+        if self.stack1d_panel.pending_open_reaction_studio {
+            self.stack1d_panel.pending_open_reaction_studio = false;
+            match self.reaction_panel.import_from_stack1d(&self.stack1d_panel) {
+                Ok(n) => {
+                    self.status_msg =
+                        format!("Imported {n} 1D spectra into Reaction Monitoring Studio");
+                }
+                Err(e) => {
+                    self.reaction_panel.last_error = Some(e.clone());
+                    self.status_msg = format!("Reaction Monitoring Studio: {e}");
+                }
+            }
+            self.workspace_mode = WorkspaceMode::ReactionMonitor;
         }
     }
 
@@ -19962,6 +19983,10 @@ impl NmrWorkbenchApp {
             WorkbenchAction::SwitchModeMetabolomics => {
                 self.set_workbench_mode(WorkbenchMode::Metabolomics);
             }
+            WorkbenchAction::OpenReactionMonitoringStudio => {
+                self.workspace_mode = WorkspaceMode::ReactionMonitor;
+                self.status_msg = "Reaction Monitoring Studio".to_string();
+            }
             WorkbenchAction::ToggleDeveloperBenchmarkMode => {
                 self.developer_benchmark_mode = !self.developer_benchmark_mode;
                 self.status_msg = format!(
@@ -23187,7 +23212,12 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
             WorkspaceMode::OctetChem => HostWorkspaceMode::OctetChem,
             WorkspaceMode::Dosy => HostWorkspaceMode::Dosy,
             WorkspaceMode::Metabolomics => HostWorkspaceMode::Metabolomics,
+            WorkspaceMode::ReactionMonitor => HostWorkspaceMode::ProteinNmr,
         }
+    }
+
+    fn reaction_monitor_overlay_active(&self) -> bool {
+        self.workspace_mode == WorkspaceMode::ReactionMonitor
     }
 
     fn set_host_workspace_mode(&mut self, mode: HostWorkspaceMode) {
@@ -23783,6 +23813,32 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
 
     fn draw_metabolomics_view(&mut self, ui: &mut egui::Ui) {
         self.metabolomics_panel.ui(ui);
+    }
+
+    fn draw_reaction_monitor_view(&mut self, ui: &mut egui::Ui) {
+        let trace_count = self.stack1d_panel.traces.len();
+        for action in render_reaction_panel(ui, &mut self.reaction_panel, trace_count) {
+            match action {
+                ReactionPanelAction::RequestImportFromStack1d => {
+                    match self.reaction_panel.import_from_stack1d(&self.stack1d_panel) {
+                        Ok(n) => {
+                            self.status_msg =
+                                format!("Imported {n} 1D spectra into Reaction Monitoring Studio");
+                        }
+                        Err(e) => {
+                            self.reaction_panel.last_error = Some(e.clone());
+                            self.status_msg = format!("Reaction import failed: {e}");
+                        }
+                    }
+                }
+                ReactionPanelAction::LoadedDemo(name) => {
+                    self.status_msg = format!("Loaded reaction monitoring demo: {name}");
+                }
+                ReactionPanelAction::ExportedDossier { filename, .. } => {
+                    self.status_msg = format!("Prepared {filename} in memory");
+                }
+            }
+        }
     }
 }
 
@@ -24504,6 +24560,7 @@ impl NmrWorkbenchApp {
             WorkspaceMode::OctetChem => "CHEM_1D".to_string(),
             WorkspaceMode::Dosy => "DOSY_2D".to_string(),
             WorkspaceMode::Metabolomics => "METABOLOMICS_1D".to_string(),
+            WorkspaceMode::ReactionMonitor => "REACTION_MONITOR_1D".to_string(),
         };
 
         let mut loaded_spectra = Vec::new();
@@ -24581,6 +24638,7 @@ impl NmrWorkbenchApp {
             WorkspaceMode::OctetChem => "Chem2D",
             WorkspaceMode::Dosy => "Dosy",
             WorkspaceMode::Metabolomics => "Metabolomics",
+            WorkspaceMode::ReactionMonitor => "ReactionMonitor",
         }
         .to_string();
         let status_copy = self.status_msg.clone();
