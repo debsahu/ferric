@@ -904,7 +904,7 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 
 ---
 
-## Phase 36: Ecosystem Interchange (XEASY/CARA), Python Bindings & Container Distribution (`v0.23.0`; pull-forward eligible after Phase 32)
+## Phase 36: Ecosystem Interchange (XEASY/CARA) & Python Bindings (`v0.23.0`; pull-forward eligible after Phase 32)
 
 ### T36.1: Clean-Room XEASY & CARA `.prot` / `.peaks` Interchange (`v0.23.0`, pull-forward eligible) `[ ]`
 - **Task ID**: `T36.1`
@@ -919,11 +919,4 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 - **Clean-Room Literature Citations**: Open `PyO3` (MIT/Apache-2.0) and `maturin` (MIT/Apache-2.0) Python-extension packaging standards; NumPy C-API / buffer protocol interoperability alongside `nmrglue`.
 - **User/CLI/GUI Contract**: Add a thin, MIT/Apache-2.0-licensed `PyO3` + `maturin` Python extension exposing `nmr-core`'s high-leverage engines with zero-copy/NumPy-friendly interfaces: 1D/2D/3D FID & spectrum processing, classical/neural peak picking, backbone resonance assignment (`standard` / `evo-graph` / `idp-joint`), 1D multiplet/QM & `DOSY` fitting, and small-molecule/protein chemical-shift prediction. Include wheel-building CI (`manylinux`, macOS `arm64`/`x86_64`, Windows) and PyPI release publishing.
 - **Quantitative Done Gate**: Python `pytest` suite verifies numerical parity (`< 1e-12` on deterministic `f64` APIs) with `nmr-core`, zero-copy NumPy array round-trips, clean `maturin build` across CI wheel matrix, and all new dependencies recorded in `THIRD_PARTY.md`. `[ ]`
-
-### T36.3: Reproducible OCI Container Image & `conda`/`pixi` Recipe (`v0.23.0`, pull-forward eligible) `[ ]`
-- **Task ID**: `T36.3`
-- **Owned Files/Modules**: `Dockerfile`, `conda/`, `.github/workflows/`
-- **Clean-Room Literature Citations**: Open OCI container image specification and `conda-forge` / `pixi` packaging standards.
-- **User/CLI/GUI Contract**: Provide a slim multi-stage `Dockerfile` publishing a GHCR image for headless `ferric` CLI, MCP server, and HTTP service (suitable for HPC Apptainer/Singularity conversion), plus a `conda-forge` / `pixi` recipe enabling one-command installation without a Rust toolchain.
-- **Quantitative Done Gate**: Automated CI image build runs `ferric --version` and a smoke benchmark cleanly inside the container, documents Apptainer/Singularity pull usage, and validates the `conda`/`pixi` recipe manifest. `[ ]`
 
