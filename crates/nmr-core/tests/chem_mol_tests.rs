@@ -2019,20 +2019,38 @@ fn t32_5_parse_inchi_fail_closed_refusals() {
         "InChI=1S/CH4/h1H4 ", // trimmed is ok, internal whitespace rejected below
         "InChI=1S/CH4 /h1H4",
         // Unsupported / duplicate layers
-        "InChI=1S/C3H4N2/c1-2-5-3-4-1/h1-3H,(H,4,5)/f/h4H",
-        "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3/i1+1",
         "InChI=1S/ClH.Na/h1H;/q;+1/p-1/rClH.Na/h1H;/q;+1/p-1",
         "InChI=1S/C2H6O/c1-2-3/c1-2-3/h3H,2H2,1H3",
-        // Relative / racemic stereo
+        // Atomic hydrogen radical (must NOT import as H2!)
+        "InChI=1S/H",
+        "InChI=1/H",
+        "InChI=1S/H/h1H",
+        "InChI=1S/H/i1D",
+        // Relative / racemic stereo (main, isotopic, fixed-H)
         "InChI=1S/C3H7NO2/c1-2(4)3(5)6/h2H,4H2,1H3,(H,5,6)/t2-/m0/s2",
         "InChI=1S/C3H7NO2/c1-2(4)3(5)6/h2H,4H2,1H3,(H,5,6)/t2-/m0/s3",
+        "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3/i2D/t2-/m0/s2",
+        "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3/i2D/t2-/m0/s3",
         // Metal coordination & unsupported transition metals
         "InChI=1S/Fe",
         "InChI=1S/Fe/q+2",
         "InChI=1S/Na",
         "InChI=1S/C2H6Fe/c1-3-2/h1-2H3",
-        // Ambiguous mobile-H tautomerism (4-methylimidazole: asymmetric ring N)
-        "InChI=1S/C4H6N2/c1-4-2-5-3-6-4/h2-3H,1H3,(H,5,6)",
+        // Malformed / out-of-range /i isotope layers
+        "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3/i",
+        "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3/i9+1",
+        "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3/i1+999",
+        "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3/i1-99",
+        "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3/i1D4",
+        "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3/i1+abc",
+        "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3/i1+1,1+2",
+        // Malformed / unsatisfiable /f fixed-H layers
+        "InChI=1/H3O4P/c1-5(2,3)4/h(H3,1,2,3,4)/f/h5H3",
+        "InChI=1/C2H4O2/c1-2(3)4/h1H3,(H,3,4)/f/h9H",
+        "InChI=1/C2H4O2/c1-2(3)4/h1H3,(H,3,4)/f/h3-4H",
+        "InChI=1/C2H4O2/c1-2(3)4/h1H3,(H,3,4)/fC3H4O2/h3H",
+        "InChI=1/H3N/h1H3/p+1/fH4N/h/q+1",
+        "InChI=1/C2H4O2/c1-2(3)4/h1H3,(H,3,4)/f/h",
         // Ambiguous charge / protonation
         "InChI=1S/C2H6O2/c3-1-2-4/h3-4H,1-2H2/p-1",
         "InChI=1S/C3H8/c1-3-2/h3H2,1-2H3/q+1",
@@ -2047,7 +2065,12 @@ fn t32_5_parse_inchi_fail_closed_refusals() {
 
     for bad in refusals {
         if bad.is_empty() {
-            assert!(parse_inchi(bad).is_err(), "expected Err for empty InChI");
+            let err = parse_inchi(bad).expect_err("expected Err for empty InChI");
+            assert!(
+                err.message.contains("SMILES"),
+                "refusal message should suggest SMILES: {}",
+                err.message
+            );
             continue;
         }
         // Skip the intentional trimmed-trailing-space case
@@ -2055,9 +2078,351 @@ fn t32_5_parse_inchi_fail_closed_refusals() {
             assert!(parse_inchi(bad).is_ok());
             continue;
         }
+        let err = parse_inchi(bad)
+            .expect_err(&format!("expected fail-closed Err for '{bad}', but got Ok"));
         assert!(
-            parse_inchi(bad).is_err(),
-            "expected fail-closed Err for '{bad}', but got Ok"
+            err.message.contains("SMILES"),
+            "refusal message for '{bad}' should suggest SMILES: {}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn r2_parse_inchi_atomic_hydrogen_refused_and_h2_preserved() {
+    for bad in [
+        "InChI=1S/H",
+        "InChI=1/H",
+        "InChI=1S/H/h1H",
+        "InChI=1S/H/i1D",
+    ] {
+        let err = parse_inchi(bad).expect_err(&format!("must refuse atomic H: {bad}"));
+        assert!(
+            err.message.contains("Atomic hydrogen") && err.message.contains("SMILES"),
+            "unexpected error for {bad}: {}",
+            err.message
+        );
+    }
+    // H2, H+, H- remain valid.
+    let h2 = parse_inchi("InChI=1S/H2/h1H").unwrap();
+    assert_eq!(h2.atoms.len(), 2);
+    assert_eq!(write_canonical_smiles(&h2), "[H][H]");
+    let hp = parse_inchi("InChI=1S/H/q+1").unwrap();
+    assert_eq!(hp.atoms.len(), 1);
+    assert_eq!(hp.atoms[0].formal_charge, 1);
+    let hm = parse_inchi("InChI=1S/H/q-1").unwrap();
+    assert_eq!(hm.atoms.len(), 1);
+    assert_eq!(hm.atoms[0].formal_charge, -1);
+}
+
+#[test]
+fn r2_parse_inchi_isotopes_deuterium_heavy_and_chiral_d() {
+    let eq_cases = [
+        // CD3OH
+        ("InChI=1S/CH4O/c1-2/h2H,1H3/i1D3", "[2H]C([2H])([2H])O"),
+        // CD3OD
+        (
+            "InChI=1S/CH4O/c1-2/h2H,1H3/i1D3,2D",
+            "[2H]C([2H])([2H])O[2H]",
+        ),
+        // CH3CD2OH
+        ("InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3/i2D2", "[2H]C([2H])(C)O"),
+        // C6H5D
+        ("InChI=1S/C6H6/c1-2-4-6-5-3-1/h1-6H/i1D", "[2H]c1ccccc1"),
+        // C6D6
+        (
+            "InChI=1S/C6H6/c1-2-4-6-5-3-1/h1-6H/i1D,2D,3D,4D,5D,6D",
+            "[2H]c1c([2H])c([2H])c([2H])c([2H])c1[2H]",
+        ),
+        // H2^18O
+        ("InChI=1S/H2O/h1H2/i1+2", "[18OH2]"),
+        // D2O
+        ("InChI=1S/H2O/h1H2/i1D2", "[2H]O[2H]"),
+        // D2^18O
+        ("InChI=1S/H2O/h1H2/i1+2D2", "[2H][18O][2H]"),
+        // D2 via atom+attached D and via two atom indices
+        ("InChI=1S/H2/h1H/i1+1D", "[2H][2H]"),
+        ("InChI=1S/H2/h1H/i1D,2D", "[2H][2H]"),
+        // CH3^13COOH
+        ("InChI=1S/C2H4O2/c1-2(3)4/h1H3,(H,3,4)/i2+1", "C[13C](=O)O"),
+        // CD3COOD via isotopic exchangeable /hD sublayer
+        (
+            "InChI=1S/C2H4O2/c1-2(3)4/h1H3,(H,3,4)/i1D3/hD",
+            "[2H]C([2H])([2H])C(=O)O[2H]",
+        ),
+        // 15NH4+
+        ("InChI=1S/H3N/h1H3/p+1/i1+1", "[15NH4+]"),
+        // 15NH4Cl (adduct & fixed-H ionic form)
+        ("InChI=1S/ClH.H3N/h1H;1H3/i;1+1", "Cl.[15NH3]"),
+        (
+            "InChI=1/ClH.H3N/h1H;1H3/fCl.H4N/h;1H/q-1;+1/i;1+1",
+            "[Cl-].[15NH4+]",
+        ),
+        // 13C-ethanol (relative +1 shift)
+        ("InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3/i1+1", "[13CH3]CO"),
+        // Bromobenzene 81Br and 79Br (IUPAC rounded mass for Br = 80!)
+        (
+            "InChI=1S/C6H5Br/c7-6-4-2-1-3-5-6/h1-5H/i7+1",
+            "[81Br]c1ccccc1",
+        ),
+        (
+            "InChI=1S/C6H5Br/c7-6-4-2-1-3-5-6/h1-5H/i7-1",
+            "[79Br]c1ccccc1",
+        ),
+    ];
+
+    for (inchi, smi) in eq_cases {
+        let m_inc =
+            parse_inchi(inchi).unwrap_or_else(|e| panic!("parse_inchi failed for {inchi}: {e}"));
+        let m_smi =
+            parse_smiles(smi).unwrap_or_else(|e| panic!("parse_smiles failed for {smi}: {e}"));
+        assert_eq!(
+            write_canonical_smiles(&m_inc),
+            write_canonical_smiles(&m_smi),
+            "isotope SMILES mismatch for {inchi} vs {smi}"
+        );
+    }
+
+    // Isotope-induced stereocenter: (R)- and (S)-ethanol-1-d1 (`/i2D/t2-/m1/s1` vs `/m0/s1`)
+    let et_r = parse_inchi("InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3/i2D/t2-/m1/s1").unwrap();
+    let et_s = parse_inchi("InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3/i2D/t2-/m0/s1").unwrap();
+    let cip_r: Vec<_> = perceive_cip(&et_r).atoms.values().copied().collect();
+    let cip_s: Vec<_> = perceive_cip(&et_s).atoms.values().copied().collect();
+    assert_eq!(cip_r, vec![CipAtomDescriptor::R]);
+    assert_eq!(cip_s, vec![CipAtomDescriptor::S]);
+    assert_ne!(write_canonical_smiles(&et_r), write_canonical_smiles(&et_s));
+}
+
+#[test]
+fn r2_parse_inchi_mobile_h_tautomers_chemical_preference() {
+    // Each case verifies exact preferred tautomer (C=O, C=S, S=O, P=O, aromatic NH) and valid valence.
+    let preferred_cases = [
+        // Amides
+        ("InChI=1S/CH3NO/c2-1-3/h1H,(H2,2,3)", "NC=O"), // formamide
+        ("InChI=1S/C2H5NO/c1-2(3)4/h1H3,(H2,3,4)", "CC(=O)N"), // acetamide
+        (
+            "InChI=1S/C3H7NO/c1-3(5)4-2/h1-2H3,(H,4,5)",
+            "CC(=O)NC",
+        ), // N-methylacetamide
+        (
+            "InChI=1S/C8H9NO/c1-7(10)9-8-5-3-2-4-6-8/h2-6H,1H3,(H,9,10)",
+            "CC(=O)Nc1ccccc1",
+        ), // acetanilide
+        (
+            "InChI=1S/C7H7NO/c8-7(9)6-4-2-1-3-5-6/h1-5H,(H2,8,9)",
+            "NC(=O)c1ccccc1",
+        ), // benzamide
+        (
+            "InChI=1S/C6H6N2O/c7-6(9)5-1-3-8-4-2-5/h1-4H,(H2,7,9)",
+            "NC(=O)c1ccncc1",
+        ), // isonicotinamide
+        (
+            "InChI=1S/C13H11NO/c15-13(11-7-3-1-4-8-11)14-12-9-5-2-6-10-12/h1-10H,(H,14,15)",
+            "O=C(Nc1ccccc1)c1ccccc1",
+        ), // benzanilide
+        // Thioamides & thiocarbanilide
+        ("InChI=1S/C2H5NS/c1-2(3)4/h1H3,(H2,3,4)", "CC(=S)N"), // thioacetamide
+        (
+            "InChI=1S/C13H12N2S/c16-13(14-11-7-3-1-4-8-11)15-12-9-5-2-6-10-12/h1-10H,(H2,14,15,16)",
+            "S=C(Nc1ccccc1)Nc1ccccc1",
+        ), // thiocarbanilide
+        // Sulfonamide (tosylamide)
+        (
+            "InChI=1S/C7H9NO2S/c1-6-2-4-7(5-3-6)11(8,9)10/h2-5H,1H3,(H2,8,9,10)",
+            "Cc1ccc(S(N)(=O)=O)cc1",
+        ),
+        // Urea
+        ("InChI=1S/CH4N2O/c2-1(3)4/h(H4,2,3,4)", "NC(=O)N"),
+        // Lactams & imides
+        (
+            "InChI=1S/C4H7NO/c6-4-2-1-3-5-4/h1-3H2,(H,5,6)",
+            "O=C1CCCN1",
+        ), // pyrrolidin-2-one
+        (
+            "InChI=1S/C6H11NO/c8-6-4-2-1-3-5-7-6/h1-5H2,(H,7,8)",
+            "O=C1CCCCCN1",
+        ), // caprolactam
+        (
+            "InChI=1S/C4H5NO2/c6-3-1-2-4(7)5-3/h1-2H2,(H,5,6,7)",
+            "O=C1CCC(=O)N1",
+        ), // succinimide
+        (
+            "InChI=1S/C8H5NO2/c10-7-5-3-1-2-4-6(5)8(11)9-7/h1-4H,(H,9,10,11)",
+            "O=C1NC(=O)c2ccccc12",
+        ), // phthalimide
+        // 2-pyridinol / 4-pyridinol -> keto-amide (pyridone) preference
+        (
+            "InChI=1S/C5H5NO/c7-5-3-1-2-4-6-5/h1-4H,(H,6,7)",
+            "O=c1cccc[nH]1",
+        ),
+        (
+            "InChI=1S/C5H5NO/c7-5-1-3-6-4-2-5/h1-4H,(H,6,7)",
+            "O=c1cc[nH]cc1",
+        ),
+        // Azoles / purines (theophylline verified below, adenine, indazole, 4-methylimidazole)
+        (
+            "InChI=1S/C5H5N5/c6-4-3-5(9-1-7-3)10-2-8-4/h1-2H,(H3,6,7,8,9,10)",
+            "Nc1ncnc2[nH]cnc12",
+        ), // adenine
+        (
+            "InChI=1S/C7H6N2/c1-2-4-7-6(3-1)5-8-9-7/h1-5H,(H,8,9)",
+            "c1ccc2[nH]ncc2c1",
+        ), // indazole
+        (
+            "InChI=1S/C4H6N2/c1-4-2-5-3-6-4/h2-3H,1H3,(H,5,6)",
+            "Cc1cnc[nH]1",
+        ), // 4-methylimidazole (canonical tautomer)
+        // Melatonin
+        (
+            "InChI=1S/C13H16N2O2/c1-9(16)14-6-5-10-8-15-13-4-3-11(17-2)7-12(10)13/h3-4,7-8,15H,5-6H2,1-2H3,(H,14,16)",
+            "COc1ccc2[nH]cc(CCNC(C)=O)c2c1",
+        ),
+        // Amino acids / protected amino acids (Boc-Gly, Boc-Ala, Ac-Asp, Arg)
+        (
+            "InChI=1S/C7H13NO4/c1-7(2,3)12-6(11)8-4-5(9)10/h4H2,1-3H3,(H,8,11)(H,9,10)",
+            "CC(C)(C)OC(=O)NCC(=O)O",
+        ), // Boc-Gly
+        (
+            "InChI=1S/C8H15NO4/c1-5(7(10)11)9-8(12)13-6(2,3)4/h5H,1-4H3,(H,9,12)(H,10,11)",
+            "CC(NC(=O)OC(C)(C)C)C(=O)O",
+        ), // Boc-Ala
+        (
+            "InChI=1S/C6H9NO5/c1-3(8)7-4(6(11)12)2-5(9)10/h4H,2H2,1H3,(H,7,8)(H,9,10)(H,11,12)",
+            "CC(=O)NC(CC(=O)O)C(=O)O",
+        ), // Ac-Asp
+    ];
+
+    // Check every molecule parses cleanly, satisfies charge=0 & exact Hill formula, and check exact tautomer.
+    for (inchi, expected_smi) in preferred_cases {
+        let m_inc =
+            parse_inchi(inchi).unwrap_or_else(|e| panic!("parse_inchi failed for {inchi}: {e}"));
+        let m_exp = parse_smiles(expected_smi)
+            .unwrap_or_else(|e| panic!("parse_smiles failed for {expected_smi}: {e}"));
+        assert_eq!(m_inc.total_charge(), 0, "expected neutral for {inchi}");
+        assert_eq!(
+            m_inc.hill_formula(),
+            m_exp.hill_formula(),
+            "formula mismatch for {inchi}"
+        );
+        // For 4-methylimidazole, indazole, and adenine, both 1H/2H or 7H/9H tautomers may differ in ring-N numbering;
+        // verify tautomer class explicitly.
+        if inchi.contains("C4H6N2") {
+            let c = write_canonical_smiles(&m_inc);
+            assert!(
+                c == write_canonical_smiles(&parse_smiles("Cc1cnc[nH]1").unwrap())
+                    || c == write_canonical_smiles(&parse_smiles("Cc1c[nH]cn1").unwrap()),
+                "unexpected 4-methylimidazole tautomer: {c}"
+            );
+        } else if inchi.contains("C5H5N5") {
+            let c = write_canonical_smiles(&m_inc);
+            assert!(
+                c == write_canonical_smiles(&parse_smiles("Nc1ncnc2[nH]cnc12").unwrap())
+                    || c == write_canonical_smiles(&parse_smiles("Nc1ncnc2c1[nH]cn2").unwrap()),
+                "unexpected adenine tautomer: {c}"
+            );
+        } else if inchi.contains("C7H6N2") {
+            let c = write_canonical_smiles(&m_inc);
+            assert!(
+                c == write_canonical_smiles(&parse_smiles("c1ccc2[nH]ncc2c1").unwrap())
+                    || c == write_canonical_smiles(&parse_smiles("c1ccc2cn[nH]c2c1").unwrap()),
+                "unexpected indazole tautomer: {c}"
+            );
+        } else {
+            assert_eq!(
+                write_canonical_smiles(&m_inc),
+                write_canonical_smiles(&m_exp),
+                "tautomer mismatch for {inchi}"
+            );
+        }
+    }
+
+    // Theophylline (authentic Standard InChI: Cn1c(=O)c2[nH]cnc2n(C)c1=O):
+    let theo =
+        parse_inchi("InChI=1S/C7H8N4O2/c1-10-5-4(8-3-9-5)6(12)11(2)7(10)13/h3H,1-2H3,(H,8,9)")
+            .unwrap();
+    assert_eq!(theo.hill_formula(), "C7H8N4O2");
+    assert_eq!(theo.total_charge(), 0);
+    let theo_c = write_canonical_smiles(&theo);
+    assert!(
+        theo_c == write_canonical_smiles(&parse_smiles("Cn1c(=O)c2[nH]cnc2n(C)c1=O").unwrap())
+            || theo_c
+                == write_canonical_smiles(&parse_smiles("Cn1c(=O)c2c(nc[nH]2)n(C)c1=O").unwrap()),
+        "unexpected theophylline tautomer: {theo_c}"
+    );
+
+    // Arginine (C6H14N4O2, neutral guanidine + COOH):
+    let arg = parse_inchi(
+        "InChI=1S/C6H14N4O2/c7-4(5(11)12)2-1-3-10-6(8)9/h4H,1-3,7H2,(H,11,12)(H4,8,9,10)",
+    )
+    .unwrap();
+    assert_eq!(arg.hill_formula(), "C6H14N4O2");
+    assert_eq!(arg.total_charge(), 0);
+    assert_eq!(arg.atoms.len(), 12);
+}
+
+#[test]
+fn r2_parse_inchi_fixed_h_layer() {
+    // Ammonium with /fH4N/h1H/q+1
+    let nh4 = parse_inchi("InChI=1/H3N/h1H3/p+1/fH4N/h1H/q+1").unwrap();
+    assert_eq!(write_canonical_smiles(&nh4), "[NH4+]");
+    assert_eq!(nh4.total_charge(), 1);
+
+    // Phosphoric acid with /f/h1-3H
+    let h3po4 = parse_inchi("InChI=1/H3O4P/c1-5(2,3)4/h(H3,1,2,3,4)/f/h1-3H").unwrap();
+    assert_eq!(
+        write_canonical_smiles(&h3po4),
+        write_canonical_smiles(&parse_smiles("O=P(O)(O)O").unwrap())
+    );
+
+    // Cyclopentanecarboxylic acid with /f/h7H
+    let cpa = parse_inchi("InChI=1/C6H10O2/c7-6(8)5-3-1-2-4-5/h5H,1-4H2,(H,7,8)/f/h7H").unwrap();
+    assert_eq!(
+        write_canonical_smiles(&cpa),
+        write_canonical_smiles(&parse_smiles("O=C(O)C1CCCC1").unwrap())
+    );
+
+    // Imidazole with /f/h4H (1H-imidazole)
+    let imid = parse_inchi("InChI=1S/C3H4N2/c1-2-5-3-4-1/h1-3H,(H,4,5)/f/h4H").unwrap();
+    assert_eq!(
+        write_canonical_smiles(&imid),
+        write_canonical_smiles(&parse_smiles("c1c[nH]cn1").unwrap())
+    );
+
+    // Glycine zwitterion via /f/h3H (H on N3)
+    let gly_zw = parse_inchi("InChI=1/C2H5NO2/c3-1-2(4)5/h1,3H2,(H,4,5)/f/h3H").unwrap();
+    assert_eq!(
+        write_canonical_smiles(&gly_zw),
+        write_canonical_smiles(&parse_smiles("[NH3+]CC(=O)[O-]").unwrap())
+    );
+    assert_eq!(gly_zw.total_charge(), 0);
+}
+
+#[test]
+fn r2_parse_inchi_main_group_and_noble_gases() {
+    let cases = [
+        ("InChI=1S/C2H6Te/c1-3-2/h1-2H3", "C[Te]C"),
+        ("InChI=1S/C2H6Se/c1-3-2/h1-2H3", "C[Se]C"),
+        ("InChI=1S/He", "[He]"),
+        ("InChI=1S/Ne", "[Ne]"),
+        ("InChI=1S/Ar", "[Ar]"),
+        ("InChI=1S/Kr", "[Kr]"),
+        ("InChI=1S/Xe", "[Xe]"),
+        ("InChI=1S/C4H12Si/c1-5(2,3)4/h1-4H3", "C[Si](C)(C)C"),
+        ("InChI=1S/C4H12Ge/c1-5(2,3)4/h1-4H3", "C[Ge](C)(C)C"),
+        ("InChI=1S/C4H12Sn/c1-5(2,3)4/h1-4H3", "C[Sn](C)(C)C"),
+        ("InChI=1S/C4H12Pb/c1-5(2,3)4/h1-4H3", "C[Pb](C)(C)C"),
+        ("InChI=1S/F2Xe/c1-3-2", "F[Xe]F"),
+        ("InChI=1S/O3Xe/c1-4(2)3", "O=[Xe](=O)=O"),
+    ];
+    for (inchi, smi) in cases {
+        let m_inc =
+            parse_inchi(inchi).unwrap_or_else(|e| panic!("parse_inchi failed for {inchi}: {e}"));
+        let m_smi =
+            parse_smiles(smi).unwrap_or_else(|e| panic!("parse_smiles failed for {smi}: {e}"));
+        assert_eq!(
+            write_canonical_smiles(&m_inc),
+            write_canonical_smiles(&m_smi),
+            "main-group/noble-gas mismatch for {inchi} vs {smi}"
         );
     }
 }
