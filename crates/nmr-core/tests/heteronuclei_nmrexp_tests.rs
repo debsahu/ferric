@@ -246,6 +246,25 @@ fn b11_and_si29_shift_ranges_and_couplings() {
     assert!((-110.0..=-80.0).contains(&ortho_sil[0].shift_ppm));
     assert_eq!(ortho_sil[0].environment_label, "Si(OR)4");
 
+    // 29Si silyl-alkyne, silacycle, and disilane environments.
+    let silyl_alkyne =
+        predict_heteronucleus_shifts_from_smiles("C[Si](C)(C)C#Cc1ccccc1", HeteroNucleus::Si29)
+            .expect("silyl-alkyne");
+    assert_eq!(silyl_alkyne[0].environment_label, "R3Si-alkyne");
+    assert!((-24.0..=-12.0).contains(&silyl_alkyne[0].shift_ppm));
+
+    let silacycle = predict_heteronucleus_shifts_from_smiles("C[Si]1(C)CCCC1", HeteroNucleus::Si29)
+        .expect("silacycle");
+    assert_eq!(silacycle[0].environment_label, "silacycle");
+    assert!((-28.0..=-8.0).contains(&silacycle[0].shift_ppm));
+
+    let disilane =
+        predict_heteronucleus_shifts_from_smiles("C[Si](C)(C)[Si](C)(C)C", HeteroNucleus::Si29)
+            .expect("disilane");
+    assert_eq!(disilane.len(), 2);
+    assert_eq!(disilane[0].environment_label, "Si-Si");
+    assert!((-26.0..=-14.0).contains(&disilane[0].shift_ppm));
+
     // Combined multi-nucleus prediction counts.
     let combo = AnalytMol::from_smiles("FC(F)(F)c1ccc(P(=O)(OC)OC)cc1").expect("combo mol");
     let all = predict_all_heteronucleus_shifts(&combo).expect("all heteronuclei");
@@ -649,4 +668,87 @@ fn hungarian_matcher_penalties_hard_gates_and_nmr_predict_pseudo_labels() {
         match_unassigned_peaks_hungarian(&h1_sites, &h1_peaks, &bad_cfg),
         Err(HeteroNucleusError::InvalidParameter(_))
     ));
+}
+
+#[test]
+fn nmrexp_bundle_float_roundtrip_bit_exact_regression_b1() {
+    // Regression test for R1 B1: without serde_json float_roundtrip, these three
+    // exact floats and ~9.3% of random f64 weights drift by 1 ULP across JSON
+    // serialization/deserialization, breaking the inner sha256_payload check.
+    let mut state: u64 = 0x5EED_CAFE_B1D1_2345;
+    let mut next_weight = || -> f64 {
+        // Deterministic SplitMix64 generator mapping uniformly into [-100.0, 100.0].
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let u = (z >> 11) as f64 / ((1u64 << 53) as f64);
+        u * 200.0 - 100.0
+    };
+
+    let mut layer0 = vec![10.301_689_147_949_219_f64];
+    layer0.extend((0..128).map(|_| next_weight()));
+    let layer1: Vec<f64> = (0..128).map(|_| next_weight()).collect();
+    assert!(layer0.len() + layer1.len() >= 200);
+
+    let mut bundle = NmrExpHeadBundle {
+        format_version: NMREXP_BUNDLE_FORMAT_V1.to_string(),
+        model_id: "nmrexp-f19-b1-roundtrip".to_string(),
+        nucleus: HeteroNucleus::F19,
+        weights_trained: true,
+        weights_provenance: "nmrexp-b1-regression-trained".to_string(),
+        license: NMREXP_CANONICAL_LICENSE.to_string(),
+        source_doi: NMREXP_SOURCE_DOI.to_string(),
+        sha256_payload: String::new(),
+        shift_offset_ppm: 46.041_864_812_949_996_f64,
+        shift_scale: 0.999_983_499_924_894_9_f64,
+        layer_weights: vec![layer0, layer1],
+        corpus_entry_count: 2048,
+        holdout_firewall_verified: true,
+    };
+    let expected_inner = bundle
+        .compute_payload_sha256()
+        .expect("author-side payload sha256");
+    bundle.sha256_payload = expected_inner.clone();
+
+    let bytes = serde_json::to_vec(&bundle).expect("serialize B1 regression bundle");
+    let outer_sha = sha256_hex(&bytes);
+
+    let mut registry = LazyModelRegistry::new();
+    registry.register(nmrexp_lazy_bundle_spec(
+        &bundle.model_id,
+        LazyModelKind::LegolasBackbone,
+        "nmrexp_f19_b1.json",
+        &outer_sha,
+        NMREXP_CANONICAL_LICENSE,
+        "https://zenodo.org/records/17296666",
+    ));
+
+    let loaded = load_nmrexp_bundle_lazy(
+        &mut registry,
+        &bundle.model_id,
+        bytes,
+        HeteroNucleus::F19,
+        true,
+    )
+    .expect("unmodified signed B1 bundle must pass both outer and inner SHA-256 verification");
+
+    assert_eq!(loaded.sha256_payload, expected_inner);
+    assert_eq!(
+        loaded.shift_offset_ppm.to_bits(),
+        bundle.shift_offset_ppm.to_bits()
+    );
+    assert_eq!(loaded.shift_scale.to_bits(), bundle.shift_scale.to_bits());
+    assert_eq!(loaded.layer_weights.len(), bundle.layer_weights.len());
+    for (orig_layer, loaded_layer) in bundle.layer_weights.iter().zip(&loaded.layer_weights) {
+        assert_eq!(orig_layer.len(), loaded_layer.len());
+        for (&orig, &got) in orig_layer.iter().zip(loaded_layer.iter()) {
+            assert_eq!(
+                orig.to_bits(),
+                got.to_bits(),
+                "weight drifted across JSON round-trip: {orig:?} vs {got:?}"
+            );
+        }
+    }
 }
