@@ -4494,3 +4494,345 @@ pub fn estimate_shift_reference_offsets(
     }
     offsets
 }
+
+// ============================================================================
+// 8. Phase 34 (`T34.3`): Provenance Tags, Smooth `pLDDT` Hybrid Blending &
+//    Opt-In-Only BMRB Homology Shift Transfer
+// ============================================================================
+
+/// Provenance tag distinguishing ab initio, coil, hybrid, neural, and opt-in homology shift sources
+/// (`docs/specs/28-protein-cs-ensemble-and-planner.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ShiftSourceKind {
+    Physics3D,
+    PotenciCoil,
+    HybridPlddt,
+    LegolasNeural,
+    HomologyTransferOptIn,
+}
+
+impl ShiftSourceKind {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Physics3D => "Physics3D",
+            Self::PotenciCoil => "PotenciCoil",
+            Self::HybridPlddt => "HybridPlddt",
+            Self::LegolasNeural => "LegolasNeural",
+            Self::HomologyTransferOptIn => "HomologyTransferOptIn",
+        }
+    }
+}
+
+/// Smooth cubic `smoothstep` blending weight `w_3d(pLDDT)` in `[0.0, 1.0]`:
+/// - `0.0` for `pLDDT <= 50.0` (and for non-finite values),
+/// - `3t² - 2t³` with `t = (pLDDT - 50.0) / 40.0` on `(50.0, 90.0)`,
+/// - `1.0` for `pLDDT >= 90.0`.
+///
+/// Monotonically non-decreasing over `[0.0, 100.0]`, with `w(0) = 0.0`, `w(70) = 0.5`, `w(100) = 1.0`.
+#[inline]
+pub fn smoothstep_plddt_weight(plddt: f64) -> f64 {
+    if !plddt.is_finite() || plddt <= 50.0 {
+        return 0.0;
+    }
+    if plddt >= 90.0 {
+        return 1.0;
+    }
+    let t = ((plddt - 50.0) / 40.0).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Linearly blend a random-coil shift and a 3D physics shift using [`smoothstep_plddt_weight`].
+#[inline]
+pub fn blend_shift_value(coil_ppm: f64, struct_ppm: f64, plddt: f64) -> f64 {
+    let w = smoothstep_plddt_weight(plddt);
+    w * struct_ppm + (1.0 - w) * coil_ppm
+}
+
+/// Per-residue chemical shifts produced by smooth `pLDDT` blending of 3D physics and `POTENCI` coil shifts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HybridResidueShifts {
+    pub chain_id: String,
+    pub seq_id: i32,
+    pub res_name: String,
+    pub plddt: f64,
+    pub weight_3d: f64,
+    pub source: ShiftSourceKind,
+    pub hn: Option<f64>,
+    pub n15: Option<f64>,
+    pub ca: Option<f64>,
+    pub cb: Option<f64>,
+    pub c_prime: Option<f64>,
+    pub ha: Option<f64>,
+}
+
+/// Blend unblended 3D physics shifts from `structure_report` with `POTENCI` random-coil shifts
+/// using [`smoothstep_plddt_weight`].
+///
+/// Residues are grouped into contiguous `chain_id` runs so `i ± 2` neighbor and terminus effects
+/// do not bleed across chain boundaries. Residues without explicit `pLDDT` default to `100.0`
+/// (pure 3D physics).
+pub fn blend_3d_and_potenci_shifts(
+    structure_report: &StructShiftPredictionReport,
+    conditions: &crate::potenci::PotenciConditions,
+) -> Result<Vec<HybridResidueShifts>, String> {
+    let residues = &structure_report.residues;
+    if residues.is_empty() {
+        return Err("cannot blend shifts for an empty StructShiftPredictionReport".to_string());
+    }
+
+    let blend_opt = |struct_v: Option<f64>, coil_v: Option<f64>, w: f64| -> Option<f64> {
+        match (struct_v, coil_v) {
+            (Some(s), Some(c)) => Some(w * s + (1.0 - w) * c),
+            (Some(s), None) => Some(s),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        }
+    };
+
+    let mut out = Vec::with_capacity(residues.len());
+    let mut start = 0usize;
+    while start < residues.len() {
+        let chain_id = &residues[start].chain_id;
+        let mut end = start + 1;
+        while end < residues.len() && residues[end].chain_id == *chain_id {
+            end += 1;
+        }
+        let slice = &residues[start..end];
+        let mut seq = String::with_capacity(slice.len());
+        for r in slice {
+            let aa = three_to_one(&r.res_name);
+            if aa == 'X' {
+                return Err(format!(
+                    "unsupported residue '{}' at chain {} seq_id {} for hybrid POTENCI blending",
+                    r.res_name, r.chain_id, r.seq_id
+                ));
+            }
+            seq.push(aa);
+        }
+        let coil = crate::potenci::predict_potenci_coil_shifts(&seq, conditions)?;
+        for (r, c) in slice.iter().zip(coil.iter()) {
+            let plddt = match r.plddt {
+                Some(p) if p.is_finite() => p.clamp(0.0, 100.0),
+                Some(_) => {
+                    return Err(format!(
+                        "non-finite pLDDT at chain {} seq_id {}",
+                        r.chain_id, r.seq_id
+                    ));
+                }
+                None => 100.0,
+            };
+            let w = smoothstep_plddt_weight(plddt);
+            let source = if w <= 0.0 {
+                ShiftSourceKind::PotenciCoil
+            } else if w >= 1.0 {
+                ShiftSourceKind::Physics3D
+            } else {
+                ShiftSourceKind::HybridPlddt
+            };
+            let s_val = |atom: &str| r.backbone.get(atom).map(|b| b.struct_ppm);
+            let is_pro = r.res_name.eq_ignore_ascii_case("PRO");
+            let hn = if is_pro {
+                None
+            } else {
+                blend_opt(s_val("H"), c.hn, w)
+            };
+            let n15 = blend_opt(s_val("N"), c.n15, w);
+            let ca = blend_opt(s_val("CA"), c.ca, w);
+            let cb = if r.res_name.eq_ignore_ascii_case("GLY") {
+                None
+            } else {
+                blend_opt(s_val("CB"), c.cb, w)
+            };
+            let c_prime = blend_opt(s_val("C"), c.c_prime, w);
+            let ha = blend_opt(s_val("HA"), c.ha, w);
+
+            out.push(HybridResidueShifts {
+                chain_id: r.chain_id.clone(),
+                seq_id: r.seq_id,
+                res_name: r.res_name.clone(),
+                plddt,
+                weight_3d: w,
+                source,
+                hn,
+                n15,
+                ca,
+                cb,
+                c_prime,
+                ha,
+            });
+        }
+        start = end;
+    }
+
+    Ok(out)
+}
+
+/// Explicit donor metadata required whenever opt-in BMRB homology shift transfer is enabled.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HomologyDonorMetadata {
+    /// Source BMRB entry accession (e.g. `"bmr15536"`), must be non-empty.
+    pub bmrb_accession: String,
+    /// Donor-to-target sequence identity in `(0.0, 1.0]`.
+    pub sequence_identity: f64,
+    /// Optional free-text provenance note.
+    pub notes: Option<String>,
+}
+
+/// Configuration for strictly opt-in BMRB homology shift transfer.
+///
+/// Defaults to `enable_homology_transfer: false` so ab initio predictions are never contaminated.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HomologyTransferConfig {
+    /// Must be explicitly set to `true` to apply any donor shift transfer.
+    pub enable_homology_transfer: bool,
+    /// Mandatory donor accession and identity metadata when enabled.
+    pub donor: Option<HomologyDonorMetadata>,
+    /// Linear blend weight applied to donor shifts (`(0.0, 1.0]`, default `1.0`).
+    pub transfer_weight: f64,
+}
+
+impl Default for HomologyTransferConfig {
+    fn default() -> Self {
+        Self {
+            enable_homology_transfer: false,
+            donor: None,
+            transfer_weight: 1.0,
+        }
+    }
+}
+
+/// Provenance tag attached exclusively to residues modified by opt-in homology transfer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HomologyProvenanceTag {
+    pub source: ShiftSourceKind,
+    pub bmrb_accession: String,
+    pub sequence_identity: f64,
+    pub transfer_weight: f64,
+}
+
+/// Per-residue backbone shifts annotated with explicit source provenance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaggedResidueShifts {
+    pub chain_id: String,
+    pub seq_id: i32,
+    pub res_name: String,
+    pub source: ShiftSourceKind,
+    pub homology_provenance: Option<HomologyProvenanceTag>,
+    pub shifts: BTreeMap<String, f64>,
+}
+
+/// Apply strictly opt-in, provenance-tagged BMRB homology shift transfer on top of
+/// `base_shifts` without mutating or contaminating the input ab initio predictions.
+///
+/// - When `cfg.enable_homology_transfer` is `false` (the default), `donor_shifts` is completely
+///   ignored and outputs preserve each residue's original [`ShiftSourceKind`] with
+///   `homology_provenance: None`.
+/// - When `cfg.enable_homology_transfer` is `true`, explicit valid [`HomologyDonorMetadata`]
+///   and a finite `transfer_weight` in `(0.0, 1.0]` are mandatory; donor-matched residues are
+///   tagged [`ShiftSourceKind::HomologyTransferOptIn`] with full provenance metadata.
+pub fn apply_opt_in_homology_transfer(
+    base_shifts: &[HybridResidueShifts],
+    donor_shifts: &BTreeMap<(i32, String), f64>,
+    cfg: &HomologyTransferConfig,
+) -> Result<Vec<TaggedResidueShifts>, String> {
+    let base_map_for = |r: &HybridResidueShifts| -> BTreeMap<String, f64> {
+        let mut m = BTreeMap::new();
+        for (k, v) in [
+            ("H", r.hn),
+            ("N", r.n15),
+            ("CA", r.ca),
+            ("CB", r.cb),
+            ("C", r.c_prime),
+            ("HA", r.ha),
+        ] {
+            if let Some(val) = v {
+                m.insert(k.to_string(), val);
+            }
+        }
+        m
+    };
+
+    if !cfg.enable_homology_transfer {
+        return Ok(base_shifts
+            .iter()
+            .map(|r| TaggedResidueShifts {
+                chain_id: r.chain_id.clone(),
+                seq_id: r.seq_id,
+                res_name: r.res_name.clone(),
+                source: r.source,
+                homology_provenance: None,
+                shifts: base_map_for(r),
+            })
+            .collect());
+    }
+
+    let donor = cfg.donor.as_ref().ok_or_else(|| {
+        "homology transfer enabled without explicit HomologyDonorMetadata".to_string()
+    })?;
+    let accession = donor.bmrb_accession.trim();
+    if accession.is_empty() {
+        return Err("homology transfer donor bmrb_accession must not be empty".to_string());
+    }
+    if !donor.sequence_identity.is_finite()
+        || donor.sequence_identity <= 0.0
+        || donor.sequence_identity > 1.0
+    {
+        return Err(format!(
+            "invalid homology donor sequence_identity {}: must be finite and in (0.0, 1.0]",
+            donor.sequence_identity
+        ));
+    }
+    if !cfg.transfer_weight.is_finite() || cfg.transfer_weight <= 0.0 || cfg.transfer_weight > 1.0 {
+        return Err(format!(
+            "invalid homology transfer_weight {}: must be finite and in (0.0, 1.0]",
+            cfg.transfer_weight
+        ));
+    }
+
+    let w = cfg.transfer_weight;
+    let mut out = Vec::with_capacity(base_shifts.len());
+    for r in base_shifts {
+        let mut shifts = base_map_for(r);
+        let mut transferred = false;
+        for atom in ["H", "N", "CA", "CB", "C", "HA"] {
+            if let Some(&donor_ppm) = donor_shifts.get(&(r.seq_id, atom.to_string())) {
+                if !donor_ppm.is_finite() {
+                    return Err(format!(
+                        "non-finite donor shift for seq_id {} atom {atom}",
+                        r.seq_id
+                    ));
+                }
+                let blended = match shifts.get(atom).copied() {
+                    Some(base_ppm) => w * donor_ppm + (1.0 - w) * base_ppm,
+                    None => donor_ppm,
+                };
+                shifts.insert(atom.to_string(), blended);
+                transferred = true;
+            }
+        }
+        let (source, provenance) = if transferred {
+            (
+                ShiftSourceKind::HomologyTransferOptIn,
+                Some(HomologyProvenanceTag {
+                    source: ShiftSourceKind::HomologyTransferOptIn,
+                    bmrb_accession: accession.to_string(),
+                    sequence_identity: donor.sequence_identity,
+                    transfer_weight: w,
+                }),
+            )
+        } else {
+            (r.source, None)
+        };
+        out.push(TaggedResidueShifts {
+            chain_id: r.chain_id.clone(),
+            seq_id: r.seq_id,
+            res_name: r.res_name.clone(),
+            source,
+            homology_provenance: provenance,
+            shifts,
+        });
+    }
+
+    Ok(out)
+}
