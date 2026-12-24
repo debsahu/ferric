@@ -902,3 +902,28 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 - **User/CLI/GUI Contract**: Curate `NMRexp` parquet records with strict `InChIKey-14` deduplication against sealed Holdout C and all external test sets prior to any training. Deliver: (1) direct atom-assigned pure-Rust GNN shift heads for **`19F`, `31P`, `11B`, and `29Si`** trained on single-environment and symmetric `NMRexp` molecules, loaded **lazily on demand** through the shared `T34.2`/`T34.7` loader (`OnceLock` + disk cache on desktop, on-demand fetch on `wasm32`); (2) **Hungarian optimal-transport weakly-supervised `1H`/`13C` pretraining/fine-tuning** matching unassigned experimental peak lists to graph atoms using `v0.19.4` GNN bootstrap predictions plus H-count and multiplicity constraints; (3) a clean-room neural *J*-coupling predictor trained on extracted `J` values; and (4) optional `NMRexp` SMILES + experimental peak-list inverse-elucidation evaluation pairs for `Phase 35`.
 - **Quantitative Done Gate**: Verified `0` `InChIKey-14` overlap with sealed Holdout C and external test sets; single-shot holdout MAE reported with 95% CIs for all 4 heteronuclei (`19F`/`31P`/`11B`/`29Si`) plus statistically significant `1H`/`13C` MAE improvement over `v0.19.4` (`1.872` / `0.171 ppm` on Holdout C) and *J*-coupling RMSE benchmark; lazy-load test confirms zero allocation prior to first call; `wasm32` build passes cleanly with `0`-byte diff on `docs/specs/03-assignment.md`. `[ ]`
 
+---
+
+## Phase 36: Ecosystem Interchange (XEASY/CARA), Python Bindings & Container Distribution (`v0.23.0`; pull-forward eligible after Phase 32)
+
+### T36.1: Clean-Room XEASY & CARA `.prot` / `.peaks` Interchange (`v0.23.0`, pull-forward eligible) `[ ]`
+- **Task ID**: `T36.1`
+- **Owned Files/Modules**: `crates/nmr-core/src/xeasy_io.rs`, `crates/nmr-core/tests/`, `crates/nmr-cli/`, `crates/nmr-gui/`
+- **Clean-Room Literature Citations**: Bartels, Xia, Billeter, Güntert & Wüthrich (*J. Biomol. NMR* 1995, 6, 1–10; XEASY format); open CARA format documentation. Neutral module/file naming per `AGENTS.md` clean-room rules; zero consultation of proprietary binaries or parameter files.
+- **User/CLI/GUI Contract**: Clean-room readers and writers for XEASY/CARA `.prot` chemical-shift tables and 2D/3D/4D `.peaks` lists preserving atom/residue numbering, shift uncertainties, peak volumes/intensities, integration codes, and comment/ambiguity metadata, with lossless conversion to/from `ShiftList`, `Peak`, NMR-STAR v3, and NEF v1.1. Wired into `ferric` CLI (`--prot` / `--peaks` ingest and export subcommands) and GUI drag-and-drop / export menus so users can round-trip partial assignments and picked peak lists with existing structure-calculation and CARA workflows.
+- **Quantitative Done Gate**: Lossless round-trip tests covering 2D/3D/4D `.peaks` and `.prot` fixtures (including unassigned peaks, ambiguous assignments, negative intensities, and sparse residue numbering), clean NMR-STAR/NEF interconversion, `python3 scripts/check_docs_cli_flags.py --check` exit `0`, native + `wasm32` builds clean, and `0`-byte diff on `docs/specs/03-assignment.md`. `[ ]`
+
+### T36.2: Pure-Rust `PyO3` / `maturin` Python Bindings (`v0.23.0`, pull-forward eligible) `[ ]`
+- **Task ID**: `T36.2`
+- **Owned Files/Modules**: `crates/nmr-py/`, `pyproject.toml`, `.github/workflows/`, `THIRD_PARTY.md`
+- **Clean-Room Literature Citations**: Open `PyO3` (MIT/Apache-2.0) and `maturin` (MIT/Apache-2.0) Python-extension packaging standards; NumPy C-API / buffer protocol interoperability alongside `nmrglue`.
+- **User/CLI/GUI Contract**: Add a thin, MIT/Apache-2.0-licensed `PyO3` + `maturin` Python extension exposing `nmr-core`'s high-leverage engines with zero-copy/NumPy-friendly interfaces: 1D/2D/3D FID & spectrum processing, classical/neural peak picking, backbone resonance assignment (`standard` / `evo-graph` / `idp-joint`), 1D multiplet/QM & `DOSY` fitting, and small-molecule/protein chemical-shift prediction. Include wheel-building CI (`manylinux`, macOS `arm64`/`x86_64`, Windows) and PyPI release publishing.
+- **Quantitative Done Gate**: Python `pytest` suite verifies numerical parity (`< 1e-12` on deterministic `f64` APIs) with `nmr-core`, zero-copy NumPy array round-trips, clean `maturin build` across CI wheel matrix, and all new dependencies recorded in `THIRD_PARTY.md`. `[ ]`
+
+### T36.3: Reproducible OCI Container Image & `conda`/`pixi` Recipe (`v0.23.0`, pull-forward eligible) `[ ]`
+- **Task ID**: `T36.3`
+- **Owned Files/Modules**: `Dockerfile`, `conda/`, `.github/workflows/`
+- **Clean-Room Literature Citations**: Open OCI container image specification and `conda-forge` / `pixi` packaging standards.
+- **User/CLI/GUI Contract**: Provide a slim multi-stage `Dockerfile` publishing a GHCR image for headless `ferric` CLI, MCP server, and HTTP service (suitable for HPC Apptainer/Singularity conversion), plus a `conda-forge` / `pixi` recipe enabling one-command installation without a Rust toolchain.
+- **Quantitative Done Gate**: Automated CI image build runs `ferric --version` and a smoke benchmark cleanly inside the container, documents Apptainer/Singularity pull usage, and validates the `conda`/`pixi` recipe manifest. `[ ]`
+
