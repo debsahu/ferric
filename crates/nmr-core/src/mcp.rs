@@ -117,6 +117,16 @@ use crate::project::{
 use crate::pulprog::interpret_experiment_dir;
 use crate::qc::{apply_dataset_qc_to_assignments, evaluate_dataset_qc};
 use crate::qm_multiplet::QmFitResult;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::reaction_monitor::ingest_directory_series;
+use crate::reaction_monitor::{
+    detect_reacting_mixture_drift, estimate_svd_rank, extract_roi_trajectories, fit_kinetic_model,
+    ingest_stacked_csv_str, ingest_stacked_jcamp_str, normalize_and_align_series, run_mcr_als,
+    select_best_kinetic_model, synthesize_five_component_reaction, DriftDetectionConfig,
+    IngestConfig, IngestNormalization, KineticFitConfig, KineticModelKind, McrAlsConfig,
+    ModelComparisonRow, ReactionSeries, RoiSpec, SpeciesRole, SyntheticReactionConfig,
+    SyntheticReactionGroundTruth,
+};
 use crate::relax_fit::{decay_inputs_from_series, fit_decay_batch_cpu, ExpFitConfig};
 use crate::relax_io::{parse_relax_series_nef_str, parse_relax_series_tsv_str};
 use crate::solver::{assign, prepare_scoring_priors, AnnealConfig, ScoreConfig};
@@ -4251,6 +4261,9 @@ impl McpServer {
                     | "analyze_nmr1d_spectrum"
                     | "fit_dosy_diffusion"
                     | "run_metabolomics_chemometrics"
+                    | "reaction_detect_drift"
+                    | "reaction_fit_kinetics"
+                    | "reaction_mcr_als"
                     | "af_concordance"
                     | "predict_structure_shifts"
                     | "score_cofold_poses"
@@ -4287,6 +4300,9 @@ impl McpServer {
             "analyze_nmr1d_spectrum" => self.tool_analyze_nmr1d_spectrum(&args_map),
             "fit_dosy_diffusion" => self.tool_fit_dosy_diffusion(&args_map),
             "run_metabolomics_chemometrics" => self.tool_run_metabolomics_chemometrics(&args_map),
+            "reaction_detect_drift" => self.tool_reaction_detect_drift(&args_map),
+            "reaction_fit_kinetics" => self.tool_reaction_fit_kinetics(&args_map),
+            "reaction_mcr_als" => self.tool_reaction_mcr_als(&args_map),
             "af_concordance" => self.tool_af_concordance(&args_map),
             "predict_structure_shifts" => self.tool_predict_structure_shifts(&args_map),
             "score_cofold_poses" => self.tool_score_cofold_poses(&args_map),
@@ -7120,6 +7136,500 @@ impl McpServer {
             "n_peaks": peak_reports.len(),
             "ilt_caveat": include_ilt.then_some(ILT_ARTIFACT_CAVEAT),
             "peaks": peak_reports,
+        }))
+    }
+
+    fn parse_optional_finite_f64(
+        args: &Map<String, Value>,
+        key: &str,
+    ) -> Result<Option<f64>, McpCallToolResult> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => match v.as_f64() {
+                Some(x) if x.is_finite() => Ok(Some(x)),
+                _ => Err(McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("argument '{key}' must be a finite number"),
+                )),
+            },
+        }
+    }
+
+    fn load_sandboxed_reaction_series(
+        &self,
+        args: &Map<String, Value>,
+        ref_ppm: Option<f64>,
+    ) -> Result<(ReactionSeries, Option<SyntheticReactionGroundTruth>, String), McpCallToolResult>
+    {
+        let demo = match args.get("demo") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "argument 'demo' must be a boolean",
+                ));
+            }
+        };
+        let raw_path = match args.get("path") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "argument 'path' must be a string",
+                ));
+            }
+        };
+
+        if demo && raw_path.is_some() {
+            return Err(McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "specify either 'demo: true' or 'path', not both",
+            ));
+        }
+        if !demo && raw_path.is_none() {
+            return Err(McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "missing required input: set 'demo: true' or provide a sandboxed 'path'",
+            ));
+        }
+
+        if demo {
+            let cfg = SyntheticReactionConfig::default();
+            let (mut series, truth) = synthesize_five_component_reaction(&cfg, 2.5e-3, 1.2e-3);
+            if ref_ppm.is_some() {
+                let align_cfg = IngestConfig {
+                    ref_target_ppm: ref_ppm,
+                    normalization: IngestNormalization::None,
+                    ..IngestConfig::default()
+                };
+                normalize_and_align_series(&mut series, &align_cfg).map_err(|e| {
+                    McpCallToolResult::domain_error(
+                        "reaction_ingest_error",
+                        structured_parse_error("reaction_ingest_error", &e),
+                    )
+                })?;
+            }
+            return Ok((series, Some(truth), "demo".to_string()));
+        }
+
+        let resolved = self
+            .policy
+            .resolve_sandboxed_path(raw_path.expect("checked above"))
+            .map_err(|sec| sec.to_tool_error_result())?;
+        let display_label = self.policy.relativize_display_path(&resolved);
+        let ingest_cfg = IngestConfig {
+            ref_target_ppm: ref_ppm,
+            normalization: IngestNormalization::None,
+            ..IngestConfig::default()
+        };
+
+        let series = if resolved.is_dir() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                ingest_directory_series(&resolved, &ingest_cfg).map_err(|e| {
+                    McpCallToolResult::domain_error(
+                        "reaction_ingest_error",
+                        structured_parse_error("reaction_ingest_error", &e),
+                    )
+                })?
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                return Err(McpCallToolResult::domain_error(
+                    "unsupported_platform",
+                    "directory reaction ingest is unavailable on wasm32 targets",
+                ));
+            }
+        } else {
+            let text = read_bounded_regular_file_to_string(
+                &resolved,
+                &display_label,
+                MAX_MCP_PHASE21_TEXT_BYTES,
+            )?;
+            let ext = resolved
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let looks_jcamp = matches!(ext.as_str(), "jdx" | "dx" | "jcamp")
+                || text.lines().take(5).any(|l| {
+                    l.trim_start().starts_with("##TITLE") || l.trim_start().starts_with("##JCAMP")
+                });
+            let series_label = resolved
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("reaction_series")
+                .to_string();
+            if looks_jcamp {
+                ingest_stacked_jcamp_str(series_label, &text, &ingest_cfg)
+            } else {
+                ingest_stacked_csv_str(series_label, &text, 400.0, &ingest_cfg)
+            }
+            .map_err(|e| {
+                McpCallToolResult::domain_error(
+                    "reaction_ingest_error",
+                    structured_parse_error("reaction_ingest_error", &e),
+                )
+            })?
+        };
+
+        self.taint(&series.label);
+        for w in &series.warnings {
+            self.taint(w);
+        }
+        Ok((series, None, display_label))
+    }
+
+    fn tool_reaction_detect_drift(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        let ref_ppm = match Self::parse_optional_finite_f64(args, "ref_ppm") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let fdr = match Self::parse_optional_finite_f64(args, "fdr") {
+            Ok(Some(alpha)) if alpha > 0.0 && alpha <= 1.0 => alpha,
+            Ok(Some(_)) => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "argument 'fdr' must be finite and in (0, 1]",
+                );
+            }
+            Ok(None) => 0.05,
+            Err(e) => return e,
+        };
+
+        let (series, truth, source) = match self.load_sandboxed_reaction_series(args, ref_ppm) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let mut drift_cfg = DriftDetectionConfig {
+            fdr_alpha: fdr,
+            ..DriftDetectionConfig::default()
+        };
+        if let Some(rp) = ref_ppm
+            .or_else(|| truth.as_ref().map(|t| t.internal_std_ppm))
+            .or(series.ref_target_ppm)
+        {
+            drift_cfg.excluded_windows_ppm.push((rp - 0.15, rp + 0.15));
+        }
+
+        let report = match detect_reacting_mixture_drift(&series, &drift_cfg) {
+            Ok(r) => r,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "reaction_drift_error",
+                    structured_parse_error("reaction_drift_error", &e),
+                );
+            }
+        };
+        self.taint(&report.series_label);
+        McpCallToolResult::ok_json(&json!({
+            "source": source,
+            "report": report,
+        }))
+    }
+
+    fn tool_reaction_fit_kinetics(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        let ref_ppm = match Self::parse_optional_finite_f64(args, "ref_ppm") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let ref_conc = match Self::parse_optional_finite_f64(args, "ref_conc") {
+            Ok(Some(c)) if c <= 0.0 => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "argument 'ref_conc' must be finite and > 0",
+                );
+            }
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let model_raw = args
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("auto")
+            .trim()
+            .to_ascii_lowercase();
+        let model_opt = match model_raw.as_str() {
+            "auto" => None,
+            "zero" => Some(KineticModelKind::ZeroOrder),
+            "first" => Some(KineticModelKind::FirstOrder),
+            "reversible" => Some(KineticModelKind::ReversibleFirstOrder),
+            "consecutive" => Some(KineticModelKind::ConsecutiveFirstOrder),
+            "second-homo" => Some(KineticModelKind::SecondOrderHomodimer),
+            "second-hetero" => Some(KineticModelKind::SecondOrderHetero),
+            _ => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "unsupported 'model' (expected auto|zero|first|reversible|consecutive|second-homo|second-hetero)",
+                );
+            }
+        };
+
+        let (series, truth, source) = match self.load_sandboxed_reaction_series(args, ref_ppm) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+
+        let (rois, ref_name, effective_ref_conc) = if let Some(gt) = &truth {
+            let mut list = Vec::with_capacity(gt.species_names.len() + 1);
+            for i in 0..gt.species_names.len() {
+                let ppm = gt.species_ppm[i];
+                list.push(RoiSpec {
+                    name: gt.species_names[i].clone(),
+                    role: gt.species_roles[i],
+                    lo_ppm: ppm - 0.25,
+                    hi_ppm: ppm + 0.25,
+                    proton_count: 1.0,
+                });
+            }
+            let is_ppm = ref_ppm.unwrap_or(gt.internal_std_ppm);
+            list.push(RoiSpec {
+                name: "IS".to_string(),
+                role: SpeciesRole::InternalStandard,
+                lo_ppm: is_ppm - 0.20,
+                hi_ppm: is_ppm + 0.20,
+                proton_count: 1.0,
+            });
+            (
+                list,
+                Some("IS".to_string()),
+                Some(ref_conc.unwrap_or(gt.internal_std_conc)),
+            )
+        } else {
+            let mut drift_cfg = DriftDetectionConfig::default();
+            if let Some(rp) = ref_ppm {
+                drift_cfg.excluded_windows_ppm.push((rp - 0.15, rp + 0.15));
+            }
+            let drift = match detect_reacting_mixture_drift(&series, &drift_cfg) {
+                Ok(d) => d,
+                Err(e) => {
+                    return McpCallToolResult::domain_error(
+                        "reaction_drift_error",
+                        structured_parse_error("reaction_drift_error", &e),
+                    );
+                }
+            };
+            let sig: Vec<_> = drift
+                .observations
+                .iter()
+                .filter(|o| o.is_significant)
+                .collect();
+            let chosen: Vec<_> = if !sig.is_empty() {
+                sig
+            } else {
+                drift.observations.iter().collect()
+            };
+            if chosen.is_empty() {
+                return McpCallToolResult::domain_error(
+                    "reaction_fit_error",
+                    "no peaks detected in reaction series for kinetic fitting",
+                );
+            }
+            let mut list: Vec<RoiSpec> = chosen
+                .into_iter()
+                .enumerate()
+                .map(|(idx, obs)| RoiSpec {
+                    name: format!("P{idx}_{:.2}ppm", obs.center_ppm),
+                    role: match obs.suggested_role {
+                        SpeciesRole::Unknown => SpeciesRole::Reactant,
+                        other => other,
+                    },
+                    lo_ppm: obs.lo_ppm,
+                    hi_ppm: obs.hi_ppm,
+                    proton_count: 1.0,
+                })
+                .collect();
+            if let Some(rp) = ref_ppm {
+                list.push(RoiSpec {
+                    name: "IS".to_string(),
+                    role: SpeciesRole::InternalStandard,
+                    lo_ppm: rp - 0.15,
+                    hi_ppm: rp + 0.15,
+                    proton_count: 1.0,
+                });
+                (list, Some("IS".to_string()), ref_conc.or(Some(1.0)))
+            } else {
+                (list, None, ref_conc)
+            }
+        };
+
+        let trajectories = match extract_roi_trajectories(
+            &series,
+            &rois,
+            ref_name.as_deref(),
+            effective_ref_conc,
+            "a.u.",
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "reaction_fit_error",
+                    structured_parse_error("reaction_fit_error", &e),
+                );
+            }
+        };
+
+        let fit_cfg = KineticFitConfig::default();
+        let (best_fit, model_comparison) = if let Some(model) = model_opt {
+            let fit = match fit_kinetic_model(&trajectories, model, &fit_cfg) {
+                Ok(f) => f,
+                Err(e) => {
+                    return McpCallToolResult::domain_error(
+                        "reaction_fit_error",
+                        structured_parse_error("reaction_fit_error", &e),
+                    );
+                }
+            };
+            let comp = vec![ModelComparisonRow {
+                model: fit.model,
+                num_params: fit.parameters.len(),
+                rss: fit.rss,
+                rmse: fit.rmse,
+                r_squared: fit.r_squared,
+                aicc: fit.aicc,
+                bic: fit.bic,
+                akaike_weight: 1.0,
+            }];
+            (fit, comp)
+        } else {
+            let candidates = [
+                KineticModelKind::ZeroOrder,
+                KineticModelKind::FirstOrder,
+                KineticModelKind::ReversibleFirstOrder,
+                KineticModelKind::ConsecutiveFirstOrder,
+                KineticModelKind::SecondOrderHomodimer,
+                KineticModelKind::SecondOrderHetero,
+            ];
+            match select_best_kinetic_model(&trajectories, &candidates, &fit_cfg) {
+                Ok(res) => res,
+                Err(e) => {
+                    return McpCallToolResult::domain_error(
+                        "reaction_fit_error",
+                        structured_parse_error("reaction_fit_error", &e),
+                    );
+                }
+            }
+        };
+
+        McpCallToolResult::ok_json(&json!({
+            "source": source,
+            "series_label": series.label,
+            "model_requested": model_raw,
+            "trajectories": trajectories,
+            "best_fit": best_fit,
+            "model_comparison": model_comparison,
+        }))
+    }
+
+    fn tool_reaction_mcr_als(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        let ref_ppm = match Self::parse_optional_finite_f64(args, "ref_ppm") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let ppm_lo = match Self::parse_optional_finite_f64(args, "ppm_lo") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let ppm_hi = match Self::parse_optional_finite_f64(args, "ppm_hi") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let window_ppm = match (ppm_lo, ppm_hi) {
+            (Some(lo), Some(hi)) if lo < hi => Some((lo, hi)),
+            (Some(_), Some(_)) => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "argument 'ppm_lo' must be strictly less than 'ppm_hi'",
+                );
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "arguments 'ppm_lo' and 'ppm_hi' must both be provided together",
+                );
+            }
+            (None, None) => None,
+        };
+        let rank_opt = match args.get("rank") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(r) if r >= 1 => Some(r as usize),
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "argument 'rank' must be an integer >= 1",
+                    );
+                }
+            },
+        };
+
+        let (series, _, source) = match self.load_sandboxed_reaction_series(args, ref_ppm) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let rank = match rank_opt {
+            Some(r) => r,
+            None => {
+                let Some(first) = series.points.first() else {
+                    return McpCallToolResult::domain_error(
+                        "reaction_mcr_error",
+                        "reaction series is empty",
+                    );
+                };
+                let cols: Vec<usize> = match window_ppm {
+                    Some((lo, hi)) => (0..first.spectrum.real.len())
+                        .filter(|&idx| {
+                            let p = first.spectrum.ppm_at(idx);
+                            p >= lo && p <= hi
+                        })
+                        .collect(),
+                    None => (0..first.spectrum.real.len()).collect(),
+                };
+                if cols.is_empty() {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "requested ppm window contains zero spectral bins",
+                    );
+                }
+                let matrix: Vec<Vec<f64>> = series
+                    .points
+                    .iter()
+                    .map(|pt| cols.iter().map(|&c| pt.spectrum.real[c]).collect())
+                    .collect();
+                match estimate_svd_rank(&matrix) {
+                    Ok(est) => {
+                        let max_r = matrix.len().min(cols.len()).max(1);
+                        est.suggested_rank.clamp(1, max_r)
+                    }
+                    Err(e) => {
+                        return McpCallToolResult::domain_error(
+                            "reaction_mcr_error",
+                            structured_parse_error("reaction_mcr_error", &e),
+                        );
+                    }
+                }
+            }
+        };
+
+        let mcr_cfg = McrAlsConfig {
+            rank,
+            ..McrAlsConfig::default()
+        };
+        let result = match run_mcr_als(&series, window_ppm, &mcr_cfg) {
+            Ok(r) => r,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "reaction_mcr_error",
+                    structured_parse_error("reaction_mcr_error", &e),
+                );
+            }
+        };
+        McpCallToolResult::ok_json(&json!({
+            "source": source,
+            "series_label": series.label,
+            "result": result,
         }))
     }
 
@@ -10348,6 +10858,118 @@ fn builtin_tool_descriptors() -> Vec<McpToolDescriptor> {
             },
         },
         McpToolDescriptor {
+            name: "reaction_detect_drift".to_string(),
+            description: "Detect cross-acquisition reacting-mixture intensity changes and chemical-shift drift via Mann-Kendall, Theil-Sen slopes, and Benjamini-Hochberg FDR control on a demo or sandboxed reaction series.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "demo": {
+                        "type": "boolean",
+                        "description": "Use built-in 5-component synthetic reaction series (mutually exclusive with 'path')."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Sandboxed path to a stacked CSV/TSV, JCAMP-DX (.jdx), or reaction directory."
+                    },
+                    "ref_ppm": {
+                        "type": "number",
+                        "description": "Optional internal-reference peak shift (ppm) for alignment and exclusion."
+                    },
+                    "fdr": {
+                        "type": "number",
+                        "description": "Benjamini-Hochberg FDR threshold in (0, 1] (default: 0.05)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Detect Reaction Drift & Trends".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "reaction_fit_kinetics".to_string(),
+            description: "Extract qNMR ROI concentration trajectories and fit analytical/ODE kinetic models with AICc/BIC model selection on a demo or sandboxed reaction series.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "demo": {
+                        "type": "boolean",
+                        "description": "Use built-in 5-component synthetic reaction series (mutually exclusive with 'path')."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Sandboxed path to a stacked CSV/TSV, JCAMP-DX (.jdx), or reaction directory."
+                    },
+                    "ref_ppm": {
+                        "type": "number",
+                        "description": "Optional internal-reference peak shift (ppm) for alignment and qNMR scaling."
+                    },
+                    "ref_conc": {
+                        "type": "number",
+                        "description": "Optional known internal-reference concentration (> 0)."
+                    },
+                    "model": {
+                        "type": "string",
+                        "enum": ["auto", "zero", "first", "reversible", "consecutive", "second-homo", "second-hetero"],
+                        "description": "Kinetic model to fit (default: 'auto' AICc selection)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Fit Reaction Kinetics".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "reaction_mcr_als".to_string(),
+            description: "Run SVD Malinowski IND rank estimation and non-negative unimodal MCR-ALS curve resolution on a demo or sandboxed reaction series.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "demo": {
+                        "type": "boolean",
+                        "description": "Use built-in 5-component synthetic reaction series (mutually exclusive with 'path')."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Sandboxed path to a stacked CSV/TSV, JCAMP-DX (.jdx), or reaction directory."
+                    },
+                    "ref_ppm": {
+                        "type": "number",
+                        "description": "Optional internal-reference peak shift (ppm) for alignment."
+                    },
+                    "rank": {
+                        "type": "integer",
+                        "description": "Chemical rank >= 1 (default: automatic SVD Malinowski IND estimate)."
+                    },
+                    "ppm_lo": {
+                        "type": "number",
+                        "description": "Lower ppm bound for optional spectral sub-window (requires ppm_hi)."
+                    },
+                    "ppm_hi": {
+                        "type": "number",
+                        "description": "Upper ppm bound for optional spectral sub-window (requires ppm_lo)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Run Reaction MCR-ALS".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
             name: "af_concordance".to_string(),
             description: "Validate a sandboxed AlphaFold or 3D structure (.cif/.pdb + optional PAE JSON) against solution NMR shifts (.str/.nef) and optional Lipari-Szabo S^2: Fowler-Williamson Spearman rho_s, RMSD_rig, 4-class discordance taxonomy, HomologFirewall audit, and spectral PAE rigid-domain partitioning.".to_string(),
             input_schema: json!({
@@ -11181,5 +11803,227 @@ fn collect_sandboxed_resource_files(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reaction_mcp_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static MCP_RXN_CTR: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_workspace(prefix: &str) -> (PathBuf, PathBuf) {
+        let n = MCP_RXN_CTR.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), n));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        (ws, outside)
+    }
+
+    fn call_tool(server: &mut McpServer, name: &str, args: Value) -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        let raw = handle_mcp_json_request(server, &req.to_string()).expect("rpc response");
+        serde_json::from_str(&raw).expect("valid json")
+    }
+
+    fn write_sample_csv(path: &Path) {
+        let cfg = SyntheticReactionConfig {
+            n_timepoints: 8,
+            duration_s: 480.0,
+            n_points_ppm: 192,
+            noise_sigma: 0.001,
+            ..SyntheticReactionConfig::default()
+        };
+        let (series, _) = synthesize_five_component_reaction(&cfg, 3.0e-3, 1.0e-3);
+        let mut csv = String::from("ppm");
+        for pt in &series.points {
+            csv.push_str(&format!(",{:.1}s", pt.time_s));
+        }
+        csv.push('\n');
+        let n_bins = series.points[0].spectrum.real.len();
+        for i in 0..n_bins {
+            csv.push_str(&format!("{:.5}", series.points[0].spectrum.ppm_at(i)));
+            for pt in &series.points {
+                csv.push_str(&format!(",{:.6}", pt.spectrum.real[i]));
+            }
+            csv.push('\n');
+        }
+        fs::write(path, csv).unwrap();
+    }
+
+    #[test]
+    fn test_reaction_tools_listed_read_only() {
+        let mut server = McpServer::new(McpSecurityPolicy::empty_read_only());
+        let raw = handle_mcp_json_request(
+            &mut server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        )
+        .unwrap();
+        let val: Value = serde_json::from_str(&raw).unwrap();
+        let tools = val["result"]["tools"].as_array().unwrap();
+        for name in [
+            "reaction_detect_drift",
+            "reaction_fit_kinetics",
+            "reaction_mcr_als",
+        ] {
+            let desc = tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            assert_eq!(desc["annotations"]["readOnlyHint"], true);
+            assert_eq!(desc["annotations"]["destructiveHint"], false);
+        }
+    }
+
+    #[test]
+    fn test_reaction_tools_demo_happy_paths() {
+        let mut server = McpServer::new(McpSecurityPolicy::empty_read_only());
+
+        let drift_res = call_tool(
+            &mut server,
+            "reaction_detect_drift",
+            json!({ "demo": true, "fdr": 0.05 }),
+        );
+        assert_ne!(drift_res["result"]["isError"], true, "{drift_res}");
+        assert_eq!(
+            drift_res["result"]["structuredContent"]["report"]["is_reacting"],
+            true
+        );
+
+        let fit_res = call_tool(
+            &mut server,
+            "reaction_fit_kinetics",
+            json!({ "demo": true, "model": "auto" }),
+        );
+        assert_ne!(fit_res["result"]["isError"], true, "{fit_res}");
+        assert!(
+            fit_res["result"]["structuredContent"]["best_fit"]["r_squared"]
+                .as_f64()
+                .unwrap()
+                > 0.90
+        );
+
+        let mcr_res = call_tool(
+            &mut server,
+            "reaction_mcr_als",
+            json!({ "demo": true, "rank": 4, "ppm_lo": 2.0, "ppm_hi": 8.0 }),
+        );
+        assert_ne!(mcr_res["result"]["isError"], true, "{mcr_res}");
+        assert_eq!(mcr_res["result"]["structuredContent"]["result"]["rank"], 4);
+    }
+
+    #[test]
+    fn test_reaction_tools_sandboxed_file_and_escape_rejection() {
+        let (ws, outside) = temp_workspace("mcp_rxn_sb");
+        let csv_in_ws = ws.join("rxn.csv");
+        let csv_outside = outside.join("secret.csv");
+        write_sample_csv(&csv_in_ws);
+        write_sample_csv(&csv_outside);
+
+        let policy = McpSecurityPolicy::read_only([&ws]).unwrap();
+        let mut server = McpServer::new(policy);
+
+        // Allowed sandboxed file
+        let ok_drift = call_tool(
+            &mut server,
+            "reaction_detect_drift",
+            json!({ "path": "rxn.csv", "ref_ppm": 0.0 }),
+        );
+        assert_ne!(ok_drift["result"]["isError"], true, "{ok_drift}");
+
+        let ok_fit = call_tool(
+            &mut server,
+            "reaction_fit_kinetics",
+            json!({ "path": "rxn.csv", "model": "first", "ref_ppm": 0.0 }),
+        );
+        assert_ne!(ok_fit["result"]["isError"], true, "{ok_fit}");
+
+        let ok_mcr = call_tool(
+            &mut server,
+            "reaction_mcr_als",
+            json!({ "path": "rxn.csv", "rank": 3 }),
+        );
+        assert_ne!(ok_mcr["result"]["isError"], true, "{ok_mcr}");
+
+        // Escape via parent traversal rejected
+        let esc = call_tool(
+            &mut server,
+            "reaction_detect_drift",
+            json!({ "path": "../outside/secret.csv" }),
+        );
+        assert_eq!(esc["result"]["isError"], true, "{esc}");
+        assert_eq!(
+            esc["result"]["structuredContent"]["error"]["code"],
+            ERR_SECURITY_VIOLATION
+        );
+
+        // Absolute path outside root rejected
+        let abs_esc = call_tool(
+            &mut server,
+            "reaction_mcr_als",
+            json!({ "path": csv_outside.to_str().unwrap() }),
+        );
+        assert_eq!(abs_esc["result"]["isError"], true, "{abs_esc}");
+        assert_eq!(
+            abs_esc["result"]["structuredContent"]["error"]["code"],
+            ERR_SECURITY_VIOLATION
+        );
+
+        // Conflicting / missing / invalid arguments rejected cleanly
+        assert_eq!(
+            call_tool(&mut server, "reaction_detect_drift", json!({}))["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            call_tool(
+                &mut server,
+                "reaction_detect_drift",
+                json!({ "demo": true, "path": "rxn.csv" })
+            )["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            call_tool(
+                &mut server,
+                "reaction_detect_drift",
+                json!({ "demo": true, "fdr": 2.0 })
+            )["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            call_tool(
+                &mut server,
+                "reaction_fit_kinetics",
+                json!({ "demo": true, "model": "bogus" })
+            )["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            call_tool(
+                &mut server,
+                "reaction_mcr_als",
+                json!({ "demo": true, "rank": 0 })
+            )["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            call_tool(
+                &mut server,
+                "reaction_mcr_als",
+                json!({ "demo": true, "ppm_lo": 8.0, "ppm_hi": 2.0 })
+            )["result"]["isError"],
+            true
+        );
+
+        let _ = fs::remove_dir_all(ws.parent().unwrap());
     }
 }

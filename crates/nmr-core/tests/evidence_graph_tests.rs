@@ -15,6 +15,10 @@ use nmr_core::evidence_graph::{
     AssignmentMode, EvidenceGraph, EvidenceNucleus, ExperimentKind, MolecularTarget,
     MultipletFitSummary, ReferencingAudit, ResonanceEntity, SpectralAnchor, SpectralObservation,
 };
+use nmr_core::reaction_monitor::{
+    detect_reacting_mixture_drift, synthesize_five_component_reaction, DriftDetectionConfig,
+    MultiModalityKind, MultiModalitySlot, ReactionAnalysisSummary, SyntheticReactionConfig,
+};
 
 fn sample_cross_spectrum_graph() -> EvidenceGraph {
     let mut g = EvidenceGraph::new(
@@ -410,4 +414,250 @@ fn test_bridge_from_auto_assign_1d_result() {
     assert_eq!(graph.resonances.len(), 3);
     assert_eq!(graph.targets.len(), groups.len());
     assert!(!graph.links.is_empty());
+}
+
+#[test]
+fn test_legacy_json_without_multi_modality_deserializes() {
+    let g = sample_cross_spectrum_graph();
+    let mut val: serde_json::Value = serde_json::to_value(&g).expect("to_value");
+    val.as_object_mut()
+        .expect("object")
+        .remove("multi_modality");
+    let legacy_json = serde_json::to_string_pretty(&val).expect("legacy json");
+    let parsed = EvidenceGraph::from_json_str(&legacy_json).expect("legacy parse + validate");
+    assert!(parsed.multi_modality.is_empty());
+    assert_eq!(parsed.observations.len(), g.observations.len());
+}
+
+#[test]
+fn test_multi_modality_slot_validation_and_duplicate_id() {
+    let mut g = EvidenceGraph::new(Some("reaction_test".to_string()), None);
+
+    let ms_slot = MultiModalitySlot {
+        id: "mm_ms_1".to_string(),
+        species_label: "P".to_string(),
+        evidence: MultiModalityKind::MsHrms {
+            mz: 284.1289,
+            adduct: "[M+H]+".to_string(),
+            mass_error_ppm: Some(-0.8),
+            isotope_pattern_score: Some(0.96),
+        },
+        source_note: "Orbitrap HRMS".to_string(),
+    };
+    g.add_multi_modality_slot(ms_slot.clone())
+        .expect("valid HRMS slot");
+
+    let ir_slot = MultiModalitySlot {
+        id: "mm_ir_1".to_string(),
+        species_label: "I".to_string(),
+        evidence: MultiModalityKind::IrBand {
+            wavenumber_cm1: 1715.0,
+            assignment: "C=O stretch".to_string(),
+            relative_intensity: Some(0.85),
+        },
+        source_note: "ReactIR".to_string(),
+    };
+    g.add_multi_modality_slot(ir_slot).expect("valid IR slot");
+
+    let lc_slot = MultiModalitySlot {
+        id: "mm_lc_1".to_string(),
+        species_label: "P".to_string(),
+        evidence: MultiModalityKind::LcUvPeak {
+            retention_time_min: 4.32,
+            wavelength_nm: Some(254.0),
+            area_pct: Some(72.5),
+        },
+        source_note: "LC-UV 254 nm".to_string(),
+    };
+    g.add_multi_modality_slot(lc_slot)
+        .expect("valid LC-UV slot");
+
+    // Duplicate ID rejected atomically
+    let dup_err = g.add_multi_modality_slot(ms_slot).unwrap_err();
+    assert_eq!(dup_err.code, "DUPLICATE_ID");
+    assert_eq!(g.multi_modality.len(), 3);
+
+    // Non-finite numeric fields rejected across all three variants
+    let bad_slots = vec![
+        MultiModalitySlot {
+            id: "bad_ms_nan".to_string(),
+            species_label: "P".to_string(),
+            evidence: MultiModalityKind::MsHrms {
+                mz: f64::NAN,
+                adduct: "[M+H]+".to_string(),
+                mass_error_ppm: None,
+                isotope_pattern_score: None,
+            },
+            source_note: String::new(),
+        },
+        MultiModalitySlot {
+            id: "bad_ms_err_inf".to_string(),
+            species_label: "P".to_string(),
+            evidence: MultiModalityKind::MsHrms {
+                mz: 200.0,
+                adduct: "[M+H]+".to_string(),
+                mass_error_ppm: Some(f64::INFINITY),
+                isotope_pattern_score: None,
+            },
+            source_note: String::new(),
+        },
+        MultiModalitySlot {
+            id: "bad_ms_iso_nan".to_string(),
+            species_label: "P".to_string(),
+            evidence: MultiModalityKind::MsHrms {
+                mz: 200.0,
+                adduct: "[M+H]+".to_string(),
+                mass_error_ppm: None,
+                isotope_pattern_score: Some(f64::NAN),
+            },
+            source_note: String::new(),
+        },
+        MultiModalitySlot {
+            id: "bad_ir_nan".to_string(),
+            species_label: "I".to_string(),
+            evidence: MultiModalityKind::IrBand {
+                wavenumber_cm1: f64::NAN,
+                assignment: "C=O".to_string(),
+                relative_intensity: None,
+            },
+            source_note: String::new(),
+        },
+        MultiModalitySlot {
+            id: "bad_ir_rel_inf".to_string(),
+            species_label: "I".to_string(),
+            evidence: MultiModalityKind::IrBand {
+                wavenumber_cm1: 1700.0,
+                assignment: "C=O".to_string(),
+                relative_intensity: Some(f64::NEG_INFINITY),
+            },
+            source_note: String::new(),
+        },
+        MultiModalitySlot {
+            id: "bad_lc_rt_nan".to_string(),
+            species_label: "P".to_string(),
+            evidence: MultiModalityKind::LcUvPeak {
+                retention_time_min: f64::NAN,
+                wavelength_nm: Some(254.0),
+                area_pct: Some(50.0),
+            },
+            source_note: String::new(),
+        },
+        MultiModalitySlot {
+            id: "bad_lc_wl_inf".to_string(),
+            species_label: "P".to_string(),
+            evidence: MultiModalityKind::LcUvPeak {
+                retention_time_min: 1.5,
+                wavelength_nm: Some(f64::INFINITY),
+                area_pct: Some(50.0),
+            },
+            source_note: String::new(),
+        },
+        MultiModalitySlot {
+            id: "bad_lc_area_oob".to_string(),
+            species_label: "P".to_string(),
+            evidence: MultiModalityKind::LcUvPeak {
+                retention_time_min: 1.5,
+                wavelength_nm: Some(254.0),
+                area_pct: Some(150.0),
+            },
+            source_note: String::new(),
+        },
+    ];
+    for bad in bad_slots {
+        let e = g.add_multi_modality_slot(bad).unwrap_err();
+        assert_eq!(e.code, "INVALID_MULTI_MODALITY");
+    }
+    assert_eq!(g.multi_modality.len(), 3);
+    g.validate().expect("graph remains valid after rejections");
+}
+
+#[test]
+fn test_attach_reaction_summary_idempotent_and_atomic() {
+    let cfg = SyntheticReactionConfig::default();
+    let (series, truth) = synthesize_five_component_reaction(&cfg, 2.5e-3, 1.2e-3);
+    let drift_cfg = DriftDetectionConfig {
+        excluded_windows_ppm: vec![(truth.internal_std_ppm - 0.15, truth.internal_std_ppm + 0.15)],
+        ..DriftDetectionConfig::default()
+    };
+    let drift = detect_reacting_mixture_drift(&series, &drift_cfg).expect("drift report");
+    assert!(drift.is_reacting);
+
+    let summary = ReactionAnalysisSummary {
+        series_label: series.label.clone(),
+        drift,
+        trajectories: None,
+        best_kinetic_fit: None,
+        model_comparison: Vec::new(),
+        mcr_als: None,
+        multi_modality: vec![
+            MultiModalitySlot {
+                id: "mm_rxn_ms".to_string(),
+                species_label: "P".to_string(),
+                evidence: MultiModalityKind::MsHrms {
+                    mz: 312.159,
+                    adduct: "[M+Na]+".to_string(),
+                    mass_error_ppm: Some(0.5),
+                    isotope_pattern_score: Some(0.94),
+                },
+                source_note: "HRMS confirmation".to_string(),
+            },
+            MultiModalitySlot {
+                id: "mm_rxn_ir".to_string(),
+                species_label: "I".to_string(),
+                evidence: MultiModalityKind::IrBand {
+                    wavenumber_cm1: 2210.0,
+                    assignment: "C#N stretch".to_string(),
+                    relative_intensity: Some(0.6),
+                },
+                source_note: "in-situ IR".to_string(),
+            },
+        ],
+    };
+
+    let mut g = EvidenceGraph::new(Some("rxn".to_string()), None);
+    g.attach_reaction_summary(&summary)
+        .expect("first attach succeeds");
+    let obs_count = g.observations.len();
+    let mm_count = g.multi_modality.len();
+    assert!(obs_count > 0);
+    assert_eq!(mm_count, 2);
+
+    // Repeating the call is completely idempotent
+    g.attach_reaction_summary(&summary)
+        .expect("second attach idempotent");
+    assert_eq!(g.observations.len(), obs_count);
+    assert_eq!(g.multi_modality.len(), mm_count);
+
+    // Internal duplicate ID inside a single summary rolls back atomically
+    let mut bad_summary = summary.clone();
+    bad_summary.multi_modality.push(MultiModalitySlot {
+        id: "mm_dup".to_string(),
+        species_label: "A".to_string(),
+        evidence: MultiModalityKind::IrBand {
+            wavenumber_cm1: 1650.0,
+            assignment: "alkene".to_string(),
+            relative_intensity: None,
+        },
+        source_note: String::new(),
+    });
+    bad_summary.multi_modality.push(MultiModalitySlot {
+        id: "mm_dup".to_string(),
+        species_label: "B".to_string(),
+        evidence: MultiModalityKind::IrBand {
+            wavenumber_cm1: 1660.0,
+            assignment: "alkene".to_string(),
+            relative_intensity: None,
+        },
+        source_note: String::new(),
+    });
+    let mut g2 = EvidenceGraph::new(Some("rollback".to_string()), None);
+    let errs = g2.attach_reaction_summary(&bad_summary).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "DUPLICATE_ID"));
+    assert!(g2.observations.is_empty());
+    assert!(g2.multi_modality.is_empty());
+
+    // Round-trip serialization preserves multi_modality
+    let json = g.to_json_pretty().expect("serialize");
+    let roundtrip = EvidenceGraph::from_json_str(&json).expect("roundtrip");
+    assert_eq!(roundtrip, g);
 }
