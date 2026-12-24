@@ -400,13 +400,21 @@ fn gate1b_builtin_five_component_abip_drift_and_mass_balance() {
         obs_i.trend
     );
 
-    // Check mass balance for A + I + P (stoichiometrically conserved in A + B -> I -> P).
+    // Check mass balance for A + I + P (stoichiometrically conserved in A + B -> I -> P)
+    // and include B so SecondOrderConsecutiveAbip can recover k1, k2, A0, B0, I0, P0.
     let rois = vec![
         RoiSpec {
             name: "A".to_string(),
             role: SpeciesRole::Reactant,
             lo_ppm: truth.species_ppm[0] - 0.30,
             hi_ppm: truth.species_ppm[0] + 0.30,
+            proton_count: 1.0,
+        },
+        RoiSpec {
+            name: "B".to_string(),
+            role: SpeciesRole::Reactant,
+            lo_ppm: truth.species_ppm[1] - 0.30,
+            hi_ppm: truth.species_ppm[1] + 0.30,
             proton_count: 1.0,
         },
         RoiSpec {
@@ -431,15 +439,21 @@ fn gate1b_builtin_five_component_abip_drift_and_mass_balance() {
             proton_count: 1.0,
         },
     ];
-    let table = extract_roi_trajectories(
+    let mb_rois = vec![
+        rois[0].clone(),
+        rois[2].clone(),
+        rois[3].clone(),
+        rois[4].clone(),
+    ];
+    let mb_table = extract_roi_trajectories(
         &series,
-        &rois,
+        &mb_rois,
         Some("IS"),
         Some(truth.internal_std_conc),
         "mM",
     )
-    .expect("roi trajectories");
-    let max_mb_err = table
+    .expect("mass-balance roi trajectories");
+    let max_mb_err = mb_table
         .mass_balance_pct
         .iter()
         .map(|&v| (v - 100.0).abs())
@@ -449,19 +463,39 @@ fn gate1b_builtin_five_component_abip_drift_and_mass_balance() {
         "builtin 5-comp ROI mass balance err too high: {max_mb_err:.4}%"
     );
 
-    // Measure k1/k2 bias when fitting ConsecutiveFirstOrder to the A+B->I->P synthetic generator.
-    // Note: truth.model labels this ConsecutiveFirstOrder even though synth.rs integrates r1 = k1*A*B.
+    let table = extract_roi_trajectories(
+        &series,
+        &rois,
+        Some("IS"),
+        Some(truth.internal_std_conc),
+        "mM",
+    )
+    .expect("full abip roi trajectories");
+    assert_eq!(truth.model, KineticModelKind::SecondOrderConsecutiveAbip);
     let fit = fit_kinetic_model(
         &table,
-        KineticModelKind::ConsecutiveFirstOrder,
+        KineticModelKind::SecondOrderConsecutiveAbip,
         &KineticFitConfig::default(),
     )
-    .expect("fit consecutive on builtin 5-comp");
+    .expect("fit SecondOrderConsecutiveAbip on builtin 5-comp");
     let k1_err = rel_err_pct(param_value(&fit, "k1"), truth.k1);
     let k2_err = rel_err_pct(param_value(&fit, "k2"), truth.k2);
+    assert!(
+        k1_err < 1.0,
+        "builtin 5-comp ABIP k1_err={k1_err:.4}% >= 1.0%"
+    );
+    assert!(
+        k2_err < 1.0,
+        "builtin 5-comp ABIP k2_err={k2_err:.4}% >= 1.0%"
+    );
+    assert!(
+        fit.r_squared > 0.999,
+        "ABIP R2={:.6} <= 0.999",
+        fit.r_squared
+    );
     eprintln!(
-        "GATE1B_BUILTIN_ABIP: intermediate={:?} max_mb_err={max_mb_err:.4}% fit_consec_k1_err={k1_err:.2}% fit_consec_k2_err={k2_err:.2}%",
-        obs_i.trend
+        "GATE1B_BUILTIN_ABIP: intermediate={:?} max_mb_err={max_mb_err:.4}% abip_k1_err={k1_err:.4}% abip_k2_err={k2_err:.4}% R2={:.6}",
+        obs_i.trend, fit.r_squared
     );
 }
 
@@ -862,5 +896,266 @@ fn gate5b_eyring_arrhenius_within_two_percent() {
     eprintln!(
         "GATE5B_THERMO: clean(dH_err={dh_err_c:.4}%, Ea_err={ea_err_c:.4}%) noisy(dH_err={dh_err_n:.3}%, Ea_err={ea_err_n:.3}%, R2={:.5})",
         eyring_n.r_squared
+    );
+}
+
+/// Gate 4.1c (R1 B1): Dead-time offset recovery (`t_dead = 300 s`, 24 pts at 75 s spacing)
+/// and explicit lack-of-fit warning when a misspecified model yields poor `R²` or residual structure.
+#[test]
+fn gate1c_dead_time_recovery_and_lack_of_fit_warning() {
+    use nmr_core::reaction_monitor::{SpeciesTrajectory, TrajectoryTable};
+
+    let k1 = 0.0040_f64;
+    let k2 = 0.0016_f64;
+    let t_dead = 300.0_f64;
+    let n = 24usize;
+    let dt = 75.0_f64;
+    let a0 = 1.0_f64;
+    let times_s: Vec<f64> = (0..n).map(|i| t_dead + i as f64 * dt).collect();
+    let ca: Vec<f64> = times_s.iter().map(|&t| a0 * (-k1 * t).exp()).collect();
+    let ci: Vec<f64> = times_s
+        .iter()
+        .map(|&t| a0 * (k1 / (k2 - k1)) * ((-k1 * t).exp() - (-k2 * t).exp()))
+        .collect();
+    let cp: Vec<f64> = (0..n).map(|i| a0 - ca[i] - ci[i]).collect();
+
+    let table = TrajectoryTable {
+        times_s,
+        concentration_unit: "mM".to_string(),
+        reference_name: None,
+        reference_concentration: None,
+        species: vec![
+            SpeciesTrajectory {
+                name: "A".to_string(),
+                role: SpeciesRole::Reactant,
+                proton_count: 1.0,
+                raw_integrals: ca.clone(),
+                concentrations: ca,
+                std_errs: vec![0.0; n],
+            },
+            SpeciesTrajectory {
+                name: "I".to_string(),
+                role: SpeciesRole::Intermediate,
+                proton_count: 1.0,
+                raw_integrals: ci.clone(),
+                concentrations: ci,
+                std_errs: vec![0.0; n],
+            },
+            SpeciesTrajectory {
+                name: "P".to_string(),
+                role: SpeciesRole::Product,
+                proton_count: 1.0,
+                raw_integrals: cp.clone(),
+                concentrations: cp,
+                std_errs: vec![0.0; n],
+            },
+        ],
+        mass_balance_pct: vec![100.0; n],
+        warnings: Vec::new(),
+    };
+
+    let fit = fit_kinetic_model(
+        &table,
+        KineticModelKind::ConsecutiveFirstOrder,
+        &KineticFitConfig::default(),
+    )
+    .expect("dead-time consecutive fit");
+    let k1_err = rel_err_pct(param_value(&fit, "k1"), k1);
+    let k2_err = rel_err_pct(param_value(&fit, "k2"), k2);
+    assert!(k1_err < 0.1, "dead-time k1_err={k1_err:.4}%");
+    assert!(k2_err < 0.1, "dead-time k2_err={k2_err:.4}%");
+    assert!(fit.r_squared > 0.999999);
+
+    let misspec = fit_kinetic_model(
+        &table,
+        KineticModelKind::ZeroOrder,
+        &KineticFitConfig::default(),
+    )
+    .expect("misspecified zero-order fit");
+    assert!(
+        !misspec.warnings.is_empty(),
+        "expected lack-of-fit warning for misspecified ZeroOrder on A->I->P"
+    );
+    eprintln!(
+        "GATE1C_DEADTIME: k1_err={k1_err:.5}% k2_err={k2_err:.5}% misspec_warnings={}",
+        misspec.warnings.len()
+    );
+}
+
+/// Gate 4.2b (R1 B2 + N1/N4): Common observation-set `AICc` rejects phantom noisy intermediates,
+/// and fast unidentifiable `k2 >> 1/dt` sets `unidentifiable = true` with a warning.
+#[test]
+fn gate2c_aicc_common_obs_and_identifiability() {
+    use nmr_core::reaction_monitor::{SpeciesTrajectory, TrajectoryTable};
+
+    let k = 0.002_f64;
+    let n = 25usize;
+    let dt = 60.0_f64;
+    let mut rng = Rng::new(777);
+    let times_s: Vec<f64> = (0..n).map(|i| i as f64 * dt).collect();
+    let ca: Vec<f64> = times_s
+        .iter()
+        .map(|&t| ((-k * t).exp() + rng.normal(0.0, 0.005)).max(0.0))
+        .collect();
+    let cp: Vec<f64> = times_s
+        .iter()
+        .map(|&t| (1.0 - (-k * t).exp() + rng.normal(0.0, 0.005)).max(0.0))
+        .collect();
+    let ci_noise: Vec<f64> = (0..n).map(|_| rng.normal(0.0, 0.005).abs()).collect();
+
+    let phantom_table = TrajectoryTable {
+        times_s: times_s.clone(),
+        concentration_unit: "mM".to_string(),
+        reference_name: None,
+        reference_concentration: None,
+        species: vec![
+            SpeciesTrajectory {
+                name: "A".to_string(),
+                role: SpeciesRole::Reactant,
+                proton_count: 1.0,
+                raw_integrals: ca.clone(),
+                concentrations: ca,
+                std_errs: vec![0.005; n],
+            },
+            SpeciesTrajectory {
+                name: "I_phantom".to_string(),
+                role: SpeciesRole::Intermediate,
+                proton_count: 1.0,
+                raw_integrals: ci_noise.clone(),
+                concentrations: ci_noise,
+                std_errs: vec![0.005; n],
+            },
+            SpeciesTrajectory {
+                name: "P".to_string(),
+                role: SpeciesRole::Product,
+                proton_count: 1.0,
+                raw_integrals: cp.clone(),
+                concentrations: cp,
+                std_errs: vec![0.005; n],
+            },
+        ],
+        mass_balance_pct: vec![100.0; n],
+        warnings: Vec::new(),
+    };
+
+    let (best, rows) = select_best_kinetic_model(
+        &phantom_table,
+        &[
+            KineticModelKind::ZeroOrder,
+            KineticModelKind::FirstOrder,
+            KineticModelKind::ReversibleFirstOrder,
+            KineticModelKind::ConsecutiveFirstOrder,
+        ],
+        &KineticFitConfig::default(),
+    )
+    .expect("model selection with phantom intermediate");
+    assert_eq!(best.model, KineticModelKind::FirstOrder);
+    assert!((best.aicc - rows[0].aicc).abs() < 1e-12);
+
+    // Fast unidentifiable k2 = 5.0 s^-1 with dt = 100 s.
+    let k1_f = 0.004_f64;
+    let k2_f = 5.0_f64;
+    let t_fast: Vec<f64> = (0..20).map(|i| i as f64 * 100.0).collect();
+    let ca_f: Vec<f64> = t_fast.iter().map(|&t| (-k1_f * t).exp()).collect();
+    let ci_f: Vec<f64> = t_fast
+        .iter()
+        .map(|&t| (k1_f / (k2_f - k1_f)) * ((-k1_f * t).exp() - (-k2_f * t).exp()))
+        .collect();
+    let cp_f: Vec<f64> = (0..20).map(|i| 1.0 - ca_f[i] - ci_f[i]).collect();
+    let fast_table = TrajectoryTable {
+        times_s: t_fast,
+        concentration_unit: "mM".to_string(),
+        reference_name: None,
+        reference_concentration: None,
+        species: vec![
+            SpeciesTrajectory {
+                name: "A".to_string(),
+                role: SpeciesRole::Reactant,
+                proton_count: 1.0,
+                raw_integrals: ca_f.clone(),
+                concentrations: ca_f,
+                std_errs: vec![0.0; 20],
+            },
+            SpeciesTrajectory {
+                name: "I".to_string(),
+                role: SpeciesRole::Intermediate,
+                proton_count: 1.0,
+                raw_integrals: ci_f.clone(),
+                concentrations: ci_f,
+                std_errs: vec![0.0; 20],
+            },
+            SpeciesTrajectory {
+                name: "P".to_string(),
+                role: SpeciesRole::Product,
+                proton_count: 1.0,
+                raw_integrals: cp_f.clone(),
+                concentrations: cp_f,
+                std_errs: vec![0.0; 20],
+            },
+        ],
+        mass_balance_pct: vec![100.0; 20],
+        warnings: Vec::new(),
+    };
+    let fast_fit = fit_kinetic_model(
+        &fast_table,
+        KineticModelKind::ConsecutiveFirstOrder,
+        &KineticFitConfig::default(),
+    )
+    .expect("fast k2 fit");
+    let k2_param = fast_fit
+        .parameters
+        .iter()
+        .find(|p| p.name == "k2")
+        .expect("k2 param");
+    assert!(
+        k2_param.unidentifiable,
+        "expected k2 >> 1/dt to be flagged unidentifiable, got {k2_param:?}"
+    );
+    assert!(
+        k2_param.std_err.is_finite()
+            && k2_param.ci95_lo.is_finite()
+            && k2_param.ci95_hi.is_finite()
+    );
+    eprintln!(
+        "GATE2C_AICC_IDENT: winner={:?} w={:.4} fast_k2_unident={} bound_hit={}",
+        best.model, rows[0].akaike_weight, k2_param.unidentifiable, k2_param.bound_hit
+    );
+}
+
+/// Gate 4.5c (R1 N2): `VTNA` with strongly unequal catalyst loadings (`0.001` vs `0.1`).
+#[test]
+fn gate5c_vtna_unequal_loadings() {
+    use nmr_core::reaction_monitor::VtnaRun;
+
+    let loadings = [0.001_f64, 0.1_f64];
+    let k_obs = 0.05_f64;
+    let grid: Vec<f64> = (0..=40).map(|i| i as f64 * 0.125).collect();
+    let runs: Vec<VtnaRun> = loadings
+        .iter()
+        .enumerate()
+        .map(|(idx, &cat)| {
+            let k_eff = k_obs * cat;
+            let duration = 2.5 / k_eff;
+            let times_s: Vec<f64> = (0..20).map(|i| i as f64 * duration / 19.0).collect();
+            let prod: Vec<f64> = times_s.iter().map(|&t| 1.0 - (-k_eff * t).exp()).collect();
+            VtnaRun {
+                label: format!("cat_{idx}"),
+                times_s,
+                catalyst_conc: vec![cat; 20],
+                product_or_substrate_conc: prod,
+            }
+        })
+        .collect();
+    let res = analyze_vtna(&runs, &grid).expect("vtna unequal loadings");
+    assert!(
+        (res.best_order - 1.0).abs() < 1e-9,
+        "expected order 1.0, got {} (rmse={:.3e})",
+        res.best_order,
+        res.best_rmse
+    );
+    assert!(res.order_uncertainty.is_some());
+    eprintln!(
+        "GATE5C_VTNA_UNEQUAL: best={:.3} uncertainty={:?} rmse={:.3e}",
+        res.best_order, res.order_uncertainty, res.best_rmse
     );
 }
