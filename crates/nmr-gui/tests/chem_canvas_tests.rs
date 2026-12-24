@@ -911,7 +911,7 @@ fn inchi_honest_export_and_clean_room_import() {
     let paste_msg = panel
         .paste_structure_auto("InChI=1S/CH4/h1H4")
         .expect("methane InChI should paste");
-    assert!(paste_msg.contains("InChI"));
+    assert_eq!(paste_msg, "InChI pasted (1 atoms).");
     assert_eq!(
         panel.scene.atoms.len(),
         1,

@@ -1140,9 +1140,9 @@ fn b3_user_facing_strings_free_of_octet_and_clipware() {
     let allowed_literals = [
         "octet",
         "chem_canvas",
-        "OCTET_1D",
         "octet_live_1h",
         "octet_atoms_0based",
+        // Legacy v0.20.2 read-compat fallback key in project_bridge.rs.
         "active_octet_smiles_hint",
         "octet_ibuprofen",
         "06_nmr1d_multiplet_qnmr_octet",
@@ -1781,4 +1781,103 @@ fn test_small_mol_snapshot_emits_chem_canvas_and_reads_legacy_octet_alias() {
     assert_eq!(sum_legacy.restored_bonds, sum_new.restored_bonds);
     assert_eq!(panel_legacy.scene.atoms.len(), panel.scene.atoms.len());
     assert_eq!(panel_legacy.scene.bonds.len(), panel.scene.bonds.len());
+}
+
+#[test]
+fn test_stack1d_view_emits_active_chem_smiles_hint_and_reads_legacy_key() {
+    let (session, mut stack, panel) = build_ethyl_2_acetoxybenzoate_workbench();
+    stack.active_octet_smiles_hint = Some("CCOC(=O)c1ccccc1OC(C)=O".to_string());
+
+    let captured = capture_project_from_workbench(
+        &session,
+        &stack,
+        &panel,
+        &WorkbenchCaptureOptions::default(),
+    )
+    .expect("capture project");
+    let mut sm_val = captured
+        .small_molecule
+        .clone()
+        .expect("small_molecule JSON");
+    let raw = serde_json::to_string(&sm_val).expect("serialize small_molecule snapshot");
+    assert!(
+        raw.contains("\"active_chem_smiles_hint\""),
+        "serialized SmallMolSnapshot must emit 'active_chem_smiles_hint'"
+    );
+    assert!(
+        !raw.contains("\"active_octet_smiles_hint\""),
+        "serialized SmallMolSnapshot must not emit legacy 'active_octet_smiles_hint'"
+    );
+
+    // Check exact value in view object and verify legacy read fallback.
+    let view_obj = sm_val
+        .get_mut("view")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("small_molecule.view object");
+    assert_eq!(
+        view_obj
+            .get("active_chem_smiles_hint")
+            .and_then(serde_json::Value::as_str),
+        Some("CCOC(=O)c1ccccc1OC(C)=O")
+    );
+    let hint_val = view_obj
+        .remove("active_chem_smiles_hint")
+        .expect("active_chem_smiles_hint key");
+    view_obj.insert("active_octet_smiles_hint".to_string(), hint_val);
+
+    let mut legacy_proj = captured.clone();
+    legacy_proj.small_molecule = Some(sm_val.clone());
+    let mut st_legacy = Stack1dState::default();
+    apply_project_to_workbench(
+        &legacy_proj,
+        &mut WorkbenchSessionState::default(),
+        &mut st_legacy,
+        &mut ChemDrawPanel::new(),
+    )
+    .expect("apply legacy project");
+    assert_eq!(
+        st_legacy.active_octet_smiles_hint.as_deref(),
+        Some("CCOC(=O)c1ccccc1OC(C)=O")
+    );
+
+    // When both keys exist, neutral active_chem_smiles_hint wins (including explicit null).
+    let view_obj = sm_val
+        .get_mut("view")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("small_molecule.view object");
+    view_obj.insert(
+        "active_chem_smiles_hint".to_string(),
+        serde_json::json!("CCO"),
+    );
+    let mut both_proj = captured.clone();
+    both_proj.small_molecule = Some(sm_val.clone());
+    let mut st_both = Stack1dState::default();
+    apply_project_to_workbench(
+        &both_proj,
+        &mut WorkbenchSessionState::default(),
+        &mut st_both,
+        &mut ChemDrawPanel::new(),
+    )
+    .expect("apply project with both keys");
+    assert_eq!(st_both.active_octet_smiles_hint.as_deref(), Some("CCO"));
+
+    let view_obj = sm_val
+        .get_mut("view")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("small_molecule.view object");
+    view_obj.insert(
+        "active_chem_smiles_hint".to_string(),
+        serde_json::Value::Null,
+    );
+    let mut null_proj = captured;
+    null_proj.small_molecule = Some(sm_val);
+    let mut st_null = Stack1dState::default();
+    apply_project_to_workbench(
+        &null_proj,
+        &mut WorkbenchSessionState::default(),
+        &mut st_null,
+        &mut ChemDrawPanel::new(),
+    )
+    .expect("apply project with explicit null");
+    assert_eq!(st_null.active_octet_smiles_hint, None);
 }
