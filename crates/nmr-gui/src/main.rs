@@ -183,6 +183,7 @@ use nmr_gui::{
         CspExchangeModeUi, DynamicsStudioOutput, DynamicsStudioPanel, DynamicsStudioTab,
         Overlaid2dConditionInput,
     },
+    ensemble_bme_panel::{render_ensemble_bme_panel, EnsembleBmeAction, EnsembleBmePanelState},
     idp_joint_panel::{
         joint_route_color, joint_route_short_code, CasDirection, CasSlotEntry, IdpJointAction,
         IdpJointPanelState, IdpRegimeSelection,
@@ -215,6 +216,9 @@ use nmr_gui::{
         CrashRecoveryStore, RecentProjectEntry, RecentProjectsStore, StorageWriteStatus,
         DEFAULT_AUTOSAVE_DEBOUNCE_SECS, KIND_PROJECT, KIND_STARTING_POINT, KIND_TEMPLATE,
         URL_FRAGMENT_PREFIX,
+    },
+    protein_planner_panel::{
+        render_protein_planner_panel, ProteinPlannerAction, ProteinPlannerPanelState,
     },
     reaction_panel::{render_reaction_panel, ReactionPanelAction, ReactionPanelState},
     relax_panel::{RelaxPanelAction, RelaxPanelState},
@@ -413,6 +417,8 @@ enum WorkspaceMode {
     Dosy,
     Metabolomics,
     ReactionMonitor,
+    ProteinPlanner,
+    EnsembleBme,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1753,6 +1759,8 @@ struct NmrWorkbenchApp {
     dosy_panel: DosyPanelState,
     metabolomics_panel: MetabolomicsStudioPanel,
     reaction_panel: ReactionPanelState,
+    protein_planner_panel: ProteinPlannerPanelState,
+    ensemble_bme_panel: EnsembleBmePanelState,
     #[cfg(not(target_arch = "wasm32"))]
     gpu_engine: Option<GpuEngine>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -3589,6 +3597,8 @@ impl Default for NmrWorkbenchApp {
             dosy_panel: DosyPanelState::new_empty(),
             metabolomics_panel: MetabolomicsStudioPanel::new(),
             reaction_panel: ReactionPanelState::new(),
+            protein_planner_panel: ProteinPlannerPanelState::new(),
+            ensemble_bme_panel: EnsembleBmePanelState::new(),
             solver_kind: GuiSolverKind::default(),
             regime_kind: GuiRegimeKind::default(),
             metal_ligands_input: String::new(),
@@ -11697,6 +11707,12 @@ impl NmrWorkbenchApp {
                 ActiveWorkbookSelection::Studio(WorkbookStudioKind::MetabolomicsCohort)
             }
             WorkspaceMode::ReactionMonitor => {
+                ActiveWorkbookSelection::Studio(WorkbookStudioKind::RelaxationDynamics)
+            }
+            WorkspaceMode::ProteinPlanner => {
+                ActiveWorkbookSelection::Studio(WorkbookStudioKind::RelaxationDynamics)
+            }
+            WorkspaceMode::EnsembleBme => {
                 ActiveWorkbookSelection::Studio(WorkbookStudioKind::RelaxationDynamics)
             }
             WorkspaceMode::ProteinNmr => {
@@ -19987,6 +20003,14 @@ impl NmrWorkbenchApp {
                 self.workspace_mode = WorkspaceMode::ReactionMonitor;
                 self.status_msg = "Reaction Monitoring Studio".to_string();
             }
+            WorkbenchAction::OpenProteinPlannerStudio => {
+                self.workspace_mode = WorkspaceMode::ProteinPlanner;
+                self.status_msg = "Protein Starting-Point Planner Studio".to_string();
+            }
+            WorkbenchAction::OpenEnsembleBmeStudio => {
+                self.workspace_mode = WorkspaceMode::EnsembleBme;
+                self.status_msg = "BME / MaxEnt Ensemble Reweighting Studio".to_string();
+            }
             WorkbenchAction::ToggleDeveloperBenchmarkMode => {
                 self.developer_benchmark_mode = !self.developer_benchmark_mode;
                 self.status_msg = format!(
@@ -23213,11 +23237,21 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
             WorkspaceMode::Dosy => HostWorkspaceMode::Dosy,
             WorkspaceMode::Metabolomics => HostWorkspaceMode::Metabolomics,
             WorkspaceMode::ReactionMonitor => HostWorkspaceMode::ProteinNmr,
+            WorkspaceMode::ProteinPlanner => HostWorkspaceMode::ProteinNmr,
+            WorkspaceMode::EnsembleBme => HostWorkspaceMode::ProteinNmr,
         }
     }
 
     fn reaction_monitor_overlay_active(&self) -> bool {
         self.workspace_mode == WorkspaceMode::ReactionMonitor
+    }
+
+    fn protein_planner_overlay_active(&self) -> bool {
+        self.workspace_mode == WorkspaceMode::ProteinPlanner
+    }
+
+    fn ensemble_bme_overlay_active(&self) -> bool {
+        self.workspace_mode == WorkspaceMode::EnsembleBme
     }
 
     fn set_host_workspace_mode(&mut self, mode: HostWorkspaceMode) {
@@ -23836,6 +23870,32 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
                 }
                 ReactionPanelAction::ExportedDossier { filename, .. } => {
                     self.status_msg = format!("Prepared {filename} in memory");
+                }
+            }
+        }
+    }
+
+    fn draw_protein_planner_view(&mut self, ui: &mut egui::Ui) {
+        for action in render_protein_planner_panel(ui, &mut self.protein_planner_panel) {
+            match action {
+                ProteinPlannerAction::LoadedPreset(name) => {
+                    self.status_msg = format!("Loaded planner preset: {name}");
+                }
+                ProteinPlannerAction::ExportedPlanJson { filename, .. } => {
+                    self.status_msg = format!("Prepared {filename} in memory");
+                }
+            }
+        }
+    }
+
+    fn draw_ensemble_bme_view(&mut self, ui: &mut egui::Ui) {
+        for action in render_ensemble_bme_panel(ui, &mut self.ensemble_bme_panel) {
+            match action {
+                EnsembleBmeAction::LoadedDemo => {
+                    self.status_msg = "Loaded 2-state synthetic IDP BME demo".to_string();
+                }
+                EnsembleBmeAction::AppliedLCurveElbow { theta_label } => {
+                    self.status_msg = format!("Applied BME L-curve elbow theta={theta_label}");
                 }
             }
         }
@@ -24561,6 +24621,8 @@ impl NmrWorkbenchApp {
             WorkspaceMode::Dosy => "DOSY_2D".to_string(),
             WorkspaceMode::Metabolomics => "METABOLOMICS_1D".to_string(),
             WorkspaceMode::ReactionMonitor => "REACTION_MONITOR_1D".to_string(),
+            WorkspaceMode::ProteinPlanner => "PROTEIN_PLANNER".to_string(),
+            WorkspaceMode::EnsembleBme => "ENSEMBLE_BME".to_string(),
         };
 
         let mut loaded_spectra = Vec::new();
@@ -24639,6 +24701,8 @@ impl NmrWorkbenchApp {
             WorkspaceMode::Dosy => "Dosy",
             WorkspaceMode::Metabolomics => "Metabolomics",
             WorkspaceMode::ReactionMonitor => "ReactionMonitor",
+            WorkspaceMode::ProteinPlanner => "ProteinPlanner",
+            WorkspaceMode::EnsembleBme => "EnsembleBme",
         }
         .to_string();
         let status_copy = self.status_msg.clone();
