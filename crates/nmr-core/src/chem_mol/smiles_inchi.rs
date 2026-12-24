@@ -3726,6 +3726,17 @@ fn solve_inchi_component(
         });
     }
 
+    // Mirror `parse_smiles`: mark any stereogenic double bond omitted from `/b` as `Either`
+    // so layout-generated 2D coordinates never invent spurious `/` or `\` stereochemistry.
+    for bi in 0..mol.bonds.len() {
+        if mol.bonds[bi].kind == BondKind::Double
+            && mol.bonds[bi].double_geometry == DoubleBondGeometry::Auto
+            && super::stereo::is_double_bond_stereogenic(&mol, bi)
+        {
+            mol.bonds[bi].double_geometry = DoubleBondGeometry::Either;
+        }
+    }
+
     Ok(mol)
 }
 

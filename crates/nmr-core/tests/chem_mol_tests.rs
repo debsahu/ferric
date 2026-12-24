@@ -1950,6 +1950,12 @@ fn t32_5_parse_inchi_stereo_ez_and_rs() {
     );
     let u_but = parse_inchi("InChI=1S/C4H8/c1-3-4-2/h3-4H,1-2H3/b4-3?").unwrap();
     assert!(perceive_cip(&u_but).bonds.is_empty());
+    // Unspecified stereogenic double bond omitted from `/b` must stay unspecified (no spurious `/` or `\`).
+    let unspec_but = parse_inchi("InChI=1S/C4H8/c1-3-4-2/h3-4H,1-2H3").unwrap();
+    assert!(perceive_cip(&unspec_but).bonds.is_empty());
+    let unspec_smi = write_canonical_smiles(&unspec_but);
+    assert_eq!(unspec_smi, "CC=CC");
+    assert!(!unspec_smi.contains('/') && !unspec_smi.contains('\\'));
 
     // Tetrahedral R/S (H-bearing, quaternary, sulfoxide, multi-component /m)
     let tet_cases = [
