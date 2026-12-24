@@ -34,6 +34,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::fid::{Complex64, Fid2D, Fid3D, QuadMode};
+use crate::lazy_model_loader::{
+    LazyModelError, LazyModelKind, LazyModelRegistry, LazyModelSpec, MAX_LAZY_MODEL_BYTES,
+};
 use crate::ops::fft_arbitrary_in_place;
 use crate::rng::Rng;
 use crate::torsion_db::sha256_hex;
@@ -1346,6 +1349,126 @@ impl FidNetWeightBundle {
         bundle.verify()?;
         Ok(bundle)
     }
+}
+
+// ============================================================================
+// Lazy On-Demand Loader & Fail-Closed Trained-Weight Guards (`T34.7`)
+// ============================================================================
+
+/// Returns `true` when a `FID-Net` provenance tag indicates untrained, random-init, or missing
+/// pretrained weights.
+pub fn is_untrained_fidnet_provenance(provenance: &str) -> bool {
+    let trimmed = provenance.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("untrained")
+        || lower.contains("random-init")
+        || lower.contains("random init")
+        || lower.contains("no bundled")
+        || lower == "none"
+        || lower == "n/a"
+}
+
+/// Build a [`LazyModelSpec`] for a `FIDNET-V1` binary or JSON weight bundle bounded by
+/// `min(MAX_FIDNET_JSON_BYTES, MAX_LAZY_MODEL_BYTES)`.
+pub fn fidnet_lazy_bundle_spec(
+    model_id: impl Into<String>,
+    kind: LazyModelKind,
+    filename: impl Into<String>,
+    expected_sha256: impl Into<String>,
+    license: impl Into<String>,
+    source_url: impl Into<String>,
+) -> LazyModelSpec {
+    LazyModelSpec {
+        kind,
+        model_id: model_id.into(),
+        format_version: FIDNET_BUNDLE_FORMAT_VERSION.to_string(),
+        expected_sha256: expected_sha256.into(),
+        filename: filename.into(),
+        max_bytes: MAX_FIDNET_JSON_BYTES.min(MAX_LAZY_MODEL_BYTES),
+        license: license.into(),
+        source_url: source_url.into(),
+    }
+}
+
+/// Fail-closed guard rejecting untrained [`FidNetModel`] instances when `require_trained == true`.
+pub fn require_trained_fidnet_model(
+    model: &FidNetModel,
+    require_trained: bool,
+) -> Result<(), LazyModelError> {
+    if require_trained && !model.weights_trained {
+        return Err(LazyModelError::UntrainedWeights(
+            FIDNET_WEIGHTS_STATUS.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Fail-closed guard rejecting untrained [`FidNetWeightBundle`] payloads when
+/// `require_trained == true`.
+///
+/// For JSON bundles that carry custom metadata, callers should also validate
+/// [`is_untrained_fidnet_provenance`] (performed automatically by [`load_fidnet_bundle_lazy`]
+/// and [`load_fidnet_bundle_lazy_from_cache_dir`]).
+pub fn require_trained_fidnet_bundle(
+    bundle: &FidNetWeightBundle,
+    require_trained: bool,
+) -> Result<(), LazyModelError> {
+    if require_trained && !bundle.weights_trained {
+        return Err(LazyModelError::UntrainedWeights(
+            bundle.metadata.provenance.clone(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_fidnet_bundle_bytes(
+    bytes: &[u8],
+    require_trained: bool,
+) -> Result<FidNetModel, LazyModelError> {
+    let is_binary = bytes.starts_with(FIDNET_BINARY_MAGIC);
+    let bundle = if is_binary {
+        FidNetWeightBundle::from_bytes(bytes).map_err(|e| LazyModelError::Io(e.to_string()))?
+    } else {
+        let json = std::str::from_utf8(bytes)
+            .map_err(|e| LazyModelError::Io(format!("invalid UTF-8 FIDNET-V1 JSON: {e}")))?;
+        FidNetWeightBundle::from_json(json).map_err(|e| LazyModelError::Io(e.to_string()))?
+    };
+    require_trained_fidnet_bundle(&bundle, require_trained)?;
+    if require_trained && !is_binary && is_untrained_fidnet_provenance(&bundle.metadata.provenance)
+    {
+        return Err(LazyModelError::UntrainedWeights(
+            bundle.metadata.provenance.clone(),
+        ));
+    }
+    FidNetModel::from_bundle(&bundle).map_err(|e| LazyModelError::Io(e.to_string()))
+}
+
+/// Verify raw `FIDNET-V1` bundle bytes through [`LazyModelRegistry`], parse binary or JSON
+/// format, and enforce the fail-closed `weights_trained` guard when `require_trained == true`.
+pub fn load_fidnet_bundle_lazy(
+    registry: &mut LazyModelRegistry,
+    model_id: &str,
+    bytes: Vec<u8>,
+    require_trained: bool,
+) -> Result<FidNetModel, LazyModelError> {
+    let verified = registry.load_from_bytes(model_id, bytes)?;
+    parse_fidnet_bundle_bytes(&verified.bytes, require_trained)
+}
+
+/// Safely load and SHA-256-verify a `FIDNET-V1` bundle from `cache_dir` via
+/// [`LazyModelRegistry`], then parse and enforce the fail-closed `weights_trained` guard.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_fidnet_bundle_lazy_from_cache_dir(
+    registry: &mut LazyModelRegistry,
+    model_id: &str,
+    cache_dir: &std::path::Path,
+    require_trained: bool,
+) -> Result<FidNetModel, LazyModelError> {
+    let verified = registry.load_from_cache_dir(model_id, cache_dir)?;
+    parse_fidnet_bundle_bytes(&verified.bytes, require_trained)
 }
 
 // ============================================================================
