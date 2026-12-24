@@ -10,6 +10,27 @@ const UBIQUITIN_76: &str =
 
 const HIGH_PROLINE_IDP: &str = "MGPAPPGPPSGAPAPQTPGPAGPPTSPGPAQPPGPSGPAPQTPPGPGSAPGP";
 
+// Public UniProt sequences for sequence-only Uversky (2000) charge-hydropathy regression tests.
+const ALPHA_SYNUCLEIN_P37840: &str = "\
+MDVFMKGLSKAKEGVVAAAEKTKQGVAEAAGKTKEGVLYVGSKTKEGVVHGVATVAEKTK\
+EQVTNVGGAVVTGVTAVAQKTVEGAGSIAAATGFVKKDQLGKNEEGAPQEGILEDMPVDP\
+DNEAYEMPSEEGYQDYEPEA";
+
+const BETA_SYNUCLEIN_Q16143: &str = "\
+MDVFMKGLSMAKEGVVAAAEKTKQGVTEAAEKTKEGVLYVGSKTREGVVQGVASVAEKTK\
+EQASHLGGAVFSGAGNIAAATGLVKREEFPTDLKPEEVAQEAAEEPLIEPLMEPEGESYE\
+DPPQEEYQEYEPEA";
+
+const TAU_K18_P10636: &str = "\
+QTAPVPMPDLKNVKSKIGSTENLKHQPGGGKVQIINKKLDLSNVQSKCGSKDNIKHVPGG\
+GSVQIVYKPVDLSKVTSKCGSLGNIHHKPGGGQVEVKSEKLDFKDRVQSKIGSLDNITHV\
+PGGGNKKIE";
+
+const FUS_LC_P35637: &str = "\
+MASNDYTQQATQSYGAYPTQPGQGYSQQSSQPYGQQSYSGYSQSTDTSGYGQSSYSSYGQ\
+SQNTGYGTQSTPQGYGSTGGYGSSQSSQSSYGQQSSYPGYGQQPAPSSTSGSYGSSSQSS\
+SYGQPQSGSYSQQPSYGGQQQSYGQQQSYNPPQGYGQQNQYNS";
+
 fn base_input(name: &str, seq: &str) -> PlannerInput {
     PlannerInput {
         protein_name: name.to_string(),
@@ -247,4 +268,104 @@ fn rejects_invalid_and_adversarial_inputs() {
     assert!(build_starting_point_plan(&bad).is_err());
     bad.plddt = Some(vec![80.0, f64::NAN, 85.0, 75.0]);
     assert!(build_starting_point_plan(&bad).is_err());
+}
+
+#[test]
+fn folded_high_proline_protein_with_high_plddt_stays_globular() {
+    // 80 aa with 12 Prolines (15.0%) and high model confidence (pLDDT = 92.0).
+    let seq = "MKIFVPKTLTPGKITPLEVEPSPTIENPKAKIPDKEGIPPDQQRLIFAPGKQLEPGRTLSPDYNIQKESTLHLVLRLRGG";
+    let pro_count = seq.chars().filter(|&c| c == 'P').count();
+    assert_eq!(seq.len(), 80);
+    assert_eq!(pro_count, 12);
+
+    let mut input = base_input("FoldedProRich", seq);
+    input.plddt = Some(vec![92.0; seq.len()]);
+    let plan = build_starting_point_plan(&input).expect("valid folded high-Pro plan");
+
+    assert!((plan.proline_fraction - 0.15).abs() < 1e-12);
+    assert_eq!(plan.regime, PlannerRegime::GlobularTripleRes);
+    assert!(plan.diagnostics.iter().any(|d| {
+        let lower = d.to_ascii_lowercase();
+        lower.contains("proline") && lower.contains("chain break") && lower.contains("folded")
+    }));
+}
+
+#[test]
+fn sequence_only_uversky_disordered_low_pro_idps_detected() {
+    let cases = [
+        ("BetaSynuclein", BETA_SYNUCLEIN_Q16143, 134, true),
+        ("TauK18", TAU_K18_P10636, 129, true),
+        ("FusLC", FUS_LC_P35637, 163, false),
+    ];
+
+    for (name, seq, expected_len, expect_borderline) in cases {
+        let input = base_input(name, seq);
+        let plan = build_starting_point_plan(&input).expect("valid sequence-only IDP plan");
+
+        assert_eq!(plan.residue_count, expected_len, "{name} length");
+        assert!(
+            plan.proline_fraction < 0.12,
+            "{name} expected low Proline fraction, got {}",
+            plan.proline_fraction
+        );
+        assert_eq!(
+            plan.regime,
+            PlannerRegime::IntrinsicallyDisorderedHn,
+            "{name} diagnostics: {:?}",
+            plan.diagnostics
+        );
+        assert!(
+            plan.diagnostics
+                .iter()
+                .any(|d| { d.contains("<R>=") && d.contains("<H>=") && d.contains("<H>_b=") }),
+            "{name} missing Uversky metrics in diagnostics: {:?}",
+            plan.diagnostics
+        );
+        let has_borderline = plan
+            .diagnostics
+            .iter()
+            .any(|d| d.to_ascii_lowercase().contains("borderline"));
+        assert_eq!(
+            has_borderline, expect_borderline,
+            "{name} borderline diagnostic mismatch: {:?}",
+            plan.diagnostics
+        );
+    }
+}
+
+#[test]
+fn sequence_only_alpha_synuclein_documents_uversky_borderline_case() {
+    // Full-length human alpha-synuclein (P37840, 140 aa, ~3.6% Pro) is a known borderline
+    // false negative of the global Uversky (2000) charge-hydropathy plot at pH 6.5
+    // (<H> = 0.4552 > <H>_b = 0.4349) due to its hydrophobic NAC domain (residues 61-95).
+    let input = base_input("AlphaSynuclein", ALPHA_SYNUCLEIN_P37840);
+    let plan = build_starting_point_plan(&input).expect("valid alpha-synuclein plan");
+
+    assert_eq!(plan.residue_count, 140);
+    assert!((plan.proline_fraction - (5.0 / 140.0)).abs() < 1e-12);
+    assert_eq!(plan.regime, PlannerRegime::GlobularTripleRes);
+    assert!(plan
+        .diagnostics
+        .iter()
+        .any(|d| d.contains("assumes a folded protein")
+            && d.contains("<H>=0.4552")
+            && d.contains("<H>_b=0.4349")));
+    assert!(plan.diagnostics.iter().any(|d| {
+        let lower = d.to_ascii_lowercase();
+        lower.contains("borderline") && lower.contains("plddt")
+    }));
+}
+
+#[test]
+fn folded_sequence_only_protein_assumes_folded_with_diagnostic() {
+    let input = base_input("UbiquitinSeqOnly", UBIQUITIN_76);
+    let plan = build_starting_point_plan(&input).expect("valid sequence-only ubiquitin plan");
+
+    assert_eq!(plan.regime, PlannerRegime::GlobularTripleRes);
+    assert!(plan.diagnostics.iter().any(|d| {
+        d.contains("assumes a folded protein")
+            && d.contains("<R>=")
+            && d.contains("<H>=")
+            && d.contains("<H>_b=")
+    }));
 }
