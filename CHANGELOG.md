@@ -4,6 +4,34 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [0.20.3]: 2026-12-24 (pending release approval)
+
+### Phase 32: 100% Clean-Room 2D Structure Editor, Cheminformatics & Vector Renderer Replacement (`T32.1` - `T32.5`, `Spec 26`)
+
+- **Complete Clean-Room Replacement & `Octet-Draw` Detachment (`T32.1` - `T32.5`):**
+  - Replaced every previously adapted 2D editor, cheminformatics, analytical, and vector-rendering module with clean-room Rust implementations under `crates/nmr-core/src/{chem_mol,chem_render,chem_analyt}/`, `crates/nmr-core/src/chem_assign.rs`, and `crates/nmr-gui/src/chem_canvas.rs`, passing `Spec 26 §1.1 rule 3` GNN/HOSE invariance on 37 diverse molecules (`feature_mismatches=0`, `signal_mismatches=0`, `max_rounded_delta_ppm=0.000e0`, `max_unrounded_delta_ppm=4.991e-3`).
+  - Deleted retired `octet_mol/`, `octet_render/`, `octet_analyt/`, `octet_assign.rs`, `octet_canvas.rs`, and retired test suites. Removed `Octet-Draw` from `THIRD_PARTY.md`, `about_references_modal.rs`, `README.md`, `REFERENCES.md`, and manual prose. Renamed `docs/assets/08_octet_structure_link.svg` to `docs/assets/08_chem_structure_link.svg` (`--panel chem` canonical with silent `--panel octet` CLI compat alias).
+  - Neutralized user- and MCP-visible strings: `active_experiment` `"OCTET_1D"` -> `"CHEM_1D"`, `workspace_mode` `"OctetChem"` -> `"Chem2D"`, command-palette `"octet svg"` -> `"chem svg"`, and project JSON `"active_octet_smiles_hint"` -> `"active_chem_smiles_hint"` (with read-compat fallback for legacy v0.20.2 `"octet"` snapshot and `"active_octet_smiles_hint"` keys).
+- **Clean-Room Fail-Closed `InChI` Importer & Honest Structural Identifiers (`chem_mol::smiles_inchi`, `chem_canvas`, `ferric chem`):**
+  - **Export relabelled honestly:** `write_inchi()` and `write_inchikey()` emit neutral one-way identifiers (`FERRIC-STRUCT:<formula>:<sha256_hex_16>` and `FERRIC-HASH-<SHA256_HEX_UPPER_24>`) — CLI prints `Structure ID:` / `Structure Hash:` (SDF key `FERRIC_STRUCT_HASH`) and never fakes `InChI=1S/` or standard InChIKey format.
+  - **Import scope:** Supports `InChI=1S/` and `InChI=1/` prefixes, Hill formulas (multi-component `.` and stoichiometric multipliers), `/c`, `/h`, `/q`, `/p`, `/b` `(E)/(Z)`, `/t`+`/m`+`/s1` `(R)/(S)`, **`/i` isotope layers** (`D`, `T`, `H`, `+k`/`-k`, `;`/`k*`, isotope-shifted stereocenters), **`/f` fixed-H layers** (formula/H/charge/stereo overrides), **deterministic chemically preferred mobile-H tautomer placement** (`C=O`/`S=O`/`P=O`/`C=S` with NH, aromatic azole NH, lowest-index tie-break), and common main-group/noble-gas elements (`Te`, `Se`, `He`, `Ne`, `Ar`, `Kr`, `Xe`, `Rn`).
+  - **Fail-closed refusals (with `" — paste SMILES instead"` guidance):** Atomic hydrogen radical (`InChI=1S/H`, `InChI=1/H`, `InChI=1S/H/h1H`, `InChI=1S/H/i1D`), one-way `FERRIC-STRUCT:` / `FERRIC-HASH-` IDs, `/s2`/`/s3`, unsupported/malformed layers, unsatisfiable valence/charge/H-count, and unsupported metal coordination.
+  - **GUI paste message:** Reports `"InChI pasted (N atoms)."` on paste and supports `InChI=1S/`/`InChI=1/` across `import_from_buffer`, `paste_structure_auto`, and `convert_name_or_smiles_to_structure`.
+- **IUPAC Naming Coverage & Accuracy (`chem_analyt::iupac_naming`):**
+  - Independent OPSIN 2.8 audit across 625 molecules (`gate`, `held`, `held3`–`held9`, extras): **547 right, 0 wrong** (vs v0.20.2: 538 right, 47 wrong, 35 unparsed). Branched/cyclic polyenes & enynes (`2-methylbuta-1,3-diene`, `but-1-en-3-yne`, `cyclohexa-1,3-diene`, `limonene`), C1–C12 `n`-alkanoyloxy, branched dialkyl disulfanes, and `benzyl benzoate` are all covered. Uncovered complex structures intentionally refuse rather than emitting an incorrect name.
+- **Small-Molecule Shift Prediction, Isotopes, `J`-Couplings, Formula & RDBE (`chem_analyt`, `chem_mol::graph`):**
+  - **Deuterated / tritiated shift invariance:** Hydrogen isotopes (`D`, `T`, `[2H]`, `[3H]`) now collapse to protium on the shift-prediction topology (`additivity`, `HOSE`, `GNN`, `ensemble`) while keeping real isotopes on the molecule and excluding `D`/`T` from observable `1H` counts (`CD3OH`, `CH3CD2OH`, `EtOD`, `DMSO-d6`, `acetone-d6`, `ethyl-1,1-d2 acetate`, `C6H5D`, `C6D6` match protiated parents).
+  - **Bracketed isotope Hill formulas:** Restored bracketed Hill ordering in `chem_mol::graph::hill_formula` and `chem_analyt::mass_props::hill_formula` (`C[13C]H4O2`, `ClH4[15N]`, `C[13C]H6O`, `C6D6`).
+  - **Alkali-metal RDBE & noble-gas masses:** `rdbe_from_counts` treats monovalent `Li`, `Na`, `K`, `Rb`, `Cs` as H equivalents (`NaOAc = 1.0`, `LiBH4 = -1.0`); added IUPAC/NIST isotope masses for `Kr`, `Xe`, `Po`, `At`, `Rn`; `LiBH4` emits broad `BH4` `4H` `1H` signal (`-0.10 ppm`); empty shift reports print `"{nuc} NMR ({mhz} MHz, {sol}): no {nuc} signals."` instead of `"δ ."`.
+  - **`1H` `J`-coupling & multiplicity disclosure:** Restored alkanal `sp3-CH-CHO` `3J = 2.5 Hz` (acrolein stays `6.8 Hz`), 5-membered heteroaromatic small `3J` couplings (furan, thiophene, pyrrole, 2-substituted furans/thiophenes, indole, benzofuran, benzothiophene, N-methylpyrazole, N-methylimidazole), and `(E)`-alkene `3J_trans = 15.5 Hz`. Retained genuine clean-room improvements (`CH3-CH=` `6.8 Hz` vs lit `6.9`, acrolein `CHO` `6.8 Hz` vs lit `~7.7`); clean-room Karplus/coupling parameterization differs slightly in rounding on some other pairs vs v0.20.2.
+- **Disclosed Clean-Room Ridge Additivity & Residual Limits (`zero hardcoding`, `Ensemble` unchanged):**
+  - **20-compound Ensemble (`GNN+HOSE`):** ALL 20 per-compound tolerances unchanged (`13C MAE=0.396 ppm`, `1H MAE=0.044 ppm`, 20/20 PASS).
+  - **20-compound pure-learned Ridge Additivity:** aggregate MAE gate (`13C MAE=1.132 <= 1.50 ppm`, `1H MAE=0.097 <= 0.15 ppm`).
+  - **Six accepted additivity residuals & documented per-compound textbook bounds:** `THF 13C` (`70.6` vs `67.9`, tol `2.8`), `3,3-dimethylpentane 13C` (`39.13`), `1,1-difluoroethane 13C` (`110.55`), `DMF 1H formamide` (`8.32` vs `8.02`, tol `0.35`), `Ibuprofen` (`13C` err `3.30` tol `3.5`, `1H` err `0.254` tol `0.30`), `Caffeine` (`13C` err `4.10` tol `4.5`, `1H` err `0.44` tol `0.50`), `Indole` (`13C` err `3.20` tol `3.5`, `1H` err `0.17` tol `0.25`), `Quinoline` (`13C` err `1.90` tol `2.5`, `1H` err `0.36` tol `0.40`), `Cyclohexanone` (`13C` err `4.60` tol `5.0`), `alpha-D-Glucose` (`1H` err `0.57` tol `0.60`, 2D topological model predicts beta/mutarotation anomer), `Chloroform` (`1H` err `0.44` tol `0.50`).
+  - **Known sparse/edge limits:** sparse iodine additivity (`CH3I`, `1,1-diiodoethane CH 1H`, `iodoform 13C`), `NMP`, and 3 CIP stereodescriptor edge-case residuals.
+
+---
+
 ## [0.20.2]: 2026-12-22
 
 ### Phase 31: Portable `.ferric` Projects, Shareable Starting Points, `v0.20.1` Polish, Licence Compliance & R1-R11 Hardening (`T31.1` - `T31.9`, `Spec 25`)

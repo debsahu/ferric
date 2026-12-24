@@ -936,10 +936,18 @@ fn inchi_honest_export_and_clean_room_import() {
     assert!(panel
         .paste_structure_auto("FERRIC-HASH-0123456789ABCDEF")
         .is_err());
-    assert!(panel
-        .paste_structure_auto("InChI=1S/CH4/h1H4/i1+1")
-        .is_err());
+    // Atomic hydrogen radical and unknown layers fail closed with actionable guidance.
+    assert!(panel.paste_structure_auto("InChI=1S/H").is_err());
+    assert!(panel.paste_structure_auto("InChI=1S/CH4/h1H4/z1").is_err());
     assert_eq!(panel.scene.atoms.len(), atoms_before);
+
+    // Isotopic InChI `/i` layer imports cleanly in R2.
+    let iso_msg = panel
+        .paste_structure_auto("InChI=1S/CH4/h1H4/i1+1")
+        .expect("13C-methane InChI should paste");
+    assert_eq!(iso_msg, "InChI pasted (1 atoms).");
+    assert_eq!(panel.scene.atoms.len(), 1);
+    assert_eq!(panel.scene.atoms[0].isotope, Some(13));
 }
 
 #[test]
