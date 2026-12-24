@@ -263,12 +263,15 @@ fn default_aspirin_hydrolysis_scene_and_demo_defaults() {
         Some("25 °C, 95%")
     );
     assert_eq!(panel.scene.curved_arrows.len(), 1);
-    assert_eq!(panel.cached_props.formula_hill, "C9H8O4");
-    assert_eq!(panel.cached_props.heavy_atoms, 13);
-    assert_eq!(panel.cached_props.rings, 1);
+    // Full reaction scene includes both reactant (C9H8O4) and product (C7H6O3).
+    assert_eq!(panel.cached_props.formula_hill, "C16H14O7");
+    assert_eq!(panel.cached_props.heavy_atoms, 23);
+    assert_eq!(panel.cached_props.rings, 2);
     assert_eq!(panel.cached_stoich.len(), 2);
     assert_eq!(panel.cached_stoich[0].role, "Reactant");
+    assert_eq!(panel.cached_stoich[0].formula, "C9H8O4");
     assert_eq!(panel.cached_stoich[1].role, "Product");
+    assert_eq!(panel.cached_stoich[1].formula, "C7H6O3");
 }
 
 #[test]
@@ -455,7 +458,11 @@ fn io_formats_export_svg_pdf_png_and_adapter_delegation() {
     assert!(IoFormat::MolV2000.can_import());
     assert!(IoFormat::Sdf.can_import());
     assert!(IoFormat::Smiles.can_import());
-    assert!(IoFormat::InChI.can_import());
+    assert!(!IoFormat::InChI.can_import());
+    assert_eq!(
+        IoFormat::InChI.label(),
+        "Structure ID (FERRIC-STRUCT, not InChI)"
+    );
     assert!(IoFormat::JcampDx.can_import());
     assert!(!IoFormat::Svg.can_import());
     assert!(!IoFormat::Pdf.can_import());
@@ -858,4 +865,284 @@ fn headless_egui_hit_testing_shortcuts_pan_and_legend() {
     // Keep unused import warning clean.
     let _ = DrawTool::SelectBox;
     let _ = BTreeMap::<String, String>::new();
+}
+
+#[test]
+fn inchi_honest_label_and_import_refusal() {
+    let mut panel = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    assert!(!IoFormat::InChI.can_import());
+    assert_eq!(
+        IoFormat::InChI.label(),
+        "Structure ID (FERRIC-STRUCT, not InChI)"
+    );
+
+    // Export emits neutral FERRIC-STRUCT ID with honest status message.
+    panel.selected_io_format = IoFormat::InChI;
+    panel.refresh_export_buffer();
+    assert!(panel.status_msg.contains("FERRIC-STRUCT"));
+    assert!(panel.status_msg.contains("not InChI"));
+    assert!(!panel.io_text_buffer.starts_with("InChI=1S/"));
+
+    // Import and paste refuse InChI and FERRIC-STRUCT cleanly.
+    let atoms_before = panel.scene.atoms.len();
+    panel.io_text_buffer = "InChI=1S/CH4/h1H4".to_string();
+    panel.import_from_buffer();
+    assert_eq!(panel.scene.atoms.len(), atoms_before);
+    assert!(panel.status_msg.contains("export-only"));
+
+    assert!(panel.paste_structure_auto("InChI=1S/CH4/h1H4").is_err());
+    assert!(panel
+        .paste_structure_auto("FERRIC-STRUCT:CH4:abcd")
+        .is_err());
+    assert_eq!(panel.scene.atoms.len(), atoms_before);
+}
+
+#[test]
+fn multi_component_salt_properties_and_exports_retain_all_ions() {
+    let mut salt = RenderScene::new();
+    let mut na = SceneAtom::new("Na", 0.0, 0.0);
+    na.charge = 1;
+    let mut cl = SceneAtom::new("Cl", 2.0, 0.0);
+    cl.charge = -1;
+    salt.add_atom(na);
+    salt.add_atom(cl);
+
+    let mut panel = ChemDrawPanel::new();
+    panel.set_scene(salt);
+    assert_eq!(panel.total_molecules, 2);
+    assert_eq!(panel.cached_props.formula_hill, "ClNa");
+    assert_eq!(panel.cached_props.heavy_atoms, 2);
+    assert!(
+        (panel.cached_props.molecular_weight - 58.44).abs() < 0.1,
+        "got mw={}",
+        panel.cached_props.molecular_weight
+    );
+
+    panel.selected_io_format = IoFormat::Smiles;
+    panel.refresh_export_buffer();
+    assert!(
+        panel.io_text_buffer.contains("Na") && panel.io_text_buffer.contains("Cl"),
+        "SMILES dropped an ion: {}",
+        panel.io_text_buffer
+    );
+
+    panel.selected_io_format = IoFormat::MolV2000;
+    panel.refresh_export_buffer();
+    assert!(
+        panel.io_text_buffer.contains("Na") && panel.io_text_buffer.contains("Cl"),
+        "MOL dropped an ion: {}",
+        panel.io_text_buffer
+    );
+
+    panel.selected_io_format = IoFormat::Sdf;
+    panel.refresh_export_buffer();
+    assert!(
+        panel.io_text_buffer.contains("Na") && panel.io_text_buffer.contains("Cl"),
+        "SDF dropped an ion: {}",
+        panel.io_text_buffer
+    );
+
+    // Active-molecule-only status disclosure on multi-component scenes.
+    panel.convert_structure_to_name_or_smiles();
+    assert!(
+        panel.status_msg.contains("(active molecule only)"),
+        "expected active-molecule disclosure, got: {}",
+        panel.status_msg
+    );
+}
+
+#[test]
+fn bond_drag_from_edge_uses_press_origin_and_attaches_to_atom() {
+    let ctx = egui::Context::default();
+    let mut panel = ChemDrawPanel::new();
+    let mut s = RenderScene::new();
+    s.add_atom(SceneAtom::carbon(0.0, 0.0));
+    panel.set_scene(s);
+    panel.show_right_drawer = false;
+    panel.show_bottom_nmr_panel = false;
+    panel.cam_center_mol = [0.0, 0.0];
+    panel.pixels_per_bond = 50.0;
+    panel.active_tool = DrawTool::Bond {
+        order: nmr_core::chem_render::BondOrder::Single,
+        stereo: nmr_core::chem_render::BondStereo::None,
+    };
+
+    // Warm up frame to populate `last_canvas_rect`.
+    let _ = run_frame(&ctx, &mut panel, 0.0, vec![], egui::Modifiers::NONE);
+    let crect = panel.last_canvas_rect.expect("canvas rect");
+    let to_screen = |mx: f64, my: f64| {
+        egui::pos2(
+            (crect.center().x as f64 + mx * 50.0) as f32,
+            (crect.center().y as f64 - my * 50.0) as f32,
+        )
+    };
+
+    // Press at (0.24, 0.0) — strictly inside the 0.30 hit radius of atom 0,
+    // then drag past egui's drag threshold to (1.5, 0.0) so post-threshold
+    // interact_pointer_pos would be outside 0.30!
+    let p_press = to_screen(0.24, 0.0);
+    let p_thresh = to_screen(0.45, 0.0);
+    let p_end = to_screen(1.5, 0.0);
+    let _ = run_frame(
+        &ctx,
+        &mut panel,
+        0.02,
+        vec![egui::Event::PointerMoved(p_press)],
+        egui::Modifiers::NONE,
+    );
+    let _ = run_frame(
+        &ctx,
+        &mut panel,
+        0.04,
+        vec![egui::Event::PointerButton {
+            pos: p_press,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        egui::Modifiers::NONE,
+    );
+    let _ = run_frame(
+        &ctx,
+        &mut panel,
+        0.06,
+        vec![egui::Event::PointerMoved(p_thresh)],
+        egui::Modifiers::NONE,
+    );
+    let _ = run_frame(
+        &ctx,
+        &mut panel,
+        0.08,
+        vec![egui::Event::PointerMoved(p_end)],
+        egui::Modifiers::NONE,
+    );
+    let _ = run_frame(
+        &ctx,
+        &mut panel,
+        0.10,
+        vec![egui::Event::PointerButton {
+            pos: p_end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        egui::Modifiers::NONE,
+    );
+
+    assert_eq!(
+        panel.scene.atoms.len(),
+        2,
+        "expected bond to attach to atom 0 instead of spawning a disconnected atom"
+    );
+    assert_eq!(panel.scene.bonds.len(), 1);
+    assert_eq!(panel.scene.bonds[0].a, 0);
+    assert_eq!(panel.scene.bonds[0].b, 1);
+}
+
+#[test]
+fn element_keys_via_event_text_and_kekule_scene_forwarded_to_adapter() {
+    let ctx = egui::Context::default();
+    let mut panel = ChemDrawPanel::new();
+    let mut s = RenderScene::new();
+    s.add_atom(SceneAtom::carbon(0.0, 0.0));
+    panel.set_scene(s);
+    panel.show_right_drawer = false;
+    panel.show_bottom_nmr_panel = false;
+    panel.cam_center_mol = [0.0, 0.0];
+    panel.pixels_per_bond = 40.0;
+    panel.selected_atoms.insert(0);
+
+    let _ = run_frame(&ctx, &mut panel, 0.0, vec![], egui::Modifiers::NONE);
+    for (txt, expected) in [
+        ("n", "N"),
+        ("s", "S"),
+        ("f", "F"),
+        ("l", "Cl"),
+        ("b", "Br"),
+        ("B", "B"),
+    ] {
+        let _ = run_frame(
+            &ctx,
+            &mut panel,
+            0.1,
+            vec![egui::Event::Text(txt.to_string())],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(panel.scene.atoms[0].label, expected, "key={txt}");
+    }
+
+    // Build Kekulé benzene (alternating single/double bonds) and verify forwarding to adapter.
+    let kekule = nmr_core::chem_render::regular_polygon_scene(
+        6,
+        0.0,
+        0.0,
+        std::f64::consts::FRAC_PI_2,
+        true,
+    );
+    let captured: Arc<Mutex<Option<(usize, usize)>>> = Arc::new(Mutex::new(None));
+    struct CapturingAdapter {
+        captured: Arc<Mutex<Option<(usize, usize)>>>,
+    }
+    impl ChemBackendAdapter for CapturingAdapter {
+        fn scene_to_name_and_smiles(&self, scene: &RenderScene) -> Option<(String, String)> {
+            *self.captured.lock().unwrap() = Some((scene.atoms.len(), scene.bonds.len()));
+            Some(("benzene".to_string(), "c1ccccc1".to_string()))
+        }
+    }
+    panel.set_scene(kekule);
+    panel.set_backend_adapter(Box::new(CapturingAdapter {
+        captured: captured.clone(),
+    }));
+    panel.convert_structure_to_name_or_smiles();
+    assert_eq!(*captured.lock().unwrap(), Some((6, 6)));
+    assert_eq!(panel.name_or_smiles_input, "benzene");
+}
+
+#[test]
+fn cursor_anchored_zoom_preserves_mol_point_under_pointer() {
+    let ctx = egui::Context::default();
+    let mut panel = ChemDrawPanel::new();
+    panel.show_right_drawer = false;
+    panel.show_bottom_nmr_panel = false;
+    panel.cam_center_mol = [0.0, 0.0];
+    panel.pixels_per_bond = 40.0;
+
+    let _ = run_frame(&ctx, &mut panel, 0.0, vec![], egui::Modifiers::NONE);
+    let crect = panel.last_canvas_rect.expect("canvas rect");
+    let pointer = egui::pos2(crect.center().x + 140.0, crect.center().y - 90.0);
+    let to_mol = |p: &ChemDrawPanel, sp: egui::Pos2| {
+        [
+            p.cam_center_mol[0] + (sp.x - crect.center().x) as f64 / p.pixels_per_bond as f64,
+            p.cam_center_mol[1] - (sp.y - crect.center().y) as f64 / p.pixels_per_bond as f64,
+        ]
+    };
+    let anchor_before = to_mol(&panel, pointer);
+    let ppb_before = panel.pixels_per_bond;
+
+    let _ = run_frame(
+        &ctx,
+        &mut panel,
+        0.05,
+        vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 80.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            },
+        ],
+        egui::Modifiers::NONE,
+    );
+    assert!(panel.pixels_per_bond > ppb_before);
+    let anchor_after = to_mol(&panel, pointer);
+    assert!(
+        (anchor_after[0] - anchor_before[0]).abs() < 1e-3,
+        "x drifted: {anchor_before:?} -> {anchor_after:?}"
+    );
+    assert!(
+        (anchor_after[1] - anchor_before[1]).abs() < 1e-3,
+        "y drifted: {anchor_before:?} -> {anchor_after:?}"
+    );
 }

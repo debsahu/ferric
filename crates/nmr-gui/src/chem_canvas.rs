@@ -154,7 +154,7 @@ impl IoFormat {
             IoFormat::MolV2000 => "MDL Molfile V2000 (.mol)",
             IoFormat::Sdf => "Structure-Data File (.sdf)",
             IoFormat::Smiles => "SMILES (.smi)",
-            IoFormat::InChI => "InChI (.inchi)",
+            IoFormat::InChI => "Structure ID (FERRIC-STRUCT, not InChI)",
             IoFormat::JcampDx => "JCAMP-DX 1D (.jdx)",
             IoFormat::Svg => "Vector SVG (.svg)",
             IoFormat::Pdf => "Vector PDF (.pdf)",
@@ -165,11 +165,7 @@ impl IoFormat {
     pub fn can_import(self) -> bool {
         matches!(
             self,
-            IoFormat::MolV2000
-                | IoFormat::Sdf
-                | IoFormat::Smiles
-                | IoFormat::InChI
-                | IoFormat::JcampDx
+            IoFormat::MolV2000 | IoFormat::Sdf | IoFormat::Smiles | IoFormat::JcampDx
         )
     }
 }
@@ -904,7 +900,7 @@ impl ChemDrawPanel {
     pub fn convert_name_or_smiles_to_structure(&mut self) {
         let query = self.name_or_smiles_input.trim().to_string();
         if query.is_empty() {
-            self.status_msg = "Enter a name, SMILES, or InChI.".to_string();
+            self.status_msg = "Enter a name or SMILES.".to_string();
             return;
         }
         if let Some(res) = self
@@ -922,8 +918,10 @@ impl ChemDrawPanel {
             }
             return;
         }
-        let parsed = if query.starts_with("InChI=") {
-            chem_mol::smiles_inchi::parse_inchi(&query)
+        let parsed = if query.starts_with("InChI=") || query.starts_with("FERRIC-STRUCT:") {
+            Err(chem_mol::graph::ChemError::new(
+                "Structure ID / InChI import is not supported; enter a SMILES or name".to_string(),
+            ))
         } else if let Ok(mol) = chem_mol::smiles_inchi::parse_smiles(&query) {
             Ok(mol)
         } else if let Some(Ok(am)) =
@@ -936,7 +934,7 @@ impl ChemDrawPanel {
             chem_mol::smiles_inchi::parse_smiles(smi)
         } else {
             Err(chem_mol::graph::ChemError::new(format!(
-                "Could not parse \"{query}\" as SMILES, InChI, or known IUPAC name"
+                "Could not parse \"{query}\" as SMILES or known IUPAC name"
             )))
         };
         match parsed {
@@ -973,6 +971,11 @@ impl ChemDrawPanel {
             return;
         }
         let active = self.active_molecule_subgraph();
+        let active_note = if self.total_molecules > 1 {
+            " (active molecule only)"
+        } else {
+            ""
+        };
         let mol = scene_to_chem_mol(&active);
         let smiles = chem_mol::smiles_inchi::write_canonical_smiles(&mol);
         let am = scene_to_analyt_mol(&active);
@@ -980,10 +983,10 @@ impl ChemDrawPanel {
             .and_then(Result::ok);
         if let Some(name) = iupac {
             self.name_or_smiles_input = name.clone();
-            self.status_msg = format!("{name}  |  {smiles}");
+            self.status_msg = format!("{name}  |  {smiles}{active_note}");
         } else {
             self.name_or_smiles_input = smiles.clone();
-            self.status_msg = format!("SMILES: {smiles}");
+            self.status_msg = format!("SMILES: {smiles}{active_note}");
         }
     }
 
@@ -1128,8 +1131,8 @@ impl ChemDrawPanel {
         let props = self
             ._backend
             .as_ref()
-            .and_then(|b| b.compute_properties(&active_scene))
-            .unwrap_or_else(|| compute_properties_from_scene(&active_scene));
+            .and_then(|b| b.compute_properties(&self.scene))
+            .unwrap_or_else(|| compute_properties_from_scene(&self.scene));
         let stoich = compute_stoich_rows(&self.scene, self.ref_scale_mmol);
         let solvent = self.prediction_solvent_opt();
         let (h1_pairs, c13_pairs) = predict_1h_13c_with_meta_for_scene(
@@ -1227,8 +1230,8 @@ impl ChemDrawPanel {
         self.cached_props = self
             ._backend
             .as_ref()
-            .and_then(|b| b.compute_properties(&active_scene))
-            .unwrap_or_else(|| compute_properties_from_scene(&active_scene));
+            .and_then(|b| b.compute_properties(&self.scene))
+            .unwrap_or_else(|| compute_properties_from_scene(&self.scene));
         self.cached_stoich = compute_stoich_rows(&self.scene, self.ref_scale_mmol);
         let solvent = self.prediction_solvent_opt().map(|s| s.to_string());
         let (h1_pairs, c13_pairs) = predict_1h_13c_with_meta_for_scene(
@@ -1606,6 +1609,13 @@ impl ChemDrawPanel {
             return Ok(msg);
         }
 
+        if format == IoFormat::InChI {
+            return Err(
+                "Structure ID / InChI import is not supported; paste SMILES, MOL, or SDF."
+                    .to_string(),
+            );
+        }
+
         if format == IoFormat::JcampDx {
             let specs = try_chem_analyt(|| chem_analyt::jcamp_spec1d::read_jcamp(trimmed))
                 .ok_or_else(|| {
@@ -1661,8 +1671,7 @@ impl ChemDrawPanel {
             return;
         }
 
-        let active = self.active_molecule_subgraph();
-        let mol = scene_to_chem_mol(&active);
+        let mol = scene_to_chem_mol(&self.scene);
         match self.selected_io_format {
             IoFormat::MolV2000 => match chem_mol::mol_sdf::write_mol_v2000(&mol) {
                 Ok(txt) => {
@@ -1682,7 +1691,7 @@ impl ChemDrawPanel {
             }
             IoFormat::InChI => {
                 self.io_text_buffer = chem_mol::smiles_inchi::write_inchi(&mol);
-                self.status_msg = "Exported InChI.".to_string();
+                self.status_msg = "Exported Structure ID (FERRIC-STRUCT, not InChI).".to_string();
             }
             IoFormat::JcampDx => {
                 let sp = self.build_active_scene_spectrum_1d();
@@ -1912,6 +1921,11 @@ impl ChemDrawPanel {
         solvent: Option<&str>,
     ) -> Result<(nmr1d::Spectrum1D, String), String> {
         let active = self.active_molecule_subgraph();
+        let active_note = if self.total_molecules > 1 {
+            " (active molecule only)"
+        } else {
+            ""
+        };
         if let Some((h1, c13)) = self
             ._backend
             .as_ref()
@@ -1920,7 +1934,7 @@ impl ChemDrawPanel {
             let sigs = if is_13c { &c13 } else { &h1 };
             let spec = synthesize_nmr1d_from_signals(sigs, is_13c, proton_mhz, solvent);
             let label = format!(
-                "Predicted {} ({:.1} MHz{})",
+                "Predicted {} ({:.1} MHz{}){active_note}",
                 if is_13c { "13C" } else { "1H" },
                 if is_13c {
                     proton_mhz * 0.251_450_20
@@ -1936,7 +1950,9 @@ impl ChemDrawPanel {
         if smiles.trim().is_empty() {
             return Err("Active molecule is empty.".to_string());
         }
-        predict_1d_from_smiles_standalone_with_solvent(&smiles, is_13c, proton_mhz, solvent)
+        let (spec, report) =
+            predict_1d_from_smiles_standalone_with_solvent(&smiles, is_13c, proton_mhz, solvent)?;
+        Ok((spec, format!("{report}{active_note}")))
     }
 
     fn clear_transient_state(&mut self) {
@@ -2485,7 +2501,7 @@ impl ChemDrawPanel {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.name_or_smiles_input)
                     .desired_width(140.0)
-                    .hint_text("Name / SMILES / InChI"),
+                    .hint_text("Name / SMILES"),
             );
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 self.convert_name_or_smiles_to_structure();
@@ -2658,12 +2674,32 @@ impl ChemDrawPanel {
             }
         }
 
-        // Scroll zoom when hovered.
+        // Cursor-anchored scroll / pinch zoom when hovered.
         if response.hovered() {
-            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll_y.abs() > 0.1 {
-                let factor = (1.0 + scroll_y * 0.002).clamp(0.8, 1.25);
+            let (scroll_y, zoom_delta, pointer) = ui.input(|i| {
+                (
+                    i.smooth_scroll_delta.y,
+                    i.zoom_delta(),
+                    i.pointer.hover_pos(),
+                )
+            });
+            let scroll_factor = if scroll_y.abs() > 0.1 {
+                (1.0 + scroll_y * 0.002).clamp(0.8, 1.25)
+            } else {
+                1.0
+            };
+            let factor = (scroll_factor * zoom_delta).clamp(0.5, 2.0);
+            if (factor - 1.0).abs() > 1e-4 {
+                let anchor_screen = pointer.unwrap_or(rect.center());
+                let anchor_mol = self.screen_to_mol(rect, anchor_screen);
                 self.pixels_per_bond = (self.pixels_per_bond * factor).clamp(10.0, 120.0);
+                let scale_new = (self.pixels_per_bond as f64).max(1e-6);
+                let dx_px = (anchor_screen.x - rect.center().x) as f64;
+                let dy_px = (anchor_screen.y - rect.center().y) as f64;
+                self.cam_center_mol = [
+                    anchor_mol[0] - dx_px / scale_new,
+                    anchor_mol[1] + dy_px / scale_new,
+                ];
             }
         }
 
@@ -2680,7 +2716,7 @@ impl ChemDrawPanel {
             self.hovered_atom_idx = None;
         }
 
-        self.handle_canvas_pointer(rect, &response);
+        self.handle_canvas_pointer(rect, &response, ui.ctx());
         self.paint_scene(&painter, rect);
         self.paint_drag_preview(&painter, rect);
 
@@ -2708,9 +2744,19 @@ impl ChemDrawPanel {
         }
     }
 
-    fn handle_canvas_pointer(&mut self, rect: egui::Rect, response: &egui::Response) {
+    fn handle_canvas_pointer(
+        &mut self,
+        rect: egui::Rect,
+        response: &egui::Response,
+        ctx: &egui::Context,
+    ) {
         if response.drag_started() {
-            let Some(pos) = response.interact_pointer_pos() else {
+            // Use press_origin so dragging from near an atom's 0.30 hit-radius edge
+            // attaches cleanly instead of snapping to the post-threshold pointer position.
+            let Some(pos) = ctx
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| response.interact_pointer_pos())
+            else {
                 return;
             };
             let mol_pos = self.screen_to_mol(rect, pos);
@@ -4430,7 +4476,7 @@ fn detect_paste_format(trimmed: &str) -> IoFormat {
         IoFormat::Sdf
     } else if trimmed.contains("V2000") || trimmed.contains("V3000") || trimmed.contains("M  END") {
         IoFormat::MolV2000
-    } else if trimmed.starts_with("InChI=") {
+    } else if trimmed.starts_with("InChI=") || trimmed.starts_with("FERRIC-STRUCT:") {
         IoFormat::InChI
     } else if trimmed.contains("##TITLE=") || trimmed.contains("##JCAMP-DX=") {
         IoFormat::JcampDx
@@ -4453,7 +4499,9 @@ fn parse_mol_with_format(
                 .ok_or_else(|| "SDF contained no records.".to_string())
         }
         IoFormat::Smiles => chem_mol::smiles_inchi::parse_smiles(input).map_err(|e| e.message),
-        IoFormat::InChI => chem_mol::smiles_inchi::parse_inchi(input).map_err(|e| e.message),
+        IoFormat::InChI => Err(
+            "Structure ID / InChI import is not supported; use SMILES, MOL, or SDF.".to_string(),
+        ),
         _ => Err(format!(
             "Unsupported molecular import format: {}",
             format.label()
