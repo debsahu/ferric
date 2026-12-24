@@ -1,6 +1,6 @@
 # Spec 28 — Protein Neural Chemical-Shift Prediction, IDP Ensemble Reweighting & Assignment Starting-Point Planner (`v0.21.0`, Phase 34)
 
-> **Status:** Stage 0 architecture & API contract (clean-room pure Rust, `wasm32`-ready).
+> **Status:** Wave 1 core physics, loader & corpus modules landed; Wave 2 CLI/MCP/GUI contract & documentation integrated (clean-room pure Rust, `wasm32`-ready).
 > **Scope:** `T34.1`–`T34.7` under `crates/nmr-core/src/{lazy_model_loader.rs, potenci.rs, struct_shifts.rs, legolas_shifts.rs, fidnet.rs, ensemble_bme.rs, starting_point_planner.rs}`, `scripts/{convert_legolas_weights.py, convert_fidnet_weights.py, build_p34_bmrb_corpus.py}`, and later Wave 2 GUI/CLI/MCP/docs wiring.
 > **Protected spec:** `docs/specs/03-assignment.md` remains `0`-byte unchanged.
 
@@ -64,3 +64,47 @@ Every algorithm and converter in Phase 34 is grounded strictly in peer-reviewed 
 3. **`ensemble_bme`:** Exact synthetic recovery of a bimodal 2-state mixture (`KL` minimal, `chi2_reweighted << chi2_prior`, held-out restraint CV error reduced `>= 50%`), `theta -> ∞` recovers prior `w0` (`phi_eff = 1.0`), `sum(w) == 1.0 ± 1e-12`, strictly non-negative weights, and clean error returns on `NaN`/empty/mismatched inputs.
 4. **`starting_point_planner`:** Accurate detection of globular vs high-Proline IDP vs high-MW Methyl-TROSY regimes, virtual peak ellipses matching exact `(pH, T, I, MHz)` inputs, deterministic top 5–15 anchor-seed selection avoiding crowded/Gly/Pro ambiguities, and valid `.ferric` starting-point export.
 5. **Portability & Hygiene:** `wasm32-unknown-unknown` clean across all 4 new modules, `cargo clippy --workspace --all-targets -- -D warnings`, `0`-byte diff on `docs/specs/03-assignment.md`, zero `unwrap()`/`expect()` on untrusted input paths.
+
+## 5. Verified `p34_core_physics` R2 Benchmark Table (α-Synuclein `BMRB 6968`)
+
+Evaluated at **pH 6.5, 285.5 K** against experimental α-synuclein assignments (`BMRB 6968`), after aligning `ncIDP` `15N` baseline and `i - 1` neighbor reference frames and fixing C-terminal carboxylate downfield deprotonation shifts, N-terminal `HN`/`15N` omission, and Debye–Hückel ionic screening:
+
+| Nucleus | n | POTENCI RMSD / bias (ppm) | Prior Wishart RMSD / bias (ppm) |
+|---|---|---|---|
+| HN | 133 | 0.115 / -0.001 | 0.185 / -0.133 |
+| 15N | 139 | 0.941 / -0.167 | 2.816 / -2.176 |
+| CA | 140 | 0.293 / -0.188 | 0.298 / -0.136 |
+| CB | 122 | 0.289 / -0.110 | 0.320 / -0.063 |
+| C' | 139 | 0.498 / +0.030 | 0.520 / +0.047 |
+| HA | 122 | 0.073 / +0.039 | 0.089 / +0.017 |
+
+## 6. Wave 2 CLI, MCP & GUI Contract
+
+### 6.1 CLI Subcommands & Extended Flags
+
+| Command | Flags | Behavior |
+|---|---|---|
+| `ferric plan` | `--fasta`, `--sequence`, `--structure`, `--ph`, `--temp-k`, `--ionic-strength`, `--field-mhz`, `--labeling`, `--json`, `--out-ferric`, `-o`, `--out`, `-h`, `--help` | Runs `starting_point_planner::build_starting_point_plan` (with `HighProlineIdp13C` `pLDDT < 70` gating, Uversky 2000 charge–hydropathy check with borderline `|<H> - <H>_b| < 0.03` note, virtual `15N-HSQC`/`13C-CON`/`13C-Methyl HMQC` ellipses, anchor seeds) and optional `.ferric` export via `export_plan_ferric_json`. |
+| `ferric bme` | `--input`, `--demo`, `--theta`, `--lcurve`, `--cv-folds`, `--json`, `-o`, `--out`, `-h`, `--help` | Runs `ensemble_bme` (`KL(w||w0) + (1/2θ)χ²`) across `<CS>`, `<PRE>`, `<RDC>`, `<3J>`, and `<Rh>` with optional L-curve elbow selection, Kish `phi_eff`, and K-fold held-out CV. |
+| `ferric predict-shifts` *(new flags)* | `--potenci-hybrid`, `--ionic-strength`, `--legolas-weights`, `--legolas-sha256` | Enables `pLDDT` smoothstep blending with `POTENCI` coil shifts (contig `chain_id` runs; opt-in-only homology transfer) or lazy SHA-256-verified `LEGOLAS` inference (fail-closed on untrained weights). |
+| `ferric process` *(new flags)* | `--nus-method` (`ist`, `fista`, `fidnet`), `--fidnet-weights`, `--fidnet-sha256` | Adds lazy SHA-256-verified `FID-Net` NUS reconstruction alongside `ist`/`fista` (fail-closed on untrained weights). |
+
+### 6.2 MCP Tools (`nmr-core::mcp`: 31 Total, 25 Read-Only)
+
+All three Phase 34 tools are read-only and sandboxed inside configured `allowed_roots`:
+
+1. `protein_plan_starting_point` (`ReadOnly`) — Day-1 starting-point plan from sequence/FASTA and optional sandboxed `.cif`/`.pdb`.
+2. `ensemble_bme_reweight` (`ReadOnly`) — `BME` / MaxEnt ensemble reweighting with L-curve `theta` scan, Kish `phi_eff`, and held-out CV.
+3. `predict_protein_coil_shifts` (`ReadOnly`) — `POTENCI` random-coil shifts at requested `(pH, T, I)`.
+
+### 6.3 GUI Contract (`ferric-gui`)
+
+- Interactive Day-1 Starting-Point Planner panel displaying predicted regime, Uversky charge–hydropathy note, virtual `15N-HSQC` / `13C-CON` / `13C-Methyl HMQC` peak ellipses with crowding scores, anchor-seed highlights, and `.ferric` project export.
+- Interactive `BME` Ensemble Reweighting view plotting the L-curve (`KL` vs `chi2`), Kish `phi_eff`, held-out CV reduction, and prior vs reweighted observable residuals.
+- Lazy weight-loading status badges showing `NotLoaded` / `LoadedVerified` / `Unavailable` without blocking startup or bloating `wasm32` bundles.
+
+### 6.4 Corpus Builder Flags (`scripts/build_p34_bmrb_corpus.py`)
+
+- Built-in `HomologFirewall` (`BLOSUM62` affine-gap Smith–Waterman, `id >= 0.25` & `shorter_cov >= 0.50`).
+- `--min-length` (default `25`) filters ultra-short peptides before clustering.
+- `--external-clusters` provides the production-scale escape hatch for externally pre-clustered corpora (e.g. `mmseqs easy-cluster` or `cd-hit`).

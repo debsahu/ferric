@@ -560,3 +560,52 @@ ferric export-tour --out-dir ./tours_out --module all --render-videos --keyframe
 
 - **Flags**: `--out-dir <dir>`, `--module 01..08|all`, `--render-videos`, `--keyframes-only`.
 - **External `ffmpeg` dependency**: `--render-videos` invokes `ffmpeg` (`libx264` + `libvpx-vp9`) as an external subprocess on `PATH`; without `ffmpeg`, `--keyframes-only` / JSON export still succeeds.
+
+---
+
+## Phase 34 CLI & MCP Additions (Protein CS, Ensembles & Starting-Point Planner)
+
+See [Chapter 13: Protein Chemical-Shift Prediction, Ensembles & Starting-Point Planner](13-protein-cs-ensembles-and-planner.md) for physical models, `POTENCI` α-synuclein (`BMRB 6968`) benchmark tables, `HomologFirewall` details, and lazy SHA-256 weight-verification invariants.
+
+### New & Extended CLI Subcommands
+
+```bash
+# Day-1 unknown-protein starting-point planner (FASTA or raw sequence + optional structure)
+ferric plan \
+  --fasta ./data/protein.fasta \
+  [--sequence <sequence>] [--structure ./data/model.cif] \
+  [--ph 6.5] [--temp-k 298.15] [--ionic-strength 0.15] [--field-mhz 600] \
+  [--labeling uniform|perdeuterated|methyl-ilvmat|c13-idp] \
+  [--json] [--out-ferric ./out/plan.ferric] [-o ./out/plan.json] [--out ./out/plan.json] [-h|--help]
+
+# Bayesian / Maximum-Entropy (BME) multi-conformer ensemble reweighting
+ferric bme \
+  (--input ./data/observables.json | --demo) \
+  [--theta 1.0] [--lcurve] [--cv-folds 5] \
+  [--json] [-o ./out/bme.json] [--out ./out/bme.json] [-h|--help]
+
+# Extended 3D-to-shift predictor flags (alongside existing flags)
+ferric predict-shifts \
+  --structure ./data/model.cif \
+  [--potenci-hybrid] [--ionic-strength 0.15] \
+  [--legolas-weights ./weights/legolas_v1.bin --legolas-sha256 <64-hex-sha256>] \
+  -o ./out/pred_shifts.str
+
+# Extended NUS reconstruction method & optional verified FID-Net weights (alongside existing flags)
+ferric process \
+  --in ./data/study_dir/3 --out ./out/hncacb.ft3 \
+  --nus-method ist|fista|fidnet \
+  [--fidnet-weights ./weights/fidnet_v1.bin --fidnet-sha256 <64-hex-sha256>]
+```
+
+- **Fail-closed neural weight policy**: Both `LEGOLAS` (`--legolas-weights` / `--legolas-sha256`) and `FID-Net` (`--nus-method fidnet`, `--fidnet-weights` / `--fidnet-sha256`) load strictly on demand via `nmr-core::lazy_model_loader` (`O_NONBLOCK` + Unix `(dev, ino)` TOCTOU guard, `MAX_LAZY_MODEL_BYTES = 128 MiB`, mandatory SHA-256 verification) and refuse untrained bundles (`weights_trained == false`).
+
+### New Read-Only Sandboxed MCP Tools
+
+Phase 34 adds **3 new read-only sandboxed tools** to `nmr-core::mcp`, bringing the total to **31 tools (25 read-only)**:
+
+| Tool Name | Surface | Mode | Description |
+| :--- | :---: | :---: | :--- |
+| `protein_plan_starting_point` | `stdio` | `ReadOnly` | Run the Day-1 planner from sequence/FASTA (plus optional sandboxed `.cif`/`.pdb`) returning regime, Uversky charge–hydropathy note, virtual `15N-HSQC`/`13C-CON`/`13C-Methyl HMQC` ellipses, anchor seeds, and experiment suite |
+| `ensemble_bme_reweight` | `stdio` | `ReadOnly` | Execute `BME` / MaxEnt ensemble reweighting (`<CS>`, `<PRE>`, `<RDC>`, `<3J>`, `<Rh>`) with optional L-curve `theta` selection, Kish `phi_eff`, and K-fold held-out CV |
+| `predict_protein_coil_shifts` | `stdio` | `ReadOnly` | Predict `POTENCI` sequence-dependent random-coil chemical shifts (`HN`, `15N`, `CA`, `CB`, `C'`, `HA`) at requested `pH`, temperature (K), and ionic strength (M) |
