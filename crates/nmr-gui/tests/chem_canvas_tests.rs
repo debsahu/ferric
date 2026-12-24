@@ -215,9 +215,11 @@ fn run_frame(
         events,
         ..Default::default()
     };
-    ctx.run_ui(raw, |ui| {
+    let mut out = ctx.run_ui(raw, |ui| {
         panel.show(ui);
-    })
+    });
+    out.textures_delta.clear();
+    out
 }
 
 fn sample_jcamp_scene() -> RenderScene {
