@@ -5185,7 +5185,7 @@ fn r11_iupac_coverage_and_quality_nits_test() {
         // 6. All 10 new general classes
         ("c1ccc(Nc2ccccc2)cc1", "N-phenylaniline"),
         ("O=Nc1ccc(Nc2ccccc2)cc1", "4-nitroso-N-phenylaniline"),
-        ("CSSC", "(methyldisulfanyl)methane"),
+        ("CSSC", "1,2-dimethyldisulfane"),
         ("c1ccc(NNc2ccccc2)cc1", "1,2-diphenylhydrazine"),
         ("O=S(=O)(Nc1ccccc1)c1ccccc1", "N-phenylbenzenesulfonamide"),
         ("O=S(=O)(Oc1ccccc1)c1ccccc1", "phenyl benzenesulfonate"),
@@ -5585,6 +5585,73 @@ fn r13_general_classes_and_gate_closer_test() {
     assert!(
         errs.is_empty(),
         "R13 general class errors ({}):\n{}",
+        errs.len(),
+        errs.join("\n")
+    );
+}
+
+#[test]
+fn r14_diene_cycloalkenone_brace_and_gate_closer_test() {
+    let name_cases = [
+        // 1. Diene / polyene "a" euphony
+        ("C=CC=C", "buta-1,3-diene"),
+        ("CC=CC=C", "penta-1,3-diene"),
+        ("CC=CC=CC", "hexa-2,4-diene"),
+        // 2. Substituted cycloalkenones
+        ("CC1=CC(=O)CCC1", "3-methylcyclohex-2-en-1-one"),
+        ("O=C1C=CCCC1", "cyclohex-2-en-1-one"),
+        ("CC1=CC(=O)CC1", "3-methylcyclopent-2-en-1-one"),
+        ("CC1=CCCC1=O", "2-methylcyclopent-2-en-1-one"),
+        // 3. Cycloalkylarenes
+        ("C1CCC(CC1)c1ccccc1", "cyclohexylbenzene"),
+        ("C1CCC(C1)c1ccccc1", "cyclopentylbenzene"),
+        // 4. Symmetric alkyl disulfide
+        ("CCSSCC", "1,2-diethyldisulfane"),
+        // 5. Branched ketone
+        ("CC(C)C(C)(C)C(=O)C(C)(C)C(C)(C)C", "heptan-4-one"),
+    ];
+    let mut errs = Vec::new();
+    for (smi, expect_sub) in name_cases {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        match mol_to_iupac_name(&m) {
+            Ok(n) if n.contains(expect_sub) => {
+                println!("OK R14 NAME: {smi} -> {n}");
+            }
+            Ok(n) => errs.push(format!(
+                "{smi}: got '{n}', expected containing '{expect_sub}'"
+            )),
+            Err(e) => errs.push(format!("{smi}: ERR {e}")),
+        }
+    }
+    // 6. Parser-side checks: simple esters, diene with/without "a", brace nesting `{}`
+    for (name_in, expect_formula) in [
+        ("benzyl acetate", "C9H10O2"),
+        ("ethyl formate", "C3H6O2"),
+        ("methyl formate", "C2H4O2"),
+        ("benzyl benzoate", "C14H12O2"),
+        ("but-1,3-diene", "C4H6"),
+        ("buta-1,3-diene", "C4H6"),
+        ("1,2-diethyldisulfane", "C4H10S2"),
+        ("cyclohexylbenzene", "C12H16"),
+        ("3-methylcyclohex-2-en-1-one", "C7H10O"),
+    ] {
+        match iupac_name_to_mol(name_in) {
+            Ok(m) => {
+                let f = hill_formula(&element_counts_of_mol(&m).0);
+                if f != expect_formula {
+                    errs.push(format!(
+                        "parse '{name_in}': got {f}, expected {expect_formula}"
+                    ));
+                } else {
+                    println!("OK R14 PARSE: {name_in} -> {f}");
+                }
+            }
+            Err(e) => errs.push(format!("parse '{name_in}': ERR {e}")),
+        }
+    }
+    assert!(
+        errs.is_empty(),
+        "R14 IUPAC errors ({}):\n{}",
         errs.len(),
         errs.join("\n")
     );

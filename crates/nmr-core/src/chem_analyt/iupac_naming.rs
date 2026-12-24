@@ -374,6 +374,10 @@ pub fn lookup_common_or_drug_smiles(raw: &str) -> Option<&'static str> {
         "oxalic acid" => "O=C(O)C(=O)O",
         "methyl acetate" => "CC(=O)OC",
         "ethyl acetate" => "CCOC(=O)C",
+        "benzyl acetate" => "CC(=O)OCc1ccccc1",
+        "ethyl formate" => "CCOC=O",
+        "methyl formate" => "COC=O",
+        "benzyl benzoate" => "O=C(OCc1ccccc1)c2ccccc2",
         "diethyl ether" | "ether" | "ethoxyethane" => "CCOCC",
         "thf" | "tetrahydrofuran" | "oxolane" => "C1CCOC1",
         "dioxane" | "1,4-dioxane" => "C1COCCO1",
@@ -2831,7 +2835,8 @@ fn name_acyclic(
                 .map(usize::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            format!("-{lstr}-{}en", mult_prefix(locs.len()))
+            let euph = if locs.len() >= 2 { "a" } else { "" };
+            format!("{euph}-{lstr}-{}en", mult_prefix(locs.len()))
         }
     } else if !triple_pos.is_empty() {
         let mut locs: Vec<usize> = triple_pos.iter().map(|&p| map_bond_loc(p)).collect();
@@ -2844,7 +2849,8 @@ fn name_acyclic(
                 .map(usize::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            format!("-{lstr}-{}yn", mult_prefix(locs.len()))
+            let euph = if locs.len() >= 2 { "a" } else { "" };
+            format!("{euph}-{lstr}-{}yn", mult_prefix(locs.len()))
         }
     } else {
         "an".to_string()
@@ -3651,6 +3657,7 @@ fn parse_acyclic_iupac(core: &str) -> Result<AnalytMol, String> {
             if (after.starts_with("an")
                 || after.starts_with("en")
                 || after.starts_with("yn")
+                || after.starts_with("a-")
                 || after.starts_with('-')
                 || (is_acid && after.starts_with("oic")))
                 && !after.starts_with("yl")
@@ -3808,20 +3815,34 @@ fn split_root_and_suffix(
                 return Ok((stem, Some((3, vec![1])), suf));
             }
         }
-        if rest.starts_with('-') {
+        if rest.starts_with('-') || rest.starts_with("a-") {
             let stem = &s[..idx];
             if stem_to_length(stem).is_some() {
-                // Parse e.g. "-2-ene" or "-2-en-1-ol".
-                let parts: Vec<&str> = rest.trim_start_matches('-').split('-').collect();
+                // Parse e.g. "-2-ene", "-2-en-1-ol", "a-1,3-diene", "a-1,3,5-triene", "a-1,3-diyne".
+                let trimmed = rest
+                    .strip_prefix("a-")
+                    .or_else(|| rest.strip_prefix('-'))
+                    .unwrap_or(rest);
+                let parts: Vec<&str> = trimmed.split('-').collect();
                 if parts.len() >= 2 {
                     let locs = parse_locant_csv(parts[0]);
                     let kind = parts[1];
-                    if kind.starts_with("en") {
-                        let tail_str = rest[rest.find("en").unwrap() + 2..].trim();
+                    if kind.starts_with("en")
+                        || kind.starts_with("dien")
+                        || kind.starts_with("trien")
+                        || kind.starts_with("tetraen")
+                    {
+                        let en_pos = rest.find("en").unwrap();
+                        let tail_str = rest[en_pos + 2..].trim();
                         return Ok((stem, Some((2, locs)), parse_suffix_tail(tail_str)));
                     }
-                    if kind.starts_with("yn") {
-                        let tail_str = rest[rest.find("yn").unwrap() + 2..].trim();
+                    if kind.starts_with("yn")
+                        || kind.starts_with("diyn")
+                        || kind.starts_with("triyn")
+                        || kind.starts_with("tetrayn")
+                    {
+                        let yn_pos = rest.find("yn").unwrap();
+                        let tail_str = rest[yn_pos + 2..].trim();
                         return Ok((stem, Some((3, locs)), parse_suffix_tail(tail_str)));
                     }
                 }
@@ -3904,8 +3925,8 @@ fn split_top_level_dashes(s: &str) -> Vec<&str> {
     let mut start = 0usize;
     for (i, ch) in s.char_indices() {
         match ch {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth = depth.saturating_sub(1),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
             '-' if depth == 0 => {
                 if i > start {
                     out.push(&s[start..i]);
@@ -4151,7 +4172,13 @@ fn strip_sub_mult_prefix_with_count(s: &str) -> (usize, &str) {
         return (1, s);
     }
     for (p, cnt) in [
-        ("hexa", 6usize),
+        ("dodeca", 12usize),
+        ("undeca", 11),
+        ("deca", 10),
+        ("nona", 9),
+        ("octa", 8),
+        ("hepta", 7),
+        ("hexa", 6),
         ("penta", 5),
         ("tetra", 4),
         ("tri", 3),
@@ -11796,6 +11823,7 @@ fn try_parse_r8b_mono_replacement_ring(
         && !tail.contains("carbonitrile")
         && !tail.contains("dione")
         && !tail.contains("dien")
+        && !tail.contains("en-")
     {
         return Ok(None);
     }
@@ -13832,6 +13860,9 @@ fn try_name_r11_general_classes(
                 count_simple_chain(mol, c0, s0, adj),
                 count_simple_chain(mol, c1, s1, adj),
             ) {
+                if l0 == l1 {
+                    return Some(format!("1,2-di{}yldisulfane", alkane_stem(l0)));
+                }
                 let (short, long) = if l0 <= l1 { (l0, l1) } else { (l1, l0) };
                 return Some(format!(
                     "({}yldisulfanyl){}ane",
@@ -15072,6 +15103,40 @@ fn try_name_r12_general_classes(
                     .all(|&t| adj[t].iter().filter(|&&(x, _)| c_set.contains(&x)).count() == 1)
             {
                 return Some(format!("{}anedithioamide", alkane_stem(c_all.len())));
+            }
+        }
+    }
+
+    // 12. Cycloalkylarenes: Ar-cycloalkyl (e.g. cyclohexylbenzene, cyclopentylbenzene,
+    //     1-cyclohexyl-4-methylbenzene).
+    if !has_acid && rank.is_none() && rings.len() == 2 {
+        let r0: HashSet<usize> = rings[0].iter().copied().collect();
+        let r1: HashSet<usize> = rings[1].iter().copied().collect();
+        if r0.is_disjoint(&r1) {
+            let is_benz = |r: &[usize]| {
+                r.len() == 6
+                    && r.iter()
+                        .all(|&a| mol.atoms[a].element == "C" && arom_atoms[a])
+            };
+            let is_sat_cyc = |r: &[usize]| {
+                (3..=8).contains(&r.len())
+                    && r.iter().all(|&a| mol.atoms[a].element == "C")
+                    && (0..r.len()).all(|i| {
+                        mol.bond_between(r[i], r[(i + 1) % r.len()])
+                            .is_some_and(|bi| mol.bonds[bi].order == 1 && !mol.bonds[bi].aromatic)
+                    })
+            };
+            let ar_ring = if is_benz(&rings[0]) && is_sat_cyc(&rings[1]) {
+                Some(&rings[0])
+            } else if is_benz(&rings[1]) && is_sat_cyc(&rings[0]) {
+                Some(&rings[1])
+            } else {
+                None
+            };
+            if let Some(ar) = ar_ring {
+                if let Some(nm) = name_mono_aromatic_ring(mol, ar, adj, stereo) {
+                    return Some(nm);
+                }
             }
         }
     }
