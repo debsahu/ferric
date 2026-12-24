@@ -8,6 +8,8 @@
 //!   (Variable Time Normalization Analysis, `VTNA`).
 //! - Eyring, H. *J. Chem. Phys.* **1935**, 3, 107–115; Arrhenius, S. *Z. Phys. Chem.* **1889**,
 //!   4, 226–248 (transition-state & Arrhenius activation thermodynamics).
+//! - Fritsch, F. N. & Carlson, R. E. *SIAM J. Numer. Anal.* **1980**, 17, 238–246
+//!   (monotone piecewise cubic Hermite interpolation, `PCHIP`, for `VTNA` curve overlay).
 //! - Lawson, C. L. & Hanson, R. J. *Solving Least Squares Problems*, Prentice-Hall **1974**
 //!   (via [`crate::dosy::solve_nnls_lawson_hanson`]).
 
@@ -287,6 +289,15 @@ pub fn fit_kinetic_model(
     model: KineticModelKind,
     config: &KineticFitConfig,
 ) -> Result<KineticFitResult, String> {
+    fit_kinetic_model_inner(table, model, config, false)
+}
+
+fn fit_kinetic_model_inner(
+    table: &TrajectoryTable,
+    model: KineticModelKind,
+    config: &KineticFitConfig,
+    include_unmodeled_species: bool,
+) -> Result<KineticFitResult, String> {
     validate_trajectory_table(table)?;
     if config.max_iter == 0 {
         return Err("Kinetic fit max_iter must be >= 1".to_string());
@@ -306,8 +317,13 @@ pub fn fit_kinetic_model(
     if t_span <= 0.0 {
         return Err("Kinetic fit requires positive time span".to_string());
     }
+    let dt_min = rel_t
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .fold(f64::INFINITY, f64::min);
 
-    let (fit_spec, warnings_init) = build_fit_problem(table, model, config)?;
+    let (fit_spec, warnings_init) =
+        build_fit_problem(table, model, config, include_unmodeled_species)?;
     let n_obs = fit_spec.observed.iter().map(Vec::len).sum::<usize>();
     let n_params = fit_spec.param_names.len();
     if n_obs < n_params {
@@ -324,7 +340,7 @@ pub fn fit_kinetic_model(
     let mut best_conv = false;
 
     for start in starts {
-        let (theta, rss, iters, conv) = levenberg_marquardt_log(
+        let (theta, rss, iters, conv) = levenberg_marquardt_mixed(
             &rel_t,
             &fit_spec,
             model,
@@ -350,7 +366,7 @@ pub fn fit_kinetic_model(
         ));
     }
 
-    let params: Vec<f64> = best_theta.iter().map(|&th| th.exp()).collect();
+    let params = unpack_params(&best_theta, &fit_spec.is_log_param);
     let fitted = eval_model(&rel_t, &params, &fit_spec, model);
     let residuals: Vec<Vec<f64>> = fit_spec
         .observed
@@ -385,11 +401,52 @@ pub fn fit_kinetic_model(
         .sum();
     let r_squared = if tss > 0.0 { 1.0 - rss / tss } else { 1.0 };
 
+    // Lack-of-fit diagnostics (B1).
+    if r_squared < 0.95 {
+        warnings.push(format!(
+            "Lack of fit for {model:?}: R²={r_squared:.4} < 0.95 (possible model mis-specification)"
+        ));
+    }
+    for (si, (obs_row, res_row)) in fit_spec.observed.iter().zip(residuals.iter()).enumerate() {
+        if res_row.len() >= 6 {
+            let sp_rmse =
+                (res_row.iter().map(|&r| r * r).sum::<f64>() / (res_row.len() as f64)).sqrt();
+            let data_scale = obs_row.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+            if sp_rmse > 1e-6 * data_scale.max(1e-12) {
+                let n_f = res_row.len() as f64;
+                let mean_r = res_row.iter().sum::<f64>() / n_f;
+                let denom: f64 = res_row.iter().map(|&r| (r - mean_r) * (r - mean_r)).sum();
+                if denom > 1e-30 {
+                    let num: f64 = res_row
+                        .windows(2)
+                        .map(|w| (w[0] - mean_r) * (w[1] - mean_r))
+                        .sum();
+                    let rho1 = num / denom;
+                    if rho1 > 0.55 {
+                        warnings.push(format!(
+                            "Structured residuals (lack of fit) in species '{}' for {model:?}: lag-1 autocorrelation rho1={rho1:.3} > 0.55",
+                            fit_spec.species_names[si]
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     // Asymptotic covariance Cov(p) = s^2 * (J_p^T J_p)^-1 in linear parameter space.
     let df = n_obs.saturating_sub(n_params).max(1);
     let s2 = rss / (df as f64);
-    let cov_diag = compute_linear_param_cov_diag(&rel_t, &params, &fit_spec, model, s2);
+    let (cov_diag, near_singular) =
+        compute_linear_param_cov_diag(&rel_t, &params, &fit_spec, model, s2);
     let t_crit = t_crit_95(df);
+
+    let a0_val = params[fit_spec.idx_a0].max(1e-12);
+    let b0_val = fit_spec
+        .idx_b0
+        .map(|i| params[i])
+        .or(fit_spec.fixed_b0)
+        .unwrap_or(a0_val)
+        .max(1e-12);
 
     let parameters: Vec<KineticParameterEstimate> = fit_spec
         .param_names
@@ -397,14 +454,91 @@ pub fn fit_kinetic_model(
         .enumerate()
         .map(|(j, name)| {
             let val = params[j];
-            let se = cov_diag[j].max(0.0).sqrt();
+            let se_raw = cov_diag[j].max(0.0).sqrt();
+            let se = if se_raw.is_finite() { se_raw } else { 0.0 };
+            let ci_lo_raw = val - t_crit * se;
+            let ci_hi_raw = val + t_crit * se;
+            let ci95_lo = if ci_lo_raw.is_finite() {
+                ci_lo_raw
+            } else {
+                val
+            };
+            let ci95_hi = if ci_hi_raw.is_finite() {
+                ci_hi_raw
+            } else {
+                val
+            };
+
+            let mut bound_hit = false;
+            let mut unidentifiable = false;
+            let mut reasons = Vec::new();
+
+            if fit_spec.is_log_param[j] {
+                if best_theta[j].abs() >= 34.5 {
+                    bound_hit = true;
+                    unidentifiable = true;
+                    reasons.push(format!("hit log-space clamp theta={:.2}", best_theta[j]));
+                }
+                let k_eff = match model {
+                    KineticModelKind::ZeroOrder => val / a0_val,
+                    KineticModelKind::FirstOrder
+                    | KineticModelKind::ReversibleFirstOrder
+                    | KineticModelKind::ConsecutiveFirstOrder => val,
+                    KineticModelKind::SecondOrderHomodimer => val * a0_val,
+                    KineticModelKind::SecondOrderHetero => val * a0_val.max(b0_val),
+                    KineticModelKind::SecondOrderConsecutiveAbip => {
+                        if Some(j) == fit_spec.idx_k1 {
+                            val * a0_val.max(b0_val)
+                        } else {
+                            val
+                        }
+                    }
+                };
+                if dt_min.is_finite() && k_eff * dt_min > 3.0 {
+                    unidentifiable = true;
+                    reasons.push(format!(
+                        "exceeds sampling resolution (k_eff*dt_min={:.2} > 3.0)",
+                        k_eff * dt_min
+                    ));
+                }
+                if k_eff * t_span < 1e-4 {
+                    unidentifiable = true;
+                    reasons.push(format!(
+                        "below time-span sensitivity (k_eff*t_span={:.2e} < 1e-4)",
+                        k_eff * t_span
+                    ));
+                }
+                if near_singular[j] {
+                    unidentifiable = true;
+                    reasons.push("near-singular Jacobian curvature".to_string());
+                }
+                if val > 0.0 && se / val > 1.0 {
+                    unidentifiable = true;
+                    reasons.push(format!("relative SE {:.2} > 1.0", se / val));
+                }
+            }
+
+            if bound_hit || unidentifiable {
+                warnings.push(format!(
+                    "Parameter '{name}' in {model:?} is {} (value={val:.3e}): {}",
+                    if bound_hit {
+                        "bound-hit and unidentifiable"
+                    } else {
+                        "unidentifiable"
+                    },
+                    reasons.join("; ")
+                ));
+            }
+
             KineticParameterEstimate {
                 name: name.clone(),
                 value: val,
                 std_err: se,
-                ci95_lo: val - t_crit * se,
-                ci95_hi: val + t_crit * se,
+                ci95_lo,
+                ci95_hi,
                 unit: fit_spec.param_units[j].clone(),
+                bound_hit,
+                unidentifiable,
             }
         })
         .collect();
@@ -446,7 +580,8 @@ pub fn fit_kinetic_model(
     })
 }
 
-/// Fit all candidate kinetic models and rank them by `AICc` (returning the best fit and Akaike weights).
+/// Fit all candidate kinetic models on an identical common observation set and rank them by
+/// `AICc` (returning the best fit and Akaike weights).
 pub fn select_best_kinetic_model(
     table: &TrajectoryTable,
     candidates: &[KineticModelKind],
@@ -459,7 +594,7 @@ pub fn select_best_kinetic_model(
     let mut fits = Vec::with_capacity(candidates.len());
     let mut skipped_warnings = Vec::new();
     for &model in candidates {
-        match fit_kinetic_model(table, model, config) {
+        match fit_kinetic_model_inner(table, model, config, true) {
             Ok(res) => fits.push(res),
             Err(err) => skipped_warnings.push(format!("Skipped {model:?}: {err}")),
         }
@@ -555,7 +690,6 @@ pub fn analyze_vtna(runs: &[VtnaRun], order_grid: &[f64]) -> Result<VtnaResult, 
         }
     }
 
-    let n_grid = 100usize;
     let mut candidates = Vec::with_capacity(order_grid.len());
     let mut best_order = f64::NAN;
     let mut best_rmse = f64::INFINITY;
@@ -578,14 +712,23 @@ pub fn analyze_vtna(runs: &[VtnaRun], order_grid: &[f64]) -> Result<VtnaResult, 
             continue;
         }
 
+        let eval_grid = build_vtna_eval_grid(&norm_times, u_lo, u_hi);
+        if eval_grid.len() < 2 {
+            continue;
+        }
+        let splines: Vec<PchipSpline> = norm_times
+            .iter()
+            .zip(runs.iter())
+            .map(|(u, r)| PchipSpline::build(u, &r.product_or_substrate_conc))
+            .collect();
+
         let n_runs = runs.len();
+        let n_grid = eval_grid.len();
         let mut interp = vec![vec![0.0; n_runs]; n_grid];
         let mut total_y = 0.0_f64;
-        for (g, grid_row) in interp.iter_mut().enumerate() {
-            let frac = (g as f64) / ((n_grid - 1) as f64);
-            let u = u_lo + frac * (u_hi - u_lo);
-            for (r, run) in runs.iter().enumerate() {
-                let y = lerp_sorted(&norm_times[r], &run.product_or_substrate_conc, u);
+        for (&u, grid_row) in eval_grid.iter().zip(interp.iter_mut()) {
+            for (r, sp) in splines.iter().enumerate() {
+                let y = sp.eval(u);
                 grid_row[r] = y;
                 total_y += y;
             }
@@ -629,12 +772,15 @@ pub fn analyze_vtna(runs: &[VtnaRun], order_grid: &[f64]) -> Result<VtnaResult, 
         );
     }
 
+    let order_uncertainty = compute_vtna_order_uncertainty(&candidates, best_order, best_rmse);
+
     Ok(VtnaResult {
         candidates,
         best_order,
         best_rmse,
         best_r2,
         normalized_times: best_norm_times,
+        order_uncertainty,
     })
 }
 
@@ -683,6 +829,8 @@ pub fn fit_eyring_arrhenius(
             ci95_lo: dh_kj - t_crit * dh_se,
             ci95_hi: dh_kj + t_crit * dh_se,
             unit: "kJ/mol".to_string(),
+            bound_hit: false,
+            unidentifiable: false,
         },
         ds_j_per_mol_k: KineticParameterEstimate {
             name: "dS_dagger".to_string(),
@@ -691,6 +839,8 @@ pub fn fit_eyring_arrhenius(
             ci95_lo: ds_j - t_crit * ds_se,
             ci95_hi: ds_j + t_crit * ds_se,
             unit: "J/(mol*K)".to_string(),
+            bound_hit: false,
+            unidentifiable: false,
         },
         dg_298_kj_per_mol: dg_298,
         r_squared: ey.r_squared,
@@ -707,6 +857,8 @@ pub fn fit_eyring_arrhenius(
             ci95_lo: ea_kj - t_crit * ea_se,
             ci95_hi: ea_kj + t_crit * ea_se,
             unit: "kJ/mol".to_string(),
+            bound_hit: false,
+            unidentifiable: false,
         },
         ln_a: KineticParameterEstimate {
             name: "ln_A".to_string(),
@@ -715,6 +867,8 @@ pub fn fit_eyring_arrhenius(
             ci95_lo: ar.intercept - t_crit * ar.se_intercept,
             ci95_hi: ar.intercept + t_crit * ar.se_intercept,
             unit: "ln(unit)".to_string(),
+            bound_hit: false,
+            unidentifiable: false,
         },
         r_squared: ar.r_squared,
         residuals: ar.residuals,
@@ -948,12 +1102,15 @@ fn compute_mass_balance_pct(
 // Internal Helpers: Kinetic Models & Levenberg-Marquardt
 // ============================================================================
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpeciesSlot {
     A,
+    /// Intermediate `I` (or `B` in `A -> B -> C` / `A + B -> I -> P`).
     B,
+    /// Product `P` (or `C` in `A -> B -> C`).
     C,
-    /// Secondary reactant `B` in `SecondOrderHetero`.
+    /// Secondary reactant `B` in bimolecular models; predicted as constant `B0_spectator`
+    /// in non-bimolecular models when included in the common observation set.
     ReactantB,
 }
 
@@ -964,8 +1121,16 @@ struct FitProblem {
     stoich_weights: Vec<f64>,
     param_names: Vec<String>,
     param_units: Vec<String>,
+    is_log_param: Vec<bool>,
+    param_lo: Vec<f64>,
+    idx_k1: Option<usize>,
+    idx_k2: Option<usize>,
+    idx_a0: usize,
+    idx_b0: Option<usize>,
+    idx_i0: Option<usize>,
+    idx_p0: Option<usize>,
+    idx_b_spec: Option<usize>,
     fixed_b0: Option<f64>,
-    has_hetero_b_param: bool,
 }
 
 fn validate_trajectory_table(table: &TrajectoryTable) -> Result<(), String> {
@@ -1006,6 +1171,7 @@ fn build_fit_problem(
     table: &TrajectoryTable,
     model: KineticModelKind,
     config: &KineticFitConfig,
+    include_unmodeled_species: bool,
 ) -> Result<(FitProblem, Vec<String>), String> {
     let warnings = Vec::new();
     let unit = if table.concentration_unit.is_empty() {
@@ -1040,220 +1206,177 @@ fn build_fit_problem(
         .or_else(|| fallback.first())
         .copied()
         .ok_or_else(|| "No reactant species available for kinetic fitting".to_string())?;
+    let pick_rb = reactants.get(1).copied();
+    let pick_i = intermediates.first().copied().or_else(|| {
+        if reactants.is_empty() && fallback.len() >= 2 {
+            Some(fallback[1])
+        } else {
+            None
+        }
+    });
+    let pick_p = products.first().copied().or_else(|| {
+        if reactants.is_empty() && fallback.len() >= 3 {
+            Some(fallback[2])
+        } else {
+            None
+        }
+    });
 
+    let is_bimolecular = matches!(
+        model,
+        KineticModelKind::SecondOrderHetero | KineticModelKind::SecondOrderConsecutiveAbip
+    );
+    let has_intermediate = matches!(
+        model,
+        KineticModelKind::ConsecutiveFirstOrder | KineticModelKind::SecondOrderConsecutiveAbip
+    );
+
+    if is_bimolecular && config.initial_b0.is_none() && pick_rb.is_none() {
+        return Err(format!(
+            "{model:?} requires either a second Reactant species or config.initial_b0"
+        ));
+    }
+
+    // Build canonical observation list: always [A, ReactantB?, I?, P?] when in common-set mode.
     let mut species_names = Vec::new();
     let mut slots = Vec::new();
     let mut observed = Vec::new();
     let mut stoich_weights = Vec::new();
 
-    match model {
-        KineticModelKind::ZeroOrder => {
-            species_names.push(pick_a.name.clone());
-            slots.push(SpeciesSlot::A);
-            observed.push(pick_a.concentrations.clone());
-            stoich_weights.push(1.0);
-            if config.fit_all_available_species {
-                if let Some(&p) = products.first() {
-                    species_names.push(p.name.clone());
-                    slots.push(SpeciesSlot::C);
-                    observed.push(p.concentrations.clone());
-                    stoich_weights.push(1.0);
-                }
-            }
-            Ok((
-                FitProblem {
-                    species_names,
-                    slots,
-                    observed,
-                    stoich_weights,
-                    param_names: vec!["k".to_string(), "A0".to_string()],
-                    param_units: vec![format!("{unit}/s"), unit],
-                    fixed_b0: None,
-                    has_hetero_b_param: false,
-                },
-                warnings,
-            ))
-        }
-        KineticModelKind::FirstOrder => {
-            species_names.push(pick_a.name.clone());
-            slots.push(SpeciesSlot::A);
-            observed.push(pick_a.concentrations.clone());
-            stoich_weights.push(1.0);
-            if config.fit_all_available_species {
-                if let Some(&p) = products.first() {
-                    species_names.push(p.name.clone());
-                    slots.push(SpeciesSlot::C);
-                    observed.push(p.concentrations.clone());
-                    stoich_weights.push(1.0);
-                }
-            }
-            Ok((
-                FitProblem {
-                    species_names,
-                    slots,
-                    observed,
-                    stoich_weights,
-                    param_names: vec!["k".to_string(), "A0".to_string()],
-                    param_units: vec!["s^-1".to_string(), unit],
-                    fixed_b0: None,
-                    has_hetero_b_param: false,
-                },
-                warnings,
-            ))
-        }
-        KineticModelKind::ReversibleFirstOrder => {
-            species_names.push(pick_a.name.clone());
-            slots.push(SpeciesSlot::A);
-            observed.push(pick_a.concentrations.clone());
-            stoich_weights.push(1.0);
-            if config.fit_all_available_species {
-                if let Some(&p) = products.first() {
-                    species_names.push(p.name.clone());
-                    slots.push(SpeciesSlot::C);
-                    observed.push(p.concentrations.clone());
-                    stoich_weights.push(1.0);
-                }
-            }
-            Ok((
-                FitProblem {
-                    species_names,
-                    slots,
-                    observed,
-                    stoich_weights,
-                    param_names: vec!["kf".to_string(), "kr".to_string(), "A0".to_string()],
-                    param_units: vec!["s^-1".to_string(), "s^-1".to_string(), unit],
-                    fixed_b0: None,
-                    has_hetero_b_param: false,
-                },
-                warnings,
-            ))
-        }
-        KineticModelKind::ConsecutiveFirstOrder => {
-            species_names.push(pick_a.name.clone());
-            slots.push(SpeciesSlot::A);
-            observed.push(pick_a.concentrations.clone());
-            stoich_weights.push(1.0);
+    species_names.push(pick_a.name.clone());
+    slots.push(SpeciesSlot::A);
+    observed.push(pick_a.concentrations.clone());
+    stoich_weights.push(1.0);
 
-            if config.fit_all_available_species {
-                let b_opt = intermediates.first().copied().or_else(|| {
-                    if reactants.is_empty() && fallback.len() >= 2 {
-                        Some(fallback[1])
-                    } else {
-                        None
-                    }
-                });
-                let c_opt = products.first().copied().or_else(|| {
-                    if reactants.is_empty() && fallback.len() >= 3 {
-                        Some(fallback[2])
-                    } else {
-                        None
-                    }
-                });
-                if let Some(b) = b_opt {
-                    species_names.push(b.name.clone());
-                    slots.push(SpeciesSlot::B);
-                    observed.push(b.concentrations.clone());
-                    stoich_weights.push(1.0);
-                }
-                if let Some(c) = c_opt {
-                    species_names.push(c.name.clone());
-                    slots.push(SpeciesSlot::C);
-                    observed.push(c.concentrations.clone());
-                    stoich_weights.push(1.0);
-                }
+    let mut obs_rb = false;
+    let mut obs_i = false;
+    let mut obs_p = false;
+
+    if config.fit_all_available_species {
+        if let Some(rb) = pick_rb {
+            if is_bimolecular || include_unmodeled_species {
+                species_names.push(rb.name.clone());
+                slots.push(SpeciesSlot::ReactantB);
+                observed.push(rb.concentrations.clone());
+                // Track A (+ I) + P separately for stoichiometric mass-balance closure.
+                stoich_weights.push(0.0);
+                obs_rb = true;
             }
-            Ok((
-                FitProblem {
-                    species_names,
-                    slots,
-                    observed,
-                    stoich_weights,
-                    param_names: vec!["k1".to_string(), "k2".to_string(), "A0".to_string()],
-                    param_units: vec!["s^-1".to_string(), "s^-1".to_string(), unit],
-                    fixed_b0: None,
-                    has_hetero_b_param: false,
-                },
-                warnings,
-            ))
         }
-        KineticModelKind::SecondOrderHomodimer => {
-            species_names.push(pick_a.name.clone());
-            slots.push(SpeciesSlot::A);
-            observed.push(pick_a.concentrations.clone());
-            stoich_weights.push(1.0);
-            if config.fit_all_available_species {
-                if let Some(&p) = products.first() {
-                    species_names.push(p.name.clone());
-                    slots.push(SpeciesSlot::C);
-                    observed.push(p.concentrations.clone());
-                    stoich_weights.push(2.0);
-                }
+        if let Some(inter) = pick_i {
+            if has_intermediate || include_unmodeled_species {
+                species_names.push(inter.name.clone());
+                slots.push(SpeciesSlot::B);
+                observed.push(inter.concentrations.clone());
+                stoich_weights.push(if has_intermediate { 1.0 } else { 0.0 });
+                obs_i = true;
             }
-            Ok((
-                FitProblem {
-                    species_names,
-                    slots,
-                    observed,
-                    stoich_weights,
-                    param_names: vec!["k".to_string(), "A0".to_string()],
-                    param_units: vec![format!("{unit}^-1 s^-1"), unit],
-                    fixed_b0: None,
-                    has_hetero_b_param: false,
-                },
-                warnings,
-            ))
         }
-        KineticModelKind::SecondOrderHetero => {
-            let pick_b = reactants.get(1).copied();
-            if config.initial_b0.is_none() && pick_b.is_none() {
-                return Err(
-                    "SecondOrderHetero requires either a second Reactant species or config.initial_b0"
-                        .to_string(),
-                );
-            }
-            species_names.push(pick_a.name.clone());
-            slots.push(SpeciesSlot::A);
-            observed.push(pick_a.concentrations.clone());
-            stoich_weights.push(1.0);
-
-            if config.fit_all_available_species {
-                if let Some(b) = pick_b {
-                    species_names.push(b.name.clone());
-                    slots.push(SpeciesSlot::ReactantB);
-                    observed.push(b.concentrations.clone());
-                    stoich_weights.push(0.0); // track A + P separately for stoichiometric closure
-                }
-                if let Some(&p) = products.first() {
-                    species_names.push(p.name.clone());
-                    slots.push(SpeciesSlot::C);
-                    observed.push(p.concentrations.clone());
-                    stoich_weights.push(1.0);
-                }
-            }
-
-            let has_hetero_b_param = config.initial_b0.is_none();
-            let mut param_names = vec!["k".to_string(), "A0".to_string()];
-            let mut param_units = vec![format!("{unit}^-1 s^-1"), unit.clone()];
-            if has_hetero_b_param {
-                param_names.push("B0".to_string());
-                param_units.push(unit);
-            }
-
-            Ok((
-                FitProblem {
-                    species_names,
-                    slots,
-                    observed,
-                    stoich_weights,
-                    param_names,
-                    param_units,
-                    fixed_b0: config.initial_b0,
-                    has_hetero_b_param,
-                },
-                warnings,
-            ))
+        if let Some(prod) = pick_p {
+            species_names.push(prod.name.clone());
+            slots.push(SpeciesSlot::C);
+            observed.push(prod.concentrations.clone());
+            stoich_weights.push(if model == KineticModelKind::SecondOrderHomodimer {
+                2.0
+            } else {
+                1.0
+            });
+            obs_p = true;
         }
     }
+
+    // Build parameter layout explicitly (no fragile positional indexing).
+    let mut param_names = Vec::new();
+    let mut param_units = Vec::new();
+    let mut is_log_param = Vec::new();
+    let mut param_lo = Vec::new();
+
+    let mut push_param = |name: &str, punit: String, is_log: bool, lo: f64| -> usize {
+        let idx = param_names.len();
+        param_names.push(name.to_string());
+        param_units.push(punit);
+        is_log_param.push(is_log);
+        param_lo.push(lo);
+        idx
+    };
+
+    let (idx_k1, idx_k2) = match model {
+        KineticModelKind::ZeroOrder => {
+            let k1 = push_param("k", format!("{unit}/s"), true, -35.0);
+            (Some(k1), None)
+        }
+        KineticModelKind::FirstOrder => {
+            let k1 = push_param("k", "s^-1".to_string(), true, -35.0);
+            (Some(k1), None)
+        }
+        KineticModelKind::ReversibleFirstOrder => {
+            let kf = push_param("kf", "s^-1".to_string(), true, -35.0);
+            let kr = push_param("kr", "s^-1".to_string(), true, -35.0);
+            (Some(kf), Some(kr))
+        }
+        KineticModelKind::ConsecutiveFirstOrder => {
+            let k1 = push_param("k1", "s^-1".to_string(), true, -35.0);
+            let k2 = push_param("k2", "s^-1".to_string(), true, -35.0);
+            (Some(k1), Some(k2))
+        }
+        KineticModelKind::SecondOrderHomodimer => {
+            let k = push_param("k", format!("{unit}^-1 s^-1"), true, -35.0);
+            (Some(k), None)
+        }
+        KineticModelKind::SecondOrderHetero => {
+            let k = push_param("k", format!("{unit}^-1 s^-1"), true, -35.0);
+            (Some(k), None)
+        }
+        KineticModelKind::SecondOrderConsecutiveAbip => {
+            let k1 = push_param("k1", format!("{unit}^-1 s^-1"), true, -35.0);
+            let k2 = push_param("k2", "s^-1".to_string(), true, -35.0);
+            (Some(k1), Some(k2))
+        }
+    };
+
+    let idx_a0 = push_param("A0", unit.clone(), false, 1e-12);
+    let idx_b0 = if is_bimolecular && config.initial_b0.is_none() {
+        Some(push_param("B0", unit.clone(), false, 1e-12))
+    } else {
+        None
+    };
+    let idx_i0 = if has_intermediate && obs_i {
+        Some(push_param("I0", unit.clone(), false, 0.0))
+    } else {
+        None
+    };
+    let idx_p0 = if obs_p {
+        Some(push_param("P0", unit.clone(), false, 0.0))
+    } else {
+        None
+    };
+    let idx_b_spec = if !is_bimolecular && obs_rb {
+        Some(push_param("B0_spectator", unit, false, 0.0))
+    } else {
+        None
+    };
+
+    Ok((
+        FitProblem {
+            species_names,
+            slots,
+            observed,
+            stoich_weights,
+            param_names,
+            param_units,
+            is_log_param,
+            param_lo,
+            idx_k1,
+            idx_k2,
+            idx_a0,
+            idx_b0,
+            idx_i0,
+            idx_p0,
+            idx_b_spec,
+            fixed_b0: config.initial_b0,
+        },
+        warnings,
+    ))
 }
 
 fn eval_model(
@@ -1264,39 +1387,62 @@ fn eval_model(
 ) -> Vec<Vec<f64>> {
     let n_t = rel_t.len();
     let mut out = vec![vec![0.0; n_t]; spec.slots.len()];
+    let a0 = params[spec.idx_a0];
+    let p0 = spec.idx_p0.map(|i| params[i]).unwrap_or(0.0);
+    let i0 = spec.idx_i0.map(|i| params[i]).unwrap_or(0.0);
+    let b_spec = spec.idx_b_spec.map(|i| params[i]).unwrap_or(0.0);
+
+    if model == KineticModelKind::SecondOrderConsecutiveAbip {
+        let k1 = spec.idx_k1.map(|i| params[i]).unwrap_or(0.0);
+        let k2 = spec.idx_k2.map(|i| params[i]).unwrap_or(0.0);
+        let b0 = spec
+            .idx_b0
+            .map(|i| params[i])
+            .or(spec.fixed_b0)
+            .unwrap_or(a0);
+        let traj = eval_abip_trajectory(rel_t, a0, b0, i0, p0, k1, k2);
+        for (ti, st) in traj.iter().enumerate() {
+            for (si, slot) in spec.slots.iter().enumerate() {
+                out[si][ti] = match slot {
+                    SpeciesSlot::A => st[0],
+                    SpeciesSlot::ReactantB => st[1],
+                    SpeciesSlot::B => st[2],
+                    SpeciesSlot::C => st[3],
+                };
+            }
+        }
+        return out;
+    }
 
     for (ti, &t) in rel_t.iter().enumerate() {
         let (a_val, b_val, c_val, rb_val) = match model {
             KineticModelKind::ZeroOrder => {
-                let k = params[0];
-                let a0 = params[1];
+                let k = spec.idx_k1.map(|i| params[i]).unwrap_or(0.0);
                 let a = (a0 - k * t).max(0.0);
-                (a, 0.0, a0 - a, 0.0)
+                (a, 0.0, p0 + (a0 - a), b_spec)
             }
             KineticModelKind::FirstOrder => {
-                let k = params[0];
-                let a0 = params[1];
+                let k = spec.idx_k1.map(|i| params[i]).unwrap_or(0.0);
                 let e = (-k * t).exp();
-                (a0 * e, 0.0, a0 * (1.0 - e), 0.0)
+                (a0 * e, 0.0, p0 + a0 * (1.0 - e), b_spec)
             }
             KineticModelKind::ReversibleFirstOrder => {
-                let kf = params[0];
-                let kr = params[1];
-                let a0 = params[2];
+                let kf = spec.idx_k1.map(|i| params[i]).unwrap_or(0.0);
+                let kr = spec.idx_k2.map(|i| params[i]).unwrap_or(0.0);
+                let m = a0 + p0;
                 let s = kf + kr;
                 if s <= 0.0 {
-                    (a0, 0.0, 0.0, 0.0)
+                    (a0, 0.0, p0, b_spec)
                 } else {
-                    let e = (-s * t).exp();
-                    let a = a0 * (kr + kf * e) / s;
-                    let c = a0 * kf * (1.0 - e) / s;
-                    (a, 0.0, c, 0.0)
+                    let a_eq = m * kr / s;
+                    let a = a_eq + (a0 - a_eq) * (-s * t).exp();
+                    let c = m - a;
+                    (a, 0.0, c, b_spec)
                 }
             }
             KineticModelKind::ConsecutiveFirstOrder => {
-                let k1 = params[0];
-                let k2 = params[1];
-                let a0 = params[2];
+                let k1 = spec.idx_k1.map(|i| params[i]).unwrap_or(0.0);
+                let k2 = spec.idx_k2.map(|i| params[i]).unwrap_or(0.0);
                 let a = a0 * (-k1 * t).exp();
                 let eps = k2 - k1;
                 let k_avg = 0.5 * (k1 + k2);
@@ -1307,30 +1453,29 @@ fn eval_model(
                 } else {
                     ((-k1 * t).exp() - (-k2 * t).exp()) / eps
                 };
-                let b = a0 * k1 * diff_ratio;
-                let c = a0 - a - b;
-                (a, b, c, 0.0)
+                let b = i0 * (-k2 * t).exp() + a0 * k1 * diff_ratio;
+                let c = p0 + (a0 - a) + (i0 - b);
+                (a, b, c, b_spec)
             }
             KineticModelKind::SecondOrderHomodimer => {
-                let k = params[0];
-                let a0 = params[1];
+                let k = spec.idx_k1.map(|i| params[i]).unwrap_or(0.0);
                 let a = a0 / (1.0 + 2.0 * k * a0 * t);
-                let c = 0.5 * (a0 - a);
-                (a, 0.0, c, 0.0)
+                let c = p0 + 0.5 * (a0 - a);
+                (a, 0.0, c, b_spec)
             }
             KineticModelKind::SecondOrderHetero => {
-                let k = params[0];
-                let a0 = params[1];
-                let b0 = if spec.has_hetero_b_param {
-                    params[2]
-                } else {
-                    spec.fixed_b0.unwrap_or(a0)
-                };
+                let k = spec.idx_k1.map(|i| params[i]).unwrap_or(0.0);
+                let b0 = spec
+                    .idx_b0
+                    .map(|i| params[i])
+                    .or(spec.fixed_b0)
+                    .unwrap_or(a0);
                 let a = eval_second_order_hetero_a(a0, b0, k, t);
-                let c = a0 - a;
-                let rb = b0 - c;
+                let c = p0 + (a0 - a);
+                let rb = b0 - (a0 - a);
                 (a, 0.0, c, rb)
             }
+            KineticModelKind::SecondOrderConsecutiveAbip => unreachable!(),
         };
 
         for (si, slot) in spec.slots.iter().enumerate() {
@@ -1341,6 +1486,144 @@ fn eval_model(
                 SpeciesSlot::ReactantB => rb_val,
             };
         }
+    }
+    out
+}
+
+/// Integrate `A + B -> I -> P` from `(a0, b0, i0, p0)` with rate constants `k1, k2`.
+///
+/// Uses 4th-order Runge–Kutta with sub-stepping for non-stiff intervals (accuracy `< 1e-8`)
+/// and switches to exact analytical `[A](t), [B](t)` plus a quadratic exponential integrator
+/// for `[I](t)` when stiffness (`k2 * dt` or `k1 * max(A,B) * dt > 10`) would degrade explicit RK4.
+fn eval_abip_trajectory(
+    rel_t: &[f64],
+    a0: f64,
+    b0: f64,
+    i0: f64,
+    p0: f64,
+    k1: f64,
+    k2: f64,
+) -> Vec<[f64; 4]> {
+    let n_t = rel_t.len();
+    let mut out = Vec::with_capacity(n_t);
+    if n_t == 0 {
+        return out;
+    }
+
+    let k1 = k1.max(0.0);
+    let k2 = k2.max(0.0);
+    let mut state = [a0.max(0.0), b0.max(0.0), i0.max(0.0), p0.max(0.0)];
+    let deriv = |y: [f64; 4]| -> [f64; 4] {
+        let a = y[0].max(0.0);
+        let b = y[1].max(0.0);
+        let inter = y[2].max(0.0);
+        let r1 = k1 * a * b;
+        let r2 = k2 * inter;
+        [-r1, -r1, r1 - r2, r2]
+    };
+    let add = |y: [f64; 4], d: [f64; 4], s: f64| -> [f64; 4] {
+        [
+            y[0] + s * d[0],
+            y[1] + s * d[1],
+            y[2] + s * d[2],
+            y[3] + s * d[3],
+        ]
+    };
+    let rate_ab = |t: f64| -> f64 {
+        let a = eval_second_order_hetero_a(a0, b0, k1, t);
+        let b = (b0 - (a0 - a)).max(0.0);
+        k1 * a * b
+    };
+
+    for (ti, &t) in rel_t.iter().enumerate() {
+        if ti > 0 {
+            let t_prev = rel_t[ti - 1];
+            let dt = (t - t_prev).max(0.0);
+            if dt > 0.0 {
+                let r1_max = k1 * state[0].max(state[1]);
+                if k2 * dt <= 10.0 && r1_max * dt <= 10.0 {
+                    // Non-stiff RK4 with step size bounded by max_rate * h <= 0.025 (error < 1e-8).
+                    let max_rate = r1_max + k2;
+                    let n_sub = ((dt * max_rate * 40.0).ceil() as usize).clamp(8, 2048);
+                    let h = dt / (n_sub as f64);
+                    for _ in 0..n_sub {
+                        let d1 = deriv(state);
+                        let d2 = deriv(add(state, d1, 0.5 * h));
+                        let d3 = deriv(add(state, d2, 0.5 * h));
+                        let d4 = deriv(add(state, d3, h));
+                        state = [
+                            (state[0] + (h / 6.0) * (d1[0] + 2.0 * d2[0] + 2.0 * d3[0] + d4[0]))
+                                .max(0.0),
+                            (state[1] + (h / 6.0) * (d1[1] + 2.0 * d2[1] + 2.0 * d3[1] + d4[1]))
+                                .max(0.0),
+                            (state[2] + (h / 6.0) * (d1[2] + 2.0 * d2[2] + 2.0 * d3[2] + d4[2]))
+                                .max(0.0),
+                            (state[3] + (h / 6.0) * (d1[3] + 2.0 * d2[3] + 2.0 * d3[3] + d4[3]))
+                                .max(0.0),
+                        ];
+                    }
+                } else {
+                    // Stiff regime: exact analytical A(t), B(t) + quadratic exponential integrator for I(t).
+                    let mut i_cur = state[2];
+                    let mut s_cur = t_prev;
+                    let mut knots: Vec<f64> = Vec::new();
+                    let tau_ab = if r1_max > 0.0 {
+                        (1.0 / r1_max).min(dt)
+                    } else {
+                        dt
+                    };
+                    if r1_max * dt > 2.0 {
+                        // Resolve rapid initial decay geometrically on the 1/(k1*max(A,B)) timescale.
+                        let mut step = (0.05 * tau_ab).max(dt * 1e-12);
+                        while s_cur + step < t && knots.len() < 128 {
+                            s_cur += step;
+                            knots.push(s_cur);
+                            step *= 1.35;
+                        }
+                    } else {
+                        let n_sub = ((dt * r1_max * 20.0).ceil() as usize).clamp(16, 128);
+                        for k in 1..n_sub {
+                            knots.push(t_prev + dt * (k as f64) / (n_sub as f64));
+                        }
+                    }
+                    knots.push(t);
+
+                    let mut s0 = t_prev;
+                    for s1 in knots {
+                        let h = s1 - s0;
+                        if h <= 0.0 {
+                            continue;
+                        }
+                        let r_a = rate_ab(s0);
+                        let r_m = rate_ab(0.5 * (s0 + s1));
+                        let r_b = rate_ab(s1);
+                        let u = k2 * h;
+                        let exp_neg_u = (-u).exp();
+                        let integral = if u < 1e-3 {
+                            (h / 6.0) * (r_a * exp_neg_u + 4.0 * r_m * (-0.5 * u).exp() + r_b)
+                        } else {
+                            let inv_u = 1.0 / u;
+                            let i0_m = (1.0 - exp_neg_u) * inv_u;
+                            let i1_m = (1.0 - (1.0 + u) * exp_neg_u) * inv_u * inv_u;
+                            let i2_m =
+                                (2.0 - (2.0 + 2.0 * u + u * u) * exp_neg_u) * inv_u * inv_u * inv_u;
+                            let w_a = 2.0 * i2_m - i1_m;
+                            let w_m = 4.0 * i1_m - 4.0 * i2_m;
+                            let w_b = i0_m - 3.0 * i1_m + 2.0 * i2_m;
+                            h * (w_a * r_a + w_m * r_m + w_b * r_b)
+                        };
+                        i_cur = (i_cur * exp_neg_u + integral).max(0.0);
+                        s0 = s1;
+                    }
+
+                    let a_cur = eval_second_order_hetero_a(a0, b0, k1, t);
+                    let b_cur = (b0 - (a0 - a_cur)).max(0.0);
+                    let p_cur = (p0 + (a0 - a_cur) + (i0 - i_cur)).max(0.0);
+                    state = [a_cur, b_cur, i_cur, p_cur];
+                }
+            }
+        }
+        out.push(state);
     }
     out
 }
@@ -1374,74 +1657,125 @@ fn eval_second_order_hetero_a(a0: f64, b0: f64, k: f64, t: f64) -> f64 {
     }
 }
 
-fn build_multi_starts(spec: &FitProblem, model: KineticModelKind, t_span: f64) -> Vec<Vec<f64>> {
-    let a0_est = spec.observed[0]
-        .first()
-        .copied()
-        .unwrap_or(1.0)
-        .max(spec.observed[0].iter().fold(0.0_f64, |acc, &v| acc.max(v)))
-        .max(1e-6);
-    let k_base = 2.0 / t_span.max(1e-6);
-    let mut starts = Vec::new();
+fn unpack_params(theta: &[f64], is_log_param: &[bool]) -> Vec<f64> {
+    theta
+        .iter()
+        .zip(is_log_param.iter())
+        .map(|(&th, &is_log)| if is_log { th.exp() } else { th })
+        .collect()
+}
 
+fn build_multi_starts(spec: &FitProblem, model: KineticModelKind, t_span: f64) -> Vec<Vec<f64>> {
+    let a0_est = spec.observed[0].first().copied().unwrap_or(1.0).max(1e-6);
+    let b0_est = spec
+        .slots
+        .iter()
+        .position(|s| matches!(s, SpeciesSlot::ReactantB))
+        .and_then(|idx| spec.observed[idx].first().copied())
+        .or(spec.fixed_b0)
+        .unwrap_or(a0_est)
+        .max(1e-6);
+    let b_spec_est = spec
+        .slots
+        .iter()
+        .position(|s| matches!(s, SpeciesSlot::ReactantB))
+        .map(|idx| {
+            let row = &spec.observed[idx];
+            if row.is_empty() {
+                0.0
+            } else {
+                (row.iter().sum::<f64>() / (row.len() as f64)).max(0.0)
+            }
+        })
+        .unwrap_or(0.0);
+    let i0_est = spec
+        .slots
+        .iter()
+        .position(|s| matches!(s, SpeciesSlot::B))
+        .and_then(|idx| spec.observed[idx].first().copied())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let p0_est = spec
+        .slots
+        .iter()
+        .position(|s| matches!(s, SpeciesSlot::C))
+        .and_then(|idx| spec.observed[idx].first().copied())
+        .unwrap_or(0.0)
+        .max(0.0);
+
+    let k_base = 2.0 / t_span.max(1e-6);
+    let make_vec = |k1_val: f64, k2_val: Option<f64>| -> Vec<f64> {
+        let mut th = vec![0.0; spec.param_names.len()];
+        if let Some(i) = spec.idx_k1 {
+            th[i] = k1_val.max(1e-12).ln().clamp(-35.0, 35.0);
+        }
+        if let (Some(i), Some(v)) = (spec.idx_k2, k2_val) {
+            th[i] = v.max(1e-12).ln().clamp(-35.0, 35.0);
+        }
+        th[spec.idx_a0] = a0_est.max(spec.param_lo[spec.idx_a0]);
+        if let Some(i) = spec.idx_b0 {
+            th[i] = b0_est.max(spec.param_lo[i]);
+        }
+        if let Some(i) = spec.idx_i0 {
+            th[i] = i0_est.max(spec.param_lo[i]);
+        }
+        if let Some(i) = spec.idx_p0 {
+            th[i] = p0_est.max(spec.param_lo[i]);
+        }
+        if let Some(i) = spec.idx_b_spec {
+            th[i] = b_spec_est.max(spec.param_lo[i]);
+        }
+        th
+    };
+
+    let mut starts = Vec::new();
     match model {
         KineticModelKind::ZeroOrder => {
             for &mult in &[0.1, 0.5, 1.0, 2.0] {
-                starts.push(vec![(mult * a0_est / t_span).max(1e-12).ln(), a0_est.ln()]);
+                starts.push(make_vec(mult * a0_est / t_span, None));
             }
         }
         KineticModelKind::FirstOrder => {
             for &mult in &[0.1, 0.5, 1.0, 3.0, 10.0] {
-                starts.push(vec![(mult * k_base).max(1e-12).ln(), a0_est.ln()]);
+                starts.push(make_vec(mult * k_base, None));
             }
         }
         KineticModelKind::ReversibleFirstOrder => {
             for &kf_m in &[0.2, 1.0, 4.0] {
                 for &ratio in &[0.2, 1.0, 3.0] {
                     let kf = (kf_m * k_base).max(1e-12);
-                    let kr = (kf * ratio).max(1e-12);
-                    starts.push(vec![kf.ln(), kr.ln(), a0_est.ln()]);
+                    starts.push(make_vec(kf, Some(kf * ratio)));
                 }
             }
         }
         KineticModelKind::ConsecutiveFirstOrder => {
             for &m1 in &[0.2, 1.0, 3.0] {
                 for &m2 in &[0.2, 1.0, 3.0] {
-                    let k1 = (m1 * k_base).max(1e-12);
-                    let k2 = (m2 * k_base).max(1e-12);
-                    starts.push(vec![k1.ln(), k2.ln(), a0_est.ln()]);
+                    starts.push(make_vec(m1 * k_base, Some(m2 * k_base)));
                 }
             }
             // Explicit equal-rate start for k1 == k2.
-            starts.push(vec![k_base.ln(), (1.02 * k_base).ln(), a0_est.ln()]);
+            starts.push(make_vec(k_base, Some(1.02 * k_base)));
         }
         KineticModelKind::SecondOrderHomodimer => {
             for &mult in &[0.1, 0.5, 1.0, 3.0, 10.0] {
-                starts.push(vec![(mult * k_base / a0_est).max(1e-12).ln(), a0_est.ln()]);
+                starts.push(make_vec(mult * k_base / a0_est, None));
             }
         }
         KineticModelKind::SecondOrderHetero => {
-            let b0_est = if let Some(b_idx) = spec
-                .slots
-                .iter()
-                .position(|s| matches!(s, SpeciesSlot::ReactantB))
-            {
-                spec.observed[b_idx]
-                    .first()
-                    .copied()
-                    .unwrap_or(a0_est)
-                    .max(1e-6)
-            } else {
-                spec.fixed_b0.unwrap_or(a0_est).max(1e-6)
-            };
             let denom = a0_est.max(b0_est);
             for &mult in &[0.1, 0.5, 1.0, 3.0, 10.0] {
-                let mut th = vec![(mult * k_base / denom).max(1e-12).ln(), a0_est.ln()];
-                if spec.has_hetero_b_param {
-                    th.push(b0_est.ln());
-                }
-                starts.push(th);
+                starts.push(make_vec(mult * k_base / denom, None));
             }
+        }
+        KineticModelKind::SecondOrderConsecutiveAbip => {
+            let denom = a0_est.max(b0_est);
+            for &m1 in &[0.2, 1.0, 3.0] {
+                for &m2 in &[0.2, 1.0, 3.0] {
+                    starts.push(make_vec(m1 * k_base / denom, Some(m2 * k_base)));
+                }
+            }
+            starts.push(make_vec(k_base / denom, Some(1.02 * k_base)));
         }
     }
     starts
@@ -1463,7 +1797,7 @@ fn residual_vec(
     r
 }
 
-fn levenberg_marquardt_log(
+fn levenberg_marquardt_mixed(
     rel_t: &[f64],
     spec: &FitProblem,
     model: KineticModelKind,
@@ -1472,35 +1806,80 @@ fn levenberg_marquardt_log(
     tol: f64,
 ) -> (Vec<f64>, f64, usize, bool) {
     let p = init_theta.len();
-    let mut theta: Vec<f64> = init_theta.iter().map(|&v| v.clamp(-35.0, 35.0)).collect();
-    let params_init: Vec<f64> = theta.iter().map(|&v| v.exp()).collect();
+    let conc_scale = spec
+        .observed
+        .iter()
+        .flat_map(|row| row.iter())
+        .fold(1.0_f64, |acc, &v| acc.max(v.abs()));
+
+    let clamp_vec = |v: &[f64]| -> Vec<f64> {
+        v.iter()
+            .enumerate()
+            .map(|(j, &x)| {
+                if spec.is_log_param[j] {
+                    x.clamp(-35.0, 35.0)
+                } else {
+                    x.max(spec.param_lo[j])
+                }
+            })
+            .collect()
+    };
+
+    let mut theta = clamp_vec(init_theta);
+    let params_init = unpack_params(&theta, &spec.is_log_param);
     let mut res = residual_vec(rel_t, &params_init, spec, model);
     let mut rss: f64 = res.iter().map(|&v| v * v).sum();
     let n = res.len();
     let mut lambda = 1e-3_f64;
-    let h = 1e-6_f64;
     let mut converged = false;
     let mut iters = 0usize;
 
     for iter in 0..max_iter {
         iters = iter + 1;
-        // Central finite-difference Jacobian J = d(pred) / d(theta) = -d(res) / d(theta).
+        // Finite-difference Jacobian J = d(pred) / d(theta) = -d(res) / d(theta), respecting bounds.
         let mut j_flat = vec![0.0; n * p];
         for j in 0..p {
-            let mut th_p = theta.clone();
-            let mut th_m = theta.clone();
-            th_p[j] = (th_p[j] + h).clamp(-35.0, 35.0);
-            th_m[j] = (th_m[j] - h).clamp(-35.0, 35.0);
-            let denom = th_p[j] - th_m[j];
-            if denom.abs() < 1e-12 {
-                continue;
-            }
-            let pr_p: Vec<f64> = th_p.iter().map(|&v| v.exp()).collect();
-            let pr_m: Vec<f64> = th_m.iter().map(|&v| v.exp()).collect();
-            let r_p = residual_vec(rel_t, &pr_p, spec, model);
-            let r_m = residual_vec(rel_t, &pr_m, spec, model);
-            for i in 0..n {
-                j_flat[i * p + j] = (r_m[i] - r_p[i]) / denom;
+            if spec.is_log_param[j] {
+                let h = 1e-6_f64;
+                let mut th_p = theta.clone();
+                let mut th_m = theta.clone();
+                th_p[j] = (th_p[j] + h).clamp(-35.0, 35.0);
+                th_m[j] = (th_m[j] - h).clamp(-35.0, 35.0);
+                let denom = th_p[j] - th_m[j];
+                if denom.abs() < 1e-12 {
+                    continue;
+                }
+                let pr_p = unpack_params(&th_p, &spec.is_log_param);
+                let pr_m = unpack_params(&th_m, &spec.is_log_param);
+                let r_p = residual_vec(rel_t, &pr_p, spec, model);
+                let r_m = residual_vec(rel_t, &pr_m, spec, model);
+                for i in 0..n {
+                    j_flat[i * p + j] = (r_m[i] - r_p[i]) / denom;
+                }
+            } else {
+                let h = (theta[j].abs() * 1e-6).max(1e-9 * conc_scale);
+                let lo = spec.param_lo[j];
+                let mut th_p = theta.clone();
+                th_p[j] = theta[j] + h;
+                if theta[j] - h >= lo {
+                    let mut th_m = theta.clone();
+                    th_m[j] = theta[j] - h;
+                    let denom = th_p[j] - th_m[j];
+                    let pr_p = unpack_params(&th_p, &spec.is_log_param);
+                    let pr_m = unpack_params(&th_m, &spec.is_log_param);
+                    let r_p = residual_vec(rel_t, &pr_p, spec, model);
+                    let r_m = residual_vec(rel_t, &pr_m, spec, model);
+                    for i in 0..n {
+                        j_flat[i * p + j] = (r_m[i] - r_p[i]) / denom;
+                    }
+                } else {
+                    // Forward finite difference at lower bound (>= 0.0).
+                    let pr_p = unpack_params(&th_p, &spec.is_log_param);
+                    let r_p = residual_vec(rel_t, &pr_p, spec, model);
+                    for i in 0..n {
+                        j_flat[i * p + j] = (res[i] - r_p[i]) / h;
+                    }
+                }
             }
         }
 
@@ -1533,13 +1912,27 @@ fn levenberg_marquardt_log(
                 lambda = (lambda * 10.0).min(1e12);
                 continue;
             };
-            let max_step = delta.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-            let th_new: Vec<f64> = theta
+            let th_raw: Vec<f64> = theta
                 .iter()
                 .zip(delta.iter())
-                .map(|(&t, &d)| (t + d).clamp(-35.0, 35.0))
+                .map(|(&t, &d)| t + d)
                 .collect();
-            let pr_new: Vec<f64> = th_new.iter().map(|&v| v.exp()).collect();
+            let th_new = clamp_vec(&th_raw);
+            let max_step = theta
+                .iter()
+                .zip(th_new.iter())
+                .map(|(&a, &b)| (b - a).abs())
+                .fold(0.0_f64, f64::max);
+            if max_step == 0.0 {
+                converged = true;
+                accepted = true;
+                break;
+            }
+            let pr_new = unpack_params(&th_new, &spec.is_log_param);
+            if pr_new.iter().any(|v| !v.is_finite()) {
+                lambda = (lambda * 5.0).min(1e12);
+                continue;
+            }
             let r_new = residual_vec(rel_t, &pr_new, spec, model);
             let rss_new: f64 = r_new.iter().map(|&v| v * v).sum();
 
@@ -1576,26 +1969,38 @@ fn compute_linear_param_cov_diag(
     spec: &FitProblem,
     model: KineticModelKind,
     s2: f64,
-) -> Vec<f64> {
+) -> (Vec<f64>, Vec<bool>) {
     let p = params.len();
     let r0 = residual_vec(rel_t, params, spec, model);
     let n = r0.len();
     let mut j_flat = vec![0.0; n * p];
 
     for j in 0..p {
+        let lo = if spec.is_log_param[j] {
+            0.0
+        } else {
+            spec.param_lo[j]
+        };
         let h = (params[j].abs() * 1e-6).max(1e-12);
         let mut p_plus = params.to_vec();
-        let mut p_minus = params.to_vec();
         p_plus[j] += h;
-        p_minus[j] = (p_minus[j] - h).max(0.0);
-        let denom = p_plus[j] - p_minus[j];
-        if denom <= 0.0 {
-            continue;
-        }
-        let r_p = residual_vec(rel_t, &p_plus, spec, model);
-        let r_m = residual_vec(rel_t, &p_minus, spec, model);
-        for i in 0..n {
-            j_flat[i * p + j] = (r_m[i] - r_p[i]) / denom;
+        if params[j] - h >= lo {
+            let mut p_minus = params.to_vec();
+            p_minus[j] -= h;
+            let denom = p_plus[j] - p_minus[j];
+            if denom <= 0.0 {
+                continue;
+            }
+            let r_p = residual_vec(rel_t, &p_plus, spec, model);
+            let r_m = residual_vec(rel_t, &p_minus, spec, model);
+            for i in 0..n {
+                j_flat[i * p + j] = (r_m[i] - r_p[i]) / denom;
+            }
+        } else {
+            let r_p = residual_vec(rel_t, &p_plus, spec, model);
+            for i in 0..n {
+                j_flat[i * p + j] = (r0[i] - r_p[i]) / h;
+            }
         }
     }
 
@@ -1610,8 +2015,36 @@ fn compute_linear_param_cov_diag(
             jtj[k * p + j] = s;
         }
     }
+
+    // Scale-invariant curvature check using dimensionless sensitivity J_j * param_j.
+    let mut diag_scaled = vec![0.0_f64; p];
+    for j in 0..p {
+        diag_scaled[j] = jtj[j * p + j] * params[j] * params[j];
+    }
+    let max_scaled = diag_scaled.iter().copied().fold(0.0_f64, f64::max);
+    let mut near_singular = vec![false; p];
+    for j in 0..p {
+        if !diag_scaled[j].is_finite()
+            || diag_scaled[j] <= 1e-18
+            || (max_scaled > 0.0 && diag_scaled[j] < 1e-12 * max_scaled)
+        {
+            near_singular[j] = true;
+        }
+    }
+
     let inv_diag = invert_matrix_diag(&jtj, p);
-    inv_diag.into_iter().map(|d| (s2 * d).max(0.0)).collect()
+    let cov = inv_diag
+        .into_iter()
+        .map(|d| {
+            let v = s2 * d;
+            if v.is_finite() && v > 0.0 {
+                v
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    (cov, near_singular)
 }
 
 fn compute_fit_mass_balance_err_pct(observed: &[Vec<f64>], weights: &[f64]) -> f64 {
@@ -1676,23 +2109,226 @@ fn compute_vtna_normalized_times(runs: &[VtnaRun], order: f64) -> Option<Vec<Vec
     Some(out)
 }
 
-fn lerp_sorted(xs: &[f64], ys: &[f64], x: f64) -> f64 {
-    let n = xs.len();
-    if x <= xs[0] {
-        return ys[0];
+/// Monotone piecewise cubic Hermite interpolant (`PCHIP`, Fritsch & Carlson 1980).
+struct PchipSpline {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    slopes: Vec<f64>,
+}
+
+impl PchipSpline {
+    fn build(xs_in: &[f64], ys_in: &[f64]) -> Self {
+        let mut xs: Vec<f64> = Vec::with_capacity(xs_in.len());
+        let mut ys: Vec<f64> = Vec::with_capacity(ys_in.len());
+        for (&x, &y) in xs_in.iter().zip(ys_in.iter()) {
+            if let Some(&last_x) = xs.last() {
+                if (x - last_x).abs() <= 1e-30 {
+                    if let Some(last_y) = ys.last_mut() {
+                        *last_y = 0.5 * (*last_y + y);
+                    }
+                    continue;
+                }
+            }
+            xs.push(x);
+            ys.push(y);
+        }
+
+        let n = xs.len();
+        let mut slopes = vec![0.0_f64; n];
+        if n == 2 {
+            let h = xs[1] - xs[0];
+            if h.abs() > 1e-30 {
+                let d = (ys[1] - ys[0]) / h;
+                slopes[0] = d;
+                slopes[1] = d;
+            }
+            return Self { xs, ys, slopes };
+        }
+        if n < 2 {
+            return Self { xs, ys, slopes };
+        }
+
+        let mut h = Vec::with_capacity(n - 1);
+        let mut delta = Vec::with_capacity(n - 1);
+        for i in 0..(n - 1) {
+            let hi = xs[i + 1] - xs[i];
+            h.push(hi);
+            delta.push(if hi.abs() > 1e-30 {
+                (ys[i + 1] - ys[i]) / hi
+            } else {
+                0.0
+            });
+        }
+
+        // Interior slopes via weighted harmonic mean (preserves monotonicity & C1 continuity).
+        for i in 1..(n - 1) {
+            let d_prev = delta[i - 1];
+            let d_next = delta[i];
+            if d_prev == 0.0 || d_next == 0.0 || (d_prev > 0.0) != (d_next > 0.0) {
+                slopes[i] = 0.0;
+            } else {
+                let w1 = 2.0 * h[i] + h[i - 1];
+                let w2 = h[i] + 2.0 * h[i - 1];
+                slopes[i] = (w1 + w2) / (w1 / d_prev + w2 / d_next);
+            }
+        }
+
+        // Shape-preserving non-centered three-point endpoint slopes.
+        let endpoint_slope = |h0: f64, h1: f64, d0: f64, d1: f64| -> f64 {
+            if d0 == 0.0 || (h0 + h1).abs() <= 1e-30 {
+                return 0.0;
+            }
+            let mut s = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+            if s.signum() != d0.signum() {
+                s = 0.0;
+            } else if (d0.signum() != d1.signum()) && (s.abs() > 3.0 * d0.abs()) {
+                s = 3.0 * d0;
+            }
+            s
+        };
+        slopes[0] = endpoint_slope(h[0], h[1], delta[0], delta[1]);
+        slopes[n - 1] = endpoint_slope(h[n - 2], h[n - 3], delta[n - 2], delta[n - 3]);
+
+        Self { xs, ys, slopes }
     }
-    if x >= xs[n - 1] {
-        return ys[n - 1];
+
+    fn eval(&self, x: f64) -> f64 {
+        let n = self.xs.len();
+        if n == 0 {
+            return 0.0;
+        }
+        if n == 1 || x <= self.xs[0] {
+            return self.ys[0];
+        }
+        if x >= self.xs[n - 1] {
+            return self.ys[n - 1];
+        }
+        let idx = self.xs.partition_point(|&v| v < x);
+        let i0 = idx.saturating_sub(1);
+        let i1 = idx.min(n - 1);
+        let h = self.xs[i1] - self.xs[i0];
+        if h.abs() <= 1e-30 {
+            return self.ys[i0];
+        }
+        let s = (x - self.xs[i0]) / h;
+        let s2 = s * s;
+        let s3 = s2 * s;
+        let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+        let h10 = s3 - 2.0 * s2 + s;
+        let h01 = -2.0 * s3 + 3.0 * s2;
+        let h11 = s3 - s2;
+        h00 * self.ys[i0]
+            + h10 * h * self.slopes[i0]
+            + h01 * self.ys[i1]
+            + h11 * h * self.slopes[i1]
     }
-    let idx = xs.partition_point(|&v| v < x);
-    let i0 = idx.saturating_sub(1);
-    let i1 = idx.min(n - 1);
-    let dx = xs[i1] - xs[i0];
-    if dx.abs() <= 1e-30 {
-        return ys[i0];
+}
+
+/// Union of all runs' sampled normalized timepoints inside `[u_lo, u_hi]`,
+/// supplemented evenly when fewer than 12 distinct points fall in the overlap.
+fn build_vtna_eval_grid(norm_times: &[Vec<f64>], u_lo: f64, u_hi: f64) -> Vec<f64> {
+    let tol = 1e-12 * (u_hi - u_lo).max(1e-30);
+    let mut pts = Vec::new();
+    for run_u in norm_times {
+        for &u in run_u {
+            if u >= u_lo - tol && u <= u_hi + tol {
+                pts.push(u.clamp(u_lo, u_hi));
+            }
+        }
     }
-    let frac = (x - xs[i0]) / dx;
-    ys[i0] + frac * (ys[i1] - ys[i0])
+    pts.sort_by(|a, b| a.total_cmp(b));
+    let mut dedup: Vec<f64> = Vec::with_capacity(pts.len());
+    for u in pts {
+        if dedup.last().is_none_or(|&prev| (u - prev).abs() > tol) {
+            dedup.push(u);
+        }
+    }
+    if dedup.len() < 12 {
+        let n_fill = 12usize;
+        for g in 0..n_fill {
+            let frac = (g as f64) / ((n_fill - 1) as f64);
+            dedup.push(u_lo + frac * (u_hi - u_lo));
+        }
+        dedup.sort_by(|a, b| a.total_cmp(b));
+        let mut merged: Vec<f64> = Vec::with_capacity(dedup.len());
+        for u in dedup {
+            if merged.last().is_none_or(|&prev| (u - prev).abs() > tol) {
+                merged.push(u);
+            }
+        }
+        return merged;
+    }
+    dedup
+}
+
+/// Half-width of the `sqrt(2.0) * best_rmse` uncertainty band around `best_order`.
+fn compute_vtna_order_uncertainty(
+    candidates: &[VtnaOrderCandidate],
+    best_order: f64,
+    best_rmse: f64,
+) -> Option<f64> {
+    if candidates.len() < 2 || !best_rmse.is_finite() || best_rmse <= 0.0 {
+        return None;
+    }
+    let mut sorted = candidates.to_vec();
+    sorted.sort_by(|a, b| a.order.total_cmp(&b.order));
+    let max_rmse = sorted
+        .iter()
+        .map(|c| c.overlay_rmse)
+        .fold(0.0_f64, f64::max);
+    if !max_rmse.is_finite() || max_rmse <= best_rmse * (1.0 + 1e-12) {
+        return None;
+    }
+    let best_idx = sorted
+        .iter()
+        .position(|c| (c.order - best_order).abs() <= 1e-15)
+        .or_else(|| {
+            sorted
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.overlay_rmse.total_cmp(&b.1.overlay_rmse))
+                .map(|(i, _)| i)
+        })?;
+    let thresh = 2.0_f64.sqrt() * best_rmse;
+
+    let mut lo_ord = sorted[best_idx].order;
+    let mut i = best_idx;
+    while i > 0 {
+        let cur = &sorted[i];
+        let prev = &sorted[i - 1];
+        if prev.overlay_rmse <= thresh {
+            lo_ord = prev.order;
+            i -= 1;
+        } else {
+            let denom = prev.overlay_rmse - cur.overlay_rmse;
+            if denom > 0.0 {
+                let frac = ((thresh - cur.overlay_rmse) / denom).clamp(0.0, 1.0);
+                lo_ord = cur.order + frac * (prev.order - cur.order);
+            }
+            break;
+        }
+    }
+
+    let mut hi_ord = sorted[best_idx].order;
+    let mut j = best_idx;
+    while j + 1 < sorted.len() {
+        let cur = &sorted[j];
+        let next = &sorted[j + 1];
+        if next.overlay_rmse <= thresh {
+            hi_ord = next.order;
+            j += 1;
+        } else {
+            let denom = next.overlay_rmse - cur.overlay_rmse;
+            if denom > 0.0 {
+                let frac = ((thresh - cur.overlay_rmse) / denom).clamp(0.0, 1.0);
+                hi_ord = cur.order + frac * (next.order - cur.order);
+            }
+            break;
+        }
+    }
+
+    let half_w = 0.5 * (hi_ord - lo_ord);
+    (half_w.is_finite() && half_w > 0.0).then_some(half_w)
 }
 
 struct OlsResult {

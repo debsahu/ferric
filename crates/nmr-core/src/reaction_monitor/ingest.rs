@@ -177,8 +177,9 @@ fn parse_bruker_jcamp_scalars(text: &str) -> HashMap<String, String> {
     map
 }
 
-/// Parse timestamp (`DATE_START`/`DATE`), receiver gain (`RG`), `NC_proc`, `TE`, and `NS`
-/// from Bruker `acqus`/`procs` text. Prefers `DATE_START` over `DATE`.
+/// Parse timestamp (`DATE_START`/`DATE`), receiver gain (`RG`), `NC_proc`, `TE`, `NS`,
+/// `AQ`/`D1` duration, and timestamp provenance from Bruker `acqus`/`procs` text.
+/// Prefers `DATE_START` over `DATE`.
 pub fn parse_bruker_acqus_time_and_gain(acqus: &str, procs: Option<&str>) -> BrukerAcqusMeta {
     let amap = parse_bruker_jcamp_scalars(acqus);
     let pmap = procs.map(parse_bruker_jcamp_scalars);
@@ -196,10 +197,14 @@ pub fn parse_bruker_acqus_time_and_gain(acqus: &str, procs: Option<&str>) -> Bru
             .filter(|v| v.is_finite() && *v > 0.0)
     };
 
-    let epoch_s = amap
-        .get("DATE_START")
-        .and_then(|s| parse_nonneg_f64(s))
-        .or_else(|| amap.get("DATE").and_then(|s| parse_nonneg_f64(s)));
+    let (epoch_s, used_date_start) =
+        if let Some(t) = amap.get("DATE_START").and_then(|s| parse_nonneg_f64(s)) {
+            (Some(t), Some(true))
+        } else if let Some(t) = amap.get("DATE").and_then(|s| parse_nonneg_f64(s)) {
+            (Some(t), Some(false))
+        } else {
+            (None, None)
+        };
     let receiver_gain = amap.get("RG").and_then(|s| parse_pos_f64(s));
     let temperature_k = amap.get("TE").and_then(|s| parse_pos_f64(s));
     let num_scans = amap
@@ -213,13 +218,83 @@ pub fn parse_bruker_acqus_time_and_gain(acqus: &str, procs: Option<&str>) -> Bru
         .and_then(|s| s.parse::<i32>().ok())
         .filter(|v| (-MAX_NC_PROC_ABS..=MAX_NC_PROC_ABS).contains(v));
 
+    let aq_s = amap
+        .get("AQ")
+        .and_then(|s| parse_nonneg_f64(s))
+        .or_else(|| {
+            let td = amap.get("TD").and_then(|s| parse_pos_f64(s))?;
+            let sw_h = amap.get("SW_H").and_then(|s| parse_pos_f64(s))?;
+            Some((0.5 * td) / sw_h).filter(|v| v.is_finite() && *v >= 0.0)
+        });
+    let d1_s = amap
+        .get("D1")
+        .and_then(|s| parse_nonneg_f64(s))
+        .or_else(|| parse_bruker_d_array_element(acqus, 1));
+    let acquisition_duration_s = match (num_scans, aq_s, d1_s) {
+        (Some(ns), Some(aq), d1_opt) if ns > 0 => {
+            let dur = (ns as f64) * (aq + d1_opt.unwrap_or(0.0));
+            (dur.is_finite() && dur > 0.0).then_some(dur)
+        }
+        (Some(ns), None, Some(d1)) if ns > 0 => {
+            let dur = (ns as f64) * d1;
+            (dur.is_finite() && dur > 0.0).then_some(dur)
+        }
+        _ => None,
+    };
+
     BrukerAcqusMeta {
         epoch_s,
         receiver_gain,
         nc_proc,
         temperature_k,
         num_scans,
+        used_date_start,
+        acquisition_duration_s,
     }
+}
+
+/// Extract element `index` from a Bruker JCAMP array such as `##$D= (0..63)\n0 1.5 ...`.
+fn parse_bruker_d_array_element(text: &str, index: usize) -> Option<f64> {
+    let mut collecting = false;
+    let mut values = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if !collecting {
+            if let Some(rest) = t.strip_prefix("##$") {
+                if let Some((k, v)) = rest.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("D") {
+                        let vt = v.trim();
+                        if vt.starts_with('(') {
+                            collecting = true;
+                            if let Some((_, after_paren)) = vt.split_once(')') {
+                                for tok in after_paren.split_whitespace() {
+                                    if let Ok(val) = tok.parse::<f64>() {
+                                        values.push(val);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if t.starts_with("##") || t.starts_with("$$") {
+                break;
+            }
+            for tok in t.split_whitespace() {
+                if let Ok(val) = tok.parse::<f64>() {
+                    values.push(val);
+                }
+            }
+            if values.len() > index {
+                break;
+            }
+        }
+    }
+    values
+        .get(index)
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 /// Parse a Varian/Agilent `procpar` `pad` pre-acquisition delay array (seconds).
@@ -1241,10 +1316,32 @@ pub fn ingest_directory_series(
         }
 
         let all_have_epoch = loaded.iter().all(|(_, m)| m.epoch_s.is_some());
+        let has_date_start = loaded
+            .iter()
+            .any(|(_, m)| m.epoch_s.is_some() && m.used_date_start == Some(true));
+        let has_date_only = loaded
+            .iter()
+            .any(|(_, m)| m.epoch_s.is_some() && m.used_date_start == Some(false));
+        if all_have_epoch && has_date_start && has_date_only {
+            warnings.push(
+                "Mixed DATE_START and DATE-only Bruker acqus timestamps detected; relative timing may be shifted by acquisition duration".to_string(),
+            );
+        }
+        let effective_epoch = |m: &BrukerAcqusMeta| -> Option<f64> {
+            let e = m.epoch_s?;
+            if m.used_date_start == Some(true) {
+                if let Some(dur) = m.acquisition_duration_s {
+                    if dur.is_finite() && dur > 0.0 {
+                        return Some(e + 0.5 * dur);
+                    }
+                }
+            }
+            Some(e)
+        };
         let min_epoch = if all_have_epoch {
             loaded
                 .iter()
-                .filter_map(|(_, m)| m.epoch_s)
+                .filter_map(|(_, m)| effective_epoch(m))
                 .fold(f64::INFINITY, f64::min)
         } else {
             0.0
@@ -1260,7 +1357,7 @@ pub fn ingest_directory_series(
                 validate_grid_match(&ref_axis, &spec.axis, i)?;
             }
             let (time_s, time_source) = if all_have_epoch {
-                let epoch = meta.epoch_s.unwrap_or(min_epoch);
+                let epoch = effective_epoch(&meta).unwrap_or(min_epoch);
                 (
                     (epoch - min_epoch).max(0.0),
                     TimeAxisSource::BrukerAcqusDate,

@@ -346,7 +346,7 @@ fn kinetic_fit_recovers_all_six_models_accurately() {
         assert!(fit_fixed.converged);
         assert_rel_err(param_val(&fit_fixed, "k"), k, 0.005, "Hetero fixed k");
         assert_rel_err(param_val(&fit_fixed, "A0"), a0, 0.005, "Hetero fixed A0");
-        assert_eq!(fit_fixed.parameters.len(), 2);
+        assert_eq!(fit_fixed.parameters.len(), 3); // k, A0, P0 (since P is observed)
     }
 }
 
@@ -971,4 +971,370 @@ fn adversarial_inputs_return_explicit_errors() {
         },
     ])
     .is_err());
+}
+
+// ============================================================================
+// Phase 33 R2 Regression Tests (B1, B2, B5, N1, N2, N4)
+// ============================================================================
+
+#[test]
+fn b1_dead_time_offset_recovery_and_lack_of_fit_warning() {
+    let cfg = KineticFitConfig::default();
+    let dead_time = 300.0_f64;
+
+    // 1. Consecutive A -> I -> P with 300 s dead time (24 pts, 75 s spacing).
+    {
+        let k1 = 0.004_f64;
+        let k2 = 0.0016_f64;
+        let a0_true = 1.0_f64;
+        let times: Vec<f64> = (0..24).map(|i| dead_time + (i as f64) * 75.0).collect();
+        let a: Vec<f64> = times.iter().map(|&t| a0_true * (-k1 * t).exp()).collect();
+        let inter: Vec<f64> = times
+            .iter()
+            .map(|&t| a0_true * (k1 / (k2 - k1)) * ((-k1 * t).exp() - (-k2 * t).exp()))
+            .collect();
+        let p: Vec<f64> = times
+            .iter()
+            .enumerate()
+            .map(|(i, _)| a0_true - a[i] - inter[i])
+            .collect();
+        let table = make_table(
+            &times,
+            vec![
+                ("A", SpeciesRole::Reactant, a),
+                ("I", SpeciesRole::Intermediate, inter),
+                ("P", SpeciesRole::Product, p),
+            ],
+        );
+        let fit = fit_kinetic_model(&table, KineticModelKind::ConsecutiveFirstOrder, &cfg)
+            .expect("dead-time consecutive fit");
+        assert!(fit.converged);
+        assert_rel_err(param_val(&fit, "k1"), k1, 0.001, "B1 dead-time k1");
+        assert_rel_err(param_val(&fit, "k2"), k2, 0.001, "B1 dead-time k2");
+        assert!(
+            fit.r_squared > 0.999999,
+            "expected near-exact R², got {}",
+            fit.r_squared
+        );
+    }
+
+    // 2. FirstOrder A -> P with 300 s dead time recovers k within < 0.1%.
+    {
+        let k = 0.003_f64;
+        let a0_true = 2.0_f64;
+        let times: Vec<f64> = (0..24).map(|i| dead_time + (i as f64) * 75.0).collect();
+        let a: Vec<f64> = times.iter().map(|&t| a0_true * (-k * t).exp()).collect();
+        let p: Vec<f64> = a.iter().map(|&av| a0_true - av).collect();
+        let table = make_table(
+            &times,
+            vec![
+                ("A", SpeciesRole::Reactant, a),
+                ("P", SpeciesRole::Product, p),
+            ],
+        );
+        let fit = fit_kinetic_model(&table, KineticModelKind::FirstOrder, &cfg)
+            .expect("dead-time first-order fit");
+        assert!(fit.converged);
+        assert_rel_err(param_val(&fit, "k"), k, 0.001, "B1 FirstOrder dead-time k");
+        assert_rel_err(
+            param_val(&fit, "P0"),
+            a0_true * (1.0 - (-k * dead_time).exp()),
+            0.001,
+            "B1 FirstOrder dead-time P0",
+        );
+    }
+
+    // 3. Deliberate mis-specified model emits lack-of-fit warning (R² < 0.95 or rho1 > 0.55).
+    {
+        let k = 0.004_f64;
+        let a0 = 1.0_f64;
+        let times: Vec<f64> = (0..25).map(|i| (i as f64) * 60.0).collect();
+        let a: Vec<f64> = times.iter().map(|&t| a0 * (-k * t).exp()).collect();
+        let p: Vec<f64> = a.iter().map(|&av| a0 - av).collect();
+        let table = make_table(
+            &times,
+            vec![
+                ("A", SpeciesRole::Reactant, a),
+                ("P", SpeciesRole::Product, p),
+            ],
+        );
+        let bad_fit =
+            fit_kinetic_model(&table, KineticModelKind::ZeroOrder, &cfg).expect("misspecified");
+        assert!(
+            bad_fit
+                .warnings
+                .iter()
+                .any(|w| w.to_ascii_lowercase().contains("lack of fit")),
+            "expected lack-of-fit warning, got {:?}",
+            bad_fit.warnings
+        );
+    }
+}
+
+#[test]
+fn b2_common_observation_set_beats_phantom_intermediate_and_flags_bound_hit() {
+    let k = 0.002_f64;
+    let sigma = 0.005_f64;
+    let a0 = 1.0_f64;
+    let times: Vec<f64> = (0..25).map(|i| (i as f64) * 80.0).collect();
+    let mut rng = DetRng(0xBEEF_2026_0001);
+
+    let a: Vec<f64> = times
+        .iter()
+        .map(|&t| a0 * (-k * t).exp() + sigma * rng.next_normal())
+        .collect();
+    let p: Vec<f64> = times
+        .iter()
+        .map(|&t| a0 * (1.0 - (-k * t).exp()) + sigma * rng.next_normal())
+        .collect();
+    let phantom_i: Vec<f64> = (0..times.len())
+        .map(|_| sigma * rng.next_normal())
+        .collect();
+
+    let table = make_table(
+        &times,
+        vec![
+            ("A", SpeciesRole::Reactant, a),
+            ("I_noise", SpeciesRole::Intermediate, phantom_i),
+            ("P", SpeciesRole::Product, p),
+        ],
+    );
+    let candidates = [
+        KineticModelKind::ZeroOrder,
+        KineticModelKind::FirstOrder,
+        KineticModelKind::ReversibleFirstOrder,
+        KineticModelKind::ConsecutiveFirstOrder,
+        KineticModelKind::SecondOrderHomodimer,
+    ];
+    let (best, rows) = select_best_kinetic_model(&table, &candidates, &KineticFitConfig::default())
+        .expect("select_best_kinetic_model with phantom I");
+
+    assert_eq!(best.model, KineticModelKind::FirstOrder);
+    assert_eq!(rows[0].model, KineticModelKind::FirstOrder);
+    assert!((best.aicc - rows[0].aicc).abs() < 1e-12);
+    assert_eq!(best.observed.len(), 3, "common set must include A, I, P");
+    assert_eq!(best.observed[0].len() * 3, 75);
+
+    // Every parameter CI must remain finite.
+    for param in &best.parameters {
+        assert!(param.value.is_finite());
+        assert!(param.std_err.is_finite());
+        assert!(param.ci95_lo.is_finite());
+        assert!(param.ci95_hi.is_finite());
+    }
+
+    // Verify ConsecutiveFirstOrder on a phantom zero intermediate flags bound_hit/unidentifiable.
+    let zero_i_table = make_table(
+        &times,
+        vec![
+            (
+                "A",
+                SpeciesRole::Reactant,
+                times.iter().map(|&t| a0 * (-k * t).exp()).collect(),
+            ),
+            ("I_zero", SpeciesRole::Intermediate, vec![0.0; times.len()]),
+            (
+                "P",
+                SpeciesRole::Product,
+                times.iter().map(|&t| a0 * (1.0 - (-k * t).exp())).collect(),
+            ),
+        ],
+    );
+    let consec = fit_kinetic_model(
+        &zero_i_table,
+        KineticModelKind::ConsecutiveFirstOrder,
+        &KineticFitConfig::default(),
+    )
+    .expect("consec on zero I");
+    let k2_param = consec
+        .parameters
+        .iter()
+        .find(|p| p.name == "k2")
+        .expect("k2 param");
+    assert!(
+        k2_param.unidentifiable,
+        "expected k2 to be flagged unidentifiable on zero intermediate: {k2_param:?}"
+    );
+    if k2_param.value >= 34.5_f64.exp() {
+        assert!(k2_param.bound_hit, "expected bound_hit=true at clamp");
+    }
+    assert!(
+        consec
+            .warnings
+            .iter()
+            .any(|w| w.contains("k2") && w.contains("unidentifiable")),
+        "expected unidentifiable warning for k2, got {:?}",
+        consec.warnings
+    );
+}
+
+#[test]
+fn n1_fast_unresolved_rate_flagged_unidentifiable() {
+    let k1 = 0.002_f64;
+    let k2 = 5.0_f64;
+    let a0 = 1.0_f64;
+    let times: Vec<f64> = (0..20).map(|i| (i as f64) * 100.0).collect(); // dt = 100 s -> k2*dt = 500 > 3.0
+    let a: Vec<f64> = times.iter().map(|&t| a0 * (-k1 * t).exp()).collect();
+    let inter: Vec<f64> = times
+        .iter()
+        .map(|&t| a0 * (k1 / (k2 - k1)) * ((-k1 * t).exp() - (-k2 * t).exp()))
+        .collect();
+    let p: Vec<f64> = times
+        .iter()
+        .enumerate()
+        .map(|(i, _)| a0 - a[i] - inter[i])
+        .collect();
+    let table = make_table(
+        &times,
+        vec![
+            ("A", SpeciesRole::Reactant, a),
+            ("I", SpeciesRole::Intermediate, inter),
+            ("P", SpeciesRole::Product, p),
+        ],
+    );
+    let fit = fit_kinetic_model(
+        &table,
+        KineticModelKind::ConsecutiveFirstOrder,
+        &KineticFitConfig::default(),
+    )
+    .expect("fast k2 fit");
+    let k2_est = fit
+        .parameters
+        .iter()
+        .find(|p| p.name == "k2")
+        .expect("k2 estimate");
+    assert!(
+        k2_est.unidentifiable,
+        "expected k2=5.0 at dt=100s to be unidentifiable: {k2_est:?}"
+    );
+    assert!(k2_est.std_err.is_finite());
+    assert!(k2_est.ci95_lo.is_finite() && k2_est.ci95_hi.is_finite());
+    assert!(
+        fit.warnings.iter().any(|w| w.contains("k2")),
+        "expected warning mentioning k2, got {:?}",
+        fit.warnings
+    );
+}
+
+#[test]
+fn b5_second_order_consecutive_abip_recovers_synth_truth() {
+    use nmr_core::reaction_monitor::{synthesize_five_component_reaction, SyntheticReactionConfig};
+
+    let synth_cfg = SyntheticReactionConfig {
+        n_timepoints: 24,
+        duration_s: 1500.0,
+        n_points_ppm: 256,
+        ppm_max: 10.0,
+        ppm_min: 0.0,
+        obs_mhz: 400.0,
+        linewidth_hz: 1.5,
+        noise_sigma: 0.0,
+        seed: 7,
+        vary_receiver_gain: false,
+        ref_jitter_ppm: 0.0,
+    };
+    let k1 = 0.005_f64;
+    let k2 = 0.002_f64;
+    let (_series, truth) = synthesize_five_component_reaction(&synth_cfg, k1, k2);
+    assert_eq!(truth.model, KineticModelKind::SecondOrderConsecutiveAbip);
+
+    let table = make_table(
+        &truth.times_s,
+        vec![
+            ("A", SpeciesRole::Reactant, truth.concentrations[0].clone()),
+            ("B", SpeciesRole::Reactant, truth.concentrations[1].clone()),
+            (
+                "I",
+                SpeciesRole::Intermediate,
+                truth.concentrations[2].clone(),
+            ),
+            ("P", SpeciesRole::Product, truth.concentrations[3].clone()),
+        ],
+    );
+    let fit = fit_kinetic_model(
+        &table,
+        KineticModelKind::SecondOrderConsecutiveAbip,
+        &KineticFitConfig::default(),
+    )
+    .expect("abip fit");
+    assert!(fit.converged);
+    assert_rel_err(param_val(&fit, "k1"), k1, 0.01, "B5 ABIP k1");
+    assert_rel_err(param_val(&fit, "k2"), k2, 0.01, "B5 ABIP k2");
+    assert!(fit.r_squared > 0.999999);
+}
+
+#[test]
+fn n2_vtna_pchip_unequal_loadings_and_order_uncertainty() {
+    let true_order = 1.0_f64;
+    let k_obs = 0.05_f64;
+    let s0 = 1.0_f64;
+    let make_run = |label: &str, cat: f64, n_pts: usize, conv_tau: f64| {
+        let k_eff = k_obs * cat.powf(true_order);
+        let t_end = conv_tau / k_eff;
+        let times: Vec<f64> = (0..n_pts)
+            .map(|i| t_end * (i as f64) / ((n_pts - 1) as f64))
+            .collect();
+        let prod: Vec<f64> = times
+            .iter()
+            .map(|&t| s0 * (1.0 - (-k_eff * t).exp()))
+            .collect();
+        VtnaRun {
+            label: label.to_string(),
+            times_s: times,
+            catalyst_conc: vec![cat; n_pts],
+            product_or_substrate_conc: prod,
+        }
+    };
+    let order_grid: Vec<f64> = (0..=20).map(|i| i as f64 * 0.1).collect();
+
+    // 1. Unequal loadings (0.001 vs 0.1) on distinct sampling grids: PCHIP interpolation
+    //    produces exact order 1.0 with finite positive order_uncertainty.
+    let runs = vec![
+        make_run("cat_0.001", 0.001, 30, 3.0),
+        make_run("cat_0.1", 0.1, 23, 2.5),
+    ];
+    let res = analyze_vtna(&runs, &order_grid).expect("vtna unequal loadings");
+    assert!(
+        (res.best_order - true_order).abs() < 1e-9,
+        "VTNA unequal loadings expected 1.0, got {}",
+        res.best_order
+    );
+    assert!(res.best_r2 > 0.9999);
+    assert!(
+        res.order_uncertainty.is_some(),
+        "expected Some(order_uncertainty) for unequal loadings VTNA (best_rmse={})",
+        res.best_rmse
+    );
+
+    // 2. Identical normalized knot grid with zero noise: best_rmse == 0 -> order_uncertainty is None.
+    let runs_exact = vec![
+        make_run("cat_0.001_exact", 0.001, 30, 3.0),
+        make_run("cat_0.1_exact", 0.1, 30, 3.0),
+    ];
+    let res_exact = analyze_vtna(&runs_exact, &order_grid).expect("vtna exact knots");
+    assert!((res_exact.best_order - true_order).abs() < 1e-9);
+    if res_exact.best_rmse == 0.0 {
+        assert!(res_exact.order_uncertainty.is_none());
+    }
+
+    // 3. Noisy unequal loadings with realistic experimental scatter gives Some(order_uncertainty).
+    let mut rng = DetRng(0x55AA_1234);
+    let mut runs_noisy = vec![
+        make_run("cat_0.001_n", 0.001, 25, 3.0),
+        make_run("cat_0.1_n", 0.1, 25, 3.0),
+    ];
+    for r in &mut runs_noisy {
+        for (i, y) in r.product_or_substrate_conc.iter_mut().enumerate() {
+            if i > 0 {
+                *y = (*y + 0.005 * rng.next_normal()).clamp(0.0, s0);
+            }
+        }
+    }
+    let res_noisy = analyze_vtna(&runs_noisy, &order_grid).expect("vtna noisy unequal loadings");
+    assert!(
+        (res_noisy.best_order - true_order).abs() <= 0.1 + 1e-9,
+        "VTNA noisy unequal loadings expected ~1.0, got {}",
+        res_noisy.best_order
+    );
+    assert!(res_noisy.order_uncertainty.is_some());
 }

@@ -270,7 +270,7 @@ pub fn synthesize_five_component_reaction(
         warnings: Vec::new(),
     };
     let truth = SyntheticReactionGroundTruth {
-        model: KineticModelKind::ConsecutiveFirstOrder,
+        model: KineticModelKind::SecondOrderConsecutiveAbip,
         k1,
         k2,
         times_s,
