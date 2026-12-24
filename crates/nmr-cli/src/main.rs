@@ -8,6 +8,7 @@
 
 pub mod af_assign_cmd;
 pub mod af_validate_cmd;
+pub mod bme_cmd;
 pub mod chem_cmd;
 pub mod cofold_cmd;
 pub mod dag_cmd;
@@ -21,6 +22,7 @@ pub mod mcp_cmd;
 pub mod metabolomics_cmd;
 pub mod methyl_cmd;
 pub mod nmr1d_cmd;
+pub mod plan_cmd;
 pub mod predict_shifts_cmd;
 pub mod project_cmd;
 pub mod reaction_cmd;
@@ -222,13 +224,15 @@ fn usage() -> String {
        ferric benchmark-suite [--manifest data/benchmark/manifest.tsv] [--solver standard|evo-graph|bayes-sa] [--engine gpu|cpu] [--runs 16] [--steps 1500] [--missing 0.06] [--spurious 0.04] [--seed 0]\n\
        ferric real-benchmark  [--manifest data/benchmark/real_manifest.tsv] --split dev|heldout [--cohort <name>] [--discover-only] [--solver evo-graph|standard|bayes-sa] [--engine gpu|cpu] [--seeds 5] [--data-root data/private/bmrb] [--no-crop] [--lp] [--json-out <path>]\n\
        ferric fetch-bmrb      --id <bmrb_id> [--dest <dir>] [--dry-run] [--all-archives] [--max-bytes <bytes>]\n\
-       ferric process         --in <fid_dir> --out <path_or_dir> [--exp <EXP>] [--recipe <json>] [--crop-h 5.5:11.5] [--no-crop] [--lp] [--auto-phase] [--phase-x P0:P1] [--phase-y P0:P1] [--phase-z P0:P1] [--hilbert] [--nus-method fista|ist]\n\
+       ferric process         --in <fid_dir> --out <path_or_dir> [--exp <EXP>] [--recipe <json>] [--crop-h 5.5:11.5] [--no-crop] [--lp] [--auto-phase] [--phase-x P0:P1] [--phase-y P0:P1] [--phase-z P0:P1] [--hilbert] [--nus-method ist|fista|fidnet] [--fidnet-weights <bundle> --fidnet-sha256 <hex64>]\n\
        ferric e2e-benchmark   [--star data/fixtures/synthetic_ubiquitin.str] [--noise 1.0] [--seed 42]\n\
        ferric assign          [--peaks <peaks.tsv>] [--hsqc <path>] (--seq <SEQ|fasta|file.seq> | --star <ref.str>) [--first-seq-id <N> | --start-res <N>] --out <prefix> [--regime globular|idp-13c|idp-joint|paramagnetic] [--hncacb-polarity auto|cb-negative|cb-positive] [--roots all|hnco] [--cas X=path ...] [--af-structure <model.cif|pdb>] [--af-pae <pae.json>] [--noesy-15n <noesy.tsv|nef>] [--af-weight 0.65] [--af-clamp-nats 4.0] [--metal-ligands <SPEC>] [--r-bleach 11.0] [--pdb <model.pdb>] [--pcs <pcs.tsv>] [--temp-k 298.15] [--ph <f64>] [--con <path>] [--caco <path>] [--canco <path>] [--cbcacon <path>] [--cccon <path>] [--ncaco <path>] [--hncacon <path> ...] [--hncaconh <path>] [--solver evo-graph|standard|bayes-sa] [--engine auto|gpu|cpu] [--runs 16] [--steps 1500] [--assign-cost 0.0] [--no-auto-ref] [--locks <SPEC>] [--assigned-peaks-out <path>] [--sparky-peaks-dir <dir>] [--json-out <path>] [--nef-out <path>] [--report-out <path>] [--priors priors.json] [-v]\n\
        ferric propensity      --shifts <assigned.str|assigned.nef> [--temp-k 298.15] [--ph <f64>] [--format tsv|json] [-o <out_path>]\n\
        ferric torsions        --shifts <assigned.str|assigned.nef> -o <out.tsv|out.nef|out.json> [--include-chi1] [--exclude-pdb <ids>] [--exclude-bmrb <ids>] [--exclude-topology <id>]\n\
        ferric af-validate     --structure <model.cif|model.pdb> [--pae <pae.json>] --shifts <assigned.str|assigned.nef> [--s2 <modelfree.tsv>] [--fetch-uniprot <id> --cache-dir <dir>] [--exclude-pdb <ids>] [--exclude-bmrb <ids>] [-o <out.json|out.tsv|report.html>]\n\
-       ferric predict-shifts  --structure <model.cif|model.pdb> [--ph 6.5] [--temp-k 298.15] [--methyl-ilvmat] [--exclude-pdb <ids>] [--exclude-bmrb <ids>] [--exclude-topology <id>] [-o <out.str|out.nef|out.tsv|out.json>]\n\
+       ferric plan            (--fasta <seq.fasta> | --sequence <SEQ> | --structure <model.cif|pdb>) [--ph 6.5] [--temp-k 298.15] [--ionic-strength 0.15] [--field-mhz 600] [--labeling uniform|perdeuterated|methyl-ilvmat|c13-idp] [--json] [--out-ferric <plan.ferric>] [-o <out>]\n\
+       ferric bme             (--input <bme.json> | --demo) [--theta 1.0] [--lcurve] [--cv-folds <K>] [--json] [-o <out>]\n\
+       ferric predict-shifts  --structure <model.cif|model.pdb> [--ph 6.5] [--temp-k 298.15] [--ionic-strength 0.15] [--potenci-hybrid] [--legolas-weights <bundle> --legolas-sha256 <hex64>] [--methyl-ilvmat] [--exclude-pdb <ids>] [--exclude-bmrb <ids>] [--exclude-topology <id>] [-o <out.str|out.nef|out.tsv|out.json>]\n\\
        ferric cofold          (export | score) [options]  (see `ferric cofold --help`)\n\
        ferric score           --pred <pred.str> --truth <truth.str|table.txt> [--peaks <peaks.tsv>] [--assign-tsv <pred.tsv>] [--hc 0.8] [--no-auto-offset] [-v]\n\
        ferric simulate        --star <ref.str> --out <peaks.tsv> [--realistic] [--spectra-dir <dir>] [--experiments ...] [--seed 0]\n\
@@ -4865,6 +4869,13 @@ fn load_3d_auto(path: &Path, exp: &str) -> Result<Spectrum3D, String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NusMethodCli {
+    Ist,
+    Fista,
+    FidNet,
+}
+
 #[derive(Clone, Debug, Default)]
 struct FidCliOpts {
     recipe_path: Option<PathBuf>,
@@ -4876,7 +4887,9 @@ struct FidCliOpts {
     phase_y: Option<(f64, f64)>,
     phase_z: Option<(f64, f64)>,
     hilbert: bool,
-    nus_fista: Option<bool>,
+    nus_method: Option<NusMethodCli>,
+    fidnet_weights: Option<PathBuf>,
+    fidnet_sha256: Option<String>,
     no_axis_rescue: bool,
     allow_truncated_fid: bool,
 }
@@ -4914,14 +4927,85 @@ fn parse_phase_pair_arg(raw: &str, flag: &str) -> Result<(f64, f64), String> {
     Ok((p0, p1))
 }
 
-fn parse_nus_method_arg(raw: &str) -> Result<bool, String> {
+fn parse_nus_method_arg(raw: &str) -> Result<NusMethodCli, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "fista" => Ok(true),
-        "ist" => Ok(false),
+        "fista" => Ok(NusMethodCli::Fista),
+        "ist" => Ok(NusMethodCli::Ist),
+        "fidnet" => Ok(NusMethodCli::FidNet),
         other => Err(format!(
-            "unknown --nus-method {other:?}; expected fista or ist"
+            "unknown --nus-method {other:?}; expected ist, fista, or fidnet"
         )),
     }
+}
+
+fn validate_fidnet_sha256_hex(raw: &str) -> Result<String, String> {
+    let hex = raw.trim().to_ascii_lowercase();
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(
+            "invalid --fidnet-sha256 value: expected 64 hexadecimal SHA-256 characters".to_string(),
+        );
+    }
+    Ok(hex)
+}
+
+fn verify_fidnet_bundle_for_process(opts: &FidCliOpts, is_3d: bool) -> Result<(), String> {
+    if opts.fidnet_sha256.is_some() && opts.fidnet_weights.is_none() {
+        return Err("--fidnet-sha256 requires --fidnet-weights <bundle>".to_string());
+    }
+    if opts.nus_method != Some(NusMethodCli::FidNet) {
+        if opts.fidnet_weights.is_some() {
+            return Err("--fidnet-weights requires --nus-method fidnet".to_string());
+        }
+        return Ok(());
+    }
+    let weights_path = opts.fidnet_weights.as_deref().ok_or_else(|| {
+        "refusing --nus-method fidnet without a verified trained FIDNET-V1 bundle; pass --fidnet-weights <path> --fidnet-sha256 <64-hex> (no pretrained weights are bundled)"
+            .to_string()
+    })?;
+    let expected_sha = opts.fidnet_sha256.as_deref().ok_or_else(|| {
+        "refusing --fidnet-weights without --fidnet-sha256 <64-hex> (fail-closed SHA-256 verification required)"
+            .to_string()
+    })?;
+    let filename = weights_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "invalid --fidnet-weights filename".to_string())?;
+    nmr_core::lazy_model_loader::validate_bundle_filename(filename)
+        .map_err(|e| format!("invalid --fidnet-weights filename: {e}"))?;
+    let cache_dir = match weights_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let kind = if is_3d {
+        nmr_core::lazy_model_loader::LazyModelKind::FidNetNus3d
+    } else {
+        nmr_core::lazy_model_loader::LazyModelKind::FidNetNus2d
+    };
+    let model_id = if is_3d {
+        "fidnet-nus-3d-cli"
+    } else {
+        "fidnet-nus-2d-cli"
+    };
+    let mut registry = nmr_core::lazy_model_loader::LazyModelRegistry::new();
+    registry.register(nmr_core::fidnet::fidnet_lazy_bundle_spec(
+        model_id,
+        kind,
+        filename,
+        expected_sha,
+        "MIT",
+        "local-user-bundle",
+    ));
+    let _model = nmr_core::fidnet::load_fidnet_bundle_lazy_from_cache_dir(
+        &mut registry,
+        model_id,
+        cache_dir,
+        true,
+    )
+    .map_err(|e| format!("FID-Net lazy loader refused bundle: {e}"))?;
+    Err(
+        "verified trained FIDNET-V1 bundle loaded, but end-to-end FID-Net NUS dispatch into `ferric process` is not yet wired; use --nus-method ist or --nus-method fista"
+            .to_string(),
+    )
 }
 
 fn build_recipe_for_fid_2d(fid: &Fid2D, opts: &FidCliOpts) -> Result<ProcessingRecipe, String> {
@@ -4957,8 +5041,12 @@ fn build_recipe_for_fid_2d(fid: &Fid2D, opts: &FidCliOpts) -> Result<ProcessingR
     if opts.hilbert {
         recipe.set_hilbert(true);
     }
-    if let Some(fista) = opts.nus_fista {
-        recipe.set_nus_method_fista(fista);
+    if let Some(method) = opts.nus_method {
+        match method {
+            NusMethodCli::Fista => recipe.set_nus_method_fista(true),
+            NusMethodCli::Ist => recipe.set_nus_method_fista(false),
+            NusMethodCli::FidNet => verify_fidnet_bundle_for_process(opts, false)?,
+        }
     }
     if opts.no_axis_rescue {
         recipe.set_axis_rescue(false);
@@ -5004,8 +5092,12 @@ fn build_recipe_for_fid_3d(fid: &Fid3D, opts: &FidCliOpts) -> Result<ProcessingR
     if opts.hilbert {
         recipe.set_hilbert(true);
     }
-    if let Some(fista) = opts.nus_fista {
-        recipe.set_nus_method_fista(fista);
+    if let Some(method) = opts.nus_method {
+        match method {
+            NusMethodCli::Fista => recipe.set_nus_method_fista(true),
+            NusMethodCli::Ist => recipe.set_nus_method_fista(false),
+            NusMethodCli::FidNet => verify_fidnet_bundle_for_process(opts, true)?,
+        }
     }
     if opts.no_axis_rescue {
         recipe.set_axis_rescue(false);
@@ -5125,8 +5217,20 @@ fn cmd_process(args: &[String]) -> Result<(), String> {
             "--hilbert" => opts.hilbert = true,
             "--nus-method" => {
                 i += 1;
-                opts.nus_fista = Some(parse_nus_method_arg(
+                opts.nus_method = Some(parse_nus_method_arg(
                     args.get(i).ok_or("missing value for --nus-method")?,
+                )?);
+            }
+            "--fidnet-weights" => {
+                i += 1;
+                opts.fidnet_weights = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value for --fidnet-weights")?,
+                ));
+            }
+            "--fidnet-sha256" => {
+                i += 1;
+                opts.fidnet_sha256 = Some(validate_fidnet_sha256_hex(
+                    args.get(i).ok_or("missing value for --fidnet-sha256")?,
                 )?);
             }
             other => return Err(format!("unknown process flag {other:?}")),
@@ -5136,6 +5240,12 @@ fn cmd_process(args: &[String]) -> Result<(), String> {
 
     let in_p = in_dir.ok_or("process requires --in <fid_dir>")?;
     let out_p = out_path.ok_or("process requires --out <out_path_or_dir>")?;
+    if opts.nus_method == Some(NusMethodCli::FidNet)
+        || opts.fidnet_weights.is_some()
+        || opts.fidnet_sha256.is_some()
+    {
+        verify_fidnet_bundle_for_process(&opts, false)?;
+    }
     let ext_low = out_p
         .extension()
         .and_then(|s| s.to_str())
@@ -9841,6 +9951,8 @@ fn main() {
         "propensity" => cmd_propensity(&args[1..]),
         "torsions" => cmd_torsions(&args[1..]),
         "af-validate" => af_validate_cmd::run_af_validate_cli(&args[1..]),
+        "plan" => plan_cmd::run_plan_cli(&args[1..]),
+        "bme" => bme_cmd::run_bme_cli(&args[1..]),
         "predict-shifts" => predict_shifts_cmd::run_predict_shifts_cli(&args[1..]),
         "cofold" => cofold_cmd::run_cofold_cli(&args[1..]),
         "score" => cmd_score(&args[1..]),
