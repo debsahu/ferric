@@ -1217,7 +1217,7 @@ pub fn score_candidate_against_experiment(
     })
 }
 
-/// Normalize candidate log-likelihoods into calibrated posterior probabilities via
+/// Normalize candidate log-likelihoods into normalized posterior probabilities via
 /// log-sum-exp stabilization (`sum(p_i) == 1.0 ± 1e-12`) and assign deterministic ranks.
 pub fn normalize_candidate_posteriors(
     candidates: &mut [ElucidationCandidateScore],

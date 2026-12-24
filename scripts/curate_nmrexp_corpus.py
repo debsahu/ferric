@@ -565,7 +565,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--input",
         type=Path,
-        help="Input JSON array, JSONL, or native NMRexp CSV file (UTF-8 or GB18030)",
+        help=(
+            "Input JSON array, JSONL, or NMRexp CSV file (UTF-8 or GB18030). "
+            "CSV rows must additionally include an 'inchikey14' or 'inchikey' column "
+            "(raw Zenodo NMRexp CSVs carry SMILES/smiles_actual only and require external "
+            "InChI/RDKit key derivation before firewalling)."
+        ),
     )
     parser.add_argument(
         "--holdout-inchikeys",
