@@ -427,20 +427,50 @@ impl DualProblem {
         }
     }
 
-    fn grad_converged(&self, grad_tilde: &[f64], tol: f64) -> (bool, bool) {
-        let mut norm_scaled_sq = 0.0_f64;
+    /// Check dual convergence against either:
+    /// 1. scaled dual infinity-norm `grad_inf / (1.0 + grad_scale) <= tol`, or
+    /// 2. relative dual objective change `|gamma_new - gamma_old| / (1.0 + |gamma_old|) <= tol * 1e-2`
+    ///    while scaled gradient `<= tol.sqrt() * 1e-1`.
+    ///
+    /// Returns `(accepted, strict_stop)` where `strict_stop` additionally drives the unscaled
+    /// gradient below `max(tol, tol * max_sigma * 1e-4)` whenever representable in `f64`.
+    fn dual_converged(
+        &self,
+        grad_tilde: &[f64],
+        mean_f: &[f64],
+        lam_tilde: &[f64],
+        gamma_prev: Option<f64>,
+        gamma_curr: f64,
+        tol: f64,
+    ) -> (bool, bool) {
+        let mut grad_inf = 0.0_f64;
+        let mut grad_scale = 0.0_f64;
         let mut norm_unscaled_sq = 0.0_f64;
-        for (&gt, &s) in grad_tilde.iter().zip(self.sigmas.iter()) {
-            norm_scaled_sq += gt * gt;
+        for ((&gt, &mf), (&lt, &s)) in grad_tilde
+            .iter()
+            .zip(mean_f.iter())
+            .zip(lam_tilde.iter().zip(self.sigmas.iter()))
+        {
+            grad_inf = grad_inf.max(gt.abs());
+            grad_scale = grad_scale.max(mf.abs() + self.theta * lt.abs());
             let gu = gt * s;
             norm_unscaled_sq += gu * gu;
         }
+        let scaled_grad = grad_inf / (1.0 + grad_scale);
+        let grad_ok = scaled_grad <= tol;
+        let obj_ok = match gamma_prev {
+            Some(prev) if prev.is_finite() && gamma_curr.is_finite() => {
+                let rel_obj = (gamma_curr - prev).abs() / (1.0 + prev.abs());
+                rel_obj <= tol * 1e-2 && scaled_grad <= tol.sqrt() * 1e-1
+            }
+            _ => false,
+        };
+        let accepted = grad_ok || obj_ok;
         let max_sigma = self.sigmas.iter().copied().fold(1.0_f64, f64::max);
-        let scaled_ok = norm_scaled_sq.sqrt() <= tol;
         // Tight target drives unscaled gradient below tol as well whenever representable in f64.
         let unscaled_target = tol.max(tol * max_sigma * 1e-4);
         let unscaled_ok = norm_unscaled_sq.sqrt() <= unscaled_target;
-        (scaled_ok, scaled_ok && unscaled_ok)
+        (accepted, accepted && unscaled_ok)
     }
 
     fn avg_diagonal_hessian(&self, w: &[f64], mean_f: &[f64]) -> f64 {
@@ -548,7 +578,7 @@ fn solve_newton(prob: &DualProblem, tol: f64, max_iter: usize) -> SolveOutput {
         &mut mean_f,
         &mut grad,
     );
-    let (mut scaled_ok, mut full_ok) = prob.grad_converged(&grad, tol);
+    let (mut scaled_ok, mut full_ok) = prob.dual_converged(&grad, &mean_f, &lam, None, obj, tol);
     if full_ok {
         return SolveOutput {
             lam_tilde: lam,
@@ -563,6 +593,7 @@ fn solve_newton(prob: &DualProblem, tol: f64, max_iter: usize) -> SolveOutput {
     let mut stalled = false;
     for iter in 0..max_iter {
         iters = iter + 1;
+        let obj_prev = obj;
         prob.compute_hessian(&w, &mean_f, &mut hess);
         for (ng, &g) in neg_grad.iter_mut().zip(grad.iter()) {
             *ng = -g;
@@ -618,7 +649,8 @@ fn solve_newton(prob: &DualProblem, tol: f64, max_iter: usize) -> SolveOutput {
             alpha *= 0.5;
         }
 
-        let conv = prob.grad_converged(&grad, tol);
+        let conv =
+            prob.dual_converged(&grad, &mean_f, &lam, accepted.then_some(obj_prev), obj, tol);
         scaled_ok = conv.0;
         full_ok = conv.1;
         if full_ok {
@@ -687,7 +719,7 @@ fn solve_lbfgs_from(
         &mut mean_f,
         &mut grad,
     );
-    let (mut scaled_ok, full_ok) = prob.grad_converged(&grad, tol);
+    let (mut scaled_ok, full_ok) = prob.dual_converged(&grad, &mean_f, &lam, None, obj, tol);
     if full_ok {
         return SolveOutput {
             lam_tilde: lam,
@@ -800,6 +832,7 @@ fn solve_lbfgs_from(
             gamma = sy / yy;
         }
 
+        let obj_prev = obj;
         lam.copy_from_slice(&lam_next);
         grad.copy_from_slice(&grad_next);
         w.copy_from_slice(&w_next);
@@ -807,7 +840,7 @@ fn solve_lbfgs_from(
         mean_f.copy_from_slice(&mean_f_next);
         obj = obj_next;
 
-        let conv = prob.grad_converged(&grad, tol);
+        let conv = prob.dual_converged(&grad, &mean_f, &lam, Some(obj_prev), obj, tol);
         scaled_ok = conv.0;
         if conv.1 {
             break;

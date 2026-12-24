@@ -512,3 +512,101 @@ fn adversarial_validation_rejects_bad_inputs() {
     assert!(ensemble_karplus_3j_hnha(&[0.0, 1.0], &[0.6, 0.6]).is_err());
     assert!(ensemble_karplus_3j_hnha(&[0.0, 1.0], &[-0.2, 1.2]).is_err());
 }
+
+/// Exact 1D primal minimization of `KL([1 - w1, w1] || [0.5, 0.5]) + (1 / (2 * theta)) * chi2(w1)`
+/// using Brent-style golden-section search on `(0, 1)` to `< 1e-12` precision.
+fn exact_two_state_primal_w1(obs: &[BmeObservable], theta: f64) -> f64 {
+    let primal = |w1: f64| -> f64 {
+        let w0 = 1.0 - w1;
+        let kl = w0 * (w0 / 0.5).ln() + w1 * (w1 / 0.5).ln();
+        let chi2: f64 = obs
+            .iter()
+            .map(|o| {
+                let pred = w0 * o.conformer_preds[0] + w1 * o.conformer_preds[1];
+                let r = (pred - o.exp_value) / o.exp_sigma;
+                r * r
+            })
+            .sum();
+        kl + 0.5 * chi2 / theta
+    };
+    let phi = (5.0_f64.sqrt() - 1.0) * 0.5;
+    let mut a = 1e-12_f64;
+    let mut b = 1.0 - 1e-12_f64;
+    let mut c = b - phi * (b - a);
+    let mut d = a + phi * (b - a);
+    let mut fc = primal(c);
+    let mut fd = primal(d);
+    for _ in 0..160 {
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - phi * (b - a);
+            fc = primal(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + phi * (b - a);
+            fd = primal(d);
+        }
+    }
+    0.5 * (a + b)
+}
+
+#[test]
+fn convergence_and_exact_primal_match_across_theta_grid() {
+    let obs_newton = bimodal_two_state_observables();
+
+    // Build a >64 observable 2-state problem to exercise the L-BFGS code path as well.
+    let mut obs_lbfgs = Vec::with_capacity(80);
+    for k in 0..80 {
+        let base = &obs_newton[k % obs_newton.len()];
+        let scale = 1.0 + 0.05 * (k as f64);
+        obs_lbfgs.push(BmeObservable {
+            id: format!("{}_{k}", base.id),
+            kind: base.kind,
+            exp_value: base.exp_value * scale,
+            exp_sigma: base.exp_sigma * scale,
+            conformer_preds: base.conformer_preds.iter().map(|&v| v * scale).collect(),
+        });
+    }
+
+    for &theta in &[0.01, 0.1, 1.0, 10.0] {
+        let cfg = BmeConfig {
+            theta,
+            max_iter: 400,
+            tol: 1e-10,
+        };
+
+        let exact_n = exact_two_state_primal_w1(&obs_newton, theta);
+        let res_n = run_bme_reweighting(&obs_newton, None, &cfg).expect("Newton solve");
+        assert!(
+            res_n.converged,
+            "Newton failed to report converged=true at theta={theta} (iters={})",
+            res_n.iterations
+        );
+        assert_simplex_invariants(&res_n);
+        assert!(
+            (res_n.weights[1] - exact_n).abs() < 1e-5,
+            "Newton theta={theta}: w1={} vs exact={exact_n} (diff={:.2e})",
+            res_n.weights[1],
+            (res_n.weights[1] - exact_n).abs()
+        );
+
+        let exact_l = exact_two_state_primal_w1(&obs_lbfgs, theta);
+        let res_l = run_bme_reweighting(&obs_lbfgs, None, &cfg).expect("L-BFGS solve");
+        assert!(
+            res_l.converged,
+            "L-BFGS failed to report converged=true at theta={theta} (iters={})",
+            res_l.iterations
+        );
+        assert_simplex_invariants(&res_l);
+        assert!(
+            (res_l.weights[1] - exact_l).abs() < 1e-5,
+            "L-BFGS theta={theta}: w1={} vs exact={exact_l} (diff={:.2e})",
+            res_l.weights[1],
+            (res_l.weights[1] - exact_l).abs()
+        );
+    }
+}

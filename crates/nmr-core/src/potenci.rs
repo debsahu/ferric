@@ -199,57 +199,64 @@ fn validate_conditions(conditions: &PotenciConditions) -> Result<(), String> {
     Ok(())
 }
 
-/// Baseline DSS-referenced random-coil chemical shifts (`ncIDP` / Tamiola et al. 2010,
-/// Wishart et al. 1995 for `PRO` `15N`, adjusted to `pH 6.5`, `298.15 K`, `I = 0.15 M`).
+/// Baseline DSS-referenced random-coil chemical shifts (`ncIDP` / Tamiola et al. 2010 Table 1,
+/// aligned with `crate::idp_solver::ncidp_base_shifts` for `15N`, adjusted to `pH 6.5`,
+/// `298.15 K`, `I = 0.15 M`).
+///
+/// For `15N`, these baseline values follow the `ncIDP` convention where the preceding-residue
+/// correction `prev1_neighbor_corr('G').n15 = -0.95 ppm` maps `ncIDP(X) + Δ_{-1}(G)` onto
+/// Wishart et al. (1995) `GGXGG` peptide shifts (mean diff `-0.16 ppm`, RMSE `0.45 ppm`).
 fn baseline_coil_shifts(aa: char) -> ShiftVec {
     match aa {
-        'A' => ShiftVec::new(8.26, 123.80, 52.48, 19.07, 177.82, 4.32),
+        'A' => ShiftVec::new(8.26, 124.50, 52.48, 19.07, 177.82, 4.32),
         'R' => ShiftVec::new(8.26, 121.30, 56.02, 30.76, 176.35, 4.34),
-        'N' => ShiftVec::new(8.40, 118.90, 53.12, 38.74, 175.24, 4.74),
-        'D' => ShiftVec::new(8.32, 120.40, 54.22, 41.05, 176.32, 4.62),
-        'C' => ShiftVec::new(8.32, 118.80, 58.25, 28.02, 174.65, 4.55),
-        'Q' => ShiftVec::new(8.34, 119.90, 55.75, 29.35, 176.04, 4.34),
-        'E' => ShiftVec::new(8.38, 120.50, 56.62, 30.02, 176.62, 4.33),
-        'G' => ShiftVec::new(8.33, 109.10, 45.14, 0.00, 173.95, 3.97),
-        'H' => ShiftVec::new(8.38, 118.60, 55.52, 29.25, 174.85, 4.68),
-        'I' => ShiftVec::new(8.04, 120.20, 61.12, 38.68, 176.42, 4.17),
-        'L' => ShiftVec::new(8.18, 122.00, 55.12, 42.32, 177.55, 4.35),
-        'K' => ShiftVec::new(8.29, 121.10, 56.24, 32.95, 176.62, 4.32),
-        'M' => ShiftVec::new(8.28, 119.80, 55.42, 32.78, 176.28, 4.48),
-        'F' => ShiftVec::new(8.28, 120.50, 57.74, 39.55, 175.82, 4.62),
-        'P' => ShiftVec::new(0.00, 136.50, 63.28, 32.02, 177.26, 4.42),
-        'S' => ShiftVec::new(8.31, 115.90, 58.30, 63.76, 174.65, 4.47),
-        'T' => ShiftVec::new(8.16, 113.90, 61.78, 69.75, 174.72, 4.35),
-        'W' => ShiftVec::new(8.22, 121.40, 57.42, 29.58, 176.12, 4.66),
-        'Y' => ShiftVec::new(8.14, 120.40, 57.88, 38.75, 175.88, 4.55),
-        'V' => ShiftVec::new(8.06, 119.60, 62.22, 32.82, 176.32, 4.12),
+        'N' => ShiftVec::new(8.40, 119.00, 53.12, 38.74, 175.24, 4.74),
+        'D' => ShiftVec::new(8.32, 120.70, 54.22, 41.05, 176.32, 4.62),
+        'C' => ShiftVec::new(8.32, 119.80, 58.25, 28.02, 174.65, 4.55),
+        'Q' => ShiftVec::new(8.34, 120.30, 55.75, 29.35, 176.04, 4.34),
+        'E' => ShiftVec::new(8.38, 121.20, 56.62, 30.02, 176.62, 4.33),
+        'G' => ShiftVec::new(8.33, 109.70, 45.14, 0.00, 173.95, 3.97),
+        'H' => ShiftVec::new(8.38, 119.60, 55.52, 29.25, 174.85, 4.68),
+        'I' => ShiftVec::new(8.04, 121.20, 61.12, 38.68, 176.42, 4.17),
+        'L' => ShiftVec::new(8.18, 122.60, 55.12, 42.32, 177.55, 4.35),
+        'K' => ShiftVec::new(8.29, 121.60, 56.24, 32.95, 176.62, 4.32),
+        'M' => ShiftVec::new(8.28, 120.60, 55.42, 32.78, 176.28, 4.48),
+        'F' => ShiftVec::new(8.28, 120.90, 57.74, 39.55, 175.82, 4.62),
+        'P' => ShiftVec::new(0.00, 136.80, 63.28, 32.02, 177.26, 4.42),
+        'S' => ShiftVec::new(8.31, 116.50, 58.30, 63.76, 174.65, 4.47),
+        'T' => ShiftVec::new(8.16, 115.00, 61.78, 69.75, 174.72, 4.35),
+        'W' => ShiftVec::new(8.22, 121.70, 57.42, 29.58, 176.12, 4.66),
+        'Y' => ShiftVec::new(8.14, 120.80, 57.88, 38.75, 175.88, 4.55),
+        'V' => ShiftVec::new(8.06, 120.60, 62.22, 32.82, 176.32, 4.12),
         _ => ShiftVec::default(),
     }
 }
 
-/// Preceding (`i - 1`) nearest-neighbor shift corrections (Tamiola et al. 2010; Nielsen & Mulder 2018).
+/// Preceding (`i - 1`) nearest-neighbor shift corrections (Tamiola et al. 2010 Table 2;
+/// Nielsen & Mulder 2018), with `15N` aligned to the `ncIDP` reference frame matching
+/// `baseline_coil_shifts` and `crate::idp_solver::ncidp_prev_neighbor_delta` (unshifted).
 fn prev1_neighbor_corr(prev: char) -> ShiftVec {
     match prev {
-        'A' => ShiftVec::new(0.00, -0.35, 0.00, 0.00, 0.00, 0.00),
-        'R' => ShiftVec::new(0.02, 0.45, -0.05, 0.02, -0.04, 0.01),
-        'N' => ShiftVec::new(0.04, 0.55, -0.08, 0.03, -0.06, 0.02),
-        'D' => ShiftVec::new(0.03, 0.65, -0.07, 0.03, -0.05, 0.02),
-        'C' => ShiftVec::new(0.05, 0.70, -0.10, 0.04, -0.08, 0.02),
-        'Q' => ShiftVec::new(0.01, 0.35, -0.04, 0.02, -0.03, 0.01),
-        'E' => ShiftVec::new(0.02, 0.30, -0.04, 0.02, -0.03, 0.01),
+        'A' => ShiftVec::new(0.00, -0.55, 0.00, 0.00, 0.00, 0.00),
+        'R' => ShiftVec::new(0.02, 0.62, -0.05, 0.02, -0.04, 0.01),
+        'N' => ShiftVec::new(0.04, 0.42, -0.08, 0.03, -0.06, 0.02),
+        'D' => ShiftVec::new(0.03, 0.32, -0.07, 0.03, -0.05, 0.02),
+        'C' => ShiftVec::new(0.05, 0.80, -0.10, 0.04, -0.08, 0.02),
+        'Q' => ShiftVec::new(0.01, 0.62, -0.04, 0.02, -0.03, 0.01),
+        'E' => ShiftVec::new(0.02, 0.52, -0.04, 0.02, -0.03, 0.01),
         'G' => ShiftVec::new(0.04, -0.95, 0.05, -0.02, 0.08, 0.01),
-        'H' => ShiftVec::new(-0.02, 0.50, -0.08, 0.02, -0.06, -0.01),
-        'I' => ShiftVec::new(0.07, 2.15, -0.12, 0.05, -0.10, 0.02),
-        'L' => ShiftVec::new(-0.02, -0.15, -0.04, 0.01, -0.02, -0.01),
-        'K' => ShiftVec::new(0.01, 0.40, -0.05, 0.02, -0.04, 0.01),
-        'M' => ShiftVec::new(0.01, 0.25, -0.04, 0.01, -0.03, 0.00),
-        'F' => ShiftVec::new(-0.08, 0.85, -0.15, 0.04, -0.10, -0.05),
-        'P' => ShiftVec::new(0.03, 0.70, -0.10, 0.05, -0.08, 0.02),
-        'S' => ShiftVec::new(0.04, 0.80, -0.08, 0.03, -0.06, 0.02),
-        'T' => ShiftVec::new(0.06, 2.05, -0.11, 0.05, -0.09, 0.02),
-        'W' => ShiftVec::new(-0.10, 0.90, -0.16, 0.05, -0.12, -0.07),
-        'Y' => ShiftVec::new(-0.08, 0.82, -0.14, 0.04, -0.10, -0.05),
-        'V' => ShiftVec::new(0.07, 2.10, -0.12, 0.05, -0.10, 0.02),
+        'H' => ShiftVec::new(-0.02, 1.05, -0.08, 0.02, -0.06, -0.01),
+        'I' => ShiftVec::new(0.07, 2.85, -0.12, 0.05, -0.10, 0.02),
+        'L' => ShiftVec::new(-0.02, 0.68, -0.04, 0.01, -0.02, -0.01),
+        'K' => ShiftVec::new(0.01, 0.60, -0.05, 0.02, -0.04, 0.01),
+        'M' => ShiftVec::new(0.01, 0.60, -0.04, 0.01, -0.03, 0.00),
+        'F' => ShiftVec::new(-0.08, 1.42, -0.15, 0.04, -0.10, -0.05),
+        'P' => ShiftVec::new(0.03, 1.10, -0.10, 0.05, -0.08, 0.02),
+        'S' => ShiftVec::new(0.04, 0.20, -0.08, 0.03, -0.06, 0.02),
+        'T' => ShiftVec::new(0.06, 1.55, -0.11, 0.05, -0.09, 0.02),
+        'W' => ShiftVec::new(-0.10, 1.30, -0.16, 0.05, -0.12, -0.07),
+        'Y' => ShiftVec::new(-0.08, 1.50, -0.14, 0.04, -0.10, -0.05),
+        'V' => ShiftVec::new(0.07, 2.55, -0.12, 0.05, -0.10, 0.02),
         _ => ShiftVec::default(),
     }
 }
@@ -387,7 +394,9 @@ fn temperature_coeffs(aa: char) -> ShiftVec {
 ///
 /// Rejects empty sequences, non-standard amino-acid codes, non-finite or out-of-range
 /// `ph` outside `[0.0, 14.0]`, `temperature_k <= 0.0`, and `ionic_strength_m < 0.0`.
-/// Proline always reports `hn = None`; Glycine always reports `cb = None`.
+/// The N-terminal residue (`res_index == 0`) always reports `hn = None` and `n15 = None`
+/// (free α-amine is unobservable in `15N-HSQC`); Proline always reports `hn = None`;
+/// Glycine always reports `cb = None`.
 pub fn predict_potenci_coil_shifts(
     sequence: &str,
     conditions: &PotenciConditions,
@@ -437,15 +446,19 @@ pub fn predict_potenci_coil_shifts(
             s.add_scaled(N_TERM_DELTA, df);
         }
 
-        // 4. C-terminal α-carboxyl titration (`pKa0 = 3.55`, neutral acid -> `charge_product = +1.0`).
+        // 4. C-terminal α-carboxyl deprotonation shift relative to an internal peptide bond
+        // (`pKa0 = 3.55`, neutral acid -> `charge_product = +1.0`). Unlike sidechain baselines,
+        // `baseline_coil_shifts` represents an internal `-CO-NH-` amide rather than a free
+        // `-COO-`, so apply the full `f_deprot` shift directly (downfield `+4.50 ppm` on `15N`,
+        // `+4.00 ppm` on `C'`, `+1.20 ppm` on `CA`, upfield `-0.25 ppm` on `H^N` and `HA`,
+        // consistent with `struct_shifts.rs` and BMRB free C-termini).
         if i + 1 == len {
             const C_TERM_PKA0: f64 = 3.55;
-            const C_TERM_DELTA: ShiftVec = ShiftVec::new(0.25, -5.00, -1.50, 0.00, -3.20, 0.14);
+            const C_TERM_DEPROT_SHIFT: ShiftVec =
+                ShiftVec::new(-0.25, 4.50, 1.20, 0.00, 4.00, -0.25);
             let pka_eff = C_TERM_PKA0 + ionic_strength_pka_shift(1.0, conditions.ionic_strength_m);
-            let pka_ref = C_TERM_PKA0 + ionic_strength_pka_shift(1.0, REF_IONIC_STRENGTH_M);
-            let df = protonation_fraction(conditions.ph, pka_eff)
-                - protonation_fraction(REF_PH, pka_ref);
-            s.add_scaled(C_TERM_DELTA, df);
+            let f_deprot = 1.0 - protonation_fraction(conditions.ph, pka_eff);
+            s.add_scaled(C_TERM_DEPROT_SHIFT, f_deprot);
         }
 
         // 5. Linear temperature coefficients relative to `298.15 K`.
@@ -453,8 +466,9 @@ pub fn predict_potenci_coil_shifts(
             s.add_scaled(temperature_coeffs(aa), dt);
         }
 
-        let hn = (aa != 'P').then_some(s.hn);
-        let n15 = Some(s.n15);
+        // Free N-terminal α-amine (`i == 0`) is unobservable in `15N-HSQC`.
+        let hn = (i > 0 && aa != 'P').then_some(s.hn);
+        let n15 = (i > 0).then_some(s.n15);
         let ca = Some(s.ca);
         let cb = (aa != 'G').then_some(s.cb);
         let c_prime = Some(s.c_prime);
