@@ -8,7 +8,7 @@ Original clean-room architectural specification grounded in peer-reviewed NMR sp
 - **Symmetric Eigensolvers & Damped Nonlinear Least Squares**: Wilkinson, J. H. (*The Algebraic Eigenvalue Problem*, Clarendon Press, **1965**: Householder tridiagonalization + implicit QL with Wilkinson shift); Levenberg, K. (*Q. Appl. Math.* **1944**, 2, 164-168); Marquardt, D. W. (*SIAM J. Appl. Math.* **1963**, 11, 431-441); Golub, G. H.; Pereyra, V. (*SIAM J. Numer. Anal.* **1973**, 10, 413-432: variable projection of linear scale and baseline parameters).
 - **NMR Assignment & Ambiguity Standards**: Ulrich, E. L. et al. (BMRB / NMR-STAR v3.2, *J. Biomol. NMR* **2019**: resonance entities, ambiguity classes, and stereospecific non-overclaiming).
 
-**Goals**: Deliver an intuitive, offline, zero-dependency Pure-Rust workbench connecting (1) effortless 2D chemical drawing (`octet_canvas`) with live sub-10 ms debounced GNN+HOSE NMR prediction, (2) full $N$-spin signed-$J$ second-order quantum-mechanical multiplet fitting (recovering **relative** signs such as negative geminal ${}^2J$ and long-range ${}^nJ$ vs positive vicinal ${}^3J$ up to global $J \to -J$ gauge invariance where strongly coupled lineshapes break $\Delta\chi^2 \ge 4$, while flagging unidentifiable signs as $|J|$-only), (3) an auditable 3-layer cross-spectrum evidence graph with explicit swap sets, (4) interactive region-lasso selection -> MCP agent collaboration, and (5) self-contained clickable HTML + publication vector PDF assignment dossiers.
+**Goals**: Deliver an intuitive, offline, zero-dependency Pure-Rust workbench connecting (1) effortless 2D chemical drawing (`chem_canvas`) with live sub-10 ms debounced GNN+HOSE NMR prediction, (2) full $N$-spin signed-$J$ second-order quantum-mechanical multiplet fitting (recovering **relative** signs such as negative geminal ${}^2J$ and long-range ${}^nJ$ vs positive vicinal ${}^3J$ up to global $J \to -J$ gauge invariance where strongly coupled lineshapes break $\Delta\chi^2 \ge 4$, while flagging unidentifiable signs as $|J|$-only), (3) an auditable 3-layer cross-spectrum evidence graph with explicit swap sets, (4) interactive region-lasso selection -> MCP agent collaboration, and (5) self-contained clickable HTML + publication vector PDF assignment dossiers.
 
 **Non-Goals**: Modifying protein backbone scoring semantics in `docs/specs/03-assignment.md`, sending raw experimental data off-machine without user invocation, or adding GPL/AGPL dependencies.
 
@@ -52,7 +52,7 @@ Original clean-room architectural specification grounded in peer-reviewed NMR sp
    - **Molecular Targets (`MolecularTarget`) & Links (`AssignmentLink`, `AssignmentAlternativeSet`)**: Support `Exact`, `Collective`, and `Ambiguous` assignments plus mutually exclusive swap sets (e.g., unresolved diastereotopic `CH2` protons, geminal methyls, or competing regioisomers) without overclaiming unobservable stereochemistry.
 2. **Referential Integrity Validator**:
    - Deterministic `EvidenceGraph::validate()` enforces unique IDs, zero dangling IDs, finite shifts/`0..=1` confidences, non-duplicate swap-set candidates (`>= 2`), and mutual exclusion between active swap sets and `Exact` direct links on the same resonance or target.
-   - Safe mutators refuse non-cascade deletion of referenced entities; `from_octet_assignments` bridges directly from `octet_assign::AutoAssign1DResult`.
+   - Safe mutators refuse non-cascade deletion of referenced entities; `from_chem_assignments` bridges directly from `chem_assign::AutoAssign1DResult`.
 
 ---
 

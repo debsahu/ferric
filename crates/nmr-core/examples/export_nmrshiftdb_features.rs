@@ -8,7 +8,7 @@
 //! - Bemis, G. W.; Murcko, M. A. *J. Med. Chem.* **1996**, 39, 2887–2893 (2D molecular frameworks).
 //! - Jonas, E.; Kuhn, S. *J. Cheminform.* **2019**, 11, 50 & Hu, W. et al. *ICLR* **2020** (GINE).
 
-use nmr_core::octet_analyt::nmr_gnn::{
+use nmr_core::chem_analyt::nmr_gnn::{
     augment_v1_to_t25_1_features, augment_v1_to_v2_features, compute_murcko_scaffold_key,
     count_p1_6_ring_feature_diffs, solvent_name_from_index, solvent_to_index_for_model,
     solvent_to_physics, try_extract_nmr_graph_features, NmrGnnBundle, NmrGraphFeatures,
@@ -16,14 +16,12 @@ use nmr_core::octet_analyt::nmr_gnn::{
     NODE_FEAT_DIM, NODE_FEAT_DIM_V2, NODE_FEAT_DIM_V2_HBOND, SOLVENT_DIM, SOLVENT_NAMES,
     SOLVENT_PHYS_DIM, SOLVENT_PHYS_NAMES,
 };
-use nmr_core::octet_analyt::nmr_predict::{
+use nmr_core::chem_analyt::nmr_predict::{
     all_hose_codes, fnv1a_code_hash, perceive_topological_env, NmrNucleus, OnmrShiftTable,
     OnmrTables,
 };
-use nmr_core::octet_analyt::{is_metal_element, AnalytMol};
-use nmr_core::octet_mol::{
-    atomic_number_from_symbol, read_sdf, write_inchikey, Radical, SdfRecord,
-};
+use nmr_core::chem_analyt::{is_metal_element, AnalytMol};
+use nmr_core::chem_mol::{atomic_number_from_symbol, read_sdf, write_inchikey, Radical, SdfRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;

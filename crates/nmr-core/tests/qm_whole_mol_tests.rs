@@ -1,4 +1,4 @@
-//! Integration & Benchmark Suite for `octet_mol::symmetry` and `qm_whole_mol` (`T30.9` / `T30.10`).
+//! Integration & Benchmark Suite for `chem_mol::symmetry` and `qm_whole_mol` (`T30.9` / `T30.10`).
 //!
 //! # Literature & Synthetic Fixtures
 //! - Synthetic 1,4-cyclohexadiene `AA'AA''BB'BB''` homoallylic `3J`/`4J`/`5J` ring Hamiltonian
@@ -11,7 +11,7 @@
 
 use std::time::Instant;
 
-use nmr_core::octet_mol::{
+use nmr_core::chem_mol::{
     build_all_atom_symmetry_constraint_map, build_symmetry_constraint_map, parse_smiles, Atom,
     BondKind,
 };
@@ -1184,7 +1184,7 @@ fn test_detect_nuisance_singlet_masks_covers_all_canonical_solvents() {
 // Test 9 (W1): Diastereotopic CH2 Topicity & Chiral ABX Parameter Recovery
 // ============================================================================
 
-fn expand_mol_explicit_hs(mol: &nmr_core::octet_mol::Molecule) -> nmr_core::octet_mol::Molecule {
+fn expand_mol_explicit_hs(mol: &nmr_core::chem_mol::Molecule) -> nmr_core::chem_mol::Molecule {
     let mut out = mol.clone();
     for c in 0..mol.atoms.len() {
         let nh = mol.implicit_hydrogens(c);

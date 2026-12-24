@@ -16,7 +16,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::octet_assign::{is_carbon_nucleus, AutoAssign1DResult};
+use crate::chem_assign::{is_carbon_nucleus, AutoAssign1DResult};
 
 /// Supported 1D and 2D NMR experiment categories in an auditable evidence graph.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -782,7 +782,7 @@ impl EvidenceGraph {
     }
 
     /// Build a validated 1D [`EvidenceGraph`] directly from an [`AutoAssign1DResult`].
-    pub fn from_octet_assignments(
+    pub fn from_chem_assignments(
         assign: &AutoAssign1DResult,
         experiment_label: &str,
     ) -> Result<Self, EvidenceGraphError> {

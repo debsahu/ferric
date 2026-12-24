@@ -2078,10 +2078,10 @@ fn v0150_p1_3_and_p2_shared_1d_pipeline_solvent_lineshape_guard_and_sibling_isol
 
 #[test]
 fn test_jcamp_rejects_peak_table_resamples_uneven_xypoints_and_skips_short_blocks() {
+    use nmr_core::chem_analyt::jcamp_spec1d::{Spectrum1d as JcampBlock, SpectrumKind};
     use nmr_core::nmr1d::{
         load_jcamp_spectra_1d, load_jcamp_spectra_1d_with_warnings, spectrum1d_from_jcamp_block,
     };
-    use nmr_core::octet_analyt::jcamp_spec1d::{Spectrum1d as JcampBlock, SpectrumKind};
 
     // (a) Discrete PEAK TABLE block must be rejected clearly rather than placed on a fake even grid.
     let peak_table_only = "\

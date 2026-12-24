@@ -665,7 +665,7 @@ fn test_c8_c10_c12_c16_c18_and_phase21_provenance_concordance_pae_cache() {
 
 #[test]
 fn test_c18_headless_gesture_matrix_across_1d_strips_mol3d_and_octet() {
-    use nmr_gui::octet_canvas::OctetDrawPanel;
+    use nmr_gui::chem_canvas::ChemDrawPanel;
     use nmr_gui::stack1d_panel::render_stack1d_panel;
 
     let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
@@ -979,7 +979,7 @@ fn test_c18_headless_gesture_matrix_across_1d_strips_mol3d_and_octet() {
     }
 
     // ------------------------------------------------------------------------
-    // C) 3D Model (`Mol3dViewerPanel`) & Sketcher (`OctetDrawPanel`): plain Scroll zooms
+    // C) 3D Model (`Mol3dViewerPanel`) & Sketcher (`ChemDrawPanel`): plain Scroll zooms
     // ------------------------------------------------------------------------
     {
         let ref_data = read_star_str(SYNTH_UBQ_STR, None).expect("ubq");
@@ -1037,7 +1037,7 @@ fn test_c18_headless_gesture_matrix_across_1d_strips_mol3d_and_octet() {
             "Mol3D plain scroll must zoom camera"
         );
 
-        let mut octet = OctetDrawPanel::new();
+        let mut octet = ChemDrawPanel::new();
         let ctx_o = egui::Context::default();
         let mut oo0 = ctx_o.run_ui(
             egui::RawInput {

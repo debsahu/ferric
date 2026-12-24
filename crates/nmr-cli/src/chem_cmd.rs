@@ -16,29 +16,29 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nmr_core::octet_analyt::iupac_naming::{iupac_name_to_mol, mol_to_iupac_name};
-use nmr_core::octet_analyt::jcamp_spec1d::{
+use nmr_core::chem_analyt::iupac_naming::{iupac_name_to_mol, mol_to_iupac_name};
+use nmr_core::chem_analyt::jcamp_spec1d::{
     synthesize_1d_nmr, write_jcamp_nmr, JcampCompression, Synthesize1dOptions,
 };
-use nmr_core::octet_analyt::mass_props::compute_phys_chem_props;
-use nmr_core::octet_analyt::nmr_gnn::{
+use nmr_core::chem_analyt::mass_props::compute_phys_chem_props;
+use nmr_core::chem_analyt::nmr_gnn::{
     solvent_name_from_index, solvent_to_index, solvent_to_physics, try_extract_nmr_graph_features,
     NmrGnnError, NmrGraphFeatures, TrainScaffoldTable, MAX_ATOMS,
 };
-use nmr_core::octet_analyt::nmr_predict::{
+use nmr_core::chem_analyt::nmr_predict::{
     all_hose_codes, fnv1a_code_hash, parse_predictor_mode, perceive_topological_env,
     try_predict_nmr_both_with_options_and_scaffolds, try_predict_nmr_with_options_and_scaffolds,
     NmrGnnEnsemble, NmrNucleus, NmrPredictOptions, NmrPrediction, NmrPredictorMode, OnmrShiftTable,
     OnmrTables, ShiftSource,
 };
-use nmr_core::octet_analyt::{is_metal_element, AnalytMol};
-use nmr_core::octet_mol::{
+use nmr_core::chem_analyt::{is_metal_element, AnalytMol};
+use nmr_core::chem_mol::{
     atomic_number_from_symbol, build_peptide_2d, clean_2d, expand_abbreviations, kekulize,
     parse_condensed_formula, parse_inchi, parse_smiles, perceive_cip, read_mol, read_sdf,
     write_canonical_smiles, write_inchi, write_inchikey, write_mol_v2000, write_sdf, ChemDocument,
     Molecule, Radical, SdfRecord,
 };
-use nmr_core::octet_render::{
+use nmr_core::chem_render::{
     render_scene_pdf, render_scene_png, render_scene_svg, DocumentStyle, JournalStyle, RenderScene,
 };
 use serde::Serialize;

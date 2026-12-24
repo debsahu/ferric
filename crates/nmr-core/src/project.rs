@@ -3287,7 +3287,7 @@ fn build_small_mol_starter(
                 "h1_field_mhz": field_mhz,
                 "smiles": smiles,
                 "solvent": solvent,
-                "field_mhz": crate::octet_assign::c13_frequency_mhz(field_mhz),
+                "field_mhz": crate::chem_assign::c13_frequency_mhz(field_mhz),
                 "n_points": 16384
             }),
         },

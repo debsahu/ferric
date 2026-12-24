@@ -2,7 +2,7 @@
 //! manual click-to-swap / lock override, and ACS characterization formatter with atom labels.
 //!
 //! Provenance:
-//! Original clean-room implementation for FERRIC (`nmr-core::octet_assign`) using exact
+//! Original clean-room implementation for FERRIC (`nmr-core::chem_assign`) using exact
 //! minimum-cost bipartite matching (Hungarian algorithm) over a composite chemical-shift,
 //! integral, and multiplet-pattern cost matrix:
 //! - Kuhn, H. W. (1955). "The Hungarian method for the assignment problem."
@@ -16,9 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::chem_analyt::nmr_predict::{NmrNucleus, NmrPrediction, NmrSignal};
+use crate::chem_render::{SceneSpectrum1D, SpectrumSignal1D};
 use crate::csp::hungarian_min_cost_assignment;
-use crate::octet_analyt::nmr_predict::{NmrNucleus, NmrPrediction, NmrSignal};
-use crate::octet_render::{SceneSpectrum1D, SpectrumSignal1D};
 
 /// Ratio of `¹³C` to `¹H` nuclear gyromagnetic ratios (`γ_13C / γ_1H ≈ 0.25145`).
 pub const C13_TO_H1_LARMOR_RATIO: f64 = 0.251_45;

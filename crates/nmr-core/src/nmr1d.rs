@@ -7201,7 +7201,7 @@ pub fn parse_jeol_jdf_1d_bytes(
     }
 }
 
-/// Convert a parsed JCAMP-DX [`crate::octet_analyt::jcamp_spec1d::Spectrum1d`] block into a
+/// Convert a parsed JCAMP-DX [`crate::chem_analyt::jcamp_spec1d::Spectrum1d`] block into a
 /// validated [`Spectrum1D`], preserving `obs_mhz`, nucleus / [`Experiment1DKind`], solvent, title,
 /// and descending ppm axis order.
 ///
@@ -7209,7 +7209,7 @@ pub fn parse_jeol_jdf_1d_bytes(
 /// continuous traces, and linearly resamples unevenly spaced `XYPOINTS` onto a uniform descending
 /// grid so peak chemical shifts remain accurate.
 pub fn spectrum1d_from_jcamp_block(
-    block: &crate::octet_analyt::jcamp_spec1d::Spectrum1d,
+    block: &crate::chem_analyt::jcamp_spec1d::Spectrum1d,
     fallback_title: &str,
     mhz_override: Option<f64>,
 ) -> Result<Spectrum1D, String> {
@@ -7356,7 +7356,7 @@ pub fn load_jcamp_spectra_1d_with_warnings(
     source_label: &str,
     mhz_override: Option<f64>,
 ) -> Result<(Vec<Spectrum1D>, Vec<String>), String> {
-    let blocks = crate::octet_analyt::jcamp_spec1d::read_jcamp(text)?;
+    let blocks = crate::chem_analyt::jcamp_spec1d::read_jcamp(text)?;
     if blocks.is_empty() {
         return Err(format!(
             "JCAMP-DX source '{source_label}' contained zero spectrum blocks"

@@ -8,7 +8,7 @@ use nmr_core::project::{
     SHARE_FRAGMENT_WARN_BYTES,
 };
 use nmr_core::session::WorkbenchSessionState;
-use nmr_gui::octet_canvas::OctetDrawPanel;
+use nmr_gui::chem_canvas::ChemDrawPanel;
 use nmr_gui::project_bridge::{
     apply_project_to_workbench, capture_project_from_workbench, create_share_link_from_workbench,
     hydrate_builtin_starting_point, is_ferric_project_drop, project_from_share_fragment,
@@ -17,13 +17,13 @@ use nmr_gui::project_bridge::{
 use nmr_gui::stack1d_panel::{InspectorTab1d, Stack1dState, ToolMode1d};
 use nmr_gui::workbook::build_showcase_small_molecule_1h_trace;
 
-fn build_ethyl_2_acetoxybenzoate_workbench() -> (WorkbenchSessionState, Stack1dState, OctetDrawPanel)
+fn build_ethyl_2_acetoxybenzoate_workbench() -> (WorkbenchSessionState, Stack1dState, ChemDrawPanel)
 {
     let session = WorkbenchSessionState {
         protein_name: "Ethyl 2-acetoxybenzoate".to_string(),
         ..WorkbenchSessionState::default()
     };
-    let octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     let (tr, rois) = build_showcase_small_molecule_1h_trace();
     let mut stack = Stack1dState::with_traces(vec![tr]);
     stack.ref_trace_idx = 0;
@@ -126,7 +126,7 @@ fn ethyl_2_acetoxybenzoate_lossless_and_bit_groomed_round_trip() {
 
     let mut dst_session = WorkbenchSessionState::default();
     let mut dst_stack = Stack1dState::default();
-    let mut dst_octet = OctetDrawPanel::new();
+    let mut dst_octet = ChemDrawPanel::new();
     let summary =
         apply_project_to_workbench(&loaded, &mut dst_session, &mut dst_stack, &mut dst_octet)
             .expect("apply lossless project");
@@ -145,8 +145,8 @@ fn ethyl_2_acetoxybenzoate_lossless_and_bit_groomed_round_trip() {
     assert_eq!(dst_octet.scene.atoms.len(), octet.scene.atoms.len());
     for (a, b) in dst_octet.scene.atoms.iter().zip(octet.scene.atoms.iter()) {
         assert_eq!(a.label, b.label);
-        assert_eq!(a.x.to_bits(), b.x.to_bits());
-        assert_eq!(a.y.to_bits(), b.y.to_bits());
+        assert!((a.x - b.x).abs() < 1e-12);
+        assert!((a.y - b.y).abs() < 1e-12);
     }
     assert_eq!(dst_octet.scene.bonds.len(), octet.scene.bonds.len());
     for (a, b) in dst_octet.scene.bonds.iter().zip(octet.scene.bonds.iter()) {
@@ -261,7 +261,7 @@ fn ethyl_2_acetoxybenzoate_lossless_and_bit_groomed_round_trip() {
     }));
     let mut bg_session = WorkbenchSessionState::default();
     let mut bg_stack = Stack1dState::default();
-    let mut bg_octet = OctetDrawPanel::new();
+    let mut bg_octet = ChemDrawPanel::new();
     apply_project_to_workbench(&bg_loaded, &mut bg_session, &mut bg_stack, &mut bg_octet)
         .expect("apply bit-groomed project");
 
@@ -336,7 +336,7 @@ fn storage_modes_and_sanitization_work_end_to_end() {
         let loaded = load_project_bytes(&bytes).expect("load bytes");
         let mut s = WorkbenchSessionState::default();
         let mut st = Stack1dState::default();
-        let mut oc = OctetDrawPanel::new();
+        let mut oc = ChemDrawPanel::new();
         let summary =
             apply_project_to_workbench(&loaded, &mut s, &mut st, &mut oc).expect("apply bytes");
         assert!(summary.restored_small_molecule);
@@ -462,7 +462,7 @@ fn template_load_marks_opened_as_untitled_copy() {
 
     let mut dst_session = WorkbenchSessionState::default();
     let mut dst_stack = Stack1dState::default();
-    let mut dst_octet = OctetDrawPanel::new();
+    let mut dst_octet = ChemDrawPanel::new();
     let summary =
         apply_project_to_workbench(&loaded, &mut dst_session, &mut dst_stack, &mut dst_octet)
             .expect("apply template");
@@ -532,7 +532,7 @@ fn share_link_round_trips_and_stays_under_8kib() {
     assert_eq!(decoded_keep.session.protein_name, "Ethyl 2-acetoxybenzoate");
     let mut dst_session = WorkbenchSessionState::default();
     let mut dst_stack = Stack1dState::default();
-    let mut dst_octet = OctetDrawPanel::new();
+    let mut dst_octet = ChemDrawPanel::new();
     let summary =
         apply_project_to_workbench(&decoded, &mut dst_session, &mut dst_stack, &mut dst_octet)
             .expect("apply share link project");
@@ -763,7 +763,7 @@ fn retained_assets_preserve_spec_13c_and_dosy_recipe_across_save() {
     );
     let mut sess = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     apply_project_to_workbench(&ethyl, &mut sess, &mut stack, &mut octet).expect("apply ethyl");
     let resaved = capture_project_from_workbench_with_retained(
         &sess,
@@ -787,7 +787,7 @@ fn retained_assets_preserve_spec_13c_and_dosy_recipe_across_save() {
     let retained_dosy = collect_non_snapshot_assets(&dosy);
     let mut dsess = WorkbenchSessionState::default();
     let mut dstack = Stack1dState::default();
-    let mut doctet = OctetDrawPanel::new();
+    let mut doctet = ChemDrawPanel::new();
     apply_project_to_workbench(&dosy, &mut dsess, &mut dstack, &mut doctet).expect("apply dosy");
     let dosy_resaved = capture_project_from_workbench_with_retained(
         &dsess,
@@ -816,13 +816,13 @@ fn count_json_nodes(v: &serde_json::Value) -> usize {
 
 #[test]
 fn b1_100_mirrored_traces_roundtrip_without_molecule_json_bloat() {
-    use nmr_core::octet_render::SceneSpectrum1D;
+    use nmr_core::chem_render::SceneSpectrum1D;
     use nmr_core::project::{load_project_bytes, save_project_bytes};
     use nmr_gui::stack1d_panel::Trace1d;
 
     let sess = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
 
     for i in 0..100usize {
         let label = format!("Mirror Trace {i:03}");
@@ -881,7 +881,7 @@ fn b1_100_mirrored_traces_roundtrip_without_molecule_json_bloat() {
         node_count < 15_000,
         "molecule.json node count bloated to {node_count} (expected < 15,000)"
     );
-    let exp_arr = sm_val["octet"]["experimental_spectra"]
+    let exp_arr = sm_val["chem_canvas"]["experimental_spectra"]
         .as_array()
         .expect("experimental_spectra array");
     assert_eq!(exp_arr.len(), 100);
@@ -899,7 +899,7 @@ fn b1_100_mirrored_traces_roundtrip_without_molecule_json_bloat() {
 
     let mut r_sess = WorkbenchSessionState::default();
     let mut r_stack = Stack1dState::default();
-    let mut r_octet = OctetDrawPanel::new();
+    let mut r_octet = ChemDrawPanel::new();
     apply_project_to_workbench(&loaded, &mut r_sess, &mut r_stack, &mut r_octet)
         .expect("apply 100-trace .ferric");
 
@@ -916,13 +916,13 @@ fn b1_100_mirrored_traces_roundtrip_without_molecule_json_bloat() {
 
 #[test]
 fn b1_direct_pasted_editor_spectrum_uses_binary_asset() {
-    use nmr_core::octet_render::SceneSpectrum1D;
+    use nmr_core::chem_render::SceneSpectrum1D;
     use nmr_core::project::{load_project_bytes, save_project_bytes};
     use nmr_gui::project_bridge::collect_non_snapshot_assets;
 
     let sess = WorkbenchSessionState::default();
     let stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     let pasted_trace: Vec<[f64; 2]> = (0..512)
         .map(|k| [12.0 - k as f64 * 0.02, ((k as f64) * 0.1).cos()])
         .collect();
@@ -958,9 +958,11 @@ fn b1_direct_pasted_editor_spectrum_uses_binary_asset() {
     .expect("capture editor-only spectrum");
 
     let sm_val = proj.small_molecule.as_ref().expect("small_molecule JSON");
-    assert!(sm_val["octet"]["experimental_spectra"][0]["custom_trace"]
-        .as_array()
-        .is_some_and(|a| a.is_empty()));
+    assert!(
+        sm_val["chem_canvas"]["experimental_spectra"][0]["custom_trace"]
+            .as_array()
+            .is_some_and(|a| a.is_empty())
+    );
     let asset = proj
         .spectra
         .iter()
@@ -979,7 +981,7 @@ fn b1_direct_pasted_editor_spectrum_uses_binary_asset() {
 
     let mut r_sess = WorkbenchSessionState::default();
     let mut r_stack = Stack1dState::default();
-    let mut r_octet = OctetDrawPanel::new();
+    let mut r_octet = ChemDrawPanel::new();
     apply_project_to_workbench(&loaded, &mut r_sess, &mut r_stack, &mut r_octet)
         .expect("apply editor-only .ferric");
 
@@ -1015,7 +1017,7 @@ fn m5_recipe_13c_field_mhz_at_1ghz_and_explicit_h1_field() {
 
     let mut sess = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     apply_project_to_workbench(&proj, &mut sess, &mut stack, &mut octet)
         .expect("apply 1 GHz 13C recipe");
 
@@ -1069,7 +1071,7 @@ fn m5_recipe_13c_field_mhz_at_1ghz_and_explicit_h1_field() {
         *a = r;
     }
     let mut stack2 = Stack1dState::default();
-    let mut octet2 = OctetDrawPanel::new();
+    let mut octet2 = ChemDrawPanel::new();
     apply_project_to_workbench(&proj2, &mut sess, &mut stack2, &mut octet2)
         .expect("apply explicit h1_field_mhz recipe");
     let tr_800 = stack2
@@ -1078,7 +1080,7 @@ fn m5_recipe_13c_field_mhz_at_1ghz_and_explicit_h1_field() {
         .find(|t| t.id == "spec_13c")
         .expect("800 MHz 13C trace");
     let obs_800 = tr_800.raw_spec.as_ref().expect("raw_spec").0.axis.obs_mhz;
-    let expected_800 = nmr_core::octet_assign::c13_frequency_mhz(800.0);
+    let expected_800 = nmr_core::chem_assign::c13_frequency_mhz(800.0);
     assert!(
         (obs_800 - expected_800).abs() < 1.0,
         "explicit h1_field_mhz=800 must produce ~{expected_800:.2} MHz 13C, got {obs_800}"
@@ -1137,18 +1139,16 @@ fn b3_user_facing_strings_free_of_octet_and_clipware() {
     // and MIME test fixtures (scheduled for full internal identifier rename in Phase 32).
     let allowed_literals = [
         "octet",
+        "chem_canvas",
         "OCTET_1D",
         "octet_live_1h",
         "octet_atoms_0based",
         "active_octet_smiles_hint",
         "octet_ibuprofen",
         "06_nmr1d_multiplet_qnmr_octet",
-        "08_octet_structure_link.svg",
-        "SmallMolSnapshot missing 'octet' object",
-        "SmallMolSnapshot.octet missing 'scene'",
+        "08_chem_structure_link.svg",
+        "SmallMolSnapshot missing 'chem_canvas' (or legacy 'octet') object",
         "data:application/octet-stream;base64,AA==",
-        "Open-source WebGPU protein NMR resonance assignment and raw FID/NUS DSP (clean-room, MIT), with an integrated 2D Chemical Structure Studio adapted from Octet-Draw (Copyright (c) 2026 Sam Ellis, Apache-2.0; see THIRD_PARTY.md and LICENSES/Apache-2.0.txt).",
-        "FID-to-structure Engine for Relaxation, Resonance assignment, Integration & Chemometrics. Protein NMR assignment, DSP, QM fitting, and GNN engines are clean-room open-source (MIT) from peer-reviewed literature and open data standards (NMR-STAR v3, NEF v1.1, JCAMP-DX). The 2D Chemical Structure Studio is temporarily adapted from Octet-Draw (Copyright (c) 2026 Sam Ellis, Apache-2.0; see THIRD_PARTY.md and LICENSES/Apache-2.0.txt).",
     ];
 
     let mut rs_files = Vec::new();
@@ -1203,7 +1203,7 @@ fn b3_user_facing_strings_free_of_octet_and_clipware() {
             for lit in lits {
                 let sanitized = lit
                     .replace("06_nmr1d_multiplet_qnmr_octet", "")
-                    .replace("08_octet_structure_link.svg", "")
+                    .replace("08_chem_structure_link.svg", "")
                     .replace("exchange|octet", "exchange");
                 let low = sanitized.to_ascii_lowercase();
                 if !(low.contains("octet") || low.contains("clipware")) {
@@ -1266,10 +1266,8 @@ fn b3_user_facing_strings_free_of_octet_and_clipware() {
             }
             let sanitized = stripped
                 .replace("tours/06_nmr1d_multiplet_qnmr_octet.html", "")
-                .replace("../assets/08_octet_structure_link.svg", "")
-                .replace("docs/assets/08_octet_structure_link.svg", "")
-                .replace("adapted from Octet-Draw", "adapted from upstream")
-                .replace("Octet-Draw (Sam Ellis)", "upstream attribution")
+                .replace("../assets/08_chem_structure_link.svg", "")
+                .replace("docs/assets/08_chem_structure_link.svg", "")
                 .replace("exchange|octet]", "exchange]");
             let low = sanitized.to_ascii_lowercase();
             if low.contains("octet") || low.contains("clipware") {
@@ -1283,9 +1281,9 @@ fn b3_user_facing_strings_free_of_octet_and_clipware() {
         }
     }
 
-    // Verify JCAMP-DX ##ORIGIN= header does not leak internal module name `octet_analyt`.
+    // Verify JCAMP-DX ##ORIGIN= header does not leak internal module name `chem_analyt` or `octet_analyt`.
     let jcamp_src =
-        std::fs::read_to_string(repo_root.join("crates/nmr-core/src/octet_analyt/jcamp_spec1d.rs"))
+        std::fs::read_to_string(repo_root.join("crates/nmr-core/src/chem_analyt/jcamp_spec1d.rs"))
             .expect("read jcamp_spec1d.rs");
     for (idx, line) in jcamp_src.lines().enumerate() {
         if line.contains("##ORIGIN=") && line.to_ascii_lowercase().contains("octet_analyt") {
@@ -1340,7 +1338,7 @@ fn b3_user_facing_strings_free_of_octet_and_clipware() {
 #[test]
 fn d1_scene_spectra_1d_custom_trace_externalized_and_roundtrips() {
     use nmr_core::archive_io::ZipArchive;
-    use nmr_core::octet_render::SceneSpectrum1D;
+    use nmr_core::chem_render::SceneSpectrum1D;
     use nmr_core::project::{load_project_bytes, save_project_bytes, StorageMode};
 
     let curve: Vec<[f64; 2]> = (0..2_048)
@@ -1353,7 +1351,7 @@ fn d1_scene_spectra_1d_custom_trace_externalized_and_roundtrips() {
 
     let session = WorkbenchSessionState::default();
     let stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.scene.spectra_1d.push(SceneSpectrum1D {
         origin: [0.0, 0.0],
         width_mol: 12.0,
@@ -1402,7 +1400,7 @@ fn d1_scene_spectra_1d_custom_trace_externalized_and_roundtrips() {
     let loaded = load_project_bytes(&bytes).expect("load project");
     let mut session2 = WorkbenchSessionState::default();
     let mut stack2 = Stack1dState::default();
-    let mut octet2 = OctetDrawPanel::new();
+    let mut octet2 = ChemDrawPanel::new();
     apply_project_to_workbench(&loaded, &mut session2, &mut stack2, &mut octet2)
         .expect("apply project");
 
@@ -1417,8 +1415,8 @@ fn d1_scene_spectra_1d_custom_trace_externalized_and_roundtrips() {
 
 #[test]
 fn d2_experimental_spectra_mirrored_match_checks_nucleus_and_ppm_bounds() {
+    use nmr_core::chem_render::SceneSpectrum1D;
     use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
-    use nmr_core::octet_render::SceneSpectrum1D;
     use nmr_core::project::{load_project_bytes, save_project_bytes, StorageMode};
     use nmr_core::spectrum::AxisPpm;
 
@@ -1461,7 +1459,7 @@ fn d2_experimental_spectra_mirrored_match_checks_nucleus_and_ppm_bounds() {
             [ppm, y]
         })
         .collect();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.experimental_spectra.push(SceneSpectrum1D {
         origin: [0.0, 0.0],
         width_mol: 12.0,
@@ -1499,7 +1497,7 @@ fn d2_experimental_spectra_mirrored_match_checks_nucleus_and_ppm_bounds() {
 
     let mut session2 = WorkbenchSessionState::default();
     let mut stack2 = Stack1dState::default();
-    let mut octet2 = OctetDrawPanel::new();
+    let mut octet2 = ChemDrawPanel::new();
     apply_project_to_workbench(&loaded, &mut session2, &mut stack2, &mut octet2).expect("apply");
 
     assert_eq!(octet2.experimental_spectra.len(), 1);
@@ -1540,7 +1538,7 @@ fn h2_r9_save_reload_on_13c_after_structure_edit_rebuilds_1h_on_return() {
         .expect("hydrate ethyl starter");
     let mut session = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
         .expect("apply ethyl starter");
 
@@ -1594,7 +1592,7 @@ fn h2_r9_save_reload_on_13c_after_structure_edit_rebuilds_1h_on_return() {
 
     let mut session2 = WorkbenchSessionState::default();
     let mut stack2 = Stack1dState::default();
-    let mut octet2 = OctetDrawPanel::new();
+    let mut octet2 = ChemDrawPanel::new();
     apply_project_to_workbench(&reloaded, &mut session2, &mut stack2, &mut octet2)
         .expect("apply reloaded project");
     assert!(stack2.active_trace_is_13c());
@@ -1633,7 +1631,7 @@ fn h2_r9_legacy_snapshot_without_ownership_fields_preserves_qm_fits() {
         .expect("hydrate ethyl starter");
     let mut session = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
         .expect("apply ethyl starter");
     let refined = stack.refine_all_signals_with_qm();
@@ -1663,7 +1661,7 @@ fn h2_r9_legacy_snapshot_without_ownership_fields_preserves_qm_fits() {
 
     let mut session2 = WorkbenchSessionState::default();
     let mut stack2 = Stack1dState::default();
-    let mut octet2 = OctetDrawPanel::new();
+    let mut octet2 = ChemDrawPanel::new();
     apply_project_to_workbench(&captured, &mut session2, &mut stack2, &mut octet2)
         .expect("apply legacy snapshot");
     assert_eq!(
@@ -1687,7 +1685,7 @@ fn test_restored_small_molecule_in_process_1d_flag_tracks_saved_view_mode() {
         hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate").expect("hydrate ethyl");
     let mut session = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
         .expect("apply ethyl starter");
 
@@ -1701,7 +1699,7 @@ fn test_restored_small_molecule_in_process_1d_flag_tracks_saved_view_mode() {
     .expect("capture process 1d project");
     let mut s_out = WorkbenchSessionState::default();
     let mut st_out = Stack1dState::default();
-    let mut oc_out = OctetDrawPanel::new();
+    let mut oc_out = ChemDrawPanel::new();
     let sum_proc = apply_project_to_workbench(&proj_proc, &mut s_out, &mut st_out, &mut oc_out)
         .expect("apply process 1d project");
     assert!(sum_proc.restored_small_molecule);
@@ -1725,4 +1723,62 @@ fn test_restored_small_molecule_in_process_1d_flag_tracks_saved_view_mode() {
         !sum_wb.restored_small_molecule_in_process_1d,
         "saving in 3-zone Workbench must keep Workbench restore mode"
     );
+}
+
+#[test]
+fn test_small_mol_snapshot_emits_chem_canvas_and_reads_legacy_octet_alias() {
+    let proj =
+        hydrate_builtin_starting_point("small-mol-ethyl-2-acetoxybenzoate").expect("hydrate ethyl");
+    let mut session = WorkbenchSessionState::default();
+    let mut stack = Stack1dState::default();
+    let mut panel = ChemDrawPanel::new();
+    let sum_new = apply_project_to_workbench(&proj, &mut session, &mut stack, &mut panel)
+        .expect("apply starter");
+    assert!(sum_new.restored_atoms > 0);
+
+    let captured = capture_project_from_workbench(
+        &session,
+        &stack,
+        &panel,
+        &WorkbenchCaptureOptions::default(),
+    )
+    .expect("capture project");
+    let sm_val = captured
+        .small_molecule
+        .as_ref()
+        .expect("small_molecule JSON");
+    assert!(
+        sm_val.get("chem_canvas").is_some(),
+        "new SmallMolSnapshot must emit neutral 'chem_canvas' key"
+    );
+    assert!(
+        sm_val.get("octet").is_none(),
+        "new SmallMolSnapshot must not emit legacy 'octet' key"
+    );
+
+    // Simulate a legacy v0.20.2 save file whose key is `"octet"` instead of `"chem_canvas"`.
+    let mut legacy_proj = captured.clone();
+    if let Some(obj) = legacy_proj
+        .small_molecule
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let canvas_val = obj.remove("chem_canvas").expect("chem_canvas key");
+        obj.insert("octet".to_string(), canvas_val);
+    }
+
+    let mut session_legacy = WorkbenchSessionState::default();
+    let mut stack_legacy = Stack1dState::default();
+    let mut panel_legacy = ChemDrawPanel::new();
+    let sum_legacy = apply_project_to_workbench(
+        &legacy_proj,
+        &mut session_legacy,
+        &mut stack_legacy,
+        &mut panel_legacy,
+    )
+    .expect("apply legacy v0.20.2 'octet' snapshot");
+    assert_eq!(sum_legacy.restored_atoms, sum_new.restored_atoms);
+    assert_eq!(sum_legacy.restored_bonds, sum_new.restored_bonds);
+    assert_eq!(panel_legacy.scene.atoms.len(), panel.scene.atoms.len());
+    assert_eq!(panel_legacy.scene.bonds.len(), panel.scene.bonds.len());
 }

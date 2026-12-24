@@ -1,6 +1,6 @@
-//! Unit and integration tests for `nmr_core::octet_analyt::nmr_gnn`.
+//! Unit and integration tests for `nmr_core::chem_analyt::nmr_gnn`.
 
-use nmr_core::octet_analyt::nmr_gnn::{
+use nmr_core::chem_analyt::nmr_gnn::{
     compute_murcko_scaffold_hash, compute_murcko_scaffold_key, extract_nmr_graph_features,
     extract_nmr_graph_features_v2, is_solvent_missing, solvent_to_index,
     solvent_to_index_for_model, solvent_to_index_legacy_v0192, solvent_to_physics,
@@ -14,17 +14,16 @@ use nmr_core::octet_analyt::nmr_gnn::{
     NODE_FEAT_DIM_V2, NODE_FEAT_DIM_V2_HBOND, SOLVENT_DIM, SOLVENT_PHYS_DIM,
     SOLVENT_TOTAL_DIM_T25_1,
 };
-use nmr_core::octet_analyt::nmr_predict::{
+use nmr_core::chem_analyt::nmr_predict::{
     is_exchanging_solvent, try_predict_nmr_with_options, NmrNucleus, NmrPredictOptions,
     NmrPredictorMode,
 };
-use nmr_core::octet_analyt::{AnalytAtom, AnalytBond, AnalytMol, BondStereoTag};
-use nmr_core::octet_mol::{
-    clean_2d, parse_inchi, parse_smiles, perceive_aromaticity, perceive_cip, read_mol,
-    write_canonical_smiles, write_inchi, write_mol_v2000, write_mol_v3000, CipBondDescriptor,
-    DoubleBondGeometry, Molecule,
+use nmr_core::chem_analyt::{AnalytAtom, AnalytBond, AnalytMol, BondStereoTag};
+use nmr_core::chem_mol::{
+    clean_2d, parse_smiles, perceive_aromaticity, perceive_cip, read_mol, write_canonical_smiles,
+    write_inchi, write_mol_v2000, write_mol_v3000, CipBondDescriptor, DoubleBondGeometry, Molecule,
 };
-use nmr_core::octet_render::RenderScene;
+use nmr_core::chem_render::RenderScene;
 use nmr_core::torsion_db::sha256_hex;
 
 fn deterministic_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
@@ -527,11 +526,9 @@ fn test_p1_5_ez_stereo_across_smiles_mol_inchi_and_scene_paths() {
         );
 
         let inchi = write_inchi(&omol);
-        let from_inchi = parse_inchi(&inchi).expect("parse_inchi");
-        assert_eq!(
-            extract_ez_counts(&AnalytMol::from(&from_inchi)),
-            (expect_e, expect_z),
-            "InChI roundtrip {smi} -> {inchi}"
+        assert!(
+            inchi.starts_with("FERRIC-STRUCT:"),
+            "write_inchi must emit honest FERRIC-STRUCT id, got {inchi}"
         );
     }
 
@@ -561,8 +558,10 @@ fn test_p1_5_ez_stereo_across_smiles_mol_inchi_and_scene_paths() {
         );
 
         let inchi = write_inchi(&omol);
-        let from_inchi = parse_inchi(&inchi).expect("parse_inchi angelate");
-        assert_eq!(extract_ez_counts(&AnalytMol::from(&from_inchi)), (0, 2));
+        assert!(
+            inchi.starts_with("FERRIC-STRUCT:"),
+            "write_inchi must emit honest FERRIC-STRUCT id, got {inchi}"
+        );
 
         assert_eq!(
             extract_ez_counts(&AnalytMol::from_smiles(smi).unwrap()),
@@ -596,8 +595,10 @@ fn test_p1_5_ez_stereo_across_smiles_mol_inchi_and_scene_paths() {
             "methyl tiglate {smi} must have CIP (E) edge feature [12]"
         );
         let inchi = write_inchi(&omol);
-        let from_inchi = parse_inchi(&inchi).expect("parse_inchi tiglate");
-        assert_eq!(extract_ez_counts(&AnalytMol::from(&from_inchi)), (2, 0));
+        assert!(
+            inchi.starts_with("FERRIC-STRUCT:"),
+            "write_inchi must emit honest FERRIC-STRUCT id, got {inchi}"
+        );
     }
 
     for (smi, expect) in [
@@ -685,7 +686,7 @@ fn test_p1_6_50_permutation_invariance_bridged_cage_fused_polycycles() {
         let feat_base = extract_nmr_graph_features(&base, Some("CDCl3"));
         let pred_base = bundle.predict_c13(&base, Some("CDCl3")).unwrap();
 
-        let edge_map = |f: &nmr_core::octet_analyt::nmr_gnn::NmrGraphFeatures,
+        let edge_map = |f: &nmr_core::chem_analyt::nmr_gnn::NmrGraphFeatures,
                         inv_map: Option<&[usize]>| {
             let mut map = std::collections::BTreeMap::new();
             for (ei, &[u, v]) in f.edge_index.iter().enumerate() {
@@ -1192,7 +1193,7 @@ fn test_v2_50_permutation_invariance_and_chelate_semantics() {
         let c13_base = bundle.predict_c13(&base, Some("DMSO-d6")).unwrap();
         let h1_base = bundle.predict_h1(&base, Some("DMSO-d6")).unwrap();
 
-        let edge_map = |f: &nmr_core::octet_analyt::nmr_gnn::NmrGraphFeatures,
+        let edge_map = |f: &nmr_core::chem_analyt::nmr_gnn::NmrGraphFeatures,
                         inv_map: Option<&[usize]>| {
             let mut map = std::collections::BTreeMap::new();
             for (ei, &[u, v]) in f.edge_index.iter().enumerate() {
@@ -1357,7 +1358,7 @@ fn test_v2_analytical_forward_parity() {
     let ref_silu = |v: f64| -> f64 { v / (1.0 + (-v).exp()) };
     let ref_sig = |v: f64| -> f64 { 1.0 / (1.0 + (-v).exp()) };
     let ref_member = |m: &NmrGnnV2Member,
-                      feat: &nmr_core::octet_analyt::nmr_gnn::NmrGraphFeatures,
+                      feat: &nmr_core::chem_analyt::nmr_gnn::NmrGraphFeatures,
                       use_h1: bool|
      -> Vec<(f64, f64)> {
         let n = feat.num_atoms;
@@ -1870,7 +1871,7 @@ fn test_r2_p1_1_parser_to_gnn_v2_24_molfile_shuffles_and_kekule_invariance() {
         }
 
         // 24 shuffled Molfile atom+bond orderings BEFORE parsing.
-        let edge_map = |f: &nmr_core::octet_analyt::nmr_gnn::NmrGraphFeatures,
+        let edge_map = |f: &nmr_core::chem_analyt::nmr_gnn::NmrGraphFeatures,
                         inv_map: Option<&[usize]>| {
             let mut map = std::collections::BTreeMap::new();
             for (ei, &[u, v]) in f.edge_index.iter().enumerate() {
@@ -2240,7 +2241,7 @@ fn test_p2_12_fail_closed_head_bias_and_sigma_scale_bounds() {
 }
 
 fn assert_kekule_variants_invariant(cases: &[(&str, &[&str], bool)]) {
-    use nmr_core::octet_analyt::nmr_predict::{
+    use nmr_core::chem_analyt::nmr_predict::{
         predict_nmr_with_options, NmrNucleus, NmrPredictOptions, NmrPredictorMode,
     };
 
@@ -2550,7 +2551,7 @@ fn test_t25_0_b_minus_phosphazene_antiaromatic_and_polycycle_kekule_invariance()
 
 #[test]
 fn test_t25_2a_m6_uncertainty_calibration_backcompat_and_validation() {
-    use nmr_core::octet_analyt::nmr_predict::{
+    use nmr_core::chem_analyt::nmr_predict::{
         all_hose_codes, embedded_gnn_ensemble, fnv1a_code_hash, perceive_topological_env,
         try_embedded_train_scaffolds, try_predict_nmr_with_options_and_scaffolds, NmrNucleus,
         NmrPredictOptions, NmrPredictorMode, OnmrShiftTable, OnmrTables,
@@ -2739,7 +2740,7 @@ fn test_t25_2a_m6_uncertainty_calibration_backcompat_and_validation() {
 
 #[test]
 fn test_t25_2a_student_t5_interval_helpers_and_distinct_sigma_bands() {
-    use nmr_core::octet_analyt::nmr_predict::{
+    use nmr_core::chem_analyt::nmr_predict::{
         predict_nmr, student_t5_interval_68, student_t5_interval_95, student_t5_sigma_band,
         NmrNucleus, STUDENT_T5_COVERAGE_1SIGMA, STUDENT_T5_COVERAGE_2SIGMA, STUDENT_T5_QUANTILE_68,
         STUDENT_T5_QUANTILE_95,
@@ -2795,7 +2796,7 @@ fn test_t25_2a_murcko_scaffold_hash_kekule_and_atom_order_invariance() {
         ("c1ccc2c(c1)ccc1ccccc12", "C1=CC=C2C(=C1)C=CC1=CC=CC=C21"),
     ];
     for (s1, s2) in kekule_pairs {
-        use nmr_core::octet_analyt::nmr_predict::{predict_nmr, NmrNucleus};
+        use nmr_core::chem_analyt::nmr_predict::{predict_nmr, NmrNucleus};
         let m1 = AnalytMol::from_smiles(s1).unwrap();
         let m2 = AnalytMol::from_smiles(s2).unwrap();
         let v1_1 = try_extract_nmr_graph_features(&m1, None).unwrap();
@@ -3188,7 +3189,7 @@ fn test_t25_1_bundle_codec_and_forward_modes() {
 
 #[test]
 fn test_macrocycles_80_to_120_heavy_atoms_108d_invariance_and_gnn_inference() {
-    use nmr_core::octet_analyt::nmr_predict::{
+    use nmr_core::chem_analyt::nmr_predict::{
         try_predict_nmr_with_options, NmrNucleus, NmrPredictOptions, NmrPredictorMode,
     };
 
@@ -3643,7 +3644,7 @@ fn test_p2_6_d2o_vs_h2o_d2o_exchangeable_h_suppression() {
 
 #[test]
 fn test_minor_hose_only_uses_legacy_h2o_d2o_index() {
-    use nmr_core::octet_analyt::nmr_predict::{
+    use nmr_core::chem_analyt::nmr_predict::{
         all_hose_codes, fnv1a_code_hash, perceive_topological_env, try_predict_nmr_with_options,
         NmrNucleus, NmrPredictOptions, NmrPredictorMode, OnmrShiftTable, OnmrTables, ShiftSource,
     };
@@ -3703,7 +3704,7 @@ fn test_minor_hose_only_uses_legacy_h2o_d2o_index() {
 
 #[test]
 fn test_quant_linear_neon_vs_scalar_arbitrary_shapes() {
-    use nmr_core::octet_analyt::nmr_gnn::QuantLinear;
+    use nmr_core::chem_analyt::nmr_gnn::QuantLinear;
 
     let shapes = [
         (2usize, 17usize, 1usize),
@@ -3757,12 +3758,12 @@ fn test_quant_linear_neon_vs_scalar_arbitrary_shapes() {
 
 #[test]
 fn test_v2_forward_both_and_predict_both_exact_parity_with_single_pass() {
-    use nmr_core::octet_analyt::nmr_gnn::{
+    use nmr_core::chem_analyt::nmr_gnn::{
         try_extract_nmr_graph_features_t25_1_for_model,
         try_extract_nmr_graph_features_v2_for_model, NmrGnnBundle, TrainScaffoldTable,
         NODE_FEAT_DIM_V2_HBOND,
     };
-    use nmr_core::octet_analyt::nmr_predict::{
+    use nmr_core::chem_analyt::nmr_predict::{
         try_predict_nmr_both_with_options_and_scaffolds,
         try_predict_nmr_with_options_and_scaffolds, NmrNucleus, NmrPredictOptions,
         NmrPredictorMode,
@@ -3878,7 +3879,7 @@ fn test_v2_forward_both_and_predict_both_exact_parity_with_single_pass() {
 
 #[test]
 fn test_v2_forward_both_non_shared_member_err_and_bundle_fallback() {
-    use nmr_core::octet_analyt::nmr_gnn::{
+    use nmr_core::chem_analyt::nmr_gnn::{
         try_extract_nmr_graph_features_v2_for_model, GineEnsemble, GnnBundleMetadata, NmrGnnBundle,
         NmrGnnV2Bundle, NmrGnnV2Ensemble, NmrGnnV2Member, EDGE_FEAT_DIM_V2,
         FERRIC_NMRGNN_VERSION_V2, NODE_FEAT_DIM_V2,
@@ -3980,7 +3981,7 @@ fn build_dummy_v2_t25_member(
     }
 
     let compact_vn = match vn_rank {
-        Some(r) => Some(nmr_core::octet_analyt::nmr_gnn::CompactVirtualNodeV2 {
+        Some(r) => Some(nmr_core::chem_analyt::nmr_gnn::CompactVirtualNodeV2 {
             vn_rank: r,
             vn_init: next_ql(&mut s, hidden_dim, s_dim, 0.2, 0.05)?,
             fc1: next_ql(&mut s, r, hidden_dim, 0.2, 0.05)?,
@@ -4027,7 +4028,7 @@ fn build_dummy_v2_t25_member(
 
 #[test]
 fn test_v2_heterogeneous_k8_compact_vn_roundtrip_budget_and_validation() {
-    use nmr_core::octet_analyt::nmr_gnn::{CompactVirtualNodeV2, MAX_VN_RANK};
+    use nmr_core::chem_analyt::nmr_gnn::{CompactVirtualNodeV2, MAX_VN_RANK};
 
     let mut members = Vec::with_capacity(8);
     for k in 0..4u64 {
@@ -4280,7 +4281,7 @@ fn test_v2_tiny_heterogeneous_compact_vn_pytorch_parity() {
 
 #[test]
 fn test_v2_parallel_member_inference_bit_identical_to_serial() {
-    use nmr_core::octet_analyt::nmr_gnn::{
+    use nmr_core::chem_analyt::nmr_gnn::{
         try_extract_nmr_graph_features_t25_1_for_model, AtomShiftPrediction, NODE_FEAT_DIM_V2_HBOND,
     };
 

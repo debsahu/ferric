@@ -26,18 +26,18 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use crate::chem_analyt::mass_props::compute_phys_chem_props;
+use crate::chem_analyt::AnalytMol;
+use crate::chem_mol::{clean_2d, parse_smiles, write_canonical_smiles, Molecule};
+use crate::chem_render::{
+    compile_scene_primitives, DocumentStyle, JournalStyle, PathCmd, RenderScene, RgbaColor,
+    VectorPrimitive,
+};
 use crate::evidence_graph::{
     AssignmentAlternativeSet, AssignmentMode, EvidenceGraph, EvidenceNucleus, ExperimentKind,
     ReferencingAudit, SpectralAnchor, SpectralObservation,
 };
 use crate::nmr1d::Spectrum1D;
-use crate::octet_analyt::mass_props::compute_phys_chem_props;
-use crate::octet_analyt::AnalytMol;
-use crate::octet_mol::{clean_2d, parse_smiles, write_canonical_smiles, Molecule};
-use crate::octet_render::{
-    compile_scene_primitives, DocumentStyle, JournalStyle, PathCmd, RenderScene, RgbaColor,
-    VectorPrimitive,
-};
 use crate::qm_multiplet::{
     format_se_display_hz, format_se_display_ppm, format_se_sigfigs, CouplingSignStatus,
     MultipletFitModel, QmFitResult, QmSpinSystem,
@@ -2394,7 +2394,7 @@ fn render_interactive_structure_svg(scene: &RenderScene, ctx: &ResolvedDossierCo
     }
     svg.push_str("  </g>\n");
 
-    // 3. Vector chemical primitives from Octet-Draw compiler
+    // 3. Vector chemical primitives from clean-room chem_render compiler
     svg.push_str("  <g id=\"structure-geometry\">\n");
     for pr in &compiled.primitives {
         emit_svg_primitive(&mut svg, pr, &style);

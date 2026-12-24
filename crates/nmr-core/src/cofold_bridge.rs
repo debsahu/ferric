@@ -44,6 +44,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::chem_mol::{
+    atomic_number_from_symbol, covalent_radius, expand_abbreviations, parse_smiles,
+    perceive_aromaticity, perceive_sssr, read_mol, read_sdf, write_canonical_smiles, Atom, Bond,
+    BondKind, ChemError, Molecule,
+};
 use crate::csp::{
     amide_alpha_n, combined_amide_csp_ppm, compute_williamson_2sigma_threshold, CspGlobalFitResult,
     TrimmedCspThresholds,
@@ -51,11 +56,6 @@ use crate::csp::{
 use crate::noesy::{
     v_add, v_cross, v_dist, v_dist_sq, v_dot, v_norm, v_scale, v_sub, v_unit, PdbChain, PdbResidue,
     Vec3,
-};
-use crate::octet_mol::{
-    atomic_number_from_symbol, covalent_radius, expand_abbreviations, parse_smiles,
-    perceive_aromaticity, perceive_sssr, read_mol, read_sdf, write_canonical_smiles, Atom, Bond,
-    BondKind, ChemError, Molecule,
 };
 use crate::paramagnetic::{
     fit_pcs_tensor_svd, predict_pcs_from_tensor, DeltaChiTensor, PcsObservation,
@@ -733,7 +733,7 @@ impl CofoldPolymerKind {
 /// Small-molecule / cofactor ligand specification (`SMILES` or PDB `CCD` codes).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CofoldLigandSpec {
-    /// Canonical or input `SMILES` string validated via `nmr-core::octet_mol`.
+    /// Canonical or input `SMILES` string validated via `nmr-core::chem_mol`.
     Smiles(String),
     /// One or more PDB Chemical Component Dictionary (`CCD`) codes (e.g. `["ATP"]`, `["ZN"]`).
     CcdCodes(Vec<String>),
@@ -1103,7 +1103,7 @@ pub fn ligand_spec_from_octet_str(
     Ok((CofoldLigandSpec::Smiles(can_smiles), mol))
 }
 
-/// Load a small-molecule ligand file (`.smi`, `.smiles`, `.mol`, or `.sdf`) via `nmr-core::octet_mol`.
+/// Load a small-molecule ligand file (`.smi`, `.smiles`, `.mol`, or `.sdf`) via `nmr-core::chem_mol`.
 pub fn ligand_spec_from_octet_file(
     path: impl AsRef<Path>,
 ) -> Result<(CofoldLigandSpec, Molecule), NmrError> {
@@ -4331,7 +4331,7 @@ pub fn export_boltz2_yaml(
 }
 
 // ============================================================================
-// 6. Full-Atom Complex Pose Parser (`.pdb`/`.cif`) & `octet_mol` Ligand Rings
+// 6. Full-Atom Complex Pose Parser (`.pdb`/`.cif`) & `chem_mol` Ligand Rings
 // ============================================================================
 
 #[derive(Clone, Debug)]
@@ -4699,7 +4699,7 @@ fn parse_all_atoms_from_pose_str(
     }
 }
 
-/// Match heavy atoms of a topological `octet_mol::Molecule` (`topo_mol`, e.g. from SMILES/MOL/SDF)
+/// Match heavy atoms of a topological `chem_mol::Molecule` (`topo_mol`, e.g. from SMILES/MOL/SDF)
 /// to 3D `HETATM` heavy atoms `(z, pos)` via degree + element pruned backtracking isomorphism.
 fn match_topological_ligand_to_3d(
     topo_mol: &Molecule,
@@ -4900,7 +4900,7 @@ fn ring_intensity_factor_for_elements(z_cycle: &[u8]) -> f64 {
 }
 
 /// Perceive planar Huckel-aromatic rings on non-protein residues (small-molecule ligands & RNA/DNA
-/// nucleobases) using `nmr-core::octet_mol::{perceive_sssr, perceive_aromaticity}`.
+/// nucleobases) using `nmr-core::chem_mol::{perceive_sssr, perceive_aromaticity}`.
 fn perceive_non_protein_aromatic_rings(
     all_atoms: &[ComplexAtomRecord],
     protein_residues: &BTreeSet<(String, i32)>,
@@ -4970,12 +4970,12 @@ fn perceive_non_protein_aromatic_rings(
             }
         }
 
-        // Strategy B: 3D covalent graph + planarity + `octet_mol::perceive_aromaticity` Huckel 4n+2 verification
+        // Strategy B: 3D covalent graph + planarity + `chem_mol::perceive_aromaticity` Huckel 4n+2 verification
         // (covers CCD ligands, standalone HETATM poses, and RNA/DNA purine/pyrimidine nucleobases).
         let n_h = heavy_atoms.len();
         let mut mol3d = Molecule::default();
         for ha in &heavy_atoms {
-            let sym = crate::octet_mol::symbol_from_atomic_number(ha.z).to_string();
+            let sym = crate::chem_mol::symbol_from_atomic_number(ha.z).to_string();
             let mut atom = Atom::new(&sym);
             atom.z = ha.z;
             atom.x = ha.pos[0];
@@ -5042,7 +5042,7 @@ fn perceive_non_protein_aromatic_rings(
 
         // Promote bonds inside planar conjugated cycles to `BondKind::Aromatic`, exocyclic short `C=O`/`C=S`
         // bonds (`<= 1.28 A`) to `BondKind::Double`, and assign valence-consistent `explicit_hydrogens`
-        // when 3D H coordinates were omitted so `octet_mol::perceive_aromaticity` checks Huckel 4n+2!
+        // when 3D H coordinates were omitted so `chem_mol::perceive_aromaticity` checks Huckel 4n+2!
         for b in &mut mol3d.bonds {
             let u = b.a;
             let v = b.b;
@@ -6024,7 +6024,7 @@ fn evaluate_pose_pcs_q(
             // Auto-detect paramagnetic/transition/lanthanide HETATM metal ion in pose
             pose.all_atoms
                 .iter()
-                .find(|a| a.is_hetatm && crate::octet_mol::is_metal(a.z))
+                .find(|a| a.is_hetatm && crate::chem_mol::is_metal(a.z))
                 .map(|a| a.pos)
                 .ok_or_else(|| {
                     NmrError::invalid_input(format!(

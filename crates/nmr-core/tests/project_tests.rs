@@ -2015,7 +2015,7 @@ fn test_n4b_token_boundary_secret_key_scrubbing() {
 
 #[test]
 fn test_n3b_small_mol_starters_use_c13_larmor_frequency() {
-    use nmr_core::octet_assign::c13_frequency_mhz;
+    use nmr_core::chem_assign::c13_frequency_mhz;
     use nmr_core::project::load_builtin_starting_point;
 
     for (id, expected_h1) in [

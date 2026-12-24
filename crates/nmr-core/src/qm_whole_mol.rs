@@ -10,7 +10,7 @@
 //! - **T30.9b Broadened-to-Sharp Continuation + Symmetry-Tied Optimization**: homotopy
 //!   continuation schedule (`[15.0, 5.0, 1.5]` -> `0.0` Hz native FWHM) applying matched
 //!   broadening (`convolve_spectrum_with_fwhm`) to both target and simulated spectra while tying
-//!   equivalent shift and coupling parameters via [`crate::octet_mol::SymmetryConstraintMap`],
+//!   equivalent shift and coupling parameters via [`crate::chem_mol::SymmetryConstraintMap`],
 //!   automatically decoupling diastereotopic geminal `CH2` protons.
 //! - **T30.10 Weak-Coupling Whole-Molecule Partitioning & Fitting**: decomposition of 15–30+
 //!   proton spin networks into strongly coupled clusters (`|Δν_ij / J_ij| <= threshold`, capped at
@@ -54,8 +54,8 @@ use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
 
+use crate::chem_mol::SymmetryConstraintMap;
 use crate::multiplet::MultipletError;
-use crate::octet_mol::SymmetryConstraintMap;
 use crate::qm_multiplet::{
     evaluate_qm_spectrum, simulate_qm_transitions, CouplingSignStatus, MultipletFitModel,
     QmCoupling, QmFitConfig, QmFitResult, QmLineshapeConfig, QmParamStdErrors, QmSpinSystem,

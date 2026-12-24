@@ -24,14 +24,14 @@
 //! - Malz, F.; Jancke, H. "Validation of quantitative NMR", *J. Pharm. Biomed. Anal.* **2005**,
 //!   38 (5), 813–823 (GUM metrological uncertainty propagation & replicate RSD analysis).
 
-use crate::octet_analyt::jcamp_spec1d::Spectrum1d;
-use crate::octet_analyt::nmr_predict::{
+use crate::chem_analyt::jcamp_spec1d::Spectrum1d;
+use crate::chem_analyt::nmr_predict::{
     perceive_topological_env, predict_nmr, NmrNucleus as OctetNmrNucleus,
 };
-use crate::octet_analyt::AnalytMol;
-use crate::octet_mol::{parse_smiles, read_mol, ChemError, Molecule, SdfRecord};
-use crate::octet_render::styles::RgbaColor;
-use crate::octet_render::RenderScene;
+use crate::chem_analyt::AnalytMol;
+use crate::chem_mol::{parse_smiles, read_mol, ChemError, Molecule, SdfRecord};
+use crate::chem_render::styles::RgbaColor;
+use crate::chem_render::RenderScene;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -346,7 +346,7 @@ pub fn integrate_regions(
     })
 }
 
-/// Convenience wrapper integrating regions directly on an `octet_analyt` [`Spectrum1d`].
+/// Convenience wrapper integrating regions directly on an `chem_analyt` [`Spectrum1d`].
 pub fn integrate_spectrum1d_regions(
     spec: &Spectrum1d,
     specs: &[IntegralRegionSpec],
@@ -4701,7 +4701,7 @@ fn ernst_steady_state_factor(t_rep_s: f64, t1_s: f64, flip_deg: f64) -> f64 {
 /// 1-based MDL `MOL`/`SDF` atom blocks, and SMILES `[atom:map]` labels.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AtomNumberEntry {
-    /// Zero-based index into `octet_mol::Molecule::atoms` and `octet_render::RenderScene::atoms`.
+    /// Zero-based index into `chem_mol::Molecule::atoms` and `chem_render::RenderScene::atoms`.
     pub octet_atom_idx: usize,
     /// One-based atom block number in MDL V2000/V3000 `.mol` and `.sdf` records (`octet_atom_idx + 1`).
     pub sdf_atom_number: usize,
@@ -4717,7 +4717,7 @@ pub struct AtomNumberEntry {
     pub z: u8,
     /// Total attached `1H` count (implicit valence hydrogens + explicit `1H` neighbors).
     pub attached_hydrogens: u8,
-    /// 2D canvas coordinates `(x, y)` in Ångströms from `octet_mol::Molecule`.
+    /// 2D canvas coordinates `(x, y)` in Ångströms from `chem_mol::Molecule`.
     pub coords_2d: (f64, f64),
     /// Topological Morgan/HOSE symmetry equivalence class (`usize::MAX` for explicit `H` nodes).
     pub symmetry_class: usize,
@@ -4731,7 +4731,7 @@ pub struct StructureAtomMap {
 }
 
 impl StructureAtomMap {
-    /// Build an `Octet` / `SDF` / `SMILES` atom-number mapping from an [`octet_mol::Molecule`].
+    /// Build an `Octet` / `SDF` / `SMILES` atom-number mapping from an [`chem_mol::Molecule`].
     pub fn from_molecule(mol: &Molecule) -> Self {
         let analyt = AnalytMol::from(mol);
         let env = perceive_topological_env(&analyt);
@@ -5260,7 +5260,7 @@ impl MultipletAssignmentTable {
 }
 
 /// Automatically match experimental `1H` [`MultipletAnalysis`] entries to symmetry-equivalent
-/// proton-bearing groups of an `Octet` [`Molecule`] using `octet_analyt` HOSE/additivity
+/// proton-bearing groups of an `Octet` [`Molecule`] using `chem_analyt` HOSE/additivity
 /// shift, integral-count, and multiplicity agreement.
 pub fn auto_assign_1h_multiplets(
     mol: &Molecule,

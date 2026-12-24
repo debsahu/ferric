@@ -1,5 +1,7 @@
 //! Integration tests for `nmr_core::dossier_export` and `fig_pdf::render_assignment_dossier_pdf` (`T30.7`).
 
+use nmr_core::chem_mol::{clean_2d, parse_smiles};
+use nmr_core::chem_render::PageSetup;
 use nmr_core::dossier_export::{
     audit_1d_residuals, detect_residual_windows_partitioned, detect_unassigned_residual_windows,
     escape_html, estimate_robust_noise_sigma_1d, render_assignment_dossier_html,
@@ -17,8 +19,6 @@ use nmr_core::fig_pdf::{
     AssignmentDossierPdfOptions,
 };
 use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
-use nmr_core::octet_mol::{clean_2d, parse_smiles};
-use nmr_core::octet_render::PageSetup;
 use nmr_core::qm_multiplet::{
     evaluate_qm_spectrum, fit_qm_multiplet, simulate_qm_transitions, CouplingSignStatus,
     MultipletFitModel, QmCoupling, QmFitConfig, QmFitResult, QmLineshapeConfig, QmParamStdErrors,
