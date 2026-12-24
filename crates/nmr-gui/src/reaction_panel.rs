@@ -40,7 +40,8 @@ pub const REACTION_SNAPSHOT_FORMAT: &str = "ferric_reaction_monitor_snapshot";
 pub const REACTION_SNAPSHOT_VERSION: u32 = 1;
 
 /// All candidate kinetic models ranked during automatic `AICc` / `BIC` model selection.
-pub const ALL_KINETIC_MODELS: [KineticModelKind; 7] = [
+pub const ALL_KINETIC_MODELS: [KineticModelKind; 8] = [
+    KineticModelKind::NoReaction,
     KineticModelKind::ZeroOrder,
     KineticModelKind::FirstOrder,
     KineticModelKind::ReversibleFirstOrder,
@@ -199,6 +200,7 @@ fn trend_kind_color(trend: PeakTrendKind) -> egui::Color32 {
 /// Human-readable label for [`KineticModelKind`].
 pub const fn kinetic_model_label(model: KineticModelKind) -> &'static str {
     match model {
+        KineticModelKind::NoReaction => "No Reaction / Constant ([X](t) = X0)",
         KineticModelKind::ZeroOrder => "Zero-Order (A -> P)",
         KineticModelKind::FirstOrder => "First-Order (A -> P)",
         KineticModelKind::ReversibleFirstOrder => "Reversible 1st (A <=> P)",
@@ -206,6 +208,88 @@ pub const fn kinetic_model_label(model: KineticModelKind) -> &'static str {
         KineticModelKind::SecondOrderHomodimer => "2nd-Order Homodimer (2A -> P)",
         KineticModelKind::SecondOrderHetero => "2nd-Order Hetero (A + B -> P)",
         KineticModelKind::SecondOrderConsecutiveAbip => "2nd-Order Consecutive (A + B -> I -> P)",
+    }
+}
+
+fn series_color(idx: usize) -> egui::Color32 {
+    SERIES_PALETTE[idx % SERIES_PALETTE.len()]
+}
+
+fn is_non_negative_conc_param(name: &str, unit: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let unit_lower = unit.to_ascii_lowercase();
+    let is_rate_unit = unit_lower.contains("s^-1") || unit_lower.contains("/s");
+    !is_rate_unit
+        && (name.starts_with("A0")
+            || name.starts_with("B0")
+            || name.starts_with("I0")
+            || name.starts_with("P0")
+            || name.starts_with("X0")
+            || lower.ends_with("_mean"))
+}
+
+fn format_display_ci95_lo(name: &str, unit: &str, ci95_lo: f64) -> f64 {
+    if is_non_negative_conc_param(name, unit) {
+        ci95_lo.max(0.0)
+    } else {
+        ci95_lo
+    }
+}
+
+fn format_axis_tick(val: f64) -> String {
+    let av = val.abs();
+    if av == 0.0 {
+        "0".to_string()
+    } else if !(1e-2..1e4).contains(&av) {
+        format!("{val:.1e}")
+    } else if av < 10.0 {
+        format!("{val:.2}")
+    } else if av < 100.0 {
+        format!("{val:.1}")
+    } else {
+        format!("{val:.0}")
+    }
+}
+
+fn draw_dashed_hline(
+    painter: &egui::Painter,
+    x0: f32,
+    x1: f32,
+    y: f32,
+    dash: f32,
+    gap: f32,
+    stroke: egui::Stroke,
+) {
+    let mut x = x0;
+    while x < x1 {
+        let seg_end = (x + dash).min(x1);
+        painter.line_segment([egui::pos2(x, y), egui::pos2(seg_end, y)], stroke);
+        x += dash + gap;
+    }
+}
+
+fn is_turnaround_trend(trend: PeakTrendKind) -> bool {
+    matches!(
+        trend,
+        PeakTrendKind::RiseThenDecay | PeakTrendKind::DecayThenRise
+    )
+}
+
+fn param_flag_tooltip(fit: &KineticFitResult, param_name: &str, bound_hit: bool) -> String {
+    let needle = format!("'{param_name}'");
+    let matched: Vec<&str> = fit
+        .warnings
+        .iter()
+        .map(String::as_str)
+        .filter(|w| w.contains(&needle))
+        .collect();
+    if !matched.is_empty() {
+        return matched.join("\n");
+    }
+    if bound_hit {
+        format!("Parameter '{param_name}' hit its optimization bound and may be unidentifiable.")
+    } else {
+        format!("Parameter '{param_name}' is statistically or resolution-unidentifiable.")
     }
 }
 
@@ -502,7 +586,7 @@ impl ReactionPanelState {
             rois: Vec::new(),
             ref_roi_name: None,
             ref_concentration: 1.0,
-            concentration_unit: "mM".to_string(),
+            concentration_unit: "a.u.".to_string(),
             trajectories: None,
             kinetic_config: KineticFitConfig::default(),
             selected_model: None,
@@ -676,6 +760,7 @@ impl ReactionPanelState {
         ];
         self.ref_roi_name = Some("IS".to_string());
         self.ref_concentration = 1.0;
+        self.concentration_unit = "mM".to_string();
         self.kinetic_fit = None;
         self.model_comparison.clear();
         self.selected_model = None;
@@ -696,6 +781,8 @@ impl ReactionPanelState {
         let n = series.points.len();
         self.series = Some(series);
         self.rois.clear();
+        self.ref_roi_name = None;
+        self.concentration_unit = "a.u.".to_string();
         self.trajectories = None;
         self.kinetic_fit = None;
         self.model_comparison.clear();
@@ -749,6 +836,7 @@ impl ReactionPanelState {
         self.series = Some(series);
         self.rois.clear();
         self.ref_roi_name = None;
+        self.concentration_unit = "a.u.".to_string();
         self.trajectories = None;
         self.kinetic_fit = None;
         self.model_comparison.clear();
@@ -866,6 +954,51 @@ impl ReactionPanelState {
         }
     }
 
+    /// Collect deduplicated pipeline warnings preserving insertion order across
+    /// series ingest/alignment, drift detection, trajectory extraction, kinetic fit, and `MCR-ALS`.
+    pub fn collected_warnings(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_unique = |items: &[String]| {
+            for w in items {
+                if !w.is_empty() && !out.iter().any(|existing| existing == w) {
+                    out.push(w.clone());
+                }
+            }
+        };
+        if let Some(ref s) = self.series {
+            push_unique(&s.warnings);
+        }
+        if let Some(ref d) = self.drift_report {
+            push_unique(&d.warnings);
+        }
+        if let Some(ref t) = self.trajectories {
+            push_unique(&t.warnings);
+        }
+        if let Some(ref f) = self.kinetic_fit {
+            push_unique(&f.warnings);
+        }
+        if let Some(ref m) = self.mcr_result {
+            push_unique(&m.warnings);
+        }
+        out
+    }
+
+    /// True when drift detection finds no reacting species or the selected fit is `NoReaction`.
+    pub fn is_stationary_or_no_reaction(&self) -> bool {
+        self.kinetic_fit
+            .as_ref()
+            .is_some_and(|f| f.model == KineticModelKind::NoReaction)
+            || self.drift_report.as_ref().is_some_and(|d| !d.is_reacting)
+    }
+
+    fn roi_color_for_name(&self, name: &str, fallback_idx: usize) -> egui::Color32 {
+        if let Some(idx) = self.rois.iter().position(|r| r.name == name) {
+            series_color(idx)
+        } else {
+            series_color(fallback_idx)
+        }
+    }
+
     /// Recompute qNMR-normalized ROI concentration trajectories and mass balance.
     pub fn recompute_trajectories(&mut self) -> Result<(), String> {
         let Some(ref series) = self.series else {
@@ -882,12 +1015,23 @@ impl ReactionPanelState {
         } else {
             None
         };
+        let effective_unit = if ref_conc.is_some() {
+            if self.concentration_unit.trim().is_empty() || self.concentration_unit == "a.u." {
+                "mM".to_string()
+            } else {
+                self.concentration_unit.clone()
+            }
+        } else if self.concentration_unit.trim().is_empty() || self.concentration_unit == "mM" {
+            "a.u.".to_string()
+        } else {
+            self.concentration_unit.clone()
+        };
         let table = extract_roi_trajectories(
             series,
             &self.rois,
             self.ref_roi_name.as_deref(),
             ref_conc,
-            &self.concentration_unit,
+            &effective_unit,
         )?;
         self.trajectories = Some(table);
         self.last_error = None;
@@ -1362,6 +1506,15 @@ impl ReactionPanelState {
             escape_xml(&self.source_note)
         );
 
+        let warnings = self.collected_warnings();
+        if !warnings.is_empty() {
+            html.push_str("<h2>Warnings</h2><ul>");
+            for w in &warnings {
+                let _ = write!(html, "<li>{}</li>", escape_xml(w));
+            }
+            html.push_str("</ul>");
+        }
+
         if let Some(ref dr) = self.drift_report {
             let _ = write!(
                 html,
@@ -1376,17 +1529,22 @@ impl ReactionPanelState {
                 dr.intermediate_count,
                 dr.shift_drift_count
             );
-            html.push_str("<table><tr><th>ID</th><th>ppm</th><th>Trend</th><th>Role</th><th>tau</th><th>q (BH)</th><th>Slope/min</th><th>S/N</th><th>Max d-shift</th></tr>");
+            html.push_str("<table><tr><th>ID</th><th>ppm</th><th>Trend</th><th>Role</th><th>tau</th><th>q / q_turn</th><th>Slope/min</th><th>S/N</th><th>Max d-shift</th></tr>");
             for obs in &dr.observations {
+                let q_cell = if is_turnaround_trend(obs.trend) {
+                    format!("q_turn={:.3e}", obs.turn_q_value.unwrap_or(obs.q_value))
+                } else {
+                    format!("{:.3e}", obs.q_value)
+                };
                 let _ = write!(
                     html,
-                    "<tr><td>{}</td><td>{:.3}</td><td>{}</td><td>{}</td><td>{:.3}</td><td>{:.3e}</td><td>{:.3e}</td><td>{:.2}</td><td>{:.4}</td></tr>",
+                    "<tr><td>{}</td><td>{:.3}</td><td>{}</td><td>{}</td><td>{:.3}</td><td>{}</td><td>{:.3e}</td><td>{:.2}</td><td>{:.4}</td></tr>",
                     escape_xml(&obs.id),
                     obs.center_ppm,
                     trend_kind_label(obs.trend),
                     species_role_label(obs.suggested_role),
                     obs.mann_kendall.tau,
-                    obs.q_value,
+                    q_cell,
                     obs.slope_per_min,
                     obs.slope_to_noise,
                     obs.max_shift_drift_ppm
@@ -1419,20 +1577,21 @@ impl ReactionPanelState {
                 html,
                 "<h2>Selected Fit: {}</h2>\
 <p>RMSE = {:.4e} | R2 = {:.5} | max mass-balance error = {:.2}%</p>\
-<table><tr><th>Parameter</th><th>Value</th><th>SE</th><th>95% CI</th><th>Unit</th></tr>",
+<table><tr><th>Parameter</th><th>Value</th><th>SE</th><th>Wald 95% CI</th><th>Unit</th></tr>",
                 escape_xml(kinetic_model_label(fit.model)),
                 fit.rmse,
                 fit.r_squared,
                 fit.mass_balance_max_err_pct
             );
             for p in &fit.parameters {
+                let ci_lo = format_display_ci95_lo(&p.name, &p.unit, p.ci95_lo);
                 let _ = write!(
                     html,
                     "<tr><td>{}</td><td>{:.5e}</td><td>{:.3e}</td><td>[{:.4e}, {:.4e}]</td><td>{}</td></tr>",
                     escape_xml(&p.name),
                     p.value,
                     p.std_err,
-                    p.ci95_lo,
+                    ci_lo,
                     p.ci95_hi,
                     escape_xml(&p.unit)
                 );
@@ -1681,6 +1840,75 @@ impl ReactionPanelState {
         }
     }
 
+    fn draw_warnings_banner(&self, ui: &mut egui::Ui) {
+        let warnings = self.collected_warnings();
+        if warnings.is_empty() {
+            return;
+        }
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(66, 42, 12))
+            .stroke(egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgb(180, 120, 32),
+            ))
+            .corner_radius(4.0)
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(format!("Warnings ({})", warnings.len()))
+                        .size(12.0)
+                        .strong()
+                        .color(egui::Color32::from_rgb(253, 224, 71)),
+                );
+                for w in &warnings {
+                    ui.label(
+                        egui::RichText::new(format!("- {w}"))
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(254, 240, 138)),
+                    );
+                }
+            });
+        ui.add_space(4.0);
+    }
+
+    fn draw_stationary_banner(&self, ui: &mut egui::Ui) {
+        let fit_no_rxn = self
+            .kinetic_fit
+            .as_ref()
+            .is_some_and(|f| f.model == KineticModelKind::NoReaction);
+        let drift_stationary = self.drift_report.as_ref().is_some_and(|d| !d.is_reacting);
+        if !fit_no_rxn && !drift_stationary {
+            return;
+        }
+        let body = if fit_no_rxn && drift_stationary {
+            "Drift detection found no reacting species and the selected model is No Reaction / Constant ([X](t) = X0). No kinetic mechanism is claimed."
+        } else if fit_no_rxn {
+            "Selected kinetic model is No Reaction / Constant ([X](t) = X0). No kinetic mechanism is claimed."
+        } else {
+            "Drift detection found no statistically significant reacting species (stationary control). Treat kinetic parameters cautiously and prefer No Reaction."
+        };
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(18, 52, 46))
+            .stroke(egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgb(52, 211, 153),
+            ))
+            .corner_radius(4.0)
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("No Reaction / Stationary")
+                        .size(13.0)
+                        .strong()
+                        .color(egui::Color32::from_rgb(134, 239, 172)),
+                );
+                ui.label(
+                    egui::RichText::new(body)
+                        .size(11.5)
+                        .color(egui::Color32::from_rgb(209, 250, 229)),
+                );
+            });
+        ui.add_space(4.0);
+    }
+
     fn draw_overview_tab(&mut self, ui: &mut egui::Ui) {
         if self.series.is_none() {
             egui::Frame::group(ui.style())
@@ -1695,9 +1923,11 @@ impl ReactionPanelState {
                 });
             return;
         }
-        self.draw_spectra_tab(ui, 230.0);
+        self.draw_stationary_banner(ui);
+        self.draw_warnings_banner(ui);
+        self.draw_spectra_tab(ui, 240.0);
         ui.add_space(6.0);
-        self.draw_kinetics_plot_and_summary(ui, 180.0, 90.0);
+        self.draw_kinetics_plot_and_summary(ui, 210.0, 115.0);
     }
 
     fn draw_spectra_tab(&mut self, ui: &mut egui::Ui, plot_height: f32) {
@@ -1745,7 +1975,10 @@ impl ReactionPanelState {
             egui::StrokeKind::Inside,
         );
 
-        let plot = rect.shrink2(egui::vec2(44.0, 22.0));
+        let plot = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 44.0, rect.top() + 20.0),
+            egui::pos2(rect.right() - 16.0, rect.bottom() - 36.0),
+        );
         if plot.width() < 20.0 || plot.height() < 20.0 || series.points.is_empty() {
             return;
         }
@@ -1753,25 +1986,68 @@ impl ReactionPanelState {
         let ppm_max = axis.max_ppm();
         let ppm_min = axis.min_ppm();
         let span = (ppm_max - ppm_min).max(1e-6);
-        let x_of = |ppm: f64| plot.left() + ((ppm_max - ppm) / span) as f32 * plot.width();
 
-        // Draw ROI bands behind spectra
-        for roi in &self.rois {
-            let x0 = x_of(roi.hi_ppm).clamp(plot.left(), plot.right());
-            let x1 = x_of(roi.lo_ppm).clamp(plot.left(), plot.right());
-            let col = species_role_color(roi.role).gamma_multiply(0.16);
-            let band = egui::Rect::from_min_max(
-                egui::pos2(x0.min(x1), plot.top()),
-                egui::pos2(x0.max(x1), plot.bottom()),
-            );
-            painter.rect_filled(band, 0.0, col);
-            painter.text(
-                egui::pos2(band.center().x, plot.top() + 3.0),
-                egui::Align2::CENTER_TOP,
-                &roi.name,
-                egui::FontId::proportional(11.0),
-                species_role_color(roi.role),
-            );
+        let n = series.points.len();
+        let show_n = n.min(self.waterfall_max_traces.max(2));
+        let eff_tilt_x = self.waterfall_tilt_px * 0.4;
+        let max_offset_x = eff_tilt_x * ((show_n.saturating_sub(1)) as f32);
+        let usable_w = (plot.width() - max_offset_x).max(40.0);
+        let raw_max_dy = ((show_n.saturating_sub(1)) as f32 * self.waterfall_step_px).max(0.0);
+        let max_allowed_dy = plot.height() * 0.65;
+        let eff_step_y = if raw_max_dy > max_allowed_dy && show_n > 1 {
+            max_allowed_dy / (show_n - 1) as f32
+        } else {
+            self.waterfall_step_px
+        };
+        let back_shift_x = ((show_n.saturating_sub(1)) as f32) * eff_tilt_x;
+        let back_shift_y = ((show_n.saturating_sub(1)) as f32) * eff_step_y;
+
+        // Draw ROI bands behind spectra (tilt-skewed parallelograms in Waterfall mode)
+        for (ri, roi) in self.rois.iter().enumerate() {
+            let base_col = series_color(ri);
+            let fill_col = base_col.gamma_multiply(0.15);
+            let edge_stroke = egui::Stroke::new(0.8, base_col.gamma_multiply(0.42));
+            match self.display_mode {
+                SpectrumDisplayMode::Waterfall => {
+                    let x0_f = plot.left() + ((ppm_max - roi.hi_ppm) / span) as f32 * usable_w;
+                    let x1_f = plot.left() + ((ppm_max - roi.lo_ppm) / span) as f32 * usable_w;
+                    let xf_lo = x0_f.min(x1_f).clamp(plot.left(), plot.left() + usable_w);
+                    let xf_hi = x0_f.max(x1_f).clamp(plot.left(), plot.left() + usable_w);
+                    let front_y = plot.bottom();
+                    let back_y = front_y - back_shift_y;
+                    let quad = vec![
+                        egui::pos2(xf_lo, front_y),
+                        egui::pos2(xf_hi, front_y),
+                        egui::pos2(xf_hi + back_shift_x, back_y),
+                        egui::pos2(xf_lo + back_shift_x, back_y),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(quad, fill_col, edge_stroke));
+                    // ROI label cleanly on the front axis strip (above ppm ticks)
+                    painter.text(
+                        egui::pos2(0.5 * (xf_lo + xf_hi), plot.bottom() + 2.0),
+                        egui::Align2::CENTER_TOP,
+                        &roi.name,
+                        egui::FontId::proportional(11.0),
+                        base_col,
+                    );
+                }
+                SpectrumDisplayMode::Heatmap => {
+                    let x0 = plot.left() + ((ppm_max - roi.hi_ppm) / span) as f32 * plot.width();
+                    let x1 = plot.left() + ((ppm_max - roi.lo_ppm) / span) as f32 * plot.width();
+                    let band = egui::Rect::from_min_max(
+                        egui::pos2(x0.min(x1).clamp(plot.left(), plot.right()), plot.top()),
+                        egui::pos2(x0.max(x1).clamp(plot.left(), plot.right()), plot.bottom()),
+                    );
+                    painter.rect_filled(band, 0.0, fill_col);
+                    painter.text(
+                        egui::pos2(band.center().x, rect.top() + 3.0),
+                        egui::Align2::CENTER_TOP,
+                        &roi.name,
+                        egui::FontId::proportional(11.0),
+                        base_col,
+                    );
+                }
+            }
         }
 
         let mut g_max = 0.0_f64;
@@ -1788,15 +2064,11 @@ impl ReactionPanelState {
 
         match self.display_mode {
             SpectrumDisplayMode::Waterfall => {
-                let n = series.points.len();
-                let show_n = n.min(self.waterfall_max_traces.max(2));
                 let step_idx = if show_n > 1 {
                     ((n - 1) as f64) / ((show_n - 1) as f64)
                 } else {
                     1.0
                 };
-                let max_offset_x = self.waterfall_tilt_px * ((show_n - 1) as f32) * 0.4;
-                let usable_w = (plot.width() - max_offset_x).max(40.0);
                 let amp_h = (plot.height() * 0.42).max(20.0);
                 for s in (0..show_n).rev() {
                     let ti = ((s as f64 * step_idx).round() as usize).min(n - 1);
@@ -1806,9 +2078,8 @@ impl ReactionPanelState {
                     } else {
                         0.0
                     };
-                    let base_y = plot.bottom()
-                        - (s as f32 * self.waterfall_step_px).min(plot.height() * 0.65);
-                    let dx = (s as f32) * self.waterfall_tilt_px * 0.4;
+                    let base_y = plot.bottom() - s as f32 * eff_step_y;
+                    let dx = s as f32 * eff_tilt_x;
                     let col = plasma_color(0.2 + 0.75 * frac);
                     let n_bins = pt.spectrum.real.len();
                     let stride = (n_bins / 320).max(1);
@@ -1851,13 +2122,17 @@ impl ReactionPanelState {
             }
         }
 
-        // X-axis ppm ticks
+        // X-axis ppm ticks (aligned to front trace in Waterfall mode)
+        let tick_w = match self.display_mode {
+            SpectrumDisplayMode::Waterfall => usable_w,
+            SpectrumDisplayMode::Heatmap => plot.width(),
+        };
         for k in 0..=4 {
             let f = k as f64 / 4.0;
             let ppm = ppm_max - f * (ppm_max - ppm_min);
-            let x = plot.left() + f as f32 * plot.width();
+            let x = plot.left() + f as f32 * tick_w;
             painter.text(
-                egui::pos2(x, rect.bottom() - 4.0),
+                egui::pos2(x, rect.bottom() - 3.0),
                 egui::Align2::CENTER_BOTTOM,
                 format!("{ppm:.1} ppm"),
                 egui::FontId::monospace(11.0),
@@ -1904,7 +2179,13 @@ impl ReactionPanelState {
                 ui.end_row();
 
                 for (idx, roi) in self.rois.iter_mut().enumerate() {
-                    ui.add(egui::TextEdit::singleline(&mut roi.name).desired_width(80.0));
+                    let swatch = series_color(idx);
+                    ui.horizontal(|ui| {
+                        let (sr, _) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                        ui.painter().rect_filled(sr, 2.0, swatch);
+                        ui.add(egui::TextEdit::singleline(&mut roi.name).desired_width(68.0));
+                    });
                     egui::ComboBox::from_id_salt(("roi_role_cb", idx))
                         .selected_text(species_role_label(roi.role))
                         .width(120.0)
@@ -1987,6 +2268,8 @@ impl ReactionPanelState {
     }
 
     fn draw_kinetics_tab(&mut self, ui: &mut egui::Ui) {
+        self.draw_stationary_banner(ui);
+        self.draw_warnings_banner(ui);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Fit & Rank All Models (AICc/BIC)").clicked() {
                 if let Err(e) = self.recompute_kinetics() {
@@ -1995,7 +2278,7 @@ impl ReactionPanelState {
             }
         });
         ui.add_space(4.0);
-        self.draw_kinetics_plot_and_summary(ui, 210.0, 95.0);
+        self.draw_kinetics_plot_and_summary(ui, 240.0, 125.0);
 
         if !self.model_comparison.is_empty() {
             ui.add_space(8.0);
@@ -2051,11 +2334,63 @@ impl ReactionPanelState {
             );
             return;
         };
+
+        // Color-matched species legend matching the ROI table (SERIES_PALETTE)
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.label(
+                egui::RichText::new("Legend:")
+                    .size(11.0)
+                    .strong()
+                    .color(egui::Color32::from_rgb(148, 163, 184)),
+            );
+            for (si, sp) in table.species.iter().enumerate() {
+                let col = self.roi_color_for_name(&sp.name, si);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let (sw, _) =
+                        ui.allocate_exact_size(egui::vec2(12.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(sw.center(), 4.0, col);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} ({})",
+                            sp.name,
+                            species_role_label(sp.role)
+                        ))
+                        .size(11.0)
+                        .color(egui::Color32::from_rgb(226, 232, 240)),
+                    );
+                });
+            }
+            if self.kinetic_fit.is_some() {
+                ui.label(
+                    egui::RichText::new("(dots = obs, line = fit)")
+                        .size(11.0)
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                );
+            }
+        });
+        ui.add_space(2.0);
+
         let width = ui.available_width().max(260.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, conc_h), egui::Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(12, 18, 28));
-        let plot = rect.shrink2(egui::vec2(48.0, 18.0));
+        painter.rect_stroke(
+            rect,
+            4.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(45, 58, 78)),
+            egui::StrokeKind::Inside,
+        );
+
+        let left_m = 62.0_f32;
+        let right_m = 16.0_f32;
+        let top_m = 26.0_f32;
+        let bottom_m = 32.0_f32;
+        let plot = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + left_m, rect.top() + top_m),
+            egui::pos2(rect.right() - right_m, rect.bottom() - bottom_m),
+        );
 
         let t_min = table.times_s.first().copied().unwrap_or(0.0);
         let t_max = table
@@ -2064,6 +2399,15 @@ impl ReactionPanelState {
             .copied()
             .unwrap_or(1.0)
             .max(t_min + 1e-9);
+        let duration_s = t_max - t_min;
+        let use_minutes = duration_s > 300.0;
+        let t_scale = if use_minutes { 1.0 / 60.0 } else { 1.0 };
+        let x_axis_title = if use_minutes {
+            "Time (min)"
+        } else {
+            "Time (s)"
+        };
+
         let mut y_max = 0.0_f64;
         for sp in &table.species {
             for &c in &sp.concentrations {
@@ -2072,16 +2416,78 @@ impl ReactionPanelState {
                 }
             }
         }
+        if let Some(ref fit) = self.kinetic_fit {
+            for row in &fit.fitted {
+                for &c in row {
+                    if c.is_finite() && c > y_max {
+                        y_max = c;
+                    }
+                }
+            }
+        }
         if y_max <= 0.0 {
             y_max = 1.0;
         }
         y_max *= 1.1;
 
+        let tick_color = egui::Color32::from_rgb(148, 163, 184);
+        let grid_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(30, 41, 59));
+        let border_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(51, 65, 85));
+
+        // Top-left Y-axis label and unit (inside reserved top margin)
+        painter.text(
+            egui::pos2(rect.left() + 8.0, rect.top() + 6.0),
+            egui::Align2::LEFT_TOP,
+            format!("Conc ({})", table.concentration_unit),
+            egui::FontId::proportional(11.0),
+            egui::Color32::from_rgb(203, 213, 225),
+        );
+
+        // Plot gridlines and numeric ticks (5 ticks on both axes)
+        for k in 0..=4 {
+            let frac = k as f32 / 4.0;
+            let y = plot.bottom() - frac * plot.height();
+            painter.line_segment(
+                [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+                grid_stroke,
+            );
+            let y_val = y_max * (k as f64 / 4.0);
+            painter.text(
+                egui::pos2(plot.left() - 6.0, y),
+                egui::Align2::RIGHT_CENTER,
+                format_axis_tick(y_val),
+                egui::FontId::monospace(11.0),
+                tick_color,
+            );
+
+            let x = plot.left() + frac * plot.width();
+            painter.line_segment(
+                [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
+                grid_stroke,
+            );
+            let t_val = (t_min + (t_max - t_min) * (k as f64 / 4.0)) * t_scale;
+            painter.text(
+                egui::pos2(x, plot.bottom() + 2.0),
+                egui::Align2::CENTER_TOP,
+                format_axis_tick(t_val),
+                egui::FontId::monospace(11.0),
+                tick_color,
+            );
+        }
+        painter.rect_stroke(plot, 0.0, border_stroke, egui::StrokeKind::Inside);
+        painter.text(
+            egui::pos2(plot.center().x, rect.bottom() - 3.0),
+            egui::Align2::CENTER_BOTTOM,
+            x_axis_title,
+            egui::FontId::proportional(11.0),
+            tick_color,
+        );
+
         let px_of = |t: f64| plot.left() + ((t - t_min) / (t_max - t_min)) as f32 * plot.width();
         let py_of = |c: f64| plot.bottom() - (c / y_max).clamp(0.0, 1.0) as f32 * plot.height();
 
-        for sp in &table.species {
-            let col = species_role_color(sp.role);
+        for (si, sp) in table.species.iter().enumerate() {
+            let col = self.roi_color_for_name(&sp.name, si);
             for (&t, &c) in table.times_s.iter().zip(sp.concentrations.iter()) {
                 if c.is_finite() {
                     painter.circle_filled(egui::pos2(px_of(t), py_of(c)), 3.0, col);
@@ -2091,7 +2497,11 @@ impl ReactionPanelState {
 
         if let Some(ref fit) = self.kinetic_fit {
             for (si, row) in fit.fitted.iter().enumerate() {
-                let col = SERIES_PALETTE[si % SERIES_PALETTE.len()];
+                let col = fit
+                    .species_names
+                    .get(si)
+                    .map(|nm| self.roi_color_for_name(nm, si))
+                    .unwrap_or_else(|| series_color(si));
                 let pts: Vec<egui::Pos2> = fit
                     .times_s
                     .iter()
@@ -2103,20 +2513,58 @@ impl ReactionPanelState {
             }
         }
 
-        // Synchronized residual plot directly beneath
-        ui.add_space(3.0);
+        // Synchronized residual plot directly beneath with reserved header margin
+        ui.add_space(4.0);
         let (r_rect, _) = ui.allocate_exact_size(egui::vec2(width, res_h), egui::Sense::hover());
         let rp = ui.painter_at(r_rect);
         rp.rect_filled(r_rect, 4.0, egui::Color32::from_rgb(12, 18, 28));
-        let rplot = r_rect.shrink2(egui::vec2(48.0, 12.0));
-        let mid_y = rplot.center().y;
-        rp.line_segment(
-            [
-                egui::pos2(rplot.left(), mid_y),
-                egui::pos2(rplot.right(), mid_y),
-            ],
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(71, 85, 105)),
+        rp.rect_stroke(
+            r_rect,
+            4.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(45, 58, 78)),
+            egui::StrokeKind::Inside,
         );
+        let rplot = egui::Rect::from_min_max(
+            egui::pos2(r_rect.left() + left_m, r_rect.top() + 26.0),
+            egui::pos2(r_rect.right() - right_m, r_rect.bottom() - 32.0),
+        );
+        let mid_y = rplot.center().y;
+        rp.rect_stroke(rplot, 0.0, border_stroke, egui::StrokeKind::Inside);
+        draw_dashed_hline(
+            &rp,
+            rplot.left(),
+            rplot.right(),
+            mid_y,
+            6.0,
+            4.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(100, 116, 139)),
+        );
+
+        // X-axis ticks and label on residual plot
+        for k in 0..=4 {
+            let frac = k as f32 / 4.0;
+            let x = rplot.left() + frac * rplot.width();
+            rp.line_segment(
+                [egui::pos2(x, rplot.top()), egui::pos2(x, rplot.bottom())],
+                grid_stroke,
+            );
+            let t_val = (t_min + (t_max - t_min) * (k as f64 / 4.0)) * t_scale;
+            rp.text(
+                egui::pos2(x, rplot.bottom() + 2.0),
+                egui::Align2::CENTER_TOP,
+                format_axis_tick(t_val),
+                egui::FontId::monospace(11.0),
+                tick_color,
+            );
+        }
+        rp.text(
+            egui::pos2(rplot.center().x, r_rect.bottom() - 3.0),
+            egui::Align2::CENTER_BOTTOM,
+            x_axis_title,
+            egui::FontId::proportional(11.0),
+            tick_color,
+        );
+
         if let Some(ref fit) = self.kinetic_fit {
             let max_r = fit
                 .residuals
@@ -2127,28 +2575,64 @@ impl ReactionPanelState {
                     |acc, &v| if v.is_finite() { acc.max(v.abs()) } else { acc },
                 )
                 .max(1e-6);
+            // Y-axis ticks (+max_r, 0, -max_r)
+            for (y, val) in [
+                (rplot.top() + 4.0, max_r),
+                (mid_y, 0.0),
+                (rplot.bottom() - 4.0, -max_r),
+            ] {
+                rp.text(
+                    egui::pos2(rplot.left() - 6.0, y),
+                    egui::Align2::RIGHT_CENTER,
+                    format_axis_tick(val),
+                    egui::FontId::monospace(11.0),
+                    tick_color,
+                );
+            }
             for (si, row) in fit.residuals.iter().enumerate() {
-                let col = SERIES_PALETTE[si % SERIES_PALETTE.len()];
+                let col = fit
+                    .species_names
+                    .get(si)
+                    .map(|nm| self.roi_color_for_name(nm, si))
+                    .unwrap_or_else(|| series_color(si));
                 for (&t, &res) in fit.times_s.iter().zip(row.iter()) {
                     if res.is_finite() {
-                        let x = px_of(t);
+                        let x =
+                            rplot.left() + ((t - t_min) / (t_max - t_min)) as f32 * rplot.width();
                         let y = mid_y - (res / max_r) as f32 * (rplot.height() * 0.42);
                         rp.circle_filled(egui::pos2(x, y), 2.4, col);
                     }
                 }
             }
+            // Title strictly in reserved top header strip above rplot.top()
             rp.text(
-                egui::pos2(rplot.left() + 4.0, rplot.top() + 2.0),
+                egui::pos2(r_rect.left() + 8.0, r_rect.top() + 6.0),
                 egui::Align2::LEFT_TOP,
                 format!(
-                    "{} residuals (R2={:.4}, max |e|={:.2e})",
+                    "Residuals ({}) — {} (R2={:.4}, max |e|={:.2e})",
+                    table.concentration_unit,
                     kinetic_model_label(fit.model),
                     fit.r_squared,
                     max_r
                 ),
-                egui::FontId::monospace(11.0),
-                egui::Color32::from_rgb(148, 163, 184),
+                egui::FontId::proportional(11.0),
+                egui::Color32::from_rgb(203, 213, 225),
             );
+            let has_flagged = fit
+                .parameters
+                .iter()
+                .any(|p| p.unidentifiable || p.bound_hit);
+            if has_flagged {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Model contains unidentifiable or bound-hit parameter(s); prefer a simpler model or No Reaction.",
+                    )
+                    .size(11.0)
+                    .strong()
+                    .color(egui::Color32::from_rgb(253, 224, 71)),
+                );
+            }
             ui.add_space(4.0);
             egui::Grid::new("reaction_fit_params_grid")
                 .striped(true)
@@ -2156,28 +2640,35 @@ impl ReactionPanelState {
                 .show(ui, |ui| {
                     ui.strong("Parameter");
                     ui.strong("Value");
-                    ui.strong("95% CI");
+                    ui.strong("Wald 95% CI").on_hover_text(
+                        "Asymptotic Wald 95% confidence interval; lower bound clamped at 0 for non-negative concentrations.",
+                    );
                     ui.strong("Unit");
                     ui.strong("Flag");
                     ui.end_row();
                     for p in &fit.parameters {
+                        let ci_lo = format_display_ci95_lo(&p.name, &p.unit, p.ci95_lo);
                         ui.label(&p.name);
                         ui.label(egui::RichText::new(format!("{:.4e}", p.value)).monospace());
                         ui.label(
-                            egui::RichText::new(format!("[{:.3e}, {:.3e}]", p.ci95_lo, p.ci95_hi))
+                            egui::RichText::new(format!("[{ci_lo:.3e}, {:.3e}]", p.ci95_hi))
                                 .monospace(),
                         );
                         ui.label(&p.unit);
                         if p.bound_hit {
+                            let tip = param_flag_tooltip(fit, &p.name, true);
                             ui.label(
                                 egui::RichText::new("bound-hit")
                                     .color(egui::Color32::from_rgb(248, 113, 113)),
-                            );
+                            )
+                            .on_hover_text(tip);
                         } else if p.unidentifiable {
+                            let tip = param_flag_tooltip(fit, &p.name, false);
                             ui.label(
                                 egui::RichText::new("unidentifiable")
                                     .color(egui::Color32::from_rgb(250, 204, 21)),
-                            );
+                            )
+                            .on_hover_text(tip);
                         } else {
                             ui.label("ok");
                         }
@@ -2185,6 +2676,13 @@ impl ReactionPanelState {
                     }
                 });
         } else {
+            rp.text(
+                egui::pos2(r_rect.left() + 8.0, r_rect.top() + 6.0),
+                egui::Align2::LEFT_TOP,
+                format!("Residuals ({})", table.concentration_unit),
+                egui::FontId::proportional(11.0),
+                tick_color,
+            );
             rp.text(
                 rplot.center(),
                 egui::Align2::CENTER_CENTER,
@@ -2429,7 +2927,9 @@ impl ReactionPanelState {
                 ui.strong("Trend");
                 ui.strong("Role");
                 ui.strong("tau");
-                ui.strong("q (BH)");
+                ui.strong("q / q_turn").on_hover_text(
+                    "Benjamini-Hochberg FDR q-value: q_turn (turnaround test) for RiseThenDecay / DecayThenRise, monotonic Mann-Kendall q_MK otherwise.",
+                );
                 ui.strong("Slope/min");
                 ui.strong("Max d-shift");
                 ui.strong("Tag");
@@ -2442,7 +2942,20 @@ impl ReactionPanelState {
                     ui.label(
                         egui::RichText::new(format!("{:.3}", obs.mann_kendall.tau)).monospace(),
                     );
-                    ui.label(egui::RichText::new(format!("{:.2e}", obs.q_value)).monospace());
+                    if is_turnaround_trend(obs.trend) {
+                        let qt = obs.turn_q_value.unwrap_or(obs.q_value);
+                        ui.label(egui::RichText::new(format!("q_turn={qt:.2e}")).monospace())
+                            .on_hover_text(format!(
+                                "Turnaround FDR q_turn = {qt:.3e} (monotonic Mann-Kendall q_MK = {:.3e})",
+                                obs.q_value
+                            ));
+                    } else {
+                        ui.label(egui::RichText::new(format!("{:.2e}", obs.q_value)).monospace())
+                            .on_hover_text(format!(
+                                "Monotonic Mann-Kendall BH-FDR q_MK = {:.3e}",
+                                obs.q_value
+                            ));
+                    }
                     ui.label(egui::RichText::new(format!("{:.2e}", obs.slope_per_min)).monospace());
                     ui.label(
                         egui::RichText::new(format!("{:.4}", obs.max_shift_drift_ppm)).monospace(),
