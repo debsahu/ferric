@@ -821,12 +821,12 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 - **User/CLI/GUI Contract**: Reproducibly assemble paired folded and IDP protein structures and chemical shifts (with explicit pH, temperature, referencing-offset, and outlier curation), cluster by `<= 25%` sequence identity / `TM < 0.50` using `HomologFirewall`, and freeze a SHA-256-verified preregistered cold holdout manifest before training.
 - **Quantitative Done Gate**: Manifest reproduces deterministically with `0` homolog leakage across train/val/cold-holdout splits and documented provenance for every included entry. `[ ]`
 
-### T34.2: Trained `LEGOLAS` ANI-AEV Backbone + Sidechain Methyl Ensemble Weights & Calibrated Uncertainty (`v0.21.0`, depends on `T34.1`) `[ ]`
+### T34.2: MIT `LEGOLAS` Direct Weight Conversion, Optional BMRB-Trained Ensemble Weights & Lazy On-Demand Loading (`v0.21.0`, depends on `T34.1`) `[ ]`
 - **Task ID**: `T34.2`
-- **Owned Files/Modules**: `crates/nmr-core/src/legolas_shifts.rs`, `crates/nmr-gpu/`, `crates/nmr-core/tests/`
+- **Owned Files/Modules**: `scripts/convert_legolas_weights.py`, `crates/nmr-core/src/legolas_shifts.rs`, `crates/nmr-gpu/`, `crates/nmr-core/tests/`
 - **Clean-Room Literature Citations**: Darrows et al. (*J. Chem. Theory Comput.* 2025, `LEGOLAS` MIT architecture); Smith, Isayev & Roitberg (*Chem. Sci.* 2017, ANI-1 AEVs); Behler & Parrinello (*Phys. Rev. Lett.* 2007).
-- **User/CLI/GUI Contract**: Train and bundle compact SHA-256-verified `LEGOLAS-V1` (int8/fp32) ensemble weights covering backbone (`H^N`, `15N`, `13CA`, `13CB`, `13C'`, `1HA`) and `ILVMAT` methyl shifts with calibrated epistemic `+/- sigma` uncertainty and fast CPU/WebGPU batch inference, removing the default `untrained-architecture-no-bundled-weights` fail-closed error once verified.
-- **Quantitative Done Gate**: Single-shot cold holdout beats `struct_shifts` RMSE across all 6 backbone nuclei with calibrated 95% coverage, `< 1e-4 ppm` CPU/WebGPU parity, and documented bundle size/latency limits. `[ ]`
+- **User/CLI/GUI Contract**: Directly convert upstream MIT-licensed `LEGOLAS` checkpoints into SHA-256-verified `LEGOLAS-V1` (int8/fp32) weight bundles (alongside optional BMRB-trained backbone `H^N`, `15N`, `13CA`, `13CB`, `13C'`, `1HA` + `ILVMAT` methyl ensembles) with calibrated epistemic `+/- sigma` uncertainty and fast CPU/WebGPU batch inference, removing the default `untrained-architecture-no-bundled-weights` fail-closed error once verified. Load and cache model weights **lazily on demand** only when `legolas_shifts` is invoked (`OnceLock` + local disk cache on desktop; on-demand fetch on `wasm32`), keeping startup RAM and default binary/WASM bundle size at zero when unused.
+- **Quantitative Done Gate**: Upstream MIT checkpoint conversion passes numerical parity against reference predictions; single-shot cold holdout beats `struct_shifts` RMSE across all 6 backbone nuclei with calibrated 95% coverage, `< 1e-4 ppm` CPU/WebGPU parity, lazy-load test confirming zero allocation/bundle load prior to first call, and documented bundle size/latency limits. `[ ]`
 
 ### T34.3: `POTENCI`-Grade Coil Baseline, `pLDDT`-Blended Hybrid Predictor & Opt-In BMRB Homology Shift Transfer (`v0.21.0`, depends on `T34.2`) `[ ]`
 - **Task ID**: `T34.3`
@@ -855,6 +855,13 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 - **Clean-Room Literature Citations**: All peer-reviewed citations from `T34.1`–`T34.5`.
 - **User/CLI/GUI Contract**: Author clean-room Spec 28 covering corpus curation, homolog-firewall splits, `LEGOLAS-V1` training/quantization/calibration, `POTENCI`-grade hybrid blending, opt-in homology transfer, `BME` reweighting, and Day-1 starting-point planning; publish cold validation results with 95% CIs and add a user manual chapter.
 - **Quantitative Done Gate**: Spec 28, cold validation report, `build_docs_manual.py --check`, `check_docs_cli_flags.py --check`, native + `wasm32` `clippy`, and workspace test suites pass with `0`-byte diff on `docs/specs/03-assignment.md`. `[ ]`
+
+### T34.7: Direct Upstream MIT `FID-Net` Weight Conversion, Lazy On-Demand Loading & CLI/GUI/WASM Wiring (`v0.21.0`, companion to `T34.2`) `[ ]`
+- **Task ID**: `T34.7`
+- **Owned Files/Modules**: `scripts/convert_fidnet_weights.py`, `crates/nmr-core/src/fidnet.rs`, `crates/nmr-cli/`, `crates/nmr-gui/`, `crates/nmr-core/tests/`
+- **Clean-Room Literature Citations**: Karunanithy & Hansen (*J. Biomol. NMR* 2021, 75, 179–191, MIT-licensed `FID-Net` architecture & weights at `gogulan-k/FID-Net`); Karunanithy, Mackenzie & Hansen (*J. Am. Chem. Soc.* 2021, 143, 16935–16942); Shukla et al. (*Sci. Adv.* 2024).
+- **User/CLI/GUI Contract**: Directly convert upstream MIT-licensed `gogulan-k/FID-Net` checkpoints into SHA-256-verified `FIDNET-V1` binary bundles supporting 2D/3D NUS reconstruction, virtual homonuclear/heteronuclear decoupling, and time-domain FID denoising. Share a unified **lazy on-demand model loader** with `LEGOLAS` (`OnceLock` + local disk cache on desktop; on-demand fetch on `wasm32`), ensuring zero memory and zero default binary/WASM bundle overhead unless the module is explicitly invoked. Complete Phase 22 Follow-Up #3 `weights_trained` gate hardening, wire into `ferric process` and the GUI NUS panel alongside IST/FISTA and MaxEnt, and retain a clean backend trait slot for future schedule-agnostic diffusion NUS models (e.g., `DM-NMR`, Chen et al. *Anal. Chem.* 2026) if open weights become available.
+- **Quantitative Done Gate**: Converted `FIDNET-V1` bundles pass SHA-256 verification and numerical parity checks against upstream `FID-Net` reference outputs; lazy-loading test confirms zero model allocation/fetch prior to first invocation; fail-closed gate rejects untrained/corrupt bundles; `ferric process` and GUI NUS wiring pass native and `wasm32-unknown-unknown` builds with `0`-byte diff on `docs/specs/03-assignment.md`. `[ ]`
 
 ---
 
