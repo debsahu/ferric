@@ -6601,19 +6601,58 @@ fn describe_ring_substituent(
             };
             if let Some(stem) = base {
                 if subs.is_empty() {
-                    let het_pos = ring
-                        .iter()
-                        .position(|&a| matches!(mol.atoms[a].element.as_str(), "O" | "S" | "N"))?;
-                    let mut best_loc = usize::MAX;
-                    for dir in [1isize, -1isize] {
-                        let loc = ((att_pos as isize - het_pos as isize) * dir)
-                            .rem_euclid(ring.len() as isize)
-                            as usize
-                            + 1;
-                        if loc < best_loc {
-                            best_loc = loc;
+                    let best_loc = if matches!(stem, "1H-pyrazol" | "1H-imidazol") {
+                        let n_positions: Vec<usize> = ring
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, &a)| mol.atoms[a].element == "N")
+                            .map(|(i, _)| i)
+                            .collect();
+                        if n_positions.len() != 2 {
+                            return None;
                         }
-                    }
+                        let anchor_pos = if mol.atoms[ring[att_pos]].element == "N" {
+                            // N-attached substituent replaces the indicated H on the attachment N.
+                            let other_n = n_positions.iter().copied().find(|&p| p != att_pos)?;
+                            if mol.total_h_count(ring[other_n]) > 0 {
+                                return None;
+                            }
+                            att_pos
+                        } else {
+                            // C-attached substituent: indicated hydrogen `[nH]` MUST anchor locant 1.
+                            let nh_positions: Vec<usize> = n_positions
+                                .iter()
+                                .copied()
+                                .filter(|&p| mol.total_h_count(ring[p]) == 1)
+                                .collect();
+                            if nh_positions.len() != 1 {
+                                return None;
+                            }
+                            nh_positions[0]
+                        };
+                        let other_n = n_positions.iter().copied().find(|&p| p != anchor_pos)?;
+                        let len = ring.len() as isize;
+                        let dir = [1isize, -1isize].into_iter().min_by_key(|&d| {
+                            ((other_n as isize - anchor_pos as isize) * d).rem_euclid(len)
+                        })?;
+                        ((att_pos as isize - anchor_pos as isize) * dir).rem_euclid(len) as usize
+                            + 1
+                    } else {
+                        let het_pos = ring.iter().position(|&a| {
+                            matches!(mol.atoms[a].element.as_str(), "O" | "S" | "N")
+                        })?;
+                        let mut loc_min = usize::MAX;
+                        for dir in [1isize, -1isize] {
+                            let loc = ((att_pos as isize - het_pos as isize) * dir)
+                                .rem_euclid(ring.len() as isize)
+                                as usize
+                                + 1;
+                            if loc < loc_min {
+                                loc_min = loc;
+                            }
+                        }
+                        loc_min
+                    };
                     return Some(format!("{stem}-{best_loc}-yl"));
                 }
             }
@@ -7123,13 +7162,47 @@ fn attach_recursive_substituent(
                     let frag = AnalytMol::from_smiles(smi)?;
                     let rings = frag.sssr_rings();
                     let ring = &rings[0];
-                    let het_pos = ring
-                        .iter()
-                        .position(|&a| matches!(frag.atoms[a].element.as_str(), "O" | "S" | "N"))
-                        .unwrap_or(0);
-                    let ordered: Vec<usize> = (0..ring.len())
-                        .map(|k| ring[(het_pos + k) % ring.len()])
-                        .collect();
+                    let ordered: Vec<usize> = if matches!(stem, "1h-pyrazol" | "1h-imidazol") {
+                        let n_positions: Vec<usize> = ring
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, &a)| frag.atoms[a].element == "N")
+                            .map(|(i, _)| i)
+                            .collect();
+                        let nh_pos = n_positions
+                            .iter()
+                            .copied()
+                            .find(|&p| frag.total_h_count(ring[p]) == 1)
+                            .unwrap_or(0);
+                        let other_n = n_positions
+                            .iter()
+                            .copied()
+                            .find(|&p| p != nh_pos)
+                            .unwrap_or(nh_pos);
+                        let len = ring.len() as isize;
+                        let dir = [1isize, -1isize]
+                            .into_iter()
+                            .min_by_key(|&d| {
+                                ((other_n as isize - nh_pos as isize) * d).rem_euclid(len)
+                            })
+                            .unwrap_or(1);
+                        (0..ring.len())
+                            .map(|k| {
+                                let idx = (nh_pos as isize + k as isize * dir).rem_euclid(len);
+                                ring[idx as usize]
+                            })
+                            .collect()
+                    } else {
+                        let het_pos = ring
+                            .iter()
+                            .position(|&a| {
+                                matches!(frag.atoms[a].element.as_str(), "O" | "S" | "N")
+                            })
+                            .unwrap_or(0);
+                        (0..ring.len())
+                            .map(|k| ring[(het_pos + k) % ring.len()])
+                            .collect()
+                    };
                     if loc == 0 || loc > ordered.len() {
                         return Err(format!("invalid locant {loc} for '{sub}'"));
                     }

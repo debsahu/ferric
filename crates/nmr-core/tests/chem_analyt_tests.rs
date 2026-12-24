@@ -6279,3 +6279,31 @@ fn r2_verdict_items_1_4_5_6_7_regressions() {
         "¹H NMR (400 MHz, CDCl3): no ¹H signals."
     );
 }
+
+#[test]
+fn r3_verdict_r2_azole_substituent_locants_use_nh_anchor() {
+    let cases = [
+        (
+            "N[C@@H](Cc1c[nH]cn1)C(=O)O",
+            "(2S)-2-amino-3-(1H-imidazol-4-yl)propanoic acid",
+        ),
+        ("NCCc1c[nH]cn1", "2-(1H-imidazol-4-yl)ethan-1-amine"),
+        ("O=C(O)Cc1c[nH]cn1", "2-(1H-imidazol-4-yl)ethanoic acid"),
+        ("OCCc1c[nH]cn1", "2-(1H-imidazol-4-yl)ethan-1-ol"),
+        ("OCc1c[nH]cn1", "(1H-imidazol-4-yl)methanol"),
+        ("OCc1cc[nH]n1", "(1H-pyrazol-3-yl)methanol"),
+        ("OCc1cn[nH]c1", "(1H-pyrazol-4-yl)methanol"),
+        ("OCc1n[nH]cc1", "(1H-pyrazol-3-yl)methanol"),
+        ("OCc1[nH]ncc1", "(1H-pyrazol-5-yl)methanol"),
+        ("OCc1nc[nH]c1", "(1H-imidazol-4-yl)methanol"),
+        ("OCc1[nH]cnc1", "(1H-imidazol-5-yl)methanol"),
+        ("OCc1ncc[nH]1", "(1H-imidazol-2-yl)methanol"),
+        ("OCCn1ccnc1", "2-(1H-imidazol-1-yl)ethan-1-ol"),
+        ("OCCn1cccn1", "2-(1H-pyrazol-1-yl)ethan-1-ol"),
+    ];
+    for (smi, expected) in cases {
+        let mol = AnalytMol::from_smiles(smi).unwrap_or_else(|e| panic!("{smi}: {e}"));
+        let name = mol_to_iupac_name(&mol).unwrap_or_else(|e| panic!("{smi}: {e}"));
+        assert_eq!(name, expected, "wrong azole locant for {smi}");
+    }
+}

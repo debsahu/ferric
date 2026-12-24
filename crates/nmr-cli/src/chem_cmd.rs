@@ -550,8 +550,7 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
     let _ = kekulize(&mut mol);
     let amol = AnalytMol::from(&mol);
     let props = compute_phys_chem_props(&amol)?;
-    let pin =
-        mol_to_iupac_name(&amol).unwrap_or_else(|_| "(multi-component / non-PIN)".to_string());
+    let pin = mol_to_iupac_name(&amol).unwrap_or_else(|_| "(no systematic name)".to_string());
     let can_smi = write_canonical_smiles(&mol);
     let inchi = write_inchi(&mol);
     let inchikey = write_inchikey(&mol);
