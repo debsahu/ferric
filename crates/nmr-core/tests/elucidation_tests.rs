@@ -1,0 +1,560 @@
+//! Integration tests for `nmr_core::chem_analyt::elucidation` and additive
+//! `EvidenceGraph` wiring (`T35.2`, `docs/specs/29-agentic-structure-elucidation.md`).
+
+use std::collections::BTreeMap;
+
+use nmr_core::chem_analyt::elucidation::{
+    hungarian_optimal_match, normalize_candidate_posteriors, run_elucidation_loop,
+    score_candidate_against_experiment, simulate_candidate_spectra, suggest_next_2d_experiments,
+    validate_candidate_smiles, CandidateValidationSpec, ElucidationError,
+    ElucidationExperimentKind, ForwardSimulationConfig, ObservedCrossPeak2D, ObservedSpectra,
+    ScoringConfig, SuggestionConfig, ThroughSpaceContact,
+};
+use nmr_core::evidence_graph::{
+    EvidenceGraph, EvidenceNucleus, ExperimentKind, ResonanceEntity, SpectralAnchor,
+    SpectralObservation,
+};
+
+fn build_observed_from_sim(
+    smiles: &str,
+    sim_cfg: &ForwardSimulationConfig,
+    h1_offset: f64,
+    c13_offset: f64,
+    include_2d: bool,
+) -> ObservedSpectra {
+    let val = validate_candidate_smiles(smiles, None).expect("fixture SMILES must be valid");
+    let sim = simulate_candidate_spectra(&val, sim_cfg, None).expect("simulation must succeed");
+    let mut obs = ObservedSpectra {
+        h1_ppm: Some(
+            sim.h1_peaks
+                .iter()
+                .enumerate()
+                .map(|(i, p)| p.shift_ppm + if i % 2 == 0 { h1_offset } else { -h1_offset })
+                .collect(),
+        ),
+        c13_ppm: Some(
+            sim.c13_peaks
+                .iter()
+                .enumerate()
+                .map(|(i, p)| p.shift_ppm + if i % 2 == 0 { c13_offset } else { -c13_offset })
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    if include_2d {
+        obs.hsqc = Some(
+            sim.hsqc_peaks
+                .iter()
+                .map(|p| ObservedCrossPeak2D {
+                    f2_ppm: p.f2_ppm + h1_offset,
+                    f1_ppm: p.f1_ppm + c13_offset,
+                })
+                .collect(),
+        );
+        obs.hmbc = Some(
+            sim.hmbc_peaks
+                .iter()
+                .map(|p| ObservedCrossPeak2D {
+                    f2_ppm: p.f2_ppm + h1_offset,
+                    f1_ppm: p.f1_ppm + c13_offset,
+                })
+                .collect(),
+        );
+        obs.cosy = Some(
+            sim.cosy_peaks
+                .iter()
+                .map(|p| ObservedCrossPeak2D {
+                    f2_ppm: p.f2_ppm + h1_offset,
+                    f1_ppm: p.f1_ppm - h1_offset,
+                })
+                .collect(),
+        );
+    }
+    obs
+}
+
+#[test]
+fn valence_validation_rejects_hypervalent_neutral_atoms_and_bad_smiles() {
+    for bad in [
+        "CC(C)(C)(C)C", // neutral C valence 5
+        "CN(C)(C)C",    // neutral N valence 4
+        "CO(C)(C)",     // neutral O valence 3
+        "O=O=O",        // neutral O valence 4
+        "C(=O)(=O)=O",  // neutral C valence 6
+    ] {
+        let err = match validate_candidate_smiles(bad, None) {
+            Err(e) => e,
+            Ok(_) => panic!("{bad} must be rejected as hypervalent"),
+        };
+        assert!(
+            matches!(err, ElucidationError::ValenceViolation { .. }),
+            "expected ValenceViolation for {bad}, got {err:?}"
+        );
+    }
+
+    assert!(matches!(
+        validate_candidate_smiles("", None),
+        Err(ElucidationError::EmptySmiles)
+    ));
+    assert!(matches!(
+        validate_candidate_smiles("   ", None),
+        Err(ElucidationError::EmptySmiles)
+    ));
+    assert!(matches!(
+        validate_candidate_smiles("C(C(C", None),
+        Err(ElucidationError::ParseError { .. })
+    ));
+
+    // Valid closed-shell neutral, aromatic, and formally charged species pass cleanly.
+    for good in [
+        "CCO",
+        "COC",
+        "Cc1ccccc1",
+        "c1ccncc1",
+        "c1cc[nH]c1",
+        "c1ccoc1",
+        "C[N+](=O)[O-]",
+        "C[N+](C)(C)C",
+        "CS(=O)(=O)C",
+        "C(O)(O)(O)(O)",
+    ] {
+        let ok = validate_candidate_smiles(good, None)
+            .unwrap_or_else(|e| panic!("valid molecule {good} must pass validation: {e}"));
+        assert!(ok.exact_mass_da > 0.0 && ok.rdbe >= 0.0);
+    }
+}
+
+#[test]
+fn formula_and_exact_mass_validation() {
+    let spec = CandidateValidationSpec {
+        expected_formula: Some("C2H6O".to_string()),
+        expected_exact_mass_da: Some(46.041_865),
+        exact_mass_tol_da: Some(0.002),
+        require_neutral: true,
+    };
+
+    let eth = validate_candidate_smiles("CCO", Some(&spec)).expect("ethanol matches C2H6O");
+    assert_eq!(eth.formula, "C2H6O");
+    assert!((eth.rdbe - 0.0).abs() < 1e-9);
+
+    let mismatch = validate_candidate_smiles("CCCO", Some(&spec)).unwrap_err();
+    assert!(matches!(mismatch, ElucidationError::FormulaMismatch { .. }));
+
+    let mass_spec = CandidateValidationSpec {
+        expected_formula: None,
+        expected_exact_mass_da: Some(46.000),
+        exact_mass_tol_da: Some(0.005),
+        require_neutral: false,
+    };
+    let mass_err = validate_candidate_smiles("CCO", Some(&mass_spec)).unwrap_err();
+    assert!(matches!(
+        mass_err,
+        ElucidationError::ExactMassMismatch { .. }
+    ));
+
+    let charge_err = validate_candidate_smiles("C[N+](C)(C)C", Some(&spec)).unwrap_err();
+    assert!(matches!(charge_err, ElucidationError::InvalidInput { .. }));
+}
+
+#[test]
+fn hungarian_optimal_match_beats_greedy_trap_and_matches_brute_force() {
+    // Classic greedy trap: greedy picks (0,0)=0.1 then forced (1,1)=10.0 (sum 10.1),
+    // while optimal Hungarian picks (0,1)=1.0 and (1,0)=1.1 (sum 2.1).
+    let cost = vec![vec![0.1, 1.0], vec![1.1, 10.0]];
+    let res = hungarian_optimal_match(&cost, 2, 50.0, 50.0).expect("Hungarian must succeed");
+    assert_eq!(res.matched_pairs.len(), 2);
+    assert!(res.missing_pred_indices.is_empty());
+    assert!(res.spurious_obs_indices.is_empty());
+    assert!((res.total_cost - 2.1).abs() < 1e-12);
+
+    // When match cost exceeds missing + spurious penalty, leaving both unmatched wins.
+    let bad_cost = vec![vec![12.0]];
+    let unmatched =
+        hungarian_optimal_match(&bad_cost, 1, 4.0, 4.0).expect("Hungarian must succeed");
+    assert!(unmatched.matched_pairs.is_empty());
+    assert_eq!(unmatched.missing_pred_indices, vec![0]);
+    assert_eq!(unmatched.spurious_obs_indices, vec![0]);
+    assert!((unmatched.total_cost - 8.0).abs() < 1e-12);
+
+    // Verify exact optimality against brute-force enumeration on a 3x4 rectangular matrix.
+    let rect = vec![
+        vec![0.4, 2.8, 1.5, 9.0],
+        vec![0.5, 0.9, 6.2, 2.1],
+        vec![3.7, 0.8, 1.2, 0.6],
+    ];
+    let miss_p = 3.0;
+    let spur_p = 2.5;
+    let h = hungarian_optimal_match(&rect, 4, miss_p, spur_p).expect("Hungarian must succeed");
+
+    let mut best_bf = f64::INFINITY;
+    // Enumerate partial injections from 3 rows -> {0,1,2,3, None}
+    let choices: [Option<usize>; 5] = [Some(0), Some(1), Some(2), Some(3), None];
+    for c0 in choices {
+        for c1 in choices {
+            if c0.is_some() && c0 == c1 {
+                continue;
+            }
+            for c2 in choices {
+                if c2.is_some() && (c2 == c0 || c2 == c1) {
+                    continue;
+                }
+                let assign = [c0, c1, c2];
+                let mut total = 0.0;
+                let mut matched_obs = 0usize;
+                for (r, mc) in assign.iter().enumerate() {
+                    match mc {
+                        Some(col) => {
+                            total += rect[r][*col];
+                            matched_obs += 1;
+                        }
+                        None => total += miss_p,
+                    }
+                }
+                total += (4 - matched_obs) as f64 * spur_p;
+                if total < best_bf {
+                    best_bf = total;
+                }
+            }
+        }
+    }
+    assert!(
+        (h.total_cost - best_bf).abs() < 1e-12,
+        "Hungarian {} != brute-force {}",
+        h.total_cost,
+        best_bf
+    );
+}
+
+#[test]
+fn top1_accuracy_and_posterior_calibration_on_three_constitutional_isomer_panels() {
+    let sim_cfg = ForwardSimulationConfig::default();
+    let score_cfg = ScoringConfig::default();
+    let sug_cfg = SuggestionConfig::default();
+
+    let panels: Vec<(&str, &str, Vec<&str>)> = vec![
+        ("ethanol_vs_dme", "CCO", vec!["CCO", "COC"]),
+        ("propanol_isomers", "CCCO", vec!["CCCO", "CC(O)C"]),
+        (
+            "xylene_regioisomers",
+            "Cc1ccc(C)cc1",
+            vec!["Cc1ccccc1C", "Cc1cccc(C)c1", "Cc1ccc(C)cc1"],
+        ),
+        (
+            "ester_regioisomers",
+            "CC(=O)OCC",
+            vec!["CC(=O)OCC", "CCC(=O)OC", "CCCC(=O)O"],
+        ),
+    ];
+
+    for (name, truth, candidates) in panels {
+        let truth_val = validate_candidate_smiles(truth, None).expect("truth valid");
+        let obs = build_observed_from_sim(truth, &sim_cfg, 0.02, 0.35, true);
+        let cand_strings: Vec<String> = candidates.iter().map(|s| (*s).to_string()).collect();
+        let val_spec = CandidateValidationSpec {
+            expected_formula: Some(truth_val.formula.clone()),
+            ..Default::default()
+        };
+        let session = run_elucidation_loop(
+            &cand_strings,
+            &obs,
+            Some(&val_spec),
+            &sim_cfg,
+            &score_cfg,
+            &sug_cfg,
+            None,
+        )
+        .expect("elucidation loop must succeed");
+
+        assert!(
+            session.rejected_candidates.is_empty(),
+            "panel {name} had unexpected rejections: {:?}",
+            session.rejected_candidates
+        );
+        let sum_p: f64 = session
+            .ranked_candidates
+            .iter()
+            .map(|c| c.posterior_prob)
+            .sum();
+        assert!(
+            (sum_p - 1.0).abs() < 1e-12,
+            "panel {name} posteriors sum to {sum_p}, expected 1.0"
+        );
+        assert_eq!(
+            session.ranked_candidates[0].canonical_smiles,
+            truth_val.canonical_smiles,
+            "panel {name} failed Top-1: ranked {:?}",
+            session
+                .ranked_candidates
+                .iter()
+                .map(|c| (&c.canonical_smiles, c.posterior_prob, c.total_cost))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn shannon_information_gain_selects_discriminating_2d_and_zeros_acquired_or_identical() {
+    let sim_cfg = ForwardSimulationConfig::default();
+    let sug_cfg = SuggestionConfig::default();
+
+    let eth = validate_candidate_smiles("CCO", None).unwrap();
+    let dme = validate_candidate_smiles("COC", None).unwrap();
+    let sim_eth = simulate_candidate_spectra(&eth, &sim_cfg, None).unwrap();
+    let sim_dme = simulate_candidate_spectra(&dme, &sim_cfg, None).unwrap();
+
+    // Ethanol has vicinal 3J COSY cross-peaks; dimethyl ether has zero across oxygen.
+    assert!(!sim_eth.cosy_peaks.is_empty());
+    assert!(sim_dme.cosy_peaks.is_empty());
+
+    // Equal prior (degenerate) candidates with no 2D data acquired yet.
+    let empty_obs = ObservedSpectra::default();
+    let score_cfg = ScoringConfig::default();
+    let mut cands = vec![
+        score_candidate_against_experiment(&eth, &sim_eth, &empty_obs, &score_cfg).unwrap(),
+        score_candidate_against_experiment(&dme, &sim_dme, &empty_obs, &score_cfg).unwrap(),
+    ];
+    normalize_candidate_posteriors(&mut cands, 1.0).unwrap();
+    assert!((cands[0].posterior_prob - 0.5).abs() < 1e-12);
+
+    let sugs = suggest_next_2d_experiments(&cands, &[], &sug_cfg).unwrap();
+    let cosy = sugs
+        .iter()
+        .find(|s| s.experiment == ElucidationExperimentKind::Cosy)
+        .unwrap();
+    let hmbc = sugs
+        .iter()
+        .find(|s| s.experiment == ElucidationExperimentKind::Hmbc)
+        .unwrap();
+    assert!(
+        cosy.information_gain_bits > 0.5 && cosy.information_gain_bits <= 1.0 + 1e-12,
+        "expected strong COSY IG in (0.5, 1.0], got {}",
+        cosy.information_gain_bits
+    );
+    assert!(
+        hmbc.information_gain_bits > 0.5 && hmbc.information_gain_bits <= 1.0 + 1e-12,
+        "expected strong HMBC IG in (0.5, 1.0], got {}",
+        hmbc.information_gain_bits
+    );
+    assert!(!cosy.distinguishing_peak_pairs.is_empty());
+
+    // Marking COSY as already acquired forces its IG to strictly 0.0.
+    let sugs_after =
+        suggest_next_2d_experiments(&cands, &[ElucidationExperimentKind::Cosy], &sug_cfg).unwrap();
+    let cosy_after = sugs_after
+        .iter()
+        .find(|s| s.experiment == ElucidationExperimentKind::Cosy)
+        .unwrap();
+    assert!(cosy_after.already_acquired);
+    assert_eq!(cosy_after.information_gain_bits, 0.0);
+
+    // Identical molecules yield strictly 0.0 bits across all 2D experiments.
+    let eth_dup = validate_candidate_smiles("OCC", None).unwrap();
+    let sim_dup = simulate_candidate_spectra(&eth_dup, &sim_cfg, None).unwrap();
+    let mut dup_cands = vec![
+        score_candidate_against_experiment(&eth, &sim_eth, &empty_obs, &score_cfg).unwrap(),
+        score_candidate_against_experiment(&eth_dup, &sim_dup, &empty_obs, &score_cfg).unwrap(),
+    ];
+    normalize_candidate_posteriors(&mut dup_cands, 1.0).unwrap();
+    let dup_sugs = suggest_next_2d_experiments(&dup_cands, &[], &sug_cfg).unwrap();
+    for s in dup_sugs {
+        assert_eq!(
+            s.information_gain_bits, 0.0,
+            "identical predictions must yield 0.0 bits for {}",
+            s.experiment
+        );
+    }
+}
+
+#[test]
+fn three_d_contacts_drive_noesy_roesy_discrimination_for_identical_2d_graphs() {
+    let sim_cfg = ForwardSimulationConfig::default();
+    let score_cfg = ScoringConfig::default();
+    let sug_cfg = SuggestionConfig::default();
+
+    // 4-methylcyclohexanol has distinct CH3 (atom 0) and CH-OH (atom 4) 1H signals.
+    let cis = validate_candidate_smiles("CC1CCC(O)CC1", None).unwrap();
+    let trans = validate_candidate_smiles("CC1CCC(O)CC1", None).unwrap();
+
+    // Only cis carries a short cross-ring 3D H···H contact (2.3 Å) between CH3 and CH-OH.
+    let cis_contacts = vec![ThroughSpaceContact {
+        atom_a: 0,
+        atom_b: 4,
+        distance_angstrom: 2.3,
+    }];
+    let trans_contacts: Vec<ThroughSpaceContact> = Vec::new();
+
+    let sim_cis = simulate_candidate_spectra(&cis, &sim_cfg, Some(&cis_contacts)).unwrap();
+    let sim_trans = simulate_candidate_spectra(&trans, &sim_cfg, Some(&trans_contacts)).unwrap();
+    assert!(sim_cis.used_3d_contacts && sim_trans.used_3d_contacts);
+    assert!(!sim_cis.noesy_peaks.is_empty());
+    assert!(sim_trans.noesy_peaks.is_empty());
+
+    let empty_obs = ObservedSpectra::default();
+    let mut cands = vec![
+        score_candidate_against_experiment(&cis, &sim_cis, &empty_obs, &score_cfg).unwrap(),
+        score_candidate_against_experiment(&trans, &sim_trans, &empty_obs, &score_cfg).unwrap(),
+    ];
+    normalize_candidate_posteriors(&mut cands, 1.0).unwrap();
+
+    let sugs = suggest_next_2d_experiments(&cands, &[], &sug_cfg).unwrap();
+    let noesy = sugs
+        .iter()
+        .find(|s| s.experiment == ElucidationExperimentKind::Noesy)
+        .unwrap();
+    let hsqc = sugs
+        .iter()
+        .find(|s| s.experiment == ElucidationExperimentKind::Hsqc)
+        .unwrap();
+    let hmbc = sugs
+        .iter()
+        .find(|s| s.experiment == ElucidationExperimentKind::Hmbc)
+        .unwrap();
+    let cosy = sugs
+        .iter()
+        .find(|s| s.experiment == ElucidationExperimentKind::Cosy)
+        .unwrap();
+    assert!(noesy.information_gain_bits > 0.5);
+    assert_eq!(hsqc.information_gain_bits, 0.0);
+    assert_eq!(hmbc.information_gain_bits, 0.0);
+    assert_eq!(cosy.information_gain_bits, 0.0);
+
+    // Out-of-bounds or non-positive contact fails closed.
+    let bad_dist = [ThroughSpaceContact {
+        atom_a: 0,
+        atom_b: 1,
+        distance_angstrom: f64::NAN,
+    }];
+    assert!(matches!(
+        simulate_candidate_spectra(&cis, &sim_cfg, Some(&bad_dist)),
+        Err(ElucidationError::InvalidInput { .. })
+    ));
+}
+
+#[test]
+fn closed_loop_rejects_bad_candidates_and_attaches_idempotently_to_evidence_graph() {
+    let sim_cfg = ForwardSimulationConfig::default();
+    let score_cfg = ScoringConfig::default();
+    let sug_cfg = SuggestionConfig::default();
+    let obs = build_observed_from_sim("CCO", &sim_cfg, 0.01, 0.2, false);
+
+    let candidates = vec![
+        "CCO".to_string(),
+        "COC".to_string(),
+        "CC(C)(C)(C)C".to_string(),
+        "CN(C)(C)C".to_string(),
+    ];
+    let session = run_elucidation_loop(
+        &candidates,
+        &obs,
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sug_cfg,
+        Some(&BTreeMap::new()),
+    )
+    .expect("session must succeed despite rejected candidates");
+
+    assert_eq!(session.ranked_candidates.len(), 2);
+    assert_eq!(session.rejected_candidates.len(), 2);
+    assert!(session
+        .rejected_candidates
+        .iter()
+        .all(|r| r.error_code == "VALENCE_VIOLATION"));
+
+    // Build an EvidenceGraph using new B11 and Si29 nuclei variants too.
+    let mut g = EvidenceGraph::new(Some("Unknown C2H6O".to_string()), None);
+    g.add_observation(SpectralObservation {
+        id: "obs_b11_1".to_string(),
+        experiment: ExperimentKind::Other("11B".to_string()),
+        experiment_label: "11B CDCl3".to_string(),
+        anchor: SpectralAnchor::Point1D {
+            ppm: 18.2,
+            lo_ppm: 17.5,
+            hi_ppm: 18.9,
+        },
+        referencing: None,
+        fit_summary: None,
+        assigned_resonance_ids: vec![],
+        notes: "BF3·OEt2 ref".to_string(),
+    })
+    .unwrap();
+    g.add_resonance(ResonanceEntity {
+        id: "res_b11_1".to_string(),
+        label: "B-1".to_string(),
+        nucleus: EvidenceNucleus::B11,
+        shift_ppm: 18.2,
+        sd_ppm: Some(0.5),
+        observation_ids: vec!["obs_b11_1".to_string()],
+    })
+    .unwrap();
+    g.add_resonance(ResonanceEntity {
+        id: "res_si29_1".to_string(),
+        label: "Si-1".to_string(),
+        nucleus: EvidenceNucleus::Si29,
+        shift_ppm: 0.0,
+        sd_ppm: Some(0.2),
+        observation_ids: vec![],
+    })
+    .unwrap();
+
+    // Empty summary ID fails closed.
+    assert!(g.attach_elucidation_summary("   ", &session).is_err());
+
+    // Idempotent attachment: calling twice yields 1 summary and identical JSON.
+    g.attach_elucidation_summary("case_round_1", &session)
+        .expect("attach must succeed");
+    let json1 = g.to_json_pretty().unwrap();
+    g.attach_elucidation_summary("case_round_1", &session)
+        .expect("re-attach must succeed");
+    let json2 = g.to_json_pretty().unwrap();
+
+    assert_eq!(g.elucidation_summaries.len(), 1);
+    assert_eq!(json1, json2);
+
+    let parsed = EvidenceGraph::from_json_str(&json2).expect("round-trip JSON must validate");
+    assert_eq!(parsed.schema_version, g.schema_version);
+    assert_eq!(parsed.observations.len(), g.observations.len());
+    assert_eq!(parsed.elucidation_summaries.len(), 1);
+    assert_eq!(parsed.elucidation_summaries[0].id, "case_round_1");
+    assert_eq!(parsed.elucidation_summaries[0].rejected_count, 2);
+    assert_eq!(parsed.elucidation_summaries[0].hypotheses.len(), 2);
+    assert_eq!(
+        parsed.elucidation_summaries[0].hypotheses[0].canonical_smiles,
+        g.elucidation_summaries[0].hypotheses[0].canonical_smiles
+    );
+    assert!(
+        (parsed.elucidation_summaries[0].hypotheses[0].exact_mass_da
+            - g.elucidation_summaries[0].hypotheses[0].exact_mass_da)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (parsed.elucidation_summaries[0].hypotheses[0].posterior_prob
+            - g.elucidation_summaries[0].hypotheses[0].posterior_prob)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (parsed.elucidation_summaries[0].suggestions[0].information_gain_bits
+            - g.elucidation_summaries[0].suggestions[0].information_gain_bits)
+            .abs()
+            < 1e-12
+    );
+    assert_eq!(parsed.resonances.len(), g.resonances.len());
+    assert!(parsed
+        .resonances
+        .iter()
+        .any(|r| r.nucleus == EvidenceNucleus::B11));
+    assert!(parsed
+        .resonances
+        .iter()
+        .any(|r| r.nucleus == EvidenceNucleus::Si29));
+
+    // Backward-compatible deserialization when `elucidation_summaries` field is absent.
+    let mut val: serde_json::Value = serde_json::from_str(&json2).unwrap();
+    val.as_object_mut().unwrap().remove("elucidation_summaries");
+    let legacy_json = serde_json::to_string(&val).unwrap();
+    let legacy_parsed = EvidenceGraph::from_json_str(&legacy_json)
+        .expect("legacy JSON without elucidation_summaries must deserialize");
+    assert!(legacy_parsed.elucidation_summaries.is_empty());
+}

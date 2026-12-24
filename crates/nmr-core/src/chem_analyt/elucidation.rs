@@ -2,11 +2,2016 @@
 //! small-molecule structure elucidation (CASE) engine (`T35.2`,
 //! `docs/specs/29-agentic-structure-elucidation.md`).
 //!
-//! Stage 0 module stub — full implementation lands in Phase 35 Wave 1.
-//!
 //! # Clean-Room Literature Provenance
 //! - Elyashberg, M. E., Williams, A. J. & Blinov, K. A., *Contemporary Computer-Assisted
-//!   Approaches to Molecular Structure Elucidation*, Royal Society of Chemistry, **2012**.
+//!   Approaches to Molecular Structure Elucidation*, Royal Society of Chemistry, **2012**
+//!   (candidate validation, forward spectral simulation, and residual ranking).
 //! - Kuhn, H. W., *Nav. Res. Logist. Q.* **1955**, 2, 83–97; Munkres, J., *J. Soc. Ind.
-//!   Appl. Math.* **1957**, 5, 32–38.
-//! - Shannon, C. E., *Bell Syst. Tech. J.* **1948**, 27, 379–423.
+//!   Appl. Math.* **1957**, 5, 32–38 (exact optimal linear assignment, delegated to
+//!   [`crate::csp::hungarian_min_cost_assignment`]).
+//! - Shannon, C. E., *Bell Syst. Tech. J.* **1948**, 27, 379–423; Lindley, D. V.,
+//!   *Ann. Math. Stat.* **1956**, 27, 986–1005 (expected mutual information gain in bits
+//!   for optimal 2D NMR experiment selection).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::chem_analyt::mass_props::{
+    element_counts_of_mol, hill_formula, monoisotopic_mass, parse_formula_counts, rdbe_from_counts,
+};
+use crate::chem_analyt::nmr_predict::{
+    predict_nmr_with_options, NmrNucleus, NmrPredictOptions, NmrPrediction, NmrPredictorMode,
+    ShiftSource,
+};
+use crate::chem_analyt::{atomic_number, standard_valences, AnalytMol};
+use crate::csp::hungarian_min_cost_assignment;
+
+/// 2D and 1D experiment kinds handled by the closed-loop CASE engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ElucidationExperimentKind {
+    H1,
+    C13,
+    Hsqc,
+    Hmbc,
+    Cosy,
+    Noesy,
+    Roesy,
+}
+
+impl ElucidationExperimentKind {
+    /// Canonical uppercase label for reports and `EvidenceGraph` records.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::H1 => "1H",
+            Self::C13 => "13C",
+            Self::Hsqc => "HSQC",
+            Self::Hmbc => "HMBC",
+            Self::Cosy => "COSY",
+            Self::Noesy => "NOESY",
+            Self::Roesy => "ROESY",
+        }
+    }
+
+    /// Standard 2D experiments evaluated by [`suggest_next_2d_experiments`].
+    pub const ALL_2D: [Self; 5] = [Self::Hsqc, Self::Hmbc, Self::Cosy, Self::Noesy, Self::Roesy];
+
+    /// Whether this experiment is homonuclear `1H-1H` (`COSY`, `NOESY`, `ROESY`).
+    pub fn is_homonuclear_2d(&self) -> bool {
+        matches!(self, Self::Cosy | Self::Noesy | Self::Roesy)
+    }
+
+    /// Whether this experiment is 2D.
+    pub fn is_2d(&self) -> bool {
+        !matches!(self, Self::H1 | Self::C13)
+    }
+}
+
+impl fmt::Display for ElucidationExperimentKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Structured, fail-closed error returned by the elucidation engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ElucidationError {
+    EmptySmiles,
+    ParseError {
+        smiles: String,
+        message: String,
+    },
+    ValenceViolation {
+        smiles: String,
+        atom_index: usize,
+        element: String,
+        formal_charge: i8,
+        bond_order_sum: u8,
+        total_valence: u16,
+        allowed_valences: Vec<u8>,
+        reason: String,
+    },
+    InvalidRdbe {
+        smiles: String,
+        rdbe: f64,
+        reason: String,
+    },
+    FormulaError {
+        message: String,
+    },
+    FormulaMismatch {
+        smiles: String,
+        expected_formula: String,
+        actual_formula: String,
+    },
+    ExactMassMismatch {
+        smiles: String,
+        expected_da: f64,
+        actual_da: f64,
+        tol_da: f64,
+    },
+    InvalidInput {
+        message: String,
+    },
+    NumericalError {
+        message: String,
+    },
+}
+
+impl ElucidationError {
+    /// Short machine-readable error code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::EmptySmiles => "EMPTY_SMILES",
+            Self::ParseError { .. } => "SMILES_PARSE_ERROR",
+            Self::ValenceViolation { .. } => "VALENCE_VIOLATION",
+            Self::InvalidRdbe { .. } => "INVALID_RDBE",
+            Self::FormulaError { .. } => "FORMULA_ERROR",
+            Self::FormulaMismatch { .. } => "FORMULA_MISMATCH",
+            Self::ExactMassMismatch { .. } => "EXACT_MASS_MISMATCH",
+            Self::InvalidInput { .. } => "INVALID_INPUT",
+            Self::NumericalError { .. } => "NUMERICAL_ERROR",
+        }
+    }
+}
+
+impl fmt::Display for ElucidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptySmiles => f.write_str("candidate SMILES string is empty"),
+            Self::ParseError { smiles, message } => {
+                write!(f, "failed to parse candidate SMILES '{smiles}': {message}")
+            }
+            Self::ValenceViolation {
+                smiles,
+                atom_index,
+                element,
+                formal_charge,
+                bond_order_sum,
+                total_valence,
+                allowed_valences,
+                reason,
+            } => write!(
+                f,
+                "invalid valence in '{smiles}' at atom {atom_index} ({element}, q={formal_charge:+}, bos={bond_order_sum}, total={total_valence}, allowed={allowed_valences:?}): {reason}"
+            ),
+            Self::InvalidRdbe {
+                smiles,
+                rdbe,
+                reason,
+            } => write!(f, "invalid RDBE ({rdbe:.3}) for '{smiles}': {reason}"),
+            Self::FormulaError { message } => write!(f, "formula error: {message}"),
+            Self::FormulaMismatch {
+                smiles,
+                expected_formula,
+                actual_formula,
+            } => write!(
+                f,
+                "formula mismatch for '{smiles}': expected {expected_formula}, got {actual_formula}"
+            ),
+            Self::ExactMassMismatch {
+                smiles,
+                expected_da,
+                actual_da,
+                tol_da,
+            } => write!(
+                f,
+                "exact mass mismatch for '{smiles}': expected {expected_da:.5} Da ± {tol_da:.5}, got {actual_da:.5} Da"
+            ),
+            Self::InvalidInput { message } => write!(f, "invalid input: {message}"),
+            Self::NumericalError { message } => write!(f, "numerical error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ElucidationError {}
+
+/// Optional molecular formula / exact-mass / neutrality constraints for candidate validation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CandidateValidationSpec {
+    pub expected_formula: Option<String>,
+    pub expected_exact_mass_da: Option<f64>,
+    pub exact_mass_tol_da: Option<f64>,
+    pub require_neutral: bool,
+}
+
+/// Validated small-molecule candidate structure with canonical formula, exact mass, and RDBE.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ValidatedCandidate {
+    pub smiles: String,
+    pub canonical_smiles: String,
+    pub formula: String,
+    pub element_counts: BTreeMap<String, usize>,
+    pub net_charge: i32,
+    pub exact_mass_da: f64,
+    pub rdbe: f64,
+    pub num_heavy_atoms: usize,
+    pub num_bonds: usize,
+    pub mol: AnalytMol,
+}
+
+/// Validate a candidate SMILES against standard valence, RDBE, formula, and exact-mass rules.
+///
+/// Reuses [`AnalytMol::from_smiles`] and [`crate::chem_analyt::mass_props`] directly without
+/// duplicating SMILES or formula parsing. Fails closed on hypervalent neutral atoms
+/// (`C > 4`, `N > 3`, `O > 2`), empty/malformed SMILES, invalid RDBE, and formula/mass mismatches.
+pub fn validate_candidate_smiles(
+    smiles: &str,
+    spec: Option<&CandidateValidationSpec>,
+) -> Result<ValidatedCandidate, ElucidationError> {
+    let trimmed = smiles.trim();
+    if trimmed.is_empty() {
+        return Err(ElucidationError::EmptySmiles);
+    }
+
+    let mol = AnalytMol::from_smiles(trimmed).map_err(|message| ElucidationError::ParseError {
+        smiles: trimmed.to_string(),
+        message,
+    })?;
+
+    if mol.atoms.is_empty() {
+        return Err(ElucidationError::ParseError {
+            smiles: trimmed.to_string(),
+            message: "parsed molecule has zero atoms".to_string(),
+        });
+    }
+
+    // Check bond structural integrity first.
+    let n_atoms = mol.atoms.len();
+    for (bi, b) in mol.bonds.iter().enumerate() {
+        if b.a >= n_atoms || b.b >= n_atoms || b.a == b.b {
+            return Err(ElucidationError::ParseError {
+                smiles: trimmed.to_string(),
+                message: format!("bond {bi} has invalid endpoints ({}, {})", b.a, b.b),
+            });
+        }
+        if b.order == 0 || b.order > 3 {
+            return Err(ElucidationError::ParseError {
+                smiles: trimmed.to_string(),
+                message: format!("bond {bi} has unsupported bond order {}", b.order),
+            });
+        }
+    }
+
+    // Check per-atom element validity and standard valence (fail-closed on neutral hypervalence).
+    let mut num_heavy_atoms = 0usize;
+    for (idx, atom) in mol.atoms.iter().enumerate() {
+        let z = atomic_number(&atom.element);
+        if z == 0 {
+            return Err(ElucidationError::ParseError {
+                smiles: trimmed.to_string(),
+                message: format!(
+                    "atom {idx} has unknown or wildcard element '{}'",
+                    atom.element
+                ),
+            });
+        }
+        if z != 1 {
+            num_heavy_atoms += 1;
+        }
+
+        let bos = mol.bond_order_sum(idx);
+        let ih = mol.implicit_h_count(idx);
+        let total_val = u16::from(bos).saturating_add(u16::from(ih));
+        let allowed = standard_valences(&atom.element, atom.formal_charge);
+
+        // Explicit closed-shell neutral octet guards for organic C, N, O.
+        if atom.formal_charge == 0 {
+            let max_neutral = match atom.element.as_str() {
+                "C" => Some(4u16),
+                "N" => Some(3u16),
+                "O" => Some(2u16),
+                _ => None,
+            };
+            if let Some(max_v) = max_neutral {
+                if u16::from(bos) > max_v || total_val > max_v {
+                    return Err(ElucidationError::ValenceViolation {
+                        smiles: trimmed.to_string(),
+                        atom_index: idx,
+                        element: atom.element.clone(),
+                        formal_charge: atom.formal_charge,
+                        bond_order_sum: bos,
+                        total_valence: total_val,
+                        allowed_valences: allowed.to_vec(),
+                        reason: format!(
+                            "neutral {} exceeds maximum standard valence {max_v}",
+                            atom.element
+                        ),
+                    });
+                }
+            }
+        }
+
+        if !allowed.is_empty() && !allowed.iter().any(|&v| u16::from(v) == total_val) {
+            return Err(ElucidationError::ValenceViolation {
+                smiles: trimmed.to_string(),
+                atom_index: idx,
+                element: atom.element.clone(),
+                formal_charge: atom.formal_charge,
+                bond_order_sum: bos,
+                total_valence: total_val,
+                allowed_valences: allowed.to_vec(),
+                reason: format!(
+                    "total valence {total_val} is not in standard valences {allowed:?}"
+                ),
+            });
+        }
+    }
+
+    let (element_counts, net_charge) = element_counts_of_mol(&mol);
+    let formula = hill_formula(&element_counts);
+    let exact_mass_da =
+        monoisotopic_mass(&element_counts).ok_or_else(|| ElucidationError::FormulaError {
+            message: format!("unable to compute monoisotopic mass for '{formula}'"),
+        })?;
+    if !exact_mass_da.is_finite() || exact_mass_da <= 0.0 {
+        return Err(ElucidationError::FormulaError {
+            message: format!("non-positive or non-finite monoisotopic mass for '{formula}'"),
+        });
+    }
+
+    // `mass_props::rdbe_from_counts` ignores `net_charge`; adjust by +0.5 * charge
+    // for closed-shell ions (e.g., quaternary ammonium C4H12N+ has RDBE = 0.0).
+    let rdbe = rdbe_from_counts(&element_counts, net_charge) + 0.5 * f64::from(net_charge);
+    if !rdbe.is_finite() || rdbe < -1e-9 {
+        return Err(ElucidationError::InvalidRdbe {
+            smiles: trimmed.to_string(),
+            rdbe,
+            reason: "RDBE must be finite and non-negative".to_string(),
+        });
+    }
+    if net_charge == 0 && (rdbe - rdbe.round()).abs() > 1e-6 {
+        return Err(ElucidationError::InvalidRdbe {
+            smiles: trimmed.to_string(),
+            rdbe,
+            reason: "neutral closed-shell candidate must have integer RDBE".to_string(),
+        });
+    }
+
+    if let Some(s) = spec {
+        if s.require_neutral && net_charge != 0 {
+            return Err(ElucidationError::InvalidInput {
+                message: format!(
+                    "candidate '{trimmed}' has net formal charge {net_charge:+} (neutral required)"
+                ),
+            });
+        }
+        if let Some(ref expected_raw) = s.expected_formula {
+            let expected_counts = parse_formula_counts(expected_raw)
+                .map_err(|message| ElucidationError::FormulaError { message })?;
+            if expected_counts != element_counts {
+                return Err(ElucidationError::FormulaMismatch {
+                    smiles: trimmed.to_string(),
+                    expected_formula: hill_formula(&expected_counts),
+                    actual_formula: formula,
+                });
+            }
+        }
+        if let Some(expected_mass) = s.expected_exact_mass_da {
+            if !expected_mass.is_finite() || expected_mass <= 0.0 {
+                return Err(ElucidationError::InvalidInput {
+                    message: format!("invalid expected_exact_mass_da: {expected_mass}"),
+                });
+            }
+            let tol = s.exact_mass_tol_da.unwrap_or(0.005);
+            if !tol.is_finite() || tol < 0.0 {
+                return Err(ElucidationError::InvalidInput {
+                    message: format!("invalid exact_mass_tol_da: {tol}"),
+                });
+            }
+            if (exact_mass_da - expected_mass).abs() > tol {
+                return Err(ElucidationError::ExactMassMismatch {
+                    smiles: trimmed.to_string(),
+                    expected_da: expected_mass,
+                    actual_da: exact_mass_da,
+                    tol_da: tol,
+                });
+            }
+        }
+    }
+
+    let canonical_smiles = mol.to_smiles();
+    let num_bonds = mol.bonds.len();
+    Ok(ValidatedCandidate {
+        smiles: trimmed.to_string(),
+        canonical_smiles,
+        formula,
+        element_counts,
+        net_charge,
+        exact_mass_da,
+        rdbe,
+        num_heavy_atoms,
+        num_bonds,
+        mol,
+    })
+}
+
+/// Optional caller-supplied 3D through-space `H···H` contact for NOESY/ROESY simulation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ThroughSpaceContact {
+    /// Atom index (heavy parent or explicit H) in the parsed candidate [`AnalytMol`].
+    pub atom_a: usize,
+    /// Partner atom index (heavy parent or explicit H) in the parsed candidate [`AnalytMol`].
+    pub atom_b: usize,
+    /// Effective internuclear distance in Ångström (must be finite and `> 0`).
+    pub distance_angstrom: f64,
+}
+
+/// One simulated 1D NMR resonance peak.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimulatedPeak1D {
+    pub nucleus: NmrNucleus,
+    pub shift_ppm: f64,
+    pub sd_ppm: f64,
+    pub nuclei_count: usize,
+    pub atom_indices: Vec<usize>,
+    pub group_label: String,
+    pub multiplicity: String,
+    pub source: ShiftSource,
+}
+
+/// One simulated 2D NMR correlation cross-peak.
+///
+/// Homonuclear experiments (`COSY`, `NOESY`, `ROESY`) are emitted canonically in the upper
+/// triangle (`f2_ppm >= f1_ppm`) to avoid double-counting symmetric spin pairs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimulatedCrossPeak2D {
+    pub experiment: ElucidationExperimentKind,
+    pub f2_ppm: f64,
+    pub f1_ppm: f64,
+    pub f2_sd_ppm: f64,
+    pub f1_sd_ppm: f64,
+    /// Covalent bond separation (`Some(1)` HSQC, `Some(2|3)` HMBC, `Some(3)` COSY, `None` for 3D NOE).
+    pub bond_distance: Option<usize>,
+    /// Effective 3D distance in Ångström when derived from caller-supplied contacts.
+    pub distance_angstrom: Option<f64>,
+    pub relative_intensity: f64,
+    pub f2_atom_indices: Vec<usize>,
+    pub f1_atom_indices: Vec<usize>,
+    pub label: String,
+}
+
+/// Configuration for forward 1D + 2D NMR spectral simulation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForwardSimulationConfig {
+    pub solvent: Option<String>,
+    pub predictor_mode: NmrPredictorMode,
+    pub include_hmbc_2bond: bool,
+    pub include_hmbc_3bond: bool,
+    pub include_cosy_geminal: bool,
+    /// Cutoff distance (Å) for caller-supplied 3D NOESY/ROESY contacts.
+    pub noesy_cutoff_angstrom: f64,
+    /// Fallback topological H–H bond cutoff (typically 4 or 5 bonds) when no 3D contacts are given.
+    pub noesy_topological_max_bonds: usize,
+}
+
+impl Default for ForwardSimulationConfig {
+    fn default() -> Self {
+        Self {
+            solvent: Some("CDCl3".to_string()),
+            predictor_mode: NmrPredictorMode::Ensemble,
+            include_hmbc_2bond: true,
+            include_hmbc_3bond: true,
+            include_cosy_geminal: false,
+            noesy_cutoff_angstrom: 5.0,
+            noesy_topological_max_bonds: 4,
+        }
+    }
+}
+
+/// Complete forward-simulated 1D and 2D NMR spectrum bundle for one validated candidate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimulatedCandidateSpectra {
+    pub smiles: String,
+    pub canonical_smiles: String,
+    pub formula: String,
+    pub h1_peaks: Vec<SimulatedPeak1D>,
+    pub c13_peaks: Vec<SimulatedPeak1D>,
+    pub hsqc_peaks: Vec<SimulatedCrossPeak2D>,
+    pub hmbc_peaks: Vec<SimulatedCrossPeak2D>,
+    pub cosy_peaks: Vec<SimulatedCrossPeak2D>,
+    pub noesy_peaks: Vec<SimulatedCrossPeak2D>,
+    pub roesy_peaks: Vec<SimulatedCrossPeak2D>,
+    /// True if NOESY/ROESY peaks came from caller-supplied 3D contacts rather than topological proxy.
+    pub used_3d_contacts: bool,
+}
+
+impl SimulatedCandidateSpectra {
+    /// Return simulated 2D cross-peaks for the requested 2D experiment.
+    pub fn peaks_for_2d(&self, experiment: ElucidationExperimentKind) -> &[SimulatedCrossPeak2D] {
+        match experiment {
+            ElucidationExperimentKind::Hsqc => &self.hsqc_peaks,
+            ElucidationExperimentKind::Hmbc => &self.hmbc_peaks,
+            ElucidationExperimentKind::Cosy => &self.cosy_peaks,
+            ElucidationExperimentKind::Noesy => &self.noesy_peaks,
+            ElucidationExperimentKind::Roesy => &self.roesy_peaks,
+            ElucidationExperimentKind::H1 | ElucidationExperimentKind::C13 => &[],
+        }
+    }
+}
+
+/// Forward-simulate `1H`, `13C`, `HSQC`, `HMBC`, `COSY`, `NOESY`, and `ROESY` spectra
+/// for a validated candidate using existing `nmr_predict` models and exact graph distances.
+pub fn simulate_candidate_spectra(
+    candidate: &ValidatedCandidate,
+    config: &ForwardSimulationConfig,
+    through_space_contacts: Option<&[ThroughSpaceContact]>,
+) -> Result<SimulatedCandidateSpectra, ElucidationError> {
+    if !config.noesy_cutoff_angstrom.is_finite() || config.noesy_cutoff_angstrom <= 0.0 {
+        return Err(ElucidationError::InvalidInput {
+            message: format!(
+                "noesy_cutoff_angstrom must be finite and > 0 (got {})",
+                config.noesy_cutoff_angstrom
+            ),
+        });
+    }
+
+    let opts = NmrPredictOptions {
+        mode: config.predictor_mode,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let solvent = config.solvent.as_deref();
+    let h1_pred = predict_nmr_with_options(&candidate.mol, NmrNucleus::H1, solvent, &opts);
+    let c13_pred = predict_nmr_with_options(&candidate.mol, NmrNucleus::C13, solvent, &opts);
+
+    let h1_peaks = prediction_to_peaks(&h1_pred, NmrNucleus::H1);
+    let c13_peaks = prediction_to_peaks(&c13_pred, NmrNucleus::C13);
+
+    let (parent_heavy, dist) = heavy_atom_shortest_paths(&candidate.mol);
+
+    // Map each predicted signal to its unique heavy-atom parent indices.
+    let h_heavy_sets: Vec<Vec<usize>> = h1_peaks
+        .iter()
+        .map(|p| map_to_heavy_indices(&p.atom_indices, &parent_heavy))
+        .collect();
+    let c_heavy_sets: Vec<Vec<usize>> = c13_peaks
+        .iter()
+        .map(|p| map_to_heavy_indices(&p.atom_indices, &parent_heavy))
+        .collect();
+
+    let mut hsqc_peaks = Vec::new();
+    let mut hmbc_peaks = Vec::new();
+
+    for (hi, hp) in h1_peaks.iter().enumerate() {
+        for (ci, cp) in c13_peaks.iter().enumerate() {
+            let Some(d_heavy) = min_graph_distance(&h_heavy_sets[hi], &c_heavy_sets[ci], &dist)
+            else {
+                continue;
+            };
+            if d_heavy == 0 {
+                // Verify directly bound to carbon (not OH/NH heteroatom sharing no carbon).
+                let on_same_carbon = h_heavy_sets[hi].iter().any(|&ha| {
+                    candidate
+                        .mol
+                        .atoms
+                        .get(ha)
+                        .is_some_and(|a| a.element == "C")
+                        && c_heavy_sets[ci].contains(&ha)
+                });
+                if on_same_carbon {
+                    hsqc_peaks.push(SimulatedCrossPeak2D {
+                        experiment: ElucidationExperimentKind::Hsqc,
+                        f2_ppm: hp.shift_ppm,
+                        f1_ppm: cp.shift_ppm,
+                        f2_sd_ppm: hp.sd_ppm.max(0.05),
+                        f1_sd_ppm: cp.sd_ppm.max(0.5),
+                        bond_distance: Some(1),
+                        distance_angstrom: None,
+                        relative_intensity: 1.0,
+                        f2_atom_indices: hp.atom_indices.clone(),
+                        f1_atom_indices: cp.atom_indices.clone(),
+                        label: format!("{} -> {}", hp.group_label, cp.group_label),
+                    });
+                }
+            } else if (d_heavy == 1 && config.include_hmbc_2bond)
+                || (d_heavy == 2 && config.include_hmbc_3bond)
+            {
+                let bond_dist = d_heavy + 1;
+                hmbc_peaks.push(SimulatedCrossPeak2D {
+                    experiment: ElucidationExperimentKind::Hmbc,
+                    f2_ppm: hp.shift_ppm,
+                    f1_ppm: cp.shift_ppm,
+                    f2_sd_ppm: hp.sd_ppm.max(0.05),
+                    f1_sd_ppm: cp.sd_ppm.max(0.5),
+                    bond_distance: Some(bond_dist),
+                    distance_angstrom: None,
+                    relative_intensity: if bond_dist == 3 { 1.0 } else { 0.8 },
+                    f2_atom_indices: hp.atom_indices.clone(),
+                    f1_atom_indices: cp.atom_indices.clone(),
+                    label: format!("{}J {} -> {}", bond_dist, hp.group_label, cp.group_label),
+                });
+            }
+        }
+    }
+
+    // COSY: canonical upper-triangle homonuclear pairs across distinct 1H signals.
+    let mut cosy_peaks = Vec::new();
+    for i in 0..h1_peaks.len() {
+        for j in (i + 1)..h1_peaks.len() {
+            let Some(d_heavy) = min_graph_distance(&h_heavy_sets[i], &h_heavy_sets[j], &dist)
+            else {
+                continue;
+            };
+            let emit = d_heavy == 1 || (config.include_cosy_geminal && d_heavy == 0);
+            if !emit {
+                continue;
+            }
+            let (p_hi, p_lo) = order_homonuclear_pair(&h1_peaks[i], &h1_peaks[j]);
+            let bond_dist = d_heavy + 2;
+            cosy_peaks.push(SimulatedCrossPeak2D {
+                experiment: ElucidationExperimentKind::Cosy,
+                f2_ppm: p_hi.shift_ppm,
+                f1_ppm: p_lo.shift_ppm,
+                f2_sd_ppm: p_hi.sd_ppm.max(0.05),
+                f1_sd_ppm: p_lo.sd_ppm.max(0.05),
+                bond_distance: Some(bond_dist),
+                distance_angstrom: None,
+                relative_intensity: 1.0,
+                f2_atom_indices: p_hi.atom_indices.clone(),
+                f1_atom_indices: p_lo.atom_indices.clone(),
+                label: format!(
+                    "{}J {} <-> {}",
+                    bond_dist, p_hi.group_label, p_lo.group_label
+                ),
+            });
+        }
+    }
+
+    // NOESY & ROESY: use caller-supplied 3D distances if available; otherwise topological proxy.
+    let (mut noesy_peaks, mut roesy_peaks, used_3d_contacts) = if let Some(contacts) =
+        through_space_contacts
+    {
+        for c in contacts {
+            if !c.distance_angstrom.is_finite() || c.distance_angstrom <= 0.0 {
+                return Err(ElucidationError::InvalidInput {
+                    message: format!(
+                        "through-space contact distance must be finite and > 0 (got {})",
+                        c.distance_angstrom
+                    ),
+                });
+            }
+            if c.atom_a >= candidate.mol.atoms.len() || c.atom_b >= candidate.mol.atoms.len() {
+                return Err(ElucidationError::InvalidInput {
+                    message: format!(
+                        "through-space contact atom index out of bounds ({}, {}) for {} atoms",
+                        c.atom_a,
+                        c.atom_b,
+                        candidate.mol.atoms.len()
+                    ),
+                });
+            }
+        }
+        // Build shortest effective distance per unique H-signal pair from supplied contacts.
+        let mut pair_dist: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+        for c in contacts {
+            if c.distance_angstrom > config.noesy_cutoff_angstrom {
+                continue;
+            }
+            let ha = parent_heavy[c.atom_a];
+            let hb = parent_heavy[c.atom_b];
+            for (i, si) in h_heavy_sets.iter().enumerate() {
+                if !si.contains(&ha) {
+                    continue;
+                }
+                for (j, sj) in h_heavy_sets.iter().enumerate() {
+                    if i == j || !sj.contains(&hb) {
+                        continue;
+                    }
+                    let key = if i < j { (i, j) } else { (j, i) };
+                    pair_dist
+                        .entry(key)
+                        .and_modify(|d| {
+                            if c.distance_angstrom < *d {
+                                *d = c.distance_angstrom;
+                            }
+                        })
+                        .or_insert(c.distance_angstrom);
+                }
+            }
+        }
+        let mut noesy = Vec::with_capacity(pair_dist.len());
+        let mut roesy = Vec::with_capacity(pair_dist.len());
+        for ((i, j), r_ang) in pair_dist {
+            let (p_hi, p_lo) = order_homonuclear_pair(&h1_peaks[i], &h1_peaks[j]);
+            let rel = (2.5 / r_ang.max(1.5)).powi(6).clamp(0.01, 1.0);
+            let lbl = format!(
+                "{} <-> {} ({r_ang:.2} A)",
+                p_hi.group_label, p_lo.group_label
+            );
+            noesy.push(SimulatedCrossPeak2D {
+                experiment: ElucidationExperimentKind::Noesy,
+                f2_ppm: p_hi.shift_ppm,
+                f1_ppm: p_lo.shift_ppm,
+                f2_sd_ppm: p_hi.sd_ppm.max(0.05),
+                f1_sd_ppm: p_lo.sd_ppm.max(0.05),
+                bond_distance: None,
+                distance_angstrom: Some(r_ang),
+                relative_intensity: rel,
+                f2_atom_indices: p_hi.atom_indices.clone(),
+                f1_atom_indices: p_lo.atom_indices.clone(),
+                label: lbl.clone(),
+            });
+            roesy.push(SimulatedCrossPeak2D {
+                experiment: ElucidationExperimentKind::Roesy,
+                f2_ppm: p_hi.shift_ppm,
+                f1_ppm: p_lo.shift_ppm,
+                f2_sd_ppm: p_hi.sd_ppm.max(0.05),
+                f1_sd_ppm: p_lo.sd_ppm.max(0.05),
+                bond_distance: None,
+                distance_angstrom: Some(r_ang),
+                relative_intensity: rel,
+                f2_atom_indices: p_hi.atom_indices.clone(),
+                f1_atom_indices: p_lo.atom_indices.clone(),
+                label: lbl,
+            });
+        }
+        (noesy, roesy, true)
+    } else {
+        let mut noesy = Vec::new();
+        let mut roesy = Vec::new();
+        for i in 0..h1_peaks.len() {
+            for j in (i + 1)..h1_peaks.len() {
+                let Some(d_heavy) = min_graph_distance(&h_heavy_sets[i], &h_heavy_sets[j], &dist)
+                else {
+                    continue;
+                };
+                let total_bonds = d_heavy + 2;
+                if total_bonds < 3 || total_bonds > config.noesy_topological_max_bonds {
+                    continue;
+                }
+                let (p_hi, p_lo) = order_homonuclear_pair(&h1_peaks[i], &h1_peaks[j]);
+                let rel = (1.0 / (total_bonds as f64 - 1.0).powi(2)).clamp(0.05, 1.0);
+                let lbl = format!(
+                    "{} <-> {} ({total_bonds}-bond proxy)",
+                    p_hi.group_label, p_lo.group_label
+                );
+                noesy.push(SimulatedCrossPeak2D {
+                    experiment: ElucidationExperimentKind::Noesy,
+                    f2_ppm: p_hi.shift_ppm,
+                    f1_ppm: p_lo.shift_ppm,
+                    f2_sd_ppm: p_hi.sd_ppm.max(0.05),
+                    f1_sd_ppm: p_lo.sd_ppm.max(0.05),
+                    bond_distance: Some(total_bonds),
+                    distance_angstrom: None,
+                    relative_intensity: rel,
+                    f2_atom_indices: p_hi.atom_indices.clone(),
+                    f1_atom_indices: p_lo.atom_indices.clone(),
+                    label: lbl.clone(),
+                });
+                roesy.push(SimulatedCrossPeak2D {
+                    experiment: ElucidationExperimentKind::Roesy,
+                    f2_ppm: p_hi.shift_ppm,
+                    f1_ppm: p_lo.shift_ppm,
+                    f2_sd_ppm: p_hi.sd_ppm.max(0.05),
+                    f1_sd_ppm: p_lo.sd_ppm.max(0.05),
+                    bond_distance: Some(total_bonds),
+                    distance_angstrom: None,
+                    relative_intensity: rel,
+                    f2_atom_indices: p_hi.atom_indices.clone(),
+                    f1_atom_indices: p_lo.atom_indices.clone(),
+                    label: lbl,
+                });
+            }
+        }
+        (noesy, roesy, false)
+    };
+
+    sort_cross_peaks(&mut hsqc_peaks);
+    sort_cross_peaks(&mut hmbc_peaks);
+    sort_cross_peaks(&mut cosy_peaks);
+    sort_cross_peaks(&mut noesy_peaks);
+    sort_cross_peaks(&mut roesy_peaks);
+
+    Ok(SimulatedCandidateSpectra {
+        smiles: candidate.smiles.clone(),
+        canonical_smiles: candidate.canonical_smiles.clone(),
+        formula: candidate.formula.clone(),
+        h1_peaks,
+        c13_peaks,
+        hsqc_peaks,
+        hmbc_peaks,
+        cosy_peaks,
+        noesy_peaks,
+        roesy_peaks,
+        used_3d_contacts,
+    })
+}
+
+/// Experimental 2D cross-peak `(f2_ppm, f1_ppm)` observed in a spectrum.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ObservedCrossPeak2D {
+    pub f2_ppm: f64,
+    pub f1_ppm: f64,
+}
+
+/// Collection of acquired experimental 1D/2D peak lists (`None` = not acquired).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObservedSpectra {
+    pub h1_ppm: Option<Vec<f64>>,
+    pub c13_ppm: Option<Vec<f64>>,
+    pub hsqc: Option<Vec<ObservedCrossPeak2D>>,
+    pub hmbc: Option<Vec<ObservedCrossPeak2D>>,
+    pub cosy: Option<Vec<ObservedCrossPeak2D>>,
+    pub noesy: Option<Vec<ObservedCrossPeak2D>>,
+    pub roesy: Option<Vec<ObservedCrossPeak2D>>,
+}
+
+impl ObservedSpectra {
+    /// List of experiments for which observed peak lists were supplied.
+    pub fn acquired_experiments(&self) -> Vec<ElucidationExperimentKind> {
+        let mut out = Vec::new();
+        if self.h1_ppm.is_some() {
+            out.push(ElucidationExperimentKind::H1);
+        }
+        if self.c13_ppm.is_some() {
+            out.push(ElucidationExperimentKind::C13);
+        }
+        if self.hsqc.is_some() {
+            out.push(ElucidationExperimentKind::Hsqc);
+        }
+        if self.hmbc.is_some() {
+            out.push(ElucidationExperimentKind::Hmbc);
+        }
+        if self.cosy.is_some() {
+            out.push(ElucidationExperimentKind::Cosy);
+        }
+        if self.noesy.is_some() {
+            out.push(ElucidationExperimentKind::Noesy);
+        }
+        if self.roesy.is_some() {
+            out.push(ElucidationExperimentKind::Roesy);
+        }
+        out
+    }
+
+    /// Return the observed 2D peak slice for `exp` if acquired.
+    pub fn peaks_2d(&self, exp: ElucidationExperimentKind) -> Option<&[ObservedCrossPeak2D]> {
+        match exp {
+            ElucidationExperimentKind::Hsqc => self.hsqc.as_deref(),
+            ElucidationExperimentKind::Hmbc => self.hmbc.as_deref(),
+            ElucidationExperimentKind::Cosy => self.cosy.as_deref(),
+            ElucidationExperimentKind::Noesy => self.noesy.as_deref(),
+            ElucidationExperimentKind::Roesy => self.roesy.as_deref(),
+            ElucidationExperimentKind::H1 | ElucidationExperimentKind::C13 => None,
+        }
+    }
+}
+
+/// Exact global-minimum bipartite assignment result with dummy missing/spurious slots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OptimalMatchResult {
+    /// Matched `(pred_idx, obs_idx, match_cost)` triples.
+    pub matched_pairs: Vec<(usize, usize, f64)>,
+    /// Indices of unmatched predicted peaks.
+    pub missing_pred_indices: Vec<usize>,
+    /// Indices of unmatched observed peaks.
+    pub spurious_obs_indices: Vec<usize>,
+    /// Exact global minimum objective value including missing & spurious penalties.
+    pub total_cost: f64,
+}
+
+/// Solve the exact minimum-cost bipartite matching problem between `n_pred` predicted peaks
+/// and `n_obs` observed peaks, allowing any predicted peak to remain unmatched at
+/// `missing_penalty` and any observed peak to remain unmatched at `spurious_penalty`.
+///
+/// Reduces cleanly to an `(n_pred + n_obs) x (n_pred + n_obs)` assignment solved via
+/// [`crate::csp::hungarian_min_cost_assignment`] (Kuhn 1955; Munkres 1957).
+pub fn hungarian_optimal_match(
+    cost_matrix: &[Vec<f64>],
+    n_obs: usize,
+    missing_penalty: f64,
+    spurious_penalty: f64,
+) -> Result<OptimalMatchResult, ElucidationError> {
+    let n_pred = cost_matrix.len();
+    if !missing_penalty.is_finite()
+        || missing_penalty < 0.0
+        || !spurious_penalty.is_finite()
+        || spurious_penalty < 0.0
+    {
+        return Err(ElucidationError::InvalidInput {
+            message: "missing_penalty and spurious_penalty must be finite and >= 0".to_string(),
+        });
+    }
+    for (r, row) in cost_matrix.iter().enumerate() {
+        if row.len() != n_obs {
+            return Err(ElucidationError::InvalidInput {
+                message: format!(
+                    "cost_matrix row {r} length {} != n_obs ({n_obs})",
+                    row.len()
+                ),
+            });
+        }
+        if row.iter().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err(ElucidationError::InvalidInput {
+                message: format!("cost_matrix row {r} contains negative or non-finite entry"),
+            });
+        }
+    }
+
+    if n_pred == 0 {
+        return Ok(OptimalMatchResult {
+            matched_pairs: Vec::new(),
+            missing_pred_indices: Vec::new(),
+            spurious_obs_indices: (0..n_obs).collect(),
+            total_cost: n_obs as f64 * spurious_penalty,
+        });
+    }
+    if n_obs == 0 {
+        return Ok(OptimalMatchResult {
+            matched_pairs: Vec::new(),
+            missing_pred_indices: (0..n_pred).collect(),
+            spurious_obs_indices: Vec::new(),
+            total_cost: n_pred as f64 * missing_penalty,
+        });
+    }
+
+    let dim = n_pred + n_obs;
+    let mut aug = vec![vec![0.0f64; dim]; dim];
+    for (i, row) in cost_matrix.iter().enumerate() {
+        aug[i][..n_obs].copy_from_slice(row);
+        for cell in &mut aug[i][n_obs..] {
+            *cell = missing_penalty;
+        }
+    }
+    for aug_row in &mut aug[n_pred..] {
+        for cell in &mut aug_row[..n_obs] {
+            *cell = spurious_penalty;
+        }
+        // Dummy-to-dummy block stays 0.0.
+    }
+
+    let (row_to_col, total_cost) = hungarian_min_cost_assignment(&aug)
+        .map_err(|message| ElucidationError::NumericalError { message })?;
+
+    let mut matched_pairs = Vec::new();
+    let mut missing_pred_indices = Vec::new();
+    let mut obs_matched = vec![false; n_obs];
+
+    for (i, &col) in row_to_col.iter().enumerate().take(n_pred) {
+        if col < n_obs {
+            matched_pairs.push((i, col, cost_matrix[i][col]));
+            obs_matched[col] = true;
+        } else {
+            missing_pred_indices.push(i);
+        }
+    }
+
+    let spurious_obs_indices: Vec<usize> = obs_matched
+        .iter()
+        .enumerate()
+        .filter_map(|(j, &used)| (!used).then_some(j))
+        .collect();
+
+    Ok(OptimalMatchResult {
+        matched_pairs,
+        missing_pred_indices,
+        spurious_obs_indices,
+        total_cost,
+    })
+}
+
+/// Per-peak residual record for a 1D spectrum match.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeakResidual1D {
+    pub pred_index: usize,
+    pub obs_index: usize,
+    pub group_label: String,
+    pub pred_ppm: f64,
+    pub obs_ppm: f64,
+    pub error_ppm: f64,
+    pub z_score: f64,
+}
+
+/// Per-peak residual record for a 2D cross-peak match.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeakResidual2D {
+    pub pred_index: usize,
+    pub obs_index: usize,
+    pub label: String,
+    pub pred_f2_ppm: f64,
+    pub pred_f1_ppm: f64,
+    pub obs_f2_ppm: f64,
+    pub obs_f1_ppm: f64,
+    pub error_f2_ppm: f64,
+    pub error_f1_ppm: f64,
+    pub z_distance: f64,
+}
+
+/// Scoring summary for one acquired experiment (1D or 2D).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExperimentMatchScore {
+    pub experiment: ElucidationExperimentKind,
+    pub matched_count: usize,
+    pub missing_count: usize,
+    pub spurious_count: usize,
+    pub mae_ppm: f64,
+    pub rmsd_ppm: f64,
+    pub max_error_ppm: f64,
+    pub total_cost: f64,
+    pub log_likelihood: f64,
+    pub missing_pred_indices: Vec<usize>,
+    pub spurious_obs_indices: Vec<usize>,
+    pub residuals_1d: Vec<PeakResidual1D>,
+    pub residuals_2d: Vec<PeakResidual2D>,
+}
+
+/// Parameters controlling peak matching tolerances, penalties, and likelihood weights.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScoringConfig {
+    pub min_sigma_h1_ppm: f64,
+    pub min_sigma_c13_ppm: f64,
+    pub missing_penalty_1d: f64,
+    pub spurious_penalty_1d: f64,
+    pub missing_penalty_2d: f64,
+    pub spurious_penalty_2d: f64,
+    pub weight_h1: f64,
+    pub weight_c13: f64,
+    pub weight_hsqc: f64,
+    pub weight_hmbc: f64,
+    pub weight_cosy: f64,
+    pub weight_noesy: f64,
+    pub weight_roesy: f64,
+    /// Inverse temperature scaling log-likelihood before softmax posterior normalization.
+    pub beta: f64,
+}
+
+impl Default for ScoringConfig {
+    fn default() -> Self {
+        Self {
+            min_sigma_h1_ppm: 0.25,
+            min_sigma_c13_ppm: 2.5,
+            missing_penalty_1d: 4.0,
+            spurious_penalty_1d: 4.0,
+            missing_penalty_2d: 4.5,
+            spurious_penalty_2d: 4.5,
+            weight_h1: 1.0,
+            weight_c13: 1.0,
+            weight_hsqc: 1.0,
+            weight_hmbc: 1.25,
+            weight_cosy: 1.25,
+            weight_noesy: 1.0,
+            weight_roesy: 1.0,
+            beta: 1.0,
+        }
+    }
+}
+
+/// Complete scoring and provenance record for one elucidation candidate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElucidationCandidateScore {
+    pub rank: usize,
+    pub smiles: String,
+    pub canonical_smiles: String,
+    pub formula: String,
+    pub exact_mass_da: f64,
+    pub rdbe: f64,
+    pub total_cost: f64,
+    pub log_likelihood: f64,
+    pub posterior_prob: f64,
+    pub h1_mae_ppm: Option<f64>,
+    pub h1_rmsd_ppm: Option<f64>,
+    pub c13_mae_ppm: Option<f64>,
+    pub c13_rmsd_ppm: Option<f64>,
+    pub matched_peaks: usize,
+    pub missing_peaks: usize,
+    pub spurious_peaks: usize,
+    pub experiment_scores: Vec<ExperimentMatchScore>,
+    pub simulated: SimulatedCandidateSpectra,
+}
+
+/// Score a single candidate's simulated spectra against all acquired observed spectra
+/// using exact Hungarian assignment per experiment.
+///
+/// `posterior_prob` is initialized to `1.0` for single-candidate evaluation; call
+/// [`normalize_candidate_posteriors`] or [`run_elucidation_loop`] to normalize across a pool.
+pub fn score_candidate_against_experiment(
+    candidate: &ValidatedCandidate,
+    simulated: &SimulatedCandidateSpectra,
+    observed: &ObservedSpectra,
+    config: &ScoringConfig,
+) -> Result<ElucidationCandidateScore, ElucidationError> {
+    if !config.beta.is_finite() || config.beta <= 0.0 {
+        return Err(ElucidationError::InvalidInput {
+            message: format!("scoring beta must be finite and > 0 (got {})", config.beta),
+        });
+    }
+    if !config.min_sigma_h1_ppm.is_finite()
+        || config.min_sigma_h1_ppm <= 0.0
+        || !config.min_sigma_c13_ppm.is_finite()
+        || config.min_sigma_c13_ppm <= 0.0
+    {
+        return Err(ElucidationError::InvalidInput {
+            message: "minimum sigma tolerances must be finite and > 0".to_string(),
+        });
+    }
+
+    let mut experiment_scores = Vec::new();
+    let mut total_cost = 0.0;
+    let mut total_ll = 0.0;
+    let mut matched_peaks = 0usize;
+    let mut missing_peaks = 0usize;
+    let mut spurious_peaks = 0usize;
+    let mut h1_mae_ppm = None;
+    let mut h1_rmsd_ppm = None;
+    let mut c13_mae_ppm = None;
+    let mut c13_rmsd_ppm = None;
+
+    if let Some(ref obs_h1) = observed.h1_ppm {
+        let sc = score_1d_experiment(
+            ElucidationExperimentKind::H1,
+            &simulated.h1_peaks,
+            obs_h1,
+            config.min_sigma_h1_ppm,
+            config.missing_penalty_1d,
+            config.spurious_penalty_1d,
+            config.weight_h1,
+        )?;
+        h1_mae_ppm = (sc.matched_count > 0).then_some(sc.mae_ppm);
+        h1_rmsd_ppm = (sc.matched_count > 0).then_some(sc.rmsd_ppm);
+        total_cost += sc.total_cost;
+        total_ll += sc.log_likelihood;
+        matched_peaks += sc.matched_count;
+        missing_peaks += sc.missing_count;
+        spurious_peaks += sc.spurious_count;
+        experiment_scores.push(sc);
+    }
+
+    if let Some(ref obs_c13) = observed.c13_ppm {
+        let sc = score_1d_experiment(
+            ElucidationExperimentKind::C13,
+            &simulated.c13_peaks,
+            obs_c13,
+            config.min_sigma_c13_ppm,
+            config.missing_penalty_1d,
+            config.spurious_penalty_1d,
+            config.weight_c13,
+        )?;
+        c13_mae_ppm = (sc.matched_count > 0).then_some(sc.mae_ppm);
+        c13_rmsd_ppm = (sc.matched_count > 0).then_some(sc.rmsd_ppm);
+        total_cost += sc.total_cost;
+        total_ll += sc.log_likelihood;
+        matched_peaks += sc.matched_count;
+        missing_peaks += sc.missing_count;
+        spurious_peaks += sc.spurious_count;
+        experiment_scores.push(sc);
+    }
+
+    for exp in ElucidationExperimentKind::ALL_2D {
+        let Some(obs_2d) = observed.peaks_2d(exp) else {
+            continue;
+        };
+        let weight = match exp {
+            ElucidationExperimentKind::Hsqc => config.weight_hsqc,
+            ElucidationExperimentKind::Hmbc => config.weight_hmbc,
+            ElucidationExperimentKind::Cosy => config.weight_cosy,
+            ElucidationExperimentKind::Noesy => config.weight_noesy,
+            ElucidationExperimentKind::Roesy => config.weight_roesy,
+            ElucidationExperimentKind::H1 | ElucidationExperimentKind::C13 => 0.0,
+        };
+        let sc = score_2d_experiment(
+            exp,
+            simulated.peaks_for_2d(exp),
+            obs_2d,
+            config.min_sigma_h1_ppm,
+            config.min_sigma_c13_ppm,
+            config.missing_penalty_2d,
+            config.spurious_penalty_2d,
+            weight,
+        )?;
+        total_cost += sc.total_cost;
+        total_ll += sc.log_likelihood;
+        matched_peaks += sc.matched_count;
+        missing_peaks += sc.missing_count;
+        spurious_peaks += sc.spurious_count;
+        experiment_scores.push(sc);
+    }
+
+    Ok(ElucidationCandidateScore {
+        rank: 1,
+        smiles: candidate.smiles.clone(),
+        canonical_smiles: candidate.canonical_smiles.clone(),
+        formula: candidate.formula.clone(),
+        exact_mass_da: candidate.exact_mass_da,
+        rdbe: candidate.rdbe,
+        total_cost,
+        log_likelihood: total_ll,
+        posterior_prob: 1.0,
+        h1_mae_ppm,
+        h1_rmsd_ppm,
+        c13_mae_ppm,
+        c13_rmsd_ppm,
+        matched_peaks,
+        missing_peaks,
+        spurious_peaks,
+        experiment_scores,
+        simulated: simulated.clone(),
+    })
+}
+
+/// Normalize candidate log-likelihoods into calibrated posterior probabilities via
+/// log-sum-exp stabilization (`sum(p_i) == 1.0 ± 1e-12`) and assign deterministic ranks.
+pub fn normalize_candidate_posteriors(
+    candidates: &mut [ElucidationCandidateScore],
+    beta: f64,
+) -> Result<(), ElucidationError> {
+    if !beta.is_finite() || beta <= 0.0 {
+        return Err(ElucidationError::InvalidInput {
+            message: format!("beta must be finite and > 0 (got {beta})"),
+        });
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut max_scaled = f64::NEG_INFINITY;
+    for c in candidates.iter() {
+        if !c.log_likelihood.is_finite() {
+            return Err(ElucidationError::NumericalError {
+                message: format!("candidate '{}' has non-finite log_likelihood", c.smiles),
+            });
+        }
+        let s = beta * c.log_likelihood;
+        if s > max_scaled {
+            max_scaled = s;
+        }
+    }
+    let mut sum_exp = 0.0;
+    for c in candidates.iter() {
+        sum_exp += (beta * c.log_likelihood - max_scaled).exp();
+    }
+    if !sum_exp.is_finite() || sum_exp <= 0.0 {
+        return Err(ElucidationError::NumericalError {
+            message: "log-sum-exp denominator underflowed or became non-finite".to_string(),
+        });
+    }
+    let log_z = max_scaled + sum_exp.ln();
+    for c in candidates.iter_mut() {
+        c.posterior_prob = (beta * c.log_likelihood - log_z).exp();
+    }
+    candidates.sort_by(|a, b| {
+        b.posterior_prob
+            .total_cmp(&a.posterior_prob)
+            .then_with(|| a.total_cost.total_cmp(&b.total_cost))
+            .then_with(|| a.canonical_smiles.cmp(&b.canonical_smiles))
+    });
+    for (idx, c) in candidates.iter_mut().enumerate() {
+        c.rank = idx + 1;
+    }
+    Ok(())
+}
+
+/// One cross-peak that distinguishes two competing top-ranked candidate hypotheses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DistinguishingPeakPair {
+    pub experiment: ElucidationExperimentKind,
+    pub candidate_a_smiles: String,
+    pub candidate_b_smiles: String,
+    pub f2_ppm: f64,
+    pub f1_ppm: f64,
+    /// Minimum normalized distance to any cross-peak in the opposing candidate.
+    pub nearest_opposing_z: Option<f64>,
+    pub present_in: String,
+    pub absent_in: String,
+    pub label: String,
+}
+
+/// Ranked 2D experiment recommendation scored by expected Shannon mutual information gain (bits).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExperimentSuggestion {
+    pub experiment: ElucidationExperimentKind,
+    pub information_gain_bits: f64,
+    pub already_acquired: bool,
+    pub pairwise_dissimilarity: f64,
+    pub distinguishing_peak_pairs: Vec<DistinguishingPeakPair>,
+    pub rationale: String,
+}
+
+/// Parameters controlling Shannon mutual-information 2D experiment selection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuggestionConfig {
+    /// Resolution tolerance for `1H` chemical shifts in ppm.
+    pub tol_h1_ppm: f64,
+    /// Resolution tolerance for `13C` chemical shifts in ppm.
+    pub tol_c13_ppm: f64,
+    /// Sharpness of the observation channel separating dissimilar peak sets.
+    pub channel_gamma: f64,
+    /// Number of top-ranked candidates included in the mutual-information calculation.
+    pub top_k: usize,
+    /// Maximum number of concrete distinguishing peak pairs recorded per experiment.
+    pub max_distinguishing_pairs: usize,
+}
+
+impl Default for SuggestionConfig {
+    fn default() -> Self {
+        Self {
+            tol_h1_ppm: 0.15,
+            tol_c13_ppm: 2.0,
+            channel_gamma: 6.0,
+            top_k: 6,
+            max_distinguishing_pairs: 8,
+        }
+    }
+}
+
+/// Rank unacquired 2D NMR experiments (`HSQC`, `HMBC`, `COSY`, `NOESY`, `ROESY`) by expected
+/// Shannon mutual information gain `I(H; Y)` (bits) over the top competing hypotheses.
+///
+/// Already-acquired experiments and experiments whose simulated 2D peak sets are identical
+/// across the top candidates strictly receive `information_gain_bits == 0.0`.
+pub fn suggest_next_2d_experiments(
+    ranked_candidates: &[ElucidationCandidateScore],
+    acquired_experiments: &[ElucidationExperimentKind],
+    config: &SuggestionConfig,
+) -> Result<Vec<ExperimentSuggestion>, ElucidationError> {
+    if !config.tol_h1_ppm.is_finite()
+        || config.tol_h1_ppm <= 0.0
+        || !config.tol_c13_ppm.is_finite()
+        || config.tol_c13_ppm <= 0.0
+        || !config.channel_gamma.is_finite()
+        || config.channel_gamma <= 0.0
+    {
+        return Err(ElucidationError::InvalidInput {
+            message: "suggestion tolerances and channel_gamma must be finite and > 0".to_string(),
+        });
+    }
+
+    let acquired_set: BTreeSet<ElucidationExperimentKind> =
+        acquired_experiments.iter().copied().collect();
+    let k_n = ranked_candidates.len().min(config.top_k.max(2));
+    let top = &ranked_candidates[..k_n];
+
+    // Renormalize top-K posterior slice safely.
+    let mut priors = Vec::with_capacity(k_n);
+    if k_n > 0 {
+        let sum_p: f64 = top.iter().map(|c| c.posterior_prob.max(0.0)).sum();
+        if sum_p > 0.0 && sum_p.is_finite() {
+            for c in top {
+                priors.push(c.posterior_prob.max(0.0) / sum_p);
+            }
+        } else {
+            priors.resize(k_n, 1.0 / k_n as f64);
+        }
+    }
+
+    let mut suggestions = Vec::with_capacity(ElucidationExperimentKind::ALL_2D.len());
+    for exp in ElucidationExperimentKind::ALL_2D {
+        let already_acquired = acquired_set.contains(&exp);
+        if already_acquired || k_n < 2 {
+            let rationale = if already_acquired {
+                format!("{exp} is already acquired (0.000 bits expected new information).")
+            } else {
+                format!("Fewer than two competing hypotheses remain for {exp} (0.000 bits).")
+            };
+            suggestions.push(ExperimentSuggestion {
+                experiment: exp,
+                information_gain_bits: 0.0,
+                already_acquired,
+                pairwise_dissimilarity: 0.0,
+                distinguishing_peak_pairs: Vec::new(),
+                rationale,
+            });
+            continue;
+        }
+
+        // Exact Hungarian peak-set similarity matrix K[i][j] in [0, 1].
+        let mut sim = vec![vec![1.0f64; k_n]; k_n];
+        let mut weighted_dissim = 0.0;
+        let mut pair_weight_sum = 0.0;
+        for i in 0..k_n {
+            for j in (i + 1)..k_n {
+                let s = peak_set_similarity_2d(
+                    exp,
+                    top[i].simulated.peaks_for_2d(exp),
+                    top[j].simulated.peaks_for_2d(exp),
+                    config.tol_h1_ppm,
+                    config.tol_c13_ppm,
+                )?;
+                sim[i][j] = s;
+                sim[j][i] = s;
+                let w = priors[i] * priors[j];
+                weighted_dissim += w * (1.0 - s);
+                pair_weight_sum += w;
+            }
+        }
+        let pairwise_dissimilarity = if pair_weight_sum > 0.0 {
+            (weighted_dissim / pair_weight_sum).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let ig_bits = shannon_mutual_info_from_similarity(&priors, &sim, config.channel_gamma);
+        let distinguishing_peak_pairs = if ig_bits > 0.0 {
+            collect_distinguishing_peaks(
+                exp,
+                top,
+                config.tol_h1_ppm,
+                config.tol_c13_ppm,
+                config.max_distinguishing_pairs,
+            )
+        } else {
+            Vec::new()
+        };
+
+        let rationale = if ig_bits <= 1e-12 {
+            format!(
+                "{exp} predicts indistinguishable cross-peak patterns across the top {k_n} candidates (0.000 bits)."
+            )
+        } else {
+            format!(
+                "{exp} yields {ig_bits:.3} bits expected Shannon mutual information across the top {k_n} candidates (weighted dissimilarity {pairwise_dissimilarity:.2}, {} distinguishing peaks).",
+                distinguishing_peak_pairs.len()
+            )
+        };
+
+        suggestions.push(ExperimentSuggestion {
+            experiment: exp,
+            information_gain_bits: ig_bits,
+            already_acquired: false,
+            pairwise_dissimilarity,
+            distinguishing_peak_pairs,
+            rationale,
+        });
+    }
+
+    suggestions.sort_by(|a, b| {
+        b.information_gain_bits
+            .total_cmp(&a.information_gain_bits)
+            .then_with(|| a.already_acquired.cmp(&b.already_acquired))
+            .then_with(|| a.experiment.cmp(&b.experiment))
+    });
+    Ok(suggestions)
+}
+
+/// Record for a candidate rejected during validation in [`run_elucidation_loop`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RejectedCandidate {
+    pub smiles: String,
+    pub error_code: String,
+    pub reason: String,
+}
+
+/// Complete output of one closed-loop CASE iteration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElucidationSessionResult {
+    pub ranked_candidates: Vec<ElucidationCandidateScore>,
+    pub rejected_candidates: Vec<RejectedCandidate>,
+    pub acquired_experiments: Vec<ElucidationExperimentKind>,
+    pub suggestions: Vec<ExperimentSuggestion>,
+    pub top_candidate_posterior: f64,
+    pub posterior_entropy_bits: f64,
+    pub is_degenerate: bool,
+    pub summary_note: String,
+}
+
+/// Run one full `validate -> simulate -> score -> rank -> suggest_next_2d_experiments` cycle.
+pub fn run_elucidation_loop(
+    candidate_smiles: &[String],
+    observed: &ObservedSpectra,
+    validation_spec: Option<&CandidateValidationSpec>,
+    sim_config: &ForwardSimulationConfig,
+    score_config: &ScoringConfig,
+    suggestion_config: &SuggestionConfig,
+    through_space_by_smiles: Option<&BTreeMap<String, Vec<ThroughSpaceContact>>>,
+) -> Result<ElucidationSessionResult, ElucidationError> {
+    let mut rejected_candidates = Vec::new();
+    let mut ranked_candidates = Vec::new();
+
+    for raw in candidate_smiles {
+        let validated = match validate_candidate_smiles(raw, validation_spec) {
+            Ok(v) => v,
+            Err(e) => {
+                rejected_candidates.push(RejectedCandidate {
+                    smiles: raw.clone(),
+                    error_code: e.code().to_string(),
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+        };
+        let contacts = through_space_by_smiles.and_then(|map| {
+            map.get(raw.as_str())
+                .or_else(|| map.get(validated.canonical_smiles.as_str()))
+                .map(Vec::as_slice)
+        });
+        let simulated = simulate_candidate_spectra(&validated, sim_config, contacts)?;
+        let scored =
+            score_candidate_against_experiment(&validated, &simulated, observed, score_config)?;
+        ranked_candidates.push(scored);
+    }
+
+    normalize_candidate_posteriors(&mut ranked_candidates, score_config.beta)?;
+    let acquired_experiments = observed.acquired_experiments();
+    let suggestions =
+        suggest_next_2d_experiments(&ranked_candidates, &acquired_experiments, suggestion_config)?;
+
+    let top_candidate_posterior = ranked_candidates
+        .first()
+        .map(|c| c.posterior_prob)
+        .unwrap_or(0.0);
+    let posterior_entropy_bits = shannon_entropy_bits(
+        &ranked_candidates
+            .iter()
+            .map(|c| c.posterior_prob)
+            .collect::<Vec<_>>(),
+    );
+    let is_degenerate = ranked_candidates.len() >= 2
+        && (ranked_candidates[0].posterior_prob - ranked_candidates[1].posterior_prob) < 0.25;
+
+    let summary_note = if let Some(top) = ranked_candidates.first() {
+        if let Some(best_exp) = suggestions
+            .iter()
+            .find(|s| !s.already_acquired && s.information_gain_bits > 0.0)
+        {
+            format!(
+                "Top candidate: {} (P={:.3}, H={:.3} bits); recommended next 2D experiment: {} ({:.3} bits).",
+                top.canonical_smiles,
+                top.posterior_prob,
+                posterior_entropy_bits,
+                best_exp.experiment,
+                best_exp.information_gain_bits
+            )
+        } else {
+            format!(
+                "Top candidate: {} (P={:.3}, H={:.3} bits); no unacquired discriminating 2D experiment.",
+                top.canonical_smiles, top.posterior_prob, posterior_entropy_bits
+            )
+        }
+    } else {
+        format!(
+            "No valid candidates remained ({} rejected).",
+            rejected_candidates.len()
+        )
+    };
+
+    Ok(ElucidationSessionResult {
+        ranked_candidates,
+        rejected_candidates,
+        acquired_experiments,
+        suggestions,
+        top_candidate_posterior,
+        posterior_entropy_bits,
+        is_degenerate,
+        summary_note,
+    })
+}
+
+// ============================================================================
+// Internal helpers
+// ============================================================================
+
+fn prediction_to_peaks(pred: &NmrPrediction, nucleus: NmrNucleus) -> Vec<SimulatedPeak1D> {
+    let mut peaks: Vec<SimulatedPeak1D> = pred
+        .signals
+        .iter()
+        .filter(|s| s.shift_ppm.is_finite())
+        .map(|s| SimulatedPeak1D {
+            nucleus,
+            shift_ppm: s.shift_ppm,
+            sd_ppm: if s.sd_ppm.is_finite() && s.sd_ppm > 0.0 {
+                s.sd_ppm
+            } else if nucleus == NmrNucleus::H1 {
+                0.25
+            } else {
+                2.5
+            },
+            nuclei_count: s.nuclei.max(1),
+            atom_indices: s.atoms.clone(),
+            group_label: s.group_label.clone(),
+            multiplicity: s.multiplicity(),
+            source: s.source,
+        })
+        .collect();
+    peaks.sort_by(|a, b| b.shift_ppm.total_cmp(&a.shift_ppm));
+    peaks
+}
+
+/// Build heavy-atom parent lookup (for explicit H atoms) and all-pairs heavy-atom BFS distances.
+fn heavy_atom_shortest_paths(mol: &AnalytMol) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let n = mol.atoms.len();
+    let adj = mol.adjacency();
+    let is_h: Vec<bool> = mol
+        .atoms
+        .iter()
+        .map(|a| atomic_number(&a.element) == 1)
+        .collect();
+
+    let mut parent_heavy: Vec<usize> = (0..n).collect();
+    for i in 0..n {
+        if is_h[i] {
+            if let Some(&(nb, _)) = adj[i].iter().find(|&&(nb, _)| !is_h[nb]) {
+                parent_heavy[i] = nb;
+            }
+        }
+    }
+
+    let mut dist = vec![vec![usize::MAX; n]; n];
+    let mut q = VecDeque::new();
+    for start in 0..n {
+        if is_h[start] {
+            continue;
+        }
+        dist[start][start] = 0;
+        q.clear();
+        q.push_back(start);
+        while let Some(u) = q.pop_front() {
+            let d = dist[start][u];
+            for &(v, _) in &adj[u] {
+                if is_h[v] || dist[start][v] != usize::MAX {
+                    continue;
+                }
+                dist[start][v] = d + 1;
+                q.push_back(v);
+            }
+        }
+    }
+    (parent_heavy, dist)
+}
+
+fn map_to_heavy_indices(atoms: &[usize], parent_heavy: &[usize]) -> Vec<usize> {
+    let mut set = BTreeSet::new();
+    for &idx in atoms {
+        if let Some(&h) = parent_heavy.get(idx) {
+            set.insert(h);
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn min_graph_distance(a: &[usize], b: &[usize], dist: &[Vec<usize>]) -> Option<usize> {
+    let mut best = usize::MAX;
+    for &u in a {
+        for &v in b {
+            let d = dist[u][v];
+            if d < best {
+                best = d;
+            }
+        }
+    }
+    (best != usize::MAX).then_some(best)
+}
+
+fn order_homonuclear_pair<'a>(
+    a: &'a SimulatedPeak1D,
+    b: &'a SimulatedPeak1D,
+) -> (&'a SimulatedPeak1D, &'a SimulatedPeak1D) {
+    if a.shift_ppm >= b.shift_ppm {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn sort_cross_peaks(peaks: &mut [SimulatedCrossPeak2D]) {
+    peaks.sort_by(|a, b| {
+        b.f2_ppm
+            .total_cmp(&a.f2_ppm)
+            .then_with(|| b.f1_ppm.total_cmp(&a.f1_ppm))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+}
+
+fn score_1d_experiment(
+    experiment: ElucidationExperimentKind,
+    pred: &[SimulatedPeak1D],
+    obs: &[f64],
+    min_sigma: f64,
+    missing_penalty: f64,
+    spurious_penalty: f64,
+    weight: f64,
+) -> Result<ExperimentMatchScore, ElucidationError> {
+    if obs.iter().any(|v| !v.is_finite()) {
+        return Err(ElucidationError::InvalidInput {
+            message: format!("observed {experiment} spectrum contains non-finite ppm value"),
+        });
+    }
+    let mut cost = vec![vec![0.0f64; obs.len()]; pred.len()];
+    for (i, p) in pred.iter().enumerate() {
+        let sigma = p.sd_ppm.max(min_sigma);
+        for (j, &o_ppm) in obs.iter().enumerate() {
+            cost[i][j] = (p.shift_ppm - o_ppm).abs() / sigma;
+        }
+    }
+    let matched = hungarian_optimal_match(&cost, obs.len(), missing_penalty, spurious_penalty)?;
+    let mut residuals_1d = Vec::with_capacity(matched.matched_pairs.len());
+    let mut sum_abs = 0.0;
+    let mut sum_sq = 0.0;
+    let mut max_err = 0.0f64;
+    let mut nll = 0.0;
+
+    for &(pi, oi, z) in &matched.matched_pairs {
+        let err = pred[pi].shift_ppm - obs[oi];
+        let ae = err.abs();
+        sum_abs += ae;
+        sum_sq += err * err;
+        if ae > max_err {
+            max_err = ae;
+        }
+        nll += 0.5 * z * z;
+        residuals_1d.push(PeakResidual1D {
+            pred_index: pi,
+            obs_index: oi,
+            group_label: pred[pi].group_label.clone(),
+            pred_ppm: pred[pi].shift_ppm,
+            obs_ppm: obs[oi],
+            error_ppm: err,
+            z_score: z,
+        });
+    }
+    nll += matched.missing_pred_indices.len() as f64 * missing_penalty
+        + matched.spurious_obs_indices.len() as f64 * spurious_penalty;
+    let mc = residuals_1d.len();
+    let mae = if mc > 0 { sum_abs / mc as f64 } else { 0.0 };
+    let rmsd = if mc > 0 {
+        (sum_sq / mc as f64).sqrt()
+    } else {
+        0.0
+    };
+
+    Ok(ExperimentMatchScore {
+        experiment,
+        matched_count: mc,
+        missing_count: matched.missing_pred_indices.len(),
+        spurious_count: matched.spurious_obs_indices.len(),
+        mae_ppm: mae,
+        rmsd_ppm: rmsd,
+        max_error_ppm: max_err,
+        total_cost: weight * matched.total_cost,
+        log_likelihood: -weight * nll,
+        missing_pred_indices: matched.missing_pred_indices,
+        spurious_obs_indices: matched.spurious_obs_indices,
+        residuals_1d,
+        residuals_2d: Vec::new(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_2d_experiment(
+    experiment: ElucidationExperimentKind,
+    pred: &[SimulatedCrossPeak2D],
+    obs: &[ObservedCrossPeak2D],
+    min_sigma_h1: f64,
+    min_sigma_f1_c13: f64,
+    missing_penalty: f64,
+    spurious_penalty: f64,
+    weight: f64,
+) -> Result<ExperimentMatchScore, ElucidationError> {
+    if obs
+        .iter()
+        .any(|p| !p.f2_ppm.is_finite() || !p.f1_ppm.is_finite())
+    {
+        return Err(ElucidationError::InvalidInput {
+            message: format!("observed {experiment} spectrum contains non-finite cross-peak"),
+        });
+    }
+    let is_homo = experiment.is_homonuclear_2d();
+    let mut cost = vec![vec![0.0f64; obs.len()]; pred.len()];
+    for (i, p) in pred.iter().enumerate() {
+        let sf2 = p.f2_sd_ppm.max(min_sigma_h1);
+        let sf1 = if is_homo {
+            p.f1_sd_ppm.max(min_sigma_h1)
+        } else {
+            p.f1_sd_ppm.max(min_sigma_f1_c13)
+        };
+        for (j, o) in obs.iter().enumerate() {
+            cost[i][j] =
+                cross_peak_z_distance(p.f2_ppm, p.f1_ppm, o.f2_ppm, o.f1_ppm, sf2, sf1, is_homo);
+        }
+    }
+
+    let matched = hungarian_optimal_match(&cost, obs.len(), missing_penalty, spurious_penalty)?;
+    let mut residuals_2d = Vec::with_capacity(matched.matched_pairs.len());
+    let mut sum_abs = 0.0;
+    let mut sum_sq = 0.0;
+    let mut max_err = 0.0f64;
+    let mut nll = 0.0;
+
+    for &(pi, oi, z) in &matched.matched_pairs {
+        let p = &pred[pi];
+        let o = &obs[oi];
+        let (of2, of1) = if is_homo
+            && (p.f2_ppm - o.f1_ppm).hypot(p.f1_ppm - o.f2_ppm)
+                < (p.f2_ppm - o.f2_ppm).hypot(p.f1_ppm - o.f1_ppm)
+        {
+            (o.f1_ppm, o.f2_ppm)
+        } else {
+            (o.f2_ppm, o.f1_ppm)
+        };
+        let ef2 = p.f2_ppm - of2;
+        let ef1 = p.f1_ppm - of1;
+        let err_norm = if is_homo { ef2.hypot(ef1) } else { ef2.abs() };
+        sum_abs += err_norm;
+        sum_sq += err_norm * err_norm;
+        if err_norm > max_err {
+            max_err = err_norm;
+        }
+        nll += 0.5 * z * z;
+        residuals_2d.push(PeakResidual2D {
+            pred_index: pi,
+            obs_index: oi,
+            label: p.label.clone(),
+            pred_f2_ppm: p.f2_ppm,
+            pred_f1_ppm: p.f1_ppm,
+            obs_f2_ppm: of2,
+            obs_f1_ppm: of1,
+            error_f2_ppm: ef2,
+            error_f1_ppm: ef1,
+            z_distance: z,
+        });
+    }
+    nll += matched.missing_pred_indices.len() as f64 * missing_penalty
+        + matched.spurious_obs_indices.len() as f64 * spurious_penalty;
+
+    let mc = residuals_2d.len();
+    let mae = if mc > 0 { sum_abs / mc as f64 } else { 0.0 };
+    let rmsd = if mc > 0 {
+        (sum_sq / mc as f64).sqrt()
+    } else {
+        0.0
+    };
+
+    Ok(ExperimentMatchScore {
+        experiment,
+        matched_count: mc,
+        missing_count: matched.missing_pred_indices.len(),
+        spurious_count: matched.spurious_obs_indices.len(),
+        mae_ppm: mae,
+        rmsd_ppm: rmsd,
+        max_error_ppm: max_err,
+        total_cost: weight * matched.total_cost,
+        log_likelihood: -weight * nll,
+        missing_pred_indices: matched.missing_pred_indices,
+        spurious_obs_indices: matched.spurious_obs_indices,
+        residuals_1d: Vec::new(),
+        residuals_2d,
+    })
+}
+
+fn cross_peak_z_distance(
+    pf2: f64,
+    pf1: f64,
+    of2: f64,
+    of1: f64,
+    sf2: f64,
+    sf1: f64,
+    is_homo: bool,
+) -> f64 {
+    let direct = ((pf2 - of2) / sf2).hypot((pf1 - of1) / sf1);
+    if is_homo {
+        let swapped = ((pf2 - of1) / sf2).hypot((pf1 - of2) / sf1);
+        direct.min(swapped)
+    } else {
+        direct
+    }
+}
+
+/// Exact Hungarian-aligned similarity `K(A, B) in [0, 1]` between two 2D cross-peak sets.
+fn peak_set_similarity_2d(
+    experiment: ElucidationExperimentKind,
+    a: &[SimulatedCrossPeak2D],
+    b: &[SimulatedCrossPeak2D],
+    tol_h1: f64,
+    tol_c13: f64,
+) -> Result<f64, ElucidationError> {
+    if a.is_empty() && b.is_empty() {
+        return Ok(1.0);
+    }
+    if a.is_empty() || b.is_empty() {
+        return Ok(0.0);
+    }
+    let is_homo = experiment.is_homonuclear_2d();
+    let sf2 = tol_h1;
+    let sf1 = if is_homo { tol_h1 } else { tol_c13 };
+
+    // Cost = 1 - exp(-0.5 * z^2) in [0, 1]; dummy penalty = 1.0 so unmatched peaks give 0 sim.
+    let mut cost = vec![vec![0.0f64; b.len()]; a.len()];
+    for (i, pa) in a.iter().enumerate() {
+        for (j, pb) in b.iter().enumerate() {
+            let z = cross_peak_z_distance(
+                pa.f2_ppm, pa.f1_ppm, pb.f2_ppm, pb.f1_ppm, sf2, sf1, is_homo,
+            );
+            cost[i][j] = 1.0 - (-0.5 * z * z).exp();
+        }
+    }
+    let matched = hungarian_optimal_match(&cost, b.len(), 1.0, 1.0)?;
+    let sim_sum: f64 = matched.matched_pairs.iter().map(|&(_, _, c)| 1.0 - c).sum();
+    let denom = a.len().max(b.len()) as f64;
+    let raw = (sim_sum / denom).clamp(0.0, 1.0);
+    // Treat essentially identical peak sets as exact 1.0 to avoid floating noise > 0 bits.
+    if (1.0 - raw) < 1e-6 {
+        Ok(1.0)
+    } else {
+        Ok(raw)
+    }
+}
+
+/// Shannon mutual information `I(H; O) = H(O) - sum_k P(H_k) H(O | H_k)` in bits
+/// under a symmetric row-stochastic similarity channel `M[k][j] ∝ exp(-gamma * (1 - sim[k][j]))`.
+fn shannon_mutual_info_from_similarity(priors: &[f64], sim: &[Vec<f64>], gamma: f64) -> f64 {
+    let k = priors.len();
+    if k < 2 {
+        return 0.0;
+    }
+    let mut m_rows = vec![vec![0.0f64; k]; k];
+    for i in 0..k {
+        let mut s = 0.0;
+        for j in 0..k {
+            let v = (-gamma * (1.0 - sim[i][j]).max(0.0)).exp();
+            m_rows[i][j] = v;
+            s += v;
+        }
+        if s > 0.0 {
+            for v in &mut m_rows[i] {
+                *v /= s;
+            }
+        }
+    }
+
+    let mut marginal = vec![0.0f64; k];
+    let mut cond_entropy = 0.0;
+    for i in 0..k {
+        cond_entropy += priors[i] * shannon_entropy_bits(&m_rows[i]);
+        for j in 0..k {
+            marginal[j] += priors[i] * m_rows[i][j];
+        }
+    }
+    let h_marg = shannon_entropy_bits(&marginal);
+    (h_marg - cond_entropy).max(0.0)
+}
+
+fn shannon_entropy_bits(probs: &[f64]) -> f64 {
+    let mut h = 0.0;
+    for &p in probs {
+        if p > 0.0 && p.is_finite() {
+            h -= p * p.log2();
+        }
+    }
+    h.max(0.0)
+}
+
+fn collect_distinguishing_peaks(
+    experiment: ElucidationExperimentKind,
+    top: &[ElucidationCandidateScore],
+    tol_h1: f64,
+    tol_c13: f64,
+    max_pairs: usize,
+) -> Vec<DistinguishingPeakPair> {
+    if top.len() < 2 || max_pairs == 0 {
+        return Vec::new();
+    }
+    let is_homo = experiment.is_homonuclear_2d();
+    let sf2 = tol_h1;
+    let sf1 = if is_homo { tol_h1 } else { tol_c13 };
+    let a = &top[0];
+    let b = &top[1];
+    let peaks_a = a.simulated.peaks_for_2d(experiment);
+    let peaks_b = b.simulated.peaks_for_2d(experiment);
+
+    let mut out = Vec::new();
+    let push_unique = |out: &mut Vec<DistinguishingPeakPair>,
+                       src_peaks: &[SimulatedCrossPeak2D],
+                       opp_peaks: &[SimulatedCrossPeak2D],
+                       present_in: &str,
+                       absent_in: &str| {
+        for p in src_peaks {
+            if out.len() >= max_pairs {
+                break;
+            }
+            let min_z = opp_peaks
+                .iter()
+                .map(|q| {
+                    cross_peak_z_distance(p.f2_ppm, p.f1_ppm, q.f2_ppm, q.f1_ppm, sf2, sf1, is_homo)
+                })
+                .fold(f64::INFINITY, f64::min);
+            if min_z > 1.0 || !min_z.is_finite() {
+                out.push(DistinguishingPeakPair {
+                    experiment,
+                    candidate_a_smiles: a.canonical_smiles.clone(),
+                    candidate_b_smiles: b.canonical_smiles.clone(),
+                    f2_ppm: p.f2_ppm,
+                    f1_ppm: p.f1_ppm,
+                    nearest_opposing_z: min_z.is_finite().then_some(min_z),
+                    present_in: present_in.to_string(),
+                    absent_in: absent_in.to_string(),
+                    label: p.label.clone(),
+                });
+            }
+        }
+    };
+
+    push_unique(
+        &mut out,
+        peaks_a,
+        peaks_b,
+        &a.canonical_smiles,
+        &b.canonical_smiles,
+    );
+    push_unique(
+        &mut out,
+        peaks_b,
+        peaks_a,
+        &b.canonical_smiles,
+        &a.canonical_smiles,
+    );
+    out
+}

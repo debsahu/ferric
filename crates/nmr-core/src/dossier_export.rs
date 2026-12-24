@@ -1163,6 +1163,8 @@ fn nucleus_matches_str(nuc: &EvidenceNucleus, raw: &str) -> bool {
         EvidenceNucleus::N15 => norm == "15N" || norm == "N15" || norm == "N",
         EvidenceNucleus::P31 => norm == "31P" || norm == "P31" || norm == "P",
         EvidenceNucleus::F19 => norm == "19F" || norm == "F19" || norm == "F",
+        EvidenceNucleus::B11 => norm == "11B" || norm == "B11" || norm == "B",
+        EvidenceNucleus::Si29 => norm == "29SI" || norm == "SI29" || norm == "SI",
         EvidenceNucleus::Other(s) => s.eq_ignore_ascii_case(raw.trim()),
     }
 }
