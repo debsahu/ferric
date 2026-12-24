@@ -338,7 +338,7 @@ pub fn ensemble_to_af_structure_model(
                             cnt += 1;
                         }
                     }
-                    (cnt > 0).then(|| sum / (cnt as f64))
+                    (cnt > 0).then_some(sum / (cnt as f64))
                 })?;
             bs.push(b_opt);
         }

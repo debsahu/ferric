@@ -864,7 +864,7 @@ fn parse_tar_size_field(field: &[u8]) -> Result<u64, String> {
 
 #[inline]
 fn tar_typeflag_has_payload(typeflag: u8) -> bool {
-    !matches!(typeflag, b'1' | b'2' | b'3' | b'4' | b'5' | b'6')
+    !matches!(typeflag, b'1'..=b'6')
 }
 
 /// Validate a single 512-byte POSIX `ustar` / V7 `tar` header block:

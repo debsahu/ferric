@@ -415,7 +415,7 @@ impl StructureEnsemble3d {
                             cnt += 1;
                         }
                     }
-                    (cnt > 0).then(|| sum / (cnt as f64))
+                    (cnt > 0).then_some(sum / (cnt as f64))
                 });
             let Some(bv) = b_opt else {
                 return Err(format!(
@@ -1667,7 +1667,7 @@ fn extract_ensemble_plddt(
                         cnt += 1;
                     }
                 }
-                (cnt > 0).then(|| sum / (cnt as f64))
+                (cnt > 0).then_some(sum / (cnt as f64))
             });
         let Some(bv) = b_opt.filter(|v| v.is_finite()) else {
             all_in_0_100 = false;
@@ -5415,7 +5415,7 @@ impl Mol3dViewerPanel {
                                     cnt += 1;
                                 }
                             }
-                            (cnt > 0).then(|| sum / (cnt as f64))
+                            (cnt > 0).then_some(sum / (cnt as f64))
                         });
                     if let (Some(seq_k), Some(bv)) =
                         (res.sequence_idx, b_opt.filter(|v| v.is_finite()))

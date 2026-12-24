@@ -2028,14 +2028,12 @@ pub fn clean_3d(mol: &mut Molecule) {
     let mut coords: Vec<[f64; 3]> = Vec::with_capacity(n);
     for (i, a) in mol.atoms.iter().enumerate() {
         let is_arom = arom.aromatic_atoms.get(i).copied().unwrap_or(false);
-        let mut z = a.z_coord.unwrap_or_else(|| {
-            if is_arom {
-                0.0
-            } else if i % 2 == 0 {
-                0.28
-            } else {
-                -0.28
-            }
+        let mut z = a.z_coord.unwrap_or(if is_arom {
+            0.0
+        } else if i % 2 == 0 {
+            0.28
+        } else {
+            -0.28
         });
         if !is_arom {
             for (_, bi) in &adj[i] {

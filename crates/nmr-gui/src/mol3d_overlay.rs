@@ -1410,7 +1410,7 @@ pub fn resolve_3d_pick_sync(
                 .and_then(|t| t.atoms.iter().find(|a| a.name == clicked))
                 .and_then(|a| a.attached_heavy)
                 .map(str::to_string);
-            let attached_heavy_ppm = attached_heavy_atom.as_deref().and_then(&lookup_shift);
+            let attached_heavy_ppm = attached_heavy_atom.as_deref().and_then(lookup_shift);
             let attached_proton_ppm = topo_opt.and_then(|t| {
                 t.atoms
                     .iter()
