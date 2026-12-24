@@ -136,6 +136,7 @@ pub struct ElucidationPanelState {
     pub h1_shifts_text: String,
     pub c13_shifts_text: String,
     pub active_preset_label: String,
+    preset_snapshot: Option<(String, String, String)>,
     pub session_result: Option<ElucidationSessionResult>,
     pub evidence_json: String,
     pub loop_error: Option<String>,
@@ -167,6 +168,7 @@ impl ElucidationPanelState {
             h1_shifts_text: String::new(),
             c13_shifts_text: String::new(),
             active_preset_label: String::new(),
+            preset_snapshot: None,
             session_result: None,
             evidence_json: String::new(),
             loop_error: None,
@@ -202,6 +204,11 @@ impl ElucidationPanelState {
                 self.c13_shifts_text = "20.8, 177.2".to_string();
             }
         }
+        self.preset_snapshot = Some((
+            self.candidates_text.clone(),
+            self.h1_shifts_text.clone(),
+            self.c13_shifts_text.clone(),
+        ));
         self.run_loop();
     }
 
@@ -209,6 +216,13 @@ impl ElucidationPanelState {
     /// Clears stale results and `EvidenceGraph` JSON on any error.
     pub fn run_loop(&mut self) {
         self.loop_error = None;
+        let matches_preset = self.preset_snapshot.as_ref().is_some_and(|(c, h, c13)| {
+            c == &self.candidates_text && h == &self.h1_shifts_text && c13 == &self.c13_shifts_text
+        });
+        if !matches_preset {
+            self.active_preset_label = "Custom".to_string();
+            self.preset_snapshot = None;
+        }
         let candidates: Vec<String> = self
             .candidates_text
             .lines()
@@ -741,11 +755,22 @@ fn render_loop_tab(
         .size(TYPE_BODY_PX),
     );
     ui.horizontal_wrapped(|ui| {
-        for sugg in &res.suggestions {
-            let accent = if sugg.already_acquired {
-                egui::Color32::from_gray(150)
+        let best_unacquired_idx = res
+            .suggestions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.already_acquired && s.information_gain_bits > 1e-12)
+            .max_by(|(_, a), (_, b)| a.information_gain_bits.total_cmp(&b.information_gain_bits))
+            .map(|(idx, _)| idx);
+        for (idx, sugg) in res.suggestions.iter().enumerate() {
+            let (status, accent) = if sugg.already_acquired {
+                ("acquired", egui::Color32::from_gray(130))
+            } else if Some(idx) == best_unacquired_idx {
+                ("recommended", egui::Color32::from_rgb(15, 118, 110))
+            } else if sugg.information_gain_bits > 1e-12 {
+                ("unacquired", egui::Color32::from_rgb(51, 65, 85))
             } else {
-                egui::Color32::from_rgb(15, 118, 110)
+                ("no gain", egui::Color32::from_gray(130))
             };
             egui::Frame::NONE
                 .fill(egui::Color32::from_rgb(248, 250, 252))
@@ -754,11 +779,6 @@ fn render_loop_tab(
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     ui.set_max_width(240.0);
-                    let status = if sugg.already_acquired {
-                        "acquired"
-                    } else {
-                        "recommended"
-                    };
                     ui.label(
                         egui::RichText::new(format!("{} ({status})", sugg.experiment.as_str()))
                             .strong()
@@ -770,7 +790,8 @@ fn render_loop_tab(
                             "MI gain: {:.3} bits | dissim: {:.2}",
                             sugg.information_gain_bits, sugg.pairwise_dissimilarity
                         ))
-                        .size(TYPE_CAPTION_PX),
+                        .size(TYPE_CAPTION_PX)
+                        .color(egui::Color32::from_rgb(30, 41, 59)),
                     );
                     ui.label(
                         egui::RichText::new(&sugg.rationale)
@@ -872,7 +893,8 @@ fn render_hetero_tab(
                     state.nmrexp_state
                 ))
                 .strong()
-                .size(TYPE_BODY_PX),
+                .size(TYPE_BODY_PX)
+                .color(egui::Color32::from_rgb(30, 41, 59)),
             );
             ui.label(
                 egui::RichText::new(format!(

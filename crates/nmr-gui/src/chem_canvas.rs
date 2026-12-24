@@ -2913,11 +2913,7 @@ impl ChemDrawPanel {
                         ui.separator();
                         ui.label(egui::RichText::new("NMR Groups").strong().size(11.0));
                         for &fg in NMR_FUNCTIONAL_GROUPS {
-                            let btn_label = match fg {
-                                "PO(OEt)2" => "POEt2",
-                                other => other,
-                            };
-                            let r = ui.button(egui::RichText::new(btn_label).size(11.0));
+                            let r = ui.button(egui::RichText::new(fg).size(11.0));
                             if r.on_hover_text(format!("Sprout -{fg}")).clicked() {
                                 self.sprout_functional_group(fg);
                                 ui.close();

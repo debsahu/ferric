@@ -33,6 +33,9 @@ const MAX_ELUCIDATE_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum candidate SMILES accepted in a single CLI session.
 const MAX_ELUCIDATE_CANDIDATES: usize = 256;
 
+/// Maximum observed peaks accepted per spectrum (mirrors MCP cap).
+const MAX_ELUCIDATE_PEAKS_PER_SPECTRUM: usize = 1_024;
+
 /// Default spectrometer frequency recorded in metadata (`MHz`).
 const DEFAULT_SPECTROMETER_MHZ: f64 = 400.0;
 
@@ -55,6 +58,39 @@ struct ObservedJson {
 }
 
 impl ObservedJson {
+    fn validate_peak_counts(&self) -> Result<(), String> {
+        let check = |name: &str, count: usize| -> Result<(), String> {
+            if count > MAX_ELUCIDATE_PEAKS_PER_SPECTRUM {
+                return Err(format!(
+                    "observed.{name} peak count ({count}) exceeds maximum allowed limit ({MAX_ELUCIDATE_PEAKS_PER_SPECTRUM})"
+                ));
+            }
+            Ok(())
+        };
+        if let Some(ref v) = self.h1_ppm {
+            check("h1_ppm", v.len())?;
+        }
+        if let Some(ref v) = self.c13_ppm {
+            check("c13_ppm", v.len())?;
+        }
+        if let Some(ref v) = self.hsqc {
+            check("hsqc", v.len())?;
+        }
+        if let Some(ref v) = self.hmbc {
+            check("hmbc", v.len())?;
+        }
+        if let Some(ref v) = self.cosy {
+            check("cosy", v.len())?;
+        }
+        if let Some(ref v) = self.noesy {
+            check("noesy", v.len())?;
+        }
+        if let Some(ref v) = self.roesy {
+            check("roesy", v.len())?;
+        }
+        Ok(())
+    }
+
     fn into_observed_spectra(self) -> ObservedSpectra {
         ObservedSpectra {
             h1_ppm: self.h1_ppm,
@@ -122,7 +158,7 @@ pub fn elucidate_usage() -> &'static str {
      --input JSON schema:\n\
        {\n\
          \"candidates\": [\"CCOC(=O)C\", \"CCC(=O)OC\"],          // required, 1..=256 SMILES strings\n\
-         \"observed\": {                                       // omit or null = not acquired; [] = acquired empty\n\
+         \"observed\": {                                       // omit or null = not acquired; [] = acquired empty; <= 1024 peaks per spectrum\n\
            \"h1_ppm\":  [4.12, 2.04, 1.26],                    // optional 1H peaks (ppm)\n\
            \"c13_ppm\": [171.1, 60.4, 21.0, 14.2],             // optional 13C peaks (ppm)\n\
            \"hsqc\":    [{\"f2_ppm\": 4.12, \"f1_ppm\": 60.4}],    // optional 2D (f2=1H, f1=13C)\n\
@@ -453,6 +489,7 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
         score_cfg.beta = beta;
     }
     let sugg_cfg = SuggestionConfig::default();
+    payload.observed.validate_peak_counts()?;
     let observed = payload.observed.into_observed_spectra();
 
     let session = run_elucidation_loop(
@@ -502,6 +539,12 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
         println!("{rendered}");
     } else {
         print!("{rendered}");
+    }
+
+    if output.session.ranked_candidates.is_empty() {
+        return Err(
+            "no valid candidates remained after validation (see rejected_candidates)".to_string(),
+        );
     }
 
     Ok(())

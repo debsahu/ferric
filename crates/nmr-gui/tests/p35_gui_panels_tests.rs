@@ -336,6 +336,31 @@ fn elucidation_tab1_presets_rejection_banner_and_stale_clear() {
     let texts2 = collect_texts(&out2.shapes);
     assert!(texts2.iter().any(|t| t.contains("Rejected candidate")));
 
+    // Custom edit clears "(Synthetic Demo)" from EvidenceGraph structure_label (Minor 2).
+    st.candidates_text = "CCO".to_string();
+    st.run_loop();
+    let custom_json: serde_json::Value =
+        serde_json::from_str(&st.evidence_json).expect("valid custom EvidenceGraph JSON");
+    assert_eq!(custom_json["structure_label"], "CASE Session (Custom)");
+    assert!(
+        !st.evidence_json.contains("Synthetic Demo"),
+        "custom session must not retain Synthetic Demo provenance"
+    );
+
+    // Zero-gain suggestion cards show "(no gain)" and never "(recommended)" (S3).
+    let out_single = run_frame(&ctx, |ui| {
+        let _ = render_elucidation_panel(ui, &mut st);
+    });
+    let texts_single = collect_texts(&out_single.shapes);
+    assert!(
+        texts_single.iter().any(|t| t.contains("(no gain)")),
+        "expected zero-MI suggestion card labeled '(no gain)'"
+    );
+    assert!(
+        !texts_single.iter().any(|t| t.contains("(recommended)")),
+        "zero-MI suggestion cards must not be labeled '(recommended)'"
+    );
+
     // Invalid shift input -> must clear stale output and render error banner.
     st.h1_shifts_text = "not_a_number".to_string();
     st.run_loop();

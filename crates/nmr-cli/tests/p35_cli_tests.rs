@@ -226,6 +226,77 @@ fn test_elucidate_help_demo_input_nitro_rejections_and_guards() {
             .expect("run bad elucidate");
         assert!(!out.status.success(), "expected failure for {bad:?}");
     }
+
+    // 7. Reject > 1024 peaks per spectrum (S4 hardening)
+    let too_many_peaks_path = tmp.path.join("too_many_peaks.json");
+    let h1_1025: Vec<f64> = (0..1_025).map(|k| k as f64 * 0.01).collect();
+    fs::write(
+        &too_many_peaks_path,
+        serde_json::to_string(&json!({
+            "candidates": ["CCO", "COC"],
+            "observed": { "h1_ppm": h1_1025 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cap_run = Command::new(ferric_bin())
+        .args([
+            "elucidate",
+            "--input",
+            too_many_peaks_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run peak cap test");
+    assert!(
+        !cap_run.status.success(),
+        "expected failure for 1025 h1_ppm peaks"
+    );
+    let cap_stderr = String::from_utf8_lossy(&cap_run.stderr);
+    assert!(
+        cap_stderr.contains("1024"),
+        "expected peak cap error mentioning 1024, got:\n{cap_stderr}"
+    );
+
+    // 8. All-invalid candidates exits non-zero while still emitting valid JSON with rejected_candidates
+    let all_bad_path = tmp.path.join("all_invalid.json");
+    fs::write(
+        &all_bad_path,
+        serde_json::to_string(&json!({
+            "candidates": ["INVALID_ONE", "INVALID_TWO"],
+            "observed": { "h1_ppm": [1.25] }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let all_bad_run = Command::new(ferric_bin())
+        .args([
+            "elucidate",
+            "--input",
+            all_bad_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run all-invalid candidates test");
+    assert!(
+        !all_bad_run.status.success(),
+        "expected non-zero exit when no valid candidates remain"
+    );
+    let abj: Value =
+        serde_json::from_slice(&all_bad_run.stdout).expect("valid JSON on all-invalid exit");
+    assert_eq!(
+        abj["session"]["ranked_candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        abj["session"]["rejected_candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[test]
