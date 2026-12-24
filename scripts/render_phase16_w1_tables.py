@@ -40,7 +40,7 @@ EXPECTED_SVG_PANELS = [
     ("dosy", "05_dosy_2d_diffusion_map.svg", "Pseudo-2D `BPP-LED` `DOSY` Diffusion Map *(synthetic)*"),
     ("metabolomics", "06_metabolomics_oplsda_stocsy.svg", "1D Metabolomics `PCA`, `OPLS-DA` & `STOCSY` *(synthetic)*"),
     ("exchange", "07_cest_cpmg_csp_exchange.svg", "`CEST`, `CPMG` & Tight-Binding `CSP` `Kd` *(synthetic)*"),
-    ("octet", "08_octet_structure_link.svg", "`Octet` 2D `(S)`-Ibuprofen & `1H`/`13C` Shift Link"),
+    ("octet", "08_chem_structure_link.svg", "2D `(S)`-Ibuprofen & `1H`/`13C` Shift Link"),
 ]
 
 SLICE_16_RUST_COMMANDS = [

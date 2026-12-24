@@ -1189,3 +1189,99 @@ fn cursor_anchored_zoom_preserves_mol_point_under_pointer() {
         "y drifted: {anchor_before:?} -> {anchor_after:?}"
     );
 }
+
+#[test]
+fn end_to_end_live_nmr_standalone_predictor_and_jcamp_export() {
+    let mut panel = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    panel.prediction_solvent = "CDCl3".to_string();
+    panel.spectrometer_mhz = 500.0;
+    panel.recompute_live_analytics();
+    assert_eq!(panel.cached_props.formula_hill, "C11H12O4");
+    assert!(
+        !panel.cached_1h.is_empty(),
+        "live 1H NMR prediction must be non-empty"
+    );
+    assert!(
+        !panel.cached_13c.is_empty(),
+        "live 13C NMR prediction must be non-empty"
+    );
+    assert!(
+        panel.cached_1h.iter().any(|s| s.ppm > 6.5 && s.ppm < 8.5),
+        "cached_1h={:?}",
+        panel.cached_1h
+    );
+    assert!(panel.cached_13c.iter().any(|s| s.ppm > 160.0));
+
+    let (spec_h1, report_h1) = ChemDrawPanel::predict_1d_from_smiles_standalone_with_solvent(
+        "CC(=O)OCC",
+        false,
+        400.0,
+        Some("CDCl3"),
+    )
+    .expect("standalone 1H prediction");
+    assert!(!spec_h1.real.is_empty());
+    assert!(report_h1.contains("400"));
+
+    let (spec_c13, report_c13) = ChemDrawPanel::predict_1d_from_smiles_standalone_with_solvent(
+        "CC(=O)OCC",
+        true,
+        400.0,
+        Some("CDCl3"),
+    )
+    .expect("standalone 13C prediction");
+    assert!(!spec_c13.real.is_empty());
+    assert!(report_c13.contains("13C") || report_c13.contains("¹³C"));
+
+    panel.nmr_tab = NmrViewTab::Proton1H;
+    panel.selected_io_format = IoFormat::JcampDx;
+    panel.refresh_export_buffer();
+    assert!(
+        panel.io_text_buffer.contains("##JCAMP-DX="),
+        "JCAMP-DX export must emit real spectrum: {}",
+        panel.io_text_buffer.chars().take(120).collect::<String>()
+    );
+    assert!(panel.io_text_buffer.contains("##XYDATA="));
+}
+
+#[test]
+fn properties_target_scene_handles_vertical_and_diagonal_reaction_arrows() {
+    // Vertical reaction scheme: reactant below (y = -4), product above (y = +4), arrow pointing UP.
+    let mut panel = ChemDrawPanel::new();
+    let mut scene = RenderScene::new();
+    // Ethanol (reactant, below)
+    let c0 = scene.add_atom(SceneAtom::carbon(0.0, -4.0));
+    let c1 = scene.add_atom(SceneAtom::carbon(1.0, -4.0));
+    let o0 = scene.add_atom(SceneAtom::new("O", 2.0, -4.0));
+    scene.add_bond(SceneBond::single(c0, c1));
+    scene.add_bond(SceneBond::single(c1, o0));
+    // Same-side Na+ counterion (below)
+    let mut na = SceneAtom::new("Na", 3.2, -4.0);
+    na.charge = 1;
+    scene.add_atom(na);
+    // Acetone (product, above)
+    let p0 = scene.add_atom(SceneAtom::carbon(0.0, 4.0));
+    let p1 = scene.add_atom(SceneAtom::carbon(1.0, 4.0));
+    let p2 = scene.add_atom(SceneAtom::carbon(2.0, 4.0));
+    let po = scene.add_atom(SceneAtom::new("O", 1.0, 5.0));
+    scene.add_bond(SceneBond::single(p0, p1));
+    scene.add_bond(SceneBond::single(p1, p2));
+    scene.add_bond(SceneBond::double(p1, po));
+    scene.reaction_arrows.push(SceneReactionArrow {
+        from: [1.0, -1.5],
+        to: [1.0, 1.5],
+        kind: ArrowKind::Solid,
+        above_text: None,
+        below_text: None,
+        color: None,
+    });
+    panel.set_scene(scene);
+    panel.active_molecule_index = 0;
+    panel.recompute_live_analytics();
+    assert_eq!(
+        panel.cached_props.formula_hill, "C2H6NaO",
+        "vertical arrow must keep same-side counterion Na+ and exclude product above"
+    );
+    assert_eq!(panel.cached_stoich.len(), 3);
+    assert_eq!(panel.cached_stoich[0].role, "Reactant");
+    assert_eq!(panel.cached_stoich[2].role, "Product");
+}

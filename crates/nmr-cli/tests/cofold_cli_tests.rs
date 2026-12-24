@@ -6,10 +6,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{self, Command};
 
+use nmr_core::chem_mol::{parse_smiles, write_mol_v2000};
 use nmr_core::cofold_bridge::{compute_shrake_rupley_rsasa, PoseScoreReport, PoseVerdict};
 use nmr_core::csp::amide_alpha_n;
 use nmr_core::noesy::{v_add, v_cross, v_dist, v_scale, v_sub, v_unit, Vec3};
-use nmr_core::octet_mol::{parse_smiles, write_mol_v2000};
 use nmr_core::struct_shifts::{
     evaluate_haigh_mallion_ring_current, ConjugatedAromaticRing, StructureModel,
 };

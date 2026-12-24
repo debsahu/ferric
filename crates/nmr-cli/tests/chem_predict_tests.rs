@@ -14,8 +14,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{self, Command};
 
-use nmr_core::octet_analyt::nmr_gnn::{GineEnsemble, GnnBundleMetadata, NmrGnnBundle};
-use nmr_core::octet_analyt::nmr_predict::OnmrTables;
+use nmr_core::chem_analyt::nmr_gnn::{GineEnsemble, GnnBundleMetadata, NmrGnnBundle};
+use nmr_core::chem_analyt::nmr_predict::OnmrTables;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1303,8 +1303,8 @@ fn test_chem_r3_p2_12_rejects_ignored_weights_and_hose_table() {
 
 #[test]
 fn test_chem_eval_accepts_over_128_heavy_atom_macrocycle_sdf() {
-    use nmr_core::octet_analyt::AnalytMol;
-    use nmr_core::octet_mol::{clean_2d, parse_smiles, write_mol_v2000};
+    use nmr_core::chem_analyt::AnalytMol;
+    use nmr_core::chem_mol::{clean_2d, parse_smiles, write_mol_v2000};
 
     let dir = env::temp_dir().join(format!("ferric_chem_gt128_{}", process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -1356,8 +1356,8 @@ fn test_chem_eval_accepts_over_128_heavy_atom_macrocycle_sdf() {
 
 #[test]
 fn test_chem_scaffolds_table_cli_flag_load_scaling_and_rejection() {
-    use nmr_core::octet_analyt::nmr_gnn::TrainScaffoldTable;
-    use nmr_core::octet_mol::{clean_2d, parse_smiles, write_mol_v2000};
+    use nmr_core::chem_analyt::nmr_gnn::TrainScaffoldTable;
+    use nmr_core::chem_mol::{clean_2d, parse_smiles, write_mol_v2000};
 
     let dir = env::temp_dir().join(format!("ferric_chem_scaf_cli_{}", process::id()));
     let _ = fs::remove_dir_all(&dir);

@@ -2944,7 +2944,7 @@ pub fn parse_bmrb_v2_entry_metadata_and_score(
             candidates
                 .iter()
                 .copied()
-                .find(|s| crate::octet_mol::parse_smiles(s).is_ok())
+                .find(|s| crate::chem_mol::parse_smiles(s).is_ok())
                 .or_else(|| candidates.first().copied())
                 .unwrap_or("")
                 .to_string()

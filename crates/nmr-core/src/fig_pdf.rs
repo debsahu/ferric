@@ -4,7 +4,7 @@
 //!
 //! # Provenance & Clean-Room Rules
 //! Original clean-room implementation matching FERRIC's zero-dependency `%PDF-1.4` writer
-//! conventions (`crate::octet_render::svg_pdf`), grounded in peer-reviewed literature:
+//! conventions (`crate::chem_render::svg_pdf`), grounded in peer-reviewed literature:
 //! - Lorensen, W. E. & Cline, H. E. (*Computer Graphics* **1987**, 21(4), 163–169 — Marching
 //!   Cubes / 2D marching-squares isoline extraction with 16-case linear edge interpolation and
 //!   topological segment chaining).
@@ -17,6 +17,10 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use crate::chem_render::{
+    compile_scene_primitives, text_advance_pt, DocumentStyle, JournalStyle, PageSetup, PathCmd,
+    RenderScene, RgbaColor, VectorPrimitive,
+};
 use crate::csp::quadratic_bound_fraction;
 use crate::dossier_export::{
     decimate_samples_peak_preserving, experiment_short_name, format_fixed_background_couplings,
@@ -25,10 +29,6 @@ use crate::dossier_export::{
     ResolvedMultiplet, ResolvedObs2D,
 };
 use crate::evidence_graph::ExperimentKind;
-use crate::octet_render::{
-    compile_scene_primitives, text_advance_pt, DocumentStyle, JournalStyle, PageSetup, PathCmd,
-    RenderScene, RgbaColor, VectorPrimitive,
-};
 use crate::qm_multiplet::{format_se_display_hz, format_se_display_ppm, CouplingSignStatus};
 use crate::spectrum::Spectrum2D;
 
@@ -1838,7 +1838,7 @@ fn truncate_to_width(s: &str, max_width_pt: f64, font_size_pt: f64) -> String {
     let mut out = String::new();
     let mut cur_w = 0.0;
     for ch in s.chars() {
-        let cw = crate::octet_render::char_advance_em(ch) * font_size_pt;
+        let cw = crate::chem_render::char_advance_em(ch) * font_size_pt;
         if cur_w + cw + ell_w > max_width_pt {
             break;
         }

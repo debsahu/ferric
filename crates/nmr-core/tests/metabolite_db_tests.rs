@@ -14,6 +14,7 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
+use nmr_core::chem_mol::parse_smiles;
 use nmr_core::metabolite_db::{
     build_bmrb_v2_entry_metadata_url, build_bmrb_v2_shift_search_url,
     extract_stocsy_cluster_query_peaks, lookup_offline_metabolite, npmrd_web_search_url,
@@ -26,7 +27,6 @@ use nmr_core::metabolomics::{
     compute_stocsy_at_ppm, generate_demo_biofluid_cohort, run_metabolomics_pipeline,
     MetabolomicsPipelineConfig,
 };
-use nmr_core::octet_mol::parse_smiles;
 
 #[test]
 fn test_offline_database_completeness_uniqueness_and_octet_smiles_validity() {
@@ -86,10 +86,10 @@ fn test_offline_database_completeness_uniqueness_and_octet_smiles_validity() {
             assert!(c.ppm.is_finite() && c.ppm > 0.0 && c.ppm < 230.0);
             assert!(c.n_carbons >= 1);
         }
-        // Every SMILES must parse cleanly in Octet-Draw for 1-click "Send to Octet".
+        // Every SMILES must parse cleanly in chem_mol for 1-click "Send to 2D Studio".
         let mol = parse_smiles(&entry.smiles).unwrap_or_else(|e| {
             panic!(
-                "SMILES {:?} for {} ({}) failed octet_mol::parse_smiles: {e}",
+                "SMILES {:?} for {} ({}) failed chem_mol::parse_smiles: {e}",
                 entry.smiles, entry.name, entry.bmse_id
             )
         });

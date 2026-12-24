@@ -22,7 +22,7 @@ const EXPECTED_PANELS: &[(&str, &str)] = &[
     ("dosy", "05_dosy_2d_diffusion_map.svg"),
     ("metabolomics", "06_metabolomics_oplsda_stocsy.svg"),
     ("exchange", "07_cest_cpmg_csp_exchange.svg"),
-    ("octet", "08_octet_structure_link.svg"),
+    ("octet", "08_chem_structure_link.svg"),
 ];
 
 struct ScopedTempDir {

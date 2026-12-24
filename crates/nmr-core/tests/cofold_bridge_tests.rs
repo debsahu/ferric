@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::path::PathBuf;
 
+use nmr_core::chem_mol::{write_mol_v2000, write_sdf, SdfRecord};
 use nmr_core::cofold_bridge::{
     compute_interface_rmsd_angstrom, compute_shrake_rupley_atom_sasa, compute_shrake_rupley_rsasa,
     export_af3_json, export_boltz2_yaml, export_nmr_restraints_sidecar_json,
@@ -23,7 +24,6 @@ use nmr_core::cofold_bridge::{
 };
 use nmr_core::csp::amide_alpha_n;
 use nmr_core::noesy::{v_add, v_cross, v_dist, v_dot, v_scale, v_sub, v_unit, Vec3};
-use nmr_core::octet_mol::{write_mol_v2000, write_sdf, SdfRecord};
 use nmr_core::paramagnetic::{predict_pcs_spherical_ppm, DeltaChiTensor};
 use nmr_core::rdc::{calc_rdc_from_unit_vec, saupe_matrix_from_pas, RdcBondType, DMAX_NH_HZ};
 use nmr_core::rng::Rng;
@@ -1807,7 +1807,7 @@ fn p1_10_11_p2_schema_hygiene_smiles_bonded_yaml_af3_chains_noncanonical_aa_five
             el2
         ));
     }
-    let make_ring_bundle = |mol: nmr_core::octet_mol::Molecule| {
+    let make_ring_bundle = |mol: nmr_core::chem_mol::Molecule| {
         let mut lm = BTreeMap::new();
         lm.insert("L".to_string(), mol);
         extract_nmr_interface_restraints(

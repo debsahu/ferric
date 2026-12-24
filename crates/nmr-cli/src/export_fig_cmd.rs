@@ -21,7 +21,7 @@
 //!   Kay, *J. Am. Chem. Soc.* **2012**, 134, 8148–8161; Baldwin, *J. Magn. Reson.* **2014**,
 //!   244, 114–124; Williamson, *Prog. Nucl. Magn. Reson. Spectrosc.* **2013**, 73, 1–16.
 //! - 2D skeletal chemical depiction & `1H`/`13C` shift linking: Bremser, *Anal. Chim. Acta*
-//!   **1978**, 103, 355–365; Pretsch, Bühlmann & Badertscher, Springer, **2009**; Octet-Draw
+//!   **1978**, 103, 355–365; Pretsch, Bühlmann & Badertscher, Springer, **2009**; clean-room `chem_render`
 //!   (`Apache-2.0`).
 
 use std::collections::BTreeMap;
@@ -33,6 +33,12 @@ use std::path::{Path, PathBuf};
 use nmr_core::cest::{
     fit_cest_global_cpu, simulate_cest_2state_profile, Cest2StateParams, CestFitConfig,
     CestNormalization, CestProfileDataset,
+};
+use nmr_core::chem_analyt::nmr_predict::{predict_nmr, NmrNucleus};
+use nmr_core::chem_analyt::AnalytMol;
+use nmr_core::chem_mol::{clean_2d, parse_smiles, perceive_cip};
+use nmr_core::chem_render::{
+    compile_scene_primitives, JournalStyle, PathCmd, RenderScene, VectorPrimitive,
 };
 use nmr_core::cpmg::{
     fit_cpmg_global_cpu, r2eff_baldwin2014, CpmgFitConfig, CpmgModel, CpmgSeriesDataset,
@@ -65,12 +71,6 @@ use nmr_core::multiplet::{
 };
 use nmr_core::nmrstar::read_star_str;
 use nmr_core::noesy::{parse_pdb_str_first_model, Vec3};
-use nmr_core::octet_analyt::nmr_predict::{predict_nmr, NmrNucleus};
-use nmr_core::octet_analyt::AnalytMol;
-use nmr_core::octet_mol::{clean_2d, parse_smiles, perceive_cip};
-use nmr_core::octet_render::{
-    compile_scene_primitives, JournalStyle, PathCmd, RenderScene, VectorPrimitive,
-};
 use nmr_core::peaks::Peak;
 use nmr_core::priors::Priors;
 use nmr_core::relax_fit::{RelaxPhysicsConfig, ResidueRelaxRates};
@@ -133,7 +133,7 @@ impl ShowcasePanel {
             Self::Dosy => "05_dosy_2d_diffusion_map.svg",
             Self::Metabolomics => "06_metabolomics_oplsda_stocsy.svg",
             Self::Exchange => "07_cest_cpmg_csp_exchange.svg",
-            Self::Octet => "08_octet_structure_link.svg",
+            Self::Octet => "08_chem_structure_link.svg",
         }
     }
 }
@@ -183,7 +183,7 @@ pub fn export_fig_usage() -> &'static str {
        05_dosy_2d_diffusion_map.svg     2D (delta ppm x log10 D) DOSY contour map + decay inset\n\
        06_metabolomics_oplsda_stocsy.svg PCA Hotelling T^2 + OPLS-DA S-plot + STOCSY spectrum\n\
        07_cest_cpmg_csp_exchange.svg    CEST minor-state dip + multi-field CPMG + CSP Kd isotherm\n\
-       08_octet_structure_link.svg      2D skeletal depiction linked to 1H/13C multiplet table"
+       08_chem_structure_link.svg      2D skeletal depiction linked to 1H/13C multiplet table"
 }
 
 /// Parse CLI arguments and export the requested deterministic SVG panel(s).
@@ -290,7 +290,7 @@ pub fn render_panel_svg(panel: ShowcasePanel, seed: u64) -> Result<String, Strin
         ShowcasePanel::Dosy => render_05_dosy_svg(seed),
         ShowcasePanel::Metabolomics => render_06_metabolomics_svg(seed),
         ShowcasePanel::Exchange => render_07_exchange_svg(seed),
-        ShowcasePanel::Octet => render_08_octet_svg(seed),
+        ShowcasePanel::Octet => render_08_chem_svg(seed),
     }
 }
 
@@ -3373,7 +3373,7 @@ fn render_07_exchange_svg(seed: u64) -> Result<String, String> {
 // Panel 08: Octet 2D Small-Molecule Depiction Linked to 1H/13C Multiplet Table
 // ============================================================================
 
-fn render_08_octet_svg(_seed: u64) -> Result<String, String> {
+fn render_08_chem_svg(_seed: u64) -> Result<String, String> {
     // (S)-Ibuprofen: chiral propanoic acid stereocenter + para-aromatic + isobutyl spin system
     let smiles = "CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)O";
     let mut mol = parse_smiles(smiles).map_err(|e| e.to_string())?;

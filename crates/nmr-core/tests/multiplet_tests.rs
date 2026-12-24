@@ -12,6 +12,10 @@
 //! 5. `Octet`-compatible 2D chemical-structure <-> multiplet assignment tables, `SDF` 1-based &
 //!    `SMILES` `[atom:map]` cross-indexing, and `RenderScene` cross-highlighting.
 
+use nmr_core::chem_analyt::jcamp_spec1d::{Spectrum1d, SpectrumKind};
+use nmr_core::chem_mol::{parse_smiles, write_mol_v2000};
+use nmr_core::chem_render::styles::RgbaColor;
+use nmr_core::chem_render::RenderScene;
 use nmr_core::multiplet::{
     analyze_multiplet_peaks, analyze_multiplet_region, auto_assign_1h_multiplets,
     calculate_molar_concentration_from_standard, calculate_qnmr_purity, calculate_qnmr_replicates,
@@ -24,10 +28,6 @@ use nmr_core::multiplet::{
     QnmrStandardSpec, ReportNucleus, ReportedSignal, StructureAtomMap, TextEncoding,
     VoigtPeakComponent,
 };
-use nmr_core::octet_analyt::jcamp_spec1d::{Spectrum1d, SpectrumKind};
-use nmr_core::octet_mol::{parse_smiles, write_mol_v2000};
-use nmr_core::octet_render::styles::RgbaColor;
-use nmr_core::octet_render::RenderScene;
 use nmr_core::rng::Rng;
 
 type CouplingSpec = (usize, f64, Option<f64>);

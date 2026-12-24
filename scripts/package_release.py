@@ -1524,8 +1524,6 @@ def render_deb_copyright(license_text: str) -> str:
             *body_lines,
             "Comment: Third-party crate licenses and open scientific data attributions are",
             f" documented in /usr/share/doc/{APP_SLUG}/THIRD_PARTY.md.",
-            " Full Apache License 2.0 text (adapted Octet-Draw modules) is provided at",
-            f" /usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt.",
         ]
     ) + "\n"
 

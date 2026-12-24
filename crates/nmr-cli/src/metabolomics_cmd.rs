@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use nmr_core::chem_analyt::jcamp_spec1d::read_jcamp;
 use nmr_core::metabolite_db::{
     npmrd_web_search_url, query_offline_metabolites, query_online_bmrb_and_npmrd, MetaboliteMatch,
     MetaboliteNucleus, OnlineQuerySources, QueryPeak, MAX_METABOLITE_TOL_PPM,
@@ -47,7 +48,6 @@ use nmr_core::metabolomics::{
     OplsDaResult, PcaResult, ScalingMethod, SpectralBucket, VarianceTransform,
 };
 use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
-use nmr_core::octet_analyt::jcamp_spec1d::read_jcamp;
 use nmr_core::rng::Rng;
 use nmr_core::spectrum::AxisPpm;
 

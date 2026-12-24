@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use nmr_core::chem_mol::{clean_2d, parse_smiles, read_mol, read_sdf, Molecule};
 use nmr_core::dossier_export::{
     detect_residual_windows_partitioned, render_assignment_dossier_html, AssignmentDossierInput,
     DossierSpectrum1D, QmMultipletFitResult,
@@ -52,7 +53,6 @@ use nmr_core::nmr1d::{
     Pivot1D, Polarity1D, Process1DOptions, ReferenceStandard, SolventCalibration1D, Spectrum1D,
     VoigtPeak1D, ZeroFill1D,
 };
-use nmr_core::octet_mol::{clean_2d, parse_smiles, read_mol, read_sdf, Molecule};
 use nmr_core::qm_multiplet::{
     fit_qm_multiplet, format_se_sigfigs, CouplingSignStatus, QmCoupling, QmFitConfig, QmFitResult,
     QmLineshapeConfig, QmSpin, QmSpinSystem, QmStopReason,
@@ -1075,7 +1075,7 @@ fn parse_text_encoding(s: &str) -> Result<TextEncoding, String> {
     }
 }
 
-fn load_octet_molecule_arg(
+fn load_chem_molecule_arg(
     mol_path: Option<&Path>,
     smiles: Option<&str>,
 ) -> Result<Option<Molecule>, String> {
@@ -1295,7 +1295,7 @@ fn run_nmr1d_multiplet(args: &[String]) -> Result<(), String> {
         proton_decoupled = true;
     }
 
-    let mol_opt = load_octet_molecule_arg(mol_path.as_deref(), smiles_arg.as_deref())?;
+    let mol_opt = load_chem_molecule_arg(mol_path.as_deref(), smiles_arg.as_deref())?;
 
     let region_specs: Vec<IntegralRegionSpec> = if raw_regions.is_empty() {
         auto_discover_multiplet_regions(&spec, region_baseline)
@@ -3670,7 +3670,7 @@ fn run_nmr1d_dossier(args: &[String]) -> Result<(), String> {
     if let Some(mhz) = mhz_override {
         dossier.spectrometer_mhz = Some(mhz);
     }
-    if let Some(mut mol) = load_octet_molecule_arg(mol_path.as_deref(), smiles_arg.as_deref())? {
+    if let Some(mut mol) = load_chem_molecule_arg(mol_path.as_deref(), smiles_arg.as_deref())? {
         if molecule_needs_2d_layout(&mol) {
             clean_2d(&mut mol);
         }

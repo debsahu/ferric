@@ -27,7 +27,6 @@ pub mod mcp_bridge;
 pub mod metabolomics_panel;
 pub mod mol3d_overlay;
 pub mod mol3d_viewer;
-pub mod octet_canvas;
 pub mod p22_tools_panel;
 pub mod project_bridge;
 pub mod project_hub_modal;

@@ -16,6 +16,7 @@ use std::sync::{mpsc, Arc};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
+use chem_canvas::{ChemBackendAdapter, ChemDrawPanel, IoFormat, MolecularPropertiesSummary};
 use eframe::{egui, egui_wgpu, wgpu};
 use nmr_core::aromatic::{
     assign_aromatic_rings, estimate_unlabelled_yamazaki_cb_offset,
@@ -37,6 +38,25 @@ use nmr_core::c13_detected::{
     pick_caco_2d, pick_con_2d, pick_con_anchored_3d, simulate_idp_13c_cubes, C13DetectedExp,
     C13PickedDataset, C13PickerConfig, C13Strip3DPeak, Caco2DPeak, CacoPeakKind, CasPeak,
     Con2DPeak, IdpCubeSimConfig,
+};
+use nmr_core::chem_analyt::iupac_naming::{iupac_name_to_mol, mol_to_iupac_name};
+use nmr_core::chem_analyt::jcamp_spec1d::{
+    pick_1d_multiplets, read_jcamp, synthesize_1d_nmr, write_jcamp_nmr, JcampCompression,
+    Synthesize1dOptions,
+};
+use nmr_core::chem_analyt::mass_props::compute_phys_chem_props;
+use nmr_core::chem_analyt::nmr_predict::{predict_nmr, NmrNucleus};
+use nmr_core::chem_analyt::AnalytMol;
+use nmr_core::chem_mol::{
+    build_peptide_2d, clean_2d, expand_abbreviations, kekulize, parse_biopolymer_sequence,
+    parse_condensed_formula, parse_inchi, parse_reaction_smiles, parse_smiles, perceive_sssr,
+    read_mol, read_sdf, write_canonical_smiles, write_inchi, write_inchikey, write_mol_v2000,
+    write_reaction_smiles, write_sdf, ChemDocument, Molecule, SdfRecord,
+};
+use nmr_core::chem_render::{
+    compile_scene_primitives, flatten_path_commands, render_scene_svg, BondOrder, BondStereo,
+    DocumentStyle, RenderScene, RgbaColor, SceneAtom, SceneBond, SceneSpectrum1D, SpectrumSignal1D,
+    VectorPrimitive,
 };
 use nmr_core::classify::{
     DataState, ExperimentDimensionality, ExperimentVendor, ProblemRegime, PulseSequenceClass,
@@ -73,25 +93,6 @@ use nmr_core::neural_picker::{pick_hsqc_2d_neural, NeuralPickerConfig};
 #[cfg(not(target_arch = "wasm32"))]
 use nmr_core::nmrstar::{read_star, read_star_all_atoms, write_star};
 use nmr_core::nmrstar::{read_star_str, read_star_str_all_atoms, Reference};
-use nmr_core::octet_analyt::iupac_naming::{iupac_name_to_mol, mol_to_iupac_name};
-use nmr_core::octet_analyt::jcamp_spec1d::{
-    pick_1d_multiplets, read_jcamp, synthesize_1d_nmr, write_jcamp_nmr, JcampCompression,
-    Synthesize1dOptions,
-};
-use nmr_core::octet_analyt::mass_props::compute_phys_chem_props;
-use nmr_core::octet_analyt::nmr_predict::{predict_nmr, NmrNucleus};
-use nmr_core::octet_analyt::AnalytMol;
-use nmr_core::octet_mol::{
-    build_peptide_2d, clean_2d, expand_abbreviations, kekulize, parse_biopolymer_sequence,
-    parse_condensed_formula, parse_inchi, parse_reaction_smiles, parse_smiles, perceive_sssr,
-    read_mol, read_sdf, write_canonical_smiles, write_inchi, write_inchikey, write_mol_v2000,
-    write_reaction_smiles, write_sdf, ChemDocument, Molecule, SdfRecord,
-};
-use nmr_core::octet_render::{
-    compile_scene_primitives, flatten_path_commands, render_scene_svg, BondOrder, BondStereo,
-    DocumentStyle, RenderScene, RgbaColor, SceneAtom, SceneBond, SceneSpectrum1D, SpectrumSignal1D,
-    VectorPrimitive,
-};
 use nmr_core::paramagnetic::{
     assign_paramagnetic_backbone, assign_paramagnetic_from_peaks, parse_metal_ligands,
     ParamagneticAssignConfig, ParamagneticSolverMode,
@@ -168,6 +169,7 @@ use nmr_gui::{
         AssignProteinRegime, AssignSetupAction, AssignSetupDrawerState, AssignSetupInput,
         AssignSlotAction, AssignSolverEngine, AssignTriageSummary,
     },
+    chem_canvas,
     command_palette::CommandPalette,
     contour_painter::{
         apply_pinch_zoom_and_pan_2d, clamp_view_ppm_2d, default_overlay_palette,
@@ -197,7 +199,6 @@ use nmr_gui::{
     metabolomics_panel::MetabolomicsStudioPanel,
     mol3d_overlay::{Mol3dSyncAction, QuantitativeTrack},
     mol3d_viewer::{Mol3dPipelineResource, Mol3dViewerPanel},
-    octet_canvas,
     p22_tools_panel::{P22ToolTab, P22ToolsPanel},
     project_bridge::{
         apply_project_to_workbench, capture_project_from_workbench_with_retained,
@@ -257,7 +258,6 @@ use nmr_gui::{
     },
     workflow_dag_panel::{WorkflowDagAction, WorkflowDagPanel},
 };
-use octet_canvas::{IoFormat, MolecularPropertiesSummary, OctetBackendAdapter, OctetDrawPanel};
 
 const UBIQUITIN_SEQ: &str =
     "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG";
@@ -1230,9 +1230,9 @@ fn merge_gui_aromatic_with_ph(
     merged
 }
 
-struct CoreOctetBackendAdapter;
+struct CoreChemBackendAdapter;
 
-impl CoreOctetBackendAdapter {
+impl CoreChemBackendAdapter {
     fn mol_with_cip_to_scene(mut mol: Molecule) -> RenderScene {
         let _ = kekulize(&mut mol);
         let mut scene = RenderScene::from(&mol);
@@ -1242,7 +1242,7 @@ impl CoreOctetBackendAdapter {
     }
 }
 
-impl OctetBackendAdapter for CoreOctetBackendAdapter {
+impl ChemBackendAdapter for CoreChemBackendAdapter {
     fn clean_2d(&self, scene: &RenderScene) -> Option<RenderScene> {
         if scene.atoms.is_empty() {
             return Some(scene.clone());
@@ -1413,7 +1413,7 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
         scene: &RenderScene,
         _freq_mhz: f64,
         solvent: Option<&str>,
-    ) -> Option<octet_canvas::PredictedSignals1h13cWithMeta> {
+    ) -> Option<chem_canvas::PredictedSignals1h13cWithMeta> {
         if scene.atoms.is_empty() {
             return Some((Vec::new(), Vec::new()));
         }
@@ -1454,7 +1454,7 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
                 } else {
                     s.atoms.into_iter().filter(|&i| i < n_scene_atoms).collect()
                 };
-                let meta = octet_canvas::SignalPredictionMeta {
+                let meta = chem_canvas::SignalPredictionMeta {
                     sd_ppm: s.sd_ppm,
                     source: s.source.as_str().to_string(),
                     sphere_level: s.sphere_level,
@@ -1484,7 +1484,7 @@ impl OctetBackendAdapter for CoreOctetBackendAdapter {
                 } else {
                     s.atoms.into_iter().filter(|&i| i < n_scene_atoms).collect()
                 };
-                let meta = octet_canvas::SignalPredictionMeta {
+                let meta = chem_canvas::SignalPredictionMeta {
                     sd_ppm: s.sd_ppm,
                     source: s.source.as_str().to_string(),
                     sphere_level: s.sphere_level,
@@ -1747,7 +1747,7 @@ struct NmrWorkbenchApp {
     octet_redo_seqs: Vec<u64>,
     water_undo_stack_2d: KeyedSnapshotStack<Spectrum2D>,
     water_undo_stack_3d: KeyedSnapshotStack<Arc<Spectrum3D>>,
-    octet_app: OctetDrawPanel,
+    octet_app: ChemDrawPanel,
     dosy_panel: DosyPanelState,
     metabolomics_panel: MetabolomicsStudioPanel,
     #[cfg(not(target_arch = "wasm32"))]
@@ -3555,8 +3555,8 @@ impl Default for NmrWorkbenchApp {
         #[cfg(target_arch = "wasm32")]
         let default_replicas = 16;
 
-        let mut octet_app = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
-        octet_app.set_backend_adapter(Box::new(CoreOctetBackendAdapter));
+        let mut octet_app = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+        octet_app.set_backend_adapter(Box::new(CoreChemBackendAdapter));
         octet_app.show_unified_workbench = true;
 
         let ingest_panel = IngestPanelState {
@@ -9111,7 +9111,7 @@ impl NmrWorkbenchApp {
             } else {
                 IoFormat::Smiles
             };
-            if let Some(res) = CoreOctetBackendAdapter.import_custom(fmt, trimmed) {
+            if let Some(res) = CoreChemBackendAdapter.import_custom(fmt, trimmed) {
                 match res {
                     Ok(sc) => {
                         self.octet_app.set_scene(sc);
@@ -10110,7 +10110,7 @@ impl NmrWorkbenchApp {
                         "jdx" | "dx" => IoFormat::JcampDx,
                         _ => IoFormat::Smiles,
                     };
-                    if let Some(res) = CoreOctetBackendAdapter.import_custom(fmt, &txt) {
+                    if let Some(res) = CoreChemBackendAdapter.import_custom(fmt, &txt) {
                         match res {
                             Ok(sc) => {
                                 self.octet_app.set_scene(sc);
@@ -20819,7 +20819,7 @@ impl NmrWorkbenchApp {
                         ui.monospace(format!("GPU Adapter: {gpu_lbl}"));
                     }
                     ui.label(
-                        "Open-source WebGPU protein NMR resonance assignment and raw FID/NUS DSP (clean-room, MIT), with an integrated 2D Chemical Structure Studio adapted from Octet-Draw (Copyright (c) 2026 Sam Ellis, Apache-2.0; see THIRD_PARTY.md and LICENSES/Apache-2.0.txt).",
+                        "Open-source WebGPU protein NMR resonance assignment, raw FID/NUS DSP, and integrated 2D Chemical Structure Studio (clean-room, MIT; see THIRD_PARTY.md).",
                     );
                 });
             self.show_about_modal = open;
@@ -21170,7 +21170,7 @@ impl NmrWorkbenchApp {
                         } else {
                             "2D Sketcher"
                         };
-                        if let Some(props) = CoreOctetBackendAdapter.compute_properties(&sub_scene) {
+                        if let Some(props) = CoreChemBackendAdapter.compute_properties(&sub_scene) {
                             format!(
                                 "{prefix} | {} ({:.2} g/mol)",
                                 props.formula_hill, props.molecular_weight
@@ -23163,7 +23163,7 @@ impl NmrWorkbenchApp {
     fn draw_mobile_chem_1d_qnmr(&mut self, ui: &mut egui::Ui) {
         self.draw_empty_1d_banner_if_needed(ui);
         let active_sub = self.octet_app.active_molecule_subgraph();
-        if let Some(props) = CoreOctetBackendAdapter.compute_properties(&active_sub) {
+        if let Some(props) = CoreChemBackendAdapter.compute_properties(&active_sub) {
             egui::Frame::group(ui.style())
                 .fill(egui::Color32::from_rgb(20, 26, 37))
                 .show(ui, |ui| {
@@ -23335,17 +23335,16 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
                 SmallMoleculeView::Workbench | SmallMoleculeView::Sketcher => {
                     ui.label(egui::RichText::new("Molecules").size(12.5).strong());
                     ui.separator();
-                    let (_, _, total_mols) =
-                        nmr_gui::octet_canvas::extract_active_molecule_subgraph(
-                            &self.octet_app.scene,
-                            &std::collections::BTreeSet::new(),
-                            0,
-                        );
+                    let (_, _, total_mols) = nmr_gui::chem_canvas::extract_active_molecule_subgraph(
+                        &self.octet_app.scene,
+                        &std::collections::BTreeSet::new(),
+                        0,
+                    );
                     ui.label(
                         egui::RichText::new(format!("{total_mols} connected species")).size(11.0),
                     );
                     let active_sub = self.octet_app.active_molecule_subgraph();
-                    if let Some(props) = CoreOctetBackendAdapter.compute_properties(&active_sub) {
+                    if let Some(props) = CoreChemBackendAdapter.compute_properties(&active_sub) {
                         ui.label(
                             egui::RichText::new(format!(
                                 "{} ({:.1} Da)",
@@ -25157,7 +25156,7 @@ impl NmrWorkbenchApp {
             self.octet_app
                 .predict_1d_from_current_scene_with_solvent(is_13c, proton_mhz, solv_opt)
         } else {
-            octet_canvas::predict_1d_from_smiles_standalone_with_solvent(
+            chem_canvas::predict_1d_from_smiles_standalone_with_solvent(
                 &smiles, is_13c, proton_mhz, solv_opt,
             )
         };
@@ -25606,9 +25605,9 @@ impl NmrWorkbenchApp {
                 let norm_vals: Vec<f64> =
                     vals.iter().map(|&y| (y / max_y).clamp(-0.2, 1.0)).collect();
                 let custom_trace =
-                    nmr_core::octet_assign::decimate_trace_peak_preserving(ppms, &norm_vals, 1024);
+                    nmr_core::chem_assign::decimate_trace_peak_preserving(ppms, &norm_vals, 1024);
                 let default_mhz = if nuc.eq_ignore_ascii_case("13C") {
-                    nmr_core::octet_assign::c13_frequency_mhz(600.0)
+                    nmr_core::chem_assign::c13_frequency_mhz(600.0)
                 } else {
                     600.0
                 };
@@ -25658,7 +25657,7 @@ impl NmrWorkbenchApp {
             match parse_smiles(&smiles) {
                 Ok(mut mol) => {
                     clean_2d(&mut mol);
-                    let sc = CoreOctetBackendAdapter::mol_with_cip_to_scene(mol);
+                    let sc = CoreChemBackendAdapter::mol_with_cip_to_scene(mol);
                     self.octet_app.set_scene(sc);
                     self.small_molecule_view = SmallMoleculeView::Sketcher;
                     self.set_workbench_mode(WorkbenchMode::SmallMolecule);
@@ -26555,7 +26554,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         );
         assert_eq!(app.stack1d_panel.traces.len(), 2);
         assert_eq!(app.workbook.pages_2d.len(), 2);
-        let mol_pep = nmr_core::octet_mol::build_peptide_2d("APY").expect("APY peptide");
+        let mol_pep = nmr_core::chem_mol::build_peptide_2d("APY").expect("APY peptide");
         app.octet_app.scene = RenderScene::from(&mol_pep);
 
         let ctx = egui::Context::default();
@@ -32366,12 +32365,12 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
 
     #[test]
     fn core_octet_backend_adapter_surfaces_ensemble_sd_and_source() {
-        use super::octet_canvas::{OctetBackendAdapter, OctetDrawPanel};
-        use super::CoreOctetBackendAdapter;
+        use super::chem_canvas::{ChemBackendAdapter, ChemDrawPanel};
+        use super::CoreChemBackendAdapter;
 
-        let mut panel = OctetDrawPanel::new();
-        panel.set_backend_adapter(Box::new(CoreOctetBackendAdapter));
-        let sc = CoreOctetBackendAdapter
+        let mut panel = ChemDrawPanel::new();
+        panel.set_backend_adapter(Box::new(CoreChemBackendAdapter));
+        let sc = CoreChemBackendAdapter
             .name_or_smiles_to_scene("CN1C=NC2=C1C(=O)N(C(=O)N2C)C")
             .expect("adapter hook")
             .expect("valid caffeine SMILES");
@@ -32395,13 +32394,13 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
 
     #[test]
     fn p1_9_blank_smiles_1d_bridge_and_jcamp_export_propagate_solvent() {
-        use super::octet_canvas::{IoFormat, OctetBackendAdapter};
-        use super::CoreOctetBackendAdapter;
+        use super::chem_canvas::{ChemBackendAdapter, IoFormat};
+        use super::CoreChemBackendAdapter;
         use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
         use nmr_core::spectrum::AxisPpm;
 
         let mut app = super::NmrWorkbenchApp::default();
-        let sc = CoreOctetBackendAdapter
+        let sc = CoreChemBackendAdapter
             .name_or_smiles_to_scene("CCO")
             .expect("hook")
             .expect("ethanol");
@@ -32444,14 +32443,14 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
 
     #[test]
     fn p2_9_1d_to_octet_solvent_sync_and_auto_unreported_parity() {
-        use super::octet_canvas::OctetBackendAdapter;
-        use super::CoreOctetBackendAdapter;
+        use super::chem_canvas::ChemBackendAdapter;
+        use super::CoreChemBackendAdapter;
         use eframe::egui;
         use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
         use nmr_core::spectrum::AxisPpm;
 
         let mut app = super::NmrWorkbenchApp::default();
-        let sc = CoreOctetBackendAdapter
+        let sc = CoreChemBackendAdapter
             .name_or_smiles_to_scene("CCO")
             .expect("hook")
             .expect("ethanol");
@@ -34431,7 +34430,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
 
             // Clear workspace and round-trip back through OpenRecent
             app.dispatch_workbench_action(&ctx, WorkbenchAction::ResetWorkspace);
-            app.octet_app.scene = nmr_core::octet_render::RenderScene::new();
+            app.octet_app.scene = nmr_core::chem_render::RenderScene::new();
             app.stack1d_panel.traces.clear();
             assert!(app.octet_app.scene.atoms.is_empty());
 
@@ -34478,7 +34477,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                 .expect("decode generated share fragment");
             let mut tmp_session = app.session.state.clone();
             let mut tmp_stack = nmr_gui::stack1d_panel::Stack1dState::default();
-            let mut tmp_octet = nmr_gui::octet_canvas::OctetDrawPanel::new();
+            let mut tmp_octet = nmr_gui::chem_canvas::ChemDrawPanel::new();
             let summary = apply_project_to_workbench(
                 &decoded,
                 &mut tmp_session,
@@ -34854,7 +34853,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                     (h_mhz - 600.13).abs() < 0.5,
                     "{phase}: expected ~600.13 MHz 1H, got {h_mhz}"
                 );
-                let expected_c = nmr_core::octet_assign::c13_frequency_mhz(600.13);
+                let expected_c = nmr_core::chem_assign::c13_frequency_mhz(600.13);
                 assert!(
                     (c_mhz - expected_c).abs() < 0.5,
                     "{phase}: expected ~{expected_c:.2} MHz 13C, got {c_mhz}"
@@ -35022,17 +35021,17 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
 
     #[test]
     fn r10_jcamp_paste_remove_and_repaste_allocates_unique_ids() {
-        use super::octet_canvas::OctetBackendAdapter;
-        use super::CoreOctetBackendAdapter;
-        use nmr_core::octet_analyt::jcamp_spec1d::{
+        use super::chem_canvas::ChemBackendAdapter;
+        use super::CoreChemBackendAdapter;
+        use nmr_core::chem_analyt::jcamp_spec1d::{
             synthesize_1d_nmr, write_jcamp_nmr, JcampCompression, Synthesize1dOptions,
         };
-        use nmr_core::octet_analyt::nmr_predict::{predict_nmr, NmrNucleus};
-        use nmr_core::octet_analyt::AnalytMol;
-        use nmr_core::octet_mol::Molecule;
+        use nmr_core::chem_analyt::nmr_predict::{predict_nmr, NmrNucleus};
+        use nmr_core::chem_analyt::AnalytMol;
+        use nmr_core::chem_mol::Molecule;
 
         let make_jcamp = |smiles: &str| -> String {
-            let sc = CoreOctetBackendAdapter
+            let sc = CoreChemBackendAdapter
                 .name_or_smiles_to_scene(smiles)
                 .expect("backend ok")
                 .expect("valid smiles");

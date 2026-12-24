@@ -11,7 +11,7 @@
 //!   van Ormondt, *J. Magn. Reson.* **1987**, 73, 553–557 (`HSVD`); Eilers, *Anal. Chem.*
 //!   **2003**, 75, 3631–3636 (Whittaker smoother); Hoye, Hanson & Vyvyan, *J. Org. Chem.*
 //!   **1994**, 59, 4096–4103; Pauli et al., *J. Med. Chem.* **2014**, 57, 9220–9231;
-//!   Bremser, *Anal. Chim. Acta* **1978**, 103, 355–365; Octet-Draw (`Apache-2.0`).
+//!   Bremser, *Anal. Chim. Acta* **1978**, 103, 355–365; clean-room `chem_render` (`MIT`).
 //! - Module `07` (`DOSY` Diffusion & Hydrodynamics): Stejskal & Tanner, *J. Chem. Phys.*
 //!   **1965**, 42, 288–292; Wu, Chen & Johnson, *J. Magn. Reson. A* **1995**, 115, 260–264
 //!   (`BPP-LED`); Provencher, *Comput. Phys. Commun.* **1982**, 27, 213–227 (Tikhonov `ILT`);
@@ -32,6 +32,12 @@ use serde_json::{json, Value};
 use nmr_core::cest::{
     fit_cest_global_cpu, simulate_cest_2state_profile, Cest2StateParams, CestFitConfig,
     CestNormalization, CestProfileDataset,
+};
+use nmr_core::chem_analyt::nmr_predict::{predict_nmr, NmrNucleus};
+use nmr_core::chem_analyt::AnalytMol;
+use nmr_core::chem_mol::{clean_2d, parse_smiles, perceive_cip};
+use nmr_core::chem_render::{
+    compile_scene_primitives, CompiledScene, JournalStyle, PathCmd, RenderScene, VectorPrimitive,
 };
 use nmr_core::cpmg::{
     evaluate_exchange_gate, fit_cpmg_global_cpu, r2eff_baldwin2014, CpmgFitConfig, CpmgModel,
@@ -66,12 +72,6 @@ use nmr_core::nmr1d::{
     subtract_solvent_hsvd_1d, synthesize_fid_1d, zero_fill_pow2_1d, Apodization1D,
     BaselineConfig1D, BaselineMethod1D, DeconvolutionClusterResult, DeconvolveConfig1D,
     Experiment1DKind, HsvdConfig, SyntheticLine1D,
-};
-use nmr_core::octet_analyt::nmr_predict::{predict_nmr, NmrNucleus};
-use nmr_core::octet_analyt::AnalytMol;
-use nmr_core::octet_mol::{clean_2d, parse_smiles, perceive_cip};
-use nmr_core::octet_render::{
-    compile_scene_primitives, CompiledScene, JournalStyle, PathCmd, RenderScene, VectorPrimitive,
 };
 use nmr_core::peaks::Peak;
 use nmr_core::rng::Rng;

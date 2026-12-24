@@ -21,15 +21,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
+use nmr_core::chem_analyt::jcamp_spec1d::{
+    write_jcamp_nmr, JcampCompression, Spectrum1d, SpectrumKind,
+};
+use nmr_core::chem_mol::{clean_2d, parse_smiles, write_mol_v2000};
 use nmr_core::multiplet::{
     parse_journal_nmr_report, synthesize_multiplet_peaks, synthesize_multiplet_spectrum,
     MultipletClass, QnmrAnalyteSignal, QnmrAnalyteSpec, QnmrPurityReport, QnmrStandardSpec,
 };
 use nmr_core::nmr1d::{synthesize_fid_1d, Experiment1DKind, Spectrum1D, SyntheticLine1D};
-use nmr_core::octet_analyt::jcamp_spec1d::{
-    write_jcamp_nmr, JcampCompression, Spectrum1d, SpectrumKind,
-};
-use nmr_core::octet_mol::{clean_2d, parse_smiles, write_mol_v2000};
 use nmr_core::spectrum::AxisPpm;
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -366,7 +366,7 @@ fn cli_nmr1d_multiplet_hoye_tree_journal_styles_and_octet_atom_links() {
     let spec_ea_json = tmp.path.join("ethyl_acetate.json");
     fs::write(&spec_ea_json, serde_json::to_string(&spec_ea).unwrap()).unwrap();
 
-    // Also write an MDL V2000 `.mol` file for ethyl acetate via `nmr_core::octet_mol`
+    // Also write an MDL V2000 `.mol` file for ethyl acetate via `nmr_core::chem_mol`
     let mut mol = parse_smiles("[CH3:1][CH2:2]O[C:3](=O)[CH3:4]").unwrap();
     clean_2d(&mut mol);
     let mol_path = tmp.path.join("ethyl_acetate.mol");

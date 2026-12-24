@@ -6,7 +6,7 @@
 
 ## 1. Clean-Room Provenance & Literature Citations
 
-Original clean-room specification for FERRIC small-molecule 1D ${}^{1}\text{H}$ and ${}^{13}\text{C}$ NMR chemical shift prediction (`crates/nmr-core/src/octet_analyt/nmr_gnn.rs`, `crates/nmr-core/src/octet_analyt/nmr_predict.rs`, `crates/nmr-core/src/octet_assign.rs`, `crates/nmr-core/examples/export_nmrshiftdb_features.rs`, `scripts/build_nmr_shift_models.py`). Zero source code, binaries, or pre-trained weight files from any proprietary, academic-restricted, or copyleft (`GPL`/`AGPL`) prediction suite were inspected or incorporated. All algorithms derive directly from peer-reviewed publications, permissive `Apache-2.0` (`Octet-Draw`) components, and `NMRShiftDB2` Open Content Data:
+Original clean-room specification for FERRIC small-molecule 1D ${}^{1}\text{H}$ and ${}^{13}\text{C}$ NMR chemical shift prediction (`crates/nmr-core/src/chem_analyt/nmr_gnn.rs`, `crates/nmr-core/src/chem_analyt/nmr_predict.rs`, `crates/nmr-core/src/chem_assign.rs`, `crates/nmr-core/examples/export_nmrshiftdb_features.rs`, `scripts/build_nmr_shift_models.py`). Zero source code, binaries, or pre-trained weight files from any proprietary, academic-restricted, or copyleft (`GPL`/`AGPL`) prediction suite were inspected or incorporated. All algorithms derive directly from peer-reviewed publications and `NMRShiftDB2` Open Content Data:
 
 1. **Deep Graph Neural Network NMR Shift & Uncertainty Prediction**:
    - Jonas, E. & Kuhn, S. (*J. Cheminform.* **2019**, 11, 50) - rapid molecular-graph prediction of ${}^{1}\text{H}$/${}^{13}\text{C}$ NMR shifts with calibrated predictive uncertainty.

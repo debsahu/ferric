@@ -5,16 +5,16 @@
 //! unresolved diastereotopic CH2 protons / competing regioisomers, referential-integrity
 //! validation, non-cascade deletion refusal, `AutoAssign1DResult` bridging, and JSON round-trip.
 
+use nmr_core::chem_analyt::nmr_predict::{
+    predict_nmr_with_options, NmrNucleus, NmrPredictOptions, NmrPredictorMode,
+};
+use nmr_core::chem_analyt::AnalytMol;
+use nmr_core::chem_assign::{auto_assign_1d_to_structure, ExperimentalPeak1D, PredictedGroup1D};
 use nmr_core::evidence_graph::{
     AlternativePairing, AssignmentAlternativeCandidate, AssignmentAlternativeSet, AssignmentLink,
     AssignmentMode, EvidenceGraph, EvidenceNucleus, ExperimentKind, MolecularTarget,
     MultipletFitSummary, ReferencingAudit, ResonanceEntity, SpectralAnchor, SpectralObservation,
 };
-use nmr_core::octet_analyt::nmr_predict::{
-    predict_nmr_with_options, NmrNucleus, NmrPredictOptions, NmrPredictorMode,
-};
-use nmr_core::octet_analyt::AnalytMol;
-use nmr_core::octet_assign::{auto_assign_1d_to_structure, ExperimentalPeak1D, PredictedGroup1D};
 
 fn sample_cross_spectrum_graph() -> EvidenceGraph {
     let mut g = EvidenceGraph::new(
@@ -403,7 +403,7 @@ fn test_bridge_from_auto_assign_1d_result() {
         },
     ];
     let assign = auto_assign_1d_to_structure(&groups, &peaks, "1H", 400.0, "CDCl3");
-    let graph = EvidenceGraph::from_octet_assignments(&assign, "Ethyl acetate 1H")
+    let graph = EvidenceGraph::from_chem_assignments(&assign, "Ethyl acetate 1H")
         .expect("bridge to evidence graph");
     graph.validate().expect("valid bridged graph");
     assert_eq!(graph.observations.len(), 3);

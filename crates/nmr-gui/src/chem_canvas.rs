@@ -1,18 +1,16 @@
 //! Clean-room interactive 2D chemical structure, reaction scheme, and 1D NMR canvas (`chem_canvas`).
 //!
 //! Provenance: Original clean-room Rust implementation built on `egui` and
-//! `nmr_core::{chem_mol, chem_render, chem_analyt}` conforming strictly to Spec 26 §3.4
+//! `nmr_core::{chem_mol, chem_render, chem_analyt, chem_assign}` conforming strictly to Spec 26 §3.4
 //! (`docs/specs/26-clean-room-2d-chem-engine.md`) and standard 2D chemical-editor UX conventions.
 //! Zero `std::fs` and zero `std::time::Instant` usage (`wasm32`-clean).
-//!
-//! Note: `AutoAssign1DResult` is imported from `nmr_core::octet_assign` solely because that
-//! frozen original module is renamed to `nmr_core::chem_assign` during `T32.5` integration.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::f64::consts::PI;
 
 use eframe::egui;
 use nmr_core::chem_analyt;
+use nmr_core::chem_assign::AutoAssign1DResult;
 use nmr_core::chem_mol;
 use nmr_core::chem_render::{
     self, expand_multiplet_lines_hz, fuse_polygon_on_bond, layout_atom_label,
@@ -22,7 +20,6 @@ use nmr_core::chem_render::{
     SceneText, SceneTlcPlate, SpectrumSignal1D, TemplateCategory, TemplateLibrary,
 };
 use nmr_core::nmr1d;
-use nmr_core::octet_assign::AutoAssign1DResult;
 use nmr_core::spectrum::AxisPpm;
 
 pub type ChemDrawApp = ChemDrawPanel;
@@ -116,14 +113,6 @@ const MONOISOTOPIC_MASSES: [f64; 55] = [
     126.904_471_9,
     131.904_155_09,
 ];
-
-// TODO(T32.5): remove catch_unwind guard once T32.3 (chem_analyt) merges onto main.
-fn try_chem_analyt<T, F>(f: F) -> Option<T>
-where
-    F: FnOnce() -> T,
-{
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IoFormat {
@@ -505,7 +494,10 @@ impl ChemDrawPanel {
             scene,
             style: DocumentStyle::from_preset(JournalStyle::Acs1996),
             library,
-            active_tool: DrawTool::SelectBox,
+            active_tool: DrawTool::Bond {
+                order: BondOrder::Single,
+                stereo: BondStereo::None,
+            },
             snap_angles: true,
             show_grid: true,
             cam_center_mol: [0.0, 0.0],
@@ -665,6 +657,10 @@ impl ChemDrawPanel {
             let idx = active_trace_idx.min(len - 1);
             self.selected_experimental_idx = Some(idx);
             self.experimental_solvent = self.experimental_spectra_solvents[idx].clone();
+            if let Some(ref solv) = self.experimental_solvent {
+                let s = solv.clone();
+                self.set_prediction_solvent(s);
+            }
         }
         self.auto_assign_result = None;
     }
@@ -924,13 +920,9 @@ impl ChemDrawPanel {
             ))
         } else if let Ok(mol) = chem_mol::smiles_inchi::parse_smiles(&query) {
             Ok(mol)
-        } else if let Some(Ok(am)) =
-            try_chem_analyt(|| chem_analyt::iupac_naming::iupac_name_to_mol(&query))
-        {
+        } else if let Ok(am) = chem_analyt::iupac_naming::iupac_name_to_mol(&query) {
             Ok(analyt_mol_to_chem_mol(&am))
-        } else if let Some(Some(smi)) =
-            try_chem_analyt(|| chem_analyt::iupac_naming::lookup_common_or_drug_smiles(&query))
-        {
+        } else if let Some(smi) = chem_analyt::iupac_naming::lookup_common_or_drug_smiles(&query) {
             chem_mol::smiles_inchi::parse_smiles(smi)
         } else {
             Err(chem_mol::graph::ChemError::new(format!(
@@ -979,8 +971,7 @@ impl ChemDrawPanel {
         let mol = scene_to_chem_mol(&active);
         let smiles = chem_mol::smiles_inchi::write_canonical_smiles(&mol);
         let am = scene_to_analyt_mol(&active);
-        let iupac = try_chem_analyt(|| chem_analyt::iupac_naming::mol_to_iupac_name(&am))
-            .and_then(Result::ok);
+        let iupac = chem_analyt::iupac_naming::mol_to_iupac_name(&am).ok();
         if let Some(name) = iupac {
             self.name_or_smiles_input = name.clone();
             self.status_msg = format!("{name}  |  {smiles}{active_note}");
@@ -1122,8 +1113,6 @@ impl ChemDrawPanel {
         self.recompute_live_analytics();
     }
 
-    // TODO(T32.5): called by project_bridge once migrated from octet_canvas.
-    #[allow(dead_code)]
     pub(crate) fn fresh_readonly_snapshot(&self) -> Self {
         let sel: BTreeSet<u32> = self.selected_atoms.iter().map(|&i| i as u32).collect();
         let (active_scene, active_idx, total_mols) =
@@ -1433,11 +1422,9 @@ impl ChemDrawPanel {
             "cf3" => "CF3",
             "cn" => "CN",
             _ => {
-                self.sprout_toast = Some((
-                    format!("Unsupported functional group: \"{key}\""),
-                    true,
-                    self.last_ui_time_s + TOAST_DURATION_SECS,
-                ));
+                let msg = format!("Unsupported functional group: \"{key}\"");
+                self.status_msg = msg.clone();
+                self.sprout_toast = Some((msg, true, self.last_ui_time_s + TOAST_DURATION_SECS));
                 return false;
             }
         };
@@ -1464,19 +1451,17 @@ impl ChemDrawPanel {
                 .filter(|&&i| i < self.scene.atoms.len())
                 .min()
             else {
-                self.sprout_toast = Some((
-                    format!("Cannot sprout -{norm}: no valid atom selected."),
-                    true,
-                    self.last_ui_time_s + TOAST_DURATION_SECS,
-                ));
+                let msg = format!("Cannot sprout -{norm}: no valid atom selected.");
+                self.status_msg = msg.clone();
+                self.sprout_toast = Some((msg, true, self.last_ui_time_s + TOAST_DURATION_SECS));
                 return false;
             };
             if self.implicit_h_count(sel_idx) == 0 {
-                self.sprout_toast = Some((
-                    format!("Cannot sprout -{norm}: atom #{sel_idx} has 0 implicit H."),
-                    true,
-                    self.last_ui_time_s + TOAST_DURATION_SECS,
-                ));
+                let msg = format!(
+                    "Cannot attach +{norm}: atom #{sel_idx} has 0 implicit H (quaternary/saturated)."
+                );
+                self.status_msg = msg.clone();
+                self.sprout_toast = Some((msg, true, self.last_ui_time_s + TOAST_DURATION_SECS));
                 return false;
             }
             sel_idx
@@ -1510,6 +1495,7 @@ impl ChemDrawPanel {
         self.selected_atoms.insert(terminal);
         self.sprout_toast = None;
         self.mark_structure_or_solvent_edited(self.last_ui_time_s);
+        self.recompute_live_analytics();
         self.status_msg = format!("Sprouted -{norm} at atom #{target}.");
         true
     }
@@ -1606,7 +1592,13 @@ impl ChemDrawPanel {
                 self.push_undo();
                 self.set_scene(scene);
             }
-            let msg = format!("Pasted {}", format.label());
+            let prefix = match format {
+                IoFormat::MolV2000 => "MOL V2000",
+                IoFormat::Sdf => "SDF",
+                IoFormat::Smiles => "SMILES",
+                _ => format.label(),
+            };
+            let msg = format!("{prefix} pasted ({} atoms).", self.scene.atoms.len());
             self.status_msg = msg.clone();
             return Ok(msg);
         }
@@ -1619,10 +1611,7 @@ impl ChemDrawPanel {
         }
 
         if format == IoFormat::JcampDx {
-            let specs = try_chem_analyt(|| chem_analyt::jcamp_spec1d::read_jcamp(trimmed))
-                .ok_or_else(|| {
-                    "JCAMP-DX reader unavailable (chem_analyt not yet linked).".to_string()
-                })??;
+            let specs = chem_analyt::jcamp_spec1d::read_jcamp(trimmed)?;
             if specs.is_empty() {
                 return Err("JCAMP-DX payload contained no spectra.".to_string());
             }
@@ -1647,7 +1636,13 @@ impl ChemDrawPanel {
         }
         self.push_undo();
         self.set_scene(chem_mol_to_scene(&mol));
-        let msg = format!("Pasted {}", format.label());
+        let prefix = match format {
+            IoFormat::MolV2000 => "MOL V2000",
+            IoFormat::Sdf => "SDF",
+            IoFormat::Smiles => "SMILES",
+            _ => format.label(),
+        };
+        let msg = format!("{prefix} pasted ({} atoms).", self.scene.atoms.len());
         self.status_msg = msg.clone();
         Ok(msg)
     }
@@ -1697,23 +1692,13 @@ impl ChemDrawPanel {
             }
             IoFormat::JcampDx => {
                 let sp = self.build_active_scene_spectrum_1d();
-                let jdx = try_chem_analyt(|| {
-                    let s1d = scene_spectrum_to_analyt(&sp);
-                    chem_analyt::jcamp_spec1d::write_jcamp_nmr(
-                        &s1d,
-                        chem_analyt::jcamp_spec1d::JcampCompression::Affn,
-                    )
-                });
-                match jdx {
-                    Some(text) => {
-                        self.io_text_buffer = text;
-                        self.status_msg = "Exported JCAMP-DX.".to_string();
-                    }
-                    None => {
-                        self.status_msg =
-                            "JCAMP-DX writer unavailable (chem_analyt not yet linked).".to_string();
-                    }
-                }
+                let s1d = scene_spectrum_to_analyt(&sp);
+                let text = chem_analyt::jcamp_spec1d::write_jcamp_nmr(
+                    &s1d,
+                    chem_analyt::jcamp_spec1d::JcampCompression::Affn,
+                );
+                self.io_text_buffer = text;
+                self.status_msg = "Exported JCAMP-DX.".to_string();
             }
             IoFormat::Svg => {
                 self.io_text_buffer = chem_render::render_scene_svg(&self.scene, &self.style);
@@ -1808,7 +1793,7 @@ impl ChemDrawPanel {
             } else {
                 0.0
             };
-            let main_h = (ui.available_height() - bottom_h - 24.0).max(120.0);
+            let main_h = (ui.available_height() - bottom_h - 32.0).max(120.0);
 
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), main_h),
@@ -1838,15 +1823,16 @@ impl ChemDrawPanel {
 
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&self.status_msg).small());
+                ui.label(egui::RichText::new(&self.status_msg).size(11.0));
                 if self.is_prediction_stale() {
                     ui.label(
                         egui::RichText::new("• predicting...")
-                            .small()
+                            .size(11.0)
                             .color(egui::Color32::from_rgb(180, 110, 0)),
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(18.0);
                     ui.label(
                         egui::RichText::new(format!(
                             "Tool: {} | Atoms: {} | Bonds: {} | Mol {}/{}",
@@ -1856,7 +1842,7 @@ impl ChemDrawPanel {
                             self.active_molecule_index + 1,
                             self.total_molecules.max(1)
                         ))
-                        .small(),
+                        .size(11.0),
                     );
                 });
             });
@@ -2136,10 +2122,43 @@ impl ChemDrawPanel {
                         if *key == egui::Key::F1 {
                             f1 = true;
                         }
+                        if !ev_cmd {
+                            let ch_opt = match key {
+                                egui::Key::C => Some('c'),
+                                egui::Key::N => Some('n'),
+                                egui::Key::O => Some('o'),
+                                egui::Key::S => Some('s'),
+                                egui::Key::P => Some('p'),
+                                egui::Key::F => Some('f'),
+                                egui::Key::L => Some('l'),
+                                egui::Key::B => Some('b'),
+                                egui::Key::I => Some('i'),
+                                _ => None,
+                            };
+                            if let Some(ch) = ch_opt {
+                                keys.push((
+                                    if ev_shift {
+                                        ch.to_ascii_uppercase()
+                                    } else {
+                                        ch
+                                    },
+                                    ev_shift,
+                                    false,
+                                ));
+                            }
+                        }
                     }
                     egui::Event::Text(t) => {
                         for ch in t.chars() {
-                            keys.push((ch, shift, cmd));
+                            if !matches!(
+                                ch.to_ascii_lowercase(),
+                                'c' | 'n' | 'o' | 's' | 'p' | 'f' | 'l' | 'b' | 'i'
+                            ) || !keys
+                                .iter()
+                                .any(|&(k, _, _)| k.eq_ignore_ascii_case(&ch))
+                            {
+                                keys.push((ch, shift, cmd));
+                            }
                         }
                     }
                     _ => {}
@@ -2475,163 +2494,237 @@ impl ChemDrawPanel {
 
     fn draw_top_toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(self.undo_len() > 0, egui::Button::new("Undo"))
-                .clicked()
-            {
-                self.undo();
-            }
-            if ui
-                .add_enabled(self.redo_len() > 0, egui::Button::new("Redo"))
-                .clicked()
-            {
-                self.redo();
-            }
-            if ui.button("Clean 2D").clicked() {
-                self.clean_2d_structure();
-            }
-            if ui.button("Fit").clicked() {
-                self.fit_camera_to_scene();
-            }
-            ui.checkbox(&mut self.snap_angles, "Snap");
-            ui.checkbox(&mut self.show_grid, "Grid");
-            if ui.button("Demo").clicked() {
-                self.load_ethyl_2_acetoxybenzoate_demo();
-            }
-            ui.separator();
-            ui.label("Input:");
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.name_or_smiles_input)
-                    .desired_width(140.0)
-                    .hint_text("Name / SMILES"),
-            );
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                self.convert_name_or_smiles_to_structure();
-            }
-            if ui.button("Load").clicked() {
-                self.convert_name_or_smiles_to_structure();
-            }
-            if ui.button("-> Name").clicked() {
-                self.convert_structure_to_name_or_smiles();
-            }
-            ui.separator();
-            ui.toggle_value(&mut self.show_template_gallery, "Templates");
-            if ui.button("I/O").clicked() {
-                self.show_io_modal = !self.show_io_modal;
-                if self.show_io_modal {
-                    self.refresh_export_buffer();
+            let quick_btn = ui.button("Quick Sketch");
+            egui::Popup::menu(&quick_btn)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(260.0);
+                    let lbl = ui.label("Paste SMILES / MOL / SDF");
+                    let edit = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.quick_paste_buffer)
+                                .desired_width(240.0)
+                                .hint_text("e.g. CCO or CCOC(=O)c1ccccc1"),
+                        )
+                        .labelled_by(lbl.id);
+                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        let txt = self.quick_paste_buffer.clone();
+                        if !txt.trim().is_empty() {
+                            if self.paste_structure_auto(&txt).is_ok() {
+                                self.quick_paste_buffer.clear();
+                            }
+                            ui.close();
+                        }
+                    }
+                    if ui.button("Apply").clicked() {
+                        let txt = self.quick_paste_buffer.clone();
+                        if !txt.trim().is_empty() && self.paste_structure_auto(&txt).is_ok() {
+                            self.quick_paste_buffer.clear();
+                        }
+                        ui.close();
+                    }
+                });
+            ui.menu_button("Edit", |ui| {
+                if ui
+                    .add_enabled(self.undo_len() > 0, egui::Button::new("Undo"))
+                    .clicked()
+                {
+                    self.undo();
+                    ui.close();
                 }
-            }
-            ui.toggle_value(&mut self.show_hotkey_legend, "?");
-            ui.toggle_value(&mut self.show_right_drawer, "Inspector");
-            ui.toggle_value(&mut self.show_bottom_nmr_panel, "1D NMR");
+                if ui
+                    .add_enabled(self.redo_len() > 0, egui::Button::new("Redo"))
+                    .clicked()
+                {
+                    self.redo();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Clean 2D").clicked() {
+                    self.clean_2d_structure();
+                    ui.close();
+                }
+                if ui.button("Fit").clicked() {
+                    self.fit_camera_to_scene();
+                    ui.close();
+                }
+                ui.checkbox(&mut self.snap_angles, "Snap");
+                ui.checkbox(&mut self.show_grid, "Grid");
+                if ui.button("Demo").clicked() {
+                    self.load_ethyl_2_acetoxybenzoate_demo();
+                    ui.close();
+                }
+            });
+            ui.menu_button("File", |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.name_or_smiles_input)
+                        .desired_width(180.0)
+                        .hint_text("Name / SMILES"),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.convert_name_or_smiles_to_structure();
+                }
+                if ui.button("Load").clicked() {
+                    self.convert_name_or_smiles_to_structure();
+                    ui.close();
+                }
+                if ui.button("-> Name").clicked() {
+                    self.convert_structure_to_name_or_smiles();
+                    ui.close();
+                }
+                ui.separator();
+                ui.toggle_value(&mut self.show_template_gallery, "Templates");
+                if ui.button("I/O").clicked() {
+                    self.show_io_modal = !self.show_io_modal;
+                    if self.show_io_modal {
+                        self.refresh_export_buffer();
+                    }
+                    ui.close();
+                }
+            });
+            ui.menu_button("View", |ui| {
+                ui.toggle_value(&mut self.show_right_drawer, "Inspector");
+                ui.toggle_value(&mut self.show_bottom_nmr_panel, "1D NMR");
+                ui.toggle_value(&mut self.show_hotkey_legend, "Shortcuts (?)");
+            });
         });
     }
 
     fn draw_left_tool_rail(&mut self, ui: &mut egui::Ui) {
         self.last_tool_slot_rects.clear();
-        let tools: Vec<(&str, DrawTool)> = vec![
-            ("Sel", DrawTool::SelectBox),
-            ("Las", DrawTool::Lasso),
-            ("Pan", DrawTool::Pan),
+        let groups: Vec<(&str, Vec<(&str, DrawTool)>)> = vec![
             (
-                "1—",
-                DrawTool::Bond {
-                    order: BondOrder::Single,
-                    stereo: BondStereo::None,
-                },
+                "Sel",
+                vec![
+                    ("Select", DrawTool::SelectBox),
+                    ("Lasso", DrawTool::Lasso),
+                    ("Pan", DrawTool::Pan),
+                    ("Eraser", DrawTool::Eraser),
+                ],
             ),
             (
-                "2=",
-                DrawTool::Bond {
-                    order: BondOrder::Double,
-                    stereo: BondStereo::None,
-                },
+                "Bnd",
+                vec![
+                    (
+                        "Single",
+                        DrawTool::Bond {
+                            order: BondOrder::Single,
+                            stereo: BondStereo::None,
+                        },
+                    ),
+                    (
+                        "Double",
+                        DrawTool::Bond {
+                            order: BondOrder::Double,
+                            stereo: BondStereo::None,
+                        },
+                    ),
+                    (
+                        "Triple",
+                        DrawTool::Bond {
+                            order: BondOrder::Triple,
+                            stereo: BondStereo::None,
+                        },
+                    ),
+                    (
+                        "Wedge",
+                        DrawTool::Bond {
+                            order: BondOrder::Single,
+                            stereo: BondStereo::UpWedge,
+                        },
+                    ),
+                    (
+                        "Hash",
+                        DrawTool::Bond {
+                            order: BondOrder::Single,
+                            stereo: BondStereo::DownHash,
+                        },
+                    ),
+                    (
+                        "Wavy",
+                        DrawTool::Bond {
+                            order: BondOrder::Single,
+                            stereo: BondStereo::Wavy,
+                        },
+                    ),
+                    ("Chain", DrawTool::Chain),
+                ],
             ),
             (
-                "3≡",
-                DrawTool::Bond {
-                    order: BondOrder::Triple,
-                    stereo: BondStereo::None,
-                },
+                "More",
+                vec![
+                    (
+                        "Benzene",
+                        DrawTool::RingStamp {
+                            template_id: "benzene".to_string(),
+                        },
+                    ),
+                    (
+                        "Cyclohexane",
+                        DrawTool::RingStamp {
+                            template_id: "cyclohexane".to_string(),
+                        },
+                    ),
+                    (
+                        "Cyclopentane",
+                        DrawTool::RingStamp {
+                            template_id: "cyclopentane".to_string(),
+                        },
+                    ),
+                    (
+                        "Pyridine",
+                        DrawTool::RingStamp {
+                            template_id: "pyridine".to_string(),
+                        },
+                    ),
+                    (
+                        "Reaction Arrow",
+                        DrawTool::ReactionArrow {
+                            kind: ArrowKind::Solid,
+                        },
+                    ),
+                    (
+                        "Curved Arrow",
+                        DrawTool::CurvedArrow {
+                            kind: PushingArrowKind::FullTwoElectron,
+                        },
+                    ),
+                    (
+                        "Bracket [ ]",
+                        DrawTool::Bracket {
+                            style: BracketStyle::Square,
+                        },
+                    ),
+                    (
+                        "Orbital",
+                        DrawTool::Orbital {
+                            orbital_type: OrbitalType::P,
+                        },
+                    ),
+                    ("TLC Plate", DrawTool::TlcPlate),
+                    ("Text Label", DrawTool::TextLabel),
+                ],
             ),
-            (
-                "Wdg",
-                DrawTool::Bond {
-                    order: BondOrder::Single,
-                    stereo: BondStereo::UpWedge,
-                },
-            ),
-            (
-                "Hsh",
-                DrawTool::Bond {
-                    order: BondOrder::Single,
-                    stereo: BondStereo::DownHash,
-                },
-            ),
-            (
-                "Wvy",
-                DrawTool::Bond {
-                    order: BondOrder::Single,
-                    stereo: BondStereo::Wavy,
-                },
-            ),
-            ("Chn", DrawTool::Chain),
-            (
-                "Ph",
-                DrawTool::RingStamp {
-                    template_id: "benzene".to_string(),
-                },
-            ),
-            (
-                "C6",
-                DrawTool::RingStamp {
-                    template_id: "cyclohexane".to_string(),
-                },
-            ),
-            (
-                "Arr",
-                DrawTool::ReactionArrow {
-                    kind: ArrowKind::Solid,
-                },
-            ),
-            (
-                "Crv",
-                DrawTool::CurvedArrow {
-                    kind: PushingArrowKind::FullTwoElectron,
-                },
-            ),
-            (
-                "[ ]",
-                DrawTool::Bracket {
-                    style: BracketStyle::Square,
-                },
-            ),
-            (
-                "Orb",
-                DrawTool::Orbital {
-                    orbital_type: OrbitalType::P,
-                },
-            ),
-            ("TLC", DrawTool::TlcPlate),
-            ("Txt", DrawTool::TextLabel),
-            ("Del", DrawTool::Eraser),
         ];
 
         let rail_resp = ui.vertical(|ui| {
             ui.set_width(48.0);
-            egui::ScrollArea::vertical()
-                .id_salt("chem_canvas_tool_rail")
-                .show(ui, |ui| {
-                    for (label, tool) in tools {
+            for (glabel, items) in groups {
+                let default_tool = items.first().map(|(_, t)| t.clone());
+                let mresp = ui.menu_button(glabel, |ui| {
+                    for (label, tool) in items {
                         let selected = self.active_tool == tool;
-                        let resp = ui.selectable_label(selected, label);
-                        self.last_tool_slot_rects.push((tool.clone(), resp.rect));
-                        if resp.clicked() {
+                        let r = ui.selectable_label(selected, label);
+                        if r.clicked() {
                             self.active_tool = tool;
+                            ui.close();
                         }
                     }
                 });
+                if let Some(dt) = default_tool {
+                    self.last_tool_slot_rects.push((dt, mresp.response.rect));
+                }
+            }
         });
         self.last_tool_rail_rect = Some(rail_resp.response.rect);
     }
@@ -2907,10 +3000,19 @@ impl ChemDrawPanel {
                                     .add_atom(SceneAtom::carbon(cur_mol[0], cur_mol[1]))
                             }
                         };
-                        if !self.scene.bonds.iter().any(|b| {
+                        if let Some(bi) = self.scene.bonds.iter().position(|b| {
                             (b.a == start_atom && b.b == end_atom)
                                 || (b.a == end_atom && b.b == start_atom)
                         }) {
+                            self.push_undo();
+                            self.scene.bonds[bi].order = match self.scene.bonds[bi].order {
+                                BondOrder::Single => BondOrder::Double,
+                                BondOrder::Double => BondOrder::Triple,
+                                _ => BondOrder::Single,
+                            };
+                            self.scene.bonds[bi].stereo = BondStereo::None;
+                            self.mark_structure_or_solvent_edited(self.last_ui_time_s);
+                        } else {
                             let mut b = SceneBond::new(start_atom, end_atom, order);
                             b.stereo = stereo;
                             self.scene.add_bond(b);
@@ -3432,7 +3534,7 @@ impl ChemDrawPanel {
                     p + egui::vec2(8.0, -9.0),
                     egui::Align2::LEFT_BOTTOM,
                     format!("({cip})"),
-                    egui::FontId::proportional(9.5),
+                    egui::FontId::proportional(11.0),
                     egui::Color32::from_rgb(109, 40, 217),
                 );
             }
@@ -3536,7 +3638,7 @@ impl ChemDrawPanel {
                         ui.heading(egui::RichText::new("Inspector").size(14.0));
                         ui.separator();
 
-                        ui.label(egui::RichText::new("Journal Style").strong().small());
+                        ui.label(egui::RichText::new("Journal Style").strong().size(11.0));
                         egui::ComboBox::from_id_salt("chem_canvas_style_combo")
                             .selected_text(self.style.preset.name())
                             .show_ui(ui, |ui| {
@@ -3565,7 +3667,7 @@ impl ChemDrawPanel {
                         } else {
                             "Properties (all components)"
                         };
-                        ui.label(egui::RichText::new(props_heading).strong().small());
+                        ui.label(egui::RichText::new(props_heading).strong().size(11.0));
                         let p = &self.cached_props;
                         ui.label(format!("Formula: {}", p.formula_hill));
                         ui.label(format!("MW: {:.2} g/mol", p.molecular_weight));
@@ -3575,11 +3677,11 @@ impl ChemDrawPanel {
                             p.heavy_atoms, p.rings, p.h_bond_donors, p.h_bond_acceptors
                         ));
                         if !p.elemental_analysis.is_empty() {
-                            ui.label(egui::RichText::new(&p.elemental_analysis).small());
+                            ui.label(egui::RichText::new(&p.elemental_analysis).size(11.0));
                         }
                         ui.separator();
 
-                        ui.label(egui::RichText::new("Sprout Group").strong().small());
+                        ui.label(egui::RichText::new("Sprout Group").strong().size(11.0));
                         ui.horizontal_wrapped(|ui| {
                             for fg in ["OH", "OMe", "NH2", "CO2H", "CF3", "CN"] {
                                 if ui.small_button(fg).clicked() {
@@ -3587,7 +3689,7 @@ impl ChemDrawPanel {
                                 }
                             }
                         });
-                        ui.label(egui::RichText::new("Quick Rings").strong().small());
+                        ui.label(egui::RichText::new("Quick Rings").strong().size(11.0));
                         ui.horizontal_wrapped(|ui| {
                             for (lbl, id) in [
                                 ("4", "cyclobutane"),
@@ -3603,7 +3705,7 @@ impl ChemDrawPanel {
                         });
                         ui.separator();
 
-                        ui.label(egui::RichText::new("Peptide Builder").strong().small());
+                        ui.label(egui::RichText::new("Peptide Builder").strong().size(11.0));
                         ui.text_edit_singleline(&mut self.peptide_seq_input);
                         ui.horizontal(|ui| {
                             if ui.small_button("Build").clicked() {
@@ -3612,7 +3714,9 @@ impl ChemDrawPanel {
                             if ui
                                 .add_enabled(
                                     !self.loaded_protein_sequence.is_empty(),
-                                    egui::Button::new("From Protein").small(),
+                                    egui::Button::new(
+                                        egui::RichText::new("From Protein").size(11.0),
+                                    ),
                                 )
                                 .clicked()
                             {
@@ -3622,14 +3726,14 @@ impl ChemDrawPanel {
                         ui.separator();
 
                         if !self.cached_stoich.is_empty() {
-                            ui.label(egui::RichText::new("Stoichiometry").strong().small());
+                            ui.label(egui::RichText::new("Stoichiometry").strong().size(11.0));
                             for row in &self.cached_stoich {
                                 ui.label(
                                     egui::RichText::new(format!(
                                         "{}: {} ({:.1} g/mol, {:.1} mg)",
                                         row.role, row.formula, row.mw, row.mass_mg
                                     ))
-                                    .small(),
+                                    .size(11.0),
                                 );
                             }
                         }
@@ -3668,22 +3772,27 @@ impl ChemDrawPanel {
                                 }
                             }
                         });
-                    ui.add(
-                        egui::DragValue::new(&mut self.spectrometer_mhz)
-                            .speed(1.0)
-                            .range(60.0..=1200.0)
-                            .suffix(" MHz"),
-                    );
-                    ui.checkbox(&mut self.mirror_experimental, "Mirror");
-                    if ui.small_button("Embed").clicked() {
-                        self.embed_1d_spectrum_on_canvas();
-                    }
-                    if ui.small_button("Send 1D").clicked() {
-                        self.send_active_1d_to_suite();
-                    }
-                    if ui.small_button("Auto-Assign").clicked() {
-                        self.run_auto_assign_1d();
-                    }
+                    ui.menu_button("Actions", |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut self.spectrometer_mhz)
+                                .speed(1.0)
+                                .range(60.0..=1200.0)
+                                .suffix(" MHz"),
+                        );
+                        ui.checkbox(&mut self.mirror_experimental, "Mirror");
+                        if ui.button("Embed").clicked() {
+                            self.embed_1d_spectrum_on_canvas();
+                            ui.close();
+                        }
+                        if ui.button("Send 1D").clicked() {
+                            self.send_active_1d_to_suite();
+                            ui.close();
+                        }
+                        if ui.button("Auto-Assign").clicked() {
+                            self.run_auto_assign_1d();
+                            ui.close();
+                        }
+                    });
                 });
 
                 let (sigs, ppm_min, ppm_max) = match self.nmr_tab {
@@ -3830,11 +3939,7 @@ pub fn predict_1d_from_smiles_standalone_with_solvent(
     } else {
         chem_analyt::nmr_predict::NmrNucleus::H1
     };
-    let pred =
-        try_chem_analyt(|| chem_analyt::nmr_predict::try_predict_nmr(&am, nucleus, solvent, None))
-            .ok_or_else(|| {
-                "NMR predictor unavailable (chem_analyt not yet linked).".to_string()
-            })??;
+    let pred = chem_analyt::nmr_predict::try_predict_nmr(&am, nucleus, solvent, None)?;
     let opts = chem_analyt::jcamp_spec1d::Synthesize1dOptions {
         mhz_1h: proton_mhz.max(1.0),
         n_points: 4096,
@@ -3849,17 +3954,18 @@ pub fn predict_1d_from_smiles_standalone_with_solvent(
             trimmed
         ),
     };
-    let sp = try_chem_analyt(|| chem_analyt::jcamp_spec1d::synthesize_1d_nmr(&pred, &opts))
-        .ok_or_else(|| "1D synthesis unavailable (chem_analyt not yet linked).".to_string())?;
-    let report = try_chem_analyt(|| {
-        chem_analyt::nmr_predict::acs_report_text(
-            &pred,
-            proton_mhz.max(1.0),
-            solvent.unwrap_or("CDCl3"),
-        )
-    })
-    .unwrap_or_else(|| pred.solvent.clone());
-    Ok((analyt_spec1d_to_nmr1d(&sp), report))
+    let ok = chem_analyt::jcamp_spec1d::synthesize_1d_nmr(&pred, &opts);
+    let report = chem_analyt::nmr_predict::acs_report_text(
+        &pred,
+        proton_mhz.max(1.0),
+        solvent.unwrap_or("CDCl3"),
+    );
+    let obs_mhz = if is_13c {
+        proton_mhz.max(1.0) * nmr_core::chem_assign::C13_TO_H1_LARMOR_RATIO
+    } else {
+        proton_mhz.max(1.0)
+    };
+    Ok((analyt_spec1d_to_nmr1d(&ok, Some(obs_mhz)), report))
 }
 
 pub fn build_ethyl_2_acetoxybenzoate_scene(_lib: &TemplateLibrary) -> RenderScene {
@@ -4000,16 +4106,12 @@ pub fn predict_builtin_nmr_1h_13c(
 ) -> (Vec<SpectrumSignal1D>, Vec<SpectrumSignal1D>) {
     let am = scene_to_analyt_mol(scene);
     let opts = chem_analyt::nmr_predict::NmrPredictOptions::default();
-    let Some((h1_pred, c13_pred)) = try_chem_analyt(|| {
-        chem_analyt::nmr_predict::predict_nmr_both_with_options_and_scaffolds(
-            &am,
-            Some("CDCl3"),
-            &opts,
-            None,
-        )
-    }) else {
-        return (Vec::new(), Vec::new());
-    };
+    let (c13_pred, h1_pred) = chem_analyt::nmr_predict::predict_nmr_both_with_options_and_scaffolds(
+        &am,
+        Some("CDCl3"),
+        &opts,
+        None,
+    );
     (
         analyt_pred_to_signals(&h1_pred),
         analyt_pred_to_signals(&c13_pred),
@@ -4029,13 +4131,9 @@ fn predict_1h_13c_with_meta_for_scene(
     }
     let am = scene_to_analyt_mol(scene);
     let opts = chem_analyt::nmr_predict::NmrPredictOptions::default();
-    let Some((h1_pred, c13_pred)) = try_chem_analyt(|| {
-        chem_analyt::nmr_predict::predict_nmr_both_with_options_and_scaffolds(
-            &am, solvent, &opts, None,
-        )
-    }) else {
-        return (Vec::new(), Vec::new());
-    };
+    let (c13_pred, h1_pred) = chem_analyt::nmr_predict::predict_nmr_both_with_options_and_scaffolds(
+        &am, solvent, &opts, None,
+    );
     (
         analyt_pred_to_signals_with_meta(&h1_pred),
         analyt_pred_to_signals_with_meta(&c13_pred),
@@ -4248,52 +4346,12 @@ fn chem_mol_to_scene(mol: &chem_mol::graph::Molecule) -> RenderScene {
 }
 
 fn scene_to_analyt_mol(scene: &RenderScene) -> chem_analyt::AnalytMol {
-    let atoms = scene
-        .atoms
-        .iter()
-        .map(|a| chem_analyt::AnalytAtom {
-            element: a.label.clone(),
-            isotope: a.isotope,
-            formal_charge: a.charge,
-            implicit_h: a.explicit_h,
-            x: a.x,
-            y: a.y,
-            stereo_tag: chem_analyt::AtomStereoTag::None,
-            smiles_neighbor_order: Vec::new(),
-        })
-        .collect();
-    let bonds = scene
-        .bonds
-        .iter()
-        .filter(|b| b.a < scene.atoms.len() && b.b < scene.atoms.len() && b.a != b.b)
-        .map(|b| chem_analyt::AnalytBond {
-            a: b.a,
-            b: b.b,
-            order: match b.order {
-                BondOrder::Single | BondOrder::Aromatic => 1,
-                BondOrder::Double => 2,
-                BondOrder::Triple => 3,
-                BondOrder::Quadruple => 4,
-                BondOrder::HydrogenBond => 0,
-            },
-            aromatic: b.order == BondOrder::Aromatic,
-            stereo: match b.stereo {
-                BondStereo::UpWedge | BondStereo::UpHollow => chem_analyt::BondStereoTag::Up,
-                BondStereo::DownHash => chem_analyt::BondStereoTag::Down,
-                BondStereo::Wavy | BondStereo::CrossedDouble => chem_analyt::BondStereoTag::Either,
-                _ => chem_analyt::BondStereoTag::None,
-            },
-        })
-        .collect();
-    chem_analyt::AnalytMol {
-        atoms,
-        bonds,
-        name: None,
-    }
+    let mol = chem_mol::Molecule::from(scene);
+    chem_analyt::AnalytMol::from(&mol)
 }
 
 fn chem_mol_to_analyt_mol(mol: &chem_mol::graph::Molecule) -> chem_analyt::AnalytMol {
-    scene_to_analyt_mol(&chem_mol_to_scene(mol))
+    chem_analyt::AnalytMol::from(mol)
 }
 
 fn analyt_mol_to_chem_mol(am: &chem_analyt::AnalytMol) -> chem_mol::graph::Molecule {
@@ -4442,6 +4500,19 @@ fn compute_properties_from_scene(scene: &RenderScene) -> MolecularPropertiesSumm
     }
 }
 
+fn is_on_tail_side_of_arrow(pos: [f64; 2], arrow: &SceneReactionArrow) -> bool {
+    let mid_x = 0.5 * (arrow.from[0] + arrow.to[0]);
+    let mid_y = 0.5 * (arrow.from[1] + arrow.to[1]);
+    let dir_x = arrow.to[0] - arrow.from[0];
+    let dir_y = arrow.to[1] - arrow.from[1];
+    let len2 = dir_x * dir_x + dir_y * dir_y;
+    if len2 > 1e-12 {
+        (pos[0] - mid_x) * dir_x + (pos[1] - mid_y) * dir_y < 0.0
+    } else {
+        pos[0] < mid_x
+    }
+}
+
 fn properties_target_scene<'a>(
     scene: &'a RenderScene,
     active_scene: &'a RenderScene,
@@ -4454,14 +4525,14 @@ fn properties_target_scene<'a>(
     if comps.len() <= 1 {
         return std::borrow::Cow::Borrowed(active_scene);
     }
-    let side_sig = |cx: f64| -> Vec<bool> {
+    let side_sig = |pos: [f64; 2]| -> Vec<bool> {
         scene
             .reaction_arrows
             .iter()
-            .map(|a| cx < 0.5 * (a.from[0] + a.to[0]))
+            .map(|a| is_on_tail_side_of_arrow(pos, a))
             .collect()
     };
-    let active_sig = side_sig(active_scene.atom_centroid()[0]);
+    let active_sig = side_sig(active_scene.atom_centroid());
     let mut keep_atoms = BTreeSet::new();
     for (ci, comp) in comps.iter().enumerate() {
         if ci == active_idx {
@@ -4469,7 +4540,7 @@ fn properties_target_scene<'a>(
         } else if comp.len() == 1 {
             let ai = comp[0];
             if let Some(atom) = scene.atoms.get(ai) {
-                if side_sig(atom.x) == active_sig {
+                if side_sig([atom.x, atom.y]) == active_sig {
                     keep_atoms.insert(ai);
                 }
             }
@@ -4502,10 +4573,7 @@ fn compute_stoich_rows(scene: &RenderScene, ref_scale_mmol: f64) -> Vec<Stoichio
     if comps.is_empty() {
         return Vec::new();
     }
-    let arrow_mid_x = scene
-        .reaction_arrows
-        .first()
-        .map(|a| 0.5 * (a.from[0] + a.to[0]));
+    let first_arrow = scene.reaction_arrows.first();
     let mmol = if ref_scale_mmol.is_finite() && ref_scale_mmol > 0.0 {
         ref_scale_mmol
     } else {
@@ -4517,9 +4585,9 @@ fn compute_stoich_rows(scene: &RenderScene, ref_scale_mmol: f64) -> Vec<Stoichio
         .map(|(idx, _)| {
             let (sub, _, _) = extract_active_molecule_subgraph(scene, &BTreeSet::new(), idx);
             let props = compute_properties_from_scene(&sub);
-            let cx = sub.atom_centroid()[0];
-            let role = match arrow_mid_x {
-                Some(ax) if cx < ax => "Reactant".to_string(),
+            let c = sub.atom_centroid();
+            let role = match first_arrow {
+                Some(a) if is_on_tail_side_of_arrow(c, a) => "Reactant".to_string(),
                 Some(_) => "Product".to_string(),
                 None => format!("Component {}", idx + 1),
             };
@@ -4641,7 +4709,10 @@ fn scene_spectrum_to_analyt(sp: &SceneSpectrum1D) -> chem_analyt::jcamp_spec1d::
     }
 }
 
-fn analyt_spec1d_to_nmr1d(sp: &chem_analyt::jcamp_spec1d::Spectrum1d) -> nmr1d::Spectrum1D {
+fn analyt_spec1d_to_nmr1d(
+    sp: &chem_analyt::jcamp_spec1d::Spectrum1d,
+    obs_mhz_override: Option<f64>,
+) -> nmr1d::Spectrum1D {
     let n = sp.y.len().max(2);
     let is_13c = sp.nucleus.as_deref().is_some_and(|s| s.contains("13"));
     let exp = if is_13c {
@@ -4649,19 +4720,27 @@ fn analyt_spec1d_to_nmr1d(sp: &chem_analyt::jcamp_spec1d::Spectrum1d) -> nmr1d::
     } else {
         nmr1d::Experiment1DKind::Proton1D
     };
+    let obs_mhz = obs_mhz_override.unwrap_or_else(|| sp.mhz.unwrap_or(500.0));
     let axis = AxisPpm::from_bounds(
         sp.nucleus.as_deref().unwrap_or("1H"),
         n,
         sp.first_x.max(sp.last_x),
         sp.first_x.min(sp.last_x),
-        sp.mhz.unwrap_or(500.0),
+        obs_mhz,
     );
     let mut real = sp.y.clone();
     if real.len() < n {
         real.resize(n, 0.0);
     }
     let mut out = nmr1d::Spectrum1D::new(sp.title.clone(), exp, axis, real, None);
-    out.solvent = sp.solvent.clone();
+    out.solvent = sp.solvent.as_deref().and_then(|s| {
+        let t = s.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("unreported") || t.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    });
     out
 }
 
@@ -4824,14 +4903,14 @@ fn draw_mini_spectrum_sticks(
         egui::pos2(x0, base_y + 3.0),
         egui::Align2::LEFT_TOP,
         format!("{ppm_max:.0}"),
-        egui::FontId::proportional(9.0),
+        egui::FontId::proportional(11.0),
         egui::Color32::from_gray(100),
     );
     painter.text(
         egui::pos2(x1, base_y + 3.0),
         egui::Align2::RIGHT_TOP,
         format!("{ppm_min:.0} ppm"),
-        egui::FontId::proportional(9.0),
+        egui::FontId::proportional(11.0),
         egui::Color32::from_gray(100),
     );
 }

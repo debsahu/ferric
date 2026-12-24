@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use eframe::egui;
-use nmr_core::octet_render::{compile_scene_primitives, DocumentStyle, JournalStyle, RenderScene};
+use nmr_core::chem_render::{compile_scene_primitives, DocumentStyle, JournalStyle, RenderScene};
 use nmr_core::priors::Priors;
 use nmr_core::solver::{pair_matrix, unary_matrix, Matrix2D, ScoreConfig};
 use nmr_gui::contour_painter::{
@@ -73,7 +73,7 @@ impl DemoWorkbenchHost {
         let status = demo.status_summary();
 
         let mol_pep =
-            nmr_core::octet_mol::build_peptide_2d("APY").expect("build APY demo peptide 2D");
+            nmr_core::chem_mol::build_peptide_2d("APY").expect("build APY demo peptide 2D");
         let octet_scene = RenderScene::from(&mol_pep);
 
         Self {

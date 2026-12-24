@@ -579,7 +579,7 @@ impl AboutReferencesModal {
                         ui.add_space(3.0);
                         ui.label(
                             egui::RichText::new(
-                                "FID-to-structure Engine for Relaxation, Resonance assignment, Integration & Chemometrics. Protein NMR assignment, DSP, QM fitting, and GNN engines are clean-room open-source (MIT) from peer-reviewed literature and open data standards (NMR-STAR v3, NEF v1.1, JCAMP-DX). The 2D Chemical Structure Studio is temporarily adapted from Octet-Draw (Copyright (c) 2026 Sam Ellis, Apache-2.0; see THIRD_PARTY.md and LICENSES/Apache-2.0.txt).",
+                                "FID-to-structure Engine for Relaxation, Resonance assignment, Integration & Chemometrics. Protein NMR assignment, DSP, QM fitting, 2D Chemical Structure Studio, and GNN engines are clean-room open-source (MIT) from peer-reviewed literature and open data standards (NMR-STAR v3, NEF v1.1, JCAMP-DX, OpenSMILES, CTfile V2000/V3000).",
                             )
                             .size(TYPE_BODY_PX),
                         );

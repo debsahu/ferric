@@ -261,5 +261,5 @@ For synthetic organic chemistry, natural products, pharmaceutical quality contro
    - Separate mixture components in situ via Bruker `difflist` (`STE` / `BPP-LED`) or Varian `gzlvl1` pseudo-2D `DOSY` (`ferric dosy fit`, `dosy ilt`, `dosy mw`) using `BIC`-selected discrete 1–3 component Stejskal–Tanner fitting on CPU/WebGPU, Stokes–Einstein $R_h$/`MW` estimation, and 4-mode multi-spectrum kinetics/difference stacks.
    - Run untargeted 1D cohort bucketing (`AI-Binning`), `PQN` dilution normalization, `PCA` Hotelling $T^2$/$Q$ outlier screening, leak-free stratified `k`-fold `OPLS-DA`, and `STOCSY` spin-system correlation (`ferric metabolomics {bin, pca, oplsda, stocsy}`).
 
-![2D chemical depiction and 1H/13C chemical shift linking](../assets/08_octet_structure_link.svg)
+![2D chemical depiction and 1H/13C chemical shift linking](../assets/08_chem_structure_link.svg)
 *Figure 1.3: Deterministic `ferric export-fig --panel octet` output rendering ACS-styled `(S)`-Ibuprofen 2D skeletal depiction with Cahn–Ingold–Prelog stereochemical perception and linked `1H`/`13C` chemical-shift table.*

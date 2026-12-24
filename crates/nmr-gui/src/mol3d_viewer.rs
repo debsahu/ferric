@@ -4888,7 +4888,7 @@ impl Mol3dPipelineResource {
         Ok(tight)
     }
 
-    /// Render and encode a high-DPI PNG byte buffer using `nmr_core::octet_render::encode_rgba_png`.
+    /// Render and encode a high-DPI PNG byte buffer using `nmr_core::chem_render::encode_rgba_png`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn export_offscreen_png(
         &mut self,
@@ -4900,7 +4900,7 @@ impl Mol3dPipelineResource {
         scene: &Mol3dSceneBuffers,
     ) -> Result<Vec<u8>, String> {
         let rgba = self.render_offscreen_rgba(device, queue, width, height, uniforms, scene)?;
-        Ok(nmr_core::octet_render::encode_rgba_png(
+        Ok(nmr_core::chem_render::encode_rgba_png(
             width.clamp(2, 4096) as usize,
             height.clamp(2, 4096) as usize,
             &rgba,

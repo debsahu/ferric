@@ -1,7 +1,7 @@
 # 23. Cohesive Ligand-Binding, Titration ($K_d$), Overlay UX & Vector PDF Export
 
 ## Provenance & Scope
-Original clean-room architectural specification grounded in peer-reviewed NMR spectroscopy literature (Williamson *Prog. Nucl. Magn. Reson. Spectrosc.* 2013; Waudby et al. *Sci. Rep.* 2016; Fielding *Prog. Nucl. Magn. Reson. Spectrosc.* 2007) and existing Ferric subsystems (`spectrum.rs`, `csp.rs`, `titration_2d.rs`, `workbook.rs`, `contour_painter.rs`, `dynamics_panel.rs`, `mol3d_overlay.rs`, `mol3d_viewer.rs`, `octet_render/svg_pdf.rs`, `mcp_bridge.rs`).
+Original clean-room architectural specification grounded in peer-reviewed NMR spectroscopy literature (Williamson *Prog. Nucl. Magn. Reson. Spectrosc.* 2013; Waudby et al. *Sci. Rep.* 2016; Fielding *Prog. Nucl. Magn. Reson. Spectrosc.* 2007) and existing Ferric subsystems (`spectrum.rs`, `csp.rs`, `titration_2d.rs`, `workbook.rs`, `contour_painter.rs`, `dynamics_panel.rs`, `mol3d_overlay.rs`, `mol3d_viewer.rs`, `chem_render/svg_pdf.rs`, `mcp_bridge.rs`).
 
 ## Motivation
 Routine protein–ligand NMR workflows (single-point covalent/slow-exchange screening, multi-point fast/slow titrations for $K_d$ determination, control comparisons, 3D pocket mapping on experimental PDB structures, and vector PDF figure generation) currently require switching between external scripts and disconnected panels, and suffer from several desktop UX friction points. This specification unifies the entire pipeline natively inside Ferric (`nmr-core`, `nmr-gui`, `nmr-cli`, `mcp_bridge`).
@@ -45,4 +45,4 @@ Routine protein–ligand NMR workflows (single-point covalent/slow-exchange scre
 - Add `ColormapKind::LinearGrayYlOrRd` (`#e2e8f0 → #fef08a → #f59e0b → #ea580c → #b91c1c`), constant-radius cartoon mode (`putty_enabled = false`) for clean CSP heatmaps, fixed `0.00–csp_max_ppm` scale bar legend, and automatic sequence-alignment offset (`BMRB ↔ PDB auth_seq_id`, e.g., `1SXE` `+104` with tag handling) when clicking **"Project CSP -> 3D"**.
 
 ## `T28.6` — Pure-Rust Vector PDF & Publication Export (`nmr-core`, `nmr-gui`, `ferric csp`, `mcp_bridge`)
-- Extend Ferric's standalone pure-Rust `%PDF-1.4` writer (`octet_render/svg_pdf.rs`) with marching-squares 2D contour extraction to export publication-ready vector PDF + 300-dpi PNG figures (2D overlays with `title` legends and peak labels, slow-exchange zoom grids, CSP/retention profiles, $K_d$ isotherms, and 3D PDB snapshots + PyMOL `.pml` scripts) from GUI, CLI (`ferric csp --report-pdf`), and MCP.
+- Extend Ferric's standalone pure-Rust `%PDF-1.4` writer (`chem_render/svg_pdf.rs`) with marching-squares 2D contour extraction to export publication-ready vector PDF + 300-dpi PNG figures (2D overlays with `title` legends and peak labels, slow-exchange zoom grids, CSP/retention profiles, $K_d$ isotherms, and 3D PDB snapshots + PyMOL `.pml` scripts) from GUI, CLI (`ferric csp --report-pdf`), and MCP.

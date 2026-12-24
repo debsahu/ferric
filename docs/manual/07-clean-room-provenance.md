@@ -1,6 +1,6 @@
 # Chapter 7: Clean-Room Provenance, Open Data Policy & Bibliography
 
-FERRIC's biomolecular NMR assignment, DSP, QM fitting, and GNN engines are **clean-room, permissively licensed (`MIT`)** implementations tracing directly to peer-reviewed literature, public open specifications, and public-domain archival data (BMRB `Public Domain`; wwPDB `CC0 1.0`). The 2D Chemical Structure Studio and selected analytical/rendering helpers are **temporarily adapted from Octet-Draw** (Copyright (c) 2026 Sam Ellis, `Apache-2.0`; see `THIRD_PARTY.md` and `LICENSES/Apache-2.0.txt`), with full clean-room replacement scheduled for Phase 32 (`v0.20.3`).
+FERRIC's biomolecular NMR assignment, DSP, QM fitting, 2D Chemical Structure Studio (`chem_mol`, `chem_analyt`, `chem_render`, `chem_assign`, `chem_canvas`), and GNN engines are **clean-room, permissively licensed (`MIT`)** implementations tracing directly to peer-reviewed literature, public open specifications (`OpenSMILES`, `CTfile V2000/V3000`, `IUPAC 2013 P-92 CIP`, `JCAMP-DX`, `NMR-STAR v3`, `NEF v1.1`), and public-domain archival data (BMRB `Public Domain`; wwPDB `CC0 1.0`).
 
 > [!TIP] Interactive Tour & HD Video Showcase
 > Every panel in the **[Interactive Showcase Cinema Gallery](tours/index.html)** is generated deterministically from clean-room `nmr-core` outputs (`ferric export-tour`, zero external CDN dependencies) with explicit per-module validation scope badges.
@@ -58,8 +58,8 @@ FERRIC's core NMR engines are distributed under the **MIT License** (`LICENSE`),
 | `eframe` (`egui`) | `MIT OR Apache-2.0` | Immediate-mode native (`winit`) & browser (`WebRunner`) GUI workbench |
 | `wasm-bindgen`, `wasm-bindgen-futures`, `web-sys` | `MIT OR Apache-2.0` | Browser WebAssembly & WebGPU DOM bindings (`wasm32-unknown-unknown`) |
 
-**Adapted Open-Source Attribution**:
-- **Octet-Draw** (`https://github.com/SamChemMan/Octet-Draw`, Copyright (c) 2026 Sam Ellis, **`Apache-2.0`**): 2D chemical graph/stereochemistry layout (`octet_mol`), non-GNN ¹H/¹³C NMR & exact-mass/IUPAC analytical helpers (`octet_analyt`), publication-grade `ACS`/`RSC`/`JOC`/`Angewandte` vector/raster rendering (`octet_render`), and interactive `egui` drawing workflows are adapted in pure Rust under Apache License 2.0 (`THIRD_PARTY.md`). Proprietary third-party 2D editor file format codecs were removed in `v0.20.2` Option 1; full clean-room replacement is scheduled for Phase 32 (`v0.20.3`).
+**Clean-Room 2D Chemical Structure Engine**:
+- **Phase 32 (`chem_mol`, `chem_analyt`, `chem_render`, `chem_assign`, `chem_canvas`)**: Implemented cleanly in pure Rust (`MIT`) strictly from open specifications (`OpenSMILES v1.0`, `CTfile V2000/V3000`, `IUPAC 2013 P-92 CIP`, `JCAMP-DX`) and peer-reviewed literature as documented in `docs/specs/26-clean-room-2d-chem-engine.md`.
 
 ---
 

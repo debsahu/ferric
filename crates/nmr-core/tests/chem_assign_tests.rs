@@ -1,16 +1,16 @@
-//! Integration tests for `nmr_core::octet_assign` (1D experimental-to-structure Hungarian
+//! Integration tests for `nmr_core::chem_assign` (1D experimental-to-structure Hungarian
 //! auto-assignment, manual swap/lock overrides, raw trace peak extraction, and ACS formatting).
 //!
 //! Provenance: Clean-room test suite for FERRIC (`nmr-core`).
 
-use nmr_core::octet_assign::{
+use nmr_core::chem_assign::{
     auto_assign_1d_to_structure, auto_assign_1d_to_structure_with_locks, c13_frequency_mhz,
     decimate_trace_peak_preserving, extract_experimental_peaks_from_spectrum,
     extract_experimental_peaks_full_res, format_acs_with_atom_labels,
     predicted_groups_from_signals, predicted_groups_from_signals_with_sd, swap_or_lock_assignment,
     ExperimentalPeak1D, PredictedGroup1D,
 };
-use nmr_core::octet_render::{SceneSpectrum1D, SpectrumSignal1D};
+use nmr_core::chem_render::{SceneSpectrum1D, SpectrumSignal1D};
 
 fn aspirin_predicted_1h() -> Vec<PredictedGroup1D> {
     vec![
@@ -976,10 +976,10 @@ fn p1_2_toluene_5h_composite_aromatic_multiplet_assigns_all_constituent_groups()
 
 #[test]
 fn t24_4d_calibrated_sd_ppm_from_nmr_prediction_flows_into_cost_and_confidence() {
-    use nmr_core::octet_analyt::nmr_predict::{
+    use nmr_core::chem_analyt::nmr_predict::{
         predict_nmr, NmrNucleus, NmrPrediction, NmrSignal, ShiftSource,
     };
-    use nmr_core::octet_analyt::AnalytMol;
+    use nmr_core::chem_analyt::AnalytMol;
 
     // 1. Verify from_nmr_signal preserves calibrated sd_ppm, floors tiny positive values,
     //    and defaults <= 0 / non-finite values cleanly.

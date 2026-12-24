@@ -41,17 +41,22 @@ use nmr_core::nmr1d::{
 use nmr_core::ops::fft_arbitrary_in_place;
 use nmr_core::spectrum::AxisPpm;
 
+use crate::chem_canvas::{ChemDrawPanel, HoverTarget};
 use crate::interaction_grammar::{gain_after, SignalDirection};
 use crate::label_layout::{
     band_offsets_below, default_offsets_above, place_labels, LabelCandidate,
 };
-use crate::octet_canvas::{HoverTarget, OctetDrawPanel};
 use crate::undo_journal::{KeyedSnapshotStack, SpectrumKey};
 use crate::vnmrj_rail::{
     draw_folder_tab_themed, paint_rail_backdrop, paint_rail_slot, RailColorGroup, RAIL_SLOT_GAP_PX,
     RAIL_SLOT_SIZE, RAIL_WIDTH_PX,
 };
 use crate::workbench_mode::TYPE_CAPTION_PX;
+use nmr_core::chem_mol::{
+    build_symmetry_constraint_map, parse_smiles, write_canonical_smiles, Molecule,
+    SymmetryConstraintMap,
+};
+use nmr_core::chem_render::{BondOrder, RenderScene, SpectrumSignal1D};
 use nmr_core::dossier_export::{
     audit_1d_residuals, render_assignment_dossier_html, render_assignment_dossier_pdf,
     AssignmentDossierInput, DossierSpectrum1D, QmMultipletFitResult, ResidualAudit1D,
@@ -60,11 +65,6 @@ use nmr_core::dossier_export::{
 use nmr_core::evidence_graph::{
     EvidenceGraph, ExperimentKind, MultipletFitSummary, ReferencingAudit, SpectralAnchor,
 };
-use nmr_core::octet_mol::{
-    build_symmetry_constraint_map, parse_smiles, write_canonical_smiles, Molecule,
-    SymmetryConstraintMap,
-};
-use nmr_core::octet_render::{BondOrder, RenderScene, SpectrumSignal1D};
 use nmr_core::qm_multiplet::{
     evaluate_qm_spectrum, fit_first_order_multiplet, fit_qm_multiplet, format_se_sigfigs,
     format_value_with_se_hz, format_value_with_se_ppm, CouplingSignStatus, MultipletFitModel,
@@ -4018,9 +4018,9 @@ pub struct Stack1dState {
     pub selected_cross_peak_idx: Option<usize>,
     /// Expected proton count derived from the sketched molecule's formula.
     pub expected_formula_protons: Option<usize>,
-    /// Last `OctetDrawPanel::prediction_revision` synchronized into this workbench state.
+    /// Last `ChemDrawPanel::prediction_revision` synchronized into this workbench state.
     pub last_synced_octet_revision: u64,
-    /// Fingerprint of the last `OctetDrawPanel::auto_assign_result` synced into `evidence_graph`
+    /// Fingerprint of the last `ChemDrawPanel::auto_assign_result` synced into `evidence_graph`
     /// so external / MCP `EvidenceGraph` updates are not overwritten on subsequent frames.
     last_synced_octet_assign_sig: Option<u64>,
     /// Probe signed coupling flips ($J_k \to -J_k$) during 1-click QM Refine.
@@ -4041,7 +4041,7 @@ pub struct Stack1dState {
     pub last_copied_selection_context: Option<String>,
     /// Synchronized homonuclear 1H coupling topology extracted from the active 2D structure (`B5`).
     pub structure_h_topology: Option<StructureHTopology>,
-    /// Cached molecular graph (`Molecule`) synchronized from `OctetDrawPanel` for whole-molecule
+    /// Cached molecular graph (`Molecule`) synchronized from `ChemDrawPanel` for whole-molecule
     /// symmetry-constrained QM fitting (`fit_whole_molecule_1d`).
     active_structure_molecule: Option<Molecule>,
     /// Cached hit rectangles from the most recent rendered peak-flag layout (`placed_peaks`),
@@ -6178,7 +6178,7 @@ impl Stack1dState {
             self.pending_predict_1d_request = Some((s, is_13c));
             return;
         }
-        if let Err(err) = nmr_core::octet_mol::parse_smiles(&s) {
+        if let Err(err) = nmr_core::chem_mol::parse_smiles(&s) {
             self.pending_predict_1d_request = None;
             self.status_message = format!("Invalid SMILES '{s}': {err}");
             return;
@@ -6247,7 +6247,7 @@ impl Stack1dState {
     }
 
     /// Predict a `1H` or `13C` overlay directly from a SMILES string using the pure non-clobbering
-    /// standalone predictor (`octet_canvas::predict_1d_from_smiles_standalone_with_solvent`)
+    /// standalone predictor (`chem_canvas::predict_1d_from_smiles_standalone_with_solvent`)
     /// conditioned on `effective_prediction_solvent()`, failing closed on invalid SMILES without
     /// touching the Octet canvas scene.
     pub fn predict_1d_overlay_from_smiles(
@@ -6258,13 +6258,13 @@ impl Stack1dState {
         let (rn, _, mhz_opt, _) = self.active_report_metadata();
         let proton_mhz = match (rn, mhz_opt) {
             (ReportNucleus::C13, Some(c_mhz)) if c_mhz > 0.0 => {
-                c_mhz / nmr_core::octet_assign::C13_TO_H1_LARMOR_RATIO
+                c_mhz / nmr_core::chem_assign::C13_TO_H1_LARMOR_RATIO
             }
             (_, Some(h_mhz)) if h_mhz > 0.0 => h_mhz,
             _ => 500.0,
         };
         let solv_opt = self.effective_prediction_solvent();
-        let (spec, label) = crate::octet_canvas::predict_1d_from_smiles_standalone_with_solvent(
+        let (spec, label) = crate::chem_canvas::predict_1d_from_smiles_standalone_with_solvent(
             smiles,
             is_13c,
             proton_mhz,
@@ -8975,11 +8975,7 @@ impl Stack1dState {
 
     /// Select signal `sig_idx` and propagate bidirectional highlight across 1D peaks,
     /// 2D cross-peaks, and 2D structure atoms.
-    pub fn select_signal_and_cross_highlight(
-        &mut self,
-        sig_idx: usize,
-        octet: &mut OctetDrawPanel,
-    ) {
+    pub fn select_signal_and_cross_highlight(&mut self, sig_idx: usize, octet: &mut ChemDrawPanel) {
         self.selected_signal_idx = Some(sig_idx);
         let Some(sig) = self.fitted_signals.get(sig_idx).cloned() else {
             return;
@@ -9010,7 +9006,7 @@ impl Stack1dState {
 
     /// Bidirectional link: given a 2D atom index, highlight matching 1D peaks, fitted signals,
     /// and 2D cross-peaks.
-    pub fn highlight_from_atom(&mut self, atom_idx: usize, octet: &mut OctetDrawPanel) {
+    pub fn highlight_from_atom(&mut self, atom_idx: usize, octet: &mut ChemDrawPanel) {
         self.highlighted_atom_indices = vec![atom_idx];
         octet.hovered_atom_idx = Some(atom_idx);
         octet.highlighted_nmr_atoms.clear();
@@ -9036,7 +9032,7 @@ impl Stack1dState {
 
     /// Bidirectional link: given a 2D HSQC cross-peak index, highlight its 2D atoms, 1D peaks,
     /// and fitted signal.
-    pub fn highlight_from_cross_peak(&mut self, cp_idx: usize, octet: &mut OctetDrawPanel) {
+    pub fn highlight_from_cross_peak(&mut self, cp_idx: usize, octet: &mut ChemDrawPanel) {
         self.selected_cross_peak_idx = Some(cp_idx);
         let Some(cp) = self.cross_peaks_2d.get(cp_idx).cloned() else {
             return;
@@ -9065,10 +9061,10 @@ impl Stack1dState {
     }
 
     /// Synchronize 2D structure predictions, expected proton count, EvidenceGraph,
-    /// provisional signals, and 2D cross-peaks from [`OctetDrawPanel`].
+    /// provisional signals, and 2D cross-peaks from [`ChemDrawPanel`].
     pub fn sync_from_octet_workbench(
         &mut self,
-        octet: &OctetDrawPanel,
+        octet: &ChemDrawPanel,
         external_cross_peaks: &[CrossPeak2dLink],
     ) {
         self.expected_formula_protons =
@@ -9081,7 +9077,7 @@ impl Stack1dState {
                 .is_some_and(|prev| prev != sig);
             if self.evidence_graph.is_none() || changed {
                 let exp_lbl = format!("{} 1D", assign.nucleus);
-                if let Ok(graph) = EvidenceGraph::from_octet_assignments(assign, &exp_lbl) {
+                if let Ok(graph) = EvidenceGraph::from_chem_assignments(assign, &exp_lbl) {
                     self.evidence_graph = Some(graph);
                 }
             }
@@ -9331,7 +9327,7 @@ impl Stack1dState {
                     };
                     if let Some((w_ppm, w_obs)) = self.extract_active_trace_window(lo, hi_b) {
                         let obs_mhz = self.active_obs_mhz().max(100.0);
-                        let lines = nmr_core::octet_render::expand_multiplet_lines_hz(
+                        let lines = nmr_core::chem_render::expand_multiplet_lines_hz(
                             hs.multiplicity.as_str(),
                             &hs.couplings_hz,
                         );
@@ -9424,16 +9420,16 @@ impl Stack1dState {
     }
 
     /// Build a complete, validated [`AssignmentDossierInput`] from the live 3-zone Small-Molecule
-    /// Workbench state (`OctetDrawPanel` 2D scene/molecule + `Stack1dState` 1D traces, fitted
+    /// Workbench state (`ChemDrawPanel` 2D scene/molecule + `Stack1dState` 1D traces, fitted
     /// multiplets, unassigned residual windows, and active [`EvidenceGraph`]).
     pub fn build_assignment_dossier_input(
         &self,
-        octet: &OctetDrawPanel,
+        octet: &ChemDrawPanel,
         title_override: Option<&str>,
     ) -> AssignmentDossierInput {
         let octet_is_stale = octet.is_prediction_stale();
         let fresh_octet;
-        let octet_ref: &OctetDrawPanel = if octet_is_stale {
+        let octet_ref: &ChemDrawPanel = if octet_is_stale {
             fresh_octet = octet.fresh_readonly_snapshot();
             &fresh_octet
         } else {
@@ -9471,7 +9467,7 @@ impl Stack1dState {
 
     fn build_assignment_dossier_input_inner(
         &self,
-        octet: &OctetDrawPanel,
+        octet: &ChemDrawPanel,
         title_override: Option<&str>,
     ) -> AssignmentDossierInput {
         let active_sub = octet.active_molecule_subgraph();
@@ -9529,7 +9525,7 @@ impl Stack1dState {
             g.clone()
         } else if let Some(ref assign) = octet.auto_assign_result {
             let exp_lbl = format!("{} 1D", assign.nucleus);
-            EvidenceGraph::from_octet_assignments(assign, &exp_lbl).unwrap_or_else(|_| {
+            EvidenceGraph::from_chem_assignments(assign, &exp_lbl).unwrap_or_else(|_| {
                 EvidenceGraph::new(sample_name.clone(), canonical_smiles.clone())
             })
         } else {
@@ -9989,7 +9985,7 @@ impl Stack1dState {
     /// small-molecule workbench state, caching the output in [`Self::last_exported_dossier_html`].
     pub fn export_assignment_dossier_html(
         &mut self,
-        octet: &OctetDrawPanel,
+        octet: &ChemDrawPanel,
         title_override: Option<&str>,
     ) -> Result<String, String> {
         let input = self.build_assignment_dossier_input(octet, title_override);
@@ -10010,7 +10006,7 @@ impl Stack1dState {
     /// [`Self::last_exported_dossier_pdf_bytes`].
     pub fn export_assignment_dossier_pdf(
         &mut self,
-        octet: &OctetDrawPanel,
+        octet: &ChemDrawPanel,
         title_override: Option<&str>,
     ) -> Result<Vec<u8>, String> {
         let input = self.build_assignment_dossier_input(octet, title_override);
@@ -12952,7 +12948,7 @@ fn refine_disabled_reason(state: &Stack1dState) -> Option<String> {
 fn render_signals_inspector_tab(
     ui: &mut egui::Ui,
     state: &mut Stack1dState,
-    mut octet_opt: Option<&mut OctetDrawPanel>,
+    mut octet_opt: Option<&mut ChemDrawPanel>,
 ) {
     let paper_white = resolve_paper_white(state, ui.ctx());
     let signals_owned_elsewhere = state.active_trace_does_not_own_signals();
@@ -13175,7 +13171,7 @@ fn render_signals_inspector_tab(
         });
 
     let select_sig =
-        |state: &mut Stack1dState, octet_opt: &mut Option<&mut OctetDrawPanel>, i: usize| {
+        |state: &mut Stack1dState, octet_opt: &mut Option<&mut ChemDrawPanel>, i: usize| {
             if let Some(octet) = octet_opt.as_mut() {
                 state.select_signal_and_cross_highlight(i, octet);
             } else {
@@ -13317,7 +13313,7 @@ fn render_residuals_inspector_tab(ui: &mut egui::Ui, state: &mut Stack1dState) {
 fn render_assignments_inspector_tab(
     ui: &mut egui::Ui,
     state: &mut Stack1dState,
-    octet_opt: Option<&mut OctetDrawPanel>,
+    octet_opt: Option<&mut ChemDrawPanel>,
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
@@ -13433,7 +13429,7 @@ fn render_assignments_inspector_tab(
 fn render_simulation_inspector_tab(
     ui: &mut egui::Ui,
     state: &mut Stack1dState,
-    octet_opt: Option<&mut OctetDrawPanel>,
+    octet_opt: Option<&mut ChemDrawPanel>,
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
@@ -13549,7 +13545,7 @@ fn render_simulation_inspector_tab(
 fn draw_2d_structure_mini_panel(
     ui: &mut egui::Ui,
     state: &mut Stack1dState,
-    octet: &mut OctetDrawPanel,
+    octet: &mut ChemDrawPanel,
     paper_white: bool,
     height_px: f32,
 ) {
@@ -13655,18 +13651,18 @@ fn draw_2d_structure_mini_panel(
         let l = d.length().max(1.0);
         let perp = egui::vec2(-d.y / l, d.x / l);
         match b.order {
-            nmr_core::octet_render::BondOrder::Double => {
+            nmr_core::chem_render::BondOrder::Double => {
                 let off = perp * 2.0;
                 painter.line_segment([p1 + off, p2 + off], egui::Stroke::new(1.3, bond_col));
                 painter.line_segment([p1 - off, p2 - off], egui::Stroke::new(1.3, bond_col));
             }
-            nmr_core::octet_render::BondOrder::Triple => {
+            nmr_core::chem_render::BondOrder::Triple => {
                 let off = perp * 2.6;
                 painter.line_segment([p1, p2], egui::Stroke::new(1.3, bond_col));
                 painter.line_segment([p1 + off, p2 + off], egui::Stroke::new(1.2, bond_col));
                 painter.line_segment([p1 - off, p2 - off], egui::Stroke::new(1.2, bond_col));
             }
-            nmr_core::octet_render::BondOrder::Aromatic => {
+            nmr_core::chem_render::BondOrder::Aromatic => {
                 painter.line_segment([p1, p2], egui::Stroke::new(1.4, bond_col));
                 let off = perp * 2.2;
                 painter.line_segment(
@@ -13792,7 +13788,7 @@ fn draw_2d_structure_mini_panel(
 fn draw_2d_hsqc_mini_panel(
     ui: &mut egui::Ui,
     state: &mut Stack1dState,
-    octet: &mut OctetDrawPanel,
+    octet: &mut ChemDrawPanel,
     paper_white: bool,
     height_px: f32,
 ) {
@@ -13876,17 +13872,19 @@ fn draw_2d_hsqc_mini_panel(
         (f2_lo, f2_hi, f1_lo, f1_hi)
     };
 
+    let marker_pad = 5.5_f32.min(plot.width() * 0.2).min(plot.height() * 0.2);
+    let inner_plot = plot.shrink(marker_pad);
     let to_scr = |f2: f64, f1: f64| -> egui::Pos2 {
         let tx = ((f2_hi - f2) / (f2_hi - f2_lo)).clamp(0.0, 1.0) as f32;
         let ty = ((f1 - f1_lo) / (f1_hi - f1_lo)).clamp(0.0, 1.0) as f32;
         egui::pos2(
-            plot.left() + tx * plot.width(),
-            plot.top() + ty * plot.height(),
+            inner_plot.left() + tx * inner_plot.width(),
+            inner_plot.top() + ty * inner_plot.height(),
         )
     };
     let to_ppm = |pos: egui::Pos2| -> [f64; 2] {
-        let tx = ((pos.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0) as f64;
-        let ty = ((pos.y - plot.top()) / plot.height().max(1.0)).clamp(0.0, 1.0) as f64;
+        let tx = ((pos.x - inner_plot.left()) / inner_plot.width().max(1.0)).clamp(0.0, 1.0) as f64;
+        let ty = ((pos.y - inner_plot.top()) / inner_plot.height().max(1.0)).clamp(0.0, 1.0) as f64;
         [f2_hi - tx * (f2_hi - f2_lo), f1_lo + ty * (f1_hi - f1_lo)]
     };
 
@@ -14113,7 +14111,7 @@ fn draw_2d_hsqc_mini_panel(
 fn draw_small_molecule_zone2_inspector(
     ui: &mut egui::Ui,
     state: &mut Stack1dState,
-    octet: &mut OctetDrawPanel,
+    octet: &mut ChemDrawPanel,
     paper_white: bool,
 ) {
     let avail_h = ui.available_height();
@@ -14793,7 +14791,7 @@ fn draw_small_molecule_zone2_inspector(
 pub fn render_small_molecule_3zone_workbench(
     ui: &mut egui::Ui,
     state: &mut Stack1dState,
-    octet: &mut OctetDrawPanel,
+    octet: &mut ChemDrawPanel,
 ) {
     state.small_mol_3zone_mode = true;
     if !matches!(
@@ -14960,7 +14958,7 @@ pub fn render_small_molecule_3zone_workbench(
                         let is_c13 = state.active_trace_is_13c();
                         let proton_mhz = match (is_c13, state.active_measured_obs_mhz()) {
                             (true, Some(c_mhz)) if c_mhz > 0.0 => {
-                                c_mhz / nmr_core::octet_assign::C13_TO_H1_LARMOR_RATIO
+                                c_mhz / nmr_core::chem_assign::C13_TO_H1_LARMOR_RATIO
                             }
                             (false, Some(h_mhz)) if h_mhz > 0.0 => h_mhz,
                             _ => octet.spectrometer_mhz.max(60.0),
@@ -15020,7 +15018,7 @@ pub fn render_small_molecule_3zone_workbench(
                 state.activate_trace_page(idx_1h);
                 state.small_mol_3zone_mode = true;
                 state.fit_full_ppm_bounds();
-                octet.nmr_tab = crate::octet_canvas::NmrViewTab::Proton1H;
+                octet.nmr_tab = crate::chem_canvas::NmrViewTab::Proton1H;
             }
             if ui
                 .selectable_label(cur_is_13c, egui::RichText::new("13C").size(12.0).strong())
@@ -15031,7 +15029,7 @@ pub fn render_small_molecule_3zone_workbench(
                 state.activate_trace_page(idx_13c);
                 state.small_mol_3zone_mode = true;
                 state.fit_full_ppm_bounds();
-                octet.nmr_tab = crate::octet_canvas::NmrViewTab::Carbon13C;
+                octet.nmr_tab = crate::chem_canvas::NmrViewTab::Carbon13C;
             }
             ui.separator();
         }
@@ -18643,7 +18641,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
     }
 }
 
-fn octet_auto_assign_signature(assign: &nmr_core::octet_assign::AutoAssign1DResult) -> u64 {
+fn octet_auto_assign_signature(assign: &nmr_core::chem_assign::AutoAssign1DResult) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325_u64;
     let mut mix = |bytes: &[u8]| {
         for &b in bytes {

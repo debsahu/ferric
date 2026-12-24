@@ -10,24 +10,22 @@
 //! `std::time::Instant`, zero emojis).
 
 use eframe::egui;
+use nmr_core::chem_analyt::nmr_predict::{predict_nmr_with_options, NmrNucleus, NmrPredictOptions};
+use nmr_core::chem_analyt::AnalytMol;
+use nmr_core::chem_mol::{clean_2d, parse_smiles};
+use nmr_core::chem_render::{BondOrder, RenderScene, SceneAtom, SceneBond, SpectrumSignal1D};
 use nmr_core::evidence_graph::{
     AssignmentLink, AssignmentMode, EvidenceGraph, EvidenceNucleus, ExperimentKind,
     MolecularTarget, ResonanceEntity, SpectralAnchor, SpectralObservation,
 };
 use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
-use nmr_core::octet_analyt::nmr_predict::{
-    predict_nmr_with_options, NmrNucleus, NmrPredictOptions,
-};
-use nmr_core::octet_analyt::AnalytMol;
-use nmr_core::octet_mol::{clean_2d, parse_smiles};
-use nmr_core::octet_render::{BondOrder, RenderScene, SceneAtom, SceneBond, SpectrumSignal1D};
 use nmr_core::qm_multiplet::{
     evaluate_qm_spectrum, simulate_qm_transitions, QmCoupling, QmFitConfig, QmLineshapeConfig,
     QmSpin, QmSpinSystem,
 };
 use nmr_core::spectrum::AxisPpm;
+use nmr_gui::chem_canvas::{ChemBackendAdapter, ChemDrawPanel, SignalPredictionMeta};
 use nmr_gui::mcp_bridge::{McpBridgeController, McpBridgePermission};
-use nmr_gui::octet_canvas::{OctetBackendAdapter, OctetDrawPanel, SignalPredictionMeta};
 use nmr_gui::stack1d_panel::{
     build_clean_1h_showcase_trace, render_small_molecule_3zone_workbench, CrossPeak2dLink,
     InspectorTab1d, Stack1dState, ToolMode1d, Trace1d, UiRegionSelection,
@@ -49,7 +47,7 @@ fn run_ui_clean(
     out
 }
 
-impl OctetBackendAdapter for TestOctetAnalytBackend {
+impl ChemBackendAdapter for TestOctetAnalytBackend {
     fn predict_nmr_1h_13c_with_meta(
         &self,
         scene: &RenderScene,
@@ -62,9 +60,9 @@ impl OctetBackendAdapter for TestOctetAnalytBackend {
         if scene.atoms.is_empty() {
             return Some((Vec::new(), Vec::new()));
         }
-        let mut mol = nmr_core::octet_mol::Molecule::new();
+        let mut mol = nmr_core::chem_mol::Molecule::new();
         for a in &scene.atoms {
-            let mut ma = nmr_core::octet_mol::Atom::new(&a.label);
+            let mut ma = nmr_core::chem_mol::Atom::new(&a.label);
             ma.x = a.x * 1.54;
             ma.y = a.y * 1.54;
             ma.formal_charge = a.charge;
@@ -72,10 +70,10 @@ impl OctetBackendAdapter for TestOctetAnalytBackend {
         }
         for b in &scene.bonds {
             let kind = match b.order {
-                BondOrder::Double => nmr_core::octet_mol::BondKind::Double,
-                BondOrder::Triple => nmr_core::octet_mol::BondKind::Triple,
-                BondOrder::Aromatic => nmr_core::octet_mol::BondKind::Aromatic,
-                _ => nmr_core::octet_mol::BondKind::Single,
+                BondOrder::Double => nmr_core::chem_mol::BondKind::Double,
+                BondOrder::Triple => nmr_core::chem_mol::BondKind::Triple,
+                BondOrder::Aromatic => nmr_core::chem_mol::BondKind::Aromatic,
+                _ => nmr_core::chem_mol::BondKind::Single,
             };
             mol.add_bond(b.a, b.b, kind);
         }
@@ -83,7 +81,7 @@ impl OctetBackendAdapter for TestOctetAnalytBackend {
         let opts = NmrPredictOptions::default();
         let h1_pred = predict_nmr_with_options(&am, NmrNucleus::H1, solvent, &opts);
         let c13_pred = predict_nmr_with_options(&am, NmrNucleus::C13, solvent, &opts);
-        let to_gui = |pred: nmr_core::octet_analyt::nmr_predict::NmrPrediction, nuc: NmrNucleus| {
+        let to_gui = |pred: nmr_core::chem_analyt::nmr_predict::NmrPrediction, nuc: NmrNucleus| {
             pred.signals
                 .into_iter()
                 .map(|s| {
@@ -169,7 +167,7 @@ fn synthetic_qm_3spin_trace(field_mhz: f64, negative_2j: f64) -> (Stack1dState, 
 
 #[test]
 fn test_t30_2_single_keystroke_heteroatoms_rings_sprouts_paste_and_legend() {
-    let mut panel = OctetDrawPanel::new();
+    let mut panel = ChemDrawPanel::new();
     let mut two_atoms = RenderScene::new();
     let a0 = two_atoms.add_atom(SceneAtom::carbon(0.0, 0.0));
     let a1 = two_atoms.add_atom(SceneAtom::carbon(1.0, 0.0));
@@ -293,7 +291,7 @@ fn test_t30_2_single_keystroke_heteroatoms_rings_sprouts_paste_and_legend() {
         .starts_with("SMILES"));
     assert_eq!(panel.scene.atoms.len(), 13);
 
-    panel.selected_io_format = nmr_gui::octet_canvas::IoFormat::MolV2000;
+    panel.selected_io_format = nmr_gui::chem_canvas::IoFormat::MolV2000;
     panel.refresh_export_buffer();
     let mol_txt = panel.io_text_buffer.clone();
     panel.set_scene(RenderScene::new());
@@ -303,7 +301,7 @@ fn test_t30_2_single_keystroke_heteroatoms_rings_sprouts_paste_and_legend() {
         .starts_with("MOL"));
     assert_eq!(panel.scene.atoms.len(), 13);
 
-    panel.selected_io_format = nmr_gui::octet_canvas::IoFormat::Sdf;
+    panel.selected_io_format = nmr_gui::chem_canvas::IoFormat::Sdf;
     panel.refresh_export_buffer();
     let sdf_txt = panel.io_text_buffer.clone();
     panel.set_scene(RenderScene::new());
@@ -330,7 +328,7 @@ fn test_t30_2_single_keystroke_heteroatoms_rings_sprouts_paste_and_legend() {
 
 #[test]
 fn test_t30_2_debounced_live_prediction_via_egui_monotonic_time() {
-    let mut panel = OctetDrawPanel::new();
+    let mut panel = ChemDrawPanel::new();
     panel.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     panel.paste_structure_auto("CCO").expect("ethanol SMILES");
 
@@ -375,7 +373,7 @@ fn test_t30_2_debounced_live_prediction_via_egui_monotonic_time() {
 #[test]
 fn test_t30_3_3zone_workbench_overlays_bidirectional_links_and_qm_refine_signed_j() {
     let (mut stack, true_sys) = synthetic_qm_3spin_trace(400.0, -13.5);
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     let mut mol = parse_smiles("CCC=O").expect("propanal");
     clean_2d(&mut mol);
@@ -613,7 +611,7 @@ fn test_t30_3_3zone_workbench_overlays_bidirectional_links_and_qm_refine_signed_
 
 #[test]
 fn test_t30_2_bond_drag_toggle_and_t30_6_interactive_canvas_lasso_drag() {
-    let mut panel = OctetDrawPanel::new();
+    let mut panel = ChemDrawPanel::new();
     panel.set_scene(RenderScene::new());
     let ctx = egui::Context::default();
     let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
@@ -630,7 +628,7 @@ fn test_t30_2_bond_drag_toggle_and_t30_6_interactive_canvas_lasso_drag() {
     let p_a = egui::pos2(c.x - 20.0, c.y);
     let p_b = egui::pos2(c.x + 18.0, c.y);
 
-    let drag_between = |panel: &mut OctetDrawPanel, t_base: f64| {
+    let drag_between = |panel: &mut ChemDrawPanel, t_base: f64| {
         for (dt, evs) in [
             (
                 0.0,
@@ -684,7 +682,7 @@ fn test_t30_2_bond_drag_toggle_and_t30_6_interactive_canvas_lasso_drag() {
 
     // Interactive 1D RegionLasso mouse drag in 3-zone workbench creates UiRegionSelection
     let (mut stack, _) = synthetic_qm_3spin_trace(400.0, -12.0);
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.show_unified_workbench = true;
     stack.select_tool_mode(ToolMode1d::RegionLasso);
     let wb_ctx = egui::Context::default();
@@ -754,7 +752,7 @@ fn test_t30_2_bond_drag_toggle_and_t30_6_interactive_canvas_lasso_drag() {
 #[test]
 fn test_t30_6_and_t30_7_mcp_lasso_evidence_roundtrip_and_gui_dossier_html_pdf() {
     let (mut stack, true_sys) = synthetic_qm_3spin_trace(400.0, -13.5);
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     octet
         .paste_structure_auto("CC(CCl)C(=O)O")
@@ -1046,7 +1044,7 @@ fn test_t30_6_and_t30_7_mcp_lasso_evidence_roundtrip_and_gui_dossier_html_pdf() 
 
 #[test]
 fn test_b5_gui_refine_t_q_td_active_spin_counts_and_demo_r2() {
-    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     let (tr, rois) = build_showcase_small_molecule_1h_trace();
     let mut stack = Stack1dState::with_traces(vec![tr]);
@@ -1346,7 +1344,7 @@ fn test_b5_gui_refine_t_q_td_active_spin_counts_and_demo_r2() {
 
 #[test]
 fn test_b5_no_structure_first_order_fallback_in_card_dossier_and_mcp() {
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     // Clear 2D structure completely (no active structure)
     octet.set_scene(RenderScene::new());
 
@@ -1435,7 +1433,7 @@ fn test_b5_no_structure_first_order_fallback_in_card_dossier_and_mcp() {
 #[test]
 fn test_quick_sketch_smiles_paste_ethyl_benzoate_c9h10o2_and_u6_default_demo() {
     // 1. Quick Sketch SMILES paste test: CCOC(=O)c1ccccc1 -> C9H10O2 created, visible & active
-    let mut panel = OctetDrawPanel::new();
+    let mut panel = ChemDrawPanel::new();
     let fmt_res = panel.paste_structure_auto("CCOC(=O)c1ccccc1");
     assert!(fmt_res.is_ok(), "SMILES paste must succeed: {:?}", fmt_res);
     assert_eq!(
@@ -1466,7 +1464,7 @@ fn test_quick_sketch_smiles_paste_ethyl_benzoate_c9h10o2_and_u6_default_demo() {
 
     // 2. U6 + U1 default SmallMoleculeView check
     assert_eq!(SmallMoleculeView::default(), SmallMoleculeView::Workbench);
-    let demo_panel = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let demo_panel = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     assert_eq!(demo_panel.cached_props.formula_hill, "C11H12O4");
 }
 
@@ -1475,14 +1473,14 @@ fn test_r3_b7_quick_sketch_enter_and_f7_cn_sprout_workbench_ui() {
     use egui_kittest::kittest::Queryable;
 
     // 1. B7 end-to-end Sketcher Quick Sketch UI interaction
-    let mut sketch_panel = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut sketch_panel = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     sketch_panel.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     let mut sketch_harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1400.0, 820.0))
         .allow_missing_glyphs()
         .with_accessibility_check(false)
         .build_ui_state(
-            |ui, panel: &mut OctetDrawPanel| {
+            |ui, panel: &mut ChemDrawPanel| {
                 panel.ui(ui);
             },
             sketch_panel,
@@ -1514,7 +1512,7 @@ fn test_r3_b7_quick_sketch_enter_and_f7_cn_sprout_workbench_ui() {
     );
 
     // 2. F7 end-to-end Zone 2 `+CN` sprout (valid empty-selection vs quaternary-carbon refusal)
-    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     let (tr, rois) = build_showcase_small_molecule_1h_trace();
     let mut stack = Stack1dState::with_traces(vec![tr]);
@@ -1528,7 +1526,7 @@ fn test_r3_b7_quick_sketch_enter_and_f7_cn_sprout_workbench_ui() {
 
     struct WbState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     let mut wb_harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1600.0, 757.0))
@@ -1604,9 +1602,9 @@ fn test_r3_u4r_u10r_u14_workbench_layout_obstacles_and_step_strip() {
 
     struct WbState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
-    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     let (tr, rois) = build_showcase_small_molecule_1h_trace();
     let mut stack = Stack1dState::with_traces(vec![tr]);
@@ -1753,7 +1751,7 @@ fn test_r3_u4r_u10r_u14_workbench_layout_obstacles_and_step_strip() {
 
 #[test]
 fn test_r5_b8_shipped_demo_h4_reciprocity_and_noise_level_rms() {
-    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     let (tr, rois) = build_showcase_small_molecule_1h_trace();
     let mut stack = Stack1dState::with_traces(vec![tr]);
@@ -1909,7 +1907,7 @@ fn test_r5_b8_shipped_demo_h4_reciprocity_and_noise_level_rms() {
 
 #[test]
 fn test_r5_f11_f14_shipped_demo_zero_unassigned_and_provisional_badges() {
-    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     let (tr, rois) = build_showcase_small_molecule_1h_trace();
     let mut stack = Stack1dState::with_traces(vec![tr]);
@@ -1984,7 +1982,7 @@ fn test_r5_f11_f14_shipped_demo_zero_unassigned_and_provisional_badges() {
 fn test_r8_b1_refused_sprout_preserves_all_refined_qm_fits() {
     use egui_kittest::kittest::Queryable;
 
-    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     let (tr, rois) = build_showcase_small_molecule_1h_trace();
     let mut stack = Stack1dState::with_traces(vec![tr]);
@@ -2030,7 +2028,7 @@ fn test_r8_b1_refused_sprout_preserves_all_refined_qm_fits() {
 
     struct WbState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     let mut wb = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1600.0, 900.0))
@@ -2095,7 +2093,7 @@ fn test_r8_b1_refused_sprout_preserves_all_refined_qm_fits() {
 fn test_whole_mol_qm_button_refines_12spin_demo_and_updates_overlays() {
     use egui_kittest::kittest::Queryable;
 
-    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     let (tr, rois) = build_showcase_small_molecule_1h_trace();
     let mut stack = Stack1dState::with_traces(vec![tr]);
@@ -2111,7 +2109,7 @@ fn test_whole_mol_qm_button_refines_12spin_demo_and_updates_overlays() {
 
     struct WbState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     let mut wb = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1600.0, 900.0))
@@ -2308,7 +2306,7 @@ fn test_whole_mol_qm_button_refines_12spin_demo_and_updates_overlays() {
 #[test]
 fn test_signal_detail_card_reconciles_rel_partner_sign_on_h6() {
     struct LabeledAromaticBackend;
-    impl OctetBackendAdapter for LabeledAromaticBackend {
+    impl ChemBackendAdapter for LabeledAromaticBackend {
         fn predict_nmr_1h_13c_with_meta(
             &self,
             scene: &RenderScene,
@@ -2341,7 +2339,7 @@ fn test_signal_detail_card_reconciles_rel_partner_sign_on_h6() {
         }
     }
 
-    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     octet.set_backend_adapter(Box::new(LabeledAromaticBackend));
     let (tr, rois) = build_showcase_small_molecule_1h_trace();
     let mut stack = Stack1dState::with_traces(vec![tr]);
@@ -2400,7 +2398,7 @@ fn test_signal_detail_card_reconciles_rel_partner_sign_on_h6() {
 
     struct WbState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     let mut wb = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1600.0, 900.0))
@@ -2477,7 +2475,7 @@ fn test_peak_label_drag_in_zoom_mode_moves_peak_without_zooming() {
         .expect("Ac-CH3 peak near 2.35 ppm");
     let init_ppm = stack.picked_peaks[pk_idx].ppm;
 
-    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     octet.show_unified_workbench = true;
 
@@ -2580,7 +2578,7 @@ fn test_peak_label_drag_in_zoom_mode_moves_peak_without_zooming() {
 
 #[test]
 fn test_whole_mol_qm_preserves_refine_all_and_refuses_to_overwrite_better_fit() {
-    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     let (tr, rois) = build_showcase_small_molecule_1h_trace();
     let mut stack = Stack1dState::with_traces(vec![tr]);
@@ -2675,7 +2673,7 @@ fn test_whole_mol_qm_preserves_refine_all_and_refuses_to_overwrite_better_fit() 
 
 #[test]
 fn test_signal_detail_card_shows_nt_when_delta_chi2_untested() {
-    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     let (tr, rois) = build_showcase_small_molecule_1h_trace();
     let mut stack = Stack1dState::with_traces(vec![tr]);
@@ -2752,7 +2750,7 @@ fn test_signal_detail_card_shows_nt_when_delta_chi2_untested() {
 
 #[test]
 fn test_wide_sweep_multiplet_label_4340_drag_in_zoom_mode_moves_without_zooming() {
-    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     let (tr, rois) = build_showcase_small_molecule_1h_trace();
     let mut stack = Stack1dState::with_traces(vec![tr]);
@@ -2973,7 +2971,7 @@ fn test_wide_sweep_multiplet_label_4340_drag_in_zoom_mode_moves_without_zooming(
 fn test_individual_peak_flag_drag_and_undo_button_and_cmd_z() {
     use egui_kittest::kittest::{NodeT, Queryable};
 
-    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
     let (tr, rois) = build_showcase_small_molecule_1h_trace();
     let mut stack = Stack1dState::with_traces(vec![tr]);
@@ -2991,7 +2989,7 @@ fn test_individual_peak_flag_drag_and_undo_button_and_cmd_z() {
 
     struct WbState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     let mut wb = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1600.0, 900.0))
@@ -3183,7 +3181,7 @@ fn test_blank_small_molecule_starter_renders_3_frames_without_panic() {
         .expect("hydrate blank-small-molecule starter");
     let mut session = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     let summary = apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
         .expect("apply blank-small-molecule starter");
     assert!(summary.restored_small_molecule);
@@ -3191,7 +3189,7 @@ fn test_blank_small_molecule_starter_renders_3_frames_without_panic() {
 
     struct BlankState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1280.0, 760.0))
@@ -3219,7 +3217,7 @@ fn m1_m3_workbench_1h_13c_switcher_and_predicted_13c_label() {
         .expect("hydrate ethyl starter");
     let mut session = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
         .expect("apply ethyl starter");
 
@@ -3230,7 +3228,7 @@ fn m1_m3_workbench_1h_13c_switcher_and_predicted_13c_label() {
 
     struct WbState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1280.0, 760.0))
@@ -3279,7 +3277,7 @@ fn c2_workbench_1h_13c_roundtrip_preserves_peaks_visibility_and_diagnostics() {
         .expect("hydrate ethyl starter");
     let mut session = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
         .expect("apply ethyl starter");
 
@@ -3299,7 +3297,7 @@ fn c2_workbench_1h_13c_roundtrip_preserves_peaks_visibility_and_diagnostics() {
 
     struct WbState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1280.0, 760.0))
@@ -3490,7 +3488,7 @@ fn e1_r7_13c_guards_qm_refine_preserves_1h_fits_and_survives_save_reopen() {
         .expect("hydrate ethyl starter");
     let mut session = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
         .expect("apply ethyl starter");
 
@@ -3528,7 +3526,7 @@ fn e1_r7_13c_guards_qm_refine_preserves_1h_fits_and_survives_save_reopen() {
     struct WbState {
         session: WorkbenchSessionState,
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1280.0, 760.0))
@@ -3600,7 +3598,7 @@ fn e1_r7_13c_guards_qm_refine_preserves_1h_fits_and_survives_save_reopen() {
     let reloaded = load_project_bytes(&bytes).expect("load project bytes");
     let mut session2 = WorkbenchSessionState::default();
     let mut stack2 = Stack1dState::default();
-    let mut octet2 = OctetDrawPanel::new();
+    let mut octet2 = ChemDrawPanel::new();
     apply_project_to_workbench(&reloaded, &mut session2, &mut stack2, &mut octet2)
         .expect("reapply reloaded project");
 
@@ -3777,7 +3775,7 @@ fn g1_r8_predict_button_on_13c_preserves_1h_signals_qm_fits_and_dossier() {
         .expect("hydrate ethyl starter");
     let mut session = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
         .expect("apply ethyl starter");
 
@@ -3814,7 +3812,7 @@ fn g1_r8_predict_button_on_13c_preserves_1h_signals_qm_fits_and_dossier() {
 
     struct WbState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1280.0, 760.0))
@@ -3891,7 +3889,7 @@ fn g1_r8_structure_edit_on_13c_rebuilds_1h_signals_on_return() {
         .expect("hydrate ethyl starter");
     let mut session = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
         .expect("apply ethyl starter");
 
@@ -3948,7 +3946,7 @@ fn g1_r8_structure_edit_on_13c_rebuilds_1h_signals_on_return() {
 
 #[test]
 fn g1_r8_13c_only_session_sync_still_populates_signals() {
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.load_ethyl_2_acetoxybenzoate_demo();
     octet.recompute_live_analytics();
 
@@ -4003,7 +4001,7 @@ fn g2_r8_save_reopen_on_13c_rebuilds_1h_fit_and_residual_on_return() {
         .expect("hydrate ethyl starter");
     let mut session = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
         .expect("apply ethyl starter");
 
@@ -4044,7 +4042,7 @@ fn g2_r8_save_reopen_on_13c_rebuilds_1h_fit_and_residual_on_return() {
 
     let mut session2 = WorkbenchSessionState::default();
     let mut stack2 = Stack1dState::default();
-    let mut octet2 = OctetDrawPanel::new();
+    let mut octet2 = ChemDrawPanel::new();
     apply_project_to_workbench(&reloaded, &mut session2, &mut stack2, &mut octet2)
         .expect("reapply project saved on 13C");
     assert!(stack2.active_trace_is_13c());
@@ -4084,7 +4082,7 @@ fn g3_r8_signals_row_and_lasso_chip_refine_disabled_on_13c() {
         .expect("hydrate ethyl starter");
     let mut session = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
         .expect("apply ethyl starter");
 
@@ -4123,7 +4121,7 @@ fn g3_r8_signals_row_and_lasso_chip_refine_disabled_on_13c() {
 
     struct WbState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1280.0, 900.0))
@@ -4181,7 +4179,7 @@ fn g1_r8_predict_button_recomputes_immediately_when_debounce_pending() {
         .expect("hydrate ethyl starter");
     let mut session = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
         .expect("apply ethyl starter");
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
@@ -4194,7 +4192,7 @@ fn g1_r8_predict_button_recomputes_immediately_when_debounce_pending() {
 
     struct WbState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1280.0, 760.0))
@@ -4290,7 +4288,7 @@ fn synthetic_six_peak_ibu_1h() -> Spectrum1D {
 fn h1_r9_fresh_launch_load_user_1h_replaces_stale_signals_and_dossier() {
     use egui_kittest::kittest::Queryable;
 
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.recompute_live_analytics();
     let mut stack = Stack1dState::default();
     stack.load_user_spectra(vec![synthetic_six_peak_ibu_1h()]);
@@ -4341,7 +4339,7 @@ fn h1_r9_fresh_launch_load_user_1h_replaces_stale_signals_and_dossier() {
     // Verify through 2. Predict UI button as well.
     struct WbState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1280.0, 760.0))
@@ -4416,7 +4414,7 @@ fn h1_r9_ethyl_starter_load_user_1h_replaces_starter_signals_and_dossier() {
         .expect("hydrate ethyl starter");
     let mut session = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
         .expect("apply ethyl starter");
     let old_id = stack
@@ -4461,7 +4459,7 @@ fn h1_r9_ethyl_starter_load_user_1h_replaces_starter_signals_and_dossier() {
 
     struct WbState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1280.0, 760.0))
@@ -4524,7 +4522,7 @@ fn h1_r9_ethyl_starter_load_user_1h_replaces_starter_signals_and_dossier() {
 fn h1_r9_c13_first_then_load_1h_clears_168_88_and_rebuilds_1h_signals() {
     use egui_kittest::kittest::Queryable;
 
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.load_ethyl_2_acetoxybenzoate_demo();
     octet.recompute_live_analytics();
 
@@ -4586,7 +4584,7 @@ fn h1_r9_c13_first_then_load_1h_clears_168_88_and_rebuilds_1h_signals() {
 
     struct WbState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1280.0, 760.0))
@@ -4616,7 +4614,7 @@ fn h2_r9_dossier_from_13c_after_structure_edit_rebuilds_against_edited_structure
         .expect("hydrate ethyl starter");
     let mut session = WorkbenchSessionState::default();
     let mut stack = Stack1dState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     apply_project_to_workbench(&proj, &mut session, &mut stack, &mut octet)
         .expect("apply ethyl starter");
     octet.set_backend_adapter(Box::new(TestOctetAnalytBackend));
@@ -4754,7 +4752,7 @@ fn i1_r10_monotonic_trace_ids_survive_remove_and_reopen() {
     };
     use std::collections::BTreeSet;
 
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.recompute_live_analytics();
     let mut stack = Stack1dState::default();
 
@@ -4845,7 +4843,7 @@ fn i1_r10_monotonic_trace_ids_survive_remove_and_reopen() {
 
     let mut session2 = WorkbenchSessionState::default();
     let mut stack2 = Stack1dState::default();
-    let mut octet2 = OctetDrawPanel::new();
+    let mut octet2 = ChemDrawPanel::new();
     apply_project_to_workbench(&reloaded, &mut session2, &mut stack2, &mut octet2)
         .expect("reapply project");
     assert_eq!(
@@ -4896,7 +4894,7 @@ fn i1_r10_monotonic_trace_ids_survive_remove_and_reopen() {
 fn i2_r10_preferred_1h_owner_used_for_dossier_and_workbench_switcher() {
     use egui_kittest::kittest::Queryable;
 
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.recompute_live_analytics();
     let mut stack = Stack1dState::default();
 
@@ -4962,7 +4960,7 @@ fn i2_r10_preferred_1h_owner_used_for_dossier_and_workbench_switcher() {
     // Click Workbench [1H] switcher from 13C: must return to B (NOT A) with QM fits intact.
     struct WbState {
         stack: Stack1dState,
-        octet: OctetDrawPanel,
+        octet: ChemDrawPanel,
     }
     stack.small_mol_3zone_mode = true;
     let mut harness = egui_kittest::Harness::builder()
@@ -4997,7 +4995,7 @@ fn i2_r10_preferred_1h_owner_used_for_dossier_and_workbench_switcher() {
 
 #[test]
 fn r10_fitted_curves_match_active_trace_gates_stale_overlay() {
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.recompute_live_analytics();
     let mut stack = Stack1dState::default();
 
@@ -5040,7 +5038,7 @@ fn r10_fitted_curves_match_active_trace_gates_stale_overlay() {
 
 #[test]
 fn r10_activate_non_owner_1h_does_not_rebuild_owner_curves_against_wrong_trace() {
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.recompute_live_analytics();
     let mut stack = Stack1dState::default();
 
@@ -5084,7 +5082,7 @@ fn r10_activate_non_owner_1h_does_not_rebuild_owner_curves_against_wrong_trace()
 
 #[test]
 fn r11_j1_non_owner_1h_blocks_all_five_mutators_and_preserves_owner_bit_identically() {
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.recompute_live_analytics();
     let mut stack = Stack1dState::default();
 
@@ -5298,7 +5296,7 @@ fn r11_t4_reopen_on_non_owner_1h_leaves_curves_empty_until_owner_activated() {
     };
 
     let session = WorkbenchSessionState::default();
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.recompute_live_analytics();
     let mut stack = Stack1dState::default();
 
@@ -5340,7 +5338,7 @@ fn r11_t4_reopen_on_non_owner_1h_leaves_curves_empty_until_owner_activated() {
 
     let mut session2 = WorkbenchSessionState::default();
     let mut stack2 = Stack1dState::default();
-    let mut octet2 = OctetDrawPanel::new();
+    let mut octet2 = ChemDrawPanel::new();
     apply_project_to_workbench(&reloaded, &mut session2, &mut stack2, &mut octet2)
         .expect("reopen project saved on non-owner A");
 
@@ -5392,7 +5390,7 @@ fn r11_process_signals_drawer_uses_dark_ink_on_paper_white_in_dark_theme() {
         "spec_b",
         &[(7.20, 1.0), (3.70, 0.9), (1.85, 0.7)],
     )]);
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.recompute_live_analytics();
     stack.sync_from_octet_workbench(&octet, &[]);
     stack.activate_trace_page(0);

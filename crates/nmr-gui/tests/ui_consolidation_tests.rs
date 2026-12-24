@@ -20,13 +20,13 @@ use nmr_core::solver::{
 };
 use nmr_core::spectrum::AxisPpm;
 use nmr_core::spinsystems::{build_spin_systems, Tolerances};
+use nmr_gui::chem_canvas::{extract_active_molecule_subgraph, ChemDrawPanel};
 use nmr_gui::demo_preset::{build_builtin_demo_suite, BUILTIN_DEMO_SUITE_SEED};
 use nmr_gui::dosy_panel::render_dosy_panel;
 use nmr_gui::integrative_af_panel::{IntegrativeAfPanel, IntegrativeStudioTab};
 use nmr_gui::label_layout::count_collisions;
 use nmr_gui::metabolomics_panel::MetabolomicsStudioPanel;
 use nmr_gui::mol3d_viewer::Mol3dViewerPanel;
-use nmr_gui::octet_canvas::{extract_active_molecule_subgraph, OctetDrawPanel};
 use nmr_gui::ss_ribbon_widget::{SsRibbonPanel, SsRibbonState, SsRibbonWorkspaceInput};
 use nmr_gui::stack1d_panel::{
     build_clean_1h_showcase_trace, render_small_molecule_3zone_workbench, render_stack1d_panel,
@@ -178,7 +178,7 @@ fn test_primary_control_budget_le_12_and_canvas_area_ge_65_percent_at_1440x900()
         None,
     );
 
-    let mut octet = OctetDrawPanel::new();
+    let mut octet = ChemDrawPanel::new();
     octet.show_right_drawer = false;
     let mut dosy = suite.dosy_panel;
     let mut metab = suite.metabolomics_panel;
@@ -600,7 +600,7 @@ fn test_zero_clipped_or_overlapping_text_and_min_11px_font_at_1280x800() {
     }
     {
         let ctx = egui::Context::default();
-        let mut octet = OctetDrawPanel::new();
+        let mut octet = ChemDrawPanel::new();
         octet.show_right_drawer = false;
         let out = run_two_passes(&ctx, 1280.0, 800.0, |ui| {
             octet.show(ui);
@@ -810,10 +810,10 @@ fn test_scientific_candor_metabolomics_integrative_af_and_octet() {
         }
     }
 
-    // 3. OctetDrawPanel: NaOH/H2O 95% coherent caption + per-molecule Aspirin C9H8O4 (`UI-B10`)
+    // 3. ChemDrawPanel: NaOH/H2O 95% coherent caption + per-molecule Aspirin C9H8O4 (`UI-B10`)
     {
         let ctx = egui::Context::default();
-        let mut octet = OctetDrawPanel::new();
+        let mut octet = ChemDrawPanel::new();
         octet.show_right_drawer = true;
         let (sub_mol0, _, total_mols) =
             extract_active_molecule_subgraph(&octet.scene, &BTreeSet::new(), 0);
@@ -1250,7 +1250,7 @@ fn test_strip_dock_top_k_lists_competing_candidates_and_swaps_side_strip() {
 fn test_r3_small_molecule_1600x757_drawer_fit_and_u10r_obstacle_separation() {
     use nmr_gui::stack1d_panel::InspectorTab1d;
 
-    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     let (tr, rois) = build_showcase_small_molecule_1h_trace();
     let mut stack = Stack1dState::with_traces(vec![tr]);
     stack.ref_trace_idx = 0;
@@ -1426,7 +1426,7 @@ fn test_r3_small_molecule_1600x757_drawer_fit_and_u10r_obstacle_separation() {
 fn test_r8_n4r_small_molecule_1600x900_and_810_all_7_labels_launch_and_refined() {
     use nmr_gui::stack1d_panel::InspectorTab1d;
 
-    let mut octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+    let mut octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
     let (tr, rois) = build_showcase_small_molecule_1h_trace();
     let mut stack = Stack1dState::with_traces(vec![tr]);
     stack.ref_trace_idx = 0;

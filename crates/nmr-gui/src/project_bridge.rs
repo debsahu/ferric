@@ -1,6 +1,6 @@
 //! Workbench state bridge connecting `FerricProject` v1 containers (`nmr_core::project`) and
 //! browser/desktop persistence helpers (`crate::project_io`) to live GUI state
-//! (`WorkbenchSessionState`, `Stack1dState`, and `OctetDrawPanel`).
+//! (`WorkbenchSessionState`, `Stack1dState`, and `ChemDrawPanel`).
 //!
 //! Provenance: Clean-room original implementation of
 //! `docs/specs/25-projects-save-files-and-shareable-starting-points.md`:
@@ -16,16 +16,16 @@
 //!   for every `nmr_core` model that derives `Serialize` / `Deserialize`.
 
 use nmr_core::archive_io::{ArrayCodec, FERRIC_PROJECT_MIME, FERRIC_TEMPLATE_MIME};
+use nmr_core::chem_assign::AutoAssign1DResult;
+use nmr_core::chem_mol::{clean_2d, parse_smiles, BondKind, Molecule};
+use nmr_core::chem_render::{
+    BondOrder, BondStereo, DocumentStyle, JournalStyle, RenderScene, SceneAtom, SceneBond,
+    SceneSpectrum1D,
+};
 use nmr_core::dossier_export::ResidualAudit1D;
 use nmr_core::evidence_graph::{EvidenceGraph, ExperimentKind};
 use nmr_core::multiplet::{MultipletAnalysis, PublicationStyle};
 use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
-use nmr_core::octet_assign::AutoAssign1DResult;
-use nmr_core::octet_mol::{clean_2d, parse_smiles, BondKind, Molecule};
-use nmr_core::octet_render::{
-    BondOrder, BondStereo, DocumentStyle, JournalStyle, RenderScene, SceneAtom, SceneBond,
-    SceneSpectrum1D,
-};
 use nmr_core::project::{
     decode_share_fragment, encode_share_fragment_with_title_mode, load_builtin_starting_point,
     ArrayData, AssetStorage, FerricProject, ProjectKind, ProvenanceEvent, RegenerateRecipe,
@@ -41,7 +41,7 @@ use nmr_core::spectrum::AxisPpm;
 use nmr_core::torsion_db::sha256_hex;
 use serde_json::{json, Map, Value};
 
-use crate::octet_canvas::{NmrViewTab, OctetDrawPanel};
+use crate::chem_canvas::{ChemDrawPanel, NmrViewTab};
 use crate::project_io::{
     format_project_hash_fragment, is_project_filename, is_template_filename,
     parse_project_hash_fragment, URL_FRAGMENT_PREFIX,
@@ -134,7 +134,7 @@ pub struct ShareLinkOutput {
 // Serializable small-molecule workbench snapshot DTOs
 // ---------------------------------------------------------------------------
 
-/// Serializable snapshot of the live small-molecule workbench (`Stack1dState` + `OctetDrawPanel`).
+/// Serializable snapshot of the live small-molecule workbench (`Stack1dState` + `ChemDrawPanel`).
 ///
 /// Bulk 1D intensity vectors (`raw_y`, optional `working_y`, optional `imag`, and optional
 /// non-uniform `ppm` axes) are stored as [`SpectrumAsset`] entries inside `FerricProject::spectra`
@@ -142,7 +142,7 @@ pub struct ShareLinkOutput {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SmallMolSnapshot {
     pub snapshot_version: u32,
-    pub octet: OctetSnapshot,
+    pub octet: ChemCanvasSnapshot,
     pub traces: Vec<Trace1dSnapshot>,
     pub rois: Vec<RoiRegionSnapshot>,
     pub picked_peaks: Vec<Peak1dSnapshot>,
@@ -164,9 +164,9 @@ pub struct SmallMolSnapshot {
     pub overlays: Stack1dOverlayToggles,
 }
 
-/// Serializable chemical structure & prediction state from [`OctetDrawPanel`].
+/// Serializable chemical structure & prediction state from [`ChemDrawPanel`].
 #[derive(Clone, Debug, PartialEq)]
-pub struct OctetSnapshot {
+pub struct ChemCanvasSnapshot {
     pub scene: RenderScene,
     /// Optional publication style (`None` restores `JournalStyle::Acs1996` in compact share links).
     pub style: Option<DocumentStyle>,
@@ -514,7 +514,7 @@ impl SmallMolSnapshot {
     /// Capture small-molecule workbench state together with external [`SpectrumAsset`] payloads.
     pub fn capture(
         stack1d: &Stack1dState,
-        octet: &OctetDrawPanel,
+        octet: &ChemDrawPanel,
         bit_groom_bits: Option<u8>,
     ) -> Result<(Self, Vec<SpectrumAsset>), String> {
         let bit_groom_codec = match bit_groom_bits {
@@ -764,7 +764,7 @@ impl SmallMolSnapshot {
     /// Build a compact recipe/structure-only snapshot suitable for `#p=v1:` URL fragments.
     pub fn compact_for_share_link(
         stack1d: &Stack1dState,
-        octet: &OctetDrawPanel,
+        octet: &ChemDrawPanel,
     ) -> (Self, Vec<SpectrumAsset>) {
         let mut snap = Self::build_snapshot_metadata(stack1d, octet, Vec::new());
         // Strip heavy per-sample curves and large auxiliary tables so fragments stay < 8 KiB.
@@ -857,7 +857,7 @@ impl SmallMolSnapshot {
 
     fn build_snapshot_metadata(
         stack1d: &Stack1dState,
-        octet: &OctetDrawPanel,
+        octet: &ChemDrawPanel,
         traces: Vec<Trace1dSnapshot>,
     ) -> Self {
         let fitted_signals = stack1d
@@ -935,7 +935,7 @@ impl SmallMolSnapshot {
                 || octet.is_prediction_stale());
         Self {
             snapshot_version: SMALL_MOL_SNAPSHOT_VERSION,
-            octet: OctetSnapshot {
+            octet: ChemCanvasSnapshot {
                 scene: octet.scene.clone(),
                 style: Some(octet.style.clone()),
                 name_or_smiles_input: octet.name_or_smiles_input.clone(),
@@ -1135,7 +1135,7 @@ impl SmallMolSnapshot {
         Ok(json!({
             "format": SMALL_MOL_SNAPSHOT_FORMAT,
             "snapshot_version": self.snapshot_version,
-            "octet": octet_val,
+            "chem_canvas": octet_val,
             "traces": traces_val,
             "rois": rois_val,
             "picked_peaks": peaks_val,
@@ -1173,15 +1173,20 @@ impl SmallMolSnapshot {
             ));
         }
 
+        // Equivalent to `#[serde(alias = "octet")]`: accept legacy v0.20.2 `"octet"` snapshots
+        // while newly saved snapshots emit the neutral `"chem_canvas"` key.
         let octet_obj = obj
-            .get("octet")
+            .get("chem_canvas")
+            .or_else(|| obj.get("octet"))
             .and_then(Value::as_object)
-            .ok_or_else(|| "SmallMolSnapshot missing 'octet' object".to_string())?;
+            .ok_or_else(|| {
+                "SmallMolSnapshot missing 'chem_canvas' (or legacy 'octet') object".to_string()
+            })?;
         let scene: RenderScene = serde_json::from_value(
             octet_obj
                 .get("scene")
                 .cloned()
-                .ok_or_else(|| "SmallMolSnapshot.octet missing 'scene'".to_string())?,
+                .ok_or_else(|| "SmallMolSnapshot.chem_canvas missing 'scene'".to_string())?,
         )
         .map_err(|e| format!("failed to parse RenderScene: {e}"))?;
         let style: Option<DocumentStyle> = opt_from_field!(octet_obj, "style");
@@ -1221,7 +1226,7 @@ impl SmallMolSnapshot {
             .map(|a| [a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)])
             .unwrap_or([0.0, 0.0]);
 
-        let octet = OctetSnapshot {
+        let octet = ChemCanvasSnapshot {
             scene,
             style,
             name_or_smiles_input: get_string(octet_obj, "name_or_smiles_input"),
@@ -1453,7 +1458,7 @@ pub fn is_dosy_project(project: &FerricProject) -> bool {
 pub fn capture_project_from_workbench(
     session: &WorkbenchSessionState,
     stack1d: &Stack1dState,
-    octet: &OctetDrawPanel,
+    octet: &ChemDrawPanel,
     opts: &WorkbenchCaptureOptions<'_>,
 ) -> Result<FerricProject, String> {
     capture_project_from_workbench_with_retained(session, stack1d, octet, opts, &[], None)
@@ -1465,7 +1470,7 @@ pub fn capture_project_from_workbench(
 pub fn capture_project_from_workbench_with_retained(
     session: &WorkbenchSessionState,
     stack1d: &Stack1dState,
-    octet: &OctetDrawPanel,
+    octet: &ChemDrawPanel,
     opts: &WorkbenchCaptureOptions<'_>,
     retained_spectra: &[SpectrumAsset],
     retained_small_mol_meta: Option<&Value>,
@@ -1539,7 +1544,7 @@ pub fn apply_project_to_workbench(
     project: &FerricProject,
     session: &mut WorkbenchSessionState,
     stack1d: &mut Stack1dState,
-    octet: &mut OctetDrawPanel,
+    octet: &mut ChemDrawPanel,
 ) -> Result<ProjectLoadSummary, String> {
     if project.schema_version != PROJECT_SCHEMA_VERSION {
         return Err(format!(
@@ -1807,7 +1812,7 @@ pub fn apply_project_to_workbench(
                 .max(1e-12);
             let norm_vals: Vec<f64> = vals.iter().map(|&y| (y / max_y).clamp(-0.2, 1.0)).collect();
             spec.custom_trace =
-                nmr_core::octet_assign::decimate_trace_peak_preserving(ppms, &norm_vals, 1024);
+                nmr_core::chem_assign::decimate_trace_peak_preserving(ppms, &norm_vals, 1024);
         }
     }
     // Restore externalized `scene.spectra_1d[].custom_trace` curves (D1) from binary assets;
@@ -1987,7 +1992,7 @@ pub fn apply_project_to_workbench(
 fn attach_predicted_13c_from_recipe(
     project: &FerricProject,
     stack1d: &mut Stack1dState,
-    octet: &OctetDrawPanel,
+    octet: &ChemDrawPanel,
     summary: &mut ProjectLoadSummary,
 ) {
     let has_13c = stack1d.traces.iter().any(|tr| {
@@ -2055,15 +2060,15 @@ fn attach_predicted_13c_from_recipe(
             .map(|s| s.trim().to_ascii_uppercase())
             .as_deref()
         {
-            Some("13C") | Some("C13") => raw_mhz / nmr_core::octet_assign::C13_TO_H1_LARMOR_RATIO,
+            Some("13C") | Some("C13") => raw_mhz / nmr_core::chem_assign::C13_TO_H1_LARMOR_RATIO,
             Some("1H") | Some("H1") => raw_mhz,
             _ if raw_mhz > 250.0 => raw_mhz,
-            _ => raw_mhz / nmr_core::octet_assign::C13_TO_H1_LARMOR_RATIO,
+            _ => raw_mhz / nmr_core::chem_assign::C13_TO_H1_LARMOR_RATIO,
         }
     } else {
         octet.spectrometer_mhz.max(200.0)
     };
-    match OctetDrawPanel::predict_1d_from_smiles_standalone_with_solvent(
+    match ChemDrawPanel::predict_1d_from_smiles_standalone_with_solvent(
         &smiles, true, proton_mhz, solvent,
     ) {
         Ok((mut spec_13c, _label)) => {
@@ -2102,7 +2107,7 @@ pub fn hydrate_builtin_starting_point(starter_id: &str) -> Result<FerricProject,
 
     match starter_id {
         "small-mol-ethyl-2-acetoxybenzoate" => {
-            let octet = OctetDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+            let octet = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
             let (tr, rois) = build_showcase_small_molecule_1h_trace();
             let mut stack1d = Stack1dState::with_traces(vec![tr]);
             stack1d.ref_trace_idx = 0;
@@ -2158,7 +2163,7 @@ pub fn hydrate_builtin_starting_point(starter_id: &str) -> Result<FerricProject,
             clean_2d(&mut mol);
             let scene = molecule_to_render_scene(&mol);
 
-            let mut octet = OctetDrawPanel::new();
+            let mut octet = ChemDrawPanel::new();
             octet.scene = scene;
             octet.name_or_smiles_input = base.title.clone();
             octet.prediction_solvent = solvent.clone();
@@ -2207,7 +2212,7 @@ pub fn hydrate_builtin_starting_point(starter_id: &str) -> Result<FerricProject,
             Ok(base)
         }
         "blank-small-molecule" => {
-            let mut octet = OctetDrawPanel::new();
+            let mut octet = ChemDrawPanel::new();
             octet.scene = RenderScene::new();
             octet.name_or_smiles_input.clear();
             octet.prediction_solvent = "CDCl3".to_string();
@@ -2242,7 +2247,7 @@ pub fn create_share_link_from_workbench(
     base_url: &str,
     session: &WorkbenchSessionState,
     stack1d: &Stack1dState,
-    octet: &OctetDrawPanel,
+    octet: &ChemDrawPanel,
     title: &str,
     sanitize: bool,
 ) -> Result<ShareLinkOutput, String> {
@@ -2323,6 +2328,7 @@ fn compact_snapshot_json_for_share(val: &mut Value) {
     obj.retain(|k, v| {
         if k == "format"
             || k == "snapshot_version"
+            || k == "chem_canvas"
             || k == "octet"
             || k == "view"
             || k == "overlays"
@@ -2331,8 +2337,13 @@ fn compact_snapshot_json_for_share(val: &mut Value) {
         }
         !is_empty_json_value(v)
     });
-    if let Some(octet) = obj.get_mut("octet").and_then(Value::as_object_mut) {
-        octet.retain(|k, v| k == "scene" || !is_empty_json_value(v));
+    let canvas_key = if obj.contains_key("chem_canvas") {
+        "chem_canvas"
+    } else {
+        "octet"
+    };
+    if let Some(canvas) = obj.get_mut(canvas_key).and_then(Value::as_object_mut) {
+        canvas.retain(|k, v| k == "scene" || !is_empty_json_value(v));
     }
     if let Some(sigs) = obj.get_mut("fitted_signals").and_then(Value::as_array_mut) {
         for sig in sigs {
