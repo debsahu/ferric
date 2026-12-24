@@ -31,6 +31,7 @@ pub mod p22_tools_panel;
 pub mod project_bridge;
 pub mod project_hub_modal;
 pub mod project_io;
+pub mod reaction_panel;
 pub mod relax_panel;
 pub mod session_io;
 pub mod sidechain_widget;

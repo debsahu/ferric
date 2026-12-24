@@ -162,6 +162,9 @@ pub struct SmallMolSnapshot {
     pub expected_formula_protons: Option<usize>,
     pub view: Stack1dViewSnapshot,
     pub overlays: Stack1dOverlayToggles,
+    /// Optional Reaction Monitoring Studio snapshot (`"reaction_monitor"` key).
+    /// Omitted from serialized JSON when `None`; older `.ferric` archives omitting it load cleanly.
+    pub reaction_monitor: Option<Value>,
 }
 
 /// Serializable chemical structure & prediction state from [`ChemDrawPanel`].
@@ -1067,6 +1070,7 @@ impl SmallMolSnapshot {
                 show_params_card: stack1d.show_params_card,
                 show_journal_card: stack1d.show_journal_card,
             },
+            reaction_monitor: None,
         }
     }
 
@@ -1132,7 +1136,7 @@ impl SmallMolSnapshot {
             .map(cross_peak_to_value)
             .collect::<Result<_, _>>()?;
 
-        Ok(json!({
+        let mut map = json!({
             "format": SMALL_MOL_SNAPSHOT_FORMAT,
             "snapshot_version": self.snapshot_version,
             "chem_canvas": octet_val,
@@ -1155,7 +1159,11 @@ impl SmallMolSnapshot {
             "expected_formula_protons": self.expected_formula_protons,
             "view": view_snapshot_to_value(&self.view)?,
             "overlays": overlays_to_value(&self.overlays),
-        }))
+        });
+        if let (Some(rm), Some(obj)) = (self.reaction_monitor.as_ref(), map.as_object_mut()) {
+            obj.insert("reaction_monitor".to_string(), rm.clone());
+        }
+        Ok(map)
     }
 
     /// Deserialize a [`SmallMolSnapshot`] from a JSON [`Value`].
@@ -1369,6 +1377,10 @@ impl SmallMolSnapshot {
             expected_formula_protons: get_usize(obj, "expected_formula_protons"),
             view,
             overlays,
+            reaction_monitor: obj
+                .get("reaction_monitor")
+                .filter(|v| !v.is_null())
+                .cloned(),
         })
     }
 
@@ -1429,6 +1441,49 @@ pub fn collect_non_snapshot_assets(project: &FerricProject) -> Vec<SpectrumAsset
         .filter(|asset| !live_ids.contains(&asset.id))
         .cloned()
         .collect()
+}
+
+/// Retrieve the optional backward-compatible `"reaction_monitor"` snapshot payload
+/// embedded inside a [`FerricProject`], if present.
+pub fn get_project_reaction_monitor_snapshot(project: &FerricProject) -> Option<&Value> {
+    project
+        .small_molecule
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("reaction_monitor"))
+        .filter(|v| !v.is_null())
+}
+
+/// Attach (or clear) the optional backward-compatible `"reaction_monitor"` snapshot payload
+/// inside `project.small_molecule` without breaking older `.ferric` archives that omit it.
+pub fn set_project_reaction_monitor_snapshot(
+    project: &mut FerricProject,
+    snapshot: Option<Value>,
+) -> Result<(), String> {
+    match snapshot {
+        Some(val) => match project.small_molecule.as_mut() {
+            Some(Value::Object(obj)) => {
+                obj.insert("reaction_monitor".to_string(), val);
+            }
+            None => {
+                let mut obj = Map::new();
+                obj.insert("reaction_monitor".to_string(), val);
+                project.small_molecule = Some(Value::Object(obj));
+            }
+            Some(_) => {
+                return Err(
+                    "project.small_molecule is not a JSON object; cannot attach reaction_monitor"
+                        .to_string(),
+                );
+            }
+        },
+        None => {
+            if let Some(Value::Object(obj)) = project.small_molecule.as_mut() {
+                obj.remove("reaction_monitor");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Return `true` when `project` carries a `dosy_synthetic_mixture` recipe or DOSY mixture metadata.
