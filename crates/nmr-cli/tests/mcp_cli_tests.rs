@@ -152,7 +152,7 @@ fn test_cli_mcp_stdio_read_only_and_read_write_subprocess_roundtrip() {
     assert_eq!(lines.len(), 6);
     assert_eq!(lines[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
     let ro_tools = lines[1]["result"]["tools"].as_array().expect("tools");
-    assert_eq!(ro_tools.len(), 25);
+    assert_eq!(ro_tools.len(), 28);
     let prompts = lines[2]["result"]["prompts"].as_array().expect("prompts");
     assert_eq!(prompts.len(), 6);
     assert_eq!(lines[3]["result"]["isError"], false);
@@ -951,4 +951,97 @@ fn test_cli_mcp_p34_read_only_tools_smoke() {
     assert!(lines[2]["result"]["structuredContent"]["residues"][0]["hn"].is_null());
     assert!(lines[2]["result"]["structuredContent"]["residues"][0]["n15"].is_null());
     assert!(lines[2]["result"]["structuredContent"]["residues"][2]["hn"].is_number());
+}
+
+#[test]
+fn test_cli_mcp_phase35_tools_smoke() {
+    let sb = CliSandbox::new("p35_mcp_smoke");
+    let mut child = Command::new(nmrassign_bin())
+        .args([
+            "mcp",
+            "--transport",
+            "stdio",
+            "--root",
+            sb.workspace.to_str().expect("utf8 path"),
+            "--mode",
+            "read-only",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ferric mcp stdio");
+
+    {
+        let stdin = child.stdin.as_mut().expect("child stdin");
+        for req in [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "elucidate_structure_loop",
+                    "arguments": { "demo": true }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "predict_heteronucleus_shifts",
+                    "arguments": { "smiles": "FC(F)(F)c1ccccc1", "nucleus": "19F" }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "conformer_dp4_score",
+                    "arguments": {
+                        "candidates": [
+                            { "id": "A", "h1_shifts_ppm": [4.1, 1.2], "c13_shifts_ppm": [60.4, 14.2] },
+                            { "id": "B", "h1_shifts_ppm": [4.9, 0.6], "c13_shifts_ppm": [51.0, 23.0] }
+                        ],
+                        "exp_h1": [4.12, 1.24],
+                        "exp_c13": [60.5, 14.1],
+                        "mode": "dp4"
+                    }
+                }
+            }),
+        ] {
+            writeln!(stdin, "{}", serde_json::to_string(&req).expect("json")).expect("write line");
+        }
+    }
+
+    let out = child.wait_with_output().expect("wait child");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("parse jsonrpc line"))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["result"]["isError"], false);
+    assert_eq!(
+        lines[0]["result"]["structuredContent"]["synthetic_demo"],
+        true
+    );
+    assert_eq!(lines[1]["result"]["isError"], false);
+    assert_eq!(
+        lines[1]["result"]["structuredContent"]["uncertainty_label"],
+        "literature-estimate ±σ (uncalibrated pre-training)"
+    );
+    assert_eq!(lines[2]["result"]["isError"], false);
+    let sum_p: f64 = lines[2]["result"]["structuredContent"]["probabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .sum();
+    assert!((sum_p - 1.0).abs() <= 1e-12);
 }

@@ -283,7 +283,7 @@ fn test_e2e_stdio_newline_lifecycle_and_all_read_tools() {
 
     // Response 2 (id=3): tools/list
     let tools = lines[2]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 31);
+    assert_eq!(tools.len(), 34);
     for t in tools {
         let tname = t["name"].as_str().unwrap();
         let ro = t["annotations"]["readOnlyHint"].as_bool().unwrap();
@@ -732,7 +732,7 @@ fn test_read_only_denial_vs_read_write_sandboxed_mutation_success() {
     .unwrap();
     let list_val: Value = serde_json::from_str(&list_raw).unwrap();
     let visible_tools = list_val["result"]["tools"].as_array().unwrap();
-    assert_eq!(visible_tools.len(), 25);
+    assert_eq!(visible_tools.len(), 28);
     assert!(visible_tools
         .iter()
         .all(|t| t["annotations"]["readOnlyHint"] == true));
@@ -4073,7 +4073,7 @@ fn test_p34_mcp_read_only_tools_and_sandbox() {
     .expect("tools/list");
     let list_val: Value = serde_json::from_str(&list_raw).unwrap();
     let tools = list_val["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 25);
+    assert_eq!(tools.len(), 28);
     for expected in [
         "protein_plan_starting_point",
         "ensemble_bme_reweight",
@@ -4250,4 +4250,286 @@ fn test_p34_mcp_read_only_tools_and_sandbox() {
         json!({ "sequence": "M1X2" }),
     );
     assert_eq!(coil_bad["result"]["isError"], true);
+}
+
+#[test]
+fn test_phase35_mcp_tools_and_adversarial_guards() {
+    let sb = TempTestSandbox::new("p35_tools");
+    let policy = McpSecurityPolicy::read_only([&sb.workspace])
+        .expect("read_only")
+        .with_hide_write_tools_in_read_only(true);
+    let mut server = McpServer::new(policy);
+
+    let call = |srv: &mut McpServer, name: &str, args: Value| -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        let raw = handle_mcp_json_request(srv, &req.to_string()).expect("response");
+        serde_json::from_str(&raw).expect("valid json")
+    };
+
+    // 1. All 3 Phase 35 tools appear in read-only tools/list with readOnlyHint=true
+    let list_raw = handle_mcp_json_request(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":0,"method":"tools/list"}"#,
+    )
+    .expect("tools/list");
+    let list_val: Value = serde_json::from_str(&list_raw).unwrap();
+    let tools = list_val["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 28);
+    for expected in [
+        "elucidate_structure_loop",
+        "predict_heteronucleus_shifts",
+        "conformer_dp4_score",
+    ] {
+        let found = tools
+            .iter()
+            .find(|t| t["name"] == expected)
+            .unwrap_or_else(|| panic!("missing tool {expected}"));
+        assert_eq!(found["annotations"]["readOnlyHint"], true);
+        assert_eq!(found["annotations"]["destructiveHint"], false);
+        assert_eq!(found["annotations"]["openWorldHint"], false);
+    }
+
+    // 2. elucidate_structure_loop: demo mode labeled synthetic
+    let el_demo = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({ "demo": true, "mhz": 500.0 }),
+    );
+    assert_eq!(el_demo["result"]["isError"], false, "{el_demo}");
+    let dsc = &el_demo["result"]["structuredContent"];
+    assert_eq!(dsc["synthetic_demo"], true);
+    assert_eq!(dsc["mhz"], 500.0);
+    assert!(dsc["source"].as_str().unwrap().contains("synthetic"));
+    assert_eq!(dsc["ranked_candidates"].as_array().unwrap().len(), 4);
+    assert!(!dsc["suggestions"].as_array().unwrap().is_empty());
+
+    // Inline mode: pentavalent nitro accepted + normalized, invalid candidate rejected and surfaced
+    let el_inline = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({
+            "candidates": ["CN(=O)=O", "C(C)(C)(C)(C)C", "BAD_SMILES???"],
+            "observed": {
+                "h1_ppm": [4.33],
+                "c13_ppm": [62.5],
+                "hsqc": []
+            },
+            "solvent": "CDCl3",
+            "acquired_experiments": ["HSQC"]
+        }),
+    );
+    assert_eq!(el_inline["result"]["isError"], false, "{el_inline}");
+    let esc = &el_inline["result"]["structuredContent"];
+    assert_eq!(esc["synthetic_demo"], false);
+    assert_eq!(esc["ranked_candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(esc["rejected_candidates"].as_array().unwrap().len(), 2);
+    assert!(esc["summary_note"].as_str().unwrap().contains("rejected"));
+    let hsqc_sugg = esc["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["experiment"] == "Hsqc")
+        .unwrap();
+    assert_eq!(hsqc_sugg["already_acquired"], true);
+    assert_eq!(hsqc_sugg["information_gain_bits"], 0.0);
+
+    // Adversarial: demo + candidates rejected, network args rejected, bad mhz rejected, empty rejected
+    assert_eq!(
+        call(
+            &mut server,
+            "elucidate_structure_loop",
+            json!({ "demo": true, "candidates": ["CCO"] }),
+        )["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        call(
+            &mut server,
+            "elucidate_structure_loop",
+            json!({ "demo": true, "url": "https://example.com" }),
+        )["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        call(
+            &mut server,
+            "elucidate_structure_loop",
+            json!({ "demo": true, "mhz": -100.0 }),
+        )["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        call(
+            &mut server,
+            "elucidate_structure_loop",
+            json!({ "candidates": [] }),
+        )["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        call(
+            &mut server,
+            "elucidate_structure_loop",
+            json!({
+                "candidates": ["CCO"],
+                "observed": { "h1_ppm": ["NaN"] }
+            }),
+        )["result"]["isError"],
+        true
+    );
+    // Oversized candidate pool rejected
+    let too_many: Vec<&str> = vec!["CCO"; 65];
+    assert_eq!(
+        call(
+            &mut server,
+            "elucidate_structure_loop",
+            json!({ "candidates": too_many }),
+        )["result"]["isError"],
+        true
+    );
+
+    // 3. predict_heteronucleus_shifts: valid multi-nucleus + honest uncertainty metadata
+    let het_all = call(
+        &mut server,
+        "predict_heteronucleus_shifts",
+        json!({ "smiles": "FC(F)(F)c1ccccc1" }),
+    );
+    assert_eq!(het_all["result"]["isError"], false, "{het_all}");
+    let hsc = &het_all["result"]["structuredContent"];
+    assert_eq!(hsc["nucleus"], "all");
+    assert_eq!(hsc["uncertainty_calibrated"], false);
+    assert_eq!(
+        hsc["uncertainty_label"],
+        "literature-estimate ±σ (uncalibrated pre-training)"
+    );
+    assert_eq!(hsc["prediction_count"], 3);
+
+    let het_p = call(
+        &mut server,
+        "predict_heteronucleus_shifts",
+        json!({ "smiles": "OP(=O)(O)O", "nucleus": "31P" }),
+    );
+    assert_eq!(het_p["result"]["isError"], false, "{het_p}");
+    assert_eq!(het_p["result"]["structuredContent"]["prediction_count"], 1);
+
+    // Adversarial: invalid SMILES, unsupported nucleus, network arg, empty smiles
+    assert_eq!(
+        call(
+            &mut server,
+            "predict_heteronucleus_shifts",
+            json!({ "smiles": "" }),
+        )["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        call(
+            &mut server,
+            "predict_heteronucleus_shifts",
+            json!({ "smiles": "FC", "nucleus": "15N" }),
+        )["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        call(
+            &mut server,
+            "predict_heteronucleus_shifts",
+            json!({ "smiles": "FC", "fetch_uniprot": "P0CG48" }),
+        )["result"]["isError"],
+        true
+    );
+
+    // 4. conformer_dp4_score: flat shifts (dp4) and Boltzmann conformers (dp4plus)
+    let dp4_flat = call(
+        &mut server,
+        "conformer_dp4_score",
+        json!({
+            "candidates": [
+                { "id": "iso_A", "h1_shifts_ppm": [4.10, 2.05, 1.25], "c13_shifts_ppm": [171.0, 60.4, 21.0, 14.2] },
+                { "id": "iso_B", "h1_shifts_ppm": [4.80, 2.90, 0.70], "c13_shifts_ppm": [178.0, 52.0, 29.0, 10.0] }
+            ],
+            "exp_h1": [4.12, 2.04, 1.26],
+            "exp_c13": [171.1, 60.3, 21.1, 14.1],
+            "mode": "dp4"
+        }),
+    );
+    assert_eq!(dp4_flat["result"]["isError"], false, "{dp4_flat}");
+    let d4sc = &dp4_flat["result"]["structuredContent"];
+    let probs = d4sc["probabilities"].as_array().unwrap();
+    let sum_p: f64 = probs.iter().map(|v| v.as_f64().unwrap()).sum();
+    assert!((sum_p - 1.0).abs() <= 1e-12, "sum={sum_p}");
+    assert_eq!(d4sc["best_candidate_id"], "iso_A");
+
+    let dp4_conf = call(
+        &mut server,
+        "conformer_dp4_score",
+        json!({
+            "candidates": [
+                {
+                    "id": "conf_A",
+                    "conformers": [
+                        { "energy_kcal_mol": 0.0, "h1_shifts_ppm": [4.10, 1.25], "c13_shifts_ppm": [60.4, 14.2] },
+                        { "energy_kcal_mol": 2.0, "h1_shifts_ppm": [4.40, 1.40], "c13_shifts_ppm": [62.0, 15.0] }
+                    ]
+                },
+                {
+                    "id": "conf_B",
+                    "conformers": [
+                        { "energy_kcal_mol": 0.0, "h1_shifts_ppm": [5.10, 0.50], "c13_shifts_ppm": [50.0, 25.0] }
+                    ]
+                }
+            ],
+            "exp_h1": [4.12, 1.26],
+            "exp_c13": [60.5, 14.3],
+            "mode": "dp4plus",
+            "temp_k": 298.15
+        }),
+    );
+    assert_eq!(dp4_conf["result"]["isError"], false, "{dp4_conf}");
+    let csc = &dp4_conf["result"]["structuredContent"];
+    assert_eq!(csc["mode"], "dp4plus");
+    let csum: f64 = csc["probabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .sum();
+    assert!((csum - 1.0).abs() <= 1e-12, "csum={csum}");
+    assert_eq!(csc["best_candidate_id"], "conf_A");
+    assert_eq!(
+        csc["candidate_diagnostics"][0]["boltzmann_weights"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Adversarial: empty, mismatched lengths, non-positive temp_k, NaN string, network arg, both flat & conformers
+    for bad_args in [
+        json!({ "candidates": [], "exp_h1": [4.0] }),
+        json!({ "candidates": [{ "id": "a", "h1_shifts_ppm": [4.0] }] }),
+        json!({ "candidates": [{ "id": "a", "h1_shifts_ppm": [4.0, 5.0] }], "exp_h1": [4.0] }),
+        json!({ "candidates": [{ "id": "a", "h1_shifts_ppm": [4.0] }], "exp_h1": [4.0], "temp_k": 0.0 }),
+        json!({ "candidates": [{ "id": "a", "h1_shifts_ppm": [4.0] }], "exp_h1": ["NaN"] }),
+        json!({ "candidates": [{ "id": "a", "h1_shifts_ppm": [4.0] }], "exp_h1": [4.0], "mode": "bad" }),
+        json!({ "candidates": [{ "id": "a", "h1_shifts_ppm": [4.0] }], "exp_h1": [4.0], "url": "http://x" }),
+        json!({
+            "candidates": [{
+                "id": "a",
+                "h1_shifts_ppm": [4.0],
+                "conformers": [{ "energy_kcal_mol": 0.0, "h1_shifts_ppm": [4.0] }]
+            }],
+            "exp_h1": [4.0]
+        }),
+    ] {
+        assert_eq!(
+            call(&mut server, "conformer_dp4_score", bad_args.clone())["result"]["isError"],
+            true,
+            "expected error for {bad_args}"
+        );
+    }
 }
