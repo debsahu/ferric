@@ -5548,8 +5548,30 @@ fn r13_general_classes_and_gate_closer_test() {
             "CC(C)(c1ccc(O)cc1)c1ccc(O)cc1",
             "4,4'-(propane-2,2-diyl)diphenol",
         ),
+        ("CCOC(=O)c1ccccc1OC(C)=O", "ethyl 2-(acetyloxy)benzoate"),
+        ("COC(=O)c1ccc(OC(C)=O)cc1", "methyl 4-(acetyloxy)benzoate"),
     ];
     let mut errs = Vec::new();
+    for (name_in, expect_formula) in [
+        ("ethyl 2-acetoxybenzoate", "C11H12O4"),
+        ("ethyl 2-(acetyloxy)benzoate", "C11H12O4"),
+        ("methyl 4-acetoxybenzoate", "C10H10O4"),
+        ("methyl 4-(acetyloxy)benzoate", "C10H10O4"),
+    ] {
+        match iupac_name_to_mol(name_in) {
+            Ok(m) => {
+                let got = hill_formula(&element_counts_of_mol(&m).0);
+                if got != expect_formula {
+                    errs.push(format!(
+                        "parse '{name_in}': got {got}, expected {expect_formula}"
+                    ));
+                } else {
+                    println!("OK R13b PARSE: {name_in} -> {got}");
+                }
+            }
+            Err(e) => errs.push(format!("parse '{name_in}': ERR {e}")),
+        }
+    }
     for (smi, expect_sub) in cases {
         let m = AnalytMol::from_smiles(smi).unwrap();
         match mol_to_iupac_name(&m) {

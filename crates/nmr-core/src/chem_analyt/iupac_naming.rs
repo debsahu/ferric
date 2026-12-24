@@ -1046,7 +1046,7 @@ fn mol_to_iupac_name_inner(raw_mol: &AnalytMol) -> Result<String, String> {
         if let Some(name) = try_name_aryl_ketone(&mol, ring, &adj) {
             return Ok(name);
         }
-        if let Some(name) = try_name_alkyl_benzoate(&mol, ring, &adj) {
+        if let Some(name) = try_name_alkyl_benzoate(&mol, ring, &adj, &stereo) {
             return Ok(name);
         }
         if let Some(name) = try_name_n_aryl_amide(&mol, ring, &adj) {
@@ -4663,6 +4663,78 @@ fn attach_substituent_rec(
             mol.add_bond(AnalytBond::single(target, s));
             attach_substituent_rec(mol, s, "phenyl", depth + 1)?;
         }
+        "formoxy" => {
+            let o1 = mol.add_atom(AnalytAtom::new("O"));
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let o2 = mol.add_atom(AnalytAtom::new("O"));
+            mol.add_bond(AnalytBond::single(target, o1));
+            mol.add_bond(AnalytBond::single(o1, c1));
+            mol.add_bond(AnalytBond::double(c1, o2));
+        }
+        "acetoxy" => {
+            let o1 = mol.add_atom(AnalytAtom::new("O"));
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let o2 = mol.add_atom(AnalytAtom::new("O"));
+            let c2 = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, o1));
+            mol.add_bond(AnalytBond::single(o1, c1));
+            mol.add_bond(AnalytBond::double(c1, o2));
+            mol.add_bond(AnalytBond::single(c1, c2));
+        }
+        "propionyloxy" | "propionoxy" => {
+            let o1 = mol.add_atom(AnalytAtom::new("O"));
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let o2 = mol.add_atom(AnalytAtom::new("O"));
+            let c2 = mol.add_atom(AnalytAtom::new("C"));
+            let c3 = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(target, o1));
+            mol.add_bond(AnalytBond::single(o1, c1));
+            mol.add_bond(AnalytBond::double(c1, o2));
+            mol.add_bond(AnalytBond::single(c1, c2));
+            mol.add_bond(AnalytBond::single(c2, c3));
+        }
+        "butanoyloxy" | "butyryloxy" | "butyroxy" => {
+            let o1 = mol.add_atom(AnalytAtom::new("O"));
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let o2 = mol.add_atom(AnalytAtom::new("O"));
+            mol.add_bond(AnalytBond::single(target, o1));
+            mol.add_bond(AnalytBond::single(o1, c1));
+            mol.add_bond(AnalytBond::double(c1, o2));
+            let mut prev = c1;
+            for _ in 0..3 {
+                let c = mol.add_atom(AnalytAtom::new("C"));
+                mol.add_bond(AnalytBond::single(prev, c));
+                prev = c;
+            }
+        }
+        "pentanoyloxy" | "valeryloxy" | "valeroxy" => {
+            let o1 = mol.add_atom(AnalytAtom::new("O"));
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let o2 = mol.add_atom(AnalytAtom::new("O"));
+            mol.add_bond(AnalytBond::single(target, o1));
+            mol.add_bond(AnalytBond::single(o1, c1));
+            mol.add_bond(AnalytBond::double(c1, o2));
+            let mut prev = c1;
+            for _ in 0..4 {
+                let c = mol.add_atom(AnalytAtom::new("C"));
+                mol.add_bond(AnalytBond::single(prev, c));
+                prev = c;
+            }
+        }
+        "hexanoyloxy" | "caproyloxy" | "caprooxy" => {
+            let o1 = mol.add_atom(AnalytAtom::new("O"));
+            let c1 = mol.add_atom(AnalytAtom::new("C"));
+            let o2 = mol.add_atom(AnalytAtom::new("O"));
+            mol.add_bond(AnalytBond::single(target, o1));
+            mol.add_bond(AnalytBond::single(o1, c1));
+            mol.add_bond(AnalytBond::double(c1, o2));
+            let mut prev = c1;
+            for _ in 0..5 {
+                let c = mol.add_atom(AnalytAtom::new("C"));
+                mol.add_bond(AnalytBond::single(prev, c));
+                prev = c;
+            }
+        }
         _ => {
             if let Some(len) = sub.strip_suffix("yl").and_then(stem_to_length) {
                 let mut prev = target;
@@ -4688,7 +4760,16 @@ fn attach_substituent_rec(
                     prev = c;
                 }
                 mol.add_bond(AnalytBond::single(prev, c0));
-            } else if let Some(len) = sub.strip_suffix("oxy").and_then(stem_to_length) {
+            } else if let Some(len) = sub.strip_suffix("oxy").and_then(|st| {
+                if matches!(
+                    st,
+                    "form" | "acet" | "propion" | "butyr" | "valer" | "capro"
+                ) {
+                    None
+                } else {
+                    stem_to_length(st)
+                }
+            }) {
                 let o = mol.add_atom(AnalytAtom::new("O"));
                 mol.add_bond(AnalytBond::single(target, o));
                 let mut prev = o;
@@ -5748,45 +5829,69 @@ fn try_name_alkyl_benzoate(
     mol: &AnalytMol,
     ring: &[usize],
     adj: &[Vec<(usize, usize)>],
+    stereo: &PerceivedStereo,
 ) -> Option<String> {
     if ring.len() != 6 || !ring.iter().all(|&a| mol.atoms[a].element == "C") {
         return None;
     }
     let rset: HashSet<usize> = ring.iter().copied().collect();
-    let mut exo: Vec<(usize, usize)> = Vec::new();
-    for &ra in ring {
-        for &(nb, _) in &adj[ra] {
-            if !rset.contains(&nb) && mol.atoms[nb].element != "H" {
-                exo.push((ra, nb));
+    let mut est_sites: Vec<(usize, usize, usize, usize)> = Vec::new(); // (pos, co, o_est, c_r)
+    for (pos, &ra) in ring.iter().enumerate() {
+        for &(co, _) in &adj[ra] {
+            if rset.contains(&co) || mol.atoms[co].element != "C" {
+                continue;
+            }
+            let has_dbl_o = adj[co]
+                .iter()
+                .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2);
+            if !has_dbl_o {
+                continue;
+            }
+            if let Some(o_est) = adj[co].iter().find_map(|&(x, bi)| {
+                if x != ra
+                    && mol.atoms[x].element == "O"
+                    && mol.bonds[bi].order == 1
+                    && adj[x].len() == 2
+                {
+                    Some(x)
+                } else {
+                    None
+                }
+            }) {
+                if let Some(c_r) = adj[o_est]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .find(|&x| x != co && mol.atoms[x].element == "C")
+                {
+                    est_sites.push((pos, co, o_est, c_r));
+                }
             }
         }
     }
-    if exo.len() != 1 {
+    if est_sites.len() != 1 {
         return None;
     }
-    let (ra, co) = exo[0];
-    if mol.atoms[co].element != "C" {
-        return None;
-    }
-    let has_dbl_o = adj[co]
-        .iter()
-        .any(|&(x, bi)| mol.atoms[x].element == "O" && mol.bonds[bi].order == 2);
-    let o_est = adj[co].iter().find_map(|&(x, bi)| {
-        if x != ra && mol.atoms[x].element == "O" && mol.bonds[bi].order == 1 && adj[x].len() == 2 {
-            Some(x)
-        } else {
-            None
+    let (anchor, est_co, o_est, c_r) = est_sites[0];
+    let r_est = describe_substituent_ex(mol, c_r, o_est, adj, stereo, 0)?;
+    let mut ring_subs: Vec<(usize, String)> = Vec::new();
+    for (pos, &ra) in ring.iter().enumerate() {
+        for &(nb, _) in &adj[ra] {
+            if rset.contains(&nb) || nb == est_co || mol.atoms[nb].element == "H" {
+                continue;
+            }
+            let sn = describe_substituent_ex(mol, nb, ra, adj, stereo, 0)?;
+            ring_subs.push((pos, sn));
         }
-    })?;
-    if !has_dbl_o {
-        return None;
     }
-    let c_r = adj[o_est]
-        .iter()
-        .map(|&(x, _)| x)
-        .find(|&x| x != co && mol.atoms[x].element == "C")?;
-    let r_len = count_simple_chain(mol, c_r, o_est, adj)?;
-    Some(format!("{}yl benzoate", alkane_stem(r_len)))
+    let est_str = wrap_compound_sub(&r_est);
+    if ring_subs.is_empty() {
+        return Some(format!("{est_str} benzoate"));
+    }
+    let best = best_ring_numbering_from_anchor(6, anchor, &ring_subs);
+    Some(format!(
+        "{est_str} {}benzoate",
+        format_substituent_prefix(&best)
+    ))
 }
 
 fn try_name_n_aryl_amide(
