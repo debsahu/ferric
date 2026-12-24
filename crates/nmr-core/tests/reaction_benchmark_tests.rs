@@ -1001,7 +1001,7 @@ fn gate2c_aicc_common_obs_and_identifiability() {
         .iter()
         .map(|&t| (1.0 - (-k * t).exp() + rng.normal(0.0, 0.005)).max(0.0))
         .collect();
-    let ci_noise: Vec<f64> = (0..n).map(|_| rng.normal(0.0, 0.005).abs()).collect();
+    let ci_noise: Vec<f64> = (0..n).map(|_| rng.normal(0.0, 0.005)).collect();
 
     let phantom_table = TrajectoryTable {
         times_s: times_s.clone(),
@@ -1153,9 +1153,19 @@ fn gate5c_vtna_unequal_loadings() {
         res.best_order,
         res.best_rmse
     );
-    assert!(res.order_uncertainty.is_some());
+    // Also verify noisy multi-loading VTNA produces a finite positive order uncertainty.
+    let noisy_runs = synthesize_vtna_pair(1.0, 0.05, 515);
+    let res_noisy = analyze_vtna(&noisy_runs, &grid).expect("vtna noisy order uncertainty");
+    assert!((res_noisy.best_order - 1.0).abs() < 1e-9);
+    assert!(
+        res_noisy
+            .order_uncertainty
+            .is_some_and(|u| u.is_finite() && u > 0.0),
+        "expected finite positive order_uncertainty on noisy VTNA, got {:?}",
+        res_noisy.order_uncertainty
+    );
     eprintln!(
-        "GATE5C_VTNA_UNEQUAL: best={:.3} uncertainty={:?} rmse={:.3e}",
-        res.best_order, res.order_uncertainty, res.best_rmse
+        "GATE5C_VTNA_UNEQUAL: clean_best={:.3} clean_rmse={:.3e} noisy_best={:.3} noisy_unc={:?}",
+        res.best_order, res.best_rmse, res_noisy.best_order, res_noisy.order_uncertainty
     );
 }
