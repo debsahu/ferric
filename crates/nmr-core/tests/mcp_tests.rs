@@ -283,7 +283,7 @@ fn test_e2e_stdio_newline_lifecycle_and_all_read_tools() {
 
     // Response 2 (id=3): tools/list
     let tools = lines[2]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 25);
+    assert_eq!(tools.len(), 28);
     for t in tools {
         let tname = t["name"].as_str().unwrap();
         let ro = t["annotations"]["readOnlyHint"].as_bool().unwrap();
@@ -732,7 +732,7 @@ fn test_read_only_denial_vs_read_write_sandboxed_mutation_success() {
     .unwrap();
     let list_val: Value = serde_json::from_str(&list_raw).unwrap();
     let visible_tools = list_val["result"]["tools"].as_array().unwrap();
-    assert_eq!(visible_tools.len(), 19);
+    assert_eq!(visible_tools.len(), 22);
     assert!(visible_tools
         .iter()
         .all(|t| t["annotations"]["readOnlyHint"] == true));
