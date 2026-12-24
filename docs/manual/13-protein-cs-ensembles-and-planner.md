@@ -113,8 +113,8 @@ Before any training or validation split is created, `build_p34_bmrb_corpus.py` e
 2. **`HomologFirewall` Clustering**:
    - Uses standard `BLOSUM62` substitution scoring with Gotoh 3-state affine-gap Smith–Waterman local alignment (`gap_open = -11`, `gap_extend = -1`).
    - Links two chains in the union-find cluster graph when **both** `identity >= 0.25` **and** `shorter_cov >= 0.50` (MMseqs2/CD-HIT convention; terminal overhangs are excluded from aligned columns).
-   - **Short-Peptide Filter**: `--min-length` (default `25`) filters ultra-short peptides prior to clustering so spurious short local alignments do not distort cluster boundaries.
-   - **Production-Scale Escape Hatch**: The built-in pure-Python pairwise firewall is exact for small-to-medium validation corpora. For production-scale BMRB/wwPDB corpora (thousands of chains), pre-cluster with an external k-mer-prefiltered tool (`mmseqs easy-cluster` or `cd-hit`) and supply `--external-clusters <tsv>` (with optional `--external-cluster-tool` and `--external-cluster-version` provenance metadata):
+   - **Short-Peptide Filter**: `python3 scripts/build_p34_bmrb_corpus.py --min-length` (default `25`) filters ultra-short peptides prior to clustering so spurious short local alignments do not distort cluster boundaries.
+   - **Production-Scale Escape Hatch**: The built-in pure-Python pairwise firewall is exact for small-to-medium validation corpora. For production-scale BMRB/wwPDB corpora (thousands of chains), pre-cluster with an external k-mer-prefiltered tool (`mmseqs easy-cluster` or `cd-hit`) and supply `python3 scripts/build_p34_bmrb_corpus.py --external-clusters <tsv>` (with optional `python3 scripts/build_p34_bmrb_corpus.py --external-cluster-tool` and `python3 scripts/build_p34_bmrb_corpus.py --external-cluster-version` provenance metadata):
      ```bash
      python3 scripts/build_p34_bmrb_corpus.py --help
      python3 scripts/build_p34_bmrb_corpus.py --self-test

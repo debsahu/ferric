@@ -106,5 +106,5 @@ All three Phase 34 tools are read-only and sandboxed inside configured `allowed_
 ### 6.4 Corpus Builder Flags (`scripts/build_p34_bmrb_corpus.py`)
 
 - Built-in `HomologFirewall` (`BLOSUM62` affine-gap Smith–Waterman, `id >= 0.25` & `shorter_cov >= 0.50`).
-- `--min-length` (default `25`) filters ultra-short peptides before clustering.
-- `--external-clusters` provides the production-scale escape hatch for externally pre-clustered corpora (e.g. `mmseqs easy-cluster` or `cd-hit`).
+- `python3 scripts/build_p34_bmrb_corpus.py --min-length` (default `25`) filters ultra-short peptides before clustering.
+- `python3 scripts/build_p34_bmrb_corpus.py --external-clusters` provides the production-scale escape hatch for externally pre-clustered corpora (e.g. `mmseqs easy-cluster` or `cd-hit`).
