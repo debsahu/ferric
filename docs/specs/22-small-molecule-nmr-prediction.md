@@ -133,7 +133,7 @@ Source file `NMRShiftDB2` (`nmrshiftdb2withsignals.sd`), exported by `crates/nmr
 | Skipped: superatoms / radicals | `0` / `0` | Rejected prior to graph featurization |
 | Skipped: unsupported elements | `1,051` | Heavy atoms outside `{C, N, O, F, P, S, Cl, Br, I, Si, B, Se, As}` |
 | Skipped: disconnected (salts / mixtures) | `1,164` | Multi-component SDF records excluded |
-| Skipped: heavy-atom size out of range | `335` | Requires `2 <= n_heavy <= 64` |
+| Skipped: heavy-atom size out of range | `335` | Historical `v0.19.0`–`v0.19.2` cap `2 <= n_heavy <= 64` *(lifted to default `128` with `--max-heavy-atoms` up to `512` in `v0.19.3`+)* |
 | Total spectra encountered | `60,537` | Multi-spectrum SDF records unpacked individually |
 | **Rejected: flagged as calculated** | **`8,302`** | Any spectrum with `Program`, `NMRProgram`, `NMRMethod`, `NMRBasisSet`, `GeomMethod`, or `GeomBasisSet` tags strictly excluded (`0` flagged as calculated exported) |
 | Rejected: invalid solvent / no assigned shifts | `0` / `7` | `"Unreported"` / `"Unknown"` / omitted solvent mapped to `Other` (`6`) |
