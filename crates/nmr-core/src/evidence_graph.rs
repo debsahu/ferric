@@ -17,6 +17,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::chem_assign::{is_carbon_nucleus, AutoAssign1DResult};
+use crate::reaction_monitor::{
+    emit_drift_to_evidence_graph, MultiModalityKind, MultiModalitySlot, ReactionAnalysisSummary,
+};
 
 /// Supported 1D and 2D NMR experiment categories in an auditable evidence graph.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -201,6 +204,8 @@ pub struct EvidenceGraph {
     pub targets: Vec<MolecularTarget>,
     pub links: Vec<AssignmentLink>,
     pub alternative_sets: Vec<AssignmentAlternativeSet>,
+    #[serde(default)]
+    pub multi_modality: Vec<MultiModalitySlot>,
 }
 
 impl Default for EvidenceGraph {
@@ -221,6 +226,7 @@ impl EvidenceGraph {
             targets: Vec::new(),
             links: Vec::new(),
             alternative_sets: Vec::new(),
+            multi_modality: Vec::new(),
         }
     }
 
@@ -253,6 +259,15 @@ impl EvidenceGraph {
             "alternative_set",
             &mut errors,
         );
+        collect_unique_ids(
+            self.multi_modality.iter().map(|m| m.id.as_str()),
+            "multi_modality",
+            &mut errors,
+        );
+
+        for slot in &self.multi_modality {
+            validate_multi_modality_slot(slot, &mut errors);
+        }
 
         for obs in &self.observations {
             validate_anchor(&obs.id, &obs.anchor, &mut errors);
@@ -532,6 +547,49 @@ impl EvidenceGraph {
         if let Err(mut errs) = self.validate() {
             self.alternative_sets.pop();
             return Err(errs.remove(0));
+        }
+        Ok(())
+    }
+
+    /// Add an orthogonal multi-modality evidence slot and validate uniqueness and finiteness atomically.
+    pub fn add_multi_modality_slot(
+        &mut self,
+        slot: MultiModalitySlot,
+    ) -> Result<(), EvidenceGraphError> {
+        self.multi_modality.push(slot);
+        if let Err(mut errs) = self.validate() {
+            self.multi_modality.pop();
+            return Err(errs.remove(0));
+        }
+        Ok(())
+    }
+
+    /// Idempotently attach a [`ReactionAnalysisSummary`] (significant drift observations and
+    /// multi-modality evidence slots) to this graph. Rolls back atomically on validation error.
+    pub fn attach_reaction_summary(
+        &mut self,
+        summary: &ReactionAnalysisSummary,
+    ) -> Result<(), Vec<EvidenceGraphError>> {
+        let orig_obs_len = self.observations.len();
+        let orig_mm_len = self.multi_modality.len();
+        let existing_mm_ids: BTreeSet<String> =
+            self.multi_modality.iter().map(|m| m.id.clone()).collect();
+
+        if let Err(msg) = emit_drift_to_evidence_graph(&summary.drift, self) {
+            self.observations.truncate(orig_obs_len);
+            return Err(vec![err("REACTION_DRIFT_ERROR", msg)]);
+        }
+
+        for slot in &summary.multi_modality {
+            if !existing_mm_ids.contains(&slot.id) {
+                self.multi_modality.push(slot.clone());
+            }
+        }
+
+        if let Err(errs) = self.validate() {
+            self.observations.truncate(orig_obs_len);
+            self.multi_modality.truncate(orig_mm_len);
+            return Err(errs);
         }
         Ok(())
     }
@@ -979,6 +1037,96 @@ fn validate_anchor(obs_id: &str, anchor: &SpectralAnchor, errors: &mut Vec<Evide
                 errors.push(err(
                     "INVALID_ANCHOR_2D",
                     format!("observation '{obs_id}' has invalid CrossPeak2D anchor"),
+                ));
+            }
+        }
+    }
+}
+
+fn validate_multi_modality_slot(slot: &MultiModalitySlot, errors: &mut Vec<EvidenceGraphError>) {
+    match &slot.evidence {
+        MultiModalityKind::MsHrms {
+            mz,
+            mass_error_ppm,
+            isotope_pattern_score,
+            ..
+        } => {
+            if !mz.is_finite() || *mz <= 0.0 {
+                errors.push(err(
+                    "INVALID_MULTI_MODALITY",
+                    format!("multi_modality '{}' has invalid MsHrms mz={mz}", slot.id),
+                ));
+            }
+            if mass_error_ppm.is_some_and(|v| !v.is_finite()) {
+                errors.push(err(
+                    "INVALID_MULTI_MODALITY",
+                    format!(
+                        "multi_modality '{}' has non-finite MsHrms mass_error_ppm",
+                        slot.id
+                    ),
+                ));
+            }
+            if isotope_pattern_score.is_some_and(|v| !v.is_finite() || v < 0.0) {
+                errors.push(err(
+                    "INVALID_MULTI_MODALITY",
+                    format!(
+                        "multi_modality '{}' has invalid MsHrms isotope_pattern_score",
+                        slot.id
+                    ),
+                ));
+            }
+        }
+        MultiModalityKind::IrBand {
+            wavenumber_cm1,
+            relative_intensity,
+            ..
+        } => {
+            if !wavenumber_cm1.is_finite() || *wavenumber_cm1 <= 0.0 {
+                errors.push(err(
+                    "INVALID_MULTI_MODALITY",
+                    format!(
+                        "multi_modality '{}' has invalid IrBand wavenumber_cm1={wavenumber_cm1}",
+                        slot.id
+                    ),
+                ));
+            }
+            if relative_intensity.is_some_and(|v| !v.is_finite() || v < 0.0) {
+                errors.push(err(
+                    "INVALID_MULTI_MODALITY",
+                    format!(
+                        "multi_modality '{}' has invalid IrBand relative_intensity",
+                        slot.id
+                    ),
+                ));
+            }
+        }
+        MultiModalityKind::LcUvPeak {
+            retention_time_min,
+            wavelength_nm,
+            area_pct,
+        } => {
+            if !retention_time_min.is_finite() || *retention_time_min < 0.0 {
+                errors.push(err(
+                    "INVALID_MULTI_MODALITY",
+                    format!(
+                        "multi_modality '{}' has invalid LcUvPeak retention_time_min={retention_time_min}",
+                        slot.id
+                    ),
+                ));
+            }
+            if wavelength_nm.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+                errors.push(err(
+                    "INVALID_MULTI_MODALITY",
+                    format!(
+                        "multi_modality '{}' has invalid LcUvPeak wavelength_nm",
+                        slot.id
+                    ),
+                ));
+            }
+            if area_pct.is_some_and(|v| !v.is_finite() || !(0.0..=100.0).contains(&v)) {
+                errors.push(err(
+                    "INVALID_MULTI_MODALITY",
+                    format!("multi_modality '{}' has invalid LcUvPeak area_pct", slot.id),
                 ));
             }
         }
