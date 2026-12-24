@@ -5784,3 +5784,498 @@ fn t32_5_iupac_polyenes_alkanoyloxy_disulfanes_and_style_test() {
         errs.join("\n")
     );
 }
+
+#[test]
+fn r2_verdict_items_1_4_5_6_7_regressions() {
+    let ens_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Ensemble,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+
+    // --- Item 1: Deuterated molecules match protiated shifts across all predictors ---
+    let cd3oh = AnalytMol::from_smiles("[2H]C([2H])([2H])O").unwrap();
+    let ch3oh = AnalytMol::from_smiles("CO").unwrap();
+    for (label, opts) in [("Ensemble", &ens_opts), ("Additivity", &add_opts)] {
+        let c_d = try_predict_nmr_with_options_and_scaffolds(
+            &cd3oh,
+            NmrNucleus::C13,
+            Some("CDCl3"),
+            opts,
+            None,
+        )
+        .unwrap();
+        let c_h = try_predict_nmr_with_options_and_scaffolds(
+            &ch3oh,
+            NmrNucleus::C13,
+            Some("CDCl3"),
+            opts,
+            None,
+        )
+        .unwrap();
+        assert!(
+            (c_d.signals[0].shift_ppm - c_h.signals[0].shift_ppm).abs() < 0.5,
+            "CD3OH {label} 13C ({:.2}) != CH3OH ({:.2})",
+            c_d.signals[0].shift_ppm,
+            c_h.signals[0].shift_ppm
+        );
+    }
+
+    // CH3CD2OH: CH3 1H matches CH3CH2OH (~1.22 ppm), OH (~2.45 ppm, NOT 4.78 ppm), CD2 absent in 1H.
+    let ch3cd2oh = AnalytMol::from_smiles("CC([2H])([2H])O").unwrap();
+    let etoh = AnalytMol::from_smiles("CCO").unwrap();
+    let h_cd2 = try_predict_nmr_with_options_and_scaffolds(
+        &ch3cd2oh,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &ens_opts,
+        None,
+    )
+    .unwrap();
+    let h_etoh = try_predict_nmr_with_options_and_scaffolds(
+        &etoh,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &ens_opts,
+        None,
+    )
+    .unwrap();
+    let etoh_ch3 = h_etoh.signals.iter().find(|s| s.nuclei == 3).unwrap();
+    let etoh_oh = h_etoh.signals.iter().find(|s| s.broad).unwrap();
+    let cd2_ch3 = h_cd2.signals.iter().find(|s| s.nuclei == 3).unwrap();
+    let cd2_oh = h_cd2.signals.iter().find(|s| s.broad).unwrap();
+    assert!(
+        (cd2_ch3.shift_ppm - etoh_ch3.shift_ppm).abs() < 0.05,
+        "CH3CD2OH CH3 1H ({:.2}) != EtOH CH3 ({:.2})",
+        cd2_ch3.shift_ppm,
+        etoh_ch3.shift_ppm
+    );
+    assert!(
+        (cd2_oh.shift_ppm - etoh_oh.shift_ppm).abs() < 0.05 && cd2_oh.shift_ppm < 3.5,
+        "CH3CD2OH OH 1H ({:.2}) != EtOH OH ({:.2})",
+        cd2_oh.shift_ppm,
+        etoh_oh.shift_ppm
+    );
+    assert_eq!(
+        h_cd2.signals.len(),
+        2,
+        "CH3CD2OH should only emit CH3 and OH 1H signals, got {:?}",
+        h_cd2.signals
+    );
+
+    // EtOD: CH2 13C ~58.3 (NOT 71.7), CH2 1H ~3.66 (NOT 4.07), no OD 1H signal.
+    let etod = AnalytMol::from_smiles("CCO[2H]").unwrap();
+    let c_etod = try_predict_nmr_with_options_and_scaffolds(
+        &etod,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &ens_opts,
+        None,
+    )
+    .unwrap();
+    let c_etoh = try_predict_nmr_with_options_and_scaffolds(
+        &etoh,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &ens_opts,
+        None,
+    )
+    .unwrap();
+    assert!(
+        (c_etod.signals[0].shift_ppm - c_etoh.signals[0].shift_ppm).abs() < 0.05
+            && c_etod.signals[0].shift_ppm < 62.0,
+        "EtOD CH2 13C ({:.2}) != EtOH ({:.2})",
+        c_etod.signals[0].shift_ppm,
+        c_etoh.signals[0].shift_ppm
+    );
+    let h_etod = try_predict_nmr_with_options_and_scaffolds(
+        &etod,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &ens_opts,
+        None,
+    )
+    .unwrap();
+    let etod_ch2 = h_etod.signals.iter().find(|s| s.nuclei == 2).unwrap();
+    let etoh_ch2 = h_etoh.signals.iter().find(|s| s.nuclei == 2).unwrap();
+    assert!(
+        (etod_ch2.shift_ppm - etoh_ch2.shift_ppm).abs() < 0.05 && etod_ch2.shift_ppm < 3.9,
+        "EtOD CH2 1H ({:.2}) != EtOH CH2 ({:.2})",
+        etod_ch2.shift_ppm,
+        etoh_ch2.shift_ppm
+    );
+    assert!(
+        !h_etod.signals.iter().any(|s| s.broad),
+        "EtOD must not emit an OD 1H signal"
+    );
+
+    // DMSO-d6 13C ~39.5 (NOT 71.2)
+    let dmso_d6 = AnalytMol::from_smiles("[2H]C([2H])([2H])S(=O)C([2H])([2H])[2H]").unwrap();
+    let dmso = AnalytMol::from_smiles("CS(=O)C").unwrap();
+    let c_dmso_d6 = try_predict_nmr_with_options_and_scaffolds(
+        &dmso_d6,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &ens_opts,
+        None,
+    )
+    .unwrap();
+    let c_dmso = try_predict_nmr_with_options_and_scaffolds(
+        &dmso,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &ens_opts,
+        None,
+    )
+    .unwrap();
+    assert!(
+        (c_dmso_d6.signals[0].shift_ppm - c_dmso.signals[0].shift_ppm).abs() < 0.05
+            && (c_dmso_d6.signals[0].shift_ppm - 39.5).abs() < 5.0,
+        "DMSO-d6 13C ({:.2}) != DMSO ({:.2})",
+        c_dmso_d6.signals[0].shift_ppm,
+        c_dmso.signals[0].shift_ppm
+    );
+
+    // acetone-d6 C=O ~206.7 (NOT 190.0), CD3 ~29.9 (NOT 57.0), 1H empty
+    let ace_d6 = AnalytMol::from_smiles("[2H]C([2H])([2H])C(=O)C([2H])([2H])[2H]").unwrap();
+    let ace = AnalytMol::from_smiles("CC(=O)C").unwrap();
+    let (c_ace_d6, h_ace_d6) =
+        predict_nmr_both_with_options_and_scaffolds(&ace_d6, Some("CDCl3"), &ens_opts, None);
+    let c_ace = try_predict_nmr_with_options_and_scaffolds(
+        &ace,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &ens_opts,
+        None,
+    )
+    .unwrap();
+    assert!(
+        (c_ace_d6.signals[0].shift_ppm - c_ace.signals[0].shift_ppm).abs() < 0.05
+            && c_ace_d6.signals[0].shift_ppm > 200.0,
+        "acetone-d6 C=O 13C ({:.2}) != acetone ({:.2})",
+        c_ace_d6.signals[0].shift_ppm,
+        c_ace.signals[0].shift_ppm
+    );
+    assert!(
+        (c_ace_d6.signals[1].shift_ppm - c_ace.signals[1].shift_ppm).abs() < 0.05
+            && c_ace_d6.signals[1].shift_ppm < 35.0,
+        "acetone-d6 CD3 13C ({:.2}) != acetone ({:.2})",
+        c_ace_d6.signals[1].shift_ppm,
+        c_ace.signals[1].shift_ppm
+    );
+    assert!(h_ace_d6.signals.is_empty(), "acetone-d6 has no 1H signals");
+    assert_eq!(
+        acs_report_text(&h_ace_d6, 400.0, "CDCl3"),
+        "¹H NMR (400 MHz, CDCl3): no ¹H signals."
+    );
+
+    // ethyl-1,1-d2 acetate OCD2 ~60.4 (NOT 87.8)
+    let etoac_d2 = AnalytMol::from_smiles("CC(=O)OC([2H])([2H])C").unwrap();
+    let etoac = AnalytMol::from_smiles("CC(=O)OCC").unwrap();
+    let c_ea_d2 = try_predict_nmr_with_options_and_scaffolds(
+        &etoac_d2,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &ens_opts,
+        None,
+    )
+    .unwrap();
+    let c_ea = try_predict_nmr_with_options_and_scaffolds(
+        &etoac,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &ens_opts,
+        None,
+    )
+    .unwrap();
+    assert_eq!(c_ea_d2.signals.len(), c_ea.signals.len());
+    for (sd, sh) in c_ea_d2.signals.iter().zip(c_ea.signals.iter()) {
+        assert!(
+            (sd.shift_ppm - sh.shift_ppm).abs() < 0.05,
+            "ethyl-1,1-d2 acetate 13C ({:.2}) != EtOAc ({:.2})",
+            sd.shift_ppm,
+            sh.shift_ppm
+        );
+    }
+
+    // C6H5D & C6D6 13C ~128.4 matching C6H6
+    let bz = AnalytMol::from_smiles("c1ccccc1").unwrap();
+    let c6h5d = AnalytMol::from_smiles("[2H]c1ccccc1").unwrap();
+    let c6d6 = AnalytMol::from_smiles("[2H]c1c([2H])c([2H])c([2H])c([2H])c1[2H]").unwrap();
+    let c_bz = try_predict_nmr_with_options_and_scaffolds(
+        &bz,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &ens_opts,
+        None,
+    )
+    .unwrap();
+    for (name, m) in [("C6H5D", &c6h5d), ("C6D6", &c6d6)] {
+        let c_m = try_predict_nmr_with_options_and_scaffolds(
+            m,
+            NmrNucleus::C13,
+            Some("CDCl3"),
+            &ens_opts,
+            None,
+        )
+        .unwrap();
+        assert!(
+            (c_m.signals[0].shift_ppm - c_bz.signals[0].shift_ppm).abs() < 0.05
+                && (c_m.signals[0].shift_ppm - 128.4).abs() < 2.0,
+            "{name} 13C ({:.2}) != C6H6 ({:.2})",
+            c_m.signals[0].shift_ppm,
+            c_bz.signals[0].shift_ppm
+        );
+    }
+    let h_c6h5d = try_predict_nmr_with_options_and_scaffolds(
+        &c6h5d,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &ens_opts,
+        None,
+    )
+    .unwrap();
+    assert_eq!(h_c6h5d.signals.iter().map(|s| s.nuclei).sum::<usize>(), 5);
+    let h_c6d6 = try_predict_nmr_with_options_and_scaffolds(
+        &c6d6,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &ens_opts,
+        None,
+    )
+    .unwrap();
+    assert!(h_c6d6.signals.is_empty());
+
+    // --- Item 4: J-coupling & multiplicity regressions ---
+    let predict_h1 = |smi: &str| {
+        let m = AnalytMol::from_smiles(smi).unwrap();
+        try_predict_nmr_with_options_and_scaffolds(
+            &m,
+            NmrNucleus::H1,
+            Some("CDCl3"),
+            &ens_opts,
+            None,
+        )
+        .unwrap()
+    };
+
+    // Alkanal sp3-CH–CHO ³J ≈ 2.5–2.9 Hz
+    let acetald = predict_h1("CC=O");
+    let cho = acetald.signals.iter().find(|s| s.shift_ppm > 9.0).unwrap();
+    assert_eq!(multiplicity_string(cho), "q");
+    assert!(
+        (2.4..=3.0).contains(&cho.couplings[0].j_hz),
+        "acetaldehyde CHO J = {}",
+        cho.couplings[0].j_hz
+    );
+
+    let propanal = predict_h1("CCC=O");
+    let prop_ch2 = propanal
+        .signals
+        .iter()
+        .find(|s| s.nuclei == 2 && s.group_label == "CH2")
+        .unwrap();
+    assert_eq!(multiplicity_string(prop_ch2), "qd");
+    assert!((prop_ch2.couplings[0].j_hz - 7.0).abs() < 0.3);
+    assert!((prop_ch2.couplings[1].j_hz - 2.5).abs() < 0.4);
+
+    for (name, smi) in [("pentanal", "CCCCC=O"), ("hexanal", "CCCCCC=O")] {
+        let p = predict_h1(smi);
+        let alpha = p
+            .signals
+            .iter()
+            .find(|s| s.group_label == "CH2" && s.shift_ppm > 2.0)
+            .unwrap();
+        assert_eq!(
+            multiplicity_string(alpha),
+            "td",
+            "{name} alpha-CH2 multiplicity"
+        );
+        assert!((alpha.couplings[0].j_hz - 7.0).abs() < 0.3);
+        assert!((alpha.couplings[1].j_hz - 2.5).abs() < 0.4);
+    }
+
+    let i_pentanal = predict_h1("CC(C)CC=O");
+    let ip_ch2 = i_pentanal
+        .signals
+        .iter()
+        .find(|s| s.group_label == "CH2")
+        .unwrap();
+    assert_eq!(multiplicity_string(ip_ch2), "dd");
+    assert!((ip_ch2.couplings[0].j_hz - 7.0).abs() < 0.3);
+    assert!((ip_ch2.couplings[1].j_hz - 2.5).abs() < 0.4);
+
+    // Acrolein sp2-CH–CHO stays large (~6.8–7.7 Hz)
+    let acrolein = predict_h1("C=CC=O");
+    let acr_cho = acrolein.signals.iter().find(|s| s.shift_ppm > 9.0).unwrap();
+    assert!(
+        (6.5..=7.8).contains(&acr_cho.couplings[0].j_hz),
+        "acrolein CHO J = {}",
+        acr_cho.couplings[0].j_hz
+    );
+
+    // 5-membered heteroaromatics: furan, thiophene, pyrrole, 2-methylfuran, 2-methylthiophene,
+    // indole, benzofuran, benzothiophene, N-methylpyrazole, N-methylimidazole
+    let furan = predict_h1("c1ccoc1");
+    let fur_beta = furan
+        .signals
+        .iter()
+        .find(|s| multiplicity_string(s) == "dd")
+        .expect("furan beta-H must be dd");
+    assert!((fur_beta.couplings[0].j_hz - 3.3).abs() < 0.2);
+    assert!((fur_beta.couplings[1].j_hz - 1.8).abs() < 0.2);
+
+    let thio = predict_h1("c1ccsc1");
+    let thio_beta = thio
+        .signals
+        .iter()
+        .find(|s| multiplicity_string(s) == "dd")
+        .expect("thiophene beta-H must be dd");
+    assert!((thio_beta.couplings[0].j_hz - 4.9).abs() < 0.2);
+    assert!((thio_beta.couplings[1].j_hz - 3.5).abs() < 0.2);
+
+    let pyrr = predict_h1("c1cc[nH]c1");
+    let pyrr_beta = pyrr
+        .signals
+        .iter()
+        .find(|s| multiplicity_string(s) == "dd")
+        .expect("pyrrole beta-H must be dd");
+    assert!((pyrr_beta.couplings[0].j_hz - 3.5).abs() < 0.2);
+    assert!((pyrr_beta.couplings[1].j_hz - 2.6).abs() < 0.2);
+
+    let me_fur = predict_h1("Cc1ccco1");
+    assert!(
+        me_fur.signals.iter().any(|s| multiplicity_string(s) == "dd"
+            && (s.couplings[0].j_hz - 3.3).abs() < 0.2
+            && (s.couplings[1].j_hz - 1.8).abs() < 0.2),
+        "2-methylfuran H4 must be dd (3.3, 1.8 Hz)"
+    );
+    let me_thio = predict_h1("Cc1cccs1");
+    assert!(
+        me_thio
+            .signals
+            .iter()
+            .any(|s| multiplicity_string(s) == "dd"
+                && (s.couplings[0].j_hz - 4.9).abs() < 0.2
+                && (s.couplings[1].j_hz - 3.5).abs() < 0.2),
+        "2-methylthiophene H4 must be dd (4.9, 3.5 Hz)"
+    );
+
+    let n_me_imid = predict_h1("Cn1ccnc1");
+    assert!(
+        n_me_imid
+            .signals
+            .iter()
+            .any(|s| !s.couplings.is_empty() && s.couplings[0].j_hz < 2.0),
+        "N-methylimidazole H4/H5 must have small 5-ring J"
+    );
+    let n_me_pyr = predict_h1("Cn1cccn1");
+    assert!(
+        n_me_pyr
+            .signals
+            .iter()
+            .any(|s| !s.couplings.is_empty() && s.couplings[0].j_hz < 3.0),
+        "N-methylpyrazole ring protons must have small 5-ring J"
+    );
+
+    for (name, smi, exp_j) in [
+        ("indole", "c1ccc2[nH]ccc2c1", 2.6),
+        ("benzofuran", "c1ccc2occc2c1", 1.8),
+        ("benzothiophene", "c1ccc2sccc2c1", 4.9),
+    ] {
+        let p = predict_h1(smi);
+        assert!(
+            p.signals
+                .iter()
+                .any(|s| s.couplings.iter().any(|c| (c.j_hz - exp_j).abs() < 0.2)),
+            "{name} H2-H3 must have small 5-ring J ≈ {exp_j} Hz, got {:?}",
+            p.signals
+                .iter()
+                .map(|s| (s.shift_ppm, &s.couplings))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // (E)-crotonic acid trans ³J = 15.5 Hz
+    let crotonic = predict_h1("C/C=C/C(=O)O");
+    assert!(
+        crotonic
+            .signals
+            .iter()
+            .any(|s| s.couplings.iter().any(|c| (c.j_hz - 15.5).abs() < 1e-6)),
+        "(E)-crotonic acid must have 15.5 Hz 3J_trans"
+    );
+
+    // --- Item 5: Bracketed isotope Hill formula in both mass_props & chem_mol::graph ---
+    for (smi, exp) in [
+        ("C[13C](=O)O", "C[13C]H4O2"),
+        ("[15NH4+].[Cl-]", "ClH4[15N]"),
+        ("C[13CH2]O", "C[13C]H6O"),
+        ("[2H]c1c([2H])c([2H])c([2H])c([2H])c1[2H]", "C6D6"),
+    ] {
+        let am = AnalytMol::from_smiles(smi).unwrap();
+        assert_eq!(
+            hill_formula(&element_counts_of_mol(&am).0),
+            exp,
+            "mass_props hill_formula({smi})"
+        );
+        let gm = nmr_core::chem_mol::parse_smiles(smi).unwrap();
+        assert_eq!(gm.hill_formula(), exp, "chem_mol hill_formula({smi})");
+    }
+
+    // --- Item 6: RDBE for monovalent alkali metal salts ---
+    let na_oac = AnalytMol::from_smiles("[Na+].CC(=O)[O-]").unwrap();
+    let props_na = compute_phys_chem_props(&na_oac).unwrap();
+    assert!(
+        (props_na.rdbe - 1.0).abs() < 1e-9,
+        "sodium acetate RDBE = {}, expected 1.0",
+        props_na.rdbe
+    );
+    let libh4 = AnalytMol::from_smiles("[Li+].[BH4-]").unwrap();
+    let props_li = compute_phys_chem_props(&libh4).unwrap();
+    assert!(
+        (props_li.rdbe - (-1.0)).abs() < 1e-9,
+        "LiBH4 RDBE = {}, expected -1.0",
+        props_li.rdbe
+    );
+
+    // --- Item 7: Xe/Kr/Rn masses, LiBH4 1H signal, empty ACS report formatting ---
+    let xe = AnalytMol::from_smiles("[Xe]").unwrap();
+    let xe_props = compute_phys_chem_props(&xe).unwrap();
+    assert!((xe_props.molecular_weight - 131.293).abs() < 0.01);
+    assert!((xe_props.monoisotopic_mass - 131.904_155).abs() < 1e-4);
+    assert!(average_atomic_mass("Kr").unwrap() > 83.7);
+    assert!(average_atomic_mass("Rn").unwrap() > 220.0);
+
+    let h_libh4 = try_predict_nmr_with_options_and_scaffolds(
+        &libh4,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &ens_opts,
+        None,
+    )
+    .unwrap();
+    assert_eq!(h_libh4.signals.len(), 1, "LiBH4 must emit a B-H 1H signal");
+    assert_eq!(h_libh4.signals[0].nuclei, 4);
+    assert_eq!(h_libh4.signals[0].group_label, "BH4");
+    assert!(!acs_report_text(&h_libh4, 400.0, "CDCl3").contains("δ ."));
+
+    let cdcl3 = AnalytMol::from_smiles("ClC(Cl)(Cl)[2H]").unwrap();
+    let h_cdcl3 = try_predict_nmr_with_options_and_scaffolds(
+        &cdcl3,
+        NmrNucleus::H1,
+        Some("CDCl3"),
+        &ens_opts,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        acs_report_text(&h_cdcl3, 400.0, "CDCl3"),
+        "¹H NMR (400 MHz, CDCl3): no ¹H signals."
+    );
+}

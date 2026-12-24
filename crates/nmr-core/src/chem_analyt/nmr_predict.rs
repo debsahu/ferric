@@ -410,8 +410,30 @@ pub struct TopologicalEnv {
     pub from_mol: Vec<usize>,
 }
 
-fn is_protium_atom(el: &str, iso: Option<u16>) -> bool {
-    el == "H" && iso.is_none_or(|v| v == 1)
+fn is_hydrogen_isotope_atom(el: &str) -> bool {
+    matches!(el, "H" | "D" | "T")
+}
+
+fn has_non_protium_h(mol: &AnalytMol) -> bool {
+    mol.atoms.iter().any(|a| {
+        matches!(a.element.as_str(), "D" | "T")
+            || (a.element == "H" && a.isotope.is_some_and(|v| v != 1))
+    })
+}
+
+/// Clone `mol` with all hydrogen isotopes (`D`, `T`, `[2H]`, `[3H]`, etc.) collapsed to
+/// protium (`element = "H"`, `isotope = None`) so topological perception, HOSE codes,
+/// additivity, and the GNN treat isotopologues identically to their protiated analogs.
+/// Atom indices are preserved 1-to-1 with `mol`.
+fn collapse_h_isotopes(mol: &AnalytMol) -> AnalytMol {
+    let mut out = mol.clone();
+    for a in &mut out.atoms {
+        if is_hydrogen_isotope_atom(&a.element) {
+            a.element = "H".to_string();
+            a.isotope = None;
+        }
+    }
+    out
 }
 
 fn is_metal_like(el: &str) -> bool {
@@ -485,16 +507,22 @@ fn iterative_tarjan_bridges(n: usize, bonds: &[AnalytBond]) -> Vec<bool> {
 }
 
 pub fn perceive_topological_env(mol: &AnalytMol) -> TopologicalEnv {
+    let prot_cow: std::borrow::Cow<'_, AnalytMol> = if has_non_protium_h(mol) {
+        std::borrow::Cow::Owned(collapse_h_isotopes(mol))
+    } else {
+        std::borrow::Cow::Borrowed(mol)
+    };
+    let mol = prot_cow.as_ref();
     let (raw_arom_atoms, _) = mol.perceive_aromaticity_flags();
 
-    // 1. Heavy-atom graph normalization: drop protium (H without isotope or isotope == 1).
+    // 1. Heavy-atom graph normalization: drop all hydrogen isotopes (collapsed to protium above).
     let mut to_heavy: Vec<Option<usize>> = vec![None; mol.atoms.len()];
     let mut from_mol: Vec<usize> = Vec::new();
     let mut atoms: Vec<HeavyAtom> = Vec::new();
     let mut aromatic: Vec<bool> = Vec::new();
 
     for (orig_i, a) in mol.atoms.iter().enumerate() {
-        if is_protium_atom(&a.element, a.isotope) {
+        if is_hydrogen_isotope_atom(&a.element) {
             continue;
         }
         let h_idx = atoms.len();
@@ -1781,7 +1809,15 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
 ) -> Result<NmrPrediction, String> {
     let sol_clean = solvent.map(str::trim).filter(|s| !s.is_empty());
     let sol_str = sol_clean.unwrap_or("unreported").to_string();
-    let env = perceive_topological_env(mol);
+    let has_d = has_non_protium_h(mol);
+    let prot_cow: std::borrow::Cow<'_, AnalytMol> = if has_d {
+        std::borrow::Cow::Owned(collapse_h_isotopes(mol))
+    } else {
+        std::borrow::Cow::Borrowed(mol)
+    };
+    let prot_mol = prot_cow.as_ref();
+    let protium_filter_mol = if has_d { Some(mol) } else { None };
+    let env = perceive_topological_env(prot_mol);
 
     // Fail-closed validation of custom_hose in BOTH HoseOnly and Ensemble modes.
     let hose_tbl = match opts.mode {
@@ -1842,10 +1878,10 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
     };
     let gnn_preds = match (opts.mode, gnn_opt) {
         (NmrPredictorMode::GnnOnly, Some(g)) => Some(run_gnn_components_single(
-            g, mol, &env, nucleus, sol_clean, scaffolds,
+            g, prot_mol, &env, nucleus, sol_clean, scaffolds,
         )?),
         (NmrPredictorMode::Ensemble, Some(g)) => {
-            let res = run_gnn_components_single(g, mol, &env, nucleus, sol_clean, scaffolds);
+            let res = run_gnn_components_single(g, prot_mol, &env, nucleus, sol_clean, scaffolds);
             match res {
                 Ok(m) => Some(m),
                 Err(e) if opts.custom_gnn.is_some() => return Err(e),
@@ -1857,7 +1893,8 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
 
     let calib = calibration_for_nucleus(gnn_opt, nucleus);
     build_signals(
-        mol,
+        prot_mol,
+        protium_filter_mol,
         &env,
         nucleus,
         &sol_str,
@@ -1877,7 +1914,15 @@ pub fn try_predict_nmr_both_with_options_and_scaffolds(
 ) -> Result<(NmrPrediction, NmrPrediction), String> {
     let sol_clean = solvent.map(str::trim).filter(|s| !s.is_empty());
     let sol_str = sol_clean.unwrap_or("unreported").to_string();
-    let env = perceive_topological_env(mol);
+    let has_d = has_non_protium_h(mol);
+    let prot_cow: std::borrow::Cow<'_, AnalytMol> = if has_d {
+        std::borrow::Cow::Owned(collapse_h_isotopes(mol))
+    } else {
+        std::borrow::Cow::Borrowed(mol)
+    };
+    let prot_mol = prot_cow.as_ref();
+    let protium_filter_mol = if has_d { Some(mol) } else { None };
+    let env = perceive_topological_env(prot_mol);
 
     let hose_tbl = match opts.mode {
         NmrPredictorMode::Additivity | NmrPredictorMode::GnnOnly => None,
@@ -1936,11 +1981,11 @@ pub fn try_predict_nmr_both_with_options_and_scaffolds(
     };
     let (gnn_c, gnn_h) = match (opts.mode, gnn_opt) {
         (NmrPredictorMode::GnnOnly, Some(g)) => {
-            let (c, h) = run_gnn_components_both(g, mol, &env, sol_clean, scaffolds)?;
+            let (c, h) = run_gnn_components_both(g, prot_mol, &env, sol_clean, scaffolds)?;
             (Some(c), Some(h))
         }
         (NmrPredictorMode::Ensemble, Some(g)) => {
-            match run_gnn_components_both(g, mol, &env, sol_clean, scaffolds) {
+            match run_gnn_components_both(g, prot_mol, &env, sol_clean, scaffolds) {
                 Ok((c, h)) => (Some(c), Some(h)),
                 Err(e) if opts.custom_gnn.is_some() => return Err(e),
                 Err(_) => (None, None),
@@ -1950,7 +1995,8 @@ pub fn try_predict_nmr_both_with_options_and_scaffolds(
     };
 
     let c13 = build_signals(
-        mol,
+        prot_mol,
+        protium_filter_mol,
         &env,
         NmrNucleus::C13,
         &sol_str,
@@ -1961,7 +2007,8 @@ pub fn try_predict_nmr_both_with_options_and_scaffolds(
         calibration_for_nucleus(gnn_opt, NmrNucleus::C13),
     )?;
     let h1 = build_signals(
-        mol,
+        prot_mol,
+        protium_filter_mol,
         &env,
         NmrNucleus::H1,
         &sol_str,
@@ -2005,9 +2052,18 @@ fn predict_additivity_only(
         .filter(|s| !s.is_empty())
         .unwrap_or("unreported")
         .to_string();
-    let env = perceive_topological_env(mol);
+    let has_d = has_non_protium_h(mol);
+    let prot_cow: std::borrow::Cow<'_, AnalytMol> = if has_d {
+        std::borrow::Cow::Owned(collapse_h_isotopes(mol))
+    } else {
+        std::borrow::Cow::Borrowed(mol)
+    };
+    let prot_mol = prot_cow.as_ref();
+    let protium_filter_mol = if has_d { Some(mol) } else { None };
+    let env = perceive_topological_env(prot_mol);
     build_signals(
-        mol,
+        prot_mol,
+        protium_filter_mol,
         &env,
         nucleus,
         &sol_str,
@@ -2027,6 +2083,7 @@ fn predict_additivity_only(
 #[allow(clippy::too_many_arguments)]
 fn build_signals(
     _mol: &AnalytMol,
+    protium_filter_mol: Option<&AnalytMol>,
     env: &TopologicalEnv,
     nucleus: NmrNucleus,
     solvent: &str,
@@ -2038,15 +2095,21 @@ fn build_signals(
 ) -> Result<NmrPrediction, String> {
     let n = env.atoms.len();
     let exchanging = is_exchanging_solvent(solvent);
+    let obs_h_count = |i: usize| -> u8 {
+        match protium_filter_mol {
+            Some(orig) => orig.total_h_count(env.from_mol[i]),
+            None => env.atoms[i].h_count,
+        }
+    };
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for i in 0..n {
         let a = &env.atoms[i];
-        let is_xh = nucleus == NmrNucleus::H1 && !matches!(a.element.as_str(), "C" | "P");
+        let is_xh = nucleus == NmrNucleus::H1 && !matches!(a.element.as_str(), "C" | "P" | "B");
         let include = match nucleus {
             NmrNucleus::C13 => a.element == "C",
             NmrNucleus::H1 => {
-                a.h_count > 0
-                    && matches!(a.element.as_str(), "C" | "N" | "O" | "S" | "P")
+                obs_h_count(i) > 0
+                    && matches!(a.element.as_str(), "C" | "N" | "O" | "S" | "P" | "B")
                     && !(is_xh && exchanging)
             }
         };
@@ -2063,14 +2126,15 @@ fn build_signals(
             NmrNucleus::C13 => atom_group.len(),
             NmrNucleus::H1 => atom_group
                 .iter()
-                .map(|&idx| usize::from(env.atoms[idx].h_count))
+                .map(|&idx| usize::from(obs_h_count(idx)))
                 .sum(),
         };
         let codes = all_hose_codes(env, rep);
         let top_code = codes.last().cloned().unwrap_or_default();
         let top_hash = format!("{:08x}", fnv1a_code_hash(nucleus, &top_code));
-        let is_xh = nucleus == NmrNucleus::H1 && !matches!(a.element.as_str(), "C" | "P");
-        let broad = is_xh;
+        let is_xh = nucleus == NmrNucleus::H1 && !matches!(a.element.as_str(), "C" | "P" | "B");
+        let is_bh = nucleus == NmrNucleus::H1 && a.element == "B";
+        let broad = is_xh || is_bh;
         let s_novel_mult = if is_xh {
             calib.s_novel_xh
         } else {
@@ -2120,7 +2184,7 @@ fn build_signals(
         let is_ph = nucleus == NmrNucleus::H1 && a.element == "P";
         let (shift_ppm, sd_ppm, sphere_level, source, sig_solvent) = match (mode, gnn_hit, hose_hit)
         {
-            (_, _, _) if is_ph => (add_mu, add_sd, 0, ShiftSource::Additivity, None),
+            (_, _, _) if is_ph || is_bh => (add_mu, add_sd, 0, ShiftSource::Additivity, None),
             (NmrPredictorMode::Additivity, _, _) => {
                 (add_mu, add_sd, 0, ShiftSource::Additivity, None)
             }
@@ -2209,7 +2273,7 @@ fn build_signals(
         };
 
         let couplings = if nucleus == NmrNucleus::H1 && !broad {
-            estimate_h1_couplings(_mol, env, rep)
+            estimate_h1_couplings(_mol, protium_filter_mol, env, rep)
         } else {
             Vec::new()
         };
@@ -2406,6 +2470,10 @@ fn additivity_estimate(env: &TopologicalEnv, idx: usize, nucleus: NmrNucleus) ->
             }
             if a.element == "P" {
                 return (6.80, 0.35);
+            }
+            if a.element == "B" {
+                let shift = if a.formal_charge < 0 { -0.10 } else { 3.50 };
+                return (shift, 0.80);
             }
             if a.element == "C"
                 && a.h_count == 3
@@ -2636,9 +2704,140 @@ fn heavy_ring_distances(env: &TopologicalEnv, start: usize, max_d: usize) -> Vec
     dist
 }
 
+/// Returns the literature ³J_HH (Hz) and coupling label for an adjacent aromatic C–C pair
+/// inside a 5-membered heteroaromatic ring (furan, thiophene, pyrrole, indole, benzofuran,
+/// benzothiophene, pyrazole, imidazole, oxazole, thiazole, isoxazole, isothiazole).
+/// Values follow Pretsch, Bühlmann & Badertscher (2009) and Silverstein et al. (2005).
+fn five_ring_aromatic_het_j(
+    env: &TopologicalEnv,
+    u: usize,
+    v: usize,
+) -> Option<(f64, &'static str)> {
+    if !env.aromatic[u] || !env.aromatic[v] {
+        return None;
+    }
+    if env.atoms[u].element != "C" || env.atoms[v].element != "C" {
+        return None;
+    }
+    let are_arom_bonded =
+        |a: usize, b: usize| -> bool { env.edges[a].iter().any(|e| e.to == b && e.mark == "*") };
+    let is_pyrrole_like_n = |idx: usize| -> bool {
+        env.atoms[idx].element == "N" && (env.atoms[idx].h_count >= 1 || env.edges[idx].len() >= 3)
+    };
+    for eu in &env.edges[u] {
+        let y = eu.to;
+        if y == v || eu.mark != "*" || !env.aromatic[y] {
+            continue;
+        }
+        for ev in &env.edges[v] {
+            let w = ev.to;
+            if w == u || w == y || ev.mark != "*" || !env.aromatic[w] {
+                continue;
+            }
+            for ew in &env.edges[w] {
+                let x = ew.to;
+                if x == u || x == v || x == y || ew.mark != "*" || !env.aromatic[x] {
+                    continue;
+                }
+                if !are_arom_bonded(x, y) {
+                    continue;
+                }
+                // Found aromatic 5-cycle u - v - w - x - y - u.
+                let ring = [y, x, w];
+                let het_positions: Vec<(usize, &str)> = ring
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, &idx)| {
+                        let el = env.atoms[idx].element.as_str();
+                        if el != "C" {
+                            Some((pos, el))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if het_positions.is_empty() {
+                    continue;
+                }
+                if het_positions.len() == 1 {
+                    let (pos, el) = het_positions[0];
+                    // pos == 1 => x is heteroatom => beta-beta' (3,4) bond;
+                    // pos == 0 or 2 => y or w is heteroatom => alpha-beta (2,3) bond.
+                    let is_bb = pos == 1;
+                    return Some(match (el, is_bb) {
+                        ("O", false) => (1.8, "3J_het_ab"),
+                        ("O", true) => (3.3, "3J_het_bb"),
+                        ("S", false) => (4.9, "3J_het_ab"),
+                        ("S", true) => (3.5, "3J_het_bb"),
+                        ("N", false) => (2.6, "3J_het_ab"),
+                        ("N", true) => (3.5, "3J_het_bb"),
+                        (_, false) => (2.5, "3J_het_ab"),
+                        (_, true) => (3.4, "3J_het_bb"),
+                    });
+                }
+                // Di-/tri-heteroaromatic 5-rings.
+                let has_o = het_positions.iter().any(|&(_, el)| el == "O");
+                let has_s = het_positions.iter().any(|&(_, el)| el == "S");
+                let has_n = het_positions.iter().any(|&(_, el)| el == "N");
+                if het_positions.len() == 2 {
+                    let (p0, _) = het_positions[0];
+                    let (p1, _) = het_positions[1];
+                    let is_13 = p0 == 0 && p1 == 2; // y and w are heteroatoms, x is C2
+                    if is_13 {
+                        return Some(if has_o && has_n {
+                            (1.0, "3J_het")
+                        } else if has_s && has_n {
+                            (3.3, "3J_het")
+                        } else {
+                            (1.3, "3J_het")
+                        });
+                    }
+                    // 1,2-diazole / isoxazole / isothiazole: adjacent heteroatoms (y,x) or (x,w).
+                    let adj_het = if p0 == 0 && p1 == 1 { y } else { w };
+                    if has_o && has_n {
+                        return Some(if env.atoms[adj_het].element == "O" {
+                            (1.9, "3J_het")
+                        } else {
+                            (1.7, "3J_het")
+                        });
+                    }
+                    if has_s && has_n {
+                        return Some(if env.atoms[adj_het].element == "S" {
+                            (4.7, "3J_het")
+                        } else {
+                            (1.7, "3J_het")
+                        });
+                    }
+                    if has_n {
+                        // Pyrazole / N-methylpyrazole: C4–C5 (adj. pyrrole-N) ~2.3 Hz, C3–C4 (adj. pyridine-N) ~2.0 Hz.
+                        return Some(if is_pyrrole_like_n(adj_het) {
+                            (2.3, "3J_het")
+                        } else {
+                            (2.0, "3J_het")
+                        });
+                    }
+                }
+                return Some(if has_o {
+                    (1.8, "3J_het")
+                } else if has_s {
+                    (3.5, "3J_het")
+                } else {
+                    (2.2, "3J_het")
+                });
+            }
+        }
+    }
+    None
+}
+
 /// Kekulé- and atom-order-invariant sp3 13C chemical shift estimator
 /// (Grant & Paul 1964, Lindeman & Adams 1971, Pretsch et al. 2009).
-fn estimate_h1_couplings(mol: &AnalytMol, env: &TopologicalEnv, idx: usize) -> Vec<SpinCoupling> {
+fn estimate_h1_couplings(
+    mol: &AnalytMol,
+    protium_filter_mol: Option<&AnalytMol>,
+    env: &TopologicalEnv,
+    idx: usize,
+) -> Vec<SpinCoupling> {
     // Phosphorus-bound 1H (e.g., phosphonate / H-phosphite P-H): large 1J_PH doublet (~690 Hz).
     if env.atoms[idx].element == "P" && env.atoms[idx].h_count > 0 {
         return vec![SpinCoupling {
@@ -2649,16 +2848,52 @@ fn estimate_h1_couplings(mol: &AnalytMol, env: &TopologicalEnv, idx: usize) -> V
         }];
     }
 
+    let obs_h_count = |i: usize| -> u8 {
+        match protium_filter_mol {
+            Some(orig) => orig.total_h_count(env.from_mol[i]),
+            None => env.atoms[i].h_count,
+        }
+    };
+    let is_aldehyde_c = |u: usize| -> bool {
+        env.atoms[u].element == "C"
+            && !env.aromatic[u]
+            && env.atoms[u].h_count >= 1
+            && env.edges[u]
+                .iter()
+                .any(|e| env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].element == "O")
+    };
+    let is_sp3_c = |u: usize| -> bool {
+        env.atoms[u].element == "C"
+            && !env.aromatic[u]
+            && env.edges[u]
+                .iter()
+                .all(|e| env.bonds[e.bond_idx].order == 1 && !env.bonds[e.bond_idx].aromatic)
+    };
+
     let sym = env.symmetry_class[idx];
     let ez_map = mol.perceive_cip_stereo().bond_ez;
+    let has_non_equiv_arom_ch_nb = env.aromatic[idx]
+        && env.edges[idx].iter().any(|e| {
+            let nb = e.to;
+            env.aromatic[nb]
+                && env.atoms[nb].element == "C"
+                && obs_h_count(nb) > 0
+                && env.symmetry_class[nb] != sym
+        });
     let mut by_partner: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for e in &env.edges[idx] {
         let nb = e.to;
-        if env.atoms[nb].element != "C" || env.atoms[nb].h_count == 0 {
+        if env.atoms[nb].element != "C" || obs_h_count(nb) == 0 {
             continue;
         }
         if env.symmetry_class[nb] == sym {
-            continue;
+            // In AA'XX' 5-membered heteroaromatics (furan, thiophene, pyrrole), H3 and H4 are
+            // chemically equivalent but magnetically inequivalent (J23 != J24), so J34 resolves.
+            let allow_aa_xx =
+                has_non_equiv_arom_ch_nb && five_ring_aromatic_het_j(env, idx, nb).is_some();
+            if !allow_aa_xx {
+                continue;
+            }
         }
         by_partner
             .entry(env.symmetry_class[nb])
@@ -2669,7 +2904,7 @@ fn estimate_h1_couplings(mol: &AnalytMol, env: &TopologicalEnv, idx: usize) -> V
     let mut couplings = Vec::new();
     for (_psym, nbs) in by_partner {
         let p0 = nbs[0];
-        let count: usize = nbs.iter().map(|&i| usize::from(env.atoms[i].h_count)).sum();
+        let count: usize = nbs.iter().map(|&i| usize::from(obs_h_count(i))).sum();
         if count == 0 {
             continue;
         }
@@ -2683,7 +2918,9 @@ fn estimate_h1_couplings(mol: &AnalytMol, env: &TopologicalEnv, idx: usize) -> V
             !env.aromatic[p0] && env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].element == "C"
         });
 
-        let (j_hz, kind) = if env.aromatic[idx] && env.aromatic[p0] {
+        let (j_hz, kind) = if let Some(het_j) = five_ring_aromatic_het_j(env, idx, p0) {
+            het_j
+        } else if env.aromatic[idx] && env.aromatic[p0] {
             (7.8, "3J_ortho")
         } else if is_dbl_pair {
             let b_st = env.edges[idx]
@@ -2693,7 +2930,7 @@ fn estimate_h1_couplings(mol: &AnalytMol, env: &TopologicalEnv, idx: usize) -> V
                 .unwrap_or(BondStereoTag::None);
             match b_st {
                 BondStereoTag::Cis => (10.5, "3J_cis"),
-                BondStereoTag::Trans => (15.0, "3J_trans"),
+                BondStereoTag::Trans => (15.5, "3J_trans"),
                 _ => {
                     let dir_sign = |center: usize, other: usize| -> Option<i8> {
                         for e in &env.edges[center] {
@@ -2712,18 +2949,20 @@ fn estimate_h1_couplings(mol: &AnalytMol, env: &TopologicalEnv, idx: usize) -> V
                     };
                     match (dir_sign(idx, p0), dir_sign(p0, idx)) {
                         (Some(su), Some(sv)) if su == sv => (10.5, "3J_cis"),
-                        (Some(su), Some(sv)) if su != sv => (15.0, "3J_trans"),
+                        (Some(su), Some(sv)) if su != sv => (15.5, "3J_trans"),
                         _ => {
                             let orig_bi = mol.bond_between(env.from_mol[idx], env.from_mol[p0]);
                             match orig_bi.and_then(|bi| ez_map.get(&bi).copied()) {
                                 Some('Z') => (10.5, "3J_cis"),
-                                Some('E') => (15.0, "3J_trans"),
-                                _ => (15.0, "3J_trans"),
+                                Some('E') => (15.5, "3J_trans"),
+                                _ => (15.5, "3J_trans"),
                             }
                         }
                     }
                 }
             }
+        } else if (is_aldehyde_c(idx) && is_sp3_c(p0)) || (is_aldehyde_c(p0) && is_sp3_c(idx)) {
+            (2.5, "3J_ald")
         } else if idx_is_alkene || p0_is_alkene {
             (6.8, "3J_vinyl")
         } else {
@@ -2878,6 +3117,9 @@ pub fn acs_report_text(p: &NmrPrediction, mhz_1h: f64, solvent: &str) -> String 
                 items.push(format!("{:.1}", s.shift_ppm));
             }
         }
+    }
+    if items.is_empty() {
+        return format!("{nuc_label} NMR ({nuc_mhz} MHz, {sol}): no {nuc_label} signals.");
     }
     format!(
         "{nuc_label} NMR ({nuc_mhz} MHz, {sol}) δ {}.",

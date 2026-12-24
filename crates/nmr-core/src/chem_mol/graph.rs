@@ -736,35 +736,60 @@ impl Molecule {
         offset
     }
 
-    /// Compute the Hill-system molecular formula including implicit hydrogens.
+    /// Compute the Hill-system molecular formula including implicit hydrogens and isotopes.
+    ///
+    /// Hydrogen-2 and hydrogen-3 are written as `D` and `T`; all other explicit isotopes are
+    /// bracketed (`[13C]`, `[15N]`, etc.) and sorted by base element symbol with unlabeled atoms
+    /// immediately preceding labeled ones.
     pub fn hill_formula(&self) -> String {
-        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut counts: BTreeMap<(&str, Option<u16>), usize> = BTreeMap::new();
         for (i, atom) in self.atoms.iter().enumerate() {
             if atom.z == 0 || atom.superatom_label.is_some() {
                 continue;
             }
-            let sym = symbol_from_atomic_number(atom.z);
-            *counts.entry(sym).or_insert(0) += 1;
+            let key = match (atom.z, atom.isotope) {
+                (1, Some(2)) => ("D", None),
+                (1, Some(3)) => ("T", None),
+                (z, iso) => (symbol_from_atomic_number(z), iso),
+            };
+            *counts.entry(key).or_insert(0) += 1;
             let ih = self.implicit_hydrogens(i) as usize;
             if ih > 0 {
-                *counts.entry("H").or_insert(0) += ih;
+                *counts.entry(("H", None)).or_insert(0) += ih;
             }
         }
+        let has_c = counts.keys().any(|&(sym, _)| sym == "C");
+        let mut entries: Vec<(&str, Option<u16>, usize)> = counts
+            .into_iter()
+            .filter(|&(_, cnt)| cnt > 0)
+            .map(|((sym, iso), cnt)| (sym, iso, cnt))
+            .collect();
+        fn rank(has_c: bool, sym: &str, iso: Option<u16>) -> (u8, &str, u8, u16) {
+            if has_c {
+                match sym {
+                    "C" => (0, sym, u8::from(iso.is_some()), iso.unwrap_or(0)),
+                    "H" => (1, sym, u8::from(iso.is_some()), iso.unwrap_or(0)),
+                    "D" | "T" => (2, sym, 0, 0),
+                    _ => (3, sym, u8::from(iso.is_some()), iso.unwrap_or(0)),
+                }
+            } else {
+                (0, sym, u8::from(iso.is_some()), iso.unwrap_or(0))
+            }
+        }
+        entries.sort_by(|a, b| rank(has_c, a.0, a.1).cmp(&rank(has_c, b.0, b.1)));
         let mut out = String::new();
-        let push_el = |buf: &mut String, sym: &str, count: usize| {
-            buf.push_str(sym);
+        for (sym, iso, count) in entries {
+            if let Some(a) = iso {
+                out.push('[');
+                out.push_str(&a.to_string());
+                out.push_str(sym);
+                out.push(']');
+            } else {
+                out.push_str(sym);
+            }
             if count > 1 {
-                buf.push_str(&count.to_string());
+                out.push_str(&count.to_string());
             }
-        };
-        if let Some(c) = counts.remove("C") {
-            push_el(&mut out, "C", c);
-            if let Some(h) = counts.remove("H") {
-                push_el(&mut out, "H", h);
-            }
-        }
-        for (sym, count) in counts {
-            push_el(&mut out, sym, count);
         }
         out
     }

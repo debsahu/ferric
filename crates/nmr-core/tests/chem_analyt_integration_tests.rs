@@ -2792,3 +2792,30 @@ fn test_r3_p1_2_additivity_hose_gnn_ensemble_invariance() {
         }
     }
 }
+
+#[test]
+fn test_r2_deuterated_and_jcoupling_integration() {
+    // End-to-end check that default `predict_nmr` (Ensemble) handles deuteration,
+    // 5-ring heteroaromatic couplings, alkanal 3J_ald, and empty ACS reports cleanly.
+    let cd3oh = AnalytMol::from_smiles("[2H]C([2H])([2H])O").unwrap();
+    let ch3oh = AnalytMol::from_smiles("CO").unwrap();
+    let c_d = predict_nmr(&cd3oh, NmrNucleus::C13, Some("CDCl3"), None);
+    let c_h = predict_nmr(&ch3oh, NmrNucleus::C13, Some("CDCl3"), None);
+    assert!((c_d.signals[0].shift_ppm - c_h.signals[0].shift_ppm).abs() < 0.05);
+
+    let cdcl3 = AnalytMol::from_smiles("[2H]C(Cl)(Cl)Cl").unwrap();
+    let h_cdcl3 = predict_nmr(&cdcl3, NmrNucleus::H1, Some("CDCl3"), None);
+    assert!(h_cdcl3.signals.is_empty());
+    assert_eq!(
+        chem_analyt::nmr_predict::acs_report_text(&h_cdcl3, 400.0, "CDCl3"),
+        "¹H NMR (400 MHz, CDCl3): no ¹H signals."
+    );
+
+    let furan = AnalytMol::from_smiles("c1ccoc1").unwrap();
+    let h_fur = predict_nmr(&furan, NmrNucleus::H1, Some("CDCl3"), None);
+    assert!(h_fur.signals.iter().any(|s| s.multiplicity() == "dd"));
+
+    let xe = AnalytMol::from_smiles("[Xe]").unwrap();
+    let xe_props = compute_phys_chem_props(&xe).unwrap();
+    assert!((xe_props.molecular_weight - 131.293).abs() < 0.01);
+}

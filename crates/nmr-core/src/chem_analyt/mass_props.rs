@@ -134,6 +134,14 @@ pub fn natural_isotopes(symbol: &str) -> Option<&'static [(f64, f64)]> {
             (81.916_699_5, 0.0873),
         ],
         "Br" => &[(78.918_337_6, 0.5069), (80.916_290_6, 0.4931)],
+        "Kr" => &[
+            (77.920_364_94, 0.003_55),
+            (79.916_378_08, 0.022_86),
+            (81.913_482_73, 0.115_93),
+            (82.914_127_16, 0.115_00),
+            (83.911_497_728_2, 0.569_87),
+            (85.910_610_626_9, 0.172_79),
+        ],
         "Rb" => &[(84.911_789_738, 0.7217), (86.909_180_531, 0.2783)],
         "Sr" => &[
             (83.913_419_1, 0.0056),
@@ -211,6 +219,17 @@ pub fn natural_isotopes(symbol: &str) -> Option<&'static [(f64, f64)]> {
             (129.906_222_748, 0.3408),
         ],
         "I" => &[(126.904_471_9, 1.0)],
+        "Xe" => &[
+            (123.905_892_0, 0.000_952),
+            (125.904_298_3, 0.000_890),
+            (127.903_531_0, 0.019_102),
+            (128.904_780_861_1, 0.264_006),
+            (129.903_509_349, 0.040_710),
+            (130.905_084_06, 0.212_324),
+            (131.904_155_085_6, 0.269_086),
+            (133.905_394_66, 0.104_357),
+            (135.907_214_484, 0.088_573),
+        ],
         "Cs" => &[(132.905_451_961_0, 1.0)],
         "Ba" => &[
             (133.904_508_18, 0.024_17),
@@ -249,6 +268,9 @@ pub fn natural_isotopes(symbol: &str) -> Option<&'static [(f64, f64)]> {
             (207.976_652_5, 0.524),
         ],
         "Bi" => &[(208.980_399_1, 1.0)],
+        "Po" => &[(208.982_430_4, 1.0)],
+        "At" => &[(209.987_148, 1.0)],
+        "Rn" => &[(222.017_577_7, 1.0)],
         _ => return None,
     };
     Some(table)
@@ -438,30 +460,40 @@ fn read_uint(chars: &[char], i: &mut usize) -> Option<usize> {
 }
 
 pub fn hill_formula(counts: &ElementCounts) -> String {
-    let mut out = String::new();
-    let has_c = counts.get("C").copied().unwrap_or(0) > 0;
-    let push_el = |buf: &mut String, el: &str, cnt: usize| {
-        if cnt == 0 {
-            return;
-        }
-        buf.push_str(el);
-        if cnt > 1 {
-            buf.push_str(&cnt.to_string());
-        }
-    };
-    if has_c {
-        push_el(&mut out, "C", counts["C"]);
-        if let Some(&h) = counts.get("H") {
-            push_el(&mut out, "H", h);
-        }
-        for (el, &cnt) in counts {
-            if el != "C" && el != "H" {
-                push_el(&mut out, el, cnt);
+    let mut entries: Vec<(&str, Option<u16>, &str, usize)> = counts
+        .iter()
+        .filter(|(_, &cnt)| cnt > 0)
+        .map(|(k, &cnt)| {
+            let (iso, sym) = split_isotope_key(k);
+            (k.as_str(), iso, sym, cnt)
+        })
+        .collect();
+    let has_c = entries.iter().any(|&(_, _, sym, _)| sym == "C");
+    fn rank(has_c: bool, iso: Option<u16>, sym: &str) -> (u8, &str, u8, u16) {
+        if has_c {
+            match sym {
+                "C" => (0, sym, u8::from(iso.is_some()), iso.unwrap_or(0)),
+                "H" => (1, sym, u8::from(iso.is_some()), iso.unwrap_or(0)),
+                "D" | "T" => (2, sym, 0, 0),
+                _ => (3, sym, u8::from(iso.is_some()), iso.unwrap_or(0)),
             }
+        } else {
+            (0, sym, u8::from(iso.is_some()), iso.unwrap_or(0))
         }
-    } else {
-        for (el, &cnt) in counts {
-            push_el(&mut out, el, cnt);
+    }
+    entries.sort_by(|a, b| rank(has_c, a.1, a.2).cmp(&rank(has_c, b.1, b.2)));
+    let mut out = String::new();
+    for (_key, iso, sym, cnt) in entries {
+        if let Some(a) = iso {
+            out.push('[');
+            out.push_str(&a.to_string());
+            out.push_str(sym);
+            out.push(']');
+        } else {
+            out.push_str(sym);
+        }
+        if cnt > 1 {
+            out.push_str(&cnt.to_string());
         }
     }
     out
@@ -537,7 +569,7 @@ pub fn rdbe_from_counts(counts: &ElementCounts, net_charge: i32) -> f64 {
         let cf = cnt as f64;
         match sym {
             "C" | "Si" | "Ge" | "Sn" => c += cf,
-            "H" | "D" | "T" => h += cf,
+            "H" | "D" | "T" | "Li" | "Na" | "K" | "Rb" | "Cs" => h += cf,
             "N" | "P" | "As" | "Sb" | "B" => n += cf,
             "F" | "Cl" | "Br" | "I" => x += cf,
             _ => {}
