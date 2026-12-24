@@ -2584,13 +2584,10 @@ fn r6_crippen_68_class_additivity_10_causes_and_iupac_expansion() {
         "dimethyl sulfone 13C out of [40, 48]: {}",
         dmso2.signals[0].shift_ppm
     );
-    // Pure-learned NMRShiftDB2 train has only n=2 DMSO2 rows (one real 3.03 ppm and one
-    // misassigned 0.082/9.397 ppm row); even after splitting sulfoxide vs sulfone in
-    // pretsch_group_id, Huber IRLS converges to ~2.64 ppm without hardcoding.
     let dmso2_h = pred_h("CS(=O)(=O)C");
     assert!(
-        (2.60..=3.3).contains(&dmso2_h.signals[0].shift_ppm),
-        "dimethyl sulfone 1H out of [2.60, 3.3]: {}",
+        (2.75..=3.3).contains(&dmso2_h.signals[0].shift_ppm),
+        "dimethyl sulfone 1H out of [2.75, 3.3]: {}",
         dmso2_h.signals[0].shift_ppm
     );
     let dmso = pred_c("CS(=O)C");
@@ -5086,8 +5083,8 @@ fn r10_feature_firing_and_ring_isolation_test() {
     assert!(thf_c2[492] > 0.0, "THF C2 must fire x[492]");
     let (_, dfe_ch) = feats_of("CC(F)F", 1, NmrNucleus::C13);
     assert!(
-        dfe_ch[497] > 0.0,
-        "1,1-difluoroethane CHF2 must fire x[497]"
+        dfe_ch[513] > 0.0 && dfe_ch[497] == 0.0,
+        "1,1-difluoroethane CHF2 must fire merged general gem-CHF2 x[513] (x[497] removed)"
     );
     let (_, dmp_c3) = feats_of("CCC(C)(C)CC", 2, NmrNucleus::C13);
     assert!(dmp_c3[496] > 0.0, "3,3-dimethylpentane C3 must fire x[496]");
@@ -5229,6 +5226,66 @@ fn r11_iupac_coverage_and_quality_nits_test() {
     assert!(
         errs.is_empty(),
         "R11 IUPAC errors ({}/{}):\n{}",
+        errs.len(),
+        cases.len(),
+        errs.join("\n")
+    );
+}
+
+#[test]
+fn r11b_iupac_stereo_and_general_classes_test() {
+    let cases = [
+        // 1. Ring stereodescriptor prefixes on chiral pyranoses, glycosides, uronic acids, lactones, hydantoins
+        (
+            "CO[C@H]1O[C@H](CO)[C@@H](O)[C@H](O)[C@H]1O",
+            "oxane-3,4,5-triol",
+        ),
+        (
+            "O=C(O)[C@H]1O[C@H](O)[C@H](O)[C@@H](O)[C@@H]1O",
+            "oxane-2-carboxylic acid",
+        ),
+        ("CC1(C)COC(=O)[C@H]1O", "oxolan-2-one"),
+        (
+            "O=C1NC(=O)[C@H](Cc2ccccc2)N1",
+            "diazacyclopentane-2,4-dione",
+        ),
+        // 2. Multi-substituent lactam with bracketed N-substituent
+        ("Nc1ccccc1CN1CCC(O)C1=O", "pyrrolidin-2-one"),
+        // 3. General cyclic dicarboxylates & cyclic sulfonate esters
+        (
+            "COC(=O)C1CCCCC1C(=O)OC",
+            "dimethyl cyclohexane-1,2-dicarboxylate",
+        ),
+        (
+            "CCOC(=O)C1CCC1C(=O)OCC",
+            "diethyl cyclobutane-1,2-dicarboxylate",
+        ),
+        ("CS(=O)(=O)OC1CCCCC1", "cyclohexyl methanesulfonate"),
+        // 4. Substituted fused & monocyclic heterocycles + arylsulfanylmethyl benzaldehyde
+        ("O=[N+]([O-])c1ccnc2ccccc12", "4-nitroquinoline"),
+        ("c1ccc(-c2ccc(-c3ccccc3)o2)cc1", "2,5-diphenylfuran"),
+        ("Cc1nc(-c2ccc(Br)cc2)c(C)nc1-c1ccc(Br)cc1", "pyrazine"),
+        ("O=Cc1ccc(CSc2ccccc2)cc1", "benzaldehyde"),
+    ];
+    let mut errs = Vec::new();
+    for (smi, expect_sub) in cases {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        match mol_to_iupac_name(&mol) {
+            Ok(name) => {
+                if !name.contains(expect_sub) {
+                    errs.push(format!(
+                        "{smi}: got '{name}', expected containing '{expect_sub}'"
+                    ));
+                } else {
+                    println!("OK R11b: {smi} -> {name}");
+                }
+            }
+            Err(e) => errs.push(format!("{smi}: ERR {e}")),
+        }
+    }
+    assert!(
+        errs.is_empty(),
+        "R11b IUPAC errors ({}/{}):\n{}",
         errs.len(),
         cases.len(),
         errs.join("\n")
