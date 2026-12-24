@@ -263,15 +263,30 @@ fn default_aspirin_hydrolysis_scene_and_demo_defaults() {
         Some("25 °C, 95%")
     );
     assert_eq!(panel.scene.curved_arrows.len(), 1);
-    // Full reaction scene includes both reactant (C9H8O4) and product (C7H6O3).
-    assert_eq!(panel.cached_props.formula_hill, "C16H14O7");
-    assert_eq!(panel.cached_props.heavy_atoms, 23);
-    assert_eq!(panel.cached_props.rings, 2);
+    // Reaction scheme scopes properties to the active species (aspirin, not summed with product).
+    assert_eq!(panel.cached_props.formula_hill, "C9H8O4");
+    assert_eq!(panel.cached_props.heavy_atoms, 13);
+    assert_eq!(panel.cached_props.rings, 1);
+    assert!(
+        (panel.cached_props.molecular_weight - 180.16).abs() < 0.1,
+        "got mw={}",
+        panel.cached_props.molecular_weight
+    );
     assert_eq!(panel.cached_stoich.len(), 2);
     assert_eq!(panel.cached_stoich[0].role, "Reactant");
     assert_eq!(panel.cached_stoich[0].formula, "C9H8O4");
+    assert!(
+        (panel.cached_stoich[0].mw - 180.16).abs() < 0.1,
+        "got reactant mw={}",
+        panel.cached_stoich[0].mw
+    );
     assert_eq!(panel.cached_stoich[1].role, "Product");
     assert_eq!(panel.cached_stoich[1].formula, "C7H6O3");
+    assert!(
+        (panel.cached_stoich[1].mw - 138.12).abs() < 0.1,
+        "got product mw={}",
+        panel.cached_stoich[1].mw
+    );
 }
 
 #[test]
@@ -949,6 +964,34 @@ fn multi_component_salt_properties_and_exports_retain_all_ions() {
         "expected active-molecule disclosure, got: {}",
         panel.status_msg
     );
+
+    // On a reaction scheme, same-side single-atom counterions are included while
+    // species on the opposite side of the reaction arrow are excluded.
+    let mut rxn = RenderScene::new();
+    let mut na_ion = SceneAtom::new("Na", -4.0, 0.0);
+    na_ion.charge = 1;
+    let mut cl_ion = SceneAtom::new("Cl", -3.0, 0.0);
+    cl_ion.charge = -1;
+    let mut o_prod = SceneAtom::new("O", 4.0, 0.0);
+    o_prod.charge = 0;
+    let mut o_prod2 = SceneAtom::new("O", 5.0, 0.0);
+    o_prod2.charge = 0;
+    rxn.add_atom(na_ion);
+    rxn.add_atom(cl_ion);
+    let p0 = rxn.add_atom(o_prod);
+    let p1 = rxn.add_atom(o_prod2);
+    rxn.add_bond(SceneBond::double(p0, p1));
+    rxn.reaction_arrows.push(SceneReactionArrow {
+        from: [-1.0, 0.0],
+        to: [1.0, 0.0],
+        kind: ArrowKind::Solid,
+        above_text: None,
+        below_text: None,
+        color: None,
+    });
+    panel.set_scene(rxn);
+    assert_eq!(panel.cached_props.formula_hill, "ClNa");
+    assert!((panel.cached_props.molecular_weight - 58.44).abs() < 0.1);
 }
 
 #[test]

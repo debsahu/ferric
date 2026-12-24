@@ -1128,11 +1128,12 @@ impl ChemDrawPanel {
         let sel: BTreeSet<u32> = self.selected_atoms.iter().map(|&i| i as u32).collect();
         let (active_scene, active_idx, total_mols) =
             extract_active_molecule_subgraph(&self.scene, &sel, self.active_molecule_index);
+        let props_target = properties_target_scene(&self.scene, &active_scene, active_idx);
         let props = self
             ._backend
             .as_ref()
-            .and_then(|b| b.compute_properties(&self.scene))
-            .unwrap_or_else(|| compute_properties_from_scene(&self.scene));
+            .and_then(|b| b.compute_properties(props_target.as_ref()))
+            .unwrap_or_else(|| compute_properties_from_scene(props_target.as_ref()));
         let stoich = compute_stoich_rows(&self.scene, self.ref_scale_mmol);
         let solvent = self.prediction_solvent_opt();
         let (h1_pairs, c13_pairs) = predict_1h_13c_with_meta_for_scene(
@@ -1227,11 +1228,12 @@ impl ChemDrawPanel {
             extract_active_molecule_subgraph(&self.scene, &sel, self.active_molecule_index);
         self.active_molecule_index = active_idx;
         self.total_molecules = total_mols;
+        let props_target = properties_target_scene(&self.scene, &active_scene, active_idx);
         self.cached_props = self
             ._backend
             .as_ref()
-            .and_then(|b| b.compute_properties(&self.scene))
-            .unwrap_or_else(|| compute_properties_from_scene(&self.scene));
+            .and_then(|b| b.compute_properties(props_target.as_ref()))
+            .unwrap_or_else(|| compute_properties_from_scene(props_target.as_ref()));
         self.cached_stoich = compute_stoich_rows(&self.scene, self.ref_scale_mmol);
         let solvent = self.prediction_solvent_opt().map(|s| s.to_string());
         let (h1_pairs, c13_pairs) = predict_1h_13c_with_meta_for_scene(
@@ -3556,7 +3558,14 @@ impl ChemDrawPanel {
                         ui.checkbox(&mut self.style.color_by_element, "Color by element");
                         ui.separator();
 
-                        ui.label(egui::RichText::new("Properties").strong().small());
+                        let props_heading = if self.total_molecules <= 1 {
+                            "Properties"
+                        } else if !self.scene.reaction_arrows.is_empty() {
+                            "Properties (active side)"
+                        } else {
+                            "Properties (all components)"
+                        };
+                        ui.label(egui::RichText::new(props_heading).strong().small());
                         let p = &self.cached_props;
                         ui.label(format!("Formula: {}", p.formula_hill));
                         ui.label(format!("MW: {:.2} g/mol", p.molecular_weight));
@@ -4431,6 +4440,61 @@ fn compute_properties_from_scene(scene: &RenderScene) -> MolecularPropertiesSumm
         h_bond_donors: hbd,
         h_bond_acceptors: hba,
     }
+}
+
+fn properties_target_scene<'a>(
+    scene: &'a RenderScene,
+    active_scene: &'a RenderScene,
+    active_idx: usize,
+) -> std::borrow::Cow<'a, RenderScene> {
+    if scene.reaction_arrows.is_empty() {
+        return std::borrow::Cow::Borrowed(scene);
+    }
+    let comps = scene_connected_components(scene);
+    if comps.len() <= 1 {
+        return std::borrow::Cow::Borrowed(active_scene);
+    }
+    let side_sig = |cx: f64| -> Vec<bool> {
+        scene
+            .reaction_arrows
+            .iter()
+            .map(|a| cx < 0.5 * (a.from[0] + a.to[0]))
+            .collect()
+    };
+    let active_sig = side_sig(active_scene.atom_centroid()[0]);
+    let mut keep_atoms = BTreeSet::new();
+    for (ci, comp) in comps.iter().enumerate() {
+        if ci == active_idx {
+            keep_atoms.extend(comp.iter().copied());
+        } else if comp.len() == 1 {
+            let ai = comp[0];
+            if let Some(atom) = scene.atoms.get(ai) {
+                if side_sig(atom.x) == active_sig {
+                    keep_atoms.insert(ai);
+                }
+            }
+        }
+    }
+    if keep_atoms.len() == active_scene.atoms.len() {
+        return std::borrow::Cow::Borrowed(active_scene);
+    }
+    let mut sub = RenderScene::new();
+    let mut remap: BTreeMap<usize, usize> = BTreeMap::new();
+    for &old_i in &keep_atoms {
+        if let Some(a) = scene.atoms.get(old_i) {
+            remap.insert(old_i, sub.atoms.len());
+            sub.atoms.push(a.clone());
+        }
+    }
+    for b in &scene.bonds {
+        if let (Some(&na), Some(&nb)) = (remap.get(&b.a), remap.get(&b.b)) {
+            let mut nbnd = b.clone();
+            nbnd.a = na;
+            nbnd.b = nb;
+            sub.bonds.push(nbnd);
+        }
+    }
+    std::borrow::Cow::Owned(sub)
 }
 
 fn compute_stoich_rows(scene: &RenderScene, ref_scale_mmol: f64) -> Vec<StoichiometryRow> {
