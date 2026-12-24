@@ -9,7 +9,7 @@
 //!   Eqs. 7.1.6 & 7.1.14 (series and Laplace continued fraction for `erfc`).
 
 use std::collections::BTreeSet;
-use std::f64::consts::{FRAC_2_SQRT_PI, SQRT_2};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI, SQRT_2};
 
 use crate::evidence_graph::{EvidenceGraph, ExperimentKind, SpectralAnchor, SpectralObservation};
 use crate::nmr1d::Spectrum1D;
@@ -253,16 +253,29 @@ pub fn theil_sen_slope(times: &[f64], values: &[f64]) -> Result<f64, String> {
     Ok(slope)
 }
 
-/// Detect unimodal `RiseThenDecay` or `DecayThenRise` intermediate turning points across a time series.
+/// Exact CDF survival probability for two independent opposite-trend one-sided p-values
+/// `(p_left, p_right)` combined via their product `t = (p_left / 2) * (p_right / 2)`
+/// (mathematically identical to Fisher's combined test with `df = 4`, doubled for both
+/// `RiseThenDecay` and `DecayThenRise` orientations).
+fn opposite_turn_pair_pvalue(p_left_two_sided: f64, p_right_two_sided: f64) -> f64 {
+    let t = 0.25 * p_left_two_sided.clamp(0.0, 1.0) * p_right_two_sided.clamp(0.0, 1.0);
+    if !t.is_finite() || t <= 0.0 {
+        return 0.0;
+    }
+    (2.0 * t * (1.0 - t.ln())).clamp(0.0, 1.0)
+}
+
+/// Internal intermediate-turn detector returning `(apex_index, is_rise_then_decay, p_turn_adj)`.
 ///
-/// Returns `Some((apex_index, is_rise_then_decay))` when both halves exhibit significant opposite trends
-/// and apex prominence above the endpoints exceeds the noise threshold (`4 * noise_sigma` when `noise_sigma > 0`).
-pub fn detect_intermediate_turn(
+/// Enforces per-half significance (`<= alpha`), prominence above endpoints (`>= 4 * noise_sigma`
+/// when `noise_sigma > 0`), and split-Bonferroni-corrected joint opposite-trend significance
+/// evaluated on the strictly disjoint halves excluding the shared apex `values[s]`.
+fn detect_intermediate_turn_with_p(
     times: &[f64],
     values: &[f64],
     noise_sigma: f64,
     alpha: f64,
-) -> Option<(usize, bool)> {
+) -> Option<(usize, bool, f64)> {
     let n = values.len();
     if n < 6 || times.len() != n {
         return None;
@@ -284,8 +297,9 @@ pub fn detect_intermediate_turn(
     } else {
         0.0
     };
+    let n_splits = (n - 4) as f64;
 
-    let mut best: Option<(f64, usize, bool)> = None;
+    let mut best: Option<(f64, usize, bool, f64)> = None;
     for s in 2..=(n - 3) {
         let Ok(left) = mann_kendall_core(&values[..=s], 3) else {
             continue;
@@ -310,36 +324,114 @@ pub fn detect_intermediate_turn(
             continue;
         }
 
+        // Evaluate the joint opposite-trend p-value on strictly disjoint halves excluding the
+        // shared apex `values[s]` so a single outlier spike cannot drive both halves at once.
+        let (Ok(left_ind), Ok(right_ind)) = (
+            mann_kendall_core(&values[..s], 3),
+            mann_kendall_core(&values[(s + 1)..], 3),
+        ) else {
+            continue;
+        };
+        let same_orientation = if is_rise_then_decay {
+            left_ind.tau > 0.0 && right_ind.tau < 0.0
+        } else {
+            left_ind.tau < 0.0 && right_ind.tau > 0.0
+        };
+        if !same_orientation {
+            continue;
+        }
+        let p_pair = opposite_turn_pair_pvalue(left_ind.p_value, right_ind.p_value);
+        let p_turn_adj = (p_pair * n_splits).clamp(0.0, 1.0);
+        if p_turn_adj > alpha {
+            continue;
+        }
+
         let score = (left.z_score.abs() + right.z_score.abs()) * prominence;
-        if best.is_none_or(|(best_score, _, _)| score > best_score) {
-            best = Some((score, s, is_rise_then_decay));
+        if best.is_none_or(|(best_score, _, _, _)| score > best_score) {
+            best = Some((score, s, is_rise_then_decay, p_turn_adj));
         }
     }
 
-    best.map(|(_, idx, is_rise)| (idx, is_rise))
+    best.map(|(_, idx, is_rise, p_adj)| (idx, is_rise, p_adj))
+}
+
+/// Detect unimodal `RiseThenDecay` or `DecayThenRise` intermediate turning points across a time series.
+///
+/// Returns `Some((apex_index, is_rise_then_decay))` when both halves exhibit significant opposite trends,
+/// the split-Bonferroni-corrected disjoint-half joint opposite-trend p-value is `<= alpha`,
+/// and apex prominence above the endpoints exceeds the noise threshold (`4 * noise_sigma` when `noise_sigma > 0`).
+pub fn detect_intermediate_turn(
+    times: &[f64],
+    values: &[f64],
+    noise_sigma: f64,
+    alpha: f64,
+) -> Option<(usize, bool)> {
+    detect_intermediate_turn_with_p(times, values, noise_sigma, alpha)
+        .map(|(idx, is_rise, _)| (idx, is_rise))
+}
+
+/// Exact white-noise std attenuation factor introduced by sub-bin linear interpolation
+/// for a shift of `applied_shift_ppm` on a uniform axis with step `step_ppm`.
+///
+/// For stride-2 second differences `y[i] - 2*y[i+2] + y[i+4]`, the six underlying
+/// unshifted noise samples are disjoint, so there are no cross-terms and the std scales
+/// strictly by `sqrt((1-f)^2 + f^2)` (reducing to `1.0` when `f == 0`).
+fn linear_interp_std_factor(applied_shift_ppm: f64, step_ppm: f64) -> f64 {
+    if !applied_shift_ppm.is_finite()
+        || applied_shift_ppm == 0.0
+        || !step_ppm.is_finite()
+        || step_ppm == 0.0
+    {
+        return 1.0;
+    }
+    let frac = (-applied_shift_ppm / step_ppm).rem_euclid(1.0);
+    let var_factor = (1.0 - frac) * (1.0 - frac) + frac * frac;
+    var_factor.sqrt().clamp(FRAC_1_SQRT_2, 1.0)
 }
 
 /// Robustly estimate baseline per-bin noise `sigma` from second differences via `1.4826 * MAD`.
 ///
-/// Second differences suppress both slow baseline roll and sharp peaks occupying a minority of bins.
-fn estimate_spectrum_noise_sigma(values: &[f64]) -> f64 {
+/// Uses stride-2 second differences (`y[i] - 2*y[i+2] + y[i+4]`) to eliminate lag-1
+/// autocorrelation cross-terms introduced by sub-bin linear interpolation in alignment, and
+/// de-attenuates by the exact linear-interpolation std factor `sqrt((1-f)^2 + f^2)`.
+fn estimate_spectrum_noise_sigma(values: &[f64], applied_shift_ppm: f64, step_ppm: f64) -> f64 {
     let n = values.len();
     if n == 0 {
         return 0.0;
     }
-    let mut samples: Vec<f64> = if n >= 4 {
+    let (mut samples, atten_factor): (Vec<f64>, f64) = if n >= 8 {
         let inv_sqrt6 = 1.0 / 6.0_f64.sqrt();
-        values
+        let s = values
+            .windows(5)
+            .map(|w| (w[0] - 2.0 * w[2] + w[4]) * inv_sqrt6)
+            .collect();
+        (s, linear_interp_std_factor(applied_shift_ppm, step_ppm))
+    } else if n >= 4 {
+        let inv_sqrt6 = 1.0 / 6.0_f64.sqrt();
+        let s = values
             .windows(3)
             .map(|w| (w[0] - 2.0 * w[1] + w[2]) * inv_sqrt6)
-            .collect()
+            .collect();
+        let atten = if applied_shift_ppm.is_finite()
+            && applied_shift_ppm != 0.0
+            && step_ppm.is_finite()
+            && step_ppm != 0.0
+        {
+            let frac = (-applied_shift_ppm / step_ppm).rem_euclid(1.0);
+            ((6.0 - 20.0 * frac * (1.0 - frac)) / 6.0)
+                .max(1.0 / 6.0)
+                .sqrt()
+        } else {
+            1.0
+        };
+        (s, atten)
     } else {
-        values.to_vec()
+        (values.to_vec(), 1.0)
     };
     let med = median_in_place(&mut samples);
     let mut abs_dev: Vec<f64> = samples.into_iter().map(|v| (v - med).abs()).collect();
     let mad = median_in_place(&mut abs_dev);
-    (MAD_TO_SIGMA * mad).max(0.0)
+    (MAD_TO_SIGMA * mad / atten_factor).max(0.0)
 }
 
 /// Check whether `ppm` lies inside any excluded window (bounds auto-ordered).
@@ -720,8 +812,8 @@ pub fn detect_reacting_mixture_drift(
     order.sort_by(|&a, &b| series.points[a].time_s.total_cmp(&series.points[b].time_s));
     let times_s: Vec<f64> = order.iter().map(|&i| series.points[i].time_s).collect();
     let times_min: Vec<f64> = times_s.iter().map(|&t| t / 60.0).collect();
-    let ordered_specs: Vec<&Spectrum1D> =
-        order.iter().map(|&i| &series.points[i].spectrum).collect();
+    let ordered_pts: Vec<_> = order.iter().map(|&i| &series.points[i]).collect();
+    let ordered_specs: Vec<&Spectrum1D> = ordered_pts.iter().map(|p| &p.spectrum).collect();
     let duration_s = (times_s[n_tp - 1] - times_s[0]).max(0.0);
     let duration_min = duration_s / 60.0;
 
@@ -733,10 +825,16 @@ pub fn detect_reacting_mixture_drift(
         );
     }
 
-    // Robust baseline noise sigma across all timepoints.
-    let mut per_spec_sigma: Vec<f64> = ordered_specs
+    // Robust baseline noise sigma across all timepoints (corrected for sub-bin linear interpolation).
+    let mut per_spec_sigma: Vec<f64> = ordered_pts
         .iter()
-        .map(|s| estimate_spectrum_noise_sigma(&s.real))
+        .map(|pt| {
+            estimate_spectrum_noise_sigma(
+                &pt.spectrum.real,
+                pt.applied_shift_ppm,
+                pt.spectrum.axis.step_ppm,
+            )
+        })
         .collect();
     let noise_sigma = median_in_place(&mut per_spec_sigma);
 
@@ -781,6 +879,7 @@ pub fn detect_reacting_mixture_drift(
         slope_to_noise: f64,
         relative_change: f64,
         intermediate_turn: Option<(usize, bool)>,
+        turn_p_value: f64,
         max_shift_drift_ppm: f64,
         shift_drift_ppm_per_min: f64,
         shift_mk_p: f64,
@@ -837,8 +936,15 @@ pub fn detect_reacting_mixture_drift(
         };
         let slope_to_noise = (slope_per_min * duration_min).abs() / integrated_noise.max(1e-12);
 
-        let intermediate_turn =
-            detect_intermediate_turn(&times_s, &integrals, integrated_noise, config.fdr_alpha);
+        let (intermediate_turn, turn_p_value) = match detect_intermediate_turn_with_p(
+            &times_s,
+            &integrals,
+            integrated_noise,
+            config.fdr_alpha,
+        ) {
+            Some((idx, is_rise, p_turn)) => (Some((idx, is_rise)), p_turn),
+            None => (None, 1.0),
+        };
 
         let (max_shift_drift_ppm, shift_drift_ppm_per_min, shift_mk_p) =
             if valid_shift_ppms.len() >= 2 {
@@ -877,6 +983,7 @@ pub fn detect_reacting_mixture_drift(
             slope_to_noise,
             relative_change,
             intermediate_turn,
+            turn_p_value,
             max_shift_drift_ppm,
             shift_drift_ppm_per_min,
             shift_mk_p,
@@ -885,6 +992,8 @@ pub fn detect_reacting_mixture_drift(
 
     let raw_p: Vec<f64> = pending.iter().map(|p| p.mk.p_value).collect();
     let q_values = benjamini_hochberg_fdr(&raw_p);
+    let raw_turn_p: Vec<f64> = pending.iter().map(|p| p.turn_p_value).collect();
+    let turn_q_values = benjamini_hochberg_fdr(&raw_turn_p);
     let raw_shift_p: Vec<f64> = pending.iter().map(|p| p.shift_mk_p).collect();
     let shift_q_values = benjamini_hochberg_fdr(&raw_shift_p);
 
@@ -897,14 +1006,14 @@ pub fn detect_reacting_mixture_drift(
 
     for (idx, p) in pending.into_iter().enumerate() {
         let q_value = q_values[idx];
+        let turn_q_value = turn_q_values[idx];
         let shift_q_value = shift_q_values[idx];
         shift_excursions.push(p.max_shift_drift_ppm);
 
         let (trend, is_significant, apex_index, apex_time_s, rationale) =
-            if let Some((apex_idx, is_rise_then_decay)) = p
-                .intermediate_turn
-                .filter(|_| p.relative_change >= config.min_rel_change)
-            {
+            if let Some((apex_idx, is_rise_then_decay)) = p.intermediate_turn.filter(|_| {
+                turn_q_value <= config.fdr_alpha && p.relative_change >= config.min_rel_change
+            }) {
                 let kind = if is_rise_then_decay {
                     PeakTrendKind::RiseThenDecay
                 } else {
@@ -921,8 +1030,9 @@ pub fn detect_reacting_mixture_drift(
                     Some(apex_idx),
                     Some(times_s[apex_idx]),
                     format!(
-                        "{desc} at t={:.1} s (rel_change={:.1}%)",
+                        "{desc} at t={:.1} s (q_turn={:.2e}, rel_change={:.1}%)",
                         times_s[apex_idx],
+                        turn_q_value,
                         p.relative_change * 100.0
                     ),
                 )
