@@ -283,7 +283,7 @@ fn test_e2e_stdio_newline_lifecycle_and_all_read_tools() {
 
     // Response 2 (id=3): tools/list
     let tools = lines[2]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 28);
+    assert_eq!(tools.len(), 31);
     for t in tools {
         let tname = t["name"].as_str().unwrap();
         let ro = t["annotations"]["readOnlyHint"].as_bool().unwrap();
@@ -732,7 +732,7 @@ fn test_read_only_denial_vs_read_write_sandboxed_mutation_success() {
     .unwrap();
     let list_val: Value = serde_json::from_str(&list_raw).unwrap();
     let visible_tools = list_val["result"]["tools"].as_array().unwrap();
-    assert_eq!(visible_tools.len(), 22);
+    assert_eq!(visible_tools.len(), 25);
     assert!(visible_tools
         .iter()
         .all(|t| t["annotations"]["readOnlyHint"] == true));
@@ -4039,4 +4039,215 @@ fn test_fix3_b9_success_path_zero_untrusted_echo_all_19_tools() {
         atom_val["result"]["structuredContent"]["error"]["kind"], "exchange_parse_error",
         "got: {atom_val}"
     );
+}
+
+#[test]
+fn test_p34_mcp_read_only_tools_and_sandbox() {
+    let sb = TempTestSandbox::new("p34_mcp");
+    let fasta_text = ">demo_idp synthetic proline-rich IDP\n\
+                      GAPGSPGPAGPSPGPPGPAGPSPGPPAGSP\n";
+    fs::write(sb.workspace.join("tau.fasta"), fasta_text).expect("write tau.fasta");
+    fs::write(sb.outside.join("secret.fasta"), ">secret\nACDEFGHIK\n").expect("write secret.fasta");
+
+    let policy = McpSecurityPolicy::read_only([&sb.workspace])
+        .expect("read_only")
+        .with_hide_write_tools_in_read_only(true);
+    let mut server = McpServer::new(policy);
+
+    let call = |srv: &mut McpServer, name: &str, args: Value| -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        let raw = handle_mcp_json_request(srv, &req.to_string()).expect("response");
+        serde_json::from_str(&raw).expect("valid json")
+    };
+
+    // 1. Verify all 3 new tools appear in read-only tools/list with readOnlyHint=true
+    let list_raw = handle_mcp_json_request(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":0,"method":"tools/list"}"#,
+    )
+    .expect("tools/list");
+    let list_val: Value = serde_json::from_str(&list_raw).unwrap();
+    let tools = list_val["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 25);
+    for expected in [
+        "protein_plan_starting_point",
+        "ensemble_bme_reweight",
+        "predict_protein_coil_shifts",
+    ] {
+        let found = tools
+            .iter()
+            .find(|t| t["name"] == expected)
+            .unwrap_or_else(|| panic!("missing tool {expected}"));
+        assert_eq!(found["annotations"]["readOnlyHint"], true);
+        assert_eq!(found["annotations"]["destructiveHint"], false);
+    }
+
+    // 2. protein_plan_starting_point via inline sequence & sandboxed fasta_path
+    let plan_inline = call(
+        &mut server,
+        "protein_plan_starting_point",
+        json!({
+            "sequence": "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG",
+            "protein_name": "/Users/alice/private/ubq.fasta",
+            "ph": 6.5,
+            "temp_k": 298.15,
+            "ionic_strength_m": 0.15,
+            "field_mhz": 600.0
+        }),
+    );
+    assert_eq!(plan_inline["result"]["isError"], false, "{plan_inline}");
+    let psc = &plan_inline["result"]["structuredContent"];
+    assert_eq!(psc["residue_count"], 76);
+    assert!(psc["virtual_peak_counts"]["hsqc"].as_u64().unwrap() > 0);
+    assert!(psc["virtual_peak_counts"]["con"].as_u64().unwrap() > 0);
+    assert!(!psc["recommended_experiments"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!psc["anchor_seed_indices"].as_array().unwrap().is_empty());
+    assert!(!psc["diagnostics"].as_array().unwrap().is_empty());
+    // Must strip host path prefix cleanly
+    assert_eq!(psc["protein_name"], "ubq.fasta");
+
+    let plan_fasta = call(
+        &mut server,
+        "protein_plan_starting_point",
+        json!({ "fasta_path": "tau.fasta", "labeling": "c13-idp" }),
+    );
+    assert_eq!(plan_fasta["result"]["isError"], false, "{plan_fasta}");
+    assert_eq!(
+        plan_fasta["result"]["structuredContent"]["regime"],
+        "HighProlineIdp13C"
+    );
+
+    // Traversal must be denied with ERR_SECURITY_VIOLATION
+    let plan_trav = call(
+        &mut server,
+        "protein_plan_starting_point",
+        json!({ "fasta_path": "../outside/secret.fasta" }),
+    );
+    assert_eq!(plan_trav["result"]["isError"], true);
+    assert_eq!(
+        plan_trav["result"]["structuredContent"]["error"]["code"],
+        ERR_SECURITY_VIOLATION
+    );
+
+    // Mutually exclusive args rejected
+    let plan_both = call(
+        &mut server,
+        "protein_plan_starting_point",
+        json!({ "sequence": "ACDE", "fasta_path": "tau.fasta" }),
+    );
+    assert_eq!(plan_both["result"]["isError"], true);
+
+    // 3. ensemble_bme_reweight via demo + lcurve + cv_folds and inline observables
+    let bme_demo = call(
+        &mut server,
+        "ensemble_bme_reweight",
+        json!({ "demo": true, "lcurve": true, "cv_folds": 4 }),
+    );
+    assert_eq!(bme_demo["result"]["isError"], false, "{bme_demo}");
+    let bsc = &bme_demo["result"]["structuredContent"];
+    assert_eq!(bsc["converged"], true);
+    assert!(
+        bsc["chi2_reweighted"].as_f64().unwrap() < bsc["chi2_prior"].as_f64().unwrap(),
+        "expected reweighted chi2 < prior chi2: {bsc}"
+    );
+    let phi_eff = bsc["phi_eff"].as_f64().unwrap();
+    assert!(phi_eff > 0.0 && phi_eff <= 1.0);
+    assert!(bsc["lcurve"]["selected_theta"].as_f64().unwrap() > 0.0);
+    assert_eq!(bsc["cross_validation"]["folds"], 4);
+
+    // Inline observables
+    let bme_inline = call(
+        &mut server,
+        "ensemble_bme_reweight",
+        json!({
+            "theta": 0.5,
+            "observables": [
+                {
+                    "id": "CA_1",
+                    "kind": "ChemicalShift",
+                    "exp_value": 54.0,
+                    "exp_sigma": 0.3,
+                    "conformer_preds": [55.0, 52.0]
+                },
+                {
+                    "id": "Rh",
+                    "kind": "HydrodynamicRadius",
+                    "exp_value": 20.0,
+                    "exp_sigma": 1.0,
+                    "conformer_preds": [18.0, 26.0]
+                }
+            ]
+        }),
+    );
+    assert_eq!(bme_inline["result"]["isError"], false, "{bme_inline}");
+    assert_eq!(
+        bme_inline["result"]["structuredContent"]["weights"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Invalid sigma rejected cleanly
+    let bme_bad = call(
+        &mut server,
+        "ensemble_bme_reweight",
+        json!({
+            "observables": [
+                {
+                    "id": "bad",
+                    "kind": "ChemicalShift",
+                    "exp_value": 54.0,
+                    "exp_sigma": 0.0,
+                    "conformer_preds": [55.0, 52.0]
+                }
+            ]
+        }),
+    );
+    assert_eq!(bme_bad["result"]["isError"], true);
+
+    // 4. predict_protein_coil_shifts
+    let coil = call(
+        &mut server,
+        "predict_protein_coil_shifts",
+        json!({
+            "sequence": "MGAP",
+            "ph": 7.0,
+            "temp_k": 293.15,
+            "ionic_strength_m": 0.10
+        }),
+    );
+    assert_eq!(coil["result"]["isError"], false, "{coil}");
+    let csc = &coil["result"]["structuredContent"];
+    assert_eq!(csc["residue_count"], 4);
+    let residues = csc["residues"].as_array().unwrap();
+    // N-term Met: hn and n15 must be null
+    assert!(residues[0]["hn"].is_null());
+    assert!(residues[0]["n15"].is_null());
+    assert!(residues[0]["ca"].is_number());
+    assert!(residues[0]["cb"].is_number());
+    assert!(residues[0]["c"].is_number());
+    assert!(residues[0]["ha"].is_number());
+    // Gly (index 1): cb must be null
+    assert!(residues[1]["cb"].is_null());
+    assert!(residues[1]["hn"].is_number());
+    // Pro (index 3): hn must be null
+    assert!(residues[3]["hn"].is_null());
+    assert!(residues[3]["n15"].is_number());
+
+    // Invalid AA rejected cleanly
+    let coil_bad = call(
+        &mut server,
+        "predict_protein_coil_shifts",
+        json!({ "sequence": "M1X2" }),
+    );
+    assert_eq!(coil_bad["result"]["isError"], true);
 }

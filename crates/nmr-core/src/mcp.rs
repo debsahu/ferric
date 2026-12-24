@@ -77,6 +77,10 @@ use crate::dosy::{
     DosySequenceType, DosySolvent, GradientShape, IltConfig, ModelSelectionCriterion,
     SoluteCompactnessClass, VarianDosyOverrides, ILT_ARTIFACT_CAVEAT,
 };
+use crate::ensemble_bme::{
+    cross_validate_bme, run_bme_reweighting, select_bme_theta_lcurve, BmeConfig, BmeObservable,
+    BmeObservableKind,
+};
 use crate::evidence_graph::{
     AlternativePairing, AssignmentAlternativeCandidate, AssignmentAlternativeSet, AssignmentLink,
     AssignmentMode, EvidenceGraph, EvidenceGraphError, EvidenceNucleus, ExperimentKind,
@@ -105,6 +109,7 @@ use crate::peaks::{
     experiment_rules, is_backbone_experiment, read_peaks_str, write_peaks, Peak,
     ALL_EXPERIMENT_NAMES, EXPERIMENT_NAMES,
 };
+use crate::potenci::{predict_potenci_coil_shifts, PotenciConditions};
 use crate::priors::{
     estimate_reference_offsets_detailed, sync_detailed_reference_offsets, Priors, ATOMS,
 };
@@ -131,6 +136,7 @@ use crate::relax_fit::{decay_inputs_from_series, fit_decay_batch_cpu, ExpFitConf
 use crate::relax_io::{parse_relax_series_nef_str, parse_relax_series_tsv_str};
 use crate::solver::{assign, prepare_scoring_priors, AnnealConfig, ScoreConfig};
 use crate::spinsystems::{build_spin_systems, Tolerances};
+use crate::starting_point_planner::{build_starting_point_plan, PlannerInput, PlannerLabeling};
 use crate::struct_shifts::{
     predict_structure_shifts_with_firewall, StructShiftConfig, StructureModel,
 };
@@ -180,6 +186,18 @@ pub const MAX_MCP_REACTION_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum length in ASCII characters for sanitized MCP parse/domain error messages (`160`).
 pub const MAX_MCP_ERROR_MESSAGE_CHARS: usize = 160;
+
+/// Maximum inline amino-acid sequence length accepted by Phase 34 MCP tools.
+const MAX_MCP_SEQ_CHARS: usize = 16_384;
+
+/// Maximum inline observable count accepted by `ensemble_bme_reweight`.
+const MAX_MCP_BME_OBSERVABLES: usize = 4_096;
+
+/// Maximum conformer count accepted by `ensemble_bme_reweight`.
+const MAX_MCP_BME_CONFORMERS: usize = 4_096;
+
+/// Maximum `theta_grid` length accepted by `ensemble_bme_reweight`.
+const MAX_MCP_BME_THETA_GRID: usize = 64;
 
 /// JSON-RPC 2.0 standard parse error (`Invalid JSON was received by the server`).
 pub const ERR_PARSE_ERROR: i32 = -32700;
@@ -4288,6 +4306,9 @@ impl McpServer {
                     | "project_export_share_link"
                     | "project_create"
                     | "project_sanitize"
+                    | "protein_plan_starting_point"
+                    | "ensemble_bme_reweight"
+                    | "predict_protein_coil_shifts"
             )
         {
             return Err(JsonRpcError {
@@ -4333,6 +4354,9 @@ impl McpServer {
             "project_export_share_link" => self.tool_project_export_share_link(&args_map),
             "project_create" => self.tool_project_create(&args_map),
             "project_sanitize" => self.tool_project_sanitize(&args_map),
+            "protein_plan_starting_point" => self.tool_protein_plan_starting_point(&args_map),
+            "ensemble_bme_reweight" => self.tool_ensemble_bme_reweight(&args_map),
+            "predict_protein_coil_shifts" => self.tool_predict_protein_coil_shifts(&args_map),
             "__test_panic_probe" => {
                 panic!("simulated internal tool panic for MCP catch_unwind guard verification");
             }
@@ -8700,6 +8724,528 @@ impl McpServer {
         }))
     }
 
+    fn tool_protein_plan_starting_point(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        if let Some(net_err) = Self::reject_network_or_fetch_args(args) {
+            return net_err;
+        }
+        let inline_seq = args.get("sequence").and_then(Value::as_str);
+        let fasta_path = args.get("fasta_path").and_then(Value::as_str);
+        if inline_seq.is_some() && fasta_path.is_some() {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "supply only one of 'sequence' or 'fasta_path', not both",
+            );
+        }
+
+        let sanitize_protein_label = |raw: &str| -> String {
+            let basename = raw
+                .trim()
+                .rsplit(['/', '\\'])
+                .find(|seg| !seg.is_empty())
+                .unwrap_or("query_protein");
+            sanitize_untrusted_path_label(basename)
+        };
+
+        let (derived_name, sequence) = if let Some(raw_fasta) = fasta_path {
+            let resolved = match self.policy.resolve_sandboxed_path(raw_fasta) {
+                Ok(p) => p,
+                Err(sec) => return sec.to_tool_error_result(),
+            };
+            let disp = self.policy.relativize_display_path(&resolved);
+            let text = match read_bounded_regular_file_to_string(
+                &resolved,
+                &disp,
+                MAX_MCP_PHASE21_TEXT_BYTES,
+            ) {
+                Ok(t) => t,
+                Err(err_res) => return err_res,
+            };
+            let mut hdr_name: Option<String> = None;
+            let mut seq = String::new();
+            let mut headers = 0usize;
+            for line in text.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with(';') {
+                    continue;
+                }
+                if let Some(h) = t.strip_prefix('>') {
+                    headers += 1;
+                    if headers > 1 {
+                        return McpCallToolResult::domain_error(
+                            "fasta_parse_error",
+                            "multi-entry FASTA is not supported; supply a single protein sequence",
+                        );
+                    }
+                    let tok = h.split_whitespace().next().unwrap_or("").trim();
+                    if !tok.is_empty() {
+                        hdr_name = Some(sanitize_protein_label(tok));
+                    }
+                } else {
+                    seq.push_str(t);
+                    if seq.len() > MAX_MCP_SEQ_CHARS {
+                        return McpCallToolResult::domain_error(
+                            "invalid_arguments",
+                            format!("sequence exceeds maximum length ({MAX_MCP_SEQ_CHARS} chars)"),
+                        );
+                    }
+                }
+            }
+            if seq.is_empty() {
+                return McpCallToolResult::domain_error(
+                    "fasta_parse_error",
+                    "FASTA file contains no amino-acid sequence",
+                );
+            }
+            (hdr_name.unwrap_or_else(|| "query_protein".to_string()), seq)
+        } else if let Some(seq) = inline_seq {
+            if seq.len() > MAX_MCP_SEQ_CHARS {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("sequence exceeds maximum length ({MAX_MCP_SEQ_CHARS} chars)"),
+                );
+            }
+            ("query_protein".to_string(), seq.to_string())
+        } else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "missing required argument 'sequence' or 'fasta_path'",
+            );
+        };
+
+        let protein_name = args
+            .get("protein_name")
+            .and_then(Value::as_str)
+            .map(sanitize_protein_label)
+            .unwrap_or(derived_name);
+
+        let ph = match args.get("ph") {
+            None | Some(Value::Null) => 6.5,
+            Some(v) => match v.as_f64() {
+                Some(x) if x.is_finite() && (0.0..=14.0).contains(&x) => x,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'ph' must be a finite number in [0.0, 14.0]",
+                    );
+                }
+            },
+        };
+        let temperature_k = match args.get("temp_k") {
+            None | Some(Value::Null) => 298.15,
+            Some(v) => match v.as_f64() {
+                Some(x) if x.is_finite() && x > 0.0 => x,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'temp_k' must be a finite number > 0.0",
+                    );
+                }
+            },
+        };
+        let ionic_strength_m = match args.get("ionic_strength_m") {
+            None | Some(Value::Null) => 0.15,
+            Some(v) => match v.as_f64() {
+                Some(x) if x.is_finite() && x >= 0.0 => x,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'ionic_strength_m' must be a finite number >= 0.0",
+                    );
+                }
+            },
+        };
+        let field_mhz = match args.get("field_mhz") {
+            None | Some(Value::Null) => 600.0,
+            Some(v) => match v.as_f64() {
+                Some(x) if x.is_finite() && x > 0.0 => x,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'field_mhz' must be a finite number > 0.0",
+                    );
+                }
+            },
+        };
+        let labeling = match args.get("labeling").and_then(Value::as_str) {
+            None => PlannerLabeling::Uniform15N13C,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "uniform" | "uniform15n13c" | "15n13c" | "15n-13c" => {
+                    PlannerLabeling::Uniform15N13C
+                }
+                "perdeuterated" | "perdeuterated2h15n13c" | "2h15n13c" | "2h-15n-13c" => {
+                    PlannerLabeling::Perdeuterated2H15N13C
+                }
+                "methyl-ilvmat" | "methyl_ilvmat" | "methylilvmat13c" | "ilvmat" | "methyl" => {
+                    PlannerLabeling::MethylIlvmat13C
+                }
+                "c13-idp" | "c13_idp" | "c13detectedidp" | "c13" | "idp-13c" | "con" => {
+                    PlannerLabeling::C13DetectedIdp
+                }
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'labeling' must be uniform, perdeuterated, methyl-ilvmat, or c13-idp",
+                    );
+                }
+            },
+        };
+
+        let input = PlannerInput {
+            protein_name,
+            sequence,
+            ph,
+            temperature_k,
+            ionic_strength_m,
+            field_mhz,
+            labeling,
+            molecular_weight_kda: None,
+            plddt: None,
+        };
+        let plan = match build_starting_point_plan(&input) {
+            Ok(p) => p,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "planner_error",
+                    structured_parse_error("planner_error", &e),
+                );
+            }
+        };
+
+        McpCallToolResult::ok_json(&json!({
+            "protein_name": sanitize_protein_label(&plan.protein_name),
+            "residue_count": plan.residue_count,
+            "estimated_mw_kda": plan.estimated_mw_kda,
+            "proline_fraction": plan.proline_fraction,
+            "glycine_fraction": plan.glycine_fraction,
+            "regime": plan.regime,
+            "crowding_index": plan.crowding_index,
+            "virtual_peak_counts": {
+                "hsqc": plan.virtual_hsqc.len(),
+                "con": plan.virtual_con.len(),
+                "methyl": plan.virtual_methyl.len(),
+            },
+            "anchor_seed_indices": plan.anchor_seed_indices,
+            "recommended_experiments": plan.recommended_experiments,
+            "diagnostics": plan.diagnostics,
+        }))
+    }
+
+    fn tool_ensemble_bme_reweight(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        if let Some(net_err) = Self::reject_network_or_fetch_args(args) {
+            return net_err;
+        }
+        let demo = args.get("demo").and_then(Value::as_bool).unwrap_or(false);
+        let has_inline = args.get("observables").is_some_and(|v| !v.is_null());
+        if demo && has_inline {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "supply either 'demo: true' or inline 'observables', not both",
+            );
+        }
+
+        let (observables, prior_weights): (Vec<BmeObservable>, Option<Vec<f64>>) = if demo {
+            let w_true = [0.72_f64, 0.28_f64];
+            let mk =
+                |id: &str, kind: BmeObservableKind, p0: f64, p1: f64, sigma: f64| BmeObservable {
+                    id: id.to_string(),
+                    kind,
+                    exp_value: w_true[0] * p0 + w_true[1] * p1,
+                    exp_sigma: sigma,
+                    conformer_preds: vec![p0, p1],
+                };
+            (
+                vec![
+                    mk("CA_12", BmeObservableKind::ChemicalShift, 54.6, 52.1, 0.35),
+                    mk("C_12", BmeObservableKind::ChemicalShift, 178.4, 176.2, 0.40),
+                    mk("CA_25", BmeObservableKind::ChemicalShift, 58.9, 56.4, 0.35),
+                    mk("CB_25", BmeObservableKind::ChemicalShift, 28.4, 30.1, 0.35),
+                    mk("PRE_40", BmeObservableKind::Pre, 0.32, 0.86, 0.08),
+                    mk("RDC_18", BmeObservableKind::Rdc, 6.2, -1.8, 0.90),
+                    mk("3J_HNHA_15", BmeObservableKind::JCoupling3, 4.4, 7.2, 0.45),
+                    mk(
+                        "Rh",
+                        BmeObservableKind::HydrodynamicRadius,
+                        18.2,
+                        26.8,
+                        1.20,
+                    ),
+                ],
+                Some(vec![0.5, 0.5]),
+            )
+        } else if let Some(obs_val) = args.get("observables") {
+            let Some(arr) = obs_val.as_array() else {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "'observables' must be a JSON array",
+                );
+            };
+            if arr.is_empty() || arr.len() > MAX_MCP_BME_OBSERVABLES {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("'observables' length must be in 1..={MAX_MCP_BME_OBSERVABLES}"),
+                );
+            }
+            let obs: Vec<BmeObservable> = match serde_json::from_value(obs_val.clone()) {
+                Ok(o) => o,
+                Err(e) => {
+                    return McpCallToolResult::domain_error(
+                        "bme_parse_error",
+                        structured_parse_error("bme_parse_error", &e.to_string()),
+                    );
+                }
+            };
+            if obs
+                .iter()
+                .any(|o| o.conformer_preds.len() > MAX_MCP_BME_CONFORMERS)
+            {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("conformer_preds length exceeds limit ({MAX_MCP_BME_CONFORMERS})"),
+                );
+            }
+            let prior = match args.get("prior_weights") {
+                None | Some(Value::Null) => None,
+                Some(pv) => match serde_json::from_value::<Vec<f64>>(pv.clone()) {
+                    Ok(w) if w.len() <= MAX_MCP_BME_CONFORMERS => Some(w),
+                    Ok(_) => {
+                        return McpCallToolResult::domain_error(
+                            "invalid_arguments",
+                            format!(
+                                "prior_weights length exceeds limit ({MAX_MCP_BME_CONFORMERS})"
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        return McpCallToolResult::domain_error(
+                            "bme_parse_error",
+                            structured_parse_error("bme_parse_error", &e.to_string()),
+                        );
+                    }
+                },
+            };
+            (obs, prior)
+        } else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "missing required argument: pass 'demo: true' or inline 'observables'",
+            );
+        };
+
+        let theta = match args.get("theta") {
+            None | Some(Value::Null) => 1.0,
+            Some(v) => match v.as_f64() {
+                Some(x) if x.is_finite() && x > 0.0 => x,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'theta' must be a finite number > 0.0",
+                    );
+                }
+            },
+        };
+        let run_lcurve = args.get("lcurve").and_then(Value::as_bool).unwrap_or(false);
+        let theta_grid: Option<Vec<f64>> = match args.get("theta_grid") {
+            None | Some(Value::Null) => None,
+            Some(gv) => match serde_json::from_value::<Vec<f64>>(gv.clone()) {
+                Ok(g) if !g.is_empty() && g.len() <= MAX_MCP_BME_THETA_GRID => Some(g),
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!("'theta_grid' must be a non-empty array of <= {MAX_MCP_BME_THETA_GRID} numbers"),
+                    );
+                }
+            },
+        };
+        let cv_folds: Option<usize> = match args.get("cv_folds") {
+            None | Some(Value::Null) => None,
+            Some(cv) => match cv.as_u64() {
+                Some(k) if k >= 2 => usize::try_from(k).ok(),
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'cv_folds' must be an integer >= 2",
+                    );
+                }
+            },
+        };
+
+        let base_cfg = BmeConfig {
+            theta,
+            ..BmeConfig::default()
+        };
+        let lcurve_res = if run_lcurve {
+            const DEFAULT_GRID: &[f64] = &[
+                0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0,
+            ];
+            let grid = theta_grid.as_deref().unwrap_or(DEFAULT_GRID);
+            match select_bme_theta_lcurve(&observables, prior_weights.as_deref(), grid, &base_cfg) {
+                Ok(lc) => Some(lc),
+                Err(e) => {
+                    return McpCallToolResult::domain_error(
+                        "bme_error",
+                        structured_parse_error("bme_error", &e),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        let fit = if let Some(ref lc) = lcurve_res {
+            lc.selected_result.clone()
+        } else {
+            match run_bme_reweighting(&observables, prior_weights.as_deref(), &base_cfg) {
+                Ok(r) => r,
+                Err(e) => {
+                    return McpCallToolResult::domain_error(
+                        "bme_error",
+                        structured_parse_error("bme_error", &e),
+                    );
+                }
+            }
+        };
+
+        let cv_res = if let Some(k) = cv_folds {
+            let cv_cfg = BmeConfig {
+                theta: fit.theta,
+                ..base_cfg
+            };
+            match cross_validate_bme(&observables, prior_weights.as_deref(), k, &cv_cfg) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    return McpCallToolResult::domain_error(
+                        "bme_error",
+                        structured_parse_error("bme_error", &e),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut payload = json!({
+            "theta": fit.theta,
+            "chi2_prior": fit.chi2_prior,
+            "chi2_reweighted": fit.chi2_reweighted,
+            "reduced_chi2_prior": fit.reduced_chi2_prior,
+            "reduced_chi2_reweighted": fit.reduced_chi2_reweighted,
+            "kl_divergence": fit.kl_divergence,
+            "phi_eff": fit.phi_eff,
+            "converged": fit.converged,
+            "iterations": fit.iterations,
+            "weights": fit.weights,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(lc) = lcurve_res {
+                obj.insert(
+                    "lcurve".to_string(),
+                    json!({
+                        "selected_theta": lc.selected_theta,
+                        "points": lc.points,
+                    }),
+                );
+            }
+            if let Some(cv) = cv_res {
+                obj.insert("cross_validation".to_string(), json!(cv));
+            }
+        }
+        McpCallToolResult::ok_json(&payload)
+    }
+
+    fn tool_predict_protein_coil_shifts(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        if let Some(net_err) = Self::reject_network_or_fetch_args(args) {
+            return net_err;
+        }
+        let Some(sequence) = args.get("sequence").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "missing required string argument 'sequence'",
+            );
+        };
+        if sequence.len() > MAX_MCP_SEQ_CHARS {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                format!("sequence exceeds maximum length ({MAX_MCP_SEQ_CHARS} chars)"),
+            );
+        }
+        let ph = match args.get("ph") {
+            None | Some(Value::Null) => 6.5,
+            Some(v) => match v.as_f64() {
+                Some(x) if x.is_finite() && (0.0..=14.0).contains(&x) => x,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'ph' must be a finite number in [0.0, 14.0]",
+                    );
+                }
+            },
+        };
+        let temperature_k = match args.get("temp_k") {
+            None | Some(Value::Null) => 298.15,
+            Some(v) => match v.as_f64() {
+                Some(x) if x.is_finite() && x > 0.0 => x,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'temp_k' must be a finite number > 0.0",
+                    );
+                }
+            },
+        };
+        let ionic_strength_m = match args.get("ionic_strength_m") {
+            None | Some(Value::Null) => 0.15,
+            Some(v) => match v.as_f64() {
+                Some(x) if x.is_finite() && x >= 0.0 => x,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'ionic_strength_m' must be a finite number >= 0.0",
+                    );
+                }
+            },
+        };
+
+        let cond = PotenciConditions {
+            ph,
+            temperature_k,
+            ionic_strength_m,
+        };
+        let rows = match predict_potenci_coil_shifts(sequence, &cond) {
+            Ok(r) => r,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "potenci_error",
+                    structured_parse_error("potenci_error", &e),
+                );
+            }
+        };
+        let residues_json: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "res_index": r.res_index,
+                    "aa": r.aa.to_string(),
+                    "hn": r.hn,
+                    "n15": r.n15,
+                    "ca": r.ca,
+                    "cb": r.cb,
+                    "c": r.c_prime,
+                    "ha": r.ha,
+                })
+            })
+            .collect();
+
+        McpCallToolResult::ok_json(&json!({
+            "residue_count": residues_json.len(),
+            "conditions": {
+                "ph": ph,
+                "temperature_k": temperature_k,
+                "ionic_strength_m": ionic_strength_m,
+            },
+            "residues": residues_json,
+        }))
+    }
+
     fn tool_score_cofold_poses(&self, args: &Map<String, Value>) -> McpCallToolResult {
         if let Some(net_err) = Self::reject_network_or_fetch_args(args) {
             return net_err;
@@ -11971,6 +12517,154 @@ pub fn project_tool_descriptors() -> Vec<McpToolDescriptor> {
                 title: "Sanitize FERRIC Project Archive".to_string(),
                 read_only_hint: false,
                 destructive_hint: true,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "protein_plan_starting_point".to_string(),
+            description: "Predict the NMR assignment regime, Uversky (2000) charge-hydropathy disorder diagnostics, virtual peak counts (HSQC/CON/Methyl), anchor seeds, and prioritized Day-1 experiments from an inline sequence or sandboxed single-entry FASTA file (read-only, zero host paths).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "sequence": {
+                        "type": "string",
+                        "description": "Inline single-letter amino-acid sequence (mutually exclusive with fasta_path)."
+                    },
+                    "fasta_path": {
+                        "type": "string",
+                        "description": "Sandboxed workspace path to a single-entry FASTA file (mutually exclusive with sequence)."
+                    },
+                    "protein_name": {
+                        "type": "string",
+                        "description": "Optional display label for the protein."
+                    },
+                    "ph": {
+                        "type": "number",
+                        "description": "Sample pH in [0.0, 14.0] (default: 6.5)."
+                    },
+                    "temp_k": {
+                        "type": "number",
+                        "description": "Sample temperature in Kelvin (default: 298.15)."
+                    },
+                    "ionic_strength_m": {
+                        "type": "number",
+                        "description": "Ionic strength in Molar >= 0.0 (default: 0.15)."
+                    },
+                    "field_mhz": {
+                        "type": "number",
+                        "description": "1H Larmor frequency in MHz (default: 600.0)."
+                    },
+                    "labeling": {
+                        "type": "string",
+                        "enum": ["uniform", "perdeuterated", "methyl-ilvmat", "c13-idp"],
+                        "description": "Isotopic labeling scheme (default: uniform)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Plan Protein NMR Starting Point".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "ensemble_bme_reweight".to_string(),
+            description: "Run Bayesian / Maximum-Entropy (BME) multi-conformer ensemble reweighting on inline experimental observables or a built-in 2-state IDP demo, with optional L-curve theta selection and K-fold cross-validation (read-only).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "demo": {
+                        "type": "boolean",
+                        "description": "Use the built-in 2-state synthetic IDP ensemble demo (mutually exclusive with observables)."
+                    },
+                    "observables": {
+                        "type": "array",
+                        "description": "Inline array of BmeObservable objects ({id, kind, exp_value, exp_sigma, conformer_preds}).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "kind": {
+                                    "type": "string",
+                                    "enum": ["ChemicalShift", "Pre", "Rdc", "JCoupling3", "HydrodynamicRadius"]
+                                },
+                                "exp_value": { "type": "number" },
+                                "exp_sigma": { "type": "number" },
+                                "conformer_preds": {
+                                    "type": "array",
+                                    "items": { "type": "number" }
+                                }
+                            },
+                            "required": ["id", "kind", "exp_value", "exp_sigma", "conformer_preds"]
+                        }
+                    },
+                    "prior_weights": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "description": "Optional non-negative prior conformer weights (normalized internally)."
+                    },
+                    "theta": {
+                        "type": "number",
+                        "description": "Prior regularization scale theta > 0 (default: 1.0)."
+                    },
+                    "lcurve": {
+                        "type": "boolean",
+                        "description": "Run automated logarithmic theta L-curve elbow selection (default: false)."
+                    },
+                    "theta_grid": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "description": "Optional positive theta values for the L-curve sweep."
+                    },
+                    "cv_folds": {
+                        "type": "integer",
+                        "description": "Optional K-fold held-out cross-validation count (K >= 2)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "BME Ensemble Reweighting".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "predict_protein_coil_shifts".to_string(),
+            description: "Predict POTENCI sequence-dependent random-coil backbone chemical shifts (hn, n15, ca, cb, c, ha) with i+/-2 neighbor, Henderson-Hasselbalch pH, Debye-Huckel ionic-strength, and temperature corrections. N-terminal hn/n15 are null.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "sequence": {
+                        "type": "string",
+                        "description": "Single-letter standard amino-acid sequence."
+                    },
+                    "ph": {
+                        "type": "number",
+                        "description": "Sample pH in [0.0, 14.0] (default: 6.5)."
+                    },
+                    "temp_k": {
+                        "type": "number",
+                        "description": "Sample temperature in Kelvin (default: 298.15)."
+                    },
+                    "ionic_strength_m": {
+                        "type": "number",
+                        "description": "Ionic strength in Molar >= 0.0 (default: 0.15)."
+                    }
+                },
+                "required": ["sequence"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Predict POTENCI Random-Coil Shifts".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
                 idempotent_hint: true,
                 open_world_hint: false,
             },

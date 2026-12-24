@@ -152,7 +152,7 @@ fn test_cli_mcp_stdio_read_only_and_read_write_subprocess_roundtrip() {
     assert_eq!(lines.len(), 6);
     assert_eq!(lines[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
     let ro_tools = lines[1]["result"]["tools"].as_array().expect("tools");
-    assert_eq!(ro_tools.len(), 22);
+    assert_eq!(ro_tools.len(), 25);
     let prompts = lines[2]["result"]["prompts"].as_array().expect("prompts");
     assert_eq!(prompts.len(), 6);
     assert_eq!(lines[3]["result"]["isError"], false);
@@ -873,4 +873,82 @@ fn test_s5_cli_mcp_access_mode_env_and_http_header_downgrade() {
 
     let status = http_child.wait().unwrap();
     assert!(status.success());
+}
+
+#[test]
+fn test_cli_mcp_p34_read_only_tools_smoke() {
+    let sb = CliSandbox::new("p34_mcp_smoke");
+    let mut child = Command::new(nmrassign_bin())
+        .args([
+            "mcp",
+            "--transport",
+            "stdio",
+            "--root",
+            sb.workspace.to_str().expect("utf8 path"),
+            "--mode",
+            "read-only",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ferric mcp stdio");
+
+    {
+        let stdin = child.stdin.as_mut().expect("child stdin");
+        for req in [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "protein_plan_starting_point",
+                    "arguments": {
+                        "sequence": "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG",
+                        "field_mhz": 800.0
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "ensemble_bme_reweight",
+                    "arguments": { "demo": true, "lcurve": true }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "predict_protein_coil_shifts",
+                    "arguments": { "sequence": "MGAE", "ph": 6.5 }
+                }
+            }),
+        ] {
+            writeln!(stdin, "{}", serde_json::to_string(&req).expect("json")).expect("write line");
+        }
+    }
+
+    let out = child.wait_with_output().expect("wait child");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("parse jsonrpc line"))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["result"]["isError"], false);
+    assert_eq!(lines[0]["result"]["structuredContent"]["residue_count"], 76);
+    assert_eq!(lines[1]["result"]["isError"], false);
+    assert_eq!(lines[1]["result"]["structuredContent"]["converged"], true);
+    assert_eq!(lines[2]["result"]["isError"], false);
+    assert!(lines[2]["result"]["structuredContent"]["residues"][0]["hn"].is_null());
+    assert!(lines[2]["result"]["structuredContent"]["residues"][0]["n15"].is_null());
+    assert!(lines[2]["result"]["structuredContent"]["residues"][2]["hn"].is_number());
 }

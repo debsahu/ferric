@@ -10,13 +10,21 @@
 //!   MacKerell, A. D. Jr. et al. (*J. Phys. Chem. B* **1998**, 102, 3586-3616, CHARMM22 partial charges);
 //!   Sitkoff, D. & Case, D. A. (*Prog. Nucl. Magn. Reson. Spectrosc.* **1998**, 32, 165-190).
 //! - Sahakyan, A. B., Vranken, W. F., Cavalli, A. & Vendruscolo, M. (*Angew. Chem. Int. Ed.* **2011**, 50, 9620-9623).
+//! - Nielsen, J. T. & Mulder, F. A. A. (*J. Biomol. NMR* **2018**, 70, 141-165) (`POTENCI` coil shifts).
+//! - Darrows, M. Y. et al. (*J. Chem. Theory Comput.* **2025**, 21, 4266-4275) (`LEGOLAS` lazy-loaded neural shifts).
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use nmr_core::lazy_model_loader::{validate_bundle_filename, LazyModelKind, LazyModelRegistry};
+use nmr_core::legolas_shifts::{
+    legolas_lazy_bundle_spec, load_legolas_bundle_lazy_from_cache_dir, AtomShiftPrediction,
+};
+use nmr_core::potenci::PotenciConditions;
 use nmr_core::struct_shifts::{
-    predict_structure_shifts_with_firewall, StructShiftConfig, StructShiftPredictionReport,
-    StructureModel,
+    blend_3d_and_potenci_shifts, predict_structure_shifts_with_firewall, HybridResidueShifts,
+    StructShiftConfig, StructShiftPredictionReport, StructureModel,
 };
 use nmr_core::torsion_db::HomologFirewallQuery;
 
@@ -64,12 +72,18 @@ pub fn predict_shifts_usage() -> &'static str {
     "ferric predict-shifts -- Clean-room 3D coordinate (.cif/.pdb) to NMR chemical-shift forward predictor\n\
      Usage:\n\
        ferric predict-shifts --structure <model.cif|model.pdb> [--ph 6.5] [--temp-k 298.15] \\\n\
+                             [--ionic-strength 0.15] [--potenci-hybrid] \\\n\
+                             [--legolas-weights <bundle> --legolas-sha256 <hex64>] \\\n\
                              [--methyl-ilvmat] [--exclude-pdb <ids>] [--exclude-bmrb <ids>] \\\n\
                              [--exclude-topology <id>] [-o <out.str|out.nef|out.tsv|out.json>]\n\n\
      Options:\n\
        --structure | --pdb | --cif <path>  Input 3D protein model (.cif/.mmcif or .pdb)\n\
        --ph <f64>                          Sample pH for Henderson-Hasselbalch coil titration [default: 6.5]\n\
        --temp-k <f64>                      Sample temperature in Kelvin [default: 298.15]\n\
+       --ionic-strength <f64>              Ionic strength in Molar (>= 0) for POTENCI coil shifts [default: 0.15]\n\
+       --potenci-hybrid                    Blend 3D physics shifts with POTENCI coil shifts via smoothstep(pLDDT)\n\
+       --legolas-weights <path>            Optional trained LEGOLAS-V1 bundle (fails closed if untrained/invalid)\n\
+       --legolas-sha256 <hex64>            Expected lowercase SHA-256 hex digest for --legolas-weights\n\
        --methyl-ilvmat                     Also predict ILVMAT sidechain methyl (13C, 1H) shifts\n\
        --exclude-pdb <ids>                 Comma-separated PDB IDs excluded by Layer 1 HomologFirewall\n\
        --exclude-bmrb <ids>                Comma-separated BMRB IDs excluded by Layer 1 HomologFirewall\n\
@@ -93,16 +107,154 @@ fn push_csv_items(dst: &mut Vec<String>, raw: &str) {
     }
 }
 
+fn validate_sha256_hex(raw: &str, flag: &str) -> Result<String, String> {
+    let hex = raw.trim().to_ascii_lowercase();
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "invalid {flag} value: expected 64 hexadecimal SHA-256 characters"
+        ));
+    }
+    Ok(hex)
+}
+
+fn load_verified_legolas_predictions(
+    weights_path: &Path,
+    sha256_hex: &str,
+    model: &StructureModel,
+) -> Result<Vec<AtomShiftPrediction>, String> {
+    let filename = weights_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "invalid --legolas-weights filename".to_string())?;
+    validate_bundle_filename(filename)
+        .map_err(|e| format!("invalid --legolas-weights filename: {e}"))?;
+    let cache_dir = match weights_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let model_id = "legolas-backbone-cli";
+    let mut registry = LazyModelRegistry::new();
+    registry.register(legolas_lazy_bundle_spec(
+        model_id,
+        LazyModelKind::LegolasBackbone,
+        filename,
+        sha256_hex,
+        "MIT",
+        "local-user-bundle",
+    ));
+    let legolas = load_legolas_bundle_lazy_from_cache_dir(&mut registry, model_id, cache_dir, true)
+        .map_err(|e| format!("LEGOLAS lazy loader refused bundle: {e}"))?;
+    legolas
+        .predict_structure_model(model)
+        .map_err(|e| format!("LEGOLAS prediction refused: {e}"))
+}
+
+fn render_hybrid_tsv(rows: &[HybridResidueShifts]) -> String {
+    let fmt_opt = |v: Option<f64>| match v {
+        Some(x) => format!("{x:.4}"),
+        None => ".".to_string(),
+    };
+    let mut out =
+        String::from("chain\tseq_id\tres_name\tplddt\tweight_3d\tsource\tH\tN\tCA\tCB\tC\tHA\n");
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t{:.2}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            r.chain_id,
+            r.seq_id,
+            r.res_name,
+            r.plddt,
+            r.weight_3d,
+            r.source.as_str(),
+            fmt_opt(r.hn),
+            fmt_opt(r.n15),
+            fmt_opt(r.ca),
+            fmt_opt(r.cb),
+            fmt_opt(r.c_prime),
+            fmt_opt(r.ha)
+        );
+    }
+    out
+}
+
 fn render_report(
     report: &StructShiftPredictionReport,
     fmt: OutputFormat,
     entry_name: &str,
+    ionic_strength_m: f64,
+    hybrid: Option<&[HybridResidueShifts]>,
+    legolas_preds: Option<&[AtomShiftPrediction]>,
 ) -> Result<String, String> {
+    if let Some(h_rows) = hybrid {
+        match fmt {
+            OutputFormat::Tsv => return Ok(render_hybrid_tsv(h_rows)),
+            OutputFormat::Json => {
+                let base_json = report.to_json_str()?;
+                let mut value: serde_json::Value = serde_json::from_str(&base_json)
+                    .map_err(|e| format!("failed to parse base report JSON: {e}"))?;
+                let obj = value
+                    .as_object_mut()
+                    .ok_or_else(|| "base report JSON is not an object".to_string())?;
+                obj.insert(
+                    "ionic_strength_m".to_string(),
+                    serde_json::json!(ionic_strength_m),
+                );
+                obj.insert(
+                    "potenci_hybrid".to_string(),
+                    serde_json::to_value(h_rows)
+                        .map_err(|e| format!("failed to serialize potenci_hybrid: {e}"))?,
+                );
+                if let Some(lp) = legolas_preds {
+                    obj.insert(
+                        "legolas_status".to_string(),
+                        serde_json::json!("loaded_verified_trained"),
+                    );
+                    obj.insert(
+                        "legolas_predictions".to_string(),
+                        serde_json::to_value(lp)
+                            .map_err(|e| format!("failed to serialize legolas_predictions: {e}"))?,
+                    );
+                } else {
+                    obj.insert(
+                        "legolas_status".to_string(),
+                        serde_json::json!("not_loaded"),
+                    );
+                }
+                return serde_json::to_string_pretty(&value)
+                    .map_err(|e| format!("failed to serialize hybrid report JSON: {e}"));
+            }
+            OutputFormat::Star | OutputFormat::Nef => {
+                return Err("--potenci-hybrid supports --format json or --format tsv".to_string());
+            }
+        }
+    }
+
     match fmt {
         OutputFormat::Star => Ok(report.to_nmrstar_str()),
         OutputFormat::Nef => Ok(report.to_nef_str(entry_name)),
         OutputFormat::Tsv => Ok(report.to_tsv_str()),
-        OutputFormat::Json => report.to_json_str(),
+        OutputFormat::Json => {
+            if let Some(lp) = legolas_preds {
+                let base_json = report.to_json_str()?;
+                let mut value: serde_json::Value = serde_json::from_str(&base_json)
+                    .map_err(|e| format!("failed to parse base report JSON: {e}"))?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert(
+                        "legolas_status".to_string(),
+                        serde_json::json!("loaded_verified_trained"),
+                    );
+                    obj.insert(
+                        "legolas_predictions".to_string(),
+                        serde_json::to_value(lp)
+                            .map_err(|e| format!("failed to serialize legolas_predictions: {e}"))?,
+                    );
+                }
+                serde_json::to_string_pretty(&value)
+                    .map_err(|e| format!("failed to serialize LEGOLAS report JSON: {e}"))
+            } else {
+                report.to_json_str()
+            }
+        }
     }
 }
 
@@ -117,6 +269,10 @@ pub fn run_predict_shifts_cli(args: &[String]) -> Result<(), String> {
     let mut explicit_format: Option<OutputFormat> = None;
     let mut cfg = StructShiftConfig::default();
     let mut fw_query = HomologFirewallQuery::default();
+    let mut potenci_hybrid = false;
+    let mut ionic_strength_m: f64 = 0.15;
+    let mut legolas_weights: Option<PathBuf> = None;
+    let mut legolas_sha256: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -160,6 +316,29 @@ pub fn run_predict_shifts_cli(args: &[String]) -> Result<(), String> {
                     ));
                 }
                 cfg.temperature_kelvin = tk;
+            }
+            "--ionic-strength" => {
+                let v = next_val(&mut i, flag)?;
+                let ism: f64 = v
+                    .parse()
+                    .map_err(|e| format!("invalid --ionic-strength {v:?}: {e}"))?;
+                if !ism.is_finite() || ism < 0.0 {
+                    return Err(format!(
+                        "--ionic-strength {ism} must be finite and >= 0.0 M"
+                    ));
+                }
+                ionic_strength_m = ism;
+            }
+            "--potenci-hybrid" => {
+                potenci_hybrid = true;
+            }
+            "--legolas-weights" => {
+                let v = next_val(&mut i, flag)?;
+                legolas_weights = Some(PathBuf::from(v));
+            }
+            "--legolas-sha256" => {
+                let v = next_val(&mut i, flag)?;
+                legolas_sha256 = Some(validate_sha256_hex(v, "--legolas-sha256")?);
             }
             "--methyl-ilvmat" => {
                 cfg.include_methyl_ilvmat = true;
@@ -244,14 +423,45 @@ pub fn run_predict_shifts_cli(args: &[String]) -> Result<(), String> {
         (None, None) => OutputFormat::Tsv,
     };
 
+    if legolas_sha256.is_some() && legolas_weights.is_none() {
+        return Err("--legolas-sha256 requires --legolas-weights <bundle>".to_string());
+    }
+    if legolas_weights.is_some() && legolas_sha256.is_none() {
+        return Err(
+            "refusing --legolas-weights without --legolas-sha256 <64-hex> (fail-closed SHA-256 verification required)"
+                .to_string(),
+        );
+    }
+
     let model = StructureModel::parse_file(&struct_path, cfg.force_bfactor_plddt)?;
+    let legolas_preds = match (legolas_weights.as_deref(), legolas_sha256.as_deref()) {
+        (Some(wp), Some(sha)) => Some(load_verified_legolas_predictions(wp, sha, &model)?),
+        _ => None,
+    };
     let report = predict_structure_shifts_with_firewall(&model, &fw_query, &cfg)?;
+    let hybrid = if potenci_hybrid {
+        let cond = PotenciConditions {
+            ph: cfg.sample_ph,
+            temperature_k: cfg.temperature_kelvin,
+            ionic_strength_m,
+        };
+        Some(blend_3d_and_potenci_shifts(&report, &cond)?)
+    } else {
+        None
+    };
 
     let entry_name = struct_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("predicted_shifts");
-    let rendered = render_report(&report, fmt, entry_name)?;
+    let rendered = render_report(
+        &report,
+        fmt,
+        entry_name,
+        ionic_strength_m,
+        hybrid.as_deref(),
+        legolas_preds.as_deref(),
+    )?;
 
     if let Some(ref out_p) = out_path {
         if let Some(parent) = out_p.parent() {
