@@ -16,6 +16,10 @@
 //!   strategies in intrinsically disordered proteins.
 //! - Tugarinov, V., Hwang, P. M., Ollerenshaw, J. E. & Kay, L. E. (*J. Am. Chem. Soc.* 2003,
 //!   125, 10420–10428) for `ILVMAT` `13C`-methyl TROSY strategies in high-MW proteins.
+//! - Kyte, J. & Doolittle, R. F. (*J. Mol. Biol.* 1982, 157, 105–132) for the amino-acid
+//!   hydropathy scale.
+//! - Uversky, V. N., Gillespie, J. R. & Fink, A. L. (*Proteins* 2000, 41, 415–427) for the
+//!   sequence-only charge–hydropathy disorder boundary.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +38,11 @@ const PROLINE_IDP_FRACTION_THRESHOLD: f64 = 0.12;
 const HIGH_MW_METHYL_KDA_THRESHOLD: f64 = 35.0;
 const IDP_PLDDT_THRESHOLD: f64 = 65.0;
 const C13_IDP_PLDDT_THRESHOLD: f64 = 70.0;
+const N_TERM_PKA: f64 = 8.00;
+const C_TERM_PKA: f64 = 3.10;
+const UVERSKY_INTERCEPT: f64 = 1.151;
+const UVERSKY_SLOPE: f64 = 2.785;
+const UVERSKY_BORDERLINE_MARGIN: f64 = 0.03;
 const EXPORT_SCHEMA_VERSION: &str = "ferric-starting-point-v1";
 const EXPORT_FORMAT_TAG: &str = "ferric-project-plan";
 
@@ -240,28 +249,125 @@ fn estimate_mw_kda(seq: &[char]) -> f64 {
     (sum_da + WATER_MASS_DA) / 1000.0
 }
 
+/// Sequence-only Uversky et al. (*Proteins* 2000, 41, 415–427) charge–hydropathy metrics.
+#[derive(Clone, Copy, Debug)]
+struct ChargeHydropathy {
+    /// Mean absolute net charge per residue `<R> = |Q(pH)| / N`.
+    mean_abs_charge: f64,
+    /// Mean normalized Kyte–Doolittle hydropathy `<H> ∈ [0, 1]`.
+    mean_hydropathy: f64,
+    /// Uversky disorder boundary `<H>_b = (<R> + 1.151) / 2.785`.
+    boundary_hydropathy: f64,
+}
+
+impl ChargeHydropathy {
+    /// Returns `true` when the sequence falls on the disordered side (`<H> < <H>_b`).
+    fn is_disordered(self) -> bool {
+        self.mean_hydropathy < self.boundary_hydropathy
+    }
+}
+
+/// Standard Kyte & Doolittle (*J. Mol. Biol.* 1982, 157, 105–132) hydropathy index.
+fn kyte_doolittle_hydropathy(aa: char) -> f64 {
+    match aa {
+        'I' => 4.5,
+        'V' => 4.2,
+        'L' => 3.8,
+        'F' => 2.8,
+        'C' => 2.5,
+        'M' => 1.9,
+        'A' => 1.8,
+        'G' => -0.4,
+        'T' => -0.7,
+        'S' => -0.8,
+        'W' => -0.9,
+        'Y' => -1.3,
+        'P' => -1.6,
+        'H' => -3.2,
+        'E' => -3.5,
+        'Q' => -3.5,
+        'D' => -3.5,
+        'N' => -3.5,
+        'K' => -3.9,
+        'R' => -4.5,
+        _ => 0.0,
+    }
+}
+
+/// Compute Henderson–Hasselbalch net charge per residue and normalized Kyte–Doolittle hydropathy.
+fn compute_charge_hydropathy(seq: &[char], ph: f64) -> ChargeHydropathy {
+    let n = seq.len().max(1) as f64;
+    let frac_prot = |pka: f64| 1.0 / (1.0 + 10.0_f64.powf(ph - pka));
+
+    // Terminal groups: N-terminus (+1 when protonated), C-terminus (-1 when deprotonated).
+    let mut net_charge = frac_prot(N_TERM_PKA) - (1.0 - frac_prot(C_TERM_PKA));
+    let mut hydro_sum = 0.0_f64;
+
+    for &aa in seq {
+        hydro_sum += (kyte_doolittle_hydropathy(aa) + 4.5) / 9.0;
+        net_charge += match aa {
+            'K' => frac_prot(10.50),
+            'R' => frac_prot(12.50),
+            'H' => frac_prot(6.45),
+            'D' => -(1.0 - frac_prot(3.86)),
+            'E' => -(1.0 - frac_prot(4.34)),
+            'C' => -(1.0 - frac_prot(8.55)),
+            'Y' => -(1.0 - frac_prot(9.80)),
+            _ => 0.0,
+        };
+    }
+
+    let mean_abs_charge = net_charge.abs() / n;
+    let mean_hydropathy = (hydro_sum / n).clamp(0.0, 1.0);
+    let boundary_hydropathy = (mean_abs_charge + UVERSKY_INTERCEPT) / UVERSKY_SLOPE;
+
+    ChargeHydropathy {
+        mean_abs_charge,
+        mean_hydropathy,
+        boundary_hydropathy,
+    }
+}
+
 /// Classify the primary NMR assignment strategy regime.
 fn classify_regime(
     estimated_mw_kda: f64,
     proline_fraction: f64,
     mean_plddt: Option<f64>,
     labeling: PlannerLabeling,
+    charge_hydropathy: Option<ChargeHydropathy>,
 ) -> PlannerRegime {
     if estimated_mw_kda >= HIGH_MW_METHYL_KDA_THRESHOLD
         || labeling == PlannerLabeling::MethylIlvmat13C
     {
         return PlannerRegime::LargeSupramolecularMethyl;
     }
-    if proline_fraction >= PROLINE_IDP_FRACTION_THRESHOLD
-        || (labeling == PlannerLabeling::C13DetectedIdp
-            && mean_plddt.is_none_or(|p| p < C13_IDP_PLDDT_THRESHOLD))
-    {
-        return PlannerRegime::HighProlineIdp13C;
+
+    match mean_plddt {
+        Some(p) => {
+            if p < C13_IDP_PLDDT_THRESHOLD
+                && (proline_fraction >= PROLINE_IDP_FRACTION_THRESHOLD
+                    || labeling == PlannerLabeling::C13DetectedIdp)
+            {
+                PlannerRegime::HighProlineIdp13C
+            } else if p < IDP_PLDDT_THRESHOLD {
+                PlannerRegime::IntrinsicallyDisorderedHn
+            } else {
+                PlannerRegime::GlobularTripleRes
+            }
+        }
+        None => {
+            let seq_disordered = charge_hydropathy.is_some_and(ChargeHydropathy::is_disordered);
+            if proline_fraction >= PROLINE_IDP_FRACTION_THRESHOLD
+                || labeling == PlannerLabeling::C13DetectedIdp
+            {
+                PlannerRegime::HighProlineIdp13C
+            } else if seq_disordered {
+                PlannerRegime::IntrinsicallyDisorderedHn
+            } else {
+                PlannerRegime::GlobularTripleRes
+            }
+        }
     }
-    if mean_plddt.is_some_and(|p| p < IDP_PLDDT_THRESHOLD) {
-        return PlannerRegime::IntrinsicallyDisorderedHn;
-    }
-    PlannerRegime::GlobularTripleRes
 }
 
 /// Return residue-specific amide proton temperature coefficient `dδ(H^N)/dT` (`ppm/K`).
@@ -567,6 +673,7 @@ struct DiagnosticsContext {
     proline_fraction: f64,
     glycine_fraction: f64,
     mean_plddt: Option<f64>,
+    charge_hydropathy: Option<ChargeHydropathy>,
     regime: PlannerRegime,
     crowding_index: f64,
     methyl_count: usize,
@@ -921,6 +1028,7 @@ fn build_diagnostics(seq: &[char], input: &PlannerInput, ctx: DiagnosticsContext
         proline_fraction,
         glycine_fraction,
         mean_plddt,
+        charge_hydropathy,
         regime,
         crowding_index,
         methyl_count,
@@ -939,11 +1047,19 @@ fn build_diagnostics(seq: &[char], input: &PlannerInput, ctx: DiagnosticsContext
         .windows(10.min(n))
         .any(|w| w.iter().filter(|&&c| c == 'P').count() >= 3);
     if proline_fraction >= PROLINE_IDP_FRACTION_THRESHOLD || has_pp_motif || has_pro_cluster {
-        notes.push(format!(
-            "Elevated Proline content ({pro_count}/{n}, {:.1}%): standard HN walks break at Proline{}; 13C-detected CON/CANCO recommended.",
-            100.0 * proline_fraction,
-            if has_pp_motif { " (consecutive PP motifs detected)" } else { "" }
-        ));
+        if regime == PlannerRegime::GlobularTripleRes {
+            notes.push(format!(
+                "Elevated Proline content ({pro_count}/{n}, {:.1}%) in folded backbone: creates up to {pro_count} sequential HN walk chain breaks{}; consider supplemental 13C-detected CON/CANCO to bridge Proline-rich segments.",
+                100.0 * proline_fraction,
+                if has_pp_motif { " (consecutive PP motifs detected)" } else { "" }
+            ));
+        } else {
+            notes.push(format!(
+                "Elevated Proline content ({pro_count}/{n}, {:.1}%): standard HN walks break at Proline{}; 13C-detected CON/CANCO recommended.",
+                100.0 * proline_fraction,
+                if has_pp_motif { " (consecutive PP motifs detected)" } else { "" }
+            ));
+        }
     } else if pro_count > 0 {
         notes.push(format!(
             "Proline count: {pro_count}/{n} ({:.1}%) creating up to {pro_count} sequential HN walk breaks.",
@@ -993,11 +1109,25 @@ fn build_diagnostics(seq: &[char], input: &PlannerInput, ctx: DiagnosticsContext
             "Structure model pLDDT: mean {mean:.1} ({:.1}% residues < 70; widened uncertainty ellipses applied to disordered segments).",
             100.0 * low_frac
         ));
-    } else {
-        notes.push(
-            "No pLDDT structure model supplied: virtual reference planes use sequence-only random-coil shifts adjusted for pH, T, and ionic strength."
-                .to_string(),
-        );
+    } else if let Some(ch) = charge_hydropathy {
+        if ch.is_disordered() {
+            notes.push(format!(
+                "No 3D structure/pLDDT supplied; Uversky (2000) charge-hydropathy predicts disorder (<R>={:.4}, <H>={:.4} < <H>_b={:.4}).",
+                ch.mean_abs_charge, ch.mean_hydropathy, ch.boundary_hydropathy
+            ));
+        } else {
+            notes.push(format!(
+                "No 3D structure/pLDDT supplied; regime assumes a folded protein based on sequence charge-hydropathy (<R>={:.4}, <H>={:.4} >= <H>_b={:.4}).",
+                ch.mean_abs_charge, ch.mean_hydropathy, ch.boundary_hydropathy
+            ));
+        }
+        if (ch.mean_hydropathy - ch.boundary_hydropathy).abs() < UVERSKY_BORDERLINE_MARGIN {
+            notes.push(format!(
+                "Borderline global charge-hydropathy margin (|<H> - <H>_b| = {:.4} < {:.2}); supply a 3D model/pLDDT to disambiguate local disorder or amphipathic/NAC domains.",
+                (ch.mean_hydropathy - ch.boundary_hydropathy).abs(),
+                UVERSKY_BORDERLINE_MARGIN
+            ));
+        }
     }
 
     notes.push(format!(
@@ -1021,12 +1151,16 @@ pub fn build_starting_point_plan(input: &PlannerInput) -> Result<StartingPointPl
         .plddt
         .as_ref()
         .map(|vals| vals.iter().sum::<f64>() / vals.len() as f64);
+    let charge_hydropathy = mean_plddt
+        .is_none()
+        .then(|| compute_charge_hydropathy(&seq, input.ph));
 
     let regime = classify_regime(
         estimated_mw_kda,
         proline_fraction,
         mean_plddt,
         input.labeling,
+        charge_hydropathy,
     );
     let shifts =
         predict_adjusted_backbone(&seq, input.ph, input.temperature_k, input.ionic_strength_m);
@@ -1137,6 +1271,7 @@ pub fn build_starting_point_plan(input: &PlannerInput) -> Result<StartingPointPl
             proline_fraction,
             glycine_fraction,
             mean_plddt,
+            charge_hydropathy,
             regime,
             crowding_index,
             methyl_count: virtual_methyl.len(),
