@@ -25,14 +25,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::dihedrals::random_coil_shifts;
 use crate::methyl_trosy::MethylGroupKind;
+use crate::potenci::{predict_potenci_coil_shifts, PotenciConditions};
 use crate::priors::one_to_three;
 
 const WATER_MASS_DA: f64 = 18.015_28;
-const REF_PH: f64 = 5.0;
 const REF_TEMP_K: f64 = 298.15;
-const REF_IONIC_M: f64 = 0.10;
 const REF_FIELD_MHZ: f64 = 600.0;
 const PROLINE_IDP_FRACTION_THRESHOLD: f64 = 0.12;
 const HIGH_MW_METHYL_KDA_THRESHOLD: f64 = 35.0;
@@ -370,190 +368,28 @@ fn classify_regime(
     }
 }
 
-/// Return residue-specific amide proton temperature coefficient `dδ(H^N)/dT` (`ppm/K`).
-fn amide_h_temp_coeff(aa: char) -> f64 {
-    match aa {
-        'G' => -0.0078,
-        'A' => -0.0074,
-        'S' => -0.0076,
-        'T' => -0.0072,
-        'D' | 'N' => -0.0071,
-        'E' | 'Q' => -0.0069,
-        'K' | 'R' => -0.0068,
-        'H' => -0.0070,
-        'I' | 'V' => -0.0060,
-        'L' => -0.0064,
-        'F' | 'Y' | 'W' => -0.0062,
-        'C' | 'M' => -0.0066,
-        _ => -0.0068,
-    }
-}
-
-/// Simple Debye–Hückel ionic-strength screening term relative to `0.10 M`.
-fn debye_huckel_delta(ionic_strength_m: f64) -> f64 {
-    let cur = ionic_strength_m.clamp(0.0, 2.0).sqrt();
-    let ref_s = REF_IONIC_M.sqrt();
-    cur / (1.0 + cur) - ref_s / (1.0 + ref_s)
-}
-
-/// Henderson–Hasselbalch protonation fraction shift relative to `pH 5.0` for ionizable residues.
-fn protonation_delta(aa: char, ph: f64, ionic_strength_m: f64) -> (f64, f64, f64) {
-    let dh = debye_huckel_delta(ionic_strength_m);
-    let (pka0, z_shift, dh_h, dh_n, dh_c) = match aa {
-        // Acidic sidechains deprotonate above pKa: Δδ = (δ_prot - δ_deprot) * (f_prot - f_prot_ref)
-        'D' => (3.86, 0.509, -0.07, -0.90, -0.55),
-        'E' => (4.34, 0.509, -0.06, -0.75, -0.45),
-        'H' => (6.45, -0.509, 0.14, 1.35, -0.40),
-        'C' => (8.55, 0.509, -0.08, -0.60, -0.35),
-        'Y' => (9.80, 0.509, -0.04, -0.30, -0.20),
-        'K' => (10.50, -0.509, 0.05, 0.40, 0.15),
-        'R' => (12.50, -0.509, 0.03, 0.25, 0.10),
-        _ => return (0.0, 0.0, 0.0),
-    };
-    let pka_eff = (pka0 + z_shift * dh).clamp(2.0, 13.5);
-    let f_cur = 1.0 / (1.0 + 10.0_f64.powf(ph - pka_eff));
-    let f_ref = 1.0 / (1.0 + 10.0_f64.powf(REF_PH - pka0));
-    let df = f_cur - f_ref;
-    (dh_h * df, dh_n * df, dh_c * df)
-}
-
-/// Nearest-neighbor (`i - 1` and `i + 1`) coil adjustments for `H^N`, `15N`, and `13C'`.
-fn neighbor_backbone_delta(prev_aa: Option<char>, next_aa: Option<char>) -> (f64, f64, f64) {
-    let mut dh = 0.0;
-    let mut dn = 0.0;
-    let mut dc = 0.0;
-    if let Some(p) = prev_aa {
-        match p {
-            'P' => {
-                dh += 0.12;
-                dn += 1.90;
-                dc += 0.15;
-            }
-            'G' => {
-                dh += 0.08;
-                dn -= 1.20;
-                dc -= 0.10;
-            }
-            'A' => {
-                dh -= 0.04;
-                dn -= 0.55;
-            }
-            'S' | 'T' => {
-                dh += 0.06;
-                dn += 1.35;
-                dc -= 0.12;
-            }
-            'I' | 'V' => {
-                dh -= 0.05;
-                dn += 2.10;
-                dc -= 0.20;
-            }
-            'L' | 'M' => {
-                dh -= 0.03;
-                dn += 0.70;
-            }
-            'F' | 'Y' | 'W' => {
-                dh -= 0.16;
-                dn += 0.90;
-                dc -= 0.30;
-            }
-            'D' | 'N' => {
-                dh += 0.07;
-                dn += 0.85;
-            }
-            'E' | 'Q' | 'K' | 'R' => {
-                dh += 0.02;
-                dn += 0.45;
-            }
-            'H' | 'C' => {
-                dh += 0.04;
-                dn += 1.15;
-            }
-            _ => {}
-        }
-    }
-    if let Some(nxt) = next_aa {
-        match nxt {
-            'P' => {
-                // Additional small amide adjustment (C'/CA/CB already adjusted by `random_coil_shifts`).
-                dh += 0.05;
-                dn -= 0.65;
-            }
-            'G' => {
-                dh += 0.04;
-                dn += 0.40;
-            }
-            'F' | 'Y' | 'W' => {
-                dh -= 0.09;
-                dn -= 0.35;
-                dc -= 0.18;
-            }
-            'I' | 'V' => {
-                dh -= 0.03;
-                dn -= 0.45;
-            }
-            'S' | 'T' => {
-                dh += 0.03;
-                dn += 0.30;
-            }
-            _ => {}
-        }
-    }
-    (dh, dn, dc)
-}
-
-/// Predict baseline backbone `(H^N, 15N, 13C')` shifts at `(pH, T, I)` using
-/// `crate::dihedrals::random_coil_shifts` plus local pH/T/ionic-strength/neighbor corrections.
+/// Predict baseline backbone `(H^N, 15N, 13C')` shifts at `(pH, T, I)` via
+/// [`crate::potenci::predict_potenci_coil_shifts`] (`ncIDP` + `i ± 2` neighbors + pH/T/I).
 fn predict_adjusted_backbone(
-    seq: &[char],
+    seq_str: &str,
     ph: f64,
     temperature_k: f64,
     ionic_strength_m: f64,
-) -> Vec<AdjustedBackboneShifts> {
-    let dt = temperature_k - REF_TEMP_K;
-    let dh_screen = debye_huckel_delta(ionic_strength_m);
-    let n = seq.len();
-    let mut out = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let aa = seq[i];
-        let prev_aa = (i > 0).then(|| seq[i - 1]);
-        let next_aa = (i + 1 < n).then(|| seq[i + 1]);
-        let next_is_pro = next_aa == Some('P');
-        let rc = random_coil_shifts(one_to_three(aa), false, next_is_pro);
-
-        let (ph_h, ph_n, ph_c) = protonation_delta(aa, ph, ionic_strength_m);
-        let (nb_h, nb_n, nb_c) = neighbor_backbone_delta(prev_aa, next_aa);
-
-        let charge_factor = match aa {
-            'D' | 'E' => -1.0,
-            'K' | 'R' | 'H' => 1.0,
-            _ => 0.0,
-        };
-        let ion_h = 0.035 * charge_factor * dh_screen;
-        let ion_n = 0.18 * charge_factor * dh_screen;
-        let ion_c = 0.08 * charge_factor * dh_screen;
-
-        let t_h = amide_h_temp_coeff(aa) * dt;
-        let t_n = -0.025 * dt;
-        let t_c = -0.008 * dt;
-
-        let h = if aa == 'P' {
-            0.0
-        } else {
-            rc.h + ph_h + nb_h + ion_h + t_h
-        };
-        let n_shift = rc.n + ph_n + nb_n + ion_n + t_n;
-        let c_shift = rc.c + ph_c + nb_c + ion_c + t_c;
-
-        out.push(AdjustedBackboneShifts {
-            h,
-            n: n_shift,
-            c: c_shift,
-        });
-    }
-
-    out
+) -> Result<Vec<AdjustedBackboneShifts>, String> {
+    let cond = PotenciConditions {
+        ph,
+        temperature_k,
+        ionic_strength_m,
+    };
+    let rows = predict_potenci_coil_shifts(seq_str, &cond)?;
+    Ok(rows
+        .into_iter()
+        .map(|r| AdjustedBackboneShifts {
+            h: r.hn.unwrap_or(0.0),
+            n: r.n15.unwrap_or(0.0),
+            c: r.c_prime.unwrap_or(0.0),
+        })
+        .collect())
 }
 
 /// Deterministic neighbor dispersion term for methyl groups so repeated residue types
@@ -1162,8 +998,13 @@ pub fn build_starting_point_plan(input: &PlannerInput) -> Result<StartingPointPl
         input.labeling,
         charge_hydropathy,
     );
-    let shifts =
-        predict_adjusted_backbone(&seq, input.ph, input.temperature_k, input.ionic_strength_m);
+    let seq_str: String = seq.iter().collect();
+    let shifts = predict_adjusted_backbone(
+        &seq_str,
+        input.ph,
+        input.temperature_k,
+        input.ionic_strength_m,
+    )?;
 
     // Linewidth / ppm-uncertainty scaling: strictly narrows with increasing field_mhz.
     let field_scale = REF_FIELD_MHZ / input.field_mhz;
