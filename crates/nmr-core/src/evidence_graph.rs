@@ -16,6 +16,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::chem_analyt::elucidation::ElucidationSessionResult;
 use crate::chem_assign::{is_carbon_nucleus, AutoAssign1DResult};
 use crate::reaction_monitor::{
     emit_drift_to_evidence_graph, MultiModalityKind, MultiModalitySlot, ReactionAnalysisSummary,
@@ -43,6 +44,8 @@ pub enum EvidenceNucleus {
     N15,
     P31,
     F19,
+    B11,
+    Si29,
     Other(String),
 }
 
@@ -193,6 +196,51 @@ fn err(code: &str, message: impl Into<String>) -> EvidenceGraphError {
 /// Schema version tag emitted by [`EvidenceGraph`].
 pub const EVIDENCE_GRAPH_SCHEMA_VERSION: &str = "ferric.evidence_graph.v1";
 
+/// Schema version tag emitted by [`ElucidationSummaryRecord`].
+pub const ELUCIDATION_SUMMARY_SCHEMA_VERSION: &str = "ferric.elucidation_summary.v1";
+
+/// Ranked candidate hypothesis captured inside an [`ElucidationSummaryRecord`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElucidationHypothesisRecord {
+    pub rank: usize,
+    pub canonical_smiles: String,
+    pub formula: String,
+    pub exact_mass_da: f64,
+    pub rdbe: f64,
+    pub posterior_prob: f64,
+    pub log_likelihood: f64,
+    pub total_cost: f64,
+    pub h1_mae_ppm: Option<f64>,
+    pub c13_mae_ppm: Option<f64>,
+    pub matched_peaks: usize,
+    pub missing_peaks: usize,
+    pub spurious_peaks: usize,
+}
+
+/// Ranked next-experiment recommendation captured inside an [`ElucidationSummaryRecord`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElucidationSuggestionRecord {
+    pub experiment: String,
+    pub information_gain_bits: f64,
+    pub already_acquired: bool,
+    pub distinguishing_peak_count: usize,
+    pub rationale: String,
+}
+
+/// Auditable closed-loop CASE summary attached idempotently to an [`EvidenceGraph`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElucidationSummaryRecord {
+    pub id: String,
+    pub schema_version: String,
+    pub posterior_entropy_bits: f64,
+    pub is_degenerate: bool,
+    pub acquired_experiments: Vec<String>,
+    pub hypotheses: Vec<ElucidationHypothesisRecord>,
+    pub suggestions: Vec<ElucidationSuggestionRecord>,
+    pub rejected_count: usize,
+    pub notes: String,
+}
+
 /// Complete 3-layer cross-spectrum evidence graph (`Observations -> Resonances -> Targets`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceGraph {
@@ -206,6 +254,8 @@ pub struct EvidenceGraph {
     pub alternative_sets: Vec<AssignmentAlternativeSet>,
     #[serde(default)]
     pub multi_modality: Vec<MultiModalitySlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elucidation_summaries: Vec<ElucidationSummaryRecord>,
 }
 
 impl Default for EvidenceGraph {
@@ -227,6 +277,7 @@ impl EvidenceGraph {
             links: Vec::new(),
             alternative_sets: Vec::new(),
             multi_modality: Vec::new(),
+            elucidation_summaries: Vec::new(),
         }
     }
 
@@ -264,9 +315,17 @@ impl EvidenceGraph {
             "multi_modality",
             &mut errors,
         );
+        collect_unique_ids(
+            self.elucidation_summaries.iter().map(|s| s.id.as_str()),
+            "elucidation_summary",
+            &mut errors,
+        );
 
         for slot in &self.multi_modality {
             validate_multi_modality_slot(slot, &mut errors);
+        }
+        for summary in &self.elucidation_summaries {
+            validate_elucidation_summary(summary, &mut errors);
         }
 
         for obs in &self.observations {
@@ -589,6 +648,86 @@ impl EvidenceGraph {
         if let Err(errs) = self.validate() {
             self.observations.truncate(orig_obs_len);
             self.multi_modality.truncate(orig_mm_len);
+            return Err(errs);
+        }
+        Ok(())
+    }
+
+    /// Idempotently attach a closed-loop [`ElucidationSessionResult`] summary (ranked
+    /// hypotheses, residuals, and Shannon-MI 2D experiment suggestions) under `summary_id`.
+    ///
+    /// Calling this method repeatedly with the same `summary_id` updates the existing record
+    /// in place instead of creating duplicates, keeping JSON serialization deterministic.
+    /// Rolls back atomically if validation fails.
+    pub fn attach_elucidation_summary(
+        &mut self,
+        summary_id: &str,
+        session: &ElucidationSessionResult,
+    ) -> Result<(), Vec<EvidenceGraphError>> {
+        if summary_id.trim().is_empty() {
+            return Err(vec![err(
+                "EMPTY_ID",
+                "elucidation_summary id must not be empty",
+            )]);
+        }
+
+        let record = ElucidationSummaryRecord {
+            id: summary_id.to_string(),
+            schema_version: ELUCIDATION_SUMMARY_SCHEMA_VERSION.to_string(),
+            posterior_entropy_bits: session.posterior_entropy_bits,
+            is_degenerate: session.is_degenerate,
+            acquired_experiments: session
+                .acquired_experiments
+                .iter()
+                .map(|e| e.as_str().to_string())
+                .collect(),
+            hypotheses: session
+                .ranked_candidates
+                .iter()
+                .map(|c| ElucidationHypothesisRecord {
+                    rank: c.rank,
+                    canonical_smiles: c.canonical_smiles.clone(),
+                    formula: c.formula.clone(),
+                    exact_mass_da: c.exact_mass_da,
+                    rdbe: c.rdbe,
+                    posterior_prob: c.posterior_prob,
+                    log_likelihood: c.log_likelihood,
+                    total_cost: c.total_cost,
+                    h1_mae_ppm: c.h1_mae_ppm,
+                    c13_mae_ppm: c.c13_mae_ppm,
+                    matched_peaks: c.matched_peaks,
+                    missing_peaks: c.missing_peaks,
+                    spurious_peaks: c.spurious_peaks,
+                })
+                .collect(),
+            suggestions: session
+                .suggestions
+                .iter()
+                .map(|s| ElucidationSuggestionRecord {
+                    experiment: s.experiment.as_str().to_string(),
+                    information_gain_bits: s.information_gain_bits,
+                    already_acquired: s.already_acquired,
+                    distinguishing_peak_count: s.distinguishing_peak_pairs.len(),
+                    rationale: s.rationale.clone(),
+                })
+                .collect(),
+            rejected_count: session.rejected_candidates.len(),
+            notes: session.summary_note.clone(),
+        };
+
+        let backup = self.elucidation_summaries.clone();
+        if let Some(existing) = self
+            .elucidation_summaries
+            .iter_mut()
+            .find(|s| s.id == summary_id)
+        {
+            *existing = record;
+        } else {
+            self.elucidation_summaries.push(record);
+        }
+
+        if let Err(errs) = self.validate() {
+            self.elucidation_summaries = backup;
             return Err(errs);
         }
         Ok(())
@@ -1039,6 +1178,58 @@ fn validate_anchor(obs_id: &str, anchor: &SpectralAnchor, errors: &mut Vec<Evide
                     format!("observation '{obs_id}' has invalid CrossPeak2D anchor"),
                 ));
             }
+        }
+    }
+}
+
+fn validate_elucidation_summary(
+    summary: &ElucidationSummaryRecord,
+    errors: &mut Vec<EvidenceGraphError>,
+) {
+    if !summary.posterior_entropy_bits.is_finite() || summary.posterior_entropy_bits < 0.0 {
+        errors.push(err(
+            "INVALID_ELUCIDATION_SUMMARY",
+            format!(
+                "elucidation_summary '{}' has invalid posterior_entropy_bits {}",
+                summary.id, summary.posterior_entropy_bits
+            ),
+        ));
+    }
+    for h in &summary.hypotheses {
+        if !h.posterior_prob.is_finite() || !(0.0..=1.0).contains(&h.posterior_prob) {
+            errors.push(err(
+                "INVALID_POSTERIOR_PROB",
+                format!(
+                    "elucidation_summary '{}' hypothesis '{}' has invalid posterior_prob {}",
+                    summary.id, h.canonical_smiles, h.posterior_prob
+                ),
+            ));
+        }
+        if !h.exact_mass_da.is_finite()
+            || !h.rdbe.is_finite()
+            || !h.log_likelihood.is_finite()
+            || !h.total_cost.is_finite()
+            || h.h1_mae_ppm.is_some_and(|v| !v.is_finite() || v < 0.0)
+            || h.c13_mae_ppm.is_some_and(|v| !v.is_finite() || v < 0.0)
+        {
+            errors.push(err(
+                "INVALID_ELUCIDATION_SUMMARY",
+                format!(
+                    "elucidation_summary '{}' hypothesis '{}' has non-finite or negative metric",
+                    summary.id, h.canonical_smiles
+                ),
+            ));
+        }
+    }
+    for s in &summary.suggestions {
+        if !s.information_gain_bits.is_finite() || s.information_gain_bits < 0.0 {
+            errors.push(err(
+                "INVALID_ELUCIDATION_SUMMARY",
+                format!(
+                    "elucidation_summary '{}' suggestion '{}' has invalid information_gain_bits {}",
+                    summary.id, s.experiment, s.information_gain_bits
+                ),
+            ));
         }
     }
 }

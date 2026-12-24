@@ -2118,6 +2118,8 @@ fn evidence_nucleus_label(nuc: &EvidenceNucleus) -> String {
         EvidenceNucleus::N15 => "15N".to_string(),
         EvidenceNucleus::P31 => "31P".to_string(),
         EvidenceNucleus::F19 => "19F".to_string(),
+        EvidenceNucleus::B11 => "11B".to_string(),
+        EvidenceNucleus::Si29 => "29Si".to_string(),
         EvidenceNucleus::Other(lbl) => sanitize_prompt_text(lbl),
     }
 }
