@@ -80,6 +80,7 @@ DEFAULT_GAP_OPEN = -11
 DEFAULT_GAP_EXTEND = -1
 DEFAULT_MAX_SEQ_ID = 0.25
 DEFAULT_MIN_SHORTER_COVERAGE = 0.50
+DEFAULT_MIN_LENGTH = 25
 
 _NEG_INF = -10**9
 
@@ -635,6 +636,7 @@ def build_corpus_manifest(
     gap_extend: int = DEFAULT_GAP_EXTEND,
     val_fraction: float = 0.15,
     holdout_fraction: float = 0.15,
+    min_length: int = DEFAULT_MIN_LENGTH,
     external_clusters_tsv: Optional[str] = None,
     external_cluster_tool: Optional[str] = None,
     external_cluster_version: Optional[str] = None,
@@ -649,9 +651,12 @@ def build_corpus_manifest(
         raise ValueError(
             f"gap_open and gap_extend must be negative, got {gap_open}, {gap_extend}"
         )
+    if min_length < 0:
+        raise ValueError(f"min_length must be >= 0, got {min_length}")
 
     normalized: List[Dict[str, str]] = []
     seen_ids: Set[str] = set()
+    excluded_short_entries = 0
     for raw in raw_entries:
         validate_entry_license(raw)
         eid = str(raw["entry_id"]).strip()
@@ -660,6 +665,10 @@ def build_corpus_manifest(
         if eid in seen_ids:
             raise ValueError(f"duplicate entry_id {eid!r}")
         seen_ids.add(eid)
+        seq = clean_sequence(raw["sequence"])
+        if min_length > 0 and len(seq) < min_length:
+            excluded_short_entries += 1
+            continue
         normalized.append(
             {
                 "entry_id": eid,
@@ -667,7 +676,7 @@ def build_corpus_manifest(
                 "license": str(raw["license"]).strip(),
                 "bmrb_id": str(raw.get("bmrb_id", "")),
                 "pdb_id": str(raw.get("pdb_id", "")),
-                "sequence": clean_sequence(raw["sequence"]),
+                "sequence": seq,
             }
         )
     normalized.sort(key=lambda e: e["entry_id"])
@@ -750,6 +759,8 @@ def build_corpus_manifest(
         "gap_extend": gap_extend,
         "max_seq_id": max_seq_id,
         "min_shorter_coverage": min_shorter_coverage,
+        "min_length": min_length,
+        "excluded_short_entries": excluded_short_entries,
         "audit_mode": audit_mode,
         "num_entries": len(records),
         "num_clusters": len(clusters),
@@ -899,6 +910,28 @@ def run_self_test() -> int:
     assert spurious_links == 0, f"expected 0 spurious links, got {spurious_links}"
     assert n_rand_clusters >= 10, f"expected >= 10 clusters, got {n_rand_clusters}"
 
+    # Verify ultra-short peptides (< min_length=25) are excluded before clustering so they
+    # cannot spuriously bridge unrelated long proteins.
+    short_entries = entries + [
+        {
+            "entry_id": "PEPTIDE_8MER",
+            "source": "BMRB",
+            "license": "Public Domain",
+            "sequence": "ACDEFGHI",
+        }
+    ]
+    short_filtered = build_corpus_manifest(
+        short_entries,
+        max_seq_id=DEFAULT_MAX_SEQ_ID,
+        min_shorter_coverage=DEFAULT_MIN_SHORTER_COVERAGE,
+        val_fraction=0.2,
+        holdout_fraction=0.2,
+    )
+    assert short_filtered["excluded_short_entries"] == 1
+    assert short_filtered["min_length"] == DEFAULT_MIN_LENGTH
+    assert short_filtered["num_entries"] == len(entries)
+    assert short_filtered["manifest_sha256"] == manifest["manifest_sha256"]
+
     # Verify symmetry on a gapped non-identical pair.
     seq_x = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLED"
     seq_y = "GGMQIFVKTLTGKTIAAALEVEPSDTIENVKAKIQDGIPPDQQRLIFAGKQY"
@@ -916,7 +949,8 @@ def run_self_test() -> int:
         f"base_max_cross_id={manifest['max_cross_split_identity']}, "
         f"case1_domain_60_in_500=clustered(id={aln_dom.identity:.2f},cov={aln_dom.shorter_coverage:.2f}), "
         f"case2_ubq_76_in_200=clustered(id={aln_ubq.identity:.2f},cov={aln_ubq.shorter_coverage:.2f}), "
-        f"case3_random12_clusters={n_rand_clusters}/12, spurious_links={spurious_links})"
+        f"case3_random12_clusters={n_rand_clusters}/12, spurious_links={spurious_links}, "
+        f"excluded_short={short_filtered['excluded_short_entries']})"
     )
     return 0
 
@@ -972,6 +1006,12 @@ def main() -> int:
         "--external-cluster-version",
         help="Tool version string to record in manifest metadata when --external-clusters is used",
     )
+    parser.add_argument(
+        "--min-length",
+        type=int,
+        default=DEFAULT_MIN_LENGTH,
+        help="Exclude sequences shorter than MIN_LENGTH residues before clustering; 0 disables (default: 25)",
+    )
     parser.add_argument("--val-fraction", type=float, default=0.15)
     parser.add_argument("--holdout-fraction", type=float, default=0.15)
     parser.add_argument("--self-test", action="store_true", help="Run offline self-test suite")
@@ -992,6 +1032,7 @@ def main() -> int:
         gap_extend=args.gap_extend,
         val_fraction=args.val_fraction,
         holdout_fraction=args.holdout_fraction,
+        min_length=args.min_length,
         external_clusters_tsv=args.external_clusters,
         external_cluster_tool=args.external_cluster_tool,
         external_cluster_version=args.external_cluster_version,
