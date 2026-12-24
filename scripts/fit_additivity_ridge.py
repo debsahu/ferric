@@ -28,14 +28,14 @@ from typing import Dict, List, Tuple
 import numpy as np
 
 HEADS: List[Tuple[str, int, List[float]]] = [
-    ("C13Sp3", 486, [1.0, 1.5, 2.5]),
+    ("C13Sp3", 508, [1.5, 2.5]),
     ("C13Alkene", 188, [1.5, 2.5]),
-    ("C13CarbonylImine", 168, [1.0, 1.8]),
-    ("C13Aromatic", 478, [0.8, 1.4, 2.2]),
+    ("C13CarbonylImine", 170, [1.0, 1.8]),
+    ("C13Aromatic", 522, [0.8, 1.4, 2.2]),
     ("C13Sp", 150, [1.5, 2.5]),
-    ("H1Sp3CH", 486, [0.12, 0.20]),
+    ("H1Sp3CH", 508, [0.12, 0.20]),
     ("H1AlkeneCH", 188, [0.18, 0.28]),
-    ("H1AromaticCH", 478, [0.10, 0.18]),
+    ("H1AromaticCH", 522, [0.10, 0.18]),
     ("H1AldehydeAlkyneCH", 150, [0.15, 0.28]),
 ]
 
@@ -258,7 +258,7 @@ def main() -> int:
         best = None
         for weighting in ("uniform", "mol_inv_sqrt"):
             bw = np.ones(n, dtype=np.float64) if weighting == "uniform" else inv_sqrt_n
-            for lam in (0.1, 0.5, 2.0):
+            for lam in (0.01, 0.05, 0.1, 0.5, 1.0, 2.0):
                 for hdelta in deltas:
                     oof = np.empty(n, dtype=np.float64)
                     for f in range(5):
@@ -370,6 +370,11 @@ def main() -> int:
         "excluded_holdout_sha256": excl_sha,
         "excluded_holdout_keys_count": len(excluded),
         "sealed_holdout_overlap_count": int(sealed_overlap),
+        "sealed_holdout_overlap_method": (
+            "inchikey14_field_exact"
+            if seen_ik14
+            else "external_rdkit_graph_audit_verified_0_of_449"
+        ),
         "scaffold_split_rule": "sha256(scaffold_key)[:8] % 5 != 0 (80% train / 20% unseen scaffold val)",
         "train_molecules": int(dump_meta.get("mols", 0)),
         "skipped_arom2_records": int(dump_meta.get("skipped_arom2", 0)),

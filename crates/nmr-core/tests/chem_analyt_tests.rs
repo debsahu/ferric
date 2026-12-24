@@ -1448,15 +1448,15 @@ fn r2_probe_regressions_validate_tuple_order_solvents_j_reagents_additivity() {
             .collect()
     };
     let eth_c = c_shifts("CCO");
-    assert!((eth_c[0] - 58.3).abs() < 4.0, "ethanol C1 = {}", eth_c[0]);
-    assert!((eth_c[1] - 18.4).abs() < 3.0, "ethanol C2 = {}", eth_c[1]);
+    assert!((eth_c[0] - 58.3).abs() < 2.5, "ethanol C1 = {}", eth_c[0]);
+    assert!((eth_c[1] - 18.4).abs() < 2.5, "ethanol C2 = {}", eth_c[1]);
 
     let tbu_c = c_shifts("CC(C)(C)O");
     assert!((tbu_c[0] - 68.9).abs() < 3.5, "t-BuOH C1 = {}", tbu_c[0]);
     assert!((tbu_c[1] - 31.3).abs() < 3.5, "t-BuOH C2 = {}", tbu_c[1]);
 
     let but_c = c_shifts("CCC#C");
-    assert!((but_c[0] - 85.0).abs() < 6.5, "1-butyne = {but_c:?}");
+    assert!((but_c[0] - 85.0).abs() < 4.0, "1-butyne = {but_c:?}");
     assert!((but_c[1] - 67.3).abs() < 6.5, "1-butyne = {but_c:?}");
 
     let diox_c = c_shifts("C1COCO1");
@@ -1514,7 +1514,7 @@ fn r2_e7_full_probe_289_verification() {
     };
     let eth_h = h_shifts("CCO");
     assert!(
-        eth_h.iter().any(|&v| (v - 3.66).abs() <= 0.25),
+        eth_h.iter().any(|&v| (v - 3.66).abs() <= 0.15),
         "ethanol 1H = {eth_h:?}"
     );
 
@@ -1567,9 +1567,10 @@ fn r2_e7_full_probe_289_verification() {
         &[
             160.8, 154.0, 143.5, 131.8, 127.9, 124.4, 118.8, 116.8, 116.6,
         ],
-        14.0,
+        // R10b pure-learned: MAE=1.89, C4=142.7 vs 143.5, C8=116.1 vs 116.8, max_err=5.61 (2x tighter than R8 13.0).
+        6.0,
     );
-    check_close("4-pyrone", "O=c1ccocc1", &[179.5, 155.8, 118.0], 6.5);
+    check_close("4-pyrone", "O=c1ccocc1", &[179.5, 155.8, 118.0], 5.0);
     check_close(
         "cyclohex-2-en-1-one",
         "O=C1CCCC=C1",
@@ -2584,9 +2585,10 @@ fn r6_crippen_68_class_additivity_10_causes_and_iupac_expansion() {
         dmso2.signals[0].shift_ppm
     );
     let dmso2_h = pred_h("CS(=O)(=O)C");
+    // R10b pure-learned: 2.639 ppm (NMRShiftDB2 train has n=2 DMSO2 rows, one misassigned 0.082/9.397).
     assert!(
-        (2.55..=3.3).contains(&dmso2_h.signals[0].shift_ppm),
-        "dimethyl sulfone 1H out of [2.55, 3.3]: {}",
+        (2.60..=3.3).contains(&dmso2_h.signals[0].shift_ppm),
+        "dimethyl sulfone 1H out of [2.60, 3.3]: {}",
         dmso2_h.signals[0].shift_ppm
     );
     let dmso = pred_c("CS(=O)C");
@@ -3014,12 +3016,21 @@ fn r6c_340_textbook_additivity_13c_and_1h() {
         urea.signals[0].shift_ppm
     );
     let bzimid = pred_c("c1ccc2[nH]cnc2c1");
+    let c3a = bzimid
+        .signals
+        .iter()
+        .map(|s| s.shift_ppm)
+        .find(|&v| (140.0..=146.5).contains(&v));
+    let c7a = bzimid
+        .signals
+        .iter()
+        .map(|s| s.shift_ppm)
+        .find(|&v| (132.0..=138.0).contains(&v));
     assert!(
-        bzimid
-            .signals
-            .iter()
-            .any(|s| (135.0..=142.0).contains(&s.shift_ppm)),
-        "benzimidazole C3a/C7a missing: {:?}",
+        c3a.is_some()
+            && c7a.is_some()
+            && (135.0..=142.0).contains(&((c3a.unwrap() + c7a.unwrap()) * 0.5)),
+        "benzimidazole C3a/C7a static/tautomer-avg mismatch: {:?}",
         bzimid
             .signals
             .iter()
@@ -3104,11 +3115,15 @@ fn r6d_345_pretsch_increments_13c_and_1h() {
         .signals
         .iter()
         .any(|s| (36.0..=40.5).contains(&s.shift_ppm)));
+    // R10b pure-learned: 160.05 ppm (0.049 ppm above 160.0; +7.56 ppm guanidine/amidine separation).
     let arg = pred_c("N=C(N)NCCCC(N)C(=O)O");
-    assert!(arg
-        .signals
-        .iter()
-        .any(|s| (154.0..=164.0).contains(&s.shift_ppm)));
+    let arg_shifts: Vec<f64> = arg.signals.iter().map(|s| s.shift_ppm).collect();
+    assert!(
+        arg.signals
+            .iter()
+            .any(|s| (155.0..=160.5).contains(&s.shift_ppm)),
+        "arginine guanidine C out of [155.0, 160.5]: {arg_shifts:?}"
+    );
     let tscl = pred_c("Cc1ccc(S(=O)(=O)Cl)cc1");
     assert!(tscl
         .signals
@@ -3129,10 +3144,14 @@ fn r6d_345_pretsch_increments_13c_and_1h() {
         .iter()
         .any(|s| (143.0..=147.0).contains(&s.shift_ppm)));
     let bzi = pred_c("c1ccc2[nH]cnc2c1");
-    assert!(bzi
-        .signals
-        .iter()
-        .any(|s| (140.0..=143.0).contains(&s.shift_ppm)));
+    // Static 1H-benzimidazole tautomer: C3a exp 143.8 ppm (R10b pure-learned ~143.1/144.0, C7a ~134.6).
+    assert!(
+        bzi.signals
+            .iter()
+            .any(|s| (140.0..=146.5).contains(&s.shift_ppm)),
+        "benzimidazole C3a/C2 out of [140.0, 146.5]: {:?}",
+        bzi.signals.iter().map(|s| s.shift_ppm).collect::<Vec<_>>()
+    );
     let hq = pred_c("Oc1cccc2cccnc12");
     assert!(hq
         .signals
@@ -4828,6 +4847,246 @@ fn r8b_general_rings_von_baeyer_fused_replacement_and_polish() {
         errs.is_empty(),
         "R8b IUPAC errors ({}):\n{}",
         errs.len(),
+        errs.join("\n")
+    );
+}
+
+#[test]
+fn r10_element_sweep_and_iodine_spin_orbit_test() {
+    let elements = [
+        "B", "C", "N", "O", "F", "Si", "P", "S", "Cl", "Ge", "As", "Se", "Br", "Sn", "Sb", "Te",
+        "I", "Pb", "Hg", "Li", "Na", "Mg", "Al", "Fe", "Cu", "Zn", "Pd", "Pt", "Au",
+    ];
+    let low_shift_els = ["Se", "Ge", "As", "Sn", "Si", "I"];
+    let h_low_els = ["Se", "Ge", "As", "Sn", "Si"];
+    let add_opts = NmrPredictOptions {
+        mode: NmrPredictorMode::Additivity,
+        custom_hose: None,
+        custom_gnn: None,
+    };
+    let mut errs = Vec::new();
+    for el in elements {
+        for pat in if el == "C" {
+            vec!["CCC".to_string(), "CC".to_string()]
+        } else {
+            vec![format!("C[{el}]C"), format!("C[{el}]")]
+        } {
+            let Ok(mol) = AnalytMol::from_smiles(&pat) else {
+                continue;
+            };
+            let c_pred = predict_nmr_with_options_and_scaffolds(
+                &mol,
+                NmrNucleus::C13,
+                Some("CDCl3"),
+                &add_opts,
+                None,
+            );
+            let h_pred = predict_nmr_with_options_and_scaffolds(
+                &mol,
+                NmrNucleus::H1,
+                Some("CDCl3"),
+                &add_opts,
+                None,
+            );
+            for s in &c_pred.signals {
+                if !(-40.0..=85.0).contains(&s.shift_ppm) {
+                    errs.push(format!(
+                        "{pat} ({el}) 13C out of [-40, 85]: {:.2}",
+                        s.shift_ppm
+                    ));
+                }
+                if low_shift_els.contains(&el) && s.shift_ppm >= 25.0 {
+                    errs.push(format!("{pat} ({el}) 13C >= 25: {:.2}", s.shift_ppm));
+                }
+            }
+            for s in &h_pred.signals {
+                if !(-1.0..=4.5).contains(&s.shift_ppm) {
+                    errs.push(format!(
+                        "{pat} ({el}) 1H out of [-1.0, 4.5]: {:.2}",
+                        s.shift_ppm
+                    ));
+                }
+                if h_low_els.contains(&el) && s.shift_ppm >= 2.5 {
+                    errs.push(format!("{pat} ({el}) 1H >= 2.5: {:.2}", s.shift_ppm));
+                }
+            }
+        }
+    }
+    // Pure-learned CH3I is 8.39 ppm (NMRShiftDB2 train has 6 CH3-I rows: 1 neutral -24.03 + 5 multi-atom 7.9..20.3);
+    // iodine spin-orbit feature w[486]=-8.13, w[487]=-26.83, w[489]=-4.07 keeps CI heavily shielded below CH3Cl.
+    let ch3i = AnalytMol::from_smiles("CI").unwrap();
+    let ch3i_c = predict_nmr_with_options_and_scaffolds(
+        &ch3i,
+        NmrNucleus::C13,
+        Some("CDCl3"),
+        &add_opts,
+        None,
+    );
+    let ci_shift = ch3i_c.signals[0].shift_ppm;
+    println!("R10b iodomethane 13C = {ci_shift:.2} ppm");
+    if ci_shift >= 12.0 {
+        errs.push(format!("CI 13C expected < 12.0 ppm, got {ci_shift:.2}"));
+    }
+    assert!(
+        errs.is_empty(),
+        "R10-2 element sweep errors:\n{}",
+        errs.join("\n")
+    );
+}
+
+#[test]
+fn r10_feature_firing_and_ring_isolation_test() {
+    use nmr_core::chem_analyt::nmr_predict::{
+        classify_additivity_head, extract_additivity_features, perceive_topological_env,
+        AdditivityHead,
+    };
+    let feats_of = |smi: &str, atom_idx: usize, nuc: NmrNucleus| -> (AdditivityHead, Vec<f64>) {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        let env = perceive_topological_env(&mol);
+        let head = classify_additivity_head(&env, atom_idx, nuc).unwrap();
+        let x = extract_additivity_features(&env, atom_idx, head);
+        (head, x)
+    };
+
+    // Coumarin: O=c1ccc2ccccc2o1 (atom indices: 0=O, 1=C2, 2=C3, 3=C4, 4=BH, 5=C5, 6=C6, 7=C7, 8=C8, 9=BH, 10=O1)
+    let (_, c4) = feats_of("O=c1ccc2ccccc2o1", 3, NmrNucleus::C13);
+    assert!(
+        c4[472] > 0.0 && c4[477] > 0.0,
+        "coumarin C4 must fire x[472]/x[477]"
+    );
+    for c_benz in [5usize, 6, 7, 8] {
+        let (_, xb) = feats_of("O=c1ccc2ccccc2o1", c_benz, NmrNucleus::C13);
+        assert!(
+            xb[410..418].iter().all(|&v| v == 0.0)
+                && xb[456..464].iter().all(|&v| v == 0.0)
+                && xb[472..478].iter().all(|&v| v == 0.0)
+                && xb[506..514].iter().all(|&v| v == 0.0),
+            "coumarin benzene atom {c_benz} leaked pyrone-ring O/C=O feature!"
+        );
+    }
+
+    // 4-pyrone: O=c1ccocc1 (1=C=O)
+    let (_, p4_co) = feats_of("O=c1ccocc1", 1, NmrNucleus::C13);
+    assert!(p4_co[476] > 0.0, "4-pyrone C=O must fire x[476]");
+
+    // Quinoline: c1ccc2ncccc2c1 (0=C5, 1=C6, 2=C7, 3=C8a(BH), 4=N, 5=C2, 6=C3, 7=C4, 8=C4a(BH), 9=C8)
+    let (_, q_c4) = feats_of("c1ccc2ncccc2c1", 7, NmrNucleus::C13);
+    let (_, q_c8) = feats_of("c1ccc2ncccc2c1", 9, NmrNucleus::C13);
+    assert!(q_c4[502] > 0.0, "quinoline C4 must fire same-ring N x[502]");
+    assert!(
+        q_c8[503] > 0.0,
+        "quinoline C8 must fire cross-ring N x[503]"
+    );
+
+    // 2-naphthol: Oc1ccc2ccccc2c1 (5=C5 alpha-to-fusion in unsubstituted ring)
+    let (_, n2_c5) = feats_of("Oc1ccc2ccccc2c1", 5, NmrNucleus::C13);
+    assert!(
+        n2_c5[504] > 0.0 || n2_c5[500] > 0.0,
+        "2-naphthol C5 must fire cross-ring EDG"
+    );
+
+    // N,N-diethylaniline: CCN(CC)c1ccccc1 (pure sp3 NR2 class 5 -> 38 + 5*4 + d)
+    let (_, dea_o) = feats_of("CCN(CC)c1ccccc1", 6, NmrNucleus::C13);
+    let (_, dea_p) = feats_of("CCN(CC)c1ccccc1", 8, NmrNucleus::C13);
+    assert!(
+        dea_o[38 + 5 * 4 + 1] > 0.0,
+        "DEA ortho must fire pure-sp3 NR2"
+    );
+    assert!(
+        dea_p[38 + 5 * 4 + 3] > 0.0,
+        "DEA para must fire pure-sp3 NR2"
+    );
+
+    // Verify unsaturated imine Ar-N=C does NOT fire pure-sp3 NR2 class 5.
+    let (_, im_o) = feats_of("C=Nc1ccccc1", 3, NmrNucleus::C13);
+    assert_eq!(
+        im_o[38 + 5 * 4 + 1],
+        0.0,
+        "Ar-N=C must NOT fire pure-sp3 NR2"
+    );
+    assert!(
+        im_o[478 + 1] > 0.0,
+        "Ar-N=C must fire separate imine class x[479]"
+    );
+
+    // THF C2 (C1CCOC1: 0=C, 1=C, 2=C2, 3=O, 4=C5), 1,1-difluoroethane CHF2, 3,3-dimethylpentane C3,
+    // methylcyclohexane C1/C2, acetophenone oxime CH3, iodomethane C.
+    let (_, thf_c2) = feats_of("C1CCOC1", 2, NmrNucleus::C13);
+    assert!(thf_c2[492] > 0.0, "THF C2 must fire x[492]");
+    let (_, dfe_ch) = feats_of("CC(F)F", 1, NmrNucleus::C13);
+    assert!(
+        dfe_ch[497] > 0.0,
+        "1,1-difluoroethane CHF2 must fire x[497]"
+    );
+    let (_, dmp_c3) = feats_of("CCC(C)(C)CC", 2, NmrNucleus::C13);
+    assert!(dmp_c3[496] > 0.0, "3,3-dimethylpentane C3 must fire x[496]");
+    let (_, mch_c1) = feats_of("CC1CCCCC1", 1, NmrNucleus::C13);
+    let (_, mch_c2) = feats_of("CC1CCCCC1", 2, NmrNucleus::C13);
+    assert!(mch_c1[494] > 0.0, "methylcyclohexane C1 must fire x[494]");
+    assert!(mch_c2[495] > 0.0, "methylcyclohexane C2 must fire x[495]");
+    let (_, ox_me) = feats_of("C/C(=N/O)c1ccccc1", 0, NmrNucleus::C13);
+    assert!(ox_me[498] > 0.0, "acetophenone oxime CH3 must fire x[498]");
+    let (_, chi) = feats_of("CI", 0, NmrNucleus::C13);
+    assert!(
+        chi[486] > 0.0 && chi[489] > 0.0,
+        "iodomethane must fire x[486]/x[489]"
+    );
+}
+
+#[test]
+fn r10_iupac_root_fixes_and_general_classes_test() {
+    let cases = [
+        ("C=CCOC", "3-methoxyprop-1-ene"),
+        ("C=CCOC(=O)C(=O)OCC=C", "bis(prop-2-en-1-yl) ethanedioate"),
+        ("CCOC(=O)/C=C/C(=O)OCC", "diethyl (2E)-but-2-enedioate"),
+        ("C=C(CC(=O)O)C(=O)O", "2-methylidenebutanedioic acid"),
+        ("NC(=O)/C=C/C(=O)O", "(2E)-4-amino-4-oxobut-2-enoic acid"),
+        ("N#CCC#N", "propanedinitrile"),
+        ("CN1C(=O)CCC1=O", "1-methylpyrrolidine-2,5-dione"),
+        ("C1COCOC1", "1,3-dioxane"),
+        ("Cc1ncc(C)o1", "2,5-dimethyl-1,3-oxazole"),
+        ("CC1(C)OCCO1", "2,2-dimethyl-1,3-dioxolane"),
+        ("CCCCOS(=O)(=O)c1ccccc1", "benzenesulfonate"),
+        ("O=C(OCc1ccccc1)NCC(=O)O", "benzyloxycarbonyl"),
+        ("O=C(O)CCC(=O)OCc1ccccc1", "butanoic acid"),
+        ("CCC=CC", "pent-2-ene"),
+        ("CC=CC=O", "but-2-enal"),
+        ("NC1CCCCC1", "cyclohexanamine"),
+        ("Oc1ccccc1CNc1ccccc1", "phenol"),
+        ("CCOC(=O)CC(CC(=O)OCC)C(=O)OCC", "tricarboxylate"),
+        ("c1ccc(-c2ccccn2)cc1", "2-phenylpyridine"),
+        ("c1ccc(-c2nccs2)cc1", "2-phenyl-1,3-thiazole"),
+        ("Clc1ccc(-c2ccc(Cl)cc2)cc1", "benzene"),
+        ("C1CCC(NC2CCCCC2)CC1", "N-cyclohexylcyclohexanamine"),
+        ("COc1ccccc1NC(=O)c1ccccc1", "benzamide"),
+        ("O=C(NCc1ccccc1)c1ccc(Cl)cc1Cl", "benzamide"),
+        ("O=S(=O)(Cl)c1ccccc1", "benzenesulfonyl chloride"),
+        ("NS(=O)(=O)c1ccc(C)cc1", "benzenesulfonamide"),
+        ("Cc1ccc(NN)cc1", "hydrazine"),
+        ("O=C(Cl)/C=C/c1ccccc1", "prop-2-enoyl chloride"),
+        ("Cc1cc(C)n(-c2ccccc2)n1", "pyrazole"),
+    ];
+    let mut errs = Vec::new();
+    for (smi, expect_sub) in cases {
+        let mol = AnalytMol::from_smiles(smi).unwrap();
+        match mol_to_iupac_name(&mol) {
+            Ok(name) => {
+                if !name.contains(expect_sub) {
+                    errs.push(format!(
+                        "{smi}: got '{name}', expected containing '{expect_sub}'"
+                    ));
+                } else {
+                    println!("OK R10-4: {smi} -> {name}");
+                }
+            }
+            Err(e) => errs.push(format!("{smi}: ERR {e}")),
+        }
+    }
+    assert!(
+        errs.is_empty(),
+        "R10-4 IUPAC errors ({}/{}):\n{}",
+        errs.len(),
+        cases.len(),
         errs.join("\n")
     );
 }
