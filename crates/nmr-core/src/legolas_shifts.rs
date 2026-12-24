@@ -27,6 +27,9 @@ use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
 
+use crate::lazy_model_loader::{
+    LazyModelError, LazyModelKind, LazyModelRegistry, LazyModelSpec, MAX_LAZY_MODEL_BYTES,
+};
 use crate::rng::Rng;
 use crate::struct_shifts::{BackboneShiftAtom, StructureModel};
 use crate::torsion_db::sha256_hex;
@@ -2215,6 +2218,98 @@ impl LegolasModel {
         model.validate()?;
         Ok(model)
     }
+}
+
+// ============================================================================
+// Lazy On-Demand Loader & Fail-Closed Trained-Weight Guards (`T34.2`)
+// ============================================================================
+
+/// Build a [`LazyModelSpec`] for a `LEGOLAS-V1` binary or JSON weight bundle bounded by
+/// `min(MAX_LEGOLAS_BUNDLE_BYTES, MAX_LAZY_MODEL_BYTES)`.
+pub fn legolas_lazy_bundle_spec(
+    model_id: impl Into<String>,
+    kind: LazyModelKind,
+    filename: impl Into<String>,
+    expected_sha256: impl Into<String>,
+    license: impl Into<String>,
+    source_url: impl Into<String>,
+) -> LazyModelSpec {
+    LazyModelSpec {
+        kind,
+        model_id: model_id.into(),
+        format_version: LEGOLAS_BUNDLE_FORMAT_V1.to_string(),
+        expected_sha256: expected_sha256.into(),
+        filename: filename.into(),
+        max_bytes: MAX_LEGOLAS_BUNDLE_BYTES.min(MAX_LAZY_MODEL_BYTES),
+        license: license.into(),
+        source_url: source_url.into(),
+    }
+}
+
+/// Fail-closed guard rejecting untrained models, untrained ensembles, or untrained/empty
+/// provenance strings when `require_trained == true`.
+pub fn require_trained_legolas(
+    model: &LegolasModel,
+    require_trained: bool,
+) -> Result<(), LazyModelError> {
+    if !require_trained {
+        return Ok(());
+    }
+    if !model.is_trained() {
+        return Err(LazyModelError::UntrainedWeights(
+            model.weights_provenance().to_string(),
+        ));
+    }
+    validate_trained_weights_provenance(model.weights_provenance())
+        .map_err(|_| LazyModelError::UntrainedWeights(model.weights_provenance().to_string()))?;
+    for (&nuc, ens) in &model.ensembles {
+        if !ens.is_trained() {
+            return Err(LazyModelError::UntrainedWeights(format!(
+                "ensemble {nuc:?} carries untrained weights"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_legolas_bundle_bytes(
+    bytes: &[u8],
+    require_trained: bool,
+) -> Result<LegolasModel, LazyModelError> {
+    let model = if bytes.starts_with(LEGOLAS_BINARY_MAGIC) {
+        LegolasModel::from_binary_bundle(bytes).map_err(LazyModelError::Io)?
+    } else {
+        let json = std::str::from_utf8(bytes)
+            .map_err(|e| LazyModelError::Io(format!("invalid UTF-8 LEGOLAS-V1 JSON: {e}")))?;
+        LegolasModel::from_json_bundle(json).map_err(LazyModelError::Io)?
+    };
+    require_trained_legolas(&model, require_trained)?;
+    Ok(model)
+}
+
+/// Verify raw `LEGOLAS-V1` bundle bytes through [`LazyModelRegistry`], parse binary or JSON
+/// format, and enforce the fail-closed `weights_trained` guard when `require_trained == true`.
+pub fn load_legolas_bundle_lazy(
+    registry: &mut LazyModelRegistry,
+    model_id: &str,
+    bytes: Vec<u8>,
+    require_trained: bool,
+) -> Result<LegolasModel, LazyModelError> {
+    let verified = registry.load_from_bytes(model_id, bytes)?;
+    parse_legolas_bundle_bytes(&verified.bytes, require_trained)
+}
+
+/// Safely load and SHA-256-verify a `LEGOLAS-V1` bundle from `cache_dir` via
+/// [`LazyModelRegistry`], then parse and enforce the fail-closed `weights_trained` guard.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_legolas_bundle_lazy_from_cache_dir(
+    registry: &mut LazyModelRegistry,
+    model_id: &str,
+    cache_dir: &std::path::Path,
+    require_trained: bool,
+) -> Result<LegolasModel, LazyModelError> {
+    let verified = registry.load_from_cache_dir(model_id, cache_dir)?;
+    parse_legolas_bundle_bytes(&verified.bytes, require_trained)
 }
 
 /// Extract all `H, C, N, O, S` coordinates from a `StructureModel`, deduplicated per residue
