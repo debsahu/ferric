@@ -515,6 +515,7 @@ fn fit_kinetic_model_inner(
             "Lack of fit for {model:?}: R²={r_squared:.4} < 0.95 (possible model mis-specification)"
         ));
     }
+    let mut max_lof_rho1 = 0.0_f64;
     for (si, (obs_row, res_row)) in fit_spec.observed.iter().zip(residuals.iter()).enumerate() {
         if res_row.len() >= 6 {
             let sp_rmse =
@@ -531,6 +532,7 @@ fn fit_kinetic_model_inner(
                         .sum();
                     let rho1 = num / denom;
                     if rho1 > 0.55 {
+                        max_lof_rho1 = max_lof_rho1.max(rho1);
                         warnings.push(format!(
                             "Structured residuals (lack of fit) in species '{}' for {model:?}: lag-1 autocorrelation rho1={rho1:.3} > 0.55",
                             fit_spec.species_names[si]
@@ -546,6 +548,18 @@ fn fit_kinetic_model_inner(
     let s2 = rss / (df as f64);
     let (cov_diag, near_singular) =
         compute_linear_param_cov_diag(&rel_t, &params, &fit_spec, model, s2);
+    // Inflate SEs and Wald 95% CIs by Bartlett effective-sample factor when structured
+    // lag-1 autocorrelation (lack of fit) is detected (capped at rho1=0.90 to avoid blow-up).
+    let se_inflation = if max_lof_rho1 > 0.55 {
+        let r = max_lof_rho1.min(0.90);
+        let factor = ((1.0 + r) / (1.0 - r)).sqrt();
+        warnings.push(format!(
+            "Wald SEs and 95% CIs inflated by {factor:.2}x (Bartlett lag-1 autocorrelation factor for rho1={max_lof_rho1:.3})"
+        ));
+        factor
+    } else {
+        1.0
+    };
     let t_crit = t_crit_95(df);
 
     let a0_val = params[fit_spec.idx_a0].max(1e-12);
@@ -562,7 +576,7 @@ fn fit_kinetic_model_inner(
         .enumerate()
         .map(|(j, name)| {
             let val = params[j];
-            let se_raw = cov_diag[j].max(0.0).sqrt();
+            let se_raw = cov_diag[j].max(0.0).sqrt() * se_inflation;
             let se = if se_raw.is_finite() { se_raw } else { 0.0 };
             let ci_lo_raw = val - t_crit * se;
             let ci_hi_raw = val + t_crit * se;
@@ -1302,7 +1316,7 @@ fn build_fit_problem(
     config: &KineticFitConfig,
     include_unmodeled_species: bool,
 ) -> Result<(FitProblem, Vec<String>), String> {
-    let warnings = Vec::new();
+    let mut warnings = Vec::new();
     let unit = if table.concentration_unit.is_empty() {
         "conc".to_string()
     } else {
@@ -1422,6 +1436,18 @@ fn build_fit_problem(
     let mut param_lo = Vec::new();
 
     if model == KineticModelKind::NoReaction {
+        for sp in &table.species {
+            if !matches!(
+                sp.role,
+                SpeciesRole::InternalStandard | SpeciesRole::Solvent
+            ) && !species_names.contains(&sp.name)
+            {
+                warnings.push(format!(
+                    "Tracked species '{}' (role={:?}) was omitted from the kinetic observation set; assign Reactant/Intermediate/Product role to include it.",
+                    sp.name, sp.role
+                ));
+            }
+        }
         for name in &species_names {
             param_names.push(format!("{name}_mean"));
             param_units.push(unit.clone());
@@ -1516,6 +1542,19 @@ fn build_fit_problem(
     } else {
         None
     };
+
+    for sp in &table.species {
+        if !matches!(
+            sp.role,
+            SpeciesRole::InternalStandard | SpeciesRole::Solvent
+        ) && !species_names.contains(&sp.name)
+        {
+            warnings.push(format!(
+                "Tracked species '{}' (role={:?}) was omitted from the kinetic observation set; assign Reactant/Intermediate/Product role to include it.",
+                sp.name, sp.role
+            ));
+        }
+    }
 
     Ok((
         FitProblem {

@@ -4602,3 +4602,104 @@ fn test_phase35_mcp_tools_and_adversarial_guards() {
         );
     }
 }
+
+#[test]
+fn ensemble_bme_demo_wording_and_reaction_demo_ci_coverage() {
+    let mut server = McpServer::new(McpSecurityPolicy::empty_read_only());
+    let call = |srv: &mut McpServer, name: &str, args: Value| -> Value {
+        let raw = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        })
+        .to_string();
+        let resp = srv.handle_json_request(&raw).expect("response");
+        serde_json::from_str(&resp).expect("valid json")
+    };
+    let tools_raw = server
+        .handle_json_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            })
+            .to_string(),
+        )
+        .expect("tools/list response");
+    let tools: Value = serde_json::from_str(&tools_raw).expect("valid tools/list json");
+    let bme = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "ensemble_bme_reweight")
+        .expect("ensemble_bme_reweight tool");
+    assert!(
+        bme["description"].as_str().unwrap().contains("noise-free"),
+        "tool description must state noise-free: {}",
+        bme["description"]
+    );
+    assert!(
+        bme["inputSchema"]["properties"]["demo"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("noise-free"),
+        "demo arg description must state noise-free"
+    );
+
+    // Flagship 5-component demo (`k1=2.5e-3`, `k2=1.2e-3`) with matched ±0.25 ppm IS ROI
+    // must contain ground-truth k1 and k2 inside 95% Wald CIs.
+    let fit = call(
+        &mut server,
+        "reaction_fit_kinetics",
+        json!({ "demo": true, "model": "abip", "ref_conc": 1.0 }),
+    );
+    assert_ne!(fit["result"]["isError"], true, "{fit}");
+    let params = fit["result"]["structuredContent"]["best_fit"]["parameters"]
+        .as_array()
+        .unwrap();
+    for (pname, truth) in [("k1", 2.5e-3_f64), ("k2", 1.2e-3_f64)] {
+        let p = params.iter().find(|p| p["name"] == pname).unwrap();
+        let val = p["value"].as_f64().unwrap();
+        let lo = p["ci95_lo"].as_f64().unwrap();
+        let hi = p["ci95_hi"].as_f64().unwrap();
+        assert!(
+            truth >= lo && truth <= hi,
+            "truth {pname}={truth} outside 95% CI [{lo}, {hi}] (val={val})"
+        );
+    }
+
+    // MCR-ALS demo without explicit rank must match Malinowski IND suggested rank (and emit no mismatch warning).
+    let mcr = call(&mut server, "reaction_mcr_als", json!({ "demo": true }));
+    assert_ne!(mcr["result"]["isError"], true, "{mcr}");
+    let mcr_res = &mcr["result"]["structuredContent"]["result"];
+    let rank = mcr_res["rank"].as_u64().unwrap() as usize;
+    let ind_vals: Vec<f64> = mcr_res["ind_values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    let min_ind_rank = ind_vals
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(idx, _)| idx + 1)
+        .unwrap();
+    assert_eq!(
+        rank, min_ind_rank,
+        "MCR-ALS rank={rank} != IND min rank={min_ind_rank}"
+    );
+    assert_eq!(
+        rank,
+        nmr_core::reaction_monitor::McrAlsConfig::default().rank
+    );
+    let warnings = mcr_res["warnings"].as_array().unwrap();
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("Malinowski IND")),
+        "unexpected rank mismatch warning: {warnings:?}"
+    );
+}

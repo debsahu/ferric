@@ -526,8 +526,121 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
         }
     }
 
+    normalize_pentavalent_nitro_mol(&mut mol);
+    validate_standard_neutral_valence_mol(&mol)?;
+
     clean_2d(&mut mol);
     Ok(mol)
+}
+
+/// Normalize pentavalent neutral nitro groups (`R-N(=O)=O`, `R ∈ {C, N, O, S}`)
+/// to charge-separated zwitterionic form (`R-[N+](=O)[O-]`) before valence checks.
+fn normalize_pentavalent_nitro_mol(mol: &mut Molecule) {
+    let n = mol.atoms.len();
+    let mut updates: Vec<(usize, usize, usize)> = Vec::new();
+    for idx in 0..n {
+        let atom = &mol.atoms[idx];
+        if atom.z != 7 || atom.formal_charge != 0 || mol.implicit_hydrogens(idx) != 0 {
+            continue;
+        }
+        let nbs = mol.covalent_neighbors(idx);
+        if nbs.len() != 3 {
+            continue;
+        }
+        let bo_sum: u16 = nbs
+            .iter()
+            .map(|&(_, bi)| u16::from(mol.bonds[bi].kind.valence_order()))
+            .sum();
+        if bo_sum != 5 {
+            continue;
+        }
+        let mut double_ox: Vec<(usize, usize)> = Vec::new();
+        let mut single_sub_count = 0usize;
+        for &(nb, bi) in &nbs {
+            let b = &mol.bonds[bi];
+            let nb_atom = &mol.atoms[nb];
+            if b.kind == BondKind::Double
+                && nb_atom.z == 8
+                && nb_atom.formal_charge == 0
+                && mol.covalent_neighbors(nb).len() == 1
+                && mol.implicit_hydrogens(nb) == 0
+            {
+                double_ox.push((nb, bi));
+            } else if b.kind != BondKind::Aromatic
+                && b.kind.valence_order() == 1
+                && matches!(nb_atom.z, 6 | 7 | 8 | 16)
+            {
+                single_sub_count += 1;
+            }
+        }
+        if double_ox.len() == 2 && single_sub_count == 1 {
+            double_ox.sort_by_key(|&(o_idx, _)| (mol.atoms[o_idx].isotope, o_idx));
+            let (o_neg_idx, o_neg_bi) = double_ox[0];
+            updates.push((idx, o_neg_idx, o_neg_bi));
+        }
+    }
+    for (n_idx, o_neg_idx, o_neg_bi) in updates {
+        mol.atoms[n_idx].formal_charge = 1;
+        mol.atoms[n_idx].explicit_hydrogens = Some(0);
+        mol.atoms[o_neg_idx].formal_charge = -1;
+        mol.atoms[o_neg_idx].explicit_hydrogens = Some(0);
+        mol.bonds[o_neg_bi].kind = BondKind::Single;
+    }
+}
+
+/// Fail closed on neutral closed-shell organic hypervalence (`C > 4`, `N > 3`, `O > 2`),
+/// while permitting charged species (e.g. `[NH4+]`, `[O-]`), hypervalent `P`/`S`/`I`/`Xe`,
+/// and transition-metal complexes.
+fn validate_standard_neutral_valence_mol(mol: &Molecule) -> Result<(), ChemError> {
+    for (idx, atom) in mol.atoms.iter().enumerate() {
+        if atom.formal_charge != 0 || atom.superatom_label.is_some() {
+            continue;
+        }
+        let max_neutral = match atom.z {
+            6 => 4u16,
+            7 => 3u16,
+            8 => 2u16,
+            _ => continue,
+        };
+        let mut bo_sum = 0u16;
+        let mut arom_deg = 0u16;
+        for b in &mol.bonds {
+            if b.other(idx).is_none()
+                || matches!(
+                    b.kind,
+                    BondKind::Dative | BondKind::Hydrogen | BondKind::Ionic
+                )
+            {
+                continue;
+            }
+            if b.kind == BondKind::Aromatic {
+                arom_deg += 1;
+                bo_sum += 1;
+            } else {
+                bo_sum += u16::from(b.kind.valence_order());
+            }
+        }
+        let ih = u16::from(mol.implicit_hydrogens(idx));
+        let total = bo_sum + ih;
+        // For neutral aromatic carbon without an exocyclic double bond to heteroatom,
+        // the Kekulé pi bond adds 1 to the bonding valence.
+        let has_exo_double_hetero = mol.covalent_neighbors(idx).iter().any(|&(nb, bi)| {
+            mol.bonds[bi].kind == BondKind::Double
+                && matches!(mol.atoms[nb].z, 7 | 8 | 16 | 34 | 52)
+        });
+        let eff_total = if atom.z == 6 && atom.aromatic && arom_deg >= 2 && !has_exo_double_hetero {
+            total + 1
+        } else {
+            total
+        };
+        if bo_sum > max_neutral || eff_total > max_neutral {
+            return Err(ChemError::new(format!(
+                "Standard-valence violation on neutral {} (atom {idx}): bond order sum {bo_sum}, total valence {eff_total} > {max_neutral}",
+                atom.symbol
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn parse_organic_atom(slice: &[u8], first: u8) -> Result<(Atom, usize), ChemError> {

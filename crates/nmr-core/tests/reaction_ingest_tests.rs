@@ -845,3 +845,67 @@ fn synthetic_stationary_vtna_and_eyring_generators() {
         synthesize_temperature_series(dh_kj, ds_j, &temps, 0.02, 7)
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn bounded_directory_ingest_enforces_limits_without_prevalidate_pass() {
+    use nmr_core::reaction_monitor::{ingest_directory_series_bounded, DirectoryIngestLimits};
+
+    let tmp = std::env::temp_dir().join(format!("ferric_bounded_rxn_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let csv_path = tmp.join("series.csv");
+    std::fs::write(
+        &csv_path,
+        "ppm,0,60\n8.0,0.0,0.0\n7.0,1.0,0.5\n6.0,0.0,0.5\n",
+    )
+    .unwrap();
+
+    let ok_limits = DirectoryIngestLimits {
+        max_depth: 4,
+        max_files: 8,
+        max_file_bytes: 1024,
+        max_total_bytes: 2048,
+        reject_symlinks: true,
+    };
+    let s = ingest_directory_series_bounded(&tmp, &IngestConfig::default(), ok_limits)
+        .expect("bounded ingest ok");
+    assert_eq!(s.points.len(), 2);
+
+    let tiny_file = DirectoryIngestLimits {
+        max_file_bytes: 10,
+        ..ok_limits
+    };
+    let err = ingest_directory_series_bounded(&tmp, &IngestConfig::default(), tiny_file)
+        .expect_err("must reject oversize file");
+    assert!(err.contains("exceeds maximum allowed size"), "{err}");
+
+    let zero_files = DirectoryIngestLimits {
+        max_files: 0,
+        ..ok_limits
+    };
+    let err = ingest_directory_series_bounded(&tmp, &IngestConfig::default(), zero_files)
+        .expect_err("must reject file count cap");
+    assert!(err.contains("file count"), "{err}");
+
+    let tiny_total = DirectoryIngestLimits {
+        max_total_bytes: 10,
+        ..ok_limits
+    };
+    let err = ingest_directory_series_bounded(&tmp, &IngestConfig::default(), tiny_total)
+        .expect_err("must reject total bytes cap");
+    assert!(err.contains("total size"), "{err}");
+
+    #[cfg(unix)]
+    {
+        let sym_dir = tmp.join("sym");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        std::os::unix::fs::symlink(&csv_path, sym_dir.join("link.csv")).unwrap();
+        let err = ingest_directory_series_bounded(&sym_dir, &IngestConfig::default(), ok_limits)
+            .expect_err("must reject symlink");
+        assert!(err.contains("symlink"), "{err}");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

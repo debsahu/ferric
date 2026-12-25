@@ -1428,3 +1428,101 @@ fn qnmr_second_nist_maleic_acid_standard_and_input_validation_guards() {
     bad_an.signals.clear();
     assert!(calculate_qnmr_purity(&bad_an, &std_spec, None).is_err());
 }
+
+#[test]
+fn acs_report_excludes_residual_cdcl3_and_tiny_area_rounds_to_zero() {
+    use nmr_core::multiplet::is_residual_cdcl3_signal;
+
+    // Tiny <0.3H integrated area must round to 0H, never up to 1H.
+    let n = 400usize;
+    let ppm: Vec<f64> = (0..n)
+        .map(|i| 10.0 - (i as f64) * 10.0 / (n - 1) as f64)
+        .collect();
+    let intensity: Vec<f64> = ppm
+        .iter()
+        .map(|&x| {
+            let main = 1.0 / (1.0 + ((x - 2.35) / 0.02).powi(2));
+            let tiny = 0.08 / (1.0 + ((x - 7.26) / 0.02).powi(2));
+            main + tiny
+        })
+        .collect();
+    let rep = integrate_regions(
+        &ppm,
+        &intensity,
+        &[
+            IntegralRegionSpec::new(2.20, 2.50).with_label("CH3"),
+            IntegralRegionSpec::new(7.15, 7.37).with_label("residual"),
+        ],
+        NormalizationMode::ReferenceRegion {
+            region_index: 0,
+            target_protons: 3.0,
+        },
+        None,
+        None,
+    )
+    .expect("integrate tiny residual");
+    assert!(rep.regions[1].norm_integral < 0.30);
+    assert_eq!(rep.regions[1].nearest_integer_h, 0);
+
+    let sig_cdcl3_zero = ReportedSignal {
+        shift_ppm: 7.26,
+        shift_range_ppm: None,
+        multiplicity: Some(MultipletClass::Singlet),
+        couplings_hz: vec![],
+        proton_count: Some(0),
+        assignment: None,
+    };
+    let sig_cdcl3_labeled = ReportedSignal {
+        shift_ppm: 7.26,
+        shift_range_ppm: None,
+        multiplicity: Some(MultipletClass::Singlet),
+        couplings_hz: vec![],
+        proton_count: Some(1),
+        assignment: Some("CDCl3".to_string()),
+    };
+    let sig_ar = ReportedSignal {
+        shift_ppm: 7.26,
+        shift_range_ppm: None,
+        multiplicity: Some(MultipletClass::Doublet),
+        couplings_hz: vec![8.0],
+        proton_count: Some(2),
+        assignment: Some("ArH".to_string()),
+    };
+    let sig_me = ReportedSignal {
+        shift_ppm: 2.35,
+        shift_range_ppm: None,
+        multiplicity: Some(MultipletClass::Singlet),
+        couplings_hz: vec![],
+        proton_count: Some(3),
+        assignment: Some("CH3".to_string()),
+    };
+    assert!(is_residual_cdcl3_signal(
+        ReportNucleus::H1,
+        "CDCl3",
+        &sig_cdcl3_zero
+    ));
+    assert!(is_residual_cdcl3_signal(
+        ReportNucleus::H1,
+        "CDCl3",
+        &sig_cdcl3_labeled
+    ));
+    assert!(!is_residual_cdcl3_signal(
+        ReportNucleus::H1,
+        "CDCl3",
+        &sig_ar
+    ));
+
+    let jrep = JournalNmrReport {
+        nucleus: ReportNucleus::H1,
+        proton_decoupled: false,
+        mhz: 500.0,
+        solvent: "CDCl3".to_string(),
+        signals: vec![sig_cdcl3_zero, sig_cdcl3_labeled, sig_me],
+    };
+    let out = format_journal_nmr_report(&jrep, PublicationStyle::Acs, TextEncoding::Ascii);
+    assert!(
+        !out.contains("7.26"),
+        "residual CDCl3 must be omitted: {out}"
+    );
+    assert!(out.contains("2.35"), "sample signal must remain: {out}");
+}

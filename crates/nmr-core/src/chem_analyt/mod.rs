@@ -407,6 +407,81 @@ pub fn standard_valences(el: &str, charge: i8) -> &'static [u8] {
     }
 }
 
+/// Normalize pentavalent neutral nitro groups (`R-N(=O)=O`, `R ∈ {C, N, O, S}`)
+/// to charge-separated zwitterionic form (`R-[N+](=O)[O-]`).
+pub(crate) fn normalize_pentavalent_nitro_analyt(mol: &mut AnalytMol) {
+    let adj = mol.adjacency();
+    let mut updates: Vec<(usize, usize, usize)> = Vec::new();
+    for (idx, atom) in mol.atoms.iter().enumerate() {
+        if atom.element != "N" || atom.formal_charge != 0 || mol.implicit_h_count(idx) != 0 {
+            continue;
+        }
+        if adj[idx].len() != 3 || mol.bond_order_sum(idx) != 5 {
+            continue;
+        }
+        let mut double_ox: Vec<(usize, usize)> = Vec::new();
+        let mut single_sub_count = 0usize;
+        for &(nb, bi) in &adj[idx] {
+            let bond = &mol.bonds[bi];
+            let nb_atom = &mol.atoms[nb];
+            if !bond.aromatic
+                && bond.order == 2
+                && nb_atom.element == "O"
+                && nb_atom.formal_charge == 0
+                && adj[nb].len() == 1
+                && mol.implicit_h_count(nb) == 0
+            {
+                double_ox.push((nb, bi));
+            } else if !bond.aromatic
+                && bond.order == 1
+                && matches!(nb_atom.element.as_str(), "C" | "N" | "O" | "S")
+            {
+                single_sub_count += 1;
+            }
+        }
+        if double_ox.len() == 2 && single_sub_count == 1 {
+            double_ox.sort_by_key(|&(o_idx, _)| (mol.atoms[o_idx].isotope, o_idx));
+            let (o_neg_idx, o_neg_bi) = double_ox[0];
+            updates.push((idx, o_neg_idx, o_neg_bi));
+        }
+    }
+    for (n_idx, o_neg_idx, o_neg_bi) in updates {
+        mol.atoms[n_idx].formal_charge = 1;
+        mol.atoms[n_idx].implicit_h = Some(0);
+        mol.atoms[o_neg_idx].formal_charge = -1;
+        mol.atoms[o_neg_idx].implicit_h = Some(0);
+        mol.bonds[o_neg_bi].order = 1;
+        mol.bonds[o_neg_bi].aromatic = false;
+    }
+}
+
+/// Fail closed on neutral closed-shell organic hypervalence (`C > 4`, `N > 3`, `O > 2`),
+/// while permitting charged species (e.g. `[NH4+]`, `[O-]`), hypervalent `P`/`S`/`I`/`Xe`,
+/// and transition-metal complexes.
+pub(crate) fn validate_standard_neutral_valence_analyt(mol: &AnalytMol) -> Result<(), String> {
+    for (idx, atom) in mol.atoms.iter().enumerate() {
+        if atom.formal_charge != 0 {
+            continue;
+        }
+        let max_neutral = match atom.element.as_str() {
+            "C" => 4u16,
+            "N" => 3u16,
+            "O" => 2u16,
+            _ => continue,
+        };
+        let bos = mol.bond_order_sum(idx);
+        let ih = mol.implicit_h_count(idx);
+        let total = u16::from(bos).saturating_add(u16::from(ih));
+        if u16::from(bos) > max_neutral || total > max_neutral {
+            return Err(format!(
+                "standard-valence violation on neutral {} (atom {idx}): bond order sum {bos}, total valence {total} > {max_neutral}",
+                atom.element
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn is_protium_atom(atom: &AnalytAtom) -> bool {
     atom.element == "H" && atom.isotope.is_none_or(|iso| iso == 1)
 }
@@ -1014,6 +1089,15 @@ impl AnalytMol {
     }
 
     pub fn from_smiles(smiles: &str) -> Result<Self, String> {
+        let mut mol = Self::from_smiles_raw(smiles)?;
+        normalize_pentavalent_nitro_analyt(&mut mol);
+        validate_standard_neutral_valence_analyt(&mol)?;
+        Ok(mol)
+    }
+
+    /// Internal SMILES parser that defers standard-valence checking to callers that
+    /// emit structured per-atom valence diagnostics (e.g., `elucidation::validate_candidate_smiles`).
+    pub(crate) fn from_smiles_raw(smiles: &str) -> Result<Self, String> {
         let trimmed = smiles.trim();
         if trimmed.is_empty() {
             return Err("empty SMILES string".to_string());

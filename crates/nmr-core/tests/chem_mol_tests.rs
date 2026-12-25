@@ -2426,3 +2426,83 @@ fn r2_parse_inchi_main_group_and_noble_gases() {
         );
     }
 }
+
+#[test]
+fn standard_neutral_valence_sanity_check_smiles_and_iupac() {
+    use nmr_core::chem_analyt::iupac_naming::iupac_name_to_mol;
+    use nmr_core::chem_analyt::AnalytMol;
+
+    // Neutral closed-shell hypervalence (C>4, N>3, O>2) must fail closed in SMILES & IUPAC.
+    for bad_smi in ["CC(C)(C)(C)C", "CN(C)(C)C", "CO(C)C", "O=O=O"] {
+        assert!(
+            parse_smiles(bad_smi).is_err(),
+            "parse_smiles must reject neutral hypervalent {bad_smi}"
+        );
+        assert!(
+            AnalytMol::from_smiles(bad_smi).is_err(),
+            "AnalytMol::from_smiles must reject neutral hypervalent {bad_smi}"
+        );
+    }
+    assert!(
+        iupac_name_to_mol("3-methyl-1H-imidazole").is_err(),
+        "iupac_name_to_mol must reject neutral tetravalent N in 3-methyl-1H-imidazole"
+    );
+
+    // Pentavalent nitro forms normalize to charge-separated [N+](=O)[O-] and remain valid.
+    for nitro in [
+        "CN(=O)=O",
+        "c1ccc(cc1)N(=O)=O",
+        "Cc1c(N(=O)=O)cc(N(=O)=O)cc1N(=O)=O",
+    ] {
+        let m = parse_smiles(nitro)
+            .unwrap_or_else(|e| panic!("parse_smiles must accept nitro {nitro}: {e}"));
+        let n_pos = m
+            .atoms
+            .iter()
+            .filter(|a| a.z == 7 && a.formal_charge == 1)
+            .count();
+        let o_neg = m
+            .atoms
+            .iter()
+            .filter(|a| a.z == 8 && a.formal_charge == -1)
+            .count();
+        assert!(
+            n_pos >= 1 && n_pos == o_neg,
+            "nitro {nitro} must normalize to [N+](=O)[O-]: n_pos={n_pos}, o_neg={o_neg}"
+        );
+        let am = AnalytMol::from_smiles(nitro)
+            .unwrap_or_else(|e| panic!("AnalytMol::from_smiles must accept nitro {nitro}: {e}"));
+        let an_pos = am
+            .atoms
+            .iter()
+            .filter(|a| a.element == "N" && a.formal_charge == 1)
+            .count();
+        let ao_neg = am
+            .atoms
+            .iter()
+            .filter(|a| a.element == "O" && a.formal_charge == -1)
+            .count();
+        assert!(an_pos >= 1 && an_pos == ao_neg);
+    }
+
+    // Charged species and hypervalent P/S/I/Xe + transition metals remain accepted.
+    for ok_smi in [
+        "[NH4+]",
+        "[O-]",
+        "[CH3+]",
+        "O=P(O)(O)O",
+        "CS(=O)(=O)C",
+        "I(F)(F)F",
+        "F[Xe](F)(F)F",
+        "[Fe+2]",
+    ] {
+        assert!(
+            parse_smiles(ok_smi).is_ok(),
+            "parse_smiles must accept valid species {ok_smi}"
+        );
+        assert!(
+            AnalytMol::from_smiles(ok_smi).is_ok(),
+            "AnalytMol::from_smiles must accept valid species {ok_smi}"
+        );
+    }
+}

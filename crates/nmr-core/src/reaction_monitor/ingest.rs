@@ -1226,6 +1226,442 @@ pub fn ingest_stacked_jcamp_str(
 // Filesystem Ingest (non-wasm32)
 // ============================================================================
 
+/// Security and resource bounds for direct single-pass bounded directory ingest (`TOCTOU`-free).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectoryIngestLimits {
+    /// Maximum subdirectory nesting depth below the root directory.
+    pub max_depth: usize,
+    /// Maximum number of regular files read from the directory tree.
+    pub max_files: usize,
+    /// Maximum bytes allowed for any single regular file.
+    pub max_file_bytes: u64,
+    /// Maximum aggregate bytes read across all files in the directory tree.
+    pub max_total_bytes: u64,
+    /// When `true`, refuse any symlink encountered anywhere inside the directory tree.
+    pub reject_symlinks: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct BoundedReadBudget {
+    limits: DirectoryIngestLimits,
+    files_read: usize,
+    bytes_read: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BoundedReadBudget {
+    fn new(limits: DirectoryIngestLimits) -> Self {
+        Self {
+            limits,
+            files_read: 0,
+            bytes_read: 0,
+        }
+    }
+
+    fn inspect_entry(&self, path: &Path) -> Result<fs::Metadata, String> {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("unable to inspect metadata for {}: {e}", path.display()))?;
+        if self.limits.reject_symlinks && meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to follow symlink {} inside reaction directory",
+                path.display()
+            ));
+        }
+        if !meta.file_type().is_dir() && !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to read non-regular entry {} inside reaction directory",
+                path.display()
+            ));
+        }
+        Ok(meta)
+    }
+
+    fn read_file_bytes(&mut self, path: &Path) -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        let pre = self.inspect_entry(path)?;
+        if !pre.file_type().is_file() {
+            return Err(format!("expected regular file: {}", path.display()));
+        }
+        let max_file = self.limits.max_file_bytes;
+        if pre.len() > max_file {
+            return Err(format!(
+                "file {} ({} bytes) exceeds maximum allowed size ({max_file} bytes)",
+                path.display(),
+                pre.len()
+            ));
+        }
+        let file =
+            fs::File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+        let fd_meta = file
+            .metadata()
+            .map_err(|e| format!("failed to stat open handle for {}: {e}", path.display()))?;
+        if !fd_meta.file_type().is_file() {
+            return Err(format!(
+                "open handle for {} is not a regular file",
+                path.display()
+            ));
+        }
+        if fd_meta.len() > max_file {
+            return Err(format!(
+                "file {} ({} bytes) exceeds maximum allowed size ({max_file} bytes)",
+                path.display(),
+                fd_meta.len()
+            ));
+        }
+        self.files_read = self.files_read.saturating_add(1);
+        if self.files_read > self.limits.max_files {
+            return Err(format!(
+                "reaction directory exceeds maximum allowed file count ({})",
+                self.limits.max_files
+            ));
+        }
+        let remaining_total = self.limits.max_total_bytes.saturating_sub(self.bytes_read);
+        let read_cap = max_file.min(remaining_total);
+        let mut buf = Vec::with_capacity((fd_meta.len() as usize).min(64 * 1024));
+        file.take(read_cap.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let got = buf.len() as u64;
+        if got > max_file {
+            return Err(format!(
+                "file {} grew beyond maximum allowed size ({max_file} bytes)",
+                path.display()
+            ));
+        }
+        self.bytes_read = self.bytes_read.saturating_add(got);
+        if self.bytes_read > self.limits.max_total_bytes {
+            return Err(format!(
+                "reaction directory exceeds maximum allowed total size ({} bytes)",
+                self.limits.max_total_bytes
+            ));
+        }
+        Ok(buf)
+    }
+
+    fn read_file_string(&mut self, path: &Path) -> Result<String, String> {
+        let bytes = self.read_file_bytes(path)?;
+        String::from_utf8(bytes)
+            .map_err(|e| format!("file {} is not valid UTF-8 text: {e}", path.display()))
+    }
+}
+
+/// Ingest a directory containing sequential Bruker 1D experiment folders (`1/`, `2/`, ...)
+/// or stacked `.jdx`/`.csv`/`.tsv` files with direct bounded reads on open file handles,
+/// eliminating the pre-validate -> read TOCTOU window.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn ingest_directory_series_bounded(
+    dir: impl AsRef<Path>,
+    config: &IngestConfig,
+    limits: DirectoryIngestLimits,
+) -> Result<ReactionSeries, String> {
+    let dir = dir.as_ref();
+    let root_meta = fs::symlink_metadata(dir).map_err(|e| {
+        format!(
+            "unable to inspect reaction directory {}: {e}",
+            dir.display()
+        )
+    })?;
+    if limits.reject_symlinks && root_meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to follow symlink reaction directory {}",
+            dir.display()
+        ));
+    }
+    if !root_meta.file_type().is_dir() {
+        return Err(format!(
+            "reaction directory does not exist or is not a directory: {}",
+            dir.display()
+        ));
+    }
+    let label = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("reaction_series")
+        .to_string();
+
+    let mut budget = BoundedReadBudget::new(limits);
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+    let mut numbered_dirs: Vec<(u64, PathBuf)> = Vec::new();
+    let mut data_files: Vec<PathBuf> = Vec::new();
+
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("failed to read directory entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let meta = budget.inspect_entry(&path)?;
+        if meta.file_type().is_dir() {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                if let Ok(num) = name.parse::<u64>() {
+                    if limits.max_depth == 0 {
+                        return Err(format!(
+                            "reaction directory {} exceeds maximum nesting depth ({})",
+                            path.display(),
+                            limits.max_depth
+                        ));
+                    }
+                    numbered_dirs.push((num, path));
+                }
+            }
+        } else if meta.file_type().is_file() {
+            if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+                let ext_l = ext.to_ascii_lowercase();
+                if matches!(ext_l.as_str(), "csv" | "tsv" | "jdx" | "dx") {
+                    data_files.push(path);
+                }
+            }
+        }
+    }
+
+    if !numbered_dirs.is_empty() {
+        numbered_dirs.sort_by_key(|(num, _)| *num);
+        let root_vdlist = dir.join("vdlist");
+        let vd_times = match fs::symlink_metadata(&root_vdlist) {
+            Ok(m) => {
+                if limits.reject_symlinks && m.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to follow symlink {} inside reaction directory",
+                        root_vdlist.display()
+                    ));
+                }
+                if m.file_type().is_file() {
+                    let txt = budget.read_file_string(&root_vdlist)?;
+                    Some(parse_bruker_vdlist_str(&txt)?)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+
+        let mut loaded: Vec<(Spectrum1D, BrukerAcqusMeta)> =
+            Vec::with_capacity(numbered_dirs.len());
+        let mut warnings = Vec::new();
+        for (exp_no, exp_dir) in numbered_dirs {
+            let pdata_candidates = [
+                (exp_dir.clone(), 1usize),
+                (exp_dir.join("pdata").join("1"), 3usize),
+            ];
+            let mut found_spec: Option<(Spectrum1D, Option<String>)> = None;
+            let acqus_txt = ["acqus", "acqu"]
+                .iter()
+                .map(|name| exp_dir.join(name))
+                .find_map(|p| {
+                    let m = fs::symlink_metadata(&p).ok()?;
+                    if limits.reject_symlinks && m.file_type().is_symlink() {
+                        return Some(Err(format!(
+                            "refusing to follow symlink {} inside reaction directory",
+                            p.display()
+                        )));
+                    }
+                    m.file_type().is_file().then_some(Ok(p))
+                })
+                .transpose()?
+                .map(|p| budget.read_file_string(&p))
+                .transpose()?
+                .unwrap_or_default();
+
+            for (pdir, rel_depth) in pdata_candidates {
+                if rel_depth > limits.max_depth {
+                    continue;
+                }
+                let procs_path = pdir.join("procs");
+                let r1_path = pdir.join("1r");
+                let procs_meta = match fs::symlink_metadata(&procs_path) {
+                    Ok(m) => {
+                        if limits.reject_symlinks && m.file_type().is_symlink() {
+                            return Err(format!(
+                                "refusing to follow symlink {} inside reaction directory",
+                                procs_path.display()
+                            ));
+                        }
+                        m.file_type().is_file()
+                    }
+                    Err(_) => false,
+                };
+                let r1_meta = match fs::symlink_metadata(&r1_path) {
+                    Ok(m) => {
+                        if limits.reject_symlinks && m.file_type().is_symlink() {
+                            return Err(format!(
+                                "refusing to follow symlink {} inside reaction directory",
+                                r1_path.display()
+                            ));
+                        }
+                        m.file_type().is_file()
+                    }
+                    Err(_) => false,
+                };
+                if !procs_meta || !r1_meta {
+                    continue;
+                }
+                let procs_txt = budget.read_file_string(&procs_path)?;
+                let bytes_1r = budget.read_file_bytes(&r1_path)?;
+                let i1_path = pdir.join("1i");
+                let bytes_1i = match fs::symlink_metadata(&i1_path) {
+                    Ok(m) => {
+                        if limits.reject_symlinks && m.file_type().is_symlink() {
+                            return Err(format!(
+                                "refusing to follow symlink {} inside reaction directory",
+                                i1_path.display()
+                            ));
+                        }
+                        if m.file_type().is_file() {
+                            Some(budget.read_file_bytes(&i1_path)?)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_) => None,
+                };
+                let spec_name = exp_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("bruker_1d");
+                let spec = crate::nmr1d::decode_bruker_pdata_1d_bytes(
+                    spec_name,
+                    &procs_txt,
+                    &bytes_1r,
+                    bytes_1i.as_deref(),
+                    (!acqus_txt.is_empty()).then_some(acqus_txt.as_str()),
+                    None,
+                )?;
+                found_spec = Some((spec, Some(procs_txt)));
+                break;
+            }
+            let Some((spec, procs_txt)) = found_spec else {
+                warnings.push(format!(
+                    "skipped experiment directory {exp_no}: no Bruker pdata 1r found"
+                ));
+                continue;
+            };
+            let meta = parse_bruker_acqus_time_and_gain(&acqus_txt, procs_txt.as_deref());
+            loaded.push((spec, meta));
+        }
+        if loaded.is_empty() {
+            return Err(format!(
+                "no readable Bruker 1D pdata directories found under {}",
+                dir.display()
+            ));
+        }
+
+        let all_have_epoch = loaded.iter().all(|(_, m)| m.epoch_s.is_some());
+        let has_date_start = loaded
+            .iter()
+            .any(|(_, m)| m.epoch_s.is_some() && m.used_date_start == Some(true));
+        let has_date_only = loaded
+            .iter()
+            .any(|(_, m)| m.epoch_s.is_some() && m.used_date_start == Some(false));
+        if all_have_epoch && has_date_start && has_date_only {
+            warnings.push(
+                "Mixed DATE_START and DATE-only Bruker acqus timestamps detected; relative timing may be shifted by acquisition duration".to_string(),
+            );
+        }
+        let effective_epoch = |m: &BrukerAcqusMeta| -> Option<f64> {
+            let e = m.epoch_s?;
+            if m.used_date_start == Some(true) {
+                if let Some(dur) = m.acquisition_duration_s {
+                    if dur.is_finite() && dur > 0.0 {
+                        return Some(e + 0.5 * dur);
+                    }
+                }
+            }
+            Some(e)
+        };
+        let min_epoch = if all_have_epoch {
+            loaded
+                .iter()
+                .filter_map(|(_, m)| effective_epoch(m))
+                .fold(f64::INFINITY, f64::min)
+        } else {
+            0.0
+        };
+        let use_vdlist =
+            !all_have_epoch && vd_times.as_ref().is_some_and(|v| v.len() >= loaded.len());
+
+        let mut points = Vec::with_capacity(loaded.len());
+        let ref_axis = loaded[0].0.axis.clone();
+        for (i, (spec, meta)) in loaded.into_iter().enumerate() {
+            validate_axis_and_data(&spec, i)?;
+            if i > 0 {
+                validate_grid_match(&ref_axis, &spec.axis, i)?;
+            }
+            let (time_s, time_source) = if all_have_epoch {
+                let epoch = effective_epoch(&meta).unwrap_or(min_epoch);
+                (
+                    (epoch - min_epoch).max(0.0),
+                    TimeAxisSource::BrukerAcqusDate,
+                )
+            } else if use_vdlist {
+                let t = vd_times
+                    .as_ref()
+                    .and_then(|v| v.get(i).copied())
+                    .unwrap_or(0.0);
+                (t, TimeAxisSource::BrukerVdlist)
+            } else {
+                (
+                    i as f64 * config.fallback_step_s,
+                    TimeAxisSource::IndexFallback,
+                )
+            };
+            points.push(TimePointSpectrum {
+                index: i,
+                time_s,
+                time_source,
+                temperature_k: meta.temperature_k.or(spec.temperature_k),
+                receiver_gain: meta.receiver_gain,
+                nc_proc: None,
+                applied_shift_ppm: 0.0,
+                normalization_scale: 1.0,
+                spectrum: spec,
+            });
+        }
+
+        points.sort_by(|a, b| a.time_s.total_cmp(&b.time_s).then(a.index.cmp(&b.index)));
+        let mut series = ReactionSeries {
+            label,
+            points,
+            ref_target_ppm: config.ref_target_ppm,
+            warnings,
+        };
+        normalize_and_align_series(&mut series, config)?;
+        return Ok(series);
+    }
+
+    data_files.sort();
+    if let Some(first) = data_files.first() {
+        let ext = first
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let text = budget.read_file_string(first)?;
+        if ext == "csv" || ext == "tsv" {
+            return ingest_stacked_csv_str(label, &text, 400.0, config);
+        }
+        if data_files.len() == 1 {
+            return ingest_stacked_jcamp_str(label, &text, config);
+        }
+        let mut combined = text;
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        for p in &data_files[1..] {
+            let chunk = budget.read_file_string(p)?;
+            combined.push_str(&chunk);
+            if !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+        }
+        return ingest_stacked_jcamp_str(label, &combined, config);
+    }
+
+    Err(format!(
+        "no numbered Bruker 1D folders or .csv/.tsv/.jdx files found in {}",
+        dir.display()
+    ))
+}
+
 /// Ingest a directory containing sequential Bruker 1D experiment folders (`1/`, `2/`, ...)
 /// or stacked `.jdx`/`.csv`/`.tsv` files.
 #[cfg(not(target_arch = "wasm32"))]

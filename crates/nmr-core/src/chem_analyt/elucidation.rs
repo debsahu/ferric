@@ -228,7 +228,7 @@ pub fn validate_candidate_smiles(
     }
 
     let mut mol =
-        AnalytMol::from_smiles(trimmed).map_err(|message| ElucidationError::ParseError {
+        AnalytMol::from_smiles_raw(trimmed).map_err(|message| ElucidationError::ParseError {
             smiles: trimmed.to_string(),
             message,
         })?;

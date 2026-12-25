@@ -68,6 +68,10 @@ Once species windows are identified, two pure-Rust extractors build a synchroniz
 - **ROI Integration (`extract_roi_trajectories`)**: Performs trapezoidal integration inside each `RoiSpec` window (`[lo_ppm, hi_ppm]`, divided by `proton_count` and referenced to an optional `InternalStandard` ROI). Best for well-resolved resonances with wide integration margins.
 - **Shared-Shape Pseudo-Voigt Deconvolution (`deconvolve_shared_voigt_series`)**: Fits overlapping peaks sharing known centers, linewidths (`fwhm_ppm`), and Lorentzian mixing ratios (`eta` $\in [0, 1]$) across all timepoints via non-negative least squares (`solve_nnls_lawson_hanson`), resolving heavily overlapped reactant/intermediate/product clusters and avoiding finite Lorentzian wing truncation.
 
+> [!NOTE] Default Concentration Units (GUI vs. CLI/MCP)
+> - **Desktop GUI (`ferric-gui`)**: Defaults to **`"mM"`** using a **1 mM** internal standard (`IS`) reference concentration when fitting the built-in demo or user data with an internal standard.
+> - **CLI (`ferric reaction fit`) & MCP (`reaction_fit_kinetics`)**: Default to **`"a.u."`** (arbitrary units) unless an explicit reference concentration (`--ref-conc <f64>` on CLI or `ref_conc` in MCP) is supplied, in which case concentrations are reported in **`"mM"`**.
+
 ---
 
 ## Multivariate Curve Resolution (`MCR-ALS`)

@@ -656,3 +656,62 @@ fn test_seven_carbon_experiments_unchanged_without_ha_hb() {
         "standard 7-experiment ubiquitin regression check failed: {correct}/{assigned}"
     );
 }
+
+#[test]
+fn hbhaconh_close_ha_collision_preserves_ha_i_and_ha_im1() {
+    use nmr_core::spinsystems::build_spin_systems;
+
+    let peaks = vec![
+        Peak::hsqc(8.20, 120.0),
+        // HN(CA)HA contains both HA(i-1) = 4.32 and HA(i) = 4.35 (separated by 0.03 ppm < match_ha=0.05)
+        Peak::triple("HNCAHA", 8.20, 120.0, 4.32, 1),
+        Peak::triple("HNCAHA", 8.20, 120.0, 4.35, 1),
+        // HBHA(CO)NH contains HA(i-1) = 4.32 and HB(i-1) = 1.95
+        Peak::triple("HBHACONH", 8.20, 120.0, 4.32, 1),
+        Peak::triple("HBHACONH", 8.20, 120.0, 1.95, 1),
+    ];
+    let tol = Tolerances::default();
+    let systems = build_spin_systems(&peaks, &tol, 4, false).expect("build spin systems");
+    assert_eq!(systems.len(), 1);
+    let ss = &systems[0];
+    let ha_i = ss
+        .cands
+        .get(&("HA".to_string(), 0))
+        .expect("HA(i) must be preserved alongside HA(i-1)");
+    let ha_im1 = ss
+        .cands
+        .get(&("HA".to_string(), -1))
+        .expect("HA(i-1) must be present");
+    assert!(
+        ha_im1.iter().any(|&(v, _)| (v - 4.32).abs() < 0.01),
+        "expected HA(i-1) ~ 4.32, got {ha_im1:?}"
+    );
+    assert!(
+        ha_i.iter().any(|&(v, _)| (v - 4.35).abs() < 0.01),
+        "expected HA(i) ~ 4.35 preserved on close collision, got {ha_i:?}"
+    );
+}
+
+#[test]
+fn build_spin_systems_normalizes_15n_hsqc_and_trosy_roots() {
+    use nmr_core::spinsystems::build_spin_systems;
+
+    let make = |root_exp: &str| {
+        let mut root = Peak::hsqc(8.15, 118.4);
+        root.exp = root_exp.to_string();
+        vec![
+            root,
+            Peak::triple("HNCA", 8.15, 118.4, 54.2, 1),
+            Peak::triple("HNCOCA", 8.15, 118.4, 52.1, 1),
+        ]
+    };
+    let tol = Tolerances::default();
+    let base = build_spin_systems(&make("HSQC"), &tol, 3, false).expect("HSQC base");
+    let hsqc15n = build_spin_systems(&make("15N-HSQC"), &tol, 3, false).expect("15N-HSQC");
+    let trosy = build_spin_systems(&make("TROSY"), &tol, 3, false).expect("TROSY");
+    assert_eq!(base.len(), 1);
+    assert_eq!(hsqc15n.len(), 1);
+    assert_eq!(trosy.len(), 1);
+    assert_eq!(hsqc15n[0].cands, base[0].cands);
+    assert_eq!(trosy[0].cands, base[0].cands);
+}

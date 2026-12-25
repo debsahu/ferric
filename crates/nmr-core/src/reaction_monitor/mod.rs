@@ -25,7 +25,10 @@ pub use drift::{
     emit_drift_to_evidence_graph, mann_kendall_test, theil_sen_slope,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use ingest::{ingest_bruker_pseudo2d_dir, ingest_directory_series};
+pub use ingest::{
+    ingest_bruker_pseudo2d_dir, ingest_directory_series, ingest_directory_series_bounded,
+    DirectoryIngestLimits,
+};
 pub use ingest::{
     ingest_spectra_series, ingest_stacked_csv_str, ingest_stacked_jcamp_str,
     normalize_and_align_series, parse_bruker_acqus_time_and_gain, parse_bruker_vdlist_str,

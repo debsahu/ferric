@@ -326,10 +326,12 @@ fn read_star_str_inner(
             span.saturating_add(1)
         ));
     }
-    let seq_ids: Vec<i32> = (lo..=hi).collect();
-    let sequence: Vec<String> = seq_ids
+    let seq_ids: Vec<i32> = comps.keys().copied().collect();
+    let sequence: Vec<String> = comps.values().cloned().collect();
+    let seq_id_to_idx: BTreeMap<i32, usize> = seq_ids
         .iter()
-        .map(|s| comps.get(s).cloned().unwrap_or_else(|| "UNK".to_string()))
+        .enumerate()
+        .map(|(idx, &sid)| (sid, idx))
         .collect();
 
     let mut ref_data = Reference::new(sequence, seq_ids);
@@ -340,13 +342,13 @@ fn read_star_str_inner(
             && atom != "."
             && atom != "?"
             && (!backbone_only || ATOMS.contains(&atom))
-            && s >= lo
-            && s <= hi
         {
-            let key = ((s - lo) as usize, atom.to_string());
-            ref_data.shifts.insert(key.clone(), v);
-            if let Some(code) = amb {
-                ref_data.ambiguity_codes.insert(key, code);
+            if let Some(&res_idx) = seq_id_to_idx.get(&s) {
+                let key = (res_idx, atom.to_string());
+                ref_data.shifts.insert(key.clone(), v);
+                if let Some(code) = amb {
+                    ref_data.ambiguity_codes.insert(key, code);
+                }
             }
         }
     }
