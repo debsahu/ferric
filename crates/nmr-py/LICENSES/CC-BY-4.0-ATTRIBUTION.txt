@@ -1,0 +1,22 @@
+Creative Commons Attribution 4.0 International (CC-BY-4.0) Attribution Notice
+
+This wheel embeds data and trained weights derived from CC-BY-4.0 sources, as
+detailed in THIRD_PARTY.md, data/priors/PROVENANCE.md, and
+data/torsion_db/PROVENANCE.md:
+
+1. NMRexp Multi-Nucleus Experimental NMR Database (CC-BY-4.0)
+   Wang, X. & Zhu, H., Scientific Data 2025.
+   DOI: https://doi.org/10.5281/zenodo.17296666
+   Used to train embedded heteronucleus (19F, 31P, 11B, 29Si) and Stage-2
+   1H/13C GNN ensembles.
+
+2. UniProtKB, CATH & PDBe SIFTS Identifiers in data/torsion_db/torsion_corpus.tsv
+   Licensed under CC-BY-4.0 (combined with CC0 1.0 wwPDB coordinates and
+   public-domain BMRB shifts).
+
+3. QM9-NMR DFT Shielding Dataset (CC-BY-4.0)
+   Gupta, A., Chakraborty, S. & Ramakrishnan, R., Mach. Learn.: Sci. Technol.
+   2021, 2(3), 035010. DOI: https://doi.org/10.17172/NOMAD/2021.10.16-1
+   Used solely for Stage-1 pretraining of 1H/13C base trunks.
+
+License text URL: https://creativecommons.org/licenses/by/4.0/legalcode

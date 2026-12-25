@@ -1,12 +1,12 @@
 # Chapter 15: Python Bindings (`ferric-nmr`)
 
-FERRIC provides pure-Rust Python bindings (`ferric_nmr`, PyPI package `ferric-nmr`) built with **PyO3** and **maturin** targeting Python `>=3.9` via the `abi3-py39` stable ABI. The extension lives in `crates/nmr-py/` and is excluded from the root Cargo workspace so standard Rust CI builds do not require `libpython`.
+FERRIC provides pure-Rust Python bindings (`ferric_nmr`, PyPI package `ferric-nmr`) built with **PyO3** and **maturin** targeting Python `>=3.9` via the `abi3-py39` stable ABI. The extension lives in `crates/nmr-py/` and is excluded from the root Cargo workspace so standard Rust CI builds do not require `libpython` (a dedicated `python-bindings` job in `.github/workflows/ci.yml` keeps it green against `nmr-core`).
 
 ---
 
 ## 1. Installation & Local Builds
 
-Install prebuilt wheels (Linux `manylinux`, macOS `arm64`/`x86_64`, Windows `x86_64`) or build locally from source with `maturin`:
+Install prebuilt wheels (Linux `manylinux_2_28`, macOS `arm64`/`x86_64`, Windows `x86_64`), install from source (`sdist`), or build locally with `maturin`:
 
 ```bash
 pip install maturin numpy pytest
@@ -19,6 +19,8 @@ The Python package depends only on `numpy>=1.22` at runtime, with optional extra
 - `ferric-nmr[nmrglue]` — interop with `nmrglue` readers for Bruker/NMRPipe/Sparky arrays
 - `ferric-nmr[dev]` — `pytest` test suite
 
+All heavy compute calls release the Python GIL so notebooks and multi-threaded scripts stay responsive, and all file-path arguments accept both `str` and `os.PathLike` (`pathlib.Path`).
+
 ---
 
 ## 2. Exported API Summary
@@ -29,15 +31,18 @@ The Python package depends only on `numpy>=1.22` at runtime, with optional extra
 | `predict_small_molecule_shifts(smiles, solvent="CDCl3", mode="ensemble")` | Predicts ${}^{1}\text{H}$ and ${}^{13}\text{C}$ chemical shifts, calibrated Student-$t_5$ intervals, multiplicities, and $J$-couplings. |
 | `predict_heteronucleus_shifts(smiles, nucleus, solvent="CDCl3", mode="gnn")` | Predicts ${}^{19}\text{F}$, ${}^{31}\text{P}$, ${}^{11}\text{B}$, or ${}^{29}\text{Si}$ shifts via embedded `FNMRGN01` ensembles or rule tables. |
 | `predict_protein_coil_shifts(sequence, ph=7.0, temp_k=298.0, ionic_strength=0.1)` | Computes pH-, temperature-, and ionic-strength-corrected random-coil backbone shifts (`POTENCI`-grade model). |
-| `pick_peaks_2d(matrix, axis_h, axis_n, snr=5.0, method="classical", ...)` | Picks 2D ${}^{15}\text{N}$-HSQC peaks from a NumPy `float64`/`float32` array (`method="classical"` or `"neural"`). |
+| `pick_peaks_2d(matrix, axis_h, axis_n, snr=5.0, method="classical", ...)` | Picks 2D ${}^{15}\text{N}$-HSQC peaks from a NumPy `float64`/`float32`/integer array (`method="classical"` or `"neural"`; enforces uniform monotonic axes, `snr`, and `amide_window`). |
 | `assign_backbone(sequence, peaks, solver="evo-graph", seeds=3)` | Runs automated backbone resonance assignment (`"evo-graph"` or `"standard"`) across multiple seeds. |
 | `fit_dosy_1d(b_values, intensities, max_components=3, criterion="bic", ...)` | Fits mono-, bi-, or tri-exponential Stejskal–Tanner decays with bootstrap 95% CIs and NumPy residuals. |
 | `fit_1d_multiplets(ppm, intensity, ppm_a, ppm_b, spectrometer_mhz=500.0, ...)` | Analyzes a 1D multiplet region, extracting scalar $J$-couplings, tree levels, and second-order leaning metrics. |
-| `read_nmrstar(path_or_text, entity=None, all_atoms=False)` | Reads an NMR-STAR v3 chemical-shift file or text block into a Python dict. |
-| `write_nmrstar(path, data, header_comment=None)` | Writes an NMR-STAR v3 chemical-shift dict to disk. |
+| `read_nmrstar(path_or_text, entity=None, all_atoms=False)` | Reads an NMR-STAR v3 chemical-shift file (`str` or `PathLike`) or text block into a Python dict. |
+| `write_nmrstar(path, data, header_comment=None)` | Writes a validated NMR-STAR v3 chemical-shift dict to disk (`str` or `PathLike`). |
 | `read_xeasy_prot(path_or_text)` / `write_xeasy_prot(path, data)` | Reads or writes XEASY/CARA `.prot` chemical-shift lists. |
 | `read_xeasy_peaks(path_or_text)` | Reads XEASY/CARA 2D/3D/4D `.peaks` lists. |
 | `read_nef(path_or_text)` | Parses a NEF v1.1 document from file or raw text into a structured dict. |
+
+> [!NOTE] Deferred Follow-Up Scope
+> 1D/2D/3D raw FID & spectrum processing bindings and the `idp-joint` backbone solver are deferred to a follow-up release. Calling `assign_backbone(..., solver="idp-joint")` raises a clear `ValueError`.
 
 ---
 
@@ -66,7 +71,7 @@ print(peaks)
 ```
 
 > [!TIP]
-> Pass arrays produced by `nmrglue` directly into `pick_peaks_2d`, `fit_dosy_1d`, or `fit_1d_multiplets` without intermediate text files. Both `float64` and `float32` NumPy arrays are accepted.
+> Pass arrays produced by `nmrglue` directly into `pick_peaks_2d`, `fit_dosy_1d`, or `fit_1d_multiplets` without intermediate text files. `float64`, `float32`, and integer NumPy arrays are accepted.
 
 ---
 
@@ -78,4 +83,6 @@ All Python-binding dependencies satisfy FERRIC's permissive licence allowlist (`
 - `numpy` (`BSD-2-Clause`, `rust-numpy`)
 - `maturin` (`MIT OR Apache-2.0`, build-time tool only)
 
-Release wheels and source distributions are built and published on `v*` tag pushes via `.github/workflows/python-wheels.yml` using PyPI Trusted Publishing (OIDC).
+Both wheels and source distributions bundle `LICENSE`, `THIRD_PARTY.md`, `LICENSES/Apache-2.0.txt`, `crates/nmr-py/LICENSES/` (`BSD-2-Clause` and `CC-BY-4.0` attribution notices), and provenance docs (`data/priors/PROVENANCE.md`, `data/torsion_db/PROVENANCE.md`).
+
+Release wheels and source distributions are built, verified (including clean-venv `sdist` install and Linux/macOS/Windows smoke tests), and published on `v*` tag pushes via `.github/workflows/python-wheels.yml` using PyPI Trusted Publishing (OIDC) with full SHA-pinned actions and strict version-consistency checks.

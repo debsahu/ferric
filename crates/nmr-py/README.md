@@ -3,6 +3,9 @@
 Pure-Rust (`PyO3` + `maturin`, `abi3-py39`) Python bindings exposing FERRIC's `nmr-core`
 engines with NumPy-friendly interfaces. Licensed under **MIT**.
 
+All heavy compute calls release the Python GIL (`allow_threads`) so multi-threaded Python
+code and Jupyter notebooks remain responsive.
+
 ## Install / Build
 
 From the repository root with `maturin` installed:
@@ -12,8 +15,20 @@ pip install maturin numpy pytest
 maturin develop --release
 ```
 
-Prebuilt wheels (`manylinux`, macOS `arm64`/`x86_64`, Windows `x86_64`) are built by
-`.github/workflows/python-wheels.yml`.
+Prebuilt wheels (`manylinux_2_28`, macOS `arm64`/`x86_64`, Windows `x86_64`) and source
+distributions (`sdist`) are built and verified by `.github/workflows/python-wheels.yml`.
+
+## Scope Note
+
+Currently exposed: small-molecule ${}^{1}\text{H}/{}^{13}\text{C}$ and heteronucleus
+(${}^{19}\text{F}/{}^{31}\text{P}/{}^{11}\text{B}/{}^{29}\text{Si}$) shift prediction,
+random-coil protein shift prediction, 2D ${}^{15}\text{N}$-HSQC peak picking (classical and
+neural), backbone assignment (`evo-graph` and `standard`), 1D Stejskal–Tanner DOSY fitting,
+1D multiplet $J$-coupling analysis, and NMR-STAR v3 / XEASY / NEF interchange.
+
+Deferred to a follow-up release: 1D/2D/3D raw FID & spectrum processing bindings and the
+`idp-joint` backbone assignment solver (passing `solver="idp-joint"` currently raises
+`ValueError`).
 
 ## Quickstart (NumPy & Jupyter)
 
@@ -35,7 +50,7 @@ print("19F shift (ppm):", f19[0]["shift_ppm"], "±", f19[0]["sigma_ppm"])
 coil = ferric_nmr.predict_protein_coil_shifts("MQIFVKTLTG", ph=6.5, temp_k=298.15, ionic_strength=0.15)
 print("Gly10 CA (ppm):", coil[-1]["ca"])
 
-# 4. 2D 15N-HSQC peak picking from a NumPy array (e.g. loaded via nmrglue)
+# 4. 2D 15N-HSQC peak picking from a NumPy array (float64, float32, or integer)
 axis_h = np.linspace(10.5, 6.5, 128)
 axis_n = np.linspace(132.0, 108.0, 128)
 matrix = np.zeros((128, 128), dtype=np.float32)
@@ -88,6 +103,8 @@ print("Multiplet:", mult["label"], mult["couplings"])
 ```
 
 ## Interchange Helpers
+
+All file-path parameters accept both `str` and `os.PathLike` (such as `pathlib.Path`):
 
 - `read_nmrstar(path_or_text, entity=None, all_atoms=False)` / `write_nmrstar(path, data, header_comment=None)`
 - `read_xeasy_prot(path_or_text)` / `write_xeasy_prot(path, data)`

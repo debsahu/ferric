@@ -190,3 +190,144 @@ def test_interchange_xeasy_and_nef(tmp_path: Path):
     parsed_nef = ferric_nmr.read_nef(nef_text)
     assert parsed_nef["project_name"] == "test"
     assert len(parsed_nef["molecular_system"]["residues"]) == 2
+
+
+def test_pick_peaks_2d_axis_and_param_validation():
+    axis_h = np.linspace(10.5, 6.5, 64)
+    axis_n = np.linspace(132.0, 108.0, 64)
+    mat = np.zeros((64, 64), dtype=np.float32)
+
+    # B2: uneven axis rejected
+    uneven_h = axis_h.copy()
+    uneven_h[20] += 0.25
+    with pytest.raises(ValueError):
+        ferric_nmr.pick_peaks_2d(mat, uneven_h, axis_n)
+
+    # B2: shuffled axis rejected
+    shuffled_h = axis_h.copy()
+    shuffled_h[10], shuffled_h[11] = shuffled_h[11], shuffled_h[10]
+    with pytest.raises(ValueError):
+        ferric_nmr.pick_peaks_2d(mat, shuffled_h, axis_n)
+
+    # S5: bad obs_mhz and reversed/non-finite amide_window rejected
+    with pytest.raises(ValueError):
+        ferric_nmr.pick_peaks_2d(mat, axis_h, axis_n, obs_mhz_h=0.0)
+    with pytest.raises(ValueError):
+        ferric_nmr.pick_peaks_2d(mat, axis_h, axis_n, obs_mhz_n=float("nan"))
+    with pytest.raises(ValueError):
+        ferric_nmr.pick_peaks_2d(mat, axis_h, axis_n, amide_window=(10.0, 9.0))
+    with pytest.raises(ValueError):
+        ferric_nmr.pick_peaks_2d(mat, axis_h, axis_n, amide_window=(float("nan"), 10.0))
+
+    # S4: integer NumPy matrix accepted
+    rng = np.random.default_rng(7)
+    hh, nn = np.meshgrid(axis_h, axis_n)
+    int_mat = np.rint(
+        rng.normal(0.0, 2.0, size=(64, 64))
+        + 500.0 * np.exp(-(((hh - 8.2) / 0.06) ** 2 + ((nn - 120.5) / 0.5) ** 2))
+    ).astype(np.int32)
+    int_peaks = ferric_nmr.pick_peaks_2d(int_mat, axis_h, axis_n, snr=5.0, method="classical")
+    assert len(int_peaks) >= 1
+
+
+def test_pick_peaks_2d_neural_respects_snr_and_amide_window():
+    rng = np.random.default_rng(123)
+    axis_h = np.linspace(10.5, 6.5, 96)
+    axis_n = np.linspace(132.0, 108.0, 96)
+    hh, nn = np.meshgrid(axis_h, axis_n)
+    mat = rng.normal(0.0, 0.5, size=(96, 96)).astype(np.float32)
+    mat += 50.0 * np.exp(-(((hh - 8.21) / 0.05) ** 2 + ((nn - 120.5) / 0.4) ** 2))
+
+    # B3: extreme SNR suppresses neural peaks
+    assert ferric_nmr.pick_peaks_2d(mat, axis_h, axis_n, snr=1e9, method="neural") == []
+
+    # B3: amide_window filters out peaks outside [9.0, 10.0]
+    win_peaks = ferric_nmr.pick_peaks_2d(
+        mat, axis_h, axis_n, snr=3.0, method="neural", amide_window=(9.0, 10.0)
+    )
+    assert all(9.0 <= p["h"] <= 10.0 for p in win_peaks)
+
+
+def test_validation_and_pathlike_support(tmp_path: Path):
+    # B4: out-of-range res_index and non-finite shifts raise ValueError (never PanicException)
+    bad_star = {
+        "sequence": ["ALA"],
+        "seq_ids": [1],
+        "shifts": [{"res_index": 5, "atom": "CA", "shift_ppm": 52.5}],
+    }
+    with pytest.raises(ValueError):
+        ferric_nmr.write_nmrstar(tmp_path / "bad.str", bad_star)
+
+    bad_shift_nan = {
+        "sequence": ["ALA"],
+        "seq_ids": [1],
+        "shifts": [{"res_index": 0, "atom": "CA", "shift_ppm": float("nan")}],
+    }
+    with pytest.raises(ValueError):
+        ferric_nmr.write_nmrstar(tmp_path / "bad_nan.str", bad_shift_nan)
+
+    # S4: pathlib.Path accepted in read/write helpers
+    good_star = {
+        "sequence": ["ALA"],
+        "seq_ids": [1],
+        "shifts": [{"res_index": 0, "atom": "CA", "shift_ppm": 52.5}],
+    }
+    star_path = tmp_path / "pathlike.str"
+    ferric_nmr.write_nmrstar(star_path, good_star)
+    parsed = ferric_nmr.read_nmrstar(star_path)
+    assert parsed["sequence"] == ["ALA"]
+
+    prot_path = tmp_path / "pathlike.prot"
+    ferric_nmr.write_xeasy_prot(
+        prot_path,
+        {
+            "entries": [
+                {"atom_id": 1, "shift_ppm": 52.5, "shift_err": 0.1, "atom_name": "CA", "res_seq": 1}
+            ]
+        },
+    )
+    assert len(ferric_nmr.read_xeasy_prot(prot_path)["entries"]) == 1
+
+    # S5: bad DOSY max_components rejected rather than silently clamped
+    b = np.linspace(1.0e8, 1.0e10, 10)
+    y = np.exp(-b * 3.0e-10)
+    with pytest.raises(ValueError):
+        ferric_nmr.fit_dosy_1d(b, y, max_components=0)
+    with pytest.raises(ValueError):
+        ferric_nmr.fit_dosy_1d(b, y, max_components=9)
+
+    # S5: NaN peak shift and unknown experiment rejected; S2: idp-joint deferred message
+    with pytest.raises(ValueError):
+        ferric_nmr.assign_backbone("ALA", [{"exp": "HSQC", "h": float("nan"), "n": 120.0}])
+    with pytest.raises(ValueError):
+        ferric_nmr.assign_backbone("ALA", [{"exp": "TOTALLYWRONG", "h": 8.2, "n": 120.0}])
+    with pytest.raises(ValueError):
+        ferric_nmr.assign_backbone(
+            "ALA", [{"exp": "HSQC", "h": 8.2, "n": 120.0}], solver="idp-joint"
+        )
+
+
+def test_gil_released_during_dosy_fit():
+    import threading
+    import time
+
+    b = np.linspace(1.0e8, 2.0e10, 20)
+    y = 1.0 * np.exp(-b * 2.5e-10) + 0.5 * np.exp(-b * 9.0e-10)
+    ticks = 0
+    stop = threading.Event()
+
+    def ticker():
+        nonlocal ticks
+        while not stop.is_set():
+            ticks += 1
+            time.sleep(0.005)
+
+    t = threading.Thread(target=ticker)
+    t.start()
+    try:
+        ferric_nmr.fit_dosy_1d(b, y, max_components=3, bootstrap_samples=400, seed=42)
+    finally:
+        stop.set()
+        t.join()
+    assert ticks >= 2
+

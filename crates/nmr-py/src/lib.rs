@@ -23,7 +23,7 @@ use nmr_core::multiplet::{self, MultipletConfig};
 use nmr_core::nef;
 use nmr_core::neural_picker::{self, NeuralPickerConfig};
 use nmr_core::nmrstar::{self, Reference};
-use nmr_core::peaks::Peak;
+use nmr_core::peaks::{self, Peak};
 use nmr_core::picker::{self, PickerConfig};
 use nmr_core::potenci::{self, PotenciConditions, PotenciResidueShifts};
 use nmr_core::priors::Priors;
@@ -34,14 +34,72 @@ use nmr_core::spinsystems::{self, Tolerances};
 use nmr_core::xeasy_io::{self, ProtEntry, ProtList, XeasyPeak, XeasyPeakList};
 use nmr_core::VERSION;
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
-use pyo3::exceptions::{PyIOError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIOError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList};
 use serde_json::Value;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 // ============================================================================
-// Internal conversion helpers
+// Internal conversion, validation & GIL/panic safety helpers
 // ============================================================================
+
+/// Release the Python GIL while executing `f`, converting any Rust panic into `PyRuntimeError`.
+fn run_released<T, F>(py: Python<'_>, f: F) -> PyResult<T>
+where
+    T: Send,
+    F: FnOnce() -> PyResult<T> + Send,
+{
+    let outcome = py.allow_threads(|| catch_unwind(AssertUnwindSafe(f)));
+    match outcome {
+        Ok(res) => res,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unexpected internal error in nmr-core");
+            Err(PyRuntimeError::new_err(format!(
+                "ferric_nmr internal error: {msg}"
+            )))
+        }
+    }
+}
+
+/// Extract a filesystem path from a `str` or any `os.PathLike` (e.g. `pathlib.Path`).
+fn extract_path(py: Python<'_>, obj: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
+    if let Ok(s) = obj.extract::<String>() {
+        return Ok(s);
+    }
+    let os_mod = py.import_bound("os")?;
+    let fspath = os_mod
+        .call_method1("fspath", (obj,))
+        .map_err(|_| PyTypeError::new_err(format!("{name} must be a str or os.PathLike")))?;
+    if let Ok(s) = fspath.extract::<String>() {
+        return Ok(s);
+    }
+    if let Ok(b) = fspath.extract::<Vec<u8>>() {
+        return String::from_utf8(b)
+            .map_err(|_| PyValueError::new_err(format!("{name} bytes path must be valid UTF-8")));
+    }
+    Err(PyTypeError::new_err(format!(
+        "{name} must be a str or os.PathLike"
+    )))
+}
+
+/// Extract either a path (`str` / `os.PathLike`) or raw text content (`str`).
+/// Returns `(value, from_pathlike)`.
+fn extract_path_or_text(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+) -> PyResult<(String, bool)> {
+    if let Ok(s) = obj.extract::<String>() {
+        return Ok((s, false));
+    }
+    let s = extract_path(py, obj, name)?;
+    Ok((s, true))
+}
 
 fn json_to_py(py: Python<'_>, val: &Value) -> PyResult<PyObject> {
     match val {
@@ -87,11 +145,19 @@ fn extract_f64_1d(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
         let view = arr.as_array();
         return Ok(view.iter().map(|&v| v as f64).collect());
     }
+    if obj.hasattr("__array_interface__")? || obj.hasattr("astype")? {
+        if let Ok(casted) = obj.call_method1("astype", ("float64",)) {
+            if let Ok(arr) = casted.extract::<PyReadonlyArray1<'_, f64>>() {
+                let view = arr.as_array();
+                return Ok(view.iter().copied().collect());
+            }
+        }
+    }
     if let Ok(vec) = obj.extract::<Vec<f64>>() {
         return Ok(vec);
     }
     Err(PyTypeError::new_err(format!(
-        "{name} must be a 1D float64/float32 NumPy array or sequence of floats"
+        "{name} must be a 1D numeric NumPy array or sequence of floats"
     )))
 }
 
@@ -116,12 +182,31 @@ fn extract_f32_2d(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<(Vec<f32>, usi
         }
         return Ok((out, ny, nx));
     }
+    if obj.hasattr("astype")? {
+        if let Ok(casted) = obj.call_method1("astype", ("float64",)) {
+            if let Ok(arr) = casted.extract::<PyReadonlyArray2<'_, f64>>() {
+                let shape = arr.shape();
+                let (ny, nx) = (shape[0], shape[1]);
+                let view = arr.as_array();
+                let mut out = Vec::with_capacity(ny * nx);
+                for v in view.iter() {
+                    out.push(*v as f32);
+                }
+                return Ok((out, ny, nx));
+            }
+        }
+    }
     Err(PyTypeError::new_err(format!(
-        "{name} must be a 2D float64 or float32 NumPy array"
+        "{name} must be a 2D numeric NumPy array"
     )))
 }
 
 fn build_axis_from_coords(label: &str, coords: &[f64], obs_mhz: f64) -> PyResult<AxisPpm> {
+    if !obs_mhz.is_finite() || obs_mhz <= 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "obs_mhz for axis '{label}' must be finite and positive, got {obs_mhz}"
+        )));
+    }
     if coords.len() < 3 {
         return Err(PyValueError::new_err(format!(
             "axis '{label}' must have at least 3 points, got {}",
@@ -140,6 +225,21 @@ fn build_axis_from_coords(label: &str, coords: &[f64], obs_mhz: f64) -> PyResult
         return Err(PyValueError::new_err(format!(
             "axis '{label}' must have a non-zero span"
         )));
+    }
+    let tol = 1e-3 * step.abs();
+    for (i, &val) in coords.iter().enumerate() {
+        if i > 0 && (val - coords[i - 1]) * step <= 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "axis '{label}' must be strictly monotonic (non-monotonic at index {i}: {} -> {val})",
+                coords[i - 1]
+            )));
+        }
+        let expected = first + (i as f64) * step;
+        if (val - expected).abs() > tol {
+            return Err(PyValueError::new_err(format!(
+                "axis '{label}' must be uniformly spaced (index {i} is {val}, expected {expected:.6}, step {step:.6})"
+            )));
+        }
     }
     Ok(AxisPpm {
         label: label.to_string(),
@@ -240,24 +340,61 @@ fn peak_to_pydict(py: Python<'_>, p: &Peak) -> PyResult<PyObject> {
     Ok(d.into_any().unbind())
 }
 
+fn normalize_and_validate_experiment(raw: &str) -> PyResult<String> {
+    let norm = raw.trim().to_ascii_uppercase().replace(['(', ')', '-'], "");
+    let exp = match norm.as_str() {
+        "HN_CA_HA" | "HNCA_HA" => "HNCAHA".to_string(),
+        "HBHACONNH" | "HBHACOCANH" | "HBHA_CO_NH" | "HBHA_CONH" => "HBHACONH".to_string(),
+        "AROMC13HSQC" => "AROM_C13HSQC".to_string(),
+        "AROMHCCHTOCSY" | "AROMHCCHCOSY" => "AROM_HCCH_TOCSY".to_string(),
+        "HISLRN15HMQC" | "LRN15HMQC" => "HIS_LR_N15HMQC".to_string(),
+        "TRPINDN15HSQC" => "TRP_IND_N15HSQC".to_string(),
+        "AROMHBNOE" => "AROM_HB_NOE".to_string(),
+        "HBCBGCDCE" => "HBCBCGCDCEHE".to_string(),
+        "HBCBGCDHD" => "HBCBCGCDHD".to_string(),
+        _ => norm,
+    };
+    if !peaks::is_known_experiment(&exp) {
+        return Err(PyValueError::new_err(format!(
+            "unknown experiment '{raw}'; expected one of {:?}",
+            peaks::ALL_EXPERIMENT_NAMES
+        )));
+    }
+    Ok(exp)
+}
+
+fn require_finite(val: f64, label: &str) -> PyResult<f64> {
+    if !val.is_finite() {
+        return Err(PyValueError::new_err(format!(
+            "{label} must be finite, got {val}"
+        )));
+    }
+    Ok(val)
+}
+
 fn pydict_to_peak(obj: &Bound<'_, PyAny>) -> PyResult<Peak> {
     let d = obj
         .downcast::<PyDict>()
         .map_err(|_| PyTypeError::new_err("each peak must be a dict"))?;
-    let exp: String = d
+    let raw_exp: String = d
         .get_item("exp")?
         .ok_or_else(|| PyValueError::new_err("peak dict missing required key 'exp'"))?
         .extract()?;
-    let h: f64 = d
-        .get_item("h")?
-        .ok_or_else(|| PyValueError::new_err("peak dict missing required key 'h'"))?
-        .extract()?;
-    let n: f64 = d
-        .get_item("n")?
-        .ok_or_else(|| PyValueError::new_err("peak dict missing required key 'n'"))?
-        .extract()?;
+    let exp = normalize_and_validate_experiment(&raw_exp)?;
+    let h = require_finite(
+        d.get_item("h")?
+            .ok_or_else(|| PyValueError::new_err("peak dict missing required key 'h'"))?
+            .extract()?,
+        "peak 'h'",
+    )?;
+    let n = require_finite(
+        d.get_item("n")?
+            .ok_or_else(|| PyValueError::new_err("peak dict missing required key 'n'"))?
+            .extract()?,
+        "peak 'n'",
+    )?;
     let c: Option<f64> = match d.get_item("c")? {
-        Some(v) if !v.is_none() => Some(v.extract()?),
+        Some(v) if !v.is_none() => Some(require_finite(v.extract()?, "peak 'c'")?),
         _ => None,
     };
     let sign: i32 = match d.get_item("sign")? {
@@ -265,15 +402,15 @@ fn pydict_to_peak(obj: &Bound<'_, PyAny>) -> PyResult<Peak> {
         _ => 1,
     };
     let height: Option<f64> = match d.get_item("height")? {
-        Some(v) if !v.is_none() => Some(v.extract()?),
+        Some(v) if !v.is_none() => Some(require_finite(v.extract()?, "peak 'height'")?),
         _ => None,
     };
     let volume: Option<f64> = match d.get_item("volume")? {
-        Some(v) if !v.is_none() => Some(v.extract()?),
+        Some(v) if !v.is_none() => Some(require_finite(v.extract()?, "peak 'volume'")?),
         _ => None,
     };
     let h2: Option<f64> = match d.get_item("h2")? {
-        Some(v) if !v.is_none() => Some(v.extract()?),
+        Some(v) if !v.is_none() => Some(require_finite(v.extract()?, "peak 'h2'")?),
         _ => None,
     };
     Ok(Peak {
@@ -428,25 +565,27 @@ fn predict_small_molecule_shifts(
     solvent: &str,
     mode: &str,
 ) -> PyResult<PyObject> {
-    let trimmed = smiles.trim();
+    let trimmed = smiles.trim().to_string();
     if trimmed.is_empty() {
         return Err(PyValueError::new_err("SMILES string must not be empty"));
     }
-    let mol = AnalytMol::from_smiles(trimmed)
-        .map_err(|e| PyValueError::new_err(format!("invalid SMILES '{trimmed}': {e}")))?;
     let pred_mode = nmr_predict::parse_predictor_mode(mode).map_err(PyValueError::new_err)?;
-    let sol_opt = (!solvent.trim().is_empty()).then_some(solvent.trim());
-    let opts = NmrPredictOptions {
-        mode: pred_mode,
-        custom_hose: None,
-        custom_gnn: None,
-    };
-    let (h1, c13) =
+    let sol_owned = solvent.trim().to_string();
+    let (h1, c13) = run_released(py, move || {
+        let mol = AnalytMol::from_smiles(&trimmed)
+            .map_err(|e| PyValueError::new_err(format!("invalid SMILES '{trimmed}': {e}")))?;
+        let sol_opt = (!sol_owned.is_empty()).then_some(sol_owned.as_str());
+        let opts = NmrPredictOptions {
+            mode: pred_mode,
+            custom_hose: None,
+            custom_gnn: None,
+        };
         nmr_predict::try_predict_nmr_both_with_options_and_scaffolds(&mol, sol_opt, &opts, None)
-            .map_err(PyValueError::new_err)?;
+            .map_err(PyValueError::new_err)
+    })?;
 
     let out = PyDict::new_bound(py);
-    out.set_item("smiles", trimmed)?;
+    out.set_item("smiles", smiles.trim())?;
     out.set_item("solvent", &h1.solvent)?;
     out.set_item("mode", pred_mode.as_str())?;
     out.set_item("h1", prediction_list(py, &h1)?)?;
@@ -473,7 +612,7 @@ fn predict_heteronucleus_shifts(
     solvent: &str,
     mode: &str,
 ) -> PyResult<PyObject> {
-    let trimmed = smiles.trim();
+    let trimmed = smiles.trim().to_string();
     if trimmed.is_empty() {
         return Err(PyValueError::new_err("SMILES string must not be empty"));
     }
@@ -487,16 +626,14 @@ fn predict_heteronucleus_shifts(
             )));
         }
     };
-    let mol = AnalytMol::from_smiles(trimmed)
-        .map_err(|e| PyValueError::new_err(format!("invalid SMILES '{trimmed}': {e}")))?;
-    let sol_opt = (!solvent.trim().is_empty()).then_some(solvent.trim());
-    let preds = heteronuclei_nmrexp::predict_heteronucleus_shifts_with_mode(
-        &mol,
-        nuc,
-        sol_opt,
-        hetero_mode,
-    )
-    .map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
+    let sol_owned = solvent.trim().to_string();
+    let preds = run_released(py, move || {
+        let mol = AnalytMol::from_smiles(&trimmed)
+            .map_err(|e| PyValueError::new_err(format!("invalid SMILES '{trimmed}': {e}")))?;
+        let sol_opt = (!sol_owned.is_empty()).then_some(sol_owned.as_str());
+        heteronuclei_nmrexp::predict_heteronucleus_shifts_with_mode(&mol, nuc, sol_opt, hetero_mode)
+            .map_err(|e| PyValueError::new_err(format!("{e:?}")))
+    })?;
     let list = PyList::empty_bound(py);
     for p in &preds {
         list.append(hetero_to_pydict(py, p)?)?;
@@ -526,13 +663,15 @@ fn predict_protein_coil_shifts(
     temp_k: f64,
     ionic_strength: f64,
 ) -> PyResult<PyObject> {
+    let seq_owned = sequence.to_string();
     let cond = PotenciConditions {
         ph,
         temperature_k: temp_k,
         ionic_strength_m: ionic_strength,
     };
-    let shifts =
-        potenci::predict_potenci_coil_shifts(sequence, &cond).map_err(PyValueError::new_err)?;
+    let shifts = run_released(py, move || {
+        potenci::predict_potenci_coil_shifts(&seq_owned, &cond).map_err(PyValueError::new_err)
+    })?;
     let list = PyList::empty_bound(py);
     for r in &shifts {
         list.append(potenci_to_pydict(py, r)?)?;
@@ -583,6 +722,13 @@ fn pick_peaks_2d(
     if !snr.is_finite() || snr <= 0.0 {
         return Err(PyValueError::new_err("snr must be finite and positive"));
     }
+    if let Some((lo, hi)) = amide_window {
+        if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+            return Err(PyValueError::new_err(format!(
+                "amide_window must be finite with min < max, got ({lo}, {hi})"
+            )));
+        }
+    }
     let (data, ny, nx) = extract_f32_2d(matrix, "matrix")?;
     let h_coords = extract_f64_1d(axis_h, "axis_h")?;
     let n_coords = extract_f64_1d(axis_n, "axis_n")?;
@@ -595,6 +741,13 @@ fn pick_peaks_2d(
     }
     let ax_h = build_axis_from_coords("1H", &h_coords, obs_mhz_h)?;
     let ax_n = build_axis_from_coords("15N", &n_coords, obs_mhz_n)?;
+    let method_norm = method.trim().to_ascii_lowercase();
+    if !matches!(method_norm.as_str(), "classical" | "mad" | "neural" | "cnn") {
+        return Err(PyValueError::new_err(format!(
+            "unknown 2D peak picking method '{method}' (expected 'classical' or 'neural')"
+        )));
+    }
+    let h_min_ppm = ax_h.min_ppm();
     let spec = Spectrum2D {
         name: "hsqc".to_string(),
         axis_x: ax_h,
@@ -602,29 +755,36 @@ fn pick_peaks_2d(
         data,
     };
 
-    let peaks = match method.trim().to_ascii_lowercase().as_str() {
-        "classical" | "mad" => {
-            let cfg = PickerConfig {
-                snr_threshold: snr,
-                allow_negative,
-                amide_h_window: amide_window.or(PickerConfig::default().amide_h_window),
-                ..PickerConfig::default()
-            };
-            picker::pick_hsqc_2d(&spec, &cfg)
-        }
-        "neural" | "cnn" => {
-            let cfg = NeuralPickerConfig {
-                allow_negative,
-                ..NeuralPickerConfig::default()
-            };
-            neural_picker::pick_hsqc_2d_neural(&spec, &cfg)
-        }
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "unknown 2D peak picking method '{other}' (expected 'classical' or 'neural')"
-            )));
-        }
-    };
+    let peaks = run_released(py, move || {
+        let picked = match method_norm.as_str() {
+            "classical" | "mad" => {
+                let cfg = PickerConfig {
+                    snr_threshold: snr,
+                    allow_negative,
+                    amide_h_window: amide_window.or(PickerConfig::default().amide_h_window),
+                    ..PickerConfig::default()
+                };
+                picker::pick_hsqc_2d(&spec, &cfg)
+            }
+            "neural" | "cnn" => {
+                // Neural picker normalizes intensity as (v - med) / (10 * sigma), so snr / 10.0
+                // enforces the same sigma threshold consistently with classical picking.
+                let cfg = NeuralPickerConfig {
+                    min_snr_norm: snr / 10.0,
+                    allow_negative,
+                    ..NeuralPickerConfig::default()
+                };
+                let mut out = neural_picker::pick_hsqc_2d_neural(&spec, &cfg);
+                let active_win = amide_window.or_else(|| (h_min_ppm < 4.5).then_some((5.5, 11.5)));
+                if let Some((lo, hi)) = active_win {
+                    out.retain(|p| p.h >= lo && p.h <= hi);
+                }
+                out
+            }
+            _ => unreachable!("method_norm validated above"),
+        };
+        Ok(picked)
+    })?;
 
     let list = PyList::empty_bound(py);
     for p in &peaks {
@@ -665,61 +825,80 @@ fn assign_backbone(
     }
 
     let n_seeds = seeds.max(1);
-    let priors = Priors::bmrb();
     let norm_solver = solver.trim().to_ascii_lowercase();
+    if matches!(norm_solver.as_str(), "idp-joint" | "idp_joint" | "idp") {
+        return Err(PyValueError::new_err(
+            "solver 'idp-joint' is deferred to a follow-up release; expected 'evo-graph' or 'standard'",
+        ));
+    }
+    if !matches!(
+        norm_solver.as_str(),
+        "evo-graph" | "evo_graph" | "evograph" | "standard" | "sa"
+    ) {
+        return Err(PyValueError::new_err(format!(
+            "unknown solver '{solver}' (expected 'evo-graph' or 'standard')"
+        )));
+    }
 
-    let (best_systems, best_res, seed_scores) = match norm_solver.as_str() {
-        "evo-graph" | "evo_graph" | "evograph" => {
-            let mut best: Option<(Vec<spinsystems::SpinSystem>, solver::AssignResult)> = None;
-            let mut scores = Vec::with_capacity(n_seeds);
-            for s in 0..n_seeds {
-                let mut cfg = EvoGraphConfig::default();
-                cfg.score_cfg.seq_ids = Some(seq_ids.clone());
-                cfg.seed = s as u64;
-                let (systems, res, _report) = evo_graph::assign_evo_graph_from_peaks(
+    let solver_key = norm_solver.clone();
+    let seq_for_solve = seq_three.clone();
+    let ids_for_solve = seq_ids.clone();
+    let (best_systems, best_res, seed_scores) = run_released(py, move || {
+        let priors = Priors::bmrb();
+        match solver_key.as_str() {
+            "evo-graph" | "evo_graph" | "evograph" => {
+                let mut best: Option<(Vec<spinsystems::SpinSystem>, solver::AssignResult)> = None;
+                let mut scores = Vec::with_capacity(n_seeds);
+                for s in 0..n_seeds {
+                    let mut cfg = EvoGraphConfig::default();
+                    cfg.score_cfg.seq_ids = Some(ids_for_solve.clone());
+                    cfg.seed = s as u64;
+                    let (systems, res, _report) = evo_graph::assign_evo_graph_from_peaks(
+                        &parsed_peaks,
+                        &seq_for_solve,
+                        &priors,
+                        &cfg,
+                    );
+                    scores.push(res.score);
+                    if best.as_ref().is_none_or(|(_, prev)| res.score > prev.score) {
+                        best = Some((systems, res));
+                    }
+                }
+                let (sys, res) = best.expect("n_seeds >= 1");
+                Ok((sys, res, scores))
+            }
+            "standard" | "sa" => {
+                let systems = spinsystems::build_spin_systems(
                     &parsed_peaks,
-                    &seq_three,
-                    &priors,
-                    &cfg,
-                );
-                scores.push(res.score);
-                if best.as_ref().is_none_or(|(_, prev)| res.score > prev.score) {
-                    best = Some((systems, res));
-                }
-            }
-            let (sys, res) = best.expect("n_seeds >= 1");
-            (sys, res, scores)
-        }
-        "standard" | "sa" => {
-            let systems =
-                spinsystems::build_spin_systems(&parsed_peaks, &Tolerances::default(), 3, false)
-                    .map_err(PyValueError::new_err)?;
-            let score_cfg = ScoreConfig {
-                seq_ids: Some(seq_ids.clone()),
-                ..ScoreConfig::default()
-            };
-            let mut best: Option<solver::AssignResult> = None;
-            let mut scores = Vec::with_capacity(n_seeds);
-            for s in 0..n_seeds {
-                let anneal_cfg = AnnealConfig {
-                    seed: s as u64,
-                    ..AnnealConfig::default()
+                    &Tolerances::default(),
+                    3,
+                    false,
+                )
+                .map_err(PyValueError::new_err)?;
+                let score_cfg = ScoreConfig {
+                    seq_ids: Some(ids_for_solve),
+                    ..ScoreConfig::default()
                 };
-                let res = solver::assign(&systems, &seq_three, &priors, &score_cfg, &anneal_cfg);
-                scores.push(res.score);
-                if best.as_ref().is_none_or(|prev| res.score > prev.score) {
-                    best = Some(res);
+                let mut best: Option<solver::AssignResult> = None;
+                let mut scores = Vec::with_capacity(n_seeds);
+                for s in 0..n_seeds {
+                    let anneal_cfg = AnnealConfig {
+                        seed: s as u64,
+                        ..AnnealConfig::default()
+                    };
+                    let res =
+                        solver::assign(&systems, &seq_for_solve, &priors, &score_cfg, &anneal_cfg);
+                    scores.push(res.score);
+                    if best.as_ref().is_none_or(|prev| res.score > prev.score) {
+                        best = Some(res);
+                    }
                 }
+                let res = best.expect("n_seeds >= 1");
+                Ok((systems, res, scores))
             }
-            let res = best.expect("n_seeds >= 1");
-            (systems, res, scores)
+            _ => unreachable!("solver_key validated above"),
         }
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "unknown solver '{other}' (expected 'evo-graph' or 'standard')"
-            )));
-        }
-    };
+    })?;
 
     let assignments = PyList::empty_bound(py);
     let mut unassigned_count = 0usize;
@@ -800,6 +979,16 @@ fn fit_dosy_1d(
     d_max: f64,
     seed: Option<u64>,
 ) -> PyResult<PyObject> {
+    if !(1..=3).contains(&max_components) {
+        return Err(PyValueError::new_err(format!(
+            "max_components must be 1, 2, or 3, got {max_components}"
+        )));
+    }
+    if !d_min.is_finite() || !d_max.is_finite() || d_min <= 0.0 || d_max <= d_min {
+        return Err(PyValueError::new_err(format!(
+            "invalid diffusivity bounds: require finite 0 < d_min < d_max, got d_min={d_min}, d_max={d_max}"
+        )));
+    }
     let b = extract_f64_1d(b_values, "b_values")?;
     let y = extract_f64_1d(intensities, "intensities")?;
     let crit = match criterion.trim().to_ascii_lowercase().as_str() {
@@ -814,7 +1003,7 @@ fn fit_dosy_1d(
     let mut cfg = DosyFitConfig {
         d_min_m2_s: d_min,
         d_max_m2_s: d_max,
-        max_components: max_components.clamp(1, 3),
+        max_components,
         criterion: crit,
         bootstrap_samples,
         ..DosyFitConfig::default()
@@ -822,8 +1011,10 @@ fn fit_dosy_1d(
     if let Some(s) = seed {
         cfg.rng_seed = s;
     }
-    let res = dosy::fit_stejskal_tanner_multi(&b, &y, &cfg)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let res = run_released(py, move || {
+        dosy::fit_stejskal_tanner_multi(&b, &y, &cfg)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    })?;
 
     let out = PyDict::new_bound(py);
     out.set_item("selected_k", res.selected_k)?;
@@ -889,47 +1080,55 @@ fn fit_1d_multiplets(
         subpeak_snr_threshold,
         ..MultipletConfig::default()
     };
-    let analysis =
-        multiplet::analyze_multiplet_region(&x, &y, ppm_a, ppm_b, spectrometer_mhz, &cfg)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let val = serde_json::to_value(&analysis)
-        .map_err(|e| PyValueError::new_err(format!("serialization error: {e}")))?;
+    let val = run_released(py, move || {
+        let analysis =
+            multiplet::analyze_multiplet_region(&x, &y, ppm_a, ppm_b, spectrometer_mhz, &cfg)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        serde_json::to_value(&analysis)
+            .map_err(|e| PyValueError::new_err(format!("serialization error: {e}")))
+    })?;
     json_to_py(py, &val)
 }
 
-/// Read an NMR-STAR v3 chemical-shift file (or raw NMR-STAR text) into a Python dict.
+/// Read an NMR-STAR v3 chemical-shift file (`str` or `os.PathLike`) or raw text into a dict.
 #[pyfunction]
 #[pyo3(signature = (path_or_text, entity=None, all_atoms=false))]
 fn read_nmrstar(
     py: Python<'_>,
-    path_or_text: &str,
+    path_or_text: &Bound<'_, PyAny>,
     entity: Option<&str>,
     all_atoms: bool,
 ) -> PyResult<PyObject> {
-    let p = Path::new(path_or_text);
-    let reference = if !looks_like_text(path_or_text, &["data_", "save_", "loop_"]) && p.is_file() {
-        if all_atoms {
-            nmrstar::read_star_all_atoms(p, entity)
+    let (input, from_pathlike) = extract_path_or_text(py, path_or_text, "path_or_text")?;
+    let entity_owned = entity.map(str::to_string);
+    let reference = run_released(py, move || {
+        let p = Path::new(&input);
+        let ent = entity_owned.as_deref();
+        if from_pathlike || (!looks_like_text(&input, &["data_", "save_", "loop_"]) && p.is_file())
+        {
+            if all_atoms {
+                nmrstar::read_star_all_atoms(p, ent)
+            } else {
+                nmrstar::read_star(p, ent)
+            }
+            .map_err(PyIOError::new_err)
+        } else if looks_like_text(&input, &["data_", "save_", "loop_"]) {
+            if all_atoms {
+                nmrstar::read_star_str_all_atoms(&input, ent)
+            } else {
+                nmrstar::read_star_str(&input, ent)
+            }
+            .map_err(PyValueError::new_err)
         } else {
-            nmrstar::read_star(p, entity)
+            Err(PyIOError::new_err(format!(
+                "NMR-STAR file not found: {input}"
+            )))
         }
-        .map_err(PyIOError::new_err)?
-    } else if looks_like_text(path_or_text, &["data_", "save_", "loop_"]) {
-        if all_atoms {
-            nmrstar::read_star_str_all_atoms(path_or_text, entity)
-        } else {
-            nmrstar::read_star_str(path_or_text, entity)
-        }
-        .map_err(PyValueError::new_err)?
-    } else {
-        return Err(PyIOError::new_err(format!(
-            "NMR-STAR file not found: {path_or_text}"
-        )));
-    };
+    })?;
     reference_to_pydict(py, &reference)
 }
 
-/// Write an NMR-STAR v3 chemical-shift dict to ``path``.
+/// Write an NMR-STAR v3 chemical-shift dict to ``path`` (``str`` or ``os.PathLike``).
 ///
 /// Expected dict keys: ``sequence`` (list[str]), ``seq_ids`` (list[int]), ``shifts``
 /// (list of dicts with ``res_index``, ``atom``, ``shift_ppm``, optional ``ambiguity_code``),
@@ -937,10 +1136,12 @@ fn read_nmrstar(
 #[pyfunction]
 #[pyo3(signature = (path, data, header_comment=None))]
 fn write_nmrstar(
-    path: &str,
+    py: Python<'_>,
+    path: &Bound<'_, PyAny>,
     data: &Bound<'_, PyDict>,
     header_comment: Option<&str>,
 ) -> PyResult<()> {
+    let path_str = extract_path(py, path, "path")?;
     let seq: Vec<String> = data
         .get_item("sequence")?
         .ok_or_else(|| PyValueError::new_err("NMR-STAR dict missing 'sequence'"))?
@@ -954,6 +1155,7 @@ fn write_nmrstar(
             "sequence and seq_ids must have equal length",
         ));
     }
+    let n_res = seq.len();
     let mut reference = Reference::new(seq, seq_ids);
     if let Some(shifts_obj) = data.get_item("shifts")? {
         let shifts_list = shifts_obj
@@ -967,14 +1169,24 @@ fn write_nmrstar(
                 .get_item("res_index")?
                 .ok_or_else(|| PyValueError::new_err("shift dict missing 'res_index'"))?
                 .extract()?;
+            if res_index >= n_res {
+                return Err(PyValueError::new_err(format!(
+                    "shift res_index {res_index} is out of range for sequence of length {n_res}"
+                )));
+            }
             let atom: String = row
                 .get_item("atom")?
                 .ok_or_else(|| PyValueError::new_err("shift dict missing 'atom'"))?
                 .extract()?;
-            let val: f64 = row
-                .get_item("shift_ppm")?
-                .ok_or_else(|| PyValueError::new_err("shift dict missing 'shift_ppm'"))?
-                .extract()?;
+            if atom.trim().is_empty() {
+                return Err(PyValueError::new_err("shift 'atom' must not be empty"));
+            }
+            let val = require_finite(
+                row.get_item("shift_ppm")?
+                    .ok_or_else(|| PyValueError::new_err("shift dict missing 'shift_ppm'"))?
+                    .extract()?,
+                "shift_ppm",
+            )?;
             reference.shifts.insert((res_index, atom.clone()), val);
             if let Some(amb_obj) = row.get_item("ambiguity_code")? {
                 if !amb_obj.is_none() {
@@ -987,33 +1199,57 @@ fn write_nmrstar(
     let conf_map: Option<BTreeMap<usize, f64>> = match data.get_item("confidence")? {
         Some(obj) if !obj.is_none() => {
             let raw: BTreeMap<usize, f64> = obj.extract()?;
+            for (&idx, &c) in &raw {
+                if idx >= n_res {
+                    return Err(PyValueError::new_err(format!(
+                        "confidence index {idx} is out of range for sequence of length {n_res}"
+                    )));
+                }
+                require_finite(c, "confidence value")?;
+            }
             Some(raw)
         }
         _ => None,
     };
-    nmrstar::write_star_with_header(path, &reference, conf_map.as_ref(), header_comment)
+    let hdr_owned = header_comment.map(str::to_string);
+    run_released(py, move || {
+        nmrstar::write_star_with_header(
+            &path_str,
+            &reference,
+            conf_map.as_ref(),
+            hdr_owned.as_deref(),
+        )
         .map_err(PyIOError::new_err)
+    })
 }
 
-/// Read an XEASY/CARA ``.prot`` chemical-shift file (or raw text) into a Python dict.
+/// Read an XEASY/CARA ``.prot`` chemical-shift file (`str` or `os.PathLike`) or raw text into a dict.
 #[pyfunction]
-fn read_xeasy_prot(py: Python<'_>, path_or_text: &str) -> PyResult<PyObject> {
-    let p = Path::new(path_or_text);
-    let prot = if !path_or_text.contains('\n') && !path_or_text.contains('\r') && p.is_file() {
-        xeasy_io::read_prot(p).map_err(PyIOError::new_err)?
-    } else if path_or_text.contains('\n') || path_or_text.contains('\r') {
-        xeasy_io::parse_prot_str(path_or_text).map_err(PyValueError::new_err)?
-    } else {
-        return Err(PyIOError::new_err(format!(
-            "XEASY .prot file not found: {path_or_text}"
-        )));
-    };
+fn read_xeasy_prot(py: Python<'_>, path_or_text: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    let (input, from_pathlike) = extract_path_or_text(py, path_or_text, "path_or_text")?;
+    let prot = run_released(py, move || {
+        let p = Path::new(&input);
+        if from_pathlike || (!input.contains('\n') && !input.contains('\r') && p.is_file()) {
+            xeasy_io::read_prot(p).map_err(PyIOError::new_err)
+        } else if input.contains('\n') || input.contains('\r') {
+            xeasy_io::parse_prot_str(&input).map_err(PyValueError::new_err)
+        } else {
+            Err(PyIOError::new_err(format!(
+                "XEASY .prot file not found: {input}"
+            )))
+        }
+    })?;
     prot_list_to_pydict(py, &prot)
 }
 
-/// Write an XEASY/CARA ``.prot`` chemical-shift dict to ``path``.
+/// Write an XEASY/CARA ``.prot`` chemical-shift dict to ``path`` (``str`` or ``os.PathLike``).
 #[pyfunction]
-fn write_xeasy_prot(path: &str, data: &Bound<'_, PyDict>) -> PyResult<()> {
+fn write_xeasy_prot(
+    py: Python<'_>,
+    path: &Bound<'_, PyAny>,
+    data: &Bound<'_, PyDict>,
+) -> PyResult<()> {
+    let path_str = extract_path(py, path, "path")?;
     let comments: Vec<String> = match data.get_item("comments")? {
         Some(obj) if !obj.is_none() => obj.extract()?,
         _ => Vec::new(),
@@ -1034,11 +1270,11 @@ fn write_xeasy_prot(path: &str, data: &Bound<'_, PyDict>) -> PyResult<()> {
             .ok_or_else(|| PyValueError::new_err("prot entry missing 'atom_id'"))?
             .extract()?;
         let shift_ppm: Option<f64> = match ed.get_item("shift_ppm")? {
-            Some(v) if !v.is_none() => Some(v.extract()?),
+            Some(v) if !v.is_none() => Some(require_finite(v.extract()?, "prot 'shift_ppm'")?),
             _ => None,
         };
         let shift_err: f64 = match ed.get_item("shift_err")? {
-            Some(v) if !v.is_none() => v.extract()?,
+            Some(v) if !v.is_none() => require_finite(v.extract()?, "prot 'shift_err'")?,
             _ => 0.0,
         };
         let atom_name: String = ed
@@ -1083,41 +1319,50 @@ fn write_xeasy_prot(path: &str, data: &Bound<'_, PyDict>) -> PyResult<()> {
         });
     }
     let prot = ProtList { entries, comments };
-    xeasy_io::write_prot(path, &prot).map_err(PyIOError::new_err)
+    run_released(py, move || {
+        xeasy_io::write_prot(&path_str, &prot).map_err(PyIOError::new_err)
+    })
 }
 
-/// Read an XEASY/CARA ``.peaks`` file (or raw text) into a Python dict.
+/// Read an XEASY/CARA ``.peaks`` file (`str` or `os.PathLike`) or raw text into a dict.
 #[pyfunction]
-fn read_xeasy_peaks(py: Python<'_>, path_or_text: &str) -> PyResult<PyObject> {
-    let p = Path::new(path_or_text);
-    let list = if !looks_like_text(path_or_text, &["# Number", "#FORMAT", "#INAME"]) && p.is_file()
-    {
-        xeasy_io::read_xeasy_peaks(p).map_err(PyIOError::new_err)?
-    } else if looks_like_text(path_or_text, &["# Number", "#FORMAT", "#INAME"]) {
-        xeasy_io::parse_peaks_str(path_or_text).map_err(PyValueError::new_err)?
-    } else {
-        return Err(PyIOError::new_err(format!(
-            "XEASY .peaks file not found: {path_or_text}"
-        )));
-    };
+fn read_xeasy_peaks(py: Python<'_>, path_or_text: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    let (input, from_pathlike) = extract_path_or_text(py, path_or_text, "path_or_text")?;
+    let list = run_released(py, move || {
+        let p = Path::new(&input);
+        if from_pathlike
+            || (!looks_like_text(&input, &["# Number", "#FORMAT", "#INAME"]) && p.is_file())
+        {
+            xeasy_io::read_xeasy_peaks(p).map_err(PyIOError::new_err)
+        } else if looks_like_text(&input, &["# Number", "#FORMAT", "#INAME"]) {
+            xeasy_io::parse_peaks_str(&input).map_err(PyValueError::new_err)
+        } else {
+            Err(PyIOError::new_err(format!(
+                "XEASY .peaks file not found: {input}"
+            )))
+        }
+    })?;
     xeasy_peak_list_to_pydict(py, &list)
 }
 
-/// Read a NEF v1.1 document from a file path or raw NEF text into a Python dict.
+/// Read a NEF v1.1 document from a file path (`str` or `os.PathLike`) or raw NEF text into a dict.
 #[pyfunction]
-fn read_nef(py: Python<'_>, path_or_text: &str) -> PyResult<PyObject> {
-    let p = Path::new(path_or_text);
-    let doc = if !looks_like_text(path_or_text, &["data_", "save_", "loop_"]) && p.is_file() {
-        nef::read_nef_file(p).map_err(PyIOError::new_err)?
-    } else if looks_like_text(path_or_text, &["data_", "save_", "loop_"]) {
-        nef::read_nef_str(path_or_text).map_err(PyValueError::new_err)?
-    } else {
-        return Err(PyIOError::new_err(format!(
-            "NEF file not found: {path_or_text}"
-        )));
-    };
-    let val = serde_json::to_value(&doc)
-        .map_err(|e| PyValueError::new_err(format!("serialization error: {e}")))?;
+fn read_nef(py: Python<'_>, path_or_text: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    let (input, from_pathlike) = extract_path_or_text(py, path_or_text, "path_or_text")?;
+    let val = run_released(py, move || {
+        let p = Path::new(&input);
+        let doc = if from_pathlike
+            || (!looks_like_text(&input, &["data_", "save_", "loop_"]) && p.is_file())
+        {
+            nef::read_nef_file(p).map_err(PyIOError::new_err)?
+        } else if looks_like_text(&input, &["data_", "save_", "loop_"]) {
+            nef::read_nef_str(&input).map_err(PyValueError::new_err)?
+        } else {
+            return Err(PyIOError::new_err(format!("NEF file not found: {input}")));
+        };
+        serde_json::to_value(&doc)
+            .map_err(|e| PyValueError::new_err(format!("serialization error: {e}")))
+    })?;
     json_to_py(py, &val)
 }
 

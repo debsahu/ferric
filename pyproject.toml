@@ -49,3 +49,20 @@ module-name = "ferric_nmr"
 bindings = "pyo3"
 features = ["pyo3/extension-module"]
 strip = true
+include = [
+    # Required for building from sdist (referenced by include_str!/include_bytes! in nmr-core)
+    { path = "Cargo.toml", format = "sdist" },
+    { path = "crates/nmr-core/data/*", format = "sdist" },
+    { path = "data/priors/bmrb_priors.json", format = "sdist" },
+    { path = "data/priors/bmrb_all_atom_priors.json", format = "sdist" },
+    { path = "data/fixtures/synthetic_ubiquitin.str", format = "sdist" },
+    { path = "data/torsion_db/torsion_corpus.tsv", format = "sdist" },
+    { path = "crates/nmr-py/tests/*", format = "sdist" },
+    # Required licence & provenance attributions shipped in both sdist and wheel
+    { path = "LICENSE", format = ["sdist", "wheel"] },
+    { path = "THIRD_PARTY.md", format = ["sdist", "wheel"] },
+    { path = "LICENSES/Apache-2.0.txt", format = ["sdist", "wheel"] },
+    { path = "crates/nmr-py/LICENSES/*", format = ["sdist", "wheel"] },
+    { path = "data/priors/PROVENANCE.md", format = ["sdist", "wheel"] },
+    { path = "data/torsion_db/PROVENANCE.md", format = ["sdist", "wheel"] },
+]
