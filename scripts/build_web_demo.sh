@@ -493,14 +493,16 @@ render_demo_shell_html() {
 
       const bundlePath = "./ferric" + "_gui.js";
       const wasmPath = "./ferric" + "_gui_bg.wasm";
+      const WASM_UNCOMPRESSED_BYTES = 0 /* __FERRIC_WASM_BYTES__ */;
       const progressFillEl = document.getElementById("nmr_progress_fill");
       const progressMetaEl = document.getElementById("nmr_progress_meta");
 
       function updateWasmProgress(loadedBytes, totalBytes) {
         const loadedMb = loadedBytes / (1024 * 1024);
         if (totalBytes > 0) {
-          const pct = Math.min(100, Math.round((loadedBytes / totalBytes) * 100));
-          const totalMb = totalBytes / (1024 * 1024);
+          const effTotal = Math.max(totalBytes, loadedBytes);
+          const pct = Math.min(100, Math.round((loadedBytes / effTotal) * 100));
+          const totalMb = effTotal / (1024 * 1024);
           if (progressFillEl) progressFillEl.style.width = pct + "%";
           if (progressMetaEl) {
             progressMetaEl.textContent =
@@ -519,8 +521,10 @@ render_demo_shell_html() {
         if (!resp.ok) {
           throw new Error("HTTP " + resp.status + " fetching " + url);
         }
+        const encoding = (resp.headers.get("content-encoding") || "").trim();
         const totalHeader = resp.headers.get("content-length");
-        const totalBytes = totalHeader ? parseInt(totalHeader, 10) || 0 : 0;
+        const headerBytes = !encoding && totalHeader ? parseInt(totalHeader, 10) || 0 : 0;
+        const totalBytes = WASM_UNCOMPRESSED_BYTES > 0 ? WASM_UNCOMPRESSED_BYTES : headerBytes;
         if (!resp.body || typeof resp.body.getReader !== "function") {
           const buf = await resp.arrayBuffer();
           updateWasmProgress(buf.byteLength, totalBytes || buf.byteLength);
@@ -735,14 +739,6 @@ wasm-bindgen \
   --out-name ferric_gui \
   "$WASM_BIN"
 
-if command -v wasm-opt >/dev/null 2>&1; then
-  echo "[web-demo] Optimizing ferric_gui_bg.wasm with wasm-opt -Oz..."
-  wasm-opt -Oz -o "$OUT_DIR/ferric_gui_bg.wasm.opt" "$OUT_DIR/ferric_gui_bg.wasm"
-  mv "$OUT_DIR/ferric_gui_bg.wasm.opt" "$OUT_DIR/ferric_gui_bg.wasm"
-else
-  echo "[web-demo] wasm-opt not found in PATH; skipping binaryen pass."
-fi
-
 echo "[web-demo] Staging lazy-loadable ML/HOSE models into models/..."
 MODEL_SRC_DIR="$REPO_ROOT/crates/nmr-core/data"
 MODEL_OUT_DIR="$OUT_DIR/models"
@@ -783,7 +779,16 @@ manifest = {"schema": "ferric-web-models-v1", "models": entries}
 (model_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 PY
 
-render_demo_shell_html > "$OUT_DIR/index.html"
+RAW_BYTES="$(wc -c < "$OUT_DIR/ferric_gui_bg.wasm" | tr -d ' ')"
+render_demo_shell_html | python3 -c "
+import sys
+html = sys.stdin.read()
+placeholder = 'const WASM_UNCOMPRESSED_BYTES = 0 /* __FERRIC_WASM_BYTES__ */;'
+replacement = 'const WASM_UNCOMPRESSED_BYTES = ${RAW_BYTES};'
+if placeholder not in html:
+    sys.exit('error: missing WASM_UNCOMPRESSED_BYTES placeholder in demo HTML')
+sys.stdout.write(html.replace(placeholder, replacement, 1))
+" > "$OUT_DIR/index.html"
 cp "$REPO_ROOT/docs/assets/brand/favicon.svg" "$OUT_DIR/favicon.svg"
 cp "$REPO_ROOT/docs/assets/brand/favicon-32.png" "$OUT_DIR/favicon-32.png"
 mkdir -p "$OUT_DIR/LICENSES"
@@ -805,6 +810,5 @@ for mf in "${MODEL_FILES[@]}"; do
   fi
 done
 
-RAW_BYTES="$(wc -c < "$OUT_DIR/ferric_gui_bg.wasm" | tr -d ' ')"
 GZIP_BYTES="$(gzip -c "$OUT_DIR/ferric_gui_bg.wasm" | wc -c | tr -d ' ')"
 echo "[web-demo] Built zero-install WebGPU demo bundle in $(basename "$OUT_DIR")/ (ferric_gui_bg.wasm: ${RAW_BYTES} bytes raw, ${GZIP_BYTES} bytes gzip)"

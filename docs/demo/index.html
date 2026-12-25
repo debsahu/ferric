@@ -425,14 +425,16 @@
 
       const bundlePath = "./ferric" + "_gui.js";
       const wasmPath = "./ferric" + "_gui_bg.wasm";
+      const WASM_UNCOMPRESSED_BYTES = 0 /* __FERRIC_WASM_BYTES__ */;
       const progressFillEl = document.getElementById("nmr_progress_fill");
       const progressMetaEl = document.getElementById("nmr_progress_meta");
 
       function updateWasmProgress(loadedBytes, totalBytes) {
         const loadedMb = loadedBytes / (1024 * 1024);
         if (totalBytes > 0) {
-          const pct = Math.min(100, Math.round((loadedBytes / totalBytes) * 100));
-          const totalMb = totalBytes / (1024 * 1024);
+          const effTotal = Math.max(totalBytes, loadedBytes);
+          const pct = Math.min(100, Math.round((loadedBytes / effTotal) * 100));
+          const totalMb = effTotal / (1024 * 1024);
           if (progressFillEl) progressFillEl.style.width = pct + "%";
           if (progressMetaEl) {
             progressMetaEl.textContent =
@@ -451,8 +453,10 @@
         if (!resp.ok) {
           throw new Error("HTTP " + resp.status + " fetching " + url);
         }
+        const encoding = (resp.headers.get("content-encoding") || "").trim();
         const totalHeader = resp.headers.get("content-length");
-        const totalBytes = totalHeader ? parseInt(totalHeader, 10) || 0 : 0;
+        const headerBytes = !encoding && totalHeader ? parseInt(totalHeader, 10) || 0 : 0;
+        const totalBytes = WASM_UNCOMPRESSED_BYTES > 0 ? WASM_UNCOMPRESSED_BYTES : headerBytes;
         if (!resp.body || typeof resp.body.getReader !== "function") {
           const buf = await resp.arrayBuffer();
           updateWasmProgress(buf.byteLength, totalBytes || buf.byteLength);

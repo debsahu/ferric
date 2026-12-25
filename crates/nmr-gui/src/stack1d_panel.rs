@@ -3957,8 +3957,12 @@ pub struct Stack1dState {
     pub active_octet_smiles_hint: Option<String>,
     /// Queued prediction request `(smiles_or_empty_for_octet, is_13c)` consumed by the host workbench.
     pub pending_predict_1d_request: Option<(String, bool)>,
+    /// Set by UI controls or visible rule-based overlays to request lazy web ML/HOSE models.
+    pub pending_model_load_request: bool,
     /// Last prediction source `(smiles_or_empty_for_octet, is_13c)` used for overlay refresh on solvent change.
     pub last_predicted_overlay_source: Option<(String, bool)>,
+    /// Full parameters `(smiles_or_empty, is_13c, proton_mhz, solvent)` of the attached predicted overlay.
+    pub last_predicted_overlay_params: Option<(String, bool, f64, Option<String>)>,
     /// Optional predicted `1H` or `13C` [`Spectrum1D`] rendered as an amber/mirror overlay on the same ppm scale.
     pub predicted_overlay_spectrum: Option<Spectrum1D>,
     /// Human-readable label shown for [`Self::predicted_overlay_spectrum`].
@@ -4227,7 +4231,9 @@ impl Default for Stack1dState {
             prediction_solvent_override: None,
             active_octet_smiles_hint: None,
             pending_predict_1d_request: None,
+            pending_model_load_request: false,
             last_predicted_overlay_source: None,
+            last_predicted_overlay_params: None,
             predicted_overlay_spectrum: None,
             predicted_overlay_label: "Predicted 1H".to_string(),
             show_predicted_overlay: false,
@@ -4428,19 +4434,38 @@ impl Stack1dState {
         crate::workbook::trace_1d_nucleus(tr) != "1H"
     }
 
+    /// Returns `Some(true)` if the attached predicted overlay is `13C`, `Some(false)` if `1H`,
+    /// or `None` when no predicted overlay is attached.
+    pub fn predicted_overlay_is_13c(&self) -> Option<bool> {
+        let pred_spec = self.predicted_overlay_spectrum.as_ref()?;
+        Some(
+            matches!(
+                pred_spec.experiment,
+                Experiment1DKind::Carbon13Decoupled
+                    | Experiment1DKind::Dept90
+                    | Experiment1DKind::Dept135
+            ) || matches!(pred_spec.experiment.nucleus(), Nucleus1D::C13)
+                || pred_spec.axis.label.trim().eq_ignore_ascii_case("13C"),
+        )
+    }
+
+    /// Returns the inferred `1H` spectrometer frequency (MHz) of the attached predicted overlay.
+    pub fn predicted_overlay_proton_mhz(&self) -> Option<f64> {
+        let pred_spec = self.predicted_overlay_spectrum.as_ref()?;
+        let obs = pred_spec.axis.obs_mhz;
+        if !obs.is_finite() || obs <= 0.0 {
+            return None;
+        }
+        if self.predicted_overlay_is_13c() == Some(true) {
+            Some(obs / nmr_core::chem_assign::C13_TO_H1_LARMOR_RATIO)
+        } else {
+            Some(obs)
+        }
+    }
+
     /// True when `predicted_overlay_spectrum` is present and matches the active trace nucleus (`1H` vs `13C`).
     pub fn predicted_overlay_matches_active_nucleus(&self) -> bool {
-        let Some(ref pred_spec) = self.predicted_overlay_spectrum else {
-            return false;
-        };
-        let pred_is_13c = matches!(
-            pred_spec.experiment,
-            Experiment1DKind::Carbon13Decoupled
-                | Experiment1DKind::Dept90
-                | Experiment1DKind::Dept135
-        ) || matches!(pred_spec.experiment.nucleus(), Nucleus1D::C13)
-            || pred_spec.axis.label.trim().eq_ignore_ascii_case("13C");
-        pred_is_13c == self.active_trace_is_13c()
+        self.predicted_overlay_is_13c() == Some(self.active_trace_is_13c())
     }
 
     /// True when the active reference trace is a predicted/synthesized spectrum rather than measured experimental data.
@@ -6277,6 +6302,9 @@ impl Stack1dState {
             solv_opt.as_deref(),
         )?;
         self.last_predicted_overlay_source = Some((smiles.trim().to_string(), is_13c));
+        self.last_predicted_overlay_params =
+            Some((smiles.trim().to_string(), is_13c, proton_mhz, solv_opt));
+        self.pending_model_load_request = true;
         self.set_predicted_overlay(spec, label);
         Ok(())
     }
@@ -6284,11 +6312,20 @@ impl Stack1dState {
     /// Attach an optional predicted `1H` or `13C` [`Spectrum1D`] overlay and enable amber/mirror rendering.
     pub fn set_predicted_overlay(&mut self, spec: Spectrum1D, label: impl Into<String>) {
         let lbl = label.into();
-        self.predicted_overlay_label = if lbl.trim().is_empty() {
+        let base = if lbl.trim().is_empty() {
             "Predicted 1D".to_string()
         } else {
             lbl
         };
+        let src_tag = nmr_core::chem_analyt::nmr_predict::small_mol_model_source_tag();
+        self.predicted_overlay_label =
+            if !nmr_core::chem_analyt::nmr_predict::is_small_mol_ml_available()
+                && !base.contains(src_tag)
+            {
+                format!("{base} [{src_tag}]")
+            } else {
+                base
+            };
         self.predicted_overlay_spectrum = Some(spec);
         self.show_predicted_overlay = true;
         self.status_message = format!(
@@ -6302,6 +6339,7 @@ impl Stack1dState {
         self.predicted_overlay_spectrum = None;
         self.show_predicted_overlay = false;
         self.last_predicted_overlay_source = None;
+        self.last_predicted_overlay_params = None;
         self.status_message = "Cleared predicted 1D overlay.".to_string();
     }
 
@@ -10806,6 +10844,7 @@ pub fn render_stack1d_panel(ui: &mut egui::Ui, state: &mut Stack1dState) {
                     state.active_octet_smiles_hint.clone().unwrap_or_default()
                 };
                 state.request_predict_1d(target, state.active_trace_is_13c());
+                state.pending_model_load_request = true;
                 state.show_predicted_overlay = true;
             }
         }
@@ -15025,11 +15064,14 @@ pub fn render_small_molecule_3zone_workbench(
                             _ => octet.spectrometer_mhz.max(60.0),
                         };
                         let solv = octet.prediction_solvent_opt().map(str::to_string);
+                        state.pending_model_load_request = true;
                         if let Ok((spec, lbl)) = octet.predict_1d_from_current_scene_with_solvent(
                             is_c13,
                             proton_mhz,
                             solv.as_deref(),
                         ) {
+                            state.last_predicted_overlay_params =
+                                Some((String::new(), is_c13, proton_mhz, solv));
                             state.set_predicted_overlay(spec, lbl);
                         }
                         state.show_predicted_overlay = true;
@@ -15135,18 +15177,26 @@ pub fn render_small_molecule_3zone_workbench(
             {
                 if show_pred_active {
                     if !pred_matches_active {
-                        let mhz = state
-                            .active_measured_obs_mhz()
-                            .unwrap_or_else(|| octet.spectrometer_mhz.max(60.0));
+                        let proton_mhz = match (active_is_13c, state.active_measured_obs_mhz()) {
+                            (true, Some(c_mhz)) if c_mhz > 0.0 => {
+                                c_mhz / nmr_core::chem_assign::C13_TO_H1_LARMOR_RATIO
+                            }
+                            (false, Some(h_mhz)) if h_mhz > 0.0 => h_mhz,
+                            _ => octet.spectrometer_mhz.max(60.0),
+                        };
                         let solv = octet.prediction_solvent_opt().map(str::to_string);
+                        state.pending_model_load_request = true;
                         if let Ok((spec, lbl)) = octet.predict_1d_from_current_scene_with_solvent(
                             active_is_13c,
-                            mhz,
+                            proton_mhz,
                             solv.as_deref(),
                         ) {
+                            state.last_predicted_overlay_params =
+                                Some((String::new(), active_is_13c, proton_mhz, solv));
                             state.set_predicted_overlay(spec, lbl);
                         }
                     } else {
+                        state.pending_model_load_request = true;
                         state.show_predicted_overlay = true;
                     }
                 } else {
@@ -15306,9 +15356,11 @@ pub fn render_small_molecule_3zone_workbench(
                     .active_measured_obs_mhz()
                     .unwrap_or_else(|| octet.spectrometer_mhz.max(60.0));
                 let solv = octet.prediction_solvent_opt().map(str::to_string);
+                state.pending_model_load_request = true;
                 if let Ok((spec, lbl)) =
                     octet.predict_1d_from_current_scene_with_solvent(false, mhz, solv.as_deref())
                 {
+                    state.last_predicted_overlay_params = Some((String::new(), false, mhz, solv));
                     state.set_predicted_overlay(spec, lbl);
                 }
                 state.last_synced_octet_revision = 0;
@@ -17310,19 +17362,33 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                         4.0,
                     );
                 }
+                let ml_ready = nmr_core::chem_analyt::nmr_predict::is_small_mol_ml_available();
+                if !ml_ready {
+                    state.pending_model_load_request = true;
+                }
                 let badge_txt = if state.predicted_overlay_mirror {
                     format!("{} (Mirror)", state.predicted_overlay_label)
                 } else {
                     format!("{} (Overlay)", state.predicted_overlay_label)
                 };
-                if !state.small_mol_3zone_mode {
+                if !state.small_mol_3zone_mode || !ml_ready {
                     let badge_pos = egui::pos2(plot_rect.left() + 8.0, plot_rect.bottom() - 8.0);
+                    let badge_col = if ml_ready {
+                        pred_col
+                    } else {
+                        egui::Color32::from_rgb(245, 196, 81)
+                    };
+                    let badge_display = if state.small_mol_3zone_mode && !ml_ready {
+                        "Predicted: Rule-based (approx.)".to_string()
+                    } else {
+                        badge_txt
+                    };
                     let badge_rect = plot_painter.text(
                         badge_pos,
                         egui::Align2::LEFT_BOTTOM,
-                        badge_txt,
+                        badge_display,
                         egui::FontId::monospace(TYPE_CAPTION_PX),
-                        pred_col,
+                        badge_col,
                     );
                     overlay_block_rects.push(badge_rect.expand(2.0));
                 }
