@@ -5927,6 +5927,7 @@ impl NmrWorkbenchApp {
                     });
                     if let Some((prim_seq, prim_ids)) = ens_seq_pair {
                         self.clear_joint_route_state();
+                        self.mark_user_sequence_loaded(true);
                         self.sequence = prim_seq;
                         self.seq_ids = prim_ids;
                         self.octet_app
@@ -7071,6 +7072,20 @@ impl NmrWorkbenchApp {
         out
     }
 
+    fn mark_user_sequence_loaded(&mut self, clear_xeasy_cache: bool) {
+        self.is_demo_sequence = false;
+        if clear_xeasy_cache {
+            self.loaded_xeasy_prot = None;
+            self.loaded_xeasy_peak_lists.clear();
+        }
+    }
+
+    fn mark_demo_sequence_loaded(&mut self) {
+        self.is_demo_sequence = true;
+        self.loaded_xeasy_prot = None;
+        self.loaded_xeasy_peak_lists.clear();
+    }
+
     fn load_demo_and_solve(&mut self) {
         let ref_data = build_synthetic_ubiquitin();
         self.load_from_reference(ref_data);
@@ -7084,9 +7099,7 @@ impl NmrWorkbenchApp {
         self.workspace_mode = WorkspaceMode::ProteinNmr;
         self.show_stack1d_panel = false;
         self.show_strips_dock = true;
-        self.is_demo_sequence = true;
-        self.loaded_xeasy_prot = None;
-        self.loaded_xeasy_peak_lists.clear();
+        self.mark_demo_sequence_loaded();
         self.run_assignment();
     }
 
@@ -7787,9 +7800,7 @@ impl NmrWorkbenchApp {
                 self.show_strips_dock = false;
                 self.show_relax_panel = false;
                 self.show_dynamics_panel = false;
-                self.is_demo_sequence = true;
-                self.loaded_xeasy_prot = None;
-                self.loaded_xeasy_peak_lists.clear();
+                self.mark_demo_sequence_loaded();
                 self.status_msg = banner;
             }
             Err(err) => {
@@ -7823,8 +7834,7 @@ impl NmrWorkbenchApp {
         self.peaks = peaks;
         self.truth = Some(truth);
         self.peaks_are_simulated = true;
-        self.loaded_xeasy_prot = None;
-        self.loaded_xeasy_peak_lists.clear();
+        self.mark_user_sequence_loaded(true);
         self.assign_res = None;
         self.pred_ref = None;
         self.pred_conf.clear();
@@ -8527,6 +8537,7 @@ impl NmrWorkbenchApp {
                 match self.idp_joint_panel.load_synthetic_idp_demo() {
                     Ok((seq, seq_ids, ds, res)) => {
                         self.clear_joint_route_state();
+                        self.mark_demo_sequence_loaded();
                         self.sequence = seq;
                         self.seq_ids = seq_ids;
                         self.peaks = ds.hn_peaks;
@@ -9335,9 +9346,7 @@ impl NmrWorkbenchApp {
                         self.peaks = self.session.state.peaks.clone();
                         self.sequence = self.session.state.sequence.clone();
                         self.seq_ids = self.session.state.seq_ids.clone();
-                        self.is_demo_sequence = false;
-                        self.loaded_xeasy_prot = None;
-                        self.loaded_xeasy_peak_lists.clear();
+                        self.mark_user_sequence_loaded(true);
                         if !self.peaks.is_empty() {
                             self.regenerate_synthetic_spectra();
                         }
@@ -9361,9 +9370,7 @@ impl NmrWorkbenchApp {
                         self.clear_joint_route_state();
                         self.sequence = r.sequence.clone();
                         self.seq_ids = r.seq_ids.clone();
-                        self.is_demo_sequence = false;
-                        self.loaded_xeasy_prot = None;
-                        self.loaded_xeasy_peak_lists.clear();
+                        self.mark_user_sequence_loaded(true);
                         self.octet_app
                             .set_loaded_protein_sequence(self.sequence.clone());
                         self.reference = Some(r.clone());
@@ -9503,6 +9510,7 @@ impl NmrWorkbenchApp {
             !prot.entries.is_empty() && prot.entries.iter().all(|e| id_set.contains(&e.res_seq))
         });
         if matching_xeasy_numbering {
+            self.mark_user_sequence_loaded(false);
             if let Some(ref mut r) = self.reference {
                 let name_map: BTreeMap<i32, String> = self
                     .seq_ids
@@ -9519,8 +9527,7 @@ impl NmrWorkbenchApp {
                 }
             }
         } else {
-            self.loaded_xeasy_prot = None;
-            self.loaded_xeasy_peak_lists.clear();
+            self.mark_user_sequence_loaded(true);
         }
         self.session.state.sequence = self.sequence.clone();
         self.session.state.seq_ids = self.seq_ids.clone();
@@ -11797,7 +11804,7 @@ impl NmrWorkbenchApp {
                         self.clear_joint_route_state();
                         self.sequence = r.sequence.clone();
                         self.seq_ids = r.seq_ids.clone();
-                        self.is_demo_sequence = false;
+                        self.mark_user_sequence_loaded(false);
                         self.loaded_xeasy_prot = Some(prot);
                         self.octet_app
                             .set_loaded_protein_sequence(self.sequence.clone());
@@ -11868,8 +11875,7 @@ impl NmrWorkbenchApp {
                             self.pred_conf.clear();
                             self.pred_ambiguity_codes.clear();
                             self.assign_res = None;
-                            self.loaded_xeasy_prot = None;
-                            self.is_demo_sequence = false;
+                            self.mark_user_sequence_loaded(true);
                         }
                         self.peaks = pks;
                         self.truth = None;
@@ -11940,9 +11946,11 @@ impl NmrWorkbenchApp {
         });
 
         if prot_opt.is_none() && peak_lists.is_empty() {
-            self.status_msg =
-                "No user chemical shifts or measured peaks available to export as XEASY/CARA"
-                    .into();
+            self.status_msg = if self.is_demo_sequence {
+                "Demo data is loaded; load your own shifts or peaks to export as XEASY/CARA.".into()
+            } else {
+                "No user chemical shifts or measured peaks available to export as XEASY/CARA".into()
+            };
             return;
         }
 
@@ -18550,6 +18558,7 @@ impl NmrWorkbenchApp {
         if !keep_existing_peaks && !keep_existing_assign {
             self.clear_stale_protein_demo_state(has_user_seq, false);
             if has_user_seq {
+                self.mark_user_sequence_loaded(true);
                 self.sequence = plan.sequence_three_letter.clone();
                 self.seq_ids = if plan.sequence_seq_ids.len() == self.sequence.len() {
                     plan.sequence_seq_ids.clone()
@@ -18563,6 +18572,7 @@ impl NmrWorkbenchApp {
             self.water_undo_2d = None;
         } else if has_user_seq && self.sequence.is_empty() {
             self.clear_joint_route_state();
+            self.mark_user_sequence_loaded(true);
             self.sequence = plan.sequence_three_letter.clone();
             self.seq_ids = if plan.sequence_seq_ids.len() == self.sequence.len() {
                 plan.sequence_seq_ids.clone()
@@ -22342,6 +22352,7 @@ impl NmrWorkbenchApp {
             let relax_seq = self.session.state.sequence.clone();
             let relax_ids = self.session.state.seq_ids.clone();
             self.clear_stale_protein_and_2d_state();
+            self.mark_user_sequence_loaded(true);
             self.sequence = relax_seq;
             self.seq_ids = relax_ids;
             self.octet_app
@@ -22464,6 +22475,7 @@ impl NmrWorkbenchApp {
                 self.stack1d_panel.small_mol_3zone_mode = true;
             }
         } else {
+            self.mark_user_sequence_loaded(true);
             self.sequence = self.session.state.sequence.clone();
             self.seq_ids = self.session.state.seq_ids.clone();
             self.peaks = self.session.state.peaks.clone();
@@ -26406,6 +26418,7 @@ impl NmrWorkbenchApp {
                         });
                         if let Some((prim_seq, prim_ids)) = ens_seq_pair {
                             self.clear_joint_route_state();
+                            self.mark_user_sequence_loaded(true);
                             self.sequence = prim_seq;
                             self.seq_ids = prim_ids;
                         }
@@ -36529,5 +36542,164 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         );
         assert!(ep_fl.by_atom_id().contains_key(&202));
         let _ = std::fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn test_t36_1_r7_all_user_load_paths_clear_demo_flag_and_demo_reloads_cleanly() {
+        let ctx = eframe::egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("ferric_gui_r7_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("r7").display().to_string();
+        let prot_out = dir.join("r7.prot");
+
+        // Demo-only export refuses with clear demo message
+        let mut app_demo = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_demo.load_builtin_demo_suite();
+        assert!(app_demo.is_demo_sequence);
+        app_demo.export_xeasy_action(&ctx);
+        assert!(
+            app_demo.status_msg.contains("Demo data is loaded"),
+            "unexpected demo-only status: {}",
+            app_demo.status_msg
+        );
+        assert!(!prot_out.exists());
+
+        // 1a. NMR-STAR dropped after demo
+        let star_txt = "\
+data_user_r7
+save_assigned_chem_shift_list_1
+   loop_
+      _Atom_chem_shift.ID
+      _Atom_chem_shift.Entity_ID
+      _Atom_chem_shift.Seq_ID
+      _Atom_chem_shift.Comp_ID
+      _Atom_chem_shift.Atom_ID
+      _Atom_chem_shift.Val
+      1 1 1 ALA H   8.120
+      2 1 1 ALA N 122.300
+      3 1 2 GLY H   8.410
+      4 1 2 GLY N 108.900
+      5 1 3 LYS H   7.950
+      6 1 3 LYS N 121.100
+   stop_
+save_
+";
+        let mut app1 = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app1.load_builtin_demo_suite();
+        app1.load_text_in_memory(star_txt, "user.str");
+        assert!(!app1.is_demo_sequence);
+        app1.export_xeasy_action(&ctx);
+        let s1 = std::fs::read_to_string(&prot_out).unwrap();
+        assert!(s1.contains("1:ALA") && s1.contains("3:LYS") && !s1.contains("4:PHE"));
+        let _ = std::fs::remove_file(&prot_out);
+
+        // 1b. NMR-STAR opened via load_from_reference (path)
+        let mut app1b = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app1b.load_builtin_demo_suite();
+        let parsed_star = nmr_core::nmrstar::read_star_str_all_atoms(star_txt, None).unwrap();
+        app1b.load_from_reference(parsed_star);
+        assert!(!app1b.is_demo_sequence);
+        app1b.export_xeasy_action(&ctx);
+        let s1b = std::fs::read_to_string(&prot_out).unwrap();
+        assert!(s1b.contains("1:ALA") && !s1b.contains("4:PHE"));
+        let _ = std::fs::remove_file(&prot_out);
+
+        // 2. NMR-STAR, then TSV peaks
+        app1b.load_text_in_memory(
+            "experiment\tH\tN\tC\tsign\nHSQC\t8.1200\t122.300\t.\t1\n",
+            "user.tsv",
+        );
+        assert!(!app1b.is_demo_sequence);
+        app1b.export_xeasy_action(&ctx);
+        assert!(prot_out.is_file());
+        assert!(dir.join("r7_HSQC.peaks").is_file());
+        let _ = std::fs::remove_file(&prot_out);
+
+        // 3. NEF, .prot, and pasted sequence each clear is_demo_sequence
+        let mut app3 = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app3.load_builtin_demo_suite();
+        let r3 = nmr_core::nmrstar::read_star_str_all_atoms(star_txt, None).unwrap();
+        let nef = nmr_core::nef::write_nef_str(
+            &nmr_core::nef::NefDocument::from_reference_and_peaks("r7_nef", &r3, None, &[]),
+        );
+        app3.load_text_in_memory(&nef, "r7.nef");
+        assert!(!app3.is_demo_sequence);
+        app3.export_xeasy_action(&ctx);
+        assert!(std::fs::read_to_string(&prot_out)
+            .unwrap()
+            .contains("3:LYS"));
+        let _ = std::fs::remove_file(&prot_out);
+
+        app3.load_builtin_demo_suite();
+        assert!(app3.is_demo_sequence);
+        app3.load_text_in_memory(
+            "  1  8.12  0.02  HN  1 ALA\n  2  122.3  0.2  N  1 ALA\n",
+            "r7.prot",
+        );
+        assert!(!app3.is_demo_sequence);
+        app3.export_xeasy_action(&ctx);
+        assert!(std::fs::read_to_string(&prot_out)
+            .unwrap()
+            .contains("1:ALA"));
+        let _ = std::fs::remove_file(&prot_out);
+
+        app3.load_builtin_demo_suite();
+        assert!(app3.is_demo_sequence);
+        app3.apply_parsed_sequence(
+            vec!["SER".to_string(), "THR".to_string()],
+            vec![1, 2],
+            "pasted".to_string(),
+        );
+        assert!(!app3.is_demo_sequence);
+
+        // 4. Spectrometer import plan helper path clears demo flag
+        app3.load_builtin_demo_suite();
+        assert!(app3.is_demo_sequence);
+        app3.mark_user_sequence_loaded(true);
+        assert!(!app3.is_demo_sequence);
+        assert!(app3.loaded_xeasy_prot.is_none());
+        assert!(app3.loaded_xeasy_peak_lists.is_empty());
+
+        // 5. Structure file loaded when sequence is empty clears demo flag
+        let mut app5 = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app5.load_builtin_demo_suite();
+        app5.sequence.clear();
+        app5.load_structure_3d_in_memory(super::DEMO_UBIQUITIN_1UBQ_PDB, "user.pdb");
+        assert!(!app5.is_demo_sequence);
+
+        // 6. Reloading demo after user data restores is_demo_sequence = true and clears caches
+        app1.load_text_in_memory(
+            "  1  8.12  0.02  HN  1 ALA\n  2 122.3  0.2  N  1 ALA\n",
+            "u.prot",
+        );
+        app1.load_text_in_memory(
+            "# Number of dimensions 2\n#INAME 1 1H\n#INAME 2 15N\n#SPECTRUM HSQC\n  1 8.12 122.3 1 U 1e5 0 e 0 1 2\n",
+            "u.peaks",
+        );
+        assert!(!app1.is_demo_sequence);
+        assert!(app1.loaded_xeasy_prot.is_some());
+        assert!(!app1.loaded_xeasy_peak_lists.is_empty());
+        app1.load_builtin_demo_suite();
+        assert!(app1.is_demo_sequence);
+        assert!(app1.loaded_xeasy_prot.is_none());
+        assert!(app1.loaded_xeasy_peak_lists.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
