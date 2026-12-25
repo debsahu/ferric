@@ -322,7 +322,7 @@ fn test_heteronuclei_cli_predictions_honest_sigma_and_fail_closed_nmrexp_loader(
     let txt = String::from_utf8_lossy(&txt_out.stdout);
     assert!(
         txt.contains(
-            "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD)"
+            "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD, OOD not auto-detected)"
         ),
         "missing calibrated GNN uncertainty label in:\n{txt}"
     );
@@ -350,7 +350,7 @@ fn test_heteronuclei_cli_predictions_honest_sigma_and_fail_closed_nmrexp_loader(
     assert_eq!(base_val["uncertainty_calibrated"], true);
     assert_eq!(
         base_val["uncertainty_label"],
-        "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD)"
+        "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD, OOD not auto-detected)"
     );
     assert_eq!(base_val["predictor"], "gnn");
     assert_eq!(base_val["solvent_requested"], "D2O");
@@ -684,6 +684,50 @@ fn test_heteronuclei_cli_predictions_honest_sigma_and_fail_closed_nmrexp_loader(
         assert!(
             !out.status.success(),
             "--solvent '{bad_solv}' must fail closed"
+        );
+    }
+
+    // R3 B6: External FNMRGN01 V2 path shares the exact-identity inorganic guard with embedded mode.
+    for (fname, smi, nuc, expected_ppm) in [
+        ("nmr_gnn_31p_v1.bin", "F[P-](F)(F)(F)(F)F", "31P", -144.0),
+        ("nmr_gnn_11b_v1.bin", "[BH4-]", "11B", -40.0),
+        ("nmr_gnn_19f_v1.bin", "FC(Cl)(Cl)Cl", "19F", 0.0),
+    ] {
+        let p = data_dir.join(fname);
+        let sha = sha256_hex(&fs::read(&p).expect("read embedded hetero bin"));
+        let ext_out = Command::new(ferric_bin())
+            .args([
+                "heteronuclei",
+                "--smiles",
+                smi,
+                "--nucleus",
+                nuc,
+                "--nmrexp-weights",
+                p.to_str().unwrap(),
+                "--nmrexp-sha256",
+                &sha,
+                "--json",
+            ])
+            .output()
+            .expect("external exact-identity inorganic");
+        assert!(
+            ext_out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&ext_out.stderr)
+        );
+        let ev: Value = serde_json::from_slice(&ext_out.stdout).unwrap();
+        assert_eq!(
+            ev["uncertainty_calibrated"], false,
+            "external {fname} on {smi} must report uncertainty_calibrated=false"
+        );
+        assert_eq!(
+            ev["predictions"][0]["source"], "literature-rule-v1",
+            "external {fname} on {smi} must preserve literature-rule-v1"
+        );
+        let got = ev["predictions"][0]["shift_ppm"].as_f64().unwrap();
+        assert!(
+            (got - expected_ppm).abs() <= 2.0,
+            "external {fname} on {smi} got {got}, expected ~{expected_ppm}"
         );
     }
 

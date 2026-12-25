@@ -9786,10 +9786,10 @@ impl McpServer {
         };
         let solvent_bucket = match resolve_hetero_solvent(solvent) {
             Ok(b) => b,
-            Err(e) => {
+            Err(_) => {
                 return McpCallToolResult::domain_error(
                     "invalid_arguments",
-                    structured_parse_error("invalid_solvent", &e.to_string()),
+                    "unsupported solvent; expected CDCl3, DMSO-d6, CD3OD, D2O, Acetone-d6, C6D6, CD2Cl2, CD3CN, MeCN, THF-d8, Toluene-d8, Pyridine-d5, or Other",
                 );
             }
         };

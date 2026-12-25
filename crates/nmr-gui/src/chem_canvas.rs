@@ -38,7 +38,7 @@ const DEFAULT_PIXELS_PER_BOND: f32 = 38.0;
 
 /// Provenance note rendered for single-env calibrated heteronuclear GNN predictions.
 pub const HETERO_GNN_NOTE: &str =
-    "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD)";
+    "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD, OOD not auto-detected)";
 
 /// Provenance note rendered for rule-based / fallback heteronuclear shift predictions.
 pub const HETERO_RULE_NOTE: &str = "literature-estimate ±σ (uncalibrated)";
@@ -481,6 +481,7 @@ pub struct ChemDrawPanel {
     pub cached_1h_meta: Vec<SignalPredictionMeta>,
     pub cached_13c_meta: Vec<SignalPredictionMeta>,
     pub cached_hetero_shifts: Vec<HeteroShiftPrediction>,
+    pub cached_hetero_cal_note: &'static str,
     pub prediction_solvent: String,
     pub pending_send_to_1d: Option<SceneSpectrum1D>,
     pub experimental_spectra: Vec<SceneSpectrum1D>,
@@ -573,6 +574,7 @@ impl ChemDrawPanel {
             cached_1h_meta: Vec::new(),
             cached_13c_meta: Vec::new(),
             cached_hetero_shifts: Vec::new(),
+            cached_hetero_cal_note: HETERO_RULE_NOTE,
             prediction_solvent: "CDCl3".to_string(),
             pending_send_to_1d: None,
             experimental_spectra: Vec::new(),
@@ -1170,6 +1172,8 @@ impl ChemDrawPanel {
         );
         let (h1, h1_meta): (Vec<_>, Vec<_>) = h1_pairs.into_iter().unzip();
         let (c13, c13_meta): (Vec<_>, Vec<_>) = c13_pairs.into_iter().unzip();
+        let (hetero_shifts, hetero_cal_note) =
+            predict_hetero_shifts_for_scene(&active_scene, &self.prediction_solvent);
         Self {
             scene: self.scene.clone(),
             style: self.style.clone(),
@@ -1216,10 +1220,8 @@ impl ChemDrawPanel {
             cached_13c: c13,
             cached_1h_meta: h1_meta,
             cached_13c_meta: c13_meta,
-            cached_hetero_shifts: predict_hetero_shifts_for_scene(
-                &active_scene,
-                &self.prediction_solvent,
-            ),
+            cached_hetero_shifts: hetero_shifts,
+            cached_hetero_cal_note: hetero_cal_note,
             prediction_solvent: self.prediction_solvent.clone(),
             pending_send_to_1d: self.pending_send_to_1d.clone(),
             experimental_spectra: self.experimental_spectra.clone(),
@@ -1279,8 +1281,10 @@ impl ChemDrawPanel {
         self.cached_1h_meta = h1_meta;
         self.cached_13c = c13;
         self.cached_13c_meta = c13_meta;
-        self.cached_hetero_shifts =
+        let (hetero_shifts, hetero_cal_note) =
             predict_hetero_shifts_for_scene(&active_scene, &self.prediction_solvent);
+        self.cached_hetero_shifts = hetero_shifts;
+        self.cached_hetero_cal_note = hetero_cal_note;
         self.scene_dirty = false;
         self.pending_live_predict = false;
         self.pending_predict_since_s = None;
@@ -3871,8 +3875,7 @@ impl ChemDrawPanel {
         }
         let max_lines = 4usize;
         let mut lines = Vec::with_capacity(max_lines + 2);
-        let amol = active_scene_to_analyt_mol(&self.scene);
-        let (_, note) = assess_hetero_calibration(&amol, &self.cached_hetero_shifts, true);
+        let note = self.cached_hetero_cal_note;
         lines.push(format!(
             "Heteronuclear Shifts ({}) — {note}",
             self.cached_hetero_shifts.len()
@@ -4689,19 +4692,22 @@ fn active_scene_to_analyt_mol(scene: &RenderScene) -> AnalytMol {
 fn predict_hetero_shifts_for_scene(
     scene: &RenderScene,
     solvent: &str,
-) -> Vec<HeteroShiftPrediction> {
+) -> (Vec<HeteroShiftPrediction>, &'static str) {
     let has_exotic = scene
         .atoms
         .iter()
         .any(|a| matches!(a.label.as_str(), "F" | "P" | "B" | "Si"));
     if !has_exotic {
-        return Vec::new();
+        return (Vec::new(), HETERO_RULE_NOTE);
     }
     let amol = active_scene_to_analyt_mol(scene);
     if amol.atoms.is_empty() {
-        return Vec::new();
+        return (Vec::new(), HETERO_RULE_NOTE);
     }
-    predict_all_heteronucleus_shifts_in_solvent(&amol, Some(solvent)).unwrap_or_default()
+    let preds =
+        predict_all_heteronucleus_shifts_in_solvent(&amol, Some(solvent)).unwrap_or_default();
+    let (_, note) = assess_hetero_calibration(&amol, &preds, true);
+    (preds, note)
 }
 
 fn scene_to_chem_mol(scene: &RenderScene) -> chem_mol::graph::Molecule {

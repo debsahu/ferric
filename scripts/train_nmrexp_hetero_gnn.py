@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible training script for FERRIC's 4-member heteroscedastic GINE Deep Ensembles
+"""Training script for FERRIC's 4-member heteroscedastic GINE Deep Ensembles
 (`FNMRGN01` V2 format) on NMRexp curated datasets for 29Si, 11B, 31P, and 19F.
 
 Clean-room provenance:
@@ -11,6 +11,10 @@ Clean-room provenance:
   `calibrated`, and `calibration_scope` into `GnnBundleMetadata`.
 
 Note:
+- This script trains and serializes `FNMRGN01` V2 bundles from pre-exported `features/<nucleus>/`
+  directories produced by an external Rust feature-exporter driver built on
+  `try_extract_nmr_graph_features_t25_1` and `scripts/curate_nmrexp_corpus.py`; the feature-exporter
+  driver and curated split builder are not bundled in this repository.
 - `val` (Bemis-Murcko generic-scaffold 10% holdout) is used for early stopping and
   post-hoc Student-t5 `sigma_scale` calibration (single-environment rows only).
 - Bundles produced here are honestly marked `calibration_scope = "single-env-scaffold-val-only"`.

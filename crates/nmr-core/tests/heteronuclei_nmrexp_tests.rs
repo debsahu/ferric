@@ -797,8 +797,8 @@ fn r2_exact_identity_inorganic_rules_calibration_scope_and_solvent_validation() 
     use nmr_core::chem_analyt::heteronuclei_nmrexp::{
         assess_hetero_calibration, embedded_hetero_gnn_bundle,
         predict_heteronucleus_shifts_with_mode, resolve_hetero_solvent, HeteroPredictorMode,
-        NMREXP_CALIBRATED_UNCERTAINTY_LABEL, NMREXP_MULTI_ENV_UNCERTAINTY_LABEL,
-        NMREXP_RULE_SOURCE_TAG, NMREXP_RULE_UNCERTAINTY_LABEL,
+        NMREXP_CALIBRATED_UNCERTAINTY_LABEL, NMREXP_GNN_SOURCE_TAG,
+        NMREXP_MULTI_ENV_UNCERTAINTY_LABEL, NMREXP_RULE_SOURCE_TAG, NMREXP_RULE_UNCERTAINTY_LABEL,
     };
 
     // B1: Embedded bundles carry explicit machine-readable provenance metadata.
@@ -818,10 +818,10 @@ fn r2_exact_identity_inorganic_rules_calibration_scope_and_solvent_validation() 
     }
 
     // B2: Exact-identity inorganic counterions and standards stay on literature-rule-v1 in GNN mode.
+    // BF4- is intentionally NOT guarded (GNN outperforms fixed rule on true BF4- and avoids mis-pinning R-BF3-).
     let exact_cases = [
         ("F[P-](F)(F)(F)(F)F", HeteroNucleus::P31, -144.0, 2.0),
         ("[BH4-]", HeteroNucleus::B11, -40.0, 2.0),
-        ("F[B-](F)(F)F", HeteroNucleus::B11, -1.0, 2.0),
         ("FC(Cl)(Cl)Cl", HeteroNucleus::F19, 0.0, 1.0),
         ("P", HeteroNucleus::P31, -240.0, 2.0),
     ];
@@ -850,6 +850,51 @@ fn r2_exact_identity_inorganic_rules_calibration_scope_and_solvent_validation() 
         let (cal, label) = assess_hetero_calibration(&mol, &preds, true);
         assert!(!cal, "{smi} ({nuc}) rule-backed site must be uncalibrated");
         assert_eq!(label, NMREXP_RULE_UNCERTAINTY_LABEL);
+    }
+
+    // B5 negative tests: BF4-, PhBF3K, vinyl-BF3K, BODIPY, and H3P-BH3 stay on GNN and are not mislabeled BF4-/PH3.
+    let bf4_mol = AnalytMol::from_smiles("F[B-](F)(F)F").unwrap();
+    for nuc in [HeteroNucleus::F19, HeteroNucleus::B11] {
+        let preds = predict_heteronucleus_shifts_with_mode(
+            &bf4_mol,
+            nuc,
+            Some("CDCl3"),
+            HeteroPredictorMode::Gnn,
+        )
+        .unwrap();
+        assert!(!preds.is_empty());
+        assert!(preds.iter().all(|p| p.source == NMREXP_GNN_SOURCE_TAG));
+    }
+    for (smi, nuc, forbidden_label) in [
+        ("[K+].[B-](F)(F)(F)c1ccccc1", HeteroNucleus::F19, "BF4-"),
+        ("[K+].C=C[B-](F)(F)F", HeteroNucleus::F19, "BF4-"),
+        (
+            "CC1=CC(=C2C=C3C(=CC(=[N+]3[B-](F)(F)N12)C)C)C",
+            HeteroNucleus::F19,
+            "BF4-",
+        ),
+        ("[PH3+][BH3-]", HeteroNucleus::P31, "PH3"),
+    ] {
+        let mol = AnalytMol::from_smiles(smi).expect("parse B5 negative SMILES");
+        let preds = predict_heteronucleus_shifts_with_mode(
+            &mol,
+            nuc,
+            Some("CDCl3"),
+            HeteroPredictorMode::Gnn,
+        )
+        .expect("predict B5 negative GNN");
+        assert!(!preds.is_empty(), "{smi} produced empty {nuc} predictions");
+        for p in &preds {
+            assert_eq!(
+                p.source, NMREXP_GNN_SOURCE_TAG,
+                "{smi} ({nuc}) must use GNN, got {} ({})",
+                p.source, p.environment_label
+            );
+            assert_ne!(
+                p.environment_label, forbidden_label,
+                "{smi} ({nuc}) must not be labeled '{forbidden_label}'"
+            );
+        }
     }
 
     // B3: Single-env GNN -> calibrated; multi-env GNN -> uncalibrated; empty target -> uncalibrated.
@@ -890,10 +935,13 @@ fn r2_exact_identity_inorganic_rules_calibration_scope_and_solvent_validation() 
     assert!(!cal_e);
     assert_eq!(lbl_e, NMREXP_RULE_UNCERTAINTY_LABEL);
 
-    // S1: Solvent resolver validates known aliases and rejects typos fail-closed.
+    // S1 + Minor: Solvent resolver validates known aliases (incl. MeCN, acetonitrile-d3, pyridine-d5).
     assert_eq!(resolve_hetero_solvent("CDCl3").unwrap(), "CDCl3");
     assert_eq!(resolve_hetero_solvent("dmso").unwrap(), "DMSO-d6");
     assert_eq!(resolve_hetero_solvent("CD2Cl2").unwrap(), "Other");
+    assert_eq!(resolve_hetero_solvent("MeCN").unwrap(), "Other");
+    assert_eq!(resolve_hetero_solvent("acetonitrile-d3").unwrap(), "Other");
+    assert_eq!(resolve_hetero_solvent("pyridine-d5").unwrap(), "Other");
     assert_eq!(resolve_hetero_solvent("D2O").unwrap(), "D2O");
     for bad in ["", "   ", "banana", "CDC13", "chloroform-x"] {
         assert!(

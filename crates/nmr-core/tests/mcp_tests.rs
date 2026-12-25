@@ -4406,7 +4406,7 @@ fn test_phase35_mcp_tools_and_adversarial_guards() {
     assert_eq!(hsc["uncertainty_calibrated"], true);
     assert_eq!(
         hsc["uncertainty_label"],
-        "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD)"
+        "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD, OOD not auto-detected)"
     );
     assert_eq!(hsc["solvent_bucket"], "CDCl3");
     assert_eq!(hsc["prediction_count"], 3);
@@ -4450,17 +4450,32 @@ fn test_phase35_mcp_tools_and_adversarial_guards() {
         false
     );
 
-    // R2 S1: invalid solvent typos rejected fail-closed
+    // R2 S1 / R3 S3: invalid solvent typos rejected fail-closed with accepted solvent list (zero echo).
     for bad_solv in ["banana", "CDC13", ""] {
+        let resp = call(
+            &mut server,
+            "predict_heteronucleus_shifts",
+            json!({ "smiles": "Fc1ccccc1", "nucleus": "19F", "solvent": bad_solv }),
+        );
         assert_eq!(
-            call(
-                &mut server,
-                "predict_heteronucleus_shifts",
-                json!({ "smiles": "Fc1ccccc1", "nucleus": "19F", "solvent": bad_solv }),
-            )["result"]["isError"],
-            true,
+            resp["result"]["isError"], true,
             "solvent '{bad_solv}' must fail closed"
         );
+        let msg = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("CDCl3"),
+            "expected accepted solvents in: {msg}"
+        );
+        assert!(
+            !msg.contains("invalid_numeric_value"),
+            "must not misclassify solvent error as invalid_numeric_value: {msg}"
+        );
+        if !bad_solv.is_empty() {
+            assert!(
+                !msg.contains(bad_solv),
+                "must not echo untrusted solvent: {msg}"
+            );
+        }
     }
 
     let het_p = call(

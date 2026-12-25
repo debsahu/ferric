@@ -1038,7 +1038,7 @@ fn test_cli_mcp_phase35_tools_smoke() {
     );
     assert_eq!(
         lines[1]["result"]["structuredContent"]["uncertainty_label"],
-        "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD)"
+        "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD, OOD not auto-detected)"
     );
     assert_eq!(lines[2]["result"]["isError"], false);
     let sum_p: f64 = lines[2]["result"]["structuredContent"]["probabilities"]

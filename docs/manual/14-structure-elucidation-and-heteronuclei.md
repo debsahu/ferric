@@ -4,7 +4,7 @@ FERRIC provides a clean-room, pure-Rust suite (`wasm32`-ready) for 3D conformer-
 
 > [!IMPORTANT] Validation Scope & Embedded Heteronucleus GNN Status
 > - **Heteronucleus GNNs (`19F`, `31P`, `11B`, `29Si`)** ship as four embedded int8 **`FNMRGN01` V2** 4-member ensembles (`4.10 MB` total, `CC-BY-4.0`, trained on `NMRexp`, Wang & Zhu 2025, DOI `10.5281/zenodo.17296666`).
-> - **`uncertainty_calibrated` applies strictly to single-environment in-domain molecules:** training, early stopping, and Student-t5 `sigma_scale` calibration used single-environment (`Atom_number_diff_env == 1`) scaffold-split data. Multi-environment molecules, exact-identity inorganic ions/standards (`PF6-`, `BH4-`, `BF4-`, `CFCl3`, `PH3`), rule fallbacks, and empty-target molecules (`CCO`) report `uncertainty_calibrated: false`.
+> - **`uncertainty_calibrated` applies strictly to single-environment GNN outputs:** training, early stopping, and Student-t5 `sigma_scale` calibration used single-environment (`Atom_number_diff_env == 1`) scaffold-split data. Out-of-distribution chemistries (e.g., `CH3F`, Selectfluor `N-F`, `DAST` `S-F`) are **not** auto-detected. Multi-environment molecules, exact-identity inorganic ions/standards (`PF6-`, `BH4-`, `CFCl3`, `PH3`), rule fallbacks, and empty-target molecules (`CCO`) report `uncertainty_calibrated: false`.
 > - **Optional 3D conformer plugins (`CONFORMER-PLUGIN-V1`) and legacy `NMREXP-V1` JSON bundles** ship with zero embedded weights and fail closed unless a SHA-256-verified, trained file is supplied.
 > - **`ferric elucidate --demo`** runs a **synthetic** closed-loop demonstration on an illustrative candidate set and is labeled as synthetic wherever shown; real elucidation runs pass experimental peaks via `ferric elucidate --input <elucidation.json>`.
 > - **No bundled external binaries or network calls:** All 3D physics calculators, GNN forward passes, Hungarian optimal-assignment solvers, Shannon mutual-information selectors, and heteronucleus predictors execute offline inside `nmr-core` with deterministic `f64` math (`serde_json` `float_roundtrip` enabled workspace-wide for bit-exact JSON provenance).
@@ -151,7 +151,7 @@ The input JSON schema mirrors the `nmr-core::chem_analyt::elucidation` data stru
 
 ## 3. Exotic Heteronuclei (`19F`, `31P`, `11B`, `29Si`) & Embedded `NMRexp` GNN Ensembles
 
-`nmr-core::chem_analyt::heteronuclei_nmrexp` ships four embedded int8 **`FNMRGN01` V2** 4-member heteroscedastic GINE ensembles (`nmr_gnn_{19f,31p,11b,29si}_v1.bin`, `4.10 MB` total, `CC-BY-4.0` derived from `NMRexp`) while retaining rule-based `environment_label`, `h_count`, `multiplicity`, characteristic *J*-couplings (`1J(C,F)`, `2J(H,F)`, `1J(P,F)`, `1J(Si,F)`, `1J(Si,C)`, `2J(Si,H)`), and exact-identity inorganic ions/standards (`PF6-`, `BH4-`, `BF4-`, `CFCl3`, `PH3`) referenced to IUPAC zero points:
+`nmr-core::chem_analyt::heteronuclei_nmrexp` ships four embedded int8 **`FNMRGN01` V2** 4-member heteroscedastic GINE ensembles (`nmr_gnn_{19f,31p,11b,29si}_v1.bin`, `4.10 MB` total, `CC-BY-4.0` derived from `NMRexp`) while retaining rule-based `environment_label`, `h_count`, `multiplicity`, characteristic *J*-couplings (`1J(C,F)`, `2J(H,F)`, `1J(P,F)`, `1J(Si,F)`, `1J(Si,C)`, `2J(Si,H)`), and exact-identity inorganic ions/standards (`PF6-`, `BH4-`, `CFCl3`, `PH3`) referenced to IUPAC zero points (`BF4-` stays on the GNN, which outperforms the fixed rule on true `BF4-` and avoids mis-pinning `R-BF3-`/BODIPY species):
 
 - **`19F`**: `CFCl3 (0.0 ppm)` — Dolbier (2009)
 - **`31P`**: `85% H3PO4 (0.0 ppm)` — Kühl (2008)
@@ -172,7 +172,7 @@ Evaluated strictly with `InChIKey-14` firewall exclusions (`540` keys across `*_
 > [!WARNING] Honest Accuracy & Calibration Caveats
 > - **`19F` `*_50` outliers:** Removing the single sign-flip row (`pred = -115.22` vs `obs = +115.95 ppm`) reduces MAE from `10.60` to **`4.11 ppm`**, with three additional large residuals (`53.8`, `44.9`, and `21.8 ppm`) that may include source-label errors or rare motifs.
 > - **Multi-environment uncertainty:** Although GNN MAE beats rules substantially on multi-environment molecules, `1σ` coverage drops to `35–54%`. Accordingly, `uncertainty_calibrated` is **`false`** for multi-environment molecules, rule/inorganic outputs, and molecules with zero target atoms.
-> - **Exact-identity inorganic ions/standards:** `PF6-`, `BH4-`, `BF4-`, `CFCl3`, and `PH3` are sparse/absent in organic `NMRexp` and stay on `literature-rule-v1` in default `gnn` mode. Pass `--predictor rule` (CLI) or `"predictor": "rule"` (MCP) to force rule estimates for any molecule.
+> - **Exact-identity inorganic ions/standards:** `PF6-`, `BH4-`, `CFCl3`, and `PH3` are sparse/absent in organic `NMRexp` and stay on `literature-rule-v1` in default `gnn` mode; external `FNMRGN01` V2 bundles share the same guard. `BF4-` stays on the GNN. Pass `--predictor rule` (CLI) or `"predictor": "rule"` (MCP) to force rule estimates for any molecule.
 
 ### CLI Usage (`ferric heteronuclei`)
 

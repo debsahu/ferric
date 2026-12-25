@@ -19,9 +19,9 @@
 //! - Haigh, C. W. & Mallion, R. B. (*Prog. Nucl. Magn. Reson. Spectrosc.* **1979**, 13, 303–344);
 //!   Grant, D. M. & Cheney, B. V. (*J. Am. Chem. Soc.* **1967**, 89, 5315–5318) — 3D conformer
 //!   shift physics.
-//! - `19F`/`31P`/`11B`/`29Si` predictions are literature rule-based estimates (`±σ` uncalibrated
-//!   pre-training). `NMREXP-V1` bundles (`CC-BY-4.0`, DOI `10.5281/zenodo.17296666`) ship with
-//!   `0 bytes bundled` and fail closed until explicitly loaded.
+//! - `19F`/`31P`/`11B`/`29Si` predictions use embedded 4-member int8 `NMRexp` GNN v1 ensembles
+//!   (`4.10 MB` bundled, `CC-BY-4.0`, DOI `10.5281/zenodo.17296666`), keeping exact-identity
+//!   inorganic species (`PF6-`, `BH4-`, `CFCl3`, `PH3`) on `literature-rule-v1`.
 //!
 //! Zero `std::fs` and zero `std::time::Instant` usage (`wasm32-unknown-unknown` clean).
 
@@ -44,7 +44,7 @@ use nmr_core::chem_analyt::AnalytMol;
 use nmr_core::evidence_graph::EvidenceGraph;
 use nmr_core::lazy_model_loader::LazyModelState;
 
-use crate::chem_canvas::HETERO_GNN_NOTE;
+use crate::chem_canvas::HETERO_RULE_NOTE;
 use crate::workbench_mode::{TYPE_BODY_PX, TYPE_CAPTION_PX, TYPE_HEADER_PX};
 
 /// Active tab inside the `Elucidation` Workbench Studio.
@@ -144,6 +144,8 @@ pub struct ElucidationPanelState {
     pub hetero_smiles: String,
     pub hetero_solvent: String,
     pub hetero_predictions: Vec<HeteroShiftPrediction>,
+    pub hetero_uncertainty_calibrated: bool,
+    pub hetero_calibration_note: &'static str,
     pub hetero_error: Option<String>,
     pub nmrexp_state: LazyModelState,
     // --- Tab 3: 3D Conformer DP4/DP4+ ---
@@ -176,6 +178,8 @@ impl ElucidationPanelState {
             hetero_smiles: "FC(F)(F)c1ccccc1".to_string(),
             hetero_solvent: "CDCl3".to_string(),
             hetero_predictions: Vec::new(),
+            hetero_uncertainty_calibrated: false,
+            hetero_calibration_note: HETERO_RULE_NOTE,
             hetero_error: None,
             nmrexp_state: LazyModelState::NotLoaded,
             dp4_temp_k: DEFAULT_TEMPERATURE_K,
@@ -322,6 +326,8 @@ impl ElucidationPanelState {
         let trimmed = self.hetero_smiles.trim();
         if trimmed.is_empty() {
             self.hetero_predictions.clear();
+            self.hetero_uncertainty_calibrated = false;
+            self.hetero_calibration_note = HETERO_RULE_NOTE;
             self.hetero_error = Some("SMILES input is empty.".to_string());
             return;
         }
@@ -329,6 +335,8 @@ impl ElucidationPanelState {
             Ok(m) => m,
             Err(e) => {
                 self.hetero_predictions.clear();
+                self.hetero_uncertainty_calibrated = false;
+                self.hetero_calibration_note = HETERO_RULE_NOTE;
                 self.hetero_error = Some(format!("Invalid SMILES '{trimmed}': {e}"));
                 return;
             }
@@ -336,7 +344,10 @@ impl ElucidationPanelState {
         match predict_all_heteronucleus_shifts_in_solvent(&mol, Some(&self.hetero_solvent)) {
             Ok(preds) => {
                 let count = preds.len();
+                let (is_cal, note) = assess_hetero_calibration(&mol, &preds, true);
                 self.hetero_predictions = preds;
+                self.hetero_uncertainty_calibrated = is_cal;
+                self.hetero_calibration_note = note;
                 self.status_message = if count == 0 {
                     "No F, P, B, or Si atoms found in SMILES.".to_string()
                 } else {
@@ -354,6 +365,8 @@ impl ElucidationPanelState {
             }
             Err(e) => {
                 self.hetero_predictions.clear();
+                self.hetero_uncertainty_calibrated = false;
+                self.hetero_calibration_note = HETERO_RULE_NOTE;
                 self.hetero_error = Some(format!("Heteronuclear prediction failed: {e}"));
             }
         }
@@ -897,10 +910,10 @@ fn render_hetero_tab(
 
     ui.add_space(4.0);
     let total_mb = embedded_hetero_gnn_total_bytes() as f64 / (1024.0 * 1024.0);
-    let (is_cal, cal_note) = AnalytMol::from_smiles(state.hetero_smiles.trim())
-        .map_or((false, HETERO_GNN_NOTE), |m| {
-            assess_hetero_calibration(&m, &state.hetero_predictions, true)
-        });
+    let (is_cal, cal_note) = (
+        state.hetero_uncertainty_calibrated,
+        state.hetero_calibration_note,
+    );
     let border_col = if is_cal {
         egui::Color32::from_rgb(15, 118, 110)
     } else {

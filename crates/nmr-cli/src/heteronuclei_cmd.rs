@@ -76,8 +76,8 @@ pub fn heteronuclei_usage() -> &'static str {
        --nucleus <TAG>            Target nucleus: 19F, 31P, 11B, 29Si, or all [default: all]\n\
        --predictor <MODE>         Prediction engine: gnn or rule [default: gnn]\n\
        --solvent <SOLVENT>        NMR solvent conditioning (CDCl3, DMSO-d6, CD3OD, D2O,\n\
-                                  Acetone-d6, C6D6, CD2Cl2, CD3CN, THF-d8, Toluene-d8, Other)\n\
-                                  [default: CDCl3]; unknown names/typos fail closed\n\
+                                  Acetone-d6, C6D6, CD2Cl2, CD3CN, MeCN, THF-d8, Toluene-d8,\n\
+                                  Pyridine-d5, Other) [default: CDCl3]; unknown names fail closed\n\
        --nmrexp-weights <path>    Optional external NMREXP-V1 JSON linear-calibration bundle or\n\
                                   FNMRGN01 V2 binary GNN bundle (fails closed if missing, tampered,\n\
                                   untrained, wrong-license, missing/wrong-nucleus; requires a\n\
@@ -88,10 +88,11 @@ pub fn heteronuclei_usage() -> &'static str {
        -h | --help                Show this help message\n\n\
      Notes:\n\
        - Default mode (gnn) uses embedded 4-member int8 NMRexp GNN ensembles (nmrexp-gnn-v1),\n\
-         keeping exact-identity inorganic ions/standards (PF6-, BH4-, BF4-, CFCl3, PH3) on\n\
-         literature-rule-v1.\n\
-       - uncertainty_calibrated is true ONLY for single-environment in-domain GNN outputs;\n\
-         multi-environment, rule-based, fallback, and empty-site outputs report false.\n\
+         keeping exact-identity inorganic ions/standards (PF6-, BH4-, CFCl3, PH3) on\n\
+         literature-rule-v1. External FNMRGN01 V2 bundles share the same guard.\n\
+       - uncertainty_calibrated is true ONLY for single-environment GNN outputs (OOD chemistries\n\
+         such as CH3F, N-F, S-F are not auto-detected); multi-environment, rule-based, fallback,\n\
+         and empty-site outputs report false.\n\
        - External FNMRGN01 V2 binary bundles must declare matching target_nucleus and CC-BY-4.0\n\
          license metadata; legacy NMREXP-V1 JSON bundles apply linear calibration on top of\n\
          literature-rule-v1 (layer_weights integrity-verified only)."

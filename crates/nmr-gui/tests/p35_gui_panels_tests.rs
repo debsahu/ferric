@@ -418,6 +418,19 @@ fn elucidation_tab2_heteronuclei_presets_stick_plot_nmrexp_and_stale_clear() {
         "PF6- must render uncalibrated rule note"
     );
 
+    // R3 S2a: Editing SMILES without pressing Predict must NOT relabel stale multi-env predictions.
+    st.set_hetero_smiles("FC(F)(F)c1ccc(F)cc1".to_string());
+    assert!(!st.hetero_uncertainty_calibrated);
+    st.hetero_smiles = "FC(F)(F)C".to_string(); // edited, NOT predicted yet
+    let out_stale = run_frame(&ctx, |ui| {
+        let _ = render_elucidation_panel(ui, &mut st);
+    });
+    let texts_stale = collect_texts(&out_stale.shapes);
+    assert!(
+        !texts_stale.iter().any(|t| t.contains(HETERO_GNN_NOTE)),
+        "edited SMILES without Predict must not switch stale multi-env card to calibrated note"
+    );
+
     // Invalid SMILES clears stale predictions and shows banner.
     st.set_hetero_smiles("INVALID(((".to_string());
     assert!(
