@@ -110,28 +110,28 @@
   <text class="ink" x="188.3" y="345.4" font-size="16.0" font-weight="700" fill="#0f172a">H</text>
   <text class="ink" x="202.9" y="345.4" font-size="16.0" font-weight="700" fill="#0f172a">O</text>
   <line class="axis" x1="50.0" y1="486.0" x2="426.0" y2="486.0" stroke="#475569"/>
-  <line x1="130.4" y1="486.0" x2="130.4" y2="462.0" stroke="#e11d48" stroke-width="1.8"/>
+  <line x1="128.3" y1="486.0" x2="128.3" y2="462.0" stroke="#e11d48" stroke-width="1.8"/>
   <line x1="204.4" y1="486.0" x2="204.4" y2="462.0" stroke="#0284c7" stroke-width="1.8"/>
-  <line x1="203.7" y1="486.0" x2="203.7" y2="462.0" stroke="#0284c7" stroke-width="1.8"/>
-  <line x1="205.2" y1="486.0" x2="205.2" y2="462.0" stroke="#059669" stroke-width="1.8"/>
-  <line x1="204.5" y1="486.0" x2="204.5" y2="462.0" stroke="#059669" stroke-width="1.8"/>
-  <line x1="319.6" y1="486.0" x2="319.6" y2="476.0" stroke="#7c3aed" stroke-width="1.8"/>
-  <line x1="319.0" y1="486.0" x2="319.0" y2="476.0" stroke="#7c3aed" stroke-width="1.8"/>
-  <line x1="318.4" y1="486.0" x2="318.4" y2="476.0" stroke="#7c3aed" stroke-width="1.8"/>
-  <line x1="317.9" y1="486.0" x2="317.9" y2="476.0" stroke="#7c3aed" stroke-width="1.8"/>
+  <line x1="203.8" y1="486.0" x2="203.8" y2="462.0" stroke="#0284c7" stroke-width="1.8"/>
+  <line x1="205.1" y1="486.0" x2="205.1" y2="462.0" stroke="#059669" stroke-width="1.8"/>
+  <line x1="204.4" y1="486.0" x2="204.4" y2="462.0" stroke="#059669" stroke-width="1.8"/>
+  <line x1="320.1" y1="486.0" x2="320.1" y2="476.0" stroke="#7c3aed" stroke-width="1.8"/>
+  <line x1="319.5" y1="486.0" x2="319.5" y2="476.0" stroke="#7c3aed" stroke-width="1.8"/>
+  <line x1="318.9" y1="486.0" x2="318.9" y2="476.0" stroke="#7c3aed" stroke-width="1.8"/>
+  <line x1="318.3" y1="486.0" x2="318.3" y2="476.0" stroke="#7c3aed" stroke-width="1.8"/>
   <line x1="361.4" y1="486.0" x2="361.4" y2="462.0" stroke="#d97706" stroke-width="1.8"/>
-  <line x1="360.9" y1="486.0" x2="360.9" y2="462.0" stroke="#d97706" stroke-width="1.8"/>
-  <line x1="383.6" y1="486.0" x2="383.6" y2="476.0" stroke="#0d9488" stroke-width="1.8"/>
+  <line x1="360.8" y1="486.0" x2="360.8" y2="462.0" stroke="#d97706" stroke-width="1.8"/>
+  <line x1="383.7" y1="486.0" x2="383.7" y2="476.0" stroke="#0d9488" stroke-width="1.8"/>
   <line x1="383.1" y1="486.0" x2="383.1" y2="476.0" stroke="#0d9488" stroke-width="1.8"/>
   <line x1="382.5" y1="486.0" x2="382.5" y2="476.0" stroke="#0d9488" stroke-width="1.8"/>
-  <line x1="381.9" y1="486.0" x2="381.9" y2="476.0" stroke="#0d9488" stroke-width="1.8"/>
-  <line x1="381.3" y1="486.0" x2="381.3" y2="476.0" stroke="#0d9488" stroke-width="1.8"/>
-  <line x1="380.7" y1="486.0" x2="380.7" y2="476.0" stroke="#0d9488" stroke-width="1.8"/>
-  <line x1="380.1" y1="486.0" x2="380.1" y2="476.0" stroke="#0d9488" stroke-width="1.8"/>
+  <line x1="382.0" y1="486.0" x2="382.0" y2="476.0" stroke="#0d9488" stroke-width="1.8"/>
+  <line x1="381.4" y1="486.0" x2="381.4" y2="476.0" stroke="#0d9488" stroke-width="1.8"/>
+  <line x1="380.8" y1="486.0" x2="380.8" y2="476.0" stroke="#0d9488" stroke-width="1.8"/>
+  <line x1="380.2" y1="486.0" x2="380.2" y2="476.0" stroke="#0d9488" stroke-width="1.8"/>
   <line x1="379.6" y1="486.0" x2="379.6" y2="476.0" stroke="#0d9488" stroke-width="1.8"/>
   <line x1="379.0" y1="486.0" x2="379.0" y2="476.0" stroke="#0d9488" stroke-width="1.8"/>
-  <line x1="393.5" y1="486.0" x2="393.5" y2="450.0" stroke="#db2777" stroke-width="1.8"/>
-  <line x1="393.0" y1="486.0" x2="393.0" y2="450.0" stroke="#db2777" stroke-width="1.8"/>
+  <line x1="392.4" y1="486.0" x2="392.4" y2="450.0" stroke="#db2777" stroke-width="1.8"/>
+  <line x1="391.8" y1="486.0" x2="391.8" y2="450.0" stroke="#db2777" stroke-width="1.8"/>
   <text class="muted mono" x="238.0" y="502" font-size="9.0" text-anchor="middle" fill="#475569">Predicted 1H Stick Multiplet Overview (11.8 -&gt; 0.5 ppm)</text>
   <rect class="card-alt" x="464.0" y="72.0" width="468.0" height="440.0" rx="8" fill="#f1f5f9" stroke="#cbd5e1"/>
   <text class="ink" x="478.0" y="96" font-size="12.2" font-weight="700" fill="#0f172a">Linked 1H Multiplet &amp; 13C{1H} Chemical-Shift Assignment Table</text>
@@ -143,7 +143,7 @@
   <line class="grid" x1="476" y1="129" x2="920" y2="129" stroke="#cbd5e1"/>
   <circle cx="486" cy="144.5" r="5.5" fill="#e11d48" opacity="0.22" stroke="#e11d48" stroke-width="1.1"/>
   <text class="mono" x="486" y="148.0" font-size="9.4" font-weight="700" text-anchor="middle" fill="#e11d48">a</text>
-  <text class="ink mono" x="526" y="148.0" font-size="9.6" font-weight="600" fill="#0f172a">9.38 ppm</text>
+  <text class="ink mono" x="526" y="148.0" font-size="9.6" font-weight="600" fill="#0f172a">9.45 ppm</text>
   <text class="ink mono" x="602" y="148.0" font-size="9.6" fill="#0f172a">br s (1H)</text>
   <text class="muted mono" x="692" y="148.0" font-size="9.4" fill="#475569">—</text>
   <text class="muted mono" x="838" y="148.0" font-size="9.4" fill="#475569">C15</text>
@@ -161,7 +161,7 @@
   <text class="muted mono" x="838" y="196.0" font-size="9.4" fill="#475569">C6,C10</text>
   <circle cx="486" cy="216.5" r="5.5" fill="#7c3aed" opacity="0.22" stroke="#7c3aed" stroke-width="1.1"/>
   <text class="mono" x="486" y="220.0" font-size="9.4" font-weight="700" text-anchor="middle" fill="#7c3aed">d</text>
-  <text class="ink mono" x="526" y="220.0" font-size="9.6" font-weight="600" fill="#0f172a">3.72 ppm</text>
+  <text class="ink mono" x="526" y="220.0" font-size="9.6" font-weight="600" fill="#0f172a">3.71 ppm</text>
   <text class="ink mono" x="602" y="220.0" font-size="9.6" fill="#0f172a">q (1H)</text>
   <text class="muted mono" x="692" y="220.0" font-size="9.4" fill="#475569">7.0</text>
   <text class="muted mono" x="838" y="220.0" font-size="9.4" fill="#475569">C11</text>
@@ -179,19 +179,19 @@
   <text class="muted mono" x="838" y="268.0" font-size="9.4" fill="#475569">C2</text>
   <circle cx="486" cy="288.5" r="5.5" fill="#db2777" opacity="0.22" stroke="#db2777" stroke-width="1.1"/>
   <text class="mono" x="486" y="292.0" font-size="9.4" font-weight="700" text-anchor="middle" fill="#db2777">g</text>
-  <text class="ink mono" x="526" y="292.0" font-size="9.6" font-weight="600" fill="#0f172a">1.48 ppm</text>
+  <text class="ink mono" x="526" y="292.0" font-size="9.6" font-weight="600" fill="#0f172a">1.52 ppm</text>
   <text class="ink mono" x="602" y="292.0" font-size="9.6" fill="#0f172a">d (3H)</text>
   <text class="muted mono" x="692" y="292.0" font-size="9.4" fill="#475569">7.0</text>
   <text class="muted mono" x="838" y="292.0" font-size="9.4" fill="#475569">C12</text>
   <line class="grid" x1="476" y1="316" x2="920" y2="316" stroke="#cbd5e1"/>
   <text class="ink" x="480" y="334.0" font-size="11.2" font-weight="700" fill="#0f172a">Predicted 13C{1H} Carbon Environments (10 signals)</text>
-  <text class="ink mono" x="480.0" y="358.0" font-size="9.4" fill="#0f172a"> 181.2 ppm · C (C13)</text>
-  <text class="ink mono" x="704.0" y="358.0" font-size="9.4" fill="#0f172a"> 140.3 ppm · C (C5)</text>
-  <text class="ink mono" x="480.0" y="381.0" font-size="9.4" fill="#0f172a"> 137.1 ppm · C (C8)</text>
-  <text class="ink mono" x="704.0" y="381.0" font-size="9.4" fill="#0f172a"> 129.2 ppm · CH (C6,C10)</text>
+  <text class="ink mono" x="480.0" y="358.0" font-size="9.4" fill="#0f172a"> 180.9 ppm · C (C13)</text>
+  <text class="ink mono" x="704.0" y="358.0" font-size="9.4" fill="#0f172a"> 140.4 ppm · C (C5)</text>
+  <text class="ink mono" x="480.0" y="381.0" font-size="9.4" fill="#0f172a"> 137.4 ppm · C (C8)</text>
+  <text class="ink mono" x="704.0" y="381.0" font-size="9.4" fill="#0f172a"> 129.3 ppm · CH (C6,C10)</text>
   <text class="ink mono" x="480.0" y="404.0" font-size="9.4" fill="#0f172a"> 127.5 ppm · CH (C7,C9)</text>
-  <text class="ink mono" x="704.0" y="404.0" font-size="9.4" fill="#0f172a">  45.3 ppm · CH2 (C4)</text>
-  <text class="ink mono" x="480.0" y="427.0" font-size="9.4" fill="#0f172a">  44.9 ppm · CH (C11)</text>
-  <text class="ink mono" x="704.0" y="427.0" font-size="9.4" fill="#0f172a">  30.3 ppm · CH (C2)</text>
+  <text class="ink mono" x="704.0" y="404.0" font-size="9.4" fill="#0f172a">  45.1 ppm · CH2 (C4)</text>
+  <text class="ink mono" x="480.0" y="427.0" font-size="9.4" fill="#0f172a">  45.0 ppm · CH (C11)</text>
+  <text class="ink mono" x="704.0" y="427.0" font-size="9.4" fill="#0f172a">  30.2 ppm · CH (C2)</text>
   <text class="muted mono" x="480" y="496" font-size="9.2" fill="#475569">Bidirectional 0-based 2D editor &lt;-&gt; 1-based MOL/SDF atom map verified</text>
 </svg>

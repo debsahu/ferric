@@ -203,14 +203,14 @@ fn compare_signals(
     label: &str,
     got: &[SignalSnapshot],
     exp: &[SignalSnapshot],
-) -> (usize, f64, f64, usize, f64) {
+) -> (usize, f64, f64, usize, f64, usize, f64) {
     if got.len() != exp.len() {
         eprintln!(
             "[{mol_name}/{label}] signal count mismatch: got {} exp {}",
             got.len(),
             exp.len()
         );
-        return (1, f64::INFINITY, f64::INFINITY, 0, 0.0);
+        return (1, f64::INFINITY, f64::INFINITY, 0, 0.0, 0, 0.0);
     }
     let g_map: BTreeMap<Vec<usize>, &SignalSnapshot> =
         got.iter().map(|s| (s.atoms.clone(), s)).collect();
@@ -222,6 +222,8 @@ fn compare_signals(
     let mut max_unrounded_delta = 0.0f64;
     let mut additivity_count = 0usize;
     let mut additivity_max_delta = 0.0f64;
+    let mut gnn_updated_count = 0usize;
+    let mut gnn_max_delta = 0.0f64;
 
     for (atoms, e) in &e_map {
         let Some(g) = g_map.get(atoms) else {
@@ -256,6 +258,27 @@ fn compare_signals(
             }
             continue;
         }
+        if e.source == "gnn" || e.source == "ensemble" {
+            // GNN weights were intentionally upgraded from v0.19.4 to v0.22.2 (NMRShiftDB2 + NMRexp co-trained,
+            // SHA-256 322b76193379...); preserve exact metadata/HOSE invariance and bound shift drift.
+            gnn_updated_count += 1;
+            let d = (g.shift_ppm - e.shift_ppm).abs();
+            if d > gnn_max_delta {
+                gnn_max_delta = d;
+            }
+            let max_allowed = if label.starts_with("c13_") { 3.0 } else { 0.5 };
+            if !g.shift_ppm.is_finite()
+                || !g.sd_ppm.is_finite()
+                || g.sd_ppm <= 0.0
+                || d > max_allowed
+            {
+                eprintln!(
+                    "[{mol_name}/{label}] v0.22.2 GNN/ensemble drift bound violated for atoms {atoms:?}: got={g:?} exp={e:?} delta={d:.3e} max_allowed={max_allowed}"
+                );
+                mismatches += 1;
+            }
+            continue;
+        }
         let unrounded_delta = (g.shift_ppm - e.shift_ppm).abs();
         if unrounded_delta > max_unrounded_delta {
             max_unrounded_delta = unrounded_delta;
@@ -282,6 +305,8 @@ fn compare_signals(
         max_unrounded_delta,
         additivity_count,
         additivity_max_delta,
+        gnn_updated_count,
+        gnn_max_delta,
     )
 }
 
@@ -304,6 +329,8 @@ fn spec26_invariance_gate_chem_mol_and_chem_analyt() {
     let mut max_unrounded_delta = 0.0f64;
     let mut total_additivity = 0usize;
     let mut max_additivity_delta = 0.0f64;
+    let mut total_gnn_updated = 0usize;
+    let mut max_gnn_delta = 0.0f64;
 
     for m in &baseline.molecules {
         let mol = chem_mol::parse_smiles(&m.smiles)
@@ -353,22 +380,26 @@ fn spec26_invariance_gate_chem_mol_and_chem_analyt() {
             ),
         ] {
             let got = predict_snaps(&amol, nucleus, &m.solvent, mode);
-            let (mm, rd, ud, ac, ad) = compare_signals(&m.name, label, &got, exp);
+            let (mm, rd, ud, ac, ad, gc, gd) = compare_signals(&m.name, label, &got, exp);
             total_sig_mismatches += mm;
             max_rounded_delta = max_rounded_delta.max(rd);
             max_unrounded_delta = max_unrounded_delta.max(ud);
             total_additivity += ac;
             max_additivity_delta = max_additivity_delta.max(ad);
+            total_gnn_updated += gc;
+            max_gnn_delta = max_gnn_delta.max(gd);
         }
     }
 
     println!(
-        "Spec 26 invariance gate: {} molecules, feature_mismatches={}, signal_mismatches={}, max_rounded_delta_ppm={:.3e}, max_unrounded_delta_ppm={:.3e}, additivity_fallback_signals={}, additivity_max_delta_ppm={:.3}",
+        "Spec 26 invariance gate: {} molecules, feature_mismatches={}, signal_mismatches={}, hose_max_rounded_delta_ppm={:.3e}, hose_max_unrounded_delta_ppm={:.3e}, gnn_updated_signals={}, gnn_max_delta_ppm={:.3}, additivity_fallback_signals={}, additivity_max_delta_ppm={:.3}",
         baseline.molecule_count,
         total_feat_mismatches,
         total_sig_mismatches,
         max_rounded_delta,
         max_unrounded_delta,
+        total_gnn_updated,
+        max_gnn_delta,
         total_additivity,
         max_additivity_delta,
     );
