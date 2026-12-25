@@ -4,6 +4,29 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [0.22.3]: 2026-12-25
+
+### Embedded-HOSE Disagreement Guard (`S2`) & `--hose-table` Exemption
+
+- **Embedded-Table-Only Student-*t*/Cauchy HOSE-vs-GNN Disagreement Guard (`crates/nmr-core/src/chem_analyt/nmr_predict.rs`):**
+  - Extracted `fuse_gnn_and_hose` to prevent rare discordant entries in the **embedded** `nmr_hose_v2.onmr` table from overriding an accurate GNN prediction in default `ensemble` mode (for example, `C=CC/N=C(\C)c1ccccc1` imine `CH3`: `41.7 ppm` [SD `25.0`, Rough] → `16.2 ppm` [SD `1.4`, Good, `gnn`]).
+  - For standardized discrepancy `z = |mu_gnn - mu_hose| / sqrt(sd_g^2 + var_h_eff)`: `z <= 1.0` keeps exact Spec 26 §3.1 inverse-variance fusion; `1.0 < z <= 4.0` applies C¹-smooth Cauchy/Student-*t*(ν=1) precision downweighting `w_rob = 1 / (1 + (z - 1)^2)` on `inv_h`; `z > 4.0` (or non-finite `z`) falls back discretely to `(gh.mu, sd_g_final, 0, ShiftSource::Gnn, None)`. `crates/nmr-core/data/nmr_gnn_v2.bin` is **byte-identical** (`a7907981...`).
+- **Explicit `--hose-table` Exemption:**
+  - Custom / user-supplied HOSE libraries passed via `--hose-table` (`opts.custom_hose.is_some()`) **bypass the guard completely** and keep exact `v0.22.2` inverse-variance fusion and disagreement-inflated SD (preserving verified lab library measurements; `chem_analyt_integration_tests::test_nmr_metal_and_ood_bypass_and_disagreement_inflation` passes untouched).
+- **Honest Scope & Limitations (Not a Broad Accuracy Gain):**
+  - On `Holdout C` (`250` mols, `5,370` ¹³C, `3,752` ¹H; 4,000-resample paired bootstrap), default `ensemble` ¹³C MAE moves `1.8622 → 1.8340 ppm` (`Δ = -0.0282`, 95% CI `[-0.0687, -0.0012]`, RMSE `3.5982 → 3.3128 ppm`), and ¹H is essentially unchanged (`0.1671 → 0.1670 ppm`). **About 88% (`87.8%`) of the `Holdout C` ¹³C MAE gain comes from just two gross-outlier atoms** (`-82.40` and `-50.55 ppm`; `-0.0034 ppm` without them), so this release should be understood as an **outlier-protection guard**, not a broad chemical-shift accuracy gain.
+  - On `inner_val_clean` (`3,482` records), only `4` ¹³C and `1` ¹H fused atoms exceed `z = 4.0` (lightly constrained cutoff), the `3` ¹H atoms with `z ∈ [3.0, 3.5)` degrade (`MAE 0.334 → 0.512 ppm`, HOSE closer `0.193` vs GNN `0.620`), and rejected atoms revert to GNN SD and can be overconfident on rare hard outliers (`PMC13608081_4` atom 1; `PMC13567447_2` atom 28 ¹H).
+- **Reproducibility, Spec & Fixture Updates:**
+  - Added parameterized `scripts/tune_s2_hose_guard.py` (strictly `inner_val_clean`, programmatically asserting the stated selection rule).
+  - Updated `docs/specs/26-clean-room-2d-chem-engine.md` §3.1, `docs/manual/05-nmr1d-multiplets-and-dosy.md`, and `crates/nmr-core/tests/fixtures/spec26_v0222_gnn_baseline.json` (`16` of `710` `ensemble` signals updated; `spec26_invariance_baseline.json` untouched).
+- **Review & Verified Pre-Release Gates:**
+  - `s2_hose_guard` R3 (`a53f5c8`): **`commit=GO, release=GO`**.
+  - Release `--workspace` (`nmr-gpu` run alone): **`164 suites, 1,794 passed, 0 failed, 9 ignored`**; `fmt`, native & `wasm32` `clippy -D warnings`, `build_docs_manual.py --check` (`15` pages, `431` links), `check_docs_cli_flags.py --check` (`1610` flags, `62` constants), `py_compile`, `Cargo.lock` internal crates only, and `0`-byte diff on `docs/specs/03-assignment.md` all exit `0`.
+  - Ubiquitin 5-seed `--realistic`: `WebGPU (Apple M5 Pro, Metal)` `acc=88.4% (243/275)`, `rec=70.2% (243/346)`, `HC_prec=95.8% (181/189)`, `hc_rec=52.3%`, `8.323 s`.
+  - `CISD3` (`BMRB 51439`) 5-seed (`real-benchmark`, raw Bruker FIDs): `standard=58.8% (94/160)` (`rec=36.9%`, `HC_prec=96.6% [57/59]`), `evo-graph=64.4% (103/160)` (`rec=40.4%`, `HC_prec=100.0% [59/59]`).
+
+---
+
 ## [0.22.2]: 2026-12-25
 
 ### `NMRexp` Co-Trained `1H`/`13C` `K=8` GNN Ensemble, Clean `M6` Calibration & `QM9-NMR` Provenance
