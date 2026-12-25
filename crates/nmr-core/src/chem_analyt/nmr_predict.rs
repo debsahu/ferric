@@ -2080,6 +2080,80 @@ fn predict_additivity_only(
     })
 }
 
+/// S2 HOSE-vs-GNN disagreement guard thresholds (tuned strictly on `inner_val_clean`,
+/// 3,482 non-peptide NMRShiftDB2 records excluding the 96 `NMRexp`-overlap keys).
+///
+/// Redescending Student-t / Cauchy M-estimation (Huber 1964; Lange, Little & Taylor 1989):
+/// given standardized discrepancy `z = |mu_gnn - mu_hose| / sqrt(sd_g^2 + var_h_eff)`:
+/// - `z <= HOSE_GUARD_Z_SAFE`: exact Spec 26 §3.1 inverse-variance fusion (`w_rob = 1.0`).
+/// - `HOSE_GUARD_Z_SAFE < z <= HOSE_GUARD_Z_REJECT`: C¹-smooth Cauchy/Student-t(ν=1)
+///   precision downweighting `w_rob = ν / (ν + (z - z_safe)^2)` on `inv_h`.
+/// - `z > HOSE_GUARD_Z_REJECT` (or non-finite): gross outlier rejection; falls back
+///   cleanly to `ShiftSource::Gnn` with `(gh.mu, sd_g_final, 0, None)`.
+const HOSE_GUARD_Z_SAFE: f64 = 1.0;
+const HOSE_GUARD_NU: f64 = 1.0;
+const HOSE_GUARD_Z_REJECT: f64 = 4.0;
+
+fn fuse_gnn_and_hose(
+    nucleus: NmrNucleus,
+    gh: GnnAtomHit,
+    hh: HoseLookupHit,
+    calib: NucleusCalib,
+    s_novel_mult: f64,
+    canon_sol: Option<&'static str>,
+) -> (f64, f64, usize, ShiftSource, Option<String>) {
+    let sd_g = (gh.sd * calib.gnn_sd_scale).clamp(1e-4, 100.0);
+    let sd_g_final = if gh.is_novel {
+        sd_g * s_novel_mult
+    } else {
+        sd_g
+    };
+    let var_g = sd_g * sd_g;
+    let var_h_eff =
+        empirical_bayes_hose_var(nucleus, hh.level, hh.sd_raw_ppm, hh.count).clamp(1e-6, 1e4);
+    let diff = gh.mu - hh.shift_ppm;
+    let z = diff.abs() / (var_g + var_h_eff).sqrt();
+
+    if !z.is_finite() || z > HOSE_GUARD_Z_REJECT {
+        return (gh.mu, sd_g_final, 0, ShiftSource::Gnn, None);
+    }
+
+    let w_rob = if z <= HOSE_GUARD_Z_SAFE {
+        1.0
+    } else {
+        let dz = z - HOSE_GUARD_Z_SAFE;
+        HOSE_GUARD_NU / (HOSE_GUARD_NU + dz * dz)
+    };
+
+    // Spec 26 §3.1 inverse-variance fusion with robust precision weight `w_rob` on HOSE.
+    let inv_g = 1.0 / var_g;
+    let inv_h = (1.0 / var_h_eff) * w_rob;
+    let denom = inv_g + inv_h;
+    let w_g = inv_g / denom;
+    let w_h = 1.0 - w_g;
+    let mu = w_g * gh.mu + w_h * hh.shift_ppm;
+    let sd_base = (1.0 / denom + calib.disagree_scale * w_g * w_h * diff * diff)
+        .max(1e-8)
+        .sqrt()
+        * calib.s_hose_hit;
+    let sd_final = if gh.is_novel {
+        sd_base * s_novel_mult
+    } else {
+        sd_base
+    };
+    (
+        mu,
+        sd_final,
+        hh.level,
+        ShiftSource::Ensemble,
+        if hh.from_solvent {
+            canon_sol.map(ToString::to_string)
+        } else {
+            None
+        },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_signals(
     _mol: &AnalytMol,
@@ -2215,37 +2289,7 @@ fn build_signals(
                 (add_mu, add_sd, 0, ShiftSource::Additivity, None)
             }
             (NmrPredictorMode::Ensemble, Some(gh), Some(hh)) => {
-                // Exact Spec 26 §3.1 inverse-variance fusion equation.
-                let sd_g = (gh.sd * calib.gnn_sd_scale).clamp(1e-4, 100.0);
-                let inv_g = 1.0 / (sd_g * sd_g);
-                let var_h_eff =
-                    empirical_bayes_hose_var(nucleus, hh.level, hh.sd_raw_ppm, hh.count);
-                let inv_h = 1.0 / var_h_eff.clamp(1e-6, 1e4);
-                let denom = inv_g + inv_h;
-                let w_g = inv_g / denom;
-                let w_h = 1.0 - w_g;
-                let mu = w_g * gh.mu + w_h * hh.shift_ppm;
-                let diff = gh.mu - hh.shift_ppm;
-                let sd_base = (1.0 / denom + calib.disagree_scale * w_g * w_h * diff * diff)
-                    .max(1e-8)
-                    .sqrt()
-                    * calib.s_hose_hit;
-                let sd_final = if gh.is_novel {
-                    sd_base * s_novel_mult
-                } else {
-                    sd_base
-                };
-                (
-                    mu,
-                    sd_final,
-                    hh.level,
-                    ShiftSource::Ensemble,
-                    if hh.from_solvent {
-                        canon_sol.map(ToString::to_string)
-                    } else {
-                        None
-                    },
-                )
+                fuse_gnn_and_hose(nucleus, gh, hh, calib, s_novel_mult, canon_sol)
             }
             (NmrPredictorMode::Ensemble, Some(gh), None) => {
                 let sd_g = (gh.sd * calib.gnn_sd_scale).clamp(1e-4, 100.0);
@@ -8825,3 +8869,207 @@ const RIDGE_WEIGHTS_H1ALDEHYDEALKYNECH: [f64; 152] = [
     0.000000, -0.573537, -0.090734, -0.088598, 1.012687, 0.000000, 0.145671, 0.000000, 0.000000,
     0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
 ];
+
+#[cfg(test)]
+mod s2_hose_guard_tests {
+    use super::*;
+
+    fn test_calib() -> NucleusCalib {
+        NucleusCalib {
+            gnn_sd_scale: 1.0,
+            disagree_scale: 1.92,
+            s_hose_hit: 0.964,
+            s_novel_ch: 1.136,
+            s_novel_xh: 1.136,
+        }
+    }
+
+    #[test]
+    fn concordant_hose_fusion_is_exact_inverse_variance() {
+        let calib = test_calib();
+        let gh = GnnAtomHit {
+            mu: 128.0,
+            sd: 1.2,
+            is_novel: false,
+        };
+        let hh = HoseLookupHit {
+            shift_ppm: 128.6,
+            sd_raw_ppm: 1.0,
+            count: 10,
+            level: 5,
+            from_solvent: true,
+        };
+        let var_h = empirical_bayes_hose_var(NmrNucleus::C13, hh.level, hh.sd_raw_ppm, hh.count);
+        let z = (gh.mu - hh.shift_ppm).abs() / (gh.sd * gh.sd + var_h).sqrt();
+        assert!(
+            z <= HOSE_GUARD_Z_SAFE,
+            "expected concordant z={z:.3} <= 1.0"
+        );
+
+        let inv_g = 1.0 / (gh.sd * gh.sd);
+        let inv_h = 1.0 / var_h;
+        let denom = inv_g + inv_h;
+        let w_g = inv_g / denom;
+        let w_h = 1.0 - w_g;
+        let exp_mu = w_g * gh.mu + w_h * hh.shift_ppm;
+        let exp_sd = (1.0 / denom
+            + calib.disagree_scale * w_g * w_h * (gh.mu - hh.shift_ppm).powi(2))
+        .sqrt()
+            * calib.s_hose_hit;
+
+        let (mu, sd, lv, src, sol) = fuse_gnn_and_hose(
+            NmrNucleus::C13,
+            gh,
+            hh,
+            calib,
+            calib.s_novel_ch,
+            Some("CDCl3"),
+        );
+        assert_eq!(src, ShiftSource::Ensemble);
+        assert_eq!(lv, 5);
+        assert_eq!(sol.as_deref(), Some("CDCl3"));
+        assert!((mu - exp_mu).abs() < 1e-12);
+        assert!((sd - exp_sd).abs() < 1e-12);
+    }
+
+    #[test]
+    fn moderate_disagreement_smoothly_downweights_hose() {
+        let calib = test_calib();
+        let gh = GnnAtomHit {
+            mu: 120.0,
+            sd: 1.0,
+            is_novel: false,
+        };
+        let hh = HoseLookupHit {
+            shift_ppm: 125.0,
+            sd_raw_ppm: 1.0,
+            count: 5,
+            level: 5,
+            from_solvent: false,
+        };
+        let var_h = empirical_bayes_hose_var(NmrNucleus::C13, hh.level, hh.sd_raw_ppm, hh.count);
+        let z = (gh.mu - hh.shift_ppm).abs() / (gh.sd * gh.sd + var_h).sqrt();
+        assert!(
+            z > HOSE_GUARD_Z_SAFE && z <= HOSE_GUARD_Z_REJECT,
+            "z={z:.3}"
+        );
+
+        // Compare against unguarded inverse-variance fusion.
+        let inv_g = 1.0 / (gh.sd * gh.sd);
+        let inv_h = 1.0 / var_h;
+        let unguarded_mu = (inv_g * gh.mu + inv_h * hh.shift_ppm) / (inv_g + inv_h);
+
+        let (mu, sd, lv, src, sol) =
+            fuse_gnn_and_hose(NmrNucleus::C13, gh, hh, calib, calib.s_novel_ch, None);
+        assert_eq!(src, ShiftSource::Ensemble);
+        assert_eq!(lv, 5);
+        assert_eq!(sol, None);
+        assert!(
+            (mu - gh.mu).abs() < (unguarded_mu - gh.mu).abs(),
+            "guarded mu={mu:.3} should stay closer to GNN={} than unguarded={unguarded_mu:.3}",
+            gh.mu
+        );
+        assert!(sd.is_finite() && sd > 0.0);
+    }
+
+    #[test]
+    fn gross_discordant_hose_falls_back_cleanly_to_gnn() {
+        let calib = test_calib();
+        let gh = GnnAtomHit {
+            mu: 16.2,
+            sd: 1.4,
+            is_novel: true,
+        };
+        let hh = HoseLookupHit {
+            shift_ppm: 70.1,
+            sd_raw_ppm: 1.2,
+            count: 2,
+            level: 6,
+            from_solvent: true,
+        };
+        let (mu, sd, lv, src, sol) = fuse_gnn_and_hose(
+            NmrNucleus::C13,
+            gh,
+            hh,
+            calib,
+            calib.s_novel_ch,
+            Some("CDCl3"),
+        );
+        assert_eq!(src, ShiftSource::Gnn);
+        assert_eq!(lv, 0);
+        assert_eq!(sol, None);
+        assert!((mu - gh.mu).abs() < 1e-12);
+        assert!((sd - gh.sd * calib.s_novel_ch).abs() < 1e-12);
+
+        // Non-finite HOSE shift also safely falls back to GNN.
+        let bad_hh = HoseLookupHit {
+            shift_ppm: f64::NAN,
+            ..hh
+        };
+        let (mu2, sd2, lv2, src2, sol2) = fuse_gnn_and_hose(
+            NmrNucleus::C13,
+            gh,
+            bad_hh,
+            calib,
+            calib.s_novel_ch,
+            Some("CDCl3"),
+        );
+        assert_eq!(src2, ShiftSource::Gnn);
+        assert_eq!(lv2, 0);
+        assert_eq!(sol2, None);
+        assert!((mu2 - gh.mu).abs() < 1e-12);
+        assert!((sd2 - gh.sd * calib.s_novel_ch).abs() < 1e-12);
+    }
+
+    #[test]
+    fn imine_ch3_rejects_discordant_hose_end_to_end() {
+        let omol = crate::chem_mol::parse_smiles(r"C=CC/N=C(\C)c1ccccc1").expect("parse imine");
+        let mol = AnalytMol::from(&omol);
+        let gnn_pred = predict_nmr_with_options(
+            &mol,
+            NmrNucleus::C13,
+            Some("CDCl3"),
+            &NmrPredictOptions {
+                mode: NmrPredictorMode::GnnOnly,
+                custom_hose: None,
+                custom_gnn: None,
+            },
+        );
+        let ens_pred = predict_nmr_with_options(
+            &mol,
+            NmrNucleus::C13,
+            Some("CDCl3"),
+            &NmrPredictOptions {
+                mode: NmrPredictorMode::Ensemble,
+                custom_hose: None,
+                custom_gnn: None,
+            },
+        );
+        let gnn_ch3 = gnn_pred
+            .signals
+            .iter()
+            .find(|s| s.group_label == "CH3")
+            .expect("GNN CH3 signal");
+        let ens_ch3 = ens_pred
+            .signals
+            .iter()
+            .find(|s| s.group_label == "CH3")
+            .expect("Ensemble CH3 signal");
+        assert_eq!(ens_ch3.source, ShiftSource::Gnn);
+        assert_eq!(ens_ch3.sphere_level, 0);
+        assert_eq!(ens_ch3.solvent, None);
+        assert!(
+            (ens_ch3.shift_ppm - gnn_ch3.shift_ppm).abs() < 1e-9,
+            "expected CH3 to yield cleanly to GNN ({:.3}), got {:.3}",
+            gnn_ch3.shift_ppm,
+            ens_ch3.shift_ppm
+        );
+        assert!(
+            (ens_ch3.sd_ppm - gnn_ch3.sd_ppm).abs() < 1e-9,
+            "expected CH3 SD to match GNN ({:.3}), got {:.3}",
+            gnn_ch3.sd_ppm,
+            ens_ch3.sd_ppm
+        );
+        assert!((ens_ch3.shift_ppm - 16.2).abs() < 0.5);
+    }
+}

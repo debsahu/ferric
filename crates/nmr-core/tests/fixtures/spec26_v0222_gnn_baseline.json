@@ -554,9 +554,9 @@
           "atoms": [
             3
           ],
-          "shift_ppm": 29.442504457741425,
+          "shift_ppm": 29.44416923310425,
           "nuclei": 1,
-          "sd_ppm": 0.4015404615226587,
+          "sd_ppm": 0.39183244185529564,
           "sphere_level": 6,
           "source": "ensemble",
           "hose_hash": "ee789e13"
@@ -1371,9 +1371,9 @@
             7,
             9
           ],
-          "shift_ppm": 7.7621248393852875,
+          "shift_ppm": 7.762172590525783,
           "nuclei": 4,
-          "sd_ppm": 0.07360840056452607,
+          "sd_ppm": 0.07360013154104172,
           "sphere_level": 6,
           "source": "ensemble",
           "hose_hash": "0c02ed38"
@@ -1544,9 +1544,9 @@
             9,
             13
           ],
-          "shift_ppm": 8.036037498564948,
+          "shift_ppm": 8.005681434382137,
           "nuclei": 4,
-          "sd_ppm": 0.1515427313565685,
+          "sd_ppm": 0.12866086985055025,
           "sphere_level": 6,
           "source": "ensemble",
           "hose_hash": "40bbbb0f"
@@ -1751,9 +1751,9 @@
             2,
             12
           ],
-          "shift_ppm": 8.47097611236234,
+          "shift_ppm": 8.526643470394008,
           "nuclei": 2,
-          "sd_ppm": 0.21863219055844674,
+          "sd_ppm": 0.2155231203983514,
           "sphere_level": 6,
           "source": "ensemble",
           "hose_hash": "637ea5ad"
@@ -1763,9 +1763,9 @@
             5,
             9
           ],
-          "shift_ppm": 8.007718832990097,
+          "shift_ppm": 7.950517997845756,
           "nuclei": 2,
-          "sd_ppm": 0.19095159210953797,
+          "sd_ppm": 0.15213209213529316,
           "sphere_level": 6,
           "source": "ensemble",
           "hose_hash": "40bbbb0f"
@@ -1911,9 +1911,9 @@
             3,
             13
           ],
-          "shift_ppm": 130.9964138212161,
+          "shift_ppm": 130.97985038429172,
           "nuclei": 2,
-          "sd_ppm": 1.0760800233661305,
+          "sd_ppm": 1.0624532898155779,
           "sphere_level": 6,
           "source": "ensemble",
           "hose_hash": "767cda8c"
@@ -2090,9 +2090,9 @@
           "atoms": [
             11
           ],
-          "shift_ppm": 8.927924069524966,
+          "shift_ppm": 8.92910093878132,
           "nuclei": 1,
-          "sd_ppm": 0.28431101651658697,
+          "sd_ppm": 0.2832363799572498,
           "sphere_level": 6,
           "source": "ensemble",
           "hose_hash": "6834bd9b"
@@ -2391,9 +2391,9 @@
           "atoms": [
             11
           ],
-          "shift_ppm": 125.88800447111095,
+          "shift_ppm": 125.87913556136243,
           "nuclei": 1,
-          "sd_ppm": 1.5549713067657902,
+          "sd_ppm": 1.550075776852561,
           "sphere_level": 6,
           "source": "ensemble",
           "hose_hash": "c247200d"
@@ -2481,9 +2481,9 @@
             1,
             5
           ],
-          "shift_ppm": 7.276816089551716,
+          "shift_ppm": 7.272284016733637,
           "nuclei": 2,
-          "sd_ppm": 0.09569307612088646,
+          "sd_ppm": 0.09185177497116356,
           "sphere_level": 6,
           "source": "ensemble",
           "hose_hash": "77df5f23"
@@ -2555,9 +2555,9 @@
             1,
             5
           ],
-          "shift_ppm": 123.47200776042445,
+          "shift_ppm": 123.47149991067285,
           "nuclei": 2,
-          "sd_ppm": 0.5741096329861697,
+          "sd_ppm": 0.5724858071289486,
           "sphere_level": 6,
           "source": "ensemble",
           "hose_hash": "45b08ea9"
@@ -4489,9 +4489,9 @@
           "atoms": [
             6
           ],
-          "shift_ppm": 7.527906294588341,
+          "shift_ppm": 7.538737599668493,
           "nuclei": 1,
-          "sd_ppm": 0.1115089740294405,
+          "sd_ppm": 0.09217521349691718,
           "sphere_level": 4,
           "source": "ensemble",
           "hose_hash": "bffed368"
@@ -4500,9 +4500,9 @@
           "atoms": [
             7
           ],
-          "shift_ppm": 7.289664200133565,
+          "shift_ppm": 7.293664663437474,
           "nuclei": 1,
-          "sd_ppm": 0.12162560901805874,
+          "sd_ppm": 0.1142245254931685,
           "sphere_level": 4,
           "source": "ensemble",
           "hose_hash": "5c068008"
@@ -4691,9 +4691,9 @@
           "atoms": [
             7
           ],
-          "shift_ppm": 125.29539129881725,
+          "shift_ppm": 125.33519404142554,
           "nuclei": 1,
-          "sd_ppm": 1.1173277771972834,
+          "sd_ppm": 0.9430693312126948,
           "sphere_level": 4,
           "source": "ensemble",
           "hose_hash": "3849feb2"
@@ -4836,9 +4836,9 @@
             6,
             9
           ],
-          "shift_ppm": 6.668424468915686,
+          "shift_ppm": 6.668424525205355,
           "nuclei": 2,
-          "sd_ppm": 0.10674859613043518,
+          "sd_ppm": 0.10674790819835832,
           "sphere_level": 6,
           "source": "ensemble",
           "hose_hash": "4156009e"
@@ -4847,9 +4847,9 @@
           "atoms": [
             0
           ],
-          "shift_ppm": 2.031086260309691,
+          "shift_ppm": 2.0310838638421704,
           "nuclei": 3,
-          "sd_ppm": 0.16569351044179123,
+          "sd_ppm": 0.16566467393457007,
           "sphere_level": 6,
           "source": "ensemble",
           "hose_hash": "d50d65ee"
@@ -5791,9 +5791,9 @@
           "atoms": [
             6
           ],
-          "shift_ppm": 129.62249709135497,
+          "shift_ppm": 129.78919068564983,
           "nuclei": 1,
-          "sd_ppm": 1.4206362149660043,
+          "sd_ppm": 1.192392694325937,
           "sphere_level": 6,
           "source": "ensemble",
           "hose_hash": "9917e2c6"
