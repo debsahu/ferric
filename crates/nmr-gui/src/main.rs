@@ -253,9 +253,9 @@ use nmr_gui::{
         f2_ppm_to_screen_x, infer_2d_spectrum_nuclei, infer_3d_cube_nuclei,
         paint_f1_marginal_strip, paint_f2_marginal_strip, paint_icon, render_workbook_sidebar,
         trace_1d_nucleus, ActiveWorkbookSelection, CanvasTheme2D, Cube3dSliceState,
-        CubePlaneOrientation, PlanePeakVisibility, ToolMode2d, WorkbookIcon, WorkbookPageRef,
-        WorkbookSidebarAction, WorkbookState, WorkbookStudioKind, CONTOUR_SCROLL_STEP_RATIO,
-        MARGINAL_2D_STRIP_PX,
+        CubePlaneOrientation, DataOrigin, PlanePeakVisibility, ToolMode2d, WorkbookIcon,
+        WorkbookPageRef, WorkbookSidebarAction, WorkbookState, WorkbookStudioKind,
+        CONTOUR_SCROLL_STEP_RATIO, MARGINAL_2D_STRIP_PX,
     },
     workflow_bar::{
         draw_workflow_stepper, render_responsive_workbench, HostWorkspaceMode, MobileChemTab,
@@ -1702,7 +1702,7 @@ impl ChemBackendAdapter for CoreChemBackendAdapter {
     }
 }
 
-type Peaks2dDragSnapshot = (Vec<Peak>, BTreeMap<(i64, i64), String>);
+type Peaks2dDragSnapshot = (Vec<Peak>, BTreeMap<(i64, i64), String>, DataOrigin);
 
 #[derive(Clone, Debug)]
 enum AppUndoPayload {
@@ -1710,10 +1710,11 @@ enum AppUndoPayload {
     SessionCommand,
     /// Reversible command executed on `McpBridgeState`.
     McpCommand,
-    /// Full 2D peaks + custom labels snapshot (drag-move, parabolic snap, box-pick, auto-pick).
+    /// Full 2D peaks + custom labels + provenance snapshot (drag-move, parabolic snap, box-pick, auto-pick).
     Peaks2dSnapshot {
         peaks: Vec<Peak>,
         labels: BTreeMap<(i64, i64), String>,
+        peaks_origin: DataOrigin,
     },
     /// 3D cube peaks snapshot on `pages_2d[page_idx]`.
     Peaks3dSnapshot {
@@ -1738,14 +1739,6 @@ enum AppUndoPayload {
 
 #[cfg(target_arch = "wasm32")]
 type PendingRemoteProjectSlot = Arc<std::sync::Mutex<Option<Result<(String, Vec<u8>), String>>>>;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum DataOrigin {
-    #[default]
-    User,
-    Demo,
-    Simulated,
-}
 
 struct NmrWorkbenchApp {
     workspace_mode: WorkspaceMode,
@@ -1814,6 +1807,9 @@ struct NmrWorkbenchApp {
     reference_origin: DataOrigin,
     pred_ref_origin: DataOrigin,
     peaks_origin: DataOrigin,
+    hsqc_origin: DataOrigin,
+    cubes_3d_origin: DataOrigin,
+    c13_picked_origin: DataOrigin,
     peaks_are_simulated: bool,
     is_demo_sequence: bool,
     loaded_xeasy_prot: Option<nmr_core::xeasy_io::ProtList>,
@@ -3659,6 +3655,9 @@ impl Default for NmrWorkbenchApp {
             reference_origin: DataOrigin::User,
             pred_ref_origin: DataOrigin::User,
             peaks_origin: DataOrigin::User,
+            hsqc_origin: DataOrigin::User,
+            cubes_3d_origin: DataOrigin::User,
+            c13_picked_origin: DataOrigin::User,
             peaks_are_simulated: false,
             is_demo_sequence: false,
             loaded_xeasy_prot: None,
@@ -4436,6 +4435,7 @@ impl NmrWorkbenchApp {
         let snap = AppUndoPayload::Peaks2dSnapshot {
             peaks: self.peaks.clone(),
             labels: self.peak_2d_labels.clone(),
+            peaks_origin: self.peaks_origin,
         };
         let _ = self.undo_journal.record(UndoOrigin::User, label, snap);
     }
@@ -4601,15 +4601,22 @@ impl NmrWorkbenchApp {
                         return;
                     }
                 }
-                AppUndoPayload::Peaks2dSnapshot { peaks, labels } => {
+                AppUndoPayload::Peaks2dSnapshot {
+                    peaks,
+                    labels,
+                    peaks_origin,
+                } => {
                     let cur_peaks = std::mem::replace(&mut self.peaks, peaks);
                     let cur_labels = std::mem::replace(&mut self.peak_2d_labels, labels);
+                    let cur_origin = self.peaks_origin;
+                    self.set_peaks_origin(peaks_origin);
                     self.sync_2d_peaks_after_edit();
                     self.save_live_2d_into_workbook();
                     self.status_msg = format!("Undo: {}", entry.label);
                     entry.payload = AppUndoPayload::Peaks2dSnapshot {
                         peaks: cur_peaks,
                         labels: cur_labels,
+                        peaks_origin: cur_origin,
                     };
                     self.undo_journal.push_redo(entry);
                     return;
@@ -4768,15 +4775,22 @@ impl NmrWorkbenchApp {
                         return;
                     }
                 }
-                AppUndoPayload::Peaks2dSnapshot { peaks, labels } => {
+                AppUndoPayload::Peaks2dSnapshot {
+                    peaks,
+                    labels,
+                    peaks_origin,
+                } => {
                     let cur_peaks = std::mem::replace(&mut self.peaks, peaks);
                     let cur_labels = std::mem::replace(&mut self.peak_2d_labels, labels);
+                    let cur_origin = self.peaks_origin;
+                    self.set_peaks_origin(peaks_origin);
                     self.sync_2d_peaks_after_edit();
                     self.save_live_2d_into_workbook();
                     self.status_msg = format!("Redo: {}", entry.label);
                     entry.payload = AppUndoPayload::Peaks2dSnapshot {
                         peaks: cur_peaks,
                         labels: cur_labels,
+                        peaks_origin: cur_origin,
                     };
                     self.undo_journal.push_undo_after_redo(entry);
                     return;
@@ -5102,8 +5116,9 @@ impl NmrWorkbenchApp {
         }
         self.reference = None;
         self.reference_origin = DataOrigin::User;
-        self.peaks.clear();
-        self.set_peaks_origin(DataOrigin::User);
+        self.clear_peaks();
+        self.hsqc_origin = DataOrigin::User;
+        self.cubes_3d_origin = DataOrigin::User;
         self.truth = None;
         self.systems.clear();
         self.u_mat = None;
@@ -5113,7 +5128,7 @@ impl NmrWorkbenchApp {
         self.pred_ref_origin = DataOrigin::User;
         self.pred_conf.clear();
         self.pred_ambiguity_codes.clear();
-        self.c13_picked_dataset = None;
+        self.set_c13_picked(None, DataOrigin::User);
         self.propensity_report = None;
         self.metrics = None;
         self.qc_report = None;
@@ -5638,10 +5653,17 @@ impl NmrWorkbenchApp {
             ..SpectrumRenderConfig::default()
         };
         let hsqc = render_hsqc_2d(&self.peaks, &rcfg);
+        let spec_origin = self.peaks_origin;
         self.hsqc_arc = Arc::new(hsqc.data.clone());
         self.hsqc_gen = self.hsqc_gen.wrapping_add(1);
         self.workbook
             .set_single_2d_page("15N-HSQC", hsqc.clone(), true);
+        if let Some(pg) = self.workbook.pages_2d.get_mut(0) {
+            pg.spec_origin = spec_origin;
+            pg.peaks_origin = spec_origin;
+        }
+        self.hsqc_origin = spec_origin;
+        self.cubes_3d_origin = spec_origin;
         self.hsqc_spec = Some(hsqc);
         self.clear_named_3d_slots();
         if self.peaks.iter().any(|p| p.exp == "HNCACB") {
@@ -5740,6 +5762,8 @@ impl NmrWorkbenchApp {
 
         if self.peaks != self.session.state.peaks {
             self.peaks = self.session.state.peaks.clone();
+            let restored = Self::data_origin_from_opt(self.session.state.peaks_origin.as_deref());
+            self.set_peaks_origin(restored);
             self.rebuild_systems_and_matrices();
         } else if !self.sequence.is_empty() && !self.systems.is_empty() {
             let locked = self.session.state.locked_assignments_vec();
@@ -7121,17 +7145,60 @@ impl NmrWorkbenchApp {
     fn set_peaks_origin(&mut self, origin: DataOrigin) {
         self.peaks_origin = origin;
         self.peaks_are_simulated = origin == DataOrigin::Simulated;
+        self.session.state.peaks_origin = Self::data_origin_to_opt(origin);
+    }
+
+    fn set_peaks(&mut self, peaks: Vec<Peak>, origin: DataOrigin) {
+        self.peaks = peaks;
+        self.set_peaks_origin(origin);
+        self.session.state.peaks = self.peaks.clone();
+    }
+
+    fn clear_peaks(&mut self) {
+        self.set_peaks(Vec::new(), DataOrigin::User);
+    }
+
+    fn set_c13_picked(&mut self, ds: Option<C13PickedDataset>, origin: DataOrigin) {
+        self.c13_picked_dataset = ds;
+        self.c13_picked_origin = if self.c13_picked_dataset.is_some() {
+            origin
+        } else {
+            DataOrigin::User
+        };
+    }
+
+    fn active_2d_origin(&self) -> DataOrigin {
+        if let Some(pg) = self.workbook.pages_2d.get(self.workbook.active_2d_idx) {
+            if pg.is_demo {
+                return DataOrigin::Demo;
+            }
+            return pg.spec_origin;
+        }
+        self.hsqc_origin
     }
 
     fn current_shift_origin(&self) -> DataOrigin {
-        if self.sequence_origin == DataOrigin::Demo || self.reference_origin == DataOrigin::Demo {
+        if self.sequence_origin == DataOrigin::Demo
+            || self.reference_origin == DataOrigin::Demo
+            || self.peaks_origin == DataOrigin::Demo
+            || self.c13_picked_origin == DataOrigin::Demo
+        {
             DataOrigin::Demo
         } else {
             DataOrigin::User
         }
     }
 
+    fn clear_demo_c13_if_present(&mut self) {
+        if self.c13_picked_origin == DataOrigin::Demo {
+            self.set_c13_picked(None, DataOrigin::User);
+        }
+    }
+
     fn clear_demo_shifts_if_present(&mut self) {
+        let had_demo = self.reference_origin == DataOrigin::Demo
+            || self.pred_ref_origin == DataOrigin::Demo
+            || self.sequence_origin == DataOrigin::Demo;
         if self.reference_origin == DataOrigin::Demo {
             self.reference = None;
             self.truth = None;
@@ -7143,6 +7210,11 @@ impl NmrWorkbenchApp {
             self.pred_conf.clear();
             self.pred_ambiguity_codes.clear();
             self.assign_res = None;
+        }
+        if had_demo {
+            self.session.state.assignments.clear();
+            self.session.state.locked_residues.clear();
+            self.session.state.confirmed_links.clear();
         }
     }
 
@@ -7160,7 +7232,12 @@ impl NmrWorkbenchApp {
         if self.pred_ref.is_some() {
             self.pred_ref_origin = DataOrigin::Demo;
         }
-        self.set_peaks_origin(DataOrigin::Simulated);
+        self.set_peaks_origin(DataOrigin::Demo);
+        self.hsqc_origin = DataOrigin::Demo;
+        self.cubes_3d_origin = DataOrigin::Demo;
+        if self.c13_picked_dataset.is_some() {
+            self.c13_picked_origin = DataOrigin::Demo;
+        }
         self.loaded_xeasy_prot = None;
         self.loaded_xeasy_peak_lists.clear();
     }
@@ -7206,9 +7283,12 @@ impl NmrWorkbenchApp {
             pg.num_levels = self.contour_levels;
             pg.show_negative = self.show_negative;
             pg.ppm_nudge = self.primary_ppm_nudge;
+            pg.spec_origin = self.hsqc_origin;
             pg.peaks = self.peaks.clone();
+            pg.peaks_origin = self.peaks_origin;
             pg.peak_2d_labels = self.peak_2d_labels.clone();
             pg.c13_picked_dataset = self.c13_picked_dataset.clone();
+            pg.c13_origin = self.c13_picked_origin;
             pg.water_undo_2d = self.water_undo_2d.clone();
             pg.zoom_history = self.workbook.two_d.zoom_history.clone();
             pg.pick_diagonal = self.workbook.two_d.pick_diagonal;
@@ -7285,9 +7365,14 @@ impl NmrWorkbenchApp {
         self.contour_factor = pg.level_factor;
         self.contour_levels = pg.num_levels;
         self.show_negative = pg.show_negative;
-        self.peaks = pg.peaks;
+        self.hsqc_origin = if pg.is_demo {
+            DataOrigin::Demo
+        } else {
+            pg.spec_origin
+        };
+        self.set_peaks(pg.peaks, pg.peaks_origin);
         self.peak_2d_labels = pg.peak_2d_labels;
-        self.c13_picked_dataset = pg.c13_picked_dataset;
+        self.set_c13_picked(pg.c13_picked_dataset, pg.c13_origin);
         self.water_undo_2d = pg.water_undo_2d;
         self.workbook.two_d.zoom_history = pg.zoom_history;
         self.workbook.two_d.pick_diagonal = pg.pick_diagonal;
@@ -7757,8 +7842,8 @@ impl NmrWorkbenchApp {
                 self.sidechain_ribbon_state
                     .sync_inferred_variants_from_reference(&ref_data);
                 self.reference = Some(ref_data);
-                self.c13_picked_dataset = None;
-                self.peaks = suite.peaks;
+                self.set_c13_picked(None, DataOrigin::User);
+                self.set_peaks(suite.peaks, DataOrigin::Demo);
                 self.truth = Some(suite.truth);
                 self.assign_res = None;
                 self.pred_ref = None;
@@ -7911,10 +7996,9 @@ impl NmrWorkbenchApp {
             .sync_inferred_variants_from_reference(&ref_data);
         self.reference = Some(ref_data);
         self.reference_origin = DataOrigin::User;
-        self.c13_picked_dataset = None;
-        self.peaks = peaks;
+        self.set_c13_picked(None, DataOrigin::User);
+        self.set_peaks(peaks, DataOrigin::Simulated);
         self.truth = Some(truth);
-        self.set_peaks_origin(DataOrigin::Simulated);
         self.mark_user_sequence_loaded(true);
         self.assign_res = None;
         self.pred_ref = None;
@@ -7980,12 +8064,17 @@ impl NmrWorkbenchApp {
                 self.hsqc_arc = Arc::new(cubes.con_2d.data.clone());
                 self.hsqc_gen = self.hsqc_gen.wrapping_add(1);
                 self.hsqc_spec = Some(cubes.con_2d);
+                self.hsqc_origin = DataOrigin::Simulated.merge(self.reference_origin);
                 self.reset_view_to_spec();
-                self.c13_picked_dataset = Some(C13PickedDataset {
-                    con_roots,
-                    caco_peaks,
-                    strip_peaks,
-                });
+                let c13_orig = DataOrigin::Simulated.merge(self.reference_origin);
+                self.set_c13_picked(
+                    Some(C13PickedDataset {
+                        con_roots,
+                        caco_peaks,
+                        strip_peaks,
+                    }),
+                    c13_orig,
+                );
             }
         }
 
@@ -8623,12 +8712,11 @@ impl NmrWorkbenchApp {
                         self.clear_joint_route_state();
                         self.reference = None;
                         self.truth = None;
-                        self.mark_demo_sequence_loaded();
                         self.sequence = seq;
                         self.seq_ids = seq_ids;
-                        self.peaks = ds.hn_peaks;
-                        self.set_peaks_origin(DataOrigin::Simulated);
-                        self.c13_picked_dataset = Some(ds.c13_dataset);
+                        self.set_peaks(ds.hn_peaks, DataOrigin::Demo);
+                        self.set_c13_picked(Some(ds.c13_dataset), DataOrigin::Demo);
+                        self.mark_demo_sequence_loaded();
                         self.regime_kind = GuiRegimeKind::IdpJoint;
                         self.assign_setup_drawer.regime = AssignProteinRegime::IdpJoint;
                         self.rebuild_systems_and_matrices();
@@ -9440,10 +9528,10 @@ impl NmrWorkbenchApp {
                         self.assign_res = None;
                         self.truth = None;
                         self.metrics = None;
-                        self.peaks = self.session.state.peaks.clone();
+                        self.set_c13_picked(None, DataOrigin::User);
                         let restored_peaks_origin =
                             Self::data_origin_from_opt(self.session.state.peaks_origin.as_deref());
-                        self.set_peaks_origin(restored_peaks_origin);
+                        self.set_peaks(self.session.state.peaks.clone(), restored_peaks_origin);
                         self.sequence = self.session.state.sequence.clone();
                         self.seq_ids = self.session.state.seq_ids.clone();
                         self.mark_user_sequence_loaded(true);
@@ -9476,9 +9564,9 @@ impl NmrWorkbenchApp {
                         self.reference = Some(r.clone());
                         self.reference_origin = DataOrigin::User;
                         if !nef_pks.is_empty() {
-                            self.peaks = nef_pks;
+                            self.clear_demo_c13_if_present();
+                            self.set_peaks(nef_pks, DataOrigin::User);
                             self.truth = None;
-                            self.set_peaks_origin(DataOrigin::User);
                             self.metrics = None;
                             self.regenerate_synthetic_spectra();
                             self.sync_session_from_app_fresh(&doc.project_name);
@@ -9541,9 +9629,9 @@ impl NmrWorkbenchApp {
                 Ok(pks) => {
                     self.clear_joint_route_state();
                     self.clear_demo_shifts_if_present();
-                    self.peaks = pks;
+                    self.clear_demo_c13_if_present();
+                    self.set_peaks(pks, DataOrigin::User);
                     self.truth = None;
-                    self.set_peaks_origin(DataOrigin::User);
                     self.loaded_xeasy_peak_lists.clear();
                     self.metrics = None;
                     self.regenerate_synthetic_spectra();
@@ -9560,7 +9648,8 @@ impl NmrWorkbenchApp {
                         let n_con = ds.con_roots.len();
                         let n_strip = ds.strip_peaks.len();
                         self.clear_joint_route_state();
-                        self.c13_picked_dataset = Some(ds);
+                        self.clear_demo_shifts_if_present();
+                        self.set_c13_picked(Some(ds), DataOrigin::User);
                         self.regime_kind = GuiRegimeKind::Idp13C;
                         self.workspace_mode = WorkspaceMode::ProteinNmr;
                         if !self.sequence.is_empty() {
@@ -9602,18 +9691,14 @@ impl NmrWorkbenchApp {
     fn apply_parsed_sequence(&mut self, seq: Vec<String>, ids: Vec<i32>, status_msg: String) {
         self.clear_joint_route_state();
         let was_demo_seq = self.sequence_origin == DataOrigin::Demo;
+        let seq_changed = self.sequence != seq || self.seq_ids != ids;
         self.clear_demo_shifts_if_present();
-        // If replacing the built-in demo sequence and the user has NOT loaded measured peaks,
-        // clear the demo's simulated peaks so subsequent assignment cannot assign ubiquitin peaks
-        // onto the user's new sequence.
-        if was_demo_seq && self.peaks_origin != DataOrigin::User {
-            self.peaks.clear();
-            self.truth = None;
-            self.metrics = None;
-            self.systems.clear();
-            self.u_mat = None;
-            self.p_mat = None;
-            self.set_peaks_origin(DataOrigin::User);
+        // Always clear stale session assignments when replacing the demo sequence or changing
+        // residue numbering/sequence so saved sessions never carry demo shifts under a user
+        // sequence (R8 B5). Demo peaks keep their `DataOrigin::Demo` tag and are NOT deleted
+        // here so re-assigning with an updated sequence still sees the loaded spectrum peaks.
+        if was_demo_seq || seq_changed {
+            self.session.state.assignments.clear();
         }
         self.sequence = seq;
         self.seq_ids = ids;
@@ -9688,6 +9773,7 @@ impl NmrWorkbenchApp {
         );
         self.workbook.active_2d_idx = new_idx;
         self.hsqc_spec = Some(spec);
+        self.hsqc_origin = DataOrigin::User;
         self.sync_overlay_layers_from_workbook();
         self.reset_view_to_spec();
         self.workspace_mode = WorkspaceMode::ProteinNmr;
@@ -9702,10 +9788,13 @@ impl NmrWorkbenchApp {
                     ..C13PickerConfig::default()
                 };
                 let con_roots = pick_con_2d(sp, &pcfg);
-                self.c13_picked_dataset = Some(C13PickedDataset {
-                    con_roots,
-                    ..C13PickedDataset::default()
-                });
+                self.set_c13_picked(
+                    Some(C13PickedDataset {
+                        con_roots,
+                        ..C13PickedDataset::default()
+                    }),
+                    DataOrigin::User,
+                );
                 self.sync_con_roots_to_peaks();
             }
         } else {
@@ -10011,9 +10100,12 @@ impl NmrWorkbenchApp {
                 pg.peak_2d_labels = lbls_2d;
             }
             if compat_indices.contains(&self.workbook.active_2d_idx) {
-                let pg = &self.workbook.pages_2d[self.workbook.active_2d_idx];
-                self.peaks = pg.peaks.clone();
-                self.peak_2d_labels = pg.peak_2d_labels.clone();
+                let (pks, orig, lbls) = {
+                    let pg = &self.workbook.pages_2d[self.workbook.active_2d_idx];
+                    (pg.peaks.clone(), pg.peaks_origin, pg.peak_2d_labels.clone())
+                };
+                self.set_peaks(pks, orig);
+                self.peak_2d_labels = lbls;
                 self.workbook.two_d.selected_peak_idx = None;
             }
         } else if let Some(ref ref_sp) = apo_spec_opt {
@@ -10219,9 +10311,9 @@ impl NmrWorkbenchApp {
                 Ok(pks) => {
                     self.clear_joint_route_state();
                     self.clear_demo_shifts_if_present();
-                    self.peaks = pks;
+                    self.clear_demo_c13_if_present();
+                    self.set_peaks(pks, DataOrigin::User);
                     self.truth = None;
-                    self.set_peaks_origin(DataOrigin::User);
                     self.loaded_xeasy_peak_lists.clear();
                     self.metrics = None;
                     self.regenerate_synthetic_spectra();
@@ -10237,7 +10329,8 @@ impl NmrWorkbenchApp {
                             let n_con = ds.con_roots.len();
                             let n_strip = ds.strip_peaks.len();
                             self.clear_joint_route_state();
-                            self.c13_picked_dataset = Some(ds);
+                            self.clear_demo_shifts_if_present();
+                            self.set_c13_picked(Some(ds), DataOrigin::User);
                             self.regime_kind = GuiRegimeKind::Idp13C;
                             self.workspace_mode = WorkspaceMode::ProteinNmr;
                             self.status_msg = format!(
@@ -10384,6 +10477,7 @@ impl NmrWorkbenchApp {
             return;
         };
         self.record_2d_peaks_snapshot("Auto-pick 2D peaks");
+        let spec_origin = self.active_2d_origin();
         if nuc_x == "13C" && nuc_y == "15N" {
             let pcfg = C13PickerConfig {
                 snr_2d: self.picker_snr,
@@ -10399,9 +10493,16 @@ impl NmrWorkbenchApp {
                 .iter()
                 .filter(|r| r.is_proline_imino_region)
                 .count();
+            let had_ds = self.c13_picked_dataset.is_some();
+            let prev_c13_origin = self.c13_picked_origin;
             let mut ds = self.c13_picked_dataset.take().unwrap_or_default();
             ds.con_roots = con_roots;
-            self.c13_picked_dataset = Some(ds);
+            let next_c13_origin = if had_ds && !ds.strip_peaks.is_empty() {
+                prev_c13_origin.merge(spec_origin)
+            } else {
+                spec_origin
+            };
+            self.set_c13_picked(Some(ds), next_c13_origin);
             self.sync_con_roots_to_peaks();
             self.workbook.two_d.show_peak_table = true;
             self.regime_kind = GuiRegimeKind::Idp13C;
@@ -10413,8 +10514,7 @@ impl NmrWorkbenchApp {
         if !(nuc_x == "1H" && (nuc_y == "15N" || nuc_y == "13C")) {
             let picked = self.pick_generic_2d_crosspeaks(&spec, self.picker_snr);
             let n_picked = picked.len();
-            self.peaks = picked;
-            self.session.state.peaks = self.peaks.clone();
+            self.set_peaks(picked, spec_origin);
             self.workbook.two_d.selected_peak_idx = None;
             self.workbook.two_d.show_peak_table = true;
             self.systems.clear();
@@ -10475,14 +10575,19 @@ impl NmrWorkbenchApp {
         // Keep existing triple-resonance peaks while replacing 2D roots
         let root_exp = if nuc_y == "13C" { "C13HSQC" } else { "HSQC" };
         let mut combined = picked;
-        combined.extend(
-            self.peaks
-                .iter()
-                .filter(|p| p.exp != root_exp && p.c.is_some())
-                .cloned(),
-        );
-        self.peaks = combined;
-        self.session.state.peaks = self.peaks.clone();
+        let kept_3d: Vec<Peak> = self
+            .peaks
+            .iter()
+            .filter(|p| p.exp != root_exp && p.c.is_some())
+            .cloned()
+            .collect();
+        let next_origin = if kept_3d.is_empty() {
+            spec_origin
+        } else {
+            spec_origin.merge(self.peaks_origin)
+        };
+        combined.extend(kept_3d);
+        self.set_peaks(combined, next_origin);
         self.workbook.two_d.selected_peak_idx = None;
         self.workbook.two_d.show_peak_table = true;
         self.truth = None;
@@ -10517,9 +10622,19 @@ impl NmrWorkbenchApp {
                 volume: Some(r.volume),
             })
             .collect();
-        out.extend(self.peaks.iter().filter(|p| p.c.is_some()).cloned());
-        self.peaks = out;
-        self.session.state.peaks = self.peaks.clone();
+        let kept_3d: Vec<Peak> = self
+            .peaks
+            .iter()
+            .filter(|p| p.c.is_some())
+            .cloned()
+            .collect();
+        let next_origin = if kept_3d.is_empty() {
+            self.c13_picked_origin
+        } else {
+            self.c13_picked_origin.merge(self.peaks_origin)
+        };
+        out.extend(kept_3d);
+        self.set_peaks(out, next_origin);
     }
 
     fn sync_2d_peaks_after_edit(&mut self) {
@@ -10561,7 +10676,8 @@ impl NmrWorkbenchApp {
                     .map(|(i, _)| i);
             }
             ds.con_roots = new_con;
-            self.c13_picked_dataset = Some(ds);
+            let next_c13_origin = self.c13_picked_origin.merge(self.peaks_origin);
+            self.set_c13_picked(Some(ds), next_c13_origin);
         } else if nx == "1H" && ny == "15N" {
             self.rebuild_systems_and_matrices();
         }
@@ -10704,7 +10820,12 @@ impl NmrWorkbenchApp {
         };
         self.session.state.peaks = self.peaks.clone();
         let _ = self.execute_session_cmd(WorkbenchCommand::AddPeak(pk));
-        self.peaks = self.session.state.peaks.clone();
+        let next_origin = if self.peaks.is_empty() {
+            self.active_2d_origin()
+        } else {
+            self.peaks_origin.merge(self.active_2d_origin())
+        };
+        self.set_peaks(self.session.state.peaks.clone(), next_origin);
         let new_idx = self.peaks.len().saturating_sub(1);
         self.workbook.two_d.selected_peak_idx = Some(new_idx);
         self.crosshair.snap_to(h, n, self.crosshair.c_ppm);
@@ -10743,6 +10864,8 @@ impl NmrWorkbenchApp {
         let exp_name = self.default_2d_peak_exp_name();
         let prev_peaks = self.peaks.clone();
         let prev_labels = self.peak_2d_labels.clone();
+        let prev_origin = self.peaks_origin;
+        let spec_origin = self.active_2d_origin();
         let mut added = 0usize;
         for mut cand in cands {
             if cand.h < f2_lo || cand.h > f2_hi || cand.n < f1_lo || cand.n > f1_hi {
@@ -10758,12 +10881,19 @@ impl NmrWorkbenchApp {
             }
         }
         if added > 0 {
+            let next_origin = if prev_peaks.is_empty() {
+                spec_origin
+            } else {
+                prev_origin.merge(spec_origin)
+            };
+            self.set_peaks_origin(next_origin);
             let _ = self.undo_journal.record(
                 UndoOrigin::User,
                 format!("Box-pick {added} peak(s)"),
                 AppUndoPayload::Peaks2dSnapshot {
                     peaks: prev_peaks,
                     labels: prev_labels,
+                    peaks_origin: prev_origin,
                 },
             );
             self.workbook.two_d.selected_peak_idx = Some(self.peaks.len() - 1);
@@ -10798,13 +10928,14 @@ impl NmrWorkbenchApp {
         }
         self.crosshair.snap_to(h, n, self.crosshair.c_ppm);
         if finalize {
-            if let Some((pre_peaks, pre_labels)) = self.drag_peak_pre_snapshot.take() {
+            if let Some((pre_peaks, pre_labels, pre_origin)) = self.drag_peak_pre_snapshot.take() {
                 let _ = self.undo_journal.record(
                     UndoOrigin::User,
                     format!("Drag 2D peak #{}", peak_idx + 1),
                     AppUndoPayload::Peaks2dSnapshot {
                         peaks: pre_peaks,
                         labels: pre_labels,
+                        peaks_origin: pre_origin,
                     },
                 );
             }
@@ -11914,12 +12045,12 @@ impl NmrWorkbenchApp {
                             && self.truth.is_none()
                             && !self.peaks.is_empty();
                         if !kept_measured_peaks {
-                            self.peaks.clear();
+                            self.clear_peaks();
                             self.truth = None;
-                            self.set_peaks_origin(DataOrigin::User);
                             self.loaded_xeasy_peak_lists.clear();
                         }
                         self.clear_joint_route_state();
+                        self.clear_demo_c13_if_present();
                         self.sequence = r.sequence.clone();
                         self.seq_ids = r.seq_ids.clone();
                         self.mark_user_sequence_loaded(false);
@@ -11933,7 +12064,7 @@ impl NmrWorkbenchApp {
                             .sync_inferred_variants_from_reference(&r);
                         self.reference = Some(r);
                         self.reference_origin = DataOrigin::User;
-                        self.c13_picked_dataset = None;
+                        self.set_c13_picked(None, DataOrigin::User);
                         self.assign_res = None;
                         self.pred_ref = None;
                         self.pred_ref_origin = DataOrigin::User;
@@ -12002,9 +12133,9 @@ impl NmrWorkbenchApp {
                             self.assign_res = None;
                             self.mark_user_sequence_loaded(true);
                         }
-                        self.peaks = pks;
+                        self.clear_demo_c13_if_present();
+                        self.set_peaks(pks, DataOrigin::User);
                         self.truth = None;
-                        self.set_peaks_origin(DataOrigin::User);
                         self.loaded_xeasy_peak_lists = vec![pl];
                         self.metrics = None;
                         self.show_stack1d_panel = false;
@@ -14675,8 +14806,11 @@ impl NmrWorkbenchApp {
                     } else if let Some((pk_idx, _)) =
                         nearest_2d_peak(&self.peaks, origin, cur_v, hit_radius_px)
                     {
-                        self.drag_peak_pre_snapshot =
-                            Some((self.peaks.clone(), self.peak_2d_labels.clone()));
+                        self.drag_peak_pre_snapshot = Some((
+                            self.peaks.clone(),
+                            self.peak_2d_labels.clone(),
+                            self.peaks_origin,
+                        ));
                         self.workbook.two_d.dragging_peak_idx = Some(pk_idx);
                         self.workbook.two_d.selected_peak_idx = Some(pk_idx);
                         self.box_zoom_2d_anchor = None;
@@ -18829,6 +18963,7 @@ impl NmrWorkbenchApp {
                 self.workbook.active_2d_idx = prim_idx;
                 self.workbook.two_d.zoom_history.clear();
                 self.hsqc_spec = Some(hsqc);
+                self.hsqc_origin = DataOrigin::User;
             } else if !cubes_3d.is_empty() {
                 // Register newly appended 3D cubes against any existing 1H-15N 2D HSQC page in the workbook
                 let existing_hsqc = self
@@ -19013,11 +19148,14 @@ impl NmrWorkbenchApp {
                             }
                         }
                     }
-                    self.c13_picked_dataset = Some(C13PickedDataset {
-                        con_roots,
-                        caco_peaks,
-                        strip_peaks,
-                    });
+                    self.set_c13_picked(
+                        Some(C13PickedDataset {
+                            con_roots,
+                            caco_peaks,
+                            strip_peaks,
+                        }),
+                        DataOrigin::User,
+                    );
                 }
             } else if is_idp_13c {
                 self.regime_kind = GuiRegimeKind::Idp13C;
@@ -19053,11 +19191,14 @@ impl NmrWorkbenchApp {
                             }
                         }
                     }
-                    self.c13_picked_dataset = Some(C13PickedDataset {
-                        con_roots,
-                        caco_peaks,
-                        strip_peaks,
-                    });
+                    self.set_c13_picked(
+                        Some(C13PickedDataset {
+                            con_roots,
+                            caco_peaks,
+                            strip_peaks,
+                        }),
+                        DataOrigin::User,
+                    );
                     self.sync_con_roots_to_peaks();
                 }
             } else if plan.problem_regime == ProblemRegime::Paramagnetic {
@@ -19129,12 +19270,15 @@ impl NmrWorkbenchApp {
                         }
                     }
                     if !all_peaks.is_empty() {
-                        self.peaks = all_peaks;
+                        self.set_peaks(all_peaks, DataOrigin::User);
                     }
                 }
             }
 
             let mut first_3d_page_idx: Option<usize> = None;
+            if !cubes_3d.is_empty() {
+                self.cubes_3d_origin = DataOrigin::User;
+            }
             for (disp_3d, _, s3) in cubes_3d {
                 let s3_arc = Arc::new(s3);
                 self.assign_named_3d_slot(&s3_arc);
@@ -19189,7 +19333,7 @@ impl NmrWorkbenchApp {
                             );
                             let mut all_p = roots;
                             all_p.extend(p3);
-                            self.peaks = all_p;
+                            self.set_peaks(all_p, DataOrigin::User);
                             self.save_live_2d_into_workbook();
                         }
                     }
@@ -19717,8 +19861,10 @@ impl NmrWorkbenchApp {
                 self.clear_joint_route_state();
                 self.reference = None;
                 self.reference_origin = DataOrigin::User;
-                self.peaks.clear();
-                self.set_peaks_origin(DataOrigin::User);
+                self.clear_peaks();
+                self.hsqc_origin = DataOrigin::User;
+                self.cubes_3d_origin = DataOrigin::User;
+                self.set_c13_picked(None, DataOrigin::User);
                 self.systems.clear();
                 self.sequence.clear();
                 self.seq_ids.clear();
@@ -19814,6 +19960,7 @@ impl NmrWorkbenchApp {
                         }
                     }
                     self.hsqc_spec = Some(hsqc);
+                    self.hsqc_origin = DataOrigin::User;
                     self.status_msg = if let Some(first_warn) = self.axis_rescue_notices.first() {
                         first_warn.clone()
                     } else {
@@ -20189,8 +20336,8 @@ impl NmrWorkbenchApp {
                         let n3 = p3.len();
                         let mut combined = roots;
                         combined.extend(p3);
-                        self.peaks = combined;
-                        self.session.state.peaks = self.peaks.clone();
+                        let next_origin = self.peaks_origin.merge(self.cubes_3d_origin);
+                        self.set_peaks(combined, next_origin);
                         self.rebuild_systems_and_matrices();
                         self.status_msg = format!("Two-pass 3D picker extracted {n3} cross-peaks");
                     } else {
@@ -22270,9 +22417,10 @@ impl NmrWorkbenchApp {
         self.seq_ids.clear();
         self.reference = None;
         self.reference_origin = DataOrigin::User;
-        self.c13_picked_dataset = None;
-        self.peaks.clear();
-        self.set_peaks_origin(DataOrigin::User);
+        self.set_c13_picked(None, DataOrigin::User);
+        self.clear_peaks();
+        self.hsqc_origin = DataOrigin::User;
+        self.cubes_3d_origin = DataOrigin::User;
         self.systems.clear();
         self.selected_ss = None;
         self.u_mat = None;
@@ -22629,10 +22777,10 @@ impl NmrWorkbenchApp {
             self.pred_ref_origin = DataOrigin::User;
             self.sequence = self.session.state.sequence.clone();
             self.seq_ids = self.session.state.seq_ids.clone();
-            self.peaks = self.session.state.peaks.clone();
+            self.set_c13_picked(None, DataOrigin::User);
             let restored_peaks_origin =
                 Self::data_origin_from_opt(self.session.state.peaks_origin.as_deref());
-            self.set_peaks_origin(restored_peaks_origin);
+            self.set_peaks(self.session.state.peaks.clone(), restored_peaks_origin);
             if let Some([hl, hr, nt, nb]) = self.session.state.view_bounds_ppm {
                 self.view_h_left = hl as f32;
                 self.view_h_right = hr as f32;
@@ -25903,8 +26051,8 @@ impl NmrWorkbenchApp {
             let n_3d = p3.len();
             let mut combined = roots;
             combined.extend(p3);
-            self.peaks = combined;
-            self.session.state.peaks = self.peaks.clone();
+            let next_origin = self.peaks_origin.merge(self.cubes_3d_origin);
+            self.set_peaks(combined, next_origin);
             self.assign_res = None;
             self.relax_peaks_sync_key = (usize::MAX, usize::MAX, 0);
             self.rebuild_systems_and_matrices();
@@ -37098,6 +37246,238 @@ save_
         assert!(
             list_files(&dir, "peaks").is_empty(),
             "reopened simulated-STAR session must export 0 .peaks, found {:?}",
+            list_files(&dir, "peaks")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_t36_1_r9_spectrum_c13_undo_and_session_origin_integrity() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferric_xeasy_gui_r9_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("r9").to_string_lossy().into_owned();
+        let ctx = eframe::egui::Context::default();
+
+        let clear_dir = |d: &std::path::Path| {
+            for entry in std::fs::read_dir(d).unwrap().flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        };
+        let list_files = |d: &std::path::Path, ext: &str| -> Vec<std::path::PathBuf> {
+            let mut out: Vec<std::path::PathBuf> = std::fs::read_dir(d)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some(ext))
+                .collect();
+            out.sort();
+            out
+        };
+
+        // B2a: Demo -> apply AGK -> Pick Peaks -> export -> 0 .peaks and 0 .prot
+        clear_dir(&dir);
+        let mut app_b2a = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_b2a.load_builtin_demo_suite();
+        app_b2a.apply_parsed_sequence(
+            vec!["ALA".into(), "GLY".into(), "LYS".into()],
+            vec![1, 2, 3],
+            "AGK".into(),
+        );
+        app_b2a.pick_2d_roots();
+        assert_eq!(app_b2a.peaks_origin, super::DataOrigin::Demo);
+        app_b2a.export_xeasy_action(&ctx);
+        assert!(
+            list_files(&dir, "peaks").is_empty(),
+            "B2a: demo peaks re-picked after AGK must NOT export: {:?}",
+            list_files(&dir, "peaks")
+        );
+        assert!(
+            list_files(&dir, "prot").is_empty(),
+            "B2a: must NOT export .prot after AGK + demo pick"
+        );
+
+        // B2b: Demo -> apply AGK -> box pick -> export -> 0 .peaks and 0 .prot
+        clear_dir(&dir);
+        let mut app_b2b = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_b2b.load_builtin_demo_suite();
+        app_b2b.apply_parsed_sequence(
+            vec!["ALA".into(), "GLY".into(), "LYS".into()],
+            vec![1, 2, 3],
+            "AGK".into(),
+        );
+        app_b2b.clear_peaks();
+        let added = app_b2b.box_pick_2d_region(12.0, 5.0, 100.0, 140.0);
+        assert!(added > 0, "expected box pick to find demo HSQC peaks");
+        assert_eq!(app_b2b.peaks_origin, super::DataOrigin::Demo);
+        app_b2b.export_xeasy_action(&ctx);
+        assert!(
+            list_files(&dir, "peaks").is_empty(),
+            "B2b: demo box-picked peaks after AGK must NOT export: {:?}",
+            list_files(&dir, "peaks")
+        );
+        assert!(list_files(&dir, "prot").is_empty());
+
+        // B2c: Demo -> load user .prot (2 shifts) -> Pick Peaks -> export -> user 2 shifts ONLY, 0 .peaks
+        clear_dir(&dir);
+        let mut app_b2c = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_b2c.load_builtin_demo_suite();
+        app_b2c.load_text_in_memory(
+            "  1  8.120  0.020  HN  1 ALA\n  2 122.300 0.200  N   1 ALA\n",
+            "user_two.prot",
+        );
+        app_b2c.pick_2d_roots();
+        assert_eq!(app_b2c.peaks_origin, super::DataOrigin::Demo);
+        app_b2c.export_xeasy_action(&ctx);
+        let prot_b2c = list_files(&dir, "prot");
+        assert_eq!(prot_b2c.len(), 1, "B2c: user .prot must export");
+        let parsed_b2c =
+            nmr_core::xeasy_io::parse_prot_str(&std::fs::read_to_string(&prot_b2c[0]).unwrap())
+                .unwrap();
+        assert_eq!(parsed_b2c.assigned_count(), 2);
+        assert!(
+            list_files(&dir, "peaks").is_empty(),
+            "B2c: demo peaks picked alongside user .prot must NOT export: {:?}",
+            list_files(&dir, "peaks")
+        );
+
+        // B3a: Demo -> Pick Peaks -> load user TSV -> Undo -> export -> 0 .peaks
+        clear_dir(&dir);
+        let mut app_b3a = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_b3a.load_builtin_demo_suite();
+        app_b3a.pick_2d_roots();
+        let user_tsv = "\
+experiment\tH\tN\tC\tsign
+HSQC\t8.110\t120.500\t.\t1
+HSQC\t8.420\t109.200\t.\t1
+HSQC\t7.890\t122.100\t.\t1
+";
+        app_b3a.load_text_in_memory(user_tsv, "user_hsqc.tsv");
+        assert_eq!(app_b3a.peaks_origin, super::DataOrigin::User);
+        app_b3a.undo_unified();
+        assert_eq!(
+            app_b3a.peaks_origin,
+            super::DataOrigin::Demo,
+            "B3a: Undo restoring demo peaks must restore DataOrigin::Demo"
+        );
+        app_b3a.export_xeasy_action(&ctx);
+        assert!(
+            list_files(&dir, "peaks").is_empty(),
+            "B3a: Undo-restored demo peaks must NOT export: {:?}",
+            list_files(&dir, "peaks")
+        );
+
+        // B3b: Demo -> Pick Peaks -> apply AGK -> Undo -> export -> 0 .peaks and 0 .prot
+        clear_dir(&dir);
+        let mut app_b3b = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_b3b.load_builtin_demo_suite();
+        app_b3b.pick_2d_roots();
+        app_b3b.apply_parsed_sequence(
+            vec!["ALA".into(), "GLY".into(), "LYS".into()],
+            vec![1, 2, 3],
+            "AGK".into(),
+        );
+        app_b3b.undo_unified();
+        assert_eq!(app_b3b.peaks_origin, super::DataOrigin::Demo);
+        app_b3b.export_xeasy_action(&ctx);
+        assert!(
+            list_files(&dir, "peaks").is_empty(),
+            "B3b: Undo-restored demo peaks after AGK must NOT export: {:?}",
+            list_files(&dir, "peaks")
+        );
+        assert!(list_files(&dir, "prot").is_empty());
+
+        // B4: IDP synthetic demo -> load user HSQC TSV (3 H/N peaks) -> load AGK FASTA
+        //     -> Run Assignment -> export -> user 3 peaks survive, 0 demo carbon shifts exported
+        clear_dir(&dir);
+        let mut app_b4 = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_b4.handle_idp_joint_action(super::IdpJointAction::LoadSyntheticDemo, None);
+        assert!(app_b4.c13_picked_dataset.is_some());
+        assert_eq!(app_b4.c13_picked_origin, super::DataOrigin::Demo);
+        app_b4.load_text_in_memory(user_tsv, "user_hsqc.tsv");
+        assert!(
+            app_b4.c13_picked_dataset.is_none(),
+            "B4: loading user HSQC TSV must clear demo c13_picked_dataset"
+        );
+        app_b4.load_text_in_memory(">me\nAGK\n", "me.fasta");
+        app_b4.run_assignment();
+        app_b4.export_xeasy_action(&ctx);
+        assert!(
+            list_files(&dir, "prot").is_empty(),
+            "B4: demo carbon shifts must NOT leak into user .prot: {:?}",
+            list_files(&dir, "prot")
+        );
+        let pk_b4 = list_files(&dir, "peaks");
+        assert_eq!(pk_b4.len(), 1, "B4: user HSQC .peaks must survive");
+        let parsed_b4 =
+            nmr_core::xeasy_io::parse_peaks_str(&std::fs::read_to_string(&pk_b4[0]).unwrap())
+                .unwrap();
+        assert_eq!(parsed_b4.peaks.len(), 3);
+
+        // B5: Demo -> apply AGK -> save session NEF -> reopen in fresh app -> export
+        //     -> 0 .prot (no 357 demo shifts under AGK) and 0 .peaks
+        clear_dir(&dir);
+        let mut app_b5a = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_b5a.load_builtin_demo_suite();
+        assert!(
+            !app_b5a.session.state.assignments.is_empty(),
+            "demo suite should populate session assignments"
+        );
+        app_b5a.apply_parsed_sequence(
+            vec!["ALA".into(), "GLY".into(), "LYS".into()],
+            vec![1, 2, 3],
+            "AGK".into(),
+        );
+        assert!(
+            app_b5a.session.state.assignments.is_empty(),
+            "B5: apply_parsed_sequence over demo must clear stale session assignments"
+        );
+        app_b5a.sync_session_state_from_workbench();
+        let saved_b5_nef = app_b5a.format_session_nef_with_joint_qc();
+
+        let mut app_b5b = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_b5b.load_text_in_memory(&saved_b5_nef, "agk_after_demo.nef");
+        assert_eq!(app_b5b.peaks_origin, super::DataOrigin::Demo);
+        app_b5b.export_xeasy_action(&ctx);
+        assert!(
+            list_files(&dir, "prot").is_empty(),
+            "B5: reopened session must NOT export demo shifts under AGK: {:?}",
+            list_files(&dir, "prot")
+        );
+        assert!(
+            list_files(&dir, "peaks").is_empty(),
+            "B5: reopened session must NOT export demo peaks: {:?}",
             list_files(&dir, "peaks")
         );
 

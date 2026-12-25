@@ -1648,6 +1648,27 @@ impl Cube3dSliceState {
     }
 }
 
+/// Provenance of a spectrum, peak list, chemical-shift table, or picked 13C dataset.
+/// Used to prevent built-in demo or simulated data from being exported as user experimental data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DataOrigin {
+    #[default]
+    User,
+    Demo,
+    Simulated,
+}
+
+impl DataOrigin {
+    /// Return the least-trusted provenance when combining two sources (`Demo` > `Simulated` > `User`).
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Demo, _) | (_, Self::Demo) => Self::Demo,
+            (Self::Simulated, _) | (_, Self::Simulated) => Self::Simulated,
+            (Self::User, Self::User) => Self::User,
+        }
+    }
+}
+
 /// Persistent per-page state for a loaded 2D spectrum or 3D cube inside the Multi-Page Workbook.
 #[derive(Clone, Debug)]
 pub struct Stored2dPage {
@@ -1671,9 +1692,12 @@ pub struct Stored2dPage {
     pub overlay_enabled: bool,
     pub has_3d_strips: bool,
     pub is_demo: bool,
+    pub spec_origin: DataOrigin,
     pub peaks: Vec<Peak>,
+    pub peaks_origin: DataOrigin,
     pub peak_2d_labels: BTreeMap<(i64, i64), String>,
     pub c13_picked_dataset: Option<C13PickedDataset>,
+    pub c13_origin: DataOrigin,
     pub water_undo_2d: Option<Spectrum2D>,
     pub zoom_history: Vec<[f32; 4]>,
     pub pick_diagonal: bool,
@@ -1929,9 +1953,12 @@ impl Stored2dPage {
             overlay_enabled: false,
             has_3d_strips,
             is_demo: false,
+            spec_origin: DataOrigin::User,
             peaks: Vec::new(),
+            peaks_origin: DataOrigin::User,
             peak_2d_labels: BTreeMap::new(),
             c13_picked_dataset: None,
+            c13_origin: DataOrigin::User,
             water_undo_2d: None,
             zoom_history: Vec::new(),
             pick_diagonal: false,
@@ -2702,6 +2729,8 @@ impl WorkbookState {
     ) -> usize {
         let idx = self.add_2d_page(label, spec, overlay_enabled, has_3d_strips);
         self.pages_2d[idx].is_demo = true;
+        self.pages_2d[idx].spec_origin = DataOrigin::Demo;
+        self.pages_2d[idx].peaks_origin = DataOrigin::Demo;
         idx
     }
 
