@@ -1802,6 +1802,7 @@ struct NmrWorkbenchApp {
     pred_ref: Option<Reference>,
     pred_conf: BTreeMap<usize, f64>,
     pred_ambiguity_codes: BTreeMap<(usize, String), u8>,
+    peaks_are_simulated: bool,
     metrics: Option<Metrics>,
     sidechain_ribbon_state: SequenceRibbonState,
     ss_ribbon_state: SsRibbonState,
@@ -3639,6 +3640,7 @@ impl Default for NmrWorkbenchApp {
             pred_ref: None,
             pred_conf: BTreeMap::new(),
             pred_ambiguity_codes: BTreeMap::new(),
+            peaks_are_simulated: false,
             metrics: None,
             sidechain_ribbon_state: SequenceRibbonState::new(),
             ss_ribbon_state: SsRibbonState::new(),
@@ -7808,6 +7810,7 @@ impl NmrWorkbenchApp {
         self.c13_picked_dataset = None;
         self.peaks = peaks;
         self.truth = Some(truth);
+        self.peaks_are_simulated = true;
         self.assign_res = None;
         self.pred_ref = None;
         self.pred_conf.clear();
@@ -9347,6 +9350,7 @@ impl NmrWorkbenchApp {
                         if !nef_pks.is_empty() {
                             self.peaks = nef_pks;
                             self.truth = None;
+                            self.peaks_are_simulated = false;
                             self.metrics = None;
                             self.regenerate_synthetic_spectra();
                             self.sync_session_from_app_fresh(&doc.project_name);
@@ -9410,6 +9414,7 @@ impl NmrWorkbenchApp {
                     self.clear_joint_route_state();
                     self.peaks = pks;
                     self.truth = None;
+                    self.peaks_are_simulated = false;
                     self.metrics = None;
                     self.regenerate_synthetic_spectra();
                     self.sync_session_from_app_fresh("in_memory_peaks");
@@ -10043,6 +10048,7 @@ impl NmrWorkbenchApp {
                     self.clear_joint_route_state();
                     self.peaks = pks;
                     self.truth = None;
+                    self.peaks_are_simulated = false;
                     self.metrics = None;
                     self.regenerate_synthetic_spectra();
                     self.sync_session_from_app_fresh("tsv_peaks");
@@ -11708,12 +11714,67 @@ impl NmrWorkbenchApp {
             Ok(prot) => {
                 let n_assigned = prot.assigned_count();
                 let n_unassigned = prot.unassigned_count();
-                match prot.to_reference() {
-                    Ok(r) => {
-                        self.load_from_reference(r);
+                // Reuse any already-loaded residue names when residue numbering matches (B3).
+                let existing_seq: BTreeMap<i32, String> = self
+                    .seq_ids
+                    .iter()
+                    .zip(self.sequence.iter())
+                    .filter(|(_, aa)| !aa.eq_ignore_ascii_case("UNK"))
+                    .map(|(&sid, aa)| (sid, aa.to_ascii_uppercase()))
+                    .collect();
+                let seq_opt = (!existing_seq.is_empty()).then_some(&existing_seq);
+                match prot.to_reference_with_warnings(seq_opt) {
+                    Ok((r, warnings)) => {
+                        // Never call `load_from_reference` here: it calls `simulate(...)` and
+                        // would replace measured peaks with invented ones (B6).
+                        let kept_measured_peaks = !self.peaks_are_simulated
+                            && self.truth.is_none()
+                            && !self.peaks.is_empty();
+                        if !kept_measured_peaks {
+                            self.peaks.clear();
+                            self.truth = None;
+                            self.peaks_are_simulated = false;
+                        }
+                        self.clear_joint_route_state();
+                        self.sequence = r.sequence.clone();
+                        self.seq_ids = r.seq_ids.clone();
+                        self.octet_app
+                            .set_loaded_protein_sequence(self.sequence.clone());
+                        let saved_ph = self.sidechain_ribbon_state.sample_ph;
+                        self.sidechain_ribbon_state = SequenceRibbonState::new();
+                        self.sidechain_ribbon_state.set_sample_ph(saved_ph);
+                        self.sidechain_ribbon_state
+                            .sync_inferred_variants_from_reference(&r);
+                        self.reference = Some(r);
+                        self.c13_picked_dataset = None;
+                        self.assign_res = None;
+                        self.pred_ref = None;
+                        self.pred_conf.clear();
+                        self.pred_ambiguity_codes.clear();
+                        self.metrics = None;
+                        self.qc_report = None;
+                        self.show_stack1d_panel = false;
+                        self.show_relax_panel = false;
+                        self.show_dynamics_panel = false;
                         self.workspace_mode = WorkspaceMode::ProteinNmr;
+                        if kept_measured_peaks {
+                            self.regenerate_synthetic_spectra();
+                        }
+                        self.sync_session_from_app_fresh("xeasy_prot");
+                        self.rebuild_systems_and_matrices();
+                        self.refresh_propensity_report();
+                        let peak_note = if kept_measured_peaks {
+                            format!(", kept {} measured peak(s)", self.peaks.len())
+                        } else {
+                            String::new()
+                        };
+                        let warn_note = if warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" | warning: {}", warnings.join("; "))
+                        };
                         self.status_msg = format!(
-                            "Loaded XEASY/CARA .prot from {source_label} ({n_assigned} assigned, {n_unassigned} unassigned)"
+                            "Loaded XEASY/CARA .prot from {source_label} ({n_assigned} assigned, {n_unassigned} unassigned{peak_note}){warn_note}"
                         );
                     }
                     Err(e) => {
@@ -11738,7 +11799,11 @@ impl NmrWorkbenchApp {
                         self.clear_joint_route_state();
                         self.peaks = pks;
                         self.truth = None;
+                        self.peaks_are_simulated = false;
                         self.metrics = None;
+                        self.show_stack1d_panel = false;
+                        self.show_relax_panel = false;
+                        self.show_dynamics_panel = false;
                         self.regenerate_synthetic_spectra();
                         self.sync_session_from_app_fresh("xeasy_peaks");
                         self.rebuild_systems_and_matrices();
@@ -11765,43 +11830,86 @@ impl NmrWorkbenchApp {
         };
         let prot = nmr_core::xeasy_io::ProtList::from_reference(ref_data);
         let prot_text = nmr_core::xeasy_io::format_prot(&prot);
-        let peak_lists =
-            nmr_core::xeasy_io::XeasyPeakList::from_peaks_grouped(&self.peaks).unwrap_or_default();
+
+        // Do NOT export simulated peaks as measured experimental data (B6), and surface errors (S7).
+        let is_simulated = self.peaks_are_simulated || self.truth.is_some();
+        let skipped_sim_count = if is_simulated { self.peaks.len() } else { 0 };
+        let peak_lists = if is_simulated || self.peaks.is_empty() {
+            Vec::new()
+        } else {
+            match nmr_core::xeasy_io::XeasyPeakList::from_peaks_grouped(&self.peaks) {
+                Ok(lists) => lists,
+                Err(e) => {
+                    self.status_msg = format!("XEASY/CARA .peaks export failed: {e}");
+                    return;
+                }
+            }
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let stem_base: String = Path::new(self.export_prefix.trim())
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ferric")
+            .to_string();
+        #[cfg(target_arch = "wasm32")]
+        let stem_base: String = {
+            let s: String = self
+                .session
+                .state
+                .protein_name
+                .trim()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            if s.is_empty() {
+                "ferric".to_string()
+            } else {
+                s
+            }
+        };
+        let peak_filenames =
+            nmr_core::xeasy_io::unique_peak_list_filenames(&peak_lists, &stem_base, "peaks");
 
         let mut preview = format!("# --- shifts.prot ---\n{prot_text}");
         #[cfg(target_arch = "wasm32")]
         let mut peak_files: Vec<(String, String)> = Vec::with_capacity(peak_lists.len());
-        for (idx, pl) in peak_lists.iter().enumerate() {
-            let label = pl
-                .spectrum
-                .clone()
-                .unwrap_or_else(|| format!("spec{}", idx + 1));
-            let fname = format!("{label}.peaks");
+        for (pl, fname) in peak_lists.iter().zip(&peak_filenames) {
             let body = nmr_core::xeasy_io::format_peaks(pl);
             preview.push_str(&format!("\n# --- {fname} ---\n{body}"));
             #[cfg(target_arch = "wasm32")]
-            peak_files.push((fname, body));
+            peak_files.push((fname.clone(), body));
         }
 
         self.export_text_buf = preview.clone();
         self.exported_in_session = true;
 
+        let sim_note = if skipped_sim_count > 0 {
+            format!(" (excluded {skipped_sim_count} simulated peak(s))")
+        } else {
+            String::new()
+        };
+
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = ctx;
             let stem = Path::new(self.export_prefix.trim()).with_extension("");
+            let parent = stem.parent().unwrap_or_else(|| Path::new(""));
             let prot_out = PathBuf::from(format!("{}.prot", stem.display()));
             if let Err(e) = nmr_core::xeasy_io::write_prot(&prot_out, &prot) {
                 self.status_msg = format!("XEASY/CARA .prot export failed: {e}");
                 return;
             }
             let mut n_written_peaks = 0usize;
-            for (idx, pl) in peak_lists.iter().enumerate() {
-                let label = pl
-                    .spectrum
-                    .clone()
-                    .unwrap_or_else(|| format!("spec{}", idx + 1));
-                let pk_out = PathBuf::from(format!("{}_{label}.peaks", stem.display()));
+            for (pl, fname) in peak_lists.iter().zip(&peak_filenames) {
+                let pk_out = parent.join(fname);
                 if let Err(e) = nmr_core::xeasy_io::write_xeasy_peaks(&pk_out, pl) {
                     self.status_msg = format!("XEASY/CARA .peaks export failed: {e}");
                     return;
@@ -11809,7 +11917,7 @@ impl NmrWorkbenchApp {
                 n_written_peaks += pl.peaks.len();
             }
             self.status_msg = format!(
-                "Exported XEASY/CARA {} ({} shifts) + {} peak list(s) ({n_written_peaks} peaks)",
+                "Exported XEASY/CARA {} ({} shifts) + {} peak list(s) ({n_written_peaks} peaks){sim_note}",
                 prot_out.display(),
                 prot.assigned_count(),
                 peak_lists.len()
@@ -11825,7 +11933,7 @@ impl NmrWorkbenchApp {
             ctx.copy_text(preview);
             self.show_text_io_modal = true;
             self.status_msg = format!(
-                "Exported XEASY/CARA shifts.prot + {} peak list(s) in memory (copied to clipboard)",
+                "Exported XEASY/CARA shifts.prot + {} peak list(s) in memory{sim_note} (copied to clipboard)",
                 peak_files.len()
             );
         }
@@ -12676,7 +12784,7 @@ impl NmrWorkbenchApp {
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(
-                        "Paste an NMR-STAR (.str), TSV peak list, FASTA, or 3-letter .seq below (or drag & drop a .str/.tsv/.fasta/.seq file onto the canvas):",
+                        "Paste an NMR-STAR (.str), TSV peak list, XEASY/CARA (.prot/.peaks), FASTA, or 3-letter .seq below (or drag & drop a .str/.tsv/.prot/.peaks/.fasta/.seq file onto the canvas):",
                     )
                     .small(),
                 );
@@ -13265,6 +13373,12 @@ impl NmrWorkbenchApp {
                     let ctx = ui.ctx().clone();
                     self.export_assigned_sparky_action(&ctx);
                 }
+            }
+            if (self.pred_ref.is_some() || self.reference.is_some())
+                && ui.button("Export XEASY/CARA (.prot/.peaks)").clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.export_xeasy_action(&ctx);
             }
         });
     }
@@ -16995,6 +17109,13 @@ impl NmrWorkbenchApp {
                             self.export_assigned_sparky_action(&ctx);
                         }
                     }
+                    if (self.pred_ref.is_some() || self.reference.is_some())
+                        && ui.button("Export XEASY/CARA (.prot/.peaks)").clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        ui.close();
+                        self.export_xeasy_action(&ctx);
+                    }
                     ui.separator();
                     ui.label(egui::RichText::new("Match-Finder Guides").strong());
                     ui.horizontal(|ui| {
@@ -19264,6 +19385,9 @@ impl NmrWorkbenchApp {
             }
             WorkbenchAction::ExportAssignedSparkyLists => {
                 self.export_assigned_sparky_action(ctx);
+            }
+            WorkbenchAction::ExportXeasyCara => {
+                self.export_xeasy_action(ctx);
             }
             WorkbenchAction::ExportQualityReportHtml => {
                 if let Some(inp) = self.build_quality_report_input() {
@@ -24711,6 +24835,24 @@ impl NmrWorkbenchApp {
                     }
                     Err(e) => {
                         self.status_msg = format!("MCP ExportAssignedSparkyLists denied: {e}");
+                        return;
+                    }
+                }
+            }
+            WorkbenchAction::ExportXeasyCara => {
+                match self.mcp_bridge.resolve_sandboxed_export_targets(
+                    &self.export_prefix,
+                    &["prot"],
+                    overwrite,
+                    true,
+                ) {
+                    Ok(targets) => {
+                        self.export_prefix = targets[0].with_extension("").display().to_string();
+                        self.mcp_bridge
+                            .set_current_export_prefix(&self.export_prefix);
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("MCP ExportXeasyCara denied: {e}");
                         return;
                     }
                 }
@@ -35541,6 +35683,150 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
                 .iter()
                 .map(|p| p.ppm)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_t36_1_r2_xeasy_drop_orders_preserve_peaks_and_exclude_simulated() {
+        let prot_txt = "\
+   1   8.210   0.020   HN      1 ALA A
+   2 120.400   0.200   N       1 ALA A
+   3   8.450   0.020   HN      2 GLY G
+   4 109.200   0.200   N       2 GLY G
+";
+        let peaks_txt = "\
+# Number of dimensions 2
+#INAME 1 1H
+#INAME 2 15N
+#SPECTRUM HSQC
+   1   8.210 120.400 1 U  1.234567e+06  5.000e+02 e   0   1   2
+   2   8.450 109.200 1 U  9.800000e+05  2.000e+02 r   0   3   4
+   3   7.910 118.600 1 U  4.200000e+05  1.000e+02 e   0   0   0
+";
+        let ctx = eframe::egui::Context::default();
+
+        // Order A: .peaks then .prot (measured peaks MUST survive and no simulated peaks exported)
+        let mut app_a = super::NmrWorkbenchApp {
+            show_stack1d_panel: true,
+            ..Default::default()
+        };
+        app_a.load_text_in_memory(peaks_txt, "measured.peaks");
+        assert!(
+            !app_a.show_stack1d_panel,
+            "dropping .peaks must leave 1D view"
+        );
+        assert_eq!(app_a.peaks.len(), 3);
+        assert!(!app_a.peaks_are_simulated);
+
+        app_a.load_text_in_memory(prot_txt, "measured.prot");
+        assert_eq!(
+            app_a.peaks.len(),
+            3,
+            "dropping .prot must NOT overwrite measured peaks"
+        );
+        assert_eq!(app_a.sequence, vec!["ALA".to_string(), "GLY".to_string()]);
+        assert!(!app_a.peaks_are_simulated);
+
+        let dir_a =
+            std::env::temp_dir().join(format!("ferric_gui_xeasy_order_a_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        std::fs::create_dir_all(&dir_a).unwrap();
+        app_a.export_prefix = dir_a.join("export").display().to_string();
+        app_a.export_xeasy_action(&ctx);
+        assert!(dir_a.join("export.prot").is_file());
+        assert!(dir_a.join("export_HSQC.peaks").is_file());
+        assert!(
+            !dir_a.join("export_HNCACB.peaks").exists(),
+            "must NOT export un-loaded simulated HNCACB peaks"
+        );
+        let exported_pks = nmr_core::xeasy_io::read_xeasy_peaks(dir_a.join("export_HSQC.peaks"))
+            .expect("read exported HSQC");
+        assert_eq!(exported_pks.peaks.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir_a);
+
+        // Order B: .prot (over simulated startup state) then .peaks
+        let mut app_b = super::NmrWorkbenchApp {
+            show_stack1d_panel: true,
+            ..Default::default()
+        };
+        // Simulate a startup demo reference with invented peaks
+        let demo_ref = nmr_core::nmrstar::Reference::new(
+            vec!["ALA".to_string(), "GLY".to_string()],
+            vec![1, 2],
+        );
+        app_b.load_from_reference(demo_ref);
+        assert!(app_b.peaks_are_simulated);
+
+        // Export right after .prot must exclude simulated peaks!
+        app_b.load_text_in_memory(prot_txt, "only.prot");
+        assert!(
+            !app_b.show_stack1d_panel,
+            "dropping .prot must leave 1D view"
+        );
+        assert!(
+            app_b.peaks.is_empty(),
+            "simulated demo peaks must be cleared on .prot load"
+        );
+        let dir_b =
+            std::env::temp_dir().join(format!("ferric_gui_xeasy_order_b_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_b);
+        std::fs::create_dir_all(&dir_b).unwrap();
+        app_b.export_prefix = dir_b.join("only").display().to_string();
+        app_b.export_xeasy_action(&ctx);
+        assert!(dir_b.join("only.prot").is_file());
+        assert!(!dir_b.join("only_HSQC.peaks").exists());
+
+        // Now drop .peaks after .prot -> 3 measured peaks load and export cleanly
+        app_b.load_text_in_memory(peaks_txt, "after.peaks");
+        assert_eq!(app_b.peaks.len(), 3);
+        assert!(!app_b.peaks_are_simulated);
+        app_b.export_xeasy_action(&ctx);
+        assert!(dir_b.join("only_HSQC.peaks").is_file());
+        assert!(!dir_b.join("only_HNCACB.peaks").exists());
+        let _ = std::fs::remove_dir_all(&dir_b);
+
+        // Simulated peaks loaded via load_from_reference must be excluded on export
+        let mut app_c = super::NmrWorkbenchApp::default();
+        let mut sim_ref = nmr_core::nmrstar::Reference::new(
+            vec!["ALA".to_string(), "GLY".to_string()],
+            vec![1, 2],
+        );
+        sim_ref.shifts.insert((0, "H".to_string()), 8.21);
+        sim_ref.shifts.insert((0, "N".to_string()), 120.4);
+        sim_ref.shifts.insert((0, "CA".to_string()), 52.1);
+        sim_ref.shifts.insert((0, "CB".to_string()), 18.5);
+        sim_ref.shifts.insert((0, "C".to_string()), 175.0);
+        sim_ref.shifts.insert((1, "H".to_string()), 8.45);
+        sim_ref.shifts.insert((1, "N".to_string()), 109.2);
+        sim_ref.shifts.insert((1, "CA".to_string()), 45.2);
+        sim_ref.shifts.insert((1, "C".to_string()), 173.1);
+        app_c.load_from_reference(sim_ref);
+        assert!(app_c.peaks_are_simulated);
+        assert!(
+            !app_c.peaks.is_empty(),
+            "simulate must produce peaks for test"
+        );
+        let dir_c =
+            std::env::temp_dir().join(format!("ferric_gui_xeasy_sim_excl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_c);
+        std::fs::create_dir_all(&dir_c).unwrap();
+        app_c.export_prefix = dir_c.join("sim").display().to_string();
+        app_c.export_xeasy_action(&ctx);
+        assert!(dir_c.join("sim.prot").is_file());
+        assert!(!dir_c.join("sim_HSQC.peaks").exists());
+        assert!(app_c.status_msg.contains("excluded"));
+        let _ = std::fs::remove_dir_all(&dir_c);
+    }
+
+    #[test]
+    fn test_t36_1_r2_command_palette_contains_xeasy_export() {
+        let palette = nmr_gui::command_palette::CommandPalette::new();
+        let matches = palette.search("xeasy");
+        assert!(
+            matches.iter().any(
+                |m| m.command.action == nmr_gui::workflow_bar::WorkbenchAction::ExportXeasyCara
+            ),
+            "command palette must index ExportXeasyCara"
         );
     }
 }

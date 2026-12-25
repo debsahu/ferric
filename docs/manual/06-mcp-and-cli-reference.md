@@ -146,7 +146,7 @@ ferric nef-export --star ./out/all_atom.str --peaks ./out/peaks.tsv --out ./out/
 ferric nef-import --in ./out/project.nef --out-star ./out/reloaded.str --out-peaks ./out/reloaded.tsv
 
 # Clean-room XEASY/CARA .prot / .peaks round-trip interchange
-ferric xeasy-import --prot ./data/shifts.prot [--peaks ./data/hncacb.peaks] [--exp HNCACB] [--out-star ./out/shifts.str] [--out-peaks ./out/peaks.tsv] [--out-nef ./out/project.nef]
+ferric xeasy-import --prot ./data/shifts.prot [--seq ./data/protein.seq] [--peaks ./data/hncacb.peaks] [--exp HNCACB] [--out-star ./out/shifts.str] [--out-peaks ./out/peaks.tsv] [--out-nef ./out/project.nef]
 ferric xeasy-export (--star ./out/shifts.str | --nef ./out/project.nef) [--peaks ./out/peaks.tsv] [--out-prot ./out/shifts.prot] [--out-peaks ./out/peaks.peaks]
 
 # AlphaFold concordance, firewalled 3D shift prediction, PAE domain docking & co-folding (Chapter 9)

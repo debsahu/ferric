@@ -4,14 +4,17 @@
 //! Bartels, Xia, Billeter, Güntert & Wüthrich (*J. Biomol. NMR* 1995, 6, 1–10) and open
 //! XEASY/CARA `.prot` / `.peaks` ASCII interchange format specifications.
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use nmr_core::nef::{read_nef_file, write_nef_file};
 use nmr_core::nmrstar::{read_star_all_atoms, write_star};
 use nmr_core::peaks::{read_peaks, write_peaks, Peak};
+use nmr_core::sequence::parse_sequence_text;
 use nmr_core::xeasy_io::{
-    from_nef_document, read_prot, read_xeasy_peaks, to_nef_document, write_prot, write_xeasy_peaks,
-    ProtList, XeasyPeakList,
+    from_nef_document_with_warnings, read_prot, read_xeasy_peaks, to_nef_document_with_warnings,
+    unique_peak_list_filenames, write_prot, write_xeasy_peaks, ProtList, XeasyPeakList,
 };
 
 fn require_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
@@ -29,37 +32,29 @@ fn project_stem(path: &Path) -> String {
         .to_string()
 }
 
-fn per_experiment_peaks_path(base: &Path, exp: &str) -> PathBuf {
-    let parent = base.parent().unwrap_or_else(|| Path::new(""));
-    let stem = base
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("peaks");
-    let ext = base
-        .extension()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("peaks");
-    let exp_clean: String = exp
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    parent.join(format!("{stem}_{exp_clean}.{ext}"))
+fn load_seq_override(spec: &str) -> Result<BTreeMap<i32, String>, String> {
+    let p = Path::new(spec);
+    let raw = if p.is_file() {
+        fs::read_to_string(p)
+            .map_err(|e| format!("failed to read sequence file {}: {e}", p.display()))?
+    } else {
+        spec.to_string()
+    };
+    let (seq, ids) = parse_sequence_text(&raw, 1)?;
+    Ok(ids
+        .into_iter()
+        .zip(seq)
+        .map(|(sid, aa)| (sid, aa.to_ascii_uppercase()))
+        .collect())
 }
 
 /// Run `ferric xeasy-import`.
 ///
 /// Usage:
-/// `ferric xeasy-import --prot <file.prot> [--peaks <file.peaks>] [--out-star <shifts.str>] [--out-peaks <peaks.tsv>] [--out-nef <out.nef>] [--exp <EXP>]`
+/// `ferric xeasy-import --prot <file.prot> [--seq <file.seq|fasta|SEQ>] [--peaks <file.peaks>] [--out-star <shifts.str>] [--out-peaks <peaks.tsv>] [--out-nef <out.nef>] [--exp <EXP>]`
 pub fn run_xeasy_import_cli(args: &[String]) -> Result<(), String> {
     let mut prot_path: Option<PathBuf> = None;
+    let mut seq_spec: Option<String> = None;
     let mut peak_paths: Vec<PathBuf> = Vec::new();
     let mut out_star: Option<PathBuf> = None;
     let mut out_peaks: Option<PathBuf> = None;
@@ -70,6 +65,7 @@ pub fn run_xeasy_import_cli(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--prot" => prot_path = Some(PathBuf::from(require_value(args, &mut i, "--prot")?)),
+            "--seq" => seq_spec = Some(require_value(args, &mut i, "--seq")?),
             "--peaks" => peak_paths.push(PathBuf::from(require_value(args, &mut i, "--peaks")?)),
             "--out-star" => {
                 out_star = Some(PathBuf::from(require_value(args, &mut i, "--out-star")?))
@@ -81,7 +77,7 @@ pub fn run_xeasy_import_cli(args: &[String]) -> Result<(), String> {
             "--exp" => exp_override = Some(require_value(args, &mut i, "--exp")?),
             "--help" | "-h" => {
                 println!(
-                    "Usage: ferric xeasy-import --prot <file.prot> [--peaks <file.peaks>] [--out-star <shifts.str>] [--out-peaks <peaks.tsv>] [--out-nef <out.nef>] [--exp <EXP>]"
+                    "Usage: ferric xeasy-import --prot <file.prot> [--seq <file.seq|fasta|SEQ>] [--peaks <file.peaks>] [--out-star <shifts.str>] [--out-peaks <peaks.tsv>] [--out-nef <out.nef>] [--exp <EXP>]"
                 );
                 return Ok(());
             }
@@ -91,8 +87,24 @@ pub fn run_xeasy_import_cli(args: &[String]) -> Result<(), String> {
     }
 
     let prot_p = prot_path.ok_or("xeasy-import requires --prot <file.prot>")?;
-    let prot = read_prot(&prot_p)?;
-    let ref_data = prot.to_reference()?;
+    let mut prot = read_prot(&prot_p)?;
+    let seq_override = match seq_spec.as_deref() {
+        Some(spec) => Some(load_seq_override(spec)?),
+        None => None,
+    };
+    if let Some(ref ov) = seq_override {
+        for e in &mut prot.entries {
+            if e.res_name.is_none() {
+                if let Some(rn) = ov.get(&e.res_seq) {
+                    e.res_name = Some(rn.clone());
+                }
+            }
+        }
+    }
+    let (ref_data, ref_warnings) = prot.to_reference_with_warnings(seq_override.as_ref())?;
+    for w in &ref_warnings {
+        eprintln!("warning: {w}");
+    }
 
     let mut xeasy_lists: Vec<XeasyPeakList> = Vec::with_capacity(peak_paths.len());
     let mut flat_peaks: Vec<Peak> = Vec::new();
@@ -127,7 +139,13 @@ pub fn run_xeasy_import_cli(args: &[String]) -> Result<(), String> {
     }
     if let Some(np) = out_nef {
         let proj = project_stem(&prot_p);
-        let doc = to_nef_document(&proj, &prot, &xeasy_lists, exp_override.as_deref())?;
+        let (doc, nef_warnings) =
+            to_nef_document_with_warnings(&proj, &prot, &xeasy_lists, exp_override.as_deref())?;
+        for w in &nef_warnings {
+            if !ref_warnings.contains(w) {
+                eprintln!("warning: {w}");
+            }
+        }
         write_nef_file(&np, &doc)?;
         println!("  Wrote NEF v1.1 project -> {}", np.display());
     }
@@ -176,7 +194,11 @@ pub fn run_xeasy_export_cli(args: &[String]) -> Result<(), String> {
         }
         (None, Some(np)) => {
             let doc = read_nef_file(&np)?;
-            from_nef_document(&doc)?
+            let (p, pls, warnings) = from_nef_document_with_warnings(&doc)?;
+            for w in warnings {
+                eprintln!("warning: {w}");
+            }
+            (p, pls)
         }
         (Some(_), Some(_)) => {
             return Err("xeasy-export accepts either --star or --nef, not both".to_string());
@@ -217,12 +239,21 @@ pub fn run_xeasy_export_cli(args: &[String]) -> Result<(), String> {
                 opp.display()
             );
         } else {
-            for (idx, pl) in peak_lists.iter().enumerate() {
-                let label = pl
-                    .spectrum
-                    .clone()
-                    .unwrap_or_else(|| format!("spec{}", idx + 1));
-                let target = per_experiment_peaks_path(&opp, &label);
+            let parent = opp.parent().unwrap_or_else(|| Path::new(""));
+            let stem = opp
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("peaks");
+            let ext = opp
+                .extension()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("peaks");
+            let filenames = unique_peak_list_filenames(&peak_lists, stem, ext);
+            for (pl, fname) in peak_lists.iter().zip(filenames) {
+                let target = parent.join(fname);
+                let label = pl.spectrum.as_deref().unwrap_or("spec");
                 write_xeasy_peaks(&target, pl)?;
                 println!(
                     "  Wrote {}D .peaks ({label}, {} peaks) -> {}",

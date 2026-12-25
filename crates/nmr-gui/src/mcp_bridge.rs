@@ -4073,7 +4073,8 @@ fn dispatch_mcp_jsonrpc_object(
                                 ));
                             }
                         }
-                        WorkbenchAction::ExportAssignedSparkyLists => {
+                        WorkbenchAction::ExportAssignedSparkyLists
+                        | WorkbenchAction::ExportXeasyCara => {
                             if let Err(err) = inner.resolve_sandboxed_sparky_dir(
                                 &inner.current_export_prefix,
                                 overwrite,

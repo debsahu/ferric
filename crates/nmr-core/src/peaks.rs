@@ -119,7 +119,7 @@ pub const EXPERIMENT_NAMES: [&str; 7] = [
     "HSQC", "HNCA", "HNCOCA", "HNCACB", "CBCACONH", "HNCO", "HNCACO",
 ];
 
-pub const ALL_EXPERIMENT_NAMES: [&str; 23] = [
+pub const ALL_EXPERIMENT_NAMES: [&str; 24] = [
     "HSQC",
     "HNCA",
     "HNCOCA",
@@ -136,6 +136,7 @@ pub const ALL_EXPERIMENT_NAMES: [&str; 23] = [
     "HCCHCOSY",
     "NOESY15N",
     "NOESY13C",
+    "NOESY4D",
     "AROM_C13HSQC",
     "HBCBCGCDHD",
     "HBCBCGCDCEHE",

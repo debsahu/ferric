@@ -1011,7 +1011,30 @@ pub struct NefWorkbenchSaveframe {
 }
 
 /// Complete in-memory NEF v1.1 data block (`data_nef_<project_name>`).
+/// Optional vendor-prefixed `save_ferric_xeasy_prot` atom row preserving original `.prot`
+/// atom IDs, residue labels, uncertainties, and unassigned `999.000` entries across NEF v1.1.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NefXeasyProtMetaRow {
+    pub atom_id: u32,
+    pub res_seq: i32,
+    pub atom_name: String,
+    pub shift_ppm: Option<f64>,
+    pub shift_err: f64,
+    pub res_name: Option<String>,
+    pub one_letter: Option<String>,
+    pub comment: Option<String>,
+}
+
+/// Optional vendor-prefixed `save_ferric_xeasy_prot` saveframe (`NEF v1.1` extensibility).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NefXeasyProtMeta {
+    pub rows: Vec<NefXeasyProtMetaRow>,
+    #[serde(default)]
+    pub comments: Vec<String>,
+}
+
+/// Complete parsed or constructed NEF v1.1 document.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NefDocument {
     pub project_name: String,
     pub meta_data: NefMetaData,
@@ -1025,6 +1048,9 @@ pub struct NefDocument {
     /// Optional vendor-prefixed `save_nmrassign_workbench` session saveframe (`NEF v1.1` extensibility).
     #[serde(default)]
     pub workbench_session: Option<NefWorkbenchSaveframe>,
+    /// Optional vendor-prefixed `save_ferric_xeasy_prot` metadata saveframe (`NEF v1.1` extensibility).
+    #[serde(default)]
+    pub xeasy_prot_meta: Option<NefXeasyProtMeta>,
 }
 
 impl NefDocument {
@@ -1039,6 +1065,7 @@ impl NefDocument {
             dihedral_restraint_lists: Vec::new(),
             rdc_restraint_lists: Vec::new(),
             workbench_session: None,
+            xeasy_prot_meta: None,
         }
     }
 
@@ -2514,10 +2541,89 @@ pub fn read_nef_str(text: &str) -> Result<NefDocument, String> {
                 .starts_with("nmrassign_workbench")
         {
             doc.workbench_session = Some(parse_workbench_saveframe(&sf)?);
+        } else if cat == "ferric_xeasy_prot" || sf.name.eq_ignore_ascii_case("ferric_xeasy_prot") {
+            doc.xeasy_prot_meta = Some(parse_xeasy_prot_meta_saveframe(&sf)?);
         }
     }
 
     Ok(doc)
+}
+
+fn parse_xeasy_prot_meta_saveframe(sf: &Saveframe) -> Result<NefXeasyProtMeta, String> {
+    let mut rows = Vec::new();
+    let mut comments = Vec::new();
+    for (ltags, lrows) in &sf.loops {
+        if ltags
+            .iter()
+            .any(|t| t.starts_with("_ferric_xeasy_prot_atom."))
+        {
+            let c_id = col_idx(ltags, "atom_id")
+                .ok_or_else(|| "missing _ferric_xeasy_prot_atom.atom_id".to_string())?;
+            let c_seq = col_idx(ltags, "res_seq")
+                .ok_or_else(|| "missing _ferric_xeasy_prot_atom.res_seq".to_string())?;
+            let c_atom = col_idx(ltags, "atom_name")
+                .ok_or_else(|| "missing _ferric_xeasy_prot_atom.atom_name".to_string())?;
+            let c_val = col_idx(ltags, "shift_ppm");
+            let c_err = col_idx(ltags, "shift_err");
+            let c_rname = col_idx(ltags, "res_name");
+            let c_one = col_idx(ltags, "one_letter");
+            let c_cmt = col_idx(ltags, "comment");
+            for r in lrows {
+                let atom_id = r[c_id]
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid _ferric_xeasy_prot_atom.atom_id: {e}"))?;
+                let res_seq = r[c_seq]
+                    .trim()
+                    .parse::<i32>()
+                    .map_err(|e| format!("invalid _ferric_xeasy_prot_atom.res_seq: {e}"))?;
+                let atom_name = decode_lossless_star_token(&r[c_atom])?;
+                let shift_ppm = match c_val.and_then(|c| opt_str(&r[c])) {
+                    Some(s) => Some(parse_strict_finite_f64(
+                        &s,
+                        "_ferric_xeasy_prot_atom.shift_ppm",
+                    )?),
+                    None => None,
+                };
+                let shift_err = match c_err.and_then(|c| opt_str(&r[c])) {
+                    Some(s) => parse_strict_finite_f64(&s, "_ferric_xeasy_prot_atom.shift_err")?,
+                    None => 0.0,
+                };
+                let res_name = c_rname
+                    .filter(|&c| r[c] != "." && r[c] != "?")
+                    .map(|c| decode_lossless_star_token(&r[c]))
+                    .transpose()?;
+                let one_letter = c_one
+                    .filter(|&c| r[c] != "." && r[c] != "?")
+                    .map(|c| decode_lossless_star_token(&r[c]))
+                    .transpose()?;
+                let comment = c_cmt
+                    .filter(|&c| r[c] != "." && r[c] != "?")
+                    .map(|c| decode_lossless_star_token(&r[c]))
+                    .transpose()?;
+                rows.push(NefXeasyProtMetaRow {
+                    atom_id,
+                    res_seq,
+                    atom_name,
+                    shift_ppm,
+                    shift_err,
+                    res_name,
+                    one_letter,
+                    comment,
+                });
+            }
+        } else if ltags
+            .iter()
+            .any(|t| t.starts_with("_ferric_xeasy_prot_comment."))
+        {
+            if let Some(c_txt) = col_idx(ltags, "text") {
+                for r in lrows {
+                    comments.push(decode_lossless_star_token(&r[c_txt])?);
+                }
+            }
+        }
+    }
+    Ok(NefXeasyProtMeta { rows, comments })
 }
 
 fn parse_exact_f64_tag(
@@ -3532,6 +3638,68 @@ pub fn write_nef_str(doc: &NefDocument) -> String {
     // 7. Optional vendor-prefixed `save_nmrassign_workbench` (`NEF v1.1` extensibility)
     if let Some(ref wb) = doc.workbench_session {
         write_workbench_saveframe(&mut out, wb);
+    }
+
+    // 8. Optional vendor-prefixed `save_ferric_xeasy_prot` (`NEF v1.1` extensibility)
+    if let Some(ref meta) = doc.xeasy_prot_meta {
+        if !meta.rows.is_empty() || !meta.comments.is_empty() {
+            out.push_str("save_ferric_xeasy_prot\n");
+            out.push_str("   _ferric_xeasy_prot.sf_category  ferric_xeasy_prot\n");
+            out.push_str("   _ferric_xeasy_prot.sf_framecode ferric_xeasy_prot\n\n");
+            if !meta.rows.is_empty() {
+                out.push_str("   loop_\n");
+                out.push_str("      _ferric_xeasy_prot_atom.atom_id\n");
+                out.push_str("      _ferric_xeasy_prot_atom.res_seq\n");
+                out.push_str("      _ferric_xeasy_prot_atom.atom_name\n");
+                out.push_str("      _ferric_xeasy_prot_atom.shift_ppm\n");
+                out.push_str("      _ferric_xeasy_prot_atom.shift_err\n");
+                out.push_str("      _ferric_xeasy_prot_atom.res_name\n");
+                out.push_str("      _ferric_xeasy_prot_atom.one_letter\n");
+                out.push_str("      _ferric_xeasy_prot_atom.comment\n\n");
+                for row in &meta.rows {
+                    let sh = row
+                        .shift_ppm
+                        .map(|v| format!("{v:.6}"))
+                        .unwrap_or_else(|| ".".to_string());
+                    let rn = row
+                        .res_name
+                        .as_deref()
+                        .map(encode_lossless_star_token)
+                        .unwrap_or_else(|| ".".to_string());
+                    let ol = row
+                        .one_letter
+                        .as_deref()
+                        .map(encode_lossless_star_token)
+                        .unwrap_or_else(|| ".".to_string());
+                    let cm = row
+                        .comment
+                        .as_deref()
+                        .map(encode_lossless_star_token)
+                        .unwrap_or_else(|| ".".to_string());
+                    out.push_str(&format!(
+                        "      {} {} {} {} {:.6} {} {} {}\n",
+                        row.atom_id,
+                        row.res_seq,
+                        encode_lossless_star_token(&row.atom_name),
+                        sh,
+                        row.shift_err,
+                        rn,
+                        ol,
+                        cm
+                    ));
+                }
+                out.push_str("   stop_\n\n");
+            }
+            if !meta.comments.is_empty() {
+                out.push_str("   loop_\n");
+                out.push_str("      _ferric_xeasy_prot_comment.text\n\n");
+                for c in &meta.comments {
+                    out.push_str(&format!("      {}\n", encode_lossless_star_token(c)));
+                }
+                out.push_str("   stop_\n\n");
+            }
+            out.push_str("save_\n\n");
+        }
     }
 
     out

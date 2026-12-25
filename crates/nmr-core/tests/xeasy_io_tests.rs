@@ -1,106 +1,376 @@
-//! Integration tests for clean-room XEASY & CARA `.prot` / `.peaks` interchange (`T36.1`).
+//! Integration tests for clean-room XEASY & CARA `.prot` / `.peaks` interchange (`T36.1` R2).
+//!
+//! All fixtures are self-authored directly from the published Bartels et al. (1995) and
+//! open XEASY/CARA format descriptions (never generated from `format_peaks` output).
 
-use nmr_core::nef::{read_nef_str, write_nef_str};
+use nmr_core::nef::{
+    read_nef_str, write_nef_str, NefAssignedShift, NefMolecularSystem, NefSequenceResidue,
+    NefShiftList,
+};
 use nmr_core::nmrstar::{read_star_str_all_atoms, Reference};
-use nmr_core::peaks::{read_peaks_str, Peak};
+use nmr_core::peaks::Peak;
 use nmr_core::xeasy_io::{
-    format_peaks, format_prot, from_nef_document, looks_like_prot_str, looks_like_xeasy_peaks_str,
-    parse_peaks_str, parse_prot_str, to_nef_document, ProtList, XeasyPeakList,
-    UNASSIGNED_SHIFT_SENTINEL,
+    classify_axis_nucleus, format_peaks, format_prot, from_nef_document_with_warnings,
+    looks_like_prot_str, looks_like_xeasy_peaks_str, parse_peaks_str, parse_prot_str,
+    to_nef_document_with_warnings, unique_peak_list_filenames, AxisNucleus, ProtList,
+    XeasyPeakList, UNASSIGNED_SHIFT_SENTINEL,
 };
 
 #[test]
-fn prot_parse_format_round_trip_with_sentinel_and_comments() {
-    let raw = "\
-# XEASY/CARA shift list fixture
-# Collected at 298 K
-
-   1   8.245   0.020   HN      1  # amide proton
-   2 120.410   0.200   N       1
-   3 999.000   0.000   CB      1  # unassigned sentinel
-   4  54.320   0.150   CA      1
-   5  -1.234   0.020   H      -2  # negative cloning tag residue
+fn b1_all_four_public_peaks_layouts_and_b2_continuation_lines() {
+    // 1. Documented layout: unused integer column `0` between int_method and a1..an
+    let doc_layout = "\
+# Number of dimensions 2
+#INAME 1 1H
+#INAME 2 15N
+#SPECTRUM HSQC
+   1   8.210 120.400 1 U  1.234567e+06  5.000e+02 r   0   101   205  # primary
+                                                          102   206  #VC 0 #QU 0.85 #SUP 0.90
+                                                          103   207  #VC 1 #QU 0.40
 ";
-    let prot = parse_prot_str(raw).expect("parse .prot");
-    assert_eq!(prot.entries.len(), 5);
-    assert_eq!(prot.assigned_count(), 4);
-    assert_eq!(prot.unassigned_count(), 1);
-    assert_eq!(prot.comments.len(), 2);
-
-    assert_eq!(prot.entries[0].atom_id, 1);
-    assert_eq!(prot.entries[0].shift_ppm, Some(8.245));
-    assert_eq!(prot.entries[0].atom_name, "HN");
-    assert_eq!(prot.entries[0].comment.as_deref(), Some("amide proton"));
-
-    assert_eq!(prot.entries[2].shift_ppm, None);
-    assert_eq!(prot.entries[4].res_seq, -2);
-    assert_eq!(prot.entries[4].shift_ppm, Some(-1.234));
-
-    let formatted = format_prot(&prot);
-    assert!(formatted.contains("999.000"));
-    assert!(formatted.contains("# XEASY/CARA shift list fixture"));
-    let reparsed = parse_prot_str(&formatted).expect("reparse formatted .prot");
-    assert_eq!(reparsed, prot);
-
-    // Converting to Reference skips 999.000 sentinel and normalizes HN -> H
-    let ref_data = prot.to_reference().expect("to_reference");
-    assert_eq!(ref_data.shifts.len(), 4);
-    let idx_1 = ref_data.seq_ids.iter().position(|&s| s == 1).unwrap();
-    assert_eq!(ref_data.shifts.get(&(idx_1, "H".to_string())), Some(&8.245));
+    let pl_doc = parse_peaks_str(doc_layout).expect("parse documented layout + continuations");
+    assert_eq!(pl_doc.ndim, 2);
+    assert_eq!(pl_doc.peaks.len(), 1);
+    let pk = &pl_doc.peaks[0];
+    assert_eq!(pk.int_method, "r");
+    assert_eq!(pk.spec_code, "U");
+    assert_eq!(pk.unused_int, 0);
+    assert_eq!(pk.assignments, vec![Some(101), Some(205)]);
+    assert_eq!(pk.alt_assignments.len(), 2);
     assert_eq!(
-        ref_data.shifts.get(&(idx_1, "N".to_string())),
-        Some(&120.410)
+        pk.alt_assignments[0].assignments,
+        vec![Some(102), Some(206)]
     );
     assert_eq!(
-        ref_data.shifts.get(&(idx_1, "CB".to_string())),
-        None,
-        "999.000 sentinel must not leak into assigned shifts"
+        pk.alt_assignments[0].comment.as_deref(),
+        Some("VC 0 #QU 0.85 #SUP 0.90")
     );
+    assert_eq!(
+        pk.alt_assignments[1].assignments,
+        vec![Some(103), Some(207)]
+    );
+
+    // R2 test #2: verify format_peaks emits the unused integer column in the EXACT documented slot
+    let written = format_peaks(&pl_doc);
+    let first_data_line = written
+        .lines()
+        .find(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+        .expect("data line");
+    let data_tokens: Vec<&str> = first_data_line
+        .split_once('#')
+        .map(|(l, _)| l)
+        .unwrap_or(first_data_line)
+        .split_whitespace()
+        .collect();
+    assert_eq!(
+        data_tokens.len(),
+        11,
+        "2D documented row must have 2*2+7=11 tokens, got {data_tokens:?}"
+    );
+    assert_eq!(data_tokens[7], "r", "integration method slot");
+    assert_eq!(data_tokens[8], "0", "documented unused integer slot");
+    assert_eq!(data_tokens[9], "101", "first atom id slot");
+    assert_eq!(data_tokens[10], "205", "second atom id slot");
+
+    // 2. Trailing zero layout: `0 a1..an 0`
+    let trailing_zero = "\
+# Number of dimensions 3
+#INAME 1 1H
+#INAME 2 15N
+#INAME 3 13C
+#SPECTRUM HNCACB
+   7   8.210 120.400  54.300 2 T -1.234567e+06  1.000e+02 r   0   10   20   30   0
+";
+    let pl_tz = parse_peaks_str(trailing_zero).expect("parse trailing-zero layout");
+    assert_eq!(pl_tz.peaks[0].spec_code, "T");
+    assert_eq!(pl_tz.peaks[0].int_method, "r");
+    assert_eq!(pl_tz.peaks[0].unused_int, 0);
+    assert_eq!(
+        pl_tz.peaks[0].assignments,
+        vec![Some(10), Some(20), Some(30)]
+    );
+    assert_eq!(pl_tz.peaks[0].trailing_int, Some(0));
+    assert!((pl_tz.peaks[0].volume + 1_234_567.0).abs() < 1e-2);
+
+    // 3. Text assignments plus tags + dashes
+    let text_assign = "\
+# Number of dimensions 3
+#INAME 1 HN
+#INAME 2 H
+#INAME 3 N
+#SPECTRUM NOESY15N
+   1   8.210   4.320 120.400 1 U  2.500000e+05  0.000e+00 e   0   H.A2  H.A3  N.A4  #MAP 403
+   2   7.950   2.150 118.200 1 U  1.500000e+05  0.000e+00 e   0   -     -     -
+";
+    let pl_txt = parse_peaks_str(text_assign).expect("parse text-assignment layout");
+    assert_eq!(
+        pl_txt.peaks[0].text_assignments,
+        vec![
+            Some("H.A2".to_string()),
+            Some("H.A3".to_string()),
+            Some("N.A4".to_string())
+        ]
+    );
+    assert_eq!(pl_txt.peaks[0].comment.as_deref(), Some("MAP 403"));
+    assert_eq!(pl_txt.peaks[1].assignments, vec![None, None, None]);
+    assert_eq!(pl_txt.peaks[1].text_assignments, vec![None, None, None]);
+
+    // 4. Short unassigned row ending right after vol_err
+    let short_row = "\
+# Number of dimensions 2
+#INAME 1 1H
+#INAME 2 15N
+#SPECTRUM HSQC
+   1   8.123 121.456 1 U  5.000e+04  2.500e+02
+";
+    let pl_short = parse_peaks_str(short_row).expect("parse short unassigned row");
+    assert_eq!(pl_short.peaks[0].int_method, "-");
+    assert_eq!(pl_short.peaks[0].unused_int, 0);
+    assert_eq!(pl_short.peaks[0].assignments, vec![None, None]);
+}
+
+#[test]
+fn b4_permuted_axis_orders_and_4d_preservation() {
+    // 3D permuted: 13C, 15N, 1H (no #SPECTRUM)
+    let p3 = "\
+# Number of dimensions 3
+#INAME 1 13C
+#INAME 2 15N
+#INAME 3 1H
+   1  54.300 120.400   8.210 1 U  1.000e+05  0.000e+00 e   0   0   0   0
+";
+    let pks3 = parse_peaks_str(p3).unwrap().to_peaks(None).unwrap();
+    assert!((pks3[0].h - 8.21).abs() < 1e-4);
+    assert!((pks3[0].n - 120.4).abs() < 1e-3);
+    assert!((pks3[0].c.unwrap() - 54.3).abs() < 1e-3);
+
+    // 2D permuted: 15N, 1H (no #SPECTRUM)
+    let p2 = "\
+# Number of dimensions 2
+#INAME 1 15N
+#INAME 2 1H
+   1 120.400   8.210 1 U  1.000e+05  0.000e+00 e   0   0   0
+";
+    let pks2 = parse_peaks_str(p2).unwrap().to_peaks(None).unwrap();
+    assert_eq!(pks2[0].exp, "HSQC");
+    assert!((pks2[0].h - 8.21).abs() < 1e-4);
+    assert!((pks2[0].n - 120.4).abs() < 1e-3);
+
+    // 4D permuted via generic axis-format header: H, C, HN, N (no #SPECTRUM)
+    let p4 = "\
+# Number of dimensions 4
+#AXISFORMAT H C HN N
+   1   1.250  42.100   8.210 120.400 1 U  4.200e+04  2.000e+02 e   0   0   0   0   0
+";
+    let pks4 = parse_peaks_str(p4).unwrap().to_peaks(None).unwrap();
+    assert_eq!(pks4[0].exp, "NOESY4D");
+    assert!((pks4[0].h - 8.21).abs() < 1e-4);
+    assert!((pks4[0].n - 120.4).abs() < 1e-3);
+    assert!((pks4[0].c.unwrap() - 42.1).abs() < 1e-3);
+    assert!((pks4[0].h2.unwrap() - 1.25).abs() < 1e-4);
+
+    // Re-exporting that 4D Peak MUST stay 4D (never drop a dimension to 3D!)
+    let re_4d = XeasyPeakList::from_peaks("NOESY4D", &pks4).unwrap();
+    assert_eq!(re_4d.ndim, 4);
+    let reparsed = parse_peaks_str(&format_peaks(&re_4d)).unwrap();
+    assert_eq!(reparsed.ndim, 4);
+    assert_eq!(reparsed.peaks[0].coords.len(), 4);
+
+    // Permuted 3D with #SPECTRUM override
+    let p3_spec = "\
+# Number of dimensions 3
+#INAME 1 13C
+#INAME 2 15N
+#INAME 3 1H
+#SPECTRUM HNCACB
+   1  18.900 120.400   8.210 2 U -5.000e+04  1.000e+02 r   0   0   0   0
+";
+    let pks3s = parse_peaks_str(p3_spec).unwrap().to_peaks(None).unwrap();
+    assert_eq!(pks3s[0].exp, "HNCACB");
+    assert!((pks3s[0].h - 8.21).abs() < 1e-4);
+    assert!((pks3s[0].c.unwrap() - 18.9).abs() < 1e-3);
+    assert_eq!(pks3s[0].sign, -1);
+
+    // Ambiguous w1, w2 without #SPECTRUM must fail explicitly
+    let amb = "\
+# Number of dimensions 2
+#INAME 1 w1
+#INAME 2 w2
+   1 8.21 120.4 1 U 1.0e4 0.0 e 0 0 0
+";
+    assert!(parse_peaks_str(amb).unwrap().to_peaks(None).is_err());
+}
+
+#[test]
+fn b5_nef_nucleus_classification_for_hn_hc_n_c_isotopes() {
+    assert_eq!(classify_axis_nucleus("HN"), AxisNucleus::H1);
+    assert_eq!(classify_axis_nucleus("HC"), AxisNucleus::H1);
+    assert_eq!(classify_axis_nucleus("1H"), AxisNucleus::H1);
+    assert_eq!(classify_axis_nucleus("N"), AxisNucleus::N15);
+    assert_eq!(classify_axis_nucleus("15N"), AxisNucleus::N15);
+    assert_eq!(classify_axis_nucleus("C"), AxisNucleus::C13);
+    assert_eq!(classify_axis_nucleus("13C"), AxisNucleus::C13);
+    assert_eq!(classify_axis_nucleus("w1"), AxisNucleus::Unknown);
+
+    let prot = parse_prot_str(
+        "\
+ 101   8.210   0.020   HN      1 ALA A
+ 205 120.400   0.200   N       1 ALA A
+ 309  54.300   0.150   CA      1 ALA A
+ 410   4.120   0.020   HC      1 ALA A
+ 511 999.000   0.000   CB      1 ALA A
+",
+    )
+    .expect("parse 7-col .prot");
+
+    let pks = parse_peaks_str(
+        "\
+# Number of dimensions 3
+#INAME 1 HN
+#INAME 2 N
+#INAME 3 C
+#SPECTRUM HNCACB
+   1   8.210 120.400  54.300 1 U  1.234567e+06  1.000e+02 r   0 101 205 309  # height=0.0012
+                                                               410 205 309  #VC 0 #QU 0.85
+   2   8.210 120.400  18.900 2 T -5.000000e+04  1.000e+02 r   0 101 205 999
+",
+    )
+    .expect("parse peaks with HN/N/C, alt assignment, and dangling atom ID 999");
+
+    let (doc, warnings) =
+        to_nef_document_with_warnings("nucleus_test", &prot, &[pks], None).expect("to_nef");
+    let axes: Vec<&str> = doc.peak_lists[0]
+        .dimensions
+        .iter()
+        .map(|d| d.axis_code.as_str())
+        .collect();
+    assert_eq!(axes, vec!["1H", "15N", "13C"]);
+    assert!(
+        warnings.iter().any(|w| w.contains("999")),
+        "missing atom_id 999 must warn: {warnings:?}"
+    );
+
+    // Round-trip through NEF text: verify S1 (atom_id 101/205/309/410/511 + 999.000),
+    // B2 (continuation alt assignment), and S3 (volume/height/r/T) survive!
+    let nef_txt = write_nef_str(&doc);
+    let reparsed = read_nef_str(&nef_txt).expect("read_nef_str");
+    let (prot_back, lists_back, _) = from_nef_document_with_warnings(&reparsed).expect("from_nef");
+
+    assert_eq!(prot_back.entries.len(), 5);
+    assert_eq!(prot_back.entries[0].atom_id, 101);
+    assert_eq!(prot_back.entries[1].atom_id, 205);
+    assert_eq!(prot_back.entries[4].atom_id, 511);
+    assert_eq!(prot_back.entries[4].shift_ppm, None);
+
+    let pk_back = &lists_back[0].peaks[0];
+    assert_eq!(pk_back.int_method, "r");
+    assert_eq!(pk_back.assignments, vec![Some(101), Some(205), Some(309)]);
+    assert_eq!(pk_back.alt_assignments.len(), 1);
+    assert_eq!(
+        pk_back.alt_assignments[0].assignments,
+        vec![Some(410), Some(205), Some(309)]
+    );
+    assert_eq!(lists_back[0].peaks[1].spec_code, "T");
+    assert!(
+        pk_back.comment.as_deref().unwrap_or("").contains("0.0012"),
+        "height=0.0012 must not truncate to 0.00, got {:?}",
+        pk_back.comment
+    );
+    assert!((pk_back.volume - 1_234_567.0).abs() < 1e-1);
     assert_eq!(UNASSIGNED_SHIFT_SENTINEL, 999.0);
 }
 
 #[test]
-fn prot_to_star_to_nef_to_prot_lossless_round_trip() {
-    let mut ref_data = Reference::new(
-        vec!["MET".to_string(), "ALA".to_string(), "GLY".to_string()],
-        vec![1, 2, 3],
+fn b3_prot_5_6_7_cols_and_s2_s4_s5_s6() {
+    // S6: UTF-8 BOM at start of both .prot and .peaks
+    let bom_prot = "\u{feff}   1   8.210   0.020   H   1 ALA\n   2 999.900   0.000   CA  1 ALA\n   3 -999.000  0.000   CB  1 ALA\n";
+    let p = parse_prot_str(bom_prot).expect("BOM .prot");
+    assert_eq!(p.assigned_count(), 1);
+    assert_eq!(
+        p.unassigned_count(),
+        2,
+        "999.9 and -999.0 must be unassigned"
     );
-    ref_data.shifts.insert((0, "H".to_string()), 8.112);
-    ref_data.shifts.insert((0, "N".to_string()), 119.345);
-    ref_data.shifts.insert((0, "CA".to_string()), 55.120);
-    ref_data.shifts.insert((1, "H".to_string()), 8.456);
-    ref_data.shifts.insert((1, "N".to_string()), 123.789);
-    ref_data.shifts.insert((1, "CA".to_string()), 52.340);
-    ref_data.shifts.insert((1, "CB".to_string()), 18.910);
-    ref_data.shifts.insert((2, "C".to_string()), 174.220);
+    assert_eq!(p.entries[0].res_name.as_deref(), Some("ALA"));
 
-    let prot1 = ProtList::from_reference(&ref_data);
-    let prot1_text = format_prot(&prot1);
-    let prot1_parsed = parse_prot_str(&prot1_text).expect("parse exported .prot");
+    let bom_peaks = "\u{feff}# Number of dimensions 2\n#INAME 1 1H\n#INAME 2 15N\n  1 8.21 120.4 1 U 1e4 0 e 0 0 0\n";
+    assert!(parse_peaks_str(bom_peaks).is_ok());
+    assert!(looks_like_prot_str(bom_prot));
+    assert!(looks_like_xeasy_peaks_str(bom_peaks));
 
-    // Round-trip through NEF v1.1 text
-    let nef_doc = to_nef_document("ubq_mini", &prot1_parsed, &[], None).expect("to_nef");
-    let nef_text = write_nef_str(&nef_doc);
-    let nef_reparsed = read_nef_str(&nef_text).expect("read_nef_str");
-    let (prot2, _) = from_nef_document(&nef_reparsed).expect("from_nef");
+    // S4: Duplicate atom ID fails closed
+    assert!(parse_prot_str("1 8.2 0.02 H 1\n1 8.3 0.02 N 1\n").is_err());
 
-    let ref2 = prot2.to_reference().expect("prot2 -> ref");
-    assert_eq!(ref2.sequence, ref_data.sequence);
-    assert_eq!(ref2.seq_ids, ref_data.seq_ids);
-    assert_eq!(ref2.shifts.len(), ref_data.shifts.len());
-    for (k, &expected) in &ref_data.shifts {
-        let got = ref2.shifts.get(k).copied().expect("shift preserved");
-        assert!(
-            (got - expected).abs() < 1e-3,
-            "mismatch for {k:?}: got {got}, expected {expected}"
-        );
-    }
-    assert_eq!(prot2.entries.len(), prot1.entries.len());
-    for (a, b) in prot1.entries.iter().zip(prot2.entries.iter()) {
-        assert!((a.shift_err - b.shift_err).abs() < 1e-3);
-    }
+    // S4: Duplicate (res_seq, canonical atom_name) warns explicitly (H and HN on residue 1)
+    let dup_atom = parse_prot_str("1 8.21 0.02 H 1 ALA\n2 8.25 0.02 HN 1 ALA\n").unwrap();
+    let (_, warns) = dup_atom.to_reference_with_warnings(None).unwrap();
+    assert!(
+        warns.iter().any(|w| w.contains("duplicate")),
+        "expected duplicate shift warning, got {warns:?}"
+    );
 
-    // Also verify NMR-STAR fixture text round-trip
+    // B3: 5-col .prot without residue names emits UNK warning
+    let p5 = parse_prot_str("1 8.21 0.02 H 1\n").unwrap();
+    let (r5, w5) = p5.to_reference_with_warnings(None).unwrap();
+    assert_eq!(r5.sequence, vec!["UNK".to_string()]);
+    assert!(w5.iter().any(|w| w.contains("UNK")));
+
+    // S5: Multi-chain NEF exports ALL chains and emits warning
+    let mut doc = nmr_core::nef::NefDocument::new("multi");
+    doc.molecular_system = NefMolecularSystem {
+        residues: vec![
+            NefSequenceResidue {
+                chain_code: "A".to_string(),
+                sequence_code: 1,
+                insertion_code: None,
+                residue_name: "ALA".to_string(),
+                linking: "single".to_string(),
+                residue_variant: None,
+                cis_peptide: None,
+            },
+            NefSequenceResidue {
+                chain_code: "B".to_string(),
+                sequence_code: 1,
+                insertion_code: None,
+                residue_name: "GLY".to_string(),
+                linking: "single".to_string(),
+                residue_variant: None,
+                cis_peptide: None,
+            },
+        ],
+    };
+    doc.shift_lists.push(NefShiftList {
+        name: "default".to_string(),
+        atom_chem_shift_units: "ppm".to_string(),
+        shifts: vec![
+            NefAssignedShift {
+                chain_code: "A".to_string(),
+                sequence_code: Some(1),
+                residue_name: "ALA".to_string(),
+                atom_name: "H".to_string(),
+                element: Some("H".to_string()),
+                isotope_number: Some(1),
+                value: 8.11,
+                value_uncertainty: Some(0.02),
+            },
+            NefAssignedShift {
+                chain_code: "B".to_string(),
+                sequence_code: Some(1),
+                residue_name: "GLY".to_string(),
+                atom_name: "H".to_string(),
+                element: Some("H".to_string()),
+                isotope_number: Some(1),
+                value: 8.44,
+                value_uncertainty: Some(0.02),
+            },
+        ],
+        shift_insertion_codes: Default::default(),
+    });
+    let (multi_prot, _, mc_warns) = from_nef_document_with_warnings(&doc).expect("multi-chain");
+    assert_eq!(multi_prot.entries.len(), 2, "both chains must be exported");
+    assert!(mc_warns.iter().any(|w| w.contains("multi-chain")));
+
+    // STAR -> .prot -> format_prot -> parse_prot_str round-trip
     let star_raw = "\
 data_test
 save_assigned_chem_shift_list_1
@@ -113,189 +383,56 @@ save_assigned_chem_shift_list_1
       _Atom_chem_shift.Val
       1 1 10 VAL H   8.321
       2 1 10 VAL N 121.654
-      3 1 10 VAL CA 61.987
    stop_
 save_
 ";
-    let star_ref = read_star_str_all_atoms(star_raw, None).expect("read_star_str_all_atoms");
-    let star_prot = ProtList::from_reference(&star_ref);
-    let star_ref_back = parse_prot_str(&format_prot(&star_prot))
-        .expect("reparse")
-        .to_reference()
-        .expect("to_reference");
-    assert_eq!(star_ref_back.sequence, vec!["VAL".to_string()]);
-    assert_eq!(star_ref_back.seq_ids, vec![10]);
-    assert_eq!(star_ref_back.shifts.len(), 3);
+    let star_ref: Reference = read_star_str_all_atoms(star_raw, None).unwrap();
+    let p_back = parse_prot_str(&format_prot(&ProtList::from_reference(&star_ref))).unwrap();
+    let r_back = p_back.to_reference().unwrap();
+    assert_eq!(r_back.sequence, vec!["VAL".to_string()]);
+    assert_eq!(r_back.seq_ids, vec![10]);
 }
 
 #[test]
-fn peaks_2d_3d_4d_parse_format_and_unassigned_tokens() {
-    let raw_2d = "\
-# Number of dimensions 2
-#INAME 1 1H
-#INAME 2 15N
-#SPECTRUM HSQC
-#FORMAT w1 w2
-  1   8.2100 120.4000 1 U  1.250e+05  5.000e+02 e   1   2  # assigned
-  2   7.9500 118.1000 1 U  9.500e+04  0.000e+00 r   0   -  # unassigned
-";
-    let pl2 = parse_peaks_str(raw_2d).expect("parse 2D");
-    assert_eq!(pl2.ndim, 2);
-    assert_eq!(pl2.axis_names, vec!["1H", "15N"]);
-    assert_eq!(pl2.spectrum.as_deref(), Some("HSQC"));
-    assert_eq!(pl2.header_comments.len(), 2);
-    assert_eq!(pl2.peaks[0].assignments, vec![Some(1), Some(2)]);
-    assert_eq!(pl2.peaks[1].assignments, vec![None, None]);
-    let reparsed_2d = parse_peaks_str(&format_peaks(&pl2)).expect("reparse 2D");
-    assert_eq!(reparsed_2d, pl2);
-
-    let raw_3d = "\
-# Number of dimensions 3
-#INAME 1 HN
-#INAME 2 N
-#INAME 3 C
-#SPECTRUM HNCACB
-  1   8.2100 120.4000  54.3000 1 U  2.000e+05  1.000e+03 e   1   2   3
-  2   8.2100 120.4000  18.9000 2 U -1.500e+05  1.000e+03 e   1   2   -
-";
-    let pl3 = parse_peaks_str(raw_3d).expect("parse 3D");
-    assert_eq!(pl3.ndim, 3);
-    assert_eq!(pl3.peaks.len(), 2);
-    let pks3 = pl3.to_peaks(None).expect("to_peaks 3D");
-    assert_eq!(pks3[0].exp, "HNCACB");
-    assert_eq!(pks3[0].sign, 1);
-    assert_eq!(pks3[1].sign, -1);
-    assert_eq!(pks3[1].volume, Some(150_000.0));
-    assert_eq!(pks3[1].c, Some(18.9));
-
-    let raw_4d = "\
-# Number of dimensions 4
-#INAME 1 1H
-#INAME 2 15N
-#INAME 3 13C
-#INAME 4 1H
-#SPECTRUM NOESY4D
-  1   8.2100 120.4000  42.1000   1.2500 1 U  4.200e+04  2.000e+02 e   1   2   0   -  # 4D crosspeak
-";
-    let pl4 = parse_peaks_str(raw_4d).expect("parse 4D");
-    assert_eq!(pl4.ndim, 4);
-    assert_eq!(pl4.peaks[0].coords, vec![8.21, 120.4, 42.1, 1.25]);
-    assert_eq!(pl4.peaks[0].assignments, vec![Some(1), Some(2), None, None]);
-    let reparsed_4d = parse_peaks_str(&format_peaks(&pl4)).expect("reparse 4D");
-    assert_eq!(reparsed_4d, pl4);
-    let pks4 = pl4.to_peaks(None).expect("to_peaks 4D");
-    assert_eq!(pks4[0].h2, Some(1.25));
-    assert_eq!(pks4[0].c, Some(42.1));
-}
-
-#[test]
-fn peak_tsv_and_nef_assigned_peak_round_trip() {
-    let peaks = vec![
-        Peak::triple("HNCACB", 8.2104, 120.412, 54.321, 1).with_intensity(1000.0, Some(5000.0)),
-        Peak::triple("HNCACB", 8.2104, 120.412, 18.905, -1).with_intensity(800.0, None),
-        Peak::triple("HNCA", 7.9912, 118.234, 58.111, -1),
-    ];
-
-    let grouped = XeasyPeakList::from_peaks_grouped(&peaks).expect("from_peaks_grouped");
-    assert_eq!(grouped.len(), 2);
-    let mut restored = Vec::new();
-    for g in &grouped {
-        let reparsed = parse_peaks_str(&format_peaks(g)).expect("reparse grouped");
-        restored.extend(reparsed.to_peaks(None).expect("to_peaks"));
-    }
-    assert_eq!(restored.len(), peaks.len());
-    for (a, b) in peaks.iter().zip(restored.iter()) {
-        assert_eq!(a.exp, b.exp);
-        assert!((a.h - b.h).abs() < 1e-4);
-        assert!((a.n - b.n).abs() < 1e-3);
-        assert_eq!(a.sign, b.sign);
-        assert_eq!(a.volume, b.volume);
-        assert_eq!(a.height, b.height);
-    }
-
-    // TSV sanity check using peaks.rs parser
-    let tsv = "\
-experiment\tH\tN\tC\tsign\theight\tvolume
-HSQC\t8.1200\t121.300\t.\t1\t.\t1234.50
-";
-    let parsed_tsv = read_peaks_str(tsv).expect("read_peaks_str");
-    let xl = XeasyPeakList::from_peaks("HSQC", &parsed_tsv).expect("from_peaks");
-    let back = xl.to_peaks(None).expect("to_peaks");
-    assert_eq!(back[0].exp, "HSQC");
-    assert!((back[0].h - 8.12).abs() < 1e-4);
-    assert!((back[0].n - 121.3).abs() < 1e-3);
-    assert_eq!(back[0].volume, Some(1234.5));
-
-    // Assigned .prot + .peaks <-> NEF preserves peak dimension assignments
-    let prot = parse_prot_str(
-        "\
-# FERRIC-SEQ 1:ALA
-  1   8.210   0.020   H   1
-  2 120.400   0.200   N   1
-",
-    )
-    .unwrap();
-    let pks = parse_peaks_str(
-        "\
-# Number of dimensions 2
-#INAME 1 1H
-#INAME 2 15N
-#SPECTRUM HSQC
-  1   8.2100 120.4000 1 U  1.000e+04  0.000e+00 e   1   2
-",
-    )
-    .unwrap();
-    let doc = to_nef_document("assigned_demo", &prot, &[pks], None).expect("to_nef");
+fn b7_unique_peak_list_filenames_prevent_overwrite() {
+    let l1 = XeasyPeakList::from_peaks("HNCACB", &[Peak::triple("HNCACB", 8.1, 120.0, 54.0, 1)])
+        .unwrap();
+    let l2 = XeasyPeakList::from_peaks("HNCACB", &[Peak::triple("HNCACB", 8.2, 121.0, 55.0, 1)])
+        .unwrap();
+    let l3 = XeasyPeakList::from_peaks("HSQC", &[Peak::hsqc(8.1, 120.0)]).unwrap();
+    let names = unique_peak_list_filenames(&[l1, l2, l3], "two", "peaks");
     assert_eq!(
-        doc.peak_lists[0].peaks[0].sequence_codes,
-        vec![Some(1), Some(1)]
+        names,
+        vec![
+            "two_HNCACB_1.peaks".to_string(),
+            "two_HNCACB_2.peaks".to_string(),
+            "two_HSQC.peaks".to_string()
+        ]
     );
-    assert_eq!(
-        doc.peak_lists[0].peaks[0].atom_names,
-        vec![Some("H".to_string()), Some("N".to_string())]
-    );
-    let (_, back_lists) = from_nef_document(&doc).expect("from_nef");
-    assert_eq!(back_lists[0].peaks[0].assignments, vec![Some(1), Some(2)]);
 }
 
 #[test]
-fn sniff_helpers_and_adversarial_error_cases() {
-    assert!(looks_like_prot_str("  1  8.210  0.020  H  1\n"));
-    assert!(!looks_like_prot_str("HSQC\t8.21\t120.4\t.\t1\n"));
-    assert!(looks_like_xeasy_peaks_str(
-        "# Number of dimensions 3\n#INAME 1 H\n"
-    ));
-    assert!(!looks_like_xeasy_peaks_str("# just a comment\n1 2 3\n"));
-
-    // Bad dimension counts
+fn adversarial_error_cases() {
     for bad in ["1", "5", "0", "abc"] {
-        let txt = format!("# Number of dimensions {bad}\n");
-        let err = parse_peaks_str(&txt).expect_err("must reject bad dimension count");
-        assert!(err.contains("line 1"), "missing line number: {err}");
+        let err = parse_peaks_str(&format!("# Number of dimensions {bad}\n")).unwrap_err();
+        assert!(err.contains("line 1"));
     }
-
-    // Missing dimension header
-    assert!(parse_peaks_str("1 8.2 120.4 1 U 100 0 e 0 0\n").is_err());
-
-    // Wrong column count
-    let bad_cols = "# Number of dimensions 2\n1 8.2 120.4 1 U 100 0 e 0\n";
-    let err = parse_peaks_str(bad_cols).expect_err("must reject wrong col count");
-    assert!(err.contains("line 2"));
-
-    // NaN / Inf coordinates & volume
+    assert!(parse_peaks_str("1 8.2 120.4 1 U 100 0 e 0 0 0\n").is_err());
+    // Continuation line before any peak
+    assert!(parse_peaks_str("# Number of dimensions 2\n1 2\n").is_err());
+    // NaN / Inf
     for bad_num in ["NaN", "inf", "-inf"] {
-        let txt = format!("# Number of dimensions 2\n1 {bad_num} 120.4 1 U 100 0 e 0 0\n");
-        assert!(parse_peaks_str(&txt).is_err());
-        let ptxt = format!("1 {bad_num} 0.02 H 1\n");
-        assert!(parse_prot_str(&ptxt).is_err());
+        assert!(parse_peaks_str(&format!(
+            "# Number of dimensions 2\n1 {bad_num} 120.4 1 U 100 0 e 0 0 0\n"
+        ))
+        .is_err());
+        assert!(parse_prot_str(&format!("1 {bad_num} 0.02 H 1\n")).is_err());
     }
-
-    // .prot wrong column count, zero atom_id, negative uncertainty
+    // Bad .prot column counts / zero atom_id / negative err / huge span
     assert!(parse_prot_str("1 8.2 0.02 H\n").is_err());
+    assert!(parse_prot_str("1 8.2 0.02 H 1 ALA A EXTRA\n").is_err());
     assert!(parse_prot_str("0 8.2 0.02 H 1\n").is_err());
     assert!(parse_prot_str("1 8.2 -0.02 H 1\n").is_err());
-
-    // Excessive residue span DoS guard
     let span_prot = parse_prot_str("1 8.2 0.02 H 1\n2 8.3 0.02 H 500000\n").unwrap();
     assert!(span_prot.to_reference().is_err());
 }

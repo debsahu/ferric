@@ -5,7 +5,9 @@
 //!   "The program XEASY for computer-supported NMR spectral analysis of biological
 //!   macromolecules", *J. Biomol. NMR* **6** (1995), 1–10.
 //! - Openly documented XEASY and CARA `.prot` / `.peaks` ASCII interchange format
-//!   specifications (`# Number of dimensions`, `#INAME`, `#SPECTRUM`, `999.000`
+//!   specifications (`# Number of dimensions`, `#INAME`, `#SPECTRUM`, generic axis-format
+//!   header lines, documented unused integer column between integration method and atom
+//!   assignments, continuation lines for ambiguous assignments, magnitude `> 900 ppm`
 //!   unassigned chemical-shift sentinel, and `0`/`-` unassigned peak-dimension tokens).
 //!
 //! Zero proprietary binaries, source code, or parameter files were consulted.
@@ -16,35 +18,141 @@ use std::path::Path;
 
 use crate::nef::{
     infer_element_and_isotope, NefAssignedShift, NefDocument, NefMolecularSystem, NefPeak,
-    NefPeakList, NefShiftList, NefSpectrumDimension,
+    NefPeakList, NefShiftList, NefSpectrumDimension, NefXeasyProtMeta, NefXeasyProtMetaRow,
 };
 use crate::nmrstar::Reference;
 use crate::peaks::Peak;
 use crate::priors::ATOMS;
 
-/// Chemical-shift sentinel representing an unassigned resonance in XEASY/CARA `.prot` files.
+/// Canonical chemical-shift sentinel written for unassigned resonances in `.prot` files.
 pub const UNASSIGNED_SHIFT_SENTINEL: f64 = 999.0;
 
-/// Tolerance used to recognize the `999.000` unassigned chemical-shift sentinel.
-const UNASSIGNED_SENTINEL_TOL: f64 = 1e-3;
+/// Threshold (ppm magnitude) above which a `.prot` chemical shift is treated as unassigned.
+pub const UNASSIGNED_SHIFT_THRESHOLD_PPM: f64 = 900.0;
 
 /// Safety limits guarding against oversized or adversarial inputs.
 const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PROT_ENTRIES: usize = 500_000;
 const MAX_PEAK_ENTRIES: usize = 500_000;
+const MAX_ALT_ASSIGNMENTS_PER_PEAK: usize = 10_000;
 const MAX_COMMENTS: usize = 10_000;
 const MAX_RES_SEQ_SPAN: i64 = 100_000;
 const SEQ_COMMENT_PREFIX: &str = "FERRIC-SEQ ";
 
+/// Classified NMR nucleus for a spectral dimension axis label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AxisNucleus {
+    H1,
+    N15,
+    C13,
+    Unknown,
+}
+
+/// Classify a spectral dimension label (e.g. `1H`, `HN`, `HC`, `N`, `15N`, `C`, `13C`, `CA`, `w1`)
+/// into its NMR-active nucleus without confusing `HN` with `15N` or `HC` with `13C`.
+pub fn classify_axis_nucleus(label: &str) -> AxisNucleus {
+    let raw = label.trim().to_ascii_uppercase();
+    if raw.is_empty() {
+        return AxisNucleus::Unknown;
+    }
+    match raw.as_str() {
+        "1H" | "H1" | "H" | "HN" | "HC" | "HA" | "HB" | "HG" | "HD" | "HE" | "HZ" | "HH"
+        | "H_ALI" | "H_ARO" | "H_AMIDE" | "H_DIR" | "H_IND" => return AxisNucleus::H1,
+        "15N" | "N15" | "N" | "NH" | "N_AMIDE" | "N_IND" => return AxisNucleus::N15,
+        "13C" | "C13" | "C" | "CA" | "CB" | "CG" | "CD" | "CE" | "CZ" | "CO" | "C'" | "CAB"
+        | "C_ALI" | "C_ARO" => return AxisNucleus::C13,
+        _ => {}
+    }
+    if raw.starts_with("1H") || raw.starts_with("H1") {
+        return AxisNucleus::H1;
+    }
+    if raw.starts_with("15N") || raw.starts_with("N15") {
+        return AxisNucleus::N15;
+    }
+    if raw.starts_with("13C") || raw.starts_with("C13") {
+        return AxisNucleus::C13;
+    }
+    if raw.starts_with('W') && raw[1..].chars().all(|c| c.is_ascii_digit()) {
+        return AxisNucleus::Unknown;
+    }
+    let bytes = raw.as_bytes();
+    match bytes[0] {
+        b'H' => {
+            if bytes.len() == 1
+                || bytes[1].is_ascii_digit()
+                || matches!(
+                    bytes[1],
+                    b'_' | b'N' | b'C' | b'A' | b'B' | b'G' | b'D' | b'E' | b'Z' | b'H' | b'I'
+                )
+            {
+                AxisNucleus::H1
+            } else {
+                AxisNucleus::Unknown
+            }
+        }
+        b'N' => {
+            if bytes.len() == 1 || bytes[1].is_ascii_digit() || matches!(bytes[1], b'_' | b'H') {
+                AxisNucleus::N15
+            } else {
+                AxisNucleus::Unknown
+            }
+        }
+        b'C' => {
+            if bytes.len() == 1
+                || bytes[1].is_ascii_digit()
+                || matches!(
+                    bytes[1],
+                    b'_' | b'A' | b'B' | b'G' | b'D' | b'E' | b'Z' | b'O' | b'\'' | b'H'
+                )
+            {
+                AxisNucleus::C13
+            } else {
+                AxisNucleus::Unknown
+            }
+        }
+        _ => AxisNucleus::Unknown,
+    }
+}
+
+/// Strip an optional leading UTF-8 byte-order mark (`\u{feff}`).
+#[inline]
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// True when a `.prot` chemical shift value is an unassigned sentinel (`|shift| > 900 ppm`).
+#[inline]
+fn is_unassigned_shift(v: f64) -> bool {
+    v.abs() > UNASSIGNED_SHIFT_THRESHOLD_PPM
+}
+
+/// Format an `f64` with full precision and no unnecessary trailing zeroes (e.g. `0.0012`, `1000`).
+fn format_compact_f64(v: f64) -> String {
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let s = format!("{v:.10}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-0" {
+        format!("{v}")
+    } else {
+        s.to_string()
+    }
+}
+
 /// Single chemical-shift row in an XEASY/CARA `.prot` atom list.
 ///
-/// Format: `<atom_id> <shift_ppm> <shift_err> <atom_name> <res_seq>` (with optional trailing `# comment`).
-/// A `shift_ppm` value of `None` encodes the `999.000` unassigned sentinel.
+/// Supported row layouts:
+/// - 5 columns: `<atom_id> <shift_ppm> <shift_err> <atom_name> <res_seq>`
+/// - 6 columns: `<atom_id> <shift_ppm> <shift_err> <atom_name> <res_seq> <res_name>`
+/// - 7 columns: `<atom_id> <shift_ppm> <shift_err> <atom_name> <res_seq> <res_name> <one_letter>`
+///
+/// A `shift_ppm` value of `None` encodes an unassigned sentinel (`|shift| > 900 ppm`, written as `999.000`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProtEntry {
     /// Positive 1-based atom identifier referenced by `.peaks` assignment columns.
     pub atom_id: u32,
-    /// Chemical shift in ppm, or `None` for the `999.000` unassigned sentinel.
+    /// Chemical shift in ppm, or `None` for an unassigned sentinel (`|shift| > 900 ppm`).
     pub shift_ppm: Option<f64>,
     /// Chemical-shift uncertainty in ppm (`>= 0.0`).
     pub shift_err: f64,
@@ -52,6 +160,10 @@ pub struct ProtEntry {
     pub atom_name: String,
     /// Residue sequence number (supports negative cloning-tag numbering).
     pub res_seq: i32,
+    /// Optional 3-letter residue name from 6- or 7-column `.prot` files.
+    pub res_name: Option<String>,
+    /// Optional 1-letter residue code from 7-column `.prot` files.
+    pub one_letter: Option<String>,
     /// Optional trailing inline comment (without leading `#`).
     pub comment: Option<String>,
 }
@@ -60,7 +172,7 @@ pub struct ProtEntry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProtList {
     pub entries: Vec<ProtEntry>,
-    /// Standalone `#` comment lines preserved verbatim (without leading `#` stripping or newline).
+    /// Standalone `#` comment lines preserved verbatim (without trailing newline).
     pub comments: Vec<String>,
 }
 
@@ -73,12 +185,34 @@ impl ProtList {
             .count()
     }
 
-    /// Number of entries encoded with the `999.000` unassigned sentinel.
+    /// Number of entries encoded with an unassigned sentinel (`|shift| > 900 ppm`).
     pub fn unassigned_count(&self) -> usize {
         self.entries
             .iter()
             .filter(|e| e.shift_ppm.is_none())
             .count()
+    }
+
+    /// Detect duplicate `(res_seq, canonical_atom_name)` entries (e.g., `H` and `HN` on the same residue).
+    pub fn duplicate_shift_warnings(&self) -> Vec<String> {
+        let mut seen: BTreeMap<(i32, String), (u32, String)> = BTreeMap::new();
+        let mut warnings = Vec::new();
+        for e in &self.entries {
+            if e.shift_ppm.is_none() {
+                continue;
+            }
+            let canon = canonical_atom_name(&e.atom_name);
+            let key = (e.res_seq, canon.clone());
+            if let Some((prev_id, prev_name)) = seen.get(&key) {
+                warnings.push(format!(
+                    "duplicate shift for residue {} atom '{}' (atom_id {} '{}' duplicates atom_id {} '{}')",
+                    e.res_seq, canon, e.atom_id, e.atom_name, prev_id, prev_name
+                ));
+            } else {
+                seen.insert(key, (e.atom_id, e.atom_name.clone()));
+            }
+        }
+        warnings
     }
 
     /// Extract optional residue-name metadata embedded by [`ProtList::from_reference`].
@@ -149,6 +283,8 @@ impl ProtList {
                 shift_err,
                 atom_name: atom.to_string(),
                 res_seq,
+                res_name: None,
+                one_letter: None,
                 comment: None,
             });
         }
@@ -156,22 +292,43 @@ impl ProtList {
         Self { entries, comments }
     }
 
-    /// Convert this `.prot` list to an [`nmrstar::Reference`](Reference), skipping `999.000`
-    /// unassigned sentinel entries and using embedded `# FERRIC-SEQ` residue names (or `"UNK"`).
+    /// Convert this `.prot` list to an [`nmrstar::Reference`](Reference), skipping unassigned
+    /// sentinel entries (`|shift| > 900 ppm`) and using row/embedded residue names (or `"UNK"`).
     pub fn to_reference(&self) -> Result<Reference, String> {
         self.to_reference_with_sequence(None)
     }
 
     /// Convert this `.prot` list to an [`nmrstar::Reference`](Reference), optionally supplying
-    /// an explicit `res_seq -> COMP_ID` map (takes precedence over embedded `# FERRIC-SEQ` comments).
+    /// an explicit `res_seq -> COMP_ID` map (takes precedence over row/embedded names).
     pub fn to_reference_with_sequence(
         &self,
         seq_override: Option<&BTreeMap<i32, String>>,
     ) -> Result<Reference, String> {
+        self.to_reference_with_warnings(seq_override)
+            .map(|(r, _)| r)
+    }
+
+    /// Convert this `.prot` list to an [`nmrstar::Reference`](Reference) and return explicit
+    /// warnings for any unresolved `"UNK"` residues or duplicate `(res_seq, atom)` shifts.
+    pub fn to_reference_with_warnings(
+        &self,
+        seq_override: Option<&BTreeMap<i32, String>>,
+    ) -> Result<(Reference, Vec<String>), String> {
         let mut seq_map = self.embedded_sequence_map();
+        for e in &self.entries {
+            if let Some(rn) = &e.res_name {
+                let up = rn.trim().to_ascii_uppercase();
+                if !up.is_empty() && up != "UNK" {
+                    seq_map.insert(e.res_seq, up);
+                }
+            }
+        }
         if let Some(ov) = seq_override {
             for (&sid, comp) in ov {
-                seq_map.insert(sid, comp.to_ascii_uppercase());
+                let up = comp.trim().to_ascii_uppercase();
+                if !up.is_empty() {
+                    seq_map.insert(sid, up);
+                }
             }
         }
 
@@ -193,20 +350,28 @@ impl ProtList {
         }
 
         let seq_ids: Vec<i32> = (lo..=hi).collect();
+        let mut unk_count = 0usize;
         let sequence: Vec<String> = seq_ids
             .iter()
             .map(|sid| {
-                seq_map
-                    .get(sid)
-                    .cloned()
-                    .unwrap_or_else(|| "UNK".to_string())
+                seq_map.get(sid).cloned().unwrap_or_else(|| {
+                    unk_count += 1;
+                    "UNK".to_string()
+                })
             })
             .collect();
+
+        let mut warnings = self.duplicate_shift_warnings();
+        if unk_count > 0 {
+            warnings.push(format!(
+                "{unk_count} of {} residue(s) have unknown type 'UNK' (supply --seq or 6/7-column .prot with residue names)",
+                sequence.len()
+            ));
+        }
 
         let mut ref_data = Reference::new(sequence, seq_ids);
         for e in &self.entries {
             let Some(val) = e.shift_ppm else {
-                // Skip 999.000 unassigned sentinel so it never corrupts assigned shifts.
                 continue;
             };
             if !val.is_finite() {
@@ -223,7 +388,7 @@ impl ProtList {
             ref_data.shifts.insert((idx, atom), val);
         }
 
-        Ok(ref_data)
+        Ok((ref_data, warnings))
     }
 
     /// Build a lookup map `atom_id -> &ProtEntry` for resolving `.peaks` assignments.
@@ -232,9 +397,19 @@ impl ProtList {
     }
 }
 
+/// Alternative (ambiguous) assignment tuple parsed from a continuation line following a peak row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XeasyAltAssignment {
+    /// Per-dimension `.prot` atom IDs (`None` encodes `0` or `-`).
+    pub assignments: Vec<Option<u32>>,
+    /// Optional inline comment/tags on the continuation line (e.g. `VC 0 #QU 0.85 #SUP 0.90`).
+    pub comment: Option<String>,
+}
+
 /// Single peak row in an XEASY/CARA 2D/3D/4D `.peaks` list.
 ///
-/// Format: `<id> <coord_1..N> <color> <spec_code> <volume> <vol_err> <int_method> <assign_1..N> [# comment]`
+/// Documented layout (Bartels et al. 1995):
+/// `<id> <coord_1..N> <color> <spec_code> <volume> <vol_err> <int_method> <unused_int> <assign_1..N> [# comment]`
 #[derive(Clone, Debug, PartialEq)]
 pub struct XeasyPeak {
     pub id: u32,
@@ -245,8 +420,16 @@ pub struct XeasyPeak {
     pub volume: f64,
     pub vol_err: f64,
     pub int_method: String,
+    /// Documented unused integer column between `int_method` and assignment atom numbers (default `0`).
+    pub unused_int: i32,
     /// Per-dimension `.prot` atom IDs (`None` encodes `0` or `-`).
     pub assignments: Vec<Option<u32>>,
+    /// Optional per-dimension text assignment tokens (e.g. `H.A2`, `N.A4`) when input uses labels.
+    pub text_assignments: Vec<Option<String>>,
+    /// Optional trailing integer token from 3rd-party trailing-zero rows (e.g. `Some(0)`).
+    pub trailing_int: Option<i32>,
+    /// Additional ambiguous assignment tuples parsed from continuation lines.
+    pub alt_assignments: Vec<XeasyAltAssignment>,
     /// Optional trailing inline comment (without leading `#`).
     pub comment: Option<String>,
 }
@@ -256,7 +439,7 @@ pub struct XeasyPeak {
 pub struct XeasyPeakList {
     /// Number of spectral dimensions (`2..=4`).
     pub ndim: usize,
-    /// Axis names indexed `0..ndim` (populated from `#INAME d NAME`).
+    /// Axis names indexed `0..ndim` (from `#INAME d NAME`, generic `*FORMAT` header, or `#SPECTRUM`).
     pub axis_names: Vec<String>,
     /// Optional spectrum/experiment name (from `#SPECTRUM <name>`).
     pub spectrum: Option<String>,
@@ -293,7 +476,10 @@ impl XeasyPeakList {
                             i + 1
                         ));
                     }
-                    (sign_f * v.abs(), Some(format!("height={:.2}", h.abs())))
+                    (
+                        sign_f * v.abs(),
+                        Some(format!("height={}", format_compact_f64(h.abs()))),
+                    )
                 }
                 (Some(v), None) => {
                     if !v.is_finite() {
@@ -307,7 +493,7 @@ impl XeasyPeakList {
                     }
                     (
                         sign_f * h.abs(),
-                        Some(format!("height={:.2}; vol=none", h.abs())),
+                        Some(format!("height={}; vol=none", format_compact_f64(h.abs()))),
                     )
                 }
                 (None, None) => {
@@ -329,7 +515,11 @@ impl XeasyPeakList {
                 volume,
                 vol_err: 0.0,
                 int_method: "e".to_string(),
+                unused_int: 0,
                 assignments: vec![None; ndim],
+                text_assignments: vec![None; ndim],
+                trailing_int: None,
+                alt_assignments: Vec::new(),
                 comment,
             });
         }
@@ -364,10 +554,10 @@ impl XeasyPeakList {
         Ok(out)
     }
 
-    /// Convert this `.peaks` list into flat [`Peak`] entries.
+    /// Convert this `.peaks` list into flat [`Peak`] entries, permuting coordinates according
+    /// to `#INAME`, generic `*FORMAT` axis headers, or `#SPECTRUM` axis labels.
     ///
-    /// If `exp_override` is `None`, uses `#SPECTRUM` if present, otherwise infers a standard
-    /// experiment name from `ndim` and `#INAME` axis labels.
+    /// Returns an explicit error if the axis mapping is ambiguous or unknown without `--exp`.
     pub fn to_peaks(&self, exp_override: Option<&str>) -> Result<Vec<Peak>, String> {
         if !(2..=4).contains(&self.ndim) {
             return Err(format!(
@@ -375,12 +565,48 @@ impl XeasyPeakList {
                 self.ndim
             ));
         }
-        let exp = match exp_override {
-            Some(e) if !e.trim().is_empty() => normalize_experiment_name(e),
-            _ => match &self.spectrum {
-                Some(s) if !s.trim().is_empty() => normalize_experiment_name(s),
-                _ => infer_experiment_from_axes(self.ndim, &self.axis_names),
-            },
+        let explicit_exp = exp_override
+            .filter(|e| !e.trim().is_empty())
+            .map(normalize_experiment_name);
+        let spec_exp = self
+            .spectrum
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_experiment_name);
+
+        let nuclei: Vec<AxisNucleus> = (0..self.ndim)
+            .map(|d| {
+                self.axis_names
+                    .get(d)
+                    .map(|s| classify_axis_nucleus(s))
+                    .unwrap_or(AxisNucleus::Unknown)
+            })
+            .collect();
+        let all_known = nuclei.iter().all(|&nuc| nuc != AxisNucleus::Unknown);
+
+        let exp = if let Some(e) = explicit_exp.clone() {
+            e
+        } else if let Some(s) = spec_exp.clone() {
+            s
+        } else if all_known {
+            infer_experiment_from_nuclei(&nuclei)?
+        } else {
+            return Err(format!(
+                "cannot infer experiment or axis mapping for {}D .peaks with labels {:?}; add #INAME headers or pass --exp",
+                self.ndim, self.axis_names
+            ));
+        };
+
+        let perm = if all_known {
+            resolve_axis_permutation(self.ndim, &self.axis_names, &nuclei, &exp)?
+        } else if explicit_exp.is_some() || spec_exp.is_some() {
+            // Canonical order when caller explicitly supplied experiment and axes are generic (w1..wN).
+            AxisMapping::Canonical
+        } else {
+            return Err(format!(
+                "ambiguous axis labels {:?} for {}D .peaks; add #INAME headers or pass --exp",
+                self.axis_names, self.ndim
+            ));
         };
 
         let mut out = Vec::with_capacity(self.peaks.len());
@@ -406,55 +632,20 @@ impl XeasyPeakList {
                 return Err(format!("peak id {} has non-finite volume", pk.id));
             }
 
-            let (comment_height, vol_none, comment_neg) =
-                parse_intensity_comment(pk.comment.as_deref());
-            let sign = if pk.volume < 0.0 || comment_neg {
+            let meta = parse_peak_comment_meta(pk.comment.as_deref());
+            let sign = if pk.volume < 0.0 || meta.sign_neg {
                 -1
             } else {
                 1
             };
-            let volume = if vol_none || pk.volume == 0.0 {
+            let volume = if meta.vol_none || pk.volume == 0.0 {
                 None
             } else {
                 Some(pk.volume.abs())
             };
-            let height = comment_height;
+            let height = meta.height;
 
-            let (h, n, c, h2) = match self.ndim {
-                2 => {
-                    if is_c13_2d_exp(&exp) {
-                        (pk.coords[0], 0.0, Some(pk.coords[1]), None)
-                    } else {
-                        (pk.coords[0], pk.coords[1], None, None)
-                    }
-                }
-                3 => match exp.as_str() {
-                    "NOESY15N" => (pk.coords[0], pk.coords[1], None, Some(pk.coords[2])),
-                    "NOESY13C" => (pk.coords[0], 0.0, Some(pk.coords[1]), Some(pk.coords[2])),
-                    "HCCCONH" => (
-                        pk.coords[0],
-                        pk.coords[1],
-                        Some(pk.coords[2]),
-                        Some(pk.coords[2]),
-                    ),
-                    "HCCHTOCSY" | "HCCHCOSY" | "AROM_HCCH_TOCSY" => (
-                        pk.coords[0],
-                        pk.coords[1],
-                        Some(pk.coords[1]),
-                        Some(pk.coords[2]),
-                    ),
-                    "HNCAHA" | "HBHACONH" => (pk.coords[0], pk.coords[1], Some(pk.coords[2]), None),
-                    _ => (pk.coords[0], pk.coords[1], Some(pk.coords[2]), None),
-                },
-                4 => (
-                    pk.coords[0],
-                    pk.coords[1],
-                    Some(pk.coords[2]),
-                    Some(pk.coords[3]),
-                ),
-                _ => unreachable!(),
-            };
-
+            let (h, n, c, h2) = apply_axis_mapping(&perm, &exp, &pk.coords);
             out.push(Peak {
                 exp: exp.clone(),
                 h,
@@ -467,6 +658,229 @@ impl XeasyPeakList {
             });
         }
         Ok(out)
+    }
+}
+
+enum AxisMapping {
+    Canonical,
+    Mapped {
+        h: usize,
+        n: Option<usize>,
+        c: Option<usize>,
+        h2: Option<usize>,
+        mirror_n_to_c: bool,
+        mirror_c_to_h2: bool,
+    },
+}
+
+fn infer_experiment_from_nuclei(nuclei: &[AxisNucleus]) -> Result<String, String> {
+    let nh = nuclei.iter().filter(|&&x| x == AxisNucleus::H1).count();
+    let nn = nuclei.iter().filter(|&&x| x == AxisNucleus::N15).count();
+    let nc = nuclei.iter().filter(|&&x| x == AxisNucleus::C13).count();
+    match (nuclei.len(), nh, nn, nc) {
+        (2, 1, 1, 0) => Ok("HSQC".to_string()),
+        (2, 1, 0, 1) => Ok("C13HSQC".to_string()),
+        (3, 1, 1, 1) => Ok("HNCA".to_string()),
+        (3, 2, 1, 0) => Ok("NOESY15N".to_string()),
+        (3, 2, 0, 1) => Ok("NOESY13C".to_string()),
+        (4, 2, 1, 1) => Ok("NOESY4D".to_string()),
+        _ => Err(format!(
+            "unsupported or ambiguous nucleus composition ({nh}x1H, {nn}x15N, {nc}x13C) for {}D .peaks; specify --exp",
+            nuclei.len()
+        )),
+    }
+}
+
+fn pick_direct_proton(axis_names: &[String], h_indices: &[usize]) -> usize {
+    for &idx in h_indices {
+        let up = axis_names
+            .get(idx)
+            .map(|s| s.to_ascii_uppercase())
+            .unwrap_or_default();
+        if up == "HN" || up == "HC" || up == "H_DIR" || up == "H_AMIDE" || up == "H1" {
+            return idx;
+        }
+    }
+    h_indices[0]
+}
+
+fn resolve_axis_permutation(
+    ndim: usize,
+    axis_names: &[String],
+    nuclei: &[AxisNucleus],
+    exp: &str,
+) -> Result<AxisMapping, String> {
+    let h_idx: Vec<usize> = nuclei
+        .iter()
+        .enumerate()
+        .filter(|(_, &x)| x == AxisNucleus::H1)
+        .map(|(i, _)| i)
+        .collect();
+    let n_idx: Vec<usize> = nuclei
+        .iter()
+        .enumerate()
+        .filter(|(_, &x)| x == AxisNucleus::N15)
+        .map(|(i, _)| i)
+        .collect();
+    let c_idx: Vec<usize> = nuclei
+        .iter()
+        .enumerate()
+        .filter(|(_, &x)| x == AxisNucleus::C13)
+        .map(|(i, _)| i)
+        .collect();
+
+    match (ndim, h_idx.len(), n_idx.len(), c_idx.len()) {
+        (2, 1, 1, 0) => Ok(AxisMapping::Mapped {
+            h: h_idx[0],
+            n: Some(n_idx[0]),
+            c: None,
+            h2: None,
+            mirror_n_to_c: false,
+            mirror_c_to_h2: false,
+        }),
+        (2, 1, 0, 1) => Ok(AxisMapping::Mapped {
+            h: h_idx[0],
+            n: None,
+            c: Some(c_idx[0]),
+            h2: None,
+            mirror_n_to_c: false,
+            mirror_c_to_h2: false,
+        }),
+        (3, 1, 1, 1) => Ok(AxisMapping::Mapped {
+            h: h_idx[0],
+            n: Some(n_idx[0]),
+            c: Some(c_idx[0]),
+            h2: None,
+            mirror_n_to_c: false,
+            mirror_c_to_h2: false,
+        }),
+        (3, 2, 1, 0) => {
+            let h_dir = pick_direct_proton(axis_names, &h_idx);
+            let h_ind = if h_idx[0] == h_dir {
+                h_idx[1]
+            } else {
+                h_idx[0]
+            };
+            if matches!(exp, "HNCAHA" | "HBHACONH") {
+                Ok(AxisMapping::Mapped {
+                    h: h_dir,
+                    n: Some(n_idx[0]),
+                    c: Some(h_ind),
+                    h2: None,
+                    mirror_n_to_c: false,
+                    mirror_c_to_h2: false,
+                })
+            } else if exp == "HCCCONH" {
+                Ok(AxisMapping::Mapped {
+                    h: h_dir,
+                    n: Some(n_idx[0]),
+                    c: Some(h_ind),
+                    h2: Some(h_ind),
+                    mirror_n_to_c: false,
+                    mirror_c_to_h2: false,
+                })
+            } else {
+                Ok(AxisMapping::Mapped {
+                    h: h_dir,
+                    n: Some(n_idx[0]),
+                    c: None,
+                    h2: Some(h_ind),
+                    mirror_n_to_c: false,
+                    mirror_c_to_h2: false,
+                })
+            }
+        }
+        (3, 2, 0, 1) => {
+            let h_dir = pick_direct_proton(axis_names, &h_idx);
+            let h_ind = if h_idx[0] == h_dir {
+                h_idx[1]
+            } else {
+                h_idx[0]
+            };
+            let mirror = matches!(exp, "HCCHTOCSY" | "HCCHCOSY" | "AROM_HCCH_TOCSY");
+            Ok(AxisMapping::Mapped {
+                h: h_dir,
+                n: None,
+                c: Some(c_idx[0]),
+                h2: Some(h_ind),
+                mirror_n_to_c: mirror,
+                mirror_c_to_h2: false,
+            })
+        }
+        (4, 2, 1, 1) => {
+            let h_dir = pick_direct_proton(axis_names, &h_idx);
+            let h_ind = if h_idx[0] == h_dir {
+                h_idx[1]
+            } else {
+                h_idx[0]
+            };
+            Ok(AxisMapping::Mapped {
+                h: h_dir,
+                n: Some(n_idx[0]),
+                c: Some(c_idx[0]),
+                h2: Some(h_ind),
+                mirror_n_to_c: false,
+                mirror_c_to_h2: false,
+            })
+        }
+        _ => Err(format!(
+            "cannot map {}D axis labels {:?} ({}x1H, {}x15N, {}x13C) for experiment '{exp}'",
+            ndim,
+            axis_names,
+            h_idx.len(),
+            n_idx.len(),
+            c_idx.len()
+        )),
+    }
+}
+
+fn apply_axis_mapping(
+    perm: &AxisMapping,
+    exp: &str,
+    coords: &[f64],
+) -> (f64, f64, Option<f64>, Option<f64>) {
+    match perm {
+        AxisMapping::Mapped {
+            h,
+            n,
+            c,
+            h2,
+            mirror_n_to_c,
+            mirror_c_to_h2,
+        } => {
+            let hv = coords[*h];
+            let cv = c.map(|i| coords[i]);
+            let nv = match n {
+                Some(i) => coords[*i],
+                None if *mirror_n_to_c => cv.unwrap_or(0.0),
+                None => 0.0,
+            };
+            let h2v = match h2 {
+                Some(i) => Some(coords[*i]),
+                None if *mirror_c_to_h2 => cv,
+                None => None,
+            };
+            (hv, nv, cv, h2v)
+        }
+        AxisMapping::Canonical => match coords.len() {
+            2 => {
+                if is_c13_2d_exp(exp) {
+                    (coords[0], 0.0, Some(coords[1]), None)
+                } else {
+                    (coords[0], coords[1], None, None)
+                }
+            }
+            3 => match exp {
+                "NOESY15N" => (coords[0], coords[1], None, Some(coords[2])),
+                "NOESY13C" => (coords[0], 0.0, Some(coords[1]), Some(coords[2])),
+                "HCCCONH" => (coords[0], coords[1], Some(coords[2]), Some(coords[2])),
+                "HCCHTOCSY" | "HCCHCOSY" | "AROM_HCCH_TOCSY" => {
+                    (coords[0], coords[1], Some(coords[1]), Some(coords[2]))
+                }
+                _ => (coords[0], coords[1], Some(coords[2]), None),
+            },
+            _ => (coords[0], coords[1], Some(coords[2]), Some(coords[3])),
+        },
     }
 }
 
@@ -516,12 +930,35 @@ fn is_c13_2d_exp(exp: &str) -> bool {
 }
 
 fn default_axes_for_exp(exp: &str, peaks: &[Peak]) -> (usize, Vec<String>) {
+    let strictly_3d = matches!(
+        exp,
+        "NOESY15N"
+            | "HCCCONH"
+            | "NOESY13C"
+            | "HCCHTOCSY"
+            | "HCCHCOSY"
+            | "AROM_HCCH_TOCSY"
+            | "HNCAHA"
+            | "HBHACONH"
+    );
+    if exp == "NOESY4D" || (!strictly_3d && peaks.iter().any(|p| p.c.is_some() && p.h2.is_some())) {
+        return (
+            4,
+            vec![
+                "1H".to_string(),
+                "15N".to_string(),
+                "13C".to_string(),
+                "1H".to_string(),
+            ],
+        );
+    }
+
     match exp {
         "HSQC" | "HIS_LR_N15HMQC" | "TRP_IND_N15HSQC" => {
             (2, vec!["1H".to_string(), "15N".to_string()])
         }
         "C13HSQC" | "AROM_C13HSQC" => (2, vec!["1H".to_string(), "13C".to_string()]),
-        "NOESY15N" | "HCCCONH" => (
+        "NOESY15N" | "HCCCONH" | "HNCAHA" | "HBHACONH" => (
             3,
             vec!["1H".to_string(), "15N".to_string(), "1H".to_string()],
         ),
@@ -529,24 +966,8 @@ fn default_axes_for_exp(exp: &str, peaks: &[Peak]) -> (usize, Vec<String>) {
             3,
             vec!["1H".to_string(), "13C".to_string(), "1H".to_string()],
         ),
-        "HNCAHA" | "HBHACONH" => (
-            3,
-            vec!["1H".to_string(), "15N".to_string(), "1H".to_string()],
-        ),
         _ => {
-            let has_c = peaks.iter().any(|p| p.c.is_some());
-            let has_h2 = peaks.iter().any(|p| p.h2.is_some());
-            if has_c && has_h2 {
-                (
-                    4,
-                    vec![
-                        "1H".to_string(),
-                        "15N".to_string(),
-                        "13C".to_string(),
-                        "1H".to_string(),
-                    ],
-                )
-            } else if has_c || has_h2 {
+            if peaks.iter().any(|p| p.c.is_some() || p.h2.is_some()) {
                 (
                     3,
                     vec!["1H".to_string(), "15N".to_string(), "13C".to_string()],
@@ -580,61 +1001,69 @@ fn peak_coords_for_exp(exp: &str, ndim: usize, p: &Peak) -> Vec<f64> {
     }
 }
 
-fn infer_experiment_from_axes(ndim: usize, axis_names: &[String]) -> String {
-    let ax = |i: usize| {
-        axis_names
-            .get(i)
-            .map(|s| s.to_ascii_uppercase())
-            .unwrap_or_default()
-    };
-    let a1 = ax(1);
-    let a2 = ax(2);
-    match ndim {
-        2 => {
-            if a1.contains('C') {
-                "C13HSQC".to_string()
-            } else {
-                "HSQC".to_string()
-            }
-        }
-        3 => {
-            if a1.contains('C') && a2.contains('H') {
-                "NOESY13C".to_string()
-            } else if a1.contains('N') && a2.contains('H') {
-                "NOESY15N".to_string()
-            } else {
-                "HNCA".to_string()
-            }
-        }
-        _ => "NOESY15N".to_string(),
-    }
+struct PeakCommentMeta {
+    height: Option<f64>,
+    vol_none: bool,
+    sign_neg: bool,
+    method: Option<String>,
+    spec_code: Option<String>,
+    color_code: Option<i32>,
+    unused_int: Option<i32>,
+    user_parts: Vec<String>,
 }
 
-fn parse_intensity_comment(comment: Option<&str>) -> (Option<f64>, bool, bool) {
-    let Some(c) = comment else {
-        return (None, false, false);
+fn parse_peak_comment_meta(comment: Option<&str>) -> PeakCommentMeta {
+    let mut meta = PeakCommentMeta {
+        height: None,
+        vol_none: false,
+        sign_neg: false,
+        method: None,
+        spec_code: None,
+        color_code: None,
+        unused_int: None,
+        user_parts: Vec::new(),
     };
-    let mut height = None;
-    let mut vol_none = false;
-    let mut neg = false;
-    for part in c.split(';').map(str::trim) {
+    let Some(c) = comment else {
+        return meta;
+    };
+    for part in c.split(';').map(str::trim).filter(|p| !p.is_empty()) {
         if let Some(val_s) = part.strip_prefix("height=") {
             if let Ok(v) = val_s.trim().parse::<f64>() {
                 if v.is_finite() {
-                    height = Some(v);
+                    meta.height = Some(v);
+                    continue;
                 }
             }
         } else if part.eq_ignore_ascii_case("vol=none") {
-            vol_none = true;
+            meta.vol_none = true;
+            continue;
         } else if part.eq_ignore_ascii_case("sign=-1") {
-            neg = true;
+            meta.sign_neg = true;
+            continue;
+        } else if let Some(m) = part.strip_prefix("method=") {
+            if !m.trim().is_empty() {
+                meta.method = Some(m.trim().to_string());
+                continue;
+            }
+        } else if let Some(sc) = part.strip_prefix("spec=") {
+            if !sc.trim().is_empty() {
+                meta.spec_code = Some(sc.trim().to_string());
+                continue;
+            }
+        } else if let Some(cc) = part.strip_prefix("color=") {
+            if let Ok(v) = cc.trim().parse::<i32>() {
+                meta.color_code = Some(v);
+                continue;
+            }
+        } else if let Some(ui) = part.strip_prefix("unused=") {
+            if let Ok(v) = ui.trim().parse::<i32>() {
+                meta.unused_int = Some(v);
+                continue;
+            }
         }
+        meta.user_parts.push(part.to_string());
     }
-    (height, vol_none, neg)
-}
-
-fn is_unassigned_shift(v: f64) -> bool {
-    (v - UNASSIGNED_SHIFT_SENTINEL).abs() < UNASSIGNED_SENTINEL_TOL
+    meta
 }
 
 fn split_inline_comment(line: &str) -> (&str, Option<String>) {
@@ -648,8 +1077,81 @@ fn split_inline_comment(line: &str) -> (&str, Option<String>) {
     }
 }
 
-/// Parse an XEASY/CARA `.prot` chemical-shift list from text.
+/// Generate unique deterministic filenames for one or more exported `.peaks` lists so
+/// lists sharing the same experiment name never overwrite each other.
+pub fn unique_peak_list_filenames(lists: &[XeasyPeakList], stem: &str, ext: &str) -> Vec<String> {
+    let clean_ext = ext.trim().trim_start_matches('.');
+    let clean_ext = if clean_ext.is_empty() {
+        "peaks"
+    } else {
+        clean_ext
+    };
+    let clean_stem = if stem.trim().is_empty() {
+        "peaks"
+    } else {
+        stem.trim()
+    };
+
+    let labels: Vec<String> = lists
+        .iter()
+        .enumerate()
+        .map(|(i, pl)| {
+            let raw = pl
+                .spectrum
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("spec{}", i + 1));
+            raw.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut total_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for lbl in &labels {
+        *total_counts.entry(lbl.clone()).or_insert(0) += 1;
+    }
+
+    let mut next_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::with_capacity(lists.len());
+    for lbl in labels {
+        let count = total_counts.get(&lbl).copied().unwrap_or(1);
+        let candidate = if count == 1 {
+            format!("{clean_stem}_{lbl}.{clean_ext}")
+        } else {
+            let n = next_idx.entry(lbl.clone()).or_insert(0);
+            *n += 1;
+            format!("{clean_stem}_{lbl}_{n}.{clean_ext}")
+        };
+        let mut final_name = candidate;
+        if used.contains(&final_name) {
+            let mut k = 2usize;
+            loop {
+                let alt = format!("{clean_stem}_{lbl}_{k}.{clean_ext}");
+                if !used.contains(&alt) {
+                    final_name = alt;
+                    break;
+                }
+                k += 1;
+            }
+        }
+        used.insert(final_name.clone());
+        out.push(final_name);
+    }
+    out
+}
+
+/// Parse an XEASY/CARA `.prot` chemical-shift list from text (5-, 6-, or 7-column rows).
 pub fn parse_prot_str(text: &str) -> Result<ProtList, String> {
+    let text = strip_bom(text);
     if text.len() > MAX_INPUT_BYTES {
         return Err(format!(
             "XEASY/CARA .prot input exceeds maximum size ({} bytes > {MAX_INPUT_BYTES})",
@@ -659,6 +1161,7 @@ pub fn parse_prot_str(text: &str) -> Result<ProtList, String> {
 
     let mut entries = Vec::new();
     let mut comments = Vec::new();
+    let mut seen_ids: BTreeMap<u32, usize> = BTreeMap::new();
 
     for (line_idx, raw_line) in text.lines().enumerate() {
         let line_no = line_idx + 1;
@@ -683,9 +1186,9 @@ pub fn parse_prot_str(text: &str) -> Result<ProtList, String> {
 
         let (data_part, comment) = split_inline_comment(raw_line);
         let cols: Vec<&str> = data_part.split_whitespace().collect();
-        if cols.len() != 5 {
+        if !(5..=7).contains(&cols.len()) {
             return Err(format!(
-                "line {line_no}: expected 5 columns in .prot row (atom_id shift_ppm shift_err atom_name res_seq), got {}",
+                "line {line_no}: expected 5, 6, or 7 columns in .prot row (atom_id shift_ppm shift_err atom_name res_seq [res_name [one_letter]]), got {}",
                 cols.len()
             ));
         }
@@ -698,6 +1201,12 @@ pub fn parse_prot_str(text: &str) -> Result<ProtList, String> {
                 "line {line_no}: atom_id must be >= 1 in .prot (0 is reserved for unassigned)"
             ));
         }
+        if let Some(&prev_line) = seen_ids.get(&atom_id) {
+            return Err(format!(
+                "line {line_no}: duplicate atom_id {atom_id} in .prot (first seen on line {prev_line})"
+            ));
+        }
+        seen_ids.insert(atom_id, line_no);
 
         let raw_shift = cols[1]
             .parse::<f64>()
@@ -739,12 +1248,17 @@ pub fn parse_prot_str(text: &str) -> Result<ProtList, String> {
             )
         })?;
 
+        let res_name = cols.get(5).map(|s| s.to_ascii_uppercase());
+        let one_letter = cols.get(6).map(|s| s.to_string());
+
         entries.push(ProtEntry {
             atom_id,
             shift_ppm,
             shift_err,
             atom_name,
             res_seq,
+            res_name,
+            one_letter,
             comment,
         });
     }
@@ -786,6 +1300,12 @@ pub fn format_prot(prot: &ProtList) -> String {
             "{:>6} {:>9.3} {:>7.3} {:<6} {:>5}",
             e.atom_id, shift, e.shift_err, e.atom_name, e.res_seq
         ));
+        if let Some(rn) = &e.res_name {
+            out.push_str(&format!(" {:<4}", rn));
+            if let Some(ol) = &e.one_letter {
+                out.push_str(&format!(" {ol}"));
+            }
+        }
         if let Some(cmt) = &e.comment {
             if !cmt.is_empty() {
                 out.push_str("  # ");
@@ -804,8 +1324,33 @@ pub fn write_prot(path: impl AsRef<Path>, prot: &ProtList) -> Result<(), String>
         .map_err(|e| format!("failed to write {}: {e}", path.as_ref().display()))
 }
 
-/// Parse an XEASY/CARA 2D/3D/4D `.peaks` list from text.
+fn parse_assignment_token(tok: &str) -> Result<(Option<u32>, Option<String>), String> {
+    if tok == "0" || tok == "-" {
+        return Ok((None, None));
+    }
+    if let Ok(aid) = tok.parse::<u32>() {
+        return Ok((if aid == 0 { None } else { Some(aid) }, None));
+    }
+    if tok.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        return Ok((None, Some(tok.to_string())));
+    }
+    Err(format!("invalid assignment token {tok:?}"))
+}
+
+fn parse_strict_int_assignment_token(tok: &str) -> Result<Option<u32>, String> {
+    if tok == "0" || tok == "-" {
+        return Ok(None);
+    }
+    let aid = tok
+        .parse::<u32>()
+        .map_err(|e| format!("invalid continuation assignment token {tok:?}: {e}"))?;
+    Ok(if aid == 0 { None } else { Some(aid) })
+}
+
+/// Parse an XEASY/CARA 2D/3D/4D `.peaks` list from text, supporting all 4 documented/public
+/// row layouts plus continuation lines carrying ambiguous assignments.
 pub fn parse_peaks_str(text: &str) -> Result<XeasyPeakList, String> {
+    let text = strip_bom(text);
     if text.len() > MAX_INPUT_BYTES {
         return Err(format!(
             "XEASY/CARA .peaks input exceeds maximum size ({} bytes > {MAX_INPUT_BYTES})",
@@ -815,6 +1360,8 @@ pub fn parse_peaks_str(text: &str) -> Result<XeasyPeakList, String> {
 
     let mut ndim: Option<usize> = None;
     let mut iname_map: BTreeMap<usize, String> = BTreeMap::new();
+    let mut format_header_axes: Vec<String> = Vec::new();
+    let mut spectrum_axes: Vec<String> = Vec::new();
     let mut spectrum: Option<String> = None;
     let mut header_comments: Vec<String> = Vec::new();
     let mut peaks: Vec<XeasyPeak> = Vec::new();
@@ -862,23 +1409,43 @@ pub fn parse_peaks_str(text: &str) -> Result<XeasyPeakList, String> {
                     continue;
                 }
             }
-            if let Some(rest) = body
-                .strip_prefix("SPECTRUM")
-                .or_else(|| body.strip_prefix("spectrum"))
-            {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if let Some(first) = parts.first() {
-                    if !first.is_empty() {
-                        spectrum = Some((*first).to_string());
+            if let Some((tag, rest)) = body.split_once(char::is_whitespace) {
+                let tag_up = tag.to_ascii_uppercase();
+                if tag_up.ends_with("FORMAT") {
+                    let labels: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+                    if (2..=4).contains(&labels.len()) {
+                        format_header_axes = labels;
                     }
+                    if header_comments.len() >= MAX_COMMENTS {
+                        return Err(format!(
+                            "line {line_no}: .peaks header comment count exceeds safety limit ({MAX_COMMENTS})"
+                        ));
+                    }
+                    header_comments.push(trimmed.to_string());
+                    continue;
                 }
-                if header_comments.len() >= MAX_COMMENTS {
-                    return Err(format!(
-                        "line {line_no}: .peaks header comment count exceeds safety limit ({MAX_COMMENTS})"
-                    ));
+                if tag_up == "SPECTRUM" {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if let Some(first) = parts.first() {
+                        if !first.is_empty() {
+                            spectrum = Some((*first).to_string());
+                        }
+                    }
+                    if parts.len() >= 3 {
+                        let tail: Vec<String> =
+                            parts[1..].iter().map(|s| (*s).to_string()).collect();
+                        if (2..=4).contains(&tail.len()) {
+                            spectrum_axes = tail;
+                        }
+                    }
+                    if header_comments.len() >= MAX_COMMENTS {
+                        return Err(format!(
+                            "line {line_no}: .peaks header comment count exceeds safety limit ({MAX_COMMENTS})"
+                        ));
+                    }
+                    header_comments.push(trimmed.to_string());
+                    continue;
                 }
-                header_comments.push(trimmed.to_string());
-                continue;
             }
             if header_comments.len() >= MAX_COMMENTS {
                 return Err(format!(
@@ -892,18 +1459,49 @@ pub fn parse_peaks_str(text: &str) -> Result<XeasyPeakList, String> {
         let n = ndim.ok_or_else(|| {
             format!("line {line_no}: peak row encountered before '# Number of dimensions N' header")
         })?;
+
+        let (data_part, comment) = split_inline_comment(raw_line);
+        let cols: Vec<&str> = data_part.split_whitespace().collect();
+
+        // Ambiguous-assignment continuation line: exactly `n` atom-ID tokens (+ optional `#VC/#QU/#SUP` comment).
+        if cols.len() == n {
+            let Some(last_peak) = peaks.last_mut() else {
+                return Err(format!(
+                    "line {line_no}: continuation assignment row appeared before any peak row"
+                ));
+            };
+            if last_peak.alt_assignments.len() >= MAX_ALT_ASSIGNMENTS_PER_PEAK {
+                return Err(format!(
+                    "line {line_no}: continuation assignment count exceeds safety limit ({MAX_ALT_ASSIGNMENTS_PER_PEAK})"
+                ));
+            }
+            let mut alt = Vec::with_capacity(n);
+            for (d, &tok) in cols.iter().enumerate() {
+                let aid = parse_strict_int_assignment_token(tok)
+                    .map_err(|e| format!("line {line_no}: dim {}: {e}", d + 1))?;
+                alt.push(aid);
+            }
+            last_peak.alt_assignments.push(XeasyAltAssignment {
+                assignments: alt,
+                comment,
+            });
+            continue;
+        }
+
         if peaks.len() >= MAX_PEAK_ENTRIES {
             return Err(format!(
                 "line {line_no}: .peaks entry count exceeds safety limit ({MAX_PEAK_ENTRIES})"
             ));
         }
 
-        let (data_part, comment) = split_inline_comment(raw_line);
-        let cols: Vec<&str> = data_part.split_whitespace().collect();
-        let expected_cols = 2 * n + 6;
-        if cols.len() != expected_cols {
+        let base = 1 + n;
+        let short_cols = base + 4; // id coord1..N color spec_code volume vol_err
+        let doc_cols = 2 * n + 7; // ... int_method unused_int a1..aN
+        let trail_cols = 2 * n + 8; // ... int_method unused_int a1..aN trailing_int
+
+        if cols.len() != short_cols && cols.len() != doc_cols && cols.len() != trail_cols {
             return Err(format!(
-                "line {line_no}: expected {expected_cols} columns for {n}D .peaks row, got {}",
+                "line {line_no}: expected {doc_cols} (documented), {trail_cols} (trailing int), or {short_cols} (short unassigned) columns for {n}D .peaks row, got {}",
                 cols.len()
             ));
         }
@@ -930,7 +1528,6 @@ pub fn parse_peaks_str(text: &str) -> Result<XeasyPeakList, String> {
             coords.push(val);
         }
 
-        let base = 1 + n;
         let color_code = cols[base]
             .parse::<i32>()
             .map_err(|e| format!("line {line_no}: invalid color code {:?}: {e}", cols[base]))?;
@@ -956,28 +1553,46 @@ pub fn parse_peaks_str(text: &str) -> Result<XeasyPeakList, String> {
                 cols[base + 3]
             ));
         }
-        let int_method = cols[base + 4].to_string();
 
-        let assign_base = base + 5;
-        let mut assignments = Vec::with_capacity(n);
-        for d in 0..n {
-            let tok = cols[assign_base + d];
-            if tok == "0" || tok == "-" {
-                assignments.push(None);
-            } else {
-                let aid = tok.parse::<u32>().map_err(|e| {
+        let (int_method, unused_int, assignments, text_assignments, trailing_int) = if cols.len()
+            == short_cols
+        {
+            ("-".to_string(), 0, vec![None; n], vec![None; n], None)
+        } else {
+            let int_method = cols[base + 4].to_string();
+            let unused_int = cols[base + 5].parse::<i32>().map_err(|e| {
                     format!(
-                        "line {line_no}: invalid assignment token on dim {} ({tok:?}): {e}",
-                        d + 1
+                        "line {line_no}: invalid unused integer column {:?} (expected documented integer after integration method): {e}",
+                        cols[base + 5]
                     )
                 })?;
-                if aid == 0 {
-                    assignments.push(None);
-                } else {
-                    assignments.push(Some(aid));
-                }
+            let assign_base = base + 6;
+            let mut assignments = Vec::with_capacity(n);
+            let mut text_assignments = Vec::with_capacity(n);
+            for d in 0..n {
+                let tok = cols[assign_base + d];
+                let (aid, txt) = parse_assignment_token(tok)
+                    .map_err(|e| format!("line {line_no}: dim {}: {e}", d + 1))?;
+                assignments.push(aid);
+                text_assignments.push(txt);
             }
-        }
+            let trailing_int = if cols.len() == trail_cols {
+                let t_tok = cols[assign_base + n];
+                let tv = t_tok.parse::<i32>().map_err(|e| {
+                    format!("line {line_no}: invalid trailing integer column {t_tok:?}: {e}")
+                })?;
+                Some(tv)
+            } else {
+                None
+            };
+            (
+                int_method,
+                unused_int,
+                assignments,
+                text_assignments,
+                trailing_int,
+            )
+        };
 
         peaks.push(XeasyPeak {
             id,
@@ -987,7 +1602,11 @@ pub fn parse_peaks_str(text: &str) -> Result<XeasyPeakList, String> {
             volume,
             vol_err,
             int_method,
+            unused_int,
             assignments,
+            text_assignments,
+            trailing_int,
+            alt_assignments: Vec::new(),
             comment,
         });
     }
@@ -1002,7 +1621,17 @@ pub fn parse_peaks_str(text: &str) -> Result<XeasyPeakList, String> {
         }
     }
     let axis_names: Vec<String> = (1..=n)
-        .map(|d| iname_map.remove(&d).unwrap_or_else(|| format!("w{d}")))
+        .map(|d| {
+            if let Some(name) = iname_map.remove(&d) {
+                name
+            } else if format_header_axes.len() == n {
+                format_header_axes[d - 1].clone()
+            } else if spectrum_axes.len() == n {
+                spectrum_axes[d - 1].clone()
+            } else {
+                format!("w{d}")
+            }
+        })
         .collect();
 
     Ok(XeasyPeakList {
@@ -1030,7 +1659,9 @@ pub fn read_xeasy_peaks(path: impl AsRef<Path>) -> Result<XeasyPeakList, String>
     parse_peaks_str(&text).map_err(|e| format!("{} in {}", e, path.as_ref().display()))
 }
 
-/// Format an [`XeasyPeakList`] into deterministic XEASY/CARA `.peaks` text.
+/// Format an [`XeasyPeakList`] into deterministic documented XEASY/CARA `.peaks` text,
+/// emitting the unused integer column between `int_method` and assignment atom numbers and
+/// preserving continuation lines for ambiguous assignments.
 pub fn format_peaks(list: &XeasyPeakList) -> String {
     let mut out = String::new();
     out.push_str(&format!("# Number of dimensions {}\n", list.ndim));
@@ -1058,19 +1689,28 @@ pub fn format_peaks(list: &XeasyPeakList) -> String {
     }
 
     for pk in &list.peaks {
-        out.push_str(&format!("{:>6}", pk.id));
+        let mut prefix = format!("{:>6}", pk.id);
         for &coord in &pk.coords {
-            out.push_str(&format!(" {:>9.4}", coord));
+            prefix.push_str(&format!(" {:>9.4}", coord));
         }
-        out.push_str(&format!(
-            " {:>2} {:<2} {:>10.3e} {:>10.3e} {:<2}",
-            pk.color_code, pk.spec_code, pk.volume, pk.vol_err, pk.int_method
+        prefix.push_str(&format!(
+            " {:>2} {:<2} {:>13.6e} {:>13.6e} {:<2} {:>2}",
+            pk.color_code, pk.spec_code, pk.volume, pk.vol_err, pk.int_method, pk.unused_int
         ));
-        for aid in &pk.assignments {
-            match aid {
-                Some(id) => out.push_str(&format!(" {:>6}", id)),
-                None => out.push_str("      0"),
+        let prefix_len = prefix.len();
+        out.push_str(&prefix);
+
+        for d in 0..list.ndim {
+            if let Some(Some(id)) = pk.assignments.get(d) {
+                out.push_str(&format!(" {:>6}", id));
+            } else if let Some(Some(txt)) = pk.text_assignments.get(d) {
+                out.push_str(&format!(" {:>6}", txt));
+            } else {
+                out.push_str("      0");
             }
+        }
+        if let Some(extra) = pk.trailing_int {
+            out.push_str(&format!(" {extra}"));
         }
         if let Some(cmt) = &pk.comment {
             if !cmt.is_empty() {
@@ -1079,6 +1719,23 @@ pub fn format_peaks(list: &XeasyPeakList) -> String {
             }
         }
         out.push('\n');
+
+        for alt in &pk.alt_assignments {
+            out.push_str(&" ".repeat(prefix_len));
+            for aid in &alt.assignments {
+                match aid {
+                    Some(id) => out.push_str(&format!(" {:>6}", id)),
+                    None => out.push_str("      0"),
+                }
+            }
+            if let Some(cmt) = &alt.comment {
+                if !cmt.is_empty() {
+                    out.push_str("  # ");
+                    out.push_str(cmt);
+                }
+            }
+            out.push('\n');
+        }
     }
     out
 }
@@ -1090,6 +1747,62 @@ pub fn write_xeasy_peaks(path: impl AsRef<Path>, list: &XeasyPeakList) -> Result
         .map_err(|e| format!("failed to write {}: {e}", path.as_ref().display()))
 }
 
+fn parse_text_atom_assignment(tok: &str) -> Result<(String, i32, String), String> {
+    let Some((atom_part, rest)) = tok.split_once('.') else {
+        return Err(format!(
+            "cannot resolve text peak assignment {tok:?}; expected ATOM.SEQ or ATOM.CHAINSEQ"
+        ));
+    };
+    let atom = canonical_atom_name(atom_part);
+    if atom.is_empty() {
+        return Err(format!("empty atom in text peak assignment {tok:?}"));
+    }
+    if let Ok(seq) = rest.parse::<i32>() {
+        return Ok(("A".to_string(), seq, atom));
+    }
+    let split_idx = rest
+        .find(|c: char| c.is_ascii_digit() || c == '-')
+        .ok_or_else(|| format!("missing residue number in text peak assignment {tok:?}"))?;
+    let chain = if split_idx == 0 {
+        "A".to_string()
+    } else {
+        rest[..split_idx].to_string()
+    };
+    let seq = rest[split_idx..]
+        .parse::<i32>()
+        .map_err(|e| format!("invalid residue number in text peak assignment {tok:?}: {e}"))?;
+    Ok((chain, seq, atom))
+}
+
+fn build_nef_peak_details(pk: &XeasyPeak, comment_neg: bool) -> Option<String> {
+    let mut parts = Vec::new();
+    let meta = parse_peak_comment_meta(pk.comment.as_deref());
+    if let Some(h) = meta.height {
+        parts.push(format!("height={}", format_compact_f64(h)));
+    }
+    if meta.vol_none {
+        parts.push("vol=none".to_string());
+    }
+    if comment_neg {
+        parts.push("sign=-1".to_string());
+    }
+    if !pk.int_method.is_empty() && pk.int_method != "e" {
+        parts.push(format!("method={}", pk.int_method));
+    }
+    if !pk.spec_code.is_empty() && pk.spec_code != "U" {
+        parts.push(format!("spec={}", pk.spec_code));
+    }
+    let default_color = if pk.volume < 0.0 || comment_neg { 2 } else { 1 };
+    if pk.color_code != default_color {
+        parts.push(format!("color={}", pk.color_code));
+    }
+    if pk.unused_int != 0 {
+        parts.push(format!("unused={}", pk.unused_int));
+    }
+    parts.extend(meta.user_parts);
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
 /// Convert an XEASY/CARA [`ProtList`] and optional [`XeasyPeakList`] slice into a [`NefDocument`].
 pub fn to_nef_document(
     project_name: &str,
@@ -1097,7 +1810,18 @@ pub fn to_nef_document(
     peak_lists: &[XeasyPeakList],
     exp_override: Option<&str>,
 ) -> Result<NefDocument, String> {
-    let ref_data = prot.to_reference()?;
+    to_nef_document_with_warnings(project_name, prot, peak_lists, exp_override).map(|(d, _)| d)
+}
+
+/// Convert an XEASY/CARA [`ProtList`] and optional [`XeasyPeakList`] slice into a [`NefDocument`],
+/// returning explicit warnings for missing atom IDs, `UNK` residues, or duplicate shifts.
+pub fn to_nef_document_with_warnings(
+    project_name: &str,
+    prot: &ProtList,
+    peak_lists: &[XeasyPeakList],
+    exp_override: Option<&str>,
+) -> Result<(NefDocument, Vec<String>), String> {
+    let (ref_data, mut warnings) = prot.to_reference_with_warnings(None)?;
     let atom_map = prot.by_atom_id();
     let seq_map: BTreeMap<i32, String> = ref_data
         .seq_ids
@@ -1110,7 +1834,18 @@ pub fn to_nef_document(
     doc.molecular_system = NefMolecularSystem::from_reference(&ref_data, "A");
 
     let mut nef_shifts = Vec::with_capacity(prot.assigned_count());
+    let mut meta_rows = Vec::with_capacity(prot.entries.len());
     for e in &prot.entries {
+        meta_rows.push(NefXeasyProtMetaRow {
+            atom_id: e.atom_id,
+            res_seq: e.res_seq,
+            atom_name: e.atom_name.clone(),
+            shift_ppm: e.shift_ppm,
+            shift_err: e.shift_err,
+            res_name: e.res_name.clone(),
+            one_letter: e.one_letter.clone(),
+            comment: e.comment.clone(),
+        });
         let Some(val) = e.shift_ppm else {
             continue;
         };
@@ -1139,6 +1874,12 @@ pub fn to_nef_document(
             shift_insertion_codes: BTreeMap::new(),
         });
     }
+    if !meta_rows.is_empty() || !prot.comments.is_empty() {
+        doc.xeasy_prot_meta = Some(NefXeasyProtMeta {
+            rows: meta_rows,
+            comments: prot.comments.clone(),
+        });
+    }
 
     for (list_idx, pl) in peak_lists.iter().enumerate() {
         if !(2..=4).contains(&pl.ndim) {
@@ -1152,30 +1893,41 @@ pub fn to_nef_document(
             Some(e) if !e.trim().is_empty() => normalize_experiment_name(e),
             _ => match &pl.spectrum {
                 Some(s) if !s.trim().is_empty() => normalize_experiment_name(s),
-                _ => infer_experiment_from_axes(pl.ndim, &pl.axis_names),
+                _ => {
+                    let nuclei: Vec<AxisNucleus> = (0..pl.ndim)
+                        .map(|d| {
+                            pl.axis_names
+                                .get(d)
+                                .map(|s| classify_axis_nucleus(s))
+                                .unwrap_or(AxisNucleus::Unknown)
+                        })
+                        .collect();
+                    infer_experiment_from_nuclei(&nuclei)?
+                }
             },
         };
-        let dims: Vec<NefSpectrumDimension> = (0..pl.ndim)
-            .map(|d| {
-                let raw_ax = pl
-                    .axis_names
-                    .get(d)
-                    .map(String::as_str)
-                    .unwrap_or("1H")
-                    .to_ascii_uppercase();
-                let (code, freq) = if raw_ax.contains('N') {
-                    ("15N", 60.81)
-                } else if raw_ax.contains('C') {
-                    ("13C", 150.90)
-                } else {
-                    ("1H", 600.13)
-                };
-                NefSpectrumDimension::ppm_axis(d + 1, code, freq, d == 0)
-            })
-            .collect();
+
+        let mut dims = Vec::with_capacity(pl.ndim);
+        for d in 0..pl.ndim {
+            let raw_ax = pl.axis_names.get(d).map(String::as_str).unwrap_or("");
+            let (code, freq) = match classify_axis_nucleus(raw_ax) {
+                AxisNucleus::H1 => ("1H", 600.13),
+                AxisNucleus::N15 => ("15N", 60.81),
+                AxisNucleus::C13 => ("13C", 150.90),
+                AxisNucleus::Unknown => {
+                    return Err(format!(
+                        "peak list {} ('{spec_name}') dimension {}: cannot determine NEF nucleus from axis label {raw_ax:?}",
+                        list_idx + 1,
+                        d + 1
+                    ));
+                }
+            };
+            dims.push(NefSpectrumDimension::ppm_axis(d + 1, code, freq, d == 0));
+        }
 
         let mut nef_peaks = Vec::with_capacity(pl.peaks.len());
-        for (i, pk) in pl.peaks.iter().enumerate() {
+        let mut next_row_idx = 1usize;
+        for pk in &pl.peaks {
             if pk.coords.len() != pl.ndim {
                 return Err(format!(
                     "peak list {} peak id {} has {} coordinates, expected {}",
@@ -1202,29 +1954,27 @@ pub fn to_nef_document(
                     pk.id
                 ));
             }
-            let (comment_height, vol_none, comment_neg) =
-                parse_intensity_comment(pk.comment.as_deref());
-            let vol = if vol_none || pk.volume == 0.0 {
+
+            let meta = parse_peak_comment_meta(pk.comment.as_deref());
+            let vol = if meta.vol_none || pk.volume == 0.0 {
                 None
             } else {
                 Some(pk.volume)
             };
-            let details = if comment_neg {
-                Some("sign=-1".to_string())
-            } else {
-                pk.comment.clone()
-            };
+            let details = build_nef_peak_details(pk, meta.sign_neg);
             let mut np = NefPeak::unassigned(
-                i + 1,
+                next_row_idx,
                 pk.id as usize,
                 pk.coords.clone(),
-                comment_height,
+                meta.height,
                 vol,
                 details,
             );
+            next_row_idx += 1;
             np.volume_uncertainty = Some(pk.vol_err);
-            for (d, aid_opt) in pk.assignments.iter().enumerate().take(pl.ndim) {
-                if let Some(aid) = aid_opt {
+
+            for d in 0..pl.ndim {
+                if let Some(Some(aid)) = pk.assignments.get(d) {
                     if let Some(entry) = atom_map.get(aid) {
                         np.chain_codes[d] = Some("A".to_string());
                         np.sequence_codes[d] = Some(entry.res_seq);
@@ -1235,10 +1985,63 @@ pub fn to_nef_document(
                                 .unwrap_or_else(|| "UNK".to_string()),
                         );
                         np.atom_names[d] = Some(canonical_atom_name(&entry.atom_name));
+                    } else {
+                        warnings.push(format!(
+                            "peak list '{spec_name}' peak {} dim {} references missing .prot atom_id {aid}",
+                            pk.id,
+                            d + 1
+                        ));
                     }
+                } else if let Some(Some(txt)) = pk.text_assignments.get(d) {
+                    let (ch, sid, atom) = parse_text_atom_assignment(txt)?;
+                    np.chain_codes[d] = Some(ch);
+                    np.sequence_codes[d] = Some(sid);
+                    np.residue_names[d] = Some(
+                        seq_map
+                            .get(&sid)
+                            .cloned()
+                            .unwrap_or_else(|| "UNK".to_string()),
+                    );
+                    np.atom_names[d] = Some(atom);
                 }
             }
             nef_peaks.push(np);
+
+            // Emit continuation ambiguous assignments as additional NEF rows sharing `peak_id`.
+            for alt in &pk.alt_assignments {
+                let mut alt_np = NefPeak::unassigned(
+                    next_row_idx,
+                    pk.id as usize,
+                    pk.coords.clone(),
+                    meta.height,
+                    vol,
+                    alt.comment.clone(),
+                );
+                next_row_idx += 1;
+                alt_np.volume_uncertainty = Some(pk.vol_err);
+                for (d, aid_opt) in alt.assignments.iter().enumerate().take(pl.ndim) {
+                    if let Some(aid) = aid_opt {
+                        if let Some(entry) = atom_map.get(aid) {
+                            alt_np.chain_codes[d] = Some("A".to_string());
+                            alt_np.sequence_codes[d] = Some(entry.res_seq);
+                            alt_np.residue_names[d] = Some(
+                                seq_map
+                                    .get(&entry.res_seq)
+                                    .cloned()
+                                    .unwrap_or_else(|| "UNK".to_string()),
+                            );
+                            alt_np.atom_names[d] = Some(canonical_atom_name(&entry.atom_name));
+                        } else {
+                            warnings.push(format!(
+                                "peak list '{spec_name}' peak {} continuation dim {} references missing .prot atom_id {aid}",
+                                pk.id,
+                                d + 1
+                            ));
+                        }
+                    }
+                }
+                nef_peaks.push(alt_np);
+            }
         }
 
         doc.peak_lists.push(NefPeakList {
@@ -1251,36 +2054,157 @@ pub fn to_nef_document(
         });
     }
 
-    Ok(doc)
+    Ok((doc, warnings))
 }
 
 /// Convert a [`NefDocument`] into an XEASY/CARA [`ProtList`] and per-spectrum [`XeasyPeakList`]s.
 pub fn from_nef_document(doc: &NefDocument) -> Result<(ProtList, Vec<XeasyPeakList>), String> {
-    let ref_data = doc.to_reference()?;
-    let mut prot = ProtList::from_reference(&ref_data);
+    from_nef_document_with_warnings(doc).map(|(p, ls, _)| (p, ls))
+}
 
-    // Override default uncertainties when NEF provides explicit uncertainties.
+/// Convert a [`NefDocument`] into an XEASY/CARA [`ProtList`] and per-spectrum [`XeasyPeakList`]s,
+/// preserving `save_ferric_xeasy_prot` metadata when present, exporting all chains, and returning
+/// warnings for multi-chain entries or unresolvable assignments.
+pub fn from_nef_document_with_warnings(
+    doc: &NefDocument,
+) -> Result<(ProtList, Vec<XeasyPeakList>, Vec<String>), String> {
+    let mut warnings = Vec::new();
+    let mut chains: BTreeSet<String> = doc
+        .molecular_system
+        .residues
+        .iter()
+        .map(|r| r.chain_code.clone())
+        .collect();
     if let Some(slist) = doc.shift_lists.first() {
-        let mut unc_map: BTreeMap<(i32, String), f64> = BTreeMap::new();
         for sh in &slist.shifts {
-            if let (Some(sid), Some(u)) = (sh.sequence_code, sh.value_uncertainty) {
-                if u.is_finite() && u >= 0.0 {
-                    unc_map.insert((sid, canonical_atom_name(&sh.atom_name)), u);
-                }
-            }
-        }
-        for e in &mut prot.entries {
-            if let Some(&u) = unc_map.get(&(e.res_seq, canonical_atom_name(&e.atom_name))) {
-                e.shift_err = u;
+            if !sh.chain_code.is_empty() && sh.chain_code != "." {
+                chains.insert(sh.chain_code.clone());
             }
         }
     }
+    if chains.len() > 1 {
+        let list: Vec<String> = chains.into_iter().collect();
+        warnings.push(format!(
+            "multi-chain NEF detected ({}); all chains exported into .prot with # chain=<ID> comments",
+            list.join(", ")
+        ));
+    }
 
-    let lookup_atom_id: BTreeMap<(i32, String), u32> = prot
-        .entries
-        .iter()
-        .map(|e| ((e.res_seq, canonical_atom_name(&e.atom_name)), e.atom_id))
-        .collect();
+    let prot = if let Some(ref meta) = doc.xeasy_prot_meta {
+        let entries = meta
+            .rows
+            .iter()
+            .map(|r| ProtEntry {
+                atom_id: r.atom_id,
+                shift_ppm: r.shift_ppm,
+                shift_err: r.shift_err,
+                atom_name: r.atom_name.clone(),
+                res_seq: r.res_seq,
+                res_name: r.res_name.clone(),
+                one_letter: r.one_letter.clone(),
+                comment: r.comment.clone(),
+            })
+            .collect();
+        ProtList {
+            entries,
+            comments: meta.comments.clone(),
+        }
+    } else {
+        let mut comments = Vec::new();
+        let mut seen_seq: BTreeMap<i32, String> = BTreeMap::new();
+        for r in &doc.molecular_system.residues {
+            seen_seq
+                .entry(r.sequence_code)
+                .or_insert_with(|| r.residue_name.to_ascii_uppercase());
+        }
+        if !seen_seq.is_empty() {
+            let mut chunk = Vec::with_capacity(10);
+            for (&sid, comp) in &seen_seq {
+                chunk.push(format!("{sid}:{comp}"));
+                if chunk.len() == 10 {
+                    comments.push(format!("# {SEQ_COMMENT_PREFIX}{}", chunk.join(" ")));
+                    chunk.clear();
+                }
+            }
+            if !chunk.is_empty() {
+                comments.push(format!("# {SEQ_COMMENT_PREFIX}{}", chunk.join(" ")));
+            }
+        }
+
+        let mut entries = Vec::new();
+        if let Some(slist) = doc.shift_lists.first() {
+            let first_chain = doc
+                .molecular_system
+                .residues
+                .first()
+                .map(|r| r.chain_code.as_str());
+            let mut sorted_shifts = slist.shifts.clone();
+            sorted_shifts.sort_by(|a, b| {
+                let oa = ATOMS
+                    .iter()
+                    .position(|&x| x == canonical_atom_name(&a.atom_name))
+                    .unwrap_or(99);
+                let ob = ATOMS
+                    .iter()
+                    .position(|&x| x == canonical_atom_name(&b.atom_name))
+                    .unwrap_or(99);
+                (
+                    &a.chain_code,
+                    a.sequence_code.unwrap_or(0),
+                    oa,
+                    &a.atom_name,
+                )
+                    .cmp(&(
+                        &b.chain_code,
+                        b.sequence_code.unwrap_or(0),
+                        ob,
+                        &b.atom_name,
+                    ))
+            });
+            for (idx, sh) in sorted_shifts.into_iter().enumerate() {
+                let Some(sid) = sh.sequence_code else {
+                    continue;
+                };
+                let atom = canonical_atom_name(&sh.atom_name);
+                let shift_err = sh
+                    .value_uncertainty
+                    .filter(|u| u.is_finite() && *u >= 0.0)
+                    .unwrap_or_else(|| default_shift_uncertainty(&atom));
+                let comment = if first_chain.is_some_and(|fc| sh.chain_code != fc) {
+                    Some(format!("chain={}", sh.chain_code))
+                } else {
+                    None
+                };
+                entries.push(ProtEntry {
+                    atom_id: (idx + 1) as u32,
+                    shift_ppm: Some(sh.value),
+                    shift_err,
+                    atom_name: atom,
+                    res_seq: sid,
+                    res_name: Some(sh.residue_name.to_ascii_uppercase()),
+                    one_letter: None,
+                    comment,
+                });
+            }
+        }
+        ProtList { entries, comments }
+    };
+
+    // Build lookup by `(chain, seq, atom)` and fallback `(seq, atom)` for resolving peak assignments.
+    let mut lookup_chain: BTreeMap<(String, i32, String), u32> = BTreeMap::new();
+    let mut lookup_seq: BTreeMap<(i32, String), u32> = BTreeMap::new();
+    for e in &prot.entries {
+        let ch = e
+            .comment
+            .as_deref()
+            .and_then(|c| c.strip_prefix("chain="))
+            .map(str::trim)
+            .unwrap_or("A")
+            .to_string();
+        let canon = canonical_atom_name(&e.atom_name);
+        lookup_chain.insert((ch, e.res_seq, canon.clone()), e.atom_id);
+        lookup_seq.entry((e.res_seq, canon)).or_insert(e.atom_id);
+    }
 
     let mut peak_lists = Vec::with_capacity(doc.peak_lists.len());
     for npl in &doc.peak_lists {
@@ -1292,7 +2216,9 @@ pub fn from_nef_document(doc: &NefDocument) -> Result<(ProtList, Vec<XeasyPeakLi
             ));
         }
         let axis_names: Vec<String> = npl.dimensions.iter().map(|d| d.axis_code.clone()).collect();
-        let mut peaks = Vec::with_capacity(npl.peaks.len());
+        let mut peaks: Vec<XeasyPeak> = Vec::with_capacity(npl.peaks.len());
+        let mut pid_to_idx: BTreeMap<usize, usize> = BTreeMap::new();
+
         for (i, np) in npl.peaks.iter().enumerate() {
             if np.positions.len() != ndim {
                 return Err(format!(
@@ -1302,24 +2228,70 @@ pub fn from_nef_document(doc: &NefDocument) -> Result<(ProtList, Vec<XeasyPeakLi
                     np.positions.len()
                 ));
             }
-            let vol = np.volume.or(np.height).unwrap_or(0.0);
-            let vol_err = np.volume_uncertainty.unwrap_or(0.0).max(0.0);
             let mut assignments = vec![None; ndim];
             for (d, slot) in assignments.iter_mut().enumerate().take(ndim) {
                 if let (Some(sid), Some(atom)) = (
                     np.sequence_codes.get(d).copied().flatten(),
                     np.atom_names.get(d).and_then(|o| o.as_deref()),
                 ) {
-                    if let Some(&aid) = lookup_atom_id.get(&(sid, canonical_atom_name(atom))) {
+                    let canon = canonical_atom_name(atom);
+                    let ch = np
+                        .chain_codes
+                        .get(d)
+                        .and_then(|o| o.as_deref())
+                        .unwrap_or("A");
+                    if let Some(&aid) = lookup_chain
+                        .get(&(ch.to_string(), sid, canon.clone()))
+                        .or_else(|| lookup_seq.get(&(sid, canon)))
+                    {
                         *slot = Some(aid);
                     }
                 }
             }
-            let comment = match (np.height, np.volume) {
-                (Some(h), Some(_)) => Some(format!("height={:.2}", h.abs())),
-                (Some(h), None) => Some(format!("height={:.2}; vol=none", h.abs())),
-                (None, _) => np.details.clone(),
+
+            if np.peak_id > 0 {
+                if let Some(&existing_idx) = pid_to_idx.get(&np.peak_id) {
+                    peaks[existing_idx]
+                        .alt_assignments
+                        .push(XeasyAltAssignment {
+                            assignments,
+                            comment: np.details.clone(),
+                        });
+                    continue;
+                }
+            }
+
+            let meta = parse_peak_comment_meta(np.details.as_deref());
+            let vol = if meta.vol_none {
+                np.height.unwrap_or(0.0)
+            } else {
+                np.volume.or(np.height).unwrap_or(0.0)
             };
+            let vol_err = np.volume_uncertainty.unwrap_or(0.0).max(0.0);
+            let int_method = meta.method.unwrap_or_else(|| "e".to_string());
+            let spec_code = meta.spec_code.unwrap_or_else(|| "U".to_string());
+            let color_code =
+                meta.color_code
+                    .unwrap_or(if vol < 0.0 || meta.sign_neg { 2 } else { 1 });
+            let unused_int = meta.unused_int.unwrap_or(0);
+
+            let mut cmt_parts = Vec::new();
+            if let Some(h) = meta.height.or(np.height) {
+                cmt_parts.push(format!("height={}", format_compact_f64(h.abs())));
+            }
+            if meta.vol_none || (np.height.is_some() && np.volume.is_none()) {
+                cmt_parts.push("vol=none".to_string());
+            }
+            if meta.sign_neg && vol == 0.0 {
+                cmt_parts.push("sign=-1".to_string());
+            }
+            cmt_parts.extend(meta.user_parts);
+            let comment = (!cmt_parts.is_empty()).then(|| cmt_parts.join("; "));
+
+            let idx_out = peaks.len();
+            if np.peak_id > 0 {
+                pid_to_idx.insert(np.peak_id, idx_out);
+            }
             peaks.push(XeasyPeak {
                 id: if np.peak_id > 0 {
                     np.peak_id as u32
@@ -1327,19 +2299,20 @@ pub fn from_nef_document(doc: &NefDocument) -> Result<(ProtList, Vec<XeasyPeakLi
                     (i + 1) as u32
                 },
                 coords: np.positions.clone(),
-                color_code: if vol < 0.0 || np.details.as_deref() == Some("sign=-1") {
-                    2
-                } else {
-                    1
-                },
-                spec_code: "U".to_string(),
+                color_code,
+                spec_code,
                 volume: vol,
                 vol_err,
-                int_method: "e".to_string(),
+                int_method,
+                unused_int,
                 assignments,
+                text_assignments: vec![None; ndim],
+                trailing_int: None,
+                alt_assignments: Vec::new(),
                 comment,
             });
         }
+
         peak_lists.push(XeasyPeakList {
             ndim,
             axis_names,
@@ -1349,11 +2322,12 @@ pub fn from_nef_document(doc: &NefDocument) -> Result<(ProtList, Vec<XeasyPeakLi
         });
     }
 
-    Ok((prot, peak_lists))
+    Ok((prot, peak_lists, warnings))
 }
 
 /// Heuristic sniff for XEASY/CARA `.prot` content (used by GUI drag-and-drop).
 pub fn looks_like_prot_str(text: &str) -> bool {
+    let text = strip_bom(text);
     let mut checked = 0usize;
     let mut valid = 0usize;
     for raw in text.lines() {
@@ -1363,7 +2337,7 @@ pub fn looks_like_prot_str(text: &str) -> bool {
         }
         let (data, _) = split_inline_comment(raw);
         let cols: Vec<&str> = data.split_whitespace().collect();
-        if cols.len() != 5 {
+        if !(5..=7).contains(&cols.len()) {
             return false;
         }
         let ok = cols[0].parse::<u32>().is_ok_and(|id| id >= 1)
@@ -1387,6 +2361,7 @@ pub fn looks_like_prot_str(text: &str) -> bool {
 
 /// Heuristic sniff for XEASY/CARA `.peaks` content (used by GUI drag-and-drop).
 pub fn looks_like_xeasy_peaks_str(text: &str) -> bool {
+    let text = strip_bom(text);
     for raw in text.lines().take(32) {
         let t = raw.trim();
         if t.is_empty() {

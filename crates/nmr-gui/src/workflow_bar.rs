@@ -88,6 +88,7 @@ pub enum WorkbenchAction {
     ExportPeaksTsv,
     ExportAssignedPeaksTsv,
     ExportAssignedSparkyLists,
+    ExportXeasyCara,
     ExportQualityReportHtml,
     ResetWorkspace,
 
@@ -257,6 +258,7 @@ impl WorkbenchAction {
         Self::ExportPeaksTsv,
         Self::ExportAssignedPeaksTsv,
         Self::ExportAssignedSparkyLists,
+        Self::ExportXeasyCara,
         Self::ExportQualityReportHtml,
         Self::ResetWorkspace,
         // Process (14)
@@ -564,6 +566,16 @@ impl WorkbenchAction {
                 category: "File & Ingest",
                 title: "Export Assigned Sparky (.list)",
                 description: "Write per-experiment Sparky .list files with backbone peak assignments",
+                modifier_shortcut: None,
+                chord_badge: None,
+                menu_separator_after: false,
+            },
+            Self::ExportXeasyCara => ActionMetadata {
+                action: self,
+                menu: TopMenu::File,
+                category: "File & Ingest",
+                title: "Export XEASY/CARA (.prot/.peaks)",
+                description: "Export chemical shifts (.prot) and measured peak lists (.peaks) in documented XEASY/CARA format",
                 modifier_shortcut: None,
                 chord_badge: None,
                 menu_separator_after: false,
