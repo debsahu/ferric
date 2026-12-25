@@ -436,3 +436,244 @@ fn adversarial_error_cases() {
     let span_prot = parse_prot_str("1 8.2 0.02 H 1\n2 8.3 0.02 H 500000\n").unwrap();
     assert!(span_prot.to_reference().is_err());
 }
+
+#[test]
+fn r3_b2_compact_format_codes_nhh_chh_hch_hhc_and_direct_role() {
+    use nmr_core::xeasy_io::parse_axes_spec;
+
+    // NhH: N, h, H -> direct H is dim 3 (8.870), indirect h is dim 2 (7.137)
+    let nhh = "\
+# Number of dimensions 3
+#INAME 1 N
+#INAME 2 h
+#INAME 3 H
+#AXISFORMAT NhH
+   1 104.802   7.137   8.870 1 U  1.000e+05  0.000e+00 e   0   0   0   0
+";
+    let p_nhh = parse_peaks_str(nhh).unwrap().to_peaks(None).unwrap();
+    assert!((p_nhh[0].h - 8.870).abs() < 1e-4);
+    assert!((p_nhh[0].h2.unwrap() - 7.137).abs() < 1e-4);
+    assert!((p_nhh[0].n - 104.802).abs() < 1e-3);
+
+    // ChH (aromatic): C, h, H -> direct H is 6.755
+    let chh_aro = "\
+# Number of dimensions 3
+#INAME 1 C
+#INAME 2 h
+#INAME 3 H
+#AXISFORMAT ChH
+   1 117.941   2.851   6.755 1 U  1.000e+05  0.000e+00 e   0   0   0   0
+";
+    let p_aro = parse_peaks_str(chh_aro).unwrap().to_peaks(None).unwrap();
+    assert!((p_aro[0].h - 6.755).abs() < 1e-4);
+    assert!((p_aro[0].h2.unwrap() - 2.851).abs() < 1e-4);
+
+    // ChH (aliphatic): C, h, H -> direct H is -1.063
+    let chh_ali = "\
+# Number of dimensions 3
+#INAME 1 C
+#INAME 2 h
+#INAME 3 H
+#AXISFORMAT ChH
+   1   9.831   3.108  -1.063 1 U  1.000e+05  0.000e+00 e   0   0   0   0
+";
+    let p_ali = parse_peaks_str(chh_ali).unwrap().to_peaks(None).unwrap();
+    assert!((p_ali[0].h - (-1.063)).abs() < 1e-4);
+    assert!((p_ali[0].h2.unwrap() - 3.108).abs() < 1e-4);
+
+    // hCH with positional H1, C2, H3 labels -> H1 must NOT be treated as direct; compact hCH wins!
+    let hch = "\
+# Number of dimensions 3
+#INAME 1 H1
+#INAME 2 C2
+#INAME 3 H3
+#AXISFORMAT hCH
+   1   7.050  10.374   0.889 1 U  1.000e+05  0.000e+00 e   0   0   0   0
+";
+    let p_hch = parse_peaks_str(hch).unwrap().to_peaks(None).unwrap();
+    assert!((p_hch[0].h - 0.889).abs() < 1e-4);
+    assert!((p_hch[0].h2.unwrap() - 7.050).abs() < 1e-4);
+    assert!((p_hch[0].c.unwrap() - 10.374).abs() < 1e-3);
+
+    // HhC -> direct H is dim 1 (4.120)
+    let hhc = "\
+# Number of dimensions 3
+#INAME 1 H
+#INAME 2 h
+#INAME 3 C
+#AXISFORMAT HhC
+   1   4.120   1.850  54.300 1 U  1.000e+05  0.000e+00 e   0   0   0   0
+";
+    let p_hhc = parse_peaks_str(hhc).unwrap().to_peaks(None).unwrap();
+    assert!((p_hhc[0].h - 4.120).abs() < 1e-4);
+    assert!((p_hhc[0].h2.unwrap() - 1.850).abs() < 1e-4);
+
+    // Ambiguous H1, N, H2 without compact code must fail explicitly naming --axes
+    let amb_h = "\
+# Number of dimensions 3
+#INAME 1 H1
+#INAME 2 N
+#INAME 3 H2
+   1   7.050 120.400   8.870 1 U  1.000e+05  0.000e+00 e   0   0   0   0
+";
+    let err = parse_peaks_str(amb_h).unwrap().to_peaks(None).unwrap_err();
+    assert!(err.contains("--axes"), "expected --axes hint, got: {err}");
+    // Succeeds with explicit --axes override
+    let axes = parse_axes_spec("hNH");
+    let fixed = parse_peaks_str(amb_h)
+        .unwrap()
+        .to_peaks_with_axes(None, Some(&axes))
+        .unwrap();
+    assert!((fixed[0].h - 8.870).abs() < 1e-4);
+    assert!((fixed[0].h2.unwrap() - 7.050).abs() < 1e-4);
+}
+
+#[test]
+fn r3_b2_s4_peaks_to_nef_to_peaks_to_tsv_preserves_direct_and_indirect_h() {
+    let prot = parse_prot_str(
+        "\
+   1   8.210   0.020   HN      1 ALA A
+   2   4.310   0.020   HA      1 ALA A
+   3 120.400   0.200   N       1 ALA A
+",
+    )
+    .unwrap();
+    let peaks_in = "\
+# Number of dimensions 3
+#INAME 1 H
+#INAME 2 HN
+#INAME 3 N
+#SPECTRUM NOESY15N
+   1   4.310   8.210 120.400 1 U  1.000e+05  0.000e+00 e   0   2   1   3
+";
+    let pl = parse_peaks_str(peaks_in).unwrap();
+    let orig_pks = pl.to_peaks(None).unwrap();
+    assert!((orig_pks[0].h - 8.210).abs() < 1e-4);
+    assert!((orig_pks[0].h2.unwrap() - 4.310).abs() < 1e-4);
+
+    let (doc, _) = to_nef_document_with_warnings("noesy_rt", &prot, &[pl], None).unwrap();
+    // S4: acquired dimension MUST be dim 2 (HN), not dim 1!
+    let acq_flags: Vec<bool> = doc.peak_lists[0]
+        .dimensions
+        .iter()
+        .map(|d| d.is_acquisition)
+        .collect();
+    assert_eq!(acq_flags, vec![false, true, false]);
+
+    let nef_txt = write_nef_str(&doc);
+    let reparsed_doc = read_nef_str(&nef_txt).unwrap();
+    let (_, back_lists, _) = from_nef_document_with_warnings(&reparsed_doc).unwrap();
+    let back_peaks_txt = format_peaks(&back_lists[0]);
+    let reparsed_pl = parse_peaks_str(&back_peaks_txt).unwrap();
+    let back_pks = reparsed_pl.to_peaks(None).unwrap();
+    assert!(
+        (back_pks[0].h - 8.210).abs() < 1e-4 && (back_pks[0].h2.unwrap() - 4.310).abs() < 1e-4,
+        "H and H2 must NOT swap across .peaks -> NEF -> .peaks -> TSV: got h={} h2={:?}",
+        back_pks[0].h,
+        back_pks[0].h2
+    );
+
+    // S4: 13C, 15N, 1H marks dim 3 (1H) as is_acquisition=true
+    let hnca_pl = parse_peaks_str(
+        "\
+# Number of dimensions 3
+#INAME 1 13C
+#INAME 2 15N
+#INAME 3 1H
+#SPECTRUM HNCA
+   1  54.300 120.400   8.210 1 U  1.000e+05  0.000e+00 e   0   0   0   0
+",
+    )
+    .unwrap();
+    let (hnca_doc, _) = to_nef_document_with_warnings("hnca_acq", &prot, &[hnca_pl], None).unwrap();
+    let hnca_acq: Vec<bool> = hnca_doc.peak_lists[0]
+        .dimensions
+        .iter()
+        .map(|d| d.is_acquisition)
+        .collect();
+    assert_eq!(hnca_acq, vec![false, false, true]);
+}
+
+#[test]
+fn r3_b3_unlabelled_lists_and_shift_range_guards() {
+    use nmr_core::xeasy_io::parse_axes_spec;
+
+    let q_list = "\
+# Number of dimensions 3
+#INAME 1 ?
+#INAME 2 ?
+#INAME 3 ?
+   1 119.917   4.120   8.875 1 U  1.000e+05  0.000e+00 e   0   0   0   0
+";
+    let err = parse_peaks_str(q_list)
+        .unwrap()
+        .to_peaks(Some("NOESY15N"))
+        .unwrap_err();
+    assert!(err.contains("--axes"), "error must mention --axes: {err}");
+
+    let axes = parse_axes_spec("N,h,H");
+    let ok = parse_peaks_str(q_list)
+        .unwrap()
+        .to_peaks_with_axes(Some("NOESY15N"), Some(&axes))
+        .unwrap();
+    assert!((ok[0].n - 119.917).abs() < 1e-3);
+    assert!((ok[0].h - 8.875).abs() < 1e-4);
+    assert!((ok[0].h2.unwrap() - 4.120).abs() < 1e-4);
+
+    // Impossible 1H chemical shift (119.9 ppm) must be rejected cleanly
+    let bad_h = "\
+# Number of dimensions 3
+#INAME 1 1H
+#INAME 2 15N
+#INAME 3 13C
+#SPECTRUM HNCACB
+   1 119.917  54.300   8.875 1 U  1.000e+05  0.000e+00 e   0   0   0   0
+";
+    assert!(parse_peaks_str(bad_h).unwrap().to_peaks(None).is_err());
+}
+
+#[test]
+fn r3_s1_s2_s5_unresolved_text_warning_tag_spacing_and_chain_prefix() {
+    // S5: chain-prefixed residue number `A1` in .prot
+    let prot = parse_prot_str(
+        "\
+   1   8.210   0.020   H   A1
+   2 120.400   0.200   N   A1
+",
+    )
+    .expect("parse chain-prefixed .prot");
+    assert_eq!(prot.entries[0].chain_code.as_deref(), Some("A"));
+    assert_eq!(prot.entries[0].res_seq, 1);
+    let prot_out = format_prot(&prot);
+    assert!(
+        prot_out.contains("A1"),
+        "formatted .prot must preserve A1: {prot_out}"
+    );
+    assert!(looks_like_prot_str("   1   8.210   0.020   H   A1\n"));
+
+    // S1: unresolved text assignment `N.A9` warns explicitly
+    // S2: `#VC 0.479` stays `#VC 0.479` (no inserted space)
+    let pks = parse_peaks_str(
+        "\
+# Number of dimensions 2
+#INAME 1 H
+#INAME 2 N
+#SPECTRUM HSQC
+   1   8.210 120.400 1 U  1.000e+05  0.000e+00 e   0   H.A1  N.A9
+                                                          1     2  #VC 0.479
+",
+    )
+    .unwrap();
+    let written = format_peaks(&pks);
+    assert!(
+        written.contains("#VC 0.479"),
+        "tag spacing must remain verbatim (#VC 0.479), got:\n{written}"
+    );
+    assert!(!written.contains("# VC 0.479"));
+
+    let (_, warnings) = to_nef_document_with_warnings("s1_warn", &prot, &[pks], None).unwrap();
+    assert!(
+        warnings.iter().any(|w| w.contains("N.A9")),
+        "unresolved text assignment N.A9 must emit warning: {warnings:?}"
+    );
+}

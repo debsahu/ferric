@@ -160,6 +160,8 @@ pub struct ProtEntry {
     pub atom_name: String,
     /// Residue sequence number (supports negative cloning-tag numbering).
     pub res_seq: i32,
+    /// Optional single-letter chain prefix parsed from chain-prefixed residue tokens (e.g. `A1`).
+    pub chain_code: Option<String>,
     /// Optional 3-letter residue name from 6- or 7-column `.prot` files.
     pub res_name: Option<String>,
     /// Optional 1-letter residue code from 7-column `.prot` files.
@@ -283,6 +285,7 @@ impl ProtList {
                 shift_err,
                 atom_name: atom.to_string(),
                 res_seq,
+                chain_code: None,
                 res_name: None,
                 one_letter: None,
                 comment: None,
@@ -310,6 +313,10 @@ impl ProtList {
 
     /// Convert this `.prot` list to an [`nmrstar::Reference`](Reference) and return explicit
     /// warnings for any unresolved `"UNK"` residues or duplicate `(res_seq, atom)` shifts.
+    ///
+    /// Residue names inside the `.prot` file (row column 6 or embedded `# FERRIC-SEQ`) ALWAYS
+    /// take precedence over `seq_override`. `seq_override` is only consulted to fill missing
+    /// residue names, never adds extra residues not present in `.prot`, and warns on conflicts.
     pub fn to_reference_with_warnings(
         &self,
         seq_override: Option<&BTreeMap<i32, String>>,
@@ -320,14 +327,6 @@ impl ProtList {
                 let up = rn.trim().to_ascii_uppercase();
                 if !up.is_empty() && up != "UNK" {
                     seq_map.insert(e.res_seq, up);
-                }
-            }
-        }
-        if let Some(ov) = seq_override {
-            for (&sid, comp) in ov {
-                let up = comp.trim().to_ascii_uppercase();
-                if !up.is_empty() {
-                    seq_map.insert(sid, up);
                 }
             }
         }
@@ -349,6 +348,34 @@ impl ProtList {
             ));
         }
 
+        let mut warnings = self.duplicate_shift_warnings();
+        if let Some(ov) = seq_override {
+            let mut filled = 0usize;
+            for &sid in &seen_sids {
+                if let Some(ov_name) = ov.get(&sid) {
+                    let ov_up = ov_name.trim().to_ascii_uppercase();
+                    if ov_up.is_empty() || ov_up == "UNK" {
+                        continue;
+                    }
+                    if let Some(file_name) = seq_map.get(&sid) {
+                        if file_name != &ov_up {
+                            warnings.push(format!(
+                                "residue {sid} name conflict: kept .prot '{file_name}' over provided sequence '{ov_up}'"
+                            ));
+                        }
+                    } else {
+                        seq_map.insert(sid, ov_up);
+                        filled += 1;
+                    }
+                }
+            }
+            if filled > 0 {
+                warnings.push(format!(
+                    "filled {filled} missing residue name(s) from provided sequence"
+                ));
+            }
+        }
+
         let seq_ids: Vec<i32> = (lo..=hi).collect();
         let mut unk_count = 0usize;
         let sequence: Vec<String> = seq_ids
@@ -361,7 +388,6 @@ impl ProtList {
             })
             .collect();
 
-        let mut warnings = self.duplicate_shift_warnings();
         if unk_count > 0 {
             warnings.push(format!(
                 "{unk_count} of {} residue(s) have unknown type 'UNK' (supply --seq or 6/7-column .prot with residue names)",
@@ -441,6 +467,12 @@ pub struct XeasyPeakList {
     pub ndim: usize,
     /// Axis names indexed `0..ndim` (from `#INAME d NAME`, generic `*FORMAT` header, or `#SPECTRUM`).
     pub axis_names: Vec<String>,
+    /// Optional case-sensitive compact axis-format code (e.g. `NhH`, `ChH`, `hCH`, `HhC`),
+    /// where uppercase `H` denotes the direct proton attached to the heavy atom and lowercase `h`
+    /// denotes the indirect proton.
+    pub axis_format_code: Option<String>,
+    /// Optional explicit 0-based index of the direct/acquired proton dimension (e.g. from NEF `is_acquisition`).
+    pub direct_proton_dim: Option<usize>,
     /// Optional spectrum/experiment name (from `#SPECTRUM <name>`).
     pub spectrum: Option<String>,
     /// Additional `#` header/metadata lines preserved verbatim in order.
@@ -527,6 +559,8 @@ impl XeasyPeakList {
         Ok(Self {
             ndim,
             axis_names,
+            axis_format_code: None,
+            direct_proton_dim: Some(0),
             spectrum: Some(exp_norm),
             header_comments: Vec::new(),
             peaks: out_peaks,
@@ -555,10 +589,23 @@ impl XeasyPeakList {
     }
 
     /// Convert this `.peaks` list into flat [`Peak`] entries, permuting coordinates according
-    /// to `#INAME`, generic `*FORMAT` axis headers, or `#SPECTRUM` axis labels.
+    /// to `#INAME`, case-sensitive compact format codes (e.g. `NhH`, `ChH`, `hCH`, `HhC`),
+    /// `#SPECTRUM` axis labels, or explicit `axes_override`.
     ///
-    /// Returns an explicit error if the axis mapping is ambiguous or unknown without `--exp`.
+    /// Returns an explicit error if the axis mapping is ambiguous/unknown without `--axes` or
+    /// if coordinates fall outside physical chemical-shift ranges for the assumed nuclei.
     pub fn to_peaks(&self, exp_override: Option<&str>) -> Result<Vec<Peak>, String> {
+        self.to_peaks_with_axes(exp_override, None)
+    }
+
+    /// Convert this `.peaks` list into flat [`Peak`] entries with optional explicit `--exp` and
+    /// `--axes` overrides (accepting either comma-separated labels or a compact case-sensitive
+    /// format code such as `NhH`).
+    pub fn to_peaks_with_axes(
+        &self,
+        exp_override: Option<&str>,
+        axes_override: Option<&[String]>,
+    ) -> Result<Vec<Peak>, String> {
         if !(2..=4).contains(&self.ndim) {
             return Err(format!(
                 "invalid dimension count {}; expected 2..=4",
@@ -574,40 +621,53 @@ impl XeasyPeakList {
             .filter(|s| !s.trim().is_empty())
             .map(normalize_experiment_name);
 
-        let nuclei: Vec<AxisNucleus> = (0..self.ndim)
-            .map(|d| {
-                self.axis_names
-                    .get(d)
-                    .map(|s| classify_axis_nucleus(s))
-                    .unwrap_or(AxisNucleus::Unknown)
-            })
-            .collect();
+        let (eff_axes, eff_compact, eff_direct_hint) = if let Some(ov) = axes_override {
+            if ov.len() == 1 && is_compact_format_code(&ov[0]) && ov[0].len() == self.ndim {
+                let expanded: Vec<String> = ov[0].chars().map(|c| c.to_string()).collect();
+                (expanded, Some(ov[0].clone()), None)
+            } else if ov.len() == self.ndim {
+                (ov.to_vec(), None, None)
+            } else {
+                return Err(format!(
+                    "--axes specified {} label(s) ({ov:?}), expected {} for {}D .peaks",
+                    ov.len(),
+                    self.ndim,
+                    self.ndim
+                ));
+            }
+        } else {
+            (
+                self.axis_names.clone(),
+                self.axis_format_code.clone(),
+                self.direct_proton_dim,
+            )
+        };
+
+        let nuclei = resolve_nuclei(self.ndim, &eff_axes, eff_compact.as_deref());
         let all_known = nuclei.iter().all(|&nuc| nuc != AxisNucleus::Unknown);
+        if !all_known {
+            return Err(format!(
+                "cannot determine nucleus order for {}D .peaks with axis labels {:?}; pass explicit --axes (e.g. --axes N,h,H or --axes 13C,15N,1H)",
+                self.ndim, eff_axes
+            ));
+        }
 
-        let exp = if let Some(e) = explicit_exp.clone() {
+        let exp = if let Some(e) = explicit_exp {
             e
-        } else if let Some(s) = spec_exp.clone() {
+        } else if let Some(s) = spec_exp {
             s
-        } else if all_known {
-            infer_experiment_from_nuclei(&nuclei)?
         } else {
-            return Err(format!(
-                "cannot infer experiment or axis mapping for {}D .peaks with labels {:?}; add #INAME headers or pass --exp",
-                self.ndim, self.axis_names
-            ));
+            infer_experiment_from_nuclei(&nuclei)?
         };
 
-        let perm = if all_known {
-            resolve_axis_permutation(self.ndim, &self.axis_names, &nuclei, &exp)?
-        } else if explicit_exp.is_some() || spec_exp.is_some() {
-            // Canonical order when caller explicitly supplied experiment and axes are generic (w1..wN).
-            AxisMapping::Canonical
-        } else {
-            return Err(format!(
-                "ambiguous axis labels {:?} for {}D .peaks; add #INAME headers or pass --exp",
-                self.axis_names, self.ndim
-            ));
-        };
+        let perm = resolve_axis_permutation(
+            self.ndim,
+            &eff_axes,
+            eff_compact.as_deref(),
+            eff_direct_hint,
+            &nuclei,
+            &exp,
+        )?;
 
         let mut out = Vec::with_capacity(self.peaks.len());
         for pk in &self.peaks {
@@ -627,6 +687,7 @@ impl XeasyPeakList {
                         d + 1
                     ));
                 }
+                validate_shift_range(pk.id, d, v, nuclei[d])?;
             }
             if !pk.volume.is_finite() {
                 return Err(format!("peak id {} has non-finite volume", pk.id));
@@ -661,8 +722,83 @@ impl XeasyPeakList {
     }
 }
 
+/// Parse a CLI `--axes` specification (either comma-separated labels like `N,h,H` or a
+/// compact case-sensitive format code like `NhH`).
+pub fn parse_axes_spec(spec: &str) -> Vec<String> {
+    let trimmed = spec.trim();
+    if trimmed.contains(',') {
+        trimmed
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else if trimmed.contains(char::is_whitespace) {
+        trimmed.split_whitespace().map(str::to_string).collect()
+    } else {
+        vec![trimmed.to_string()]
+    }
+}
+
+fn is_compact_format_code(tok: &str) -> bool {
+    let len = tok.len();
+    (2..=4).contains(&len)
+        && tok
+            .bytes()
+            .all(|b| matches!(b, b'H' | b'h' | b'N' | b'n' | b'C' | b'c'))
+}
+
+fn resolve_nuclei(
+    ndim: usize,
+    axis_names: &[String],
+    compact_code: Option<&str>,
+) -> Vec<AxisNucleus> {
+    if let Some(code) = compact_code {
+        if code.len() == ndim && is_compact_format_code(code) {
+            return code
+                .bytes()
+                .map(|b| match b {
+                    b'H' | b'h' => AxisNucleus::H1,
+                    b'N' | b'n' => AxisNucleus::N15,
+                    b'C' | b'c' => AxisNucleus::C13,
+                    _ => AxisNucleus::Unknown,
+                })
+                .collect();
+        }
+    }
+    (0..ndim)
+        .map(|d| {
+            axis_names
+                .get(d)
+                .map(|s| classify_axis_nucleus(s))
+                .unwrap_or(AxisNucleus::Unknown)
+        })
+        .collect()
+}
+
+fn validate_shift_range(
+    peak_id: u32,
+    dim_idx: usize,
+    val: f64,
+    nuc: AxisNucleus,
+) -> Result<(), String> {
+    match nuc {
+        AxisNucleus::H1 if !(-5.0..=20.0).contains(&val) => Err(format!(
+            "peak id {peak_id} dim {} value {val} ppm is outside physical 1H range [-5, 20] ppm; check axis order or pass --axes",
+            dim_idx + 1
+        )),
+        AxisNucleus::N15 if !(0.0..=300.0).contains(&val) => Err(format!(
+            "peak id {peak_id} dim {} value {val} ppm is outside physical 15N range [0, 300] ppm; check axis order or pass --axes",
+            dim_idx + 1
+        )),
+        AxisNucleus::C13 if !(-20.0..=250.0).contains(&val) => Err(format!(
+            "peak id {peak_id} dim {} value {val} ppm is outside physical 13C range [-20, 250] ppm; check axis order or pass --axes",
+            dim_idx + 1
+        )),
+        _ => Ok(()),
+    }
+}
+
 enum AxisMapping {
-    Canonical,
     Mapped {
         h: usize,
         n: Option<usize>,
@@ -685,28 +821,91 @@ fn infer_experiment_from_nuclei(nuclei: &[AxisNucleus]) -> Result<String, String
         (3, 2, 0, 1) => Ok("NOESY13C".to_string()),
         (4, 2, 1, 1) => Ok("NOESY4D".to_string()),
         _ => Err(format!(
-            "unsupported or ambiguous nucleus composition ({nh}x1H, {nn}x15N, {nc}x13C) for {}D .peaks; specify --exp",
+            "unsupported or ambiguous nucleus composition ({nh}x1H, {nn}x15N, {nc}x13C) for {}D .peaks; specify --exp and --axes",
             nuclei.len()
         )),
     }
 }
 
-fn pick_direct_proton(axis_names: &[String], h_indices: &[usize]) -> usize {
-    for &idx in h_indices {
-        let up = axis_names
-            .get(idx)
-            .map(|s| s.to_ascii_uppercase())
-            .unwrap_or_default();
-        if up == "HN" || up == "HC" || up == "H_DIR" || up == "H_AMIDE" || up == "H1" {
-            return idx;
+/// Select the direct proton dimension strictly from explicit metadata, case-sensitive compact
+/// format code (`H` vs `h`), or unambiguous `#INAME` cues (`HN`/`HC` or uppercase `H` vs lowercase `h`).
+/// Never treats positional column names like `H1` as direct; errors cleanly when ambiguous.
+fn select_direct_proton(
+    ndim: usize,
+    axis_names: &[String],
+    compact_code: Option<&str>,
+    direct_hint: Option<usize>,
+    h_indices: &[usize],
+) -> Result<usize, String> {
+    if h_indices.len() == 1 {
+        return Ok(h_indices[0]);
+    }
+    if let Some(hint) = direct_hint {
+        if h_indices.contains(&hint) {
+            return Ok(hint);
         }
     }
-    h_indices[0]
+    if let Some(code) = compact_code {
+        if code.len() == ndim && is_compact_format_code(code) {
+            let bytes = code.as_bytes();
+            let upper_h: Vec<usize> = h_indices
+                .iter()
+                .copied()
+                .filter(|&i| bytes[i] == b'H')
+                .collect();
+            if upper_h.len() == 1 {
+                return Ok(upper_h[0]);
+            }
+        }
+    }
+    let explicit_dir: Vec<usize> = h_indices
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let up = axis_names
+                .get(i)
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_default();
+            matches!(up.as_str(), "HN" | "HC" | "H_DIR" | "H_AMIDE")
+        })
+        .collect();
+    if explicit_dir.len() == 1 {
+        return Ok(explicit_dir[0]);
+    }
+    let upper_lbl: Vec<usize> = h_indices
+        .iter()
+        .copied()
+        .filter(|&i| {
+            axis_names
+                .get(i)
+                .and_then(|s| s.chars().next())
+                .is_some_and(|c| c == 'H')
+        })
+        .collect();
+    let lower_lbl: Vec<usize> = h_indices
+        .iter()
+        .copied()
+        .filter(|&i| {
+            axis_names
+                .get(i)
+                .and_then(|s| s.chars().next())
+                .is_some_and(|c| c == 'h')
+        })
+        .collect();
+    if upper_lbl.len() == 1 && lower_lbl.len() == h_indices.len() - 1 {
+        return Ok(upper_lbl[0]);
+    }
+    Err(format!(
+        "ambiguous direct vs indirect proton axes in {:?} (compact format code {:?}); pass --axes with explicit case or HN/HC label (e.g. --axes N,h,H)",
+        axis_names, compact_code
+    ))
 }
 
 fn resolve_axis_permutation(
     ndim: usize,
     axis_names: &[String],
+    compact_code: Option<&str>,
+    direct_hint: Option<usize>,
     nuclei: &[AxisNucleus],
     exp: &str,
 ) -> Result<AxisMapping, String> {
@@ -755,7 +954,7 @@ fn resolve_axis_permutation(
             mirror_c_to_h2: false,
         }),
         (3, 2, 1, 0) => {
-            let h_dir = pick_direct_proton(axis_names, &h_idx);
+            let h_dir = select_direct_proton(ndim, axis_names, compact_code, direct_hint, &h_idx)?;
             let h_ind = if h_idx[0] == h_dir {
                 h_idx[1]
             } else {
@@ -791,7 +990,7 @@ fn resolve_axis_permutation(
             }
         }
         (3, 2, 0, 1) => {
-            let h_dir = pick_direct_proton(axis_names, &h_idx);
+            let h_dir = select_direct_proton(ndim, axis_names, compact_code, direct_hint, &h_idx)?;
             let h_ind = if h_idx[0] == h_dir {
                 h_idx[1]
             } else {
@@ -808,7 +1007,7 @@ fn resolve_axis_permutation(
             })
         }
         (4, 2, 1, 1) => {
-            let h_dir = pick_direct_proton(axis_names, &h_idx);
+            let h_dir = select_direct_proton(ndim, axis_names, compact_code, direct_hint, &h_idx)?;
             let h_ind = if h_idx[0] == h_dir {
                 h_idx[1]
             } else {
@@ -824,7 +1023,7 @@ fn resolve_axis_permutation(
             })
         }
         _ => Err(format!(
-            "cannot map {}D axis labels {:?} ({}x1H, {}x15N, {}x13C) for experiment '{exp}'",
+            "cannot map {}D axis labels {:?} ({}x1H, {}x15N, {}x13C) for experiment '{exp}'; pass explicit --axes",
             ndim,
             axis_names,
             h_idx.len(),
@@ -836,7 +1035,7 @@ fn resolve_axis_permutation(
 
 fn apply_axis_mapping(
     perm: &AxisMapping,
-    exp: &str,
+    _exp: &str,
     coords: &[f64],
 ) -> (f64, f64, Option<f64>, Option<f64>) {
     match perm {
@@ -862,25 +1061,6 @@ fn apply_axis_mapping(
             };
             (hv, nv, cv, h2v)
         }
-        AxisMapping::Canonical => match coords.len() {
-            2 => {
-                if is_c13_2d_exp(exp) {
-                    (coords[0], 0.0, Some(coords[1]), None)
-                } else {
-                    (coords[0], coords[1], None, None)
-                }
-            }
-            3 => match exp {
-                "NOESY15N" => (coords[0], coords[1], None, Some(coords[2])),
-                "NOESY13C" => (coords[0], 0.0, Some(coords[1]), Some(coords[2])),
-                "HCCCONH" => (coords[0], coords[1], Some(coords[2]), Some(coords[2])),
-                "HCCHTOCSY" | "HCCHCOSY" | "AROM_HCCH_TOCSY" => {
-                    (coords[0], coords[1], Some(coords[1]), Some(coords[2]))
-                }
-                _ => (coords[0], coords[1], Some(coords[2]), None),
-            },
-            _ => (coords[0], coords[1], Some(coords[2]), Some(coords[3])),
-        },
     }
 }
 
@@ -1241,7 +1421,7 @@ pub fn parse_prot_str(text: &str) -> Result<ProtList, String> {
             return Err(format!("line {line_no}: empty atom_name in .prot row"));
         }
 
-        let res_seq = cols[4].parse::<i32>().map_err(|e| {
+        let (chain_code, res_seq) = parse_prot_res_seq(cols[4]).map_err(|e| {
             format!(
                 "line {line_no}: invalid residue sequence number {:?}: {e}",
                 cols[4]
@@ -1257,6 +1437,7 @@ pub fn parse_prot_str(text: &str) -> Result<ProtList, String> {
             shift_err,
             atom_name,
             res_seq,
+            chain_code,
             res_name,
             one_letter,
             comment,
@@ -1296,9 +1477,13 @@ pub fn format_prot(prot: &ProtList) -> String {
     }
     for e in &prot.entries {
         let shift = e.shift_ppm.unwrap_or(UNASSIGNED_SHIFT_SENTINEL);
+        let res_tok = match &e.chain_code {
+            Some(ch) if !ch.is_empty() => format!("{ch}{}", e.res_seq),
+            _ => e.res_seq.to_string(),
+        };
         out.push_str(&format!(
             "{:>6} {:>9.3} {:>7.3} {:<6} {:>5}",
-            e.atom_id, shift, e.shift_err, e.atom_name, e.res_seq
+            e.atom_id, shift, e.shift_err, e.atom_name, res_tok
         ));
         if let Some(rn) = &e.res_name {
             out.push_str(&format!(" {:<4}", rn));
@@ -1361,6 +1546,7 @@ pub fn parse_peaks_str(text: &str) -> Result<XeasyPeakList, String> {
     let mut ndim: Option<usize> = None;
     let mut iname_map: BTreeMap<usize, String> = BTreeMap::new();
     let mut format_header_axes: Vec<String> = Vec::new();
+    let mut axis_format_code: Option<String> = None;
     let mut spectrum_axes: Vec<String> = Vec::new();
     let mut spectrum: Option<String> = None;
     let mut header_comments: Vec<String> = Vec::new();
@@ -1413,7 +1599,9 @@ pub fn parse_peaks_str(text: &str) -> Result<XeasyPeakList, String> {
                 let tag_up = tag.to_ascii_uppercase();
                 if tag_up.ends_with("FORMAT") {
                     let labels: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
-                    if (2..=4).contains(&labels.len()) {
+                    if labels.len() == 1 && is_compact_format_code(&labels[0]) {
+                        axis_format_code = Some(labels[0].clone());
+                    } else if (2..=4).contains(&labels.len()) {
                         format_header_axes = labels;
                     }
                     if header_comments.len() >= MAX_COMMENTS {
@@ -1637,6 +1825,8 @@ pub fn parse_peaks_str(text: &str) -> Result<XeasyPeakList, String> {
     Ok(XeasyPeakList {
         ndim: n,
         axis_names,
+        axis_format_code,
+        direct_proton_dim: None,
         spectrum,
         header_comments,
         peaks,
@@ -1668,6 +1858,17 @@ pub fn format_peaks(list: &XeasyPeakList) -> String {
     for d in 0..list.ndim {
         let name = list.axis_names.get(d).map(String::as_str).unwrap_or("w");
         out.push_str(&format!("#INAME {} {}\n", d + 1, name));
+    }
+    let has_format_comment = list.header_comments.iter().any(|c| {
+        c.trim_start_matches('#')
+            .split_whitespace()
+            .next()
+            .is_some_and(|tag| tag.to_ascii_uppercase().ends_with("FORMAT"))
+    });
+    if let Some(code) = &list.axis_format_code {
+        if !has_format_comment && !code.trim().is_empty() {
+            out.push_str(&format!("#AXISFORMAT {}\n", code.trim()));
+        }
     }
     let has_spectrum_comment = list.header_comments.iter().any(|c| {
         let low = c.trim_start_matches('#').trim().to_ascii_lowercase();
@@ -1714,8 +1915,7 @@ pub fn format_peaks(list: &XeasyPeakList) -> String {
         }
         if let Some(cmt) = &pk.comment {
             if !cmt.is_empty() {
-                out.push_str("  # ");
-                out.push_str(cmt);
+                push_inline_comment(&mut out, cmt);
             }
         }
         out.push('\n');
@@ -1730,8 +1930,7 @@ pub fn format_peaks(list: &XeasyPeakList) -> String {
             }
             if let Some(cmt) = &alt.comment {
                 if !cmt.is_empty() {
-                    out.push_str("  # ");
-                    out.push_str(cmt);
+                    push_inline_comment(&mut out, cmt);
                 }
             }
             out.push('\n');
@@ -1907,10 +2106,29 @@ pub fn to_nef_document_with_warnings(
             },
         };
 
+        let nuclei = resolve_nuclei(pl.ndim, &pl.axis_names, pl.axis_format_code.as_deref());
+        let h_indices: Vec<usize> = nuclei
+            .iter()
+            .enumerate()
+            .filter(|(_, &x)| x == AxisNucleus::H1)
+            .map(|(i, _)| i)
+            .collect();
+        let acquired_dim: usize = if h_indices.is_empty() {
+            0
+        } else {
+            select_direct_proton(
+                pl.ndim,
+                &pl.axis_names,
+                pl.axis_format_code.as_deref(),
+                pl.direct_proton_dim,
+                &h_indices,
+            )?
+        };
+
         let mut dims = Vec::with_capacity(pl.ndim);
-        for d in 0..pl.ndim {
+        for (d, &nuc) in nuclei.iter().enumerate().take(pl.ndim) {
             let raw_ax = pl.axis_names.get(d).map(String::as_str).unwrap_or("");
-            let (code, freq) = match classify_axis_nucleus(raw_ax) {
+            let (code, freq) = match nuc {
                 AxisNucleus::H1 => ("1H", 600.13),
                 AxisNucleus::N15 => ("15N", 60.81),
                 AxisNucleus::C13 => ("13C", 150.90),
@@ -1922,7 +2140,12 @@ pub fn to_nef_document_with_warnings(
                     ));
                 }
             };
-            dims.push(NefSpectrumDimension::ppm_axis(d + 1, code, freq, d == 0));
+            dims.push(NefSpectrumDimension::ppm_axis(
+                d + 1,
+                code,
+                freq,
+                d == acquired_dim,
+            ));
         }
 
         let mut nef_peaks = Vec::with_capacity(pl.peaks.len());
@@ -1994,6 +2217,19 @@ pub fn to_nef_document_with_warnings(
                     }
                 } else if let Some(Some(txt)) = pk.text_assignments.get(d) {
                     let (ch, sid, atom) = parse_text_atom_assignment(txt)?;
+                    let matched_prot = prot.entries.iter().any(|e| {
+                        let e_ch = e.chain_code.as_deref().unwrap_or("A");
+                        e.res_seq == sid
+                            && canonical_atom_name(&e.atom_name) == atom
+                            && (e.chain_code.is_none() || e_ch == ch)
+                    });
+                    if !matched_prot {
+                        warnings.push(format!(
+                            "peak list '{spec_name}' peak {} dim {} text assignment '{txt}' does not match any .prot atom",
+                            pk.id,
+                            d + 1
+                        ));
+                    }
                     np.chain_codes[d] = Some(ch);
                     np.sequence_codes[d] = Some(sid);
                     np.residue_names[d] = Some(
@@ -2100,6 +2336,7 @@ pub fn from_nef_document_with_warnings(
                 shift_err: r.shift_err,
                 atom_name: r.atom_name.clone(),
                 res_seq: r.res_seq,
+                chain_code: None,
                 res_name: r.res_name.clone(),
                 one_letter: r.one_letter.clone(),
                 comment: r.comment.clone(),
@@ -2181,6 +2418,7 @@ pub fn from_nef_document_with_warnings(
                     shift_err,
                     atom_name: atom,
                     res_seq: sid,
+                    chain_code: None,
                     res_name: Some(sh.residue_name.to_ascii_uppercase()),
                     one_letter: None,
                     comment,
@@ -2215,7 +2453,65 @@ pub fn from_nef_document_with_warnings(
                 npl.spectrum_name
             ));
         }
-        let axis_names: Vec<String> = npl.dimensions.iter().map(|d| d.axis_code.clone()).collect();
+        let mut axis_names: Vec<String> =
+            npl.dimensions.iter().map(|d| d.axis_code.clone()).collect();
+        let h_dims: Vec<usize> = npl
+            .dimensions
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| classify_axis_nucleus(&d.axis_code) == AxisNucleus::H1)
+            .map(|(i, _)| i)
+            .collect();
+        let direct_proton_dim = if h_dims.len() == 1 {
+            Some(h_dims[0])
+        } else {
+            npl.dimensions
+                .iter()
+                .enumerate()
+                .find(|(i, d)| d.is_acquisition && h_dims.contains(i))
+                .map(|(i, _)| i)
+        };
+        let axis_format_code = if h_dims.len() >= 2 {
+            if let Some(dir_i) = direct_proton_dim {
+                let has_n = npl
+                    .dimensions
+                    .iter()
+                    .any(|d| classify_axis_nucleus(&d.axis_code) == AxisNucleus::N15);
+                let code: String = npl
+                    .dimensions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| match classify_axis_nucleus(&d.axis_code) {
+                        AxisNucleus::H1 => {
+                            if i == dir_i {
+                                'H'
+                            } else {
+                                'h'
+                            }
+                        }
+                        AxisNucleus::N15 => 'N',
+                        AxisNucleus::C13 => 'C',
+                        AxisNucleus::Unknown => '?',
+                    })
+                    .collect();
+                for &hi in &h_dims {
+                    if hi == dir_i {
+                        axis_names[hi] = if has_n {
+                            "HN".to_string()
+                        } else {
+                            "H".to_string()
+                        };
+                    } else {
+                        axis_names[hi] = "h".to_string();
+                    }
+                }
+                (!code.contains('?')).then_some(code)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut peaks: Vec<XeasyPeak> = Vec::with_capacity(npl.peaks.len());
         let mut pid_to_idx: BTreeMap<usize, usize> = BTreeMap::new();
 
@@ -2316,6 +2612,8 @@ pub fn from_nef_document_with_warnings(
         peak_lists.push(XeasyPeakList {
             ndim,
             axis_names,
+            axis_format_code,
+            direct_proton_dim,
             spectrum: Some(normalize_experiment_name(&npl.spectrum_name)),
             header_comments: Vec::new(),
             peaks,
@@ -2346,7 +2644,7 @@ pub fn looks_like_prot_str(text: &str) -> bool {
                 .parse::<f64>()
                 .is_ok_and(|e| e.is_finite() && e >= 0.0)
             && cols[3].chars().any(|c| c.is_ascii_alphabetic())
-            && cols[4].parse::<i32>().is_ok();
+            && parse_prot_res_seq(cols[4]).is_ok();
         if !ok {
             return false;
         }
@@ -2357,6 +2655,42 @@ pub fn looks_like_prot_str(text: &str) -> bool {
         }
     }
     valid > 0
+}
+
+fn parse_prot_res_seq(tok: &str) -> Result<(Option<String>, i32), String> {
+    let t = tok.trim();
+    if let Ok(seq) = t.parse::<i32>() {
+        return Ok((None, seq));
+    }
+    let mut chars = t.chars();
+    if let Some(first) = chars.next() {
+        if first.is_ascii_alphabetic() {
+            let rest = chars.as_str();
+            if let Ok(seq) = rest.parse::<i32>() {
+                return Ok((Some(first.to_ascii_uppercase().to_string()), seq));
+            }
+        }
+    }
+    Err(format!(
+        "expected integer or single-letter chain-prefixed residue number (e.g. '1' or 'A1'), got {tok:?}"
+    ))
+}
+
+/// Write an inline `#` comment preserving tag spacing verbatim (`#VC 0.479` stays `#VC 0.479`).
+fn push_inline_comment(out: &mut String, cmt: &str) {
+    let is_tag = cmt.split_whitespace().next().is_some_and(|first| {
+        first.len() >= 2
+            && first.len() <= 6
+            && first
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    });
+    if is_tag {
+        out.push_str("  #");
+    } else {
+        out.push_str("  # ");
+    }
+    out.push_str(cmt);
 }
 
 /// Heuristic sniff for XEASY/CARA `.peaks` content (used by GUI drag-and-drop).

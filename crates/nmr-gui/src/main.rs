@@ -1803,6 +1803,9 @@ struct NmrWorkbenchApp {
     pred_conf: BTreeMap<usize, f64>,
     pred_ambiguity_codes: BTreeMap<(usize, String), u8>,
     peaks_are_simulated: bool,
+    is_demo_sequence: bool,
+    loaded_xeasy_prot: Option<nmr_core::xeasy_io::ProtList>,
+    loaded_xeasy_peak_lists: Vec<nmr_core::xeasy_io::XeasyPeakList>,
     metrics: Option<Metrics>,
     sidechain_ribbon_state: SequenceRibbonState,
     ss_ribbon_state: SsRibbonState,
@@ -3641,6 +3644,9 @@ impl Default for NmrWorkbenchApp {
             pred_conf: BTreeMap::new(),
             pred_ambiguity_codes: BTreeMap::new(),
             peaks_are_simulated: false,
+            is_demo_sequence: false,
+            loaded_xeasy_prot: None,
+            loaded_xeasy_peak_lists: Vec::new(),
             metrics: None,
             sidechain_ribbon_state: SequenceRibbonState::new(),
             ss_ribbon_state: SsRibbonState::new(),
@@ -7078,6 +7084,7 @@ impl NmrWorkbenchApp {
         self.workspace_mode = WorkspaceMode::ProteinNmr;
         self.show_stack1d_panel = false;
         self.show_strips_dock = true;
+        self.is_demo_sequence = true;
         self.run_assignment();
     }
 
@@ -7778,6 +7785,7 @@ impl NmrWorkbenchApp {
                 self.show_strips_dock = false;
                 self.show_relax_panel = false;
                 self.show_dynamics_panel = false;
+                self.is_demo_sequence = true;
                 self.status_msg = banner;
             }
             Err(err) => {
@@ -7811,6 +7819,8 @@ impl NmrWorkbenchApp {
         self.peaks = peaks;
         self.truth = Some(truth);
         self.peaks_are_simulated = true;
+        self.loaded_xeasy_prot = None;
+        self.loaded_xeasy_peak_lists.clear();
         self.assign_res = None;
         self.pred_ref = None;
         self.pred_conf.clear();
@@ -11714,19 +11724,30 @@ impl NmrWorkbenchApp {
             Ok(prot) => {
                 let n_assigned = prot.assigned_count();
                 let n_unassigned = prot.unassigned_count();
-                // Reuse any already-loaded residue names when residue numbering matches (B3).
-                let existing_seq: BTreeMap<i32, String> = self
-                    .seq_ids
-                    .iter()
-                    .zip(self.sequence.iter())
-                    .filter(|(_, aa)| !aa.eq_ignore_ascii_case("UNK"))
-                    .map(|(&sid, aa)| (sid, aa.to_ascii_uppercase()))
-                    .collect();
-                let seq_opt = (!existing_seq.is_empty()).then_some(&existing_seq);
+                // NEVER reuse a built-in demo or simulated sequence (B1). Only reuse a
+                // user-loaded sequence to fill missing names when it covers all .prot residues.
+                let can_reuse_seq = !self.is_demo_sequence
+                    && !self.peaks_are_simulated
+                    && self.truth.is_none()
+                    && !self.sequence.is_empty();
+                let existing_seq: BTreeMap<i32, String> = if can_reuse_seq {
+                    self.seq_ids
+                        .iter()
+                        .zip(self.sequence.iter())
+                        .filter(|(_, aa)| !aa.eq_ignore_ascii_case("UNK"))
+                        .map(|(&sid, aa)| (sid, aa.to_ascii_uppercase()))
+                        .collect()
+                } else {
+                    BTreeMap::new()
+                };
+                let covers_all = !existing_seq.is_empty()
+                    && prot
+                        .entries
+                        .iter()
+                        .all(|e| existing_seq.contains_key(&e.res_seq));
+                let seq_opt = covers_all.then_some(&existing_seq);
                 match prot.to_reference_with_warnings(seq_opt) {
                     Ok((r, warnings)) => {
-                        // Never call `load_from_reference` here: it calls `simulate(...)` and
-                        // would replace measured peaks with invented ones (B6).
                         let kept_measured_peaks = !self.peaks_are_simulated
                             && self.truth.is_none()
                             && !self.peaks.is_empty();
@@ -11734,10 +11755,13 @@ impl NmrWorkbenchApp {
                             self.peaks.clear();
                             self.truth = None;
                             self.peaks_are_simulated = false;
+                            self.loaded_xeasy_peak_lists.clear();
                         }
                         self.clear_joint_route_state();
                         self.sequence = r.sequence.clone();
                         self.seq_ids = r.seq_ids.clone();
+                        self.is_demo_sequence = false;
+                        self.loaded_xeasy_prot = Some(prot);
                         self.octet_app
                             .set_loaded_protein_sequence(self.sequence.clone());
                         let saved_ph = self.sidechain_ribbon_state.sample_ph;
@@ -11800,6 +11824,7 @@ impl NmrWorkbenchApp {
                         self.peaks = pks;
                         self.truth = None;
                         self.peaks_are_simulated = false;
+                        self.loaded_xeasy_peak_lists = vec![pl];
                         self.metrics = None;
                         self.show_stack1d_panel = false;
                         self.show_relax_panel = false;
@@ -11824,18 +11849,26 @@ impl NmrWorkbenchApp {
     }
 
     fn export_xeasy_action(&mut self, ctx: &egui::Context) {
-        let Some(ref_data) = self.pred_ref.as_ref().or(self.reference.as_ref()) else {
+        let prot_owned;
+        let prot = if let Some(ref loaded) = self.loaded_xeasy_prot {
+            loaded
+        } else if let Some(ref_data) = self.pred_ref.as_ref().or(self.reference.as_ref()) {
+            prot_owned = nmr_core::xeasy_io::ProtList::from_reference(ref_data);
+            &prot_owned
+        } else {
             self.status_msg = "No chemical shifts available to export as XEASY/CARA .prot".into();
             return;
         };
-        let prot = nmr_core::xeasy_io::ProtList::from_reference(ref_data);
-        let prot_text = nmr_core::xeasy_io::format_prot(&prot);
+        let prot_text = nmr_core::xeasy_io::format_prot(prot);
 
-        // Do NOT export simulated peaks as measured experimental data (B6), and surface errors (S7).
+        // Do NOT export simulated peaks as measured experimental data (B6), and preserve
+        // original loaded .peaks (assignments, continuations, unused_int, tags) when present (S3).
         let is_simulated = self.peaks_are_simulated || self.truth.is_some();
         let skipped_sim_count = if is_simulated { self.peaks.len() } else { 0 };
         let peak_lists = if is_simulated || self.peaks.is_empty() {
             Vec::new()
+        } else if !self.loaded_xeasy_peak_lists.is_empty() {
+            self.loaded_xeasy_peak_lists.clone()
         } else {
             match nmr_core::xeasy_io::XeasyPeakList::from_peaks_grouped(&self.peaks) {
                 Ok(lists) => lists,
@@ -11903,7 +11936,7 @@ impl NmrWorkbenchApp {
             let stem = Path::new(self.export_prefix.trim()).with_extension("");
             let parent = stem.parent().unwrap_or_else(|| Path::new(""));
             let prot_out = PathBuf::from(format!("{}.prot", stem.display()));
-            if let Err(e) = nmr_core::xeasy_io::write_prot(&prot_out, &prot) {
+            if let Err(e) = nmr_core::xeasy_io::write_prot(&prot_out, prot) {
                 self.status_msg = format!("XEASY/CARA .prot export failed: {e}");
                 return;
             }
@@ -35828,5 +35861,80 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             ),
             "command palette must index ExportXeasyCara"
         );
+    }
+
+    #[test]
+    fn test_t36_1_r3_demo_ubiquitin_never_overwrites_user_prot() {
+        let prot_6col = "\
+ 101   8.210   0.020   HN      1 ALA A
+ 205 120.400   0.200   N       1 ALA A
+ 309 999.000   0.000   CB      1 ALA A
+ 410   8.450   0.020   HN      2 GLY G
+ 511 109.200   0.200   N       2 GLY G
+";
+        let prot_5col = "\
+ 101   8.210   0.020   HN      1
+ 205 120.400   0.200   N       1
+ 410   8.450   0.020   HN      2
+ 511 109.200   0.200   N       2
+";
+        let peaks_txt = "\
+# Number of dimensions 2
+#INAME 1 1H
+#INAME 2 15N
+#SPECTRUM HSQC
+   1   8.210 120.400 1 U  1.234567e+06  5.000e+02 r   0 101 205
+   2   8.450 109.200 1 U  9.800000e+05  2.000e+02 r   0 410 511
+   3   7.910 118.600 1 U  4.200000e+05  1.000e+02 e   0   0   0
+";
+        let ctx = eframe::egui::Context::default();
+
+        // Start from the FULL 76-residue ubiquitin demo, drop .peaks then 6-col .prot
+        let mut app1 = super::NmrWorkbenchApp::default();
+        app1.load_builtin_demo_suite();
+        assert!(app1.is_demo_sequence);
+        assert!(app1.sequence.len() > 10);
+
+        app1.load_text_in_memory(peaks_txt, "u.peaks");
+        app1.load_text_in_memory(prot_6col, "u6.prot");
+        assert_eq!(app1.sequence, vec!["ALA".to_string(), "GLY".to_string()]);
+        assert_eq!(app1.seq_ids, vec![1, 2]);
+        assert_eq!(app1.peaks.len(), 3);
+
+        let dir1 = std::env::temp_dir().join(format!("ferric_gui_r3_6col_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir1);
+        std::fs::create_dir_all(&dir1).unwrap();
+        app1.export_prefix = dir1.join("out").display().to_string();
+        app1.export_xeasy_action(&ctx);
+        let exported_prot = std::fs::read_to_string(dir1.join("out.prot")).unwrap();
+        assert!(
+            !exported_prot.contains("MET"),
+            "demo ubiquitin must NOT leak into export"
+        );
+        assert!(
+            !exported_prot.contains("GLN"),
+            "demo ubiquitin must NOT leak into export"
+        );
+        assert!(
+            exported_prot.contains("101") && exported_prot.contains("999.000"),
+            "S3: original IDs and 999.000 row must persist"
+        );
+        let exported_pk =
+            nmr_core::xeasy_io::read_xeasy_peaks(dir1.join("out_HSQC.peaks")).unwrap();
+        assert_eq!(
+            exported_pk.peaks[0].assignments,
+            vec![Some(101), Some(205)],
+            "S3: peak assignments must persist"
+        );
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // Start from demo, drop 5-col .prot then .peaks
+        let mut app2 = super::NmrWorkbenchApp::default();
+        app2.load_builtin_demo_suite();
+        app2.load_text_in_memory(prot_5col, "u5.prot");
+        assert_eq!(app2.sequence, vec!["UNK".to_string(), "UNK".to_string()]);
+        assert!(app2.status_msg.contains("UNK"));
+        app2.load_text_in_memory(peaks_txt, "u.peaks");
+        assert_eq!(app2.peaks.len(), 3);
     }
 }

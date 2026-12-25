@@ -246,6 +246,83 @@ fn xeasy_import_warns_on_unk_residues() {
 }
 
 #[test]
+fn xeasy_import_rejects_unlabelled_with_exp_and_accepts_axes() {
+    let dir = temp_dir("r3_axes");
+    let prot_in = dir.join("s.prot");
+    let peaks_in = dir.join("q.peaks");
+    let out_tsv = dir.join("q.tsv");
+
+    fs::write(
+        &prot_in,
+        "  1  8.875  0.020  HN  1 ALA\n  2 119.917  0.200  N  1 ALA\n",
+    )
+    .unwrap();
+    fs::write(
+        &peaks_in,
+        "\
+# Number of dimensions 3
+#INAME 1 ?
+#INAME 2 ?
+#INAME 3 ?
+   1 119.917   4.120   8.875 1 U  1.000e+05  0.000e+00 e   0   0   0   0
+",
+    )
+    .unwrap();
+
+    let bad = Command::new(ferric_bin())
+        .args([
+            "xeasy-import",
+            "--prot",
+            prot_in.to_str().unwrap(),
+            "--peaks",
+            peaks_in.to_str().unwrap(),
+            "--exp",
+            "NOESY15N",
+            "--out-peaks",
+            out_tsv.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad.status.success(),
+        "must reject ?-labelled list with --exp alone"
+    );
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        bad_err.contains("--axes"),
+        "expected --axes in error: {bad_err}"
+    );
+
+    let good = Command::new(ferric_bin())
+        .args([
+            "xeasy-import",
+            "--prot",
+            prot_in.to_str().unwrap(),
+            "--peaks",
+            peaks_in.to_str().unwrap(),
+            "--exp",
+            "NOESY15N",
+            "--axes",
+            "N,h,H",
+            "--out-peaks",
+            out_tsv.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        good.status.success(),
+        "failed with --axes N,h,H: {}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    let pks = read_peaks(&out_tsv).unwrap();
+    assert!((pks[0].h - 8.875).abs() < 1e-4);
+    assert!((pks[0].n - 119.917).abs() < 1e-3);
+    assert!((pks[0].h2.unwrap() - 4.120).abs() < 1e-4);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn xeasy_cli_rejects_invalid_invocations() {
     assert!(!Command::new(ferric_bin())
         .args(["xeasy-import"])

@@ -13,8 +13,9 @@ use nmr_core::nmrstar::{read_star_all_atoms, write_star};
 use nmr_core::peaks::{read_peaks, write_peaks, Peak};
 use nmr_core::sequence::parse_sequence_text;
 use nmr_core::xeasy_io::{
-    from_nef_document_with_warnings, read_prot, read_xeasy_peaks, to_nef_document_with_warnings,
-    unique_peak_list_filenames, write_prot, write_xeasy_peaks, ProtList, XeasyPeakList,
+    from_nef_document_with_warnings, parse_axes_spec, read_prot, read_xeasy_peaks,
+    to_nef_document_with_warnings, unique_peak_list_filenames, write_prot, write_xeasy_peaks,
+    ProtList, XeasyPeakList,
 };
 
 fn require_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
@@ -51,7 +52,7 @@ fn load_seq_override(spec: &str) -> Result<BTreeMap<i32, String>, String> {
 /// Run `ferric xeasy-import`.
 ///
 /// Usage:
-/// `ferric xeasy-import --prot <file.prot> [--seq <file.seq|fasta|SEQ>] [--peaks <file.peaks>] [--out-star <shifts.str>] [--out-peaks <peaks.tsv>] [--out-nef <out.nef>] [--exp <EXP>]`
+/// `ferric xeasy-import --prot <file.prot> [--seq <file.seq|fasta|SEQ>] [--peaks <file.peaks>] [--out-star <shifts.str>] [--out-peaks <peaks.tsv>] [--out-nef <out.nef>] [--exp <EXP>] [--axes <N,h,H>]`
 pub fn run_xeasy_import_cli(args: &[String]) -> Result<(), String> {
     let mut prot_path: Option<PathBuf> = None;
     let mut seq_spec: Option<String> = None;
@@ -60,6 +61,7 @@ pub fn run_xeasy_import_cli(args: &[String]) -> Result<(), String> {
     let mut out_peaks: Option<PathBuf> = None;
     let mut out_nef: Option<PathBuf> = None;
     let mut exp_override: Option<String> = None;
+    let mut axes_spec: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -75,9 +77,10 @@ pub fn run_xeasy_import_cli(args: &[String]) -> Result<(), String> {
             }
             "--out-nef" => out_nef = Some(PathBuf::from(require_value(args, &mut i, "--out-nef")?)),
             "--exp" => exp_override = Some(require_value(args, &mut i, "--exp")?),
+            "--axes" => axes_spec = Some(require_value(args, &mut i, "--axes")?),
             "--help" | "-h" => {
                 println!(
-                    "Usage: ferric xeasy-import --prot <file.prot> [--seq <file.seq|fasta|SEQ>] [--peaks <file.peaks>] [--out-star <shifts.str>] [--out-peaks <peaks.tsv>] [--out-nef <out.nef>] [--exp <EXP>]"
+                    "Usage: ferric xeasy-import --prot <file.prot> [--seq <file.seq|fasta|SEQ>] [--peaks <file.peaks>] [--out-star <shifts.str>] [--out-peaks <peaks.tsv>] [--out-nef <out.nef>] [--exp <EXP>] [--axes <SPEC>]"
                 );
                 return Ok(());
             }
@@ -106,11 +109,22 @@ pub fn run_xeasy_import_cli(args: &[String]) -> Result<(), String> {
         eprintln!("warning: {w}");
     }
 
+    let axes_override: Option<Vec<String>> = axes_spec.as_deref().map(parse_axes_spec);
     let mut xeasy_lists: Vec<XeasyPeakList> = Vec::with_capacity(peak_paths.len());
     let mut flat_peaks: Vec<Peak> = Vec::new();
     for pp in &peak_paths {
-        let pl = read_xeasy_peaks(pp)?;
-        let converted = pl.to_peaks(exp_override.as_deref())?;
+        let mut pl = read_xeasy_peaks(pp)?;
+        let converted = pl.to_peaks_with_axes(exp_override.as_deref(), axes_override.as_deref())?;
+        if let Some(ref ov) = axes_override {
+            if ov.len() == 1 && ov[0].len() == pl.ndim {
+                pl.axis_format_code = Some(ov[0].clone());
+                pl.axis_names = ov[0].chars().map(|c| c.to_string()).collect();
+            } else if ov.len() == pl.ndim {
+                pl.axis_format_code = None;
+                pl.axis_names = ov.clone();
+            }
+            pl.direct_proton_dim = None;
+        }
         flat_peaks.extend(converted);
         xeasy_lists.push(pl);
     }
