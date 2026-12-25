@@ -554,7 +554,7 @@ fn fit_kinetic_model_inner(
         let r = max_lof_rho1.min(0.90);
         let factor = ((1.0 + r) / (1.0 - r)).sqrt();
         warnings.push(format!(
-            "Wald SEs and 95% CIs inflated by {factor:.2}x (Bartlett lag-1 autocorrelation factor for rho1={max_lof_rho1:.3})"
+            "Wald SEs and 95% CIs inflated by {factor:.2}x (Bartlett lag-1 autocorrelation factor for rho1={max_lof_rho1:.3}); CIs may still under-cover systematic ROI wing/truncation bias or model mismatch"
         ));
         factor
     } else {

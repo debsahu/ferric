@@ -1508,17 +1508,31 @@ fn resolve_stoichiometric_root(
                 both_offsets: false,
             });
         }
-        // Preserve any unclaimed HN(CA)HA peak lying within `tol.match_ha` of a matched
-        // HBHA(CO)NH HA(i-1) peak as intra-residue HA(i) so the generic offset-resolution
-        // pass below cannot overwrite it to `i-1`.
-        for (c_i, e) in hncaha_entries.iter_mut().enumerate() {
-            if !claimed_hncaha[c_i] && e.offset.is_none() {
-                let near_matched_ha = hbha_peaks
+        // Preserve an unclaimed HN(CA)HA peak lying within `tol.match_ha` of a matched
+        // HBHA(CO)NH HA(i-1) peak as intra-residue HA(i) ONLY when no unclaimed HN(CA)HA
+        // peak lies outside `tol.match_ha` (avoids promoting a split/double-picked HA(i-1)
+        // peak to HA(i) when a separated HA(i) peak is already present).
+        let any_unclaimed_outside_tol = hncaha_entries.iter().enumerate().any(|(c_i, e)| {
+            !claimed_hncaha[c_i]
+                && e.offset.is_none()
+                && !hbha_peaks
                     .iter()
                     .zip(&hncaha_matches)
-                    .any(|(&(_, v), m_idx)| m_idx.is_some() && (e.val - v).abs() <= tol.match_ha);
-                if near_matched_ha {
-                    e.offset = Some(0);
+                    .any(|(&(_, v), m_idx)| m_idx.is_some() && (e.val - v).abs() <= tol.match_ha)
+        });
+        if !any_unclaimed_outside_tol {
+            for (c_i, e) in hncaha_entries.iter_mut().enumerate() {
+                if !claimed_hncaha[c_i] && e.offset.is_none() {
+                    let near_matched_ha =
+                        hbha_peaks
+                            .iter()
+                            .zip(&hncaha_matches)
+                            .any(|(&(_, v), m_idx)| {
+                                m_idx.is_some() && (e.val - v).abs() <= tol.match_ha
+                            });
+                    if near_matched_ha {
+                        e.offset = Some(0);
+                    }
                 }
             }
         }

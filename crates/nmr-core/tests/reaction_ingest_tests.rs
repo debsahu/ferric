@@ -849,7 +849,9 @@ fn synthetic_stationary_vtna_and_eyring_generators() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn bounded_directory_ingest_enforces_limits_without_prevalidate_pass() {
-    use nmr_core::reaction_monitor::{ingest_directory_series_bounded, DirectoryIngestLimits};
+    use nmr_core::reaction_monitor::{
+        ingest_directory_series_bounded, DirectoryIngestErrorKind, DirectoryIngestLimits,
+    };
 
     let tmp = std::env::temp_dir().join(format!("ferric_bounded_rxn_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -879,7 +881,7 @@ fn bounded_directory_ingest_enforces_limits_without_prevalidate_pass() {
     };
     let err = ingest_directory_series_bounded(&tmp, &IngestConfig::default(), tiny_file)
         .expect_err("must reject oversize file");
-    assert!(err.contains("exceeds maximum allowed size"), "{err}");
+    assert_eq!(err.kind, DirectoryIngestErrorKind::FileTooLarge, "{err}");
 
     let zero_files = DirectoryIngestLimits {
         max_files: 0,
@@ -887,7 +889,11 @@ fn bounded_directory_ingest_enforces_limits_without_prevalidate_pass() {
     };
     let err = ingest_directory_series_bounded(&tmp, &IngestConfig::default(), zero_files)
         .expect_err("must reject file count cap");
-    assert!(err.contains("file count"), "{err}");
+    assert_eq!(
+        err.kind,
+        DirectoryIngestErrorKind::FileCountExceeded,
+        "{err}"
+    );
 
     let tiny_total = DirectoryIngestLimits {
         max_total_bytes: 10,
@@ -895,7 +901,18 @@ fn bounded_directory_ingest_enforces_limits_without_prevalidate_pass() {
     };
     let err = ingest_directory_series_bounded(&tmp, &IngestConfig::default(), tiny_total)
         .expect_err("must reject total bytes cap");
-    assert!(err.contains("total size"), "{err}");
+    assert_eq!(
+        err.kind,
+        DirectoryIngestErrorKind::TotalSizeExceeded,
+        "{err}"
+    );
+
+    // S3: Empty folder literally named `symlink_test` must return Parse (NOT SymlinkRejected).
+    let sym_name_dir = tmp.join("symlink_test");
+    std::fs::create_dir_all(&sym_name_dir).unwrap();
+    let err = ingest_directory_series_bounded(&sym_name_dir, &IngestConfig::default(), ok_limits)
+        .expect_err("empty folder must error");
+    assert_eq!(err.kind, DirectoryIngestErrorKind::Parse, "{err}");
 
     #[cfg(unix)]
     {
@@ -904,7 +921,7 @@ fn bounded_directory_ingest_enforces_limits_without_prevalidate_pass() {
         std::os::unix::fs::symlink(&csv_path, sym_dir.join("link.csv")).unwrap();
         let err = ingest_directory_series_bounded(&sym_dir, &IngestConfig::default(), ok_limits)
             .expect_err("must reject symlink");
-        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(err.kind, DirectoryIngestErrorKind::SymlinkRejected, "{err}");
     }
 
     let _ = std::fs::remove_dir_all(&tmp);

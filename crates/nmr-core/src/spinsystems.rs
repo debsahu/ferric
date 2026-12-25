@@ -747,31 +747,47 @@ fn root_has_intra_ca_support(peaks: &[Peak], root: &Peak, tol: &Tolerances) -> b
     })
 }
 
-/// Merge paired sidechain `Asn`/`Gln` `NH2` doublets (`15N` in `107.5–115.5 ppm`, both `1H` in
-/// `6.4–7.9 ppm`, `|dN| <= 0.15 ppm`, `|dH|` around `~0.7 ppm` `[0.35, 1.10] ppm`) when both
-/// prongs lack intra-residue `CA(i)` support (`RD-5`). When `HNCO` peaks are present on either
-/// prong, also require a shared `HNCO` `C'` shift within `tol.carbon_tol("C").max(0.35)` ppm so
-/// backbone `Gly` amides cannot merge. Returns `(merged_peaks, n_pairs_merged, merged_nh2_root_coords)`.
 #[inline]
 pub(crate) fn is_root_hsqc_exp(exp: &str) -> bool {
     let norm = exp
         .trim()
         .to_ascii_uppercase()
-        .replace(['-', '_', ' ', '(', ')'], "");
+        .replace(['-', '_', ' ', '(', ')', '[', ']', ','], "");
     matches!(
         norm.as_str(),
         "HSQC"
             | "15NHSQC"
             | "1H15NHSQC"
+            | "15N1HHSQC"
             | "NHHSQC"
             | "TROSY"
             | "15NTROSY"
             | "1H15NTROSY"
+            | "15N1HTROSY"
             | "TROSYHSQC"
             | "HSQCTROSY"
     )
 }
 
+#[inline]
+fn root_hsqc_priority(exp: &str) -> Option<u8> {
+    let norm = exp
+        .trim()
+        .to_ascii_uppercase()
+        .replace(['-', '_', ' ', '(', ')', '[', ']', ','], "");
+    match norm.as_str() {
+        "HSQC" => Some(0),
+        "15NHSQC" | "1H15NHSQC" | "15N1HHSQC" | "NHHSQC" => Some(1),
+        "TROSY" | "15NTROSY" | "1H15NTROSY" | "15N1HTROSY" | "TROSYHSQC" | "HSQCTROSY" => Some(2),
+        _ => None,
+    }
+}
+
+/// Merge paired sidechain `Asn`/`Gln` `NH2` doublets (`15N` in `107.5–115.5 ppm`, both `1H` in
+/// `6.4–7.9 ppm`, `|dN| <= 0.15 ppm`, `|dH|` around `~0.7 ppm` `[0.35, 1.10] ppm`) when both
+/// prongs lack intra-residue `CA(i)` support (`RD-5`). When `HNCO` peaks are present on either
+/// prong, also require a shared `HNCO` `C'` shift within `tol.carbon_tol("C").max(0.35)` ppm so
+/// backbone `Gly` amides cannot merge. Returns `(merged_peaks, n_pairs_merged, merged_nh2_root_coords)`.
 pub fn merge_nh2_root_pairs(
     peaks: &[Peak],
     tol: &Tolerances,
@@ -963,18 +979,31 @@ pub fn preprocess_peaks_with_options(
     tol: &Tolerances,
     options: SpinSystemBuildOptions,
 ) -> Result<PreprocessedPeaks, String> {
-    let normalized_raw: Vec<Peak> = raw_peaks
+    // Select a single root experiment list so e.g. `HSQC` + `15N-HSQC` or `HSQC` + `TROSY`
+    // never duplicate spin systems; prefer plain `HSQC`, then `15N-HSQC` aliases, then `TROSY`.
+    let best_root_prio = raw_peaks
         .iter()
-        .map(|p| {
-            if is_root_hsqc_exp(&p.exp) && p.exp != "HSQC" {
-                let mut cloned = p.clone();
-                cloned.exp = "HSQC".to_string();
-                cloned
-            } else {
-                p.clone()
-            }
-        })
-        .collect();
+        .filter_map(|p| root_hsqc_priority(&p.exp))
+        .min();
+    let normalized_raw: Vec<Peak> = match best_root_prio {
+        Some(chosen_prio) => raw_peaks
+            .iter()
+            .filter_map(|p| match root_hsqc_priority(&p.exp) {
+                Some(prio) if prio == chosen_prio => {
+                    if p.exp != "HSQC" {
+                        let mut cloned = p.clone();
+                        cloned.exp = "HSQC".to_string();
+                        Some(cloned)
+                    } else {
+                        Some(p.clone())
+                    }
+                }
+                Some(_) => None,
+                None => Some(p.clone()),
+            })
+            .collect(),
+        None => Vec::new(),
+    };
     let raw_hsqc_count = normalized_raw.iter().filter(|p| p.exp == "HSQC").count();
     if raw_hsqc_count == 0 {
         return Err("an HSQC peak list is required to define spin system roots".to_string());
@@ -1648,17 +1677,31 @@ fn resolve_root(
                 both_offsets: false,
             });
         }
-        // Preserve any unclaimed HN(CA)HA peak lying within `tol.match_ha` of a matched
-        // HBHA(CO)NH HA(i-1) peak as intra-residue HA(i) so the generic offset-resolution
-        // pass below cannot overwrite it to `i-1`.
-        for (c_i, e) in hncaha_entries.iter_mut().enumerate() {
-            if !claimed_hncaha[c_i] && e.offset.is_none() {
-                let near_matched_ha = hbha_peaks
+        // Preserve an unclaimed HN(CA)HA peak lying within `tol.match_ha` of a matched
+        // HBHA(CO)NH HA(i-1) peak as intra-residue HA(i) ONLY when no unclaimed HN(CA)HA
+        // peak lies outside `tol.match_ha` (avoids promoting a split/double-picked HA(i-1)
+        // peak to HA(i) when a separated HA(i) peak is already present).
+        let any_unclaimed_outside_tol = hncaha_entries.iter().enumerate().any(|(c_i, e)| {
+            !claimed_hncaha[c_i]
+                && e.offset.is_none()
+                && !hbha_peaks
                     .iter()
                     .zip(&hncaha_matches)
-                    .any(|(&(_, v), m_idx)| m_idx.is_some() && (e.val - v).abs() <= tol.match_ha);
-                if near_matched_ha {
-                    e.offset = Some(0);
+                    .any(|(&(_, v), m_idx)| m_idx.is_some() && (e.val - v).abs() <= tol.match_ha)
+        });
+        if !any_unclaimed_outside_tol {
+            for (c_i, e) in hncaha_entries.iter_mut().enumerate() {
+                if !claimed_hncaha[c_i] && e.offset.is_none() {
+                    let near_matched_ha =
+                        hbha_peaks
+                            .iter()
+                            .zip(&hncaha_matches)
+                            .any(|(&(_, v), m_idx)| {
+                                m_idx.is_some() && (e.val - v).abs() <= tol.match_ha
+                            });
+                    if near_matched_ha {
+                        e.offset = Some(0);
+                    }
                 }
             }
         }

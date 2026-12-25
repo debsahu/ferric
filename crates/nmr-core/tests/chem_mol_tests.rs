@@ -2505,4 +2505,47 @@ fn standard_neutral_valence_sanity_check_smiles_and_iupac() {
             "AnalytMol::from_smiles must accept valid species {ok_smi}"
         );
     }
+
+    // B2: Aromatic carbons with exocyclic double bonds to C or P must parse identically.
+    for b2_smi in [
+        "COC(=O)C1=c2[nH]c3ccccc3c2=C(c2ccc(F)cc2)C1",
+        "CC1=c2ccccc2=NC1/C(=C(/c1ccccc1F)c1[nH]c2ccccc2c1-c1ccccc1)c1ccccc1",
+        "CCOP1(=O)c2c(ccc3c2CCN3C)C(c2ccccc2C)=c2ccc3c(c21)CC[N+]=3C",
+    ] {
+        assert!(
+            parse_smiles(b2_smi).is_ok(),
+            "B2: parse_smiles must accept {b2_smi}: {:?}",
+            parse_smiles(b2_smi).err()
+        );
+        assert!(
+            AnalytMol::from_smiles(b2_smi).is_ok(),
+            "B2: AnalytMol::from_smiles must accept {b2_smi}: {:?}",
+            AnalytMol::from_smiles(b2_smi).err()
+        );
+    }
+
+    // B3: Neutral azides, diazo compounds, N-oxides normalize cleanly; boron/metal donor
+    // complexes and metal carbonyls are permitted.
+    for b3_smi in [
+        "CN=N#N",
+        "c1ccccc1N=N#N",
+        "C=N#N",
+        "CC(=O)C=N#N",
+        "CN(C)(C)=O",
+        "CN(C)(C)[Pd]Cl",
+        "[Fe](C#O)(C#O)(C#O)(C#O)C#O",
+        "N(C)(C)(C)B",
+        "O(C)(C)B(F)(F)F",
+    ] {
+        assert!(
+            parse_smiles(b3_smi).is_ok(),
+            "B3: parse_smiles must accept {b3_smi}: {:?}",
+            parse_smiles(b3_smi).err()
+        );
+        assert!(
+            AnalytMol::from_smiles(b3_smi).is_ok(),
+            "B3: AnalytMol::from_smiles must accept {b3_smi}: {:?}",
+            AnalytMol::from_smiles(b3_smi).err()
+        );
+    }
 }

@@ -136,11 +136,6 @@ use crate::project::{
 use crate::pulprog::interpret_experiment_dir;
 use crate::qc::{apply_dataset_qc_to_assignments, evaluate_dataset_qc};
 use crate::qm_multiplet::QmFitResult;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::reaction_monitor::{
-    deconvolve_shared_voigt_series, ingest_directory_series_bounded, DeconvPeakSpec,
-    DirectoryIngestLimits,
-};
 use crate::reaction_monitor::{
     detect_reacting_mixture_drift, estimate_svd_rank, extract_roi_trajectories, fit_kinetic_model,
     ingest_stacked_csv_str, ingest_stacked_jcamp_str, normalize_and_align_series, run_mcr_als,
@@ -148,6 +143,10 @@ use crate::reaction_monitor::{
     IngestConfig, IngestNormalization, KineticFitConfig, KineticModelKind, McrAlsConfig,
     ModelComparisonRow, ReactionSeries, RoiSpec, SpeciesRole, SyntheticReactionConfig,
     SyntheticReactionGroundTruth,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::reaction_monitor::{
+    ingest_directory_series_bounded, DirectoryIngestErrorKind, DirectoryIngestLimits,
 };
 use crate::relax_fit::{decay_inputs_from_series, fit_decay_batch_cpu, ExpFitConfig};
 use crate::relax_io::{parse_relax_series_nef_str, parse_relax_series_tsv_str};
@@ -7311,58 +7310,61 @@ impl McpServer {
                 // Enforce all directory/file/symlink/size caps directly on the open handles
                 // inside `ingest_directory_series_bounded` to eliminate pre-validate -> read TOCTOU.
                 ingest_directory_series_bounded(&resolved, &ingest_cfg, limits).map_err(|e| {
-                    let lower = e.to_ascii_lowercase();
-                    if lower.contains("symlink") {
-                        McpSecurityError::new(
+                    match e.kind {
+                        DirectoryIngestErrorKind::SymlinkRejected => McpSecurityError::new(
                             McpSecurityErrorKind::SymlinkEscape,
                             format!(
                                 "refusing to follow symlink inside reaction directory '{display_label}'"
                             ),
                         )
-                        .to_tool_error_result()
-                    } else if lower.contains("non-regular") {
-                        McpCallToolResult::domain_error(
-                            "special_file_rejected",
-                            format!(
-                                "refusing to read non-regular entry inside reaction directory '{display_label}'"
-                            ),
-                        )
-                    } else if lower.contains("exceeds maximum allowed file count") {
-                        McpCallToolResult::domain_error(
-                            "file_too_large",
-                            format!(
-                                "reaction directory '{display_label}' exceeds maximum allowed file count ({MAX_MCP_REACTION_FILES})"
-                            ),
-                        )
-                    } else if lower.contains("exceeds maximum allowed total size") {
-                        McpCallToolResult::domain_error(
-                            "file_too_large",
-                            format!(
-                                "reaction directory '{display_label}' exceeds maximum allowed total size ({MAX_MCP_REACTION_TOTAL_BYTES} bytes)"
-                            ),
-                        )
-                    } else if lower.contains("exceeds maximum allowed size")
-                        || lower.contains("grew beyond maximum allowed size")
-                    {
-                        McpCallToolResult::domain_error(
+                        .to_tool_error_result(),
+                        DirectoryIngestErrorKind::SpecialFileRejected => {
+                            McpCallToolResult::domain_error(
+                                "special_file_rejected",
+                                format!(
+                                    "refusing to read non-regular entry inside reaction directory '{display_label}'"
+                                ),
+                            )
+                        }
+                        DirectoryIngestErrorKind::FileCountExceeded => {
+                            McpCallToolResult::domain_error(
+                                "file_too_large",
+                                format!(
+                                    "reaction directory '{display_label}' exceeds maximum allowed file count ({MAX_MCP_REACTION_FILES})"
+                                ),
+                            )
+                        }
+                        DirectoryIngestErrorKind::TotalSizeExceeded => {
+                            McpCallToolResult::domain_error(
+                                "file_too_large",
+                                format!(
+                                    "reaction directory '{display_label}' exceeds maximum allowed total size ({MAX_MCP_REACTION_TOTAL_BYTES} bytes)"
+                                ),
+                            )
+                        }
+                        DirectoryIngestErrorKind::FileTooLarge => McpCallToolResult::domain_error(
                             "file_too_large",
                             format!(
                                 "file inside reaction directory '{display_label}' exceeds maximum allowed size ({MAX_MCP_PHASE21_TEXT_BYTES} bytes)"
                             ),
-                        )
-                    } else if lower.contains("nesting depth") {
-                        McpCallToolResult::domain_error(
-                            "invalid_arguments",
-                            format!(
-                                "reaction directory '{display_label}' exceeds maximum nesting depth ({MAX_MCP_REACTION_DEPTH})"
-                            ),
-                        )
-                    } else {
-                        let safe = e.replace(&resolved.to_string_lossy().to_string(), &display_label);
-                        McpCallToolResult::domain_error(
-                            "reaction_ingest_error",
-                            structured_parse_error("reaction_ingest_error", &safe),
-                        )
+                        ),
+                        DirectoryIngestErrorKind::DepthExceeded => {
+                            McpCallToolResult::domain_error(
+                                "invalid_arguments",
+                                format!(
+                                    "reaction directory '{display_label}' exceeds maximum nesting depth ({MAX_MCP_REACTION_DEPTH})"
+                                ),
+                            )
+                        }
+                        DirectoryIngestErrorKind::Io | DirectoryIngestErrorKind::Parse => {
+                            let safe = e
+                                .message
+                                .replace(&resolved.to_string_lossy().to_string(), &display_label);
+                            McpCallToolResult::domain_error(
+                                "reaction_ingest_error",
+                                structured_parse_error("reaction_ingest_error", &safe),
+                            )
+                        }
                     }
                 })?
             }
@@ -7589,70 +7591,22 @@ impl McpServer {
         };
 
         let concentration_unit = if ref_conc.is_some() { "mM" } else { "a.u." };
-        let trajectories = if let Some(gt) = &truth {
-            // Estimate shared Lorentzian FWHM from the isolated internal-standard resonance so
-            // shared-shape deconvolution removes neighbor Lorentzian wing crosstalk without oracle
-            // linewidth parameters.
-            let is_ppm = ref_ppm.unwrap_or(gt.internal_std_ppm);
-            let fwhm_est =
-                estimate_peak_fwhm_ppm(&series.points[0].spectrum, is_ppm, 0.20).unwrap_or(0.025);
-            let mut specs: Vec<DeconvPeakSpec> = (0..gt.species_names.len())
-                .map(|i| DeconvPeakSpec {
-                    name: gt.species_names[i].clone(),
-                    role: gt.species_roles[i],
-                    center_ppm: gt.species_ppm[i],
-                    fwhm_ppm: fwhm_est,
-                    eta: 1.0,
-                    proton_count: 1.0,
-                })
-                .collect();
-            specs.push(DeconvPeakSpec {
-                name: "IS".to_string(),
-                role: SpeciesRole::InternalStandard,
-                center_ppm: is_ppm,
-                fwhm_ppm: fwhm_est,
-                eta: 1.0,
-                proton_count: 1.0,
-            });
-            match deconvolve_shared_voigt_series(
-                &series,
-                &specs,
-                Some("IS"),
-                effective_ref_conc,
-                concentration_unit,
-            ) {
-                Ok(t) => t,
-                Err(_) => match extract_roi_trajectories(
-                    &series,
-                    &rois,
-                    ref_name.as_deref(),
-                    effective_ref_conc,
-                    concentration_unit,
-                ) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        return McpCallToolResult::domain_error(
-                            "reaction_fit_error",
-                            structured_parse_error("reaction_fit_error", &e),
-                        );
-                    }
-                },
-            }
-        } else {
-            match extract_roi_trajectories(
-                &series,
-                &rois,
-                ref_name.as_deref(),
-                effective_ref_conc,
-                concentration_unit,
-            ) {
-                Ok(t) => t,
-                Err(e) => {
-                    return McpCallToolResult::domain_error(
-                        "reaction_fit_error",
-                        structured_parse_error("reaction_fit_error", &e),
-                    );
-                }
+        // Use the single canonical ROI-integration path identically for both demo and user data
+        // (matching CLI and GUI) and report the method explicitly in the output payload.
+        let extraction_method = "roi_trapezoid";
+        let trajectories = match extract_roi_trajectories(
+            &series,
+            &rois,
+            ref_name.as_deref(),
+            effective_ref_conc,
+            concentration_unit,
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "reaction_fit_error",
+                    structured_parse_error("reaction_fit_error", &e),
+                );
             }
         };
 
@@ -7709,6 +7663,7 @@ impl McpServer {
             "source": source,
             "series_label": series.label,
             "model_requested": model_raw,
+            "extraction_method": extraction_method,
             "verdict": stationary_verdict,
             "trajectories": trajectories,
             "best_fit": best_fit,
@@ -13766,56 +13721,6 @@ fn collect_sandboxed_resource_files(
             }
         }
     }
-}
-
-/// Estimate FWHM (ppm) of an isolated 1D peak near `center_ppm` by linear half-height crossing.
-fn estimate_peak_fwhm_ppm(
-    spec: &crate::nmr1d::Spectrum1D,
-    center_ppm: f64,
-    half_search_ppm: f64,
-) -> Option<f64> {
-    let n = spec.real.len();
-    if n < 5 {
-        return None;
-    }
-    let mut best_i = None;
-    let mut best_y = f64::NEG_INFINITY;
-    for i in 0..n {
-        let p = spec.ppm_at(i);
-        if (p - center_ppm).abs() <= half_search_ppm && spec.real[i] > best_y {
-            best_y = spec.real[i];
-            best_i = Some(i);
-        }
-    }
-    let peak_i = best_i?;
-    if !best_y.is_finite() || best_y <= 0.0 {
-        return None;
-    }
-    let half = 0.5 * best_y;
-    let mut left_ppm = None;
-    for i in (1..=peak_i).rev() {
-        let (y0, y1) = (spec.real[i - 1], spec.real[i]);
-        if y0 <= half && y1 >= half && (y1 - y0).abs() > 1e-30 {
-            let frac = (half - y0) / (y1 - y0);
-            let p0 = spec.ppm_at(i - 1);
-            let p1 = spec.ppm_at(i);
-            left_ppm = Some(p0 + frac * (p1 - p0));
-            break;
-        }
-    }
-    let mut right_ppm = None;
-    for i in peak_i..(n - 1) {
-        let (y0, y1) = (spec.real[i], spec.real[i + 1]);
-        if y0 >= half && y1 <= half && (y0 - y1).abs() > 1e-30 {
-            let frac = (y0 - half) / (y0 - y1);
-            let p0 = spec.ppm_at(i);
-            let p1 = spec.ppm_at(i + 1);
-            right_ppm = Some(p0 + frac * (p1 - p0));
-            break;
-        }
-    }
-    let fwhm = (left_ppm? - right_ppm?).abs();
-    (fwhm.is_finite() && fwhm > 1e-5 && fwhm < 0.5).then_some(fwhm)
 }
 
 #[cfg(test)]

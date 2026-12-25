@@ -27,7 +27,7 @@ pub use drift::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use ingest::{
     ingest_bruker_pseudo2d_dir, ingest_directory_series, ingest_directory_series_bounded,
-    DirectoryIngestLimits,
+    DirectoryIngestError, DirectoryIngestErrorKind, DirectoryIngestLimits,
 };
 pub use ingest::{
     ingest_spectra_series, ingest_stacked_csv_str, ingest_stacked_jcamp_str,
